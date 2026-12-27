@@ -11,19 +11,10 @@ pub(super) enum MutationAttempt<T> {
 }
 
 impl Ext4Filesystem {
-    /// Retries only the core's typed, restartable journal-space boundary.
-    /// The caller must hold inode content exclusion for multi-step operations
-    /// and retain explicit continuation state where size publication is partial.
-    pub(crate) fn with_writeback_progress<T>(
-        &self,
-        operation: impl FnMut(&mut Ext4State) -> Ext4Result<T>,
-    ) -> Ext4Result<T> {
-        let _operation = self.admission.enter()?;
-        self.with_admitted_writeback_progress(operation)
-    }
-
     /// The caller retains an admission guard across a lock-external phase.
-    pub(super) fn with_admitted_writeback_progress<T>(
+    /// The caller retains admission and any required inode exclusion across
+    /// retries, including partial size publication and policy-driven sync.
+    pub(crate) fn with_admitted_writeback_progress<T>(
         &self,
         mut operation: impl FnMut(&mut Ext4State) -> Ext4Result<T>,
     ) -> Ext4Result<T> {

@@ -1,5 +1,11 @@
 #![cfg_attr(
-    all(feature = "virtio-block-lifecycle", target_arch = "aarch64"),
+    all(
+        any(
+            feature = "virtio-block-lifecycle",
+            feature = "virtio-block-lifecycle-legacy"
+        ),
+        any(target_arch = "aarch64", target_arch = "riscv64")
+    ),
     feature(used_with_arg)
 )]
 
@@ -12,7 +18,13 @@ use ax_std as _;
 #[cfg(all(feature = "serial-rx", target_arch = "aarch64"))]
 pub mod serial_rx;
 
-#[cfg(all(feature = "virtio-block-lifecycle", target_arch = "aarch64"))]
+#[cfg(all(
+    any(
+        feature = "virtio-block-lifecycle",
+        feature = "virtio-block-lifecycle-legacy"
+    ),
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 mod virtio_block_lifecycle;
 
 // Board bindings are generated only for an explicitly selected board batch.
@@ -74,8 +86,18 @@ pub mod mem;
     feature = "ax-std"
 ))]
 pub mod net;
-#[cfg(all(feature = "nvme-qemu", feature = "ax-std", target_arch = "x86_64"))]
+#[cfg(all(
+    any(feature = "nvme-qemu", feature = "nvme-direct-dma"),
+    feature = "ax-std",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub mod nvme;
+#[cfg(all(
+    feature = "nvme-direct-dma",
+    feature = "ax-std",
+    target_arch = "aarch64"
+))]
+pub mod nvme_direct_dma;
 #[cfg(all(
     feature = "ax-std",
     any(

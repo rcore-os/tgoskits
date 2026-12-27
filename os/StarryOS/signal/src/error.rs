@@ -6,6 +6,13 @@ pub enum SignalError {
     /// Preparing thread signal state exhausted memory.
     #[error("signal allocation failed")]
     NoMemory,
+    /// The frame was readable, but its register image was invalid.
+    #[cfg(target_arch = "aarch64")]
+    #[error("invalid signal frame")]
+    InvalidFrame {
+        /// The user-supplied SP for fault reporting, not a validated return SP.
+        saved_sp: usize,
+    },
     /// A signal operation could not access the caller's userspace memory.
     #[error("signal user-memory access failed: {0}")]
     UserMemory(

@@ -1,3 +1,5 @@
+//! High-level filesystem operations relative to the current directory.
+
 use alloc::string::{String, ToString};
 
 use axfs_ng_vfs::{AllowAllPolicy, NodePermission, RenameOptions, VfsError, VfsResult, path::Path};
@@ -14,7 +16,7 @@ fn context_for_at(base: &FsContext, dir: Option<&DirHandle>, path: &str) -> VfsR
     }
     match dir {
         Some(handle) if !Path::new(path).is_absolute() => {
-            base.with_dirfd(handle.location().clone())
+            base.with_current_dir(handle.location().clone())
         }
         _ => Ok(base.clone()),
     }
@@ -38,6 +40,9 @@ pub fn create_dir_at(dir: Option<&DirHandle>, path: &str) -> VfsResult {
     })
 }
 
+/// Creates an empty directory at `path` relative to the current directory.
+///
+/// Parent directories are not created implicitly.
 pub fn create_dir(path: &str) -> VfsResult {
     create_dir_at(None, path)
 }
@@ -47,6 +52,7 @@ pub fn remove_dir_at(dir: Option<&DirHandle>, path: &str) -> VfsResult {
     with_at_context(dir, path, |ctx| ctx.remove_dir(path, &AllowAllPolicy))
 }
 
+/// Removes the empty directory at `path` relative to the current directory.
 pub fn remove_dir(path: &str) -> VfsResult {
     remove_dir_at(None, path)
 }
@@ -56,6 +62,7 @@ pub fn remove_file_at(dir: Option<&DirHandle>, path: &str) -> VfsResult {
     with_at_context(dir, path, |ctx| ctx.remove_file(path, &AllowAllPolicy))
 }
 
+/// Removes the file at `path` relative to the current directory.
 pub fn remove_file(path: &str) -> VfsResult {
     remove_file_at(None, path)
 }
@@ -69,31 +76,27 @@ pub fn rename_at(
     new_path: &str,
 ) -> VfsResult {
     let base = current_fs_context().lock().clone();
-    let creds = AllowAllPolicy;
-    let src_ctx = context_for_at(&base, old_dir, old_path)?;
-    let (src_dir, src_name, src_searched) = src_ctx
-        .resolve_parent_with_search_checked(Path::new(old_path), |directory| {
-            src_ctx.check_search_path(directory, src_ctx.permission_boundary(), &creds)
-        })?;
-    let dst_ctx = context_for_at(&base, new_dir, new_path)?;
-    let (dst_dir, dst_name, dst_searched) = dst_ctx
-        .resolve_parent_with_search_checked(Path::new(new_path), |directory| {
-            dst_ctx.check_search_path(directory, dst_ctx.permission_boundary(), &creds)
-        })?;
-    base.rename_locations_with_boundaries_and_search(
-        (&src_dir, &src_name),
-        (&dst_dir, &dst_name),
-        RenameOptions::REPLACE,
-        (src_ctx.permission_boundary(), dst_ctx.permission_boundary()),
-        (&src_searched, &dst_searched),
-        &creds,
-    )
+    let source = context_for_at(&base, old_dir, old_path)?;
+    let target = context_for_at(&base, new_dir, new_path)?;
+    source
+        .rename_paths_with_effect(
+            Path::new(old_path),
+            (&target, Path::new(new_path)),
+            RenameOptions::REPLACE,
+            &AllowAllPolicy,
+        )?
+        .status
 }
 
+/// Renames `old` to `new` within the current filesystem context.
+///
+/// Both paths are resolved relative to the current directory, and an existing
+/// destination is replaced when the filesystem permits it.
 pub fn rename(old: &str, new: &str) -> VfsResult {
     rename_at(None, old, None, new)
 }
 
+/// Returns the absolute path of the current working directory.
 pub fn current_dir() -> VfsResult<String> {
     current_fs_context()
         .lock()
@@ -102,6 +105,9 @@ pub fn current_dir() -> VfsResult<String> {
         .map(|path| path.to_string())
 }
 
+/// Changes the current working directory to the resolved directory `path`.
+///
+/// Relative paths are resolved against the previous current directory.
 pub fn set_current_dir(path: &str) -> VfsResult {
     let fs_context = current_fs_context();
     let mut ctx = fs_context.lock();

@@ -23,8 +23,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "test_status.h"
+
+/* The system runner owns STARRY_TEST_TMPDIR; a case owns every resource
+ * created inside it. Accept a single relative component, not an arbitrary
+ * path that could escape the case workspace. */
+static inline int test_workspace_path(char *path, size_t capacity, const char *name)
+{
+    const char *workspace = getenv("STARRY_TEST_TMPDIR");
+    if (workspace == NULL || workspace[0] != '/' || name == NULL ||
+        name[0] == '\0' || strchr(name, '/') != NULL ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    int written = snprintf(path, capacity, "%s/%s", workspace, name);
+    if (written < 0 || (size_t)written >= capacity) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
 static int __pass = 0;
 static int __fail = 0;
+static int __cleanup_failure = 0;
+static const char *__test_name = __FILE__;
 
 /* ---- 核心: 带文件名+行号的检查宏 ---- */
 
@@ -72,15 +96,50 @@ static int __fail = 0;
     }                                                                   \
 } while (0)
 
-/* ---- 测试边界 ---- */
-#define TEST_START(name)                                                \
-    printf("================================================\n");       \
-    printf("  TEST: %s\n", name);                                       \
-    printf("  FILE: %s\n", __FILE__);                                   \
-    printf("================================================\n")
+static inline void test_check_cleanup(int ok, const char *msg, int error,
+                                      const char *file, int line)
+{
+    if (ok) {
+        printf("  PASS | %s:%d | %s\n", file, line, msg);
+        __pass++;
+    } else {
+        printf("  FAIL | %s:%d | cleanup_failure | case=%s | %s | errno=%d (%s)\n",
+               file, line, __test_name, msg, error,
+               error != 0 ? strerror(error) : "no errno reported");
+        __fail++;
+        __cleanup_failure++;
+    }
+    errno = error;
+}
 
-#define TEST_DONE()                                                     \
+/* Use msg to identify the resource and the cleanup operation. The condition
+ * runs once; errno from that evaluation survives the diagnostic. Clear stale
+ * errno before checking a postcondition that does not set it, or supply the
+ * saved errno of a cleanup operation whose result was already evaluated. */
+#define CHECK_CLEANUP(cond, msg) do {                                   \
+    int __cleanup_ok = !!(cond);                                        \
+    int __cleanup_errno = errno;                                        \
+    test_check_cleanup(__cleanup_ok, (msg), __cleanup_errno,             \
+                       __FILE__, __LINE__);                             \
+} while (0)
+
+/* TEST_START labels a scenario without resetting the cumulative counters.
+ * The name must remain valid through its cleanup checks. */
+#define TEST_START(name) do {                                           \
+    __test_name = (name);                                               \
+    printf("================================================\n");      \
+    printf("  TEST: %s\n", __test_name);                                 \
+    printf("  FILE: %s\n", __FILE__);                                    \
+    printf("================================================\n");      \
+} while (0)
+
+#define TEST_DONE() do {                                                \
     printf("------------------------------------------------\n");       \
-    printf("  DONE: %d pass, %d fail\n", __pass, __fail);               \
+    printf("  DONE: %d pass, %d fail\n", __pass, __fail);                \
+    if (__cleanup_failure > 0) {                                        \
+        printf("  cleanup_failure=%d\n", __cleanup_failure);            \
+    }                                                                   \
     printf("================================================\n\n");     \
-    return __fail > 0 ? 1 : 0
+    return __cleanup_failure > 0 ? STARRY_TEST_STATUS_CLEANUP_FAILED :   \
+           __fail > 0 ? STARRY_TEST_STATUS_FAIL : STARRY_TEST_STATUS_PASS; \
+} while (0)

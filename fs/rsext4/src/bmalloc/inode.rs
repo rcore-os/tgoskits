@@ -75,6 +75,11 @@ impl InodeAllocator {
         Ok(())
     }
 
+    /// Returns the inode bitmap's allocation state for `inode_in_group`.
+    ///
+    /// Despite the historical method name, `true` means the inode is allocated
+    /// and `false` means it is free. Returns an invalid-input error when the
+    /// index or bitmap bounds are outside the group geometry.
     pub fn inode_is_free(
         &self,
         bitmap_data: &mut [u8],

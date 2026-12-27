@@ -32,7 +32,7 @@ impl HostPortPassthrough {
     }
 
     fn end(&self) -> Port {
-        Port::new(self.base.number() + self.length - 1)
+        Port::new(self.base.number() + (self.length - 1))
     }
 
     fn contains(&self, port: Port) -> bool {
@@ -246,6 +246,8 @@ mod tests {
             }]
         );
         assert_eq!(dev.end(), Port::new(0x607f));
+        let high = HostPortPassthrough::new(0xfff8, 8).unwrap();
+        assert!(high.contains(Port::new(u16::MAX)));
     }
 
     #[test]

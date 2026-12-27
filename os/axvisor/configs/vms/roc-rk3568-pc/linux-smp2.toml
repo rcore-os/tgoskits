@@ -30,10 +30,9 @@ dtb_load_addr = 0x8000_0000
 cmdline = "storagemedia=emmc androidboot.storagemedia=emmc androidboot.mode=normal androidboot.verifiedbootstate=orange rw rootwait earlycon=uart8250,mmio32,0xfe660000 console=ttyS2,1500000 root=PARTLABEL=rootfs rootfstype=ext4 overlayroot=device:dev=PARTLABEL=userdata,fstype=ext4,mkfs=1 coherent_pool=1m systemd.gpt_auto=0 cgroup_enable=memory swapaccount=1 swiotlb=0x10000 net.ifnames=0"
 # The file path of the device tree blob (DTB).
 # dtb_path = "/path/to/dtb"
-# Memory regions with format (`base_paddr`, `size`, `flags`, `map_type`).
-# For `map_type`, 0 means `MAP_ALLOC`, 1 means `MAP_IDENTICAL`, 2 means `MAP_RESERVED`.
+
 memory_regions = [
-  [0x8000_0000, 0x6000_0000, 0x7, 1], # System RAM 1G MAP_IDENTICAL
+  { size = 0x6000_0000, placement = "identity" },
 ]
 
 #
@@ -43,4 +42,6 @@ memory_regions = [
 # Physical-device selection. Virtual platform devices are machine-owned.
 [devices]
 passthrough = []
-disabled = []
+# The firmware splash and color LUT belong to the host boot display.
+# This serial guest has no grant for either reserved-memory region.
+disabled = [{ path = "/display-subsystem" }]

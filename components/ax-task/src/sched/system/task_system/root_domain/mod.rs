@@ -21,7 +21,7 @@ use crate::{
     },
 };
 
-/// The scheduler-wide owner corresponding to Linux `struct root_domain`.
+/// The owner of scheduling state shared by one CPU partition.
 ///
 /// Runqueues remain the physical owner of runnable entities and local
 /// `this_bw`/`running_bw`. This object owns facts shared by those runqueues:
@@ -146,7 +146,12 @@ pub(super) struct DeadlineBandwidthRebuild {
 
 impl RootDomain {
     pub(super) fn new(config: TaskSystemConfig, runqueues: Vec<Arc<CpuRemote>>) -> Self {
-        debug_assert_eq!(config.cpu_count(), runqueues.len());
+        debug_assert!(runqueues.is_sorted_by_key(|remote| remote.owner()));
+        debug_assert!(
+            runqueues
+                .iter()
+                .all(|remote| remote.owner().as_usize() < config.cpu_count())
+        );
         let deadline_max_bw_scaled =
             u64::from(config.deadline_cap_percent()) * DEADLINE_UTILIZATION_SCALE / 100;
         Self {
@@ -166,6 +171,17 @@ impl RootDomain {
         }
     }
 
+    pub(super) fn runqueues(&self) -> &[Arc<CpuRemote>] {
+        &self.runqueues
+    }
+
+    fn remote(&self, cpu: CpuId) -> Option<&CpuRemote> {
+        self.runqueues
+            .binary_search_by_key(&cpu, |remote| remote.owner())
+            .ok()
+            .map(|index| self.runqueues[index].as_ref())
+    }
+
     pub(super) fn rt_bandwidth(&self) -> &Arc<RootRtBandwidth> {
         &self.rt_bandwidth
     }
@@ -177,10 +193,9 @@ impl RootDomain {
         }
     }
 
-    /// Returns Linux `sd_llc_size` for the current flat root-domain model.
+    /// Approximates Linux `sd_llc_size` with this domain's online CPUs.
     ///
-    /// Cache topology is not published yet, so the highest shared-cache
-    /// domain is represented by all online CPUs. Before topology publication,
+    /// Cache topology is not published yet. Before topology publication,
     /// Linux likewise falls back to a factor of one.
     pub(super) fn fair_wake_domain_size(&self) -> u32 {
         self.online_count.load(Ordering::Acquire).max(1) as u32

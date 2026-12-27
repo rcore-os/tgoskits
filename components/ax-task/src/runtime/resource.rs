@@ -224,6 +224,8 @@ pub(crate) const fn scheduled_membarrier_state(
 }
 
 #[cfg(axtest)]
+/// Returns `task_membarrier_state` unless it has the kernel-thread sentinel identity,
+/// in which case `active_mm_state` is selected.
 pub const fn scheduled_membarrier_state_for_test(
     active_mm_state: AddressSpaceMembarrierState,
     task_membarrier_state: AddressSpaceMembarrierState,

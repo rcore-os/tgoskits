@@ -105,6 +105,7 @@ register_bitfields! [
 ];
 
 register_structs! {
+    /// PL011 memory-mapped register block.
     pub Pl011Registers {
         (0x000 => pub(super) uartdr: ReadWrite<u32, UARTDR::Register>),        // 数据寄存器（收发数据/错误标志）
         (0x004 => pub(super) uartrsr_ecr: ReadWrite<u32, UARTRSR_ECR::Register>), // 接收状态/错误清除寄存器

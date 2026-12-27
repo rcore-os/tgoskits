@@ -1,4 +1,4 @@
-//! Small ArceOS framebuffer facade contract, not a drawing demonstration.
+//! Native framebuffer and graphics completion contracts.
 use ax_std::os::arceos::api::display as api;
 
 pub fn run() -> crate::TestResult {
@@ -52,5 +52,42 @@ pub fn run() -> crate::TestResult {
         "framebuffer API discarded or corrupted CPU writes"
     );
     api::ax_framebuffer_flush().expect("framebuffer restoration failed");
+    check_timeline();
     Ok(())
+}
+
+/// Exercise the public fence publication path with a live task runtime.
+fn check_timeline() {
+    use core::num::NonZeroU64;
+
+    use ax_graphics::{FenceFailure, Timeline, TimelineError};
+
+    let timeline = Timeline::new();
+    let [first, second, future] = [4, 9, 12].map(|value| NonZeroU64::new(value).unwrap());
+    let canceled = timeline.observe(first).unwrap();
+    assert!(
+        matches!(timeline.issue(second), Err(TimelineError::UncommittedFuture(value)) if value == first)
+    );
+    timeline.cancel_future(first).unwrap();
+
+    let reader = timeline.observe(first).unwrap();
+    let early = timeline.issue(first).unwrap();
+    let late = timeline.issue(second).unwrap();
+    let later = timeline.observe(second).unwrap();
+    let pending = timeline.observe(future).unwrap();
+    late.complete(Err(FenceFailure::Device)).unwrap();
+    assert_eq!(later.fence().result(), None);
+    timeline.close();
+    assert_eq!(pending.fence().result(), Some(Err(FenceFailure::Canceled)));
+    assert_eq!(reader.fence().result(), None);
+    assert!(matches!(timeline.issue(future), Err(TimelineError::Closed)));
+
+    early.complete(Ok(())).unwrap();
+    assert_eq!(reader.fence().result(), Some(Ok(())));
+    assert_eq!(canceled.fence().result(), Some(Err(FenceFailure::Canceled)));
+    assert_eq!(later.fence().result(), Some(Err(FenceFailure::Device)));
+    assert_eq!(timeline.published_through(), second.get());
+    assert!(
+        matches!(timeline.observe(first), Err(TimelineError::Untracked(value)) if value == first)
+    );
 }

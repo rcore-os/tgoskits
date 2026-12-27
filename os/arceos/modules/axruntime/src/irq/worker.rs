@@ -17,6 +17,10 @@ pub struct FixedIrqWorkerSignal {
 }
 
 impl FixedIrqWorkerSignal {
+    /// Creates a dormant coalescing signal with no bound worker thread.
+    ///
+    /// The first call to [`Self::wait`] binds ownership to the calling worker;
+    /// later waits from a different thread return `InvalidConfiguration`.
     pub const fn new() -> Self {
         Self {
             doorbell: IrqWaitCell::new(),

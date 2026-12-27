@@ -11,14 +11,23 @@ pub const SIZE_CLASS_COUNT: usize = 9;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SizeClass {
+    /// Objects of 8 bytes.
     Bytes8    = 0,
+    /// Objects of 16 bytes.
     Bytes16   = 1,
+    /// Objects of 32 bytes.
     Bytes32   = 2,
+    /// Objects of 64 bytes.
     Bytes64   = 3,
+    /// Objects of 128 bytes.
     Bytes128  = 4,
+    /// Objects of 256 bytes.
     Bytes256  = 5,
+    /// Objects of 512 bytes.
     Bytes512  = 6,
+    /// Objects of 1024 bytes.
     Bytes1024 = 7,
+    /// Objects of 2048 bytes.
     Bytes2048 = 8,
 }
 

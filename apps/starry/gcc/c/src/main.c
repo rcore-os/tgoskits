@@ -45,27 +45,39 @@ static int write_file(const char *path, const char *data)
 }
 
 /*
- * Capture first line of a command's stdout into buf via popen().
- * Returns exit status (0-255) or -1 on error.
+ * Capture the first line (truncated to fit) and drain the pipe to EOF.
+ * Returns the exit code, 128 + signal on signal termination, or -1 on error.
  */
 static int capture(const char *cmd, char *buf, int bufsz)
 {
+    buf[0] = '\0';
     FILE *p = popen(cmd, "r");
     if (!p)
         return -1;
-    buf[0] = '\0';
-    if (!fgets(buf, bufsz, p)) {
-        pclose(p);
+    errno = 0;
+    if (!fgets(buf, bufsz, p))
         buf[0] = '\0';
+    /* Closing early can SIGPIPE the producer, including its exit path. */
+    char discard[4096];
+    while (!ferror(p) && fread(discard, 1, sizeof(discard), p) != 0)
+        ;
+    int read_errno = ferror(p) ? (errno ? errno : EIO) : 0;
+    int status = pclose(p);
+    if (read_errno) {
+        errno = read_errno;
         return -1;
     }
-    int status = pclose(p);
+    if (status == -1)
+        return -1;
     /* Strip trailing newlines */
     int len = (int)strlen(buf);
     while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
         buf[--len] = '\0';
     if (WIFEXITED(status))
         return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+        return 128 + WTERMSIG(status);
+    errno = EIO;
     return -1;
 }
 

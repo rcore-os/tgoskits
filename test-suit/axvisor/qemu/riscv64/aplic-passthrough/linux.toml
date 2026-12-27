@@ -1,0 +1,24 @@
+[base]
+id = 1
+name = "linux-aplic-passthrough"
+guest_type = "virtualized"
+cpu_num = 1
+# The guest hart ID is outside the two-CPU host topology.
+phys_cpu_ids = [2]
+phys_cpu_sets = [2]
+
+[kernel]
+# Identity placement relocates these offsets to the allocated RAM base.
+entry_point = 0x0020_0000
+kernel_path = "${workspace}/target/axbuild/images/qemu-riscv64/linux/linux-qemu"
+kernel_load_addr = 0x0020_0000
+dtb_path = "${workspace}/test-suit/axvisor/qemu/riscv64/aplic-passthrough/guest.dtb"
+dtb_load_addr = 0x0300_0000
+ramdisk_path = "${workspace}/target/axbuild/images/initramfs-riscv64-busybox.cpio.gz/initramfs-riscv64-busybox.cpio.gz"
+ramdisk_load_addr = 0x0400_0000
+cmdline = "console=ttyS0,115200 rdinit=/init devtmpfs.mount=1"
+# The physical block device uses identity-mapped RAM for DMA.
+memory_regions = [{ size = 0x2000_0000, placement = "identity" }]
+
+[devices]
+passthrough = [{ path = "/soc/virtio_mmio@10001000" }]

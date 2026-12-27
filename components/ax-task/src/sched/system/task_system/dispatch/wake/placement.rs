@@ -29,6 +29,7 @@ impl TaskSystem {
             WakeTargetSelection::SchedulerClass => {}
         }
         let policy = wakee.effective_policy_snapshot();
+        let domain = self.domain_of_thread(wakee.sched());
         if let SchedulePolicy::Fair { mode, .. } = policy {
             let waker = waker.or_else(|| {
                 Some(CpuId::new(unsafe {
@@ -46,11 +47,12 @@ impl TaskSystem {
                         current.runtime_core().record_wakee_and_is_wide(
                             wakee,
                             task_runtime::monotonic_now(),
-                            self.root_domain.fair_wake_domain_size(),
+                            domain.fair_wake_domain_size(),
                         )
                     })
             };
             return self.select_fair_wake_cpu(FairWakeContext {
+                domain,
                 affinity: &sched.affinity.affinity,
                 waker,
                 previous,
@@ -87,6 +89,7 @@ impl TaskSystem {
         self.select_priority_cpu(
             policy,
             entity.as_ref().map(|active| active.entity()),
+            domain,
             &sched.affinity.affinity,
             // Linux enters select_task_rq_{rt,dl} with p->wake_cpu. The
             // current waker is not an implicit placement override for these
@@ -143,7 +146,7 @@ impl TaskSystem {
                     .get(cpu.as_usize())
                     .is_some_and(|remote| remote.accepts_placement() && remote.is_scheduler_ready())
         };
-        self.root_domain
+        self.domain_of_cpu(target)
             .find_lowest_rt_cpu(priority, affinity, None, accepts)
             .is_some()
     }
@@ -198,6 +201,7 @@ impl TaskSystem {
     /// load tie toward that CPU before the same idle-sibling stage.
     pub(super) fn select_fair_wake_cpu(&self, context: FairWakeContext<'_>) -> Option<CpuId> {
         let FairWakeContext {
+            domain,
             affinity,
             waker,
             previous,
@@ -242,7 +246,7 @@ impl TaskSystem {
                 }))
             }
             (Some(cpu), _) | (_, Some(cpu)) => Some(cpu),
-            (None, None) => self.select_fair_active_cpu(affinity, None),
+            (None, None) => self.select_fair_active_cpu(domain, affinity, None),
         }?;
         Some(self.select_fair_idle_sibling(affinity, previous, target, wakee_is_idle))
     }

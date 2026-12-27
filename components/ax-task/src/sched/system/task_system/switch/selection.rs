@@ -92,7 +92,7 @@ impl TaskSystem {
             )
         };
         if transaction.has_pushable_class_tasks(SchedulingClass::Realtime) {
-            self.root_domain
+            self.domain_of_cpu(owner)
                 .start_rt_deadline_push_from(RootDomainPushClass::Realtime, owner);
         }
         queued
@@ -134,7 +134,8 @@ impl TaskSystem {
         if let Some(class) = super::balance::push_class_for_policy(next_policy)
             && transaction.has_pushable_class_tasks(class.scheduling_class())
         {
-            self.root_domain.start_rt_deadline_push_from(class, owner);
+            self.domain_of_cpu(owner)
+                .start_rt_deadline_push_from(class, owner);
         }
 
         let thread = match queued {

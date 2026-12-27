@@ -14,7 +14,7 @@ ramdisk_load_addr = 0x5000_0000
 cmdline = "earlycon=uart8250,mmio32,0xfeb50000 cpuidle.off=1 rodata=off cma=128M rdinit=/init loglevel=7 HOME=/root USER=root HOSTNAME=starry-ivshmem"
 dtb_load_addr = 0x4000_0000
 
-memory_regions = [[0x4000_0000, 0x4000_0000, 0x7, 0]]
+memory_regions = [{ gpa = 0x4000_0000, size = 0x4000_0000 }]
 
 [devices]
 passthrough = []

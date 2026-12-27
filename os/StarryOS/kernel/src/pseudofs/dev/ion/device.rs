@@ -2,7 +2,6 @@
 
 use alloc::sync::Arc;
 
-use ax_memory_addr::PhysAddrRange;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use sg2002_tpu::ion::{
     IonAllocData, IonBufferManager, IonFdData, IonHandle, IonHandleData, IonHeapData,
@@ -14,7 +13,10 @@ use super::global_ion_buffer_manager;
 use crate::{
     StarryError, StarryResult,
     device::DeviceDriver,
-    file::{add_file_like, ion::IonBufferFile},
+    file::{
+        FileDescriptor, FileDescriptorReservation,
+        ion::{IonBufferFile, ion_mapping},
+    },
     mm::{SharedMapping, VmMutPtr, VmPtr},
 };
 
@@ -75,23 +77,22 @@ impl IonDevice {
             .heap_manager
             .alloc_buffer(alloc_data.len as usize, 1, heap_type)?;
 
-        // 注册缓冲区（全局表保持一份强引用，供后续查找）
-        self.buffer_manager.register_buffer(buffer.clone())?;
-
-        // 创建 IonBufferFile 并在 fd 表中保有另一份强引用：
-        // 只要 fd 未关闭，物理页就不会被归还。
-        let phys_addr = buffer.dma_addr().as_u64() as usize;
+        let reservation = FileDescriptorReservation::new()?;
+        let fd = reservation.fd();
+        let phys_addr = buffer.dma_addr().as_u64();
         let handle = buffer.handle.as_u32();
-        let ion_file = IonBufferFile::new(buffer.clone());
-        let fd = add_file_like(alloc::sync::Arc::new(ion_file), false)
-            .map_err(|_| StarryError::TooManyOpenFiles)?;
-
-        // 返回结果
+        self.buffer_manager.register_buffer(buffer.clone())?;
+        // Until copyout succeeds, dropping the file removes the registered
+        // handle and dropping the reservation returns the unpublished slot.
+        let file = Arc::try_new(IonBufferFile::new(buffer)).map_err(|_| StarryError::NoMemory)?;
         let mut result_data = alloc_data;
         result_data.fd = fd as u32;
-        result_data.paddr = phys_addr as u64;
-
+        result_data.paddr = phys_addr;
         (user_ptr as *mut IonAllocData).vm_write(current, result_data)?;
+        reservation.install(FileDescriptor {
+            inner: file,
+            cloexec: false,
+        });
 
         info!(
             "Allocated Ion buffer: fd={}, handle={}, phys_addr=0x{:x}, size={}",
@@ -288,35 +289,8 @@ impl DeviceDriver for IonDevice {
     }
 
     fn shared_mapping(&self, offset: u64, _length: u64) -> Option<SharedMapping> {
-        // offset 被用作 Ion buffer 的 handle
-        let handle = IonHandle(offset as u32);
-
-        match self.buffer_manager.get_buffer(handle) {
-            Ok(buffer) => {
-                // 获取缓冲区的物理地址
-                let phys_addr = buffer.dma_addr().as_u64() as usize;
-                let size = buffer.size;
-
-                debug!(
-                    "Ion mmap: handle={}, phys_addr=0x{:x}, size={}",
-                    offset, phys_addr, size
-                );
-
-                Some(SharedMapping::linear(
-                    PhysAddrRange::from_start_size(ax_memory_addr::PhysAddr::from(phys_addr), size),
-                    None,
-                    crate::mm::OffsetMode::Resolved,
-                    true,
-                ))
-            }
-            Err(e) => {
-                warn!(
-                    "Ion mmap failed: cannot find buffer with handle {}: {:?}",
-                    offset, e
-                );
-                None
-            }
-        }
+        let handle = IonHandle(u32::try_from(offset).ok()?);
+        self.buffer_manager.get_buffer(handle).ok().map(ion_mapping)
     }
 }
 

@@ -183,7 +183,7 @@ VM 配置定义每个 Guest 的资源分配与运行参数，包括 CPU 数量�
 | `[kernel]` | entry point、image location、kernel path、load address、memory regions |
 | `[devices]` | 结构化的 `passthrough` 与 `disabled` 物理设备选择器 |
 
-中断控制器、定时器和固件接口由架构创建；默认串口优先由 host FDT/ACPI 派生并以 machine profile 兜底。普通虚拟设备通过 `[[devices.virtual]]` 的 `id + model + options` 交给代码 catalog 创建 dyn model，`console0` 可按 ID 覆盖型号和语义参数，但配置始终不填写地址或中断号。`virtualized` 客户机只映射显式选择的物理设备；`passthrough` 客户机默认选择全部 guest-assignable 物理设备，再按最终解析后设备图为 RAM、禁用设备、宿主物理 UART、host replacement 和虚拟设备打孔。解析器只保留数字 `vm_type` 的只读兼容入口，序列化与 schema 统一使用 `guest_type`；`emu_devices`、裸地址/IRQ 和 `interrupt_mode` 等已移除字段会被拒绝。
+中断控制器、定时器和固件接口由架构创建；默认串口优先由 host FDT/ACPI 派生并以 machine profile 兜底。普通虚拟设备通过 `[[devices.virtual]]` 的 `id + model + options` 交给代码 catalog 创建 dyn model，`console0` 可按 ID 覆盖型号和语义参数，但配置始终不填写地址或中断号。`virtualized` 客户机只映射显式选择的物理设备；`passthrough` 客户机继承可申请的宿主设备基线，再按配置排除或替换。两种 profile 都从空 Stage-2 开始，最终图中真正授权的资源才建立映射。解析器只保留数字 `vm_type` 的只读兼容入口，序列化与 schema 统一使用 `guest_type`；`emu_devices`、裸地址/IRQ 和 `interrupt_mode` 等已移除字段会被拒绝。
 
 ## 关键执行流程
 

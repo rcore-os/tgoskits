@@ -1154,3 +1154,190 @@ fn map_page_rejects_page_size_missing_from_table_levels() {
     ));
     assert!(!page_table.is_mapped(VirtAddr::from_usize(0x20_0000)));
 }
+
+/// AArch64 4 KiB granule geometry: level 3 is the largest block descriptor.
+const GIB_1: usize = 1024 * MB;
+
+fn kernel_leaf_flags() -> MappingFlags {
+    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE
+}
+
+#[test]
+fn leaf_capped_linear_mapping_bounds_a_gib_block_to_two_mib_blocks() {
+    let config = PteImpl::kernel_mode_config();
+    let start = VirtAddr::from_usize(2 * GIB_1);
+    let paddr = PhysAddr::from_usize(6 * GIB_1);
+    let size = GIB_1 + 3 * 0x1000;
+
+    let mut unbounded = PageTable::<T4kL4, Fram4k>::new(Fram4k).unwrap();
+    unbounded
+        .map_linear_pages(start, paddr, size, config, true)
+        .unwrap();
+    let (mapped, leaf_config, leaf_size) = unbounded.query(start + MB).unwrap();
+    assert_eq!((mapped, leaf_size), (paddr + MB, GIB_1));
+    assert_eq!(MappingFlags::from(leaf_config), kernel_leaf_flags());
+
+    let mut capped = PageTable::<T4kL4, Fram4k>::new(Fram4k).unwrap();
+    capped
+        .map_linear_pages_with_leaf_limit(start, paddr, size, config, 2 * MB)
+        .unwrap();
+    for offset in [0, MB, GIB_1 - 0x1000] {
+        let (mapped, leaf_config, leaf_size) = capped.query(start + offset).unwrap();
+        assert_eq!(
+            (mapped, leaf_size),
+            (paddr + offset, 2 * MB),
+            "block offset {offset:#x}"
+        );
+        assert_eq!(
+            MappingFlags::from(leaf_config),
+            kernel_leaf_flags(),
+            "attributes must not change at offset {offset:#x}"
+        );
+    }
+    for offset in [GIB_1, GIB_1 + 0x1000, GIB_1 + 0x2000] {
+        let (mapped, leaf_config, leaf_size) = capped.query(start + offset).unwrap();
+        assert_eq!(
+            (mapped, leaf_size),
+            (paddr + offset, 0x1000),
+            "edge offset {offset:#x}"
+        );
+        assert_eq!(
+            MappingFlags::from(leaf_config),
+            kernel_leaf_flags(),
+            "attributes must not change at edge offset {offset:#x}"
+        );
+    }
+}
+
+#[test]
+fn leaf_limit_rejects_sizes_the_walker_cannot_represent() {
+    let mut page_table = PageTable::<T4kL4, Fram4k>::new(Fram4k).unwrap();
+    let config = MapConfig {
+        vaddr: VirtAddr::from_usize(MB),
+        paddr: PhysAddr::from_usize(MB),
+        size: MB,
+        pte: PteImpl::kernel_mode_config(),
+        allow_huge: true,
+        flush: false,
+    };
+
+    for limit in [0x800, 3 * MB / 2] {
+        assert!(matches!(
+            page_table.map_linear_pages_with_leaf_limit(
+                config.vaddr,
+                config.paddr,
+                config.size,
+                config.pte,
+                limit,
+            ),
+            Err(PagingError::InvalidSize { .. })
+        ));
+    }
+    assert!(!page_table.is_mapped(config.vaddr));
+}
+
+#[test]
+fn mapping_frame_budget_matches_real_child_tables() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct Budget(Arc<AtomicUsize>);
+
+    impl Budget {
+        fn new(frames: usize) -> Self {
+            Self(Arc::new(AtomicUsize::new(frames)))
+        }
+
+        fn remaining(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    impl FrameAllocator for Budget {
+        fn alloc_frame(&self) -> Option<PhysAddr> {
+            self.0
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .ok()?;
+            Fram4k.alloc_frame()
+        }
+
+        fn dealloc_frame(&self, frame: PhysAddr) {
+            Fram4k.dealloc_frame(frame);
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn phys_to_virt(&self, paddr: PhysAddr) -> *mut u8 {
+            Fram4k.phys_to_virt(paddr)
+        }
+    }
+
+    type Table = PageTable<T4kL3, Budget>;
+    let page = T4kL3::PAGE_SIZE;
+    let huge = 2 * MB;
+    let aligned = MapConfig {
+        vaddr: (4 * MB).into(),
+        paddr: (8 * MB).into(),
+        size: huge,
+        pte: MappingFlags::READ.into(),
+        allow_huge: true,
+        flush: false,
+    };
+    let partial = MapConfig {
+        size: huge - 1,
+        ..aligned
+    };
+    let mixed = MapConfig {
+        vaddr: (4 * MB - page).into(),
+        paddr: (8 * MB - page).into(),
+        size: huge + 2 * page,
+        ..aligned
+    };
+
+    for (mapping, frames, first_level) in [(aligned, 1, 2), (partial, 2, 1), (mixed, 3, 1)] {
+        let estimate = Table::mapping_table_frames(&mapping).unwrap();
+        assert_eq!(estimate, frames);
+
+        let budget = Budget::new(1 + estimate);
+        let mut table = Table::new(budget.clone()).unwrap();
+        table.map(&mapping).unwrap();
+        assert_eq!(budget.remaining(), 0);
+        assert_eq!(
+            table.translate_with_level(mapping.vaddr).unwrap().2,
+            first_level
+        );
+
+        let mut short = Table::new(Budget::new(estimate)).unwrap();
+        assert_eq!(short.map(&mapping), Err(PagingError::NoMemory));
+    }
+
+    let adjacent = MapConfig {
+        vaddr: (4 * MB - 2 * page).into(),
+        paddr: (8 * MB - 2 * page).into(),
+        size: page,
+        ..aligned
+    };
+    let estimates = Table::mapping_table_frames(&mixed).unwrap()
+        + Table::mapping_table_frames(&adjacent).unwrap();
+    let budget = Budget::new(1 + estimates);
+    let mut table = Table::new(budget.clone()).unwrap();
+    table.map(&mixed).unwrap();
+    table.map(&adjacent).unwrap();
+    assert_eq!(
+        budget.remaining(),
+        Table::mapping_table_frames(&adjacent).unwrap()
+    );
+    for (vaddr, paddr, level) in [
+        (adjacent.vaddr, adjacent.paddr, 1),
+        (mixed.vaddr, mixed.paddr, 1),
+        (aligned.vaddr, aligned.paddr, 2),
+        ((6 * MB).into(), (10 * MB).into(), 1),
+    ] {
+        let (mapped, _, actual_level) = table.translate_with_level(vaddr).unwrap();
+        assert_eq!((mapped, actual_level), (paddr, level));
+    }
+}

@@ -1,7 +1,9 @@
 use alloc::{sync::Arc, vec::Vec};
+use core::ops::Range;
 
-use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
-use rdrive::{DriverGeneric, KError};
+use ax_sync::{RawSpinLock, RawSpinLockGuard};
+use mmio_api::MmioRaw;
+use rdrive::{DriverGeneric, KError, probe::OnProbeError};
 use rockchip_soc::{
     ClkId, ClockAssignmentProtection, ClockMmioWriteProtection, ClockOp, Cru, ResetOp, RstId,
 };
@@ -12,20 +14,114 @@ mod rk3588;
 
 type SharedCru = Arc<RawSpinLock<Cru>>;
 
-fn lock_cru(cru: &SharedCru) -> RawSpinLockUnpinnedGuard<'_, Cru> {
-    // SAFETY: CRU operations are serialized by the platform discovery/control
-    // path, which excludes same-CPU re-entry around register transactions.
-    unsafe { cru.lock_raw() }
+/// Maps the CRU window the driver keeps for its own bounded register access.
+///
+/// The returned handle carries the mapped physical base and size, so every
+/// access can be checked against the extent this owner actually mapped.
+fn iomap_window(addr: usize, size: usize) -> Result<MmioRaw, OnProbeError> {
+    axklib::mmio::ioremap_raw(addr.into(), size)
+        .map_err(|error| OnProbeError::Other(alloc::format!("{error:?}").into()))
+}
+
+/// Serializes every access to one CRU register block.
+///
+/// Probe-time and runtime callers share the same lock, including guest traps
+/// that contend with `get_rate`/`set_rate`/reset, so the acquisition has to
+/// keep the current CPU from being preempted while it spins rather than assume
+/// discovery-time exclusion. No CRU caller runs in hard IRQ context: the clock
+/// and reset users are probe or task paths, and the bounded PLL lock wait only
+/// spins on a register, so a preemption-disabling guard is the narrowest one
+/// that covers all of them.
+fn lock_cru(cru: &SharedCru) -> RawSpinLockGuard<'_, Cru> {
+    cru.lock()
+}
+
+/// Provider-owned register access to the CRU window the probe mapped.
+///
+/// The window is the probe's own `MmioRaw`, so its physical base and size are
+/// the owner mapping itself instead of a description. Every access re-checks
+/// that extent and the effective address alignment, then runs under the CRU
+/// lock that also serializes the host clock operations.
+struct CruWindowAccess {
+    window: Arc<MmioRaw>,
+    inner: SharedCru,
+}
+
+impl rdif_clk::OwnedMmioWindow for CruWindowAccess {
+    fn base(&self) -> usize {
+        self.window.phys_addr().as_usize()
+    }
+
+    fn length(&self) -> usize {
+        self.window.size()
+    }
+
+    fn read(&self, offset: usize, width: rdif_clk::RegisterWidth) -> Result<u64, KError> {
+        checked_window_access(&self.window, offset, width)?;
+        let _cru = lock_cru(&self.inner);
+        // One typed access per width, so the volatile dereference and the
+        // checked width always describe the same transfer size.
+        Ok(match width {
+            rdif_clk::RegisterWidth::Byte => u64::from(self.window.read::<u8>(offset)),
+            rdif_clk::RegisterWidth::Word => u64::from(self.window.read::<u16>(offset)),
+            rdif_clk::RegisterWidth::Dword => u64::from(self.window.read::<u32>(offset)),
+            rdif_clk::RegisterWidth::Qword => self.window.read::<u64>(offset),
+        })
+    }
+
+    fn write(
+        &self,
+        offset: usize,
+        width: rdif_clk::RegisterWidth,
+        value: u64,
+    ) -> Result<(), KError> {
+        checked_window_access(&self.window, offset, width)?;
+        let _cru = lock_cru(&self.inner);
+        match width {
+            rdif_clk::RegisterWidth::Byte => self.window.write(offset, value as u8),
+            rdif_clk::RegisterWidth::Word => self.window.write(offset, value as u16),
+            rdif_clk::RegisterWidth::Dword => self.window.write(offset, value as u32),
+            rdif_clk::RegisterWidth::Qword => self.window.write(offset, value),
+        }
+        Ok(())
+    }
+}
+
+fn checked_window_access(
+    window: &MmioRaw,
+    offset: usize,
+    width: rdif_clk::RegisterWidth,
+) -> Result<(), KError> {
+    let size = width.size();
+    let end = offset.checked_add(size).ok_or(KError::BadAddr(offset))?;
+    if end > window.size() {
+        return Err(KError::BadAddr(offset));
+    }
+    // `offset` alone is not enough: the mapped window base decides whether the
+    // effective address is naturally aligned for this width.
+    let effective = (window.as_ptr() as usize)
+        .checked_add(offset)
+        .ok_or(KError::BadAddr(offset))?;
+    if !effective.is_multiple_of(size) {
+        return Err(KError::BadAddr(offset));
+    }
+    Ok(())
 }
 
 pub struct ClkDrv {
     name: &'static str,
     inner: SharedCru,
+    /// The CRU window the probe mapped; `Cru` keeps the derived pointer.
+    window: Arc<MmioRaw>,
 }
 
 impl ClkDrv {
-    pub fn new(name: &'static str, cru: SharedCru) -> Self {
-        Self { name, inner: cru }
+    pub fn new(name: &'static str, cru: SharedCru, window: MmioRaw) -> Self {
+        Self {
+            name,
+            inner: cru,
+            window: Arc::new(window),
+        }
     }
 }
 
@@ -89,6 +185,34 @@ impl rdif_clk::Interface for ClkDrv {
                     .map(clock_mmio_write_protection)
                     .collect()
             })
+    }
+
+    fn assignment_mmio_window(
+        &self,
+        ids: &[rdif_clk::ClockId],
+        requested: Range<usize>,
+    ) -> Option<rdif_clk::SharedWindowGrant> {
+        let mut protections = Vec::new();
+        {
+            let cru = lock_cru(&self.inner);
+            for id in ids {
+                protections.extend(
+                    cru.assignment_mmio_write_protection(clock_id(*id))?
+                        .into_iter()
+                        .map(clock_mmio_write_protection),
+                );
+            }
+        }
+        if protections.is_empty() {
+            return Some(rdif_clk::SharedWindowGrant::Unmediated);
+        }
+
+        let window = Arc::new(CruWindowAccess {
+            window: Arc::clone(&self.window),
+            inner: Arc::clone(&self.inner),
+        });
+        rdif_clk::ClockMmioGrant::narrowed(window, requested, protections)
+            .map(rdif_clk::SharedWindowGrant::Granted)
     }
 }
 

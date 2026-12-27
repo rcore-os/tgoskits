@@ -27,7 +27,7 @@
 | `arch` | 按目标架构选择 GIC、PLIC、LoongArch 中断控制器或 x86 APIC 后端 |
 | `platform` | 从固件信息导出运行时平台名 |
 | `cpu` | 优先读取内核 CPU-local 状态，并在早期回退到 `someboot` |
-| `console_device_id`、`ConsoleDeviceIdError` | 从 crate 根导出控制台解析结果：解析 `console=`、ACPI SPCR 和 FDT `stdout-path` 后返回控制台 `DeviceId` |
+| `console_device_id`、`ConsoleDeviceIdError` | 从 crate 根导出控制台解析结果：解析 `console=`、ACPI SPCR 和 FDT `stdout-path` 后返回 `ConsoleSelection`，携带设备 ID 或显式 ttyS 编号 |
 | `cache`、`rtc`、`timer` | 暴露 DMA 缓存维护、固件时钟和体系结构定时能力 |
 
 `irq::begin_irq(raw)` 返回的 `ActiveIrq` 必须在中断分发期间保持存活；其析构负责架构相关的结束操作。调用方不应自行复制控制器 EOI 或重新推导固件中断号。

@@ -32,6 +32,7 @@ pub enum DeviceEvent {
 pub enum RxOutcome {
     /// The frame was written into a guest buffer.
     Delivered {
+        /// Ethernet frame bytes written, excluding the virtio-net header.
         frame_len: usize,
         /// Whether the used-ring update requires a guest interrupt.
         notify: bool,
@@ -89,7 +90,7 @@ impl<B: NetworkBackend, T: GuestMemoryAccessor + Clone> VirtioMmioNetDevice<B, T
             state,
             mac: net_config.mac,
             mtu: net_config.mtu,
-            link: Mutex::new(net_config.link),
+            link: Mutex::new_initialized(net_config.link),
             backend,
             accessor,
         })

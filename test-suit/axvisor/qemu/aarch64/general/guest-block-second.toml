@@ -14,7 +14,7 @@ ramdisk_path = "${workspace}/target/axbuild/images/initramfs-aarch64-busybox.cpi
 ramdisk_load_addr = 0x8400_0000
 cmdline = "console=ttyAMA0 earlycon rdinit=/init devtmpfs.mount=1"
 memory_regions = [
-    [0x8000_0000, 0x4000_0000, 0x7, 0],
+    { gpa = 0x8000_0000, size = 0x4000_0000 },
 ]
 
 [devices]

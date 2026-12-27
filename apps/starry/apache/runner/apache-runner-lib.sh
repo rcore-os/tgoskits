@@ -4,7 +4,9 @@ APACHE_RUNNER_TIMEOUT_CMD=
 APACHE_RUNNER_SLEEP_CMD=
 APACHE_RUNNER_PORTS="8080"
 APACHE_RUNNER_PKGS_SENTINEL="/tmp/apache-pkgs-installed"
-APACHE_RUNNER_PKGS="apache2 apache2-utils curl busybox-extras procps netcat-openbsd coreutils"
+# netcat-openbsd supplies nc. The unused busybox-extras would force a matching
+# BusyBox upgrade, replacing the shell used by apk's pre-install scripts.
+APACHE_RUNNER_PKGS="apache2 apache2-utils curl procps netcat-openbsd coreutils"
 
 apache_runner_log() { printf 'APACHE_RUNNER_LOG: %s\n' "$*"; }
 
@@ -162,7 +164,12 @@ apache_runner_ensure_packages() {
     elif [ -n "${APACHE_APP_DIR:-}" ] && [ -f "$APACHE_APP_DIR/runner/apache-alpine-mirror.sh" ]; then
         . "$APACHE_APP_DIR/runner/apache-alpine-mirror.sh"
     fi
-    apache_apk_add_with_fallback $APACHE_RUNNER_PKGS || return 1
+    apache_apk_add_with_fallback $APACHE_RUNNER_PKGS || return $?
+    # Alpine's apache2 pre-install suppresses adduser/addgroup diagnostics.
+    if [ "$(id -gn apache)" != apache ] || ! id -Gn apache | grep -qw www-data; then
+        apache_runner_log "apache must have primary group apache and membership in www-data"
+        return 1
+    fi
     touch "$APACHE_RUNNER_PKGS_SENTINEL"
 }
 

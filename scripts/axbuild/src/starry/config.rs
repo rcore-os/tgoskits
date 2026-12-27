@@ -96,8 +96,12 @@ impl crate::build::BuildConfiguration for StarryConfig {
     }
 }
 
-/// Export a fully expanded recipe, then select the written file for later commands.
-pub(crate) fn write_defconfig(workspace_root: &Path, name: &str) -> anyhow::Result<PathBuf> {
+/// Export a recipe. Only the default destination selects it for later commands.
+pub(crate) fn write_defconfig(
+    workspace_root: &Path,
+    name: &str,
+    output: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
     use crate::context::{
         STARRY_PACKAGE, StarryCommandSnapshot, snapshot_path_value, starry_arch_for_target_checked,
     };
@@ -109,6 +113,10 @@ pub(crate) fn write_defconfig(workspace_root: &Path, name: &str) -> anyhow::Resu
     let config = preset.materialize();
     config.validate()?;
     config.validate_resources(workspace_root)?;
+    if let Some(path) = output {
+        crate::context::export_config_only(path, &config)?;
+        return Ok(path.to_owned());
+    }
     let target = preset.common.board.target;
     let path =
         crate::build::default_build_info_path_in_workspace(workspace_root, STARRY_PACKAGE, target);
@@ -141,7 +149,19 @@ mod tests {
             ..Default::default()
         };
         previous.store(root.path()).unwrap();
-        let path = write_defconfig(root.path(), preset.name).unwrap();
+        let standalone = root.path().join("experiment/build.toml");
+        write_defconfig(root.path(), preset.name, Some(&standalone)).unwrap();
+        let original = fs::read(&standalone).unwrap();
+        assert_eq!(
+            StarryCommandSnapshot::load(root.path()).unwrap().smp,
+            Some(7)
+        );
+        fs::write(&standalone, "user edits").unwrap();
+        assert!(write_defconfig(root.path(), preset.name, Some(&standalone)).is_err());
+        assert_eq!(fs::read(&standalone).unwrap(), b"user edits");
+
+        let path = write_defconfig(root.path(), preset.name, None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
         let exported: StarryConfig = crate::build::load_build_config(&path).unwrap();
         assert_eq!(exported, preset.materialize());
         let selected = StarryCommandSnapshot::load(root.path()).unwrap();
@@ -158,13 +178,13 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         fs::write(path.join("unchanged"), "sentinel").unwrap();
-        assert!(write_defconfig(root.path(), preset.name).is_err());
+        assert!(write_defconfig(root.path(), preset.name, None).is_err());
         assert_eq!(fs::read(&snapshot_path).unwrap(), saved_snapshot);
         assert_eq!(
             fs::read_to_string(path.join("unchanged")).unwrap(),
             "sentinel"
         );
-        assert!(write_defconfig(root.path(), "unknown-synthetic-preset").is_err());
+        assert!(write_defconfig(root.path(), "unknown-synthetic-preset", None).is_err());
         assert_eq!(fs::read(snapshot_path).unwrap(), saved_snapshot);
     }
 }

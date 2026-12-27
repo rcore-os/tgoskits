@@ -9,6 +9,8 @@ use super::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::sched::system) struct PendingPolicyUpdate {
     pub(in crate::sched::system) policy: SchedulePolicy,
+    /// Checked before admission changes. Used only if the owner finds a sleeping task.
+    pub(in crate::sched::system) wait_deadline_ns: Option<u64>,
     pub(in crate::sched::system) reservation_scaled: u64,
     pub(in crate::sched::system) generation: u64,
 }
@@ -53,7 +55,18 @@ impl ThreadPolicyState {
             .update_generation
             .checked_add(1)
             .ok_or(TaskError::InvalidConfiguration)?;
+        let wait_deadline_ns = match policy {
+            SchedulePolicy::Deadline(dl) => Some(
+                crate::runtime::task_runtime::rq_clock_sample()
+                    .clock()
+                    .as_nanos()
+                    .checked_add(dl.deadline_ns())
+                    .ok_or(TaskError::InvalidConfiguration)?,
+            ),
+            _ => None,
+        };
         Ok(PendingPolicyUpdate {
+            wait_deadline_ns,
             policy,
             reservation_scaled,
             generation,

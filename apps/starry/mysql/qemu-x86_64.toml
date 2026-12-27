@@ -25,6 +25,6 @@ fail_regex = [
 timeout = 2400
 
 [[shell_check_steps]]
-shell_prefix = "root@starry:"
+shell_prefix = "# "
 shell_cmd = "/usr/bin/mysql-test.sh"
 success_regex = ["(?m)^MYSQL_TEST_PASSED\\s*$"]

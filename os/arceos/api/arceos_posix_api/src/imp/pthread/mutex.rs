@@ -37,6 +37,11 @@ impl PthreadMutex {
     }
 
     fn unlock(&self) -> PosixResult {
+        if !self.0.is_owned_by_current() {
+            return Err(PosixError::EPERM);
+        }
+        // SAFETY: only lock and try_lock acquire this private mutex. They
+        // forget one guard on success and never expose a borrow of its data.
         unsafe { self.0.force_unlock() };
         Ok(())
     }

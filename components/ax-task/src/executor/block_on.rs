@@ -7,8 +7,29 @@ use core::{
     time::Duration,
 };
 
-use super::LocalExecutor;
-use crate::{sync::WaitQueue, thread::current::current_thread_handle, time::MonotonicDeadline};
+use super::{ExecutorParkCondition, LocalExecutor};
+use crate::{
+    thread::{
+        TaskError,
+        current::{acquire_blocking_permit, current_thread_handle, park::wait_for_direct_wake},
+    },
+    time::MonotonicDeadline,
+};
+
+impl ExecutorParkCondition<'_> {
+    /// Sleeps on the executor's direct wake, without a second object queue.
+    /// The optional abort check must be non-blocking and must not reenter
+    /// the scheduler. Its publisher must also wake the executor thread.
+    pub fn park_until(
+        &self,
+        deadline: Option<MonotonicDeadline>,
+        abort: impl Fn() -> bool,
+    ) -> Result<(), TaskError> {
+        let permit = acquire_blocking_permit()?;
+        wait_for_direct_wake(&permit, deadline, || self.should_abort() || abort())?;
+        Ok(())
+    }
+}
 
 /// Error returned when a runtime-local future misses its monotonic deadline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -27,11 +48,12 @@ pub enum BlockOnError {
 pub fn block_on<F: IntoFuture>(future: F) -> F::Output {
     let thread = current_thread_handle()
         .unwrap_or_else(|error| panic!("future polling requires a scheduler thread: {error}"));
-    let wait = WaitQueue::new();
     let executor = LocalExecutor::new(thread.wake_handle())
         .unwrap_or_else(|error| panic!("future executor requires its owner thread: {error}"));
     let output = executor.run(future.into_future(), |condition| {
-        wait.wait_until(|| condition.should_abort());
+        condition
+            .park_until(None, || false)
+            .expect("executor park failed");
     });
     drop(executor);
     output
@@ -45,14 +67,15 @@ pub fn block_on_timeout<F: IntoFuture>(
 ) -> Result<F::Output, BlockOnError> {
     let thread = current_thread_handle()
         .unwrap_or_else(|error| panic!("future polling requires a scheduler thread: {error}"));
-    let wait = WaitQueue::new();
     let executor = LocalExecutor::new(thread.wake_handle())
         .unwrap_or_else(|error| panic!("future executor requires its owner thread: {error}"));
     let deadline = crate::runtime::task_runtime::monotonic_now().deadline_after(timeout);
     let mut future = pin!(future.into_future());
     let timed = poll_fn(|context| poll_until_deadline(future.as_mut(), context, deadline));
     let output = executor.run(timed, |condition| {
-        let _timed_out = wait.wait_until_deadline(deadline, || condition.should_abort());
+        condition
+            .park_until(Some(deadline), || false)
+            .expect("timed executor park failed");
     });
     drop(executor);
     output

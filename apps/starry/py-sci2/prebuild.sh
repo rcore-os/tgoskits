@@ -290,9 +290,12 @@ provision_conda() {
         echo "prebuild: running Miniforge installer (host x86_64) into $prefix ..."
         bash "$cache" -b -p "$prefix" >/dev/null
         echo "prebuild: conda install -c conda-forge full CPU sci+ML stack ..."
-        "$prefix/bin/conda" install -y -q -c conda-forge \
+        # Invoke the generated entry script through its prefix interpreter. A long staging
+        # prefix makes conda rewrite the install-time shebang to "#!/usr/bin/env python",
+        # which may resolve to an unrelated host interpreter before the guest rewrite below.
+        "$prefix/bin/python" "$prefix/bin/conda" install -y -q -c conda-forge \
             numpy numba llvmlite scipy sympy pandas scikit-learn matplotlib \
-            networkx statsmodels numexpr lxml >/dev/null 2>&1
+            networkx statsmodels numexpr lxml >/dev/null
     elif [[ "$arch" == aarch64 ]]; then
         # aarch64 conda: solve/build the prefix on the x86_64 build host with a throwaway host conda
         # (CONDA_SUBDIR=linux-aarch64 + conda create --platform), so no aarch64 emulation is needed -
@@ -303,23 +306,26 @@ provision_conda() {
         local xcache="$CONDA_DL/$xinst"
         [[ -x "$hostc/bin/conda" ]] || bash "$xcache" -b -p "$hostc" >/dev/null
         echo "prebuild: conda create --platform linux-aarch64 (native x86_64 solve) into $prefix ..."
-        CONDA_SUBDIR=linux-aarch64 "$hostc/bin/conda" create -y -q -p "$prefix" --platform linux-aarch64 \
+        # Use the throwaway prefix interpreter explicitly as well, so this path remains valid
+        # if CONDA_DL is moved to a prefix long enough to be replaced with /usr/bin/env.
+        CONDA_SUBDIR=linux-aarch64 "$hostc/bin/python" "$hostc/bin/conda" \
+            create -y -q -p "$prefix" --platform linux-aarch64 \
             -c conda-forge python=3.13 conda numpy numba llvmlite scipy sympy pandas scikit-learn \
-            matplotlib networkx statsmodels numexpr lxml >/dev/null 2>&1
+            matplotlib networkx statsmodels numexpr lxml >/dev/null
         printf 'subdir: linux-aarch64\n' > "$prefix/.condarc"
     else
         echo "prebuild: conda unavailable on $arch (upstream ships no installer); skipping" ; return 0
     fi
-    # Both provisioning paths bake the build-time prefix into every console-script shebang - the
-    # x86_64 installer bakes "$staging/opt/miniconda/bin/python", the aarch64 `conda create --platform`
-    # bakes the cache prefix path. Rewrite any "#!<prefix>/bin/pythonX.Y" shebang to the on-target
-    # /opt/miniconda so conda + entry-point scripts run on Starry regardless of how the prefix was made.
+    # Both provisioning paths bake the build-time prefix into console-script shebangs. Prefixes over
+    # conda.core.portability's 127-byte threshold are shortened to "#!/usr/bin/env python", which would
+    # select Alpine's interpreter because the guest runner pins PATH. Replace only the interpreter prefix
+    # and its boundary, preserving any trailing options, while leaving sh/perl wrappers alone.
     for d in bin condabin; do
         [[ -d "$prefix/$d" ]] || continue
         for f in "$prefix/$d"/*; do
             [[ -f "$f" && -w "$f" ]] || continue
             [[ "$(head -c2 "$f" 2>/dev/null)" == '#!' ]] || continue
-            sed -i "1s|^#![^ ]*/bin/\(python[0-9.]*\)$|#!$CONDA_ROOT/bin/\1|" "$f"
+            sed -i -E "1s~^#!([[:space:]]*/usr/bin/env[[:space:]]+|[[:space:]]*/[^[:space:]]*/bin/)(python([0-9]+(\.[0-9]+)?)?)([[:space:]]|\$)~#!$CONDA_ROOT/bin/\2\5~" "$f"
         done
     done
     stage_conda_glibc

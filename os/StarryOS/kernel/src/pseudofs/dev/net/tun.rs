@@ -11,12 +11,13 @@ use ax_net::{InterfaceKind, TunShared};
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use bytemuck::{Pod, Zeroable};
-use linux_raw_sys::general::CAP_NET_ADMIN;
+use linux_raw_sys::general::{CAP_NET_ADMIN, O_EXCL};
 
 use crate::{
     StarryError,
-    device::DeviceDriver,
+    device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
     mm::UserPtr,
+    namespace::NetNamespaceView,
     sync::{Mutex, RawSpinLock},
     task::UserTaskRef,
 };
@@ -36,6 +37,9 @@ const IFF_VNET_HDR: u16 = 0x4000;
 const IFF_TUN_EXCL: u16 = 0x8000;
 /// `TUN_FEATURES` this driver implements; `IFF_ONE_QUEUE` is a no-op in Linux.
 const TUN_FEATURES: u16 = IFF_NO_PI | IFF_ONE_QUEUE;
+const TUN_NODE_FLAGS: NodeFlags = NodeFlags::NON_CACHEABLE
+    .union(NodeFlags::STREAM)
+    .union(NodeFlags::PACKET);
 /// `TUN_FEATURES` Linux offers that are not implemented. Refusing them keeps a
 /// caller from assuming virtio headers or several queues.
 const UNSUPPORTED_FEATURES: u16 = IFF_VNET_HDR | IFF_MULTI_QUEUE | IFF_NAPI | IFF_NAPI_FRAGS;
@@ -76,12 +80,42 @@ struct Attachment {
 }
 
 pub(super) struct TunFile {
+    network: NetNamespaceView,
     attachment: RawSpinLock<Option<Attachment>>,
+}
+
+/// The inode names a clone device; attachments belong to its open descriptions.
+pub(super) struct TunDevice;
+
+impl DeviceDriver for TunDevice {
+    fn open_file(
+        &self,
+        _current: &UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> crate::StarryResult<DeviceOpenAction> {
+        let session = DeviceOpen::new(Arc::new(TunFile::new()), flags & O_EXCL != 0)?;
+        let file = crate::file::File::new_device(file, flags, session)?;
+        Ok(DeviceOpenAction::Session(Arc::new(file)))
+    }
+
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::BadFileDescriptor)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::BadFileDescriptor)
+    }
+
+    fn flags(&self) -> NodeFlags {
+        TUN_NODE_FLAGS
+    }
 }
 
 impl TunFile {
     pub(super) fn new() -> Self {
         Self {
+            network: NetNamespaceView::current(),
             attachment: RawSpinLock::new(None),
         }
     }
@@ -100,8 +134,12 @@ impl TunFile {
         if self.attachment.lock_irqsave().is_some() {
             return Err(VfsError::AlreadyExists);
         }
-        let attachment = attach(current, ifreq_name(&ifr)?, ifreq_flags(&ifr))?;
-        set_ifreq_name(&mut ifr, attachment.shared.name());
+        if !self.network.is_root() {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let attachment = attach(current, &self.network, ifreq_name(&ifr)?, ifreq_flags(&ifr))?;
+        let interface = ax_net::tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
+        set_ifreq_name(&mut ifr, &interface.name);
         *self.attachment.lock_irqsave() = Some(attachment);
         // As in Linux, a fault while copying the name back keeps the attachment.
         UserPtr::<Ifreq>::from(arg).write(current, ifr)?;
@@ -110,7 +148,8 @@ impl TunFile {
 
     fn get_iff(current: &UserTaskRef, arg: usize, attachment: &Attachment) -> VfsResult<usize> {
         let mut ifr = Ifreq::zeroed();
-        set_ifreq_name(&mut ifr, attachment.shared.name());
+        let interface = ax_net::tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
+        set_ifreq_name(&mut ifr, &interface.name);
         let kind = match attachment.kind {
             InterfaceKind::Tap => IFF_TAP,
             _ => IFF_TUN,
@@ -128,11 +167,16 @@ impl TunFile {
 }
 
 /// `tun_set_iff` for a single-queue device.
-fn attach(current: &UserTaskRef, name: &str, flags: u16) -> VfsResult<Attachment> {
+fn attach(
+    current: &UserTaskRef,
+    network: &NetNamespaceView,
+    name: &str,
+    flags: u16,
+) -> VfsResult<Attachment> {
     let existing = if name.is_empty() {
         None
     } else {
-        ax_net::interface_by_name(name)
+        network.interface_by_name(name)
     };
     let (shared, kind) = match existing {
         Some(interface) => {
@@ -147,14 +191,18 @@ fn attach(current: &UserTaskRef, name: &str, flags: u16) -> VfsResult<Attachment
             if flags & UNSUPPORTED_FEATURES != 0 {
                 return Err(VfsError::InvalidInput);
             }
-            let shared = ax_net::tun_shared_by_name(name).ok_or(VfsError::InvalidInput)?;
+            let shared = ax_net::tun_shared_by_id(interface.id).ok_or(VfsError::InvalidInput)?;
             if !shared.try_attach() {
                 return Err(VfsError::ResourceBusy);
             }
             (shared, kind)
         }
         None => {
-            if !current.as_thread().cred().has_cap(CAP_NET_ADMIN) {
+            if !current
+                .as_thread()
+                .cred()
+                .has_cap_in(&network.owner(), CAP_NET_ADMIN)
+            {
                 return Err(VfsError::OperationNotPermitted);
             }
             let kind = if flags & IFF_TUN != 0 {
@@ -289,7 +337,7 @@ impl DeviceDriver for TunFile {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::PACKET
+        TUN_NODE_FLAGS
     }
 
     fn close(&self, _exclusive: bool) {
@@ -301,7 +349,7 @@ impl DeviceDriver for TunFile {
         shared.detach();
         if !shared.is_persistent() {
             shared.mark_dying();
-            ax_net::destroy_tun(shared.name());
+            ax_net::destroy_tun(&shared);
         }
     }
 }

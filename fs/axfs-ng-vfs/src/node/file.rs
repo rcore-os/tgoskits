@@ -16,47 +16,110 @@ pub enum PreallocationMode {
 /// One storage or mapping operation applied to a regular-file byte range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileRangeOperation {
-    Allocate(PreallocationMode),
+    /// Reserve backing storage for the range according to the selected mode.
+    Allocate(
+        /// Whether allocation may extend the visible file size.
+        PreallocationMode,
+    ),
+    /// Deallocate the range while keeping its bytes readable as zero.
     PunchHole,
-    ZeroRange(PreallocationMode),
+    /// Zero the range according to the selected allocation mode.
+    ZeroRange(
+        /// Whether zeroing may extend the visible file size.
+        PreallocationMode,
+    ),
+    /// Remove the range and shift following file data left.
     CollapseRange,
+    /// Insert a hole at the range start and shift following file data right.
     InsertRange,
 }
 
 /// Allocation state of one file-to-device extent mapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileExtentState {
+    /// The extent contains initialized file data.
     Initialized,
+    /// The extent is preallocated but has not been written and reads as zero.
     Unwritten,
+    /// File data is stored inline in the inode rather than in an allocated block.
     Inline,
 }
 
 /// Mapping namespace selected for a file extent query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileExtentTarget {
+    /// The file's data mapping namespace.
     Data,
+    /// Storage used for the file's extended attributes.
     ExtendedAttributes,
 }
 
 /// One byte-addressed extent mapping returned by a filesystem backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileExtent {
+    /// Logical byte offset of the extent within the file.
     pub logical_start: u64,
+    /// Physical byte offset of the extent within the selected target.
     pub physical_start: u64,
+    /// Length of the extent in bytes.
     pub length: u64,
+    /// Allocation state of the mapped extent.
     pub state: FileExtentState,
+    /// Whether adjacent legacy indirect block mappings were merged.
     pub merged: bool,
 }
 
 /// Bounded result of a file extent query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileExtentMap {
+    /// Materialized extent records, truncated to the caller's limit when needed.
     pub extents: alloc::vec::Vec<FileExtent>,
+    /// Number of mappings reported by the query; may exceed `extents.len()` in count-only mode.
     pub mapped_extents: usize,
+    /// Whether the query reached the final mapping in the requested range.
     pub complete: bool,
 }
 
+bitflags::bitflags! {
+    /// Data access already authorized for one regular-file open.
+    ///
+    /// An empty mode preserves status-only opens. Path-only opens do not call
+    /// the open hook, and append or truncate does not add write access here.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct OpenAccess: u8 {
+        /// The description permits reads.
+        const READ = 1;
+        /// The description permits writes.
+        const WRITE = 2;
+    }
+}
+
+/// Byte-addressed regular-file operations implemented by filesystem backends.
 pub trait RegularFileOps: NodeOps {
+    /// Creates operations for one new open file description after access checks.
+    ///
+    /// The original location keeps pathname, mount and inode identity. New opens
+    /// get independent operations; duplicated handles share them. `None` keeps
+    /// inode-owned operations. Path-only opens never invoke this hook.
+    fn open(&self, _access: OpenAccess) -> VfsResult<Option<FileNode>> {
+        Ok(None)
+    }
+
+    /// Pins this native file's data owner without resolving a name.
+    ///
+    /// The returned node must be this exact object. Its native length, data,
+    /// writeback-policy and sync operations must use held state, never pathname
+    /// lookup, namespace mutation, or implicit copy-up. This does not certify
+    /// the filesystem's underlying device stack: a consumer that nests I/O must
+    /// separately retain and validate that stack's prepared backing leases.
+    ///
+    /// Layered files must first prepare their actual backing at a higher layer,
+    /// then pin that backing instead of returning a pathname-aware wrapper.
+    /// Unknown providers are deliberately unsupported.
+    fn pin_data(self: Arc<Self>) -> VfsResult<FileNode> {
+        Err(VfsError::OperationNotSupported)
+    }
+
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 
@@ -99,6 +162,7 @@ pub trait RegularFileOps: NodeOps {
     }
 }
 
+/// Shared handle to a regular file's backend operations.
 #[derive(Clone)]
 #[repr(transparent)]
 pub struct FileNode(Arc<dyn RegularFileOps>);
@@ -118,14 +182,19 @@ impl From<FileNode> for Arc<dyn NodeOps> {
 }
 
 impl FileNode {
+    /// Wraps the supplied regular-file operations in a cloneable node handle.
     pub fn new(ops: Arc<dyn RegularFileOps>) -> Self {
         Self(ops)
     }
 
+    /// Returns the underlying reference-counted operations object.
     pub fn inner(&self) -> &Arc<dyn RegularFileOps> {
         &self.0
     }
 
+    /// Downcasts the operations to a concrete backend type.
+    ///
+    /// Returns [`VfsError::InvalidInput`] when the node is not an instance of `T`.
     pub fn downcast<T: RegularFileOps>(self: &Arc<Self>) -> VfsResult<Arc<T>> {
         self.0
             .clone()

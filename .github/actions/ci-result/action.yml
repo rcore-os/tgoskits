@@ -24,11 +24,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Set up uv
-      uses: astral-sh/setup-uv@v6
-      with:
-        python-version: '3.13'
-
     - name: Render result
       shell: bash
       env:
@@ -49,4 +44,4 @@ runs:
         if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
           args+=(--summary-file "$GITHUB_STEP_SUMMARY")
         fi
-        uv run --python 3.13 --no-project python3 scripts/test/ci_result.py "${args[@]}"
+        python3 scripts/test/ci_result.py "${args[@]}"

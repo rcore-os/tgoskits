@@ -1,3 +1,6 @@
+//! Implementation of the `ax_input` device boundary on top of the portable
+//! RDIF input interface, including identity and error conversion.
+
 use alloc::{boxed::Box, string::String};
 
 use irq_framework::IrqId;
@@ -7,6 +10,7 @@ use crate::{
     AbsInfo, Event, EventType, InputDevice, InputDeviceId, InputError, InputIrqEvent, InputResult,
 };
 
+/// Adapter exposing a portable RDIF input interface as an `InputDevice`.
 pub struct RdifInputDevice {
     name: String,
     device: Box<dyn Interface>,
@@ -14,15 +18,18 @@ pub struct RdifInputDevice {
 }
 
 impl RdifInputDevice {
+    /// Wraps a boxed RDIF interface without an associated runtime IRQ.
     pub fn new(device: Box<dyn Interface>) -> Self {
         Self::new_with_irq(device, None)
     }
 
+    /// Wraps a boxed RDIF interface together with its resolved runtime IRQ.
     pub fn new_with_irq(device: Box<dyn Interface>, irq: Option<IrqId>) -> Self {
         let name = device.name().into();
         Self { name, device, irq }
     }
 
+    /// Boxes a concrete RDIF interface and wraps it as an `InputDevice`.
     pub fn from_interface(device: impl Interface + 'static) -> Self {
         Self::new(Box::new(device))
     }

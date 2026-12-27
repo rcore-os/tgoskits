@@ -661,42 +661,6 @@ where
         self.record_firmware_event(Self::FW_SFENCE_VMA_ASID_SENT_COUNTER);
     }
 
-    /// Record one guest-visible sent `HFENCE.GVMA` firmware event.
-    ///
-    /// This counts sent hypervisor guest-physical TLB flush requests that do
-    /// not include a VMID qualifier.
-    #[inline]
-    pub(crate) fn record_hfence_gvma_sent(&self) {
-        self.record_firmware_event(Self::FW_HFENCE_GVMA_SENT_COUNTER);
-    }
-
-    /// Record one guest-visible sent `HFENCE.GVMA` with VMID firmware event.
-    ///
-    /// This counts sent hypervisor guest-physical TLB flush requests that
-    /// include a VMID qualifier.
-    #[inline]
-    pub(crate) fn record_hfence_gvma_vmid_sent(&self) {
-        self.record_firmware_event(Self::FW_HFENCE_GVMA_VMID_SENT_COUNTER);
-    }
-
-    /// Record one guest-visible sent `HFENCE.VVMA` firmware event.
-    ///
-    /// This counts sent virtual-address TLB flush requests for a guest virtual
-    /// machine that do not include an ASID qualifier.
-    #[inline]
-    pub(crate) fn record_hfence_vvma_sent(&self) {
-        self.record_firmware_event(Self::FW_HFENCE_VVMA_SENT_COUNTER);
-    }
-
-    /// Record one guest-visible sent `HFENCE.VVMA` with ASID firmware event.
-    ///
-    /// This counts sent virtual-address TLB flush requests for a guest virtual
-    /// machine that include an ASID qualifier.
-    #[inline]
-    pub(crate) fn record_hfence_vvma_asid_sent(&self) {
-        self.record_firmware_event(Self::FW_HFENCE_VVMA_ASID_SENT_COUNTER);
-    }
-
     /// Increment a firmware counter if it is currently active.
     ///
     /// Firmware counters are purely virtual; they advance only when the vCPU

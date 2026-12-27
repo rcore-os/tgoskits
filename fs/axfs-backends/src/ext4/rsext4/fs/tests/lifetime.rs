@@ -92,6 +92,58 @@ fn unwrapped_inode_reference_prevents_reap_until_the_last_owner_is_dropped() {
 }
 
 #[test]
+fn freed_inode_number_does_not_carry_an_old_reap_into_its_next_allocation() {
+    let (filesystem, _) = test_filesystem(false);
+    let mut state = filesystem.lock();
+    let root = state.ext4.root_inode();
+    let create = |state: &mut Ext4State, name| {
+        state
+            .ext4
+            .create_regular_file(
+                MutationContext::new(0, 0, 0, 0),
+                root,
+                FileName::new(name).unwrap(),
+                FilePermissions::new(0o600).unwrap(),
+            )
+            .unwrap()
+            .number
+    };
+    let old = create(&mut state, b"old-orphan");
+    let removed = state
+        .ext4
+        .unlink(root, FileName::new(b"old-orphan").unwrap())
+        .unwrap();
+    assert!(removed.requires_reap());
+    let old_claim = state.publish_zero_link(old).unwrap();
+    state
+        .try_reap_unlinked(filesystem.cache.as_ref(), filesystem.id, old_claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.ext4.inode(old).unwrap_err().kind(),
+        rsext4::Ext4ErrorKind::NotFound
+    );
+
+    // Schedule the next allocation and unlink immediately at the publication
+    // boundary, before an unlocked cleanup of the old claim could execute.
+    let new = create(&mut state, b"new-orphan");
+    assert_eq!(new, old, "fixture must reuse the just-freed inode number");
+    let removed = state
+        .ext4
+        .unlink(root, FileName::new(b"new-orphan").unwrap())
+        .unwrap();
+    assert!(removed.requires_reap());
+    let new_claim = state
+        .publish_zero_link(new)
+        .expect("the new allocation must be able to claim its own reap");
+    state
+        .try_reap_unlinked(filesystem.cache.as_ref(), filesystem.id, new_claim)
+        .unwrap()
+        .unwrap();
+    assert!(!state.has_pending_reaps());
+}
+
+#[test]
 fn moving_an_allocation_reference_into_a_wrapper_does_not_register_it_twice() {
     let (filesystem, _) = test_filesystem(false);
     let filesystem = Arc::new(filesystem);

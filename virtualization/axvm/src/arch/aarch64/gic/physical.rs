@@ -300,14 +300,66 @@ impl Drop for AssignedSpiRouteRegistration {
 
 pub(super) fn route_acknowledged_host_irq(token: usize) -> Result<(), GicV3BackendError> {
     let intid = host_irq_intid(token) as usize;
+    #[cfg(feature = "rt-trace")]
+    crate::arch::aarch64::rt_trace::record(
+        crate::arch::aarch64::rt_trace::Event::HostIrq,
+        intid as u64,
+        0,
+    );
     let published = ASSIGNED_SPI_ROUTES
         .get(intid)
         .and_then(|route| route.with_binding(|binding| binding.publish_from_irq(token)))
         .unwrap_or(false);
-    if !published {
-        dispatch_acknowledged_host_irq(token);
+    if published {
+        return Ok(());
     }
-    Ok(())
+    use ax_std::os::arceos::modules::{ax_hal::irq, ax_runtime};
+    let activation = match intid {
+        32..1020 | 4096..5120 => irq::DeferredActivation::Active(token),
+        8192.. => irq::DeferredActivation::Message,
+        _ => {
+            // CPU-local SGIs and PPIs are bounded services. Retire their
+            // banked activation before releasing this CPU's IRQ exclusion.
+            dispatch_acknowledged_host_irq(token);
+            return Ok(());
+        }
+    };
+    let Ok(irq) = irq::resolve_percpu_irq(irq::HwIrq(intid as u32)) else {
+        finish_unclaimed(activation)?;
+        return Err(GicV3BackendError::value(
+            "dispatch host IRQ",
+            "invalid interrupt domain",
+            intid as u64,
+        ));
+    };
+    match ax_runtime::irq::publish_deferred_irq(irq, activation) {
+        Ok(irq::ThreadedRoute::Queued(_)) => Ok(()),
+        Ok(irq::ThreadedRoute::Unclaimed) => finish_unclaimed(activation),
+        Ok(irq::ThreadedRoute::Immediate(dispatch)) => {
+            irq::run_hard_irq(dispatch, || finish_unclaimed(activation))
+                .map(|_| ())
+                .map_err(|(_, error)| error)
+        }
+        Err(_) => {
+            finish_unclaimed(activation)?;
+            Err(GicV3BackendError::value(
+                "dispatch host IRQ",
+                "no housekeeping owner for acknowledgement",
+                intid as u64,
+            ))
+        }
+    }
+}
+
+fn finish_unclaimed(
+    activation: ax_std::os::arceos::modules::ax_hal::irq::DeferredActivation,
+) -> Result<(), GicV3BackendError> {
+    use ax_std::os::arceos::modules::ax_hal::irq::DeferredActivation;
+    match activation {
+        DeferredActivation::Active(token) => super::complete_local_irq(token),
+        // GIC LPIs have no active state after priority drop.
+        DeferredActivation::Message => Ok(()),
+    }
 }
 
 pub(super) fn complete_assigned_spi(

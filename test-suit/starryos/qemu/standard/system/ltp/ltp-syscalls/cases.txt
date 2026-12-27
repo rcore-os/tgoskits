@@ -27,6 +27,7 @@ close01
 close_range02
 connect01
 copy_file_range01
+creat01
 delete_module02
 dup201
 dup202
@@ -75,6 +76,7 @@ fstatfs01
 fsync01
 fsync03
 ftruncate03
+futex_cmp_requeue02
 futex_wait01
 futex_wait02
 futex_wait03
@@ -104,6 +106,10 @@ inotify_init1_01
 inotify_init1_02
 io_uring03
 ioctl03
+ioprio_get01
+ioprio_set02
+ioprio_set03
+kcmp02
 kill05
 kill06
 link02
@@ -144,12 +150,15 @@ open07
 open11
 open_tree01
 openat01
+openat201
+openat202
 openat203
 pause02
 personality01
 pidfd_getfd02
 pidfd_open01
 pidfd_open03
+pipe12
 pipe2_02
 pipe2_04
 poll01
@@ -215,6 +224,7 @@ shmctl08
 shmdt01
 shmdt02
 shmget04
+shutdown01
 sigaction02
 sigaltstack01
 signalfd01
@@ -224,12 +234,15 @@ socketpair02
 splice01
 stat02
 statfs02
+statfs03
 statx12
 sync_file_range01
 sysinfo01
 sysinfo02
 syslog12
 tgkill03
+timer_delete02
+timer_gettime01
 timerfd01
 timerfd02
 timerfd_create01

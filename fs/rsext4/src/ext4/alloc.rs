@@ -127,6 +127,9 @@ impl Ext4FileSystem {
         Err(Ext4Error::no_space())
     }
 
+    /// Allocates one data block and returns its physical block number.
+    ///
+    /// Returns a no-space error when no block group can satisfy the request.
     pub fn alloc_block<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -285,6 +288,10 @@ impl Ext4FileSystem {
         Err(Ext4Error::no_space())
     }
 
+    /// Allocates and initializes one inode, returning its inode number.
+    ///
+    /// The record is reset to a clean reused-inode baseline and its generation
+    /// counter is incremented. Returns a no-space error when no inode is free.
     pub fn alloc_inode<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -473,6 +480,8 @@ impl Ext4FileSystem {
         Ok(())
     }
 
+    /// Returns the lowest-index block group whose descriptor reports free
+    /// blocks, without scanning its bitmap.
     pub fn find_group_with_free_blocks(&self) -> Option<BGIndex> {
         for (idx, desc) in self.group_descs.iter().enumerate() {
             if desc.free_blocks_count() > 0 {
@@ -483,6 +492,8 @@ impl Ext4FileSystem {
         None
     }
 
+    /// Returns the lowest-index block group whose descriptor reports free
+    /// inodes, without scanning its bitmap.
     pub fn find_group_with_free_inodes(&self) -> Option<BGIndex> {
         for (idx, desc) in self.group_descs.iter().enumerate() {
             if desc.free_inodes_count() > 0 {

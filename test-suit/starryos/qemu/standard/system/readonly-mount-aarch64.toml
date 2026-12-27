@@ -8,6 +8,10 @@ args = [
     "-m", "512M", "-cpu", "cortex-a53,pmu=on", "-smp", "4",
     "-device", "nvme,serial=deadbeef,drive=nvm,max_ioqpairs=64,msix_qsize=65",
     "-drive", "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-alpine.img",
+    # virt enumerates these VirtIO MMIO devices in reverse order. Keep vda/vdb
+    # for ext4. VVFAT floppy mode puts FAT at LBA 0 and avoids partition automount.
+    "-device", "virtio-blk-device,drive=native-vfat",
+    "-drive", "id=native-vfat,if=none,format=raw,readonly=on,file=fat:floppy:${workspace}/test-suit/starryos/qemu/standard/system/fs/test-remount-flags/fixture",
     "-device", "virtio-blk-device,drive=remount",
     "-drive", "id=remount,if=none,format=raw,snapshot=on,file=${workspace}/target/axbuild/rootfs/rootfs-aarch64-busybox.img",
     "-device", "virtio-blk-device,drive=readonly",
@@ -15,6 +19,8 @@ args = [
 ]
 uefi = false
 to_bin = true
-test_commands = ["export STARRY_PHYSICAL_READONLY_DEVICE=/dev/vda STARRY_WRITABLE_REMOUNT_DEVICE=/dev/vdb; exec /usr/bin/starry-run-system-tests"]
+test_commands = ["""
+export STARRY_PHYSICAL_READONLY_DEVICE=/dev/vda STARRY_WRITABLE_REMOUNT_DEVICE=/dev/vdb STARRY_NATIVE_VFAT_DEVICE=/dev/vdc; exec /usr/bin/starry-run-system-tests
+"""]
 fail_regex = ['(?i)\bpanic(?:ked)?\b', "(?m)^lockdep fatal violation\\s*$", '(?m)^STARRY_GROUPED_TEST_FAILED:']
 timeout = 180

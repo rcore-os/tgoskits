@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "plan_id": "qemu-input",
+  "revision": 2,
+  "target": {
+    "id": "q35-guest",
+    "kind": "qemu",
+    "preset": "qemu-x86_64",
+    "identity": "StarryOS · x86_64 · QEMU q35 · UEFI · virtio-gpu / tablet / keyboard"
+  },
+  "goal": "在 StarryOS 的 Qt 计算器中用鼠标和键盘完成 7 × 8，验证客体显示 56，并在无人操作的新实例中复现。",
+  "routes": ["R0"],
+  "facts": [
+    {
+      "id": "virtio-profile",
+      "status": "supported",
+      "source": "tgoskits@e5ae3f32 · apps/starry/qt-calc/ 下的 qemu-x86_64.toml 和 build-x86_64-unknown-none.toml 已声明图形、键盘和指针设备及驱动。此项仅指配置。"
+    },
+    {
+      "id": "interactive-mode",
+      "status": "supported",
+      "source": "apps/starry/qt-calc/interactive.toml 和 Input.qml 提供独立输入测试。实际结果以该次运行的串口与截图为准。"
+    }
+  ],
+  "steps": [
+    {
+      "id": "inspect",
+      "title": "区分已有能力和验收缺口",
+      "needs": [],
+      "requires": ["virtio-profile"],
+      "acceptance": "记录应用构建配置、虚拟设备清单和原有测试覆盖范围。保留原有冒烟测试，复用 VirtIO 驱动。"
+    },
+    {
+      "id": "prepare",
+      "title": "准备独立的交互镜像",
+      "needs": ["inspect"],
+      "requires": ["interactive-mode"],
+      "acceptance": "生成可复现的内核和根盘基线。交互入口让 Weston 与计算器在限定时段内保持运行，原测试仍按原条件退出。"
+    },
+    {
+      "id": "boot",
+      "title": "启动受管图形会话",
+      "needs": ["prepare"],
+      "requires": [],
+      "acceptance": "用一次性写层启动。串口就绪、键盘和指针已枚举，浏览器显示该实例的计算器。断开再连接仍指向同一实例。"
+    },
+    {
+      "id": "manual",
+      "title": "人工接管并验证输入",
+      "needs": ["boot"],
+      "requires": [],
+      "acceptance": "接管后 Agent 写入被拒绝。鼠标点 7 和乘号，键盘输入 8 并回车。客体结果为 56。交还时释放按键并保留人工操作标记。"
+    },
+    {
+      "id": "replay",
+      "title": "隔离复测并归档",
+      "needs": ["manual"],
+      "requires": [],
+      "acceptance": "使用相同镜像摘要和空白写层启动新实例。无人接管时重放键鼠操作，核对客体结果 56 和应用画面，保存独立序列、串口记录与清理结果。证据仅覆盖 QEMU。"
+    }
+  ]
+}

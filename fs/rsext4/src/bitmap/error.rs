@@ -1,7 +1,11 @@
 //! Error types for bitmap operations.
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 /// Errors returned by bitmap mutation helpers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub enum BitmapError {
     /// The requested bit index is outside the bitmap range.
     IndexOutOfRange,

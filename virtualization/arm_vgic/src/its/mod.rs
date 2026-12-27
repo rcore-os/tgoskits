@@ -60,7 +60,11 @@ pub(crate) enum ItsAction {
     /// translation command, which is always decoded in task context. Emitting
     /// this effect lets the controller reserve the record storage here instead
     /// of allocating on a later, possibly hard-IRQ, MSI signal.
-    Prepare { target: GicVcpuId, lpi: LpiId },
+    Prepare {
+        target: GicVcpuId,
+        lpi: LpiId,
+        move_existing: bool,
+    },
     SetPending {
         target: GicVcpuId,
         lpi: LpiId,

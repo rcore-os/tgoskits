@@ -11,3 +11,10 @@ pub fn flush_instruction_cache() {
 /// x86 uses coherent instruction and data caches for normal memory.
 #[cfg(target_arch = "x86_64")]
 pub fn flush_instruction_cache() {}
+
+/// Publish the copied instructions on the boot hart before entering the image.
+#[cfg(target_arch = "riscv64")]
+pub fn flush_instruction_cache() {
+    // SAFETY: the boot hart copied the image and is the only hart entering it.
+    unsafe { core::arch::asm!("fence.i", options(nostack)) };
+}

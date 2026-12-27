@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -230,15 +231,37 @@ static int child_main(void *opaque)
     memset(&request, 0, sizeof(request));
     memcpy(request.ifr_name, "lo", sizeof("lo"));
     request.ifr_flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
-    if (ioctl(socket_fd, SIOCSIFFLAGS, &request) < 0)
+    if (syscall(SYS_ioctl, socket_fd, SIOCSIFFLAGS, &request) < 0)
         child_fail("loopback-up");
+    if (syscall(SYS_ioctl, socket_fd, SIOCGIFFLAGS, &request) < 0 ||
+        (request.ifr_flags & (IFF_UP | IFF_LOOPBACK | IFF_RUNNING)) !=
+            (IFF_UP | IFF_LOOPBACK | IFF_RUNNING))
+        child_fail("loopback-flags");
+    if (syscall(SYS_ioctl, socket_fd, SIOCGIFMTU, &request) < 0)
+        child_fail("loopback-mtu");
+    int old_mtu = request.ifr_mtu;
+    int new_mtu = old_mtu > 1500 ? old_mtu - 64 : old_mtu + 64;
+    request.ifr_mtu = new_mtu;
+    int changed_mtu = syscall(SYS_ioctl, socket_fd, SIOCSIFMTU, &request) == 0;
+    /* Starry has no private interface control plane yet. It must reject a
+       change rather than mutate the initial namespace's shared loopback. */
+    if (!changed_mtu && errno != EOPNOTSUPP)
+        child_fail("loopback-private-mtu");
+    if (syscall(SYS_ioctl, socket_fd, SIOCGIFMTU, &request) < 0 ||
+        request.ifr_mtu != (changed_mtu ? new_mtu : old_mtu))
+        child_fail("loopback-private-mtu-result");
     close(socket_fd);
     stage("loopback-up");
 
-    if (sethostname("localhost", strlen("localhost")) < 0)
+    if (syscall(SYS_sethostname, "localhost", strlen("localhost")) < 0)
         child_fail("sethostname");
-    if (setdomainname("(none)", strlen("(none)")) < 0)
+    if (syscall(SYS_setdomainname, "(none)", strlen("(none)")) < 0)
         child_fail("setdomainname");
+    struct utsname child_uts;
+    if (syscall(SYS_uname, &child_uts) < 0 ||
+        strcmp(child_uts.nodename, "localhost") != 0 ||
+        strcmp(child_uts.domainname, "(none)") != 0)
+        child_fail("uts-readback");
     stage("uts-configured");
 
     if (mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL) < 0)
@@ -396,6 +419,18 @@ int main(int argc, char **argv)
     signal(SIGALRM, timeout_handler);
     alarm(20);
 
+    struct utsname parent_uts;
+    if (syscall(SYS_uname, &parent_uts) < 0)
+        fail("initial-uts");
+    int parent_socket = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (parent_socket < 0)
+        fail("initial-loopback-socket");
+    struct ifreq parent_loopback = {0};
+    memcpy(parent_loopback.ifr_name, "lo", sizeof("lo"));
+    if (syscall(SYS_ioctl, parent_socket, SIOCGIFMTU, &parent_loopback) < 0)
+        fail("initial-loopback-mtu");
+    const int parent_mtu = parent_loopback.ifr_mtu;
+
     int pty_master = posix_openpt(O_RDWR | O_NOCTTY);
     if (pty_master < 0)
         fail("posix-openpt");
@@ -512,6 +547,23 @@ int main(int argc, char **argv)
         fail("child-status");
     }
     close(pty_master);
+
+    if (syscall(SYS_ioctl, parent_socket, SIOCGIFMTU, &parent_loopback) < 0)
+        fail("parent-loopback-mtu");
+    if (parent_loopback.ifr_mtu != parent_mtu) {
+        parent_loopback.ifr_mtu = parent_mtu;
+        syscall(SYS_ioctl, parent_socket, SIOCSIFMTU, &parent_loopback);
+        errno = EPROTO;
+        fail("parent-loopback-isolation");
+    }
+    close(parent_socket);
+    struct utsname after_uts;
+    if (syscall(SYS_uname, &after_uts) < 0 ||
+        strcmp(after_uts.nodename, parent_uts.nodename) != 0 ||
+        strcmp(after_uts.domainname, parent_uts.domainname) != 0) {
+        errno = EPROTO;
+        fail("parent-uts-isolation");
+    }
 
     alarm(0);
     puts("TEST_NIXPKGS_FIRST_DIVERGENCE_PASSED");

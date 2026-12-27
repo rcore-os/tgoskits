@@ -319,6 +319,7 @@ static void check_blocking_lifecycle(int drm_fd)
     }
 }
 
+/* Only file-owned sync objects, fences and eventfds are changed; no KMS state. */
 int main(void)
 {
     puts("================================================");
@@ -381,14 +382,24 @@ int main(void)
         CHECK_RET(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
                         &export_handle), 0, "HANDLE_TO_FD exports syncobj ref");
         int syncobj_fd = export_handle.fd;
+        CHECK_RET(fcntl(syncobj_fd, F_GETFD), FD_CLOEXEC,
+                  "syncobj export sets close-on-exec");
         destroy_syncobj(drm_fd, (uint32_t)binary);
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
+                        &export_handle), EINVAL, "cannot export a destroyed handle");
 
         struct drm_syncobj_handle import_handle = {
-            .fd = syncobj_fd,
+            .fd = drm_fd,
         };
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+                        &import_handle), EINVAL, "cannot import a DRM device as a syncobj");
+        import_handle.fd = syncobj_fd;
         CHECK_RET(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
                         &import_handle), 0, "FD_TO_HANDLE imports retained syncobj");
         CHECK_RET(close(syncobj_fd), 0, "close exported syncobj fd");
+
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+                        &import_handle), EINVAL, "cannot import a closed syncobj fd");
 
         if (import_handle.handle) {
             uint32_t handle = import_handle.handle;
@@ -430,6 +441,15 @@ int main(void)
     int timeline = create_syncobj(drm_fd, 0);
     if (timeline) {
         uint32_t handle = (uint32_t)timeline;
+        uint32_t missing = 0;
+        struct drm_syncobj_timeline_array invalid = { .count_handles = 1 };
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &invalid),
+                  EFAULT, "signal requires a readable handle array");
+        invalid.handles = (uint64_t)(uintptr_t)&missing;
+        invalid.points = UINT64_MAX;
+        CHECK_ERR(ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &invalid),
+                  ENOENT, "signal resolves handles before reading points");
+
         uint64_t point = 17;
         struct drm_syncobj_timeline_wait wait = {
             .handles = (uint64_t)(uintptr_t)&handle,

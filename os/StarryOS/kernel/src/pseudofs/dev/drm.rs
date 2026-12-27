@@ -1,36 +1,4 @@
-//! Linux DRM UAPI shared by the RKNPU companion node.
-//!
-//! Card0's common UAPI and ioctl handling live in kdrm-core; this module only
-//! retains the version/unique structures and driver-ioctl decoder used by card1.
-
-use core::ffi::c_int;
-
-use bytemuck::{AnyBitPattern, NoUninit};
-
-/// DRM version query used by the RKNPU companion node.
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy, AnyBitPattern, NoUninit)]
-pub struct DrmVersion {
-    pub version_major: c_int,
-    pub version_minor: c_int,
-    pub version_patchlevel: c_int,
-    /// Explicit 64-bit ABI alignment bytes before the pointer-sized fields.
-    pub _padding: u32,
-    pub name_len: usize,
-    pub name: u64,
-    pub date_len: usize,
-    pub date: u64,
-    pub desc_len: usize,
-    pub desc: u64,
-}
-
-/// DRM unique query used by the RKNPU companion node.
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy, AnyBitPattern, NoUninit)]
-pub struct DrmUnique {
-    pub unique_len: usize,
-    pub unique: u64,
-}
+//! RKNPU private DRM command decoding.
 
 #[cfg(feature = "rknpu")]
 pub const DRM_COMMAND_BASE: u32 = 0x40;
@@ -60,10 +28,14 @@ pub fn is_driver_ioctl(nr: u32) -> bool {
 
 #[cfg(all(test, not(axtest), feature = "rknpu"))]
 mod tests {
-    use super::*;
+    use linux_drm_uapi::{
+        uapi_drm_consts::{
+            DRM_IOCTL_GET_UNIQUE as IOCTL_GET_UNIQUE, DRM_IOCTL_VERSION as IOCTL_VERSION,
+        },
+        uapi_drm_types::{DrmUnique, DrmVersion},
+    };
 
-    const IOCTL_VERSION: u32 = 0xc038_6400;
-    const IOCTL_GET_UNIQUE: u32 = 0xc010_6401;
+    use super::*;
     const IOCTL_PRIME_HANDLE_TO_FD: u32 = 0xc010_642d;
     const IOCTL_MODE_GETRESOURCES: u32 = 0xc010_64a0;
 

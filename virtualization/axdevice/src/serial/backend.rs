@@ -1,33 +1,32 @@
 //! Host-facing character backend for virtual serial ports.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::fmt::Debug;
 
-/// Bidirectional byte stream used by a virtual serial device.
+/// Bounded, non-blocking transport for one virtual UART generation.
 ///
-/// The backend owns neither UART registers nor interrupt state. Implementations
-/// may connect the stream to a terminal multiplexer, a test buffer, or another
-/// host service.
+/// Implementations enqueue or dequeue an accepted prefix in prepared storage.
+/// They must not perform host I/O, allocate, or wait for another producer.
 pub trait SerialBackend: Send + Sync + Debug {
-    /// Writes bytes emitted by the guest.
-    fn write(&self, bytes: &[u8]);
+    /// Enqueues at most the offered bytes and returns the accepted prefix.
+    fn try_write(&self, bytes: &[u8]) -> usize;
 
-    /// Attempts a non-blocking write and returns the accepted prefix length.
+    /// Dequeues at most the given input capacity.
+    fn try_read(&self, buffer: &mut [u8]) -> usize;
+
+    /// Binds the UART to an existing host device worker when available.
     ///
-    /// Backends without flow control accept the complete buffer through
-    /// [`Self::write`]. Bounded backends override this method so UART models
-    /// can retain bytes and expose transmitter backpressure to the guest.
-    fn try_write(&self, bytes: &[u8]) -> usize {
-        self.write(bytes);
-        bytes.len()
+    /// Returning true delegates all frontend polling to that worker. The weak
+    /// reference must not keep the retired VM's device graph alive.
+    fn bind_poller(&self, _poller: Weak<dyn crate::PollableDeviceOps>) -> bool {
+        false
     }
 
-    /// Reads host-provided bytes into `buffer` without blocking.
-    ///
-    /// UART models hold their receive gate, but not their register-state lock,
-    /// during this callback. Implementations may access UART registers, but must
-    /// remain non-blocking and must not recursively call the same UART's `poll()`.
-    fn read(&self, buffer: &mut [u8]) -> usize;
+    /// Publishes a poll obligation to the worker selected by `bind_poller`.
+    /// Returns false when the runtime's poll port should be used instead.
+    fn notify_poller(&self) -> bool {
+        false
+    }
 }
 
 /// Creates one backend for each virtual UART runtime generation.
@@ -44,9 +43,11 @@ pub trait SerialBackendFactory: Send + Sync + Debug {
 pub struct NullSerialBackend;
 
 impl SerialBackend for NullSerialBackend {
-    fn write(&self, _bytes: &[u8]) {}
+    fn try_write(&self, bytes: &[u8]) -> usize {
+        bytes.len()
+    }
 
-    fn read(&self, _buffer: &mut [u8]) -> usize {
+    fn try_read(&self, _buffer: &mut [u8]) -> usize {
         0
     }
 }

@@ -103,6 +103,7 @@ struct drm_mode_create_blob {
     uint64_t data;
     uint32_t length, blob_id;
 };
+struct drm_mode_destroy_blob { uint32_t blob_id; };
 struct dma_heap_allocation_data {
     uint64_t len;
     uint32_t fd, fd_flags;
@@ -110,6 +111,9 @@ struct dma_heap_allocation_data {
 };
 
 #define DMA_HEAP_IOCTL_ALLOC            _IOWR('H', 0, struct dma_heap_allocation_data)
+#define DMA_BUF_IOCTL_SYNC              _IOW('b', 0, uint64_t)
+#define DMA_BUF_SYNC_RW                 3u
+#define DMA_BUF_SYNC_END                4u
 #define DRM_IOCTL_MODE_GETRESOURCES      _IOWR('d', 0xA0, struct drm_mode_card_res)
 #define DRM_IOCTL_MODE_GETPLANERESOURCES _IOWR('d', 0xB5, struct drm_mode_get_plane_res)
 #define DRM_IOCTL_MODE_GETPLANE          _IOWR('d', 0xB6, struct drm_mode_get_plane)
@@ -125,6 +129,7 @@ struct dma_heap_allocation_data {
 #define DRM_IOCTL_MODE_ADDFB2            _IOWR('d', 0xB8, struct drm_mode_fb_cmd2)
 #define DRM_IOCTL_MODE_OBJ_GETPROPERTIES _IOWR('d', 0xB9, struct drm_mode_obj_get_properties)
 #define DRM_IOCTL_MODE_ATOMIC            _IOWR('d', 0xBC, struct drm_mode_atomic)
+#define DRM_IOCTL_MODE_DESTROYPROPBLOB   _IOWR('d', 0xBE, struct drm_mode_destroy_blob)
 #define DRM_IOCTL_MODE_CREATEPROPBLOB    _IOWR('d', 0xBD, struct drm_mode_create_blob)
 #define DRM_IOCTL_SET_CLIENT_CAP         _IOW('d', 0x0d, struct drm_set_client_cap)
 
@@ -156,6 +161,33 @@ static uint32_t find_prop(int fd, uint32_t obj, uint32_t ty, const char *name) {
             && strcmp(p.name, name) == 0) {
             return ids[i];
         }
+    }
+    return 0;
+}
+
+static int read_properties(int fd, uint32_t obj, uint32_t type,
+                           const uint32_t *ids, uint64_t *values, uint32_t count)
+{
+    uint32_t found_ids[32] = {0};
+    uint64_t found_values[32] = {0};
+    struct drm_mode_obj_get_properties q = {
+        .obj_id = obj,
+        .obj_type = type,
+        .count_props = 32,
+        .props_ptr = (uint64_t)(uintptr_t)found_ids,
+        .prop_values_ptr = (uint64_t)(uintptr_t)found_values,
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q) != 0)
+        return -1;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t j = 0;
+        while (j < q.count_props && j < 32 && found_ids[j] != ids[i])
+            j++;
+        if (j == q.count_props || j == 32) {
+            errno = ENOENT;
+            return -1;
+        }
+        values[i] = found_values[j];
     }
     return 0;
 }
@@ -199,23 +231,55 @@ static uint32_t find_primary_plane(int fd) {
     return 0;
 }
 
+#define REQUIRE(cond, msg) do { \
+    int ok = !!(cond); \
+    CHECK(ok, msg); \
+    if (!ok) goto cleanup; \
+} while (0)
+
+#define REQUIRE_ZERO(call, msg) do { \
+    long result = (call); \
+    REQUIRE(result == 0, msg); \
+} while (0)
+
+static int destroy_dumb(int fd, uint32_t *handle)
+{
+    struct drm_mode_destroy_dumb destroy = { .handle = *handle };
+    int ret = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+    if (ret == 0)
+        *handle = 0;
+    return ret;
+}
+
+static int close_owned(int *fd)
+{
+    int owned = *fd;
+    *fd = -1; /* Linux close never permits retrying the descriptor number. */
+    return close(owned);
+}
+
 int main(void) {
     TEST_START("test-drm-perbuf-dumb");
 
+    int other_fd = -1, export_fd = -1, heap_fd = -1, dma_fd = -1;
+    uint32_t handle1 = 0, handle2 = 0, small_handle = 0, unexpected_handle = 0;
+    uint32_t import_handle = 0, heap_handle = 0, import_fb = 0, heap_fb = 0;
+    uint32_t fb_id1 = 0, fb_id2 = 0, blob_id = 0;
+    uint8_t *p1 = MAP_FAILED, *p2 = MAP_FAILED, *alias_map = MAP_FAILED;
+    uint8_t *heap_map = MAP_FAILED;
+    int scanout_touched = 0;
+
     int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-    CHECK(fd >= 0, "open /dev/dri/card0");
-    if (fd < 0) {
-        TEST_DONE();
-    }
+    REQUIRE(fd >= 0, "open /dev/dri/card0");
 
     struct drm_set_client_cap client_cap = {
         .capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES,
         .value = 1,
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap),
               "SET_CLIENT_CAP UNIVERSAL_PLANES before plane enumeration");
     client_cap.capability = DRM_CLIENT_CAP_ATOMIC;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap), 0,
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &client_cap),
               "SET_CLIENT_CAP ATOMIC before atomic KMS use");
 
     /* --- 枚举 connector / crtc，拿到屏幕分辨率 --- */
@@ -226,8 +290,9 @@ int main(void) {
         .count_crtcs = 4,
         .count_connectors = 4,
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res), 0, "GETRESOURCES");
-    CHECK(res.count_crtcs >= 1 && res.count_connectors >= 1, "at least one crtc + connector");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res), "GETRESOURCES");
+    REQUIRE(res.count_crtcs >= 1 && res.count_connectors >= 1 &&
+            crtcs[0] != 0 && conns[0] != 0, "at least one crtc + connector");
     uint32_t crtc = crtcs[0], conn = conns[0];
 
     struct drm_mode_mode_info modes[64] = {0};
@@ -235,270 +300,22 @@ int main(void) {
         .connector_id = conn,
 
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c), 0, "GETCONNECTOR probe");
-    CHECK(c.count_modes > 0 && c.count_modes <= 64,
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c), "GETCONNECTOR probe");
+    REQUIRE(c.count_modes > 0 && c.count_modes <= 64,
           "connector reports a bounded mode list");
     c.count_props = 0;
     c.count_encoders = 0;
     c.count_modes = 64;
     c.modes_ptr = (uint64_t)(uintptr_t)modes;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c), 0, "GETCONNECTOR");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &c), "GETCONNECTOR");
+    REQUIRE(c.count_modes > 0 && c.count_modes <= 64,
+            "connector mode list fits the supplied buffer");
     struct drm_mode_mode_info mode = modes[0];
     uint32_t w = mode.hdisplay, h = mode.vdisplay;
-    CHECK(w > 0 && h > 0, "mode reports nonzero resolution");
-
-    /* --- 两次 CREATE_DUMB，期望拿到独立 handle --- */
-    struct drm_mode_create_dumb d1 = { .width = w, .height = h, .bpp = 32 };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &d1), 0, "CREATE_DUMB d1");
-    struct drm_mode_create_dumb d2 = { .width = w, .height = h, .bpp = 32 };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &d2), 0, "CREATE_DUMB d2");
-    CHECK(d1.handle != d2.handle, "distinct dumb handles");
-    CHECK(d1.pitch == d2.pitch && d1.size == d2.size, "consistent pitch/size");
-
-    struct drm_mode_create_dumb small = { .width = 17, .height = 17, .bpp = 32 };
-    int small_ret = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &small);
-    CHECK_RET(small_ret, 0, "CREATE_DUMB with non-page-aligned image size");
-    if (small_ret == 0) {
-        CHECK(small.pitch == 68 && small.size == 4096,
-              "CREATE_DUMB reports page-aligned allocation size");
-        struct drm_mode_destroy_dumb destroy = { .handle = small.handle };
-        CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy), 0,
-                  "DESTROY_DUMB small buffer");
-    }
-
-    /* Linux virtio_gpu_mode_dumb_create accepts only 32 bpp. */
-    struct drm_mode_create_dumb unsupported = { .width = w, .height = h, .bpp = 16 };
-    errno = 0;
-    CHECK(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &unsupported) == -1 && errno == EINVAL,
-          "unsupported dumb format returns EINVAL");
-
-    /* --- 两次 MAP_DUMB，期望拿到不同的 offset --- */
-    struct drm_mode_map_dumb m1 = { .handle = d1.handle };
-    struct drm_mode_map_dumb m2 = { .handle = d2.handle };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m1), 0, "MAP_DUMB m1");
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m2), 0, "MAP_DUMB m2");
-    CHECK(m1.offset != m2.offset, "distinct mmap offsets");
-
-    /* Linux GEM handles belong to struct drm_file, not to a process or the
-     * shared device node. A separate open must not resolve fd's handle. */
-    int other_fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
-    CHECK(other_fd >= 0, "second open /dev/dri/card0");
-    if (other_fd >= 0) {
-        struct drm_mode_map_dumb foreign = { .handle = d1.handle };
-        errno = 0;
-        CHECK(ioctl(other_fd, DRM_IOCTL_MODE_MAP_DUMB, &foreign) == -1
-              && errno == ENOENT,
-              "GEM handle is private to one open file description");
-    }
-
-    /* --- 各自 mmap，验证物理隔离 --- */
-    uint8_t *p1 = mmap(NULL, d1.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m1.offset);
-    uint8_t *p2 = mmap(NULL, d2.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m2.offset);
-    CHECK(p1 != MAP_FAILED, "mmap p1");
-    CHECK(p2 != MAP_FAILED, "mmap p2");
-    if (p1 == MAP_FAILED || p2 == MAP_FAILED) {
-        close(fd);
-        TEST_DONE();
-    }
-
-    memset(p1, 0xAA, d1.size);
-    memset(p2, 0x55, d2.size);
-    /* 关键断言：两个 buffer 真的是独立物理内存 */
-    CHECK(p1[0] == 0xAA && p1[d1.size - 1] == 0xAA, "p1 untouched after p2 write");
-    CHECK(p2[0] == 0x55 && p2[d2.size - 1] == 0x55, "p2 untouched after p1 write");
-
-    /* Dumb PRIME must export guest pages, not a host-only 3D wrapper. Import
-     * into another drm_file, map the alias, and verify both mappings observe
-     * the same backing. The imported handle must also be usable by ADDFB2. */
-    if (other_fd >= 0) {
-        struct drm_prime_handle exported = {
-            .handle = d1.handle,
-            .flags = O_CLOEXEC,
-            .fd = -1,
-        };
-        int export_ret = ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &exported);
-        CHECK_RET(export_ret, 0, "PRIME_HANDLE_TO_FD dumb");
-        if (export_ret == 0) {
-            struct stat export_stat;
-            int stat_ret = fstat(exported.fd, &export_stat);
-            CHECK_RET(stat_ret, 0, "fstat PRIME DMA-BUF");
-            if (stat_ret == 0) {
-                CHECK((export_stat.st_mode & S_IFMT) == 0,
-                      "PRIME DMA-BUF has anonymous-inode mode");
-                CHECK((export_stat.st_mode & 0777) == 0600,
-                      "PRIME DMA-BUF mode is owner read/write");
-                CHECK(export_stat.st_size == (off_t)d1.size,
-                      "PRIME DMA-BUF stat size matches dumb buffer");
-            }
-            CHECK(lseek(exported.fd, 0, SEEK_END) == (off_t)d1.size,
-                  "PRIME DMA-BUF SEEK_END reports size");
-            CHECK(lseek(exported.fd, 0, SEEK_SET) == 0,
-                  "PRIME DMA-BUF SEEK_SET zero succeeds");
-            errno = 0;
-            CHECK(lseek(exported.fd, 1, SEEK_SET) == -1 && errno == EINVAL,
-                  "PRIME DMA-BUF rejects nonzero SEEK_SET");
-
-            struct drm_prime_handle imported = { .fd = exported.fd };
-            int import_ret = ioctl(other_fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &imported);
-            CHECK_RET(import_ret, 0, "PRIME_FD_TO_HANDLE dumb on second open");
-            uint32_t imported_handle = 0;
-            if (import_ret == 0) {
-                imported_handle = imported.handle;
-                struct drm_mode_map_dumb imported_map = { .handle = imported.handle };
-                int map_ret = ioctl(other_fd, DRM_IOCTL_MODE_MAP_DUMB, &imported_map);
-                CHECK_RET(map_ret, 0, "MAP_DUMB imported PRIME handle");
-                if (map_ret == 0) {
-                    uint8_t *prime_map = mmap(NULL, d1.size, PROT_READ | PROT_WRITE,
-                                              MAP_SHARED, other_fd, imported_map.offset);
-                    CHECK(prime_map != MAP_FAILED, "mmap imported PRIME dumb");
-                    if (prime_map != MAP_FAILED) {
-                        prime_map[2] = 0x3C;
-                        CHECK(p1[2] == 0x3C, "PRIME import shares guest backing pages");
-                        munmap(prime_map, d1.size);
-                    }
-                }
-
-                struct drm_mode_fb_cmd2 imported_fb = {
-                    .width = w,
-                    .height = h,
-                    .pixel_format = DRM_FORMAT_XRGB8888,
-                    .handles = { imported.handle },
-                    .pitches = { d1.pitch },
-                };
-                int addfb_ret = ioctl(other_fd, DRM_IOCTL_MODE_ADDFB2, &imported_fb);
-                CHECK_RET(addfb_ret, 0, "ADDFB2 imported PRIME dumb");
-                if (addfb_ret == 0) {
-                    CHECK_RET(ioctl(other_fd, DRM_IOCTL_MODE_RMFB, &imported_fb.fb_id), 0,
-                              "RMFB imported PRIME dumb");
-                }
-
-            }
-            CHECK_RET(close(exported.fd), 0, "close exported PRIME dma-buf fd");
-            if (imported_handle) {
-                /* The imported GEM handle owns its dma-buf reference. Closing
-                 * the exported fd must not invalidate later mappings. */
-                struct drm_mode_map_dumb retained_map = {
-                    .handle = imported_handle,
-                };
-                int retained_map_ret = ioctl(other_fd, DRM_IOCTL_MODE_MAP_DUMB,
-                                             &retained_map);
-                CHECK_RET(retained_map_ret, 0,
-                          "MAP_DUMB imported handle after exported fd close");
-                if (retained_map_ret == 0) {
-                    uint8_t *retained = mmap(NULL, d1.size, PROT_READ | PROT_WRITE,
-                                             MAP_SHARED, other_fd, retained_map.offset);
-                    CHECK(retained != MAP_FAILED,
-                          "mmap imported backing after exported fd close");
-                    if (retained != MAP_FAILED) {
-                        retained[3] = 0xA7;
-                        CHECK(p1[3] == 0xA7,
-                              "imported handle retains shared backing after fd close");
-                        munmap(retained, d1.size);
-                    }
-                }
-                struct drm_mode_destroy_dumb imported_destroy = {
-                    .handle = imported_handle,
-                };
-                CHECK_RET(ioctl(other_fd, DRM_IOCTL_MODE_DESTROY_DUMB,
-                                &imported_destroy), 0,
-                          "DESTROY_DUMB imported PRIME handle");
-            }
-        }
-        close(other_fd);
-    }
-
-    /* Import an external dma-heap fd through PRIME. Linux's generic
-     * drm_gem_dumb_map_offset rejects imported GEM objects; userspace maps the
-     * dma-buf fd itself, while the imported GEM handle remains usable for KMS. */
-    int heap_fd = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
-    CHECK(heap_fd >= 0, "open dma-heap for external PRIME import");
-    if (heap_fd >= 0) {
-        struct dma_heap_allocation_data heap = {
-            .len = 4096,
-            .fd_flags = O_RDWR | O_CLOEXEC,
-        };
-        int heap_ret = ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &heap);
-        CHECK_RET(heap_ret, 0, "DMA_HEAP_IOCTL_ALLOC for PRIME import");
-        if (heap_ret == 0) {
-            struct drm_prime_handle imported = { .fd = (int)heap.fd };
-            int import_ret = ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &imported);
-            CHECK_RET(import_ret, 0, "PRIME_FD_TO_HANDLE dma-heap buffer");
-            uint8_t *heap_map = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
-                                     MAP_SHARED, (int)heap.fd, 0);
-            CHECK(heap_map != MAP_FAILED, "mmap external dma-heap fd");
-            if (heap_map != MAP_FAILED) {
-                heap_map[0] = 0x5a;
-                CHECK(heap_map[0] == 0x5a, "external dma-heap mapping is writable");
-            }
-            if (import_ret == 0) {
-                struct drm_mode_map_dumb mapped = { .handle = imported.handle };
-                errno = 0;
-                CHECK(ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mapped) == -1 &&
-                      errno == EINVAL,
-                      "MAP_DUMB rejects imported GEM object with EINVAL");
-            }
-            CHECK_RET(close((int)heap.fd), 0, "close source dma-heap fd");
-            if (heap_map != MAP_FAILED) {
-                heap_map[1] = 0xa5;
-                CHECK(heap_map[1] == 0xa5,
-                      "dma-heap mapping remains valid after source fd close");
-                munmap(heap_map, 4096);
-            }
-            if (import_ret == 0) {
-                struct drm_mode_fb_cmd2 heap_fb = {
-                    .width = 32, .height = 32, .pixel_format = DRM_FORMAT_XRGB8888,
-                    .handles = { imported.handle }, .pitches = { 128 },
-                };
-                int addfb_ret = ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &heap_fb);
-                if (addfb_ret < 0)
-                    fprintf(stderr, "  imported framebuffer errno=%d (%s)\n",
-                            errno, strerror(errno));
-                CHECK_RET(addfb_ret, 0,
-                          "ADDFB2 imported dma-heap handle after source fd close");
-                if (addfb_ret == 0) {
-                    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_RMFB, &heap_fb.fb_id), 0,
-                              "RMFB imported dma-heap buffer");
-                }
-                struct drm_mode_destroy_dumb destroy = { .handle = imported.handle };
-                CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy), 0,
-                          "DESTROY_DUMB imported dma-heap buffer");
-            }
-        }
-        close(heap_fd);
-    }
-
-    /* 在 p1 上画一个梯度，验证用户态写穿透到内核 GlobalPage */
-    uint32_t *px1 = (uint32_t *)p1;
-    for (uint32_t y = 0; y < h; y++) {
-        for (uint32_t x = 0; x < w; x++) {
-            px1[y * (d1.pitch / 4) + x] =
-                ((x * 255 / w) << 16) | ((y * 255 / h) << 8) | 0x80;
-        }
-    }
-    CHECK(px1[0] == ((0 << 16) | (0 << 8) | 0x80), "gradient corner pixel");
-
-    /* --- ADDFB2 两次，期望不同 fb_id --- */
-    struct drm_mode_fb_cmd2 fb1 = {
-        .width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888,
-        .handles = { d1.handle }, .pitches = { d1.pitch },
-    };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb1), 0, "ADDFB2 fb1");
-    struct drm_mode_fb_cmd2 fb2 = {
-        .width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888,
-        .handles = { d2.handle }, .pitches = { d2.pitch },
-    };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb2), 0, "ADDFB2 fb2");
-    CHECK(fb1.fb_id != fb2.fb_id, "distinct fb_ids");
-
-    /* --- 把 mode 包成 propblob，构造原子提交 --- */
-    struct drm_mode_create_blob cb = {
-        .data = (uint64_t)(uintptr_t)&mode,
-        .length = sizeof(mode),
-    };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &cb), 0, "CREATEPROPBLOB");
+    REQUIRE(w > 0 && h > 0, "mode reports nonzero resolution");
 
     uint32_t plane = find_primary_plane(fd);
-    CHECK(plane != 0, "find primary plane from KMS resources");
+    REQUIRE(plane != 0, "find primary plane from KMS resources");
     uint32_t P_CRTC_MODE   = find_prop(fd, crtc, DRM_MODE_OBJECT_CRTC, "MODE_ID");
     uint32_t P_CRTC_ACTIVE = find_prop(fd, crtc, DRM_MODE_OBJECT_CRTC, "ACTIVE");
     uint32_t P_CONN_CRTC   = find_prop(fd, conn, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID");
@@ -524,6 +341,263 @@ int main(void) {
         P_SX, P_SY, P_SW, P_SH,
         P_CX, P_CY, P_CW, P_CH,
     };
+    for (uint32_t i = 0; i < 13; i++)
+        REQUIRE(props[i] != 0, "scanout snapshot property is discoverable");
+    const uint32_t types[3] = {
+        DRM_MODE_OBJECT_CONNECTOR, DRM_MODE_OBJECT_CRTC, DRM_MODE_OBJECT_PLANE,
+    };
+    uint64_t initial[13] = {0};
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < 3; i++) {
+        REQUIRE_ZERO(read_properties(fd, objs[i], types[i], props + offset,
+                                     initial + offset, counts[i]),
+                     "snapshot scanout object properties");
+        offset += counts[i];
+    }
+    /* Do not replace another client's mode or framebuffer: atomic restore
+     * cannot assume the corresponding objects will remain accessible. */
+    REQUIRE(initial[0] == 0 && initial[1] == 0 && initial[2] == 0 &&
+            initial[3] == 0 && initial[4] == 0, "test owns an idle scanout");
+
+    struct drm_mode_create_dumb d1 = { .width = w, .height = h, .bpp = 32 };
+    struct drm_mode_create_dumb d2 = d1;
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &d1), "CREATE_DUMB d1");
+    handle1 = d1.handle;
+    REQUIRE(handle1 != 0, "d1 has a valid dumb handle");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &d2), "CREATE_DUMB d2");
+    if (d2.handle != handle1)
+        handle2 = d2.handle;
+    REQUIRE(d1.handle != d2.handle, "distinct dumb handles");
+    REQUIRE(handle2 != 0, "d2 has a valid dumb handle");
+    REQUIRE(d1.pitch == d2.pitch && d1.size == d2.size, "consistent pitch/size");
+    REQUIRE(d1.pitch >= (uint64_t)w * 4 && d1.pitch % 4 == 0 &&
+            d1.size >= (uint64_t)d1.pitch * h && d1.size <= SIZE_MAX,
+            "dumb allocations cover the requested image before writing");
+
+    struct drm_mode_create_dumb small = { .width = 17, .height = 17, .bpp = 32 };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &small),
+                 "CREATE_DUMB with non-page-aligned image size");
+    small_handle = small.handle;
+    if (small_handle == handle1 || small_handle == handle2)
+        small_handle = 0;
+    REQUIRE(small_handle != 0, "small allocation has its own dumb handle");
+    CHECK(small.pitch == 68 && small.size == 4096,
+          "CREATE_DUMB reports page-aligned allocation size");
+    int ret = destroy_dumb(fd, &small_handle);
+    CHECK_CLEANUP(ret == 0, "DESTROY_DUMB small buffer");
+    if (ret != 0)
+        goto cleanup;
+
+    /* Linux virtio_gpu_mode_dumb_create accepts only 32 bpp. */
+    struct drm_mode_create_dumb unsupported = { .width = w, .height = h, .bpp = 16 };
+    errno = 0;
+    ret = ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &unsupported);
+    if (ret == 0 && unsupported.handle != handle1 && unsupported.handle != handle2)
+        unexpected_handle = unsupported.handle;
+    REQUIRE(ret == -1 && errno == EINVAL, "unsupported dumb format returns EINVAL");
+
+    struct drm_mode_map_dumb m1 = { .handle = d1.handle };
+    struct drm_mode_map_dumb m2 = { .handle = d2.handle };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m1), "MAP_DUMB m1");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &m2), "MAP_DUMB m2");
+    CHECK(m1.offset != m2.offset, "distinct mmap offsets");
+
+    /* GEM handles belong to the open file description, not the device node. */
+    other_fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    REQUIRE(other_fd >= 0, "second open /dev/dri/card0");
+    struct drm_mode_map_dumb foreign = { .handle = d1.handle };
+    CHECK_ERR(ioctl(other_fd, DRM_IOCTL_MODE_MAP_DUMB, &foreign), ENOENT,
+              "GEM handle is private to one open file description");
+
+    p1 = mmap(NULL, d1.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m1.offset);
+    REQUIRE(p1 != MAP_FAILED, "mmap p1");
+    p2 = mmap(NULL, d2.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m2.offset);
+    REQUIRE(p2 != MAP_FAILED, "mmap p2");
+    memset(p1, 0xAA, d1.size);
+    memset(p2, 0x55, d2.size);
+    CHECK(p1[0] == 0xAA && p1[d1.size - 1] == 0xAA, "p1 untouched after p2 write");
+    CHECK(p2[0] == 0x55 && p2[d2.size - 1] == 0x55, "p2 untouched after p1 write");
+
+    /* Dumb PRIME must export guest pages, not a host-only 3D wrapper. */
+    struct drm_prime_handle exported = {
+        .handle = d1.handle, .flags = O_CLOEXEC, .fd = -1,
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &exported),
+                 "PRIME_HANDLE_TO_FD dumb");
+    export_fd = exported.fd;
+    REQUIRE(export_fd >= 0, "PRIME_HANDLE_TO_FD returns an owned descriptor");
+    struct stat export_stat;
+    REQUIRE_ZERO(fstat(export_fd, &export_stat), "fstat PRIME DMA-BUF");
+    CHECK((export_stat.st_mode & S_IFMT) == 0, "PRIME DMA-BUF has anonymous-inode mode");
+    CHECK((export_stat.st_mode & 0777) == 0600, "PRIME DMA-BUF mode is owner read/write");
+    CHECK(export_stat.st_size == (off_t)d1.size, "PRIME DMA-BUF stat size matches dumb buffer");
+    CHECK(lseek(export_fd, 0, SEEK_END) == (off_t)d1.size, "PRIME DMA-BUF SEEK_END reports size");
+    CHECK(lseek(export_fd, 0, SEEK_SET) == 0, "PRIME DMA-BUF SEEK_SET zero succeeds");
+    CHECK_ERR(lseek(export_fd, 1, SEEK_SET), EINVAL, "PRIME DMA-BUF rejects nonzero SEEK_SET");
+
+    struct drm_prime_handle imported = { .fd = export_fd };
+    REQUIRE_ZERO(ioctl(other_fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &imported),
+                 "PRIME_FD_TO_HANDLE dumb on second open");
+    import_handle = imported.handle;
+    REQUIRE(import_handle != 0, "PRIME import has a valid handle");
+    struct drm_mode_map_dumb imported_map = { .handle = import_handle };
+    REQUIRE_ZERO(ioctl(other_fd, DRM_IOCTL_MODE_MAP_DUMB, &imported_map),
+                 "MAP_DUMB imported PRIME handle");
+    alias_map = mmap(NULL, d1.size, PROT_READ | PROT_WRITE, MAP_SHARED, other_fd,
+                     imported_map.offset);
+    REQUIRE(alias_map != MAP_FAILED, "mmap imported PRIME dumb");
+    alias_map[2] = 0x3C;
+    CHECK(p1[2] == 0x3C, "PRIME import shares guest backing pages");
+    ret = munmap(alias_map, d1.size);
+    CHECK_CLEANUP(ret == 0, "unmap imported PRIME dumb");
+    if (ret != 0)
+        goto cleanup;
+    alias_map = MAP_FAILED;
+
+    struct drm_mode_fb_cmd2 imported_fb = {
+        .width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888,
+        .handles = { import_handle }, .pitches = { d1.pitch },
+    };
+    REQUIRE_ZERO(ioctl(other_fd, DRM_IOCTL_MODE_ADDFB2, &imported_fb),
+                 "ADDFB2 imported PRIME dumb");
+    import_fb = imported_fb.fb_id;
+    REQUIRE(import_fb != 0, "PRIME view has a valid framebuffer ID");
+    ret = ioctl(other_fd, DRM_IOCTL_MODE_RMFB, &import_fb);
+    CHECK_CLEANUP(ret == 0, "RMFB imported PRIME dumb");
+    if (ret != 0)
+        goto cleanup;
+    import_fb = 0;
+    ret = close_owned(&export_fd);
+    CHECK_CLEANUP(ret == 0, "close exported PRIME dma-buf fd");
+    if (ret != 0)
+        goto cleanup;
+
+    /* The imported GEM handle owns its dma-buf reference. */
+    struct drm_mode_map_dumb retained_map = { .handle = import_handle };
+    REQUIRE_ZERO(ioctl(other_fd, DRM_IOCTL_MODE_MAP_DUMB, &retained_map),
+                 "MAP_DUMB imported handle after exported fd close");
+    alias_map = mmap(NULL, d1.size, PROT_READ | PROT_WRITE, MAP_SHARED, other_fd,
+                     retained_map.offset);
+    REQUIRE(alias_map != MAP_FAILED, "mmap imported backing after exported fd close");
+    alias_map[3] = 0xA7;
+    CHECK(p1[3] == 0xA7, "imported handle retains shared backing after fd close");
+    ret = munmap(alias_map, d1.size);
+    CHECK_CLEANUP(ret == 0, "unmap imported backing after exported fd close");
+    if (ret != 0)
+        goto cleanup;
+    alias_map = MAP_FAILED;
+    ret = destroy_dumb(other_fd, &import_handle);
+    CHECK_CLEANUP(ret == 0, "DESTROY_DUMB imported PRIME handle");
+    if (ret != 0)
+        goto cleanup;
+    ret = close_owned(&other_fd);
+    CHECK_CLEANUP(ret == 0, "close second card0 file");
+    if (ret != 0)
+        goto cleanup;
+
+    /* Map the external dma-buf fd itself, not the imported GEM handle. */
+    heap_fd = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
+    REQUIRE(heap_fd >= 0, "open dma-heap for external PRIME import");
+    struct dma_heap_allocation_data heap = {
+        .len = 4096, .fd_flags = O_RDWR | O_CLOEXEC,
+    };
+    REQUIRE_ZERO(ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &heap),
+                 "DMA_HEAP_IOCTL_ALLOC for PRIME import");
+    dma_fd = (int)heap.fd;
+    REQUIRE(dma_fd >= 0, "allocation returns an owned dma-heap descriptor");
+    struct drm_prime_handle heap_import = { .fd = dma_fd };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &heap_import),
+                 "PRIME_FD_TO_HANDLE dma-heap buffer");
+    heap_handle = heap_import.handle;
+    if (heap_handle == handle1 || heap_handle == handle2)
+        heap_handle = 0;
+    REQUIRE(heap_handle != 0, "dma-heap import has its own GEM handle");
+    heap_map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
+    REQUIRE(heap_map != MAP_FAILED, "mmap external dma-heap fd");
+    uint64_t sync = DMA_BUF_SYNC_RW;
+    REQUIRE_ZERO(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync),
+                 "begin CPU access to PRIME-imported dma-buf");
+    heap_map[0] = 0x5a;
+    CHECK(heap_map[0] == 0x5a, "external dma-heap mapping is writable");
+    sync |= DMA_BUF_SYNC_END;
+    REQUIRE_ZERO(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync),
+                 "end CPU access to PRIME-imported dma-buf");
+    sync = 0;
+    CHECK_ERR(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync), EINVAL,
+              "DMA_BUF_IOCTL_SYNC requires an access direction");
+    struct drm_mode_map_dumb mapped = { .handle = heap_handle };
+    CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mapped), EINVAL,
+              "MAP_DUMB rejects imported GEM object with EINVAL");
+    ret = close_owned(&dma_fd);
+    CHECK_CLEANUP(ret == 0, "close source dma-heap fd");
+    if (ret != 0)
+        goto cleanup;
+    heap_map[1] = 0xa5;
+    CHECK(heap_map[1] == 0xa5, "dma-heap mapping remains valid after source fd close");
+    ret = munmap(heap_map, 4096);
+    CHECK_CLEANUP(ret == 0, "unmap external dma-heap mapping");
+    if (ret != 0)
+        goto cleanup;
+    heap_map = MAP_FAILED;
+    struct drm_mode_fb_cmd2 heap_view = {
+        .width = 32, .height = 32, .pixel_format = DRM_FORMAT_XRGB8888,
+        .handles = { heap_handle }, .pitches = { 128 },
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &heap_view),
+                 "ADDFB2 imported dma-heap handle after source fd close");
+    heap_fb = heap_view.fb_id;
+    REQUIRE(heap_fb != 0, "dma-heap view has a valid framebuffer ID");
+    ret = ioctl(fd, DRM_IOCTL_MODE_RMFB, &heap_fb);
+    CHECK_CLEANUP(ret == 0, "RMFB imported dma-heap buffer");
+    if (ret != 0)
+        goto cleanup;
+    heap_fb = 0;
+    ret = destroy_dumb(fd, &heap_handle);
+    CHECK_CLEANUP(ret == 0, "DESTROY_DUMB imported dma-heap buffer");
+    if (ret != 0)
+        goto cleanup;
+    ret = close_owned(&heap_fd);
+    CHECK_CLEANUP(ret == 0, "close dma-heap device");
+    if (ret != 0)
+        goto cleanup;
+
+    /* 在 p1 上画一个梯度，验证用户态写穿透到内核 GlobalPage */
+    uint32_t *px1 = (uint32_t *)p1;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            px1[(size_t)y * (d1.pitch / 4) + x] =
+                ((x * 255 / w) << 16) | ((y * 255 / h) << 8) | 0x80;
+        }
+    }
+    CHECK(px1[0] == ((0 << 16) | (0 << 8) | 0x80), "gradient corner pixel");
+
+    /* --- ADDFB2 两次，期望不同 fb_id --- */
+    struct drm_mode_fb_cmd2 fb1 = {
+        .width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888,
+        .handles = { d1.handle }, .pitches = { d1.pitch },
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb1), "ADDFB2 fb1");
+    fb_id1 = fb1.fb_id;
+    REQUIRE(fb_id1 != 0, "fb1 has a valid framebuffer ID");
+    struct drm_mode_fb_cmd2 fb2 = {
+        .width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888,
+        .handles = { d2.handle }, .pitches = { d2.pitch },
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb2), "ADDFB2 fb2");
+    if (fb2.fb_id != fb_id1)
+        fb_id2 = fb2.fb_id;
+    REQUIRE(fb1.fb_id != fb2.fb_id, "distinct fb_ids");
+    REQUIRE(fb_id2 != 0, "fb2 has a valid framebuffer ID");
+
+    /* --- 把 mode 包成 propblob，构造原子提交 --- */
+    struct drm_mode_create_blob cb = {
+        .data = (uint64_t)(uintptr_t)&mode,
+        .length = sizeof(mode),
+    };
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &cb), "CREATEPROPBLOB");
+    blob_id = cb.blob_id;
+    REQUIRE(blob_id != 0, "scanout mode has a valid blob ID");
+
     uint64_t values[13] = {
         crtc,
         1, cb.blob_id,
@@ -539,7 +613,9 @@ int main(void) {
         .props_ptr = (uint64_t)(uintptr_t)props,
         .prop_values_ptr = (uint64_t)(uintptr_t)values,
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom), 0, "atomic commit fb1");
+    /* A failed ioctl is not evidence that the driver left scanout untouched. */
+    scanout_touched = 1;
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom), "atomic commit fb1");
 
     struct drm_clip_rect clip = {
         .x1 = 0,
@@ -552,18 +628,16 @@ int main(void) {
         .num_clips = 1,
         .clips_ptr = (uint64_t)(uintptr_t)&clip,
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty), 0,
-              "DIRTYFB accepts valid clipped framebuffer damage");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_DIRTYFB, &dirty),
+                 "DIRTYFB accepts valid clipped framebuffer damage");
 
     /* 翻到 fb2 — 这是双缓冲翻页的核心路径 */
     values[3] = fb2.fb_id;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom), 0, "atomic commit fb2");
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom), "atomic commit fb2");
 
     /* DESTROY_DUMB 应该接受合法 handle */
-    struct drm_mode_destroy_dumb dd1 = { .handle = d1.handle };
-    struct drm_mode_destroy_dumb dd2 = { .handle = d2.handle };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd1), 0, "DESTROY_DUMB d1");
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd2), 0, "DESTROY_DUMB d2");
+    REQUIRE_ZERO(destroy_dumb(fd, &handle1), "DESTROY_DUMB d1");
+    REQUIRE_ZERO(destroy_dumb(fd, &handle2), "DESTROY_DUMB d2");
 
     /* GEM lifecycle: DESTROY_DUMB drops only the handle. Existing mmaps
      * keep their backing alive via the per-mapping retainer, and any
@@ -581,14 +655,79 @@ int main(void) {
 
     /* Re-flip fb1 then fb2 — fb backing must survive handle destroy. */
     values[3] = fb1.fb_id;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom), 0,
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom),
               "atomic commit fb1 after DESTROY_DUMB");
     values[3] = fb2.fb_id;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom), 0,
+    REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom),
               "atomic commit fb2 after DESTROY_DUMB");
 
-    munmap(p1, d1.size);
-    munmap(p2, d2.size);
-    close(fd);
+cleanup:
+    if (scanout_touched) {
+        atom.prop_values_ptr = (uint64_t)(uintptr_t)initial;
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atom) == 0,
+                      "restore connector, CRTC mode and primary plane snapshot");
+        uint64_t restored[13] = {0};
+        const char *const names[] = { "connector", "CRTC", "primary plane" };
+        offset = 0;
+        for (uint32_t i = 0; i < 3; i++) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "read back restored %s properties", names[i]);
+            errno = 0;
+            int readback = read_properties(fd, objs[i], types[i], props + offset,
+                                           restored + offset, counts[i]);
+            CHECK_CLEANUP(readback == 0, msg);
+            if (readback == 0) {
+                snprintf(msg, sizeof(msg), "%s properties match snapshot", names[i]);
+                errno = 0;
+                CHECK_CLEANUP(memcmp(restored + offset, initial + offset,
+                                     counts[i] * sizeof(*initial)) == 0, msg);
+            }
+            offset += counts[i];
+        }
+    }
+    if (blob_id) {
+        struct drm_mode_destroy_blob blob = { .blob_id = blob_id };
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &blob) == 0,
+                      "destroy scanout mode blob");
+    }
+    if (fb_id2)
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id2) == 0, "remove fb2");
+    if (fb_id1)
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id1) == 0, "remove fb1");
+    if (heap_fb)
+        CHECK_CLEANUP(ioctl(fd, DRM_IOCTL_MODE_RMFB, &heap_fb) == 0, "remove dma-heap FB");
+    if (heap_map != MAP_FAILED)
+        CHECK_CLEANUP(munmap(heap_map, 4096) == 0, "unmap external dma-heap mapping");
+    if (heap_handle)
+        CHECK_CLEANUP(destroy_dumb(fd, &heap_handle) == 0, "release dma-heap GEM handle");
+    if (dma_fd >= 0)
+        CHECK_CLEANUP(close_owned(&dma_fd) == 0, "close source dma-heap fd");
+    if (heap_fd >= 0)
+        CHECK_CLEANUP(close_owned(&heap_fd) == 0, "close dma-heap device");
+    if (import_fb)
+        CHECK_CLEANUP(ioctl(other_fd, DRM_IOCTL_MODE_RMFB, &import_fb) == 0,
+                      "remove imported PRIME FB");
+    if (alias_map != MAP_FAILED)
+        CHECK_CLEANUP(munmap(alias_map, d1.size) == 0, "unmap imported PRIME alias");
+    if (import_handle)
+        CHECK_CLEANUP(destroy_dumb(other_fd, &import_handle) == 0, "release imported PRIME handle");
+    if (export_fd >= 0)
+        CHECK_CLEANUP(close_owned(&export_fd) == 0, "close exported PRIME dma-buf fd");
+    if (p2 != MAP_FAILED)
+        CHECK_CLEANUP(munmap(p2, d2.size) == 0, "unmap dumb buffer p2");
+    if (p1 != MAP_FAILED)
+        CHECK_CLEANUP(munmap(p1, d1.size) == 0, "unmap dumb buffer p1");
+    if (other_fd >= 0)
+        CHECK_CLEANUP(close_owned(&other_fd) == 0, "close second card0 file");
+    if (unexpected_handle)
+        CHECK_CLEANUP(destroy_dumb(fd, &unexpected_handle) == 0, "release unexpected dumb handle");
+    if (small_handle)
+        CHECK_CLEANUP(destroy_dumb(fd, &small_handle) == 0, "release small dumb handle");
+    if (handle2)
+        CHECK_CLEANUP(destroy_dumb(fd, &handle2) == 0, "release dumb handle d2");
+    if (handle1)
+        CHECK_CLEANUP(destroy_dumb(fd, &handle1) == 0, "release dumb handle d1");
+    if (fd >= 0)
+        CHECK_CLEANUP(close_owned(&fd) == 0, "close card0");
     TEST_DONE();
 }

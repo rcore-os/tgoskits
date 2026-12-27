@@ -30,7 +30,7 @@ dtb_load_addr = 0x47e0_0000
 
 # Zephyr qemu_cortex_a53 links RAM at 0x4000_0000 with a precise ELF entry.
 memory_regions = [
-  [0x4000_0000, 0x0800_0000, 0x7, 0], # System RAM 128M MAP_ALLOC
+  { gpa = 0x4000_0000, size = 0x0800_0000 }, # System RAM 128M
 ]
 
 #

@@ -12,7 +12,7 @@ pub(crate) struct CargoBuildTarget {
 
 /// Resolves workspace-owned freestanding and custom UEFI target specifications.
 pub(crate) fn bare_build_target_for(target: &str) -> Option<CargoBuildTarget> {
-    if target == "loongarch64-unknown-uefi" {
+    if matches!(target, "loongarch64-unknown-uefi" | "riscv64-unknown-uefi") {
         return Some(CargoBuildTarget {
             target: Path::new("scripts/targets/uefi")
                 .join(format!("{target}.json"))
@@ -25,7 +25,7 @@ pub(crate) fn bare_build_target_for(target: &str) -> Option<CargoBuildTarget> {
                 "build-std=core,alloc".to_string(),
             ],
             // compiler_builtins otherwise embeds bitcode into object files with
-            // `.llvmbc`/`.llvmcmd` sections that the LoongArch assembler rejects.
+            // `.llvmbc`/`.llvmcmd` sections that ELF assemblers reject.
             // The workspace release profile enables fat LTO globally; this
             // target must disable it locally because embedded bitcode is not
             // compatible with the ELF linker path.

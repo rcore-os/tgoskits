@@ -15,20 +15,20 @@ description: 适配或修复 ArceOS 测试用例以通过 `cargo xtask arceos te
 axtest target，也不得在 std 测试中用 fake runtime 代替真实运行时。
 
 用例的目标风险、必要性、缺陷敏感度与跨层去重先按
-[`test-quality`](../test-quality/SKILL.md) 判断；先复用或增强已有完整功能测试，不按参数、平台实例或 case 清单新增断言。本技能只补充 ArceOS QEMU 的发现、配置和运行契约，指定 case 是执行选择，不是测试设计粒度。
+`test-quality` 判断；先复用或增强已有完整功能测试，不按参数、平台实例或 case 清单新增断言。本技能只补充 ArceOS QEMU 的发现、配置和运行契约，指定 case 是执行选择，不是测试设计粒度。
 
 上层 Starry kernel、Axvisor 和板卡测试包才直接持有 `axtest` 依赖，并通过
 `cargo xtask ktest qemu` 或 `cargo xtask ktest board` 运行。旧的目录式 `axtest` 组不由本
 命令发现；选择 `--test-group axtest` 时应转用 `ktest`。
 
-宿主允许列表和纯模型测试规则见 [`update-std-tests`](../update-std-tests/SKILL.md)，
-Starry/板卡边界和目录契约见 [`starry-test-suit`](../starry-test-suit/SKILL.md)。
+宿主允许列表和纯模型测试规则见 `update-std-tests`，
+Starry/板卡边界和目录契约见 `starry-test-suit`。
 
 ## 工作方式
 
 1. 先读目标测试的 manifest、实现入口、现有 `build-*.toml` 与 `qemu-*.toml`，不要盲目复制别的目录。
 2. 再参考最接近的现有测试目录，复用必要配置，但按当前测试的实际行为改写。
-3. 判断测试属于 Rust、C、generic 还是 board 流程，并使用对应发现器；按[test-quality的启动复用约束](../test-quality/SKILL.md#36-优先复用启动)先检查已有批次，兼容成员统一开启所需feature并集，调用选择与feature解耦。只有存在具体不兼容或判定差异时才独立启动。
+3. 判断测试属于 Rust、C、generic 还是 board 流程，并使用对应发现器；按 `test-quality` 的启动复用规则先检查已有批次，兼容成员统一开启所需feature并集，调用选择与feature解耦。只有存在具体不兼容或判定差异时才独立启动。
 4. 改完后运行最小的 `cargo xtask arceos test qemu ...` 命令验证。
 
 ## 必查项

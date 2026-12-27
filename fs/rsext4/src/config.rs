@@ -1,5 +1,8 @@
 //! Configuration constants used across the ext4 implementation.
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use crate::superblock::*;
 
 // ============================================================================
@@ -7,6 +10,7 @@ use crate::superblock::*;
 // ============================================================================
 /// Default filesystem block size selected by rsext4 mkfs.
 pub const BLOCK_SIZE: usize = 4096;
+/// Default filesystem block size widened to the 32-bit format used on disk.
 pub const BLOCK_SIZE_U32: u32 = BLOCK_SIZE as u32;
 /// Smallest filesystem block size supported by ext4.
 pub const MIN_BLOCK_SIZE: u32 = 1024;
@@ -23,10 +27,13 @@ pub const LOG_BLOCK_SIZE: u32 = 2;
 // ============================================================================
 
 /// Size of a 64-bit ext4 group descriptor in bytes.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const GROUP_DESC_SIZE: u16 = 64;
 /// Size of a legacy 32-bit ext4 group descriptor in bytes.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const GROUP_DESC_SIZE_OLD: u16 = 32;
 /// Largest group descriptor accepted by Linux ext4.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const GROUP_DESC_SIZE_MAX: u16 = 1024;
 // ============================================================================
 // Inode geometry
@@ -74,6 +81,7 @@ pub const RESERVED_INODES: u32 = 10;
 pub const SUPERBLOCK_OFFSET: u64 = 1024;
 
 /// Serialized superblock size in bytes.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub const SUPERBLOCK_SIZE: usize = 1024;
 
 /// Number of reserved GDT blocks kept for future online resize growth.

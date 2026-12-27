@@ -1,9 +1,11 @@
 # Starry Wayland/Weston 应用
 
 本应用用例在 StarryOS 上通过 QEMU virtio GPU 和输入设备运行 Weston
-（Wayland 参考合成器）。自动化测试用于证明合成器可以通过 DRM 后端启动并
-接受 Wayland 客户端连接。下面的手动流程会用 VNC 暴露同一套图形栈，便于交互式
-运行 `gtk4-demo`。
+（Wayland 参考合成器）。自动化测试用 DRM/pixman 后端启动合成器，枚举其
+Wayland 全局接口，运行真实 Wayland 客户端（SHM、subsurface、damage、多客户端、
+客户端重连），检查客体 DRM/evdev 前提，并验证干净退出和重新启动。同一份脚本
+也可以在 Linux 宿主机上用 headless 后端作为行为基准运行。下面的手动流程会用
+VNC 暴露同一套图形栈，便于交互式运行 `gtk4-demo`。
 
 ## 宿主机前置条件
 
@@ -16,7 +18,31 @@ brew install e2fsprogs
 export PATH="/opt/homebrew/opt/e2fsprogs/sbin:$PATH"
 ```
 
+运行 Linux 宿主机对照测试前，需要安装 Weston 及其 demo 客户端和
+`wayland-info`：
+
+```bash
+# Debian/Ubuntu
+sudo apt-get install -y weston wayland-utils
+# Alpine
+sudo apk add weston weston-backend-headless weston-shell-desktop \
+             weston-clients wayland-utils
+```
+
 以下命令都在仓库根目录执行。
+
+## Linux 宿主机对照
+
+测试脚本把场景断言与后端、客户端启动分开。在没有 `/dev/dri/card0` 的宿主机上，
+显式允许后使用 headless 后端，因此可以先在宿主机内核上跑同一组断言：
+
+```bash
+WAYLAND_TEST_ALLOW_HEADLESS=1 sh apps/starry/wayland/wayland-test.sh
+```
+
+宿主机运行同样会输出 `CASE PASS`、`SUMMARY` 和 `WAYLAND_TEST_PASSED`。headless
+宿主机上 DRM 和 evdev 场景显示为 `CASE SKIP`；其余协议和客户端场景必须在两侧
+都通过。host/guest 共用测试脚本的写法可参考 `apps/starry/openssh`。
 
 ## 自动化测试
 
@@ -36,13 +62,42 @@ WAYLAND_TEST_RESULT PASSED
 WAYLAND_TEST_PASSED
 ```
 
-app 的 prebuild 步骤会先在宿主机下载较大的 `llvm21-libs` APK 依赖闭包，并把这些
-APK 注入 rootfs overlay。客体内脚本是 [`wayland-test.sh`](wayland-test.sh)。它会
-先安装预取的 APK，然后通过带超时和 HTTP 镜像 fallback 的 Alpine apk 安装
-`weston`、`weston-backend-drm` 和 `weston-shell-desktop`，检查 `/dev/dri/card0`
-是否存在，检查 `/dev/input/event*`，用 DRM/pixman 后端启动 Weston，等待
-`/tmp/wayland-*` socket 出现，在 `weston-info` 可用时连接一个客户端，扫描 Weston
-日志中的明显启动错误，然后干净关闭合成器。
+app 的 prebuild 步骤会先在宿主机下载 Weston 依赖闭包（包括客户端 demo 和
+`wayland-info`，以及 DRM 后端使用的 LLVM 库），并把这些 APK 注入 rootfs
+overlay。客体内脚本是 [`wayland-test.sh`](wayland-test.sh)。它会先安装预取的
+APK，然后通过带超时和 HTTP 镜像 fallback 的 Alpine apk 安装 `weston`、
+`weston-backend-drm`、`weston-shell-desktop`、`weston-clients` 和
+`wayland-utils`。测试使用独立的 `XDG_RUNTIME_DIR`（位于
+`/tmp/wayland-test-$$/runtime`），不依赖也不干扰已有的 `/tmp/wayland-*` socket。
+
+每个场景都会单独输出结果，最后给出汇总：
+
+```text
+CASE PASS compositor_socket
+...
+SUMMARY: PASS=11 FAIL=0 SKIP=0
+WAYLAND_TEST_RESULT PASSED
+WAYLAND_TEST_PASSED
+```
+
+场景如下：
+
+| 场景 | 验证内容 |
+|------|----------|
+| `compositor_socket` | Weston 创建可读写的 `wayland-*` socket |
+| `compositor_globals` | `wayland-info` 能连接并看到 `wl_compositor`、`wl_shm`、`wl_subcompositor`、`xdg_wm_base`（DRM 下还要求 `wl_seat`/`wl_output`） |
+| `shm_client` | `weston-simple-shm` 持续存活并不断提交 SHM buffer |
+| `subsurface_client` | `weston-subsurfaces` 创建并提交 subsurface |
+| `damage_client` | `weston-simple-damage` 对 SHM surface 做 damage 后提交 |
+| `multiple_clients` | 三个不同客户端共享同一个合成器 |
+| `client_reconnect` | 杀掉一个客户端不会杀死合成器，新客户端仍可连接 |
+| `drm_device` | 客体 `/dev/dri/card0` 存在（仅 DRM 后端） |
+| `input_devices` | 客体 `/dev/input/event*` 存在（仅 DRM 后端） |
+| `clean_shutdown` | SIGTERM 停止 Weston 并移除 socket |
+| `compositor_restart` | 新 Weston 实例可以重新启动并接受客户端 |
+
+DRM 和输入场景只会在 headless 宿主机上跳过。在 StarryOS 上缺少
+`/dev/dri/card0` 是硬失败，因为本 app 就是 DRM 后端合成器测试。
 
 自动化测试覆盖的内核路径：
 
@@ -239,7 +294,8 @@ tail -100 /tmp/weston.log
 
 ### 第八步：可选的 SHM 客户端检查
 
-如果镜像中存在 `weston-simple-shm`，可以用它作为很小的 SHM 渲染客户端：
+如果镜像中存在 `weston-simple-shm`（自动流程现在已经会安装
+`weston-clients`），可以用它作为很小的 SHM 渲染客户端：
 
 ```sh
 weston-simple-shm &

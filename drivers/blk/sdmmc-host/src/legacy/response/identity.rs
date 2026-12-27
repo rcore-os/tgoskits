@@ -1,10 +1,12 @@
 /// OCR register (R3/CMD58 response)
 #[derive(Debug, Clone, Copy)]
 pub struct OcrResponse {
+    /// Raw 32-bit OCR payload from an R3 or CMD58 response.
     pub raw: u32,
 }
 
 impl OcrResponse {
+    /// Wraps a raw OCR payload without additional validation.
     pub fn from_raw(raw: u32) -> Self {
         Self { raw }
     }
@@ -63,10 +65,12 @@ impl OcrResponse {
 /// R6: Published RCA response
 #[derive(Debug, Clone, Copy)]
 pub struct RcaResponse {
+    /// Raw 32-bit R6 response word.
     pub raw: u32,
 }
 
 impl RcaResponse {
+    /// Wraps a raw R6 response word without additional validation.
     pub fn from_raw(raw: u32) -> Self {
         Self { raw }
     }
@@ -85,10 +89,12 @@ impl RcaResponse {
 /// R7: Interface condition response
 #[derive(Debug, Clone, Copy)]
 pub struct IfCondResponse {
+    /// Raw 32-bit R7 interface-condition response word.
     pub raw: u32,
 }
 
 impl IfCondResponse {
+    /// Wraps a raw R7 response word without additional validation.
     pub fn from_raw(raw: u32) -> Self {
         Self { raw }
     }
@@ -113,10 +119,12 @@ impl IfCondResponse {
 /// SPI and SDIO transports).
 #[derive(Debug, Clone, Copy)]
 pub struct CsdResponse {
+    /// 16-byte CSD register in wire order (most-significant byte first).
     pub raw: [u8; 16],
 }
 
 impl CsdResponse {
+    /// Wraps a 16-byte CSD payload without additional validation.
     pub fn from_raw(raw: [u8; 16]) -> Self {
         Self { raw }
     }
@@ -174,10 +182,12 @@ impl CsdResponse {
 /// decoded here. eMMC uses a different field layout and is not supported.
 #[derive(Debug, Clone, Copy)]
 pub struct CidResponse {
+    /// 16-byte CID register in wire order (most-significant byte first).
     pub raw: [u8; 16],
 }
 
 impl CidResponse {
+    /// Wraps a 16-byte CID payload without additional validation.
     pub fn from_raw(raw: [u8; 16]) -> Self {
         Self { raw }
     }

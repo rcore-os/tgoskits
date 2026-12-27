@@ -64,27 +64,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: yarn
-          cache-dependency-path: docs/yarn.lock
-
-      - name: Enable Corepack
-        run: corepack enable
-
-      - name: Install dependencies
-        working-directory: docs
-        run: yarn install --frozen-lockfile
-
-      - name: Validate catalog discovery
-        working-directory: docs
-        run: yarn test
-
-      - name: Build Docusaurus site
-        working-directory: docs
-        run: yarn build
+      - name: Build Docs site
+        uses: ./.github/actions/build-docs
 
       - name: Set up Pages
         id: pages

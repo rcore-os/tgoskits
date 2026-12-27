@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # run_pytui.py — on-target gate for the StarryOS Python TUI carpet (textual + casca).
 #
-# Runs each framework carpet (TextualCarpet / CascaCarpet) as its own subprocess; each carpet
+# Runs each framework and application in its own subprocess. Each test
 # self-checks and prints `<LIB>_RESULT ok=N fail=F`, then `<LIB>_DONE` only when its fail count is
 # zero. A carpet counts as OK only when its DONE marker is present, it exited 0, and no `  FAIL `
-# line appears in its output. Prints `PY_TUI_OK=<P>/<T>` and `TEST PASSED` only when BOTH carpets
+# line appears in its output. Prints `PY_TUI_OK=<P>/<T>` and `TEST PASSED` only when all tests
 # pass, else `TEST FAILED`. The PASS/FAIL anchor lives ONLY here so the success regex cannot
 # self-match on the launch command.
 #
 # Deterministic and headless: textual runs through App.run_test() (virtual terminal, no TTY);
-# casca renders through an in-process capture surface. No threads, timers, network, or randomness.
+# casca renders through an in-process capture surface. Posting uses only guest-local loopback.
 import os
 import subprocess
 import sys
@@ -26,12 +26,12 @@ os.environ.setdefault("COLUMNS", "80")
 os.environ.setdefault("LINES", "24")
 
 PY = sys.executable
-# (name, module, DONE marker, PYTHONPATH for its subprocess). Each real-app carpet imports from its
-# OWN pip --target dir because the pins are MUTUALLY INCOMPATIBLE: leg A (textual 8.2.8), toolong
-# (0.58.1), frogmouth (0.43.2), posting (6.1.0) and tetris (8.2.8) cannot share a site-packages.
+# (name, module, DONE marker, PYTHONPATH). Apps with conflicting Textual versions use separate dirs.
 CARPETS = [
     ("textual", "TextualCarpet.py", "TEXTUAL_DONE", "/opt/pytui"),
     ("casca", "CascaCarpet.py", "CASCA_DONE", "/opt/pytui"),
+    ("science-calc", "ScienceCalcCarpet.py", "SCIENCE_CALC_DONE", "/opt/pytui"),
+    ("spark-tudu", "SparkTuduCarpet.py", "SPARK_TUDU_DONE", "/opt/pytui"),
     ("toolong", "ToolongCarpet.py", "TOOLONG_DONE", "/opt/pytui-toolong"),
     ("frogmouth", "FrogmouthCarpet.py", "FROGMOUTH_DONE", "/opt/pytui-frogmouth"),
     # leg B (heavy): a real interactive textual game + the heaviest real textual API user.
@@ -42,7 +42,7 @@ CARPETS = [
 ]
 
 print("=== python3 %s ===" % sys.version.split()[0])
-print("=== py-tui: TUI framework carpets (textual | casca) + real apps (toolong | frogmouth | posting | tetris) — headless, exact-assertion ===")
+print("=== py-tui: " + " | ".join(case[0] for case in CARPETS) + " (headless) ===")
 
 passed = 0
 for name, fn, marker, pythonpath in CARPETS:

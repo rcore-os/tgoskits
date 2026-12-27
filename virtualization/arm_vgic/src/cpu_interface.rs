@@ -334,6 +334,10 @@ impl CpuInterfaceState {
         ((self.vmcr & ICH_VMCR_VPMR_MASK) >> ICH_VMCR_VPMR_SHIFT) as u8
     }
 
+    pub(crate) const fn guest_group_enabled(&self) -> bool {
+        self.vmcr & ICH_VMCR_VENG1 != 0
+    }
+
     /// Updates the guest-visible virtual priority mask.
     pub fn set_icc_priority_mask(&mut self, value: u8) {
         self.vmcr = (self.vmcr & !ICH_VMCR_VPMR_MASK) | (u64::from(value) << ICH_VMCR_VPMR_SHIFT);

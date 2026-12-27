@@ -56,7 +56,7 @@ impl TaskSystem {
         // work on this CPU.
         let completed_incoming_migration_demand = detached[..drained]
             .iter()
-            .filter(|message| message.operation() == InboxOperation::Migration)
+            .filter(|message| message.is_placement_transfer())
             .try_fold(0_u64, |demand, message| {
                 demand.checked_add(message.placement_demand())
             })
@@ -98,7 +98,7 @@ impl TaskSystem {
                 };
                 let source_has_candidate = match balance_class {
                     SchedulingClass::Deadline | SchedulingClass::Realtime => self
-                        .root_domain
+                        .domain_of_cpu(cpu.owner())
                         .cpu_has_overload(cpu.owner(), balance_class),
                     SchedulingClass::Fair => cpu.load_summary().has_pushable_fair(),
                     SchedulingClass::Stop => false,
@@ -190,7 +190,7 @@ impl TaskSystem {
                 self.reconcile_owner_affinity_update(cpu.as_mut(), &core)?;
                 continue;
             }
-            if operation == InboxOperation::Migration {
+            if message.is_placement_transfer() {
                 if target != owner {
                     return Err(TaskError::CpuOwnerMismatch {
                         expected: target.as_u32(),
@@ -285,7 +285,10 @@ impl TaskSystem {
                 self.enqueue_owner_thread(
                     cpu.as_mut(),
                     Arc::clone(&core),
-                    EnqueueReason::Migrated,
+                    match operation {
+                        InboxOperation::InitialActivation => EnqueueReason::InitialActivation,
+                        _ => EnqueueReason::Migrated,
+                    },
                 )?;
                 if needs_affinity_move {
                     self.reconcile_owner_affinity_update(cpu.as_mut(), &core)?;

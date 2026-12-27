@@ -20,13 +20,27 @@ pub type DirMaker = Arc<dyn Fn(WeakDirEntry) -> Arc<dyn DirNodeOps> + Send + Syn
 #[derive(Clone)]
 pub enum NodeOpsMux {
     /// A directory node.
-    Dir(DirMaker),
+    Dir(
+        /// Builder for the directory's operations.
+        DirMaker,
+    ),
     /// A file node.
-    File(Arc<dyn RegularFileOps>),
+    File(
+        /// Regular-file operations backing this entry.
+        Arc<dyn RegularFileOps>,
+    ),
     /// A non-regular inode whose I/O is selected by the operating system.
-    Special(Arc<dyn NodeOps>, SpecialNodeKind),
+    Special(
+        /// Node operations shared with the operating system.
+        Arc<dyn NodeOps>,
+        /// Open semantics assigned to this special node.
+        SpecialNodeKind,
+    ),
     /// A symbolic link.
-    Symlink(Arc<dyn SymlinkOps>),
+    Symlink(
+        /// Target capability backing this symbolic link.
+        Arc<dyn SymlinkOps>,
+    ),
 }
 
 enum SchemaEntry {

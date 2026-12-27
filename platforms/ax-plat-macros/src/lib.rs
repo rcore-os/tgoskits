@@ -1,3 +1,5 @@
+//! Procedural macros for implementing and entering `ax-plat` platforms.
+
 #![doc = include_str!("../README.md")]
 
 use proc_macro::TokenStream;

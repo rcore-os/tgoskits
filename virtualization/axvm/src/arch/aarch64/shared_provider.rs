@@ -1,22 +1,20 @@
 //! Mediation for physical MMIO providers shared with a passthrough guest.
 
 use core::ops::Range;
-use std::{format, sync::Arc, vec::Vec};
+use std::{format, sync::Arc, vec, vec::Vec};
 
 use axdevice::*;
-use axdevice_base::{AccessWidth, DeviceError};
-use axvm_types::AddressSpacePolicy;
-use rdif_clk::ClockMmioWriteProtection;
+use rdif_clk::{ClockMmioGrant, SharedWindowGrant};
 
 use crate::{
     config::*,
-    host::shared_mmio::{MmioRegisterAccess, SharedMmioDevice},
+    host::shared_mmio::{OwnerClockWindow, SharedMmioDevice},
     machine::*,
     *,
 };
 
 fn clock_references_for_plan(config: &AxVMConfig) -> Vec<GuestClockReference> {
-    if config.address_space_policy() != AddressSpacePolicy::Passthrough {
+    if config.guest_profile() != GuestProfile::Passthrough {
         return Vec::new();
     }
     config
@@ -49,7 +47,7 @@ impl SharedProviderBootstrap {
                 Arc::new(SharedProviderModel {
                     name,
                     region: plan.region,
-                    protections: plan.protections.clone(),
+                    grant: plan.grant.clone(),
                 }),
             ));
         }
@@ -65,20 +63,55 @@ impl SharedProviderBootstrap {
 }
 
 fn build_provider_plans(references: &[GuestClockReference]) -> AxVmResult<Vec<SharedProviderPlan>> {
-    let mut plans = Vec::new();
+    let mut providers: Vec<(u32, Vec<&GuestClockReference>)> = Vec::new();
     for reference in references {
-        let Some(region) = provider_region(reference)? else {
+        match providers
+            .iter_mut()
+            .find(|(phandle, _)| *phandle == reference.provider_phandle)
+        {
+            Some((_, group)) => group.push(reference),
+            None => providers.push((reference.provider_phandle, vec![reference])),
+        }
+    }
+
+    let mut plans = Vec::new();
+    for (provider_phandle, group) in providers {
+        let Some(region) = provider_region(group[0])? else {
             continue;
         };
-        let clock_id = provider_clock_id(reference)?;
-        let protections = provider_protections(reference.provider_phandle, clock_id)?;
-        if protections.is_empty() {
+        for reference in &group {
+            if provider_region(reference)? != Some(region) {
+                return Err(AxVmError::invalid_config(format!(
+                    "clock provider {provider_phandle:#x} resolved to inconsistent MMIO regions"
+                )));
+            }
+        }
+
+        let clock_ids = group
+            .iter()
+            .map(|reference| provider_clock_id(reference))
+            .collect::<AxVmResult<Vec<_>>>()?;
+        let Some(grant) = provider_window(provider_phandle, &clock_ids, region)? else {
             continue;
+        };
+
+        // The provider narrows its own window to the range the firmware
+        // located; anything else would mean the description moved the window.
+        if grant.base() != region.base || grant.length() != region.length {
+            return Err(AxVmError::resource_unavailable(
+                "clock provider window",
+                format!(
+                    "provider {provider_phandle:#x} narrowed {:#x}..+{:#x} instead of the located \
+                     window {:#x}..+{:#x}",
+                    grant.base(),
+                    grant.length(),
+                    region.base,
+                    region.length
+                ),
+            ));
         }
-        for protection in &protections {
-            validate_protection(region, *protection)?;
-        }
-        merge_provider_plan(&mut plans, reference.provider_phandle, region, protections)?;
+
+        plans.push(SharedProviderPlan { region, grant });
     }
     Ok(plans)
 }
@@ -112,10 +145,11 @@ fn provider_clock_id(reference: &GuestClockReference) -> AxVmResult<rdif_clk::Cl
     Ok(rdif_clk::ClockId::from(*selector as usize))
 }
 
-fn provider_protections(
+fn provider_window(
     provider_phandle: u32,
-    clock_id: rdif_clk::ClockId,
-) -> AxVmResult<Vec<ClockMmioWriteProtection>> {
+    clock_ids: &[rdif_clk::ClockId],
+    region: GuestMmioRegion,
+) -> AxVmResult<Option<ClockMmioGrant>> {
     let provider_id =
         rdrive::fdt_phandle_to_device_id(provider_phandle.into()).ok_or_else(|| {
             AxVmError::resource_unavailable(
@@ -135,98 +169,32 @@ fn provider_protections(
             format!("failed to lock FDT phandle {provider_phandle:#x}: {error}"),
         )
     })?;
-    clock
-        .assignment_mmio_write_protection(clock_id)
-        .ok_or_else(|| {
-            AxVmError::unsupported(
-                "mediate shared clock provider",
-                format!(
-                    "clock {:#x} on provider {provider_phandle:#x} has no assignment protection",
-                    clock_id.raw()
-                ),
-            )
-        })
-}
+    let requested_end = region.base.checked_add(region.length).ok_or_else(|| {
+        AxVmError::resource_unavailable(
+            "clock provider window",
+            format!("clock provider {provider_phandle:#x} window overflows this host"),
+        )
+    })?;
+    let requested = region.base..requested_end;
 
-fn validate_protection(
-    region: GuestMmioRegion,
-    protection: ClockMmioWriteProtection,
-) -> AxVmResult {
-    let (offset, length) = match protection {
-        ClockMmioWriteProtection::Deny { offset, length } => {
-            if length == 0 {
-                return Err(AxVmError::invalid_config(
-                    "shared MMIO deny protection has an empty range",
-                ));
-            }
-            (offset, length)
-        }
-        ClockMmioWriteProtection::MaskedWrite32 {
-            offset,
-            value_mask,
-            write_enable_mask,
-        } => {
-            if !offset.is_multiple_of(4) {
-                return Err(AxVmError::invalid_config(format!(
-                    "shared MMIO masked-write protection offset {offset:#x} is unaligned"
-                )));
-            }
-            if value_mask == 0 || write_enable_mask == 0 || value_mask & write_enable_mask != 0 {
-                return Err(AxVmError::invalid_config(
-                    "shared MMIO masked-write protection has invalid masks",
-                ));
-            }
-            (offset, 4)
-        }
-    };
-    let end = offset
-        .checked_add(length)
-        .filter(|end| *end <= region.length)
-        .ok_or_else(|| {
-            AxVmError::invalid_config(format!(
-                "shared MMIO protection {offset:#x}..+{length:#x} exceeds provider range {:#x}",
-                region.length
-            ))
-        })?;
-    debug_assert!(end <= region.length);
-    Ok(())
-}
-
-fn merge_provider_plan(
-    plans: &mut Vec<SharedProviderPlan>,
-    provider_phandle: u32,
-    region: GuestMmioRegion,
-    protections: Vec<ClockMmioWriteProtection>,
-) -> AxVmResult {
-    if let Some(plan) = plans
-        .iter_mut()
-        .find(|plan| plan.provider_phandle == provider_phandle)
-    {
-        if plan.region != region {
-            return Err(AxVmError::invalid_config(format!(
-                "clock provider {provider_phandle:#x} resolved to inconsistent MMIO regions"
-            )));
-        }
-        for protection in protections {
-            if !plan.protections.contains(&protection) {
-                plan.protections.push(protection);
-            }
-        }
-        return Ok(());
+    // The borrow issues the window only; the returned grant holds the
+    // provider's own access path, so no device guard outlives this call.
+    match clock.assignment_mmio_window(clock_ids, requested) {
+        Some(SharedWindowGrant::Granted(grant)) => Ok(Some(grant)),
+        Some(SharedWindowGrant::Unmediated) => Ok(None),
+        None => Err(AxVmError::unsupported(
+            "mediate shared clock provider",
+            format!(
+                "provider {provider_phandle:#x} cannot mediate {:#x}..+{:#x} for clocks {:?}",
+                region.base, region.length, clock_ids
+            ),
+        )),
     }
-
-    plans.push(SharedProviderPlan {
-        provider_phandle,
-        region,
-        protections,
-    });
-    Ok(())
 }
 
 struct SharedProviderPlan {
-    provider_phandle: u32,
     region: GuestMmioRegion,
-    protections: Vec<ClockMmioWriteProtection>,
+    grant: ClockMmioGrant,
 }
 
 fn checked_range(region: GuestMmioRegion) -> AxVmResult<Range<u64>> {
@@ -242,7 +210,7 @@ fn checked_range(region: GuestMmioRegion) -> AxVmResult<Range<u64>> {
 struct SharedProviderModel {
     name: std::string::String,
     region: GuestMmioRegion,
-    protections: Vec<ClockMmioWriteProtection>,
+    grant: ClockMmioGrant,
 }
 
 impl DeviceModel for SharedProviderModel {
@@ -270,49 +238,29 @@ impl DeviceModel for SharedProviderModel {
                 ),
             });
         }
+        if self.grant.base() as u64 != base || self.grant.length() as u64 != length {
+            return Err(DeviceManagerError::InvalidConfig {
+                operation: "build shared MMIO provider",
+                detail: format!(
+                    "provider grant {:#x}..+{:#x} differs from planned range \
+                     {base:#x}..+{length:#x}",
+                    self.grant.base(),
+                    self.grant.length()
+                ),
+            });
+        }
 
-        let mapped = axklib::mmio::ioremap(
-            mmio_api::MmioAddr::from(self.region.base),
-            self.region.length,
-        )
-        .map_err(|error| DeviceManagerError::ResourceNotFound {
-            operation: "map shared MMIO provider",
-            resource: format!("{:#x}/{:#x}: {error}", self.region.base, self.region.length),
-        })?;
+        // The trap serves the firmware-described window, but every register
+        // access goes through the clock provider's own window grant, so no
+        // described address is mapped here.
         let device = Arc::new(SharedMmioDevice::new(
             self.name.clone(),
             self.region.base,
             self.region.length,
-            self.protections.clone(),
-            Arc::new(MappedMmio { mapped }),
+            Arc::new(OwnerClockWindow::new(self.grant.clone())),
         ));
         Ok(DeviceBundle::from_registration(DeviceRegistration::Device(
             device,
         )))
-    }
-}
-
-struct MappedMmio {
-    mapped: mmio_api::Mmio,
-}
-
-impl MmioRegisterAccess for MappedMmio {
-    fn read(&self, offset: usize, width: AccessWidth) -> Result<u64, DeviceError> {
-        Ok(match width {
-            AccessWidth::Byte => u64::from(self.mapped.read::<u8>(offset)),
-            AccessWidth::Word => u64::from(self.mapped.read::<u16>(offset)),
-            AccessWidth::Dword => u64::from(self.mapped.read::<u32>(offset)),
-            AccessWidth::Qword => self.mapped.read::<u64>(offset),
-        })
-    }
-
-    fn write(&self, offset: usize, width: AccessWidth, value: u64) -> Result<(), DeviceError> {
-        match width {
-            AccessWidth::Byte => self.mapped.write(offset, value as u8),
-            AccessWidth::Word => self.mapped.write(offset, value as u16),
-            AccessWidth::Dword => self.mapped.write(offset, value as u32),
-            AccessWidth::Qword => self.mapped.write(offset, value),
-        }
-        Ok(())
     }
 }

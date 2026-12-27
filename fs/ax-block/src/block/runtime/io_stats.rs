@@ -21,17 +21,29 @@ use crate::os::{monotonic_time, sync::RawSpinLock};
 /// pre-enqueue admission releases in-flight state without completing an I/O.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BlockIoStats {
+    /// Terminal read operations, including failed reads.
     pub reads: u64,
+    /// Retired read bytes in 512-byte units, including failed reads.
     pub sectors_read: u64,
+    /// Cumulative read latency in monotonic nanoseconds.
     pub read_ns: u64,
+    /// Terminal write and write-zeroes operations, including failures.
     pub writes: u64,
+    /// Retired write and write-zeroes bytes in 512-byte units.
     pub sectors_written: u64,
+    /// Cumulative write and write-zeroes latency in monotonic nanoseconds.
     pub write_ns: u64,
+    /// Terminal hardware flush operations, including failed flushes.
     pub flushes: u64,
+    /// Cumulative hardware flush latency in monotonic nanoseconds.
     pub flush_ns: u64,
+    /// Terminal completions reported with an I/O failure.
     pub failed_requests: u64,
+    /// Admitted non-flush requests that have not completed or been cancelled.
     pub inflight: u64,
+    /// Monotonic nanoseconds during which a non-flush request was in flight.
     pub busy_ns: u64,
+    /// Sum of terminal read, write, zero, and flush latencies in nanoseconds.
     pub weighted_ns: u64,
 }
 

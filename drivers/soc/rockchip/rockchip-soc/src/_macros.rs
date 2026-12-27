@@ -1,5 +1,8 @@
 macro_rules! def_id {
     ($n:ident, $t:ty) => {
+        #[doc = concat!(
+            "Strongly typed identifier backed by `", stringify!($t), "`."
+        )]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $n($t);
 
@@ -28,10 +31,16 @@ macro_rules! def_id {
         }
 
         impl $n {
+            #[doc = concat!(
+                "Returns the raw `", stringify!($t), "` value of this `", stringify!($n), "`."
+            )]
             pub const fn value(&self) -> $t {
                 self.0
             }
 
+            #[doc = concat!(
+                "Creates a `", stringify!($n), "` from a raw `", stringify!($t), "` value."
+            )]
             pub const fn new(value: $t) -> Self {
                 Self(value)
             }

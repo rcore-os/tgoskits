@@ -34,6 +34,7 @@ axklib = { workspace = true, features = ["buddy-slab"] }
 ax-plat.workspace = true
 heapless = "0.9"
 log.workspace = true
+mmio-api.workspace = true
 ax-memory-addr.workspace = true
 ax-percpu.workspace = true
 rdrive.workspace = true

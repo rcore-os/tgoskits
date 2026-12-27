@@ -117,8 +117,7 @@ impl RootDomain {
             if made_progress
                 && self.overload.contains_class(claim.source, claim.class)
                 && self
-                    .runqueues
-                    .get(claim.source.as_usize())
+                    .remote(claim.source)
                     .is_some_and(|remote| remote.is_online())
             {
                 push.publish_target(&mut state, Some(claim.source));
@@ -162,7 +161,9 @@ impl RootDomain {
         let target = self
             .overload
             .find_next_class(class, state.cursor, excluded, |cpu| {
-                self.runqueues[cpu.as_usize()].is_online()
+                self.remote(cpu)
+                    .expect("owner belongs to this root domain")
+                    .is_online()
             });
         self.push_iterator(class).publish_target(state, target);
         target
@@ -174,7 +175,7 @@ impl RootDomain {
         mut target: Option<CpuId>,
     ) {
         while let Some(source) = target {
-            let Some(remote) = self.runqueues.get(source.as_usize()) else {
+            let Some(remote) = self.remote(source) else {
                 return;
             };
             if remote.kick_scheduler_work() {
@@ -204,10 +205,13 @@ pub fn observe_root_domain_push_locks_for_test(
 ) -> Result<bool, TaskError> {
     crate::runtime::context::validate_task_context()?;
     let system = crate::runtime::context::runtime_task_system()?;
+    // SAFETY: validation above requires a published current task context.
+    let cpu = CpuId::new(unsafe { task_runtime::current_cpu_id() }.as_u32());
+    let domain = system.domain_of_cpu(cpu);
     let held = [RootDomainPushClass::Deadline, RootDomainPushClass::Realtime]
         .into_iter()
         .all(|class| {
-            let _state = system.root_domain.push_iterator(class).lock_state();
+            let _state = domain.push_iterator(class).lock_state();
             observe()
         });
     Ok(held)

@@ -1,6 +1,8 @@
 //! Page table manipulation.
 
-use ax_alloc::{UsageKind, global_allocator};
+use core::num::NonZeroUsize;
+
+use ax_alloc::{PageRequest, PageSegment, UsageKind, global_allocator};
 #[doc(no_inline)]
 pub use ax_cpu::paging::MappingFlags;
 pub use ax_cpu::{PhysAddr, VirtAddr};
@@ -17,19 +19,42 @@ core::cfg_select! {
 }
 use ax_memory_addr::PAGE_SIZE_4K;
 pub use page_table_generic::{
-    FrameAllocator, MapConfig, PageTableEntry, PageTableOp, PagingError, PagingResult, TableMeta,
+    FrameAllocator, LeafReplacementError, LeafReplacementScratch, MapConfig, PageTableEntry,
+    PageTableOp, PagingError, PagingResult, RevokedLeafExtent, TableMeta,
 };
 
-use crate::mem::{phys_to_virt, virt_to_phys};
+use crate::mem::phys_to_virt;
 
-/// Runtime stage-one metadata with a platform-owned AArch64 pre-make domain.
+/// Runtime stage-one metadata with a platform-owned AArch64 whole-leaf domain.
 ///
-/// Ordinary invalidation remains local. The pre-make hardware transaction
-/// covers only CPUs in the platform's Inner Shareable domain and does not
-/// acknowledge owner retirement; that still requires runtime shootdown.
+/// Ordinary invalidation remains local. Both the pre-make and the publication
+/// transaction of a whole-leaf page-table change cover only CPUs in the platform's
+/// Inner Shareable domain, and neither acknowledges owner retirement; that still
+/// requires runtime shootdown.
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
 pub struct ArchPagingMeta;
+
+/// Completes an inner-shareable stage-one invalidation for one whole-leaf phase.
+///
+/// The break and the publication phase share this domain: the platform either
+/// guarantees it, or the transaction is refused before any descriptor changes.
+#[cfg(target_arch = "aarch64")]
+fn flush_stage_one_domain(vaddr: VirtAddr, page_size: usize) -> PagingResult {
+    match ax_plat::mem::stage_one_tlb_domain() {
+        ax_plat::mem::StageOneTlbDomain::InnerShareable => {
+            let address = (page_size == ArchPagingMeta::PAGE_SIZE).then_some(vaddr);
+            #[cfg(feature = "hv")]
+            ax_cpu::mmu::El2::flush_tlb_inner_shareable(address);
+            #[cfg(not(feature = "hv"))]
+            ax_cpu::mmu::El1::flush_tlb_inner_shareable(address);
+            Ok(())
+        }
+        ax_plat::mem::StageOneTlbDomain::Unavailable => {
+            Err(PagingError::BreakBeforeMakeDomainUnavailable)
+        }
+    }
+}
 
 #[cfg(target_arch = "aarch64")]
 impl TableMeta for ArchPagingMeta {
@@ -66,19 +91,11 @@ impl TableMeta for ArchPagingMeta {
     }
 
     fn flush_before_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {
-        match ax_plat::mem::stage_one_tlb_domain() {
-            ax_plat::mem::StageOneTlbDomain::InnerShareable => {
-                let address = (page_size == Self::PAGE_SIZE).then_some(vaddr);
-                #[cfg(feature = "hv")]
-                ax_cpu::mmu::El2::flush_tlb_inner_shareable(address);
-                #[cfg(not(feature = "hv"))]
-                ax_cpu::mmu::El1::flush_tlb_inner_shareable(address);
-                Ok(())
-            }
-            ax_plat::mem::StageOneTlbDomain::Unavailable => {
-                Err(PagingError::BreakBeforeMakeDomainUnavailable)
-            }
-        }
+        flush_stage_one_domain(vaddr, page_size)
+    }
+
+    fn flush_after_make(vaddr: VirtAddr, page_size: usize) -> PagingResult {
+        flush_stage_one_domain(vaddr, page_size)
     }
 
     fn complete_replaced_leaf(vaddr: VirtAddr) {
@@ -100,10 +117,24 @@ impl FrameAllocator for PagingAllocator {
     }
 
     fn alloc_frames(&self, num: usize, align: usize) -> Option<PhysAddr> {
-        global_allocator()
-            .alloc_pages(num, align, UsageKind::PageTable)
-            .map(|vaddr| virt_to_phys(vaddr.into()))
-            .ok()
+        let count = NonZeroUsize::new(num)?;
+        // Hardware walks these frames, so the whole range must be physically
+        // aligned to its own size; a caller that names no alignment keeps the
+        // weakest legal request, one base page. The runtime direct map is
+        // page-aligned, so the same byte alignment is also requested for the
+        // virtual start that zeroing and PTE writes use.
+        let alignment = align.max(PAGE_SIZE_4K);
+        let request = PageRequest::contiguous(count, UsageKind::PageTable)
+            .with_physical_alignment(alignment)
+            .with_virtual_alignment(alignment);
+        let pages = global_allocator().allocate_pages(request).ok()?;
+        // A contiguous request is served by one real block, which is the only
+        // shape `FrameAllocator` can express. The owner drops, and so releases
+        // the block, if that ever stops holding.
+        let Ok(segment) = pages.into_raw_contiguous() else {
+            return None;
+        };
+        Some(segment.physical_start)
     }
 
     fn dealloc_frame(&self, paddr: PhysAddr) {
@@ -111,7 +142,29 @@ impl FrameAllocator for PagingAllocator {
     }
 
     fn dealloc_frames(&self, paddr: PhysAddr, num: usize, _frame_size: usize) {
-        global_allocator().dealloc_pages(phys_to_virt(paddr).as_usize(), num, UsageKind::PageTable);
+        let Some(page_count) = NonZeroUsize::new(num) else {
+            return;
+        };
+        // `FrameAllocator` carries only physical addresses, so the raw segment
+        // that `alloc_frames` transferred is restored from that address, its
+        // permanent direct-map alias and the same requested page count.
+        let segment = PageSegment {
+            physical_start: paddr,
+            virtual_start: phys_to_virt(paddr),
+            page_count,
+        };
+        // SAFETY: `segment` restores exactly the single-block allocation that
+        // `alloc_frames` handed out for this range: `paddr` is its physical
+        // start, `phys_to_virt` is the frame's permanent direct-map virtual
+        // start, and `page_count` is the count of that same request. Page-table
+        // frames reach here only through `Frame::deallocate_recursive`,
+        // `DetachedPageTableFrame::reclaim` or `DeferredPageTableFrames::reclaim`,
+        // whose callers must already have cleared the parent entry and, for the
+        // deferred forms, completed stage-1 invalidation, so neither a mapping
+        // nor a page-walk reference into the range is left.
+        unsafe {
+            global_allocator().release_raw_contiguous(segment, UsageKind::PageTable);
+        }
     }
 
     #[inline]

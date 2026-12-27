@@ -96,8 +96,13 @@ pub(crate) fn exit_preempt_irqsave<B: ContextBackend>(
     (preempt, irq): (B::PreemptState, B::IrqState),
     backend: &B,
 ) {
+    // Keep preemption disabled until after IRQ restore, but do not lose the
+    // preemption token if the restore callback unwinds.
+    let _preempt = PendingPreempt {
+        backend,
+        state: Some(preempt),
+    };
     backend.irq_restore(irq);
-    backend.preempt_exit(preempt);
 }
 
 /// Internal critical-section contract shared by task-owned lock algorithms.
@@ -188,6 +193,7 @@ pub struct PreemptGuard {
 }
 
 impl PreemptGuard {
+    /// Acquires a guard that disables kernel preemption until it is dropped.
     pub fn new() -> Self {
         Self {
             state: PreemptState::acquire(),
@@ -215,6 +221,7 @@ pub struct IrqSaveGuard {
 }
 
 impl IrqSaveGuard {
+    /// Saves local interrupt state, disables interrupts, and restores it on drop.
     pub fn new() -> Self {
         Self {
             state: IrqSaveState::acquire(),
@@ -283,6 +290,7 @@ pub struct PreemptIrqSaveGuard {
 }
 
 impl PreemptIrqSaveGuard {
+    /// Disables preemption and local interrupts until the returned guard is dropped.
     pub fn new() -> Self {
         Self {
             state: PreemptIrqSaveState::acquire(),

@@ -4,6 +4,11 @@ use alloc::{collections::VecDeque, format, vec::Vec};
 
 const HOST_LOG_BACKLOG_CAPACITY: usize = 2 * 1024 * 1024;
 
+/// Bounded FIFO backlog of complete host-log records retained while host
+/// output is hidden behind a foreground guest.
+///
+/// The total retained payload is capped at 2 MiB. Records evicted by the cap
+/// or supplied by another dropping path are summarized by [`Self::drain`].
 #[derive(Debug, Default)]
 pub struct HostLogBacklog {
     records: VecDeque<Vec<u8>>,
@@ -13,6 +18,12 @@ pub struct HostLogBacklog {
 }
 
 impl HostLogBacklog {
+    /// Appends one complete record to the backlog.
+    ///
+    /// A record larger than the total capacity is dropped immediately without
+    /// evicting retained records. Otherwise the oldest records are evicted
+    /// until the new record fits. Dropped counts and original byte lengths are
+    /// recorded for the next drain summary.
     pub fn push(&mut self, record: &[u8]) {
         if record.len() > HOST_LOG_BACKLOG_CAPACITY {
             self.dropped_records = self.dropped_records.saturating_add(1);
@@ -31,11 +42,18 @@ impl HostLogBacklog {
         self.records.push_back(record.to_vec());
     }
 
+    /// Adds externally dropped record and source-byte counts using saturating
+    /// arithmetic.
     pub fn add_drops(&mut self, records: usize, bytes: usize) {
         self.dropped_records = self.dropped_records.saturating_add(records);
         self.dropped_bytes = self.dropped_bytes.saturating_add(bytes);
     }
 
+    /// Empties the backlog and returns its records in FIFO order.
+    ///
+    /// If any records were dropped, a synthetic summary record describing the
+    /// dropped record count and source bytes is prepended. All drop counters
+    /// are reset.
     pub fn drain(&mut self) -> Vec<Vec<u8>> {
         let mut records = Vec::with_capacity(self.records.len().saturating_add(1));
         if self.dropped_records != 0 {

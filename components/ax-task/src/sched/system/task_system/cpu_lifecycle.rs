@@ -13,7 +13,7 @@ impl TaskSystem {
             cpu,
             self.config,
             remote,
-            Arc::clone(self.root_domain.rt_bandwidth()),
+            Arc::clone(self.domain_of_cpu(cpu).rt_bandwidth()),
         ))
     }
 
@@ -110,7 +110,8 @@ impl TaskSystem {
         self.ensure_owner_cpu_context(&cpu)?;
         let id = cpu.owner();
         let state = self.state.lock();
-        let mut root_domain = self.root_domain.lock();
+        let domain = self.domain_of_cpu(id);
+        let mut root_domain = domain.lock();
         let registration = state.cpu_registration(id)?;
         if registration.remote.lifecycle_state() != crate::runtime::cpu::CpuLifecycleState::Offline
         {
@@ -126,6 +127,7 @@ impl TaskSystem {
             .slots
             .iter()
             .filter_map(|slot| slot.record.as_ref())
+            .filter(|record| self.cpu_in_thread_domain(id, &record.sched))
             .any(|record| {
                 let sched = record.sched.lock();
                 (matches!(sched.policy.base, SchedulePolicy::Deadline(_))
@@ -146,8 +148,10 @@ impl TaskSystem {
             .count()
             .checked_add(1)
             .ok_or(TaskError::InvalidConfiguration)?;
-        let deadline_rebuild = state.deadline_bandwidth_rebuild(online_count)?;
-        self.root_domain.enable_rt_runtime(id);
+        let deadline_rebuild = state.deadline_bandwidth_rebuild(online_count, |cpu| {
+            core::ptr::eq(domain, self.domain_of_cpu(cpu))
+        })?;
+        self.domain_of_cpu(id).enable_rt_runtime(id);
         assert!(
             root_domain.insert_online(id, deadline_rebuild),
             "validated offline CPU must be absent from the root domain"
@@ -161,7 +165,8 @@ impl TaskSystem {
             .lock_run_queue(RunQueueGuardSource::Lifecycle)
             .has_runnable_rt()
         {
-            self.root_domain.activate_rt_period(id, || monotonic_now);
+            self.domain_of_cpu(id)
+                .activate_rt_period(id, || monotonic_now);
         }
         Ok(())
     }
@@ -180,7 +185,8 @@ impl TaskSystem {
         let _irq = IrqScope::enter();
         let id = cpu.owner();
         let state = self.state.lock();
-        let mut root_domain = self.root_domain.lock();
+        let domain = self.domain_of_cpu(id);
+        let mut root_domain = domain.lock();
         let remote = Arc::clone(&state.cpu_registration(id)?.remote);
         if !Arc::ptr_eq(&remote, cpu.remote()) {
             return Err(TaskError::InvalidRuntimeHandle);
@@ -216,7 +222,21 @@ impl TaskSystem {
                 );
                 return Err(TaskError::CpuNotQuiescent(id.as_u32()));
             }
-            if root_domain.online.count() <= 1 {
+            if self.partitions.contains_lease(id) {
+                return Err(TaskError::CpuNotQuiescent(id.as_u32()));
+            }
+            if self.partitions.housekeeping.contains(id)
+                && !domain.runqueues().iter().any(|remote| {
+                    remote.owner() != id
+                        && root_domain.online.contains(remote.owner())
+                        && self.partitions.housekeeping.contains(remote.owner())
+                })
+            {
+                return Err(TaskError::LastOnlineCpu(id.as_u32()));
+            }
+            if core::ptr::eq(domain, self.partitions.shared.as_ref())
+                && root_domain.online.count() <= 1
+            {
                 return Err(TaskError::LastOnlineCpu(id.as_u32()));
             }
             if !root_domain.can_deactivate_cpu(id) {
@@ -227,11 +247,10 @@ impl TaskSystem {
                 .count()
                 .checked_sub(1)
                 .ok_or(TaskError::InvalidConfiguration)?;
-            let deadline_rebuild = state.deadline_bandwidth_rebuild(remaining_online)?;
-            let rt_period_replacement = (0..root_domain.online.topology_len())
-                .map(|index| CpuId::new(index as u32))
-                .find(|candidate| *candidate != id && root_domain.online.contains(*candidate))
-                .ok_or(TaskError::LastOnlineCpu(id.as_u32()))?;
+            let deadline_rebuild = state.deadline_bandwidth_rebuild(remaining_online, |cpu| {
+                core::ptr::eq(domain, self.domain_of_cpu(cpu))
+            })?;
+            let rt_period_replacement = root_domain.online.iter().find(|cpu| *cpu != id);
 
             self.migrate_dormant_deadline_bandwidth_for_cpu_offline(&state, &root_domain, id)?;
 
@@ -266,13 +285,13 @@ impl TaskSystem {
                 } else {
                     Err(TaskError::CpuNotQuiescent(id.as_u32()))
                 }
-            } else if !Self::prepare_thread_targets_for_cpu_offline(&state, &root_domain, id) {
+            } else if !self.prepare_thread_targets_for_cpu_offline(&state, &root_domain, id) {
                 #[cfg(feature = "fault-injection")]
                 crate::runtime::cpu::record_idle_offline_rejection(
                     crate::runtime::cpu::IdleOfflineRejection::ThreadTarget,
                 );
                 Err(TaskError::CpuNotQuiescent(id.as_u32()))
-            } else if !Self::threads_allow_cpu_offline(&state, &root_domain, id) {
+            } else if !self.threads_allow_cpu_offline(&state, &root_domain, id) {
                 #[cfg(feature = "fault-injection")]
                 crate::runtime::cpu::record_idle_offline_rejection(
                     crate::runtime::cpu::IdleOfflineRejection::ThreadOwnership,
@@ -286,18 +305,19 @@ impl TaskSystem {
                 Err(TaskError::InvalidConfiguration)
             } else {
                 cpu.as_mut().clear_fair_balance();
-                self.root_domain.disable_rt_runtime(id);
+                self.domain_of_cpu(id).disable_rt_runtime(id);
                 remote.finish_offline();
                 remote
                     .lock_run_queue(RunQueueGuardSource::Lifecycle)
                     .invalidate_domain_publication();
-                self.root_domain.publish_offline(id);
+                self.domain_of_cpu(id).publish_offline(id);
                 if self
-                    .root_domain
+                    .domain_of_cpu(id)
                     .rt_bandwidth()
                     .migrate_owner(id, rt_period_replacement)
+                    && let Some(replacement) = rt_period_replacement
                 {
-                    self.cpu_remotes[rt_period_replacement.as_usize()].kick_scheduler_work();
+                    self.cpu_remotes[replacement.as_usize()].kick_scheduler_work();
                 }
                 Ok(())
             }
@@ -392,6 +412,7 @@ impl TaskSystem {
     /// This is the active-before-online split used by Linux CPU hotplug around
     /// `task_cpu()` placement.
     fn prepare_thread_targets_for_cpu_offline(
+        &self,
         state: &TaskSystemState,
         root_domain: &RootDomainState,
         cpu: CpuId,
@@ -418,7 +439,7 @@ impl TaskSystem {
         };
 
         for record in state.slots.iter().filter_map(|slot| slot.record.as_ref()) {
-            if is_idle(record.core.id()) {
+            if !self.cpu_in_thread_domain(cpu, &record.sched) || is_idle(record.core.id()) {
                 continue;
             }
 
@@ -451,7 +472,7 @@ impl TaskSystem {
         }
 
         for record in state.slots.iter().filter_map(|slot| slot.record.as_ref()) {
-            if is_idle(record.core.id()) {
+            if !self.cpu_in_thread_domain(cpu, &record.sched) || is_idle(record.core.id()) {
                 continue;
             }
             let sched = record.sched.lock();
@@ -477,6 +498,7 @@ impl TaskSystem {
     }
 
     fn threads_allow_cpu_offline(
+        &self,
         state: &TaskSystemState,
         root_domain: &RootDomainState,
         cpu: CpuId,
@@ -485,6 +507,7 @@ impl TaskSystem {
             .slots
             .iter()
             .filter_map(|slot| slot.record.as_ref())
+            .filter(|record| self.cpu_in_thread_domain(cpu, &record.sched))
             .all(|record| {
                 let id = record.core.id();
                 let is_idle = state

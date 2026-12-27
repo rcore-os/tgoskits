@@ -130,7 +130,7 @@ impl<'a> OwnerRqTxn<'a> {
                     .commit_runtime_interval(runtime_ns);
                 let already_throttled = self.run_queue().rt_is_throttled();
                 let rt_throttled = realtime
-                    && self.system.rt_bandwidth_enabled()
+                    && self.system.rt_bandwidth_enabled(self.remote.owner())
                     && self.system.charge_rt_runtime(
                         self.remote.owner(),
                         runtime_ns,

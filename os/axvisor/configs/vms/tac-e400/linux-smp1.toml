@@ -28,10 +28,9 @@ kernel_path = "/path/to/Image"
 # The load address of the device tree blob (DTB).
 dtb_load_addr = 0x20_4000_0000
 #dtb_path = "/path/to/linux-aarch64-tac_e400-smp1.dtb"
-# Memory regions with format (`base_paddr`, `size`, `flags`, `map_type`).
-# For `map_type`, 0 means `MAP_ALLOC`, 1 means `MAP_IDENTICAL`, 2 means `MAP_RESERVED`.
+
 memory_regions = [
-  [0x20_4000_0000, 0x4000_0000, 0x7, 1], # System RAM MAP_IDENTICAL
+  { size = 0x4000_0000, placement = "identity" },
 ]
 
 #

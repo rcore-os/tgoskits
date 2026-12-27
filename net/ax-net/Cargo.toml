@@ -24,13 +24,13 @@ ax-io = { workspace = true }
 ax-lazyinit.workspace = true
 axpoll = { workspace = true }
 axpoll-set.workspace = true
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "mutex", "rwlock", "spin"] }
 ax-task.workspace = true
-bitflags = "2.9"
+bitflags.workspace = true
 cfg-if = { workspace = true }
-enum_dispatch = "0.3"
+enum_dispatch.workspace = true
 event-listener = { version = "5.4", default-features = false }
-hashbrown = "0.16"
+hashbrown.workspace = true
 heapless.workspace = true
 irq-framework = { workspace = true }
 log = { workspace = true }
@@ -38,7 +38,7 @@ rd-net = { workspace = true }
 rand_chacha.workspace = true
 rand_core.workspace = true
 rdif-vsock = { workspace = true, optional = true }
-ringbuf = { version = "0.4", default-features = false, features = ["alloc"] }
+ringbuf = { workspace = true, features = ["alloc"] }
 syscalls.workspace = true
 thiserror.workspace = true
 
@@ -68,7 +68,7 @@ features = [
 
 [dev-dependencies]
 ax-hal = { path = "../../os/arceos/modules/axhal" }
-ax-sync = { path = "../../os/arceos/modules/axsync" }
+ax-sync = { path = "../../components/ax-sync", default-features = false, features = ["context", "mutex", "rwlock", "spin"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }

@@ -26,7 +26,7 @@ impl TcpStream {
     pub fn connect<A: ToSocketAddrs>(addr: A) -> StdResult<TcpStream> {
         super::each_addr(addr, |addr: StdResult<&SocketAddr>| {
             let addr = addr?;
-            let socket = api::ax_tcp_socket();
+            let socket = api::ax_tcp_socket()?;
             api::ax_tcp_connect(&socket, *addr)?;
             Ok(TcpStream(socket))
         })
@@ -86,7 +86,7 @@ impl TcpListener {
         super::each_addr(addr, |addr: StdResult<&SocketAddr>| {
             let addr = addr?;
             let backlog = 128;
-            let socket = api::ax_tcp_socket();
+            let socket = api::ax_tcp_socket()?;
             api::ax_tcp_bind(&socket, *addr)?;
             api::ax_tcp_listen(&socket, backlog)?;
             Ok(TcpListener(socket))

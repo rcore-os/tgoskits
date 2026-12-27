@@ -1,3 +1,5 @@
+//! Compile-time constructor registration and execution for `no_std` binaries.
+
 #![no_std]
 #![doc = include_str!("../README.md")]
 

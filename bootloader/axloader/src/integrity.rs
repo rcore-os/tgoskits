@@ -1,9 +1,18 @@
+//! SHA-256 digest matching and hexadecimal decoding helpers.
+
 use sha2::{Digest, Sha256};
 
+/// Returns whether the SHA-256 digest of `bytes` matches the hexadecimal digest `expected`.
+///
+/// Hex digits in `expected` are case-insensitive. Returns `false` if `expected`
+/// does not contain exactly 64 hexadecimal characters.
 pub fn sha256_matches(bytes: &[u8], expected: &str) -> bool {
     decode_sha256(expected).as_ref() == Some(&Sha256::digest(bytes).into())
 }
 
+/// Decodes exactly 64 hexadecimal ASCII characters into a 32-byte SHA-256 digest.
+///
+/// Returns `None` if the input length is not 64 or contains a non-hexadecimal character.
 pub fn decode_sha256(encoded: &str) -> Option<[u8; 32]> {
     if encoded.len() != 64 {
         return None;

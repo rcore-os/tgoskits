@@ -1,3 +1,5 @@
+//! Procedural macros for declaring `somehal` primary and secondary entry points.
+
 use proc_macro::TokenStream;
 
 mod _entry;

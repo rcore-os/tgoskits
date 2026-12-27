@@ -581,7 +581,9 @@ impl GmacNet {
         );
 
         Ok(Self {
-            inner: Arc::new(RawSpinLock::new(GmacState::new(regs, rings, buffers))),
+            inner: Arc::new(RawSpinLock::new_initialized(GmacState::new(
+                regs, rings, buffers,
+            ))),
             irq_state: Arc::new(GmacIrqState::new()),
             mac_address,
         })
@@ -1089,10 +1091,7 @@ impl IRxQueue for GmacRxQueue {
                 inner.rx_errors,
                 inner.regs.dma.read(DMA_STATUS),
             );
-            return Some(RxCompletion {
-                buffer,
-                packet_len: 0,
-            });
+            return Some(RxCompletion::from_cpu(buffer, 0));
         }
 
         let len = desc.rx_length().min(buffer.capacity());
@@ -1111,10 +1110,7 @@ impl IRxQueue for GmacRxQueue {
                 inner.regs.dma.read(DMA_STATUS),
             );
         }
-        Some(RxCompletion {
-            buffer,
-            packet_len: len,
-        })
+        Some(RxCompletion::from_cpu(buffer, len))
     }
 }
 

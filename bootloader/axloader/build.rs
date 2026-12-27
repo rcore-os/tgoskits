@@ -12,6 +12,10 @@ const UEFI_TARGETS: &[Target] = &[
         arch_cfg: "loongarch64",
         uefi_target: "loongarch64-unknown-uefi",
     },
+    Target {
+        arch_cfg: "riscv64",
+        uefi_target: "riscv64-unknown-uefi",
+    },
 ];
 
 fn main() {
@@ -35,7 +39,13 @@ fn main() {
         );
     }
 
-    if target_info.arch_cfg == "loongarch64" {
+    println!("cargo:rerun-if-changed=../../scripts/targets/uefi/elf-linker.sh");
+    if target_info.arch_cfg == "riscv64" {
+        let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+        let script = root.join("src/arch/riscv64/link.ld");
+        println!("cargo:rerun-if-changed={}", script.display());
+        println!("cargo:rustc-link-arg-bin=axloader=-T{}", script.display());
+    } else if target_info.arch_cfg == "loongarch64" {
         let out_dir = std::path::PathBuf::from(
             std::env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"),
         );

@@ -70,7 +70,7 @@ Orange Pi 原生 benchmark 的入口与输入说明见 [`ivshmem-benchmark/READM
 
 ```sh
 cargo xtask axvisor test board \
-  --board orangepi-5-plus-ivshmem-benchmark \
+  --board orangepi-5-plus --test-case ivshmem-benchmark \
   --board-type OrangePi-5-Plus
 ```
 
@@ -96,7 +96,7 @@ cargo xtask axvisor test board \
 - `memory-web` 验证 Memory 根，磁盘场景验证 NVMe 根，保留两种启动条件。
 - 夜间 GICv2/GICv3 使用不同中断控制器；LoongArch 当前只有一个 normal 组。
 
-新增或修改检查先复用兼容启动；所需 features 取兼容并集。合批必须保留原判定和负载，显式恢复终端、客户机和资源状态，实跑并验证前部、中部、末部失败都不能返回通过。不能仅以配置相近就合并，不能放宽断言来制造通过。
+新增或修改检查先找已有契约和 suite，复用兼容启动；所需 features 取兼容并集。新增成员须说明必要性、独有失败信号、最小覆盖、资源 owner 及失败清理；应用自身的验证留在应用，默认只增成员、不增 CI 行。仅在启动条件不兼容或被测全局语义无法恢复时拆分启动。合批须保留原判定和负载，验证前部、中部、末部失败都不能返回通过。
 
 ## 探针profile与混合执行
 
@@ -116,6 +116,10 @@ AXVISOR_POOL_BUILTIN_IDS = "1,2,3,4,6"
 
 框架提供的HTTP地址、夹具目录、连接/请求预算优先于自定义env，不修改调用进程环境。混合组支持串口→API→串口→HTTP；全局fail_regex监控贯穿HTTP阶段和退出排空，任一失败中止后续检查。准备节点和功能成员分别计时；部分选择的整组上限取去重后的准备及功能预算之和与原组上限的较小值。
 
-`requires`按检查文件去重，不表示每次引用都重跑。不同阶段需要重复恢复状态时，使用不同的准备声明引用同一实现；每个功能也必须完成自身资源回收。新增客户机不能占用其他功能或终端耗尽夹具的编号，调整编号时同步更新guest配置、probe env和期望集合。
+`requires` 按检查文件去重，不表示每次引用都重跑。每个 case window 由尚未执行的有效 prerequisite 和拥有该窗口的 case 组成。prerequisite 只做 prepare，不是独立功能测试，不声明 `case_cleanup_steps` 或 `cleanup_timeout`；它代 case 取得的资源，由 owner 在本窗口内收尾。suite 拥有并建立固件、磁盘和预置客户机等共享 fixture；case 负责回滚自己创建的客户机和改变的控制台、设备状态。新增客户机不能占用其他成员或终端耗尽夹具的编号，调整编号时同步更新 guest 配置、probe env 和期望集合。
 
-原interleave/atomic-output及其专属重建准备已迁入[apps/suite控制台场景](../../../apps/suite/axvisor/qemu/aarch64/console/README.md)，两项仍共享一次手动触发的应用启动。general现全部五项均为CI，整组选择不会带入手动检查。
+owner 在自己的 TOML 顶层声明 `cleanup_timeout`（正整数秒，默认 5）和 `[[case_cleanup_steps]]`。按资源取得顺序登记，runner 在窗口完成、失败或超时后逆序收尾，包括 prerequisite 中途失败；该窗口的全部清理步骤共用独立截止时间。原检查错误和清理错误分别报告；任一失败都停止当前启动的后续窗口，即使原检查通过也不能忽略清理错误。不声明收尾的用例仍须保证没有资源泄漏。
+
+收尾从新的串口步骤上下文开始；主机和客户机共用前台串口时，可显式写 `shell_prefix = ""`，不等提示符便发送切换快捷键。随后用普通提示符和输出判据确认恢复到正确控制台。只有确认资源不存在才视作已释放，其他错误不能静默忽略。`after_shell_cmd` 必须精确匹配同一 case window 内唯一的 `shell_cmd`，可以是 prerequisite 或 owner 的命令。runner 等到提示符并尝试发送后才启用对应清理，即使发送或其后断言失败也仍尝试收尾；未尝试的命令不触发对应清理。
+
+原interleave/atomic-output及其专属重建准备已迁入[apps/suite控制台场景](../../../apps/suite/axvisor/qemu/aarch64/console/README.md)，两项仍共享一次手动触发的应用启动。general 现有四项均为 CI，整组选择不会带入手动检查。

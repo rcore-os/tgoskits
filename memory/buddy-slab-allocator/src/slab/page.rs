@@ -48,12 +48,17 @@ pub struct SlabPageHeader {
     pub slab_bytes: u32,
 
     // --- Intrusive doubly-linked list pointers (used by SlabCache) ---
+    /// Virtual address of the previous slab header in the intrusive list,
+    /// or zero when this page is the list head.
     pub list_prev: usize,
+    /// Virtual address of the next slab header in the intrusive list,
+    /// or zero when this page is the list tail.
     pub list_next: usize,
     pub(crate) list_state: SlabListState,
 
     // --- Local bitmap (under slab lock, owner CPU only) ---
     // A set bit means the slot is FREE.
+    /// Bitmap of locally allocated objects; a set bit marks an allocated slot.
     pub local_bitmap: [u64; BITMAP_WORDS],
 
     // --- Lock-free remote free stack (any CPU) ---

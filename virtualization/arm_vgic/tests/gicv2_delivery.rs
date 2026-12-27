@@ -850,6 +850,8 @@ fn v2_save_load_preserves_a_nonempty_active_priority_stack() {
         "the innermost active priority must stay on top across save/load"
     );
 
+    // The trapped CPU-interface emulation runs after the hardware bank is saved.
+    binding.save().unwrap();
     v2_eoi(&core, vcpu, inner_iar);
     assert_eq!(v2_rpr(&core, vcpu), 0x40);
     v2_eoi(&core, vcpu, outer_iar);

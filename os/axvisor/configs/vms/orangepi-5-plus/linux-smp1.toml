@@ -36,12 +36,11 @@ ramdisk_path = "${env:AXVISOR_GUEST_ASSETS}/linux/initramfs.cpio"
 # The load address of the ramdisk image (U-Boot ramdisk_addr_r).
 ramdisk_load_addr = 0xc000_0000
 
-# Memory regions with format (`base_paddr`, `size`, `flags`, `map_type`).
-# For `map_type`, 0 means `MAP_ALLOC`, 1 means `MAP_IDENTICAL`, 2 means `MAP_RESERVED`.
 memory_regions = [
-    [0xb000_0000, 0x1000_0000, 0x7, 2],
-    [0xc000_0000, 0x3000_0000, 0x7, 2],
-    [0x2_4000_0000, 0x8000_0000, 0x7, 1], # System RAM MAP_IDENTICAL
+    { gpa = 0xb000_0000, size = 0x1000_0000, physical_range = [0xb000_0000, 0xc000_0000] },
+    { gpa = 0xc000_0000, size = 0x2000_0000, physical_range = [0xc000_0000, 0xe000_0000] },
+    { gpa = 0xa000_0000, size = 0x1000_0000, physical_range = [0xa000_0000, 0xb000_0000] },
+    { size = 0x8000_0000, placement = "identity" },
 ]
 
 #

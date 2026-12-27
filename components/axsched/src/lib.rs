@@ -1,3 +1,5 @@
+//! Scheduling algorithms behind a shared scheduler interface.
+
 #![cfg_attr(not(test), no_std)]
 #![doc = include_str!("../README.md")]
 

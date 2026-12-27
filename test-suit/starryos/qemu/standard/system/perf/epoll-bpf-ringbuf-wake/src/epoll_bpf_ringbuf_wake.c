@@ -12,8 +12,8 @@
  *
  * The decisive steps of that race are atomic operations inside the kernel
  * (see JITTER_MAX_NS), so the close/wake overlap stays a per-round race that
- * userspace cannot turn into an ordered interleave; the loop instead fails a
- * run that stops before CLOSE_MIN_ROUNDS rounds.
+ * userspace cannot turn into an ordered interleave; the loop runs a fixed
+ * CLOSE_ROUNDS count so slow runners are never misclassified as failures.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -76,22 +76,9 @@
 /* Pipe read ends watched by each epoll, and threads polling that pipe. */
 #define PIPE_INTERESTS 16
 #define PIPE_POLLERS 2
-/* Rounds of wake-and-close; the time limit bounds slow emulation. */
-#define CLOSE_ROUNDS 2048
-/*
- * Rounds that a run stopped by the time limit must still have completed.
- * The unfixed kernel panicked between rounds 512 and 576 at the latest
- * across ten local runs (QEMU TCG, -smp 4), so 1024 keeps about 1.8x
- * margin over the latest observed hit. A run below this count has not
- * covered the known trigger range and fails instead of reporting success.
- */
-#define CLOSE_MIN_ROUNDS 1024
-/*
- * Full runs need about 15 s for 2048 rounds on the reference QEMU runner,
- * so 30 s tolerates a slower one while staying far below the 120 s the
- * system test runner allows per program; no per-case timeout entry needed.
- */
-#define CLOSE_SECONDS 30
+/* Fixed rounds of wake-and-close covering ~1.8x the 512..576 panic window
+ * observed on unfixed kernels without making runner speed a pass/fail gate. */
+#define CLOSE_ROUNDS 1024
 /* Lets the notification worker drop the reference EPOLL_CTL_ADD handed it. */
 #define SETTLE_US 200
 /*
@@ -101,8 +88,7 @@
  * steps inside the kernel, the callback dropping its temporary reference in
  * the IRQ-disabled ringbuf wake and the close path dropping the file's
  * reference. Userspace can only order the two syscall entries, so every
- * round retries this bounded race and the round minimum above is what turns
- * a too-slow run into a failure.
+ * round retries this bounded race for a fixed deterministic count.
  */
 #define JITTER_MAX_NS 8000
 
@@ -372,9 +358,7 @@ static int close_while_waking(void) {
     }
     int failures = 0;
     int rounds = 0;
-    struct timespec start;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    for (; rounds < CLOSE_ROUNDS && elapsed_ns(&start) < CLOSE_SECONDS * 1000000000L; rounds++) {
+    for (; rounds < CLOSE_ROUNDS; rounds++) {
         int epfd = epoll_create1(0);
         if (epfd < 0) {
             printf("round %d: epoll_create1 failed errno=%d\n", rounds, errno);
@@ -401,17 +385,11 @@ static int close_while_waking(void) {
         while (__atomic_load_n(&fired, __ATOMIC_ACQUIRE) != round) {
         }
     }
-    long spent_ns = elapsed_ns(&start);
     __atomic_store_n(&stop_pollers, 1, __ATOMIC_RELAXED);
     for (int i = 0; i < PIPE_POLLERS; i++) {
         pthread_join(pollers[i], NULL);
     }
     printf("closed %d epolls while their ringbuf interest was woken\n", rounds);
-    if (spent_ns >= CLOSE_SECONDS * 1000000000L && rounds < CLOSE_MIN_ROUNDS) {
-        printf("time limit reached after only %d rounds, below the minimum of %d\n", rounds,
-               CLOSE_MIN_ROUNDS);
-        failures++;
-    }
     return failures;
 }
 

@@ -10,11 +10,12 @@ mod node;
 mod registry;
 
 pub use self::driver::{DeviceDriver, DeviceOpenAction};
-#[cfg(any(feature = "ext4", feature = "fat"))]
-pub(crate) use self::registry::lookup_block;
 pub(crate) use self::{
     node::DeviceNode,
-    registry::{BlockDeviceDriver, driver_at, register_block, register_char},
+    registry::{
+        BlockDeviceDriver, DeviceFamily, DeviceFamilyKind, RegisteredDeviceFamily, driver_at,
+        lookup_block, register_block, register_char, registered_families,
+    },
 };
 
 pub(crate) struct ScopedDriver(pub(crate) Arc<dyn DeviceDriver>);
@@ -55,6 +56,11 @@ impl Drop for DeviceOpen {
 
 #[inherit_methods(from = "self.driver")]
 impl OpenedFileIo for DeviceOpen {
+    fn prepare_data(self: Arc<Self>) -> VfsResult<ax_fs_ng::file::FileDataHandle> {
+        let data = self.driver.prepare_data()?;
+        Ok(data.with_open_lease(self))
+    }
+
     fn len(&self) -> VfsResult<u64>;
     fn flags(&self) -> NodeFlags;
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;

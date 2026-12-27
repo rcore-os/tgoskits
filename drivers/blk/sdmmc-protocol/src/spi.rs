@@ -69,6 +69,7 @@ pub struct SpiDeviceWrapper<SPI> {
 }
 
 impl<SPI> SpiDeviceWrapper<SPI> {
+    /// Wraps an owned `embedded-hal` SPI device for byte-at-a-time transfers.
     pub fn new(spi: SPI) -> Self {
         Self { spi }
     }
@@ -96,6 +97,7 @@ impl<T: SpiTransport, D: DelayNs> SpiSdmmc<T, D> {
     /// How often we sleep between polls.
     const POLL_INTERVAL_US: u32 = 50;
 
+    /// Creates a SPI-mode card driver with data CRC verification enabled.
     pub fn new(transport: T, delay: D) -> Self {
         Self {
             transport,
@@ -507,8 +509,11 @@ impl<T: SpiTransport, D: DelayNs> SpiSdmmc<T, D> {
 /// Card information obtained during initialization
 #[derive(Debug, Clone, Copy)]
 pub struct CardInfo {
+    /// True when CMD8 returned a valid R7 echo (SD v2.0 or newer).
     pub sd_v2: bool,
+    /// True when the card uses 512-byte block addressing instead of byte addresses.
     pub high_capacity: bool,
+    /// Raw OCR bits captured during initialization.
     pub ocr: u32,
     /// User-data capacity in 512-byte blocks, parsed from the CSD.
     /// `None` if the CSD reports a structure version we do not yet support.

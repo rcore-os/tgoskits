@@ -2,7 +2,7 @@ use alloc::{sync::Arc, vec};
 use core::{any::Any, mem, ops::Deref};
 
 use axfs_ng_vfs::{
-    FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
+    FileNode, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
     RegularFileOps, VfsResult,
 };
 use fatfs::{Read, Seek, SeekFrom, Write};
@@ -14,25 +14,30 @@ use super::{
 };
 
 pub struct FatFileNode {
-    fs: Arc<FatFilesystem>,
-    inner: FsRef<ff::File<'static>>,
+    pub(super) fs: Arc<FatFilesystem>,
+    pub(super) inner: FsRef<ff::File<'static>>,
     inode: u64,
+    // FAT uses NamespaceLookupPolicy::Permanent without hard links and caches
+    // one canonical DirEntry per live file, so FatFileNode is the sole
+    // canonical owner of its inode metadata lock.
+    metadata_lock: InodeLock,
 }
 
 impl FatFileNode {
     pub(super) fn into_file_node(fs: Arc<FatFilesystem>, file: ff::File, inode: u64) -> FileNode {
         FileNode::new(Arc::new(Self {
             fs,
-            // SAFETY: FsRef guarantees correct lifetime
+            // SAFETY: The node owns the pinned filesystem through its Arc.
+            // Drop clears the cursor under the filesystem lock before releasing that Arc.
             inner: FsRef::new(unsafe { mem::transmute::<ff::File, ff::File>(file) }),
             inode,
+            metadata_lock: InodeLock::new(),
         }))
     }
 }
 
 fn grow_file(fs: &FatFilesystemInner, file: &mut ff::File<'static>, len: u64) -> VfsResult<()> {
-    // rust-fatfs does not support growing files directly. We need to
-    // pad with zeros manually.
+    // FAT seeks stop at EOF, so extend the file by writing zeroes.
     let mut pos = file.seek(SeekFrom::End(0)).map_err(into_vfs_err)?;
     let block_size = fs.inner.bytes_per_sector() as usize;
     let block = vec![0; block_size];
@@ -45,8 +50,11 @@ fn grow_file(fs: &FatFilesystemInner, file: &mut ff::File<'static>, len: u64) ->
     Ok(())
 }
 
+// SAFETY: All cursor and disk operations, including drop, are serialized
+// by the owning filesystem mutex. No cursor escapes that guard.
 unsafe impl Send for FatFileNode {}
 
+// SAFETY: Shared access follows the same filesystem lock protocol.
 unsafe impl Sync for FatFileNode {}
 
 impl NodeOps for FatFileNode {
@@ -55,17 +63,17 @@ impl NodeOps for FatFileNode {
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
-        let fs = self.fs.lock();
-        let file = self.inner.borrow(&fs);
-        Ok(file_metadata(&fs, file, NodeType::RegularFile))
+        let fs = self.fs.lock_live()?;
+        let file = self.inner.borrow(&fs)?;
+        Ok(file_metadata(&fs, &file, NodeType::RegularFile, self.inode))
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         // FatFS has no ownership & permission
 
-        let fs = self.fs.lock();
-        let file = self.inner.borrow_mut(&fs);
-        update_file_metadata(file, update);
+        let fs = self.fs.lock_live()?;
+        let mut file = self.inner.borrow_mut(&fs)?;
+        update_file_metadata(&mut file, update);
         file.flush().map_err(into_vfs_err)
     }
 
@@ -74,14 +82,14 @@ impl NodeOps for FatFileNode {
     }
 
     fn len(&self) -> VfsResult<u64> {
-        let fs = self.fs.lock();
-        let file = self.inner.borrow(&fs);
+        let fs = self.fs.lock_live()?;
+        let file = self.inner.borrow(&fs)?;
         Ok(file.size().unwrap_or(0) as u64)
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
-        let fs = self.fs.lock();
-        let file = self.inner.borrow_mut(&fs);
+        let fs = self.fs.lock_live()?;
+        let mut file = self.inner.borrow_mut(&fs)?;
         file.flush().map_err(into_vfs_err)
     }
 
@@ -92,12 +100,16 @@ impl NodeOps for FatFileNode {
     fn flags(&self) -> NodeFlags {
         NodeFlags::BLOCKING
     }
+
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.metadata_lock)
+    }
 }
 
 impl RegularFileOps for FatFileNode {
     fn read_at(&self, mut buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let fs = self.fs.lock();
-        let file = self.inner.borrow_mut(&fs);
+        let fs = self.fs.lock_live()?;
+        let mut file = self.inner.borrow_mut(&fs)?;
         file.seek(SeekFrom::Start(offset)).map_err(into_vfs_err)?;
 
         let mut read = 0;
@@ -112,10 +124,10 @@ impl RegularFileOps for FatFileNode {
     }
 
     fn write_at(&self, mut buf: &[u8], offset: u64) -> VfsResult<usize> {
-        let fs = self.fs.lock();
-        let file = self.inner.borrow_mut(&fs);
+        let fs = self.fs.lock_live()?;
+        let mut file = self.inner.borrow_mut(&fs)?;
         if offset > file.size().unwrap_or(0) as u64 {
-            grow_file(&fs, file, offset)?;
+            grow_file(&fs, &mut file, offset)?;
         }
         file.seek(SeekFrom::Start(offset)).map_err(into_vfs_err)?;
 
@@ -135,8 +147,8 @@ impl RegularFileOps for FatFileNode {
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        let fs = self.fs.lock();
-        let file = self.inner.borrow_mut(&fs);
+        let fs = self.fs.lock_live()?;
+        let mut file = self.inner.borrow_mut(&fs)?;
         file.seek(SeekFrom::End(0)).map_err(into_vfs_err)?;
         let written = file.write(buf).map_err(into_vfs_err)?;
         if written > 0 {
@@ -146,13 +158,13 @@ impl RegularFileOps for FatFileNode {
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        let fs = self.fs.lock();
-        let file = self.inner.borrow_mut(&fs);
+        let fs = self.fs.lock_live()?;
+        let mut file = self.inner.borrow_mut(&fs)?;
         if len <= file.size().unwrap_or(0) as u64 {
             file.seek(SeekFrom::Start(len)).map_err(into_vfs_err)?;
             file.truncate().map_err(into_vfs_err)?;
         } else {
-            grow_file(&fs, file, len)?;
+            grow_file(&fs, &mut file, len)?;
         }
         file.flush().map_err(into_vfs_err)
     }
@@ -163,7 +175,7 @@ impl Drop for FatFileNode {
         let mut filesystem = self.fs.lock();
         // fatfs can flush a file-backed cursor during drop. Keep the owner
         // alive and serialize the flush with all other FAT operations.
-        drop(self.inner.take());
+        self.inner.replace(&filesystem, None);
         filesystem.release_inode(self.inode);
     }
 }

@@ -1,3 +1,8 @@
+//! Host-side utilities for persisting captured UVC frames and building video
+//! files from raw frame directories.
+//!
+//! The crate writes frame payloads and TOML metadata, and uses FFmpeg for
+//! image conversion and MP4 assembly.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg(not(target_os = "none"))]
 
@@ -9,30 +14,47 @@ use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 
+/// Video stream metadata serialized to `video_info.toml`.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct VideoInfo {
+    /// Frame width in pixels.
     pub width: usize,
+    /// Frame height in pixels.
     pub height: usize,
+    /// Frame rate in frames per second.
     pub fps: usize,
+    /// Pixel or compressed payload format stored for each frame.
     pub pixel: Pixel,
 }
 
+/// Pixel or compressed payload format stored in the capture directory.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Pixel {
+    /// Packed YUY2 (YUYV) 4:2:2 uncompressed video.
     Yuy2,
+    /// Semi-planar NV12 4:2:0 uncompressed video.
     Nv12,
+    /// Packed 24-bit RGB uncompressed video.
     Rgb24,
+    /// Packed 32-bit RGB uncompressed video.
     Rgb32,
+    /// Motion JPEG compressed frames.
     Mjpeg,
+    /// H.264 compressed video frames.
     H264,
 }
 
+/// Working-directory context for captured UVC frames and generated media.
 pub struct Parser {
     input_dir: PathBuf,
     output_dir: PathBuf,
 }
 
 impl Parser {
+    /// Creates a parser rooted at `input_dir` and `output_dir`.
+    ///
+    /// Both directories are created asynchronously when missing. Creation
+    /// failures are logged as warnings and do not prevent construction.
     pub async fn new(input_dir: PathBuf, output_dir: PathBuf) -> Self {
         // 创建输出目录
         if let Err(e) = fs::create_dir_all(&output_dir).await {

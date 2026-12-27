@@ -23,14 +23,19 @@ pub struct GicV2Resources {
 /// A non-secure architectural timer interrupt described by the GTDT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArmGenericTimerIrq {
+    /// Global System Interrupt number for the timer PPI (16 through 31).
     pub gsi: u32,
+    /// Trigger mode encoded by the GTDT flags for this timer.
     pub trigger: AcpiIrqTrigger,
 }
 
 /// Architectural timer register bank used by the kernel.
 pub enum ArmGenericTimerKind {
+    /// Non-secure EL1 physical timer.
     El1Physical,
+    /// EL1 virtual timer.
     El1Virtual,
+    /// EL2 physical timer.
     El2Physical,
 }
 

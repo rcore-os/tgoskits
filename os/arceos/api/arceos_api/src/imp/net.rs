@@ -1,14 +1,16 @@
-use crate::io::AxPollState;
-use crate::ApiResult;
+use core::net::{IpAddr, SocketAddr};
+
 use ax_net::{
-    ConnectStatus, NetError, RecvFlags, RecvOptions, SendOptions, Shutdown, Socket,
-    SocketAddrEx, SocketOps, SocketWaitPolicy, poll_socket_io,
+    ConnectStatus, NetError, RecvFlags, RecvOptions, SendOptions, Shutdown, Socket, SocketAddrEx,
+    SocketOps, SocketWaitPolicy,
     options::{Configurable, SetSocketOption},
+    poll_socket_io,
     tcp::TcpSocket,
     udp::UdpSocket,
 };
 use axpoll::{IoEvents, Pollable};
-use core::net::{IpAddr, SocketAddr};
+
+use crate::{ApiResult, io::AxPollState};
 
 /// A handle to a TCP socket.
 pub struct AxTcpSocketHandle(TcpSocket);
@@ -20,8 +22,8 @@ pub struct AxUdpSocketHandle(UdpSocket);
 // TCP socket
 ////////////////////////////////////////////////////////////////////////////////
 
-pub fn ax_tcp_socket() -> AxTcpSocketHandle {
-    AxTcpSocketHandle(TcpSocket::new())
+pub fn ax_tcp_socket() -> ApiResult<AxTcpSocketHandle> {
+    Ok(AxTcpSocketHandle(TcpSocket::new()?))
 }
 
 pub fn ax_tcp_socket_addr(socket: &AxTcpSocketHandle) -> ApiResult<SocketAddr> {
@@ -146,13 +148,16 @@ pub fn ax_udp_bind(socket: &AxUdpSocketHandle, addr: SocketAddr) -> ApiResult {
     Ok(())
 }
 
-pub fn ax_udp_recv_from(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> ApiResult<(usize, SocketAddr)> {
+pub fn ax_udp_recv_from(
+    socket: &AxUdpSocketHandle,
+    buf: &mut [u8],
+) -> ApiResult<(usize, SocketAddr)> {
     let mut from = SocketAddrEx::Ip("0.0.0.0:0".parse().unwrap());
     let mut dst = buf;
     let mut options = RecvOptions {
-            from: Some(&mut from),
-            ..RecvOptions::default()
-        };
+        from: Some(&mut from),
+        ..RecvOptions::default()
+    };
     let policy = socket.0.recv_wait_policy(false)?;
     let len = wait_socket_io(
         &socket.0,
@@ -164,14 +169,17 @@ pub fn ax_udp_recv_from(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> ApiResult
     Ok((len, into_ip_addr(from)?))
 }
 
-pub fn ax_udp_peek_from(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> ApiResult<(usize, SocketAddr)> {
+pub fn ax_udp_peek_from(
+    socket: &AxUdpSocketHandle,
+    buf: &mut [u8],
+) -> ApiResult<(usize, SocketAddr)> {
     let mut from = SocketAddrEx::Ip("0.0.0.0:0".parse().unwrap());
     let mut dst = buf;
     let mut options = RecvOptions {
-            from: Some(&mut from),
-            flags: RecvFlags::PEEK,
-            ..RecvOptions::default()
-        };
+        from: Some(&mut from),
+        flags: RecvFlags::PEEK,
+        ..RecvOptions::default()
+    };
     let policy = socket.0.recv_wait_policy(false)?;
     let len = wait_socket_io(
         &socket.0,
@@ -183,12 +191,16 @@ pub fn ax_udp_peek_from(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> ApiResult
     Ok((len, into_ip_addr(from)?))
 }
 
-pub fn ax_udp_send_to(socket: &AxUdpSocketHandle, buf: &[u8], addr: SocketAddr) -> ApiResult<usize> {
+pub fn ax_udp_send_to(
+    socket: &AxUdpSocketHandle,
+    buf: &[u8],
+    addr: SocketAddr,
+) -> ApiResult<usize> {
     let src = buf;
     let mut options = SendOptions {
-            to: Some(SocketAddrEx::Ip(addr)),
-            ..SendOptions::default()
-        };
+        to: Some(SocketAddrEx::Ip(addr)),
+        ..SendOptions::default()
+    };
     let policy = socket.0.send_wait_policy(false)?;
     wait_socket_io(
         &socket.0,
@@ -275,10 +287,7 @@ where
             Err(_) => Err(timeout_error.into()),
         },
         None => Ok(ax_runtime::task::executor::block_on(poll_socket_io(
-            pollable,
-            events,
-            false,
-            operation,
+            pollable, events, false, operation,
         ))?),
     }
 }

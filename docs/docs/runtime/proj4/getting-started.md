@@ -484,7 +484,7 @@ StarryOS 上 SSH 的默认密码是 `starry`。板子上没有装 scp 和 sftp �
 cat <本机文件路径> | ssh root@<板子IP> 'cat > <板子上的目标路径>'
 ```
 
-左边是本机文件，右边引号里是板子上的落点，两边路径各写各的。以 `akars` 为例，完整命令和它为什么要装在 `/usr/local/bin` 见 4.3。写完记得 sync。配网用一个叫 `wifi_switch` 的程序，它装在板子的 `/usr/bin` 下，这个目录在 `PATH` 里，直接敲命令名就行。这个程序不参与内核构建，源码是 `apps/starry/picoclaw-cli/wifi_switch.c`，编译出来之后按同目录 `WIFI_SWITCH_DEMO.md` 里的步骤放到板子的 `/usr/bin` 下：
+左边是本机文件，右边引号里是板子上的落点，两边路径各写各的。以 `akars` 为例，完整命令和它为什么要装在 `/usr/local/bin` 见 4.3。写完记得 sync。配网用一个叫 `wifi_switch` 的程序，它装在板子的 `/usr/bin` 下，这个目录在 `PATH` 里，直接敲命令名就行。这个程序不参与内核构建，源码是 `tools/sg2002-wifi/wifi_switch.c`，编译出来之后按同目录 `WIFI_SWITCH_DEMO.md` 里的步骤放到板子的 `/usr/bin` 下：
 
 ```bash
 wifi_switch sta <SSID> <密码>   # 连到 WPA2 热点

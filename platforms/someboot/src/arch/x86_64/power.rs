@@ -8,7 +8,13 @@ use crate::{mem::phys_to_virt, power::CpuOnError, smp::PerCpuMeta};
 
 pub const AP_TRAMPOLINE_PADDR: usize = 0x8000;
 const AP_TRAMPOLINE_VECTOR: u8 = (AP_TRAMPOLINE_PADDR >> 12) as u8;
-const AP_TRAMPOLINE_SIZE: usize = 0x1000;
+const AP_TRAMPOLINE_SIZE: usize = crate::consts::PAGE_SIZE;
+pub(super) const AP_TRAMPOLINE_MAPPING: crate::mem::MemoryMapping =
+    crate::mem::MemoryMapping::Mapped {
+        cache: crate::mem::MemoryCache::Normal,
+        writable: true,
+        executable: true,
+    };
 
 const LAPIC_REG_ESR: u32 = 0x280;
 const LAPIC_REG_ICR_LOW: u32 = 0x300;
@@ -148,6 +154,11 @@ fn current_apic_id() -> usize {
     }
 }
 
+/// The trampoline loads CR3 through EAX before entering long mode.
+pub(crate) fn ap_boot_cr3(root_paddr: usize) -> Option<u32> {
+    u32::try_from(root_paddr).ok()
+}
+
 pub(crate) fn kick_secondary_cpu(
     apic_id: usize,
     entry: usize,
@@ -159,16 +170,27 @@ pub(crate) fn kick_secondary_cpu(
     }
     let apic_id = u32::try_from(apic_id).map_err(|_| CpuOnError::InvalidParameters)?;
     let meta = unsafe { &*(phys_to_virt(arg) as *const PerCpuMeta) };
-    if meta.boot_table_paddr > u32::MAX as usize {
-        return Err(CpuOnError::Other(anyhow::anyhow!(
+    let cr3 = ap_boot_cr3(meta.boot_table_paddr).ok_or_else(|| {
+        CpuOnError::Other(anyhow::anyhow!(
             "x86 AP startup requires <4G CR3, got {:#x}",
             meta.boot_table_paddr
-        )));
-    }
+        ))
+    })?;
 
+    // A single-CPU plan does not own the trampoline. Never write to a
+    // firmware reservation if AP start is requested without a matching grant.
+    if !crate::mem::memory_map().iter().any(|region| {
+        region.memory_type == crate::mem::MemoryType::BootData
+            && region.mapping == AP_TRAMPOLINE_MAPPING
+            && region.physical_start <= AP_TRAMPOLINE_PADDR
+            && AP_TRAMPOLINE_PADDR + AP_TRAMPOLINE_SIZE
+                <= region.physical_start + region.size_in_bytes
+    }) {
+        return Err(CpuOnError::InvalidParameters);
+    }
     let entry_virt = crate::mem::__kimage_va(entry) as usize;
     prepare_trampoline(
-        meta.boot_table_paddr as u64,
+        cr3,
         meta.stack_top_virt as u64,
         arg as u64,
         entry_virt as u64,
@@ -192,7 +214,7 @@ fn delay_us(us: u64, tsc_hz: NonZeroU64) {
     }
 }
 
-fn prepare_trampoline(cr3: u64, stack: u64, arg: u64, entry: u64) {
+fn prepare_trampoline(cr3: u32, stack: u64, arg: u64, entry: u64) {
     let src_start = core::ptr::addr_of!(__x86_ap_trampoline_start);
     let src_end = core::ptr::addr_of!(__x86_ap_trampoline_end);
     let len = src_end as usize - src_start as usize;
@@ -220,7 +242,7 @@ fn prepare_trampoline(cr3: u64, stack: u64, arg: u64, entry: u64) {
         write_u64(
             dst,
             sym_offset(core::ptr::addr_of!(__x86_ap_trampoline_cr3)),
-            cr3,
+            u64::from(cr3),
         );
         write_u64(
             dst,

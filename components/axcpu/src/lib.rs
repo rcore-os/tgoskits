@@ -1,3 +1,5 @@
+//! CPU architecture registers, context state, paging helpers, and trap support.
+
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(missing_docs)]

@@ -28,18 +28,18 @@ impl ItsState {
             0x0a => {
                 let lpi = checked_lpi((words[1] >> 32) as u32, lpi_limit, opcode, offset)?;
                 self.map_translation(device, event, lpi, words, opcode, offset)?;
-                self.push_prepare(device, event, actions);
+                self.push_prepare(device, event, false, actions);
                 Ok(())
             }
             0x0b => {
                 let lpi = checked_lpi(event.raw(), lpi_limit, opcode, offset)?;
                 self.map_translation(device, event, lpi, words, opcode, offset)?;
-                self.push_prepare(device, event, actions);
+                self.push_prepare(device, event, false, actions);
                 Ok(())
             }
             0x01 => {
                 self.move_translation(device, event, words, offset)?;
-                self.push_prepare(device, event, actions);
+                self.push_prepare(device, event, true, actions);
                 Ok(())
             }
             0x03 | 0x04 => {
@@ -148,7 +148,13 @@ impl ItsState {
     /// `map_translation` and `move_translation` both require the collection to
     /// exist, so this resolves whenever the command itself succeeded; an
     /// internal inconsistency simply emits no effect rather than a guest error.
-    fn push_prepare(&self, device: ItsDeviceId, event: EventId, actions: &mut Vec<ItsAction>) {
+    fn push_prepare(
+        &self,
+        device: ItsDeviceId,
+        event: EventId,
+        move_existing: bool,
+        actions: &mut Vec<ItsAction>,
+    ) {
         let Some(translation) = self.translations.get(&(device, event)) else {
             return;
         };
@@ -158,6 +164,7 @@ impl ItsState {
         actions.push(ItsAction::Prepare {
             target,
             lpi: translation.lpi,
+            move_existing,
         });
     }
 

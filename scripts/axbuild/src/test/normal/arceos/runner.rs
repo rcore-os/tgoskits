@@ -127,6 +127,7 @@ pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow
         return Ok(());
     }
 
+    let _affinity_guard = qemu_test::HostCpuAffinityGuard::apply(&args.host_cpu_affinity)?;
     for flow in groups {
         match flow {
             QemuTestFlow::Rust => {
@@ -191,6 +192,7 @@ pub(crate) async fn run_prepared_qemu_groups(
         for case in &build_group.cases {
             completed += 1;
             let case_name = &case.case.case.name;
+            crate::progress::report(case_name, "running", total);
             println!("[{completed}/{total}] {group_label} qemu {case_name}");
             let case_started = Instant::now();
             let result = run_qemu_case(arceos, case, &map_path)
@@ -199,10 +201,12 @@ pub(crate) async fn run_prepared_qemu_groups(
             let duration = case_started.elapsed();
             match result {
                 Ok(()) => {
+                    crate::progress::report(case_name, "passed", total);
                     println!("ok: {case_name} ({duration:.2?})");
                     summary.pass_with_detail(case_name, format!("{duration:.2?}"));
                 }
                 Err(err) => {
+                    crate::progress::report(case_name, "failed", total);
                     eprintln!("failed: {case_name}: {err:#}");
                     summary.fail_with_detail(case_name, format!("{duration:.2?}"));
                 }

@@ -15,7 +15,6 @@
 mod consts;
 /// The Control and Status Registers (CSRs) for a RISC-V hypervisor.
 mod guest_mem;
-pub mod host;
 pub(super) mod sbi_console;
 mod sbi_ipi;
 pub mod types;
@@ -24,12 +23,11 @@ mod vpmu;
 
 pub use ax_cpu::registers::GprIndex;
 pub use types::{
-    RiscvAccessFlags, RiscvAccessWidth, RiscvCompletion, RiscvExit, RiscvGuestPhysAddr,
-    RiscvHostPhysAddr, RiscvHostVirtAddr, RiscvIpiCompletion, RiscvIpiRequest,
-    RiscvNestedPagingConfig, RiscvSbiCall, RiscvVcpuError, RiscvVcpuResult, RiscvVmExit,
+    RiscvAccessFlags, RiscvAccessWidth, RiscvCompletion, RiscvExit, RiscvFenceCall,
+    RiscvGuestPhysAddr, RiscvIpiCompletion, RiscvIpiRequest, RiscvNestedPagingConfig, RiscvSbiCall,
+    RiscvVcpuError, RiscvVcpuResult, RiscvVmExit,
 };
 
-pub use self::host::RiscvHostOps;
 pub(crate) use self::vcpu::RiscvVcpu;
 
 /// Extension ID for hypercall, defined by ourselves.
@@ -46,6 +44,10 @@ pub struct RiscvVcpuCreateConfig {
     /// The physical address of the device tree blob.
     /// Default to `0x9000_0000`.
     pub dtb_addr: usize,
+    /// Bytes per vector register on the fixed target CPU, or zero without V.
+    pub vector_register_bytes: usize,
+    /// Fixed physical CPU owning the vector execution contract.
+    pub vector_host_cpu_id: Option<usize>,
 }
 
 impl Default for RiscvVcpuCreateConfig {
@@ -53,6 +55,8 @@ impl Default for RiscvVcpuCreateConfig {
         Self {
             hart_id: 0,
             dtb_addr: 0x9000_0000,
+            vector_register_bytes: 0,
+            vector_host_cpu_id: None,
         }
     }
 }

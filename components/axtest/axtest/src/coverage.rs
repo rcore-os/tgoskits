@@ -22,6 +22,7 @@ mod imp {
         WAIT_FN.store(wait as *mut (), Ordering::Relaxed);
     }
 
+    /// Captures and reports the coverage profile, then invokes any wait hook.
     pub fn dump_coverage() {
         match profraw::capture() {
             Ok(coverage) => {
@@ -48,7 +49,9 @@ mod imp {
 
 #[cfg(not(all(axtest_coverage, feature = "coverage")))]
 mod imp {
+    /// No-op when coverage capture is disabled; no wait callback is stored.
     pub fn set_coverage_wait_fn(_wait: fn()) {}
+    /// No-op when coverage capture is disabled; no profile is emitted.
     pub fn dump_coverage() {}
 }
 

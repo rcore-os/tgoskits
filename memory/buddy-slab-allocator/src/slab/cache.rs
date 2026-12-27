@@ -116,6 +116,7 @@ impl ListHead {
 
 /// Cache for a single [`SizeClass`].
 pub struct SlabCache {
+    /// Object size class served by this cache.
     pub size_class: SizeClass,
     partial: ListHead,
     full: ListHead,
@@ -132,10 +133,16 @@ pub enum CacheDeallocResult {
     /// Object freed, slab stays.
     Done,
     /// Slab became empty and should be returned to the page allocator.
-    FreeSlab { base: usize, pages: usize },
+    FreeSlab {
+        /// Virtual base address of the empty slab page or page run.
+        base: usize,
+        /// Number of consecutive pages occupied by the slab.
+        pages: usize,
+    },
 }
 
 impl SlabCache {
+    /// Creates an empty cache for `size_class`.
     pub const fn new(size_class: SizeClass) -> Self {
         Self {
             size_class,

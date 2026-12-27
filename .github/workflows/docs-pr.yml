@@ -1,0 +1,49 @@
+name: Docs PR
+
+on:
+  pull_request:
+    paths:
+      - "docs/**"
+      - "!docs/design/**"
+      - "!docs/README*.md"
+      - "Cargo.toml"
+      - "components/**/Cargo.toml"
+      - "components/**/README*.md"
+      - "drivers/**/Cargo.toml"
+      - "drivers/**/README*.md"
+      - "memory/**/Cargo.toml"
+      - "memory/**/README*.md"
+      - "virtualization/**/Cargo.toml"
+      - "virtualization/**/README*.md"
+      - "fs/**/Cargo.toml"
+      - "fs/**/README*.md"
+      - "net/**/Cargo.toml"
+      - "net/**/README*.md"
+      - "platforms/**/Cargo.toml"
+      - "platforms/**/README*.md"
+      - "os/**/Cargo.toml"
+      - "os/**/README*.md"
+      - "apps/**"
+      - "!apps/common/**"
+      - ".github/ci/checks/benchmarks.toml"
+      - ".github/actions/build-docs/**"
+      - ".github/workflows/docs-pr.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Build Docs site
+        uses: ./.github/actions/build-docs

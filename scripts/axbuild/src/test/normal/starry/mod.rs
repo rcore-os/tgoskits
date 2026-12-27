@@ -28,8 +28,8 @@ pub(crate) use board_assets::{
 pub(crate) use host_http::start_qemu_case_host_http_server;
 pub(crate) use nixos::{run as run_nixos, supported_cases};
 pub(crate) use qemu_discovery::{
-    direct_starry_qemu_case_exists, discover_qemu_cases, parse_starry_qemu_case_selection,
-    parse_test_target,
+    direct_starry_qemu_case_exists, discover_qemu_cases, discover_qemu_cases_with_options,
+    parse_starry_qemu_case_selection, parse_test_target,
 };
 pub(crate) use suite::{
     discover_all_qemu_cases_with_archs, discover_board_test_groups, finalize_qemu_case_run,

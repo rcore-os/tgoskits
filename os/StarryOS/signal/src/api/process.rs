@@ -600,6 +600,33 @@ mod tests {
     }
 
     #[test]
+    fn shared_sigkill_is_not_thread_pending_until_fatal_broadcast() {
+        let actions = Arc::new(RawSpinLock::new(SignalActions::default()));
+        let process = Arc::new(ProcessSignalManager::new(actions, 0, Arc::default()));
+        let kill = SignalInfo::new_kernel(Signo::SIGKILL);
+
+        // With no target yet, the normal process send fills only the shared
+        // queue. A thread registered before the fatal decision sees both views.
+        let _ = process.send_signal(kill, false);
+        let thread =
+            ThreadSignalManager::new(1, Arc::clone(&process)).expect("register signal recipient");
+        assert!(
+            thread.pending().has(Signo::SIGKILL),
+            "missing shared SIGKILL"
+        );
+        assert!(
+            !thread.private_pending().has(Signo::SIGKILL),
+            "a shared pending bit is not a thread pending bit"
+        );
+
+        let _ = process.send_signal(kill, false);
+        assert!(
+            thread.private_pending().has(Signo::SIGKILL),
+            "fatal broadcast must publish private SIGKILL"
+        );
+    }
+
+    #[test]
     fn process_signal_prepares_and_releases_targets_outside_action_lock() {
         let actions = Arc::new(RawSpinLock::new(SignalActions::default()));
         let process = Arc::new(ProcessSignalManager::new(

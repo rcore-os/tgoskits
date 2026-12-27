@@ -87,7 +87,7 @@ grow_for_overlay() {
 }
 
 install_packages() {
-    local qemu_runner
+    local qemu_runner apk_mirror apk_region
     case "$arch" in
         aarch64)     qemu_runner="qemu-aarch64-static" ;;
         riscv64)     qemu_runner="qemu-riscv64-static" ;;
@@ -107,23 +107,24 @@ install_packages() {
 
     mkdir -p "$apk_cache"
 
-    cat > "$staging_root/etc/apk/repositories" <<'REPO'
-https://mirrors.aliyun.com/alpine/v3.23/main
-https://mirrors.aliyun.com/alpine/v3.23/community
+    apk_mirror="${STARRY_APK_MIRROR:-}"
+    if [[ -z "$apk_mirror" ]]; then
+        apk_region="${STARRY_APK_REGION:-}"
+        apk_region="${apk_region,,}"
+        case "$apk_region" in
+            china|cn) apk_mirror="https://mirrors.cernet.edu.cn/alpine" ;;
+            us|usa)   apk_mirror="https://dl-cdn.alpinelinux.org/alpine" ;;
+            *)        apk_mirror="https://mirrors.aliyun.com/alpine" ;;
+        esac
+    fi
+    apk_mirror="${apk_mirror%/}"
+
+    cat > "$staging_root/etc/apk/repositories" <<REPO
+${apk_mirror}/v3.23/main
+${apk_mirror}/v3.23/community
 REPO
 
-    local zlib_url="https://mirrors.aliyun.com/alpine/v3.23/main/${arch}/zlib-1.3.2-r0.apk"
-    local zlib_apk="$apk_cache/zlib-1.3.2-r0.apk"
-    if [[ ! -f "$zlib_apk" ]]; then
-        echo "[remote-desktop prebuild] downloading zlib apk..."
-        wget -q --timeout=30 -O "$zlib_apk" "$zlib_url" || curl -fsSL --connect-timeout 15 --max-time 30 -o "$zlib_apk" "$zlib_url" || true
-    fi
-    if [[ -f "$zlib_apk" ]] && [[ -s "$zlib_apk" ]]; then
-        tar xzf "$zlib_apk" -C "$staging_root" --no-same-owner 2>/dev/null || true
-        echo "[remote-desktop prebuild] extracted zlib from zlib-1.3.2-r0.apk"
-    fi
-
-    echo "[remote-desktop prebuild] installing Xvfb + x11vnc via qemu-user apk..."
+    echo "[remote-desktop prebuild] installing Xvfb + x11vnc via qemu-user apk (mirror: $apk_mirror)..."
     QEMU_LD_PREFIX="$staging_root" \
     LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
         "$qemu_runner" -L "$staging_root" \
@@ -133,6 +134,7 @@ REPO
             --keys-dir "$staging_root/etc/apk/keys" \
             --cache-dir "$apk_cache" \
             --update-cache \
+            --timeout 60 \
             --no-progress \
             --no-scripts \
             add xvfb x11vnc tigervnc feh \

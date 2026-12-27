@@ -21,6 +21,7 @@ const PROTOCOL_BASE_DISCOVER_IMPLEMENTATION_VERSION: u8 = 0x05;
 const PROTOCOL_BASE_DISCOVER_LIST_PROTOCOLS: u8 = 0x06;
 
 impl<T: Transport> Base<T> {
+    /// SCMI Base protocol identifier (`0x10`).
     pub const PROTOCOL_ID: u8 = 0x10;
 
     pub(crate) fn new(protocol: super::Protocol<T>) -> Self {

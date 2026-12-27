@@ -6,10 +6,15 @@ use crate::config::*;
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Ext4DirEntry {
+    /// Inode number of the referenced file or directory.
     pub inode: u32,
+    /// Total record length in bytes, including the fixed header and name.
     pub rec_len: u16,
+    /// Length of the name in bytes.
     pub name_len: u8,
+    /// Directory entry file-type code (`EXT4_FT_*`).
     pub file_type: u8,
+    /// NUL-padded storage for the entry name in this fixed-size view.
     pub name: [u8; DIRNAME_LEN],
 }
 
@@ -17,10 +22,15 @@ pub struct Ext4DirEntry {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Ext4DirEntry2 {
+    /// Inode number of the referenced file or directory.
     pub inode: u32,
+    /// Total record length in bytes, including the fixed header and name.
     pub rec_len: u16,
+    /// Length of the name in bytes.
     pub name_len: u8,
+    /// Directory entry file-type code (`EXT4_FT_*`).
     pub file_type: u8,
+    /// NUL-padded storage for the entry name in this fixed-size view.
     pub name: [u8; DIRNAME_LEN],
 }
 
@@ -82,14 +92,23 @@ pub(crate) fn encode_directory_record_length(record_len: usize, block_size: usiz
 }
 
 impl Ext4DirEntry2 {
+    /// File type is unknown or was not supplied.
     pub const EXT4_FT_UNKNOWN: u8 = 0;
+    /// Entry refers to a regular file.
     pub const EXT4_FT_REG_FILE: u8 = 1;
+    /// Entry refers to a directory.
     pub const EXT4_FT_DIR: u8 = 2;
+    /// Entry refers to a character device.
     pub const EXT4_FT_CHRDEV: u8 = 3;
+    /// Entry refers to a block device.
     pub const EXT4_FT_BLKDEV: u8 = 4;
+    /// Entry refers to a FIFO.
     pub const EXT4_FT_FIFO: u8 = 5;
+    /// Entry refers to a Unix-domain socket.
     pub const EXT4_FT_SOCK: u8 = 6;
+    /// Entry refers to a symbolic link.
     pub const EXT4_FT_SYMLINK: u8 = 7;
+    /// Exclusive upper bound of the defined `EXT4_FT_*` file-type codes.
     pub const EXT4_FT_MAX: u8 = 8;
 }
 
@@ -97,10 +116,15 @@ impl Ext4DirEntry2 {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Ext4DirEntryTail {
+    /// Reserved field that must be zero.
     pub det_reserved_zero1: u32,
+    /// Tail record length, equal to [`Ext4DirEntryTail::TAIL_LEN`].
     pub det_rec_len: u16,
+    /// Reserved field that must be zero.
     pub det_reserved_zero2: u8,
+    /// Reserved file-type marker, equal to [`Ext4DirEntryTail::RESERVED_FT`].
     pub det_reserved_ft: u8,
+    /// Directory-block checksum when metadata checksums are enabled.
     pub det_checksum: u32,
 }
 
@@ -117,9 +141,12 @@ impl Default for Ext4DirEntryTail {
 }
 
 impl Ext4DirEntryTail {
+    /// Reserved file-type value identifying a directory-entry tail.
     pub const RESERVED_FT: u8 = 0xDE;
+    /// Encoded size of the directory-entry tail in bytes.
     pub const TAIL_LEN: u16 = 12;
 
+    /// Creates an unchecksummed directory-entry tail with reserved fields set.
     pub fn new() -> Self {
         Self::default()
     }
@@ -129,7 +156,10 @@ impl Ext4DirEntryTail {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Ext4ExtentStatus {
+    /// Logical block number of the first block in the extent.
     pub es_lblk: u64,
+    /// Number of logical blocks covered by the extent.
     pub es_len: u64,
+    /// Physical block number corresponding to `es_lblk`.
     pub es_pblk: u64,
 }

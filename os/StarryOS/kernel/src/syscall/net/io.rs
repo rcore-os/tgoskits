@@ -1,22 +1,24 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{net::Ipv4Addr, time::Duration};
 
 use ax_io::prelude::*;
 use ax_net::{
-    CMsgData, IpCmsg, RecvFlags, RecvOptions, SendFlags, SendOptions, SocketAddrEx, SocketCmsg,
+    CMsgData, InterfaceId, IpCmsg, Ipv4SendPacketInfo, RecvFlags, RecvOptions, SendCredentials,
+    SendFlags, SendOptions, SocketAddrEx, SocketCmsg, options::UnixCredentials,
 };
 use ax_runtime::hal::time::monotonic_time;
 use linux_raw_sys::{
     general::{timespec, timeval},
     net::{
-        IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_TCLASS, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT,
-        MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SCM_TIMESTAMP, SOL_SOCKET, cmsghdr, mmsghdr,
-        msghdr, sockaddr, socklen_t, ucred,
+        IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_TCLASS, MSG_CMSG_CLOEXEC, MSG_CTRUNC,
+        MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SCM_TIMESTAMP, SOL_SOCKET,
+        cmsghdr, mmsghdr, msghdr, sockaddr, socklen_t, ucred,
     },
 };
 
-use super::addr::{
-    SocketAddrExt, normalize_socket_addr_ex_for_ip_stack, socket_addr_ex_for_user_name,
+use super::{
+    addr::{SocketAddrExt, normalize_socket_addr_ex_for_ip_stack, socket_addr_ex_for_user_name},
+    cmsg::parse_unix_credentials,
 };
 use crate::{
     StarryError, StarryResult,
@@ -53,14 +55,40 @@ fn parse_recvmmsg_timeout(
     Ok(Some(Duration::new(tv.as_secs(), tv.subsec_nanos())))
 }
 
+#[derive(Default)]
+struct SendControl {
+    messages: Vec<CMsgData>,
+    credentials: Option<UnixCredentials>,
+    ipv4_packet_info: Option<Ipv4SendPacketInfo>,
+}
+
+// Linux in_pktinfo has a native 32-bit interface index followed by two
+// network-order IPv4 addresses on every supported syscall ABI.
+const IPV4_PACKET_INFO_LEN: usize = size_of::<linux_raw_sys::net::in_pktinfo>();
+const _: () = assert!(IPV4_PACKET_INFO_LEN == 12);
+
+fn parse_ipv4_packet_info(body: &[u8]) -> StarryResult<Ipv4SendPacketInfo> {
+    if body.len() != IPV4_PACKET_INFO_LEN {
+        return Err(StarryError::InvalidInput);
+    }
+    let index = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+    let source = Ipv4Addr::new(body[4], body[5], body[6], body[7]);
+    // Preserve all ifindex bits. The route owner validates the requested
+    // source before looking up the interface, matching Linux error ordering.
+    Ok(Ipv4SendPacketInfo {
+        interface: (index != 0).then(|| InterfaceId::new(index)),
+        source: (!source.is_unspecified()).then_some(source),
+    })
+}
+
 fn parse_send_cmsgs(
     current: &UserTaskRef,
     control_ptr: usize,
     control_len: usize,
-) -> StarryResult<Vec<CMsgData>> {
-    let mut cmsg = Vec::new();
+) -> StarryResult<SendControl> {
+    let mut control = SendControl::default();
     if control_ptr == 0 || control_len == 0 {
-        return Ok(cmsg);
+        return Ok(control);
     }
 
     let mut ptr = control_ptr;
@@ -90,11 +118,17 @@ fn parse_send_cmsgs(
             (ptr + size_of::<cmsghdr>()) as *const u8,
             hdr.cmsg_len - size_of::<cmsghdr>(),
         )?;
-        cmsg.push(Box::new(CMsg::parse(&hdr, &body)?) as CMsgData);
+        if hdr.cmsg_level as u32 == SOL_SOCKET && hdr.cmsg_type as u32 == SCM_CREDENTIALS {
+            control.credentials = Some(parse_unix_credentials(current, &body)?);
+        } else if hdr.cmsg_level as u32 == PROTO_IP && hdr.cmsg_type as u32 == IP_PKTINFO {
+            control.ipv4_packet_info = Some(parse_ipv4_packet_info(&body)?);
+        } else if let Some(message) = CMsg::parse(&hdr, &body)? {
+            control.messages.push(Box::new(message) as CMsgData);
+        }
         ptr = next_ptr;
     }
 
-    Ok(cmsg)
+    Ok(control)
 }
 
 fn send_impl(
@@ -104,13 +138,22 @@ fn send_impl(
     flags: u32,
     addr: *const sockaddr,
     addrlen: socklen_t,
-    cmsg: Vec<CMsgData>,
+    control: SendControl,
 ) -> StarryResult<isize> {
     if let Ok(packet) = PacketSocket::from_fd(fd) {
+        if control.credentials.is_some() || control.ipv4_packet_info.is_some() {
+            return Err(StarryError::InvalidInput);
+        }
         return Ok(packet.send_packet(&mut src)? as isize);
     }
 
     if let Ok(socket) = Socket::from_fd(fd) {
+        if control.credentials.is_some() && !socket.is_unix() {
+            return Err(StarryError::InvalidInput);
+        }
+        if control.ipv4_packet_info.is_some() && !socket.is_inet() {
+            return Err(StarryError::InvalidInput);
+        }
         let addr = if addr.is_null() {
             // addr == NULL: treat as no address regardless of addrlen.
             // Linux sendto(..., NULL, nonzero) sends to connected peer or
@@ -136,8 +179,9 @@ fn send_impl(
             Socket::with_current_sender_credentials(SendOptions {
                 to: addr,
                 flags: send_flags,
-                cmsg,
-                ..Default::default()
+                cmsg: control.messages,
+                sender_credentials: control.credentials.map(SendCredentials::Explicit),
+                ipv4_packet_info: control.ipv4_packet_info,
             }),
         )?;
 
@@ -145,7 +189,16 @@ fn send_impl(
     }
 
     if let Ok(netlink) = NetlinkSocket::from_fd(fd) {
-        let sent = netlink.write(&mut src)?;
+        if control.credentials.is_some() || control.ipv4_packet_info.is_some() {
+            return Err(StarryError::InvalidInput);
+        }
+        let sent = if addr.is_null() {
+            netlink.write(&mut src)?
+        } else {
+            let destination =
+                super::addr::read_netlink_addr(current, UserConstPtr::from(addr), addrlen)?;
+            netlink.send_to(&mut src, destination)?
+        };
         return Ok(sent as isize);
     }
 
@@ -170,7 +223,7 @@ pub fn sys_sendto(
         flags,
         addr,
         addrlen,
-        Vec::new(),
+        SendControl::default(),
     )
 }
 
@@ -224,10 +277,44 @@ struct RecvOutcome {
     name_len: Option<socklen_t>,
 }
 
+/// A receive target resolved once per entry point.
+///
+/// Linux looks the descriptor up before any userspace copy (`EBADF`/
+/// `ENOTSOCK` precede `EFAULT`/`EINVAL`), and `do_recvmmsg` resolves it
+/// once for the whole batch rather than once per message
+/// (net/socket.c:2992).
+enum RecvTarget {
+    Packet(Arc<PacketSocket>),
+    Netlink(Arc<NetlinkSocket>),
+    Stream(Arc<Socket>),
+}
+
+fn resolve_recv_target(fd: i32) -> StarryResult<RecvTarget> {
+    // Linux do_recvmmsg looks the descriptor up once for the whole batch
+    // (net/socket.c:2992): one fget, then classify that single object. The
+    // family probes downcast the one Arc instead of re-looking the fd up — a
+    // concurrent close/dup2 must not change the object mid-syscall. Errors:
+    // an unknown descriptor is EBADF from the one lookup, a non-socket file
+    // is NotASocket (ENOTSOCK), both before any userspace copy.
+    let file = get_file_like(fd)?;
+    let file = match file.downcast_arc::<PacketSocket>() {
+        Ok(packet) => return Ok(RecvTarget::Packet(packet)),
+        Err(file) => file,
+    };
+    let file = match file.downcast_arc::<Socket>() {
+        Ok(socket) => return Ok(RecvTarget::Stream(socket)),
+        Err(file) => file,
+    };
+    match file.downcast_arc::<NetlinkSocket>() {
+        Ok(netlink) => Ok(RecvTarget::Netlink(netlink)),
+        Err(_) => Err(StarryError::NotASocket),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recv_impl(
     current: &UserTaskRef,
-    fd: i32,
+    target: &RecvTarget,
     mut dst: impl Write + IoBufMut,
     flags: u32,
     name: Option<RecvName>,
@@ -235,50 +322,14 @@ fn recv_impl(
     truncated_out: &mut bool,
     control_truncated_out: &mut bool,
 ) -> StarryResult<RecvOutcome> {
-    debug!("sys_recv <= fd: {fd}, flags: {flags}");
-
-    if let Ok(packet) = PacketSocket::from_fd(fd) {
-        let (recv, from) = packet.recv_packet(&mut dst)?;
-        let name_len = if let Some(name) = name {
-            let mut len = name.capacity.read(current)?;
-            from.write_to_user(current, name.addr, &mut len)?;
-            Some(len)
-        } else {
-            None
-        };
-        if let Some(builder) = cmsg_builder.take() {
-            builder.finish();
-        }
-        return Ok(RecvOutcome {
-            received: recv as isize,
-            name_len,
-        });
-    }
-
-    let Ok(socket) = Socket::from_fd(fd) else {
-        if let Ok(netlink) = NetlinkSocket::from_fd(fd) {
-            // Netlink is a FileLike, not an ax_net Socket, so the flag-aware recv
-            // path below is unreachable for it. Honor the recv flags here:
-            // MSG_PEEK (do not consume the dump — getifaddrs/dnsmasq peek-then-
-            // read to size their buffer), MSG_TRUNC (full datagram length),
-            // MSG_DONTWAIT (non-blocking).
-            let (recv, truncated) = netlink.recv(
-                &mut dst,
-                flags & MSG_PEEK != 0,
-                flags & MSG_TRUNC != 0,
-                flags & MSG_DONTWAIT != 0,
-            )?;
-            // Surface MSG_TRUNC in the returned `msg_flags` when the datagram
-            // did not fit (Linux sets it; getifaddrs sizes its buffer from it).
-            *truncated_out = truncated;
+    let socket = match target {
+        RecvTarget::Packet(packet) => {
+            // Recv flags are per-call: MSG_DONTWAIT must reach the packet
+            // path even when the fd itself is blocking.
+            let (recv, from) = packet.recv_packet(&mut dst, flags & MSG_DONTWAIT != 0)?;
             let name_len = if let Some(name) = name {
                 let mut len = name.capacity.read(current)?;
-                super::addr::write_netlink_addr(
-                    current,
-                    &netlink.kernel_addr(),
-                    UserPtr::from(name.addr),
-                    &mut len,
-                )?;
+                from.write_to_user(current, name.addr, &mut len)?;
                 Some(len)
             } else {
                 None
@@ -291,9 +342,94 @@ fn recv_impl(
                 name_len,
             });
         }
+        RecvTarget::Netlink(netlink) => {
+            // Netlink is a FileLike, not an ax_net Socket, so the flag-aware
+            // recv path below is unreachable for it. Honor the recv flags
+            // here: MSG_PEEK (do not consume the dump — getifaddrs/dnsmasq
+            // peek-then-read to size their buffer), MSG_TRUNC (full datagram
+            // length), MSG_DONTWAIT (non-blocking).
+            let received = netlink.recv(
+                &mut dst,
+                flags & MSG_PEEK != 0,
+                flags & MSG_TRUNC != 0,
+                flags & MSG_DONTWAIT != 0,
+            )?;
+            // Surface MSG_TRUNC in the returned `msg_flags` when the datagram
+            // did not fit (Linux sets it; getifaddrs sizes its buffer from it).
+            *truncated_out = received.truncated;
+            let name_len = if let Some(name) = name {
+                let mut len = name.capacity.read(current)?;
+                super::addr::write_netlink_addr(
+                    current,
+                    &received.source,
+                    UserPtr::from(name.addr),
+                    &mut len,
+                )?;
+                Some(len)
+            } else {
+                None
+            };
+            let credentials = netlink.passcred().then(|| {
+                received.credentials.map_or_else(
+                    || {
+                        let credentials = current.as_thread().cred();
+                        let user_ns = credentials.user_namespace().lock_irqsave();
+                        ucred {
+                            pid: 0,
+                            uid: user_ns.project_kernel_uid(0).unwrap_or(65534),
+                            gid: user_ns.project_kernel_gid(0).unwrap_or(65534),
+                        }
+                    },
+                    |credentials| {
+                        let credentials = Socket::project_unix_credentials(&credentials);
+                        ucred {
+                            pid: credentials.pid as _,
+                            uid: credentials.uid,
+                            gid: credentials.gid,
+                        }
+                    },
+                )
+            });
+            let pktinfo = netlink.pktinfo();
+            match cmsg_builder.take() {
+                Some(mut builder) => {
+                    if pktinfo {
+                        use linux_raw_sys::{net::SOL_NETLINK, netlink::NETLINK_PKTINFO};
 
-        get_file_like(fd)?;
-        return Err(StarryError::NotASocket);
+                        let group_mask = received.source.nl_groups;
+                        let group = if group_mask == 0 {
+                            0
+                        } else {
+                            group_mask.trailing_zeros() + 1
+                        };
+                        // Netlink preserves payload success when ancillary user copies fault.
+                        if let Ok(copied) = builder.push_sized(
+                            SOL_NETLINK,
+                            NETLINK_PKTINFO,
+                            size_of::<u32>(),
+                            |data| {
+                                data.copy_from_slice(&group.to_ne_bytes());
+                                Ok(size_of::<u32>())
+                            },
+                        ) {
+                            *control_truncated_out |= !copied;
+                        }
+                    }
+                    if let Some(credentials) = credentials
+                        && let Ok(copied) = push_credentials(&mut builder, credentials)
+                    {
+                        *control_truncated_out |= !copied;
+                    }
+                    builder.finish();
+                }
+                None => *control_truncated_out = pktinfo || credentials.is_some(),
+            }
+            return Ok(RecvOutcome {
+                received: received.len as isize,
+                name_len,
+            });
+        }
+        RecvTarget::Stream(socket) => socket,
     };
     let mut recv_flags = RecvFlags::empty();
     if flags & MSG_PEEK != 0 {
@@ -355,6 +491,22 @@ fn recv_impl(
                 },
                 Err(cmsg) => match cmsg.downcast::<IpCmsg>() {
                     Ok(cmsg) => match *cmsg {
+                        IpCmsg::Ipv4PacketInfo {
+                            interface,
+                            local_address,
+                            destination,
+                        } => builder.push_sized(
+                            PROTO_IP,
+                            IP_PKTINFO,
+                            IPV4_PACKET_INFO_LEN,
+                            |data| {
+                                let index = interface.map_or(0, InterfaceId::to_linux_ifindex);
+                                data[..4].copy_from_slice(&index.to_ne_bytes());
+                                data[4..8].copy_from_slice(&local_address.octets());
+                                data[8..12].copy_from_slice(&destination.octets());
+                                Ok(IPV4_PACKET_INFO_LEN)
+                            },
+                        )?,
                         IpCmsg::Ipv4Ttl(ttl) => {
                             builder.push_sized(PROTO_IP, IP_TTL, size_of::<i32>(), |data| {
                                 data.copy_from_slice(&i32::from(ttl).to_ne_bytes());
@@ -381,25 +533,12 @@ fn recv_impl(
                         Ok(cmsg) => match *cmsg {
                             SocketCmsg::Credentials(credentials) => {
                                 let credentials = Socket::project_unix_credentials(&credentials);
-                                builder.push_sized(
-                                    SOL_SOCKET,
-                                    SCM_CREDENTIALS,
-                                    size_of::<ucred>(),
-                                    |data| {
-                                        let credentials = ucred {
-                                            pid: credentials.pid as _,
-                                            uid: credentials.uid,
-                                            gid: credentials.gid,
-                                        };
-                                        // SAFETY: `credentials` lives through the
-                                        // copy, and `ucred` is a plain C ABI record.
-                                        data.copy_from_slice(unsafe {
-                                            core::slice::from_raw_parts(
-                                                (&credentials as *const ucred).cast::<u8>(),
-                                                size_of::<ucred>(),
-                                            )
-                                        });
-                                        Ok(size_of::<ucred>())
+                                push_credentials(
+                                    &mut builder,
+                                    ucred {
+                                        pid: credentials.pid as _,
+                                        uid: credentials.uid,
+                                        gid: credentials.gid,
                                     },
                                 )?
                             }
@@ -438,10 +577,20 @@ fn recv_impl(
         builder.finish();
     }
 
-    debug!("sys_recv => fd: {fd}, recv: {recv}");
+    debug!("sys_recv => recv: {recv}");
     Ok(RecvOutcome {
         received: recv as isize,
         name_len,
+    })
+}
+
+fn push_credentials(builder: &mut CMsgBuilder<'_, '_>, credentials: ucred) -> StarryResult<bool> {
+    builder.push_sized(SOL_SOCKET, SCM_CREDENTIALS, size_of::<ucred>(), |data| {
+        // SAFETY: ucred is an initialized C ABI record of three 32-bit integers.
+        data.copy_from_slice(unsafe {
+            core::slice::from_raw_parts((&credentials as *const ucred).cast(), size_of::<ucred>())
+        });
+        Ok(size_of::<ucred>())
     })
 }
 
@@ -454,6 +603,9 @@ pub fn sys_recvfrom(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> StarryResult<isize> {
+    // Linux resolves the descriptor before touching the user buffers
+    // (EBADF/ENOTSOCK precede EFAULT).
+    let target = resolve_recv_target(fd)?;
     let addr = addr.as_ptr();
     let addrlen = addrlen.as_ptr();
     let name = if addr.is_null() {
@@ -466,7 +618,7 @@ pub fn sys_recvfrom(
     };
     let outcome = recv_impl(
         current,
-        fd,
+        &target,
         VmBytesMut::new(current, buf, len),
         flags,
         name,
@@ -486,6 +638,9 @@ pub fn sys_recvmsg(
     msg: UserPtr<msghdr>,
     flags: u32,
 ) -> StarryResult<isize> {
+    // Linux resolves the descriptor before copying the user msghdr
+    // (EBADF/ENOTSOCK precede EFAULT).
+    let target = resolve_recv_target(fd)?;
     let msg = msg.as_ptr();
     // SAFETY: Linux `msghdr` contains only integers and raw pointers.
     let mut header = unsafe { msg.vm_read_any(current)? };
@@ -497,7 +652,7 @@ pub fn sys_recvmsg(
     });
     let outcome = recv_impl(
         current,
-        fd,
+        &target,
         IoVectorBuf::new(current, header.msg_iov as *mut IoVec, header.msg_iovlen)?.into_io(),
         flags,
         name,
@@ -643,7 +798,12 @@ pub fn sys_recvmmsg(
     // deadline cannot interrupt it. Needs a non-blocking recv path or
     // SO_RCVTIMEO support at the socket layer to fix.
     let deadline = timeout.map(|t| monotonic_time().saturating_add(t));
-    let _socket = Socket::from_fd(fd)?;
+    // Linux do_recvmmsg resolves the descriptor before any userspace
+    // mmsghdr copy (EBADF/ENOTSOCK precede EFAULT/EINVAL) and resolves it
+    // once for the batch, not once per message (net/socket.c:2992). The
+    // resolver accepts every socket kind recvmsg accepts — including
+    // netlink/packet, which the old Socket::from_fd pre-check rejected.
+    let target = resolve_recv_target(fd)?;
     let mut received = 0;
     let mut remaining = None;
     let mut flags = flags;
@@ -661,7 +821,7 @@ pub fn sys_recvmmsg(
             let mut control_truncated = false;
             let outcome = recv_impl(
                 current,
-                fd,
+                &target,
                 IoVectorBuf::new(
                     current,
                     msg.msg_hdr.msg_iov as *mut IoVec,

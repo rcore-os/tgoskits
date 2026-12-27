@@ -12,9 +12,11 @@
 # subcommand + every config/info/list field) is preserved; only the spawn COUNT drops.
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 
 ok = 0
 fail = 0
@@ -59,14 +61,19 @@ def run(args, timeout=300):
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
-def run_split(args, timeout=300):
+def run_split(args, timeout=300, *, keep_timeout_output=False):
     # separate stdout/stderr so JSON parsers only see stdout
     env = dict(os.environ)
     env.setdefault("CONDA_ALWAYS_YES", "1")
     try:
         r = subprocess.run([CONDA] + args, capture_output=True, text=True, env=env, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 124, "", "TIMEOUT: conda %s exceeded %ds" % (" ".join(args), timeout)
+    except subprocess.TimeoutExpired as exc:
+        if not keep_timeout_output:
+            return 124, "", "TIMEOUT: conda %s exceeded %ds" % (" ".join(args), timeout)
+        # TimeoutExpired carries bytes even with text=True.
+        stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
+        stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+        return 124, stdout, stderr + "\nTIMEOUT"
     return r.returncode, (r.stdout or ""), (r.stderr or "")
 
 
@@ -85,6 +92,27 @@ def loadjson(text):
             return json.loads(text[i:])
         except Exception:
             return None
+
+
+def clean_diagnostic(text):
+    # Conda's unexpected-error report may dump environment/configuration,
+    # including credentials. Expose only known diagnostic terms, never values.
+    edge = 512
+    truncated = len(text) > edge * 2
+    sample = text[:edge] + "\n" + text[-edge:] if truncated else text
+    terms = re.findall(
+        r"\b(?:TIMEOUT|Traceback|OSError|PermissionError|FileNotFoundError|"
+        r"NotADirectoryError|ValueError|TypeError|CondaError|UnicodeDecodeError|"
+        r"Unexpected error|Input/output error|Permission denied|No such file or directory|"
+        r"Operation not permitted|Read-only file system|Function not implemented|"
+        r"Disk quota exceeded|No space left on device|success|dry_run|error|"
+        r"exception_name|tarballs|index_cache|packages|tempfiles|logfiles)\b",
+        sample, re.IGNORECASE,
+    )
+    return "%d chars%s [%s]" % (
+        len(text), ", truncated" if truncated else "",
+        ", ".join(dict.fromkeys(terms)) or ("redacted" if text else "empty"),
+    )
 
 
 # ============================================================================
@@ -333,8 +361,18 @@ chk(_rmj is not None or "PackagesNotFound" in serr or "not installed" in (sout +
 # ============================================================================
 # 8. conda clean  --  offline dry-run (deletes nothing) (1 spawn)
 # ============================================================================
-rc, sout, serr = run_split(["clean", "--all", "--dry-run", "--json"])
-chk(rc == 0 and loadjson(sout) is not None, "conda clean --all --dry-run --json machine-readable dict")
+_clean_start = time.monotonic()
+rc, sout, serr = run_split(["clean", "--all", "--dry-run", "--json"], keep_timeout_output=True)
+_clean_seconds = time.monotonic() - _clean_start
+_clean = loadjson(sout)
+_clean_ok = (rc == 0 and isinstance(_clean, dict) and _clean.get("success") is True
+             and not ({"error", "exception_name", "exception_type"} & _clean.keys()))
+_clean_label = "conda clean --all --dry-run --json machine-readable dict"
+if not _clean_ok:
+    # The outer harness forwards FAIL lines, but not their following lines.
+    _clean_label += " (rc=%d elapsed=%.1fs stdout=%s stderr=%s)" % (
+        rc, _clean_seconds, clean_diagnostic(sout), clean_diagnostic(serr))
+chk(_clean_ok, _clean_label)
 
 # ============================================================================
 # 9. conda env  --  functional sub-subcommands (offline-safe) (~3 spawns)

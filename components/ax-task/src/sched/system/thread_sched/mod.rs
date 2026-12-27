@@ -46,6 +46,9 @@ pub enum DeadlineActivity {
 #[derive(Debug)]
 pub(crate) struct ThreadSchedCell {
     id: ThreadId,
+    // CPU selecting the thread's root domain before publication. CPU migration
+    // only updates placement within this domain, never this ownership anchor.
+    creation_cpu: CpuId,
     lifecycle: alloc::sync::Arc<ThreadLifecycle>,
     placement: alloc::sync::Arc<placement::SchedulerPlacement>,
     deadline_server: DeadlineServer,
@@ -55,12 +58,14 @@ pub(crate) struct ThreadSchedCell {
 
 impl ThreadSchedCell {
     pub(super) fn new(id: ThreadId, init: ThreadSchedInit) -> Result<Self, TaskError> {
+        let creation_cpu = init.placement.initial_cpu;
         let (state, active) = ThreadSchedState::new(init)?;
         let lifecycle = alloc::sync::Arc::clone(&state.lifecycle);
         let placement = alloc::sync::Arc::clone(&state.placement);
         let deadline_server = state.deadline.server.clone();
         Ok(Self {
             id,
+            creation_cpu,
             lifecycle,
             placement,
             deadline_server,
@@ -71,6 +76,10 @@ impl ThreadSchedCell {
 
     pub(crate) const fn id(&self) -> ThreadId {
         self.id
+    }
+
+    pub(super) const fn creation_cpu(&self) -> CpuId {
+        self.creation_cpu
     }
 
     pub(super) fn lock(&self) -> IrqTicketGuard<'_, ThreadSchedState> {

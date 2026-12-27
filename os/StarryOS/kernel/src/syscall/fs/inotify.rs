@@ -31,7 +31,7 @@ pub fn sys_inotify_add_watch(
     let path = vm_load_path_string(current, path)?;
     debug!("sys_inotify_add_watch <= fd: {fd}, path: {path}, mask: {mask}");
 
-    let resolved_path = resolve_at(AT_FDCWD, Some(&path), 0)?
+    let resolved_path = resolve_at(AT_FDCWD, Some(&path), 0, &current.as_thread().cred())?
         .into_file()
         .and_then(|loc| loc.absolute_path().ok().map(|path| path.to_string()))
         .ok_or(StarryError::InvalidInput)?;

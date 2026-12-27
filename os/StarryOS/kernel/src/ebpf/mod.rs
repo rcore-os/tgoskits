@@ -45,11 +45,11 @@ pub(crate) mod verify;
 pub use transform::EbpfKernelAuxiliary;
 
 use crate::{
+    compat::probe_locks::BpfMapLock,
     ebpf::{error::BpfResultExt, map::create_map, prog::load_prog},
     file::add_file_like,
     mm::VmBytes,
     perf::raw_tracepoint::bpf_raw_tracepoint_open,
-    sync::RawSpinLockIrqSaveBackend,
 };
 
 /// The global BPF helper-function table (id → `RawBPFHelperFn`). Populated by
@@ -423,42 +423,37 @@ fn handle_prog_load(attr: &bpf_attr) -> StarryResult<isize> {
 
 fn handle_map_update(attr: &bpf_attr) -> StarryResult<isize> {
     let arg = BpfMapUpdateArg::from(attr);
-    bpf_map_update_elem::<EbpfKernelAuxiliary, RawSpinLockIrqSaveBackend>(arg)
-        .into_starry_result()?;
+    bpf_map_update_elem::<EbpfKernelAuxiliary, BpfMapLock>(arg).into_starry_result()?;
     Ok(0)
 }
 
 fn handle_map_lookup(attr: &bpf_attr) -> StarryResult<isize> {
     let arg = BpfMapUpdateArg::from(attr);
-    bpf_lookup_elem::<EbpfKernelAuxiliary, RawSpinLockIrqSaveBackend>(arg).into_starry_result()?;
+    bpf_lookup_elem::<EbpfKernelAuxiliary, BpfMapLock>(arg).into_starry_result()?;
     Ok(0)
 }
 
 fn handle_map_delete(attr: &bpf_attr) -> StarryResult<isize> {
     let arg = BpfMapUpdateArg::from(attr);
-    bpf_map_delete_elem::<EbpfKernelAuxiliary, RawSpinLockIrqSaveBackend>(arg)
-        .into_starry_result()?;
+    bpf_map_delete_elem::<EbpfKernelAuxiliary, BpfMapLock>(arg).into_starry_result()?;
     Ok(0)
 }
 
 fn handle_map_get_next_key(attr: &bpf_attr) -> StarryResult<isize> {
     let arg = BpfMapGetNextKeyArg::from(attr);
-    bpf_map_get_next_key::<EbpfKernelAuxiliary, RawSpinLockIrqSaveBackend>(arg)
-        .into_starry_result()?;
+    bpf_map_get_next_key::<EbpfKernelAuxiliary, BpfMapLock>(arg).into_starry_result()?;
     Ok(0)
 }
 
 fn handle_map_freeze(attr: &bpf_attr) -> StarryResult<isize> {
     let map_fd = unsafe { attr.__bindgen_anon_2.map_fd };
-    bpf_map_freeze::<EbpfKernelAuxiliary, RawSpinLockIrqSaveBackend>(map_fd)
-        .into_starry_result()?;
+    bpf_map_freeze::<EbpfKernelAuxiliary, BpfMapLock>(map_fd).into_starry_result()?;
     Ok(0)
 }
 
 fn handle_map_lookup_and_delete(attr: &bpf_attr) -> StarryResult<isize> {
     let arg = BpfMapUpdateArg::from(attr);
-    bpf_map_lookup_and_delete_elem::<EbpfKernelAuxiliary, RawSpinLockIrqSaveBackend>(arg)
-        .into_starry_result()?;
+    bpf_map_lookup_and_delete_elem::<EbpfKernelAuxiliary, BpfMapLock>(arg).into_starry_result()?;
     Ok(0)
 }
 
@@ -551,14 +546,18 @@ mod axtests {
     /// Runs the helper's copy on a kernel-resident source string, standing in
     /// for a resident user page that the test kernel does not map.
     fn copy_from(source: &[u8], dst: &mut [u8]) -> u64 {
-        copy_str_to_dst(dst.as_mut_ptr() as u64, dst.len(), |offset, max, scratch| {
-            let len = max.min(scratch.len()).min(source.len() - offset);
-            for (slot, byte) in scratch[..len].iter_mut().zip(&source[offset..]) {
-                slot.write(*byte);
-            }
-            // SAFETY: the loop above initialized the first `len` bytes.
-            Some(unsafe { scratch[..len].assume_init_ref() })
-        })
+        copy_str_to_dst(
+            dst.as_mut_ptr() as u64,
+            dst.len(),
+            |offset, max, scratch| {
+                let len = max.min(scratch.len()).min(source.len() - offset);
+                for (slot, byte) in scratch[..len].iter_mut().zip(&source[offset..]) {
+                    slot.write(*byte);
+                }
+                // SAFETY: the loop above initialized the first `len` bytes.
+                Some(unsafe { scratch[..len].assume_init_ref() })
+            },
+        )
     }
 
     #[axtest::axtest]

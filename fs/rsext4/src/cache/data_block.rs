@@ -41,6 +41,9 @@ pub struct CachedBlock {
 }
 
 impl CachedBlock {
+    /// Creates a clean cache entry wrapping `data` for `block_num`.
+    ///
+    /// The access timestamp and generation counter both start at zero.
     pub fn new(data: Vec<u8>, block_num: AbsoluteBN) -> Self {
         Self {
             data: Arc::new(data),
@@ -689,9 +692,13 @@ impl DataBlockCache {
 /// Data block cache statistics.
 #[derive(Debug, Clone, Copy)]
 pub struct DataBlockCacheStats {
+    /// Number of data-block entries currently resident in the cache.
     pub total_entries: usize,
+    /// Number of resident entries with unflushed modifications.
     pub dirty_entries: usize,
+    /// Configured maximum number of resident entries.
     pub max_entries: usize,
+    /// Total payload bytes currently held by resident cache entries.
     pub total_size_bytes: usize,
 }
 

@@ -8,6 +8,7 @@ use std::{
 use anyhow::{Context as _, anyhow, bail};
 pub use ax_config::CommonConfig;
 use cargo_metadata::Metadata;
+use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use ostool::build::config::Cargo;
 
 use super::Starry;
@@ -122,6 +123,7 @@ pub(crate) fn postprocess_starry_artifact(
     }
 
     validate_riscv_image_artifact(&request.arch, elf)?;
+    validate_aarch64_image_artifact(&request.arch, elf)?;
 
     Ok(())
 }
@@ -205,6 +207,117 @@ fn validate_riscv_image_header(image: &[u8]) -> anyhow::Result<()> {
     }
     if &image[0x38..0x3c] != b"RSC\x05" {
         bail!("RISC-V magic2 at 0x38 is missing");
+    }
+    Ok(())
+}
+
+fn validate_aarch64_image_artifact(arch: &str, kernel_elf: &Path) -> anyhow::Result<()> {
+    if arch != "aarch64" {
+        return Ok(());
+    }
+    let elf_bytes = fs::read(kernel_elf)
+        .with_context(|| format!("failed to read AArch64 ELF {}", kernel_elf.display()))?;
+    let elf = object::File::parse(&*elf_bytes)
+        .with_context(|| format!("failed to parse AArch64 ELF {}", kernel_elf.display()))?;
+
+    let head_section = elf
+        .section_by_name(".head.text")
+        .context("AArch64 ELF is missing `.head.text` section")?;
+    let head_data = head_section
+        .data()
+        .context("failed to read AArch64 `.head.text` section data")?;
+
+    let symbol_addr = |name: &str| -> anyhow::Result<u64> {
+        elf.symbols()
+            .find(|sym| sym.name() == Ok(name))
+            .map(|sym| sym.address())
+            .with_context(|| {
+                format!(
+                    "AArch64 ELF {} is missing required symbol `{name}`",
+                    kernel_elf.display()
+                )
+            })
+    };
+
+    let head_addr = symbol_addr("_head")?;
+    let load_end_addr = symbol_addr("__kernel_load_end")?;
+    let code_end_addr = symbol_addr("__kernel_code_end")?;
+
+    let bin = kernel_elf.with_extension("bin");
+    let bin_len = if bin.exists() {
+        let bin_bytes = fs::read(&bin)
+            .with_context(|| format!("failed to read AArch64 Image {}", bin.display()))?;
+        if bin_bytes.len() < 0x40
+            || head_data.len() < 0x40
+            || bin_bytes[..0x40] != head_data[..0x40]
+        {
+            bail!(
+                "AArch64 Image {} header does not match `.head.text` in {}",
+                bin.display(),
+                kernel_elf.display()
+            );
+        }
+        Some(bin_bytes.len() as u64)
+    } else {
+        None
+    };
+
+    validate_aarch64_image_header(head_data, head_addr, load_end_addr, code_end_addr, bin_len)
+        .with_context(|| format!("invalid AArch64 Image header in {}", kernel_elf.display()))?;
+    println!(
+        "[axbuild] validated AArch64 Image header: {}",
+        kernel_elf.display()
+    );
+    Ok(())
+}
+
+fn validate_aarch64_image_header(
+    head: &[u8],
+    head_addr: u64,
+    load_end_addr: u64,
+    code_end_addr: u64,
+    bin_len: Option<u64>,
+) -> anyhow::Result<()> {
+    const HEADER_SIZE: usize = 0x40;
+
+    if head.len() < HEADER_SIZE {
+        bail!(
+            "AArch64 header is only {} bytes, need at least {HEADER_SIZE}",
+            head.len()
+        );
+    }
+    if &head[0x38..0x3c] != b"ARM\x64" {
+        bail!("AArch64 Linux Image magic `ARM\\x64` at 0x38 is missing");
+    }
+    if load_end_addr <= head_addr {
+        bail!(
+            "invalid AArch64 layout: __kernel_load_end ({load_end_addr:#x}) <= _head \
+             ({head_addr:#x})"
+        );
+    }
+    if code_end_addr <= load_end_addr {
+        bail!(
+            "invalid AArch64 layout: __kernel_code_end ({code_end_addr:#x}) <= __kernel_load_end \
+             ({load_end_addr:#x})"
+        );
+    }
+
+    let expected_image_size = code_end_addr - head_addr;
+    let load_only_size = load_end_addr - head_addr;
+    let image_size = u64::from_le_bytes(head[0x10..0x18].try_into().unwrap());
+    if image_size != expected_image_size {
+        bail!(
+            "AArch64 image_size at 0x10 is {image_size:#x}, expected __kernel_code_end - _head \
+             ({expected_image_size:#x}; load-only size is {load_only_size:#x})"
+        );
+    }
+    if let Some(len) = bin_len
+        && image_size <= len
+    {
+        bail!(
+            "AArch64 image_size ({image_size:#x}) must exceed Image artifact size ({len:#x}) to \
+             cover .bss and boot stack"
+        );
     }
     Ok(())
 }

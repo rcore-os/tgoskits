@@ -14,6 +14,17 @@ use super::{
 use crate::{GuestMemory, pci::InterruptTransition};
 
 impl<D: super::VirtioDeviceCore> VirtioPciTransport<D> {
+    /// Reads one BAR-relative VirtIO transport register.
+    ///
+    /// Standard and device-specific configuration reads are dispatched to the
+    /// transport state and device core. The ISR register is rejected here;
+    /// callers must use [`read_bar_with_interrupt`](Self::read_bar_with_interrupt)
+    /// so line transitions are observed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an access-width, queue-state, or out-of-range error when the
+    /// requested register cannot be read through this entry point.
     pub fn read_mmio(&self, offset: u64, width: AccessWidth) -> DeviceResult<u64> {
         if access_in_region(offset, width, 0, COMMON_CONFIG_SIZE) {
             let _activity = self.acquire_control_activity()?;

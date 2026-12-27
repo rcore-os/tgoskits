@@ -16,7 +16,7 @@
  *    and involuntary context switches (since Linux 2.6.23)."
  *   格式: "<name>:\t<number>"。
  *
- * starry 实现 (kernel/src/pseudofs/proc.rs): status 末尾追加两行
+ * starry 实现 (kernel/src/pseudofs/proc/status.rs): status 末尾追加两行
  *   voluntary_ctxt_switches:\t<n>  /  nonvoluntary_ctxt_switches:\t<n>。
  *
  * 修复前: 字段不存在 -> 找不到 -> FAIL。

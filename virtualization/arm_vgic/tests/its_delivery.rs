@@ -5,9 +5,9 @@ use std::sync::{
 
 use arm_vgic::{
     ArmVgicConfig, CpuInterfaceState, EventId, GicAffinity, GicV3Backend, GicV3BackendError,
-    GicV3Config, GicV3Controller, GicV3MmioRegion, GicV3SpiOwnership, GicV3VcpuBinding,
-    GicV3VcpuWake, GicVcpuId, GuestMemory, GuestMemoryError, IntId, InterruptState, ItsConfig,
-    ItsDeviceId, SoftwareGicV3Backend, VgicCore, VgicError, VgicResult, VgicV3Config,
+    GicV3Config, GicV3Controller, GicV3MmioRegion, GicV3SpiOwnership, GicV3VcpuWake, GicVcpuId,
+    GuestMemory, GuestMemoryError, IntId, InterruptState, ItsConfig, ItsDeviceId,
+    SoftwareGicV3Backend, VcpuInterruptBinding, VgicCore, VgicError, VgicResult, VgicV3Config,
 };
 use axdevice_base::{
     InterruptControllerId, IrqError, ItsId, LpiId as EndpointLpiId, MessageInterruptController,
@@ -646,7 +646,7 @@ fn linux_command_set_maps_moves_clears_invalidates_and_discards() {
 fn controller_with_its(
     vcpu_count: usize,
     budget: usize,
-) -> (GicV3Controller, GicV3VcpuBinding, Arc<TestGuestMemory>) {
+) -> (GicV3Controller, VcpuInterruptBinding, Arc<TestGuestMemory>) {
     controller_with_its_backend(vcpu_count, budget, Arc::new(SoftwareGicV3Backend))
 }
 
@@ -654,7 +654,7 @@ fn controller_with_its_backend(
     vcpu_count: usize,
     budget: usize,
     backend: Arc<dyn GicV3Backend>,
-) -> (GicV3Controller, GicV3VcpuBinding, Arc<TestGuestMemory>) {
+) -> (GicV3Controller, VcpuInterruptBinding, Arc<TestGuestMemory>) {
     let memory = Arc::new(TestGuestMemory::new(0x4000_0000, QUEUE_SIZE));
     let config = GicV3Config::new(
         GicV3SpiOwnership::AllGuestOwned,

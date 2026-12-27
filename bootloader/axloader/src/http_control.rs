@@ -14,8 +14,13 @@ use crate::{
     integrity::decode_sha256,
 };
 
+/// Maximum HTTP header block size in bytes, including the terminating blank line;
+/// also caps boot-job creation bodies.
 pub const MAX_HEADER_BYTES: usize = 4 * 1024;
+/// Maximum body size for serial-continuation and OTA-confirmation requests, in bytes.
 pub const MAX_SERIAL_BINDING_BYTES: usize = 1024;
+/// Maximum image payload size in bytes accepted by control routes, loader allocations,
+/// and EFI validation.
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(feature = "qemu-fail-202-write")]
 pub(crate) const QEMU_202_WRITE_FAILURE_BOOT_ID: &str = "qemu-202-write-failure";
@@ -44,9 +49,13 @@ pub fn qemu_202_write_failure(boot_id: &str) -> bool {
 /// adapter after this bounded framing step completes.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RequestHead {
+    /// HTTP request method parsed from the request line.
     pub method: String,
+    /// Request target path parsed from the request line.
     pub path: String,
+    /// Header name/value pairs in wire order; repeatable headers are preserved.
     pub headers: Vec<(String, String)>,
+    /// Declared `Content-Length` in bytes, or zero when the header is absent.
     pub content_length: usize,
 }
 
@@ -56,35 +65,69 @@ pub struct RequestHead {
 /// does not allocate or move ownership into the transport adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route<'a> {
+    /// `GET /api/v1/status` queries device status.
     DeviceStatus,
+    /// `GET /api/v1/ota/status` queries OTA status.
     OtaStatus,
-    BootJobStatus { id: &'a str },
+    /// `GET /api/v1/boot/jobs/{id}` queries one boot job.
+    BootJobStatus {
+        /// Boot job identifier extracted from the request path.
+        id: &'a str,
+    },
+    /// `POST /api/v1/serial/continue` continues the serial console binding.
     SerialContinue,
-    SerialBindingRevoke { id: &'a str },
+    /// `DELETE /api/v1/serial/bindings/{id}` revokes a serial binding.
+    SerialBindingRevoke {
+        /// Serial binding identifier extracted from the request path.
+        id: &'a str,
+    },
+    /// `POST /api/v1/ota/confirm` confirms the running OTA trial.
     OtaConfirm,
+    /// `PUT /api/v1/ota/image` uploads an OTA image.
     OtaImage,
+    /// `POST /api/v1/boot/jobs` creates a boot job.
     BootJobCreate,
-    BootJobCancel { id: &'a str },
-    BootJobUpload { id: &'a str, kind: FileKind },
-    BootJobStart { id: &'a str },
+    /// `DELETE /api/v1/boot/jobs/{id}` cancels a boot job.
+    BootJobCancel {
+        /// Boot job identifier extracted from the request path.
+        id: &'a str,
+    },
+    /// `PUT /api/v1/boot/jobs/{id}/{file}` uploads one boot job file.
+    BootJobUpload {
+        /// Boot job identifier extracted from the request path.
+        id: &'a str,
+        /// Manifest file selected by the final path segment.
+        kind: FileKind,
+    },
+    /// `POST /api/v1/boot/jobs/{id}/start` starts a boot job.
+    BootJobStart {
+        /// Boot job identifier extracted from the request path.
+        id: &'a str,
+    },
+    /// A request that does not match a supported control-plane route.
     Unknown,
 }
 
+/// Reasons a request fails boot-epoch or OTA-trial admission checks.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum AdmissionError {
+    /// The request's boot epoch is missing or does not match the current generation.
     #[error("stale boot epoch")]
     StaleBootEpoch,
+    /// The running OTA trial must be confirmed before this mutation is allowed.
     #[error("OTA trial requires confirmation")]
     OtaTrialRequiresConfirmation,
 }
 
 impl AdmissionError {
+    /// Returns the canonical HTTP status line for this admission failure.
     pub fn status(self) -> &'static str {
         match self {
             Self::StaleBootEpoch | Self::OtaTrialRequiresConfirmation => "409 Conflict",
         }
     }
 
+    /// Returns the canonical JSON response body bytes for this admission failure.
     pub fn body(self) -> &'static [u8] {
         match self {
             Self::StaleBootEpoch => {
@@ -265,6 +308,10 @@ impl RequestHead {
             .map(|(_, value)| value.as_str())
     }
 
+    /// Resolves the optional `X-Update-Source` header to an OTA source.
+    ///
+    /// An absent header selects direct updates, `server` selects server updates,
+    /// and any other value is rejected.
     pub fn ota_source(&self) -> Result<OtaSource, &'static str> {
         match self.header("x-update-source") {
             Some("server") => Ok(OtaSource::Server),
@@ -273,6 +320,10 @@ impl RequestHead {
         }
     }
 
+    /// Returns the optional `X-Image-Version` header after validating it.
+    ///
+    /// Returns an error when the value exceeds 96 bytes or contains a character
+    /// outside the ASCII graphic range.
     pub fn ota_image_version(&self) -> Result<Option<&str>, &'static str> {
         let version = self.header("x-image-version");
         if version.is_some_and(|value| !valid_image_version(value)) {
@@ -281,10 +332,17 @@ impl RequestHead {
         Ok(version)
     }
 
+    /// Decodes the optional `X-Image-SHA256` header into a 32-byte digest.
+    ///
+    /// Returns `None` when the header is absent or is not 64 hexadecimal characters.
     pub fn ota_image_sha256(&self) -> Option<[u8; 32]> {
         self.header("x-image-sha256").and_then(decode_sha256)
     }
 
+    /// Parses the optional `X-Update-ID` header as canonical hyphenated UUID text.
+    ///
+    /// Returns `None` when the header is absent or does not contain 36 bytes in
+    /// `8-4-4-4-12` hexadecimal form.
     pub fn ota_update_id(&self) -> Option<[u8; 36]> {
         self.header("x-update-id").and_then(parse_update_id)
     }
@@ -404,6 +462,9 @@ pub fn validate_body_length(
     Ok(())
 }
 
+/// Maps a stable operation error code to its canonical HTTP status line.
+///
+/// Unrecognized codes map to `400 Bad Request`.
 pub fn error_status(error: &str) -> &'static str {
     match error {
         "unknown_boot_job" | "not_found" => "404 Not Found",
@@ -436,6 +497,10 @@ pub fn error_status(error: &str) -> &'static str {
     }
 }
 
+/// Parses canonical 36-byte hyphenated UUID text into its ASCII bytes.
+///
+/// Dashes are required at byte positions 8, 13, 18, and 23; all other positions
+/// must contain ASCII hexadecimal digits. Returns `None` for any other input.
 pub fn parse_update_id(value: &str) -> Option<[u8; 36]> {
     let bytes: [u8; 36] = value.as_bytes().try_into().ok()?;
     bytes
@@ -451,6 +516,9 @@ pub fn parse_update_id(value: &str) -> Option<[u8; 36]> {
         .then_some(bytes)
 }
 
+/// Returns whether `value` is a valid OTA image version.
+///
+/// A valid version is at most 96 bytes and contains only ASCII graphic characters.
 pub fn valid_image_version(value: &str) -> bool {
     value.len() <= 96 && value.bytes().all(|byte| byte.is_ascii_graphic())
 }

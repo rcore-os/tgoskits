@@ -1,5 +1,121 @@
 # Starry syscall 测试续迁记录
 
+## TCP 半关闭与 IPv6 地址探针
+
+合入 `dev 33ab5505f7` 后，继续对照两个原生 socket 测试。原
+`tcp-half-close-shutdown` 检查 TCP `SHUT_WR` 后对端发送、本端 `poll`
+唤醒及数据读取；现有 `shutdown01` 使用 Unix socket，不能证明这些 TCP
+场景，原断言按本轮取舍退出。`shutdown02` 在 x86_64 有 3 项 TPASS，
+但未连接 socket 的预期 `ENOTCONN` 实际成功而 TFAIL，不接入。
+
+原 `af-inet6-v4mapped` 检查 IPv6 映射地址和 `IPV6_V6ONLY`；其中
+写 1 后预期读回 0 及原生 `::1` 返回映射地址与 Linux 语义不一致。
+候选 `bind04` 的 6 个通信场景通过后，在 SCTP 报 `TCONF`，不接入；
+`bind05` 此前也因 UDP-Lite 报 `TCONF`。原测试与未承接断言退出，
+两个历史议题继续保留。候选日志为 `/tmp/pr3537-round2-bind04-x86_64.log`
+和 `/tmp/pr3537-round2-shutdown02-x86_64.log`。
+
+基于 `dev 33ab5505f7`，x86_64 完整 `qemu/system` 的 452 个 system
+条目及物理读错配置通过；282 个正式 LTP 条目逐项核对无遗漏或重复，
+两个退出程序均未运行。日志为 `/tmp/pr3537-round2-system-x86_64.log`。
+主线 someboot 新增错误枚举的 12 项公共说明已补齐，仓库文档覆盖率由
+先前 CI 的 99.96% 恢复到本地检查的 100%。
+
+## 管道字节计数与 Unix pathname 续迁
+
+基于合入 `dev 5ecaec91ac` 的 PR，新增上游 `pipe12`，验证非阻塞管道的
+满管道 `EAGAIN`、短写和写端 `FIONREAD` 字节数。上游三个场景各有两项
+通过断言，`minimum-passes.txt` 要求至少 6 项。x86_64、AArch64、RISC-V、
+LoongArch 定向 QEMU 均完成 6 TPASS；日志为
+`/tmp/pr3537-pipe12-<架构>.log`。原普通文件 `FIONREAD` 的偏移和 EOF
+边界，以及管道读端计数没有被该上游测试承接，按本次取舍退出。
+
+Unix pathname 原测试部分依赖已接入的 `bind03`，但后者使用流式 socket，
+不等同原数据报场景。候选 `bind05` 在 x86_64 的 pathname 和 abstract
+数据报通信各有 TPASS，随后 UDP-Lite 返回不支持并报告 TCONF，故未加入
+正式清单；原数据报通信、非 root 文件所有权及 unlink 等场景退出。
+详细对应与覆盖损失见 [`migration.csv`](migration.csv)。
+
+合入 `dev 5fdc0ed908` 时，主线在此前退出的七个 syscall 测试中新增了
+挂载命名空间、inode 初始时间、procfd 重开、socket 选项和 fd 表交互等
+场景。按同一取舍，这些新增场景未作为原生测试保留，也未被声明为已由
+LTP 等效覆盖；具体损失逐项追加在迁移账本。
+
+合入 `dev 5fdc0ed908` 后再次执行四架构 `pipe12` 定向 QEMU，均为
+6 TPASS；x86_64 日志为 `/tmp/pr3537-pipe12-newdev-x86_64.log`，其余
+架构日志为 `/tmp/pr3537-pipe12-detached-<架构>.log`。
+
+继续核对主线新增的动态 fd 表检查：`kcmp02` 检查无效进程、非法类型及
+无效 fd 的错误返回，在四架构定向 QEMU 均达到 6 TPASS，加入共同清单并
+设置完成门槛。`kcmp01` 的跨进程比较在 x86_64 返回 `EOPNOTSUPP`，未
+接入；原文件身份排序、线程私有文件表和错误优先级等检查退出。主线另有
+未接入 CMake、没有调用方的 `parts_kcmp.c`，原本不会运行，现一并清理。
+日志为 `/tmp/pr3537-newdev-kcmp0{1,2}-x86_64.log` 和
+`/tmp/pr3537-kcmp02-<架构>.log`。合并主线后 `bind05` 重试仍在 UDP-Lite
+报告 `TCONF`，日志为 `/tmp/pr3537-newdev-bind05-x86_64.log`。
+
+主线新增的 `test-ioprio` 与 `test-timer-slack` 按同一规则迁移。共同清单
+新增 `ioprio_get01`、`ioprio_set02` 和 `ioprio_set03`，分别要求至少
+1、3、3 项 TPASS；四架构定向 QEMU 全部达到门槛。它们检查 I/O 优先级
+读取、合法范围和非法值错误，原 `CLONE_IO`、线程及进程组选择、权限、
+调度默认值、exec 与退出生命周期不由这些用例接管。`ioprio_set01` 在
+x86_64 报告优先级越界 `TCONF`，未接入。
+
+`prctl08` 在 x86_64 的基本定时器容差调用得到 10 项 TPASS，但因缺少
+`/proc/self/timerslack_ns` 报 `TCONF`，整体未接入；原 timer slack
+宽参数、线程隔离、fork/exec 和调度策略生命周期断言退出。候选日志为
+`/tmp/pr3537-newmain-<用例>-x86_64.log`，其他三架构的 ioprio 日志为
+`/tmp/pr3537-ioprio-group-<架构>.log`。
+
+基于 `dev 5459375dc3` 的最终迁移版本，x86_64 完整 `qemu/system` 通过
+454 项 system 检查，另通过物理读错配置；282 个正式 LTP 条目逐项比对
+无缺漏、额外或重复。日志为 `/tmp/pr3537-system-final-x86_64.log`。
+随后合入 `dev 968bfc55c7`，新增主线 Studio 和 someboot 模块更新。
+合入后 `user-ns-permissions-depth` 在 x86_64 定向 QEMU 通过；日志为
+`/tmp/pr3537-final-userns-latest-main.log`。
+
+主线新增的 `test-user-namespace-ids` 侧重用户命名空间中凭据、proc 映射、
+socket 凭据与 exec 的系统交互；`user-ns-permissions-depth` 则检查映射
+授权与嵌套深度限制。两者的系统交互和限制场景不同，继续分别运行。
+后者原有的子进程辅助函数在 `fork` 失败时会误报通过：对同一函数注入
+`fork` 失败后，修复前产生两项 PASS，修复后产生 FAIL。
+
+## 剩余 syscall 用例迁移
+
+本轮以 `dev 74f7377351` 开始，逐项对照固定 LTP 20260529 源码与现有原生用例。
+按本轮决定，未被正式 LTP 承接的 syscall 场景退出；每项退出内容和候选验证边界
+见 [`migration.csv`](migration.csv)。设备指令、procfs 内容和系统装配测试保留。
+
+新增共同用例 `creat01`、`futex_cmp_requeue02`、`shutdown01`、
+`timer_delete02`、`timer_gettime01`；`getrlimit03` 仅加入 x86_64、AArch64 和
+RISC-V，LoongArch 的旧入口未通过。上述共同项分别在四架构完成新增的最少
+TPASS 契约，`getrlimit03` 在前三架构各 16 TPASS。单项和架构候选日志位于
+实施机 `/tmp/tgoskits-ltp-continuation-probes/`；最终累计 system 验证另记。
+
+`timer_create01` 虽在上游源码中存在，x86_64 根文件系统内既无对应 runtest 条目
+也无二进制；不能将其算成执行失败或通过。固定 LTP `recvmsg02` 的一处上游
+内容比较失败分支也输出 TPASS，不能据此声称它验证了相应数据内容。
+
+原 `setns-requires-cap-sys-admin` 移除 setns 专项断言后，更名为
+`user-ns-permissions-depth`，保留 uid/gid 映射和用户命名空间深度系统检查；
+x86_64 定向 QEMU 已通过。
+
+变基到 `dev 07e010fd01` 后，使用 `cargo xtask starry test qemu --arch <架构>
+-c qemu/system` 串行完成四架构验证。AArch64 的四个运行配置均通过：普通
+system 411/411、perf 23/23、root-growth 1/1、readonly-mount 1/1。
+
+| 架构 | 完整 system | 正式 LTP 实际通过 |
+| --- | --- | --- |
+| x86_64 | 439/439 | 277/277 |
+| AArch64 | 411/411，另有上述三个配置 | 274/274 |
+| RISC-V | 436/436 | 274/274 |
+| LoongArch | 435/435 | 273/273 |
+
+逐架构日志为 `/tmp/tgoskits-ltp-continuation-probes/final-system-<架构>.log`。
+按共同及架构清单核对通过标记，各架构均无遗漏、额外项或重复项；
+LoongArch 未执行 `getrlimit03`。
+
+
 ## 旧版 pilot 文件接口
 
 以 `dev 472d5f4ced` 为基准，新增 `mknod01`（7 TPASS）、`stat02`（2 TPASS）、`statfs02`（6 TPASS）。固定 LTP 20260529 在四架构达到相同的完成数量。
@@ -234,8 +350,8 @@ x86_64 修复前日志为 `/tmp/starry-ltp-next-evidence/` 中本轮基线输出
 | fcntl16 无 TPASS 完成报告 | [#2342](https://github.com/rcore-os/tgoskits/issues/2342) | bug-fcntl-partial-wake、bug-fcntl-setlkw-blocks |
 | ext4 SEEK_HOLE 返回 EINVAL | [#2343](https://github.com/rcore-os/tgoskits/issues/2343) | bug-fallocate-zero-punch |
 | fchmodat2 O_PATH 空路径返回 EBADF | [#2344](https://github.com/rcore-os/tgoskits/issues/2344) | bug-fchmodat2-flags |
-| IPV6_V6ONLY 状态与绑定约束 | [#2345](https://github.com/rcore-os/tgoskits/issues/2345) | bug-af-inet6-v4mapped |
-| 原生 ::1 端点身份丢失 | [#2346](https://github.com/rcore-os/tgoskits/issues/2346) | bug-af-inet6-v4mapped |
+| IPV6_V6ONLY 状态与绑定约束 | [#2345](https://github.com/rcore-os/tgoskits/issues/2345) | 原 bug-af-inet6-v4mapped 本轮退出 |
+| 原生 ::1 端点身份丢失 | [#2346](https://github.com/rcore-os/tgoskits/issues/2346) | 原 bug-af-inet6-v4mapped 本轮退出 |
 
 其他议题未因本次修改而关闭；#2341 记录该用例修复前的超时，#2512 记录本轮暂时移出正式集合及其恢复条件，两者在恢复验证完成前保持开放。后续新增暂缓项仍须记录复现输入、失败证据与对应议题，不以原程序保留代替问题跟踪。
 

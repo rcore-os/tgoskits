@@ -1,4 +1,4 @@
-# Build the single-vCPU StarryOS USB robot guest independently of native suites.
+# Build the single-vCPU StarryOS UART6 robot guest independently of native suites.
 target = "aarch64-unknown-none-softfloat"
 features = [
   "ax-driver/list-pci-devices",

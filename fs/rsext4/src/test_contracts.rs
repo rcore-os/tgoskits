@@ -195,7 +195,11 @@ fn rsext4_inode_extent_timestamp_rules_hold() {
     assert_eq!(inode.permissions(), 0o0755);
     inode.set_mode_full(Ext4Inode::S_IFREG | Ext4Inode::S_ISUID | Ext4Inode::S_ISGID | 0o644);
     inode.clear_setid_bits_for_content_change();
-    assert_eq!(inode.permissions(), 0o2644);
+    assert_eq!(inode.permissions(), 0o0644);
+    inode.set_mode_full(Ext4Inode::S_IFDIR | Ext4Inode::S_ISGID | 0o755);
+    inode.clear_setid_bits_for_content_change();
+    assert_eq!(inode.permissions(), 0o2755);
+    inode.set_mode_full(Ext4Inode::S_IFREG | Ext4Inode::S_ISUID | Ext4Inode::S_ISGID | 0o644);
     inode.clear_setid_bits_for_chown();
     assert_eq!(inode.permissions(), 0o0644);
     inode.set_mode_preserve_type(0o640);
@@ -1323,6 +1327,78 @@ fn rsext4_path_and_bitmap_rules_hold() {
         );
     }
     assert_eq!(block_data[0] & 0b0000_0101, 0b0000_0101);
+
+    // Batch failures must not leave partial updates in any byte.
+    let mut cross_byte = [0x3f_u8, 0x00];
+    {
+        let mut bitmap = BlockBitmap::new(&mut cross_byte, 12);
+        assert_eq!(bitmap.find_contiguous_free(3), Some(6));
+        bitmap.allocate_range(6, 3).unwrap();
+        assert_eq!(bitmap.count_free(), 3);
+        assert_eq!(bitmap.count_allocated(), 9);
+    }
+    assert_eq!(cross_byte, [0xff, 0x01]);
+
+    let mut short = [0x7f_u8];
+    {
+        let bitmap = BlockBitmap::new(&mut short, 10);
+        assert_eq!(bitmap.find_contiguous_free(2), None);
+        assert_eq!(bitmap.find_contiguous_free(1), Some(7));
+        assert_eq!(bitmap.find_first_free(), Some(7));
+        assert_eq!(bitmap.count_free(), 1);
+        assert_eq!(bitmap.count_allocated(), 9);
+        assert_eq!(bitmap.is_allocated(8), None);
+    }
+
+    let mut out_of_range = [0x00_u8];
+    {
+        let mut bitmap = BlockBitmap::new(&mut out_of_range, 8);
+        assert_eq!(
+            bitmap.allocate_range(6, 4),
+            Err(BitmapError::IndexOutOfRange)
+        );
+    }
+    assert_eq!(out_of_range, [0x00]);
+    {
+        let bitmap = BlockBitmap::new(&mut out_of_range, 8);
+        assert_eq!(bitmap.is_free(6), Some(true));
+        assert_eq!(bitmap.is_free(7), Some(true));
+    }
+
+    let mut conflicts = [0x03_u8];
+    {
+        let mut bitmap = BlockBitmap::new(&mut conflicts, 8);
+        assert_eq!(bitmap.free_range(0, 3), Err(BitmapError::AlreadyFree));
+    }
+    assert_eq!(conflicts, [0x03]);
+    {
+        let mut bitmap = BlockBitmap::new(&mut conflicts, 8);
+        assert_eq!(bitmap.free_range(0, 9), Err(BitmapError::AlreadyFree));
+    }
+    assert_eq!(conflicts, [0x03]);
+    {
+        let mut bitmap = BlockBitmap::new(&mut conflicts, 8);
+        assert_eq!(
+            bitmap.allocate_range(1, 9),
+            Err(BitmapError::AlreadyAllocated)
+        );
+    }
+    assert_eq!(conflicts, [0x03]);
+
+    {
+        let mut bitmap = BlockBitmap::new(&mut conflicts, 8);
+        assert_eq!(bitmap.allocate_range(u32::MAX, 0), Ok(()));
+        assert_eq!(bitmap.free_range(u32::MAX, 0), Ok(()));
+        assert_eq!(
+            bitmap.allocate_range(u32::MAX, 2),
+            Err(BitmapError::IndexOutOfRange)
+        );
+        assert_eq!(
+            bitmap.free_range(u32::MAX, 2),
+            Err(BitmapError::IndexOutOfRange)
+        );
+    }
+    assert_eq!(conflicts, [0x03]);
 
     let mut inode_data = vec![0xFF_u8, 0_u8];
     {

@@ -18,6 +18,16 @@ pub struct VolumeScan {
     pub table_metadata: Vec<BlockRegion>,
 }
 
+/// Scans a block device for GPT or MBR volumes.
+///
+/// GPT is attempted first, followed by MBR. If the disk has no partition table
+/// or an MBR contains no data partitions, the result contains one raw
+/// [`BlockVolume`] covering the whole disk while retaining table metadata.
+///
+/// # Errors
+///
+/// Returns an error when the block geometry is empty, metadata I/O fails, or a
+/// recognized partition table is malformed or internally inconsistent.
 pub fn scan_volumes<R: BlockReader>(reader: &mut R, disk_id: DiskId) -> Result<VolumeScan> {
     if reader.block_size() == 0 || reader.num_blocks() == 0 {
         return Err(Error::InvalidBlockSize);

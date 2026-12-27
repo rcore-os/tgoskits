@@ -1,9 +1,6 @@
-use alloc::sync::Arc;
-
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
-use ax_runtime::hal::{paging::MappingFlags, time::wall_time};
+use ax_runtime::hal::paging::MappingFlags;
 use bytemuck::AnyBitPattern;
-use linux_raw_sys::general::*;
 
 use super::{
     IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, SHM_INFO, SHM_STAT,
@@ -11,11 +8,10 @@ use super::{
 use crate::{
     StarryError,
     ipc::{
-        has_ipc_permission, next_ipc_id,
-        shm::{SHM_MANAGER, ShmAttachPreparation, ShmCreation, ShmSegment, ShmidDs},
+        has_ipc_permission,
+        shm::{self, SHM_MANAGER, ShmAttachPreparation, ShmCreation, ShmidDs},
     },
     mm::{AddressSpaceMutationOutcome, MappingOperation, UserPtr, VmMutPtr, VmPtr},
-    sync::Mutex,
 };
 
 bitflags::bitflags! {
@@ -71,7 +67,7 @@ pub fn sys_shmget(
         .ipc_ns
         .lock_irqsave()
         .ns_id;
-    let mut shm_manager = SHM_MANAGER.lock();
+    let mut shm_manager = SHM_MANAGER.write();
 
     if key != IPC_PRIVATE {
         // A segment already exists for this key.
@@ -81,11 +77,10 @@ pub fn sys_shmget(
             if shmflg & IPC_CREAT as usize != 0 && shmflg & IPC_EXCL as usize != 0 {
                 return Err(StarryError::AlreadyExists);
             }
-            let shm_inner = shm_manager
-                .get_inner_by_shmid(shmid, ns_id)
+            let segment = shm_manager
+                .segment(shmid, ns_id)
                 .ok_or(StarryError::NotFound)?;
-            let shm_inner = shm_inner.lock();
-            return shm_inner.lookup_id(size, shmflg, &cred);
+            return segment.lookup_id(size, shmflg, &cred);
         }
 
         // No segment exists for this key: create one only when IPC_CREAT
@@ -95,29 +90,15 @@ pub fn sys_shmget(
         }
     }
 
-    // Creating a new segment: its page-rounded size must be non-zero.
-    let page_num = ax_memory_addr::align_up_4k(size) / PAGE_SIZE_4K;
-    if page_num == 0 {
-        return Err(StarryError::InvalidInput);
-    }
-
-    // Create a new shm_inner
-    let shmid = next_ipc_id();
-    let shm_inner = Arc::new(Mutex::new(ShmSegment::new(
-        shmid,
-        ShmCreation {
-            key,
-            size,
-            shmflg,
-            creator: operator,
-            uid: cred.euid,
-            gid: cred.egid,
-            ns_id,
-        },
-    )));
-    shm_manager.insert_key_shmid(key, ns_id, shmid);
-    shm_manager.insert_shmid_inner(shmid, shm_inner);
-
+    let shmid = shm_manager.create(ShmCreation {
+        key,
+        size,
+        shmflg,
+        creator: operator,
+        uid: cred.euid,
+        gid: cred.egid,
+        ns_id,
+    })?;
     Ok(shmid as isize)
 }
 
@@ -139,7 +120,7 @@ pub fn sys_shmat(
 
     let ns_id = proc_data.namespace_snapshot().ipc_ns.lock_irqsave().ns_id;
     let preparation = ShmAttachPreparation::prepare(shmid, ns_id)?;
-    let mapping = preparation.mapping()?;
+    let mapping = preparation.mapping();
     let mut mapping_flags = mapping.flags;
     if shm_flg.contains(ShmAtFlags::SHM_RDONLY) {
         mapping_flags.remove(MappingFlags::WRITE);
@@ -156,7 +137,7 @@ pub fn sys_shmat(
             .find_free_area(VirtAddr::from(start_aligned), length, range, PAGE_SIZE_4K)
             .or_else(|| aspace.find_free_area(aspace.base(), length, range, PAGE_SIZE_4K))
             .ok_or(StarryError::NoMemory)?;
-        let backend = MappingOperation::new_shared(start_addr, mapping.pages);
+        let backend = MappingOperation::new_shared(start_addr, mapping.pages.clone());
         let outcome = aspace.map_outcome(start_addr, length, mapping_flags, false, backend)?;
         // PublishedPendingTlb already owns a VMA; it must retain its attach
         // reference even if the syscall reports the pending TLB error.
@@ -188,8 +169,7 @@ pub fn sys_shmctl(
     let cred = thread.cred();
     let ns_id = thread
         .proc_data
-        .nsproxy
-        .lock_irqsave()
+        .namespace_snapshot()
         .ipc_ns
         .lock_irqsave()
         .ns_id;
@@ -197,7 +177,7 @@ pub fn sys_shmctl(
 
     // IPC_INFO: system-wide shared memory limits (no segment lookup).
     if cmd == IPC_INFO {
-        let ns_count = SHM_MANAGER.lock().segment_count(ns_id);
+        let ns_count = SHM_MANAGER.read().namespace_segments(ns_id).count();
         let info = ShmInfo64 {
             shmmax: usize::MAX as u64,
             shmmin: 1,
@@ -213,7 +193,7 @@ pub fn sys_shmctl(
 
     // SHM_INFO: shared memory usage statistics for this namespace.
     if cmd == SHM_INFO {
-        let (used_ids, shm_tot) = SHM_MANAGER.lock().namespace_usage(ns_id);
+        let (used_ids, shm_tot) = SHM_MANAGER.read().namespace_usage(ns_id);
         let info = ShmInfo {
             used_ids,
             _pad: 0,
@@ -225,24 +205,25 @@ pub fn sys_shmctl(
         };
         let ptr = buf.as_ptr() as *mut ShmInfo;
         ptr.vm_write(current, info)?;
-        let max_idx = used_ids.saturating_sub(1) as isize;
-        return Ok(max_idx);
+        // shmctl_shm_info returns zero when there is no highest index.
+        // The ABI's signed used_ids would otherwise turn zero into -1.
+        return Ok((used_ids - 1).max(0) as isize);
     }
 
     // SHM_STAT: return the shmid_ds for the shmid at the given index,
     // counting only segments in this namespace.
     if cmd == SHM_STAT {
         let (actual_shmid, shmid_ds) = {
-            let shm_manager = SHM_MANAGER.lock();
-            let (actual_shmid, inner) = shm_manager
-                .segment_at(ns_id, shmid as usize)
+            let manager = SHM_MANAGER.read();
+            let segment = manager
+                .namespace_segments(ns_id)
+                .nth(shmid as usize)
                 .ok_or(StarryError::InvalidInput)?;
-            let guard = inner.lock();
-            if !has_ipc_permission(&guard.shmid_ds.shm_perm, cred.euid, cred.egid, false) {
-                return Err(StarryError::PermissionDenied);
-            }
-            (actual_shmid, guard.status(pid_observer))
+            (segment.shmid, segment.status(pid_observer))
         };
+        if !has_ipc_permission(&shmid_ds.shm_perm, cred.euid, cred.egid, false) {
+            return Err(StarryError::PermissionDenied);
+        }
         buf.as_ptr().vm_write(current, shmid_ds)?;
         return Ok(actual_shmid as isize);
     }
@@ -252,124 +233,43 @@ pub fn sys_shmctl(
         // Otherwise mark it for deferred destruction and remove the key
         // mapping so future shmget() calls won't find it. See Linux
         // do_shm_rmid() in ipc/shm.c.
-        SHM_MANAGER.lock().mark_for_removal(shmid, ns_id)?;
+        let retired = SHM_MANAGER.write().mark_for_removal(shmid, ns_id)?;
+        drop(retired);
         return Ok(0);
     }
 
-    // Copy IPC_SET input before taking shared-memory metadata locks. User
-    // memory access can fault and sleep, so it must not retain these locks.
-    let requested = if cmd == IPC_SET {
-        Some((buf.as_ptr() as *const ShmidDs).vm_read(current)?)
-    } else {
-        None
-    };
-
-    // IPC_SET and IPC_STAT only need shm_inner.
-    let shm_inner_arc = {
-        let shm_manager = SHM_MANAGER.lock();
-        shm_manager
-            .get_inner_by_shmid(shmid, ns_id)
+    // Copy before locking. Keep the ID stable through the update or
+    // snapshot, then release IPC locks before accessing user memory.
+    if cmd == IPC_SET {
+        let requested = (buf.as_ptr() as *const ShmidDs).vm_read(current)?;
+        SHM_MANAGER
+            .write()
+            .segment(shmid, ns_id)
             .ok_or(StarryError::InvalidInput)?
-    };
-    let mut shm_inner = shm_inner_arc.lock();
-
-    if let Some(requested) = requested {
-        shm_inner
-            .shmid_ds
-            .shm_perm
-            .update_from_user(&requested.shm_perm);
-        shm_inner.shmid_ds.shm_ctime = wall_time().as_secs() as __kernel_time_t;
+            .update_permissions(&requested.shm_perm);
         return Ok(0);
     }
     if cmd != IPC_STAT {
         return Err(StarryError::InvalidInput);
     }
-
-    let output = (!buf.is_null()).then(|| shm_inner.status(pid_observer));
-    drop(shm_inner);
-    if let Some(output) = output {
+    let output = SHM_MANAGER
+        .read()
+        .segment(shmid, ns_id)
+        .ok_or(StarryError::InvalidInput)?
+        .status(pid_observer);
+    if !buf.is_null() {
         buf.as_ptr().vm_write(current, output)?;
     }
     Ok(0)
 }
 
-// Garbage collection for shared memory:
-// 1. when the process call sys_shmdt, delete everything related to shmaddr,
-//    including map 'shmid_vaddr';
-// 2. when the last process detach the shared memory and this shared memory was
-//    specified with IPC_RMID, delete everything related to this shared memory,
-//    including all the 3 maps;
-// 3. when a process exit, delete everything related to this process, including
-//    2 maps: 'shmid_vaddr' and 'shmid_inner';
-//
-// The attach between the process and the shared memory occurs in sys_shmat,
-//  and the detach occurs in sys_shmdt, or when the process exits.
-
-// Note: all the below delete functions only delete the mapping between the
-// shm_id and the shm_inner,   but the shm_inner is not deleted or modifyed!
 pub fn sys_shmdt(current: &crate::task::UserTaskRef, shmaddr: usize) -> crate::StarryResult<isize> {
-    let shmaddr = VirtAddr::from(shmaddr);
-
-    let curr = current;
-    let proc_data = &curr.as_thread().proc_data;
-    let pid = proc_data.proc.pid();
-    let owner = proc_data.identity().id();
-    let operator = proc_data.identity().snapshot();
-
-    info!("shmdt pid={pid} addr={shmaddr:?} enter");
-
-    // Look up shmid and grab the inner Arc while holding SHM_MANAGER.
-    let (shmid, shm_inner_arc) = {
-        let shm_manager = SHM_MANAGER.lock();
-        let ns_id = proc_data.namespace_snapshot().ipc_ns.lock_irqsave().ns_id;
-        let shmid = shm_manager
-            .get_shmid_by_vaddr(owner, shmaddr)
-            .ok_or(StarryError::InvalidInput)?;
-        let shm_inner_arc = shm_manager
-            .get_inner_by_shmid(shmid, ns_id)
-            .ok_or(StarryError::InvalidInput)?;
-        (shmid, shm_inner_arc)
-    };
-
-    // Snapshot the mapped range for this process.
-    let va_range = {
-        info!("shmdt pid={pid} lock shm_inner for range");
-        let shm_inner = shm_inner_arc.lock();
-        shm_inner
-            .get_addr_range_by_start(owner, shmaddr)
-            .ok_or(StarryError::InvalidInput)?
-    };
-
-    // Unmap while only holding the aspace lock.
-    let pending_tlb_error = {
-        info!("shmdt pid={pid} lock aspace for unmap");
-        let aspace_arc = proc_data.pin_aspace()?;
-        let mut aspace = aspace_arc.lock();
-        match aspace.unmap_outcome(va_range.start, va_range.size())? {
-            AddressSpaceMutationOutcome::Complete => None,
-            AddressSpaceMutationOutcome::PublishedPendingTlb(error) => Some(error),
-        }
-    };
-
-    // Reacquire SHM_MANAGER then shm_inner for bookkeeping, matching
-    // the global lock ordering.
-    info!("shmdt pid={pid} lock shm_manager for bookkeeping");
-    let mut shm_manager = SHM_MANAGER.lock();
-    shm_manager.remove_shmaddr(owner, shmaddr);
-    let mut shm_inner = shm_inner_arc.lock();
-
-    // detach_process_range returns false if clear_proc_shm already detached
-    // this pid (race during process exit).
-    if shm_inner.detach_process_range(owner, operator, shmaddr)
-        && shm_inner.rmid
-        && shm_inner.attach_count() == 0
-    {
-        drop(shm_inner);
-        shm_manager.remove_shmid(shmid);
-    }
-
-    match pending_tlb_error {
-        Some(error) => Err(error),
-        None => Ok(0),
-    }
+    let proc_data = &current.as_thread().proc_data;
+    shm::detach(
+        proc_data.identity().id(),
+        proc_data.identity().snapshot(),
+        &proc_data.pin_aspace()?,
+        VirtAddr::from(shmaddr),
+    )?;
+    Ok(0)
 }

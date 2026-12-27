@@ -2,6 +2,7 @@ use core::ops::Deref;
 
 use super::PciHeaderBase;
 
+/// Configuration-space view of a CardBus bridge.
 #[derive(Debug)]
 pub struct CardBusBridge {
     base: PciHeaderBase,

@@ -1,10 +1,10 @@
-#[cfg(feature = "cache")]
-use alloc::sync::Weak;
-use alloc::{boxed::Box, sync::Arc};
+//! Logical block devices and region-aware block-device wrappers.
 
 #[cfg(feature = "cache")]
-use crate::BlockError;
-use crate::BlockResult;
+use alloc::sync::Weak;
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+
+use crate::{BlockError, BlockResult};
 
 pub mod runtime;
 
@@ -20,13 +20,19 @@ use cache::BufferedBlockDevice;
 pub use cache::sync_all_block_caches;
 use runtime::DeviceRef;
 
+/// A half-open range of logical block addresses.
+///
+/// The range covers `[start_lba, end_lba)`; an empty range has equal bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockRegion {
+    /// First logical block address included in the range.
     pub start_lba: u64,
+    /// Logical block address immediately after the range.
     pub end_lba: u64,
 }
 
 impl BlockRegion {
+    /// Creates a region covering `num_blocks` logical blocks from LBA zero.
     pub const fn from_num_blocks(num_blocks: u64) -> Self {
         Self {
             start_lba: 0,
@@ -34,6 +40,9 @@ impl BlockRegion {
         }
     }
 
+    /// Creates a region starting at `start_lba` and spanning `num_blocks`.
+    ///
+    /// The end address saturates at [`u64::MAX`] if the sum overflows.
     pub const fn new(start_lba: u64, num_blocks: u64) -> Self {
         Self {
             start_lba,
@@ -41,9 +50,80 @@ impl BlockRegion {
         }
     }
 
+    /// Returns the number of logical blocks covered by this range.
     pub const fn num_blocks(self) -> u64 {
         self.end_lba.saturating_sub(self.start_lba)
     }
+
+    /// Reads relative to this region through an already authorized device.
+    ///
+    /// Reads stop at the region end. If a later transfer fails, only the
+    /// completed prefix is returned. An exact reader must check the count.
+    /// Whole blocks go directly into the destination; both edges share at
+    /// most one block of scratch space.
+    pub fn read_at(
+        self,
+        device: &mut dyn BlockDevice,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> BlockResult<usize> {
+        let block_size = device.block_size();
+        if block_size == 0 {
+            return Err(BlockError::InvalidState);
+        }
+        if self.start_lba > self.end_lba || self.end_lba > device.num_blocks() {
+            return Err(BlockError::InvalidRequest);
+        }
+        let bytes = self
+            .num_blocks()
+            .checked_mul(block_size as u64)
+            .ok_or(BlockError::InvalidState)?;
+        let len = dst
+            .len()
+            .min(usize::try_from(bytes.saturating_sub(offset)).unwrap_or(usize::MAX));
+        let mut scratch = Vec::new();
+        let mut done = 0;
+        while done < len {
+            let pos = offset + done as u64;
+            let lba = self.start_lba + pos / block_size as u64;
+            let within = (pos % block_size as u64) as usize;
+            let remaining = &mut dst[done..len];
+            let result = if within == 0 && remaining.len() >= block_size {
+                let aligned = remaining.len() - remaining.len() % block_size;
+                device
+                    .read_block(lba, &mut remaining[..aligned])
+                    .map(|()| aligned)
+            } else {
+                read_partial_block(device, lba, block_size, within, remaining, &mut scratch)
+            };
+            match result {
+                Ok(count) => done += count,
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+}
+
+fn read_partial_block(
+    device: &mut dyn BlockDevice,
+    lba: u64,
+    block_size: usize,
+    within: usize,
+    dst: &mut [u8],
+    scratch: &mut Vec<u8>,
+) -> BlockResult<usize> {
+    if scratch.is_empty() {
+        scratch
+            .try_reserve_exact(block_size)
+            .map_err(|_| BlockError::NoMemory)?;
+        scratch.resize(block_size, 0);
+    }
+    device.read_block(lba, scratch)?;
+    let count = dst.len().min(scratch.len() - within);
+    dst[..count].copy_from_slice(&scratch[within..within + count]);
+    Ok(count)
 }
 
 /// Validates the complete zeroing request before mutation and returns its
@@ -72,10 +152,22 @@ pub fn zero_range_bounds(
     Ok(bounds)
 }
 
+/// A synchronous logical block device backed by a byte-addressed medium.
+///
+/// Implementations translate logical block addresses and buffer lengths into
+/// the underlying device geometry and report invalid requests or unsupported
+/// operations through `BlockResult`.
 pub trait BlockDevice: Send {
+    /// Returns the stable human-readable name of this device.
     fn name(&self) -> &str;
+    /// Returns the number of logical blocks accessible through this device.
     fn num_blocks(&self) -> u64;
+    /// Returns the logical block size in bytes.
     fn block_size(&self) -> usize;
+    /// Returns the preferred physical block size in bytes.
+    ///
+    /// This defaults to the logical block size when no stricter geometry is
+    /// reported.
     #[cfg(feature = "write-zeroes")]
     fn physical_block_size(&self) -> usize {
         self.block_size()
@@ -84,20 +176,28 @@ pub trait BlockDevice: Send {
     fn is_read_only(&self) -> bool {
         false
     }
+    /// Reports whether this device implements durable flush barriers.
     #[cfg(feature = "write-zeroes")]
     fn supports_flush(&self) -> bool {
         true
     }
+    /// Reports whether this device implements forced-unit-access writes.
     #[cfg(feature = "write-zeroes")]
     fn supports_fua(&self) -> bool {
         false
     }
+    /// Reads one or more contiguous logical blocks starting at `block_id`.
+    ///
+    /// The buffer length must be a multiple of the logical block size.
     fn read_block(&mut self, block_id: u64, buf: &mut [u8]) -> BlockResult;
     /// Independent endpoint for the same device and coherent cache domain.
     #[cfg(feature = "write-zeroes")]
     fn fork_io(&self) -> BlockResult<Box<dyn BlockDevice>> {
         Err(BlockError::Unsupported)
     }
+    /// Writes one or more contiguous logical blocks starting at `block_id`.
+    ///
+    /// The buffer length must be a multiple of the logical block size.
     #[cfg(feature = "cache")]
     fn write_block(&mut self, block_id: u64, buf: &[u8]) -> BlockResult;
     /// Initializes all validated logical-block ranges to zero.
@@ -141,10 +241,16 @@ pub trait BlockDevice: Send {
         }
         Ok(())
     }
+    /// Writes contiguous logical blocks with forced-unit access.
+    ///
+    /// Implementations that do not support FUA return
+    /// [`BlockError::Unsupported`](crate::BlockError::Unsupported). On success,
+    /// the data is durable without a separate [`flush`](Self::flush).
     #[cfg(feature = "write-zeroes")]
     fn write_block_fua(&mut self, _block_id: u64, _buf: &[u8]) -> BlockResult {
         Err(BlockError::Unsupported)
     }
+    /// Flushes previously written data to durable storage.
     #[cfg(feature = "cache")]
     fn flush(&mut self) -> BlockResult;
 }
@@ -209,6 +315,10 @@ impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
     }
 }
 
+/// A block device view restricted to one [`BlockRegion`] of an inner device.
+///
+/// Logical block IDs are translated to absolute IDs in the inner device, and
+/// I/O extending outside the configured region is rejected.
 #[cfg(feature = "cache")]
 pub struct RegionBlockDevice<T> {
     inner: T,
@@ -285,10 +395,19 @@ fn cache_writeback_owner(
 
 #[cfg(feature = "cache")]
 impl<T: BlockDevice> RegionBlockDevice<T> {
+    /// Wraps `inner` so that this device exposes only `region`.
+    ///
+    /// No I/O is performed during construction; bounds are checked when an I/O
+    /// method is called.
     pub const fn new(inner: T, region: BlockRegion) -> Self {
         Self { inner, region }
     }
 
+    /// Creates an independent view of the same region on a forked endpoint.
+    ///
+    /// Returns the error reported by [`BlockDevice::fork_io`], including
+    /// [`BlockError::Unsupported`](crate::BlockError::Unsupported) when the
+    /// inner device cannot provide an independent endpoint.
     #[cfg(feature = "write-zeroes")]
     pub fn fork_region(&self) -> BlockResult<RegionBlockDevice<Box<dyn BlockDevice>>> {
         Ok(RegionBlockDevice::new(self.inner.fork_io()?, self.region))

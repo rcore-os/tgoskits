@@ -62,20 +62,16 @@ fn x86_boot_entries_preserve_relocation_and_stack_alignment() {
     );
 
     let archive = EfiArchive::build("x86_64-unknown-none", "boot-resources");
+    let path = archive.path("someboot");
     let output = Command::new("objdump")
         .args(["-dr", "--disassemble=x86_64_raw_entry"])
-        .arg(archive.path())
+        .arg(&path)
         .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "failed to disassemble {}: {error}",
-                archive.path().display()
-            )
-        });
+        .unwrap_or_else(|error| panic!("failed to disassemble {}: {error}", path.display()));
     assert!(
         output.status.success(),
         "objdump failed for {}: {}",
-        archive.path().display(),
+        path.display(),
         String::from_utf8_lossy(&output.stderr)
     );
     let disassembly = String::from_utf8(output.stdout).expect("objdump output must be UTF-8");
@@ -92,8 +88,8 @@ fn x86_boot_entries_preserve_relocation_and_stack_alignment() {
         "compiled raw trampoline must not contain a call instruction:\n{disassembly}"
     );
 
-    verify_secondary_entry_stack(archive.path());
-    verify_three_runtime_load_biases(archive.path());
+    verify_secondary_entry_stack(&path);
+    verify_three_runtime_load_biases(&path);
 }
 
 fn verify_secondary_entry_stack(archive: &Path) {
@@ -319,10 +315,13 @@ fn extract_archive_member_with_symbol(archive: &Path, symbol: &str, output: &Pat
         assert!(extracted.status.success(), "failed to extract {member}");
         fs::write(output, extracted.stdout).expect("archive member must be written");
         let symbols = run_output(
-            Command::new("nm").arg(output),
+            Command::new("nm").arg("--defined-only").arg(output),
             "inspect someboot archive member",
         );
-        if symbols.contains(symbol) {
+        if symbols
+            .lines()
+            .any(|line| line.split_whitespace().last() == Some(symbol))
+        {
             return;
         }
     }

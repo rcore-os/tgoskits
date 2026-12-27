@@ -1359,7 +1359,7 @@ fn attach(
     controller: &GicV3Controller,
     raw_vcpu: usize,
     affinity: GicAffinity,
-) -> arm_vgic::GicV3VcpuBinding {
+) -> arm_vgic::VcpuInterruptBinding {
     controller
         .attach_vcpu(GicVcpuId::new(raw_vcpu), affinity, Arc::new(NoopWake))
         .unwrap()

@@ -23,8 +23,8 @@ impl MountWorker {
     pub(super) fn disabled() -> Self {
         Self {
             stopping: Arc::new(AtomicBool::new(false)),
-            notification: RawSpinLock::new(None),
-            thread: RawSpinLock::new(None),
+            notification: RawSpinLock::new_initialized(None),
+            thread: RawSpinLock::new_initialized(None),
         }
     }
 

@@ -1,11 +1,11 @@
-//! Partition growth contracts using sfdisk fixtures and independent table edits.
+//! Partition growth contracts using deterministic table fixtures and independent edits.
 //! Fault injection models a half-written sector or a failed flush at each write
 //! boundary; reopening must retain an identifiable, retryable partition layout.
 
 use std::{
-    fs::{self, File},
-    io::Write,
-    process::{Command, Stdio},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
 };
 
 use ax_block::volume::{
@@ -72,34 +72,19 @@ impl BlockWriter for Disk {
     }
 }
 
-/// Creates an 8 MiB sfdisk GPT, adds 256-byte entry extensions, then exposes it
-/// as a 16 MiB medium with its backup still at the original image end.
+/// Creates an 8 MiB extended-entry GPT, then exposes it as a 16 MiB medium
+/// with its backup still at the original image end.
 fn fixture() -> Disk {
     let path = std::env::temp_dir().join(format!("gpt-native-grow-{}.img", std::process::id()));
-    File::create(&path)
-        .unwrap()
-        .set_len(8 * 1024 * 1024)
-        .unwrap();
-    let mut command = Command::new("sfdisk")
-        .arg(&path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    command
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"label: gpt\nstart=2048,size=4096,type=linux,name=rootfs\n")
-        .unwrap();
-    let output = command.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    edit_table(&path, "extended");
+    partition_image_tool(&[
+        "create-gpt",
+        path.to_str().unwrap(),
+        "16384",
+        "256",
+        "2048",
+        "4096",
+        "rootfs",
+    ]);
     let mut bytes = fs::read(&path).unwrap();
     bytes.resize(16 * 1024 * 1024, 0);
     fs::remove_file(path).unwrap();
@@ -111,69 +96,31 @@ fn fixture() -> Disk {
     }
 }
 
-/// Edits the image at `path` using independent Python CRCs. `mode` selects an
-/// extended-entry or divergent-copy fixture; command failure fails the test.
-fn edit_table(path: &std::path::Path, mode: &str) {
-    // Python's independent CRC implementation constructs valid extended GPT
-    // entries and divergent-copy fixtures without calling the production code.
-    let script = r#"
-import sys, struct, binascii
-path, mode = sys.argv[1:]
-with open(path, 'r+b') as disk:
-    disk.seek(512); primary = bytearray(disk.read(512))
-    tail = struct.unpack_from('<Q', primary, 32)[0]
-    disk.seek(tail * 512); backup = bytearray(disk.read(512))
-    count, size = struct.unpack_from('<II', primary, 80)
-    entries_lba = struct.unpack_from('<Q', primary, 72)[0]
-    disk.seek(entries_lba * 512); old = disk.read(count * size)
-    if mode == 'stale-tail':
-        # Reflashing the small image preserves its matching primary/backup pair
-        # but leaves an independently valid GPT from an older disk at the end.
-        disk.seek(0, 2); physical_tail = disk.tell() // 512 - 1
-        blocks = (len(old) + 511) // 512
-        backup[56] ^= 1
-        struct.pack_into('<Q', backup, 24, physical_tail)
-        struct.pack_into('<Q', backup, 48, physical_tail - blocks - 1)
-        struct.pack_into('<Q', backup, 72, physical_tail - blocks)
-        struct.pack_into('<I', backup, 16, 0)
-        struct.pack_into('<I', backup, 16, binascii.crc32(backup[:struct.unpack_from('<I', backup, 12)[0]]))
-        disk.seek((physical_tail - blocks) * 512); disk.write(old)
-        disk.seek(physical_tail * 512); disk.write(backup)
-        sys.exit(0)
-    if mode == 'extended':
-        size = 256
-        entries = bytearray(count * size)
-        for index in range(count): entries[index*size:index*size+128] = old[index*128:(index+1)*128]
-        entries[128:256] = bytes(range(128))
-        struct.pack_into('<Q', entries, 48, 4)
-    else:
-        entries = bytearray(old)
-        if mode == 'small-root': struct.pack_into('<Q', entries, 40, 6143)
-    blocks = (len(entries) + 511) // 512
-    last = tail - blocks - 1
-    for header, current, start in [(primary, 1, entries_lba), (backup, tail, tail-blocks)]:
-        if mode == 'extended': struct.pack_into('<Q', header, 40, max(struct.unpack_from('<Q', header, 40)[0], entries_lba + blocks))
-        struct.pack_into('<Q', header, 48, last)
-        struct.pack_into('<Q', header, 72, start)
-        struct.pack_into('<I', header, 84, size)
-        struct.pack_into('<I', header, 88, binascii.crc32(entries))
-        if mode == 'conflict' and current != 1: header[56] ^= 1
-        struct.pack_into('<I', header, 16, 0)
-        struct.pack_into('<I', header, 16, binascii.crc32(header[:struct.unpack_from('<I', header, 12)[0]]))
-        disk.seek(start * 512); disk.write(entries)
-        disk.seek(current * 512); disk.write(header)
-"#;
+/// Runs the independent table fixture tool and reports its diagnostic on failure.
+fn partition_image_tool(args: &[&str]) {
+    let helper = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/partition_image.py");
     let output = Command::new("python3")
-        .args(["-c", script])
-        .arg(path)
-        .arg(mode)
+        .arg(helper)
+        .args(args)
         .output()
         .unwrap();
     assert!(
         output.status.success(),
-        "{}",
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Selects an independent on-disk edit used to model a stale or conflicting GPT.
+fn edit_table(path: &Path, mode: &str) {
+    let action = match mode {
+        "stale-tail" => "stale-tail",
+        "small-root" => "small-root",
+        "conflict" => "conflict-backup",
+        _ => panic!("unknown GPT edit mode: {mode}"),
+    };
+    partition_image_tool(&[action, path.to_str().unwrap()]);
 }
 
 /// Applies `mode` through a temporary image and returns the modified `disk`.
@@ -188,7 +135,7 @@ fn edited(mut disk: Disk, mode: &str) -> Disk {
 }
 
 /// Checks interrupted growth, identity retention, conflict refusal and repeated
-/// no-op behavior through public GPT APIs, with an independent sfdisk readback.
+/// no-op behavior through public GPT APIs, with an independent GPT readback.
 #[test]
 fn growth_survives_each_interrupted_write_and_keeps_partition_identity() {
     let original = fixture();
@@ -266,17 +213,7 @@ fn growth_survives_each_interrupted_write_and_keeps_partition_identity() {
     );
     let path = std::env::temp_dir().join(format!("gpt-native-verify-{}.img", std::process::id()));
     fs::write(&path, &complete.bytes).unwrap();
-    let output = Command::new("sfdisk")
-        .arg("--verify")
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    partition_image_tool(&["verify-gpt", path.to_str().unwrap()]);
     fs::remove_file(path).unwrap();
     // A corrupt primary and a sole physical-tail backup require restoring
     // redundancy before that same backup location can be rewritten.
@@ -352,46 +289,37 @@ fn growth_respects_next_partition_boundaries_on_gpt_and_mbr() {
     for label in ["gpt", "dos"] {
         let path =
             std::env::temp_dir().join(format!("partition-gap-{}-{label}.img", std::process::id()));
-        File::create(&path)
-            .unwrap()
-            .set_len(16 * 1024 * 1024)
-            .unwrap();
-        let mut command = Command::new("sfdisk")
-            .arg(&path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let signature = if label == "dos" {
-            "label-id: 0x00000000\n"
+        if label == "gpt" {
+            partition_image_tool(&[
+                "create-gpt",
+                path.to_str().unwrap(),
+                "32768",
+                "128",
+                "2048",
+                "2048",
+                "first",
+                "8192",
+                "2048",
+                "second",
+            ]);
         } else {
-            ""
-        };
-        command
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(
-                format!(
-                    "label: {label}\n{signature}start=2048,size=2048,type=linux\nstart=8192,\
-                     size=2048,type=linux\n"
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-        let output = command.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+            partition_image_tool(&[
+                "create-mbr",
+                path.to_str().unwrap(),
+                "32768",
+                "2048",
+                "2048",
+                "8192",
+                "2048",
+            ]);
+        }
         let mut disk = Disk {
             bytes: fs::read(&path).unwrap(),
             fail_at: None,
             operations: 0,
             bad_read: None,
         };
+        fs::remove_file(&path).unwrap();
         let original = disk.clone();
         let before = scan_volumes(&mut disk, DiskId(0)).unwrap();
         let planned = partition_growth(&mut disk, PartitionId(1)).unwrap();
@@ -430,16 +358,12 @@ fn growth_respects_next_partition_boundaries_on_gpt_and_mbr() {
         );
         assert_eq!(writes, disk.operations, "unchanged growth must not write");
         fs::write(&path, &disk.bytes).unwrap();
-        let output = Command::new("sfdisk")
-            .arg("--verify")
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let verifier = if label == "gpt" {
+            "verify-gpt"
+        } else {
+            "verify-mbr"
+        };
+        partition_image_tool(&[verifier, path.to_str().unwrap()]);
         fs::remove_file(path).unwrap();
     }
 }
@@ -484,15 +408,6 @@ fn logical_mbr_growth_preserves_chain_and_container_bounds() {
     assert_eq!(disk.operations, operations);
     let path = std::env::temp_dir().join(format!("logical-mbr-growth-{}.img", std::process::id()));
     fs::write(&path, &disk.bytes).unwrap();
-    let output = Command::new("sfdisk")
-        .arg("--verify")
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    partition_image_tool(&["verify-mbr", path.to_str().unwrap()]);
     fs::remove_file(path).unwrap();
 }

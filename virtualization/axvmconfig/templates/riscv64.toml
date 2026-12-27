@@ -10,7 +10,7 @@ entry_point = 0x8020_0000
 kernel_path = "arceos-riscv64.bin"
 kernel_load_addr = 0x8020_0000
 memory_regions = [
-    [0x8000_0000, 0x100_0000, 0x7, 1],
+    { size = 0x100_0000, placement = "identity" },
 ]
 
 # NS16550 and vPLIC are supplied by the RISC-V machine profile.

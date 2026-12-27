@@ -10,13 +10,31 @@ use crate::*;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeviceFirmwareProperty {
     /// A property whose presence alone carries the value.
-    Empty { name: String },
+    Empty {
+        /// Firmware property name.
+        name: String,
+    },
     /// One 32-bit integer property.
-    U32 { name: String, value: u32 },
+    U32 {
+        /// Firmware property name.
+        name: String,
+        /// Unsigned 32-bit property value.
+        value: u32,
+    },
     /// One string property.
-    String { name: String, value: String },
+    String {
+        /// Firmware property name.
+        name: String,
+        /// String property value.
+        value: String,
+    },
     /// A property whose value is the resolved controller-local interrupt input.
-    InterruptInput { name: String, slot: ResourceSlot },
+    InterruptInput {
+        /// Firmware property name.
+        name: String,
+        /// Resource slot whose resolved interrupt input supplies the value.
+        slot: ResourceSlot,
+    },
 }
 
 /// A device-tree node whose resource references are resolved by the graph.

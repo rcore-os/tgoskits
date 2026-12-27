@@ -1,3 +1,4 @@
+mod generation;
 use core::sync::atomic::AtomicUsize;
 use std::{
     println,
@@ -123,6 +124,7 @@ pub fn run() -> crate::TestResult {
         return Ok(());
     }
 
+    generation::run();
     let waker_cpu = 0;
     let sleeper_cpu = 1;
     let controller_cpu = 2;

@@ -51,7 +51,7 @@ sidebar_label: "检查机制总览"
 - `components/ax-task/src/runtime.rs`
 - `os/arceos/modules/axruntime/src/guard.rs`
 - `os/arceos/modules/axruntime/src/task.rs`
-- `os/arceos/modules/axsync/src/mutex.rs`
+- `components/ax-sync/src/mutex/mod.rs`
 - `os/arceos/modules/axhal/src/irq.rs`
 - `platforms/ax-plat/src/irq.rs`
 - `os/StarryOS/kernel/src/mm/access.rs`
@@ -71,7 +71,7 @@ sidebar_label: "检查机制总览"
 - 明确启动阶段 sleepability，区分早期启动限制和真实运行期 atomic sleep bug。
 - 补充针对性回归，覆盖 IRQ handler、持 non-sleep lock、faultable user copy、阻塞式分配和 `try_lock` 非阻塞语义。
 
-## 2. `sync-lint` 原子内存序静态检查
+## 2. `sync-lint` 原子内存序和第三方锁适配检查
 
 [`sync-lint`](/docs/build/sync_lint) 是仓库内的静态检查工具，入口命令是：
 
@@ -80,8 +80,10 @@ cargo xtask sync-lint
 ```
 
 它检查承担同步语义但仍使用 `Ordering::Relaxed` 的高风险模式。
+在 TGOSKits 工作区，它还按根清单检查第三方锁依赖和适配文件。
+`foreign_lock_boundary` 会报告绕过适配层直接使用 `lock_api` 等问题。
 
-当前规则包括：
+原子内存序检查包含三条规则。
 
 - `suspicious_relaxed_wait_condition`：在等待条件或阻塞循环条件中使用 `Relaxed load`。
 - `suspicious_relaxed_publish_before_notify`：`Relaxed` 写入状态后立刻 `notify` / `wake`。
@@ -249,7 +251,7 @@ held-lock stack。lock class 与 lock instance 仍分别表示锁顺序关系和
 - `components/lockdep/src/state.rs`
 - `components/lockdep/src/trace.rs`
 - `components/kspin/src/lockdep.rs`
-- `os/arceos/modules/axsync/src/lockdep.rs`
+- `components/ax-sync/src/lockdep/mod.rs`
 - `components/ax-task/src/facade.rs`
 - `os/arceos/modules/axruntime/src/guard.rs`
 - [`test-suit/arceos/rust/task/lockdep/`](https://github.com/rcore-os/tgoskits/tree/dev/test-suit/arceos/rust/task/lockdep)

@@ -86,67 +86,53 @@ async fn prepare_default_qemu_app_rootfs(
     configured_rootfs: Option<&Path>,
     min_free_mib: u64,
 ) -> anyhow::Result<PreparedAppRootfs> {
-    let rootfs_path = match configured_rootfs {
-        Some(path) => path.to_path_buf(),
-        None => crate::image::storage::default_rootfs_path(workspace_root, target_dir, arch)?,
-    };
-    if app.prebuild_path.is_none() {
-        let default_rootfs =
-            crate::image::storage::default_rootfs_path(workspace_root, target_dir, arch)?;
-        if rootfs_path == default_rootfs {
-            // An explicit reference to the default image still needs Starry's
-            // init and console overlay before case assets are copied from it.
-            return rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target)
-                .await
-                .map(PreparedAppRootfs::borrowed);
-        }
+    let default_rootfs_path =
+        crate::image::storage::default_rootfs_path(workspace_root, target_dir, arch)?;
+    let rootfs_path = configured_rootfs.unwrap_or(&default_rootfs_path);
+    if app.prebuild_path.is_none() && rootfs_path != default_rootfs_path {
         crate::image::storage::ensure_optional_managed_rootfs(
             workspace_root,
             target_dir,
             arch,
-            Some(&rootfs_path),
+            Some(rootfs_path),
         )
         .await?;
-        rootfs::ensure_apk_region_in_rootfs(&rootfs_path)?;
-        return Ok(PreparedAppRootfs::borrowed(rootfs_path));
+        rootfs::ensure_apk_region_in_rootfs(rootfs_path)?;
+        return Ok(PreparedAppRootfs::borrowed(rootfs_path.to_path_buf()));
     }
 
-    let default_rootfs =
-        rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target).await?;
-    let run = create_default_app_rootfs_run(workspace_root, app, &default_rootfs, &rootfs_path)?;
-    // The per-run copy is what `prebuild.sh` unpacks, so the APK mirror must
-    // already match the configured region before the script installs packages.
-    rootfs::ensure_apk_region_in_rootfs(&run.rootfs_path)?;
-    inject::set_directory_owner_and_mode(&run.rootfs_path, "/root", 0, 0, 0o700)?;
-
-    let prepare_result = (|| -> anyhow::Result<()> {
+    let config = crate::image::config::ImageConfig::read_config(workspace_root, target_dir)?;
+    let run = {
+        let (base, _lock) =
+            rootfs::pull_locked_rootfs(workspace_root, arch, target, &config).await?;
+        create_default_app_rootfs_run(workspace_root, app, &base, rootfs_path)?
+    };
+    // Both host prebuilds and guest-only apps need the selected mirror.
+    rootfs::prepare_app_rootfs_image(workspace_root, &run.rootfs_path)?;
+    if let Some(prebuild_path) = app.prebuild_path.as_deref() {
+        inject::set_directory_owner_and_mode(&run.rootfs_path, "/root", 0, 0, 0o700)?;
         reset_dir(&run.staging_root)?;
         reset_dir(&run.overlay_dir)?;
 
-        if let Some(prebuild_path) = app.prebuild_path.as_deref() {
-            let mut command = Command::new("bash");
-            command
-                .arg(prebuild_path)
-                .current_dir(&app.case_dir)
-                .env("STARRY_APP_NAME", &app.name)
-                .env("STARRY_APP_DIR", &app.case_dir)
-                .env("STARRY_WORKSPACE", workspace_root)
-                .env("STARRY_ARCH", arch)
-                .env("STARRY_ROOTFS", &run.rootfs_path)
-                .env("STARRY_STAGING_ROOT", &run.staging_root)
-                .env("STARRY_OVERLAY_DIR", &run.overlay_dir);
-            command
-                .exec()
-                .with_context(|| format!("failed to run {}", prebuild_path.display()))?;
-        }
+        Command::new("bash")
+            .arg(prebuild_path)
+            .current_dir(&app.case_dir)
+            .env("STARRY_APP_NAME", &app.name)
+            .env("STARRY_APP_DIR", &app.case_dir)
+            .env("STARRY_WORKSPACE", workspace_root)
+            .env("STARRY_ARCH", arch)
+            .env("STARRY_ROOTFS", &run.rootfs_path)
+            .env("STARRY_STAGING_ROOT", &run.staging_root)
+            .env("STARRY_OVERLAY_DIR", &run.overlay_dir)
+            .exec()
+            .with_context(|| format!("failed to run {}", prebuild_path.display()))?;
 
         let reserve_bytes = min_free_mib
             .checked_mul(1024 * 1024)
             .with_context(|| format!("min_free_mib is too large: {min_free_mib}"))?;
         inject::ensure_overlay_fits(&run.rootfs_path, &run.overlay_dir, reserve_bytes)?;
-        inject::inject_overlay(&run.rootfs_path, &run.overlay_dir)
-    })();
-    prepare_result?;
+        inject::inject_overlay(&run.rootfs_path, &run.overlay_dir)?;
+    }
     Ok(run.finish())
 }
 

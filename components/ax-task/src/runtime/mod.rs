@@ -70,7 +70,7 @@ pub(crate) fn enter_irq_guard(source: IrqGuardSource) -> IrqGuardToken {
     token
 }
 
-pub use crate::sched::system::TaskSystem;
+pub use crate::sched::system::{ExclusiveCpuLease, ExclusiveThreadPermit, TaskSystem};
 
 pub mod cpu;
 

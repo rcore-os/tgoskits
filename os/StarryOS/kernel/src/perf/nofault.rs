@@ -12,7 +12,7 @@ fn phys_is_ram(pa: usize, len: usize) -> bool {
     let Some(end) = pa.checked_add(len) else {
         return false;
     };
-    ax_hal::mem::phys_ram_ranges().iter().any(|&(start, size)| {
+    ax_hal::mem::phys_ram_ranges().any(|(start, size)| {
         start
             .checked_add(size)
             .is_some_and(|range_end| pa >= start && end <= range_end)

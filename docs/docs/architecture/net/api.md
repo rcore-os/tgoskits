@@ -452,7 +452,7 @@ pub enum Socket {
 
 | Backend | 构造入口 | 地址族/类型 |
 | --- | --- | --- |
-| `tcp::TcpSocket` | `TcpSocket::new()` | AF_INET / SOCK_STREAM |
+| `tcp::TcpSocket` | `TcpSocket::new() -> NetResult<Self>`；流缓冲区分配失败返回 `NetError::NoMemory` | AF_INET / SOCK_STREAM |
 | `udp::UdpSocket` | `UdpSocket::new()` | AF_INET / SOCK_DGRAM |
 | `raw::RawSocket` | `RawSocket::new(ip_version, ip_protocol)`；`new_ipv4_ping()` | AF_INET/AF_INET6 SOCK_RAW；IPv4 ping SOCK_DGRAM |
 | `unix::UnixSocket` | `UnixSocket::new(Transport)` | AF_UNIX / stream、datagram、seqpacket |

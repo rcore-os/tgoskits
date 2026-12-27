@@ -38,6 +38,13 @@ pub const BUILTIN_WEB_UI_DIR: &str = "/guest/builtin/web-ui";
 /// block filesystem released for passthrough.
 static RETAINED_BOOT_CONTEXT: OnceLock<Arc<ax_block::os::sync::Mutex<FsContext>>> = OnceLock::new();
 
+/// Retains an isolated copy of the initramfs root for builtin boot assets.
+///
+/// The context is cloned from `context` and given an unshared mount namespace
+/// so a later disk-root switch cannot move or release the immutable initramfs
+/// mount. Only the first retained context is stored; later calls succeed while
+/// preserving it. Returns an error if cloning the root context or isolating
+/// its mount namespace fails.
 pub fn retain_boot_context(context: &FsContext) -> Result<()> {
     let mut retained = FsContext::new(context.root_dir().clone()).context("retain boot root")?;
     // A copied `FsContext` still points into the active mount namespace. Clone
@@ -97,6 +104,12 @@ fn read_retained_builtin_asset_exact(path: &str, read_size: usize) -> Option<Res
     }
 }
 
+/// Reads the complete contents of a builtin boot asset from the retained
+/// initramfs context.
+///
+/// Returns `Ok(None)` when `path` is outside the builtin package root, no boot
+/// context was retained, or the asset does not exist. Other filesystem errors
+/// are returned as errors.
 pub fn read_boot_asset(path: &str) -> Result<Option<Vec<u8>>> {
     match read_retained_builtin_asset(path) {
         Some(result) => result.map(Some),
@@ -104,6 +117,12 @@ pub fn read_boot_asset(path: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Reads exactly `read_size` bytes starting at offset zero from a builtin boot
+/// asset.
+///
+/// Returns `Ok(None)` when `path` is outside the builtin package root, no boot
+/// context was retained, or the asset does not exist. A short read or any
+/// other filesystem failure is returned as an error.
 pub fn read_boot_asset_exact(path: &str, read_size: usize) -> Result<Option<Vec<u8>>> {
     match read_retained_builtin_asset_exact(path, read_size) {
         Some(result) => result.map(Some),
@@ -111,6 +130,11 @@ pub fn read_boot_asset_exact(path: &str, read_size: usize) -> Result<Option<Vec<
     }
 }
 
+/// Returns the byte size of a builtin boot asset in the retained initramfs.
+///
+/// Returns `Ok(None)` when `path` is outside the builtin package root, no boot
+/// context was retained, or the asset does not exist. Returns an error if
+/// metadata lookup fails or the file size does not fit in `usize`.
 pub fn boot_asset_size(path: &str) -> Result<Option<usize>> {
     if !is_builtin_path(path) {
         return Ok(None);
@@ -128,6 +152,11 @@ pub fn boot_asset_size(path: &str) -> Result<Option<usize>> {
     }
 }
 
+/// Returns whether the retained initramfs contains a regular file at `path`
+/// under the builtin package root.
+///
+/// Returns `false` when no boot context was retained or the path is outside
+/// the builtin package.
 pub fn boot_asset_exists(path: &str) -> bool {
     if !is_builtin_path(path) {
         return false;
@@ -163,18 +192,23 @@ pub struct BuiltinGuest {
 }
 
 impl BuiltinGuest {
+    /// Returns the guest VM identifier from the configuration's `base.id`.
     pub fn id(&self) -> usize {
         self.id
     }
 
+    /// Returns the configured human-readable guest name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Returns the absolute path of the guest's TOML file in the builtin
+    /// package.
     pub fn path(&self) -> &str {
         &self.path
     }
 
+    /// Returns the validated raw TOML configuration text.
     pub fn toml(&self) -> &str {
         &self.raw
     }
@@ -187,18 +221,22 @@ pub struct BuiltinCatalog {
 }
 
 impl BuiltinCatalog {
+    /// Returns the guest with `id`, or `None` if no such guest is present.
     pub fn get(&self, id: usize) -> Option<&BuiltinGuest> {
         self.entries.get(&id)
     }
 
+    /// Iterates over all guests in ascending VM ID order.
     pub fn entries(&self) -> impl Iterator<Item = &BuiltinGuest> {
         self.entries.values()
     }
 
+    /// Iterates over all VM IDs in ascending order.
     pub fn ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.entries.keys().copied()
     }
 
+    /// Returns `true` when the catalog contains no guest configurations.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

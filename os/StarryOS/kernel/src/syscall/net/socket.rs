@@ -1,15 +1,13 @@
 use alloc::boxed::Box;
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_net::{
     Shutdown, Socket as SocketInner, SocketAddrEx, SocketOps,
     raw::{IpProtocol, IpVersion, RawSocket},
     tcp::TcpSocket,
     udp::UdpSocket,
-    unix::{DgramTransport, StreamTransport, UnixSocket, UnixSocketAddr},
+    unix::{DgramTransport, StreamTransport, UnixSocket},
     vsock::VsockSocket,
 };
-use axfs_ng_vfs::{MetadataUpdate, NodeType};
 use linux_raw_sys::{
     general::{O_CLOEXEC, O_NONBLOCK},
     net::{
@@ -79,7 +77,7 @@ pub fn sys_socket(
             if proto != 0 && proto != IPPROTO_TCP as _ {
                 return Err(StarryError::from(Errno::EPROTONOSUPPORT));
             }
-            TcpSocket::new().into()
+            TcpSocket::new()?.into()
         }
         (AF_INET, SOCK_DGRAM) if proto == IPPROTO_ICMP as u32 => {
             // StarryOS does not expose Linux's per-network-namespace
@@ -151,14 +149,7 @@ pub fn sys_bind(
     addrlen: u32,
 ) -> crate::StarryResult<isize> {
     if let Ok(socket) = NetlinkSocket::from_fd(fd) {
-        let mut addr = super::addr::read_netlink_addr(current, addr, addrlen as _)?;
-        if addr.nl_pid == 0 {
-            let thread = current.as_thread();
-            addr.nl_pid = crate::task::PidView::new(thread.active_pid_namespace())
-                .visible_number(&thread.proc_data.identity())
-                .expect("current process is visible in its active PID namespace")
-                .get();
-        }
+        let addr = super::addr::read_netlink_addr(current, addr, addrlen as _)?;
         debug!("sys_bind <= fd: {fd}, netlink_addr: {addr:?}");
         socket.bind(addr)?;
         return Ok(0);
@@ -177,30 +168,7 @@ pub fn sys_bind(
     }
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
 
-    let unix_path = match &addr {
-        SocketAddrEx::Unix(UnixSocketAddr::Path(path)) => Some(path.clone()),
-        _ => None,
-    };
-    let cred = current.as_thread().cred();
-
     socket.bind(addr)?;
-
-    if let Some(path) = unix_path
-        && let Err(err) = current_fs_context()
-            .lock()
-            .resolve_no_follow(path.as_ref())
-            .and_then(|loc| {
-                if loc.metadata()?.node_type == NodeType::Socket {
-                    loc.update_metadata(MetadataUpdate {
-                        owner: Some((cred.fsuid, cred.fsgid)),
-                        ..Default::default()
-                    })?;
-                }
-                Ok(())
-            })
-    {
-        warn!("failed to update AF_UNIX socket owner for {path}: {err:?}");
-    }
 
     Ok(0)
 }
@@ -262,7 +230,7 @@ pub fn sys_accept4(
 
     let cloexec = flags & O_CLOEXEC != 0;
     let listener = Socket::from_fd(fd)?;
-    let socket = Socket::new(listener.accept_user(current)?, listener.ip_domain());
+    let socket = listener.accept_user(current)?;
     if flags & O_NONBLOCK != 0 {
         socket.set_nonblocking(true)?;
     }

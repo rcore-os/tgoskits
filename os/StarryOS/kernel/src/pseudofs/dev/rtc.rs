@@ -4,10 +4,15 @@ use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use chrono::{Datelike, Timelike};
 use linux_raw_sys::ioctl::RTC_RD_TIME;
 
-use crate::{device::DeviceDriver, mm::VmMutPtr};
+use crate::{
+    device::{DeviceDriver, DeviceFamily},
+    mm::VmMutPtr,
+};
 
-/// The device ID for /dev/rtc0
-pub const RTC0_DEVICE_ID: DeviceId = DeviceId::new(250, 0);
+/// Publishes the builtin RTC driver family before its node becomes visible.
+pub(crate) fn register_device() -> DeviceId {
+    DeviceFamily::character(250, "rtc").register().device_id(0)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::AnyBitPattern, bytemuck::NoUninit)]

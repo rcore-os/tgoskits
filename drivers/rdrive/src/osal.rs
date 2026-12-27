@@ -4,18 +4,23 @@ use rdif_base::custom_type;
 custom_type!(#[doc="Process ID"],Pid, usize, "{:?}");
 
 impl Pid {
+    /// Sentinel marking a device slot that is not currently borrowed.
     pub const NOT_SET: usize = -1isize as usize;
+    /// Sentinel used when the OS cannot identify the borrowing process.
     pub const INVALID: usize = -2isize as usize;
 
+    /// Returns whether this value is [`Pid::NOT_SET`].
     pub fn is_not_set(&self) -> bool {
         self.0 == Pid::NOT_SET
     }
 
+    /// Returns whether this value is [`Pid::INVALID`].
     pub fn is_invalid(&self) -> bool {
         self.0 == Pid::INVALID
     }
 }
 
+/// OS integration hooks used by rdrive for process labels and lock backoff.
 pub trait Osal: Sync + Send + 'static {
     /// Get a diagnostic process label. It does not own or revoke device borrows.
     fn get_pid(&self) -> Pid;

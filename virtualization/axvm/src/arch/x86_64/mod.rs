@@ -377,6 +377,16 @@ fn retire_action(
 ) -> VcpuAction<X86Completion, GuestRequest> {
     match action {
         VcpuAction::Reenter(completion) => VcpuAction::Reenter(completion.retire(next_rip)),
+        // A pending control wait keeps this architecture's retirement with the
+        // vCPU task, so the held completion must carry the same `RIP` a
+        // synchronous reentry would have retired.
+        VcpuAction::ControlPending {
+            request,
+            completion,
+        } => VcpuAction::ControlPending {
+            request,
+            completion: completion.retire(next_rip),
+        },
         other => other,
     }
 }
@@ -578,7 +588,11 @@ impl ArchOps for X86_64Arch {
         irq::exit_runtime(vm)
     }
 
-    fn prepare_vcpu(vcpu: &mut Self::VCpu, entry: &Self::Entry) -> AxVmResult {
+    fn prepare_vcpu(
+        vcpu: &mut Self::VCpu,
+        entry: &Self::Entry,
+        _exclusive_cpu: Option<usize>,
+    ) -> AxVmResult {
         entry.prepare_vcpu(vcpu)
     }
 

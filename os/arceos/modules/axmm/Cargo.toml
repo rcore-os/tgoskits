@@ -14,11 +14,12 @@ copy = ["dep:page-table-generic", "page-table-generic/copy-from"]
 ax-cpu.workspace = true
 ax-alloc = { workspace = true }
 ax-hal = { workspace = true, features = ["paging"] }
-ax-sync.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-lazyinit.workspace = true
 log.workspace = true
 ax-memory-addr.workspace = true
 ax-memory-set.workspace = true
+dma-api.workspace = true
 page-table-generic = { workspace = true, optional = true }
 thiserror.workspace = true
 

@@ -1,3 +1,5 @@
+//! Rust `std::io`-style abstractions and adapters for `no_std` environments.
+
 #![doc = include_str!("../README.md")]
 #![cfg_attr(not(doc), no_std)]
 #![feature(core_io)]

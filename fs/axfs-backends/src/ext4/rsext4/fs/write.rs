@@ -28,13 +28,12 @@ impl Ext4Filesystem {
     /// The live inode caller holds content exclusion across preparation, data
     /// I/O and all metadata retries. Admission additionally blocks final clean
     /// publication while a receipt remains unaccepted.
-    pub(crate) fn write_extent_inode(
+    pub(crate) fn write_admitted_extent_inode(
         &self,
         inode: InodeNumber,
         offset: u64,
         input: &[u8],
     ) -> rsext4::Ext4Result<()> {
-        let _admission = self.admission.enter()?;
         let prepared = self.with_admitted_writeback_progress(|state| {
             state.ext4.prepare_inode_write(inode, offset, input)
         })?;

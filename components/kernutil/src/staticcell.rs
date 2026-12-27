@@ -5,6 +5,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+/// Single-value cell designed for static storage with atomic initialization state.
 pub struct StaticCell<T> {
     init: AtomicBool,
     value: UnsafeCell<MaybeUninit<T>>,
@@ -14,6 +15,7 @@ unsafe impl<T: Send> Sync for StaticCell<T> {}
 unsafe impl<T: Send> Send for StaticCell<T> {}
 
 impl<T> StaticCell<T> {
+    /// Creates an uninitialized empty cell.
     pub const fn uninit() -> Self {
         StaticCell {
             init: AtomicBool::new(false),
@@ -21,6 +23,7 @@ impl<T> StaticCell<T> {
         }
     }
 
+    /// Creates a cell already initialized with `val`.
     pub const fn new(val: T) -> Self {
         StaticCell {
             init: AtomicBool::new(true),
@@ -28,6 +31,7 @@ impl<T> StaticCell<T> {
         }
     }
 
+    /// Initializes an empty cell with `val`, panicking if already initialized.
     pub fn init(&self, val: T) {
         if self
             .init
@@ -42,6 +46,7 @@ impl<T> StaticCell<T> {
         unsafe { (*self.value.get()).as_mut_ptr().write(val) };
     }
 
+    /// Returns whether the cell currently contains an initialized value.
     pub fn is_init(&self) -> bool {
         self.init.load(Ordering::Acquire)
     }

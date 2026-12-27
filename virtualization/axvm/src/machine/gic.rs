@@ -222,24 +222,38 @@ fn validate_non_overlapping(windows: &[NamedWindow]) -> Result<(), GuestGicProfi
 pub enum GuestGicProfileError {
     /// The distributor cannot expose the mandatory architectural frame.
     #[error("AArch64 GIC distributor window {length:#x} is smaller than {minimum:#x}")]
-    DistributorTooSmall { length: usize, minimum: usize },
+    DistributorTooSmall {
+        /// Guest-visible distributor window length in bytes.
+        length: usize,
+        /// Minimum distributor window length required by the GIC model, in bytes.
+        minimum: usize,
+    },
     /// The GICv2 CPU interface cannot expose the mandatory architectural frame.
     #[error("AArch64 GIC CPU-interface window {length:#x} is smaller than {GICC_MINIMUM_SIZE:#x}")]
-    CpuInterfaceTooSmall { length: usize },
+    CpuInterfaceTooSmall {
+        /// Guest-visible CPU-interface window length in bytes.
+        length: usize,
+    },
     /// GICv3 requires at least one Redistributor region.
     #[error("AArch64 GICv3 has no Redistributor regions")]
     MissingRedistributors,
     /// Redistributor frames require an aligned architectural stride.
     #[error("AArch64 GIC Redistributor stride {stride:#x} is invalid")]
-    InvalidRedistributorStride { stride: usize },
+    InvalidRedistributorStride {
+        /// Configured Redistributor frame stride in bytes.
+        stride: usize,
+    },
     /// One Redistributor region violates the 64-KiB register geometry.
     #[error(
         "AArch64 GIC Redistributor region {index} at {base:#x} with length {length:#x} is not \
          64-KiB aligned"
     )]
     InvalidRedistributorRegion {
+        /// Zero-based index of the invalid Redistributor region.
         index: usize,
+        /// Guest-visible region base address.
         base: usize,
+        /// Guest-visible region length in bytes.
         length: usize,
     },
     /// The aggregate Redistributor frame count overflowed the host address width.
@@ -249,14 +263,21 @@ pub enum GuestGicProfileError {
     #[error(
         "AArch64 GIC provides {available} Redistributor frames for {required} configured vCPUs"
     )]
-    InsufficientRedistributors { available: usize, required: usize },
+    InsufficientRedistributors {
+        /// Number of Redistributor frames provided by the host-derived regions.
+        available: usize,
+        /// Number of configured vCPUs requiring Redistributor frames.
+        required: usize,
+    },
     /// ITS is a GICv3-only facility.
     #[error("AArch64 GICv2 firmware profile cannot contain ITS instances")]
     ItsRequiresGicV3,
     /// A firmware register aperture must contain at least one byte.
     #[error("AArch64 {resource} region {index} is empty")]
     EmptyRegion {
+        /// Human-readable name of the firmware resource, such as `ITS`.
         resource: &'static str,
+        /// Zero-based index of the empty region within that resource.
         index: usize,
     },
     /// A register aperture cannot wrap around the host address width.
@@ -264,9 +285,13 @@ pub enum GuestGicProfileError {
         "AArch64 {resource} region {index} at {base:#x} with length {length:#x} overflows usize"
     )]
     RegionEndOverflow {
+        /// Human-readable name of the firmware resource.
         resource: &'static str,
+        /// Zero-based index of the overflowing region.
         index: usize,
+        /// Guest-visible region base address.
         base: usize,
+        /// Guest-visible region length in bytes.
         length: usize,
     },
     /// Guest-visible GIC register apertures must be disjoint.
@@ -275,14 +300,21 @@ pub enum GuestGicProfileError {
          {second_index}"
     )]
     OverlappingRegions {
+        /// Resource name of the first overlapping region.
         first_resource: &'static str,
+        /// Zero-based index of the first region within its resource.
         first_index: usize,
+        /// Resource name of the second overlapping region.
         second_resource: &'static str,
+        /// Zero-based index of the second region within its resource.
         second_index: usize,
     },
     /// VM-local ITS identifiers must be unique.
     #[error("AArch64 GIC profile contains duplicate ITS identifier {id:?}")]
-    DuplicateItsId { id: ItsId },
+    DuplicateItsId {
+        /// Duplicate VM-local ITS identifier.
+        id: ItsId,
+    },
 }
 
 #[cfg(test)]

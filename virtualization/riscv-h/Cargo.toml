@@ -14,6 +14,6 @@ license = "Apache-2.0"
 [dependencies]
 riscv.workspace = true
 bare-metal = "1.0"
-bitflags = "2.9.0"
-bit_field = "0.10.0"
-log = "0.4"
+bitflags.workspace = true
+bit_field.workspace = true
+log.workspace = true

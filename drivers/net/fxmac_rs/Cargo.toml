@@ -14,9 +14,9 @@ license = "Apache-2.0"
 debug = []
 
 [dependencies]
-log = "0.4"
+log.workspace = true
 dma-api = { workspace = true }
 mmio-api = { workspace = true }
 thiserror = { workspace = true }
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-aarch64-cpu = "10"
+aarch64-cpu.workspace = true

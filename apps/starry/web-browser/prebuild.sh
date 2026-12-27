@@ -13,9 +13,7 @@ base_rootfs="${STARRY_ROOTFS:-${STARRY_BASE_ROOTFS:-}}"
 staging_root="${STARRY_STAGING_ROOT:-}"
 overlay_dir="${STARRY_OVERLAY_DIR:-}"
 # Reuse the qt-calc apk cache: weston/fonts/input libs are shared, so only the
-# NetSurf + GTK3 packages are newly downloaded. Alpine's aliyun mirror is the
-# one empirically proven to work here (qt-calc installs 200+ pkgs through it);
-# dl-cdn over the local proxy is unreliable for a 600 MB+ pull.
+# NetSurf + GTK3 packages are newly downloaded.
 apk_cache="${STARRY_WORKSPACE:-$(cd "$app_dir/../../.." && pwd)}/target/qalc-apk-cache-${arch}"
 
 # Debian ships the qemu-user binaries from qemu-user-static as qemu-<arch>-static;
@@ -88,6 +86,28 @@ resize_rootfs() {
     resize2fs "$img" >/dev/null
 }
 
+apk_add_with_retry() (
+    local log status
+    log=$(mktemp "$staging_root/.apk-stderr.XXXXXX") || return
+    trap 'rm -f -- "$log"' EXIT
+
+    if "$@" 2>"$log"; then
+        cat "$log" >&2
+        return
+    else
+        status=$?
+    fi
+    cat "$log" >&2
+    # Retry only transient fetch failures; don't retry a bad signature, a
+    # missing package, or an unrelated install error on its own.
+    if ! grep -Ei 'HTTP (408|429|50[234])([:[:space:]]|$)|Connection (reset by peer|timed out)|Operation timed out|Temporary failure in name resolution' "$log" >/dev/null; then
+        return "$status"
+    fi
+    echo "[browser prebuild] transient APK fetch failure; retrying once..." >&2
+    sleep 2
+    "$@"
+)
+
 install_packages() {
     local qemu_runner
     case "$arch" in
@@ -107,34 +127,26 @@ install_packages() {
 
     mkdir -p "$apk_cache"
 
-    cat > "$staging_root/etc/apk/repositories" <<'REPO'
-https://mirrors.aliyun.com/alpine/v3.23/main
-https://mirrors.aliyun.com/alpine/v3.23/community
-REPO
-
-    # apk itself needs libz, which the base Alpine rootfs does not ship; fetch
-    # the musl-linked libz apk directly and unpack it before running apk.
-    local zlib_url="https://mirrors.aliyun.com/alpine/v3.23/main/${arch}/zlib-1.3.2-r0.apk"
-    local zlib_apk="$apk_cache/zlib-1.3.2-r0.apk"
-    if [[ ! -f "$zlib_apk" ]]; then
-        echo "[browser prebuild] downloading zlib apk..."
-        wget -q --timeout=30 -O "$zlib_apk" "$zlib_url" || curl -fsSL --connect-timeout 15 --max-time 30 -o "$zlib_apk" "$zlib_url" || true
-    fi
-    if [[ -f "$zlib_apk" ]] && [[ -s "$zlib_apk" ]]; then
-        tar xzf "$zlib_apk" -C "$staging_root" --no-same-owner 2>/dev/null || true
-        echo "[browser prebuild] extracted zlib from zlib-1.3.2-r0.apk"
-    fi
+    # The runner has already selected the mirror and rewritten the image's
+    # repositories (including its Alpine release). The image also ships a
+    # working apk with libz; let apk resolve and verify packages itself.
+    local repositories="$staging_root/etc/apk/repositories"
+    [[ -s "$repositories" ]] \
+        || { echo "error: APK repositories missing from staged Alpine image" >&2; exit 1; }
 
     echo "[browser prebuild] installing NetSurf + Weston via qemu-user apk..."
-    QEMU_LD_PREFIX="$staging_root" \
-    LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
+    apk_add_with_retry env \
+        QEMU_LD_PREFIX="$staging_root" \
+        LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
         "$qemu_runner" -L "$staging_root" \
             "$staging_root/sbin/apk" \
             --root "$staging_root" \
-            --repositories-file "$staging_root/etc/apk/repositories" \
+            --repositories-file "$repositories" \
             --keys-dir "$staging_root/etc/apk/keys" \
             --cache-dir "$apk_cache" \
             --update-cache \
+            --cache-predownload \
+            --timeout 60 \
             --no-progress \
             --no-scripts \
             add weston weston-backend-drm weston-shell-desktop \

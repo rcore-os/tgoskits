@@ -67,6 +67,7 @@ tls = ["ax-runtime/tls"]
 # Scheduler configuration
 lockdep = ["ax-posix-api/lockdep", "ax-runtime/lockdep"]
 qperf-metrics = ["ax-runtime/qperf-metrics"]
+rt-trace = ["ax-runtime/rt-trace"]
 task-ext = []
 tracepoint-hooks = []
 
@@ -102,6 +103,7 @@ fd = [
 
 # Driver feature forwards used by std-aware apps that depend on `axstd` directly.
 nvme = ["ax-driver/nvme"]
+rk3588-cpufreq = ["ax-driver/rk3588-cpufreq"]
 virtio-net = ["ax-driver/virtio-net"]
 virtio-gpu = ["ax-driver/virtio-gpu"]
 virtio-input = ["ax-driver/virtio-input"]

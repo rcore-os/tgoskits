@@ -722,7 +722,10 @@ pub fn ensure_pmu_irq_registered() -> Result<(), ax_hal::irq::IrqError> {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        let cpus = ax_hal::irq::CpuMask::first_n(ax_hal::cpu_num());
+        let mut cpus = ax_hal::irq::CpuMask::empty();
+        for cpu in super::cpu_worker::worker_cpus() {
+            cpus.insert(ax_hal::irq::CpuId(cpu));
+        }
         // Mirror the timer's unit-data pattern: the handler does not use `data`.
         if let Err(err) = ax_hal::irq::request_percpu_irq(pmu_irq, cpus, pmu_overflow_handler) {
             // Roll back so a later open can retry registration.

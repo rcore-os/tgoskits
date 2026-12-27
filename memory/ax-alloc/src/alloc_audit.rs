@@ -1,12 +1,12 @@
 //! Test-only allocation counting for the global allocator.
 //!
-//! An [`AllocAuditScope`] counts the heap allocations made by its CPU between
-//! `enter` and `finish`. The count is exact, not statistical: the scope
+//! An [`AllocAuditScope`] counts the heap allocations and deallocations made
+//! by its CPU between `enter` and `finish`. The count is exact, not statistical: the scope
 //! disables local IRQs and preemption on its CPU, and each CPU counts into its
 //! own cell, so other CPUs' allocations cannot contribute. Cells only grow;
 //! a scope reports the difference from the value it saw on entry, so nested
 //! scopes and scopes that overlap on other CPUs never disturb each other.
-//! Allocations made while no scope is active cost one relaxed atomic load.
+//! Operations made while no scope is active cost one relaxed atomic load.
 
 use core::{
     alloc::{GlobalAlloc, Layout},
@@ -19,15 +19,17 @@ use ax_sync::{PreemptGuard, PreemptIrqSaveGuard};
 /// non-zero, so a scope ending on one CPU cannot stop counting for another.
 static ACTIVE_SCOPES: AtomicUsize = AtomicUsize::new(0);
 
-/// Per-CPU allocation counter, only ever incremented.
+/// Per-CPU heap operation counters, only ever incremented.
 struct AuditCell {
     allocations: AtomicU64,
+    deallocations: AtomicU64,
 }
 
 impl AuditCell {
     const fn new() -> Self {
         Self {
             allocations: AtomicU64::new(0),
+            deallocations: AtomicU64::new(0),
         }
     }
 }
@@ -45,14 +47,24 @@ fn audit_cell() -> Option<&'static AuditCell> {
     Some(unsafe { ptr.as_ref() })
 }
 
-/// Counts this CPU's heap allocations until finished.
+/// Heap operations observed by one [`AllocAuditScope`] on one CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditCounts {
+    /// Allocations and reallocations that grew or created a block.
+    pub allocations: usize,
+    /// Blocks released by `dealloc`.
+    pub deallocations: usize,
+}
+
+/// Counts this CPU's heap allocations and deallocations until finished.
 pub struct AllocAuditScope {
-    start: u64,
+    start_allocations: u64,
+    start_deallocations: u64,
     _irqs: PreemptIrqSaveGuard,
 }
 
 impl AllocAuditScope {
-    /// Starts counting this CPU's allocations with local IRQs disabled.
+    /// Starts counting this CPU's heap operations with local IRQs disabled.
     ///
     /// # Panics
     ///
@@ -65,17 +77,28 @@ impl AllocAuditScope {
         ACTIVE_SCOPES.fetch_add(1, Ordering::SeqCst);
         let cell = audit_cell().expect("allocation audit requires an installed CPU area");
         Self {
-            start: cell.allocations.load(Ordering::Relaxed),
+            start_allocations: cell.allocations.load(Ordering::Relaxed),
+            start_deallocations: cell.deallocations.load(Ordering::Relaxed),
             _irqs: irqs,
         }
     }
 
     /// Stops counting and returns the number of allocations observed.
     pub fn finish(self) -> usize {
+        self.finish_counts().allocations
+    }
+
+    /// Stops counting and returns both allocations and deallocations observed.
+    pub fn finish_counts(self) -> AuditCounts {
         let cell = audit_cell().expect("allocation audit requires an installed CPU area");
-        let count = cell.allocations.load(Ordering::Relaxed) - self.start;
+        let allocations = cell.allocations.load(Ordering::Relaxed) - self.start_allocations;
+        let deallocations = cell.deallocations.load(Ordering::Relaxed) - self.start_deallocations;
         ACTIVE_SCOPES.fetch_sub(1, Ordering::SeqCst);
-        usize::try_from(count).expect("allocation count fits in a usize")
+        AuditCounts {
+            allocations: usize::try_from(allocations).expect("allocation count fits in a usize"),
+            deallocations: usize::try_from(deallocations)
+                .expect("deallocation count fits in a usize"),
+        }
     }
 }
 
@@ -87,6 +110,17 @@ fn record_allocation() {
     let _preempt = PreemptGuard::new();
     if let Some(cell) = audit_cell() {
         cell.allocations.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Records one deallocation against the current CPU's audit cell.
+fn record_deallocation() {
+    if ACTIVE_SCOPES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let _preempt = PreemptGuard::new();
+    if let Some(cell) = audit_cell() {
+        cell.deallocations.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -116,6 +150,7 @@ unsafe impl GlobalAlloc for AuditAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record_deallocation();
         // SAFETY: forwarded unchanged to the backend allocator.
         unsafe { GlobalAlloc::dealloc(super::global_allocator(), ptr, layout) }
     }

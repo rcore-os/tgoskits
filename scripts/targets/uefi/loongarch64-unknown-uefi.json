@@ -10,7 +10,7 @@
   "env": "uefi",
   "features": "-f,-d,-ual",
   "is-like-windows": true,
-  "linker": "scripts/targets/uefi/loongarch64-elf-linker.sh",
+  "linker": "scripts/targets/uefi/elf-linker.sh",
   "linker-flavor": "gnu-lld",
   "llvm-abiname": "lp64s",
   "llvm-target": "loongarch64-unknown-none",

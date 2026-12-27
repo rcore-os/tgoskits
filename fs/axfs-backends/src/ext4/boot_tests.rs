@@ -10,8 +10,8 @@ use alloc::{
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
-    process::{Command, Stdio},
+    path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -27,6 +27,7 @@ use ax_fs_ng::{
     block_error_to_vfs_error,
     root::{RootSelector, host_test::RootObservation},
 };
+use axfs_ng_vfs::{Mountpoint, VfsError};
 use rsext4::{endian::DiskFormat, superblock::Ext4Superblock};
 
 use super::{
@@ -131,6 +132,9 @@ impl FsBlockDevice for Image {
         let mut view = Self::open(self.path.clone());
         view.trace = self.trace.clone();
         view.readonly = self.readonly;
+        if self.readonly {
+            view.file = File::open(&self.path).unwrap();
+        }
         view.flush = self.flush;
         Ok(Box::new(view))
     }
@@ -142,6 +146,23 @@ fn command(program: &str, args: &[&str]) {
     assert!(
         output.status.success(),
         "{program}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Runs the independent partition-image fixture tool and reports its errors.
+fn partition_image_tool(args: &[&str]) {
+    let helper =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ax-block/tests/partition_image.py");
+    let output = Command::new("python3")
+        .arg(helper)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -172,6 +193,7 @@ fn grow_observed_image(
 
 /// Grows only the root tail, skips read-only/no-flush devices, and verifies other
 /// partition identity, ext4 contents and a repeated run using Linux host tools.
+/// A fresh read-only backend also verifies persisted namespace-specific xattrs.
 #[test]
 fn root_growth_preserves_other_partitions_and_ext4_contents() {
     super::test_register_ext4();
@@ -213,6 +235,23 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
                 root_path.to_str().unwrap(),
             ],
         );
+        let capability = directory.join("capability");
+        // A valid revision-2 capability value with no capabilities granted.
+        let capability_value = [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        fs::write(&capability, capability_value).unwrap();
+        for script in [
+            "ea_set /keep user.capability user-metadata".to_string(),
+            format!(
+                "ea_set -f {} /keep security.capability",
+                capability.display()
+            ),
+            format!("write {} /without-attrs", payload.display()),
+        ] {
+            command(
+                "debugfs",
+                &["-w", "-R", &script, root_path.to_str().unwrap()],
+            );
+        }
         if table == "gpt" && disk_bytes == 128 * 1024 * 1024 {
             // Whole-device ext4 growth must not depend on any partition table.
             let raw_path = directory.join("raw.img");
@@ -243,36 +282,30 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
                 96 * 1024 * 1024
             );
         }
-        File::create(&disk_path)
-            .unwrap()
-            .set_len(64 * 1024 * 1024)
-            .unwrap();
-        let mut sfdisk = Command::new("sfdisk")
-            .arg(&disk_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let layout = if table == "gpt" {
-            "label: gpt\nstart=2048,size=2048,type=linux,name=boot\nstart=4096,size=98304,\
-             type=linux,name=rootfs\n"
+        if table == "gpt" {
+            partition_image_tool(&[
+                "create-gpt",
+                disk_path.to_str().unwrap(),
+                "131072",
+                "128",
+                "2048",
+                "2048",
+                "boot",
+                "4096",
+                "98304",
+                "rootfs",
+            ]);
         } else {
-            "label: dos\nlabel-id: \
-             0x00000000\nstart=2048,size=2048,type=linux\nstart=4096,size=98304,type=linux\n"
-        };
-        sfdisk
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(layout.as_bytes())
-            .unwrap();
-        let output = sfdisk.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+            partition_image_tool(&[
+                "create-mbr",
+                disk_path.to_str().unwrap(),
+                "131072",
+                "2048",
+                "2048",
+                "4096",
+                "98304",
+            ]);
+        }
         let mut disk = Image::open(disk_path.clone());
         disk.file.seek(SeekFrom::Start(2048 * 512)).unwrap();
         disk.file.write_all(&[0x5a; 512]).unwrap();
@@ -309,24 +342,18 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
                 assert!(expected.matches(&selector));
                 assert!(expected.validate(&mut disk, &original, &selector).is_ok());
                 match change {
-                    "partuuid" => command(
-                        "sfdisk",
-                        &[
-                            "--part-uuid",
-                            disk_path.to_str().unwrap(),
-                            "2",
-                            "11111111-2222-3333-4444-555555555555",
-                        ],
-                    ),
-                    "partlabel" => command(
-                        "sfdisk",
-                        &[
-                            "--part-label",
-                            disk_path.to_str().unwrap(),
-                            "2",
-                            "replacement",
-                        ],
-                    ),
+                    "partuuid" => partition_image_tool(&[
+                        "set-gpt-guid",
+                        disk_path.to_str().unwrap(),
+                        "2",
+                        "11111111-2222-3333-4444-555555555555",
+                    ]),
+                    "partlabel" => partition_image_tool(&[
+                        "set-gpt-label",
+                        disk_path.to_str().unwrap(),
+                        "2",
+                        "replacement",
+                    ]),
                     _ => {
                         let replacement = directory.join("replacement.img");
                         fs::copy(&root_path, &replacement).unwrap();
@@ -412,7 +439,12 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
         assert_eq!(scan.volumes[0], original.volumes[0]);
         assert_eq!(scan.volumes[1].partuuid, original.volumes[1].partuuid);
         assert!(scan.volumes[1].region.num_blocks > original.volumes[1].region.num_blocks);
-        command("sfdisk", &["--verify", disk_path.to_str().unwrap()]);
+        let verifier = if table == "gpt" {
+            "verify-gpt"
+        } else {
+            "verify-mbr"
+        };
+        partition_image_tool(&[verifier, disk_path.to_str().unwrap()]);
         disk.file.seek(SeekFrom::Start(2048 * 512)).unwrap();
         let mut marker = [0; 512];
         disk.file.read_exact(&mut marker).unwrap();
@@ -468,6 +500,7 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"preserved-root-payload");
+        assert_readonly_xattrs(&root_path, &capability_value);
         // A repeated boot still recovers once, but preserves
         // committed geometry rather than publishing duplicate growth.
         let completed = fs::read(&disk_path).unwrap();
@@ -494,4 +527,52 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
         }
         fs::remove_dir_all(directory).unwrap();
     }
+}
+
+/// Reads actual Linux-created on-disk entries through a fresh VFS mount.
+fn assert_readonly_xattrs(path: &Path, capability: &[u8]) {
+    let before = fs::read(path).unwrap();
+    let mut source = Image::open(path.to_path_buf());
+    source.file = File::open(path).unwrap();
+    source.readonly = true;
+    let trace = source.trace.clone();
+    let blocks = source.num_blocks();
+    std::println!("EXT4_READONLY_XATTR_IMAGE: {}", path.display());
+    {
+        let filesystem = super::mount_test_volume(
+            Box::new(source),
+            BlockRegion::from_num_blocks(blocks),
+            true,
+            None,
+        )
+        .unwrap();
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        let file = root.lookup_no_follow("keep").unwrap();
+        assert_eq!(
+            file.get_xattr(b"user.capability").unwrap(),
+            b"user-metadata"
+        );
+        assert_eq!(file.get_xattr(b"security.capability").unwrap(), capability);
+        let plain = root.lookup_no_follow("without-attrs").unwrap();
+        assert_eq!(
+            plain.get_xattr(b"security.capability"),
+            Err(VfsError::DataMissing)
+        );
+        assert_eq!(
+            file.get_xattr(b"trusted.capability"),
+            Err(VfsError::OperationNotSupported)
+        );
+        assert_eq!(file.get_xattr(b"security."), Err(VfsError::InvalidInput));
+        assert_eq!(file.list_xattrs().unwrap(), [b"user.capability".to_vec()]);
+    }
+    assert_eq!(
+        trace.writes.load(Ordering::Relaxed),
+        0,
+        "xattr reads wrote the source image"
+    );
+    assert_eq!(
+        fs::read(path).unwrap(),
+        before,
+        "xattr reads changed on-disk bytes"
+    );
 }

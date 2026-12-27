@@ -49,7 +49,7 @@ impl Drop for TempEnvVar {
     }
 }
 
-pub(super) fn fake_config() -> CaseAssetConfig {
+pub(in crate::execution) fn fake_config() -> CaseAssetConfig {
     CaseAssetConfig {
         grouped_execution: GroupedCaseExecution::GuestInit(Box::new(GroupedCaseRunnerConfig {
             runner_name: "suite-run-case-tests".to_string(),
@@ -76,7 +76,7 @@ pub(super) fn fake_config() -> CaseAssetConfig {
     }
 }
 
-pub(super) fn fake_case(root: &Path, name: &str) -> TestQemuCase {
+pub(in crate::execution) fn fake_case(root: &Path, name: &str) -> TestQemuCase {
     let case_dir = root.join("test-suite/example/default").join(name);
     fs::create_dir_all(&case_dir).unwrap();
     TestQemuCase {
@@ -181,6 +181,155 @@ fn save_rootfs_cache_image_respects_ci_isolation() {
     let _ci_off = TempEnvVar::unset("CI");
     save_rootfs_cache_image(&src, &dst).unwrap();
     assert!(dst.is_file());
+}
+
+#[test]
+fn host_assets_control_cache_reuse_across_isolated_runs() {
+    let root = tempdir().unwrap();
+    let target_dir = root.path().join("target");
+    let shared = root.path().join("shared.img");
+    fs::write(&shared, b"shared rootfs").unwrap();
+    let case = fake_case(root.path(), "compiled");
+    let config = fake_config();
+    let source = case.case_dir.join("c");
+    fs::create_dir(&source).unwrap();
+    // Shared build inputs live outside the case directory, like common/cmake.
+    let external = case.case_dir.parent().unwrap();
+    let shared_cmake = external.join("common/cmake/starry_arch_filter.cmake");
+    fs::create_dir_all(shared_cmake.parent().unwrap()).unwrap();
+    fs::write(&shared_cmake, "one").unwrap();
+    fs::write(
+        source.join("prepare-host.sh"),
+        r#"set -eu
+mkdir "$AXBUILD_HOST_ASSETS/cmake"
+printf '%s:%s:' "$AX_ARCH" "$AX_TARGET" > "$AXBUILD_HOST_ASSETS/blob"
+cat ../../common/cmake/starry_arch_filter.cmake >> "$AXBUILD_HOST_ASSETS/blob"
+cp ../../common/cmake/starry_arch_filter.cmake "$AXBUILD_HOST_ASSETS/cmake/starry_arch_filter.cmake"
+test ! -e ../../fail
+"#,
+    )
+    .unwrap();
+
+    // A different staging path must still yield a hit for identical inputs.
+    let target = "test-target";
+    let mut layout = case_asset_layout(&target_dir, target, &case.display_name).unwrap();
+    let seed = root.path().join("seed");
+    fs::create_dir(&seed).unwrap();
+    fs::create_dir(seed.join("cmake")).unwrap();
+    let expected = "x86_64:test-target:one";
+    fs::write(seed.join("blob"), expected).unwrap();
+    fs::write(seed.join("cmake/starry_arch_filter.cmake"), "one").unwrap();
+    layout.host_assets_dir = Some(seed);
+    let image = cache::rootfs_cache_image_path(
+        &layout,
+        "x86_64",
+        target,
+        CasePipeline::C,
+        &case,
+        &shared,
+        &config,
+    )
+    .unwrap();
+    fs::create_dir_all(&layout.rootfs_cache_dir).unwrap();
+    fs::File::create(&image)
+        .unwrap()
+        .set_len(1024 * 1024)
+        .unwrap();
+    let prepare =
+        |arch: &str| prepare_case_assets_sync(&target_dir, arch, target, &case, &shared, &config);
+    let first = prepare("x86_64").unwrap();
+    let second = prepare("x86_64").unwrap();
+    assert!(first.cache_hit && second.cache_hit);
+    let run = first.rootfs_path.parent().unwrap();
+    assert_ne!(run, second.rootfs_path.parent().unwrap());
+    drop(second);
+
+    // Misses must reach the C pipeline. A missing project stops it before cross compilation.
+    let miss = |arch: &str| {
+        let error = prepare(arch).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing case CMake project entry"),
+            "{error:#}"
+        );
+    };
+    miss("aarch64");
+    // Only the shared CMake input changes; the case directory stays identical.
+    fs::write(&shared_cmake, "two").unwrap();
+    miss("x86_64");
+    fs::write(&shared_cmake, "one").unwrap();
+    fs::remove_file(&image).unwrap();
+    fs::write(external.join("fail"), "").unwrap();
+    let error = prepare("x86_64").unwrap_err();
+    assert!(error.to_string().contains("prepare-host.sh"), "{error:#}");
+    assert_eq!(
+        fs::read_to_string(run.join("host-assets/blob")).unwrap(),
+        expected
+    );
+    assert_eq!(
+        fs::read_to_string(run.join("host-assets/cmake/starry_arch_filter.cmake")).unwrap(),
+        "one"
+    );
+    // Preparation failure must not publish a new cached image.
+    assert_eq!(fs::read_dir(&layout.rootfs_cache_dir).unwrap().count(), 0);
+    drop(first);
+    assert_eq!(
+        fs::read_dir(layout.run_dir.parent().unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn grouped_host_preparation_rejects_empty_and_linked_outputs_before_injection() {
+    let root = tempdir().unwrap();
+    let shared = root.path().join("shared.img");
+    fs::write(&shared, b"shared rootfs").unwrap();
+    let mut case = fake_case(root.path(), "grouped");
+    case.test_commands.push("run".into());
+    fs::write(case.case_dir.join("CMakeLists.txt"), "").unwrap();
+    let target_dir = root.path().join("target");
+    let layout = case_asset_layout(&target_dir, "test-target", &case.display_name).unwrap();
+    for (script, reason) in [
+        (
+            r#"mkdir "$AXBUILD_HOST_ASSETS/empty""#,
+            "no host assets prepared",
+        ),
+        (
+            r#"set -eu
+cp CMakeLists.txt "$AXBUILD_HOST_ASSETS/input"
+ln -s input "$AXBUILD_HOST_ASSETS/link""#,
+            "expected a regular host asset",
+        ),
+        (
+            r#"set -eu
+mkdir host-target
+cp CMakeLists.txt host-target/input
+rm -rf "$AXBUILD_HOST_ASSETS"
+ln -s "$PWD/host-target" "$AXBUILD_HOST_ASSETS""#,
+            "expected a regular host asset",
+        ),
+    ] {
+        fs::write(case.case_dir.join("prepare-host.sh"), script).unwrap();
+        let error = prepare_case_assets_sync(
+            &target_dir,
+            "x86_64",
+            "test-target",
+            &case,
+            &shared,
+            &fake_config(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error:#}");
+        assert_eq!(
+            fs::read_dir(layout.run_dir.parent().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 }
 
 #[test]

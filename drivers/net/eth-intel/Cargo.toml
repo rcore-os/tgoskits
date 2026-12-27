@@ -12,10 +12,10 @@ version = "0.2.4"
 
 [dependencies]
 dma-api.workspace = true
-log = "0.4"
+log.workspace = true
 mmio-api.workspace = true
 rdif-eth.workspace = true
-thiserror = { version = "2", default-features = false }
+thiserror.workspace = true
 
 [lib]
 test = false

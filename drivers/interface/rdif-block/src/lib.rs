@@ -1,3 +1,6 @@
+//! Portable block-device controller, queue, request, and transfer-planning
+//! interfaces.
+
 #![no_std]
 
 extern crate alloc;

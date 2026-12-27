@@ -7,7 +7,6 @@ use crate::{
 static mut FW_ARG0: usize = 0;
 static mut FW_ARG1: usize = 0;
 static mut FW_ARG2: usize = 0;
-static mut FW_ARG3: usize = 0;
 
 const MAX_SECONDARY_BOOT_ARGS: usize = 256;
 const MAX_UBOOT_GO_ARGS: usize = 16;
@@ -51,17 +50,17 @@ pub(crate) fn set_secondary_boot_arg(hartid: usize, arg: usize) -> Result<(), Cp
 ///
 /// # Safety
 /// The image and boot stack must remain allocated and mapped through takeover.
-/// An EFI caller selects `firmware_stack == 1` only while boot services and
-/// their identity mappings remain active. Inherited handoff uses zero because
-/// its caller already owns the replacement translation context.
+/// A native EFI caller passes a slot containing its runtime context. Its EFI
+/// stack and identity mappings remain live until the context is consumed.
+/// Direct and inherited boot do not pass a runtime context.
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
 pub unsafe extern "C" fn kernel_entry(
     _efi_boot: usize,
     _cmdline: *const u8,
     _systemtable: *const c_void,
-    _firmware_stack: usize,
-) {
+    _runtime_context: usize,
+) -> ! {
     naked_asm!(
     // SETUP_DMWINS
 "
@@ -115,27 +114,25 @@ pub unsafe extern "C" fn kernel_entry(
 	st.d		$a1, $t0, 0
 	la.pcrel	$t0, {fw_arg2}
 	st.d		$a2, $t0, 0
-	la.pcrel	$t0, {fw_arg3}
-	st.d		$a3, $t0, 0
 ",
 
 "
         la.pcrel    $t0, __cpu0_stack_top
         addi.d      $sp, $t0, 0
 
-        # Firmware may DMA from its own stack frames. Keep the image-owned
-        # stack in the firmware identity mapping until boot services exit.
+        # Enter native Runtime Services on an identity-mapped stack.
         # The final paging entry installs the permanent direct-map stack.
         li.d        $t0, 1
         bne         $a0, $t0, 4f
         bne         $a1, $zero, 4f
         beq         $a2, $zero, 4f
-        bne         $a3, $t0, 4f
+        beq         $a3, $zero, 4f
         bstrpick.d  $sp, $sp, ({DMW_PABITS} - 1), 0
     4:
 
         ibar        0
         dbar        0
+        move        $a0, $a3
         bl          {rust_main}
 ",
 
@@ -154,36 +151,44 @@ pub unsafe extern "C" fn kernel_entry(
         fw_arg0 = sym FW_ARG0,
         fw_arg1 = sym FW_ARG1,
         fw_arg2 = sym FW_ARG2,
-        fw_arg3 = sym FW_ARG3,
         rust_main = sym rust_main,
     )
 }
 
-fn rust_main() -> ! {
+extern "C" fn rust_main(runtime_context: usize) -> ! {
     // 执行重定位，将所有地址从物理地址转换为虚拟地址
     super::relocate();
     super::Arch::init_boot_tls();
     println!("LoongArch64 Rust kernel entry.");
 
-    let kernel_code_start_lma = to_phys(sym_running_addr!(_head));
-    println!("Kernel LMA: {:#x}", kernel_code_start_lma);
-    let kernel_code_end_lma = to_phys(sym_running_addr!(__kernel_code_end));
-
-    let info = PrimaryCpuInitInfo {
-        kernel_start: kernel_code_start_lma.into(),
-        kernel_end: kernel_code_end_lma.into(),
-        kernel_start_link: VM_LOAD_ADDRESS.into(),
-    };
-    if is_boot_from_uefi() {
-        crate::efi_stub::prepare_efi_primary(info);
+    let info = primary_info();
+    let plan = if is_boot_from_uefi() {
+        if super::efi::inherited_handoff() {
+            // SAFETY: this boot CPU entered from the validated inherited trampoline.
+            unsafe { super::efi::prepare_inherited_primary(info) };
+            super::efi::restore_inherited_memory_map();
+            crate::entry::plan_from_inventory(crate::source::BootSource::Inherited, None)
+        } else {
+            // SAFETY: the native EFI trampoline retained the live runtime context.
+            unsafe { super::efi::finish_native(runtime_context) }
+        }
     } else {
         setup_non_efi_fdt();
         crate::entry::prepare_primary(info, None);
-    }
-    crate::entry::finish_primary();
+        crate::entry::direct_plan()
+    };
+    let memory = crate::entry::execute_primary(plan);
 
     super::trap::per_cpu_trap_init(true);
-    super::paging::relocate_kernel_to_vm_code()
+    super::paging::relocate_kernel_to_vm_code(memory)
+}
+
+pub(super) fn primary_info() -> PrimaryCpuInitInfo {
+    PrimaryCpuInitInfo {
+        kernel_start: to_phys(sym_running_addr!(_head)).into(),
+        kernel_end: to_phys(sym_running_addr!(__kernel_code_end)).into(),
+        kernel_start_link: VM_LOAD_ADDRESS.into(),
+    }
 }
 
 pub(crate) fn mmu_entry() -> ! {

@@ -157,8 +157,22 @@ impl Drop for Allocation {
 /// Reserves and initializes pages while native UEFI Boot Services are active.
 #[cfg(target_os = "uefi")]
 pub fn reserve(request: ResourceRequest) -> Result<Allocation, ResourceError> {
+    reserve_pages(request, firmware::FirmwarePages::new())
+}
+
+/// Reserves LoaderCode pages for an image entered before ExitBootServices.
+/// Ordinary resource allocations use LoaderData, which firmware may mark NX.
+#[cfg(target_os = "uefi")]
+pub fn reserve_image(request: ResourceRequest) -> Result<Allocation, ResourceError> {
+    reserve_pages(request, firmware::FirmwarePages::for_image())
+}
+
+#[cfg(target_os = "uefi")]
+fn reserve_pages(
+    request: ResourceRequest,
+    mut allocator: firmware::FirmwarePages<'_>,
+) -> Result<Allocation, ResourceError> {
     let requests = [request];
-    let mut allocator = firmware::FirmwarePages::new();
     let mut records = provision(&requests, &mut allocator)?;
     initialize_reservations(&requests, &mut records, &mut allocator)?;
     let record = records[0];
@@ -170,7 +184,7 @@ pub fn reserve(request: ResourceRequest) -> Result<Allocation, ResourceError> {
 
 #[cfg(all(not(target_os = "uefi"), efi, feature = "boot-resources"))]
 pub(crate) fn prepare_static_plan(
-    boot: &crate::efi_stub::boot_services::FirmwareBootContext,
+    boot: &efi_boot::FirmwareBootContext,
 ) -> Result<(), ResourceError> {
     let requests = static_requests()?;
     let mut allocator = firmware::FirmwarePages::new(boot);
@@ -186,6 +200,21 @@ pub(crate) fn prepare_static_plan(
         }
     }
     result
+}
+
+#[cfg(all(not(target_os = "uefi"), efi))]
+/// # Safety
+/// Called by the boot CPU before EBS or any arena allocation.
+pub(crate) unsafe fn discard_static_plan(boot: &efi_boot::FirmwareBootContext) {
+    let mut allocator = firmware::FirmwarePages::new(boot);
+    // SAFETY: the caller owns the unpublished arena and firmware pages.
+    unsafe {
+        let resources = boot_snapshots();
+        restore(&[], &[]).expect("failed to discard EFI resource plan");
+        for resource in resources.into_iter().filter(|resource| resource.id != 0) {
+            allocator.release(resource.range);
+        }
+    }
 }
 
 #[cfg(all(not(target_os = "uefi"), efi))]

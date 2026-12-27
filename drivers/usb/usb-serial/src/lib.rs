@@ -1,3 +1,8 @@
+//! Reusable USB-to-serial device probing and chip initialization protocols.
+//!
+//! The crate owns descriptor matching and chip command layouts while the
+//! integrating kernel supplies the [`ControlTransfer`] implementation.
+
 #![no_std]
 
 extern crate alloc;
@@ -7,6 +12,7 @@ use usb_if::{
     transfer::Direction,
 };
 
+/// Silicon Labs CP210x USB-to-UART protocol support and device probing.
 pub mod cp210x;
 
 /// OS-side capability for class/vendor control OUT transfers.
@@ -14,8 +20,13 @@ pub mod cp210x;
 /// The reusable USB serial code owns descriptor matching and chip command
 /// layout; the integrating kernel owns how transfers are submitted.
 pub trait ControlTransfer {
+    /// Error returned when the integrating kernel cannot submit a control transfer.
     type Error;
 
+    /// Submits a host-to-device control transfer and returns the bytes transferred.
+    ///
+    /// `request_type` is the complete `bmRequestType`, `request` is `bRequest`,
+    /// and `value` and `index` are the `wValue` and `wIndex` fields.
     fn control_out(
         &self,
         request_type: u8,
@@ -26,31 +37,46 @@ pub trait ControlTransfer {
     ) -> Result<usize, Self::Error>;
 }
 
+/// USB vendor and product identifier pair used for chip-family matching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UsbDeviceId {
+    /// USB-IF assigned vendor identifier (`idVendor`).
     pub vendor_id: u16,
+    /// Manufacturer-assigned product identifier (`idProduct`).
     pub product_id: u16,
 }
 
+/// Interface and bulk-endpoint addresses for one USB serial data port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UsbSerialPort {
+    /// Number of the interface that owns the bulk endpoints.
     pub interface: u8,
+    /// Address of the bulk IN endpoint used to receive serial data.
     pub bulk_in: u8,
+    /// Address of the bulk OUT endpoint used to transmit serial data.
     pub bulk_out: u8,
 }
 
+/// USB-to-serial chip protocol families supported by this crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbSerialChip {
+    /// Silicon Labs CP210x USB-to-UART bridge.
     Cp210x,
 }
 
 impl UsbSerialChip {
+    /// Returns the stable lowercase name of the chip family for diagnostics.
     pub fn name(self) -> &'static str {
         match self {
             Self::Cp210x => "cp210x",
         }
     }
 
+    /// Initializes the chip UART for 8N1 operation at `baud` bits per second.
+    ///
+    /// The implementation enables the UART, configures the baud rate and line
+    /// format, asserts DTR/RTS, and disables hardware flow control. Returns the
+    /// first control-transfer error reported by `control`.
     pub fn init<T: ControlTransfer>(
         self,
         control: &T,
@@ -62,6 +88,9 @@ impl UsbSerialChip {
         }
     }
 
+    /// Changes the chip UART baud rate to `baud` bits per second.
+    ///
+    /// Returns any control-transfer error reported by `control`.
     pub fn set_baud<T: ControlTransfer>(
         self,
         control: &T,
@@ -74,9 +103,12 @@ impl UsbSerialChip {
     }
 }
 
+/// Successful serial-port detection result combining chip family and endpoint layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UsbSerialPortMatch {
+    /// USB-to-serial chip family matched by the probe.
     pub chip: UsbSerialChip,
+    /// Interface and bulk endpoints for the detected serial port.
     pub port: UsbSerialPort,
 }
 
@@ -88,6 +120,9 @@ pub fn probe_supported_port(descriptor_blob: &[u8]) -> Option<UsbSerialPortMatch
     })
 }
 
+/// Extracts the USB vendor and product identifiers from the leading device descriptor.
+///
+/// Returns `None` when `blob` does not begin with a valid 18-byte device descriptor.
 pub fn device_id_from_descriptor_blob(blob: &[u8]) -> Option<UsbDeviceId> {
     let desc = DeviceDescriptor::parse(blob)?;
     Some(UsbDeviceId {
@@ -96,6 +131,12 @@ pub fn device_id_from_descriptor_blob(blob: &[u8]) -> Option<UsbDeviceId> {
     })
 }
 
+/// Finds the first accepted interface that exposes both a bulk IN and bulk OUT endpoint.
+///
+/// `blob` must start with a device descriptor followed by configuration
+/// descriptors. For each accepted alternate setting, the method returns a
+/// [`UsbSerialPort`] using the last bulk IN and bulk OUT addresses encountered.
+/// Returns `None` when the descriptors are malformed or no matching pair exists.
 pub fn bulk_pair_for_interface(
     blob: &[u8],
     mut accept_interface: impl FnMut(&InterfaceDescriptor) -> bool,

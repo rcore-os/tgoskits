@@ -1,12 +1,16 @@
+//! CPU power control, secondary CPU startup, and system shutdown helpers.
+
 use crate::{
     ArchTrait, DCacheOp,
     arch::Arch,
     mem::{__kimage_va, dcache_range, virt_to_phys},
 };
 
+/// Powers off the platform and does not return.
 pub fn shutdown() -> ! {
     Arch::shutdown()
 }
+/// Resets the platform and does not return.
 pub fn reset() -> ! {
     Arch::reset()
 }
@@ -35,6 +39,7 @@ pub fn secondary_boot_target(cpu_idx: usize) -> Option<SecondaryBootTarget> {
 }
 
 impl SecondaryBootTarget {
+    /// Returns the firmware hardware identifier of the target CPU.
     pub const fn hardware_id(&self) -> usize {
         self.hardware_id
     }
@@ -91,7 +96,9 @@ pub enum CpuOnError {
          already owns the secondary startup transport"
     )]
     StartupInProgress {
+        /// Logical CPU index whose startup request was rejected.
         requested_logical_cpu: usize,
+        /// Logical CPU index that currently owns the startup transport.
         active_logical_cpu: usize,
     },
     /// Release was requested before the secondary reached the common entry.
@@ -100,7 +107,9 @@ pub enum CpuOnError {
          synchronization point"
     )]
     NotAlive {
+        /// Logical CPU index whose alive signal is missing.
         logical_cpu: usize,
+        /// Hardware identifier of the same CPU.
         hardware_id: usize,
     },
     /// The upper-layer wait policy expired before the secondary reported alive.
@@ -109,10 +118,16 @@ pub enum CpuOnError {
          synchronization point"
     )]
     AliveTimeout {
+        /// Logical CPU index whose alive signal timed out.
         logical_cpu: usize,
+        /// Hardware identifier of the same CPU.
         hardware_id: usize,
     },
     /// An architecture transport or internal lifecycle operation failed.
     #[error("Other error: {0}")]
-    Other(#[from] anyhow::Error),
+    Other(
+        /// Underlying architecture or lifecycle error.
+        #[from]
+        anyhow::Error,
+    ),
 }

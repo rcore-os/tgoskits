@@ -33,7 +33,9 @@ hist=/tmp/latency-ssh.log
 if [ -e "$hist" ]; then
     mv "$hist" "$results/previous-latency-ssh.log"
 fi
-./cyclictest -p 90 -m -i 10 -n -h 100 -l 1000000 -a 2-3 --histfile="$hist" &
+# Keep progress output off the emulated UART while samples are being collected.
+./cyclictest -p 90 -m -i 10 -n -h 100 -l 1000000 -a 2-3 --histfile="$hist" \
+    >"$results/cyclictest.log" 2>&1 &
 pid=$!
 for attempt in 1 2 3 4 5; do
     for status in /proc/"$pid"/task/*/status; do
@@ -50,6 +52,7 @@ done
 rc=0
 wait "$pid" || rc=$?
 printf '\nCYCLICTEST_EXIT=%s results=%s\n' "$rc" "$results"
+tail -n 4 "$results/cyclictest.log"
 test "$rc" -eq 0
 test -s "$results/affinity.log"
 cat "$results/affinity.log"

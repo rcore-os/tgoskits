@@ -71,6 +71,8 @@ where
     C: IntoIterator<Item = ListedQemuCase>,
 {
     let mut root = CaseTreeNode::default();
+    let mut entries = Vec::new();
+    let machine = std::env::var_os("TG_CATALOG_JSON").is_some();
     for (group, cases) in groups {
         let group_node = if group.as_ref() == "." {
             &mut root
@@ -78,6 +80,12 @@ where
             root.children.entry(group.as_ref().to_string()).or_default()
         };
         for case in cases {
+            if machine {
+                entries.push(
+                    serde_json::json!({"group":group.as_ref(),"name":case.name,"archs":case.archs}),
+                );
+                continue;
+            }
             let label = if case.archs.is_empty() {
                 None
             } else {
@@ -87,6 +95,9 @@ where
         }
     }
 
+    if machine {
+        return serde_json::Value::Array(entries).to_string();
+    }
     let mut lines = vec![suite.to_string()];
     render_case_tree_node(&root, "", &mut lines);
     lines.join("\n")
@@ -101,6 +112,8 @@ where
     L: AsRef<str>,
 {
     let mut root = CaseTreeNode::default();
+    let mut entries = Vec::new();
+    let machine = std::env::var_os("TG_CATALOG_JSON").is_some();
     for (group, cases) in groups {
         let group_node = if group.as_ref() == "." {
             &mut root
@@ -108,6 +121,10 @@ where
             root.children.entry(group.as_ref().to_string()).or_default()
         };
         for (case, label) in cases {
+            if machine {
+                entries.push(serde_json::json!({"group":group.as_ref(),"name":case.as_ref(),"board":label.as_ref()}));
+                continue;
+            }
             insert_case_tree_path_with_label(
                 group_node,
                 case.as_ref(),
@@ -116,6 +133,9 @@ where
         }
     }
 
+    if machine {
+        return serde_json::Value::Array(entries).to_string();
+    }
     let mut lines = vec![suite.to_string()];
     render_case_tree_node(&root, "", &mut lines);
     lines.join("\n")

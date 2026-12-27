@@ -58,9 +58,7 @@ const AUTO_MAC_RANGE: u32 = 1 << 24;
 /// the reservation lock makes the candidate check and insert atomic.
 static NEXT_AUTO_MAC: AtomicU32 = AtomicU32::new(0);
 
-/// Hypervisor-side adapter for one physical host uplink, implemented by the
-/// platform glue that owns the host network stack. It is the only channel by
-/// which a guest egress frame reaches that selected interface.
+/// Failure returned by a physical uplink adapter when it cannot accept a frame.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum PhysicalUplinkError {
     /// The bounded host queue cannot accept the frame at this instant.
@@ -71,6 +69,11 @@ pub enum PhysicalUplinkError {
     InvalidFrame,
 }
 
+/// Host physical network uplink selected for guest virtio-net egress.
+///
+/// Implemented by platform glue that owns the host network stack and invoked
+/// from the guest's MMIO-write context without blocking or allocating. It is
+/// the only path from guest egress to the selected host interface.
 pub trait PhysicalUplink: Send + Sync {
     /// Submits one guest-originated frame for physical transmission.
     ///
@@ -340,6 +343,14 @@ impl DeviceModel for VirtioNetModel {
     fn firmware(&self) -> DeviceFirmwareSpec {
         let registers = ResourceSlot::new(MMIO_SLOT).expect("static slot is valid");
         let interrupt = ResourceSlot::new(IRQ_SLOT).expect("static slot is valid");
+        // The node states no DMA window. A virtio-mmio node sits on no bus that
+        // could carry `dma-ranges`, this VM exposes no guest IOMMU, and no
+        // trusted guest stage-1 view of these buffers exists yet, so a guest with
+        // a strict instance-DMA contract cannot derive a window from this
+        // binding. The hypervisor side bounds the request path instead: only the
+        // mappings whose RAM this run owned at boot stay reachable for this
+        // device, matched by backing identity and offset, so a revoked address
+        // that another owner re-uses grants nothing.
         DeviceFirmwareSpec::interfaces(
             Some(std::vec![FdtContributionSpec::Conventional(
                 FdtNodeSpec::new("virtio_mmio")

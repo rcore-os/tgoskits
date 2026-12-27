@@ -18,6 +18,7 @@ pub(crate) fn set_cmdline(cmdline: &str) {
     }
 }
 
+/// Returns the kernel command line from firmware handoff or the image default.
 pub fn cmdline() -> Option<&'static str> {
     if CMDLINE[0] == 0 {
         return BUILDIN_CMDLINE;

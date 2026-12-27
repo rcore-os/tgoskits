@@ -78,6 +78,12 @@ impl InodeResize {
     }
 }
 
+/// Resizes inode `inode_num` to exactly `truncate_size` bytes.
+///
+/// Completes any interrupted shrink before interpreting the new request, then
+/// clears the previous EOF tail when growing or releases unreachable mappings
+/// when shrinking. Device, geometry, journal, and corruption failures are
+/// returned.
 pub fn truncate_inode<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
@@ -364,6 +370,10 @@ fn truncate_inode_mapping<B: BlockIo>(
     finish_orphaned_truncate(device, fs, inode_num)
 }
 
+/// Resizes the file resolved from `path` to exactly `truncate_size` bytes.
+///
+/// Returns `NotFound` when the path cannot be resolved; all mapping and
+/// durability errors from [`truncate_inode`] propagate unchanged.
 pub fn truncate<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,

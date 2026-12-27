@@ -80,6 +80,10 @@ impl GuestOutputMux {
         };
     }
 
+    /// Returns `true` when an interactive foreground guest is selected.
+    ///
+    /// Returns `false` during boot multiplexing or when interactive output is
+    /// buffered with no foreground guest.
     pub fn foreground_is_interactive(&self) -> bool {
         matches!(
             self.mode,

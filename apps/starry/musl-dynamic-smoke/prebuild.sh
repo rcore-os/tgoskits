@@ -2,6 +2,7 @@
 set -euo pipefail
 
 app_dir="${STARRY_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+common_dir="$(cd "$app_dir/../dynamic-smoke-common" && pwd)"
 overlay_dir="${STARRY_OVERLAY_DIR:-}"
 base_rootfs="${STARRY_ROOTFS:-}"
 
@@ -108,15 +109,36 @@ else
     exit 1
 fi
 
-$CC $CC_FLAGS \
+build_musl_exe() {
+    local out="$1"
+    local src="$2"
+    shift 2
+    $CC $CC_FLAGS -fPIE -pie "$@" \
+        -L"$sysroot/usr/lib" \
+        -Wl,--library-path="$sysroot/usr/lib" \
+        "$sysroot/usr/lib/Scrt1.o" \
+        "$sysroot/usr/lib/crti.o" \
+        -lc \
+        "$sysroot/usr/lib/crtn.o" \
+        -o "$out" \
+        "$src"
+}
+
+# Build the shared plugin library (tests dlopen, ctor, and dynamic TLS).
+$CC $CC_FLAGS -fPIC -shared \
     -L"$sysroot/usr/lib" \
     -Wl,--library-path="$sysroot/usr/lib" \
-    "$sysroot/usr/lib/Scrt1.o" \
     "$sysroot/usr/lib/crti.o" \
     -lc \
     "$sysroot/usr/lib/crtn.o" \
-    -o "$build_dir/dynamic-test" \
-    "$app_dir/dynamic-test.c"
+    -o "$build_dir/libdynplug.so" \
+    "$common_dir/libdynplug.c"
+
+build_musl_exe "$build_dir/dynamic-test" "$app_dir/dynamic-test.c"
+build_musl_exe "$build_dir/dlopen-tls-test" "$common_dir/dlopen-tls-test.c" \
+    -DEXPECT_DLCLOSE_DTOR=0 '-DDYNPLUG_PATH="/usr/lib/libdynplug.so"'
+build_musl_exe "$build_dir/signal-test" "$common_dir/signal-test.c"
+build_musl_exe "$build_dir/locale-test" "$app_dir/locale-test.c"
 
 INTERP=$(readelf -l "$build_dir/dynamic-test" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
 echo "INTERP path: $INTERP"
@@ -130,5 +152,9 @@ fi
 [[ -f "$MUSL_LD" ]] || { echo "ERROR: musl ld not found" >&2; exit 1; }
 
 install -Dm0755 "$build_dir/dynamic-test" "$overlay_dir/usr/bin/dynamic-test"
+install -Dm0755 "$build_dir/dlopen-tls-test" "$overlay_dir/usr/bin/dlopen-tls-test"
+install -Dm0755 "$build_dir/signal-test" "$overlay_dir/usr/bin/signal-test"
+install -Dm0755 "$build_dir/locale-test" "$overlay_dir/usr/bin/locale-test"
+install -Dm0755 "$build_dir/libdynplug.so" "$overlay_dir/usr/lib/libdynplug.so"
 install -Dm0755 "$MUSL_LD" "$overlay_dir/$INTERP"
 install -Dm0755 "$app_dir/dynamic-test.sh" "$overlay_dir/usr/bin/dynamic-test.sh"

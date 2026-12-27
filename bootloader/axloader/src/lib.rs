@@ -1,3 +1,9 @@
+//! Shared bootloader validation and control-plane primitives for TGOSKits.
+//!
+//! The crate contains platform-neutral HTTP boot job, ELF/EFI image, OTA state,
+//! and target-contract logic shared by the loader frontends. Host-only ELF
+//! inspection and flat-image helpers are available on Unix and Windows.
+
 #![cfg_attr(not(any(windows, unix)), no_std)]
 
 extern crate alloc;

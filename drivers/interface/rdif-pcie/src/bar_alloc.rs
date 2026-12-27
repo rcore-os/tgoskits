@@ -3,6 +3,7 @@ use crate::{
     addr_alloc::{self, AddressAllocator, AllocPolicy},
 };
 
+/// Allocator for PCI BAR MMIO windows, split by width and prefetchability.
 #[derive(Default)]
 pub struct SimpleBarAllocator {
     // Non-prefetchable windows
@@ -44,10 +45,19 @@ impl SimpleBarAllocator {
         Ok(())
     }
 
+    /// Allocates a `size`-byte, `size`-aligned 32-bit BAR region, preferring a
+    /// prefetchable window when `prefetchable` is true.
+    ///
+    /// Returns `None` when no suitable window has enough contiguous space.
     pub fn alloc_memory32(&mut self, size: u32, prefetchable: bool) -> Option<u32> {
         self.alloc_from_32(size, prefetchable)
     }
 
+    /// Allocates a `size`-byte, `size`-aligned 64-bit BAR region.
+    ///
+    /// If the 64-bit windows cannot satisfy the request and `size` fits in 32
+    /// bits, falls back to the shared 32-bit windows so low MMIO ranges do not
+    /// overlap.
     pub fn alloc_memory64(&mut self, size: u64, prefetchable: bool) -> Option<u64> {
         if let Some(addr) = self.alloc_from_64(size, prefetchable) {
             return Some(addr);

@@ -336,6 +336,39 @@ pub fn run() {
             state.context.gcsr_tval = 0;
             state.context.gcsr_estat &= !(1 << 11);
         }
+        // A stopped LVZ counter can wrap if the virtual deadline elapses
+        // before the emulator posts TI. An IDLE waiter needs a pending TI.
+        let timer_bits = ((registers::read_csr::<0x21>() >> 4) & 0xff) + 1;
+        if timer_bits < usize::BITS as usize {
+            let mut sample = ax_cpu::virtualization::GuestContext {
+                gcsr_tcfg: 100 | 1,
+                gcsr_tval: 1 << timer_bits,
+                ..Default::default()
+            };
+            sample.update_timer();
+            assert_ne!(sample.gcsr_estat & (1 << 11), 0, "lost timer at IDLE");
+            sample.gcsr_estat &= !(1 << 11);
+            sample.update_timer();
+            assert_eq!(sample.gcsr_estat & (1 << 11), 0, "duplicate one-shot TI");
+
+            for expired in [(1 << timer_bits) - 1, usize::MAX] {
+                sample.gcsr_tcfg = 100 | 1;
+                sample.gcsr_tval = expired;
+                sample.update_timer();
+                assert_eq!(
+                    sample.gcsr_estat & (1 << 11),
+                    0,
+                    "acknowledged timer fired again"
+                );
+            }
+
+            sample.gcsr_tcfg = 100 | 3;
+            sample.gcsr_tval = 1 << timer_bits;
+            sample.update_timer();
+            assert_ne!(sample.gcsr_estat & (1 << 11), 0, "lost periodic TI");
+            assert_eq!(sample.gcsr_tcfg & 3, 3);
+            assert!((1..=100).contains(&sample.gcsr_tval));
+        }
         // A guest with interrupts masked must still be preemptible by the
         // host clockevent. The finite loop exits by HVCL on a broken entry,
         // so failure is an exit-kind assertion rather than a harness timeout.

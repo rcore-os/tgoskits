@@ -51,8 +51,7 @@ impl TaskSystem {
         if core.take_park_notification() {
             return Ok(ParkPrepare::Notified);
         }
-        let generation = core.next_park_generation()?;
-        core.transition_state(ThreadState::Parking)?;
+        let generation = core.enter_parking()?;
         Ok(ParkPrepare::Prepared(ParkTicket::new(
             core.id(),
             generation,

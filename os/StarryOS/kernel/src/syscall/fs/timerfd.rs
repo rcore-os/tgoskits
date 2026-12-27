@@ -62,13 +62,6 @@ pub fn sys_timerfd_settime(
     new_value: *const __kernel_itimerspec,
     old_value: *mut __kernel_itimerspec,
 ) -> StarryResult<isize> {
-    let flags = flags as u32;
-    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
-        return Err(StarryError::InvalidInput);
-    }
-
-    let tfd = Timerfd::from_fd(fd)?;
-
     // SAFETY: `vm_read_uninit` on `Ok(..)` has copied a full
     // `__kernel_itimerspec` from validated user memory into the
     // `MaybeUninit`. `__kernel_itimerspec` is `timespec { i64, i64 }`
@@ -76,9 +69,17 @@ pub fn sys_timerfd_settime(
     // is sound regardless of what the user wrote. Range-check happens
     // afterward in `timespec_to_duration`.
     let new = unsafe { new_value.vm_read_uninit(current)?.assume_init() };
+
+    // Linux copies the input first, then validates flags and timespecs before
+    // looking up the file descriptor.
+    let flags = flags as u32;
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+        return Err(StarryError::InvalidInput);
+    }
     let new_ival = timespec_to_duration(&new.it_interval)?;
     let new_val = timespec_to_duration(&new.it_value)?;
 
+    let tfd = Timerfd::from_fd(fd)?;
     let mode = if flags & TFD_TIMER_ABSTIME == 0 {
         TimerfdSetMode::Relative
     } else if flags & TFD_TIMER_CANCEL_ON_SET != 0 {

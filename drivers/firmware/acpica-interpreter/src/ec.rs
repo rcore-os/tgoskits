@@ -1,11 +1,19 @@
 //! Original bounded, polling ACPI embedded-controller byte protocol.
 use crate::{BAD_PARAMETER, Status, TIME};
+
+/// Low-level byte and timing port used by the ACPI EC polling protocol.
 pub trait Io {
+    /// Reads the EC status register.
     fn status(&mut self) -> Result<u8, Status>;
+    /// Reads one byte from the EC data port.
     fn read_data(&mut self) -> Result<u8, Status>;
+    /// Writes one command byte to the EC command port.
     fn command(&mut self, value: u8) -> Result<(), Status>;
+    /// Writes one byte to the EC data port.
     fn write_data(&mut self, value: u8) -> Result<(), Status>;
+    /// Returns a monotonic timestamp in microseconds for timeout enforcement.
     fn now_us(&self) -> u64;
+    /// Busy-waits for at least `micros` microseconds.
     fn stall_us(&mut self, micros: u32);
 }
 fn wait(io: &mut impl Io, mask: u8, set: bool) -> Result<(), Status> {
@@ -20,6 +28,11 @@ fn wait(io: &mut impl Io, mask: u8, set: bool) -> Result<(), Status> {
         io.stall_us(10);
     }
 }
+
+/// Reads one byte from EC address `address` within the 100 ms polling budget.
+///
+/// Propagates underlying I/O failures and returns [`TIME`] if the polling
+/// deadline expires.
 pub fn read(io: &mut impl Io, address: u8) -> Result<u8, Status> {
     wait(io, 2, false)?;
     io.command(0x80)?;
@@ -28,6 +41,11 @@ pub fn read(io: &mut impl Io, address: u8) -> Result<u8, Status> {
     wait(io, 1, true)?;
     io.read_data()
 }
+
+/// Writes `value` to EC address `address` within the 100 ms polling budget.
+///
+/// Propagates underlying I/O failures and returns [`TIME`] if the polling
+/// deadline expires.
 pub fn write(io: &mut impl Io, address: u8, value: u8) -> Result<(), Status> {
     wait(io, 2, false)?;
     io.command(0x81)?;
@@ -37,6 +55,11 @@ pub fn write(io: &mut impl Io, address: u8, value: u8) -> Result<(), Status> {
     io.write_data(value)?;
     wait(io, 2, false)
 }
+
+/// Returns a pending EC query identifier, or `None` when no query is pending.
+///
+/// A zero query byte is treated as no pending query. Returns [`TIME`] if
+/// waiting for the controller exceeds the polling budget.
 pub fn query(io: &mut impl Io) -> Result<Option<u8>, Status> {
     if io.status()? & 0x20 == 0 {
         return Ok(None);
@@ -47,6 +70,13 @@ pub fn query(io: &mut impl Io) -> Result<Option<u8>, Status> {
     let query = io.read_data()?;
     Ok((query != 0).then_some(query))
 }
+
+/// Performs an 8-, 16-, 32-, or 64-bit EC operation-region transfer.
+///
+/// `address` is a byte offset in `0..256`; `value` is read or written in
+/// little-endian byte order. Returns [`BAD_PARAMETER`] for an unsupported
+/// width or out-of-range transfer, and propagates I/O or [`TIME`] errors from
+/// each byte operation.
 pub fn transfer(
     io: &mut impl Io,
     write_op: bool,
@@ -137,12 +167,22 @@ mod tests {
 /// path, never logged; UID is retained for matching/diagnostics by the owner.
 #[derive(Debug, PartialEq, Eq)]
 pub struct BootController {
+    /// System I/O command port from the ECDT command GAS.
     pub command: u16,
+    /// System I/O data port from the ECDT data GAS.
     pub data: u16,
+    /// ECDT GPE number used for EC events.
     pub gpe: u8,
+    /// ECDT unique identifier retained for device matching and diagnostics.
     pub uid: u32,
+    /// Absolute AML namespace path of the EC device.
     pub path: alloc::string::String,
 }
+
+/// Parses an ECDT table into validated System I/O and namespace bootstrap data.
+///
+/// Returns [`BAD_PARAMETER`] for a bad signature, length, checksum, or path,
+/// and `SUPPORT` when the GAS entries do not describe 8-bit System I/O ports.
 pub fn ecdt(table: &[u8]) -> Result<BootController, Status> {
     if table.len() < 66
         || &table[..4] != b"ECDT"

@@ -2,7 +2,10 @@
 
 mod reuse;
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::{
+    num::NonZeroUsize,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::{
     os::arceos::{
         api::task::{self as task_api, AxWaitQueueHandle},
@@ -12,6 +15,7 @@ use std::{
     sync::Arc,
 };
 
+use ax_alloc::{OwnedPages, PageRequest, PageSegment, UsageKind, global_allocator};
 use ax_cpu::{
     VirtAddr,
     paging::MappingFlags,
@@ -224,28 +228,42 @@ fn user_thread(program: UserProgram, cpu: usize, root: ax_cpu::PhysAddr) {
     ax_hal::irq::free_irq(handle).unwrap();
 }
 
+/// Allocates `count` zeroed, physically contiguous pages that only the
+/// returned owner can release, together with the real block serving them.
+fn allocate_zeroed(count: usize) -> (OwnedPages, PageSegment) {
+    let request = PageRequest::contiguous(
+        NonZeroUsize::new(count).expect("user test pages are non-empty"),
+        UsageKind::Global,
+    );
+    let mut pages = global_allocator()
+        .allocate_pages(request)
+        .expect("user test page allocation");
+    pages.zero();
+    let segment = pages
+        .contiguous_segment()
+        .expect("a contiguous request is served by one real block");
+    (pages, segment)
+}
+
 fn run_cpu(cpu: usize, hardware_tag: u16) {
     super::pin_to(cpu);
     USER_IRQ_PC.store(0, Ordering::Release);
     KERNEL_IRQS.store(0, Ordering::Release);
     PARK_READY.store(false, Ordering::Release);
     RESUME.store(false, Ordering::Release);
-    let mut code = ax_alloc::GlobalPage::alloc_contiguous(1, 4096).unwrap();
-    let mut stack = ax_alloc::GlobalPage::alloc_contiguous(1, 4096).unwrap();
-    let mut data = ax_alloc::GlobalPage::alloc_contiguous(1, 4096).unwrap();
-    let mut replacement = ax_alloc::GlobalPage::alloc_contiguous(1, 4096).unwrap();
-    code.zero();
-    stack.zero();
-    data.zero();
-    replacement.zero();
+    let (code, code_block) = allocate_zeroed(1);
+    let (stack, stack_block) = allocate_zeroed(1);
+    let (data, data_block) = allocate_zeroed(1);
+    let (replacement, replacement_block) = allocate_zeroed(1);
     // SAFETY: these disjoint, aligned allocations are unpublished writable pages.
     unsafe {
-        data.start_vaddr()
+        data_block
+            .virtual_start
             .as_mut_ptr()
             .cast::<usize>()
             .write_volatile(ORIGINAL_WORD);
-        replacement
-            .start_vaddr()
+        replacement_block
+            .virtual_start
             .as_mut_ptr()
             .cast::<usize>()
             .write_volatile(REPLACEMENT_WORD);
@@ -257,9 +275,14 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
     // SAFETY: the labels delimit initialized static text and code owns a
     // disjoint writable page. No task can execute it until publication below.
     unsafe {
-        core::ptr::copy_nonoverlapping(start as *const u8, code.start_vaddr().as_mut_ptr(), length);
+        core::ptr::copy_nonoverlapping(
+            start as *const u8,
+            code_block.virtual_start.as_mut_ptr(),
+            length,
+        );
         ax_cpu::cache::clean_dcache_range_to_pou(
-            ax_cpu::cache::CacheRange::new(code.start_vaddr().as_usize().into(), length).unwrap(),
+            ax_cpu::cache::CacheRange::new(code_block.virtual_start.as_usize().into(), length)
+                .unwrap(),
         );
     }
     ax_cpu::cache::flush_icache_all();
@@ -267,17 +290,17 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
     for (virtual_address, physical, flags) in [
         (
             CODE,
-            ax_hal::mem::virt_to_phys(code.start_vaddr().as_usize().into()),
+            code_block.physical_start,
             MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER,
         ),
         (
             STACK,
-            ax_hal::mem::virt_to_phys(stack.start_vaddr().as_usize().into()),
+            stack_block.physical_start,
             MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
         ),
         (
             DATA,
-            ax_hal::mem::virt_to_phys(data.start_vaddr().as_usize().into()),
+            data_block.physical_start,
             MappingFlags::READ | MappingFlags::USER,
         ),
     ] {
@@ -355,7 +378,11 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
     super::pin_to((cpu + 1) % ax_hal::cpu_num());
     {
         let mut backing = owner.lock_irqsave();
-        let replacement = ax_hal::mem::virt_to_phys(backing.4.start_vaddr().as_usize().into());
+        let replacement = backing
+            .4
+            .contiguous_segment()
+            .expect("a contiguous request is served by one real block")
+            .physical_start;
         // The sole user is parked on another CPU, whose active-mm lease must
         // remain a shootdown target even with its reserved lower root loaded.
         // Both old and new backing pages stay owned through task retirement.

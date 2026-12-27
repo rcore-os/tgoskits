@@ -26,7 +26,16 @@ pub(crate) fn prepare() -> AxVmResult {
             maintenance,
         })
     })?;
+    ax_std::os::arceos::modules::ax_runtime::irq::start_threaded_irqs(complete_threaded_spi)
+        .map_err(|error| AxVmError::host("start housekeeping IRQ dispatcher", error))?;
     Ok(())
+}
+
+fn complete_threaded_spi(
+    token: usize,
+) -> Result<(), ax_std::os::arceos::modules::ax_hal::irq::IrqError> {
+    super::complete_local_irq(token)
+        .map_err(|_| ax_std::os::arceos::modules::ax_hal::irq::IrqError::Controller)
 }
 
 /// IRQ and per-CPU paths may observe publication but must never wait for it.

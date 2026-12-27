@@ -29,7 +29,9 @@ mod xhci_mmio;
 #[cfg(feature = "xhci-pci")]
 mod xhci_pci;
 
+/// Weak handle to a registered USB host device.
 pub type UsbHostDevice = rdrive::Device<PlatformUsbHost>;
+/// Exclusive guard around a registered USB host device.
 pub type UsbHostDeviceGuard = rdrive::DeviceGuard<PlatformUsbHost>;
 
 #[cfg(any(
@@ -80,6 +82,7 @@ pub(crate) fn usb_device_dma(coherency: DmaCoherency) -> DeviceDma {
     ))
 }
 
+/// Registered USB host controller and its interrupt binding.
 pub struct PlatformUsbHost {
     name: &'static str,
     info: BindingInfo,
@@ -113,30 +116,42 @@ impl PlatformUsbHost {
         })
     }
 
+    /// Returns the underlying portable USB host interface.
     pub fn host(&self) -> &USBHost {
         &self.host
     }
 
+    /// Mutably borrows the underlying portable USB host interface.
     pub fn host_mut(&mut self) -> &mut USBHost {
         &mut self.host
     }
 
+    /// Returns the controller's resolved interrupt binding.
     pub fn binding_info(&self) -> &BindingInfo {
         &self.info
     }
 
+    /// Returns the maximum speed advertised for the root hub.
     pub fn root_hub_speed(&self) -> Speed {
         self.root_hub_speed
     }
 
+    /// Enables controller interrupts through the portable USB host interface
+    /// and propagates any host error.
     pub fn enable_irq(&mut self) -> crab_usb::err::Result {
         self.host.enable_irq()
     }
 
+    /// Disables controller interrupts through the portable USB host interface
+    /// and propagates any host error.
     pub fn disable_irq(&mut self) -> crab_usb::err::Result {
         self.host.disable_irq()
     }
 
+    /// Takes the controller's interrupt binding and event handler exactly once.
+    ///
+    /// Returns `None` when the host has no interrupt binding or the handler was
+    /// already taken.
     pub fn take_binding_irq_handler(&mut self) -> Option<(BindingIrq, UsbHostIrqHandler)> {
         let irq = self.info.irq_cloned()?;
         if self.irq_handler_taken {
@@ -161,6 +176,7 @@ impl BoundDevice for PlatformUsbHost {
     }
 }
 
+/// Deferred interrupt event handler for a registered USB host.
 pub struct UsbHostIrqHandler {
     handler: EventHandler,
 }
@@ -191,13 +207,31 @@ impl UsbHostIrqHandler {
     }
 }
 
+/// Registers USB host controllers discovered from FDT nodes.
 pub trait ProbeFdtUsbHost {
+    /// Registers `host` using the FDT node's resolved interrupt binding.
+    ///
+    /// Returns the resolved legacy interrupt number when the binding maps to
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnProbeError`] if binding resolution fails or no interrupt
+    /// binding exists for the USB host.
     fn register_usb_host(
         self,
         name: &'static str,
         host: USBHost,
     ) -> Result<Option<usize>, OnProbeError>;
 
+    /// Registers `host` with an explicit root-hub speed capability.
+    ///
+    /// Returns the resolved legacy interrupt number when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnProbeError`] if binding resolution fails or no interrupt
+    /// binding exists for the USB host.
     fn register_usb_host_with_root_hub_speed(
         self,
         name: &'static str,
@@ -233,7 +267,16 @@ impl ProbeFdtUsbHost for rdrive::probe::fdt::ProbeFdt<'_> {
     }
 }
 
+/// Registers USB host controllers discovered from ACPI namespace devices.
 pub trait ProbeAcpiUsbHost {
+    /// Registers `host` using the ACPI device's resolved interrupt binding.
+    ///
+    /// Returns the resolved legacy interrupt number when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnProbeError`] if binding resolution fails or no interrupt
+    /// binding exists for the USB host.
     fn register_usb_host(
         self,
         name: &'static str,
@@ -253,7 +296,19 @@ impl ProbeAcpiUsbHost for rdrive::probe::acpi::ProbeAcpi<'_> {
 }
 
 #[cfg(feature = "pci")]
+/// Registers USB host controllers discovered on enumerated PCI endpoints.
 pub trait ProbePciUsbHost {
+    /// Registers `host` using the endpoint's resolved or optional interrupt
+    /// binding.
+    ///
+    /// `requirement` controls whether a missing PCI INTx resolution is an
+    /// error; successful host registration still requires a wired interrupt
+    /// binding. Returns the resolved legacy interrupt number when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnProbeError`] if INTx resolution fails, an interrupt is
+    /// required but unavailable, or the host registration lacks an interrupt.
     fn register_usb_host(
         self,
         name: &'static str,
@@ -306,6 +361,7 @@ pub(crate) fn align_up_4k(size: usize) -> usize {
     (size + MASK) & !MASK
 }
 
+/// Returns one registered USB host device, if any.
 pub fn usb_host_device() -> Option<UsbHostDevice> {
     rdrive::get_one()
 }

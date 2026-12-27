@@ -99,7 +99,7 @@ impl RootDomain {
         if !self.rt_bandwidth.enabled() {
             return false;
         }
-        let remote = &self.runqueues[cpu.as_usize()];
+        let remote = self.remote(cpu).expect("owner belongs to this root domain");
         if !remote.lock_rt_bandwidth().account(runtime_ns) {
             return false;
         }
@@ -129,7 +129,9 @@ impl RootDomain {
             if donor.owner() == receiver || !donor.is_online() {
                 continue;
             }
-            let receiver_runtime = self.runqueues[receiver.as_usize()]
+            let receiver_runtime = self
+                .remote(receiver)
+                .expect("owner belongs to this root domain")
                 .lock_rt_bandwidth()
                 .runtime_ns();
             let room = period_ns.saturating_sub(receiver_runtime);
@@ -148,11 +150,14 @@ impl RootDomain {
                 amount
             };
             if amount != 0 {
-                self.runqueues[receiver.as_usize()]
+                self.remote(receiver)
+                    .expect("owner belongs to this root domain")
                     .lock_rt_bandwidth()
                     .borrow_runtime(amount, period_ns);
             }
-            if self.runqueues[receiver.as_usize()]
+            if self
+                .remote(receiver)
+                .expect("owner belongs to this root domain")
                 .lock_rt_bandwidth()
                 .runtime_ns()
                 == period_ns
@@ -163,7 +168,7 @@ impl RootDomain {
     }
 
     pub(in crate::sched::system::task_system) fn enable_rt_runtime(&self, cpu: CpuId) {
-        let remote = &self.runqueues[cpu.as_usize()];
+        let remote = self.remote(cpu).expect("owner belongs to this root domain");
         let mut run_queue = remote.lock_run_queue(RunQueueGuardSource::RtAccounting);
         remote.lock_rt_bandwidth().enable(
             self.rt_bandwidth.period_ns(),
@@ -175,7 +180,9 @@ impl RootDomain {
     pub(in crate::sched::system::task_system) fn disable_rt_runtime(&self, cpu: CpuId) {
         let root_guard = self.rt_bandwidth.lock_runtime();
         let base = self.rt_bandwidth.runtime_ns();
-        let current = self.runqueues[cpu.as_usize()]
+        let current = self
+            .remote(cpu)
+            .expect("owner belongs to this root domain")
             .lock_rt_bandwidth()
             .runtime_ns();
         let mut want = i128::from(base) - i128::from(current);
@@ -200,21 +207,26 @@ impl RootDomain {
             }
         }
         assert_eq!(want, 0, "root-domain RT runtime loan leaked across hotplug");
-        self.runqueues[cpu.as_usize()].lock_rt_bandwidth().disable();
+        self.remote(cpu)
+            .expect("owner belongs to this root domain")
+            .lock_rt_bandwidth()
+            .disable();
         drop(root_guard);
-        self.runqueues[cpu.as_usize()]
+        self.remote(cpu)
+            .expect("owner belongs to this root domain")
             .lock_run_queue(RunQueueGuardSource::RtAccounting)
             .set_rt_throttled(false);
     }
 }
 
 impl TaskSystem {
-    pub(crate) fn rt_bandwidth_enabled(&self) -> bool {
-        self.root_domain.rt_bandwidth_enabled()
+    pub(crate) fn rt_bandwidth_enabled(&self, cpu: CpuId) -> bool {
+        self.domain_of_cpu(cpu).rt_bandwidth_enabled()
     }
 
     pub(crate) fn service_rt_period(&self, cpu: &CpuLocal, now: MonotonicInstant) -> bool {
-        self.root_domain.service_rt_period(self, cpu.owner(), now)
+        self.domain_of_cpu(cpu.owner())
+            .service_rt_period(self, cpu.owner(), now)
     }
 
     pub(crate) fn charge_rt_runtime(
@@ -223,7 +235,7 @@ impl TaskSystem {
         runtime_ns: u64,
         already_throttled: bool,
     ) -> bool {
-        self.root_domain
+        self.domain_of_cpu(cpu)
             .charge_rt_runtime(cpu, runtime_ns, already_throttled)
     }
 }

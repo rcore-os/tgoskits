@@ -91,6 +91,9 @@ golden.
 
 ## Build / run
 
+Use the base rootfs's stable `main` and `community` repositories for FFmpeg. `cargo xtask`
+applies `STARRY_APK_REGION` or `STARRY_APK_MIRROR` before prebuild without changing the branch.
+
 `prebuild.sh` `apk add`s the `ffmpeg`/`ffprobe` runtime for the target arch via qemu-user and
 cross-compiles the five cells with a host musl-cross toolchain (the cells link only libc/libm and shell
 out to the on-target ffmpeg/ffprobe CLI, so no target gcc is used - the staging gcc's cc1 cannot exec

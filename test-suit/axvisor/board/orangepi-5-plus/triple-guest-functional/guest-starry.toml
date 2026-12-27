@@ -40,7 +40,7 @@ kernel_path = "${workspace}/target/aarch64-unknown-none-softfloat/release/starry
 cmdline = 'root=/dev/vda rw init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"'
 dtb_load_addr = 0x4000_0000
 memory_regions = [
-  [0x4000_0000, 0x4000_0000, 0x7, 0],
+  { gpa = 0x4000_0000, size = 0x4000_0000 },
 ]
 
 [devices]

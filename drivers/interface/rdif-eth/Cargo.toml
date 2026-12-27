@@ -12,7 +12,7 @@ version = "0.6.0"
 [dependencies]
 dma-api = { workspace = true }
 rdif-base = { workspace = true }
-thiserror = { version = "2", default-features = false }
+thiserror.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

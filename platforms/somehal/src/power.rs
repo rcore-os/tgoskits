@@ -1,3 +1,5 @@
+//! Secondary CPU startup lifecycle and platform power controls.
+
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 const NO_ACTIVE_SECONDARY_CPU: usize = usize::MAX;

@@ -25,15 +25,20 @@ impl WriteAccess {
 /// Keeps an executable inode unavailable to new writers until the last owner
 /// drops its lease. Share through `Arc` when an address space is copied.
 pub struct ExecutableFile {
-    _lease: AccessLease,
+    lease: AccessLease,
 }
 
 impl ExecutableFile {
+    /// Returns the executable captured when this address space was loaded.
+    pub fn location(&self) -> &Location {
+        &self.lease.location
+    }
+
     /// Acquires execution access, failing with `TextFileBusy` if writers exist.
     /// Acquisition and destruction may block on the access registry mutex.
     pub fn acquire(location: Location) -> VfsResult<Self> {
         Ok(Self {
-            _lease: AccessLease::acquire(location, AccessKind::Execute)?,
+            lease: AccessLease::acquire(location, AccessKind::Execute)?,
         })
     }
 }
@@ -55,7 +60,7 @@ struct AccessCount {
 static ACCESS: Mutex<BTreeMap<(usize, u64), AccessCount>> = Mutex::new(BTreeMap::new());
 
 struct AccessLease {
-    _location: Location,
+    location: Location,
     key: (usize, u64),
 }
 
@@ -71,10 +76,7 @@ impl AccessLease {
             }
             state.count = state.count.checked_add(1).ok_or(VfsError::ValueOverflow)?;
         }
-        Ok(Self {
-            _location: location,
-            key,
-        })
+        Ok(Self { location, key })
     }
 }
 

@@ -40,7 +40,15 @@ impl TaskSystem {
                 sched.deadline.server.clone(),
             ),
         };
-        base_entity.activate_deadline(owner_now_ns);
+        if matches!(
+            application,
+            PolicyApplication::Inactive | PolicyApplication::DelayedFair
+        ) && let (Some(deadline), Some(end)) = (base_entity.deadline(), pending.wait_deadline_ns)
+        {
+            deadline.set_inactive_wait_deadline(end);
+        } else {
+            base_entity.activate_deadline(owner_now_ns);
+        }
         let next_dispatch_generation = sched
             .policy
             .dispatch_generation

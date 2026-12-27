@@ -3,37 +3,53 @@ use core::fmt;
 
 use crate::{FirmwareKind, FunctionId, GpioLineId, GroupId, PinId, io};
 
+/// Errors reported by pin-control and GPIO operations.
 #[derive(thiserror::Error, Debug)]
 pub enum PinctrlError {
+    /// The controller does not support the requested operation.
     #[error("operation not supported")]
     NotSupported,
+    /// The firmware source kind is not supported for this operation.
     #[error("firmware source is not supported: {0:?}")]
     UnsupportedFirmware(FirmwareKind),
+    /// The pin controller or requested resource is not available.
     #[error("device is not available")]
     NotAvailable,
+    /// The referenced pin does not exist.
     #[error("invalid pin: {0:?}")]
     InvalidPin(PinId),
+    /// The referenced pin group does not exist.
     #[error("invalid group: {0:?}")]
     InvalidGroup(GroupId),
+    /// The referenced pin function does not exist.
     #[error("invalid function: {0:?}")]
     InvalidFunction(FunctionId),
+    /// The function cannot be multiplexed onto the group.
     #[error("function {function:?} cannot mux group {group:?}")]
     InvalidMux {
+        /// Pin group requested for muxing.
         group: GroupId,
+        /// Function that cannot be muxed to the group.
         function: FunctionId,
     },
+    /// The referenced GPIO line does not exist.
     #[error("invalid GPIO line: {0:?}")]
     InvalidLine(GpioLineId),
+    /// The GPIO line is already requested by another owner.
     #[error("GPIO line is already requested: {0:?}")]
     LineBusy(GpioLineId),
+    /// The GPIO line must be requested before it can be used.
     #[error("GPIO line is not requested: {0:?}")]
     LineNotRequested(GpioLineId),
+    /// The requested pin configuration is invalid or unsupported.
     #[error("invalid pin configuration")]
     InvalidConfig,
+    /// The bounded GPIO IRQ event collection overflowed.
     #[error("IRQ event overflow")]
     IrqEventOverflow,
+    /// A driver-specific pin-control error.
     #[error("other error: {0}")]
-    Other(Box<dyn core::error::Error>),
+    Other(#[doc = "The underlying source error."] Box<dyn core::error::Error>),
 }
 
 impl PartialEq for PinctrlError {
@@ -80,6 +96,7 @@ impl fmt::Display for PinctrlMessageError {
 impl core::error::Error for PinctrlMessageError {}
 
 impl PinctrlError {
+    /// Creates an opaque driver-specific error from `message`.
     pub fn other(message: impl Into<String>) -> Self {
         Self::Other(Box::new(PinctrlMessageError(message.into())))
     }

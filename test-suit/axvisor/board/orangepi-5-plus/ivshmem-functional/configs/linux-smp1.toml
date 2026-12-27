@@ -13,7 +13,7 @@ ramdisk_path = "/guest/ivshmem/ballpick/linux/initramfs.cpio.gz"
 ramdisk_load_addr = 0x5000_0000
 cmdline = 'console=ttyS0,1500000 earlycon=uart8250,mmio32,0xfeb50000 rdinit=/init loglevel=8 HOME=/root USER=root HOSTNAME=linux-ivshmem'
 dtb_load_addr = 0x4000_0000
-memory_regions = [[0x4000_0000, 0x5000_0000, 0x7, 0]]
+memory_regions = [{ gpa = 0x4000_0000, size = 0x5000_0000 }]
 
 [devices]
 passthrough = []

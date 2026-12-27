@@ -46,9 +46,15 @@ identity。该行随后使用同一份 `test-suit/starryos/qemu/standard/build-a
 
 ### 1.3 并行与失败范围
 
-主 CI 为各组启用 `fail_fast`，执行器默认 `max_parallel=256`。一个矩阵行失败可能取消该组剩余行，但不会通过这一设置取消其他 caller 的矩阵；等待标签匹配的行也不意味着存在 256 台机器。
+主 CI 仅 Preflight 启用 `fail_fast`，Workspace、ArceOS、Starry、AxVisor 的独立矩阵行均继续运行并保留失败证据；执行器默认 `max_parallel=256`。等待标签匹配的行不意味着存在 256 台机器。预检失败仍阻止依赖它的测试组启动。
 
 已取消的兄弟行没有完成验证，不能和 success 一起计为通过。工作流级队列及取消旧 run 的机制见[事件与调度](events.md)，它们与这里的组内 fail-fast 是不同层次。
+
+矩阵行继续调度不表示同一 guest 可以带着失败继续执行。共享运行环境对任一非零 case
+结果执行 fail-stop，同一启动中的后续成员记为未运行。Starry system 用 `125` 表示清理
+或基础设施失败，区别于普通断言失败和 `124` 超时；namespace 回收成功不证明全局状态已恢复。
+AxVisor 在下一窗口开始前完成当前 owner 的收尾，即使失败的是 prerequisite；检查或收尾
+任一失败都会停止本次启动的后续成员。
 
 AxVisor 功能夜测关闭矩阵 fail-fast，GICv2、GICv3 压力测试以及原生 StarryOS、
 AxVisor+StarryOS、AxVisor+Linux 真机器人场景各使用独立矩阵行。每行有自己的
@@ -79,7 +85,7 @@ flowchart TD
     command -->|失败| failure[打印实际命令并返回原退出码]
 ```
 
-自托管预检确认 `rustc`、`cargo` 可用；KVM 行还检查 `/dev/kvm` 的读写权限。容器预检按 `container_preflight` 检查 Git、用户态 QEMU 和交叉编译器；它不等于已经执行了内核 QEMU 测试。
+KVM 行检查 `/dev/kvm` 的读写权限；容器行确认 `TGOSKITS_PREBUILT_CONTAINER=1` 并持久化 `safe.directory`（镜像内静态工具链在镜像构建阶段由 `container/check-env.sh` 统一校验）。
 
 `fetch_depth` 来自矩阵。配置中的 `full` 在 GitHub 托管环境使用完整历史，在自托管环境使用两层历史。Std 和 Clippy 使用 `incremental`，由 planner 按主工作流的 `CI_INCREMENTAL_FETCH_DEPTH` 展开为 50 层。
 
@@ -87,7 +93,7 @@ flowchart TD
 
 `Run command` 将 `matrix.command` 写入 runner 临时目录的脚本，用 `bash -e -o pipefail` 执行。脚本失败后打印展开后的命令并返回相同退出码，不把错误转换成绿色步骤。
 
-`SINCE_REF`、`STARRY_APK_REGION` 等通过环境变量传入。Wi-Fi 凭据仅在 `wifi_secrets=true` 的矩阵行提供；其他行显式取消这两个变量。`CLAW_API_KEY` 由调用者按工作流配置传入。调试时不要打印凭据，也不要把是否获得 secrets 当作机器隔离的证明。
+`SINCE_REF`、`STARRY_APK_REGION` 等通过环境变量传入。Wi-Fi 凭据仅在 `wifi_secrets=true` 的矩阵行提供；其他行显式取消这两个变量。调试时不要打印凭据，也不要把是否获得 secrets 当作机器隔离的证明。
 
 ### 2.3 artifact 与缓存
 

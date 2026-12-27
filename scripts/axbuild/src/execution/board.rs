@@ -32,6 +32,31 @@ pub(crate) struct BoardCaseBuildInfo {
     pub(crate) required_env: Vec<String>,
 }
 
+impl BoardCaseBuildInfo {
+    /// Test layouts may declare a board as either board/<model> or board-<model>.
+    /// A case suffix in the runtime filename would create a second board selector.
+    pub(crate) fn validate_board_selector(&self, suite: &Path) -> anyhow::Result<()> {
+        let mut parts = self.board_test_config_path.strip_prefix(suite)?.iter();
+        let model = match parts.next().and_then(|part| part.to_str()) {
+            Some("board") => parts.next().and_then(|part| part.to_str()),
+            Some(dir) => dir.strip_prefix("board-"),
+            None => None,
+        };
+        if let Some(model) = model {
+            ensure!(
+                !self
+                    .board_name
+                    .strip_prefix(model)
+                    .is_some_and(|tail| tail.starts_with('-')),
+                "invalid board selector in {}: use board-{model}.toml and select the case with \
+                 --test-case",
+                self.board_test_config_path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
 const BOARD_TEST_REQUIREMENTS_FILE: &str = "requirements.toml";
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,6 +76,35 @@ pub(crate) fn labeled_board_cases<T: BoardTestGroupInfo>(groups: Vec<T>) -> Vec<
     groups
         .into_iter()
         .map(|group| (group.name().to_string(), group.board_name().to_string()))
+        .collect()
+}
+
+/// Resolve a leaf name within one board, keeping full paths and member selectors intact.
+pub(crate) fn resolve_board_cases<T: BoardTestGroupInfo>(
+    groups: &[T],
+    board: &str,
+    cases: &[String],
+) -> anyhow::Result<Vec<String>> {
+    cases
+        .iter()
+        .map(|case| {
+            if case.contains('/') {
+                return Ok(case.clone());
+            }
+            let mut matches = groups
+                .iter()
+                .filter(|group| group.board_name() == board)
+                .map(BoardTestGroupInfo::name)
+                .filter(|name| name.rsplit('/').next() == Some(case.as_str()));
+            let Some(name) = matches.next() else {
+                return Ok(case.clone());
+            };
+            ensure!(
+                matches.next().is_none(),
+                "ambiguous board case `{case}` on `{board}`; use the full case path"
+            );
+            Ok(name.to_owned())
+        })
         .collect()
 }
 
@@ -371,15 +425,18 @@ impl<'a> BoardTestRunState<'a> {
             self.suite_name,
             group_label
         );
+        crate::progress::report(&group_label, "running", self.total);
         group_label
     }
 
     pub(crate) fn pass_group(&self, group_label: &str) {
+        crate::progress::report(group_label, "passed", self.total);
         println!("ok: {group_label}");
     }
 
     pub(crate) fn fail_group(&mut self, group_label: String, err: anyhow::Error) {
         eprintln!("failed: {}: {:#}", group_label, err);
+        crate::progress::report(&group_label, "failed", self.total);
         self.failed.push(group_label);
     }
 
@@ -389,6 +446,7 @@ impl<'a> BoardTestRunState<'a> {
             group_label,
             missing_env.join(", ")
         );
+        crate::progress::report(&group_label, "skipped", self.total);
         self.skipped.push(group_label);
     }
 

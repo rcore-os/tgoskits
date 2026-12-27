@@ -5,6 +5,11 @@ use alloc::{
     vec::Vec,
 };
 
+/// Splits a kernel command line into whitespace-separated tokens.
+///
+/// ASCII whitespace separates tokens outside double quotes, and double quotes
+/// toggle whitespace grouping. A quote pair at the start of a token or
+/// immediately after the first `=` is removed; no backslash escaping is applied.
 pub fn tokens(command_line: &str) -> Vec<String> {
     let bytes = command_line.as_bytes();
     let mut result = Vec::new();

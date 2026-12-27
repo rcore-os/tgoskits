@@ -1,50 +1,97 @@
 pub use ax_memory_addr::{PhysAddr, VirtAddr};
 
+/// One KiB in bytes.
 pub const KB: usize = 1024;
+/// One MiB in bytes.
 pub const MB: usize = 1024 * KB;
+/// One GiB in bytes.
 pub const GB: usize = 1024 * MB;
 
+/// Errors returned by page-table allocation, validation, mapping, and
+/// teardown operations.
 #[derive(thiserror::Error, Clone, PartialEq, Eq)]
 pub enum PagingError {
+    /// A required page-table frame could not be allocated.
     #[error("Memory allocation failed")]
     NoMemory,
+    /// An address or size did not satisfy the required alignment.
     #[error("Address alignment error: {details}")]
-    AlignmentError { details: &'static str },
+    AlignmentError {
+        /// Human-readable context for the failed alignment check.
+        details: &'static str,
+    },
+    /// The virtual range already contains an occupied mapping.
     #[error(
         "Mapping conflict: virtual address {vaddr:#x} already mapped to physical address \
          {existing_paddr:#x}"
     )]
     MappingConflict {
+        /// Conflicting virtual address.
         vaddr: VirtAddr,
+        /// Physical address already mapped at `vaddr`.
         existing_paddr: PhysAddr,
     },
+    /// Virtual or physical address arithmetic overflowed.
     #[error("Address overflow detected: {details}")]
-    AddressOverflow { details: &'static str },
+    AddressOverflow {
+        /// Human-readable context for the overflowing operation.
+        details: &'static str,
+    },
+    /// A mapping size was zero or otherwise invalid.
     #[error("Invalid mapping size: {details}")]
-    InvalidSize { details: &'static str },
+    InvalidSize {
+        /// Human-readable reason the size was rejected.
+        details: &'static str,
+    },
+    /// The page-table hierarchy contained an unexpected descriptor state.
     #[error("Page table hierarchy error: {details}")]
-    HierarchyError { details: &'static str },
+    HierarchyError {
+        /// Human-readable description of the hierarchy violation.
+        details: &'static str,
+    },
+    /// The requested virtual range was empty, reversed, overlapping, or not
+    /// aligned to mapping boundaries.
     #[error("Invalid address range: {details}")]
-    InvalidRange { details: &'static str },
+    InvalidRange {
+        /// Human-readable reason the range was rejected.
+        details: &'static str,
+    },
+    /// No occupied leaf covers the requested virtual address.
     #[error("Address not mapped")]
     NotMapped,
+    /// A prepared huge-split deposit no longer matches the observed block.
     #[error("Huge split deposit is stale for virtual address {vaddr:#x}")]
-    StaleHugeSplit { vaddr: VirtAddr },
+    StaleHugeSplit {
+        /// Virtual address whose huge-block mapping changed.
+        vaddr: VirtAddr,
+    },
+    /// A prepared map deposit no longer matches the observed table prefix.
     #[error("Page-table map deposit is stale for virtual address {vaddr:#x}")]
-    StaleMapDeposit { vaddr: VirtAddr },
+    StaleMapDeposit {
+        /// Virtual address whose page-table path changed.
+        vaddr: VirtAddr,
+    },
+    /// The platform cannot provide the invalidation domain required for a
+    /// safe break-before-make replacement.
     #[error("Break-before-make requires a confirmed translation domain")]
     BreakBeforeMakeDomainUnavailable,
+    /// Pre-make translation shootdown failed, so the old descriptor was kept.
     #[error("Break-before-make translation shootdown failed")]
     BreakBeforeMakeShootdownFailed,
+    /// A withdrawn huge-split child table still requires remote TLB
+    /// confirmation before its frames can be reused.
     #[error("Restored huge-split table requires remote TLB confirmation")]
     UnconfirmedHugeSplitRetirement,
 }
 
 impl PagingError {
+    /// Constructs an [`PagingError::AlignmentError`] with `msg` as context.
     pub fn alignment_error(msg: &'static str) -> Self {
         Self::AlignmentError { details: msg }
     }
 
+    /// Constructs a [`PagingError::MappingConflict`] for `vaddr` and its
+    /// existing physical mapping.
     pub fn mapping_conflict(vaddr: VirtAddr, existing_paddr: PhysAddr) -> Self {
         Self::MappingConflict {
             vaddr,
@@ -52,30 +99,37 @@ impl PagingError {
         }
     }
 
+    /// Constructs an [`PagingError::AddressOverflow`] with `msg` as context.
     pub fn address_overflow(msg: &'static str) -> Self {
         Self::AddressOverflow { details: msg }
     }
 
+    /// Constructs an [`PagingError::InvalidSize`] with `msg` as context.
     pub fn invalid_size(msg: &'static str) -> Self {
         Self::InvalidSize { details: msg }
     }
 
+    /// Constructs a [`PagingError::HierarchyError`] with `msg` as context.
     pub fn hierarchy_error(msg: &'static str) -> Self {
         Self::HierarchyError { details: msg }
     }
 
+    /// Constructs an [`PagingError::InvalidRange`] with `msg` as context.
     pub fn invalid_range(msg: &'static str) -> Self {
         Self::InvalidRange { details: msg }
     }
 
+    /// Constructs a [`PagingError::NotMapped`].
     pub fn not_mapped() -> Self {
         Self::NotMapped
     }
 
+    /// Constructs a [`PagingError::StaleHugeSplit`] for `vaddr`.
     pub fn stale_huge_split(vaddr: VirtAddr) -> Self {
         Self::StaleHugeSplit { vaddr }
     }
 
+    /// Constructs a [`PagingError::StaleMapDeposit`] for `vaddr`.
     pub fn stale_map_deposit(vaddr: VirtAddr) -> Self {
         Self::StaleMapDeposit { vaddr }
     }

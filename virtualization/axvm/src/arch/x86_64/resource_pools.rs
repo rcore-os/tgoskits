@@ -6,17 +6,16 @@ use axdevice_base::*;
 use crate::{AxVmResult, config::AxVMConfig};
 
 // Keep synthetic MMIO below the fixed ECAM and PCI root bridge windows.
-const AUTO_MMIO: core::ops::Range<u64> = 0x8000_0000..super::pci_config::PCI_ECAM_BASE;
+const AUTO_MMIO: core::ops::Range<u64> = 0x8000_0000..super::pci_config::PCI_MEMORY_BASE;
 const AUTO_PIO: core::ops::Range<u16> = 0x1000..0x5000;
 const AUTO_GSI: core::ops::Range<ControllerInputId> =
     ControllerInputId::new(5)..ControllerInputId::new(16);
 
 const _: () = {
     assert!(AUTO_MMIO.start < AUTO_MMIO.end);
-    assert!(AUTO_MMIO.end == super::pci_config::PCI_ECAM_BASE);
     assert!(
-        super::pci_config::PCI_ECAM_BASE + super::pci_config::PCI_ECAM_SIZE
-            <= super::pci_config::PCI_MEMORY_BASE
+        super::pci_config::PCI_MEMORY_BASE + super::pci_config::PCI_MEMORY_SIZE
+            <= super::pci_config::PCI_ECAM_BASE
     );
 };
 

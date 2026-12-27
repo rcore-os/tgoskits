@@ -1,7 +1,11 @@
 //! A live guest must observe another CPU's completed stage-two remap.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    num::NonZeroUsize,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
+use ax_alloc::{OwnedPages, PageRequest, PageSegment, UsageKind, global_allocator};
 use ax_cpu::{
     PhysAddr, VirtAddr,
     paging::{MappingFlags, PageTableEntry, Stage2Pte},
@@ -44,10 +48,21 @@ fn physical(address: usize) -> PhysAddr {
     ax_hal::mem::virt_to_phys(VirtAddr::from_usize(address))
 }
 
-fn page() -> ax_alloc::GlobalPage {
-    let mut page = ax_alloc::GlobalPage::alloc_contiguous(1, 4096).unwrap();
+/// Allocates one zeroed page that only this test owns.
+fn page() -> OwnedPages {
+    let request = PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global);
+    let mut page = global_allocator()
+        .allocate_pages(request)
+        .expect("stage-two test page");
     page.zero();
     page
+}
+
+/// Canonical block serving `pages`, cut at the requested page count.
+fn block(pages: &OwnedPages) -> PageSegment {
+    pages
+        .contiguous_segment()
+        .expect("a contiguous request is served by one real block")
 }
 
 pub fn run() {
@@ -61,12 +76,26 @@ pub fn run() {
     let old = page();
     let new = page();
     let access = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE;
+    let root_block = block(&root);
+    let middle_block = block(&middle);
+    let leaf_block = block(&leaf);
+    let old_block = block(&old);
+    let new_block = block(&new);
     // SAFETY: all pages are exclusively owned, aligned and zeroed. The only
     // concurrent writer is started after publishing this complete tree.
     unsafe {
-        old.start_vaddr().as_mut_ptr().cast::<u64>().write(0x123);
-        new.start_vaddr().as_mut_ptr().cast::<u64>().write(0x456);
-        root.start_vaddr()
+        old_block
+            .virtual_start
+            .as_mut_ptr()
+            .cast::<u64>()
+            .write(0x123);
+        new_block
+            .virtual_start
+            .as_mut_ptr()
+            .cast::<u64>()
+            .write(0x456);
+        root_block
+            .virtual_start
             .as_mut_ptr()
             .cast::<Stage2Pte>()
             .add(1)
@@ -75,31 +104,25 @@ pub fn run() {
                 access,
                 true,
             ));
-        root.start_vaddr()
+        root_block
+            .virtual_start
             .as_mut_ptr()
             .cast::<Stage2Pte>()
             .add(2)
-            .write(Stage2Pte::new_table(physical(
-                middle.start_vaddr().as_usize(),
-            )));
-        middle
-            .start_vaddr()
+            .write(Stage2Pte::new_table(middle_block.physical_start));
+        middle_block
+            .virtual_start
             .as_mut_ptr()
             .cast::<Stage2Pte>()
-            .write(Stage2Pte::new_table(physical(
-                leaf.start_vaddr().as_usize(),
-            )));
-        leaf.start_vaddr()
+            .write(Stage2Pte::new_table(leaf_block.physical_start));
+        leaf_block
+            .virtual_start
             .as_mut_ptr()
             .cast::<Stage2Pte>()
-            .write(Stage2Pte::new_page(
-                physical(old.start_vaddr().as_usize()),
-                access,
-                false,
-            ));
+            .write(Stage2Pte::new_page(old_block.physical_start, access, false));
     }
-    let leaf_address = leaf.start_vaddr().as_usize();
-    let replacement = physical(new.start_vaddr().as_usize());
+    let leaf_address = leaf_block.virtual_start.as_usize();
+    let replacement = new_block.physical_start;
     let updater = std::thread::spawn(move || {
         pin(1);
         READY.store(1, Ordering::Release);
@@ -134,13 +157,8 @@ pub fn run() {
     guest.system.cpacr_el1 = 3 << 20;
     // 39-bit IPA, starting at level one, 4-KiB granule, inner-shareable WB walks,
     // 40-bit output. The QEMU machine supplies 1 GiB of RAM below this limit.
-    let paging = ax_cpu::virtualization::Stage2Config::new(
-        physical(root.start_vaddr().as_usize()),
-        3,
-        39,
-        40,
-    )
-    .unwrap();
+    let paging =
+        ax_cpu::virtualization::Stage2Config::new(root_block.physical_start, 3, 39, 40).unwrap();
     assert_eq!(
         ax_cpu::virtualization::Stage2Config::new(paging.root() + 1, 3, 39, 40),
         Err(ax_cpu::virtualization::VirtualizationError::InvalidRoot)

@@ -1,4 +1,8 @@
 #![no_std]
+//! Portable PCIe configuration-space access and bus enumeration support.
+//!
+//! This crate wraps ECAM, Loongson, and controller-specific configuration
+//! layouts while exposing endpoint capabilities and MSI-X table helpers.
 
 extern crate alloc;
 

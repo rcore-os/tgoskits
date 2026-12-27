@@ -8,11 +8,16 @@ pub struct DeviceNumber {
 }
 
 impl DeviceNumber {
+    /// Device identifier with major and minor numbers both set to zero.
     pub const ZERO: Self = Self { major: 0, minor: 0 };
 
     const MAX_MAJOR: u32 = 0x0fff;
     const MAX_MINOR: u32 = 0x000f_ffff;
 
+    /// Creates a device identifier from a major and minor number.
+    ///
+    /// Returns an invalid-input error when `major` exceeds 4095 or `minor`
+    /// exceeds `0x0f_ffff`.
     pub fn new(major: u32, minor: u32) -> Ext4Result<Self> {
         if major > Self::MAX_MAJOR || minor > Self::MAX_MINOR {
             return Err(Ext4Error::invalid_input().with_operation("inode:device_number"));
@@ -23,10 +28,12 @@ impl DeviceNumber {
         })
     }
 
+    /// Returns the device major number.
     pub const fn major(self) -> u32 {
         self.major as u32
     }
 
+    /// Returns the device minor number.
     pub const fn minor(self) -> u32 {
         self.minor
     }

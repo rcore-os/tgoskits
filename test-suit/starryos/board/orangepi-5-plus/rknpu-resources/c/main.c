@@ -39,6 +39,7 @@ struct prime_handle {
 #define MEM_MAP _IOWR('d', 0x43, struct mem_map)
 #define MEM_DESTROY _IOWR('d', 0x44, struct mem_destroy)
 #define PRIME_EXPORT _IOWR('d', 0x2d, struct prime_handle)
+#define PRIME_IMPORT _IOWR('d', 0x2e, struct prime_handle)
 
 static const char *phase;
 
@@ -122,10 +123,21 @@ static void owner_lifetime(void)
     require(syscall(SYS_ioctl, owner, PRIME_EXPORT, &exported) == 0, "PRIME export");
     destroy(owner, mapped_handle);
     destroy(owner, exported_handle);
+
+    /* librknnrt resolves a PRIME import with a handle-only MEM_CREATE.
+     * Its backing remains charged to the exporter until the final reference. */
+    struct prime_handle imported = {.fd = exported.fd};
+    require(syscall(SYS_ioctl, independent, PRIME_IMPORT, &imported) == 0, "PRIME import");
+    struct mem_create query = {.handle = imported.handle};
+    require(syscall(SYS_ioctl, independent, MEM_CREATE, &query) == 0, "query imported handle");
+    require(query.handle == imported.handle && query.size == PAGE_BYTES && query.sram_size == 0,
+            "imported backing geometry");
     require(*mapping == 0x73514a29, "mapping survives handle destroy");
     expect_quota(owner, PAGE_BYTES);
     /* Each independent backing releases exactly one slot at its final drop. */
     close_fd(exported.fd);
+    expect_quota(owner, PAGE_BYTES);
+    destroy(independent, imported.handle);
     create_page(owner);
     expect_quota(owner, PAGE_BYTES);
     require(syscall(SYS_munmap, mapping, PAGE_BYTES) == 0, "munmap");

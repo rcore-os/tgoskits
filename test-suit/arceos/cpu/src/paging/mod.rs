@@ -194,13 +194,17 @@ fn check_stage2_permissions() {
             "stage-2 write permission roundtrip"
         );
     }
-    for memory in [
-        MappingFlags::empty(),
-        MappingFlags::DEVICE,
-        MappingFlags::UNCACHED,
+    // Decode the hardware fields independently. A round trip through the
+    // same encoder and decoder cannot detect an incorrect shareability domain.
+    for (memory, mem_attr, shareability) in [
+        (MappingFlags::empty(), 0b1111, 0b11),
+        (MappingFlags::DEVICE, 0, 0b10),
+        (MappingFlags::UNCACHED, 0b0101, 0b11),
     ] {
         let requested = MappingFlags::READ | MappingFlags::WRITE | memory;
         let entry = Stage2Pte::new_page(physical, requested, false);
+        assert_eq!((entry.bits() >> 2) & 0xf, mem_attr, "stage-2 MemAttr");
+        assert_eq!((entry.bits() >> 8) & 3, shareability, "stage-2 SH");
         assert_eq!(
             entry.config(false),
             requested,

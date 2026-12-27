@@ -10,19 +10,19 @@ license = "Apache-2.0"
 
 [dependencies]
 ax-cpu = { workspace = true, features = ["fp-simd", "uspace"] }
-bitflags = "2.6"
-bytemuck = "1.24"
-cfg-if = "1"
-derive_more = { version = "2.0", default-features = false, features = ["full"] }
+bitflags.workspace = true
+bytemuck = { workspace = true, default-features = true }
+cfg-if.workspace = true
+derive_more.workspace = true
 event-listener = { version = "5.4", default-features = false }
 ax-runtime.workspace = true
 linux-raw-sys = { version = "0.12", default-features = false, features = [
     "general",
     "no_std",
 ] }
-log = "0.4"
+log.workspace = true
 starry-vm = { workspace = true }
-strum = { version = "0.27", default-features = false, features = ["derive"] }
+strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
 [dev-dependencies]

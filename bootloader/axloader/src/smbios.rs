@@ -1,3 +1,5 @@
+//! Minimal SMBIOS Type 1 system-information parsing.
+
 extern crate alloc;
 
 use alloc::string::{String, ToString};

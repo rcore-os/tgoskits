@@ -110,6 +110,95 @@ fn test_irq_wait_cell() {
     assert!(!cell.is_pending());
 }
 
+fn test_irq_completion_handoff() {
+    use ax_std::os::arceos::{
+        api::time::ax_monotonic_time,
+        task::{
+            sched::{RtPriority, SchedulePolicy},
+            sync::{Semaphore, SemaphoreError, WaitOrder, irq::IrqWorkerWaiter},
+            thread::{ThreadState, current::current_thread_handle},
+            time::{
+                MonotonicDeadline,
+                hard_timer::{
+                    HardKernelTimerAction, HardKernelTimerCallback,
+                    register_hard_restartable_kernel_timer,
+                },
+            },
+        },
+        thread::builder,
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let event = Arc::new(IrqWaitCell::new());
+    let records = Arc::new(Semaphore::with_order_bounded(0, 2, WaitOrder::Fifo).unwrap());
+    let permits = Arc::new(Semaphore::with_order(0, WaitOrder::Priority));
+    let worker = {
+        let event = event.clone();
+        let records = records.clone();
+        let permits = permits.clone();
+        builder("irq-completion-worker".into())
+            .spawn(move || {
+                let waiter = IrqWorkerWaiter::new(current_thread_handle().unwrap().wake_handle());
+                assert!(!waiter.wait_timeout(&event, TIMEOUT).unwrap());
+                while records.try_down().unwrap() {
+                    permits.up().unwrap();
+                }
+            })
+            .unwrap()
+    };
+    let receiver = {
+        let permits = permits.clone();
+        builder("irq-rt-receiver".into())
+            .policy(SchedulePolicy::fifo(RtPriority::new(60).unwrap()))
+            .spawn(move || {
+                let deadline = MonotonicDeadline::from_duration(ax_monotonic_time() + TIMEOUT);
+                for _ in 0..2 {
+                    permits.down_until(deadline).unwrap();
+                }
+            })
+            .unwrap()
+    };
+    let start = ax_monotonic_time();
+    while worker.state() != ThreadState::Blocked || receiver.state() != ThreadState::Blocked {
+        assert!(
+            ax_monotonic_time() - start < TIMEOUT,
+            "IRQ consumers did not park"
+        );
+        thread::yield_now();
+    }
+
+    let full = Arc::new(AtomicBool::new(false));
+    let irq_full = full.clone();
+    // SAFETY: The callback uses only three bounded FIFO releases, an atomic
+    // store and one prebound IRQ notification. The timer service reclaims
+    // all captured references in task context.
+    let callback = unsafe {
+        HardKernelTimerCallback::new(std::boxed::Box::new(move |_| {
+            let accepted = scheduler::runtime::task_runtime::in_hard_irq()
+                && records.up().is_ok()
+                && records.up().is_ok();
+            irq_full.store(
+                accepted && records.up() == Err(SemaphoreError::CountOverflow),
+                Ordering::Release,
+            );
+            event.notify();
+            HardKernelTimerAction::Complete
+        }))
+    };
+    register_hard_restartable_kernel_timer(
+        MonotonicDeadline::from_duration(ax_monotonic_time() + Duration::from_millis(5)),
+        callback,
+    )
+    .unwrap();
+    assert_eq!(worker.join().unwrap(), 0);
+    assert_eq!(receiver.join().unwrap(), 0);
+    assert!(
+        full.load(Ordering::Acquire),
+        "IRQ completion capacity was not enforced"
+    );
+    assert!(!permits.try_down().unwrap(), "unexpected extra completion");
+}
+
 fn test_yielding() {
     let finished = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::with_capacity(NUM_TASKS);
@@ -205,6 +294,7 @@ fn test_wait_queue() {
 pub fn run() -> crate::TestResult {
     test_first_thread_entry();
     test_irq_wait_cell();
+    test_irq_completion_handoff();
     test_yielding();
     test_sleep();
     test_wait_queue();

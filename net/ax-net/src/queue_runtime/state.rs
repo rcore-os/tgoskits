@@ -37,16 +37,28 @@ pub struct NetQueueIdentity {
 /// `irq_to_poll_remote_wake` never exceeds `irq`) from one snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NetQueueStats {
+    /// Non-spurious hard-IRQ callbacks observed for this group.
     pub irq: u64,
+    /// Transitions from idle to scheduled.
     pub schedule: u64,
+    /// Scheduling attempts coalesced into an already scheduled or polling group.
     pub missed: u64,
+    /// Poll rounds claimed by the owner CPU.
     pub poll_batches: u64,
+    /// Poll rounds that stopped after exhausting the per-class or CPU budget.
     pub budget_exhaustion: u64,
+    /// Hard-IRQ callbacks reported as spurious by the driver.
     pub spurious: u64,
+    /// Hard-IRQ callbacks where the driver deferred probing for later.
     pub probe_deferred: u64,
+    /// Rearm attempts that found work pending instead of entering idle.
     pub rearm_race: u64,
+    /// CPU that most recently handled a non-spurious hard IRQ, or `None`
+    /// before the first.
     pub last_irq_cpu: Option<usize>,
+    /// CPU that most recently claimed a poll round, or `None` before the first.
     pub last_poll_cpu: Option<usize>,
+    /// Number of interrupts delivered on a CPU other than the group's owner.
     pub irq_to_poll_remote_wake: u64,
     /// Frames dropped on this group's RX path; never reset.
     ///

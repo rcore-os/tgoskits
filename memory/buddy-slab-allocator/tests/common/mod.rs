@@ -1,69 +1,94 @@
 #![allow(dead_code)]
 
 use core::{
-    panic::Location,
     ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
 };
 use std::{
-    alloc::{Layout, alloc, dealloc},
+    alloc::{Layout, alloc_zeroed, dealloc},
     cell::Cell,
     sync::{Mutex, MutexGuard, OnceLock},
 };
 
-use ax_sync::interface::{AcquireResult, ContextState, LockMetadata};
 use buddy_slab_allocator::{
-    AllocError, GlobalAllocator, PerCpuSlab, SlabPoolTrait, interface::BuddySlabIf,
+    AllocError, BuddyAllocator, GlobalAllocator, ManagedSection, PerCpuSlab, SlabPoolTrait,
+    interface::BuddySlabIf,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
 /// Spin-lock backend for host test binaries; the kernel runtime links the real one.
 struct HostSpinOps;
 
-#[ax_crate_interface::impl_interface]
-impl ax_sync::interface::SpinOps for HostSpinOps {
-    fn acquire(
-        locked: &AtomicBool,
-        _metadata: &LockMetadata,
-        _lock_addr: usize,
-        _context: u8,
-        _subclass: u32,
-        _caller: &'static Location<'static>,
-    ) -> ContextState {
-        while locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+use ax_sync::spin::{RawSpinOps, SpinOps, SpinRequest, SpinState, SpinStorage};
+
+// SAFETY: this host fixture uses atomics for exclusive access and supplies
+// no kernel scheduling or IRQ operations. Every success is paired with one
+// Release store, using the same originating host thread's acquisition token.
+#[ax_sync::impl_extern_trait]
+unsafe impl SpinOps for HostSpinOps {
+    fn init(_: &mut SpinStorage) {}
+
+    fn lock(req: SpinRequest<'_>) -> SpinState {
+        while !try_host_spin(req.storage()) {
             core::hint::spin_loop();
         }
-        ContextState::new(0, 0)
+        host_spin_state(&req)
     }
 
-    fn try_acquire(
-        locked: &AtomicBool,
-        _metadata: &LockMetadata,
-        _lock_addr: usize,
-        _context: u8,
-        _subclass: u32,
-        _caller: &'static Location<'static>,
-    ) -> AcquireResult {
-        let acquired = locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok();
-        AcquireResult::new(acquired, ContextState::new(0, 0))
+    fn try_lock(req: SpinRequest<'_>) -> Option<SpinState> {
+        try_host_spin(req.storage()).then(|| host_spin_state(&req))
     }
 
-    fn release(locked: &AtomicBool, _lock_addr: usize, _context: u8, _state: ContextState) {
-        locked.store(false, Ordering::Release);
+    unsafe fn unlock(storage: &SpinStorage, state: SpinState) {
+        release_host_spin(storage, state);
     }
 
-    fn force_release(locked: &AtomicBool, _lock_addr: usize, _context: u8) {
-        locked.store(false, Ordering::Release);
+    fn is_locked(storage: &SpinStorage) -> bool {
+        host_spin_word(storage).load(Ordering::Acquire)
     }
 
-    fn is_locked(locked: &AtomicBool) -> bool {
-        locked.load(Ordering::Acquire)
+    fn destroy(_: &mut SpinStorage) {}
+}
+
+// SAFETY: this host atomic operation does not change execution context.
+// The same word excludes all raw and ordinary contenders.
+#[ax_sync::impl_extern_trait]
+unsafe impl RawSpinOps for HostSpinOps {
+    unsafe fn lock_raw(req: SpinRequest<'_>) -> SpinState {
+        while !try_host_spin(req.storage()) {
+            core::hint::spin_loop();
+        }
+        host_spin_state(&req)
     }
+
+    unsafe fn try_lock_raw(req: SpinRequest<'_>) -> Option<SpinState> {
+        try_host_spin(req.storage()).then(|| host_spin_state(&req))
+    }
+
+    unsafe fn unlock_raw(storage: &SpinStorage, state: SpinState) {
+        release_host_spin(storage, state);
+    }
+}
+
+fn host_spin_word(storage: &SpinStorage) -> &AtomicBool {
+    // SAFETY: this provider never replaces its const-ready atomic word.
+    unsafe { storage.native() }
+}
+
+fn try_host_spin(storage: &SpinStorage) -> bool {
+    host_spin_word(storage)
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+}
+
+fn host_spin_state(_req: &SpinRequest<'_>) -> SpinState {
+    SpinState::new(())
+}
+
+fn release_host_spin(storage: &SpinStorage, state: SpinState) {
+    // SAFETY: this provider always returns a unit token.
+    unsafe { state.take::<()>() };
+    host_spin_word(storage).store(false, Ordering::Release);
 }
 
 thread_local! {
@@ -73,8 +98,17 @@ thread_local! {
 const TEST_PAGE_SIZE: usize = 0x1000;
 const MAX_TEST_CPUS: usize = 64;
 
-fn lowmem_map(vaddr: usize) -> usize {
-    vaddr & 0x0FFF_FFFF
+/// Deterministic direct-map fixture for the host heap.
+///
+/// `virt_to_phys(v) == v + FIXTURE_PHYS_DELTA` is linear and injective, so
+/// distinct host regions keep distinct physical spans. The delta is page aligned
+/// but not 2 MiB aligned, which keeps the physical and virtual base offsets
+/// different: alignment tests cannot pass by treating both address spaces as
+/// identical.
+const FIXTURE_PHYS_DELTA: usize = 0x1234_5000;
+
+fn direct_map(vaddr: usize) -> usize {
+    vaddr.wrapping_add(FIXTURE_PHYS_DELTA)
 }
 
 /// Declare before test allocators so their Drop runs while the lock is held.
@@ -150,7 +184,7 @@ struct TestBuddySlabIf;
 #[ax_crate_interface::impl_interface]
 impl BuddySlabIf for TestBuddySlabIf {
     fn virt_to_phys(vaddr: usize) -> usize {
-        lowmem_map(vaddr)
+        direct_map(vaddr)
     }
 
     fn slab_pool() -> &'static dyn SlabPoolTrait {
@@ -174,7 +208,10 @@ pub struct HostRegion {
 impl HostRegion {
     pub fn new(size: usize, align: usize) -> Self {
         let layout = Layout::from_size_align(size, align).unwrap();
-        let ptr = unsafe { alloc(layout) };
+        // SAFETY: a nonempty, valid layout is retained for Drop. Initialize
+        // all bytes before exposing the backing storage as a byte slice.
+        assert_ne!(layout.size(), 0);
+        let ptr = unsafe { alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "host alloc failed");
         Self { ptr, layout }
     }
@@ -254,5 +291,32 @@ pub fn nonnull_from_addr(addr: usize) -> NonNull<u8> {
 }
 
 pub fn virt_to_phys(vaddr: usize) -> usize {
-    lowmem_map(vaddr)
+    direct_map(vaddr)
+}
+
+/// The managed section whose heap was carved out of `region`.
+///
+/// `section(index)` reports physical address order, so tests that mean "this
+/// region's section" have to look it up by span instead of by index.
+pub fn buddy_section_in<const PAGE_SIZE: usize>(
+    buddy: &BuddyAllocator<PAGE_SIZE>,
+    region: &HostRegion,
+) -> ManagedSection {
+    let (region_start, region_end) = (region.addr(), region.addr() + region.len());
+    (0..buddy.section_count())
+        .filter_map(|index| buddy.section(index))
+        .find(|section| region_start <= section.start && section.start < region_end)
+        .expect("region has no managed section")
+}
+
+/// The managed section whose heap was carved out of `region`.
+pub fn global_section_in<const PAGE_SIZE: usize>(
+    allocator: &GlobalAllocator<PAGE_SIZE>,
+    region: &HostRegion,
+) -> ManagedSection {
+    let (region_start, region_end) = (region.addr(), region.addr() + region.len());
+    (0..allocator.managed_section_count())
+        .filter_map(|index| allocator.managed_section(index))
+        .find(|section| region_start <= section.start && section.start < region_end)
+        .expect("region has no managed section")
 }

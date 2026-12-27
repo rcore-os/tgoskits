@@ -68,7 +68,7 @@ int main(void) {
 
     struct sockaddr_in loopback = {
         .sin_family = AF_INET,
-        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+        .sin_addr.s_addr = htonl(0x7f000002),
     };
     errno = 0;
     ssize_t sent = sendto(fd, &request, sizeof(request), 0,
@@ -108,7 +108,7 @@ int main(void) {
         CHECK(reply.header.un.echo.sequence == request.header.un.echo.sequence,
               "echo reply preserves the request sequence");
         CHECK(source.sin_family == AF_INET &&
-                  source.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+                  source.sin_addr.s_addr == loopback.sin_addr.s_addr,
               "echo reply source is IPv4 loopback");
 
         int received_ttl = 0;

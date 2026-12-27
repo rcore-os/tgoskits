@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Global panic ownership, backtrace claiming, and oops-path tracking.
+
 #![no_std]
 
 #[cfg(test)]
@@ -32,11 +34,15 @@ static OOPS_IN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
 /// `Concurrent` means another CPU already owns the panic main path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PanicDisposition {
+    /// This CPU claimed the global panic main path.
     Primary,
+    /// This CPU re-entered panic after already claiming the main path.
     Recursive,
+    /// Another CPU already owns the panic main path.
     Concurrent,
 }
 
+/// RAII guard marking an oops or panic-like scope as active until drop.
 #[must_use]
 pub struct OopsGuard;
 

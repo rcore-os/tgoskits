@@ -5,7 +5,7 @@ use ax_cpu::{
     paging::{DescriptorFlags, PageTableEntry, Pte},
 };
 
-use crate::mem::{MemAttributes, PteConfig};
+use crate::mem::{MemoryCache, PteConfig};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
@@ -32,10 +32,10 @@ impl PageTableEntry for Entry {
         flags.set(DescriptorFlags::PLVL | DescriptorFlags::PLVH, config.lower);
         flags.set(DescriptorFlags::GH, is_huge || config.global);
         flags.set(DescriptorFlags::G, is_huge && config.global);
-        flags |= match config.mem_attr {
-            MemAttributes::Device => DescriptorFlags::empty(),
-            MemAttributes::Normal | MemAttributes::PerCpu => DescriptorFlags::MATL,
-            MemAttributes::Uncached => DescriptorFlags::MATH,
+        flags |= match config.cache {
+            MemoryCache::Device => DescriptorFlags::empty(),
+            MemoryCache::Normal => DescriptorFlags::MATL,
+            MemoryCache::Uncached => DescriptorFlags::MATH,
         };
         Self(Pte::from_parts(paddr, flags))
     }
@@ -56,12 +56,12 @@ impl PageTableEntry for Entry {
             flags.contains(DescriptorFlags::GH)
         };
         let memory_type = flags & (DescriptorFlags::MATL | DescriptorFlags::MATH);
-        let mem_attr = if memory_type.is_empty() {
-            MemAttributes::Device
+        let cache = if memory_type.is_empty() {
+            MemoryCache::Device
         } else if memory_type.bits() == DescriptorFlags::MATH.bits() {
-            MemAttributes::Uncached
+            MemoryCache::Uncached
         } else {
-            MemAttributes::Normal
+            MemoryCache::Normal
         };
         PteConfig {
             read: self.present() && !flags.contains(DescriptorFlags::NR),
@@ -70,7 +70,7 @@ impl PageTableEntry for Entry {
             lower: flags.contains(DescriptorFlags::PLVL | DescriptorFlags::PLVH),
             dirty: flags.contains(DescriptorFlags::D),
             global,
-            mem_attr,
+            cache,
         }
     }
 

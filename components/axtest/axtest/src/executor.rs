@@ -46,6 +46,7 @@ impl AxTestExecutor for InlineExecutor {
 
 const MAX_EXECUTORS: usize = 16;
 
+/// Fluent builder for executor registration, filtering, printing, and test runs.
 #[derive(Clone)]
 pub struct AxTestInitBuilder {
     default_executor_name: &'static str,

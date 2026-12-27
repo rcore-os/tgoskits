@@ -14,7 +14,7 @@ bios_load_addr = 0x8000
 kernel_path = "arceos-x86_64.bin"
 kernel_load_addr = 0x20_0000
 memory_regions = [
-    [0x0000_0000, 0x100_0000, 0x7, 1],
+    { gpa = 0x0000_0000, size = 0x100_0000 },
 ]
 
 # COM1, IOAPIC, and PIT are supplied by the x86 machine profile.

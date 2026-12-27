@@ -1,4 +1,4 @@
-features = ["ax-driver/nvme", "web-ui"]
+features = ["ax-driver/nvme", "web-ui", "ram-aperture-test"]
 log = "Info"
 target = "aarch64-unknown-none-softfloat"
 max_cpu_num = 4

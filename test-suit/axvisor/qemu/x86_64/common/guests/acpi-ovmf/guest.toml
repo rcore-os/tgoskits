@@ -17,8 +17,8 @@ uefi_firmware_path = "${workspace}/tmp/axbuild/axvisor/qemu-x86-functional/OVMF_
 bios_load_addr = 0xffc0_0000
 cmdline = "console=ttyS0 rdinit=/init devtmpfs.mount=1 loglevel=7 nox2apic no_timer_check initcall_blacklist=ahci_pci_driver_init axvisor.acpi_case=ovmf"
 memory_regions = [
-  [0x0000_0000, 0x2000_0000, 0x7, 0],
-  [0xffc0_0000, 0x0040_0000, 0x7, 0],
+  { gpa = 0x0000_0000, size = 0x2000_0000 },
+  { gpa = 0xffc0_0000, size = 0x0040_0000 },
 ]
 
 [devices]

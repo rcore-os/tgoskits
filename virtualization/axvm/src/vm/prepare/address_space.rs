@@ -2,9 +2,8 @@
 
 use std::{ops::Range, vec::Vec};
 
-use axdevice::{DeviceNodeKind, DirectMapping};
+use axdevice::{DeviceNodeId, DeviceNodeKind, DeviceRuntime, DirectMapping};
 use axdevice_base::Resource;
-use axvm_types::HostDeviceAssignment;
 
 use super::super::*;
 use crate::{
@@ -12,28 +11,38 @@ use crate::{
     layout::{GuestOwnedRegion, VmRegionKind, build_address_layout},
 };
 
+pub(crate) enum HostMappingInstall {
+    Immediate,
+    #[cfg(target_arch = "x86_64")]
+    OnFirstFault,
+}
+
 impl AxVMResources {
     pub(crate) fn prepare_guest_address_space(
         &mut self,
-        vm_id: usize,
+        key: VmKey,
         config: &AxVMConfig,
         architecture_regions: &[GuestOwnedRegion],
-        direct_mappings: &[DirectMapping],
+        devices: &DeviceRuntime,
+        install: HostMappingInstall,
     ) -> AxVmResult {
+        let direct_mappings = devices.direct_mappings();
         self.validate_guest_dtb(config)?;
         let mut owned_regions = self.guest_owned_regions(config);
         owned_regions.extend_from_slice(architecture_regions);
-        // Direct-mapped BAR ranges must punch holes in passthrough space:
-        // the stage-2 update port maps them to the backing HPA directly, so
-        // the identity window must not claim those GPAs.
-        owned_regions.extend(direct_mappings.iter().map(|mapping| {
+        // Dynamic BAR mappings and static device assignments are disjoint:
+        // the owner maps BARs to their backing HPA directly, so
+        // static mappings must not claim those GPAs.
+        owned_regions.extend(direct_mappings.iter().map(|(_, mapping)| {
             GuestOwnedRegion::new(
                 mapping.gpa_base() as usize,
                 mapping.size() as usize,
                 VmRegionKind::Reserved,
             )
         }));
-        self.map_guest_address_space(vm_id, config, &owned_regions, direct_mappings)
+        self.map_guest_address_space(key, config, &owned_regions, direct_mappings)?;
+        self.defer_host_windows = !matches!(install, HostMappingInstall::Immediate);
+        Ok(())
     }
 
     fn validate_guest_dtb(&self, config: &AxVMConfig) -> AxVmResult {
@@ -50,10 +59,10 @@ impl AxVMResources {
 
     fn map_guest_address_space(
         &mut self,
-        vm_id: usize,
+        key: VmKey,
         config: &AxVMConfig,
         owned_regions: &[GuestOwnedRegion],
-        direct_mappings: &[DirectMapping],
+        direct_mappings: &[(DeviceNodeId, DirectMapping)],
     ) -> AxVmResult {
         let graph = self.planned_devices().graph();
         // Direct-mapped BAR ranges leave the emulated trap registration:
@@ -61,7 +70,7 @@ impl AxVMResources {
         // instead of VM exits.
         let mut direct_ranges = direct_mappings
             .iter()
-            .map(|mapping| mapping.gpa_base()..mapping.gpa_base() + mapping.size())
+            .map(|(_, mapping)| mapping.gpa_base()..mapping.gpa_base() + mapping.size())
             .collect::<Vec<_>>();
         let emulated_resources = graph
             .nodes()
@@ -81,54 +90,32 @@ impl AxVMResources {
             })
             .flat_map(|resource| split_emulated_range(resource, &mut direct_ranges))
             .collect::<Vec<_>>();
-        let passthrough_devices = graph
-            .host_mappings()
-            .map(|mapping| {
-                Ok(HostDeviceAssignment {
-                    name: std::string::String::new(),
-                    base_gpa: usize::try_from(mapping.guest_base()).map_err(|_| {
-                        AxVmError::invalid_config("planned passthrough GPA does not fit usize")
-                    })?,
-                    base_hpa: usize::try_from(mapping.host_base()).map_err(|_| {
-                        AxVmError::invalid_config("planned passthrough HPA does not fit usize")
-                    })?,
-                    length: usize::try_from(mapping.length()).map_err(|_| {
-                        AxVmError::invalid_config("planned passthrough length does not fit usize")
-                    })?,
-                })
-            })
-            .collect::<AxVmResult<Vec<_>>>()?;
         let address_layout = build_address_layout(
-            config.address_space_policy(),
             VM_ASPACE_BASE,
             stage2_guest_address_space_size(self.nested_paging.gpa_bits),
-            &passthrough_devices,
-            &[],
+            graph.host_mappings(),
             owned_regions,
             &emulated_resources,
         )?;
 
+        // Check the final page-rounded HPA intervals before reserving or
+        // publishing any static host mapping.
         for mapping in address_layout.mappings() {
-            debug!(
-                "VM[{vm_id}] stage2 {:?}: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {:?}",
-                mapping.kind,
-                mapping.gpa.as_usize(),
-                mapping.gpa.as_usize() + mapping.size,
-                mapping.hpa.as_usize(),
-                mapping.hpa.as_usize() + mapping.size,
-                mapping.flags
-            );
-            self.address_space
-                .lock_irqsave()
-                .map_linear(mapping.gpa, mapping.hpa, mapping.size, mapping.flags)
-                .map_err(|error| AxVmError::from_addrspace("map guest address space", error))?;
+            crate::host::arceos::exclude_allocator_ram(mapping.hpa.as_usize(), mapping.size)?;
         }
-        // Direct device mappings were installed through the stage-2 update
-        // port when their endpoints bound; their GPA ranges were excluded
-        // from the emulated registration above, so nothing else claims them.
-        for mapping in direct_mappings {
+        // Reserve all host ports and physical pages, including deferred windows.
+        self.host_access = Some(HostAccess::reserve_mappings(
+            key,
+            &address_layout,
+            config.pass_through_ports(),
+        )?);
+        self.address_layout = Some(address_layout);
+        let vm_id = key.vm_id();
+        // The owner may later install these direct mappings when the guest
+        // enables BAR decoding. Nothing else claims these apertures.
+        for (_, mapping) in direct_mappings {
             info!(
-                "VM[{vm_id}] stage2 direct mapping: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {} {}",
+                "VM[{vm_id}] stage2 direct aperture: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {} {}",
                 mapping.gpa_base(),
                 mapping.gpa_base() + mapping.size(),
                 mapping.hpa_base(),
@@ -137,8 +124,6 @@ impl AxVMResources {
                 if mapping.writable() { "rw" } else { "ro" }
             );
         }
-        self.address_layout = Some(address_layout);
-
         Ok(())
     }
 

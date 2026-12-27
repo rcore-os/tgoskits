@@ -3,7 +3,8 @@ use core::{num::NonZeroUsize, ptr::NonNull};
 use mbarrier::mb;
 
 use crate::{
-    DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDirection, DmaDomainId, DmaError, DmaMapHandle,
+    DirectWindows, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDirection, DmaDomainId,
+    DmaError, DmaMapHandle,
 };
 
 cfg_if::cfg_if! {
@@ -16,7 +17,14 @@ cfg_if::cfg_if! {
     }
 }
 
+/// Platform backend contract for DMA allocation, translation, and cache
+/// maintenance.
+///
+/// Implementations serve one address domain. `DeviceDma` validates returned
+/// addresses against device constraints and chooses the coherent or
+/// non-coherent path before delegating to this backend.
 pub trait DmaOp: Sync + Send + 'static {
+    /// Returns the allocation page size in bytes used by this backend.
     fn page_size(&self) -> usize;
 
     /// Identity of the device address space implemented by this backend.
@@ -26,6 +34,19 @@ pub trait DmaOp: Sync + Send + 'static {
     /// IOMMU domain while its backend still returns physical addresses.
     fn domain_id(&self) -> DmaDomainId {
         DmaDomainId::Direct
+    }
+
+    /// Returns the bound direct windows and constraints for physical placement.
+    ///
+    /// The effective constraints may only be narrower than the supplied
+    /// constraints. Absence of verified windows is an error, not identity.
+    /// This method does not retain backing memory or grant DMA access.
+    fn direct_placement(
+        &self,
+        _size: NonZeroUsize,
+        _constraints: DmaConstraints,
+    ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
+        Err(DmaError::MappingFailed)
     }
 
     /// Allocates a device-visible contiguous DMA address range.
@@ -65,9 +86,16 @@ pub trait DmaOp: Sync + Send + 'static {
         unsafe { self.alloc_contiguous(constraints, layout) }.ok_or(DmaError::NoMemory)
     }
 
+    /// A backend that allocated the storage itself publishes its release record
+    /// through `DmaAllocHandle::new_contiguous_physical_with_owner` and takes it
+    /// back here with `DmaAllocHandle::into_backend_owner`. Dropping a handle
+    /// neither releases storage nor proves that the device stopped using it, so
+    /// this method is the only release path.
+    ///
     /// # Safety
     ///
-    /// Must be paired with `alloc_contiguous`.
+    /// Must be paired with `alloc_contiguous`. The device must no longer own the
+    /// buffer.
     unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle);
 
     /// Releases an allocation only after device translations are invalidated.
@@ -118,11 +146,15 @@ pub trait DmaOp: Sync + Send + 'static {
         unsafe { self.alloc_coherent(constraints, layout) }.ok_or(DmaError::NoMemory)
     }
 
+    /// Releases an allocation previously returned by `alloc_coherent` and
+    /// restores the backend's normal mapping state.
+    ///
     /// # Safety
     ///
     /// Must be paired with `alloc_coherent`. The handle is consumed even when
     /// this operation fails. On failure the implementation must quarantine the
-    /// allocation instead of returning its storage to the allocator.
+    /// allocation instead of returning its storage to the allocator. A stored
+    /// release record is taken back here, as in `dealloc_contiguous`.
     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError>;
 
     /// Maps an existing caller-owned buffer for streaming DMA.
@@ -139,9 +171,15 @@ pub trait DmaOp: Sync + Send + 'static {
         direction: DmaDirection,
     ) -> Result<DmaMapHandle, DmaError>;
 
+    /// A backend that created bounce storage or a translation for the mapping
+    /// publishes its release record through `DmaMapHandle::new_with_owner` and
+    /// takes it back here with `DmaMapHandle::into_backend_owner`. Dropping a
+    /// handle neither unmaps the range nor proves that the device stopped.
+    ///
     /// # Safety
     ///
-    /// Must be paired with `map_streaming`.
+    /// Must be paired with `map_streaming`. The device must no longer own the
+    /// mapping.
     unsafe fn unmap_streaming(&self, handle: DmaMapHandle);
 
     /// Unmaps a streaming buffer and synchronizes device TLB invalidation.
@@ -151,6 +189,7 @@ pub trait DmaOp: Sync + Send + 'static {
     /// avoid mapping borrowed source pages directly unless invalidation
     /// cannot fail while those pages are reachable: safe streaming mappings
     /// release the source borrow after drop, including this error path.
+    /// A stored release record is taken back here, as in `unmap_streaming`.
     ///
     /// # Safety
     ///
@@ -160,22 +199,46 @@ pub trait DmaOp: Sync + Send + 'static {
         Ok(())
     }
 
+    /// Cleans CPU-written cache lines covering `addr..addr + size` for device
+    /// visibility.
+    ///
+    /// The caller must ensure the range is mapped and excludes concurrent
+    /// writers. The default implementation applies a memory barrier before the
+    /// architecture cache operation.
     fn flush(&self, addr: NonNull<u8>, size: usize) {
         mb();
         arch::flush(addr, size)
     }
 
+    /// Invalidates cached device-written data covering `addr..addr + size` so
+    /// subsequent CPU reads observe memory.
+    ///
+    /// The caller must ensure the range is mapped and excludes concurrent
+    /// device writers. The default implementation performs the architecture
+    /// operation followed by a memory barrier.
     fn invalidate(&self, addr: NonNull<u8>, size: usize) {
         arch::invalidate(addr, size);
         mb();
     }
 
+    /// Cleans and invalidates cached data covering `addr..addr + size` for
+    /// bidirectional access.
+    ///
+    /// The caller must ensure the range is mapped and excludes concurrent
+    /// device or CPU writers. The default brackets the architecture operation
+    /// with memory barriers.
     fn flush_invalidate(&self, addr: NonNull<u8>, size: usize) {
         mb();
         arch::flush_invalidate(addr, size);
         mb();
     }
 
+    /// Makes `size` bytes starting at `offset` of an owned allocation visible
+    /// to the device for `direction`.
+    ///
+    /// The default flushes for `ToDevice` and `Bidirectional` transfers and
+    /// invalidates for `FromDevice` transfers. `offset + size` must be within
+    /// the allocation.
     fn sync_alloc_for_device(
         &self,
         handle: &DmaAllocHandle,
@@ -193,6 +256,12 @@ pub trait DmaOp: Sync + Send + 'static {
         }
     }
 
+    /// Makes `size` bytes written by the device visible to the CPU at `offset`
+    /// of an owned allocation for `direction`.
+    ///
+    /// The default invalidates cached lines for `FromDevice` and
+    /// `Bidirectional` transfers. `offset + size` must be within the
+    /// allocation.
     fn sync_alloc_for_cpu(
         &self,
         handle: &DmaAllocHandle,
@@ -208,6 +277,13 @@ pub trait DmaOp: Sync + Send + 'static {
         }
     }
 
+    /// Makes `size` bytes starting at `offset` of a streaming mapping ready
+    /// for the device for `direction`.
+    ///
+    /// For bounce-backed mappings the default copies CPU data into the bounce
+    /// buffer for `ToDevice` and `Bidirectional` transfers and maintains cache
+    /// visibility according to `coherency`. Direct mappings flush or
+    /// invalidate according to `direction` and `coherency`.
     fn sync_map_for_device(
         &self,
         handle: &DmaMapHandle,
@@ -252,6 +328,12 @@ pub trait DmaOp: Sync + Send + 'static {
         }
     }
 
+    /// Makes `size` bytes starting at `offset` of a streaming mapping visible
+    /// to the CPU for `direction`.
+    ///
+    /// The default invalidates direct mappings for non-coherent devices and
+    /// copies bounce-buffer data back into the caller buffer for `FromDevice`
+    /// and `Bidirectional` transfers.
     fn sync_map_for_cpu(
         &self,
         handle: &DmaMapHandle,

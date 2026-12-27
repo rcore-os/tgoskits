@@ -61,7 +61,3 @@ impl PagingHandler for HostPagingHandler {
         default_host().phys_to_virt(paddr)
     }
 }
-
-pub(crate) fn virt_to_phys(vaddr: VirtAddr) -> PhysAddr {
-    default_host().virt_to_phys(vaddr)
-}

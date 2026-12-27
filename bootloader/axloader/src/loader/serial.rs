@@ -4,7 +4,8 @@ use core::cell::RefCell;
 
 use axloader::serial_path::console_matches;
 use httpboot_protocol::{
-    LoaderSerialStatus, SerialFlowControl, SerialParameters, SerialParity, SerialStopBits,
+    LoaderSerialStatus, SerialBindingMode, SerialFlowControl, SerialParameters, SerialParity,
+    SerialStopBits,
 };
 use uefi::{
     Event, Handle, Status,
@@ -24,6 +25,7 @@ pub struct SerialBeacon {
     handle: Option<Handle>,
     timer: Option<Event>,
     force_parameters: bool,
+    on_console: bool,
     frame: Vec<u8>,
     offset: usize,
     write_failed: bool,
@@ -84,6 +86,7 @@ impl SerialBeacon {
             handle,
             timer,
             force_parameters,
+            on_console: selection.conout_matches == 1,
             frame,
             offset: 0,
             write_failed: false,
@@ -97,6 +100,30 @@ impl SerialBeacon {
             })),
         }
     }
+    /// Mirror diagnostics to the bound UART only when ConOut does not cover it.
+    /// A missing or slow terminal must not fail an otherwise valid upload.
+    pub fn report(&self, message: &str) {
+        crate::logln!("axloader: {message}");
+        let state = self.state.borrow();
+        if self.on_console
+            || !matches!(
+                state.binding.as_ref().map(|b| b.mode),
+                Some(SerialBindingMode::Bound)
+            )
+        {
+            return;
+        }
+        if let Some(handle) = self.handle {
+            let line = format!("\r\naxloader: {message}\r\n");
+            let parameters = if self.force_parameters {
+                state.parameters
+            } else {
+                None
+            };
+            let _ = write_chunk(handle, line.as_bytes(), parameters);
+        }
+    }
+
     pub fn progress(&mut self) {
         if self.state.borrow().binding.is_some() || self.state.borrow().parameters.is_none() {
             self.offset = 0;

@@ -42,6 +42,10 @@ signal_trampoline:
 // `sp` loaded with adjacent non-pointer bytes -> `unsafe.Slice: len out of range`).
 // The 16-byte alignment the signal frame itself requires is provided by the outer
 // `UContext` (see below), not by over-aligning this inner struct.
+/// Linux x86-64 `sigcontext` register layout stored in a signal frame.
+///
+/// The structure relies on the ABI's natural 8-byte alignment so that its
+/// offsets in `ucontext_t` match the Linux/musl layout.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct MContext {
@@ -80,6 +84,7 @@ pub struct MContext {
 unsafe impl bytemuck::NoUninit for MContext {}
 
 impl MContext {
+    /// Captures the general-purpose register state from `uctx`.
     pub fn new(uctx: &UserContext) -> Self {
         Self {
             r8: uctx.regs.r8 as _,
@@ -113,6 +118,10 @@ impl MContext {
         }
     }
 
+    /// Restores the saved general-purpose and trap state into `uctx`.
+    ///
+    /// Segment bases and other fields not represented by this layout are left
+    /// unchanged.
     pub fn restore(&self, uctx: &mut UserContext) {
         uctx.regs.r8 = self.r8 as _;
         uctx.regs.r9 = self.r9 as _;
@@ -152,13 +161,23 @@ impl MContext {
 // supplied by over-aligning the inner `MContext`, which corrupted `uc_mcontext`'s
 // offset; aligning the outer `UContext` instead keeps `uc_mcontext` at the Linux
 // ABI offset 40 while still guaranteeing frame alignment.
+/// Linux x86-64 `ucontext_t`-compatible signal-frame header.
+///
+/// Its outer 16-byte alignment keeps the complete signal frame aligned while
+/// preserving the Linux ABI offset of `mcontext` and `sigmask`.
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct UContext {
+    /// Context flags, including `UC_FP_XSTATE` when an extended XSAVE payload
+    /// is present.
     pub flags: usize,
+    /// Previous context link pointer; zero for a fresh signal frame.
     pub link: usize,
+    /// Alternate signal stack state captured for the interrupted thread.
     pub stack: SignalStack,
+    /// Saved machine registers for the interrupted user context.
     pub mcontext: MContext,
+    /// Signal mask associated with the interrupted context.
     pub sigmask: SignalSet,
 }
 
@@ -167,6 +186,10 @@ pub struct UContext {
 unsafe impl bytemuck::NoUninit for UContext {}
 
 impl UContext {
+    /// Builds a signal-frame header from `uctx` and the saved `sigmask`.
+    ///
+    /// The link and flag fields are zeroed and the alternate stack is disabled
+    /// until the delivery path records alternate-stack use.
     pub fn new(uctx: &UserContext, sigmask: SignalSet) -> Self {
         Self {
             flags: 0,

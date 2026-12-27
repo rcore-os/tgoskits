@@ -111,7 +111,7 @@ ext4 和 FAT adapter 都实现 `FilesystemOps`、file/dir node 与 region-bounde
 
 ### 3.1 Ext4 适配
 
-`fs/ax-fs-ng/src/fs/ext4/rsext4/` 把 `rsext4` API 映射到 VFS：
+`fs/axfs-backends/src/ext4/rsext4/` 把 `rsext4` API 映射到 VFS：
 
 | 对象 | 职责 |
 | --- | --- |
@@ -130,7 +130,11 @@ unlink 把 on-disk link count 降为零后，如果仍有 live `Inode Arc`，ino
 
 ### 3.2 FAT 适配
 
-FAT adapter 使用 `starry-fatfs`：
+工作区将 `fs/fatfs/` 中的 `starry-fatfs` 声明为 `fatfs` 依赖。内核关闭默认功能，使用 `no_std` 实现。`axbuild` 额外启用 `std` 和 `chrono`，通过 `StdIoWrapper` 格式化 StarryOS 挂载测试的 FAT16 根卷和 OTA 测试的 FAT32 EFI 系统分区。
+
+该组件从 [Starry-OS/rust-fatfs](https://github.com/Starry-OS/rust-fatfs) 的 [`starry-fatfs 0.4.1-preview.2` 发布包](https://crates.io/crates/starry-fatfs/0.4.1-preview.2) 迁入，原作者为 Rafał Harabień 和 Yu Chen。`fs/fatfs/LICENSE` 保留了上游的版权声明和 MIT 许可全文。
+
+`fs/axfs-backends/src/fat/` 负责将内核块设备和 VFS 节点接入同一套 FAT 实现。
 
 - `SeekableDisk` 把 byte seek/read/write 转换为 region-bounded block I/O；
 - `SeekableDiskFlusher` 在 filesystem flush 时持久化 pending block；
@@ -138,7 +142,7 @@ FAT adapter 使用 `starry-fatfs`：
 - `FatFileNode`/`FatDirNode` 实现 VFS trait；
 - DOS 时间与 Unix `Duration` 在 `util.rs` 转换并裁剪到 FAT 可表示范围。
 
-共享 FAT 状态使用 `Mutex`，根 entry 仅用短暂 `RawSpinLock<Option<_>>` 发布。FAT inode number 是本次 mount 的内存身份，不是稳定 on-disk inode；不能把它当跨重启标识。
+`FatFilesystem` 用 `inner` 互斥锁保护卷状态和 inode 分配器，用 `root_dir` 互斥锁保护根目录项的弱引用。缓存失效时，`root_dir()` 先锁定根目录缓存，再取得 `inner` 创建根目录项。inode 编号仅在本次挂载期间有效。
 
 ## 4. 组合边界
 
@@ -146,16 +150,14 @@ Cargo feature 决定哪些磁盘格式和 VFS 运行时能力进入镜像，fact
 
 ### 4.1 功能组合
 
-`ax-fs-ng` 的 feature 分别控制格式 adapter、VFS sleep 支持和 lockdep。下表说明它们改变的代码范围，而不是运行时自动检测能力。
+`ax-runtime` 在扫描磁盘前调用 `register_ext4()` 或 `register_vfat()`，将编译进内核的后端登记到 `ax-fs-ng`。下表列出选择后端的功能开关。
 
-| Feature | 效果 |
-| --- | --- |
-| `ext4` | 编译 `rsext4` adapter、ext4 magic 和 inode cache |
-| `fat` | 编译 `starry-fatfs` adapter、FAT magic |
-| `vfs` | 启用 sleep support、mount namespace、全局页回收/sync |
-| `lockdep` | 将 VFS/文件系统锁纳入项目 lockdep 路径 |
+| 运行时功能 | 后端功能 | 登记的文件系统 |
+| --- | --- | --- |
+| `ax-runtime/ext4fs` | `axfs-backends/ext4` | `ext4`，由 `rsext4` 实现 |
+| `ax-runtime/fatfs` | `axfs-backends/fat` | `vfat`，由 `starry-fatfs` 实现 |
 
-未编译某格式时，factory 对该 kind 返回 `Unsupported`。有效系统配置必须至少启用一个 rootfs 格式；无格式版本中的 `new_from_handle()` panic 是构建配置不变量，不是运行时格式 fallback。
+`ax-fs-ng/native-block` 提供块设备接入能力，`ax-fs-ng/vfs` 启用挂载和回收所需的运行时支持。挂载请求指定了未登记的格式时，`block_backend()` 返回 `VfsError::OperationNotSupported`。
 
 ### 4.2 扩展边界
 

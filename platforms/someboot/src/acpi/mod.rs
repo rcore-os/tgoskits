@@ -28,6 +28,7 @@ pub(crate) fn set_rsdp(addr: *const c_void) {
     }
 }
 
+/// Returns the physical address of the firmware RSDP, if one was recorded.
 pub fn rsdp_addr_phys() -> Option<usize> {
     let rsdp = unsafe { RSDP };
     (rsdp != 0).then_some(rsdp)
@@ -190,17 +191,17 @@ fn rsdp_root(rsdp: &Rsdp) -> Result<(usize, usize), AcpiError> {
     }
 }
 
-/// 获取 CPU ID 列表
+/// Returns enabled CPU identifiers discovered from ACPI MADT entries.
 ///
-/// 根据目标架构使用不同的解析方式：
-/// - x86_64: 解析 MADT 中的 LocalApic/LocalX2Apic 条目
-/// - AArch64: 解析 MADT 中的 Gicc 条目
-/// - RISC-V 64: 解析 MADT 中的 RINTC 条目
-/// - LoongArch64: 解析 MADT 中的 Core PIC 条目
+/// The parser selects the architecture-appropriate MADT entries:
+/// - x86_64: `LocalApic` and `LocalX2Apic` entries.
+/// - AArch64: `Gicc` entries.
+/// - RISC-V 64: `RINTC` entries.
+/// - LoongArch64: `CorePic` entries.
 ///
 /// # Returns
-/// - `Some(iterator)`: 成功获取 CPU ID 列表
-/// - `None`: 无法获取 MADT 表或没有已启用的 CPU
+/// - `Some(iterator)`: an iterator over enabled CPU identifiers.
+/// - `None`: the MADT is unavailable or contains no enabled CPU.
 pub fn cpu_id_list() -> Option<impl Iterator<Item = usize>> {
     cpu::cpu_id_list()
 }

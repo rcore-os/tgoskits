@@ -17,7 +17,9 @@ const DIRECT_BLOCKS: u64 = 12;
 /// Allocation state of one mapped file extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileExtentState {
+    /// Extent blocks contain initialized file data.
     Initialized,
+    /// Extent blocks are allocated but unwritten and read as zeroes.
     Unwritten,
     /// Metadata resides directly in the inode body rather than in a block.
     Inline,
@@ -26,16 +28,22 @@ pub enum FileExtentState {
 /// On-disk mapping namespace selected for an extent query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileExtentTarget {
+    /// File data mappings.
     Data,
+    /// External extended-attribute block mappings.
     ExtendedAttributes,
 }
 
 /// One byte-addressed file-to-device mapping returned for inspection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileExtent {
+    /// Logical byte offset of the mapping within the file.
     pub logical_start: u64,
+    /// Physical byte offset of the mapping on the device.
     pub physical_start: u64,
+    /// Length of the mapping in bytes.
     pub length: u64,
+    /// Allocation state of the mapped range.
     pub state: FileExtentState,
     /// Legacy indirect mappings are merged from adjacent block pointers.
     pub merged: bool,
@@ -44,6 +52,7 @@ pub struct FileExtent {
 /// Bounded result of one file extent query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileExtentMap {
+    /// Materialized extent records, limited by the requested extent limit.
     pub extents: Vec<FileExtent>,
     /// Number of mappings reported by this query. In count-only mode this may
     /// exceed `extents.len()` because no extent records are materialized.

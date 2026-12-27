@@ -1,5 +1,3 @@
-use core::ffi::c_void;
-
 use super::head::_head;
 use crate::entry::PrimaryCpuInitInfo;
 
@@ -8,35 +6,25 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_entry(
-    efi_boot: usize,
-    _cmdline: *const u8,
-    _systemtable: *const c_void,
-) -> ! {
-    // Clearing .bss here would discard the firmware handoff state before
-    // ExitBootServices.
-    if efi_boot == 0 {
-        clear_bss();
-    }
-
-    let kernel_code_start_lma = sym_addr!(_head);
-    let kernel_code_end_lma = sym_addr!(__kernel_code_end);
-
-    let info = PrimaryCpuInitInfo {
-        kernel_start: kernel_code_start_lma.into(),
-        kernel_end: kernel_code_end_lma.into(),
-        kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
-    };
-
-    if efi_boot == 0 {
-        crate::entry::prepare_primary(info, None);
-    } else {
-        crate::efi_stub::prepare_efi_primary(info);
-    }
+pub extern "C" fn kernel_entry() -> ! {
     ax_cpu::interrupt::disable_irqs();
-    crate::entry::finish_primary();
+    clear_bss();
+    crate::entry::prepare_primary(primary_info(), None);
+    enter_with_boot_state(crate::entry::direct_plan())
+}
 
-    super::paging::enable_mmu()
+pub(super) fn primary_info() -> PrimaryCpuInitInfo {
+    PrimaryCpuInitInfo {
+        kernel_start: sym_addr!(_head).into(),
+        kernel_end: sym_addr!(__kernel_code_end).into(),
+        kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
+    }
+}
+
+pub(super) fn enter_with_boot_state(plan: crate::entry::PrimaryBootPlan) -> ! {
+    ax_cpu::interrupt::disable_irqs();
+    let memory = crate::entry::execute_primary(plan);
+    super::paging::enable_mmu(memory)
 }
 
 pub(crate) fn mmu_entry() -> ! {

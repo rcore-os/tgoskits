@@ -8,14 +8,14 @@ use axvm_types::AccessWidth;
 use super::{
     ControllerConfig, GicV3Controller, GicV3Native,
     physical::{PhysicalInterruptSnapshot, PhysicalInterruptStateChange},
-    state::LpiDeliveryFailure,
+    state::{LpiDeliveryFailure, PhysicalRecordFailure},
 };
 use crate::{
-    GicV3VcpuWake, GicVcpuId, GuestMemory, ItsAction, ItsCommandProgress, ItsState, LpiId,
+    GicV3VcpuWake, GicVcpuId, GuestMemory, IntId, ItsAction, ItsCommandProgress, ItsState, LpiId,
     RegisterRegion, SpiId, VgicError, VgicResult,
     register::{
-        GITS_BASER, GITS_BASER_COUNT, GITS_CBASER, GITS_CREADR, GITS_CTLR, GITS_CWRITER, GITS_IIDR,
-        GITS_TYPER, GicComponent, component_id,
+        GICD_IPRIORITYR, GITS_BASER, GITS_BASER_COUNT, GITS_CBASER, GITS_CREADR, GITS_CTLR,
+        GITS_CWRITER, GITS_IIDR, GITS_TYPER, GicComponent, component_id,
     },
 };
 
@@ -23,8 +23,6 @@ impl GicV3Native {
     /// Reads a Distributor register.
     pub fn read_distributor(&self, offset: u64, width: AccessWidth) -> VgicResult<u64> {
         self.inner
-            .state
-            .lock_irqsave()
             .distributor
             .read(offset, width, &self.inner.config)
     }
@@ -36,40 +34,38 @@ impl GicV3Native {
         // re-published acknowledgement, and one physical snapshot and change
         // record per assigned SPI.
         let spi_count = self.inner.config.spi_count();
-        let mut wakes: Vec<Arc<dyn GicV3VcpuWake>> = Vec::with_capacity(spi_count * 2 + 32);
+        let mut wakes: Vec<Arc<dyn GicV3VcpuWake>> = Vec::with_capacity(
+            (spi_count * 2 + 32).max(self.inner.config.vcpu_count() * width.size()),
+        );
         let mut candidates: Vec<SpiId> = Vec::with_capacity(spi_count.max(32));
-        let mut acknowledged: Vec<SpiId> = Vec::with_capacity(spi_count);
         let mut physical_snapshot: Vec<PhysicalInterruptSnapshot> = Vec::with_capacity(spi_count);
         let mut physical_state_changes: Vec<PhysicalInterruptStateChange> =
             Vec::with_capacity(spi_count);
-        let mut physical_failure = None;
         {
-            let mut state = self.inner.state.lock_irqsave();
+            let state = self.inner.control.lock();
             state.physical_interrupt_snapshot_into(&mut physical_snapshot)?;
             state
                 .distributor
                 .write(offset, width, value, &self.inner.config, &mut candidates)?;
-            for spi in &candidates {
-                if state.has_software_backing(*spi, &self.inner.config)
-                    && let Some(wake) = state.queue_spi_if_deliverable(*spi)?
-                {
-                    wakes.push(wake);
+            if (GICD_IPRIORITYR..GICD_IPRIORITYR + 1020).contains(&offset) {
+                for spi in &candidates {
+                    let (owner, priority) = {
+                        let record = state.distributor.interrupt(*spi)?;
+                        (record.delivery_owner, record.priority())
+                    };
+                    if let Some(owner) = owner
+                        && let Some(mut redistributor) = state.redistributors.get(owner)
+                        && redistributor.update_pending_priority(IntId::Spi(*spi), priority)
+                    {
+                        wakes.push(redistributor.wake());
+                    }
                 }
-            }
-            acknowledged.extend(
-                state
-                    .physical_spi_acknowledged
-                    .iter()
-                    .filter_map(|(spi, acknowledged)| acknowledged.then_some(*spi)),
-            );
-            for spi in &acknowledged {
-                // The record step is allocation-free; a failure is formatted
-                // only after the raw guard is released.
-                match state.stage_acknowledged_physical_spi(*spi) {
-                    Ok(Some(wake)) => wakes.push(wake),
-                    Ok(None) => {}
-                    Err(failure) => {
-                        physical_failure.get_or_insert(failure);
+            } else {
+                for spi in &candidates {
+                    if state.has_software_backing(*spi, &self.inner.config)
+                        && let Some(wake) = state.queue_spi_if_deliverable(*spi)?
+                    {
+                        wakes.push(wake);
                     }
                 }
             }
@@ -78,10 +74,15 @@ impl GicV3Native {
                 &mut physical_state_changes,
             )?;
         }
-        if let Some(failure) = physical_failure {
-            return Err(failure.into_vgic_error());
-        }
         self.apply_physical_interrupt_state_changes(&physical_state_changes)?;
+        for spi in candidates {
+            if let Some(wake) = self
+                .stage_physical_spi(spi, false)
+                .map_err(PhysicalRecordFailure::into_vgic_error)?
+            {
+                wakes.push(wake);
+            }
+        }
         for wake in &wakes {
             wake.wake()?;
         }
@@ -95,10 +96,7 @@ impl GicV3Native {
         offset: u64,
         width: AccessWidth,
     ) -> VgicResult<u64> {
-        self.inner
-            .state
-            .lock_irqsave()
-            .redistributor(vcpu, "read Redistributor")?
+        self.local_state(vcpu, "read Redistributor")?
             .read(offset, width, &self.inner.config)
     }
 
@@ -113,16 +111,10 @@ impl GicV3Native {
         // The write stages its own newly deliverable interrupts, so the guard
         // only has to hand back this vCPU's pre-bound wake.
         let wake = {
-            let mut state = self.inner.state.lock_irqsave();
-            let loaded = state.cpu_interface_loaded(vcpu);
-            let staged = state
-                .redistributor_mut(vcpu, "write Redistributor")?
-                .write(offset, width, value, &self.inner.config, loaded)?;
-            if staged {
-                Some(state.redistributor(vcpu, "write Redistributor")?.wake())
-            } else {
-                None
-            }
+            let mut state = self.local_state(vcpu, "write Redistributor")?;
+            let loaded = state.phase == super::CpuInterfacePhase::Loaded;
+            let staged = state.write(offset, width, value, &self.inner.config, loaded)?;
+            staged.then(|| state.wake())
         };
         if let Some(wake) = wake {
             wake.wake()?;
@@ -198,8 +190,8 @@ impl GicV3Controller {
         // outgrow this capacity and the locked body never allocates.
         let mut processor_targets = Vec::with_capacity(self.native.inner.config.vcpu_count());
         {
-            let state = self.native.inner.state.lock_irqsave();
-            processor_targets.extend(state.redistributors.keys().copied());
+            let state = self.native.inner.control.lock();
+            processor_targets.extend(state.redistributors.ids());
         }
         let budget = self.native.inner.config.its_command_budget();
         let lpi_limit = self.native.inner.config.lpi_limit();
@@ -218,7 +210,7 @@ impl GicV3Controller {
         let mut prepared: Vec<(GicVcpuId, Vec<LpiId>)> = Vec::new();
         for action in &actions {
             let (target, lpi) = match action {
-                ItsAction::Prepare { target, lpi } => (target, lpi),
+                ItsAction::Prepare { target, lpi, .. } => (target, lpi),
                 ItsAction::SetPending {
                     target,
                     lpi,
@@ -248,17 +240,25 @@ impl GicV3Controller {
         // Apply pre-decoded delivery effects while the ITS lock is still held so
         // concurrent software-ITS MMIO keeps its program order on this instance.
         {
-            let mut state = self.native.inner.state.lock_irqsave();
             for action in actions {
                 match action {
-                    // The record storage was already reserved above, outside
-                    // the guard; there is nothing left to apply here.
+                    ItsAction::Prepare {
+                        target,
+                        lpi,
+                        move_existing: true,
+                    } => match self.native.inner.move_lpi(target, lpi) {
+                        Ok(Some(wake)) => wakes.push(wake),
+                        Ok(None) => {}
+                        Err(failure) => {
+                            delivery_failure.get_or_insert(failure);
+                        }
+                    },
                     ItsAction::Prepare { .. } => {}
                     ItsAction::SetPending {
                         target,
                         lpi,
                         pending,
-                    } => match state.set_lpi_pending(target, lpi, pending) {
+                    } => match self.native.inner.set_lpi_pending(target, lpi, pending) {
                         Ok(Some(wake)) => wakes.push(wake),
                         Ok(None) => {}
                         // The target only detaches while the VM is torn down,

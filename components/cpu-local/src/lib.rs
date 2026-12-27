@@ -1,3 +1,5 @@
+//! Typed CPU-local execution-context and architecture register ownership.
+
 #![doc = include_str!("../README.md")]
 #![cfg_attr(not(any(test, feature = "host-test")), no_std)]
 

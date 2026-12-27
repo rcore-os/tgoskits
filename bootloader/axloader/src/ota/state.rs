@@ -6,17 +6,22 @@
 use httpboot_protocol::OtaSource;
 use sha2::{Digest, Sha256};
 
+/// Encoded size of one OTA state record in bytes.
 pub const RECORD_SIZE: usize = 256;
 const CHECKSUM_START: usize = RECORD_SIZE - 32;
 const MAGIC: &[u8; 8] = b"AXOTA001";
 
+/// One of the two alternating slots in the A/B OTA layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Slot {
+    /// The first OTA slot, initially active after state creation.
     A,
+    /// The second OTA slot, initially unassigned.
     B,
 }
 
 impl Slot {
+    /// Returns the slot that is not `self`.
     pub const fn other(self) -> Self {
         match self {
             Self::A => Self::B,
@@ -40,11 +45,16 @@ impl Slot {
     }
 }
 
+/// Last completed OTA transition recorded in the durable state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
+    /// No terminal outcome is recorded, including immediately after staging an update.
     None,
+    /// A pending trial was abandoned before confirmation and the active slot remains selected.
     RolledBack,
+    /// The pending trial image failed to load or verify and was rolled back.
     LoadFailed,
+    /// The trial slot was confirmed and became the active slot.
     Confirmed,
 }
 
@@ -69,28 +79,46 @@ impl Outcome {
     }
 }
 
+/// Durable A/B OTA state including placement, digests, identity, and last outcome.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct State {
+    /// Monotonic generation incremented by every state transition and boot advance.
     pub generation: u64,
+    /// Slot holding the last confirmed, stable image.
     pub active: Slot,
+    /// Slot staged for a trial boot, or `None` when no update is pending.
     pub pending: Option<Slot>,
+    /// Whether the pending trial slot has already been handed to a boot attempt.
     pub attempted: bool,
+    /// Origin of the current or most recently staged update.
     pub source: OtaSource,
+    /// SHA-256 digests indexed by slot (`A` at index 0, `B` at index 1); zero means unassigned.
     pub digests: [[u8; 32]; 2],
+    /// Canonical 36-byte ASCII UUID of the current or most recent update; zero-filled if none.
     pub update_id: [u8; 36],
+    /// Terminal outcome of the most recent OTA transition.
     pub outcome: Outcome,
+    /// NUL-padded ASCII display version for the current or most recent named update.
     pub display_version: [u8; 96],
 }
 
+/// Errors returned while validating, decoding, or transitioning OTA state.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum StateError {
+    /// The record, digest, identifier, version, or transition input is invalid.
     Invalid,
+    /// A pending update already occupies the other slot.
     Busy,
+    /// The confirmation does not match the pending trial's slot, attempt state, ID, or source.
     Stale,
+    /// The monotonic state generation cannot be incremented without overflowing `u64`.
     Overflow,
 }
 
 impl State {
+    /// Creates generation 1 with `active_digest` in slot A and no pending update.
+    ///
+    /// Returns `Invalid` when `active_digest` is all zeroes.
     pub fn initial(active_digest: [u8; 32]) -> Result<Self, StateError> {
         if active_digest == [0; 32] {
             return Err(StateError::Invalid);
@@ -108,10 +136,17 @@ impl State {
         })
     }
 
+    /// Returns the stored SHA-256 digest for `slot`.
     pub fn digest(&self, slot: Slot) -> &[u8; 32] {
         &self.digests[slot.as_byte() as usize]
     }
 
+    /// Stages `digest` in the inactive slot and returns the next state.
+    ///
+    /// Requires a nonzero digest different from the active slot's digest and a
+    /// canonical 36-byte ASCII update ID. Returns `Busy` when an update is
+    /// already pending, `Invalid` for invalid input, or `Overflow` if the
+    /// generation cannot advance.
     pub fn stage(
         &self,
         digest: [u8; 32],
@@ -121,6 +156,10 @@ impl State {
         self.stage_named(digest, update_id, source, None)
     }
 
+    /// Stages `digest` with an optional display version and returns the next state.
+    ///
+    /// `version`, when present, must be at most 96 ASCII graphic bytes. Returns
+    /// the same errors as `stage`, plus `Invalid` for a malformed version.
     pub fn stage_named(
         &self,
         digest: [u8; 32],
@@ -154,6 +193,9 @@ impl State {
         Ok(next)
     }
 
+    /// Returns the current display version as UTF-8, stopping at the first NUL byte.
+    ///
+    /// Returns `None` when no display version is set.
     pub fn version(&self) -> Option<&str> {
         let len = self
             .display_version
@@ -165,6 +207,10 @@ impl State {
         })
     }
 
+    /// Marks the pending slot as attempted before handing it to a boot attempt.
+    ///
+    /// Returns the next state, `Invalid` when no update is pending or the trial
+    /// was already attempted, or `Overflow` if the generation cannot advance.
     pub fn mark_attempt(&self) -> Result<Self, StateError> {
         if self.pending.is_none() || self.attempted {
             return Err(StateError::Invalid);
@@ -174,6 +220,12 @@ impl State {
         Ok(next)
     }
 
+    /// Confirms `running` as the new active slot, clears the pending trial, and
+    /// records `Confirmed`.
+    ///
+    /// Confirmation requires `running` to be the pending slot, the trial to be
+    /// marked attempted, and both `update_id` and `source` to match. Returns
+    /// `Stale` on any mismatch or `Overflow` if the generation cannot advance.
     pub fn confirm(
         &self,
         running: Slot,
@@ -195,6 +247,11 @@ impl State {
         Ok(next)
     }
 
+    /// Abandons the pending trial with `RolledBack` or `LoadFailed`.
+    ///
+    /// Clears the abandoned slot's digest and returns the next state. Returns
+    /// `Invalid` when no update is pending or `outcome` is not a rollback
+    /// outcome, and `Overflow` if the generation cannot advance.
     pub fn rollback(&self, outcome: Outcome) -> Result<Self, StateError> {
         let Some(pending) = self.pending else {
             return Err(StateError::Invalid);
@@ -227,6 +284,7 @@ impl State {
         self.next()
     }
 
+    /// Serializes the state into one 256-byte record with a trailing SHA-256 checksum.
     pub fn encode(&self) -> [u8; RECORD_SIZE] {
         let mut bytes = [0; RECORD_SIZE];
         bytes[..8].copy_from_slice(MAGIC);
@@ -248,6 +306,10 @@ impl State {
         bytes
     }
 
+    /// Validates and decodes one 256-byte OTA state record.
+    ///
+    /// Returns `Invalid` when the length, magic, checksum, reserved bytes,
+    /// encoded fields, or slot/update invariants are invalid.
     pub fn decode(bytes: &[u8]) -> Result<Self, StateError> {
         if bytes.len() != RECORD_SIZE
             || &bytes[..8] != MAGIC
@@ -304,6 +366,11 @@ impl State {
     }
 }
 
+/// Selects the valid record with the highest generation from two persisted records.
+///
+/// Returns the decoded state and the index (`0` or `1`) of the selected record.
+/// A tie prefers `first`, and a damaged record is ignored when the other record
+/// is valid. Returns `Invalid` when both records are invalid.
 #[cfg(any(target_os = "uefi", target_arch = "loongarch64", test))]
 pub fn newest(first: &[u8], second: &[u8]) -> Result<(State, usize), StateError> {
     match (State::decode(first), State::decode(second)) {

@@ -7,8 +7,8 @@ use core::{
 use ax_memory_addr::MemoryAddr;
 
 use crate::{
-    FrameAllocator, PageTableEntry, PagingError, PagingResult, PhysAddr, PteConfigOf, TableMeta,
-    VirtAddr,
+    FrameAllocator, LeafReplacementError, LeafReplacementScratch, PageTableEntry, PagingError,
+    PagingResult, PhysAddr, PteConfigOf, TableMeta, VirtAddr,
     frame::{DetachedPageTableFrame, Frame, HugeSplitFill},
     map::{MapConfig, MapRecursiveConfig, UnmapConfig, UnmapRecursiveConfig},
     walk::{PageTableWalker, WalkConfig},
@@ -111,7 +111,13 @@ impl<A: FrameAllocator> Drop for DeferredPageTableFrames<A> {
 #[derive(Clone, Copy)]
 enum RegionPageSelection {
     BasePages,
-    Linear { allow_huge: bool },
+    /// Contiguous mapping that may install block descriptors up to a limit.
+    ///
+    /// `None` keeps the architecture's block level as the only bound and
+    /// `Some(T::PAGE_SIZE)` restricts the range to base-page leaves.
+    Linear {
+        max_leaf_size: Option<usize>,
+    },
 }
 
 /// A move-only, pre-zeroed child-table reservation.
@@ -248,10 +254,12 @@ pub struct HugeSplitApplyError<T: TableMeta, A: FrameAllocator> {
 }
 
 impl<T: TableMeta, A: FrameAllocator> HugeSplitApplyError<T, A> {
+    /// Returns the validation or apply error that left the deposit unpublished.
     pub const fn error(&self) -> &PagingError {
         &self.error
     }
 
+    /// Returns the error together with the still-owned huge-split deposit.
     pub fn into_parts(self) -> (PagingError, HugeSplitDeposit<T, A>) {
         (self.error, self.deposit)
     }
@@ -283,18 +291,22 @@ impl<T: TableMeta, A: FrameAllocator> HugeSplitDeposit<T, A> {
         self.table.retired = false;
     }
 
+    /// Returns the virtual base address of the observed huge block.
     pub const fn block_vaddr(&self) -> VirtAddr {
         self.block_vaddr
     }
 
+    /// Returns the physical base address of the observed huge block.
     pub const fn block_paddr(&self) -> PhysAddr {
         self.block_paddr
     }
 
+    /// Returns the size of the observed huge block in bytes.
     pub const fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Returns the PTE configuration of the observed huge block.
     pub const fn block_config(&self) -> PteConfigOf<T> {
         self.block_config
     }
@@ -327,26 +339,32 @@ pub struct InstalledHugeSplit<T: TableMeta> {
 }
 
 impl<T: TableMeta> InstalledHugeSplit<T> {
+    /// Returns the physical address of the page-table root used for the split.
     pub const fn root_paddr(&self) -> PhysAddr {
         self.root_paddr
     }
 
+    /// Returns the virtual base address of the original huge block.
     pub const fn block_vaddr(&self) -> VirtAddr {
         self.block_vaddr
     }
 
+    /// Returns the physical base address of the original huge block.
     pub const fn block_paddr(&self) -> PhysAddr {
         self.block_paddr
     }
 
+    /// Returns the PTE configuration of the original huge block.
     pub const fn block_config(&self) -> PteConfigOf<T> {
         self.block_config
     }
 
+    /// Returns the size of the original huge block in bytes.
     pub const fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Returns the physical address of the installed child table.
     pub const fn child_table_paddr(&self) -> PhysAddr {
         self.child_table_paddr
     }
@@ -412,10 +430,12 @@ impl<T: TableMeta, A: FrameAllocator> Drop for ReservedMapPath<T, A> {
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTableMapPlan<T, A> {
+    /// Returns the virtual address bound to this map plan.
     pub const fn vaddr(&self) -> VirtAddr {
         self.vaddr
     }
 
+    /// Returns the leaf mapping size in bytes bound to this map plan.
     pub const fn page_size(&self) -> usize {
         self.page_size
     }
@@ -497,82 +517,104 @@ impl<T: TableMeta, A: FrameAllocator> PageTableMapPlan<T, A> {
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTableMapDeposit<T, A> {
+    /// Returns the virtual address where this deposit will install its leaf.
     pub const fn vaddr(&self) -> VirtAddr {
         self.plan.vaddr
     }
 
+    /// Returns the physical address that the deposited leaf will map.
     pub const fn paddr(&self) -> PhysAddr {
         self.paddr
     }
 
+    /// Returns the mapping size in bytes of the deposited leaf.
     pub const fn page_size(&self) -> usize {
         self.plan.page_size
     }
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTableMapApplyError<T, A> {
+    /// Returns the validation error that left the deposit unpublished.
     pub const fn error(&self) -> &PagingError {
         &self.error
     }
 
+    /// Returns the error together with the still-owned map deposit.
     pub fn into_parts(self) -> (PagingError, PageTableMapDeposit<T, A>) {
         (self.error, self.deposit)
     }
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTablePathApplyError<T, A> {
+    /// Returns the validation error that left the path unpublished.
     pub const fn error(&self) -> &PagingError {
         &self.error
     }
 
+    /// Returns the error together with the still-owned path deposit.
     pub fn into_parts(self) -> (PagingError, PageTablePathDeposit<T, A>) {
         (self.error, self.deposit)
     }
 }
 
 impl<T: TableMeta> PageTableLeafPlan<T> {
+    /// Returns the virtual address of the planned occupied leaf.
     pub const fn vaddr(&self) -> VirtAddr {
         self.vaddr
     }
 
+    /// Returns the physical address retained by the planned leaf.
     pub const fn paddr(&self) -> PhysAddr {
         self.paddr
     }
 
+    /// Returns the PTE configuration of the planned leaf.
     pub const fn config(&self) -> PteConfigOf<T> {
         self.config
     }
 
+    /// Returns the mapping size of the planned leaf in bytes.
     pub const fn page_size(&self) -> usize {
         self.page_size
     }
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTableMovePlan<T, A> {
+    /// Returns the source virtual address of the leaf being moved.
     pub const fn source_vaddr(&self) -> VirtAddr {
         self.source.vaddr
     }
 
+    /// Returns the destination virtual address for the leaf move.
     pub const fn destination_vaddr(&self) -> VirtAddr {
         self.destination_vaddr
     }
 
+    /// Returns the physical address retained by the source leaf.
     pub const fn paddr(&self) -> PhysAddr {
         self.source.paddr
     }
 
+    /// Returns the PTE configuration moved with the leaf.
     pub const fn config(&self) -> PteConfigOf<T> {
         self.source.config
     }
 
+    /// Returns the source leaf mapping size in bytes.
     pub const fn page_size(&self) -> usize {
         self.source.page_size
     }
 
+    /// Returns whether the destination already contains an occupied leaf that
+    /// will be replaced by this move.
     pub const fn destination_is_occupied(&self) -> bool {
         matches!(&self.destination, PageTableMoveDestination::Occupied(_))
     }
 
+    /// Returns the destination mapping size in bytes.
+    ///
+    /// A vacant destination receives the source leaf and reports the source
+    /// page size; an occupied destination reports its existing leaf size.
     pub const fn destination_page_size(&self) -> usize {
         match &self.destination {
             PageTableMoveDestination::Vacant(_) => self.source.page_size,
@@ -652,6 +694,11 @@ impl<T: TableMeta, A: FrameAllocator> core::fmt::Debug for PageTableMovePlan<T, 
     }
 }
 
+/// Owning page table that allocates and ultimately reclaims its table frames.
+///
+/// Mapping operations are available through [`Deref`] to [`PageTableRef`].
+/// Mapped data frames are owned by the caller and are never freed by this
+/// type's destructor.
 pub struct PageTable<T: TableMeta, A: FrameAllocator> {
     inner: PageTableRef<T, A>,
     /// Set once ownership of all page-table frames has been transferred to
@@ -662,6 +709,8 @@ pub struct PageTable<T: TableMeta, A: FrameAllocator> {
 }
 
 impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
+    /// Number of significant low virtual-address bits represented by a PTE,
+    /// including the page offset and all page-table index fields.
     pub const VALID_BITS: usize = Frame::<T, A>::PT_VALID_BITS;
 
     /// 创建一个新的页表
@@ -675,8 +724,21 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         })
     }
 
+    /// Returns the physical address of the root page-table frame.
     pub const fn root_paddr(&self) -> PhysAddr {
         self.inner.root.paddr
+    }
+
+    /// Counts child frames needed to map this range into an empty page table.
+    ///
+    /// The count excludes the root and requires neither an allocator nor a
+    /// live table. For successive nonconflicting requests, the sum of their
+    /// counts is an upper bound because mappings can reuse child frames.
+    ///
+    /// Address and size validation matches [`PageTableRef::map`]. The count
+    /// assumes that the request can be mapped successfully.
+    pub fn mapping_table_frames(config: &MapConfig<PteConfigOf<T>>) -> PagingResult<usize> {
+        PageTableRef::<T, A>::mapping_config(config)?.table_frames::<T, A>()
     }
 
     /// Preallocates and retains the root directories covering `range`.
@@ -840,6 +902,44 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         config: PteConfigOf<T>,
         allow_huge: bool,
     ) -> PagingResult {
+        let max_leaf_size = if allow_huge { None } else { Some(T::PAGE_SIZE) };
+        self.map_linear_contiguous(start_vaddr, start_paddr, size, config, max_leaf_size)
+    }
+
+    /// Maps a contiguous VA→PA range with block descriptors bounded by size.
+    ///
+    /// This is [`Self::map_linear_pages`] with an explicit leaf bound: every
+    /// installed block descriptor is at most `max_leaf_size` bytes, so a single
+    /// translation can later be replaced or removed without first splitting a
+    /// larger architected block. The bound must be a power of two and at least
+    /// `T::PAGE_SIZE`; alignments the bound cannot honour still fall back to
+    /// base pages, exactly as the unbounded path does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PagingError::InvalidSize`] when the bound is not a power of two
+    /// or is below one base page, and otherwise the same errors as
+    /// [`Self::map_linear_pages`].
+    pub fn map_linear_pages_with_leaf_limit(
+        &mut self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+        config: PteConfigOf<T>,
+        max_leaf_size: usize,
+    ) -> PagingResult {
+        validate_leaf_limit::<T>(max_leaf_size)?;
+        self.map_linear_contiguous(start_vaddr, start_paddr, size, config, Some(max_leaf_size))
+    }
+
+    fn map_linear_contiguous(
+        &mut self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+        config: PteConfigOf<T>,
+        max_leaf_size: Option<usize>,
+    ) -> PagingResult {
         if size == 0 || !size.is_multiple_of(T::PAGE_SIZE) {
             return Err(PagingError::invalid_size(
                 "Linear mapping size must be base-page aligned",
@@ -869,7 +969,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
             },
             size,
             config,
-            RegionPageSelection::Linear { allow_huge },
+            RegionPageSelection::Linear { max_leaf_size },
         )
     }
 
@@ -950,6 +1050,31 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         Ok(())
     }
 
+    /// Whether every root slot covering this range points to the same
+    /// child table in both roots. Equal leaf mappings are insufficient:
+    /// replacing a copied root leaf would leave the other root unchanged.
+    pub fn shares_root_tables(
+        &self,
+        other: &PageTableRef<T, A>,
+        start: VirtAddr,
+        size: usize,
+    ) -> PagingResult<bool> {
+        let Some(mut entries) = Self::root_entry_range(start, size)? else {
+            return Ok(false);
+        };
+        let local = self.inner.root.as_slice();
+        let remote = other.root.as_slice();
+        Ok(entries.all(|index| {
+            let a = local[index];
+            let b = remote[index];
+            a.present()
+                && b.present()
+                && !a.huge(true)
+                && !b.huge(true)
+                && a.paddr(true) == b.paddr(true)
+        }))
+    }
+
     fn root_entry_range(start_vaddr: VirtAddr, size: usize) -> PagingResult<Option<Range<usize>>> {
         if size == 0 {
             return Ok(None);
@@ -1009,6 +1134,11 @@ impl<T: TableMeta, A: FrameAllocator> DerefMut for PageTable<T, A> {
     }
 }
 
+/// Non-owning view of an existing page-table hierarchy.
+///
+/// The view supports translation, mapping, unmapping, and page-table mutation,
+/// but it never reclaims the root or intermediate table frames. Use
+/// [`PageTable`] when the caller also owns frame reclamation.
 pub struct PageTableRef<T: TableMeta, A: FrameAllocator> {
     pub(crate) root: Frame<T, A>,
     /// Root directories that must remain installed after their last leaf is
@@ -1038,6 +1168,51 @@ where
             .field("max_block_level", &T::MAX_BLOCK_LEVEL)
             .field("page_size", &format_args!("{:#x}", T::PAGE_SIZE))
             .finish()
+    }
+}
+
+/// Enforces the empty-scratch invariant by scope instead of by return path.
+///
+/// While a transaction runs, the caller's buffer holds raw writer handles to live
+/// descriptors. Clearing them on every explicit return is not enough: the
+/// caller's capture or maintenance closure, or a metadata hook, may unwind
+/// between two captures, and the buffer is owned by the caller and outlives the
+/// call. This guard clears the buffer when the transaction scope is entered and
+/// again whenever that scope ends, including an unwind, so a buffer that escapes
+/// a transaction never carries a handle — the reason a caller may move one
+/// between lock phases.
+///
+/// The drop only clears a `Vec` of `Copy` slots: it allocates nothing,
+/// dereferences no captured handle and cannot panic, so it is also correct while
+/// unwinding. It suppresses no panic; the transaction's own results and the
+/// caller's unwinding behavior stay unchanged.
+struct LeafScratchGuard<'a, T: TableMeta>(&'a mut LeafReplacementScratch<T>);
+
+impl<'a, T: TableMeta> LeafScratchGuard<'a, T> {
+    /// Takes the caller's buffer and empties it before the transaction starts.
+    fn new(scratch: &'a mut LeafReplacementScratch<T>) -> Self {
+        scratch.reset();
+        Self(scratch)
+    }
+}
+
+impl<T: TableMeta> core::ops::Deref for LeafScratchGuard<'_, T> {
+    type Target = LeafReplacementScratch<T>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl<T: TableMeta> core::ops::DerefMut for LeafScratchGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl<T: TableMeta> Drop for LeafScratchGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.reset();
     }
 }
 
@@ -1170,7 +1345,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         start_vaddr.as_usize().checked_add(size).ok_or_else(|| {
             PagingError::address_overflow("Virtual address overflow in map_region")
         })?;
-        self.validate_address_width(start_vaddr, size, "map_region")?;
+        Self::validate_address_width(start_vaddr, size, "map_region")?;
 
         let mut offset = 0;
         let mut flush_addrs = heapless::Vec::<VirtAddr, TARGETED_FLUSH_LIMIT>::new();
@@ -1220,8 +1395,8 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             }
             let page_size = match page_selection {
                 RegionPageSelection::BasePages => T::PAGE_SIZE,
-                RegionPageSelection::Linear { allow_huge } => {
-                    largest_page_size::<T, A>(vaddr, paddr, size - offset, allow_huge)
+                RegionPageSelection::Linear { max_leaf_size } => {
+                    largest_page_size::<T, A>(vaddr, paddr, size - offset, max_leaf_size)
                 }
             };
             if let Err(err) = self.map(&MapConfig {
@@ -1315,7 +1490,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
             return Ok(());
         }
         self.validate_unmap_params(range.start, size)?;
-        self.validate_address_width(range.start, size, "unmap_owned")
+        Self::validate_address_width(range.start, size, "unmap_owned")
     }
 
     /// Unmaps one occupied leaf without reclaiming detached intermediate
@@ -1388,7 +1563,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 "Virtual address not aligned to map-deposit leaf size",
             ));
         }
-        self.validate_address_width(vaddr, page_size, "plan_map_page")?;
+        Self::validate_address_width(vaddr, page_size, "plan_map_page")?;
 
         let mut parent = self.root.clone();
         let mut level = Frame::<T, A>::PT_LEVEL;
@@ -1591,7 +1766,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 "Page move endpoints must align to the source leaf",
             ));
         }
-        self.validate_address_width(destination_vaddr, source.page_size, "plan_move_page")?;
+        Self::validate_address_width(destination_vaddr, source.page_size, "plan_move_page")?;
 
         let destination = match self.plan_map_page(destination_vaddr, source.page_size) {
             Ok(plan) if plan.attach_level == plan.target_level => {
@@ -2092,25 +2267,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
 
     /// 映射虚拟地址范围到物理地址范围
     pub fn map(&mut self, config: &MapConfig<PteConfigOf<T>>) -> PagingResult {
-        self.validate_mapping(config.vaddr, config.paddr, config.size)?;
-
-        let end_vaddr = config
-            .vaddr
-            .as_usize()
-            .checked_add(config.size)
-            .map(VirtAddr::from_usize)
-            .ok_or_else(|| PagingError::address_overflow("Virtual address overflow in map"))?;
-        self.root.map_range_recursive(MapRecursiveConfig {
-            start_vaddr: config.vaddr,
-            start_paddr: config.paddr,
-            end_vaddr,
-            level: Frame::<T, A>::PT_LEVEL,
-            allow_huge: config.allow_huge,
-            flush: config.flush,
-            pte_template: config.pte,
-        })?;
-
-        Ok(())
+        self.root.map_range_recursive(Self::mapping_config(config)?)
     }
 
     /// 取消映射虚拟地址范围
@@ -2141,7 +2298,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 ));
             }
         };
-        self.validate_address_width(start_vaddr, size, "unmap")?;
+        Self::validate_address_width(start_vaddr, size, "unmap")?;
 
         self.root.unmap_range_recursive(UnmapRecursiveConfig {
             start_vaddr,
@@ -2172,7 +2329,7 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                 ));
             }
         };
-        self.validate_address_width(config.start_vaddr, config.size, "unmap_with_config")?;
+        Self::validate_address_width(config.start_vaddr, config.size, "unmap_with_config")?;
 
         self.root.unmap_range_recursive(UnmapRecursiveConfig {
             start_vaddr: config.start_vaddr,
@@ -2235,6 +2392,11 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         Ok(())
     }
 
+    /// Walks present descriptors intersecting `[start_vaddr, end_vaddr)`.
+    ///
+    /// The iterator includes present intermediate page-table entries as well
+    /// as leaf and huge-block mappings. Use [`Self::walk_valid`] to restrict
+    /// the result to final mappings.
     pub fn walk(
         &self,
         start_vaddr: VirtAddr,
@@ -2287,40 +2449,56 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         (level != 0 && level <= T::LEVEL_BITS.len()).then(|| Frame::<T, A>::level_size(level))
     }
 
-    pub(crate) fn validate_mapping(
-        &self,
-        vaddr: VirtAddr,
-        paddr: PhysAddr,
-        size: usize,
-    ) -> PagingResult {
+    fn mapping_config(
+        config: &MapConfig<PteConfigOf<T>>,
+    ) -> PagingResult<MapRecursiveConfig<PteConfigOf<T>>> {
+        let MapConfig {
+            vaddr,
+            paddr,
+            size,
+            pte,
+            allow_huge,
+            flush,
+        } = *config;
         if size == 0 {
             return Err(PagingError::invalid_size("Size cannot be zero"));
         }
-
         if !vaddr.as_usize().is_multiple_of(T::PAGE_SIZE) {
             return Err(PagingError::alignment_error(
                 "Virtual address not page aligned",
             ));
         }
-
         if !paddr.as_usize().is_multiple_of(T::PAGE_SIZE) {
             return Err(PagingError::alignment_error(
                 "Physical address not page aligned",
             ));
         }
 
-        if vaddr.as_usize().checked_add(size).is_none()
-            || paddr.as_usize().checked_add(size).is_none()
+        // A partial final page still consumes a full base page. Keep the
+        // requested end for block selection so padding cannot create a block.
+        let overflow = || PagingError::address_overflow("Virtual or physical address overflow");
+        let mapped_size = size
+            .checked_next_multiple_of(T::PAGE_SIZE)
+            .ok_or_else(overflow)?;
+        if vaddr.as_usize().checked_add(mapped_size).is_none()
+            || paddr.as_usize().checked_add(mapped_size).is_none()
         {
-            return Err(PagingError::address_overflow(
-                "Virtual or physical address overflow",
-            ));
+            return Err(overflow());
         }
-        self.validate_address_width(vaddr, size, "map")
+        Self::validate_address_width(vaddr, size, "map")?;
+
+        Ok(MapRecursiveConfig {
+            start_vaddr: vaddr,
+            start_paddr: paddr,
+            end_vaddr: VirtAddr::from_usize(vaddr.as_usize() + size),
+            level: Frame::<T, A>::PT_LEVEL,
+            allow_huge,
+            flush,
+            pte_template: pte,
+        })
     }
 
     fn validate_address_width(
-        &self,
         start_vaddr: VirtAddr,
         size: usize,
         operation: &'static str,
@@ -2340,14 +2518,18 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         Ok(())
     }
 
+    /// Returns the architectural base page size in bytes.
     pub const fn page_size() -> usize {
         T::PAGE_SIZE
     }
 
+    /// Returns the number of page-table levels.
     pub const fn table_levels() -> usize {
         T::LEVEL_BITS.len()
     }
 
+    /// Returns the number of significant low virtual-address bits represented
+    /// by a page-table entry.
     pub const fn valid_bits() -> usize {
         Frame::<T, A>::PT_VALID_BITS
     }
@@ -2443,21 +2625,688 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     }
 }
 
+/// Returns the largest leaf size this step may install.
+///
+/// `max_leaf_size` bounds the block descriptor size; `None` leaves the
+/// architecture's block level as the only bound.
 fn largest_page_size<T: TableMeta, A: FrameAllocator>(
     vaddr: VirtAddr,
     paddr: PhysAddr,
     remaining: usize,
-    allow_huge: bool,
+    max_leaf_size: Option<usize>,
 ) -> usize {
-    if allow_huge {
-        let max_level = Frame::<T, A>::PT_LEVEL.min(T::MAX_BLOCK_LEVEL);
-        for level in (2..=max_level).rev() {
-            let page_size = Frame::<T, A>::level_size(level);
-            if vaddr.is_aligned(page_size) && paddr.is_aligned(page_size) && remaining >= page_size
-            {
-                return page_size;
-            }
+    let max_level = Frame::<T, A>::PT_LEVEL.min(T::MAX_BLOCK_LEVEL);
+    for level in (2..=max_level).rev() {
+        let page_size = Frame::<T, A>::level_size(level);
+        if max_leaf_size.is_some_and(|max_leaf_size| page_size > max_leaf_size) {
+            continue;
+        }
+        if vaddr.is_aligned(page_size) && paddr.is_aligned(page_size) && remaining >= page_size {
+            return page_size;
         }
     }
     T::PAGE_SIZE
+}
+
+/// Rejects a leaf bound that no page-table level can represent.
+fn validate_leaf_limit<T: TableMeta>(max_leaf_size: usize) -> PagingResult {
+    if max_leaf_size < T::PAGE_SIZE || !max_leaf_size.is_power_of_two() {
+        return Err(PagingError::invalid_size(
+            "Leaf size limit must be a power of two and at least one base page",
+        ));
+    }
+    Ok(())
+}
+
+/// Descriptor state accepted by one whole-leaf walk.
+enum LeafEdit<'a, C> {
+    Replace(&'a mut dyn FnMut(C) -> PagingResult<C>),
+    Revoke,
+    /// Reuse vacant slots in the hierarchy retained by a completed withdrawal.
+    Restore(C),
+}
+
+/// A validated half-open request for a whole-leaf descriptor transaction.
+struct WholeLeafRange {
+    start_vaddr: VirtAddr,
+    start_paddr: PhysAddr,
+    size: usize,
+    end_vaddr: VirtAddr,
+}
+
+/// Validates the arithmetic and alignment of a whole-leaf request.
+///
+/// Whether the request also starts and ends on whole *live* leaf boundaries
+/// cannot be decided here: only the walk observes the actual leaf layout.
+fn whole_leaf_range<T: TableMeta>(
+    start_vaddr: VirtAddr,
+    start_paddr: PhysAddr,
+    size: usize,
+) -> PagingResult<WholeLeafRange> {
+    if size == 0 {
+        return Err(PagingError::invalid_size(
+            "Whole-leaf transaction size must not be empty",
+        ));
+    }
+    if !start_vaddr.as_usize().is_multiple_of(T::PAGE_SIZE)
+        || !start_paddr.as_usize().is_multiple_of(T::PAGE_SIZE)
+    {
+        return Err(PagingError::alignment_error(
+            "Whole-leaf transaction address is not base-page aligned",
+        ));
+    }
+    if !size.is_multiple_of(T::PAGE_SIZE) {
+        return Err(PagingError::invalid_size(
+            "Whole-leaf transaction size must cover whole base pages",
+        ));
+    }
+    let end = start_vaddr
+        .as_usize()
+        .checked_add(size)
+        .ok_or_else(|| PagingError::address_overflow("Whole-leaf transaction virtual range"))?;
+    if start_paddr.as_usize().checked_add(size).is_none() {
+        return Err(PagingError::address_overflow(
+            "Whole-leaf transaction physical range",
+        ));
+    }
+    Ok(WholeLeafRange {
+        start_vaddr,
+        start_paddr,
+        size,
+        end_vaddr: VirtAddr::from_usize(end),
+    })
+}
+
+/// Collects every live leaf covering the part of `range` below `limit`, along
+/// with the transaction's decision for that leaf.
+///
+/// The walk is driven by the requested address and indexes every level with
+/// [`Frame::virt_to_index`], so it follows the metadata's real geometry: a
+/// canonical AArch64 EL1 kernel address (`0xffff_...`) selects the same entries
+/// as its low 48 bits, while a walk that rebuilt entry addresses from zero would
+/// compare a low address against the request and reject it. Only the entries
+/// covering the request are visited.
+///
+/// `cursor` strictly increases and each frame is entered at most once: a
+/// directory is descended once, limited to the part of its span inside the
+/// request, and a leaf must be the next expected leaf and map
+/// `start_paddr + offset`. A data frame reused at a second address is therefore
+/// rejected as a physical-address mismatch, and a reused *descriptor slot* can
+/// only be reached through a shared physical table frame, which the safety
+/// contract of [`PageTableRef::replace_whole_leaf_attributes`] excludes.
+///
+/// The request shape is shared by every whole-leaf transaction, so a capture
+/// that withdraws leaves reuses the same preflight and the same rejection
+/// boundaries as a replacement; only the decision recorded per leaf differs.
+fn collect_whole_leaves<T: TableMeta, A: FrameAllocator>(
+    frame: &mut Frame<T, A>,
+    level: usize,
+    range: &WholeLeafRange,
+    limit: VirtAddr,
+    cursor: &mut VirtAddr,
+    scratch: &mut LeafReplacementScratch<T>,
+    edit: &mut LeafEdit<'_, PteConfigOf<T>>,
+) -> PagingResult {
+    let level_size = Frame::<T, A>::level_size(level);
+    let is_dir = level > 1;
+    // SAFETY: the caller holds the page table's writer authority for the whole
+    // transaction and keeps the covered hierarchy a tree, so this is the only
+    // writer handle derived for this frame. Every access goes through it and no
+    // reference to these entries is created while the handle is live.
+    let entries = frame.as_slice_mut().as_mut_ptr();
+
+    while cursor.as_usize() < limit.as_usize() {
+        let index = Frame::<T, A>::virt_to_index(*cursor, level);
+        let entry_base = (cursor.as_usize() / level_size)
+            .checked_mul(level_size)
+            .ok_or_else(|| PagingError::address_overflow("Leaf replacement entry base"))?;
+
+        // SAFETY: `virt_to_index` returns an index inside this frame.
+        let entry = unsafe { entries.add(index).read() };
+        let vacant = entry.unused();
+        let restoring = matches!(edit, LeafEdit::Restore(_));
+        if vacant && !restoring || !vacant && !entry.present() {
+            return Err(PagingError::not_mapped());
+        }
+        let entry_end = entry_base.checked_add(level_size);
+        if vacant || level == 1 || entry.huge(is_dir) {
+            if restoring && (!vacant || level > T::MAX_BLOCK_LEVEL.max(1)) {
+                return Err(PagingError::hierarchy_error(
+                    "Withdrawn leaf slot is occupied or its directory is missing",
+                ));
+            }
+            let leaf_end = entry_end
+                .ok_or_else(|| PagingError::address_overflow("Leaf replacement leaf end"))?;
+            if entry_base < range.start_vaddr.as_usize() || leaf_end > range.end_vaddr.as_usize() {
+                return Err(PagingError::invalid_range(
+                    "Leaf replacement range does not start and end on whole live leaves",
+                ));
+            }
+            if entry_base != cursor.as_usize() {
+                return Err(PagingError::invalid_range(
+                    "Leaf replacement range is not covered by consecutive live leaves",
+                ));
+            }
+            let paddr = range.start_paddr + (entry_base - range.start_vaddr.as_usize());
+            if !vacant && entry.paddr(is_dir) != paddr {
+                return Err(PagingError::invalid_range(
+                    "Leaf replacement leaf physical address does not match the request",
+                ));
+            }
+            let config = match edit {
+                LeafEdit::Replace(replace) => Some(replace(entry.config(is_dir))?),
+                LeafEdit::Revoke => None,
+                LeafEdit::Restore(config) => Some(*config),
+            };
+            let next = if let Some(config) = config {
+                let next = T::P::new_page(paddr, config, is_dir);
+                if !next.present() || next.huge(is_dir) != is_dir || next.paddr(is_dir) != paddr {
+                    return Err(PagingError::hierarchy_error(
+                        "Replacement descriptor does not describe the requested leaf",
+                    ));
+                }
+                Some(next)
+            } else {
+                None
+            };
+            // SAFETY: `index` is inside this frame, so the address is non-null.
+            let leaf = unsafe { core::ptr::NonNull::new_unchecked(entries.add(index)) };
+            if !scratch.try_push(leaf, next) {
+                return Err(PagingError::NoMemory);
+            }
+            *cursor = VirtAddr::from_usize(leaf_end);
+            continue;
+        }
+
+        // Descend once, limited to the part of this directory inside the request,
+        // so the frame below receives a single writer handle.
+        let child_limit = entry_end.map_or(limit.as_usize(), |end| end.min(limit.as_usize()));
+        let mut child = Frame::<T, A>::from_paddr(entry.paddr(true), frame.allocator.clone());
+        collect_whole_leaves(
+            &mut child,
+            level - 1,
+            range,
+            VirtAddr::from_usize(child_limit),
+            cursor,
+            scratch,
+            edit,
+        )?;
+    }
+    Ok(())
+}
+
+impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
+    /// Runs the phases every whole-leaf transaction shares.
+    ///
+    /// The caller holds the page-table writer authority for the whole call and has
+    /// already validated the request arithmetic through [`whole_leaf_range`].
+    /// This helper applies the metadata's address-width rule and then captures
+    /// every covered leaf before any descriptor changes, so a rejection returns
+    /// [`LeafReplacementError::NotStarted`] with the mapping untouched. The
+    /// architecture preflight then runs, `before_break` runs exactly once with
+    /// every old leaf still live, every captured leaf is cleared, and one
+    /// [`TableMeta::flush_before_make`] covers the whole request range.
+    ///
+    /// `Ok` is returned only after that invalidation completed, with the captured
+    /// leaves still in `scratch`: the caller decides what follows the break
+    /// (install replacements, or report the withdrawn extent). Emptying the
+    /// buffer is not a job for these return paths; it is the [`LeafScratchGuard`]
+    /// the caller holds, which also covers an unwind from the capture or
+    /// maintenance closure. A failed flush reports
+    /// [`LeafReplacementError::Unconfirmed`] with every captured leaf left
+    /// cleared, because this helper never restores a descriptor.
+    ///
+    /// This is the only place that orders capture, preflight, maintenance, clear
+    /// and the break flush, so the replacement and revocation entry points cannot
+    /// drift apart. `operation` only names the entry point in the address-width
+    /// diagnostic.
+    fn begin_whole_leaf_break(
+        &mut self,
+        range: &WholeLeafRange,
+        scratch: &mut LeafScratchGuard<'_, T>,
+        mut edit: LeafEdit<'_, PteConfigOf<T>>,
+        before_break: impl FnOnce(),
+        operation: &'static str,
+    ) -> Result<(), LeafReplacementError> {
+        // Reuse the metadata's own width rule instead of inventing one: strict
+        // metadata rejects an address the hardware could not form.
+        Self::validate_address_width(range.start_vaddr, range.size, operation)
+            .map_err(LeafReplacementError::NotStarted)?;
+
+        let mut cursor = range.start_vaddr;
+        if let Err(error) = collect_whole_leaves(
+            &mut self.root,
+            Frame::<T, A>::PT_LEVEL,
+            range,
+            range.end_vaddr,
+            &mut cursor,
+            &mut **scratch,
+            &mut edit,
+        ) {
+            return Err(LeafReplacementError::NotStarted(error));
+        }
+        if cursor != range.end_vaddr {
+            // Every covered entry either advances the cursor or fails, so this
+            // guards the "exactly covers" rule rather than a reachable state.
+            return Err(LeafReplacementError::NotStarted(
+                PagingError::invalid_range(
+                    "Whole-leaf transaction range is not covered by live leaves",
+                ),
+            ));
+        }
+
+        // Architecture preflight: metadata that cannot confirm the
+        // break-before-make domain reports it here, before any descriptor is
+        // touched, and the mapping is still complete.
+        if let Err(error) = T::prepare_break_before_make() {
+            return Err(LeafReplacementError::NotStarted(error));
+        }
+
+        // The caller quiesces externally managed state with every old leaf still
+        // live. It runs exactly once, after the preflight succeeded.
+        before_break();
+
+        // Break: every captured leaf becomes invalid. Nothing is reclaimed; this
+        // layer never owned the physical frames.
+        for (leaf, _) in scratch.slots() {
+            // SAFETY: `leaf` still designates the descriptor captured above, in a
+            // frame this call owns. Clearing it is the documented writer
+            // operation on that frame.
+            unsafe {
+                let mut cleared = leaf.as_ptr().read();
+                cleared.clear();
+                leaf.as_ptr().write(cleared);
+            }
+        }
+
+        if let Err(error) = T::flush_before_make(range.start_vaddr, range.size) {
+            // The mapping is already broken. Reporting the transaction as
+            // complete without a completed pre-make invalidation could revive a
+            // stale translation, so every leaf stays invalid.
+            return Err(LeafReplacementError::Unconfirmed(error));
+        }
+        Ok(())
+    }
+
+    /// Replaces the attributes of every live leaf covering
+    /// `start_vaddr..start_vaddr + size` as one bounded transaction.
+    ///
+    /// The request must be a non-empty, base-page-aligned half-open range whose
+    /// translated physical range starts at `start_paddr` and has the same size.
+    /// It must be covered exactly by whole live leaves: the first and last leaf
+    /// may not be partially covered, no leaf may be missing or not present, and
+    /// every leaf must map `start_paddr + (leaf_base - start_vaddr)`. A block
+    /// leaf is replaced as a block and a base page as a base page: this call
+    /// never splits, merges, attaches or detaches a page-table descriptor, and
+    /// it never allocates or releases a page-table frame.
+    ///
+    /// `replacement` observes the configuration of each live leaf and returns
+    /// the configuration of its replacement. The physical frame and the leaf
+    /// level are supplied by this function, and the resulting descriptor is
+    /// preflighted to be a present leaf of the same kind for the same frame, so
+    /// a configuration that would clear validity or redirect the mapping is
+    /// rejected before any descriptor changes. A descriptor format whose
+    /// hardware may update accessed/dirty state must preserve or deliberately
+    /// clear it in the returned configuration.
+    ///
+    /// # Allocation
+    ///
+    /// The transaction allocates nothing: not a page-table frame and not
+    /// scratch growth. `scratch` must already hold one slot per replaced leaf
+    /// (reserve `size / T::PAGE_SIZE` when the live leaf layout is not known
+    /// yet); an exhausted reservation fails with [`PagingError::NoMemory`]
+    /// before any descriptor changes.
+    ///
+    /// # Ordering and failure
+    ///
+    /// 1. The request is validated and every leaf is captured for inspection
+    ///    only, so a rejection returns [`LeafReplacementError::NotStarted`] with
+    ///    the mapping untouched.
+    /// 2. [`TableMeta::prepare_break_before_make`] runs as the architecture's
+    ///    preflight; its error is reported as `NotStarted`, never swallowed.
+    /// 3. `before_break` runs exactly once, with every old leaf still live, for
+    ///    the work the caller's architecture needs before the break: it may read
+    ///    the call stack, read metadata it prepared outside the lock, and touch
+    ///    the old target mapping (for example cache maintenance over the frames
+    ///    being re-described). It must not re-enter this page table and must not
+    ///    publish or activate any access to the new mapping.
+    /// 4. Every old leaf is cleared, then [`TableMeta::flush_before_make`] is
+    ///    called once for the whole batch with the request range, not with one
+    ///    address per leaf. A failure here leaves every leaf invalid and returns
+    ///    [`LeafReplacementError::Unconfirmed`]: no replacement may be published
+    ///    after an incomplete pre-make invalidation.
+    /// 5. Every replacement leaf is written back serially, then
+    ///    [`TableMeta::flush_after_make`] is called once for the whole request
+    ///    range to publish them and to invalidate a translation the CPU may have
+    ///    cached as invalid. That is a publication hook with its own contract,
+    ///    not a second pre-make flush; a failure returns `Unconfirmed` with the
+    ///    new leaves installed.
+    ///
+    /// # Scope and flush domain
+    ///
+    /// This is a bounded transaction for one production consumer, not a general
+    /// page-table walker: it visits only the entries covering the request, uses
+    /// this metadata's [`Frame::virt_to_index`] geometry, and assumes the covered
+    /// hierarchy is a tree. Each phase uses its own metadata hook over the one
+    /// range: [`TableMeta::flush_before_make`] for the break and
+    /// [`TableMeta::flush_after_make`] for the publication. The coverage domain
+    /// belongs to [`TableMeta`]: the default implementation performs a full
+    /// invalidation when the range spans more than one base page and a
+    /// single-address leaf invalidation for exactly one base page, in both
+    /// phases. Metadata for architectures other than AArch64 must establish that
+    /// its domain in each phase covers every CPU and stage that can hold a
+    /// translation of the range. This API asserts no real hardware behaviour of a
+    /// platform and never waits for a remote acknowledgment itself.
+    ///
+    /// # Caller obligations
+    ///
+    /// This layer owns no physical memory, so for the whole transaction the
+    /// caller must:
+    ///
+    /// - be the only software writer of this page table and of the covered
+    ///   hierarchy, and keep that hierarchy a tree: every physical page-table
+    ///   frame reachable from the covered entries is reachable exactly once, with
+    ///   no shared sub-table and no cycle. The walk holds one writer handle per
+    ///   visited frame and does not deduplicate frames, so a shared frame would be
+    ///   entered twice;
+    /// - exclude every CPU and DMA agent from *using* the replaced range through
+    ///   any alias, including a translation obtained before the call, until the
+    ///   invalidation this API performs is confirmed in the caller's domain. A
+    ///   hardware walker may still read the descriptors and cannot be prevented
+    ///   from doing so; the caller owns the TLBI confirmation that makes those
+    ///   walks, and any stale translation, harmless;
+    /// - prevent any CPU from loading an old root or relying on a stale hierarchy
+    ///   entry, and keep the page-table frames themselves, through every alias,
+    ///   out of the replaced range;
+    /// - treat `Unconfirmed` as permanent: the affected physical memory may
+    ///   never be resumed, restored or returned to an allocator, because a failed
+    ///   pre-make flush can leave a stale translation live on a CPU that never
+    ///   acknowledged it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must satisfy the obligations above and must be the only writer
+    /// of the covered descriptors. From the clear step until the final flush the
+    /// range may be untranslated on any CPU, so no access through the old or the
+    /// new mapping may be relied on during the call.
+    pub unsafe fn replace_whole_leaf_attributes(
+        &mut self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+        scratch: &mut LeafReplacementScratch<T>,
+        replacement: impl FnMut(PteConfigOf<T>) -> PagingResult<PteConfigOf<T>>,
+        before_break: impl FnOnce(),
+    ) -> Result<(), LeafReplacementError> {
+        let mut scratch = LeafScratchGuard::new(scratch);
+        let mut replacement = replacement;
+        let range = whole_leaf_range::<T>(start_vaddr, start_paddr, size)
+            .map_err(LeafReplacementError::NotStarted)?;
+        self.begin_whole_leaf_break(
+            &range,
+            &mut scratch,
+            LeafEdit::Replace(&mut replacement),
+            before_break,
+            "replace_whole_leaf_attributes",
+        )?;
+
+        Self::publish_whole_leaves(&range, &scratch)
+    }
+
+    fn publish_whole_leaves(
+        range: &WholeLeafRange,
+        scratch: &LeafReplacementScratch<T>,
+    ) -> Result<(), LeafReplacementError> {
+        for (leaf, replacement) in scratch.slots() {
+            if let Some(replacement) = replacement {
+                // SAFETY: the exclusive walk retained each slot once. It is
+                // still vacant and the break invalidation has completed.
+                unsafe { leaf.as_ptr().write(replacement) };
+            }
+        }
+        T::flush_after_make(range.start_vaddr, range.size)
+            .map_err(LeafReplacementError::Unconfirmed)
+    }
+
+    /// Reinstalls a withdrawn linear extent with a caller-approved configuration.
+    ///
+    /// Rewalks the retained directories without allocating or splitting leaves.
+    /// No descriptor is written until the entire extent is vacant and fits the
+    /// scratch space. A failed publication must quarantine the backing.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have kept this exact root and its covered hierarchy alive
+    /// with the same directories since withdrawal, exclusive writer access and no other
+    /// aliases. It must own the frames, have stopped all users (including DMA),
+    /// completed cache maintenance and invalidations in every other translation
+    /// domain, and verified that `config` is valid for the full extent. No agent
+    /// may access the range until publication is confirmed. A failed publication
+    /// forbids reuse of the extent, including through the new mapping.
+    pub unsafe fn restore_whole_leaves(
+        &mut self,
+        revoked: RevokedLeafExtent<T>,
+        config: PteConfigOf<T>,
+        scratch: &mut LeafReplacementScratch<T>,
+    ) -> Result<(), LeafReplacementError> {
+        let mut scratch = LeafScratchGuard::new(scratch);
+        if self.root_paddr() != revoked.root_paddr {
+            return Err(LeafReplacementError::NotStarted(
+                PagingError::hierarchy_error("Withdrawal belongs to a different root"),
+            ));
+        }
+        let range = whole_leaf_range::<T>(revoked.vaddr, revoked.paddr, revoked.size)
+            .map_err(LeafReplacementError::NotStarted)?;
+        let mut cursor = revoked.vaddr;
+        collect_whole_leaves(
+            &mut self.root,
+            Frame::<T, A>::PT_LEVEL,
+            &range,
+            range.end_vaddr,
+            &mut cursor,
+            &mut scratch,
+            &mut LeafEdit::Restore(config),
+        )
+        .map_err(LeafReplacementError::NotStarted)?;
+        if cursor != range.end_vaddr || scratch.len() != revoked.leaves {
+            return Err(LeafReplacementError::NotStarted(
+                PagingError::hierarchy_error("Withdrawn leaf layout changed"),
+            ));
+        }
+        T::prepare_break_before_make().map_err(LeafReplacementError::NotStarted)?;
+        Self::publish_whole_leaves(&range, &scratch)
+    }
+
+    /// Withdraws every live leaf covering `start_vaddr..start_vaddr + size` as
+    /// one break-before-make transaction.
+    ///
+    /// The request has exactly the shape
+    /// [`Self::replace_whole_leaf_attributes`] documents: non-empty,
+    /// base-page-aligned, translating forward to `start_paddr..start_paddr +
+    /// size`, and covered by whole live leaves, including block leaves, which are
+    /// withdrawn as blocks. No descriptor is split, merged, attached or detached,
+    /// and no page-table or data frame is allocated or released. Empty
+    /// intermediate directories stay linked, so a later mapping through the same
+    /// path reuses them instead of allocating a new hierarchy.
+    ///
+    /// # Ordering
+    ///
+    /// This is the same transaction
+    /// [`Self::replace_whole_leaf_attributes`] documents, including its
+    /// allocation rule, its capture-before-change rule, the architecture
+    /// preflight, the single `before_break` maintenance call with every old leaf
+    /// still live, and one [`TableMeta::flush_before_make`] over the whole request
+    /// range. It stops after that break phase: there is no make phase, so a
+    /// successful flush returns the [`RevokedLeafExtent`] instead of installing
+    /// descriptors. The scratch is left empty, no raw descriptor handle outlives
+    /// the call, and no alias to the extent is activated.
+    ///
+    /// # Failure handling
+    ///
+    /// A rejection before the break returns [`LeafReplacementError::NotStarted`]
+    /// with every descriptor, page-table frame and cached translation still
+    /// describing the original mapping. A failed break flush returns
+    /// [`LeafReplacementError::Unconfirmed`] with every captured leaf already
+    /// cleared and left cleared: the extent must be retired permanently and must
+    /// not be returned to an allocator. An `Unconfirmed` call yields no [`RevokedLeafExtent`] that
+    /// could be used to put the extent back. Only the caller's own stop/reset of
+    /// every user followed by a fresh mapping decision that re-proves exclusivity
+    /// can establish a new mapping.
+    ///
+    /// # What the result establishes, and what it does not
+    ///
+    /// The result states that this root no longer establishes a translation for
+    /// the extent, that the metadata's flush domain completed the invalidation
+    /// for it, and which physical extent must now be retired. It deliberately
+    /// does not establish that:
+    ///
+    /// - every CPU or DMA agent outside that flush domain has stopped using the
+    ///   extent; the caller still owns that shootdown and must complete it before
+    ///   reusing or freeing the physical frames;
+    /// - the extent is free of guest cache state, of a host-canonical alias in
+    ///   any other page table, or of device DMA that reached the same physical
+    ///   memory through another root; retiring those is a separate owner decision
+    ///   made above this layer;
+    /// - the caller may restore the mapping: [`Self::restore_whole_leaves`]
+    ///   requires a fresh quiescence and cache handoff proof;
+    /// - the withdrawal still holds later: the value observes one call. It
+    ///   describes the table only while the same owner keeps this root identity,
+    ///   keeps the hierarchy exclusive and does not remap the range through this
+    ///   or any other root. The root address it carries is metadata about where
+    ///   the withdrawal happened, not a long-lived capability, ownership token or
+    ///   reusable handle.
+    ///
+    /// # Scope
+    ///
+    /// This is a bounded primitive for one root's covered hierarchy. It owns no
+    /// physical memory, implements no pool or owner, and makes no claim about the
+    /// hardware state of any other root.
+    ///
+    /// # Caller obligations
+    ///
+    /// For the whole transaction the caller must:
+    ///
+    /// - be the only software writer of this page table and of the covered
+    ///   hierarchy, and own every frame reachable through the covered entries: the
+    ///   hierarchy under the request must be a tree that no other root shares,
+    ///   including entries shared by `share_root_entries_from`, because the walk
+    ///   holds one writer handle per visited frame and does not deduplicate
+    ///   frames;
+    /// - prove that every covered leaf is exclusively this caller's: no other
+    ///   vCPU, host path or agent may use the extent through any alias, and the
+    ///   caller's lock must already exclude writers that could repopulate a leaf
+    ///   during the call;
+    /// - exclude every CPU and DMA agent from *using* the extent from the clear
+    ///   step until the invalidation is confirmed in the caller's domain, and keep
+    ///   the page-table frames themselves, through every alias, out of the revoked
+    ///   range;
+    /// - treat `Unconfirmed` as permanent: the affected physical memory may never
+    ///   be resumed, restored or returned to an allocator, because a failed
+    ///   pre-make flush can leave a stale translation live on a CPU that never
+    ///   acknowledged it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must satisfy the obligations above: exclusively own the covered
+    /// leaves and their hierarchy, and be the only writer of the covered
+    /// descriptors. From the clear step until the flush returns, the extent may be
+    /// untranslated on any CPU, so no access through it may be relied on during
+    /// the call.
+    pub unsafe fn revoke_whole_leaves(
+        &mut self,
+        start_vaddr: VirtAddr,
+        start_paddr: PhysAddr,
+        size: usize,
+        scratch: &mut LeafReplacementScratch<T>,
+        before_break: impl FnOnce(),
+    ) -> Result<RevokedLeafExtent<T>, LeafReplacementError> {
+        let mut scratch = LeafScratchGuard::new(scratch);
+        let range = whole_leaf_range::<T>(start_vaddr, start_paddr, size)
+            .map_err(LeafReplacementError::NotStarted)?;
+        self.begin_whole_leaf_break(
+            &range,
+            &mut scratch,
+            LeafEdit::Revoke,
+            before_break,
+            "revoke_whole_leaves",
+        )?;
+        // Read the captured count before the scratch is reused: it is the only
+        // place the per-leaf decomposition exists and it is not retained.
+        let leaves = scratch.len();
+        Ok(RevokedLeafExtent {
+            root_paddr: self.root_paddr(),
+            vaddr: start_vaddr,
+            paddr: start_paddr,
+            size,
+            leaves,
+            _marker: PhantomData,
+        })
+    }
+}
+
+/// Observation of one completed whole-leaf withdrawal.
+///
+/// [`PageTableRef::revoke_whole_leaves`] returns this only after every covered
+/// descriptor was cleared and the metadata's pre-make invalidation completed. It
+/// names the root that was mutated, the virtual range that no longer translates
+/// and the physical extent whose translations were withdrawn; the leaf count
+/// records how the request was decomposed.
+///
+/// The value owns no memory and hands out no descriptor handle: the mapped data
+/// frames, every page-table frame and every byte of the hierarchy remain with
+/// their owners. Reusing or freeing the named extent therefore still requires
+/// the caller's own quiescence and shootdown proof, including when using
+/// [`PageTableRef::restore_whole_leaves`].
+///
+/// It describes the page table only while the same owner keeps this root
+/// identity, keeps the hierarchy exclusive and does not remap the extent through
+/// this or any other root. The root address is metadata about where the
+/// withdrawal happened; it is not a capability, an ownership token or a handle
+/// that may be reused later, and no state is revalidated when this value is read.
+pub struct RevokedLeafExtent<T: TableMeta> {
+    root_paddr: PhysAddr,
+    vaddr: VirtAddr,
+    paddr: PhysAddr,
+    size: usize,
+    leaves: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T: TableMeta> RevokedLeafExtent<T> {
+    /// Returns the physical root whose descriptors were cleared.
+    pub const fn root_paddr(&self) -> PhysAddr {
+        self.root_paddr
+    }
+
+    /// Returns the first virtual address that no longer translates.
+    pub const fn vaddr(&self) -> VirtAddr {
+        self.vaddr
+    }
+
+    /// Returns the first physical address of the withdrawn extent.
+    pub const fn paddr(&self) -> PhysAddr {
+        self.paddr
+    }
+
+    /// Returns the number of bytes withdrawn, starting at [`Self::paddr`].
+    pub const fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Returns how many live leaves represented the withdrawn extent.
+    pub const fn leaf_count(&self) -> usize {
+        self.leaves
+    }
+}
+
+impl<T: TableMeta> core::fmt::Debug for RevokedLeafExtent<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RevokedLeafExtent")
+            .field("root_paddr", &self.root_paddr)
+            .field("vaddr", &self.vaddr)
+            .field("paddr", &self.paddr)
+            .field("size", &self.size)
+            .field("leaves", &self.leaves)
+            .finish_non_exhaustive()
+    }
 }

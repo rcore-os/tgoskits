@@ -160,6 +160,8 @@ where
         unsafe { core::slice::from_raw_parts(vaddr as *const T::P, self.len()) }
     }
 
+    /// Returns the number of page-table entry slots across all frames in this
+    /// frame range.
     pub fn len(&self) -> usize {
         self.frames * Self::LEN
     }
@@ -225,6 +227,17 @@ where
         (1..=Self::PT_LEVEL).find(|level| Self::level_size(*level) == page_size)
     }
 
+    /// Updates the configuration of the occupied leaf or huge block covering
+    /// `vaddr` without changing its physical address or mapping size.
+    ///
+    /// `level` is the starting table level (`1` is a leaf table). Returns the
+    /// affected mapping size in bytes and whether a break-before-make sequence
+    /// was used. Returns `NotMapped` if no occupied mapping covers `vaddr`, and
+    /// propagates break-before-make capability or shootdown errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `level` is outside `1..=TableMeta::LEVEL_BITS.len()`.
     pub fn protect_recursive(
         &mut self,
         vaddr: VirtAddr,
@@ -423,6 +436,18 @@ where
         )
     }
 
+    /// Replaces the physical address and configuration of the occupied leaf or
+    /// huge block covering `vaddr`.
+    ///
+    /// The replacement physical address is aligned down to the mapping size.
+    /// `level` is the starting table level (`1` is a leaf table). Returns the
+    /// affected mapping size in bytes and whether break-before-make was used.
+    /// Returns `NotMapped` if no occupied mapping covers `vaddr`, and propagates
+    /// break-before-make capability or shootdown errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `level` is outside `1..=TableMeta::LEVEL_BITS.len()`.
     pub fn remap_recursive(
         &mut self,
         vaddr: VirtAddr,

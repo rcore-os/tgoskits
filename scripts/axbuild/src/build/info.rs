@@ -681,6 +681,14 @@ pub(crate) fn into_base_cargo_config(
         runtime.scheduler_tick_ms.to_string(),
     );
     env.insert("AX_NOHZ_FULL".into(), runtime.nohz_full.to_string());
+    env.insert(
+        "AX_EXCLUSIVE_CPU_POOL".into(),
+        runtime.exclusive_cpu_pool.to_string(),
+    );
+    env.insert(
+        "AX_HOUSEKEEPING_CPUS".into(),
+        runtime.housekeeping_cpus.to_string(),
+    );
     Cargo {
         env,
         target,
@@ -782,7 +790,10 @@ pub(crate) fn resolve_std_cargo_config(
     let fake_lib_dir = std_fake_lib_dir(axbuild_dir, &std_target.target_name, files);
     let wrapper =
         std_linker_wrapper_path(axbuild_dir, &std_target.target_name, &fake_lib_dir, files)?;
-    let extra_rustflags = std::mem::take(&mut config.rustflags);
+    // Mark target links in the active rustflags source, even when an
+    // environment override supersedes the generated target configuration.
+    let mut extra_rustflags = std::mem::take(&mut config.rustflags);
+    extra_rustflags.insert(0, format!("-Clink-args=-T{ARCEOS_LINKER_SCRIPT}"));
     let mut cargo = into_base_cargo_config(
         config,
         package.to_string(),

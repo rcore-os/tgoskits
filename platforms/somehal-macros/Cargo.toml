@@ -16,4 +16,4 @@ proc-macro = true
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
 syn = { workspace = true, features = ["extra-traits", "full"] }
-darling = "0.23"
+darling.workspace = true

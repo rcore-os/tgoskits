@@ -48,10 +48,10 @@ fn expand_root_passthrough(
 
     vm_config.clear_pass_through_devices();
     let mut added = 0;
-    for range in ranges
-        .into_iter()
-        .filter(|range| !passthrough_range_is_occupied(range, vm_create_config))
-    {
+    for range in ranges {
+        if passthrough_range_is_occupied(&range, vm_create_config)? {
+            continue;
+        }
         vm_config.add_pass_through_device(HostDeviceAssignment {
             name: range.name,
             base_gpa: range.base,
@@ -74,12 +74,18 @@ fn expand_root_passthrough(
 fn passthrough_range_is_occupied(
     range: &AcpiPassthroughRange,
     vm_create_config: &GuestConfig,
-) -> bool {
-    vm_create_config
-        .kernel
-        .memory_regions
-        .iter()
-        .any(|memory| ranges_overlap(range.base, range.size, memory.gpa, memory.size))
+) -> AxVmResult<bool> {
+    for region in &vm_create_config.kernel.memory_regions {
+        let Some(gpa) = region.fixed_gpa() else {
+            continue;
+        };
+        let base = gpa.as_usize();
+        let size = region.size_bytes();
+        if ranges_overlap(range.base, range.size, base, size) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn ranges_overlap(base: usize, size: usize, other_base: usize, other_size: usize) -> bool {

@@ -60,8 +60,8 @@ pub use axvm_types::GuestPhysAddr;
 pub use build_context::{DeviceBuildContext, MsiEndpointRange};
 pub use builder::DeviceRuntimeBuilder;
 pub use device::{
-    DeviceRuntime, GuestCpuFreqPort, RuntimeAccessPorts, StopAccessPort, TimerAccessPort,
-    WakeAccessPort, WorkAccessPort,
+    DeviceRuntime, DeviceWriteOutcome, GuestCpuFreqPort, RuntimeAccessPorts, StopAccessPort,
+    TimerAccessPort, WakeAccessPort, WorkAccessPort,
 };
 pub use error::{DeviceManagerError, DeviceManagerResult};
 pub use fw_cfg::{
@@ -71,12 +71,12 @@ pub use fw_cfg::{
 };
 pub use graph::{
     DeclaredDeviceGraph, DeviceFirmwareBinding, DeviceGraphBuilder, DeviceGraphError, DeviceNodeId,
-    DeviceNodeKind, DeviceNodeSpec, HostPassthroughMapping, ResolvedDeviceGraph,
-    ResolvedDeviceNode,
+    DeviceNodeKind, DeviceNodeSpec, HostDmaBinding, HostDmaCapability, HostDmaEvidence,
+    HostMappingOwner, HostPassthroughMapping, ResolvedDeviceGraph, ResolvedDeviceNode,
 };
 pub use interrupt::{ControllerRegistration, InterruptRegistrationError};
 pub use ivshmem::{
-    BackingAllocation, Bar2CachePolicy, Bar2Section, COMMON_SIZE_OFFSET, DOORBELL_OFFSET,
+    Bar2CachePolicy, Bar2Section, COMMON_SIZE_OFFSET, DOORBELL_OFFSET,
     DOORBELL_SOURCE_BITMAP_OFFSET, DOORBELL_SOURCE_BITMAP_WORDS, Doorbell, DoorbellEvent,
     EVENT_STATUS_DOORBELL, EVENT_STATUS_OFFSET, EVENT_STATUS_PEER_EPOCH, ID_OFFSET,
     INTERRUPT_CONTROL_OFFSET, IvshmemDirectPlan, IvshmemError, IvshmemEventSink, IvshmemLink,
@@ -84,7 +84,8 @@ pub use ivshmem::{
     LinkProfile, MAX_PEERS_LIMIT, MAXIMUM_PEERS_OFFSET, MESSAGE_LANES_MAX_BAR2_SIZE,
     MESSAGE_LANES_MAX_PEERS, OUTPUT_SIZE_OFFSET, PEER_EPOCH_OFFSET, PEER_EPOCH_STRIDE,
     PeerAttachment, PeerId, PeerReservation, REGISTER_PAGE_SIZE, SHARED_MEMORY_SIZE, STATE_OFFSET,
-    SectionDesc, SharedBackingAllocator, SharedBarBacking,
+    SectionDesc, SharedBarBacking, SharedMemory, SharedMemoryGrant, SharedMemoryProvider,
+    SharedMemoryRequest, SharedMemoryType,
 };
 #[cfg(target_arch = "loongarch64")]
 // Reusable LoongArch device models. These are target-gated device packages,
@@ -102,14 +103,15 @@ pub use pci::{
     BarAssignment, ConfigOffset, EndpointIrqTransitionPermit, MSIX_BAR_INDEX, MSIX_BAR_SIZE,
     MSIX_CAPABILITY_ID, MSIX_MESSAGE_CONTROL_ENABLE, MSIX_MESSAGE_CONTROL_FUNCTION_MASK,
     MSIX_PBA_OFFSET, MSIX_TABLE_ENTRY_SIZE, MSIX_TABLE_OFFSET, MsixState, MsixTableEntry,
-    PciBarAccess, PciBarDecodePolicy, PciBarIndex, PciBarRevision, PciBarRoute, PciBdf,
-    PciCapabilityByteMode, PciCapabilityEffectAccess, PciCapabilityEffectRegion, PciCapabilityId,
-    PciCapabilityLayout, PciCapabilitySnapshot, PciCapabilitySpec, PciClass, PciCommandRevision,
-    PciCommandState, PciConfigEffectId, PciConfigReadEffect, PciConfigWriteEffect,
-    PciEcamConfigFrontend, PciEndpointContext, PciEndpointIdentity, PciError, PciFunction,
-    PciFunctionRequirement, PciFunctionSpec, PciHostKey, PciHostProvider, PciIntxPin,
-    PciIntxRequirement, PciIntxRouter, PciMemoryApertureDevice, PciMemoryBar, PciResult,
-    PciRootBinding, PciRootBindingKey, PciRootLifecycle, PciRootState, PciSegment, ResolvedPciBar,
+    PausedPciWrite, PciBarAccess, PciBarDecodePolicy, PciBarIndex, PciBarRevision, PciBarRoute,
+    PciBdf, PciCapabilityByteMode, PciCapabilityEffectAccess, PciCapabilityEffectRegion,
+    PciCapabilityId, PciCapabilityLayout, PciCapabilitySnapshot, PciCapabilitySpec, PciClass,
+    PciCommandRevision, PciCommandState, PciConfigEffectId, PciConfigReadEffect,
+    PciConfigWriteChange, PciConfigWriteEffect, PciDirectChange, PciEcamConfigFrontend,
+    PciEndpointContext, PciEndpointIdentity, PciError, PciFunction, PciFunctionRequirement,
+    PciFunctionSpec, PciHostKey, PciHostProvider, PciIntxPin, PciIntxRequirement, PciIntxRouter,
+    PciMemoryApertureDevice, PciMemoryBar, PciOwnedConfigWrite, PciResult, PciRootBinding,
+    PciRootBindingKey, PciRootLifecycle, PciRootState, PciSegment, ResolvedPciBar,
     ResolvedPciFunction, ResolvedPciIntx, ResolvedPciTopology, msix_capability_spec,
 };
 #[cfg(target_arch = "x86_64")]
@@ -128,7 +130,7 @@ pub use serial::{
     Uart16550, build_16550_mmio, build_16550_port, build_pl011_mmio,
 };
 pub use service::{DeviceServices, ServiceCardinality, ServiceKey};
-pub use stage2_remap::{DirectMapping, DirectMappingFault, GpaRange, Stage2Remap};
+pub use stage2_remap::{DirectMapping, DirectMappingFault, Stage2Remap};
 #[cfg(target_arch = "x86_64")]
 // Reusable x86 device models and narrow typed services. These are target-gated
 // device packages, not part of the architecture-neutral framework core.

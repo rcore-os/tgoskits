@@ -1,17 +1,20 @@
-use std::{fs, path::Path, process::Command};
+use std::{fs, io::Write, path::Path, process::Command};
 
 use anyhow::{Context, ensure};
 use ostool::BootPayloadConfig;
 use serde::Deserialize;
+use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 use super::QemuConfig;
+use crate::image::{InitramfsBuilder, InitramfsCompression};
 
 #[derive(Deserialize)]
 struct HostInitramfsFixture {
     source: Option<String>,
     #[serde(default)]
     init_source: Option<String>,
+    init_project: Option<String>,
 }
 
 /// Builds a test archive before its boot payload is handed to a runner.
@@ -32,30 +35,21 @@ pub(crate) fn prepare_host_initramfs_payload(
     }
     let fixture: HostInitramfsFixture = toml::from_str(&fs::read_to_string(&manifest)?)
         .with_context(|| format!("failed to parse {}", manifest.display()))?;
-    let Some(source_path) = &fixture.source else {
+    ensure!(
+        fixture.init_project.is_none() || fixture.init_source.is_none(),
+        "init_project and init_source are mutually exclusive"
+    );
+    if fixture.source.is_none() && fixture.init_project.is_none() {
         ensure!(
             fixture.init_source.is_none(),
             "init_source requires a fixture source directory"
         );
         return Ok(false);
-    };
+    }
     ensure!(
         boot.initramfs.is_none(),
         "{} must not also set an initramfs in the run configuration",
         manifest.display()
-    );
-    // Fixtures may live in the build target directory, which a caller can move
-    // with `--target-dir`; the shared resolution keeps the declared
-    // `${workspace}/target/axbuild` paths pointing at the real target dir.
-    let source = crate::context::resolve_axbuild_artifact_path(
-        workspace_root,
-        target_dir,
-        &workspace_root.join(source_path),
-    );
-    ensure!(
-        source.is_dir(),
-        "missing initramfs source {}",
-        source.display()
     );
     let case_path = case_dir
         .strip_prefix(workspace_root)
@@ -66,23 +60,49 @@ pub(crate) fn prepare_host_initramfs_payload(
         .join(format!("{arch}.cpio"));
     fs::create_dir_all(output.parent().expect("archive has a parent"))?;
     let staging = tempfile::tempdir_in(output.parent().expect("archive has a parent"))?;
-    copy_fixture(&source, staging.path())?;
+    if let Some(source_path) = &fixture.source {
+        // Fixtures may live in the build target directory, which a caller can move
+        // with `--target-dir`; the shared resolution keeps the declared
+        // `${workspace}/target/axbuild` paths pointing at the real target dir.
+        let source = crate::context::resolve_axbuild_artifact_path(
+            workspace_root,
+            target_dir,
+            &workspace_root.join(source_path),
+        );
+        ensure!(
+            source.is_dir(),
+            "missing initramfs source {}",
+            source.display()
+        );
+        copy_fixture(&source, staging.path())?;
+    }
+    if let Some(project) = fixture.init_project {
+        build_init_project(arch, &case_dir.join(project), staging.path())?;
+    }
 
     if let Some(init_source) = fixture.init_source {
-        ensure!(arch == "aarch64", "test init source supports only aarch64");
+        ensure!(
+            matches!(arch, "aarch64" | "riscv64"),
+            "test init source supports only aarch64 and riscv64, got `{arch}`"
+        );
         let init_source = workspace_root.join(init_source);
         ensure!(
             init_source.is_file(),
             "missing init source {}",
             init_source.display()
         );
-        let entry_source = init_source.with_file_name("entry-aarch64.S");
+        let entry_source = init_source.with_file_name(format!("entry-{arch}.S"));
         ensure!(
             entry_source.is_file(),
             "missing init entry {}",
             entry_source.display()
         );
-        build_test_init(&entry_source, &init_source, &staging.path().join("init"))?;
+        build_test_init(
+            arch,
+            &entry_source,
+            &init_source,
+            &staging.path().join("init"),
+        )?;
     }
 
     crate::image::pack_initramfs_dir(staging.path(), &output)?;
@@ -104,112 +124,146 @@ pub(crate) fn prepare_host_initramfs(
     prepare_host_initramfs_payload(workspace_root, target_dir, case_dir, arch, &mut qemu.boot)
 }
 
-/// Appends the map generated for the final target ELF to a prepared host
-/// initramfs.  Newc archives may be concatenated and `ax-fs-ng` applies later
-/// entries last, so this does not rebuild or mutate the fixture tree.
-pub(crate) fn append_target_backtrace_map(
+/// Prepares an initramfs with the symbol maps generated for the final target ELF.
+/// The caller must retain the returned file until the runner finishes.
+pub(crate) fn prepare_target_initramfs_with_symbols(
     target_dir: &Path,
     target: &str,
     debug: bool,
-    qemu: &mut QemuConfig,
-) -> anyhow::Result<()> {
-    if target.starts_with("x86_64") && !qemu.uefi {
-        // ostool cannot hand a host initramfs to the direct x86_64 loader.
-        // UEFI cases and the aarch64/riscv64 direct loaders retain the normal
-        // initramfs contract; direct x86_64 cases must use a disk-visible map
-        // or switch to UEFI explicitly.
-        log::debug!("skip target symbol maps for direct x86_64 QEMU; host initramfs requires UEFI");
-        return Ok(());
-    }
+    qemu: &QemuConfig,
+) -> anyhow::Result<Option<NamedTempFile>> {
     let profile = if debug { "debug" } else { "release" };
     let map = target_dir.join(target).join(profile).join("starryos.axbt");
-    if !map.is_file() {
-        return Ok(());
-    }
-    append_backtrace_map(qemu, &map, target)
+    prepare_qemu_initramfs_with_symbols(qemu, &map, target)
 }
 
-/// Appends an AXBT sidecar to an already prepared initramfs.
-pub(crate) fn append_backtrace_map(
-    qemu: &mut QemuConfig,
+/// Prepares symbol maps for QEMU loaders that support a host initramfs.
+/// The caller must retain the returned file until QEMU finishes.
+pub(crate) fn prepare_qemu_initramfs_with_symbols(
+    qemu: &QemuConfig,
     map: &Path,
     target: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<NamedTempFile>> {
     if target.starts_with("x86_64") && !qemu.uefi {
+        // ostool cannot hand a host initramfs to the direct x86_64 loader.
         log::debug!("skip target symbol maps for direct x86_64 QEMU; host initramfs requires UEFI");
-        return Ok(());
+        return Ok(None);
     }
-    append_backtrace_map_to_initramfs(&mut qemu.boot.initramfs, map)
+    prepare_initramfs_with_symbols(qemu.boot.initramfs.as_deref().map(Path::new), map)
 }
 
-/// Appends an AXBT sidecar to a boot payload that is not represented by QEMU.
-/// U-Boot and board runners use the same initramfs contract as QEMU.
-pub(crate) fn append_backtrace_map_to_initramfs(
-    initramfs: &mut Option<String>,
+/// Builds a temporary boot payload from a read-only input and one symbol archive.
+/// Returns `None` when neither AXBT nor AXKS exists. With no input, the payload
+/// contains only symbols. The caller must set the boot path and retain the file
+/// until the runner finishes; dropping the file removes the generated payload.
+pub(crate) fn prepare_initramfs_with_symbols(
+    input: Option<&Path>,
     map: &Path,
-) -> anyhow::Result<()> {
-    append_file_to_initramfs(initramfs, map, "symbols/kernel.axbt")?;
+) -> anyhow::Result<Option<NamedTempFile>> {
     let kernel_symbols = map.with_extension("axks");
-    if kernel_symbols.is_file() {
-        append_file_to_initramfs(initramfs, &kernel_symbols, "symbols/kernel.axks")?;
+    if !map.is_file() && !kernel_symbols.is_file() {
+        return Ok(None);
     }
+    let mut symbols = InitramfsBuilder::new();
+    symbols.add_directory("symbols", 0o755)?;
+    for (source, guest_path) in [
+        (map, "symbols/kernel.axbt"),
+        (kernel_symbols.as_path(), "symbols/kernel.axks"),
+    ] {
+        if source.is_file() {
+            let contents = fs::read(source).with_context(|| {
+                format!("failed to read target symbol map {}", source.display())
+            })?;
+            symbols.add_file(guest_path, &contents, 0o644)?;
+        }
+    }
+    let mut output = tempfile::Builder::new()
+        .prefix("boot-initramfs-")
+        .suffix(".cpio")
+        .tempfile_in(map.parent().context("map has no parent")?)?;
+    let input_len = match input {
+        Some(input) => {
+            let mut source = fs::File::open(input)
+                .with_context(|| format!("failed to open input initramfs {}", input.display()))?;
+            std::io::copy(&mut source, &mut output)
+                .with_context(|| format!("failed to copy input initramfs {}", input.display()))?
+        }
+        None => 0,
+    };
+    // A preceding compressed member need not end on a newc alignment boundary.
+    let padding = ((4 - input_len % 4) % 4) as usize;
+    output.write_all(&[0; 3][..padding])?;
+    output.write_all(&symbols.build(InitramfsCompression::None)?)?;
+    output.as_file().sync_all()?;
+    println!("host initramfs: {}", output.path().display());
+    Ok(Some(output))
+}
+
+/// Install a static Linux userspace directly into the archive without preparing a disk.
+fn build_init_project(arch: &str, source: &Path, staging: &Path) -> anyhow::Result<()> {
+    let spec = crate::context::cross_compile_spec_for_arch_checked(arch)?;
+    let build = tempfile::tempdir()?;
+    let mut configure = Command::new("cmake");
+    let mut compile = Command::new("cmake");
+    let mut install = Command::new("cmake");
+    let commands = [
+        configure
+            .arg("-S")
+            .arg(source)
+            .arg("-B")
+            .arg(build.path())
+            .arg("-DCMAKE_SYSTEM_NAME=Linux")
+            .arg(format!("-DCMAKE_SYSTEM_PROCESSOR={arch}"))
+            .arg(format!("-DCMAKE_C_COMPILER={}-gcc", spec.gnu_tool_prefix))
+            .arg("-DCMAKE_EXE_LINKER_FLAGS=-static"),
+        compile.arg("--build").arg(build.path()),
+        install
+            .arg("--install")
+            .arg(build.path())
+            .arg("--prefix")
+            .arg(staging),
+    ];
+    for command in commands {
+        let result = command
+            .output()
+            .context("failed to run CMake for initramfs")?;
+        ensure!(
+            result.status.success(),
+            "failed to build initramfs from {}: {}{}",
+            source.display(),
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    ensure!(
+        staging.join("init").is_file(),
+        "{} did not install /init",
+        source.display()
+    );
     Ok(())
 }
 
-fn append_file_to_initramfs(
-    initramfs: &mut Option<String>,
-    source: &Path,
-    guest_path: &str,
+fn build_test_init(
+    arch: &str,
+    entry_source: &Path,
+    init_source: &Path,
+    output: &Path,
 ) -> anyhow::Result<()> {
-    if !source.is_file() {
-        return Ok(());
-    }
-    if initramfs.is_none() {
-        let stage = tempfile::tempdir_in(source.parent().context("map has no parent")?)?;
-        let destination = stage.path().join(guest_path.trim_start_matches('/'));
-        fs::create_dir_all(destination.parent().expect("map has a parent"))?;
-        fs::copy(source, &destination)
-            .with_context(|| format!("failed to stage target symbol map {}", source.display()))?;
-        let archive = source.with_extension("initramfs.cpio");
-        crate::image::pack_initramfs_dir(stage.path(), &archive)?;
-        *initramfs = Some(archive.to_string_lossy().into_owned());
-        return Ok(());
-    }
-    let initramfs = initramfs.as_deref().expect("checked above");
-    let initramfs = Path::new(initramfs);
-    let stage = tempfile::tempdir_in(
-        initramfs
-            .parent()
-            .context("host initramfs has no parent directory")?,
-    )?;
-    let destination = stage.path().join(guest_path.trim_start_matches('/'));
-    fs::create_dir_all(destination.parent().expect("map has a parent"))?;
-    fs::copy(source, &destination)
-        .with_context(|| format!("failed to stage target symbol map {}", source.display()))?;
-    let map_archive = initramfs.with_extension(format!("{}.cpio", guest_path.replace('/', "_")));
-    crate::image::pack_initramfs_dir(stage.path(), &map_archive)?;
-    let mut output = fs::OpenOptions::new().append(true).open(initramfs)?;
-    // Axvisor may have appended a gzip member for a large guest bundle. The
-    // compressed member need not end on a newc alignment boundary, while the
-    // next raw archive must start at one.
-    let padding = (4 - output.metadata()?.len() % 4) % 4;
-    if padding != 0 {
-        std::io::Write::write_all(&mut output, &vec![0; padding as usize])?;
-    }
-    let bytes = fs::read(&map_archive)?;
-    std::io::Write::write_all(&mut output, &bytes)?;
-    output.sync_all()?;
-    let _ = fs::remove_file(map_archive);
-    Ok(())
-}
-
-fn build_test_init(entry_source: &Path, init_source: &Path, output: &Path) -> anyhow::Result<()> {
+    let (target_flag, extra_args): (&str, &[&str]) = match arch {
+        "aarch64" => ("--target=aarch64-unknown-linux-musl", &[]),
+        "riscv64" => (
+            "--target=riscv64-unknown-linux-musl",
+            &["-march=rv64gc", "-mabi=lp64d"],
+        ),
+        _ => anyhow::bail!("unsupported test init arch `{arch}`"),
+    };
     let objects = tempfile::tempdir_in(output.parent().expect("test init has a parent"))?;
     let entry_object = objects.path().join("entry.o");
     let init_object = objects.path().join("init.o");
     for (source, object) in [(entry_source, &entry_object), (init_source, &init_object)] {
         let result = Command::new("clang")
-            .arg("--target=aarch64-unknown-linux-musl")
+            .arg(target_flag)
+            .args(extra_args)
             .args([
                 "-ffreestanding",
                 "-fno-builtin",
@@ -256,17 +310,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn appending_map_aligns_after_compressed_bundle_member() {
+    fn symbol_archive_preserves_input_and_alignment() {
         let root = tempdir().unwrap();
         let initramfs = root.path().join("host.cpio");
         fs::write(&initramfs, b"gzip-member").unwrap();
         let map = root.path().join("kernel.axbt");
         fs::write(&map, b"AXBT").unwrap();
-        let mut archive = Some(initramfs.to_string_lossy().into_owned());
+        let archive = prepare_initramfs_with_symbols(Some(&initramfs), &map)
+            .unwrap()
+            .unwrap();
 
-        append_backtrace_map_to_initramfs(&mut archive, &map).unwrap();
-
-        let bytes = fs::read(archive.unwrap()).unwrap();
+        assert_eq!(fs::read(&initramfs).unwrap(), b"gzip-member");
+        let bytes = fs::read(archive.path()).unwrap();
         let map_offset = bytes
             .windows(6)
             .position(|window| window == b"070701")

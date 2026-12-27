@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "plan_id": "opi-usb",
+  "revision": 1,
+  "target": {
+    "id": "opi-lab-demo",
+    "kind": "board",
+    "preset": "orangepi-5-plus",
+    "identity": "设计样例 · Orange Pi 5 Plus / RK3588 · 假想 USB 转串口外设，芯片型号及修订待确认"
+  },
+  "goal": "从 StarryOS 用户态经目标 USB 转串口设备完成双向收发。以独立回环夹具核对数据，板载调试串口另行记录启动日志。",
+  "routes": ["R0", "R1"],
+  "facts": [
+    {
+      "id": "board-preset",
+      "status": "supported",
+      "source": "tgoskits@e5ae3f32 · scripts/axbuild/src/starry/config/presets/orangepi_5_plus.rs 声明了板级预设和 USB 控制器相关特性，实机能力待测。"
+    },
+    {
+      "id": "usb-identity",
+      "status": "unknown",
+      "source": "未提供目标板侧 USB 描述符、芯片型号和修订。开发机串口列表不能确认目标板上的外设。"
+    },
+    {
+      "id": "protocol",
+      "status": "unknown",
+      "source": "缺少与该修订匹配的接口协议或标准类依据。禁止猜测私有控制请求。"
+    },
+    {
+      "id": "fixture",
+      "status": "unknown",
+      "source": "尚无板卡实例、独立回环夹具标识和夹具自检记录。"
+    }
+  ],
+  "steps": [
+    {
+      "id": "collect",
+      "title": "补齐外设身份和协议资料",
+      "needs": [],
+      "requires": ["board-preset"],
+      "acceptance": "核对目标板侧 VID、PID、接口类别、端点、芯片修订和协议来源。缺项标记为未知并停止后续驱动工作。有证据后更新计划版本。"
+    },
+    {
+      "id": "match",
+      "title": "核查现有 USB 栈与设备匹配",
+      "needs": ["collect"],
+      "requires": ["usb-identity", "protocol"],
+      "acceptance": "对照目标描述符和协议检查现有 USB 类驱动、绑定与用户接口。已有支持走 R0，仅在证明确有缺口时选择 R1。"
+    },
+    {
+      "id": "integrate",
+      "title": "复用驱动或补齐协议并接入 StarryOS",
+      "needs": ["match"],
+      "requires": ["usb-identity", "protocol"],
+      "acceptance": "R0 仅补配置。R1 将可移植协议逻辑与 OS 绑定分离，核对短传输和断开处理。提供定向测试、配置和镜像摘要。"
+    },
+    {
+      "id": "loopback",
+      "title": "在独立夹具上核对实际传输",
+      "needs": ["integrate"],
+      "requires": ["fixture", "usb-identity", "protocol"],
+      "acceptance": "确认板卡与夹具身份。夹具独立记录收发数据，回环启用时匹配，关闭时不出现回显。板载调试串口不参与测试数据传输。"
+    },
+    {
+      "id": "userspace",
+      "title": "验证用户态读写与重新连接",
+      "needs": ["loopback"],
+      "requires": ["fixture"],
+      "acceptance": "在同一实机镜像下，StarryOS 用户进程关闭本地回显与行转换后收发 4096 字节已知序列，逐字节比对夹具记录。断开时旧句柄报告设备失效，重连并重新打开后复测通过，归档绑定、日志和清理结果。"
+    }
+  ]
+}

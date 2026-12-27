@@ -1,14 +1,14 @@
 use alloc::{string::String, sync::Arc};
-use core::{any::Any, time::Duration};
+use core::any::Any;
 
 use ax_sync::RawSpinLock;
 use slab::Slab;
 
 use super::DirMaker;
 use crate::{
-    DeviceId, DirEntry, DirNode, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
-    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsDomain, VfsResult,
-    WeakDirEntry, path::MAX_NAME_LEN,
+    DeviceId, DirEntry, DirNode, FileTime, Filesystem, FilesystemMountLease, FilesystemOps,
+    InodeLock, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs,
+    VfsDomain, VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
 };
 
 /// Returns a dummy filesystem statistics.
@@ -30,6 +30,7 @@ pub fn dummy_stat_fs(fs_type: u32) -> StatFs {
 
 /// A simple filesystem implementation that uses a slab allocator for inodes.
 pub struct SimpleFs {
+    domain: Arc<VfsDomain>,
     name: String,
     fs_type: u32,
     inodes: RawSpinLock<Slab<()>>,
@@ -65,6 +66,11 @@ impl SimpleFs {
         Self::new_with_mount_lease(domain, name, fs_type, None, root)
     }
 
+    /// Creates a simple filesystem that retains an optional external mount lease.
+    ///
+    /// `lease` stays alive while mounts of the returned filesystem survive, and
+    /// `root` builds the root directory operations after the filesystem handle
+    /// is created.
     pub fn new_with_mount_lease(
         domain: &Arc<VfsDomain>,
         name: String,
@@ -73,10 +79,11 @@ impl SimpleFs {
         root: impl FnOnce(Arc<Self>) -> DirMaker,
     ) -> Filesystem {
         let fs = Arc::new(Self {
+            domain: domain.clone(),
             name,
             fs_type,
-            inodes: RawSpinLock::new(Slab::new()),
-            root: RawSpinLock::new(None),
+            inodes: RawSpinLock::new_initialized(Slab::new()),
+            root: RawSpinLock::new_initialized(None),
         });
         let make_root = root(fs.clone());
         let root = DirEntry::new_dir(|this| DirNode::new(make_root(this)), Reference::root());
@@ -98,6 +105,10 @@ impl SimpleFs {
 }
 
 impl FilesystemOps for SimpleFs {
+    fn domain(&self) -> &Arc<VfsDomain> {
+        &self.domain
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -123,6 +134,7 @@ pub struct SimpleFsNode {
     // are already in atomic context (IRQs disabled), so a blocking mutex would
     // trigger a might_sleep() panic.
     pub(crate) metadata: RawSpinLock<Metadata>,
+    mutation_lock: InodeLock,
 }
 
 impl SimpleFsNode {
@@ -141,14 +153,15 @@ impl SimpleFsNode {
             block_size: 0,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         };
         Self {
             fs,
             ino,
-            metadata: RawSpinLock::new(metadata),
+            metadata: RawSpinLock::new_initialized(metadata),
+            mutation_lock: InodeLock::new(),
         }
     }
     /// Sets the driver number of a special inode assembled by this filesystem's caller.
@@ -199,6 +212,9 @@ impl NodeOps for SimpleFsNode {
         if let Some(mtime) = update.mtime {
             metadata.mtime = mtime;
         }
+        if let Some(ctime) = update.ctime {
+            metadata.ctime = ctime;
+        }
         Ok(())
     }
 
@@ -212,5 +228,9 @@ impl NodeOps for SimpleFsNode {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
+    }
+
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.mutation_lock)
     }
 }

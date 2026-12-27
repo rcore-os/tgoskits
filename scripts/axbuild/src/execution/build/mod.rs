@@ -63,7 +63,9 @@ mod system_prebuild;
 mod toolchain;
 mod wrappers;
 
-pub(crate) use c::{case_c_source_dir, prepare_c_case_assets_sync, prepare_c_case_overlay_sync};
+pub(crate) use c::{
+    case_c_source_dir, prepare_c_case_assets_sync, prepare_c_case_overlay_sync, prepare_host_assets,
+};
 use c::{
     case_rust_prebuild_script_path, grouped_c_root_project_path,
     grouped_c_subcase_prebuild_script_path, grouped_c_subcase_source_dir,
@@ -94,3 +96,34 @@ use wrappers::{
 mod tests;
 
 pub(crate) use wrappers::qemu_user_binary_names;
+
+/// A prebuilt toolchain tree contains the headers, libraries and tools from
+/// the same Alpine disk. The guest disk itself still receives runtime overlays.
+fn prepare_build_root(arch: &str, image: &Path, staging: &Path) -> anyhow::Result<()> {
+    let Some(dir) = crate::image::storage::prebuilt_assets()? else {
+        return crate::rootfs::inject::extract_rootfs(image, staging);
+    };
+    let source = dir.join("sysroot");
+    let actual =
+        fs::read_to_string(source.join("etc/apk/arch")).context("missing prebuilt sysroot")?;
+    ensure!(
+        actual.trim() == arch,
+        "wrong prebuilt sysroot for {arch}: {actual}"
+    );
+    Command::new("cp")
+        .args(["-a", "--reflink=auto"])
+        .arg(source.join("."))
+        .arg(staging)
+        .exec()?;
+    crate::rootfs::inject::relativize_absolute_symlinks(staging)?;
+    let repository = dir.join("apk");
+    ensure!(
+        repository.join(arch).join("APKINDEX.tar.gz").is_file(),
+        "missing offline APK index for {arch}"
+    );
+    fs::write(
+        staging.join("etc/apk/repositories"),
+        format!("{}\n", repository.display()),
+    )?;
+    Ok(())
+}

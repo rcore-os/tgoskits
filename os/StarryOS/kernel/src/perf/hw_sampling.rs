@@ -3,11 +3,11 @@
 use alloc::sync::Arc;
 use core::{
     any::Any,
+    num::NonZeroUsize,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use ax_alloc::GlobalPage;
-use ax_hal::mem::virt_to_phys;
+use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_memory_addr::PhysAddr;
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
@@ -90,7 +90,7 @@ pub(super) fn start_sampling_notify_worker(
 /// Allocates and initializes one Linux perf mmap ring.
 pub(super) fn alloc_sampling_ring(
     len: usize,
-) -> crate::StarryResult<(Arc<GlobalPage>, usize, PhysAddr)> {
+) -> crate::StarryResult<(Arc<OwnedPages>, usize, PhysAddr)> {
     if len == 0 || !len.is_multiple_of(ax_memory_addr::PAGE_SIZE_4K) {
         return Err(crate::StarryError::InvalidInput);
     }
@@ -99,10 +99,19 @@ pub(super) fn alloc_sampling_ring(
         return Err(crate::StarryError::InvalidInput);
     }
 
-    let mut pages = GlobalPage::alloc_contiguous(num_pages, ax_memory_addr::PAGE_SIZE_4K)?;
+    let page_count = NonZeroUsize::new(num_pages).ok_or(crate::StarryError::InvalidInput)?;
+    let mut pages = global_allocator()
+        .allocate_pages(PageRequest::contiguous(page_count, UsageKind::Global))?;
+    // Zero before the ring is published to userspace; the owner is still the
+    // only writer while the ABI header below is written.
     pages.zero();
-    let kernel_address = pages.start_vaddr();
-    let physical_address = virt_to_phys(kernel_address);
+    // A contiguous request is served by one block, so a single segment carries
+    // both the kernel address and the physical address of the whole ring.
+    let segment = pages
+        .contiguous_segment()
+        .ok_or(crate::StarryError::BadState)?;
+    let kernel_address = segment.virtual_start;
+    let physical_address = segment.physical_start;
     let header = kernel_address.as_usize() as *mut perf_event_mmap_page;
     let data_size = (len - RING_DATA_OFFSET) as u64;
     unsafe {

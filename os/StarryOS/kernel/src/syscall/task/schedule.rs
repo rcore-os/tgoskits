@@ -224,11 +224,13 @@ pub fn sys_sched_getaffinity(
     let affinity = scheduler::thread::ThreadHandle::lookup(task.id())
         .and_then(|thread| thread.affinity())
         .map_err(map_task_error)?;
+    let allowed = partitioned_shared_cpus()?;
     let kernel_mask_bytes = sched_affinity_mask_bytes(cpu_count);
     let mut mask_bytes = vec![0_u8; kernel_mask_bytes.min(cpusetsize)];
     for cpu in 0..cpu_count {
         let cpu_id = u32::try_from(cpu).map_err(|_| crate::StarryError::InvalidInput)?;
-        if affinity.contains(scheduler::sched::CpuId::new(cpu_id)) {
+        let cpu_id = scheduler::sched::CpuId::new(cpu_id);
+        if affinity.contains(cpu_id) && allowed.as_ref().is_none_or(|cpus| cpus.contains(cpu_id)) {
             mask_bytes[cpu / 8] |= 1 << (cpu % 8);
         }
     }
@@ -265,6 +267,16 @@ fn check_sched_task_permission(
     }
 }
 
+/// Reports the actual shared domain when the host reserves exclusive CPUs.
+fn partitioned_shared_cpus() -> crate::StarryResult<Option<scheduler::sched::CpuSet>> {
+    if scheduler::sched::exclusive_cpu_pool().map_err(map_task_error)? == 0 {
+        return Ok(None);
+    }
+    scheduler::sched::active_cpu_set()
+        .map(Some)
+        .map_err(map_task_error)
+}
+
 pub fn sys_sched_setaffinity(
     current: &crate::task::UserTaskRef,
     pid: i32,
@@ -275,21 +287,26 @@ pub fn sys_sched_setaffinity(
     let size = (cpusetsize as usize).min(sched_affinity_mask_bytes(cpu_count));
     let user_mask = vm_load(current, user_mask, size)?;
     let mut affinity = scheduler::sched::CpuSet::empty(cpu_count);
+    let task = scheduler_task(current, pid)?;
+    check_sched_task_permission(current, &task)?;
+    let allowed = partitioned_shared_cpus()?;
     let mut any_cpu = false;
 
     for i in 0..(size * 8).min(cpu_count) {
         if user_mask[i / 8] & (1 << (i % 8)) != 0 {
             let cpu_id = u32::try_from(i).map_err(|_| crate::StarryError::InvalidInput)?;
-            affinity.insert(scheduler::sched::CpuId::new(cpu_id));
-            any_cpu = true;
+            let cpu_id = scheduler::sched::CpuId::new(cpu_id);
+            if allowed.as_ref().is_none_or(|cpus| cpus.contains(cpu_id)) {
+                affinity.insert(cpu_id);
+                any_cpu = true;
+            }
         }
     }
 
-    let task = scheduler_task(current, pid)?;
-    check_sched_task_permission(current, &task)?;
     if !any_cpu {
         return Err(crate::StarryError::InvalidInput);
     }
+    // Keep the commit on the same generation whose Linux state is locked.
     scheduler::thread::ThreadHandle::lookup(task.id())
         .and_then(|thread| thread.set_affinity_and_wait(affinity))
         .map_err(map_task_error)?;
@@ -326,14 +343,14 @@ pub fn sys_sched_setscheduler(
         .into_iter()
         .next()
         .ok_or(crate::StarryError::BadState)?;
-    let current_policy = scheduler_policy(current, pid)?;
-    let update = parse_setscheduler(
-        policy,
-        user_param.sched_priority,
-        current_policy,
-        scheduler_stored_nice(current, pid, current_policy)?,
-    )?;
-    apply_scheduler_update(current, pid, current_policy, update)?;
+    apply_scheduler_update(current, pid, |current_policy| {
+        parse_setscheduler(
+            policy,
+            user_param.sched_priority,
+            current_policy,
+            scheduler_stored_nice(current, pid, current_policy)?,
+        )
+    })?;
     Ok(0)
 }
 
@@ -347,9 +364,9 @@ pub(crate) fn sys_sched_setattr(
         return Err(crate::StarryError::InvalidInput);
     }
     let attr = load_sched_attr(current, user_attr)?;
-    let current_policy = scheduler_policy(current, pid)?;
-    let update = parse_sched_attr(attr, current_policy)?;
-    apply_scheduler_update(current, pid, current_policy, update)?;
+    apply_scheduler_update(current, pid, |current_policy| {
+        parse_sched_attr(attr, current_policy)
+    })?;
     Ok(0)
 }
 
@@ -410,33 +427,38 @@ pub fn sys_sched_setparam(
     if param.is_null() {
         return Err(crate::StarryError::InvalidInput);
     }
-    let current_policy = scheduler_policy(current, pid)?;
+    // Preserve the existing target-lookup-before-copy error order. The policy
+    // used to prepare the update is sampled again under the transaction lock.
+    scheduler_policy(current, pid)?;
     let user_param = vm_load::<SchedParam>(current, param.cast(), 1)?
         .into_iter()
         .next()
         .ok_or(crate::StarryError::BadState)?;
-    let mut policy = linux_policy_number(current_policy);
-    if scheduler_reset_on_fork(current, pid)? {
-        policy |= SCHED_RESET_ON_FORK;
-    }
-    let update = parse_setscheduler(
-        policy as i32,
-        user_param.sched_priority,
-        current_policy,
-        scheduler_stored_nice(current, pid, current_policy)?,
-    )?;
-    apply_scheduler_update(current, pid, current_policy, update)?;
+    apply_scheduler_update(current, pid, |current_policy| {
+        let mut policy = linux_policy_number(current_policy);
+        if scheduler_reset_on_fork(current, pid)? {
+            policy |= SCHED_RESET_ON_FORK;
+        }
+        parse_setscheduler(
+            policy as i32,
+            user_param.sched_priority,
+            current_policy,
+            scheduler_stored_nice(current, pid, current_policy)?,
+        )
+    })?;
     Ok(0)
 }
 
 fn apply_scheduler_update(
     current: &crate::task::UserTaskRef,
     pid: i32,
-    current_policy: scheduler::sched::SchedulePolicy,
-    update: ScheduleUpdate,
+    prepare: impl FnOnce(scheduler::sched::SchedulePolicy) -> crate::StarryResult<ScheduleUpdate>,
 ) -> crate::StarryResult<()> {
-    check_sched_permission(current, pid)?;
     let task = scheduler_task(current, pid)?;
+    let mut scheduling = task.as_thread().scheduling_state();
+    let current_policy = task.base_policy();
+    let update = prepare(current_policy)?;
+    check_sched_permission(current, pid)?;
     let caller = current.as_thread().cred();
     let rlimit_rtprio = task.as_thread().proc_data.rlimit_current(RLIMIT_RTPRIO);
     let rlimit_nice = task.as_thread().proc_data.rlimit_current(RLIMIT_NICE);
@@ -458,10 +480,10 @@ fn apply_scheduler_update(
         update.reset_on_fork,
     )?;
 
-    let thread = scheduler_thread_id(current, pid)?;
-    scheduler::thread::ThreadHandle::lookup(thread)
+    scheduler::thread::ThreadHandle::lookup(task.id())
         .and_then(|thread| thread.set_policy(update.policy))
         .map_err(map_task_error)?;
+    scheduling.policy_committed(update.policy);
 
     task.set_reset_on_fork(update.reset_on_fork);
     if let scheduler::sched::SchedulePolicy::Fair { nice, .. } = update.policy {
@@ -825,6 +847,7 @@ fn set_priority_for_tasks(
 
 fn set_thread_scheduler_nice(task: &UserTaskRef, nice: i32) -> crate::StarryResult<()> {
     let nice = scheduler::sched::Nice::new(nice as i8).map_err(map_task_error)?;
+    let mut scheduling = task.as_thread().scheduling_state();
     let policy = task.base_policy();
     if let scheduler::sched::SchedulePolicy::Fair { mode, .. } = policy {
         scheduler::thread::ThreadHandle::lookup(task.id())
@@ -832,6 +855,7 @@ fn set_thread_scheduler_nice(task: &UserTaskRef, nice: i32) -> crate::StarryResu
                 thread.set_policy(scheduler::sched::SchedulePolicy::fair(nice, mode))
             })
             .map_err(map_task_error)?;
+        scheduling.policy_committed(scheduler::sched::SchedulePolicy::fair(nice, mode));
     }
     task.as_thread().set_nice(i32::from(nice.get()));
     Ok(())

@@ -1,5 +1,7 @@
 //! Host task type facade for AxVM's ArceOS-backed runtime.
 
+use std::vec::Vec;
+
 use super::arceos;
 
 pub(crate) type ThreadHandle = arceos::ArceOsThreadHandle;
@@ -16,7 +18,30 @@ pub(crate) fn current_thread() -> ThreadHandle {
     arceos::current_thread()
 }
 
-pub(crate) use ax_std::os::arceos::{task::thread::StagedThread, thread::builder};
+pub(crate) use ax_std::os::arceos::{
+    task::{
+        runtime::{ExclusiveCpuLease, ExclusiveThreadPermit},
+        sched::{CpuId, active_cpu_set, exclusive_cpu_pool, housekeeping_cpu_set},
+        thread::StagedThread,
+    },
+    thread::builder,
+};
+
+pub(crate) fn reserve_exclusive_cpus(cpus: &[usize]) -> crate::AxVmResult<Vec<ExclusiveCpuLease>> {
+    if cpus.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = cpus
+        .iter()
+        .map(|&cpu| {
+            u32::try_from(cpu)
+                .map(CpuId::new)
+                .map_err(|_| crate::AxVmError::invalid_config("unrepresentable host CPU"))
+        })
+        .collect::<crate::AxVmResult<Vec<_>>>()?;
+    ax_std::os::arceos::task::sched::lease_exclusive_cpus(&ids)
+        .map_err(|error| crate::AxVmError::host("reserve exclusive vCPU CPUs", error))
+}
 
 pub(crate) fn yield_now() {
     arceos::yield_now();

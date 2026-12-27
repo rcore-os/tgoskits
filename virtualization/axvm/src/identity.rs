@@ -79,9 +79,13 @@ pub(crate) fn next_generation(counter: &mut u64, resource: &'static str) -> AxVm
     Ok(next)
 }
 
+/// Identifies one activated vCPU within a VM run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct VcpuInstance {
+    /// Execution period in which this vCPU activation participates.
     pub run: RunId,
+    /// VM-local vCPU identifier.
     pub vcpu_id: usize,
+    /// Monotonic activation generation for `vcpu_id` within `run`.
     pub activation: u64,
 }

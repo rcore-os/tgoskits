@@ -4,7 +4,7 @@ use crate::{ArchTrait, arch::Arch};
 enum CpuIdIterState {
     Acpi(CpuIdOrder),
     Fdt(CpuIdOrder),
-    Default,
+    BootOnly(usize),
     Done,
 }
 
@@ -19,11 +19,11 @@ pub(super) struct CpuIdIter {
 
 impl CpuIdIter {
     fn new() -> Self {
-        Self::from_sources(
-            Arch::cpu_current_hartid(),
-            crate::acpi::cpu_id_list(),
-            crate::fdt::cpu_id_list,
-        )
+        Self::for_boot_hart(Arch::cpu_current_hartid())
+    }
+
+    pub(super) fn for_boot_hart(hart_id: usize) -> Self {
+        Self::from_sources(hart_id, crate::acpi::cpu_id_list(), crate::fdt::cpu_id_list)
     }
 
     fn from_sources<FdtIds: Iterator<Item = usize>>(
@@ -40,7 +40,7 @@ impl CpuIdIter {
         {
             CpuIdIterState::Fdt(order)
         } else {
-            CpuIdIterState::Default
+            CpuIdIterState::BootOnly(boot_cpu_id)
         };
         Self { state }
     }
@@ -71,9 +71,10 @@ impl Iterator for CpuIdIter {
             CpuIdIterState::Fdt(order) => {
                 crate::fdt::cpu_id_list().and_then(|cpu_ids| order.next(cpu_ids))
             }
-            CpuIdIterState::Default => {
+            CpuIdIterState::BootOnly(id) => {
+                let id = *id;
                 self.state = CpuIdIterState::Done;
-                return Some(0);
+                return Some(id);
             }
             CpuIdIterState::Done => return None,
         };
@@ -187,6 +188,10 @@ mod tests {
 
     #[test]
     fn nonzero_boot_cpu_becomes_logical_cpu_zero() {
+        let fallback = CpuIdIter::from_sources(0x103, None::<core::iter::Empty<usize>>, || {
+            None::<core::iter::Empty<usize>>
+        });
+        assert_eq!(fallback.collect::<Vec<_>>(), [0x103]);
         let firmware_cpu_ids = [0, 1, 2, 0x103];
         let mut order = CpuIdOrder::new(firmware_cpu_ids.into_iter(), 0x103).unwrap();
         let ordered_cpu_ids: Vec<_> =

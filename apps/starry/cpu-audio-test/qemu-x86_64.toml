@@ -1,7 +1,7 @@
 # cpu-audio-test x86_64 - the "pyte for audio" carpet: decode audio to in-memory PCM and assert in the
 # signal domain (FFT bins / SNR / THD+N / PSNR / byte-exact SHA-256) against analytically-known or golden
 # references. Runtime dependency is the Alpine musl `ffmpeg` CLI (libavcodec/libavformat + soxr),
-# provisioned from Alpine edge; the FFT / RIFF-WAVE parser / SHA-256 are self-written in the cells. No
+# provisioned from the rootfs's Alpine branch; the FFT / RIFF-WAVE parser / SHA-256 are self-written. No
 # GPU or display. -smp 1: single vCPU. 2048M: ffmpeg decode buffers + the multi-minute real-asset WAVs.
 args = [
     "-machine", "q35",

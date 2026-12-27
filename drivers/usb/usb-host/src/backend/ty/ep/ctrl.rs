@@ -9,6 +9,9 @@ use usb_if::{
 use super::EndpointHandle;
 
 impl EndpointHandle {
+    /// Performs a control IN transfer by submitting `param` and receiving data into `buff`.
+    ///
+    /// Returns the number of bytes received, or a transfer error.
     pub async fn control_in(
         &mut self,
         param: usb_if::host::ControlSetup,
@@ -18,6 +21,9 @@ impl EndpointHandle {
         Ok(t.actual_length)
     }
 
+    /// Performs a control OUT transfer using `param` and sending data from `buff`.
+    ///
+    /// Returns the number of bytes transferred, or a transfer error.
     pub async fn control_out(
         &mut self,
         param: usb_if::host::ControlSetup,
@@ -27,6 +33,10 @@ impl EndpointHandle {
         Ok(t.actual_length)
     }
 
+    /// Sends a standard `SET_CONFIGURATION` request for `configuration_value`.
+    ///
+    /// Returns `Ok(())` when the no-data control transfer completes, or a
+    /// [`TransferError`] if submission or completion fails.
     pub async fn set_configuration(
         &mut self,
         configuration_value: u8,
@@ -45,6 +55,10 @@ impl EndpointHandle {
         Ok(())
     }
 
+    /// Reads a descriptor selected by type, index, and language identifier.
+    ///
+    /// Encodes `desc_type` and `desc_index` in `wValue`, uses `language_id` as
+    /// `wIndex`, and returns the number of bytes written to `buff`.
     pub async fn get_descriptor(
         &mut self,
         desc_type: DescriptorType,
@@ -65,6 +79,10 @@ impl EndpointHandle {
         .await
     }
 
+    /// Fetches and parses the 18-byte device descriptor.
+    ///
+    /// Returns [`USBError`] when the transfer fails, fewer than 18 bytes are
+    /// returned, or the returned bytes are not a valid device descriptor.
     pub async fn get_device_descriptor(&mut self) -> Result<DeviceDescriptor, USBError> {
         let mut buff = alloc::vec![0u8; DeviceDescriptor::LEN];
         let actual = self
@@ -83,6 +101,9 @@ impl EndpointHandle {
         Ok(desc)
     }
 
+    /// Reads the currently selected configuration value with `GET_CONFIGURATION`.
+    ///
+    /// Returns the value of the one-byte response, or a transfer error.
     pub async fn get_configuration(&mut self) -> Result<u8, TransferError> {
         let mut buff = alloc::vec![0u8; 1];
         self.control_in(
@@ -99,6 +120,11 @@ impl EndpointHandle {
         Ok(buff[0])
     }
 
+    /// Reads and parses the configuration descriptor at `index`.
+    ///
+    /// The method first reads the fixed header to obtain `wTotalLength`, then
+    /// reads and parses the complete descriptor. Returns [`USBError`] on
+    /// transfer or parse failure.
     pub async fn get_configuration_descriptor(
         &mut self,
         index: u8,

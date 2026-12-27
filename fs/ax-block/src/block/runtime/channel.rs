@@ -41,7 +41,7 @@ impl<T> BoundedChannel<T> {
 
     fn new(capacity: usize, item_ready: Arc<dyn BlockNotification>) -> Self {
         Self {
-            state: RawSpinLock::new(ChannelState {
+            state: RawSpinLock::new_initialized(ChannelState {
                 queue: VecDeque::with_capacity(capacity),
                 closed: false,
             }),
@@ -50,7 +50,7 @@ impl<T> BoundedChannel<T> {
             space_waiters: CapacityWaiters::new(),
             space_async_waiters: AsyncWaiters::new(),
             #[cfg(test)]
-            space_wait_hook: RawSpinLock::new(None),
+            space_wait_hook: RawSpinLock::new_initialized(None),
         }
     }
 

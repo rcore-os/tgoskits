@@ -86,6 +86,9 @@ fn verify_iova_limits_and_rebinding() -> TestResult {
     let boundary = ax_driver::pci::bound_dma(address, 0x3fff)
         .map_err(|_| "could not request a bounded DMA capability")?
         .with_constraints(DmaConstraints::new(0x3fff).with_boundary(8192));
+    if !one_page.same_scope(&boundary) {
+        return Err("one PCI requester received two independently scoped DMA capabilities");
+    }
     let two_pages = boundary
         .coherent_array_zero_with_align::<u8>(8192, 4096)
         .map_err(|_| "two-page bounded IOVA allocation failed")?;
@@ -132,6 +135,11 @@ fn verify_pci_bindings() -> TestResult {
         .map_err(|_| "NVMe translated DMA capability is unavailable")?;
     if dma.info().domain() != nvme_domain {
         return Err("NVMe DMA capability does not own its translated domain");
+    }
+    let testdev_dma = ax_driver::pci::bound_dma(testdev_address, u64::MAX)
+        .map_err(|_| "iommu-testdev translated DMA capability is unavailable")?;
+    if dma.same_scope(&testdev_dma) {
+        return Err("two PCI requesters share one DMA capability scope");
     }
     let buffer = dma
         .coherent_array_zero_with_align::<u8>(TESTDEV_BAR_SIZE, TESTDEV_BAR_SIZE)

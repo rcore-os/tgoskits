@@ -10,6 +10,7 @@ use std::{
     time::Instant,
 };
 
+use dma_api::DeviceDma;
 use rdif_block::{
     ControlEvent, ControllerEvent, DeviceInfo, DriverGeneric, HardIrqHandler, IrqAck, IrqQueueMask,
     QueueLimits,
@@ -113,6 +114,10 @@ impl HardwareQueue for BlockingShutdownQueue {
         test_queue_info(1)
     }
 
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
+    }
+
     fn submit_batch_owned(
         &mut self,
         _requests: &mut OwnedRequestBatch,
@@ -148,6 +153,10 @@ impl HardwareQueue for FailingDrainQueue {
 
     fn info(&self) -> QueueInfo {
         test_queue_info(1)
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
     }
 
     fn submit_batch_owned(
@@ -192,6 +201,10 @@ impl HardwareQueue for CapabilityRefreshQueue {
         info
     }
 
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
+    }
+
     fn submit_batch_owned(
         &mut self,
         _requests: &mut OwnedRequestBatch,
@@ -228,6 +241,10 @@ impl HardwareQueue for RegisterRetryQueue {
 
     fn info(&self) -> QueueInfo {
         test_queue_info(1)
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
     }
 
     fn submit_batch_owned(
@@ -283,6 +300,10 @@ impl HardwareQueue for NeverCompletesQueue {
 
     fn info(&self) -> QueueInfo {
         test_queue_info(2)
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
     }
 
     fn submit_batch_owned(
@@ -368,6 +389,10 @@ impl HardwareQueue for UnderreportedAcceptanceQueue {
         test_queue_info(2)
     }
 
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
+    }
+
     fn submit_batch_owned(
         &mut self,
         requests: &mut OwnedRequestBatch,
@@ -412,6 +437,10 @@ impl HardwareQueue for ReverseCompletionQueue {
 
     fn info(&self) -> QueueInfo {
         test_queue_info(2)
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
     }
 
     fn submit_batch_owned(
@@ -498,6 +527,72 @@ fn queue_zero_action_with_handler(hctx: &Hctx, handler: Box<dyn HardIrqHandler>)
 fn queue_zero_action(hctx: &Hctx) -> BlockIrqAction {
     queue_zero_action_with_handler(hctx, Box::new(QueueZeroIrq))
 }
+
+/// DMA metadata the hctx test queues declare to the runtime.
+fn test_dma_info() -> dma_api::DmaDeviceInfo {
+    dma_api::DmaDeviceInfo::new(
+        dma_api::DmaDomainId::Direct,
+        dma_api::DmaCoherency::NonCoherent,
+        dma_api::DmaConstraints::new(u64::MAX),
+    )
+}
+
+/// DMA capability every hctx test queue reports.
+///
+/// These queues only ever carry payload-free requests, so one shared
+/// capability is enough to identify the device they belong to.
+fn test_dma() -> &'static DeviceDma {
+    static DMA: std::sync::OnceLock<DeviceDma> = std::sync::OnceLock::new();
+    DMA.get_or_init(|| DeviceDma::new(test_dma_info(), &NO_PAYLOAD_DMA_OP))
+}
+
+/// Backend of a test capability that must never move a payload.
+struct NoPayloadDmaOp;
+
+impl dma_api::DmaOp for NoPayloadDmaOp {
+    fn page_size(&self) -> usize {
+        4096
+    }
+
+    unsafe fn alloc_contiguous(
+        &self,
+        _constraints: dma_api::DmaConstraints,
+        _layout: core::alloc::Layout,
+    ) -> Option<dma_api::DmaAllocHandle> {
+        unreachable!("hctx test queues never allocate DMA")
+    }
+
+    unsafe fn dealloc_contiguous(&self, _handle: dma_api::DmaAllocHandle) {}
+
+    unsafe fn alloc_coherent(
+        &self,
+        _constraints: dma_api::DmaConstraints,
+        _layout: core::alloc::Layout,
+    ) -> Option<dma_api::DmaAllocHandle> {
+        unreachable!("hctx test queues never allocate coherent DMA")
+    }
+
+    unsafe fn dealloc_coherent(
+        &self,
+        _handle: dma_api::DmaAllocHandle,
+    ) -> Result<(), dma_api::DmaError> {
+        Ok(())
+    }
+
+    unsafe fn map_streaming(
+        &self,
+        _constraints: dma_api::DmaConstraints,
+        _addr: core::ptr::NonNull<u8>,
+        _size: core::num::NonZeroUsize,
+        _direction: dma_api::DmaDirection,
+    ) -> Result<dma_api::DmaMapHandle, dma_api::DmaError> {
+        unreachable!("hctx test queues never map streaming DMA")
+    }
+
+    unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {}
+}
+
+static NO_PAYLOAD_DMA_OP: NoPayloadDmaOp = NoPayloadDmaOp;
 
 fn test_queue_info(depth: usize) -> QueueInfo {
     let mut limits = QueueLimits::simple(

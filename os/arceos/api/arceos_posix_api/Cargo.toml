@@ -53,7 +53,7 @@ ax-task.workspace = true
 ax-io.workspace = true
 ax-lazyinit.workspace = true
 axpoll.workspace = true
-flatten_objects = "0.2"
+flatten_objects.workspace = true
 scope-local = { workspace = true, optional = true }
 syscalls.workspace = true
 thiserror.workspace = true

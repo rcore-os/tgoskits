@@ -41,6 +41,11 @@ impl<const CAPACITY: usize> HostOutputQueue<CAPACITY> {
         self.begin_transaction().enqueue(bytes);
     }
 
+    /// Returns the current FIFO prefix length for the sole output worker.
+    pub fn queued_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Removes the oldest queued bytes into `output`.
     pub fn dequeue(&mut self, output: &mut [u8]) -> usize {
         let mut count = 0;

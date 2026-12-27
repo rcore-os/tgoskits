@@ -3,15 +3,21 @@ use core::fmt::Debug;
 
 use log::{debug, warn};
 use usb_if::err::TransferError;
+/// Re-export of the parsed UVC payload header used by [`FrameParser`].
 pub use uvc_if::payload::UvcPayloadHeader;
 
 /// 帧组装事件（供上层转换为具体视频帧结构）
 #[derive(Debug, Clone)]
 pub struct FrameEvent {
+    /// Assembled frame payload bytes with trailing zero padding stripped per packet.
     pub data: Vec<u8>,
+    /// Most recent presentation timestamp from the frame headers, in 90 kHz units.
     pub pts_90khz: Option<u32>,
+    /// Set when an end-of-frame payload completed this frame.
     pub eof: bool,
+    /// Frame identifier bit from the completing payload header.
     pub fid: bool,
+    /// Zero-based sequence number assigned by the parser; wraps on overflow.
     pub frame_number: u32,
 }
 
@@ -28,6 +34,11 @@ pub struct FrameParser {
 }
 
 impl FrameParser {
+    /// Creates an empty frame assembler with an initial buffer capacity of
+    /// `frame_size` bytes.
+    ///
+    /// `frame_size` is a capacity hint and does not cap the assembled frame
+    /// length. Frame numbering and error statistics start at zero.
     pub fn new(frame_size: usize) -> Self {
         Self {
             buffer: Some(Vec::with_capacity(frame_size)),

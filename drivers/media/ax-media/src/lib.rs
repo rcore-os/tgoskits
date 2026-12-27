@@ -11,6 +11,7 @@ mod device;
 mod driver;
 mod error;
 mod filehandler;
+/// V4L2 userspace ABI structures, flags, and helper types.
 pub mod interface;
 mod ioctl;
 pub mod videobuffer;

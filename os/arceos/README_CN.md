@@ -26,7 +26,7 @@ ArceOS 示例应用位于仓库根目录的 `apps/arceos/`。内建运行时模�
 
 ### 1.2 模块与 feature
 
-`ax-runtime` 的 `Cargo.toml` 是运行时能力装配的直接依据。`paging` 引入 `ax-mm`，`fs` 引入 `ax-fs-ng` 与块设备驱动，`net` 引入 `ax-net`，`display` 引入 `ax-gpu`，`input` 引入 `ax-input`。`ax-hal`、`ax-log`、`ax-task`、`ax-sync`、`ax-alloc` 和带串口能力的 `ax-driver` 构成运行时基线；具体 feature 组合仍以应用和构建配置为准。
+`ax-runtime` 的 `Cargo.toml` 是运行时能力装配的直接依据。`paging` 引入 `ax-mm`，`fs` 引入 `ax-fs-ng` 与块设备驱动，`net` 引入 `ax-net`，`display` 引入 `ax-graphics`，`input` 引入 `ax-input`。`ax-hal`、`ax-log`、`ax-task`、`ax-sync`、`ax-alloc` 和带串口能力的 `ax-driver` 构成运行时基线；具体 feature 组合仍以应用和构建配置为准。
 
 ## 2. 快速开始
 

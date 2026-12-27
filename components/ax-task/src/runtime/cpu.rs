@@ -324,6 +324,14 @@ pub fn probe_idle_cpu_round_trip(publish_work_after_drain: bool) -> Result<(), T
     offline?;
     assert_eq!(cpu.remote().lifecycle_state(), CpuLifecycleState::Offline);
     assert!(system.cpu_remote(cpu.owner()).is_none());
+    // An online-only snapshot must never be accepted as a complete
+    // dispatcher table during this window.
+    if system.housekeeping_cpu_span().contains(cpu.owner()) {
+        assert!(matches!(
+            system.complete_housekeeping_set(),
+            Err(TaskError::NotReady)
+        ));
+    }
     // Returning an error here would strand the executing idle owner offline.
     system
         .bring_cpu_online(cpu.as_mut())

@@ -174,8 +174,16 @@ export QT_QPA_PLATFORM=wayland
 export QT_WAYLAND_DISABLE_EGL=1
 
 # ---- Run Qalculate-QT ----
-echo "QT_CALC_STAGE launching qalculate-qt (wayland)..."
+if [ "${1:-}" = "--interactive" ]; then
+    echo "QT_CALC_STAGE launching Qt Quick input fixture"
+    export QT_QUICK_BACKEND=software
+    export QML_DISABLE_DISK_CACHE=1
+    export QT_MESSAGE_PATTERN='%{message}'
+    /usr/lib/qt6/bin/qmlscene /usr/share/qt-calc/Input.qml 2>&1 || fail "Qt input fixture failed"
+    fail "Qt input fixture exited"
+fi
 
+echo "QT_CALC_STAGE launching qalculate-qt (wayland)..."
 calc_exit_code=0
 run_with_timeout 60 "$calc_bin" >/tmp/qt_stdout.log 2>/tmp/qt_err.log || calc_exit_code=$?
 echo "QT_CALC_DIAG === Qt stderr ==="

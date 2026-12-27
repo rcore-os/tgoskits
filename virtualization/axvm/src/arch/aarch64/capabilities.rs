@@ -27,19 +27,10 @@ impl BootImagePlatform for Aarch64Arch {
         );
     }
 
-    fn load_guest_dtb(
+    fn load_images_from_filesystem(
         loader: &mut crate::boot::images::ImageLoaderCore<'_>,
-        dtb: &crate::boot::fdt::GuestDtbImage,
     ) -> AxVmResult {
-        let bytes = dtb.as_bytes();
-        let source = std::ptr::NonNull::new(bytes.as_ptr() as *mut u8)
-            .ok_or_else(|| ax_err_type!(InvalidData, "Guest DTB pointer is null"))?;
-        crate::boot::fdt::core::create::update_fdt(
-            source,
-            bytes.len(),
-            &mut *loader.vm,
-            &loader.config,
-        )
+        loader.load_fdt_images()
     }
 }
 
@@ -53,8 +44,8 @@ impl GuestBootPlatform for Aarch64Arch {
     }
 }
 
-pub(crate) fn host_fdt_bootarg() -> usize {
-    ax_std::os::arceos::modules::ax_hal::dtb::get_bootarg()
+pub(crate) fn host_fdt_bootarg() -> Option<usize> {
+    ax_std::os::arceos::modules::ax_hal::dtb::try_get_bootarg()
 }
 
 pub(crate) fn host_phys_to_virt(paddr: ax_memory_addr::PhysAddr) -> ax_memory_addr::VirtAddr {
@@ -71,18 +62,24 @@ pub(super) fn host_cpu_count() -> usize {
 
 pub(super) fn decode_gic_spi(
     specifier: &[u32],
-) -> Option<crate::boot::fdt::core::DecodedInterrupt> {
+) -> AxVmResult<Option<crate::boot::fdt::core::DecodedInterrupt>> {
     if specifier.first().copied() != Some(0) {
-        return None;
+        return Ok(None);
     }
-    let source = specifier.get(1).copied()?;
+    let Some(source) = specifier.get(1).copied() else {
+        return Ok(None);
+    };
     let flags = specifier.get(2).copied().unwrap_or(4);
     let trigger = if flags & 0b11 != 0 {
         axdevice_base::InterruptTriggerMode::EdgeTriggered
     } else {
         axdevice_base::InterruptTriggerMode::LevelTriggered
     };
-    Some(crate::boot::fdt::core::DecodedInterrupt { source, trigger })
+    Ok(Some(crate::boot::fdt::core::DecodedInterrupt {
+        source,
+        trigger,
+        controller_trigger: None,
+    }))
 }
 
 pub(super) fn patch_runtime_fdt(

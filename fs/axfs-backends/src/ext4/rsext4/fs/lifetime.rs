@@ -2,10 +2,13 @@
 
 use alloc::sync::Arc;
 
-use axfs_ng_vfs::VfsResult;
+use axfs_ng_vfs::{InodeLock, VfsResult};
 use rsext4::InodeNumber;
 
-use super::{AccessGate, Ext4Filesystem, Ext4State, into_vfs_err, namespace::NamespaceChange};
+use super::{
+    AccessGate, Ext4Filesystem, Ext4State, InodeAccessState, into_vfs_err,
+    namespace::NamespaceChange,
+};
 
 /// A registered reference to one allocated inode on one mount. This owner can
 /// exist before its VFS wrapper: an independent metadata read must not rely on
@@ -16,7 +19,7 @@ use super::{AccessGate, Ext4Filesystem, Ext4State, into_vfs_err, namespace::Name
 pub(crate) struct InodeLifetime {
     filesystem: Arc<Ext4Filesystem>,
     number: InodeNumber,
-    access: Arc<AccessGate>,
+    access: Arc<InodeAccessState>,
 }
 
 /// An authoritative namespace result with an already retained allocation.
@@ -46,7 +49,7 @@ impl Ext4State {
         filesystem: &Arc<Ext4Filesystem>,
         number: InodeNumber,
     ) -> InodeLifetime {
-        let access = filesystem.inode_access(number);
+        let access = filesystem.inode_access_state(number);
         self.lifetimes.inc_ref(number);
         InodeLifetime {
             filesystem: filesystem.clone(),
@@ -54,19 +57,37 @@ impl Ext4State {
             access,
         }
     }
+
+    /// Retain a proven allocation, without turning pin failure into absence.
+    pub(crate) fn try_retain_installed_inode(
+        &mut self,
+        filesystem: &Arc<Ext4Filesystem>,
+        number: InodeNumber,
+    ) -> rsext4::Ext4Result<InodeLifetime> {
+        #[cfg(test)]
+        super::tests::observe_create_pin()?;
+        if self.lifetimes.live_refs.get(&number) == Some(&usize::MAX) {
+            return Err(rsext4::Ext4Error::overflow().with_operation("create:pin_reference"));
+        }
+        // State ownership excludes refcount changes between the check and pin.
+        // Existing allocator OOM remains aborting, not a recoverable error.
+        Ok(self.retain_inode(filesystem, number))
+    }
 }
 
 impl InodeLifetime {
-    /// Replays only atomic namespace operations, never partial file mutations.
-    /// Every attempt re-resolves names under fresh namespace exclusion. The
-    /// closure must retain any successful child before releasing mount state.
+    /// Replays only atomic attempts with a proven unchanged namespace. The
+    /// caller owns the VFS writer and its canonical slots across pressure
+    /// recovery. Local topology/directory and state guards are dropped before
+    /// recovery; retain any installed inode before releasing mount state.
+    /// Return admission to the caller for orphan processing and commit.
     pub(crate) fn mutate_namespace<T>(
         &self,
         scope: NamespaceChange,
         mut operation: impl FnMut(&mut Ext4State) -> rsext4::Ext4Result<T>,
-    ) -> VfsResult<T> {
+    ) -> VfsResult<(super::OperationGuard<'_>, T)> {
         let filesystem = &self.filesystem;
-        let _admission = filesystem.admission.enter().map_err(into_vfs_err)?;
+        let admission = filesystem.admit_operation()?;
         loop {
             let attempt = {
                 let _namespace = filesystem.namespace.change(self.number, scope)?;
@@ -75,13 +96,13 @@ impl InodeLifetime {
                     operation(state)
                 })
             };
-            // All namespace and mount guards are gone before committing or
-            // persisting an abort. Admission and allocation references remain.
+            // Drop the local ext4 guards before committing or persisting an
+            // abort. The caller still owns domain exclusion and the slots.
             if let Some(value) = filesystem
                 .finish_mutation_attempt(attempt)
                 .map_err(into_vfs_err)?
             {
-                return Ok(value);
+                return Ok((admission, value));
             }
         }
     }
@@ -129,7 +150,11 @@ impl InodeLifetime {
     }
 
     pub(crate) fn content_access(&self) -> &Arc<AccessGate> {
-        &self.access
+        &self.access.content
+    }
+
+    pub(crate) fn mutation_lock(&self) -> &InodeLock {
+        &self.access.mutation
     }
 }
 

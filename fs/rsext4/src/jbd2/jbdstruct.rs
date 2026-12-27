@@ -9,32 +9,57 @@ use crate::{
     endian::*,
     error::{Ext4Error, Ext4Result},
 };
+/// Reserved inode number for the filesystem journal (`8`).
 pub const JOURNAL_FILE_INODE: u64 = 8;
-/// ext4 reserves inode 8 for the journal file.
+/// JBD2 journal magic value serialized in big-endian form.
 pub const JBD2_MAGIC: u32 = 0xC03B_3998u32; // jbd2 magic number (on-disk big-endian)
+/// Default journal size used by this crate, in bytes (32 MiB).
 pub const DEFAULT_JOURNAL_SIZE_BYTES: u32 = 32 * 1024 * 1024;
+/// Standard number of blocks allocated to a newly created journal.
 pub const CREATED_JOURNAL_BLOCK_COUNT: u32 = 4096;
+/// Number of filesystem blocks in a default-sized journal.
 pub const JOURNAL_BLOCK_COUNT: u32 = DEFAULT_JOURNAL_SIZE_BYTES / BLOCK_SIZE_U32;
+/// Tag flag indicating that the journaled data block was escaped.
 pub const JOURNAL_ESCAPE: u16 = 0x1;
+/// Tag flag indicating that the tag shares the descriptor block's UUID.
 pub const JBD2_FLAG_SAME_UUID: u16 = 0x2;
+/// Tag flag marking the final tag in a descriptor block.
 pub const JBD2_FLAG_LAST_TAG: u16 = 0x8;
+/// JBD2 header block type for a descriptor block.
 pub const JBD2_BLOCKTYPE_DESCRIPTOR: u32 = 1;
+/// JBD2 header block type for a commit block.
 pub const JBD2_BLOCKTYPE_COMMIT: u32 = 2;
+/// JBD2 header block type for a version-1 superblock.
 pub const JBD2_BLOCKTYPE_SUPERBLOCK_V1: u32 = 3;
+/// JBD2 header block type for a version-2 superblock.
 pub const JBD2_BLOCKTYPE_SUPERBLOCK_V2: u32 = 4;
+/// JBD2 header block type for a revoke block.
 pub const JBD2_BLOCKTYPE_REVOKE: u32 = 5;
+/// Serialized size in bytes of the common 12-byte JBD2 header.
 pub const JBD2_DESCRIPTOR_HEADER_SIZE: usize = 12;
+/// Serialized size in bytes of a basic JBD2 block tag.
 pub const JBD2_TAG_SIZE: usize = 8;
+/// Serialized size in bytes of the optional 64-bit block-number high word.
 pub const JBD2_TAG_BLOCKNR_HIGH_SIZE: usize = 4;
+/// Serialized size in bytes of a v3 checksummed block tag.
 pub const JBD2_TAG3_SIZE: usize = 16;
+/// Size in bytes of a JBD2 journal UUID.
 pub const JBD2_UUID_SIZE: usize = 16;
+/// JBD2 checksum type identifier for CRC32.
 pub const JBD2_CRC32_CHKSUM: u8 = 1;
+/// Checksum size in bytes for the CRC32 and CRC32C JBD2 algorithms.
 pub const JBD2_CRC32_CHKSUM_SIZE: u8 = 4;
+/// JBD2 checksum type identifier for CRC32C.
 pub const JBD2_CRC32C_CHKSUM: u8 = 4; // JBD2 checksum type for CRC32C
+/// Compatible JBD2 feature bit indicating checksum support.
 pub const JBD2_FEATURE_COMPAT_CHECKSUM: u32 = 0x0000_0001;
+/// Incompatible JBD2 feature bit indicating revoke-record support.
 pub const JBD2_FEATURE_INCOMPAT_REVOKE: u32 = 0x0000_0001;
+/// Incompatible JBD2 feature bit indicating 64-bit block numbers.
 pub const JBD2_FEATURE_INCOMPAT_64BIT: u32 = 0x0000_0002;
+/// Incompatible JBD2 feature bit indicating v2 block checksums.
 pub const JBD2_FEATURE_INCOMPAT_CSUM_V2: u32 = 0x0000_0008;
+/// Incompatible JBD2 feature bit indicating v3 checksummed tags.
 pub const JBD2_FEATURE_INCOMPAT_CSUM_V3: u32 = 0x0000_0010;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,7 +109,12 @@ impl Jbd2ChecksumMode {
 #[repr(C)]
 /// One journaled metadata update: `(target physical block, serialized block)`.
 #[derive(Debug)]
-pub struct Jbd2Update(pub AbsoluteBN, pub Box<[u8]>);
+pub struct Jbd2Update(
+    /// Physical target block that receives the serialized replacement bytes.
+    pub AbsoluteBN,
+    /// Complete serialized block contents to journal for the target block.
+    pub Box<[u8]>,
+);
 
 /// Admission phase of the transaction that owns new journal handles.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -134,12 +164,18 @@ pub(crate) struct Jbd2CheckpointTransaction {
 }
 
 #[repr(C)]
+/// In-memory JBD2 device state and commit queues for one journal region.
 pub struct JBD2DEVSYSTEM {
+    /// On-disk journal superblock describing geometry and replay state.
     pub jbd2_super_block: JournalSuperBlock,
-    pub start_block: AbsoluteBN, // Physical block containing the journal superblock.
-    pub max_len: u32,            // Total number of blocks in the journal area.
-    pub head: u32,               // Next writable relative log block.
-    pub sequence: u32,           // Next expected transaction sequence ID.
+    /// Physical block containing the journal superblock.
+    pub start_block: AbsoluteBN,
+    /// Total number of blocks available in the journal area.
+    pub max_len: u32,
+    /// Next writable relative log block.
+    pub head: u32,
+    /// Next expected transaction sequence identifier.
+    pub sequence: u32,
     pub(crate) running_transaction: Jbd2RunningTransaction,
     pub(crate) committing_transaction: Option<Jbd2CommittingTransaction>,
     pub(crate) checkpoint_transactions: Vec<Jbd2CheckpointTransaction>,
@@ -148,10 +184,14 @@ pub struct JBD2DEVSYSTEM {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+/// Common 12-byte big-endian JBD2 block header.
 pub struct JournalHeaderS {
-    pub h_magic: u32,     // __be32: magic number (0xC03B3998)
-    pub h_blocktype: u32, // __be32: block type (descriptor, commit, superblock, ...)
-    pub h_sequence: u32,  // __be32: transaction sequence id
+    /// JBD2 magic value (`0xC03B3998`).
+    pub h_magic: u32,
+    /// JBD2 block type (`JBD2_BLOCKTYPE_*`).
+    pub h_blocktype: u32,
+    /// Transaction sequence identifier associated with the block.
+    pub h_sequence: u32,
 }
 impl Default for JournalHeaderS {
     /// Defaults to a superblock header record.
@@ -185,38 +225,61 @@ impl DiskFormat for JournalHeaderS {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+/// On-disk JBD2 journal superblock decoded into host-order numeric fields.
+///
+/// `DiskFormat` serializes all integer fields in big-endian byte order.
 pub struct JournalSuperBlock {
     // Offset 0x0 - 0xB: journal_header_t (12 bytes)
+    /// Common JBD2 header identifying the superblock version.
     pub s_header: JournalHeaderS,
 
     // Static information describing the journal
-    pub s_blocksize: u32, // 0xC  __be32
-    pub s_maxlen: u32,    // 0x10 __be32: total number of blocks in journal
-    pub s_first: u32,     // 0x14 __be32: first block of log information
+    /// Journal block size in bytes.
+    pub s_blocksize: u32,
+    /// Total number of blocks in the journal, including metadata blocks.
+    pub s_maxlen: u32,
+    /// First journal block that may contain log information.
+    pub s_first: u32,
 
     // Dynamic information describing the current state of the log
-    pub s_sequence: u32, // 0x18 __be32: first commit id expected in log
-    pub s_start: u32,    // 0x1C __be32: block number of start of log
-    pub s_errno: u32,    // 0x20 __be32: error value
+    /// First transaction sequence identifier expected in the log.
+    pub s_sequence: u32,
+    /// Block number where replay starts, or zero when the journal is clean.
+    pub s_start: u32,
+    /// Nonzero error code recorded when the journal was aborted.
+    pub s_errno: u32,
 
     // The remaining fields are valid in a v2 superblock
-    pub s_feature_compat: u32,    // 0x24 __be32
-    pub s_feature_incompat: u32,  // 0x28 __be32
-    pub s_feature_ro_compat: u32, // 0x2C __be32
-    pub s_uuid: [u8; 16],         // 0x30 __u8[16]
-    pub s_nr_users: u32,          // 0x40 __be32
-    pub s_dynsuper: u32,          // 0x44 __be32
-    pub s_max_transaction: u32,   // 0x48 __be32
-    pub s_max_trans_data: u32,    // 0x4C __be32
-    pub s_checksum_type: u8,      // 0x50 __u8
-    pub s_padding2: [u8; 3],      // 0x51 padding
+    /// Compatible JBD2 feature bitset.
+    pub s_feature_compat: u32,
+    /// Incompatible JBD2 feature bitset.
+    pub s_feature_incompat: u32,
+    /// Read-only-compatible JBD2 feature bitset.
+    pub s_feature_ro_compat: u32,
+    /// Universally unique identifier for this journal.
+    pub s_uuid: [u8; 16],
+    /// Number of filesystems sharing an external journal.
+    pub s_nr_users: u32,
+    /// Block number of a dynamic superblock backup, if used.
+    pub s_dynsuper: u32,
+    /// Maximum number of transactions retained in the log, if configured.
+    pub s_max_transaction: u32,
+    /// Maximum number of data blocks buffered per transaction, if configured.
+    pub s_max_trans_data: u32,
+    /// Checksum algorithm identifier for journal metadata.
+    pub s_checksum_type: u8,
+    /// Padding bytes following `s_checksum_type`.
+    pub s_padding2: [u8; 3],
 
     // padding up to 0xFC
-    pub s_padding: [u32; 42], // 0x54..0xFC
-    pub s_checksum: u32,      // 0xFC __be32: checksum of superblock (with this zeroed)
+    /// Reserved padding words up to the superblock checksum field.
+    pub s_padding: [u32; 42],
+    /// Journal superblock checksum computed with this field zeroed.
+    pub s_checksum: u32,
 
     // 0x100 .. 0x3FF: list of users (16 * 48 = 768 bytes)
-    pub s_users: [u8; 16 * 48], // ids of filesystems sharing the log
+    /// Sixteen 48-byte NUL-padded identifiers of filesystems sharing the journal.
+    pub s_users: [u8; 16 * 48],
 }
 
 impl Default for JournalSuperBlock {
@@ -485,13 +548,19 @@ impl DiskFormat for JournalSuperBlock {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+/// Basic or checksum-v2 JBD2 descriptor tag.
+///
+/// On disk, this 8-byte structure may be followed by a 32-bit high block
+/// number when 64-bit journaling is enabled, then by a 16-byte UUID unless
+/// `SAME_UUID` is set.
 pub struct JournalBlockTagS {
     // Basic (v1/v2) tag layout
-    pub t_blocknr: u32,  // __be32: lower 32-bits of target block number
-    pub t_checksum: u16, // __be16: checksum (lower 16 bits)
-    pub t_flags: u16,    /* __be16: flags (escaped, same UUID, last tag, ...)
-                          * Optionally followed by __be32 t_blocknr_high (when 64-bit support)
-                          * and optionally a 16-byte uuid, depending on flags/features. */
+    /// Lower 32 bits of the target physical block number.
+    pub t_blocknr: u32,
+    /// Low 16 bits of the block checksum when checksum-v2 is enabled.
+    pub t_checksum: u16,
+    /// Tag flags such as escaped, same-UUID, and last-tag markers.
+    pub t_flags: u16,
 }
 
 impl DiskFormat for JournalBlockTagS {
@@ -515,13 +584,19 @@ impl DiskFormat for JournalBlockTagS {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+/// Checksum-v3 JBD2 descriptor tag with a full 32-bit checksum.
+///
+/// On disk, a 16-byte UUID follows this tag unless `SAME_UUID` is set.
 pub struct JournalBlockTag3S {
     // v3 tag layout used when JBD2_FEATURE_INCOMPAT_CSUM_V3 is set
-    pub t_blocknr: u32,      // __be32: lower 32 bits
-    pub t_flags: u32,        // __be32: flags (includes LAST flag, SAME_UUID, ESCAPED)
-    pub t_blocknr_high: u32, // __be32: upper 32 bits when 64-bit support present
-    pub t_checksum: u32,     /* __be32: full checksum
-                              * Optionally followed by a uuid (16 bytes) unless SAME_UUID flag set. */
+    /// Lower 32 bits of the target physical block number.
+    pub t_blocknr: u32,
+    /// Tag flags including last-tag, same-UUID, and escaped markers.
+    pub t_flags: u32,
+    /// Upper 32 bits of the block number when 64-bit journaling is enabled.
+    pub t_blocknr_high: u32,
+    /// Full 32-bit checksum of the journaled block.
+    pub t_checksum: u32,
 }
 
 impl DiskFormat for JournalBlockTag3S {
@@ -548,8 +623,10 @@ impl DiskFormat for JournalBlockTag3S {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+/// Checksum trailer appended to a JBD2 descriptor block.
 pub struct Jbd2JournalBlockTail {
-    pub t_checksum: u32, // __be32: checksum for descriptor block (with this zeroed)
+    /// Checksum of the descriptor block computed with this field zeroed.
+    pub t_checksum: u32,
 }
 
 impl DiskFormat for Jbd2JournalBlockTail {
@@ -566,10 +643,12 @@ impl DiskFormat for Jbd2JournalBlockTail {
 // Revocation block header
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+/// Header of a JBD2 revoke block.
 pub struct Jbd2JournalRevokeHeadS {
-    pub r_header: JournalHeaderS, // common header
-    pub r_count: u32,             /* __be32: number of bytes used in this block
-                                   * Followed by an array of block numbers (4 or 8 bytes each depending on 64-bit support) */
+    /// Common JBD2 block header.
+    pub r_header: JournalHeaderS,
+    /// Number of bytes used by the revoke record in this block.
+    pub r_count: u32,
 }
 
 impl DiskFormat for Jbd2JournalRevokeHeadS {
@@ -587,8 +666,10 @@ impl DiskFormat for Jbd2JournalRevokeHeadS {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+/// Checksum trailer appended to a JBD2 revoke block.
 pub struct Jbd2JournalRevokeTail {
-    pub r_checksum: u32, // __be32: checksum of uuid + revoke block
+    /// Checksum of the journal UUID and revoke block contents.
+    pub r_checksum: u32,
 }
 
 impl DiskFormat for Jbd2JournalRevokeTail {
@@ -611,14 +692,22 @@ pub(crate) const JBD2_COMMIT_HEADER_SIZE: usize = 60;
 // Commit block header
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+/// On-disk JBD2 commit block header.
 pub struct CommitHeader {
-    pub h_header: JournalHeaderS, // common header (12 bytes)
-    pub h_chksum_type: u8,        // 0xC  checksum type: 1=crc32,2=md5,3=sha1,4=crc32c
-    pub h_chksum_size: u8,        // 0xD  size in bytes of checksum
-    pub h_padding: [u8; 2],       // 0xE  padding
-    pub h_chksum: [u32; 8],       // 0x10..0x2F: space for checksums (32 bytes)
-    pub h_commit_sec: u64,        // 0x30 __be64: commit time seconds since epoch
-    pub h_commit_nsec: u32,       // 0x38 __be32: commit time nanoseconds
+    /// Common 12-byte JBD2 block header.
+    pub h_header: JournalHeaderS,
+    /// Checksum algorithm identifier (`1` CRC32, `4` CRC32C).
+    pub h_chksum_type: u8,
+    /// Checksum length in bytes.
+    pub h_chksum_size: u8,
+    /// Reserved padding bytes.
+    pub h_padding: [u8; 2],
+    /// Storage for up to eight 32-bit checksum words.
+    pub h_chksum: [u32; 8],
+    /// Commit time in whole seconds since the Unix epoch.
+    pub h_commit_sec: u64,
+    /// Nanosecond portion of the commit time.
+    pub h_commit_nsec: u32,
 }
 
 impl DiskFormat for CommitHeader {

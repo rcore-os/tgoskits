@@ -6,5 +6,5 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-serde = { workspace = true }
+serde = { workspace = true, default-features = true, features = ["derive"] }
 toml = { workspace = true, features = ["parse", "serde"] }

@@ -9,6 +9,7 @@
 //! - Supporting configuration and utilities (`config`, `endian`, `tool`)
 
 #![no_std]
+#![cfg_attr(all(feature = "verus", verus_only), feature(proc_macro_hygiene))]
 // Unsafe code lives only in `crc32c`, which allows it for the CPU instructions of its hardware path,
 // the `unsafe fn` that turns that path on, and their tests; every other module is safe code.
 #![deny(unsafe_code)]
@@ -35,7 +36,7 @@ pub use disknode::{DeviceNumber, Ext4TimeSpec, Ext4Timestamp};
 pub use error::{ErrorContext, Ext4Error, Ext4ErrorKind, Ext4Result, FeatureSet};
 pub use ext4::{
     CompletedDirectoryLookup, CompletedInodeRead, CompletedInodeTableRead, CompletedInodeWrite,
-    CompletedLiveInodeRead, DirectoryBlockRequest, DirectoryCursor, DirectoryEntry,
+    CompletedLiveInodeRead, CreateOutcome, DirectoryBlockRequest, DirectoryCursor, DirectoryEntry,
     DirectoryEntryType, DirectoryLookupOutcome, DirectoryLookupPreparation, DirectoryReadCache,
     DirectoryReader, Ext4, Ext4FileSystem, Ext4Session, FilePermissions, InodeBlockRequest,
     InodeDataRequest, InodeFlags, InodeInfo, InodeMetadataReader, InodeMetadataUpdate,
@@ -45,8 +46,9 @@ pub use ext4::{
     ValidatedInodeRead, format, mkfs, mkfs_with_options, umount,
 };
 pub use file::{
-    FileExtent, FileExtentMap, FileExtentState, FileExtentTarget, InodeResize,
-    PreallocationOptions, RangeOperation, RenameOptions, RenameOutcome, UnlinkOutcome, XattrName,
+    CreateEffect, CreatedEntry, FileExtent, FileExtentMap, FileExtentState, FileExtentTarget,
+    InodeResize, NamespaceOutcome, PreallocationOptions, RangeOperation, RemoveEffect,
+    RenameEffect, RenameMutationEffect, RenameOptions, RenameOutcome, UnlinkOutcome, XattrName,
     XattrNamespace, XattrSetMode, ZeroRangeOptions, create_symbol_link,
     create_symbol_link_with_owner, delete_dir, delete_file, inspect_inode_extents, is_dir_empty,
     link, mkfile, mkfile_with_owner, operate_inode_range, preallocate_inode, punch_hole_inode,
@@ -84,5 +86,16 @@ pub mod jbd2;
 pub mod loopfile;
 pub mod metadata;
 pub mod runtime;
+/// Synchronization primitives required by rsext4.
+///
+/// rsext4 only requires exclusive mutex semantics. Applications select and
+/// bind a backend once at the final link boundary; the crate never installs a
+/// global provider itself.
+pub mod sync {
+    #[cfg(feature = "lock-api")]
+    pub use ax_sync::lock_api::{RawMutex, bind_mutex};
+    pub use ax_sync::{impl_extern_trait, mutex};
+}
+
 pub mod superblock;
 pub mod tool;

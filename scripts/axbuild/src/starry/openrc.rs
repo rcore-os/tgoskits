@@ -49,7 +49,7 @@ fn prepare_overlay(workspace: &Path, image: &Path) -> anyhow::Result<Option<temp
         let entry = entry?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use walkdir::os::unix::PermissionsExt;
             digest.update(entry.metadata()?.permissions().mode().to_le_bytes());
         }
         digest.update(

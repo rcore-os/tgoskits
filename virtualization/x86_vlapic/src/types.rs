@@ -60,7 +60,8 @@ pub enum X86VlapicError {
 }
 
 macro_rules! define_addr_type {
-    ($name:ident, $debug_prefix:literal) => {
+    ($name:ident, $debug_prefix:literal, $doc:literal) => {
+        #[doc = $doc]
         #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
         pub struct $name(usize);
 
@@ -118,9 +119,21 @@ macro_rules! define_addr_type {
     };
 }
 
-define_addr_type!(X86GuestPhysAddr, "GPA");
-define_addr_type!(X86HostPhysAddr, "HPA");
-define_addr_type!(X86HostVirtAddr, "HVA");
+define_addr_type!(
+    X86GuestPhysAddr,
+    "GPA",
+    "Guest physical address used by the OS-neutral x86 vLAPIC devices."
+);
+define_addr_type!(
+    X86HostPhysAddr,
+    "HPA",
+    "Host physical address used by the OS-neutral x86 vLAPIC devices."
+);
+define_addr_type!(
+    X86HostVirtAddr,
+    "HVA",
+    "Host virtual address used by the OS-neutral x86 vLAPIC devices."
+);
 
 /// x86 MSR address.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]

@@ -15,14 +15,24 @@ pub const CID_BASE: u32 = CLASS_ID | 0x900;
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RfTunerClassCtrl {
+    /// Enables automatic RF bandwidth selection.
     BandwidthAuto = CID_BASE + 11,
+    /// Selects the RF bandwidth manually.
     Bandwidth     = CID_BASE + 12,
+    /// Overall RF signal gain.
     RfGain        = CID_BASE + 32,
+    /// Enables automatic low-noise-amplifier gain selection.
     LnaGainAuto   = CID_BASE + 41,
+    /// Manual low-noise-amplifier gain.
     LnaGain       = CID_BASE + 42,
+    /// Enables automatic mixer-stage gain selection.
     MixerGainAuto = CID_BASE + 51,
+    /// Manual mixer-stage gain.
     MixerGain     = CID_BASE + 52,
+    /// Enables automatic intermediate-frequency gain selection.
     IfGainAuto    = CID_BASE + 61,
+    /// Manual intermediate-frequency gain.
     IfGain        = CID_BASE + 62,
+    /// Reports whether the tuner phase-locked loop is locked.
     PllLock       = CID_BASE + 91,
 }

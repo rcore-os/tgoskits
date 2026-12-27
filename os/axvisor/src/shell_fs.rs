@@ -23,19 +23,31 @@ use std::{
     vec::Vec,
 };
 
+/// Scope used when copying a filesystem path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopyMode {
+    /// Copy a single file and reject directory sources.
     File,
+    /// Copy directories recursively, as well as single files.
     Recursive,
 }
 
+/// Options controlling how [`remove_path`] treats directories and missing
+/// paths.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RemoveOptions {
+    /// Permit removing an empty directory when `recursive` is false.
     pub directory: bool,
+    /// Remove a directory tree recursively; takes precedence over `directory`.
     pub recursive: bool,
+    /// Treat a missing path as successfully removed.
     pub force: bool,
 }
 
+/// Collects directory entry names in sorted order.
+///
+/// Dot-prefixed names are omitted unless `show_all` is true. The first I/O
+/// error yielded by `entries` stops collection and is returned.
 pub fn collect_directory_entry_names<I>(entries: I, show_all: bool) -> io::Result<Vec<OsString>>
 where
     I: IntoIterator<Item = io::Result<OsString>>,
@@ -52,6 +64,13 @@ where
     Ok(names)
 }
 
+/// Removes a file, symlink, or directory according to `options`.
+///
+/// Regular files and symlinks are unlinked. Directories require `recursive`
+/// or `directory`; `recursive` removes their contents recursively, while
+/// `directory` removes only an empty directory. If `force` is set, a missing
+/// target discovered during the metadata check returns `Ok(())`; other I/O
+/// errors are propagated.
 pub fn remove_path(path: &str, options: RemoveOptions) -> io::Result<()> {
     match metadata_for_remove(path) {
         Ok(metadata) if metadata.is_dir() => {
@@ -77,6 +96,11 @@ const fn ignore_remove_error(force: bool, kind: ErrorKind) -> bool {
     force && matches!(kind, ErrorKind::NotFound)
 }
 
+/// Moves a file or directory from `source` to `destination`.
+///
+/// Uses an atomic rename when possible. If the rename fails with
+/// `CrossesDevices`, the source is copied to the destination (recursively for
+/// directories) and then removed. Other rename errors are propagated.
 pub fn move_file_or_dir(source: &str, destination: &str) -> io::Result<()> {
     match fs::rename(source, destination) {
         Ok(()) => Ok(()),
@@ -98,6 +122,8 @@ const fn copy_after_rename_failure(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::CrossesDevices)
 }
 
+/// Creates `path` if it does not exist and updates its access and modification
+/// times to the current system time without truncating existing contents.
 pub fn touch_file(path: &str) -> io::Result<()> {
     touch_file_at(path, SystemTime::now())
 }
@@ -111,6 +137,11 @@ fn touch_file_at(path: &str, time: SystemTime) -> io::Result<()> {
     file.set_times(FileTimes::new().set_accessed(time).set_modified(time))
 }
 
+/// Copies a file or directory from `source` to `destination`.
+///
+/// If `destination` names an existing directory, the source basename is
+/// appended to it. Directory sources require [`CopyMode::Recursive`]. Copying
+/// a directory into itself or a file onto itself returns `InvalidInput`.
 pub fn copy_path(source: &str, destination: &str, mode: CopyMode) -> io::Result<()> {
     let source_metadata = fs::metadata(source)?;
     let destination = effective_destination(source, destination)?;
@@ -128,6 +159,10 @@ pub fn copy_path(source: &str, destination: &str, mode: CopyMode) -> io::Result<
     }
 }
 
+/// Extracts the source and destination operands from a `cp`-style argument
+/// list.
+///
+/// Returns `InvalidInput` unless `args` contains exactly two entries.
 pub fn copy_operands(args: &[String]) -> io::Result<(&str, &str)> {
     match args {
         [source, destination] => Ok((source, destination)),
@@ -234,6 +269,11 @@ fn absolute_path_components(path: &str) -> io::Result<Vec<String>> {
     Ok(components)
 }
 
+/// Returns the final non-empty component of `path` after trimming trailing
+/// slashes.
+///
+/// Components such as `..` are not resolved. Returns `InvalidInput` when the
+/// path has no basename.
 pub fn path_basename(path: &str) -> io::Result<&str> {
     path.trim_end_matches('/')
         .rsplit('/')
@@ -312,10 +352,21 @@ mod tests {
         fs::create_dir(path).expect("create test directory");
     }
 
-    fn unix_seconds(time: SystemTime) -> u64 {
-        time.duration_since(SystemTime::UNIX_EPOCH)
-            .expect("test time must not predate Unix epoch")
-            .as_secs()
+    fn signed_unix_seconds(time: SystemTime) -> i64 {
+        match time.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(duration) => i64::try_from(duration.as_secs())
+                .expect("test time seconds must fit in signed 64-bit epoch"),
+            Err(error) => {
+                let duration = error.duration();
+                let secs = i64::try_from(duration.as_secs())
+                    .expect("pre-epoch test time seconds must fit in signed 64-bit epoch");
+                if duration.subsec_nanos() == 0 {
+                    -secs
+                } else {
+                    -secs - 1
+                }
+            }
+        }
     }
 
     #[cfg_attr(axtest, axtest::axtest)]
@@ -364,28 +415,28 @@ mod tests {
     #[cfg_attr(not(axtest), test)]
     fn touch_preserves_content_and_updates_times() {
         let path = "/tmp/axvisor-touch-regression";
-        let touch_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let _ = fs::remove_file(path);
         fs::write(path, b"preserve me").expect("create touch fixture");
 
-        touch_file_at(path, touch_time).expect("touch fixture");
+        // `/tmp` is backed by a POSIX-capable filesystem (memory root in axtest
+        // and host `/tmp` on Linux), so standard, beyond-u32, and pre-1970
+        // signed 64-bit timestamps must all persist and round-trip without
+        // truncating content.
+        let test_times = [
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(u32::MAX as u64 + 1),
+            SystemTime::UNIX_EPOCH - Duration::from_secs(86_400),
+        ];
+        for touch_time in test_times {
+            touch_file_at(path, touch_time).expect("touch fixture");
 
-        let metadata = fs::metadata(path).expect("read touched metadata");
-        assert_eq!(fs::read(path).expect("read touched file"), b"preserve me");
-        let accessed = unix_seconds(metadata.accessed().expect("read atime"));
-        let modified = unix_seconds(metadata.modified().expect("read mtime"));
-        assert_eq!(accessed, unix_seconds(touch_time));
-        assert_eq!(modified, unix_seconds(touch_time));
-
-        // The kernel filesystem stores timestamps as 32-bit seconds and must
-        // reject anything beyond that range; host std accepts the full range.
-        #[cfg(target_env = "musl")]
-        {
-            let unsupported_time =
-                SystemTime::UNIX_EPOCH + Duration::from_secs(u32::MAX as u64 + 1);
-            let error = touch_file_at(path, unsupported_time)
-                .expect_err("timestamps that would be truncated must fail");
-            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            let metadata = fs::metadata(path).expect("read touched metadata");
+            assert_eq!(fs::read(path).expect("read touched file"), b"preserve me");
+            let accessed = signed_unix_seconds(metadata.accessed().expect("read atime"));
+            let modified = signed_unix_seconds(metadata.modified().expect("read mtime"));
+            let expected = signed_unix_seconds(touch_time);
+            assert_eq!(accessed, expected);
+            assert_eq!(modified, expected);
         }
         fs::remove_file(path).expect("remove touch fixture");
     }

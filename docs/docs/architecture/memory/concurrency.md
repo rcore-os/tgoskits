@@ -52,7 +52,7 @@ early bump allocator 没有锁：`ram.rs` 用三个 `static mut`（`RAM_START`�
 
 ### 2.1 单写者流程
 
-启动内存的所有更新都发生在引导处理器单一调用链上。`alloc()` 完成对齐和边界检查后推进 `RAM_CURRENT`；失败不修改状态。`memory_map_setup()` 把尚未发布的已用区间以 `Reserved` 合入内存图，此后 early bump 不再使用（当前没有冻结机制，靠调用顺序保证）。
+启动内存由引导主核独占更新。`MappingPlan` 在建表或丢弃后释放静态工作区。`ram::alloc()` 仅在预算内推进 `RAM_CURRENT`，失败时保持游标不变。建表结束后，`finish_table_allocation()` 登记已用前缀并排序，在启动其他处理器前完成清单发布。
 
 ```mermaid
 sequenceDiagram
@@ -84,10 +84,10 @@ sequenceDiagram
 `GlobalAllocator::buddy` 是 `ax_sync::RawSpinLock<BuddyAllocator>`，通过 `lock_irqsave()` 访问（取锁同时关闭本地中断）。section 链、free list、`PageMeta`、拆分和合并都只在该锁内修改。region 初始化也持有同一锁，因此初始化期间不能并发分配。
 
 ```text
-alloc_pages
+allocate_pages(PageRequest)
   -> disable local IRQ + acquire Buddy lock
-  -> scan sections
-  -> find aligned block
+  -> filter PA sections and nonempty orders
+  -> find a block satisfying range and alignment
   -> split and mark PageMeta::Allocated
   -> release lock + restore IRQ state
 ```
@@ -100,7 +100,7 @@ alloc_pages
 
 ### 3.2 每 CPU Slab 与禁止抢占
 
-字节分配在 `ax-alloc/src/buddy_slab.rs` 中通过 `ax_percpu::with_cpu_pin` 获取当前 CPU 的 Slab 指针，并由 per-CPU Slab 内部 `RawSpinLock` 串行化本 CPU cache。具体 allocation 代码只在[运行时页与堆分配器](./runtime-allocator.md#33-页所有权)展示；本章只定义并发条件：CPU-local 指针的获取和使用必须处在有效 pinning/IRQ-safe allocator 调用边界内，避免任务持有 CPU-local 指针时迁移。
+字节分配在 `ax-alloc/src/buddy_slab.rs` 中通过 `ax_percpu::with_cpu_pin` 获取当前 CPU 的 Slab 指针，并由 per-CPU Slab 内部 `RawSpinLock` 串行化本 CPU cache。具体 allocation 代码只在[运行时页与堆分配器](./runtime-allocator.md#21-小对象热路径)展示；本章只定义并发条件：CPU-local 指针的获取和使用必须处在有效 pinning/IRQ-safe allocator 调用边界内，避免任务持有 CPU-local 指针时迁移。
 
 锁顺序是“固定当前 CPU → 本 CPU Slab → 必要时短时 Buddy”。Buddy 实现不反向获取某个 CPU 的 Slab 锁；这样避免 `Buddy → Slab` 与 `Slab → Buddy` 形成环。
 

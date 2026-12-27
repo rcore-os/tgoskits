@@ -5,6 +5,7 @@ pub mod config;
 pub mod device;
 mod host;
 mod irq;
+/// Single-queue RDIF block adapter and its initialization lifecycle.
 pub mod queue;
 mod trim;
 

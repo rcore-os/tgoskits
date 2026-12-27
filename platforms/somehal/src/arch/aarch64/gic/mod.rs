@@ -1,3 +1,5 @@
+//! Arm Generic Interrupt Controller management for AArch64.
+
 use arm_gic_driver::fdt_parse_irq_config;
 use irq_framework::{IrqDomainId, IrqId};
 use rdif_intc::{Intc, Interface};
@@ -31,12 +33,16 @@ fn backend() -> GicBackend {
     }
 }
 
+/// Initializes the GIC interface for the calling logical CPU.
+///
+/// Panics if the current logical CPU index is unavailable.
 pub fn init_current_cpu() {
     let cpu_idx = crate::cpu::current_cpu_idx()
         .unwrap_or_else(|| panic!("current logical CPU index is not available for GIC init"));
     init_cpu(cpu_idx);
 }
 
+/// Initializes per-CPU GIC state for the given logical CPU.
 pub fn init_cpu(cpu_idx: usize) {
     match backend() {
         GicBackend::V2 => v2::init_cpu(cpu_idx),
@@ -57,6 +63,11 @@ fn get_primary_gicd() -> Result<Device<Intc>, crate::irq::IrqError> {
     crate::irq::intc_by_domain(domain)
 }
 
+/// Runs `f` with the typed GIC controller for `domain`.
+///
+/// Returns [`crate::irq::IrqError::Busy`] if the controller lock is held,
+/// [`crate::irq::IrqError::Unsupported`] if `domain` is not a GIC controller
+/// of type `T`, or the lookup error if no controller is registered.
 pub fn with_gic_domain<T: Interface, R>(
     domain: IrqDomainId,
     f: impl FnOnce(&mut T) -> R,
@@ -70,6 +81,7 @@ pub fn with_gic_domain<T: Interface, R>(
     Ok(f(gic))
 }
 
+/// Runs `f` with the primary GIC controller.
 pub fn with_primary_gic<T: Interface, R>(
     f: impl FnOnce(&mut T) -> R,
 ) -> Result<R, crate::irq::IrqError> {
@@ -82,6 +94,7 @@ pub fn with_primary_gic<T: Interface, R>(
     Ok(f(gic))
 }
 
+/// Enables or disables `irq` in the active GIC backend.
 pub fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), crate::irq::IrqError> {
     let result = match backend() {
         GicBackend::V2 => v2::irq_set_enable(irq, enable),
@@ -94,6 +107,7 @@ pub fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), crate::irq::IrqErr
     result
 }
 
+/// Configures `irq` as edge- or level-triggered in the active GIC backend.
 pub fn irq_set_trigger(
     irq: IrqId,
     trigger: crate::irq::IrqTrigger,
@@ -113,6 +127,7 @@ pub fn irq_set_trigger(
     result
 }
 
+/// Sets the CPU affinity of `irq` in the active GIC backend.
 pub fn irq_set_affinity(
     irq: IrqId,
     affinity: crate::irq::IrqAffinity,
@@ -130,6 +145,8 @@ pub fn irq_set_affinity(
     }
 }
 
+/// Translates and configures an IRQ described by FDT interrupt-specifier
+/// cells through the primary GIC.
 pub fn setup_irq_by_fdt(cells: &[u32]) -> Result<rdif_intc::IrqTranslation, crate::irq::IrqError> {
     fdt_parse_irq_config(cells).map_err(|_| crate::irq::IrqError::InvalidIrq)?;
     let mut gic = rdrive::get_one::<Intc>()
@@ -141,6 +158,7 @@ pub fn setup_irq_by_fdt(cells: &[u32]) -> Result<rdif_intc::IrqTranslation, crat
     Ok(translation)
 }
 
+/// Sends an inter-processor interrupt through the active GIC backend.
 pub fn send_ipi(
     irq: rdrive::IrqId,
     target: crate::irq::IpiTarget,
@@ -169,12 +187,22 @@ fn hardware_cpu_id(cpu_idx: usize) -> Result<usize, crate::irq::IrqError> {
     someboot::smp::cpu_idx_to_id(cpu_idx).ok_or(crate::irq::IrqError::InvalidCpu)
 }
 
+/// An acknowledged GIC interrupt awaiting priority drop and EOI.
 pub enum ActiveIrq {
-    V2(v2::ActiveIrq),
-    V3(v3::ActiveIrq),
+    /// Active interrupt state owned by the GICv2 backend.
+    V2(
+        /// Backend-specific acknowledged GICv2 interrupt state.
+        v2::ActiveIrq,
+    ),
+    /// Active interrupt state owned by the GICv3 backend.
+    V3(
+        /// Backend-specific acknowledged GICv3 interrupt state.
+        v3::ActiveIrq,
+    ),
 }
 
 impl ActiveIrq {
+    /// Returns the raw GIC interrupt identifier.
     pub fn id(&self) -> rdrive::IrqId {
         match self {
             Self::V2(active) => active.id(),
@@ -182,6 +210,8 @@ impl ActiveIrq {
         }
     }
 
+    /// Completes an IPI's priority drop or EOI so another SGI can become
+    /// immediately visible.
     pub fn acknowledge_ipi(&mut self) {
         match self {
             Self::V2(active) => active.acknowledge_ipi(),
@@ -193,6 +223,9 @@ impl ActiveIrq {
     }
 }
 
+/// Claims the highest-priority pending GIC interrupt for the calling CPU.
+///
+/// Returns `None` when no interrupt is pending.
 pub fn begin_irq() -> Option<ActiveIrq> {
     match backend() {
         GicBackend::V2 => v2::begin_irq().map(ActiveIrq::V2),

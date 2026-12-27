@@ -6,11 +6,11 @@ use axvm_types::AccessWidth;
 
 use super::{
     GicV3Native, GicV3VcpuWake,
-    state::{DeliveryRetirement, LoadPathFailure},
+    state::{DeliveryRetirement, LoadPathFailure, VcpuDelivery},
 };
 use crate::{
     GicAffinity, GicVcpuId, IntId, InterruptState, RegisterRegion, SgiId, SgiTarget, SpiId,
-    VgicError, VgicResult, backend_result,
+    VgicError, VgicResult,
     register::{
         GICC_ABPR, GICC_AEOIR, GICC_AHPPIR, GICC_AIAR, GICC_APR, GICC_BPR, GICC_CTLR, GICC_DIR,
         GICC_EOIR, GICC_HPPIR, GICC_IAR, GICC_IIDR, GICC_PMR, GICC_RPR, GICD_CPENDSGIR, GICD_CTLR,
@@ -41,9 +41,7 @@ impl GicV3Native {
         match offset {
             GICD_CTLR => {
                 require_width(RegisterRegion::Distributor, offset, width, "read")?;
-                Ok(u64::from(
-                    self.inner.state.lock_irqsave().distributor.enabled(),
-                ))
+                Ok(u64::from(self.inner.distributor.enabled()))
             }
             GICD_TYPER => {
                 require_width(RegisterRegion::Distributor, offset, width, "read")?;
@@ -56,10 +54,7 @@ impl GicV3Native {
                 Ok(0x0002_043b)
             }
             _ if is_private_register(offset) => self
-                .inner
-                .state
-                .lock_irqsave()
-                .redistributor(vcpu, "read GICv2 private Distributor register")?
+                .local_state(vcpu, "read GICv2 private Distributor register")?
                 .read_private_register(offset, width, &self.inner.config),
             _ if (GICD_ITARGETSR..GICD_ITARGETSR + GICV2_MAX_INTIDS).contains(&offset) => {
                 self.read_v2_targets(vcpu, offset, width)
@@ -106,20 +101,17 @@ impl GicV3Native {
             }
             _ if is_private_register(offset) => {
                 let wake = {
-                    let mut state = self.inner.state.lock_irqsave();
-                    let loaded = state.cpu_interface_loaded(vcpu);
-                    let staged = state
-                        .redistributor_mut(vcpu, "write GICv2 private Distributor register")?
-                        .write_private_register(offset, width, value, &self.inner.config, loaded)?;
-                    if staged {
-                        Some(
-                            state
-                                .redistributor(vcpu, "write GICv2 private Distributor register")?
-                                .wake(),
-                        )
-                    } else {
-                        None
-                    }
+                    let mut state =
+                        self.local_state(vcpu, "write GICv2 private Distributor register")?;
+                    let loaded = state.phase == super::CpuInterfacePhase::Loaded;
+                    let staged = state.write_private_register(
+                        offset,
+                        width,
+                        value,
+                        &self.inner.config,
+                        loaded,
+                    )?;
+                    staged.then(|| state.wake())
                 };
                 if let Some(wake) = wake {
                     wake.wake()?;
@@ -195,28 +187,19 @@ impl GicV3Native {
         require_width(RegisterRegion::CpuInterface, offset, width, "write")?;
         match offset {
             GICC_CTLR => {
-                self.inner
-                    .state
-                    .lock_irqsave()
-                    .redistributor_mut(vcpu, "write GICC_CTLR")?
+                self.local_state(vcpu, "write GICC_CTLR")?
                     .cpu_interface_mut()
                     .set_v2_control(value as u32);
                 Ok(())
             }
             GICC_PMR => {
-                self.inner
-                    .state
-                    .lock_irqsave()
-                    .redistributor_mut(vcpu, "write GICC_PMR")?
+                self.local_state(vcpu, "write GICC_PMR")?
                     .cpu_interface_mut()
                     .set_v2_priority_mask(value as u8);
                 Ok(())
             }
             GICC_BPR | GICC_ABPR => {
-                self.inner
-                    .state
-                    .lock_irqsave()
-                    .redistributor_mut(vcpu, "write GICC_BPR")?
+                self.local_state(vcpu, "write GICC_BPR")?
                     .cpu_interface_mut()
                     .set_v2_binary_point(value as u8);
                 Ok(())
@@ -239,7 +222,7 @@ impl GicV3Native {
             GICV2_MAX_INTIDS,
             "read",
         )?;
-        let state = self.inner.state.lock_irqsave();
+        let state = self.inner.control.lock();
         let mut value = 0;
         for byte in 0..width.size() {
             let raw = (offset - GICD_ITARGETSR) as u32 + byte as u32;
@@ -268,7 +251,7 @@ impl GicV3Native {
         // guard so the trap path never allocates while canonical state is held.
         let mut wakes: Vec<Arc<dyn GicV3VcpuWake>> = Vec::with_capacity(8);
         {
-            let mut state = self.inner.state.lock_irqsave();
+            let state = self.inner.control.lock();
             for byte in 0..width.size() {
                 let raw = (offset - GICD_ITARGETSR) as u32 + byte as u32;
                 if raw < 32 || raw >= self.inner.config.spi_limit() {
@@ -300,7 +283,7 @@ impl GicV3Native {
         let targets = match (value >> 24) & 0b11 {
             0 => {
                 let mask = ((value >> 16) & 0xff) as u8;
-                let state = self.inner.state.lock_irqsave();
+                let state = self.inner.control.lock();
                 affinities.extend(
                     state
                         .redistributors
@@ -329,8 +312,7 @@ impl GicV3Native {
             GICD_CPENDSGIR
         };
         validate_byte_array_access(RegisterRegion::Distributor, offset, width, bank, 16, "read")?;
-        let state = self.inner.state.lock_irqsave();
-        let redistributor = state.redistributor(vcpu, "read SGI source-pending register")?;
+        let redistributor = self.local_state(vcpu, "read SGI source-pending register")?;
         let mut value = 0;
         for byte in 0..width.size() {
             let sgi = SgiId::new((offset - bank) as u8 + byte as u8)?;
@@ -360,26 +342,22 @@ impl GicV3Native {
         // guard so the trap path never allocates while canonical state is held.
         let mut wakes: Vec<Arc<dyn GicV3VcpuWake>> = Vec::with_capacity(8);
         {
-            let mut state = self.inner.state.lock_irqsave();
-            let loaded = state.cpu_interface_loaded(vcpu);
+            let mut state = self.local_state(vcpu, "write SGI source registers")?;
+            let loaded = state.phase == super::CpuInterfacePhase::Loaded;
             for byte in 0..width.size() {
                 let sgi = SgiId::new((offset - bank) as u8 + byte as u8)?;
                 let mask = (value >> (byte * 8)) as u8;
                 if set {
                     for source in 0..8usize {
                         if mask & (1 << source) != 0 {
-                            state
-                                .redistributor_mut(vcpu, "set SGI source-pending register")?
-                                .pend_sgi(GicVcpuId::new(source), sgi);
+                            state.pend_sgi(GicVcpuId::new(source), sgi);
                         }
                     }
-                    if let Some(wake) = state.queue_local_if_deliverable(vcpu, IntId::Sgi(sgi))? {
+                    if let Some(wake) = state.queue_local_if_deliverable(IntId::Sgi(sgi))? {
                         wakes.push(wake);
                     }
                 } else {
-                    state
-                        .redistributor_mut(vcpu, "clear SGI source-pending register")?
-                        .clear_sgi_sources(sgi, mask, loaded);
+                    state.clear_sgi_sources(sgi, mask, loaded);
                 }
             }
         }
@@ -387,70 +365,37 @@ impl GicV3Native {
     }
 
     fn highest_pending_v2(&self, vcpu: GicVcpuId) -> VgicResult<u64> {
-        let state = self.inner.state.lock_irqsave();
-        let cpu = state
-            .redistributor(vcpu, "read GICC_HPPIR")?
-            .cpu_interface();
-        if !state.distributor.enabled() || !cpu.v2_enabled() {
+        let redistributor = self.local_state(vcpu, "read GICC_HPPIR")?;
+        let cpu = redistributor.cpu_interface();
+        if !self.inner.distributor.enabled() || !cpu.v2_enabled() {
             return Ok(GIC_SPURIOUS_INTID);
         }
-        let pending = state
-            .redistributor(vcpu, "read GICC_HPPIR")?
-            .highest_pending(cpu.v2_priority_mask(), |spi| {
-                Ok(state.distributor.interrupt(spi)?.priority())
-            })?;
+        let pending = redistributor.highest_pending(cpu.v2_priority_mask());
         Ok(pending.map_or(GIC_SPURIOUS_INTID, |(intid, _)| u64::from(intid.raw())))
     }
 
     fn acknowledge_v2(&self, vcpu: GicVcpuId) -> VgicResult<u64> {
-        let outcome = {
-            let mut state = self.inner.state.lock_irqsave();
-            acknowledge_v2_locked(&mut state, vcpu)
-        };
-        outcome.map_err(LoadPathFailure::into_vgic_error)
+        self.delivery(vcpu, "read GICC_IAR")
+            .and_then(|mut delivery| acknowledge_v2_locked(&mut delivery))
+            .map_err(LoadPathFailure::into_vgic_error)
     }
 
     fn eoi_v2(&self, vcpu: GicVcpuId, value: u64) -> VgicResult {
         let Some(intid) = decode_eoi_intid(value) else {
             return Ok(());
         };
-        let retirement = {
-            let mut state = self.inner.state.lock_irqsave();
-            eoi_v2_locked(&mut state, vcpu, intid)
-        };
-        let retirement = retirement.map_err(LoadPathFailure::into_vgic_error)?;
-        self.apply_v2_retirement(vcpu, retirement)
+        self.retire_saved_interrupt(vcpu, intid, "write GICC_EOIR", |delivery| {
+            eoi_v2_locked(delivery, intid)
+        })
     }
 
     fn dir_v2(&self, vcpu: GicVcpuId, value: u64) -> VgicResult {
         let Some(intid) = decode_eoi_intid(value) else {
             return Ok(());
         };
-        let retirement = {
-            let mut state = self.inner.state.lock_irqsave();
-            dir_v2_locked(&mut state, vcpu, intid)
-        };
-        let retirement = retirement.map_err(LoadPathFailure::into_vgic_error)?;
-        self.apply_v2_retirement(vcpu, retirement)
-    }
-
-    fn apply_v2_retirement(
-        &self,
-        vcpu: GicVcpuId,
-        retirement: Option<DeliveryRetirement>,
-    ) -> VgicResult {
-        let Some(retirement) = retirement else {
-            return Ok(());
-        };
-        match retirement {
-            DeliveryRetirement::Emulated { intid, wake } => {
-                let result =
-                    backend_result(self.inner.backend.retire_emulated_interrupt(vcpu, intid));
-                let wake_result = wake.map_or(Ok(()), |wake| wake.wake());
-                result.and(wake_result)
-            }
-            DeliveryRetirement::Physical { binding } => self.complete_physical_spi(vcpu, binding),
-        }
+        self.retire_saved_interrupt(vcpu, intid, "write GICC_DIR", |delivery| {
+            delivery.deactivate(intid)
+        })
     }
 
     fn cpu_interface(
@@ -458,13 +403,7 @@ impl GicV3Native {
         vcpu: GicVcpuId,
         operation: &'static str,
     ) -> VgicResult<crate::CpuInterfaceState> {
-        Ok(self
-            .inner
-            .state
-            .lock_irqsave()
-            .redistributor(vcpu, operation)?
-            .cpu_interface()
-            .clone())
+        Ok(self.local_state(vcpu, operation)?.cpu_interface().clone())
     }
 }
 
@@ -570,68 +509,43 @@ fn require_width(
 ///
 /// The body returns a `Copy` [`LoadPathFailure`], so the caller formats the
 /// failure only after releasing the guard.
-fn acknowledge_v2_locked(
-    state: &mut super::ControllerState,
-    vcpu: GicVcpuId,
-) -> Result<u64, LoadPathFailure> {
-    if !state.distributor.enabled() {
+fn acknowledge_v2_locked(delivery: &mut VcpuDelivery<'_>) -> Result<u64, LoadPathFailure> {
+    let cpu = delivery.state.cpu_interface();
+    if !delivery.distributor.enabled() || !cpu.v2_enabled() {
         return Ok(GIC_SPURIOUS_INTID);
     }
-    let (enabled, priority_mask) = {
-        let cpu = state
-            .redistributor_load(vcpu, "read GICC_IAR")?
-            .cpu_interface();
-        (cpu.v2_enabled(), cpu.v2_priority_mask())
-    };
-    if !enabled {
-        return Ok(GIC_SPURIOUS_INTID);
-    }
-    let Some((intid, priority)) = state
-        .redistributor_load(vcpu, "read GICC_IAR")?
-        .highest_pending(priority_mask, |spi| {
-            Ok(state.distributor.interrupt(spi)?.priority())
-        })
-        .map_err(LoadPathFailure::Refill)?
-    else {
+    let Some((intid, priority)) = delivery.state.highest_pending(cpu.v2_priority_mask()) else {
         return Ok(GIC_SPURIOUS_INTID);
     };
-    // Gate the acknowledgement before any canonical delivery state changes.
-    // The highest-priority pending delivery is only signalled when it can
-    // strictly preempt the running group priority, and the inline active stack
-    // must have room; otherwise the delivery stays queued (or, for an exhausted
-    // stack, the guest sees a typed failure instead of a dropped interrupt).
-    {
-        let cpu = state
-            .redistributor_load(vcpu, "read GICC_IAR")?
-            .cpu_interface();
-        if cpu.v2_active_is_full() {
-            return Err(LoadPathFailure::NativeState {
-                operation: "acknowledge GICv2 interrupt",
-                vcpu: vcpu.raw(),
-                intid: Some(intid),
-                reason: "the GICv2 active priority stack is exhausted",
-            });
-        }
-        if !cpu.v2_preempts_running(priority) {
-            return Ok(GIC_SPURIOUS_INTID);
-        }
-    }
-    let mut delivery = state
-        .redistributor_load_mut(vcpu, "acknowledge GICv2 interrupt")?
-        .take_pending_delivery(intid)
-        .ok_or(LoadPathFailure::NativeState {
-            operation: "read GICC_IAR",
-            vcpu: vcpu.raw(),
+    let vcpu = delivery.vcpu.raw();
+    if cpu.v2_active_is_full() {
+        return Err(LoadPathFailure::NativeState {
+            operation: "acknowledge GICv2 interrupt",
+            vcpu,
             intid: Some(intid),
-            reason: "the selected pending delivery disappeared",
-        })?;
-    state.mark_inflight(vcpu, intid)?;
-    let mut active_state = state.synchronize_inflight(vcpu, intid, InterruptState::Active)?;
+            reason: "the GICv2 active priority stack is exhausted",
+        });
+    }
+    if !cpu.v2_preempts_running(priority) {
+        return Ok(GIC_SPURIOUS_INTID);
+    }
+    let pending =
+        delivery
+            .state
+            .take_pending_delivery(intid)
+            .ok_or(LoadPathFailure::NativeState {
+                operation: "read GICC_IAR",
+                vcpu,
+                intid: Some(intid),
+                reason: "the selected pending delivery disappeared",
+            })?;
+    delivery.mark_inflight(intid)?;
+    let mut active_state = delivery.synchronize_inflight(intid, InterruptState::Active)?;
     let source = if let IntId::Sgi(sgi) = intid {
-        let redistributor = state.redistributor_load_mut(vcpu, "acknowledge GICv2 SGI source")?;
-        let source = redistributor.take_sgi_source(sgi);
-        if redistributor.has_sgi_sources(sgi) {
-            redistributor
+        let source = delivery.state.take_sgi_source(sgi);
+        if delivery.state.has_sgi_sources(sgi) {
+            delivery
+                .state
                 .private_mut(intid)
                 .map_err(|_| LoadPathFailure::WrongIntIdClass {
                     intid,
@@ -644,42 +558,25 @@ fn acknowledge_v2_locked(
     } else {
         0
     };
-    delivery.set_state(active_state);
-    state
-        .redistributor_load_mut(vcpu, "record GICv2 active interrupt")?
-        .store_active_delivery(delivery, active_state)
-        .map_err(LoadPathFailure::Refill)?;
-    state
-        .redistributor_load_mut(vcpu, "record GICv2 running priority")?
+    delivery
+        .state
+        .store_active_delivery(pending, active_state, priority)?;
+    delivery
+        .state
         .cpu_interface_mut()
         .push_v2_active(intid, priority);
     Ok(u64::from(intid.raw()) | (u64::from(source) << 10))
 }
 
-/// Applies one GICv2 EOI while the canonical raw guard is held.
+/// Applies the priority drop and, in non-split mode, also deactivates.
 fn eoi_v2_locked(
-    state: &mut super::ControllerState,
-    vcpu: GicVcpuId,
+    delivery: &mut VcpuDelivery<'_>,
     intid: IntId,
 ) -> Result<Option<DeliveryRetirement>, LoadPathFailure> {
-    let (priority_dropped, eoi_mode) = {
-        let cpu = state
-            .redistributor_load_mut(vcpu, "write GICC_EOIR")?
-            .cpu_interface_mut();
-        (cpu.drop_v2_priority(intid), cpu.v2_eoi_mode())
-    };
-    if !priority_dropped || eoi_mode {
-        Ok(None)
+    let cpu = delivery.state.cpu_interface_mut();
+    if cpu.drop_v2_priority(intid) && !cpu.v2_eoi_mode() {
+        delivery.deactivate(intid)
     } else {
-        state.deactivate_interrupt(vcpu, intid)
+        Ok(None)
     }
-}
-
-/// Applies one GICv2 DIR while the canonical raw guard is held.
-fn dir_v2_locked(
-    state: &mut super::ControllerState,
-    vcpu: GicVcpuId,
-    intid: IntId,
-) -> Result<Option<DeliveryRetirement>, LoadPathFailure> {
-    state.deactivate_interrupt(vcpu, intid)
 }

@@ -10,7 +10,7 @@ use axvmconfig::{GuestConfig, VMBootProtocol};
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::boot::{BootImageProvider, fdt::GuestDtbImage};
 use crate::{
-    AxVmResult, ax_err_type,
+    AxVmError, AxVmResult, ax_err_type,
     config::AxVMConfig,
     machine::{GuestGicCpuRegion, GuestGicProfile, GuestPlicProfile, GuestSerialFdtInterrupt},
 };
@@ -19,6 +19,8 @@ use crate::{
 pub(crate) mod cpu;
 pub(crate) mod create;
 mod device;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use device::node_enabled;
 mod disabled;
 mod import;
 pub(crate) mod interrupt;
@@ -28,6 +30,7 @@ pub(crate) mod pci;
 mod policy;
 mod print;
 mod references;
+mod registers;
 mod reserved;
 pub(crate) mod serial;
 pub(crate) mod timer;
@@ -47,6 +50,10 @@ pub fn prepare_dtb_guest(
     provider: &dyn BootImageProvider,
 ) -> AxVmResult<Option<GuestDtbImage>> {
     let host_fdt_bytes = try_get_host_fdt();
+    if let Some(host_fdt_bytes) = host_fdt_bytes {
+        let host_fdt = parse_host_fdt(host_fdt_bytes)?;
+        crate::boot::fdt::core::validate_native_power_protection(&host_fdt)?;
+    }
     resolve_machine_resources_from_host(vm_config, host_fdt_bytes)?;
 
     let uefi = vm_create_config.kernel.effective_boot_protocol() == VMBootProtocol::Uefi;
@@ -68,6 +75,18 @@ pub fn prepare_dtb_guest(
     if !uefi {
         select_guest_machine_resources(vm_config, provided_dtb.as_deref())?;
     }
+    // An optional ITS consumes guest command queues. Suppress its runtime
+    // binding together with its firmware node, after selecting the final DTB.
+    if !uefi && let Some(mut gic) = vm_config.gic_profile().cloned() {
+        gic.its.retain(|its| {
+            !vm_create_config
+                .devices
+                .disabled
+                .iter()
+                .any(|device| device::selector_includes_path(&device.path, &its.node_path))
+        });
+        vm_config.replace_machine_gic(gic)?;
+    }
     resolve_console_profile(
         vm_config,
         host_fdt_bytes,
@@ -82,8 +101,36 @@ pub fn prepare_dtb_guest(
     }
 
     let guest_dtb = build_guest_dtb(vm_config, vm_create_config, provided_dtb, host_fdt_bytes)?;
-    enrich_guest_config(vm_config, vm_create_config, guest_dtb.as_ref())?;
-    Ok(guest_dtb)
+    let Some(guest) = guest_dtb else {
+        clear_unresolved_dtb_config(vm_config, vm_create_config);
+        return Ok(None);
+    };
+    guest
+        .resolve_passthrough(vm_config, vm_create_config, host_fdt_bytes)
+        .map(Some)
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+impl create::ProjectedFdt {
+    /// Consume the projection with its own phandles before publishing the voltage domains.
+    fn resolve_passthrough(
+        self,
+        vm_config: &mut AxVMConfig,
+        vm_create_config: &GuestConfig,
+        host_dtb: Option<&[u8]>,
+    ) -> AxVmResult<GuestDtbImage> {
+        validate_reserved_memory(&self.bytes)?;
+        parser::resolve_projected_passthrough(
+            vm_config,
+            vm_create_config,
+            &self.bytes,
+            host_dtb,
+            &self.power.gpio_phandles,
+        )?;
+        reject_mutable_native_power_overlap(vm_config)?;
+        vm_config.set_mediated_voltage_domains(self.power.domains);
+        Ok(GuestDtbImage::new(self.bytes))
+    }
 }
 
 /// Applies the console-source priority to the machine serial profile.
@@ -319,19 +366,40 @@ fn skip_guest_dtb(vm_config: &mut AxVMConfig, vm_create_config: &mut GuestConfig
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn build_guest_dtb(
     vm_config: &mut AxVMConfig,
-    vm_create_config: &mut GuestConfig,
+    vm_create_config: &GuestConfig,
     provided_dtb: Option<Vec<u8>>,
     host_fdt_bytes: Option<&'static [u8]>,
-) -> AxVmResult<Option<GuestDtbImage>> {
+) -> AxVmResult<Option<create::ProjectedFdt>> {
     match (host_fdt_bytes, provided_dtb) {
         (Some(host_bytes), Some(provided)) => {
             let host_fdt = parse_host_fdt(host_bytes)?;
             set_phys_cpu_sets(vm_config, &host_fdt, vm_create_config)?;
             info!("VM[{}] found DTB, parsing...", vm_config.id());
+            let provided_fdt = parse_host_fdt(&provided)?;
+            create::validate_provided_native_power(&provided_fdt, vm_config)?;
+            if vm_config.uses_host_profile() {
+                // Physical holes belong to the host, even when the supplied
+                // firmware omits a controller or selects a different console.
+                if selected_guest_fdt_policy().require_host_resources {
+                    reserve_excluded_device_ranges(vm_config, vm_create_config, host_bytes)?;
+                } else {
+                    parser::reserve_host_interrupt_controllers(
+                        vm_config,
+                        vm_create_config,
+                        &host_fdt,
+                    )?;
+                }
+            }
             reserve_excluded_device_ranges(vm_config, vm_create_config, &provided)?;
-            update_provided_fdt(&provided, Some(host_bytes), vm_create_config)
-                .map(GuestDtbImage::new)
-                .map(Some)
+            let updated = update_provided_fdt(&provided, Some(host_bytes), vm_create_config)?;
+            let updated =
+                create::sanitize_provided_guest_fdt(&updated, vm_config, Some(&host_fdt))?;
+            crate::boot::fdt::core::parser::configure_explicit_scmi_whitelist(
+                &host_fdt,
+                &updated.bytes,
+                vm_config,
+            )?;
+            Ok(Some(updated))
         }
         (Some(host_bytes), None) => {
             let host_fdt = parse_host_fdt(host_bytes)?;
@@ -340,16 +408,16 @@ fn build_guest_dtb(
                 "VM[{}] DTB not found, generating from the VM configuration",
                 vm_config.id()
             );
-            setup_guest_fdt_from_vmm(host_bytes, vm_config, vm_create_config)
-                .map(GuestDtbImage::new)
-                .map(Some)
+            setup_guest_fdt_from_vmm(host_bytes, vm_config, vm_create_config).map(Some)
         }
         (None, Some(provided)) => {
             info!("VM[{}] found DTB, parsing...", vm_config.id());
+            let provided_fdt = parse_host_fdt(&provided)?;
+            create::validate_provided_native_power(&provided_fdt, vm_config)?;
             reserve_excluded_device_ranges(vm_config, vm_create_config, &provided)?;
-            update_provided_fdt(&provided, None, vm_create_config)
-                .map(GuestDtbImage::new)
-                .map(Some)
+            let updated = update_provided_fdt(&provided, None, vm_create_config)?;
+            let updated = create::sanitize_provided_guest_fdt(&updated, vm_config, None)?;
+            Ok(Some(updated))
         }
         (None, None) => {
             warn!(
@@ -371,38 +439,138 @@ fn select_guest_machine_resources(
     provided_dtb: Option<&[u8]>,
 ) -> AxVmResult {
     if let Some(current) = vm_config.gic_profile() {
-        let gic = interrupt::select_guest_gic(
-            current,
-            provided_dtb,
-            vm_config.uses_passthrough_address_space(),
-        )?;
+        let gic =
+            interrupt::select_guest_gic(current, provided_dtb, vm_config.uses_host_profile())?;
         vm_config.replace_machine_gic(gic)?;
     }
     Ok(())
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-fn parse_host_fdt(host_fdt_bytes: &'static [u8]) -> AxVmResult<fdt_edit::Fdt> {
+fn parse_host_fdt(host_fdt_bytes: &[u8]) -> AxVmResult<fdt_edit::Fdt> {
     fdt_edit::Fdt::from_bytes(host_fdt_bytes)
         .map_err(|err| ax_err_type!(InvalidData, format!("Failed to parse host FDT: {err:#?}")))
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-fn enrich_guest_config(
-    vm_config: &mut AxVMConfig,
-    vm_create_config: &mut GuestConfig,
-    guest_dtb: Option<&GuestDtbImage>,
-) -> AxVmResult {
-    let Some(dtb) = guest_dtb.map(GuestDtbImage::as_bytes) else {
-        clear_unresolved_dtb_config(vm_config, vm_create_config);
+fn host_power_manifest_for_overlap_check()
+-> AxVmResult<Option<rdif_cpufreq::native::NativePowerResources>> {
+    let Some(bytes) = try_get_host_fdt() else {
+        let Some(manifest) = rdif_cpufreq::native::native_power_resources() else {
+            return Ok(None);
+        };
+        manifest
+            .validate_structure()
+            .map_err(AxVmError::invalid_config)?;
+        return Ok(Some(manifest));
+    };
+    let host_fdt = parse_host_fdt(bytes)?;
+    validate_native_power_protection(&host_fdt)
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+fn host_power_manifest_for_overlap_check()
+-> AxVmResult<Option<rdif_cpufreq::native::NativePowerResources>> {
+    let Some(manifest) = rdif_cpufreq::native::native_power_resources() else {
+        return Ok(None);
+    };
+    manifest
+        .validate_structure()
+        .map_err(AxVmError::invalid_config)?;
+    Ok(Some(manifest))
+}
+
+fn reject_mutable_native_power_overlap(vm_config: &AxVMConfig) -> AxVmResult<()> {
+    if vm_config.native_power_grant().is_some() {
+        return Ok(());
+    }
+    let manifest = host_power_manifest_for_overlap_check()?;
+    let Some(manifest) = manifest else {
         return Ok(());
     };
+    let mediated_scmi_shmem =
+        rdif_cpufreq::native::scmi_proxy().is_some() && vm_config.uses_passthrough_address_space();
+    reject_overlap_with_manifest(vm_config, &manifest, mediated_scmi_shmem)
+}
 
-    parse_reserved_memory_regions(vm_create_config, dtb)?;
-    // Interrupt discovery needs the original FDT selectors. Address resolution
-    // replaces them with MMIO mappings whose names need not be node paths.
-    parse_vm_interrupt(vm_config, vm_create_config, dtb)?;
-    parse_passthrough_devices_address(vm_config, vm_create_config, dtb)
+fn reject_overlap_with_manifest(
+    vm_config: &AxVMConfig,
+    manifest: &rdif_cpufreq::native::NativePowerResources,
+    mediated_scmi_shmem: bool,
+) -> AxVmResult<()> {
+    let mut ranges: Vec<_> = manifest
+        .providers
+        .iter()
+        .filter(|provider| provider.mutable)
+        .flat_map(|provider| provider.mmio.iter().copied())
+        .collect();
+    if !mediated_scmi_shmem {
+        ranges.extend(
+            manifest
+                .firmware_channels
+                .iter()
+                .map(|channel| channel.shmem)
+                .filter(|range| range.is_valid()),
+        );
+    }
+    let overlaps = |start: u64, length: u64, range: rdif_cpufreq::native::NativeMmioRange| {
+        let end = start.saturating_add(length);
+        let range_end = range.end().unwrap_or(u64::MAX);
+        start < range_end && range.base < end
+    };
+    for device in vm_config.pass_through_devices() {
+        let start = device.base_gpa as u64;
+        let length = device.length as u64;
+        if let Some(range) = ranges
+            .iter()
+            .copied()
+            .find(|range| overlaps(start, length, *range))
+        {
+            return Err(AxVmError::invalid_config(format!(
+                "passthrough device {} range {:#x}..{:#x} overlaps host-owned native power \
+                 resource {:#x}+{:#x}",
+                device.name,
+                start,
+                start.saturating_add(length),
+                range.base,
+                range.length
+            )));
+        }
+    }
+    let all_owned = manifest.mutable_mmio_ranges();
+    for address in vm_config.pass_through_addresses() {
+        let start = address.base_gpa as u64;
+        let length = address.length as u64;
+        if let Some(range) = all_owned
+            .iter()
+            .copied()
+            .find(|range| overlaps(start, length, *range))
+        {
+            return Err(AxVmError::invalid_config(format!(
+                "explicit passthrough address range {:#x}+{length:#x} overlaps host-owned native \
+                 power resource {:#x}+{:#x}",
+                start, range.base, range.length
+            )));
+        }
+    }
+    for region in vm_config.memory_regions() {
+        let Some((start, end)) = region.fixed_range() else {
+            continue;
+        };
+        let length = end - start;
+        if let Some(range) = all_owned
+            .iter()
+            .copied()
+            .find(|range| overlaps(start, length, *range))
+        {
+            return Err(AxVmError::invalid_config(format!(
+                "guest memory region {:#x}+{length:#x} overlaps host-owned native power resource \
+                 {:#x}+{:#x}",
+                start, range.base, range.length
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -452,7 +620,7 @@ mod tests {
         resolve_machine_resources_from_host,
     };
     use crate::{
-        config::{AddressSpacePolicy, AxVMConfig, AxVMConfigParams},
+        config::{AxVMConfig, AxVMConfigParams, GuestProfile},
         machine::{
             GuestGicCpuRegion, GuestGicProfile, GuestGicRedistributorProfile, GuestMmioRegion,
         },
@@ -481,7 +649,7 @@ mod tests {
     #[test]
     fn virtualized_guest_without_host_debug_uart_keeps_machine_profile() {
         let mut config = AxVMConfig::new(AxVMConfigParams {
-            address_space_policy: AddressSpacePolicy::Virtualized,
+            guest_profile: GuestProfile::Virtualized,
             ..Default::default()
         });
         let original = config.serial_profile();
@@ -492,11 +660,9 @@ mod tests {
         assert_eq!(config.serial_profile(), original);
     }
 
-    /// Builds a supplied firmware DTB whose console is a PL011 in a window the
-    /// machine does not use by default, so an adopting path would replace the
-    /// serial profile.
+    /// Builds a supplied DTB with a console outside the machine's default window.
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    fn supplied_pl011_firmware() -> Vec<u8> {
+    fn supplied_console_firmware() -> Vec<u8> {
         use fdt_edit::{Node, Property};
         use fdt_raw::RegInfo;
 
@@ -521,32 +687,61 @@ mod tests {
         tree.set_property(root, prop_u32("#size-cells", 2)).unwrap();
         tree.set_property(root, prop_u32("interrupt-parent", 7))
             .unwrap();
-        let gic = tree.add_node(root, Node::new("intc@8000000"));
-        tree.set_property(gic, prop_string("compatible", "arm,gic-v3"))
+        let (name, compatible, interrupts, regs): (_, _, &[u32], &[RegInfo]) =
+            if cfg!(target_arch = "riscv64") {
+                (
+                    "interrupt-controller@c000000",
+                    "riscv,plic0",
+                    &[5],
+                    &[RegInfo::new(0x0c00_0000, Some(0x400_0000))],
+                )
+            } else {
+                (
+                    "intc@8000000",
+                    "arm,gic-v3",
+                    &[0, 1, 4],
+                    &[
+                        RegInfo::new(0x0800_0000, Some(0x1_0000)),
+                        RegInfo::new(0x080a_0000, Some(0xf6_0000)),
+                    ],
+                )
+            };
+        let controller = tree.add_node(root, Node::new(name));
+        tree.set_property(controller, prop_string("compatible", compatible))
             .unwrap();
-        tree.set_property(gic, Property::new("interrupt-controller", std::vec![]))
-            .unwrap();
-        tree.set_property(gic, prop_u32("#interrupt-cells", 3))
-            .unwrap();
-        tree.set_property(gic, prop_u32("phandle", 7)).unwrap();
-        tree.inner_mut().view_typed_mut(gic).unwrap().set_regs(&[
-            RegInfo::new(0x0800_0000, Some(0x1_0000)),
-            RegInfo::new(0x080a_0000, Some(0xf6_0000)),
-        ]);
-        let serial = tree.add_node(root, Node::new("pl011@fe000000"));
         tree.set_property(
-            serial,
-            Property::new("compatible", b"arm,pl011\0arm,primecell\0".to_vec()),
+            controller,
+            Property::new("interrupt-controller", std::vec![]),
         )
         .unwrap();
+        tree.set_property(
+            controller,
+            prop_u32("#interrupt-cells", interrupts.len() as u32),
+        )
+        .unwrap();
+        tree.set_property(controller, prop_u32("phandle", 7))
+            .unwrap();
+        tree.inner_mut()
+            .view_typed_mut(controller)
+            .unwrap()
+            .set_regs(regs);
+
+        let compatible = if cfg!(target_arch = "riscv64") {
+            "ns16550a"
+        } else {
+            "arm,pl011"
+        };
+        let serial = tree.add_node(root, Node::new("serial@fe000000"));
+        tree.set_property(serial, prop_string("compatible", compatible))
+            .unwrap();
         tree.inner_mut()
             .view_typed_mut(serial)
             .unwrap()
             .set_regs(&[RegInfo::new(0xfe00_0000, Some(0x1000))]);
-        tree.set_property(serial, prop_u32_list("interrupts", &[0, 1, 4]))
+        tree.set_property(serial, prop_u32_list("interrupts", interrupts))
             .unwrap();
         let chosen = tree.ensure_path("/chosen").unwrap();
-        tree.set_property(chosen, prop_string("stdout-path", "/pl011@fe000000"))
+        tree.set_property(chosen, prop_string("stdout-path", "/serial@fe000000"))
             .unwrap();
         tree.finish()
     }
@@ -556,7 +751,7 @@ mod tests {
     fn explicit_console0_keeps_the_machine_serial_profile() {
         use axvmconfig::VirtualDeviceRequest;
 
-        let supplied = supplied_pl011_firmware();
+        let supplied = supplied_console_firmware();
         let request = || VirtualDeviceRequest {
             id: String::from("console0"),
             model: String::from("mmio-serial"),
@@ -564,15 +759,15 @@ mod tests {
         };
         let config_with = |requests: Vec<VirtualDeviceRequest>| {
             AxVMConfig::new(AxVMConfigParams {
-                address_space_policy: AddressSpacePolicy::Virtualized,
+                guest_profile: GuestProfile::Virtualized,
                 virtual_device_requests: requests,
                 ..Default::default()
             })
         };
-        // The fixture's own GIC geometry doubles as the per-VM baseline, so this
-        // test isolates console priority rather than controller layout.
+        // Use the fixture's controller geometry as the per-VM baseline.
         let supplied_fdt = fdt_edit::Fdt::from_bytes(&supplied).unwrap();
         let baseline_gic = super::interrupt::host_gic_profile(&supplied_fdt).unwrap();
+        let baseline_plic = super::interrupt::host_plic_profile(&supplied_fdt).unwrap();
 
         // Control: without an explicit console0 the supplied firmware owns the
         // virtual UART, which is what makes the assertion below meaningful.
@@ -583,7 +778,7 @@ mod tests {
             None,
             Some(&supplied),
             baseline_gic.clone(),
-            None,
+            baseline_plic.clone(),
         )
         .expect("supplied firmware must be adoptable");
         assert_ne!(
@@ -596,7 +791,14 @@ mod tests {
         // profile must stay the source of truth for the console resolution.
         let mut explicit = config_with(vec![request()]);
         let original = explicit.serial_profile();
-        resolve_console_profile(&mut explicit, None, Some(&supplied), baseline_gic, None).unwrap();
+        resolve_console_profile(
+            &mut explicit,
+            None,
+            Some(&supplied),
+            baseline_gic,
+            baseline_plic,
+        )
+        .unwrap();
         assert_eq!(explicit.serial_profile(), original);
     }
 
@@ -613,5 +815,109 @@ mod tests {
         // A QEMU-style GIC window cannot be served by the RK3588 per-VM GIC.
         let mismatched = gic_profile((0x0800_0000, 0x1_0000), (0x080a_0000, 0xf6_0000));
         assert!(!gic_controller_layout_compatible(&runtime, &mismatched));
+    }
+
+    #[test]
+    fn native_overlap_check_is_noop_without_manifest() {
+        let config = AxVMConfig::default_for_test(1, "overlap");
+        super::reject_mutable_native_power_overlap(&config).unwrap();
+    }
+
+    #[test]
+    fn explicit_memory_and_address_overlap_with_host_power_is_rejected() {
+        use axvm_types::{GuestRamRequest, HostAddressAssignment, HostDeviceAssignment};
+        use rdif_cpufreq::native::{
+            NativeDomainResource, NativeFirmwareChannel, NativeMmioRange, NativePowerResources,
+            NativeProviderResource,
+        };
+
+        let manifest = NativePowerResources {
+            domains: std::vec![NativeDomainResource {
+                id: rdif_cpufreq::DomainId::new(0),
+                hardware_cpu_ids: std::vec![0],
+                opp_frequencies_hz: std::vec![1_000_000_000],
+                provider_refs: std::vec![],
+            }],
+            cpus: std::vec![rdif_cpufreq::native::NativeCpuResource {
+                hardware_id: 0,
+                domain_index: 0,
+                provider_refs: std::vec![],
+                opp_frequencies_hz: std::vec![1_000_000_000],
+            }],
+            providers: std::vec![NativeProviderResource {
+                phandle: 1,
+                path: "/syscon@fd590000".into(),
+                mutable: true,
+                mmio: std::vec![NativeMmioRange::new(0xfd59_0000, 0x100)],
+                specifiers: std::vec![std::vec![]],
+                firmware_channel: None,
+            }],
+            firmware_channels: std::vec![NativeFirmwareChannel {
+                node_path: "/firmware/scmi".into(),
+                compatible: "arm,scmi-smc".into(),
+                function_id: 0x8200_0010,
+                shmem: NativeMmioRange::new(0x10f000, 0x100),
+            }],
+            read_only_refs: std::vec![],
+            voltage_domains: std::vec![],
+            thermal_refs: std::vec![],
+            unsupported: None,
+        };
+        let mut config = AxVMConfig::default_for_test(1, "overlap");
+        config.add_pass_through_device(HostDeviceAssignment {
+            name: "/syscon@fd590000".into(),
+            base_gpa: 0xfd59_0000,
+            base_hpa: 0xfd59_0000,
+            length: 0x100,
+        });
+        let error = super::reject_overlap_with_manifest(&config, &manifest, true).unwrap_err();
+        assert!(error.to_string().contains("host-owned native power"));
+
+        let config = AxVMConfig::new(AxVMConfigParams {
+            pass_through_addresses: std::vec![HostAddressAssignment {
+                base_gpa: 0x10f000,
+                length: 0x100,
+            }],
+            ..Default::default()
+        });
+        let error = super::reject_overlap_with_manifest(&config, &manifest, true).unwrap_err();
+        assert!(error.to_string().contains("explicit passthrough address"));
+
+        let mut config = AxVMConfig::default_for_test(1, "overlap");
+        config.set_memory_regions(std::vec![
+            GuestRamRequest::fixed(0xfd59_0000, 0x1000).unwrap()
+        ]);
+        let error = super::reject_overlap_with_manifest(&config, &manifest, true).unwrap_err();
+        assert!(error.to_string().contains("guest memory region"));
+    }
+
+    #[test]
+    fn only_mediated_scmi_shmem_passthrough_is_allowed() {
+        use axvm_types::HostDeviceAssignment;
+        use rdif_cpufreq::native::{NativeFirmwareChannel, NativeMmioRange, NativePowerResources};
+
+        let manifest = NativePowerResources {
+            firmware_channels: std::vec![NativeFirmwareChannel {
+                node_path: "/firmware/scmi".into(),
+                compatible: "arm,scmi-smc".into(),
+                function_id: 0x8200_0010,
+                shmem: NativeMmioRange::new(0x10f000, 0x100),
+            }],
+            ..Default::default()
+        };
+        let mut config = AxVMConfig::default_for_test(1, "scmi-shmem");
+        config.add_pass_through_device(HostDeviceAssignment {
+            name: "/sram@10f000".into(),
+            base_gpa: 0x10f000,
+            base_hpa: 0x10f000,
+            length: 0x100,
+        });
+        super::reject_overlap_with_manifest(&config, &manifest, true).unwrap();
+        let error = super::reject_overlap_with_manifest(&config, &manifest, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("host-owned native power resource")
+        );
     }
 }

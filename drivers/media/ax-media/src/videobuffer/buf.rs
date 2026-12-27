@@ -8,11 +8,16 @@ use crate::interface::{Timeval, buffer::BufFlags};
 /// 队列中单个 buffer 的状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferState {
-    Free,   // buffer 处于用户空间控制下
-    Ready,  // buffer 已被用户空间入队，等待交给驱动
+    /// Buffer is owned by userspace and may be queued with `QBUF`.
+    Free, // buffer 处于用户空间控制下
+    /// Buffer is queued by userspace and waiting to be handed to the driver.
+    Ready, // buffer 已被用户空间入队，等待交给驱动
+    /// Buffer has been handed to the driver and is being processed.
     Active, // buffer 已通过 buf_queue 交给驱动，驱动正在处理它
-    Done,   // 驱动已处理完毕，可供 DQBUF
-    Error,  // 驱动处理此 buffer 时遇到错误
+    /// Driver completed the buffer and it is ready for `DQBUF`.
+    Done, // 驱动已处理完毕，可供 DQBUF
+    /// Driver failed while processing the buffer; it is returned with error.
+    Error, // 驱动处理此 buffer 时遇到错误
 }
 
 /// buffer 中一个 plane 的内存句柄。
@@ -23,7 +28,9 @@ pub enum BufferState {
 #[derive(Debug, Clone, Copy)]
 pub struct MemPlane {
     ptr: NonNull<u8>,
+    /// Byte offset of this plane from the start of the queue's mmap region.
     pub offset: usize,
+    /// Size of the allocated plane, in bytes.
     pub length: u32,
 }
 
@@ -70,11 +77,17 @@ impl MemPlane {
 unsafe impl Send for MemPlane {}
 unsafe impl Sync for MemPlane {}
 
+/// Timestamp state attached to a queued or completed buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Timestamp {
+    /// No timestamp has been assigned to the buffer.
     #[default]
     Unset, // 尚未设置时间戳（`Dequeued`/`Queued`/`Active` 阶段）。
-    Monotonic(u64), // 单调时钟时间戳（`Done`/`Error` 阶段），纳秒。
+    /// Monotonic clock timestamp, in nanoseconds since the clock epoch.
+    Monotonic(
+        /// Nanoseconds elapsed on the monotonic clock.
+        u64,
+    ),
 }
 
 impl Timestamp {
@@ -116,10 +129,15 @@ impl Timestamp {
 /// 队列中的单个 buffer——对应 Linux 的 `struct vb2_buffer`。
 #[derive(Clone)]
 pub struct VbBuffer {
+    /// Current state of the buffer in the queue state machine.
     pub state: BufferState,
+    /// Memory handles for each plane belonging to this buffer.
     pub planes: Vec<MemPlane>,
+    /// Number of valid payload bytes written by the driver.
     pub bytesused: u32,
+    /// Driver-assigned sequence number for completed buffers.
     pub sequence: u32,
+    /// Capture or completion timestamp of the buffer.
     pub timestamp: Timestamp,
 }
 

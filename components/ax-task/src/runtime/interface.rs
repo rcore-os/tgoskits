@@ -535,3 +535,6 @@ pub trait TaskRuntime {
     /// Reports an unrecoverable scheduler invariant and terminates execution.
     fn fatal_invariant(code: u32, argument: usize) -> !;
 }
+
+#[cfg(test)]
+mod host;

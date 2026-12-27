@@ -5,9 +5,9 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use ax_lazyinit::OnceLock;
 pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
-    CpuId, CpuMask, HwIrq, IrqAffinity, IrqContext, IrqDomainId, IrqError, IrqExecution, IrqHandle,
-    IrqId, IrqOps, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus,
-    IrqTrigger, Registry, ShareMode, TrapVector,
+    CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqContext, IrqDomainId, IrqError,
+    IrqExecution, IrqHandle, IrqId, IrqOps, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope,
+    IrqSource, IrqStatus, IrqTrigger, Registry, ShareMode, ThreadedIrq, ThreadedRoute, TrapVector,
 };
 
 #[cfg(target_arch = "loongarch64")]
@@ -16,6 +16,8 @@ pub mod loongarch64_hv;
 pub use loongarch64_hv::LoongArchHvIrqIf;
 #[cfg(target_arch = "riscv64")]
 pub mod riscv64_hv;
+/// Full electrical trigger semantics of a physical interrupt controller.
+pub use rdif_intc::Trigger as ControllerIrqTrigger;
 #[cfg(target_arch = "riscv64")]
 pub use riscv64_hv::RiscvHvIrqIf;
 
@@ -74,6 +76,38 @@ pub type RunOnCpuSync = unsafe fn(usize, unsafe fn(*mut ()), *mut ()) -> Result<
 
 static RUN_ON_CPU_SYNC: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(target_arch = "riscv64")]
+struct HostIrqReservations {
+    claim: fn(IrqId) -> Result<(), IrqError>,
+    release: fn(IrqId),
+}
+
+#[cfg(target_arch = "riscv64")]
+static HOST_IRQ_RESERVATIONS: OnceLock<Option<HostIrqReservations>> = OnceLock::new();
+
+/// Installs optional controller reservations before the first host IRQ request.
+/// The pair is fixed for the boot lifetime so every successful claim has the
+/// same release implementation. Platforms without reservations omit this call.
+/// Both callbacks must support IRQ context, and failed claims must leave the
+/// original reservation state intact.
+#[cfg(target_arch = "riscv64")]
+pub fn init_host_irq_reservations(
+    claim: fn(IrqId) -> Result<(), IrqError>,
+    release: fn(IrqId),
+) -> Result<(), IrqError> {
+    let _irq = ax_sync::IrqSaveGuard::new();
+    let mut installed = false;
+    HOST_IRQ_RESERVATIONS.call_once(|| {
+        installed = true;
+        Some(HostIrqReservations { claim, release })
+    });
+    if installed {
+        Ok(())
+    } else {
+        Err(IrqError::Busy)
+    }
+}
+
 /// Installs the runtime-provided synchronous cross-CPU call implementation.
 pub fn set_run_on_cpu_sync(run_on_cpu_sync: RunOnCpuSync) {
     RUN_ON_CPU_SYNC.store(run_on_cpu_sync as usize, Ordering::Release);
@@ -96,6 +130,7 @@ pub unsafe fn run_on_cpu_sync(
     PlatIrqOps.run_on_cpu_sync(cpu, f, arg)
 }
 
+/// Platform implementation of the IRQ registry capabilities.
 struct PlatIrqOps;
 
 impl IrqOps for PlatIrqOps {
@@ -150,6 +185,25 @@ impl IrqOps for PlatIrqOps {
         set_affinity(irq, affinity)
     }
 
+    #[cfg(target_arch = "riscv64")]
+    fn claim_line(&self, irq: IrqId) -> Result<(), IrqError> {
+        let reservations = HOST_IRQ_RESERVATIONS.get().unwrap_or_else(|| {
+            let _irq = ax_sync::IrqSaveGuard::new();
+            HOST_IRQ_RESERVATIONS.call_once(|| None)
+        });
+        match reservations {
+            Some(reservations) => (reservations.claim)(irq),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn release_line(&self, irq: IrqId) {
+        if let Some(Some(reservations)) = HOST_IRQ_RESERVATIONS.get() {
+            (reservations.release)(irq);
+        }
+    }
+
     fn is_enabled(&self, _irq: IrqId, _cpu: Option<CpuId>) -> Result<bool, IrqError> {
         Err(IrqError::Unsupported)
     }
@@ -162,9 +216,62 @@ impl IrqOps for PlatIrqOps {
         Err(IrqError::Unsupported)
     }
 
+    fn wait_for_dispatch(&self) {
+        if let Some(wait) = WAIT_THREADED_IRQ.get() {
+            wait();
+        } else {
+            self.relax();
+        }
+    }
+
     fn relax(&self) {
         core::hint::spin_loop();
     }
+}
+
+static WAIT_THREADED_IRQ: OnceLock<fn()> = OnceLock::new();
+
+/// Enables scheduler progress during task-context IRQ synchronization.
+pub fn set_threaded_irq_wait(wait: fn()) {
+    WAIT_THREADED_IRQ.call_once(|| wait);
+}
+
+/// A platform IRQ dispatch held until its hardware acknowledgement completes.
+pub struct PlatformIrqDispatch(ThreadedIrq<'static, PlatIrqOps>);
+
+impl PlatformIrqDispatch {
+    /// Returns the IRQ identity associated with this dispatch.
+    pub fn irq(&self) -> IrqId {
+        self.0.irq()
+    }
+
+    /// Dispatches on the owning CPU, then completes its activation.
+    pub fn run<E>(self, complete: impl FnOnce() -> Result<(), E>) -> Result<IrqOutcome, (Self, E)> {
+        self.0
+            .run(complete)
+            .map_err(|(dispatch, error)| (Self(dispatch), error))
+    }
+}
+
+/// Routes a registered source to its IRQ execution context.
+pub fn publish_threaded_irq(
+    irq: IrqId,
+    activation: DeferredActivation,
+) -> Result<ThreadedRoute<PlatformIrqDispatch>, IrqError> {
+    let route = registry().publish_threaded(irq, PlatIrqOps.current_cpu(), activation)?;
+    Ok(match route {
+        ThreadedRoute::Unclaimed => ThreadedRoute::Unclaimed,
+        ThreadedRoute::Queued(cpu) => ThreadedRoute::Queued(cpu),
+        ThreadedRoute::Immediate(dispatch) => {
+            ThreadedRoute::Immediate(PlatformIrqDispatch(dispatch))
+        }
+    })
+}
+
+/// Claims the current CPU's next queued callback.
+pub fn take_threaded_irq() -> Option<(PlatformIrqDispatch, DeferredActivation)> {
+    let (dispatch, activation) = registry().take_threaded(PlatIrqOps.current_cpu())?;
+    Some((PlatformIrqDispatch(dispatch), activation))
 }
 
 static IRQ_REGISTRY: OnceLock<Registry<PlatIrqOps>> = OnceLock::new();
@@ -175,6 +282,35 @@ static IRQ_CONTEXT_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 fn registry() -> &'static Registry<PlatIrqOps> {
     IRQ_REGISTRY.call_once(|| Registry::new(PlatIrqOps))
+}
+
+/// Confines global host IRQ routes before the first registry user initializes it.
+pub fn initialize_housekeeping_irqs(cpus: CpuMask, default_cpu: CpuId) -> Result<(), IrqError> {
+    let mut installed = false;
+    IRQ_REGISTRY.get_or_try_init(|| -> Result<_, IrqError> {
+        let registry = Registry::with_housekeeping(PlatIrqOps, cpus, default_cpu)?;
+        installed = true;
+        Ok(registry)
+    })?;
+    if installed {
+        Ok(())
+    } else {
+        Err(IrqError::Busy)
+    }
+}
+
+/// Rejects CPU offline while a global IRQ route still needs the CPU.
+pub fn close_global_irq_target(cpu: CpuId) -> Result<(), IrqError> {
+    IRQ_REGISTRY
+        .get()
+        .map_or(Ok(()), |registry| registry.close_global_target(cpu))
+}
+
+/// Permits new global IRQ routes to an online CPU.
+pub fn reopen_global_irq_target(cpu: CpuId) {
+    if let Some(registry) = IRQ_REGISTRY.get() {
+        registry.reopen_global_target(cpu);
+    }
 }
 
 /// Returns whether the current CPU is dispatching an IRQ action.
@@ -361,7 +497,10 @@ pub enum IpiTarget {
     /// Send to the current CPU.
     Current,
     /// Send to a specific CPU.
-    Cpu(CpuId),
+    Cpu(
+        /// Logical identifier of the target CPU.
+        CpuId,
+    ),
 }
 
 /// IRQ management interface.
@@ -434,23 +573,15 @@ mod tests {
 
     struct TestContextOps;
 
-    #[ax_crate_interface::impl_interface]
-    impl ax_sync::interface::ContextOps for TestContextOps {
-        fn enter(_context: u8) -> ax_sync::interface::ContextState {
-            ax_sync::interface::ContextState::new(0, 0)
+    // SAFETY: this host fixture does not run kernel preemption or IRQ handling.
+    // No external CPU state is changed; every simulated enter has a paired exit.
+    #[ax_sync::impl_extern_trait]
+    unsafe impl ax_sync::context::ContextOps for TestContextOps {
+        fn enter(_context: u8) -> ax_sync::context::ContextState {
+            ax_sync::context::ContextState::new(0, 0)
         }
 
-        fn exit(_context: u8, _state: ax_sync::interface::ContextState) {}
-
-        fn irq_return_preempt_enter() -> usize {
-            0
-        }
-
-        fn irq_return_preempt_exit(_state: usize) {}
-
-        fn hardirq_enter() {}
-
-        fn hardirq_exit() {}
+        unsafe fn exit(_context: u8, _state: ax_sync::context::ContextState) {}
     }
 
     struct TestIrqIf;

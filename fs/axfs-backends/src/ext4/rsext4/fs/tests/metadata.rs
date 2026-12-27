@@ -77,21 +77,22 @@ fn cached_vfs_metadata_and_length_complete_while_ext4_is_locked() {
 }
 
 #[test]
-fn repeated_missing_directory_lookup_completes_while_ext4_is_locked() {
+fn held_directory_binding_lookup_completes_while_ext4_is_locked() {
     let (filesystem, root, _) = super::sync_policy::background_mount();
     let directory = root.entry().as_dir().unwrap();
-    assert!(matches!(
-        directory.lookup("absent"),
-        Err(VfsError::NotFound)
-    ));
+    let held = root
+        .create(
+            "held",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    directory.clear_cached_entries();
     let _state = filesystem.lock();
-    // Reject acquisition before a regression could block recursively on the
-    // held filesystem mutex.
+    // A live binding remains authoritative after strong cache residency is
+    // cleared. The VFS transaction cache does not cache negative lookups.
     let _cache_only = CacheOnlyInspection::begin();
-    assert!(matches!(
-        directory.lookup("absent"),
-        Err(VfsError::NotFound)
-    ));
+    assert!(directory.lookup("held").unwrap().ptr_eq(held.entry()));
 }
 
 #[test]
@@ -146,8 +147,12 @@ fn negative_directory_cache_is_revalidated_through_a_renamed_open_directory() {
         .unwrap();
     root.rename("original", &root, "renamed").unwrap();
     let renamed = root.lookup_no_follow("renamed").unwrap();
-    assert!(!original.entry().ptr_eq(renamed.entry()));
+    assert!(original.ptr_eq(&renamed));
     assert_eq!(original.inode(), renamed.inode());
+    assert!(matches!(
+        root.lookup_no_follow("original"),
+        Err(VfsError::NotFound)
+    ));
     assert!(matches!(
         original.lookup_no_follow("created"),
         Err(VfsError::NotFound)
@@ -159,10 +164,9 @@ fn negative_directory_cache_is_revalidated_through_a_renamed_open_directory() {
             CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
-    assert_eq!(
-        original.lookup_no_follow("created").unwrap().inode(),
-        created.inode()
-    );
+    let visible = original.lookup_no_follow("created").unwrap();
+    assert_eq!(visible.inode(), created.inode());
+    assert!(visible.ptr_eq(&created));
 }
 
 #[test]
@@ -322,4 +326,180 @@ fn hardlink_metadata_updates_remain_visible_without_global_lock_after_unlink() {
         assert_eq!(metadata.size, 7);
         assert_eq!(location.len(), Ok(7));
     }
+}
+
+#[test]
+fn hardlink_aliases_share_inode_lock_mutual_exclusion() {
+    use std::sync::mpsc;
+
+    let (_, root, _) = super::sync_policy::background_mount();
+    let input = root
+        .create(
+            "input",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    let alias = root.link("alias", &input).unwrap();
+    let other = root
+        .create(
+            "other",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+
+    // Hard-link aliases share one canonical inode-owned lock; distinct inodes do not.
+    let input_lock = input
+        .entry()
+        .as_file()
+        .unwrap()
+        .inner()
+        .metadata_lock()
+        .unwrap();
+    let alias_lock = alias
+        .entry()
+        .as_file()
+        .unwrap()
+        .inner()
+        .metadata_lock()
+        .unwrap();
+    let other_lock = other
+        .entry()
+        .as_file()
+        .unwrap()
+        .inner()
+        .metadata_lock()
+        .unwrap();
+    assert!(core::ptr::eq(input_lock, alias_lock));
+    assert!(!core::ptr::eq(input_lock, other_lock));
+    *input.entry().user_data() = axfs_ng_vfs::TypeMap::new();
+    assert!(core::ptr::eq(
+        input
+            .entry()
+            .as_file()
+            .unwrap()
+            .inner()
+            .metadata_lock()
+            .unwrap(),
+        alias
+            .entry()
+            .as_file()
+            .unwrap()
+            .inner()
+            .metadata_lock()
+            .unwrap(),
+    ));
+
+    std::thread::scope(|scope| {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let input_ref = &input;
+
+        let holder = scope.spawn(move || {
+            input_ref
+                .with_metadata_transaction(|tx| -> VfsResult<()> {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    tx.update(MetadataUpdate {
+                        mode: Some(NodePermission::from_bits_truncate(0o640)),
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+        });
+
+        entered_rx.recv().unwrap();
+
+        // A distinct inode transaction must not be blocked by `input`.
+        other
+            .with_metadata_transaction(|tx| -> VfsResult<()> {
+                tx.update(MetadataUpdate {
+                    mode: Some(NodePermission::from_bits_truncate(0o600)),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(other.metadata().unwrap().mode.bits(), 0o600);
+
+        // `alias` serializes behind `input` and observes the committed mode.
+        let alias_ref = &alias;
+        let waiter = scope.spawn(move || {
+            alias_ref
+                .with_metadata_transaction(|tx| -> VfsResult<()> {
+                    assert_eq!(tx.metadata()?.mode.bits(), 0o640);
+                    tx.update(MetadataUpdate {
+                        mode: Some(NodePermission::from_bits_truncate(0o644)),
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+        });
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        waiter.join().unwrap();
+    });
+    assert_eq!(input.metadata().unwrap().mode.bits(), 0o644);
+
+    // Error exit releases the lock cleanly.
+    assert_eq!(
+        input.with_metadata_transaction(|_| -> VfsResult<()> { Err(VfsError::PermissionDenied) }),
+        Err(VfsError::PermissionDenied)
+    );
+    assert_eq!(
+        alias
+            .with_metadata_transaction(|tx| -> VfsResult<u16> { Ok(tx.metadata()?.mode.bits()) })
+            .unwrap(),
+        0o644
+    );
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn scoped_create_follows_the_retained_ordinary_ext4_link() {
+    use core::ops::ControlFlow;
+
+    use ax_fs_ng::{FsContext, ResolveFlags, file::OpenOptions};
+    use axfs_ng_vfs::AllowAllPolicy;
+
+    let (_, root, _) = super::sync_policy::background_mount();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let directory = root
+        .create("directory", CreateSpec::Directory, attr)
+        .unwrap();
+    root.create(
+        "alias",
+        CreateSpec::Symlink {
+            target: "directory",
+        },
+        attr,
+    )
+    .unwrap();
+    let context = FsContext::new(root.clone())
+        .unwrap()
+        .with_current_dir(root)
+        .unwrap();
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).direct(true);
+    let ControlFlow::Continue((opened, created)) = options
+        .open_with_options_and_status(
+            &context,
+            "alias/file",
+            &AllowAllPolicy,
+            ResolveFlags::BENEATH,
+            &mut ax_fs_ng::DefaultLinkResolver as &mut dyn ax_fs_ng::LinkResolver,
+        )
+        .unwrap();
+    let file = opened.into_file().unwrap();
+    assert!(
+        created
+            && file
+                .location()
+                .ptr_eq(&directory.lookup_no_follow("file").unwrap())
+    );
+    assert_eq!(file.write_at(b"native".as_slice(), 0), Ok(6));
+    let mut bytes = [0; 6];
+    assert_eq!(file.read_at(&mut bytes[..], 0), Ok(6));
+    assert_eq!(&bytes, b"native");
 }

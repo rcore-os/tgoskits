@@ -3,15 +3,20 @@ use crate::{CommonConfig, LogLevel, RuntimeOptions};
 /// Cross-OS board identity, without OS-specific driver or resource policy.
 #[derive(Debug)]
 pub struct Board {
+    /// Stable board identifier used by presets and build selection.
     pub id: &'static str,
+    /// Bare-metal target triple selected for this board.
     pub target: &'static str,
 }
 
 /// Defaults selected by an OS's static recipe.
 #[derive(Debug, Clone, Copy)]
 pub struct CommonDefaults {
+    /// Logging threshold used when no higher-priority override is supplied.
     pub log: LogLevel,
+    /// Optional CPU capacity override before runtime fallback resolution.
     pub max_cpu_num: Option<usize>,
+    /// Runtime overrides resolved against captured environment values.
     pub runtime: RuntimeOptions,
 }
 
@@ -24,6 +29,8 @@ impl CommonDefaults {
             task_stack_size: None,
             scheduler_tick_ms: None,
             nohz_full: None,
+            exclusive_cpu_pool: None,
+            housekeeping_cpus: None,
         },
     };
 }
@@ -31,10 +38,15 @@ impl CommonDefaults {
 /// Borrowed compile-time recipe, expanded once per request.
 #[derive(Debug, Clone, Copy)]
 pub struct CommonPreset {
+    /// Board identity selected by this recipe.
     pub board: &'static Board,
+    /// Cross-OS defaults applied after expansion.
     pub defaults: CommonDefaults,
+    /// Borrowed feature fragments expanded in first-seen order.
     pub feature_sets: &'static [&'static [&'static str]],
+    /// Complete rustc arguments retained in order, including duplicates.
     pub rustflags: &'static [&'static str],
+    /// Environment entries applied in order, with later duplicate keys winning.
     pub env: &'static [(&'static str, &'static str)],
 }
 

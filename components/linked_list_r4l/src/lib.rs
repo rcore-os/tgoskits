@@ -1,3 +1,5 @@
+//! Intrusive linked lists with constant-time arbitrary removal.
+
 #![cfg_attr(not(test), no_std)]
 #![doc = include_str!("../README.md")]
 

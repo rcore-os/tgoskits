@@ -1,29 +1,24 @@
 name: Container Images
 
 on:
-  push:
-    branches:
-      - main
-      - dev
-    paths:
-      - "container/Dockerfile"
-      - "container/Dockerfile.axvisor-lvz"
-      - "container/*.sh"
-      - "apps/starry/hdl-lang/setup-hdl-toolchain.sh"
-      - ".github/actions/publish-container/action.yml"
-      - ".github/workflows/container-publish.yml"
-      - "rust-toolchain.toml"
   workflow_dispatch:
     inputs:
       target:
-        description: Container image(s) to publish.
-        required: false
+        description: Images to refresh (both = base and AxVisor LVZ)
         default: both
+        required: true
         type: choice
         options:
           - base
           - axvisor-lvz
           - both
+          - formal-verification
+          - starry
+          - starry-aarch64
+          - starry-riscv64
+          - starry-loongarch64
+          - starry-x86_64
+          - all
 
 permissions:
   contents: read
@@ -34,116 +29,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish container images
+  plan:
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          fetch-depth: 2
-
-      - name: Detect changed image inputs
-        id: filter
-        if: github.event_name == 'push'
-        uses: dorny/paths-filter@v4
-        with:
-          base: ${{ github.ref }}
-          token: ""
-          filters: |
-            base:
-              - "container/Dockerfile"
-              - "container/*.sh"
-              - "apps/starry/hdl-lang/setup-hdl-toolchain.sh"
-              - ".github/actions/publish-container/action.yml"
-              - ".github/workflows/container-publish.yml"
-              - "rust-toolchain.toml"
-            axvisor:
-              - "container/Dockerfile.axvisor-lvz"
-              - "rust-toolchain.toml"
-
-      - name: Resolve publish targets
-        id: plan
+          persist-credentials: false
+      - id: plan
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          MANUAL_TARGET: ${{ inputs.target || 'both' }}
-          FILTER_BASE: ${{ steps.filter.outputs.base }}
-          FILTER_AXVISOR: ${{ steps.filter.outputs.axvisor }}
-        run: |
-          set -euo pipefail
+          TARGET: ${{ inputs.target }}
+        run: python3 scripts/test/ci_images.py --target "$TARGET" >> "$GITHUB_OUTPUT"
 
-          base=false
-          axvisor=false
+  base:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.images).missing, 'base')
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      names: '["base"]'
+      publish: true
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            if [ "$REF_NAME" = "main" ] || [ "$REF_NAME" = "dev" ]; then
-              case "$MANUAL_TARGET" in
-                base)
-                  base=true
-                  ;;
-                axvisor-lvz)
-                  axvisor=true
-                  ;;
-                both)
-                  base=true
-                  axvisor=true
-                  ;;
-                *)
-                  echo "Unexpected container target: $MANUAL_TARGET" >&2
-                  exit 1
-                  ;;
-              esac
-            fi
-          else
-            base="${FILTER_BASE:-false}"
-            axvisor="${FILTER_AXVISOR:-false}"
-            if [ "$base" = "true" ]; then
-              axvisor=true
-            fi
-          fi
-
-          repository="${GITHUB_REPOSITORY,,}"
-          any=false
-          if [ "$base" = "true" ] || [ "$axvisor" = "true" ]; then
-            any=true
-          fi
-
-          {
-            echo "base=${base}"
-            echo "axvisor=${axvisor}"
-            echo "any=${any}"
-            echo "base_image=ghcr.io/${repository}-container"
-            echo "axvisor_image=ghcr.io/${repository}-container-axvisor-lvz"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        if: steps.plan.outputs.any == 'true'
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GitHub Container Registry
-        if: steps.plan.outputs.any == 'true'
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish base container image
-        id: base
-        if: steps.plan.outputs.base == 'true'
-        uses: ./.github/actions/publish-container
-        with:
-          image_name: ${{ steps.plan.outputs.base_image }}
-          dockerfile: container/Dockerfile
-          cache_scope: container
-
-      - name: Publish AxVisor LVZ container image
-        if: steps.plan.outputs.axvisor == 'true'
-        uses: ./.github/actions/publish-container
-        with:
-          image_name: ${{ steps.plan.outputs.axvisor_image }}
-          dockerfile: container/Dockerfile.axvisor-lvz
-          cache_scope: container-axvisor-lvz
-          build_args: |
-            BASE_IMAGE=${{ steps.base.outputs.image_ref || format('{0}:latest', steps.plan.outputs.base_image) }}
+  derived:
+    needs: [plan, base]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.base.result != 'failure' &&
+      fromJSON(needs.plan.outputs.images).derived[0] != null
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      names: ${{ toJSON(fromJSON(needs.plan.outputs.images).derived) }}
+      base_ref: ${{ fromJSON(needs.plan.outputs.images).refs.base }}
+      publish: true

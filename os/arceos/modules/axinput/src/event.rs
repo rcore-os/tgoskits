@@ -1,21 +1,34 @@
+/// Linux evdev event type codes.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum EventType {
+    /// Event stream synchronization marker.
     Synchronization = 0x00,
+    /// Key or button state change.
     Key             = 0x01,
+    /// Relative axis movement.
     Relative        = 0x02,
+    /// Absolute axis position.
     Absolute        = 0x03,
+    /// Miscellaneous event.
     Misc            = 0x04,
+    /// Switch state change.
     Switch          = 0x05,
+    /// LED control event.
     Led             = 0x11,
+    /// Sound or buzzer event.
     Sound           = 0x12,
+    /// Force-feedback event.
     ForceFeedback   = 0x15,
 }
 
 impl EventType {
+    /// Maximum numeric event type value recognized by the input ABI.
     pub const MAX: u8 = 0x1f;
+    /// Number of event type slots, equal to `MAX + 1`.
     pub const COUNT: u8 = Self::MAX + 1;
 
+    /// Decodes a numeric evdev event type, returning `None` if unsupported.
     pub const fn from_repr(value: u8) -> Option<Self> {
         match value {
             0x00 => Some(Self::Synchronization),
@@ -31,6 +44,7 @@ impl EventType {
         }
     }
 
+    /// Returns the number of event-code bits in this type's capability bitmap.
     pub const fn bits_count(self) -> usize {
         match self {
             Self::Synchronization => 0x10,
@@ -50,11 +64,15 @@ impl EventType {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct Event {
+    /// Numeric evdev event type such as `EV_KEY` or `EV_REL`.
     pub event_type: u16,
+    /// Type-specific event code, such as a key or axis identifier.
     pub code: u16,
+    /// Signed event value, such as key state or relative movement.
     pub value: i32,
 }
 
+/// Metadata describing one absolute input axis.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct AbsInfo {

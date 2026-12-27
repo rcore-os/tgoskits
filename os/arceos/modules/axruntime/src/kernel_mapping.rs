@@ -1,13 +1,8 @@
-use core::ptr::NonNull;
-
 use ax_hal::paging::MappingFlags;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 
-use crate::{RuntimeError, RuntimeResult};
+use crate::RuntimeResult;
 
-pub(crate) enum MappingTransactionError {
-    NotStarted(RuntimeError),
-}
 /// Changes permissions for a published kernel mapping and synchronously
 /// invalidates every CPU that can use the kernel page table.
 pub fn protect_kernel_range(start: VirtAddr, size: usize, flags: MappingFlags) -> RuntimeResult {
@@ -110,61 +105,4 @@ pub(crate) fn handle_kernel_page_fault(
     flags: ax_hal::trap::PageFaultFlags,
 ) -> bool {
     ax_mm::kernel_aspace().lock().handle_page_fault(addr, flags)
-}
-
-pub(crate) fn map_dma_coherent_alias(
-    paddr: PhysAddr,
-    size: usize,
-) -> Result<NonNull<u8>, MappingTransactionError> {
-    map_alias_transaction(|| {
-        ax_mm::kernel_aspace()
-            .lock()
-            .map_dma_coherent_alias(paddr, size)
-            .map_err(Into::into)
-    })
-}
-
-pub(crate) fn unmap_dma_coherent_alias(alias: NonNull<u8>, size: usize) -> RuntimeResult {
-    ax_mm::kernel_aspace()
-        .lock()
-        .unmap_dma_coherent_alias(alias, size)
-        .map_err(Into::into)
-}
-
-fn map_alias_transaction(
-    map: impl FnOnce() -> RuntimeResult<NonNull<u8>>,
-) -> Result<NonNull<u8>, MappingTransactionError> {
-    map().map_err(MappingTransactionError::NotStarted)
-}
-
-#[cfg(test)]
-mod tests {
-    use ax_hal::cache::TlbShootdownError;
-
-    use super::*;
-    use crate::RuntimeError;
-
-    #[test]
-    fn alias_mapping_reports_preflight_quarantine_failure_as_not_started() {
-        let not_started =
-            map_alias_transaction(|| Err(RuntimeError::from(ax_mm::MmError::NoMemory)));
-        assert!(matches!(
-            not_started,
-            Err(MappingTransactionError::NotStarted(RuntimeError::Mm(
-                ax_mm::MmError::NoMemory
-            )))
-        ));
-
-        let blocked = map_alias_transaction(|| {
-            Err(RuntimeError::from(ax_mm::MmError::TlbShootdown(
-                TlbShootdownError::Timeout,
-            )))
-        });
-        assert!(matches!(
-            blocked,
-            Err(MappingTransactionError::NotStarted(RuntimeError::Mm(
-                ax_mm::MmError::TlbShootdown(TlbShootdownError::Timeout)
-            )))
-        ));
-    }
 }

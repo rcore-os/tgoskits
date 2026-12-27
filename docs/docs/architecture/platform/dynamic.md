@@ -132,15 +132,11 @@ fn platform_name() -> &'static str {
 
 ## mem.rs — 内存视图构造
 
-`platforms/axplat-dyn/src/mem.rs` 在首次访问时通过 `ax_lazyinit::OnceLock` + `heapless::Vec` 懒构造三张静态表：
+`MemIf::phys_memory_regions()` 首次调用时，将 `somehal::mem::memory_map()` 中的有序描述符转换为一份 `PhysMemRegion` 清单。结果由 `REGIONS` 缓存，容量沿用 `someboot::mem::MAX_PHYS_MEMORY_REGIONS`。
 
-| 列表 | 容量 | 来源 |
-| --- | --- | --- |
-| `FREE_LIST` | 32 | `somehal::mem::memory_map()` 中 `MemoryType::Free` |
-| `RESERVED_LIST` | 32 | `MemoryType::Reserved \| KImage \| PerCpuData`，并附加架构相关空洞（x86 低 2 MiB、loongarch 低 256 MiB） |
-| `MMIO_LIST` | 16 | `MemoryType::Mmio`，以及 x86 固定区（IOAPIC `0xfec0_0000`、HPET `0xfed0_0000`、LAPIC `0xfee0_0000`） |
-
-`push_non_overlapping` 负责合并/拆分相邻或重叠的 range，确保最终列表单调不重叠。someboot 预留逐核区，somehal 在最终映射中构造逐核数据。`boot.rs` 的 `bind_current_cpu()` 从 `ax_percpu::area()` 取得逐核区并安装到 `cpu_local`。
+- `MemoryType::Free` 的范围向内对齐到 4 KiB 边界，空区间不发布。归档可回收页保留 `RECLAIMABLE` 标志。
+- `MemoryMapping::NoMap` 对应 `RESERVED | NO_MAP`。其他区间按描述符传递读写、执行权限与缓存属性。
+- someboot 在选取启动分配区前处理 x86 低地址 RAM、固定设备窗口、实际 LAPIC 地址和 LoongArch 低地址 DMA 保留策略。平台层只转换清单并检查区间是否重叠，保留固件空洞和排除页。
 
 `phys_to_virt` / `virt_to_phys` 直接转发到 `somehal::mem`。
 

@@ -9,18 +9,34 @@ use crate::{
     frame::{FrameEvent, FrameParser},
 };
 
+/// Active isochronous UVC input stream backed by a USB endpoint.
+///
+/// The type is marked `Send` so it can be moved between async tasks, but it
+/// provides no interior synchronization; mutable access must remain exclusive.
 pub struct VideoStream {
     ep: EndpointHandle,
     frame_parser: FrameParser,
+    /// Video format used to size transfers and assemble received frames.
     pub vedio_format: VideoFormat,
     packets_per_transfer: usize,
     packet_size: usize,
     buffer: Vec<u8>,
 }
 
+/// # Safety
+///
+/// Ownership must remain exclusive when a stream is moved between executors.
+/// The endpoint handle and buffered parser state are owned by this value, and
+/// no transfer may be in flight while ownership is transferred.
 unsafe impl Send for VideoStream {}
 
 impl VideoStream {
+    /// Creates a stream for an isochronous IN endpoint.
+    ///
+    /// The number of packets per transfer is derived from
+    /// `vfmt.frame_bytes()` and `desc.max_packet_size`, then capped at 32. A
+    /// reusable transfer buffer is allocated immediately; no USB transfer is
+    /// issued until [`VideoStream::recv`] is called.
     pub fn new(ep: EndpointHandle, desc: EndpointDescriptor, vfmt: VideoFormat) -> Self {
         let max_packet_size = desc.max_packet_size;
         // 参考libusb计算逻辑:
@@ -46,6 +62,13 @@ impl VideoStream {
         }
     }
 
+    /// Performs one isochronous IN transfer and returns any frames completed by
+    /// its packets.
+    ///
+    /// The transfer buffer is zeroed first, and all-zero packets are skipped.
+    /// Each remaining packet is passed to the frame parser; a single transfer
+    /// may complete zero or more frames. Endpoint failures are returned as
+    /// [`USBError`], while packets that do not finish a frame are ignored.
     pub async fn recv(&mut self) -> Result<Vec<FrameEvent>, USBError> {
         self.buffer.fill(0);
 

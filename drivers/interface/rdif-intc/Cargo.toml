@@ -10,7 +10,7 @@ repository.workspace = true
 version = "0.16.1"
 
 [dependencies]
-cfg-if = "1.0"
+cfg-if.workspace = true
 irq-framework = { workspace = true }
 rdif-base = {workspace = true}
 

@@ -9,8 +9,8 @@ use std::{
 };
 
 use axdevice::{
-    DeviceManagerError, DeviceManagerResult, DeviceRuntime, GuestCpuFreqPort, RuntimeAccessPorts,
-    StopAccessPort, TimerAccessPort, WakeAccessPort, WorkAccessPort,
+    DeviceManagerError, DeviceManagerResult, DeviceRuntime, DeviceWriteOutcome, GuestCpuFreqPort,
+    RuntimeAccessPorts, StopAccessPort, TimerAccessPort, WakeAccessPort, WorkAccessPort,
 };
 use axdevice_base::{DeviceAccess, DeviceId, DeviceVcpuId};
 
@@ -96,6 +96,8 @@ impl VcpuInterruptPort {
 
 /// Routes and task capabilities are sealed before any vCPU can enter the guest.
 pub(crate) struct RunServices {
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) console_buffers: crate::arch::current::ConsoleBuffers,
     run: RunId,
     devices: Arc<DeviceRuntime>,
     memory: GuestMemoryPort,
@@ -110,6 +112,8 @@ impl RunServices {
         signals: Arc<RunSignals>,
     ) -> Self {
         Self {
+            #[cfg(target_arch = "riscv64")]
+            console_buffers: crate::arch::current::ConsoleBuffers::new(signals.vcpu_count()),
             run,
             devices,
             memory,
@@ -144,9 +148,20 @@ impl RunServices {
             .map_err(|error| AxVmError::device("read guest device", error))
     }
 
-    pub(crate) fn write_device(&self, access: &DeviceAccess, value: u64) -> AxVmResult<bool> {
+    /// Dispatches one guest device write.
+    ///
+    /// An endpoint-owned PCI config transition comes back as
+    /// [`DeviceWriteOutcome::OwnedConfig`] only after this call has released the
+    /// guest-memory access it held for the dispatch: the returned value owns the
+    /// root reservation and borrows nothing, so the exit handler can carry it to
+    /// the VM control owner without keeping guest memory admitted.
+    pub(crate) fn write_device(
+        &self,
+        access: &DeviceAccess,
+        value: u64,
+    ) -> AxVmResult<DeviceWriteOutcome> {
         self.memory
-            .with_access(|memory| self.devices.try_write(access, value, Some(memory)))
+            .with_device_access(|memory| self.devices.try_write(access, value, Some(memory)))
             .map_err(|error| AxVmError::device("acquire guest device memory", error))?
             .map_err(|error| AxVmError::device("write guest device", error))
     }
@@ -178,7 +193,7 @@ impl RunServices {
         }
         let mut failure = None;
         self.memory
-            .with_access(|memory| {
+            .with_device_access(|memory| {
                 self.devices.poll_dma_devices(now, memory, |result| {
                     if let Err(error) = result {
                         failure.get_or_insert(error);

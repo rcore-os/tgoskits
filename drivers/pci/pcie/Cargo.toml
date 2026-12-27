@@ -12,16 +12,16 @@ categories = ["embedded", "no-std"]
 
 
 [dependencies]
-log = "0.4"
-bit_field = "0.10"
-bitflags = "2"
+log.workspace = true
+bit_field.workspace = true
+bitflags.workspace = true
 pci_types = "0.10"
 mmio-api.workspace = true
 rdif-msi.workspace = true
-thiserror = { version = "2", default-features = false }
-tock-registers.workspace = true
+thiserror.workspace = true
 
 rdif-pcie = { workspace = true }
+tock-registers.workspace = true
 
 [features]
 

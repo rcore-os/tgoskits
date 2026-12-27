@@ -36,12 +36,19 @@ pub struct FwCfgDeviceFactory;
 /// VM-local factory input supplied by the boot-image loader.
 #[derive(Clone)]
 pub struct FwCfgPayloadConfig {
+    /// Configured transport base (MMIO GPA or x86 PIO selector port).
     pub base: GuestPhysAddr,
+    /// Configured transport span in bytes (`0x0c` for the x86 PIO profile).
     pub size: usize,
+    /// Kernel image payload exposed through fw_cfg kernel selectors.
     pub kernel: FwCfgKernelPayload,
+    /// Optional initrd image bytes exposed through fw_cfg.
     pub initrd: Option<Arc<[u8]>>,
+    /// Optional guest kernel command line.
     pub cmdline: Option<String>,
+    /// Number of guest CPUs reported by fw_cfg.
     pub cpu_num: u16,
+    /// Platform memory layout and ACPI firmware inputs.
     pub platform: FwCfgPlatformConfig,
 }
 
@@ -117,6 +124,9 @@ impl Default for FwCfgPayloadSlot {
 }
 
 impl FwCfgPayloadFactory {
+    /// Creates an MMIO fw_cfg factory from `payload`.
+    ///
+    /// The payload's base and size are used for the fixed MMIO range request.
     pub const fn new(payload: FwCfgPayloadConfig) -> Self {
         Self {
             base: payload.base,
@@ -381,6 +391,9 @@ impl Default for FwCfgDeviceFactory {
 }
 
 impl FwCfgDmaDevice {
+    /// Wraps a shared fw_cfg core as an MMIO device named `fw-cfg`.
+    ///
+    /// `dma_grant` authorizes guest-memory DMA performed through the device.
     pub fn from_arc(inner: Arc<FwCfg>, dma_grant: DmaGrant) -> Self {
         let resource = inner.mmio_resource();
         Self {

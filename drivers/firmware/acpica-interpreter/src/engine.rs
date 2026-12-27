@@ -37,25 +37,42 @@ impl Drop for InitializationGuard {
     }
 }
 
+/// AML value decoded from an ACPICA evaluation result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
+    /// AML Null object.
     Null,
-    Integer(u64),
-    String(Vec<u8>),
-    Buffer(Vec<u8>),
-    Package(Vec<Value>),
-    Reference(Vec<u8>),
+    /// AML integer value.
+    Integer(#[doc = "Unsigned 64-bit AML integer."] u64),
+    /// AML string payload as raw bytes.
+    String(#[doc = "Raw string bytes without UTF-8 validation."] Vec<u8>),
+    /// AML buffer payload.
+    Buffer(#[doc = "Raw buffer bytes."] Vec<u8>),
+    /// Ordered AML package elements.
+    Package(#[doc = "Package elements in declaration order."] Vec<Value>),
+    /// Raw AML namespace reference.
+    Reference(#[doc = "Raw namespace reference bytes."] Vec<u8>),
 }
+
+/// One namespace object returned by an ACPICA namespace walk.
 #[derive(Clone, Debug)]
 pub struct Node {
+    /// Fully resolved ACPI namespace path of the object.
     pub path: String,
+    /// ACPICA object type code.
     pub kind: u32,
 }
+
+/// Execution mode for an ACPICA interpreter instance.
 #[derive(Clone, Copy, Debug)]
 pub enum Mode {
+    /// Use real firmware tables and hardware accesses through the backend.
     Hardware,
+    /// Run against an offline backend that simulates all hardware accesses.
     Offline,
 }
+
+/// Lifecycle owner for the single process-global ACPICA interpreter instance.
 pub struct Engine {
     _not_send_sync: PhantomData<*mut ()>,
     notify: bool,
@@ -194,6 +211,11 @@ impl Engine {
         }
         Ok(count)
     }
+    /// Returns an owned copy of the ACPI table at `index`.
+    ///
+    /// The table is staged in a 1 MiB buffer and copied into an owned vector.
+    /// Returns [`NO_MEMORY`] if allocation fails or the underlying ACPICA
+    /// status if the table cannot be retrieved.
     pub fn table(&self, index: u32) -> Result<Vec<u8>, Status> {
         let mut bytes = Vec::new();
         bytes
@@ -213,6 +235,11 @@ impl Engine {
         bytes.truncate(used);
         Ok(bytes)
     }
+    /// Resolves `source` relative to `parent` into a full ACPI namespace path.
+    ///
+    /// The resolved path is copied into an owned string. Returns
+    /// [`BAD_PARAMETER`] for NUL bytes or invalid UTF-8, [`NO_MEMORY`] when
+    /// allocation fails, or the ACPICA status when resolution fails.
     pub fn resolve(&self, parent: &str, source: &str) -> Result<String, Status> {
         let parent = CString::new(parent).map_err(|_| BAD_PARAMETER)?;
         let source = CString::new(source).map_err(|_| BAD_PARAMETER)?;
@@ -246,6 +273,12 @@ impl Engine {
         // SAFETY: live instance, OSL is ready and hardware mode admits AML.
         unsafe { status(AcpiInitializeObjects(0)) }
     }
+    /// Evaluates the AML object or method at `path` with up to four arguments.
+    ///
+    /// Returns [`Value::Null`] when evaluation produces no result. Output is
+    /// bounded to 1 MiB and is not retried after overflow because repeating AML
+    /// methods could repeat hardware side effects. Returns [`BAD_PARAMETER`]
+    /// for malformed paths, argument counts, or encoded values.
     pub fn evaluate(&self, path: &str, args: &[u64]) -> Result<Value, Status> {
         let path = CString::new(path).map_err(|_| BAD_PARAMETER)?;
         if args.len() > 4 {
@@ -279,6 +312,11 @@ impl Engine {
         }
         Ok(value)
     }
+    /// Evaluates a namespace object's `_HID` and returns its string form.
+    ///
+    /// Integer EISA identifiers are converted to `AAAnnnn` form. Returns
+    /// [`crate::TYPE`] for non-string/non-integer values and [`BAD_PARAMETER`]
+    /// when an identifier cannot be represented.
     pub fn hardware_id(&self, path: &str) -> Result<String, Status> {
         match self.evaluate(&alloc::format!("{path}._HID"), &[])? {
             Value::String(s) => String::from_utf8(s).map_err(|_| BAD_PARAMETER),
@@ -301,12 +339,14 @@ impl Engine {
             _ => Err(crate::TYPE),
         }
     }
+    /// Evaluates `path` and requires an AML integer result.
     pub fn integer(&self, path: &str) -> Result<u64, Status> {
         match self.evaluate(path, &[])? {
             Value::Integer(v) => Ok(v),
             _ => Err(crate::TYPE),
         }
     }
+    /// Walks the ACPI namespace and returns a snapshot of its objects.
     pub fn namespace(&self) -> Result<Vec<Node>, Status> {
         let mut nodes = Vec::new();
         // SAFETY: synchronous callback borrows nodes only until walk returns.
@@ -398,18 +438,22 @@ impl Engine {
         // SAFETY: the caller upholds the context lifetime contract above.
         unsafe { status(acpica_interpreter_install_ec(path.as_ptr(), context)) }
     }
+    /// Enables all GPEs described by the initialized ACPI namespace.
     pub fn update_gpes(&self) -> Result<(), Status> {
         // SAFETY: invoked after all namespace/custom handlers are initialized.
         unsafe { status(AcpiUpdateAllGpes()) }
     }
+    /// Disables all GPEs before teardown or a system sleep transition.
     pub fn disable_gpes(&self) -> Result<(), Status> {
         // SAFETY: ACPICA synchronizes event state against its SCI handler.
         unsafe { status(AcpiDisableAllGpes()) }
     }
+    /// Runs the platform `_OSC` handshake to convey OS control capabilities.
     pub fn platform_osc(&self) -> Result<(), Status> {
         // SAFETY: original C bridge supplies correctly typed _OSC arguments.
         unsafe { status(acpica_interpreter_platform_osc()) }
     }
+    /// Prepares an ACPI S5 transition in task context before IRQs are disabled.
     pub fn prepare_s5(&self) -> Result<(), Status> {
         // SAFETY: live engine; call in task context before IRQs are disabled.
         unsafe { status(AcpiEnterSleepStatePrep(5)) }

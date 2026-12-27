@@ -195,6 +195,13 @@ fn preallocated_root_entry_splits_existing_root_block() {
         SV39_ROOT_BLOCK_SIZE
     );
 
+    let start = VirtAddr::from_usize(0);
+    assert!(
+        !source
+            .shares_root_tables(&source, start, SV39_ROOT_BLOCK_SIZE)
+            .unwrap()
+    );
+
     source
         .preallocate_shared_root_entries(VirtAddr::from_usize(0), SV39_ROOT_BLOCK_SIZE)
         .unwrap();
@@ -212,6 +219,17 @@ fn preallocated_root_entry_splits_existing_root_block() {
         target.share_root_entries_from(&source, VirtAddr::from_usize(0), SV39_ROOT_BLOCK_SIZE)
     }
     .unwrap();
+
+    assert!(
+        source
+            .shares_root_tables(&target, start, SV39_ROOT_BLOCK_SIZE)
+            .unwrap()
+    );
+    assert!(
+        !source
+            .shares_root_tables(&target, start, SV39_ROOT_BLOCK_SIZE + PAGE_SIZE)
+            .unwrap()
+    );
 
     source
         .unmap_page(VirtAddr::from_usize(REPLACED_PAGE))

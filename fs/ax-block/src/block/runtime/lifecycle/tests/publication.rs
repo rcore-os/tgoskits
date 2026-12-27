@@ -19,6 +19,12 @@ struct MutableQueueInfoQueue {
     info: Arc<std::sync::Mutex<QueueInfo>>,
 }
 
+/// Queue that reports the DMA capability the test hands to it.
+struct ScopedQueue {
+    id: usize,
+    dma: DeviceDma,
+}
+
 struct ReadyPrefixController {
     queue: Option<IndexedLifecycleQueue>,
 }
@@ -36,6 +42,53 @@ impl HardwareQueue for MutableQueueInfoQueue {
 
     fn info(&self) -> QueueInfo {
         *self.info.lock().unwrap()
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        test_dma()
+    }
+
+    fn submit_batch_owned(
+        &mut self,
+        _requests: &mut OwnedRequestBatch,
+        _sink: &mut dyn SubmissionSink,
+    ) -> BatchSubmitResult {
+        BatchSubmitResult::new(0, BatchSubmitDisposition::QueueFull)
+    }
+
+    fn commit_submissions(&mut self) -> Result<(), BlkError> {
+        Ok(())
+    }
+
+    fn drain_completions(&mut self, _sink: &mut dyn CompletionSink) -> Result<(), BlkError> {
+        Ok(())
+    }
+
+    fn shutdown(&mut self, _sink: &mut dyn CompletionSink) -> Result<(), BlkError> {
+        Ok(())
+    }
+}
+
+impl DriverGeneric for ScopedQueue {
+    fn name(&self) -> &str {
+        "scoped-queue"
+    }
+}
+
+impl HardwareQueue for ScopedQueue {
+    fn id(&self) -> usize {
+        self.id
+    }
+
+    fn info(&self) -> QueueInfo {
+        QueueInfo {
+            id: self.id,
+            ..test_queue_info()
+        }
+    }
+
+    fn dma(&self) -> &DeviceDma {
+        &self.dma
     }
 
     fn submit_batch_owned(
@@ -340,6 +393,116 @@ fn provisional_hctx_is_promoted_only_by_a_ready_update() {
 }
 
 #[test]
+fn publication_rejects_a_batch_that_mixes_dma_scopes() {
+    crate::os::task::install_test_runtime_ops();
+    let handle = DeviceRef::start(RdifBlockDevice::new_with_irqs(
+        "dma-scope-publication",
+        [],
+        Box::new(ReadyPrefixController {
+            queue: Some(IndexedLifecycleQueue {
+                id: 0,
+                log: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+        }),
+    ))
+    .unwrap();
+    assert_eq!(handle.inner.hctxs.lock_irqsave().len(), 1);
+    assert_eq!(
+        handle
+            .inner
+            .lifecycle_gate
+            .lock_irqsave()
+            .submission_ready_hctx_count,
+        1
+    );
+
+    // Identical DMA metadata in an independent scope must not join a device
+    // that already serves another capability.
+    let mut foreign = ControllerUpdate::with_resources(
+        ControllerState::WaitingForIrq,
+        vec![Box::new(ScopedQueue {
+            id: 1,
+            dma: foreign_dma(),
+        })],
+        Vec::new(),
+    );
+    assert_eq!(
+        handle
+            .inner
+            .install_update(&mut foreign, Arc::clone(&handle.inner.controller)),
+        Err(BlkError::InvalidRequest)
+    );
+    assert_eq!(
+        handle.inner.hctxs.lock_irqsave().len(),
+        1,
+        "a queue with a foreign DMA scope must stay unpublished"
+    );
+    assert_eq!(
+        handle.inner.detached_queues.lock_irqsave().len(),
+        1,
+        "the rejected queue must leave through the resource rollback boundary"
+    );
+    assert_eq!(
+        handle
+            .inner
+            .lifecycle_gate
+            .lock_irqsave()
+            .submission_ready_hctx_count,
+        1
+    );
+    {
+        let published = handle.inner.hctxs.lock_irqsave();
+        assert!(
+            published[0].dma().same_scope(test_dma()),
+            "the served queue must keep the capability it was published with"
+        );
+    }
+
+    // The same device still accepts a queue that shares its capability.
+    let mut accepted = ControllerUpdate::with_resources(
+        ControllerState::WaitingForIrq,
+        vec![Box::new(ScopedQueue {
+            id: 1,
+            dma: test_dma().clone(),
+        })],
+        Vec::new(),
+    );
+    assert_eq!(
+        handle
+            .inner
+            .install_update(&mut accepted, Arc::clone(&handle.inner.controller)),
+        Ok(Vec::new())
+    );
+    assert_eq!(handle.inner.hctxs.lock_irqsave().len(), 2);
+    assert_eq!(
+        handle
+            .inner
+            .lifecycle_gate
+            .lock_irqsave()
+            .submission_ready_hctx_count,
+        1,
+        "only a ready update promotes the newly published queue"
+    );
+
+    let mut ready = ControllerUpdate::state(ControllerState::Ready);
+    assert_eq!(
+        handle
+            .inner
+            .install_update(&mut ready, Arc::clone(&handle.inner.controller)),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        handle
+            .inner
+            .lifecycle_gate
+            .lock_irqsave()
+            .submission_ready_hctx_count,
+        2
+    );
+    assert_eq!(handle.shutdown(), 0);
+}
+
+#[test]
 fn ready_device_rejects_changed_device_info_without_overwriting_epoch() {
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
@@ -497,7 +660,6 @@ fn ready_hctx_rejects_changed_dma_coherency() {
 fn runtime_admission_returns_request_with_mismatched_dma_coherency() {
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
-    install_dma_op(&TEST_DMA_OP);
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     *TEST_IRQ_REGISTRAR.log.lock().unwrap() = Some(log);
     *TEST_IRQ_REGISTRAR.action.lock().unwrap() = None;
@@ -507,7 +669,8 @@ fn runtime_admission_returns_request_with_mismatched_dma_coherency() {
     set_irq_registrar(&TEST_IRQ_REGISTRAR);
 
     let prepared_info = test_queue_info();
-    let prepared = crate::block::runtime::dma::prepare_read(prepared_info.limits, 512).unwrap();
+    let prepared =
+        crate::block::runtime::dma::prepare_read(test_dma(), prepared_info.limits, 512).unwrap();
     let mut queue_info = prepared_info;
     queue_info.limits.dma = dma_api::DmaDeviceInfo::new(
         queue_info.limits.dma.domain(),

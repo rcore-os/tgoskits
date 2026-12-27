@@ -129,6 +129,27 @@ pub(crate) fn resolve_explicit_rootfs(
     crate::image::storage::resolve_rootfs_path(workspace_root, target_dir, arch, rootfs)
 }
 
+/// Ensures any managed `rootfs-*.img` images referenced by an ArceOS QEMU config are available.
+pub(crate) async fn ensure_managed_qemu_rootfs_images(
+    workspace_root: &Path,
+    target_dir: &Path,
+    arch: &str,
+    qemu: &QemuConfig,
+) -> anyhow::Result<()> {
+    let mut seen = BTreeSet::new();
+    for image in crate::rootfs::qemu::drive_file_paths(qemu) {
+        if image
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rootfs-") && name.ends_with(".img"))
+            && seen.insert(image.clone())
+        {
+            ensure_rootfs_ready(workspace_root, target_dir, arch, &image).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Ensures a managed ArceOS rootfs image is available before launch.
 pub(crate) async fn ensure_rootfs_ready(
     workspace_root: &Path,

@@ -8,12 +8,18 @@ const MAX_AMP_CONNECTIONS: usize = 16;
 pub trait Verbs {
     fn verb(&mut self, codec: u8, node: u8, operation: u16, payload: u16) -> Result<u32>;
 }
+/// HDA codec audio widget discovered during function enumeration.
 #[derive(Clone, Debug)]
 pub struct Widget {
+    /// One-based audio widget node address reported by the codec function.
     pub node: u8,
+    /// Raw audio-widget capability flags reported for this node.
     pub caps: u32,
+    /// Pin capability flags, or zero when this node is not a pin widget.
     pub pin_caps: u32,
+    /// Pin configuration defaults, or zero when this node is not a pin widget.
     pub config: u32,
+    /// Connected upstream widget node addresses in traversal order.
     pub connections: Vec<u8>,
 }
 impl Widget {
@@ -21,11 +27,17 @@ impl Widget {
         (self.caps >> 20) & 15
     }
 }
+/// Selected HDA stream path and the codec function that owns it.
 #[derive(Clone, Debug)]
 pub struct Route {
+    /// Codec address hosting the selected audio function.
     pub codec: u8,
+    /// Audio function node that owns the selected converter.
     pub function: u8,
+    /// Vendor identifier reported by the codec's root node.
     pub vendor: u32,
+    /// Widgets in route traversal order; playback paths end at the converter,
+    /// while capture paths start at it.
     pub path: Vec<Widget>,
 }
 

@@ -35,6 +35,7 @@ mod unix {
         pending: String,
         received: VecDeque<(usize, Instant)>,
         failure: Option<String>,
+        global_failure: Option<String>,
         closed: bool,
         connected_at: Option<Instant>,
     }
@@ -88,7 +89,8 @@ mod unix {
         }
 
         fn verdict(&self) -> Result<()> {
-            if let Some(message) = &self.state.lock().unwrap().failure {
+            let state = self.state.lock().unwrap();
+            if let Some(message) = state.global_failure.as_ref().or(state.failure.as_ref()) {
                 bail!("{message}");
             }
             Ok(())
@@ -106,6 +108,7 @@ mod unix {
         prefix: Option<String>,
         require_newline: bool,
         active_failures: Vec<Regex>,
+        cleaning_up: bool,
     }
 
     impl Monitor {
@@ -114,6 +117,7 @@ mod unix {
             failures: &[String],
             cancelled: Arc<AtomicBool>,
             timeout: Duration,
+            check_cancel: Option<Arc<AtomicBool>>,
             mut output: impl Write + Send + 'static,
         ) -> Result<(Self, Checks)> {
             // Keep the same Unicode-aware regex semantics as ostool. A dense
@@ -193,7 +197,13 @@ mod unix {
                                 "QEMU serial transcript exceeded {MAX_PENDING} bytes"
                             );
                             if let Some(pattern) = matcher.matching(&transcript, line_start) {
-                                bail!("QEMU serial matched global fail_regex `{pattern}`");
+                                let message =
+                                    format!("QEMU serial matched global fail_regex `{pattern}`");
+                                let Some(check_cancel) = &check_cancel else {
+                                    bail!("{message}");
+                                };
+                                state.global_failure.get_or_insert(message);
+                                check_cancel.store(true, Ordering::Release);
                             }
                             if let Some(index) = transcript[previous_length..]
                                 .iter()
@@ -259,6 +269,7 @@ mod unix {
                     prefix: None,
                     require_newline: false,
                     active_failures: Vec::new(),
+                    cleaning_up: false,
                 },
             ))
         }
@@ -319,14 +330,61 @@ mod unix {
             steps: &[ShellCheckStep],
             deadline: Instant,
         ) -> Result<()> {
+            self.run_until_observed(steps, deadline, |_| {})
+        }
+
+        pub(crate) fn run_until_observed(
+            &mut self,
+            steps: &[ShellCheckStep],
+            deadline: Instant,
+            mut on_command: impl FnMut(&str),
+        ) -> Result<()> {
             for (index, step) in steps.iter().enumerate() {
-                self.run_step(step, deadline)
+                self.run_step(step, deadline, &mut on_command)
                     .with_context(|| format!("serial shell_check_steps[{index}]"))?;
             }
             self.verdict()
         }
 
-        fn run_step(&mut self, step: &ShellCheckStep, deadline: Instant) -> Result<()> {
+        pub(crate) fn run_cleanup<'a>(
+            &mut self,
+            steps: impl IntoIterator<Item = (usize, &'a ShellCheckStep)>,
+            deadline: Instant,
+        ) -> Result<()> {
+            self.cleaning_up = true;
+            self.prefix = None;
+            self.require_newline = false;
+            let mut errors = Vec::new();
+            for (index, step) in steps {
+                self.active_failures.clear();
+                if Instant::now() >= deadline {
+                    errors.push(format!(
+                        "case cleanup deadline expired before case_cleanup_steps[{index}]"
+                    ));
+                    break;
+                }
+                // A missing prompt must not spend the entire cleanup budget
+                // before later releases get a chance to run.
+                let step_deadline = step
+                    .timeout
+                    .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)))
+                    .map_or(deadline, |step_deadline| step_deadline.min(deadline));
+                if let Err(error) = self.run_step(step, step_deadline, &mut |_| {}) {
+                    errors.push(format!("case_cleanup_steps[{index}]: {error:#}"));
+                }
+            }
+            self.cleaning_up = false;
+            self.active_failures.clear();
+            ensure!(errors.is_empty(), "{}", errors.join("; "));
+            Ok(())
+        }
+
+        fn run_step(
+            &mut self,
+            step: &ShellCheckStep,
+            deadline: Instant,
+            on_command: &mut impl FnMut(&str),
+        ) -> Result<()> {
             if let Some(prefix) = &step.shell_prefix {
                 self.prefix = Some(prefix.clone());
             }
@@ -336,12 +394,14 @@ mod unix {
                     .as_deref()
                     .context("serial command requires a shell prefix")?;
                 let require_newline = self.require_newline;
-                self.wait(deadline, |text| {
-                    Ok(text.match_indices(prefix).find_map(|(start, _)| {
-                        (!require_newline || text[..start].ends_with('\n'))
-                            .then_some(start + prefix.len())
-                    }))
-                })?;
+                if !(self.cleaning_up && prefix.is_empty()) {
+                    self.wait(deadline, |text| {
+                        Ok(text.match_indices(prefix).find_map(|(start, _)| {
+                            (!require_newline || text[..start].ends_with('\n'))
+                                .then_some(start + prefix.len())
+                        }))
+                    })?;
+                }
                 // Keep bytes following the prefix. A guest can stop and return
                 // to the host in the same read as its final progress marker;
                 // discarding that tail would lose the step's valid result.
@@ -363,7 +423,7 @@ mod unix {
                 let writer = writer
                     .as_mut()
                     .context("QEMU serial writer is not connected")?;
-                for chunk in bytes.chunks(64) {
+                for (index, chunk) in bytes.chunks(64).enumerate() {
                     ensure!(
                         !self.shared.cancelled.load(Ordering::Acquire),
                         "serial check cancelled"
@@ -377,6 +437,10 @@ mod unix {
                             .saturating_duration_since(Instant::now())
                             .max(Duration::from_millis(1)),
                     ))?;
+                    if index == 0 {
+                        // The write can fail after transferring some bytes.
+                        on_command(command);
+                    }
                     writer.write_all(chunk)?;
                     thread::sleep(Duration::from_millis(2));
                 }
@@ -450,7 +514,13 @@ mod unix {
         ) -> Result<()> {
             let mut state = self.shared.state.lock().unwrap();
             loop {
-                if let Some(error) = &state.failure {
+                if let Some(error) = state.failure.as_ref().or_else(|| {
+                    if self.cleaning_up {
+                        None
+                    } else {
+                        state.global_failure.as_ref()
+                    }
+                }) {
                     bail!("{error}");
                 }
                 ensure!(
@@ -531,6 +601,7 @@ impl SerialMonitor {
         _: &[String],
         _: Arc<std::sync::atomic::AtomicBool>,
         _: Duration,
+        _: Option<Arc<std::sync::atomic::AtomicBool>>,
         _: impl std::io::Write + Send + 'static,
     ) -> Result<(Self, SerialChecks)> {
         anyhow::bail!("mixed serial/HTTP checks require a Unix serial socket")
@@ -551,7 +622,20 @@ impl SerialChecks {
     pub(crate) fn run_until(&mut self, _: &[ShellCheckStep], _: std::time::Instant) -> Result<()> {
         anyhow::bail!("bounded serial checks require a Unix serial socket")
     }
-    pub(crate) fn run(&mut self, _: &[ShellCheckStep], _: Duration) -> Result<()> {
-        anyhow::bail!("mixed serial/HTTP checks require a Unix serial socket")
+    pub(crate) fn run_until_observed(
+        &mut self,
+        _: &[ShellCheckStep],
+        _: std::time::Instant,
+        _: impl FnMut(&str),
+    ) -> Result<()> {
+        anyhow::bail!("bounded serial checks require a Unix serial socket")
+    }
+
+    pub(crate) fn run_cleanup<'a>(
+        &mut self,
+        _: impl IntoIterator<Item = (usize, &'a ShellCheckStep)>,
+        _: std::time::Instant,
+    ) -> Result<()> {
+        anyhow::bail!("bounded serial cleanup requires a Unix serial socket")
     }
 }

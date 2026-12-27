@@ -356,13 +356,6 @@ pub(super) fn device_name(device_num: u8) -> String {
     format!("{device_num:03}")
 }
 
-pub(super) fn parse_numeric_component(name: &str) -> Option<u8> {
-    if name.len() != 3 {
-        return None;
-    }
-    name.parse().ok()
-}
-
 pub(super) fn usb_device_id(bus_num: u8, device_num: u8) -> DeviceId {
     let minor = ((bus_num.saturating_sub(1) as u32) * 128) + device_num.saturating_sub(1) as u32;
     DeviceId::new(USB_MAJOR, minor)

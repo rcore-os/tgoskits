@@ -12,7 +12,7 @@ kernel_path = "/guest/starry/orangepi-5-plus"
 cmdline = "root=/dev/vda"
 dtb_load_addr = 0x4000_0000
 memory_regions = [
-  [0x4000_0000, 0x4000_0000, 0x7, 0],
+  { gpa = 0x4000_0000, size = 0x4000_0000 },
 ]
 
 [devices]

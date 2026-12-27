@@ -30,6 +30,16 @@ fn dequeue_signal() {
 }
 
 #[test]
+fn exiting_thread_rejects_a_new_signal_without_queuing_it() {
+    let (_proc, thr) = new_test_env();
+    let signal = SignalInfo::new_user(Signo::SIGUSR1, 0, 1, 0);
+
+    assert!(thr.begin_exit());
+    assert!(!thr.send_signal(signal, false));
+    assert!(!thr.pending().has(Signo::SIGUSR1));
+}
+
+#[test]
 fn handle_signal() {
     let (proc, thr) = new_test_env();
 
@@ -187,10 +197,28 @@ fn restore() {
     assert_eq!(action, SignalOSAction::NoFurtherAction);
 
     prepare_restore_context(&mut uctx);
+    #[cfg(target_arch = "riscv64")]
+    let return_status = {
+        use ax_cpu::registers::sstatus::XLEN;
+
+        // A child cloned in the handler returns through the inherited signal frame.
+        assert_eq!(initial.sstatus.uxl(), XLEN::XLEN64);
+        uctx.sstatus.set_uxl(XLEN::XLEN32);
+        assert!(!uctx.has_interruptible_user_return_mode());
+        uctx.sstatus.set_sie(true);
+        uctx.prepare_clone_child_return_state();
+        assert!(uctx.has_interruptible_user_return_mode());
+
+        // Distinguish the live kernel state from the saved frame.
+        uctx.sstatus.set_sum(false);
+        uctx.sstatus.bits()
+    };
     thr.restore(&mut vm(), &mut uctx).unwrap();
 
     assert_eq!(uctx.ip(), initial.ip());
     assert_eq!(uctx.sp(), initial.sp());
+    #[cfg(target_arch = "riscv64")]
+    assert_eq!(uctx.sstatus.bits(), return_status);
 }
 
 #[test]

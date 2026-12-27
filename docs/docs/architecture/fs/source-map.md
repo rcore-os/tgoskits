@@ -58,14 +58,15 @@ sidebar_label: "源码结构"
 
 | 源码 | 负责的事实 | 主要入口 |
 | --- | --- | --- |
-| `fs/ax-fs-ng/src/root/mod.rs` | root selector、ext4/FAT UUID 只读身份探测、设备命名、候选排序、附加分区挂载 | `RootSelector`、`read_filesystem_uuid()`、`init_root*()` |
+| `fs/ax-fs-ng/src/root/` | 根卷选择、设备命名、候选排序和附加分区挂载，按注册的后端读取文件系统 UUID | `RootSelector`、`read_filesystem_uuid()`、`init_root*()` |
 | `fs/ax-block/src/volume/` | GPT、MBR/EBR、raw volume 发现 | `scan_volumes()`、`BlockVolume` |
 | `fs/ax-block/src/access.rs` | 卷访问准入、整盘排他和布局重读 | `VolumeLease`、`DiskMaintenance` |
 | `fs/ax-block/src/block/mod.rs` | 文件系统可见 block trait 和 region 裁剪 | `BlockDevice`、`BlockRegion`、`RegionBlockDevice` |
-| `fs/ax-fs-ng/src/fs/mod.rs` | 文件系统工厂和 feature 路由 | `new_from_handle()` |
-| `fs/ax-fs-ng/src/fs/ext4/rsext4/` | `rsext4` 到 VFS 的 adapter | `Ext4Filesystem`、`Inode`、`Ext4Disk` |
-| `fs/rsext4/src/` | ext4 superblock、inode、extent、目录、JBD2 和 block cache | `Ext4FileSystem`、public API |
-| `fs/ax-fs-ng/src/fs/fat/` | `starry-fatfs` 到 VFS 的 adapter 和 seekable disk | `FatFilesystem`、`FatFileNode`、`FatDirNode` |
+| `fs/ax-fs-ng/src/fs/mod.rs` | 校验卷描述符，复用已挂载的文件系统或调用后端挂载 | `new_from_handle()` |
+| `fs/axfs-backends/src/ext4/rsext4/` | `rsext4` 到 VFS 的 adapter | `Ext4Filesystem`、`Inode`、`Ext4Disk` |
+| `fs/rsext4/src/` | ext4 superblock、inode、extent、目录、JBD2 和 block cache | `Ext4`、`Ext4Session` |
+| `fs/axfs-backends/src/fat/` | `starry-fatfs` 到 VFS 的 adapter 和 seekable disk | `FatFilesystem`、`FatFileNode`、`FatDirNode` |
+| `fs/fatfs/src/` | FAT12、FAT16、FAT32 卷格式化、簇分配和目录读写 | `format_volume()`、`FileSystem`、`Dir`、`File` |
 
 `BlockRegion` 使用半开 LBA 范围 `[start_lba, end_lba)`。`RegionBlockDevice` 在加上物理起始 LBA 前验证 buffer 按逻辑块大小对齐且整个请求位于 region 内，因此具体文件系统看不到相邻分区。
 
@@ -120,7 +121,10 @@ flowchart LR
     Vfs["axfs-ng-vfs"]
     Fs["ax-fs-ng"]
     Block["ax-block"]
+    Backends["axfs-backends"]
     Ext4["rsext4"]
+    Fat["starry-fatfs"]
+    Host["axbuild"]
     Rdif["rdif-block"]
     Caps["dma-api / irq-framework / ax-sync"]
     Runtime["ArceOS ax-runtime"]
@@ -128,7 +132,11 @@ flowchart LR
     Api["ArceOS API / axstd"]
 
     Fs --> Vfs
-    Fs --> Ext4
+    Backends --> Fs
+    Backends --> Ext4
+    Backends --> Fat
+    Host --> Fat
+    Runtime --> Backends
     Fs --> Block
     Block --> Rdif
     Block --> Caps

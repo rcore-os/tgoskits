@@ -55,12 +55,16 @@ impl DistributorOperations {
     }
 }
 
+/// Optional hypervisor-interface register bases for a GICv2 controller.
 pub struct HyperAddress {
+    /// Base address of the GICv2 hypervisor control (`GICH`) register block.
     pub gich: VirtAddr,
+    /// Base address of the GICv2 virtual CPU interface (`GICV`) block.
     pub gicv: VirtAddr,
 }
 
 impl HyperAddress {
+    /// Creates a hypervisor-interface address pair from its mapped bases.
     pub fn new(gich: VirtAddr, gicv: VirtAddr) -> Self {
         Self { gich, gicv }
     }
@@ -109,10 +113,12 @@ impl Gic {
         unsafe { &*(self.gicd.as_ptr()) }
     }
 
+    /// Returns the CPU-interface (`GICC`) base address supplied at construction.
     pub fn gicc_addr(&self) -> VirtAddr {
         self.gicc
     }
 
+    /// Returns the Distributor (`GICD`) base address supplied at construction.
     pub fn gicd_addr(&self) -> VirtAddr {
         self.gicd
     }
@@ -127,10 +133,16 @@ impl Gic {
         }
     }
 
+    /// Returns the implemented INTID count derived from `GICD_TYPER`.
+    ///
+    /// The value is `(GICD_TYPER.ITLinesNumber + 1) * 32`, matching the
+    /// number of interrupt IDs covered by the Distributor's interrupt-ID
+    /// registers.
     pub fn max_intid(&self) -> u32 {
         self.gicd().max_spi_num()
     }
 
+    /// Returns a GICv2 CPU-interface handle backed by this instance's mappings.
     pub fn cpu_interface(&self) -> CpuInterface {
         CpuInterface {
             gicd: self.gicd.as_ptr(),
@@ -138,6 +150,7 @@ impl Gic {
         }
     }
 
+    /// Returns a hypervisor-interface handle when `Gic::new` received `HyperAddress`.
     pub fn hypervisor_interface(&self) -> Option<HypervisorInterface> {
         self.gich.as_ref().map(|h| HypervisorInterface {
             gich: h.gich,
@@ -226,6 +239,11 @@ impl Gic {
         self.gicd().IPRIORITYR[index].set(priority);
     }
 
+    /// Reads the eight-bit priority of `id` from `GICD_IPRIORITYR`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is outside the implemented priority register array.
     pub fn get_priority(&self, id: IntId) -> u8 {
         let index = id.to_u32() as usize;
         assert!(
@@ -259,6 +277,11 @@ impl Gic {
         }
     }
 
+    /// Reads the target-CPU mask for an SPI from `GICD_ITARGETSR`.
+    ///
+    /// # Panics
+    ///
+    /// Panics for SGIs or PPIs, or when `id` exceeds the target-register array.
     pub fn get_target_cpu(&self, id: IntId) -> TargetList {
         assert!(
             !id.is_private(),
@@ -303,6 +326,10 @@ impl Gic {
         );
     }
 
+    /// Marks interrupt `id` as active or inactive.
+    ///
+    /// Writes `GICD_ISACTIVER` when `active` is true and `GICD_ICACTIVER`
+    /// otherwise. Panics if `id` indexes past the implemented registers.
     pub fn set_active(&self, id: IntId, active: bool) {
         if active {
             self.gicd().ISACTIVER.set_irq_bit(id.into());
@@ -311,10 +338,15 @@ impl Gic {
         }
     }
 
+    /// Returns whether interrupt `id` is active in `GICD_ISACTIVER`.
     pub fn is_active(&self, id: IntId) -> bool {
         self.gicd().ISACTIVER.get_irq_bit(id.into())
     }
 
+    /// Marks interrupt `id` as pending or clears its pending state.
+    ///
+    /// Writes `GICD_ISPENDR` when `pending` is true and `GICD_ICPENDR`
+    /// otherwise. Panics if `id` indexes past the implemented registers.
     pub fn set_pending(&self, id: IntId, pending: bool) {
         if pending {
             self.gicd().ISPENDR.set_irq_bit(id.into());
@@ -323,31 +355,46 @@ impl Gic {
         }
     }
 
+    /// Returns whether interrupt `id` is pending in `GICD_ISPENDR`.
     pub fn is_pending(&self, id: IntId) -> bool {
         self.gicd().ISPENDR.get_irq_bit(id.into())
     }
 
+    /// Borrows the hypervisor-interface handle when one was supplied at construction.
     pub fn gich_ref(&self) -> Option<&HypervisorInterface> {
         self.gich.as_ref()
     }
 
+    /// Returns the raw `GICD_IIDR` implementer identification word.
     pub fn iidr_raw(&self) -> u32 {
         self.gicd().IIDR.get()
     }
 
+    /// Returns the raw `GICD_TYPER` controller type and capability word.
     pub fn typer_raw(&self) -> u32 {
         self.gicd().TYPER.get()
     }
 
+    /// Configures interrupt `id` as edge- or level-triggered in `GICD_ICFGR`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is outside the implemented configuration registers.
     pub fn set_cfg(&self, id: IntId, cfg: Trigger) {
         self.gicd().set_cfg(id, cfg);
     }
 
+    /// Reads the trigger configuration of `id` from `GICD_ICFGR`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is outside the implemented configuration registers.
     pub fn get_cfg(&self, id: IntId) -> Trigger {
         self.gicd().get_cfg(id)
     }
 }
 
+/// Destination selection for a GICv2 software-generated interrupt.
 #[derive(Debug, Clone, Copy)]
 pub enum SGITarget {
     /// Forward to CPUs listed in CPUTargetList (cpu mask)
@@ -358,6 +405,7 @@ pub enum SGITarget {
     Current,
 }
 
+/// Eight-bit GICv2 target mask used for SPI routing and SGI delivery.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct TargetList(u8);
@@ -387,15 +435,22 @@ impl TargetList {
         Self(raw)
     }
 
+    /// Adds CPU-interface index `cpu` to the target mask.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `cpu` is outside `0..=7`.
     pub fn add(&mut self, cpu: usize) {
         assert!(cpu < 8, "Invalid CPU Interface: {cpu}");
         self.0 |= 1 << cpu; // Set bit for the target CPU
     }
 
+    /// Returns the raw eight-bit target mask.
     pub const fn as_u8(&self) -> u8 {
         self.0
     }
 
+    /// Iterates over the set CPU-interface indices in ascending order.
     pub fn cpu_id_list(&self) -> impl Iterator<Item = usize> {
         (0..8).filter(move |i| (self.0 & (1 << i)) != 0)
     }
@@ -738,13 +793,25 @@ mod cpu_target_map_tests {
         );
     }
 }
+/// Decoded result of a GICv2 interrupt acknowledgement.
 #[derive(Debug, Clone, Copy)]
 pub enum Ack {
-    SGI { intid: IntId, cpu_id: usize },
+    /// Acknowledged interrupt is an SGI with a source CPU-interface ID.
+    SGI {
+        /// Acknowledged SGI number (`0..=15`).
+        intid: IntId,
+        /// Source CPU-interface ID from `GICC_IAR.CPUID`.
+        cpu_id: usize,
+    },
+    /// Acknowledged interrupt is a non-SGI INTID.
     Other(IntId),
 }
 
 impl Ack {
+    /// Returns whether this is a non-SGI acknowledgement with a special INTID.
+    ///
+    /// Special INTIDs are 1020 through 1023; SGI acknowledgements always
+    /// return `false`.
     pub fn is_special(&self) -> bool {
         if let Ack::Other(intid) = self {
             intid.is_special()
@@ -853,6 +920,7 @@ impl CpuInterface {
         };
     }
 
+    /// Returns whether non-secure Group 1 interrupts use two-step EOI.
     pub fn eoi_mode_ns(&self) -> bool {
         self.gicc().CTLR.is_set(gicc::CTLR::EOImodeNS)
     }
@@ -901,6 +969,11 @@ impl CpuInterface {
         self.gicc().PMR.write(gicc::PMR::Priority.val(mask as u32));
     }
 
+    /// Enables or disables a private SGI or PPI through the Distributor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn set_irq_enable(&self, id: IntId, enable: bool) {
         assert!(
             id.is_private(),
@@ -913,6 +986,11 @@ impl CpuInterface {
         }
     }
 
+    /// Returns whether a private SGI or PPI is enabled in `GICD_ISENABLER`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn is_irq_enable(&self, id: IntId) -> bool {
         assert!(
             id.is_private(),
@@ -935,6 +1013,12 @@ impl CpuInterface {
         self.gicd().IPRIORITYR[index].set(priority);
     }
 
+    /// Reads the eight-bit priority of a private SGI or PPI.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt or is outside the priority
+    /// register array.
     pub fn get_priority(&self, id: IntId) -> u8 {
         assert!(
             id.is_private(),
@@ -948,6 +1032,11 @@ impl CpuInterface {
         self.gicd().IPRIORITYR[index].get()
     }
 
+    /// Marks a private SGI or PPI active or inactive.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn set_active(&self, id: IntId, active: bool) {
         assert!(
             id.is_private(),
@@ -960,6 +1049,11 @@ impl CpuInterface {
         }
     }
 
+    /// Returns whether a private SGI or PPI is active.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn is_active(&self, id: IntId) -> bool {
         assert!(
             id.is_private(),
@@ -968,6 +1062,11 @@ impl CpuInterface {
         self.gicd().ISACTIVER.get_irq_bit(id.into())
     }
 
+    /// Marks a private SGI or PPI pending or clears its pending state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn set_pending(&self, id: IntId, pending: bool) {
         assert!(
             id.is_private(),
@@ -980,6 +1079,11 @@ impl CpuInterface {
         }
     }
 
+    /// Returns whether a private SGI or PPI is pending.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn is_pending(&self, id: IntId) -> bool {
         assert!(
             id.is_private(),
@@ -1006,19 +1110,31 @@ impl CpuInterface {
         );
     }
 
+    /// Configures a private SGI or PPI as edge- or level-triggered.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn set_cfg(&self, id: IntId, trigger: Trigger) {
         self.gicd().set_cfg(id, trigger);
     }
 
+    /// Reads the trigger configuration of a private SGI or PPI.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not a private interrupt.
     pub fn get_cfg(&self, id: IntId) -> Trigger {
         self.gicd().get_cfg(id)
     }
 
+    /// Returns a lightweight handle for trap-context CPU-interface operations.
     pub const fn trap_operations(&self) -> TrapOp {
         TrapOp::new(self.gicc as *mut u8)
     }
 }
 
+/// Lightweight GICv2 CPU-interface handle used from trap context.
 pub struct TrapOp {
     gicc: *mut CpuInterfaceReg,
 }
@@ -1035,6 +1151,7 @@ impl TrapOp {
         unsafe { &*self.gicc }
     }
 
+    /// Returns whether `GICC_CTLR.EOImodeNS` selects two-step non-secure EOI.
     pub fn eoi_mode_ns(&self) -> bool {
         self.gicc().CTLR.is_set(gicc::CTLR::EOImodeNS)
     }
@@ -1113,6 +1230,7 @@ impl HypervisorInterface {
         gich.APR.set(0);
     }
 
+    /// Returns the non-null pointer to the GICV register block.
     pub fn gicv_address(&self) -> NonNull<u8> {
         unsafe { NonNull::new_unchecked(self.gicv as *mut u8) }
     }
@@ -1368,6 +1486,10 @@ impl HypervisorInterface {
         (self.gich().ELRSR0.get(), self.gich().ELRSR1.get())
     }
 
+    /// Acknowledges a virtual interrupt through `GICV_AIAR`.
+    ///
+    /// Returns `None` when the read INTID is 1023, indicating no pending
+    /// virtual interrupt.
     pub fn gicv_aiar(&self) -> Option<Ack> {
         let data = self.gicv().AIAR.extract();
         let id = data.read(gicc::AIAR::InterruptID);
@@ -1378,12 +1500,18 @@ impl HypervisorInterface {
     }
 }
 
+/// Virtual interrupt state programmed into a GICH list register.
 #[derive(Debug, Clone, Copy)]
 pub struct VirtualInterruptConfig {
+    /// Virtual INTID delivered to the guest.
     pub virtual_id: IntId,
+    /// Eight-bit virtual priority; higher implemented bits carry priority.
     pub priority: u8,
+    /// Pending and active state encoded in the list register.
     pub state: VirtualInterruptState,
+    /// Selects Group 1 when true and Group 0 when false.
     pub group1: bool,
+    /// Hardware- or software-interrupt backing used by the list register.
     pub interrupt_type: VirtualInterruptType,
 }
 
@@ -1446,11 +1574,16 @@ impl VirtualInterruptConfig {
 pub enum VirtualInterruptType {
     /// Software interrupt - uses CPU ID and optional EOI maintenance
     Software {
+        /// Source CPU-interface ID, encoded only for virtual SGIs.
         cpu_id: Option<usize>,
+        /// Requests an EOI maintenance interrupt on virtual deactivation.
         eoi_maintenance: bool,
     },
     /// Hardware interrupt - uses physical interrupt ID
-    Hardware { physical_id: u32 },
+    Hardware {
+        /// Physical INTID associated with the hardware-backed virtual interrupt.
+        physical_id: u32,
+    },
 }
 
 impl VirtualInterruptType {
@@ -1478,11 +1611,16 @@ impl VirtualInterruptType {
     }
 }
 
+/// Pending and active state encoded in a GICH list register.
 #[derive(Debug, Clone, Copy)]
 pub enum VirtualInterruptState {
+    /// No interrupt is present in the list register.
     Invalid          = 0,
+    /// Interrupt is pending but not active.
     Pending          = 1,
+    /// Interrupt is active but not pending.
     Active           = 2,
+    /// Interrupt is both pending and active.
     PendingAndActive = 3,
 }
 

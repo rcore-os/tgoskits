@@ -34,17 +34,11 @@ struct writer {
     int failed_errno;
 };
 
-static char *read_control(void) {
-    int fd = open(CONTROL, O_RDONLY);
-    if (fd < 0) {
-        printf("open %s: %s\n", CONTROL, strerror(errno));
-        return NULL;
-    }
+static char *read_remaining(int fd) {
     size_t cap = 1 << 16, len = 0;
     char *buf = malloc(cap + 1);
     for (;;) {
         if (buf == NULL) {
-            close(fd);
             printf("out of memory reading %s\n", CONTROL);
             return NULL;
         }
@@ -52,7 +46,6 @@ static char *read_control(void) {
         if (n < 0) {
             printf("read %s: %s\n", CONTROL, strerror(errno));
             free(buf);
-            close(fd);
             return NULL;
         }
         if (n == 0) {
@@ -64,9 +57,19 @@ static char *read_control(void) {
             buf = realloc(buf, cap + 1);
         }
     }
-    close(fd);
     buf[len] = '\0';
     return buf;
+}
+
+static char *read_control(void) {
+    int fd = open(CONTROL, O_RDONLY);
+    if (fd < 0) {
+        printf("open %s: %s\n", CONTROL, strerror(errno));
+        return NULL;
+    }
+    char *text = read_remaining(fd);
+    close(fd);
+    return text;
 }
 
 /* Selects the first callsite and builds "file <path> line <n> +p/-p". */
@@ -183,13 +186,38 @@ static int expect_flag(const char *cmd, int expected) {
     return 0;
 }
 
+/* An independent reader refreshes its view after the write. A duplicate
+ * continues the original snapshot at the shared file position. */
+static int check_snapshot(void) {
+    char *before = read_control();
+    int fd = open(CONTROL, O_RDONLY);
+    int copy = fd >= 0 ? dup(fd) : -1;
+    int failed = 1;
+    char first;
+    if (before && copy >= 0 && read(fd, &first, 1) == 1 && first == before[0] &&
+        expect_flag(enable_cmd, 1) == 0) {
+        char *rest = read_remaining(copy);
+        failed = !rest || strcmp(rest, before + 1) != 0;
+        free(rest);
+    }
+    if (failed)
+        printf("duplicate did not retain the original control snapshot and position\n");
+    if (copy >= 0)
+        close(copy);
+    if (fd >= 0)
+        close(fd);
+    free(before);
+    return failed;
+}
+
 int main(void) {
     int failures = 0;
 
     if (choose_site() != 0) {
         return 1;
     }
-    failures += expect_flag(enable_cmd, 1);
+    failures += expect_flag(disable_cmd, 0);
+    failures += check_snapshot();
     failures += expect_flag(disable_cmd, 0);
 
     struct writer writers[CONCURRENT_WRITERS] = {0};

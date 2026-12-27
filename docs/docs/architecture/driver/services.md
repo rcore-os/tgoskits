@@ -55,7 +55,7 @@ take 成功后注册包装可能为空，原 `Device<T>` 不再代表可以取�
 | `table_kind`、`bootable` | 分区表类型与启动标志 |
 | `partuuid`、`partlabel` | 可选 UUID 和分区标签 |
 
-[`fs/ax-fs-ng/src/root/mod.rs`](../../../../fs/ax-fs-ng/src/root/mod.rs) 的 `RootSelector` 解析启动参数，`VolumeReader` 限制区域访问。选择根卷和识别文件系统不属于控制器 probe，也不属于 `ax-driver` 的分区服务。
+[`fs/ax-fs-ng/src/root/mod.rs`](https://github.com/rcore-os/tgoskits/blob/dev/fs/ax-fs-ng/src/root/mod.rs) 的 `RootSelector` 解析启动参数，`VolumeReader` 限制区域访问。选择根卷和识别文件系统不属于控制器 probe，也不属于 `ax-driver` 的分区服务。
 
 ## 3. 字节、帧与连接服务
 

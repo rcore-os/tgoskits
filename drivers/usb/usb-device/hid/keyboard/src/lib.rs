@@ -1,3 +1,5 @@
+//! USB HID boot-keyboard event decoding for bare-metal targets.
+
 #![no_std]
 
 extern crate alloc;
@@ -21,9 +23,19 @@ use usb_if::{
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyEvent {
     /// 按键按下事件
-    KeyDown { key: Key, modifiers: Modifiers },
+    KeyDown {
+        /// The key that transitioned to the pressed state.
+        key: Key,
+        /// Modifier keys active in the report that reported the press.
+        modifiers: Modifiers,
+    },
     /// 按键释放事件
-    KeyUp { key: Key, modifiers: Modifiers },
+    KeyUp {
+        /// The key that transitioned to the released state.
+        key: Key,
+        /// Modifier keys active in the preceding report.
+        modifiers: Modifiers,
+    },
 }
 
 /// USB HID 键盘扫描码到 Key 的映射
@@ -122,6 +134,7 @@ fn scancode_to_key(scancode: u8) -> Option<Key> {
     }
 }
 
+/// Stateful USB HID keyboard driver owning its device, interface, and interrupt endpoint.
 pub struct KeyBoard {
     _device: Device,
     _interface_session: InterfaceSession,

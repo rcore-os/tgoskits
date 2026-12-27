@@ -11,12 +11,16 @@ const DESC_CHAIN: u32 = 1 << 4;
 const DESC_END_RING: u32 = 1 << 5;
 const DESC_OWN: u32 = 1 << 31;
 
+/// Required alignment in bytes for the Phytium IDMAC descriptor ring.
 pub const IDMAC_DESC_ALIGN: usize = 32;
+/// Size in bytes of one Phytium IDMAC hardware descriptor.
 pub const IDMAC_DESC_SIZE: usize = core::mem::size_of::<IdmacDesc>();
 pub const IDMAC_DESC_MAX_BYTES: usize = 4096;
 pub const IDMAC_RING_BYTES: usize = 4096;
 pub const IDMAC_RING_DESC_COUNT: usize = IDMAC_RING_BYTES / IDMAC_DESC_SIZE;
+/// Maximum payload size in bytes addressable by the controller-lifetime ring.
 pub const IDMAC_MAX_TRANSFER_SIZE: usize = IDMAC_RING_DESC_COUNT * IDMAC_DESC_MAX_BYTES;
+/// Maximum number of 512-byte blocks available in one IDMAC transfer.
 pub const IDMAC_MAX_BLOCKS: u32 = (IDMAC_MAX_TRANSFER_SIZE / BLOCK_SIZE) as u32;
 pub(crate) const IDMAC_BUFFER_ALIGN: u64 = 4;
 

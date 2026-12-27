@@ -15,9 +15,14 @@ pub type TimeStamp = u64;
 /// Error types for OSAL operations
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsalError {
+    /// A memory allocation request could not be satisfied.
     OutOfMemory,
+    /// An OSAL argument was null, misaligned, or outside its valid range.
     InvalidParameter,
+    /// A bounded OSAL wait elapsed before the condition became ready.
     TimeoutError,
+    /// An underlying device or platform operation failed.
     DeviceError,
+    /// The requested OSAL operation is unavailable on this platform.
     NotSupported,
 }

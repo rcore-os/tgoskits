@@ -41,6 +41,11 @@
 /* 隔离挂载树路径 — 唯一, 不与根挂载或其他测试的字符串重合。*/
 #define REG26_SRC "/reg26_src"
 #define REG26_BND "/reg26_bnd"
+#define MAGIC_BND "/tmp/mountinfo_mgc_bind"
+
+#ifndef MS_MGC_VAL
+#define MS_MGC_VAL 0xC0ED0000UL
+#endif
 
 typedef struct {
     int have_line; /* 找到 mount_point == "/" 的行 */
@@ -489,5 +494,25 @@ int main(void)
 
     check_mountinfo_poll_at_alternate_proc_mount();
 
-    TEST_DONE(68);
+    /* Legacy MS_MGC_VAL (0xC0ED0000) shares bits 18/19 with MS_PRIVATE|MS_SLAVE.
+     * Linux path_mount() discards the upper-16 magic before parsing flags. */
+    {
+        char line[1024] = "";
+        rmdir(MAGIC_BND);
+        mkdir(MAGIC_BND, 0755);
+        errno = 0;
+        CHECK(syscall(SYS_mount, MAGIC_BND, MAGIC_BND, NULL,
+                      MS_SILENT | MS_MGC_VAL | MS_BIND | MS_REC, NULL) == 0,
+              "MS_MGC_VAL | MS_BIND | MS_REC succeeds");
+        CHECK(find_line_by_mp(MAGIC_BND, line, sizeof line),
+              "MS_MGC_VAL bind mount appears in mountinfo");
+        errno = 0;
+        CHECK(syscall(SYS_mount, NULL, MAGIC_BND, NULL,
+                      MS_PRIVATE | MS_SLAVE, NULL) == -1 && errno == EINVAL,
+              "conflicting MS_PRIVATE | MS_SLAVE still rejected with EINVAL");
+        CHECK(umount(MAGIC_BND) == 0, "umount MS_MGC_VAL bind mount");
+        rmdir(MAGIC_BND);
+    }
+
+    TEST_DONE(72);
 }

@@ -269,6 +269,11 @@ impl Default for MkfsOptions {
     }
 }
 
+/// Creates a fresh ext4 filesystem using the default block and inode geometry.
+///
+/// The device must be exclusively owned by `block_dev`. The operation
+/// overwrites existing filesystem contents and returns errors for unsupported
+/// geometry, insufficient capacity, or failed metadata/durability writes.
 pub fn mkfs<B: BlockIo>(block_dev: &mut Jbd2Dev<B>) -> Ext4Result<()> {
     mkfs_with_options(block_dev, MkfsOptions::default())
 }

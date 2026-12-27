@@ -98,6 +98,7 @@ impl MmioLayout {
     }
 }
 
+/// Memory-mapped NS16550/XScale register-access backend.
 #[derive(Clone)]
 pub struct Mmio {
     base: usize,

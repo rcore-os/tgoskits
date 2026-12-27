@@ -29,10 +29,10 @@ fn function_body<'source>(source: &'source str, signature: &str) -> &'source str
 fn aarch64_percpu_alias_is_normal_shareable_memory() {
     let encode = function_body(AARCH64_PTE, "fn new_page(");
     let normal = encode
-        .split("MemAttributes::Normal | MemAttributes::PerCpu =>")
+        .split("MemoryCache::Normal =>")
         .nth(1)
         .expect("AArch64 must encode normal and CPU-local RAM together")
-        .split("MemAttributes::Uncached")
+        .split("MemoryCache::Uncached")
         .next()
         .unwrap();
 

@@ -1,5 +1,6 @@
-//! Build source guests through the existing ArceOS build pipeline before the host.
+//! Build source guests and prepare case resources before running the host.
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -8,47 +9,92 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use serde::Deserialize;
 
-use crate::context::{AppContext, BuildCliArgs};
+use crate::context::{AppContext, BuildCliArgs, StarryCliArgs};
 
 const GUEST_BUILDS_FILE: &str = "guest-builds.toml";
+const PREPARE_FILE: &str = "prepare.toml";
 /// Environment variable carrying the absolute build target directory to
 /// `host_prepare`.
 const TARGET_DIR_ENV: &str = "AXBUILD_TARGET_DIR";
 
+/// Declarative ArceOS guest build entry in `guest-builds.toml` / `prepare.toml`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArceosBuildSpec {
+    config: PathBuf,
+    #[serde(default)]
+    package: Option<String>,
+    #[serde(default)]
+    smp: Option<usize>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    env_defaults: BTreeMap<String, String>,
+    #[serde(default)]
+    output_bin: Option<String>,
+}
+
+/// Declarative StarryOS guest build entry in `guest-builds.toml` / `prepare.toml`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StarryBuildSpec {
+    config: PathBuf,
+    #[serde(default)]
+    smp: Option<usize>,
+}
+
 /// Optional per-case preparation declared next to a run configuration.
 ///
-/// Both lists are optional: a case may only need source guests, only need
-/// shared resources, or neither.
-#[derive(Deserialize)]
+/// All sections are optional: a case may declare source ArceOS/Starry guests,
+/// shared host resource preparation, or neither.
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GuestBuilds {
     #[serde(default)]
     arceos_build_configs: Vec<PathBuf>,
+    #[serde(default)]
+    arceos_builds: Vec<ArceosBuildSpec>,
+    #[serde(default)]
+    starry_builds: Vec<StarryBuildSpec>,
     /// Resource preparation command, as an argv without a shell. It runs from
     /// the workspace root with [`TARGET_DIR_ENV`] pointing at the build target
     /// directory, and later steps only read its outputs after it succeeded.
     #[serde(default)]
     host_prepare: Option<Vec<String>>,
+    /// Environment variables removed before invoking `host_prepare`.
+    #[serde(default)]
+    host_prepare_unset_env: Vec<String>,
+    /// Optional environment variable name that skips `host_prepare` when set
+    /// to a non-empty, non-zero value.
+    #[serde(default)]
+    host_prepare_skip_env: Option<String>,
 }
 
 pub(crate) async fn prepare(app: &mut AppContext, run_config: &Path) -> anyhow::Result<()> {
+    prepare_with_env(app, run_config, &[]).await
+}
+
+pub(crate) async fn prepare_with_env(
+    app: &mut AppContext,
+    run_config: &Path,
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<()> {
     let Some(builds) = load_guest_builds(run_config)? else {
         return Ok(());
     };
+    let directory = run_config
+        .parent()
+        .context("run configuration has no directory")?;
     run_host_prepare(
         app.workspace_root(),
         app.target_dir(),
         builds.host_prepare.as_deref(),
+        &builds.host_prepare_unset_env,
+        builds.host_prepare_skip_env.as_deref(),
+        extra_env,
     )?;
-    let directory = run_config
-        .parent()
-        .context("run configuration has no directory")?;
     for path in builds.arceos_build_configs {
-        let config = directory.join(path).canonicalize()?;
-        ensure!(
-            config.starts_with(app.workspace_root()),
-            "guest config escapes workspace"
-        );
+        let config = resolve_workspace_config(directory, app.workspace_root(), &path)?;
         let (request, _) = app.prepare_arceos_request_with_input_check(
             BuildCliArgs {
                 config: Some(config),
@@ -70,23 +116,155 @@ pub(crate) async fn prepare(app: &mut AppContext, run_config: &Path) -> anyhow::
         app.build(cargo, request.config_path().map(Path::to_path_buf))
             .await?;
     }
+    for spec in builds.arceos_builds {
+        let config = resolve_workspace_config(directory, app.workspace_root(), &spec.config)?;
+        let (request, _) = app.prepare_arceos_request_with_input_check(
+            BuildCliArgs {
+                config: Some(config),
+                package: spec.package.clone(),
+                smp: spec.smp,
+                ..Default::default()
+            },
+            None,
+            None,
+            |_, fields| {
+                ensure!(
+                    (fields.package || spec.package.is_some()) && fields.target,
+                    "test guest config must declare package and target"
+                );
+                Ok(())
+            },
+        )?;
+        let mut cargo = crate::arceos::build::load_cargo_config(&request, app.workspace_context())?;
+        ensure!(cargo.to_bin, "source guest build must enable to_bin");
+        apply_build_env(&mut cargo.env, &spec.env, &spec.env_defaults);
+        println!("prepare source guest: {}", request.package);
+        let output = app
+            .build(cargo, request.config_path().map(Path::to_path_buf))
+            .await?;
+        if let Some(output_bin) = &spec.output_bin {
+            let source_bin = output.elf_path().with_extension("bin");
+            ensure!(
+                source_bin.is_file(),
+                "expected built guest binary at {}",
+                source_bin.display()
+            );
+            let destination =
+                expand_prepare_path(output_bin, app.workspace_root(), app.target_dir());
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create output directory {}", parent.display())
+                })?;
+            }
+            if source_bin != destination {
+                fs::copy(&source_bin, &destination).with_context(|| {
+                    format!(
+                        "failed to copy guest binary {} to {}",
+                        source_bin.display(),
+                        destination.display()
+                    )
+                })?;
+            }
+        }
+    }
+    for spec in builds.starry_builds {
+        let config = resolve_workspace_config(directory, app.workspace_root(), &spec.config)?;
+        let (request, _) = app.prepare_starry_request(
+            StarryCliArgs {
+                config: Some(config),
+                smp: spec.smp,
+                ..Default::default()
+            },
+            None,
+            None,
+        )?;
+        let cargo = crate::starry::build::load_cargo_config(&request, app.workspace_context())?;
+        println!("prepare starry guest: {}", request.target);
+        let output = app
+            .build(cargo.clone(), request.config_path().map(Path::to_path_buf))
+            .await?;
+        app.prepare_elf_artifact(output.elf_path().to_path_buf(), true)
+            .await?;
+        crate::starry::build::postprocess_starry_artifact(
+            app.workspace_root(),
+            &request,
+            &cargo,
+            &output,
+        )?;
+    }
     Ok(())
 }
 
-/// Reads `guest-builds.toml` next to a run configuration.
+fn resolve_workspace_config(
+    case_dir: &Path,
+    workspace_root: &Path,
+    path: &Path,
+) -> anyhow::Result<PathBuf> {
+    let candidate = if case_dir.join(path).exists() {
+        case_dir.join(path)
+    } else {
+        workspace_root.join(path)
+    };
+    let config = candidate
+        .canonicalize()
+        .with_context(|| format!("failed to resolve guest config {}", candidate.display()))?;
+    ensure!(
+        config.starts_with(workspace_root),
+        "guest config escapes workspace"
+    );
+    Ok(config)
+}
+
+fn apply_build_env(
+    target: &mut std::collections::HashMap<String, String>,
+    explicit: &BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
+) {
+    for (key, value) in defaults {
+        let inherited = std::env::var(key).ok().filter(|v| !v.is_empty());
+        target.insert(key.clone(), inherited.unwrap_or_else(|| value.clone()));
+    }
+    for (key, value) in explicit {
+        target.insert(key.clone(), value.clone());
+    }
+}
+
+fn expand_prepare_path(raw: &str, workspace_root: &Path, target_dir: &Path) -> PathBuf {
+    let expanded = raw
+        .replace("${workspace}", &workspace_root.to_string_lossy())
+        .replace("${target_dir}", &target_dir.to_string_lossy());
+    let path = PathBuf::from(expanded);
+    if path.is_absolute() {
+        path
+    } else {
+        workspace_root.join(path)
+    }
+}
+
+/// Reads `guest-builds.toml` or `prepare.toml` next to a run configuration.
 ///
-/// A case without that file declares no preparation, so the caller continues
+/// A case without either file declares no preparation, so the caller continues
 /// with the build configuration alone.
 fn load_guest_builds(run_config: &Path) -> anyhow::Result<Option<GuestBuilds>> {
     let directory = run_config
         .parent()
         .context("run configuration has no directory")?;
-    let path = directory.join(GUEST_BUILDS_FILE);
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    let guest_path = directory.join(GUEST_BUILDS_FILE);
+    let prepare_path = directory.join(PREPARE_FILE);
+    ensure!(
+        !(guest_path.is_file() && prepare_path.is_file()),
+        "case directory {} must not define both {GUEST_BUILDS_FILE} and {PREPARE_FILE}",
+        directory.display()
+    );
+    let path = if guest_path.is_file() {
+        guest_path
+    } else if prepare_path.is_file() {
+        prepare_path
+    } else {
+        return Ok(None);
     };
+    let contents =
+        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     toml::from_str(&contents)
         .with_context(|| format!("invalid guest build list {}", path.display()))
         .map(Some)
@@ -103,10 +281,21 @@ fn run_host_prepare(
     workspace_root: &Path,
     target_dir: &Path,
     host_prepare: Option<&[String]>,
+    unset_env: &[String],
+    skip_env: Option<&str>,
+    extra_env: &[(&str, String)],
 ) -> anyhow::Result<()> {
     let Some(argv) = host_prepare else {
         return Ok(());
     };
+    if let Some(var) = skip_env
+        && std::env::var(var)
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
+    {
+        println!("skip host_prepare: {var} is set");
+        return Ok(());
+    }
     let (program, args) = argv
         .split_first()
         .context("host_prepare must contain a program and its arguments")?;
@@ -114,10 +303,18 @@ fn run_host_prepare(
     let target_dir = std::path::absolute(target_dir)
         .with_context(|| format!("failed to resolve target dir {}", target_dir.display()))?;
     println!("prepare case resources: {program}");
-    let status = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(workspace_root)
-        .env(TARGET_DIR_ENV, &target_dir)
+        .env(TARGET_DIR_ENV, &target_dir);
+    for key in unset_env {
+        command.env_remove(key);
+    }
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let status = command
         .status()
         .with_context(|| format!("failed to run host_prepare `{program}`"))?;
     if !status.success() {
@@ -155,7 +352,7 @@ mod tests {
         let run_config = root.path().join("qemu-aarch64.toml");
 
         assert!(load_guest_builds(&run_config).unwrap().is_none());
-        run_host_prepare(root.path(), root.path(), None).unwrap();
+        run_host_prepare(root.path(), root.path(), None, &[], None, &[]).unwrap();
         assert!(
             fs::read_dir(root.path()).unwrap().next().is_none(),
             "a case that declares nothing must not run anything"
@@ -228,7 +425,15 @@ mod tests {
         let run_config = workspace.join("qemu-aarch64.toml");
         let builds = load_guest_builds(&run_config).unwrap().unwrap();
 
-        run_host_prepare(&workspace, &target_dir, builds.host_prepare.as_deref()).unwrap();
+        run_host_prepare(
+            &workspace,
+            &target_dir,
+            builds.host_prepare.as_deref(),
+            &builds.host_prepare_unset_env,
+            builds.host_prepare_skip_env.as_deref(),
+            &[],
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read_to_string(workspace.join("target-dir.txt")).unwrap(),
@@ -270,6 +475,9 @@ mod tests {
             &workspace,
             &workspace.join("target"),
             builds.host_prepare.as_deref(),
+            &builds.host_prepare_unset_env,
+            builds.host_prepare_skip_env.as_deref(),
+            &[],
         )
         .unwrap_err();
 
@@ -278,6 +486,45 @@ mod tests {
         assert_eq!(
             fs::read(workspace.join("resources.bin")).unwrap(),
             b"partial"
+        );
+    }
+
+    #[test]
+    fn load_guest_builds_accepts_prepare_toml_and_rejects_both_files() {
+        let root = tempdir().unwrap();
+        let run_config = root.path().join("qemu-aarch64.toml");
+        fs::write(
+            root.path().join(PREPARE_FILE),
+            "host_prepare = [\"true\"]\nhost_prepare_unset_env = [\"CC\"]\n",
+        )
+        .unwrap();
+        let builds = load_guest_builds(&run_config).unwrap().unwrap();
+        assert_eq!(
+            builds.host_prepare.as_deref(),
+            Some(&["true".to_string()][..])
+        );
+        assert_eq!(builds.host_prepare_unset_env, vec!["CC"]);
+
+        fs::write(
+            root.path().join(GUEST_BUILDS_FILE),
+            "arceos_build_configs = []\n",
+        )
+        .unwrap();
+        let err = load_guest_builds(&run_config).unwrap_err();
+        assert!(err.to_string().contains("must not define both"));
+    }
+
+    #[test]
+    fn expand_prepare_path_substitutes_workspace_and_target_dir() {
+        let ws = Path::new("/ws");
+        let target = Path::new("/ws/custom-target");
+        assert_eq!(
+            expand_prepare_path("${target_dir}/foo.bin", ws, target),
+            PathBuf::from("/ws/custom-target/foo.bin")
+        );
+        assert_eq!(
+            expand_prepare_path("${workspace}/bar.bin", ws, target),
+            PathBuf::from("/ws/bar.bin")
         );
     }
 }

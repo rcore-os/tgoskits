@@ -14,7 +14,7 @@ impl TaskSystem {
             return Ok(false);
         }
         self.ensure_owner_cpu_online(&cpu)?;
-        if !self.root_domain.has_idle_pull_source() {
+        if !self.domain_of_cpu(cpu.owner()).has_idle_pull_source() {
             cpu.as_mut().reset_idle_pull_scan();
             return Ok(false);
         }
@@ -35,7 +35,7 @@ impl TaskSystem {
         }
         let target = cpu.owner();
         let source = self
-            .root_domain
+            .domain_of_cpu(target)
             .find_idle_pull_source(target, cpu.idle_pull_visited());
         let Some((source, class)) = source else {
             target_remote.cancel_idle_pull(reservation);
@@ -72,11 +72,15 @@ impl TaskSystem {
     /// them to source owners. Source and target runqueues remain private to
     /// their owners; a failed or stale request ends this NOHZ pass instead of
     /// kicking the target into an immediate retry loop.
-    pub(in crate::sched::system::task_system) fn request_fair_nohz_idle_pulls(&self) -> bool {
+    pub(in crate::sched::system::task_system) fn request_fair_nohz_idle_pulls(
+        &self,
+        owner: CpuId,
+    ) -> bool {
         let mut requested = false;
-        for (index, target_remote) in self.cpu_remotes.iter().enumerate() {
-            let target = CpuId::new(index as u32);
-            if !self.root_domain.fair_nohz_idle_target(target)
+        let domain = self.domain_of_cpu(owner);
+        for target_remote in domain.runqueues() {
+            let target = target_remote.owner();
+            if !domain.fair_nohz_idle_target(target)
                 || !target_remote.accepts_placement()
                 || !target_remote.is_scheduler_ready()
             {
@@ -97,7 +101,7 @@ impl TaskSystem {
             IdlePullReservation::AlreadyPending => return true,
             IdlePullReservation::Busy => return false,
         };
-        if !self.root_domain.fair_nohz_idle_target(target)
+        if !self.domain_of_cpu(target).fair_nohz_idle_target(target)
             || !target_remote.accepts_placement()
             || !target_remote.is_scheduler_ready()
         {
@@ -105,7 +109,7 @@ impl TaskSystem {
             return false;
         }
         let Some(source) = self
-            .root_domain
+            .domain_of_cpu(target)
             .find_unvisited_fair_idle_pull_source(target)
         else {
             target_remote.cancel_idle_pull(reservation);
@@ -152,8 +156,14 @@ impl TaskSystem {
         class: Option<SchedulingClass>,
     ) -> Result<Option<ThreadId>, TaskError> {
         if !class.map_or_else(
-            || self.root_domain.cpu_has_rt_deadline_overload(cpu.owner()),
-            |class| self.root_domain.cpu_has_overload(cpu.owner(), class),
+            || {
+                self.domain_of_cpu(cpu.owner())
+                    .cpu_has_rt_deadline_overload(cpu.owner())
+            },
+            |class| {
+                self.domain_of_cpu(cpu.owner())
+                    .cpu_has_overload(cpu.owner(), class)
+            },
         ) {
             return Ok(None);
         }

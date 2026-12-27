@@ -28,12 +28,15 @@ use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv4Cidr};
 pub struct InterfaceId(u32);
 
 impl InterfaceId {
+    /// Stable interface identifier assigned to the loopback interface.
     pub const LOOPBACK: Self = Self(1);
 
+    /// Creates an interface identifier from its raw numeric value.
     pub const fn new(raw: u32) -> Self {
         Self(raw)
     }
 
+    /// Returns the raw numeric identifier.
     pub const fn get(self) -> u32 {
         self.0
     }
@@ -56,7 +59,9 @@ impl InterfaceId {
 /// Network interface kind.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum InterfaceKind {
+    /// Software loopback interface carrying local IP traffic.
     Loopback,
+    /// Ethernet network interface carrying link-layer frames.
     Ethernet,
     /// Layer-3 `/dev/net/tun` interface carrying bare IP packets.
     Tun,
@@ -75,12 +80,19 @@ bitflags::bitflags! {
     /// Runtime interface flags.
     #[derive(Debug, Clone, Copy, Eq, PartialEq)]
     pub struct InterfaceFlags: u32 {
+        /// Interface is administratively up (`IFF_UP`).
         const UP = 1 << 0;
+        /// Interface link is operational (`IFF_RUNNING`).
         const RUNNING = 1 << 1;
+        /// Interface is a loopback device (`IFF_LOOPBACK`).
         const LOOPBACK = 1 << 2;
+        /// Interface supports broadcast transmission (`IFF_BROADCAST`).
         const BROADCAST = 1 << 3;
+        /// Interface supports multicast transmission (`IFF_MULTICAST`).
         const MULTICAST = 1 << 4;
+        /// Interface is a point-to-point link (`IFF_POINTOPOINT`).
         const POINTOPOINT = 1 << 5;
+        /// Interface does not use ARP (`IFF_NOARP`).
         const NOARP = 1 << 6;
     }
 }
@@ -88,13 +100,21 @@ bitflags::bitflags! {
 /// Public snapshot of a network interface.
 #[derive(Debug, Clone)]
 pub struct InterfaceInfo {
+    /// Stable interface identifier, also exposed as the Linux ifindex.
     pub id: InterfaceId,
+    /// Public interface name such as `eth0` or `lo`.
     pub name: String,
+    /// Transport kind of the interface.
     pub kind: InterfaceKind,
+    /// Ethernet link-layer address when the interface has one.
     pub mac: Option<EthernetAddress>,
+    /// Current IPv4 address, prefix, and optional gateway.
     pub ipv4: Option<Ipv4InterfaceConfig>,
+    /// IP-layer maximum transmission unit in bytes.
     pub mtu: usize,
+    /// Current runtime interface flags.
     pub flags: InterfaceFlags,
+    /// Route priority metric; lower values are preferred.
     pub metric: u32,
 }
 

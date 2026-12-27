@@ -1,5 +1,10 @@
 use core::{fmt, ops::Range};
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::std_specs::cmp::PartialOrdSpec;
+
 use crate::{MemoryAddr, PhysAddr, VirtAddr};
 
 /// A range of a given memory address type `A`.
@@ -20,6 +25,7 @@ use crate::{MemoryAddr, PhysAddr, VirtAddr};
 /// assert_eq!(range.end, 0x2000);
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct AddrRange<A: MemoryAddr> {
     /// The lower bound of the range (inclusive).
     pub start: A,
@@ -63,29 +69,6 @@ where
             end.into()
         );
         Self { start, end }
-    }
-
-    /// Creates a new address range from the given range.
-    ///
-    /// Returns `None` if `start > end`.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use ax_memory_addr::AddrRange;
-    ///
-    /// let range = AddrRange::try_new(0x1000usize, 0x2000).unwrap();
-    /// assert_eq!(range.start, 0x1000);
-    /// assert_eq!(range.end, 0x2000);
-    /// assert!(AddrRange::try_new(0x2000usize, 0x1000).is_none());
-    /// ```
-    #[inline]
-    pub fn try_new(start: A, end: A) -> Option<Self> {
-        if start <= end {
-            Some(Self { start, end })
-        } else {
-            None
-        }
     }
 
     /// Creates a new address range from the given range without checking the
@@ -144,26 +127,6 @@ where
                 size
             );
         }
-    }
-
-    /// Creates a new address range from the start address and the size.
-    ///
-    /// Returns `None` if `size` is too large and causes overflow during
-    /// evaluating the end address.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use ax_memory_addr::AddrRange;
-    ///
-    /// let range = AddrRange::try_from_start_size(0x1000usize, 0x1000).unwrap();
-    /// assert_eq!(range.start, 0x1000);
-    /// assert_eq!(range.end, 0x2000);
-    /// assert!(AddrRange::try_from_start_size(0x1000usize, usize::MAX).is_none());
-    /// ```
-    #[inline]
-    pub fn try_from_start_size(start: A, size: usize) -> Option<Self> {
-        start.checked_add(size).map(|end| Self { start, end })
     }
 
     /// Creates a new address range from the start address and the size without
@@ -225,24 +188,6 @@ where
         self.end.wrapping_sub_addr(self.start)
     }
 
-    /// Checks if the range contains the given address.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use ax_memory_addr::AddrRange;
-    ///
-    /// let range = AddrRange::new(0x1000usize, 0x2000);
-    /// assert!(!range.contains(0x0fff));
-    /// assert!(range.contains(0x1000));
-    /// assert!(range.contains(0x1fff));
-    /// assert!(!range.contains(0x2000));
-    /// ```
-    #[inline]
-    pub fn contains(self, addr: A) -> bool {
-        self.start <= addr && addr < self.end
-    }
-
     /// Checks if the range contains the given address range.
     ///
     /// # Example
@@ -280,6 +225,140 @@ where
     pub fn contained_in(self, other: Self) -> bool {
         other.contains_range(self)
     }
+}
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl<A> AddrRange<A>
+where
+    A: MemoryAddr,
+{
+    /// Creates a new address range from the given range.
+    ///
+    /// Returns `None` if `start > end`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ax_memory_addr::AddrRange;
+    ///
+    /// let range = AddrRange::try_new(0x1000usize, 0x2000).unwrap();
+    /// assert_eq!(range.start, 0x1000);
+    /// assert_eq!(range.end, 0x2000);
+    /// assert!(AddrRange::try_new(0x2000usize, 0x1000).is_none());
+    /// ```
+    #[inline]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_ordering_consistent::<A>(),
+            ensures
+                #[verifier::proof_note("addr_range_try_new_matches_endpoint_order")]
+                crate::verification::addr_range_try_new_matches_endpoint_order(start, end, ret is Some),
+                ret is Some ==> ret->0.start == start && ret->0.end == end,
+        )
+    )]
+    pub fn try_new(start: A, end: A) -> Option<Self> {
+        let valid = start <= end;
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_addr_le_matches(start, end);
+            assert(valid <==> crate::verification::ordering_is_le(start.partial_cmp_spec(&end)));
+        }
+        if valid {
+            Some(Self { start, end })
+        } else {
+            None
+        }
+    }
+    /// Creates a new address range from the start address and the size.
+    ///
+    /// Returns `None` if `size` is too large and causes overflow during
+    /// evaluating the end address.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ax_memory_addr::AddrRange;
+    ///
+    /// let range = AddrRange::try_from_start_size(0x1000usize, 0x1000).unwrap();
+    /// assert_eq!(range.start, 0x1000);
+    /// assert_eq!(range.end, 0x2000);
+    /// assert!(AddrRange::try_from_start_size(0x1000usize, usize::MAX).is_none());
+    /// ```
+    #[inline]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_conversion_consistent::<A>(),
+            ensures
+                #[verifier::proof_note("addr_range_try_from_start_size_checks_overflow")]
+                crate::verification::addr_range_try_from_start_size_accepts(
+                    crate::verification::addr_to_usize(start), size, ret is Some
+                ),
+                ret is Some ==> ret->0.start == start,
+                ret is Some ==> crate::verification::addr_range_try_from_start_size_end(
+                    crate::verification::addr_to_usize(start),
+                    size,
+                    crate::verification::addr_to_usize(ret->0.end),
+                ),
+        )
+    )]
+    pub fn try_from_start_size(start: A, size: usize) -> Option<Self> {
+        let start_usize: usize = start.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(start_usize as int == crate::verification::addr_to_usize(start));
+        }
+        let end_usize = start_usize.checked_add(size)?;
+        let end: A = end_usize.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(end == crate::verification::usize_to_addr::<A>(end_usize));
+            assert(crate::verification::addr_to_usize(end) == end_usize as int);
+        }
+        Some(Self { start, end })
+    }
+
+    /// Checks if the range contains the given address.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ax_memory_addr::AddrRange;
+    ///
+    /// let range = AddrRange::new(0x1000usize, 0x2000);
+    /// assert!(!range.contains(0x0fff));
+    /// assert!(range.contains(0x1000));
+    /// assert!(range.contains(0x1fff));
+    /// assert!(!range.contains(0x2000));
+    /// ```
+    #[inline]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_ordering_consistent::<A>(),
+            ensures
+                #[verifier::proof_note("addr_range_membership_and_overlap_match_set_semantics")]
+                crate::verification::addr_range_contains_matches_membership(
+                    self.start, self.end, addr, ret
+                ),
+        )
+    )]
+    pub fn contains(self, addr: A) -> bool {
+        let after_start = self.start <= addr;
+        let before_end = addr < self.end;
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_addr_le_matches(self.start, addr);
+            crate::verification::lemma_addr_lt_matches(addr, self.end);
+            assert(after_start <==> crate::verification::ordering_is_le(self.start.partial_cmp_spec(&addr)));
+            assert(before_end <==> crate::verification::ordering_is_lt(addr.partial_cmp_spec(&self.end)));
+        }
+        after_start && before_end
+    }
 
     /// Checks if the range overlaps with the given address range.
     ///
@@ -297,8 +376,28 @@ where
     /// assert!(range.overlaps(addr_range!(0xfffusize..0x2001)));
     /// ```
     #[inline]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_ordering_consistent::<A>(),
+            ensures
+                #[verifier::proof_note("addr_range_membership_and_overlap_match_set_semantics")]
+                crate::verification::addr_range_overlaps_matches_set_semantics(
+                    self.start, self.end, other.start, other.end, ret
+                ),
+        )
+    )]
     pub fn overlaps(self, other: Self) -> bool {
-        self.start < other.end && other.start < self.end
+        let left = self.start.max(other.start);
+        let right = self.end.min(other.end);
+        let result = left < right;
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_addr_lt_matches(left, right);
+            assert(result <==> crate::verification::ordering_is_lt(left.partial_cmp_spec(&right)));
+        }
+        result
     }
 }
 

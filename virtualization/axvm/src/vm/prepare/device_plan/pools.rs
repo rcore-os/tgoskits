@@ -14,7 +14,11 @@ pub(super) fn reserve_guest_memory(
     let mut ranges = config
         .memory_regions()
         .iter()
-        .map(|region| checked_u64_range(region.gpa, region.size, "guest memory"))
+        .filter_map(|request| {
+            request
+                .fixed_gpa()
+                .map(|gpa| checked_u64_range(gpa.as_usize(), request.size_bytes(), "guest memory"))
+        })
         .collect::<AxVmResult<Vec<_>>>()?;
     ranges.sort_by_key(|range| range.start);
 

@@ -5,14 +5,15 @@ use super::*;
 impl TaskSystem {
     pub(in crate::sched::system::task_system) fn select_fair_active_cpu(
         &self,
+        domain: &RootDomain,
         affinity: &CpuSet,
         excluded: Option<CpuId>,
     ) -> Option<CpuId> {
-        self.cpu_remotes
+        domain
+            .runqueues()
             .iter()
-            .enumerate()
-            .filter_map(|(index, remote)| {
-                let cpu = CpuId::new(index as u32);
+            .filter_map(|remote| {
+                let cpu = remote.owner();
                 (Some(cpu) != excluded && remote.accepts_placement() && affinity.contains(cpu))
                     .then(|| (remote.queued_summary(), cpu))
             })
@@ -28,13 +29,14 @@ impl TaskSystem {
     /// task can exist.
     pub(in crate::sched::system::task_system) fn select_fallback_active_cpu(
         &self,
+        domain: &RootDomain,
         affinity: &CpuSet,
         excluded: Option<CpuId>,
     ) -> Option<CpuId> {
-        self.cpu_remotes
+        domain
+            .runqueues()
             .iter()
-            .enumerate()
-            .map(|(index, remote)| (CpuId::new(index as u32), remote))
+            .map(|remote| (remote.owner(), remote))
             .find_map(|(cpu, remote)| {
                 (Some(cpu) != excluded && affinity.contains(cpu) && remote.accepts_placement())
                     .then_some(cpu)
@@ -48,6 +50,7 @@ impl TaskSystem {
         // needs the entity's absolute deadline; callers pass it only for that
         // class so ordinary wakeups do not transfer detached ownership.
         entity: Option<&SchedulingEntity>,
+        domain: &RootDomain,
         affinity: &CpuSet,
         preferred: Option<CpuId>,
         excluded: Option<CpuId>,
@@ -67,14 +70,14 @@ impl TaskSystem {
         }
         let indexed = match policy {
             SchedulePolicy::KernelStop | SchedulePolicy::Fair { .. } => None,
-            SchedulePolicy::Fifo { priority } | SchedulePolicy::RoundRobin { priority, .. } => self
-                .root_domain
-                .find_lowest_rt_cpu(priority, affinity, preferred, accepts),
+            SchedulePolicy::Fifo { priority } | SchedulePolicy::RoundRobin { priority, .. } => {
+                domain.find_lowest_rt_cpu(priority, affinity, preferred, accepts)
+            }
             SchedulePolicy::Deadline(_) => entity
                 .and_then(SchedulingEntity::deadline)
                 .and_then(DeadlineEntity::absolute_deadline_ns)
                 .and_then(|absolute_deadline_ns| {
-                    self.root_domain.find_later_deadline_cpu(
+                    domain.find_later_deadline_cpu(
                         absolute_deadline_ns,
                         affinity,
                         preferred,
@@ -85,14 +88,14 @@ impl TaskSystem {
         let previous = || preferred.filter(|cpu| affinity.contains(*cpu) && accepts(*cpu));
         match policy {
             SchedulePolicy::Fair { .. } => {
-                previous().or_else(|| self.select_fair_active_cpu(affinity, excluded))
+                previous().or_else(|| self.select_fair_active_cpu(domain, affinity, excluded))
             }
             SchedulePolicy::KernelStop
             | SchedulePolicy::Fifo { .. }
             | SchedulePolicy::RoundRobin { .. }
             | SchedulePolicy::Deadline(_) => indexed
                 .or_else(previous)
-                .or_else(|| self.select_fallback_active_cpu(affinity, excluded)),
+                .or_else(|| self.select_fallback_active_cpu(domain, affinity, excluded)),
         }
     }
 
@@ -121,20 +124,16 @@ impl TaskSystem {
                     .get(cpu.as_usize())
                     .is_some_and(|remote| remote.accepts_placement() && remote.is_scheduler_ready())
         };
+        let domain = self.domain_of_cpu(source);
         match policy {
-            SchedulePolicy::Fifo { priority } | SchedulePolicy::RoundRobin { priority, .. } => self
-                .root_domain
-                .find_lowest_rt_cpu(priority, affinity, None, accepts),
+            SchedulePolicy::Fifo { priority } | SchedulePolicy::RoundRobin { priority, .. } => {
+                domain.find_lowest_rt_cpu(priority, affinity, None, accepts)
+            }
             SchedulePolicy::Deadline(_) => entity
                 .deadline()
                 .and_then(DeadlineEntity::absolute_deadline_ns)
                 .and_then(|absolute_deadline_ns| {
-                    self.root_domain.find_later_deadline_cpu(
-                        absolute_deadline_ns,
-                        affinity,
-                        None,
-                        accepts,
-                    )
+                    domain.find_later_deadline_cpu(absolute_deadline_ns, affinity, None, accepts)
                 }),
             SchedulePolicy::KernelStop | SchedulePolicy::Fair { .. } => None,
         }

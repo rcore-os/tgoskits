@@ -1,3 +1,5 @@
+//! Procedural macros for crate-level interfaces and cross-crate implementations.
+
 #![doc = include_str!("../README.md")]
 #![allow(clippy::needless_doctest_main)]
 

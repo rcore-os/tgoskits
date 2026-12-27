@@ -45,7 +45,11 @@ pub(crate) fn handle_write<A: ArchOps>(
     vcpu_id: usize,
     exit: SysRegWriteExit,
 ) -> AxVmResult<VcpuAction<A::Completion, GuestRequest>> {
-    if !services.write_device(&sysreg_access(vcpu_id, exit.addr), exit.value)? {
+    let written = services
+        .write_device(&sysreg_access(vcpu_id, exit.addr), exit.value)?
+        .require_complete()
+        .map_err(|error| AxVmError::device("write guest system register", error))?;
+    if !written {
         return Err(missing_sysreg_error("write", exit.addr));
     }
     Ok(VcpuAction::Reenter(A::Completion::default()))

@@ -22,7 +22,7 @@ use alloc::{boxed::Box, vec::Vec};
 use core::{
     any::Any,
     fmt::{self, Debug},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
 
@@ -34,7 +34,7 @@ use enum_dispatch::enum_dispatch;
 #[cfg(feature = "vsock")]
 use crate::vsock::{VsockAddr, VsockSocket};
 use crate::{
-    NetError, NetResult,
+    InterfaceId, NetError, NetResult,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
     raw::RawSocket,
     tcp::TcpSocket,
@@ -144,12 +144,17 @@ bitflags! {
 pub trait CMsgPayload: Any + Send + Sync {
     /// Duplicate into a fresh payload for peek delivery.
     fn clone_box(&self) -> Box<dyn CMsgPayload>;
+    /// Borrow the payload for protocol-specific inspection.
+    fn as_any(&self) -> &dyn Any;
     /// Recover a `Box<dyn Any>` for owned downcast at the syscall layer.
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync>;
 }
 impl<T: Any + Send + Sync + Clone> CMsgPayload for T {
     fn clone_box(&self) -> Box<dyn CMsgPayload> {
         Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync> {
         self
@@ -169,12 +174,34 @@ pub type CMsgData = Box<dyn CMsgPayload>;
 /// IP ancillary data reported through `recvmsg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpCmsg {
+    /// IPv4 destination and ingress interface for `IP_PKTINFO`.
+    Ipv4PacketInfo {
+        /// The interface captured at admission, or absent if collection was disabled.
+        interface: Option<InterfaceId>,
+        /// The local address selected when the packet entered the receive queue.
+        local_address: Ipv4Addr,
+        /// The actual destination from the received IPv4 header.
+        destination: Ipv4Addr,
+    },
     /// IPv4 hop limit for `IP_RECVTTL`.
     Ipv4Ttl(u8),
     /// IPv4 TOS byte for `IP_RECVTOS`.
     Ipv4Tos(u8),
     /// IPv6 traffic-class byte for `IPV6_RECVTCLASS`.
     Ipv6TrafficClass(u8),
+}
+
+/// Per-message IPv4 source and output-interface selection.
+///
+/// An absent interface retains the socket's output-interface binding. An absent
+/// source explicitly requests route-based selection, even for an address-bound
+/// socket. The selection never changes the socket's persistent bind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ipv4SendPacketInfo {
+    /// Output interface override; this is independent of the source address owner.
+    pub interface: Option<InterfaceId>,
+    /// Explicit local source address; an unspecified address selects it by route.
+    pub source: Option<Ipv4Addr>,
 }
 
 /// Transport-independent socket-level ancillary data reported through
@@ -185,6 +212,24 @@ pub enum SocketCmsg {
     Credentials(UnixCredentials),
     /// Wall-clock receive timestamp requested with `SO_TIMESTAMP`.
     Timestamp(Duration),
+}
+
+/// The validated sender identity to associate with a Unix message.
+#[derive(Debug, Clone)]
+pub enum SendCredentials {
+    /// The current sender, attached when the transport requests credentials.
+    Implicit(UnixCredentials),
+    /// Credentials supplied and authorized by the caller of the transport.
+    Explicit(UnixCredentials),
+}
+
+impl SendCredentials {
+    pub(crate) fn for_peer(&self, receive_credentials: bool) -> Option<&UnixCredentials> {
+        match self {
+            Self::Explicit(credentials) => Some(credentials),
+            Self::Implicit(credentials) => receive_credentials.then_some(credentials),
+        }
+    }
 }
 
 /// Options for sending data to a socket.
@@ -198,8 +243,10 @@ pub struct SendOptions {
     pub flags: SendFlags,
     /// Ancillary control messages.
     pub cmsg: Vec<CMsgData>,
-    /// Real credentials of the task performing this send operation.
-    pub sender_credentials: Option<UnixCredentials>,
+    /// Sender credentials for Unix message delivery.
+    pub sender_credentials: Option<SendCredentials>,
+    /// Validated IPv4 `IP_PKTINFO` source/interface override for one datagram.
+    pub ipv4_packet_info: Option<Ipv4SendPacketInfo>,
 }
 
 /// Options for receiving data from a socket.

@@ -12,6 +12,7 @@ pub mod job;
 #[cfg(all(test, axtest))]
 mod job_axtest;
 pub mod ldisc;
+pub mod packet;
 pub mod termios;
 
 #[repr(C)]
@@ -49,7 +50,7 @@ impl Terminal {
                 ws_ypixel: 0,
             }),
             termios: RawSpinLock::new(Arc::new(termios)),
-            termios_update: Mutex::new(()),
+            termios_update: Mutex::new_initialized(()),
             pty_number: AtomicU32::new(0),
         }
     }

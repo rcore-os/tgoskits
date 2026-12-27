@@ -25,11 +25,12 @@ rootfs contract, topology, affinity, workload execution, and output parsing; it
 does not report representative performance.
 
 ```bash
-for arch in x86_64 aarch64 riscv64 loongarch64; do
-  cargo xtask starry app qemu \
-    -t qemu/ltp-hackbench \
-    --arch "$arch"
-done
+(
+  set -e
+  for arch in x86_64 aarch64 riscv64 loongarch64; do
+    cargo xtask starry app qemu -t qemu/ltp-hackbench --arch "$arch"
+  done
+)
 ```
 
 A successful smoke run emits four `LTP_HACKBENCH_SMOKE` records and ends with
@@ -44,12 +45,15 @@ required. The benchmark variant is kept with the nightly measurement under
 and the payload they build.
 
 ```bash
-set -o pipefail
-cargo xtask starry app qemu \
-  -t benchmark/qemu/ltp-hackbench \
-  --arch x86_64 \
-  --qemu-config qemu-x86_64-benchmark.toml \
-  2>&1 | tee target/ltp-hackbench/current-performance.log
+(
+  set -eo pipefail
+  mkdir -p target/ltp-hackbench
+  cargo xtask starry app qemu \
+    -t benchmark/qemu/ltp-hackbench \
+    --arch x86_64 \
+    --qemu-config qemu-x86_64-benchmark.toml \
+    2>&1 | tee target/ltp-hackbench/current-performance.log
+)
 ```
 
 For both process and thread mode, the benchmark performs one warmup and five
@@ -67,3 +71,10 @@ Structured benchmark output includes `LTP_HACKBENCH_SOURCE`,
 `LTP_HACKBENCH_SPEEDUP`. A complete benchmark ends with exactly one
 `LTP_HACKBENCH_APP_PASSED`. Any smoke or benchmark failure emits
 `LTP_HACKBENCH_APP_FAILED` and exits nonzero.
+
+## 2026-12-11 验证记录
+
+本次测试基于 `dev` 提交 `dec1a7f9573`，在官方开发容器中使用 QEMU 11.1.1 和 LTP 20260529。
+x86_64 冒烟测试分别用 1 个和 4 个 vCPU 运行进程模式和线程模式，四种组合均通过。
+完整测试在 x86_64 MTTCG、4 个 vCPU、512 MiB 内存的配置下通过。
+采样次数和耗时见 [benchmark 记录](../../../../benchmarks/starry/qemu/ltp-hackbench/README.md)。

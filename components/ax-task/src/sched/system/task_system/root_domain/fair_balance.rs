@@ -63,16 +63,14 @@ impl RootDomain {
     }
 
     pub(super) fn fair_nohz_accepts_balancer(&self, target: CpuId) -> bool {
-        self.runqueues
-            .get(target.as_usize())
+        self.remote(target)
             .is_some_and(|remote| remote.accepts_placement() && remote.is_scheduler_ready())
     }
 
     pub(super) fn deliver_fair_nohz_balancer(&self, mut target: Option<CpuId>) {
         while let Some(balancer) = target {
             if self
-                .runqueues
-                .get(balancer.as_usize())
+                .remote(balancer)
                 .is_some_and(|remote| remote.kick_scheduler_work())
             {
                 return;
@@ -97,8 +95,7 @@ impl RootDomain {
     ) -> Option<(CpuId, SchedulingClass)> {
         for class in [RootDomainPushClass::Deadline, RootDomainPushClass::Realtime] {
             let source = self.overload.find_next_class(class, None, target, |cpu| {
-                self.runqueues
-                    .get(cpu.as_usize())
+                self.remote(cpu)
                     .is_some_and(|remote| !visited.contains(cpu) && remote.is_scheduler_ready())
             });
             if let Some(source) = source {
@@ -131,9 +128,8 @@ impl RootDomain {
     ) -> Option<CpuId> {
         self.runqueues
             .iter()
-            .enumerate()
-            .filter_map(|(index, remote)| {
-                let source = CpuId::new(index as u32);
+            .filter_map(|remote| {
+                let source = remote.owner();
                 if source == target
                     || !accepts_source(source)
                     || !remote.accepts_placement()

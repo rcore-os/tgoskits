@@ -1,3 +1,5 @@
+//! Rockchip SoC clock, reset, pin-control, and CPU-frequency drivers.
+
 #![cfg_attr(not(any(windows, unix)), no_std)]
 
 #[macro_use]
@@ -32,11 +34,16 @@ pub use pinctrl::{
 pub use rst::{ResetRockchip, RstId};
 pub use variants::*;
 
+/// Non-null pointer to the start of a mapped MMIO region.
 pub type Mmio = NonNull<u8>;
 
+/// Rockchip SoC family selected when constructing a multi-variant driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocType {
+    /// RK3568 family with clock and reset support; pin control is not implemented.
     Rk3568,
+    /// RK3576 family with clock, reset, and pin-control support.
     Rk3576,
+    /// RK3588 family with clock, reset, pin control, and CPU-frequency support.
     Rk3588,
 }

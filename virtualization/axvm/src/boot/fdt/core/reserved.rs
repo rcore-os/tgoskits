@@ -2,36 +2,52 @@
 
 use std::vec::Vec;
 
-use axvmconfig::{GuestConfig, VmMemMappingType};
 use fdt_edit::Fdt;
 
-use super::device::node_enabled;
+use super::{
+    device::{node_enabled, selector_includes_path},
+    disabled,
+    tree::FdtTree,
+};
 use crate::{AxVmResult, VMMemoryRegion, ax_err_type};
 
-pub(super) fn validate_configured(fdt: &Fdt, config: &GuestConfig) -> AxVmResult {
-    let regions = config
-        .kernel
-        .memory_regions
-        .iter()
-        .filter(|region| region.map_type != VmMemMappingType::MapIdentical)
-        .map(|region| checked_range(region.gpa as u64, region.size as u64))
-        .collect::<AxVmResult<Vec<_>>>()?;
-    // Identity allocations acquire their GPA from the allocator. Only the
-    // runtime check can decide coverage, but malformed reservations fail now.
-    let deferred = config
-        .kernel
-        .memory_regions
-        .iter()
-        .any(|region| region.map_type == VmMemMappingType::MapIdentical);
-    validate(fdt, &regions, deferred)
+/// Validate syntax before allocation. Identity placement has no GPA yet.
+pub(super) fn validate(fdt: &Fdt) -> AxVmResult {
+    visit_static_ranges(fdt, |_, _, _| {})
 }
 
-pub(super) fn validate_allocated(fdt: &Fdt, memory: &[VMMemoryRegion]) -> AxVmResult {
-    let regions = memory
+/// Guest drivers can access a reservation by its firmware address directly.
+/// Keep a static node only if all its ranges belong to granted guest RAM.
+/// Dynamic reservations have no fixed address and are placed by the guest.
+pub(super) fn retain_backed(tree: &mut FdtTree, memory: &[VMMemoryRegion]) -> AxVmResult {
+    let mut regions = memory
         .iter()
         .map(|region| checked_range(region.gpa.as_usize() as u64, region.size() as u64))
         .collect::<AxVmResult<Vec<_>>>()?;
-    validate(fdt, &regions, false)
+    regions.sort_unstable();
+    let mut excluded = Vec::new();
+    let fdt = tree.inner();
+    visit_static_ranges(fdt, |id, start, end| {
+        let mut covered = start;
+        for &(base, limit) in &regions {
+            if base <= covered && covered < limit {
+                covered = limit;
+            }
+        }
+        if covered < end {
+            let path = fdt.path_of(id);
+            info!("omitting {path}: [{start:#x}, {end:#x}) is outside guest RAM");
+            excluded.push(path);
+        }
+    })?;
+    if excluded.is_empty() {
+        return Ok(());
+    }
+    disabled::remove_matching(tree, |path| {
+        excluded
+            .iter()
+            .any(|root| selector_includes_path(root, path))
+    })
 }
 
 fn checked_range(base: u64, size: u64) -> AxVmResult<(u64, u64)> {
@@ -40,7 +56,7 @@ fn checked_range(base: u64, size: u64) -> AxVmResult<(u64, u64)> {
         .ok_or_else(|| ax_err_type!(InvalidData, "firmware memory range overflows"))
 }
 
-fn validate(fdt: &Fdt, regions: &[(u64, u64)], deferred: bool) -> AxVmResult {
+fn visit_static_ranges(fdt: &Fdt, mut visit: impl FnMut(fdt_edit::NodeId, u64, u64)) -> AxVmResult {
     let Some(reserved) = fdt.get_by_path_id("/reserved-memory") else {
         return Ok(());
     };
@@ -73,8 +89,6 @@ fn validate(fdt: &Fdt, regions: &[(u64, u64)], deferred: bool) -> AxVmResult {
     };
     let address_cells = count("#address-cells")?;
     let size_cells = count("#size-cells")?;
-    let mut regions = regions.to_vec();
-    regions.sort_unstable();
     for &id in parent.children() {
         if !node_enabled(fdt, id) {
             continue;
@@ -99,22 +113,7 @@ fn validate(fdt: &Fdt, regions: &[(u64, u64)], deferred: bool) -> AxVmResult {
                 number(&tuple[..address_cells]),
                 number(&tuple[address_cells..]),
             )?;
-            let mut covered = start;
-            for &(base, limit) in &regions {
-                if base <= covered && covered < limit {
-                    covered = limit;
-                }
-            }
-            if covered < end && !deferred {
-                // Memory records are not the complete stage-2 layout: the
-                // passthrough policy may already cover this firmware region.
-                // Keep the declaration without turning it into a new grant.
-                warn!(
-                    "{} [{start:#x}, {end:#x}) is outside recorded guest memory; retaining the \
-                     firmware reservation without adding a mapping",
-                    fdt.path_of(id)
-                );
-            }
+            visit(id, start, end);
         }
     }
     Ok(())

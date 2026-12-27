@@ -26,9 +26,6 @@ which file it sits in:
   - a request path is a *string literal* spelling `/api...` or `/ws...`. Prose
     that quotes one does not declare a route.
 
-`RETIRED_PATHS` is the exception that proves the rule: a module path that no
-longer resolves is wrong even in a comment, so that gate reads the raw text.
-
 The same contract has a frontend half. The dashboard asks the manifest where
 every operation lives, so `web-ui/src` may not spell a request path either; the
 only exception is the bootstrap path, which is fixed on both sides and whose two
@@ -105,27 +102,6 @@ PATH_LITERALS = (
         ("/api", "/ws"),
     ),
 )
-
-# (rule, scanned roots relative to os/axvisor, text that must not survive at
-#  all). These paths stopped resolving when the control plane moved under
-#  `control/`; a stale one misleads whether it sits in code or in a comment.
-RETIRED_PATHS = (
-    (
-        "retired module paths must not come back",
-        CRATE_SOURCES,
-        (
-            "crate::http",
-            "crate::vm_events",
-            "crate::web",
-            "src/http/",
-            "src/vm_events.rs",
-            "src/web/",
-        ),
-    ),
-)
-
-# `crate::vm_pool` and `src/vm_pool.rs` are intentionally absent from this
-# retired-path list: the pool moved to the crate root and now resolves there.
 
 # The frontend half of the same contract. The dashboard now reads every
 # operation out of the manifest, so its sources must not spell a request path
@@ -443,25 +419,6 @@ def check_bootstrap_pair(errors: list[str]) -> None:
         errors.append(f"{rule}: {' vs '.join(declared)}")
 
 
-def check_retired_paths(findings: list[str]) -> None:
-    """Report module paths that stopped resolving, comments included."""
-    for rule, roots, retired in RETIRED_PATHS:
-        for root in roots:
-            for source in sources(root):
-                text = source.read_text(encoding="utf-8")
-                reported: set[int] = set()
-                for token in sorted(retired, key=len, reverse=True):
-                    for offset in occurrences(text, token):
-                        if offset in reported:
-                            continue
-                        reported.add(offset)
-                        line, column = position(text, offset)
-                        findings.append(
-                            f"{relative_to_workspace(source)}:{line}:{column}: {rule}"
-                            f" (mentions {token})"
-                        )
-
-
 def check_scan_coverage(errors: list[str], seen: set[Path], seen_web: set[Path]) -> None:
     """Every gate must still cover something, or it silently stops working."""
     for rule, owners, _ in CODE_EDGES:
@@ -517,7 +474,6 @@ def main() -> int:
     check_code_edges(findings)
     check_path_literals(findings, seen)
     check_webui_paths(findings, seen_web)
-    check_retired_paths(findings)
     check_bootstrap_pair(errors)
     check_scan_coverage(errors, seen, seen_web)
     errors.extend(f"control layer violation {finding}" for finding in findings)

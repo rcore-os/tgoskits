@@ -25,12 +25,100 @@ use crate::{
     host::task::{StagedThread, ThreadHandle},
     identity::VcpuInstance,
     manager::ControlShared,
-    runtime::hvc::GuestRequest,
+    runtime::hvc::{GuestReply, GuestRequestClass},
     services::{RunServices, VcpuWait},
     sync::MutexExt,
     vcpu::VcpuSignals,
     vm::VCpu,
 };
+
+/// What one vCPU task waits for while exactly one control request is
+/// outstanding.
+///
+/// The variant is the whole reply contract: it records whether the request
+/// carried a guest-visible effect that has not happened yet, and it never leaves
+/// this task.
+enum PendingReply {
+    /// The request carries no effect of its own; its failure class decides how a
+    /// failed request ends the vCPU.
+    Plain(GuestRequestClass),
+    /// The request carries a prepared PCI config transition. Only the reply that
+    /// confirms that exact transition may commit `completion`.
+    OwnedConfig(<CurrentArch as ArchOps>::Completion),
+}
+
+/// What the vCPU task does with one observed guest reply.
+enum ReplyOutcome<C> {
+    /// Commit this completion, if any, and re-enter the guest.
+    Commit(Option<C>),
+    /// The guest accepted CPU_OFF.
+    CpuOff,
+    /// The guest accepted a stop; the task leaves the loop.
+    Stopped,
+    /// Nothing guest-visible may be committed; the class decides how the task
+    /// ends.
+    Failed(GuestRequestClass, AxVmError),
+}
+
+/// Maps one observed reply onto the only decision this request allows.
+///
+/// This is the single place that decides what a reply may commit, so a reply
+/// that does not match the outstanding request can never resume the guest with
+/// an effect the control owner did not confirm.
+fn reply_outcome(
+    pending: PendingReply,
+    reply: AxVmResult<GuestReply>,
+) -> ReplyOutcome<<CurrentArch as ArchOps>::Completion> {
+    match (pending, reply) {
+        // A stop ends the vCPU without committing anything, for every request.
+        (_, Ok(GuestReply::Stopped)) => ReplyOutcome::Stopped,
+        // Only this reply commits the held completion, and it is consumed here,
+        // so the effect is committed exactly once.
+        (PendingReply::OwnedConfig(completion), Ok(GuestReply::ConfigWriteCommitted)) => {
+            ReplyOutcome::Commit(Some(completion))
+        }
+        (
+            PendingReply::OwnedConfig(_),
+            Ok(GuestReply::RegisterReturn(_) | GuestReply::RetryInstruction | GuestReply::CpuOff),
+        ) => ReplyOutcome::Failed(
+            GuestRequestClass::OwnedConfigWrite,
+            AxVmError::invalid_state(
+                "observe guest reply",
+                "a request that carries an owned PCI config transition can only be confirmed or \
+                 stopped",
+            ),
+        ),
+        // A request that carries no transition has nothing to confirm, and a
+        // transition request without a held completion is an internal
+        // inconsistency: neither may fall back to an ABI reply.
+        (PendingReply::Plain(_), Ok(GuestReply::ConfigWriteCommitted)) => ReplyOutcome::Failed(
+            GuestRequestClass::FatalFault,
+            AxVmError::invalid_state(
+                "observe guest reply",
+                "the control owner confirmed a transition this request does not carry",
+            ),
+        ),
+        (PendingReply::Plain(GuestRequestClass::OwnedConfigWrite), Ok(_)) => ReplyOutcome::Failed(
+            GuestRequestClass::OwnedConfigWrite,
+            AxVmError::invalid_state(
+                "observe guest reply",
+                "a request that carries an owned transition must hold the completion that only a \
+                 confirmation can commit",
+            ),
+        ),
+        (PendingReply::Plain(_), Ok(GuestReply::RegisterReturn(value))) => {
+            ReplyOutcome::Commit(Some(RegisterCompletion::Return(value).into()))
+        }
+        (PendingReply::Plain(_), Ok(GuestReply::RetryInstruction)) => {
+            ReplyOutcome::Commit(Some(Default::default()))
+        }
+        (PendingReply::Plain(_), Ok(GuestReply::CpuOff)) => ReplyOutcome::CpuOff,
+        (PendingReply::Plain(class), Err(error)) => ReplyOutcome::Failed(class, error),
+        (PendingReply::OwnedConfig(_), Err(error)) => {
+            ReplyOutcome::Failed(GuestRequestClass::OwnedConfigWrite, error)
+        }
+    }
+}
 
 pub(crate) enum VcpuCommand {
     Park {
@@ -104,6 +192,7 @@ pub(crate) struct CpuOnArgs {
 
 pub(crate) struct VcpuTaskOptions {
     pub(crate) cpu_on: Option<CpuOnArgs>,
+    pub(crate) permit: Option<crate::host::task::ExclusiveThreadPermit>,
     pub(crate) schedule_policy: crate::SchedulePolicy,
 }
 
@@ -258,6 +347,7 @@ pub(crate) fn prepare_vcpu_thread(
 ) -> Result<PreparedVcpuThread, (Box<AxVmError>, StartupOwnership)> {
     let VcpuTaskOptions {
         cpu_on,
+        permit,
         schedule_policy,
     } = options;
     let signals = backend.run_state();
@@ -268,7 +358,9 @@ pub(crate) fn prepare_vcpu_thread(
         .as_ref()
         .and_then(|backend| backend.phys_cpu_set());
     let available = crate::percpu::enabled_cpu_mask();
-    let selected = requested_affinity.unwrap_or(available) & available;
+    let selected = requested_affinity
+        .filter(|mask| *mask & available == *mask)
+        .unwrap_or(0);
     if selected == 0 {
         return Err((
             Box::new(AxVmError::invalid_config(
@@ -294,6 +386,9 @@ pub(crate) fn prepare_vcpu_thread(
     .extension(extension)
     .policy(schedule_policy);
     builder = builder.affinity(affinity);
+    if let Some(permit) = permit {
+        builder = builder.exclusive_permit(permit);
+    }
     let task_port = port.clone();
     let task_transfer = transfer.clone();
     let prepared = match builder.prepare(move || {
@@ -370,7 +465,9 @@ fn run_owner(
         backend.with_engine_scope(&entry.decode, &entry.signals, |backend| {
             backend.set_nested_page_table(entry.root)
         })?;
-        backend.with_backend(|backend| CurrentArch::prepare_vcpu(backend, &entry.architecture))
+        backend.with_backend(|backend| {
+            CurrentArch::prepare_vcpu(backend, &entry.architecture, entry.exclusive_cpu)
+        })
     })();
     if let Err(mut error) = initialized {
         backend.rollback_cpu_on();
@@ -403,8 +500,11 @@ fn run_owner(
         services,
         port.signals.clone(),
     );
-    let mut reply: Option<VmOperation<usize>> = None;
-    let mut reply_request = None;
+    let mut reply: Option<VmOperation<GuestReply>> = None;
+    // What this vCPU waits for while exactly one control request is
+    // outstanding. It never leaves this task, and only the reply that matches
+    // it may commit anything.
+    let mut pending_reply: Option<PendingReply> = None;
     let mut reply_action = None;
     let reply_ready = Arc::new(AtomicBool::new(false));
     let waker = Waker::from(Arc::new(ReplyWake {
@@ -418,6 +518,8 @@ fn run_owner(
     });
     // Hardware is initialized, but the control owner has not opened admission.
     let mut parked = true;
+    #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+    let mut last_host_cpu = None;
     let outcome = loop {
         if port.signals.stop_requested() {
             break VcpuExitOutcome::Stopped;
@@ -503,30 +605,24 @@ fn run_owner(
             match Pin::new(pending).poll(&mut context) {
                 Poll::Ready(result) => {
                     reply = None;
-                    let request = reply_request.take().expect("guest reply has its request");
-                    match result {
-                        Ok(0) if matches!(request, GuestRequest::CpuOff { .. }) => {
-                            reply_action = Some(VcpuAction::CpuOff);
-                        }
-                        Ok(0) if matches!(request, GuestRequest::NestedFault { .. }) => {
-                            task.completion = Some(Default::default())
-                        }
-                        Ok(0) if matches!(request, GuestRequest::Reset) => {
-                            break VcpuExitOutcome::Stopped;
-                        }
-                        Ok(value) => {
-                            task.completion = Some(RegisterCompletion::Return(value).into())
-                        }
-                        Err(error) => {
-                            if matches!(request, GuestRequest::NestedFault { .. }) {
+                    let pending = pending_reply.take().expect("guest reply has its request");
+                    match reply_outcome(pending, result) {
+                        ReplyOutcome::Commit(completion) => task.completion = completion,
+                        ReplyOutcome::CpuOff => reply_action = Some(VcpuAction::CpuOff),
+                        ReplyOutcome::Stopped => break VcpuExitOutcome::Stopped,
+                        ReplyOutcome::Failed(class, error) => match class {
+                            // Nothing was published or repaired, so no reply
+                            // value can report it: the vCPU ends instead.
+                            GuestRequestClass::FatalFault | GuestRequestClass::OwnedConfigWrite => {
                                 break VcpuExitOutcome::Fault(error);
                             }
-                            if matches!(request, GuestRequest::Reset) {
-                                break VcpuExitOutcome::Stopped;
+                            GuestRequestClass::Stop => break VcpuExitOutcome::Stopped,
+                            GuestRequestClass::AbiReturn => {
+                                warn!("guest control request failed: {error}");
+                                task.completion =
+                                    Some(RegisterCompletion::Return(usize::MAX).into());
                             }
-                            warn!("guest control request failed: {error}");
-                            task.completion = Some(RegisterCompletion::Return(usize::MAX).into());
-                        }
+                        },
                     }
                 }
                 Poll::Pending => {
@@ -547,6 +643,19 @@ fn run_owner(
             if parked || !task.entry.admission.load(Ordering::Acquire) {
                 port.wait_control(&task.entry);
                 continue;
+            }
+            #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+            {
+                use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+                let cpu = crate::host::task::current_cpu_id();
+                let vm = port.instance.run.vm().vm_id() as u64;
+                let vcpu = port.instance.vcpu_id as u64;
+                if let Some(previous) = last_host_cpu.replace(cpu)
+                    && previous != cpu
+                {
+                    record(Event::VcpuMigration, (vm << 32) | vcpu, previous as u64);
+                }
+                record(Event::VcpuRun, vm, vcpu);
             }
             let result = task
                 .services
@@ -587,6 +696,15 @@ fn run_owner(
                     break VcpuExitOutcome::Fault(error);
                 }
                 let vcpu_id = port.instance.vcpu_id;
+                #[cfg(all(target_arch = "aarch64", feature = "rt-trace"))]
+                {
+                    use ax_std::os::arceos::modules::ax_runtime::rt_trace::{Event, record};
+                    record(
+                        Event::WfiPark,
+                        port.instance.run.vm().vm_id() as u64,
+                        vcpu_id as u64,
+                    );
+                }
                 let result = task.engine.vcpu_mut().with_backend(|backend| {
                     CurrentArch::wait_for_event(
                         backend,
@@ -599,10 +717,27 @@ fn run_owner(
                     break VcpuExitOutcome::Fault(error);
                 }
             }
-            VcpuAction::Control(request) => match control.request_guest(port.instance, request) {
+            VcpuAction::Control(request) => {
+                let pending = PendingReply::Plain(request.class());
+                match control.request_guest(port.instance, request) {
+                    Ok(operation) => {
+                        reply = Some(operation);
+                        pending_reply = Some(pending);
+                    }
+                    Err(error) => break VcpuExitOutcome::Fault(error),
+                }
+            }
+            // The request carries an effect that is not guest-visible yet, so
+            // park the vCPU on the reply instead of re-entering the guest. The
+            // completion waits here and is committed only by the exact
+            // confirming reply.
+            VcpuAction::ControlPending {
+                request,
+                completion,
+            } => match control.request_guest(port.instance, request) {
                 Ok(operation) => {
                     reply = Some(operation);
-                    reply_request = Some(request);
+                    pending_reply = Some(PendingReply::OwnedConfig(completion));
                 }
                 Err(error) => break VcpuExitOutcome::Fault(error),
             },
@@ -629,4 +764,98 @@ fn run_owner(
         outcome,
         backend,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owned() -> PendingReply {
+        PendingReply::OwnedConfig(RegisterCompletion::Return(7).into())
+    }
+
+    fn abi() -> PendingReply {
+        PendingReply::Plain(GuestRequestClass::AbiReturn)
+    }
+
+    /// A request that carries an owned transition may only be confirmed or
+    /// stopped: an ABI reply must not resume the guest with a register write or
+    /// an instruction retry, and it must not report CPU_OFF either.
+    #[test]
+    fn an_owned_transition_accepts_only_its_confirmation_or_a_stop() {
+        assert!(matches!(
+            reply_outcome(owned(), Ok(GuestReply::ConfigWriteCommitted)),
+            ReplyOutcome::Commit(Some(_))
+        ));
+        assert!(matches!(
+            reply_outcome(owned(), Ok(GuestReply::Stopped)),
+            ReplyOutcome::Stopped
+        ));
+        for reply in [
+            GuestReply::RegisterReturn(1),
+            GuestReply::RetryInstruction,
+            GuestReply::CpuOff,
+        ] {
+            assert!(
+                matches!(
+                    reply_outcome(owned(), Ok(reply)),
+                    ReplyOutcome::Failed(GuestRequestClass::OwnedConfigWrite, _)
+                ),
+                "an owned transition must not accept {reply:?} as a committed effect"
+            );
+        }
+        assert!(matches!(
+            reply_outcome(owned(), Err(AxVmError::invalid_state("publish", "refused"))),
+            ReplyOutcome::Failed(GuestRequestClass::OwnedConfigWrite, _)
+        ));
+    }
+
+    /// A request that carries no transition cannot be confirmed, and a
+    /// transition request that holds no completion never falls back to an ABI
+    /// reply.
+    #[test]
+    fn a_confirmation_without_a_held_transition_is_a_protocol_mismatch() {
+        assert!(matches!(
+            reply_outcome(abi(), Ok(GuestReply::ConfigWriteCommitted)),
+            ReplyOutcome::Failed(GuestRequestClass::FatalFault, _)
+        ));
+        assert!(matches!(
+            reply_outcome(
+                PendingReply::Plain(GuestRequestClass::OwnedConfigWrite),
+                Ok(GuestReply::RegisterReturn(0))
+            ),
+            ReplyOutcome::Failed(GuestRequestClass::OwnedConfigWrite, _)
+        ));
+    }
+
+    /// Ordinary requests keep their existing reply and failure channels.
+    #[test]
+    fn plain_requests_keep_their_reply_and_failure_channels() {
+        assert!(matches!(
+            reply_outcome(abi(), Ok(GuestReply::RegisterReturn(3))),
+            ReplyOutcome::Commit(Some(_))
+        ));
+        assert!(matches!(
+            reply_outcome(abi(), Ok(GuestReply::RetryInstruction)),
+            ReplyOutcome::Commit(Some(_))
+        ));
+        assert!(matches!(
+            reply_outcome(abi(), Ok(GuestReply::CpuOff)),
+            ReplyOutcome::CpuOff
+        ));
+        assert!(matches!(
+            reply_outcome(
+                PendingReply::Plain(GuestRequestClass::Stop),
+                Err(AxVmError::invalid_state("reset", "rejected"))
+            ),
+            ReplyOutcome::Failed(GuestRequestClass::Stop, _)
+        ));
+        assert!(matches!(
+            reply_outcome(
+                PendingReply::Plain(GuestRequestClass::FatalFault),
+                Err(AxVmError::invalid_state("fault", "unrepaired"))
+            ),
+            ReplyOutcome::Failed(GuestRequestClass::FatalFault, _)
+        ));
+    }
 }

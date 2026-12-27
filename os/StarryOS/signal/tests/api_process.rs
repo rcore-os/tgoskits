@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use ax_runtime::task::sync::RawSpinLock;
 use starry_signal::{
     SignalActionFlags, SignalDisposition, SignalInfo, Signo,
-    api::{ProcessSignalManager, SignalActions, ThreadSignalManager},
+    api::{ProcessSignalManager, ThreadSignalManager},
 };
 
 struct TestEnv {
@@ -12,7 +11,7 @@ struct TestEnv {
 
 impl TestEnv {
     fn new() -> Self {
-        let actions = Arc::new(RawSpinLock::new(SignalActions::default()));
+        let actions = Arc::default();
         let proc = Arc::new(ProcessSignalManager::new(actions, 0, Arc::default()));
         TestEnv { proc }
     }
@@ -75,13 +74,13 @@ fn fatal_signal_selects_a_live_unblocked_receiver() {
     live.set_blocked(starry_signal::SignalSet::default());
     assert_eq!(env.proc.send_signal(signal, false), Some(2));
     assert_eq!(env.proc.group_exit_status(), Some(Signo::SIGTERM as i32));
-    assert!(live.pending().has(Signo::SIGKILL));
-    assert!(exiting.pending().has(Signo::SIGKILL));
+    assert!(live.private_pending().has(Signo::SIGKILL));
+    assert!(exiting.private_pending().has(Signo::SIGKILL));
 
     // A receiver prepared concurrently with group exit inherits the kill bit;
     // clone still rejects its Linux identity publication at the common gate.
     let prepared = ThreadSignalManager::new(3, env.proc.clone()).unwrap();
-    assert!(prepared.pending().has(Signo::SIGKILL));
+    assert!(prepared.private_pending().has(Signo::SIGKILL));
 }
 
 #[test]
@@ -98,14 +97,14 @@ fn exit_group_publishes_all_peer_kills_before_notification() {
     assert!(caller.begin_exit());
     assert_eq!(env.proc.group_exit_status(), Some(23 << 8));
     assert!(!caller.pending().has(Signo::SIGKILL));
-    assert!(peer.pending().has(Signo::SIGKILL));
-    assert!(exiting_peer.pending().has(Signo::SIGKILL));
+    assert!(peer.private_pending().has(Signo::SIGKILL));
+    assert!(exiting_peer.private_pending().has(Signo::SIGKILL));
 
     assert_eq!(peer.begin_group_exit(42 << 8), 23 << 8);
     assert_eq!(env.proc.group_exit_status(), Some(23 << 8));
     assert!(!caller.pending().has(Signo::SIGKILL));
     let prepared = ThreadSignalManager::new(4, env.proc.clone()).unwrap();
-    assert!(prepared.pending().has(Signo::SIGKILL));
+    assert!(prepared.private_pending().has(Signo::SIGKILL));
 }
 
 #[test]

@@ -15,6 +15,7 @@ use axvmconfig::VirtualDeviceRequest;
 
 use crate::{ConfiguredDeviceError, ConfiguredModelRegistration, DeviceInstantiationContext};
 
+/// Canonical model name for the `qemu,virtual-cpufreq` hint device.
 pub const VIRTUAL_CPUFREQ_MODEL: &str = "virtual-cpufreq";
 const MMIO_SLOT: &str = "registers";
 const VCPU_STRIDE: u64 = 0x1000;
@@ -37,6 +38,10 @@ pub(super) const REGISTRATION: ConfiguredModelRegistration = ConfiguredModelRegi
     create: create_device_node,
 };
 
+/// Parsed `options` table for the `virtual-cpufreq` configured device.
+///
+/// Defaults select domain 0, one vCPU bank, and the normalized performance
+/// table `[256, 512, 768, 1024]`.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VirtualCpuFreqOptions {

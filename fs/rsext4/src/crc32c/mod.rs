@@ -1,3 +1,5 @@
+//! CRC32C checksum backends and ext4 metadata checksum helpers.
+
 pub mod arm64;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_64;

@@ -1,16 +1,21 @@
+//! Boot-level interrupt controller and IRQ routing interfaces.
+
 #[allow(unused_imports)]
 pub use crate::arch::irq::*;
 
-/// 全局唯一的软件中断号，平台自行转换为本地硬件中断号或外部中断号
+/// Globally unique software interrupt identifier that the platform maps to a
+/// local hardware IRQ or an external interrupt line.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IrqId(usize);
 
 impl IrqId {
+    /// Creates an IRQ identifier from its platform-local numeric value.
     pub const fn new(id: usize) -> Self {
         IrqId(id)
     }
 
+    /// Returns the platform-local numeric value of this IRQ identifier.
     pub const fn raw(&self) -> usize {
         self.0
     }

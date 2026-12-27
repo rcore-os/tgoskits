@@ -73,6 +73,17 @@ success_regex = [
 ]
 timeout = 120
 
+# Check that recreating the guest still exposes a read-only block device.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 6"
+success_regex = ["(?m)^AXVISOR_X86_PCI_BLOCK_RO_PASSED\\s*$"]
+
+[[shell_check_steps]]
+shell_prefix = "~ #"
+shell_cmd = "\u0018h"
+success_regex = ["detached VM\\[6\\] console"]
+
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
 shell_cmd = "vm delete --force 6"

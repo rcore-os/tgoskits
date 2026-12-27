@@ -11,6 +11,7 @@ use linux_raw_sys::{
 
 use crate::{SignalSet, Signo};
 
+/// Default kernel disposition for a signal delivered without a user handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultSignalAction {
     /// Terminate the process.
@@ -49,18 +50,26 @@ pub enum SignalOSAction {
 }
 
 bitflags! {
+    /// Linux `sigaction` flag bits controlling handler behavior.
     #[derive(Default, Debug, Clone, Copy)]
     pub struct SignalActionFlags: c_ulong {
+        /// Pass a `siginfo_t`-style extended description to the signal handler.
         const SIGINFO = SA_SIGINFO as _;
+        /// Keep the delivered signal unblocked while its handler executes.
         const NODEFER = SA_NODEFER as _;
+        /// Reset the handler to the default disposition when it is entered.
         const RESETHAND = SA_RESETHAND as _;
+        /// Restart interruptible system calls after the handler returns.
         const RESTART = SA_RESTART as _;
+        /// Run the signal handler on the thread's alternate signal stack.
         const ONSTACK = SA_ONSTACK as _;
+        /// Indicates that an architecture restorer address is present.
         const RESTORER = 0x4000000;
     }
 }
 
 // FIXME: replace with `kernel_sigaction` after finishing above "TODO"s for `SignalSet`
+/// Kernel-facing `sigaction` layout translated to and from Linux ABI records.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 #[allow(non_camel_case_types)]
@@ -68,9 +77,11 @@ pub struct k_sigaction {
     handler: __kernel_sighandler_t,
     flags: c_ulong,
     restorer: __sigrestore_t,
+    /// Signals blocked while the configured handler executes (`sa_mask`).
     pub mask: SignalSet,
 }
 
+/// Policy applied when a signal is delivered to a thread.
 #[derive(Debug, Default, Clone)]
 pub enum SignalDisposition {
     #[default]
@@ -85,13 +96,21 @@ pub enum SignalDisposition {
 /// Signal action. Corresponds to `struct sigaction` in libc.
 #[derive(Debug, Clone, Default)]
 pub struct SignalAction {
+    /// Flag bits that modify handler invocation and restart behavior.
     pub flags: SignalActionFlags,
+    /// Signals blocked while the configured handler executes.
     pub mask: SignalSet,
+    /// Default, ignored, or user-supplied handler disposition.
     pub disposition: SignalDisposition,
+    /// Architecture restorer trampoline address, when required by the ABI.
     pub restorer: __sigrestore_t,
 }
 
 impl SignalAction {
+    /// Returns whether `signo` should not interrupt execution for user delivery.
+    ///
+    /// Explicitly ignored signals and signals whose default action is `Ignore`
+    /// or `Continue` qualify; custom handlers always return `false`.
     pub fn is_ignore(&self, signo: Signo) -> bool {
         match self.disposition {
             SignalDisposition::Ignore => true,
@@ -108,6 +127,8 @@ impl SignalAction {
         }
     }
 
+    /// Returns whether interrupted system calls should be restarted via
+    /// `SA_RESTART`.
     pub fn is_restartable(&self) -> bool {
         self.flags.contains(SignalActionFlags::RESTART)
     }

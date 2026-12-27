@@ -1,3 +1,5 @@
+//! System timer abstraction and deadline programming.
+
 use core::time::Duration;
 
 use crate::ArchTrait;
@@ -17,13 +19,19 @@ pub enum CounterStability {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
+/// Architectural timer selected for AArch64 kernel execution.
 pub enum ArchTimerMode {
+    /// EL1 physical timer (`CNTP`).
     El1Phys    = 0,
+    /// EL1 virtual timer (`CNTV`).
     El1Virt    = 1,
+    /// EL2 hypervisor physical timer (`CNTHP`).
     El2HypPhys = 2,
 }
 
 impl ArchTimerMode {
+    /// Decodes a stored wire value, mapping unknown values to
+    /// [`ArchTimerMode::El1Phys`].
     pub const fn from_raw(raw: u8) -> Self {
         match raw {
             1 => Self::El1Virt,
@@ -35,6 +43,12 @@ impl ArchTimerMode {
 
 static mut ARCH_TIMER_MODE: u8 = ArchTimerMode::El1Phys as u8;
 
+/// Selects the AArch64 timer mode for the current exception and firmware
+/// environment.
+///
+/// A kernel running in EL2 uses the EL2 physical timer. An EL1 kernel uses the
+/// EL1 physical timer when EL2 is available and the EL1 virtual timer
+/// otherwise.
 pub const fn select_aarch64_timer_mode(kernel_in_el2: bool, el2_available: bool) -> ArchTimerMode {
     if kernel_in_el2 {
         ArchTimerMode::El2HypPhys
@@ -45,6 +59,10 @@ pub const fn select_aarch64_timer_mode(kernel_in_el2: bool, el2_available: bool)
     }
 }
 
+/// Returns the FDT interrupt index for `mode`.
+///
+/// Values 1, 2, and 3 select the EL1 physical, EL1 virtual, and EL2 physical
+/// timer interrupts respectively.
 pub const fn aarch64_timer_irq_index(mode: ArchTimerMode) -> usize {
     match mode {
         ArchTimerMode::El1Phys => 1,
@@ -53,11 +71,15 @@ pub const fn aarch64_timer_irq_index(mode: ArchTimerMode) -> usize {
     }
 }
 
+/// Records the selected AArch64 timer mode for later boot and runtime queries.
+///
+/// The primary CPU must call this once before secondary CPUs start.
 pub fn set_aarch64_timer_mode(mode: ArchTimerMode) {
     // Written once by the primary CPU during early boot before secondary CPUs run.
     unsafe { ARCH_TIMER_MODE = mode as u8 };
 }
 
+/// Returns the AArch64 timer mode recorded during early boot.
 pub fn aarch64_timer_mode() -> ArchTimerMode {
     // After early boot this mode is read-only platform state.
     unsafe { ArchTimerMode::from_raw(ARCH_TIMER_MODE) }
@@ -105,6 +127,7 @@ pub(crate) mod loongarch64_interval {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
+/// Returns the time elapsed since boot as a [`Duration`].
 pub fn since_boot() -> Duration {
     elapsed()
 }

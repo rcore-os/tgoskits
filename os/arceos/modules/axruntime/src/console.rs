@@ -186,24 +186,28 @@ fn select_candidate(
     if candidates.is_empty() {
         return Err(ConsoleUnavailable::NoSerialDevice);
     }
-    match selected {
-        Ok(device_id) => candidates
-            .iter()
-            .position(|(candidate, _)| *candidate == device_id)
-            .and_then(|index| Some((index, candidates[index].1?)))
-            .ok_or(ConsoleUnavailable::SelectedDeviceNotFound),
-        Err(ax_hal::console::ConsoleDeviceIdError::NotSpecified) => candidates
-            .iter()
-            .position(|(_, number)| *number == Some(0))
-            .map(|index| (index, 0))
-            .ok_or(ConsoleUnavailable::NoTtyS0Fallback),
-        Err(ax_hal::console::ConsoleDeviceIdError::NoHardwareDevice) => {
-            Err(ConsoleUnavailable::NoHardwareSelected)
-        }
-        Err(ax_hal::console::ConsoleDeviceIdError::DeviceNotFound) => {
-            Err(ConsoleUnavailable::SelectedDeviceNotFound)
-        }
-    }
+    use ax_hal::console::{ConsoleDeviceIdError as Error, ConsoleSelection};
+    let (selection, missing) = match selected {
+        Ok(selection) => (selection, ConsoleUnavailable::SelectedDeviceNotFound),
+        Err(Error::NotSpecified) => (
+            ConsoleSelection::TtyS(0),
+            ConsoleUnavailable::NoTtyS0Fallback,
+        ),
+        Err(Error::NoHardwareDevice) => return Err(ConsoleUnavailable::NoHardwareSelected),
+        Err(Error::DeviceNotFound) => return Err(ConsoleUnavailable::SelectedDeviceNotFound),
+    };
+    candidates
+        .iter()
+        .enumerate()
+        .find_map(|(index, &(id, number))| {
+            let number = number?;
+            let matches = match selection {
+                ConsoleSelection::Device(target) => id == target,
+                ConsoleSelection::TtyS(target) => number == target,
+            };
+            matches.then_some((index, number))
+        })
+        .ok_or(missing)
 }
 
 /// Returns the Linux-compatible `ttyS` number assigned to a serial runtime.
@@ -338,6 +342,10 @@ enum TaskConsoleInputInner {
 }
 
 impl TaskConsoleInput {
+    /// Drains up to `out.len()` buffered raw receive items without blocking.
+    ///
+    /// Returns the number of items copied. No CR/LF or line-discipline
+    /// translation is performed.
     pub fn try_read(&self, out: &mut [RxItem]) -> usize {
         match &self.inner {
             TaskConsoleInputInner::Runtime(inner) => inner.drain(out),
@@ -345,6 +353,10 @@ impl TaskConsoleInput {
         }
     }
 
+    /// Blocks until at least one raw receive item is available.
+    ///
+    /// After waiting, returns an error if a runtime-backed console has stopped
+    /// or permanently failed closed.
     pub fn wait_readable(&self) -> RuntimeResult {
         match &self.inner {
             TaskConsoleInputInner::Runtime(inner) => inner.wait_readable(),
@@ -355,6 +367,11 @@ impl TaskConsoleInput {
         }
     }
 
+    /// Blocks until at least one raw receive item is available and copies
+    /// buffered items into `out`.
+    ///
+    /// Returns `Ok(0)` immediately when `out` is empty. Returns an error if the
+    /// console becomes unavailable while waiting.
     pub fn read(&self, out: &mut [RxItem]) -> RuntimeResult<usize> {
         if out.is_empty() {
             return Ok(0);
@@ -368,6 +385,11 @@ impl TaskConsoleInput {
         }
     }
 
+    /// Discards unread buffered receive data, including data pending in the
+    /// hardware or worker path where the active console supports it.
+    ///
+    /// Returns an error if a runtime-backed console is stopped or failed
+    /// closed.
     pub fn discard_pending(&self) -> RuntimeResult {
         match &self.inner {
             TaskConsoleInputInner::Runtime(inner) => inner.discard_pending(),
@@ -378,6 +400,8 @@ impl TaskConsoleInput {
         }
     }
 
+    /// Returns the poll set signalled when input becomes available or the
+    /// input path reports a hangup or error.
     pub fn poll_source(&self) -> Arc<PollSet> {
         match &self.inner {
             TaskConsoleInputInner::Runtime(inner) => inner.poll_source(),
@@ -454,6 +478,11 @@ enum TaskConsoleOutputInner {
 }
 
 impl TaskConsoleOutput {
+    /// Attempts to enqueue raw output bytes without blocking.
+    ///
+    /// Returns the number of bytes accepted, which may be less than
+    /// `bytes.len()`, or `WouldBlock` when no progress is possible without
+    /// waiting.
     pub fn try_write(&self, bytes: &[u8]) -> RuntimeResult<usize> {
         match &self.inner {
             TaskConsoleOutputInner::Runtime(inner) => inner.try_write(bytes),
@@ -470,6 +499,10 @@ impl TaskConsoleOutput {
         }
     }
 
+    /// Writes every raw byte without line-ending translation, sleeping while
+    /// the bounded output path is full.
+    ///
+    /// Returns the number of bytes accepted or an error if the console stops.
     pub fn write_all(&self, bytes: &[u8]) -> RuntimeResult<usize> {
         match &self.inner {
             TaskConsoleOutputInner::Runtime(inner) => inner.write_all(bytes),
@@ -482,6 +515,11 @@ impl TaskConsoleOutput {
         }
     }
 
+    /// Writes every byte after expanding each line feed (`\n`) to CRLF
+    /// (`\r\n`), sleeping while the bounded output path is full.
+    ///
+    /// The returned count is the number of input bytes consumed. Returns an
+    /// error if the console stops or fails closed.
     pub fn write_text_all(&self, bytes: &[u8]) -> RuntimeResult<usize> {
         match &self.inner {
             TaskConsoleOutputInner::Runtime(inner) => inner.write_text_all(bytes),
@@ -494,6 +532,10 @@ impl TaskConsoleOutput {
         }
     }
 
+    /// Formats `args` and writes the resulting text with LF-to-CRLF
+    /// translation, blocking as needed.
+    ///
+    /// Returns `fmt::Error` if the console stops while formatting is written.
     pub fn write_fmt(&self, args: fmt::Arguments<'_>) -> fmt::Result {
         match &self.inner {
             TaskConsoleOutputInner::Runtime(inner) => inner.write_fmt(args),
@@ -505,6 +547,10 @@ impl TaskConsoleOutput {
         }
     }
 
+    /// Waits until all previously submitted output and UART hardware are idle.
+    ///
+    /// A new task write submitted after this method returns is not covered by
+    /// the drain. Returns an error if the console is stopped or failed closed.
     pub fn drain(&self) -> RuntimeResult {
         match &self.inner {
             TaskConsoleOutputInner::Runtime(inner) => inner.wait_idle(),
@@ -516,6 +562,11 @@ impl TaskConsoleOutput {
         }
     }
 
+    /// Discards queued output that has not yet been transmitted.
+    ///
+    /// Synchronous consoles may have no pending queue and treat this as a
+    /// no-op. Returns an error if a runtime-backed console is stopped or its
+    /// backend cannot discard pending transmit data.
     pub fn discard_pending(&self) -> RuntimeResult {
         match &self.inner {
             TaskConsoleOutputInner::Runtime(inner) => inner.discard_pending(),
@@ -549,6 +600,10 @@ impl TaskConsoleOutput {
         }
     }
 
+    /// Returns the poll set used to observe output readiness.
+    ///
+    /// Runtime-backed outputs signal it when output space becomes available or
+    /// the output path reports a hangup or error.
     pub fn poll_source(&self) -> Arc<PollSet> {
         match &self.inner {
             TaskConsoleOutputInner::Runtime(inner) => inner.poll_source(),
@@ -580,26 +635,43 @@ impl ConsoleLogRecord {
         }
     }
 
+    /// Returns the complete encoded record bytes, including any structured
+    /// prefix or truncation marker.
     pub fn bytes(&self) -> &[u8] {
         self.inner.bytes()
     }
 
+    /// Returns the zero-based index of the CPU that produced a kernel record.
+    ///
+    /// Application output records written through `write_output` report `0`.
     pub fn cpu_id(&self) -> usize {
         self.inner.cpu_id()
     }
 
+    /// Returns the monotonic publication timestamp in nanoseconds for kernel
+    /// records.
+    ///
+    /// Application output records written through `write_output` report `0`.
     pub fn timestamp_nanos(&self) -> u64 {
         self.inner.timestamp_nanos()
     }
 
+    /// Returns the scheduler task ID of the publisher for kernel records, or
+    /// `None` when no task was available or the record is application output.
     pub fn task_id(&self) -> Option<u64> {
         self.inner.task_id()
     }
 
+    /// Returns whether a kernel record exceeded the fixed buffer and was
+    /// truncated with a marker.
+    ///
+    /// Chunked application output records always return `false`.
     pub fn is_truncated(&self) -> bool {
         self.inner.is_truncated()
     }
 
+    /// Returns whether this record is a structured kernel log rather than raw
+    /// kernel print or application output.
     pub fn is_log(&self) -> bool {
         self.inner.kind() == serial::LogRecordKind::Log
     }
@@ -608,7 +680,9 @@ impl ConsoleLogRecord {
 /// Records discarded because the subscriber did not keep up.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConsoleLogDropReport {
+    /// Number of records dropped because the subscription queue was full.
     pub records: usize,
+    /// Total source bytes represented by the dropped records.
     pub source_bytes: usize,
 }
 
@@ -644,12 +718,17 @@ impl ConsoleLogSubscription {
         self.inner.write_output(tag, bytes)
     }
 
+    /// Removes the oldest available complete record without blocking.
+    ///
+    /// Returns `None` when the subscription queue has no record.
     pub fn try_read(&self) -> Option<ConsoleLogRecord> {
         self.inner
             .try_read()
             .map(|inner| ConsoleLogRecord { inner })
     }
 
+    /// Returns and resets the counters for records and source bytes dropped
+    /// because the subscription queue was full.
     pub fn dropped(&self) -> ConsoleLogDropReport {
         let (records, source_bytes) = self.inner.dropped();
         ConsoleLogDropReport {
@@ -658,6 +737,10 @@ impl ConsoleLogSubscription {
         }
     }
 
+    /// Blocks until a complete record or drop report is available, or until
+    /// the runtime stops.
+    ///
+    /// Returns an error if the console runtime was stopped or failed closed.
     pub fn wait_readable(&self) -> RuntimeResult {
         self.inner.wait_readable()
     }
@@ -694,7 +777,7 @@ fn assign_tty_numbers(alias_indices: &[Option<usize>]) -> alloc::vec::Vec<Option
 
 #[cfg(test)]
 mod tests {
-    use ax_hal::console::{ConsoleDeviceIdError, SerialAddress};
+    use ax_hal::console::{ConsoleDeviceIdError, ConsoleSelection, SerialAddress};
 
     use super::{
         ACTIVATION, ConsoleActivation, ConsoleStart, ConsoleUnavailable, assign_tty_numbers,
@@ -719,9 +802,21 @@ mod tests {
     fn firmware_device_id_wins_over_ttys0() {
         let tty_s0 = rdrive::DeviceId::from(10);
         let tty_s1 = rdrive::DeviceId::from(11);
+        let numbers = assign_tty_numbers(&[Some(1), None]);
+        let candidates = [(tty_s1, numbers[0]), (tty_s0, numbers[1])];
         assert_eq!(
-            select_candidate(&[(tty_s0, Some(0)), (tty_s1, Some(1))], Ok(tty_s1)),
-            Ok((1, 1))
+            select_candidate(&candidates, Ok(ConsoleSelection::Device(tty_s1))),
+            Ok((0, 1))
+        );
+        for (number, index) in [(0, 1), (1, 0)] {
+            assert_eq!(
+                select_candidate(&candidates, Ok(ConsoleSelection::TtyS(number))),
+                Ok((index, number))
+            );
+        }
+        assert_eq!(
+            select_candidate(&candidates, Ok(ConsoleSelection::TtyS(9))),
+            Err(ConsoleUnavailable::SelectedDeviceNotFound)
         );
     }
 

@@ -9,7 +9,8 @@ use ax_runtime::{
     hal::{cpu_num, percpu::this_cpu_id},
     task::{
         sched::{CpuId, CpuSet, SchedulePolicy},
-        sync::WaitQueue,
+        sync::irq::{IrqWaitCell, IrqWorkerWaiter},
+        thread::current::current_thread_handle,
     },
 };
 
@@ -48,14 +49,14 @@ impl StopMachineState {
 
 struct CpuStopper {
     command: RawSpinLock<Option<Arc<StopMachineState>>>,
-    ready: WaitQueue,
+    ready: IrqWaitCell,
 }
 
 impl CpuStopper {
     const fn new() -> Self {
         Self {
             command: RawSpinLock::new(None),
-            ready: WaitQueue::new(),
+            ready: IrqWaitCell::new(),
         }
     }
 
@@ -65,18 +66,15 @@ impl CpuStopper {
             replaced.is_none(),
             "CPU stopper accepted overlapping commands"
         );
-        self.ready.notify_one();
+        self.ready.notify();
     }
 
     fn run(&self) -> ! {
+        let current = current_thread_handle().expect("CPU stopper requires a scheduler thread");
+        let waiter = IrqWorkerWaiter::new(current.into_wake_handle());
         loop {
-            self.ready
-                .wait_until(|| self.command.lock_irqsave().is_some());
-            let state = self
-                .command
-                .lock_irqsave()
-                .take()
-                .expect("notified CPU stopper lost its command");
+            waiter.wait(&self.ready).expect("CPU stopper failed to idle");
+            let state = self.command.lock_irqsave().take().expect("CPU stopper lost its command");
             park_remote_cpu(&state);
         }
     }

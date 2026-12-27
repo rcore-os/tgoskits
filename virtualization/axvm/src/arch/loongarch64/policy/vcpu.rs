@@ -616,14 +616,12 @@ mod tests {
                 .finish(&plan)
                 .unwrap(),
         );
-        let memory = GuestMemoryPort::new(
-            MemoryRevision {
-                run: run_id,
-                sequence: 1,
-            },
-            std::vec![],
-            || {},
-        );
+        let revision = MemoryRevision {
+            run: run_id,
+            sequence: 1,
+        };
+        let boot = crate::guest_memory::CommittedMappings::from_leases(revision, &[]).unwrap();
+        let memory = GuestMemoryPort::new(&boot, || {});
         let services = RunServices::new(run_id, devices, memory, signals.clone());
         let entry = LoongArchEntry {
             pch_pic: Arc::new(axdevice::LoongArchPchPic::new(

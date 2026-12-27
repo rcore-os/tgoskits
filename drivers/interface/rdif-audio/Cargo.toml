@@ -1,11 +1,14 @@
 [package]
 name = "rdif-audio"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Portable interleaved PCM control, data and IRQ interfaces"
+
+[features]
+host-test = []
 
 [dependencies]
 rdif-base.workspace = true

@@ -6,8 +6,9 @@ use inherit_methods_macro::inherit_methods;
 
 use super::fs::{SimpleFs, SimpleFsNode};
 use crate::{
-    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult,
+    FileNode, FileTime, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps,
+    NodePermission, NodeType, OpenAccess, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap,
+    VfsError, VfsResult,
 };
 
 /// Operations for a simple file.
@@ -57,6 +58,7 @@ where
     }
 }
 
+/// Converts a static file value into bytes for [`SimpleFileOps`] closures.
 pub trait SimpleFileContent {
     /// Converts the content into bytes.
     fn into_content(self) -> Cow<'static, [u8]>;
@@ -104,6 +106,7 @@ pub struct SimpleSymlink {
 }
 
 impl SimpleSymlink {
+    /// Creates a symbolic link whose UTF-8 target is produced by `target`.
     pub fn new(fs: Arc<SimpleFs>, target: impl SimpleFileOps) -> Arc<Self> {
         Self::new_with_inode_data(fs, target, None)
     }
@@ -116,7 +119,7 @@ impl SimpleSymlink {
     ) -> Arc<Self> {
         let mut inode_data = TypeMap::new();
         inode_data.insert(data);
-        Self::new_with_inode_data(fs, target, Some(RawSpinLock::new(inode_data)))
+        Self::new_with_inode_data(fs, target, Some(RawSpinLock::new_initialized(inode_data)))
     }
 
     fn new_with_inode_data(
@@ -139,6 +142,7 @@ impl NodeOps for SimpleSymlink {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+    fn metadata_lock(&self) -> Option<&InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -188,7 +192,7 @@ impl SimpleFile {
         Arc::new(Self {
             node: SimpleFsNode::new(fs, NodeType::RegularFile, NodePermission::default()),
             ops: Arc::new(ops),
-            inode_data: Some(RawSpinLock::new(inode_data)),
+            inode_data: Some(RawSpinLock::new_initialized(inode_data)),
         })
     }
 
@@ -202,9 +206,9 @@ impl SimpleFile {
         mode: NodePermission,
         uid: u32,
         gid: u32,
-        atime: core::time::Duration,
-        mtime: core::time::Duration,
-        ctime: core::time::Duration,
+        atime: FileTime,
+        mtime: FileTime,
+        ctime: FileTime,
     ) {
         let mut metadata = self.node.metadata.lock_irqsave();
         metadata.mode = mode;
@@ -239,6 +243,8 @@ impl NodeOps for SimpleFile {
     fn filesystem(&self) -> &dyn FilesystemOps;
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn metadata_lock(&self) -> Option<&InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -309,11 +315,28 @@ impl RegularFileOps for SimpleFile {
 /// A special file that directly implements file operations without caching content in the kernel.
 /// It is used for files in procfs and debugfs that need to reflect real-time data.
 pub struct SpecialFsFile<T: DirectRwFsFileOps> {
-    node: SimpleFsNode,
-    ops: Arc<T>,
+    node: Arc<SimpleFsNode>,
+    ops: T,
 }
 
+/// Direct, uncached positioned I/O for a pseudo-filesystem file.
+///
+/// The operations are invoked on every read or write so the file can expose
+/// live kernel state without storing a cached content buffer.
 pub trait DirectRwFsFileOps: Send + Sync + 'static {
+    /// Returns the I/O semantics of these operations, including record boundaries.
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE
+    }
+
+    /// Captures state for a new open description, retaining the inode metadata.
+    fn open(&self, _access: OpenAccess) -> VfsResult<Option<Self>>
+    where
+        Self: Sized,
+    {
+        Ok(None)
+    }
+
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     /// Writes a number of bytes starting from a given offset.
@@ -330,11 +353,8 @@ impl<T: DirectRwFsFileOps> SpecialFsFile<T> {
         obj: T,
         perm: NodePermission,
     ) -> Arc<Self> {
-        let node = SimpleFsNode::new(fs, ty, perm);
-        Arc::new(Self {
-            node,
-            ops: Arc::new(obj),
-        })
+        let node = Arc::new(SimpleFsNode::new(fs, ty, perm));
+        Arc::new(Self { node, ops: obj })
     }
 
     /// Creates a regular file from given file operations object and specified permissions.
@@ -355,6 +375,8 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 
+    fn metadata_lock(&self) -> Option<&InodeLock>;
+
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -364,11 +386,21 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE
+        self.ops.flags()
     }
 }
 
 impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<FileNode>> {
+        let Some(ops) = self.ops.open(access)? else {
+            return Ok(None);
+        };
+        Ok(Some(FileNode::new(Arc::new(Self {
+            node: self.node.clone(),
+            ops,
+        }))))
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.ops.read_at(buf, offset)
     }
@@ -424,7 +456,7 @@ impl SeqObject {
     /// more features like iterating content.
     pub fn new(ops: impl SimpleFileOps) -> Self {
         Self {
-            content_cache: Mutex::new(None),
+            content_cache: Mutex::new_initialized(None),
             ops: Arc::new(ops),
         }
     }

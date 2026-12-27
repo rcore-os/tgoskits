@@ -49,6 +49,8 @@ pub struct Builder {
     name: Option<String>,
     // The size of the stack for the spawned thread in bytes
     stack_size: Option<usize>,
+    policy: Option<api::SchedulePolicy>,
+    affinity: Option<api::AxCpuMask>,
 }
 
 impl Builder {
@@ -58,6 +60,8 @@ impl Builder {
         Builder {
             name: None,
             stack_size: None,
+            policy: None,
+            affinity: None,
         }
     }
 
@@ -73,8 +77,25 @@ impl Builder {
         self
     }
 
+    /// Sets the initial policy before the thread becomes runnable.
+    /// Defaults to normal Fair scheduling. Kernel-stop is reserved for the runtime.
+    pub fn policy(mut self, policy: api::SchedulePolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Restricts the thread to these CPUs from its first dispatch.
+    /// An empty mask or an out-of-topology CPU causes [`Self::spawn`] to fail.
+    pub fn affinity(mut self, mask: api::AxCpuMask) -> Self {
+        self.affinity = Some(mask);
+        self
+    }
+
     /// Spawns a new thread by taking ownership of the `Builder`, and returns an
     /// [`StdResult`] to its [`JoinHandle`].
+    ///
+    /// If policy validation, affinity selection, or scheduler admission fails,
+    /// the closure is dropped without running.
     ///
     /// The spawned thread may outlive the caller (unless the caller thread
     /// is the main thread; the whole process is terminated when the main
@@ -113,7 +134,13 @@ impl Builder {
             drop(their_packet);
         };
 
-        let task = api::ax_spawn(main, name, stack_size);
+        let task = api::ax_spawn_with_policy(
+            main,
+            name,
+            stack_size,
+            self.policy.unwrap_or_default(),
+            self.affinity,
+        )?;
         Ok(JoinHandle {
             thread: Thread::from_id(task.id()),
             native: task,

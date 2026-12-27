@@ -21,8 +21,8 @@ dtb_load_addr = 0x4000_0000
 # Keep a fixed 256 MiB region below 4 GiB for the kernel and DMA32 devices,
 # while allowing ordinary allocations to use the 2 GiB high-memory region.
 memory_regions = [
-    [0x4000_0000, 0x1000_0000, 0x7, 2],
-    [0x2_4000_0000, 0x8000_0000, 0x7, 1],
+    { gpa = 0x4000_0000, size = 0x1000_0000, physical_range = [0x4000_0000, 0x5000_0000] },
+    { size = 0x8000_0000, placement = "identity", physical_range = [0x1_0000_0000, 0x4_0000_0000] },
 ]
 
 # Physical-device selection. Virtual platform devices are machine-owned.

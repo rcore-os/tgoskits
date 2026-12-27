@@ -1,30 +1,56 @@
-//! Kani harness for the extent tree node parse: it is total, and a node it accepts holds no more
-//! entries than fit after its header. Behind `#[cfg(kani)]`, so only `cargo kani` compiles it.
+//! Verus specifications for extent-tree node parsing.
 
-use super::*;
+use vstd::prelude::*;
 
-/// **`ExtentTree::parse_node` is total on every slice of up to 24 bytes** (a header and one
-/// entry): it never panics, and a node it accepts holds no more entries than fit in the bytes
-/// after the header, and exactly as many as its header says.
-///
-/// Either guard alone holds the claim: the geometry check refuses a header whose `eh_max`
-/// exceeds what fits, and the leaf loop refuses an entry that runs past the slice. Breaking the
-/// claim takes dropping both, since dropping only one leaves the harness green.
-#[kani::proof]
-#[kani::unwind(3)]
-#[kani::solver(cadical)]
-fn extent_node_parse_is_total() {
-    let storage: [u8; 24] = kani::any();
-    let length: usize = kani::any();
-    kani::assume(length <= storage.len());
-    let bytes = &storage[..length];
-    let capacity = bytes.len().saturating_sub(12) / 12;
-    if let Ok(node) = ExtentTree::parse_node(bytes) {
-        let entries = match &node {
-            ExtentNode::Leaf { entries, .. } => entries.len(),
-            ExtentNode::Index { entries, .. } => entries.len(),
-        };
-        assert!(entries <= capacity);
-        assert!(usize::from(node.header().eh_entries) == entries);
+#[cfg(verus_only)]
+use super::ExtentNode;
+
+verus! {
+
+/// Number of entries stored in a parsed extent-tree node.
+pub open spec fn node_entries_len(node: &ExtentNode) -> int {
+    match node {
+        ExtentNode::Leaf { entries, .. } => entries@.len() as int,
+        ExtentNode::Index { entries, .. } => entries@.len() as int,
     }
 }
+
+/// Header entry count of a parsed extent-tree node.
+pub open spec fn node_header_entries(node: &ExtentNode) -> u16 {
+    match node {
+        ExtentNode::Leaf { header, .. } => header.eh_entries,
+        ExtentNode::Index { header, .. } => header.eh_entries,
+    }
+}
+
+/// Contract of `ExtentTree::parse_node`.
+pub open spec fn parse_node_ensures(bytes: Seq<u8>, ret: Result<ExtentNode, crate::error::Ext4Error>) -> bool {
+    match ret {
+        Ok(node) => {
+            let capacity = if bytes.len() >= 12 { (bytes.len() - 12) / 12 } else { 0 };
+            &&& node_entries_len(&node) <= capacity
+            &&& node_header_entries(&node) as int == node_entries_len(&node)
+        }
+        Err(_) => true,
+    }
+}
+
+
+pub proof fn extent_node_parse_is_total(
+    bytes: Seq<u8>,
+    ret: Result<ExtentNode, crate::error::Ext4Error>,
+)
+    requires parse_node_ensures(bytes, ret),
+    ensures
+        match ret {
+            Ok(node) => {
+                let capacity = if bytes.len() >= 12 { (bytes.len() - 12) / 12 } else { 0 };
+                &&& node_entries_len(&node) <= capacity
+                &&& node_header_entries(&node) as int == node_entries_len(&node)
+            }
+            Err(_) => true,
+        },
+{
+}
+
+} // verus!

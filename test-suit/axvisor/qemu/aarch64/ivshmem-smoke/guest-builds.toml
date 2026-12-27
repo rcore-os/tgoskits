@@ -1,3 +1,4 @@
+host_prepare = ["make", "-C", "apps/starry/ivshmem", "test"]
 arceos_build_configs = [
     "guest-build-publisher.toml",
     "guest-build-subscriber.toml",

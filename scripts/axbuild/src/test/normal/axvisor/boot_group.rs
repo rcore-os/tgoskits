@@ -149,7 +149,10 @@ pub(super) fn load(path: &Path, selected: Option<&[String]>) -> anyhow::Result<R
             file.display()
         );
         let mut boot = document.clone();
-        for key in ["timeout", "shell_check_steps", "host_http_probe"] {
+        for key in ["timeout", "shell_check_steps", "host_http_probe"]
+            .into_iter()
+            .chain(super::types::CLEANUP_FIELDS)
+        {
             boot.remove(key);
         }
         if let Some(first) = &canonical_boot {

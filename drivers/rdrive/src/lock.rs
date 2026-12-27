@@ -13,21 +13,28 @@ use rdif_base::DriverGeneric;
 
 use crate::{Descriptor, Pid, get_pid, relax};
 
+/// Registry-owned holder of an erased device and its exclusive borrow gate.
 pub struct DeviceOwner {
     lock: Arc<LockInner>,
 }
 
 impl DeviceOwner {
+    /// Wraps `device` and its descriptor in a shared exclusive-borrow gate.
     pub fn new<T: DriverGeneric>(descriptor: Descriptor, device: T) -> Self {
         Self {
             lock: Arc::new(LockInner::new(descriptor, device)),
         }
     }
 
+    /// Returns a typed weak handle to the stored driver.
+    ///
+    /// Returns [`GetDeviceError::TypeNotMatch`] when the stored driver does not
+    /// implement `T`.
     pub fn weak<T: DriverGeneric>(&self) -> Result<Device<T>, GetDeviceError> {
         Device::new(&self.lock)
     }
 
+    /// Returns whether the stored driver's concrete type is `T`.
     pub fn is<T: DriverGeneric>(&self) -> bool {
         self.lock.type_id == TypeId::of::<T>()
     }
@@ -144,6 +151,7 @@ impl<T> DerefMut for DeviceGuard<T> {
 }
 
 impl<T> DeviceGuard<T> {
+    /// Returns the discovery metadata for the borrowed device.
     pub fn descriptor(&self) -> &Descriptor {
         &self.lock.descriptor
     }
@@ -207,6 +215,11 @@ impl<T: Any> Device<T> {
             ptr: self.ptr,
         })
     }
+    /// Attempts to acquire exclusive access without blocking.
+    ///
+    /// Returns [`GetDeviceError::UsedByOthers`] or
+    /// [`GetDeviceError::UsedByUnknown`] when another owner holds the device,
+    /// and [`GetDeviceError::DeviceReleased`] when the backing owner is gone.
     pub fn try_lock(&self) -> Result<DeviceGuard<T>, GetDeviceError> {
         let lock = self.lock.upgrade().ok_or(GetDeviceError::DeviceReleased)?;
         lock.try_lock(get_pid())?;
@@ -217,10 +230,12 @@ impl<T: Any> Device<T> {
         })
     }
 
+    /// Returns the discovery metadata snapshot stored for this device.
     pub fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
 
+    /// Returns the fully qualified Rust type name of the driver interface.
     pub fn type_name(&self) -> &'static str {
         core::any::type_name::<T>()
     }
@@ -260,16 +275,25 @@ impl<T: DriverGeneric> DeviceGuard<T> {
 }
 
 #[derive(thiserror::Error, Debug, Clone, Copy)]
+/// Failure to locate, type-check, or exclusively borrow a registered device.
 pub enum GetDeviceError {
     #[error("Used by pid: {0:?}")]
-    UsedByOthers(Pid),
+    /// The device is exclusively borrowed by a known process ID.
+    UsedByOthers(
+        /// Diagnostic process ID of the current owner.
+        Pid,
+    ),
     #[error("Used by unknown pid")]
+    /// The device is exclusively borrowed but its owner has no known PID.
     UsedByUnknown,
     #[error("Device type not match")]
+    /// The requested driver interface type does not match the stored device.
     TypeNotMatch,
     #[error("Device released")]
+    /// The device's owning registry entry has been released.
     DeviceReleased,
     #[error("Device not found")]
+    /// No registered device exists with the requested device ID.
     NotFound,
 }
 

@@ -52,7 +52,7 @@ impl FatRootFixture {
 
         let mut fat = image(&directory.path().join("root.img"), 64 * 1024 * 1024)?;
         fatfs::format_volume(
-            &mut fat,
+            &mut fatfs::StdIoWrapper::new(&mut fat),
             fatfs::FormatVolumeOptions::new().fat_type(fatfs::FatType::Fat16),
         )?;
         fat.rewind()?;

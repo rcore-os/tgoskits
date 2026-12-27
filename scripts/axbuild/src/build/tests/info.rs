@@ -91,7 +91,13 @@ fn build_config_rustflags_extend_std_and_no_std_defaults() {
                 let target = &config["target"]["aarch64-unknown-linux-musl"];
                 assert!(target["linker"].as_str().unwrap().ends_with(".sh"));
                 // Cargo merges this file array with the command-line array.
-                assert_eq!(inline, expected);
+                assert_eq!(
+                    inline,
+                    ["-Clink-args=-Tlinker.x"]
+                        .into_iter()
+                        .chain(expected)
+                        .collect::<Vec<_>>()
+                );
                 target["rustflags"]
                     .as_array()
                     .unwrap()
@@ -151,6 +157,11 @@ fn build_config_rustflags_extend_only_the_active_environment_source() {
                 "--cfg\x1fexisting"
             } else {
                 "-Copt-level=1"
+            };
+            let expected = if std_build {
+                format!("{expected}\x1f-Clink-args=-Tlinker.x")
+            } else {
+                expected.to_string()
             };
             assert_eq!(
                 cargo.env.get("CARGO_ENCODED_RUSTFLAGS").unwrap(),

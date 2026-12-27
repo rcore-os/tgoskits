@@ -1,33 +1,106 @@
+//! Portable DMA ownership, allocation, and mapping primitives for device
+//! drivers.
+//!
+//! The crate separates coherent descriptor memory, device-address-contiguous
+//! owned buffers, and temporary streaming mappings so drivers can express CPU
+//! and device ownership transfers without depending on an OS-specific DMA
+//! implementation.
+
 #![cfg_attr(target_os = "none", no_std)]
 #![doc = include_str!("../README.md")]
 
 extern crate alloc;
 
 use alloc::sync::Arc;
-use core::{num::NonZeroUsize, ptr::NonNull};
+use core::{
+    alloc::Layout,
+    num::{NonZeroU64, NonZeroUsize},
+    ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 mod op;
 
+mod access;
+mod address;
 mod array;
 mod common;
 mod dbox;
 mod def;
+mod mapping;
 mod owned;
 mod pool;
 mod streaming;
 
+pub use access::{DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, DmaAccessState};
+pub use address::*;
 pub use array::*;
 pub use dbox::*;
 pub use def::*;
+pub use mapping::{
+    CpuAccessModel, CpuMemoryType, DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess,
+};
 pub use op::DmaOp;
 pub use owned::*;
 pub use pool::*;
 pub use streaming::*;
 
+/// Identity of one [`DeviceDma`] capability instance.
+///
+/// The value is opaque: it cannot be constructed outside this crate and is
+/// never read as an integer. It is deliberately independent of
+/// [`DmaDomainId`], the DMA address mask and coherency, so two capabilities
+/// that share a backend and an identical description stay distinct devices.
+/// Every construction reserves its own identifier, which no later construction
+/// can receive, whether or not the capability it names is still alive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DmaDeviceScope(NonZeroUsize);
+
+/// Last issued scope identifier.
+///
+/// Zero means that no scope was issued yet and is never handed out, so every
+/// scope is non-zero.
+static NEXT_DEVICE_SCOPE: AtomicUsize = AtomicUsize::new(0);
+
+impl DmaDeviceScope {
+    /// Reserves an identifier that no other capability can ever receive.
+    ///
+    /// Identifiers are handed out monotonically and are never reused, even
+    /// after the owning capability is dropped. Running out of identifiers
+    /// fails here instead of wrapping and silently aliasing a capability that
+    /// already owns one.
+    fn reserve() -> Self {
+        let mut issued = NEXT_DEVICE_SCOPE.load(Ordering::Relaxed);
+        loop {
+            let next = issued
+                .checked_add(1)
+                .expect("DMA device scope identifiers are exhausted");
+            match NEXT_DEVICE_SCOPE.compare_exchange_weak(
+                issued,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Self(NonZeroUsize::new(next).expect("DMA device scope is non-zero"));
+                }
+                Err(observed) => issued = observed,
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
+/// Device-scoped DMA capability that combines immutable device metadata with
+/// a backend implementing [`DmaOp`].
+///
+/// Cloning shares the backend and address domain. All buffers allocated or
+/// mapped through the capability are validated against both the device
+/// constraints and the backend's reported address domain.
 pub struct DeviceDma {
     backend: DmaBackend,
     info: DmaDeviceInfo,
+    scope: DmaDeviceScope,
 }
 
 #[derive(Clone)]
@@ -47,6 +120,7 @@ impl DeviceDma {
         Self {
             info,
             backend: DmaBackend::Static(op),
+            scope: DmaDeviceScope::reserve(),
         }
     }
 
@@ -60,6 +134,7 @@ impl DeviceDma {
         Ok(Self {
             info,
             backend: DmaBackend::Shared(op),
+            scope: DmaDeviceScope::reserve(),
         })
     }
 
@@ -70,19 +145,77 @@ impl DeviceDma {
         }
     }
 
+    /// Returns a cloned capability whose allocations and mappings must also
+    /// satisfy `constraints`.
+    ///
+    /// The backend and address domain are shared with this capability; only
+    /// the device-specific address and segment constraints are replaced.
     pub fn with_constraints(&self, constraints: DmaConstraints) -> Self {
         Self {
             backend: self.backend.clone(),
             info: self.info.with_constraints(constraints),
+            scope: self.scope,
         }
     }
 
+    /// Returns whether `other` is the same DMA capability instance.
+    ///
+    /// Clones and [`DeviceDma::with_constraints`] results report `true`. Two
+    /// capabilities built from the same backend and an identical
+    /// [`DmaDeviceInfo`] report `false`, so device domain, coherency and
+    /// address constraints cannot be used to recognise a device.
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.scope == other.scope
+    }
+
+    /// Returns the immutable device metadata bound to this capability.
     pub const fn info(&self) -> DmaDeviceInfo {
         self.info
     }
 
+    /// Returns the backend's allocation page size in bytes.
     pub fn page_size(&self) -> usize {
         self.op().page_size()
+    }
+
+    /// Reports the effective placement limits of this verified direct binding.
+    ///
+    /// The returned windows are suitable for planning a physical allocation or
+    /// translating already owned pages. They do not grant access to any memory.
+    pub fn direct_placement(
+        &self,
+        size: NonZeroUsize,
+    ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
+        let info = self.info();
+        if info.domain() != DmaDomainId::Direct {
+            return Err(DmaError::DomainMismatch {
+                requested: DmaDomainId::Direct,
+                backend: info.domain(),
+            });
+        }
+        self.op().direct_placement(size, info.constraints())
+    }
+
+    /// Computes the device address of an already owned contiguous physical range.
+    ///
+    /// Only a verified direct binding can provide this address. The caller
+    /// must retain the backing memory and track access with a mapping and
+    /// lease before giving the address to hardware.
+    pub fn translate_direct_range(
+        &self,
+        start: DmaPhysAddr,
+        len: NonZeroU64,
+    ) -> Result<DmaAddr, DmaError> {
+        let size = usize::try_from(len.get())
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or(DmaError::DirectLengthTooLarge { len: len.get() })?;
+        let (windows, effective) = self.direct_placement(size)?;
+        let addr = windows.map_range(start, len, effective)?;
+        let constraints = self.info().constraints();
+        check_dma_range(addr, size.get(), constraints)?;
+        check_dma_align(addr, constraints.align)?;
+        Ok(addr)
     }
 
     pub(crate) unsafe fn alloc_contiguous(
@@ -90,7 +223,7 @@ impl DeviceDma {
         layout: core::alloc::Layout,
     ) -> Result<DmaAllocHandle, DmaError> {
         let mut constraints = self.info.constraints();
-        constraints.align = constraints.align.max(layout.align());
+        constraints.align = dma_alignment(constraints.align, layout.align())?;
         let res = unsafe { self.op().try_alloc_contiguous(constraints, layout) }?;
         match self.check_alloc_handle(&res, constraints) {
             Ok(()) => Ok(res),
@@ -115,7 +248,7 @@ impl DeviceDma {
         layout: core::alloc::Layout,
     ) -> Result<DmaAllocHandle, DmaError> {
         let mut constraints = self.info.constraints();
-        constraints.align = constraints.align.max(layout.align());
+        constraints.align = dma_alignment(constraints.align, layout.align())?;
         let res = match self.info.coherency() {
             DmaCoherency::Coherent => unsafe {
                 self.op().try_alloc_contiguous(constraints, layout)
@@ -165,7 +298,7 @@ impl DeviceDma {
         direction: DmaDirection,
     ) -> Result<DmaMapHandle, DmaError> {
         let mut constraints = self.info.constraints();
-        constraints.align = constraints.align.max(align);
+        constraints.align = dma_alignment(constraints.align, align)?;
         let res = unsafe { self.op().map_streaming(constraints, addr, size, direction) }?;
         match self.check_map_handle(&res, constraints) {
             Ok(()) => Ok(res),
@@ -232,10 +365,21 @@ impl DeviceDma {
             .sync_map_for_cpu(handle, offset, size, direction, self.info.coherency());
     }
 
+    /// Allocates a zero-initialized coherent array of `len` values of `T`.
+    ///
+    /// The returned array uses `T`'s natural alignment. Coherent memory is
+    /// intended for descriptor rings and other shared control structures;
+    /// ordering before device submission remains the driver's responsibility.
     pub fn coherent_array_zero<T: DmaPod>(&self, len: usize) -> Result<CoherentArray<T>, DmaError> {
         CoherentArray::new_zero(self, len)
     }
 
+    /// Allocates a zero-initialized coherent array of `len` values of `T` with
+    /// at least `align` bytes of base alignment.
+    ///
+    /// The effective alignment is the greater of `align` and `align_of::<T>()`.
+    /// Returns an error if the layout is invalid, the allocation fails, or the
+    /// backend returns an address that violates the device constraints.
     pub fn coherent_array_zero_with_align<T: DmaPod>(
         &self,
         len: usize,
@@ -244,6 +388,13 @@ impl DeviceDma {
         CoherentArray::new_zero_with_align(self, len, align)
     }
 
+    /// Allocates a zero-initialized device-address-contiguous array of `len`
+    /// values of `T` for transfers in `direction`.
+    ///
+    /// The CPU mapping is normal memory, so callers use the explicit
+    /// `prepare_for_device` and `complete_for_cpu` operations, or the
+    /// higher-level `*_for_device` and `*_from_device` helpers, to transfer
+    /// ownership on non-coherent platforms.
     pub fn contiguous_array_zero<T: DmaPod>(
         &self,
         len: usize,
@@ -252,6 +403,10 @@ impl DeviceDma {
         ContiguousArray::new_zero(self, len, direction)
     }
 
+    /// Allocates a zero-initialized contiguous array with at least `align`
+    /// bytes of base alignment for transfers in `direction`.
+    ///
+    /// The effective alignment is the greater of `align` and `align_of::<T>()`.
     pub fn contiguous_array_zero_with_align<T: DmaPod>(
         &self,
         len: usize,
@@ -261,10 +416,14 @@ impl DeviceDma {
         ContiguousArray::new_zero_with_align(self, len, align, direction)
     }
 
+    /// Allocates a zero-initialized coherent value of `T` using its natural
+    /// alignment.
     pub fn coherent_box_zero<T: DmaPod>(&self) -> Result<CoherentBox<T>, DmaError> {
         CoherentBox::new_zero(self)
     }
 
+    /// Allocates a zero-initialized coherent value of `T` with at least
+    /// `align` bytes of base alignment.
     pub fn coherent_box_zero_with_align<T: DmaPod>(
         &self,
         align: usize,
@@ -272,6 +431,8 @@ impl DeviceDma {
         CoherentBox::new_zero_with_align(self, align)
     }
 
+    /// Allocates one zero-initialized contiguous value of `T` for transfers in
+    /// `direction`, using `T`'s natural alignment.
     pub fn contiguous_box_zero<T: DmaPod>(
         &self,
         direction: DmaDirection,
@@ -279,6 +440,8 @@ impl DeviceDma {
         ContiguousBox::new_zero(self, direction)
     }
 
+    /// Allocates one zero-initialized contiguous value of `T` with at least
+    /// `align` bytes of base alignment for transfers in `direction`.
     pub fn contiguous_box_zero_with_align<T: DmaPod>(
         &self,
         align: usize,
@@ -287,6 +450,12 @@ impl DeviceDma {
         ContiguousBox::new_zero_with_align(self, align, direction)
     }
 
+    /// Maps a borrowed slice for streaming DMA without preparing its contents
+    /// for device access.
+    ///
+    /// The returned mapping holds the exclusive borrow until it is unmapped or
+    /// dropped. Call [`StreamingMap::prepare_for_device`] or use
+    /// [`Self::map_streaming_slice_for_device`] before submitting the buffer.
     pub fn map_streaming_slice<'a, T: DmaPod>(
         &self,
         buff: &'a mut [T],
@@ -296,6 +465,12 @@ impl DeviceDma {
         StreamingMap::map(self, buff, align, direction)
     }
 
+    /// Maps a borrowed slice for streaming DMA and immediately prepares its
+    /// full byte range for device access.
+    ///
+    /// The returned mapping owns the exclusive borrow and performs cache and
+    /// bounce maintenance according to `T`, `align`, `direction`, and the
+    /// device coherency property.
     pub fn map_streaming_slice_for_device<'a, T: DmaPod>(
         &self,
         buff: &'a mut [T],
@@ -330,6 +505,11 @@ impl DeviceDma {
     }
 
     #[cfg(feature = "pool")]
+    /// Creates a pool that recycles contiguous byte buffers matching `layout`,
+    /// `direction`, and the device constraints.
+    ///
+    /// Up to `cap` buffers are preallocated; allocation failures during
+    /// preallocation are ignored so the pool can still serve later requests.
     pub fn contiguous_buffer_pool(
         &self,
         layout: core::alloc::Layout,
@@ -365,6 +545,16 @@ impl DeviceDma {
     }
 }
 
+/// Validates both alignments before taking the stricter one.
+///
+/// Taking the numerical maximum alone could turn an invalid alignment into a
+/// legal one that is not a multiple of the original. Zero adds no constraint.
+fn dma_alignment(base: usize, requested: usize) -> Result<usize, DmaError> {
+    let base = Layout::from_size_align(0, base.max(1))?.align();
+    let requested = Layout::from_size_align(0, requested.max(1))?.align();
+    Ok(base.max(requested))
+}
+
 fn check_dma_range(
     addr: DmaAddr,
     size: usize,
@@ -396,7 +586,7 @@ fn check_dma_range(
     if let Some(boundary) = constraints.boundary
         && size > 0
     {
-        let boundary = boundary as u64;
+        let boundary = boundary.max(1) as u64;
         let end = start + size.saturating_sub(1) as u64;
         if start / boundary != end / boundary {
             return Err(DmaError::BoundaryCross {

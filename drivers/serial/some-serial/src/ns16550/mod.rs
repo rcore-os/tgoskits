@@ -32,13 +32,17 @@ pub use mmio::*;
 pub use pio::*;
 pub use rockchip_fiq::*;
 
+/// Register-access backend for an NS16550/16450-compatible UART.
 pub trait Kind: Clone + Send + Sync + 'static {
     /// Whether LSR.THRE grants a whole empty FIFO. Backends synthesizing THRE
     /// from a not-full bit must instead recheck readiness after every byte.
     const TX_READY_IS_FIFO_EMPTY: bool = true;
 
+    /// Reads the raw 8-bit register at offset `reg`.
     fn read_reg(&self, reg: u8) -> u8;
+    /// Writes `val` to the raw 8-bit register at offset `reg`.
     fn write_reg(&self, reg: u8, val: u8);
+    /// Returns the base address of this UART register bank.
     fn get_base(&self) -> usize;
 
     /// Restores the exact interrupt-enable register image on startup failure.
@@ -46,6 +50,7 @@ pub trait Kind: Clone + Send + Sync + 'static {
         self.write_reg(UART_IER, value);
     }
 
+    /// Clears a backend-specific busy-detect status, if supported.
     fn ack_busy_detect(&self) {}
 
     /// Programs the divisor after validating all fallible parameters.
@@ -96,6 +101,8 @@ pub trait Kind: Clone + Send + Sync + 'static {
         clock_freq / (16 * divisor as u32)
     }
 
+    /// Selects data registers, masks interrupts, enables and clears the FIFOs,
+    /// and asserts DTR/RTS/OUT2.
     fn init(&self) {
         select_data_registers(self);
         self.write_flags(UART_IER, InterruptEnableFlags::empty());
@@ -117,10 +124,12 @@ pub trait Kind: Clone + Send + Sync + 'static {
     }
 
     // 类型安全的 bitflags 寄存器访问
+    /// Reads `reg` and retains all bits as typed flags `F`.
     fn read_flags<F: Flags<Bits = u8>>(&self, reg: u8) -> F {
         F::from_bits_retain(self.read_reg(reg))
     }
 
+    /// Writes the raw bit pattern of typed flags `F` to `reg`.
     fn write_flags<F: Flags<Bits = u8>>(&self, reg: u8, val: F) {
         self.write_reg(reg, val.bits());
     }
@@ -135,6 +144,7 @@ fn select_data_registers(port: &impl Kind) -> LineControlFlags {
     lcr
 }
 
+/// NS16550/16450-compatible UART controller over backend `T`.
 pub struct Ns16550<T: Kind> {
     pub(crate) base: T,
     pub(crate) clock_freq: u32,
@@ -505,6 +515,7 @@ impl<T: Kind> Ns16550<T> {
         self.base.write_reg(reg, val.bits());
     }
 
+    /// Returns whether the selected direction can make progress.
     pub fn pending(&mut self, direction: SerialDirection) -> bool {
         let lsr = self.read_lsr_preserving();
         match direction {
@@ -513,10 +524,16 @@ impl<T: Kind> Ns16550<T> {
         }
     }
 
+    /// Snapshots line readiness and latched receive errors from the LSR.
     pub fn poll_status(&mut self) -> SerialEvent {
         serial_event_from_lsr(self.read_lsr_preserving())
     }
 
+    /// Writes bytes while the transmitter is ready, without blocking.
+    ///
+    /// At most one observed FIFO burst is loaded, and backends whose THRE bit
+    /// does not mean FIFO-empty recheck readiness between bytes. Returns the
+    /// number of bytes accepted.
     pub fn try_write(&mut self, bytes: &[u8]) -> usize {
         if bytes.is_empty() || !self.poll_status().tx_ready() {
             return 0;
@@ -537,6 +554,11 @@ impl<T: Kind> Ns16550<T> {
         written
     }
 
+    /// Drains available receive bytes into `bytes` without blocking.
+    ///
+    /// Returns the number of bytes placed in the buffer. If any byte reports an
+    /// error, returns the first [`TransBytesError`] together with the total
+    /// number of bytes copied while draining.
     pub fn try_read(&mut self, bytes: &mut [u8]) -> Result<usize, TransBytesError> {
         let mut read_count = 0;
         let mut first_error = None;
@@ -572,10 +594,12 @@ impl<T: Kind> Ns16550<T> {
         }
     }
 
+    /// Writes one byte directly to the transmit holding register.
     pub fn write_byte(&mut self, byte: u8) {
         self.base.write_reg(UART_THR, byte);
     }
 
+    /// Reads one receive sample and clears its latched line-error bits.
     pub fn read_rx(&mut self) -> Option<RxSample> {
         read_rx_sample(&self.base, &mut self.saved_lsr)
     }
@@ -587,6 +611,10 @@ impl<T: Kind> Ns16550<T> {
         lsr | self.saved_lsr
     }
 
+    /// Consumes one byte or latched receive error described by `status`.
+    ///
+    /// Error precedence is overrun, parity, framing, then break; `None` means
+    /// the status had no data or error to consume.
     pub fn read_byte(&mut self, status: SerialEvent) -> Option<Result<u8, TransferError>> {
         if !status.rx_ready() && !status.rx_error() {
             return None;
@@ -617,10 +645,12 @@ impl<T: Kind> Ns16550<T> {
         None
     }
 
+    /// Enables the UART baseline state and refreshes the FIFO-safe TX burst size.
     pub fn open(&mut self) {
         self.init_core();
     }
 
+    /// Masks interrupts and deasserts DTR and RTS.
     pub fn close(&mut self) {
         self.write_flags(UART_IER, InterruptEnableFlags::empty());
 
@@ -629,10 +659,12 @@ impl<T: Kind> Ns16550<T> {
         self.write_flags(UART_MCR, mcr);
     }
 
+    /// Programs the interrupt-enable register from `events`.
     pub fn set_irq_mask(&mut self, events: SerialEventSet) {
         self.write_flags(UART_IER, interrupt_enable_for_events(events));
     }
 
+    /// Decodes the interrupt-enable register into serial event categories.
     pub fn get_irq_mask(&self) -> SerialEventSet {
         let ier: InterruptEnableFlags = self.read_flags(UART_IER);
         let mut events = SerialEventSet::empty();

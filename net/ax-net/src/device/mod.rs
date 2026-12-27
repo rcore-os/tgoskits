@@ -95,6 +95,7 @@ pub(crate) enum DeviceRxPoll {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// One neighbor or ARP entry reported by a device for userspace queries.
 pub struct ArpEntry {
     /// IPv4 address in network byte order.
     pub ip_addr: [u8; 4],

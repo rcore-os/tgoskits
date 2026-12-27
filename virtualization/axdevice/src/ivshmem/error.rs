@@ -46,6 +46,22 @@ pub enum IvshmemError {
         /// The operation that attempted the allocation.
         operation: &'static str,
     },
+    /// A provider returned storage that does not meet the link request.
+    ///
+    /// The request is a constraint, not evidence: this error means the real
+    /// allocation disagrees with it, so the link refuses the storage instead of
+    /// publishing bytes of an unproven size, alignment or memory type.
+    #[error("ivshmem shared backing is invalid: {detail}")]
+    InvalidBacking {
+        /// Diagnostic detail describing the rejected mismatch.
+        detail: String,
+    },
+    /// No host provider offers the requested kind of shared memory yet.
+    #[error("ivshmem shared memory is unsupported: {detail}")]
+    UnsupportedSharedMemory {
+        /// Diagnostic detail naming the missing provider.
+        detail: &'static str,
+    },
     /// A BAR0 access is not an aligned 32-bit access inside the register page.
     #[error(
         "ivshmem register access at offset {offset:#x} is not an aligned 32-bit offset inside the \

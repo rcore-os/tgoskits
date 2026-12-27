@@ -61,6 +61,10 @@ fn map_percpu_bind_error(error: ax_percpu::PerCpuError) -> CpuBindError {
     }
 }
 
+/// Returns the virtual base address and size in bytes of the boot stack for
+/// the given logical CPU.
+///
+/// Panics if no per-CPU metadata has been installed for `cpu_idx`.
 pub fn boot_stack_bounds(cpu_idx: usize) -> (VirtAddr, usize) {
     let meta = somehal::smp::cpu_meta(cpu_idx)
         .unwrap_or_else(|| panic!("missing somehal PerCpuMeta for cpu_idx {cpu_idx}"));
@@ -68,12 +72,14 @@ pub fn boot_stack_bounds(cpu_idx: usize) -> (VirtAddr, usize) {
     (VirtAddr::from(meta.stack_top_virt - stack_size), stack_size)
 }
 
+/// Returns the boot command line provided by the platform firmware, if any.
 pub fn bootargs() -> Option<&'static str> {
     somehal::bootargs()
 }
 
 pub use somehal::{Initramfs, InitramfsRange, InitramfsReclaim};
 
+/// Returns the physical range of the initial RAM filesystem, if one was supplied.
 pub fn initramfs_range() -> Option<InitramfsRange> {
     somehal::initramfs_range()
 }
@@ -83,10 +89,12 @@ pub fn take_initramfs_range() -> Option<Initramfs> {
     somehal::take_initramfs_range()
 }
 
+/// Returns 32 bytes of boot entropy supplied by the platform, if available.
 pub fn boot_entropy() -> Option<[u8; 32]> {
     somehal::boot_entropy()
 }
 
+/// Kernel-side callbacks used by `somehal` to bind CPUs and manage mappings.
 pub struct Kernel;
 
 impl KernelOp for Kernel {

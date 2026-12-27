@@ -22,6 +22,7 @@ impl TaskSystem {
             .expect("reserved first activation");
         assert_eq!(sched.lifecycle.state(), ThreadState::New);
         assert!(sched.affinity.affinity.contains(reserved.target()));
+        assert!(self.cpu_in_thread_domain(reserved.target(), core.sched()));
         let mut delivery = record
             .activation
             .take()
@@ -33,7 +34,7 @@ impl TaskSystem {
             sched.placement.begin_remote_wakeup(delivery.target());
             core.set_wake_cpu_hint(delivery.target());
             delivery.refresh_placement_demand();
-            delivery.commit();
+            delivery.commit_initial_activation();
             return;
         }
         let commit = self
@@ -107,7 +108,13 @@ impl TaskSystem {
         if sched.lifecycle.state() != ThreadState::Running {
             return Err(TaskError::NotReady);
         }
-        if !sched.affinity.affinity.contains(owner) && !matches!(reason, EnqueueReason::Migrated) {
+        if !self.cpu_in_thread_domain(owner, core.sched())
+            || (!sched.affinity.affinity.contains(owner)
+                && !matches!(
+                    reason,
+                    EnqueueReason::Migrated | EnqueueReason::InitialActivation
+                ))
+        {
             return Err(TaskError::InvalidCpu(owner.as_u32()));
         }
         cpu.as_ref()
@@ -121,7 +128,7 @@ impl TaskSystem {
         let mut active = core.sched().active(sched);
         let policy = active.policy();
         let mut queued_entity = active.entity().clone();
-        if matches!(reason, EnqueueReason::Wake)
+        if reason.is_activation()
             && matches!(policy, SchedulePolicy::Deadline(_))
             && !sched.is_pi_boosted()
         {

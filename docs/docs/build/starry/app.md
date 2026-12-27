@@ -7,6 +7,8 @@ sidebar_label: "应用运行"
 
 `cargo xtask starry app` 管理 `apps/starry/` 目录下发现的可运行应用。压力测试、K230、visual 等重型用例已从 `test-suit/starryos/` 迁移到 `apps/starry/`，通过 `app` 子命令显式运行，避免污染常规测试套件。nightly 性能应用位于 `benchmarks/starry/`，通过 `-t benchmark/<CASE>` 显式选择，不进入 `app qemu --all`。
 
+StarryOS 只维护 DeepSeek Harness（DSH）、Claude Code 和 Codex CLI，不再受理其他智能体 Harness 的新增、扩展或专属修复。若其他应用暴露了系统缺陷或缺失功能，请将议题改为描述具体的系统行为，附上最小复现步骤、预期与实际结果，并单独提交系统修复和通用回归测试。维护范围见 [#3408](https://github.com/rcore-os/tgoskits/issues/3408)。
+
 ## 1. 子命令
 
 `app` 下的三个子命令分别负责发现、QEMU 运行和板端运行。
