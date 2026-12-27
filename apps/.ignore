@@ -54,3 +54,6 @@ apps/starry/openssh
 
 # Rendering observation times out; explicit -t web-browser-firefox remains available.
 apps/starry/web-browser-firefox
+
+# Cursor CLI is not a maintained harness; keep it out of app --all discovery.
+apps/starry/cursor-cli

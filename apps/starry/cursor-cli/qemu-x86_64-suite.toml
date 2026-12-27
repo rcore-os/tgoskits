@@ -1,0 +1,33 @@
+# Cursor Agent D1..D5 functional suite driven by tests/mock_api.py.
+args = [
+    "-machine",
+    "q35",
+    "-cpu",
+    "Haswell",
+    "-nographic",
+    "-m",
+    "2G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = true
+to_bin = true
+shell_check_steps = [
+    { shell_prefix = "root@starry:", shell_cmd = "(. /etc/cursor-cli-test-env && sh /usr/libexec/cursor-cli/suite.sh) || printf 'STARRY_CURSOR_CLI_SUITE_FAILED\\n'", success_regex = ["(?m)^STARRY_CURSOR_CLI_SUITE_PASSED\\s*$"] },
+]
+fail_regex = [
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)page fault",
+    "(?i)segmentation fault",
+    "(?i)illegal instruction",
+    "(?i)\\bSIGILL\\b",
+    "(?i)exec format error",
+    "(?m)^STARRY_CURSOR_CLI_SUITE_FAILED\\s*$",
+]
+timeout = 600
