@@ -207,7 +207,15 @@ impl Interface for RiscvAplic {
     }
 
     fn reachable_cpus(&self, hwirq: HwIrq) -> Result<rdif_intc::CpuMask, IrqError> {
-        self.0.routes.reachable_cpus(hwirq)
+        self.0
+            .state
+            .lock_irqsave()
+            .reachable_cpus(&self.0.routes, hwirq)
+    }
+
+    fn global_state(&self, hwirq: HwIrq) -> Result<rdif_intc::IrqLineState, IrqError> {
+        let source = self.0.routes.checked_source(hwirq)?;
+        Ok(self.0.state.lock_irqsave().snapshot(source))
     }
 
     fn set_affinity(&mut self, hwirq: HwIrq, affinity: IrqAffinity) -> Result<(), IrqError> {

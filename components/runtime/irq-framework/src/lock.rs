@@ -21,7 +21,7 @@ impl MetadataLock {
         }
     }
 
-    pub(crate) fn lock<O: IrqOps>(&self, ops: &O) -> O::LocalIrqState {
+    fn lock<O: IrqOps>(&self, ops: &O) -> O::LocalIrqState {
         let state = ops.local_irq_save();
         while self
             .locked
@@ -33,7 +33,7 @@ impl MetadataLock {
         state
     }
 
-    pub(crate) fn unlock<O: IrqOps>(&self, ops: &O, state: O::LocalIrqState) {
+    fn unlock<O: IrqOps>(&self, ops: &O, state: O::LocalIrqState) {
         self.locked.store(false, Ordering::Release);
         ops.local_irq_restore(state);
     }

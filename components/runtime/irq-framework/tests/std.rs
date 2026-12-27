@@ -4,8 +4,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use irq_framework::{
     AutoEnable, CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqDomainId, IrqError,
-    IrqExecution, IrqId, IrqOps, IrqOrigin, IrqPlacement, IrqRequest, IrqReturn, IrqScope,
-    Registry, ShareMode, ThreadedRoute,
+    IrqExecution, IrqId, IrqLineState, IrqOps, IrqOrigin, IrqPlacement, IrqRequest, IrqReturn,
+    IrqScope, Registry, ShareMode, ThreadedRoute,
 };
 
 const TEST_DOMAIN: IrqDomainId = IrqDomainId(7);
@@ -105,7 +105,8 @@ impl IrqOps for &'static MockOps {
     }
 
     fn cpu_online(&self, cpu: CpuId) -> bool {
-        self.online_bits.load(Ordering::SeqCst) & (1usize << cpu.0) != 0
+        cpu.0 < usize::BITS as usize
+            && self.online_bits.load(Ordering::SeqCst) & (1usize << cpu.0) != 0
     }
 
     fn in_irq_context(&self) -> bool {
@@ -128,6 +129,13 @@ impl IrqOps for &'static MockOps {
         unsafe { f(arg) };
         self.set_current_cpu(old_cpu.0);
         Ok(())
+    }
+
+    fn global_state(&self, irq: IrqId) -> Result<IrqLineState, IrqError> {
+        Ok(IrqLineState {
+            affinity: IrqAffinity::Any,
+            enabled: self.line_enabled(irq, None),
+        })
     }
 
     fn reachable_cpus(&self, _irq: IrqId) -> Result<CpuMask, IrqError> {
@@ -185,7 +193,12 @@ fn irq_framework_request_dispatch_status_and_free_global_action() {
     let handle = registry.request(irq(3), count_request(&CALLS)).unwrap();
 
     assert_eq!(handle.irq(), irq(3));
-    assert_eq!(handle.id(), 1);
+    let foreign = Registry::new(leaked_ops());
+    let unrelated = foreign
+        .request(irq(3), IrqRequest::new(|_| IrqReturn::Unhandled))
+        .unwrap();
+    assert_eq!(registry.disable(unrelated), Err(IrqError::NotFound));
+    foreign.free(unrelated).unwrap();
     assert_eq!(ops.set_enabled_calls.load(Ordering::SeqCst), 2);
     assert!(registry.status(handle).unwrap().action_enabled);
 

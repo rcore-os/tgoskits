@@ -172,6 +172,7 @@ fn map_net_irq_error(err: IrqError) -> ax_net::PinnedNetIrqError {
         | IrqError::NotFound
         | IrqError::Timeout
         | IrqError::Controller
+        | IrqError::Quarantined
         | IrqError::InIrqContext => ax_net::PinnedNetIrqError::Other,
     }
 }

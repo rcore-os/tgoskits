@@ -22,6 +22,7 @@ use rdif_intc::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, ControllerIrqTranslation,
     DriverGeneric, HwIrq, Interface, IrqError, IrqTranslation,
 };
+use x2apic::ioapic::IrqFlags;
 
 use crate::ioapic::{IoApicInfo, PinPolarity, TriggerMode, X86IoApic};
 
@@ -30,25 +31,30 @@ pub struct IoApicIntc {
     ioapics: Vec<X86IoApic>,
     routes: Vec<AcpiGsiRoute>,
     destinations: Vec<(usize, u8)>,
+    default_destination: u8,
 }
 
 impl IoApicIntc {
-    /// Probes and masks every listed I/O APIC chip.
+    /// Probes and masks every listed I/O APIC chip. New routes target the
+    /// supplied physical APIC ID until a controller operation selects another.
     ///
     /// # Safety
     ///
     /// Every `info.mmio_base` must be the mapped register page of the chip it
     /// describes, and no other code may race the redirection tables during
     /// the probe.
-    pub unsafe fn new(ioapics: &[IoApicInfo]) -> Self {
+    pub unsafe fn new(ioapics: &[IoApicInfo], default_destination: u8) -> Self {
         Self {
             ioapics: ioapics
                 .iter()
                 .copied()
+                // SAFETY: the constructor requires the mapped chip pages to
+                // be valid and exclusively controlled throughout discovery.
                 .map(|info| unsafe { X86IoApic::new(info) })
                 .collect(),
             routes: Vec::new(),
             destinations: Vec::new(),
+            default_destination,
         }
     }
 
@@ -76,6 +82,50 @@ impl IoApicIntc {
             Ok(()) if enable => ioapic.unmask_input(route.controller_input).is_ok(),
             Ok(()) => true,
             Err(_) => false,
+        }
+    }
+
+    /// Reads the physical APIC destination and enable bit for a GSI.
+    /// Ambiguous routing cannot be rolled back with a single snapshot.
+    pub fn gsi_state(&mut self, gsi: u32) -> Result<(u8, bool), IrqError> {
+        let (chip, input) = self.gsi_input(gsi)?;
+        chip.input_state(input).map_err(|_| IrqError::Controller)
+    }
+
+    /// Reads back the mask and the programmed vector before a receiver
+    /// fence. A send still in progress could reach the LAPIC after its probe.
+    pub fn masked_gsi_vector(&mut self, gsi: u32) -> Result<u8, IrqError> {
+        let (chip, input) = self.gsi_input(gsi)?;
+        let entry = chip.input_entry(input).map_err(|_| IrqError::Controller)?;
+        let flags = entry.flags();
+        if !flags.contains(IrqFlags::MASKED)
+            || flags.intersects(IrqFlags::SEND_PENDING | IrqFlags::REMOTE_IRR)
+        {
+            return Err(IrqError::Busy);
+        }
+        Ok(entry.vector())
+    }
+
+    fn gsi_input(&mut self, gsi: u32) -> Result<(&mut X86IoApic, u8), IrqError> {
+        let mut routes = self.routes.iter().filter(|route| route.gsi == gsi);
+        let route = routes.next().copied();
+        if routes.next().is_some() {
+            return Err(IrqError::Unsupported);
+        }
+        if let Some(route) = route {
+            let chip = self
+                .ioapic_for_route_mut(&route)
+                .ok_or(IrqError::InvalidIrq)?;
+            Ok((chip, route.controller_input))
+        } else {
+            let chip = self
+                .ioapics
+                .iter_mut()
+                .find(|chip| chip.contains_gsi(gsi))
+                .ok_or(IrqError::InvalidIrq)?;
+            let input =
+                u8::try_from(gsi - chip.info().gsi_base).map_err(|_| IrqError::InvalidIrq)?;
+            Ok((chip, input))
         }
     }
 
@@ -119,18 +169,6 @@ impl IoApicIntc {
             .find(|ioapic| chip_owns_route(ioapic, route))
     }
 
-    fn remember_route(&mut self, route: AcpiGsiRoute) {
-        if let Some(existing) = self.routes.iter_mut().find(|r| {
-            r.controller_id == route.controller_id
-                && r.controller_address == route.controller_address
-                && r.gsi == route.gsi
-        }) {
-            *existing = route;
-        } else {
-            self.routes.push(route);
-        }
-    }
-
     fn remember_destination(&mut self, vector: usize, destination: u8) {
         if let Some((_, existing)) = self
             .destinations
@@ -147,7 +185,7 @@ impl IoApicIntc {
         self.destinations
             .iter()
             .find_map(|(known_vector, dest)| (*known_vector == vector).then_some(*dest))
-            .unwrap_or(0)
+            .unwrap_or(self.default_destination)
     }
 }
 
@@ -216,12 +254,24 @@ impl Interface for IoApicIntc {
         if translation.id.hwirq != HwIrq(route.gsi) {
             return Err(IrqError::InvalidIrq);
         }
-        self.remember_route(*route);
-        if self.set_route_enable(route, false) {
-            Ok(())
-        } else {
-            Err(IrqError::Unsupported)
+        if let Some(known) = self.routes.iter().find(|known| {
+            known.gsi == route.gsi
+                || (known.controller_address == route.controller_address
+                    && known.controller_input == route.controller_input)
+        }) {
+            // A shared requester can resolve firmware again while the first
+            // action is live. Never mask or reconfigure that owner's input.
+            return if known == route {
+                Ok(())
+            } else {
+                Err(IrqError::Busy)
+            };
         }
+        if !self.set_route_enable(route, false) {
+            return Err(IrqError::Unsupported);
+        }
+        self.routes.push(*route);
+        Ok(())
     }
 
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
@@ -258,7 +308,35 @@ mod tests {
     fn empty_intc() -> IoApicIntc {
         // An empty chip list performs no hardware access, so the aggregate's
         // bookkeeping can be verified on the host.
-        unsafe { IoApicIntc::new(&[]) }
+        unsafe { IoApicIntc::new(&[], 0) }
+    }
+
+    #[test]
+    fn receiver_fence_requires_a_masked_idle_input_and_uses_its_vector() {
+        // The selector is at 0, the data window at 0x10. Only the low
+        // redirection word matters here. A zero version exposes one input.
+        let registers = [const { core::cell::Cell::new(0u32) }; 5];
+        let info = IoApicInfo {
+            id: 0,
+            phys_address: 0xfec0_0000,
+            mmio_base: crate::VirtAddr::new(registers.as_ptr() as usize),
+            gsi_base: 24,
+        };
+        // SAFETY: both aligned registers remain live for the controller's
+        // lifetime. The fixture changes the window only between operations.
+        let mut intc = unsafe { IoApicIntc::new(&[info], 0) };
+        let window = &registers[4];
+        let masked = IrqFlags::MASKED.bits() | 0x67;
+        for word in [
+            0x67,
+            masked | IrqFlags::SEND_PENDING.bits(),
+            masked | (IrqFlags::LEVEL_TRIGGERED | IrqFlags::REMOTE_IRR).bits(),
+        ] {
+            window.set(word);
+            assert_eq!(intc.masked_gsi_vector(24), Err(IrqError::Busy));
+        }
+        window.set(masked);
+        assert_eq!(intc.masked_gsi_vector(24), Ok(0x67));
     }
 
     fn sample_route(gsi: u32) -> AcpiGsiRoute {
@@ -307,6 +385,7 @@ mod tests {
             intc.configure_acpi(&translation, &route),
             Err(IrqError::Unsupported)
         );
+        assert_eq!(intc.set_enabled(HwIrq(9), true), Err(IrqError::NotFound));
     }
 
     #[test]

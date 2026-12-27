@@ -142,6 +142,24 @@ pub(super) fn lpi_targets(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
     })
 }
 
+pub(super) fn lpi_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+    with_lpi(irq, |provider| {
+        let route = provider
+            .lpis
+            .get(&irq.hwirq.0)
+            .ok_or(IrqError::InvalidIrq)?;
+        if route.moving_to.is_some() {
+            return Err(IrqError::Controller);
+        }
+        Ok(crate::irq::IrqLineState {
+            affinity: crate::irq::IrqAffinity::Fixed(crate::irq::CpuId(usize::from(
+                route.collection,
+            ))),
+            enabled: route.enabled,
+        })
+    })
+}
+
 pub(super) fn set_lpi_affinity(
     irq: IrqId,
     affinity: crate::irq::IrqAffinity,
@@ -327,21 +345,40 @@ impl GicItsProvider {
         let route = *self.lpis.get(&intid).ok_or(IrqError::InvalidIrq)?;
         self.set_property_enabled(intid, enabled)?;
         self.send_command(ItsCommand::inv(route.device.0, route.event.0))?;
-        self.send_command(ItsCommand::sync(self.collection_target(route.collection)?))
-    }
-
-    fn move_lpi_to_collection(&mut self, intid: u32, collection: u16) -> Result<(), IrqError> {
-        let target = self.collection_target(collection)?;
-        let route = *self.lpis.get(&intid).ok_or(IrqError::InvalidIrq)?;
-        if route.collection == collection {
-            return Ok(());
-        }
-        self.send_command(ItsCommand::movi(route.device.0, route.event.0, collection))?;
-        self.send_command(ItsCommand::sync(target))?;
+        self.send_command(ItsCommand::sync(self.collection_target(route.collection)?))?;
         self.lpis
             .get_mut(&intid)
             .ok_or(IrqError::InvalidIrq)?
-            .collection = collection;
+            .enabled = enabled;
+        Ok(())
+    }
+
+    fn move_lpi_to_collection(&mut self, intid: u32, collection: u16) -> Result<(), IrqError> {
+        let route = *self.lpis.get(&intid).ok_or(IrqError::InvalidIrq)?;
+        if route.collection == collection && route.moving_to.is_none() {
+            return Ok(());
+        }
+        // MOVI can reach hardware even if completion times out. Retain both
+        // possible destinations until a move (including rollback) has retired
+        // at the previous Redistributor and its possible successor.
+        let pending = route.moving_to.unwrap_or(collection);
+        if collection != route.collection && collection != pending {
+            return Err(IrqError::Busy);
+        }
+        let previous = self.collection_target(route.collection)?;
+        let other = self.collection_target(pending)?;
+        self.lpis
+            .get_mut(&intid)
+            .ok_or(IrqError::InvalidIrq)?
+            .moving_to = Some(pending);
+        self.send_command(ItsCommand::movi(route.device.0, route.event.0, collection))?;
+        self.send_command(ItsCommand::sync(previous))?;
+        if other != previous {
+            self.send_command(ItsCommand::sync(other))?;
+        }
+        let committed = self.lpis.get_mut(&intid).ok_or(IrqError::InvalidIrq)?;
+        committed.collection = collection;
+        committed.moving_to = None;
         Ok(())
     }
 
@@ -480,6 +517,8 @@ impl Interface for GicItsProvider {
                         event,
                         leaf_irq,
                         collection: DEFAULT_COLLECTION_ID,
+                        moving_to: None,
+                        enabled: false,
                     },
                 );
                 if let Err(error) = self.bind_irq_route(parent_irq, leaf_irq) {
@@ -555,6 +594,8 @@ struct LpiRoute {
     event: MsiEventId,
     leaf_irq: IrqId,
     collection: u16,
+    moving_to: Option<u16>,
+    enabled: bool,
 }
 
 struct CommandQueue {

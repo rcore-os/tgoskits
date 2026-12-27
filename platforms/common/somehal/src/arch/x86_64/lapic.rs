@@ -13,7 +13,7 @@ use x86_apic_driver::{
 use super::vector::{
     APIC_ERROR_VECTOR, APIC_IPI_VECTOR, APIC_TIMER_VECTOR, SPURIOUS_VECTOR, lapic_ipi_irq_id,
 };
-use crate::irq::{IrqError, IrqId};
+use crate::irq::{CpuId, IrqError, IrqId};
 
 #[ax_percpu::def_percpu]
 static LOCAL_APIC: CpuLocalApic = CpuLocalApic::offline();
@@ -43,6 +43,39 @@ impl CpuLocalApic {
 
 pub(super) fn eoi() {
     with_current_lapic(|lapic, _timer| lapic.eoi());
+}
+
+/// Inspect IRR and ISR on the actual receiver. An IPI alone can overtake a
+/// lower-priority device interrupt. No route lock is held across the call.
+pub(super) fn vector_busy(cpu: CpuId, vector: u8) -> Result<bool, IrqError> {
+    struct Probe {
+        vector: u8,
+        busy: bool,
+    }
+
+    unsafe fn inspect(arg: *mut ()) {
+        // SAFETY: the synchronous caller exclusively lends its stack probe
+        // to this invocation. A local call also needs to exclude IRQ entry.
+        let probe = unsafe { &mut *arg.cast::<Probe>() };
+        let _irq = ax_sync::IrqSaveGuard::new();
+        probe.busy =
+            with_current_lapic(|lapic, _| lapic.vector_pending_or_in_service(probe.vector));
+    }
+
+    if !ax_irq::is_cpu_online(cpu.0) {
+        return Err(IrqError::CpuOffline);
+    }
+    let _pin = ax_sync::PreemptGuard::new();
+    if cpu.0 != ax_percpu::this_cpu_id() && !ax_cpu::interrupt::irqs_enabled() {
+        return Err(IrqError::InIrqContext);
+    }
+    let mut probe = Probe { vector, busy: true };
+    // SAFETY: the stack probe remains live and exclusive until the callback
+    // finishes or the request is cancelled. It only reads local registers.
+    unsafe {
+        ax_irq::run_on_cpu_sync(cpu, inspect, core::ptr::from_mut(&mut probe).cast())?;
+    }
+    Ok(probe.busy)
 }
 
 pub(super) fn ipi_vector(irq: IrqId) -> Result<u8, IrqError> {

@@ -12,15 +12,6 @@ pub fn set_controller_irq_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqEr
     with_intc_by_domain(irq.domain, |intc| intc.set_enabled(irq, enabled))
 }
 
-/// Routes one controller-owned IRQ through its registered controller capability.
-///
-/// Controllers whose target encoding depends on platform CPU identity tables
-/// report `Unsupported` here; the platform adapter performs that routing in its
-/// architecture backend instead of downcasting inside a shared helper.
-pub fn set_controller_irq_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-    with_intc_by_domain(irq.domain, |intc| intc.set_affinity(irq, affinity))
-}
-
 /// Validates one controller-owned IRQ without accessing registers.
 pub fn validate_controller_irq(irq: IrqId) -> Result<(), IrqError> {
     with_intc_by_domain(irq.domain, |intc| intc.validate_irq(irq))
@@ -89,6 +80,11 @@ pub fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError> {
 /// registry applies runtime admission, online and housekeeping constraints.
 pub fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
     Plat::reachable_cpus(irq)
+}
+
+/// Snapshots the controller's destination and enable bit for rollback.
+pub fn global_state(irq: IrqId) -> Result<super::IrqLineState, IrqError> {
+    Plat::global_state(irq)
 }
 
 /// Sets the hardware affinity of `irq`, applying it to the parent hardware line

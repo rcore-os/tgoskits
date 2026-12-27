@@ -1,6 +1,7 @@
 use ax_irq::{dispatch_ipi_irq_on, dispatch_irq_on, is_cpu_online};
 use ax_plat::irq::{
-    CpuId, CpuMask, IrqAffinity, IrqError, IrqId, IrqIf, IrqOrigin, IrqSource, IrqTrigger, TrapVector,
+    CpuId, CpuMask, IrqAffinity, IrqError, IrqId, IrqIf, IrqOrigin, IrqSource, IrqTrigger,
+    TrapVector,
 };
 
 #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
@@ -25,11 +26,6 @@ impl IrqIf for InterruptController {
     fn prepare(_vector: TrapVector) {}
 
     fn init_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
-        #[cfg(target_arch = "riscv64")]
-        ax_irq::init_host_irq_reservations(
-            somehal::irq::claim_host_external_line,
-            somehal::irq::release_host_external_line,
-        )?;
         somehal::irq::init_boot_irqs(cpu_id)
     }
 
@@ -61,6 +57,15 @@ impl IrqIf for InterruptController {
 
     fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
         somehal::irq::reachable_cpus(irq)
+    }
+
+    fn global_state(irq: IrqId) -> Result<ax_plat::irq::IrqLineState, IrqError> {
+        somehal::irq::global_state(irq)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn synchronize_entry(irq: IrqId, cpu: CpuId) -> Result<(), IrqError> {
+        somehal::arch::synchronize_irq_entry(irq, cpu)
     }
 
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {

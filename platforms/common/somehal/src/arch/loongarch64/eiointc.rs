@@ -40,12 +40,19 @@ module_driver!(
     ],
 );
 
-pub fn set_vector_enabled(vector: EioVector, enabled: bool) -> Result<(), rdif_intc::IrqError> {
-    let runtime = runtime().ok_or(rdif_intc::IrqError::Controller)?;
-    crate::irq::set_controller_irq_enabled(
-        crate::irq::IrqId::new(runtime.domain, crate::irq::HwIrq(vector.raw() as u32)),
-        enabled,
-    )
+/// Sets a cascade gate and returns its actual prior state under one device lock.
+pub(super) fn set_vector_enabled(
+    vector: EioVector,
+    enabled: bool,
+) -> Result<bool, rdif_intc::IrqError> {
+    let irq = irq_id(vector).ok_or(rdif_intc::IrqError::Controller)?;
+    crate::irq::with_intc_by_domain(irq.domain, |intc| {
+        let previous = intc.global_state(irq)?.enabled;
+        if previous != enabled {
+            intc.set_enabled(irq, enabled)?;
+        }
+        Ok(previous)
+    })
 }
 
 pub(super) fn enable_cascade() {

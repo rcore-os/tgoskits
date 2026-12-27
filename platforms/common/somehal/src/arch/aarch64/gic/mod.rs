@@ -217,6 +217,22 @@ pub(super) fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
     }
 }
 
+pub(super) fn global_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+    if !owns_domain(irq.domain) {
+        return Err(IrqError::InvalidIrq);
+    }
+    match irq.hwirq.0 {
+        0..32 => Err(IrqError::Unsupported),
+        32..1020 => match backend() {
+            GicBackend::V2 => v2::spi_state(irq),
+            GicBackend::V3 => v3::spi_state(irq),
+            GicBackend::None => Err(IrqError::Unsupported),
+        },
+        its::LPI_INTID_BASE.. => its::lpi_state(irq),
+        _ => Err(IrqError::InvalidIrq),
+    }
+}
+
 /// Sets the CPU affinity of `irq` in the active GIC backend.
 pub fn irq_set_affinity(
     irq: IrqId,

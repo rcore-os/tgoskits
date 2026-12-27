@@ -2,13 +2,20 @@
 
 pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, CpuMask, HwIrq,
-    IrqAffinity, IrqDomainId, IrqError, IrqId, IrqSource, IrqTrigger,
+    IrqAffinity, IrqDomainId, IrqError, IrqId, IrqLineState, IrqSource, IrqTrigger,
 };
 pub use rdif_intc;
 
 use crate::{arch::Plat, common::PlatOp};
 
 mod domain;
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn with_test_domains(f: impl FnOnce()) {
+    let _guard = domain::TEST_LOCK.lock().unwrap();
+    domain::reset_for_test();
+    f();
+    domain::reset_for_test();
+}
 #[cfg(any(test, target_arch = "riscv64", target_arch = "aarch64"))]
 pub(crate) mod endpoint;
 #[cfg(any(test, target_arch = "riscv64"))]
@@ -24,8 +31,8 @@ pub use active::ActiveIrq;
 pub use active::RiscvPlicClaim;
 pub(crate) use control::with_intc_by_domain;
 pub use control::{
-    intc_by_domain, irq_set_affinity, irq_set_enable, irq_setup_by_fdt, reachable_cpus,
-    set_controller_irq_affinity, set_controller_irq_enabled, validate_controller_irq,
+    global_state, intc_by_domain, irq_set_affinity, irq_set_enable, irq_setup_by_fdt,
+    reachable_cpus, set_controller_irq_enabled, validate_controller_irq,
 };
 #[cfg(axtest)]
 pub use domain::with_irq_domains_locked_for_test;

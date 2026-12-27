@@ -108,16 +108,19 @@ pub(super) enum CascadeTransitionError<E> {
 #[cfg(any(test, target_arch = "loongarch64"))]
 pub(super) fn apply_parent_first_transition<E>(
     enabled: bool,
-    mut set_parent: impl FnMut(bool) -> Result<(), E>,
+    mut set_parent: impl FnMut(bool) -> Result<bool, E>,
     set_local: impl FnOnce(bool) -> Result<(), E>,
 ) -> Result<(), CascadeTransitionError<E>> {
-    set_parent(enabled).map_err(CascadeTransitionError::Parent)?;
+    let previous = set_parent(enabled).map_err(CascadeTransitionError::Parent)?;
     let local = match set_local(enabled) {
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
-    match set_parent(!enabled) {
-        Ok(()) => Err(CascadeTransitionError::Local(local)),
+    if previous == enabled {
+        return Err(CascadeTransitionError::Local(local));
+    }
+    match set_parent(previous) {
+        Ok(_) => Err(CascadeTransitionError::Local(local)),
         Err(rollback) => Err(CascadeTransitionError::Rollback { local, rollback }),
     }
 }
@@ -544,7 +547,7 @@ mod tests {
             true,
             |enabled| {
                 calls.borrow_mut().push(("parent", enabled));
-                Ok::<_, u8>(())
+                Ok::<_, u8>(!enabled)
             },
             |enabled| {
                 calls.borrow_mut().push(("local", enabled));
@@ -557,6 +560,17 @@ mod tests {
             *calls.borrow(),
             alloc::vec![("parent", true), ("local", true), ("parent", false)]
         );
+
+        // A repeated mask during rollback must not unmask an already
+        // disabled parent when the local controller is busy.
+        let parent = core::cell::Cell::new(false);
+        let result = apply_parent_first_transition(
+            false,
+            |enabled| Ok::<_, u8>(parent.replace(enabled)),
+            |_| Err(7),
+        );
+        assert_eq!(result, Err(CascadeTransitionError::Local(7)));
+        assert!(!parent.get());
     }
 
     #[test]
@@ -565,7 +579,7 @@ mod tests {
 
         let result = apply_parent_first_transition(
             false,
-            |_| Err::<(), _>(3u8),
+            |_| Err::<bool, _>(3u8),
             |_| {
                 local_called.set(true);
                 Ok(())
@@ -585,7 +599,7 @@ mod tests {
             |_| {
                 let call = parent_calls.get();
                 parent_calls.set(call + 1);
-                if call == 0 { Ok(()) } else { Err(9u8) }
+                if call == 0 { Ok(false) } else { Err(9u8) }
             },
             |_| Err(7u8),
         );

@@ -7,7 +7,9 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::ops::{Deref, DerefMut};
 
-pub use irq_framework::{CpuId, CpuMask, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId};
+pub use irq_framework::{
+    CpuId, CpuMask, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId, IrqLineState,
+};
 pub use rdif_base::{
     DriverGeneric, KError, io,
     irq::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, IrqConfig, Trigger},
@@ -134,6 +136,13 @@ pub trait Interface: DriverGeneric {
         Err(IrqError::Unsupported)
     }
 
+    /// Snapshots the committed hardware route and enable state. A device
+    /// whose fixed wiring has no programmable selector reports the platform
+    /// default, which its adapter translates into the logical destination.
+    fn global_state(&self, _hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
     /// Applies a routing preference this controller can encode by itself.
     ///
     /// Controllers whose target encoding depends on platform-owned CPU
@@ -231,6 +240,12 @@ impl Intc {
     pub fn reachable_cpus(&self, irq: IrqId) -> Result<CpuMask, IrqError> {
         self.validate_irq(irq)?;
         self.inner.reachable_cpus(irq.hwirq)
+    }
+
+    /// Returns the validated source configuration without programming it.
+    pub fn global_state(&self, irq: IrqId) -> Result<IrqLineState, IrqError> {
+        self.validate_irq(irq)?;
+        self.inner.global_state(irq.hwirq)
     }
 
     /// Routes `irq` through this controller using the requested affinity.
@@ -405,6 +420,7 @@ mod tests {
         let foreign = IrqId::new(IrqDomainId(12), HwIrq(5));
 
         assert_eq!(intc.reachable_cpus(foreign), Err(IrqError::InvalidIrq));
+        assert_eq!(intc.global_state(foreign), Err(IrqError::InvalidIrq));
         assert_eq!(intc.validate_irq(foreign), Err(IrqError::InvalidIrq));
         assert_eq!(intc.set_enabled(foreign, true), Err(IrqError::InvalidIrq));
         assert_eq!(

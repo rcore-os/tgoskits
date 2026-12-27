@@ -260,6 +260,24 @@ pub fn irq_set_trigger(irq: IrqId, trigger: Trigger) -> Result<(), crate::irq::I
     )
 }
 
+pub(super) fn spi_state(irq: IrqId) -> Result<crate::irq::IrqLineState, crate::irq::IrqError> {
+    super::with_gic_line::<Gic, _>(irq, |gic| {
+        let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
+        let hardware = gic.get_target_cpu(intid);
+        let cpu = (0..someboot::smp::cpu_count())
+            .find(|&cpu| match cpu_target(cpu) {
+                Some(CpuInterfaceTarget::Explicit(mask)) => mask == hardware,
+                Some(CpuInterfaceTarget::ImplicitUniprocessor) => true,
+                None => false,
+            })
+            .ok_or(crate::irq::IrqError::Unsupported)?;
+        Ok(crate::irq::IrqLineState {
+            affinity: crate::irq::IrqAffinity::Fixed(crate::irq::CpuId(cpu)),
+            enabled: gic.is_irq_enable(intid),
+        })
+    })
+}
+
 pub fn irq_set_affinity(
     irq: IrqId,
     affinity: crate::irq::IrqAffinity,
@@ -267,10 +285,12 @@ pub fn irq_set_affinity(
     if irq.hwirq.0 < 32 {
         return Err(crate::irq::IrqError::Unsupported);
     }
-    let crate::irq::IrqAffinity::Fixed(cpu) = affinity else {
-        return crate::irq::validate_controller_irq(irq);
+    let cpu = match affinity {
+        crate::irq::IrqAffinity::Fixed(cpu) => cpu.0,
+        // GICv2 initializes SPIs to the primary CPU's discovered target bit.
+        crate::irq::IrqAffinity::Any => 0,
     };
-    let target_cpu = cpu_target(cpu.0).ok_or(crate::irq::IrqError::InvalidIrq)?;
+    let target_cpu = cpu_target(cpu).ok_or(crate::irq::IrqError::InvalidCpu)?;
     super::with_gic_line::<Gic, _>(irq, |gic| {
         let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
         gic.route_interrupt_to_cpu(intid, target_cpu);

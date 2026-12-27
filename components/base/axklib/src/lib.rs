@@ -171,13 +171,16 @@ pub trait Klib {
     /// Initializes the wall-clock epoch offset from an absolute epoch time.
     fn time_try_init_epoch_offset(epoch_time_nanos: u64) -> bool;
 
-    /// Enable or disable a domain-scoped platform IRQ.
+    /// Enable or disable a CPU-local platform IRQ. Global lines require their handle.
     fn irq_set_enable(irq: IrqId, enabled: bool) -> KlibResult;
 
     /// Request a shared IRQ action and return its handle on success.
+    /// Queued messages can cause `ResourceBusy`. Allow the worker to run
+    /// before retrying with a new handler in task context.
     fn irq_request_shared(irq: IrqId, handler: BoxedIrqHandler) -> KlibResult<IrqHandle>;
 
-    /// Request a shared IRQ action without enabling it.
+    /// Request a shared IRQ action without enabling it. The same queued
+    /// message and retry rules as [`crate::irq::request_shared`] apply.
     fn irq_request_shared_disabled(irq: IrqId, handler: BoxedIrqHandler) -> KlibResult<IrqHandle>;
 
     /// Request a per-CPU IRQ action and return its handle on success.
@@ -271,6 +274,8 @@ pub mod irq {
     };
 
     /// Request a shared IRQ action and return its handle on success.
+    /// Queued messages can cause `ResourceBusy`. Allow the worker to run
+    /// before retrying with a new handler in task context.
     pub fn request_shared(
         irq: IrqId,
         handler: impl FnMut(IrqContext) -> IrqReturn + Send + 'static,
@@ -278,7 +283,8 @@ pub mod irq {
         super::klib::irq_request_shared(irq, alloc::boxed::Box::new(handler))
     }
 
-    /// Request a shared IRQ action without enabling it.
+    /// Request a shared IRQ action without enabling it. The same queued
+    /// message and retry rules as [`crate::irq::request_shared`] apply.
     pub fn request_shared_disabled(
         irq: IrqId,
         handler: impl FnMut(IrqContext) -> IrqReturn + Send + 'static,

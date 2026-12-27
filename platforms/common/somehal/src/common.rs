@@ -11,6 +11,8 @@ pub(crate) trait PlatOp {
 
     fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError>;
 
+    fn global_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError>;
+
     fn irq_set_affinity(_irq: IrqId, _affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
     }

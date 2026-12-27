@@ -213,6 +213,25 @@ pub(super) fn spi_targets(irq: IrqId) -> Result<crate::irq::CpuMask, crate::irq:
     })
 }
 
+pub(super) fn spi_state(irq: IrqId) -> Result<crate::irq::IrqLineState, crate::irq::IrqError> {
+    super::with_gic_line::<Gic, _>(irq, |gic| {
+        let intid = checked_runtime_intid(irq.hwirq.0, gic.spi_limit())?;
+        let affinity = match gic.get_target_cpu(intid) {
+            Some(target) => {
+                let cpu = (0..someboot::smp::cpu_count())
+                    .find(|&cpu| super::hardware_cpu_id(cpu).map(affinity_from_mpidr) == Ok(target))
+                    .ok_or(crate::irq::IrqError::Unsupported)?;
+                crate::irq::IrqAffinity::Fixed(crate::irq::CpuId(cpu))
+            }
+            None => crate::irq::IrqAffinity::Any,
+        };
+        Ok(crate::irq::IrqLineState {
+            affinity,
+            enabled: gic.is_irq_enable(intid),
+        })
+    })
+}
+
 pub fn irq_set_affinity(
     irq: IrqId,
     affinity: crate::irq::IrqAffinity,
@@ -230,9 +249,9 @@ pub fn irq_set_affinity(
         }
     };
     super::with_gic_line::<Gic, _>(irq, |gic| {
-        let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
-        gic.set_target_cpu(intid, target);
-        Ok::<(), crate::irq::IrqError>(())
+        let intid = checked_runtime_intid(irq.hwirq.0, gic.spi_limit())?;
+        gic.set_target_cpu(intid, target)
+            .map_err(|_| crate::irq::IrqError::Timeout)
     })
 }
 

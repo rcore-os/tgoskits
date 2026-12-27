@@ -72,6 +72,19 @@ fn checked_cpu_local_irq(hwirq: HwIrq) -> Result<IrqId, IrqError> {
     }
 }
 
+fn with_external_controller<T>(
+    irq: IrqId,
+    operation: impl FnOnce(&mut rdif_intc::Intc) -> Result<T, IrqError>,
+) -> Result<T, IrqError> {
+    if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+        return Err(IrqError::Unsupported);
+    }
+    if !irq::is_external_domain(irq.domain) {
+        return Err(IrqError::InvalidIrq);
+    }
+    crate::irq::with_intc_by_domain(irq.domain, operation)
+}
+
 impl PlatOp for Plat {
     type ActiveIrq = irq::ActiveIrq;
 
@@ -86,23 +99,15 @@ impl PlatOp for Plat {
     }
 
     fn reachable_cpus(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
-        if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
-            return Err(IrqError::Unsupported);
-        }
-        if !irq::is_external_domain(irq.domain) {
-            return Err(IrqError::InvalidIrq);
-        }
-        crate::irq::with_intc_by_domain(irq.domain, |intc| intc.reachable_cpus(irq))
+        with_external_controller(irq, |intc| intc.reachable_cpus(irq))
+    }
+
+    fn global_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+        with_external_controller(irq, |intc| intc.global_state(irq))
     }
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
-        if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
-            return Err(IrqError::Unsupported);
-        }
-        if irq::is_external_domain(irq.domain) {
-            return crate::irq::set_controller_irq_affinity(irq, affinity);
-        }
-        Err(IrqError::InvalidIrq)
+        with_external_controller(irq, |intc| intc.set_affinity(irq, affinity))
     }
 
     fn begin_irq(raw: usize) -> Option<Self::ActiveIrq> {

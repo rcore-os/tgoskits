@@ -143,6 +143,9 @@ impl PlatOp for Plat {
             return Err(IrqError::InvalidIrq);
         }
 
+        if pch_pic::resolve(irq) != irq {
+            return Err(IrqError::Busy);
+        }
         if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::LoongArchPchPic) {
             pch_pic::set_irq_enabled(irq, enable)
         } else if is_loongarch_external_domain(irq.domain) {
@@ -159,6 +162,9 @@ impl PlatOp for Plat {
         if !is_loongarch_external_domain(irq.domain) {
             return Err(IrqError::InvalidIrq);
         }
+        if pch_pic::resolve(irq) != irq {
+            return Err(IrqError::Busy);
+        }
         crate::irq::validate_controller_irq(irq)?;
         if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::LoongArchPchPic) {
             let parent = parent_irq_for_leaf(irq).ok_or(IrqError::InvalidIrq)?;
@@ -170,6 +176,29 @@ impl PlatOp for Plat {
             return Err(IrqError::Unsupported);
         }
         Ok(crate::irq::CpuMask::from_cpu(CpuId(0)))
+    }
+
+    fn global_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+        let cpu = Self::reachable_cpus(irq)?
+            .iter()
+            .next()
+            .ok_or(IrqError::Unsupported)?;
+        let read = |id: IrqId| {
+            crate::irq::with_intc_by_domain(id.domain, |intc| {
+                intc.global_state(id).map(|state| state.enabled)
+            })
+        };
+        let enabled = read(irq)?;
+        if let Some(parent) = parent_irq_for_leaf(irq)
+            && read(parent)? != enabled
+        {
+            // The two halves cannot be restored from one enable bit.
+            return Err(IrqError::Unsupported);
+        }
+        Ok(crate::irq::IrqLineState {
+            affinity: crate::irq::IrqAffinity::Fixed(cpu),
+            enabled,
+        })
     }
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {

@@ -2,7 +2,7 @@
 
 use rdif_intc::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, ControllerIrqTranslation,
-    DriverGeneric, HwIrq, Interface, IrqError, IrqTranslation, Trigger,
+    DriverGeneric, HwIrq, Interface, IrqAffinity, IrqError, IrqLineState, IrqTranslation, Trigger,
 };
 
 use crate::{
@@ -32,6 +32,15 @@ impl<A: IocsrAccess> Interface for EioIntcController<A> {
     fn configure(&mut self, translation: &IrqTranslation) -> Result<(), IrqError> {
         let vector = EioVector::new(translation.id.hwirq.0 as usize).map_err(map_core_error)?;
         ensure_index("EIOINTC vector", vector.raw(), self.vector_count())
+    }
+
+    fn global_state(&self, hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        let vector = EioVector::new(hwirq.0 as usize).map_err(map_core_error)?;
+        let enabled = self.is_enabled(vector).map_err(map_core_error)?;
+        Ok(IrqLineState {
+            affinity: IrqAffinity::Any,
+            enabled,
+        })
     }
 
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
@@ -110,6 +119,15 @@ impl Interface for PchPicController {
         .map_err(map_core_error)
     }
 
+    fn global_state(&self, hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        let input = checked_pch_input(self, hwirq)?;
+        let enabled = self.is_enabled(input).map_err(map_core_error)?;
+        Ok(IrqLineState {
+            affinity: IrqAffinity::Any,
+            enabled,
+        })
+    }
+
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
         let input = checked_pch_input(self, hwirq)?;
         PchPicController::set_enabled(self, input, enabled).map_err(map_core_error)
@@ -173,6 +191,14 @@ impl Interface for LioIntcController {
             return Err(IrqError::Unsupported);
         }
         self.configure(translation)
+    }
+
+    fn global_state(&self, hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        let enabled = self.is_enabled(checked_lio_input(self, hwirq)?);
+        Ok(IrqLineState {
+            affinity: IrqAffinity::Any,
+            enabled,
+        })
     }
 
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {

@@ -29,8 +29,8 @@ pub struct PciMsiTarget {
 ///
 /// The lease programs the endpoint's MSI-X table with masked entries during
 /// allocation. Vectors are enabled explicitly through [`Self::enable`] or
-/// [`Self::enable_source`], and are disabled and freed when the lease is
-/// dropped.
+/// [`Self::enable_source`]. Drop masks each entry and releases the allocation
+/// only after all earlier deliveries have drained.
 pub struct PciIrqLease {
     provider: DeviceId,
     allocation: Option<MsiAllocation>,
@@ -315,9 +315,20 @@ impl PciIrqLease {
         let mut disabled = true;
         if let Some(allocation) = &self.allocation {
             for vector in allocation.vectors() {
-                if let Err(err) = self.table.mask(vector.index.0) {
-                    warn!("failed to mask MSI-X table entry {:?}: {err}", vector.index);
-                    disabled = false;
+                // The mask write is posted. Read back this entry on the same
+                // function before inspecting any receiving interrupt controller.
+                match self.table.entry(vector.index.0) {
+                    Ok(entry) => {
+                        entry.mask();
+                        if !entry.is_masked() {
+                            warn!("MSI-X table entry {:?} stayed unmasked", vector.index);
+                            disabled = false;
+                        }
+                    }
+                    Err(err) => {
+                        warn!("failed to mask MSI-X table entry {:?}: {err}", vector.index);
+                        disabled = false;
+                    }
                 }
             }
             if let Ok(provider) = rdrive::get::<Msi>(self.provider)
@@ -345,22 +356,49 @@ impl PciIrqLease {
             return false;
         };
         for _ in 0..MAX_DRAIN_POLLS {
-            {
-                let Ok(mut guard) = provider.lock() else {
+            let Ok(mut guard) = provider.lock() else {
+                return false;
+            };
+            match guard.quiesce(&allocation) {
+                Ok(true) => {
+                    drop(guard);
+                    return Self::release_closed(&provider, allocation);
+                }
+                Ok(false) => drop(guard),
+                Err(error) => {
+                    warn!("failed to close MSI-X routes: {error:?}");
                     return false;
-                };
-                match guard.quiesce(&allocation) {
-                    Ok(true) => return guard.free(allocation).is_ok(),
-                    Ok(false) => {}
-                    Err(error) => {
-                        warn!("failed to close MSI-X routes: {error:?}");
-                        return false;
-                    }
                 }
             }
             core::hint::spin_loop();
         }
         false
+    }
+
+    fn release_closed(provider: &rdrive::Device<Msi>, allocation: MsiAllocation) -> bool {
+        let Ok(mut guard) = provider.lock() else {
+            return false;
+        };
+        for vector in allocation.vectors() {
+            let fence = match guard.receiver_fence(vector) {
+                Ok(None) => continue,
+                Ok(Some(fence)) => fence,
+                Err(error) => {
+                    warn!("cannot check MSI-X receiver for {vector:?}: {error:?}");
+                    return false;
+                }
+            };
+            drop(guard);
+            if let Err(error) = fence.drain() {
+                warn!("MSI-X receiver drain failed for {vector:?}: {error:?}");
+                return false;
+            }
+            let Ok(next) = provider.lock() else {
+                return false;
+            };
+            guard = next;
+        }
+        guard.free(allocation).is_ok()
     }
 
     fn vectors(&self) -> &[rdif_msi::MsiVector] {

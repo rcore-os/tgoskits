@@ -16,7 +16,7 @@ pub use threaded::DeferredActivation;
 pub use types::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
     ConcurrentBoxedIrqHandler, CpuId, CpuMask, CpuMaskIter, HwIrq, IrqAffinity, IrqContext,
-    IrqDomainId, IrqError, IrqExecution, IrqHandle, IrqId, IrqOps, IrqOrigin, IrqOutcome,
-    IrqPlacement, IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus, IrqTrigger, ShareMode,
-    TrapVector,
+    IrqDomainId, IrqError, IrqExecution, IrqFault, IrqHandle, IrqId, IrqLineState, IrqOps,
+    IrqOrigin, IrqOutcome, IrqPlacement, IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus,
+    IrqTrigger, ShareMode, TrapVector,
 };

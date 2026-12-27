@@ -76,6 +76,9 @@ impl Interface for super::v3::Gic {
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
         let intid = checked_rdif_intid(hwirq.0, self.spi_limit())?;
         self.set_irq_enable(intid, enabled);
+        if !enabled && !intid.is_private() {
+            self.wait_for_distributor().map_err(|_| IrqError::Timeout)?;
+        }
         Ok(())
     }
 }

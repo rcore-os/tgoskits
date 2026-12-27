@@ -76,7 +76,11 @@ fn probe_ioapic(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
             gsi_base: ioapic.gsi_base,
         })
         .collect();
-    let intc = unsafe { IoApicIntc::new(&infos) };
+    let destination = physical_destination(crate::irq::CpuId(0))
+        .map_err(|_| OnProbeError::other("primary APIC ID cannot receive IOAPIC interrupts"))?;
+    // SAFETY: the firmware-selected IOAPIC pages are mapped for the kernel
+    // lifetime and this probe has sole access until device publication.
+    let intc = unsafe { IoApicIntc::new(&infos, destination) };
     dev.register(rdif_intc::Intc::new(domain, intc));
     IOAPIC_INTC
         .get_or_try_init(|| rdrive::get::<rdif_intc::Intc>(owner).map(|device| (domain, device)))
@@ -94,7 +98,47 @@ fn probe_ioapic(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
 // an eight-bit destination, even when the local APIC uses x2APIC IDs.
 fn physical_destination(cpu: crate::irq::CpuId) -> Result<u8, IrqError> {
     let id = someboot::smp::cpu_idx_to_id(cpu.0).ok_or(IrqError::InvalidCpu)?;
-    u8::try_from(id).map_err(|_| IrqError::InvalidCpu)
+    // 0xff is the broadcast destination in an eight-bit physical address.
+    u8::try_from(id)
+        .ok()
+        .filter(|&dest| dest != u8::MAX)
+        .ok_or(IrqError::InvalidCpu)
+}
+
+fn physical_state(destination: u8, enabled: bool) -> Result<crate::irq::IrqLineState, IrqError> {
+    let cpu =
+        someboot::smp::cpu_id_to_idx(usize::from(destination)).ok_or(IrqError::Unsupported)?;
+    if destination == u8::MAX {
+        return Err(IrqError::Unsupported);
+    }
+    Ok(crate::irq::IrqLineState {
+        affinity: crate::irq::IrqAffinity::Fixed(crate::irq::CpuId(cpu)),
+        enabled,
+    })
+}
+
+/// Synchronizes a masked global interrupt before changing its owner or route.
+pub fn synchronize_irq_entry(irq: IrqId, cpu: crate::irq::CpuId) -> Result<(), IrqError> {
+    let Some((_, intc)) = IOAPIC_INTC
+        .get()
+        .filter(|(domain, _)| *domain == irq.domain)
+    else {
+        // MSI-X has a separate receiver fence owned by the PCI lease.
+        // SAFETY: this barrier neither borrows nor dereferences any data.
+        return unsafe { ax_irq::run_on_cpu_sync(cpu, |_| {}, core::ptr::null_mut()) };
+    };
+    let vector = {
+        let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
+        intc.typed_mut::<IoApicIntc>()
+            .ok_or(IrqError::Controller)?
+            .masked_gsi_vector(irq.hwirq.0)?
+    };
+    // The registry still admits the old owner. Drop the IOAPIC lock before
+    // calling the receiver, which may need to finish that owner's handler.
+    if lapic::vector_busy(cpu, vector)? {
+        return Err(IrqError::Busy);
+    }
+    Ok(())
 }
 
 impl PlatOp for Plat {
@@ -160,6 +204,26 @@ impl PlatOp for Plat {
         )
     }
 
+    fn global_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+        if irq.domain == X86_LAPIC_DOMAIN || irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            return Err(IrqError::Unsupported);
+        }
+        if IOAPIC_INTC
+            .get()
+            .is_some_and(|(domain, _)| *domain == irq.domain)
+        {
+            return crate::irq::with_intc_by_domain(irq.domain, |intc| {
+                intc.validate_irq(irq)?;
+                let controller = intc
+                    .typed_mut::<IoApicIntc>()
+                    .ok_or(IrqError::Unsupported)?;
+                let (destination, enabled) = controller.gsi_state(irq.hwirq.0)?;
+                physical_state(destination, enabled)
+            });
+        }
+        crate::irq::route::with_control_target(irq, msi::global_state)
+    }
+
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if irq.domain == X86_LAPIC_DOMAIN || irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return Err(IrqError::Unsupported);
@@ -176,7 +240,7 @@ impl PlatOp for Plat {
         }
 
         let dest = match affinity {
-            crate::irq::IrqAffinity::Any => 0,
+            crate::irq::IrqAffinity::Any => physical_destination(crate::irq::CpuId(0))?,
             crate::irq::IrqAffinity::Fixed(cpu) => physical_destination(cpu)?,
         };
         if set_ioapic_gsi_destination(irq.domain, irq.hwirq.0, dest)? {

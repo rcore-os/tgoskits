@@ -87,6 +87,9 @@ struct SourceConfig {
 #[derive(Clone, Copy)]
 enum SourceState {
     Unconfigured(SourceConfig),
+    // A rejected write invalidated a previously configured masked source.
+    // Restoring its destination must also rebuild SOURCECFG before commit.
+    RestorePending(SourceConfig),
     Configured(SourceConfig),
     Enabled(SourceConfig),
     // Masking cannot withdraw a message queued in the target IMSIC file.
@@ -97,6 +100,7 @@ impl SourceState {
     fn config(self) -> SourceConfig {
         match self {
             Self::Unconfigured(config)
+            | Self::RestorePending(config)
             | Self::Configured(config)
             | Self::Enabled(config)
             | Self::Masked(config) => config,
@@ -126,6 +130,32 @@ impl<'a> AplicState<'a> {
         self.registers.enable_msi_domain();
     }
 
+    pub(crate) fn reachable_cpus(
+        &self,
+        routes: &AplicMsiRoutes<'_>,
+        hwirq: HwIrq,
+    ) -> Result<crate::irq::CpuMask, IrqError> {
+        let source = routes.checked_source(hwirq)?;
+        match self.sources[source.get() as usize] {
+            SourceState::Enabled(config) | SourceState::Masked(config) => {
+                // Masking the APLIC cannot recall an outstanding IMSIC message.
+                crate::irq::CpuMask::try_from_cpus([crate::irq::CpuId(logical_cpu(
+                    config.affinity,
+                ))])
+            }
+            SourceState::RestorePending(_) => Err(IrqError::Controller),
+            _ => routes.reachable_cpus(hwirq),
+        }
+    }
+
+    pub(crate) fn snapshot(&self, source: AplicSource) -> crate::irq::IrqLineState {
+        let state = self.sources[source.get() as usize];
+        crate::irq::IrqLineState {
+            affinity: IrqAffinity::Fixed(crate::irq::CpuId(logical_cpu(state.config().affinity))),
+            enabled: matches!(state, SourceState::Enabled(_)),
+        }
+    }
+
     pub(crate) fn enable_target_cpu(&self, source: AplicSource) -> Option<usize> {
         let state = self.sources[source.get() as usize];
         if matches!(state, SourceState::Enabled(_)) {
@@ -146,7 +176,7 @@ impl<'a> AplicState<'a> {
         let mode = trigger.map(source_mode).transpose()?.unwrap_or(config.mode);
         let target = routes.target(source, config.affinity)?;
         match state {
-            SourceState::Unconfigured(_) => {}
+            SourceState::Unconfigured(_) | SourceState::RestorePending(_) => {}
             _ if mode == config.mode => return Ok(()),
             SourceState::Enabled(_) | SourceState::Masked(_) => return Err(IrqError::Busy),
             SourceState::Configured(_) => {}
@@ -167,7 +197,9 @@ impl<'a> AplicState<'a> {
         let state = self.sources[index];
         let target = routes.target(source, affinity)?;
         let mut config = state.config();
-        if logical_cpu(affinity) == logical_cpu(config.affinity) {
+        if !matches!(state, SourceState::RestorePending(_))
+            && logical_cpu(affinity) == logical_cpu(config.affinity)
+        {
             return Ok(());
         }
         match state {
@@ -175,9 +207,14 @@ impl<'a> AplicState<'a> {
                 config.affinity = affinity;
                 self.sources[index] = SourceState::Unconfigured(config);
             }
+            SourceState::RestorePending(_) => {
+                config.affinity = affinity;
+                self.write_config(source, config, target)?;
+                self.sources[index] = SourceState::Configured(config);
+            }
             SourceState::Configured(_) => {
                 if self.registers.set_target(source, target).is_err() {
-                    self.invalidate_config(source, config);
+                    self.invalidate_config(source, config)?;
                     return Err(IrqError::Controller);
                 }
                 config.affinity = affinity;
@@ -199,7 +236,7 @@ impl<'a> AplicState<'a> {
         let target = routes.target(source, config.affinity)?;
         match state {
             SourceState::Enabled(_) => return Ok(()),
-            SourceState::Unconfigured(_) => {
+            SourceState::Unconfigured(_) | SourceState::RestorePending(_) => {
                 self.write_config(source, config, target)?;
                 self.sources[index] = SourceState::Configured(config);
             }
@@ -243,7 +280,7 @@ impl<'a> AplicState<'a> {
                 SourceState::Unconfigured(_) => config,
                 state => state.config(),
             };
-            self.invalidate_config(source, retry);
+            self.invalidate_config(source, retry)?;
             return Err(match error {
                 riscv_aia_driver::Error::SourceModeRejected => IrqError::Unsupported,
                 _ => IrqError::Controller,
@@ -252,11 +289,19 @@ impl<'a> AplicState<'a> {
         Ok(())
     }
 
-    fn invalidate_config(&mut self, source: AplicSource, retry: SourceConfig) {
-        // The source is masked and Inactive is supported by every source.
-        // Keep the requested or last accepted configuration for the next enable.
-        let _ = self.registers.set_source_mode(source, SourceMode::Inactive);
-        self.sources[source.get() as usize] = SourceState::Unconfigured(retry);
+    fn invalidate_config(
+        &mut self,
+        source: AplicSource,
+        retry: SourceConfig,
+    ) -> Result<(), IrqError> {
+        let state = &mut self.sources[source.get() as usize];
+        *state = match state {
+            SourceState::Unconfigured(_) => SourceState::Unconfigured(retry),
+            _ => SourceState::RestorePending(retry),
+        };
+        self.registers
+            .set_source_mode(source, SourceMode::Inactive)
+            .map_err(|_| IrqError::Controller)
     }
 
     fn resample_level(
@@ -375,6 +420,17 @@ mod tests {
             state.complete(source);
             state.disable(source);
 
+            assert_eq!(
+                state.snapshot(source),
+                crate::irq::IrqLineState {
+                    affinity: CPU_1,
+                    enabled: false,
+                }
+            );
+            assert_eq!(
+                state.reachable_cpus(&routes, HwIrq(1)),
+                Ok(crate::irq::CpuMask::from_cpu(CpuId(1)))
+            );
             state.registers = registers(&mut masked);
             state.disable(source);
             state.complete(source);
@@ -439,6 +495,7 @@ mod tests {
         for previously_configured in [false, true] {
             let mut original = [0; WINDOW_WORDS];
             let mut rejected = [0; WINDOW_WORDS];
+            let mut restored = [0; WINDOW_WORDS];
             let mut retried = [0; WINDOW_WORDS];
             {
                 let mut state = AplicState::new(registers(&mut original), routes.usable_sources);
@@ -458,12 +515,26 @@ mod tests {
                 };
                 assert_eq!(result, Err(IrqError::Controller));
                 assert_eq!(state.enable(&routes, source), Err(IrqError::Controller));
+                if previously_configured {
+                    // The failed target write invalidated SOURCECFG. A
+                    // compensating write must rebuild this masked source now.
+                    state.registers = registers(&mut restored);
+                    state
+                        .set_affinity(&routes, source, IrqAffinity::Any)
+                        .unwrap();
+                }
                 state.registers = registers(&mut retried);
                 state.enable(&routes, source).unwrap();
             }
             assert_eq!(rejected[SETIENUM], 0);
-            assert_eq!(retried[2], SourceMode::LevelLow as u32);
-            assert_eq!(retried[TARGET_1 + 1], (5 << 18) | 2);
+            let configuration = if previously_configured {
+                &restored
+            } else {
+                &retried
+            };
+            assert_eq!(configuration[2], SourceMode::LevelLow as u32);
+            assert_eq!(configuration[TARGET_1 + 1], (5 << 18) | 2);
+            assert_eq!(restored[SETIENUM], 0);
             assert_eq!(retried[SETIENUM], 2);
         }
     }

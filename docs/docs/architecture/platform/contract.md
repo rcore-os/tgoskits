@@ -86,7 +86,7 @@ fn secondary_main(boot: SecondaryBoot) -> ! {
 | `boot::BootIf` | 发布启动参数、可选熵和初始文件系统。归档的读取、转移和释放分别有独立所有权 |
 | `mem::MemIf` | 给出内存范围、直接映射、内核地址空间、启动栈及缓存维护条件 |
 | `console::ConsoleIf` | 提供早期输出和输入，在串口接管失败时保持明确的所有权 |
-| `irq::IrqIf` | 区分陷阱向量、控制器本地编号、全局中断标识和固件中断来源，提供只读的 `reachable_cpus` 和路由设置接口 |
+| `irq::IrqIf` | 区分陷阱向量、控制器本地编号、全局中断标识和固件中断来源，通过 `reachable_cpus` 和 `global_state` 查询可达范围与可恢复状态，提供路由设置接口 |
 | `time::TimeIf` | 读取单调计数器，提供频率和单次定时事件 |
 | `init::InitIf` | 分开早期初始化和调度器可用后的硬件初始化 |
 | `cpu::CpuTopologyIf`、`power::PowerIf` | 解析处理器拓扑、释放从核、关机和复位 |
@@ -120,6 +120,8 @@ fn secondary_main(boot: SecondaryBoot) -> ! {
 
 `ax_runtime::interrupt_bootstrap` 在主核登记由实际启动上限确定的 CPU 集合。若禁用注册的 `Prefer` 仅能到达尚未启动的次核，框架可先配置已屏蔽线路。此时 `enable_irq` 记录使能意图，只有选定目标进入 `Registry::cpu_online` 才开放投递。等待期间的禁用和释放会取消使能。严格固定请求和运行期已关闭准入的 CPU 不适用此规则。
 
+迁移使用 `ax_irq::set_affinity(handle, placement)`，只有有效的注册句柄能更改该动作的要求。`ax-irq` 的注册表负责调用 `ax-plat` 的硬件路由接口。首次配置和迁移从 `global_state` 读取控制器已提交的目标与使能状态。恢复失败后通过 `irq_fault(irq)` 查询原始错误、恢复错误及屏蔽状态，使用 `retry_irq_recovery(irq)` 继续原回滚。详见[全局中断注册与迁移](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/irq-control.md)。
+
 ### 硬件可达性
 
 `somehal::irq::reachable_cpus` 与写入共用控制器身份和目标编码。控制路径按完整 `IrqId` 校验，运行期 MSI 叶通过 `with_control_target` 固定当前映射。硬件检查只在控制面发生，不进入分发路径。
@@ -132,7 +134,7 @@ fn secondary_main(boot: SecondaryBoot) -> ! {
 | x86 IOAPIC 和 MSI | 所属 GSI 或已分配的向量，物理 APIC ID 必须能编码为 8 位 |
 | LoongArch | PCH 的冻结父路由及 EIOINTC、LIOINTC 当前实际开放的单核级联 |
 
-无法证明单核路由时返回 `Unsupported`。构造 `CpuMask` 时，`try_from_cpus` 对每个逻辑下标检查 128 位边界。改变控制器拓扑后，可在 `irq-framework/tests/std_sim.rs` 验证约束和写入次数，再用对应架构的 QEMU 验证真实投递。
+无法证明单核路由时返回 `Unsupported`。构造 `CpuMask` 时，`try_from_cpus` 对每个逻辑下标检查 128 位边界。改变控制器拓扑后，可在 `components/runtime/irq-framework/tests/std_sim/` 验证约束和写入次数，再用对应架构的 QEMU 验证真实投递。
 
 ### 2.2 处理器接口
 

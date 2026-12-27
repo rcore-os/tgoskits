@@ -6,9 +6,8 @@ pub(crate) fn init_current_cpu() {
 
 pub(crate) fn init_cpu(cpu_id: usize) {
     let boot_cpus = ax_percpu::this_cpu_is_bsp().then(|| {
-        let cpus =
-            ax_irq::CpuMask::try_from_cpus((0..ax_percpu::cpu_num()).map(ax_irq::CpuId))
-                .expect("IRQ CPU mask cannot represent the boot topology");
+        let cpus = ax_irq::CpuMask::try_from_cpus((0..ax_percpu::cpu_num()).map(ax_irq::CpuId))
+            .expect("IRQ CPU mask cannot represent the boot topology");
         ax_irq::prepare_boot_irq_targets(cpus).expect("failed to publish IRQ boot CPU set");
         cpus
     });

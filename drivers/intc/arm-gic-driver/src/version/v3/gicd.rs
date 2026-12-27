@@ -417,19 +417,10 @@ impl DistributorReg {
         intid: u32,
         aff: Option<Affinity>,
     ) -> Result<(), &'static str> {
-        // Check if this is a valid SPI in the standard range
         if !SPI_RANGE.contains(&intid) {
-            // TODO: Check for Extended SPI support in TYPER2 register when extended range is used
-            return Ok(()); // Only SPIs (32-1019) can be routed currently
+            return Err("GICD_IROUTER requires a standard SPI");
         }
-
-        // Calculate IROUTER register index
-        // IROUTER registers start at SPI 32, so subtract 32
-        let router_idx = (intid - 32) as usize;
-
-        if router_idx >= self.IROUTER.len() {
-            return Ok(()); // Out of range for IROUTER registers
-        }
+        let router_idx = (intid - SPI_RANGE.start) as usize;
 
         let mut route_value = 0u64;
         match aff {
@@ -474,6 +465,10 @@ impl DistributorReg {
                 );
                 return Err(error);
             }
+        } else {
+            // A separate mask may still be retiring after ISENABLER has
+            // changed. Do not write IROUTER until that transition completes.
+            self.wait_for_rwp()?;
         }
         self.IROUTER[router_idx].set(route_value);
         let wait_result = if was_enabled {
@@ -575,7 +570,7 @@ impl DistributorReg {
 
     fn set_all_routing_to_current(&self, max_interrupts: u32) {
         let current = Affinity::current();
-        for i in SPI_RANGE.start..max_interrupts {
+        for i in SPI_RANGE.start..max_interrupts.min(SPI_RANGE.end) {
             // Set all SPIs to route to current CPU
             if let Err(error) = self.set_interrupt_route(i, Some(current)) {
                 warn!("GICv3 failed to route SPI {i} to {current:?}: {error}");
@@ -908,6 +903,12 @@ mod tests {
     fn different_route_masks_and_rewrites_router() {
         let distributor = FakeDistributor::new();
         let regs = distributor.regs();
+        // The framework masked this SPI separately. A clear enable bit
+        // alone does not imply that the distributor retired the mask.
+        regs.CTLR.write(CTLR_BASE::RWP::SET);
+        assert!(regs.set_interrupt_route(SPI, Some(affinity(1))).is_err());
+        assert_eq!(regs.IROUTER[0].get(), 0);
+        regs.CTLR.set(0);
         regs.IROUTER[0].set(4);
         // The restore stores the enable bit by itself, so a second bit in the
         // same register disappears exactly when that store runs. A fake window

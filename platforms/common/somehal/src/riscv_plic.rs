@@ -30,6 +30,26 @@ pub(crate) struct SourceConfig {
 }
 
 impl SourceConfig {
+    pub(crate) fn snapshot(
+        &self,
+        contexts: &CpuEndpoints<PlicContextId>,
+    ) -> Result<crate::irq::IrqLineState, IrqError> {
+        let affinity = match self.target {
+            None => IrqAffinity::Any,
+            Some(target) => {
+                let (cpu, _) = contexts
+                    .iter()
+                    .find(|(_, context)| **context == target)
+                    .ok_or(IrqError::Controller)?;
+                IrqAffinity::Fixed(crate::irq::CpuId(cpu))
+            }
+        };
+        Ok(crate::irq::IrqLineState {
+            affinity,
+            enabled: self.enabled,
+        })
+    }
+
     pub(crate) fn set_affinity(
         &mut self,
         port: &PlicPort<Gate>,
@@ -124,6 +144,13 @@ mod tests {
                 Err(IrqError::InvalidCpu)
             );
         });
+        assert_eq!(
+            state.snapshot(&contexts),
+            Ok(crate::irq::IrqLineState {
+                affinity: IrqAffinity::Fixed(CpuId(0)),
+                enabled: false,
+            })
+        );
         assert_eq!(registers[1], 0);
         assert_eq!(registers[0x2100 / 4], 0);
         with_port(&mut registers, &contexts, |port| {
@@ -167,7 +194,13 @@ mod tests {
                 Err(IrqError::InvalidIrq)
             );
             assert!(state.enabled);
-            assert_eq!(state.target, None);
+            assert_eq!(
+                state.snapshot(&contexts),
+                Ok(crate::irq::IrqLineState {
+                    affinity: IrqAffinity::Any,
+                    enabled: true,
+                })
+            );
         });
         assert_eq!(registers[0x2000 / 4], 2);
         assert_eq!(registers[0x2100 / 4], 2);

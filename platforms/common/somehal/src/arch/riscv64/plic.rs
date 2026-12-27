@@ -399,6 +399,17 @@ impl Interface for RiscvPlic {
         self.contexts.bound_cpus()
     }
 
+    fn global_state(&self, hwirq: HwIrq) -> Result<rdif_intc::IrqLineState, IrqError> {
+        let source = self.source_from_hwirq(hwirq)?;
+        let state = self.config[source.get() as usize - 1].snapshot(&self.contexts)?;
+        // A temporary priority of zero is not the last committed route.
+        self.controller
+            .port
+            .retry_completion(source)
+            .map_err(|_| IrqError::Controller)?;
+        Ok(state)
+    }
+
     fn set_affinity(
         &mut self,
         hwirq: rdif_intc::HwIrq,

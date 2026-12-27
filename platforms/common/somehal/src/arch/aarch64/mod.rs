@@ -45,6 +45,10 @@ impl PlatOp for Plat {
         crate::irq::route::with_control_target(irq, gic::reachable_cpus)
     }
 
+    fn global_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+        crate::irq::route::with_control_target(irq, gic::global_state)
+    }
+
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if is_gic_domain(irq.domain) {
             return gic::irq_set_affinity(irq, affinity);

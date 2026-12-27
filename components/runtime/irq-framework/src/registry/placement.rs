@@ -1,20 +1,30 @@
-//! The controller supplies addressability, the registry owns admission and
-//! sharing. No device access is allowed while resolving the final target.
+//! Read capabilities without the metadata lock. Resolve again under the
+//! admission lock using live sharing constraints and the current offline set.
 
 use super::{Registry, RegistryState};
 use crate::{
-    AutoEnable, CpuMask, IrqAffinity, IrqError, IrqId, IrqOps, IrqPlacement, IrqRequest, IrqScope,
+    AutoEnable, CpuMask, IrqAffinity, IrqError, IrqHandle, IrqId, IrqOps, IrqPlacement, IrqRequest,
+    IrqScope,
 };
 
-#[derive(Clone, Copy)]
 pub(super) struct Placement {
-    pub(super) affinity: IrqAffinity,
     pub(super) shared: Option<IrqAffinity>,
-    pub(super) configure: bool,
+    pub(super) policy: IrqPlacement,
+    targets: Option<Targets>,
+    allow_deferred: bool,
 }
 
-/// A read-only snapshot, prepared without holding the metadata lock.
-pub(super) struct Targets {
+impl Placement {
+    pub(super) fn reachable(&self) -> Result<CpuMask, IrqError> {
+        self.targets
+            .as_ref()
+            .map(|targets| targets.reachable)
+            .ok_or(IrqError::Unsupported)
+    }
+}
+
+struct Targets {
+    reachable: CpuMask,
     allowed: CpuMask,
     online: CpuMask,
 }
@@ -25,45 +35,54 @@ impl<O: IrqOps> Registry<O> {
         irq: IrqId,
         request: &IrqRequest,
     ) -> Result<Placement, IrqError> {
-        let shared = self.with_state(|state| state.shared_target(irq, request))?;
+        let (shared, constrained) = self.with_state(|state| {
+            Ok::<_, IrqError>((
+                state.shared_target(irq, request)?,
+                !state.unavailable_global_targets.is_empty(),
+            ))
+        })?;
+        let policy = request.placement;
         let targets = if request.scope == IrqScope::Global && shared.is_none() {
-            self.read_targets(irq, request.placement)?
+            self.read_targets(irq, policy, constrained)?
         } else {
             None
         };
-        self.with_state(|state| {
-            let affinity = if request.scope == IrqScope::Global {
-                self.resolve_placement(
-                    state,
-                    request.placement,
-                    shared,
-                    targets.as_ref(),
-                    request.auto_enable == AutoEnable::No,
-                )?
-            } else {
-                IrqAffinity::Any
-            };
-            // A disabled source retains its previous destination. A new
-            // default owner must not inherit a stale fixed target.
-            let configure = request.scope == IrqScope::Global
-                && (affinity != IrqAffinity::Any
-                    || state.descriptor_ids.get(&irq).is_some_and(|&index| {
-                        state.descriptors[index].global_affinity != IrqAffinity::Any
-                    }));
-            Ok(Placement {
-                affinity,
-                shared,
-                configure,
-            })
+        Ok(Placement {
+            shared,
+            policy,
+            targets,
+            allow_deferred: request.auto_enable == AutoEnable::No,
         })
     }
 
-    pub(super) fn read_targets(
+    pub(super) fn plan_migration(
+        &self,
+        handle: IrqHandle,
+        requested: IrqPlacement,
+    ) -> Result<Placement, IrqError> {
+        let (policy, constrained) = self.with_state(|state| {
+            let desc = state.descriptor(handle.irq)?;
+            Ok::<_, IrqError>((
+                desc.migration_policy(handle, requested)?,
+                !state.unavailable_global_targets.is_empty(),
+            ))
+        })?;
+        let targets = self.read_targets(handle.irq, policy, constrained)?;
+        Ok(Placement {
+            shared: None,
+            policy,
+            targets,
+            allow_deferred: false,
+        })
+    }
+
+    fn read_targets(
         &self,
         irq: IrqId,
         policy: IrqPlacement,
+        constrained: bool,
     ) -> Result<Option<Targets>, IrqError> {
-        if policy == IrqPlacement::Default && self.housekeeping.is_none() {
+        if policy == IrqPlacement::Default && self.housekeeping.is_none() && !constrained {
             return Ok(None);
         }
         if let IrqPlacement::Fixed(cpu) = policy
@@ -73,30 +92,33 @@ impl<O: IrqOps> Registry<O> {
             return Err(IrqError::InvalidCpu);
         }
         let reachable = self.ops.reachable_cpus(irq)?;
-        let allowed = CpuMask::try_from_cpus(
-            reachable
-                .iter()
-                .filter(|&cpu| self.housekeeping.is_none_or(|hk| hk.cpus.contains(cpu))),
-        )?;
+        let allowed = self
+            .housekeeping
+            .map_or(reachable, |hk| reachable.intersection(hk.cpus));
         let online =
             CpuMask::try_from_cpus(allowed.iter().filter(|&cpu| self.ops.cpu_online(cpu)))?;
-        Ok(Some(Targets { allowed, online }))
+        Ok(Some(Targets {
+            reachable,
+            allowed,
+            online,
+        }))
     }
 
     pub(super) fn resolve_placement(
         &self,
         state: &RegistryState,
-        policy: IrqPlacement,
-        shared: Option<IrqAffinity>,
-        targets: Option<&Targets>,
-        allow_deferred: bool,
+        plan: &Placement,
     ) -> Result<IrqAffinity, IrqError> {
-        if let Some(current) = shared {
+        let policy = plan.policy;
+        if let Some(current) = plan.shared {
             return match (current, policy) {
-                (_, IrqPlacement::Default) => Ok(current),
-                (IrqAffinity::Fixed(_), IrqPlacement::Prefer(_)) => Ok(current),
+                (_, IrqPlacement::Default) | (IrqAffinity::Fixed(_), IrqPlacement::Prefer(_)) => {
+                    Ok(current)
+                }
                 (IrqAffinity::Fixed(owner), IrqPlacement::Fixed(cpu)) if owner == cpu => {
-                    if state.starting_cpus.contains(cpu) {
+                    if state.starting_cpus.contains(cpu)
+                        || state.unavailable_global_targets.contains(cpu)
+                    {
                         return Err(IrqError::CpuOffline);
                     }
                     Ok(current)
@@ -104,23 +126,26 @@ impl<O: IrqOps> Registry<O> {
                 _ => Err(IrqError::Busy),
             };
         }
-        let Some(targets) = targets else {
-            // Unconstrained Default is the only request that needs no
-            // single-target capability from the platform.
+        let Some(targets) = &plan.targets else {
+            // Admission may have closed after we prepared an unrestricted
+            // default. Do not re-enter the controller while holding the lock.
+            if !state.unavailable_global_targets.is_empty() {
+                return Err(IrqError::CpuOffline);
+            }
             return Ok(IrqAffinity::Any);
         };
         if targets.allowed.is_empty() {
             return Err(IrqError::InvalidCpu);
         }
-        let eligible = |cpu| !state.unavailable_global_targets.contains(cpu);
+        let online = targets.online.without(state.unavailable_global_targets);
         if let IrqPlacement::Fixed(cpu) = policy {
             if !targets.allowed.contains(cpu) {
                 return Err(IrqError::InvalidCpu);
             }
-            if !eligible(cpu) || !targets.online.contains(cpu) {
-                return Err(IrqError::CpuOffline);
-            }
-            return Ok(IrqAffinity::Fixed(cpu));
+            return online
+                .contains(cpu)
+                .then_some(IrqAffinity::Fixed(cpu))
+                .ok_or(IrqError::CpuOffline);
         }
 
         let preferred = match policy {
@@ -130,24 +155,20 @@ impl<O: IrqOps> Registry<O> {
         let default = self.housekeeping.map(|hk| hk.default_cpu);
         let choose = |available: CpuMask| {
             preferred
-                .into_iter()
-                .chain(default)
-                .chain(available.iter())
-                .find(|&cpu| available.contains(cpu) && eligible(cpu))
+                .filter(|&cpu| available.contains(cpu))
+                .or_else(|| default.filter(|&cpu| available.contains(cpu)))
+                .or_else(|| available.iter().next())
         };
-        if let Some(cpu) = choose(targets.online) {
+        if let Some(cpu) = choose(online) {
             return Ok(IrqAffinity::Fixed(cpu));
         }
-        // A pre-registered console may need a secondary's controller. Only
-        // CPUs in the explicit boot plan may defer activation. Hot-unplugged
-        // CPUs and strict requests never take this path.
-        if allow_deferred && preferred.is_some() {
-            let starting = CpuMask::try_from_cpus(
-                targets
-                    .allowed
-                    .iter()
-                    .filter(|&cpu| state.starting_cpus.contains(cpu)),
-            )?;
+        // Only a pre-registered, masked preferred source can wait for a
+        // planned secondary. Never reinterpret hot-unplug as startup.
+        if plan.allow_deferred && preferred.is_some() {
+            let starting = targets
+                .allowed
+                .intersection(state.starting_cpus)
+                .without(state.unavailable_global_targets);
             if let Some(cpu) = choose(starting) {
                 return Ok(IrqAffinity::Fixed(cpu));
             }
@@ -162,8 +183,8 @@ impl RegistryState {
         irq: IrqId,
         request: &IrqRequest,
     ) -> Result<Option<IrqAffinity>, IrqError> {
-        match self.descriptor_ids.get(&irq) {
-            Some(&index) => self.descriptors[index].shared_target(request),
+        match self.get(irq) {
+            Some(desc) => desc.shared_target(request),
             None => Ok(None),
         }
     }
