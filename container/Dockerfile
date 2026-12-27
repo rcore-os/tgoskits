@@ -86,6 +86,8 @@ RUN set -eux; \
     printf '%s  /tmp/qemu.tar.xz\n' "$QEMU_SHA256" | sha256sum -c -; \
     tar -xf /tmp/qemu.tar.xz -C /tmp; \
     cd "/tmp/qemu-${QEMU_VERSION}"; \
+    mkdir -p /usr/local/lib/tgoskits; \
+    sha256sum hw/nvram/fw_cfg.c > /usr/local/lib/tgoskits/qemu.source.sha256; \
     ./configure \
       --prefix="/opt/qemu-${QEMU_VERSION}" \
       --target-list=loongarch64-softmmu,loongarch64-linux-user,riscv64-softmmu,riscv64-linux-user,aarch64-softmmu,aarch64-linux-user,x86_64-softmmu,x86_64-linux-user \
@@ -97,6 +99,15 @@ RUN set -eux; \
       --disable-werror; \
     make -j"${BUILD_JOBS}"; \
     make install; \
+    cd "/opt/qemu-${QEMU_VERSION}"; \
+    printf '%s\n' "$QEMU_VERSION" > /usr/local/lib/tgoskits/qemu.version; \
+    sha256sum \
+      bin/qemu-system-x86_64 \
+      bin/qemu-system-aarch64 \
+      bin/qemu-system-riscv64 \
+      bin/qemu-system-loongarch64 \
+      share/qemu/opensbi-riscv64-generic-fw_dynamic.bin \
+      > /usr/local/lib/tgoskits/qemu.sha256; \
     rm -rf "/tmp/qemu-${QEMU_VERSION}" /tmp/qemu.tar.xz
 
 RUN set -eux; \
@@ -150,7 +161,12 @@ ENV RUSTUP_AUTO_INSTALL=0 \
     GOTOOLCHAIN=local \
     PATH=/opt/go/bin:${PATH}
 
-COPY container/check-env.sh /usr/local/lib/tgoskits/check-env.sh
+ENV AIC8800_FIRMWARE_DIR=/opt/firmware/aic8800
+COPY drivers/net/aic8800/firmware.sha256 container/install-aic8800.sh /tmp/
+RUN bash /tmp/install-aic8800.sh /tmp/firmware.sha256 \
+    && rm /tmp/install-aic8800.sh /tmp/firmware.sha256
+
+COPY container/check-env.sh container/check-qemu.sh /usr/local/lib/tgoskits/
 RUN bash /usr/local/lib/tgoskits/check-env.sh
 
 WORKDIR /workspace

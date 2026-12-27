@@ -4,10 +4,10 @@
 pub(crate) use target::irq::LOONGARCH_MAX_IRQ_COUNT;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use target::{Aarch64Arch as CurrentArch, Aarch64VmPlan as ArchVmPlan};
+#[cfg(target_arch = "riscv64")]
+pub(crate) use target::{ConsoleBuffers, Riscv64Arch as CurrentArch, RiscvVmPlan as ArchVmPlan};
 #[cfg(target_arch = "loongarch64")]
 pub(crate) use target::{LoongArch64Arch as CurrentArch, LoongArchVmPlan as ArchVmPlan};
-#[cfg(target_arch = "riscv64")]
-pub(crate) use target::{Riscv64Arch as CurrentArch, RiscvVmPlan as ArchVmPlan};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use target::{X86_64Arch as CurrentArch, X86VmPlan as ArchVmPlan};
 

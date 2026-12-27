@@ -1,3 +1,6 @@
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use super::*;
 use crate::blockdev::MetadataBlockRead;
 
@@ -23,36 +26,49 @@ pub enum ExtentBlockMapping {
     Unwritten(AbsoluteBN),
 }
 
+#[cfg_attr(feature = "verus", verus_verify)]
 impl<'a> ExtentTree<'a> {
-    /// Maximum on-disk extent-tree depth accepted by Linux ext4.
-    pub const MAX_DEPTH: u16 = 5;
-
     /// Parses and validates one serialized extent-tree node.
     ///
     /// Returns a corrupted-metadata error if the header is truncated, has an
     /// invalid magic value or geometry, or if its entries are truncated,
     /// overlapping, out of order, or contain out-of-range lengths.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            ensures
+                #[verifier::proof_note("extent_node_parse_is_total")]
+                super::verification::parse_node_ensures(bytes@, ret)
+        )
+    )]
     pub fn parse_node(bytes: &[u8]) -> Ext4Result<ExtentNode> {
         Self::parse_node_from_bytes(bytes)
     }
 
-    /// Parses one extent-tree node from raw bytes.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            ensures
+                #[verifier::proof_note("extent_node_parse_is_total")]
+                super::verification::parse_node_ensures(bytes@, ret)
+        )
+    )]
     pub(super) fn parse_node_from_bytes(bytes: &[u8]) -> Ext4Result<ExtentNode> {
-        let hdr_size = Ext4ExtentHeader::disk_size();
+        let hdr_size = 12usize;
         if bytes.len() < hdr_size {
             return Err(Ext4Error::corrupted().with_operation("extent:header_truncated"));
         }
 
-        let header = Ext4ExtentHeader::from_disk_bytes(&bytes[..hdr_size]);
-        if header.eh_magic != Ext4ExtentHeader::EXT4_EXT_MAGIC {
+        let header = Ext4ExtentHeader::decode_disk_bytes(&bytes[..hdr_size]);
+        if header.eh_magic != 0xF30A {
             return Err(Ext4Error::corrupted().with_operation("extent:bad_magic"));
         }
 
         let entries = header.eh_entries as usize;
         let max = header.eh_max as usize;
-        let entry_size = Ext4Extent::disk_size();
-        let capacity = bytes.len().saturating_sub(hdr_size) / entry_size;
-        if max == 0 || entries > max || max > capacity || header.eh_depth > Self::MAX_DEPTH {
+        let entry_size = 12usize;
+        let capacity = (bytes.len() - hdr_size) / entry_size;
+        if max == 0 || entries > max || max > capacity || header.eh_depth > 5 {
             return Err(Ext4Error::corrupted().with_operation("extent:header_geometry"));
         }
         if header.eh_depth > 0 && entries == 0 {
@@ -62,16 +78,41 @@ impl<'a> ExtentTree<'a> {
         let mut offset = hdr_size;
 
         if header.eh_depth == 0 {
-            // Leaf nodes store extents directly.
-            let mut vec = Vec::with_capacity(entries);
-            let et_size = Ext4Extent::disk_size();
-            for _ in 0..entries {
-                if offset + et_size > bytes.len() {
+            let mut vec: Vec<Ext4Extent> = Vec::with_capacity(entries);
+            let mut i = 0usize;
+            #[cfg_attr(
+                all(feature = "verus", verus_only),
+                verus_spec(
+                    invariant
+                        i as int <= entries as int,
+                        offset as int == hdr_size as int + i as int * 12,
+                        offset as int <= bytes@.len(),
+                        offset as int + (entries as int - i as int) * 12 <= bytes@.len(),
+                        vec@.len() == i as int,
+                    decreases entries - i
+                )
+            )]
+            while i < entries {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(i < entries);
+                    assert(entries as int - i as int >= 1);
+                    assert((entries as int - i as int) * 12 >= 12)
+                        by (nonlinear_arith)
+                        requires entries as int - i as int >= 1;
+                    assert(offset as int + 12 <= bytes@.len());
+                }
+                if bytes.len() - offset < 12 {
                     return Err(Ext4Error::corrupted().with_operation("extent:entry_truncated"));
                 }
-                let et = Ext4Extent::from_disk_bytes(&bytes[offset..offset + et_size]);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(offset as int + 12 <= bytes@.len());
+                }
+                let et = Ext4Extent::decode_disk_bytes(&bytes[offset..offset + 12]);
                 vec.push(et);
-                offset += et_size;
+                offset += 12;
+                i += 1;
             }
             Self::validate_leaf_entries(&vec)?;
             Ok(ExtentNode::Leaf {
@@ -79,16 +120,41 @@ impl<'a> ExtentTree<'a> {
                 entries: vec,
             })
         } else {
-            // Internal nodes store child indexes.
-            let mut vec = Vec::with_capacity(entries);
-            let idx_size = Ext4ExtentIdx::disk_size();
-            for _ in 0..entries {
-                if offset + idx_size > bytes.len() {
+            let mut vec: Vec<Ext4ExtentIdx> = Vec::with_capacity(entries);
+            let mut i = 0usize;
+            #[cfg_attr(
+                all(feature = "verus", verus_only),
+                verus_spec(
+                    invariant
+                        i as int <= entries as int,
+                        offset as int == hdr_size as int + i as int * 12,
+                        offset as int <= bytes@.len(),
+                        offset as int + (entries as int - i as int) * 12 <= bytes@.len(),
+                        vec@.len() == i as int,
+                    decreases entries - i
+                )
+            )]
+            while i < entries {
+                #[cfg(verus_only)]
+                proof! {
+                    assert(i < entries);
+                    assert(entries as int - i as int >= 1);
+                    assert((entries as int - i as int) * 12 >= 12)
+                        by (nonlinear_arith)
+                        requires entries as int - i as int >= 1;
+                    assert(offset as int + 12 <= bytes@.len());
+                }
+                if bytes.len() - offset < 12 {
                     return Err(Ext4Error::corrupted().with_operation("extent:index_truncated"));
                 }
-                let idx = Ext4ExtentIdx::from_disk_bytes(&bytes[offset..offset + idx_size]);
+                #[cfg(verus_only)]
+                proof! {
+                    assert(offset as int + 12 <= bytes@.len());
+                }
+                let idx = Ext4ExtentIdx::decode_disk_bytes(&bytes[offset..offset + 12]);
                 vec.push(idx);
-                offset += idx_size;
+                offset += 12;
+                i += 1;
             }
             Self::validate_index_entries(&vec)?;
             Ok(ExtentNode::Index {
@@ -98,39 +164,75 @@ impl<'a> ExtentTree<'a> {
         }
     }
 
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
     pub(super) fn validate_leaf_entries(entries: &[Ext4Extent]) -> Ext4Result<()> {
-        let mut previous_end = None;
-        for extent in entries {
+        let mut previous_end: Option<u32> = None;
+        let mut i = 0usize;
+        #[cfg_attr(
+                all(feature = "verus", verus_only),
+                verus_spec(
+                    invariant
+                        0 <= i <= entries@.len(),
+                    decreases entries@.len() - i
+                )
+            )]
+        while i < entries.len() {
+            let extent = &entries[i];
             let len = extent.len();
             if len == 0 {
                 return Err(Ext4Error::corrupted().with_operation("extent:zero_length"));
             }
-            let logical_end = extent
-                .ee_block
-                .checked_add(len)
-                .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:logical_overflow"))?;
-            extent
-                .start_block()
-                .checked_add(u64::from(len))
-                .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:physical_overflow"))?;
-            if previous_end.is_some_and(|end| extent.ee_block < end) {
-                return Err(Ext4Error::corrupted().with_operation("extent:overlap_or_order"));
+            let logical_end = match extent.ee_block.checked_add(len) {
+                Some(value) => value,
+                None => {
+                    return Err(Ext4Error::corrupted().with_operation("extent:logical_overflow"));
+                }
+            };
+            if extent.start_block().checked_add(len as u64).is_none() {
+                return Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"));
+            }
+            match previous_end {
+                Some(end) if extent.ee_block < end => {
+                    return Err(Ext4Error::corrupted().with_operation("extent:overlap_or_order"));
+                }
+                _ => {}
             }
             previous_end = Some(logical_end);
+            i += 1;
         }
         Ok(())
     }
 
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
     pub(super) fn validate_index_entries(entries: &[Ext4ExtentIdx]) -> Ext4Result<()> {
-        let mut previous_key = None;
-        for index in entries {
-            if previous_key.is_some_and(|key| index.ei_block <= key) {
-                return Err(Ext4Error::corrupted().with_operation("extent:index_order"));
+        let mut previous_key: Option<u32> = None;
+        let mut i = 0usize;
+        #[cfg_attr(
+                all(feature = "verus", verus_only),
+                verus_spec(
+                    invariant
+                        0 <= i <= entries@.len(),
+                    decreases entries@.len() - i
+                )
+            )]
+        while i < entries.len() {
+            let index = &entries[i];
+            match previous_key {
+                Some(key) if index.ei_block <= key => {
+                    return Err(Ext4Error::corrupted().with_operation("extent:index_order"));
+                }
+                _ => {}
             }
             previous_key = Some(index.ei_block);
+            i += 1;
         }
         Ok(())
     }
+}
+
+impl<'a> ExtentTree<'a> {
+    /// Maximum on-disk extent-tree depth accepted by Linux ext4.
+    pub const MAX_DEPTH: u16 = 5;
 
     /// Finds the extent covering `lblock`, if any.
     pub fn find_extent<B: BlockIo>(

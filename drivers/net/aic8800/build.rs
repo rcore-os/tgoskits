@@ -24,7 +24,7 @@ mod firmware_download;
 
 use std::path::PathBuf;
 
-use firmware_download::{Client, FIRMWARE_FILES, read_if_matches};
+use firmware_download::{Client, firmware_files, read_if_matches};
 
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
@@ -40,7 +40,8 @@ fn main() {
     let in_tree = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("firmware");
     let client = Client::new();
 
-    for file in FIRMWARE_FILES {
+    for file in firmware_files() {
+        println!("cargo:rerun-if-changed=firmware/{}", file.name);
         let dest = fw_out.join(file.name);
         if read_if_matches(&dest, file.sha256).is_some() {
             continue;
@@ -51,7 +52,7 @@ fn main() {
             .as_ref()
             .and_then(|d| read_if_matches(&d.join(file.name), file.sha256))
             .or_else(|| read_if_matches(&in_tree.join(file.name), file.sha256))
-            .unwrap_or_else(|| client.download(file).unwrap_or_else(|err| panic!("{err}")));
+            .unwrap_or_else(|| client.download(&file).unwrap_or_else(|err| panic!("{err}")));
 
         std::fs::write(&dest, &bytes)
             .unwrap_or_else(|e| panic!("failed to write {}: {e}", dest.display()));
@@ -61,7 +62,5 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support/firmware_download.rs");
     println!("cargo:rerun-if-env-changed=AIC8800_FIRMWARE_DIR");
-    for file in FIRMWARE_FILES {
-        println!("cargo:rerun-if-changed=firmware/{name}", name = file.name);
-    }
+    println!("cargo:rerun-if-changed=firmware.sha256");
 }

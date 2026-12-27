@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::VfsDomain;
-pub use axfs_ng_vfs::{VfsError, VfsResult};
+pub use axfs_ng_vfs::{FileTime, TimeUpdate, VfsError, VfsResult};
 
 pub mod api;
 pub(crate) mod block;

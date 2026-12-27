@@ -11,10 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Upstream firmware source: the repo referenced by the LicheeRV Nano
-/// buildroot package `aic8800-sdio-firmware`, pinned to a fixed commit.
-const FIRMWARE_REPO: &str = "lxowalle/aic8800-sdio-firmware";
-const FIRMWARE_COMMIT: &str = "c56f910044cc854d6c553bcb9a644f3bca5a4c38";
+/// The CI image and the standalone driver share one source pin and checksum list.
+const MANIFEST: &str = include_str!("../firmware.sha256");
 const DOWNLOAD_ATTEMPTS: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 const PER_FILE_WAIT_BUDGET: Duration = Duration::from_secs(30);
@@ -55,59 +53,26 @@ impl Default for RetryPolicy {
     }
 }
 
-/// The exact set of blobs referenced by `src/firmware/mod.rs`.
-pub(crate) const FIRMWARE_FILES: &[FirmwareFile] = &[
-    FirmwareFile {
-        name: "fmacfw_patch_8800dc_u02.bin",
-        remote_path: "aic8800DC/fmacfw_patch_8800dc_u02.bin",
-        sha256: "69d3ac2038da3b8e652ed1ec5079598ceb6df51db7b87b1d33f6d3c820c86a6f",
-    },
-    FirmwareFile {
-        name: "fmacfw_patch_tbl_8800dc_u02.bin",
-        remote_path: "aic8800DC/fmacfw_patch_tbl_8800dc_u02.bin",
-        sha256: "62d53a223eda1ea064ba82a6fe67829d0720e9f4e87d26763fd13316ccd2a90b",
-    },
-    FirmwareFile {
-        name: "fmacfw_patch_8800dc_h_u02.bin",
-        remote_path: "aic8800DC/fmacfw_patch_8800dc_h_u02.bin",
-        sha256: "f388dcb419a0f677c777a1eaad798156eabdfbb72c512a4d993df0dbc4f351d1",
-    },
-    FirmwareFile {
-        name: "fmacfw_patch_tbl_8800dc_h_u02.bin",
-        remote_path: "aic8800DC/fmacfw_patch_tbl_8800dc_h_u02.bin",
-        sha256: "0469686691b72fa8296ff7abd1669ba978bdc0f115137fd392aa00a2717ff887",
-    },
-    FirmwareFile {
-        name: "fmacfw_calib_8800dc_u02.bin",
-        remote_path: "aic8800DC/fmacfw_calib_8800dc_u02.bin",
-        sha256: "db3c90ba2336f71b87f2e2b92e71b6b395422e146e64e6863013d553baa90b48",
-    },
-    FirmwareFile {
-        name: "fmacfw_calib_8800dc_h_u02.bin",
-        remote_path: "aic8800DC/fmacfw_calib_8800dc_h_u02.bin",
-        sha256: "12bdcdd48e41b33bfd74834bffa326b4469bea82e7134de079392fbc2508acc7",
-    },
-    FirmwareFile {
-        name: "fmacfw_patch_8800dc_hbt_u02.bin",
-        remote_path: "aic8800DC/fmacfw_patch_8800dc_hbt_u02.bin",
-        sha256: "d8cd9f2d4e7f6dafc1d221dbb1174bf21b64ae29b23efc118fc565872d184317",
-    },
-    FirmwareFile {
-        name: "fmacfw_patch_tbl_8800dc_hbt_u02.bin",
-        remote_path: "aic8800DC/fmacfw_patch_tbl_8800dc_hbt_u02.bin",
-        sha256: "0ac8a2d85c86e3d9cb04cf5a27178c1d5bd6b1b4396c8a72af16b19b3e08c8d6",
-    },
-    FirmwareFile {
-        name: "fmacfw_calib_8800dc_hbt_u02.bin",
-        remote_path: "aic8800DC/fmacfw_calib_8800dc_hbt_u02.bin",
-        sha256: "11e4cbf3985e5cd924a48774fd8a2a7c2c3fd0bdddcff4500d1d00d534af54d0",
-    },
-    FirmwareFile {
-        name: "fmacfw_8800d80_u02.bin",
-        remote_path: "aic8800_and_aic8800D80/fmacfw_8800d80_u02.bin",
-        sha256: "ffb49ede6004e58453f01489edf28b888b509529c3173554c98aa94fbb33507d",
-    },
-];
+fn upstream() -> (&'static str, &'static str) {
+    MANIFEST
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("# https://raw.githubusercontent.com/"))
+        .and_then(|pin| pin.rsplit_once('/'))
+        .expect("firmware repository and revision")
+}
+
+pub(crate) fn firmware_files() -> impl Iterator<Item = FirmwareFile> {
+    MANIFEST.lines().skip(1).map(|entry| {
+        let (sha256, remote_path) = entry.split_once("  ").expect("firmware checksum and path");
+        let (_, name) = remote_path.rsplit_once('/').expect("firmware filename");
+        FirmwareFile {
+            name,
+            remote_path,
+            sha256,
+        }
+    })
+}
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -129,24 +94,25 @@ pub(crate) fn download_sources(file: &FirmwareFile) -> Vec<DownloadSource> {
     if file.remote_path.is_empty() {
         return Vec::new();
     }
+    let (repo, revision) = upstream();
     vec![
         DownloadSource {
             url: format!(
-                "https://raw.githubusercontent.com/{FIRMWARE_REPO}/{FIRMWARE_COMMIT}/{}",
+                "https://raw.githubusercontent.com/{repo}/{revision}/{}",
                 file.remote_path
             ),
             accept: None,
         },
         DownloadSource {
             url: format!(
-                "https://cdn.jsdelivr.net/gh/{FIRMWARE_REPO}@{FIRMWARE_COMMIT}/{}",
+                "https://cdn.jsdelivr.net/gh/{repo}@{revision}/{}",
                 file.remote_path
             ),
             accept: None,
         },
         DownloadSource {
             url: format!(
-                "https://api.github.com/repos/{FIRMWARE_REPO}/contents/{}?ref={FIRMWARE_COMMIT}",
+                "https://api.github.com/repos/{repo}/contents/{}?ref={revision}",
                 file.remote_path
             ),
             accept: Some("application/vnd.github.raw"),
@@ -296,11 +262,12 @@ pub(crate) fn download_bytes(
 }
 
 fn offline_error(file: &FirmwareFile, err: &str) -> String {
+    let (repo, revision) = upstream();
     format!(
-        "failed to provision AIC8800 firmware `{}` (pinned \
-         {FIRMWARE_REPO}@{FIRMWARE_COMMIT}).\nAll download sources failed:\n{err}\n\nFor offline \
-         builds, place the verified file at `$AIC8800_FIRMWARE_DIR/{name}` or \
-         `drivers/net/aic8800/firmware/{name}` with sha256 `{sha}`.",
+        "failed to provision AIC8800 firmware `{}` (pinned {repo}@{revision}).\nAll download \
+         sources failed:\n{err}\n\nFor offline builds, place the verified file at \
+         `$AIC8800_FIRMWARE_DIR/{name}` or `drivers/net/aic8800/firmware/{name}` with sha256 \
+         `{sha}`.",
         file.name,
         name = file.name,
         sha = file.sha256
@@ -507,7 +474,7 @@ mod tests {
 
     #[test]
     fn candidate_sources_cover_primary_cdn_and_api() {
-        let sources = download_sources(&FIRMWARE_FILES[0]);
+        let sources = download_sources(&firmware_files().next().expect("firmware entry"));
         let urls: Vec<&str> = sources.iter().map(|source| source.url.as_str()).collect();
         assert_eq!(urls.len(), 3);
         assert!(
@@ -687,7 +654,7 @@ mod tests {
 
         let err = download_with_sources(
             &test_agent(),
-            &FIRMWARE_FILES[0],
+            &firmware_files().next().expect("firmware entry"),
             &[primary.source(), backup.source()],
             test_policy(),
         )
@@ -696,7 +663,10 @@ mod tests {
         assert!(err.contains("All download sources failed"), "{err}");
         assert!(err.contains("$AIC8800_FIRMWARE_DIR/"), "{err}");
         assert!(err.contains("drivers/net/aic8800/firmware/"), "{err}");
-        assert!(err.contains(FIRMWARE_FILES[0].sha256), "{err}");
+        assert!(
+            err.contains(firmware_files().next().expect("firmware entry").sha256),
+            "{err}"
+        );
         assert_eq!(primary.requests(), DOWNLOAD_ATTEMPTS);
         assert_eq!(backup.requests(), DOWNLOAD_ATTEMPTS);
     }

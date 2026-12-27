@@ -231,7 +231,7 @@ impl RiscvPlicRuntime {
                 runtime: runtime.clone(),
                 ingress: ingress.clone(),
             }),
-            inputs: Mutex::new(BTreeMap::new()),
+            inputs: Mutex::new_initialized(BTreeMap::new()),
             kick,
             physical,
             vcpu_count,
@@ -407,7 +407,11 @@ impl VplicDeliveryPort {
 
 impl Drop for RiscvPlicRuntime {
     fn drop(&mut self) {
-        let _ = self.physical.stop();
+        if let Err(error) = self.physical.stop() {
+            error!("retaining failed physical IRQ bridge until reset: {error}");
+            std::mem::forget(self.physical.clone());
+            return;
+        }
         self.run_active.store(false, Ordering::Release);
         self.ingress.clear();
         self.kick.clear();
@@ -785,7 +789,10 @@ impl Device for RiscvPlicDevice {
             value as usize,
         )?;
         if let Some(completion) = completion {
-            self.runtime.physical.complete_source(completion.source());
+            self.runtime
+                .physical
+                .complete_source(completion.source())
+                .map_err(|_| DeviceError::Internal)?;
         }
         Ok(())
     }
@@ -912,11 +919,11 @@ pub(crate) fn model(
     }))
 }
 
-struct RiscvPhysicalPlicIngress;
+struct RiscvPhysicalExternalIngress;
 
 #[ax_crate_interface::impl_interface]
-impl ax_plat::irq::riscv64_hv::RiscvHvIrqSink for RiscvPhysicalPlicIngress {
-    fn publish_physical_plic_claim(source: u32) -> bool {
+impl ax_plat::irq::riscv64_hv::RiscvHvIrqSink for RiscvPhysicalExternalIngress {
+    fn publish_physical_external_claim(source: u32) -> bool {
         physical::publish_physical_claim_from_irq(source)
     }
 }

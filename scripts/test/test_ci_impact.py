@@ -433,9 +433,17 @@ class CiImpactTests(unittest.TestCase):
         self.assertFalse(suite_impact.full)
         self.assertTrue(suite_impact.exclusive)
 
+    def test_starry_container_inputs_follow_the_image_graph(self) -> None:
+        for filename, arches in (("aarch64.toml", ["aarch64"]), ("packages.sh", ci_impact.ARCH_TARGETS)):
+            impact = ci_impact.analyze_changed_paths(
+                self.workspace_root, [Path("container/starry") / filename], {}
+            )
+            self.assertFalse(impact.full)
+            self.assertCountEqual(impact.input_selections, [f"starry:qemu:{arch}" for arch in arches])
+
     def test_unknown_and_global_paths_fall_back_to_full(self) -> None:
         global_path = sorted(ci_impact.FULL_PREFIXES, key=str)[0] / "generated-check.py"
-        for changed_path in (Path("unknown/input.bin"), global_path):
+        for changed_path in (Path("unknown/input.bin"), global_path, Path("apps/starry/hdl-lang/setup-hdl-toolchain.sh")):
             with self.subTest(path=changed_path):
                 impact = ci_impact.analyze_changed_paths(
                     self.workspace_root, [changed_path], self.metadata_by_arch

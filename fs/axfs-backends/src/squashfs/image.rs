@@ -2,10 +2,10 @@ mod directory;
 mod file;
 
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::{num::NonZeroUsize, time::Duration};
+use core::num::NonZeroUsize;
 
 use ax_block::os::sync::Mutex;
-use axfs_ng_vfs::{DeviceId, Metadata, NodePermission, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, FileTime, Metadata, NodePermission, NodeType, VfsError, VfsResult};
 pub(super) use directory::DirectoryReader;
 use file::BlockIndex;
 use lru::LruCache;
@@ -175,8 +175,8 @@ impl Image {
             id_count,
             xattrs: None,
             compression,
-            metadata_cache: Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())),
-            data_cache: Mutex::new(LruCache::new(NonZeroUsize::new(8).unwrap())),
+            metadata_cache: Mutex::new_initialized(LruCache::new(NonZeroUsize::new(64).unwrap())),
+            data_cache: Mutex::new_initialized(LruCache::new(NonZeroUsize::new(8).unwrap())),
         };
         if le16(&sb, 24) & COMPRESSOR_OPTIONS != 0
             && let Compression::Xz { .. } = image.compression
@@ -379,7 +379,7 @@ impl Image {
         if number == 0 || number > self.inode_count {
             return Err(CORRUPT);
         }
-        let mtime = Duration::from_secs(u64::from(le32(&common, 8)));
+        let mtime = FileTime::from_secs(i64::from(le32(&common, 8)));
         let mut metadata = Metadata {
             device: 0,
             inode: u64::from(number),

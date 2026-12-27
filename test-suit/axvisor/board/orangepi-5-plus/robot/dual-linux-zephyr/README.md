@@ -131,7 +131,7 @@ cargo xtask axvisor build \
   --config test-suit/axvisor/board/orangepi-5-plus/robot/dual-linux-zephyr/build-aarch64-unknown-none-softfloat.toml
 ```
 
-板卡执行环境使用本目录的 `board-orangepi-5-plus-dualguest-robot.toml`。实际上传和启动由
+板卡执行环境使用本目录的 `board-orangepi-5-plus.toml`。实际上传和启动由
 项目 CI 或部署环境的标准 board runner 完成；ostool 服务地址、端口和板卡租约不属于
 仓库场景说明。
 
@@ -277,8 +277,8 @@ vm_configs = [
 
 ### 6.3 board 配置
 
-复制 `board-orangepi-5-plus-dualguest-robot.toml` 为
-`emmc/board-orangepi-5-plus-dualguest-robot-emmc.toml`，并修改 `board_type` 为 eMMC
+复制 `board-orangepi-5-plus.toml` 为
+`emmc/board-orangepi-5-plus.toml`，并修改 `board_type` 为 eMMC
 板卡在 ostool 中的独立类型，例如：
 
 ```toml

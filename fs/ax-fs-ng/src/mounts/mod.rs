@@ -98,7 +98,7 @@ impl Publication<'_> {
 
 impl MountRegistry {
     pub(crate) fn new() -> Self {
-        Self(Mutex::new(State {
+        Self(Mutex::new_initialized(State {
             phase: Phase::Active,
             publishing: 0,
             filesystems: Vec::new(),
