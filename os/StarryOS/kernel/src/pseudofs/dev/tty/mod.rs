@@ -17,7 +17,7 @@ use alloc::{
 use core::{
     any::Any,
     ops::Deref,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
@@ -28,8 +28,8 @@ pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
     Terminal, WindowSize,
     ldisc::{
-        LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, output_newline_bytes,
-        write_tty_output,
+        LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWriteSession,
+        output_newline_bytes, write_tty_output_in_session,
     },
     termios::{Termios, Termios2},
 };
@@ -108,6 +108,7 @@ pub struct Tty<R, W> {
     ldisc: Mutex<LineDiscipline<R, W>>,
     writer: W,
     write_lock: Mutex<()>,
+    active_write_session: AtomicU64,
     is_ptm: bool,
     origin: TtyOrigin,
     open_count: AtomicUsize,
@@ -125,6 +126,7 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             ldisc,
             writer,
             write_lock: Mutex::new(()),
+            active_write_session: AtomicU64::new(TxWriteSession::ANY.to_raw()),
             is_ptm,
             origin,
             open_count: AtomicUsize::new(0),
@@ -320,7 +322,9 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         let term = (!self.is_ptm).then(|| self.terminal.load_termios());
-        write_tty_output(&self.writer, term.as_deref(), buf).map_err(VfsError::from)
+        let session = TxWriteSession::from_raw(self.active_write_session.load(Ordering::Acquire));
+        write_tty_output_in_session(&self.writer, session, term.as_deref(), buf)
+            .map_err(VfsError::from)
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -574,7 +578,42 @@ impl<R: TtyRead, W: TtyWrite> Drop for TtyWriteGuard<'_, R, W> {
     }
 }
 
+/// Scoped guard that clears `Tty::active_write_session` on every exit path.
+struct TtyWriteSessionGuard<'a, R: TtyRead, W: TtyWrite> {
+    tty: &'a Tty<R, W>,
+}
+
+impl<R: TtyRead, W: TtyWrite> Drop for TtyWriteSessionGuard<'_, R, W> {
+    fn drop(&mut self) {
+        self.tty
+            .active_write_session
+            .store(TxWriteSession::ANY.to_raw(), Ordering::Release);
+    }
+}
+
 impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn run_write_session_for_test(
+        &self,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        // Host unit tests run without the bare-metal `ax-task` scheduler
+        // runtime that `crate::sync::Mutex` validates; exercise the exact
+        // session-pinning lifecycle without acquiring the sleeping mutex.
+        self.with_pinned_write_session(run)
+    }
+
+    fn with_pinned_write_session(
+        &self,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        let session = self.writer.capture_write_session();
+        self.active_write_session
+            .store(session.to_raw(), Ordering::Release);
+        let _session = TtyWriteSessionGuard { tty: self };
+        run()
+    }
+
     fn notify_write_unlocked(&self) {
         if self.writer.poll_write()
             && let Some(source) = self.writer.tx_poll_source()
@@ -594,11 +633,11 @@ impl<R: TtyRead, W: TtyWrite> StreamWrite for Tty<R, W> {
         run: &mut dyn FnMut() -> StarryResult<usize>,
     ) -> StarryResult<usize> {
         let guard = crate::sync::lock_mutex_for_user(&self.write_lock, task, nonblocking)?;
-        let _session = TtyWriteGuard {
+        let _write_guard = TtyWriteGuard {
             tty: self,
             guard: Some(guard),
         };
-        run()
+        self.with_pinned_write_session(run)
     }
 }
 

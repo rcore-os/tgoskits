@@ -86,6 +86,47 @@ pub trait TxWindow {
     fn append_exact(&mut self, bytes: &[u8]);
 }
 
+/// Opaque write-session identity captured when an endpoint-level
+/// [`crate::device::StreamWrite`] write begins.
+///
+/// Backends whose physical transport can disconnect and reconnect across a
+/// blocked write (such as USB serial) pin their current generation here and
+/// re-verify it inside the same producer lock on every staged retry so a
+/// staged suffix from generation `G1` can never leak into a reopened `G2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TxWriteSession(Option<u64>);
+
+impl TxWriteSession {
+    /// Unpinned session used by backends without reconnectable generations
+    /// (PTY, UART serial) and by kernel-internal echo.
+    pub const ANY: Self = Self(None);
+
+    /// Pins the write session to a specific backend generation.
+    pub const fn pinned(generation: u64) -> Self {
+        Self(Some(generation))
+    }
+
+    /// Returns the pinned backend generation, if any.
+    pub const fn generation(self) -> Option<u64> {
+        self.0
+    }
+
+    pub(crate) const fn to_raw(self) -> u64 {
+        match self.0 {
+            Some(gen_id) => gen_id,
+            None => u64::MAX,
+        }
+    }
+
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        if raw == u64::MAX {
+            Self::ANY
+        } else {
+            Self(Some(raw))
+        }
+    }
+}
+
 /// Backend output contract shared by PTY, hardware serial, and USB serial TTYs.
 ///
 /// # Commit point and lock ordering
@@ -128,6 +169,13 @@ pub trait TtyWrite: Send + Sync + 'static {
     /// peer reader can be woken for POLLHUP/EOF. Default: no-op.
     fn close(&self) {}
 
+    /// Captures the backend's current write-session identity when an
+    /// endpoint-level [`crate::device::StreamWrite`] session starts (under
+    /// `Tty::write_lock`).
+    fn capture_write_session(&self) -> TxWriteSession {
+        TxWriteSession::ANY
+    }
+
     /// Enters the backend's non-blocking producer critical section with a
     /// bounded [`TxWindow`].
     ///
@@ -141,6 +189,19 @@ pub trait TtyWrite: Send + Sync + 'static {
     fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R>
     where
         Self: Sized;
+
+    /// Like [`Self::with_tx`], but additionally validates under the same
+    /// backend producer lock that the commit still belongs to `session`.
+    fn with_tx_in_session<R>(
+        &self,
+        _session: TxWriteSession,
+        f: impl FnOnce(&mut dyn TxWindow) -> R,
+    ) -> StarryResult<R>
+    where
+        Self: Sized,
+    {
+        self.with_tx(f)
+    }
 
     /// Best-effort, non-blocking kernel-internal output (used by line
     /// discipline echo). Thin adapter over [`Self::with_tx`] that submits
@@ -330,16 +391,29 @@ pub(crate) fn translate_output_prefix(
 ///   or `Err(StarryError::WouldBlock)` when the current window cannot accept
 ///   even the first input byte (including `room == 1` when the first byte is
 ///   `\n` under `OPOST | ONLCR`).
+#[cfg(all(test, not(axtest)))]
 pub(crate) fn write_tty_output<W: TtyWrite>(
     writer: &W,
     term: Option<&Termios2>,
     buf: &[u8],
 ) -> StarryResult<usize> {
+    write_tty_output_in_session(writer, TxWriteSession::ANY, term, buf)
+}
+
+/// Writes a prefix of `buf` into the backend's bounded non-blocking [`TxWindow`]
+/// while enforcing that the commit occurs within `session` inside the backend's
+/// producer lock, applying `OPOST | ONLCR` when `term` is `Some`.
+pub(crate) fn write_tty_output_in_session<W: TtyWrite>(
+    writer: &W,
+    session: TxWriteSession,
+    term: Option<&Termios2>,
+    buf: &[u8],
+) -> StarryResult<usize> {
     if buf.is_empty() {
-        writer.with_tx(|_| ())?;
+        writer.with_tx_in_session(session, |_| ())?;
         return Ok(0);
     }
-    let consumed = writer.with_tx(|window| {
+    let consumed = writer.with_tx_in_session(session, |window| {
         let room = window.room();
         translate_output_prefix(term, buf, room, |chunk| {
             window.append_exact(chunk);

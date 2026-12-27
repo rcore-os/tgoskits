@@ -14,7 +14,7 @@ use super::{
     Tty,
     terminal::{
         Terminal,
-        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWindow},
+        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWindow, TxWriteSession},
         termios::Termios2,
     },
 };
@@ -530,9 +530,22 @@ impl UsbSerialBackendState {
         Ok(())
     }
 
-    fn with_tx<R>(self: &Arc<Self>, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
+    fn capture_write_session(&self) -> TxWriteSession {
+        TxWriteSession::pinned(self.tx_queue.lock_irqsave().session_gen)
+    }
+
+    fn with_tx_in_session<R>(
+        self: &Arc<Self>,
+        session: TxWriteSession,
+        f: impl FnOnce(&mut dyn TxWindow) -> R,
+    ) -> StarryResult<R> {
         let (result, enqueued) = {
             let mut st = self.tx_queue.lock_irqsave();
+            if let Some(expected_gen) = session.generation()
+                && st.session_gen != expected_gen
+            {
+                return Err(StarryError::Io);
+            }
             if st.faulted {
                 return Err(st.fault_error());
             }
@@ -1127,8 +1140,20 @@ impl TtyWrite for UsbSerialWriter {
         self.backend.ensure_started()
     }
 
+    fn capture_write_session(&self) -> TxWriteSession {
+        self.backend.capture_write_session()
+    }
+
     fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
-        self.backend.with_tx(f)
+        self.backend.with_tx_in_session(TxWriteSession::ANY, f)
+    }
+
+    fn with_tx_in_session<R>(
+        &self,
+        session: TxWriteSession,
+        f: impl FnOnce(&mut dyn TxWindow) -> R,
+    ) -> StarryResult<R> {
+        self.backend.with_tx_in_session(session, f)
     }
 
     fn poll_write(&self) -> bool {
@@ -1200,7 +1225,7 @@ impl TtyWrite for UsbSerialWriter {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
+    use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
     use core::{
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::Duration,
@@ -1210,6 +1235,11 @@ mod tests {
         thread,
     };
 
+    use axpoll_set::PollSet;
+    use super::{
+        ProcessMode, Terminal, Tty, TtyConfig, UsbSerialBackendState, UsbSerialTtyDriver,
+        UsbSerialWriter,
+    };
     use ax_fs_ng::file::{StagedWritePolicy, write_staged};
     use ax_io::{IoBuf, Read};
     use axfs_ng_vfs::VfsError;
@@ -2135,6 +2165,305 @@ mod tests {
         assert_eq!(session2.bulk_out_calls(), 1);
 
         // Clean shutdown of G2's RX worker.
+        session2.push_rx_action(BulkInAction::Error(VfsError::Io));
+        wait_until(|| spawner.active_rx_workers() == 0, "G2 RX worker exit");
+    }
+
+    fn new_test_usb_tty(
+        queue_cap: usize,
+        provider: Arc<dyn UsbSerialPortProvider>,
+        spawner: Arc<dyn UsbWorkerSpawner>,
+    ) -> (Arc<UsbSerialTtyDriver>, UsbSerialWriter, Arc<UsbSerialBackendState>) {
+        let (reader, writer, backend) = new_test_usb_serial_pair(queue_cap, provider, spawner);
+        let terminal = Arc::new(Terminal::default());
+        let tty = Tty::new(
+            terminal,
+            super::super::TtyOrigin::Hardware,
+            TtyConfig {
+                reader,
+                writer: writer.clone(),
+                process_mode: ProcessMode::Passive(backend.input_source.clone()),
+            },
+        );
+        (tty, writer, backend)
+    }
+
+    /// Runs a staged blocking write through the real `Tty::run_write_session` +
+    /// `write_staged(StreamProgressFirst)` + `Tty::write_at` retry loop,
+    /// pausing at `retry_gate` right after waking from a full-queue wait and
+    /// right before re-entering `Tty::write_at`.
+    fn run_staged_write_with_retry_barrier(
+        tty: Arc<UsbSerialTtyDriver>,
+        tx_source: Arc<PollSet>,
+        payload: Vec<u8>,
+        retry_gate: Arc<(StdMutex<(bool, bool)>, Condvar)>,
+    ) -> StarryResult<usize> {
+        use crate::device::DeviceDriver;
+
+        let mut src = SliceSrc {
+            bytes: &payload,
+            pos: 0,
+        };
+        let mut scratch = [0u8; 64];
+        let mut barrier_used = false;
+        let mut run = || {
+            write_staged(
+                &mut src,
+                &mut scratch,
+                StagedWritePolicy::StreamProgressFirst { nonblocking: false },
+                |slice| loop {
+                    match tty.write_at(slice, 0) {
+                        Ok(n) => return Ok(n),
+                        Err(VfsError::WouldBlock) => {
+                            let woke = Arc::new(FlagWaker(AtomicBool::new(false)));
+                            let waker = core::task::Waker::from(woke.clone());
+                            let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
+                            unsafe {
+                                reg.register(
+                                    tx_source.as_ref(),
+                                    IoEvents::OUT | IoEvents::HUP | IoEvents::ERR,
+                                );
+                            }
+                            if !barrier_used {
+                                barrier_used = true;
+                                let (lock, cv) = &*retry_gate;
+                                let mut st = lock.lock().unwrap();
+                                st.0 = true;
+                                cv.notify_all();
+                                while !st.1 {
+                                    st = cv.wait(st).unwrap();
+                                }
+                                // Wait until disconnect/reopen actually woke our observer.
+                                wait_until(
+                                    || woke.0.load(Ordering::Acquire),
+                                    "blocked write observer must be woken before retry",
+                                );
+                            }
+                        }
+                        Err(err) => return Err(StarryError::from(err)),
+                    }
+                },
+            )
+        };
+        tty.run_write_session_for_test(&mut run)
+    }
+
+    /// Barrier 3a (partial progress): G1 accepts a prefix until its TX queue is
+    /// full and the staged write blocks waiting for space. Before the writer
+    /// retries, G1 disconnects via RX and another thread reopens G2 (`open()`
+    /// does not take `write_lock`). The stale retry must fail generation check
+    /// under `tx_queue` lock and `StreamProgressFirst` must return ONLY G1's
+    /// prefix, leaving G2 untouched and ready for independent writes + drain.
+    #[test]
+    fn usb_barrier_blocked_write_partial_progress_does_not_leak_suffix_to_reopened_g2() {
+        use crate::device::DeviceDriver;
+
+        let session1 = FakeBlockingSession::new(true, []);
+        session1.set_rx_blocked(true);
+        let session2 = FakeBlockingSession::new(false, []);
+        session2.set_rx_blocked(true);
+
+        let provider = SequenceProvider::new([session1.clone(), session2.clone()]);
+        let spawner = StdThreadSpawner::with_rx();
+        let (tty, writer, backend) = new_test_usb_tty(128, provider, spawner.clone());
+
+        tty.open(false).unwrap();
+        let gen1 = backend.current_session_gen_for_test();
+        session1.wait_until_entered_bulk_in(1);
+
+        let retry_gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let payload = vec![b'A'; 320];
+        let writer_handle = {
+            let tty = tty.clone();
+            let tx_source = writer.tx_poll_source().unwrap();
+            let gate = retry_gate.clone();
+            thread::spawn(move || {
+                run_staged_write_with_retry_barrier(tty, tx_source, payload, gate)
+            })
+        };
+
+        // Wait until G1 accepted the prefix and the writer hit the full-queue
+        // wait barrier before its retry.
+        session1.wait_until_entered_bulk_out(1);
+        {
+            let (lock, cv) = &*retry_gate;
+            let st = lock.lock().unwrap();
+            let (_guard, timeout) = cv
+                .wait_timeout_while(st, Duration::from_secs(3), |s| !s.0)
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "blocked write must reach full-queue retry barrier on G1"
+            );
+        }
+
+        // While the writer is paused before retry (still holding `write_lock`),
+        // G1 disconnects and another thread opens G2.
+        session1.set_blocked(false);
+        session1.push_rx_action(BulkInAction::Error(VfsError::Io));
+        wait_until(
+            || spawner.active_rx_workers() == 0 && backend.rx_worker_gen_for_test().is_none(),
+            "G1 RX teardown before G2 reopen",
+        );
+
+        tty.open(false).unwrap();
+        let gen2 = backend.current_session_gen_for_test();
+        assert_ne!(gen2, gen1);
+        session2.wait_until_entered_bulk_in(1);
+
+        // Release the blocked writer to retry against now-active G2.
+        {
+            let (lock, cv) = &*retry_gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+
+        let committed = writer_handle
+            .join()
+            .unwrap()
+            .expect("partial-progress write must return G1 prefix via StreamProgressFirst");
+        assert!(
+            committed > 0 && committed < 320,
+            "stale G1 write must return only the prefix accepted by G1, got {committed}"
+        );
+
+        // G2 must receive ZERO suffix bytes from the old G1 write.
+        assert!(
+            session2.sent().is_empty(),
+            "G2 must not receive staged suffix from G1, got {:?}",
+            session2.sent()
+        );
+        assert_eq!(session2.bulk_out_calls(), 0);
+
+        // An independent new write on G2 succeeds cleanly and drains once.
+        let mut run_g2 = || -> StarryResult<usize> {
+            let mut src = SliceSrc {
+                bytes: b"G2_FRESH_WRITE",
+                pos: 0,
+            };
+            let mut scratch = [0u8; 32];
+            write_staged(
+                &mut src,
+                &mut scratch,
+                StagedWritePolicy::StreamProgressFirst { nonblocking: false },
+                |slice| tty.write_at(slice, 0).map_err(StarryError::from),
+            )
+        };
+        assert_eq!(tty.run_write_session_for_test(&mut run_g2).unwrap(), 14);
+        session2.wait_until_sent_len(14);
+        writer.drain().unwrap();
+        assert_eq!(session2.sent(), b"G2_FRESH_WRITE");
+        assert_eq!(session2.bulk_out_calls(), 1);
+
+        session2.push_rx_action(BulkInAction::Error(VfsError::Io));
+        wait_until(|| spawner.active_rx_workers() == 0, "G2 RX worker exit");
+    }
+
+    /// Barrier 3b (zero progress): G1's TX queue is already full when a new
+    /// write session starts (pinning G1), so the first attempt returns
+    /// `WouldBlock` with zero bytes committed. Before retry, G1 disconnects
+    /// and G2 reopens. The stale retry must return `Err(Io)` (never sending to
+    /// G2), while G2 remains healthy for independent writes + drain.
+    #[test]
+    fn usb_barrier_blocked_write_zero_progress_errors_after_g1_disconnect_and_g2_reopen() {
+        use crate::device::DeviceDriver;
+
+        let session1 = FakeBlockingSession::new(true, []);
+        session1.set_rx_blocked(true);
+        let session2 = FakeBlockingSession::new(false, []);
+        session2.set_rx_blocked(true);
+
+        let provider = SequenceProvider::new([session1.clone(), session2.clone()]);
+        let spawner = StdThreadSpawner::with_rx();
+        let (tty, writer, backend) = new_test_usb_tty(64, provider, spawner.clone());
+
+        tty.open(false).unwrap();
+        let gen1 = backend.current_session_gen_for_test();
+        session1.wait_until_entered_bulk_in(1);
+
+        // Fill G1's TX queue completely (one in-flight chunk + full 64-byte queue).
+        assert_eq!(write_tty_output(&writer, None, &[b'P'; 64]).unwrap(), 64);
+        session1.wait_until_entered_bulk_out(1);
+        assert_eq!(write_tty_output(&writer, None, &[b'Q'; 64]).unwrap(), 64);
+        assert!(!writer.poll_write(), "G1 TX queue must be full");
+
+        let retry_gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let writer_handle = {
+            let tty = tty.clone();
+            let tx_source = writer.tx_poll_source().unwrap();
+            let gate = retry_gate.clone();
+            thread::spawn(move || {
+                run_staged_write_with_retry_barrier(tty, tx_source, b"STALE_ZERO".to_vec(), gate)
+            })
+        };
+
+        {
+            let (lock, cv) = &*retry_gate;
+            let st = lock.lock().unwrap();
+            let (_guard, timeout) = cv
+                .wait_timeout_while(st, Duration::from_secs(3), |s| !s.0)
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "zero-progress write must reach full-queue retry barrier on G1"
+            );
+        }
+
+        // Disconnect G1 and reopen G2 before releasing the retry barrier.
+        session1.set_blocked(false);
+        session1.push_rx_action(BulkInAction::Error(VfsError::Io));
+        wait_until(
+            || spawner.active_rx_workers() == 0 && backend.rx_worker_gen_for_test().is_none(),
+            "G1 RX teardown before G2 reopen",
+        );
+
+        tty.open(false).unwrap();
+        let gen2 = backend.current_session_gen_for_test();
+        assert_ne!(gen2, gen1);
+        session2.wait_until_entered_bulk_in(1);
+
+        {
+            let (lock, cv) = &*retry_gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+
+        let err = writer_handle
+            .join()
+            .unwrap()
+            .expect_err("zero-progress write across G1->G2 must fail with Io");
+        assert!(
+            matches!(err, StarryError::Vfs(axfs_ng_vfs::VfsError::Io) | StarryError::Io),
+            "expected Io, got {err:?}"
+        );
+
+        assert!(
+            session2.sent().is_empty(),
+            "G2 must receive zero bytes from stale zero-progress G1 write"
+        );
+        assert_eq!(session2.bulk_out_calls(), 0);
+
+        let mut run_g2 = || -> StarryResult<usize> {
+            let mut src = SliceSrc {
+                bytes: b"G2_ONLY_NEW",
+                pos: 0,
+            };
+            let mut scratch = [0u8; 32];
+            write_staged(
+                &mut src,
+                &mut scratch,
+                StagedWritePolicy::StreamProgressFirst { nonblocking: false },
+                |slice| tty.write_at(slice, 0).map_err(StarryError::from),
+            )
+        };
+        assert_eq!(tty.run_write_session_for_test(&mut run_g2).unwrap(), 11);
+        session2.wait_until_sent_len(11);
+        writer.drain().unwrap();
+        assert_eq!(session2.sent(), b"G2_ONLY_NEW");
+        assert_eq!(session2.bulk_out_calls(), 1);
+
         session2.push_rx_action(BulkInAction::Error(VfsError::Io));
         wait_until(|| spawner.active_rx_workers() == 0, "G2 RX worker exit");
     }
