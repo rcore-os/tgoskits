@@ -83,7 +83,7 @@ impl<T: Copy> TimerArm<T> {
     fn new(identity: usize) -> Self {
         Self {
             identity,
-            state: RawSpinLock::new(TimerArmState {
+            state: RawSpinLock::new_initialized(TimerArmState {
                 phase: TimerArmPhase::Armed,
                 cancel_requested: false,
                 registration_complete: false,

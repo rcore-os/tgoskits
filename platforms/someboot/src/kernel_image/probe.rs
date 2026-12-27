@@ -20,6 +20,10 @@ const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 const PT_NOTE: u32 = 4;
 const PF_X: u32 = 1;
+#[cfg(feature = "x86_64-elf")]
+const MAX_INSTRUCTION_LEN: usize = 15;
+#[cfg(not(feature = "x86_64-elf"))]
+const MAX_INSTRUCTION_LEN: usize = 2;
 
 /// Recognized kernel with an executable, file-backed hot entry. Borrows the
 /// original reader so finalization cannot accidentally switch sources.
@@ -41,6 +45,10 @@ pub fn probe_layout<R: ImageReader>(
     reader: &R,
     arch: Architecture,
 ) -> Result<Probe<'_, R>, ImageError<R::Error>> {
+    #[cfg(not(feature = "x86_64-elf"))]
+    if arch == Architecture::X86_64 {
+        return Err(InvalidImage::UnsupportedArchitecture.into());
+    }
     let mut header = [0; ELF_HEADER_SIZE];
     if reader.file_size() < ELF_HEADER_SIZE as u64 {
         return Err(InvalidImage::Truncated.into());
@@ -226,15 +234,24 @@ fn check_entry<R: ImageReader>(
             segment.flags & PF_X != 0 && segment.contains_file(offset, arch.entry_alignment())
         })
         .ok_or(InvalidImage::Entry)?;
-    let mut prefix = [0; 2];
-    if arch == Architecture::Riscv64 {
-        // The two-byte prefix must itself be file-backed before the first read.
-        let source = segment.file_offset + (offset - segment.image_offset);
+    let source = segment.file_offset + (offset - segment.image_offset);
+    let prefix_len = match arch {
+        Architecture::Aarch64 => 0,
+        Architecture::Riscv64 => 2,
+        Architecture::X86_64 => {
+            let remaining = segment.image_offset + segment.filesz - offset;
+            remaining.min(MAX_INSTRUCTION_LEN as u64) as usize
+        }
+    };
+    let mut prefix = [0; MAX_INSTRUCTION_LEN];
+    let prefix = &mut prefix[..prefix_len];
+    if prefix_len != 0 {
+        // The prefix must itself be file-backed before the first read.
         reader
-            .read_exact_at(source, &mut prefix)
+            .read_exact_at(source, prefix)
             .map_err(ImageError::Read)?;
     }
-    let len = arch.instruction_len(&prefix)?;
+    let len = arch.instruction_len(prefix)?;
     if !segment.contains_file(offset, len as u64) {
         return Err(InvalidImage::Entry.into());
     }

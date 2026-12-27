@@ -89,6 +89,7 @@ axvirtio-blk
 axvirtio-common
 axvirtio-net
 axvm
+axvm-execution
 axvmconfig
 riscv-h
 virtualization-tests
@@ -107,3 +108,4 @@ arceos-test-build
 tg-studio
 claude-code-runner
 starry-harness-terminal
+tg-xtask

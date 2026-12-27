@@ -16,13 +16,11 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
-    time::Duration,
-};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use ax_io::SeekFrom;
 use ax_runtime::hal::time::wall_time;
+use axfs_ng_vfs::FileTime;
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::general::{
@@ -41,6 +39,10 @@ use crate::{
         send_signal_to_process_data,
     },
 };
+
+fn current_file_time() -> FileTime {
+    FileTime::from_duration_saturating(wall_time())
+}
 
 /// Hard ceiling for `mq_maxmsg` a privileged (`CAP_SYS_RESOURCE`) caller may
 /// request, matching Linux `HARD_MSGMAX` (65536).
@@ -386,9 +388,9 @@ struct Inner {
     /// (`simple_inode_init_ts`) and bumps atime+ctime on the mqueuefs file
     /// operations (`inode_set_atime_to_ts(inode, inode_set_ctime_current())`
     /// at ipc/mqueue.c:654,1340,1367,1420).
-    atime: Duration,
-    ctime: Duration,
-    mtime: Duration,
+    atime: FileTime,
+    ctime: FileTime,
+    mtime: FileTime,
 }
 
 /// A POSIX message queue.
@@ -434,7 +436,7 @@ impl MessageQueue {
         // Linux bumps `mq_queues_count` when the inode is created
         // (ipc/mqueue.c:586); the matching decrement is in `Drop`.
         MQ_QUEUES_COUNT.fetch_add(1, Ordering::Relaxed);
-        let now = wall_time();
+        let now = current_file_time();
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 buckets: BTreeMap::new(),
@@ -709,7 +711,7 @@ impl MessageQueue {
                     .is_some_and(|notification| Arc::ptr_eq(&notification.owner, &owner))
                 {
                     let removed = inner.notify.take();
-                    let now = wall_time();
+                    let now = current_file_time();
                     inner.atime = now;
                     inner.ctime = now;
                     drop(inner);
@@ -769,7 +771,7 @@ impl MessageQueue {
 
     /// Stamp atime+ctime on a successful registration (ipc/mqueue.c:1367).
     fn stamp_register(inner: &mut Inner) {
-        let now = wall_time();
+        let now = current_file_time();
         inner.atime = now;
         inner.ctime = now;
     }
@@ -803,7 +805,7 @@ impl MessageQueue {
     /// atime+ctime, matching `mqueue_read_file` (ipc/mqueue.c:654).
     pub fn report(&self) -> (usize, u32, u32, u32) {
         let mut inner = self.inner.lock();
-        let now = wall_time();
+        let now = current_file_time();
         inner.atime = now;
         inner.ctime = now;
         Self::status_fields(&inner)
@@ -828,7 +830,7 @@ impl MessageQueue {
     /// Record a successful status-file read, corresponding to Linux's
     /// `inode_set_atime_to_ts(inode, inode_set_ctime_current(inode))`.
     fn touch_status_read(&self) {
-        let now = wall_time();
+        let now = current_file_time();
         let mut inner = self.inner.lock();
         inner.atime = now;
         inner.ctime = now;
@@ -850,7 +852,7 @@ impl MessageQueue {
     }
 
     /// The inode timestamps `(atime, ctime, mtime)` for `/dev/mqueue` stat.
-    pub fn times(&self) -> (Duration, Duration, Duration) {
+    pub fn times(&self) -> (FileTime, FileTime, FileTime) {
         let inner = self.inner.lock();
         (inner.atime, inner.ctime, inner.mtime)
     }
@@ -908,7 +910,7 @@ impl MessageQueue {
     /// timestamps with `inode_set_atime_to_ts(inode,
     /// inode_set_ctime_current(inode))` (ipc/mqueue.c:1420).
     pub fn touch_attr(&self) {
-        let now = wall_time();
+        let now = current_file_time();
         let mut inner = self.inner.lock();
         inner.atime = now;
         inner.ctime = now;

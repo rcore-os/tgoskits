@@ -249,7 +249,7 @@ fn selected_qemu_case_skips_non_qemu_case_with_same_name() {
         ".",
         "board-orangepi-5-plus",
         "smoke",
-        "orangepi-5-plus-linux",
+        "orangepi-5-plus",
         "board_type = \"OrangePi-5-Plus\"\n",
     );
     write_qemu_config_in_group(
@@ -419,13 +419,13 @@ fn returns_all_board_test_groups_when_no_filter_is_given() {
     write_board_config(
         root.path(),
         "smoke",
-        "phytiumpi-linux",
+        "phytiumpi",
         "board_type = \"PhytiumPi\"\n",
     );
     write_board_config(
         root.path(),
         "smoke",
-        "orangepi-5-plus-linux",
+        "orangepi-5-plus",
         "board_type = \"OrangePi-5-Plus\"\n",
     );
 
@@ -436,7 +436,7 @@ fn returns_all_board_test_groups_when_no_filter_is_given() {
             .iter()
             .map(|group| format!("{}/{}", group.name, group.board_name))
             .collect::<Vec<_>>(),
-        vec!["smoke/orangepi-5-plus-linux", "smoke/phytiumpi-linux"]
+        vec!["smoke/orangepi-5-plus", "smoke/phytiumpi"]
     );
 }
 
@@ -469,7 +469,7 @@ fn merges_benchmark_suite_root_into_board_discovery() {
         ".",
         "board-orangepi-5-plus",
         "smoke",
-        "orangepi-5-plus-linux",
+        "orangepi-5-plus",
         "board_type = \"OrangePi-5-Plus\"\n",
     );
 
@@ -485,7 +485,7 @@ fn merges_benchmark_suite_root_into_board_discovery() {
         "target = \"aarch64-unknown-none-softfloat\"\n",
     )
     .unwrap();
-    let benchmark_board_config = benchmark_case.join("board-orangepi-5-plus-vcpu-perf.toml");
+    let benchmark_board_config = benchmark_case.join("board-orangepi-5-plus.toml");
     fs::write(
         &benchmark_board_config,
         "board_type = \"OrangePi-5-Plus\"\n",
@@ -497,28 +497,40 @@ fn merges_benchmark_suite_root_into_board_discovery() {
     assert_eq!(groups.len(), 2);
     let benchmark = groups
         .iter()
-        .find(|group| group.board_name == "orangepi-5-plus-vcpu-perf")
+        .find(|group| group.name == "performance")
         .expect("benchmark board case must be discovered");
-    assert_eq!(benchmark.name, "performance");
+    assert_eq!(benchmark.board_name, "orangepi-5-plus");
     assert_eq!(benchmark.build_config, benchmark_build_config);
     assert_eq!(benchmark.board_test_config_path, benchmark_board_config);
     let regular = groups
         .iter()
-        .find(|group| group.board_name == "orangepi-5-plus-linux")
+        .find(|group| group.name == "smoke")
         .expect("regular board case must stay discoverable");
-    assert_eq!(regular.name, "smoke");
+    assert_eq!(regular.board_name, "orangepi-5-plus");
     assert_eq!(regular.build_config, regular_build_config);
     assert_eq!(regular.board_test_config_path, regular_board_config);
 
     let selected = discover_board_test_groups(
         root.path(),
         ".",
-        &[],
-        &["orangepi-5-plus-vcpu-perf".to_string()],
+        &["performance".to_string()],
+        &["orangepi-5-plus".to_string()],
     )
     .unwrap();
+    assert!(
+        discover_board_test_groups(root.path(), ".", &[], &["orangepi-5-plus-vcpu-perf".into()])
+            .is_err()
+    );
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].name, "performance");
+
+    fs::rename(
+        benchmark_board_config,
+        benchmark_case.join("board-orangepi-5-plus-vcpu-perf.toml"),
+    )
+    .unwrap();
+    let err = discover_board_test_groups(root.path(), ".", &[], &[]).unwrap_err();
+    assert!(err.to_string().contains("use board-orangepi-5-plus.toml"));
 }
 
 #[test]
@@ -528,7 +540,7 @@ fn filters_board_test_group_by_case() {
     let board_test_config = write_board_config(
         root.path(),
         "smoke",
-        "phytiumpi-linux",
+        "phytiumpi",
         "board_type = \"PhytiumPi\"\n",
     );
 
@@ -536,7 +548,7 @@ fn filters_board_test_group_by_case() {
 
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].name, "smoke");
-    assert_eq!(groups[0].board_name, "phytiumpi-linux");
+    assert_eq!(groups[0].board_name, "phytiumpi");
     assert_eq!(groups[0].build_config, build_config);
     assert_eq!(groups[0].board_test_config_path, board_test_config);
 }
@@ -548,32 +560,31 @@ fn filters_board_test_groups_by_board() {
     write_board_config(
         root.path(),
         "smoke",
-        "phytiumpi-linux",
+        "phytiumpi",
         "board_type = \"PhytiumPi\"\n",
     );
     write_board_config(
         root.path(),
         "syscall",
-        "phytiumpi-linux",
+        "phytiumpi",
         "board_type = \"PhytiumPi\"\n",
     );
     write_board_config(
         root.path(),
         "smoke",
-        "orangepi-5-plus-linux",
+        "orangepi-5-plus",
         "board_type = \"OrangePi-5-Plus\"\n",
     );
 
     let groups =
-        discover_board_test_groups(root.path(), ".", &[], &["phytiumpi-linux".to_string()])
-            .unwrap();
+        discover_board_test_groups(root.path(), ".", &[], &["phytiumpi".to_string()]).unwrap();
 
     assert_eq!(
         groups
             .iter()
             .map(|group| format!("{}/{}", group.name, group.board_name))
             .collect::<Vec<_>>(),
-        vec!["smoke/phytiumpi-linux", "syscall/phytiumpi-linux"]
+        vec!["smoke/phytiumpi", "syscall/phytiumpi"]
     );
 }
 
@@ -585,8 +596,8 @@ fn discovers_uboot_test_group_from_board_cases() {
         root.path(),
         ".",
         "board-rdk-s100",
-        "smoke",
-        "rdk-s100-linux",
+        "linux",
+        "rdk-s100",
         "board_type = \"RDK-S100\"\nuboot_cmd = [\"run ab_select_cmd\", \"run \
          avb_boot\"]\nfail_regex = [\"(?i)panic\"]\n\n[[shell_check_steps]]\nsuccess_regex = \
          [\"ubuntu login:\"]\n",
@@ -594,8 +605,8 @@ fn discovers_uboot_test_group_from_board_cases() {
 
     let group = discovery::discover_uboot_test_group(root.path(), "rdk-s100", "linux").unwrap();
 
-    assert_eq!(group.name, "smoke");
-    assert_eq!(group.board_name, "rdk-s100-linux");
+    assert_eq!(group.name, "linux");
+    assert_eq!(group.board_name, "rdk-s100");
     assert_eq!(group.build_config, build_config);
     assert_eq!(group.board_test_config_path, board_test_config);
 }
@@ -617,7 +628,7 @@ fn ignores_qemu_only_build_groups_when_discovering_board_tests() {
     write_board_config(
         root.path(),
         "smoke",
-        "orangepi-5-plus-linux",
+        "orangepi-5-plus",
         "board_type = \"OrangePi-5-Plus\"\n",
     );
 
@@ -625,7 +636,7 @@ fn ignores_qemu_only_build_groups_when_discovering_board_tests() {
 
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].name, "smoke");
-    assert_eq!(groups[0].board_name, "orangepi-5-plus-linux");
+    assert_eq!(groups[0].board_name, "orangepi-5-plus");
 }
 
 #[test]
@@ -836,7 +847,7 @@ fn board_discovery_isolates_apps_and_selects_descendants() {
     let regular_board = write_board_config(
         root.path(),
         "smoke",
-        "orangepi-5-plus-linux",
+        "orangepi-5-plus",
         "board_type = \"OrangePi-5-Plus\"\n",
     );
 
@@ -852,13 +863,13 @@ fn board_discovery_isolates_apps_and_selects_descendants() {
         "target = \"aarch64-unknown-none-softfloat\"\n",
     )
     .unwrap();
-    let migrated_board = migrated_case.join("board-orangepi-5-plus-robot-real-starry.toml");
+    let migrated_board = migrated_case.join("board-orangepi-5-plus.toml");
     fs::write(&migrated_board, "board_type = \"OrangePi-5-Plus-robot\"\n").unwrap();
 
     let second_case = migrated_wrapper.join("ping");
     fs::create_dir_all(&second_case).unwrap();
     fs::write(
-        second_case.join("board-orangepi-5-plus-robot-real-starry.toml"),
+        second_case.join("board-orangepi-5-plus.toml"),
         r#"board_type = "OrangePi-5-Plus-robot""#,
     )
     .unwrap();
@@ -867,7 +878,7 @@ fn board_discovery_isolates_apps_and_selects_descendants() {
     assert_eq!(groups.len(), 1);
     let regular = groups
         .iter()
-        .find(|group| group.board_name == "orangepi-5-plus-linux")
+        .find(|group| group.board_name == "orangepi-5-plus")
         .expect("functional board case under test-suit must stay discoverable");
     assert_eq!(regular.name, "smoke");
     assert_eq!(regular.build_config, regular_build);

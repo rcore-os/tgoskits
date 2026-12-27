@@ -2,7 +2,7 @@ use alloc::{sync::Arc, vec};
 use core::{any::Any, mem, ops::Deref};
 
 use axfs_ng_vfs::{
-    FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
+    FileNode, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
     RegularFileOps, VfsResult,
 };
 use fatfs::{Read, Seek, SeekFrom, Write};
@@ -17,6 +17,10 @@ pub struct FatFileNode {
     pub(super) fs: Arc<FatFilesystem>,
     pub(super) inner: FsRef<ff::File<'static>>,
     inode: u64,
+    // FAT uses NamespaceLookupPolicy::Permanent without hard links and caches
+    // one canonical DirEntry per live file, so FatFileNode is the sole
+    // canonical owner of its inode metadata lock.
+    metadata_lock: InodeLock,
 }
 
 impl FatFileNode {
@@ -27,6 +31,7 @@ impl FatFileNode {
             // Drop clears the cursor under the filesystem lock before releasing that Arc.
             inner: FsRef::new(unsafe { mem::transmute::<ff::File, ff::File>(file) }),
             inode,
+            metadata_lock: InodeLock::new(),
         }))
     }
 }
@@ -94,6 +99,10 @@ impl NodeOps for FatFileNode {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::BLOCKING
+    }
+
+    fn metadata_lock(&self) -> Option<&InodeLock> {
+        Some(&self.metadata_lock)
     }
 }
 

@@ -32,15 +32,15 @@ USB 控制器仍可能在系统中呈现 USB 串口节点。VM 配置也不注�
 AxVisor Linux 和 AxVisor Starry guest 由机器人 guest 链路与
 AxVisor Nightly 覆盖，普通 CI 的 Starry 检查不再重复运行单客户机 AxVisor smoke：
 
-| check id | 调度 | board selector | board_type | 入口 |
+| check id | 调度 | orangepi-5-plus 用例 | board_type | 入口 |
 | --- | --- | --- | --- | --- |
-| `test-starry-self-hosted-board-orangepi-5-plus` | 普通 CI | `orangepi-5-plus` | `OrangePi-5-Plus` | 运行原生 StarryOS board suites；不再重复执行单客户机 AxVisor Linux 和 Starry smoke |
-| `test-orangepi-5-plus-robot-axvisor-guests` | 普通 CI | `orangepi-5-plus-robot`、`orangepi-5-plus-robot-starry`、`orangepi-5-plus-robot-linux` | `OrangePi-5-Plus` | 同一 runner 先运行 virtual Starry suites，再用共享 AxVisor 构建运行 Linux 和 StarryOS guest |
-| `test-orangepi-5-plus-robot-real-native-starryos` | AxVisor Nightly | `orangepi-5-plus-robot-real` | `OrangePi-5-Plus-robot` | 原生 StarryOS 完整机器人流程 |
-| `test-orangepi-5-plus-robot-real-axvisor-starryos` | AxVisor Nightly | `orangepi-5-plus-robot-real-starry` | `BallPick-Robot` | [StarryOS 单客户机硬件动作流程](../../../test-suit/axvisor/board/orangepi-5-plus/robot-real-starry/) |
-| `test-orangepi-5-plus-robot-real-axvisor-linux` | AxVisor Nightly | `orangepi-5-plus-robot-real-linux` | `BallPick-Robot` | [Linux 单客户机硬件动作流程](../../../test-suit/axvisor/board/orangepi-5-plus/robot-real-linux/) |
+| `test-starry-self-hosted-board-orangepi-5-plus` | 普通 CI | 普通板测五项 | `OrangePi-5-Plus` | 运行原生 StarryOS board suites；不再重复执行单客户机 AxVisor Linux 和 Starry smoke |
+| `test-orangepi-5-plus-robot-axvisor-guests` | 普通 CI | `robot-flow,uvc-v4l2`、`robot-virtual-starry,robot-virtual-linux` | `OrangePi-5-Plus` | 同一 runner 先运行 virtual Starry suites，再用共享 AxVisor 构建运行 Linux 和 StarryOS guest |
+| `test-orangepi-5-plus-robot-real-native-starryos` | AxVisor Nightly | `robot-real` | `OrangePi-5-Plus-Robot-UART6` | 原生 StarryOS 完整机器人流程 |
+| `test-orangepi-5-plus-robot-real-axvisor-starryos` | 普通 CI | `robot-real-starry` | `OrangePi-5-Plus-Robot-UART6` | [StarryOS 单客户机硬件动作流程](../../../test-suit/axvisor/board/orangepi-5-plus/robot-real-starry/) |
+| `test-orangepi-5-plus-robot-real-axvisor-linux` | AxVisor Nightly | `robot-real-linux` | `OrangePi-5-Plus-Robot-UART6` | [Linux 单客户机硬件动作流程](../../../test-suit/axvisor/board/orangepi-5-plus/robot-real-linux/) |
 
-三条 real 夜测分别使用独立 job、超时和日志。原生 StarryOS 使用 `run_robot_ci_once.sh 28.0`，
+三条 real 检查分别使用独立 job、超时和日志。原生 StarryOS 使用 `run_robot_ci_once.sh 28.0`，
 两种 AxVisor 客户机使用 `run_single_pick_ci_once.sh 28.0`，均设置 `FEETECH_DEV=auto`。
 矩阵关闭 fail-fast，单场景失败不取消
 其他场景；最终汇总仍要求全部成功。
@@ -48,12 +48,12 @@ AxVisor Nightly 覆盖，普通 CI 的 Starry 检查不再重复运行单客户�
 三条 virtual 检查使用普通 `OrangePi-5-Plus` 板卡类型。部署前需确认候选板带 UVC
 摄像头和 `0403:6001` FT232 回环接线。
 
-real 原生 StarryOS 的板卡配置仍申请 `board_type = "OrangePi-5-Plus-robot"`；
-两种 AxVisor real 客户机的 smoke 配置申请 `board_type = "BallPick-Robot"`。
-`board selector` 用于选择仓库用例，`board_type` 用于申请物理板卡，两者不能混用。
+real 原生 StarryOS 的板卡配置仍申请 `board_type = "OrangePi-5-Plus-Robot-UART6"`；
+两种 AxVisor real 客户机的 smoke 配置申请 `board_type = "OrangePi-5-Plus-Robot-UART6"`。
+`--board orangepi-5-plus` 配合 `--test-case` 选择仓库用例，`board_type` 用于申请物理板卡，两者不能混用。
 
 CI 清单中，三条 virtual 检查使用 `resource_group = "orangepi-5-plus"`，
-三条 real 检查的 CI 清单仍使用 `resource_group = "orangepi-5-plus-robot"`。
+三条 real 检查使用 `resource_group = "orangepi-5-plus-robot-uart6"`。
 该字段用于调度互斥，实际申请的物理板型由各板卡配置的 `board_type` 决定。
 
 ## 3. 客户机内核与根文件系统
@@ -79,7 +79,7 @@ real 场景的根盘由当前 native board 配置和两份 AxVisor guest 配置�
 客户机只挂载自己的 VirtIO ext4 镜像，不能将宿主的 `root=` 复制到客户机配置。
 StarryOS 的 `/dev/sda` 是当前 `RootSpec` 支持的第一块盘选择方式。
 原生 StarryOS 根参数见
-[robot-flow 板卡配置](../../../test-suit/starryos/board/orangepi-5-plus/robot-flow/board-orangepi-5-plus-robot-real.toml)；
+[robot-real 板卡配置](../../../test-suit/starryos/board/orangepi-5-plus/robot-real/board-orangepi-5-plus.toml)；
 两种客户机的配置、构建及镜像部署步骤分别见
 [Linux 机器人说明](../../axvisor/normal/board-ballpick-robot/robot-real-linux/README.md) 和
 [StarryOS 机器人说明](../../axvisor/normal/board-ballpick-robot/robot-real-starry/README.md)。

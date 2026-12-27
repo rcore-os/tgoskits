@@ -80,13 +80,13 @@ echo "==> axvisor web UI typecheck, unit tests, and bundle"
 [[check]]
 id = "test-axvisor-riscv64-qemu-smoke-ipi"
 impact_targets = ["axvisor:riscv64"]
-name = "QEMU riscv64 · Smoke + IPI + RFENCE"
+name = "QEMU riscv64 · Smoke + PLIC/APLIC passthrough + IPI"
 timeout_minutes = 30
 # The unified QEMU smoke build carries `web-ui`, so axbuild runs npm.
 node_version = "24"
 command = '''
-echo "==> axvisor riscv64 smoke + guest SMP IPI"
-cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/smoke
+echo "==> axvisor riscv64 smoke + PLIC/APLIC passthrough + guest SMP IPI"
+cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/smoke,qemu/riscv64/aia,qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough
 echo "==> axvm riscv64 remote fence and legacy fault runtime"
 cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch riscv64 \
   --config virtualization/axvm/tests/vcpu-runtime/riscv64/build.toml \
@@ -99,7 +99,7 @@ cargo xtask cross-test --arch riscv64 --package axvm \
 [[check.suite]]
 kind = "axvisor-qemu"
 arch = "riscv64"
-cases = ["qemu/riscv64/smoke"]
+cases = ["qemu/riscv64/smoke", "qemu/riscv64/aia", "qemu/riscv64/aplic-passthrough", "qemu/riscv64/plic-passthrough"]
 
 [[check.suite]]
 kind = "ktest-qemu"
@@ -192,22 +192,24 @@ id = "test-axvisor-self-hosted-board-roc-rk3568-pc-linux"
 impact_targets = ["axvisor:aarch64"]
 name = "Board ROC-RK3568-PC · Linux guest"
 runner = "board"
-command = "cargo xtask axvisor test board --board roc-rk3568-pc-linux"
+command = "cargo xtask axvisor test board --board roc-rk3568-pc --test-case linux"
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "roc-rk3568-pc-linux"
+board = "roc-rk3568-pc"
+cases = ["board/roc-rk3568-pc/linux"]
 
 [[check]]
 id = "test-axvisor-self-hosted-board-phytiumpi-linux"
 impact_targets = ["axvisor:aarch64"]
 name = "Board Phytium Pi · Linux guest"
 runner = "board"
-command = "cargo xtask axvisor test board --board phytiumpi-linux"
+command = "cargo xtask axvisor test board --board phytiumpi --test-case linux"
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "phytiumpi-linux"
+board = "phytiumpi"
+cases = ["board/phytiumpi/linux"]
 
 [[check]]
 id = "test-axvisor-self-hosted-board-asus-nuc15crh-linux"
@@ -216,11 +218,12 @@ name = "Board ASUS NUC15CRH · Linux guest"
 runner = "board"
 timeout_minutes = 45
 download_xtask_bin_artifact = true
-command = "cargo xtask axvisor test board --board asus-nuc15crh-linux"
+command = "cargo xtask axvisor test board --board asus-nuc15crh --test-case linux"
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "asus-nuc15crh-linux"
+board = "asus-nuc15crh"
+cases = ["board/asus-nuc15crh/linux"]
 
 # Keep this check disabled: the legacy CI environment has no D3 board
 # registered, so enabling it currently fails board allocation with HTTP 404.
@@ -236,13 +239,12 @@ board = "asus-nuc15crh-linux"
 # resource_group = "tianhong-minipc-d3"
 # timeout_minutes = 45
 # download_xtask_bin_artifact = true
-# command = '''
-# target/debug/tg-xtask axvisor test board --test-case board/tianhong-minipc-d3/linux --board tianhong-minipc-d3-linux
-# '''
+# command = "cargo xtask axvisor test board --board tianhong-minipc-d3 --test-case linux"
 
 # [[check.suite]]
 # kind = "axvisor-board"
-# board = "tianhong-minipc-d3-linux"
+# board = "tianhong-minipc-d3"
+# cases = ["board/tianhong-minipc-d3/linux"]
 
 [[check]]
 id = "test-orangepi-5-plus-robot-axvisor-guests"
@@ -252,24 +254,27 @@ runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
 command = '''
-cargo xtask starry test board --board orangepi-5-plus-robot
+cargo xtask starry test board --board orangepi-5-plus --test-case robot-flow,uvc-v4l2
 cargo xtask axvisor test board \
-  --board orangepi-5-plus-robot-starry,orangepi-5-plus-robot-linux
+  --board orangepi-5-plus --test-case robot-virtual-starry,robot-virtual-linux
 '''
 
 [[check.suite]]
 kind = "starry-board"
-board = "orangepi-5-plus-robot"
+board = "orangepi-5-plus"
+cases = ["board-orangepi-5-plus/robot-flow", "board-orangepi-5-plus/uvc-v4l2"]
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "orangepi-5-plus-robot-starry"
+board = "orangepi-5-plus"
+cases = ["board/orangepi-5-plus/robot/robot-virtual-starry"]
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "orangepi-5-plus-robot-linux"
+board = "orangepi-5-plus"
+cases = ["board/orangepi-5-plus/robot/robot-virtual-linux"]
 
-# The dual-guest board route `orangepi-5-plus-dualguest-robot` is declared by
+# The dual-guest cases are declared by
 # both test-suit/axvisor/board/orangepi-5-plus/robot/dual-linux-zephyr and
 # .../dual-starry-zephyr, so this single check runs the Linux+Zephyr and the
 # StarryOS+Zephyr robot variants sequentially. The runner releases and
@@ -283,11 +288,12 @@ name = "Board OrangePi 5 Plus DualGuest robot · Linux/StarryOS + Zephyr"
 runner = "board"
 resource_group = "orangepi-5-plus-robot-uart6"
 timeout_minutes = 90
-command = "cargo xtask axvisor test board --board orangepi-5-plus-dualguest-robot"
+command = "cargo xtask axvisor test board --board orangepi-5-plus --test-case dual-linux-zephyr,dual-starry-zephyr"
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "orangepi-5-plus-dualguest-robot"
+board = "orangepi-5-plus"
+cases = ["board/orangepi-5-plus/robot/dual-linux-zephyr", "board/orangepi-5-plus/robot/dual-starry-zephyr"]
 
 [[check]]
 id = "test-orangepi-5-plus-robot-real-axvisor-starryos"
@@ -296,8 +302,9 @@ name = "Board OrangePi 5 Plus robot UART6 · AxVisor StarryOS guest"
 runner = "board"
 resource_group = "orangepi-5-plus-robot-uart6"
 timeout_minutes = 90
-command = "cargo xtask axvisor test board --board orangepi-5-plus-robot-real-starry"
+command = "cargo xtask axvisor test board --board orangepi-5-plus --test-case robot-real-starry"
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "orangepi-5-plus-robot-real-starry"
+board = "orangepi-5-plus"
+cases = ["board/orangepi-5-plus/robot-real-starry"]

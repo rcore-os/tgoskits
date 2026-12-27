@@ -1,6 +1,10 @@
 //! Generation-checked thread inspection and policy updates.
 
 use super::*;
+use crate::{
+    sched::{Nice, RtPriority},
+    thread::SetPriorityError,
+};
 
 impl TaskSystem {
     /// Borrows the current execution resources while their thread is running.
@@ -200,6 +204,43 @@ impl TaskSystem {
         policy: SchedulePolicy,
     ) -> Result<(), TaskError> {
         policy.validate()?;
+        self.update_thread_policy(thread, |_| Ok(policy))
+    }
+
+    pub(crate) fn set_thread_priority(
+        &self,
+        thread: ThreadId,
+        priority: isize,
+    ) -> Result<(), SetPriorityError> {
+        self.update_thread_policy(thread, |mut base| {
+            match &mut base {
+                SchedulePolicy::Fair { nice, .. } => {
+                    *nice = i8::try_from(priority)
+                        .ok()
+                        .and_then(|v| Nice::new(v).ok())
+                        .ok_or(SetPriorityError::OutOfRange)?;
+                }
+                SchedulePolicy::Fifo { priority: rt }
+                | SchedulePolicy::RoundRobin { priority: rt, .. } => {
+                    *rt = u8::try_from(priority)
+                        .ok()
+                        .and_then(|v| RtPriority::new(v).ok())
+                        .ok_or(SetPriorityError::OutOfRange)?;
+                }
+                SchedulePolicy::Deadline(_) | SchedulePolicy::KernelStop => {
+                    return Err(SetPriorityError::Unsupported);
+                }
+            }
+            Ok(base)
+        })
+    }
+
+    // Only local, non-blocking parameter transforms run under the writer lock.
+    fn update_thread_policy<E: From<TaskError>>(
+        &self,
+        thread: ThreadId,
+        update: impl FnOnce(SchedulePolicy) -> Result<SchedulePolicy, E>,
+    ) -> Result<(), E> {
         // Allocate the affinity snapshot before entering IRQ-disabled cold
         // domains. Copying into this fixed-topology buffer is allocation-free.
         let mut affinity = CpuSet::empty(self.config.cpu_count());
@@ -216,19 +257,18 @@ impl TaskSystem {
         let mut root_domain = self.domain_of_thread(core.sched()).lock();
         let record = state.thread_record(thread)?;
         if !Arc::ptr_eq(&record.core, &core) {
-            return Err(TaskError::StaleThreadId);
+            return Err(TaskError::StaleThreadId.into());
         }
         let sched_cell = Arc::clone(&record.sched);
         let mut sched = sched_cell.lock();
         if sched.lifecycle.state() == ThreadState::Exited {
-            return Err(TaskError::NotReady);
+            return Err(TaskError::NotReady.into());
+        }
+        let policy = update(sched.policy.base)?;
+        if policy == sched.policy.base {
+            return Ok(());
         }
         affinity.copy_from_set(&sched.affinity.requested_affinity)?;
-        let applied_reservation = sched.deadline.bandwidth.reservation_scaled();
-        let pending_reservation = sched
-            .policy
-            .pending_update()
-            .map_or(0, |pending| pending.reservation_scaled);
         // Linux serializes sched_setscheduler() against PI and wakeup by
         // retaining p->pi_lock through task_rq_lock() and the class change.
         // Keeping this scheduler guard across the owner-rq transaction also
@@ -250,8 +290,12 @@ impl TaskSystem {
             .ok_or(TaskError::InvalidCpu(owner.as_u32()))?;
         let reservation = root_domain.deadline_reservation_for(policy, &affinity)?;
         let pending = sched.policy.prepare_update(policy, reservation)?;
-        let old_held = applied_reservation.max(pending_reservation);
-        let new_held = applied_reservation.max(reservation);
+        let old_held = sched.held_deadline_reservation();
+        let new_held = sched
+            .deadline
+            .bandwidth
+            .reservation_scaled()
+            .max(reservation);
         root_domain.replace_deadline_utilization(old_held, new_held)?;
         sched.policy.publish_update(pending);
         drop(state);

@@ -11,9 +11,9 @@ use std::sync::Mutex as StdMutex;
 use std::sync::mpsc;
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, FileRangeOperation, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
-    Mountpoint, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode, Reference,
-    RegularFileOps, StatFs,
+    DeviceId, DirEntry, FileRangeOperation, FileTime, Filesystem, FilesystemOps, Metadata,
+    MetadataUpdate, Mountpoint, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode,
+    Reference, RegularFileOps, StatFs,
 };
 
 use super::*;
@@ -214,9 +214,9 @@ impl NodeOps for CacheTestFile {
             block_size: PAGE_SIZE as u64,
             blocks: state.physical_data.len().div_ceil(512) as u64,
             rdev: DeviceId::default(),
-            atime: Duration::ZERO,
-            mtime: Duration::ZERO,
-            ctime: Duration::ZERO,
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         })
     }
 

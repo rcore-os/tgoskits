@@ -159,7 +159,7 @@ impl FsContext {
             .mountpoint()
             .domain()
             .extension::<PivotContexts>();
-        let context = Arc::new(Mutex::new(self));
+        let context = Arc::new(Mutex::new_initialized(self));
         pivot.register(&context);
         context
     }
