@@ -14,7 +14,6 @@ use crate::{
     },
     dimensions::{
         append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
-        tool_name,
     },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
@@ -43,12 +42,8 @@ impl Dimension for D1Fs {
 
     fn script(
         &self,
-        manifest: &AgentManifest,
+        _manifest: &AgentManifest,
     ) -> Box<dyn FnMut(&ModelRequest) -> MockReply + Send> {
-        let write = tool_name(manifest, "write");
-        let read = tool_name(manifest, "read");
-        let edit = tool_name(manifest, "edit");
-
         let mut step = 0usize;
         let mut failure: Option<String> = None;
 
@@ -84,7 +79,7 @@ impl Dimension for D1Fs {
                     step = 1;
                     MockReply::Tools(vec![ToolCall {
                         id: "d1-1".into(),
-                        name: write.clone(),
+                        name: "write".into(),
                         input_json: json_input(&[("path", "d1.txt"), ("content", CONTENT)]),
                     }])
                 }
@@ -92,7 +87,7 @@ impl Dimension for D1Fs {
                     step = 2;
                     MockReply::Tools(vec![ToolCall {
                         id: "d1-2".into(),
-                        name: read.clone(),
+                        name: "read".into(),
                         input_json: json_input(&[("path", "d1.txt")]),
                     }])
                 }
@@ -100,7 +95,7 @@ impl Dimension for D1Fs {
                     step = 3;
                     MockReply::Tools(vec![ToolCall {
                         id: "d1-3".into(),
-                        name: edit.clone(),
+                        name: "edit".into(),
                         input_json: json_input(&[
                             ("path", "d1.txt"),
                             ("old", CONTENT),
@@ -112,7 +107,7 @@ impl Dimension for D1Fs {
                     step = 4;
                     MockReply::Tools(vec![ToolCall {
                         id: "d1-4".into(),
-                        name: read.clone(),
+                        name: "read".into(),
                         input_json: json_input(&[("path", "d1.txt")]),
                     }])
                 }

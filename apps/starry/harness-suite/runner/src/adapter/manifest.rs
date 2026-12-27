@@ -23,6 +23,7 @@ pub const DIMENSIONS: [&str; 6] = [
 pub enum ProtocolId {
     Anthropic,
     OpenAiChat,
+    OpenAiResponses,
     Sidecar,
 }
 
@@ -31,9 +32,11 @@ impl ProtocolId {
         match value {
             "anthropic" => Ok(Self::Anthropic),
             "openai-chat" => Ok(Self::OpenAiChat),
+            "openai_responses" => Ok(Self::OpenAiResponses),
             "sidecar" => Ok(Self::Sidecar),
             other => Err(format!(
-                "unknown protocol `{other}` (expected `anthropic`, `openai-chat` or `sidecar`)"
+                "unknown protocol `{other}` (expected `anthropic`, `openai-chat`, \
+                 `openai_responses` or `sidecar`)"
             )),
         }
     }
@@ -42,6 +45,7 @@ impl ProtocolId {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenAiChat => "openai-chat",
+            Self::OpenAiResponses => "openai_responses",
             Self::Sidecar => "sidecar",
         }
     }
@@ -160,44 +164,73 @@ impl ToolSpec {
     }
 }
 
-/// Map of concrete tool name → `input_template` for entries that define one.
-pub fn input_templates(manifest: &AgentManifest) -> BTreeMap<String, String> {
+/// One abstract tool action bound to a concrete harness tool.
+#[derive(Debug, Clone)]
+pub struct ToolBinding {
+    /// Concrete tool name on the wire.
+    pub name: String,
+    /// Input object template; empty means the abstract input passes through.
+    pub input_template: String,
+}
+
+/// Map of abstract tool key (e.g. `write`) → [`ToolBinding`], for every
+/// declared (non-null) tool.
+///
+/// Keyed by abstract key so several abstract actions may share one concrete
+/// tool: codex runs write, read and edit all through its single
+/// `exec_command`, each with its own input template.
+pub fn tool_bindings(manifest: &AgentManifest) -> BTreeMap<String, ToolBinding> {
     manifest
         .tools
-        .values()
-        .filter_map(|spec| spec.as_ref())
-        .filter(|spec| !spec.input_template.is_empty())
-        .map(|spec| (spec.name.clone(), spec.input_template.clone()))
+        .iter()
+        .filter_map(|(key, spec)| {
+            spec.as_ref().map(|spec| {
+                (
+                    key.clone(),
+                    ToolBinding {
+                        name: spec.name.clone(),
+                        input_template: spec.input_template.clone(),
+                    },
+                )
+            })
+        })
         .collect()
 }
 
 /// Abstract→concrete tool translation for one batch of scripted tool calls.
 ///
-/// Calls whose tool name carries an `input_template` get their input object
-/// rebuilt from the template: `{key}` placeholders are filled from the
-/// abstract key/value pairs, JSON-escaped (the template supplies the quotes).
-/// Anything else passes through unchanged.
+/// Scripts name their calls by abstract key (`write`, `read`, `edit`, `shell`,
+/// ...). Each call is renamed to the bound concrete tool and, when the binding
+/// carries an `input_template`, its input object is rebuilt from that
+/// template: `{key}` placeholders are filled from the abstract key/value
+/// pairs, JSON-escaped (the template supplies the quotes). Unknown names pass
+/// through unchanged.
 pub fn translate_tool_calls(
     manifest: &AgentManifest,
     calls: Vec<crate::protocol::ToolCall>,
 ) -> Vec<crate::protocol::ToolCall> {
-    translate_calls(&input_templates(manifest), calls)
+    translate_calls(&tool_bindings(manifest), calls)
 }
 
-/// [`translate_tool_calls`] with a pre-extracted template map (for `'static`
+/// [`translate_tool_calls`] with a pre-extracted binding map (for `'static`
 /// scripted handlers).
 pub fn translate_calls(
-    templates: &BTreeMap<String, String>,
+    bindings: &BTreeMap<String, ToolBinding>,
     calls: Vec<crate::protocol::ToolCall>,
 ) -> Vec<crate::protocol::ToolCall> {
     calls
         .into_iter()
-        .map(|call| match templates.get(&call.name) {
-            Some(template) if !template.is_empty() => crate::protocol::ToolCall {
-                input_json: render_template(template, &call.input_json),
+        .map(|call| match bindings.get(&call.name) {
+            Some(binding) => crate::protocol::ToolCall {
+                name: binding.name.clone(),
+                input_json: if binding.input_template.is_empty() {
+                    call.input_json
+                } else {
+                    render_template(&binding.input_template, &call.input_json)
+                },
                 ..call
             },
-            _ => call,
+            None => call,
         })
         .collect()
 }
@@ -328,6 +361,50 @@ impl Timeouts {
     }
 }
 
+/// How one agent's tools wrap raw output in their result content.
+///
+/// The tool mapping is two-way: `input_template` shapes abstract inputs into
+/// the concrete tool call, and this shape folds the concrete tool result back
+/// into the abstract one. codex's `exec_command` reports `Command:`/`Chunk
+/// ID:`/exit-code metadata around the actual stdout; scenarios assert on the
+/// stdout, so the adapter — not the scenario — unwraps it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolResultShape {
+    /// When this marker occurs in the content, the abstract output is what
+    /// follows its first occurrence; text before it is transport metadata.
+    pub extract_after: Option<String>,
+    /// Text whose presence reports a command's exit status; the digits right
+    /// after it decide the error flag (0 = clean).
+    pub error_marker: Option<String>,
+}
+
+impl ToolResultShape {
+    fn parse(value: &Json) -> Result<Self, String> {
+        Ok(Self {
+            extract_after: optional_str(value, "extract_after")?.map(str::to_string),
+            error_marker: optional_str(value, "error_marker")?.map(str::to_string),
+        })
+    }
+
+    /// Fold one concrete tool result into the abstract shape, in place.
+    pub fn normalize(&self, result: &mut crate::protocol::ToolResult) {
+        if let Some(marker) = &self.error_marker {
+            if let Some(pos) = result.content.find(marker.as_str()) {
+                let rest = &result.content[pos + marker.len()..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if digits.parse::<u64>().is_ok_and(|code| code != 0) {
+                    result.is_error = true;
+                }
+            }
+        }
+        if let Some(marker) = &self.extract_after {
+            if let Some(pos) = result.content.find(marker.as_str()) {
+                result.content = result.content[pos + marker.len()..].to_string();
+            }
+        }
+    }
+}
+
 /// A fully parsed adapter manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentManifest {
@@ -338,6 +415,7 @@ pub struct AgentManifest {
     pub launch: LaunchSpec,
     pub config_files: Vec<ConfigFile>,
     pub tools: BTreeMap<String, Option<ToolSpec>>,
+    pub tool_result: ToolResultShape,
     pub ui: UiSpec,
     pub caps: Vec<String>,
     pub markers: Markers,
@@ -392,6 +470,11 @@ impl AgentManifest {
             }
         }
 
+        let tool_result = match value.get("tool_result") {
+            Some(Json::Null) | None => ToolResultShape::default(),
+            Some(shape) => ToolResultShape::parse(shape)?,
+        };
+
         let ui = match value.get("ui") {
             Some(Json::Null) | None => UiSpec::default(),
             Some(ui) => UiSpec::parse(ui)?,
@@ -425,6 +508,7 @@ impl AgentManifest {
             launch,
             config_files,
             tools,
+            tool_result,
             ui,
             caps,
             markers,
@@ -497,5 +581,41 @@ mod tests {
         assert_eq!(m.id, "fake");
         assert!(m.supports("D1_FS"));
         assert!(!m.supports("D6_UI"));
+    }
+
+    #[test]
+    fn tool_result_shape_extracts_output_and_flags_exit_codes() {
+        let shape = ToolResultShape {
+            extract_after: Some("Output:\n".into()),
+            error_marker: Some("Process exited with code ".into()),
+        };
+
+        let mut ok = crate::protocol::ToolResult {
+            id: "d5-1".into(),
+            content: "Command: x\nProcess exited with code 0\nOutput:\nok".into(),
+            is_error: false,
+        };
+        shape.normalize(&mut ok);
+        assert_eq!(ok.content, "ok");
+        assert!(!ok.is_error);
+
+        let mut failed = crate::protocol::ToolResult {
+            id: "d2-2".into(),
+            content: "Command: x\nProcess exited with code 1\nOutput:\nboom".into(),
+            is_error: false,
+        };
+        shape.normalize(&mut failed);
+        assert_eq!(failed.content, "boom");
+        assert!(failed.is_error);
+
+        // Without the shape (or without the marker) the result passes through.
+        let mut raw = crate::protocol::ToolResult {
+            id: "d1-1".into(),
+            content: "1\t你好".into(),
+            is_error: false,
+        };
+        ToolResultShape::default().normalize(&mut raw);
+        assert_eq!(raw.content, "1\t你好");
+        assert!(!raw.is_error);
     }
 }

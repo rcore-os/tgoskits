@@ -15,7 +15,7 @@ use crate::{
     core::dimension::{DimCtx, DimResult, Dimension},
     dimensions::{
         append_session_output, check_terminal_marker, check_tool_result, expected_content,
-        failure_reply, json_input, tool_name,
+        failure_reply, json_input,
     },
     mock::loopback_http::LoopbackHttp,
     protocol::{MockReply, ModelRequest, ToolCall},
@@ -64,9 +64,8 @@ impl Dimension for D5Net {
 
     fn script(
         &self,
-        manifest: &AgentManifest,
+        _manifest: &AgentManifest,
     ) -> Box<dyn FnMut(&ModelRequest) -> MockReply + Send> {
-        let shell = tool_name(manifest, "shell");
         let server = match LoopbackHttp::start() {
             Ok(server) => server,
             Err(err) => {
@@ -121,7 +120,7 @@ impl Dimension for D5Net {
                     step = 1;
                     MockReply::Tools(vec![ToolCall {
                         id: "d5-1".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", &health_command)]),
                     }])
                 }
@@ -134,7 +133,7 @@ impl Dimension for D5Net {
                     step = 2;
                     MockReply::Tools(vec![ToolCall {
                         id: "d5-2".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", &echo_command)]),
                     }])
                 }
@@ -288,7 +287,9 @@ mod tests {
             MockReply::Tools(calls) => {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].id, "d5-1");
-                assert_eq!(calls[0].name, "run_shell");
+                // Scripts emit abstract tool keys; the adapter layer renames
+                // them to the harness's concrete tools on the wire.
+                assert_eq!(calls[0].name, "shell");
                 assert!(
                     calls[0].input_json.contains("curl -fsS --noproxy '*'"),
                     "{}",

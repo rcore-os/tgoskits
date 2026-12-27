@@ -17,7 +17,7 @@ use crate::{
     },
     dimensions::{
         append_session_output, check_terminal_marker, check_tool_result, expected_content,
-        failure_reply, json_input, tool_name,
+        failure_reply, json_input,
     },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
@@ -54,10 +54,8 @@ impl Dimension for D3Search {
 
     fn script(
         &self,
-        manifest: &AgentManifest,
+        _manifest: &AgentManifest,
     ) -> Box<dyn FnMut(&ModelRequest) -> MockReply + Send> {
-        let shell = tool_name(manifest, "shell");
-
         let mut step = 0usize;
         let mut failure: Option<String> = None;
 
@@ -93,7 +91,7 @@ impl Dimension for D3Search {
                     step = 1;
                     MockReply::Tools(vec![ToolCall {
                         id: "d3-1".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", GREP_COMMAND)]),
                     }])
                 }
@@ -304,7 +302,9 @@ mod tests {
             MockReply::Tools(calls) => {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].id, "d3-1");
-                assert_eq!(calls[0].name, "run_shell");
+                // Scripts emit abstract tool keys; the adapter layer renames
+                // them to the harness's concrete tools on the wire.
+                assert_eq!(calls[0].name, "shell");
                 assert!(
                     calls[0].input_json.contains("grep -rn"),
                     "{}",

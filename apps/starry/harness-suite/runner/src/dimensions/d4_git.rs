@@ -16,7 +16,6 @@ use crate::{
     },
     dimensions::{
         append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
-        tool_name,
     },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
@@ -60,11 +59,8 @@ impl Dimension for D4Git {
 
     fn script(
         &self,
-        manifest: &AgentManifest,
+        _manifest: &AgentManifest,
     ) -> Box<dyn FnMut(&ModelRequest) -> MockReply + Send> {
-        let write = tool_name(manifest, "write");
-        let shell = tool_name(manifest, "shell");
-
         let mut step = 0usize;
         let mut failure: Option<String> = None;
 
@@ -100,7 +96,7 @@ impl Dimension for D4Git {
                     step = 1;
                     MockReply::Tools(vec![ToolCall {
                         id: "d4-1".into(),
-                        name: write.clone(),
+                        name: "write".into(),
                         input_json: json_input(&[("path", "notes.txt"), ("content", NOTES_ONE)]),
                     }])
                 }
@@ -108,7 +104,7 @@ impl Dimension for D4Git {
                     step = 2;
                     MockReply::Tools(vec![ToolCall {
                         id: "d4-2".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", INIT_AND_FIRST_COMMIT)]),
                     }])
                 }
@@ -116,7 +112,7 @@ impl Dimension for D4Git {
                     step = 3;
                     MockReply::Tools(vec![ToolCall {
                         id: "d4-3".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", SECOND_COMMIT)]),
                     }])
                 }
@@ -124,7 +120,7 @@ impl Dimension for D4Git {
                     step = 4;
                     MockReply::Tools(vec![ToolCall {
                         id: "d4-4".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", HISTORY_AND_STATUS)]),
                     }])
                 }

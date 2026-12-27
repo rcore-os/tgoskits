@@ -11,7 +11,6 @@ pub mod d4_git;
 pub mod d5_net;
 
 use crate::{
-    adapter::manifest::AgentManifest,
     core::dimension::Dimension,
     mock::json::Json,
     protocol::{MockReply, ModelRequest},
@@ -26,19 +25,6 @@ pub fn all() -> Vec<Box<dyn Dimension>> {
         Box::new(d4_git::D4Git),
         Box::new(d5_net::D5Net::default()),
     ]
-}
-
-/// Resolve a manifest tool key (e.g. `write`) to the harness tool name.
-///
-/// [`crate::core::runner::run_dimension`] skips dimensions whose required keys
-/// are missing, so the fallback only guards direct `script` calls.
-fn tool_name(manifest: &AgentManifest, key: &str) -> String {
-    manifest
-        .tools
-        .get(key)
-        .and_then(|spec| spec.as_ref())
-        .map(|spec| spec.name.clone())
-        .unwrap_or_else(|| key.to_string())
 }
 
 /// Build a JSON object string for a tool call input. Values are strings.

@@ -134,18 +134,23 @@ pub fn run_dimension(
             );
         }
     };
-    // The scripted handler speaks abstract tools (path/old/new...); translate
-    // each call into the concrete agent's tool names and input shapes before
-    // it reaches the wire.
-    let templates = crate::adapter::manifest::input_templates(manifest);
+    // The scripted handler speaks abstract tool keys and inputs (path/old/new);
+    // translate each call into the concrete agent's tool names and input
+    // shapes before it reaches the wire.
+    let bindings = crate::adapter::manifest::tool_bindings(manifest);
+    let tool_result = manifest.tool_result.clone();
     let mut inner_script = dim.script(manifest);
     let script = Box::new(move |req: &crate::protocol::ModelRequest| {
-        match inner_script(req) {
-            crate::protocol::MockReply::Tools(calls) => {
-                crate::protocol::MockReply::Tools(crate::adapter::manifest::translate_calls(
-                    &templates, calls,
-                ))
-            }
+        // Fold concrete tool results into the abstract shape before the
+        // scenario sees them (codex wraps stdout in exec_command metadata).
+        let mut req = req.clone();
+        for result in &mut req.tool_results {
+            tool_result.normalize(result);
+        }
+        match inner_script(&req) {
+            crate::protocol::MockReply::Tools(calls) => crate::protocol::MockReply::Tools(
+                crate::adapter::manifest::translate_calls(&bindings, calls),
+            ),
             other => other,
         }
     });
