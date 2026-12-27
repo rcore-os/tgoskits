@@ -8,10 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-ax-sync.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-lazyinit.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 ax-crate-interface.workspace = true
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../components/ax-sync", default-features = false, features = ["host-test", "context", "spin"] }

@@ -54,6 +54,7 @@ ax-std = { workspace = true, default-features = false, features = [
   "fs",
   "paging",
 ] }
+log.workspace = true
 ax-driver.workspace = true
 ax-fs-ng = { workspace = true, features = ["vfs"] }
 ax-hal = { workspace = true, features = ["smp"] }

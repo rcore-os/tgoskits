@@ -86,5 +86,16 @@ pub mod jbd2;
 pub mod loopfile;
 pub mod metadata;
 pub mod runtime;
+/// Synchronization primitives required by rsext4.
+///
+/// rsext4 only requires exclusive mutex semantics. Applications select and
+/// bind a backend once at the final link boundary; the crate never installs a
+/// global provider itself.
+pub mod sync {
+    #[cfg(feature = "lock-api")]
+    pub use ax_sync::lock_api::{RawMutex, bind_mutex};
+    pub use ax_sync::{impl_extern_trait, mutex};
+}
+
 pub mod superblock;
 pub mod tool;

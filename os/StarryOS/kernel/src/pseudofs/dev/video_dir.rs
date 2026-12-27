@@ -28,7 +28,7 @@ impl UvcVideoDir {
     pub(super) fn new(fs: Arc<SimpleFs>) -> Self {
         Self {
             fs,
-            slots: ax_sync::Mutex::new(Vec::new()),
+            slots: ax_sync::Mutex::new_initialized(Vec::new()),
         }
     }
 
@@ -90,7 +90,7 @@ impl UvcVideoDir {
         let camera = uvc_camera::create_camera_driver(snapshot).map_err(VfsError::from)?;
         let events = camera.event_source();
         let driver: Arc<ax_sync::Mutex<dyn ax_media::V4L2DriverOps>> =
-            Arc::new(ax_sync::Mutex::new(camera));
+            Arc::new(ax_sync::Mutex::new_initialized(camera));
         let video = ax_media::VideoDevice::new(driver, "uvc");
         let backing = DeviceNode::new(
             self.fs.clone(),

@@ -15,7 +15,7 @@ impl<T: Send + 'static> TaskMutex<T> for PlatformMutex<T> {
     type Guard<'a> = ax_sync::MutexGuard<'a, T>;
 
     fn new(value: T) -> Self {
-        Self(ax_sync::Mutex::new(value))
+        Self(ax_sync::Mutex::new_initialized(value))
     }
 
     fn lock(&self) -> Self::Guard<'_> {

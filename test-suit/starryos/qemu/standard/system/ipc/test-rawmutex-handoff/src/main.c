@@ -14,6 +14,7 @@
  * success is surviving the stress with every worker completing.
  */
 #define _GNU_SOURCE
+#include "starry_test_rounds.h"
 #include "test_framework.h"
 
 #include <pthread.h>
@@ -30,7 +31,7 @@
 #endif
 
 #define N_WORKERS 4
-#define ROUNDS 160
+#define ROUNDS STARRY_TEST_ROUNDS(16, 160)
 #define PAGES_PER_MAP 8
 #define PAGE_SIZE 4096
 #define MAP_SIZE ((size_t)PAGES_PER_MAP * PAGE_SIZE)

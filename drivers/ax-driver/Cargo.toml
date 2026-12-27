@@ -24,8 +24,8 @@ block = ["dep:ax-sync", "dep:rdif-block"]
 net = ["dep:ax-sync", "dep:rd-net"]
 audio = ["dep:rdif-audio"]
 intel-hda = ["audio", "pci", "dep:intel-hda", "intel-hda/rdif"]
-sg200x-audio = ["audio", "dep:sg200x-audio", "ax-sync/sleep"]
-virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd", "ax-sync/sleep"]
+sg200x-audio = ["audio", "dep:sg200x-audio", "ax-sync/mutex"]
+virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd", "ax-sync/mutex"]
 # Use a weak feature edge to select the managed types without enabling the
 # same-named local feature that registers VirtIO GPU probes.
 display = ["dep:rdif-display", "dep:virtio-gpu", "virtio-gpu?/render"]
@@ -185,7 +185,7 @@ smccc = { version = "0.2", optional = true }
 ax-lazyinit.workspace = true
 ax-alloc = { workspace = true, optional = true }
 ax-crate-interface = { workspace = true, optional = true }
-ax-sync = { workspace = true, optional = true }
+ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "spin"], optional = true }
 axklib.workspace = true
 bitflags = { workspace = true, optional = true }
 crab-usb = { workspace = true, optional = true }
@@ -252,7 +252,7 @@ zerocopy = { workspace = true, optional = true }
 [dev-dependencies]
 ax-virtio-queue = { workspace = true, features = ["test-support"] }
 ax-crate-interface.workspace = true
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../components/ax-sync", default-features = false, features = ["context", "mutex", "rwlock", "spin", "host-test"] }
 # The VirtIO transport trait states its configuration-space bounds in terms of
 # these traits, so a host-side transport double has to name them.
 zerocopy.workspace = true

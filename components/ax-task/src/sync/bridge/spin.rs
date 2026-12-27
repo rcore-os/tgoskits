@@ -12,6 +12,7 @@ use {
 };
 
 use super::{
+    Cleanup,
     context::{ContextOperations, ContextState, context_enter, context_exit},
     lockdep::LockClass,
 };
@@ -53,7 +54,11 @@ pub struct RwLockAcquireRequest<'lock> {
 }
 
 /// Acquires an external exclusive spin lock through the native state machine.
-pub fn spin_acquire(
+///
+/// # Safety
+/// The request must describe a live lock with matching static lock-class
+/// metadata; the callback set must be valid for its requested context.
+pub unsafe fn spin_acquire(
     request: SpinAcquireRequest<'_>,
     operations: &ContextOperations,
 ) -> ContextState {
@@ -64,7 +69,10 @@ pub fn spin_acquire(
 }
 
 /// Attempts an external exclusive spin acquisition through the native state machine.
-pub fn spin_try_acquire(
+///
+/// # Safety
+/// The request and callbacks must satisfy the contract of [`spin_acquire`].
+pub unsafe fn spin_try_acquire(
     request: SpinAcquireRequest<'_>,
     operations: &ContextOperations,
 ) -> (bool, ContextState) {
@@ -80,20 +88,28 @@ pub fn spin_try_acquire(
 }
 
 /// Releases an external exclusive spin lock and its execution context.
-pub fn spin_release(
+///
+/// # Safety
+/// The caller owns the matching acquisition and its context token and has
+/// ended all access through the guard before calling this function.
+pub unsafe fn spin_release(
     locked: &AtomicBool,
     lock_addr: usize,
     context: u8,
     context_state: ContextState,
     operations: &ContextOperations,
 ) {
-    release_spin_state(locked, lock_addr, context);
-    context_exit(context, context_state, operations);
+    let _context = PendingContext::new(context, context_state, operations);
+    release_spin_with_lockdep(locked, lock_addr, context, false);
 }
 
 /// Releases a deliberately leaked external exclusive spin acquisition.
-pub fn spin_force_release(locked: &AtomicBool, lock_addr: usize, context: u8) {
-    force_release_spin_state(locked, lock_addr, context);
+///
+/// # Safety
+/// The caller owns the forgotten acquisition and no references derived from
+/// it remain live. The caller must retain its execution-context exclusion.
+pub unsafe fn spin_force_release(locked: &AtomicBool, lock_addr: usize, context: u8) {
+    release_spin_with_lockdep(locked, lock_addr, context, true);
 }
 
 /// Returns a diagnostic snapshot of an external spin lock word.
@@ -102,26 +118,33 @@ pub fn spin_is_locked(locked: &AtomicBool) -> bool {
 }
 
 /// Acquires an external spin read-write lock through the native state machine.
-pub fn rwlock_acquire(
+///
+/// # Safety
+/// The request must describe a live lock with matching static lock-class
+/// metadata; the callback set must be valid for its requested mode and context.
+pub unsafe fn rwlock_acquire(
     request: RwLockAcquireRequest<'_>,
     operations: &ContextOperations,
 ) -> ContextState {
     let pending_context = PendingContext::enter(request.context, operations);
     let lockdep = prepare_rwlock_lockdep(&request, AcquireKind::Blocking);
     acquire_rwlock_state(request.state, request.mode);
-    finish_rwlock_lockdep(lockdep, true);
+    finish_rwlock_acquire(request.state, request.mode, lockdep, true);
     pending_context.into_state()
 }
 
 /// Attempts an external spin read-write acquisition through the native state machine.
-pub fn rwlock_try_acquire(
+///
+/// # Safety
+/// The request and callbacks must satisfy the contract of [`rwlock_acquire`].
+pub unsafe fn rwlock_try_acquire(
     request: RwLockAcquireRequest<'_>,
     operations: &ContextOperations,
 ) -> (bool, ContextState) {
     let pending_context = PendingContext::enter(request.context, operations);
     let lockdep = prepare_rwlock_lockdep(&request, AcquireKind::Try);
     let acquired = try_acquire_rwlock_state(request.state, request.mode);
-    finish_rwlock_lockdep(lockdep, acquired);
+    finish_rwlock_acquire(request.state, request.mode, lockdep, acquired);
     if acquired {
         (true, pending_context.into_state())
     } else {
@@ -131,7 +154,11 @@ pub fn rwlock_try_acquire(
 }
 
 /// Releases an external spin read-write acquisition and its context.
-pub fn rwlock_release(
+///
+/// # Safety
+/// `mode`, `lock_addr` and `context_state` must belong to this live
+/// acquisition, and access through its guard must already have ended.
+pub unsafe fn rwlock_release(
     state: &AtomicUsize,
     lock_addr: usize,
     context: u8,
@@ -139,12 +166,16 @@ pub fn rwlock_release(
     mode: u8,
     operations: &ContextOperations,
 ) {
+    let _context = PendingContext::new(context, context_state, operations);
     release_rwlock_state(state, lock_addr, context, mode);
-    context_exit(context, context_state, operations);
 }
 
 /// Removes one deliberately leaked external raw read acquisition.
-pub fn rwlock_force_read_decrement(state: &AtomicUsize, lock_addr: usize, context: u8) {
+///
+/// # Safety
+/// The caller owns one forgotten reader and must retain its raw context
+/// exclusion. No references derived from the forgotten guard may remain live.
+pub unsafe fn rwlock_force_read_decrement(state: &AtomicUsize, lock_addr: usize, context: u8) {
     if atomic::rw_force_read_decrement(state) {
         release_rwlock_lockdep(lock_addr, context);
     }
@@ -158,9 +189,16 @@ struct PendingContext<'operations> {
 
 impl<'operations> PendingContext<'operations> {
     fn enter(context: u8, operations: &'operations ContextOperations) -> Self {
+        // SAFETY: the bridge acquire caller supplies the matching callback
+        // set for this execution context.
+        let state = unsafe { context_enter(context, operations) };
+        Self::new(context, state, operations)
+    }
+
+    fn new(context: u8, state: ContextState, operations: &'operations ContextOperations) -> Self {
         Self {
             context,
-            state: Some(context_enter(context, operations)),
+            state: Some(state),
             operations,
         }
     }
@@ -175,7 +213,8 @@ impl<'operations> PendingContext<'operations> {
 impl Drop for PendingContext<'_> {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
-            context_exit(self.context, state, self.operations);
+            // SAFETY: this is the still-owned entry token on this context.
+            unsafe { context_exit(self.context, state, self.operations) };
         }
     }
 }
@@ -288,7 +327,7 @@ fn acquire_spin_state(locked: &AtomicBool, lockdep: LockdepAcquire) {
 fn try_acquire_spin_state(locked: &AtomicBool, lockdep: LockdepAcquire) -> bool {
     with_lockdep_irqsave(|| {
         let acquired = atomic::spin_try_acquire_strong(locked);
-        finish_lockdep(lockdep, acquired);
+        finish_spin_acquire(locked, lockdep, acquired);
         acquired
     })
 }
@@ -297,23 +336,27 @@ fn spin_acquire_once_weak_with_lockdep(locked: &AtomicBool, lockdep: LockdepAcqu
     with_lockdep_irqsave(|| {
         let acquired = atomic::spin_try_acquire_weak(locked);
         if acquired {
-            finish_lockdep(lockdep, true);
+            finish_spin_acquire(locked, lockdep, true);
         }
         acquired
     })
 }
 
-fn release_spin_state(locked: &AtomicBool, lock_addr: usize, context: u8) {
-    with_lockdep_irqsave(|| {
-        release_spin_lockdep(lock_addr, context, false);
-        atomic::spin_release(locked);
-    });
+fn finish_spin_acquire(locked: &AtomicBool, lockdep: LockdepAcquire, acquired: bool) {
+    // Never arm cleanup for a failed CAS: the locked word may be another
+    // task's acquisition.
+    let rollback = acquired.then(|| Cleanup::new(|| atomic::spin_release(locked)));
+    finish_lockdep(lockdep, acquired);
+    if let Some(rollback) = rollback {
+        rollback.disarm();
+    }
 }
 
-fn force_release_spin_state(locked: &AtomicBool, lock_addr: usize, context: u8) {
-    with_lockdep_irqsave(|| {
-        release_spin_lockdep(lock_addr, context, true);
-        atomic::spin_release(locked);
+fn release_spin_with_lockdep(locked: &AtomicBool, lock_addr: usize, context: u8, force: bool) {
+    let release = Cleanup::new(|| atomic::spin_release(locked));
+    with_lockdep_irqsave(move || {
+        let _release = release;
+        release_spin_lockdep(lock_addr, context, force);
     });
 }
 
@@ -338,25 +381,31 @@ fn try_acquire_rwlock_state(state: &AtomicUsize, mode: u8) -> bool {
 }
 
 fn release_rwlock_state(state: &AtomicUsize, lock_addr: usize, context: u8, mode: u8) {
-    with_lockdep_irqsave(|| match mode {
-        LOCK_MODE_READ => {
-            release_rwlock_lockdep(lock_addr, context);
-            atomic::rw_release_read(state);
-        }
-        LOCK_MODE_WRITE => {
-            release_rwlock_lockdep(lock_addr, context);
-            atomic::rw_release_write(state);
-        }
-        mode => panic!("unknown external rwlock mode {mode}"),
+    let release = Cleanup::new(|| release_rwlock_word(state, mode));
+    with_lockdep_irqsave(move || {
+        let _release = release;
+        release_rwlock_lockdep(lock_addr, context);
     });
 }
 
-fn finish_rwlock_lockdep(lockdep: LockdepAcquire, acquired: bool) {
-    finish_lockdep_with_irqsave(lockdep, acquired);
+fn release_rwlock_word(state: &AtomicUsize, mode: u8) {
+    match mode {
+        LOCK_MODE_READ => atomic::rw_release_read(state),
+        LOCK_MODE_WRITE => atomic::rw_release_write(state),
+        mode => panic!("unknown external rwlock mode {mode}"),
+    }
 }
 
-fn finish_lockdep_with_irqsave(lockdep: LockdepAcquire, acquired: bool) {
-    with_lockdep_irqsave(|| finish_lockdep(lockdep, acquired));
+fn finish_rwlock_acquire(state: &AtomicUsize, mode: u8, lockdep: LockdepAcquire, acquired: bool) {
+    // Arm outside the diagnostic scope: its own entry must not strand a
+    // reader or writer that already acquired the physical word.
+    let rollback = acquired.then(|| Cleanup::new(|| release_rwlock_word(state, mode)));
+    with_lockdep_irqsave(move || {
+        finish_lockdep(lockdep, acquired);
+        if let Some(rollback) = rollback {
+            rollback.disarm();
+        }
+    });
 }
 
 fn finish_lockdep(lockdep: LockdepAcquire, acquired: bool) {
