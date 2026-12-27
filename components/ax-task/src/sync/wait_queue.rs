@@ -7,8 +7,6 @@ use core::{
 };
 
 use super::{RawSpinLock, WaitOrder, wait::WaitSet};
-#[cfg(target_arch = "riscv32")]
-use crate::atomic::AtomicU64UpdateExt as _;
 use crate::{
     atomic::AtomicU64,
     runtime::task_runtime,

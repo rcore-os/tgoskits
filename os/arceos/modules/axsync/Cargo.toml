@@ -17,4 +17,4 @@ default = []
 ax-crate-interface.workspace = true
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
-portable-atomic = { version = "1.15" }
+portable-atomic.workspace = true

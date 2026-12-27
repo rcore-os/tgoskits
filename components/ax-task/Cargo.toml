@@ -25,7 +25,7 @@ thiserror.workspace = true
 trait-ffi.workspace = true
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
-portable-atomic = { version = "1.15" }
+portable-atomic.workspace = true
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 sbi-rt = { workspace = true, features = ["legacy"] }

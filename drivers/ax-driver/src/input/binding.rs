@@ -3,8 +3,10 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 use rdif_input::Interface;
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
+#[cfg(feature = "acpi")]
+use crate::binding_info_from_acpi;
 use crate::{
-    BindingInfo, BindingIrq, Error, binding_info_from_acpi, binding_info_from_fdt,
+    BindingInfo, BindingIrq, Error, binding_info_from_fdt,
     registration::{BoundDevice, TakeRegistered, register_bound_device, take_registered_device},
 };
 #[cfg(feature = "pci")]
@@ -116,12 +118,14 @@ impl ProbeFdtInput for rdrive::probe::fdt::ProbeFdt<'_> {
     }
 }
 
+#[cfg(feature = "acpi")]
 pub trait ProbeAcpiInput {
     fn register_input<T>(self, dev: T) -> Result<Option<usize>, OnProbeError>
     where
         T: Interface + 'static;
 }
 
+#[cfg(feature = "acpi")]
 impl ProbeAcpiInput for rdrive::probe::acpi::ProbeAcpi<'_> {
     fn register_input<T>(self, dev: T) -> Result<Option<usize>, OnProbeError>
     where

@@ -16,10 +16,11 @@ pub use probe::ThreadAllocationProbe;
 mod probe {
     use core::{
         marker::PhantomData,
-        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        sync::atomic::{AtomicUsize, Ordering},
     };
 
     use super::TaskError;
+    use crate::atomic::AtomicU64;
     static OWNER: AtomicU64 = AtomicU64::new(0);
     static FAIL_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
     static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);

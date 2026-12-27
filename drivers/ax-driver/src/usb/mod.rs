@@ -11,8 +11,10 @@ use crab_usb::{EventHandler, USBHost, usb_if::Speed};
 use dma_api::{DeviceDma, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
+#[cfg(feature = "acpi")]
+use crate::binding_info_from_acpi;
 use crate::{
-    BindingInfo, BindingIrq, binding_info_from_acpi, binding_info_from_fdt,
+    BindingInfo, BindingIrq, binding_info_from_fdt,
     registration::{BoundDevice, register_bound_device},
 };
 #[cfg(feature = "pci")]
@@ -268,6 +270,7 @@ impl ProbeFdtUsbHost for rdrive::probe::fdt::ProbeFdt<'_> {
 }
 
 /// Registers USB host controllers discovered from ACPI namespace devices.
+#[cfg(feature = "acpi")]
 pub trait ProbeAcpiUsbHost {
     /// Registers `host` using the ACPI device's resolved interrupt binding.
     ///
@@ -284,6 +287,7 @@ pub trait ProbeAcpiUsbHost {
     ) -> Result<Option<usize>, OnProbeError>;
 }
 
+#[cfg(feature = "acpi")]
 impl ProbeAcpiUsbHost for rdrive::probe::acpi::ProbeAcpi<'_> {
     fn register_usb_host(
         self,

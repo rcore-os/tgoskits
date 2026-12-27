@@ -256,6 +256,7 @@ sg200x-audio = { version = "0.2", path = "drivers/audio/sg200x-audio" }
 virtio-snd = { version = "0.2", path = "drivers/audio/virtio-snd" }
 acpica-interpreter = { version = "0.1", path = "drivers/firmware/acpica-interpreter" }
 pcie = { version = "0.7", path = "drivers/pci/pcie" }
+portable-atomic = { version = "1.15", default-features = false, features = ["fallback"] }
 rd-net = { version = "0.3", path = "drivers/net/rd-net" }
 rdif-audio = { version = "0.2.1", path = "drivers/interface/rdif-audio" }
 rdif-base = { version = "0.9", path = "drivers/interface/rdif-base" }

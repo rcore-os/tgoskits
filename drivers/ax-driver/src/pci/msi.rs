@@ -434,6 +434,7 @@ fn binding_info_from_msi_vectors(vectors: &[rdif_msi::MsiVector]) -> BindingInfo
 pub fn msi_target_for_endpoint(info: PciInfo) -> Result<PciMsiTarget, OnProbeError> {
     match dynamic_msi_source() {
         Some(DynamicMsiSource::Fdt) => fdt_msi_target_for_endpoint(info),
+        #[cfg(feature = "acpi")]
         Some(DynamicMsiSource::Acpi) => acpi_msi_target_for_endpoint(info),
         None => Err(OnProbeError::Unsupported(
             "PCI MSI routing requires FDT msi-parent/msi-map or ACPI IORT",
@@ -443,21 +444,24 @@ pub fn msi_target_for_endpoint(info: PciInfo) -> Result<PciMsiTarget, OnProbeErr
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DynamicMsiSource {
+    #[cfg(feature = "acpi")]
     Acpi,
     Fdt,
 }
 
 fn dynamic_msi_source() -> Option<DynamicMsiSource> {
+    #[cfg(feature = "acpi")]
     if rdrive::probe::acpi::with_acpi(|_| ()).is_some() {
-        Some(DynamicMsiSource::Acpi)
-    } else if rdrive::with_fdt(|_| ()).is_some() {
+        return Some(DynamicMsiSource::Acpi);
+    }
+    if rdrive::with_fdt(|_| ()).is_some() {
         Some(DynamicMsiSource::Fdt)
     } else {
         None
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "acpi", target_arch = "x86_64"))]
 fn acpi_msi_target_for_endpoint(info: PciInfo) -> Result<PciMsiTarget, OnProbeError> {
     let provider = rdrive::get_one::<Msi>()
         .ok_or_else(|| OnProbeError::other("x86 local APIC MSI provider is not registered"))?;
@@ -467,7 +471,7 @@ fn acpi_msi_target_for_endpoint(info: PciInfo) -> Result<PciMsiTarget, OnProbeEr
     })
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(feature = "acpi", not(target_arch = "x86_64")))]
 fn acpi_msi_target_for_endpoint(_info: PciInfo) -> Result<PciMsiTarget, OnProbeError> {
     Err(OnProbeError::Unsupported(
         "ACPI IORT PCI MSI routing is not implemented",

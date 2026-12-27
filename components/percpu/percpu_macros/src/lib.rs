@@ -97,7 +97,24 @@ fn def_percpu_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
     let conditional_attrs = conditional_attributes(attrs);
 
     let ty_str = quote!(#ty).to_string();
+    let is_u64 = ty_str == "u64";
     let is_primitive_int = ["bool", "u8", "u16", "u32", "u64", "usize"].contains(&ty_str.as_str());
+    let atomic64_cfg = if is_u64 {
+        quote!(#[cfg(target_has_atomic = "64")])
+    } else {
+        quote!()
+    };
+    let atomic64_unsupported_error = if is_u64 {
+        quote! {
+            #(#conditional_attrs)*
+            #[cfg(not(target_has_atomic = "64"))]
+            ::core::compile_error!(
+                "`#[def_percpu]` with `u64` requires `target_has_atomic = \"64\"`; use a smaller primitive or a non-primitive wrapper type on 32-bit targets"
+            );
+        }
+    } else {
+        quote!()
+    };
 
     let (access_trait, storage_type, initial_value) = if is_primitive_int {
         let atomic_ty = match ty_str.as_str() {
@@ -133,10 +150,12 @@ fn def_percpu_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
     let remote_ptr = address::gen_remote_ptr(inner_symbol_name, &format_ident!("area"), ty);
     let initialization = quote! {
             #(#conditional_attrs)*
+            #atomic64_cfg
             #[allow(non_upper_case_globals)]
             const #initial_value_name: #storage_type = #initial_value;
 
             #(#conditional_attrs)*
+            #atomic64_cfg
             #[allow(non_snake_case)]
             unsafe extern "C" fn #initializer_name(destination: *mut u8) {
                 let destination = destination.cast::<::core::mem::MaybeUninit<#storage_type>>();
@@ -149,6 +168,7 @@ fn def_percpu_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
 
             #(#conditional_attrs)*
+            #atomic64_cfg
             #[allow(non_snake_case)]
             unsafe extern "C" fn #descriptor_name() -> ax_percpu::__priv::PerCpuInitDescriptor {
                 let storage_address =
@@ -166,6 +186,7 @@ fn def_percpu_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
 
             #(#conditional_attrs)*
+            #atomic64_cfg
             #[cfg_attr(
                 not(target_os = "macos"),
                 unsafe(link_section = ".percpu.init")
@@ -179,6 +200,10 @@ fn def_percpu_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     quote! {
+        #atomic64_unsupported_error
+
+        #(#conditional_attrs)*
+        #atomic64_cfg
         #[cfg_attr(
             not(target_os = "macos"),
             unsafe(link_section = ".percpu.align")
@@ -191,6 +216,7 @@ fn def_percpu_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
             unsafe(link_section = ".percpu.template.storage")
         )]
         #(#attrs)*
+        #atomic64_cfg
         #storage_definition
 
         #initialization
@@ -198,11 +224,13 @@ fn def_percpu_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
         #[doc(hidden)]
         #[allow(non_camel_case_types)]
         #(#conditional_attrs)*
+        #atomic64_cfg
         #vis struct #symbol_provider_name;
 
         // SAFETY: every pointer is derived from this one typed template symbol
         // and the registered CPU-area layout.
         #(#conditional_attrs)*
+        #atomic64_cfg
         unsafe impl ax_percpu::__priv::PerCpuSymbol<#ty> for #symbol_provider_name {
             #[inline]
             fn offset() -> usize {
@@ -223,14 +251,17 @@ fn def_percpu_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
         // SAFETY: the marker selects the access surface matching the exact
         // storage representation emitted above.
         #(#conditional_attrs)*
+        #atomic64_cfg
         unsafe impl #access_trait<#ty> for #symbol_provider_name {}
 
         #[doc = concat!("Wrapper type for the per-CPU data [`", stringify!(#name), "`]")]
         #[allow(non_camel_case_types)]
         #(#conditional_attrs)*
+        #atomic64_cfg
         #vis type #struct_name = ax_percpu::PerCpu<#ty, #symbol_provider_name>;
 
         #(#attrs)*
+        #atomic64_cfg
         #vis static #name: #struct_name = ax_percpu::PerCpu::new();
     }
     .into()

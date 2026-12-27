@@ -1460,6 +1460,7 @@ name = "ax-sync"
 version = "0.7.0"
 dependencies = [
  "ax-crate-interface",
+ "portable-atomic",
 ]
 
 [[package]]
@@ -1470,6 +1471,7 @@ dependencies = [
  "axpanic",
  "intrusive-collections",
  "loom",
+ "portable-atomic",
  "sbi-rt",
  "thiserror 2.0.21",
  "trait-ffi",
