@@ -1,6 +1,6 @@
-# 在 x86_64 StarryOS 里启动 RISC-V 或 x86_64 StarryOS
+# 在 x86_64 StarryOS 里启动 RISC-V、x86_64 或 AArch64 StarryOS
 
-外层 StarryOS 运行 QEMU。内层默认启动 RISC-V StarryOS，也可以选择 x86_64 StarryOS。内层内核启动后，PID 1 做进程和文件读写测例，随后关机。外层检查串口输出和 QEMU 退出状态，确认本次测例确实执行完毕。RISC-V 场景可以直接运行，也可以让外层的 Codex CLI 执行命令并读回结果。
+外层 StarryOS 运行 QEMU。内层默认启动 RISC-V StarryOS，也可以选择 x86_64 或 AArch64 StarryOS。内层内核启动后，PID 1 做进程和文件读写测例，随后关机。外层检查串口输出和 QEMU 退出状态，确认本次测例确实执行完毕。RISC-V 场景可以直接运行，也可以让外层的 Codex CLI 执行命令并读回结果。
 
 ## 1. 启动方式
 
@@ -30,7 +30,23 @@ bash apps/starry/nested-qemu/run.sh --inner-arch x86_64
 
 本场景用 `console=ttyS0` 选择 q35 上按运行时编号注册的串口。TGOSKits 中的编号选择与 PID 1 控制台初始化分别由 #3517 和 #3521 更新。内层启动时可在串口核对 `/dev/console` 绑定到 `ttyS0`，随后由 PID 1 输出测例标记。此内层目标使用直接运行模式。
 
-### 1.3 通过 Codex 运行 RISC-V 内层客机
+### 1.3 启动 AArch64 内层客机
+
+需要在 x86_64 Linux 上提供 `qemu-system-aarch64`、`aarch64-linux-musl-gcc`
+以及仓库指定的 Rust 目标 `aarch64-unknown-none-softfloat`。
+
+```bash
+bash apps/starry/nested-qemu/run.sh --inner-arch aarch64
+```
+
+脚本使用 `qemu-aarch64` preset 构建单核 `starryos.bin`。已有镜像时，可用
+`NESTED_KERNEL` 指定同一 preset 生成的 `.bin`。内层使用 `virt`、`cortex-a53`、
+单核 TCG 和 512 MiB 内存，直接加载内核和 initramfs。虚拟时钟按指令计数推进，
+以便在双层软件模拟下运行。内核通过 PL011
+串口（`console=ttyAMA0`）报告启动和测例结果。PID 1 等串口发送完毕再关机，
+确保外层收到完整结果。此内层目标使用直接运行模式。
+
+### 1.4 通过 Codex 运行 RISC-V 内层客机
 
 [本地模拟服务](codex.py) 复用 [Codex CLI 测试驱动](../codex-cli/tests/run.py) 的 Responses API 消息格式。外层客机通过 QEMU 用户网络访问宿主回环地址。实际运行的 Codex CLI 先启动内层 QEMU，再读取日志最后两行。模型回复由测试驱动给出，无需 API 密钥。
 
@@ -54,7 +70,7 @@ bash apps/starry/nested-qemu/run.sh --codex
 
 [boot.sh](boot.sh) 先检查 QEMU 退出值，再核对内层标记。出现 `NESTED_INIT_FAILED` 时，步骤 1、2 对应身份和启动标识，步骤 3 至 5 对应创建子进程、等待和文件回读。
 
-串口判定读取内层 QEMU 的输出。x86_64 要求唯一的 `NESTED_INIT_STARTED` 先于唯一且完整匹配的 `NESTED_INIT_OK`，并持续扫描到输出结束。成功行之后如有失败标记，本轮仍判定失败。验收确认匹配启动参数和归档标识的 PID 1 完成了测例。内核日志等级与横幅供排障时参考，镜像摘要由 `run.sh` 在启动前记录。
+串口判定读取内层 QEMU 的输出。x86_64 与 AArch64 都要求唯一的 `NESTED_INIT_STARTED` 先于唯一且完整匹配的 `NESTED_INIT_OK`，并持续扫描到输出结束。成功行之后如有失败标记，本轮仍判定失败。验收确认匹配启动参数和归档标识的 PID 1 完成了测例。内核日志等级与横幅供排障时参考，镜像摘要由 `run.sh` 在启动前记录。
 
 串口判定失败时，`NESTED_JUDGE` 输出架构及测例开始行和成功行的计数，分别为 `started` 和 `count`。`bad=1` 表示检测到标记顺序错误、成功行内容不匹配或失败标记。
 

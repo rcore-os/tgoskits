@@ -26,6 +26,12 @@ case "$inner_arch" in
             -drive "if=pflash,format=raw,unit=1,file=$dir/vars.fd" \
             -drive "format=raw,file=fat:rw:$dir/esp"
         ;;
+    aarch64)
+        # Advance guest timers by instructions under double TCG.
+        set -- "$@" -machine virt -icount shift=3,sleep=off -cpu cortex-a53 -m 512M \
+            -kernel ./inner.bin -initrd ./init.cpio \
+            -append "console=ttyAMA0 rdinit=/init -- $id"
+        ;;
     *) echo "unsupported inner architecture: $inner_arch" >&2; exit 2 ;;
 esac
 
@@ -41,21 +47,22 @@ esac
 status=$(cat "$dir/status")
 echo "NESTED_QEMU_EXIT $status"
 test "$status" = 0
-# Only the inner QEMU output reaches this log. For x86_64, require init to
-# start once, report success once, and finish without a later failure.
+# Require one start and one success for x86_64 and AArch64, in that order,
+# and reject any subsequent failure.
 tr -d '\r' < "$log" | awk -v id="$id" -v arch="$inner_arch" '
+    BEGIN { require_start = arch != "riscv64" }
     /^NESTED_INIT_STARTED$/ {
         started++
-        if (arch == "x86_64" && (started != 1 || count != 0)) bad=1
+        if (require_start && (started != 1 || count != 0)) bad=1
     }
     /^NESTED_INIT_OK/ {
         if ($0 != "NESTED_INIT_OK arch=" arch " pid=1 child=42 boot=" id ||
-            (arch == "x86_64" && started != 1)) bad=1
+            (require_start && started != 1)) bad=1
         count++
     }
     /NESTED_INIT_FAILED|panicked at|terminating on signal/ { bad=1 }
     END {
-        if (bad || count != 1 || (arch == "x86_64" && started != 1)) {
+        if (bad || count != 1 || (require_start && started != 1)) {
             printf "NESTED_JUDGE arch=%s started=%d count=%d bad=%d\n",
                 arch, started, count, bad > "/dev/stderr"
             exit 1
