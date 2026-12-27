@@ -25,6 +25,8 @@ pub(crate) unsafe fn remember_inherited_payload(payload: &HandoffRecord) {
         #[cfg(feature = "efi-handoff")]
         INHERITED_TABLE.update(|address| *address = core::ptr::from_ref(payload) as usize);
         SNAPSHOT.update(|snapshot| *snapshot = Some(*payload));
+        let snapshot = SNAPSHOT.as_ref().expect("published handoff record");
+        super::register(snapshot.resource_slice().expect("validated resource count"));
     }
 }
 

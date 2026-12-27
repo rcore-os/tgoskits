@@ -163,6 +163,12 @@ fn verify_three_runtime_load_biases(archive: &Path) {
         &stub_source,
         r#"
         .section .text.fixture,"ax",@progbits
+        .globl fixture_enter
+        .type fixture_enter,@function
+fixture_enter:
+        std
+        jmp *%rdx
+
         .globl kernel_entry
         .type kernel_entry,@function
 kernel_entry:
@@ -182,6 +188,10 @@ x86_64_warm_entry_rust:
         cmp %rax, %rsi
         jne fixture_bad
 fixture_relocated:
+        pushfq
+        pop %rax
+        test $0x400, %rax
+        jnz fixture_bad
         lea marker(%rip), %rax
         mov target_ptr(%rip), %rcx
         cmp %rcx, %rax
@@ -189,6 +199,7 @@ fixture_relocated:
         movzbq %al, %rax
         ret
 fixture_bad:
+        cld
         xor %eax, %eax
         ret
 
@@ -301,31 +312,23 @@ SECTIONS {{
             "the loader fixture must exercise three distinct runtime slides"
         );
     }
-    for mapping in &mappings[..3] {
-        // SAFETY: ElfImage::load copied executable PT_LOAD bytes into this
-        // private RWX mapping and the entry offsets were bounds-checked.
-        let entry: unsafe extern "C" fn() -> usize =
-            unsafe { core::mem::transmute(elf.entry_address(mapping)) };
-        // SAFETY: the fixture entry has the declared no-argument ABI and its
-        // terminal stub returns normally after checking the relocated pointer.
+    let fixture_vaddr = symbol_address(&fixture, "fixture_enter");
+    for (index, mapping) in mappings.iter().enumerate() {
+        // Each entry runs in a fresh image. Seed both arguments even on cold boot.
+        let entry = if index < 3 {
+            elf.entry_address(mapping)
+        } else {
+            elf.runtime_address(mapping, warm_vaddr)
+        };
+        let trampoline = elf.runtime_address(mapping, fixture_vaddr);
+        // SAFETY: the mapped assembly sets DF and jumps through the third SysV
+        // argument. Both terminal paths return with DF clear.
+        let enter: unsafe extern "C" fn(usize, usize, *mut u8) -> usize =
+            unsafe { core::mem::transmute(trampoline) };
         assert_eq!(
-            unsafe { entry() },
+            unsafe { enter(0x1122_3344, 0x5566_7788, entry) },
             1,
-            "cold relocation failed at a runtime slide"
-        );
-    }
-    for mapping in &mappings[3..] {
-        // Warm runs in fresh mappings so cold relocation cannot mask a missing
-        // warm relocation loop.
-        let warm_pointer = elf.runtime_address(mapping, warm_vaddr);
-        // SAFETY: the warm fixture entry has the declared two-argument System V
-        // ABI and its stub checks both registers and the relocated pointer.
-        let warm: unsafe extern "C" fn(usize, usize) -> usize =
-            unsafe { core::mem::transmute(warm_pointer) };
-        assert_eq!(
-            unsafe { warm(0x1122_3344, 0x5566_7788) },
-            1,
-            "warm relocation failed at a runtime slide"
+            "relocation, arguments or DF failed for mapping {index}"
         );
     }
 

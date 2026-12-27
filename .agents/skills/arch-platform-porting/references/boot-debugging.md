@@ -6,9 +6,11 @@
 ## x86_64 ACPI 热启动入口
 
 someboot 的最终 ELF 导出 `x86_64_warm_entry` 符号。可信加载器须已验证重定位和映射，并在单核、关闭本地中断、恒等映射和 SysV `RSP % 16 == 8` 条件下进入。
-此时 RDI 为有效 post-EBS v4 且 `resource_count=0` 的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
+`arch/x86_64/head.rs` 的冷、热入口共用重定位循环，进入 Rust 前清除 DF。热入口保留 RDI 和 RSI。
+`arch/x86_64/entry.rs` 负责 CPU 初始化和启动编排，`handoff/received/x86_64.rs` 校验并发布接收状态，`handoff/received/takeover.rs` 恢复内存图并在接管时回收旧页。
+RDI 为有效 post-EBS v4 且 `resource_count=0` 的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
 record、栈和全部 ACPI 表位于 RESERVED 区域。空或无效记录直接拒绝，不退回冷启动。
-RSDP 的 OEM ID 含非 UTF-8 字节时仍可热启动，但必须通过完整的 ACPI 2.0 描述符校验和检查。
+RSDP 的 OEM ID 含非 UTF-8 字节时仍可热启动，但前 20 字节和完整 36 字节的校验和必须分别为零。
 RSDP 与 XSDT 的保留区、签名、长度和 XSDT 校验和检查仍然生效。
 接收端在完成新栈、页表、异常向量及 CPU 本地区域接管后，才通过 `complete_boot_takeover()` 将
 `BootReclaimable` 转给分配器。冷启动跳过该步骤。固件保留区、MMIO、新镜像与当前初始内存盘均不得提前释放。

@@ -242,8 +242,12 @@ impl HandoffRecord {
     /// Returns [`HandoffError::UnsupportedVersion`] for an unknown protocol
     /// version and the corresponding handoff error for malformed data.
     pub fn validate(&self) -> Result<(), HandoffError> {
+        self.validate_with_map().map(|_| ())
+    }
+
+    fn validate_with_map(&self) -> Result<(&str, Option<super::memory::BootMap>), HandoffError> {
         validate_header(self.header)?;
-        self.cmdline()?;
+        let cmdline = self.cmdline()?;
         if !self.image.valid()
             || !self.image.start.is_multiple_of(4096)
             || !self.image.len.is_multiple_of(4096)
@@ -265,7 +269,7 @@ impl HandoffRecord {
                 && self.memory_map_len == 0
                 && self.archive == PhysicalRange::default()
             {
-                Ok(())
+                Ok((cmdline, None))
             } else {
                 Err(HandoffError::InvalidProtocol)
             };
@@ -353,7 +357,7 @@ impl HandoffRecord {
         if receiver.len + 2 * resources.len() > MAX_REGIONS {
             return Err(HandoffError::InvalidProtocol);
         }
-        Ok(())
+        Ok((cmdline, Some(receiver)))
     }
 
     pub(crate) fn receiver_map(
@@ -390,6 +394,17 @@ impl HandoffRecord {
     /// allocation. After a valid header, its reported allocation must contain
     /// `size_of::<Self>()` readable, aligned bytes and stay immutable for `'a`.
     pub unsafe fn from_ptr<'a>(pointer: *const Self) -> Result<&'a Self, HandoffError> {
+        // SAFETY: the same allocation and lifetime requirements apply.
+        unsafe { Self::from_ptr_with_map(pointer) }.map(|(record, ..)| record)
+    }
+
+    /// Returns the validated command line and, for post-EBS records, the receiver map.
+    ///
+    /// # Safety
+    /// The pointer must satisfy the contract of `Self::from_ptr`.
+    pub(crate) unsafe fn from_ptr_with_map<'a>(
+        pointer: *const Self,
+    ) -> Result<(&'a Self, &'a str, Option<super::memory::BootMap>), HandoffError> {
         if pointer.is_null() || !(pointer as usize).is_multiple_of(core::mem::align_of::<Self>()) {
             return Err(HandoffError::InvalidProtocol);
         }
@@ -398,8 +413,8 @@ impl HandoffRecord {
         validate_header(header)?;
         // SAFETY: the caller guarantees the full allocation after header validation.
         let record = unsafe { &*pointer };
-        record.validate()?;
-        Ok(record)
+        let (cmdline, map) = record.validate_with_map()?;
+        Ok((record, cmdline, map))
     }
 }
 fn validate_header(header: Header) -> Result<(), HandoffError> {

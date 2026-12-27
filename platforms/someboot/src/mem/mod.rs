@@ -886,15 +886,13 @@ pub fn virtual_address_space() -> Result<VirtualAddressSpaceLayout, VirtualAddre
 /// Boot CPU only, after installing its own stack, page tables, exception vectors
 /// and CPU-local area, before publishing platform RAM lists or starting SMP.
 /// No earlier `memory_map()` borrow may remain reachable across this mutation.
-#[cfg(all(efi, any(target_arch = "x86_64", target_arch = "loongarch64")))]
 pub unsafe fn complete_boot_takeover() {
+    #[cfg(efi)]
     // SAFETY: forwarded from the platform's boot CPU takeover contract.
-    unsafe { crate::handoff::received::takeover::complete_takeover() };
+    unsafe {
+        crate::handoff::received::complete_takeover()
+    };
 }
-#[cfg(not(all(efi, any(target_arch = "x86_64", target_arch = "loongarch64"))))]
-/// # Safety
-/// Same early-boot boundary as the inherited EFI implementation.
-pub unsafe fn complete_boot_takeover() {}
 
 #[cfg(test)]
 mod tests {
