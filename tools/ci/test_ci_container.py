@@ -54,9 +54,21 @@ class ContainerTests(unittest.TestCase):
                 self.assertEqual(set(plan["missing"]), expected)
         self.assertEqual(resolve("starry-riscv64", lambda *_: "")["missing"],
                          ["base", "starry-riscv64"])
-        self.assertEqual(resolve("nightly", lambda *_: "", allow_temporary_base=True)["missing"], ["base"])
+
+    def test_nightly_only_requires_images_for_container_checks(self):
+        def unavailable(name, parent):
+            return ""
+
+        requested = matrix_images([{"container_image": ""}], ())
+        plan = resolve("nightly", unavailable, requested=requested)
+        self.assertEqual(plan["refs"], {})
+        self.assertEqual(resolve("nightly", unavailable, requested=requested,
+                                 allow_temporary_base=True)["missing"], [])
+        requested = matrix_images([{"container_image": "base"}], ())
+        self.assertEqual(resolve("nightly", unavailable, requested=requested,
+                                 allow_temporary_base=True)["missing"], ["base"])
         with self.assertRaises(RuntimeError):
-            resolve("nightly", lambda *_: "")
+            resolve("nightly", unavailable, requested=requested)
 
     def test_only_consumed_or_edited_images_are_prepared(self):
         rows = [{"container_image": ""}, {"container_image": "base"}]

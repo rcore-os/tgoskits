@@ -79,7 +79,7 @@ jobs:
       since_ref: ${{ steps.since.outputs.since_ref }}
       save_cache: ${{ steps.since.outputs.save_cache }}
       workspace_packages: ${{ steps.matrix.outputs.workspace_packages }}
-      images: ${{ steps.images.outputs.images }}
+      images: ${{ steps.matrix.outputs.images }}
       static_matrix: ${{ steps.matrix.outputs.static_matrix }}
       static_required: ${{ steps.matrix.outputs.static_required }}
       workspace_matrix: ${{ steps.matrix.outputs.workspace_matrix }}
@@ -248,13 +248,6 @@ jobs:
           head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}
           base-ref: ${{ github.base_ref }}
           since-ref: ${{ steps.since.outputs.since_ref }}
-
-      - name: Resolve pinned images
-        id: images
-        if: steps.route.outputs.should_run == 'true'
-        env:
-          MATRIX_IMAGES: ${{ steps.matrix.outputs.container_images }}
-        run: python3 tools/ci/ci_images.py >> "$GITHUB_OUTPUT"
 
   publish_base:
     name: Images / publish / base

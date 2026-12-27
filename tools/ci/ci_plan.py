@@ -1198,6 +1198,8 @@ def main() -> int:
             outputs["workspace_packages"] = {
                 name: path.as_posix() for name, path in workspace_packages.items()
             }
+        else:
+            outputs["container_images"] = matrix_images(_matrix_rows(outputs), ())
         write_github_outputs(outputs, args.output_file)
     else:
         print(json.dumps(outputs, indent=2))

@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.revision.outputs.sha }}
-      images: ${{ steps.images.outputs.images }}
+      images: ${{ steps.matrix.outputs.images }}
       matrix: ${{ steps.matrix.outputs.starry_apps_matrix }}
     steps:
       - name: Checkout code
@@ -52,16 +52,6 @@ jobs:
       - name: Pin triggering revision
         id: revision
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Pin the base image for this checkout
-        id: images
-        run: python3 tools/ci/ci_images.py --target nightly >> "$GITHUB_OUTPUT"
-      - name: Prepare missing base for a manual branch run
-        if: contains(fromJSON(steps.images.outputs.images).missing, 'base')
-        uses: ./.github/actions/publish-container
-        with:
-          name: base
-          publish: "false"
 
       - name: Plan check matrix
         id: matrix

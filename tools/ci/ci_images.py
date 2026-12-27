@@ -84,7 +84,8 @@ def matrix_images(rows, changed_paths):
 
 def resolve(target, lookup_image=lookup, *, requested=None, allow_temporary_base=False):
     choices = {"auto": IMAGES if requested is None else requested, "all": IMAGES,
-               "both": {"base", "axvisor-lvz"}, "starry": STARRY, "nightly": {"base"}}
+               "both": {"base", "axvisor-lvz"}, "starry": STARRY,
+               "nightly": {"base"} if requested is None else requested}
     selected = set(choices.get(target, {target}))
     if unknown := selected.difference(IMAGES):
         raise ValueError(f"unknown CI images: {sorted(unknown)}")
@@ -99,9 +100,9 @@ def resolve(target, lookup_image=lookup, *, requested=None, allow_temporary_base
                    for name in derived if refs["base"] and name not in refresh}
         for name in derived:
             refs[name] = pending[name].result() if name in pending else ""
-    if target == "nightly" and not refs["base"] and not allow_temporary_base:
-        raise RuntimeError("base image for this revision has not been published")
     missing = [name for name, ref in refs.items() if not ref]
+    if target == "nightly" and missing and not (allow_temporary_base and missing == ["base"]):
+        raise RuntimeError(f"unpublished images for this revision: {', '.join(missing)}")
     return {"refs": refs, "missing": missing, "starry": [n for n in STARRY if n in missing],
             "derived": [n for n in missing if n != "base"]}
 

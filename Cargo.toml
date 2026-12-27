@@ -233,6 +233,7 @@ axvirtio-blk = { version = "0.4", path = "components/virtualization/axvirtio-blk
 axvirtio-common = { version = "0.2", path = "components/virtualization/axvirtio-common" }
 axvirtio-net = { version = "0.2", path = "components/virtualization/axvirtio-net" }
 axvm = { version = "0.8", path = "components/virtualization/axvm", default-features = false }
+axvm-execution = { version = "0.1", path = "components/virtualization/axvm-execution" }
 axvm-types = { version = "0.7", path = "components/virtualization/axvm-types" }
 axvmconfig = { version = "0.8", path = "components/virtualization/axvmconfig", default-features = false }
 ahci-driver = { version = "0.2", path = "drivers/blk/ahci-driver" }
