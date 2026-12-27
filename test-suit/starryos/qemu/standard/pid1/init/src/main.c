@@ -8,15 +8,29 @@
 #include <sys/reboot.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t handled;
 static void handler(int signo) { handled = signo; }
+
+/* A write can return with bytes still in the serial queue. Poweroff stops
+ * the UART immediately, and sync() only flushes filesystem data. */
+static int drain_console(void)
+{
+    int rc;
+    do {
+        rc = tcdrain(STDOUT_FILENO);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
 static void require(int condition, const char *what)
 {
     if (!condition) {
         printf("STARRY_PID1_FAILED: %s errno=%d\n", what, errno);
         fflush(stdout);
+        (void)drain_console();
         if (getpid() != 1) _exit(1);
         syscall(SYS_reboot, 0xfee1dead, 672274793, RB_POWER_OFF, 0);
         for (;;) pause();
@@ -35,6 +49,7 @@ static void *finish_after_leader_exit(void *unused)
     require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 19,
             "reap after init leader exit");
     puts("STARRY_PID1_PASSED");
+    require(drain_console() == 0, "drain result before poweroff");
     sync();
     syscall(SYS_reboot, 0xfee1dead, 672274793, RB_POWER_OFF, 0);
     require(0, "poweroff returned");
