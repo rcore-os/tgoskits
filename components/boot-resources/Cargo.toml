@@ -1,0 +1,138 @@
+[package]
+authors = ["周睿 <zrufo747@outlook.com>"]
+categories = ["embedded", "no-std"]
+description = "Pure integer metadata and bounded ownership for boot-time resources"
+edition.workspace = true
+keywords = ["os", "boot"]
+license = "MPL-2.0"
+name = "boot-resources"
+repository.workspace = true
+version = "0.1.0"
+
+[dependencies]
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
+
+[features]
+default = []
+test-fixtures = []
+verus = ["dep:vstd"]
+
+[package.metadata.verus]
+verify = true
+
+[package.metadata.tgoskits.verification]
+features = ["verus"]
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "physical_range_new_contract"
+production = ["boot_resources::PhysicalRange::new"]
+proofs = ["boot_resources::verification::physical_range_new_contract"]
+note = "physical_range_new"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "physical_range_end_contract"
+production = ["boot_resources::PhysicalRange::end"]
+proofs = ["boot_resources::verification::physical_range_end_contract"]
+note = "physical_range_end"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "physical_range_valid_contract"
+production = ["boot_resources::PhysicalRange::valid"]
+proofs = ["boot_resources::verification::physical_range_valid_contract"]
+note = "physical_range_valid"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "physical_range_contains_contract"
+production = ["boot_resources::PhysicalRange::contains"]
+proofs = ["boot_resources::verification::physical_range_contains_contract"]
+note = "physical_range_contains"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "physical_range_overlaps_contract"
+production = ["boot_resources::PhysicalRange::overlaps"]
+proofs = ["boot_resources::verification::physical_range_overlaps_contract"]
+note = "physical_range_overlaps"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "resource_request_validate_contract"
+production = ["boot_resources::ResourceRequest::validate"]
+proofs = ["boot_resources::resource_request_validate_contract"]
+note = "resource_request_validate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "resource_snapshot_validate_contract"
+production = ["boot_resources::ResourceSnapshot::validate"]
+proofs = ["boot_resources::verification::resource_snapshot_validate_contract"]
+note = "resource_snapshot_validate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_new_contract"
+production = ["boot_resources::intervals::BootResourceArena::new"]
+proofs = ["boot_resources::intervals::new_contract"]
+note = "boot_resource_new"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_resources_contract"
+production = ["boot_resources::intervals::BootResourceArena::resources"]
+proofs = ["boot_resources::intervals::resources_contract"]
+note = "boot_resource_resources"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_live_allocations_contract"
+production = ["boot_resources::intervals::BootResourceArena::live_allocations"]
+proofs = ["boot_resources::intervals::live_allocations_contract"]
+note = "boot_resource_live_allocations"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_insert_contract"
+production = ["boot_resources::intervals::BootResourceArena::insert"]
+proofs = ["boot_resources::intervals::insert_contract"]
+note = "boot_resource_insert"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_allocate_contract"
+production = ["boot_resources::intervals::BootResourceArena::allocate"]
+proofs = ["boot_resources::intervals::allocate_contract"]
+note = "boot_resource_allocate"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_release_contract"
+production = ["boot_resources::intervals::BootResourceArena::release"]
+proofs = [
+    "boot_resources::intervals::release_contract",
+    "boot_resources::intervals::lemma_clear_slot_preserves_invariant",
+]
+note = "boot_resource_release"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_restore_contract"
+production = ["boot_resources::intervals::BootResourceArena::restore"]
+proofs = ["boot_resources::intervals::restore_contract"]
+note = "boot_resource_restore"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "allocation_snapshot_valid_for_contract"
+production = ["boot_resources::AllocationSnapshot::valid_for"]
+proofs = ["boot_resources::verification::allocation_valid_for_contract"]
+note = "allocation_snapshot_valid_for"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_transferable_tail_contract"
+production = ["boot_resources::intervals::BootResourceArena::transferable_tail"]
+proofs = ["boot_resources::intervals::transferable_tail_contract"]
+note = "boot_resource_transferable_tail"
+
+[[package.metadata.tgoskits.verification.properties]]
+id = "boot_resource_retire_contract"
+production = ["boot_resources::intervals::BootResourceArena::retire_transferred"]
+proofs = [
+    "boot_resources::intervals::transferred_slot_contract",
+    "boot_resources::intervals::retire_contract",
+    "boot_resources::intervals::lemma_clear_slot_preserves_invariant",
+]
+note = "boot_resource_retire"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(verus_only)',
+] }

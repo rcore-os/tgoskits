@@ -50,7 +50,7 @@ features = ["boot-resources"]
 [features]
 efi = ["dep:efi-boot", "dep:uefi", "dep:uefi-raw"]
 boot-resources = []
-test-fixtures = []
+test-fixtures = ["boot-resources/test-fixtures"]
 efi-handoff = ["efi", "boot-resources"]
 hv = []
 mmu = []
@@ -70,6 +70,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [dependencies]
+boot-resources.workspace = true
 thiserror.workspace = true
 log.workspace = true
 

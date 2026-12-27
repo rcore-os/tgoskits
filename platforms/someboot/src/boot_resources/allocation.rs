@@ -97,7 +97,7 @@ pub(super) unsafe fn take_boot_arena() -> BootResourceArena {
 /// Only the boot CPU may access the resource table at this point.
 #[cfg(all(efi, not(target_os = "uefi")))]
 pub(crate) unsafe fn boot_snapshots() -> [ResourceSnapshot; MAX_RESOURCES] {
-    BOOT_ARENA.as_ref().expect("boot-owned arena").resources
+    *BOOT_ARENA.as_ref().expect("boot-owned arena").resources()
 }
 
 /// # Safety
