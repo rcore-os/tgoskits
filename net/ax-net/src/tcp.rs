@@ -142,10 +142,10 @@ impl TcpSocket {
                 smol::SocketBuffer::new(rx_buffer),
                 smol::SocketBuffer::new(tx_buffer),
             )),
-            bound_endpoint: RawSpinLock::new(empty_endpoint()),
-            peer_endpoint: RawSpinLock::new(None),
-            tos_key: RawSpinLock::new(None),
-            registered_bound_endpoint: RawSpinLock::new(None),
+            bound_endpoint: RawSpinLock::new_initialized(empty_endpoint()),
+            peer_endpoint: RawSpinLock::new_initialized(None),
+            tos_key: RawSpinLock::new_initialized(None),
+            registered_bound_endpoint: RawSpinLock::new_initialized(None),
 
             general,
             ip_options,
@@ -180,10 +180,10 @@ impl TcpSocket {
         let result = Self {
             state: StateLock::new(State::Connected),
             handle: accepted.handle,
-            bound_endpoint: RawSpinLock::new(empty_endpoint()),
-            peer_endpoint: RawSpinLock::new(Some(accepted.remote_endpoint)),
-            tos_key: RawSpinLock::new(None),
-            registered_bound_endpoint: RawSpinLock::new(None),
+            bound_endpoint: RawSpinLock::new_initialized(empty_endpoint()),
+            peer_endpoint: RawSpinLock::new_initialized(Some(accepted.remote_endpoint)),
+            tos_key: RawSpinLock::new_initialized(None),
+            registered_bound_endpoint: RawSpinLock::new_initialized(None),
 
             general,
             ip_options,
@@ -1178,7 +1178,7 @@ struct TcpBoundEntry {
 }
 
 static TCP_BOUND_PORTS: LazyLock<RawSpinLock<HashMap<u16, Vec<TcpBoundEntry>>>> =
-    LazyLock::new(|| RawSpinLock::new(HashMap::new()));
+    LazyLock::new(|| RawSpinLock::new_initialized(HashMap::new()));
 
 /// Registers TCP bind ownership with wildcard/specific address conflicts.
 ///

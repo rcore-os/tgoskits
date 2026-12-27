@@ -377,11 +377,11 @@ impl PciRootState {
         let config_write_locks = topology
             .function_plans()
             .iter()
-            .map(|function| (function.bdf(), Mutex::new(())))
+            .map(|function| (function.bdf(), Mutex::new_initialized(())))
             .collect();
         Self {
             config_write_locks,
-            state: Arc::new(RawSpinLock::new(RootState {
+            state: Arc::new(RawSpinLock::new_initialized(RootState {
                 functions,
                 bindings: BTreeMap::new(),
                 pending_bindings: BTreeSet::new(),
