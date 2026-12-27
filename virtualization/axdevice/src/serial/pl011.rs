@@ -135,7 +135,7 @@ impl Pl011 {
     /// Creates a powered-on PL011 UART.
     pub fn new(backend: Arc<dyn SerialBackend>, irq: IrqLine) -> Self {
         Self {
-            state: RawSpinLock::new(Pl011State::new()),
+            state: RawSpinLock::new_initialized(Pl011State::new()),
             endpoint: SerialEndpoint::new(backend, irq, "signal PL011 IRQ"),
         }
     }

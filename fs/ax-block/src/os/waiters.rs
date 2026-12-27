@@ -33,6 +33,21 @@ impl TaskWaiters {
         }
     }
 
+    /// Creates an empty waiter set with every lock backend initialized.
+    ///
+    /// Use this constructor for runtime-created waiter sets that may be
+    /// published to another task or CPU. The const constructor remains
+    /// available for native const-ready backends.
+    pub fn new_initialized() -> Self {
+        Self {
+            notifications: RawSpinLock::new_initialized(Vec::new()),
+            #[cfg(any(test, feature = "host-test"))]
+            registration_hook: RawSpinLock::new_initialized(None),
+            #[cfg(any(test, feature = "host-test"))]
+            waiting_hook: RawSpinLock::new_initialized(None),
+        }
+    }
+
     /// Registers the current task and sleeps when `should_wait` remains true.
     ///
     /// This function is task-context only. `should_wait` must only observe the
@@ -211,7 +226,7 @@ mod tests {
     #[test]
     fn registration_allocation_runs_unlocked_and_failure_adds_no_waiter() {
         crate::os::task::install_test_runtime_ops();
-        let waiters = TaskWaiters::new();
+        let waiters = TaskWaiters::new_initialized();
         let notification = runtime_ops().unwrap().notification();
         let result = waiters.register_with(&notification, |_, _| {
             assert!(waiters.notifications.try_lock_irqsave().is_some());
@@ -224,7 +239,7 @@ mod tests {
     #[test]
     fn notification_between_registration_and_predicate_is_not_lost() {
         crate::os::task::install_test_runtime_ops();
-        let waiters = TaskWaiters::new();
+        let waiters = TaskWaiters::new_initialized();
         waiters
             .wait_while(|| {
                 waiters.notify_all();

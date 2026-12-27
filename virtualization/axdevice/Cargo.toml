@@ -16,9 +16,9 @@ host-test = ["ax-sync/host-test"]
 [dependencies]
 log.workspace = true
 # Ordinary device state uses the task-sleepable `ax_sync::Mutex`, which is
-# gated behind `ax-sync/sleep`; the native provider is supplied by the kernel
+# gated behind `ax-sync/mutex`; the native provider is supplied by the kernel
 # runtime and a host test provider by the packages' test support modules.
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "mutex", "spin"] }
 
 # System independent crates provided by ArceOS.
 axdevice_base = { workspace = true, features = ["runtime-internal"] }
@@ -34,7 +34,7 @@ name = "lookup_DeviceRuntime"
 harness = false
 
 [dev-dependencies]
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../components/ax-sync", default-features = false, features = ["context", "mutex", "spin", "host-test"] }
 ax-crate-interface = { workspace = true }
 divan = "0.1.21"
 paste.workspace = true

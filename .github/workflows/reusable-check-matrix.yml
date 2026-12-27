@@ -8,6 +8,10 @@ on:
         required: false
         type: string
         default: ""
+      images:
+        description: Pinned references and same-run image handoffs for this checkout.
+        required: true
+        type: string
       matrix_json:
         description: JSON matrix emitted by scripts/test/ci_plan.py.
         required: true
@@ -69,7 +73,8 @@ jobs:
           'ubuntu-latest' || matrix.runs_on }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
     container:
-      image: ${{ matrix.container_image }}
+      # Offline checks and freshly built images must load after checkout.
+      image: ${{ matrix.container_image && !startsWith(matrix.container_image, 'starry-') && fromJSON(inputs.images).refs[matrix.container_image] || '' }}
       credentials:
         # Public GHCR images need no login. Keep a nonempty username to prevent
         # the runner from injecting GITHUB_TOKEN when both credentials are absent;
@@ -84,13 +89,22 @@ jobs:
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
           fetch-depth: ${{ matrix.fetch_depth }}
+          persist-credentials: false
 
       - name: Check KVM access
         if: contains(toJSON(matrix.runs_on), 'self-hosted') && matrix.require_kvm
         run: test -r /dev/kvm && test -w /dev/kvm
 
+      - name: Load prepared image on the runner
+        id: image
+        if: matrix.container_image != '' && (startsWith(matrix.container_image, 'starry-') || !fromJSON(inputs.images).refs[matrix.container_image])
+        uses: ./.github/actions/load-container
+        with:
+          name: ${{ matrix.container_image }}
+          ref: ${{ fromJSON(inputs.images).refs[matrix.container_image] }}
+
       - name: Prepare container workspace
-        if: matrix.container_image != ''
+        if: matrix.container_image != '' && !steps.image.outputs.ref
         run: |
           set -euo pipefail
           if [ "${TGOSKITS_PREBUILT_CONTAINER:-}" != 1 ]; then
@@ -103,7 +117,7 @@ jobs:
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
 
       - name: Restore Rust cache
-        if: matrix.cache_key != ''
+        if: matrix.cache_key != '' && !steps.image.outputs.ref
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ matrix.cache_key }}
@@ -126,6 +140,10 @@ jobs:
           test -f "${xtask_path}"
           chmod +x "${xtask_path}"
           test -x "${xtask_path}"
+          firmware="$GITHUB_WORKSPACE/target/aic8800-firmware"
+          awk '!/^#/ { sub(/^.*\//, "", $2); print $1 "  " $2 }' drivers/net/aic8800/firmware.sha256 |
+            (cd "$firmware" && sha256sum --strict --check -)
+          echo "AIC8800_FIRMWARE_DIR=$firmware" >> "$GITHUB_ENV"
 
       - name: Set up Node
         if: matrix.node_version != '' && matrix.container_image == ''
@@ -135,6 +153,8 @@ jobs:
 
       - name: Run command
         env:
+          PREPARED_IMAGE: ${{ steps.image.outputs.ref }}
+          OFFLINE: ${{ startsWith(matrix.container_image, 'starry-') }}
           MATRIX_APK_REGION: ${{ matrix.apk_region }}
           MATRIX_APK_MIRROR: ${{ matrix.apk_mirror }}
           SINCE_REF: ${{ inputs.since_ref }}
@@ -160,6 +180,8 @@ jobs:
             unset STARRY_WIFI_SSID STARRY_WIFI_PASSWORD
           fi
 
+          command_file="${RUNNER_TEMP}/reusable-command.sh"
+          cat > "${command_file}" <<'PREPARE'
           if [ "${USE_XTASK_BIN}" = "true" ]; then
             export XTASK_BIN="${GITHUB_WORKSPACE:-$PWD}/target/debug/tg-xtask"
             shim_dir="${RUNNER_TEMP}/xtask-shim"
@@ -181,8 +203,30 @@ jobs:
             export PATH="${shim_dir}:${PATH}"
           fi
 
-          command_file="${RUNNER_TEMP}/reusable-command.sh"
-          printf '%s\n' "${REUSABLE_COMMAND}" > "${command_file}"
+          PREPARE
+          printf '%s\n' "${REUSABLE_COMMAND}" >> "${command_file}"
+          run=(bash -e -o pipefail "${command_file}")
+          if [[ -n "${PREPARED_IMAGE:-}" ]]; then
+            docker_options=()
+            if [[ "$OFFLINE" == true ]]; then
+              docker_options+=(--network none)
+            fi
+            run=(docker run --rm "${docker_options[@]}"
+              -v "$GITHUB_WORKSPACE:/workspace" -w /workspace
+              -v "$command_file:/run-check.sh:ro"
+              -e GITHUB_WORKSPACE=/workspace -e RUNNER_TEMP=/tmp
+              -e CI=true -e CARGO_TERM_COLOR -e SINCE_REF -e USE_XTASK_BIN -e OFFLINE
+              -e STARRY_APK_REGION -e STARRY_APK_MIRROR
+              "$PREPARED_IMAGE" bash -e -o pipefail -c '
+                test "$TGOSKITS_PREBUILT_CONTAINER" = 1
+                git config --global --add safe.directory /workspace
+                if [[ "$OFFLINE" == true ]]; then
+                  test "$CARGO_NET_OFFLINE" = true
+                  test -s "$TGOS_PREBUILT_ASSETS_DIR/images.toml"
+                  cargo metadata --locked --offline --format-version 1 > /dev/null
+                fi
+                source /run-check.sh')
+          fi
           if [ "${PERFORMANCE_REPORT}" = "true" ]; then
             command_log="${RUNNER_TEMP}/reusable-command.log"
             log_command=(tee "${command_log}")
@@ -190,7 +234,7 @@ jobs:
             log_command=(cat)
           fi
           set +e
-          bash -e -o pipefail "${command_file}" 2>&1 | "${log_command[@]}"
+          "${run[@]}" 2>&1 | "${log_command[@]}"
           status=${PIPESTATUS[0]}
           set -e
           if [ "${status}" != 0 ]; then
@@ -228,7 +272,7 @@ jobs:
         run: |
           set -euo pipefail
           test -x target/debug/tg-xtask
-          tar -cf "${RUNNER_TEMP}/tg-xtask-bin.tar" target/debug/tg-xtask
+          tar -cf "${RUNNER_TEMP}/tg-xtask-bin.tar" target/debug/tg-xtask target/aic8800-firmware
 
       - name: Upload tg-xtask binary artifact
         if: success() && matrix.upload_xtask_bin_artifact

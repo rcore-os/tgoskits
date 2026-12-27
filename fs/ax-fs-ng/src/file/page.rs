@@ -112,7 +112,7 @@ impl PageCache {
         Self {
             frame: Arc::new(CachedPageFrame {
                 storage,
-                bytes: Mutex::new(()),
+                bytes: Mutex::new_initialized(()),
             }),
             #[cfg(test)]
             dirty_drop_observer: None,

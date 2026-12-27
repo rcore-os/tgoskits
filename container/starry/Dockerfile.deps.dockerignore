@@ -1,0 +1,4 @@
+.git
+.tgos
+**/target
+.cargo/.config-local.toml

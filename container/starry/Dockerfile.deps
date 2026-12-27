@@ -1,0 +1,7 @@
+ARG BASE_IMAGE=tgoskits-ci:base
+FROM ${BASE_IMAGE}
+# A bind mount keeps the triggering source out of the resulting image.
+RUN --mount=type=bind,target=/src \
+    cd /src && cargo fetch --locked && \
+    cargo fetch --locked --manifest-path "$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.toml"
+ENV CARGO_NET_OFFLINE=true
