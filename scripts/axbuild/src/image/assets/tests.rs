@@ -51,6 +51,32 @@ fn pack_and_compose_preserve_the_compressed_root() -> Result<()> {
 }
 
 #[test]
+fn pack_reports_all_conflicting_logo_paths_before_writing_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("theme");
+    let product = source.join("arceos");
+    fs::create_dir_all(&product)?;
+    let svg = product.join("logo.svg");
+    let png = product.join("logo.png");
+    fs::write(&svg, b"not decoded")?;
+    fs::write(&png, b"not decoded")?;
+    let output = dir.path().join("assets");
+
+    let error = Pack {
+        source,
+        output: output.clone(),
+    }
+    .execute()
+    .unwrap_err()
+    .to_string();
+
+    assert!(error.contains(&svg.display().to_string()), "{error}");
+    assert!(error.contains(&png.display().to_string()), "{error}");
+    assert!(!output.exists());
+    Ok(())
+}
+
+#[test]
 fn external_assets_reject_links_duplicate_files_and_unrelated_paths() -> Result<()> {
     let mut archive = InitramfsBuilder::new();
     archive.add_directory("boot", 0o755)?;

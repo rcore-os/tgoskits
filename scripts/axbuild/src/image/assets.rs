@@ -109,6 +109,26 @@ fn validate(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn artwork_path(dir: &Path, product: &str, name: &str) -> Result<Option<PathBuf>> {
+    let mut paths = Vec::new();
+    for ext in ["svg", "png", "bmp"] {
+        let path = dir.join(format!("{name}.{ext}"));
+        if path.try_exists()? {
+            paths.push(path);
+        }
+    }
+    ensure!(
+        paths.len() <= 1,
+        "conflicting artwork for {product}: {}",
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(paths.pop())
+}
+
 impl Pack {
     pub(super) fn execute(self) -> Result<()> {
         ensure!(self.source.is_dir(), "missing artwork directory");
@@ -148,17 +168,15 @@ impl Pack {
             if !dir.is_dir() {
                 continue;
             }
+            let artwork = artwork_path(&dir, product, name)?;
             builder.add_directory(&prefix, 0o755)?;
-            for ext in ["svg", "png", "bmp"] {
-                let path = dir.join(format!("{name}.{ext}"));
-                if path.try_exists()? {
-                    builder.add_file(
-                        &format!("{prefix}/{name}.bmp"),
-                        &bitmap(&path, bg, w, h).with_context(|| path.display().to_string())?,
-                        0o644,
-                    )?;
-                    found = true;
-                }
+            if let Some(path) = artwork {
+                builder.add_file(
+                    &format!("{prefix}/{name}.bmp"),
+                    &bitmap(&path, bg, w, h).with_context(|| path.display().to_string())?,
+                    0o644,
+                )?;
+                found = true;
             }
             if product == "common" && dir.join("font.psf").try_exists()? {
                 builder.add_file(
