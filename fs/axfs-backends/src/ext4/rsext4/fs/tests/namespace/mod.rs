@@ -220,6 +220,7 @@ fn non_retryable_namespace_error_does_not_wait_for_journal_progress() {
 #[test]
 fn closed_mount_admission_rejects_namespace_mutation_without_a_guard_leak() {
     let (filesystem, root) = fixture();
+    let witness = root.lookup_no_follow("witness").unwrap();
     filesystem.admission.close_and_drain().unwrap();
 
     assert_eq!(
@@ -227,8 +228,30 @@ fn closed_mount_admission_rejects_namespace_mutation_without_a_guard_leak() {
         VfsError::ResourceBusy
     );
 
+    // A resident slot reaches the mutation even when a cold lookup cannot enter.
+    assert_eq!(root.unlink("witness", false), Err(VfsError::ResourceBusy));
+    assert!(matches!(
+        root.open_directory_read_state(),
+        Err(VfsError::ResourceBusy)
+    ));
+    assert!(matches!(
+        root.directory_end_cursor(),
+        Err(VfsError::ResourceBusy)
+    ));
+    assert_eq!(root.get_xattr(b"user.test"), Err(VfsError::ResourceBusy));
+    assert_eq!(root.list_xattrs(), Err(VfsError::ResourceBusy));
+    let directory = root.entry().as_dir().unwrap().inner();
+    assert!(matches!(
+        directory.map_extents(0, 4096, axfs_ng_vfs::FileExtentTarget::Data, 1),
+        Err(VfsError::ResourceBusy)
+    ));
+    assert_eq!(
+        root.update_metadata(axfs_ng_vfs::MetadataUpdate::default()),
+        Err(VfsError::ResourceBusy)
+    );
     assert!(filesystem.namespace.lookup(inode_number(&root)).is_ok());
     filesystem.admission.reopen();
+    assert!(root.lookup_no_follow("witness").unwrap().ptr_eq(&witness));
     create_file(&root, "reopened");
 }
 

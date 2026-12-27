@@ -8,7 +8,6 @@ use ax_lazyinit::LazyLock;
 use crate::{
     StarryError, StarryResult,
     file::{FileLike, task_file_description},
-    sync::InterruptibleMutexExt,
     task::{TidNumber, UserTaskRef, get_user_task_by_number},
 };
 

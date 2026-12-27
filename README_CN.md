@@ -15,7 +15,7 @@
 
 ## 1. 快速开始
 
-先在 QEMU 里运行 StarryOS 的 Rust Hello World，无需开发板。首次使用时，在 Linux 开发机的终端获取源码。已有仓库可直接进入根目录。
+用 QEMU 启动 StarryOS，进入原生 Shell 自由操作，无需开发板。首次使用时，在 Linux 开发机的终端获取源码。已有仓库可直接进入根目录。
 
 ```bash
 git clone https://github.com/rcore-os/tgoskits.git
@@ -27,20 +27,23 @@ cd tgoskits
 用支持项目技能的智能体打开仓库，**将下面这行发到对话框**。仓库已包含 [Studio 技能](.agents/skills/studio/SKILL.md)。
 
 ```text
-$studio 运行 Starry Hello World
+$studio 运行 StarryOS
 ```
 
-智能体会准备实验、启动 Studio 并在 QEMU 中运行示例。按需告诉它浏览器所在的系统、终端和 SSH 目标。把收到的一行连接命令粘贴到**浏览器所在电脑的终端**，即可打开总览。在「运行记录」中打开这次运行，看到 `Hello from Rust on StarryOS!` 和 `TEST PASSED` 即表示成功。
+智能体会准备实验并启动 StarryOS。按需告诉它浏览器所在的系统、终端和 SSH 目标。把返回的一行命令粘贴到**浏览器所在电脑的终端**。在 Studio 总览打开运行中的实验，看到 `root@starry:~#` 后点击「接管输入」即可操作。刷新或离开网页会保留会话，结束时点击「停止」。
 
-想自己点击「运行」，发送 `$studio 配置 Starry Hello World`。开发驱动时，可以发送 `$studio 开发 RK3588 网卡驱动`，在「开发计划」看进度，在「控制台」看设备交互。详见 [Studio 快速开始](https://rcore-os.cn/tgoskits/agent)和[本地与远程连接](tools/hardware-kit/README.md)。
+只想准备实验，发送 `$studio 配置 StarryOS`，之后在「实验」中点击「运行」。开发任务可以直接发送 `$studio 开发 RK3588 网卡驱动`。详见 [Studio 快速开始](https://rcore-os.cn/tgoskits/agent)和[本地与远程连接](tools/hardware-kit/README.md)。
 
 ### 1.2 直接在终端运行
 
-已按[环境准备](https://rcore-os.cn/tgoskits/docs/quickstart/overview)安装仓库工具链和 x86_64 QEMU 时，可在仓库根目录直接运行同一个示例。输出会显示在终端。
+在装好[工具链和 x86_64 QEMU](https://rcore-os.cn/tgoskits/docs/quickstart/overview)的仓库根目录执行以下命令。`defconfig` 会更新工作区默认构建配置，第二行启动系统并进入 Shell。
 
 ```bash
-cargo xtask starry app qemu -t qemu/rust-hello --arch x86_64
+cargo xtask starry defconfig qemu-x86_64
+cargo xtask starry qemu
 ```
+
+若要自动验证 Rust Hello World，运行 `cargo xtask starry app qemu -t qemu/rust-hello --arch x86_64`。该测试检查输出后自动结束。
 
 ## 2. 开发环境
 
@@ -48,7 +51,7 @@ ArceOS、StarryOS 和 Axvisor 共用一套构建工具。使用 `cargo xtask` �
 
 ### 2.1 环境配置
 
-项目容器镜像包含 Rust 工具链、QEMU 和常用交叉编译依赖。在仓库根目录启动容器后，可在容器内执行上面的 QEMU 命令。
+项目容器镜像包含 Rust 工具链、QEMU 和常用交叉编译依赖。在仓库根目录启动容器后，可在容器内依次运行上面的 `defconfig` 和 `qemu` 命令。
 
 ```bash
 docker pull ghcr.io/rcore-os/tgoskits-container:latest

@@ -7,6 +7,7 @@
 // VA. A separate fork phase verifies that kernel user-copy resolves COW without
 // modifying the parent's frame on both CPUs.
 #define _GNU_SOURCE
+#include "starry_test_rounds.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -428,8 +429,8 @@ enum {
     SHARED_FILE_TAG_OFF = 0,
     SHARED_FILE_SENTINEL_START =
         (SHARED_FILE_MAX_WORKERS + 1) * SHARED_FILE_LANE_STRIDE,
-    SHARED_FILE_SYNC_ITERS = 64,
-    SHARED_FILE_MIN_WRITER_ITERS = 64,
+    SHARED_FILE_SYNC_ITERS = STARRY_TEST_ROUNDS(8, 64),
+    SHARED_FILE_MIN_WRITER_ITERS = STARRY_TEST_ROUNDS(8, 64),
     SHARED_FILE_MAX_WRITER_ITERS = 2000000,
     PRIMARY_TAG_BASE = 0x10,
     PRIMARY_SENTINEL = 0x2A,

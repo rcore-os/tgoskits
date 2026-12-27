@@ -16,8 +16,10 @@ export type Plan = {
   target: { identity: string; preset: string };
 };
 export type Job = {
+  size?: [number, number];
+  streams?: { rfb: boolean; rtc: boolean; input: boolean };
   job: { id: string; phase: string; bytes: number; log_truncated: boolean };
-  project: { started: number; run_id: string };
+  project: { started: number; run_id: string; experiment?: string };
   ready: boolean;
   sequence: number;
   generation: number;

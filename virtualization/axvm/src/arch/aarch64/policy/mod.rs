@@ -5,6 +5,7 @@ mod exception_utils;
 mod host;
 mod pcpu;
 mod smc;
+pub(crate) use smc::smc_call;
 mod vcpu;
 
 /// Context frame saved on an AArch64 guest exception.

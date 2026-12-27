@@ -39,13 +39,13 @@ impl EndpointAdmission {
         Self {
             generation,
             epoch,
-            state: Mutex::new(AdmissionState {
+            state: Mutex::new_initialized(AdmissionState {
                 open: true,
                 leases: 0,
                 permits: 0,
             }),
             #[cfg(test)]
-            drain_observed_hook: Mutex::new(None),
+            drain_observed_hook: Mutex::new_initialized(None),
         }
     }
 
@@ -349,9 +349,9 @@ pub(super) struct EndpointRouter {
 impl EndpointRouter {
     pub(super) fn new() -> Self {
         Self {
-            state: Mutex::new(EndpointRouterState::default()),
+            state: Mutex::new_initialized(EndpointRouterState::default()),
             #[cfg(test)]
-            reset_admission_hook: Mutex::new(None),
+            reset_admission_hook: Mutex::new_initialized(None),
         }
     }
 

@@ -723,7 +723,11 @@ pub fn sys_getgroups(
 }
 
 /// Linux limits supplementary groups to 65536 (`NGROUPS_MAX`).
-const NGROUPS_MAX: u32 = 65536;
+///
+/// Published read-only through `/proc/sys/kernel/ngroups_max`, which formats
+/// this value at read time; keep the two in sync by reusing this constant
+/// rather than hardcoding the value in procfs.
+pub(crate) const NGROUPS_MAX: u32 = 65536;
 
 pub fn sys_setgroups(
     current: &crate::task::UserTaskRef,
@@ -878,6 +882,12 @@ pub fn sys_setdomainname(
     Ok(0)
 }
 
+fn sysinfo_uptime(uptime: core::time::Duration) -> u64 {
+    uptime
+        .as_secs()
+        .saturating_add(u64::from(uptime.subsec_nanos() != 0))
+}
+
 pub fn sys_sysinfo(
     current: &crate::task::UserTaskRef,
     info: *mut sysinfo,
@@ -896,7 +906,7 @@ pub fn sys_sysinfo(
     let free = total.saturating_sub(used);
     let uptime = ax_runtime::hal::time::monotonic_time();
 
-    kinfo.uptime = uptime.as_secs() as _;
+    kinfo.uptime = sysinfo_uptime(uptime) as _;
     kinfo.totalram = total as _;
     kinfo.freeram = free as _;
     kinfo.procs = processes().len() as _;
@@ -1315,6 +1325,19 @@ fn uid_valid_and_syslog_validation_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
+    #[test]
+    fn sysinfo_rounds_only_fractional_seconds_up() {
+        use core::time::Duration;
+
+        use super::sysinfo_uptime;
+
+        assert_eq!(sysinfo_uptime(Duration::new(0, 0)), 0);
+        assert_eq!(sysinfo_uptime(Duration::new(5, 0)), 5);
+        assert_eq!(sysinfo_uptime(Duration::new(5, 1)), 6);
+        assert_eq!(sysinfo_uptime(Duration::new(5, 999_999_999)), 6);
+        assert_eq!(sysinfo_uptime(Duration::MAX), u64::MAX);
+    }
+
     #[test]
     fn uid_valid_and_syslog_validation_rules_hold() {
         assert!(super::uid_valid_and_syslog_validation_rules_hold_for_test());

@@ -5,7 +5,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use super::{Mutex, MutexBackend, MutexGuard};
+use super::{Mutex, MutexGuard};
 
 /// Linux PREEMPT_RT spinlock semantics: contention sleeps with saved task state.
 ///
@@ -27,7 +27,7 @@ impl<T> RtSpinLock<T> {
     #[track_caller]
     pub const fn new(value: T) -> Self {
         Self {
-            mutex: Mutex::const_new(MutexBackend::new_rt_lock(), value),
+            mutex: Mutex::new_rt(value),
         }
     }
 
@@ -53,6 +53,7 @@ impl<T: ?Sized> RtSpinLock<T> {
     }
 
     /// Attempts acquisition without waiting; fails in a non-task context.
+    #[track_caller]
     pub fn try_lock(&self) -> Option<RtSpinLockGuard<'_, T>> {
         crate::thread::current::validate_rt_lock_context().ok()?;
         let owner = self.mutex.try_lock()?;
@@ -96,6 +97,7 @@ impl<T: ?Sized> Drop for RtSpinLockGuard<'_, T> {
 }
 
 impl<T: Default> Default for RtSpinLock<T> {
+    #[track_caller]
     fn default() -> Self {
         Self::new(T::default())
     }

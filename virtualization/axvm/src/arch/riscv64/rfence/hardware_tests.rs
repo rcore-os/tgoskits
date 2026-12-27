@@ -208,6 +208,7 @@ memory_regions = [{ gpa = 0x40000000, size = 0x1000000 }]
             images,
             vcpu_schedule_policy: crate::SchedulePolicy::default(),
             cpu_freq_backend: None,
+            native_power_reservation: None,
         })
         .unwrap()
         .wait()

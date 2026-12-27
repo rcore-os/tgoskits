@@ -26,13 +26,13 @@ pub const PROBE_CONFIG_RETURN: u64 = 1;
 const KRETPROBE_MAX_ACTIVE: u32 = 10;
 
 use crate::{
+    compat::probe_locks::KprobeLock,
     file::FileLike,
     kprobe::{
         KernelKprobe, KernelKretprobe, KprobeAuxiliary, UprobeTargetLease, register_kprobe,
         register_kretprobe, unregister_kprobe, unregister_kretprobe,
     },
     perf::{PerfEventOps, bpf::OwnedEbpfVm},
-    sync::RawSpinLockIrqSaveBackend,
     uprobe::{KernelUprobe, unregister_uprobe},
 };
 
@@ -208,14 +208,12 @@ fn perf_probe_arg_to_kprobe_builder(
 
 fn perf_probe_arg_to_kretprobe_builder(
     args: &PerfProbeArgs,
-) -> StarryResult<KretprobeBuilder<RawSpinLockIrqSaveBackend>> {
+) -> StarryResult<KretprobeBuilder<KprobeLock>> {
     let symbol = &args.name;
     let addr = lookup_symbol_addr(symbol)?;
-    Ok(
-        KretprobeBuilder::<RawSpinLockIrqSaveBackend>::new(KRETPROBE_MAX_ACTIVE)
-            .with_symbol(symbol.clone())
-            .with_symbol_addr(addr),
-    )
+    Ok(KretprobeBuilder::<KprobeLock>::new(KRETPROBE_MAX_ACTIVE)
+        .with_symbol(symbol.clone())
+        .with_symbol_addr(addr))
 }
 
 /// Build a `ProbePerfEvent` for a `PERF_TYPE_KPROBE` perf_event_open call.

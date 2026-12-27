@@ -8,7 +8,7 @@ TGOSKits 是面向操作系统与虚拟化研发的 Rust 集成工作区。仓�
 
 :::tip 快速开始
 
-在支持项目技能的智能体中打开 TGOSKits 仓库，发送 `$studio 运行 Starry Hello World`。把返回的一行命令粘贴到浏览器所在电脑的终端，打开「运行记录」查看 `TEST PASSED`。[复制提示词或终端命令](/agent)
+在支持项目技能的智能体中打开 TGOSKits 仓库，发送 `$studio 运行 StarryOS`。在浏览器所在电脑的终端执行返回的一行命令，从总览打开运行中的实验。看到 Shell 提示符后点击「接管输入」即可操作。[复制提示词或终端命令](/agent)
 
 :::
 
@@ -91,7 +91,7 @@ TGOSKits 的边界不是单一操作系统发行版，而是系统软件组件�
 | ----- | -------------------------------------------------------------- | ------------------------------------ | ------------------------------------ |
 | Host  | `cargo xtask test`、`cargo xtask clippy`                   | 白名单 crate、格式、静态检查         | Rust 工具链                          |
 | QEMU  | `cargo starry test qemu --target riscv64gc-unknown-none-elf` | 启动、系统调用、设备模型、Guest 运行 | QEMU、rootfs 或 Guest 镜像           |
-| Board | `cargo starry test board --board orangepi-5-plus` | 固件、板级平台和真实设备 | 可访问的板卡服务器、已登记的板卡和串口 |
+| Board | `cargo starry test board --board orangepi-5-plus --test-case native-hardware-smoke` | 固件、板级平台和真实设备 | 可访问的板卡服务器、已登记的板卡和串口 |
 
 可以先用 `cargo starry test board --list` 查看板测用例。实际运行时按所选板卡和用例准备运行资产，并配置可访问的板卡服务器。`test-suit/arceos/` 维护 Rust、C、CPU 和驱动用例，`test-suit/starryos/` 按 QEMU 与板卡组织 Linux 兼容性场景，`test-suit/axvisor/` 验证虚拟机启动及运行行为。
 

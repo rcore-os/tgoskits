@@ -32,4 +32,4 @@ Alpine Vim 9.2.1202 使用 SIGEV_THREAD 实现输入超时。musl 先创建辅�
 
 ## 验证计划
 
-通过 `qemu/system/test-posix-timers` 验证真实线程退出后仍可查询、解除和删除定时器，并核对信号没有误投。内核用例 `periodic_timer_stops_waking_after_target_exit` 使用可控的到期时间，直接检查目标退出后队列中是否仍有该定时器，并在旧到期事件处理期间重新设置定时器，验证新的唤醒仍然有效。`periodic_timer_rejects_a_target_exiting_before_pid_retirement` 将线程停在 `begin_exit` 已发布、PID runtime link 尚未退休的窗口，验证定向 `SIGCONT` 不进入 pending、不推进进程继续代际，且周期 alarm 被停止。三个用例都复用既有 QEMU 启动批次。
+历史 `qemu/system/test-posix-timers` 曾验证真实线程退出后仍可查询、解除和删除定时器，并核对信号没有误投；该程序已退出，所述线程退出后的用户态场景未由选定 LTP 接管。内核用例 `periodic_timer_stops_waking_after_target_exit` 使用可控的到期时间，直接检查目标退出后队列中是否仍有该定时器，并在旧到期事件处理期间重新设置定时器，验证新的唤醒仍然有效。`periodic_timer_rejects_a_target_exiting_before_pid_retirement` 将线程停在 `begin_exit` 已发布、PID runtime link 尚未退休的窗口，验证定向 `SIGCONT` 不进入 pending、不推进进程继续代际，且周期 alarm 被停止。这些用例当时复用了既有 QEMU 启动批次。

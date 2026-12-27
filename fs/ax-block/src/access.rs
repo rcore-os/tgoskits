@@ -508,7 +508,7 @@ impl AccessDomain {
     /// Creates the one admission domain owned by a physical device runtime.
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(DomainState {
+            state: Mutex::new_initialized(DomainState {
                 generation: 0,
                 layout: None,
                 owners: Vec::new(),
@@ -552,7 +552,7 @@ impl AccessDomain {
             .map_err(|_| BlockError::NoMemory)?;
         let owner = Arc::new(AccessOwner {
             domain: self.clone(),
-            state: Mutex::new(OwnerState {
+            state: Mutex::new_initialized(OwnerState {
                 region: descriptor.region,
                 kind: OwnerKind::Volume(access),
                 pending: 0,
@@ -583,7 +583,7 @@ impl AccessDomain {
             .map_err(|_| BlockError::NoMemory)?;
         let owner = Arc::new(AccessOwner {
             domain: self.clone(),
-            state: Mutex::new(OwnerState {
+            state: Mutex::new_initialized(OwnerState {
                 region: descriptor.region,
                 kind: OwnerKind::RawRead,
                 pending: 0,
@@ -607,7 +607,7 @@ impl AccessDomain {
             .map_err(|_| BlockError::NoMemory)?;
         let owner = Arc::new(AccessOwner {
             domain: self.clone(),
-            state: Mutex::new(OwnerState {
+            state: Mutex::new_initialized(OwnerState {
                 region,
                 kind: OwnerKind::Maintenance,
                 pending: 0,
@@ -636,7 +636,7 @@ impl AccessDomain {
             .map_err(|_| BlockError::NoMemory)?;
         let owner = Arc::new(AccessOwner {
             domain: self.clone(),
-            state: Mutex::new(OwnerState {
+            state: Mutex::new_initialized(OwnerState {
                 region,
                 kind: OwnerKind::CacheIo,
                 pending: 0,

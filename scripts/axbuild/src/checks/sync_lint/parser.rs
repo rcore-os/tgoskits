@@ -15,22 +15,32 @@ use syn::{
     visit::{self, Visit},
 };
 
-use super::rules::{AccessOrdering, AccessSummary, AnalysisResult, AtomicAccess, Finding, Rule};
+use super::{
+    locks::Policy,
+    rules::{AccessOrdering, AccessSummary, AnalysisResult, AtomicAccess, Finding, Rule},
+};
 
-fn file_findings(path: &Path) -> anyhow::Result<Vec<Finding>> {
+fn file_findings(path: &Path, policy: Option<&Policy>) -> anyhow::Result<Vec<Finding>> {
     let source =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     let syntax = syn::parse_file(&source)
         .with_context(|| format!("failed to parse Rust file {}", path.display()))?;
-    Ok(analyze_file(path, &source, &syntax).findings)
+    let mut findings = analyze_file(path, &source, &syntax).findings;
+    if let Some(policy) = policy {
+        policy.check(path, &syntax, &mut findings);
+    }
+    Ok(findings)
 }
 
-pub(super) fn files_findings(files: Vec<PathBuf>) -> anyhow::Result<Vec<Finding>> {
+pub(super) fn files_findings(
+    files: Vec<PathBuf>,
+    policy: Option<&Policy>,
+) -> anyhow::Result<Vec<Finding>> {
     let parallelism = thread::available_parallelism()
         .map_or(1, usize::from)
         .min(files.len());
     if parallelism <= 1 || files.len() <= 1 {
-        return files_findings_sequential(files);
+        return files_findings_sequential(files, policy);
     }
 
     let chunk_size = files.len().div_ceil(parallelism);
@@ -46,7 +56,7 @@ pub(super) fn files_findings(files: Vec<PathBuf>) -> anyhow::Result<Vec<Finding>
                 scope.spawn(move || {
                     let mut findings = Vec::new();
                     for file in chunk {
-                        findings.extend(file_findings(&file)?);
+                        findings.extend(file_findings(&file, policy)?);
                     }
                     Ok::<_, anyhow::Error>(findings)
                 })
@@ -74,10 +84,13 @@ pub(super) fn files_findings(files: Vec<PathBuf>) -> anyhow::Result<Vec<Finding>
     Ok(findings)
 }
 
-fn files_findings_sequential(files: Vec<PathBuf>) -> anyhow::Result<Vec<Finding>> {
+fn files_findings_sequential(
+    files: Vec<PathBuf>,
+    policy: Option<&Policy>,
+) -> anyhow::Result<Vec<Finding>> {
     let mut findings = Vec::new();
     for file in files {
-        findings.extend(file_findings(&file)?);
+        findings.extend(file_findings(&file, policy)?);
     }
     Ok(findings)
 }

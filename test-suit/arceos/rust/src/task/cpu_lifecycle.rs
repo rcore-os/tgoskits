@@ -463,7 +463,7 @@ fn dispatch_after_reonline() {
 fn exclusive_donor_keeps_its_lease() {
     use ax_task::{
         sched::{CpuId, DeadlineFlags, DeadlinePolicy, SchedulePolicy, lease_exclusive_cpu},
-        sync::{Mutex, TimedMutexExt},
+        sync::Mutex,
         thread::{TaskError, ThreadState, current},
         time::MonotonicDeadline,
     };

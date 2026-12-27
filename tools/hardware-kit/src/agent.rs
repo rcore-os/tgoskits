@@ -134,12 +134,11 @@ fn execute(
         }
         _ => Value::Null,
     };
-    let shell = request["action"] == "run" || args.get(1).is_some_and(|a| a == "qemu");
     let mut result = runs::start(
         ws,
         &args,
         &request,
-        shell.then_some(hub),
+        Some(hub),
         Some(reference.as_deref().unwrap_or_default()),
     )?;
     if let Some((plan, node)) = target {

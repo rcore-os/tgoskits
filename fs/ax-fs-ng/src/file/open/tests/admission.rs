@@ -91,7 +91,7 @@ fn prepare_is_read_only_and_admission_selects_the_exact_binding() {
         .unwrap();
     assert!(matches!(
         options.admit(existing, &AllowAllPolicy),
-        Err(WalkError::Changed)
+        Err(WalkError::Changed(_))
     ));
     assert!(
         opened
@@ -119,7 +119,7 @@ fn epoch_changes_are_rejected_before_mutation_and_admitted_io_does_not_rewalk() 
     .unwrap();
     assert!(matches!(
         options.admit(missing, &AllowAllPolicy),
-        Err(WalkError::Changed)
+        Err(WalkError::Changed(_))
     ));
     assert!(matches!(fs.resolve("missing"), Err(VfsError::NotFound)));
 
@@ -845,6 +845,9 @@ impl NodeOps for CompletionFaultDir {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         self.node.update_metadata(update)
     }
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock> {
+        self.node.metadata_lock()
+    }
     fn filesystem(&self) -> &dyn FilesystemOps {
         self.fs.as_ref()
     }
@@ -1227,4 +1230,646 @@ fn mount_lease_outlives_backend_close_callbacks() {
     drop(file);
     assert_eq!(*observed.lock().unwrap(), Some(Err(VfsError::ResourceBusy)));
     assert_eq!(root.unmount(), Ok(()));
+}
+
+#[test]
+fn unrestricted_operations_fall_back_under_sustained_epoch_churn() {
+    use core::cell::Cell;
+
+    let root = crate::test_memory::isolated_root();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
+    let existing = dir.create("target", CreateSpec::Regular, attr).unwrap();
+    root.create(
+        "link",
+        CreateSpec::Symlink {
+            target: "dir/target",
+        },
+        attr,
+    )
+    .unwrap();
+    let fs = FsContext::new(root.clone()).unwrap();
+
+    // Advance the global domain epoch whenever policy is invoked outside a
+    // writer gate (strictly > 8 consecutive publications across these calls).
+    // `create_checked_in`/`unlink_checked_in` also recheck held objects inside
+    // `NamespaceWrite` (where `namespace_epoch` is odd) and must not reenter.
+    struct ChurnPolicy {
+        bumps: Cell<usize>,
+        require_unlocked: bool,
+    }
+    impl AccessPolicy for ChurnPolicy {
+        fn check_access(&self, loc: &Location, _: NodePermission) -> VfsResult<()> {
+            let domain = loc.mountpoint().domain();
+            let writer_active = domain.namespace_epoch() & 1 != 0;
+            if self.require_unlocked {
+                assert!(
+                    !writer_active,
+                    "open/walk policy must never run while NamespaceWrite is held"
+                );
+            }
+            if !writer_active {
+                self.bumps.set(self.bumps.get() + 1);
+                drop(domain.write_namespace());
+            }
+            Ok(())
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+
+    struct ChurnResolver {
+        calls: usize,
+    }
+    impl LinkResolver for ChurnResolver {
+        fn resolve_link(
+            &mut self,
+            loc: &Location,
+        ) -> VfsResult<crate::fs_core::walk::FollowTarget> {
+            self.calls += 1;
+            let domain = loc.mountpoint().domain();
+            assert_eq!(
+                domain.namespace_epoch() & 1,
+                0,
+                "resolver must never run while NamespaceWrite is held"
+            );
+            drop(domain.write_namespace());
+            Ok(crate::fs_core::walk::FollowTarget::Path(
+                "dir/target".into(),
+            ))
+        }
+    }
+
+    let open_policy = ChurnPolicy {
+        bumps: Cell::new(0),
+        require_unlocked: true,
+    };
+    let mutation_policy = ChurnPolicy {
+        bumps: Cell::new(0),
+        require_unlocked: false,
+    };
+    let mut create_opts = regular_create();
+    create_opts.user = Some((0, 0));
+
+    // Ordinary open(O_CREAT) must fall back to guarded mode and succeed.
+    let ControlFlow::Continue((opened, created)) = create_opts
+        .open_with_options_and_status(
+            &fs,
+            "dir/created",
+            &open_policy,
+            ResolveFlags::empty(),
+            fs.link_resolver().as_mut(),
+        )
+        .unwrap();
+    assert!(created);
+    let created_loc = opened.into_file().unwrap().location().clone();
+    assert!(created_loc.ptr_eq(&dir.lookup_no_follow("created").unwrap()));
+
+    // Ordinary open of existing file must succeed under continuous epoch churn.
+    let ControlFlow::Continue((opened_existing, created_existing)) = create_opts
+        .open_with_options_and_status(
+            &fs,
+            "dir/created",
+            &open_policy,
+            ResolveFlags::empty(),
+            fs.link_resolver().as_mut(),
+        )
+        .unwrap();
+    assert!(!created_existing);
+    assert!(
+        opened_existing
+            .into_file()
+            .unwrap()
+            .location()
+            .ptr_eq(&created_loc)
+    );
+
+    // Ordinary directory mutations (create_dir, remove_file, remove_dir) must not
+    // leak WouldBlock under sustained unrelated epoch churn.
+    let sub = fs
+        .create_dir(
+            "dir/sub",
+            NodePermission::from_bits_truncate(0o755),
+            0,
+            0,
+            &mutation_policy,
+        )
+        .unwrap();
+    assert!(sub.ptr_eq(&dir.lookup_no_follow("sub").unwrap()));
+    fs.remove_file("dir/created", &mutation_policy).unwrap();
+    fs.remove_dir("dir/sub", &mutation_policy).unwrap();
+    assert!(matches!(
+        dir.lookup_no_follow("created"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(matches!(
+        dir.lookup_no_follow("sub"),
+        Err(VfsError::NotFound)
+    ));
+
+    // Unrestricted resolve and symlink resolution from cwd must succeed.
+    let mut resolver = ChurnResolver { calls: 0 };
+    let found = fs
+        .resolve_with_options("link", ResolveFlags::empty(), &mut resolver)
+        .unwrap();
+    assert!(found.ptr_eq(&existing));
+    let link_loc = root.lookup_no_follow("link").unwrap();
+    let mut followed = 0;
+    let resolved_link = fs
+        .try_resolve_symlink_checked(link_loc, &mut followed, |loc| {
+            open_policy.check_access(loc, NodePermission::OTHER_EXEC)
+        })
+        .unwrap();
+    assert!(resolved_link.ptr_eq(&existing));
+
+    // Confirm >8 epoch bumps actually occurred across these calls.
+    assert!(open_policy.bumps.get() + mutation_policy.bumps.get() > 8);
+
+    // Non-scoped restriction flags (NO_SYMLINKS / NO_MAGICLINKS / NO_XDEV) must
+    // also fall back to guarded mode under unrelated epoch churn while still
+    // enforcing their path restrictions.
+    let mount_at = root.create("mnt", CreateSpec::Directory, attr).unwrap();
+    let mounted = mount_at
+        .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
+        .unwrap()
+        .root_location();
+    mounted.create("inside", CreateSpec::Regular, attr).unwrap();
+    let mut non_scoped_opts = OpenOptions::new();
+    non_scoped_opts.read(true).direct(true);
+    let ControlFlow::Continue(opened_non_scoped) = non_scoped_opts
+        .open_with_options(
+            &fs,
+            "dir/target",
+            &open_policy,
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_XDEV,
+            fs.link_resolver().as_mut(),
+        )
+        .unwrap();
+    assert!(
+        opened_non_scoped
+            .into_file()
+            .unwrap()
+            .location()
+            .ptr_eq(&existing)
+    );
+    assert!(matches!(
+        non_scoped_opts.open_with_options(
+            &fs,
+            "link",
+            &open_policy,
+            ResolveFlags::NO_SYMLINKS,
+            fs.link_resolver().as_mut(),
+        ),
+        Err(VfsError::FilesystemLoop)
+    ));
+    assert!(matches!(
+        non_scoped_opts.open_with_options(
+            &fs,
+            "mnt/inside",
+            &open_policy,
+            ResolveFlags::NO_XDEV,
+            fs.link_resolver().as_mut(),
+        ),
+        Err(VfsError::CrossesDevices)
+    ));
+
+    // Scoped flags (BENEATH / IN_ROOT) must still reject concurrent epoch
+    // changes on attempt 1 rather than relaxing containment proofs.
+    let mut follow_opts = create_opts.clone();
+    follow_opts.no_follow = false;
+    let mut restricted_resolver = ChurnResolver { calls: 0 };
+    assert!(matches!(
+        follow_opts.open_with_options(
+            &fs,
+            "link",
+            &AllowAllPolicy,
+            ResolveFlags::BENEATH,
+            &mut restricted_resolver,
+        ),
+        Err(VfsError::WouldBlock)
+    ));
+    assert_eq!(restricted_resolver.calls, 1);
+}
+
+#[test]
+fn guarded_open_create_handles_concurrent_same_slot_install() {
+    use core::cell::Cell;
+
+    let root = crate::test_memory::isolated_root();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
+    let fs = FsContext::new(root).unwrap();
+
+    // Force optimistic attempts to fail by bumping the epoch on the first two
+    // write checks, then install the target file on the third (guarded) write
+    // check right before admit acquires write_namespace().
+    struct RaceCreatePolicy {
+        write_checks: Cell<usize>,
+        name: &'static str,
+        installed: Mutex<Option<Location>>,
+    }
+    impl AccessPolicy for RaceCreatePolicy {
+        fn check_access(&self, loc: &Location, required: NodePermission) -> VfsResult<()> {
+            let domain = loc.mountpoint().domain();
+            assert_eq!(
+                domain.namespace_epoch() & 1,
+                0,
+                "open admission policy must run outside NamespaceWrite"
+            );
+            if required.contains(NodePermission::OTHER_WRITE) {
+                let n = self.write_checks.get() + 1;
+                self.write_checks.set(n);
+                if n <= 2 {
+                    drop(domain.write_namespace());
+                } else if n == 3 {
+                    let created = loc
+                        .create(
+                            self.name,
+                            CreateSpec::Regular,
+                            CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+                        )
+                        .unwrap();
+                    *self.installed.lock().unwrap() = Some(created);
+                }
+            } else if required.contains(NodePermission::OTHER_READ) {
+                // Keep bumping the epoch during existing-file admission too so
+                // guarded mode is proven to admit the racing file without
+                // requiring an unchanged global epoch.
+                drop(domain.write_namespace());
+            }
+            Ok(())
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+
+    let mut options = regular_create();
+    options.user = Some((0, 0));
+
+    let race_open = RaceCreatePolicy {
+        write_checks: Cell::new(0),
+        name: "raced",
+        installed: Mutex::new(None),
+    };
+    let ControlFlow::Continue((opened, created)) = options
+        .open_with_options_and_status(
+            &fs,
+            "dir/raced",
+            &race_open,
+            ResolveFlags::empty(),
+            fs.link_resolver().as_mut(),
+        )
+        .unwrap();
+    assert!(!created);
+    let raced_loc = race_open.installed.lock().unwrap().clone().unwrap();
+    assert!(opened.into_file().unwrap().location().ptr_eq(&raced_loc));
+    assert!(dir.lookup_no_follow("raced").unwrap().ptr_eq(&raced_loc));
+
+    let mut excl = options.clone();
+    excl.create_new(true);
+    let race_excl = RaceCreatePolicy {
+        write_checks: Cell::new(0),
+        name: "raced-excl",
+        installed: Mutex::new(None),
+    };
+    assert!(matches!(
+        excl.open_with_options_and_status(
+            &fs,
+            "dir/raced-excl",
+            &race_excl,
+            ResolveFlags::empty(),
+            fs.link_resolver().as_mut(),
+        ),
+        Err(VfsError::AlreadyExists)
+    ));
+
+    // Guarded O_CREAT racing with a concurrent mkdir (even mode 0o555) must
+    // return EISDIR rather than spurious EACCES or ENOENT.
+    struct RaceDirPolicy {
+        write_checks: Cell<usize>,
+    }
+    impl AccessPolicy for RaceDirPolicy {
+        fn check_access(&self, loc: &Location, required: NodePermission) -> VfsResult<()> {
+            if required.contains(NodePermission::OTHER_WRITE) {
+                let n = self.write_checks.get() + 1;
+                self.write_checks.set(n);
+                if n <= 2 {
+                    drop(loc.mountpoint().domain().write_namespace());
+                } else if n == 3 {
+                    loc.create(
+                        "raced-dir",
+                        CreateSpec::Directory,
+                        CreateAttr::new(NodePermission::from_bits_truncate(0o555), 0, 0),
+                    )
+                    .unwrap();
+                }
+            }
+            Ok(())
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+    let race_dir = RaceDirPolicy {
+        write_checks: Cell::new(0),
+    };
+    assert!(matches!(
+        options.open_with_options_and_status(
+            &fs,
+            "dir/raced-dir",
+            &race_dir,
+            ResolveFlags::empty(),
+            fs.link_resolver().as_mut(),
+        ),
+        Err(VfsError::IsADirectory)
+    ));
+
+    // Guarded O_CREAT that observes an existing directory which is then
+    // concurrently removed before admission must retry via SlotRace and create
+    // the file rather than returning a spurious ENOENT.
+    let doomed = dir
+        .create("doomed-dir", CreateSpec::Directory, attr)
+        .unwrap();
+    let mut prepared_doomed = prepare(&fs, &options, "dir/doomed-dir");
+    assert!(matches!(&prepared_doomed.target, WalkTarget::Existing(loc) if loc.ptr_eq(&doomed)));
+    prepared_doomed.epoch = None;
+    dir.unlink("doomed-dir", true).unwrap();
+    assert!(matches!(
+        options.admit(prepared_doomed, &AllowAllPolicy),
+        Err(WalkError::Changed(
+            crate::fs_core::walk::ChangeReason::SlotRace
+        ))
+    ));
+}
+
+#[test]
+fn optimistic_and_guarded_admission_match_on_type_and_permission_errors() {
+    let root = crate::test_memory::isolated_root();
+    let dir_attr = CreateAttr::new(NodePermission::from_bits_truncate(0o555), 0, 0);
+    let file_attr = CreateAttr::new(NodePermission::from_bits_truncate(0o000), 0, 0);
+    root.create("rodir", CreateSpec::Directory, dir_attr)
+        .unwrap();
+    root.create("noaccess", CreateSpec::Regular, file_attr)
+        .unwrap();
+    let fs = FsContext::new(root).unwrap();
+
+    struct ModePolicy {
+        churn_epoch: bool,
+        uid: u32,
+    }
+    impl AccessPolicy for ModePolicy {
+        fn check_access(&self, loc: &Location, required: NodePermission) -> VfsResult<()> {
+            if self.churn_epoch {
+                drop(loc.mountpoint().domain().write_namespace());
+            }
+            credentials(self.uid, self.uid, &[]).check_access(loc, required)
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+
+    let mut creat_wronly = OpenOptions::new();
+    creat_wronly.write(true).create(true).direct(true);
+    let mut wronly = OpenOptions::new();
+    wronly.write(true).direct(true);
+    let mut rdonly_trunc = OpenOptions::new();
+    rdonly_trunc.read(true).truncate(true).direct(true);
+    let mut dir_only = OpenOptions::new();
+    dir_only.read(true).directory(true).direct(true);
+    let mut rdonly = OpenOptions::new();
+    rdonly.read(true).direct(true);
+
+    for (path, opts, expected) in [
+        ("rodir", &creat_wronly, VfsError::IsADirectory),
+        ("rodir", &wronly, VfsError::IsADirectory),
+        ("rodir", &rdonly_trunc, VfsError::IsADirectory),
+        ("noaccess", &dir_only, VfsError::NotADirectory),
+        ("noaccess", &rdonly, VfsError::PermissionDenied),
+    ] {
+        let opt_err = opts
+            .open_with_credentials(
+                &fs,
+                path,
+                &ModePolicy {
+                    churn_epoch: false,
+                    uid: 1000,
+                },
+            )
+            .err();
+        let guarded_err = opts
+            .open_with_credentials(
+                &fs,
+                path,
+                &ModePolicy {
+                    churn_epoch: true,
+                    uid: 1000,
+                },
+            )
+            .err();
+        assert_eq!(opt_err, Some(expected), "optimistic {path}");
+        assert_eq!(guarded_err, Some(expected), "guarded {path}");
+    }
+}
+
+#[test]
+fn missing_slot_race_on_readonly_or_unwritable_parent_admits_existing_entry() {
+    let root = crate::test_memory::isolated_root();
+    let dir_attr = CreateAttr::new(NodePermission::from_bits_truncate(0o555), 0, 0);
+    let file_attr = CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0);
+    let dir = root
+        .create("unwritable", CreateSpec::Directory, dir_attr)
+        .unwrap();
+    let fs = FsContext::new(root.clone()).unwrap();
+
+    let mut options = OpenOptions::new();
+    options.read(true).create(true).direct(true);
+    let mut prepared = prepare(&fs, &options, "unwritable/slot");
+    // Simulate a guarded admission where the slot was created concurrently
+    // after prepare observed Missing.
+    prepared.epoch = None;
+    let created = dir.create("slot", CreateSpec::Regular, file_attr).unwrap();
+
+    // Non-owner has no WRITE on `dir`, yet opening the now-existing file with
+    // O_CREAT|O_RDONLY must succeed rather than failing with EACCES.
+    let unprivileged = credentials(2000, 2000, &[]);
+    let ControlFlow::Continue(admitted) = options.admit(prepared, &unprivileged).unwrap();
+    assert!(!admitted.newly_created);
+    assert!(admitted.pin.location().ptr_eq(&created));
+
+    // On a read-only mount, O_CREAT|O_RDONLY on a raced existing file still
+    // succeeds, and O_CREAT|O_EXCL returns EEXIST instead of EROFS/EACCES.
+    let ro_mount_at = root
+        .create(
+            "romnt",
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+        )
+        .unwrap();
+    let ro_root = ro_mount_at
+        .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
+        .unwrap()
+        .root_location();
+    let mut prepared_ro = prepare(&fs, &options, "romnt/slot");
+    let mut prepared_excl = prepare(&fs, &options, "romnt/slot");
+    assert!(matches!(prepared_ro.target, WalkTarget::Missing { .. }));
+    assert!(matches!(prepared_excl.target, WalkTarget::Missing { .. }));
+    prepared_ro.epoch = None;
+    prepared_excl.epoch = None;
+    let ro_file = ro_root
+        .create("slot", CreateSpec::Regular, file_attr)
+        .unwrap();
+    ro_root.mountpoint().set_readonly(true).unwrap();
+
+    let ControlFlow::Continue(admitted_ro) = options.admit(prepared_ro, &unprivileged).unwrap();
+    assert!(!admitted_ro.newly_created);
+    assert!(admitted_ro.pin.location().ptr_eq(&ro_file));
+
+    let mut excl = options.clone();
+    excl.create_new(true);
+    assert!(matches!(
+        excl.admit(prepared_excl, &unprivileged),
+        Err(WalkError::Failure(VfsError::AlreadyExists))
+    ));
+}
+
+#[test]
+fn guarded_retries_are_bounded_and_unrecoverable_states_terminate_immediately() {
+    use core::cell::Cell;
+
+    let root = crate::test_memory::isolated_root();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
+    let fs = FsContext::new(root.clone()).unwrap();
+
+    // Continuously force a same-slot symlink race in guarded mode:
+    // - On each parent WRITE check for `dir/raced`, install a symlink `raced -> absent`.
+    // - When re-walk follows `raced`, delete `raced` and resolve to `"raced"` so the
+    //   next step observes Missing again and re-enters the race.
+    // Bounded retries must terminate with WouldBlock instead of spinning forever.
+    struct PerpetualSlotRacePolicy {
+        write_checks: Cell<usize>,
+    }
+    impl AccessPolicy for PerpetualSlotRacePolicy {
+        fn check_access(&self, loc: &Location, required: NodePermission) -> VfsResult<()> {
+            if required.contains(NodePermission::OTHER_WRITE) {
+                let n = self.write_checks.get() + 1;
+                self.write_checks.set(n);
+                if n <= 2 {
+                    drop(loc.mountpoint().domain().write_namespace());
+                } else {
+                    loc.create(
+                        "raced",
+                        CreateSpec::Symlink { target: "absent" },
+                        CreateAttr::new(NodePermission::from_bits_truncate(0o777), 0, 0),
+                    )
+                    .unwrap();
+                }
+            }
+            Ok(())
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+
+    struct ClearOnFollowResolver {
+        dir: Location,
+        calls: usize,
+    }
+    impl LinkResolver for ClearOnFollowResolver {
+        fn resolve_link(&mut self, _: &Location) -> VfsResult<crate::fs_core::walk::FollowTarget> {
+            self.calls += 1;
+            self.dir.unlink("raced", false).unwrap();
+            Ok(crate::fs_core::walk::FollowTarget::Path("raced".into()))
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true).create(true).direct(true);
+    let policy = PerpetualSlotRacePolicy {
+        write_checks: Cell::new(0),
+    };
+    let mut resolver = ClearOnFollowResolver {
+        dir: dir.clone(),
+        calls: 0,
+    };
+    assert!(matches!(
+        options.open_with_options(
+            &fs,
+            "dir/raced",
+            &policy,
+            ResolveFlags::empty(),
+            &mut resolver
+        ),
+        Err(VfsError::WouldBlock)
+    ));
+    // 2 optimistic attempts + 8 bounded guarded attempts = 10 total write checks.
+    assert_eq!(policy.write_checks.get(), 10);
+
+    // Normal unmount must fail guarded resolution/mutation immediately with
+    // NotFound, while lazy unmount keeps an already-held detached mount usable.
+    let mnt_normal = root
+        .create("mnt-normal", CreateSpec::Directory, attr)
+        .unwrap();
+    let normal_root = mnt_normal
+        .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
+        .unwrap()
+        .root_location();
+    normal_root.create("f", CreateSpec::Regular, attr).unwrap();
+    normal_root.unmount().unwrap();
+    let unmounted_read = root.mountpoint().domain().read_namespace();
+    assert_eq!(
+        normal_root.validate_namespace_origin_in(unmounted_read.access()),
+        Err(VfsError::NotFound)
+    );
+    drop(unmounted_read);
+    let mut unmounted_write = root.mountpoint().domain().write_namespace();
+    assert!(matches!(
+        normal_root.create_checked_in(
+            &mut unmounted_write,
+            "new",
+            CreateSpec::Regular,
+            attr,
+            &AllowAllPolicy
+        ),
+        Err(VfsError::NotFound)
+    ));
+    drop(unmounted_write);
+
+    let mnt_lazy = root
+        .create("mnt-lazy", CreateSpec::Directory, attr)
+        .unwrap();
+    let lazy_root = mnt_lazy
+        .mount(&crate::test_memory::tmpfs_in(root.mountpoint().domain()))
+        .unwrap()
+        .root_location();
+    let lazy_fs = FsContext::new(root)
+        .unwrap()
+        .with_current_dir(lazy_root.clone())
+        .unwrap();
+    lazy_root.detach_mount().unwrap();
+    // Detached mount remains usable through an already-held FsContext.
+    assert!(
+        options
+            .open_with_credentials(&lazy_fs, "lazy-file", &AllowAllPolicy)
+            .is_ok()
+    );
 }

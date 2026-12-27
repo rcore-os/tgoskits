@@ -148,6 +148,7 @@ fn prepare_vm(policy: SchedulePolicy, bridge: Arc<Bridge>) -> Result<VmCreatePla
         images: Arc::new(Images),
         vcpu_schedule_policy: policy,
         cpu_freq_backend: None,
+        native_power_reservation: None,
     })
 }
 
@@ -172,7 +173,7 @@ struct Queues {
 
 impl Bridge {
     fn new() -> Self {
-        Self(RawSpinLock::new(Queues {
+        Self(RawSpinLock::new_initialized(Queues {
             to_guest: VecDeque::with_capacity(RX_CAPACITY),
             from_guest: Vec::with_capacity(TX_CAPACITY),
             overflow: false,

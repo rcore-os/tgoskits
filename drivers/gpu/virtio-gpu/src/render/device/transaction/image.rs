@@ -1,6 +1,6 @@
 //! DMA-backed primary image import and upload lifetime.
 
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec::Vec};
 use core::num::NonZeroUsize;
 
 use dma_api::{DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaError, DmaMapping};
@@ -440,7 +440,7 @@ impl Engine {
 pub(super) struct UploadLease {
     access: DmaAccessId,
     pub(super) resource: u64,
-    pub(super) memory: Option<BlobMemory>,
+    pub(super) attachment: Option<(u32, Vec<BlobMemory>)>,
 }
 
 impl UploadLease {
@@ -459,40 +459,41 @@ impl UploadLease {
         Ok(Self {
             access,
             resource,
-            memory: None,
+            attachment: None,
         })
     }
 
-    pub(super) fn begin_imported(
+    pub(super) fn begin_transient(
+        destination: u32,
         pool: &mut DmaAccessPool,
         resource: u64,
         mapping: &DmaMapping,
         byte_len: usize,
     ) -> Result<Self, DisplayError> {
-        let length = u32::try_from(byte_len).map_err(|_| DisplayError::InvalidImage)?;
         let access = pool
             .begin_access(mapping, DmaDirection::ToDevice)
             .map_err(map_access_error)?;
-        if let Ok([segment]) = pool.segments(&access)
-            && segment.len.get() >= byte_len
-            && segment
-                .addr
-                .as_u64()
-                .checked_add(u64::from(length))
-                .is_some()
-        {
-            return Ok(Self {
+        let entries = pool
+            .segments(&access)
+            .map_err(map_access_error)
+            .and_then(|segments| {
+                super::super::backing_entries(segments, byte_len).map_err(|error| match error {
+                    crate::render::GpuError::OutOfMemory => DisplayError::OutOfMemory,
+                    _ => DisplayError::InvalidImage,
+                })
+            });
+        match entries {
+            Ok(entries) => Ok(Self {
                 access,
                 resource,
-                memory: Some(BlobMemory {
-                    paddr: segment.addr.as_u64(),
-                    length,
-                }),
-            });
+                attachment: Some((destination, entries)),
+            }),
+            Err(error) => {
+                // SAFETY: this new lease has not been published to the device.
+                unsafe { pool.retire_after_stop(&access) }.map_err(map_access_error)?;
+                Err(error)
+            }
         }
-        // SAFETY: this new lease has not been published to the device.
-        unsafe { pool.retire_after_stop(&access) }.map_err(map_access_error)?;
-        Err(DisplayError::InvalidImage)
     }
 
     /// # Safety

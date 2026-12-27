@@ -150,6 +150,13 @@ pub trait FilesystemOps: Send + Sync {
     }
 
     /// Flushes and shuts down the filesystem before its backing device becomes unavailable.
+    ///
+    /// Device-backed implementations must exclude new operations, drain
+    /// admitted ones (including cached mutations), complete internal writeback
+    /// and stop their workers before returning success. The default is for
+    /// backends with no independent I/O lifetime. On error the owner retains
+    /// this instance and its backing resources; retry must not repeat an
+    /// irreversible clean publication. This is not an ordinary unmount.
     fn shutdown(&self) -> VfsResult<()> {
         self.flush()
     }
@@ -298,17 +305,17 @@ impl FilesystemMountState {
             id,
             domain: domain.clone(),
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
-            write_policy: RawSpinLock::new(FilesystemWritePolicy {
+            write_policy: RawSpinLock::new_initialized(FilesystemWritePolicy {
                 readonly,
                 namespace_writers: 0,
                 reconfiguring: false,
             }),
             root_inode: None,
             policy: FilesystemMountPolicy::default(),
-            extensions: RawSpinLock::new(TypeMap::new()),
-            reconfiguration: ax_sync::Mutex::new(()),
+            extensions: RawSpinLock::new_initialized(TypeMap::new()),
+            reconfiguration: ax_sync::Mutex::new_initialized(()),
             _instance_lease: lease,
-            device: RawSpinLock::new(None),
+            device: RawSpinLock::new_initialized(None),
             cache: ax_sync::Mutex::default(),
         }
     }

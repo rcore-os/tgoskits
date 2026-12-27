@@ -207,12 +207,14 @@ impl RootCandidate {
 /// A disk root and its additional partition mounts prepared without changing the active root.
 /// Dropping it leaves the current root and its namespace untouched.
 pub struct PreparedRoot {
-    filesystem: axfs_ng_vfs::Filesystem,
+    owners: Vec<axfs_ng_vfs::Filesystem>,
     context: crate::highlevel::FsContext,
     source: String,
     selected: DiscoveredDisk,
     #[cfg(axtest)]
     selected_partition: Option<usize>,
+    // Release admission last, including on cancellation and pivot failure.
+    publication: crate::mounts::Publication<'static>,
 }
 
 impl PreparedRoot {
@@ -228,6 +230,12 @@ impl PreparedRoot {
         plan: &MigrationPlan,
     ) -> axfs_ng_vfs::VfsResult<MigrationReport> {
         plan.execute(source, &self.context)
+    }
+
+    fn retain_mounts(&self) {
+        for owner in &self.owners {
+            self.publication.retain(owner);
+        }
     }
 
     /// Publishes this filesystem and detaches the previous root.
@@ -256,11 +264,16 @@ impl PreparedRoot {
             new_root = match context_guard.pivot_root(candidate.clone(), candidate.clone()) {
                 Ok(root) => root,
                 Err(error) => {
-                    candidate.detach_mount()?;
+                    if let Err(detach_error) = candidate.detach_mount() {
+                        // A failed rollback left the bound tree published.
+                        self.retain_mounts();
+                        return Err(detach_error);
+                    }
                     return Err(error);
                 }
             };
         }
+        self.retain_mounts();
         crate::highlevel::FsContext::propagate_pivot_root(
             #[cfg(feature = "vfs")]
             &namespace,
@@ -268,7 +281,6 @@ impl PreparedRoot {
             &new_root,
         );
         old_root.detach_mount()?;
-        crate::register_mounted_filesystem(self.filesystem.clone());
         let root_device = RootBlockDevice {
             identity: Arc::new(self.selected.identity.clone()),
             handle: Arc::downgrade(&self.selected.handle),
@@ -448,6 +460,7 @@ fn prepare_root(
     bootargs: Option<&str>,
     automatic: AutomaticFilesystems,
 ) -> axfs_ng_vfs::VfsResult<PreparedRoot> {
+    let publication = crate::mounts::registry().begin()?;
     let request = RootRequest::parse_bootargs(bootargs)?;
     let selector = request.as_ref().map(|request| &request.selector);
     let action = request.as_ref().map_or_else(
@@ -526,6 +539,9 @@ fn prepare_root(
             )?
         }
     };
+    // A grown root bypasses normal volume construction. Register it before
+    // any children, but keep strong shutdown ownership local until pivot.
+    publication.track(&filesystem);
     let context = crate::highlevel::FsContext::new(
         axfs_ng_vfs::Mountpoint::new_root_with_device_source(&filesystem, root_device, &source)
             .root_location(),
@@ -533,12 +549,20 @@ fn prepare_root(
     if action == RootAction::MountReadOnly {
         context.root_dir().mountpoint().set_readonly(true)?;
     }
-    mount_additional_partitions(context.root_dir(), &selected, selected_partition, automatic);
+    let mut owners = alloc::vec![filesystem];
+    mount_additional_partitions(
+        context.root_dir(),
+        &selected,
+        selected_partition,
+        automatic,
+        &mut owners,
+    );
     for disk in &disks {
-        mount_additional_partitions(context.root_dir(), disk, None, automatic);
+        mount_additional_partitions(context.root_dir(), disk, None, automatic, &mut owners);
     }
     Ok(PreparedRoot {
-        filesystem,
+        owners,
+        publication,
         context,
         source,
         selected,
@@ -938,10 +962,8 @@ mod tests {
     #[cfg(feature = "native-block")]
     use super::probe::{axtest_protected_regions, collect_partitions, read_filesystem_uuid};
     use super::{
-        automount::{mount_additional_filesystem, mount_path_for_partition},
-        cmdline::parse_sd_like,
-        probe::collect_device_root_candidates,
-        selector::select_default_root,
+        automount::mount_path_for_partition, cmdline::parse_sd_like,
+        probe::collect_device_root_candidates, selector::select_default_root,
     };
     use crate::block::FsBlockDevice;
     #[cfg(feature = "native-block")]
@@ -960,17 +982,17 @@ mod tests {
         }
     }
 
-    use core::{any::Any, time::Duration};
+    use core::any::Any;
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, Filesystem, FilesystemOps,
-        Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps, StatFs, VfsResult,
-        WeakDirEntry,
+        DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileTime, Filesystem,
+        FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps,
+        StatFs, VfsResult, WeakDirEntry,
     };
     use rdif_block::DeviceInfo;
 
     use super::*;
-    use crate::{BlockError, BlockResult, mounts::shutdown_registered_filesystems};
+    use crate::{BlockError, BlockResult, mounts::MountRegistry};
 
     #[test]
     fn initramfs_selection_follows_pid1_and_explicit_root_rules() {
@@ -1074,16 +1096,17 @@ mod tests {
 
     impl ReadonlyFs {
         fn new(userdata_kind: Option<NodeType>) -> Arc<Self> {
-            Self::new_with_options(userdata_kind, None, None)
+            Self::new_with_options(crate::filesystem_domain(), userdata_kind, None, None)
         }
 
         fn new_with_options(
+            domain: &Arc<axfs_ng_vfs::VfsDomain>,
             userdata_kind: Option<NodeType>,
             shutdown_name: Option<&'static str>,
             shutdown_log: Option<Arc<std::sync::Mutex<Vec<&'static str>>>>,
         ) -> Arc<Self> {
             let fs = Arc::new(Self {
-                domain: crate::filesystem_domain().clone(),
+                domain: domain.clone(),
                 root: std::sync::OnceLock::new(),
                 userdata_kind,
                 shutdown_name,
@@ -1103,10 +1126,11 @@ mod tests {
         }
 
         fn new_with_shutdown_log(
+            domain: &Arc<axfs_ng_vfs::VfsDomain>,
             name: &'static str,
             shutdown_log: Arc<std::sync::Mutex<Vec<&'static str>>>,
         ) -> Arc<Self> {
-            Self::new_with_options(None, Some(name), Some(shutdown_log))
+            Self::new_with_options(domain, None, Some(name), Some(shutdown_log))
         }
     }
 
@@ -1167,9 +1191,9 @@ mod tests {
                 block_size: 0,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 
@@ -1268,9 +1292,9 @@ mod tests {
                 block_size: 0,
                 blocks: 0,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime: FileTime::ZERO,
+                mtime: FileTime::ZERO,
+                ctime: FileTime::ZERO,
             })
         }
 
@@ -1830,47 +1854,37 @@ mod tests {
         );
     }
 
-    /// Clears the process-global mount registry when it goes out of scope.
-    ///
-    /// That registry is a singleton for the whole test binary, so a failed
-    /// assertion must not leave this test's filesystems registered for whichever
-    /// test runs next.
-    struct MountedRegistryGuard;
-
-    impl Drop for MountedRegistryGuard {
-        fn drop(&mut self) {
-            crate::mounts::clear_registered_filesystems_for_test();
-        }
-    }
-
     #[test]
     fn shutdown_closes_root_and_additional_mounts_in_reverse_order() {
-        // The cache tests share the process-global page provider and cache
-        // registry, so hold that lock while the busy entry below is live.
         crate::os::memory::test_support::with_test_page_provider(true, |_| {
-            // An unrelated, mapped, dirty cache entry that refuses writeback.
-            // The global cache flush in `shutdown_filesystems` reports it as
-            // `ResourceBusy`, which must not stop the registered filesystems
-            // from shutting down in reverse order.
-            #[cfg(feature = "vfs")]
-            let _unrelated_busy = crate::file::BusyDirtyCachedFile::new();
-
+            // Never close the singleton domain used by parallel tests.
+            let registry = Arc::new(MountRegistry::new());
+            let domain = axfs_ng_vfs::VfsDomain::with_mount_admission(Some(registry.clone()));
             let shutdown_log = Arc::new(std::sync::Mutex::new(Vec::new()));
             let root_fs = Filesystem::new(
-                crate::filesystem_domain(),
-                ReadonlyFs::new_with_shutdown_log("root", shutdown_log.clone()),
+                &domain,
+                ReadonlyFs::new_with_shutdown_log(&domain, "root", shutdown_log.clone()),
             );
             let additional_fs = Filesystem::new(
-                crate::filesystem_domain(),
-                ReadonlyFs::new_with_shutdown_log("additional", shutdown_log.clone()),
+                &domain,
+                ReadonlyFs::new_with_shutdown_log(&domain, "additional", shutdown_log.clone()),
             );
-
-            let _registry_guard = MountedRegistryGuard;
-            let root = crate::finish_filesystem_init(root_fs, "test-root");
-            let mountpoint = ensure_mountpoint_dir_result(&root, "/userdata").unwrap();
-
-            mount_additional_filesystem(&mountpoint, &additional_fs).unwrap();
-            shutdown_registered_filesystems().unwrap();
+            let context = crate::mount_initial_filesystem(&domain, &root_fs, "test-root").unwrap();
+            let mountpoint = ensure_mountpoint_dir_result(context.root_dir(), "/userdata").unwrap();
+            #[cfg(feature = "vfs")]
+            {
+                let _busy = crate::file::BusyDirtyCachedFile::new();
+                assert_eq!(
+                    registry.shutdown(crate::prepare_shutdown),
+                    Err(VfsError::ResourceBusy)
+                );
+                assert!(shutdown_log.lock().unwrap().is_empty());
+            }
+            mountpoint.mount(&additional_fs).unwrap();
+            drop((root_fs, additional_fs));
+            // Other tests may own unrelated busy mappings. Exercise the
+            // ordered close independently of the process-wide cache here.
+            registry.shutdown(|| Ok(())).unwrap();
 
             assert_eq!(
                 shutdown_log.lock().unwrap().as_slice(),

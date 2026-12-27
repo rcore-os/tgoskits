@@ -1,52 +1,63 @@
-//! Kani harness for the three twelve-byte extent records: each decodes from its first twelve
-//! bytes and no others. Behind `#[cfg(kani)]`, so only `cargo kani` compiles it.
+//! Verus specifications for extent record decoding.
 
-use super::*;
+use vstd::prelude::*;
 
-/// **The extent header, extent and extent index decode from any slice of at least twelve bytes
-/// without panicking, and read only those twelve bytes**: a slice with four more arbitrary bytes
-/// after the same twelve decodes to the same fields.
-#[kani::proof]
-fn extent_records_decode_reads_only_twelve_bytes() {
-    let record: [u8; 12] = kani::any();
-    let mut longer = [0u8; 16];
-    longer[..12].copy_from_slice(&record);
-    longer[12..].copy_from_slice(&kani::any::<[u8; 4]>());
+#[cfg(verus_only)]
+use super::{Ext4Extent, Ext4ExtentHeader, Ext4ExtentIdx};
+#[cfg(verus_only)]
+use crate::endian::verification::{le_u16_at, le_u32_at};
 
-    let (a, b) = (
-        Ext4ExtentHeader::from_disk_bytes(&record),
-        Ext4ExtentHeader::from_disk_bytes(&longer),
-    );
-    assert_eq!(
-        (
-            a.eh_magic,
-            a.eh_entries,
-            a.eh_max,
-            a.eh_depth,
-            a.eh_generation
-        ),
-        (
-            b.eh_magic,
-            b.eh_entries,
-            b.eh_max,
-            b.eh_depth,
-            b.eh_generation
-        )
-    );
-    let (a, b) = (
-        Ext4Extent::from_disk_bytes(&record),
-        Ext4Extent::from_disk_bytes(&longer),
-    );
-    assert_eq!(
-        (a.ee_block, a.ee_len, a.ee_start_hi, a.ee_start_lo),
-        (b.ee_block, b.ee_len, b.ee_start_hi, b.ee_start_lo)
-    );
-    let (a, b) = (
-        Ext4ExtentIdx::from_disk_bytes(&record),
-        Ext4ExtentIdx::from_disk_bytes(&longer),
-    );
-    assert_eq!(
-        (a.ei_block, a.ei_leaf_lo, a.ei_leaf_hi, a.ei_unused),
-        (b.ei_block, b.ei_leaf_lo, b.ei_leaf_hi, b.ei_unused)
-    );
+verus! {
+
+pub open spec fn header_decode_matches(bytes: Seq<u8>, header: Ext4ExtentHeader) -> bool {
+    &&& header.eh_magic == le_u16_at(bytes, 0)
+    &&& header.eh_entries == le_u16_at(bytes, 2)
+    &&& header.eh_max == le_u16_at(bytes, 4)
+    &&& header.eh_depth == le_u16_at(bytes, 6)
+    &&& header.eh_generation == le_u32_at(bytes, 8)
 }
+
+pub open spec fn idx_decode_matches(bytes: Seq<u8>, idx: Ext4ExtentIdx) -> bool {
+    &&& idx.ei_block == le_u32_at(bytes, 0)
+    &&& idx.ei_leaf_lo == le_u32_at(bytes, 4)
+    &&& idx.ei_leaf_hi == le_u16_at(bytes, 8)
+    &&& idx.ei_unused == le_u16_at(bytes, 10)
+}
+
+pub open spec fn extent_decode_matches(bytes: Seq<u8>, extent: Ext4Extent) -> bool {
+    &&& extent.ee_block == le_u32_at(bytes, 0)
+    &&& extent.ee_len == le_u16_at(bytes, 4)
+    &&& extent.ee_start_hi == le_u16_at(bytes, 6)
+    &&& extent.ee_start_lo == le_u32_at(bytes, 8)
+}
+
+
+pub proof fn extent_records_decode_reads_only_twelve_bytes(
+    record: Seq<u8>,
+    longer: Seq<u8>,
+    header: Ext4ExtentHeader,
+    idx: Ext4ExtentIdx,
+    extent: Ext4Extent,
+)
+    requires
+        record.len() == 12,
+        longer.len() == 16,
+        forall|i: int| 0 <= i < 12 ==> record[i] == longer[i],
+    ensures
+        header_decode_matches(record, header) == header_decode_matches(longer, header),
+        idx_decode_matches(record, idx) == idx_decode_matches(longer, idx),
+        extent_decode_matches(record, extent) == extent_decode_matches(longer, extent),
+{
+    assert forall|i: int| 0 <= i < 12 implies record[i] == longer[i] by { }
+    assert(le_u16_at(record, 0) == le_u16_at(longer, 0));
+    assert(le_u16_at(record, 2) == le_u16_at(longer, 2));
+    assert(le_u16_at(record, 4) == le_u16_at(longer, 4));
+    assert(le_u16_at(record, 6) == le_u16_at(longer, 6));
+    assert(le_u16_at(record, 8) == le_u16_at(longer, 8));
+    assert(le_u16_at(record, 10) == le_u16_at(longer, 10));
+    assert(le_u32_at(record, 0) == le_u32_at(longer, 0));
+    assert(le_u32_at(record, 4) == le_u32_at(longer, 4));
+    assert(le_u32_at(record, 8) == le_u32_at(longer, 8));
+}
+
+} // verus!

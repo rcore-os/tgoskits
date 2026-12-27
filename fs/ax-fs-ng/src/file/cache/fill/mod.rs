@@ -8,7 +8,7 @@ use axfs_ng_vfs::{FileNode, VfsError, VfsResult};
 pub(super) use pending::PendingFills;
 use pending::{FillAdmission, FillOwner};
 
-use super::{CacheIo, CacheMappingEvent, CacheMappingResult, PAGE_SIZE, PageCache};
+use super::{CacheIo, CacheMappingEvent, CacheMappingResult, OwnedPage, PAGE_SIZE, PageCache};
 
 impl CacheIo {
     pub(super) fn populate_page_window(
@@ -318,9 +318,8 @@ impl FillOwner<'_> {
             .try_reserve_exact(page_count)
             .map_err(|_| VfsError::NoMemory)?;
         for (number, source) in range.zip(bytes.as_chunks::<PAGE_SIZE>().0) {
-            let mut page = PageCache::new()?;
-            page.data().copy_from_slice(source);
-            pages.push((number as u32, page));
+            let page = OwnedPage::from_bytes(source)?;
+            pages.push((number as u32, PageCache::from_page(page)));
         }
         Ok(pages)
     }

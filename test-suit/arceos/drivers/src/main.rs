@@ -3,6 +3,8 @@
 extern crate ax_std as std;
 #[cfg(driver_case = "acpica-interpreter")]
 mod acpica;
+#[cfg(driver_case = "aplic")]
+mod aplic;
 #[cfg(any(
     driver_case = "intel-hda",
     driver_case = "hda-duplex",
@@ -12,11 +14,27 @@ mod acpica;
 mod audio;
 #[cfg(any(driver_case = "intel-hda", driver_case = "hda-duplex"))]
 mod intel_hda;
+#[cfg(driver_case = "plic-ownership")]
+mod plic;
 #[cfg(any(driver_case = "virtio-snd", driver_case = "virtio-snd-aarch64"))]
 mod virtio_snd;
 
 // The selected calls come from the same declaration used by host planning.
 include!(concat!(env!("OUT_DIR"), "/selected_drivers.rs"));
+
+#[cfg(target_arch = "riscv64")]
+struct Ingress;
+
+#[cfg(target_arch = "riscv64")]
+#[ax_crate_interface::impl_interface]
+impl ax_plat::irq::riscv64_hv::RiscvHvIrqSink for Ingress {
+    fn publish_physical_external_claim(_source: u32) -> bool {
+        #[cfg(driver_batch = "riscv-aia")]
+        return aplic::publish_physical_external_claim(_source);
+        #[cfg(not(driver_batch = "riscv-aia"))]
+        false
+    }
+}
 
 #[unsafe(no_mangle)]
 fn main() {

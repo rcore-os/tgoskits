@@ -16,6 +16,8 @@ apps/starry/stress
 apps/starry/k230-qemu
 apps/starry/visual
 apps/starry/wayland
+# Interactive desktop requires KVM, GTK and an external Ubuntu installation.
+apps/starry/ubuntu-desktop
 apps/starry/resource-monitor
 apps/starry/aka00-tennis-yolo
 apps/starry/sg2002-voice-commands

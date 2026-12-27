@@ -41,7 +41,9 @@ fn synchronous_inode_metadata_and_directory_flags_force_commit() {
     let (filesystem, root, flushes) = background_mount();
     set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
     let before = flushes.load(Ordering::Relaxed);
+    let probe = watch_backend_commit(&filesystem);
     let file = create_file(&root, "synchronous-parent");
+    probe.finish();
     assert!(flushes.load(Ordering::Relaxed) > before);
 
     set_inode_flags(&filesystem, &file, InodeFlags::SYNC);
@@ -67,8 +69,32 @@ fn synchronous_inode_metadata_and_directory_flags_force_commit() {
         .into_file()
         .unwrap();
     let before = flushes.load(Ordering::Relaxed);
+    let probe = watch_backend_commit(&filesystem);
     assert_eq!(handle.write_at(b"persist".as_slice(), 0), Ok(7));
+    probe.finish();
     assert!(flushes.load(Ordering::Relaxed) > before);
+}
+
+fn watch_backend_commit(filesystem: &Arc<Ext4Filesystem>) -> super::namespace::FlushProbe {
+    let filesystem = filesystem.clone();
+    super::namespace::watch_flush(move || {
+        // Interrupt the drain from the writer's device callback. Waiting
+        // for this very stack to leave would deadlock the test.
+        let interrupted = rsext4::Ext4Error::timeout();
+        let admission = &filesystem.admission;
+        assert_eq!(
+            admission.close_and_drain_with(|| {
+                assert_eq!(admission.active_count(), 1);
+                assert!(matches!(
+                    filesystem.admit_operation(),
+                    Err(VfsError::ResourceBusy)
+                ));
+                Err(interrupted)
+            }),
+            Err(interrupted)
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -96,11 +122,27 @@ fn synchronous_inode_cached_mutations_hold_admission_until_commit() {
         let before = flushes.load(Ordering::Relaxed);
         let writing_filesystem = filesystem.clone();
         let probe = super::namespace::watch_flush(move || {
-            assert_eq!(writing_filesystem.cached_writes.active_count(), 1);
+            let admission = &writing_filesystem.cached_writes;
+            // This flush is still on the synchronous cached writer's stack.
+            // Simulate a failed wait, not a blocking self-join. Closure must
+            // observe that writer and exclude another one until rollback.
+            let interrupted = rsext4::Ext4Error::timeout();
+            assert_eq!(
+                admission.close_and_drain_with(|| {
+                    assert_eq!(admission.active_count(), 1);
+                    assert_eq!(
+                        axfs_ng_vfs::CachedWriteGuard::acquire(&*writing_filesystem).unwrap_err(),
+                        VfsError::ResourceBusy
+                    );
+                    Err(interrupted)
+                }),
+                Err(interrupted)
+            );
             Ok(())
         });
         assert_eq!(handle.write_at(b"persist".as_slice(), 0), Ok(7));
         probe.finish();
+        assert_eq!(filesystem.cached_writes.active_count(), 0);
         assert!(flushes.load(Ordering::Relaxed) > before);
         let FileBackend::Cached(cached) = handle.backend().unwrap() else {
             panic!("regular file should use the cached backend");
@@ -449,10 +491,11 @@ fn create_file(root: &Location, name: &str) -> Location {
     .unwrap()
 }
 
-fn set_inode_flags(filesystem: &Ext4Filesystem, location: &Location, flags: InodeFlags) {
+pub(super) fn set_inode_flags(filesystem: &Ext4Filesystem, location: &Location, flags: InodeFlags) {
     let number = InodeNumber::new(location.inode() as u32).unwrap();
+    let _operation = filesystem.admit_operation().unwrap();
     filesystem
-        .with_writeback_progress(|state| {
+        .with_admitted_writeback_progress(|state| {
             let current = state.ext4.inode(number)?.flags;
             state.ext4.update_inode_metadata(
                 number,
@@ -463,5 +506,5 @@ fn set_inode_flags(filesystem: &Ext4Filesystem, location: &Location, flags: Inod
             )
         })
         .unwrap();
-    filesystem.sync_to_disk().unwrap();
+    filesystem.sync_admitted_to_disk().unwrap();
 }

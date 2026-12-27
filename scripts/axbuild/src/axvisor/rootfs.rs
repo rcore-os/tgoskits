@@ -574,6 +574,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn d3_board_guest_images_prepare_without_cached_assets() {
+        let root = tempdir().unwrap();
+        let mut archives = Vec::new();
+        let mut images = Vec::new();
+        for (name, path, contents) in [
+            ("qemu-x86_64", "linux/linux-qemu", b"kernel".as_slice()),
+            (
+                "initramfs-x86_64-busybox.cpio.gz",
+                "initramfs-x86_64-busybox.cpio.gz",
+                b"initrd".as_slice(),
+            ),
+        ] {
+            let archive = make_tar_gz(&[(path, contents)]);
+            let url = test_support::register_bytes(&format!("{name}.tar.gz"), archive.clone());
+            images.push(ImageEntry {
+                name: name.into(),
+                version: "0.0.1".into(),
+                released_at: None,
+                description: "D3 guest test asset".into(),
+                sha256: sha256_hex(&archive),
+                arch: "x86_64".into(),
+                url: url.url().into(),
+            });
+            archives.push(url);
+        }
+        let registry_url = test_support::register_text(
+            "d3-images.toml",
+            toml::to_string(&crate::image::registry::ImageRegistry { images })
+                .unwrap()
+                .into_bytes(),
+        );
+        let downloads = root.path().join("downloads");
+        ImageConfig::write_config(
+            root.path(),
+            &ImageConfig {
+                registry: registry_url.url().into(),
+                download_dir: downloads.clone(),
+                extract_dir: root.path().join("unused-default-extract"),
+            },
+        )
+        .unwrap();
+        // Exercise the shipped board configuration, not a copy of its paths.
+        let vmconfig = root.path().join("guest-linux.toml");
+        fs::write(
+            &vmconfig,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test-suit/axvisor/board/tianhong-minipc-d3/linux/guest-linux.toml"
+            )),
+        )
+        .unwrap();
+        let target_dir = target_dir_for_test(root.path());
+        let mut request = request(root.path(), vec![vmconfig]);
+        request.arch = "x86_64".into();
+        let images = target_dir.join("axbuild/images");
+        let kernel = images.join("qemu-x86_64/linux/linux-qemu");
+        let initrd =
+            images.join("initramfs-x86_64-busybox.cpio.gz/initramfs-x86_64-busybox.cpio.gz");
+        for _ in 0..2 {
+            ensure_guest_image_bundles(&request, root.path(), &target_dir)
+                .await
+                .unwrap();
+            assert_eq!(
+                fs::read(&kernel).expect("D3 kernel must be prepared"),
+                b"kernel"
+            );
+            assert_eq!(
+                fs::read(&initrd).expect("D3 initramfs must be prepared"),
+                b"initrd"
+            );
+
+            // A partial extracted cache must fail on the host, not silently
+            // leave the host-only kernel path for the board to panic on.
+            fs::remove_file(&kernel).unwrap();
+            let error = ensure_guest_image_bundles(&request, root.path(), &target_dir)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("does not provide required file"));
+            assert!(error.to_string().contains("linux-qemu"));
+            fs::remove_dir_all(&images).unwrap();
+            fs::remove_dir_all(&downloads).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn qemu_assets_prepare_guest_bundle_referenced_by_vm_config() {
         let root = tempdir().unwrap();
         let archive = make_tar_gz(&[

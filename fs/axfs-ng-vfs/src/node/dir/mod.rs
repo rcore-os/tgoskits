@@ -448,8 +448,8 @@ impl DirNode {
             permanently_empty: ops.is_permanently_empty(),
             this: None,
             ops,
-            cache: RawSpinLock::new(DirectoryCache::default()),
-            mountpoint: RawSpinLock::new(None),
+            cache: RawSpinLock::new_initialized(DirectoryCache::default()),
+            mountpoint: RawSpinLock::new_initialized(None),
         }
     }
 

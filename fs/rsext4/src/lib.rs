@@ -9,6 +9,7 @@
 //! - Supporting configuration and utilities (`config`, `endian`, `tool`)
 
 #![no_std]
+#![cfg_attr(all(feature = "verus", verus_only), feature(proc_macro_hygiene))]
 // Unsafe code lives only in `crc32c`, which allows it for the CPU instructions of its hardware path,
 // the `unsafe fn` that turns that path on, and their tests; every other module is safe code.
 #![deny(unsafe_code)]
@@ -85,5 +86,16 @@ pub mod jbd2;
 pub mod loopfile;
 pub mod metadata;
 pub mod runtime;
+/// Synchronization primitives required by rsext4.
+///
+/// rsext4 only requires exclusive mutex semantics. Applications select and
+/// bind a backend once at the final link boundary; the crate never installs a
+/// global provider itself.
+pub mod sync {
+    #[cfg(feature = "lock-api")]
+    pub use ax_sync::lock_api::{RawMutex, bind_mutex};
+    pub use ax_sync::{impl_extern_trait, mutex};
+}
+
 pub mod superblock;
 pub mod tool;

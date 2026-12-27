@@ -77,11 +77,9 @@ CREATE 结果，并以匹配清理或确认 reset 收回。不要用旧同步 re
 - `VirtIoGpu::new(transport, monotonic_ns, true, bind_dma)` 只建立队列。PCI 接线需要现代 VirtIO、
   非空 queue 1、有效的 queue 1 doorbell、coherent DMA、至少一个 scanout 和可用完成中断；任务侧
   在接受工作后以及共享 IRQ/截止时间触发时调用事务显示 `service`。
-- 只有探测层能把经核实的后端语义绑定到当前 transport 实例时，才在 `enable_transaction_display`
-  前对同一个 `VirtIoGpuDevice` 调用 `bind_cursor_copy_completion`。该实例必须先实际处理命令，再
-  归还描述符；Set 的读取须已完成，替换和 Hide 后旧光标不得再访问原图。普通 PCI 探测不作此
-  承诺，因此即使 queue 1 可用，也不公布事务光标层。不能用 PCI ID、VirtIO feature 或 BDF 单独
-  推断后端；部署方需要把经审计的宿主构建与设备模型绑定到该实例，并排除迁移/替换导致的语义漂移。
+- 事务显示选定时，若队列可用，从设备的单调 ID 分配器为每个输出保留一个私有资源 ID。
+  第一次 Set 才创建 64×64 的宿主 2D 图像，每个用过的输出占用 16 KiB 像素数据。
+  资源没有用户句柄，替换和隐藏都保留它，直到设备复位。无需绑定特定宿主或地址。
 - KMS 在启用事务显示后，使用同一 owner 的 `display_image_from_resource(BufferHandle, &ImageLayout)`
   创建光标视图。支持已附 backing 的 64×64 线性 `ARGB8888` 2D 资源（单平面、offset 0、stride
   256）；不接受 Blob、纹理或主平面的 `ImageMapping` 导入。Set 在活动输出的本地坐标指定图像
@@ -91,8 +89,10 @@ CREATE 结果，并以匹配清理或确认 reset 收回。不要用旧同步 re
   不等于释放图像视图、销毁资源或结束其他显示/渲染用途。fenced `RESOURCE_UNREF` 确认销毁对应
   资源，不是 cursorq 的屏障；即使资源 ID 不复用，也不能靠它确认延后处理的 cursor 命令，
   更不能替换或隐藏时销毁 KMS 仍拥有的资源。
-- 可审计的实例候选是 [`QEMU v10.2.0` 的内置 2D 设备](https://github.com/qemu/qemu/blob/v10.2.0/hw/display/virtio-gpu.c)：
-  `virtio_gpu_update_cursor_data` 拷贝像素到 `current_cursor`，`update_cursor` 更新状态，
-  `virtio_gpu_handle_cursor` 此后才 `virtqueue_push`，且迁移恢复使用的是当前光标的资源 ID。
-  这不是 VirtIO 通用保证，也不涵盖同 PCI ID 的其他实现。超时、队列异常或停止请求均不构成退休
-  证据；未读回 reset 状态 0 时须保留 owner 和资源，并在锁外安排后续 `service`。
+- 对照 Linux 7.1 的 `virtio_gpu_cursor_plane_update`，换图等待上传，移动独立提交。
+  这里复用异步控制队列，依次确认 ATTACH、TRANSFER 和 DETACH 的 fence 才发布 UPDATE。
+  每个临时 DMA 租约按目标资源编号匹配。主画面与光标同时提交也不能提前归还对方的租约。
+  cursorq 仅引用私有宿主资源，描述符归还只表示命令被消费。即使宿主延迟读取，也不接触
+  原图的客体内存。连续换图可能只显示最新图像，接口不保证每帧都已呈现。
+- 同一输出上的光标操作串行。超时、队列异常或停止请求均不构成退休证据。
+  失败后沿用设备丢失与复位路径，未确认停止前保留未解除的 DMA 租约和设备所有者。

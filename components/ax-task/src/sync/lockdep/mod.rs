@@ -2,7 +2,7 @@ mod state;
 mod trace;
 
 pub(crate) use self::state::{
-    LockdepMapView, PreparedAcquire, finish_acquire_task, prepare_acquire,
+    HeldLockKind, LockdepMapView, PreparedAcquire, finish_acquire_task, prepare_acquire,
 };
 pub use self::{
     state::{

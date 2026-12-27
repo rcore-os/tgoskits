@@ -443,7 +443,7 @@ StarryOS 的[会话层](https://github.com/rcore-os/tgoskits/blob/dev/os/StarryO
 | [QEMU smoke](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-smoke/README.md) | 两个 ArceOS 客户机、raw 配对 | `48 B` 请求和应答、最后一条消息、关闭后重新打开检查。 | `--test-case qemu/aarch64/ivshmem-smoke` |
 | [QEMU mesh](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mesh/tests/ivshmem-mesh.toml) | 99 个 ArceOS 客户机 | 各端完成与 98 个远端的消息和确认；不等于验证 100 端上限。 | `--test-case qemu/aarch64/ivshmem-mesh` |
 | [QEMU mix](https://github.com/rcore-os/tgoskits/blob/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix/tests/ivshmem-mix.toml) | 四类客户机各一个 | 各端与三个远端通信；StarryOS 另有权限断言。 | `--test-case qemu/aarch64/ivshmem-mix` |
-| Orange Pi 5 Plus 板卡基准 | Linux 发起，Zephyr 暂存并回显 | 共享载荷往返，Linux 做完整内容校验。 | `--board orangepi-5-plus-ivshmem-benchmark` |
+| Orange Pi 5 Plus 板卡基准 | Linux 发起，Zephyr 暂存并回显 | 共享载荷往返，Linux 做完整内容校验。 | `--board orangepi-5-plus --test-case ivshmem-benchmark` |
 
 smoke 和 mesh 从当前检出的工作树构建 ArceOS；mix 的 ArceOS 端也从当前检出的工作树构建，另外三个客户机使用由测试工具取得的预制镜像包（managed bundle）。
 
@@ -457,7 +457,7 @@ cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-mi
 
 ```bash
 cargo xtask axvisor test board \
-  --board orangepi-5-plus-ivshmem-benchmark \
+  --board orangepi-5-plus --test-case ivshmem-benchmark \
   --board-type OrangePi-5-Plus
 ```
 

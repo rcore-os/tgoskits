@@ -9,10 +9,10 @@
 使用[连接](connection.md)中的已安装程序，确保实例已启动。用 `hardware execute` 提交一条 xtask 操作，命令末尾的参数与项目 xtask 相同，返回运行 ID 和引用。例如以下两行分别适用于单次启动和计划内验证，按任务选择其一。
 
 ```sh
-"$studio" hardware execute -- experiment run starry-hello
+"$studio" hardware execute -- experiment run starry-shell
 "$studio" hardware execute --plan "$plan" --node "$node" -- experiment run "$experiment"
 ```
 
-请求返回只代表已经登记。用 `"$studio" hardware context "$uri" --json` 和 `.tgos/runs/$id/` 跟踪启动、交互及结束，核对 exit、canceled、实际日志和配置快照。发现 attachment_error 时只补关联，不能重新启动。需要交互时等待交互式客体就绪，用 `"$studio" hardware input --run "$id" --text $'uname -a\r'` 提交一次输入，检查回显后用 `"$studio" hardware release --run "$id"` 交还。需要结束本次受管任务时执行 `"$studio" hardware stop --run "$id"`，等待实际退出并检查清理状态。每次接管都要重新检查当前提示符。自动检查、人工控制和断线期间禁止重试写入。
+请求返回只代表已经登记。用 `"$studio" hardware context "$uri" --json` 和 `.tgos/runs/$id/` 跟踪启动、交互及结束，核对 exit、canceled、实际日志和配置快照。发现 attachment_error 时只补关联，不能重新启动。纯体验时只观察提示符并保留会话。仅当任务需要智能体实际操作时，等待交互式客体就绪，用 `"$studio" hardware input --run "$id" --text $'uname -a\r'` 提交一次输入，检查回显后用 `"$studio" hardware release --run "$id"` 交还。需要结束本次受管任务时执行 `"$studio" hardware stop --run "$id"`，等待实际退出并检查清理状态。每次接管都要重新检查当前提示符。自动检查、人工控制和断线期间禁止重试写入。
 
 直接执行的 xtask 构建和测试也会记录。已经产生运行时只用 `hardware node attach --plan "$plan" --node "$node" --run "$id"` 关联。离线脚本和外部工具按需以文件附上脱敏证据。未启动实例时不要把 CLI 输出当成已连接的 Web 控制台。

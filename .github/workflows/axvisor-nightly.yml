@@ -21,9 +21,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.revision.outputs.sha }}
+      images: ${{ steps.matrix.outputs.images }}
       axvisor_matrix: ${{ steps.matrix.outputs.axvisor_matrix }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Pin triggering revision
         id: revision
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -42,6 +45,7 @@ jobs:
     uses: ./.github/workflows/reusable-check-matrix.yml
     with:
       checkout_ref: ${{ needs.plan.outputs.revision }}
+      images: ${{ needs.plan.outputs.images }}
       matrix_json: ${{ needs.plan.outputs.axvisor_matrix }}
       fail_fast: false
       save_cache: ${{ github.event_name == 'schedule' }}

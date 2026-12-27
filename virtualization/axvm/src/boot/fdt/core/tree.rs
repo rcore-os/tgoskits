@@ -221,13 +221,12 @@ impl FdtTree {
             .node_mut(chosen_id)
             .ok_or_else(|| ax_err_type!(InvalidData, "/chosen node is missing"))?;
 
-        let bootargs = explicit_cmdline
-            .or_else(|| {
-                chosen
-                    .get_property("bootargs")
-                    .and_then(|prop| prop.as_str())
-            })
-            .map(sanitize_bootargs);
+        // Only inherited host bootargs need the legacy writable-root override.
+        let bootargs = explicit_cmdline.map(sanitize_bootargs).or_else(|| {
+            let inherited = chosen.get_property("bootargs")?.as_str()?;
+            let rewritten = inherited_root_writable(inherited);
+            Some(sanitize_bootargs(&rewritten))
+        });
         if let Some(bootargs) = bootargs {
             chosen.set_property(prop_string("bootargs", &bootargs));
         }
@@ -506,11 +505,34 @@ pub(crate) fn host_fdt_bytes_from_ptr(ptr: *const u8) -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(ptr, header.totalsize as usize) })
 }
 
+/// Rewrites only standalone `ro` kernel arguments before `--` into `rw`.
+/// First and last tokens are handled, and substrings inside argument values
+/// (such as `root=/dev/ro` or `/foo=ro`) are never changed.
+fn inherited_root_writable(bootargs: &str) -> String {
+    let tokens = bootargs.split_whitespace().collect::<Vec<_>>();
+    let mut rewritten = Vec::with_capacity(tokens.len());
+    let mut after_separator = false;
+    for token in tokens {
+        if after_separator {
+            rewritten.push(token);
+            continue;
+        }
+        if token == "--" {
+            after_separator = true;
+            rewritten.push(token);
+        } else if token == "ro" {
+            rewritten.push("rw");
+        } else {
+            rewritten.push(token);
+        }
+    }
+    rewritten.join(" ")
+}
+
 pub(crate) fn sanitize_bootargs(bootargs: &str) -> String {
     const FSCK_REPAIR_BOOTARG: &str = "fsck.repair=yes";
 
-    let rewritten = bootargs.replace(" ro ", " rw ");
-    let tokens = rewritten.split_whitespace().collect::<Vec<_>>();
+    let tokens = bootargs.split_whitespace().collect::<Vec<_>>();
     let has_fsck_policy = tokens.iter().any(|token| {
         matches!(
             *token,

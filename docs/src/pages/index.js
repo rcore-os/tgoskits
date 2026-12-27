@@ -713,7 +713,7 @@ export default function Home() {
       <main ref={pageRef}>
         <QuickStart>
           <h1>TGOSKits</h1>
-          <p>在同一个 Rust 工作区开发 ArceOS、StarryOS 和 Axvisor。用 QEMU 跑通 Starry Hello World，无需开发板。</p>
+          <p>在同一个 Rust 工作区开发 ArceOS、StarryOS 和 Axvisor。用 QEMU 启动 StarryOS，直接进入 Shell，无需开发板。</p>
           <div className={layout.actions}>
             <Link className={layout.primaryButton} to="/agent">探索 Studio</Link>
             <Link className={layout.secondaryButton} to="/docs/introduction/overview">项目概览</Link>

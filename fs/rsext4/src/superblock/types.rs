@@ -1,11 +1,15 @@
 //! Core ext4 superblock types.
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 /// UUID wrapper used by ext4 metadata.
 pub struct UUID(pub [u32; 4]);
 
 /// On-disk ext4 superblock structure.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct Ext4Superblock {
     /// Total number of inodes in the filesystem.
     pub s_inodes_count: u32,

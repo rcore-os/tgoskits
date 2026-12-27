@@ -2,10 +2,24 @@
 
 use std::sync::Arc;
 
-use axdevice::{DeviceRuntime, DeviceRuntimeBuilder, RuntimeAccessPorts, Stage2Remap};
+use axdevice::{
+    DeviceManagerError, DeviceManagerResult, DeviceRuntime, DeviceRuntimeBuilder,
+    RuntimeAccessPorts, Stage2Remap,
+};
 
 use super::super::AxVMResources;
 use crate::{AxVmError, AxVmResult};
+
+fn rollback_failure(error: DeviceManagerError, rollback: DeviceManagerResult) -> AxVmError {
+    match rollback {
+        Ok(()) => error.into(),
+        Err(rollback) => DeviceManagerError::InvalidState {
+            operation: "roll back prepared devices",
+            detail: std::format!("{error}; lifecycle rollback failed with {rollback}"),
+        }
+        .into(),
+    }
+}
 
 pub(crate) struct PreparedDevices {
     pub(crate) devices: DeviceRuntime,
@@ -24,16 +38,15 @@ impl PreparedDevices {
                 builder = builder
                     .with_stage2_remap(Arc::clone(&resources.stage2_remap) as Arc<dyn Stage2Remap>);
             }
-            for node in graph.nodes() {
-                builder.build_graph_node(node, graph.resource_plan())?;
-            }
+            builder.build_graph_nodes(graph.nodes(), graph.resource_plan())?;
             let requests = builder.stage2_port_requests();
             let devices = builder.finish(graph.resource_plan())?;
             if !issue_port && (requests != 0 || !devices.direct_mappings().is_empty()) {
-                return Err(AxVmError::invalid_state(
-                    "build prepared devices",
-                    "a device requested an undeclared stage-2 mapping",
-                ));
+                let error = DeviceManagerError::InvalidState {
+                    operation: "build prepared devices",
+                    detail: "a device requested an undeclared stage-2 mapping".into(),
+                };
+                return Err(rollback_failure(error, devices.stop_lifecycle_devices()));
             }
             devices
         };

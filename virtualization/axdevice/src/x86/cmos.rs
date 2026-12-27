@@ -27,7 +27,7 @@ impl X86CmosDevice {
     /// Creates CMOS contents for a guest whose contiguous low RAM ends at `low_memory_size`.
     pub fn new(low_memory_size: u64) -> Self {
         Self {
-            state: Mutex::new(CmosState::new(low_memory_size)),
+            state: Mutex::new_initialized(CmosState::new(low_memory_size)),
             resources: alloc::vec![Resource::PortRange {
                 base: INDEX_PORT,
                 size: 2,

@@ -151,6 +151,7 @@ fn prepare_plan(
         images: Arc::new(Images),
         vcpu_schedule_policy: policy,
         cpu_freq_backend: None,
+        native_power_reservation: None,
     })
 }
 
@@ -165,7 +166,7 @@ struct ConsoleBuffer(ax_sync::RawSpinLock<ConsoleQueue>);
 
 impl Default for ConsoleBuffer {
     fn default() -> Self {
-        Self(ax_sync::RawSpinLock::new(ConsoleQueue {
+        Self(ax_sync::RawSpinLock::new_initialized(ConsoleQueue {
             bytes: Vec::with_capacity(CONSOLE_QUEUE_BYTES),
             overflowed: false,
         }))

@@ -2,6 +2,9 @@
 
 use core::fmt;
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use crate::{
     bitmap::*,
     blockgroup_description::*,
@@ -12,6 +15,8 @@ use crate::{
 mod block;
 mod error;
 mod inode;
+#[cfg(feature = "verus")]
+mod verification;
 
 pub use block::{BlockAlloc, BlockAllocator};
 pub(crate) use error::map_bitmap_error;
@@ -23,7 +28,32 @@ fn overflow_error() -> Ext4Error {
 
 /// Zero-based block-group index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct BGIndex(u32);
+
+#[cfg(feature = "verus")]
+verus! {
+    impl BGIndex {
+        /// Verus view of the raw group index.
+        pub closed spec fn raw_spec(&self) -> u32 {
+            self.0
+        }
+    }
+
+    impl AbsoluteBN {
+        /// Verus view of the raw absolute block number.
+        pub closed spec fn raw_spec(&self) -> u64 {
+            self.0
+        }
+    }
+
+    impl RelativeBN {
+        /// Verus view of the raw block-in-group index.
+        pub closed spec fn raw_spec(&self) -> u32 {
+            self.0
+        }
+    }
+}
 
 impl BGIndex {
     /// Creates a new block-group index.
@@ -31,28 +61,9 @@ impl BGIndex {
         Self(raw)
     }
 
-    /// Returns the underlying raw value.
-    pub const fn raw(self) -> u32 {
-        self.0
-    }
-
     /// Converts this index into `usize`.
     pub fn as_usize(self) -> Ext4Result<usize> {
         usize::try_from(self.0).map_err(|_| overflow_error())
-    }
-
-    /// Converts a group-local block index into an absolute physical block number.
-    pub fn absolute_block(
-        self,
-        block_in_group: RelativeBN,
-        first_data_block: u32,
-        blocks_per_group: u32,
-    ) -> AbsoluteBN {
-        AbsoluteBN(
-            u64::from(self.0) * u64::from(blocks_per_group)
-                + u64::from(block_in_group.raw())
-                + u64::from(first_data_block),
-        )
     }
 
     /// Converts a group-local inode index into a global inode number.
@@ -67,6 +78,45 @@ impl BGIndex {
     }
 }
 
+#[cfg_attr(feature = "verus", verus_verify)]
+impl BGIndex {
+    /// Returns the underlying raw value.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures ret == self.raw_spec())
+    )]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Converts a group-local block index into an absolute physical block number.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret =>
+            requires
+                self.raw_spec() == 0,
+                first_data_block == 0,
+                blocks_per_group <= 17,
+                block_in_group.raw_spec() <= blocks_per_group,
+            ensures
+                #[verifier::proof_note("block_allocator_scans_and_updates_bitmap")]
+                verification::absolute_block_ensures(block_in_group.raw_spec(), ret)
+        )
+    )]
+    pub fn absolute_block(
+        self,
+        block_in_group: RelativeBN,
+        first_data_block: u32,
+        blocks_per_group: u32,
+    ) -> AbsoluteBN {
+        AbsoluteBN(
+            u64::from(self.0) * u64::from(blocks_per_group)
+                + u64::from(block_in_group.raw())
+                + u64::from(first_data_block),
+        )
+    }
+}
+
 impl fmt::Display for BGIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -75,19 +125,10 @@ impl fmt::Display for BGIndex {
 
 /// Absolute physical block number in the filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct AbsoluteBN(u64);
 
 impl AbsoluteBN {
-    /// Creates a new absolute block number.
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    /// Returns the underlying raw value.
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-
     /// Converts this block number into `usize`.
     pub fn as_usize(self) -> Ext4Result<usize> {
         usize::try_from(self.0).map_err(|_| overflow_error())
@@ -134,6 +175,27 @@ impl AbsoluteBN {
     }
 }
 
+#[cfg_attr(feature = "verus", verus_verify)]
+impl AbsoluteBN {
+    /// Creates a new absolute block number.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures ret.raw_spec() == raw)
+    )]
+    pub const fn new(raw: u64) -> AbsoluteBN {
+        AbsoluteBN(raw)
+    }
+
+    /// Returns the underlying raw value.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures ret == self.raw_spec())
+    )]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 impl From<u32> for AbsoluteBN {
     fn from(value: u32) -> Self {
         Self(u64::from(value))
@@ -148,22 +210,34 @@ impl fmt::Display for AbsoluteBN {
 
 /// Zero-based block index inside one block group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub struct RelativeBN(u32);
 
 impl RelativeBN {
-    /// Creates a new block-in-group index.
-    pub const fn new(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    /// Returns the underlying raw value.
-    pub const fn raw(self) -> u32 {
-        self.0
-    }
-
     /// Converts this index into `usize`.
     pub fn as_usize(self) -> Ext4Result<usize> {
         usize::try_from(self.0).map_err(|_| overflow_error())
+    }
+}
+
+#[cfg_attr(feature = "verus", verus_verify)]
+impl RelativeBN {
+    /// Creates a new block-in-group index.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures ret.raw_spec() == raw)
+    )]
+    pub const fn new(raw: u32) -> RelativeBN {
+        RelativeBN(raw)
+    }
+
+    /// Returns the underlying raw value.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures ret == self.raw_spec())
+    )]
+    pub const fn raw(self) -> u32 {
+        self.0
     }
 }
 

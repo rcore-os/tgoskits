@@ -3,6 +3,7 @@
 
 use alloc::sync::Arc;
 
+use ax_lazyinit::OnceLock;
 use axpoll::PollSource;
 
 /// An event can be consumed by a reader. Unplug and fence completion persist.
@@ -24,7 +25,7 @@ pub trait EventSink: Send + Sync {
 
 /// Each open description has at most one registration set, shared by all fds.
 #[derive(Default)]
-pub struct EventSource(spin::Once<Arc<dyn EventSink>>);
+pub struct EventSource(OnceLock<Arc<dyn EventSink>>);
 
 impl EventSource {
     /// Registration is followed by a readiness check. Producers never wait

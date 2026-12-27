@@ -114,28 +114,20 @@ fn tree_removes_stale_initrd_when_no_ramdisk_is_present() {
 }
 
 #[test]
-fn explicit_cmdline_replaces_host_bootargs() {
-    let mut tree = FdtTree::from_bytes(&sample_dtb()).unwrap();
-
-    tree.patch_chosen(
-        None,
-        Some(
-            "root=/dev/mmcblk0p2 rw console=ttyAMA2,1500000 earlycon=pl011,mmio32,0xfeb50000 \
-             rootwait",
-        ),
-    )
-    .unwrap();
-    let bytes = tree.finish();
-    let reparsed = Fdt::from_bytes(&bytes).unwrap();
-    let chosen = reparsed.get_by_path("/chosen").unwrap();
-
-    assert_eq!(
-        chosen.as_node().get_property("bootargs").unwrap().as_str(),
-        Some(
-            "root=/dev/mmcblk0p2 rw console=ttyAMA2,1500000 earlycon=pl011,mmio32,0xfeb50000 \
-             rootwait fsck.repair=yes"
-        )
-    );
+fn explicit_cmdline_replaces_host_bootargs_and_preserves_root_mode() {
+    for mode in ["ro", "rw"] {
+        let mut tree = FdtTree::from_bytes(&sample_dtb()).unwrap();
+        let cmdline = format!("root=/dev/mmcblk0p2 {mode} console=ttyAMA2,1500000 rootwait");
+        tree.patch_chosen(None, Some(&cmdline)).unwrap();
+        let bytes = tree.finish();
+        let reparsed = Fdt::from_bytes(&bytes).unwrap();
+        let chosen = reparsed.get_by_path("/chosen").unwrap();
+        let expected = format!("{cmdline} fsck.repair=yes");
+        assert_eq!(
+            chosen.as_node().get_property("bootargs").unwrap().as_str(),
+            Some(expected.as_str())
+        );
+    }
 }
 
 #[test]
@@ -653,4 +645,47 @@ fn tree_clones_missing_guest_cpu_nodes_with_fresh_phandles() {
         phandle_of(&guest, "/cpus/cpu@1"),
         phandle_of(&guest, "/cpus/cpu@2")
     );
+}
+
+#[test]
+fn inherited_ro_rewrite_handles_token_boundaries_and_argument_values() {
+    let cases = [
+        (
+            "ro root=/dev/vda console=ttyS0",
+            "rw root=/dev/vda console=ttyS0",
+        ),
+        (
+            "root=/dev/vda console=ttyS0 ro",
+            "root=/dev/vda console=ttyS0 rw",
+        ),
+        (
+            "root=/dev/ro rodata=off foo=ro rw console=ttyS0",
+            "root=/dev/ro rodata=off foo=ro rw console=ttyS0",
+        ),
+        (
+            "root=/dev/vda ro -- console ro rw",
+            "root=/dev/vda rw -- console ro rw",
+        ),
+        ("ro", "rw"),
+    ];
+    for (input, expected) in cases {
+        let mut tree = FdtTree::from_bytes(&sample_dtb()).unwrap();
+        let chosen = tree.ensure_path("/chosen").unwrap();
+        tree.set_property(chosen, prop_str("bootargs", input))
+            .unwrap();
+        tree.patch_chosen(None, None).unwrap();
+        let bytes = tree.finish();
+        let reparsed = Fdt::from_bytes(&bytes).unwrap();
+        let actual = reparsed
+            .get_by_path("/chosen")
+            .unwrap()
+            .as_node()
+            .get_property("bootargs")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected = super::tree::sanitize_bootargs(expected);
+        assert_eq!(actual, expected, "input={input}");
+    }
 }

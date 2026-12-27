@@ -5,6 +5,8 @@
 
 测试设计统一遵循 [test-quality](../../.agents/skills/test-quality/SKILL.md)：优先复用或增强完整功能验证，错误输入的拒绝、状态保持和资源回收并入所属功能，不逐参数或 errno 拆测。本指南中的 case 选择、成功标记和 LTP 完成数量用于运行可信度，不因去重而削弱。
 
+四架构 QEMU 持续集成使用[预装测试镜像](../../container/README.md#13-starry-预装测试环境)。根文件系统、LTP、客户机软件包和固件由镜像提供，资源缺失时应修复镜像。项目 Rust 依赖由 Cargo 根据当前提交按需获取。
+
 ## 一次性外部 QEMU 运行
 
 需要运行已经准备好的独立 rootfs、但仍复用 Starry 构建、成功判定和覆盖率导出链路时，
@@ -74,7 +76,7 @@ starryos/
 
 ### AArch64特殊执行环境
 
-GICv2/SMP4启动检查已并入ARM OpenRC；旧`qemu/gicv2-boot`选择仅在aarch64运行完整OpenRC复合case，其他架构拒绝。OpenRC显式指定`virt,gic-version=2`，保留原boot命令/标记及后续TTY/服务/终端/关机，原独立目录已移除；普通system仍用GICv3，二者共享内核构建。ARM system仍展开perf icount、根扩容和只读挂载profile；后者额外运行两种FAT根场景。普通QEMU默认36次（ARM14），只有配置实际兼容才共享启动，不能按目录或list行数计算启动。
+GICv2/SMP4启动检查已并入ARM OpenRC；旧`qemu/gicv2-boot`选择仅在aarch64运行完整OpenRC复合case，其他架构拒绝。OpenRC显式指定`virt,gic-version=2`，保留原boot命令/标记及后续TTY/服务/终端/关机，原独立目录已移除；普通system仍用GICv3，二者共享内核构建。ARM system仍展开perf icount、根扩容和只读挂载profile；后者额外运行两种FAT根场景。普通QEMU默认41次（ARM15），只有配置实际兼容才共享启动，不能按目录或list行数计算启动。
 
 ### CI路径路由
 
@@ -172,29 +174,19 @@ STARRY_SYSTEM_TEST_SUMMARY: total=1 passed=1 failed=0 elapsed_s=0.012
 
 账本的 `source`、`program`、原处置和验证记录描述迁移时的事实，不是当前选择器。
 以 `qemu/standard/system/<功能分类>/<叶目录>/CMakeLists.txt` 核对当前 target 和安装名，
-定向执行用 `-c qemu/system/<叶目录>`。按契约重命名不减少测例数量；LTP 未覆盖的独立
-失败边界和架构配置仍保留在相应 native 用例。新增测试先说明已有契约及 suite 的缺口、
+定向执行用 `-c qemu/system/<叶目录>`。按契约重命名不减少测例数量；迁移中退出的未覆盖场景以账本为准。新增测试先说明已有契约及 suite 的缺口、
 独有失败信号、最小覆盖和失败回滚所有权；应用自身验证归应用，默认只增加 suite 成员。
 
-原 `memory/bugfix-bug-mempolicy-validation` 不再有独立入口，断言归当前的三个
-`qemu/system/` 子项；它们仍各自安装到 `/usr/bin/starry-test-suit/`：
+原内存策略 native 用例已退出；固定 LTP 构建未启用 NUMA 支持，
+当前没有相应的正式 LTP 覆盖。处置及验证边界见迁移账本。
 
-| 叶目录选择器 | 安装 binary | 原验证与各自的额外判定 |
-| --- | --- | --- |
-| `syscall-test-get-mempolicy` | `test-get-mempolicy` | 默认策略及 node 0 掩码、拒绝无 `MPOL_F_ADDR` 的 `MPOL_F_NODE` 和混用 `MPOL_F_MEMS_ALLOWED`；另验地址所属节点、允许节点掩码及无效输出指针。 |
-| `syscall-test-set-mempolicy` | `test-set-mempolicy` | 接受 node 0 的 `MPOL_BIND`，拒绝未知模式（`EINVAL`）及坏 nodemask（`EFAULT`）；另验其他单节点模式与 `MPOL_F_STATIC_NODES`。 |
-| `syscall-test-mbind` | `test-mbind` | 接受对齐页绑定 node 0，未对齐地址为 `EINVAL`、坏 nodemask 为 `EFAULT`；另验零长度及未知模式、flags。 |
-
-保留各 syscall 的编号分支：缺少 libc 定义时，x86_64 使用 get/set/mbind
-`239/238/237`，AArch64、RISC-V、LoongArch 使用 `236/237/235`。其他目标若仍无定义，
-只跳过该 syscall 的用例；不把跳过当作功能已验证。
-
-`qemu/system/ltp-syscalls` 使用 rootfs 中固定的 Linux Test Project
+`qemu/standard/system/ltp/ltp-syscalls` 使用根文件系统中的 Linux Test Project
 `20260529`（上游 commit `3a64d78f58bdceba93ed321e91215fb969a047ed`）。
-该目录不会复制 LTP 测试逻辑：`cases.txt` 中每个 testcase 会生成一个独立 wrapper，
-wrapper 在 guest 内依次确认 `/opt/ltp/Version`、`runtest/syscalls` 的唯一条目和对应
-可执行文件，然后原样运行上游命令并传播退出码；即使 LTP 返回 0，wrapper 也会检查
-输出并拒绝 `TCONF`、`TBROK`、`TFAIL`，并且至少出现一项 `TPASS`。
+进入 LTP 阶段时，系统测试程序核对一次 `/opt/ltp/Version`，扫描一次
+`runtest/syscalls`，为本次选中的每项测试记录唯一的非空命令。缺项、重复或版本不符均会使本批次失败。
+每项测试仍由独立脚本检查可执行文件，按 `STARRY_LTP_COMMAND` 传入的参数执行并传播退出码。
+脚本回放输出时同时检查结果。即使上游返回 0，出现 `TCONF`、`TBROK`、`TFAIL` 或缺少
+`TPASS` 也会失败。
 `minimum-passes.txt` 保存从固定上游源码核实的完成数量契约；例如 `execve03` 必须完成
 六个 errno 用例，不能把“前四项通过后进程被错误替换、随后退出 0”当成成功。
 `CMakeLists.txt` 把该门槛写入每个 wrapper，兼容新旧 LTP 输出中 `TPASS` 的空格差异。
@@ -356,12 +348,12 @@ cargo xtask starry test qemu --arch riscv64 -c qemu/riscv64-serial-irq
 
 默认 Alpine 镜像在启动前准备 BusyBox init 与 OpenRC。分组 runner 由
 `starry-autorun` 服务执行，终端由 BusyBox init 重新拉起；测试命令结束不再等同于
-根 PID 1 退出。`qemu/pid1`、`qemu/pid1-exit`、`qemu/pid1-exit-thread` 和 `qemu/pid1-fault` 安装专用
-`/sbin/init`，验证根 PID 1 的信号、回收语义、两种退出入口与同步缺页；`qemu/openrc` 验证服务管理和终端重新拉起。
+根 PID 1 退出。`qemu/pid1`、`qemu/pid1-exit`、`qemu/pid1-exit-thread` 和 `qemu/pid1-fault` 通过 `host-initramfs.toml` 的 `init_project` 指定用例目录下的 CMake 工程，
+将静态链接程序安装到归档的 `/init`，验证根 PID 1 的信号、回收语义、两种退出入口与同步缺页；`qemu/openrc` 验证服务管理和终端重新拉起。
 
 `qemu/host-initramfs`、`qemu/host-initramfs-disk-fallback` 与 `qemu/host-initramfs-switch-root` 在 case 目录放置
 `host-initramfs.toml`，其中 `source` 指向工作区内的归档目录；可选的
-`init_source` 指向 AArch64 `/init` 的 C 源码，同目录须有 `entry-aarch64.S`。
+`init_source` 指向 AArch64 或 RISC-V 的独立 C 源码，同目录须有对应的入口汇编。该选项与 `init_project` 互斥。
 axbuild 在运行前用 clang/lld 编译 `/init`、构建 `newc` 归档，再交给 QEMU。
 运行配置不要再写固定 `initramfs` 路径。内存根用例不接磁盘，磁盘回退用例
 显式配置主 rootfs drive；两者分别检查 `/init` 优先和无 `/init` 时的 `root=`。
@@ -707,7 +699,7 @@ StarryOS 的同名 Rust 静态预设作为内核配置；只有 app 目录存在
 运行示例：
 
 ```bash
-cargo xtask starry test board --board orangepi-5-plus
+cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus \
   --board-config board-orangepi-5-plus.toml
@@ -804,7 +796,7 @@ cargo xtask starry test qemu -l
 cargo xtask starry test board -l
 
 # board
-cargo xtask starry test board --board orangepi-5-plus
+cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
 
 # 迁出的 heavy app

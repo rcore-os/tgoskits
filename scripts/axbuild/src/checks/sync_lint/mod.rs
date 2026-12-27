@@ -3,6 +3,7 @@ use std::{collections::HashSet, path::PathBuf};
 use anyhow::{Context, bail};
 
 mod git;
+mod locks;
 mod parser;
 mod rules;
 
@@ -41,7 +42,8 @@ pub(crate) fn run_sync_lint_command(args: &crate::SyncLintArgs) -> anyhow::Resul
         git::SyncLintSelection::All { .. } => git::workspace_rust_source_files(&packages)?,
         git::SyncLintSelection::Files(files) => files,
     };
-    let findings = parser::files_findings(files)?;
+    let policy = locks::Policy::load(&metadata.workspace_metadata, &workspace_root, &packages)?;
+    let findings = parser::files_findings(files, policy.as_ref())?;
 
     if findings.is_empty() {
         println!("all sync-lint checks passed");

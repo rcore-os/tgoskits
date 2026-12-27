@@ -41,7 +41,7 @@ use super::epoll_topology::{
     prepare_nested_link, reserve_nested_link,
 };
 #[cfg(not(all(test, not(axtest))))]
-use crate::sync::{LockdepMutexExt, Mutex};
+use crate::sync::Mutex;
 use crate::{
     StarryError, StarryResult,
     file::{FileLike, get_file_like, signalfd::Signalfd},
@@ -800,14 +800,8 @@ fn lock_epoll_scan(inner: &EpollInner, depth: usize) -> crate::sync::MutexGuard<
 /// Acquires this instance's scan-owner lock; the host test build has no
 /// lockdep subclass validation.
 #[cfg(all(test, not(axtest)))]
-fn lock_epoll_scan<'a>(
-    inner: &'a EpollInner,
-    _depth: usize,
-) -> std::sync::MutexGuard<'a, ()> {
-    inner
-        .scan_lock
-        .lock()
-        .expect("epoll scan lock poisoned")
+fn lock_epoll_scan<'a>(inner: &'a EpollInner, _depth: usize) -> std::sync::MutexGuard<'a, ()> {
+    inner.scan_lock.lock().expect("epoll scan lock poisoned")
 }
 
 /// Records the releasing context of a watched epoll for the ownership-handoff
@@ -888,9 +882,7 @@ impl EpollInner {
                     }
                 }
                 InterestReadiness::Stale => {
-                    if self.retire_stale_candidate(&interest, depth)
-                        == StaleCleanup::Republished
-                    {
+                    if self.retire_stale_candidate(&interest, depth) == StaleCleanup::Republished {
                         return true;
                     }
                 }
@@ -914,9 +906,10 @@ impl EpollInner {
         // Only a consumed lease is re-registered; an armed lease is kept.
         let _ = self.refresh_waker(interest, false, depth);
         let ready = interest.is_enabled()
-            && interest.key.get_file().is_some_and(|file| {
-                !interest.matched_events(file.as_ref(), depth).is_empty()
-            });
+            && interest
+                .key
+                .get_file()
+                .is_some_and(|file| !interest.matched_events(file.as_ref(), depth).is_empty());
         if ready {
             // Readiness observed after the re-arm closes the retire window.
             // Restore the candidate at the head and defer one wake for the
@@ -1199,7 +1192,8 @@ impl EpollInner {
                 false
             }
             ReadyMembership::ClaimedNotified => {
-                if !interest.transition_ready(ReadyMembership::ClaimedNotified, ReadyMembership::Queued)
+                if !interest
+                    .transition_ready(ReadyMembership::ClaimedNotified, ReadyMembership::Queued)
                 {
                     return false;
                 }
@@ -1220,7 +1214,8 @@ impl EpollInner {
     fn finish_ready_discarded(&self, interest: &Arc<EpollInterest>) {
         let _queue = self.ready_queue.lock_irqsave();
         if !interest.transition_ready(ReadyMembership::Claimed, ReadyMembership::Idle) {
-            let _ = interest.transition_ready(ReadyMembership::ClaimedNotified, ReadyMembership::Idle);
+            let _ =
+                interest.transition_ready(ReadyMembership::ClaimedNotified, ReadyMembership::Idle);
         }
     }
 
@@ -1874,7 +1869,9 @@ impl Epoll {
                         // Restore the failed candidate at its original FIFO
                         // position, merging a notification it received while
                         // owned, so the next wait retries it first.
-                        if self.inner.finish_ready_linked(&interest, LinkPosition::Front)
+                        if self
+                            .inner
+                            .finish_ready_linked(&interest, LinkPosition::Front)
                             != FinishLink::Ignored
                         {
                             published += 1;
@@ -1888,7 +1885,9 @@ impl Epoll {
                         // Level-triggered: link the interest behind the
                         // unvisited entries, so this wait cannot deliver it
                         // twice and the next waiter makes progress.
-                        if self.inner.finish_ready_linked(&interest, LinkPosition::Tail)
+                        if self
+                            .inner
+                            .finish_ready_linked(&interest, LinkPosition::Tail)
                             != FinishLink::Ignored
                         {
                             published += 1;
@@ -1923,7 +1922,9 @@ impl Epoll {
                         // Foreign context: the owner's candidate must survive.
                         // Keep it at the tail and let its owner refresh a
                         // consumed lease once.
-                        let _ = self.inner.finish_ready_linked(&interest, LinkPosition::Tail);
+                        let _ = self
+                            .inner
+                            .finish_ready_linked(&interest, LinkPosition::Tail);
                         if !interest.registration_is_armed() && interest.request_owner_repoll() {
                             self.inner.defer_ready_waiters(1);
                         }

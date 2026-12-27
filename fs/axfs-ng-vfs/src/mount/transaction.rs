@@ -57,7 +57,13 @@ impl Location {
 
     fn check_attachments(&self, check: BindingCheck<'_>) -> VfsResult<()> {
         let mut mount = self.mountpoint.clone();
-        while let Some((parent, anchor)) = mount.binding() {
+        loop {
+            if mount.active_uses.lock().normally_unmounted {
+                return Err(VfsError::NotFound);
+            }
+            let Some((parent, anchor)) = mount.binding() else {
+                break;
+            };
             check.check_domain(parent.domain())?;
             // Location::parent skips the covered object. Validate that
             // object as well as its containing mount's ancestor segment.

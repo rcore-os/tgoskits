@@ -58,7 +58,11 @@ mod axtests {
         use alloc::{boxed::Box, sync::Arc};
         use core::sync::atomic::{AtomicBool, Ordering};
 
-        use ax_task::{sync::WaitQueue, thread::ThreadState};
+        use ax_task::{
+            sched::{CpuSet, RtPriority, SchedulePolicy},
+            sync::{MigrationGuard, WaitQueue},
+            thread::ThreadState,
+        };
 
         use crate::compat::drm::session::{auth::drm_file_get_master, file_types::DrmFile};
 
@@ -68,7 +72,15 @@ mod axtests {
         let start = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(WaitQueue::new());
+        // An RT guard allows preemption but forbids ordinary blocking. Wake
+        // a higher-priority local contender so it preempts this owner and
+        // must park instead of spinning on an owner running on another CPU.
+        let owner = MigrationGuard::new().unwrap();
+        let mut affinity = CpuSet::empty(ax_hal::cpu_num());
+        assert!(affinity.insert(owner.cpu()));
         let contender = crate::task::kernel_thread_builder("drm-master-lookup".into())
+            .affinity(affinity)
+            .policy(SchedulePolicy::fifo(RtPriority::new(80).unwrap()))
             .spawn({
                 let start = start.clone();
                 let entered = entered.clone();
@@ -89,15 +101,19 @@ mod axtests {
         start.store(true, Ordering::Release);
         ready.notify_all();
         let end = ax_hal::time::monotonic_time_nanos() + 2_000_000_000;
-        while !entered.load(Ordering::Acquire) || contender.state() != ThreadState::Blocked {
-            assert!(
-                ax_hal::time::monotonic_time_nanos() < end,
-                "RT lookup did not block"
-            );
+        let blocked = loop {
+            if entered.load(Ordering::Acquire) && contender.state() == ThreadState::Blocked {
+                break true;
+            }
+            if ax_hal::time::monotonic_time_nanos() >= end {
+                break false;
+            }
             core::hint::spin_loop();
-        }
+        };
         drop(guard);
+        drop(owner);
         contender.join().unwrap();
+        assert!(blocked, "RT lookup did not block");
         assert!(irqs_enabled());
         assert_eq!(validate_blocking_context(), Ok(()));
     }

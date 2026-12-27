@@ -23,7 +23,7 @@ use crate::{
         MAX_EXEC_ARG_BYTES, MmHandle, load_user_app, new_user_image_builder,
         validate_exec_arg_size, vm_load_string, vm_load_until_nul,
     },
-    sync::{InterruptibleMutexExt, Mutex},
+    sync::Mutex,
     task::{
         ForcedSignalDisposition, TidNumber, UserTaskRef, force_current_signal, future::block_on,
         zap_thread,

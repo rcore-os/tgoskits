@@ -15,7 +15,7 @@ English | [中文](README_CN.md) · [Website](https://rcore-os.cn/tgoskits/) · 
 
 ## 1. Quick start
 
-Run Rust Hello World on StarryOS in QEMU. No board is required. Clone the repository on a Linux development machine, or open the root of an existing checkout.
+Boot StarryOS in QEMU and explore its interactive shell. No board is required. Clone the repository on a Linux development machine, or open the root of an existing checkout.
 
 ```bash
 git clone https://github.com/rcore-os/tgoskits.git
@@ -27,20 +27,23 @@ cd tgoskits
 Open the repository in a coding assistant that supports project skills. The [Studio skill](.agents/skills/studio/SKILL.md) is included. **Send this line in chat.**
 
 ```text
-$studio Run Starry Hello World
+$studio Run StarryOS
 ```
 
-The assistant prepares the experiment, starts Studio and runs the example in QEMU. If asked, specify your browser’s operating system, shell and SSH destination. Paste the returned one-line command into **a terminal on the computer running your browser**. Studio opens on the overview. Open the entry in the run history and check for `Hello from Rust on StarryOS!` and `TEST PASSED`.
+The assistant prepares an experiment and boots StarryOS. If asked, specify your browser’s operating system, shell and SSH destination. Paste the returned command into **a terminal on the computer running your browser**. Open the active experiment on the Studio overview. When you see `root@starry:~#`, select **Take control** (接管输入). Refreshing or closing the page leaves the guest running. Select **Stop** (停止) to end the session.
 
-To start the experiment yourself, ask `$studio Configure Starry Hello World`, then select **Run** in Experiments. For a task like `$studio Develop an RK3588 Ethernet driver`, follow the development plan and watch device interaction in the console. See the [Studio quick start](https://rcore-os.cn/tgoskits/agent) and [local and remote access guide](tools/hardware-kit/README.md).
+To prepare an experiment without starting QEMU, ask `$studio Configure StarryOS`. Select **Run** in Experiments when ready. You can also request a development task such as `$studio Develop an RK3588 Ethernet driver`. See the [Studio quick start](https://rcore-os.cn/tgoskits/agent) and [connection guide](tools/hardware-kit/README.md).
 
 ### 1.2 Run in a terminal
 
-With the [toolchain and x86_64 QEMU](https://rcore-os.cn/tgoskits/docs/quickstart/overview) installed, run the same example from the repository root. The output appears in your terminal.
+With the [toolchain and x86_64 QEMU](https://rcore-os.cn/tgoskits/docs/quickstart/overview) installed, run these commands from the repository root. The first updates the workspace’s default build configuration. The second boots StarryOS into its shell.
 
 ```bash
-cargo xtask starry app qemu -t qemu/rust-hello --arch x86_64
+cargo xtask starry defconfig qemu-x86_64
+cargo xtask starry qemu
 ```
+
+To run the automated Rust Hello World test, use `cargo xtask starry app qemu -t qemu/rust-hello --arch x86_64`. This test checks the output and exits.
 
 ## 2. Development environment
 
@@ -48,7 +51,7 @@ ArceOS, StarryOS and Axvisor share the `cargo xtask` commands for builds, QEMU r
 
 ### 2.1 Environment Setup
 
-The project container includes Rust, QEMU and cross-compilation tools. Start it from the repository root, then run the QEMU command above inside the container.
+The project container includes Rust, QEMU and cross-compilation tools. Start it from the repository root, then run the `defconfig` and `qemu` commands above inside the container.
 
 ```bash
 docker pull ghcr.io/rcore-os/tgoskits-container:latest

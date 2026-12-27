@@ -64,7 +64,7 @@ python3 .agents/skills/update-std-tests/scripts/std_test_candidates.py apply --r
 ## 筛选策略
 
 - 纳入：库软件包、只有二进制目标的示例软件包。
-- 按名称排除：`tg-xtask`、`axlibc`、`arm_vcpu`、`riscv_vcpu`、`axvisor`。
+- 按名称排除：`axlibc`、`arm_vcpu`、`riscv_vcpu`、`axvisor`。
 - 按失败特征排除：`invalid register`、`undefined symbol: main`，这两类表明软件包不兼容宿主机。
 - 测试方式：普通包可完整执行 `cargo test -p <package>`，不使用 `--no-run`；带有 `host-test`、固定 feature profile 或测试发现断言的软件包必须通过 `cargo xtask test` 的正式 profile 验证。
 

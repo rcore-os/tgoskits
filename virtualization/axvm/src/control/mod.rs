@@ -223,13 +223,28 @@ pub(crate) fn run(
     };
     match owner.prepare_run(first_run, signals, ports) {
         Ok(()) => {
-            owner.current_operation = None;
-            owner.publish();
-            creation.finish(Ok(shared.handle()));
+            let result = exit.promote_native_power_lease().map(|()| {
+                owner.current_operation = None;
+                owner.publish();
+            });
+            match result {
+                Ok(()) => creation.finish(Ok(shared.handle())),
+                Err(error) => {
+                    // Resources were installed but native authority failed to
+                    // promote. Keep the failed instance and its resources for
+                    // the normal destroy/exit cleanup path instead of
+                    // releasing authority before resource cleanup completes.
+                    owner.record_failure(error.clone());
+                    owner.current_operation = None;
+                    owner.publish();
+                    creation.finish(Err(error));
+                }
+            }
         }
         Err(error) => {
-            // The owner and reservation remain available for a retrying destroy.
-            // In particular, failed device teardown cannot release live backing.
+            // The owner and provisional reservation remain attached to the
+            // failed instance until its destroy/exit cleanup completes; a
+            // provisional reservation is not yet a runtime generation lease.
             owner.record_failure(error.clone());
             owner.current_operation = None;
             owner.publish();

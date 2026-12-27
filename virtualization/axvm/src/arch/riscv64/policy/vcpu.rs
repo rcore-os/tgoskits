@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-use core::{cell::UnsafeCell, marker::PhantomData, mem::size_of, ptr::NonNull};
+use core::{cell::UnsafeCell, mem::size_of, ptr::NonNull};
 use std::vec::Vec;
 
 use ax_cpu::{
@@ -32,7 +32,6 @@ use crate::arch::riscv64::policy::{
     EID_HVC, RiscvVcpuCreateConfig,
     consts::traps::irq::{S_SOFT, S_TIMER, is_supervisor_external},
     guest_mem,
-    host::RiscvHostOps,
     sbi_console::*,
     types::{
         RiscvAccessFlags, RiscvAccessWidth, RiscvGuestPhysAddr, RiscvGuestVirtAddr, RiscvIpiAbi,
@@ -108,7 +107,8 @@ unsafe impl StateMemory for VectorMemory {
 /// The value is confined to the architecture adapter; it is not part of any
 /// crate-public API. Its block-local hardware binding is installed and retired
 /// only through the crate-private [`Self::bind`]/[`Self::unbind`] pair.
-pub(crate) struct RiscvVcpu<H: RiscvHostOps> {
+#[derive(Default)]
+pub(crate) struct RiscvVcpu {
     regs: Vcpu<VectorMemory>,
     sbi: RISCVVCpuSbi,
     binding: Option<GuestBinding>,
@@ -118,34 +118,26 @@ pub(crate) struct RiscvVcpu<H: RiscvHostOps> {
     /// exposing the bound CSR state to a shared service.
     timer_deadline: Option<usize>,
     vector_host_cpu_id: Option<usize>,
-    _host: PhantomData<fn() -> H>,
 }
 
 // `GuestBinding` is intentionally `!Send`: it owns the saved host VS/HS CSR
 // banks of one hart and must be released on that same hart. That capability is
 // the only non-`Send` payload of this otherwise plain value.
 //
-// SAFETY: the type is crate-private and its binding API is crate-private, so no
-// downstream crate can name it. Within this crate a `GuestBinding` is installed
-// only by [`RiscvVcpu::bind`], whose sole caller is
-// `AxVCpu::with_backend_bound_current_cpu` through `BackendBinding::bind`
-// (`virtualization/axvm/src/vcpu.rs`). That scope holds the vCPU exclusively by
-// `&mut`, pins the host CPU, keeps the binding loaded until
-// `BackendBinding::finish`/`Drop` calls [`RiscvVcpu::unbind`] on the same hart,
-// and aborts the process if that retirement fails. The unique `&mut` borrow
-// means the value cannot be moved across the load/run/unload window, and
-// [`RiscvVcpu::bind`] rejects a second load, so the field carries a binding only
-// while the value is pinned. Moving the value between execution contexts
-// (construction, `Default`, and after `unbind`) always happens with an empty
-// binding. All other fields, including the owned vector banks in `regs` and
-// the integer `vector_host_cpu_id`, are `Send` and own no hart-local hardware
-// capability. Making the whole crate trusted is why this `unsafe impl` is
-// sound even though safe crate
-// code could, in principle, invoke `VmArchVcpuOps::bind` through the
-// `AxvmRiscvVcpu` wrapper; that is a private capability the engine never
-// exposes, and the review in the migration notes records this as the single
-// residual obligation on the engine.
-unsafe impl<H: RiscvHostOps> Send for RiscvVcpu<H> {}
+// SAFETY: This type and its `AxvmRiscvVcpu` adapter are crate-private. AxVM
+// moves the vCPU between threads only with an empty `binding`. Code inside
+// the crate must never move or replace the backend while it is bound.
+// `AxVCpu::with_backend_bound_current_cpu` uses `with_exclusive_scope` to
+// keep preemption disabled and the hart pinned across `Bindings::try_begin`
+// and `axvm_execution::with_bound`.
+// `PinnedBackend` forwards load and unload through `VmArchVcpuOps` to
+// `RiscvVcpu::bind` and `RiscvVcpu::unbind`. A second bind is rejected.
+// After a successful bind, cleanup restores the host CSR banks on the same
+// hart, including on error or unwind. If unloading fails,
+// `PinnedBackend::retirement_failed` aborts before the CPU pin is released.
+// All other fields are `Send`, including the owned vector banks in `regs`
+// and the CPU ID in `vector_host_cpu_id`.
+unsafe impl Send for RiscvVcpu {}
 
 #[derive(RustSBI)]
 struct RISCVVCpuSbi {
@@ -181,21 +173,7 @@ impl Default for RISCVVCpuSbi {
     }
 }
 
-impl<H: RiscvHostOps> Default for RiscvVcpu<H> {
-    fn default() -> Self {
-        Self {
-            regs: Vcpu::default(),
-            sbi: RISCVVCpuSbi::default(),
-            binding: None,
-            hart_id: 0,
-            timer_deadline: None,
-            vector_host_cpu_id: None,
-            _host: PhantomData,
-        }
-    }
-}
-
-impl<H: RiscvHostOps> RiscvVcpu<H> {
+impl RiscvVcpu {
     /// Creates a new RISC-V vCPU.
     pub fn new(
         _vm_id: usize,
@@ -235,7 +213,6 @@ impl<H: RiscvHostOps> RiscvVcpu<H> {
             hart_id: config.hart_id,
             timer_deadline: None,
             vector_host_cpu_id,
-            _host: PhantomData,
         })
     }
 
@@ -329,10 +306,9 @@ impl<H: RiscvHostOps> RiscvVcpu<H> {
 
     /// Binds the vCPU to the current physical CPU.
     ///
-    /// Crate-private on purpose: the only caller is the CPU-pinned
-    /// `BackendBinding` scope, which owns the value by `&mut` and retires the
-    /// binding with [`Self::unbind`] before releasing the host CPU. No other
-    /// module may install a live binding and then move the value.
+    /// AxVM calls this through `PinnedBackend::load` in `axvm_execution::with_bound`.
+    /// Keep the backend on this hart until [`Self::unbind`] restores the host
+    /// CSR banks, even if guest entry fails.
     pub(crate) fn bind(&mut self) -> RiscvVcpuResult {
         if self.binding.is_some() {
             return Err(RiscvVcpuError::BadState);
@@ -464,7 +440,7 @@ impl<H: RiscvHostOps> RiscvVcpu<H> {
     }
 }
 
-impl<H: RiscvHostOps> RiscvVcpu<H> {
+impl RiscvVcpu {
     #[cfg(feature = "sstc")]
     #[inline]
     pub(crate) fn program_guest_timer(&mut self, deadline: usize) -> RiscvVcpuResult {
@@ -499,7 +475,7 @@ impl<H: RiscvHostOps> RiscvVcpu<H> {
     }
 }
 
-impl<H: RiscvHostOps> RiscvVcpu<H> {
+impl RiscvVcpu {
     /// Inject a synchronous VS exception so the guest handles a fault that happened during
     /// hypervisor-side instruction emulation.
     fn inject_guest_exception(
@@ -1188,19 +1164,10 @@ impl<H: RiscvHostOps> RiscvVcpu<H> {
 mod tests {
 
     use super::*;
-    use crate::arch::riscv64::policy::{RiscvHostPhysAddr, RiscvHostVirtAddr};
-
-    struct TestHost;
-
-    impl RiscvHostOps for TestHost {
-        fn virt_to_phys(_vaddr: RiscvHostVirtAddr) -> RiscvHostPhysAddr {
-            RiscvHostPhysAddr::from_usize(0)
-        }
-    }
 
     #[test]
     fn retentive_suspend_retires_the_ecall_and_rejects_unsupported_states() {
-        let mut vcpu = RiscvVcpu::<TestHost>::default();
+        let mut vcpu = RiscvVcpu::default();
         vcpu.regs.trap_csrs.scause = 10;
         vcpu.regs.guest_regs.sepc = 0x8020_0000;
         vcpu.set_gpr_from_gpr_index(GprIndex::A7, hsm::EID_HSM);
@@ -1232,7 +1199,7 @@ mod tests {
 
     #[test]
     fn console_decode_returns_owned_abi_values_without_firmware_access() {
-        let mut vcpu = RiscvVcpu::<TestHost>::default();
+        let mut vcpu = RiscvVcpu::default();
         vcpu.regs.trap_csrs.scause = 10;
         vcpu.regs.guest_regs.sepc = 0x8020_0000;
         vcpu.set_gpr_from_gpr_index(GprIndex::A7, EID_DBCN);
@@ -1250,7 +1217,7 @@ mod tests {
 
     #[test]
     fn legacy_ipi_completion_updates_only_a0() {
-        let mut vcpu = RiscvVcpu::<TestHost>::default();
+        let mut vcpu = RiscvVcpu::default();
         let request = RiscvIpiRequest::new(1, 0, RiscvIpiAbi::Legacy);
 
         for (completion, expected) in [
@@ -1273,7 +1240,7 @@ mod tests {
 
     #[test]
     fn sbi_v02_ipi_completion_updates_a0_and_a1() {
-        let mut vcpu = RiscvVcpu::<TestHost>::default();
+        let mut vcpu = RiscvVcpu::default();
         let request = RiscvIpiRequest::new(1, 0, RiscvIpiAbi::SbiV02);
 
         for (completion, expected) in [
@@ -1296,7 +1263,7 @@ mod tests {
 
     #[test]
     fn unbound_vcpu_rejects_unbind_before_touching_host_csrs() {
-        let mut vcpu = RiscvVcpu::<TestHost>::default();
+        let mut vcpu = RiscvVcpu::default();
 
         assert_eq!(vcpu.unbind(), Err(RiscvVcpuError::BadState));
     }

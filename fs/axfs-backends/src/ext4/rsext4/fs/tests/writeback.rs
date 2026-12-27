@@ -204,6 +204,37 @@ fn closing_cached_admission_blocks_mutations_but_still_allows_page_writeback() {
 }
 
 #[test]
+fn cached_write_drain_waits_for_every_guard_on_its_own_filesystem() {
+    let (closing, _) = test_filesystem(false);
+    let (other, _) = test_filesystem(false);
+    let mut guards = [
+        CachedWriteGuard::acquire(&closing).unwrap(),
+        CachedWriteGuard::acquire(&closing).unwrap(),
+    ]
+    .into_iter();
+
+    // Release just one owner per wake. Returning after the first wake would
+    // race the final writeback pass against the remaining cached mutation.
+    closing
+        .cached_writes
+        .close_and_drain_with(|| {
+            assert_eq!(
+                CachedWriteGuard::acquire(&closing).unwrap_err(),
+                VfsError::ResourceBusy
+            );
+            let _independent = CachedWriteGuard::acquire(&other).unwrap();
+            drop(guards.next().expect("waited after the last guard left"));
+            Ok(())
+        })
+        .unwrap();
+    assert!(guards.next().is_none(), "drain returned with a live guard");
+    assert_eq!(
+        CachedWriteGuard::acquire(&closing).unwrap_err(),
+        VfsError::ResourceBusy
+    );
+}
+
+#[test]
 fn cached_write_guard_releases_admission_on_an_error_return() {
     let (filesystem, _) = test_filesystem(false);
     let acquire_then_fail = || -> VfsResult<()> {
@@ -221,16 +252,74 @@ fn cached_write_guard_releases_admission_on_an_error_return() {
 }
 
 #[test]
+fn shutdown_waits_for_an_admitted_journal_flush_before_unmount() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    ax_block::os::task::install_test_runtime_ops();
+    let (filesystem, root, _) = super::sync_policy::background_mount();
+    root.create(
+        "pending",
+        CreateSpec::Regular,
+        CreateAttr::new(NodePermission::default(), 0, 0),
+    )
+    .unwrap();
+    let (entered, flushing) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let writer = filesystem.clone();
+    let flush = thread::spawn(move || {
+        let probe = super::namespace::watch_flush(move || {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        });
+        writer.sync_to_disk().unwrap();
+        probe.finish();
+    });
+    flushing.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The device cannot complete the outstanding flush until shutdown has
+    // actually registered a waiter, with operation admission already closed.
+    let closing = Arc::downgrade(&filesystem);
+    filesystem.admission.on_drain_wait(move || {
+        let closing = closing.upgrade().unwrap();
+        assert!(!closing.lock().shutdown_attempted);
+        assert!(matches!(
+            closing.admit_operation(),
+            Err(VfsError::ResourceBusy)
+        ));
+        release.send(()).unwrap();
+    });
+    filesystem.shutdown().unwrap();
+    flush.join().unwrap();
+    assert!(filesystem.lock().shutdown_attempted);
+    assert_eq!(filesystem.sync_to_disk(), Err(VfsError::ResourceBusy));
+}
+
+#[test]
 fn shutdown_flushes_cached_pages_before_closing_internal_inode_writes() {
     with_test_page_provider(true, |_| {
-        let (filesystem, file) = cached_test_file();
+        let (backend, _) = test_filesystem(false);
+        let (filesystem, vfs, file) = cache_on_filesystem(backend);
+        file.write_at(b"early".as_slice(), 0).unwrap();
+        let endpoint = Arc::new(ContendedMapping(AtomicBool::new(true)));
+        let endpoint_ref: Arc<dyn CacheMappingEndpoint> = endpoint.clone();
+        file.install_mapping_endpoint(&endpoint_ref).unwrap();
+
+        // A failed final pass must retain dirty data and restore admission
+        // before the caller can retry shutdown through the same VFS handle.
+        assert_eq!(vfs.shutdown(), Err(VfsError::ResourceBusy));
+        assert_eq!(file.dirty_pages_in_range(0, 1).unwrap(), [0]);
+        assert_backing_bytes(&file, b"start");
+        endpoint.0.store(false, Ordering::Release);
         file.write_at(b"final".as_slice(), 0).unwrap();
         assert_eq!(file.dirty_pages_in_range(0, 1).unwrap(), [0]);
 
-        filesystem.shutdown_filesystem().unwrap();
+        vfs.shutdown().unwrap();
 
         assert!(file.dirty_pages_in_range(0, 1).unwrap().is_empty());
         assert!(filesystem.lock().shutdown_attempted);
+        let direct = file.location().entry().as_file().unwrap();
+        assert_eq!(direct.append(b"wrong"), Err(VfsError::ResourceBusy));
+        assert_eq!(direct.set_len(0), Err(VfsError::ResourceBusy));
         assert_eq!(
             file.write_at(b"wrong".as_slice(), 0),
             Err(VfsError::ResourceBusy)

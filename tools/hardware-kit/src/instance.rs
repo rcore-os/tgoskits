@@ -373,8 +373,13 @@ pub(crate) fn serve(ws: Workspace, options: Options) -> Result<()> {
     let mut ack = String::new();
     io::stdin().read_line(&mut ack)?;
     ensure!(ack == "ok\n", "启动未确认");
-    runtime
-        .block_on(async { axum::serve(tokio::net::TcpListener::from_std(listener)?, app).await })?;
+    runtime.block_on(async {
+        use axum::serve::ListenerExt;
+        let listener = tokio::net::TcpListener::from_std(listener)?.tap_io(|tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
+        axum::serve(listener, app).await
+    })?;
     Ok(())
 }
 

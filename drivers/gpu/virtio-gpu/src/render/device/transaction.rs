@@ -120,6 +120,7 @@ enum Step {
         byte_len: usize,
         control: DisplayControl,
     },
+    CreateCursor(u32),
     AttachImport {
         image: Image,
         resource_id: u32,
@@ -159,6 +160,7 @@ pub(super) struct Engine {
     device: NonZeroU64,
     topology: DisplayTopology,
     confirmed: DisplayState,
+    cursors: Vec<cursor::Slot>,
     images: BTreeMap<DisplayImageId, Image>,
     image_jobs: Vec<image::ImageJob>,
     pending: Vec<Pending>,
@@ -192,7 +194,7 @@ impl OutputSnapshot {
 }
 
 impl Engine {
-    fn new(device: NonZeroU64, outputs: &[OutputSnapshot], has_cursor: bool) -> Self {
+    fn new(device: NonZeroU64, outputs: &[OutputSnapshot], cursor_base: Option<u32>) -> Self {
         let mut topology = DisplayTopology::default();
         let mut confirmed = DisplayState::default();
         for (index, output) in outputs.iter().enumerate() {
@@ -242,8 +244,10 @@ impl Engine {
                 config: LayerConfig::Disabled,
             });
         }
-        if has_cursor {
+        let mut cursors = Vec::new();
+        if let Some(base) = cursor_base {
             for index in 0..outputs.len() {
+                cursors.push(cursor::Slot::new(base + index as u32));
                 let (layer, state) = cursor::layer(index);
                 topology.layers.push(layer);
                 confirmed.layers.push(state);
@@ -253,6 +257,7 @@ impl Engine {
             device,
             topology,
             confirmed,
+            cursors,
             images: BTreeMap::new(),
             image_jobs: Vec::with_capacity(image::IMAGE_JOB_LIMIT),
             pending: Vec::with_capacity(outputs.len() * 2),
@@ -293,6 +298,9 @@ impl Engine {
         if lanes & CURSOR != 0
             && let Some(cursor) = state.cursor
         {
+            if matches!(cursor.config, LayerConfig::Cursor { .. }) {
+                self.cursors[index].created = true;
+            }
             self.confirmed.layers[index + self.confirmed.outputs.len()] = cursor;
         }
     }
@@ -320,36 +328,6 @@ impl Engine {
 }
 
 impl<T: Transport + Send + 'static> VirtIoGpuDevice<T> {
-    /// Binds cursor retirement semantics to this owner before transactional
-    /// display is selected. Without this binding the cursor plane is omitted.
-    ///
-    /// Returns `Unsupported` without a usable cursor queue, `Busy` after
-    /// transactional display selection, or `DeviceLost` after stop or loss.
-    ///
-    /// # Safety
-    ///
-    /// The caller must verify that this exact device instance, for the whole
-    /// owner lifetime, applies each cursor command before returning its used
-    /// descriptor. In particular, a replacement must finish reading the new
-    /// image, and replacement or hide must end all access by that scanout's
-    /// cursor to the old image, before returning the descriptor. This includes
-    /// accesses deferred to a display frontend or to a migration destination.
-    /// The driver uses that guarantee to release the old image use. PCI IDs,
-    /// negotiated features and the mere existence of a doorbell do not prove it.
-    pub unsafe fn bind_cursor_copy_completion(&mut self) -> Result<(), DisplayError> {
-        if self.lost || self.raw.is_reset() {
-            return Err(DisplayError::DeviceLost);
-        }
-        if self.transactions.is_some() {
-            return Err(DisplayError::Busy);
-        }
-        if !self.raw.has_cursor_queue() {
-            return Err(DisplayError::Unsupported);
-        }
-        self.cursor_copy_completion = true;
-        Ok(())
-    }
-
     /// Whether this owner permanently selected transactional display, even
     /// if the device has since been stopped or lost.
     pub fn transaction_display_selected(&self) -> bool {
@@ -365,11 +343,16 @@ impl<T: Transport + Send + 'static> VirtIoGpuDevice<T> {
         self.transaction_ready_for_enable()?;
         if self.transactions.is_none() {
             let id = new_token().map_err(|_| DisplayError::OutOfMemory)?;
-            self.transactions = Some(Engine::new(
-                id,
-                &self.outputs,
-                self.cursor_copy_completion && self.raw.has_cursor_queue(),
-            ));
+            // Reserve private wire IDs from the same monotonic allocator as
+            // client resources. No guest handle can destroy these host copies.
+            let cursor_base = self.raw.has_cursor_queue().then_some(self.next_resource);
+            if cursor_base.is_some() {
+                self.next_resource = self
+                    .next_resource
+                    .checked_add(self.outputs.len() as u32)
+                    .ok_or(DisplayError::OutOfMemory)?;
+            }
+            self.transactions = Some(Engine::new(id, &self.outputs, cursor_base));
         }
         Ok(self)
     }
@@ -620,10 +603,8 @@ impl<T: Transport + Send + 'static> DisplayController for VirtIoGpuDevice<T> {
                         {
                             sink.publish(DisplayEvent::Retired(old));
                         }
-                        // A cursor plane exists only for a bound backend.
-                        // Its matching UPDATE/HIDE used element, already
-                        // consumed by advance(), also proves the old cursor
-                        // access has ended. A Move preserves the use.
+                        // Only a private host image reaches cursorq. Its fenced
+                        // detach has already ended all access to the source.
                         if job.plan.lanes & CURSOR != 0
                             && let Some((_, old)) = cursor::usage(before.cursor)
                             && cursor::usage(job.plan.target.cursor).map(|(_, usage)| usage)
@@ -774,20 +755,30 @@ fn advance<T: Transport>(
                 .uploads
                 .iter()
                 .position(|lease| {
-                    lease
-                        .as_ref()
-                        .is_some_and(|lease| lease.resource == resource && lease.memory.is_none())
+                    lease.as_ref().is_some_and(|lease| {
+                        lease.resource == resource && lease.attachment.is_none()
+                    })
                 })
                 .ok_or(Error::InvalidParam)?;
             (raw.submit_display_control(control), Some(slot))
         }
         Step::Control(control) => (raw.submit_display_control(control), None),
+        Step::CreateCursor(id) => (
+            raw.enqueue_display_create(
+                id,
+                cursor::SIDE,
+                cursor::SIDE,
+                crate::Resource2dFormat::B8G8R8A8Unorm,
+            ),
+            None,
+        ),
         Step::AttachImport { resource_id, .. } => {
             let memory = job
                 .uploads
                 .iter()
                 .flatten()
-                .find_map(|lease| lease.memory)
+                .filter_map(|lease| lease.attachment.as_ref())
+                .find_map(|(id, memory)| (*id == resource_id).then_some(memory))
                 .ok_or(Error::InvalidParam)?;
             // SAFETY: the pool owns this read lease and its CPU exclusion.
             // It retires only after this sequence's detach or device stop.
@@ -800,7 +791,12 @@ fn advance<T: Transport>(
             let slot = job
                 .uploads
                 .iter()
-                .position(|lease| lease.as_ref().is_some_and(|lease| lease.memory.is_some()))
+                .position(|lease| {
+                    lease
+                        .as_ref()
+                        .and_then(|lease| lease.attachment.as_ref())
+                        .is_some_and(|(id, _)| *id == resource_id)
+                })
                 .ok_or(Error::InvalidParam)?;
             (raw.enqueue_display_detach(resource_id), Some(slot))
         }

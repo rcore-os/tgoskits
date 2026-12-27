@@ -114,7 +114,11 @@ impl Ext4Filesystem {
     }
 
     pub(crate) fn sync_to_disk(&self) -> VfsResult<()> {
-        let _operation = self.admission.enter().map_err(into_vfs_err)?;
+        let _operation = self.admit_operation()?;
+        self.sync_admitted_to_disk()
+    }
+
+    pub(crate) fn sync_admitted_to_disk(&self) -> VfsResult<()> {
         self.sync_core(CheckpointPolicy::LogPressure)
             .map_err(into_vfs_err)
     }
@@ -232,13 +236,12 @@ impl Ext4Filesystem {
     /// Legacy indirect writes cannot release their rollback owner mid-call.
     /// Drain older detached work, then temporarily use the synchronous core
     /// while holding state exclusion. Extent writes never enter this path.
-    pub(crate) fn write_legacy_inode(
+    pub(crate) fn write_admitted_legacy_inode(
         &self,
         inode: InodeNumber,
         offset: u64,
         bytes: &[u8],
     ) -> Ext4Result<()> {
-        let _operation = self.admission.enter()?;
         let _commit = self.writeback.gate.lock();
         self.sync_with_commit_gate(CheckpointPolicy::Drain)?;
         let mut state = self.lock();
