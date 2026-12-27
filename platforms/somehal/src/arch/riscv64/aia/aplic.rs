@@ -109,7 +109,7 @@ fn probe_aplic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         let state = AplicState::new(registers, routes.usable_sources);
         APLIC_CONTROLLER.init(AplicController {
             routes,
-            state: RawSpinLock::new(state),
+            state: RawSpinLock::new_initialized(state),
             warned_unrouted_identity: AtomicBool::new(false),
         });
         let controller = &*APLIC_CONTROLLER;

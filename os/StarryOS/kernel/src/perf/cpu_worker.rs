@@ -240,20 +240,30 @@ fn owner_worker(owner: PerfCpuId) -> crate::StarryResult<&'static Arc<PerfCpuWor
 
 /// Returns the CPUs that can own a PMU event and its interrupt.
 pub(super) fn worker_cpus() -> impl Iterator<Item = usize> {
-    CPU_WORKERS.iter().enumerate().filter_map(|(cpu, worker)| worker.as_ref().map(|_| cpu))
+    CPU_WORKERS
+        .iter()
+        .enumerate()
+        .filter_map(|(cpu, worker)| worker.as_ref().map(|_| cpu))
 }
 
 /// Starts one fixed worker per online shared CPU.
 pub(super) fn init() {
     let cpu_count = ax_runtime::hal::cpu_num();
-    let shared = ax_runtime::task::sched::active_cpu_set().expect("perf requires an online scheduler");
+    let shared =
+        ax_runtime::task::sched::active_cpu_set().expect("perf requires an online scheduler");
     let workers: Vec<_> = (0..cpu_count)
-        .map(|cpu| shared.contains(CpuId::new(cpu as u32)).then(|| Arc::new(PerfCpuWorker::new())))
+        .map(|cpu| {
+            shared
+                .contains(CpuId::new(cpu as u32))
+                .then(|| Arc::new(PerfCpuWorker::new()))
+        })
         .collect();
     CPU_WORKERS.init_once(workers);
 
     for (cpu, worker) in CPU_WORKERS.iter().enumerate() {
-        let Some(worker) = worker.clone() else { continue };
+        let Some(worker) = worker.clone() else {
+            continue;
+        };
         let mut affinity = CpuSet::empty(cpu_count);
         assert!(affinity.insert(CpuId::new(cpu as u32)));
         crate::task::kernel_thread_builder(format!("perf-cpu/{cpu}"))

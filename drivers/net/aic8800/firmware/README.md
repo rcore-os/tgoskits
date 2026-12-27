@@ -10,8 +10,8 @@ The crate build script resolves the blobs on demand and verifies them
 byte-for-byte against pinned SHA-256 digests before writing them to Cargo's
 `OUT_DIR`. A valid blob already present in `OUT_DIR` is reused. For offline
 builds, put verified blobs in this directory or set `AIC8800_FIRMWARE_DIR` to
-an external cache. See [`../build.rs`](../build.rs) for the file manifest,
-digests, and source pin.
+an external cache. 文件清单、摘要和上游版本见 [firmware.sha256](../firmware.sha256)。
+持续集成的公共镜像预装这些文件，自托管测试通过 `tg-xtask` 制品取得相同的固件。
 
 ## Source
 

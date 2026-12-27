@@ -49,10 +49,10 @@ fn mutex_initialization_sites_are_distinct() {
 
 fn spin_single_task_abba() {
     // Both the ax-sync bridge and native locks must use the same graph.
-    let lock_a = ax_sync::RawSpinLock::new(());
+    let lock_a = ax_sync::RawSpinLock::new_initialized(());
     let lock_b = RawSpinLock::new(());
     let shared = RawSpinRwLock::new(());
-    let other = ax_sync::RawSpinRwLock::new(());
+    let other = ax_sync::RawSpinRwLock::new_initialized(());
     // Recursive raw readers can pass each other in either order.
     {
         let _one = shared.read();
@@ -103,7 +103,7 @@ fn rwsem_lifetime() {
 fn third_party_classes() {
     use core::panic::Location;
 
-    use ax_lock_api::{Mutex, MutexClass};
+    use ax_sync::lock_api::{Mutex, MutexClass, SleepingMutexClass};
 
     enum Queue {}
     enum Device {}
@@ -113,6 +113,11 @@ fn third_party_classes() {
     impl MutexClass for Device {
         const SITE: &'static Location<'static> = Location::caller();
     }
+
+    // SAFETY: The test runtime binds the native sleeping PI mutex provider.
+    unsafe impl SleepingMutexClass for Queue {}
+    // SAFETY: The test runtime binds the native sleeping PI mutex provider.
+    unsafe impl SleepingMutexClass for Device {}
 
     let queue = Mutex::<Queue, _>::new(());
     let device = Mutex::<Device, _>::new(());
