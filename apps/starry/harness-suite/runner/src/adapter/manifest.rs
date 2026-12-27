@@ -580,7 +580,8 @@ mod tests {
         .unwrap();
         assert_eq!(m.id, "fake");
         assert!(m.supports("D1_FS"));
-        assert!(!m.supports("D6_UI"));
+        assert!(m.supports("D6_UI"));
+        assert_eq!(m.ui.kind, UiKind::Tui);
     }
 
     #[test]

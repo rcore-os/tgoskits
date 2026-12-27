@@ -376,12 +376,14 @@ fn unknown_dimension_exits_with_usage_error() {
 }
 
 #[test]
-fn known_but_unimplemented_dimension_is_skipped_not_green() {
+fn undeclared_dimension_is_skipped_not_green() {
+    // A dimension the agent does not declare must surface as SKIP (never as a
+    // silent pass). claude-code has `ui.kind=none`, so D6_UI is undeclared.
     let registry = suite_registry();
     let output = run_cli(&[
         "run",
         "--agent",
-        "fake",
+        "claude-code",
         "--dim",
         "D6_UI",
         "--registry",
@@ -395,10 +397,10 @@ fn known_but_unimplemented_dimension_is_skipped_not_green() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("HARNESS_MATRIX_ROW: fake|D6_UI|SKIP|"),
+        stdout.contains("HARNESS_MATRIX_ROW: claude-code|D6_UI|SKIP|"),
         "{stdout}"
     );
-    assert!(stdout.contains("dimension not implemented"), "{stdout}");
+    assert!(stdout.contains("not declared"), "{stdout}");
     assert!(
         stdout.contains("HARNESS_SUMMARY: passed=0 skipped=1 failed=0"),
         "{stdout}"

@@ -9,6 +9,7 @@ pub mod d2_shell;
 pub mod d3_search;
 pub mod d4_git;
 pub mod d5_net;
+pub mod d6_ui;
 
 use crate::{
     core::dimension::Dimension,
@@ -24,6 +25,7 @@ pub fn all() -> Vec<Box<dyn Dimension>> {
         Box::new(d3_search::D3Search),
         Box::new(d4_git::D4Git),
         Box::new(d5_net::D5Net::default()),
+        Box::new(d6_ui::D6Ui),
     ]
 }
 

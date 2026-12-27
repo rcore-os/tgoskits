@@ -22,7 +22,8 @@ use harness_suite::{
     },
 };
 
-const USAGE: &str = "usage: fake-agent --prompt <text> --base-url <url> [--protocol anthropic]";
+const USAGE: &str = "usage: fake-agent --prompt <text> --base-url <url> [--protocol anthropic]\n\
+                    \x20      fake-agent --tui --base-url <url>";
 const MAX_ROUNDS: usize = 8;
 const MAX_TOKENS: u64 = 1024;
 const MODEL: &str = "mock-model";
@@ -37,6 +38,7 @@ struct Args {
 enum ParsedArgs {
     Help,
     Run(Args),
+    Tui { base_url: String },
 }
 
 fn main() -> ExitCode {
@@ -46,6 +48,15 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(ParsedArgs::Run(args)) => args,
+        Ok(ParsedArgs::Tui { base_url }) => {
+            return match tui::run(&base_url) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("fake-agent: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Err(err) => {
             eprintln!("fake-agent: {err}");
             eprintln!("{USAGE}");
@@ -65,6 +76,7 @@ fn main() -> ExitCode {
 fn parse_args() -> Result<ParsedArgs, String> {
     let mut prompt = None;
     let mut base_url = None;
+    let mut tui = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -72,6 +84,7 @@ fn parse_args() -> Result<ParsedArgs, String> {
             "--help" | "-h" => return Ok(ParsedArgs::Help),
             "--prompt" => prompt = Some(next_value(&mut args, "--prompt")?),
             "--base-url" => base_url = Some(next_value(&mut args, "--base-url")?),
+            "--tui" => tui = true,
             "--protocol" => {
                 // `anthropic` is the default and the only implemented protocol.
                 let protocol = next_value(&mut args, "--protocol")?;
@@ -85,9 +98,13 @@ fn parse_args() -> Result<ParsedArgs, String> {
         }
     }
 
+    let base_url = base_url.ok_or_else(|| "missing --base-url".to_string())?;
+    if tui {
+        return Ok(ParsedArgs::Tui { base_url });
+    }
     Ok(ParsedArgs::Run(Args {
         prompt: prompt.ok_or_else(|| "missing --prompt".to_string())?,
-        base_url: base_url.ok_or_else(|| "missing --base-url".to_string())?,
+        base_url,
     }))
 }
 
@@ -611,5 +628,165 @@ mod tests {
         let failed = execute_tool("run_shell", r#"{"command":"printf boom; exit 3"}"#);
         assert!(failed.is_error);
         assert!(failed.content.contains("boom"), "{}", failed.content);
+    }
+}
+
+/// Minimal interactive TUI mode (`--tui`) for exercising the PTY driver (D6).
+///
+/// The screen is an append-only transcript: a width-fitting rule, the mock
+/// conversation and an `input:` line whose draft echoes keystrokes. Real TUI
+/// behavior on display: terminal capability probes on startup (DSR/DA1/Kitty),
+/// SIGWINCH re-render at the new width, `Ctrl-C` clearing the draft without
+/// killing the session, and `/exit` ending it cleanly.
+mod tui {
+    use super::*;
+    use harness_suite::adapter::pty::ui as pty_ui;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    static WINCH: AtomicBool = AtomicBool::new(false);
+    const RULE: char = '─';
+
+    pub fn run(base_url: &str) -> Result<(), String> {
+        let tty = std::fs::File::open("/dev/tty").map_err(|e| format!("open /dev/tty: {e}"))?;
+        let _raw = pty_ui::set_raw_mode(&tty).map_err(|e| format!("raw mode: {e}"))?;
+        pty_ui::install_sigwinch_flag(&WINCH);
+
+        let (tx, rx) = mpsc::channel::<u8>();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 256];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for &byte in &buf[..n] {
+                            if tx.send(byte).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut out = std::io::stdout();
+        // Probe the terminal like a real TUI; the PTY driver answers these.
+        out.write_all(b"\x1b[6n\x1b[c\x1b[?u")
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("write terminal probes: {e}"))?;
+        let mut cols = window_cols(&tty);
+        open_frame(&mut out, cols, "").map_err(|e| format!("render: {e}"))?;
+
+        let mut history: Vec<(String, String)> = Vec::new();
+        let mut draft = String::new();
+        // Escape-sequence skipper: probe replies (CSI) arrive as input.
+        let mut in_escape = false;
+
+        loop {
+            if WINCH.swap(false, Ordering::SeqCst) {
+                cols = window_cols(&tty);
+                let frame = format!("\r\n{}\r\ninput: {draft}", RULE.to_string().repeat(cols as usize));
+                out.write_all(frame.as_bytes())
+                    .and_then(|()| out.flush())
+                    .map_err(|e| format!("redraw after SIGWINCH: {e}"))?;
+            }
+            let byte = match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(byte) => byte,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            };
+            if in_escape {
+                if (0x40..=0x7E).contains(&byte) {
+                    in_escape = false;
+                }
+                continue;
+            }
+            if byte == 0x1b {
+                in_escape = true;
+                continue;
+            }
+            match byte {
+                // Ctrl-C clears the draft and keeps the session alive.
+                0x03 => {
+                    draft.clear();
+                    out.write_all(b"\r\n^C\r\ninput: ")
+                        .and_then(|()| out.flush())
+                        .map_err(|e| format!("redraw after Ctrl-C: {e}"))?;
+                }
+                b'\r' | b'\n' => {
+                    let text = std::mem::take(&mut draft).trim().to_string();
+                    if text == "/exit" {
+                        out.write_all(b"\r\n")
+                            .and_then(|()| out.flush())
+                            .map_err(|e| format!("exit render: {e}"))?;
+                        return Ok(());
+                    }
+                    if text.is_empty() {
+                        continue;
+                    }
+                    history.push(("user".to_string(), text));
+                    let reply = chat_once(base_url, &history)?;
+                    history.push(("assistant".to_string(), reply.clone()));
+                    out.write_all(format!("\r\nmock: {reply}\r\ninput: ").as_bytes())
+                        .and_then(|()| out.flush())
+                        .map_err(|e| format!("turn render: {e}"))?;
+                }
+                0x7f | 0x08 => {
+                    draft.pop();
+                    out.write_all(b"\x08 \x08")
+                        .and_then(|()| out.flush())
+                        .map_err(|e| format!("backspace render: {e}"))?;
+                }
+                byte if byte >= 0x20 => {
+                    // Fixture prompts are ASCII; echo keeps the draft visible.
+                    draft.push(byte as char);
+                    out.write_all(&[byte])
+                        .and_then(|()| out.flush())
+                        .map_err(|e| format!("echo: {e}"))?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn open_frame(out: &mut impl Write, cols: u16, draft: &str) -> std::io::Result<()> {
+        write!(
+            out,
+            "{}\r\nfake-tui\r\ninput: {draft}",
+            RULE.to_string().repeat(cols as usize)
+        )?;
+        out.flush()
+    }
+
+    fn window_cols(tty: &std::fs::File) -> u16 {
+        pty_ui::window_size(tty)
+            .map(|(_, cols)| cols)
+            .unwrap_or(120)
+    }
+
+    /// One mock chat round trip: the conversation so far plus the new user
+    /// message, answered with the assistant's text.
+    fn chat_once(base_url: &str, history: &[(String, String)]) -> Result<String, String> {
+        let messages: Vec<Json> = history
+            .iter()
+            .map(|(role, text)| {
+                Json::Obj(vec![
+                    ("role".into(), Json::Str(role.clone())),
+                    ("content".into(), Json::Arr(vec![text_block(text)])),
+                ])
+            })
+            .collect();
+        let response = post_messages(base_url, &request_body(&messages))?;
+        let events = parse_sse(&response.body).map_err(|err| format!("parse SSE: {err}"))?;
+        let turn = collect_turn(&events)?;
+        Ok(turn
+            .iter()
+            .filter_map(|block| match block {
+                Block::Text(text) => Some(text.as_str()),
+                Block::ToolUse { .. } => None,
+            })
+            .collect())
     }
 }

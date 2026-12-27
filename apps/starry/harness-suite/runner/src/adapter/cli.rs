@@ -193,6 +193,45 @@ impl Adapter {
         })
     }
 
+    /// Builds the interactive TUI launch command from `ui.cmd` with the same
+    /// isolated environment as [`Adapter::launch`]. The caller wires stdio to
+    /// a PTY (see [`crate::adapter::pty::PtySession::spawn`]); nothing is
+    /// spawned here.
+    pub fn tui_command(&self) -> Result<std::process::Command, String> {
+        let argv: Vec<String> = self
+            .manifest
+            .ui
+            .cmd
+            .iter()
+            .map(|argument| self.substitute(argument, ""))
+            .collect();
+        let (program, arguments) = argv
+            .split_first()
+            .ok_or_else(|| format!("adapter `{}` has an empty ui.cmd", self.manifest.id))?;
+
+        let mut command = std::process::Command::new(program);
+        // Same offline sandbox as the exec launch: no inherited credentials or
+        // proxies may reach the harness.
+        command
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
+            )
+            .env("HOME", &self.home)
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .args(arguments)
+            .current_dir(&self.workdir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        for (key, value) in &self.manifest.launch.env {
+            command.env(key, self.substitute(value, ""));
+        }
+        Ok(command)
+    }
+
     /// Replace manifest placeholders in one string. `prompt` is empty while
     /// config templates are materialised by [`Adapter::prepare`].
     fn substitute(&self, text: &str, prompt: &str) -> String {
