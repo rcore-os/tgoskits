@@ -44,6 +44,9 @@ inputs:
     default: ''
 
 outputs:
+  container_images:
+    description: CI images required by this revision.
+    value: ${{ steps.plan.outputs.container_images }}
   workspace_packages:
     description: Cargo member paths for configuration tests on the same commit.
     value: ${{ steps.plan.outputs.workspace_packages }}
@@ -80,9 +83,6 @@ outputs:
   starry_apps_matrix:
     description: Starry Apps matrix JSON.
     value: ${{ steps.plan.outputs.starry_apps_matrix }}
-  prepare_matrix:
-    description: Benchmark preparation matrix JSON.
-    value: ${{ steps.plan.outputs.prepare_matrix }}
   arceos_performance_matrix:
     description: ArceOS performance matrix JSON.
     value: ${{ steps.plan.outputs.arceos_performance_matrix }}

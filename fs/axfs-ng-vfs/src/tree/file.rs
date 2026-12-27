@@ -6,8 +6,9 @@ use inherit_methods_macro::inherit_methods;
 
 use super::fs::{SimpleFs, SimpleFsNode};
 use crate::{
-    FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-    NodeType, OpenAccess, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult,
+    FileNode, FileTime, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps,
+    NodePermission, NodeType, OpenAccess, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap,
+    VfsError, VfsResult,
 };
 
 /// Operations for a simple file.
@@ -118,7 +119,7 @@ impl SimpleSymlink {
     ) -> Arc<Self> {
         let mut inode_data = TypeMap::new();
         inode_data.insert(data);
-        Self::new_with_inode_data(fs, target, Some(RawSpinLock::new(inode_data)))
+        Self::new_with_inode_data(fs, target, Some(RawSpinLock::new_initialized(inode_data)))
     }
 
     fn new_with_inode_data(
@@ -141,6 +142,7 @@ impl NodeOps for SimpleSymlink {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
     fn filesystem(&self) -> &dyn FilesystemOps;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+    fn metadata_lock(&self) -> Option<&InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -190,7 +192,7 @@ impl SimpleFile {
         Arc::new(Self {
             node: SimpleFsNode::new(fs, NodeType::RegularFile, NodePermission::default()),
             ops: Arc::new(ops),
-            inode_data: Some(RawSpinLock::new(inode_data)),
+            inode_data: Some(RawSpinLock::new_initialized(inode_data)),
         })
     }
 
@@ -204,9 +206,9 @@ impl SimpleFile {
         mode: NodePermission,
         uid: u32,
         gid: u32,
-        atime: core::time::Duration,
-        mtime: core::time::Duration,
-        ctime: core::time::Duration,
+        atime: FileTime,
+        mtime: FileTime,
+        ctime: FileTime,
     ) {
         let mut metadata = self.node.metadata.lock_irqsave();
         metadata.mode = mode;
@@ -241,6 +243,8 @@ impl NodeOps for SimpleFile {
     fn filesystem(&self) -> &dyn FilesystemOps;
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn metadata_lock(&self) -> Option<&InodeLock>;
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
@@ -371,6 +375,8 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
 
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 
+    fn metadata_lock(&self) -> Option<&InodeLock>;
+
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
@@ -450,7 +456,7 @@ impl SeqObject {
     /// more features like iterating content.
     pub fn new(ops: impl SimpleFileOps) -> Self {
         Self {
-            content_cache: Mutex::new(None),
+            content_cache: Mutex::new_initialized(None),
             ops: Arc::new(ops),
         }
     }

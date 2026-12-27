@@ -189,9 +189,7 @@ impl Plic {
     /// See §6.
     #[inline]
     pub fn is_enabled(&self, source: NonZeroU32, ctx: usize) -> bool {
-        let (group, field) = parse_group_and_field(source.get() as usize);
-
-        self.regs().interrupt_enable[ctx][group].read(field) != 0
+        self.irq_handler().is_enabled(source, ctx)
     }
 
     /// Get interrupt threshold in `context`.
@@ -257,6 +255,12 @@ impl PlicIrqHandler {
             enable.set(0);
         }
         self.init_by_context(ctx);
+    }
+
+    /// Whether this context can currently complete the given source.
+    pub fn is_enabled(&self, source: NonZeroU32, ctx: usize) -> bool {
+        let (group, field) = parse_group_and_field(source.get() as usize);
+        self.regs().interrupt_enable[ctx][group].read(field) != 0
     }
 
     /// Claim an interrupt in `context`, returning its source.

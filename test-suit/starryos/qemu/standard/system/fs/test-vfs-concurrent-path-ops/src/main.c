@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "starry_test_rounds.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -22,8 +23,8 @@
  */
 
 #define NUM_THREADS 4
-#define ISOLATED_ITERS 200
-#define SHARED_ITERS 100
+#define ISOLATED_ITERS STARRY_TEST_ROUNDS(8, 200)
+#define SHARED_ITERS STARRY_TEST_ROUNDS(4, 100)
 
 struct phase_state {
     const char *label;

@@ -265,7 +265,7 @@ impl BlockRuntime {
         Self {
             devices: registered,
             groups: Vec::new(),
-            startup_retained: RawSpinLock::new(startup_retained),
+            startup_retained: RawSpinLock::new_initialized(startup_retained),
         }
     }
 
@@ -440,9 +440,9 @@ enum GroupOwnerState {
 }
 
 impl GroupOwnerLink {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            state: RawSpinLock::new(GroupOwnerState::Provisional {
+            state: RawSpinLock::new_initialized(GroupOwnerState::Provisional {
                 terminal_seen: false,
             }),
         }
@@ -769,12 +769,12 @@ impl BlockGroupHandle {
         let ready = bootstrapped.into_iter().map(|(_, member)| member).collect();
         let handle = Arc::new(Self {
             name,
-            controller: RawSpinLock::new(Some(controller)),
-            registrations: RawSpinLock::new(registrations),
+            controller: RawSpinLock::new_initialized(Some(controller)),
+            registrations: RawSpinLock::new_initialized(registrations),
             members: ready,
             teardown_state: AtomicU8::new(GROUP_RUNNING),
-            teardown_waiters: TaskWaiters::new(),
-            retained: RawSpinLock::new(None),
+            teardown_waiters: TaskWaiters::new_initialized(),
+            retained: RawSpinLock::new_initialized(None),
             drop_shutdown_skipped: AtomicBool::new(false),
         });
         if !group_owner.install(&handle) {
@@ -1473,35 +1473,35 @@ impl DeviceRef {
             )
             .map_err(|_| StartFailure::clean(BlkError::NoMemory))?,
             notification: controller_notification,
-            irq_latches: RawSpinLock::new(Vec::new()),
+            irq_latches: RawSpinLock::new_initialized(Vec::new()),
             terminal_confirmed: AtomicBool::new(false),
-            controller_owner: RawSpinLock::new(None),
+            controller_owner: RawSpinLock::new_initialized(None),
         });
         let inner = Arc::new(DeviceInner {
             access: crate::access::AccessDomain::new(),
             name,
             io_metrics: Arc::new(super::io_stats::DeviceIoMetrics::default()),
-            device_info: RawSpinLock::new(DeviceInfoEpoch::new(info)),
+            device_info: RawSpinLock::new_initialized(DeviceInfoEpoch::new(info)),
             max_io_queues,
             irq_sources: irqs,
-            hctxs: RawSpinLock::new(Vec::new()),
-            detached_queues: RawSpinLock::new(Vec::new()),
-            cpu_channels: RawSpinLock::new(Vec::new()),
-            irq_registrations: RawSpinLock::new(Vec::new()),
+            hctxs: RawSpinLock::new_initialized(Vec::new()),
+            detached_queues: RawSpinLock::new_initialized(Vec::new()),
+            cpu_channels: RawSpinLock::new_initialized(Vec::new()),
+            irq_registrations: RawSpinLock::new_initialized(Vec::new()),
             controller: Arc::clone(&controller_port),
-            controller_thread: RawSpinLock::new(None),
+            controller_thread: RawSpinLock::new_initialized(None),
             state: AtomicU8::new(DEVICE_STARTING),
             accepting: AtomicBool::new(false),
-            retained: RawSpinLock::new(None),
-            data_gate_waiters: TaskWaiters::new(),
-            flush_gate_waiters: TaskWaiters::new(),
-            data_drain_waiters: TaskWaiters::new(),
+            retained: RawSpinLock::new_initialized(None),
+            data_gate_waiters: TaskWaiters::new_initialized(),
+            flush_gate_waiters: TaskWaiters::new_initialized(),
+            data_drain_waiters: TaskWaiters::new_initialized(),
             admission_async_waiters: AsyncWaiters::new(),
             #[cfg(test)]
-            admission_wait_hook: RawSpinLock::new(None),
+            admission_wait_hook: RawSpinLock::new_initialized(None),
             state_notification: ops.notification(),
-            lifecycle_gate: RawSpinLock::new(LifecycleGateState::new()),
-            shutdown_waiters: TaskWaiters::new(),
+            lifecycle_gate: RawSpinLock::new_initialized(LifecycleGateState::new()),
+            shutdown_waiters: TaskWaiters::new_initialized(),
             member_id,
             group_owner,
         });

@@ -1,0 +1,9 @@
+[package]
+name = "ax-sync-contract-rsext4-consumer"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+rsext4 = { path = "../../../../fs/rsext4", default-features = false, features = ["lock-api"] }
+ax-sync-contract-shared-user = { path = "../shared-user" }

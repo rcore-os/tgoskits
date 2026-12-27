@@ -1,9 +1,13 @@
 //! Default superblock initialization.
 
-use super::Ext4Superblock;
-use crate::{config::*, jbd2::jbdstruct::*};
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
 
+use super::Ext4Superblock;
+
+#[cfg_attr(feature = "verus", verus_verify)]
 impl Default for Ext4Superblock {
+    #[cfg_attr(feature = "verus", verus_spec(ret => ensures true))]
     fn default() -> Self {
         Self {
             s_inodes_count: 0,
@@ -34,18 +38,18 @@ impl Default for Ext4Superblock {
             s_first_ino: 0,
             s_inode_size: 0,
             s_block_group_nr: 0,
-            s_feature_compat: Self::EXT4_FEATURE_COMPAT_HAS_JOURNAL,
-            s_feature_incompat: Self::EXT4_FEATURE_INCOMPAT_EXTENTS,
-            s_feature_ro_compat: Self::EXT4_FEATURE_RO_COMPAT_HUGE_FILE,
+            s_feature_compat: 0x0004,
+            s_feature_incompat: 0x0040,
+            s_feature_ro_compat: 0x0008,
             s_uuid: [0; 16],
             s_volume_name: [0; 16],
             s_last_mounted: [0; 64],
             s_algorithm_usage_bitmap: 0,
             s_prealloc_blocks: 0,
             s_prealloc_dir_blocks: 0,
-            s_reserved_gdt_blocks: RESERVED_GDT_BLOCKS as u16,
+            s_reserved_gdt_blocks: 0u16,
             s_journal_uuid: [0; 16],
-            s_journal_inum: JOURNAL_FILE_INODE as u32,
+            s_journal_inum: 8u32,
             s_journal_dev: 0,
             s_last_orphan: 0,
             s_hash_seed: [0; 4],

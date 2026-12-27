@@ -77,6 +77,12 @@ pub struct UdpSocket {
     /// Bound local endpoint as exposed by POSIX socket calls.
     local_addr: Mutex<Option<IpEndpoint>>,
     /// Connected remote endpoint plus selected source address.
+    ///
+    /// `start_connect` writes this field before updating `UdpReceiver`, so the
+    /// only cross-lock order is `peer_addr -> UdpReceiver.state`; the receiver
+    /// never acquires `peer_addr`. Receive-path filtering runs on ingress under
+    /// the receiver's queue lock, and Linux-style retention keeps already
+    /// queued datagrams across connect and reconnect.
     peer_addr: Mutex<Option<(IpEndpoint, IpAddress)>>,
 
     /// Shared socket options and blocking helpers.
@@ -116,16 +122,16 @@ impl UdpSocket {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(handle, |socket| receiver.arm(socket));
         Self {
             receiver,
-            bind_lock: Mutex::new(()),
-            local_addr: Mutex::new(None),
-            peer_addr: Mutex::new(None),
+            bind_lock: Mutex::new_initialized(()),
+            local_addr: Mutex::new_initialized(None),
+            peer_addr: Mutex::new_initialized(None),
 
             general,
             recv_ttl: AtomicBool::new(false),
             poll_state,
             readiness_version,
-            tos_keys: RawSpinLock::new(Vec::new()),
-            cork: Mutex::new(None),
+            tos_keys: RawSpinLock::new_initialized(Vec::new()),
+            cork: Mutex::new_initialized(None),
         }
     }
 
@@ -261,6 +267,11 @@ impl SocketOps for UdpSocket {
         let remote_addr = IpEndpoint::from(remote_addr);
         let source = self.send_source_for_remote(&remote_addr.addr)?;
         *guard = Some((remote_addr, source));
+        // Keep the receiver's ingress filter in sync while holding `peer_addr`
+        // (lock order: `peer_addr -> UdpReceiver.state`). The receiver only
+        // filters new ingress packets; already queued datagrams stay readable
+        // across connect/reconnect like Linux `sk_receive_queue`.
+        self.receiver.set_connected_peer(Some(remote_addr));
 
         debug!(
             "UDP socket {}: connected to {}",
@@ -303,22 +314,10 @@ impl SocketOps for UdpSocket {
 
     /// Receives one datagram while honoring peer filters and recv flags.
     fn try_recv(&self, mut dst: impl Write, options: &mut RecvOptions) -> NetResult<usize> {
-        let expected = if options.from.is_none() {
-            self.remote_endpoint().ok().map(|(peer, _)| peer)
-        } else {
-            None
-        };
-
         request_poll();
         self.with_smol_socket(|_| {
             self.receiver.with_datagram(options.flags, |meta, payload| {
                 let sender = meta.transport.endpoint;
-                if let Some(peer) = expected
-                    && ((!peer.addr.is_unspecified() && peer.addr != sender.addr)
-                        || (peer.port != 0 && peer.port != sender.port))
-                {
-                    return Err(NetError::WouldBlock);
-                }
                 if let Some(from) = options.from.as_deref_mut() {
                     *from = SocketAddrEx::Ip(sender.into());
                 }

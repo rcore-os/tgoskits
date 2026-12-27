@@ -23,10 +23,10 @@ const DELAYED_BAR_OFFSET: u16 = 0x10;
 /// A delayed-commit endpoint whose callbacks only record what they received.
 fn delayed_bar_watch_function() -> Arc<BarWatchFunction> {
     Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -156,9 +156,9 @@ fn command_callbacks_can_complete_in_reverse_order_without_stale_state() {
         first_release: Arc::new(Barrier::new(2)),
         second_finished: Arc::new(Barrier::new(2)),
         first_started: AtomicBool::new(false),
-        callbacks: RawSpinLock::new(Vec::new()),
-        completions: RawSpinLock::new(Vec::new()),
-        applied: RawSpinLock::new(None),
+        callbacks: RawSpinLock::new_initialized(Vec::new()),
+        completions: RawSpinLock::new_initialized(Vec::new()),
+        applied: RawSpinLock::new_initialized(None),
     });
     let mut grants = Vec::new();
     let lease = binding
@@ -254,13 +254,13 @@ fn binding_dispatches_config_effects_and_command_transitions() {
     let recording = Arc::new(RecordingFunction {
         root,
         bdf,
-        reads: RawSpinLock::new(Vec::new()),
-        writes: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
-        reset_failures: RawSpinLock::new(0),
-        withdrawals: RawSpinLock::new(0),
-        withdraw_failures: RawSpinLock::new(0),
+        reads: RawSpinLock::new_initialized(Vec::new()),
+        writes: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
+        reset_failures: RawSpinLock::new_initialized(0),
+        withdrawals: RawSpinLock::new_initialized(0),
+        withdraw_failures: RawSpinLock::new_initialized(0),
         irq_line: None,
         supports_effects: true,
         pending: false,
@@ -440,13 +440,13 @@ fn capability_header_dword_write_reaches_the_first_word_effect() {
     let recording = Arc::new(RecordingFunction {
         root,
         bdf,
-        reads: RawSpinLock::new(Vec::new()),
-        writes: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
-        reset_failures: RawSpinLock::new(0),
-        withdrawals: RawSpinLock::new(0),
-        withdraw_failures: RawSpinLock::new(0),
+        reads: RawSpinLock::new_initialized(Vec::new()),
+        writes: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
+        reset_failures: RawSpinLock::new_initialized(0),
+        withdrawals: RawSpinLock::new_initialized(0),
+        withdraw_failures: RawSpinLock::new_initialized(0),
         irq_line: None,
         supports_effects: true,
         pending: false,
@@ -533,13 +533,13 @@ fn dynamic_interrupt_status_is_read_from_the_bound_endpoint() {
     let recording = Arc::new(RecordingFunction {
         root: Arc::clone(&binding.root),
         bdf,
-        reads: RawSpinLock::new(Vec::new()),
-        writes: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
-        reset_failures: RawSpinLock::new(0),
-        withdrawals: RawSpinLock::new(0),
-        withdraw_failures: RawSpinLock::new(0),
+        reads: RawSpinLock::new_initialized(Vec::new()),
+        writes: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
+        reset_failures: RawSpinLock::new_initialized(0),
+        withdrawals: RawSpinLock::new_initialized(0),
+        withdraw_failures: RawSpinLock::new_initialized(0),
         irq_line: None,
         supports_effects: false,
         pending: true,
@@ -923,10 +923,10 @@ fn bound_endpoint_observes_assignment_and_relocation_of_its_bars() {
     let function_id = DeviceNodeId::new("bar-watch-endpoint").unwrap();
     let (binding, _root, bdf, bar_gpa) = bar_watch_binding(&function_id);
     let function = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -988,10 +988,10 @@ fn failing_bar_assignment_notification_rolls_the_bind_back() {
     let function_id = DeviceNodeId::new("bar-watch-failing-endpoint").unwrap();
     let (binding, _root, _bdf, _gpa) = bar_watch_binding(&function_id);
     let failing = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: true,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1010,10 +1010,10 @@ fn failing_bar_assignment_notification_rolls_the_bind_back() {
     // The rolled-back bind must not pin the route: a healthy endpoint can
     // bind the same function afterwards.
     let healthy = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1036,10 +1036,10 @@ fn waiting_opt_in_write_serializes_after_same_bdf_commit() {
         release: Arc::new(Barrier::new(2)),
     };
     let function = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1130,10 +1130,10 @@ fn write_waits_on_stable_bdf_lock_across_opt_in_publication() {
     let function_id = DeviceNodeId::new("stable-writer-publication-endpoint").unwrap();
     let (binding, root, bdf, _) = bar_watch_binding(&function_id);
     let function = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1187,10 +1187,10 @@ fn reset_window_rejects_concurrent_command_and_bar_writes() {
         release: Arc::new(Barrier::new(2)),
     };
     let function = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1346,10 +1346,10 @@ fn reset_waits_for_successful_delayed_config_callback_to_commit() {
     let function_id = DeviceNodeId::new("reset-during-commit-endpoint").unwrap();
     let (binding, root, bdf, _) = bar_watch_binding(&function_id);
     let function = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1439,10 +1439,10 @@ fn unbind_waits_for_successful_delayed_config_callback_to_commit() {
     let function_id = DeviceNodeId::new("unbind-during-commit-endpoint").unwrap();
     let (binding, root, bdf, _) = bar_watch_binding(&function_id);
     let function = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1512,10 +1512,10 @@ fn failed_endpoint_callbacks_keep_committed_state_and_same_value_retry_commits()
         release: Arc::new(Barrier::new(2)),
     };
     let function = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1644,10 +1644,10 @@ fn pending_bar_relocation_protects_committed_and_reserved_windows() {
         release: Arc::new(Barrier::new(2)),
     };
     let alpha = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1659,10 +1659,10 @@ fn pending_bar_relocation_protects_committed_and_reserved_windows() {
         delayed_config_commit: true,
     });
     let beta = Arc::new(BarWatchFunction {
-        assignments: RawSpinLock::new(Vec::new()),
-        relocations: RawSpinLock::new(Vec::new()),
-        commands: RawSpinLock::new(Vec::new()),
-        resets: RawSpinLock::new(Vec::new()),
+        assignments: RawSpinLock::new_initialized(Vec::new()),
+        relocations: RawSpinLock::new_initialized(Vec::new()),
+        commands: RawSpinLock::new_initialized(Vec::new()),
+        resets: RawSpinLock::new_initialized(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),

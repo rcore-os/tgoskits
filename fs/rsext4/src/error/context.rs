@@ -2,8 +2,12 @@
 
 use core::fmt;
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 /// Structured details explaining where an ext4 operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub enum ErrorContext {
     /// A block index was outside the supported filesystem block range.
     BlockRange {
@@ -56,6 +60,7 @@ pub enum ErrorContext {
 
 /// Identifies which ext4 superblock feature word contains unsupported bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "verus", verus_verify)]
 pub enum FeatureSet {
     /// Incompatible feature bits that prevent safe access.
     Incompatible,

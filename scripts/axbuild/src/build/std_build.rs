@@ -445,6 +445,19 @@ pub(super) fn std_linker_wrapper_script(
         r#"#!/usr/bin/env bash
 set -euo pipefail
 
+# Host build scripts and proc macros can share the musl target's linker.
+# Only target links receive the explicit script argument from rustflags.
+target_link=0
+for arg in "$@"; do
+    if [[ "$arg" == "-T{script}" ]]; then
+        target_link=1
+        break
+    fi
+done
+if (( !target_link )); then
+    exec cc "$@"
+fi
+
 fake_dir={}
 target_name={}
 lld_args=("-m" "{}")
@@ -480,8 +493,8 @@ flush_archive_group() {{
 find_linker_script() {{
     local dir
     for dir in "${{link_search_dirs[@]}}"; do
-        if [[ -f "$dir/linker.x" ]]; then
-            printf '%s\n' "$dir/linker.x"
+        if [[ -f "$dir/{script}" ]]; then
+            printf '%s\n' "$dir/{script}"
             return
         fi
     done
@@ -574,7 +587,7 @@ done
 
 linker_script="$(find_linker_script)"
 if [[ -z "$linker_script" ]]; then
-    echo "failed to find linker.x in current linker search dirs for $target_name" >&2
+    echo "failed to find {script} in current linker search dirs for $target_name" >&2
     exit 1
 fi
 
@@ -585,6 +598,7 @@ exec rust-lld -flavor gnu "${{lld_args[@]}}"
         shell_single_quote(&fake_lib_dir.display().to_string()),
         shell_single_quote(target),
         machine,
+        script = super::info::ARCEOS_LINKER_SCRIPT,
     ))
 }
 
@@ -659,4 +673,73 @@ pub(super) fn temporary_sibling_path(path: &Path) -> PathBuf {
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), nanos))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    fn write_linker_wrapper(dir: &Path) -> PathBuf {
+        let script =
+            std_linker_wrapper_script("x86_64-unknown-linux-musl", &dir.join("fake-libs")).unwrap();
+        let path = dir.join("linker-wrapper.sh");
+        std::fs::write(&path, script).unwrap();
+        path
+    }
+
+    #[test]
+    fn linker_wrapper_passes_host_links_without_script_switch_to_cc() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = write_linker_wrapper(dir.path());
+        let source = dir.path().join("main.c");
+        std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+        let object = dir.path().join("main.o");
+        let status = Command::new("cc")
+            .args(["-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&object)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // A host dependency may expose an unrelated linker script.
+        std::fs::write(dir.path().join("linker.x"), "invalid script").unwrap();
+        let program = dir.path().join("program");
+        let output = Command::new("bash")
+            .arg(&wrapper)
+            .arg("-L")
+            .arg(dir.path())
+            .arg(&object)
+            .arg("-o")
+            .arg(&program)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(Command::new(program).status().unwrap().success());
+    }
+
+    #[test]
+    fn linker_wrapper_rejects_script_switch_links_missing_linker_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = write_linker_wrapper(dir.path());
+        let output = Command::new("bash")
+            .arg(&wrapper)
+            .current_dir(dir.path())
+            .args(["-Tlinker.x", "-o", "program"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("failed to find linker.x"),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

@@ -15,6 +15,7 @@ if sys.version_info < (3, 11):
     raise SystemExit("ci_plan.py requires Python 3.11 or newer")
 
 import tomllib
+from ci_images import IMAGES, matrix_images
 from ci_impact import (
     ARCH_TARGETS,
     CiImpact,
@@ -60,7 +61,6 @@ RUNNER_PROFILES_MANIFEST = CHECKS_ROOT.parent / "runner-profiles.toml"
 # `build_benchmarks_plan` owns their execution; each check's `group` selects
 # the result matrix and report artifact prefix.
 BENCHMARK_MANIFEST = CHECKS_ROOT / "benchmarks.toml"
-BENCHMARK_PREPARE_MANIFEST = CHECKS_ROOT / "benchmark-prepare.toml"
 ARCEOS_BENCHMARK_GROUP = "ArceOS"
 AXVISOR_BENCHMARK_GROUP = "AxVisor"
 STARRY_APPS_BENCHMARK_GROUP = "Starry Apps"
@@ -267,16 +267,20 @@ def _build_main_plan(
     )
     if suite_only:
         test_rows = _plan_suite_rows(checks, context)
-        static_rows = []
+        # A PR changing only nightly scenarios still receives static checks.
+        static_rows = [] if test_rows else _plan_phase(checks, "static", context)
+        # Suite selection must also honor explicit Workspace path dependencies.
+        path_checks = [
+            check for check in checks
+            if check["group"] == "Workspace" and check.get("impact_paths")
+        ]
+        test_rows.extend(_plan_phase(path_checks, "test", context))
     else:
         static_rows = _plan_phase(checks, "static", context)
         impact_rows = _plan_phase(checks, "test", context)
         test_rows = impact_rows + _plan_suite_rows(
             checks, context, {row["id"] for row in impact_rows}
         )
-    if suite_only and not test_rows:
-        # A PR changing only nightly scenarios still receives static checks.
-        static_rows = _plan_phase(checks, "static", context)
     if not test_rows and not suite_only:
         raise PlanError("main CI must resolve to a non-empty test matrix")
     if not suite_only and not static_rows:
@@ -286,6 +290,11 @@ def _build_main_plan(
         "static_required": bool(static_rows),
     }
     outputs.update(_build_test_group_outputs(test_rows))
+    outputs["container_images"] = (
+        matrix_images(static_rows + test_rows, context.impact.changed_paths)
+        if context.uses_change_verification and context.impact is not None
+        else sorted(IMAGES)
+    )
     return outputs
 
 
@@ -435,22 +444,7 @@ def build_benchmarks_plan(context: PlanContext) -> dict[str, Any]:
             "and Starry board matrices"
         )
 
-    # Keep host-only checks in the existing preparation job, not in a board
-    # runner or performance-report row. The preparation manifest is separate
-    # from MAIN_PLAN_MANIFESTS and has its own single artifact producer.
-    preparation = load_catalog((BENCHMARK_PREPARE_MANIFEST,))
-    producer = next(
-        check for check in preparation if check.get("upload_xtask_bin_artifact")
-    )
-    prepare = _normalize_check(producer, context)
-    if any(
-        row["xtask_bin_artifact_name"] != prepare["xtask_bin_artifact_name"]
-        for row in rows
-        if row["download_xtask_bin_artifact"]
-    ):
-        raise PlanError("benchmark check consumes an unknown preparation artifact")
     return {
-        "prepare_matrix": {"include": [prepare]},
         "arceos_performance_matrix": {"include": arceos_rows},
         "axvisor_performance_matrix": {"include": axvisor_rows},
         "starry_performance_matrix": {"include": starry_qemu_rows},
@@ -1029,7 +1023,10 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         if re.fullmatch(r"[1-9][0-9]*", fetch_depth) is None:
             raise PlanError("CI_INCREMENTAL_FETCH_DEPTH must be a positive integer")
 
-    container_image = _container_image(environment, context.repository)
+    container_image = "" if environment == "host" else environment
+    for suite in check.get("suite", []):
+        if suite["kind"] == "starry-qemu" and environment == "base":
+            container_image = f"starry-{suite['arch']}"
 
     download_xtask = check.get("download_xtask_bin_artifact", False)
     if fallback and check["phase"] == "test":
@@ -1068,17 +1065,6 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         "xtask_bin_artifact_name": check.get("xtask_bin_artifact_name", "tg-xtask-bin"),
         "source": check["source"],
     }
-
-
-def _container_image(environment: str, repository: str) -> str:
-    repository = repository.lower()
-    if environment == "host":
-        return ""
-    if environment == "base":
-        return f"ghcr.io/{repository}-container:latest"
-    if environment == "axvisor-lvz":
-        return f"ghcr.io/{repository}-container-axvisor-lvz:latest"
-    raise PlanError(f"unsupported environment: {environment}")
 
 
 def _matrix_rows(outputs: dict[str, Any]) -> list[dict[str, Any]]:

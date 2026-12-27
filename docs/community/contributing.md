@@ -121,6 +121,11 @@ PR 正文用中文，按[PR 模板](https://github.com/rcore-os/tgoskits/blob/de
 
 修改公共接口时同步补充文档注释。提交脚本和工具时，说明用途、用法及运行依赖。遇到静态检查告警时，修复改动引入的根因。
 
+可移植组件按[锁分层设计](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/ax-sync-lock-architecture.md)声明所需锁族，不在库内绑定全局实现。
+在 `sync` 模块写清最低能力、调用上下文、锁内操作、失败回退和实现者责任。
+新增分配、阻塞、回调、嵌套取锁或 IRQ 调用时，重新核实持有者能否前进、锁序和恢复路径。
+适配 `lock_api` 时检查版本、锁类和绑定位置，运行 `cargo xtask sync-lint`；静态检查不能证明调度和中断安全。
+
 ### 5.2 文档贡献
 
 可以修正有误的操作步骤、补充示例或完善教程。写入命令前确认它们能在文档声明的环境和版本中运行，标明必要的依赖和预期结果。本地预览、链接与目录规则见[文档部署](/docs/contributing/docs)。

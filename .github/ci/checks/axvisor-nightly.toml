@@ -41,11 +41,12 @@ name = "Board OrangePi 5 Plus robot UART6 · native StarryOS"
 runner = "board"
 resource_group = "orangepi-5-plus-robot-uart6"
 timeout_minutes = 90
-command = "cargo xtask starry test board --board orangepi-5-plus-robot-real"
+command = "cargo xtask starry test board --board orangepi-5-plus --test-case robot-real"
 
 [[check.suite]]
 kind = "starry-board"
-board = "orangepi-5-plus-robot-real"
+board = "orangepi-5-plus"
+cases = ["board-orangepi-5-plus/robot-real"]
 
 [[check]]
 id = "test-orangepi-5-plus-robot-real-axvisor-linux"
@@ -54,11 +55,12 @@ name = "Board OrangePi 5 Plus robot UART6 · AxVisor Linux guest"
 runner = "board"
 resource_group = "orangepi-5-plus-robot-uart6"
 timeout_minutes = 90
-command = "cargo xtask axvisor test board --board orangepi-5-plus-robot-real-linux"
+command = "cargo xtask axvisor test board --board orangepi-5-plus --test-case robot-real-linux"
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "orangepi-5-plus-robot-real-linux"
+board = "orangepi-5-plus"
+cases = ["board/orangepi-5-plus/robot-real-linux"]
 
 # 该用例直接读写板卡持久共享 ext4 镜像（/guest/rootfs-aarch64-orangepi-jammy-{0,1}.img），
 # 中途失败或缺少自动还原时会污染共享镜像（见 #3402 及 ext4 位图损坏），因此归入 nightly，
@@ -70,8 +72,9 @@ name = "Board OrangePi 5 Plus · Linux + StarryOS + Zephyr"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
-command = "cargo xtask axvisor test board --test-case board/orangepi-5-plus/triple-guest-functional --board orangepi-5-plus-triple-guest-functional"
+command = "cargo xtask axvisor test board --board orangepi-5-plus --test-case triple-guest-functional"
 
 [[check.suite]]
 kind = "axvisor-board"
-board = "orangepi-5-plus-triple-guest-functional"
+board = "orangepi-5-plus"
+cases = ["board/orangepi-5-plus/triple-guest-functional"]

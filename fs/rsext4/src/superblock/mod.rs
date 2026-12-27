@@ -8,7 +8,7 @@ mod geometry;
 #[cfg(test)]
 mod tests;
 mod types;
-#[cfg(kani)]
+#[cfg(feature = "verus")]
 mod verification;
 
 pub use types::{Ext4Superblock, UUID};

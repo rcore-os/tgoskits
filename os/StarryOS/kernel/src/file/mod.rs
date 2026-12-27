@@ -33,13 +33,12 @@ use core::{
     cell::UnsafeCell,
     ffi::c_int,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    time::Duration,
 };
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
-use axfs_ng_vfs::{DeviceId, FilesystemId, Location};
+use axfs_ng_vfs::{DeviceId, FileTime, FilesystemId, Location};
 use axpoll::Pollable;
 use downcast_rs::{DowncastSync, impl_downcast};
 use linux_raw_sys::general::{
@@ -124,9 +123,9 @@ pub struct Kstat {
     pub blksize: u32,
     pub blocks: u64,
     pub rdev: DeviceId,
-    pub atime: Duration,
-    pub mtime: Duration,
-    pub ctime: Duration,
+    pub atime: FileTime,
+    pub mtime: FileTime,
+    pub ctime: FileTime,
 }
 
 impl Default for Kstat {
@@ -142,9 +141,9 @@ impl Default for Kstat {
             blksize: 4096,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: FileTime::ZERO,
+            mtime: FileTime::ZERO,
+            ctime: FileTime::ZERO,
         }
     }
 }
@@ -164,12 +163,12 @@ impl From<Kstat> for stat {
         stat.st_blocks = value.blocks as _;
         stat.st_rdev = value.rdev.0 as _;
 
-        stat.st_atime = value.atime.as_secs() as _;
-        stat.st_atime_nsec = value.atime.subsec_nanos() as _;
-        stat.st_mtime = value.mtime.as_secs() as _;
-        stat.st_mtime_nsec = value.mtime.subsec_nanos() as _;
-        stat.st_ctime = value.ctime.as_secs() as _;
-        stat.st_ctime_nsec = value.ctime.subsec_nanos() as _;
+        stat.st_atime = value.atime.sec() as _;
+        stat.st_atime_nsec = value.atime.nsec() as _;
+        stat.st_mtime = value.mtime.sec() as _;
+        stat.st_mtime_nsec = value.mtime.nsec() as _;
+        stat.st_ctime = value.ctime.sec() as _;
+        stat.st_ctime_nsec = value.ctime.nsec() as _;
 
         stat
     }
@@ -199,10 +198,10 @@ impl From<Kstat> for statx {
         statx.stx_rdev_major = value.rdev.major();
         statx.stx_rdev_minor = value.rdev.minor();
 
-        fn time_to_statx(time: &Duration) -> statx_timestamp {
+        fn time_to_statx(time: &FileTime) -> statx_timestamp {
             statx_timestamp {
-                tv_sec: time.as_secs() as _,
-                tv_nsec: time.subsec_nanos() as _,
+                tv_sec: time.sec(),
+                tv_nsec: time.nsec(),
                 __reserved: 0,
             }
         }

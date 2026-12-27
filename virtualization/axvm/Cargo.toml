@@ -48,6 +48,7 @@ host-fs = ["dep:ax-driver"]
 host-test = [
     "ax-std/host-test",
     "axdevice/host-test",
+    "dep:loom",
 ]
 axtest = ["ax-std/std-compat", "dep:axtest"]
 # Exposes the run's live RAM port and revision to the opt-in aperture probe used
@@ -61,10 +62,12 @@ sstc = ["ax-cpu/riscv-sstc"]
 tls = ["ax-std/tls", "cpu-local/tls"]
 
 [dependencies]
+rdif-intc.workspace = true
 ax-block.workspace = true
 rdif-cpufreq.workspace = true
 axtest = { workspace = true, optional = true }
 log.workspace = true
+loom = { workspace = true, optional = true }
 bit_field.workspace = true
 bitflags.workspace = true
 byte-unit = { version = "5", default-features = false, features = ["byte"] }
@@ -96,7 +99,7 @@ axvm-types = { workspace = true }
 axhvc = { workspace = true }
 axdevice = { workspace = true }
 axdevice_base = { workspace = true }
-ax-sync = { workspace = true, features = ["sleep"] }
+ax-sync = { workspace = true, features = ["context", "mutex", "spin"] }
 axvirtio-blk = { workspace = true }
 axvirtio-common = { workspace = true }
 axvirtio-net = { workspace = true }
@@ -135,7 +138,6 @@ arm_vgic = { workspace = true }
 arm-gic-driver = { workspace = true, features = ["rdif"] }
 axklib.workspace = true
 mmio-api.workspace = true
-rdif-intc.workspace = true
 rdrive.workspace = true
 rdif-clk.workspace = true
 

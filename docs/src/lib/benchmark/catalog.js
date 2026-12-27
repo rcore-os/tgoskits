@@ -56,7 +56,7 @@ export const CASES = {
     description:
       'AxVisor 上 Linux 与 Zephyr 客户机经 IVSHMEM 共享内存往返通信的带宽，按 Linux 发送与接收方向、数据块大小分别记录，单位 MiB/s。',
     category: 'virtualization',
-    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-benchmark'},
+    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus', cases: ['board-orangepi-5-plus/ivshmem-benchmark']},
     source: 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark',
     // The report writes the two directions of the roundtrip as
     // `ivshmem-roundtrip/linux-send/<size>` and `.../linux-receive/<size>`.
@@ -615,14 +615,9 @@ export function matchChecks(suite, checks) {
   );
 }
 
-function baseBoard(board) {
-  if (BOARDS[board]) return board;
-  return Object.keys(BOARDS).find((known) => board.startsWith(`${known}-`)) ?? board;
-}
-
 function environmentOf(suite) {
   const onBoard = String(suite.kind ?? '').includes('board');
-  const board = onBoard && suite.board ? baseBoard(suite.board) : null;
+  const board = onBoard && suite.board ? suite.board : null;
   const known = board ? BOARDS[board] : null;
   const arch = suite.arch ?? known?.arch ?? null;
   if (board) {

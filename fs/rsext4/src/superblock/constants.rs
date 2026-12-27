@@ -1,5 +1,8 @@
 //! Associated constants for the ext4 superblock.
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 use super::Ext4Superblock;
 
 impl Ext4Superblock {
@@ -8,7 +11,8 @@ impl Ext4Superblock {
     /// Byte offset of the primary superblock from the filesystem start.
     pub const SUPERBLOCK_OFFSET: u64 = 1024;
     /// Serialized size of the primary superblock in bytes.
-    pub const SUPERBLOCK_SIZE: usize = 1024;
+    #[cfg_attr(feature = "verus", verus_verify)]
+    pub const SUPERBLOCK_SIZE: usize = crate::config::SUPERBLOCK_SIZE;
 }
 
 impl Ext4Superblock {

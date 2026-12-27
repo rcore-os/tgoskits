@@ -52,6 +52,7 @@ handle_exit() {
 
 fail() {
     FAILURE_REASON="$1"
+    printf '%s\n' "$FAILURE_REASON" >&2
     exit 1
 }
 
@@ -240,38 +241,52 @@ build_kernel() {
 }
 
 publish_artifact() {
-    built_artifact="$SOURCE_DIR/target/x86_64-unknown-linux-musl/release/starryos"
-    [ -s "$built_artifact" ] || fail "x86_64 kernel artifact is missing: $built_artifact"
+    built_artifact="$SOURCE_DIR/target/x86_64-unknown-none/release/starryos"
+    [ -f "$built_artifact" ] && [ -s "$built_artifact" ] || fail "x86_64 kernel artifact is missing: $built_artifact"
 
     cp "$built_artifact" "$ARTIFACT"
     chmod 0755 "$ARTIFACT"
     [ -s "$ARTIFACT" ] || fail "failed to persist self-built kernel"
-    wc -c <"$ARTIFACT"
+    artifact_size=$(wc -c <"$ARTIFACT")
 }
 
-trap handle_exit EXIT
+main() {
+    trap handle_exit EXIT
 
-echo "SELF_COMPILE_START"
-load_run_id
-export CARGO_BUILD_JOBS="${SELFHOST_CARGO_BUILD_JOBS:-2}"
-unset CARGO_BUILD_TARGET
+    echo "SELF_COMPILE_START"
+    load_run_id
+    export CARGO_BUILD_JOBS="${SELFHOST_CARGO_BUILD_JOBS:-2}"
+    unset CARGO_BUILD_TARGET
 
-mark_phase packages
-install_build_packages
-mark_phase network
-verify_network
-mark_phase rust
-configure_musl_toolchain_aliases
-install_rust
-mark_phase tools
-mark_phase source
-prepare_source_tree
-report_build_storage
-detect_rust_host
-mark_phase xtask-host
-build_host_xtask
-mark_phase kernel
-build_kernel
-mark_phase publish
-artifact_size="$(publish_artifact)"
-finish_success "$artifact_size"
+    mark_phase packages
+    install_build_packages
+    mark_phase network
+    verify_network
+    mark_phase rust
+    configure_musl_toolchain_aliases
+    install_rust
+    mark_phase tools
+    mark_phase source
+    prepare_source_tree
+    report_build_storage
+    detect_rust_host
+    mark_phase xtask-host
+    build_host_xtask
+    mark_phase kernel
+    build_kernel
+    mark_phase publish
+    publish_artifact
+    finish_success "$artifact_size"
+}
+
+if [ "$#" -eq 0 ]; then
+    main
+elif [ "$#" -eq 3 ] && [ "$1" = --publish-only ] && [ -n "$2" ] && [ -n "$3" ]; then
+    SOURCE_DIR="$2"
+    ARTIFACT="$3"
+    publish_artifact
+    printf '%s\n' "$artifact_size"
+else
+    printf 'Usage: %s [--publish-only SOURCE_DIR ARTIFACT]\n' "$0" >&2
+    exit 2
+fi

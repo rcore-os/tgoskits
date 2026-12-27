@@ -12,6 +12,7 @@
 
 #include "test_framework.h"
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <stdlib.h>
 
@@ -73,6 +74,31 @@ int main(void)
     check_uint_file("/proc/sys/fs/file-max", 1);
     check_uint_file("/proc/sys/fs/nr_open", 1);
     check_uint_file("/proc/sys/net/core/somaxconn", 1);
+
+    /* /proc/sys/kernel/ngroups_max: Linux exposes the setgroups(2) ceiling
+     * here. Assert the bytes are exactly "65536\n" (rejecting leading
+     * whitespace, a '+' sign or stray NUL padding that strtol would have
+     * tolerated) and that the read-only stub stays mode 0444. */
+    {
+        static const char expected[] = "65536\n";
+        char buf[64];
+        long n = slurp("/proc/sys/kernel/ngroups_max", buf, sizeof(buf));
+        CHECK(n > 0, "/proc/sys/kernel/ngroups_max readable");
+        if (n > 0) {
+            CHECK(n == (long)(sizeof(expected) - 1) &&
+                    memcmp(buf, expected, sizeof(expected) - 1) == 0,
+                  "/proc/sys/kernel/ngroups_max equals \"65536\\n\"");
+            CHECK(memchr(buf, '\0', (size_t)n) == NULL,
+                  "/proc/sys/kernel/ngroups_max no NUL padding");
+        }
+        struct stat st;
+        int stat_result = stat("/proc/sys/kernel/ngroups_max", &st);
+        CHECK(stat_result == 0, "stat /proc/sys/kernel/ngroups_max");
+        if (stat_result == 0) {
+            CHECK((st.st_mode & 0777) == 0444,
+                  "/proc/sys/kernel/ngroups_max mode 0444");
+        }
+    }
 
     TEST_DONE();
 }

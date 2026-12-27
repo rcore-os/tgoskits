@@ -177,7 +177,7 @@ pub fn init_sources(sources: &[PlatformSource]) -> Result<(), DriverError> {
     }
 
     let m = Manager::new()?;
-    CONTAINER.call_once(|| RawSpinLock::new(m));
+    CONTAINER.call_once(|| RawSpinLock::new_initialized(m));
     Ok(())
 }
 
