@@ -6,11 +6,15 @@ use ax_runtime::local_terminal::{Key, Seat};
 use axpoll_set::PollSet;
 
 use super::*;
-use crate::task::{ProcessData, UserTaskRef, future::block_on_user};
+use crate::{
+    sync::Mutex as TaskMutex,
+    task::{ProcessData, UserTaskRef, future::block_on_user},
+};
 
 const COUNT: usize = 6;
 type LocalTty = Tty<Reader, Writer>;
 static CONSOLES: OnceLock<Consoles> = OnceLock::new();
+static CONSOLES_INIT: TaskMutex<()> = TaskMutex::new(());
 
 struct Consoles {
     seat: Arc<Seat>,
@@ -50,6 +54,7 @@ pub(super) struct Reader(Arc<Port>);
 pub(super) struct Writer(Arc<Port>);
 
 pub(crate) fn devices() -> Vec<(u32, Arc<dyn DeviceDriver>)> {
+    let _init = CONSOLES_INIT.lock();
     if CONSOLES.get().is_none() {
         let Ok(seat) = Seat::start(COUNT) else {
             return Vec::new();

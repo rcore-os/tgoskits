@@ -140,6 +140,7 @@ impl Seat {
                         height: (rows.len() * h) as u32
                     }
                 }]);
+                // The move closure drops the screen guard before paint_damage submits to the GPU.
                 let result = lease.paint_damage(damage, move |pixels| {
                     let mut target = Pixels::new(layout, |offset, bytes| {
                         if let Ok(pixel) = bytes.try_into() {
