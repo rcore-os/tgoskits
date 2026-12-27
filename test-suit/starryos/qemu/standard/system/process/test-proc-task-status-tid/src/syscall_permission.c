@@ -1,14 +1,18 @@
 #define _GNU_SOURCE
 
+#include "arch_regs.h"
 #include "common.h"
 
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -378,11 +382,70 @@ static int check_per_tid_keepcaps_authorization(void)
             if (!(ptrace(PTRACE_SEIZE, wtid, NULL, NULL) == -1 && errno == EPERM)) {
                 _exit(46);
             }
+
+            /* Establish PTRACE_SEIZE on the allowed leader mtarget, then prove
+             * the unauthorized PR_SET_KEEPCAPS sibling wtid STILL cannot be
+             * interrupted or have its registers read/written (ESRCH), while
+             * the authorized leader mtarget succeeds end-to-end. */
             int lst = 0;
-            if (ptrace(PTRACE_ATTACH, mtarget, NULL, NULL) != 0 ||
-                waitpid_bounded(mtarget, &lst, 0, TEST_WAIT_TIMEOUT_MS) != 0 || !WIFSTOPPED(lst) ||
-                ptrace(PTRACE_DETACH, mtarget, NULL, NULL) != 0) {
+            struct arch_user_regs regs;
+            struct iovec iov = { .iov_base = &regs, .iov_len = sizeof(regs) };
+            if (ptrace(PTRACE_SEIZE, mtarget, NULL, NULL) != 0) {
                 _exit(47);
+            }
+            if (!(ptrace(PTRACE_INTERRUPT, wtid, NULL, NULL) == -1 && errno == ESRCH)) {
+                _exit(48);
+            }
+            iov.iov_len = sizeof(regs);
+            if (!(ptrace(PTRACE_GETREGSET, wtid, (void *)(uintptr_t)NT_PRSTATUS, &iov) == -1 &&
+                  errno == ESRCH)) {
+                _exit(49);
+            }
+            if (ptrace(PTRACE_INTERRUPT, mtarget, NULL, NULL) != 0 ||
+                waitpid_bounded(mtarget, &lst, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+                !WIFSTOPPED(lst) || ((lst >> 16) != TEST_PTRACE_EVENT_STOP)) {
+                _exit(50);
+            }
+            iov.iov_len = sizeof(regs);
+            if (ptrace(PTRACE_GETREGSET, mtarget, (void *)(uintptr_t)NT_PRSTATUS, &iov) != 0) {
+                _exit(51);
+            }
+            /* Even while mtarget is stopped, wtid must reject GETREGSET and SETREGSET. */
+            iov.iov_len = sizeof(regs);
+            if (!(ptrace(PTRACE_GETREGSET, wtid, (void *)(uintptr_t)NT_PRSTATUS, &iov) == -1 &&
+                  errno == ESRCH)) {
+                _exit(52);
+            }
+            iov.iov_len = sizeof(regs);
+            if (!(ptrace(PTRACE_SETREGSET, wtid, (void *)(uintptr_t)NT_PRSTATUS, &iov) == -1 &&
+                  errno == ESRCH)) {
+                _exit(53);
+            }
+            iov.iov_len = sizeof(regs);
+            if (ptrace(PTRACE_SETREGSET, mtarget, (void *)(uintptr_t)NT_PRSTATUS, &iov) != 0 ||
+                ptrace(PTRACE_DETACH, mtarget, NULL, NULL) != 0) {
+                _exit(54);
+            }
+
+            /* Also verify PTRACE_ATTACH on mtarget isolates wtid. */
+            if (ptrace(PTRACE_ATTACH, mtarget, NULL, NULL) != 0 ||
+                waitpid_bounded(mtarget, &lst, 0, TEST_WAIT_TIMEOUT_MS) != 0 || !WIFSTOPPED(lst)) {
+                _exit(55);
+            }
+            iov.iov_len = sizeof(regs);
+            if (!(ptrace(PTRACE_GETREGSET, wtid, (void *)(uintptr_t)NT_PRSTATUS, &iov) == -1 &&
+                  errno == ESRCH)) {
+                _exit(56);
+            }
+            iov.iov_len = sizeof(regs);
+            if (!(ptrace(PTRACE_SETREGSET, wtid, (void *)(uintptr_t)NT_PRSTATUS, &iov) == -1 &&
+                  errno == ESRCH)) {
+                _exit(57);
+            }
+            iov.iov_len = sizeof(regs);
+            if (ptrace(PTRACE_GETREGSET, mtarget, (void *)(uintptr_t)NT_PRSTATUS, &iov) != 0 ||
+                ptrace(PTRACE_DETACH, mtarget, NULL, NULL) != 0) {
+                _exit(58);
             }
             _exit(0);
         }

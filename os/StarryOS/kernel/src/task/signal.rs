@@ -260,7 +260,13 @@ fn wait_ptrace_resume(
             || thr.proc_data.signal.group_exit_status().is_some()
             || thr.signal().pending().has(Signo::SIGKILL)
         {
-            thr.proc_data.clear_ptrace_stop();
+            if thr.proc_data.signal.group_exit_status().is_some()
+                || thr.signal().pending().has(Signo::SIGKILL)
+            {
+                thr.proc_data.clear_ptrace_stop();
+            } else {
+                thr.proc_data.clear_ptrace_stop_for(tid);
+            }
             return;
         }
 
@@ -294,7 +300,7 @@ fn ptrace_stop_current_impl(
     uctx: &mut UserContext,
     syscall: Option<(super::PtraceSyscallPhase, usize, usize)>,
 ) -> Option<Option<Signo>> {
-    if !thr.proc_data.is_ptrace_traceme() && !thr.proc_data.is_ptrace_attached() {
+    if !thr.proc_data.is_thread_ptraced(&thr.pid_identity()) {
         return None;
     }
 
@@ -337,7 +343,7 @@ fn ptrace_stop_current_impl(
 fn notify_ptrace_waiter(thr: &Thread, signo: Signo) {
     let waiter = thr
         .proc_data
-        .ptrace_tracer_identity()
+        .ptrace_tracer_for_thread(&thr.pid_identity())
         .or_else(|| thr.proc_data.proc.parent().map(|parent| parent.identity()));
     if let Some(parent_data) = waiter.and_then(|identity| identity.live_data()) {
         let sigchld = new_sigchld_for_receiver(
@@ -708,7 +714,8 @@ fn queue_thread_signal_status(thread: &Thread, sig: SignalInfo) -> Option<bool> 
         if thread.signal().is_exiting() {
             return None;
         }
-        let defer_fatal = process.ptrace_tracer_identity().is_some() || process.is_job_stopped();
+        let defer_fatal = process.is_thread_ptraced(&thread.pid_identity())
+            || process.is_job_stopped();
         thread.signal().try_send_signal(sig, defer_fatal)?
     };
     Some(deliverable)
@@ -855,7 +862,7 @@ fn publish_process_signal(
     let wake_tid = {
         let _update = proc_data.thread_group_update();
         let defer_fatal =
-            proc_data.ptrace_tracer_identity().is_some() || proc_data.is_job_stopped();
+            proc_data.has_any_ptraced_thread() || proc_data.is_job_stopped();
         proc_data
             .signal
             .send_signal(sig, defer_fatal)
@@ -936,7 +943,7 @@ pub(crate) fn force_current_signal(
 ) {
     let thread = current.as_thread();
     let signo = sig.signo();
-    let is_traced = thread.proc_data.ptrace_tracer_identity().is_some();
+    let is_traced = thread.proc_data.is_thread_ptraced(&thread.pid_identity());
     match disposition {
         ForcedSignalDisposition::Current => thread.signal().force_signal(sig, is_traced),
         ForcedSignalDisposition::Default => thread

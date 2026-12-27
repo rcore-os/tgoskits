@@ -311,9 +311,7 @@ fn waitable_processes(
     // authoritative reason to skip both root PID snapshots.
     if proc.identity().may_have_ptrace_tracees() {
         for data in processes() {
-            let traced = data
-                .ptrace_tracer_identity()
-                .is_some_and(|identity| identity.id() == tracer);
+            let traced = data.has_ptrace_tracer_id(tracer);
             let proc = data.proc.clone();
             if traced
                 && target.matches_process_or_thread(&proc)
@@ -425,7 +423,11 @@ pub fn sys_waitpid(
         let children = candidate_scan.collect();
         if let Some(stop) = children.iter().find_map(|child| {
             child.identity().live_data().and_then(|data| {
-                data.ptrace_wait_stop(target.ptrace_target_tid(child), PtraceWaitAction::Consume)
+                data.ptrace_wait_stop_for_tracer(
+                    &proc_data.identity(),
+                    target.ptrace_target_tid(child),
+                    PtraceWaitAction::Consume,
+                )
             })
         }) {
             let wait_pid = visible_root_tid(stop.tid);
@@ -563,8 +565,12 @@ pub fn sys_waitid(
                     } else {
                         PtraceWaitAction::Consume
                     };
-                    data.ptrace_wait_stop(target.ptrace_target_tid(child), action)
-                        .map(|stop| (child, stop))
+                    data.ptrace_wait_stop_for_tracer(
+                        &proc_data.identity(),
+                        target.ptrace_target_tid(child),
+                        action,
+                    )
+                    .map(|stop| (child, stop))
                 })
             })
         {
@@ -737,14 +743,25 @@ mod axtests {
 
         let namespace = crate::task::new_test_pid_namespace();
         let (identity, tgid) = crate::task::new_test_process_identity(&namespace);
-        let parent = TidNumber::try_from(1).unwrap();
-        let sibling = TidNumber::try_from(2).unwrap();
-        let data = new_test_process_data(identity, tgid);
+        let (tracer_identity, tracer_tgid) = crate::task::new_test_process_identity(&namespace);
+        let parent = TidNumber::from(identity.root_number());
+        let sibling = TidNumber::try_from(parent.get() + 100).unwrap();
+        let data = new_test_process_data(identity.clone(), tgid);
+        assert!(data.attach_ptrace_thread(
+            &identity,
+            &tracer_identity,
+            crate::task::PtraceAttachMode::Attach,
+            0,
+        ));
         let uctx = UserContext::new(0, 0.into(), 0);
         data.set_ptrace_pending_event(parent, super::super::ptrace::PTRACE_EVENT_CLONE, 2);
         data.set_ptrace_stop(parent, Signo::SIGTRAP, &uctx);
         let stop = data
-            .ptrace_wait_stop(Some(parent), super::PtraceWaitAction::Consume)
+            .ptrace_wait_stop_for_tracer(
+                &tracer_identity,
+                Some(parent),
+                super::PtraceWaitAction::Consume,
+            )
             .unwrap();
 
         // A sibling can publish its initial stop after wait has selected the
@@ -753,12 +770,20 @@ mod axtests {
         assert_eq!(super::stopped_wait_status(stop), 0x0003_057f);
         assert_eq!(super::stopped_wait_signo(stop), 0x0305);
         assert!(
-            data.ptrace_wait_stop(Some(parent), super::PtraceWaitAction::Consume)
-                .is_none()
+            data.ptrace_wait_stop_for_tracer(
+                &tracer_identity,
+                Some(parent),
+                super::PtraceWaitAction::Consume,
+            )
+            .is_none()
         );
 
         data.clear_ptrace_stop();
-        data.set_ptrace_options(super::PTRACE_O_TRACESYSGOOD);
+        assert!(data.set_ptrace_options_for_thread(
+            &identity,
+            &tracer_identity,
+            super::PTRACE_O_TRACESYSGOOD,
+        ));
         data.set_ptrace_syscall_stop(
             parent,
             Signo::SIGTRAP,
@@ -768,17 +793,31 @@ mod axtests {
             0,
         );
         let observed = data
-            .ptrace_wait_stop(Some(parent), super::PtraceWaitAction::Observe)
+            .ptrace_wait_stop_for_tracer(
+                &tracer_identity,
+                Some(parent),
+                super::PtraceWaitAction::Observe,
+            )
             .unwrap();
         data.set_ptrace_stop(sibling, Signo::SIGSTOP, &uctx);
         assert_eq!(super::stopped_wait_signo(observed), 0x85);
         let consumed = data
-            .ptrace_wait_stop(Some(parent), super::PtraceWaitAction::Consume)
+            .ptrace_wait_stop_for_tracer(
+                &tracer_identity,
+                Some(parent),
+                super::PtraceWaitAction::Consume,
+            )
             .unwrap();
         assert_eq!(super::stopped_wait_signo(consumed), 0x85);
         assert!(
-            data.ptrace_wait_stop(Some(parent), super::PtraceWaitAction::Observe)
-                .is_none()
+            data.ptrace_wait_stop_for_tracer(
+                &tracer_identity,
+                Some(parent),
+                super::PtraceWaitAction::Observe,
+            )
+            .is_none()
         );
+        tracer_identity.mark_task_exited().complete();
+        tracer_tgid.release();
     }
 }

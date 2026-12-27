@@ -27,8 +27,8 @@ use crate::{
     mm::{AddrSpace, IoVec, VmMutPtr, VmPtr, vm_read_slice, vm_write_slice},
     task::{
         PidIdentity, PidNumber, PidSnapshot, ProcessData, PtraceAccessMode, Tgid, TgidNumber,
-        TidNumber, UserTaskRef, get_process_data_by_number, get_task_by_number,
-        get_user_task_by_number, ptrace_may_access, send_signal_to_process_data,
+        TidNumber, UserTaskRef, get_process_data_by_number, get_user_task_by_number,
+        ptrace_may_access, send_signal_to_process_data,
     },
 };
 
@@ -322,15 +322,15 @@ pub fn sys_ptrace(
 
 fn ptrace_traceme(current: &crate::task::UserTaskRef) -> crate::StarryResult<isize> {
     let curr = current;
-    let proc_data = &curr.as_thread().proc_data;
-    if proc_data.proc.parent().is_none()
-        || proc_data.is_ptrace_traceme()
-        || proc_data.is_ptrace_attached()
-        || proc_data.ptrace_tracer_identity().is_some()
-    {
+    let thread = curr.as_thread();
+    let proc_data = &thread.proc_data;
+    let self_identity = thread.pid_identity();
+    if proc_data.proc.parent().is_none() || proc_data.is_thread_ptraced(&self_identity) {
         return Err(StarryError::from(Errno::EPERM));
     }
-    proc_data.set_ptrace_traceme();
+    if !proc_data.set_ptrace_traceme_for(&self_identity) {
+        return Err(StarryError::from(Errno::EPERM));
+    }
     Ok(0)
 }
 
@@ -354,18 +354,18 @@ fn ptrace_cont(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> StarryR
 }
 
 fn ptrace_kill(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<isize> {
-    let (tracee, _) = ptrace_tracee_by_pid_or_tid(current, pid)?;
-    let was_ptraced = tracee.is_ptrace_traceme() || tracee.is_ptrace_attached();
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    if !tracee.is_thread_ptraced_by(&target_identity, &tracer) {
+        return Err(StarryError::from(Errno::ESRCH));
+    }
     use starry_signal::SignalInfo;
 
     // Publish SIGKILL before releasing the ptrace stop. Otherwise the tracee
     // can execute user code in the gap between the stop wake and fatal signal.
     let _ = send_signal_to_process_data(&tracee, Some(SignalInfo::new_kernel(Signo::SIGKILL)));
-    if was_ptraced {
-        tracee.clear_ptrace_stop();
-        tracee.clear_ptrace_traceme();
-        tracee.clear_ptrace_attached();
-    }
+    tracee.clear_ptrace_stop();
+    tracee.detach_all_ptraced_threads_of(&tracer);
     Ok(0)
 }
 
@@ -379,28 +379,30 @@ fn ptrace_singlestep(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> S
 }
 
 fn ptrace_attach(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<isize> {
-    let tracee = ptrace_authorize_and_install_tracer(
+    let (tracee, target_task) = ptrace_authorize_and_install_tracer(
         current,
         pid,
         crate::task::PtraceAttachMode::Attach,
         None,
     )?;
     use starry_signal::SignalInfo;
-    let _ = send_signal_to_process_data(&tracee, Some(SignalInfo::new_kernel(Signo::SIGSTOP)));
+    // Deliver SIGSTOP to the exact authorized target thread so attaching one
+    // member of a thread group does not stop untraced siblings.
+    let _ = crate::task::send_signal_to_task(
+        &target_task,
+        Some(tracee.identity()),
+        Some(SignalInfo::new_kernel(Signo::SIGSTOP)),
+    );
     Ok(0)
 }
 
 fn ptrace_detach(current: &UserTaskRef, pid: PtraceTarget, data: usize) -> StarryResult<isize> {
     let signo = ptrace_resume_signo(data)?;
-    let (tracee, tid) = ptrace_stopped_tracee_with_tid(current, pid)?;
-    tracee.clear_ptrace_traceme();
-    tracee.clear_ptrace_attached();
-    tracee.clear_ptrace_tracer();
-    tracee.set_ptrace_singlestep_for(tid, false);
-    tracee.set_ptrace_syscall_trace_for(tid, false);
-    tracee.set_ptrace_options(0);
-    tracee.clear_ptrace_pending_events();
-    tracee.resume_ptrace_stop_with_signal_for(tid, signo);
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_stopped_tracee_with_identity(current, pid)?;
+    if !tracee.detach_ptrace_thread(&target_identity, &tracer, signo) {
+        return Err(StarryError::from(Errno::ESRCH));
+    }
     Ok(0)
 }
 
@@ -429,9 +431,12 @@ fn ptrace_setoptions(
     pid: PtraceTarget,
     options: usize,
 ) -> StarryResult<isize> {
-    let tracee = ptrace_stopped_tracee(current, pid)?;
+    let tracer = current.as_thread().proc_data.identity();
+    let (tracee, target_identity, _tid) = ptrace_stopped_tracee_with_identity(current, pid)?;
     ptrace_validate_options(options)?;
-    tracee.set_ptrace_options(options);
+    if !tracee.set_ptrace_options_for_thread(&target_identity, &tracer, options) {
+        return Err(StarryError::from(Errno::ESRCH));
+    }
     Ok(0)
 }
 
@@ -708,22 +713,19 @@ fn ptrace_target_task(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<
 }
 
 /// Authorizes `PTRACE_ATTACH`/`PTRACE_SEIZE` against the exact target task and
-/// publishes the tracer relationship under `tracee.exec_lock()`, serializing
-/// liveness, credential/dumpable checks, and attach publication against
-/// concurrent foreign `execve`.
-///
-/// Note: StarryOS's ptrace relationship state is currently process-scoped; this
-/// helper enforces per-TID target authorization without changing that existing
-/// relationship ownership model.
+/// publishes the per-thread trace relationship bound to its [`PidIdentity`]
+/// under `tracee.exec_lock()`, serializing liveness, credential/dumpable
+/// checks, and attach publication against concurrent foreign `execve`.
 fn ptrace_authorize_and_install_tracer(
     current: &UserTaskRef,
     pid: PtraceTarget,
     mode: crate::task::PtraceAttachMode,
     options: Option<usize>,
-) -> StarryResult<Arc<ProcessData>> {
+) -> StarryResult<(Arc<ProcessData>, UserTaskRef)> {
     let caller = current.as_thread();
     let tracer_identity = caller.proc_data.identity();
     let target_task = ptrace_target_task(current, pid)?;
+    let target_identity = target_task.as_thread().pid_identity();
     let tracee = target_task.as_thread().proc_data.clone();
     if Arc::ptr_eq(&tracee.identity(), &tracer_identity) {
         return Err(StarryError::from(Errno::EPERM));
@@ -736,36 +738,34 @@ fn ptrace_authorize_and_install_tracer(
         })
         .map_err(|_| StarryError::Interrupted)?;
 
-    if target_task.as_thread().pending_exit()
-        || target_task.as_thread().pid_identity().live_task().is_none()
-    {
+    if target_task.as_thread().pending_exit() || target_identity.live_task().is_none() {
         return Err(StarryError::from(Errno::ESRCH));
     }
-    if tracee.is_ptrace_traceme() || tracee.is_ptrace_attached() {
+    if tracee.is_thread_ptraced(&target_identity) {
         return Err(StarryError::from(Errno::EPERM));
     }
     if !ptrace_may_access(current, &target_task, PtraceAccessMode::AttachReal) {
         return Err(StarryError::from(Errno::EPERM));
     }
-    tracee.set_ptrace_tracer(&tracer_identity);
-    if let Some(options) = options {
-        tracee.set_ptrace_options(options);
+    if !tracee.attach_ptrace_thread(
+        &target_identity,
+        &tracer_identity,
+        mode,
+        options.unwrap_or(0),
+    ) {
+        return Err(StarryError::from(Errno::EPERM));
     }
-    tracee.set_ptrace_attach_mode(mode);
     drop(_exec_guard);
-    Ok(tracee)
+    Ok((tracee, target_task))
 }
 
 fn ptrace_interrupt(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<isize> {
-    let (tracee, tracee_tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    let (tracee, target_identity, tracee_tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
     let tracer = current.as_thread().proc_data.identity();
-    if !tracee
-        .ptrace_tracer_identity()
-        .is_some_and(|registered| Arc::ptr_eq(&registered, &tracer))
-    {
+    let Some(mode) = tracee.ptrace_thread_mode_for(&target_identity, &tracer) else {
         return Err(StarryError::from(Errno::ESRCH));
-    }
-    if !tracee.is_ptrace_seized() {
+    };
+    if mode != crate::task::PtraceAttachMode::Seize {
         return Err(StarryError::from(Errno::EIO));
     }
     if tracee.ptrace_stop_signo_for(tracee_tid).is_some() {
@@ -776,14 +776,17 @@ fn ptrace_interrupt(current: &UserTaskRef, pid: PtraceTarget) -> StarryResult<is
     // PTRACE_INTERRUPT creates a ptrace event stop, not a user-visible
     // SIGTRAP. Interrupt the target so its user-return path consumes the
     // pending event without leaving a second signal-delivery stop queued. A
-    // A tracee parked as the job-stop waiter cannot return to userspace, so
+    // tracee parked as the job-stop waiter cannot return to userspace, so
     // wake that wait loop to publish its event stop. Process-level stopped
     // state is insufficient here: a sibling may instead be blocked elsewhere
     // and must be interrupted directly.
     if tracee.is_job_stop_waiter(tracee_tid) {
         tracee.wake_job_stop_waiter();
     } else {
-        get_task_by_number(tracee_tid)?.interrupt();
+        target_identity
+            .live_task()
+            .ok_or_else(|| StarryError::from(Errno::ESRCH))?
+            .interrupt();
     }
     Ok(0)
 }
@@ -1479,7 +1482,7 @@ fn process_vm_tracee(
 fn ptrace_tracee_by_pid_or_tid(
     current: &UserTaskRef,
     pid: PtraceTarget,
-) -> StarryResult<(Arc<ProcessData>, TidNumber)> {
+) -> StarryResult<(Arc<ProcessData>, Arc<PidIdentity>, TidNumber)> {
     let view = crate::task::PidView::new(current.as_thread().active_pid_namespace());
     let identity = view
         .resolve_identity(pid.number())
@@ -1493,7 +1496,7 @@ fn ptrace_tracee_by_pid_or_tid(
             .map(|task| task.as_thread().proc_data.clone())
     }
     .ok_or_else(|| StarryError::from(Errno::ESRCH))?;
-    Ok((proc_data, root_tid))
+    Ok((proc_data, identity, root_tid))
 }
 
 fn read_iovecs(
@@ -1553,23 +1556,29 @@ fn ptrace_stopped_tracee(
     ptrace_stopped_tracee_with_tid(current, pid).map(|(tracee, _tid)| tracee)
 }
 
-fn ptrace_stopped_tracee_with_tid(
+fn ptrace_stopped_tracee_with_identity(
     current: &UserTaskRef,
     pid: PtraceTarget,
-) -> StarryResult<(Arc<ProcessData>, TidNumber)> {
+) -> StarryResult<(Arc<ProcessData>, Arc<PidIdentity>, TidNumber)> {
     let tracer = current.as_thread().proc_data.identity();
-    let (tracee, pid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
-    let is_tracer = (tracee.is_ptrace_traceme() || tracee.is_ptrace_attached())
-        && tracee
-            .ptrace_tracer_identity()
-            .is_some_and(|registered| Arc::ptr_eq(&registered, &tracer));
-    if !is_tracer || tracee.ptrace_stop_signo_for(pid).is_none() {
+    let (tracee, target_identity, tid) = ptrace_tracee_by_pid_or_tid(current, pid)?;
+    if !tracee.is_thread_ptraced_by(&target_identity, &tracer)
+        || tracee.ptrace_stop_signo_for(tid).is_none()
+    {
         return Err(StarryError::from(Errno::ESRCH));
     }
     // Stop publication by a sibling may change the legacy selection cursor.
     // The requested, resolved TID remains the authority for this operation.
-    tracee.select_ptrace_stop(pid);
-    Ok((tracee, pid))
+    tracee.select_ptrace_stop(tid);
+    Ok((tracee, target_identity, tid))
+}
+
+fn ptrace_stopped_tracee_with_tid(
+    current: &UserTaskRef,
+    pid: PtraceTarget,
+) -> StarryResult<(Arc<ProcessData>, TidNumber)> {
+    let (tracee, _target_identity, tid) = ptrace_stopped_tracee_with_identity(current, pid)?;
+    Ok((tracee, tid))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2236,17 +2245,16 @@ fn ptrace_write_u32_unlocked(aspace: &mut AddrSpace, addr: usize, data: u32) -> 
 
 pub fn ptrace_notify_clone(
     parent_tgid: TgidNumber,
-    parent_tid: TidNumber,
+    parent_identity: &Arc<PidIdentity>,
     child_identity: &PidIdentity,
     event: u32,
 ) -> bool {
     let Ok(parent) = get_process_data_by_number(parent_tgid) else {
         return false;
     };
-    if !parent.is_ptrace_traceme() && !parent.is_ptrace_attached() {
+    let Some(options) = parent.ptrace_options_for_thread(parent_identity) else {
         return false;
-    }
-    let options = parent.ptrace_options();
+    };
     let option_flag = match event {
         PTRACE_EVENT_FORK => PTRACE_O_TRACEFORK,
         PTRACE_EVENT_VFORK => PTRACE_O_TRACEVFORK,
@@ -2256,54 +2264,58 @@ pub fn ptrace_notify_clone(
     if options & option_flag == 0 {
         return false;
     }
+    let parent_tid = TidNumber::from(parent_identity.root_number());
     parent.set_ptrace_pending_pid_event(parent_tid, event, child_identity.snapshot());
     true
 }
 
-pub fn ptrace_notify_exec(tracee_tid: TidNumber, former_tid: PidSnapshot) -> bool {
-    let Ok(task) = get_task_by_number(tracee_tid) else {
+pub fn ptrace_notify_exec(tracee_identity: &Arc<PidIdentity>, former_tid: PidSnapshot) -> bool {
+    let Some(task) = tracee_identity.live_task() else {
         return false;
     };
     let tracee = &task.as_thread().proc_data;
-    let options = tracee.ptrace_options();
+    let Some(options) = tracee.ptrace_options_for_thread(tracee_identity) else {
+        return false;
+    };
     if options & PTRACE_O_TRACEEXEC == 0 {
         return false;
     }
+    let tracee_tid = TidNumber::from(tracee_identity.root_number());
     tracee.set_ptrace_pending_pid_event(tracee_tid, PTRACE_EVENT_EXEC, former_tid);
     true
 }
 
-pub fn ptrace_notify_exit(tracee_tid: TidNumber, exit_code: i32) -> bool {
-    let Ok(task) = get_task_by_number(tracee_tid) else {
+pub fn ptrace_notify_exit(tracee_identity: &Arc<PidIdentity>, exit_code: i32) -> bool {
+    let Some(task) = tracee_identity.live_task() else {
         return false;
     };
     let tracee = &task.as_thread().proc_data;
-    if !tracee.is_ptrace_traceme() && !tracee.is_ptrace_attached() {
+    let Some(options) = tracee.ptrace_options_for_thread(tracee_identity) else {
         return false;
-    }
-    let options = tracee.ptrace_options();
+    };
     if options & PTRACE_O_TRACEEXIT == 0 {
         return false;
     }
+    let tracee_tid = TidNumber::from(tracee_identity.root_number());
     tracee.set_ptrace_pending_event(tracee_tid, PTRACE_EVENT_EXIT, exit_code as usize);
     true
 }
 
 pub fn ptrace_notify_vfork_done(
     parent_tgid: TgidNumber,
-    parent_tid: TidNumber,
+    parent_identity: &Arc<PidIdentity>,
     child_identity: &PidIdentity,
 ) -> bool {
     let Ok(parent) = get_process_data_by_number(parent_tgid) else {
         return false;
     };
-    if !parent.is_ptrace_traceme() && !parent.is_ptrace_attached() {
+    let Some(options) = parent.ptrace_options_for_thread(parent_identity) else {
         return false;
-    }
-    let options = parent.ptrace_options();
+    };
     if options & PTRACE_O_TRACEVFORKDONE == 0 {
         return false;
     }
+    let parent_tid = TidNumber::from(parent_identity.root_number());
     parent.set_ptrace_pending_pid_event(
         parent_tid,
         PTRACE_EVENT_VFORK_DONE,

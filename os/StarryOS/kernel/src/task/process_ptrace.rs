@@ -1,7 +1,7 @@
 //! Ptrace ownership, stop records, and architecture register snapshots.
 
-use alloc::{collections::BTreeMap, string::String, sync::Arc};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use ax_runtime::hal::cpu::user::UserContext;
 use axpoll::IoEvents;
@@ -9,8 +9,8 @@ use axpoll_set::PollSet;
 use starry_signal::{SignalInfo, Signo};
 
 use super::{
-    Cred, PidIdentity, PidSnapshot, PidView, ProcessData, SyscallTrapInfo, TidNumber, UserTaskRef,
-    thread::UserTrapSnapshot,
+    Cred, PidIdentity, PidIdentityId, PidSnapshot, PidView, ProcessData, SyscallTrapInfo,
+    TidNumber, UserTaskRef, thread::UserTrapSnapshot,
 };
 use crate::sync::Mutex;
 
@@ -443,6 +443,7 @@ impl PtracePendingEvents {
         self.events.lock().get(&tid).map(|pending| pending.event)
     }
 
+    #[cfg(axtest)]
     fn is_empty(&self) -> bool {
         if !self.present() {
             return true;
@@ -455,10 +456,22 @@ impl PtracePendingEvents {
     }
 }
 
+/// Authorized ptrace relationship bound to one exact thread [`PidIdentity`].
+#[derive(Clone)]
+pub(crate) struct PtraceThreadRelation {
+    identity: Arc<PidIdentity>,
+    tracer: Arc<PidIdentity>,
+    mode: PtraceAttachMode,
+    traceme: bool,
+    options: usize,
+}
+
 /// Ptrace state owned by one process generation.
 pub(super) struct ProcessPtraceState {
-    tracer_identity: Mutex<Option<Arc<PidIdentity>>>,
-    traceme: AtomicBool,
+    /// Lock-free fast-path gate indicating whether any thread in this process
+    /// currently belongs to an authorized ptrace relationship.
+    traced_present: AtomicBool,
+    traced_threads: Mutex<BTreeMap<TidNumber, PtraceThreadRelation>>,
     stops_present: AtomicBool,
     stops: Mutex<BTreeMap<TidNumber, PtraceStopRecord>>,
     next_stop_id: AtomicU64,
@@ -467,10 +480,8 @@ pub(super) struct ProcessPtraceState {
     resume_signo: Mutex<BTreeMap<TidNumber, u32>>,
     resume_signal_bypass: Mutex<BTreeMap<TidNumber, u32>>,
     exec_stop_pending: Mutex<Option<PidSnapshot>>,
-    attach_mode: AtomicU8,
     singlestep_tid: AtomicU32,
     syscall_trace: Mutex<BTreeMap<TidNumber, SyscallTraceState>>,
-    options: AtomicUsize,
     pending_events: PtracePendingEvents,
     ss_saved_insn: Mutex<BTreeMap<TidNumber, (usize, usize)>>,
     stop_fp_data: Mutex<BTreeMap<TidNumber, PtraceStopFpData>>,
@@ -479,8 +490,8 @@ pub(super) struct ProcessPtraceState {
 impl ProcessPtraceState {
     pub(super) fn new() -> Self {
         Self {
-            tracer_identity: Mutex::new(None),
-            traceme: AtomicBool::new(false),
+            traced_present: AtomicBool::new(false),
+            traced_threads: Mutex::new(BTreeMap::new()),
             stops_present: AtomicBool::new(false),
             stops: Mutex::new(BTreeMap::new()),
             next_stop_id: AtomicU64::new(1),
@@ -489,13 +500,98 @@ impl ProcessPtraceState {
             resume_signo: Mutex::new(BTreeMap::new()),
             resume_signal_bypass: Mutex::new(BTreeMap::new()),
             exec_stop_pending: Mutex::new(None),
-            attach_mode: AtomicU8::new(PtraceAttachMode::None as u8),
             singlestep_tid: AtomicU32::new(0),
             syscall_trace: Mutex::new(BTreeMap::new()),
-            options: AtomicUsize::new(0),
             pending_events: PtracePendingEvents::new(),
             ss_saved_insn: Mutex::new(BTreeMap::new()),
             stop_fp_data: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn clear_tid_runtime_state(&self, tid: TidNumber) -> bool {
+        let removed_stop = {
+            let mut stops = self.stops.lock();
+            let removed = stops.remove(&tid).is_some();
+            if stops.is_empty() {
+                self.stops_present.store(false, Ordering::Release);
+            }
+            removed
+        };
+        if removed_stop {
+            let _ = self.selected_tid.compare_exchange(
+                tid.get(),
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        self.resume_signo.lock().remove(&tid);
+        self.resume_signal_bypass.lock().remove(&tid);
+        self.pending_events.remove(tid);
+        let _ = self
+            .singlestep_tid
+            .compare_exchange(tid.get(), 0, Ordering::AcqRel, Ordering::Acquire);
+        self.syscall_trace.lock().remove(&tid);
+        self.ss_saved_insn.lock().remove(&tid);
+        self.stop_fp_data.lock().remove(&tid);
+        removed_stop
+    }
+
+    fn rename_tid_runtime_state(&self, old_tid: TidNumber, new_tid: TidNumber) {
+        if old_tid == new_tid {
+            return;
+        }
+        {
+            let mut stops = self.stops.lock();
+            if let Some(stop) = stops.remove(&old_tid) {
+                stops.insert(new_tid, stop);
+                self.stops_present.store(true, Ordering::Release);
+            }
+        }
+        let _ = self.selected_tid.compare_exchange(
+            old_tid.get(),
+            new_tid.get(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        {
+            let mut resume = self.resume_signo.lock();
+            if let Some(sig) = resume.remove(&old_tid) {
+                resume.insert(new_tid, sig);
+            }
+        }
+        {
+            let mut bypass = self.resume_signal_bypass.lock();
+            if let Some(sig) = bypass.remove(&old_tid) {
+                bypass.insert(new_tid, sig);
+            }
+        }
+        if let Some(event) = self.pending_events.remove(old_tid) {
+            self.pending_events.insert(new_tid, event);
+        }
+        let _ = self.singlestep_tid.compare_exchange(
+            old_tid.get(),
+            new_tid.get(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        {
+            let mut traces = self.syscall_trace.lock();
+            if let Some(state) = traces.remove(&old_tid) {
+                traces.insert(new_tid, state);
+            }
+        }
+        {
+            let mut saved = self.ss_saved_insn.lock();
+            if let Some(insn) = saved.remove(&old_tid) {
+                saved.insert(new_tid, insn);
+            }
+        }
+        {
+            let mut fp = self.stop_fp_data.lock();
+            if let Some(data) = fp.remove(&old_tid) {
+                fp.insert(new_tid, data);
+            }
         }
     }
 
@@ -590,19 +686,26 @@ impl ProcessPtraceState {
 
     /// Snapshots ptrace work for one syscall boundary.
     ///
-    /// As in Linux's `syscall_work`, an untraced task takes a lock-free fast
-    /// path. Traced tasks retain their entry/exit state across the stop; the
-    /// tracer advances it only when resuming that exact syscall stop.
+    /// As in Linux's `syscall_work`, an untraced process takes a lock-free fast
+    /// path. When any thread in the process is traced, only threads whose exact
+    /// [`PidIdentity`] belongs to the authorized trace relationship enter
+    /// syscall tracing; untraced siblings stay unaffected.
     pub(super) fn syscall_trace_if_active(
         &self,
-        resolve_tid: impl FnOnce() -> TidNumber,
+        resolve_target: impl FnOnce() -> (TidNumber, Arc<PidIdentity>),
     ) -> Option<(TidNumber, SyscallTraceState)> {
-        if !self.traceme.load(Ordering::Acquire)
-            && self.attach_mode.load(Ordering::Acquire) == PtraceAttachMode::None as u8
-        {
+        if !self.traced_present.load(Ordering::Acquire) {
             return None;
         }
-        let tid = resolve_tid();
+        let (tid, identity) = resolve_target();
+        let traced = self
+            .traced_threads
+            .lock()
+            .get(&tid)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.identity, &identity));
+        if !traced {
+            return None;
+        }
         Some((
             tid,
             self.syscall_trace
@@ -629,7 +732,7 @@ fn inactive_ptrace_syscall_gate_is_lock_free_for_test() -> bool {
     let tid_resolved = AtomicBool::new(false);
     let inactive = ProcessPtraceState::new().syscall_trace_if_active(|| {
         tid_resolved.store(true, Ordering::Release);
-        TidNumber::try_from(1).unwrap()
+        unreachable!("lock-free fast path must not resolve target when untraced");
     });
     inactive.is_none() && !tid_resolved.load(Ordering::Acquire)
 }
@@ -687,35 +790,378 @@ pub struct PtraceStopFpData;
 pub struct PtraceStopFpData(pub ax_cpu::registers::UserXstate);
 
 impl ProcessData {
-    /// Mark this process as traceable by its parent.
-    pub fn set_ptrace_traceme(&self) {
-        if let Some(parent) = self.proc.parent() {
-            self.set_ptrace_tracer(&parent.identity());
-        }
-        self.ptrace.traceme.store(true, Ordering::Release);
-    }
-
-    pub fn clear_ptrace_traceme(&self) {
-        self.ptrace.traceme.store(false, Ordering::Release);
-    }
-
-    pub fn is_ptrace_traceme(&self) -> bool {
-        self.ptrace.traceme.load(Ordering::Acquire)
-    }
-
-    pub fn set_ptrace_tracer(&self, tracer: &Arc<PidIdentity>) {
+    /// Marks one exact thread identity as traceable by this process's parent
+    /// (`PTRACE_TRACEME`). Returns `false` if this process has no parent or if
+    /// `target` is already traced.
+    pub(crate) fn set_ptrace_traceme_for(&self, target: &Arc<PidIdentity>) -> bool {
+        let Some(parent) = self.proc.parent() else {
+            return false;
+        };
+        let tracer = parent.identity();
+        let tid = TidNumber::from(target.root_number());
         // Publish the tracer-side gate first. A waiter that still observes
         // false cannot race with an already visible tracee relationship.
         tracer.mark_ptrace_tracee_registered();
-        *self.ptrace.tracer_identity.lock() = Some(tracer.clone());
+        let mut traced = self.ptrace.traced_threads.lock();
+        if traced
+            .get(&tid)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.identity, target))
+        {
+            return false;
+        }
+        traced.insert(
+            tid,
+            PtraceThreadRelation {
+                identity: target.clone(),
+                tracer,
+                mode: PtraceAttachMode::None,
+                traceme: true,
+                options: 0,
+            },
+        );
+        self.ptrace.traced_present.store(true, Ordering::Release);
+        true
     }
 
-    pub fn clear_ptrace_tracer(&self) {
-        *self.ptrace.tracer_identity.lock() = None;
+    /// Installs an authorized `PTRACE_ATTACH` or `PTRACE_SEIZE` relationship
+    /// bound to one exact thread identity. Returns `false` if `target` is
+    /// already traced.
+    pub(crate) fn attach_ptrace_thread(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        mode: PtraceAttachMode,
+        options: usize,
+    ) -> bool {
+        let tid = TidNumber::from(target.root_number());
+        // Publish the tracer-side gate first. A waiter that still observes
+        // false cannot race with an already visible tracee relationship.
+        tracer.mark_ptrace_tracee_registered();
+        let mut traced = self.ptrace.traced_threads.lock();
+        if traced
+            .get(&tid)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.identity, target))
+        {
+            return false;
+        }
+        traced.insert(
+            tid,
+            PtraceThreadRelation {
+                identity: target.clone(),
+                tracer: tracer.clone(),
+                mode,
+                traceme: false,
+                options,
+            },
+        );
+        self.ptrace.traced_present.store(true, Ordering::Release);
+        true
     }
 
-    pub fn ptrace_tracer_identity(&self) -> Option<Arc<PidIdentity>> {
-        self.ptrace.tracer_identity.lock().clone()
+    /// Registers a newly cloned/forked child thread into an inherited ptrace
+    /// relationship from its traced parent thread.
+    pub(crate) fn inherit_ptrace_thread(
+        &self,
+        child: &Arc<PidIdentity>,
+        parent_relation: &PtraceThreadRelation,
+    ) {
+        let tid = TidNumber::from(child.root_number());
+        parent_relation.tracer.mark_ptrace_tracee_registered();
+        let mut traced = self.ptrace.traced_threads.lock();
+        traced.insert(
+            tid,
+            PtraceThreadRelation {
+                identity: child.clone(),
+                tracer: parent_relation.tracer.clone(),
+                mode: parent_relation.mode,
+                traceme: parent_relation.traceme,
+                options: parent_relation.options,
+            },
+        );
+        self.ptrace.traced_present.store(true, Ordering::Release);
+    }
+
+    /// Transfers a traced non-leader thread's relationship and runtime ptrace
+    /// state onto the leader identity during `execve`'s `de_thread()`.
+    pub(crate) fn rename_ptraced_thread(
+        &self,
+        old_identity: &Arc<PidIdentity>,
+        new_identity: &Arc<PidIdentity>,
+    ) {
+        let old_tid = TidNumber::from(old_identity.root_number());
+        let new_tid = TidNumber::from(new_identity.root_number());
+        let moved = {
+            let mut traced = self.ptrace.traced_threads.lock();
+            let matches_old = traced
+                .get(&old_tid)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.identity, old_identity));
+            if matches_old {
+                let mut rel = traced.remove(&old_tid).expect("checked entry exists");
+                rel.identity = new_identity.clone();
+                traced.insert(new_tid, rel);
+                true
+            } else {
+                false
+            }
+        };
+        if moved {
+            self.ptrace.rename_tid_runtime_state(old_tid, new_tid);
+        }
+    }
+
+    /// Returns whether `target` currently belongs to an authorized ptrace
+    /// relationship on this process.
+    pub(crate) fn is_thread_ptraced(&self, target: &Arc<PidIdentity>) -> bool {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return false;
+        }
+        let tid = TidNumber::from(target.root_number());
+        self.ptrace
+            .traced_threads
+            .lock()
+            .get(&tid)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.identity, target))
+    }
+
+    /// Returns whether `target` is currently traced by `tracer`.
+    pub(crate) fn is_thread_ptraced_by(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+    ) -> bool {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return false;
+        }
+        let tid = TidNumber::from(target.root_number());
+        self.ptrace
+            .traced_threads
+            .lock()
+            .get(&tid)
+            .is_some_and(|entry| {
+                Arc::ptr_eq(&entry.identity, target) && Arc::ptr_eq(&entry.tracer, tracer)
+            })
+    }
+
+    /// Returns a cloned ptrace relationship snapshot for `target`, if traced.
+    pub(crate) fn ptrace_thread_relation(
+        &self,
+        target: &Arc<PidIdentity>,
+    ) -> Option<PtraceThreadRelation> {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return None;
+        }
+        let tid = TidNumber::from(target.root_number());
+        self.ptrace
+            .traced_threads
+            .lock()
+            .get(&tid)
+            .filter(|entry| Arc::ptr_eq(&entry.identity, target))
+            .cloned()
+    }
+
+    /// Returns the attach mode for `target` iff `tracer` owns its trace
+    /// relationship.
+    pub(crate) fn ptrace_thread_mode_for(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+    ) -> Option<PtraceAttachMode> {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return None;
+        }
+        let tid = TidNumber::from(target.root_number());
+        self.ptrace
+            .traced_threads
+            .lock()
+            .get(&tid)
+            .filter(|entry| {
+                Arc::ptr_eq(&entry.identity, target) && Arc::ptr_eq(&entry.tracer, tracer)
+            })
+            .map(|entry| entry.mode)
+    }
+
+    /// Returns the tracer process identity for one exact thread, if traced.
+    pub(crate) fn ptrace_tracer_for_thread(
+        &self,
+        target: &Arc<PidIdentity>,
+    ) -> Option<Arc<PidIdentity>> {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return None;
+        }
+        let tid = TidNumber::from(target.root_number());
+        self.ptrace
+            .traced_threads
+            .lock()
+            .get(&tid)
+            .filter(|entry| Arc::ptr_eq(&entry.identity, target))
+            .map(|entry| entry.tracer.clone())
+    }
+
+    /// Returns the ptrace options installed on `target`, if traced.
+    pub(crate) fn ptrace_options_for_thread(&self, target: &Arc<PidIdentity>) -> Option<usize> {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return None;
+        }
+        let tid = TidNumber::from(target.root_number());
+        self.ptrace
+            .traced_threads
+            .lock()
+            .get(&tid)
+            .filter(|entry| Arc::ptr_eq(&entry.identity, target))
+            .map(|entry| entry.options)
+    }
+
+    /// Updates ptrace options for one exact thread traced by `tracer`.
+    pub(crate) fn set_ptrace_options_for_thread(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        opts: usize,
+    ) -> bool {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return false;
+        }
+        let tid = TidNumber::from(target.root_number());
+        let mut traced = self.ptrace.traced_threads.lock();
+        let Some(entry) = traced.get_mut(&tid) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&entry.identity, target) || !Arc::ptr_eq(&entry.tracer, tracer) {
+            return false;
+        }
+        entry.options = opts;
+        true
+    }
+
+    /// Returns whether any thread in this process is currently traced.
+    pub(crate) fn has_any_ptraced_thread(&self) -> bool {
+        self.ptrace.traced_present.load(Ordering::Acquire)
+    }
+
+    /// Returns whether any thread in this process is traced by `tracer_id`.
+    pub(crate) fn has_ptrace_tracer_id(&self, tracer_id: PidIdentityId) -> bool {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return false;
+        }
+        self.ptrace
+            .traced_threads
+            .lock()
+            .values()
+            .any(|entry| entry.tracer.id() == tracer_id)
+    }
+
+    /// Returns any active tracer identity on this process (for final zombie
+    /// metadata when the last thread exits).
+    pub(crate) fn ptrace_any_tracer_identity(&self) -> Option<Arc<PidIdentity>> {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return None;
+        }
+        self.ptrace
+            .traced_threads
+            .lock()
+            .values()
+            .next()
+            .map(|entry| entry.tracer.clone())
+    }
+
+    /// Detaches one exact stopped thread traced by `tracer`, clearing only that
+    /// thread's ptrace state and resuming it with `signo`.
+    pub(crate) fn detach_ptrace_thread(
+        &self,
+        target: &Arc<PidIdentity>,
+        tracer: &Arc<PidIdentity>,
+        signo: u32,
+    ) -> bool {
+        let tid = TidNumber::from(target.root_number());
+        {
+            let mut traced = self.ptrace.traced_threads.lock();
+            let owned = traced.get(&tid).is_some_and(|entry| {
+                Arc::ptr_eq(&entry.identity, target) && Arc::ptr_eq(&entry.tracer, tracer)
+            });
+            if !owned {
+                return false;
+            }
+            traced.remove(&tid);
+            if traced.is_empty() {
+                self.ptrace.traced_present.store(false, Ordering::Release);
+            }
+        }
+        let _ = self.ptrace.singlestep_tid.compare_exchange(
+            tid.get(),
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.ptrace.syscall_trace.lock().remove(&tid);
+        self.ptrace.pending_events.remove(tid);
+        self.ptrace.ss_saved_insn.lock().remove(&tid);
+        self.resume_ptrace_stop_with_signal_for(tid, signo);
+        true
+    }
+
+    /// Removes one exiting thread from this process's ptrace table and clears
+    /// its per-thread runtime ptrace state.
+    pub(crate) fn remove_ptraced_thread(&self, target: &Arc<PidIdentity>) {
+        if !self.ptrace.traced_present.load(Ordering::Acquire)
+            && !self.ptrace.stops_present.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let tid = TidNumber::from(target.root_number());
+        {
+            let mut traced = self.ptrace.traced_threads.lock();
+            if traced
+                .get(&tid)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.identity, target))
+            {
+                traced.remove(&tid);
+                if traced.is_empty() {
+                    self.ptrace.traced_present.store(false, Ordering::Release);
+                }
+            }
+        }
+        if self.ptrace.clear_tid_runtime_state(tid) {
+            // Ptrace stop state is cleared before waking waiters.
+            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+        }
+    }
+
+    /// Detaches every thread in this process currently traced by `tracer`
+    /// (called on tracer exit).
+    pub(crate) fn detach_all_ptraced_threads_of(&self, tracer: &Arc<PidIdentity>) {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return;
+        }
+        let removed_tids: Vec<TidNumber> = {
+            let mut traced = self.ptrace.traced_threads.lock();
+            let tids: Vec<TidNumber> = traced
+                .iter()
+                .filter_map(|(tid, entry)| Arc::ptr_eq(&entry.tracer, tracer).then_some(*tid))
+                .collect();
+            for tid in &tids {
+                traced.remove(tid);
+            }
+            if traced.is_empty() {
+                self.ptrace.traced_present.store(false, Ordering::Release);
+            }
+            tids
+        };
+        let mut woke_any = false;
+        for tid in removed_tids {
+            woke_any |= self.ptrace.clear_tid_runtime_state(tid);
+        }
+        if woke_any {
+            // Ptrace stop state is cleared before waking waiters.
+            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+        }
+    }
+
+    /// Clears only one thread's ptrace stop and per-TID runtime state.
+    pub(crate) fn clear_ptrace_stop_for(&self, tid: TidNumber) {
+        if self.ptrace.clear_tid_runtime_state(tid) {
+            // Ptrace stop state is cleared before waking waiters.
+            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+        }
     }
 
     /// Record that this tracee is stopped by `signo`.
@@ -775,29 +1221,70 @@ impl ProcessData {
             .and_then(|stop| stop.signo)
     }
 
-    /// Captures and optionally consumes one report without retaining a lock
-    /// across user-memory access. An explicit TID never falls back to a sibling.
-    pub(crate) fn ptrace_wait_stop(
+    /// Captures and optionally consumes one report owned by `tracer` without
+    /// retaining a lock across user-memory access. An explicit TID never falls
+    /// back to a sibling, and threads not traced by `tracer` are never visible.
+    pub(crate) fn ptrace_wait_stop_for_tracer(
         &self,
+        tracer: &Arc<PidIdentity>,
         exact_tid: Option<TidNumber>,
         action: PtraceWaitAction,
     ) -> Option<PtraceWaitStop> {
-        let mut stops = self.ptrace.stops.lock();
-        let tid = if let Some(tid) = exact_tid {
-            tid
-        } else if let Some((tid, _)) = stops
-            .iter()
-            .find(|(_, stop)| !stop.reported && stop.signo.is_some() && stop.event != 0)
+        if !self.ptrace.traced_present.load(Ordering::Acquire)
+            || !self.ptrace.stops_present.load(Ordering::Acquire)
         {
-            *tid
-        } else {
-            if !self.ptrace.pending_events.is_empty() {
-                return None;
+            return None;
+        }
+        enum OwnedSelection {
+            Exact(TidNumber, usize),
+            Any(Vec<(TidNumber, usize)>),
+        }
+        let selection = {
+            let traced = self.ptrace.traced_threads.lock();
+            if let Some(tid) = exact_tid {
+                let rel = traced.get(&tid)?;
+                if !Arc::ptr_eq(&rel.tracer, tracer) {
+                    return None;
+                }
+                OwnedSelection::Exact(tid, rel.options)
+            } else {
+                let owned: Vec<(TidNumber, usize)> = traced
+                    .iter()
+                    .filter_map(|(tid, rel)| {
+                        Arc::ptr_eq(&rel.tracer, tracer).then_some((*tid, rel.options))
+                    })
+                    .collect();
+                if owned.is_empty() {
+                    return None;
+                }
+                OwnedSelection::Any(owned)
             }
-            *stops
-                .iter()
-                .find(|(_, stop)| !stop.reported && stop.signo.is_some())?
-                .0
+        };
+
+        let mut stops = self.ptrace.stops.lock();
+        let (tid, options) = match selection {
+            OwnedSelection::Exact(tid, options) => (tid, options),
+            OwnedSelection::Any(owned) => {
+                if let Some((tid, options)) = owned.iter().copied().find(|(tid, _)| {
+                    stops
+                        .get(tid)
+                        .is_some_and(|stop| !stop.reported && stop.signo.is_some() && stop.event != 0)
+                }) {
+                    (tid, options)
+                } else {
+                    if owned
+                        .iter()
+                        .any(|(tid, _)| self.ptrace.has_pending_event_for(*tid))
+                    {
+                        return None;
+                    }
+                    owned.into_iter().find(|(tid, _)| {
+                        stops
+                            .get(tid)
+                            .is_some_and(|stop| !stop.reported && stop.signo.is_some())
+                    })?
+                }
+            }
         };
         let stop = stops.get_mut(&tid)?;
         if stop.reported {
@@ -808,7 +1295,7 @@ impl ProcessData {
             signo: stop.signo?,
             event: stop.event,
             syscall: stop.kind.is_syscall(),
-            options: self.ptrace.options.load(Ordering::Acquire),
+            options,
         };
         if action == PtraceWaitAction::Consume {
             // Like Linux wait_task_stopped, claim the report before copyout.
@@ -986,30 +1473,6 @@ impl ProcessData {
         &self.ptrace.stop_event
     }
 
-    pub(crate) fn set_ptrace_attach_mode(&self, mode: PtraceAttachMode) {
-        self.ptrace.attach_mode.store(mode as u8, Ordering::Release);
-    }
-
-    pub fn clear_ptrace_attached(&self) {
-        self.set_ptrace_attach_mode(PtraceAttachMode::None);
-    }
-
-    pub(crate) fn ptrace_attach_mode(&self) -> PtraceAttachMode {
-        match self.ptrace.attach_mode.load(Ordering::Acquire) {
-            value if value == PtraceAttachMode::Attach as u8 => PtraceAttachMode::Attach,
-            value if value == PtraceAttachMode::Seize as u8 => PtraceAttachMode::Seize,
-            _ => PtraceAttachMode::None,
-        }
-    }
-
-    pub fn is_ptrace_attached(&self) -> bool {
-        self.ptrace_attach_mode() != PtraceAttachMode::None
-    }
-
-    pub fn is_ptrace_seized(&self) -> bool {
-        self.ptrace_attach_mode() == PtraceAttachMode::Seize
-    }
-
     pub fn set_ptrace_singlestep_for(&self, tid: TidNumber, val: bool) {
         self.ptrace
             .singlestep_tid
@@ -1071,14 +1534,6 @@ impl ProcessData {
         traces.insert(tid, next);
     }
 
-    pub fn set_ptrace_options(&self, opts: usize) {
-        self.ptrace.options.store(opts, Ordering::Release);
-    }
-
-    pub fn ptrace_options(&self) -> usize {
-        self.ptrace.options.load(Ordering::Acquire)
-    }
-
     pub fn ptrace_event_msg_for(&self, tid: TidNumber, view: &PidView) -> usize {
         self.ptrace
             .stops
@@ -1121,10 +1576,6 @@ impl ProcessData {
     /// asynchronous `PTRACE_EVENT_STOP` requests delivered on return to user.
     pub fn has_ptrace_pending_syscall_event_for(&self, tid: TidNumber) -> bool {
         self.ptrace.has_pending_syscall_event_for(tid)
-    }
-
-    pub fn clear_ptrace_pending_events(&self) {
-        self.ptrace.pending_events.clear();
     }
 
     /// Returns whether any thread has pending ptrace event work.
@@ -1807,5 +2258,131 @@ mod axtests {
         assert!(!state.pending_events.present());
         assert!(!state.has_pending_event_for(tid));
         assert!(!state.has_pending_syscall_event_for(tid));
+    }
+
+    #[axtest::axtest]
+    fn per_tid_ptrace_membership_isolates_siblings_and_cleans_up_lifecycle() {
+        use crate::task::{
+            PtraceAttachMode, PtraceWaitAction, TidNumber, new_test_pid_namespace,
+            new_test_process_data, new_test_process_identity,
+        };
+
+        let namespace = new_test_pid_namespace();
+        let (leader_id, leader_tgid) = new_test_process_identity(&namespace);
+        let (worker_id, worker_tgid) = new_test_process_identity(&namespace);
+        let (child_id, child_tgid) = new_test_process_identity(&namespace);
+        let (tracer_id, tracer_tgid) = new_test_process_identity(&namespace);
+        let (other_tracer_id, other_tracer_tgid) = new_test_process_identity(&namespace);
+
+        let leader_tid = TidNumber::from(leader_id.root_number());
+        let worker_tid = TidNumber::from(worker_id.root_number());
+        let child_tid = TidNumber::from(child_id.root_number());
+
+        const TEST_PTRACE_O_TRACECLONE: usize = 1 << 3;
+        let data = new_test_process_data(leader_id.clone(), leader_tgid);
+        let uctx = UserContext::new(0x401000, 0x7000_1000usize.into(), 0);
+
+        // 1. Seizing the leader authorizes ONLY the leader's PidIdentity.
+        assert!(data.attach_ptrace_thread(
+            &leader_id,
+            &tracer_id,
+            PtraceAttachMode::Seize,
+            TEST_PTRACE_O_TRACECLONE,
+        ));
+        assert!(data.is_thread_ptraced(&leader_id));
+        assert!(data.is_thread_ptraced_by(&leader_id, &tracer_id));
+        assert!(!data.is_thread_ptraced_by(&leader_id, &other_tracer_id));
+        assert_eq!(
+            data.ptrace_thread_mode_for(&leader_id, &tracer_id),
+            Some(PtraceAttachMode::Seize)
+        );
+        // Untraced sibling in the same ProcessData must NOT be traced.
+        assert!(!data.is_thread_ptraced(&worker_id));
+        assert!(!data.is_thread_ptraced_by(&worker_id, &tracer_id));
+        assert_eq!(data.ptrace_thread_mode_for(&worker_id, &tracer_id), None);
+        assert!(data.ptrace_tracer_for_thread(&worker_id).is_none());
+        assert!(
+            data.ptrace
+                .syscall_trace_if_active(|| (worker_tid, worker_id.clone()))
+                .is_none()
+        );
+        assert!(
+            data.ptrace
+                .syscall_trace_if_active(|| (leader_tid, leader_id.clone()))
+                .is_some()
+        );
+
+        // Wait reports must only expose stops owned by tracer_id.
+        data.set_ptrace_stop(worker_tid, Signo::SIGSTOP, &uctx);
+        assert!(
+            data.ptrace_wait_stop_for_tracer(&tracer_id, Some(worker_tid), PtraceWaitAction::Observe)
+                .is_none()
+        );
+        assert!(
+            data.ptrace_wait_stop_for_tracer(&tracer_id, None, PtraceWaitAction::Observe)
+                .is_none()
+        );
+        data.clear_ptrace_stop_for(worker_tid);
+
+        // 2. Inherited tracing explicitly registers the child PidIdentity.
+        let leader_rel = data.ptrace_thread_relation(&leader_id).unwrap();
+        data.inherit_ptrace_thread(&child_id, &leader_rel);
+        assert!(data.is_thread_ptraced_by(&child_id, &tracer_id));
+        assert_eq!(
+            data.ptrace_thread_mode_for(&child_id, &tracer_id),
+            Some(PtraceAttachMode::Seize)
+        );
+        assert_eq!(
+            data.ptrace_options_for_thread(&child_id),
+            Some(TEST_PTRACE_O_TRACECLONE)
+        );
+
+        // 3. Detaching the leader removes ONLY the leader without disturbing child_id.
+        data.set_ptrace_stop(leader_tid, Signo::SIGTRAP, &uctx);
+        data.set_ptrace_stop(child_tid, Signo::SIGSTOP, &uctx);
+        assert!(data.detach_ptrace_thread(&leader_id, &tracer_id, 0));
+        assert!(!data.is_thread_ptraced(&leader_id));
+        assert!(data.is_thread_ptraced_by(&child_id, &tracer_id));
+        assert!(data.has_any_ptraced_thread());
+        assert!(data.ptrace_stop_signo_for(child_tid).is_some());
+
+        // 4. Thread exit removes an exiting traced thread and clears traced_present.
+        data.remove_ptraced_thread(&child_id);
+        assert!(!data.is_thread_ptraced(&child_id));
+        assert!(!data.has_any_ptraced_thread());
+        assert!(data.ptrace_stop_signo_for(child_tid).is_none());
+
+        // 5. Tracer exit detaches all threads owned by that tracer without
+        // disturbing another tracer's thread in the same process.
+        assert!(data.attach_ptrace_thread(
+            &leader_id,
+            &tracer_id,
+            PtraceAttachMode::Attach,
+            0,
+        ));
+        assert!(data.attach_ptrace_thread(
+            &worker_id,
+            &other_tracer_id,
+            PtraceAttachMode::Seize,
+            0,
+        ));
+        data.set_ptrace_stop(leader_tid, Signo::SIGSTOP, &uctx);
+        data.set_ptrace_stop(worker_tid, Signo::SIGSTOP, &uctx);
+        data.detach_all_ptraced_threads_of(&tracer_id);
+        assert!(!data.is_thread_ptraced(&leader_id));
+        assert!(data.ptrace_stop_signo_for(leader_tid).is_none());
+        assert!(data.is_thread_ptraced_by(&worker_id, &other_tracer_id));
+        assert!(data.ptrace_stop_signo_for(worker_tid).is_some());
+        data.detach_all_ptraced_threads_of(&other_tracer_id);
+        assert!(!data.has_any_ptraced_thread());
+
+        worker_id.mark_task_exited().complete();
+        worker_tgid.release();
+        child_id.mark_task_exited().complete();
+        child_tgid.release();
+        tracer_id.mark_task_exited().complete();
+        tracer_tgid.release();
+        other_tracer_id.mark_task_exited().complete();
+        other_tracer_tgid.release();
     }
 }

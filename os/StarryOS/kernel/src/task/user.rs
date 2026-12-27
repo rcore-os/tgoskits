@@ -105,8 +105,7 @@ pub fn new_user_task(
         while !thr.pending_exit() {
             if thr.proc_data.has_ptrace_singlestep_work() {
                 let tid = thr.tid();
-                let is_ptraced =
-                    thr.proc_data.is_ptrace_traceme() || thr.proc_data.is_ptrace_attached();
+                let is_ptraced = thr.proc_data.is_thread_ptraced(&thr.pid_identity());
                 if thr.proc_data.is_ptrace_singlestep_for(tid) && is_ptraced {
                     #[cfg(any(
                         target_arch = "riscv64",
@@ -151,7 +150,10 @@ pub fn new_user_task(
 
             match reason {
                 ReturnReason::Syscall => {
-                    let ptrace_trace = thr.proc_data.ptrace.syscall_trace_if_active(|| thr.tid());
+                    let ptrace_trace = thr
+                        .proc_data
+                        .ptrace
+                        .syscall_trace_if_active(|| (thr.tid(), thr.pid_identity()));
                     if matches!(ptrace_trace, Some((_, SyscallTraceState::Entry)))
                         && let Some(resume_signo) = ptrace_syscall_stop_current(
                             thr,
@@ -178,7 +180,7 @@ pub fn new_user_task(
                     if ptrace_trace.is_some()
                         && let Some(exit_code) =
                             ptrace_exit_event_code(executed_sysno, executed_a0)
-                        && crate::syscall::ptrace_notify_exit(thr.tid(), exit_code)
+                        && crate::syscall::ptrace_notify_exit(&thr.pid_identity(), exit_code)
                     {
                         let _ = ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx);
                     }
@@ -189,13 +191,16 @@ pub fn new_user_task(
                             .expect("execve must leave a valid current address space");
                         futex_context = FutexContext::new(&curr);
                     }
-                    if let Some((tid, _)) = ptrace_trace {
+                    if ptrace_trace.is_some() {
+                        let current_tid = thr.tid();
                         if stop_for_pending_syscall_ptrace_event(thr, &mut uctx) {
                             continue;
                         }
                         if let Some(former_tid) = thr.proc_data.take_ptrace_exec_stop_pending() {
-                            let _is_event =
-                                crate::syscall::ptrace_notify_exec(thr.tid(), former_tid);
+                            let _is_event = crate::syscall::ptrace_notify_exec(
+                                &thr.pid_identity(),
+                                former_tid,
+                            );
                             if let Some(_resume_sig) =
                                 ptrace_stop_current(thr, Signo::SIGTRAP, &mut uctx)
                             {
@@ -203,7 +208,7 @@ pub fn new_user_task(
                             }
                         }
                         if matches!(
-                            thr.proc_data.ptrace_syscall_trace_state_for(tid),
+                            thr.proc_data.ptrace_syscall_trace_state_for(current_tid),
                             SyscallTraceState::Exit
                         ) {
                             let resume_signo = ptrace_syscall_stop_current(
@@ -369,7 +374,7 @@ fn handle_user_exception(
         _ => {}
     }
     if matches!(kind, ExceptionKind::Breakpoint)
-        && (thr.proc_data.is_ptrace_traceme() || thr.proc_data.is_ptrace_attached())
+        && thr.proc_data.is_thread_ptraced(&thr.pid_identity())
     {
         #[cfg(any(
             target_arch = "riscv64",
@@ -393,7 +398,7 @@ fn handle_user_exception(
     // x86_64, so this whole block is arch-gated.
     #[cfg(target_arch = "x86_64")]
     if matches!(kind, ExceptionKind::Debug)
-        && (thr.proc_data.is_ptrace_traceme() || thr.proc_data.is_ptrace_attached())
+        && thr.proc_data.is_thread_ptraced(&thr.pid_identity())
     {
         // Clear TF (bit 8) in the saved RFLAGS.  The Intel
         // SDM (Vol 3A §17.3.2) states the CPU clears TF
@@ -497,7 +502,7 @@ fn has_deliverable_ptrace_pending_event(thr: &super::Thread) -> bool {
     if !thr.proc_data.has_ptrace_pending_event() {
         return false;
     }
-    (thr.proc_data.is_ptrace_traceme() || thr.proc_data.is_ptrace_attached())
+    thr.proc_data.is_thread_ptraced(&thr.pid_identity())
         && thr.proc_data.has_ptrace_pending_event_for(thr.tid())
 }
 
