@@ -32,13 +32,12 @@ pub mod irq;
 mod irq_routing;
 /// Platform identification helpers.
 pub mod platform;
-#[cfg(any(test, target_arch = "riscv64"))]
-#[path = "arch/riscv64/plic_control.rs"]
-mod plic_control;
 /// Secondary CPU startup and platform power controls.
 pub mod power;
 #[cfg(any(test, target_arch = "riscv64"))]
 mod riscv_aia;
+#[cfg(any(test, target_arch = "riscv64"))]
+mod riscv_plic;
 /// Kernel callbacks and logical CPU binding used by the platform HAL.
 pub mod setup;
 

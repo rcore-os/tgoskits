@@ -80,8 +80,9 @@ impl RiscvPlicClaim {
     /// Attempts the hardware completion while keeping the claim recoverable.
     ///
     /// On failure the original claim is returned so a fixed platform slot can
-    /// retain it for a retry. Dropping the returned claim performs one
-    /// best-effort completion through the claim's own drop path.
+    /// retain it for a retry. A retry after the completion register was
+    /// written only repairs the temporary route. Dropping the returned
+    /// claim makes one best-effort attempt at its unfinished steps.
     pub fn complete(self) -> Result<(), Self> {
         match self.inner.try_complete() {
             Ok(()) => Ok(()),

@@ -76,6 +76,7 @@ someboot
 efi-boot
 ranges-ext
 somehal
+ax-riscv-plic
 riscv-aia-driver
 arm-gic-driver
 loongarch-intc-driver

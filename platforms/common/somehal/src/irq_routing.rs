@@ -224,8 +224,22 @@ pub(crate) fn riscv_local_irq_raw(irq: IrqId) -> Result<usize, IrqError> {
 }
 
 #[cfg(any(test, target_arch = "riscv64"))]
-pub(crate) fn valid_plic_window(address: u64, size: usize) -> bool {
-    address.is_multiple_of(4) && size != 0 && address.checked_add(size as u64).is_some()
+pub(crate) fn valid_plic_window(
+    address: u64,
+    size: usize,
+    mut occupied: impl Iterator<Item = (u64, usize)>,
+) -> bool {
+    let Some(end) = address.checked_add(size as u64) else {
+        return false;
+    };
+    address.is_multiple_of(4)
+        && size != 0
+        && occupied.all(|(base, len)| {
+            end <= base
+                || base
+                    .checked_add(len as u64)
+                    .is_some_and(|limit| limit <= address)
+        })
 }
 
 #[cfg(any(test, target_arch = "riscv64"))]
@@ -282,9 +296,8 @@ pub(crate) const PLIC_SUPERVISOR_EXTERNAL_CAUSE: u32 = 9;
 #[cfg(any(test, target_arch = "riscv64"))]
 pub(crate) const PLIC_SOURCE_ID_MAX: usize = ax_riscv_plic::SOURCE_COUNT - 1;
 
-/// Number of context register blocks in the PLIC layout.
 #[cfg(any(test, target_arch = "riscv64"))]
-use ax_riscv_plic::CONTEXT_COUNT as PLIC_CONTEXT_COUNT;
+pub(crate) use ax_riscv_plic::PlicContextId;
 
 #[cfg(any(test, target_arch = "riscv64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -385,27 +398,6 @@ impl PlicSourceCount {
     }
 }
 
-/// One PLIC hardware context ordinal, validated against the register layout.
-#[cfg(any(test, target_arch = "riscv64"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PlicContextId(u16);
-
-#[cfg(any(test, target_arch = "riscv64"))]
-impl PlicContextId {
-    /// Converts a zero-based pair ordinal into a hardware context ID.
-    pub(crate) fn new(ordinal: usize) -> Result<Self, PlicTopologyError> {
-        if ordinal >= PLIC_CONTEXT_COUNT {
-            return Err(PlicTopologyError::ContextOutOfRange { pair: ordinal });
-        }
-        Ok(Self(ordinal as u16))
-    }
-
-    /// Returns the zero-based hardware context ordinal.
-    pub(crate) const fn ordinal(self) -> usize {
-        self.0 as usize
-    }
-}
-
 /// Logical-CPU to PLIC-context mapping derived from `interrupts-extended`.
 #[cfg(any(test, target_arch = "riscv64"))]
 #[derive(Debug, Eq, PartialEq)]
@@ -461,7 +453,8 @@ pub(crate) fn plan_plic_contexts(
     let mut max_bound_context = None;
 
     for (pair, (phandle, interrupt)) in pairs.into_iter().enumerate() {
-        let context = PlicContextId::new(pair)?;
+        let context =
+            PlicContextId::new(pair).map_err(|_| PlicTopologyError::ContextOutOfRange { pair })?;
         let cpu_idx = resolve_cpu(phandle)?;
         if interrupt != PLIC_SUPERVISOR_EXTERNAL_CAUSE {
             continue;
@@ -680,11 +673,16 @@ mod tests {
     }
 
     #[test]
-    fn plic_window_requires_aligned_nonempty_mmio() {
-        assert!(valid_plic_window(0xc00_0000, 0x400_0000));
-        assert!(!valid_plic_window(0xc00_0002, 0x400_0000));
-        assert!(!valid_plic_window(0, 0));
-        assert!(!valid_plic_window(u64::MAX - 3, 8));
+    fn plic_windows_must_be_valid_and_disjoint_before_probe() {
+        let valid = |base, size| valid_plic_window(base, size, [(0x1000, 0x1000)].into_iter());
+        assert!(valid(0, 0x1000));
+        assert!(valid(0x2000, 0x1000));
+        assert!(!valid(0x1000, 0x1000));
+        assert!(!valid(0x800, 0x1000));
+        assert!(!valid(0x1800, 0x1000));
+        assert!(!valid(0xc00_0002, 0x400_0000));
+        assert!(!valid(0, 0));
+        assert!(!valid(u64::MAX - 3, 8));
     }
 
     #[test]
@@ -880,18 +878,13 @@ mod tests {
 
     #[test]
     fn plic_context_ordinals_are_validated_at_the_layout_boundary() {
-        assert_eq!(PlicContextId::new(0).unwrap().ordinal(), 0);
+        let limit = ax_riscv_plic::CONTEXT_COUNT;
+        let pairs = core::iter::repeat_n((1, 11), limit - 1).chain([(1, 9)]);
+        let plan = plan_plic_contexts(pairs.clone(), 1, |_| Ok(Some(0))).unwrap();
+        assert_eq!(plan.max_bound_context().unwrap().ordinal(), limit - 1);
         assert_eq!(
-            PlicContextId::new(PLIC_CONTEXT_COUNT - 1)
-                .unwrap()
-                .ordinal(),
-            PLIC_CONTEXT_COUNT - 1
-        );
-        assert_eq!(
-            PlicContextId::new(PLIC_CONTEXT_COUNT),
-            Err(PlicTopologyError::ContextOutOfRange {
-                pair: PLIC_CONTEXT_COUNT,
-            })
+            plan_plic_contexts(pairs.chain([(1, 11)]), 1, |_| Ok(Some(0))),
+            Err(PlicTopologyError::ContextOutOfRange { pair: limit })
         );
     }
 

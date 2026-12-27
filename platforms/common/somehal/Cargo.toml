@@ -80,7 +80,7 @@ aarch64-cpu.workspace = true
 arm-gic-driver = {workspace = true, features = ["rdif"]}
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
-ax-riscv-plic = { workspace = true }
+ax-riscv-plic = { workspace = true, features = ["alloc"] }
 riscv-aia-driver.workspace = true
 riscv.workspace = true
 sbi-rt = { workspace = true, features = ["legacy"] }
@@ -97,7 +97,7 @@ x86.workspace = true
 x86-apic-driver = { workspace = true, features = ["rdif"] }
 
 [dev-dependencies]
-ax-riscv-plic.workspace = true
+ax-riscv-plic = { workspace = true, features = ["alloc"] }
 riscv-aia-driver.workspace = true
 ax-crate-interface.workspace = true
 ax-sync = { path = "../../../components/sync/ax-sync", default-features = false, features = ["context", "spin", "host-test"] }

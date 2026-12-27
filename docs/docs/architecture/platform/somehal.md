@@ -179,6 +179,10 @@ PCI 先屏蔽 MSI-X，发布路由并安装处理函数后才按需解屏蔽。�
 
 `arch/riscv64/plic.rs` 对每个实例解析一次 `interrupts-extended`。序号取自完整列表，跳过机器态项目仍占用原硬件编号。`PlicContextPlan` 给控制面提供该实例的 CPU 到上下文对应关系。所有实例的计划共同生成 `PlicEndpoint` 表，供本核认领使用。控制器可以只覆盖部分 CPU，空槽不补其他实例。单入口无法区分的重叠绑定和启动 CPU 缺少端点都会阻止发布。
 
+`register_plic` 在映射前检查各片 PLIC 的物理窗口互不重叠。每个 `MappedPlic` 持有映射及唯一的 `ax_riscv_plic::PlicPort`。设备控制和逐核端点共享它。端点表在启动后保持不变，因此延期完成的 `PlicClaim` 可以一直借用原端口。分发期间不占用驱动锁，完成时也无需查询当前 CPU 或重新查找设备。
+
+`riscv_plic.rs` 的 `SourceConfig` 只记录每条线路的硬件目标和启用状态。逻辑策略保留在 IRQ 注册表中。固定 CPU 先通过该实例的端点表翻译，空槽返回 `InvalidCpu`。已屏蔽的线路通过 `validate_configuration` 校验目标，等显式启用时才写寄存器。已启用的线路通过 `configure_source` 先撤下旧目标再打开新目标。操作返回错误时保留上次成功的配置。
+
 `irq::init_cpu` 在外部控制器就绪后才打开本核的 `sie.SEXT`。无端点的次核仍可使用定时器和处理器间中断。APLIC 与 IMSIC 后端复用逐核槽位检查，各自保留自己的认领及完成语义。
 
 ### LoongArch64 (`arch/loongarch64/mod.rs`)
