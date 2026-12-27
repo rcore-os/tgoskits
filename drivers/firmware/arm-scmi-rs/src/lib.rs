@@ -79,7 +79,7 @@ impl<T: Transport> Scmi<T> {
             shmem,
         };
         Scmi {
-            data: Arc::new(RawSpinLock::new(data)),
+            data: Arc::new(RawSpinLock::new_initialized(data)),
         }
     }
 

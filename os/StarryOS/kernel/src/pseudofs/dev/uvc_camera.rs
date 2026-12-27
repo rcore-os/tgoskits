@@ -56,7 +56,7 @@ impl StarryUvcHandle {
     fn new(snapshot: UsbDeviceSnapshotInfo) -> Self {
         Self {
             snapshot,
-            state: Mutex::new(HandleState {
+            state: Mutex::new_initialized(HandleState {
                 handle: None,
                 claimed: BTreeSet::new(),
             }),

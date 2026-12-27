@@ -86,8 +86,8 @@ impl VsockStreamTransport {
         drop(manager);
 
         let new_transport = VsockStreamTransport {
-            conn_id: Mutex::new(Some(conn_id)),
-            connection: Mutex::new(Some(conn)),
+            conn_id: Mutex::new_initialized(Some(conn_id)),
+            connection: Mutex::new_initialized(Some(conn)),
             state: StateLock::new(State::Connected),
             general: GeneralOptions::new(1, 40, 0), // SOCK_STREAM
         };

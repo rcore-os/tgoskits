@@ -5,44 +5,12 @@ case_id="@LTP_CASE_ID@"
 minimum_passes=@LTP_MIN_PASSES@
 filesystem_passes="@LTP_FILESYSTEM_PASSES@"
 ltp_root="/opt/ltp"
-version_file="${ltp_root}/Version"
-runtest_file="${ltp_root}/runtest/syscalls"
 binary_dir="${ltp_root}/testcases/bin"
-
-if [ ! -f "${version_file}" ]; then
-    echo "missing LTP version file: ${version_file}" >&2
-    exit 2
-fi
-version="$(tr -d '\r\n' < "${version_file}")"
-if [ "${version}" != "20260529" ]; then
-    echo "unexpected LTP version: ${version}" >&2
-    exit 2
-fi
-if [ ! -f "${runtest_file}" ]; then
-    echo "missing LTP syscall runtest manifest: ${runtest_file}" >&2
-    exit 2
-fi
-
-if ! command="$(
-    awk -v testcase="${case_id}" '
-        $1 == testcase {
-            matches += 1
-            $1 = ""
-            sub(/^[[:space:]]+/, "")
-            testcase_command = $0
-        }
-        END {
-            if (matches != 1 || testcase_command == "")
-                exit 1
-            print testcase_command
-        }
-    ' "${runtest_file}"
-)"; then
-    echo "missing or duplicate LTP runtest entry: ${case_id}" >&2
-    exit 2
-fi
-
-set -- ${command}
+# The batch runner has already validated the manifest and its version.
+set -f
+set -- ${STARRY_LTP_COMMAND:?missing indexed LTP command}
+unset STARRY_LTP_COMMAND
+set +f
 binary="$1"
 if [ ! -x "${binary_dir}/${binary}" ]; then
     echo "missing LTP testcase binary: ${binary_dir}/${binary}" >&2
@@ -75,34 +43,47 @@ set +e
 ) > "${case_output}" 2>&1
 status=$?
 set -e
-cat "${case_output}"
-
 if [ "${status}" -ne 0 ]; then
+    cat "${case_output}"
     exit "${status}"
 fi
-if grep -Eq 'T(CONF|BROK|FAIL)[[:space:]]*:' "${case_output}"; then
-    echo "LTP testcase reported a non-passing result: ${case_id}" >&2
-    exit 1
-fi
-# Old and new LTP APIs both print TPASS, with different spacing before ':'.
-# A zero exit status alone does not prove that the test body completed: a
-# wrongly successful exec can replace the child and skip its remaining cases.
-passes="$(awk '/(^|[[:space:]])TPASS[[:space:]]*:/ { count++ } END { print count+0 }' "${case_output}")"
-if [ "${passes}" -lt "${minimum_passes}" ]; then
-    echo "incomplete LTP testcase: ${case_id}: ${passes} TPASS, expected at least ${minimum_passes}" >&2
-    exit 1
-fi
-for contract in ${filesystem_passes}; do
-    filesystem="${contract%:*}"
-    required="${contract#*:}"
-    completed="$(awk -v fs="${filesystem}" '
-        /TINFO: === Testing on / { active = ($0 ~ "Testing on " fs " ===") }
-        active && /(^|[[:space:]])TPASS[[:space:]]*:/ { count++ }
-        END { print count+0 }
-    ' "${case_output}")"
-    if [ "${completed}" -lt "${required}" ]; then
-        echo "incomplete LTP filesystem: ${case_id} ${filesystem}: ${completed} TPASS, expected at least ${required}" >&2
-        exit 1
-    fi
-done
-exit 0
+
+# Replay output and enforce both old and new LTP completion formats in one pass.
+awk -v id="${case_id}" -v minimum="${minimum_passes}" -v contracts="${filesystem_passes}" '
+    BEGIN {
+        n = split(contracts, entries, " ")
+        for (i = 1; i <= n; ++i) {
+            split(entries[i], pair, ":")
+            required[pair[1]] = pair[2] + 0
+        }
+    }
+    { print }
+    /T(CONF|BROK|FAIL)[[:space:]]*:/ { failed = 1 }
+    /TINFO: === Testing on / {
+        active = ""
+        for (fs in required)
+            if (index($0, "Testing on " fs " ==="))
+                active = fs
+    }
+    /(^|[[:space:]])TPASS[[:space:]]*:/ {
+        ++passes
+        if (active != "")
+            ++completed[active]
+    }
+    END {
+        if (failed)
+            print "LTP testcase reported a non-passing result: " id
+        if (passes + 0 < minimum) {
+            printf "incomplete LTP testcase: %s: %d TPASS, expected at least %d\n", id, passes, minimum
+            failed = 1
+        }
+        for (fs in required) {
+            if (completed[fs] + 0 < required[fs]) {
+                printf "incomplete LTP filesystem: %s %s: %d TPASS, expected at least %d\n", id, fs, completed[fs], required[fs]
+                failed = 1
+            }
+        }
+        if (failed)
+            exit 1
+    }
+' "${case_output}"

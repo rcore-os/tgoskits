@@ -26,7 +26,7 @@ members = [
     "components/ax-config",
     "components/ax-lazyinit",
     "components/ax-task",
-    "components/ax-lock-api",
+    "components/ax-sync",
     "components/axbacktrace",
     "components/axcpu",
     "components/axio",
@@ -121,7 +121,6 @@ members = [
     "os/arceos/modules/axmm",
     "net/ax-net",
     "os/arceos/modules/axruntime",
-    "os/arceos/modules/axsync",
     "os/arceos/tools/bwbench_client",
     "os/arceos/tools/raspi4/chainloader",
     "os/arceos/ulib/*",
@@ -210,8 +209,7 @@ ax-posix-api = { version = "0.6.8", path = "os/arceos/api/arceos_posix_api" }
 ax-riscv-plic = { version = "0.4", path = "drivers/intc/riscv_plic" }
 ax-runtime = { version = "0.13.5", path = "os/arceos/modules/axruntime" }
 ax-std = { version = "0.7.5", path = "os/arceos/ulib/axstd", default-features = false }
-ax-sync = { version = "0.7", path = "os/arceos/modules/axsync" }
-ax-lock-api = { version = "0.1", path = "components/ax-lock-api" }
+ax-sync = { version = "0.8", path = "components/ax-sync", default-features = false }
 ax-task = { version = "0.9", path = "components/ax-task" }
 ax-tracepoint = { version = "0.6", path = "components/ax-tracepoint" }
 axtest = { version = "0.5", path = "components/axtest/axtest" }
@@ -392,7 +390,7 @@ dma-api = { version = "0.10", path = "memory/dma-api" }
 mmio-api = { version = "0.3", path = "memory/mmio-api" }
 mbarrier = "0.1"
 cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }
-lock_api = { version = "0.4", default-features = false }
+lock_api = { version = "0.5", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
 # Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
@@ -421,6 +419,11 @@ kprobe = "0.6"
 private-lock-types = ["KprobeLock", "BpfMapLock", "MutexBackend", "RwSemaphoreBackend"]
 
 [workspace.metadata.axbuild.sync-lint.lock-adapters]
-"components/ax-lock-api/src/lib.rs" = ["SleepingMutexAdapter"]
+"components/ax-sync/src/lock_api.rs" = ["SleepingMutexAdapter"]
 "os/StarryOS/kernel/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
 "test-suit/arceos/rust/src/lockdep/detect.rs" = []
+"fs/rsext4/fixtures/lock-provider/src/provider/atomic_raw.rs" = ["FixtureRawMutex"]
+"fs/rsext4/fixtures/lock-provider/src/provider/host_blocking.rs" = ["HostBlockingRawMutex"]
+
+[workspace.metadata.axbuild.sync-lint.lock-api-reexports]
+"components/ax-sync/src/lock_api.rs" = ["RawMutex", "RawRwLock"]

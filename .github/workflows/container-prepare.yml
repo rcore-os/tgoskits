@@ -1,0 +1,33 @@
+name: Container Images
+
+on:
+  workflow_call:
+    inputs:
+      names:
+        description: JSON array of images selected by the caller.
+        required: true
+        type: string
+      base_ref:
+        description: Published base digest, or empty for a same-run base.
+        type: string
+      publish:
+        required: true
+        type: boolean
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.names) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/publish-container
+        with:
+          name: ${{ matrix.image }}
+          parent: ${{ matrix.image != 'base' && 'base' || '' }}
+          parent_ref: ${{ inputs.base_ref }}
+          publish: ${{ inputs.publish }}

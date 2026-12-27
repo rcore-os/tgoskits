@@ -1385,9 +1385,12 @@ int main(void)
                  "read clock after re-enable measurement");
     uint64_t reenabled_ns = (uint64_t)(reenable_end.tv_sec - reenable_start.tv_sec)
                             * 1000000000ULL + reenable_end.tv_nsec - reenable_start.tv_nsec;
-    CHECK(after_enable.sequence >= resumed_event.sequence &&
-          after_enable.sequence - resumed_event.sequence <=
-          1 + reenabled_ns / period_ns,
+    /* Modeset adds one. The first query can enable the timer partway
+     * through a frame, so match elapsed_frames()'s nearest-frame rounding. */
+    uint64_t active_frames = reenabled_ns / period_ns;
+    active_frames += reenabled_ns % period_ns >= period_ns - period_ns / 2;
+    CHECK(after_enable.sequence > resumed_event.sequence &&
+          after_enable.sequence - resumed_event.sequence - 1 <= active_frames,
           "disabled interval does not advance vblank sequence");
     check_binding(fd, plane_ids[0], crtc_ids[0], next_fb.fb_id);
     struct drm_crtc_get_sequence after_event = { .crtc_id = crtc_ids[0] };
