@@ -171,6 +171,7 @@ pub fn run_dimension(
     if let Err(err) = adapter.prepare() {
         let mut result = DimResult::fail(dim.id(), err);
         merge_stats(&mut result, server.stats());
+        dump_evidence(&root, &server);
         server.stop();
         return stamp(result, started);
     }
@@ -185,8 +186,21 @@ pub fn run_dimension(
     };
     let mut result = dim.run(&mut ctx);
     merge_stats(&mut result, server.stats());
+    dump_evidence(&root, &server);
     server.stop();
     stamp(result, started)
+}
+
+/// Write the mock's request-level evidence log beside the dimension workspace
+/// (`<base>/<dim>/event.log`) so runs leave citable tool-loop evidence even
+/// though the server itself is torn down at the end of the dimension.
+fn dump_evidence(root: &Path, server: &MockServer) {
+    let mut body = server.event_log().join("\n");
+    body.push('\n');
+    let path = root.join("event.log");
+    if let Err(err) = fs::write(&path, body) {
+        eprintln!("harness-suite: write evidence {}: {err}", path.display());
+    }
 }
 
 /// Remove `path` if present, then recreate it empty.

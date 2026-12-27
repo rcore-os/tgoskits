@@ -197,8 +197,11 @@ impl ServerState {
         ));
         for result in &model_request.tool_results {
             self.record(format!(
-                "req#{} tool_result id={} error={}",
-                model_request.request_index, result.id, result.is_error
+                "req#{} tool_result id={} error={} content={:?}",
+                model_request.request_index,
+                result.id,
+                result.is_error,
+                snippet(&result.content, 160)
             ));
         }
 
@@ -216,8 +219,11 @@ impl ServerState {
                 ));
                 for call in calls {
                     self.record(format!(
-                        "req#{} tool_call name={} id={}",
-                        model_request.request_index, call.name, call.id
+                        "req#{} tool_call name={} id={} input={:?}",
+                        model_request.request_index,
+                        call.name,
+                        call.id,
+                        snippet(&call.input_json, 160)
                     ));
                 }
             }
@@ -280,6 +286,15 @@ fn error_body(message: &str) -> String {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// First `max` chars of `text`, with an ellipsis when it was cut.
+fn snippet(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]

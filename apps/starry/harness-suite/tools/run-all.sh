@@ -36,11 +36,15 @@ for agent in "$@"; do
             ;;
     esac
     json_file="$out_dir/host-$agent.json"
+    # Keep dimension workspaces (and the mock's event.log evidence) inside the
+    # output directory instead of a throwaway temp root.
+    work_dir="$out_dir/work-$agent"
     if cargo run --quiet \
         --manifest-path "$root/runner/Cargo.toml" \
         --bin harness-suite -- \
         run --agent "$agent" \
         --registry "$root/agents.json" \
+        --workdir "$work_dir" \
         --json-out "$json_file"; then
         if [ -f "$json_file" ]; then
             echo "run-all: $agent ok"
