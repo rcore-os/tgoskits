@@ -121,6 +121,12 @@ pub fn run() -> crate::TestResult {
         someboot::smp::cpu_id_to_idx(2).expect("node1 hart 2 must be discovered"),
         someboot::smp::cpu_id_to_idx(3).expect("node1 hart 3 must be discovered"),
     ];
+    let reachable = ax_irq::reachable_cpus(irq).expect("read PLIC targets");
+    assert_eq!(
+        reachable,
+        ax_irq::CpuMask::try_from_cpus(node1_cpus.map(ax_irq::CpuId)).unwrap(),
+        "the device controller must only reach the two harts on node 1"
+    );
     let node1_cpu_mask = node1_cpus
         .into_iter()
         .fold(0, |mask, cpu| mask | (1usize << cpu));

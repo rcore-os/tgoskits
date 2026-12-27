@@ -4,8 +4,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use irq_framework::{
     AutoEnable, CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqDomainId, IrqError,
-    IrqExecution, IrqId, IrqOps, IrqOrigin, IrqRequest, IrqReturn, IrqScope, Registry, ShareMode,
-    ThreadedRoute,
+    IrqExecution, IrqId, IrqOps, IrqOrigin, IrqPlacement, IrqRequest, IrqReturn, IrqScope,
+    Registry, ShareMode, ThreadedRoute,
 };
 
 const TEST_DOMAIN: IrqDomainId = IrqDomainId(7);
@@ -128,6 +128,10 @@ impl IrqOps for &'static MockOps {
         unsafe { f(arg) };
         self.set_current_cpu(old_cpu.0);
         Ok(())
+    }
+
+    fn reachable_cpus(&self, _irq: IrqId) -> Result<CpuMask, IrqError> {
+        Ok(CpuMask::first_n(self.percpu_enabled.len()))
     }
 
     fn set_affinity(&self, _irq: IrqId, _affinity: IrqAffinity) -> Result<(), IrqError> {
@@ -337,12 +341,27 @@ fn irq_framework_rejects_invalid_contexts_and_requests() {
         .unwrap_err();
     assert_eq!(err, IrqError::InvalidCpu);
 
+    assert_eq!(
+        CpuMask::try_from_cpus([CpuId(0), CpuId(CpuMask::CAPACITY)]),
+        Err(IrqError::InvalidCpu)
+    );
+    for policy in [
+        IrqPlacement::Fixed(CpuId(0)),
+        IrqPlacement::Prefer(CpuId(0)),
+    ] {
+        let request = IrqRequest::new(|_| IrqReturn::Handled)
+            .scope(IrqScope::PerCpu {
+                cpus: CpuMask::from_cpu(CpuId(0)),
+            })
+            .placement(policy);
+        assert_eq!(registry.request(irq(6), request), Err(IrqError::InvalidIrq));
+    }
     empty.insert(CpuId(1));
     ops.set_online(1, false);
     let err = registry
         .request(
             irq(6),
-            IrqRequest::new(|_| IrqReturn::Handled).affinity(IrqAffinity::Fixed(CpuId(1))),
+            IrqRequest::new(|_| IrqReturn::Handled).placement(IrqPlacement::Fixed(CpuId(1))),
         )
         .unwrap_err();
     assert_eq!(err, IrqError::CpuOffline);

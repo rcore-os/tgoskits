@@ -195,7 +195,9 @@ impl ax_net::PinnedNetIrqRegistrar for RuntimeNetIrqRegistrar {
         .execution(ax_irq::IrqExecution::NonReentrant)
         .share_mode(ax_irq::ShareMode::Shared)
         .auto_enable(ax_irq::AutoEnable::No)
-        .affinity(ax_irq::IrqAffinity::Fixed(ax_irq::CpuId(owner_cpu)));
+        .placement(ax_irq::IrqPlacement::Fixed(ax_irq::CpuId(
+            owner_cpu,
+        )));
         let handle = ax_irq::request_irq(irq, request).map_err(map_net_irq_error)?;
         info!("registered {name} IRQ {irq:?} on fixed CPU {owner_cpu}");
         Ok(alloc::boxed::Box::new(RuntimeNetIrqRegistration {

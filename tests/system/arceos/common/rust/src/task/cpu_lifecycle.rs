@@ -418,7 +418,7 @@ fn offline_waits_for_owner_publication(target: &ax_task::sched::CpuSet) {
 #[cfg(target_arch = "aarch64")]
 fn dispatch_after_reonline() {
     use ax_irq as irq;
-    use ax_irq::{DeferredActivation, IrqAffinity, IrqRequest, IrqReturn, ThreadedRoute};
+    use ax_irq::{DeferredActivation, IrqPlacement, IrqRequest, IrqReturn, ThreadedRoute};
     use ax_task::sched::{CpuId, CpuSet};
 
     // Start last: a live, pinned dispatcher itself vetoes CPU offline.
@@ -439,7 +439,7 @@ fn dispatch_after_reonline() {
         handler.store(ax_percpu::this_cpu_id(), Ordering::Release);
         IrqReturn::Handled
     })
-    .affinity(IrqAffinity::Fixed(irq::CpuId(1)));
+    .placement(IrqPlacement::Fixed(irq::CpuId(1)));
     let handle = irq::request_irq(id, request).unwrap();
     ax_runtime::thread::builder("reonline-irq".into())
         .affinity(target)

@@ -206,6 +206,10 @@ impl Interface for RiscvAplic {
         self.0.routes.checked_source(hwirq).map(|_| ())
     }
 
+    fn reachable_cpus(&self, hwirq: HwIrq) -> Result<rdif_intc::CpuMask, IrqError> {
+        self.0.routes.reachable_cpus(hwirq)
+    }
+
     fn set_affinity(&mut self, hwirq: HwIrq, affinity: IrqAffinity) -> Result<(), IrqError> {
         let controller = self.0;
         let source = controller.routes.checked_source(hwirq)?;

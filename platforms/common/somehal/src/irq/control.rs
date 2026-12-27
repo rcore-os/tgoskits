@@ -2,7 +2,7 @@
 use rdif_intc::Intc;
 use rdrive::DeviceId;
 
-use super::{IrqAffinity, IrqDomainId, IrqError, IrqId, domain};
+use super::{CpuMask, IrqAffinity, IrqDomainId, IrqError, IrqId, domain};
 use crate::{arch::Plat, common::PlatOp};
 
 /// Enables or disables `irq` directly through its owning interrupt controller.
@@ -83,6 +83,12 @@ pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId,
 pub fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError> {
     debug!("Setting IRQ {:?} enable to {}", irq, enable);
     Plat::irq_set_enable(irq, enable)
+}
+
+/// Reads the single-CPU targets supported by the owning hardware. The
+/// registry applies runtime admission, online and housekeeping constraints.
+pub fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+    Plat::reachable_cpus(irq)
 }
 
 /// Sets the hardware affinity of `irq`, applying it to the parent hardware line

@@ -17,5 +17,6 @@ pub use types::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
     ConcurrentBoxedIrqHandler, CpuId, CpuMask, CpuMaskIter, HwIrq, IrqAffinity, IrqContext,
     IrqDomainId, IrqError, IrqExecution, IrqHandle, IrqId, IrqOps, IrqOrigin, IrqOutcome,
-    IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus, IrqTrigger, ShareMode, TrapVector,
+    IrqPlacement, IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus, IrqTrigger, ShareMode,
+    TrapVector,
 };

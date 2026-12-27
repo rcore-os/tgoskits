@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use ax_lazyinit::OnceLock;
-use ax_plat::irq::{set_affinity, set_enable};
+use ax_plat::irq::{reachable_cpus, set_affinity, set_enable};
 use irq_framework::{
     AutoEnable, CpuId, CpuMask, DeferredActivation, IrqAffinity, IrqContext, IrqError, IrqHandle,
     IrqId, IrqOps, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqStatus, Registry,
@@ -151,6 +151,10 @@ impl IrqOps for PlatIrqOps {
         set_enable(irq, enabled)
     }
 
+    fn reachable_cpus(&self, irq: IrqId) -> Result<CpuMask, IrqError> {
+        reachable_cpus(irq)
+    }
+
     fn set_affinity(&self, irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
         set_affinity(irq, affinity)
     }
@@ -245,7 +249,9 @@ pub fn take_threaded_irq() -> Option<(PlatformIrqDispatch, DeferredActivation)> 
 }
 
 static IRQ_REGISTRY: OnceLock<Registry<PlatIrqOps>> = OnceLock::new();
-static ONLINE_CPUS: AtomicUsize = AtomicUsize::new(0);
+const WORD_BITS: usize = usize::BITS as usize;
+static ONLINE_CPUS: [AtomicUsize; CpuMask::CAPACITY / WORD_BITS] =
+    [const { AtomicUsize::new(0) }; CpuMask::CAPACITY / WORD_BITS];
 
 #[ax_percpu::def_percpu]
 static IRQ_CONTEXT_DEPTH: AtomicU32 = AtomicU32::new(0);
@@ -357,18 +363,30 @@ pub fn irq_status(handle: IrqHandle) -> Result<IrqStatus, IrqError> {
     registry().status(handle)
 }
 
+/// Returns the actual global route, including any placement fallback.
+pub fn irq_affinity(handle: IrqHandle) -> Result<IrqAffinity, IrqError> {
+    registry().affinity(handle)
+}
+
+/// Publishes the CPU set that the runtime is about to start.
+pub fn prepare_boot_irq_targets(cpus: CpuMask) -> Result<(), IrqError> {
+    registry().prepare_boot_cpus(cpus)
+}
+
 /// Marks a CPU online for pending per-CPU IRQ enables.
 pub fn cpu_online(cpu: usize) -> Result<(), IrqError> {
-    if cpu >= usize::BITS as usize {
-        return Err(IrqError::InvalidCpu);
-    }
-    ONLINE_CPUS.fetch_or(1usize << cpu, Ordering::AcqRel);
+    let word = ONLINE_CPUS
+        .get(cpu / WORD_BITS)
+        .ok_or(IrqError::InvalidCpu)?;
+    word.fetch_or(1usize << (cpu % WORD_BITS), Ordering::Release);
     registry().cpu_online(CpuId(cpu))
 }
 
 /// Returns whether a CPU has entered the platform IRQ runtime.
 pub fn is_cpu_online(cpu: usize) -> bool {
-    cpu < usize::BITS as usize && (ONLINE_CPUS.load(Ordering::Acquire) & (1usize << cpu)) != 0
+    ONLINE_CPUS
+        .get(cpu / WORD_BITS)
+        .is_some_and(|word| word.load(Ordering::Acquire) & (1usize << (cpu % WORD_BITS)) != 0)
 }
 
 /// Dispatches actions with local IRQs masked on the caller's current CPU.
@@ -515,6 +533,10 @@ mod tests {
 
         fn set_trigger(_irq: IrqId, _trigger: IrqTrigger) -> Result<(), IrqError> {
             Ok(())
+        }
+
+        fn reachable_cpus(_irq: IrqId) -> Result<CpuMask, IrqError> {
+            Err(IrqError::Unsupported)
         }
 
         fn set_affinity(_irq: IrqId, _affinity: IrqAffinity) -> Result<(), IrqError> {

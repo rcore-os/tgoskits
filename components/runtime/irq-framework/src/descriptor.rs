@@ -4,8 +4,8 @@ use core::{
 };
 
 use crate::{
-    CpuId, CpuMask, IrqAffinity, IrqError, IrqId, IrqRequest, IrqScope, ShareMode, action::Action,
-    threaded::PendingDispatch,
+    CpuId, CpuMask, IrqAffinity, IrqError, IrqId, IrqPlacement, IrqRequest, IrqScope, ShareMode,
+    action::Action, threaded::PendingDispatch,
 };
 
 pub(crate) struct Descriptor {
@@ -28,7 +28,7 @@ impl Descriptor {
         Self {
             irq,
             share_mode: request.share_mode,
-            global_affinity: request.affinity,
+            global_affinity: IrqAffinity::Any,
             hard_handler: request.hard_handler,
             in_flight: AtomicUsize::new(0),
             line_desired: false,
@@ -41,49 +41,42 @@ impl Descriptor {
         }
     }
 
-    pub(crate) fn compatible_with(
-        &mut self,
+    /// Preflight sharing without publishing metadata or touching the line.
+    pub(crate) fn shared_target(
+        &self,
         request: &IrqRequest,
-        fixed_global_routes: bool,
-    ) -> Result<(), IrqError> {
-        let mut has_active_actions = false;
+    ) -> Result<Option<IrqAffinity>, IrqError> {
+        let mut shared = false;
         for action in self.actions() {
+            // SAFETY: the caller holds the metadata lock, pinning all links.
             let action = unsafe { &*action };
             if action.detached.load(Ordering::Acquire) {
                 continue;
             }
-            has_active_actions = true;
             if !scope_compatible(action.scope, request.scope) {
                 return Err(IrqError::InvalidIrq);
             }
+            if self.share_mode != ShareMode::Shared
+                || request.share_mode != ShareMode::Shared
+                || self.hard_handler != request.hard_handler
+            {
+                return Err(IrqError::Busy);
+            }
+            if let (IrqPlacement::Fixed(owner), IrqPlacement::Fixed(cpu)) =
+                (action.placement.get(), request.placement)
+                && owner != cpu
+            {
+                return Err(IrqError::Busy);
+            }
+            shared = true;
         }
+        Ok(shared.then_some(self.global_affinity))
+    }
 
-        if !has_active_actions {
-            self.share_mode = request.share_mode;
-            self.global_affinity = request.affinity;
-            self.hard_handler = request.hard_handler;
-            return Ok(());
-        }
-
-        if self.share_mode != ShareMode::Shared || request.share_mode != ShareMode::Shared {
-            return Err(IrqError::Busy);
-        }
-
-        if self.hard_handler != request.hard_handler {
-            return Err(IrqError::Busy);
-        }
-
-        if fixed_global_routes
-            && request.scope == IrqScope::Global
-            && self.global_affinity != request.affinity
-        {
-            return Err(IrqError::Busy);
-        }
-
-        // Global line routing belongs to the descriptor/controller, while
-        // reentrancy belongs to each action. Neither is a shared-action
-        // compatibility condition.
-        Ok(())
+    pub(crate) fn start_line(&mut self, request: &IrqRequest, affinity: IrqAffinity) {
+        self.share_mode = request.share_mode;
+        self.global_affinity = affinity;
+        self.hard_handler = request.hard_handler;
     }
 
     pub(crate) fn actions(&self) -> ActionIter {

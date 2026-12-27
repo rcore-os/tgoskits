@@ -72,6 +72,11 @@ impl IrqIf for GicV2 {
         }
     }
 
+    fn reachable_cpus(irq: IrqId) -> Result<irq::CpuMask, IrqError> {
+        line(irq)?;
+        Ok(irq::CpuMask::from_cpu(CpuId(0)))
+    }
+
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
         line(irq)?;
         match affinity {

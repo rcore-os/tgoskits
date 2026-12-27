@@ -1,6 +1,6 @@
 use ax_irq::{dispatch_ipi_irq_on, dispatch_irq_on, is_cpu_online};
 use ax_plat::irq::{
-    CpuId, IrqAffinity, IrqError, IrqId, IrqIf, IrqOrigin, IrqSource, IrqTrigger, TrapVector,
+    CpuId, CpuMask, IrqAffinity, IrqError, IrqId, IrqIf, IrqOrigin, IrqSource, IrqTrigger, TrapVector,
 };
 
 #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
@@ -57,6 +57,10 @@ impl IrqIf for InterruptController {
             let _ = (irq, trigger);
             Err(IrqError::Unsupported)
         }
+    }
+
+    fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+        somehal::irq::reachable_cpus(irq)
     }
 
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {

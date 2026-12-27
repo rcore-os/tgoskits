@@ -84,8 +84,7 @@ register_structs! {
         (0x0f80 => pub INMIR: [ReadWrite<u32>; 0x20]),
         (0x1000 => _rsv9: [u32; 5184]),
         /// Interrupt Routing Registers.
-        (0x6100 => pub IROUTER: [ReadWrite<u64>; 987]),
-        (0x7FD8 => _rsv10: [u32; 2]),
+        (0x6100 => pub IROUTER: [ReadWrite<u64>; 988]),
         (0x7FE0 => @END),
     }
 }
@@ -810,7 +809,7 @@ mod tests {
 
     use super::*;
 
-    /// `DistributorReg` ends at the last `IROUTER` entry plus eight bytes, so
+    /// `DistributorReg` ends immediately after the last `IROUTER` entry, so
     /// one aligned window backs every register the struct maps.
     const DISTRIBUTOR_WINDOW: usize = 0x8000;
 
@@ -876,6 +875,14 @@ mod tests {
     fn any_pe_route_is_not_confused_with_a_specific_affinity() {
         let distributor = FakeDistributor::new();
         let regs = distributor.regs();
+        // Both ends of the architectural SPI range must support a real
+        // single-target round trip, including the final IROUTER slot.
+        let last = SPI_RANGE.end - 1;
+        regs.set_interrupt_route(last, Some(affinity(3))).unwrap();
+        assert_eq!(regs.get_interrupt_route(last), Some(affinity(3)));
+        regs.set_interrupt_route(last, None).unwrap();
+        assert_eq!(regs.get_interrupt_route(last), None);
+
         regs.IROUTER[0].set(1u64 << 31);
 
         assert!(regs.set_interrupt_route(SPI, Some(affinity(0))).is_ok());

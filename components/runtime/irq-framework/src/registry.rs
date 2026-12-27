@@ -1,3 +1,5 @@
+mod placement;
+
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::{
     cell::UnsafeCell,
@@ -7,7 +9,7 @@ use core::{
 
 use crate::{
     CpuId, CpuMask, IrqAffinity, IrqContext, IrqError, IrqExecution, IrqHandle, IrqId, IrqOps,
-    IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqStatus,
+    IrqOrigin, IrqOutcome, IrqPlacement, IrqRequest, IrqReturn, IrqScope, IrqStatus,
     action::Action,
     descriptor::{Descriptor, action_matches_cpu, recompute_scope_line_desired},
     lock::MetadataLock,
@@ -23,13 +25,18 @@ pub struct Registry<O: IrqOps> {
     housekeeping: Option<HousekeepingIrqs>,
 }
 
+// SAFETY: linked actions own Send callbacks. Metadata and intrusive links
+// travel with the registry and are only mutated under the IRQ-saving lock.
 unsafe impl<O: IrqOps + Send> Send for Registry<O> {}
-unsafe impl<O: IrqOps + Send> Sync for Registry<O> {}
+// SAFETY: the lock serializes metadata, dispatch pins each action generation,
+// and operations on the shared platform adapter may run concurrently.
+unsafe impl<O: IrqOps + Sync> Sync for Registry<O> {}
 
 struct RegistryState {
     descriptors: Vec<Descriptor>,
     descriptor_ids: BTreeMap<IrqId, usize>,
     ready: [DispatchQueue; MAX_DISPATCH_CPUS],
+    starting_cpus: CpuMask,
     unavailable_global_targets: CpuMask,
 }
 
@@ -39,8 +46,41 @@ impl RegistryState {
             descriptors: Vec::new(),
             descriptor_ids: BTreeMap::new(),
             ready: core::array::from_fn(|_| DispatchQueue::default()),
+            starting_cpus: CpuMask::empty(),
             unavailable_global_targets: CpuMask::empty(),
         }
+    }
+
+    fn insert_action(
+        &mut self,
+        irq: IrqId,
+        request: &IrqRequest,
+        plan: placement::Placement,
+        action: *mut Action,
+    ) -> Result<(), IrqError> {
+        if self.shared_target(irq, request)? != plan.shared {
+            return Err(IrqError::Busy);
+        }
+        if let IrqAffinity::Fixed(cpu) = plan.affinity
+            && self.unavailable_global_targets.contains(cpu)
+        {
+            return Err(IrqError::CpuOffline);
+        }
+        let index = *self.descriptor_ids.entry(irq).or_insert_with(|| {
+            let index = self.descriptors.len();
+            self.descriptors.push(Descriptor::new(irq, request));
+            index
+        });
+        let descriptor = &mut self.descriptors[index];
+        if plan.shared.is_none() {
+            descriptor.start_line(request, plan.affinity);
+        }
+        // SAFETY: the fresh box has not escaped. Existing dispatchers only
+        // walk the previous head and cannot see this link until publication.
+        unsafe { (*action).next = descriptor.head };
+        descriptor.head = action;
+        recompute_scope_line_desired(descriptor, request.scope);
+        Ok(())
     }
 
     fn push_ready(&mut self, cpu: CpuId, index: usize) {
@@ -95,36 +135,36 @@ impl<O: IrqOps> Registry<O> {
         Ok(registry)
     }
 
-    fn constrain_affinity(&self, request: &mut IrqRequest) -> Result<(), IrqError> {
-        let Some(housekeeping) = self.housekeeping else {
-            return Ok(());
-        };
-        if request.scope == IrqScope::Global {
-            request.affinity = match request.affinity {
-                IrqAffinity::Any => IrqAffinity::Fixed(housekeeping.default_cpu),
-                IrqAffinity::Fixed(cpu) if housekeeping.cpus.contains(cpu) => {
-                    IrqAffinity::Fixed(cpu)
-                }
-                IrqAffinity::Fixed(_) => return Err(IrqError::InvalidCpu),
-            };
-        }
-        Ok(())
+    fn with_state<T>(&self, f: impl FnOnce(&mut RegistryState) -> T) -> T {
+        let _guard = self.lock.guard(&self.ops);
+        // SAFETY: the lock exclusively guards registry metadata for the
+        // closure. Its result cannot borrow the state after unlocking.
+        f(unsafe { &mut *self.state.get() })
+    }
+
+    /// Declares the logical CPUs that will enter the IRQ runtime during boot.
+    /// Call once before the first registration and before marking CPUs online.
+    pub fn prepare_boot_cpus(&self, cpus: CpuMask) -> Result<(), IrqError> {
+        self.with_state(|state| {
+            if !state.descriptors.is_empty() || !state.starting_cpus.is_empty() {
+                return Err(IrqError::Busy);
+            }
+            state.starting_cpus = cpus;
+            Ok(())
+        })
     }
 
     /// Closes admission of global IRQ routes on a CPU before it goes offline.
     ///
     /// The default IRQ target or an owner with live routes must remain online.
     pub fn close_global_target(&self, cpu: CpuId) -> Result<(), IrqError> {
-        let Some(housekeeping) = self.housekeeping else {
-            return Ok(());
-        };
-        if !housekeeping.cpus.contains(cpu) {
-            return Ok(());
+        if cpu.0 >= CpuMask::CAPACITY {
+            return Err(IrqError::InvalidCpu);
         }
         let irq_state = self.lock.lock(&self.ops);
         // SAFETY: the metadata lock exclusively owns descriptor and target state.
         let state = unsafe { &mut *self.state.get() };
-        let busy = cpu == housekeeping.default_cpu
+        let busy = self.housekeeping.is_some_and(|hk| cpu == hk.default_cpu)
             || state.descriptors.iter().any(|descriptor| {
                 descriptor.global_affinity == IrqAffinity::Fixed(cpu)
                     && descriptor.actions().any(|action| {
@@ -145,55 +185,60 @@ impl<O: IrqOps> Registry<O> {
 
     /// Reopens global route admission on a bootstrapped CPU.
     pub fn reopen_global_target(&self, cpu: CpuId) {
-        if self.housekeeping.is_some() {
-            let irq_state = self.lock.lock(&self.ops);
-            // SAFETY: the metadata lock exclusively owns target state.
-            unsafe { &mut *self.state.get() }
-                .unavailable_global_targets
-                .remove(cpu);
-            self.lock.unlock(&self.ops, irq_state);
-        }
+        self.with_state(|state| state.unavailable_global_targets.remove(cpu));
+    }
+
+    /// Returns the global route selected for this live registration.
+    pub fn affinity(&self, handle: IrqHandle) -> Result<IrqAffinity, IrqError> {
+        self.with_action(handle, |action| {
+            if action.scope != IrqScope::Global {
+                return Err(IrqError::Unsupported);
+            }
+            Ok(self
+                .descriptor(handle.irq)
+                .expect("live action")
+                .global_affinity)
+        })?
     }
 
     /// Registers an IRQ action.
     pub fn request(&self, irq: IrqId, mut request: IrqRequest) -> Result<IrqHandle, IrqError> {
-        self.constrain_affinity(&mut request)?;
         self.validate_request(&request)?;
-        self.ops.claim_line(irq)?;
-        let result = self.install_action(irq, request);
-        if result.is_err() {
-            self.ops.release_line(irq);
-        }
-        result
-    }
-
-    fn install_action(&self, irq: IrqId, mut request: IrqRequest) -> Result<IrqHandle, IrqError> {
-        let snapshot = self.snapshot_and_disable_scope_line(irq, request.scope)?;
+        let plan = self.plan_request(irq, &request)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let action = Box::new(Action::new(id, &mut request));
-        let action = Box::into_raw(action);
-        let irq_state = self.lock.lock(&self.ops);
-        let result = self.insert_action_locked(irq, &request, action);
-        self.lock.unlock(&self.ops, irq_state);
+        let snapshot = if plan.shared.is_none() {
+            Some(self.snapshot_and_disable_scope_line(irq, request.scope)?)
+        } else {
+            None
+        };
 
+        let action = Box::into_raw(action);
+        let result = self.with_state(|state| state.insert_action(irq, &request, plan, action));
         if let Err(err) = result {
-            unsafe {
-                drop(Box::from_raw(action));
+            // SAFETY: insertion failed before publishing the owned action.
+            unsafe { drop(Box::from_raw(action)) };
+            if let Some(snapshot) = snapshot {
+                self.restore_scope_line_snapshot(irq, request.scope, &snapshot)?;
             }
-            let _ = self.restore_scope_line_snapshot(irq, request.scope, &snapshot);
             return Err(err);
         }
 
         let handle = IrqHandle { irq, id };
-        if let Err(err) = self.apply_affinity(irq, request.affinity) {
-            self.drop_detached_action(handle);
-            let _ = self.restore_scope_line_snapshot(irq, request.scope, &snapshot);
-            return Err(err);
-        }
-        let restore_result = self.restore_scope_line_snapshot(irq, request.scope, &snapshot);
-        if let Err(err) = restore_result {
-            self.drop_detached_action(handle);
-            return Err(err);
+        if let Some(snapshot) = snapshot {
+            if plan.configure
+                && let Err(err) = self.ops.set_affinity(irq, plan.affinity)
+            {
+                self.drop_detached_action(handle);
+                self.restore_scope_line_snapshot(irq, request.scope, &snapshot)?;
+                return Err(err);
+            }
+            if !self.target_starting(plan.affinity)
+                && let Err(err) = self.restore_scope_line_snapshot(irq, request.scope, &snapshot)
+            {
+                self.drop_detached_action(handle);
+                return Err(err);
+            }
         }
         Ok(handle)
     }
@@ -204,15 +249,16 @@ impl<O: IrqOps> Registry<O> {
             return Err(IrqError::InIrqContext);
         }
         let (action, scope) = self.detach_action(handle)?;
-        let result = self.apply_scope_line_state(handle.irq, scope);
-        let removed = self.wait_and_remove_action(handle.irq, action);
-        if removed.is_ok() {
-            unsafe {
-                drop(Box::from_raw(action));
-            }
-            self.ops.release_line(handle.irq);
+        let mut result = self.apply_scope_line_state(handle.irq, scope);
+        if let Err(err) = self.wait_and_remove_action(handle.irq, action)
+            && result.is_ok()
+        {
+            result = Err(err);
         }
-        result.and(removed)
+        unsafe {
+            drop(Box::from_raw(action));
+        }
+        result
     }
 
     /// Enables an IRQ action and its backing line.
@@ -480,10 +526,13 @@ impl<O: IrqOps> Registry<O> {
         if !self.ops.cpu_online(cpu) {
             return Err(IrqError::CpuOffline);
         }
+        self.with_state(|state| state.starting_cpus.remove(cpu));
         let pending = self.pending_enables_for_cpu(cpu);
-        for irq in pending {
-            self.apply_line_state(irq, Some(cpu))?;
-            self.clear_pending_enable_for_cpu(irq, cpu);
+        for (irq, line_cpu) in pending {
+            self.apply_line_state(irq, line_cpu)?;
+            if line_cpu.is_some() {
+                self.clear_pending_enable_for_cpu(irq, cpu);
+            }
         }
         Ok(())
     }
@@ -500,44 +549,14 @@ impl<O: IrqOps> Registry<O> {
         if request.execution == IrqExecution::Concurrent && !request.supports_concurrent() {
             return Err(IrqError::Busy);
         }
-        if let IrqScope::PerCpu { cpus } = request.scope
-            && cpus.is_empty()
-        {
-            return Err(IrqError::InvalidCpu);
+        if let IrqScope::PerCpu { cpus } = request.scope {
+            if cpus.is_empty() {
+                return Err(IrqError::InvalidCpu);
+            }
+            if request.placement != IrqPlacement::Default {
+                return Err(IrqError::InvalidIrq);
+            }
         }
-        if let IrqAffinity::Fixed(cpu) = request.affinity
-            && !self.ops.cpu_online(cpu)
-        {
-            return Err(IrqError::CpuOffline);
-        }
-        Ok(())
-    }
-
-    fn insert_action_locked(
-        &self,
-        irq: IrqId,
-        request: &IrqRequest,
-        action: *mut Action,
-    ) -> Result<(), IrqError> {
-        let state = unsafe { &mut *self.state.get() };
-        if request.scope == IrqScope::Global
-            && let IrqAffinity::Fixed(cpu) = request.affinity
-            && state.unavailable_global_targets.contains(cpu)
-        {
-            return Err(IrqError::CpuOffline);
-        }
-        let index = *state.descriptor_ids.entry(irq).or_insert_with(|| {
-            let index = state.descriptors.len();
-            state.descriptors.push(Descriptor::new(irq, request));
-            index
-        });
-        let descriptor = &mut state.descriptors[index];
-        descriptor.compatible_with(request, self.housekeeping.is_some())?;
-        unsafe {
-            (*action).next = descriptor.head;
-        }
-        descriptor.head = action;
-        recompute_scope_line_desired(descriptor, request.scope);
         Ok(())
     }
 
@@ -649,14 +668,9 @@ impl<O: IrqOps> Registry<O> {
         }
     }
 
-    fn apply_affinity(&self, irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-        match affinity {
-            IrqAffinity::Any => Ok(()),
-            IrqAffinity::Fixed(cpu) if self.ops.cpu_online(cpu) => {
-                self.ops.set_affinity(irq, affinity)
-            }
-            IrqAffinity::Fixed(_) => Err(IrqError::CpuOffline),
-        }
+    fn target_starting(&self, affinity: IrqAffinity) -> bool {
+        matches!(affinity, IrqAffinity::Fixed(cpu)
+            if self.with_state(|state| state.starting_cpus.contains(cpu)))
     }
 
     fn apply_percpu_enabled(
@@ -785,6 +799,18 @@ impl<O: IrqOps> Registry<O> {
             let Some((desired, applied)) = self.line_state(irq, cpu) else {
                 return Err(IrqError::NotFound);
             };
+            if cpu.is_none()
+                && desired
+                && self.with_state(|state| {
+                    let Some(&index) = state.descriptor_ids.get(&irq) else {
+                        return false;
+                    };
+                    matches!(state.descriptors[index].global_affinity, IrqAffinity::Fixed(target)
+                    if state.starting_cpus.contains(target))
+                })
+            {
+                return Ok(());
+            }
             if desired == applied {
                 return Ok(());
             }
@@ -860,17 +886,22 @@ impl<O: IrqOps> Registry<O> {
         self.lock.unlock(&self.ops, irq_state);
     }
 
-    fn pending_enables_for_cpu(&self, cpu: CpuId) -> Vec<IrqId> {
+    fn pending_enables_for_cpu(&self, cpu: CpuId) -> Vec<(IrqId, Option<CpuId>)> {
         let irq_state = self.lock.lock(&self.ops);
         let mut pending = Vec::new();
         for descriptor in &self.state_ref().descriptors {
-            if descriptor.actions().any(|action| {
+            if descriptor.global_affinity == IrqAffinity::Fixed(cpu)
+                && descriptor.line_desired(None)
+                && !descriptor.line_applied(None)
+            {
+                pending.push((descriptor.irq, None));
+            } else if descriptor.actions().any(|action| {
                 let action = unsafe { &*action };
                 !action.detached.load(Ordering::Acquire)
                     && action.pending_enable_contains(cpu)
                     && action_matches_cpu(action.scope, cpu)
             }) {
-                pending.push(descriptor.irq);
+                pending.push((descriptor.irq, Some(cpu)));
             }
         }
         self.lock.unlock(&self.ops, irq_state);

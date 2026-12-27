@@ -65,8 +65,7 @@ impl X86MsiProvider {
             IrqAffinity::Any => 0,
             IrqAffinity::Fixed(cpu_id) => cpu_id.0,
         };
-        let apic_id = someboot::smp::cpu_idx_to_id(cpu_id).ok_or(IrqError::InvalidCpu)?;
-        u8::try_from(apic_id).map_err(|_| IrqError::InvalidCpu)
+        super::physical_destination(crate::irq::CpuId(cpu_id))
     }
 
     fn reserve_vector(&self) -> Result<(u8, IrqId), IrqError> {
@@ -258,20 +257,43 @@ fn msi_message(vector: u8, destination: u8) -> MsiMessage {
     MsiMessage::new(target.address, target.data)
 }
 
-pub(super) fn set_irq_affinity(
+fn with_provider<T>(
     irq: IrqId,
-    affinity: crate::irq::IrqAffinity,
-) -> Result<(), IrqError> {
+    operation: impl FnOnce(&mut X86MsiProvider) -> Result<T, IrqError>,
+) -> Result<T, IrqError> {
     let domain = crate::irq::domain_by_id(irq.domain).ok_or(IrqError::InvalidIrq)?;
     if domain.kind != crate::irq::IrqDomainKind::X86Msi {
         return Err(IrqError::InvalidIrq);
     }
     let provider = rdrive::get::<Msi>(domain.owner).map_err(|_| IrqError::Unsupported)?;
     let mut provider = provider.try_lock().map_err(|_| IrqError::Busy)?;
-    provider
+    let provider = provider
         .typed_mut::<X86MsiProvider>()
-        .ok_or(IrqError::Unsupported)?
-        .set_parent_affinity(irq, affinity)
+        .ok_or(IrqError::Unsupported)?;
+    if provider.parent_domain != irq.domain
+        || IOAPIC_CPU_IF.irq_for_vector(irq.hwirq.0 as usize) != Some(irq)
+    {
+        return Err(IrqError::InvalidIrq);
+    }
+    operation(provider)
+}
+
+pub(super) fn validate_irq(irq: IrqId) -> Result<(), IrqError> {
+    with_provider(irq, |provider| {
+        let vector = u8::try_from(irq.hwirq.0).map_err(|_| IrqError::InvalidIrq)?;
+        provider
+            .routes
+            .contains_key(&vector)
+            .then_some(())
+            .ok_or(IrqError::InvalidIrq)
+    })
+}
+
+pub(super) fn set_irq_affinity(
+    irq: IrqId,
+    affinity: crate::irq::IrqAffinity,
+) -> Result<(), IrqError> {
+    with_provider(irq, |provider| provider.set_parent_affinity(irq, affinity))
 }
 
 #[cfg(test)]

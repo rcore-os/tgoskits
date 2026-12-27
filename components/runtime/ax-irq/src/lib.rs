@@ -27,14 +27,14 @@ pub use ax_plat::{
     arch::trap::{InterruptedContext, InterruptedPrivilege, TrapOrigin},
     irq::{
         CPU_LOCAL_IRQ_DOMAIN, LEGACY_IRQ_DOMAIN, X86_LAPIC_DOMAIN,
-        init_boot_irqs, resolve_percpu as resolve_percpu_irq, resolve_source as resolve_irq_source,
+        init_boot_irqs, reachable_cpus, resolve_percpu as resolve_percpu_irq, resolve_source as resolve_irq_source,
         set_enable, set_trigger,
     },
 };
 pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
     CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqContext, IrqDomainId, IrqError,
-    IrqExecution, IrqHandle, IrqId, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope,
+    IrqExecution, IrqHandle, IrqId, IrqOrigin, IrqOutcome, IrqPlacement, IrqRequest, IrqReturn, IrqScope,
     IrqSource, IrqStatus, IrqTrigger, ShareMode, ThreadedRoute, TrapVector,
 };
 #[cfg(target_arch = "riscv64")]
@@ -42,7 +42,7 @@ pub use registry::init_host_irq_reservations;
 pub use registry::{
     PlatformIrqDispatch, RunOnCpuSync, close_global_irq_target, cpu_online, disable_irq,
     dispatch_ipi_irq_on, dispatch_irq, dispatch_irq_on, enable_irq, free_irq, in_irq_context,
-    in_irq_context_on, in_irq_context_pinned, initialize_housekeeping_irqs, irq_status,
+    in_irq_context_on, in_irq_context_pinned, initialize_housekeeping_irqs, irq_affinity, irq_status, prepare_boot_irq_targets,
     is_cpu_online, publish_threaded_irq, reopen_global_irq_target, request_irq, request_percpu_irq,
     request_shared_irq, run_on_cpu_sync, set_run_on_cpu_sync, set_threaded_irq_wait,
     synchronize_irq, take_threaded_irq,

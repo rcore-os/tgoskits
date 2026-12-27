@@ -101,7 +101,9 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
         ax_irq::IrqRequest::new(move |_| handle_raw_input_irq(&mut producer, &irq_runtime))
             .hard_handler()
             .share_mode(ax_irq::ShareMode::Shared)
-            .affinity(ax_irq::IrqAffinity::Fixed(ax_irq::CpuId(owner_cpu)))
+            .placement(ax_irq::IrqPlacement::Fixed(ax_irq::CpuId(
+                owner_cpu,
+            )))
             .auto_enable(ax_irq::AutoEnable::No);
     let handle = match ax_irq::request_irq(irq, request) {
         Ok(handle) => handle,

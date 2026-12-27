@@ -1,6 +1,6 @@
 //! Arm Generic Interrupt Controller management for AArch64.
 
-use irq_framework::{IrqDomainId, IrqId};
+use irq_framework::{CpuId, CpuMask, IrqDomainId, IrqError, IrqId};
 use rdif_intc::Interface;
 
 mod its;
@@ -192,6 +192,29 @@ pub fn irq_set_trigger(
         controller_sync_barrier();
     }
     result
+}
+
+pub(super) fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+    if !owns_domain(irq.domain) {
+        return Err(IrqError::InvalidIrq);
+    }
+    match irq.hwirq.0 {
+        0..32 => Err(IrqError::Unsupported),
+        32..1020 => match backend() {
+            GicBackend::V2 => {
+                crate::irq::validate_controller_irq(irq)?;
+                CpuMask::try_from_cpus(
+                    (0..someboot::smp::cpu_count())
+                        .filter(|&cpu| v2::cpu_target(cpu).is_some())
+                        .map(CpuId),
+                )
+            }
+            GicBackend::V3 => v3::spi_targets(irq),
+            GicBackend::None => Err(IrqError::Unsupported),
+        },
+        its::LPI_INTID_BASE.. => its::lpi_targets(irq),
+        _ => Err(IrqError::InvalidIrq),
+    }
 }
 
 /// Sets the CPU affinity of `irq` in the active GIC backend.

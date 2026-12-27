@@ -314,7 +314,7 @@ impl BlockIrqRegistrar for RuntimeBlockIrqRegistrar {
         .execution(ax_irq::IrqExecution::NonReentrant)
         .share_mode(ax_irq::ShareMode::Shared)
         .auto_enable(ax_irq::AutoEnable::No)
-        .affinity(ax_irq::IrqAffinity::Fixed(ax_irq::CpuId(cpu)));
+        .placement(ax_irq::IrqPlacement::Fixed(ax_irq::CpuId(cpu)));
         let handle = ax_irq::request_irq(irq, request)?;
         Ok(Box::new(RuntimeBlockIrqRegistration { name, handle }))
     }

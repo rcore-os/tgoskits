@@ -50,6 +50,17 @@ impl<'a> AplicMsiRoutes<'a> {
         IrqId::new(self.domain, HwIrq(source.get()))
     }
 
+    pub(crate) fn reachable_cpus(&self, hwirq: HwIrq) -> Result<crate::irq::CpuMask, IrqError> {
+        let source = self.checked_source(hwirq)?;
+        crate::irq::CpuMask::try_from_cpus(
+            self.topology
+                .target_by_cpu
+                .iter()
+                .map(|(cpu, _)| crate::irq::CpuId(cpu))
+                .filter(|&cpu| self.target(source, IrqAffinity::Fixed(cpu)).is_ok()),
+        )
+    }
+
     fn target(&self, source: AplicSource, affinity: IrqAffinity) -> Result<MsiTarget, IrqError> {
         let hart = self
             .topology
@@ -315,6 +326,11 @@ mod tests {
         let routes = AplicMsiRoutes::new(IrqDomainId(7), 80, &files);
         let last = routes.checked_source(HwIrq(63)).unwrap();
         let identity = ImsicIdentity::new(63).unwrap();
+        assert_eq!(
+            routes.reachable_cpus(HwIrq(63)),
+            Ok(crate::irq::CpuMask::first_n(2))
+        );
+        assert_eq!(routes.reachable_cpus(HwIrq(64)), Err(IrqError::InvalidIrq));
         assert_eq!(routes.identity_for(last), Ok(identity));
         assert_eq!(routes.source_for(identity), Some(last));
         assert_eq!(routes.irq_id(last), IrqId::new(IrqDomainId(7), HwIrq(63)));

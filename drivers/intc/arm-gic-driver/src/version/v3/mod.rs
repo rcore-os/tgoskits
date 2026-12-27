@@ -471,6 +471,12 @@ impl Gic {
         self.gicd().max_intid()
     }
 
+    /// Exclusive upper bound for the implemented standard SPI registers.
+    /// The wider interrupt ID space may include LPIs managed by an ITS.
+    pub fn spi_limit(&self) -> u32 {
+        self.gicd().max_spi_num().min(crate::define::SPI_RANGE.end)
+    }
+
     /// Returns whether the Distributor advertises LPI support.
     pub fn supports_lpis(&self) -> bool {
         self.gicd().has_lpis()

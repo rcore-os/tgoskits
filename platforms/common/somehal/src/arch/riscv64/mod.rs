@@ -85,6 +85,16 @@ impl PlatOp for Plat {
         Err(IrqError::InvalidIrq)
     }
 
+    fn reachable_cpus(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
+        if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            return Err(IrqError::Unsupported);
+        }
+        if !irq::is_external_domain(irq.domain) {
+            return Err(IrqError::InvalidIrq);
+        }
+        crate::irq::with_intc_by_domain(irq.domain, |intc| intc.reachable_cpus(irq))
+    }
+
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return Err(IrqError::Unsupported);

@@ -117,6 +117,21 @@ pub struct CpuMask {
 }
 
 impl CpuMask {
+    /// Number of logical CPU indices representable by one mask.
+    pub const CAPACITY: usize = u128::BITS as usize;
+
+    /// Collects logical targets without truncating a sparse controller topology.
+    pub fn try_from_cpus(cpus: impl IntoIterator<Item = CpuId>) -> Result<Self, IrqError> {
+        let mut mask = Self::empty();
+        for cpu in cpus {
+            if cpu.0 >= Self::CAPACITY {
+                return Err(IrqError::InvalidCpu);
+            }
+            mask.insert(cpu);
+        }
+        Ok(mask)
+    }
+
     /// Creates an empty CPU mask.
     pub const fn empty() -> Self {
         Self { bits: 0 }
@@ -199,7 +214,19 @@ pub enum IrqScope {
     },
 }
 
-/// Hardware routing preference for an IRQ line.
+/// The routing constraint of one action on a global IRQ.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IrqPlacement {
+    /// Keep the platform default, subject to housekeeping and existing owners.
+    #[default]
+    Default,
+    /// Require a route to this CPU. Registration fails if it is unavailable.
+    Fixed(CpuId),
+    /// Prefer this CPU but accept another single eligible target.
+    Prefer(CpuId),
+}
+
+/// Effective hardware routing of a global IRQ line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrqAffinity {
     /// The platform may route the line to any CPU.
@@ -368,6 +395,15 @@ pub trait IrqOps {
         arg: *mut (),
     ) -> Result<(), IrqError>;
 
+    /// Returns all logical CPUs individually addressable by this controller.
+    ///
+    /// This control-plane query must not program the route, enable delivery or
+    /// change controller state. Online and housekeeping limits belong to the
+    /// registry. Return `Unsupported` if single-target routing is not known.
+    fn reachable_cpus(&self, _irq: IrqId) -> Result<CpuMask, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
     /// Routes a global IRQ line to the requested CPU affinity.
     fn set_affinity(&self, _irq: IrqId, _affinity: IrqAffinity) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
@@ -406,7 +442,7 @@ pub trait IrqOps {
 pub struct IrqRequest {
     pub(crate) handler: Option<IrqHandler>,
     pub(crate) scope: IrqScope,
-    pub(crate) affinity: IrqAffinity,
+    pub(crate) placement: IrqPlacement,
     pub(crate) execution: IrqExecution,
     pub(crate) hard_handler: bool,
     pub(crate) share_mode: ShareMode,
@@ -419,7 +455,7 @@ impl IrqRequest {
         Self {
             handler: Some(IrqHandler::NonReentrant(Box::new(handler))),
             scope: IrqScope::Global,
-            affinity: IrqAffinity::Any,
+            placement: IrqPlacement::Default,
             execution: IrqExecution::NonReentrant,
             hard_handler: false,
             share_mode: ShareMode::Exclusive,
@@ -434,7 +470,7 @@ impl IrqRequest {
         Self {
             handler: Some(IrqHandler::Concurrent(Box::new(handler))),
             scope: IrqScope::Global,
-            affinity: IrqAffinity::Any,
+            placement: IrqPlacement::Default,
             execution: IrqExecution::Concurrent,
             hard_handler: false,
             share_mode: ShareMode::Exclusive,
@@ -452,9 +488,9 @@ impl IrqRequest {
         self
     }
 
-    /// Sets the IRQ affinity.
-    pub fn affinity(mut self, affinity: IrqAffinity) -> Self {
-        self.affinity = affinity;
+    /// Sets this action's placement policy. Per-CPU actions require `Default`.
+    pub fn placement(mut self, policy: IrqPlacement) -> Self {
+        self.placement = policy;
         self
     }
 

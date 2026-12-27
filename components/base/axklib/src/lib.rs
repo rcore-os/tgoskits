@@ -55,7 +55,8 @@ pub use ax_memory_addr::{PhysAddr, VirtAddr};
 pub use irq_framework::{
     AutoEnable as IrqAutoEnable, BoxedIrqHandler, ConcurrentBoxedIrqHandler, CpuId as IrqCpuId,
     CpuMask as IrqCpuMask, IrqAffinity, IrqContext, IrqError, IrqExecution, IrqHandle, IrqId,
-    IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqStatus, ShareMode as IrqShareMode,
+    IrqOutcome, IrqPlacement, IrqRequest, IrqReturn, IrqScope, IrqStatus,
+    ShareMode as IrqShareMode,
 };
 use trait_ffi::def_extern_trait;
 
@@ -260,8 +261,8 @@ pub mod irq {
     pub use super::{
         BoxedIrqHandler, ConcurrentBoxedIrqHandler, IrqAffinity, IrqAutoEnable as AutoEnable,
         IrqContext, IrqCpuId as CpuId, IrqCpuMask as CpuMask, IrqError, IrqExecution, IrqHandle,
-        IrqId, IrqNumber, IrqOutcome, IrqRequest, IrqReturn, IrqScope, IrqShareMode as ShareMode,
-        IrqStatus,
+        IrqId, IrqNumber, IrqOutcome, IrqPlacement, IrqRequest, IrqReturn, IrqScope,
+        IrqShareMode as ShareMode, IrqStatus,
         klib::{
             irq_disable as disable, irq_enable as enable, irq_free as free,
             irq_run_on_cpu_sync as run_on_cpu_sync, irq_set_enable as set_enable,

@@ -1251,7 +1251,9 @@ fn serial_irq_request(request: ax_irq::IrqRequest, primary_cpu: usize) -> ax_irq
     request
         .hard_handler()
         .share_mode(ax_irq::ShareMode::Shared)
-        .affinity(ax_irq::IrqAffinity::Fixed(ax_irq::CpuId(primary_cpu)))
+        .placement(ax_irq::IrqPlacement::Fixed(ax_irq::CpuId(
+            primary_cpu,
+        )))
         .auto_enable(ax_irq::AutoEnable::No)
 }
 

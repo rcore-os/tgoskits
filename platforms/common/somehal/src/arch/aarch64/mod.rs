@@ -41,6 +41,10 @@ impl PlatOp for Plat {
         crate::irq::route::with_control_target(irq, |parent| gic::irq_set_enable(parent, enable))
     }
 
+    fn reachable_cpus(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
+        crate::irq::route::with_control_target(irq, gic::reachable_cpus)
+    }
+
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if is_gic_domain(irq.domain) {
             return gic::irq_set_affinity(irq, affinity);

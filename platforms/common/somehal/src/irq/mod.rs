@@ -1,8 +1,8 @@
 //! Interrupt-domain, controller, routing, and IPI management.
 
 pub use irq_framework::{
-    AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, HwIrq, IrqAffinity,
-    IrqDomainId, IrqError, IrqId, IrqSource, IrqTrigger,
+    AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, CpuMask, HwIrq,
+    IrqAffinity, IrqDomainId, IrqError, IrqId, IrqSource, IrqTrigger,
 };
 pub use rdif_intc;
 
@@ -22,10 +22,9 @@ mod topology;
 pub use active::ActiveIrq;
 #[cfg(target_arch = "riscv64")]
 pub use active::RiscvPlicClaim;
-#[cfg(any(target_arch = "loongarch64", target_arch = "aarch64"))]
 pub(crate) use control::with_intc_by_domain;
 pub use control::{
-    intc_by_domain, irq_set_affinity, irq_set_enable, irq_setup_by_fdt,
+    intc_by_domain, irq_set_affinity, irq_set_enable, irq_setup_by_fdt, reachable_cpus,
     set_controller_irq_affinity, set_controller_irq_enabled, validate_controller_irq,
 };
 #[cfg(axtest)]

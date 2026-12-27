@@ -1,4 +1,4 @@
-use irq_framework::{IrqError, IrqId, IrqSource};
+use irq_framework::{CpuMask, IrqError, IrqId, IrqSource};
 use rdrive::probe::OnProbeError;
 use someboot::{ArchTrait, PagingError};
 
@@ -8,6 +8,8 @@ pub(crate) trait PlatOp {
     type ActiveIrq;
 
     fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError>;
+
+    fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError>;
 
     fn irq_set_affinity(_irq: IrqId, _affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)

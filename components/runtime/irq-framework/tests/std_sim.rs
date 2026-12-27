@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,7 +10,7 @@ use std::{
 
 use irq_framework::{
     AutoEnable, CpuId, CpuMask, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqExecution, IrqId,
-    IrqOps, IrqOrigin, IrqRequest, IrqReturn, IrqScope, Registry, ShareMode,
+    IrqOps, IrqOrigin, IrqPlacement, IrqRequest, IrqReturn, IrqScope, Registry, ShareMode,
 };
 
 const TEST_DOMAIN: IrqDomainId = IrqDomainId(1);
@@ -59,6 +60,8 @@ struct MockInner {
     in_irq: AtomicBool,
     unsupported_status: AtomicBool,
     online: Mutex<Vec<bool>>,
+    reachable: Mutex<BTreeMap<IrqId, Result<CpuMask, IrqError>>>,
+    targets: Mutex<BTreeMap<IrqId, IrqAffinity>>,
     line_enabled: Mutex<Vec<(usize, Option<usize>, bool)>>,
     calls: Mutex<Vec<OpCall>>,
     fail_set_enabled: Mutex<Vec<(usize, Option<usize>, bool)>>,
@@ -74,8 +77,9 @@ enum OpCall {
         cpu: Option<usize>,
         enabled: bool,
     },
+    Reachable(IrqId),
     SetAffinity {
-        irq: usize,
+        irq: IrqId,
         affinity: IrqAffinity,
     },
     IsEnabled {
@@ -100,6 +104,21 @@ impl MockOps {
                 ..MockInner::default()
             }),
         }
+    }
+
+    fn limit_targets(&self, irq: IrqId, targets: &[usize]) {
+        let mask = CpuMask::try_from_cpus(targets.iter().copied().map(CpuId)).unwrap();
+        self.inner.reachable.lock().unwrap().insert(irq, Ok(mask));
+    }
+
+    fn target(&self, irq: IrqId) -> IrqAffinity {
+        self.inner
+            .targets
+            .lock()
+            .unwrap()
+            .get(&irq)
+            .copied()
+            .unwrap_or(IrqAffinity::Any)
     }
 
     fn set_current_cpu(&self, cpu: usize) {
@@ -222,15 +241,33 @@ impl IrqOps for MockOps {
         Ok(())
     }
 
+    fn reachable_cpus(&self, irq: IrqId) -> Result<CpuMask, IrqError> {
+        self.inner
+            .calls
+            .lock()
+            .unwrap()
+            .push(OpCall::Reachable(irq));
+        self.inner
+            .reachable
+            .lock()
+            .unwrap()
+            .get(&irq)
+            .copied()
+            .unwrap_or_else(|| {
+                CpuMask::try_from_cpus((0..self.inner.online.lock().unwrap().len()).map(CpuId))
+            })
+    }
+
     fn set_affinity(&self, irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-        let raw_irq = raw_irq(irq);
-        self.inner.calls.lock().unwrap().push(OpCall::SetAffinity {
-            irq: raw_irq,
-            affinity,
-        });
+        self.inner
+            .calls
+            .lock()
+            .unwrap()
+            .push(OpCall::SetAffinity { irq, affinity });
         if self.inner.fail_set_affinity.load(Ordering::SeqCst) {
             return Err(IrqError::Controller);
         }
+        self.inner.targets.lock().unwrap().insert(irq, affinity);
         Ok(())
     }
 
@@ -491,7 +528,7 @@ fn boxed_callback_is_non_reentrant() {
 }
 
 #[test]
-fn shared_request_temporarily_disables_existing_line_and_restores_it() {
+fn shared_request_leaves_the_live_line_untouched() {
     let ops = MockOps::with_cpus(1);
     let registry = Registry::new(ops.clone());
     let first = AtomicUsize::new(0);
@@ -509,29 +546,14 @@ fn shared_request_temporarily_disables_existing_line_and_restores_it() {
         )
         .unwrap();
 
-    assert_eq!(
-        ops.calls(),
-        vec![
-            OpCall::IsEnabled { irq: 33, cpu: None },
-            OpCall::SetEnabled {
-                irq: 33,
-                cpu: None,
-                enabled: false,
-            },
-            OpCall::SetEnabled {
-                irq: 33,
-                cpu: None,
-                enabled: true,
-            },
-        ]
-    );
+    assert!(ops.calls().is_empty(), "{:?}", ops.calls());
     let outcome = registry.dispatch(irq(33), CpuId(0), IrqOrigin::Kernel);
     assert!(outcome.handled);
     assert_eq!(outcome.called, 2);
 }
 
 #[test]
-fn failed_request_restores_line_and_drops_new_action() {
+fn failed_request_rejects_a_conflict_before_touching_the_line() {
     let ops = MockOps::with_cpus(1);
     let registry = Registry::new(ops.clone());
     let first = AtomicUsize::new(0);
@@ -548,22 +570,7 @@ fn failed_request_restores_line_and_drops_new_action() {
         .unwrap_err();
 
     assert_eq!(err, IrqError::Busy);
-    assert_eq!(
-        ops.calls(),
-        vec![
-            OpCall::IsEnabled { irq: 34, cpu: None },
-            OpCall::SetEnabled {
-                irq: 34,
-                cpu: None,
-                enabled: false,
-            },
-            OpCall::SetEnabled {
-                irq: 34,
-                cpu: None,
-                enabled: true,
-            },
-        ]
-    );
+    assert!(ops.calls().is_empty(), "{:?}", ops.calls());
     assert_eq!(
         registry
             .dispatch(irq(34), CpuId(0), IrqOrigin::Kernel)
@@ -718,21 +725,33 @@ fn percpu_request_temporarily_disables_and_restores_online_target_cpu_line() {
 
 #[test]
 fn same_hwirq_in_different_domains_are_independent_descriptors() {
-    let registry = Registry::new(MockOps::with_cpus(1));
+    let ops = MockOps::with_cpus(4);
+    let registry = Registry::new(ops.clone());
     let first = AtomicUsize::new(0);
     let second = AtomicUsize::new(0);
     let irq_a = domain_irq(TEST_DOMAIN_A, 5);
     let irq_b = domain_irq(TEST_DOMAIN_B, 5);
 
-    registry.request(irq_a, count_request(&first)).unwrap();
-    registry.request(irq_b, count_request(&second)).unwrap();
+    ops.limit_targets(irq_a, &[0, 1]);
+    ops.limit_targets(irq_b, &[2, 3]);
+    let preferred = IrqPlacement::Prefer(CpuId(3));
+    let a = registry
+        .request(irq_a, count_request(&first).placement(preferred))
+        .unwrap();
+    let b = registry
+        .request(irq_b, count_request(&second).placement(preferred))
+        .unwrap();
+    assert_eq!(ops.target(irq_a), IrqAffinity::Fixed(CpuId(0)));
+    assert_eq!(ops.target(irq_b), IrqAffinity::Fixed(CpuId(3)));
+    assert_eq!(registry.affinity(a), Ok(ops.target(irq_a)));
+    assert_eq!(registry.affinity(b), Ok(ops.target(irq_b)));
 
     assert_eq!(
         registry.dispatch(irq_a, CpuId(0), IrqOrigin::Kernel).called,
         1
     );
     assert_eq!(
-        registry.dispatch(irq_b, CpuId(0), IrqOrigin::Kernel).called,
+        registry.dispatch(irq_b, CpuId(3), IrqOrigin::Kernel).called,
         1
     );
     assert_eq!(first.load(Ordering::SeqCst), 1);
@@ -846,6 +865,137 @@ fn exclusive_and_shared_conflict() {
 }
 
 #[test]
+fn placement_intersects_controller_housekeeping_and_online_admission() {
+    let ops = MockOps::with_cpus(4);
+    let housekeeping = CpuMask::try_from_cpus([CpuId(1), CpuId(2), CpuId(3)]).unwrap();
+    let registry = Registry::with_housekeeping(ops.clone(), housekeeping, CpuId(2)).unwrap();
+    let request = |policy| IrqRequest::new(|_| IrqReturn::Handled).placement(policy);
+    let preferred = IrqPlacement::Prefer(CpuId(2));
+    let line = irq(46);
+    ops.limit_targets(line, &[0, 1]);
+    for cpu in [0, 2, CpuMask::CAPACITY, usize::MAX] {
+        assert_eq!(
+            registry.request(line, request(IrqPlacement::Fixed(CpuId(cpu)))),
+            Err(IrqError::InvalidCpu)
+        );
+    }
+    registry.close_global_target(CpuId(1)).unwrap();
+    for policy in [
+        preferred,
+        IrqPlacement::Fixed(CpuId(1)),
+        IrqPlacement::Default,
+    ] {
+        assert_eq!(
+            registry.request(line, request(policy)),
+            Err(IrqError::CpuOffline)
+        );
+    }
+    assert!(
+        ops.calls()
+            .iter()
+            .all(|call| matches!(call, OpCall::Reachable(_)))
+    );
+    registry.reopen_global_target(CpuId(1));
+    for policy in [preferred, IrqPlacement::Default] {
+        let handle = registry.request(line, request(policy)).unwrap();
+        assert_eq!(registry.affinity(handle), Ok(IrqAffinity::Fixed(CpuId(1))));
+        assert_eq!(ops.target(line), IrqAffinity::Fixed(CpuId(1)));
+        assert_eq!(registry.close_global_target(CpuId(1)), Err(IrqError::Busy));
+        registry.free(handle).unwrap();
+    }
+
+    ops.limit_targets(line, &[1, 2, 3]);
+    for (preference, expected) in [(3, 3), (0, 2)] {
+        let handle = registry
+            .request(line, request(IrqPlacement::Prefer(CpuId(preference))))
+            .unwrap();
+        assert_eq!(ops.target(line), IrqAffinity::Fixed(CpuId(expected)));
+        registry.free(handle).unwrap();
+    }
+    ops.set_online(2, false);
+    let handle = registry.request(line, request(preferred)).unwrap();
+    assert_eq!(ops.target(line), IrqAffinity::Fixed(CpuId(1)));
+    registry.free(handle).unwrap();
+    ops.inner
+        .reachable
+        .lock()
+        .unwrap()
+        .insert(line, Err(IrqError::Unsupported));
+    for policy in [preferred, IrqPlacement::Fixed(CpuId(1))] {
+        assert_eq!(
+            registry.request(line, request(policy)),
+            Err(IrqError::Unsupported)
+        );
+    }
+}
+
+#[test]
+fn deferred_placement_waits_only_for_a_planned_boot_target() {
+    let ops = MockOps::with_cpus(3);
+    let registry = Registry::new(ops.clone());
+    let request = |policy| {
+        IrqRequest::new(|_| IrqReturn::Handled)
+            .placement(policy)
+            .share_mode(ShareMode::Shared)
+            .auto_enable(AutoEnable::No)
+    };
+    let prefer = IrqPlacement::Prefer(CpuId(0));
+    for line in 47..50 {
+        // A firmware-enabled line must also stay masked after publication.
+        ops.set_line_enabled(line, None, line == 47);
+        ops.limit_targets(irq(line), &[1, 2]);
+    }
+    ops.set_online(1, false);
+    ops.set_online(2, false);
+    assert_eq!(
+        registry.request(irq(47), request(prefer)),
+        Err(IrqError::CpuOffline)
+    );
+    registry.prepare_boot_cpus(CpuMask::first_n(3)).unwrap();
+    registry.cpu_online(CpuId(0)).unwrap();
+    assert_eq!(
+        registry.request(irq(47), request(IrqPlacement::Fixed(CpuId(1)))),
+        Err(IrqError::CpuOffline)
+    );
+    let pending = registry.request(irq(47), request(prefer)).unwrap();
+    let fixed_peer = registry.request(irq(47), request(IrqPlacement::Fixed(CpuId(1))));
+    assert_eq!(
+        (registry.status(pending).unwrap().line_enabled, fixed_peer),
+        (false, Err(IrqError::CpuOffline))
+    );
+    let disabled = registry.request(irq(48), request(prefer)).unwrap();
+    let removed = registry.request(irq(49), request(prefer)).unwrap();
+    for handle in [pending, disabled, removed] {
+        registry.enable(handle).unwrap();
+        assert_eq!(registry.affinity(handle), Ok(IrqAffinity::Fixed(CpuId(1))));
+        assert!(!registry.status(handle).unwrap().line_enabled);
+    }
+    registry.disable(disabled).unwrap();
+    registry.free(removed).unwrap();
+    ops.set_online(2, true);
+    registry.cpu_online(CpuId(2)).unwrap();
+    assert!(
+        !ops.calls()
+            .iter()
+            .any(|call| matches!(call, OpCall::SetEnabled { enabled: true, .. }))
+    );
+    ops.clear_calls();
+    ops.set_online(1, true);
+    registry.cpu_online(CpuId(1)).unwrap();
+    assert_eq!(
+        ops.calls(),
+        [OpCall::SetEnabled {
+            irq: 47,
+            cpu: None,
+            enabled: true
+        }]
+    );
+    assert!(registry.status(pending).unwrap().line_enabled);
+    assert!(!registry.status(disabled).unwrap().line_enabled);
+    assert_eq!(registry.status(removed), Err(IrqError::NotFound));
+}
+
+#[test]
 fn fixed_affinity_is_set_before_restoring_enabled_line() {
     let ops = MockOps::with_cpus(2);
     let registry = Registry::new(ops.clone());
@@ -854,13 +1004,14 @@ fn fixed_affinity_is_set_before_restoring_enabled_line() {
     registry
         .request(
             irq(41),
-            count_request(&counter).affinity(IrqAffinity::Fixed(CpuId(1))),
+            count_request(&counter).placement(IrqPlacement::Fixed(CpuId(1))),
         )
         .unwrap();
 
     assert_eq!(
         ops.calls(),
         vec![
+            OpCall::Reachable(irq(41)),
             OpCall::IsEnabled { irq: 41, cpu: None },
             OpCall::SetEnabled {
                 irq: 41,
@@ -868,7 +1019,7 @@ fn fixed_affinity_is_set_before_restoring_enabled_line() {
                 enabled: false,
             },
             OpCall::SetAffinity {
-                irq: 41,
+                irq: irq(41),
                 affinity: IrqAffinity::Fixed(CpuId(1)),
             },
             OpCall::SetEnabled {
@@ -890,7 +1041,7 @@ fn fixed_affinity_rejects_offline_cpu_and_controller_failure() {
     assert_eq!(
         registry.request(
             irq(42),
-            count_request(&counter).affinity(IrqAffinity::Fixed(CpuId(1))),
+            count_request(&counter).placement(IrqPlacement::Fixed(CpuId(1))),
         ),
         Err(IrqError::CpuOffline)
     );
@@ -900,43 +1051,64 @@ fn fixed_affinity_rejects_offline_cpu_and_controller_failure() {
     assert_eq!(
         registry.request(
             irq(42),
-            count_request(&counter).affinity(IrqAffinity::Fixed(CpuId(1))),
+            count_request(&counter).placement(IrqPlacement::Fixed(CpuId(1))),
         ),
         Err(IrqError::Controller)
     );
 }
 
 #[test]
-fn global_shared_actions_may_use_distinct_line_affinity_preferences() {
-    let registry = Registry::new(MockOps::with_cpus(2));
-    let first = AtomicUsize::new(0);
-    let second = AtomicUsize::new(0);
-
-    registry
-        .request(
-            irq(43),
-            count_request(&first)
-                .share_mode(ShareMode::Shared)
-                .affinity(IrqAffinity::Fixed(CpuId(0)))
-                .execution(IrqExecution::NonReentrant),
-        )
+fn shared_requests_preserve_the_effective_target_or_fail_without_writes() {
+    let ops = MockOps::with_cpus(2);
+    let registry = Registry::new(ops.clone());
+    let fixed = IrqPlacement::Fixed(CpuId(0));
+    let shared = |placement| {
+        IrqRequest::new(|_| IrqReturn::Handled)
+            .share_mode(ShareMode::Shared)
+            .placement(placement)
+    };
+    let owner = registry.request(irq(43), shared(fixed)).unwrap();
+    ops.clear_calls();
+    for policy in [fixed, IrqPlacement::Default, IrqPlacement::Prefer(CpuId(1))] {
+        registry.request(irq(43), shared(policy)).unwrap();
+    }
+    assert_eq!(
+        registry.request(irq(43), shared(IrqPlacement::Fixed(CpuId(1)))),
+        Err(IrqError::Busy)
+    );
+    assert_eq!(
+        registry.request(irq(43), shared(fixed).hard_handler()),
+        Err(IrqError::Busy)
+    );
+    assert_eq!(registry.affinity(owner), Ok(IrqAffinity::Fixed(CpuId(0))));
+    assert!(ops.calls().is_empty(), "{:?}", ops.calls());
+    let source = irq(51);
+    let first = registry.request(source, shared(fixed)).unwrap();
+    registry.free(first).unwrap();
+    let next = registry
+        .request(source, shared(IrqPlacement::Default))
         .unwrap();
-
-    registry
-        .request(
-            irq(43),
-            count_request(&second)
-                .share_mode(ShareMode::Shared)
-                .affinity(IrqAffinity::Any)
-                .execution(IrqExecution::NonReentrant),
-        )
-        .unwrap();
+    assert_eq!(registry.affinity(next), Ok(ops.target(source)));
+    assert_eq!(ops.target(source), IrqAffinity::Any);
 
     let outcome = registry.dispatch(irq(43), CpuId(0), IrqOrigin::Kernel);
     assert!(outcome.handled);
-    assert_eq!(outcome.called, 2);
-    assert_eq!(first.load(Ordering::SeqCst), 1);
-    assert_eq!(second.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.called, 4);
+
+    registry
+        .request(irq(45), shared(IrqPlacement::Default))
+        .unwrap();
+    ops.clear_calls();
+    registry
+        .request(irq(45), shared(IrqPlacement::Default))
+        .unwrap();
+    for policy in [fixed, IrqPlacement::Prefer(CpuId(0))] {
+        assert_eq!(
+            registry.request(irq(45), shared(policy)),
+            Err(IrqError::Busy)
+        );
+    }
+    assert!(ops.calls().is_empty(), "{:?}", ops.calls());
 }
 
 #[test]
@@ -1535,11 +1707,11 @@ impl IrqOps for BlockingLineOps {
     }
 
     fn set_affinity(&self, irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-        let raw_irq = raw_irq(irq);
-        self.inner.calls.lock().unwrap().push(OpCall::SetAffinity {
-            irq: raw_irq,
-            affinity,
-        });
+        self.inner
+            .calls
+            .lock()
+            .unwrap()
+            .push(OpCall::SetAffinity { irq, affinity });
         Ok(())
     }
 

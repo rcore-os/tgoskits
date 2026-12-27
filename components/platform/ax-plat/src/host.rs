@@ -198,6 +198,10 @@ impl IrqIf for DummyIrq {
         Err(ax_plat::irq::IrqError::Unsupported)
     }
 
+    fn reachable_cpus(_irq: IrqId) -> Result<ax_plat::irq::CpuMask, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
     fn set_affinity(
         _irq: IrqId,
         _affinity: ax_plat::irq::IrqAffinity,

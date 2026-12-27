@@ -133,6 +133,15 @@ pub(super) fn set_lpi_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqError>
     })
 }
 
+pub(super) fn lpi_targets(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
+    with_lpi(irq, |provider| {
+        // Each published collection was matched to a real Redistributor.
+        crate::irq::CpuMask::try_from_cpus(
+            (0..provider.collection_targets.len()).map(crate::irq::CpuId),
+        )
+    })
+}
+
 pub(super) fn set_lpi_affinity(
     irq: IrqId,
     affinity: crate::irq::IrqAffinity,

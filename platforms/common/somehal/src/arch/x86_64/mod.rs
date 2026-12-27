@@ -90,6 +90,13 @@ fn probe_ioapic(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     Ok(())
 }
 
+// Both the IOAPIC redirection entry and the physical MSI address encode
+// an eight-bit destination, even when the local APIC uses x2APIC IDs.
+fn physical_destination(cpu: crate::irq::CpuId) -> Result<u8, IrqError> {
+    let id = someboot::smp::cpu_idx_to_id(cpu.0).ok_or(IrqError::InvalidCpu)?;
+    u8::try_from(id).map_err(|_| IrqError::InvalidCpu)
+}
+
 impl PlatOp for Plat {
     type ActiveIrq = ActiveIrq;
 
@@ -134,6 +141,25 @@ impl PlatOp for Plat {
         })
     }
 
+    fn reachable_cpus(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
+        if irq.domain == X86_LAPIC_DOMAIN || irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            return Err(IrqError::Unsupported);
+        }
+        if IOAPIC_INTC
+            .get()
+            .is_some_and(|(domain, _)| *domain == irq.domain)
+        {
+            crate::irq::with_intc_by_domain(irq.domain, |intc| intc.validate_irq(irq))?;
+        } else {
+            crate::irq::route::with_control_target(irq, msi::validate_irq)?;
+        }
+        crate::irq::CpuMask::try_from_cpus(
+            (0..someboot::smp::cpu_count())
+                .map(crate::irq::CpuId)
+                .filter(|&cpu| physical_destination(cpu).is_ok()),
+        )
+    }
+
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if irq.domain == X86_LAPIC_DOMAIN || irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return Err(IrqError::Unsupported);
@@ -151,12 +177,7 @@ impl PlatOp for Plat {
 
         let dest = match affinity {
             crate::irq::IrqAffinity::Any => 0,
-            crate::irq::IrqAffinity::Fixed(cpu) => {
-                let Some(apic_id) = someboot::smp::cpu_idx_to_id(cpu.0) else {
-                    return Err(IrqError::InvalidCpu);
-                };
-                u8::try_from(apic_id).map_err(|_| IrqError::InvalidCpu)?
-            }
+            crate::irq::IrqAffinity::Fixed(cpu) => physical_destination(cpu)?,
         };
         if set_ioapic_gsi_destination(irq.domain, irq.hwirq.0, dest)? {
             Ok(())

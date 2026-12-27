@@ -395,6 +395,10 @@ impl Interface for RiscvPlic {
         self.source_from_hwirq(hwirq).map(|_| ())
     }
 
+    fn reachable_cpus(&self, _hwirq: HwIrq) -> Result<rdif_intc::CpuMask, IrqError> {
+        self.contexts.bound_cpus()
+    }
+
     fn set_affinity(
         &mut self,
         hwirq: rdif_intc::HwIrq,

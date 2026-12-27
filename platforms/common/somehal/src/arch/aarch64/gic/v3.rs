@@ -203,6 +203,16 @@ pub fn irq_set_trigger(irq: IrqId, trigger: Trigger) -> Result<(), crate::irq::I
     )
 }
 
+pub(super) fn spi_targets(irq: IrqId) -> Result<crate::irq::CpuMask, crate::irq::IrqError> {
+    super::with_gic_line::<Gic, _>(irq, |gic| {
+        crate::irq::CpuMask::try_from_cpus((0..someboot::smp::cpu_count()).filter_map(|cpu| {
+            let affinity = affinity_from_mpidr(super::hardware_cpu_id(cpu).ok()?);
+            gic.collection_target_for_affinity(0, false, affinity)?;
+            Some(crate::irq::CpuId(cpu))
+        }))
+    })
+}
+
 pub fn irq_set_affinity(
     irq: IrqId,
     affinity: crate::irq::IrqAffinity,

@@ -104,6 +104,14 @@ mod tests {
     #[test]
     fn masked_affinity_selects_only_the_bound_context_on_enable() {
         let contexts = contexts();
+        assert_eq!(
+            contexts
+                .bound_cpus()
+                .unwrap()
+                .iter()
+                .collect::<alloc::vec::Vec<_>>(),
+            [CpuId(0), CpuId(2)]
+        );
         let source = NonZeroU32::new(1).unwrap();
         let mut state = SourceConfig::default();
         let mut registers = vec![0u32; 0x20_2008 / 4];

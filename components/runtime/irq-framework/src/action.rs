@@ -1,8 +1,12 @@
-use core::{cell::UnsafeCell, ptr, sync::atomic::AtomicBool};
+use core::{
+    cell::{Cell, UnsafeCell},
+    ptr,
+    sync::atomic::AtomicBool,
+};
 
 use crate::{
     AutoEnable, BoxedIrqHandler, ConcurrentBoxedIrqHandler, CpuId, CpuMask, IrqContext,
-    IrqExecution, IrqRequest, IrqReturn, IrqScope, types::IrqHandler,
+    IrqExecution, IrqPlacement, IrqRequest, IrqReturn, IrqScope, types::IrqHandler,
 };
 
 pub(crate) enum ActionHandler {
@@ -17,6 +21,9 @@ pub(crate) struct Action {
     pub(crate) id: u64,
     pub(crate) handler: ActionHandler,
     pub(crate) scope: IrqScope,
+    // Only the registry metadata lock may access the policy. Dispatch reads
+    // the enabled and detached flags, never this cell.
+    pub(crate) placement: Cell<IrqPlacement>,
     pub(crate) execution: IrqExecution,
     pub(crate) enabled: AtomicBool,
     pub(crate) detached: AtomicBool,
@@ -27,7 +34,7 @@ pub(crate) struct Action {
 
 // Boxed callbacks are owned by the registered action and only called after the
 // NonReentrant run guard succeeds, so the UnsafeCell is not mutably aliased by
-// framework dispatch.
+// framework dispatch. Placement and pending enables are metadata-lock local.
 unsafe impl Send for Action {}
 unsafe impl Sync for Action {}
 
@@ -47,6 +54,7 @@ impl Action {
             id,
             handler,
             scope: request.scope,
+            placement: Cell::new(request.placement),
             execution: request.execution,
             enabled: AtomicBool::new(request.auto_enable == AutoEnable::Yes),
             detached: AtomicBool::new(false),

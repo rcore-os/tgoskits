@@ -86,7 +86,7 @@ fn secondary_main(boot: SecondaryBoot) -> ! {
 | `boot::BootIf` | 发布启动参数、可选熵和初始文件系统。归档的读取、转移和释放分别有独立所有权 |
 | `mem::MemIf` | 给出内存范围、直接映射、内核地址空间、启动栈及缓存维护条件 |
 | `console::ConsoleIf` | 提供早期输出和输入，在串口接管失败时保持明确的所有权 |
-| `irq::IrqIf` | 区分陷阱向量、控制器本地编号、全局中断标识和固件中断来源 |
+| `irq::IrqIf` | 区分陷阱向量、控制器本地编号、全局中断标识和固件中断来源，提供只读的 `reachable_cpus` 和路由设置接口 |
 | `time::TimeIf` | 读取单调计数器，提供频率和单次定时事件 |
 | `init::InitIf` | 分开早期初始化和调度器可用后的硬件初始化 |
 | `cpu::CpuTopologyIf`、`power::PowerIf` | 解析处理器拓扑、释放从核、关机和复位 |
@@ -105,6 +105,34 @@ fn secondary_main(boot: SecondaryBoot) -> ! {
 `components/platform/ax-plat/src/irq.rs` 保留兼容域 `LEGACY_IRQ_DOMAIN`（0）、本地 APIC 域 `X86_LAPIC_DOMAIN`（1）和处理器本地域 `CPU_LOCAL_IRQ_DOMAIN`（`u16::MAX`）。外部控制器由 `somehal` 在探测时分配域号。相同类型的两个控制器可以各自拥有同一个来源号，因此调用方要保存完整的 `IrqId`。
 
 迁移已有平台时，设备从固件绑定解析出所属域。确实只能接受单实例的调用方用 `unique_domain` 并处理缺失及歧义。旧的外部控制器常量与枚举顺序均不能用来推断域号。域的注册和分发规则见 [SomeHAL](somehal.md)。
+
+### 全局中断选核
+
+设备在 `IrqRequest::placement` 中声明每个动作的约束，共享线路只保留一个硬件结果。`Registry::resolve_placement` 在硬件可达集合内排除未上线、被 housekeeping 排除或已关闭准入的 CPU。通过写入试探会改变禁用状态下的 PLIC 配置，共享检查失败时也会影响原使用者。因此 `IrqOps::reachable_cpus` 只读，平台写操作只接收 `IrqAffinity`。
+
+| 请求策略 | 首次注册 | 已有共享线路 |
+| --- | --- | --- |
+| `Default` | 无额外限制时保留平台默认路由。有 housekeeping 时先选合法默认核，再选最小合法编号 | 沿用已有结果 |
+| `Fixed(cpu)` | 越界、不可达或策略禁止返回 `InvalidCpu`，未上线或关闭准入返回 `CpuOffline` | 只接受同一固定目标 |
+| `Prefer(cpu)` | 首选、合法默认核、最小合法编号，始终选一个 CPU | 沿用已有固定目标，遇到 `Any` 返回 `Busy` |
+
+`Descriptor::shared_target` 先检查作用域、共享模式、硬中断执行方式和固定目标。共享追加不编程目标。可从 `irq_affinity(handle)` 读取线路的生效值。Timer 和 IPI 使用 `IrqScope::PerCpu`，附加全局选核要求会被拒绝。
+
+`ax_runtime::interrupt_bootstrap` 在主核登记由实际启动上限确定的 CPU 集合。若禁用注册的 `Prefer` 仅能到达尚未启动的次核，框架可先配置已屏蔽线路。此时 `enable_irq` 记录使能意图，只有选定目标进入 `Registry::cpu_online` 才开放投递。等待期间的禁用和释放会取消使能。严格固定请求和运行期已关闭准入的 CPU 不适用此规则。
+
+### 硬件可达性
+
+`somehal::irq::reachable_cpus` 与写入共用控制器身份和目标编码。控制路径按完整 `IrqId` 校验，运行期 MSI 叶通过 `with_control_target` 固定当前映射。硬件检查只在控制面发生，不进入分发路径。
+
+| 后端 | 可达性依据 |
+| --- | --- |
+| RISC-V PLIC | 每实例冻结的 `CpuEndpoints` 中已绑定的逻辑下标，硬件 context 序号只用于控制器操作 |
+| RISC-V AIA | `AplicMsiRoutes` 的来源范围和各 IMSIC 文件的目标编码。已投递消息仍受 APLIC 的迁移限制 |
+| ARM GIC | GICv2 已发现的目标位、GICv3 MPIDR 对应的 Redistributor，LPI 使用 ITS 已验证的 collection |
+| x86 IOAPIC 和 MSI | 所属 GSI 或已分配的向量，物理 APIC ID 必须能编码为 8 位 |
+| LoongArch | PCH 的冻结父路由及 EIOINTC、LIOINTC 当前实际开放的单核级联 |
+
+无法证明单核路由时返回 `Unsupported`。构造 `CpuMask` 时，`try_from_cpus` 对每个逻辑下标检查 128 位边界。改变控制器拓扑后，可在 `irq-framework/tests/std_sim.rs` 验证约束和写入次数，再用对应架构的 QEMU 验证真实投递。
 
 ### 2.2 处理器接口
 

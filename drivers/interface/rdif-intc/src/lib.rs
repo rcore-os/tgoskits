@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::ops::{Deref, DerefMut};
 
-pub use irq_framework::{CpuId, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId};
+pub use irq_framework::{CpuId, CpuMask, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId};
 pub use rdif_base::{
     DriverGeneric, KError, io,
     irq::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, IrqConfig, Trigger},
@@ -127,6 +127,13 @@ pub trait Interface: DriverGeneric {
         Err(IrqError::Unsupported)
     }
 
+    /// Reports individually programmable logical targets without changing
+    /// registers or cached configuration. Platform-owned encodings are
+    /// resolved by the platform instead.
+    fn reachable_cpus(&self, _hwirq: HwIrq) -> Result<CpuMask, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
     /// Applies a routing preference this controller can encode by itself.
     ///
     /// Controllers whose target encoding depends on platform-owned CPU
@@ -218,6 +225,12 @@ impl Intc {
             return Err(IrqError::InvalidIrq);
         }
         self.inner.validate_irq(irq.hwirq)
+    }
+
+    /// Reads target capabilities only for a validated line of this instance.
+    pub fn reachable_cpus(&self, irq: IrqId) -> Result<CpuMask, IrqError> {
+        self.validate_irq(irq)?;
+        self.inner.reachable_cpus(irq.hwirq)
     }
 
     /// Routes `irq` through this controller using the requested affinity.
@@ -370,6 +383,10 @@ mod tests {
             }
         }
 
+        fn reachable_cpus(&self, _hwirq: HwIrq) -> Result<CpuMask, IrqError> {
+            Ok(CpuMask::from_cpu(CpuId(3)))
+        }
+
         fn set_enabled(&mut self, _hwirq: HwIrq, _enabled: bool) -> Result<(), IrqError> {
             self.enable_calls += 1;
             Ok(())
@@ -387,6 +404,7 @@ mod tests {
         let mut intc = Intc::new(IrqDomainId(11), RecordingIntc::new(HwIrq(5)));
         let foreign = IrqId::new(IrqDomainId(12), HwIrq(5));
 
+        assert_eq!(intc.reachable_cpus(foreign), Err(IrqError::InvalidIrq));
         assert_eq!(intc.validate_irq(foreign), Err(IrqError::InvalidIrq));
         assert_eq!(intc.set_enabled(foreign, true), Err(IrqError::InvalidIrq));
         assert_eq!(
@@ -402,6 +420,10 @@ mod tests {
         let mut intc = Intc::new(IrqDomainId(11), RecordingIntc::new(HwIrq(5)));
         let unsupported_line = IrqId::new(IrqDomainId(11), HwIrq(6));
 
+        assert_eq!(
+            intc.reachable_cpus(unsupported_line),
+            Err(IrqError::InvalidIrq)
+        );
         assert_eq!(
             intc.set_enabled(unsupported_line, true),
             Err(IrqError::InvalidIrq)
@@ -419,6 +441,7 @@ mod tests {
         let mut intc = Intc::new(IrqDomainId(11), RecordingIntc::new(HwIrq(5)));
         let irq = IrqId::new(IrqDomainId(11), HwIrq(5));
 
+        assert_eq!(intc.reachable_cpus(irq), Ok(CpuMask::from_cpu(CpuId(3))));
         intc.set_enabled(irq, true).unwrap();
         intc.set_affinity(irq, IrqAffinity::Fixed(CpuId(3)))
             .unwrap();
@@ -434,6 +457,7 @@ mod tests {
         let mut intc = Intc::new(IrqDomainId(11), MockIntc { hwirq: HwIrq(5) });
         let irq = IrqId::new(IrqDomainId(11), HwIrq(5));
 
+        assert_eq!(intc.reachable_cpus(irq), Err(IrqError::Unsupported));
         assert_eq!(
             intc.set_affinity(irq, IrqAffinity::Fixed(CpuId(0))),
             Err(IrqError::Unsupported)

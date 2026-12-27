@@ -1,7 +1,7 @@
 //! Hardware interrupt controller interface.
 
 pub use irq_framework::{
-    AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, HwIrq, IrqAffinity,
+    AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, CpuMask, HwIrq, IrqAffinity,
     IrqDomainId, IrqError, IrqId, IrqOrigin, IrqSource, IrqTrigger, TrapVector,
 };
 /// Full electrical trigger semantics of a physical interrupt controller.
@@ -60,6 +60,9 @@ pub trait IrqIf {
 
     /// Configures the trigger mode of the given IRQ.
     fn set_trigger(irq: IrqId, trigger: IrqTrigger) -> Result<(), IrqError>;
+
+    /// Reads the logical CPUs addressable by this controller without routing.
+    fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError>;
 
     /// Routes a global IRQ to a fixed CPU when supported.
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError>;

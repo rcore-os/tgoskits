@@ -82,6 +82,11 @@ impl<T> CpuEndpoints<T> {
 
 #[cfg(any(test, target_arch = "riscv64"))]
 impl<T> CpuEndpoints<T> {
+    /// Converts bound logical indices, never hardware context ordinals.
+    pub(crate) fn bound_cpus(&self) -> Result<super::CpuMask, super::IrqError> {
+        super::CpuMask::try_from_cpus(self.iter().map(|(cpu, _)| super::CpuId(cpu)))
+    }
+
     /// Returns whether at least one slot holds an endpoint.
     ///
     /// A table sized for the logical CPU count can still have every slot
@@ -118,6 +123,17 @@ mod tests {
         let table = builder.freeze();
         assert_eq!(table.len(), 2);
         assert!(table.get(2).is_none());
+    }
+
+    #[test]
+    fn sparse_mask_rejects_an_unrepresentable_endpoint() {
+        let mut builder = CpuEndpointsBuilder::new(super::super::CpuMask::CAPACITY + 1);
+        builder.bind(1, 7).unwrap();
+        builder.bind(super::super::CpuMask::CAPACITY, 3).unwrap();
+        assert_eq!(
+            builder.freeze().bound_cpus(),
+            Err(super::super::IrqError::InvalidCpu)
+        );
     }
 
     #[test]

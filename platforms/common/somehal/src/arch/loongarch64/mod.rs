@@ -152,7 +152,7 @@ impl PlatOp for Plat {
         }
     }
 
-    fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
+    fn reachable_cpus(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return Err(IrqError::Unsupported);
         }
@@ -160,15 +160,26 @@ impl PlatOp for Plat {
             return Err(IrqError::InvalidIrq);
         }
         crate::irq::validate_controller_irq(irq)?;
-        // The EIOINTC driver routes every external vector group to CPU0
-        // (`REG_ROUTE` bytes select bit 0), and LIOINTC only exposes CPU0 as
-        // its route bit. CPU0 is therefore the controller's actual single
-        // destination, not a silently accepted arbitrary target. `Any` means
-        // "keep that fixed set"; any other CPU is reported unsupported.
-        match affinity {
-            crate::irq::IrqAffinity::Any | crate::irq::IrqAffinity::Fixed(CpuId(0)) => Ok(()),
-            crate::irq::IrqAffinity::Fixed(_) => Err(IrqError::Unsupported),
+        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::LoongArchPchPic) {
+            let parent = parent_irq_for_leaf(irq).ok_or(IrqError::InvalidIrq)?;
+            crate::irq::validate_controller_irq(parent)?;
         }
+        // EIOINTC REG_ROUTE and LIOINTC both select hardware core zero.
+        // Only the primary CPU has the corresponding cascade enabled.
+        if someboot::smp::cpu_idx_to_id(0) != Some(0) {
+            return Err(IrqError::Unsupported);
+        }
+        Ok(crate::irq::CpuMask::from_cpu(CpuId(0)))
+    }
+
+    fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
+        let targets = Self::reachable_cpus(irq)?;
+        if let crate::irq::IrqAffinity::Fixed(cpu) = affinity
+            && !targets.contains(cpu)
+        {
+            return Err(IrqError::InvalidCpu);
+        }
+        Ok(())
     }
 
     fn send_ipi(irq: IrqId, target: crate::irq::IpiTarget) -> Result<(), IrqError> {
