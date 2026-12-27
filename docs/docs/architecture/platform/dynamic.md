@@ -105,9 +105,13 @@ sequenceDiagram
 
 `generic_timer.rs` 实现 `TimeIf`，提供计数、频率、稳定性和单次定时器操作。`ax-time` 负责将计数换算为时间。运行时在选择调度时钟时会使用计数器的稳定性。
 
-`irq.rs` 通过 `somehal::irq::begin_irq` 把陷阱向量解析为带中断域的 `IrqId`。普通中断由 `ax_irq::dispatch_irq_on` 分发。处理器间中断由 `ax_irq::dispatch_ipi_irq_on` 先确认控制器，再处理共享通知和跨核请求。控制器本次中断的完成责任由活动中断凭证持有。
+`platforms/axplat-dyn/src/irq.rs` 的 `InterruptController::handle` 调用 `somehal::irq::handle_irq(vector.0, dispatch)`。控制器先认领中断，平台在回调中用 `ActiveIrq::id()` 取得最终逻辑线路。普通投递走 `dispatch_irq_on`，IPI 通过 `dispatch_ipi_irq_on` 先确认物理通知，再调用逻辑处理器。硬件完成后才释放路由引用。LoongArch 的客户机注入仍在宿主未处理后执行。
 
-启用虚拟化后，RISC-V 会先检查外部中断是否已交给客户机。LoongArch64 对宿主未处理且允许转发的中断查询客户机路由。每个后端保留自身的中断域和完成时机。
+`IrqIf::reachable_cpus` 返回硬件能单独寻址的 CPU 集合。`global_state` 返回可恢复的目标和使能状态。注册、迁移和独占租约共用同一描述符，只有平台适配器能把目标提交给 `somehal`。`resolve_percpu` 在 AArch64 校验 GIC 域，其他架构使用处理器本地域。`send_ipi` 复核目标已上线后交给对应后端。
+
+### RISC-V 物理中断转交
+
+启用 `hv` 后，`ActiveIrq::forward_external` 可以移交来自 PLIC 或 APLIC/IMSIC 的认领。`irq/riscv64_hv.rs` 只维护一组 `HOST_EXTERNAL_CLAIMS`。`HostClaimSlot` 校验完整 `IrqId`、接收核、绑定身份和认领代际。客户机接收后，由 EOI 或停机排空负责归还。若 AxVM 拒收已签发的令牌，平台在本地完成认领，硬件失败时由原槽保留重试责任。控制和失败恢复见[中断事务](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/irq-control.md)。
 
 ## 设备发现
 

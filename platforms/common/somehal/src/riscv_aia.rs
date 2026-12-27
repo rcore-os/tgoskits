@@ -6,6 +6,9 @@ use riscv_aia_driver::{Aplic, AplicSource, ImsicIdentity, MsiTarget, SourceMode}
 
 use crate::irq::{HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId};
 
+mod guest;
+use guest::GuestSource;
+
 pub(crate) struct ImsicTopology {
     pub(crate) num_ids: usize,
     pub(crate) target_by_cpu: crate::irq::endpoint::CpuEndpoints<u32>,
@@ -111,6 +114,7 @@ impl SourceState {
 pub(crate) struct AplicState<'a> {
     registers: Aplic<'a>,
     sources: Vec<SourceState>,
+    owners: Vec<GuestSource>,
 }
 
 impl<'a> AplicState<'a> {
@@ -122,6 +126,7 @@ impl<'a> AplicState<'a> {
         Self {
             registers,
             sources: vec![SourceState::Unconfigured(default); usable_sources + 1],
+            owners: vec![GuestSource::Free; usable_sources + 1],
         }
     }
 
@@ -136,6 +141,7 @@ impl<'a> AplicState<'a> {
         hwirq: HwIrq,
     ) -> Result<crate::irq::CpuMask, IrqError> {
         let source = routes.checked_source(hwirq)?;
+        self.check_host(source)?;
         match self.sources[source.get() as usize] {
             SourceState::Enabled(config) | SourceState::Masked(config) => {
                 // Masking the APLIC cannot recall an outstanding IMSIC message.
@@ -170,6 +176,7 @@ impl<'a> AplicState<'a> {
         source: AplicSource,
         trigger: Option<Trigger>,
     ) -> Result<(), IrqError> {
+        self.check_host(source)?;
         let index = source.get() as usize;
         let state = self.sources[index];
         let mut config = state.config();
@@ -193,6 +200,7 @@ impl<'a> AplicState<'a> {
         source: AplicSource,
         affinity: IrqAffinity,
     ) -> Result<(), IrqError> {
+        self.check_host(source)?;
         let index = source.get() as usize;
         let state = self.sources[index];
         let target = routes.target(source, affinity)?;
@@ -230,6 +238,7 @@ impl<'a> AplicState<'a> {
         routes: &AplicMsiRoutes<'_>,
         source: AplicSource,
     ) -> Result<(), IrqError> {
+        self.check_host(source)?;
         let index = source.get() as usize;
         let state = self.sources[index];
         let config = state.config();
@@ -252,7 +261,13 @@ impl<'a> AplicState<'a> {
         Ok(())
     }
 
-    pub(crate) fn disable(&mut self, source: AplicSource) {
+    pub(crate) fn disable_host(&mut self, source: AplicSource) -> Result<(), IrqError> {
+        self.check_host(source)?;
+        self.disable(source);
+        Ok(())
+    }
+
+    fn disable(&mut self, source: AplicSource) {
         let index = source.get() as usize;
         if let SourceState::Enabled(config) = self.sources[index] {
             self.registers
@@ -268,25 +283,33 @@ impl<'a> AplicState<'a> {
         config: SourceConfig,
         target: MsiTarget,
     ) -> Result<(), IrqError> {
-        // An inactive source ignores target writes (AIA 4.5.16). Verify
-        // SOURCECFG while delivery for the source is still masked.
-        let result = self
-            .registers
-            .set_source_mode(source, config.mode)
-            .and_then(|()| self.registers.set_target(source, target))
-            .and_then(|()| self.resample_level(source, config.mode));
-        if let Err(error) = result {
+        if let Err(error) = self.program(source, config, target) {
             let retry = match self.sources[source.get() as usize] {
                 SourceState::Unconfigured(_) => config,
                 state => state.config(),
             };
             self.invalidate_config(source, retry)?;
-            return Err(match error {
-                riscv_aia_driver::Error::SourceModeRejected => IrqError::Unsupported,
-                _ => IrqError::Controller,
-            });
+            return Err(error);
         }
         Ok(())
+    }
+
+    fn program(
+        &mut self,
+        source: AplicSource,
+        config: SourceConfig,
+        target: MsiTarget,
+    ) -> Result<(), IrqError> {
+        // An inactive source ignores target writes (AIA 4.5.16). Verify
+        // SOURCECFG while delivery for the source is still masked.
+        self.registers
+            .set_source_mode(source, config.mode)
+            .and_then(|()| self.registers.set_target(source, target))
+            .and_then(|()| self.resample_level(source, config.mode))
+            .map_err(|error| match error {
+                riscv_aia_driver::Error::SourceModeRejected => IrqError::Unsupported,
+                _ => IrqError::Controller,
+            })
     }
 
     fn invalidate_config(
@@ -294,14 +317,13 @@ impl<'a> AplicState<'a> {
         source: AplicSource,
         retry: SourceConfig,
     ) -> Result<(), IrqError> {
+        let reset = self.registers.set_source_mode(source, SourceMode::Inactive);
         let state = &mut self.sources[source.get() as usize];
         *state = match state {
-            SourceState::Unconfigured(_) => SourceState::Unconfigured(retry),
+            SourceState::Unconfigured(_) if reset.is_ok() => SourceState::Unconfigured(retry),
             _ => SourceState::RestorePending(retry),
         };
-        self.registers
-            .set_source_mode(source, SourceMode::Inactive)
-            .map_err(|_| IrqError::Controller)
+        reset.map_err(|_| IrqError::Controller)
     }
 
     fn resample_level(
@@ -317,6 +339,12 @@ impl<'a> AplicState<'a> {
     }
 
     pub(crate) fn complete(&mut self, source: AplicSource) {
+        if matches!(
+            self.owners[source.get() as usize],
+            GuestSource::Deferred | GuestSource::Retired { .. }
+        ) {
+            return;
+        }
         if let SourceState::Enabled(config) | SourceState::Masked(config) =
             self.sources[source.get() as usize]
         {
@@ -326,7 +354,7 @@ impl<'a> AplicState<'a> {
     }
 }
 
-fn source_mode(trigger: Trigger) -> Result<SourceMode, IrqError> {
+pub(crate) fn source_mode(trigger: Trigger) -> Result<SourceMode, IrqError> {
     match trigger {
         Trigger::EdgeRising => Ok(SourceMode::EdgeRising),
         Trigger::EdgeFailling => Ok(SourceMode::EdgeFalling),
@@ -485,6 +513,92 @@ mod tests {
         assert_eq!(completed[SETIPNUM], 1);
         completed[SETIPNUM] = MARKER;
         assert_eq!(completed, [MARKER; WINDOW_WORDS]);
+    }
+
+    #[test]
+    fn guest_batch_retries_failed_deactivation_before_reuse() {
+        use rdif_intc::IrqTranslation;
+
+        let files = files();
+        let routes = AplicMsiRoutes::new(IrqDomainId(5), 80, &files);
+        let first = routes.checked_source(HwIrq(1)).unwrap();
+        let second = routes.checked_source(HwIrq(2)).unwrap();
+        let plan = routes
+            .plan_guest(
+                &[
+                    IrqTranslation::with_trigger(routes.irq_id(first), Trigger::EdgeRising),
+                    IrqTranslation::with_trigger(routes.irq_id(second), Trigger::LevelLow),
+                ],
+                1,
+            )
+            .unwrap();
+        let mut failed = [MARKER; WINDOW_WORDS];
+        let mut reset = [MARKER; WINDOW_WORDS];
+        let mut armed = [MARKER; WINDOW_WORDS];
+        let mut deferred = [MARKER; WINDOW_WORDS];
+        let mut retired = [MARKER; WINDOW_WORDS];
+        {
+            let base = NonNull::from(&mut failed).cast();
+            // SAFETY: this aligned array is the exclusive register window.
+            // Its one-source capability rejects both programming and clearing
+            // the second source of the otherwise valid two-source plan.
+            let limited = unsafe { Aplic::new(base, 0x4000, 1) }.unwrap();
+            let mut state = AplicState::new(limited, routes.usable_sources);
+            assert_eq!(
+                state.reserve_guest(first, || Err::<(), _>(IrqError::NoMemory)),
+                Err(IrqError::NoMemory)
+            );
+            state.reserve_guest(first, || Ok(())).unwrap();
+            state.reserve_guest(second, || Ok(())).unwrap();
+            assert_eq!(state.activate_guest(&plan), Err(IrqError::Controller));
+            assert_eq!(state.retire_guest(second), Err(IrqError::Controller));
+            assert_eq!(state.release_guest(second, || Ok(())), Err(IrqError::Busy));
+            assert_eq!(state.disable_host(second), Err(IrqError::Busy));
+            state.retire_guest(first).unwrap();
+            state.release_guest(first, || Ok(())).unwrap();
+
+            state.registers = registers(&mut reset);
+            state.retire_guest(second).unwrap();
+            state.release_guest(second, || Ok(())).unwrap();
+            state.registers = registers(&mut armed);
+            state.reserve_guest(first, || Ok(())).unwrap();
+            state.reserve_guest(second, || Ok(())).unwrap();
+            state.activate_guest(&plan).unwrap();
+            assert_eq!(state.disable_host(first), Err(IrqError::Busy));
+            assert!(state.defer_guest(second));
+            state.registers = registers(&mut deferred);
+            assert!(state.finish_guest(second));
+            assert!(!state.finish_guest(second));
+            assert!(state.defer_guest(first));
+            state.retire_guest(first).unwrap();
+            state.registers = registers(&mut retired);
+            assert!(state.consume_masked_msi(first));
+            assert_eq!(
+                state.release_guest(first, || panic!("claim still live")),
+                Err(IrqError::Busy)
+            );
+            assert!(state.finish_guest(first));
+            assert_eq!(
+                state.release_guest(first, || Err(IrqError::Controller)),
+                Err(IrqError::Controller)
+            );
+            state.release_guest(first, || Ok(())).unwrap();
+            assert_eq!(state.check_guest(first), Err(IrqError::Busy));
+            assert_eq!(state.enable(&routes, first), Err(IrqError::Busy));
+            state.retire_guest(second).unwrap();
+            state.release_guest(second, || Ok(())).unwrap();
+        }
+        assert_eq!(failed[1], SourceMode::Inactive as u32);
+        assert_eq!(failed[SETIENUM], MARKER, "failed group exposed its prefix");
+        assert_eq!(reset[2], SourceMode::Inactive as u32);
+        assert_eq!(armed[2], SourceMode::LevelLow as u32);
+        assert_eq!(armed[TARGET_1 + 1], (2 << 18) | 2);
+        assert_eq!(deferred[SETIPNUM], 2, "EOI must resample the level");
+        assert_eq!(deferred[SETIENUM], 2);
+        assert_eq!(
+            retired[SETIENUM], MARKER,
+            "late EOI rearmed a retired source"
+        );
     }
 
     #[test]

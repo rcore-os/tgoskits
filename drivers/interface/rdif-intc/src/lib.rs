@@ -15,6 +15,16 @@ pub use rdif_base::{
     irq::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, IrqConfig, Trigger},
 };
 
+/// What the guest can access in addition to an interrupt input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuestIrqUse {
+    /// The host owns the device throughout and can quiesce its interrupt.
+    InterruptOnly,
+    /// The guest can drive a physical device. Masking does not prove DMA
+    /// has stopped, so an activated source must stay isolated until reset.
+    AssignedDevice,
+}
+
 /// Resolved interrupt identifier and optional controller-specific trigger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IrqTranslation {

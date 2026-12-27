@@ -1284,6 +1284,7 @@ dependencies = [
  "ax-sync",
  "irq-framework",
  "log",
+ "rdif-intc",
 ]
 
 [[package]]
@@ -2157,7 +2158,6 @@ dependencies = [
  "fdt-raw",
  "irq-framework",
  "log",
- "loom",
  "mmio-api",
  "page-table-generic",
  "paste",

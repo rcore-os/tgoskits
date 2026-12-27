@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod aia;
+pub(crate) mod guest;
 mod irq;
 mod plic;
 
@@ -17,15 +18,7 @@ use crate::irq_routing::{
 /// RISC-V platform operations used by the generic IRQ framework.
 pub struct Plat;
 
-/// Opaque owner of one real PLIC hardware completion.
-///
-/// Only the external-interrupt claim path constructs it; the wrapper in
-/// [`crate::irq`] exposes nothing but the host IRQ identity.
-pub(crate) type PlicClaimGuard = plic::PlicClaim;
-
-pub(crate) fn take_plic_claim(active: &mut irq::ActiveIrq) -> Option<PlicClaimGuard> {
-    active.take_plic_claim()
-}
+pub(crate) use irq::ExternalIrqClaim;
 
 fn cpu_hart_from_intc(
     intc: rdrive::probe::fdt::NodeType<'_>,
@@ -119,7 +112,7 @@ impl PlatOp for Plat {
     }
 
     fn active_irq_is_guest_forwardable(active: &Self::ActiveIrq) -> bool {
-        active.has_plic_claim()
+        active.is_external()
     }
 
     fn acknowledge_ipi(_active: &mut Self::ActiveIrq) {

@@ -3,12 +3,28 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use ax_lazyinit::OnceLock;
-use ax_plat::irq as platform;
 use irq_framework::{
     CpuId, CpuMask, DeferredActivation, IrqAffinity, IrqContext, IrqError, IrqFault, IrqHandle,
     IrqId, IrqLineState, IrqOps, IrqOrigin, IrqOutcome, IrqPlacement, IrqRequest, IrqReturn,
     IrqScope, IrqStatus, Registry, ShareMode, ThreadedIrq, ThreadedRoute,
 };
+
+#[cfg(any(target_arch = "riscv64", test))]
+pub mod riscv64_hv;
+
+cfg_select! {
+    all(
+        target_arch = "riscv64",
+        feature = "host-test",
+        not(target_os = "none")
+    ) => {
+        pub mod host;
+        use host as platform;
+    }
+    _ => {
+        use ax_plat::irq as platform;
+    }
+}
 
 /// Raw synchronous cross-CPU call used by the IRQ registry.
 pub type RunOnCpuSync = unsafe fn(usize, unsafe fn(*mut ()), *mut ()) -> Result<(), IrqError>;
@@ -116,7 +132,14 @@ impl IrqOps for PlatIrqOps {
         unsafe { run_on_cpu_sync(cpu.0, f, arg) }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "riscv64",
+            feature = "host-test",
+            not(target_os = "none")
+        )
+    ))]
     fn synchronize_entry(&self, irq: IrqId, cpu: CpuId) -> Result<(), IrqError> {
         platform::synchronize_entry(irq, cpu)
     }

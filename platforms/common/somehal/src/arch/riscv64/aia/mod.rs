@@ -2,4 +2,5 @@
 mod aplic;
 mod imsic;
 
-pub(super) use aplic::{AplicClaim, AplicController};
+pub(crate) use aplic::AplicClaim;
+pub(super) use aplic::{AplicController, RiscvAplic};

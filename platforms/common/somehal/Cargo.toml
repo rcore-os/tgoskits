@@ -80,6 +80,7 @@ aarch64-cpu.workspace = true
 arm-gic-driver = {workspace = true, features = ["rdif"]}
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
+ax-irq.workspace = true
 ax-riscv-plic = { workspace = true, features = ["alloc"] }
 riscv-aia-driver.workspace = true
 riscv.workspace = true

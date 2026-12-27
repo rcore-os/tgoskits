@@ -13,11 +13,6 @@ use trait_ffi::def_extern_trait;
 pub mod loongarch64_hv;
 #[cfg(target_arch = "loongarch64")]
 pub use loongarch64_hv::LoongArchHvIrqIf;
-#[cfg(target_arch = "riscv64")]
-pub mod riscv64_hv;
-#[cfg(target_arch = "riscv64")]
-pub use riscv64_hv::RiscvHvIrqIf;
-
 /// Compatibility IRQ domain used while non-domainized platforms migrate.
 pub const LEGACY_IRQ_DOMAIN: IrqDomainId = IrqDomainId(0);
 

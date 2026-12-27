@@ -14,8 +14,10 @@ use crate::{
 };
 
 mod drain;
+mod lease;
 mod lines;
 mod recovery;
+pub use lease::GlobalIrqReservation;
 use recovery::{Rollback, UndoAction};
 
 /// A control reservation pins CPUs independently of dispatch admission.
@@ -52,26 +54,25 @@ pub(super) struct Transaction<'a, O: IrqOps> {
 }
 
 impl<O: IrqOps> Registry<O> {
-    pub(super) fn reserve_registration(
+    pub(super) fn reserve_line(
         &self,
-        handle: IrqHandle,
-        request: &IrqRequest,
+        irq: IrqId,
+        scope: IrqScope,
         plan: &Placement,
+        validate: impl Fn(&super::RegistryState) -> Result<(), IrqError>,
     ) -> Result<Transaction<'_, O>, IrqError> {
         loop {
-            let mut spare = self.prepare_capacity(handle.irq)?;
+            let mut spare = self.prepare_capacity(irq)?;
             let reserved = self.with_state(|state| {
-                if state.shared_target(handle.irq, request)? != plan.shared {
-                    return Err(IrqError::Busy);
-                }
-                let target = if request.scope == IrqScope::Global {
+                validate(state)?;
+                let target = if scope == IrqScope::Global {
                     self.resolve_placement(state, plan)?
                 } else {
                     IrqAffinity::Any
                 };
-                let fresh = state.get(handle.irq).is_none();
-                Ok::<_, IrqError>(state.insert_descriptor(handle.irq, &mut spare).map(|desc| {
-                    let mut tx = Transaction::begin(self, desc, request.scope, target);
+                let fresh = state.get(irq).is_none();
+                Ok::<_, IrqError>(state.insert_descriptor(irq, &mut spare).map(|desc| {
+                    let mut tx = Transaction::begin(self, desc, scope, target);
                     tx.undo.fresh = fresh;
                     tx
                 }))

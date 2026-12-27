@@ -21,19 +21,124 @@ impl IrqSaveLock for Gate {
     }
 }
 
+// Host actions are counted by the IRQ registry. This state records only
+// controller use that outlives an action and blocks direct host writes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Owner {
+    #[default]
+    Free,
+    Host,
+    Reserved,
+    Activating,
+    Guest(rdif_intc::GuestIrqUse),
+    Retired,
+}
+
 /// Hardware selection accepted by the device. Logical policy stays with the
 /// IRQ registry. A masked line keeps its target for the next explicit enable.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SourceConfig {
+    owner: Owner,
     target: Option<PlicContextId>,
     enabled: bool,
 }
 
 impl SourceConfig {
+    pub(crate) fn check_host(&self) -> Result<(), IrqError> {
+        match self.owner {
+            Owner::Free | Owner::Host => Ok(()),
+            _ => Err(IrqError::Busy),
+        }
+    }
+
+    pub(crate) fn configure_host(&mut self) -> Result<(), IrqError> {
+        self.check_host()?;
+        self.owner = Owner::Host;
+        Ok(())
+    }
+
+    pub(crate) fn check_guest(&self) -> Result<(), IrqError> {
+        if self.owner != Owner::Free {
+            return Err(IrqError::Busy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_guest<T>(
+        &mut self,
+        bind: impl FnOnce() -> Result<T, IrqError>,
+    ) -> Result<T, IrqError> {
+        self.check_guest()?;
+        let slot = bind()?;
+        self.owner = Owner::Reserved;
+        Ok(slot)
+    }
+
+    pub(crate) fn check_reserved(&self) -> Result<(), IrqError> {
+        if self.owner == Owner::Reserved {
+            Ok(())
+        } else {
+            Err(IrqError::Busy)
+        }
+    }
+
+    pub(crate) fn release_guest(
+        &mut self,
+        unbind: impl FnOnce() -> Result<(), IrqError>,
+    ) -> Result<(), IrqError> {
+        let next = match self.owner {
+            Owner::Reserved => Owner::Free,
+            Owner::Retired => Owner::Retired,
+            _ => return Err(IrqError::Busy),
+        };
+        unbind()?;
+        self.owner = next;
+        Ok(())
+    }
+
+    // Do not overwrite the inactive host selection. During the lease the
+    // actual receiver is the one reserved by the registry and committed
+    // below. A failed write may have reached the device and needs a mask.
+    pub(crate) fn activate_guest(
+        &mut self,
+        port: &PlicPort<Gate>,
+        source: NonZeroU32,
+        target: PlicContextId,
+    ) -> Result<(), IrqError> {
+        self.check_reserved()?;
+        self.owner = Owner::Activating;
+        port.configure_source(source, &[target])
+            .map_err(controller_error)
+    }
+
+    pub(crate) fn commit_guest(&mut self, usage: rdif_intc::GuestIrqUse) {
+        debug_assert!(self.owner == Owner::Activating);
+        self.owner = Owner::Guest(usage);
+    }
+
+    pub(crate) fn mask_guest(
+        &mut self,
+        port: &PlicPort<Gate>,
+        source: NonZeroU32,
+    ) -> Result<(), IrqError> {
+        let next = match self.owner {
+            Owner::Reserved | Owner::Retired => return Ok(()),
+            Owner::Activating | Owner::Guest(rdif_intc::GuestIrqUse::InterruptOnly) => {
+                Owner::Reserved
+            }
+            Owner::Guest(rdif_intc::GuestIrqUse::AssignedDevice) => Owner::Retired,
+            _ => return Err(IrqError::Busy),
+        };
+        port.disable_source(source).map_err(controller_error)?;
+        self.owner = next;
+        Ok(())
+    }
+
     pub(crate) fn snapshot(
         &self,
         contexts: &CpuEndpoints<PlicContextId>,
     ) -> Result<crate::irq::IrqLineState, IrqError> {
+        self.check_host()?;
         let affinity = match self.target {
             None => IrqAffinity::Any,
             Some(target) => {
@@ -57,6 +162,7 @@ impl SourceConfig {
         contexts: &CpuEndpoints<PlicContextId>,
         affinity: IrqAffinity,
     ) -> Result<(), IrqError> {
+        self.check_host()?;
         let target = match affinity {
             IrqAffinity::Any if contexts.has_bound() => None,
             IrqAffinity::Any => return Err(IrqError::Controller),
@@ -80,9 +186,11 @@ impl SourceConfig {
         source: NonZeroU32,
         enabled: bool,
     ) -> Result<(), IrqError> {
+        self.check_host()?;
         if enabled {
             port.configure_source(source, self.targets(port))
                 .map_err(controller_error)?;
+            self.owner = Owner::Host;
         } else {
             port.disable_source(source).map_err(controller_error)?;
         }
@@ -204,6 +312,63 @@ mod tests {
         });
         assert_eq!(registers[0x2000 / 4], 2);
         assert_eq!(registers[0x2100 / 4], 2);
+    }
+
+    #[test]
+    fn a_drained_lease_restores_only_interrupt_only_routes() {
+        use rdif_intc::GuestIrqUse;
+
+        let contexts = contexts();
+        let source = NonZeroU32::new(1).unwrap();
+        let target = *contexts.get(2).unwrap();
+        let mut registers = vec![0u32; 0x20_2008 / 4];
+        with_port(&mut registers, &contexts, |port| {
+            let mut state = SourceConfig::default();
+            state
+                .set_affinity(port, source, &contexts, IrqAffinity::Fixed(CpuId(0)))
+                .unwrap();
+            let old = state.snapshot(&contexts).unwrap();
+            assert_eq!(
+                state.reserve_guest(|| Err::<(), _>(IrqError::NoMemory)),
+                Err(IrqError::NoMemory)
+            );
+            assert_eq!(state.snapshot(&contexts), Ok(old));
+            // An uncommitted prefix of a failed group must be reversible.
+            state.reserve_guest(|| Ok(())).unwrap();
+            state.activate_guest(port, source, target).unwrap();
+            assert_eq!(
+                state.release_guest(|| panic!("not masked")),
+                Err(IrqError::Busy)
+            );
+            state.mask_guest(port, source).unwrap();
+            state.release_guest(|| Ok(())).unwrap();
+            assert_eq!(state.snapshot(&contexts), Ok(old));
+
+            for usage in [GuestIrqUse::InterruptOnly, GuestIrqUse::AssignedDevice] {
+                state.reserve_guest(|| Ok(())).unwrap();
+                assert_eq!(state.configure_host(), Err(IrqError::Busy));
+                state.activate_guest(port, source, target).unwrap();
+                state.commit_guest(usage);
+                assert_eq!(state.set_enabled(port, source, false), Err(IrqError::Busy));
+                state.mask_guest(port, source).unwrap();
+                assert_eq!(
+                    state.release_guest(|| Err(IrqError::Busy)),
+                    Err(IrqError::Busy)
+                );
+                assert_eq!(state.snapshot(&contexts), Err(IrqError::Busy));
+                state.release_guest(|| Ok(())).unwrap();
+                if usage == GuestIrqUse::InterruptOnly {
+                    assert_eq!(state.snapshot(&contexts), Ok(old));
+                }
+            }
+            assert_eq!(
+                state.reserve_guest::<()>(|| panic!("retired source")),
+                Err(IrqError::Busy)
+            );
+            assert_eq!(state.set_enabled(port, source, true), Err(IrqError::Busy));
+        });
+        assert_eq!(registers[0x2000 / 4], 0);
+        assert_eq!(registers[0x2100 / 4], 0);
     }
 
     #[test]

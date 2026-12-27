@@ -121,6 +121,14 @@ impl PlicClaim {
         IrqId::new(self.domain, HwIrq(self.inner.source().get()))
     }
 
+    pub(super) fn complete_host(self) {
+        let irq = self.id();
+        if let Err(error) = self.inner.complete_or_defer() {
+            // The port has retained the claim and released its source gate.
+            warn!("PLIC {irq:?} completion deferred until source recovery: {error:?}");
+        }
+    }
+
     pub(crate) fn try_complete(self) -> Result<(), Self> {
         self.inner.try_complete().map_err(|inner| Self {
             domain: self.domain,
@@ -371,13 +379,64 @@ fn resolve_cpu_phandle(
     Ok(someboot::smp::cpu_id_to_idx(hart_id))
 }
 
-struct RiscvPlic {
+pub(super) struct RiscvPlic {
     controller: Arc<MappedPlic>,
     contexts: Arc<CpuEndpoints<PlicContextId>>,
     config: Vec<SourceConfig>,
 }
 
 impl RiscvPlic {
+    pub(super) fn config_mut(&mut self, hwirq: HwIrq) -> Result<&mut SourceConfig, IrqError> {
+        let source = self.source_from_hwirq(hwirq)?;
+        self.controller
+            .port
+            .retry_completion(source)
+            .map_err(|_| IrqError::Controller)?;
+        Ok(&mut self.config[source.get() as usize - 1])
+    }
+
+    pub(super) fn activate_guest(
+        &mut self,
+        routes: &[rdif_intc::IrqTranslation],
+        cpu: crate::irq::CpuId,
+        usage: rdif_intc::GuestIrqUse,
+    ) -> Result<(), IrqError> {
+        let context = *self.contexts.get(cpu.0).ok_or(IrqError::InvalidCpu)?;
+        let port = &self.controller.port;
+        let mut seen = [0u64; ax_riscv_plic::SOURCE_COUNT.div_ceil(64)];
+        for route in routes {
+            if route.trigger.is_some() {
+                return Err(IrqError::Unsupported);
+            }
+            let source = self.source_from_hwirq(route.id.hwirq)?;
+            let index = source.get() as usize - 1;
+            let bit = 1 << (index % 64);
+            if seen[index / 64] & bit != 0 {
+                return Err(IrqError::InvalidIrq);
+            }
+            seen[index / 64] |= bit;
+            self.config[index].check_reserved()?;
+            port.validate_configuration(source, &[context])
+                .map_err(|_| IrqError::Controller)?;
+        }
+
+        // A rejected MMIO write leaves only the attempted prefix in
+        // Activating. Its leases will mask and drain it before unbinding.
+        for route in routes {
+            let source = NonZeroU32::new(route.id.hwirq.0).expect("validated PLIC source");
+            self.config[source.get() as usize - 1].activate_guest(port, source, context)?;
+        }
+        for route in routes {
+            self.config[route.id.hwirq.0 as usize - 1].commit_guest(usage);
+        }
+        Ok(())
+    }
+
+    pub(super) fn mask_guest(&mut self, hwirq: HwIrq) -> Result<(), IrqError> {
+        let source = self.source_from_hwirq(hwirq)?;
+        self.config[source.get() as usize - 1].mask_guest(&self.controller.port, source)
+    }
+
     fn source_from_hwirq(&self, hwirq: rdif_intc::HwIrq) -> Result<NonZeroU32, IrqError> {
         riscv_source_from_plic_hwirq(hwirq, self.controller.port.source_count())?;
         NonZeroU32::new(hwirq.0).ok_or(IrqError::InvalidIrq)
@@ -395,7 +454,13 @@ impl Interface for RiscvPlic {
         self.source_from_hwirq(hwirq).map(|_| ())
     }
 
-    fn reachable_cpus(&self, _hwirq: HwIrq) -> Result<rdif_intc::CpuMask, IrqError> {
+    fn configure(&mut self, route: &rdif_intc::IrqTranslation) -> Result<(), IrqError> {
+        self.config_mut(route.id.hwirq)?.configure_host()
+    }
+
+    fn reachable_cpus(&self, hwirq: HwIrq) -> Result<rdif_intc::CpuMask, IrqError> {
+        let source = self.source_from_hwirq(hwirq)?;
+        self.config[source.get() as usize - 1].check_host()?;
         self.contexts.bound_cpus()
     }
 

@@ -2,7 +2,7 @@
 
 #![no_std]
 
-#[cfg(any(feature = "ipi", test))]
+#[cfg(any(feature = "ipi", target_arch = "riscv64", test))]
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
@@ -37,6 +37,14 @@ pub use irq_framework::{
     IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus, IrqTrigger, ShareMode, ThreadedRoute,
     TrapVector,
 };
+#[cfg(all(
+    target_arch = "riscv64",
+    feature = "host-test",
+    not(target_os = "none")
+))]
+pub use registry::host;
+#[cfg(any(target_arch = "riscv64", test))]
+pub use registry::riscv64_hv;
 pub use registry::{
     PlatformIrqDispatch, RunOnCpuSync, close_global_irq_target, cpu_online, disable_irq,
     dispatch_ipi_irq_on, dispatch_irq, dispatch_irq_on, enable_irq, free_irq, in_irq_context,

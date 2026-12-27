@@ -6,10 +6,8 @@ use ax_plat::irq::{
 
 #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
 mod loongarch64_hv;
-#[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
+#[cfg(all(target_arch = "riscv64", feature = "hv"))]
 mod riscv64_hv;
-#[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
-use ax_riscv_plic::SOURCE_COUNT as RISCV_PLIC_SOURCE_COUNT;
 
 /// Discovered interrupt controllers and IRQ routing.
 pub struct InterruptController;
@@ -74,56 +72,34 @@ impl IrqIf for InterruptController {
 
     /// Handles the IRQ.
     fn handle(vector: TrapVector, origin: IrqOrigin) -> Option<IrqId> {
-        let irq = {
-            let mut active = somehal::irq::begin_irq(vector.0)?;
-            let irq = active.id();
-            #[cfg(any(
-                all(target_arch = "riscv64", feature = "hv"),
-                all(target_arch = "loongarch64", feature = "hv")
-            ))]
-            let guest_forwardable = active.is_guest_forwardable();
-
+        somehal::irq::handle_irq(vector.0, |active| {
             #[cfg(all(target_arch = "riscv64", feature = "hv"))]
-            let mut deferred_claim = None;
-
-            #[cfg(all(target_arch = "riscv64", feature = "hv"))]
-            if guest_forwardable && let Some(claim) = active.defer_riscv_plic_completion() {
-                // Either the guest binding took over the one real claim, or
-                // the claim is kept here and completed when this handler
-                // returns.
-                match riscv64_hv::publish_claim(claim) {
-                    Ok(()) => return Some(irq),
-                    Err(claim) => deferred_claim = Some(claim),
-                }
+            if active.forward_external(riscv64_hv::publish_claim) {
+                return;
             }
 
+            let irq = active.id();
             let cpu = current_irq_cpu();
             let outcome = if irq == somehal::irq::ipi_irq() {
                 dispatch_ipi_irq_on(irq, cpu, origin, || active.acknowledge_ipi())
             } else {
                 dispatch_irq_on(irq, cpu, origin)
             };
-            if !outcome.handled {
-                #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
-                if guest_forwardable && loongarch64_hv::inject_virtual_irq(irq.hwirq.0 as usize) {
-                    return Some(irq);
-                }
-
-                if outcome.called == 0 {
-                    warn!("Unhandled IRQ {irq:?} on CPU {}", cpu.0);
-                } else {
-                    debug!("Spurious IRQ {irq:?}");
-                }
+            if outcome.handled {
+                return;
             }
-
-            // The hypervisor ingress refused the claim, so host dispatch runs
-            // first and the original PLIC context is completed afterwards.
-            #[cfg(all(target_arch = "riscv64", feature = "hv"))]
-            drop(deferred_claim);
-
-            irq
-        };
-        Some(irq)
+            #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
+            if active.is_guest_forwardable()
+                && loongarch64_hv::inject_virtual_irq(irq.hwirq.0 as usize)
+            {
+                return;
+            }
+            if outcome.called == 0 {
+                warn!("Unhandled IRQ {irq:?} on CPU {}", cpu.0);
+            } else {
+                debug!("Spurious IRQ {irq:?}");
+            }
+        })
     }
 
     fn send_ipi(id: IrqId, target: ax_plat::irq::IpiTarget) -> Result<(), IrqError> {

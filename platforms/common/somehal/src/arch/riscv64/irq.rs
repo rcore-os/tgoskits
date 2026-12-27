@@ -42,44 +42,70 @@ pub(super) fn external_backend() -> Option<&'static ExternalIrqBackend> {
     EXTERNAL_IRQ.get()
 }
 
-enum Completion {
-    None,
-    Plic(super::plic::PlicClaim),
+/// One physical gateway request. Each variant retains its original port
+/// and completes on drop unless ownership moved to the guest.
+pub(crate) enum ExternalIrqClaim {
+    Plic(plic::PlicClaim),
     Aplic(super::aia::AplicClaim),
+}
+
+impl ExternalIrqClaim {
+    pub(crate) fn id(&self) -> IrqId {
+        match self {
+            Self::Plic(claim) => claim.id(),
+            Self::Aplic(claim) => claim.id(),
+        }
+    }
+
+    pub(crate) fn try_complete(self) -> Result<(), Self> {
+        match self {
+            Self::Plic(claim) => claim.try_complete().map_err(Self::Plic),
+            Self::Aplic(claim) => claim.try_complete().map_err(Self::Aplic),
+        }
+    }
 }
 
 pub struct ActiveIrq {
     id: IrqId,
-    completion: Completion,
-}
-
-impl ActiveIrq {
-    pub(super) const fn id(&self) -> IrqId {
-        self.id
-    }
-
-    pub(super) fn has_plic_claim(&self) -> bool {
-        matches!(self.completion, Completion::Plic(_))
-    }
-
-    pub(super) fn take_plic_claim(&mut self) -> Option<plic::PlicClaim> {
-        match core::mem::replace(&mut self.completion, Completion::None) {
-            Completion::Plic(claim) => Some(claim),
-            other => {
-                self.completion = other;
-                None
-            }
-        }
-    }
+    completion: Option<ExternalIrqClaim>,
 }
 
 impl Drop for ActiveIrq {
     fn drop(&mut self) {
-        // PlicClaim completes itself unless ownership moved to the guest EOI path.
-        if let Completion::Aplic(claim) = core::mem::replace(&mut self.completion, Completion::None)
-        {
-            claim.complete();
+        // A forwarded claim has already left this transaction. Host PLIC
+        // failures must be visible even if this source never fires again.
+        if let Some(ExternalIrqClaim::Plic(claim)) = self.completion.take() {
+            claim.complete_host();
         }
+    }
+}
+
+impl ActiveIrq {
+    pub(crate) const fn id(&self) -> IrqId {
+        self.id
+    }
+
+    pub(super) fn is_external(&self) -> bool {
+        self.completion.is_some()
+    }
+
+    pub(crate) fn forward_external(
+        &mut self,
+        publish: impl FnOnce(ExternalIrqClaim) -> Result<(), ExternalIrqClaim>,
+    ) -> bool {
+        let Some(mut claim) = self.completion.take() else {
+            return false;
+        };
+        // An IMSIC read has already consumed the message. Only a guest APLIC
+        // source may defer the gateway, and it must be masked before handoff.
+        if let ExternalIrqClaim::Aplic(aplic) = &mut claim
+            && !aplic.defer()
+        {
+            self.completion = Some(claim);
+            return false;
+        }
+        self.completion = publish(claim).err();
+        self.completion.is_none()
     }
 }
 
@@ -87,7 +113,7 @@ pub(super) fn begin_irq(raw: usize) -> Option<ActiveIrq> {
     match classify_riscv_trap(raw) {
         RiscvTrapIrq::Timer => Some(ActiveIrq {
             id: systick_irq(),
-            completion: Completion::None,
+            completion: None,
         }),
         RiscvTrapIrq::Ipi => {
             // SAFETY: acknowledge only this hart's supervisor software IRQ;
@@ -97,7 +123,7 @@ pub(super) fn begin_irq(raw: usize) -> Option<ActiveIrq> {
             }
             Some(ActiveIrq {
                 id: riscv_cpu_local_irq_from_raw(raw).expect("classified supervisor software IRQ"),
-                completion: Completion::None,
+                completion: None,
             })
         }
         RiscvTrapIrq::External => begin_external_irq(),
@@ -188,14 +214,14 @@ fn begin_external_irq() -> Option<ActiveIrq> {
             let claim = plic::claim_external_irq()?;
             Some(ActiveIrq {
                 id: claim.id(),
-                completion: Completion::Plic(claim),
+                completion: Some(ExternalIrqClaim::Plic(claim)),
             })
         }
         ExternalIrqBackend::AplicImsic(controller) => {
             let claim = controller.claim_current()?;
             Some(ActiveIrq {
                 id: claim.id(),
-                completion: Completion::Aplic(claim),
+                completion: Some(ExternalIrqClaim::Aplic(claim)),
             })
         }
     }

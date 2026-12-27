@@ -3,8 +3,8 @@
 
 use super::{Registry, RegistryState};
 use crate::{
-    AutoEnable, CpuMask, IrqAffinity, IrqError, IrqHandle, IrqId, IrqOps, IrqPlacement, IrqRequest,
-    IrqScope,
+    AutoEnable, CpuId, CpuMask, IrqAffinity, IrqError, IrqHandle, IrqId, IrqOps, IrqPlacement,
+    IrqRequest, IrqScope,
 };
 
 pub(super) struct Placement {
@@ -72,6 +72,16 @@ impl<O: IrqOps> Registry<O> {
             shared: None,
             policy,
             targets,
+            allow_deferred: false,
+        })
+    }
+
+    pub(super) fn plan_lease(&self, irq: IrqId, cpu: CpuId) -> Result<Placement, IrqError> {
+        let policy = IrqPlacement::Fixed(cpu);
+        Ok(Placement {
+            shared: None,
+            policy,
+            targets: self.read_targets(irq, policy, true)?,
             allow_deferred: false,
         })
     }

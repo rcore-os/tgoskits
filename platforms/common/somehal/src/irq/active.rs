@@ -10,14 +10,21 @@ pub struct ActiveIrq {
     resolved: ResolvedIrq,
 }
 
-impl ActiveIrq {
-    pub(super) fn begin(raw: usize) -> Option<Self> {
-        let inner = Plat::begin_irq(raw)?;
-        let physical = Plat::active_irq_id(&inner);
-        let resolved = Plat::resolve_active_irq(physical)?;
-        Some(Self { inner, resolved })
+/// Begins one controller transaction, resolves the logical dispatch ID and
+/// pins the route until the hardware acknowledgement finishes. Spurious or
+/// closed routes never dispatch. A rejected claim completes on this CPU.
+pub fn handle_irq(raw: usize, dispatch: impl FnOnce(&mut ActiveIrq)) -> Option<IrqId> {
+    if !super::topology::runtime_ready() {
+        return None;
     }
+    let inner = Plat::begin_irq(raw)?;
+    let resolved = Plat::resolve_active_irq(Plat::active_irq_id(&inner))?;
+    let mut active = ActiveIrq { inner, resolved };
+    dispatch(&mut active);
+    Some(active.id())
+}
 
+impl ActiveIrq {
     /// Returns the framework IRQ identifier after resolving any route from the
     /// controller-visible parent IRQ to its leaf IRQ.
     pub fn id(&self) -> IrqId {
@@ -43,35 +50,36 @@ impl ActiveIrq {
         Plat::acknowledge_ipi(&mut self.inner);
     }
 
-    /// Detaches the real RISC-V PLIC transaction from this trap acknowledgement.
-    ///
-    /// The returned value owns the hardware completion: it keeps the claimed
-    /// domain, source and original PLIC context, may move to another CPU, and
-    /// completes through the frozen register port when it is dropped. It is
-    /// deliberately not `Copy`, `Clone` or splittable into a bare
-    /// `(context, source)` pair, so a claim always has exactly one owner.
+    /// Transfers the unique external IRQ owner to a guest route. A rejected claim
+    /// is put back before host dispatch, so normal RAII completion and the
+    /// original controller context remain intact.
     #[cfg(target_arch = "riscv64")]
-    pub fn defer_riscv_plic_completion(&mut self) -> Option<RiscvPlicClaim> {
-        crate::arch::take_plic_claim(&mut self.inner).map(RiscvPlicClaim::new)
+    pub fn forward_external(
+        &mut self,
+        publish: impl FnOnce(RiscvExternalIrqClaim) -> Result<(), RiscvExternalIrqClaim>,
+    ) -> bool {
+        if self.id() != self.inner.id() {
+            return false;
+        }
+        self.inner.forward_external(|inner| {
+            publish(RiscvExternalIrqClaim { inner }).map_err(|rejected| rejected.inner)
+        })
     }
 }
 
-/// A detached RISC-V PLIC claim whose completion may run on another CPU.
+/// A detached RISC-V PLIC or APLIC claim whose completion may run on another CPU.
 ///
 /// The type is opaque on purpose. Consumers can read the host IRQ identity,
 /// move the value into a pre-registered slot, or drop it to complete the
 /// original claim; they cannot rewrite the context/source identity.
 #[cfg(target_arch = "riscv64")]
-pub struct RiscvPlicClaim {
-    inner: crate::arch::PlicClaimGuard,
+#[must_use = "dropping a detached claim completes it through the original port"]
+pub struct RiscvExternalIrqClaim {
+    inner: crate::arch::ExternalIrqClaim,
 }
 
 #[cfg(target_arch = "riscv64")]
-impl RiscvPlicClaim {
-    pub(crate) const fn new(inner: crate::arch::PlicClaimGuard) -> Self {
-        Self { inner }
-    }
-
+impl RiscvExternalIrqClaim {
     /// Returns the complete host IRQ identity of the claimed transaction.
     pub fn id(&self) -> IrqId {
         self.inner.id()

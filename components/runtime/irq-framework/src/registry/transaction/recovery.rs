@@ -131,19 +131,10 @@ impl<O: IrqOps> Transaction<'_, O> {
     }
 
     fn release_reservation(&self) {
-        let retired = self.registry.with_state(|state| {
-            let index = state.position(self.irq).expect("reserved descriptor");
-            if self.undo.fresh {
-                // Invalid or failed first registrations must not leave an
-                // ever-growing collection of empty descriptors.
-                return Some(state.descriptors.remove(index));
-            }
-            let desc = &mut state.descriptors[index];
-            desc.applied = self.undo.before;
-            desc.change = Change::Idle;
-            None
-        });
-        drop(retired);
+        self.registry
+            .release_reservation(self.irq, self.undo.fresh, |applied| {
+                *applied = self.undo.before;
+            });
     }
 
     fn restore(&mut self) -> Result<(), IrqError> {
@@ -289,5 +280,28 @@ impl<O: IrqOps> Transaction<'_, O> {
         });
         log::error!("IRQ {irq:?} quarantined: {fault:?}", irq = self.irq);
         IrqError::Quarantined
+    }
+}
+
+impl<O: IrqOps> Registry<O> {
+    // Both failed transactions and successful exclusive owners return
+    // through this commit. Drop any unneeded descriptor outside the lock.
+    pub(super) fn release_reservation(
+        &self,
+        irq: IrqId,
+        fresh: bool,
+        restore: impl FnOnce(&mut LineStateSnapshot),
+    ) {
+        let retired = self.with_state(|state| {
+            let index = state.position(irq).expect("reserved descriptor");
+            if fresh {
+                return Some(state.descriptors.remove(index));
+            }
+            let desc = &mut state.descriptors[index];
+            restore(&mut desc.applied);
+            desc.change = Change::Idle;
+            None
+        });
+        drop(retired);
     }
 }

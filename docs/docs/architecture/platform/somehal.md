@@ -209,7 +209,7 @@ PCI 先屏蔽 MSI-X，发布路由并安装处理函数后才按需解屏蔽。�
 ## 与上下游的契约
 
 - **上游（`someboot`）**：依赖 `someboot` 暴露的 `fdt_addr` / `rsdp_addr_phys` / `mem::phys_to_virt` / `smp::cpu_meta_list` / `rtc::epoch_time_nanos` 等。
-- **下游（`axplat-dyn`）**：通过 `somehal::init`、`somehal::post_paging`、`somehal::irq::begin_irq` 等被消费；`KernelOp` 是 `axplat-dyn` 必须实现的 trait。
+- **下游（`axplat-dyn`）**：通过 `somehal::init`、`somehal::post_paging`、`somehal::irq::handle_irq` 等被消费；`KernelOp` 是 `axplat-dyn` 必须实现的 trait。
 - **架构无关 helper**：`PlatOp`、`IrqDomain`、`boot_console`、`irq_routing` 都被多个 arch 共享，新增架构只需实现 `PlatOp` 并在 `arch/<new>/mod.rs` 中注册 probe driver。
 
 ## 扩展接口

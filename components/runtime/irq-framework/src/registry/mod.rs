@@ -23,6 +23,7 @@ mod transaction;
 
 pub use dispatch::{ThreadedIrq, ThreadedRoute};
 pub(crate) use transaction::Change;
+pub use transaction::GlobalIrqReservation;
 use transaction::Transaction;
 
 /// Dynamic IRQ registry. There is one descriptor per complete IRQ identity.
@@ -106,7 +107,12 @@ impl<O: IrqOps> Registry<O> {
         let action = Box::new(Action::new(id, &mut request));
         let handle = IrqHandle { irq, id };
 
-        let mut tx = self.reserve_registration(handle, &request, &plan)?;
+        let mut tx = self.reserve_line(irq, request.scope, &plan, |state| {
+            if state.shared_target(irq, &request)? != plan.shared {
+                return Err(IrqError::Busy);
+            }
+            Ok(())
+        })?;
         let result = tx.apply_registration(action, &request, &plan);
         tx.finish(result)?;
         Ok(handle)

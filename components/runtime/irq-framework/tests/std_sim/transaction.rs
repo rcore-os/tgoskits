@@ -492,3 +492,88 @@ fn stale_disable_does_not_override_concurrent_enable() {
     registry.enable(second).unwrap();
     assert!(ops.enabled(irq(21), None));
 }
+
+#[test]
+fn exclusive_reservation_pins_both_targets_and_never_programs_hardware() {
+    let ops = MockOps::with_cpus(3);
+    let registry = Registry::new(ops.clone());
+    let id = irq(47);
+    let host = || registry.request(id, IrqRequest::new(|_| IrqReturn::Handled));
+    let acquire = || registry.reserve_global(id, CpuId(1));
+    let old = IrqAffinity::Fixed(CpuId(2));
+    ops.set_affinity(id, old).unwrap();
+    // The saved target may no longer appear in the reachable set.
+    ops.limit_targets(id, &[0, 1]);
+    ops.clear_calls();
+    assert!(matches!(acquire(), Err(IrqError::Busy)));
+    assert!(ops.enabled(id, None));
+    ops.set_line_enabled(47, None, false);
+    let reservation = acquire().unwrap();
+    assert!(ops.calls().contains(&OpCall::Synchronize(CpuId(2))));
+    assert!(matches!(acquire(), Err(IrqError::Busy)));
+    assert_eq!(host(), Err(IrqError::Busy));
+    for cpu in [CpuId(1), CpuId(2)] {
+        assert_eq!(registry.close_global_target(cpu), Err(IrqError::Busy));
+    }
+    registry.close_global_target(CpuId(0)).unwrap();
+    registry.reopen_global_target(CpuId(0));
+    ops.fail(OpCall::Synchronize(CpuId(1)), IrqError::Timeout);
+    assert_eq!(reservation.synchronize_entry(), Err(IrqError::Timeout));
+    assert_eq!(host(), Err(IrqError::Busy));
+    reservation.synchronize_entry().unwrap();
+    reservation.release();
+    assert_eq!(ops.target(id), old);
+    assert!(!ops.enabled(id, None));
+    assert_no_writes(&ops);
+    registry.close_global_target(CpuId(1)).unwrap();
+    registry.reopen_global_target(CpuId(1));
+
+    let handle = host().unwrap();
+    registry.disable(handle).unwrap();
+    assert!(matches!(acquire(), Err(IrqError::Busy)));
+    registry.free(handle).unwrap();
+    ops.clear_calls();
+    acquire().unwrap().release();
+    assert_no_writes(&ops);
+    registry.free(host().unwrap()).unwrap();
+}
+
+fn assert_no_writes(ops: &MockOps) {
+    assert!(
+        !ops.calls()
+            .iter()
+            .any(|call| matches!(call, OpCall::SetAffinity { .. } | OpCall::SetEnabled { .. }))
+    );
+}
+
+#[test]
+fn reservation_drains_prior_receivers_even_outside_housekeeping() {
+    let ops = MockOps::with_cpus(3);
+    let id = irq(48);
+    ops.set_line_enabled(48, None, false);
+    let allowed = CpuMask::first_n(2);
+    let registry = Registry::with_housekeeping(ops.clone(), allowed, CpuId(0)).unwrap();
+    let sync = OpCall::Synchronize(CpuId(2));
+    ops.fail(sync, IrqError::Timeout);
+    assert!(matches!(
+        registry.reserve_global(id, CpuId(1)),
+        Err(IrqError::Timeout)
+    ));
+    thread::scope(|scope| {
+        let paused = ops.pause_at(sync);
+        let handoff = scope.spawn(|| registry.reserve_global(id, CpuId(1)).unwrap());
+        paused.wait();
+        let conflict = registry.request(id, IrqRequest::new(|_| IrqReturn::Handled));
+        let closing = registry.close_global_target(CpuId(1));
+        let old = registry.close_global_target(CpuId(2));
+        paused.resume();
+        let reservation = handoff.join().unwrap();
+        assert_eq!(conflict, Err(IrqError::Busy));
+        assert_eq!(closing, Err(IrqError::Busy));
+        assert_eq!(old, Err(IrqError::Busy));
+        registry.close_global_target(CpuId(2)).unwrap();
+        reservation.release();
+    });
+    assert_no_writes(&ops);
+    registry.close_global_target(CpuId(1)).unwrap();
+}

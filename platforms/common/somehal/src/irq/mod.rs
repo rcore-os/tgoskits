@@ -26,9 +26,9 @@ mod control;
 pub(crate) mod route;
 mod topology;
 
-pub use active::ActiveIrq;
 #[cfg(target_arch = "riscv64")]
-pub use active::RiscvPlicClaim;
+pub use active::RiscvExternalIrqClaim;
+pub use active::{ActiveIrq, handle_irq};
 pub(crate) use control::with_intc_by_domain;
 pub use control::{
     global_state, intc_by_domain, irq_set_affinity, irq_set_enable, irq_setup_by_fdt,
@@ -42,6 +42,12 @@ pub use domain::{
     register_child, register_root, unique_domain,
 };
 pub use route::{parent_irq_for_leaf, resolve_irq_route};
+
+#[cfg(target_arch = "riscv64")]
+pub use crate::arch::guest::{
+    activate_guest_sources, bind_guest_source, external_irq_domain, mask_guest_source,
+    unbind_guest_source, validate_guest_source,
+};
 
 /// Target specification for one inter-processor interrupt delivery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,17 +84,6 @@ pub fn init_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
     Plat::init_boot_irq_cpu(cpu_id, CpuBootRole::Primary)?;
     topology::publish_runtime();
     Ok(())
-}
-
-/// Claims the currently pending interrupt for the calling CPU.
-///
-/// `raw` is the architecture trap vector or interrupt cause supplied by the
-/// trap entry. Returns `None` for a spurious or unrecognized interrupt.
-pub fn begin_irq(raw: usize) -> Option<ActiveIrq> {
-    if !topology::runtime_ready() {
-        return None;
-    }
-    ActiveIrq::begin(raw)
 }
 
 /// Initializes boot interrupt state for the secondary CPU at logical index
