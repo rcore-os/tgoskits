@@ -456,6 +456,6 @@ mod imp {
 
 pub(super) use imp::{
     Termios, configure_child_ctty, get_termios, get_winsize, install_signal_handler,
-    kill_process_group, make_raw, open_pty_pair, poll_single_fd, poll_timeout_only, raw_fd, read_fd,
-    set_termios, set_termios_fd, set_winsize, write_fd,
+    kill_process_group, make_raw, open_pty_pair, poll_single_fd, poll_timeout_only, raw_fd,
+    read_fd, set_termios, set_termios_fd, set_winsize, write_fd,
 };
