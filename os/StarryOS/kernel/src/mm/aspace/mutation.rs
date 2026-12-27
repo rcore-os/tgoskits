@@ -1,7 +1,7 @@
 //! Transaction states shared by all address-space mutations.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use ax_memory_addr::{VirtAddr, VirtAddrRange};
 use heapless::Vec as InlineVec;
@@ -376,9 +376,9 @@ enum MutationPrecondition {
 /// allocates under its commit lock or performs page-table or file operations.
 pub struct MutationGate {
     epoch: AtomicU64,
-    health: core::sync::atomic::AtomicU8,
+    health: ax_atomic::AtomicU8,
     #[cfg(test)]
-    fail_next_commit_before_publish: core::sync::atomic::AtomicBool,
+    fail_next_commit_before_publish: ax_atomic::AtomicBool,
     #[cfg(test)]
     last_retired_receipt: RawSpinLock<Option<MutationReceipt>>,
     /// Serializes the short epoch-CAS/publication section.  File I/O and page
@@ -402,9 +402,9 @@ impl MutationGate {
     pub const fn new() -> Self {
         Self {
             epoch: AtomicU64::new(0),
-            health: core::sync::atomic::AtomicU8::new(0),
+            health: ax_atomic::AtomicU8::new(0),
             #[cfg(test)]
-            fail_next_commit_before_publish: core::sync::atomic::AtomicBool::new(false),
+            fail_next_commit_before_publish: ax_atomic::AtomicBool::new(false),
             #[cfg(test)]
             last_retired_receipt: RawSpinLock::new(None),
             commit_lock: RawSpinLock::new(()),

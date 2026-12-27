@@ -1,4 +1,5 @@
-use alloc::vec::Vec;
+
+use crate::syscall::AbiTimespec;use alloc::vec::Vec;
 use core::{fmt, mem::offset_of, time::Duration};
 
 use axpoll::IoEvents;
@@ -259,7 +260,7 @@ pub fn sys_pselect6(
     readfds: UserPtr<__kernel_fd_set>,
     writefds: UserPtr<__kernel_fd_set>,
     exceptfds: UserPtr<__kernel_fd_set>,
-    timeout: UserConstPtr<timespec>,
+    timeout: UserConstPtr<AbiTimespec>,
     sigmask: UserConstPtr<SignalSetWithSize>,
 ) -> StarryResult<isize> {
     do_select(

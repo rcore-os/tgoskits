@@ -10,6 +10,11 @@ pub fn flush_icache_all() {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+/// Serializes instruction fetch after publishing a modified text range.
+pub fn flush_icache_range(_address: usize, _size: usize) {
+    flush_icache_all();
+}
+
 /// Completes data-side preparation for subsequent local instruction synchronization.
 /// This architecture needs no separate data-cache clean for coherent CPU stores;
 /// callers must still perform `flush_icache_all` before executing modified text.

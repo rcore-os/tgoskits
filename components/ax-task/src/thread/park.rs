@@ -1,6 +1,6 @@
 //! Generation-checked thread park handshake.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use ax_atomic::{AtomicU8, Ordering};
 
 use crate::{
     runtime::switch::ScheduleDecision,

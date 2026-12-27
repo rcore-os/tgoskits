@@ -7,14 +7,10 @@
 extern crate std;
 
 use alloc::{sync::Arc, vec, vec::Vec};
-use core::{
-    cell::Cell,
-    mem::size_of,
-    num::NonZeroUsize,
-    sync::atomic::{AtomicU16, AtomicU64, Ordering},
-};
+use core::{cell::Cell, mem::size_of, num::NonZeroUsize};
 use std::sync::Mutex;
 
+use ax_atomic::{AtomicU16, AtomicU64, Ordering};
 use dma_api::{DmaAccessError, DmaAccessPool, DmaDirection, DmaMapping};
 use rdif_display::transaction::{DisplayError, Submission};
 use rdif_image::{FourCc, ImageFormat, ImageLayout, PlaneLayout, Size};

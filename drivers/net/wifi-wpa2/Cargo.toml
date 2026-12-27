@@ -1,0 +1,19 @@
+[package]
+name = "wifi-wpa2"
+version = "0.1.0"
+description = "Portable WPA2-PSK/CCMP supplicant primitives shared by Wi-Fi drivers."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "wifi_wpa2"
+
+[dependencies]
+aes-kw = { workspace = true }
+hmac = { workspace = true }
+pbkdf2 = { workspace = true }
+sha1 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }

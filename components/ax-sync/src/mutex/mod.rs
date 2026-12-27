@@ -6,9 +6,9 @@ use core::{
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::atomic::{AtomicU8, AtomicU64},
 };
 
+use ax_atomic::{AtomicU8, AtomicU64};
 use trait_ffi::def_extern_trait;
 
 use crate::inline_backend::{InlineState, lock_request, lock_storage};

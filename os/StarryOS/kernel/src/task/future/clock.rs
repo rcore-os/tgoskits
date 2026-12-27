@@ -1,12 +1,9 @@
 //! Realtime deadlines retain their clock domain across scheduler wakeups.
 
 use alloc::{boxed::Box, sync::Arc, task::Wake};
-use core::{
-    future::{Future, IntoFuture, poll_fn},
-    pin::{Pin, pin},
-    sync::atomic::{AtomicU64, Ordering},
-    task::{Context, Poll, Waker},
-};
+use core::{future::{Future, IntoFuture, poll_fn}, pin::{Pin, pin}, task::{Context, Poll, Waker}};
+use ax_atomic::{AtomicU64, Ordering};
+
 
 use ax_runtime::hal::time::TimeValue;
 use ax_std::os::arceos::task as scheduler;

@@ -132,10 +132,21 @@ typedef struct {{
         let llvm_target = target.strip_suffix("-softfloat").unwrap_or(&target);
         let llvm_target = if let Some(suffix) = llvm_target.strip_prefix("riscv64gc-") {
             format!("riscv64-{suffix}")
+        } else if let Some(suffix) = llvm_target.strip_prefix("riscv32gc-") {
+            format!("riscv32-{suffix}")
+        } else if let Some(suffix) = llvm_target.strip_prefix("riscv32imac-") {
+            format!("riscv32-{suffix}")
+        } else if let Some(suffix) = llvm_target.strip_prefix("riscv32imafc-") {
+            format!("riscv32-{suffix}")
         } else {
             llvm_target.to_owned()
         };
         builder = builder.clang_arg(format!("--target={llvm_target}"));
+        if target.starts_with("riscv32") {
+            builder = builder
+                .clang_arg("-march=rv32imac")
+                .clang_arg("-mabi=ilp32");
+        }
 
         for ty in allow_types {
             builder = builder.allowlist_type(ty);

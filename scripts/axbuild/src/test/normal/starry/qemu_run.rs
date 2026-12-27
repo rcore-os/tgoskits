@@ -57,6 +57,7 @@ impl Starry {
             println!("{}", qemu_test::render_case_tree("qemu", case_names));
             return Ok(());
         }
+        crate::context::ensure_qemu_system_available(&arch)?;
         let package = crate::context::STARRY_PACKAGE;
 
         println!(
@@ -538,6 +539,7 @@ impl Starry {
             self.app.target_dir(),
             &request.target,
             request.debug,
+            &case.case_dir,
             &qemu,
         )?;
         if let Some(archive) = &symbol_initramfs {

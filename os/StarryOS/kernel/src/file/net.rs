@@ -6,7 +6,7 @@ use alloc::{
 };
 use core::{
     ffi::c_int,
-    mem::offset_of,
+    mem::{offset_of, size_of},
     ops::Deref,
     sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
@@ -28,7 +28,7 @@ use linux_raw_sys::{
         SIOCGIFNETMASK, SIOCGIFSLAVE, SIOCGIFTXQLEN, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
         SIOCSIFNAME, SIOCSIFNETMASK,
     },
-    net::{AF_INET, ifreq, net_device_flags::IFF_UP},
+    net::{AF_INET, ifconf, ifmap, ifreq, net_device_flags::IFF_UP},
 };
 
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, link};
@@ -44,25 +44,77 @@ use crate::{
 };
 
 const IFREQ_NAME_LEN: usize = 16;
-const IFREQ_DATA_OFFSET: usize = 16;
-const IFREQ_COMPAT_LEN: usize = 40;
+const IFREQ_DATA_OFFSET: usize = offset_of!(ifreq, ifr_ifru);
+// linux_raw_sys models `sockaddr` as storage-sized, so the Linux `ifreq` union
+// size comes from its largest real member, `ifmap`.
+const IFREQ_DATA_SIZE: usize = size_of::<ifmap>();
+const IFREQ_LEN: usize = IFREQ_DATA_OFFSET + IFREQ_DATA_SIZE;
 // ethtool ioctl; not exported by linux-raw-sys. The value is arch-independent.
 const SIOCETHTOOL: u32 = 0x8946;
 // Map an interface index to its name (Linux net/core/dev_ioctl.c dev_ifname).
 // Arch-independent; the inverse of SIOCGIFINDEX.
 const SIOCGIFNAME: u32 = 0x8910;
-const IFCONF_LEN_OFFSET: usize = 0;
-const IFCONF_BUF_OFFSET: usize = 8;
-/// `struct rtentry` layout on the supported 64-bit targets.
+const IFCONF_LEN_OFFSET: usize = offset_of!(ifconf, ifc_len);
+const IFCONF_BUF_OFFSET: usize = offset_of!(ifconf, ifc_ifcu);
+/// `struct rtentry` layout: 32-bit `unsigned long`/pointer fields give 84
+/// bytes; 64-bit targets give 120 bytes.
+#[cfg(target_pointer_width = "32")]
+const RTENTRY_LEN: usize = 84;
+#[cfg(target_pointer_width = "32")]
+const RT_DST: usize = 4;
+#[cfg(target_pointer_width = "32")]
+const RT_GATEWAY: usize = 20;
+#[cfg(target_pointer_width = "32")]
+const RT_GENMASK: usize = 36;
+#[cfg(target_pointer_width = "32")]
+const RT_FLAGS: usize = 52;
+#[cfg(target_pointer_width = "32")]
+const RT_DEV: usize = 68;
+#[cfg(target_pointer_width = "64")]
 const RTENTRY_LEN: usize = 120;
+#[cfg(target_pointer_width = "64")]
 const RT_DST: usize = 8;
+#[cfg(target_pointer_width = "64")]
 const RT_GATEWAY: usize = 24;
+#[cfg(target_pointer_width = "64")]
 const RT_GENMASK: usize = 40;
+#[cfg(target_pointer_width = "64")]
 const RT_FLAGS: usize = 56;
+#[cfg(target_pointer_width = "64")]
 const RT_DEV: usize = 88;
 const RTF_GATEWAY: u16 = 0x0002;
 const RTF_HOST: u16 = 0x0004;
 const SOCKET_RECEIVE_STAGING_LIMIT: usize = 64 * 1024;
+
+const _: () = {
+    assert!(IFREQ_NAME_LEN == 16);
+    assert!(IFREQ_DATA_OFFSET == 16);
+    assert!(IFCONF_LEN_OFFSET == 0);
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(IFREQ_LEN == 32);
+        assert!(IFREQ_DATA_SIZE == 16);
+        assert!(IFCONF_BUF_OFFSET == 4);
+        assert!(RTENTRY_LEN == 84);
+        assert!(RT_DST == 4);
+        assert!(RT_GATEWAY == 20);
+        assert!(RT_GENMASK == 36);
+        assert!(RT_FLAGS == 52);
+        assert!(RT_DEV == 68);
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(IFREQ_LEN == 40);
+        assert!(IFREQ_DATA_SIZE == 24);
+        assert!(IFCONF_BUF_OFFSET == 8);
+        assert!(RTENTRY_LEN == 120);
+        assert!(RT_DST == 8);
+        assert!(RT_GATEWAY == 24);
+        assert!(RT_GENMASK == 40);
+        assert!(RT_FLAGS == 56);
+        assert!(RT_DEV == 88);
+    }
+};
 
 pub struct Socket {
     network: NetNamespaceView,
@@ -70,6 +122,7 @@ pub struct Socket {
     inode: u64,
     ip_domain: u32,
     async_mode: AtomicBool,
+    receive_timestamp_new: AtomicBool,
     owner: AtomicI32,
 }
 
@@ -85,6 +138,7 @@ impl Socket {
             inode: allocate_socket_inode(),
             ip_domain,
             async_mode: AtomicBool::new(false),
+            receive_timestamp_new: AtomicBool::new(false),
             owner: AtomicI32::new(0),
         }
     }
@@ -200,6 +254,14 @@ impl Socket {
 
     pub fn ip_domain(&self) -> u32 {
         self.ip_domain
+    }
+
+    pub(crate) fn receive_timestamp_new(&self) -> bool {
+        self.receive_timestamp_new.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_receive_timestamp_new(&self, new: bool) {
+        self.receive_timestamp_new.store(new, Ordering::Release);
     }
 
     pub(crate) fn is_inet(&self) -> bool {
@@ -492,7 +554,7 @@ pub(super) fn device_ioctl(
             }
             SIOCGIFMAP => {
                 read_ifreq_interface(network, current, arg)?;
-                write_ifreq_data(current, arg, &[0; 24])?;
+                write_ifreq_data(current, arg, &[0; IFREQ_DATA_SIZE])?;
             }
             // In the "can be done by all, return a value" read-only group with the
             // other SIOCGIF* getters, but dev_ifsioc_locked has no bonding master to
@@ -519,10 +581,16 @@ pub(super) fn device_ioctl(
             // (ENODEV, then EFAULT, then EOPNOTSUPP) and parity with the sibling SIOC*IF* arms.
             SIOCETHTOOL => {
                 read_ifreq_interface(network, current, arg)?;
-                let data_ptr = usize::from_ne_bytes(read_user_bytes::<8>(
+                #[cfg(target_pointer_width = "64")]
+                let data_ptr = u64::from_ne_bytes(read_user_bytes::<8>(
                     current,
                     (arg + IFREQ_DATA_OFFSET) as *const u8,
-                )?);
+                )?) as usize;
+                #[cfg(target_pointer_width = "32")]
+                let data_ptr = u32::from_ne_bytes(read_user_bytes::<4>(
+                    current,
+                    (arg + IFREQ_DATA_OFFSET) as *const u8,
+                )?) as usize;
                 read_user_bytes::<4>(current, data_ptr as *const u8)?;
                 return Err(StarryError::OperationNotSupported);
             }
@@ -745,7 +813,7 @@ fn write_ifconf_entry(
     name: &str,
     ip: [u8; 4],
 ) -> StarryResult<()> {
-    let mut ifreq = [0; IFREQ_COMPAT_LEN];
+    let mut ifreq = [0; IFREQ_LEN];
     let name = name.as_bytes();
     let name_len = name.len().min(IFREQ_NAME_LEN - 1);
     ifreq[..name_len].copy_from_slice(&name[..name_len]);
@@ -793,15 +861,15 @@ fn write_ifconf(
     if buf != 0 {
         let mut written = 0;
         for (name, ip) in interfaces {
-            if ifc_len < (written + IFREQ_COMPAT_LEN) as i32 {
+            if ifc_len < (written + IFREQ_LEN) as i32 {
                 break;
             }
             write_ifconf_entry(current, buf, written, &name, ip)?;
-            written += IFREQ_COMPAT_LEN;
+            written += IFREQ_LEN;
         }
         len = (written as i32).to_ne_bytes();
     } else {
-        len = ((interfaces.len() * IFREQ_COMPAT_LEN) as i32).to_ne_bytes();
+        len = ((interfaces.len() * IFREQ_LEN) as i32).to_ne_bytes();
     }
     vm_write_slice(current, (arg + IFCONF_LEN_OFFSET) as *mut u8, &len)?;
     Ok(())
@@ -942,5 +1010,49 @@ impl Pollable for Socket {
         events: IoEvents,
     ) {
         unsafe { self.inner.register_exclusive(sink, events) };
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    #[test]
+    fn net_ioctl_layout_rules_hold() {
+        assert_eq!(super::IFREQ_NAME_LEN, 16);
+        assert_eq!(super::IFREQ_DATA_OFFSET, 16);
+        assert_eq!(super::IFCONF_LEN_OFFSET, 0);
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(super::IFREQ_LEN, 32);
+            assert_eq!(super::IFREQ_DATA_SIZE, 16);
+            assert_eq!(super::IFCONF_BUF_OFFSET, 4);
+            assert_eq!(super::RTENTRY_LEN, 84);
+            assert_eq!(
+                (
+                    super::RT_DST,
+                    super::RT_GATEWAY,
+                    super::RT_GENMASK,
+                    super::RT_FLAGS,
+                    super::RT_DEV,
+                ),
+                (4, 20, 36, 52, 68)
+            );
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(super::IFREQ_LEN, 40);
+            assert_eq!(super::IFREQ_DATA_SIZE, 24);
+            assert_eq!(super::IFCONF_BUF_OFFSET, 8);
+            assert_eq!(super::RTENTRY_LEN, 120);
+            assert_eq!(
+                (
+                    super::RT_DST,
+                    super::RT_GATEWAY,
+                    super::RT_GENMASK,
+                    super::RT_FLAGS,
+                    super::RT_DEV,
+                ),
+                (8, 24, 40, 56, 88)
+            );
+        }
     }
 }

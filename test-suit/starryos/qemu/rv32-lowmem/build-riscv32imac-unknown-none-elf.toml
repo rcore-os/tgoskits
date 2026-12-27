@@ -1,0 +1,10 @@
+features = ["ax-driver/serial"]
+max_cpu_num = 1
+log = "Info"
+target = "riscv32imac-unknown-none-elf"
+
+[env]
+SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR = "0x80400000"
+SOMEBOOT_RISCV32_KERNEL_LOAD_VADDR = "0xF0000000"
+SOMEBOOT_RISCV32_PAGE_OFFSET = "0x60000000"
+AX_TASK_THREAD_CAPACITY = "512"

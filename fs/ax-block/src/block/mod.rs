@@ -6,10 +6,13 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use crate::{BlockError, BlockResult};
 
+mod read_only;
 pub mod runtime;
 
 #[cfg(all(test, feature = "write-zeroes"))]
 mod region_tests;
+
+pub use read_only::ReadOnlyBlockDevice;
 
 #[cfg(feature = "cache")]
 pub mod cache;

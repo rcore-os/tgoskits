@@ -64,6 +64,7 @@ aic8800-wifi = [
     "dep:sdmmc-host",
     "dep:sha1",
 ]
+esp32s31-wifi = ["net", "dep:esp32s31-hosted"]
 
 usb = ["dep:crab-usb"]
 rockchip-dwc-xhci = ["usb", "rockchip-soc", "rockchip-pm"]
@@ -179,6 +180,7 @@ intel-hda = { workspace = true, optional = true }
 sg200x-pwm = { workspace = true, optional = true }
 cv181x-clock = { workspace = true, optional = true }
 aic8800 = { workspace = true, optional = true }
+esp32s31-hosted = { workspace = true, optional = true }
 ahci-driver = { workspace = true, optional = true }
 arm-scmi-rs = { workspace = true, optional = true }
 smccc = { version = "0.2", optional = true }

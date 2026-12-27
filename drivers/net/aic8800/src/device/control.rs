@@ -177,7 +177,9 @@ impl ControlState {
                 .map_err(map_wpa_error)?
         };
         match action {
-            HandshakeAction::SendM2(frame) => Ok(ControlEffect::TransmitEapol(frame)),
+            HandshakeAction::SendM2(frame) | HandshakeAction::RetransmitM4(frame) => {
+                Ok(ControlEffect::TransmitEapol(frame))
+            }
             HandshakeAction::InstallKeys(keys) => {
                 if !self.has_command_capacity(2, 88) {
                     return Err(AicError::ControlQueueFull);

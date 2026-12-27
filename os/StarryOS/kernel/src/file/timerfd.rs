@@ -21,10 +21,9 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{time::Duration};
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
+
 
 use ax_lazyinit::LazyLock;
 use ax_runtime::hal::time::monotonic_time;

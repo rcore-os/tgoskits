@@ -19,6 +19,8 @@ ahci-driver
 dma-api
 rdif-block
 aic8800
+esp32s31-hosted
+wifi-wpa2
 rdif-eth
 ax-runtime
 ax-std

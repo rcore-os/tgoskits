@@ -103,6 +103,28 @@ const ARCH_SPECS: &[ArchSpec] = &[
         },
     },
     ArchSpec {
+        arch: "riscv32",
+        target: ax_config::boards::TARGET_RISCV32,
+        default_rootfs_image: "rootfs-riscv32-alpine.img",
+        cross_compile: CrossCompileSpec {
+            llvm_target: "riscv32-linux-musl",
+            clang_target_flags: &["-march=rv32imac", "-mabi=ilp32"],
+            rust_musl_target: "riscv32gc-unknown-linux-musl",
+            cmake_system_processor: "riscv32",
+            guest_tool_dir: "usr/riscv32-alpine-linux-musl/bin",
+            gnu_tool_prefix: "riscv32-linux-musl",
+            qemu_user_binaries: &["qemu-riscv32-static", "qemu-riscv32"],
+        },
+        linux_qemu: LinuxQemuSpec {
+            binary: "qemu-system-riscv32",
+            machine: "virt",
+            cpu: Some("rv32"),
+            console: "ttyS0",
+            network_device: "virtio-net-pci",
+            kernel_args: &[],
+        },
+    },
+    ArchSpec {
         arch: "loongarch64",
         target: ax_config::boards::TARGET_LOONGARCH64,
         default_rootfs_image: "rootfs-loongarch64-alpine.img",
@@ -126,9 +148,9 @@ const ARCH_SPECS: &[ArchSpec] = &[
     },
 ];
 
-const SUPPORTED_ARCH_VALUES: &str = "aarch64, x86_64, riscv64, loongarch64";
+const SUPPORTED_ARCH_VALUES: &str = "aarch64, x86_64, riscv32, riscv64, loongarch64";
 const SUPPORTED_TARGET_VALUES: &str = "x86_64-unknown-none, aarch64-unknown-none-softfloat, \
-                                       riscv64gc-unknown-none-elf, \
+                                       riscv32imac-unknown-none-elf, riscv64gc-unknown-none-elf, \
                                        loongarch64-unknown-none-softfloat";
 
 pub(crate) fn supported_arches() -> Vec<&'static str> {

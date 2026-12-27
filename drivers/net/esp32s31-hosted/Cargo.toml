@@ -1,0 +1,16 @@
+[package]
+name = "esp32s31-hosted"
+version = "0.1.0"
+description = "ESP32-S31 ESP-Hosted shared-memory Wi-Fi host driver."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "esp32s31_hosted"
+
+[dependencies]
+log = { workspace = true }
+rdif-eth = { workspace = true }
+thiserror = { workspace = true }
+wifi-wpa2 = { workspace = true }

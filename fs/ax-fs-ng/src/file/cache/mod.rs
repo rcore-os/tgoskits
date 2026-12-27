@@ -1,3 +1,6 @@
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
 mod backing;
 mod fill;
 mod mapping;
@@ -17,14 +20,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-#[cfg(feature = "vfs")]
-use core::sync::atomic::AtomicUsize;
-use core::{
-    num::NonZeroUsize,
-    ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::{num::NonZeroUsize, ops::Deref};
 
+#[cfg(feature = "vfs")]
+use ax_atomic::AtomicUsize;
 use ax_io::prelude::*;
 #[cfg(feature = "native-block")]
 use axfs_ng_vfs::{CacheHost, CacheWriteback};

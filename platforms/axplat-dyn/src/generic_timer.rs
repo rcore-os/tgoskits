@@ -1,7 +1,6 @@
 //! ARM Generic Timer.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
+use ax_atomic::{AtomicU64, Ordering};
 use ax_lazyinit::OnceLock;
 
 const UNINIT_EPOCH_OFFSET_NANOS: u64 = u64::MAX;
@@ -63,7 +62,7 @@ impl ClockScale {
 
 #[inline(always)]
 pub(crate) fn current_ticks() -> u64 {
-    somehal::timer::ticks() as _
+    somehal::timer::ticks()
 }
 
 #[inline(always)]

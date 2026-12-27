@@ -474,7 +474,12 @@ def _cpu_selections(workspace_root: Path, registrations: Sequence[tuple[dict[str
         # a common helper and scheduling unrelated QEMU cases.
         module = next((Path(part).stem.replace("_", "-") for part in relative.parts[1:]
             if Path(part).stem.replace("_", "-") in graph), None)
-    arch = next((part for part in (Path(item).stem for item in relative.parts) if part in ARCH_TARGETS), None)
+    hinted_arch = next((part for part in (Path(item).stem for item in relative.parts) if part in ARCH_TARGETS), None)
+    registered_arches = _registered_arches(registrations, "arceos-qemu", "cpu")
+    # An unregistered architecture (for example riscv32) falls back to every
+    # registered ArceOS CPU suite instead of failing the plan.
+    arch = hinted_arch if hinted_arch in registered_arches else None
+    unregistered_arch = hinted_arch is not None and arch is None
     # A helper without its own capability is shared: conservatively select
     # all consumers instead of silently dropping its source change.
     if module not in graph:
@@ -485,7 +490,7 @@ def _cpu_selections(workspace_root: Path, registrations: Sequence[tuple[dict[str
         if board_source or (arch and case.arch != arch):
             continue
         if _is_prefix(absolute, normal / "configs"):
-            if _is_prefix(absolute, case.case_dir):
+            if unregistered_arch or _is_prefix(absolute, case.case_dir):
                 matches.append(case)
             continue
         if module:
@@ -543,8 +548,13 @@ def _selections_for_path(
             group = relative.parts[0]
             root = workspace_root / SUITE_ROOTS["arceos"] / group
             cases = _generic_arceos_runtime_cases(workspace_root, group)
-            return _runtime_selections(registrations, path,
-                _matching_runtime_cases(cases, workspace_root / path, workspace_root), suite_group=group)
+            matched = _matching_runtime_cases(cases, workspace_root / path, workspace_root)
+            if not matched:
+                hinted_arches = _arches_for_path(path)
+                registered_arches = _registered_arches(registrations, "arceos-qemu", group)
+                if hinted_arches and not (hinted_arches & registered_arches):
+                    matched = cases
+            return _runtime_selections(registrations, path, matched, suite_group=group)
         if relative.parts and relative.parts[0].startswith("board-"):
             board_root = workspace_root / SUITE_ROOTS["arceos"] / relative.parts[0]
             if (board_root / "suite.toml").is_file():
@@ -553,7 +563,7 @@ def _selections_for_path(
                 return _runtime_selections(registrations, path,
                     _matching_runtime_cases(cases, workspace_root / path, workspace_root) or cases)
             return _discovered_selections(workspace_root, registrations, path, "arceos")
-        selections = _arceos_selections(registrations, path)
+        selections = _arceos_selections(workspace_root, registrations, path)
         if relative.parts and relative.parts[0] == "rust":
             selections += _rust_board_selections(workspace_root, registrations, path)
         return selections
@@ -673,6 +683,7 @@ def _arceos_app_selections(
 
 
 def _arceos_selections(
+    workspace_root: Path,
     registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
     path: Path,
 ) -> list[SuiteSelection]:
@@ -691,13 +702,19 @@ def _arceos_selections(
         case = relative.parts[2]
         display_case = f"rust/{case}"
 
-    arches = _arches_for_path(path)
+    group_root = workspace_root / SUITE_ROOTS["arceos"] / group
+    registered_arches = {
+        arch
+        for arch in _registered_arches(registrations, "arceos-qemu")
+        if (group_root / f"qemu-{arch}.toml").is_file()
+    }
+    arches = _arches_for_path(path) & registered_arches
     if not arches:
-        arches = {
-            registration["arch"]
-            for _, registration in registrations
-            if registration["kind"] == "arceos-qemu" and registration.get("group") is None
-        }
+        # An architecture without a registered ArceOS QEMU check at this group
+        # (for example riscv32 for the C suite) conservatively selects every
+        # registered ArceOS QEMU suite for the group instead of dropping the
+        # path or routing it to board checks.
+        arches = registered_arches
 
     selections = []
     for arch in sorted(arches, key=_arch_sort_key):
@@ -976,8 +993,11 @@ def _rust_board_selections(workspace_root: Path, registrations, path: Path) -> l
     if parts and parts[-1] == "mod":
         parts.pop()
     module = "crate::" + "::".join(parts)
+    arch_hints = _arches_for_path(path)
     declarations = {(board, name) for _, board, name, batch in _board_suite_batches(root)
-        if batch["executor"] == "rust" and (shared or any(
+        if batch["executor"] == "rust"
+        and (not arch_hints or batch["arch"] in arch_hints)
+        and (shared or any(
             test["entry"].startswith(module + "::") for test in batch["tests"]))}
     cases = [case for case in _discover_runtime_cases(root, "arceos")
         if case.kind == "arceos-board" and (case.board, case.case) in declarations]
@@ -1327,6 +1347,20 @@ def _nearest_board_build_config(start: Path, root: Path) -> Path | None:
         if directory == root:
             break
     return None
+
+
+def _registered_arches(
+    registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    kind: str,
+    group: str | None = None,
+) -> set[str]:
+    return {
+        registration["arch"]
+        for _, registration in registrations
+        if registration["kind"] == kind
+        and registration.get("group") == group
+        and registration.get("arch") is not None
+    }
 
 
 def _registered_template(
@@ -1693,6 +1727,8 @@ def _arches_for_path(path: Path) -> set[str]:
             arches.add(arch)
     if "riscv64gc" in rendered:
         arches.add("riscv64")
+    if "riscv32gc" in rendered or "riscv32imac" in rendered:
+        arches.add("riscv32")
     return arches
 
 

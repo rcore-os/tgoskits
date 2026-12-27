@@ -2,6 +2,11 @@ use ax_cpu::{registers::GeneralRegisters, user::UserContext};
 
 use crate::{SignalSet, SignalStack};
 
+/// Linux RISC-V `struct sigcontext` reserves a fixed-size FP state area
+/// regardless of XLEN; the 528-byte size corresponds to 66 machine words on
+/// RV64 and must not shrink with the target pointer width.
+const RISCV_FPSTATE_SIZE: usize = 528;
+
 core::arch::global_asm!(
     "
 .section .text
@@ -19,7 +24,7 @@ signal_trampoline:
 #[derive(Clone, Copy)]
 pub struct MContext {
     gregs: SignalGeneralRegisters,
-    fpstate: [usize; 66],
+    fpstate: [u8; RISCV_FPSTATE_SIZE],
 }
 
 // SAFETY: both fields are contiguous integer storage, and their combined size
@@ -30,7 +35,7 @@ impl MContext {
     pub fn new(uctx: &UserContext) -> Self {
         Self {
             gregs: SignalGeneralRegisters::new(uctx),
-            fpstate: [0; 66],
+            fpstate: [0; RISCV_FPSTATE_SIZE],
         }
     }
 
@@ -165,7 +170,12 @@ pub struct UContext {
     pub stack: SignalStack,
     pub sigmask: SignalSet,
     __unused: [u8; 1024 / 8 - size_of::<SignalSet>()],
+    /// Explicit C ABI padding before the 16-byte-aligned `mcontext`: 8 bytes
+    /// on RV64 and 12 bytes on RV32.
+    #[cfg(target_pointer_width = "64")]
     __mcontext_align: [u8; 8],
+    #[cfg(target_pointer_width = "32")]
+    __mcontext_align: [u8; 12],
     pub mcontext: MContext,
 }
 
@@ -181,7 +191,10 @@ impl UContext {
             stack: SignalStack::default(),
             sigmask,
             __unused: [0; 1024 / 8 - size_of::<SignalSet>()],
+            #[cfg(target_pointer_width = "64")]
             __mcontext_align: [0; 8],
+            #[cfg(target_pointer_width = "32")]
+            __mcontext_align: [0; 12],
             mcontext: MContext::new(uctx),
         }
     }
@@ -190,7 +203,20 @@ impl UContext {
 const _: () = {
     assert!(size_of::<SignalGeneralRegisters>() == 32 * size_of::<usize>());
     assert!(core::mem::offset_of!(MContext, fpstate) == 32 * size_of::<usize>());
-    assert!(size_of::<MContext>() == 98 * size_of::<usize>());
-    assert!(core::mem::offset_of!(UContext, mcontext) == 176);
-    assert!(size_of::<UContext>() == 960);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(size_of::<MContext>() == 784);
+        assert!(core::mem::offset_of!(UContext, stack) == 16);
+        assert!(core::mem::offset_of!(UContext, sigmask) == 40);
+        assert!(core::mem::offset_of!(UContext, mcontext) == 176);
+        assert!(size_of::<UContext>() == 960);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(size_of::<MContext>() == 656);
+        assert!(core::mem::offset_of!(UContext, stack) == 8);
+        assert!(core::mem::offset_of!(UContext, sigmask) == 20);
+        assert!(core::mem::offset_of!(UContext, mcontext) == 160);
+        assert!(size_of::<UContext>() == 816);
+    }
 };

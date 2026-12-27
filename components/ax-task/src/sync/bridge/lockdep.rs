@@ -1,9 +1,8 @@
 //! Runtime-facing lockdep diagnostics owned by ax-task.
 
-use core::{
-    panic::Location,
-    sync::atomic::{AtomicPtr, AtomicU32},
-};
+use core::panic::Location;
+
+use ax_atomic::{AtomicPtr, AtomicU32};
 
 /// Borrowed lock-class storage from an external fixed-layout wrapper.
 #[derive(Clone, Copy)]

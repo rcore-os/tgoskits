@@ -391,6 +391,40 @@ pub(super) fn init(bootargs: Option<&str>) {
     if let Some(range) = archive {
         release_archive_pages(range);
     }
+    // Board rootfs: mount the read-only image supplied by the board boot hook
+    // before root selection. A missing or invalid image keeps the initramfs root.
+    #[cfg(feature = "ext4fs")]
+    let memory = match ax_driver::block::boot_root_image() {
+        Some(image) => {
+            let blocks = (image.len / image.block_size) as u64;
+            let device = ax_block::ReadOnlyBlockDevice::new(
+                image.name,
+                image.base,
+                image.len,
+                image.block_size,
+            );
+            let region = ax_block::BlockRegion::from_num_blocks(blocks);
+            match ax_fs_ng::block_filesystem::mount_block_filesystem_readonly(
+                ax_fs_ng::BlockFilesystemType::new(image.filesystem),
+                Box::new(device),
+                region,
+            ) {
+                Ok(fs) => {
+                    info!("board root image {} mounted read-only", image.name);
+                    Some(fs)
+                }
+                Err(error) => {
+                    warn!(
+                        "board root image {} mount failed: {error:?}; keeping the initramfs root",
+                        image.name
+                    );
+                    memory
+                }
+            }
+        }
+        None => memory,
+    };
+
     #[cfg(feature = "starry-init")]
     let early_init = Some(
         ax_fs_ng::bootargs::tokens(bootargs.unwrap_or(""))

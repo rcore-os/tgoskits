@@ -88,11 +88,14 @@ pub(crate) fn initialize_primary(cpu_id: usize) -> Result<(), TaskError> {
     // Linux's periodic Fair balance is a scheduler-tick fallback. Keep the
     // runtime's diagnostic tick override as one complete latency bound instead
     // of leaving an independent hard-coded 10 ms balance deadline active.
-    let config = TaskSystemConfig::new(cpu_count)
+    let mut config = TaskSystemConfig::new(cpu_count)
         .with_balance_interval_ns(crate::build_info::SCHEDULER_TICK_INTERVAL_NANOS)
         .with_nohz_full_mask(nohz_full)
         .with_exclusive_cpu_pool(exclusive_pool)
         .with_housekeeping_cpus(housekeeping);
+    if let Some(capacity) = crate::build_info::THREAD_CAPACITY {
+        config = config.with_thread_capacity(capacity);
+    }
     let capacities = (0..config.cpu_count())
         .map(|cpu| ax_hal::topology::cpu_capacity(cpu).ok_or(TaskError::InvalidConfiguration))
         .collect::<Result<Vec<_>, _>>()?;
@@ -253,7 +256,11 @@ fn initialize_current_cpu(cpu_id: usize) -> Result<ThreadId, TaskError> {
     }
     #[cfg(feature = "uspace")]
     {
-        let kernel_root = if cfg!(any(target_arch = "x86_64", target_arch = "riscv64")) {
+        let kernel_root = if cfg!(any(
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "riscv32"
+        )) {
             ax_cpu::mmu::read_kernel_page_table().as_usize()
         } else {
             0

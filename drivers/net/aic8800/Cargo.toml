@@ -40,16 +40,13 @@ dma-api = { workspace = true, features = ["pool"] }
 ax-runtime = { path = "../../../os/arceos/modules/axruntime", features = ["host-test"] }
 
 [dependencies]
-aes-kw.workspace = true
 dma-api = { workspace = true, optional = true }
-hmac.workspace = true
 log = { workspace = true }
 rdif-eth = { workspace = true, optional = true }
 ringbuf = { workspace = true, features = ["alloc"], optional = true }
 sdmmc-host = { workspace = true, optional = true }
 sdmmc-protocol = { workspace = true, default-features = false, features = ["sdio"] }
-sha1.workspace = true
-subtle.workspace = true
 thiserror = { workspace = true }
 tock-registers = { workspace = true }
+wifi-wpa2.workspace = true
 zeroize.workspace = true

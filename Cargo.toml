@@ -23,6 +23,8 @@ members = [
     "components/axtest/axtest_macros",
     "components/cpu-local",
     "components/ax-cgroup",
+    "components/ax-atomic",
+    "components/ax-atomic-bare",
     "components/ax-config",
     "components/ax-lazyinit",
     "components/ax-task",
@@ -170,6 +172,8 @@ ax-api = { version = "0.9", path = "os/arceos/api/arceos_api" }
 ax-arm-pl031 = { version = "0.4", path = "drivers/rtc/arm_pl031" }
 cpu-local = { version = "0.4.3", path = "components/cpu-local" }
 ax-cpu = { version = "0.10.3", path = "components/axcpu" }
+ax-atomic = { version = "0.1.0", path = "components/ax-atomic" }
+ax-atomic-bare = { version = "0.1.0", path = "components/ax-atomic-bare" }
 ax-cpumask = { version = "0.4", path = "components/cpumask" }
 ax-config = { version = "0.1", path = "components/ax-config" }
 ax-crate-interface = { version = "0.5", path = "components/crate_interface" }
@@ -298,6 +302,8 @@ rsext4 = { version = "0.10", path = "fs/rsext4" }
 scope-local = { version = "0.6", path = "components/scope-local" }
 sdmmc-host = { version = "0.1", path = "drivers/blk/sdmmc-host" }
 aic8800 = { version = "0.3", path = "drivers/net/aic8800" }
+esp32s31-hosted = { version = "0.1", path = "drivers/net/esp32s31-hosted" }
+wifi-wpa2 = { version = "0.1", path = "drivers/net/wifi-wpa2" }
 crab-usb = { version = "0.12", path = "drivers/usb/usb-host" }
 usb-if = { version = "0.8", path = "drivers/usb/usb-if" }
 uvc-if = { version = "0.1", path = "drivers/usb/uvc-if" }

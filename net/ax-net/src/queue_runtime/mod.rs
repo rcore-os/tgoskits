@@ -745,6 +745,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             let task =
                 match ax_task::thread::ThreadBuilder::new(format!("net-queue-cpu{owner_cpu}"))
                     .affinity(affinity)
+                    .stack_size(crate::consts::NET_THREAD_STACK_SIZE)
                     .spawn(move || queue_executor_main(groups, wifi, task_control))
                 {
                     Ok(task) => task,
