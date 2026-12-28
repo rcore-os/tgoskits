@@ -21,10 +21,10 @@ pub extern "C" fn kernel_entry() -> ! {
 /// # Safety
 /// A trusted loader verified relocation and identity mapping for one CPU with
 /// local interrupts masked and `RSP % 16 == 8`. RDI is a valid post-EBS v5
-/// `HandoffRecord` and RSI the ACPI 2 RSDP physical address. The record, stack
-/// and ACPI tables lie in RESERVED ranges and do not overlap the target image
-/// or one another; ACPI data referenced by those ranges is readable and
-/// immutable within the identity mapping, and the stack remains writable.
+/// `HandoffRecord` with no resources or display. RSI holds the ACPI 2 RSDP
+/// physical address. ACPI tables are RESERVED, readable and immutable.
+/// The record and writable stack are RESERVED or explicitly RECLAIMABLE
+/// until takeover. These ranges are disjoint from each other and the image.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn x86_64_warm_entry_rust(pointer: *const HandoffRecord, rsdp: usize) -> ! {
     ax_cpu::interrupt::disable_irqs();

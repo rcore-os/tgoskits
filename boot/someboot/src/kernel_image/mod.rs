@@ -13,6 +13,8 @@ use alloc::vec::Vec;
 mod probe;
 mod rela;
 
+#[cfg(feature = "x86_64-elf")]
+pub use probe::probe_x86_acpi;
 pub use probe::{Probe, probe_layout};
 
 /// Link base of a high-half receiver, not the loader.

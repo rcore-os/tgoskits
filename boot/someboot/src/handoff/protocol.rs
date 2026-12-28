@@ -274,7 +274,9 @@ impl HandoffRecord {
         self.validate_with_map().map(|_| ())
     }
 
-    fn validate_with_map(&self) -> Result<(&str, Option<super::memory::BootMap>), HandoffError> {
+    pub(super) fn validate_with_map(
+        &self,
+    ) -> Result<(&str, Option<super::memory::BootMap>), HandoffError> {
         validate_header(self.header)?;
         let cmdline = self.cmdline()?;
         if !self.image.valid()

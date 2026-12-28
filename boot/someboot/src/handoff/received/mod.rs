@@ -61,10 +61,20 @@ cfg_select! {
                 return;
             };
             // SAFETY: takeover is exclusive and precedes publication to the allocator.
-            let report = unsafe { mem::update_boot_memory_map(|map| release(map, resources)) };
+            let report =
+                unsafe { mem::update_boot_memory_map(|map| release_boot_memory(map, resources)) };
             // SAFETY: the boot CPU publishes the completed report once before SMP.
             unsafe { RECLAIMED.update(|slot| *slot = Some(report)) };
             print_report(RECLAIMED.as_ref().expect("published takeover report"));
+        }
+
+        fn release_boot_memory(
+            map: &mut mem::MemoryMap,
+            resources: &[ResourceSnapshot],
+        ) -> TakeoverReport {
+            #[cfg(target_arch = "x86_64")]
+            x86_64::protect_low_ram(map);
+            release(map, resources)
         }
 
         fn print_report(report: &TakeoverReport) {

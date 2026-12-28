@@ -115,8 +115,8 @@ unsafe fn read_rsdp(pointer: NonNull<u8>, address: usize, pages: &Range<usize>) 
 
 cfg_select! {
     any(test, target_arch = "x86_64") => {
-        /// Validates the firmware ACPI 2.0 RSDP and XSDT before warm boot
-        /// publishes the RSDP. Sub-tables and firmware device data are trusted.
+        /// Validates the ACPI 2.0 RSDP, XSDT and reserved extents of all
+        /// direct XSDT children before warm boot publishes the RSDP.
         ///
         /// # Safety
         /// `reserved` must accept only nonempty, non-wrapping RESERVED ranges
@@ -178,7 +178,19 @@ cfg_select! {
             // SAFETY: the reserved check and `read_sdt_with` cover the whole root
             // table, which the caller maps as readable and immutable.
             let bytes = unsafe { core::slice::from_raw_parts(to_virt(xsdt).cast_const(), len) };
-            valid_checksum(bytes)
+            valid_checksum(bytes)?;
+            let header_len = size_of::<SdtHeader>();
+            for &address in bytes[header_len..].as_chunks::<8>().0 {
+                let entry = usize::try_from(u64::from_le_bytes(address)).ok()?;
+                if entry == 0 || !reserved(entry, header_len) {
+                    return None;
+                }
+                let child = read_sdt_with(&(0..0), entry, &to_virt)?;
+                if !reserved(entry, child.length() as usize) {
+                    return None;
+                }
+            }
+            Some(())
         }
 
         fn valid_checksum(bytes: &[u8]) -> Option<()> {
@@ -304,7 +316,11 @@ fn checksum(bytes: &[u8]) -> u8 {
 }
 
 #[cfg(test)]
-pub(crate) fn init_test_tables(rsdp: &mut [u8; 36], xsdt: &mut [u8; 44]) {
+pub(crate) fn init_test_tables(rsdp: &mut [u8; 36], xsdt: &mut [u8; 44], apic: &mut [u8; 44]) {
+    apic[..4].copy_from_slice(b"APIC");
+    apic[4..8].copy_from_slice(&44u32.to_le_bytes());
+    apic[9] = checksum(apic);
+    xsdt[36..].copy_from_slice(&(apic.as_ptr() as u64).to_le_bytes());
     xsdt[..4].copy_from_slice(b"XSDT");
     xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
     xsdt[9] = checksum(xsdt);
@@ -369,52 +385,45 @@ mod tests {
     fn warm_acpi_validates_reserved_rsdp_and_xsdt() {
         let mut xsdt = [0u8; 44];
         let mut rsdp = [0u8; 36];
-        init_test_tables(&mut rsdp, &mut xsdt);
+        let mut apic = [0u8; 44];
+        init_test_tables(&mut rsdp, &mut xsdt, &mut apic);
 
-        let rsdp_len = rsdp.len();
-        let check_warm_acpi = |rsdp: &[u8; 36], xsdt: &[u8; 44], xsdt_len: usize| {
-            let rsdp_address = rsdp.as_ptr() as usize;
-            let xsdt_address = xsdt.as_ptr() as usize;
-            let reserved = move |start: usize, len: usize| {
-                (start == rsdp_address && len <= rsdp_len)
-                    || (start == xsdt_address && len <= xsdt_len)
+        let check_warm_acpi = |rsdp: &[u8], xsdt: &[u8], apic: &[u8]| {
+            let reserved = |start: usize, len: usize| {
+                [rsdp, xsdt, apic]
+                    .iter()
+                    .any(|table| start == table.as_ptr() as usize && len <= table.len())
             };
             // SAFETY: the stack fixtures back the complete tables and `reserved`
             // bounds direct reads to their extents on any host architecture.
-            unsafe { validate_warm_acpi_with(rsdp_address, reserved, |addr| addr as *mut u8) }
+            unsafe {
+                validate_warm_acpi_with(rsdp.as_ptr() as usize, reserved, |addr| addr as *mut u8)
+            }
         };
-        let assert_rejects_broken_prefix_checksum = |rsdp: &mut [u8; 36], xsdt: &[u8; 44]| {
-            let saved = (rsdp[8], rsdp[32]);
-            rsdp[8] = rsdp[8].wrapping_add(1);
-            rsdp[32] = 0;
-            rsdp[32] = checksum(rsdp);
-            assert!(valid_checksum(rsdp).is_some());
-            assert!(valid_checksum(&rsdp[..LEGACY_RSDP_LEN]).is_none());
-            assert!(check_warm_acpi(rsdp, xsdt, xsdt.len()).is_none());
-            (rsdp[8], rsdp[32]) = saved;
-        };
-
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_some());
-        assert_rejects_broken_prefix_checksum(&mut rsdp, &xsdt);
-        rsdp[32] ^= 1;
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
-        rsdp[32] ^= 1;
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len() - 1).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_some());
+        // Break only the legacy checksum while preserving the full byte sum.
+        let mut broken = rsdp;
+        broken[8] = broken[8].wrapping_add(1);
+        broken[32] = broken[32].wrapping_sub(1);
+        assert!(check_warm_acpi(&broken, &xsdt, &apic).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt[..43], &apic).is_none());
         // The OEM field need not be UTF-8. Repair the legacy checksum so
         // the full descriptor still has the same byte sum.
         rsdp[9] = 0xff;
         rsdp[8] = 0;
         rsdp[8] = checksum(&rsdp[..LEGACY_RSDP_LEN]);
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_some());
-        assert_rejects_broken_prefix_checksum(&mut rsdp, &xsdt);
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_some());
         rsdp[32] ^= 1;
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_none());
         rsdp[32] ^= 1;
 
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic[..35]).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic[..43]).is_none());
         xsdt[9] ^= 1;
-        rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
-        rsdp[32] = 0;
-        rsdp[32] = checksum(&rsdp);
-        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_none());
+        xsdt[36..].fill(0);
+        xsdt[9] = 0;
+        xsdt[9] = checksum(&xsdt);
+        assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_none());
     }
 }

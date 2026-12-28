@@ -61,6 +61,39 @@ pub mod memory_kind {
     }
 }
 
+#[cfg(any(
+    test,
+    all(feature = "x86_64-elf", target_arch = "x86_64", target_os = "none")
+))]
+impl MemoryRegion {
+    pub(super) const fn new(start: u64, len: u64, kind: u32) -> Self {
+        Self {
+            range: PhysicalRange::new(start, len),
+            kind,
+            reserved: 0,
+        }
+    }
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", not(target_os = "uefi"))))]
+pub(crate) fn slice_covers_kind(regions: &[MemoryRegion], range: PhysicalRange, kind: u32) -> bool {
+    let Some(end) = range.end() else {
+        return false;
+    };
+    // Validated source regions are disjoint but may arrive out of order.
+    let mut cursor = range.start;
+    while cursor < end {
+        let Some(next) = regions.iter().find_map(|r| {
+            let limit = r.range.end()?;
+            (r.kind == kind && r.range.start <= cursor && cursor < limit).then_some(limit)
+        }) else {
+            return false;
+        };
+        cursor = next;
+    }
+    range.len != 0
+}
+
 #[derive(Clone)]
 pub(crate) struct BootMap<const N: usize = MAX_REGIONS> {
     pub regions: [MemoryRegion; N],
@@ -268,13 +301,25 @@ mod tests {
         let map = record.receiver_map(&[]).unwrap();
 
         assert_eq!(map.len, 4);
-        assert!(map.contains_kind(0, 0x2000, RESERVED));
-        assert!(map.contains_kind(0x800, 0x1800, RESERVED));
-        assert!(map.contains_kind(0x2000, 0x1000, FREE));
-        assert!(!map.contains_kind(0x1000, 0x1001, RESERVED));
-        assert!(!map.contains_kind(0x4000, 0x3000, RESERVED));
-        assert!(!map.contains_kind(0x1000, 0, RESERVED));
-        assert!(!map.contains_kind(0x1000, u64::MAX, RESERVED));
+        for (start, len, kind, expected) in [
+            (0, 0x2000, RESERVED, true),
+            (0x800, 0x1800, RESERVED, true),
+            (0x2000, 0x1000, FREE, true),
+            (0x1000, 0x1001, RESERVED, false),
+            (0x4000, 0x3000, RESERVED, false),
+            (0x1000, 0, RESERVED, false),
+            (0x1000, u64::MAX, RESERVED, false),
+        ] {
+            assert_eq!(
+                slice_covers_kind(
+                    &record.memory_map[..5],
+                    PhysicalRange::new(start, len),
+                    kind
+                ),
+                expected
+            );
+            assert_eq!(map.contains_kind(start, len, kind), expected);
+        }
     }
 
     #[test]

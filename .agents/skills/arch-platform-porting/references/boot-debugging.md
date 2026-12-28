@@ -9,12 +9,12 @@ someboot 的最终 ELF 导出 `x86_64_warm_entry` 符号。可信加载器须已
 `arch/x86_64/head.rs` 的冷、热入口共用重定位循环，进入 Rust 前清除 DF。热入口保留 RDI 和 RSI。
 `arch/x86_64/entry.rs` 负责 CPU 初始化和启动编排，`handoff/received/x86_64.rs` 校验并发布接收状态，`handoff/received/takeover.rs` 恢复内存图并在接管时回收旧页。
 x86_64 和 LoongArch 恢复继承内存图时，先校验镜像边界，再将当前内核实际占用的页登记为 `KImage`，保留分配区两端的填充页。启动布局检查要求镜像范围完整覆盖。
-RDI 为有效 post-EBS v5 且 `resource_count=0` 的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
-record、栈和全部 ACPI 表位于 RESERVED 区域。空或无效记录直接拒绝，不退回冷启动。
+RDI 为有效 post-EBS v5、`resource_count=0` 且未携带继承显示帧缓冲的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
+全部 ACPI 表（含 XSDT 直接子表）必须位于 RESERVED 区域；记录和过渡栈还可使用原始记录中显式标记为 RECLAIMABLE 的区间，接管前不可分配。空或无效记录直接拒绝，不退回冷启动。
 RSDP 的 OEM ID 含非 UTF-8 字节时仍可热启动，但前 20 字节和完整 36 字节的校验和必须分别为零。
-RSDP 与 XSDT 的保留区、签名、长度和 XSDT 校验和检查仍然生效。
+校验 RSDP 双校验和、XSDT 签名与校验和，并确认 RSDP、XSDT 及直接子表的完整声明范围均位于 RESERVED。
 接收端在完成新栈、页表、异常向量及 CPU 本地区域接管后，才通过 `complete_boot_takeover()` 将
-`BootReclaimable` 转给分配器。冷启动跳过该步骤。固件保留区、MMIO、新镜像与当前初始内存盘均不得提前释放。
+`BootReclaimable` 转给分配器（x86_64 低 2 MiB 固定保留区内的待回收部分转为 Reserved，不放给分配器）。冷启动跳过该步骤。固件保留区、MMIO、新镜像与当前初始内存盘均不得提前释放。
 `boot_memory_takeover` 只统计移交的物理区间，分配器可用量还需在用户态核实。
 
 ## StarryNixOS 块根初始化入口
@@ -1604,3 +1604,8 @@ DT 从 `/chosen` 获取 simple-framebuffer。核对最终候选内存图、no-ma
 - 直接 EFI 启动可以传 `splash.assets=esp` 并提供 `\EFI\BOOT\boot-assets.cpio`。LoadFile2 已交付 initrd 时由加载器组合，固件不插入 ESP 文件。核对串口的 external assets 字节数、首帧和原生帧，再核对根选择。测试坏包、没有显示器和禁用画面的分支。
 - `local-terminal` 需要可用的运行期显示和键盘。UEFI 下用标准 VGA 和 virtio-keyboard 检查 `Firmware framebuffer active`，再用 virtio-vga 和原生驱动检查 `native frame committed`。ArceOS Shell 的原生路径另开 `native-gpu`，Axvisor 固件路径显式开 `host-firmware` 并排除直通。检查本地键盘和独立串口。
 - 原生探测前必须结束早期借用。控制器复位前声明冲突，归属未知按冲突处理。已撤销的固件地址不能在探测失败后再用。无原生驱动时逐页核对新映射的物理地址、写权限和缓存属性，验证主平面恢复和脏行刷新。详见 `docs/design/early-display.md`。
+
+### 本地 x86_64 单核发送端与 ELF 探测（实验）
+
+热入口 note 末字段 `0x80000005` 仅供 `probe_x86_acpi` 识别本地 v5 + ACPI 2 RSDP 接收端，与正式 ABI `1` 隔离。
+Q35 发送端保留固件运行时区的 `Device`/`Normal` 缓存分类，将旧可交接 RAM 标为待回收，仅开放独占目标区的空闲页供早期分配，并在停运前由 `X86WarmHandoff::prepare` 校验各对象对齐与分离。
