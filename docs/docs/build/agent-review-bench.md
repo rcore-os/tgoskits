@@ -70,6 +70,36 @@ cargo xtask agent-review-bench run --pr 3597 \
 
 该模式一次只接受一道题，审查修复提交相对其父提交的差异。工具核实目标文件仍被修改，是否真正修复需要事先人工确认。再次报告同一缺陷时命令失败。对照不计入召回，不能与召回门槛同时使用。
 
+### 1.4 分阶段复核
+
+单次审查中，某个入口的正常结果很容易盖过另一个调用方或某个失败出口。想检查这些遗漏发生在哪里时，加上 `--staged`。这项实验复用同一版 `review-single-pr` 和同一个评审模型，仍由独立的评分会话评分。常规回放默认一次审查，不产生分阶段调用的成本。旧版技能缺少 `references/stages.md` 时显式报错。
+
+```bash
+cargo xtask agent-review-bench run --staged \
+  --agent codex --profile deepseek --model deepseek-flash \
+  --grader-model gpt-6.3-astra --skills-rev HEAD \
+  --min-recall 100 --min-blocking-recall 100
+```
+
+```mermaid
+flowchart LR
+    diff[同一份补丁和只读参考源码] --> local[按文件分组检查实现]
+    diff --> integration[整体检查调用方与跨层契约]
+    diff --> tests[独立检查验收办法]
+    local --> verify[回到补丁核实每条意见]
+    integration --> verify
+    tests --> verify
+    verify --> report[唯一的最终审查]
+    report --> grader[独立评分]
+    expected[已知问题] --> grader
+```
+
+箭头表示资料流向。每题依次启动独立会话。前三类会话互相看不到草稿，最后一个评审会话拿到全部草稿并回到代码复核，可以补充、合并或撤回意见。每次都应用同一套隔离和超时限制。每题只对最终 `review.json` 评分一次。草稿命中但最终未报告仍算漏报。不会根据成绩选择草稿、改判或补跑。阶段失败保留已有产物并返回失败，修正后用新的输出目录重跑。
+
+分组仅用合成仓库的 `git diff --numstat -z --no-renames bench-base..HEAD`。按文件顺序累计增删行数，每组以 800 行、10 个文件为目标，保留完整文件。二进制文件只计文件数，最后一组收纳剩余文件。每题最多 12 个局部会话，另有跨层、测试和复核各一次，总计 4 到 15 次评审，外加一次独立评分。提交较大时请预留时间和推理用量。比较不同模式时同时报告成本，不能把分阶段成绩当成单次调用的能力。
+
+每题的 `stages/plan.json` 保存分组和任务顺序。按序号打开 `stages/<序号>/review.json` 查看草稿，最后一阶段直接写题目目录的最终审查。各阶段的 `usage.json` 记录耗时和用量。题目级用量求和，显式读取路径取并集，某阶段缺少的指标整体记为未知。
+
 ## 2. 新增题目
 
 每个用例放在 `scripts/agent-review-bench/cases/*.toml`，例如下列结构。
@@ -95,7 +125,7 @@ description = "Expected review finding"
 
 ## 3. 读懂结果
 
-默认产物位于 `target/agent-review-bench/<时间>/`。可用 `--output` 另选新目录，避免把不同轮次混在一起。根目录的 `inputs.json` 固定参考提交和技能版本，`summary.json` 汇总客户端、参数、逐题结果和门槛。每题有三个文件。
+默认产物位于 `target/agent-review-bench/<时间>/`。可用 `--output` 另选新目录，避免把不同轮次混在一起。根目录的 `inputs.json` 固定参考提交和技能版本，`summary.json` 汇总客户端、参数、逐题结果和门槛。每题都有以下三个文件。
 
 | 文件 | 内容 |
 | --- | --- |
