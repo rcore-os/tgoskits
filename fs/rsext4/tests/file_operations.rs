@@ -2140,27 +2140,34 @@ mod file_functional_tests {
         assert!(data.iter().all(|&byte| byte == 0));
     }
 
-    /// Writing every other block makes one single-block extent per block, so
-    /// 1500 of them need a depth-2 tree whose root holds two level-1 index
-    /// nodes. Shrinking to one block removes every leaf under the second
-    /// index node, which must then be freed rather than written back empty.
+    /// A 1 KiB block fits fewer extents per leaf. Alternating data and
+    /// holes reaches a depth-two tree with two index nodes in a small file.
     #[test]
     fn shrinking_extent_inode_past_a_whole_index_node_frees_that_node() {
-        const EXTENTS: u64 = 1500;
-        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
+        const BLOCK: usize = 1024;
+        const EXTENTS: u64 = 375;
+        let mut device = MockBlockDevice::new(7 * 1024 * 1024);
+        device.block_size = 512;
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
 
-        mkfs(&mut jbd2_dev).expect("mkfs failed");
+        mkfs_with_options(
+            &mut jbd2_dev,
+            MkfsOptions {
+                block_size: BLOCK as u32,
+                ..MkfsOptions::default()
+            },
+        )
+        .expect("mkfs failed");
         let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
         mkfile(&mut jbd2_dev, &mut fs, "/extent-depth-two", None, None)
             .expect("file creation failed");
         for index in 0..EXTENTS {
-            let block = vec![(index % 251) as u8 + 1; BLOCK_SIZE];
+            let block = [(index % 251) as u8 + 1; BLOCK];
             write_file(
                 &mut jbd2_dev,
                 &mut fs,
                 "/extent-depth-two",
-                2 * index * BLOCK_SIZE as u64,
+                2 * index * BLOCK as u64,
                 &block,
             )
             .unwrap();
@@ -2187,8 +2194,8 @@ mod file_functional_tests {
         )
         .unwrap();
         assert_eq!(data, vec![1u8; 100]);
-        // 1499 data blocks and at least the second index node and its
-        // leaves are free again.
+        // All but one data block and at least the second index node and
+        // its leaves are free again.
         assert!(fs.superblock.free_blocks_count() > free_blocks_before + EXTENTS);
 
         umount(fs, &mut jbd2_dev).expect("unmount failed");

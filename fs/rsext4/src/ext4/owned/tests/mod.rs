@@ -144,7 +144,9 @@ fn failed_growth_preflight_prevents_publication() {
         MountOptions::read_write(),
     )
     .unwrap();
-    let error = session.growth_capacity_if_supported(0).unwrap_err();
+    let error = session
+        .growth_capacity_if_supported(DEVICE_BYTES as u64 - 1)
+        .unwrap_err();
     assert_eq!(error.kind(), Ext4ErrorKind::InvalidInput);
     assert!(
         session

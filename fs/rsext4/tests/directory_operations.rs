@@ -314,10 +314,11 @@ mod directory_functional_tests {
         assert!(root_before.size() >= 3 * fs.superblock.block_size());
         assert_ne!(root_before.i_flags & Ext4Inode::EXT4_INDEX_FL, 0);
 
-        while fs.superblock.free_blocks_count() > 0 {
-            fs.alloc_block(&mut jbd2_dev)
-                .expect("reserve data block before rollback probe");
-        }
+        // This single-group fixture has one contiguous free tail.
+        let remaining = u32::try_from(fs.superblock.free_blocks_count()).unwrap();
+        fs.alloc_blocks(&mut jbd2_dev, remaining)
+            .expect("reserve remaining data blocks before rollback probe");
+        assert_eq!(fs.superblock.free_blocks_count(), 0);
         let free_inodes_before = fs.superblock.s_free_inodes_count;
         let free_blocks_before = fs.superblock.free_blocks_count();
         let used_dirs_before: u32 = fs
