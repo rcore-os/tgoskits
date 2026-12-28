@@ -6,10 +6,11 @@ extern crate alloc;
 pub mod locking;
 
 use alloc::boxed::Box;
-use core::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+#[cfg(not(target_has_atomic = "64"))]
+use core::sync::atomic::AtomicU32;
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::AtomicU64;
+use core::{sync::atomic::Ordering, time::Duration};
 
 pub use rdif_base::DriverGeneric;
 
@@ -164,7 +165,25 @@ pub struct StreamInfo {
     pub configs: Box<[Config]>,
 }
 
+#[cfg(target_has_atomic = "64")]
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+#[cfg(not(target_has_atomic = "64"))]
+static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
+
+#[cfg(target_has_atomic = "64")]
+fn next_generation() -> Result<u64, Error> {
+    NEXT_GENERATION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| Error::Device)
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+fn next_generation() -> Result<u64, Error> {
+    NEXT_GENERATION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map(u64::from)
+        .map_err(|_| Error::Device)
+}
 
 /// Identifies one configured stream session, including across different devices.
 /// Backends must validate the stream, group, direction and generation for each operation.
@@ -178,9 +197,7 @@ impl Run {
     /// Allocates a fresh routing value for a backend preparing a stream.
     pub fn new(stream: StreamId) -> Result<Self, Error> {
         // The counter only supplies unique IDs. Each backend publishes its own state.
-        let generation = NEXT_GENERATION
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| Error::Device)?;
+        let generation = next_generation()?;
         Ok(Self { stream, generation })
     }
 
