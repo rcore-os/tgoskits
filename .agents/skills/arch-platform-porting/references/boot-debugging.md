@@ -37,6 +37,14 @@ UEFI load options 时读取该文件。排查候选入口 panic 时先检查实�
 可能依赖 `/lib64/ld-linux-x86-64.so.2`；在 Nix 容器中复用这些产物会报
 文件存在却无法执行的 `No such file or directory`。
 
+## x86_64 UEFI 运行时地址转换
+
+天虹 D3 的 axloader 返回 `ready_to_handoff` 后，若串口一直没有内核输出，先区分 EFI 入口、`ExitBootServices` 和 `SetVirtualAddressMap` 三个阶段。固件的 `ConOut` 可能只显示在屏幕上。已确认进入内核后，可在 `boot/someboot/src/arch/x86_64/efi/transition.rs` 的 `finish_firmware_handoff` 调用前后对照执行进度。
+
+D3 固件在 `SetVirtualAddressMap` 返回前就需要访问转换后的地址。每次获取 EFI 内存图时，`Transition::plan` 根据 `MappingPlan::runtime_aliases` 计算页表空间，只选用 EFI 常规内存与内核空闲区的交集。内存图键过期时一并丢弃本轮计划。若入口时 CR4.LA57 已置位或固件根页表位于物理地址零，返回 `UNSUPPORTED`。
+
+退出启动服务后，启动核屏蔽本地中断，借用固件四级页表的低半区。高半区只映射 EFI 运行时区域，沿用最终映射的权限和缓存属性，并清除全局位。转换完成后恢复固件 CR3，刷新 TLB，解除对低半区的借用，再释放过渡页表。等最终页表生效后再使用转换后的运行时指针。复验时使用 x86_64 UEFI QEMU 和 D3 冷启动，确认 ArceOS 实际输出 `Hello, world!`。
+
 ## axloader x86_64 UEFI OTA 与恢复
 
 迁移后的可移动介质启动路径固定是 `EFI/BOOT/BOOTX64.EFI` 小型启动器；
