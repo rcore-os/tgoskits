@@ -178,11 +178,13 @@ pub(super) async fn review(
             continue;
         }
         println!("  review stage {}/{}", index + 1, plan.len());
-        write_json(&context.join("stage.json"), task)?;
+        let assignment = context.join("stage.json");
         let path = if *task == Task::Verify {
+            write_json(&assignment, &verification_index(&drafts))?;
             write_json(&context.join("drafts.json"), &drafts)?;
             case_dir.join("review.json")
         } else {
+            write_json(&assignment, task)?;
             dir.join("review.json")
         };
         let start = Instant::now();
@@ -213,6 +215,22 @@ pub(super) async fn review(
         }
     }
     total.context("empty staged review plan")
+}
+
+// Long draft bodies can push isolated suggestions outside the visible part of
+// a command result. Keep a locator for every opinion, without ranking by votes
+// or consulting the benchmark. The original drafts remain authoritative.
+fn verification_index(drafts: &[ReviewOutput]) -> serde_json::Value {
+    let mut index = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    for (i, draft) in drafts.iter().enumerate() {
+        for (j, finding) in draft.findings.iter().enumerate() {
+            index.entry(&finding.path).or_default().push(format!(
+                "[{i}][{j}] L{} {:?} {}",
+                finding.line, finding.severity, finding.title
+            ));
+        }
+    }
+    serde_json::json!({ "task": "verify", "by_file": index })
 }
 
 // The only allowed change to a frozen plan is appending all independent

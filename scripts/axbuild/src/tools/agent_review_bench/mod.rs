@@ -1007,12 +1007,16 @@ elif [ -f .agent-review-context/stage.json ]; then
     test -z "$(git status --porcelain)"
     test ! -e known_findings.json
     if grep -q '"verify"' .agent-review-context/stage.json; then
+        grep -q '"task": "verify"' .agent-review-context/stage.json
         count=4
         if [ -f "$0.extra" ]; then count=7; fi
+        test "$(grep -c 'L1 Major caught' .agent-review-context/stage.json)" = "$count"
+        test "$(grep -c 'draft-only' .agent-review-context/stage.json || true)" = 0
         test "$(grep -c draft-only .agent-review-context/drafts.json)" = "$count"
         payload='{review}'
     else
         test ! -e .agent-review-context/drafts.json
+        ! grep -q 'by_file' .agent-review-context/stage.json || exit 1
         payload='{{"summary":"draft-only","findings":[{{"title":"caught","body":"body","path":"src/lib.rs","line":1,"severity":"major"}}]}}'
     fi
 else
