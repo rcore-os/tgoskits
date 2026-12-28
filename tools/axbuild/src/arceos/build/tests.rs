@@ -59,6 +59,9 @@ fn resolved_platform_application_adds_boot_display_without_losing_app_features()
         let runtime =
             ax_config::resolve_runtime(common.max_cpu_num, common.runtime.clone(), &runtime_env)
                 .unwrap();
+        let mut config = ArceosConfig::default();
+        config.package = Some("arceos-helloworld".to_owned());
+        config.common = common;
         let request = crate::context::ResolvedBuildRequest {
             package: "arceos-helloworld".to_owned(),
             arch: "x86_64".to_owned(),
@@ -66,11 +69,7 @@ fn resolved_platform_application_adds_boot_display_without_losing_app_features()
             smp: None,
             debug: false,
             source: crate::build::ConfigSource::Custom,
-            config: ArceosConfig {
-                package: Some("arceos-helloworld".to_owned()),
-                common,
-                ..ArceosConfig::default()
-            },
+            config,
             runtime,
             runtime_env,
             environment_features: Vec::new(),
