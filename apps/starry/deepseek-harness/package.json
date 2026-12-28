@@ -2,7 +2,8 @@
   "name": "starry-deepseek-harness",
   "private": true,
   "dependencies": {
-    "@deepseek-ai/dsh": "0.3.0-rc.4"
+    "@deepseek-ai/dsh": "0.3.0-rc.4",
+    "node-pty": "1.2.0-beta.15"
   },
   "devDependencies": {
     "node-api-headers": "1.9.0"

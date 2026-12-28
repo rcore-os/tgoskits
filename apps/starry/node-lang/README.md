@@ -31,11 +31,11 @@ v3.22) and run the very same carpet against it — useful for cross-major
 compatibility evidence: the same carpet is expected to stay green on both Node 22
 and Node 24. The default remains Node 24.
 
-If your app needs Bash in the guest, set `NODE_LANG_WITH_BASH=1` when calling
-`prebuild.sh`, as `deepseek-harness` does. The script then copies `/bin/bash` and
-its shared libraries into the rootfs overlay. The default (`0`) leaves Bash out
-of the overlay. For offline builds with Bash enabled, the target architecture's
-APK cache must also contain `ncurses-terminfo-base`, `ncurses-libs`, `readline`,
+To include Bash when running this app, set `NODE_LANG_WITH_BASH=1`. The
+[shared Node provisioning script](../node-provision-common/node-provision.sh)
+copies `/bin/bash` and its shared libraries into the rootfs overlay. The default
+(`0`) leaves Bash out. For offline builds with Bash enabled, the target
+architecture's APK cache must also contain `ncurses-terminfo-base`, `ncurses-libs`, `readline`,
 and `bash`.
 
 > **`icu-data-full` is required.** Alpine's `icu-libs` ships only a data-less stub
