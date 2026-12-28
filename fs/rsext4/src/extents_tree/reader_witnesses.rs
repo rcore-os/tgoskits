@@ -6,7 +6,9 @@ use vstd::prelude::*;
 
 use super::{
     ExtentBlockMapping, ExtentNode, ExtentRun, collect_verification as collect,
-    parse::{collect_runs_in_node_model, map_block_from_node},
+    parse::{
+        child_upper_bound, collect_runs_in_node_model, map_block_from_node, validate_child_bounds,
+    },
     verification as tree,
     verification_witnesses::{
         left_extents, left_model, right_extents, right_model, root_model, witness_header,
@@ -47,6 +49,37 @@ fn header(depth: u16, count: u16) -> (h: Ext4ExtentHeader)
     }
 }
 
+/// At the last index, an ancestor's limit rejects the same leaf that fits
+/// exactly when its exclusive end coincides with the limit.
+pub(crate) fn witness_child_bounds() {
+    let mut keys = Vec::new();
+    keys.push(Ext4ExtentIdx { ei_block: 2, ei_leaf_lo: 2, ei_leaf_hi: 0, ei_unused: 0 });
+    let inherited = child_upper_bound(&keys, 0, Some(7));
+    assert(inherited == Some(7));
+    let index = ExtentNode::Index { header: header(1, 1), entries: keys };
+    assert(tree::node_ordered(&index));
+    let bad_key = validate_child_bounds(&index, 2, Some(2));
+    assert(bad_key is Err);
+    let mut entries = Vec::new();
+    let extent = Ext4Extent { ee_block: 2, ee_len: 6, ee_start_hi: 0, ee_start_lo: 30 };
+    entries.push(extent);
+    let leaf = ExtentNode::Leaf { header: header(0, 1), entries };
+    assert(tree::node_ordered(&leaf));
+    let fits = validate_child_bounds(&leaf, 2, Some(8));
+    let crosses = validate_child_bounds(&leaf, 2, inherited);
+    let wrong_key = validate_child_bounds(&leaf, 1, None);
+    proof {
+        tree::lemma_child_endpoints(&leaf, 2, Some(8));
+        assert(fits == Ok(()));
+        assert(!tree::leaf_extent_bounded(extent, Some(2), inherited));
+        assert(crosses is Err);
+        assert(wrong_key is Err);
+    }
+    let empty = ExtentNode::Leaf { header: header(0, 0), entries: Vec::new() };
+    let detached = validate_child_bounds(&empty, 2, None);
+    assert(detached is Err);
+}
+
 /// The two layouts use identical index keys but different left physical starts.
 /// The same callback handles a pruned error and an error on the required path.
 pub(crate) fn witness_reader_paths(shifted: bool) {
@@ -56,7 +89,9 @@ pub(crate) fn witness_reader_paths(shifted: bool) {
     keys.push(Ext4ExtentIdx { ei_block: 8, ei_leaf_lo: 3, ei_leaf_hi: 0, ei_unused: 0 });
     assert(keys@ =~= seq![witness_index(2, 2), witness_index(8, 3)]);
     let root = ExtentNode::Index { header: header(1, 2), entries: keys };
-    let read = |state: State, idx: Ext4ExtentIdx, _depth: u16| -> (reply: Reply)
+    let read = |state: State, idx: Ext4ExtentIdx, depth: u16, upper: Option<u32>| -> (reply: Reply)
+        requires depth == 0,
+            (idx.ei_block == 2 && upper == Some(8)) || (idx.ei_block == 8 && upper == None),
         ensures reply_is(physical, state, idx.ei_block, reply),
     {
         let mut entries = Vec::new();
@@ -80,9 +115,9 @@ pub(crate) fn witness_reader_paths(shifted: bool) {
         assert(tree::model_valid(left_model(physical)));
         assert(tree::model_valid(right_model()));
         assert(tree::model_valid(model));
-        assert(tree::reads_children_of(&read, left_model(physical), 1));
-        assert(tree::reads_children_of(&read, right_model(), 1));
-        assert(tree::reads_children_of(&read, model, tree::node_fuel(&root)));
+        assert(tree::reads_children_of(&read, left_model(physical), 1, Some(8)));
+        assert(tree::reads_children_of(&read, right_model(), 1, None));
+        assert(tree::reads_children_of(&read, model, tree::node_fuel(&root), None));
     }
     let err = Ext4Error::new(Ext4ErrorKind::Io);
     let (left_state, hit) = map_block_from_node(&root, 3, Some(err), &read);
@@ -114,11 +149,11 @@ pub(crate) fn witness_reader_paths(shifted: bool) {
     };
     let last = ExtentRun { logical_start: 8, physical_start: AbsoluteBN::from_raw(50), len: 1 };
     let mut both = Vec::new();
-    let (_, complete) = collect_runs_in_node_model(&root, 3, 8, None, &mut both, &read);
+    let (_, complete) = collect_runs_in_node_model(&root, None, 3, 8, None, &mut both, &read);
     let mut pruned = Vec::new();
-    let (pending, clipped) = collect_runs_in_node_model(&root, 3, 4, Some(err), &mut pruned, &read);
+    let (pending, clipped) = collect_runs_in_node_model(&root, None, 3, 4, Some(err), &mut pruned, &read);
     let mut prefix = Vec::new();
-    let (consumed, stopped) = collect_runs_in_node_model(&root, 3, 8, Some(err), &mut prefix, &read);
+    let (consumed, stopped) = collect_runs_in_node_model(&root, None, 3, 8, Some(err), &mut prefix, &read);
     proof {
         assert(initialized_run_matches(left_extents(physical)[0], 3, 4, expected));
         tree::lemma_clipped_run_value_some(left_extents(physical)[0], 3, 4, expected);

@@ -88,12 +88,14 @@ impl Default for Ext4Extent {
 
 #[cfg_attr(feature = "verus", verus_verify)]
 impl Ext4Extent {
-    /// Constructs an extent record packing `len` blocks starting at
-    /// `logic_start` and mapping to `start_phy_block`.
+    /// Largest physical start representable by the 16+32 bit on-disk fields.
+    pub const MAX_PHYSICAL_START: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+    /// Packs a raw record without validation, for compatibility and malformed
+    /// test fixtures. Only the low 48 bits of `start_phy_block` are retained;
+    /// `len` is the raw `ee_len` field, not a decoded block count.
     ///
-    /// `len` is stored as the raw `ee_len` encoding. Use [`Self::encode_len`]
-    /// or [`Self::new_unwritten`] when length bounds and written state must be
-    /// validated.
+    /// Use [`Self::try_new`] for new mappings and [`Self::with_range`] for slices.
     #[cfg_attr(
         feature = "verus",
         verus_spec(ret => ensures
@@ -109,16 +111,72 @@ impl Ext4Extent {
     pub fn new(logic_start: u32, start_phy_block: u64, len: u16) -> Self {
         let high = ((start_phy_block / 0x1_0000_0000) % 0x1_0000) as u16;
         let low = (start_phy_block % 0x1_0000_0000) as u32;
-        Self {
+        let record = Self {
             ee_block: logic_start,
             ee_len: len,
             ee_start_hi: high,
             ee_start_lo: low,
+        };
+        #[cfg(verus_only)]
+        proof! {
+            if start_phy_block <= Self::MAX_PHYSICAL_START {
+                crate::verification::lemma_constructed_physical_start(record, start_phy_block);
+            }
         }
+        record
     }
 
-    /// Creates an unwritten extent of `len` blocks, returning `None` when the
-    /// length is zero or exceeds [`Self::EXT_UNINIT_MAX_LEN`].
+    /// Checks the start before packing either half of the physical address.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_physical_start_codec")]
+            crate::verification::encode_start_result(logical, physical, raw_len, ret)
+        )
+    )]
+    fn encode_start(logical: u32, physical: u64, raw_len: u16) -> Option<Self> {
+        if physical > Self::MAX_PHYSICAL_START {
+            return None;
+        }
+        Some(Self::new(logical, physical, raw_len))
+    }
+
+    /// Creates a mapping, rejecting an unrepresentable physical start or a
+    /// block count that cannot be encoded in the requested state. Device and
+    /// full-range validation are separate from record encoding.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_physical_start_codec")]
+            crate::verification::checked_extent_result(logical, physical, len, unwritten, ret)
+        )
+    )]
+    pub fn try_new(logical: u32, physical: u64, len: u32, unwritten: bool) -> Option<Self> {
+        let raw_len = Self::encode_len(len, unwritten);
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_encode_len_properties(len, unwritten, raw_len);
+        }
+        Self::encode_start(logical, physical, raw_len?)
+    }
+
+    /// Returns a replacement with this extent's initialization state, or
+    /// `None` if the new start or length cannot be encoded. Leaves `self` intact.
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(ret => ensures
+            #[verifier::proof_note("extent_physical_start_codec")]
+            crate::verification::checked_extent_result(
+                logical, physical, len, crate::verification::extent_is_unwritten(*self), ret,
+            )
+        )
+    )]
+    pub fn with_range(&self, logical: u32, physical: u64, len: u32) -> Option<Self> {
+        Self::try_new(logical, physical, len, self.is_unwritten())
+    }
+
+    /// Creates an unwritten extent, rejecting starts above [`Self::MAX_PHYSICAL_START`]
+    /// and lengths outside `1..=32767`.
     #[cfg_attr(
         feature = "verus",
         verus_spec(ret => ensures
@@ -132,9 +190,7 @@ impl Ext4Extent {
         )
     )]
     pub fn new_unwritten(logic_start: u32, start_phy_block: u64, len: u32) -> Option<Self> {
-        let mut extent = Self::new(logic_start, start_phy_block, 1);
-        extent.ee_len = Self::encode_len(len, true)?;
-        Some(extent)
+        Self::try_new(logic_start, start_phy_block, len, true)
     }
 
     /// Returns whether the extent length decodes to zero.
@@ -329,6 +385,20 @@ impl Ext4Extent {
 #[cfg(test)]
 mod tests {
     use super::Ext4Extent;
+
+    #[test]
+    fn physical_start_codec_rejects_high_bits_before_packing() {
+        let limit = 1u64 << 48;
+        let original = Ext4Extent::new_unwritten(4, limit - 1, 2).unwrap();
+        assert_eq!(original.start_block(), limit - 1);
+        assert_eq!(original.ee_len, 0x8002);
+        for physical in [limit, limit + 37] {
+            assert_eq!(Ext4Extent::try_new(5, physical, 1, false), None);
+            assert_eq!(Ext4Extent::new_unwritten(5, physical, 1), None);
+            assert_eq!(original.with_range(5, physical, 1), None);
+        }
+        assert_eq!(original.with_range(4, limit - 1, 1).unwrap().ee_len, 0x8001);
+    }
 
     #[test]
     fn extent_length_codec_matches_linux_unwritten_boundaries() {

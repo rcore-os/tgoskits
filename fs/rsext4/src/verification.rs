@@ -6,7 +6,7 @@
 //! review.
 //!
 //! The I/O boundary is explicit: traversals assume that a successful child read has already been
-//! parsed, validated for the expected depth, parent key and physical range, and remembered its
+//! parsed, validated for depth, parent key, inherited upper bound and physical range, and remembered its
 //! child-block identity, while a failed read is propagated as an error. The local contracts below
 //! prove the leaf, index-selection, clipping and rewrite steps over that returned relation; they
 //! do not assume that arbitrary bytes or unvalidated children are accepted.
@@ -105,6 +105,70 @@ pub open spec fn extent_constructed(
         && result.ee_start_hi
             == (((start_phy_block / 0x1_0000_0000) % 0x1_0000) as u16)
         && result.ee_start_lo == ((start_phy_block % 0x1_0000_0000) as u32)
+        && (start_phy_block <= Ext4Extent::MAX_PHYSICAL_START ==>
+            extent_physical_start(result) == start_phy_block as nat)
+}
+
+pub open spec fn encode_start_result(
+    logical: u32,
+    physical: u64,
+    raw_len: u16,
+    result: Option<Ext4Extent>,
+) -> bool {
+    match result {
+        Some(ext) => physical <= Ext4Extent::MAX_PHYSICAL_START
+            && ext.ee_block == logical
+            && ext.ee_len == raw_len
+            && extent_physical_start(ext) == physical as nat,
+        None => physical > Ext4Extent::MAX_PHYSICAL_START,
+    }
+}
+
+pub open spec fn checked_extent_result(
+    logical: u32,
+    physical: u64,
+    len: u32,
+    unwritten: bool,
+    result: Option<Ext4Extent>,
+) -> bool {
+    match result {
+        Some(ext) => encode_start_result(logical, physical, ext.ee_len, result)
+            && extent_length_codec_accepts(len, unwritten)
+            && encode_len_result(len, unwritten, Some(ext.ee_len))
+            && extent_len(ext) == len
+            && extent_is_unwritten(ext) == unwritten,
+        None => physical > Ext4Extent::MAX_PHYSICAL_START
+            || !extent_length_codec_accepts(len, unwritten),
+    }
+}
+
+/// Only a nonempty right remainder emits a shifted physical start.
+pub(crate) open spec fn removal_encoding_result(
+    before: Seq<Ext4Extent>,
+    pos: usize,
+    end: u32,
+    after: Seq<Ext4Extent>,
+    result: Ext4Result<()>,
+) -> bool {
+    let old = before[pos as int];
+    let overflow = end < extent_logical_end(old)
+        && extent_physical_start(old) + (end as int - old.ee_block as int)
+            > Ext4Extent::MAX_PHYSICAL_START;
+    (result is Err) == overflow && (overflow ==> after == before)
+}
+
+pub(crate) open spec fn retained_suffix_result(
+    original: Ext4Extent,
+    start: u32,
+    result: Ext4Result<Ext4Extent>,
+) -> bool {
+    let physical = extent_physical_start(original) + (start as int - original.ee_block as int);
+    match result {
+        Ok(ext) => ext.ee_block == start && extent_logical_end(ext) == extent_logical_end(original)
+            && extent_is_unwritten(ext) == extent_is_unwritten(original)
+            && physical <= Ext4Extent::MAX_PHYSICAL_START && extent_physical_start(ext) == physical,
+        Err(_) => physical > Ext4Extent::MAX_PHYSICAL_START,
+    }
 }
 
 pub open spec fn extent_new_unwritten_result(
@@ -113,13 +177,9 @@ pub open spec fn extent_new_unwritten_result(
     len: u32,
     result: Option<Ext4Extent>,
 ) -> bool {
-    if len != 0 && len <= 32767 {
+    if start_phy_block <= Ext4Extent::MAX_PHYSICAL_START && 1 <= len <= 32767 {
         result is Some
-            && result->0.ee_block == logic_start
-            && result->0.ee_len == ((((len as u16) + 0x8000u16) as u16))
-            && result->0.ee_start_hi
-                == (((start_phy_block / 0x1_0000_0000) % 0x1_0000) as u16)
-            && result->0.ee_start_lo == ((start_phy_block % 0x1_0000_0000) as u32)
+            && encode_start_result(logic_start, start_phy_block, (len + 0x8000) as u16, result)
     } else {
         result is None
     }
@@ -129,7 +189,7 @@ pub open spec fn extent_len(ext: Ext4Extent) -> u32 {
     decode_extent_len(ext.ee_len)
 }
 
-pub(crate) open spec fn extent_is_unwritten(ext: Ext4Extent) -> bool {
+pub open spec fn extent_is_unwritten(ext: Ext4Extent) -> bool {
     extent_raw_is_unwritten(ext.ee_len)
 }
 
@@ -522,7 +582,7 @@ pub(crate) open spec fn split_mode_middle_unwritten(mode: SplitMode) -> bool {
     true
 }
 
-pub(crate) open spec fn extent_length_codec_accepts(len: u32, unwritten: bool) -> bool {
+pub open spec fn extent_length_codec_accepts(len: u32, unwritten: bool) -> bool {
     len > 0u32 && len <= (if unwritten { 32767u32 } else { 32768u32 })
 }
 
@@ -534,17 +594,8 @@ pub(crate) open spec fn build_extent_result(
     result: Ext4Result<Ext4Extent>,
 ) -> bool {
     match result {
-        Ok(extent) => {
-            physical <= 0x0000_FFFF_FFFF_FFFF
-                && extent_length_codec_accepts(len, unwritten)
-                && extent.ee_block == logical
-                && extent_len(extent) == len
-                && extent_physical_start(extent) == physical as nat
-                && extent_is_unwritten(extent) == unwritten
-        }
-        Err(_) => {
-            physical > 0x0000_FFFF_FFFF_FFFF || !extent_length_codec_accepts(len, unwritten)
-        }
+        Ok(extent) => checked_extent_result(logical, physical, len, unwritten, Some(extent)),
+        Err(_) => checked_extent_result(logical, physical, len, unwritten, None),
     }
 }
 
@@ -555,7 +606,7 @@ pub(crate) open spec fn rewrite_prefix_selected(
 ) -> bool {
     extent_len(original) > 0
         && extent_end_representable(original)
-        && extent_physical_start(original) <= 0x0000_FFFF_FFFF_FFFF
+        && extent_physical_start(original) <= Ext4Extent::MAX_PHYSICAL_START
         && original.ee_block <= start
         && (start as int) < extent_logical_end(original)
         && len > 0
@@ -573,8 +624,9 @@ pub(crate) open spec fn rewrite_conditions(
     rewrite_prefix_selected(original, start, len)
         && extent_is_unwritten(original) == split_mode_expected_unwritten(mode)
         && write_end <= extent_logical_end(original)
-        && middle <= 0x0000_FFFF_FFFF_FFFF
-        && (write_end < extent_logical_end(original) ==> middle + len as nat <= 0x0000_FFFF_FFFF_FFFF)
+        && middle <= Ext4Extent::MAX_PHYSICAL_START
+        && (write_end < extent_logical_end(original) ==>
+            middle + len as nat <= Ext4Extent::MAX_PHYSICAL_START)
 }
 
 pub(crate) open spec fn rewrite_segment_at(
@@ -795,7 +847,7 @@ pub(crate) proof fn lemma_extent_len_bound(ext: Ext4Extent)
 
 pub(crate) proof fn lemma_extent_physical_start_bound(ext: Ext4Extent)
     ensures
-        extent_physical_start(ext) <= 0x0000_FFFF_FFFF_FFFF,
+        extent_physical_start(ext) <= Ext4Extent::MAX_PHYSICAL_START,
 {
     assert(ext.ee_start_hi as nat <= 0xffff);
     assert(ext.ee_start_lo as nat <= 0xffff_ffff);
@@ -876,7 +928,7 @@ pub(crate) proof fn lemma_constructed_physical_start(
     physical: u64,
 )
     requires
-        physical <= 0x0000_FFFF_FFFF_FFFF,
+        physical <= Ext4Extent::MAX_PHYSICAL_START,
         ext.ee_start_hi == (((physical / 0x1_0000_0000) % 0x1_0000) as u16),
         ext.ee_start_lo == ((physical % 0x1_0000_0000) as u32),
     ensures
@@ -934,6 +986,56 @@ pub(crate) proof fn lemma_merge_raw_len(
         assert(total < 32768);
         assert(raw_len == total as u16);
     }
+}
+
+pub(crate) proof fn lemma_rewrite_lengths(
+    original: Ext4Extent,
+    start: u32,
+    len: u32,
+    mode: SplitMode,
+    left: u32,
+    right: u32,
+)
+    requires
+        rewrite_conditions(original, start, len, mode),
+        left as int == start as int - original.ee_block as int,
+        right as int == extent_logical_end(original) - (start as int + len as int),
+    ensures
+        left != 0 ==> extent_length_codec_accepts(left, extent_is_unwritten(original)),
+        extent_length_codec_accepts(len, split_mode_middle_unwritten(mode)),
+        right != 0 ==> extent_length_codec_accepts(right, extent_is_unwritten(original)),
+{
+    lemma_extent_len_bound(original);
+    assert(left as int + len as int + right as int == extent_len(original));
+    assert(left < extent_len(original) && right < extent_len(original));
+}
+
+/// The middle is always emitted. Its optional neighbors are the only other
+/// possible indices, so the three local facts cover the entire replacement.
+pub(crate) proof fn lemma_rewrite_segments(
+    original: Ext4Extent,
+    start: u32,
+    len: u32,
+    mode: SplitMode,
+    segments: Seq<Ext4Extent>,
+)
+    requires
+        rewrite_conditions(original, start, len, mode),
+        rewrite_segments_count(original, start, len, segments.len() as int),
+        rewrite_segment_at(segments, original, start, len, mode, 0),
+        segments.len() > 1 ==> rewrite_segment_at(segments, original, start, len, mode, 1),
+        segments.len() > 2 ==> rewrite_segment_at(segments, original, start, len, mode, 2),
+    ensures
+        forall|i: int| 0 <= i < segments.len() ==>
+            rewrite_segment_at(segments, original, start, len, mode, i),
+        rewrite_mapping_preserved(original, segments),
+{
+    assert(1 <= segments.len() <= 3);
+    assert forall|i: int| 0 <= i < segments.len() implies
+        rewrite_segment_at(segments, original, start, len, mode, i) by {
+        assert(i == 0 || i == 1 || i == 2);
+    }
+    lemma_rewrite_mapping_preserved(original, start, len, mode, segments);
 }
 
 pub(crate) proof fn lemma_rewrite_mapping_preserved(

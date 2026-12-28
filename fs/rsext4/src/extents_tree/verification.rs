@@ -155,6 +155,85 @@ pub open spec fn leaf_extent_bounded(
     })
 }
 
+/// The exclusive sibling or ancestor limit is independent of the query.
+pub open spec fn child_upper(
+    entries: Seq<Ext4ExtentIdx>,
+    i: int,
+    inherited: Option<u32>,
+) -> Option<u32> {
+    if 0 <= i && i + 1 < entries.len() { Some(entries[i + 1].ei_block) } else { inherited }
+}
+
+pub(crate) open spec fn node_ordered(node: &ExtentNode) -> bool {
+    match node {
+        ExtentNode::Leaf { entries, .. } =>
+            crate::verification::leaf_entries_ordered_nonoverlapping(entries@),
+        ExtentNode::Index { entries, .. } =>
+            crate::verification::index_entries_strictly_increasing(entries@),
+    }
+}
+
+/// Local parent-link invariant. It says nothing about unread descendants.
+pub(crate) open spec fn child_inside(node: &ExtentNode, lower: u32, upper: Option<u32>) -> bool {
+    match node {
+        ExtentNode::Leaf { entries, .. } =>
+            entries@.len() > 0 && entries@[0].ee_block == lower
+                && forall|i: int| 0 <= i < entries@.len() ==>
+                    #[trigger] leaf_extent_bounded(entries@[i], Some(lower), upper),
+        ExtentNode::Index { entries, .. } =>
+            entries@.len() > 0 && entries@[0].ei_block == lower
+                && forall|i: int| 0 <= i < entries@.len() ==>
+                    lower <= #[trigger] entries@[i].ei_block
+                        && (upper is Some ==> entries@[i].ei_block < upper->0),
+    }
+}
+
+pub(crate) proof fn lemma_child_endpoints(node: &ExtentNode, lower: u32, upper: Option<u32>)
+    requires
+        node_ordered(node),
+        match node {
+            ExtentNode::Leaf { entries, .. } =>
+                entries@.len() > 0 && entries@[0].ee_block == lower
+                    && (upper is Some ==> crate::verification::extent_logical_end(
+                        entries@[entries@.len() - 1],
+                    ) <= upper->0 as int),
+            ExtentNode::Index { entries, .. } =>
+                entries@.len() > 0 && entries@[0].ei_block == lower
+                    && (upper is Some ==> entries@[entries@.len() - 1].ei_block < upper->0),
+        },
+    ensures
+        child_inside(node, lower, upper),
+{
+    match node {
+        ExtentNode::Leaf { entries, .. } => {
+            let last = entries@.len() - 1;
+            assert(crate::verification::leaf_entry_valid(entries@[0]));
+            assert(crate::verification::leaf_entry_valid(entries@[last]));
+            assert forall|i: int| 0 <= i < entries@.len() implies
+                #[trigger] leaf_extent_bounded(entries@[i], Some(lower), upper) by {
+                assert(crate::verification::leaf_entry_valid(entries@[i]));
+                if i > 0 {
+                    assert(crate::verification::extent_logical_end(entries@[0])
+                        <= entries@[i].ee_block);
+                }
+                if i < last {
+                    assert(crate::verification::extent_logical_end(entries@[i])
+                        <= entries@[last].ee_block);
+                }
+            }
+        },
+        ExtentNode::Index { entries, .. } => {
+            let last = entries@.len() - 1;
+            assert forall|i: int| 0 <= i < entries@.len() implies
+                lower <= #[trigger] entries@[i].ei_block
+                    && (upper is Some ==> entries@[i].ei_block < upper->0) by {
+                if i > 0 { assert(entries@[0].ei_block < entries@[i].ei_block); }
+                if i < last { assert(entries@[i].ei_block < entries@[last].ei_block); }
+            }
+        },
+    }
+}
+
 pub open spec fn model_valid_at(
     model: ExtentTreeModel,
     fuel: nat,
@@ -197,11 +276,7 @@ pub open spec fn model_valid_at(
                             children[i],
                             (fuel - 1) as nat,
                             Some(entries[i].ei_block),
-                            if i + 1 < entries.len() {
-                                Some(entries[i + 1].ei_block)
-                            } else {
-                                upper
-                            },
+                            child_upper(entries, i, upper),
                         )
             }
         }
@@ -247,18 +322,19 @@ pub(crate) open spec fn model_find_ok(
     }
 }
 
-/// Tree-relative reader compatibility: every successful read of a child of
-/// this model yields a node matching that child model, and every child of the
-/// whole subtree stays compatible. Read failures stay unconstrained, so no
-/// reader is assumed infallible.
+/// A successful read at the exact inherited bound agrees with a stable tree.
+/// The local production check proves `child_inside`, not consistency across
+/// I/O or validity of unread subtrees. Those remain model premises. Any read
+/// may fail, including a failed parent-link or device check.
 #[verifier::prophetic]
 pub open spec fn reads_children_of<C, F>(
     read: &F,
     model: ExtentTreeModel,
     fuel: nat,
+    upper: Option<u32>,
 ) -> bool
 where
-    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+    F: Fn(C, Ext4ExtentIdx, u16, Option<u32>) -> (C, Ext4Result<ExtentNode>),
     decreases fuel,
 {
     fuel > 0 && forall|i: int|
@@ -268,12 +344,14 @@ where
                     c,
                     model_index_entry(model, i),
                     model_child_depth(model),
+                    child_upper(model_index_entries(model), i, upper),
                 )))
                 && (forall|c: C, c2: C, child_res: Ext4Result<ExtentNode>|
                     #[trigger] read.ensures((
                         c,
                         model_index_entry(model, i),
                         model_child_depth(model),
+                        child_upper(model_index_entries(model), i, upper),
                     ), (c2, child_res)) ==> match child_res {
                         Ok(child) => node_matches_model(&child, model_index_child(model, i))
                             && model_valid(model_index_child(model, i))
@@ -282,6 +360,7 @@ where
                                 read,
                                 model_index_child(model, i),
                                 (fuel - 1) as nat,
+                                child_upper(model_index_entries(model), i, upper),
                             ),
                         Err(_) => true,
                     })
@@ -294,19 +373,20 @@ pub proof fn lemma_child_read_requires<C, F>(
     model: ExtentTreeModel,
     i: int,
     fuel: nat,
+    upper: Option<u32>,
     c: C,
 )
 where
-    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+    F: Fn(C, Ext4ExtentIdx, u16, Option<u32>) -> (C, Ext4Result<ExtentNode>),
     requires
-        reads_children_of(read, model, fuel),
+        reads_children_of(read, model, fuel, upper),
         0 <= i < model_index_entries(model).len(),
         0 <= i < model_index_children(model).len(),
     ensures
-        read.requires((c, model_index_entry(model, i), model_child_depth(model))),
+        read.requires((c, model_index_entry(model, i), model_child_depth(model),
+            child_upper(model_index_entries(model), i, upper))),
 {
     assert(model_index_child(model, i) == model_index_children(model)[i]);
-    assert(read.requires((c, model_index_entry(model, i), model_child_depth(model))));
 }
 
 /// A successful read of a modelled child yields that child model.
@@ -315,31 +395,30 @@ pub proof fn lemma_child_read_ok<C, F>(
     model: ExtentTreeModel,
     i: int,
     fuel: nat,
+    upper: Option<u32>,
     c: C,
     c2: C,
     child: ExtentNode,
 )
 where
-    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+    F: Fn(C, Ext4ExtentIdx, u16, Option<u32>) -> (C, Ext4Result<ExtentNode>),
     requires
-        reads_children_of(read, model, fuel),
+        reads_children_of(read, model, fuel, upper),
         0 <= i < model_index_entries(model).len(),
         0 <= i < model_index_children(model).len(),
         read.ensures(
-            (c, model_index_entry(model, i), model_child_depth(model)),
+            (c, model_index_entry(model, i), model_child_depth(model),
+                child_upper(model_index_entries(model), i, upper)),
             (c2, crate::Ext4Result::Ok(child)),
         ),
     ensures
         node_matches_model(&child, model_index_child(model, i)),
         model_valid(model_index_child(model, i)),
         node_header_depth(&child) == model_child_depth(model),
-        reads_children_of(read, model_index_child(model, i), (fuel - 1) as nat),
+        reads_children_of(read, model_index_child(model, i), (fuel - 1) as nat,
+            child_upper(model_index_entries(model), i, upper)),
 {
     assert(model_index_child(model, i) == model_index_children(model)[i]);
-    assert(read.ensures(
-        (c, model_index_entry(model, i), model_child_depth(model)),
-        (c2, crate::Ext4Result::Ok(child)),
-    ));
 }
 
 /// Execution relation of one recursive lookup over the real node tree: it
@@ -349,6 +428,7 @@ where
 pub(crate) open spec fn node_find_exec<C, F>(
     read: &F,
     node: &ExtentNode,
+    upper: Option<u32>,
     fuel: nat,
     lblock: u32,
     state_in: C,
@@ -356,7 +436,7 @@ pub(crate) open spec fn node_find_exec<C, F>(
     result: Ext4Result<Option<Ext4Extent>>,
 ) -> bool
 where
-    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+    F: Fn(C, Ext4ExtentIdx, u16, Option<u32>) -> (C, Ext4Result<ExtentNode>),
     decreases fuel,
 {
     fuel > 0 && match node {
@@ -371,12 +451,14 @@ where
                     state_in,
                     entries@[chosen as int],
                     (header.eh_depth as int - 1) as u16,
+                    child_upper(entries@, chosen as int, upper),
                 ))
                 && #[trigger] read.ensures(
                     (
                         state_in,
                         entries@[chosen as int],
                         (header.eh_depth as int - 1) as u16,
+                        child_upper(entries@, chosen as int, upper),
                     ),
                     (state1, child_res),
                 )
@@ -385,6 +467,7 @@ where
                         && node_find_exec(
                             read,
                             &child,
+                            child_upper(entries@, chosen as int, upper),
                             (fuel - 1) as nat,
                             lblock,
                             state1,
@@ -393,6 +476,88 @@ where
                         ),
                     Err(err) => state_out == state1 && result == crate::Ext4Result::Err(err),
                 },
+    }
+}
+
+/// Induction on the actual successful reads, not on a second lookup algorithm.
+pub(crate) proof fn lemma_find_model<C, F>(
+    read: &F,
+    node: &ExtentNode,
+    upper: Option<u32>,
+    model: ExtentTreeModel,
+    lblock: u32,
+    before: C,
+    after: C,
+    found: Option<Ext4Extent>,
+)
+where
+    F: Fn(C, Ext4ExtentIdx, u16, Option<u32>) -> (C, Ext4Result<ExtentNode>),
+    requires
+        node_matches_model(node, model),
+        model_valid(model),
+        reads_children_of(read, model, node_fuel(node), upper),
+        node_find_exec(read, node, upper, node_fuel(node), lblock, before, after, Ok(found)),
+    ensures
+        model_find_ok(model, node_fuel(node), lblock, found),
+    decreases node_fuel(node),
+{
+    let fuel = node_fuel(node);
+    match node {
+        ExtentNode::Leaf { entries, .. } => {
+            assert(crate::verification::find_in_leaf_result(entries@, lblock, Ok(found)));
+        },
+        ExtentNode::Index { header, entries } => {
+            let depth = (header.eh_depth as int - 1) as u16;
+            let (idx, mid, res) = choose|idx: usize, mid: C, res: Ext4Result<ExtentNode>|
+                crate::verification::select_child_index_result(entries@, lblock, idx)
+                    && #[trigger] read.ensures(
+                        (before, entries@[idx as int], depth, child_upper(entries@, idx as int, upper)),
+                        (mid, res),
+                    )
+                    && match res {
+                        Ok(child) => node_header_depth(&child) == depth
+                            && node_find_exec(read, &child, child_upper(entries@, idx as int, upper),
+                                (fuel - 1) as nat, lblock, mid, after, Ok(found)),
+                        Err(_) => false,
+                    };
+            if let Ok(child) = res {
+                let i = idx as int;
+                assert(model_index_entry(model, i) == entries@[i]);
+                assert(model_child_depth(model) == depth);
+                lemma_child_read_ok(read, model, i, fuel, upper, before, mid, child);
+                assert(node_fuel(&child) == (fuel - 1) as nat);
+                lemma_find_model(read, &child, child_upper(entries@, i, upper),
+                    model_index_child(model, i), lblock, mid, after, found);
+                assert(model_find_ok(model_index_children(model)[i], (fuel - 1) as nat, lblock, found));
+            }
+        },
+    }
+}
+
+pub(crate) proof fn lemma_lookup_success<C, F>(
+    read: &F,
+    node: &ExtentNode,
+    upper: Option<u32>,
+    lblock: u32,
+    before: C,
+    after: C,
+    found: Option<Ext4Extent>,
+)
+where
+    F: Fn(C, Ext4ExtentIdx, u16, Option<u32>) -> (C, Ext4Result<ExtentNode>),
+    requires
+        node_find_exec(read, node, upper, node_fuel(node), lblock, before, after, Ok(found)),
+    ensures
+        forall|m: ExtentTreeModel|
+            #[trigger] node_matches_model(node, m) && model_valid(m)
+                && reads_children_of(read, m, node_fuel(node), upper)
+                ==> model_find_ok(m, node_fuel(node), lblock, found),
+{
+    assert forall|m: ExtentTreeModel|
+        #[trigger] node_matches_model(node, m) && model_valid(m)
+            && reads_children_of(read, m, node_fuel(node), upper)
+            implies model_find_ok(m, node_fuel(node), lblock, found) by {
+        lemma_find_model(read, node, upper, m, lblock, before, after, found);
     }
 }
 
@@ -434,10 +599,10 @@ pub(crate) open spec fn node_map_exec<C, F>(
     result: Ext4Result<ExtentBlockMapping>,
 ) -> bool
 where
-    F: Fn(C, Ext4ExtentIdx, u16) -> (C, Ext4Result<ExtentNode>),
+    F: Fn(C, Ext4ExtentIdx, u16, Option<u32>) -> (C, Ext4Result<ExtentNode>),
 {
     exists|found: Ext4Result<Option<Ext4Extent>>|
-        #[trigger] node_find_exec(read, node, node_fuel(node), lblock, state, state_out, found)
+        #[trigger] node_find_exec(read, node, None, node_fuel(node), lblock, state, state_out, found)
             && mapping_from_lookup(lblock, found, result)
 }
 
@@ -451,6 +616,46 @@ pub(crate) open spec fn model_flat_mapping(
     exists|found: Option<Ext4Extent>|
         #[trigger] coverage::model_flat_find(model, fuel, lblock, found)
             && resolved_mapping(lblock, found, mapping)
+}
+
+pub(crate) proof fn lemma_lookup_mapping<C, F>(
+    read: &F,
+    node: &ExtentNode,
+    lblock: u32,
+    before: C,
+    after: C,
+    found: Ext4Result<Option<Ext4Extent>>,
+    result: Ext4Result<ExtentBlockMapping>,
+)
+where
+    F: Fn(C, Ext4ExtentIdx, u16, Option<u32>) -> (C, Ext4Result<ExtentNode>),
+    requires
+        node_find_exec(read, node, None, node_fuel(node), lblock, before, after, found),
+        mapping_from_lookup(lblock, found, result),
+    ensures
+        node_map_exec(read, node, lblock, before, after, result),
+        forall|m: ExtentTreeModel|
+            #[trigger] node_matches_model(node, m) && model_valid(m)
+                && reads_children_of(read, m, node_fuel(node), None)
+                ==> match result {
+                    Ok(mapping) => model_flat_mapping(m, node_fuel(node), lblock, mapping),
+                    Err(_) => true,
+                },
+{
+    let fuel = node_fuel(node);
+    if let Ok(mapping) = result {
+        assert forall|m: ExtentTreeModel|
+            #[trigger] node_matches_model(node, m) && model_valid(m)
+                && reads_children_of(read, m, fuel, None)
+                implies model_flat_mapping(m, fuel, lblock, mapping) by {
+            if let Ok(opt) = found {
+                lemma_find_model(read, node, None, m, lblock, before, after, opt);
+                assert(model_depth(m) + 1 == fuel);
+                coverage::lemma_model_find_flat(m, fuel, lblock, opt);
+                assert(resolved_mapping(lblock, opt, mapping));
+            }
+        }
+    }
 }
 
 /// The single initialized run produced by clipping one leaf extent.

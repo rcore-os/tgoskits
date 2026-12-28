@@ -246,14 +246,20 @@ fn allocate_unwritten_extent_chunk<B: BlockIo>(
         return Err(Ext4Error::corrupted().with_operation("fallocate:noncontiguous_allocator"));
     }
     let allocated = u32::try_from(blocks.len()).map_err(|_| Ext4Error::overflow())?;
+    let extent = Ext4Extent::new_unwritten(logical, first.raw(), allocated).ok_or_else(|| {
+        let operation = if first.raw() > Ext4Extent::MAX_PHYSICAL_START {
+            "extent:physical_overflow"
+        } else {
+            "fallocate:extent_length"
+        };
+        Ext4Error::corrupted().with_operation(operation)
+    })?;
     add_inode_data_blocks(
         &mut inode,
         u64::from(allocated),
         block_size,
         huge_file_feature,
     )?;
-    let extent = Ext4Extent::new_unwritten(logical, first.raw(), allocated)
-        .ok_or_else(|| Ext4Error::corrupted().with_operation("fallocate:extent_length"))?;
     ExtentTree::with_filesystem(&mut inode, fs, inode_num).insert_extent(fs, extent, device)?;
     fs.finalize_inode_update(
         device,

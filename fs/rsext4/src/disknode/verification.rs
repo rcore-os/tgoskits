@@ -177,6 +177,28 @@ pub proof fn witness_constructed_highest_48_bit_physical_start()
     )) by (compute_only);
 }
 
+#[cfg(verus_only)]
+pub(crate) fn witness_checked_physical_starts() {
+    let max = 0x0000_FFFF_FFFF_FFFFu64;
+    let valid = Ext4Extent::try_new(4, max, 2, false);
+    let at_limit = Ext4Extent::new_unwritten(5, max + 1, 1);
+    let above_limit = Ext4Extent::try_new(5, max + 38, 1, false);
+    proof {
+        assert(valid is Some);
+        assert(at_limit is None);
+        assert(above_limit is None);
+    }
+    if let Some(original) = valid {
+        let decoded = original.start_block();
+        let beyond = original.with_range(5, max + 1, 1);
+        let nonzero_low = original.with_range(5, max + 38, 1);
+        proof {
+            assert(decoded == max);
+            assert(beyond is None && nonzero_low is None);
+        }
+    }
+}
+
 pub proof fn witness_unwritten_extent_encoding()
     ensures
         crate::verification::extent_new_unwritten_result(
