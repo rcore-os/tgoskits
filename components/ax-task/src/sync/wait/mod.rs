@@ -2,7 +2,7 @@
 mod index;
 mod registration;
 pub(crate) use registration::{RetiredWaiters, WaitBinding};
-pub(super) use registration::{WaitRegistration, WaitSet};
+pub(super) use registration::{WaitBatch, WaitRegistration, WaitSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 /// Selection order for condition notifications and permit handoffs.

@@ -1,7 +1,10 @@
 use alloc::sync::{Arc, Weak};
 use core::{
     fmt,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
 use intrusive_collections::{
@@ -81,12 +84,22 @@ impl WaitSet {
             claim: WaitWakeClaim::new(wake.thread_id(), 0),
             wake,
             generation: AtomicU64::new(0),
+            payload: AtomicU64::new(0),
+            batch: LinkedListAtomicLink::new(),
             reclaim: LinkedListAtomicLink::new(),
         })
     }
     pub(in crate::sync) fn pop(&self, broadcast: Option<u64>) -> Option<Arc<WaitRegistration>> {
         let slot = self.index.lock_irqsave();
         slot.as_ref()?.lock().pop(broadcast)
+    }
+    pub(in crate::sync) fn pop_matching(
+        &self,
+        frontier: u64,
+        predicate: impl FnMut(&WaitRegistration) -> bool,
+    ) -> Option<Arc<WaitRegistration>> {
+        let slot = self.index.lock_irqsave();
+        slot.as_ref()?.lock().pop_matching(frontier, predicate)
     }
     pub(in crate::sync) fn frontier(&self) -> u64 {
         self.index
@@ -105,6 +118,8 @@ pub(crate) struct WaitRegistration {
     pub(in crate::sync) wake: ThreadWakeHandle,
     pub(in crate::sync) claim: WaitWakeClaim,
     generation: AtomicU64,
+    payload: AtomicU64,
+    batch: LinkedListAtomicLink,
     reclaim: LinkedListAtomicLink,
 }
 
@@ -126,6 +141,12 @@ impl WaitRegistration {
     }
     pub(in crate::sync) fn rearm(&self, generation: u64) {
         self.generation.store(generation, Relaxed);
+    }
+    pub(in crate::sync) fn payload(&self) -> u64 {
+        self.payload.load(Acquire)
+    }
+    pub(in crate::sync) fn set_payload(&self, value: u64) {
+        self.payload.store(value, Release);
     }
     pub(in crate::sync) fn queued(&self) -> bool {
         self.arrival.is_linked()
@@ -185,6 +206,25 @@ impl WaitRegistration {
                 binding.0 = None;
             }
         }
+    }
+}
+
+intrusive_adapter!(Batch = Arc<WaitRegistration>: WaitRegistration {batch: LinkedListAtomicLink});
+
+/// Stack-local intrusive batch of detached waiters ready to wake outside locks.
+pub(in crate::sync) struct WaitBatch(LinkedList<Batch>);
+
+impl WaitBatch {
+    pub(in crate::sync) fn new() -> Self {
+        Self(LinkedList::new(Batch::new()))
+    }
+
+    pub(in crate::sync) fn push_back(&mut self, node: Arc<WaitRegistration>) {
+        self.0.push_back(node);
+    }
+
+    pub(in crate::sync) fn pop_front(&mut self) -> Option<Arc<WaitRegistration>> {
+        self.0.pop_front()
     }
 }
 
