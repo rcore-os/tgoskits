@@ -570,6 +570,117 @@ command = "cargo xtask clippy --all"
             base_ref="dev",
         )
 
+    def test_jenkins_only_replaces_covered_templates(self):
+        checks = ci_plan.load_catalog(ci_plan.MAIN_PLAN_MANIFESTS)
+        context = ci_plan.replace(self.upstream, jenkins_checks=True)
+        original = ci_plan._build_main_plan(checks, self.upstream)
+        plan = ci_plan._build_main_plan(checks, context)
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, "scripts/jenkins/planning/matrix.py", "main", "--hybrid", "full",
+                            "--report", tmp], cwd=ci_plan.WORKSPACE_ROOT, check=True,
+                           env={"PATH": os.environ["PATH"], "CI_EVENT": "push"}, capture_output=True)
+            rows = json.loads((Path(tmp) / "matrix.json").read_text())["rows"]
+            self.assertCountEqual([(r["phase"], r["id"]) for r in rows],
+                                  [(phase, key) for phase, ids in plan["jenkins_checks"].items() for key in ids])
+        migrated = ci_plan.JENKINS_QEMU_TEMPLATES
+        native = [r["id"] for r in original["workspace_matrix"]["include"]
+                  if r["id"] not in ci_plan.JENKINS_TEMPLATES]
+        self.assertEqual(plan["workspace_required"], bool(native))
+        self.assertNotIn("test-someboot-artifacts", native)
+        self.assertEqual(main_test_rows(plan), [
+            row for row in main_test_rows(original) if row["id"] not in ci_plan.JENKINS_TEMPLATES
+        ])
+        self.assertFalse(plan["static_required"])
+        self.assertEqual(plan["static_matrix"]["include"], [])
+        self.assertFalse(any(row["download_xtask_bin_artifact"] for row in main_test_rows(plan)))
+        self.assertEqual(set(plan["jenkins_checks"]["static"]), {
+            "formatting", "axvisor-control-layers", "sync-lint",
+        })
+        self.assertEqual(set(plan["jenkins_checks"]["workspace"]), {
+            "clippy", "std-tests", "qperf", "posix-abi", "kernel-tls",
+            "axbuild-standalone", "rsext4-fuzz", "someboot-artifacts", "bench-axvisor-task-switch", "bench-starry-block-rw",
+        })
+        extra = dict(next(c for c in checks if c["id"] == "test-qperf"),
+                     id="new-check", download_xtask_bin_artifact=True)
+        extended = ci_plan._build_main_plan(checks + [extra], context)
+        self.assertTrue(extended["workspace_required"])
+        self.assertCountEqual([r["id"] for r in extended["workspace_matrix"]["include"]], native + ["new-check"])
+        producer, = extended["static_matrix"]["include"]
+        self.assertTrue(producer["upload_xtask_bin_artifact"])
+        self.assertIn("cargo xtask --help", producer["command"])
+        self.assertIn("AIC8800_FIRMWARE_DIR", producer["command"])
+        self.assertTrue(producer["command"].startswith("export PREPARE_XTASK_ONLY=true\n"))
+
+        # Jenkins splits some batches. Compare the actual xtask invocations
+        # per test case, including ktest and cross-test in mixed QEMU jobs.
+        def commands(rows):
+            for row in rows:
+                for line in row["command"].replace("\\\n", " ").splitlines():
+                    if not line.strip().startswith("cargo xtask "):
+                        continue
+                    args = shlex.split(line.removesuffix(" || status=1"))
+                    if "--test-case" in args:
+                        pos = args.index("--test-case") + 1
+                        for case in args[pos].split(","):
+                            yield (*args[:pos], case, *args[pos + 1:])
+                    else:
+                        yield tuple(args)
+
+        removed = [row for row in main_test_rows(original) if row["id"] in migrated]
+        self.assertEqual({row["id"] for row in removed}, migrated)
+        root = ci_plan.WORKSPACE_ROOT / "scripts/jenkins/checks/test-suit"
+        catalog = [row for path in root.glob("*/qemu.toml")
+                   for row in tomllib.loads(path.read_text())["check"]]
+        self.assertCountEqual(commands(removed), commands(catalog))
+        self.assertCountEqual(
+            itertools.chain.from_iterable(plan["jenkins_checks"][p] for p in ("arceos", "starry", "axvisor")),
+            [row["id"] for row in catalog] + ["bench-arceos-loader", "bench-arceos-module"],
+        )
+
+        app = "apps/qperf/prebuild.sh"
+        impact = analyze_changed_paths(ci_plan.WORKSPACE_ROOT, [Path(app)], {})
+        # Host-only requests must not depend on rerunning the Jenkins suite selector.
+        with patch.dict(sys.modules, {"changes": None}):
+            delegated = ci_plan._build_main_plan(checks, ci_plan.replace(context, impact=impact))["jenkins_checks"]
+        self.assertEqual(set(delegated["required"]["static"]), set(plan["jenkins_checks"]["static"]))
+        self.assertEqual(set(delegated["required"]["workspace"]),
+                         {"clippy", "std-tests", "qperf", "axbuild-standalone"})
+
+        # A shallow checkout can lose the comparison even when Jenkins has the
+        # complete history. An unverified range cannot require a full handoff.
+        topic = ci_plan.replace(context, event_name="push", git_ref="refs/heads/feat/ci-jenkins-qemu",
+                                impact=ci_impact.analyze_pull_request(ci_plan.WORKSPACE_ROOT, ""))
+        self.assertTrue(topic.impact.full)
+        self.assertEqual(ci_plan._build_main_plan(checks, topic),
+                         ci_plan._build_main_plan(checks, ci_plan.replace(topic, jenkins_checks=False)))
+        trusted = ci_plan.replace(topic, since_ref="a" * 40, impact=impact)
+        self.assertEqual(ci_plan._build_main_plan(checks, trusted)["jenkins_checks"], delegated)
+        # The two planners can also see different metadata availability.
+        unavailable = analyze_changed_paths(ci_plan.WORKSPACE_ROOT, [Path("components/axpanic/src/lib.rs")], {})
+        self.assertTrue(unavailable.full)
+        pr = ci_plan.replace(context, since_ref="b" * 40, impact=unavailable)
+        self.assertEqual(ci_plan._build_main_plan(checks, pr),
+                         ci_plan._build_main_plan(checks, ci_plan.replace(pr, jenkins_checks=False)))
+        global_change = analyze_changed_paths(ci_plan.WORKSPACE_ROOT, [Path("Cargo.toml")], {})
+        self.assertEqual(ci_plan._build_main_plan(checks, ci_plan.replace(pr, impact=global_change))["jenkins_checks"],
+                         plan["jenkins_checks"])
+
+        fork = ci_plan.replace(context, head_repository="fork/tgoskits")
+        self.assertEqual(ci_plan._build_main_plan(checks, fork),
+                         ci_plan._build_main_plan(checks, ci_plan.replace(fork, jenkins_checks=False)))
+        paths = ("tests/system/arceos/cpu/normal/configs/x86_64/x86-pge/qemu.toml",)
+        suite = ci_plan.replace(context, impact=ci_plan.CiImpact(
+            full=False, reason="suite", changed_paths=paths,
+            test_suite_paths=paths, exclusive=True,
+        ))
+        with tempfile.TemporaryDirectory() as elsewhere, contextlib.chdir(elsewhere):
+            selected = ci_plan._build_main_plan(checks, suite)
+        self.assertEqual(ci_plan._matrix_rows(selected), [])
+        self.assertEqual(selected["jenkins_checks"], {
+            "incremental": ["test-arceos-cpu-x86-64"],
+            "required": {"arceos": {"suite-arceos-qemu-cpu-x86-64-x86-pge": "arceos-qemu-cpu-x86-64"}},
+        })
+
     def test_main_plan_has_unique_checks_in_required_groups(
         self,
     ) -> None:

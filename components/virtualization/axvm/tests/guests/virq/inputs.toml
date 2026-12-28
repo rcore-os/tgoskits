@@ -1,0 +1,3 @@
+zephyr = "32229d0b6cc60a1906307311b8e79ec483ad1e88"
+url = "https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu-a/10.3-2021.07/binrel/gcc-arm-10.3-2021.07-x86_64-aarch64-none-elf.tar.xz"
+sha256 = "6f74b1ee370caeb716688d2e467e5b44727fdc0ed56023fe5c72c0620019ecef"

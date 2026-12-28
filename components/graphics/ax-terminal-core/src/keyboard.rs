@@ -1,18 +1,25 @@
 //! Convert Linux EV_KEY codes on a US keyboard to terminal bytes.
+/// US keyboard translator that tracks modifier keys and Caps Lock.
 #[derive(Default)]
 pub struct Keyboard {
     modifiers: u8,
     caps: bool,
 }
 
+/// Terminal action produced by a keyboard event.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Key {
+    /// Send a single character or control byte.
     Byte(u8),
+    /// Send an escape sequence for a navigation or editing key.
     Sequence(&'static [u8]),
+    /// Select virtual terminal 1 through 6 with Ctrl+Alt+F1 through F6.
     Switch(u8),
 }
 
 impl Keyboard {
+    /// Apply a Linux `EV_KEY` release (0), press (1), or repeat (2).
+    /// Return `None` for releases, modifier changes, and unsupported input.
     pub fn event(&mut self, code: u16, value: i32) -> Option<Key> {
         let bit = match code {
             42 => 1,

@@ -227,7 +227,6 @@ impact_targets = ["axvisor:x86_64"]
 name = "Board ASUS NUC15CRH · Linux guest"
 runner = "board"
 timeout_minutes = 45
-download_xtask_bin_artifact = true
 command = "cargo xtask axvisor test board --board asus-nuc15crh --test-case linux"
 
 [[check.suite]]

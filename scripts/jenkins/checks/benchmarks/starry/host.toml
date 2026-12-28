@@ -1,0 +1,5 @@
+[[check]]
+id = "bench-starry-build-xtask"
+name = "StarryOS · Build xtask"
+phase = "starry_build"
+command = "cargo build -p tg-xtask"

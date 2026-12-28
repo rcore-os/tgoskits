@@ -11,8 +11,11 @@ pub use keyboard::{Key, Keyboard};
 /// One character cell. Zero marks the continuation of a wide glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
+    /// Character to draw, or `'\0'` for the second cell of a wide glyph.
     pub ch: char,
+    /// Foreground color packed as `0xRRGGBB`.
     pub fg: u32,
+    /// Background color packed as `0xRRGGBB`.
     pub bg: u32,
 }
 const BLANK: Cell = Cell {
@@ -73,22 +76,30 @@ impl Terminal {
         self.screen.mark();
     }
 
+    /// Return the screen size in cells as `(columns, rows)`.
     pub fn dimensions(&self) -> (usize, usize) {
         (
             self.screen.width,
             self.screen.cells.len() / self.screen.width,
         )
     }
+    /// Mark every row for repainting.
     pub fn invalidate(&mut self) {
         self.screen.all()
     }
+    /// Take and clear the half-open range of rows to repaint, if any.
     pub fn take_damage(&mut self) -> Option<core::ops::Range<usize>> {
         self.screen.dirty.take()
     }
+    /// Borrow the cells of zero-based row `y`.
+    ///
+    /// # Panics
+    /// Panics if `y` is outside the screen.
     pub fn row(&self, y: usize) -> &[Cell] {
         let w = self.screen.width;
         &self.screen.cells[y * w..(y + 1) * w]
     }
+    /// Return the zero-based `(column, row)` of the cursor, or `None` if hidden.
     pub fn cursor(&self) -> Option<(usize, usize)> {
         let s = &self.screen;
         s.visible

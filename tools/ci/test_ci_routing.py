@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 
+import json
 import os
 import re
+import runpy
 import subprocess
+import sys
 import tempfile
 import textwrap
 import tomllib
@@ -691,7 +694,14 @@ class DuplicateEventRoutingTests(unittest.TestCase):
         ]
         self.assertEqual(len(run_queries), 10)
 
+    def test_retarget_always_replans(self) -> None:
+        result = run_route(event_name="pull_request", action="edited",
+                           push_runs="101\t11975\thttps://example.test/push/101", has_active_matrix="true")
+        self.assertEqual(result.should_run, "true")
+        self.assertEqual(result.gh_calls, [])
+
     def test_plan_only_push_does_not_suppress_pull_request(self) -> None:
+        self.assertIn('.name != "Verify Jenkins plan"', route_script())
         result = run_route(
             event_name="pull_request",
             push_runs="101\t11975\thttps://example.test/push/101",
@@ -783,17 +793,92 @@ class DuplicateEventRoutingTests(unittest.TestCase):
         self.assertEqual(result.gh_calls, [])
 
 
+class ExecutionGateTests(unittest.TestCase):
+    def test_repository_delegation_verifies_checks_without_triggering_jenkins(self):
+        workflow = CI_WORKFLOW.read_text()
+        self.assertNotIn("  gate:", workflow)
+        config = mapping_block(workflow, "ci_configuration", 2)
+        self.assertIn("needs: [plan_ci, publish_base, publish_axvisor_lvz]", config)
+        for job in ("publish_base", "publish_axvisor_lvz"):
+            self.assertIn(f"needs.{job}.result == 'success'", config)
+        self.assertNotIn("github_gate.py --trigger", config)
+        self.assertNotIn("jenkins-input", config)
+        self.assertNotIn("secrets.JENKINS_", config)
+        trigger = mapping_block(workflow, "jenkins_checks", 2)
+        self.assertIn("github.event_name == 'workflow_dispatch' &&", trigger)
+        self.assertEqual(workflow.count("github_gate.py --trigger"), 1)
+        for marker in ("name: Jenkins / On demand", "EXPECTED_JENKINS_PLAN", "github_gate.py --trigger",
+                       "actions: read", "vars.JENKINS_WEBHOOK != 'true' && secrets.JENKINS_API_TOKEN"):
+            self.assertIn(marker, trigger)
+        preflight = mapping_block(workflow, "jenkins_preflight", 2)
+        for marker in ("RETRY_HANDOFF", "CAN_RETRY", "needs.jenkins_checks.outputs.attempt != format(",
+                       "github.event.pull_request.base.sha || github.sha", "github_gate.py --repository-preflight",
+                       "EXPECTED_JENKINS_PLAN"):
+            self.assertIn(marker, preflight)
+        for job in (trigger, preflight):
+            for marker in ("Webhook dispatch", "Direct dispatch", "runs-on: ubuntu-latest"):
+                self.assertIn(marker, job)
+        self.assertNotIn("secrets.", preflight.split("--repository-preflight")[0])
+
+    def test_repository_policy_is_the_native_pr_path_allowlist(self):
+        import tomllib
+        policy = tomllib.loads((WORKSPACE_ROOT / "scripts/jenkins/github/events.toml").read_text())
+        paths = CI_WORKFLOW.read_text().split("  pull_request:", 1)[1].split("  workflow_dispatch:", 1)[0]
+        expected = {line.strip()[3:-1] for line in paths.splitlines() if line.strip().startswith('- "')}
+        self.assertEqual(set(policy["files"]) | {p+"**" for p in policy["directories"]} | {"!**/*.md"}, expected)
+
+    def test_incremental_plan_requires_each_selected_check(self):
+        mismatch = runpy.run_path(str(WORKSPACE_ROOT / "scripts/jenkins/github/github_bridge.py"))["plan_mismatch"]
+        expected = {"incremental": ["test-starry-riscv64-qemu"], "required": {
+            "starry": {"suite-pid1": "starry-qemu-riscv64", "starry-ktest-riscv64": "starry-ktest-riscv64"}}}
+
+        def accepts(*ids):
+            selected = {"starry": [{"id": key} for key in ids]}
+            return not mismatch(expected, selected)
+
+        self.assertFalse(accepts("starry-ktest-riscv64"))
+        self.assertFalse(accepts("suite-other", "starry-ktest-riscv64"))
+        self.assertTrue(accepts("suite-pid1", "starry-ktest-riscv64"))
+        self.assertTrue(accepts("starry-qemu-riscv64", "starry-ktest-riscv64"))
+
+
+    def test_validate_native_selection(self):
+        script = workflow_step_script("Validate planned jobs")
+        plan = dict(jenkins_checks="{}", images=json.dumps(dict(missing=[], starry=[])))
+        phases = ("static", "workspace", "arceos", "starry", "axvisor")
+        for phase in phases:
+            plan[phase + "_required"] = "false"
+            plan[phase + "_matrix"] = json.dumps(dict(include=[]))
+
+        def accepts():
+            return subprocess.run([sys.executable, "-c", script], capture_output=True,
+                                  env={"PLAN": json.dumps(plan)}).returncode == 0
+
+        self.assertTrue(accepts())
+        for phase in phases:
+            plan[phase + "_required"] = "true"
+            self.assertFalse(accepts())
+            plan[phase + "_matrix"] = json.dumps(dict(include=[dict(id="lint")]))
+            self.assertTrue(accepts())
+        plan["images"] = "{}"
+        self.assertFalse(accepts())
+
+
 class WorkflowConcurrencyTests(unittest.TestCase):
     def test_main_ci_replaces_superseded_runs_outside_protected_branches(self):
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")
         policy = mapping_block(workflow, "concurrency", 0)
         fields = dict(re.findall(r"^  ([a-z-]+): (.+)$", policy, re.M))
 
+        # Metadata-only edits must not cancel an active PR run. Retargeting must supersede it.
+        self.assertIn("types: [opened, synchronize, reopened, edited]", workflow)
+        self.assertIn("(github.event.action != 'edited' || github.event.changes.base.ref.from)", workflow)
         # PR refs include the PR number, even for forks targeting dev.
         protected = "github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'"
         self.assertEqual(
             fields["group"],
             "ci-${{ github.workflow }}-${{ (" + protected + ") && github.ref "
+            "|| (github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id) "
             "|| format('{0}-{1}', github.event_name, github.ref) }}",
         )
         self.assertEqual(fields["queue"], "${{ (" + protected + ") && 'max' || 'single' }}")
@@ -825,6 +910,7 @@ def run_route(
     *,
     event_name: str,
     head_repository: str = "rcore-os/tgoskits",
+    action: str = "synchronize",
     push_runs: str = "",
     has_active_matrix: str = "false",
     active_matrix_run_ids: str = "",
@@ -855,6 +941,7 @@ def run_route(
         env.update(
             {
                 "EVENT_NAME": event_name,
+                "PR_ACTION": action,
                 "GITHUB_OUTPUT": str(output_file),
                 "GITHUB_REPOSITORY": "rcore-os/tgoskits",
                 "GITHUB_STEP_SUMMARY": str(summary_file),

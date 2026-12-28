@@ -44,6 +44,46 @@ from ci_suite import (
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_REPOSITORY = "rcore-os/tgoskits"
 CHECKS_ROOT = WORKSPACE_ROOT / ".github" / "ci" / "checks"
+# Only retire templates whose commands are covered by the Jenkins catalogs.
+# AMD SVM still requires the dedicated GitHub runner.
+JENKINS_QEMU_TEMPLATES = frozenset({
+    "test-axloader-aarch64-direct",
+    "test-axloader-http-smoke",
+    "test-axloader-riscv64-efi",
+    "test-axloader-loongarch64-efi",
+    "test-arceos-x86-64-qemu",
+    "test-arceos-riscv64-qemu",
+    "test-arceos-aarch64-qemu-app-suites",
+    "test-arceos-loongarch64-qemu",
+    "test-arceos-cpu-aarch64",
+    "test-arceos-cpu-loongarch64",
+    "test-arceos-cpu-x86-64",
+    "test-arceos-drivers-x86-64",
+    "test-starry-riscv64-qemu",
+    "test-starry-aarch64-qemu",
+    "test-starry-loongarch64-qemu",
+    "test-starry-x86-64-qemu",
+    "test-axvisor-aarch64-qemu-smoke-axtest",
+    "test-axvisor-riscv64-qemu-smoke-ipi",
+    "test-axvisor-loongarch64-qemu",
+    "test-axvisor-self-hosted-x86-64-vmx",
+})
+JENKINS_HOST_CHECKS = {
+    "check-formatting": ("formatting", "axvisor-control-layers"),
+    "run-sync-lint": ("sync-lint",),
+    "run-clippy": ("clippy",),
+    "test-with-std": ("std-tests",),
+    "test-someboot-artifacts": ("someboot-artifacts",),
+    "test-qperf": ("qperf",),
+    "check-posix-bindings": ("posix-abi",),
+    "check-kernel-tls-modes": ("kernel-tls",),
+    "test-axbuild-independent": ("axbuild-standalone",),
+    "build-rsext4-fuzz": ("rsext4-fuzz",),
+    "benchmark-host-checks": (
+        "bench-axvisor-task-switch", "bench-starry-block-rw", "bench-arceos-loader", "bench-arceos-module",
+    ),
+}
+JENKINS_TEMPLATES = JENKINS_QEMU_TEMPLATES | frozenset(JENKINS_HOST_CHECKS)
 MAIN_MANIFESTS = (
     CHECKS_ROOT / "static.toml",
     CHECKS_ROOT / "workspace.toml",
@@ -162,6 +202,8 @@ class PlanContext:
     enabled_boolean_inputs: frozenset[str] = frozenset()
     impact: CiImpact | None = None
     include_nightly: bool = False
+    jenkins_checks: bool = False
+    since_ref: str = ""
 
     @property
     def uses_change_verification(self) -> bool:
@@ -262,6 +304,37 @@ def build_main_plan(context: PlanContext) -> dict[str, Any]:
     return _build_main_plan(checks, context)
 
 
+def _jenkins_checks_catalog() -> dict[str, list[str]]:
+    groups = tomllib.loads((WORKSPACE_ROOT / ".github/ci/jenkins.toml").read_text())["checks"]
+    return {phase: sorted(ids) for phase, ids in groups.items()}
+
+
+def _required_jenkins_checks(migrated: set[str], impact: CiImpact, since: str) -> dict[str, dict[str, str]]:
+    # Require every command removed from the GitHub host matrix independently
+    # of the Jenkins selector. Only QEMU suites need leaf resolution.
+    groups = _jenkins_checks_catalog()
+    owners = {key: phase for phase, ids in groups.items() for key in ids}
+    required = {}
+    for template in sorted(migrated & JENKINS_HOST_CHECKS.keys()):
+        for key in JENKINS_HOST_CHECKS[template]:
+            required.setdefault(owners[key], {})[key] = key
+    if not migrated & JENKINS_QEMU_TEMPLATES:
+        return required
+
+    original_path = sys.path[:]
+    sys.path.insert(0, str(WORKSPACE_ROOT / "scripts/jenkins/planning"))
+    try:
+        import changes
+        import matrix
+    finally:
+        sys.path[:] = original_path
+    checks = matrix.delegated_checks(matrix.catalog("main", workspace=WORKSPACE_ROOT), groups=groups)
+    selected = changes.select(WORKSPACE_ROOT, checks, impact, since)
+    for row in selected:
+        required.setdefault(row["phase"], {})[row["id"]] = row.get("template_id", row["id"])
+    return required
+
+
 def _build_main_plan(
     checks: list[dict[str, Any]], context: PlanContext
 ) -> dict[str, Any]:
@@ -291,7 +364,40 @@ def _build_main_plan(
         raise PlanError("main CI must resolve to a non-empty test matrix")
     if not suite_only and not static_rows:
         raise PlanError("main CI must resolve to a non-empty static matrix")
+    jenkins_checks = {}
+    # A local diff or metadata failure does not imply that Jenkins also chose
+    # full CI. Keep native coverage unless the comparison was conclusive.
+    if (context.jenkins_checks and not (context.impact and context.impact.analysis_failed)
+            and context.repository == UPSTREAM_REPOSITORY
+            and not _is_fork_pull_request(context)):
+        migrated = {
+            row.get("template_id", row["id"]) for row in static_rows + test_rows
+        } & JENKINS_TEMPLATES
+        if migrated:
+            if context.uses_change_verification and context.impact and not context.impact.full:
+                jenkins_checks = {
+                    "incremental": sorted(migrated),
+                    "required": _required_jenkins_checks(migrated, context.impact, context.since_ref),
+                }
+            else:
+                jenkins_checks = _jenkins_checks_catalog()
+            test_rows = [
+                row for row in test_rows if row.get("template_id", row["id"]) not in migrated
+            ]
+            needs_tool = any(row["download_xtask_bin_artifact"] for row in test_rows)
+            retained = []
+            for row in static_rows:
+                if row["id"] not in migrated:
+                    retained.append(row)
+                elif needs_tool and row["upload_xtask_bin_artifact"]:
+                    # GitHub board jobs cannot download the Jenkins-internal tool.
+                    retained.append(dict(
+                        row, id="prepare-xtask", name="Prepare tg-xtask",
+                        command="export PREPARE_XTASK_ONLY=true\n" + row["command"],
+                    ))
+            static_rows = retained
     outputs = {
+        "jenkins_checks": jenkins_checks,
         "static_matrix": {"include": static_rows},
         "static_required": bool(static_rows),
     }
@@ -1118,6 +1224,11 @@ def render_runner_summary(
         f"- Self-hosted checks selected: {len(self_hosted_rows)}",
         f"- GitHub-hosted checks selected: {len(rows) - len(self_hosted_rows)}",
     ]
+    if catalog := outputs.get("jenkins_checks"):
+        if "incremental" in catalog:
+            lines.append("- Jenkins selects checks from the cumulative change set.")
+        else:
+            lines.append(f"- Jenkins checks: {sum(map(len, catalog.values()))}")
     for row in self_hosted_rows:
         lines.append(f"- `{row['id']}`: `{', '.join(row['runs_on'])}`")
     excluded = [
@@ -1188,6 +1299,8 @@ def main() -> int:
         head_repository=args.head_repository,
         base_ref=args.base_ref,
         git_ref=args.git_ref,
+        jenkins_checks=os.getenv("JENKINS_CI") == "true",
+        since_ref=args.since_ref,
         enabled_boolean_inputs=frozenset(args.boolean_input),
         impact=impact,
     )
@@ -1244,6 +1357,10 @@ def main() -> int:
         selected_template_ids = {
             row.get("template_id", row["id"]) for row in rows
         }
+        if outputs.get("jenkins_checks"):
+            selected_template_ids.update(outputs["jenkins_checks"].get("incremental", JENKINS_TEMPLATES))
+            catalog = outputs["jenkins_checks"]
+            selected_ids.extend(key for ids in catalog.get("required", catalog).values() for key in ids)
         eligible_ids = [
             check["id"]
             for check in checks

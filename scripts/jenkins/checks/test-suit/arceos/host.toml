@@ -1,0 +1,11 @@
+[[check]]
+id = "bench-arceos-loader"
+name = "ArceOS · Component loader"
+impact_paths = ["tools/axbuild", "tests/benchmarks"]
+command = "cargo test -p arceos-component-bench --no-default-features --lib"
+
+[[check]]
+id = "bench-arceos-module"
+name = "ArceOS · Component module"
+impact_paths = ["tools/axbuild", "tests/benchmarks"]
+command = "cargo test --manifest-path tests/benchmarks/arceos/component-bench/module/Cargo.toml --locked --bins"

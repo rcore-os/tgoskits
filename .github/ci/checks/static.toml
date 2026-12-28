@@ -17,7 +17,11 @@ name = "Synchronization lint"
 fetch_depth = "full"
 upload_xtask_bin_artifact = true
 command = '''
-cargo xtask sync-lint --since "$SINCE_REF"
+if [ "${PREPARE_XTASK_ONLY:-false}" = true ]; then
+  cargo xtask --help > /dev/null
+else
+  cargo xtask sync-lint --since "$SINCE_REF"
+fi
 # Self-hosted consumers use the same verified firmware as the image.
 mkdir -p target/aic8800-firmware
 cp "${AIC8800_FIRMWARE_DIR:?}"/*.bin target/aic8800-firmware/

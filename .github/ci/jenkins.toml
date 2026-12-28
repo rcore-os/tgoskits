@@ -1,0 +1,56 @@
+# Daily checks delegated to the shared Jenkins jobs.
+[checks]
+static = [
+    "axvisor-control-layers",
+    "formatting",
+    "sync-lint",
+]
+workspace = [
+    "axbuild-standalone",
+    "bench-axvisor-task-switch",
+    "bench-starry-block-rw",
+    "clippy",
+    "kernel-tls",
+    "posix-abi",
+    "qperf",
+    "rsext4-fuzz",
+    "someboot-artifacts",
+    "std-tests",
+]
+arceos = [
+    "arceos-qemu-aarch64",
+    "arceos-qemu-cpu-aarch64",
+    "arceos-qemu-cpu-loongarch64",
+    "arceos-qemu-cpu-riscv64",
+    "arceos-qemu-cpu-x86-64",
+    "arceos-qemu-drivers-aarch64",
+    "arceos-qemu-drivers-riscv64",
+    "arceos-qemu-drivers-x86-64",
+    "arceos-qemu-loongarch64",
+    "arceos-qemu-riscv64",
+    "arceos-qemu-x86-64",
+    "bench-arceos-loader",
+    "bench-arceos-module",
+]
+starry = [
+    "starry-ktest-aarch64",
+    "starry-ktest-loongarch64",
+    "starry-ktest-riscv64",
+    "starry-ktest-x86-64",
+    "starry-qemu-aarch64",
+    "starry-qemu-loongarch64",
+    "starry-qemu-riscv64",
+    "starry-qemu-x86-64",
+]
+axvisor = [
+    "axloader-qemu-aarch64",
+    "axloader-qemu-loongarch64",
+    "axloader-qemu-riscv64",
+    "axloader-qemu-x86-64",
+    "axvisor-qemu-axtest-aarch64",
+    "axvisor-qemu-http-ivshmem-aarch64",
+    "axvisor-qemu-ipi-riscv64",
+    "axvisor-qemu-loongarch64",
+    "axvisor-qemu-vmx-x86-64",
+    "axvisor-qemu-web-ui-aarch64",
+]

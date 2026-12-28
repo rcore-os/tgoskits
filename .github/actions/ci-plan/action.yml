@@ -62,6 +62,9 @@ outputs:
   workspace_required:
     description: Whether the workspace matrix is required.
     value: ${{ steps.plan.outputs.workspace_required }}
+  jenkins_checks:
+    description: Checks to observe in the shared Jenkins build.
+    value: ${{ steps.plan.outputs.jenkins_checks }}
   arceos_matrix:
     description: ArceOS matrix JSON.
     value: ${{ steps.plan.outputs.arceos_matrix }}

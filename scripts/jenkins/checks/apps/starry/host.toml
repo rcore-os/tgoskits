@@ -1,0 +1,14 @@
+[[check]]
+id = "clippy-all"
+name = "Full Clippy"
+apk_region = "us"
+scheduled = true
+command = "cargo xtask clippy --all"
+
+[[check]]
+id = "linux-perf-download"
+name = "linux-perf download"
+scheduled = true
+timeout_minutes = 10
+apk_region = "us"
+command = "python3 apps/starry/linux-perf/test-download.py"

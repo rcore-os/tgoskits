@@ -127,6 +127,10 @@ class ContainerTests(unittest.TestCase):
         rows = [{"container_image": ""}, {"container_image": "base"}]
         requested = matrix_images(rows, ["Cargo.lock"])
         self.assertEqual(resolve("auto", lambda *_: "", requested=requested)["missing"], ["base"])
+        for path in ("tools/containers/Dockerfile", ".github/actions/load-container/action.yml",
+                     ".github/workflows/container-prepare.yml", "tools/ci/ci_images.py"):
+            with self.subTest(path=path):
+                self.assertEqual(set(matrix_images([], [path])), set(IMAGES))
         rows.append({"container_image": "starry-riscv64"})
         requested = matrix_images(rows, ["tools/containers/formal-verification/check-env.sh"])
         plan = resolve("auto", lambda *_: "", requested=requested)
