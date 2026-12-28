@@ -143,49 +143,7 @@ impl Engine {
         let mut step = request.advance(Input::Run, BATCH)?;
         loop {
             step = match step {
-                Step::SubmitIo(batch) => {
-                    let mut next = Step::Wait;
-                    let mut pending = Vec::with_capacity(batch.len());
-                    for io in batch {
-                        if let ::kext4::io::IoOperation::Read { block, .. } = &io.operation {
-                            if let Err(conflict) = observed.observe(self.versions.pin(*block)) {
-                                self.versions.wait_changed(conflict).await;
-                                return Err(Error::Busy);
-                            }
-                        }
-                        if let Some(block) = request.metadata_read(io.id) {
-                            let bytes = self.versions.shard(block).lock().cached(&observed, block);
-                            if let Some(bytes) = bytes {
-                                let done = ::kext4::io::IoCompletion {
-                                    id: io.id,
-                                    result: Ok(bytes.to_vec()),
-                                };
-                                next = request.advance(Input::Completion(done), BATCH)?;
-                                continue;
-                            }
-                        }
-                        pending.push(Box::pin(self.volume.submit(io, self.core.block_size())));
-                    }
-                    // Poll every transfer, retiring completions in device order.
-                    // A failed member still drains all other admitted owners.
-                    while !pending.is_empty() {
-                        let done = poll_fn(|cx| {
-                            for i in 0..pending.len() {
-                                if let Poll::Ready(done) = pending[i].as_mut().poll(cx) {
-                                    drop(pending.swap_remove(i));
-                                    return Poll::Ready(done);
-                                }
-                            }
-                            Poll::Pending
-                        })
-                        .await;
-                        if let Some((block, image)) = request.metadata_image(&observed, &done) {
-                            self.versions.shard(block).lock().remember(image, 8);
-                        }
-                        next = request.advance(Input::Completion(done), BATCH)?;
-                    }
-                    next
-                }
+                Step::SubmitIo(batch) => self.transfer(&mut request, &mut observed, batch).await?,
                 Step::Access(plan) => {
                     let lease = self.versions.reserve(&plan, &observed).await?;
                     if self.aborted.load(Ordering::Acquire) {
@@ -221,6 +179,54 @@ impl Engine {
                 Step::Wait => return Err(Error::Invalid),
             };
         }
+    }
+    async fn transfer(
+        &self,
+        request: &mut Request<'_>,
+        observed: &mut Observations,
+        batch: Vec<::kext4::io::IoRequest>,
+    ) -> ::kext4::Result<Step> {
+        let mut next = Step::Wait;
+        let mut pending = Vec::with_capacity(batch.len());
+        for io in batch {
+            if let ::kext4::io::IoOperation::Read { block, .. } = &io.operation
+                && let Err(conflict) = observed.observe(self.versions.pin(*block))
+            {
+                self.versions.wait_changed(conflict).await;
+                return Err(Error::Busy);
+            }
+            if let Some(block) = request.metadata_read(io.id) {
+                let bytes = self.versions.shard(block).lock().cached(observed, block);
+                if let Some(bytes) = bytes {
+                    let done = ::kext4::io::IoCompletion {
+                        id: io.id,
+                        result: Ok(bytes.to_vec()),
+                    };
+                    next = request.advance(Input::Completion(done), BATCH)?;
+                    continue;
+                }
+            }
+            pending.push(Box::pin(self.volume.submit(io, self.core.block_size())));
+        }
+        // Poll every transfer, retiring completions in device order.
+        // A failed member still drains all other admitted owners.
+        while !pending.is_empty() {
+            let done = poll_fn(|cx| {
+                for i in 0..pending.len() {
+                    if let Poll::Ready(done) = pending[i].as_mut().poll(cx) {
+                        drop(pending.swap_remove(i));
+                        return Poll::Ready(done);
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            if let Some((block, image)) = request.metadata_image(observed, &done) {
+                self.versions.shard(block).lock().remember(image, 8);
+            }
+            next = request.advance(Input::Completion(done), BATCH)?;
+        }
+        Ok(next)
     }
 }
 
