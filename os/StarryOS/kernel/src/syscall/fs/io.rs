@@ -1281,11 +1281,16 @@ fn io_offset_from_hilo_rules_hold_for_test() -> bool {
     let result = offset_from_hilo(1000, 0);
     assert!(result == 1000);
 
-    let neg_result = offset_from_hilo(-1, 0);
-    assert!(neg_result == -1);
+    // On 32-bit, pos_h is the sign extension of pos_l, so (-1, 0) is not -1.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let neg_result = offset_from_hilo(-1, 0);
+        assert!(neg_result == -1);
+    }
 
     #[cfg(target_pointer_width = "32")]
     {
+        assert_eq!(offset_from_hilo(-1, 0), u32::MAX as i64);
         assert_eq!(offset_from_hilo(0, 1), 1i64 << 32);
         assert_eq!(offset_from_hilo(-1, -1i32 as usize), -1);
     }
