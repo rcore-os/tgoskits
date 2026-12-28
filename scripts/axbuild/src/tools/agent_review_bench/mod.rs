@@ -732,7 +732,7 @@ mod tests {
         fs::write(refs.join("stages.md"), "stage instructions").unwrap();
         let output = root.join("staged");
         args.output = Some(output.clone());
-        run_cases_with_runner(root, std::slice::from_ref(&case), args, &agent)
+        run_cases_with_runner(root, std::slice::from_ref(&case), args.clone(), &agent)
             .await
             .unwrap();
         let summary = read_json::<serde_json::Value>(&output.join("summary.json")).unwrap();
@@ -751,7 +751,7 @@ mod tests {
                 .count(),
             1
         );
-        let artifacts = output.join(case.id);
+        let artifacts = output.join(&case.id);
         for stage in 1..=4 {
             let draft =
                 read_json::<ReviewOutput>(&artifacts.join(format!("stages/{stage}/review.json")))
@@ -763,6 +763,20 @@ mod tests {
                 .unwrap()
                 .findings
                 .is_empty()
+        );
+
+        fs::write(program.with_extension("ignore-drafts"), "").unwrap();
+        args.output = Some(root.join("missing-evidence"));
+        let error = run_cases_with_runner(root, &[case], args, &agent)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("drafts.json"));
+        let calls = fs::read_to_string(format!("{}.args", program.display())).unwrap();
+        assert_eq!(
+            calls
+                .matches("You are grading one offline code-review case")
+                .count(),
+            1
         );
     }
 
@@ -876,6 +890,12 @@ else
 fi
 if [ -n "$output" ]; then
     printf '%s\n' "$payload" > "$output"
+    if [ -f .agent-review-context/stage.json ]; then
+        echo '{{"type":"item.completed","item":{{"type":"command_execution","command":"cat .agent-review-context/stage.json","aggregated_output":"\u0022task\u0022","exit_code":0}}}}'
+    fi
+    if [ -f .agent-review-context/drafts.json ] && [ ! -f "$0.ignore-drafts" ]; then
+        echo '{{"type":"item.completed","item":{{"type":"command_execution","command":"cat .agent-review-context/drafts.json","aggregated_output":"\u0022findings\u0022","exit_code":0}}}}'
+    fi
     echo '{{"type":"turn.completed","usage":{{"input_tokens":10}}}}'
     echo '{{"type":"item.completed","item":{{"type":"command_execution","command":"git diff bench-base..HEAD","aggregated_output":"diff --git a/x b/x","exit_code":0}}}}'
 else
