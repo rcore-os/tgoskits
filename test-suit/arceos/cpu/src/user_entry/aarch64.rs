@@ -395,7 +395,8 @@ fn run_cpu(cpu: usize, hardware_tag: u16) {
             )
             .unwrap();
     }
-    ax_hal::cache::flush_tlb_range_on_cpus(cpu_state.active_mask(), DATA.into(), 4096).unwrap();
+    ax_hal::cache::flush_tlb_range_on_cpus(cpu_state.active_mask(), DATA.into(), 4096, false)
+        .unwrap();
     RESUME.store(true, Ordering::Release);
     assert_eq!(task_api::ax_wait_queue_wake(&PARK, 1), 1);
     assert_eq!(task.join().unwrap(), 0);
