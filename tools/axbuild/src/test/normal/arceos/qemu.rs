@@ -200,7 +200,7 @@ mod tests {
     use crate::{arceos::test::ARCEOS_RUST_TEST_PACKAGE, execution::case::TestQemuCase};
 
     fn rust_test_suite_root() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/system/arceos/rust")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/system/arceos/qemu/rust")
     }
 
     #[tokio::test]

@@ -5,7 +5,10 @@ use std::{
 
 use tempfile::tempdir;
 
-use super::{discovery::CaseSource, *};
+use super::{
+    discovery::{CaseSource, RuntimeKind},
+    *,
+};
 
 /// Applications and functional tests have independent configuration namespaces.
 const TEST_SUIT_ROOT: &str = "tests/system/axvisor";
@@ -149,6 +152,9 @@ fn discovers_only_cases_with_matching_qemu_config() {
         "shell_check_steps = [{ shell_prefix = \">>\", shell_cmd = \"hello_world\" }]\nfail_regex \
          = []\n",
     );
+    let profiles = root.path().join(TEST_SUIT_ROOT).join("qemu/profiles");
+    fs::create_dir_all(&profiles).unwrap();
+    fs::write(profiles.join("qemu-aarch64-template.toml"), "args = []\n").unwrap();
 
     let cases = discover_qemu_cases(
         root.path(),
@@ -405,11 +411,13 @@ fn rejects_unknown_qemu_test_group() {
     )
     .unwrap_err();
 
-    assert!(
-        err.to_string()
-            .contains("unsupported Axvisor test group `unknown`")
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "unsupported Axvisor test group `unknown` for QEMU under {}",
+            root.path().join(TEST_SUIT_ROOT).display()
+        )
     );
-    assert!(err.to_string().contains("."));
 }
 
 #[test]
@@ -463,16 +471,6 @@ fn board_case_uses_unique_nearest_build_config_without_target_assumption() {
 #[test]
 fn merges_benchmark_suite_root_into_board_discovery() {
     let root = tempdir().unwrap();
-    let regular_build_config = write_board_build_config(root.path(), "board-orangepi-5-plus");
-    let regular_board_config = write_board_config_in_group(
-        root.path(),
-        ".",
-        "board-orangepi-5-plus",
-        "smoke",
-        "orangepi-5-plus",
-        "board_type = \"OrangePi-5-Plus\"\n",
-    );
-
     let benchmark_wrapper = root
         .path()
         .join("tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf");
@@ -491,6 +489,23 @@ fn merges_benchmark_suite_root_into_board_discovery() {
         "board_type = \"OrangePi-5-Plus\"\n",
     )
     .unwrap();
+
+    let benchmark_only = discover_board_test_groups(root.path(), ".", &[], &[]).unwrap();
+    assert_eq!(benchmark_only.len(), 1);
+    assert_eq!(
+        benchmark_only[0].board_test_config_path,
+        benchmark_board_config
+    );
+
+    let regular_build_config = write_board_build_config(root.path(), "board-orangepi-5-plus");
+    let regular_board_config = write_board_config_in_group(
+        root.path(),
+        ".",
+        "board-orangepi-5-plus",
+        "smoke",
+        "orangepi-5-plus",
+        "board_type = \"OrangePi-5-Plus\"\n",
+    );
 
     let groups = discover_board_test_groups(root.path(), ".", &[], &[]).unwrap();
 
@@ -531,6 +546,108 @@ fn merges_benchmark_suite_root_into_board_discovery() {
     .unwrap();
     let err = discover_board_test_groups(root.path(), ".", &[], &[]).unwrap_err();
     assert!(err.to_string().contains("use board-orangepi-5-plus.toml"));
+}
+
+#[test]
+fn legacy_normal_board_group_selects_only_declared_cases() {
+    let root = tempdir().unwrap();
+    let wrapper = "board/migrated";
+    let config = "board_type = \"Fixture\"\n";
+    write_board_build_config(root.path(), wrapper);
+    let smoke_path = write_board_config_in_group(
+        root.path(),
+        ".",
+        wrapper,
+        "smoke",
+        "migrated",
+        &format!("{config}\n[axbuild]\nlegacy_group = \"normal\"\n"),
+    );
+    write_board_config_in_group(root.path(), ".", wrapper, "other", "migrated", config);
+    let other_root = "board/unrelated";
+    write_board_build_config(root.path(), other_root);
+    write_board_config_in_group(root.path(), ".", other_root, "smoke", "unrelated", config);
+
+    let normal = discover_board_test_groups(
+        root.path(),
+        "normal",
+        &["smoke".into()],
+        &["migrated".into()],
+    )
+    .unwrap();
+    assert_eq!(normal.len(), 1);
+    assert_eq!(normal[0].name, "smoke");
+    assert_eq!(normal[0].board_test_config_path, smoke_path);
+    let normal = discover_board_test_groups(root.path(), "normal", &[], &[]).unwrap();
+    assert_eq!(normal.len(), 1);
+    assert_eq!(normal[0].board_test_config_path, smoke_path);
+    let runtime = super::checks::materialize_runtime_checks(&smoke_path, root.path())
+        .unwrap()
+        .expect("discovery metadata must be stripped before loading the board run configuration");
+    let runtime: toml::Table =
+        toml::from_str(&fs::read_to_string(runtime.path()).unwrap()).unwrap();
+    assert_eq!(runtime, toml::from_str::<toml::Table>(config).unwrap());
+
+    for group in [".", "board"] {
+        let groups = discover_board_test_groups(root.path(), group, &[], &[]).unwrap();
+        assert_eq!(
+            groups
+                .iter()
+                .map(|case| (case.name.as_str(), case.board_name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("other", "migrated"),
+                ("smoke", "migrated"),
+                ("smoke", "unrelated")
+            ]
+        );
+    }
+
+    for group in ["unrelated", "../board"] {
+        assert!(discover_board_test_groups(root.path(), group, &[], &[]).is_err());
+    }
+    fs::write(&smoke_path, config).unwrap();
+    let error = discover_board_test_groups(root.path(), "normal", &[], &[]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "unsupported Axvisor test group `normal` for board under {}",
+            root.path().join(TEST_SUIT_ROOT).display()
+        )
+    );
+
+    fs::write(
+        &smoke_path,
+        format!("{config}\n[axbuild]\nlegacy_group = \"../normal\"\n"),
+    )
+    .unwrap();
+    let error = discover_board_test_groups(root.path(), "normal", &[], &[]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid legacy group `../normal`")
+    );
+    fs::write(
+        smoke_path,
+        format!("{config}\n[axbuild]\nlegacy_group = \"normal\"\n"),
+    )
+    .unwrap();
+    write_qemu_build_config(
+        root.path(),
+        "normal",
+        "physical",
+        "aarch64-unknown-none-softfloat",
+    );
+    let physical = write_board_config_in_group(
+        root.path(),
+        "normal",
+        "physical",
+        "original",
+        "physical",
+        config,
+    );
+    let normal = discover_board_test_groups(root.path(), "normal", &[], &[]).unwrap();
+    assert_eq!(normal.len(), 1);
+    assert_eq!(normal[0].board_test_config_path, physical);
 }
 
 #[test]
@@ -837,7 +954,6 @@ fn rejects_group_absent_from_every_suite_root() {
             .contains("unsupported Axvisor test group `unknown`")
     );
     assert!(!err.to_string().contains("nightly"));
-    assert!(err.to_string().contains("."));
 }
 
 #[test]
@@ -930,11 +1046,14 @@ fn group_names_are_isolated_by_source() {
     fs::create_dir_all(root.path().join(TEST_SUIT_ROOT)).unwrap();
     fs::create_dir_all(root.path().join(MIGRATED_SUITE_ROOT).join("nightly")).unwrap();
 
-    let groups = discovery::discover_test_group_names(CaseSource::Tests, root.path()).unwrap();
+    let groups =
+        discovery::discover_test_group_names(CaseSource::Tests, root.path(), RuntimeKind::Board)
+            .unwrap();
 
     assert_eq!(groups, vec![".".to_string()]);
     assert_eq!(
-        discovery::discover_test_group_names(CaseSource::Apps, root.path()).unwrap(),
+        discovery::discover_test_group_names(CaseSource::Apps, root.path(), RuntimeKind::Board)
+            .unwrap(),
         vec!["nightly".to_string()]
     );
     assert!(
@@ -948,8 +1067,14 @@ fn group_names_are_isolated_by_source() {
         .is_err()
     );
     assert!(
-        discovery::group_dirs(CaseSource::Tests, root.path(), "../../apps/axvisor/nightly")
-            .is_err()
+        discover_qemu_cases(
+            root.path(),
+            "../../apps/axvisor/nightly",
+            "aarch64",
+            "aarch64-unknown-none-softfloat",
+            None,
+        )
+        .is_err()
     );
 }
 

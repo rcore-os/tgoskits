@@ -55,4 +55,4 @@ cargo xtask arceos qemu
 
 ### 2.2 实体板卡
 
-`cargo xtask arceos test board --list` 列出从 `tests/system/arceos/` 下各测试分组发现的用例。OrangePi 5 Plus 通过 `board-orangepi-5-plus/suite.toml` 声明内核态和用户态 PMU 测试批次，龙芯 3A6000 LL 则在 `board-loongson-3a6000-ll/http-boot/` 中以板卡配置验证 `axloader` 加载 ArceOS。常规板卡预设由 `config ls` 列出，运行配置位于 `platforms/axplat-dyn/bin/arceos/configs/`。 [ArceOS 测试](../build/arceos/test.md)
+`cargo xtask arceos test board --list` 列出 `tests/system/arceos/board/` 下的板测用例。OrangePi 5 Plus 通过 `orangepi-5-plus/suite.toml` 声明内核态和用户态测试批次，龙芯 3A6000 LL 则在 `loongson-3a6000-ll/http-boot/` 中验证 `axloader` 加载 ArceOS。常规板卡预设由 `cargo xtask arceos config ls` 列出。测试组与批次选择见 [ArceOS 测试](../build/arceos/test.md)。

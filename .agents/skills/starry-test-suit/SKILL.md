@@ -19,7 +19,7 @@ QEMU 用例构建 `starry` 软件包，并运行对应体系结构的 `qemu-<arc
 ## 与其他测试层的边界
 
 - 宿主 `std` 只验证算法、数据结构、状态机、协议解析和错误转换；不能用 fake runtime、fake IRQ、fake timer 或 shell prompt 代替 Starry 运行证据。
-- ArceOS 的真实调度、IPI、IRQ、timer、SMP、affinity 和上下文切换优先放在 `tests/system/arceos/rust`，使用 `cargo xtask arceos test qemu ...`。
+- ArceOS 的真实调度、IPI、IRQ、timer、SMP、affinity 和上下文切换优先放在 `tests/system/arceos/qemu/rust`，使用 `cargo xtask arceos test qemu ...`。
 - Starry kernel 私有 Linux ABI、namespace、procfs、pipe、epoll 和内核生命周期语义保留在本 suite 或 Starry kernel axtest；Axvisor 和板卡专有行为分别使用 `cargo xtask ktest qemu`/`cargo xtask ktest board`。
 - 同一 crate 可以同时有 std 模型测试和 QEMU/axtest 集成测试；按独立行为与故障种类去重，上层只补充低层无法证明的真实装配或运行时行为。不能用 host 编译、fake runtime 或 shell prompt 替代目标运行时证据。
 

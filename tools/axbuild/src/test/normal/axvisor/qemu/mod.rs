@@ -13,8 +13,8 @@ use super::{
     AxvisorQemuCase,
     assets::axvisor_case_asset_config,
     discovery::{
-        CaseSource, discover_qemu_cases, discover_test_group_names, list_all_qemu_cases,
-        list_all_qemu_cases_with_archs, suite_roots_label,
+        CaseSource, RuntimeKind, discover_qemu_cases, discover_test_group_names,
+        list_all_qemu_cases, list_all_qemu_cases_with_archs, suite_roots_label,
     },
     initramfs::prepare_configured_busybox_initramfs,
     parse_target,
@@ -58,7 +58,9 @@ impl Axvisor {
             let mut groups = Vec::new();
             for selector in &selectors {
                 let mut selected_groups = Vec::new();
-                for group in discover_test_group_names(source, self.app.workspace_root())? {
+                for group in
+                    discover_test_group_names(source, self.app.workspace_root(), RuntimeKind::Qemu)?
+                {
                     let case_names = list_all_qemu_cases_with_archs(
                         source,
                         self.app.workspace_root(),

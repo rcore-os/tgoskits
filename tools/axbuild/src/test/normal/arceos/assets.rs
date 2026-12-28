@@ -25,15 +25,28 @@ pub(crate) fn test_build_args(package: &str, target: &str, config: &Path) -> Bui
 }
 
 pub(crate) fn arceos_rust_test_dir(arceos: &ArceOS) -> PathBuf {
-    arceos_test_group_dir(arceos.app.workspace_root(), ARCEOS_RUST_TEST_GROUP)
+    qemu_test_group_dir(arceos.app.workspace_root(), ARCEOS_RUST_TEST_GROUP)
 }
 
 pub(crate) fn arceos_c_test_dir(arceos: &ArceOS) -> PathBuf {
-    arceos_test_group_dir(arceos.app.workspace_root(), ARCEOS_C_TEST_GROUP)
+    qemu_test_group_dir(arceos.app.workspace_root(), ARCEOS_C_TEST_GROUP)
 }
 
-pub(crate) fn arceos_test_group_dir(workspace_root: &Path, group: &str) -> PathBuf {
-    test_suite::group_dir(workspace_root, ARCEOS_TEST_SUITE_OS, group)
+pub(super) fn arceos_test_root(workspace_root: &Path) -> PathBuf {
+    test_suite::suite_root(workspace_root, ARCEOS_TEST_SUITE_OS)
+}
+
+pub(super) fn legacy_test_group(name: &str) -> bool {
+    !matches!(
+        name,
+        "qemu" | "board" | "common" | super::ARCEOS_AXTEST_GROUP
+    )
+}
+
+pub(super) fn qemu_test_group_dir(workspace_root: &Path, group: &str) -> PathBuf {
+    let root = arceos_test_root(workspace_root);
+    let dir = root.join("qemu").join(group);
+    if dir.is_dir() { dir } else { root.join(group) }
 }
 
 pub(crate) fn read_manifest_package_name(path: &Path) -> anyhow::Result<String> {

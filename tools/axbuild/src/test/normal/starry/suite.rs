@@ -37,17 +37,11 @@ pub(crate) fn discover_board_test_groups(
 }
 
 pub(crate) fn require_test_suite_dir(workspace_root: &Path) -> anyhow::Result<PathBuf> {
-    let path = test_suite_root(workspace_root);
+    let path = test_suite::suite_root(workspace_root, STARRY_TEST_SUITE_OS);
     if !path.is_dir() {
         bail!("missing Starry test suite directory `{}`", path.display());
     }
     Ok(path)
-}
-
-fn test_suite_root(workspace_root: &Path) -> PathBuf {
-    workspace_root
-        .join("tests/system")
-        .join(STARRY_TEST_SUITE_OS)
 }
 
 pub(crate) fn discover_all_qemu_cases_with_archs(
@@ -139,4 +133,4 @@ use super::{
     STARRY_TEST_SUITE_OS, StarryBoardTestGroup, StarryQemuCaseOutcome, StarryQemuRunReport,
     collect_board_test_groups, direct_starry_qemu_case_exists, parse_starry_qemu_case_selection,
 };
-use crate::execution::{board as board_test, qemu as qemu_test};
+use crate::execution::{board as board_test, qemu as qemu_test, suite as test_suite};

@@ -14,6 +14,7 @@ use serde::Deserialize;
 pub(crate) struct CheckReferences {
     pub(crate) id: Option<String>,
     pub(crate) checks: Option<Vec<PathBuf>>,
+    pub(super) legacy_group: Option<String>,
     #[serde(default)]
     pub(crate) requires: Vec<PathBuf>,
     #[serde(default)]
@@ -23,10 +24,30 @@ pub(crate) struct CheckReferences {
 }
 
 impl CheckReferences {
+    pub(super) fn take_from(runtime: &mut toml::Table, path: &Path) -> anyhow::Result<Self> {
+        let refs: Self = runtime
+            .remove("axbuild")
+            .map(toml::Value::try_into)
+            .transpose()
+            .with_context(|| format!("invalid check references in {}", path.display()))?
+            .unwrap_or_default();
+        refs.validate(path)?;
+        Ok(refs)
+    }
+
     pub(super) fn validate(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(id) = &self.id {
             crate::execution::qemu::validate_selected_case_name(id, "declared", "runtime")?;
             ensure!(id.trim() == id, "invalid runtime ID in {}", path.display());
+        }
+        if let Some(group) = &self.legacy_group {
+            ensure!(
+                Path::new(group).file_name().and_then(|name| name.to_str()) == Some(group.as_str())
+                    && !group.contains('\\')
+                    && group.trim() == group,
+                "invalid legacy group `{group}` in {}",
+                path.display()
+            );
         }
         let mut aliases = BTreeSet::new();
         for alias in &self.aliases {
@@ -60,16 +81,8 @@ pub(crate) fn runtime_check_references(path: &Path) -> anyhow::Result<CheckRefer
             ..Default::default()
         });
     }
-    let source: toml::Table = toml::from_str(&fs::read_to_string(path)?)?;
-    let references: CheckReferences = source
-        .get("axbuild")
-        .cloned()
-        .map(toml::Value::try_into)
-        .transpose()
-        .with_context(|| format!("invalid check references in {}", path.display()))?
-        .unwrap_or_default();
-    references.validate(path)?;
-    Ok(references)
+    let mut source: toml::Table = toml::from_str(&fs::read_to_string(path)?)?;
+    CheckReferences::take_from(&mut source, path)
 }
 
 /// Read the ordered public member names without running or preparing anything.
@@ -101,6 +114,21 @@ pub(crate) fn runtime_check_names(path: &Path) -> anyhow::Result<Vec<String>> {
         .collect()
 }
 
+pub(super) fn matches_case_path(name: &str, selector: &str) -> bool {
+    name == selector
+        || name
+            .strip_prefix(selector)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+pub(super) fn matches_runtime_member(group: &str, name: &str, selector: &str) -> bool {
+    name == selector
+        || selector
+            .strip_prefix(group)
+            .and_then(|tail| tail.strip_prefix('/'))
+            == Some(name)
+}
+
 /// Select boot groups or named members; short member names must be unambiguous.
 pub(crate) fn select_runtime_members(
     groups: &[(&str, &Path)],
@@ -113,16 +141,12 @@ pub(crate) fn select_runtime_members(
     for selector in selectors {
         let mut matches = Vec::new();
         for (index, (group, path)) in groups.iter().enumerate() {
-            if *group == selector
-                || group
-                    .strip_prefix(selector.as_str())
-                    .is_some_and(|tail| tail.starts_with('/'))
-            {
+            if matches_case_path(group, selector) {
                 matches.push((index, None));
                 continue;
             }
             for name in runtime_check_names(path)? {
-                if name == *selector || format!("{group}/{name}") == *selector {
+                if matches_runtime_member(group, &name, selector) {
                     matches.push((index, Some(name)));
                 }
             }
@@ -171,13 +195,7 @@ pub(crate) fn load_selected_runtime_checks(
         .with_context(|| format!("read runtime configuration {}", path.display()))?;
     let mut runtime: toml::Table = toml::from_str(&content)
         .with_context(|| format!("parse runtime configuration {}", path.display()))?;
-    let references: CheckReferences = runtime
-        .remove("axbuild")
-        .map(toml::Value::try_into)
-        .transpose()
-        .with_context(|| format!("invalid axbuild check references in {}", path.display()))?
-        .unwrap_or_default();
-    references.validate(path)?;
+    let references = CheckReferences::take_from(&mut runtime, path)?;
     let names = runtime_check_names(path)?;
     if let Some(selected) = selected {
         ensure!(
@@ -471,6 +489,7 @@ pub(crate) fn materialize_selected_runtime_checks(
     let plan = load_selected_runtime_checks(path, selected)?;
     if plan.references.checks.is_none()
         && plan.references.id.is_none()
+        && plan.references.legacy_group.is_none()
         && plan.references.requires.is_empty()
         && !super::boot_group::is_manifest(path)
     {

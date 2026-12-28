@@ -146,12 +146,12 @@ members = [
     "tests/benchmarks/arceos/runtime-memory/guest",
     "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",
     "tests/benchmarks/starry/orangepi-5-plus-uvc/rust",
-    "tests/system/arceos/build-support",
-    "tests/system/arceos/cpu",
-    "tests/system/arceos/cpu/normal/freestanding",
-    "tests/system/arceos/cpu/normal/std",
-    "tests/system/arceos/drivers",
-    "tests/system/arceos/rust",
+    "tests/system/arceos/common/build-support",
+    "tests/system/arceos/common/cpu",
+    "tests/system/arceos/common/cpu/normal/freestanding",
+    "tests/system/arceos/common/rust",
+    "tests/system/arceos/qemu/cpu",
+    "tests/system/arceos/qemu/drivers",
 
     "tools/axbuild",
     "tools/hardware-kit",
@@ -446,7 +446,7 @@ private-lock-types = ["KprobeLock", "BpfMapLock", "MutexBackend", "RwSemaphoreBa
 [workspace.metadata.axbuild.sync-lint.lock-adapters]
 "components/sync/ax-sync/src/lock_api.rs" = ["SleepingMutexAdapter"]
 "kernels/starry/src/compat/probe_locks.rs" = ["KprobeLock", "BpfMapLock"]
-"tests/system/arceos/rust/src/lockdep/detect.rs" = []
+"tests/system/arceos/common/rust/src/lockdep/detect.rs" = []
 "components/fs/rsext4/fixtures/lock-provider/src/provider/atomic_raw.rs" = ["FixtureRawMutex"]
 "components/fs/rsext4/fixtures/lock-provider/src/provider/host_blocking.rs" = ["HostBlockingRawMutex"]
 

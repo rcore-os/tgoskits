@@ -2,6 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    path::Path,
 };
 
 use anyhow::{Context, bail};
@@ -132,8 +133,8 @@ fn validate_arches(arches: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn load_catalog() -> anyhow::Result<SuiteCatalog> {
-    let path = crate::context::workspace_root_path()?.join("tests/system/arceos/rust/suite.toml");
+pub(crate) fn load_catalog(root: &Path) -> anyhow::Result<SuiteCatalog> {
+    let path = root.join("suite.toml");
     parse_catalog(
         &fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?,
     )

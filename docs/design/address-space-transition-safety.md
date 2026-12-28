@@ -166,7 +166,7 @@ mailbox 满或没有 runtime console 时仍可丢弃，并沿既有丢弃统计�
 否则写裸 root 后执行全量 `flush_tlb(None)`。在前句那条合法 tagged 安装（tag 非零且小于
 `address_space_tag_capacity()`）上，且为不同逻辑 mm 的切换时，安装前总是先失效 incoming ASID，因此不同
 逻辑 mm 即使复用同一个数值 tag 也会互相隔离——这正是
-[reuse.rs](../../tests/system/arceos/cpu/user-entry/src/aarch64/reuse.rs) 覆盖的场景（两个 mm 都用 tag 1）。
+[reuse.rs](../../tests/system/arceos/common/cpu/src/user_entry/aarch64/reuse.rs) 覆盖的场景（两个 mm 都用 tag 1）。
 
 `hardware_root_install_required()`（
 [address_space.rs](../../components/runtime/ax-runtime/src/thread/address_space.rs)）
@@ -509,9 +509,9 @@ TGOSKits 不照搬 Linux 的散布式 C 宏和隐式约定，而是保留其语�
   writable TLB 则不会 fault，测试确定性失败。随后再执行 unmap 并立即复用同一 VA，分别写入
   stale/replacement sentinel，确定性证明远端看到 replacement translation。低层单测独立证明
   shootdown 确认先于旧 frame reclaim。
-- AArch64 tagged lazy 与 ASID 0：[reuse.rs](../../tests/system/arceos/cpu/user-entry/src/aarch64/reuse.rs)
+- AArch64 tagged lazy 与 ASID 0：[reuse.rs](../../tests/system/arceos/common/cpu/src/user_entry/aarch64/reuse.rs)
   用两个同用 tag 1 的存活 mm 固定 tagged→tagged 的 incoming ASID 失效；
-  [aarch64.rs](../../tests/system/arceos/cpu/user-entry/src/aarch64.rs) 通过 tag 0/1 固定 tag 0 安装与恢复、
+  [aarch64.rs](../../tests/system/arceos/common/cpu/src/user_entry/aarch64.rs) 通过 tag 0/1 固定 tag 0 安装与恢复、
   lazy 恢复和远端重映射。直接 FullFlush（tag 0）→ tagged 的混合模式防护没有 QEMU 红绿回归，按 9.1 登记。
 
 交付门禁不是“跑过一次”。每次 parent rebase 或 child SHA 变化都重置为 `0/3`。最终 child SHA

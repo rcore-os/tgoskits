@@ -36,7 +36,7 @@ tests/system/axvisor/
     └── board-*.toml                # 启动和检查放在一起
 ```
 
-仓库测试默认以 `tests/system/axvisor/` 为扫描根。以板测为例，`board/` 中的场景和 `normal/board-loongson-3a6000-ll/` 中的启动用例都在这一范围。运行配置由 `qemu-<arch>.toml` 或 `board-*.toml` 指定，构建参数来自用例目录或上层最近的构建配置。
+仓库测试默认以 `tests/system/axvisor/` 为扫描根。运行配置由 `qemu-<arch>.toml` 或 `board-*.toml` 指定，构建参数来自用例目录或上层最近的构建配置。`qemu/profiles/` 只保存模板，不是测试组。龙芯启动用例在 `board/loongson-3a6000-ll/smoke/`，可用 `--board loongson-3a6000-ll --test-case smoke` 选择。原板测入口 `--test-group normal` 仍保留，默认列举时不会重复该用例。
 
 普通功能用例位于 `tests/system/axvisor/`，应用及部分 Nightly 场景位于 `apps/axvisor/`。`tools/axbuild/src/test/normal/axvisor/discovery.rs::CaseSource` 将两者分开：`test qemu` 和 `test board` 使用 `Tests`，`app qemu` 和 `app board` 使用 `Apps`，不会跨命名空间扫描。板卡默认测试入口另保留 `tests/benchmarks/axvisor/` 的兼容入口。应用入口与选择规则见第 8 节。
 

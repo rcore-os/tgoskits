@@ -10,7 +10,7 @@ sidebar_label: "内核测试"
 axtest target 由拥有完整运行时的上层 consumer（例如 `starry`、Axvisor）或专用板卡
 测试包持有。`ax-runtime`、`ax-plat`、`ax-task`、`axbacktrace`、`ax-fs-ng` 等启动依赖库不
 单独创建 target：其私有纯逻辑使用 std 单元测试，需要真实 ArceOS 的行为放入
-`tests/system/arceos/rust`，并且只调用生产公开 API。
+`tests/system/arceos/qemu/rust`，并且只调用生产公开 API。
 
 ## 1. 运行接口
 

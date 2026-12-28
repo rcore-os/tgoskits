@@ -337,7 +337,7 @@ Starry 用户内存访问和 page fault slow path 目前直接调用 `might_slee
 
 讨论点：
 
-- 测试目录放在 `tests/system/arceos/rust/src/debug/` 下，还是新增 `src/might_sleep/`。
+- 测试目录放在 `tests/system/arceos/common/rust/src/debug/` 下，还是新增 `src/might_sleep/`。
 - 每个预期 panic feature 的命名，例如 `debug-might-sleep-irq`、`debug-might-sleep-preempt`、`debug-might-sleep-lockdep-held-lock`。
 - 后续 MS-3 诊断格式稳定后，success regex 是否改成匹配结构化 reason 字段。
 

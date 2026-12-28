@@ -10,7 +10,7 @@ use ostool::{board::RunBoardOptions, build::config::Cargo, run::uboot::UbootConf
 use super::{
     BoardTestGroup,
     discovery::{
-        CaseSource, discover_board_test_groups, discover_test_group_names,
+        CaseSource, RuntimeKind, discover_board_test_groups, discover_test_group_names,
         discover_uboot_test_group, suite_roots_label,
     },
 };
@@ -109,31 +109,32 @@ impl Axvisor {
         source: CaseSource<'_>,
     ) -> anyhow::Result<()> {
         if args.list && args.test_group.is_none() {
-            let groups = discover_test_group_names(source, self.app.workspace_root())?
-                .into_iter()
-                .filter_map(|group| {
-                    match discover_board_test_groups(
-                        source,
-                        self.app.workspace_root(),
-                        &group,
-                        &args.test_case,
-                        &args.board,
-                    ) {
-                        Ok(groups) if groups.is_empty() => None,
-                        Ok(groups) => {
-                            Some(labeled_board_members(groups).map(|cases| (group, cases)))
-                        }
-                        Err(err) => {
-                            let message = err.to_string();
-                            if message.starts_with("no Axvisor ") {
-                                None
-                            } else {
-                                Some(Err(err))
+            let groups =
+                discover_test_group_names(source, self.app.workspace_root(), RuntimeKind::Board)?
+                    .into_iter()
+                    .filter_map(|group| {
+                        match discover_board_test_groups(
+                            source,
+                            self.app.workspace_root(),
+                            &group,
+                            &args.test_case,
+                            &args.board,
+                        ) {
+                            Ok(groups) if groups.is_empty() => None,
+                            Ok(groups) => {
+                                Some(labeled_board_members(groups).map(|cases| (group, cases)))
+                            }
+                            Err(err) => {
+                                let message = err.to_string();
+                                if message.starts_with("no Axvisor ") {
+                                    None
+                                } else {
+                                    Some(Err(err))
+                                }
                             }
                         }
-                    }
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
             if groups.is_empty() {
                 anyhow::bail!(
                     "no Axvisor board test groups found under {}",

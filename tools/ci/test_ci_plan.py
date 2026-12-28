@@ -824,7 +824,10 @@ upload_xtask_bin_artifact = true
                 tempfile.TemporaryDirectory() as temp_dir,
             ):
                 root = Path(temp_dir)
-                suite_root = root / suite_tree / "board-demo"
+                if suite_tree == "tests/system/axvisor":
+                    suite_root = root / suite_tree / "board/demo"
+                else:
+                    suite_root = root / suite_tree / "board-demo"
                 (suite_root / "smoke").mkdir(parents=True)
                 (suite_root / "ping").mkdir(parents=True)
                 build_dir = suite_root / "ping" if independent else suite_root
@@ -833,7 +836,12 @@ upload_xtask_bin_artifact = true
                 (suite_root / "smoke/board-demo.toml").write_text("\n")
                 (suite_root / "ping/board-demo.toml").write_text("\n")
                 app_case = suite_tree.startswith("apps/")
-                selector = ("board-demo/ping" if independent else "board-demo/ping,board-demo/smoke") if app_case else ("board-demo/ping" if independent else "ping,smoke")
+                if app_case:
+                    selector = "board-demo/ping" if independent else "board-demo/ping,board-demo/smoke"
+                elif independent:
+                    selector = "board/demo/ping" if suite_tree == "tests/system/axvisor" else "board-demo/ping"
+                else:
+                    selector = "ping,smoke"
                 checks = [
                     {
                         "id": "axvisor-board-demo",
@@ -864,19 +872,19 @@ upload_xtask_bin_artifact = true
     def test_generic_driver_suite_routes_source_and_rejects_missing_cases(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            case = root / "tests/system/arceos/drivers/packet-link"
+            case = root / "tests/system/arceos/qemu/drivers/packet-link"
             (case / "src").mkdir(parents=True)
             (case / "build-x86_64-unknown-none.toml").write_text("features = []\n")
             (case / "qemu-x86_64.toml").write_text("args = []\n")
-            second_case = root / "tests/system/arceos/drivers/packet-datagram"
+            second_case = root / "tests/system/arceos/qemu/drivers/packet-datagram"
             (second_case / "src").mkdir(parents=True)
             (second_case / "build-x86_64-unknown-none.toml").write_text(
                 "features = []\n"
             )
             (second_case / "qemu-x86_64.toml").write_text("args = []\n")
-            source = "tests/system/arceos/drivers/packet-link/src/main.rs"
+            source = "tests/system/arceos/qemu/drivers/packet-link/src/main.rs"
             (root / source).write_text("fn main() {}\n")
-            second_source = "tests/system/arceos/drivers/packet-datagram/src/main.rs"
+            second_source = "tests/system/arceos/qemu/drivers/packet-datagram/src/main.rs"
             (root / second_source).write_text("fn main() {}\n")
             registration = {"kind": "arceos-qemu", "arch": "x86_64", "group": "drivers"}
             checks = [{"id": "driver-suite", "name": "drivers", "suite": [registration]}]
@@ -911,7 +919,7 @@ upload_xtask_bin_artifact = true
     def test_board_suite_changes_share_one_build_configuration_row(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            wrapper = root / "tests/system/starry/board-demo"
+            wrapper = root / "tests/system/starry/board/demo"
             (wrapper / "build-aarch64-unknown-none-softfloat.toml").parent.mkdir(
                 parents=True
             )

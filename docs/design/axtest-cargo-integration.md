@@ -33,7 +33,7 @@ preempt/per-CPU 运行时状态、内核任务调度、真实块设备/文件系
 host-test 能以项目已有的正式 adapter 安装所需上下文，则仍属于标准测试，不应仅为复用
 旧入口而启动 QEMU。axtest 启动依赖链上的库本身不拥有 axtest target：纯逻辑留在所属
 源码文件末尾，依赖真实 ArceOS 调度、IRQ、SMP 或目标架构的行为由
-`tests/system/arceos/rust` 通过生产公开 API 覆盖。不得新增只为让测试通过而模拟内核全局
+`tests/system/arceos/qemu/rust` 通过生产公开 API 覆盖。不得新增只为让测试通过而模拟内核全局
 状态的临时 fake runtime。
 
 标准测试继续遵守 Cargo/Rust 的测试边界：验证私有规则的单元测试放在所属实现源文件

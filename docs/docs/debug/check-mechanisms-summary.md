@@ -217,7 +217,7 @@ Target 在 QEMU 中直接输出 AXBT map 解析后的函数名和 `file:line`；
 主要实现：`components/diagnostics/axbacktrace/src/lib.rs`、
 `tools/axbuild/src/build/symbol_map.rs`。
 
-## 6. [`lockdep` 锁依赖检查](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/arceos/rust/task/lockdep/README.md)
+## 6. [`lockdep` 锁依赖检查](https://github.com/rcore-os/tgoskits/blob/dev/tests/system/arceos/common/rust/src/lockdep/detect.rs)
 
 `lockdep` 用来检查锁使用是否违反依赖关系，是当前几类机制中最完整的运行时锁检查框架。
 
@@ -254,7 +254,7 @@ held-lock stack。lock class 与 lock instance 仍分别表示锁顺序关系和
 - `components/sync/ax-sync/src/lockdep/mod.rs`
 - `components/runtime/ax-task/src/facade.rs`
 - `components/runtime/ax-runtime/src/guard.rs`
-- [`tests/system/arceos/rust/task/lockdep/`](https://github.com/rcore-os/tgoskits/tree/dev/tests/system/arceos/rust/task/lockdep)
+- [`tests/system/arceos/common/rust/src/lockdep/`](https://github.com/rcore-os/tgoskits/tree/dev/tests/system/arceos/common/rust/src/lockdep)
 
 后续改进方向：
 

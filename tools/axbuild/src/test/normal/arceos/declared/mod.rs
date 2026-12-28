@@ -12,7 +12,6 @@ use catalog::{Catalog, Image, Mode, Selection};
 pub(crate) use listing::{listed_cases, print_plan, render_listing};
 
 use super::{
-    assets::arceos_test_group_dir,
     qemu::{prepare_resolved_qemu_cases, resolve_qemu_case},
     runner::run_prepared_qemu_groups,
     types::{ArceosQemuCase, ResolvedArceosQemuCase},
@@ -20,8 +19,7 @@ use super::{
 use crate::{arceos::ArceOS, execution::case::TestQemuCase};
 
 /// Use Cargo's existing metadata namespace to opt a group into ordered batches.
-pub(crate) fn manifest_path(workspace: &Path, group: &str) -> anyhow::Result<Option<PathBuf>> {
-    let root = arceos_test_group_dir(workspace, group);
+pub(crate) fn manifest_path(root: &Path) -> anyhow::Result<Option<PathBuf>> {
     let package = root.join("Cargo.toml");
     if !package.is_file() {
         return Ok(None);

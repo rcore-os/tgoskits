@@ -11,7 +11,8 @@ pub(crate) use selection::{
 };
 
 use super::{
-    discovery::discover_rust_qemu_cases, qemu::prepare_qemu_cases, runner::run_prepared_qemu_groups,
+    assets::arceos_rust_test_dir, discovery::discover_rust_qemu_cases, qemu::prepare_qemu_cases,
+    runner::run_prepared_qemu_groups,
 };
 use crate::arceos::ArceOS;
 
@@ -22,7 +23,7 @@ pub(crate) async fn test_rust_qemu(
     selected_case: Option<&str>,
     allow_missing_selected_case: bool,
 ) -> anyhow::Result<()> {
-    let catalog = load_catalog()?;
+    let catalog = load_catalog(&arceos_rust_test_dir(arceos))?;
     let cases = discover_rust_qemu_cases(
         arceos,
         arch,

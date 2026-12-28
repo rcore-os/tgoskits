@@ -133,6 +133,7 @@ fn plan_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test::normal::arceos::declared::manifest_path;
     const CHILD: &str = "AXBUILD_TEST_DECLARED_PLAN";
     const ROOT: &str = "AXBUILD_TEST_DECLARED_ROOT";
 
@@ -147,9 +148,10 @@ mod tests {
                 )
                 .unwrap(),
             };
+            let manifest = manifest_path(&root.join("entry")).unwrap().unwrap();
             let plan = plan_value(
                 &arceos,
-                &root.join("suite.toml"),
+                &manifest,
                 "riscv64",
                 "riscv64gc-unknown-none-elf",
                 None,
@@ -158,7 +160,7 @@ mod tests {
             assert!(
                 plan_value(
                     &arceos,
-                    &root.join("suite.toml"),
+                    &manifest,
                     "riscv64",
                     "riscv64gc-unknown-none-elf",
                     Some("missing")
@@ -185,7 +187,8 @@ mod tests {
             std::fs::create_dir_all(root.join(directory).join("src")).unwrap();
             std::fs::write(root.join(directory).join("src/lib.rs"), "").unwrap();
             let dependency = if directory == "entry" {
-                "[dependencies]\nax-std={path=\"../runtime\"}\n"
+                "[dependencies]\nax-std={path=\"../runtime\"}\n[package.metadata.axbuild]\\
+                 nqemu_suite=\"normal/suite.toml\"\n"
             } else {
                 ""
             };
@@ -206,14 +209,16 @@ extra=[]
             )
             .unwrap();
         }
+        let suite = root.join("entry/normal");
+        std::fs::create_dir_all(&suite).unwrap();
         std::fs::write(
-            root.join("build.toml"),
+            suite.join("build.toml"),
             "freestanding=false\nfeatures=[]\nmax_cpu_num=1\n",
         )
         .unwrap();
-        std::fs::write(root.join("run.toml"), "args=[]\n").unwrap();
+        std::fs::write(suite.join("run.toml"), "args=[]\n").unwrap();
         std::fs::write(
-            root.join("suite.toml"),
+            suite.join("suite.toml"),
             r#"
 schema_version=1
 run_order=["operation"]
@@ -290,6 +295,20 @@ entry="example::transfer"
         assert_eq!(
             row(1)["cargo_features"],
             row(1)["cargo_configuration"]["features"]
+        );
+        let entry = root.join("entry");
+        let package = entry.join("Cargo.toml");
+        let source = std::fs::read_to_string(&package).unwrap();
+        std::fs::write(
+            &package,
+            source.replace("normal/suite.toml", "../entry/normal/suite.toml"),
+        )
+        .unwrap();
+        let error = manifest_path(&entry).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("execution manifest must stay inside its group")
         );
     }
 }

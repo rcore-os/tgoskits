@@ -25,7 +25,7 @@ class CiImpactTests(unittest.TestCase):
             "standalone": "tools/standalone",
             "axtest": "components/testing/axtest/axtest",
             "ktest-only": "components/ktest-only",
-            "arceos-test-suit": "tests/system/arceos/rust",
+            "arceos-test-suit": "tests/system/arceos/common/rust",
             "axplat-dyn-starry": "platforms/axplat-dyn/bin/starry",
             "starry": "kernels/starry",
             "axplat-dyn-axvisor": "platforms/axplat-dyn/bin/axvisor",
@@ -446,6 +446,19 @@ class CiImpactTests(unittest.TestCase):
         )
         self.assertFalse(suite_impact.full)
         self.assertTrue(suite_impact.exclusive)
+
+    def test_layout_move_keeps_both_git_paths_for_precise_suite_routing(self) -> None:
+        paths = [
+            Path("tests/system/arceos/rust/src/task/delivery.rs"),
+            Path("tests/system/arceos/common/rust/src/task/delivery.rs"),
+            Path("tests/system/axvisor/normal/board-loongson-3a6000-ll/smoke/board-loongson-3a6000-ll.toml"),
+            Path("tests/system/axvisor/board/loongson-3a6000-ll/smoke/board-loongson-3a6000-ll.toml"),
+        ]
+        impact = ci_impact.analyze_changed_paths(self.workspace_root, paths, {})
+        self.assertFalse(impact.full)
+        self.assertTrue(impact.exclusive)
+        self.assertCountEqual(impact.test_suite_paths, [path.as_posix() for path in paths])
+        self.assertEqual(impact.targets, ())
 
     def test_starry_container_inputs_follow_the_image_graph(self) -> None:
         for filename, arches in (("aarch64.toml", ["aarch64"]), ("packages.sh", ci_impact.ARCH_TARGETS)):

@@ -12,7 +12,7 @@ axbuild 为 xtask 提供构建、运行、测试、镜像与静态检查能力�
 
 ### 1.2 声明所有权
 
-通用执行机制读取显式声明，仓库拥有测试成员、包名、features、环境协议和完成条件。目标绑定由 `tests/system/arceos/build-support` 通过正常构建依赖生成，目标构建脚本不包含 axbuild 私有源码，axbuild 也不依赖该测试辅助包。
+通用执行机制读取显式声明，仓库拥有测试成员、包名、features、环境协议和完成条件。目标绑定由 `tests/system/arceos/common/build-support` 通过正常构建依赖生成，目标构建脚本不包含 axbuild 私有源码，axbuild 也不依赖该测试辅助包。
 
 ## 2. 代码分层
 

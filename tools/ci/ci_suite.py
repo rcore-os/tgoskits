@@ -9,6 +9,16 @@ from pathlib import Path
 from typing import Any
 
 from ci_impact import ARCH_TARGETS
+from ci_suite_paths import (
+    ARCEOS_BOARD_ROOT,
+    ARCEOS_COMMON_ROOT,
+    ARCEOS_QEMU_ROOT,
+    AXVISOR_PROFILES,
+    AXVISOR_ROOT,
+    MANUAL_SYSTEM_PATHS,
+    SYSTEM_SUITE_ROOTS as SUITE_ROOTS,
+    relocated_system_path,
+)
 
 KTEST_QEMU_KIND = "ktest-qemu"
 KTEST_BOARD_KIND = "ktest-board"
@@ -49,11 +59,10 @@ SUITE_FIELDS = {
     "board_config",
 }
 ARCEOS_GENERIC_QEMU_GROUPS = {"boot", "cpu", "drivers"}
-SUITE_ROOTS = {
-    "arceos": Path("tests/system/arceos"),
-    "starry": Path("tests/system/starry"),
-    "axvisor": Path("tests/system/axvisor"),
-}
+ARCEOS_CPU_QEMU = ARCEOS_QEMU_ROOT / "cpu"
+ARCEOS_CPU_QEMU_CATALOG = ARCEOS_CPU_QEMU / "normal/suite.toml"
+ARCEOS_CPU_COMMON = ARCEOS_COMMON_ROOT / "cpu"
+ARCEOS_RUST_COMMON = ARCEOS_COMMON_ROOT / "rust"
 AXVISOR_APP_SUITE_ROOT = Path("apps/axvisor")
 EXTRA_SUITE_ROOTS = {
     # AxVisor nightly cases were migrated out of `tests/system/axvisor` into
@@ -179,10 +188,17 @@ def resolve_suite_selections(
     batches: dict[tuple[str, tuple[str, str | None, Path]], tuple[SuiteSelection, list[str]]] = {}
     check_order = {check["id"]: index for index, check in enumerate(checks)}
 
+    # Git reports moves as a deletion and an addition. Route each owner
+    # once, preferring the current path in diagnostics when both are present.
+    current_paths: dict[Path, str] = {}
     for rendered_path in sorted(set(changed_paths)):
         path = Path(rendered_path)
-        # The Starry NixOS flake has its own manual runner.
-        if _is_prefix(path, SUITE_ROOTS["starry"] / "nixos"):
+        current = relocated_system_path(workspace_root, path)
+        if path == current or current not in current_paths:
+            current_paths[current] = rendered_path
+
+    for path, rendered_path in sorted(current_paths.items()):
+        if any(path.is_relative_to(manual) for manual in MANUAL_SYSTEM_PATHS):
             continue
         path_selections = _selections_for_path(
             workspace_root,
@@ -196,6 +212,7 @@ def resolve_suite_selections(
                 f"test suite path `{rendered_path}` is not registered in CI"
             )
         for selection in path_selections:
+            selection = replace(selection, source_path=rendered_path)
             if selection.batch_key is not None:
                 key = (selection.template_id, selection.batch_key)
                 if key not in batches:
@@ -258,7 +275,7 @@ def validate_suite_catalog(
     _validate_starry_app_registrations(workspace_root, registrations)
     _validate_arceos_app_registrations(workspace_root, registrations)
     discovered = {
-        "arceos": [case for case in _discover_runtime_cases(workspace_root / SUITE_ROOTS["arceos"], "arceos") if case.kind == "arceos-board"],
+        "arceos": _discover_arceos_board_cases(workspace_root),
         "starry": _discover_runtime_cases(
             workspace_root / SUITE_ROOTS["starry"],
             "starry",
@@ -285,15 +302,9 @@ def validate_suite_catalog(
                 if not required or required - present:
                     raise SuiteRouteError(f"check '{check['id']}' registers missing {group} cases: {sorted(required - present)}")
                 continue
-            runtime = (
-                workspace_root / SUITE_ROOTS["arceos"] / "rust" / f"qemu-{arch}.toml"
-            )
-            build = (
-                workspace_root
-                / SUITE_ROOTS["arceos"]
-                / "rust"
-                / f"build-{ARCH_TARGETS[arch]}.toml"
-            )
+            rust_root = workspace_root / ARCEOS_QEMU_ROOT / "rust"
+            runtime = rust_root / f"qemu-{arch}.toml"
+            build = rust_root / f"build-{ARCH_TARGETS[arch]}.toml"
             if runtime.is_file() and build.is_file():
                 continue
             raise SuiteRouteError(
@@ -379,9 +390,10 @@ def check_matches_input(check: dict[str, Any], selection: str) -> bool:
 
 
 def _generic_arceos_runtime_cases(workspace_root: Path, group: str) -> list[_RuntimeCase]:
-    root = workspace_root / SUITE_ROOTS["arceos"] / group
-    if group == "cpu" and (root / "normal/suite.toml").is_file():
-        return _cpu_runtime_cases(workspace_root)
+    root = workspace_root / ARCEOS_QEMU_ROOT / group
+    catalog = workspace_root / ARCEOS_CPU_QEMU_CATALOG
+    if group == "cpu" and catalog.is_file():
+        return _cpu_runtime_cases(catalog.parent, _toml_document(catalog))
     if group == "drivers" and (root / "suite.toml").is_file():
         return _driver_runtime_cases(root)
     return _discover_runtime_cases(root, "arceos")
@@ -418,9 +430,7 @@ def _driver_runtime_cases(root: Path) -> list[_RuntimeCase]:
     return result
 
 
-def _cpu_runtime_cases(workspace_root: Path) -> list[_RuntimeCase]:
-    root = workspace_root / SUITE_ROOTS["arceos"] / "cpu/normal"
-    catalog = _toml_document(root / "suite.toml")
+def _cpu_runtime_cases(root: Path, catalog: dict[str, Any]) -> list[_RuntimeCase]:
     order, batches = catalog.get("run_order", []), catalog.get("batches", {})
     if (catalog.get("schema_version") != 1 or not order or len(order) != len(set(order))
             or set(order) != set(batches)):
@@ -457,73 +467,141 @@ def _cpu_feature_closure(features: Sequence[str], graph: dict[str, Any]) -> set[
     return result
 
 
-def _cpu_selections(workspace_root: Path, registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
-        path: Path) -> list[SuiteSelection]:
-    root = workspace_root / SUITE_ROOTS["arceos"] / "cpu"
-    normal = root / "normal"
-    catalog = _toml_document(normal / "suite.toml")
-    graph = _toml_document(root / "Cargo.toml").get("features", {})
-    absolute = workspace_root / path
-    relative = absolute.relative_to(root)
-    module = None
-    board_source = len(relative.parts) >= 2 and relative.parts[:2] == ("src", "board")
+def _cpu_batch_features(batch: dict[str, Any]) -> set[str]:
+    features = set(batch.get("features", []))
+    for test in batch["tests"]:
+        features.update(test.get("features", []))
+    return {
+        feature.removeprefix("cpu-tests/") for feature in features
+        if feature.startswith("cpu-tests/")
+    }
+
+
+def _cpu_selections(
+    workspace_root: Path,
+    registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    path: Path,
+) -> list[SuiteSelection]:
+    qemu_only = path.is_relative_to(ARCEOS_CPU_QEMU)
+    relative = path.relative_to(ARCEOS_CPU_QEMU if qemu_only else ARCEOS_CPU_COMMON)
+    board_source = relative.parts[:2] == ("src", "board")
     board_name = relative.parts[2] if board_source and len(relative.parts) >= 4 else None
-    if len(relative.parts) >= 2 and relative.parts[0] == "src" and relative.name != "lib.rs":
-        # A board-specific capability may be a leaf file below src/board/<board>.
-        # Select its actual feature rather than treating the whole subtree as
-        # a common helper and scheduling unrelated QEMU cases.
-        module = next((Path(part).stem.replace("_", "-") for part in relative.parts[1:]
-            if Path(part).stem.replace("_", "-") in graph), None)
-    arch = next((part for part in (Path(item).stem for item in relative.parts) if part in ARCH_TARGETS), None)
-    # A helper without its own capability is shared: conservatively select
-    # all consumers instead of silently dropping its source change.
-    if module not in graph:
-        module = None
-    matches = []
-    for case in _cpu_runtime_cases(workspace_root):
-        batch = catalog["batches"][case.case]
-        if board_source or (arch and case.arch != arch):
-            continue
-        if _is_prefix(absolute, normal / "configs"):
-            if _is_prefix(absolute, case.case_dir):
-                matches.append(case)
-            continue
-        if module:
-            roots = [test["id"] for test in batch["tests"]]
-            roots.extend(feature.removeprefix("cpu-tests/") for feature in batch.get("features", []))
-            if module not in _cpu_feature_closure(roots, graph):
+    shared_entry = relative.parts[:1] == ("normal",) and not qemu_only
+    config = qemu_only and relative.is_relative_to("normal/configs")
+    image = None
+    if qemu_only and relative == Path("Cargo.toml"):
+        image = "std"
+    elif shared_entry and relative.is_relative_to("normal/freestanding"):
+        image = "freestanding"
+    elif qemu_only and relative.parts and not config and path != ARCEOS_CPU_QEMU_CATALOG:
+        return []
+
+    arch = next((stem for part in relative.parts if (stem := Path(part).stem) in ARCH_TARGETS), None)
+    module = None
+    # Source modules can be feature-gated (including transitive features).
+    # Modules without their own feature are shared by the applicable consumers.
+    if relative.parts[:1] == ("src",):
+        graph = _toml_document(workspace_root / ARCEOS_CPU_COMMON / "Cargo.toml").get("features", {})
+        module = next(
+            (name for part in relative.parts[1:] if (name := Path(part).stem.replace("_", "-")) in graph),
+            None,
+        )
+    else:
+        graph = {}
+
+    qemu_cases = []
+    if not board_source:
+        manifest = workspace_root / ARCEOS_CPU_QEMU_CATALOG
+        catalog = _toml_document(manifest)
+        for case in _cpu_runtime_cases(manifest.parent, catalog):
+            batch = catalog["batches"][case.case]
+            if (arch and case.arch != arch) or (image and batch["image"] != image):
                 continue
-        elif _is_prefix(absolute, normal / "std") and batch["image"] != "std":
-            continue
-        elif _is_prefix(absolute, normal / "freestanding") and batch["image"] != "freestanding":
-            continue
-        matches.append(case)
-    selections = _runtime_selections(registrations, path, matches, suite_group="cpu")
+            if config and not (workspace_root / path).is_relative_to(case.case_dir):
+                continue
+            if module and module not in _cpu_feature_closure(_cpu_batch_features(batch), graph):
+                continue
+            qemu_cases.append(case)
+
     board_cases = []
-    discovered = _discover_runtime_cases(workspace_root / SUITE_ROOTS["arceos"], "arceos")
-    for board_root, board, name, declaration in _board_suite_batches(workspace_root / SUITE_ROOTS["arceos"]):
-        if board_name and board != board_name:
-            continue
-        if arch and declaration["arch"] != arch:
-            continue
-        if _is_prefix(absolute, normal / "configs"):
-            continue
-        if _is_prefix(absolute, normal):
-            if declaration["executor"] != "cpu":
+    if not qemu_only:
+        for case, batch in _arceos_board_suite_batches(workspace_root):
+            if (board_name and case.board != board_name) or (arch and batch["arch"] != arch):
                 continue
-            if _is_prefix(absolute, normal / "std") and declaration["image"] != "std":
+            if image and batch["image"] != image:
                 continue
-            if _is_prefix(absolute, normal / "freestanding") and declaration["image"] != "freestanding":
+            features = _cpu_batch_features(batch)
+            if batch["executor"] != "cpu" and (shared_entry or not features):
                 continue
-        roots = [feature.removeprefix("cpu-tests/")
-            for feature in declaration.get("features", []) + [feature for test in declaration["tests"] for feature in test["features"]]
-            if feature.startswith("cpu-tests/")]
-        if module and module not in _cpu_feature_closure(roots, graph):
-            continue
-        board_cases.extend(case for case in discovered
-            if case.kind == "arceos-board" and case.board == board and case.case == name
-            and case.build_config == board_root / declaration["build_config"])
-    return selections + _runtime_selections(registrations, path, board_cases)
+            if module and module not in _cpu_feature_closure(features, graph):
+                continue
+            if board_source and not module and not any(
+                test["entry"].startswith("cpu_tests::board::") for test in batch["tests"]
+            ):
+                continue
+            board_cases.append(case)
+
+    return (
+        _runtime_selections(registrations, path, qemu_cases, suite_group="cpu")
+        + _runtime_selections(registrations, path, board_cases)
+    )
+
+
+def _arceos_path_selections(
+    workspace_root: Path,
+    registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    path: Path,
+) -> list[SuiteSelection]:
+    if path == SUITE_ROOTS["arceos"]:
+        return _arceos_all_selections(registrations, path)
+    if path.is_relative_to(ARCEOS_BOARD_ROOT):
+        board_path = path.relative_to(ARCEOS_BOARD_ROOT)
+        if not board_path.parts:
+            return []
+        board_root = workspace_root / ARCEOS_BOARD_ROOT / board_path.parts[0]
+        cases = [
+            case for case in _discover_arceos_board_cases(workspace_root)
+            if case.runtime_config.is_relative_to(board_root)
+        ]
+        matches = _matching_runtime_cases(cases, workspace_root / path, workspace_root)
+        if not matches and (board_root / "suite.toml").is_file():
+            matches = cases
+        return _runtime_selections(registrations, path, matches)
+
+    if path.is_relative_to(ARCEOS_COMMON_ROOT):
+        relative = path.relative_to(ARCEOS_COMMON_ROOT)
+        if relative.parts[:1] == ("rust",):
+            return (
+                _arceos_qemu_group_selections(registrations, path, "rust")
+                + _rust_board_selections(workspace_root, registrations, path)
+            )
+        if relative.parts[:1] == ("cpu",):
+            return _cpu_selections(workspace_root, registrations, path)
+        if relative.parts[:1] == ("build-support",):
+            # Both CPU images, the Rust harness and the driver harness compile
+            # this build dependency. Only the declared boards use its bindings.
+            selections = _arceos_qemu_group_selections(registrations, path, "rust")
+            for group in ("cpu", "drivers"):
+                cases = _generic_arceos_runtime_cases(workspace_root, group)
+                selections.extend(_runtime_selections(registrations, path, cases, suite_group=group))
+            cases = [case for case, _ in _arceos_board_suite_batches(workspace_root)]
+            return selections + _runtime_selections(registrations, path, cases)
+        return []
+
+    if path.is_relative_to(ARCEOS_QEMU_ROOT):
+        parts = path.relative_to(ARCEOS_QEMU_ROOT).parts
+        if not parts:
+            return []
+        group, *relative = parts
+        if group in {"rust", "c"}:
+            return _arceos_qemu_group_selections(registrations, path, group, relative)
+        if group == "cpu" and (workspace_root / ARCEOS_CPU_QEMU_CATALOG).is_file():
+            return _cpu_selections(workspace_root, registrations, path)
+        if group in ARCEOS_GENERIC_QEMU_GROUPS:
+            cases = _generic_arceos_runtime_cases(workspace_root, group)
+            matching = _matching_runtime_cases(cases, workspace_root / path, workspace_root)
+            return _runtime_selections(registrations, path, matching, suite_group=group)
+    return []
 
 
 def _selections_for_path(
@@ -535,28 +613,7 @@ def _selections_for_path(
     if ktest:
         return ktest
     if _is_prefix(path, SUITE_ROOTS["arceos"]):
-        relative = path.relative_to(SUITE_ROOTS["arceos"])
-        if (relative.parts and relative.parts[0] == "cpu"
-                and (workspace_root / SUITE_ROOTS["arceos"] / "cpu/normal/suite.toml").is_file()):
-            return _cpu_selections(workspace_root, registrations, path)
-        if relative.parts and relative.parts[0] in ARCEOS_GENERIC_QEMU_GROUPS:
-            group = relative.parts[0]
-            root = workspace_root / SUITE_ROOTS["arceos"] / group
-            cases = _generic_arceos_runtime_cases(workspace_root, group)
-            return _runtime_selections(registrations, path,
-                _matching_runtime_cases(cases, workspace_root / path, workspace_root), suite_group=group)
-        if relative.parts and relative.parts[0].startswith("board-"):
-            board_root = workspace_root / SUITE_ROOTS["arceos"] / relative.parts[0]
-            if (board_root / "suite.toml").is_file():
-                cases = [case for case in _discover_runtime_cases(workspace_root / SUITE_ROOTS["arceos"], "arceos")
-                    if _is_prefix(case.runtime_config, board_root)]
-                return _runtime_selections(registrations, path,
-                    _matching_runtime_cases(cases, workspace_root / path, workspace_root) or cases)
-            return _discovered_selections(workspace_root, registrations, path, "arceos")
-        selections = _arceos_selections(registrations, path)
-        if relative.parts and relative.parts[0] == "rust":
-            selections += _rust_board_selections(workspace_root, registrations, path)
-        return selections
+        return _arceos_path_selections(workspace_root, registrations, path)
     if _is_prefix(path, STARRY_APP_SUITE_ROOT):
         return _starry_app_selections(registrations, path)
     if _is_prefix(path, ARCEOS_APP_SUITE_ROOT):
@@ -672,23 +729,16 @@ def _arceos_app_selections(
     ]
 
 
-def _arceos_selections(
+def _arceos_qemu_group_selections(
     registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
     path: Path,
+    group: str,
+    relative: Sequence[str] = (),
 ) -> list[SuiteSelection]:
-    root = SUITE_ROOTS["arceos"]
-    relative = path.relative_to(root)
-    if not relative.parts:
-        return _arceos_all_selections(registrations, path)
-
-    group = relative.parts[0]
-    if group not in {"rust", "c"}:
-        return []
-
     case = None
     display_case = group
-    if group == "rust" and len(relative.parts) >= 3 and relative.parts[1] == "cases":
-        case = relative.parts[2]
+    if group == "rust" and len(relative) >= 2 and relative[0] == "cases":
+        case = relative[1]
         display_case = f"rust/{case}"
 
     arches = _arches_for_path(path)
@@ -755,9 +805,13 @@ def _discovered_selections(
     absolute_root = workspace_root / _owning_suite_root(path, os_name)
     cases = _discover_os_runtime_cases(workspace_root, os_name)
 
-    if os_name == "axvisor" and not absolute_path.exists():
+    if (
+        os_name == "axvisor"
+        and absolute_root != workspace_root / AXVISOR_ROOT
+        and not absolute_path.exists()
+    ):
         relative = absolute_path.relative_to(absolute_root)
-        if relative.parts and relative.parts[0] == "normal":
+        if relative.parts[:1] == ("normal",):
             absolute_path = absolute_root.joinpath(*relative.parts[1:])
 
     if os_name == "starry":
@@ -805,7 +859,8 @@ def _discover_os_runtime_cases(
 ) -> list[_RuntimeCase]:
     cases: list[_RuntimeCase] = []
     for root in _suite_roots(os_name):
-        cases.extend(_discover_runtime_cases(workspace_root / root, os_name))
+        excluded = (workspace_root / AXVISOR_PROFILES,) if root == AXVISOR_ROOT else ()
+        cases.extend(_discover_runtime_cases(workspace_root / root, os_name, excluded=excluded))
     return cases
 
 
@@ -922,9 +977,9 @@ def _runtime_selections(
     return selections
 
 
-def _board_suite_batches(root: Path) -> list[tuple[Path, str, str, dict[str, Any]]]:
+def _arceos_board_suite_batches(workspace_root: Path) -> list[tuple[_RuntimeCase, dict[str, Any]]]:
     result = []
-    for path in sorted(root.glob("board-*/suite.toml")):
+    for path in sorted((workspace_root / ARCEOS_BOARD_ROOT).glob("*/suite.toml")):
         suite = _toml_document(path)
         order, batches = suite.get("run_order", []), suite.get("batches", {})
         if (suite.get("schema_version") != 1
@@ -964,31 +1019,54 @@ def _board_suite_batches(root: Path) -> list[tuple[Path, str, str, dict[str, Any
             for feature in batch.get("features", []) + [feature for test in batch["tests"] for feature in test["features"]]:
                 if not isinstance(feature, str) or not re.fullmatch(r"[A-Za-z0-9_/?:-]+", feature):
                     raise SuiteRouteError("invalid board Cargo feature")
-            result.append((path.parent, suite["board"], name, batch))
+            runtime = path.parent / batch["board_config"]
+            build = path.parent / batch["build_config"]
+            case = _RuntimeCase(
+                "arceos-board", None, suite["board"], name, runtime.parent, build.parent, runtime, build
+            )
+            result.append((case, batch))
     return result
 
 
-def _rust_board_selections(workspace_root: Path, registrations, path: Path) -> list[SuiteSelection]:
-    root = workspace_root / SUITE_ROOTS["arceos"]
-    relative = path.relative_to(SUITE_ROOTS["arceos"] / "rust")
-    shared = relative.parts[0] != "src" or relative.name in {"main.rs", "lib.rs", "runner.rs", "suite.rs"}
-    parts = list(relative.with_suffix("").parts[1:])
+def _discover_arceos_board_cases(workspace_root: Path) -> list[_RuntimeCase]:
+    root = workspace_root / ARCEOS_BOARD_ROOT
+    cases = [case for case, _ in _arceos_board_suite_batches(workspace_root)]
+    declared = tuple(path.parent for path in root.glob("*/suite.toml"))
+    return cases + _discover_board_runtime_cases(root, "arceos", excluded=declared)
+
+
+def _rust_board_selections(
+    workspace_root: Path,
+    registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
+    path: Path,
+) -> list[SuiteSelection]:
+    relative = path.relative_to(ARCEOS_RUST_COMMON)
+    shared = relative.parts[:1] != ("src",) or relative.name in {"main.rs", "lib.rs", "runner.rs", "suite.rs"}
+    parts = list(relative.with_suffix("").parts[1:]) if relative.parts else []
     if parts and parts[-1] == "mod":
         parts.pop()
-    module = "crate::" + "::".join(parts)
-    declarations = {(board, name) for _, board, name, batch in _board_suite_batches(root)
-        if batch["executor"] == "rust" and (shared or any(
-            test["entry"].startswith(module + "::") for test in batch["tests"]))}
-    cases = [case for case in _discover_runtime_cases(root, "arceos")
-        if case.kind == "arceos-board" and (case.board, case.case) in declarations]
+    module = "::".join(["crate", *parts]) + "::"
+    cases = [
+        case for case, batch in _arceos_board_suite_batches(workspace_root)
+        if batch["executor"] == "rust" and (
+            shared or any(test["entry"].startswith(module) for test in batch["tests"])
+        )
+    ]
     return _runtime_selections(registrations, path, cases)
 
 
-def _axvisor_boot_groups(root: Path):
+def _runtime_files(root: Path, pattern: str, excluded: Sequence[Path]) -> list[Path]:
+    return sorted(
+        path for path in root.rglob(pattern)
+        if not any(path.is_relative_to(directory) for directory in excluded)
+    )
+
+
+def _axvisor_boot_groups(root: Path, excluded: Sequence[Path]):
     """Read caller-owned membership; CI and axbuild keep the same group identity."""
     owned = {}
     groups = {}
-    for manifest in sorted(root.rglob("boot-group.toml")):
+    for manifest in _runtime_files(root, "boot-group.toml", excluded):
         document = _toml_document(manifest)
         identity = document.get("id", "")
         members = document.get("cases", [])
@@ -1006,7 +1084,12 @@ def _axvisor_boot_groups(root: Path):
             if not isinstance(member, str) or Path(member).is_absolute():
                 raise SuiteRouteError(f"invalid boot group member: {manifest}")
             runtime = (manifest.parent / member).resolve()
-            if runtime in owned or not runtime.is_file() or not runtime.name.startswith("qemu-"):
+            if (
+                runtime in owned
+                or not runtime.is_file()
+                or not runtime.name.startswith("qemu-")
+                or any(runtime.is_relative_to(directory) for directory in excluded)
+            ):
                 raise SuiteRouteError(f"duplicate or missing boot group member: {runtime}")
             metadata = _toml_document(runtime).get("axbuild", {})
             member_id = metadata.get("id", "")
@@ -1024,26 +1107,20 @@ def _axvisor_boot_groups(root: Path):
             names.add(name)
             owned[runtime] = (manifest, identity)
         groups[identity] = manifest
-    for runtime in root.rglob("qemu-*.toml"):
+    for runtime in _runtime_files(root, "qemu-*.toml", excluded):
         containing = [manifest for manifest in groups.values() if _is_prefix(runtime, manifest.parent)]
         if containing and runtime.resolve() not in owned and not _toml_document(runtime).get("axbuild", {}).get("standalone", False):
             raise SuiteRouteError(f"runtime missing from boot group: {runtime}")
     return owned
 
 
-def _discover_runtime_cases(root: Path, os_name: str) -> list[_RuntimeCase]:
+def _discover_runtime_cases(
+    root: Path, os_name: str, *, excluded: Sequence[Path] = (),
+) -> list[_RuntimeCase]:
     cases = []
     qemu_kind = f"{os_name}-qemu"
-    board_kind = f"{os_name}-board"
-    declared_roots = set()
-    boot_members = _axvisor_boot_groups(root) if os_name == "axvisor" else {}
-    if os_name == "arceos":
-        for board_root, board, name, batch in _board_suite_batches(root):
-            declared_roots.add(board_root)
-            runtime = board_root / batch["board_config"]
-            build = board_root / batch["build_config"]
-            cases.append(_RuntimeCase(board_kind, None, board, name, runtime.parent, build.parent, runtime, build))
-    for runtime_config in sorted(root.rglob("qemu-*.toml")):
+    boot_members = _axvisor_boot_groups(root, excluded) if os_name == "axvisor" else {}
+    for runtime_config in _runtime_files(root, "qemu-*.toml", excluded):
         parsed = _parse_qemu_config_name(runtime_config.stem)
         if parsed is None:
             continue
@@ -1107,9 +1184,14 @@ def _discover_runtime_cases(root: Path, os_name: str) -> list[_RuntimeCase]:
         else:
             cases.append(runtime_case)
 
-    for runtime_config in sorted(root.rglob("board-*.toml")):
-        if any(_is_prefix(runtime_config, declared_root) for declared_root in declared_roots):
-            continue
+    return cases + _discover_board_runtime_cases(root, os_name, excluded=excluded)
+
+
+def _discover_board_runtime_cases(
+    root: Path, os_name: str, *, excluded: Sequence[Path] = (),
+) -> list[_RuntimeCase]:
+    cases = []
+    for runtime_config in _runtime_files(root, "board-*.toml", excluded):
         build_config = _nearest_board_build_config(runtime_config.parent, root)
         if build_config is None:
             continue
@@ -1138,7 +1220,7 @@ def _discover_runtime_cases(root: Path, os_name: str) -> list[_RuntimeCase]:
         case = references.get("id", case)
         cases.append(
             _RuntimeCase(
-                kind=board_kind,
+                kind=f"{os_name}-board",
                 arch=None,
                 board=runtime_config.stem.removeprefix("board-"),
                 case=case,

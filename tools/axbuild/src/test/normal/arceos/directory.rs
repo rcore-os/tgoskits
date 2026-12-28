@@ -1,5 +1,6 @@
+use std::path::Path;
+
 use super::{
-    assets::arceos_test_group_dir,
     discovery::{discover_qemu_cases_in_dir, discover_qemu_cases_in_dir_allow_empty},
     qemu::prepare_qemu_cases,
     runner::run_prepared_qemu_groups,
@@ -12,9 +13,10 @@ pub(crate) async fn test_generic_qemu(
     arch: &str,
     target: &str,
     group: &str,
+    dir: &Path,
     options: GenericQemuRunOptions<'_>,
 ) -> anyhow::Result<()> {
-    if let Some(manifest) = super::declared::manifest_path(arceos.app.workspace_root(), group)? {
+    if let Some(manifest) = super::declared::manifest_path(dir)? {
         return super::declared::run(
             arceos,
             &manifest,
@@ -26,11 +28,10 @@ pub(crate) async fn test_generic_qemu(
         )
         .await;
     }
-    let dir = arceos_test_group_dir(arceos.app.workspace_root(), group);
     let cases = if options.allow_empty && options.selected_case.is_none() {
-        discover_qemu_cases_in_dir_allow_empty(&dir, arch, target, options.selected_case, group)?
+        discover_qemu_cases_in_dir_allow_empty(dir, arch, target, options.selected_case, group)?
     } else {
-        discover_qemu_cases_in_dir(&dir, arch, target, options.selected_case, group)?
+        discover_qemu_cases_in_dir(dir, arch, target, options.selected_case, group)?
     };
     if cases.is_empty() {
         println!(

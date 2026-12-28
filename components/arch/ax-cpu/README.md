@@ -112,7 +112,7 @@ VMX 与 SVM 共用 `entry/xstate.S`。`XstateLayout` 保存本核 CPUID 0xD 布�
 
 ## 5. 集成验证
 
-ax-cpu 不提供宿主测试、伪寄存器、测试专用 feature 或 dev-dependency。行为用例位于工作区 `tests/system/arceos/cpu`，通过真实运行期和 QEMU 执行。
+ax-cpu 不提供宿主测试、伪寄存器、测试专用 feature 或 dev-dependency。行为用例位于 `tests/system/arceos/common/cpu/src/`，QEMU 批次由 `tests/system/arceos/qemu/cpu/normal/suite.toml` 声明，板测从 `tests/system/arceos/board/` 选择共享实现。
 
 ### 5.1 命令
 

@@ -163,6 +163,8 @@ OrangePi模拟机器人场景使用`robot/robot-virtual-linux`与`robot/robot-vi
 
 原两项控制台检查interleave/atomic-output已迁入[apps/suite](../../../apps/suite/axvisor/qemu/aarch64/console/README.md)，不再由test-suit发现；普通CI保留原25项功能，并接入新主线的PCI memory专项；general整组仍是原五项CI检查。
 
-本轮迁移的 28 个入口直接从本目录根发现，无需传 `--test-group normal`；原 `normal/board-loongson-3a6000-ll` 完整板测入口保持兼容，不在本次迁移范围。仓库内场景仍以`qemu/...`和`board/...`选择；外部项目原有命名分组保持，平铺自定义根可显式使用`--test-group .`。应用的命名分组和SDK内部`test/normal`执行方式目录不受影响。
+板卡用例位于 `board/<板型>/`，QEMU 用例位于 `qemu/`。`qemu/profiles/` 只保存无构建包装的模板，不是独立用例。
+默认发现仍包含龙芯 `smoke`，且只列出一次。若仓库没有同名分组目录，旧板测命令 `--test-group normal` 只选取 `board/` 下声明了 `[axbuild] legacy_group = "normal"` 的用例，不影响默认或 `--test-group board` 的列表。
+外部项目原有命名分组保持不变，平铺自定义根可显式使用 `--test-group .`。应用的命名分组和 SDK 内部 `test/normal` 执行方式目录不受影响。
 
 板卡后端或直接`axvisor qemu`入口只提供整组计时，不能静默忽略更短的成员预算：整组上限已足以约束全部成员时可执行，否则启动前拒绝该配置，要求使用有序QEMU测试/应用入口或保留独立限时板测场景。当前板卡配置仍保留原预算；未声明成员预算的旧应用继续使用其整组预算。

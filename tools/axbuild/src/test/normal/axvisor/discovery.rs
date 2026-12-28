@@ -1,11 +1,15 @@
 use std::{
     collections::BTreeSet,
-    path::{Path, PathBuf},
+    fs,
+    path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 
-use super::{AXVISOR_TEST_SUITE_OS, AxvisorQemuCase, BoardTestGroup};
+use super::{
+    AXVISOR_TEST_SUITE_OS, AxvisorQemuCase, BoardTestGroup,
+    checks::{CheckReferences, matches_case_path, matches_runtime_member},
+};
 use crate::{
     context::resolve_axvisor_arch_and_target,
     execution::{
@@ -23,14 +27,11 @@ pub(crate) enum CaseSource<'a> {
 }
 
 impl CaseSource<'_> {
-    fn suite_roots(self, workspace_root: &Path) -> Vec<PathBuf> {
+    fn suite_root(self, workspace_root: &Path) -> PathBuf {
         match self {
-            Self::Tests => vec![test_suite::suite_root(
-                workspace_root,
-                AXVISOR_TEST_SUITE_OS,
-            )],
-            Self::Apps => vec![workspace_root.join("apps/axvisor")],
-            Self::External(root) | Self::ExternalApps(root) => vec![root.to_path_buf()],
+            Self::Tests => test_suite::suite_root(workspace_root, AXVISOR_TEST_SUITE_OS),
+            Self::Apps => workspace_root.join("apps/axvisor"),
+            Self::External(root) | Self::ExternalApps(root) => root.to_path_buf(),
         }
     }
 
@@ -50,6 +51,12 @@ impl CaseSource<'_> {
     fn is_app(self) -> bool {
         matches!(self, Self::Apps | Self::ExternalApps(_))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RuntimeKind {
+    Qemu,
+    Board,
 }
 
 pub(crate) fn parse_target(
@@ -74,7 +81,7 @@ pub(crate) fn discover_qemu_cases(
     target: &str,
     selected_case: Option<&str>,
 ) -> anyhow::Result<Vec<AxvisorQemuCase>> {
-    let roots = group_dirs(source, workspace_root, group)?;
+    let roots = group_dirs(source, workspace_root, group, RuntimeKind::Qemu)?.dirs;
     let mut cases = Vec::new();
     for root in &roots {
         let found = test_qemu::discover_qemu_cases_allow_empty(
@@ -247,10 +254,10 @@ pub(crate) fn list_all_qemu_cases_with_archs(
             let names =
                 crate::axvisor::test::checks::runtime_check_names(&case.case.qemu_config_path)?;
             let matches = selected_case.is_none_or(|selected| {
-                app_matches(&case.case.name, selected)
-                    || names.iter().any(|name| {
-                        name == selected || format!("{}/{name}", case.case.name) == selected
-                    })
+                matches_case_path(&case.case.name, selected)
+                    || names
+                        .iter()
+                        .any(|name| matches_runtime_member(&case.case.name, name, selected))
             });
             if matches {
                 listed
@@ -260,7 +267,7 @@ pub(crate) fn list_all_qemu_cases_with_archs(
                 for name in names {
                     let qualified = format!("{}/{name}", case.case.name);
                     if selected_case.is_none_or(|selected| {
-                        selected == name || app_matches(&qualified, selected)
+                        selected == name || matches_case_path(&qualified, selected)
                     }) {
                         listed.entry(qualified).or_default().push(arch.to_string());
                     }
@@ -337,10 +344,14 @@ pub(crate) fn discover_board_test_groups(
     selected_cases: &[String],
     boards: &[String],
 ) -> anyhow::Result<Vec<BoardTestGroup>> {
-    let roots = board_test_group_roots(source, workspace_root, group)?;
+    let GroupDirs {
+        dirs,
+        legacy_board_group,
+    } = group_dirs(source, workspace_root, group, RuntimeKind::Board)?;
     let mut groups = Vec::new();
-    for root in &roots {
-        let mut found = collect_board_test_groups(source, workspace_root, root)?;
+    for root in &dirs {
+        let mut found =
+            collect_board_test_groups(source, workspace_root, root, legacy_board_group)?;
         if source.is_app() {
             for case in &mut found {
                 case.name = relative_app_name(
@@ -353,7 +364,10 @@ pub(crate) fn discover_board_test_groups(
         }
         groups.extend(found);
     }
-    let searched = roots
+    if legacy_board_group.is_some() && groups.is_empty() {
+        return unsupported_group(source, workspace_root, group, RuntimeKind::Board);
+    }
+    let searched = dirs
         .iter()
         .map(|dir| dir.display().to_string())
         .collect::<Vec<_>>()
@@ -391,34 +405,82 @@ pub(crate) fn discover_board_test_groups(
         .collect())
 }
 
-/// Select namespace roots and retain the existing default-group benchmark
-/// entry for test commands. Applications never cross into another namespace.
-fn board_test_group_roots(
+struct GroupDirs {
+    dirs: Vec<PathBuf>,
+    legacy_board_group: Option<&'static str>,
+}
+
+const LEGACY_BOARD_GROUP: &str = "normal";
+
+/// Select group roots, preferring physical groups over repository-only compatibility.
+fn group_dirs(
     source: CaseSource<'_>,
     workspace_root: &Path,
     group: &str,
-) -> anyhow::Result<Vec<PathBuf>> {
+    runtime: RuntimeKind,
+) -> anyhow::Result<GroupDirs> {
     validate_group_name(group)?;
-    let mut roots = Vec::new();
-    for suite_root in source.suite_roots(workspace_root) {
-        let group_dir = suite_root.join(group);
-        if group_dir.is_dir() {
-            roots.push(group_dir);
+    let suite_root = source.suite_root(workspace_root);
+    let group_dir = suite_root.join(group);
+    let mut dirs = Vec::new();
+    let mut legacy_board_group = None;
+    if group_dir.is_dir() {
+        dirs.push(group_dir);
+    }
+    if source == CaseSource::Tests && runtime == RuntimeKind::Board {
+        if group == source.default_group() {
+            let benchmarks = benchmark_suite_root(workspace_root);
+            if benchmarks.is_dir() {
+                dirs.push(benchmarks);
+            }
+        } else if dirs.is_empty() && Path::new(group) == Path::new(LEGACY_BOARD_GROUP) {
+            let board_root = suite_root.join("board");
+            if board_root.is_dir() {
+                ensure!(
+                    board_root.canonicalize()? == suite_root.canonicalize()?.join("board"),
+                    "legacy Axvisor board root is redirected: {}",
+                    board_root.display()
+                );
+                dirs.push(board_root);
+                legacy_board_group = Some(LEGACY_BOARD_GROUP);
+            }
         }
     }
-    if source == CaseSource::Tests && group == source.default_group() {
-        let benchmark_suite_dir = benchmark_suite_root(workspace_root);
-        if benchmark_suite_dir.is_dir() {
-            roots.push(benchmark_suite_dir);
-        }
+    if dirs.is_empty() {
+        return unsupported_group(source, workspace_root, group, runtime);
     }
-    if roots.is_empty() {
-        bail!(
-            "unsupported Axvisor test group `{group}`. Supported groups are: {}",
-            supported_group_names(source, workspace_root)?
-        );
+    Ok(GroupDirs {
+        dirs,
+        legacy_board_group,
+    })
+}
+
+fn unsupported_group<T>(
+    source: CaseSource<'_>,
+    workspace_root: &Path,
+    group: &str,
+    runtime: RuntimeKind,
+) -> anyhow::Result<T> {
+    let root = source.suite_root(workspace_root);
+    let runtime_name = match runtime {
+        RuntimeKind::Qemu => "QEMU",
+        RuntimeKind::Board => "board",
+    };
+    let root = root.display();
+    if source == CaseSource::Tests {
+        bail!("unsupported Axvisor test group `{group}` for {runtime_name} under {root}");
     }
-    Ok(roots)
+
+    let supported = discover_test_group_names(source, workspace_root, runtime)?;
+    let directories = if supported.is_empty() {
+        "<none>".to_string()
+    } else {
+        supported.join(", ")
+    };
+    bail!(
+        "unsupported Axvisor test group `{group}` for {runtime_name} under {root}. Group \
+         directories: {directories}"
+    );
 }
 
 fn benchmark_suite_root(workspace_root: &Path) -> PathBuf {
@@ -429,17 +491,43 @@ fn collect_board_test_groups(
     source: CaseSource<'_>,
     workspace_root: &Path,
     test_suite_dir: &Path,
+    legacy_board_group: Option<&str>,
 ) -> anyhow::Result<Vec<BoardTestGroup>> {
     let mut groups = Vec::new();
-    for info in board_test::discover_board_case_build_infos(test_suite_dir, "Axvisor")? {
-        if source == CaseSource::Tests {
-            info.validate_board_selector(test_suite_dir)?;
+    let suite_root = source.suite_root(workspace_root);
+    let validation_root = if test_suite_dir.starts_with(suite_root.join("board")) {
+        suite_root.as_path()
+    } else {
+        test_suite_dir
+    };
+    let legacy_root = legacy_board_group
+        .map(|_| test_suite_dir.canonicalize())
+        .transpose()?;
+    for config in board_test::discover_board_runtime_configs(test_suite_dir)? {
+        let path = &config.config_path;
+        if let Some(root) = &legacy_root {
+            ensure!(
+                path.canonicalize()?.starts_with(root),
+                "legacy Axvisor board configuration escapes {}: {}",
+                root.display(),
+                path.display()
+            );
         }
-        ensure_board_run_config(&info.board_test_config_path)?;
+        let mut runtime: toml::Table = toml::from_str(&fs::read_to_string(path)?)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let refs = CheckReferences::take_from(&mut runtime, path)?;
+        if legacy_board_group.is_some() && refs.legacy_group.as_deref() != legacy_board_group {
+            continue;
+        }
+        toml::Value::Table(runtime)
+            .try_into::<ostool::board::config::BoardRunConfig>()
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let info = config.resolve_build_info(test_suite_dir, "Axvisor")?;
+        if source == CaseSource::Tests {
+            info.validate_board_selector(validation_root)?;
+        }
         let build_config = resolve_workspace_path(workspace_root, info.build_config_path);
         ensure_file_exists(&build_config, "Axvisor board build group config")?;
-        let refs =
-            crate::axvisor::test::checks::runtime_check_references(&info.board_test_config_path)?;
         let name = if let Some(id) = refs.id {
             id
         } else if refs.checks.is_some() {
@@ -492,15 +580,6 @@ pub(crate) fn discover_uboot_test_group(
     )
 }
 
-fn ensure_board_run_config(path: &Path) -> anyhow::Result<()> {
-    let mut runtime: toml::Table = toml::from_str(&std::fs::read_to_string(path)?)?;
-    runtime.remove("axbuild");
-    toml::Value::Table(runtime)
-        .try_into::<ostool::board::config::BoardRunConfig>()
-        .with_context(|| format!("failed to parse {}", path.display()))?;
-    Ok(())
-}
-
 fn resolve_workspace_path(workspace_root: &Path, path: PathBuf) -> PathBuf {
     if path.is_absolute() {
         path
@@ -517,51 +596,21 @@ pub(crate) fn ensure_file_exists(path: &Path, label: &str) -> anyhow::Result<()>
     }
 }
 
-/// Existing group directories across every AxVisor suite root.
-///
-/// At least one root must provide the group; otherwise the group name is
-/// unsupported.
-pub(crate) fn group_dirs(
-    source: CaseSource<'_>,
-    workspace_root: &Path,
-    group: &str,
-) -> anyhow::Result<Vec<PathBuf>> {
-    validate_group_name(group)?;
-    let dirs = source
-        .suite_roots(workspace_root)
-        .into_iter()
-        .map(|root| root.join(group))
-        .filter(|dir| dir.is_dir())
-        .collect::<Vec<_>>();
-    if dirs.is_empty() {
-        bail!(
-            "unsupported Axvisor test group `{group}`. Supported groups are: {}",
-            supported_group_names(source, workspace_root)?
-        );
-    }
-    Ok(dirs)
-}
-
-/// Human-readable list of the AxVisor suite roots for error messages.
+/// Human-readable Axvisor suite root for error messages.
 pub(crate) fn suite_roots_label(source: CaseSource<'_>, workspace_root: &Path) -> String {
-    source
-        .suite_roots(workspace_root)
-        .iter()
-        .map(|root| root.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
+    source.suite_root(workspace_root).display().to_string()
 }
 
-pub(crate) fn discover_test_group_names(
+pub(super) fn discover_test_group_names(
     source: CaseSource<'_>,
     workspace_root: &Path,
+    runtime: RuntimeKind,
 ) -> anyhow::Result<Vec<String>> {
+    let root = source.suite_root(workspace_root);
     if source == CaseSource::Tests {
         return Ok(
-            if source
-                .suite_roots(workspace_root)
-                .iter()
-                .any(|root| root.is_dir())
+            if root.is_dir()
+                || (runtime == RuntimeKind::Board && benchmark_suite_root(workspace_root).is_dir())
             {
                 vec![source.default_group().to_string()]
             } else {
@@ -569,23 +618,7 @@ pub(crate) fn discover_test_group_names(
             },
         );
     }
-    let mut groups = BTreeSet::new();
-    for root in source.suite_roots(workspace_root) {
-        groups.extend(test_suite::discover_group_names_in_root(&root)?);
-    }
-    Ok(groups.into_iter().collect())
-}
-
-pub(crate) fn supported_group_names(
-    source: CaseSource<'_>,
-    workspace_root: &Path,
-) -> anyhow::Result<String> {
-    let groups = discover_test_group_names(source, workspace_root)?;
-    Ok(if groups.is_empty() {
-        "<none>".to_string()
-    } else {
-        groups.join(", ")
-    })
+    test_suite::discover_group_names_in_root(&root)
 }
 
 fn relative_app_name(root: &Path, directory: &Path) -> anyhow::Result<String> {
@@ -595,20 +628,13 @@ fn relative_app_name(root: &Path, directory: &Path) -> anyhow::Result<String> {
         .replace('\\', "/"))
 }
 
-fn app_matches(name: &str, selected: &str) -> bool {
-    name == selected
-        || name
-            .strip_prefix(selected)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-}
-
 /// A group is the namespace root (`.`) or one child, never another suite.
 fn validate_group_name(group: &str) -> anyhow::Result<()> {
     let mut components = Path::new(group).components();
     anyhow::ensure!(
         matches!(
             components.next(),
-            Some(std::path::Component::Normal(_) | std::path::Component::CurDir)
+            Some(Component::Normal(_) | Component::CurDir)
         ) && components.next().is_none(),
         "invalid AxVisor group name `{group}`"
     );

@@ -13,7 +13,7 @@ use crate::{
 pub(crate) enum QemuTestFlow {
     Rust,
     C,
-    Generic(String),
+    Generic { name: String, dir: PathBuf },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

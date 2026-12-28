@@ -8,6 +8,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from ci_suite_paths import SYSTEM_SUITE_ROOTS
+
 ARCH_TARGETS = {
     "aarch64": "aarch64-unknown-none-softfloat",
     "x86_64": "x86_64-unknown-none",
@@ -40,9 +42,7 @@ FULL_PREFIXES = (
 )
 IGNORED_APP_PREFIX = Path("apps")
 TEST_SUITE_PATHS = (
-    (Path("tests/system/arceos"), "arceos"),
-    (Path("tests/system/starry"), "starry"),
-    (Path("tests/system/axvisor"), "axvisor"),
+    *((root, name) for name, root in SYSTEM_SUITE_ROOTS.items()),
     # AxVisor nightly cases migrated out of `tests/system/axvisor`; their paths
     # are still a registered AxVisor suite and must route to the same checks
     # instead of being ignored as ordinary `apps/**` files.

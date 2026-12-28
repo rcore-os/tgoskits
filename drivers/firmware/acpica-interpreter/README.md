@@ -36,7 +36,7 @@ ACPI 根表定位与表映射由调用方提供，可复用其现有表发现与
 
 项目 host-test 配置会构建并执行 `tests/synthetic_aml.rs`。测试 AML 由本仓库编写，不加载抓取的固件。`cargo xtask clippy --package acpica-interpreter` 检查生产库和构建配置。
 
-`tests/system/arceos/drivers/acpica-interpreter` 通过真实 ArceOS 客体运行生产 Rust/C 解释器。用例使用客体分配器持有合成表，验证 `_INI` 仅执行一次、方法与资源求值、延后 Notify 任务和析构排空；它不启用 `std-compat`，也不替换平台现有 ACPI 路径。运行：
+`tests/system/arceos/qemu/drivers/src/acpica.rs` 通过真实 ArceOS 客体运行生产 Rust/C 解释器。用例使用客体分配器持有合成表，验证 `_INI` 仅执行一次、方法与资源求值、延后 Notify 任务和析构排空；它不启用 `std-compat`，也不替换平台现有 ACPI 路径。运行：
 
 ```sh
 cargo xtask arceos test qemu --test-group drivers --test-case acpica-interpreter --target x86_64-unknown-none

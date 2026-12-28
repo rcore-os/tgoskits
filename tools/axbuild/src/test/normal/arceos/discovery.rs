@@ -1,13 +1,17 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use anyhow::bail;
 
 use super::{
     ARCEOS_AXTEST_GROUP, ARCEOS_C_TEST_GROUP, ARCEOS_RUST_TEST_BUILD_GROUP, ARCEOS_RUST_TEST_GROUP,
-    ARCEOS_RUST_TEST_PACKAGE, ARCEOS_TEST_SUITE_OS,
+    ARCEOS_RUST_TEST_PACKAGE,
     args::ArgsTestQemu,
     assets::{
-        arceos_rust_test_dir, build_config_path, qemu_config_path, read_manifest_package_name,
+        arceos_rust_test_dir, arceos_test_root, build_config_path, legacy_test_group,
+        qemu_config_path, qemu_test_group_dir, read_manifest_package_name,
     },
     rust_suite::rust_qemu_features_for_run,
     types::{ArceosQemuCase, QemuTestFlow},
@@ -223,39 +227,70 @@ pub(crate) fn selected_qemu_test_groups(
         return Ok(vec![QemuTestFlow::Rust]);
     }
 
-    match args.test_group.as_deref() {
-        None => {
-            let mut flows = vec![QemuTestFlow::Rust, QemuTestFlow::C];
-            for group in test_suite::discover_group_names(workspace_root, ARCEOS_TEST_SUITE_OS)? {
-                if group != ARCEOS_RUST_TEST_GROUP
-                    && group != ARCEOS_C_TEST_GROUP
-                    && group != ARCEOS_AXTEST_GROUP
-                {
-                    flows.push(QemuTestFlow::Generic(group));
-                }
-            }
-            Ok(flows)
-        }
-        Some(ARCEOS_RUST_TEST_GROUP) => Ok(vec![QemuTestFlow::Rust]),
-        Some(ARCEOS_C_TEST_GROUP) => Ok(vec![QemuTestFlow::C]),
-        Some(ARCEOS_AXTEST_GROUP) => bail!(
-            "ArceOS directory-style axtest discovery was removed; use `cargo xtask ktest qemu`"
-        ),
-        Some(group) => {
-            let dir = test_suite::group_dir(workspace_root, ARCEOS_TEST_SUITE_OS, group);
-            if dir.is_dir() {
-                Ok(vec![QemuTestFlow::Generic(group.to_string())])
+    if args.test_group.as_deref() == Some(ARCEOS_AXTEST_GROUP) {
+        bail!("ArceOS directory-style axtest discovery was removed; use `cargo xtask ktest qemu`");
+    }
+
+    let mut groups = qemu_group_names(workspace_root, args.test_group.as_deref())?;
+    if let Some(name) = &args.test_group {
+        if !groups.contains(name) {
+            let supported = groups.iter().map(String::as_str).collect::<Vec<_>>();
+            let supported = if supported.is_empty() {
+                "<none>".to_owned()
             } else {
-                bail!(
-                    "unsupported ArceOS qemu test group `{group}`; supported groups are: {}",
-                    test_suite::supported_group_names(workspace_root, ARCEOS_TEST_SUITE_OS)
-                        .unwrap_or_else(|_| {
-                            format!("{ARCEOS_RUST_TEST_GROUP}, {ARCEOS_C_TEST_GROUP}")
-                        })
-                )
-            }
+                supported.join(", ")
+            };
+            bail!("unsupported ArceOS qemu test group `{name}`; supported groups are: {supported}");
+        }
+        return Ok(vec![qemu_flow(workspace_root, name.clone())]);
+    }
+
+    let mut flows = Vec::new();
+    for name in [ARCEOS_RUST_TEST_GROUP, ARCEOS_C_TEST_GROUP] {
+        if groups.remove(name) {
+            flows.push(qemu_flow(workspace_root, name.to_owned()));
         }
     }
+    flows.extend(
+        groups
+            .into_iter()
+            .map(|name| qemu_flow(workspace_root, name)),
+    );
+    Ok(flows)
+}
+
+fn qemu_flow(workspace_root: &Path, name: String) -> QemuTestFlow {
+    match name.as_str() {
+        ARCEOS_RUST_TEST_GROUP => QemuTestFlow::Rust,
+        ARCEOS_C_TEST_GROUP => QemuTestFlow::C,
+        _ => QemuTestFlow::Generic {
+            dir: qemu_test_group_dir(workspace_root, &name),
+            name,
+        },
+    }
+}
+
+fn qemu_group_names(
+    workspace_root: &Path,
+    selected_group: Option<&str>,
+) -> anyhow::Result<BTreeSet<String>> {
+    let root = arceos_test_root(workspace_root);
+    let qemu = root.join("qemu");
+    let mut groups = BTreeSet::new();
+    // Older consuming workspaces can still have custom suites at the flat root.
+    for name in test_suite::discover_group_names_in_root(&root)? {
+        if legacy_test_group(&name)
+            && (!name.starts_with("board-") || selected_group == Some(name.as_str()))
+        {
+            groups.insert(name);
+        }
+    }
+    for name in test_suite::discover_group_names_in_root(&qemu)? {
+        if name != ARCEOS_AXTEST_GROUP {
+            groups.insert(name);
+        }
+    }
+    Ok(groups)
 }
 
 #[cfg(test)]
@@ -282,23 +317,55 @@ mod tests {
     }
 
     #[test]
-    fn selected_qemu_test_groups_default_runs_rust_then_c() {
-        let dir = tempdir().unwrap();
-        let flows =
-            selected_qemu_test_groups(dir.path(), &qemu_args(false, false, Vec::new())).unwrap();
-
-        assert_eq!(flows, &[QemuTestFlow::Rust, QemuTestFlow::C]);
-
-        let root = dir.path().join("tests/system/arceos");
-        fs::create_dir_all(root.join("fixture-platform")).unwrap();
+    fn qemu_selection_prefers_its_namespace_and_preserves_flat_custom_groups() {
+        let workspace = tempdir().unwrap();
+        let root = arceos_test_root(workspace.path());
+        for path in [
+            "qemu/rust",
+            "qemu/c",
+            "qemu/fixture",
+            "fixture",
+            "external",
+            "board/fixture",
+            "board-legacy",
+            "common/build-support",
+        ] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
         let mut args = qemu_args(false, false, Vec::new());
-        args.test_group = Some("fixture-platform".to_owned());
+        let flows = selected_qemu_test_groups(workspace.path(), &args).unwrap();
         assert_eq!(
-            selected_qemu_test_groups(dir.path(), &args).unwrap(),
-            [QemuTestFlow::Generic("fixture-platform".to_owned())]
+            flows,
+            [
+                QemuTestFlow::Rust,
+                QemuTestFlow::C,
+                QemuTestFlow::Generic {
+                    name: "external".to_owned(),
+                    dir: root.join("external"),
+                },
+                QemuTestFlow::Generic {
+                    name: "fixture".to_owned(),
+                    dir: root.join("qemu/fixture"),
+                },
+            ]
         );
-        fs::remove_dir(root.join("fixture-platform")).unwrap();
-        let error = selected_qemu_test_groups(dir.path(), &args).unwrap_err();
+        for (name, expected) in [("external", &flows[2]), ("fixture", &flows[3])] {
+            args.test_group = Some(name.to_owned());
+            assert_eq!(
+                selected_qemu_test_groups(workspace.path(), &args).unwrap(),
+                [(*expected).clone()]
+            );
+        }
+        args.test_group = Some("board-legacy".to_owned());
+        assert_eq!(
+            selected_qemu_test_groups(workspace.path(), &args).unwrap(),
+            [QemuTestFlow::Generic {
+                name: "board-legacy".to_owned(),
+                dir: root.join("board-legacy"),
+            }]
+        );
+        args.test_group = Some("common".to_owned());
+        let error = selected_qemu_test_groups(workspace.path(), &args).unwrap_err();
         assert!(
             error
                 .to_string()

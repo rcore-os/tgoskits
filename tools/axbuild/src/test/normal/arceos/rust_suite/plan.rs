@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 
 use super::{
     super::{
-        assets::arceos_rust_test_dir, discovery::discover_rust_qemu_cases, types::ArceosQemuCase,
+        ARCEOS_RUST_TEST_PACKAGE, assets::arceos_rust_test_dir,
+        discovery::discover_rust_qemu_cases, types::ArceosQemuCase,
     },
     SuiteCatalog, load_catalog,
     profile::apply_rust_qemu_feature_overrides,
@@ -57,15 +58,18 @@ pub(crate) fn print_plan(
     selected: Option<&str>,
 ) -> anyhow::Result<()> {
     let root = arceos_rust_test_dir(arceos);
-    let manifest = read_config(&root.join("Cargo.toml"))?;
+    let metadata = arceos.app.workspace_context().metadata();
+    let package = metadata
+        .workspace_packages()
+        .into_iter()
+        .find(|package| package.name == ARCEOS_RUST_TEST_PACKAGE)
+        .context("ArceOS Rust test package is missing from workspace metadata")?;
+    let manifest = read_config(package.manifest_path.as_std_path())?;
     let features = manifest
         .get("features")
         .context("suite has no feature graph")?;
-    let catalog = load_catalog()?;
-    let axstd_features = arceos
-        .app
-        .workspace_context()
-        .metadata()
+    let catalog = load_catalog(&root)?;
+    let axstd_features = metadata
         .packages
         .iter()
         .find(|package| package.name == "ax-std")

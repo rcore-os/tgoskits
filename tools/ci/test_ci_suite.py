@@ -376,36 +376,46 @@ class BenchmarkSuiteTests(unittest.TestCase):
 
 
 class CpuManifestRoutingTests(unittest.TestCase):
+    ARCEOS = Path("tests/system/arceos")
+    CPU_COMMON = ARCEOS / "common/cpu"
+    CPU_QEMU = ARCEOS / "qemu/cpu"
+    BOARD = ARCEOS / "board/demo"
+
     def make_workspace(self, root: Path) -> list[dict]:
-        cpu = root / "tests/system/arceos/cpu"
-        (cpu / "normal").mkdir(parents=True)
-        (cpu / "Cargo.toml").write_text('[package]\nname = "cpu-fixture"\n[features]\nio = []\n')
+        cpu = root / self.CPU_COMMON
+        cpu.mkdir(parents=True)
+        (cpu / "Cargo.toml").write_text(
+            '[package]\nname = "cpu-fixture"\n[features]\nio = ["io-backend"]\nio-backend = []\n'
+        )
+        qemu = root / self.CPU_QEMU
         declarations = ['schema_version = 1', 'run_order = ["alpha", "beta"]']
         checks = []
-        for name, arch in [("alpha", "aarch64"), ("beta", "x86_64")]:
-            directory = cpu / "normal/configs" / arch / name
+        for name, arch, image in [("alpha", "aarch64", "std"), ("beta", "x86_64", "freestanding")]:
+            directory = qemu / "normal/configs" / arch / name
             directory.mkdir(parents=True)
             (directory / "build.toml").write_text('features = []\n')
             (directory / "qemu.toml").write_text('args = []\n')
             declarations.append(f"""
 [batches.{name}]
 arch = "{arch}"
-image = "std"
+image = "{image}"
 mode = "normal"
 build_config = "configs/{arch}/{name}/build.toml"
 qemu_config = "configs/{arch}/{name}/qemu.toml"
 [[batches.{name}.tests]]
-id = "io"
+id = "delivery"
 name = "real I/O capability"
 entry = "cpu_tests::io::run"
+features = ["cpu-tests/io"]
 """)
             checks.append({"id": f"cpu-{arch}", "name": f"CPU {arch}", "command": "fixture", "suite": [
                 {"kind": "arceos-qemu", "arch": arch, "group": "cpu"}]})
-        (cpu / "normal/suite.toml").write_text("\n".join(declarations))
-        board = root / "tests/system/arceos/board-demo/probe"
+        (qemu / "normal/suite.toml").write_text("\n".join(declarations))
+        board = root / self.BOARD / "probe"
         board.mkdir(parents=True)
         (board / "build-aarch64-unknown-none-softfloat.toml").write_text(
-            'package = "arceos-cpu-normal-std"\ntarget = "aarch64-unknown-none-softfloat"\n')
+            'package = "arceos-cpu-normal-freestanding"\nfreestanding = true\n'
+            'target = "aarch64-unknown-none-softfloat"\n')
         (board / "board-demo.toml").write_text('board_type = "Demo"\n')
         (board.parent / "suite.toml").write_text('''
 schema_version = 1
@@ -413,9 +423,9 @@ board = "demo"
 run_order = ["probe"]
 [batches.probe]
 arch = "aarch64"
-image = "std"
+image = "freestanding"
 executor = "cpu"
-package = "arceos-cpu-normal-std"
+package = "arceos-cpu-normal-freestanding"
 build_config = "probe/build-aarch64-unknown-none-softfloat.toml"
 board_config = "probe/board-demo.toml"
 [[batches.probe.tests]]
@@ -434,33 +444,54 @@ features = ["cpu-tests/io"]
             root = Path(directory)
             checks = self.make_workspace(root)
             ci_suite.validate_suite_catalog(root, checks)
-            selections = ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/cpu/src/io.rs"])
-            self.assertEqual({item.template_id for item in selections}, {"cpu-aarch64", "cpu-x86_64", "board-io"})
+            all_consumers = {"cpu-aarch64", "cpu-x86_64", "board-io"}
+            selections = ci_suite.resolve_suite_selections(root, checks, [(self.CPU_COMMON / "src/io_backend.rs").as_posix()])
+            self.assertEqual({item.template_id for item in selections}, all_consumers)
             self.assertTrue(any("--test-case alpha" in item.command for item in selections))
             with self.assertRaises(ci_suite.SuiteRouteError):
                 ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/retired-platform/io.rs"])
-            scoped = ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/cpu/normal/configs/x86_64/beta/qemu.toml"])
-            self.assertEqual([item.template_id for item in scoped], ["cpu-x86_64"])
-            entry = ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/cpu/normal/main.rs"])
-            self.assertEqual({item.template_id for item in entry}, {"cpu-aarch64", "cpu-x86_64", "board-io"})
-            std_entry = ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/cpu/normal/std/Cargo.toml"])
-            self.assertIn("board-io", {item.template_id for item in std_entry})
+            for path, consumers in [
+                (self.CPU_QEMU / "normal/configs/x86_64/beta/qemu.toml", {"cpu-x86_64"}),
+                (self.CPU_COMMON / "normal/main.rs", all_consumers),
+                (self.CPU_COMMON / "normal/build.rs", all_consumers),
+                (self.CPU_COMMON / "normal/freestanding/Cargo.toml", {"cpu-x86_64", "board-io"}),
+                (self.CPU_QEMU / "normal/suite.toml", {"cpu-aarch64", "cpu-x86_64"}),
+            ]:
+                with self.subTest(path=path):
+                    rows = ci_suite.resolve_suite_selections(root, checks, [path.as_posix()])
+                    self.assertEqual({item.template_id for item in rows}, consumers)
+
+            old = self.ARCEOS / "cpu/normal/std/Cargo.toml"
+            current = self.CPU_QEMU / "Cargo.toml"
+            std_entry, = ci_suite.resolve_suite_selections(
+                root, checks, [old.as_posix(), current.as_posix()]
+            )
+            self.assertEqual(std_entry.template_id, "cpu-aarch64")
+            self.assertEqual(std_entry.source_path, current.as_posix())
 
     def test_board_scoped_source_routes_only_its_board_consumers(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             checks = self.make_workspace(root)
+            manifest = root / self.BOARD / "suite.toml"
+            manifest.write_text(manifest.read_text().replace(
+                "cpu_tests::io::run", "cpu_tests::board::demo::io::run"
+            ))
             for source in ["src/board/demo/io.rs", "src/board/demo/mod.rs", "src/board/mod.rs"]:
-                selections = ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/cpu/" + source])
+                selections = ci_suite.resolve_suite_selections(
+                    root, checks, [(self.CPU_COMMON / source).as_posix()]
+                )
                 self.assertEqual({item.template_id for item in selections}, {"board-io"})
             with self.assertRaises(ci_suite.SuiteRouteError):
-                ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/cpu/src/board/other/io.rs"])
+                ci_suite.resolve_suite_selections(root, checks, [
+                    (self.CPU_COMMON / "src/board/other/io.rs").as_posix()
+                ])
 
     def test_board_manifest_routes_shared_changes_without_directory_duplicates(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             checks = self.make_workspace(root)
-            source = "tests/system/arceos/board-demo/suite.toml"
+            source = (self.BOARD / "suite.toml").as_posix()
             selections = ci_suite.resolve_suite_selections(root, checks, [source])
             self.assertEqual(len(selections), 1)
             self.assertIn("--test-case probe", selections[0].command)
@@ -473,34 +504,79 @@ features = ["cpu-tests/io"]
                 with self.assertRaises(ci_suite.SuiteRouteError):
                     ci_suite.validate_suite_catalog(root, checks)
 
-    def test_rust_member_source_routes_board_batch_while_unrelated_sources_do_not(self) -> None:
+    def test_rust_member_source_routes_qemu_and_its_declared_board_batch(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             checks = self.make_workspace(root)
-            manifest = root / "tests/system/arceos/board-demo/suite.toml"
+            manifest = root / self.BOARD / "suite.toml"
             manifest.write_text(manifest.read_text().replace('executor = "cpu"', 'executor = "rust"')
                 .replace('entry = "cpu_tests::io::run"', 'entry = "crate::task::delivery::run"')
+                .replace('features = ["cpu-tests/io"]', 'features = ["task-delivery"]')
+                .replace('image = "freestanding"', 'image = "std"')
+                .replace('package = "arceos-cpu-normal-freestanding"', 'package = "arceos-test-suit"')
                 .replace('returns = "unit"', 'returns = "result"'))
-            selections = ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/rust/src/task/delivery.rs"])
-            self.assertEqual([item.template_id for item in selections], ["board-io"])
-            with self.assertRaises(ci_suite.SuiteRouteError):
-                ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/rust/src/task/unrelated.rs"])
+            (manifest.parent / "probe/build-aarch64-unknown-none-softfloat.toml").write_text(
+                'package = "arceos-test-suit"\ntarget = "aarch64-unknown-none-softfloat"\n'
+            )
+            checks.append({"id": "rust-qemu", "name": "Rust fixture", "suite": [
+                {"kind": "arceos-qemu", "arch": "aarch64"}]})
+            for source, registered in [
+                ("common/rust/src/task/delivery.rs", {"board-io", "rust-qemu"}),
+                ("common/rust/src/task/unrelated.rs", {"rust-qemu"}),
+                ("qemu/rust/cases/task-delivery/qemu-aarch64.toml", {"rust-qemu"}),
+            ]:
+                with self.subTest(source=source):
+                    selections = ci_suite.resolve_suite_selections(
+                        root, checks, [(self.ARCEOS / source).as_posix()]
+                    )
+                    self.assertEqual({item.template_id for item in selections}, registered)
+                    qemu = next(item for item in selections if item.template_id == "rust-qemu")
+                    command = "cargo xtask arceos test qemu --arch aarch64 --test-group rust"
+                    if source.startswith("qemu/"):
+                        command += " --test-case task-delivery"
+                    self.assertEqual(qemu.command, command)
 
     def test_missing_cpu_runtime_is_rejected_and_arch_specific_sources_stay_scoped(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             checks = self.make_workspace(root)
-            selections = ci_suite.resolve_suite_selections(root, checks, ["tests/system/arceos/cpu/src/io/aarch64.rs"])
+            selections = ci_suite.resolve_suite_selections(
+                root, checks, [(self.CPU_COMMON / "src/io/aarch64.rs").as_posix()]
+            )
             self.assertEqual({item.template_id for item in selections}, {"cpu-aarch64", "board-io"})
-            (root / "tests/system/arceos/cpu/normal/configs/x86_64/beta/qemu.toml").unlink()
+            (root / self.CPU_QEMU / "normal/configs/x86_64/beta/qemu.toml").unlink()
             with self.assertRaises(ci_suite.SuiteRouteError):
                 ci_suite.validate_suite_catalog(root, checks)
+
+    def test_shared_build_support_routes_all_existing_consumer_groups(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checks = self.make_workspace(root)
+            driver = root / self.ARCEOS / "qemu/drivers/payload"
+            driver.mkdir(parents=True)
+            (driver / "build-aarch64-unknown-none-softfloat.toml").write_text("freestanding = true\n")
+            (driver / "qemu-aarch64.toml").write_text("args = []\n")
+            checks.extend([
+                {"id": "driver", "name": "Driver fixture", "suite": [
+                    {"kind": "arceos-qemu", "arch": "aarch64", "group": "drivers"}]},
+                {"id": "rust", "name": "Rust fixture", "suite": [
+                    {"kind": "arceos-qemu", "arch": "aarch64"}]},
+            ])
+            support = self.ARCEOS / "common/build-support/src/lib.rs"
+            previous = self.ARCEOS / "build-support/src/lib.rs"
+            rows = ci_suite.resolve_suite_selections(root, checks, [support.as_posix(), previous.as_posix()])
+            self.assertCountEqual(
+                [item.template_id for item in rows],
+                ["cpu-aarch64", "cpu-x86_64", "board-io", "driver", "rust"],
+            )
+            self.assertTrue(all(item.source_path == support.as_posix() for item in rows))
+
 
 class DriverBatchRoutingTests(unittest.TestCase):
     def test_shared_driver_image_routes_members_and_rejects_missing_output_fixture(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary)
-            suite=root/"tests/system/arceos/drivers"
+            suite=root/"tests/system/arceos/qemu/drivers"
             suite.mkdir(parents=True)
             (suite/"build.toml").write_text('freestanding = true\n')
             runtime=suite/"qemu.toml"
@@ -523,11 +599,65 @@ pcm_waveform=true
 ''')
             checks=[{"id":"driver-fixture","name":"Driver fixture","command":"fixture","suite":[{"kind":"arceos-qemu","arch":"x86_64","group":"drivers"}]}]
             ci_suite.validate_suite_catalog(root,checks)
-            rows=ci_suite.resolve_suite_selections(root,checks,["tests/system/arceos/drivers/src/parse.rs","tests/system/arceos/drivers/src/play.rs"])
+            rows=ci_suite.resolve_suite_selections(root,checks,["tests/system/arceos/qemu/drivers/src/parse.rs","tests/system/arceos/qemu/drivers/src/play.rs"])
             self.assertEqual(len(rows),1)
             self.assertIn("--test-group drivers --test-case combined",rows[0].command)
             runtime.write_text('args=[]\n')
             with self.assertRaises(ci_suite.SuiteRouteError):ci_suite.validate_suite_catalog(root,checks)
+
+
+class SystemLayoutMigrationRoutingTests(unittest.TestCase):
+    def test_axvisor_board_move_preserves_the_selector_and_one_row(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            axvisor = Path("tests/system/axvisor")
+            board = "loongson-3a6000-ll"
+            config = Path("smoke") / f"board-{board}.toml"
+            current = axvisor / "board" / board / config
+            previous = axvisor / "normal" / f"board-{board}" / config
+            (root / current).parent.mkdir(parents=True)
+            (root / current).write_text("args = []\n")
+            (root / current.parent.parent / "build-loongarch64-unknown-none-softfloat.toml").write_text(
+                "target = 'loongarch64-unknown-none-softfloat'\n"
+            )
+            checks = [{"id": "board-smoke", "name": "Board · Smoke", "suite": [
+                {"kind": "axvisor-board", "board": board, "cases": ["smoke"]}]}]
+            ci_suite.validate_suite_catalog(root, checks)
+            rows = ci_suite.resolve_suite_selections(
+                root, checks, [previous.as_posix(), current.as_posix()]
+            )
+            row, = rows
+            self.assertEqual(row.template_id, "board-smoke")
+            self.assertEqual(row.command, f"cargo xtask axvisor test board --test-case smoke --board {board}")
+            self.assertEqual(row.source_path, current.as_posix())
+            migrated, = ci_suite.resolve_suite_selections(root, checks, [previous.as_posix()])
+            self.assertEqual(migrated.command, row.command)
+
+    def test_manual_board_and_qemu_profiles_are_not_automatic_suite_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profiles = Path("tests/system/axvisor/qemu/profiles")
+            profile = profiles / "qemu-aarch64.toml"
+            (root / profiles).mkdir(parents=True)
+            # Even with a complete build wrapper, a profile is not a test case.
+            (root / profiles / "build-aarch64-unknown-none-softfloat.toml").write_text("features = []\n")
+            (root / profile).write_text('args = []\n[axbuild]\nid = "profile-fixture"\n')
+            checks = [{"id": "axvisor-qemu", "name": "QEMU fixture", "suite": [
+                {"kind": "axvisor-qemu", "arch": "aarch64", "cases": ["profile-fixture"]}]}]
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "missing suite cases"):
+                ci_suite.validate_suite_catalog(root, checks)
+            self.assertEqual(ci_suite.resolve_suite_selections(root, checks, [
+                profile.as_posix(),
+                "tests/system/axvisor/profiles/qemu-aarch64.toml",
+                "tests/system/arceos/board/loongson-3a6000-ll/http-boot/board-loongson-3a6000-ll.toml",
+                "tests/system/arceos/board-loongson-3a6000-ll/http-boot/board-loongson-3a6000-ll.toml",
+                "tests/system/starry/nixos/flake.nix",
+            ]), [])
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "not registered in CI"):
+                ci_suite.resolve_suite_selections(root, checks, [
+                    "tests/system/axvisor/qemu/unregistered/config.toml",
+                ])
+
 
 class ClassifiedStarryRoutingTests(unittest.TestCase):
     def test_removed_arm_boot_path_routes_to_the_retained_composite(self):

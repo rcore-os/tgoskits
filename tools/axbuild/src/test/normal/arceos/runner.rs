@@ -3,14 +3,12 @@ use std::time::Instant;
 use anyhow::{Context, bail};
 
 use super::{
-    ARCEOS_TEST_SUITE_OS,
     args::{ArgsTestQemu, reject_missing_qemu_target, reject_removed_rust_package_filter},
+    assets::arceos_test_root,
     c_suite::test_c_qemu,
     directory::test_generic_qemu,
     discovery::selected_qemu_test_groups,
-    listing::{
-        all_qemu_case_groups, list_c_qemu_cases, list_generic_qemu_cases, list_rust_qemu_cases,
-    },
+    listing::{all_qemu_case_groups, list_qemu_groups},
     qemu::run_qemu_case,
     rust_suite::test_rust_qemu,
     types::{ArceosQemuBuildGroup, GenericQemuRunOptions, PreparedArceosQemuCase, QemuTestFlow},
@@ -19,58 +17,27 @@ use crate::{arceos::ArceOS, execution::qemu as qemu_test};
 
 pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow::Result<()> {
     reject_removed_rust_package_filter(&args)?;
-
-    if args.list && args.arch.is_none() && args.target.is_none() && args.test_group.is_none() {
-        let groups = all_qemu_case_groups(arceos, args.test_case.as_deref())?;
-        if groups.is_empty() {
-            bail!(
-                "no ArceOS qemu test cases found under {}",
-                arceos
-                    .app
-                    .workspace_root()
-                    .join("tests/system")
-                    .join(ARCEOS_TEST_SUITE_OS)
-                    .display()
-            );
-        }
-        println!("{}", qemu_test::render_qemu_case_forest("arceos", groups));
-        return Ok(());
-    }
-
-    if args.list && args.arch.is_none() && args.target.is_none() {
-        let groups = selected_qemu_test_groups(arceos.app.workspace_root(), &args)?;
-        let allow_rust_case_miss = args.test_group.is_none() && !args.only_rust;
-        let mut trees = Vec::new();
-        for group in groups {
-            match group {
-                QemuTestFlow::Rust => trees.extend(list_rust_qemu_cases(
-                    arceos,
-                    None,
-                    args.test_case.as_deref(),
-                    allow_rust_case_miss,
-                )?),
-                QemuTestFlow::C => {
-                    trees.extend(list_c_qemu_cases(arceos, None, args.test_case.as_deref())?)
-                }
-                QemuTestFlow::Generic(ref group) => trees.extend(list_generic_qemu_cases(
-                    arceos,
-                    None,
-                    group,
-                    args.test_case.as_deref(),
-                )?),
-            }
-        }
-        if trees.is_empty() {
-            bail!("no ArceOS qemu test cases found");
-        }
-        println!("{}", trees.join("\n"));
-        return Ok(());
-    }
-
-    let selected_case = args.test_case.as_deref();
     // Resolve the group first so the removed directory-style axtest entry
     // gives its migration hint even though legacy callers omit a target.
     let groups = selected_qemu_test_groups(arceos.app.workspace_root(), &args)?;
+    let selected_case = args.test_case.as_deref();
+    let allow_rust_case_miss = args.test_group.is_none() && !args.only_rust;
+
+    if args.list && args.arch.is_none() && args.target.is_none() {
+        if args.test_group.is_none() && !args.only_rust && !args.only_c {
+            let cases = all_qemu_case_groups(arceos, groups, selected_case)?;
+            if cases.is_empty() {
+                bail!(
+                    "no ArceOS qemu test cases found under {}",
+                    arceos_test_root(arceos.app.workspace_root()).display()
+                );
+            }
+            println!("{}", qemu_test::render_qemu_case_forest("arceos", cases));
+            return Ok(());
+        }
+        return list_qemu_groups(arceos, groups, None, selected_case, allow_rust_case_miss);
+    }
+
     reject_missing_qemu_target(&args)?;
     let (arch, target) = qemu_test::parse_test_target(
         &args.arch,
@@ -86,45 +53,29 @@ pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow
                 super::rust_suite::print_plan(arceos, &arch, &target, selected_case)
             }
             [QemuTestFlow::C] => super::c_suite::print_plan(arceos, &arch, &target, selected_case),
-            [QemuTestFlow::Generic(group)] => {
-                let manifest = super::declared::manifest_path(arceos.app.workspace_root(), group)?
-                    .with_context(|| {
-                        format!("--plan requires package.metadata.axbuild.qemu_suite for {group}")
-                    })?;
+            [QemuTestFlow::Generic { name, dir }] => {
+                let manifest = super::declared::manifest_path(dir)?.with_context(|| {
+                    format!("--plan requires package.metadata.axbuild.qemu_suite for {name}")
+                })?;
                 super::declared::print_plan(arceos, &manifest, &arch, &target, selected_case)
             }
             _ => bail!("--plan requires one test group"),
         };
     }
-    let allow_rust_case_miss = args.test_group.is_none() && !args.only_rust;
     if args.list {
-        let mut trees = Vec::new();
-        for group in groups {
-            match group {
-                QemuTestFlow::Rust => trees.extend(list_rust_qemu_cases(
-                    arceos,
-                    Some((&arch, &target)),
-                    selected_case,
-                    allow_rust_case_miss,
-                )?),
-                QemuTestFlow::C => trees.extend(list_c_qemu_cases(
-                    arceos,
-                    Some((&arch, &target)),
-                    args.test_case.as_deref(),
-                )?),
-                QemuTestFlow::Generic(ref group) => trees.extend(list_generic_qemu_cases(
-                    arceos,
-                    Some((&arch, &target)),
-                    group,
-                    selected_case,
-                )?),
-            }
-        }
-        if trees.is_empty() {
-            bail!("no ArceOS qemu test cases found");
-        }
-        println!("{}", trees.join("\n"));
-        return Ok(());
+        return list_qemu_groups(
+            arceos,
+            groups,
+            Some((&arch, &target)),
+            selected_case,
+            allow_rust_case_miss,
+        );
+    }
+    if groups.is_empty() {
+        bail!(
+            "no ArceOS qemu test groups found under {}",
+            arceos_test_root(arceos.app.workspace_root()).display()
+        );
     }
 
     let _affinity_guard = qemu_test::HostCpuAffinityGuard::apply(&args.host_cpu_affinity)?;
@@ -133,13 +84,14 @@ pub(crate) async fn test_qemu(arceos: &mut ArceOS, args: ArgsTestQemu) -> anyhow
             QemuTestFlow::Rust => {
                 test_rust_qemu(arceos, &arch, &target, selected_case, allow_rust_case_miss).await?
             }
-            QemuTestFlow::C => test_c_qemu(arceos, &target, args.test_case.as_deref()).await?,
-            QemuTestFlow::Generic(ref group) => {
+            QemuTestFlow::C => test_c_qemu(arceos, &target, selected_case).await?,
+            QemuTestFlow::Generic { name, dir } => {
                 test_generic_qemu(
                     arceos,
                     &arch,
                     &target,
-                    group,
+                    &name,
+                    &dir,
                     GenericQemuRunOptions {
                         selected_case,
                         allow_empty: args.test_group.is_none(),

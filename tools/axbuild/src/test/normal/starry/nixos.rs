@@ -8,9 +8,10 @@ use std::{
 use anyhow::{Context, bail};
 use regex::Regex;
 
-use super::ArgsTestNixos;
+use super::{ArgsTestNixos, STARRY_TEST_SUITE_OS};
 use crate::{
     context::{SnapshotPersistence, StarryCliArgs},
+    execution::suite as test_suite,
     starry::{Starry, build},
 };
 
@@ -18,7 +19,10 @@ const ARCH: &str = "x86_64";
 const TARGET: &str = "x86_64-unknown-none";
 const BUILD_CONFIG: &str = "apps/starry/nixos/build-x86_64-unknown-none.toml";
 const APP_FLAKE_DIR: &str = "apps/starry/nixos";
-const TEST_FLAKE_DIR: &str = "tests/system/starry/nixos";
+
+fn test_flake_dir(workspace: &Path) -> PathBuf {
+    test_suite::group_dir(workspace, STARRY_TEST_SUITE_OS, "nixos")
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct NixosCase {
@@ -75,7 +79,7 @@ pub(crate) async fn run(starry: &mut Starry, args: ArgsTestNixos) -> anyhow::Res
 }
 
 pub(crate) fn supported_cases(workspace: &Path) -> anyhow::Result<Vec<NixosCase>> {
-    discover_cases(&workspace.join(TEST_FLAKE_DIR).join("cases"))
+    discover_cases(&test_flake_dir(workspace).join("cases"))
 }
 
 pub(crate) fn plan_nixos_action(
@@ -172,7 +176,7 @@ pub(crate) fn nix_test_command(
     case_name: &str,
 ) -> ProcessSpec {
     let app_flake = format!("path:{}/{}", workspace.display(), APP_FLAKE_DIR);
-    let test_flake = format!("path:{}/{}", workspace.display(), TEST_FLAKE_DIR);
+    let test_flake = format!("path:{}", test_flake_dir(workspace).display());
     let expression = format!(
         "let testFlake = builtins.getFlake {}; appFlake = builtins.getFlake {}; system = {}; test \
          = testFlake.lib.${{system}}.mkStarryNixosTest {{ kernelPath = {}; kernelNarHash = {}; \

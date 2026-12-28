@@ -89,7 +89,7 @@ cargo test -p rsext4
 
 ### 2.2 ArceOS 系统
 
-ArceOS 文件系统用例位于 `tests/system/arceos/rust/src/fs/`，通过真实 rootfs 和 `ax-std`/API 入口覆盖 create、read/write、directory 和 metadata。使用 xtask 保持 feature、架构、磁盘参数和 success regex 一致：
+ArceOS 文件系统用例位于 `tests/system/arceos/common/rust/src/fs/`，通过真实 rootfs 和 `ax-std`/API 入口覆盖 create、read/write、directory 和 metadata。使用 xtask 保持 feature、架构、磁盘参数和 success regex 一致：
 
 ```bash
 cargo xtask arceos test qemu --arch x86_64 --test-group rust

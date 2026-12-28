@@ -18,6 +18,24 @@ pub(crate) struct BoardRuntimeConfig {
     pub(crate) config_path: PathBuf,
 }
 
+impl BoardRuntimeConfig {
+    pub(crate) fn resolve_build_info(
+        self,
+        test_group_dir: &Path,
+        suite_name: &str,
+    ) -> anyhow::Result<BoardCaseBuildInfo> {
+        let wrapper =
+            qemu::nearest_build_wrapper(test_group_dir, &self.case_dir, suite_name, "board")?;
+        Ok(BoardCaseBuildInfo {
+            name: qemu::case_name_from_wrapper(test_group_dir, &wrapper, &self.case_dir)?,
+            board_name: self.board_name,
+            build_config_path: wrapper.build_config_path,
+            board_test_config_path: self.config_path,
+            required_env: load_board_test_required_env(&self.case_dir)?,
+        })
+    }
+}
+
 pub(crate) trait BoardTestGroupInfo {
     fn name(&self) -> &str;
     fn board_name(&self) -> &str;
@@ -271,20 +289,10 @@ pub(crate) fn discover_board_case_build_infos(
     test_group_dir: &Path,
     suite_name: &str,
 ) -> anyhow::Result<Vec<BoardCaseBuildInfo>> {
-    let mut groups = Vec::new();
-    for config in discover_board_runtime_configs(test_group_dir)? {
-        let wrapper =
-            qemu::nearest_build_wrapper(test_group_dir, &config.case_dir, suite_name, "board")?;
-        groups.push(BoardCaseBuildInfo {
-            name: qemu::case_name_from_wrapper(test_group_dir, &wrapper, &config.case_dir)?,
-            board_name: config.board_name,
-            build_config_path: wrapper.build_config_path,
-            board_test_config_path: config.config_path,
-            required_env: load_board_test_required_env(&config.case_dir)?,
-        });
-    }
-
-    Ok(groups)
+    discover_board_runtime_configs(test_group_dir)?
+        .into_iter()
+        .map(|config| config.resolve_build_info(test_group_dir, suite_name))
+        .collect()
 }
 
 pub(crate) fn load_board_test_required_env(case_dir: &Path) -> anyhow::Result<Vec<String>> {

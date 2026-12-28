@@ -27,7 +27,10 @@ impl BoardSelection {
     }
 }
 
-pub(super) fn collect(root: &Path) -> anyhow::Result<Vec<ArceosBoardTestGroup>> {
+pub(super) fn collect(
+    workspace_root: &Path,
+    root: &Path,
+) -> anyhow::Result<Vec<ArceosBoardTestGroup>> {
     let path = root.join("suite.toml").canonicalize()?;
     let suite = Catalog::load(&path)?;
     let mut groups = Vec::new();
@@ -35,7 +38,7 @@ pub(super) fn collect(root: &Path) -> anyhow::Result<Vec<ArceosBoardTestGroup>> 
         let batch = &suite.batches[id];
         let build_path = root.join(&batch.build_config);
         let build_input = crate::build::load_config_input::<crate::arceos::config::ArceosConfig>(
-            &crate::context::workspace_root_path()?,
+            workspace_root,
             Some(&build_path),
             None,
         )?;

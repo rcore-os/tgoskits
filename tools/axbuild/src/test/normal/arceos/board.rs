@@ -11,7 +11,9 @@ use anyhow::Context;
 use ostool::{board::RunBoardOptions, build::config::Cargo};
 
 use super::{
-    ARCEOS_AXTEST_GROUP, ARCEOS_TEST_SUITE_OS, ArgsTestBoard, types::ArceosBoardTestGroup,
+    ArgsTestBoard,
+    assets::{arceos_test_root, legacy_test_group},
+    types::ArceosBoardTestGroup,
 };
 use crate::{
     arceos::{ArceOS, build},
@@ -19,16 +21,13 @@ use crate::{
     execution::{board as board_test, qemu as qemu_test, suite as test_suite},
 };
 
-pub(crate) fn collect_board_test_groups(
+fn collect_board_test_groups(
     workspace_root: &Path,
     test_suite_dir: &Path,
+    declared_board_dir: bool,
 ) -> anyhow::Result<Vec<ArceosBoardTestGroup>> {
-    if test_suite_dir.join("suite.toml").is_file()
-        && test_suite_dir
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("board-"))
-    {
-        return selection::collect(test_suite_dir);
+    if declared_board_dir && test_suite_dir.join("suite.toml").is_file() {
+        return selection::collect(workspace_root, test_suite_dir);
     }
     let mut groups = Vec::new();
     for info in board_test::discover_board_case_build_infos(test_suite_dir, "ArceOS")? {
@@ -77,16 +76,43 @@ pub(crate) fn discover_board_test_groups(
     selected_cases: &[String],
     selected_board: Option<&str>,
 ) -> anyhow::Result<Vec<ArceosBoardTestGroup>> {
-    let suite_root = test_suite::suite_root(workspace_root, ARCEOS_TEST_SUITE_OS);
+    let suite_root = arceos_test_root(workspace_root);
+    let board_root = suite_root.join("board");
+    let boards = test_suite::discover_group_names_in_root(&board_root)?;
     let mut groups = Vec::new();
-    for group in test_suite::discover_group_names(workspace_root, ARCEOS_TEST_SUITE_OS)? {
-        if group == ARCEOS_AXTEST_GROUP {
+    for board in &boards {
+        groups.extend(collect_board_test_groups(
+            workspace_root,
+            &board_root.join(board),
+            true,
+        )?);
+    }
+    for group in test_suite::discover_group_names_in_root(&suite_root)? {
+        if !legacy_test_group(&group) {
             continue;
         }
-        let group_dir = test_suite::group_dir(workspace_root, ARCEOS_TEST_SUITE_OS, &group);
-        groups.extend(collect_board_test_groups(workspace_root, &group_dir)?);
+        let legacy_board = group.strip_prefix("board-");
+        if legacy_board.is_some_and(|name| boards.iter().any(|board| board == name)) {
+            continue;
+        }
+        groups.extend(collect_board_test_groups(
+            workspace_root,
+            &suite_root.join(&group),
+            legacy_board.is_some(),
+        )?);
     }
 
+    // Preserve exact configured board names before interpreting the legacy prefix.
+    let selected_board = selected_board.map(|name| {
+        if !groups.iter().any(|group| group.board_name == name)
+            && let Some(alias) = name.strip_prefix("board-")
+            && groups.iter().any(|group| group.board_name == alias)
+        {
+            alias
+        } else {
+            name
+        }
+    });
     let groups = board_test::filter_board_test_groups_by_names(
         groups,
         &[],
@@ -363,8 +389,7 @@ mod tests {
 
     use super::*;
 
-    fn write_board_group(root: &Path) {
-        let group = root.join("tests/system/arceos/board-orangepi-5-plus");
+    fn write_board_group(group: &Path) {
         let boot = group.join("boot");
         fs::create_dir_all(&boot).unwrap();
         fs::write(
@@ -392,12 +417,12 @@ fail_regex = ["(?i)panic"]
     #[test]
     fn board_discovery_preserves_input_for_request_preparation() {
         let root = tempdir().unwrap();
-        write_board_group(root.path());
         let group_dir = root
             .path()
-            .join("tests/system/arceos/board-orangepi-5-plus");
+            .join("tests/system/arceos/board/orangepi-5-plus");
+        write_board_group(&group_dir);
 
-        let groups = collect_board_test_groups(root.path(), &group_dir).unwrap();
+        let groups = collect_board_test_groups(root.path(), &group_dir, true).unwrap();
 
         let group = &groups[0];
         assert_eq!(group.name, "boot");
@@ -452,13 +477,49 @@ fail_regex = ["(?i)panic"]
     #[test]
     fn discover_board_test_groups_filters_by_case_and_board() {
         let root = tempdir().unwrap();
-        write_board_group(root.path());
+        let suite = arceos_test_root(root.path());
+        let board = suite.join("board/orangepi-5-plus");
+        write_board_group(&board);
+        write_board_group(&suite.join("board-orangepi-5-plus"));
+        write_board_group(&suite.join("qemu/ignored"));
+        write_board_group(&suite.join("common/ignored"));
+        fs::write(
+            board.join("suite.toml"),
+            r#"
+schema_version = 1
+board = "orangepi-5-plus"
+run_order = ["boot"]
 
-        let groups =
-            discover_board_test_groups(root.path(), &["boot".to_string()], Some("orangepi-5-plus"))
-                .unwrap();
+[batches.boot]
+arch = "aarch64"
+image = "std"
+executor = "rust"
+package = "arceos-helloworld"
+build_config = "build-aarch64-unknown-none-softfloat.toml"
+board_config = "boot/board-orangepi-5-plus.toml"
 
-        assert_eq!(groups[0].name, "boot");
-        assert_eq!(groups[0].board_name, "orangepi-5-plus");
+[[batches.boot.tests]]
+id = "probe"
+name = "Fixture startup probe"
+entry = "crate::probe"
+returns = "result"
+features = []
+"#,
+        )
+        .unwrap();
+
+        for selector in ["orangepi-5-plus", "board-orangepi-5-plus"] {
+            let groups =
+                discover_board_test_groups(root.path(), &["boot".to_owned()], Some(selector))
+                    .unwrap();
+            let [group] = groups.as_slice() else {
+                panic!("expected one selected board boot, got {}", groups.len());
+            };
+            assert_eq!(group.name, "boot");
+            assert_eq!(group.board_name, "orangepi-5-plus");
+            assert!(group.board_test_config_path.starts_with(&board));
+            let declaration = group.declaration.as_ref().unwrap();
+            assert_eq!(declaration.selected, ["probe"]);
+        }
     }
 }
