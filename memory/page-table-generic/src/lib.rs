@@ -7,6 +7,8 @@
 //! architecture-specific descriptor layouts.
 
 #![no_std]
+#![cfg_attr(feature = "verus", feature(proc_macro_hygiene))]
+#![cfg_attr(all(feature = "verus", not(verus_only)), feature(stmt_expr_attributes))]
 
 extern crate alloc;
 
@@ -17,8 +19,11 @@ mod def;
 /// primitives.
 pub mod frame;
 mod map;
+mod plan;
 mod table;
 mod unmap;
+#[cfg(feature = "verus")]
+mod verification;
 mod walk;
 
 pub use def::*;
