@@ -46,10 +46,10 @@ flowchart LR
 
 | Capability | 文件系统用途 | ArceOS 实现 |
 | --- | --- | --- |
-| `FsPageProvider` | 页缓存 frame 与地址转换 | `ax-alloc` + `ax-hal::virt_to_phys` |
-| `BlockRuntimeOps` | 当前 CPU、在线 CPU 数、是否可阻塞、notification、fixed-CPU thread | `ax-task` / `ax-hal::percpu` |
+| `FsPageProvider` | 页缓存 frame 与地址转换 | `ax-alloc` + `ax-plat::mem::virt_to_phys` |
+| `BlockRuntimeOps` | 当前 CPU、在线 CPU 数、是否可阻塞、notification、fixed-CPU thread | `ax-task` / `ax-percpu` |
 | `DmaOp` | owned DMA allocation/map/sync | `axklib::dma` |
-| `BlockIrqRegistrar` | 固定 CPU shared IRQ 注册和同步释放 | `ax-hal::irq` |
+| `BlockIrqRegistrar` | 固定 CPU shared IRQ 注册和同步释放 | `ax-irq` |
 | `BlockTimeProvider` | controller transition timeout | monotonic time |
 
 provider 未安装时返回 `BadState`/`RuntimeUnavailable` 类错误，不回退到假地址、轮询或默认 IRQ。
@@ -178,7 +178,7 @@ logical request [block_id, block_id + blocks)
 
 `DeviceRef::io_stats()` 返回本设备的 `BlockIoStats`，`root_block_stats()` 通过已挂载根设备句柄提供同一份统计，供 `/proc/diskstats` 使用。请求通过参数校验与运行时准入后开始计时，覆盖软件通道等待、hctx 调度及硬件重试，终结完成被消费时结束。普通读写计入在途数与忙碌区间；加权时间是已完成读、写及硬件 flush 的延迟之和。512 字节扇区记录终结请求的字节数，错误终态也计完整请求长度，不表示介质成功传输量。入队前取消或返回原请求只撤销在途状态并结算已观察的忙碌区间，不增加完成次数、扇区、完成耗时、失败数或加权时间。接收端取消不影响已入队请求的终结统计。
 
-没有可导出的根块设备快照时，`root_block_stats()` 返回 `None`，StarryOS 的 `render_diskstats()` 输出空文件；这包括内存根、根设备记录尚不可用及 `Weak<DeviceRef>` 无法升级的情况。成功读取的空结果表示“无数据”，不能解释为零 I/O 活动、没有磁盘或读取错误。消费者应清除旧计数与速率基线，待设备行恢复后重新采样，不延续旧速率或猜测设备行。此处说明的是接口约定，不表示现有监控示例已经覆盖空结果及恢复后的速率计算。
+没有可导出的根块设备快照时，`root_block_stats()` 返回 `None`，Starry 的 `render_diskstats()` 输出空文件；这包括内存根、根设备记录尚不可用及 `Weak<DeviceRef>` 无法升级的情况。成功读取的空结果表示“无数据”，不能解释为零 I/O 活动、没有磁盘或读取错误。消费者应清除旧计数与速率基线，待设备行恢复后重新采样，不延续旧速率或猜测设备行。此处说明的是接口约定，不表示现有监控示例已经覆盖空结果及恢复后的速率计算。
 
 `BlockBatchStats` 和 runtime metrics 继续记录 dispatch batch、commit、channel/backpressure 等内部事实，用于区分：
 

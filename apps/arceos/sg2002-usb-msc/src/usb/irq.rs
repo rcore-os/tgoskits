@@ -4,13 +4,11 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ax_driver::usb::UsbHostIrqHandler;
-use ax_runtime::{
-    hal::irq::{
-        AutoEnable, IrqHandle, IrqRequest, IrqReturn, ShareMode, enable_irq, free_irq,
-        in_irq_context, request_irq,
-    },
-    irq::{FixedIrqWorkerSignal, resolve_binding_irq},
+use ax_irq::{
+    AutoEnable, IrqHandle, IrqRequest, IrqReturn, ShareMode, enable_irq, free_irq, in_irq_context,
+    request_irq,
 };
+use ax_runtime::irq::{FixedIrqWorkerSignal, resolve_binding_irq};
 use crab_usb::Event;
 
 use super::{DeviceGuard, PlatformUsbHost, SmokeError, std};

@@ -11,7 +11,7 @@ import java.util.*;
  *
  * Every assertion checks an exact, deterministic value (==, equals or a known
  * constant). No external network/file I/O; all data is self-constructed; thread
- * usage is bounded (one short-lived worker, joined). musl / StarryOS safe.
+ * usage is bounded (one short-lived worker, joined). musl / Starry safe.
  *
  * Coverage matrix:
  *   java.lang.Runtime/Version  version()/feature/interim/update/parse/compareTo,

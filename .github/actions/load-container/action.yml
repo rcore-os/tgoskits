@@ -8,6 +8,10 @@ inputs:
     required: false
     default: ""
     description: Previously published digest, empty for a same-run build
+  run-id:
+    required: false
+    default: ""
+    description: Restore a temporary image from a verified branch run
 outputs:
   ref:
     value: ${{ steps.load.outputs.ref }}
@@ -20,21 +24,29 @@ runs:
       with:
         name: ci-image-${{ inputs.name }}
         path: ${{ runner.temp }}/ci-image-${{ inputs.name }}
+        github-token: ${{ inputs.run-id && github.token || '' }}
+        run-id: ${{ inputs.run-id || github.run_id }}
     - id: load
       shell: bash
       env:
         IMAGE_NAME: ${{ inputs.name }}
         IMAGE_REF: ${{ inputs.ref }}
+        SOURCE_RUN: ${{ inputs.run-id }}
       run: |
         set -euo pipefail
         if [[ -z "$IMAGE_REF" ]]; then
           cd "$RUNNER_TEMP/ci-image-$IMAGE_NAME"
           IMAGE_REF=$(cat ref)
-          if [[ -f image.tar.zst ]]; then
-            sha256sum -c SHA256SUMS
+          if [[ -n "$SOURCE_RUN" || -f image.tar.zst ]]; then
+            test "$IMAGE_REF" = "local/$IMAGE_NAME:${SOURCE_RUN:-$GITHUB_RUN_ID}"
+            test "$(sha256sum image.tar.zst)" = "$(cat SHA256SUMS)"
             zstd -dc image.tar.zst | docker load
             test "$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")" = "$(cat id)"
             rm image.tar.zst
+            if [[ -n "$SOURCE_RUN" ]]; then
+              docker tag "$IMAGE_REF" "local/$IMAGE_NAME:$GITHUB_RUN_ID"
+              IMAGE_REF="local/$IMAGE_NAME:$GITHUB_RUN_ID"
+            fi
           fi
         fi
         [[ "$IMAGE_REF" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ||

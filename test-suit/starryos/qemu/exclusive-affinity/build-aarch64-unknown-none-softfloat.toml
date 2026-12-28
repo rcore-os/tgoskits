@@ -1,7 +1,0 @@
-target = "aarch64-unknown-none-softfloat"
-log = "Warn"
-max_cpu_num = 4
-features = ["ax-driver/nvme", "ax-runtime/rtc", "ax-driver/serial"]
-
-[runtime]
-exclusive_cpu_pool = "2"

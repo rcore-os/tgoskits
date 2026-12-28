@@ -1,7 +1,7 @@
 #!/bin/sh
 # =============================================================================
 # gnumake-cli-carpet.sh  --  INDUSTRIAL-GRADE doc-grounded CLI/feature carpet
-# for GNU Make for StarryOS #764 HDL delivery (production use).
+# for GNU Make for Starry #764 HDL delivery (production use).
 #
 # Ground truth:
 #   * host `make --help` (Options Summary, every option listed)
@@ -22,7 +22,7 @@
 # OK token printed on success with zero failures: GNUMAKE_CLI_OK
 #
 # Portable: tool path overridable via $MAKE ; fixtures in a temp workdir;
-# no host abs paths in test logic (runs later on-target StarryOS).
+# no host abs paths in test logic (runs later on-target Starry).
 # =============================================================================
 
 MAKE="${MAKE:-make}"

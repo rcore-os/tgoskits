@@ -4,7 +4,7 @@
 
 ## 1. 宿主任务与 CPU 资源
 
-调度策略控制执行优先级，CPU 放置控制运行位置。执行扩展继续由上层经 `ThreadSpec.execution` 和 `ThreadExtension` 提供。三个维度分别校验，ArceOS、StarryOS 和 Axvisor 共用任务生命周期。
+调度策略控制执行优先级，CPU 放置控制运行位置。执行扩展继续由上层经 `ThreadSpec.execution` 和 `ThreadExtension` 提供。三个维度分别校验，ArceOS、Starry 和 Axvisor 共用任务生命周期。
 
 ### 1.1 调度域与 CPU 预算
 
@@ -36,7 +36,7 @@ vCPU 执行者持有 CPU pin 和本地 IRQ exclusion。入客事务装载列表�
 
 块设备扩展队列时，`BlockRuntimeOps::worker_cpu` 把队列槽位映射到 housekeeping CPU。队列线程和对应 IRQ 使用同一个 CPU 编号。这样即使独占 CPU 位于编号中间，普通队列也不会绑定到它。
 
-StarryOS 修改内核指令时，`stop_machine` 必须让每个在线 CPU 暂停并同步指令缓存。调度器按 `KernelStop` 线程的单核亲和性选择目标调度域，普通线程仍受共享域限制。AArch64 的 `perf::cpu_worker` 只为共享核初始化 PMU，溢出中断也只登记到这些 CPU。
+Starry 修改内核指令时，`stop_machine` 必须让每个在线 CPU 暂停并同步指令缓存。调度器按 `KernelStop` 线程的单核亲和性选择目标调度域，普通线程仍受共享域限制。AArch64 的 `perf::cpu_worker` 只为共享核初始化 PMU，溢出中断也只登记到这些 CPU。
 
 普通设备 IRQ 通过有界 top-half 发布工作，由 housekeeping 处理。IRQ 登记项持有队列节点，发布时无需分配。SPI 在原 CPU 的线程完成回调后解除 Active，LPI 在控制器完成应答后记录消息次数，由同一所有者处理。物理 UART 接收使用已登记的 hard handler，在有限批次内收走硬件 FIFO 的数据，再由现有串口线程处理后续 I/O。串口 IRQ 和线程均留在 housekeeping。PL011 与 16550 的 MMIO 修改虚拟寄存器和 FIFO，再通知现有 console worker。worker 在前端锁外完成格式化及宿主 I/O。FIFO 满时保留合法提交的数据及对应状态，消费后通知可写空间。
 

@@ -1,10 +1,10 @@
 # Linux kexec 接收手工验证应用
 
-本目录提供单核 QEMU `virt` 下的 Linux → StarryOS `kexec_file_load` 手工验证入口。用例在一个 QEMU 实例中先启动 Linux，再由 Linux 装载并跳转到本次构建的 StarryOS 与第二份 initramfs，用于排查或手工复现冷启动之外的内核交接问题。该目录列入 [apps/.ignore](../../.ignore)，不纳入主 CI 与夜间任务。
+本目录提供单核 QEMU `virt` 下的 Linux → Starry `kexec_file_load` 手工验证入口。用例在一个 QEMU 实例中先启动 Linux，再由 Linux 装载并跳转到本次构建的 Starry 与第二份 initramfs，用于排查或手工复现冷启动之外的内核交接问题。该目录列入 [apps/.ignore](../../.ignore)，不纳入主 CI 与夜间任务。
 
 ## 1. 运行方式
 
-运行前需要在主机具备对应架构的 `qemu-system-<arch>`、`<arch>-linux-musl-gcc` 与仓库 Rust 工具链。[run.py](run.py) 通过 `cargo xtask starry build` 构建单核 StarryOS 镜像，通过 `cargo xtask image pack-initramfs` 打包两份 initramfs，随后拉起 QEMU 并核对串口标记。
+运行前需要在主机具备对应架构的 `qemu-system-<arch>`、`<arch>-linux-musl-gcc` 与仓库 Rust 工具链。[run.py](run.py) 通过 `cargo xtask starry build` 构建单核 Starry 镜像，通过 `cargo xtask image pack-initramfs` 打包两份 initramfs，随后拉起 QEMU 并核对串口标记。
 
 ### 1.1 使用已有 Linux 镜像
 
@@ -39,7 +39,7 @@ python3 apps/starry/linux-kexec/run.py --arch riscv64 --build-linux
 1. [linux-init.c](linux-init.c) 调用 `kexec_file_load` 装载 `/starry.bin` 和 `/starry.cpio`，输出 `LINUX_KEXEC_LOADED` 后执行 `reboot(KEXEC)`。
 2. [starry-init.c](starry-init.c) 验证自身为 PID 1、收到 `linux-kexec` 参数且读到第二份 initramfs 独有的 `/handoff-token` 内容，输出 `STARRY_LINUX_KEXEC_PASSED` 后关机。
 
-上述流程只验证 Linux 交接到 StarryOS 的接收端，不验证由 StarryOS 发起的 kexec。
+上述流程只验证 Linux 交接到 Starry 的接收端，不验证由 Starry 发起的 kexec。
 
 ### 2.2 主 CI 等效防回归测试
 
@@ -47,8 +47,8 @@ python3 apps/starry/linux-kexec/run.py --arch riscv64 --build-linux
 
 | 回归风险 | 主 CI 保护位置 | 验证方式 |
 | --- | --- | --- |
-| AArch64 `Image` 头 `image_size` 未覆盖 `.bss` 与 CPU0 启动栈 | `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` | 校验 `_head` 对 `__kernel_code_end` 的重定位及构建产物的 `ARM\x64` 头部 `image_size` |
-| RISC-V 直接启动入口未在进入 Rust 前开放 `sstatus.FS` 并清零 `fcsr` | `platforms/someboot/tests/direct_boot_handoff_contract.rs` | 反汇编 `kernel_entry`，验证进入 `primary_head_entry` 前完成 FP 使能与 `fcsr` 清零 |
-| 直接启动 `rdinit`、命令行与 initramfs 交接 | `test-suit/starryos/qemu/standard/host-initramfs/` | 在 AArch64 与 RISC-V 标准 QEMU 套件中启动 PID 1 验证参数与归档内容 |
+| AArch64 `Image` 头 `image_size` 未覆盖 `.bss` 与 CPU0 启动栈 | `boot/someboot/tests/direct_boot_handoff_contract.rs` 与 `tools/axbuild/src/starry/build.rs` | 校验 `_head` 对 `__kernel_code_end` 的重定位及构建产物的 `ARM\x64` 头部 `image_size` |
+| RISC-V 直接启动入口未在进入 Rust 前开放 `sstatus.FS` 并清零 `fcsr` | `boot/someboot/tests/direct_boot_handoff_contract.rs` | 反汇编 `kernel_entry`，验证进入 `primary_head_entry` 前完成 FP 使能与 `fcsr` 清零 |
+| 直接启动 `rdinit`、命令行与 initramfs 交接 | `tests/system/starry/qemu/standard/host-initramfs/` | 在 AArch64 与 RISC-V 标准 QEMU 套件中启动 PID 1 验证参数与归档内容 |
 
 这些主 CI 检查在每次 PR 阶段随宿主机测试与标准 QEMU 套件自动执行，无需维护额外的独立 runner 或外网 Linux 构建。

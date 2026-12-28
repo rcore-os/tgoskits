@@ -1,0 +1,10 @@
+# Build-time config template for Starry on VisionFive2.
+target = "riscv64gc-unknown-none-elf"
+features = [
+  "rtc",
+  "ax-driver/rtc",
+  "ax-driver/serial",
+  "ax-driver/starfive-jh7110-dwmmc",
+  "qperf-metrics",
+]
+log = "Info"

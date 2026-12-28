@@ -1,6 +1,6 @@
 # wifi_switch — runtime Wi-Fi AP↔STA switch demo
 
-A tiny userspace tool that drives StarryOS's wireless-extensions `ioctl` path
+A tiny userspace tool that drives Starry's wireless-extensions `ioctl` path
 to switch the `wlan0` interface (aic8800 on sg2002) between **SoftAP** and
 **Station** at runtime, without a reboot.
 
@@ -8,7 +8,7 @@ It exercises the full control-plane chain added in `feat/wifi-mode-switch`:
 
 ```
 wifi_switch (SIOCSIW* + COMMIT)
-  -> StarryOS socket ioctl  (kernel/src/file/wext.rs)
+  -> Starry socket ioctl  (kernel/src/file/wext.rs)
   -> ax_net::reconfigure_wifi
        -> rd_net::WifiControlHandle -> aic8800 WifiControl  (VIF teardown + switch)
        -> Service::reconfigure_as_{ap,sta}                  (IP / DHCP role)
@@ -29,7 +29,7 @@ Produces a static-PIE riscv64 ELF.
 
 ## Install onto the SD card
 
-Drop it into the StarryOS p3 rootfs at `/usr/bin/`, next to `tennis`,
+Drop it into the Starry p3 rootfs at `/usr/bin/`, next to `tennis`,
 `test_motor`, etc. (see `docs/sd-card-build.md`):
 
 ```sh

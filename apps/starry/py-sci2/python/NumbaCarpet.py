@@ -1402,7 +1402,7 @@ chk("error_hierarchy_unsupported", issubclass(UnsupportedError, NumbaError))
 #    hand-written boxing/typing model that is state-heavy and target-fragile; skipped.
 #  - generated_jit / extending typing (@type_callable, models): deprecated (generated_jit
 #    removed in recent numba) / deep typing-layer plumbing; skipped to avoid version drift.
-#  - CUDA target (numba.cuda): no GPU on the StarryOS single-core softfloat target; skipped.
+#  - CUDA target (numba.cuda): no GPU on the Starry single-core softfloat target; skipped.
 #  - AOT compilation (numba.pycc.CC): writes a compiled .so to disk and is deprecated in
 #    recent numba; skipped as state-mutating/removed rather than faked.
 

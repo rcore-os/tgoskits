@@ -1,5 +1,5 @@
 // golang-lang — a COMPREHENSIVE, doc-grounded Go 1.26 LANGUAGE carpet for the
-// StarryOS #764 "other: golang <!-- 1.26 -->" on-target language-layer test.
+// Starry #764 "other: golang <!-- 1.26 -->" on-target language-layer test.
 //
 // It is the Go analogue of the python-lang suite: every section drives a slice
 // of the language spec (go.dev/ref/spec), the standard-library index
@@ -8,7 +8,7 @@
 // no map-iteration order, no goroutine-scheduling order, no pointer addresses.
 // Sums are order-independent, map/set reads go through sorted keys, time values
 // are fixed instants. The binary is built with CGO_ENABLED=0 so it is a fully
-// static ELF that runs on musl/StarryOS with no libc.
+// static ELF that runs on musl/Starry with no libc.
 //
 // Output contract (mirrors python-lang run_all gating):
 //   - each assertion prints one stable "ok: <label> = <value>" line via chk();
