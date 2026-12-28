@@ -318,7 +318,7 @@ fn group_teardown_wakes_every_concurrent_waiter() {
             let completed_tx = completed_tx.clone();
             let entered = entered.clone();
             thread::spawn(move || {
-                crate::os::task::observe_waits(entered);
+                crate::os::task::observe_next_wait(entered);
                 completed_tx.send(group.shutdown_result()).unwrap();
             })
         })

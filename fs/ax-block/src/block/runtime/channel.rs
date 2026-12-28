@@ -421,7 +421,7 @@ mod tests {
         let (waiting_tx, waiting_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let join = thread::spawn(move || {
-            crate::os::task::observe_waits(waiting_tx);
+            crate::os::task::observe_next_wait(waiting_tx);
             let result = sender.send(3, false);
             done_tx.send(result.is_ok()).unwrap();
         });
@@ -513,7 +513,7 @@ mod tests {
             let sender = Arc::clone(&channel);
             let done_tx = done_tx.clone();
             joins.push(thread::spawn(move || {
-                crate::os::task::observe_waits(waiting);
+                crate::os::task::observe_next_wait(waiting);
                 assert!(sender.send(value, false).is_ok());
                 done_tx.send(()).unwrap();
             }));
@@ -553,7 +553,7 @@ mod tests {
             let sender = Arc::clone(&channel);
             let done_tx = done_tx.clone();
             joins.push(thread::spawn(move || {
-                crate::os::task::observe_waits(waiting);
+                crate::os::task::observe_next_wait(waiting);
                 assert!(sender.send(value, false).is_ok());
                 done_tx.send(()).unwrap();
             }));
@@ -595,7 +595,7 @@ mod tests {
         let batch_sender = Arc::clone(&channel);
         let (batch_tx, batch_rx) = mpsc::channel();
         let batch_join = thread::spawn(move || {
-            crate::os::task::observe_waits(batch_wait);
+            crate::os::task::observe_next_wait(batch_wait);
             assert!(
                 batch_sender
                     .send_many(VecDeque::from([4, 5, 6, 7]), false)
@@ -609,7 +609,7 @@ mod tests {
         let single_sender = Arc::clone(&channel);
         let (single_tx, single_rx) = mpsc::channel();
         let single_join = thread::spawn(move || {
-            crate::os::task::observe_waits(waiting_tx);
+            crate::os::task::observe_next_wait(waiting_tx);
             assert!(single_sender.send(8, false).is_ok());
             single_tx.send(()).unwrap();
         });

@@ -140,7 +140,9 @@ pub fn test_wait_timeout_count() -> usize {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{advance_on_timeout, observe_waits};
+pub(crate) use tests::advance_on_timeout;
+#[cfg(any(test, feature = "host-test"))]
+pub use tests::observe_next_wait;
 
 #[cfg(any(test, feature = "host-test"))]
 mod tests {
@@ -166,12 +168,12 @@ mod tests {
 
     std::thread_local! {
         static TEST_CAN_BLOCK: Cell<bool> = const { Cell::new(true) };
+        static NEXT_WAIT: Cell<Option<std::sync::mpsc::Sender<()>>> = const { Cell::new(None) };
     }
 
     #[cfg(test)]
     std::thread_local! {
         static LOGICAL_TIME: Cell<Option<Duration>> = const { Cell::new(None) };
-        static WAIT_EVENTS: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
     }
 
     /// Only the requesting test and workers it creates advance to their own deadlines.
@@ -186,10 +188,10 @@ mod tests {
         Restore(LOGICAL_TIME.replace(Some(Duration::ZERO)))
     }
 
-    /// Observe the actual blocking boundary of this test's short-lived caller thread.
-    #[cfg(test)]
-    pub(crate) fn observe_waits(events: std::sync::mpsc::Sender<()>) {
-        WAIT_EVENTS.set(Some(events));
+    /// Signal the next unsatisfied notification wait on the calling host thread.
+    /// The waiter is already registered and still holds the pending flag lock.
+    pub fn observe_next_wait(entered: std::sync::mpsc::Sender<()>) {
+        NEXT_WAIT.set(Some(entered));
     }
 
     pub(super) struct TestRuntimeOps;
@@ -238,13 +240,8 @@ mod tests {
                 "block notification wait cannot hold a non-sleeping lock"
             );
             let mut pending = self.pending.lock().unwrap();
-            #[cfg(test)]
-            if !*pending {
-                WAIT_EVENTS.with_borrow(|observer| {
-                    if let Some(events) = observer {
-                        let _ = events.send(());
-                    }
-                });
+            if !*pending && let Some(entered) = NEXT_WAIT.take() {
+                let _ = entered.send(());
             }
             while !*pending {
                 pending = self.ready.wait(pending).unwrap();
