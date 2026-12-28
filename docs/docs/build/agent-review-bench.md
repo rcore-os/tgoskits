@@ -107,4 +107,4 @@ description = "Expected review finding"
 
 `telemetry` 记录客户端报告的输入、其中的缓存命中以及输出令牌。Codex 从成功的只读命令中提取显式路径，未观察到读取补丁时本题不计分并返回错误。命令中出现路径不能证明模型理解了内容，自动注入和间接读取也可能未被记录。Claude 的结构化结果没有逐条读取记录，缺失指标为 null。原始命令流只保留在临时目录。
 
-新增应用受理和中文总评分别按仓库内的 `scripts/agent-review-bench/app-admission.md` 与 `review-writing.md` 独立模拟。五天样本、去重理由及验收计划见同目录的 `review-study.md`。
+新增应用受理和中文总评分别按仓库内的 `scripts/agent-review-bench/app-admission.md` 与 `review-writing.md` 独立模拟。五天样本、去重理由及验收计划见同目录的 `review-study.md`，逐题结果见 `review-results.md`。

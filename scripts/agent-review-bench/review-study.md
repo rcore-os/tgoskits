@@ -1,5 +1,7 @@
 # 审查改进计划与五天样本
 
+逐题召回、严重级别、复测和未通过项见[Flash 回放记录](review-results.md)。
+
 ## 从哪里取样
 
 以 `rcore-os/tgoskits` 的 `dev@8e5b9a4d59ad00cb2b60dfd2b4e920c8704f7f4c` 为技能基线。查询 2026-12-23T05:45:16Z 至 2026-12-28T05:45:16Z 期间更新的 180 个 PR，展开 reviews、审查正文和行内评论。按 submittedAt 排序，将 ZR233 的每次 CHANGES_REQUESTED 配给此前最近一次 mai-team-app 的 APPROVED。两个事件都在窗口内且 commit.oid 完全相同才纳入。
