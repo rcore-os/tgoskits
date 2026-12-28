@@ -22,3 +22,7 @@ thiserror.workspace = true
 name = "std"
 path = "tests/std.rs"
 required-features = ["alloc"]
+
+[[bench]]
+name = "host_io"
+required-features = ["alloc"]

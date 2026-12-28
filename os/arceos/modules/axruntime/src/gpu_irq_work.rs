@@ -10,10 +10,10 @@ use crate::irq::FixedIrqWorkerSignal;
 static GPU_IRQ_WORK: FixedIrqWorkerSignal = FixedIrqWorkerSignal::new();
 static GPU_IRQ_HANDLES: OnceLock<Vec<ax_hal::irq::IrqHandle>> = OnceLock::new();
 
-pub(crate) fn start() {
+pub(crate) fn start() -> bool {
     let sources = ax_graphics::irq_sources();
     if !ax_graphics::has_graphics_device() {
-        return;
+        return false;
     }
     if let Err(error) = crate::thread::builder(String::from("gpu-irq-work")).spawn(|| {
         loop {
@@ -42,7 +42,7 @@ pub(crate) fn start() {
         }
     }) {
         warn!("failed to start GPU IRQ worker: {error:?}");
-        return;
+        return false;
     }
     ax_graphics::set_irq_work_notifier(notify);
     let mut handles = Vec::with_capacity(sources.len());
@@ -75,6 +75,7 @@ pub(crate) fn start() {
         handles.push(handle);
     }
     GPU_IRQ_HANDLES.call_once(|| handles);
+    true
 }
 
 fn notify() {

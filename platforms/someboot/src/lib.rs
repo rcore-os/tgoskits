@@ -57,6 +57,10 @@ cfg_select! {
         #[path = "acpi_stub.rs"]
         mod acpi;
         mod boot_cell;
+        mod display;
+        pub use display::{
+            FirmwareScanout, draw_early_display, retire_early_display, take_early_display,
+        };
         mod boot_payload;
         mod cmdline;
         pub(crate) mod consts;

@@ -231,7 +231,7 @@ pub fn handle_syscall(
             uctx.arg2() as _,
         ),
         Sysno::chdir => sys_chdir(current, uctx.arg0() as _),
-        Sysno::fchdir => sys_fchdir(uctx.arg0() as _),
+        Sysno::fchdir => sys_fchdir(current, uctx.arg0() as _),
         Sysno::chroot => sys_chroot(current, uctx.arg0() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::mkdir => sys_mkdir(current, uctx.arg0() as _, uctx.arg1() as _),
@@ -635,7 +635,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
+            IoOffset::Syscall(uctx.arg3() as _),
         ),
         #[cfg(target_pointer_width = "32")]
         Sysno::pread64 => sys_pread64(
@@ -643,7 +643,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
+            IoOffset::Syscall(offset_from_hilo(uctx.arg3() as _, uctx.arg4())),
         ),
         #[cfg(not(target_pointer_width = "32"))]
         Sysno::pwrite64 => sys_pwrite64(
@@ -651,7 +651,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
+            IoOffset::Syscall(uctx.arg3() as _),
         ),
         #[cfg(target_pointer_width = "32")]
         Sysno::pwrite64 => sys_pwrite64(
@@ -659,7 +659,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
+            IoOffset::Syscall(offset_from_hilo(uctx.arg3() as _, uctx.arg4())),
         ),
         Sysno::preadv => sys_preadv(
             current,
@@ -682,7 +682,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
+            IoOffset::from_syscall_parts(uctx.arg3() as _, uctx.arg4()),
             uctx.arg5() as _,
         ),
         Sysno::pwritev2 => sys_pwritev2(
@@ -690,7 +690,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
+            IoOffset::from_syscall_parts(uctx.arg3() as _, uctx.arg4()),
             uctx.arg5() as _,
         ),
         Sysno::process_vm_readv => sys_process_vm_readv(

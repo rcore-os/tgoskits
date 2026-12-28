@@ -1,8 +1,5 @@
-#![feature(test)]
 #![feature(core_io_borrowed_buf)]
 #![allow(unused)]
-
-extern crate test;
 
 use std::{
     io::BorrowedBuf,
@@ -11,9 +8,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ax_io::{
-    BufReader, BufWriter, Cursor, Error, LineWriter, Result, SeekFrom, empty, prelude::*, sink,
-};
+use ax_io::{BufReader, BufWriter, Cursor, Error, LineWriter, Result, SeekFrom, prelude::*};
 
 /// A dummy reader intended at testing short-reads propagation.
 pub struct ShortReader {
@@ -542,29 +537,6 @@ fn panic_in_write_doesnt_flush_in_drop() {
     .unwrap_err();
 
     assert_eq!(WRITES.load(Ordering::SeqCst), 1);
-}
-
-#[bench]
-fn bench_buffered_reader(b: &mut test::Bencher) {
-    b.iter(|| BufReader::new(empty()));
-}
-
-#[bench]
-fn bench_buffered_reader_small_reads(b: &mut test::Bencher) {
-    let data = (0..u8::MAX).cycle().take(1024 * 4).collect::<Vec<_>>();
-    b.iter(|| {
-        let mut reader = BufReader::new(&data[..]);
-        let mut buf = [0u8; 4];
-        for _ in 0..1024 {
-            reader.read_exact(&mut buf).unwrap();
-            core::hint::black_box(&buf);
-        }
-    });
-}
-
-#[bench]
-fn bench_buffered_writer(b: &mut test::Bencher) {
-    b.iter(|| BufWriter::new(sink()));
 }
 
 /// A simple `Write` target, designed to be wrapped by `LineWriter` /

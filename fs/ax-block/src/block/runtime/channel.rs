@@ -385,15 +385,10 @@ mod tests {
         }
     }
 
-    fn wait_for_blocked_sender_count<T>(channel: &BoundedChannel<T>, expected: usize) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while channel.blocked_sender_count() != expected {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "senders did not reach the expected capacity wait set size"
-            );
-            thread::yield_now();
-        }
+    fn wait_for_sender(waiting: &mpsc::Receiver<()>) {
+        waiting
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sender did not reach the capacity wait");
     }
 
     #[test]
@@ -423,15 +418,15 @@ mod tests {
         }
 
         let sender = Arc::clone(&channel);
-        let (started_tx, started_rx) = mpsc::channel();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let join = thread::spawn(move || {
-            started_tx.send(()).unwrap();
+            crate::os::task::observe_next_wait(waiting_tx);
             let result = sender.send(3, false);
             done_tx.send(result.is_ok()).unwrap();
         });
-        started_rx.recv().unwrap();
-        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        wait_for_sender(&waiting_rx);
+        assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(channel.recv(), Some(1));
         assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
         assert_eq!(channel.recv(), Some(3));
@@ -512,16 +507,22 @@ mod tests {
 
         let (done_tx, done_rx) = mpsc::channel();
         let mut joins = Vec::new();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
         for value in 4..8 {
+            let waiting = waiting_tx.clone();
             let sender = Arc::clone(&channel);
             let done_tx = done_tx.clone();
             joins.push(thread::spawn(move || {
+                crate::os::task::observe_next_wait(waiting);
                 assert!(sender.send(value, false).is_ok());
                 done_tx.send(()).unwrap();
             }));
         }
         drop(done_tx);
-        wait_for_blocked_sender_count(&channel, 4);
+        for _ in 0..4 {
+            wait_for_sender(&waiting_rx);
+        }
+        assert_eq!(channel.blocked_sender_count(), 4);
 
         let mut received = VecDeque::new();
         assert_eq!(channel.try_recv_many(&mut received, 4), 4);
@@ -546,24 +547,27 @@ mod tests {
 
         let (done_tx, done_rx) = mpsc::channel();
         let mut joins = Vec::new();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
         for value in 4..8 {
+            let waiting = waiting_tx.clone();
             let sender = Arc::clone(&channel);
             let done_tx = done_tx.clone();
             joins.push(thread::spawn(move || {
+                crate::os::task::observe_next_wait(waiting);
                 assert!(sender.send(value, false).is_ok());
                 done_tx.send(()).unwrap();
             }));
         }
         drop(done_tx);
-        wait_for_blocked_sender_count(&channel, 4);
+        for _ in 0..4 {
+            wait_for_sender(&waiting_rx);
+        }
+        assert_eq!(channel.blocked_sender_count(), 4);
 
         assert!(channel.try_recv().is_some());
         done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        // A sender may have registered but not yet completed its predicate
-        // recheck when the slot is released. Wait for that losing contender
-        // to re-register before observing the stable blocked set.
-        wait_for_blocked_sender_count(&channel, 3);
-        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(channel.blocked_sender_count(), 3);
+        assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         let mut received = VecDeque::new();
         assert_eq!(channel.try_recv_many(&mut received, 4), 4);
@@ -586,9 +590,12 @@ mod tests {
                 .is_ok()
         );
 
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let batch_wait = waiting_tx.clone();
         let batch_sender = Arc::clone(&channel);
         let (batch_tx, batch_rx) = mpsc::channel();
         let batch_join = thread::spawn(move || {
+            crate::os::task::observe_next_wait(batch_wait);
             assert!(
                 batch_sender
                     .send_many(VecDeque::from([4, 5, 6, 7]), false)
@@ -596,19 +603,22 @@ mod tests {
             );
             batch_tx.send(()).unwrap();
         });
-        wait_for_blocked_sender_count(&channel, 1);
+        wait_for_sender(&waiting_rx);
+        assert_eq!(channel.blocked_sender_count(), 1);
 
         let single_sender = Arc::clone(&channel);
         let (single_tx, single_rx) = mpsc::channel();
         let single_join = thread::spawn(move || {
+            crate::os::task::observe_next_wait(waiting_tx);
             assert!(single_sender.send(8, false).is_ok());
             single_tx.send(()).unwrap();
         });
-        wait_for_blocked_sender_count(&channel, 2);
+        wait_for_sender(&waiting_rx);
+        assert_eq!(channel.blocked_sender_count(), 2);
 
         assert!(channel.try_recv().is_some());
         single_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(batch_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(batch_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         let mut received = VecDeque::new();
         assert_eq!(channel.try_recv_many(&mut received, 4), 4);

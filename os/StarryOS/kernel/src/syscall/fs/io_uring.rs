@@ -9,8 +9,8 @@ use linux_raw_sys::io_uring::{
 };
 
 use super::io::{
-    sys_fdatasync, sys_fsync, sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read,
-    sys_write,
+    IoOffset, sys_fdatasync, sys_fsync, sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2,
+    sys_read, sys_write,
 };
 use crate::{
     StarryError, StarryResult,
@@ -148,7 +148,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             sqe.fd,
             sqe.addr as *const IoVec,
             sqe.len as usize,
-            offset,
+            IoOffset::IoUring(offset),
             sqe.rw_flags,
         ),
         IORING_OP_WRITEV => sys_pwritev2(
@@ -156,7 +156,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             sqe.fd,
             sqe.addr as *const IoVec,
             sqe.len as usize,
-            offset,
+            IoOffset::IoUring(offset),
             sqe.rw_flags,
         ),
         IORING_OP_FSYNC => match sqe.rw_flags {
@@ -176,7 +176,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
                     sqe.fd,
                     sqe.addr as *mut u8,
                     sqe.len as usize,
-                    offset,
+                    IoOffset::IoUring(offset),
                 )
             }
         }
@@ -191,7 +191,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
                     sqe.fd,
                     sqe.addr as *const u8,
                     sqe.len as usize,
-                    offset,
+                    IoOffset::IoUring(offset),
                 )
             }
         }

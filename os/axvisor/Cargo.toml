@@ -53,6 +53,9 @@ runtime = "axvisor"
 targets = ["aarch64-unknown-none-softfloat"]
 
 [features]
+host-firmware = ["ax-runtime/host-firmware", "boot-splash", "ax-runtime/display"]
+local-terminal = ["boot-splash","ax-runtime/local-terminal","ax-driver/virtio-input"]
+boot-splash = ["ax-runtime/boot-splash-handoff"]
 # AxVisor owns the host networking path by default.  The physical uplink is
 # capability-selected at runtime; board configurations still choose which
 # concrete NIC drivers are compiled into `ax-driver`.

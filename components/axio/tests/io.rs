@@ -1,12 +1,6 @@
 #![feature(core_io_borrowed_buf)]
-#![feature(test)]
 
-extern crate test;
-
-use std::{
-    io::{BorrowedBuf, BorrowedCursor},
-    mem::MaybeUninit,
-};
+use std::io::{BorrowedBuf, BorrowedCursor};
 
 use ax_io::{BufRead, BufReader, Cursor, DEFAULT_BUF_SIZE, Error, Read, Result, Seek, SeekFrom};
 
@@ -311,17 +305,6 @@ fn chain_zero_length_read_is_not_eof() {
     assert_eq!("AB", s);
 }
 
-#[cfg(feature = "alloc")]
-#[bench]
-#[cfg_attr(miri, ignore)] // Miri isn't fast...
-fn bench_read_to_end(b: &mut test::Bencher) {
-    b.iter(|| {
-        let mut lr = ax_io::repeat(1).take(10000000);
-        let mut vec = Vec::with_capacity(1024);
-        ax_io::default_read_to_end(&mut lr, &mut vec, None)
-    });
-}
-
 #[test]
 fn seek_len() -> Result<()> {
     let mut c = Cursor::new(vec![0; 15]);
@@ -576,26 +559,6 @@ fn cursor_read_exact_eof() {
     assert!(r.read_buf_exact(buf.unfilled()).is_err());
     assert!(Cursor::split(&r).1.is_empty());
     assert_eq!(buf.filled(), b"123456");
-}
-
-#[bench]
-fn bench_take_read(b: &mut test::Bencher) {
-    b.iter(|| {
-        let mut buf = [0; 64];
-
-        [255; 128].take(64).read(&mut buf).unwrap();
-    });
-}
-
-#[bench]
-fn bench_take_read_buf(b: &mut test::Bencher) {
-    b.iter(|| {
-        let buf: &mut [_] = &mut [MaybeUninit::uninit(); 64];
-
-        let mut buf: BorrowedBuf<'_, u8> = buf.into();
-
-        [255; 128].take(64).read_buf(buf.unfilled()).unwrap();
-    });
 }
 
 // Issue #120603

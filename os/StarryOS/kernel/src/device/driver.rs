@@ -15,6 +15,11 @@ pub enum DeviceOpenAction {
 
 /// Trait for device operations.
 pub trait DeviceDriver: Send + Sync {
+    /// Bind dynamic aliases to a single device for the lifetime of this open.
+    fn resolve_open(&self) -> Option<Arc<dyn DeviceDriver>> {
+        None
+    }
+
     /// Captures an already ACTIVE immutable backing, never a future binding.
     /// The DeviceOpen adapter retains the actual open lease in this snapshot.
     fn prepare_data(&self) -> VfsResult<ax_fs_ng::file::FileDataHandle> {
@@ -29,6 +34,14 @@ pub trait DeviceDriver: Send + Sync {
     /// Flushes device data and, unless `data_only`, its backing metadata.
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
         Err(VfsError::InvalidInput)
+    }
+
+    /// Whether the device accepts user requests with an explicit I/O offset.
+    ///
+    /// A device can ignore its cursor (for example, /dev/null) and still
+    /// accept positioned reads and writes.
+    fn supports_positioned_io(&self) -> bool {
+        true
     }
 
     /// Reads data from the device at the specified offset.

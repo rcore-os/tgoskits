@@ -59,6 +59,14 @@ fn flush_barrier_waits_for_prior_data_and_holds_later_data() {
             .enter_data_submissions(1, SubmissionAdmission::Blocking)
             .unwrap();
 
+        let (entered, waiting) = mpsc::channel();
+        let draining = entered.clone();
+        inner
+            .data_drain_waiters
+            .set_waiting_hook(move || draining.send(()).unwrap());
+        inner
+            .data_gate_waiters
+            .set_waiting_hook(move || entered.send(()).unwrap());
         let flush_inner = Arc::clone(&inner);
         let (flush_tx, flush_rx) = mpsc::channel();
         let flush_thread = thread::spawn(move || {
@@ -67,11 +75,8 @@ fn flush_barrier_waits_for_prior_data_and_holds_later_data() {
                 .unwrap();
             flush_tx.send(()).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !inner.lifecycle_gate.lock_irqsave().flush_active {
-            assert!(Instant::now() < deadline, "flush gate was not acquired");
-            thread::yield_now();
-        }
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(inner.lifecycle_gate.lock_irqsave().flush_active);
 
         let later_inner = Arc::clone(&inner);
         let (later_tx, later_rx) = mpsc::channel();
@@ -81,12 +86,13 @@ fn flush_barrier_waits_for_prior_data_and_holds_later_data() {
                 .unwrap();
             later_tx.send(()).unwrap();
         });
-        assert!(flush_rx.recv_timeout(Duration::from_millis(20)).is_err());
-        assert!(later_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(flush_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(later_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         inner.request_completed(prior_op);
         flush_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(later_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(later_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         inner.request_completed(RequestOp::Flush);
         later_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -125,7 +131,12 @@ fn flush_completion_wakes_every_blocked_data_submitter() {
 
     let (done_tx, done_rx) = mpsc::channel();
     let mut joins = Vec::new();
+    let (entered, waiting) = mpsc::channel();
     for _ in 0..3 {
+        let entered = entered.clone();
+        inner
+            .data_gate_waiters
+            .set_waiting_hook(move || entered.send(()).unwrap());
         let waiter = Arc::clone(&inner);
         let done_tx = done_tx.clone();
         joins.push(thread::spawn(move || {
@@ -134,16 +145,10 @@ fn flush_completion_wakes_every_blocked_data_submitter() {
                 .unwrap();
             done_tx.send(()).unwrap();
         }));
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
     }
     drop(done_tx);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while inner.data_gate_waiters.len() != 3 {
-        assert!(
-            Instant::now() < deadline,
-            "data submitters did not enter the barrier wait set"
-        );
-        thread::yield_now();
-    }
+    assert_eq!(inner.data_gate_waiters.len(), 3);
 
     inner.request_completed(RequestOp::Flush);
     for _ in 0..3 {

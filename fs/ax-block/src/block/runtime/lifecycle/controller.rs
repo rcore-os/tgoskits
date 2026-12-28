@@ -74,6 +74,10 @@ impl ControllerPort {
                 return Err(BlkError::Io);
             }
         }
+        #[cfg(test)]
+        if matches!(event, ControllerEvent::Shutdown) {
+            super::super::test_progress::checkpoint();
+        }
         loop {
             if let Some(result) = reply.result.lock_irqsave().take() {
                 return result;

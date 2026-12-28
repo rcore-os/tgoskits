@@ -22,7 +22,7 @@ use linux_raw_sys::{
 
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
 use crate::{
-    StarryError, StarryResult,
+    Errno, StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmMutPtr, VmPtr},
@@ -341,6 +341,20 @@ impl File {
 
     fn is_blocking(&self) -> bool {
         self.node_flags().contains(NodeFlags::BLOCKING)
+    }
+
+    /// Reject explicit offsets before checking access direction or importing
+    /// user buffers, as Linux does for nonseekable device descriptions.
+    pub(crate) fn validate_positioned_io(&self) -> StarryResult {
+        self.inner.access(FileFlags::empty())?;
+        if self
+            .device
+            .as_ref()
+            .is_some_and(|device| !device.driver.supports_positioned_io())
+        {
+            return Err(Errno::ESPIPE.into());
+        }
+        Ok(())
     }
 
     /// Runs a device's own wait ahead of a blocking read; O_NONBLOCK readers

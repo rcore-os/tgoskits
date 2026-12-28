@@ -1,4 +1,4 @@
-//! Version 4, pointer-free EFI configuration-table wire format.
+//! Version 5, pointer-free EFI configuration-table wire format.
 //! Producers and consumers must be rebuilt together. Earlier versions are rejected.
 use core::mem::size_of;
 
@@ -21,7 +21,7 @@ use crate::boot_resources::{
 ))]
 pub(crate) const HANDOFF_GUID: uefi::Guid = uefi::guid!("7b9fa931-a25b-d043-b13c-63435428c473");
 const MAGIC: u64 = 0x5342_4841_4e44_4f46;
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// Maximum number of memory-map regions carried by one handoff record.
 pub const MAX_REGIONS: usize = 128;
 
@@ -58,11 +58,44 @@ struct Header {
     size: u32,
 }
 
+/// Linear boot scanout descriptor. All zeroes mean no inherited output.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FirmwareDisplay {
+    pub(crate) base: u64,
+    pub(crate) length: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) stride: u32,
+    pub(crate) fourcc: u32,
+}
+impl FirmwareDisplay {
+    pub(crate) fn layout(self) -> Option<rdif_image_core::Scanout> {
+        use rdif_image_core::{FourCc, Scanout, Size};
+        if self.base == 0
+            || !self.base.is_multiple_of(4)
+            || self.base.checked_add(self.length).is_none()
+        {
+            return None;
+        }
+        Scanout::new(
+            Size {
+                width: self.width,
+                height: self.height,
+            },
+            self.stride as usize,
+            FourCc(self.fourcc),
+            usize::try_from(self.length).ok()?,
+        )
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
-/// Pointer-free version 4 handoff record stored in an EFI configuration table.
+/// Pointer-free version 5 handoff record stored in an EFI configuration table.
 pub struct HandoffRecord {
     header: Header,
+    pub(crate) display: FirmwareDisplay,
     // 0: firmware services are active; 1: inherited post-EBS reservations.
     boot_services_exited: u64,
     /// Page-aligned physical range of the target image.
@@ -110,6 +143,14 @@ impl HandoffRecord {
                 magic: MAGIC,
                 version: VERSION,
                 size: size_of::<Self>() as u32,
+            },
+            display: FirmwareDisplay {
+                base: 0,
+                length: 0,
+                width: 0,
+                height: 0,
+                stride: 0,
+                fourcc: 0,
             },
             boot_services_exited: 1,
             image: PhysicalRange::new(0, 0),
@@ -242,8 +283,12 @@ impl HandoffRecord {
     /// Returns [`HandoffError::UnsupportedVersion`] for an unknown protocol
     /// version and the corresponding handoff error for malformed data.
     pub fn validate(&self) -> Result<(), HandoffError> {
+        self.validate_with_map().map(|_| ())
+    }
+
+    fn validate_with_map(&self) -> Result<(&str, Option<super::memory::BootMap>), HandoffError> {
         validate_header(self.header)?;
-        self.cmdline()?;
+        let cmdline = self.cmdline()?;
         if !self.image.valid()
             || !self.image.start.is_multiple_of(4096)
             || !self.image.len.is_multiple_of(4096)
@@ -260,12 +305,13 @@ impl HandoffRecord {
                 .validate()?;
         }
         if self.boot_services_exited == 0 {
-            return if self.resource_count == 0
+            return if self.display == FirmwareDisplay::default()
+                && self.resource_count == 0
                 && self.allocation_count == 0
                 && self.memory_map_len == 0
                 && self.archive == PhysicalRange::default()
             {
-                Ok(())
+                Ok((cmdline, None))
             } else {
                 Err(HandoffError::InvalidProtocol)
             };
@@ -319,6 +365,17 @@ impl HandoffRecord {
         // BootMap checks the source intervals before projecting any ownership
         // changes. Check coverage against the original kinds, not the projection.
         let receiver = self.receiver_map(&[])?;
+        if self.display != FirmwareDisplay::default() {
+            let range = PhysicalRange::new(self.display.base, self.display.length);
+            if self.display.layout().is_none()
+                || !regions.iter().any(|r| {
+                    matches!(r.kind, memory_kind::RESERVED | memory_kind::MMIO)
+                        && r.range.contains(range)
+                })
+            {
+                return Err(HandoffError::InvalidProtocol);
+            }
+        }
         // The caller can execute inside an arena, but only BootData may back
         // a transferred allocation, including padding reclaimed with an archive.
         for (range, live) in resources
@@ -353,7 +410,7 @@ impl HandoffRecord {
         if receiver.len + 2 * resources.len() > MAX_REGIONS {
             return Err(HandoffError::InvalidProtocol);
         }
-        Ok(())
+        Ok((cmdline, Some(receiver)))
     }
 
     pub(crate) fn receiver_map(
@@ -390,6 +447,17 @@ impl HandoffRecord {
     /// allocation. After a valid header, its reported allocation must contain
     /// `size_of::<Self>()` readable, aligned bytes and stay immutable for `'a`.
     pub unsafe fn from_ptr<'a>(pointer: *const Self) -> Result<&'a Self, HandoffError> {
+        // SAFETY: the same allocation and lifetime requirements apply.
+        unsafe { Self::from_ptr_with_map(pointer) }.map(|(record, ..)| record)
+    }
+
+    /// Returns the validated command line and, for post-EBS records, the receiver map.
+    ///
+    /// # Safety
+    /// The pointer must satisfy the contract of `Self::from_ptr`.
+    pub(crate) unsafe fn from_ptr_with_map<'a>(
+        pointer: *const Self,
+    ) -> Result<(&'a Self, &'a str, Option<super::memory::BootMap>), HandoffError> {
         if pointer.is_null() || !(pointer as usize).is_multiple_of(core::mem::align_of::<Self>()) {
             return Err(HandoffError::InvalidProtocol);
         }
@@ -398,8 +466,8 @@ impl HandoffRecord {
         validate_header(header)?;
         // SAFETY: the caller guarantees the full allocation after header validation.
         let record = unsafe { &*pointer };
-        record.validate()?;
-        Ok(record)
+        let (cmdline, map) = record.validate_with_map()?;
+        Ok((record, cmdline, map))
     }
 }
 fn validate_header(header: Header) -> Result<(), HandoffError> {
@@ -439,6 +507,31 @@ mod tests {
         r
     }
     #[test]
+    fn inherited_scanout_requires_reserved_storage_and_valid_pitch() {
+        let mut r = record();
+        r.display = FirmwareDisplay {
+            base: 0x400000,
+            length: 4096,
+            width: 32,
+            height: 32,
+            stride: 128,
+            fourcc: rdif_image_core::FourCc::XRGB8888.0,
+        };
+        assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
+        r.memory_map_len = 2;
+        r.memory_map[1] = MemoryRegion {
+            range: PhysicalRange::new(0x400000, 4096),
+            kind: memory_kind::FREE,
+            reserved: 0,
+        };
+        assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
+        r.memory_map[1].kind = memory_kind::MMIO;
+        r.validate().unwrap();
+        r.display.stride = 124;
+        assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
+    }
+
+    #[test]
     fn validates_protocol_and_rejects_unknown_versions_and_unowned_bytes() {
         let mut r = record();
         assert!(r.validate().is_ok());
@@ -450,7 +543,7 @@ mod tests {
         r.memory_map[0].range.len = 4096;
         assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
         r.memory_map[0].range.len = 8192;
-        r.header.version = 3;
+        r.header.version = 4;
         assert_eq!(r.validate(), Err(HandoffError::UnsupportedVersion));
         r.header.version = VERSION;
         r.image.len = 8192;

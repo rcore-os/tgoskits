@@ -310,7 +310,7 @@ impl MappingPlan {
     }
 
     /// Checks the actual frozen translation, including aliases that share a root.
-    #[cfg(all(efi, not(target_arch = "loongarch64")))]
+    #[cfg(not(target_arch = "loongarch64"))]
     pub(crate) fn maps_range(
         &self,
         va: usize,
@@ -344,6 +344,21 @@ impl MappingPlan {
             }
         }
         false
+    }
+
+    /// Reuse the frozen EFI runtime aliases without making them global across CR3 switches.
+    #[cfg(all(target_arch = "x86_64", efi))]
+    pub(crate) fn runtime_aliases(&self) -> impl Iterator<Item = MapConfig<PteConfig>> + '_ {
+        WORKSPACE.requests.iter().filter_map(|request| {
+            let mut config = request.config;
+            if request.purpose != MappingPurpose::Memory(super::MemoryType::FirmwareRuntime)
+                || config.vaddr.as_usize() != super::__va(config.paddr.as_usize()) as usize
+            {
+                return None;
+            }
+            config.pte.global = false;
+            Some(config)
+        })
     }
 
     pub(crate) fn build(self) -> PagingResult<ArchPageTable<Ram>> {

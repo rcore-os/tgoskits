@@ -246,7 +246,32 @@ fn failed_finish_of_a_published_shrink_keeps_the_tail_zero_on_the_device() {
 /// blocks hold 0x5a, in single-block extents: each of its blocks is allocated
 /// between two blocks of a spacer file.
 fn fragmented_shared_file() -> (TestMount, InodeNumber, Vec<u8>) {
-    let mut mount = mounted_filesystem();
+    // Build the 650-extent layout once. Every fault scenario gets a private
+    // copy of the clean device and an independent journal and cache owner.
+    static FIXTURE: std::sync::OnceLock<(Vec<u8>, InodeNumber, Vec<u8>)> =
+        std::sync::OnceLock::new();
+    let (bytes, number, first) = FIXTURE.get_or_init(fragmented_device);
+    let mut mount = Ext4::mount(
+        MemoryDevice {
+            bytes: Arc::new(Mutex::new(bytes.clone())),
+        },
+        MountServices::new(TestClock, (), NoopObserver),
+        MountOptions::read_write(),
+    )
+    .unwrap();
+    mount.use_shared_device_cache().unwrap();
+    (mount, *number, first.clone())
+}
+
+fn fragmented_device() -> (Vec<u8>, InodeNumber, Vec<u8>) {
+    let device = formatted_device();
+    let bytes = device.bytes.clone();
+    let mut mount = Ext4::mount(
+        device,
+        MountServices::new(TestClock, (), NoopObserver),
+        MountOptions::read_write(),
+    )
+    .unwrap();
     let number = create_file(&mut mount);
     let spacer = mount
         .create_regular_file(
@@ -267,7 +292,13 @@ fn fragmented_shared_file() -> (TestMount, InodeNumber, Vec<u8>) {
         mount.write_inode(number, block * BLOCK, contents).unwrap();
         mount.write_inode(spacer, block * BLOCK, &filler).unwrap();
     }
-    (mount, number, first)
+    mount.unmount().unwrap();
+    drop(mount);
+    (
+        Arc::try_unwrap(bytes).unwrap().into_inner().unwrap(),
+        number,
+        first,
+    )
 }
 
 /// Checkpoints the journal and installs a smaller one in its place.
@@ -494,7 +525,7 @@ fn assert_power_loss_keeps(mount: &mut TestMount, number: InodeNumber, original:
 /// Mounts a copy of what has reached the device, as after a power loss: the
 /// journal replays what was committed, and nothing else survives.
 fn power_loss(mount: &mut TestMount) -> TestMount {
-    let blocks = 64 * 1024 * 1024 / BLOCK;
+    let blocks = DEVICE_BYTES as u64 / BLOCK;
     let mut bytes = alloc::vec![0; (blocks * BLOCK) as usize];
     mount
         .device

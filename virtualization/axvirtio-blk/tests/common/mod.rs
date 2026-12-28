@@ -11,8 +11,19 @@ use ax_sync::{
     spin::{SpinOps, SpinRequest, SpinState, SpinStorage},
 };
 
+std::thread_local! {
+    pub(crate) static NEXT_WAIT: std::cell::Cell<Option<(std::thread::Thread, std::sync::Arc<AtomicBool>)>> = const { std::cell::Cell::new(None) };
+}
+
 // SAFETY: this host process does not require kernel scheduling or IRQ rules.
-bind_host_mutex!(unsafe || {});
+// The one-shot callback only publishes the contention event and unparks
+// the observer. It never waits or re-enters the host mutex provider.
+bind_host_mutex!(unsafe || {
+    if let Some((observer, waiting)) = NEXT_WAIT.take() {
+        waiting.store(true, Ordering::Release);
+        observer.unpark();
+    }
+});
 
 struct HostSpinOps;
 

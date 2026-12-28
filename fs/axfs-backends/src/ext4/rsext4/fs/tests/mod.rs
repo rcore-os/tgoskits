@@ -25,7 +25,7 @@ mod sync_policy;
 mod write;
 mod writeback;
 
-const TEST_DEVICE_BYTES: usize = 64 * 1024 * 1024;
+const TEST_DEVICE_BYTES: usize = 24 * 1024 * 1024;
 const TEST_SECTOR_BYTES: usize = 512;
 
 #[derive(Clone)]
@@ -350,4 +350,40 @@ fn final_root_reference_releases_the_backing_device() {
         backing.upgrade().is_none(),
         "the final filesystem reference must release its backing device"
     );
+}
+
+#[test]
+fn root_preparation_grows_and_persists_the_available_extent() {
+    use ax_fs_ng::block_filesystem::BlockFilesystemGrower;
+
+    use crate::ext4::{Ext4Backend, prepare_root_growth};
+
+    let (storage, flushes) = formatted_test_storage();
+    // Extend the existing block group without requiring a second group.
+    let target = TEST_DEVICE_BYTES + 8 * rsext4::BLOCK_SIZE;
+    storage.lock().unwrap().resize(target, 0);
+    let device = SharedMemoryDevice {
+        storage,
+        flushes,
+        read_only: false,
+    };
+    let region = BlockRegion::from_num_blocks(device.num_blocks());
+    let prepared = Ext4Backend
+        .prepare(Box::new(device.clone()), region)
+        .unwrap();
+    let fs = prepared
+        .into_filesystem(
+            ax_fs_ng::filesystem_domain(),
+            ax_fs_ng::block_filesystem::page_cache_host(),
+        )
+        .unwrap();
+    let stats = fs.stat().unwrap();
+    assert_eq!(stats.blocks * u64::from(stats.block_size), target as u64);
+    fs.shutdown().unwrap();
+    drop(fs);
+
+    // Reopen without executing the growth policy a second time.
+    let reopened = prepare_root_growth(Box::new(device), region).unwrap();
+    assert_eq!(reopened.statfs().total_blocks, stats.blocks);
+    reopened.publish().unwrap().unmount().unwrap();
 }

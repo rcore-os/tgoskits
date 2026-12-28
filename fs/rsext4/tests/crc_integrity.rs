@@ -749,8 +749,9 @@ fn axfs_ng_sync_order_preserves_inode_bitmap_across_remount() {
     mkfs(&mut first_dev).expect("mkfs failed");
     let mut fs = Ext4FileSystem::mount(&mut first_dev).expect("mount failed");
 
+    // Cross a bitmap byte boundary on each side of the remount.
     let mut seen = BTreeSet::new();
-    for idx in 0..256 {
+    for idx in 0..9 {
         let path = format!("/before-{idx}");
         mkfile(&mut first_dev, &mut fs, &path, Some(b"x"), None).expect("mkfile before failed");
         let file = get_file_inode(&mut fs, &mut first_dev, &path)
@@ -775,7 +776,7 @@ fn axfs_ng_sync_order_preserves_inode_bitmap_across_remount() {
     let mut fs =
         Ext4FileSystem::mount(&mut remount_dev).expect("mount after axfs-ng order sync failed");
 
-    for idx in 0..256 {
+    for idx in 0..9 {
         let path = format!("/after-{idx}");
         mkfile(&mut remount_dev, &mut fs, &path, Some(b"y"), None).expect("mkfile after failed");
         let file = get_file_inode(&mut fs, &mut remount_dev, &path)

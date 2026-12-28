@@ -48,6 +48,20 @@ impl<const N: usize> BootMap<N> {
         }
         Ok(map)
     }
+    /// Checks contiguous coverage on a coalesced map, including physical zero.
+    #[cfg(any(test, all(target_arch = "x86_64", efi, not(target_os = "uefi"))))]
+    pub(crate) fn contains_kind(&self, start: u64, len: u64, kind: u32) -> bool {
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        len != 0
+            && self.regions[..self.len].iter().any(|region| {
+                region.kind == kind
+                    && region.range.start <= start
+                    && region.range.end().is_some_and(|limit| end <= limit)
+            })
+    }
+
     fn push(&mut self, region: MemoryRegion) -> Result<(), HandoffError> {
         if region.range.len == 0 {
             return Ok(());
@@ -157,6 +171,34 @@ mod tests {
     use memory_kind::{BOOT_DATA, RECLAIMABLE};
 
     use super::*;
+
+    #[test]
+    fn warm_reserved_ranges_cover_contiguous_pages() {
+        let region = |start, len, kind| MemoryRegion {
+            range: PhysicalRange::new(start, len),
+            kind,
+            ..MemoryRegion::default()
+        };
+        let mut record = crate::handoff::protocol::HandoffRecord::empty();
+        record.memory_map[..5].copy_from_slice(&[
+            region(0x1000, 0x1000, memory_kind::RESERVED),
+            region(0, 0x1000, memory_kind::RESERVED),
+            region(0x2000, 0x1000, memory_kind::FREE),
+            region(0x4000, 0x1000, RESERVED),
+            region(0x6000, 0x1000, RESERVED),
+        ]);
+        record.memory_map_len = 5;
+        let map = record.receiver_map(&[]).unwrap();
+
+        assert_eq!(map.len, 4);
+        assert!(map.contains_kind(0, 0x2000, RESERVED));
+        assert!(map.contains_kind(0x800, 0x1800, RESERVED));
+        assert!(map.contains_kind(0x2000, 0x1000, FREE));
+        assert!(!map.contains_kind(0x1000, 0x1001, RESERVED));
+        assert!(!map.contains_kind(0x4000, 0x3000, RESERVED));
+        assert!(!map.contains_kind(0x1000, 0, RESERVED));
+        assert!(!map.contains_kind(0x1000, u64::MAX, RESERVED));
+    }
 
     #[test]
     fn initramfs_reclaim_only_marks_pages_within_the_boot_archive_free() {

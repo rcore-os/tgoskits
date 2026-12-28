@@ -3,6 +3,19 @@
 核对热入口 ELF 时，检查 `Someboot` note 的名称、机器类型和入口偏移。名称含结尾零字节共 9 字节，不按目标操作系统名识别。
 接收端的链接基址为 `0xffff_ffff_8000_0000`，与加载端地址无关。RISC-V64 不接受搬迁后的低地址恒等映射镜像，否则目标映射会与原有物理内存直接映射冲突。
 
+## x86_64 ACPI 热启动入口
+
+someboot 的最终 ELF 导出 `x86_64_warm_entry` 符号。可信加载器须已验证重定位和映射，并在单核、关闭本地中断、恒等映射和 SysV `RSP % 16 == 8` 条件下进入。
+`arch/x86_64/head.rs` 的冷、热入口共用重定位循环，进入 Rust 前清除 DF。热入口保留 RDI 和 RSI。
+`arch/x86_64/entry.rs` 负责 CPU 初始化和启动编排，`handoff/received/x86_64.rs` 校验并发布接收状态，`handoff/received/takeover.rs` 恢复内存图并在接管时回收旧页。
+RDI 为有效 post-EBS v4 且 `resource_count=0` 的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
+record、栈和全部 ACPI 表位于 RESERVED 区域。空或无效记录直接拒绝，不退回冷启动。
+RSDP 的 OEM ID 含非 UTF-8 字节时仍可热启动，但前 20 字节和完整 36 字节的校验和必须分别为零。
+RSDP 与 XSDT 的保留区、签名、长度和 XSDT 校验和检查仍然生效。
+接收端在完成新栈、页表、异常向量及 CPU 本地区域接管后，才通过 `complete_boot_takeover()` 将
+`BootReclaimable` 转给分配器。冷启动跳过该步骤。固件保留区、MMIO、新镜像与当前初始内存盘均不得提前释放。
+`boot_memory_takeover` 只统计移交的物理区间，分配器可用量还需在用户态核实。
+
 ## StarryNixOS 块根初始化入口
 
 `apps/starry/nixos/flake.nix` 的 `mkRootfs` 生成 `/init` 链接；块根默认候选
@@ -23,6 +36,14 @@ UEFI load options 时读取该文件。排查候选入口 panic 时先检查实�
 复用已有工作区时，为容器指定独立的 `CARGO_TARGET_DIR`。宿主构建脚本
 可能依赖 `/lib64/ld-linux-x86-64.so.2`；在 Nix 容器中复用这些产物会报
 文件存在却无法执行的 `No such file or directory`。
+
+## x86_64 UEFI 运行时地址转换
+
+天虹 D3 的 axloader 返回 `ready_to_handoff` 后，若串口一直没有内核输出，先区分 EFI 入口、`ExitBootServices` 和 `SetVirtualAddressMap` 三个阶段。固件的 `ConOut` 可能只显示在屏幕上。已确认进入内核后，可在 `platforms/someboot/src/arch/x86_64/efi/transition.rs` 的 `finish_firmware_handoff` 调用前后对照执行进度。
+
+D3 固件在 `SetVirtualAddressMap` 返回前就需要访问转换后的地址。每次获取 EFI 内存图时，`Transition::plan` 根据 `MappingPlan::runtime_aliases` 计算页表空间，只选用 EFI 常规内存与内核空闲区的交集。内存图键过期时一并丢弃本轮计划。若入口时 CR4.LA57 已置位或固件根页表位于物理地址零，返回 `UNSUPPORTED`。
+
+退出启动服务后，启动核屏蔽本地中断，借用固件四级页表的低半区。高半区只映射 EFI 运行时区域，沿用最终映射的权限和缓存属性，并清除全局位。转换完成后恢复固件 CR3，刷新 TLB，解除对低半区的借用，再释放过渡页表。等最终页表生效后再使用转换后的运行时指针。复验时使用 x86_64 UEFI QEMU 和 D3 冷启动，确认 ArceOS 实际输出 `Hello, world!`。
 
 ## axloader x86_64 UEFI OTA 与恢复
 
@@ -488,9 +509,9 @@ BUSY/TXFF，且 entry/exit 仍增长，先核对重复初始化及发送使能�
 地址重绑重新初始化硬件。不要通过增加 timeout、丢弃输出或降低 vCPU 负载
 处理这一所有权错误，也不要在 SCTLR.M 开启到重定位之间新增串口探针。
 
-## AArch64 Linux Image 装载范围
+## AArch64 与 RISC-V 64 Linux Image 装载范围
 
-AArch64 的 `_head` 必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux arm64 kexec 把 initrd 放在 `kernel + image_size`；若该字段像基线一样止于 `_edata`，initrd 会落入新内核的 BSS 或启动栈，接收端在建立内存图时冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段位于 `platforms/someboot/src/arch/aarch64/head.rs`，与 Linux `arch/arm64/kernel/image.h` 的 `_end - _text` 内核大小约定一致。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` 自动校验该头部契约。
+AArch64 与 RISC-V 64 的 `_head` 都必须用 `__kernel_code_end - _head` 填写 Linux `Image` 头的 `image_size`，让内核段覆盖 `.bss`、CPU0 启动栈和页对齐末端。Linux `kexec_file_load` 以及遵循 AArch64/RISC-V Image 引导协议的装载器会把 initrd / DTB 放在 `kernel + image_size` 之后；若该字段像旧基线一样止于 `__kernel_load_end`（`_edata`），initrd 或 DTB 会落入新内核的 BSS 或启动栈，在清零 `.bss` 或建立内存图时发生冲突。`__kernel_code_end` 由 `platforms/someboot/src/ld/bss.ld` 在 `.bss` 的 CPU0 栈和页对齐之后定义，字段分别位于 `platforms/someboot/src/arch/aarch64/head.rs` 与 `platforms/someboot/src/arch/riscv64/entry.rs`，分别与 Linux AArch64 `_end - _text` 及 RISC-V `_end - _start` 内核大小约定一致。主 CI 通过 `platforms/someboot/tests/direct_boot_handoff_contract.rs` 与 `scripts/axbuild/src/starry/build.rs` 中的 `validate_aarch64_image_artifact()` / `validate_riscv_image_artifact()` 自动校验该头部契约。
 
 ## GICv3 ITS 挂起表
 
@@ -508,7 +529,7 @@ SMP4、ITS、NVMe 测试停滞时，先采样各核调用栈和实际中断标�
 
 原生 EFI 入口在 `SetVirtualAddressMap` 成功后通过内核 DMW 发布 EFI 系统表，并归一化仍有效的表存储指针。EFI 函数入口沿用固件转换所得地址。StarryOS 的 LoongArch `qemu/openrc` 在内核初始化时调用 EFI `GetTime`，可用于验证离开固件恒等映射后仍能读取运行时服务表。
 
-LoongArch 固件通过硬件 DMW 访问缓存 RAM 和设备窗口。DMW 按窗口选择缓存类型和特权级，访问时绕过页表。清单中的 RO、XP 和 `no-map` 约束软件创建的映射与分配，无法为整个 DMW 提供逐页访问保护。发布 v4 继承记录时，将缓存固件运行时 RAM 编码为 `RESERVED`，将设备窗口编码为 `MMIO`。两类区间继续排除在回收分配之外。接收端通过保留的 DTB 重新应用 `no-map`。排查 `efi_handoff_seal_failed` 时，在串口按顺序确认 `ready_to_handoff`、`runtime_handoff_devices_stopped` 和目标内核输出，并检查运行时描述符能否保留原有 DMW 缓存策略。
+LoongArch 固件通过硬件 DMW 访问缓存 RAM 和设备窗口。DMW 按窗口选择缓存类型和特权级，访问时绕过页表。清单中的 RO、XP 和 `no-map` 约束软件创建的映射与分配，无法为整个 DMW 提供逐页访问保护。发布 v5 继承记录时，将缓存固件运行时 RAM 编码为 `RESERVED`，将设备窗口编码为 `MMIO`。两类区间继续排除在回收分配之外。接收端通过保留的 DTB 重新应用 `no-map`。排查 `efi_handoff_seal_failed` 时，在串口按顺序确认 `ready_to_handoff`、`runtime_handoff_devices_stopped` 和目标内核输出，并检查运行时描述符能否保留原有 DMW 缓存策略。
 
 ## Banana Pi BPI-SM10（K3）
 
@@ -855,6 +876,8 @@ AxVM 的 `vcpu_runtime` 在 `Jumping to main entry point` 后没有运行时输�
 
 ## QEMU 调试模式
 
+排查内核启动时，StarryOS 默认行号表支持源码定位。需要查看类型和变量时，用 `cargo xtask starry build --arch <arch> --debug` 生成完整调试信息。复现只出现在优化构建中的问题时，在 Build Config 的 `[env]` 中设置 `DWARF = "y"`，保持原优化级别。GDB 必须加载与本次启动匹配的 ELF。
+
 ### 测试资产 prebuild 的 system emulator
 
 无 qemu-user 时，`scripts/axbuild` 使用 `LinuxQemuSpec` 选择目标
@@ -1008,7 +1031,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 - 目标退出 Boot Services 后的虚拟地址图不能假设只有 32 项；保留 descriptor stride、version 和尾随字节，避免早期堆分配。
 - `Exiting UEFI boot services...` 是视频 ConOut 关闭前的最后输出。3A6000 ArceOS 板测通过 HTTP job cmdline 传入 `earlycon=ns16550,mmio,0x1fe001e0`，让目标早期日志进入同一 UART；不能依赖 USB loader 的 cmdline 自动继承，也不猜测 console 或 guest selector。
 
-- 公共启动资源位于 `someboot::boot_resources`，交接描述、v4 协议和应用元数据位于
+- 公共启动资源位于 `someboot::boot_resources`，交接描述、v5 协议和应用元数据位于
   `someboot::handoff`。`boot-resources` 可独立于交接、网络和 OTA 使用；
   `efi-handoff = ["efi", "boot-resources"]` 只开启交接生产。普通 EFI 消费随构建脚本
   派生的 `cfg(efi)`，不能替换成 `feature = "efi"` 或依赖生产端。旧 `efi-loader`、
@@ -1039,12 +1062,12 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   固件文件读取使用固件分配的单页缓冲，再 CPU 复制至内核直接映射；不要把内核
   虚拟地址交给固件 DMA。首个 A.EFI 必须保存原始文件，不能保存已修改的运行数据段，
   否则失败 trial 回滚时稳定槽可能无法重新执行。
-- `handoff::protocol::HandoffRecord` v4 沿用 GUID
+- `handoff::protocol::HandoffRecord` v5 沿用 GUID
   `7b9fa931-a25b-d043-b13c-63435428c473`，不包含固定池或 OTA 槽字段。固件活动模式
   不替换内存图；继承模式要求资源由保留的启动内存覆盖，目标及
   initramfs 位于显式存活分配内且不覆盖不可变前缀。调用方镜像可以占用资源池的空余容量；
   `HandoffRecord::validate()` 要求整个存活分配（含归档填充页）由原图的 `BootData` 覆盖，
-  且不能与 `caller_image` 重叠。v3 通过版本和大小拒绝，v2 旧 GUID
+  且不能与 `caller_image` 重叠。v3 和 v4 通过版本和大小拒绝，v2 旧 GUID
   继续明确拒绝。生产者、
   目标与 A/B 槽必须一起重建。`handoff/received/loongarch64.rs` 将完整记录复制，
   并由 `handoff/received` 保存元数据；内存图恢复属于交接消费，`boot_payload` 仅管理 initramfs。
@@ -1083,7 +1106,7 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   `ax_hal::boot::boot_resources::snapshot()` 一次取得资源和存活分配记录。
   设备停稳、IRQ 和抢占关闭后，`ExecutionSnapshot` 由 ax-mm 的只读表帧遍历、栈与 TLS
   所有者形成，须包含根表跨度和全部中间表帧。someboot 的 `SealedHandoff::publish` 投影内存图并
-  无分配地发布 v4 记录，随后由 someboot 调用目标 EFI 入口。目标返回时 `SealedHandoff` 先清除
+  无分配地发布 v5 记录，随后由 someboot 调用目标 EFI 入口。目标返回时 `SealedHandoff` 先清除
   记录，再释放归档和租约。
   `BootData` 是本阶段启动占用，`BootReclaimable` 是旧上下文待回收内存，均不能供 early allocator 使用。
   目标在 `axplat-dyn::boot::main` 绑定 CPU-local 后、`call_main` 前调用 `complete_boot_takeover`，
@@ -1509,3 +1532,19 @@ QEMU 或实际分配到低地址作为替代证明。见
 普通 RAM 或固件表。验证要覆盖 EL1 和 EL2 SMP、EFI 与设备树启动、晚启动次核
 首次访问每 CPU 数据；`POST_PAGING` 发布旧启动根退役只是一项前提，不替代后续
 跨核失效确认。
+
+## 启动显示交接
+
+启用 `ax-runtime/boot-splash` 后，先核对最终目标的 `AX_BOOT_PRODUCT`、固件输出和启动参数。
+`splash=off` 只关闭绘制，不能授权释放扫描内存。原生 EFI 在退出启动服务前读取 GOP，
+DT 从 `/chosen` 获取 simple-framebuffer。核对最终候选内存图、no-map、实际启动页表和像素格式，
+只有覆盖与缓存策略一致时才能在主核写屏。跨映像交接双方使用同一 v5 记录，回滚时同步恢复。
+首帧在设备探测前结束借用，VirtIO 探测可重置设备。结合串口和连续画面分别判断固件帧、
+驱动首次绑定和应用接管，不能仅凭提交成功认定屏幕没有黑屏。
+
+### 启动资源和本地终端
+
+- 早期画面读取首段未压缩的 newc。用 `cargo xtask image pack-boot-assets THEME boot-assets.cpio` 生成，再用 `cargo xtask image compose-initramfs boot-assets.cpio ROOT OUTPUT` 拼接，保持原根归档和后续符号归档顺序。不能把整个组合再次压缩。
+- 直接 EFI 启动可以传 `splash.assets=esp` 并提供 `\EFI\BOOT\boot-assets.cpio`。LoadFile2 已交付 initrd 时由加载器组合，固件不插入 ESP 文件。核对串口的 external assets 字节数、首帧和原生帧，再核对根选择。测试坏包、没有显示器和禁用画面的分支。
+- `local-terminal` 需要可用的运行期显示和键盘。UEFI 下用标准 VGA 和 virtio-keyboard 检查 `Firmware framebuffer active`，再用 virtio-vga 和原生驱动检查 `native frame committed`。ArceOS Shell 的原生路径另开 `native-gpu`，Axvisor 固件路径显式开 `host-firmware` 并排除直通。检查本地键盘和独立串口。
+- 原生探测前必须结束早期借用。控制器复位前声明冲突，归属未知按冲突处理。已撤销的固件地址不能在探测失败后再用。无原生驱动时逐页核对新映射的物理地址、写权限和缓存属性，验证主平面恢复和脏行刷新。详见 `docs/design/early-display.md`。

@@ -55,8 +55,18 @@ macro_rules! def_test_sched {
                     scheduler.add_task(t.clone());
                 }
                 assert_eq!(scheduler.len(), NUM_TASKS);
-                assert!(scheduler.remove_task(&tasks[3]).is_some());
+                let removed = scheduler.remove_task(&tasks[3]).unwrap();
+                assert!(Arc::ptr_eq(&removed, &tasks[3]));
                 assert_eq!(scheduler.len(), NUM_TASKS - 1);
+                for task in tasks
+                    .iter()
+                    .rev()
+                    .filter(|task| !Arc::ptr_eq(task, &removed))
+                {
+                    assert!(Arc::ptr_eq(&scheduler.remove_task(task).unwrap(), task));
+                }
+                assert!(scheduler.is_empty());
+                assert!(scheduler.pick_next_task().is_none());
             }
 
             #[test]
@@ -72,31 +82,6 @@ macro_rules! def_test_sched {
                 assert_eq!(*stolen.inner(), 3);
                 assert_eq!(scheduler.len(), 4);
                 assert!(scheduler.pick_stealable_task(|v| *v == 3).is_none());
-            }
-
-            #[test]
-            fn bench_remove() {
-                const NUM_TASKS: usize = 10_000;
-
-                let mut scheduler = <$scheduler>::new();
-                let mut tasks = Vec::new();
-                for i in 0..NUM_TASKS {
-                    let t = Arc::new(<$task>::new(i));
-                    tasks.push(t.clone());
-                    scheduler.add_task(t);
-                }
-
-                let t0 = std::time::Instant::now();
-                for i in (0..NUM_TASKS).rev() {
-                    let t = scheduler.remove_task(&tasks[i]).unwrap();
-                    assert_eq!(*t.inner(), i);
-                }
-                let t1 = std::time::Instant::now();
-                println!(
-                    "  {}: task remove speed: {:?}/task",
-                    stringify!($scheduler),
-                    (t1 - t0) / (NUM_TASKS as u32)
-                );
             }
         }
     };

@@ -64,6 +64,7 @@ struct MockInner {
     fail_set_enabled: Mutex<Vec<(usize, Option<usize>, bool)>>,
     fail_set_affinity: AtomicBool,
     remote_calls: AtomicUsize,
+    dispatch_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -277,6 +278,13 @@ impl IrqOps for MockOps {
             return Err(IrqError::Unsupported);
         }
         Ok(false)
+    }
+
+    fn wait_for_dispatch(&self) {
+        if let Some(entered) = self.inner.dispatch_wait.lock().unwrap().take() {
+            entered.send(()).unwrap();
+        }
+        self.relax();
     }
 
     fn relax(&self) {
@@ -969,7 +977,10 @@ fn free_waits_for_inflight_dispatch_and_detaches_action() {
         calls: AtomicUsize,
     }
 
-    let registry = Arc::new(Registry::new(MockOps::with_cpus(1)));
+    let ops = MockOps::with_cpus(1);
+    let (entered, waiting) = std::sync::mpsc::channel();
+    *ops.inner.dispatch_wait.lock().unwrap() = Some(entered);
+    let registry = Arc::new(Registry::new(ops));
     let blocker = Arc::new(Blocker {
         entered: Arc::new(Barrier::new(2)),
         release: Arc::new(Barrier::new(2)),
@@ -997,12 +1008,12 @@ fn free_waits_for_inflight_dispatch_and_detaches_action() {
     let free_registry = registry.clone();
     let free_thread = thread::spawn(move || free_registry.free(handle));
 
-    thread::sleep(std::time::Duration::from_millis(30));
-    assert!(!free_thread.is_finished());
+    let observed = waiting.recv_timeout(Duration::from_secs(2));
 
     blocker.release.wait();
     assert!(dispatch_thread.join().unwrap().handled);
     free_thread.join().unwrap().unwrap();
+    observed.expect("must wait for the in-flight dispatch before returning");
 
     let outcome = registry.dispatch(irq(11), CpuId(0), IrqOrigin::Kernel);
     assert!(!outcome.handled);
@@ -1061,7 +1072,10 @@ fn synchronize_waits_for_inflight_dispatch() {
         release: Arc<Barrier>,
     }
 
-    let registry = Arc::new(Registry::new(MockOps::with_cpus(1)));
+    let ops = MockOps::with_cpus(1);
+    let (entered, waiting) = std::sync::mpsc::channel();
+    *ops.inner.dispatch_wait.lock().unwrap() = Some(entered);
+    let registry = Arc::new(Registry::new(ops));
     let blocker = Arc::new(Blocker {
         entered: Arc::new(Barrier::new(2)),
         release: Arc::new(Barrier::new(2)),
@@ -1085,12 +1099,12 @@ fn synchronize_waits_for_inflight_dispatch() {
 
     let sync_registry = registry.clone();
     let sync_thread = thread::spawn(move || sync_registry.synchronize(handle));
-    thread::sleep(std::time::Duration::from_millis(30));
-    assert!(!sync_thread.is_finished());
+    let observed = waiting.recv_timeout(Duration::from_secs(2));
 
     blocker.release.wait();
     dispatch_thread.join().unwrap();
     sync_thread.join().unwrap().unwrap();
+    observed.expect("must wait for the in-flight dispatch before returning");
 }
 
 #[test]

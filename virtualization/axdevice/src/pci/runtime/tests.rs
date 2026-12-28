@@ -1,6 +1,6 @@
 use alloc::{sync::Weak, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 
 use ax_sync::RawSpinLock;
 use axdevice_base::{
@@ -35,8 +35,7 @@ struct FailingDeassertSink {
 }
 
 struct BlockingWithdrawalFunction {
-    started: AtomicBool,
-    release: AtomicBool,
+    pause: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
     withdrawals: AtomicUsize,
 }
 
@@ -82,9 +81,13 @@ impl PciFunction for BlockingWithdrawalFunction {
     }
 
     fn withdraw_irq(&self, _permit: &mut EndpointIrqTransitionPermit) -> DeviceResult {
-        self.started.store(true, Ordering::Release);
-        while !self.release.load(Ordering::Acquire) {
-            std::thread::yield_now();
+        if let Some((started, release)) = &self.pause {
+            started.send(()).unwrap();
+            release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
         }
         self.withdrawals.fetch_add(1, Ordering::Relaxed);
         Ok(())

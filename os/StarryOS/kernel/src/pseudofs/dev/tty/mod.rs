@@ -1,3 +1,5 @@
+#[cfg(feature = "local-terminal")]
+pub(crate) mod local;
 mod ptm;
 mod pts;
 mod pty;
@@ -58,6 +60,13 @@ struct BoundTty<R, W> {
 }
 
 pub(crate) fn terminal_device(term: &(dyn Any + Send + Sync)) -> Option<TerminalDevice> {
+    #[cfg(feature = "local-terminal")]
+    if let Some(bound) = term.downcast_ref::<BoundTty<local::Reader, local::Writer>>() {
+        return Some(TerminalDevice::Path(format!(
+            "/dev/tty{}",
+            bound.tty.writer.number()
+        )));
+    }
     if let Some(bound) = term.downcast_ref::<BoundTty<pty::PtyReader, pty::PtyWriter>>() {
         bound.location.clone().map_or_else(
             || {
@@ -246,6 +255,10 @@ fn caller_view(current: &crate::task::UserTaskRef) -> PidView {
 }
 
 impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
+    fn supports_positioned_io(&self) -> bool {
+        false
+    }
+
     fn open(&self, _exclusive: bool) -> VfsResult<()> {
         // The writer accounts for the open before the count moves: a pty refuses
         // an open whose peer is already gone, and a refused open must not count.
@@ -493,6 +506,9 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         }
                     }
                 }
+                #[cfg(feature = "local-terminal")]
+                _ => return self.writer.device_ioctl(current, cmd, arg),
+                #[cfg(not(feature = "local-terminal"))]
                 _ => return Err(StarryError::NotATty),
             }
             Ok(0)

@@ -49,8 +49,7 @@ pub(crate) use info::{
     append_cargo_rustflags_with_files, env_truthy, into_prepared_no_std_cargo_config_with_metadata,
     into_prepared_no_std_cargo_config_with_metadata_and_defaults,
     into_prepared_std_cargo_config_with_metadata, package_enables_mmu, resolve_c_app_features,
-    resolve_std_cargo_config, resolved_std_build_features, toolchain_rustflags, validate_feature,
-    validate_features,
+    resolve_std_cargo_config, resolved_std_build_features, validate_feature, validate_features,
 };
 use info::{PIE_TARGET_DIR, STD_TARGET_DIR, TARGET_JSON_ROOT};
 #[cfg(test)]
@@ -63,6 +62,11 @@ pub(crate) use platform::{
 };
 pub(crate) use std_build::std_check_target_for;
 use std_build::*;
+
+/// Restore full debug information only for the requested child Cargo build.
+pub(crate) fn enable_dev_debuginfo(args: &mut Vec<String>) {
+    args.extend(["--config".into(), "profile.dev.debug=2".into()]);
+}
 
 #[cfg(test)]
 mod tests;

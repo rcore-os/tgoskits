@@ -48,6 +48,9 @@ target = "x86_64-unknown-uefi"
 features = ["boot-resources"]
 
 [features]
+boot-artifact-tests = []
+host-firmware = ["boot-display"]
+boot-display = []
 efi = ["dep:efi-boot", "dep:uefi", "dep:uefi-raw"]
 boot-resources = []
 test-fixtures = []
@@ -70,6 +73,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [dependencies]
+ax-newc.workspace = true
+rdif-image-core.workspace = true
 thiserror.workspace = true
 log.workspace = true
 
@@ -147,3 +152,19 @@ libc.workspace = true
 [target.'cfg(all(not(target_os = "uefi"), not(target_arch = "riscv32")))'.dependencies]
 acpi.workspace = true
 bit_field.workspace = true
+
+[[test]]
+name = "aarch64_efi_handoff_contract"
+required-features = ["boot-artifact-tests"]
+
+[[test]]
+name = "direct_boot_handoff_contract"
+required-features = ["boot-artifact-tests"]
+
+[[test]]
+name = "native_uefi_library_contract"
+required-features = ["boot-artifact-tests"]
+
+[[test]]
+name = "x86_relocation_contract"
+required-features = ["boot-artifact-tests"]

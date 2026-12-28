@@ -22,6 +22,8 @@ targets = [
 ]
 
 [features]
+local-terminal = ["boot-splash","ax-runtime/local-terminal"]
+boot-splash = ["ax-runtime/boot-splash-handoff"]
 default = ["dynamic_debug"]
 dev-log = []
 ext4 = ["ax-runtime/ext4fs"]
@@ -158,7 +160,7 @@ ax-task.workspace = true
 rand = { version = "0.10", default-features = false, features = ["alloc", "chacha"] }
 ringbuf = { workspace = true, features = ["alloc"] }
 scope-local = { workspace = true }
-sha2 = { version = "0.10", default-features = false }
+sha2.workspace = true
 slab.workspace = true
 starry-signal = { workspace = true }
 zeroize = { workspace = true }
@@ -214,6 +216,10 @@ required-features = ["axtest"]
 
 [package.metadata.axtest]
 runtime = "starry"
+
+# LLVM cannot lower the unoptimized SIMD backend on soft-float x86_64.
+[target.'cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))'.dependencies]
+sha2 = { workspace = true, features = ["force-soft"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86 = "0.52"

@@ -204,28 +204,27 @@ fn irq_drain_refreshes_hctx_queue_capabilities() {
     let counters = Arc::new(QueueCounters::default());
     let initialized = Arc::new(AtomicBool::new(false));
     let observer: Arc<dyn HctxObserver> = Arc::new(TestObserver::default());
-    let controller: Arc<dyn ControllerEventPort> = Arc::new(TestControllerPort::default());
+    let controller = Arc::new(TestControllerPort::default());
     let queue = CapabilityRefreshQueue {
         counters: Arc::clone(&counters),
         initialized: Arc::clone(&initialized),
     };
-    let hctx = Hctx::start(Box::new(queue), 0, Arc::downgrade(&observer), controller).unwrap();
+    let hctx = Hctx::start(
+        Box::new(queue),
+        0,
+        Arc::downgrade(&observer),
+        controller.clone(),
+    )
+    .unwrap();
 
     let initial = hctx.info();
     assert!(!initial.limits.supports_flush);
     assert_eq!(initial.limits.max_blocks_per_request, 256);
 
-    let mut action = queue_zero_action(&hctx);
+    let mut action = queue_zero_action_with_handler(&hctx, Box::new(QueueZeroControlIrq));
     assert_eq!(action.run(), crate::os::BlockIrqOutcome::Wake);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !hctx.info().limits.supports_flush {
-        assert!(
-            Instant::now() < deadline,
-            "maintenance task did not publish identified queue capabilities"
-        );
-        thread::yield_now();
-    }
-
+    // IRQ and rearm are posted after publishing the refreshed limits.
+    controller.posted.wait_for(2);
     let refreshed = hctx.info();
     assert_eq!(counters.drained.load(Ordering::Acquire), 1);
     assert!(refreshed.limits.supports_flush);
@@ -261,14 +260,7 @@ fn terminal_irq_drain_failure_does_not_advance_controller_or_rearm() {
     let mut action = queue_zero_action_with_handler(&hctx, Box::new(QueueZeroControlIrq));
     assert_eq!(action.run(), crate::os::BlockIrqOutcome::Wake);
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while observer.failed.load(Ordering::Acquire) != 1 {
-        assert!(
-            Instant::now() < deadline,
-            "terminal queue failure did not stop the hctx"
-        );
-        thread::yield_now();
-    }
+    observer.failed.wait_for(1);
     hctx.stop().unwrap();
 
     assert_eq!(counters.drained.load(Ordering::Acquire), 1);
@@ -282,6 +274,7 @@ fn terminal_irq_drain_failure_does_not_advance_controller_or_rearm() {
 
 #[test]
 fn missing_irq_times_out_without_completion_drain() {
+    let _clock = crate::os::task::advance_on_timeout();
     crate::os::task::install_test_runtime_ops();
     let counters = Arc::new(QueueCounters::default());
     let observer = Arc::new(TestObserver::default());
@@ -313,7 +306,7 @@ fn missing_irq_times_out_without_completion_drain() {
     );
     assert_eq!(counters.drained.load(Ordering::Acquire), 0);
     assert_eq!(counters.shutdown.load(Ordering::Acquire), 1);
-    assert_eq!(observer.failed.load(Ordering::Acquire), 1);
+    assert_eq!(observer.failed.get(), 1);
     assert!(
         controller
             .events

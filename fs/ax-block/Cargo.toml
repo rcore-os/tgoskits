@@ -7,6 +7,7 @@ repository = "https://github.com/rcore-os/tgoskits"
 description = "Portable physical block runtime, coherent cache and volume layout"
 
 [features]
+host-image-tests = ["host-test"]
 cache = ["dep:bitflags", "dep:hashbrown"]
 write-zeroes = ["cache"]
 reclaim = ["cache"]
@@ -47,3 +48,6 @@ ax-atomic = { workspace = true, features = ["fallback"] }
 [target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
 ax-atomic.workspace = true
 
+[[test]]
+name = "partition_growth"
+required-features = ["host-image-tests"]

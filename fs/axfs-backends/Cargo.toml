@@ -7,6 +7,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+host-image-tests = ["host-test"]
 default = []
 memory = ["ax-fs-ng/native-resident", "dep:axfs-ramfs", "dep:ax-fs-ng", "dep:axfs-ng-vfs"]
 fat = ["dep:ax-block", "ax-fs-ng/native-block", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:chrono", "dep:fatfs", "dep:log", "dep:slab"]

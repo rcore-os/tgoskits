@@ -45,6 +45,9 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     #[cfg(not(target_arch = "riscv32"))]
     crate::kmod::init_kmod();
 
+    #[cfg(feature = "boot-splash")]
+    ax_runtime::finish_boot_display();
+
     // DRM uses the same Starry task, fd, user-memory and eventfd services
     // regardless of which GPU backend owns the device.
     #[cfg(not(target_arch = "riscv32"))]

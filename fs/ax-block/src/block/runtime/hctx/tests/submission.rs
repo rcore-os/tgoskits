@@ -196,9 +196,9 @@ fn out_of_order_irq_completions_reach_the_right_subscriptions() {
             .send_many(VecDeque::from([first_submission, second_submission]), false,)
             .is_ok()
     );
-    wait_for_submissions(&counters, 2);
-    wait_for_commits(&counters, 1);
-    assert_eq!(counters.committed.load(Ordering::Acquire), 1);
+    counters.submitted.wait_for(2);
+    counters.committed.wait_for(1);
+    assert_eq!(counters.committed.get(), 1);
 
     let mut action = queue_zero_action(&hctx);
     assert_eq!(action.run(), crate::os::BlockIrqOutcome::Wake);
@@ -235,19 +235,12 @@ fn dropped_subscription_does_not_cancel_hardware_ownership() {
     let channel = hctx.add_submission_channel().unwrap();
     let (subscription, submission) = flush_submission();
     assert!(channel.send(submission, false).is_ok());
-    wait_for_submissions(&counters, 1);
+    counters.submitted.wait_for(1);
     drop(subscription);
 
     let mut action = queue_zero_action(&hctx);
     assert_eq!(action.run(), crate::os::BlockIrqOutcome::Wake);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while observer.completed.load(Ordering::Acquire) != 1 {
-        assert!(
-            Instant::now() < deadline,
-            "dropped subscription prevented deferred completion"
-        );
-        thread::yield_now();
-    }
+    observer.completed.wait_for(1);
 
     assert_eq!(counters.drained.load(Ordering::Acquire), 1);
     hctx.stop().unwrap();
@@ -277,20 +270,20 @@ fn partial_batch_is_committed_and_remaining_request_is_retried_after_irq() {
             .send_many(VecDeque::from([first_submission, second_submission]), false,)
             .is_ok()
     );
-    wait_for_submissions(&counters, 1);
-    wait_for_commits(&counters, 1);
-    assert_eq!(counters.submitted.load(Ordering::Acquire), 1);
+    counters.submitted.wait_for(1);
+    counters.committed.wait_for(1);
+    assert_eq!(counters.submitted.get(), 1);
 
     let mut action = queue_zero_action(&hctx);
     assert_eq!(action.run(), crate::os::BlockIrqOutcome::Wake);
-    wait_for_submissions(&counters, 2);
-    wait_for_commits(&counters, 2);
+    counters.submitted.wait_for(2);
+    counters.committed.wait_for(2);
     assert_eq!(action.run(), crate::os::BlockIrqOutcome::Wake);
 
     assert!(first.recv().unwrap().result.is_ok());
     assert!(second.recv().unwrap().result.is_ok());
-    assert_eq!(counters.submitted.load(Ordering::Acquire), 2);
-    assert_eq!(counters.committed.load(Ordering::Acquire), 2);
+    assert_eq!(counters.submitted.get(), 2);
+    assert_eq!(counters.committed.get(), 2);
     hctx.stop().unwrap();
 }
 
@@ -321,20 +314,13 @@ fn malformed_acceptance_report_still_terminates_every_runtime_request() {
             .is_ok()
     );
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while observer.failed.load(Ordering::Acquire) != 1 {
-        assert!(
-            Instant::now() < deadline,
-            "malformed queue contract did not fail the hctx"
-        );
-        thread::yield_now();
-    }
+    observer.failed.wait_for(1);
     assert_eq!(hctx.stop(), Err(BlkError::Io));
 
-    assert_eq!(counters.committed.load(Ordering::Acquire), 1);
+    assert_eq!(counters.committed.get(), 1);
     assert_eq!(counters.shutdown.load(Ordering::Acquire), 1);
     assert_eq!(counters.dropped.load(Ordering::Acquire), 1);
-    assert_eq!(observer.completed.load(Ordering::Acquire), 2);
+    assert_eq!(observer.completed.get(), 2);
 }
 
 #[test]
@@ -372,20 +358,13 @@ fn accepted_prefix_is_committed_before_fatal_batch_teardown() {
             .is_ok()
     );
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while observer.failed.load(Ordering::Acquire) != 1 {
-        assert!(
-            Instant::now() < deadline,
-            "fatal submission result did not stop the hctx"
-        );
-        thread::yield_now();
-    }
+    observer.failed.wait_for(1);
     hctx.stop().unwrap();
 
-    assert_eq!(counters.submitted.load(Ordering::Acquire), 1);
-    assert_eq!(counters.committed.load(Ordering::Acquire), 1);
+    assert_eq!(counters.submitted.get(), 1);
+    assert_eq!(counters.committed.get(), 1);
     assert_eq!(counters.shutdown.load(Ordering::Acquire), 1);
-    assert_eq!(observer.completed.load(Ordering::Acquire), 2);
+    assert_eq!(observer.completed.get(), 2);
 }
 
 #[test]
@@ -424,11 +403,11 @@ fn commit_failure_terminates_every_accepted_request() {
     assert_eq!(second.recv().unwrap().result, Err(BlkError::Io));
     hctx.stop().unwrap();
 
-    assert_eq!(counters.submitted.load(Ordering::Acquire), 2);
-    assert_eq!(counters.committed.load(Ordering::Acquire), 1);
+    assert_eq!(counters.submitted.get(), 2);
+    assert_eq!(counters.committed.get(), 1);
     assert_eq!(counters.shutdown.load(Ordering::Acquire), 1);
-    assert_eq!(observer.completed.load(Ordering::Acquire), 2);
-    assert_eq!(observer.failed.load(Ordering::Acquire), 1);
+    assert_eq!(observer.completed.get(), 2);
+    assert_eq!(observer.failed.get(), 1);
 }
 
 #[test]
@@ -457,7 +436,7 @@ fn unexpected_completion_fails_hctx_and_preserves_pending_ownership() {
     let channel = hctx.add_submission_channel().unwrap();
     let (subscription, submission) = flush_submission();
     assert!(channel.send(submission, false).is_ok());
-    wait_for_submissions(&counters, 1);
+    counters.submitted.wait_for(1);
 
     let mut action = queue_zero_action(&hctx);
     assert_eq!(action.run(), crate::os::BlockIrqOutcome::Wake);
@@ -467,6 +446,6 @@ fn unexpected_completion_fails_hctx_and_preserves_pending_ownership() {
 
     assert_eq!(counters.drained.load(Ordering::Acquire), 1);
     assert_eq!(counters.shutdown.load(Ordering::Acquire), 1);
-    assert_eq!(observer.completed.load(Ordering::Acquire), 1);
-    assert_eq!(observer.failed.load(Ordering::Acquire), 1);
+    assert_eq!(observer.completed.get(), 1);
+    assert_eq!(observer.failed.get(), 1);
 }

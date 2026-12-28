@@ -828,6 +828,7 @@ pub(crate) struct BootMappingMemory {
 
 #[derive(Debug)]
 pub(crate) struct PreparedBootMemory {
+    display: Option<crate::handoff::protocol::FirmwareDisplay>,
     pub(crate) mappings: mmu::MappingPlan,
     pub(crate) allocations: ram::BootAllocations,
     pub(crate) archive: Option<crate::boot_payload::InitramfsRange>,
@@ -844,6 +845,7 @@ impl PreparedBootMemory {
             uart: None,
             mappings: self.mappings,
         };
+        crate::display::activate(self.display);
         begin_early_allocation(self.allocations);
         memory
     }
@@ -878,6 +880,7 @@ pub(crate) fn prepare_boot_memory(
     map.sort_unstable_by_key(|entry| entry.physical_start);
     excluded.apply(map)?;
     platform.reserve(map, &excluded)?;
+    let display = crate::display::prepare(map, &excluded, fdt)?;
     map.sort_unstable_by_key(|entry| entry.physical_start);
     if map.len() > BOOT_INPUT_MAP_CAPACITY {
         return Err(NoMapError::Capacity);
@@ -887,7 +890,9 @@ pub(crate) fn prepare_boot_memory(
     let mut mappings = unsafe { mmu::MappingPlan::acquire() }?;
     let allocations = select_free_range(map, &excluded, kernel, &mut mappings)?;
     allocations.validate(map)?;
+    let display = display.filter(|d| crate::display::mapped(*d, map, &mappings));
     Ok(PreparedBootMemory {
+        display,
         mappings,
         allocations,
         archive,
@@ -903,15 +908,13 @@ pub fn virtual_address_space() -> Result<VirtualAddressSpaceLayout, VirtualAddre
 /// Boot CPU only, after installing its own stack, page tables, exception vectors
 /// and CPU-local area, before publishing platform RAM lists or starting SMP.
 /// No earlier `memory_map()` borrow may remain reachable across this mutation.
-#[cfg(all(efi, target_arch = "loongarch64"))]
 pub unsafe fn complete_boot_takeover() {
+    #[cfg(efi)]
     // SAFETY: forwarded from the platform's boot CPU takeover contract.
-    unsafe { crate::handoff::received::loongarch64::complete_takeover() };
+    unsafe {
+        crate::handoff::received::complete_takeover()
+    };
 }
-#[cfg(not(all(efi, target_arch = "loongarch64")))]
-/// # Safety
-/// Same early-boot boundary as the inherited EFI implementation.
-pub unsafe fn complete_boot_takeover() {}
 
 #[cfg(test)]
 mod tests {

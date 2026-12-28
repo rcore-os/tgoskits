@@ -206,3 +206,27 @@ log = "Info"
     assert!(err.to_string().contains("dynamic platform features"));
     assert!(err.to_string().contains("axplat-dyn/efi"));
 }
+
+#[test]
+fn host_splash_excludes_both_sources_of_builtin_guests() {
+    let root = tempdir().unwrap();
+    let path = root.path().join(".build.toml");
+    fs::write(&path, "features = [\"boot-splash\"]\n").unwrap();
+    let mut host = request(path, "x86_64", "x86_64-unknown-none");
+    let workspace = workspace();
+    let cargo = load_cargo_config(&host, &workspace).unwrap();
+    assert_eq!(
+        cargo.env.get("AX_BOOT_PRODUCT").map(String::as_str),
+        Some("Axvisor")
+    );
+    let rejected = |host: &ResolvedAxvisorRequest| {
+        let error = load_cargo_config(host, &workspace)
+            .err()
+            .expect("guest configuration accepted");
+        assert!(error.to_string().contains("host-only display"));
+    };
+    host.vmconfigs.push(root.path().join("guest.toml"));
+    rejected(&host);
+    host.config.vm_configs = std::mem::take(&mut host.vmconfigs);
+    rejected(&host);
+}

@@ -409,7 +409,6 @@ mod tests {
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active.fetch_max(now, Ordering::SeqCst);
             self.calls.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(5));
             let fail = self.fail_next.swap(false, Ordering::SeqCst);
             let result = if fail {
                 Err(ScmiProxyError::Firmware("injected failure".into()))
@@ -656,10 +655,15 @@ mod tests {
         );
         assert_eq!(proxy.calls.load(Ordering::SeqCst), 0);
 
+        let start = Arc::new(std::sync::Barrier::new(4));
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 let state = state.clone();
-                std::thread::spawn(move || state.call(owner_run, 0, FUNCTION_ID, [FUNCTION_ID; 8]))
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    state.call(owner_run, 0, FUNCTION_ID, [FUNCTION_ID; 8])
+                })
             })
             .collect();
         for thread in threads {
@@ -798,25 +802,28 @@ mod tests {
         let failing =
             std::thread::spawn(move || failing_state.call(owner, 0, FUNCTION_ID, [FUNCTION_ID; 8]));
         hook_entered.wait();
-        assert!(
-            state.is_buffer_locked(),
-            "failed completion must still hold the buffer lock"
-        );
         state.set_after_transaction_hook(None);
 
         let next_state = state.clone();
+        let (attempted, observed) = std::sync::mpsc::channel();
         let next_request = std::thread::spawn(move || {
+            attempted.send(next_state.is_buffer_locked()).unwrap();
             next_state.write(0x4, 4, 0).unwrap();
             write_request(&next_state, 0x10, 0, &[]);
             next_state.call(owner, 0, FUNCTION_ID, [FUNCTION_ID; 8])
         });
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let blocked = observed.recv_timeout(std::time::Duration::from_secs(2));
         hook_release.wait();
 
         assert_eq!(failing.join().unwrap(), FirmwareCallOutcome::Denied);
         assert_eq!(
             next_request.join().unwrap(),
             FirmwareCallOutcome::Return([0, 0, 0, 0])
+        );
+        assert_eq!(
+            blocked,
+            Ok(true),
+            "next writer must find the transaction locked"
         );
         assert_eq!(state.read(0x4, 4).unwrap(), 1);
         assert_eq!(state.read(0x14, 4).unwrap(), 8);

@@ -19,13 +19,18 @@ mod write;
 
 type TestMount = Ext4<MemoryDevice, MountedServices<(), NoopObserver>>;
 
-fn mounted_filesystem() -> TestMount {
+const DEVICE_BYTES: usize = 24 * 1024 * 1024;
+
+fn formatted_device() -> MemoryDevice {
     let device = MemoryDevice {
-        bytes: Arc::new(Mutex::new(alloc::vec![0; 64 * 1024 * 1024])),
+        bytes: Arc::new(Mutex::new(alloc::vec![0; DEVICE_BYTES])),
     };
-    let device = format(device, TestClock, MkfsOptions::default()).unwrap();
+    format(device, TestClock, MkfsOptions::default()).unwrap()
+}
+
+fn mounted_filesystem() -> TestMount {
     Ext4::mount(
-        device,
+        formatted_device(),
         MountServices::new(TestClock, (), NoopObserver),
         MountOptions::read_write(),
     )
@@ -95,7 +100,7 @@ impl BlockIo for MemoryDevice {
     }
 
     fn geometry(&self) -> DeviceGeometry {
-        DeviceGeometry::new(512, (64 * 1024 * 1024) / 512)
+        DeviceGeometry::new(512, (DEVICE_BYTES / 512) as u64)
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -129,4 +134,24 @@ impl Clock for TestClock {
         namespace::observe_clock()?;
         Ok(pending_shrink::clock_time())
     }
+}
+
+#[test]
+fn failed_growth_preflight_prevents_publication() {
+    let mut session = Ext4Session::new(
+        formatted_device(),
+        MountServices::new(TestClock, (), NoopObserver),
+        MountOptions::read_write(),
+    )
+    .unwrap();
+    let error = session
+        .growth_capacity_if_supported(DEVICE_BYTES as u64 - 1)
+        .unwrap_err();
+    assert_eq!(error.kind(), Ext4ErrorKind::InvalidInput);
+    assert!(
+        session
+            .growth_capacity_if_supported(DEVICE_BYTES as u64)
+            .is_err()
+    );
+    assert!(session.publish().is_err());
 }

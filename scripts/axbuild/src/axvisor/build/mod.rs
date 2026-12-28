@@ -61,6 +61,17 @@ fn to_cargo_config(
     config.validate()?;
     crate::build::apply_makefile_features(&mut config.common, makefile_features)?;
     validate_workspace_features(&config, workspace.metadata())?;
+    if config.common.features.iter().any(|feature| {
+        matches!(
+            feature.as_str(),
+            "boot-splash" | "local-terminal" | "host-firmware"
+        )
+    }) {
+        anyhow::ensure!(
+            config.vm_configs.is_empty() && request.vmconfigs.is_empty(),
+            "boot-splash requires a host-only display configuration without builtin guests"
+        );
+    }
     let mut cargo = crate::build::into_prepared_std_cargo_config_with_metadata(
         config.common,
         &request.package,
@@ -69,11 +80,15 @@ fn to_cargo_config(
         &workspace.axbuild_artifact_dir(),
         request.runtime,
     )?;
+    if request.debug {
+        crate::build::enable_dev_debuginfo(&mut cargo.args);
+    }
     patch_axvisor_cargo_config(&mut cargo, request);
     Ok(cargo)
 }
 
 fn patch_axvisor_cargo_config(cargo: &mut Cargo, request: &ResolvedAxvisorRequest) {
+    cargo.env.insert("AX_BOOT_PRODUCT".into(), "Axvisor".into());
     cargo.package = request.package.clone();
     ensure_axvisor_bin_arg(&mut cargo.args);
     cargo
