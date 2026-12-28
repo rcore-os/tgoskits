@@ -36,9 +36,12 @@ for agent in "$@"; do
             ;;
     esac
     json_file="$out_dir/host-$agent.json"
-    # Keep dimension workspaces (and the mock's event.log evidence) inside the
-    # output directory instead of a throwaway temp root.
-    work_dir="$out_dir/work-$agent"
+    # Run outside the repo tree (a workdir inside it makes claude raise an
+    # external-imports trust dialog that wedges the TUI), then copy the
+    # dimension workspaces + mock event.log evidence back into the output
+    # directory so the documented layout holds.
+    work_dir="/tmp/harness-suite-work-$agent"
+    rm -rf "$work_dir"
     if cargo run --quiet \
         --manifest-path "$root/runner/Cargo.toml" \
         --bin harness-suite -- \
@@ -47,6 +50,8 @@ for agent in "$@"; do
         --workdir "$work_dir" \
         --json-out "$json_file"; then
         if [ -f "$json_file" ]; then
+            rm -rf "$out_dir/work-$agent"
+            cp -a "$work_dir" "$out_dir/work-$agent"
             echo "run-all: $agent ok"
         else
             echo "run-all: $agent exited 0 but wrote no $json_file" >&2

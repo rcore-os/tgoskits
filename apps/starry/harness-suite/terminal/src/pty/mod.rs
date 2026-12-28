@@ -12,7 +12,7 @@ use std::{
 };
 
 pub use terminal::{
-    AnsiStream, QueryResponder, QuerySummary, has_exact_rule_width, slice_from_offset,
+    AnsiStream, QueryResponder, QuerySummary, has_exact_rule_width, max_run_of, slice_from_offset,
 };
 
 /// Interactive child process attached to a real Linux PTY master/slave pair.

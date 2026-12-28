@@ -4,11 +4,13 @@
 
 use std::collections::BTreeMap;
 
-use harness_suite::adapter::manifest::{
-    AgentManifest, LaunchMode, ProtocolId, ToolBinding, tool_bindings, translate_tool_calls,
+use harness_suite::{
+    adapter::manifest::{
+        AgentManifest, LaunchMode, ProtocolId, ToolBinding, tool_bindings, translate_tool_calls,
+    },
+    mock::json::Json,
+    protocol::ToolCall,
 };
-use harness_suite::mock::json::Json;
-use harness_suite::protocol::ToolCall;
 
 fn codex_manifest() -> AgentManifest {
     let path = concat!(
@@ -31,7 +33,14 @@ fn codex_manifest_fields() {
     assert!(matches!(manifest.launch.mode, LaunchMode::Exec));
     assert_eq!(
         manifest.caps,
-        vec!["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"]
+        vec![
+            "D1_FS",
+            "D2_SHELL",
+            "D3_SEARCH",
+            "D4_GIT",
+            "D5_NET",
+            "D6_UI"
+        ]
     );
     // The launch must reach codex's non-interactive entry point.
     let cmd = manifest.launch.cmd.join(" ");
@@ -77,7 +86,9 @@ fn codex_tools_share_exec_command_with_distinct_templates() {
     let manifest = codex_manifest();
     let bindings: BTreeMap<String, ToolBinding> = tool_bindings(&manifest);
     for key in ["write", "read", "edit", "shell"] {
-        let binding = bindings.get(key).unwrap_or_else(|| panic!("{key} must be bound"));
+        let binding = bindings
+            .get(key)
+            .unwrap_or_else(|| panic!("{key} must be bound"));
         assert_eq!(binding.name, "exec_command", "{key}");
     }
     assert!(manifest.tools.get("git").unwrap().is_none());
@@ -111,9 +122,21 @@ fn codex_tools_share_exec_command_with_distinct_templates() {
     );
     assert_eq!(calls[0].input_json, r#"{"cmd":"printf %s 'hi' > 'a.txt'"}"#);
     assert_eq!(calls[1].input_json, r#"{"cmd":"cat 'a.txt'"}"#);
-    assert!(calls[2].input_json.contains("python3"), "{}", calls[2].input_json);
-    assert!(calls[2].input_json.contains("'a.txt'"), "{}", calls[2].input_json);
-    assert!(calls[2].input_json.contains("'hi'"), "{}", calls[2].input_json);
+    assert!(
+        calls[2].input_json.contains("python3"),
+        "{}",
+        calls[2].input_json
+    );
+    assert!(
+        calls[2].input_json.contains("'a.txt'"),
+        "{}",
+        calls[2].input_json
+    );
+    assert!(
+        calls[2].input_json.contains("'hi'"),
+        "{}",
+        calls[2].input_json
+    );
     assert!(
         calls[2].input_json.contains("'hi\\n'"),
         "newline must survive as a JSON escape: {}",

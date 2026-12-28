@@ -26,7 +26,14 @@ fn claude_manifest_fields() {
     assert!(matches!(manifest.launch.mode, LaunchMode::Exec));
     assert_eq!(
         manifest.caps,
-        vec!["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"]
+        vec![
+            "D1_FS",
+            "D2_SHELL",
+            "D3_SEARCH",
+            "D4_GIT",
+            "D5_NET",
+            "D6_UI"
+        ]
     );
     let write = manifest.tools.get("write").unwrap().as_ref().unwrap();
     assert_eq!(write.name, "Write");

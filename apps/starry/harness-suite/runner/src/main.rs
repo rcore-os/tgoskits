@@ -226,7 +226,7 @@ fn run_selftest(
         .to_path_buf();
 
     let base = workdir_base
-        .map(|path| absolutize(path))
+        .map(absolutize)
         .unwrap_or_else(std::env::temp_dir);
     let root = unique_selftest_root(&base, agent_id);
     let workdir = root.join("work");

@@ -281,12 +281,26 @@ impl UiKind {
     }
 }
 
+/// How D6 proves the TUI fits the terminal width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WidthStyle {
+    /// Chrome draws full-width `U+2500` horizontal rules (default).
+    #[default]
+    Rule,
+    /// No rule chrome; content text wraps to fill the terminal width instead.
+    Wrap,
+}
+
 /// Interactive UI description (`cmd` is used for TUI/web launchers).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UiSpec {
     pub kind: UiKind,
     pub cmd: Vec<String>,
     pub exit: String,
+    pub width_style: WidthStyle,
+    /// Substring identifying a first-run startup dialog (trust prompt) that the
+    /// session driver answers with `Enter` before the scenario starts.
+    pub startup_dismiss: Option<String>,
 }
 
 impl UiSpec {
@@ -299,10 +313,21 @@ impl UiSpec {
             Some(_) => return Err("`ui.kind` must be a string".into()),
             None => UiKind::None,
         };
+        let width_style = match optional_str(value, "width_style")? {
+            Some("wrap") => WidthStyle::Wrap,
+            Some("rule") | None => WidthStyle::Rule,
+            Some(other) => {
+                return Err(format!(
+                    "`ui.width_style` must be `rule` or `wrap`, got {other:?}"
+                ));
+            }
+        };
         Ok(Self {
             kind,
             cmd: string_array(value.get("cmd"), "ui.cmd")?,
             exit: optional_str(value, "exit")?.unwrap_or("").to_string(),
+            width_style,
+            startup_dismiss: optional_str(value, "startup_dismiss")?.map(str::to_string),
         })
     }
 }

@@ -8,7 +8,7 @@
       "status": "merged",
       "owner": "harness-suite",
       "arches": ["x86_64"],
-      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"]
+      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET", "D6_UI"]
     },
     {
       "id": "claude-code",
@@ -18,7 +18,7 @@
       "status": "open-pr",
       "owner": "harness-suite",
       "arches": ["x86_64"],
-      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"]
+      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET", "D6_UI"]
     },
     {
       "id": "codex-cli",
@@ -28,7 +28,7 @@
       "status": "open-pr",
       "owner": "harness-suite",
       "arches": ["x86_64"],
-      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"]
+      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET", "D6_UI"]
     }
   ]
 }

@@ -310,6 +310,21 @@ pub fn slice_from_offset(text: &str, offset: usize) -> &str {
 }
 
 /// Checks whether `text` contains a maximal contiguous run of `U+2500` (`─`) of exact length `cols`.
+/// Maximal contiguous run length of `ch` in `text` (wrap-style width probe).
+pub fn max_run_of(text: &str, ch: char) -> usize {
+    let mut run = 0usize;
+    let mut best = 0usize;
+    for c in text.chars() {
+        if c == ch {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best
+}
+
 pub fn has_exact_rule_width(text: &str, cols: usize) -> bool {
     let mut run = 0usize;
     for ch in text.chars() {
@@ -328,6 +343,13 @@ pub fn has_exact_rule_width(text: &str, cols: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_run_of_measures_longest_contiguous_run() {
+        assert_eq!(max_run_of("", 'x'), 0);
+        assert_eq!(max_run_of("abc", 'x'), 0);
+        assert_eq!(max_run_of("axxxbxxcxxx", 'x'), 3);
+    }
 
     #[test]
     fn query_responder_handles_split_escape_sequences() {

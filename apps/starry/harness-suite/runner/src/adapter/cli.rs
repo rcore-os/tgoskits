@@ -97,7 +97,7 @@ impl Adapter {
                 format!("read config template {}: {err}", template_path.display())
             })?;
 
-            let destination = PathBuf::from(self.substitute(&config.path, ""));
+            let destination = PathBuf::from(self.substitute(&config.path, "")?);
             let destination = if destination.is_absolute() {
                 destination
             } else {
@@ -108,7 +108,7 @@ impl Adapter {
                     create_dir(parent, "config directory")?;
                 }
             }
-            fs::write(&destination, self.substitute(&template, ""))
+            fs::write(&destination, self.substitute(&template, "")?)
                 .map_err(|err| format!("write config {}: {err}", destination.display()))?;
         }
         Ok(())
@@ -123,7 +123,7 @@ impl Adapter {
             .cmd
             .iter()
             .map(|argument| self.substitute(argument, prompt))
-            .collect();
+            .collect::<Result<Vec<String>, String>>()?;
         let (program, arguments) = argv
             .split_first()
             .ok_or_else(|| format!("adapter `{}` has an empty launch command", self.manifest.id))?;
@@ -149,7 +149,7 @@ impl Adapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (key, value) in &self.manifest.launch.env {
-            command.env(key, self.substitute(value, prompt));
+            command.env(key, self.substitute(value, prompt)?);
         }
 
         #[cfg(unix)]
@@ -204,7 +204,7 @@ impl Adapter {
             .cmd
             .iter()
             .map(|argument| self.substitute(argument, ""))
-            .collect();
+            .collect::<Result<Vec<String>, String>>()?;
         let (program, arguments) = argv
             .split_first()
             .ok_or_else(|| format!("adapter `{}` has an empty ui.cmd", self.manifest.id))?;
@@ -227,28 +227,40 @@ impl Adapter {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         for (key, value) in &self.manifest.launch.env {
-            command.env(key, self.substitute(value, ""));
+            command.env(key, self.substitute(value, "")?);
         }
         Ok(command)
     }
 
     /// Replace manifest placeholders in one string. `prompt` is empty while
     /// config templates are materialised by [`Adapter::prepare`].
-    fn substitute(&self, text: &str, prompt: &str) -> String {
-        text.replace("{prompt}", prompt)
+    fn substitute(&self, text: &str, prompt: &str) -> Result<String, String> {
+        let mut out = text
+            .replace("{prompt}", prompt)
             .replace("{mock_url}", &self.mock_url)
             .replace("{mock_key}", MOCK_API_KEY)
             .replace("{suite_bin_dir}", &self.suite_bin_dir.to_string_lossy())
             .replace("{workdir}", &self.workdir.to_string_lossy())
-            .replace("{home}", &self.home.to_string_lossy())
-            .replace("{cli_dir}", &cli_dir())
+            .replace("{home}", &self.home.to_string_lossy());
+        // `{cli_dir}` resolves through HARNESS_CLI_DIR. Only manifests that
+        // reference it require the variable, and requiring it must fail
+        // loudly: a silent host-specific default only breaks at spawn, long
+        // after where the fix belongs.
+        if out.contains("{cli_dir}") {
+            out = out.replace("{cli_dir}", &cli_dir()?);
+        }
+        Ok(out)
     }
 }
 
-/// Directory holding the real harness CLIs; overridable so manifests stay
-/// machine-independent (`{cli_dir}/claude` instead of absolute host paths).
-fn cli_dir() -> String {
-    std::env::var("HARNESS_CLI_DIR").unwrap_or_else(|_| "/home/eightgod/harness-cli".into())
+/// Directory holding the real harness CLIs, supplied by `HARNESS_CLI_DIR` so
+/// manifests stay machine-independent (`{cli_dir}/claude` instead of host
+/// paths). There is no silent fallback: an unset variable must be reported as
+/// such, not papered over with one machine's layout.
+fn cli_dir() -> Result<String, String> {
+    std::env::var("HARNESS_CLI_DIR").map_err(|_| {
+        "HARNESS_CLI_DIR is not set; point it at the directory containing the harness CLIs".into()
+    })
 }
 
 fn create_dir(path: &Path, what: &str) -> Result<(), String> {

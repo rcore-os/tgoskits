@@ -378,12 +378,30 @@ fn unknown_dimension_exits_with_usage_error() {
 #[test]
 fn undeclared_dimension_is_skipped_not_green() {
     // A dimension the agent does not declare must surface as SKIP (never as a
-    // silent pass). claude-code has `ui.kind=none`, so D6_UI is undeclared.
-    let registry = suite_registry();
+    // silent pass). The fixture manifest drops D6_UI from its caps, so D6_UI is
+    // undeclared however the UI block is configured.
+    let temp = TempRoot::new();
+    let manifest_text = include_str!("../../adapters/fake/adapter.json");
+    let trimmed = manifest_text.replace(
+        "\"caps\": [\"D1_FS\", \"D2_SHELL\", \"D3_SEARCH\", \"D4_GIT\", \"D5_NET\", \"D6_UI\"]",
+        "\"caps\": [\"D1_FS\", \"D2_SHELL\", \"D3_SEARCH\", \"D4_GIT\", \"D5_NET\"]",
+    );
+    assert_ne!(
+        trimmed, manifest_text,
+        "caps line not found in fake manifest"
+    );
+    fs::write(temp.path().join("adapter.json"), trimmed).expect("write fixture manifest");
+    let registry = temp.path().join("agents.json");
+    fs::write(
+        &registry,
+        r#"{ "agents": [ { "id": "fake", "adapter": "adapter.json", "protocol": "anthropic", "tier": "required", "status": "merged", "owner": "test", "arches": ["x86_64"], "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"] } ] }"#,
+    )
+    .expect("write fixture registry");
+
     let output = run_cli(&[
         "run",
         "--agent",
-        "claude-code",
+        "fake",
         "--dim",
         "D6_UI",
         "--registry",
@@ -397,7 +415,7 @@ fn undeclared_dimension_is_skipped_not_green() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("HARNESS_MATRIX_ROW: claude-code|D6_UI|SKIP|"),
+        stdout.contains("HARNESS_MATRIX_ROW: fake|D6_UI|SKIP|"),
         "{stdout}"
     );
     assert!(stdout.contains("not declared"), "{stdout}");
