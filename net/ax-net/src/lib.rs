@@ -785,6 +785,18 @@ pub(crate) fn flush_egress() {
 }
 
 pub(crate) fn defer_poll_wake(poll: Arc<PollSet>, ready: IoEvents) {
+    // Task-context producers can fan out readiness immediately. The deferred
+    // queue exists so hard-IRQ producers never run `PollSet` fan-out in
+    // interrupt context, but routing task-context wakes through it made every
+    // socket readiness delivery wait for the single protocol executor to be
+    // scheduled. When that executor shares a CPU with a busy user task, the
+    // delay reached tens of seconds and `epoll_wait` callers saw the stall.
+    if !ax_hal::irq::in_irq_context() {
+        // Readiness was published before this call, and no service/socket/
+        // device locks are held here.
+        unsafe { poll.wake(ready) };
+        return;
+    }
     DEFERRED_POLL_WAKES.lock().push((poll, ready));
     if !DEFERRED_POLL_WAKE_PENDING.swap(true, Ordering::AcqRel) {
         PROTOCOL_POLL.schedule();
