@@ -95,4 +95,4 @@ TGOSKits 的边界不是单一操作系统发行版，而是系统软件组件�
 
 可以先用 `cargo starry test board --list` 查看板测用例。实际运行时按所选板卡和用例准备运行资产，并配置可访问的板卡服务器。`tests/system/arceos/` 维护 Rust、C、CPU 和驱动用例，`tests/system/starry/` 按 QEMU 与板卡组织 Linux 兼容性场景，`tests/system/axvisor/` 验证虚拟机启动及运行行为。
 
-`nixos-tests/starry/cases/` 保存 NixOS 集成用例，由 `apps/starry/nixos/` 的应用入口选中。性能基准使用 `tests/benchmarks/starry/` 和 `tests/benchmarks/axvisor/` 中的负载与配置，持续集成从 `.github/ci/checks/benchmarks.toml` 选择和调度这些检查。 [Starry NixOS 集成测试](../architecture/starry/nixos-stage2.md)
+`nixos-tests/starry/cases/` 保存 NixOS 集成用例，由 `apps/starry/nixos/` 的应用入口选中。性能基准使用 `benchmarks/starry/` 和 `benchmarks/axvisor/` 中的负载与配置，持续集成从 `.github/ci/checks/benchmarks.toml` 选择和调度这些检查。 [Starry NixOS 集成测试](../architecture/starry/nixos-stage2.md)

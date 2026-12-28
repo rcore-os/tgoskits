@@ -4,7 +4,7 @@
 Specifically:
 1. Every top-level workspace source root in Cargo.toml is covered by `ci.yml`
    `pull_request.paths`, and `!**/*.md` stays last.
-2. Shared Starry smoke/benchmark payload directories stay byte-identical.
+2. Shared Starry smoke payloads link to the canonical benchmark sources.
 3. Fork pull requests cannot route onto non-board or Wi-Fi-secret self-hosted
    runners in `reusable-check-matrix.yml`, and public container images avoid
    injecting registry login credentials.
@@ -46,7 +46,7 @@ def main() -> int:
                 f"ci.yml pull_request.paths is missing workspace root '{expected}'"
             )
 
-    # 2. Shared Starry smoke/benchmark payloads stay byte-identical
+    # 2. Starry smoke and benchmark cases use one copy of each shared file
     errors.extend(check_mirrored_payload_consistency(WORKSPACE_ROOT))
 
     # 3. Fork PR runner security boundary and public GHCR credentials
@@ -110,7 +110,7 @@ def workspace_source_roots() -> set[str]:
 def check_mirrored_payload_consistency(workspace_root: Path) -> list[str]:
     """Check every shared Starry smoke/benchmark payload without a case list."""
     smoke_root = workspace_root / "apps/starry"
-    benchmark_root = workspace_root / "tests/benchmarks/starry"
+    benchmark_root = workspace_root / "benchmarks/starry"
     errors: list[str] = []
     if not smoke_root.is_dir():
         errors.append(
@@ -143,7 +143,6 @@ def check_mirrored_payload_consistency(workspace_root: Path) -> list[str]:
             relative.name == "README.md"
             or relative.name.startswith("RESULTS-")
             or (relative.name.startswith("qemu-") and relative.suffix == ".toml")
-            or is_build_file(relative)
         )
 
     smoke_dirs = {
@@ -166,71 +165,39 @@ def check_mirrored_payload_consistency(workspace_root: Path) -> list[str]:
     for shared_dir in leaf_shared_dirs:
         smoke_dir = smoke_root / shared_dir
         benchmark_dir = benchmark_root / shared_dir
-        smoke_files = {
-            path.relative_to(smoke_dir)
-            for path in smoke_dir.rglob("*")
-            if path.is_file() and not is_variant_file(path.relative_to(smoke_dir))
-        }
-        benchmark_files = {
-            path.relative_to(benchmark_dir)
-            for path in benchmark_dir.rglob("*")
-            if path.is_file() and not is_variant_file(path.relative_to(benchmark_dir))
-        }
-        for relative in sorted(smoke_files | benchmark_files):
-            smoke_path = smoke_dir / relative
-            benchmark_path = benchmark_dir / relative
-            if not smoke_path.is_file():
-                errors.append(
-                    "missing mirrored benchmark payload file: "
-                    f"{smoke_path.relative_to(workspace_root).as_posix()}"
-                )
-                continue
-            if not benchmark_path.is_file():
-                errors.append(
-                    "missing mirrored benchmark payload file: "
-                    f"{benchmark_path.relative_to(workspace_root).as_posix()}"
-                )
-                continue
-            if smoke_path.read_bytes() != benchmark_path.read_bytes():
-                errors.append(
-                    "mirrored benchmark payload files must remain byte-identical: "
-                    f"{smoke_path.relative_to(workspace_root).as_posix()} and "
-                    f"{benchmark_path.relative_to(workspace_root).as_posix()} differ"
-                )
-        smoke_build_files = {
-            path.relative_to(smoke_dir)
-            for path in smoke_dir.rglob("*")
-            if path.is_file() and is_build_file(path.relative_to(smoke_dir))
-        }
-        benchmark_build_files = {
-            path.relative_to(benchmark_dir)
-            for path in benchmark_dir.rglob("*")
-            if path.is_file() and is_build_file(path.relative_to(benchmark_dir))
-        }
         shared_qemu_arches = qemu_arches(smoke_dir) & qemu_arches(benchmark_dir)
-        for relative in sorted(
-            smoke_build_files ^ benchmark_build_files,
-            key=lambda path: path.as_posix(),
-        ):
-            if build_arch(relative) not in shared_qemu_arches:
-                continue
-            present_path = (
-                smoke_dir / relative
-                if relative in smoke_build_files
-                else benchmark_dir / relative
-            )
-            errors.append(
-                "missing mirrored benchmark payload file: "
-                f"{present_path.relative_to(workspace_root).as_posix()}"
-            )
-        for relative in sorted(smoke_build_files & benchmark_build_files):
+        # Include broken links so deleting a source cannot hide both sides.
+        files = {
+            path.relative_to(directory)
+            for directory in (smoke_dir, benchmark_dir)
+            for path in directory.rglob("*")
+            if path.is_file() or path.is_symlink()
+        }
+        for relative in sorted(files):
             smoke_path = smoke_dir / relative
             benchmark_path = benchmark_dir / relative
-            if smoke_path.read_bytes() != benchmark_path.read_bytes():
+            if is_build_file(relative):
+                if build_arch(relative) not in shared_qemu_arches and not (
+                    smoke_path.is_file() and benchmark_path.is_file()
+                ):
+                    continue
+            elif is_variant_file(relative):
+                continue
+            if not benchmark_path.is_file() or not smoke_path.is_file():
+                missing = benchmark_path if not benchmark_path.is_file() else smoke_path
                 errors.append(
-                    "mirrored benchmark build files must remain byte-identical: "
-                    f"{smoke_path.relative_to(workspace_root).as_posix()} and "
-                    f"{benchmark_path.relative_to(workspace_root).as_posix()} differ"
+                    "missing mirrored benchmark payload file: "
+                    f"{missing.relative_to(workspace_root).as_posix()}"
+                )
+            elif (
+                benchmark_path.is_symlink()
+                or not smoke_path.is_symlink()
+                or smoke_path.readlink().is_absolute()
+                or not smoke_path.samefile(benchmark_path)
+            ):
+                errors.append(
+                    f"{smoke_path.relative_to(workspace_root)} must link to "
+                    f"{benchmark_path.relative_to(workspace_root)} using a relative path"
                 )
     return errors
 

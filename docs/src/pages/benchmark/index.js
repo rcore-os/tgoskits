@@ -30,7 +30,7 @@ import {
 const DIRECTION_LABELS = {higher: '越高越好', lower: '越低越好', neutral: '无方向'};
 const WORST_FIRST = ['regressed', 'watch', 'improved', 'stable', 'new', 'absent'];
 const WORKFLOW_URL = 'https://github.com/rcore-os/tgoskits/actions/workflows/benchmarks.yml';
-const SOURCE_URL = 'https://github.com/rcore-os/tgoskits/tree/main/tests/benchmarks';
+const SOURCE_URL = 'https://github.com/rcore-os/tgoskits/tree/main/benchmarks';
 const NAV_ID = 'benchmark-side-nav';
 const DOCS_URL = '/docs/ci/testing/benchmarks';
 

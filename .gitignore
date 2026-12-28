@@ -93,4 +93,4 @@ offline-monitor-analysis*.html
 /.tgos/plans/
 /tools/hardware-kit/web/test-results/
 
-apps/arceos/component-bench/module/target/
+benchmarks/arceos/component-bench/module/target/

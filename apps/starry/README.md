@@ -48,7 +48,7 @@ cargo xtask bench --os starry --test uvc --board-type OrangePi-5-Plus
 
 ## Network throughput
 
-网络吞吐基准位于 `tests/benchmarks/starry/network-throughput`，通过 ostool-server 的
+网络吞吐基准位于 `benchmarks/starry/network-throughput`，通过 ostool-server 的
 网络测试端口 3000 测量 HTTP 流式吞吐。它覆盖单流、双向和多流，每场景打印三轮样本和中位数：
 
 ```bash
@@ -58,7 +58,7 @@ cargo xtask bench --os starry --test network-throughput \
 ```
 
 固定 T01--T07 档位及板卡配置见
-[`network-throughput/README.md`](../../tests/benchmarks/starry/network-throughput/README.md)。
+[`network-throughput/README.md`](../../benchmarks/starry/network-throughput/README.md)。
 
 ## AArch64 Linux perf
 

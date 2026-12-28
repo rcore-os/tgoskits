@@ -71,7 +71,7 @@ pub(crate) fn suite_root(workspace_root: &Path, os_name: &str) -> PathBuf {
 |------|----------------|
 | ArceOS | `qemu/rust/`、`qemu/c/`、`qemu/cpu/`、`qemu/drivers/`、`qemu/boot/` 以末级目录名选择；`board/orangepi-5-plus/suite.toml` 复用 `common/` 下的 Rust 和 CPU 入口。 |
 | Starry | `qemu/standard/` 保存通用场景，`qemu/x86_64/` 等保存专用场景。实机测试在 `board/`，`nixos/` 使用独立手动入口。 |
-| Axvisor | `qemu/profiles/` 只放配置模板，龙芯板测在 `board/loongson-3a6000-ll/`。默认板测还查找 `tests/benchmarks/axvisor/`，应用分组与仓库测试分开解析。 |
+| Axvisor | `qemu/profiles/` 只放配置模板，龙芯板测在 `board/loongson-3a6000-ll/`。默认板测还查找 `benchmarks/axvisor/`，应用分组与仓库测试分开解析。 |
 
 目录归类不改变选择器。例如，`cargo xtask arceos test qemu --arch aarch64 --test-group rust --list` 列出 Rust 组，`cargo xtask arceos test board --list` 列出实机批次。前者不会把 `board/` 或 `common/` 当成模拟器组。
 

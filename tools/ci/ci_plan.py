@@ -79,7 +79,7 @@ BENCHMARK_GROUP_OS = {
 # CI matrix from treating every `axvisor.toml` check as nightly coverage.
 AXVISOR_NIGHTLY_MANIFEST = CHECKS_ROOT / "axvisor-nightly.toml"
 BENCHMARK_MANIFEST_NAME = "benchmarks.toml"
-# The main plan must resolve `tests/benchmarks/**` and AxVisor nightly
+# The main plan must resolve `benchmarks/**` and AxVisor nightly
 # changes to the checks that own those suite paths. Their `benchmark`/`nightly`
 # phases and automatic nightly-only semantics keep them out of the default
 # static/test matrices, so including the manifests only adds suite routing.
@@ -766,7 +766,7 @@ def _validate_impact_contract(
                 assert workspace_packages is not None
                 scope.extend(workspace_packages[package] for package in impact_packages)
             if scope and all(
-                path.is_relative_to("apps") or path.is_relative_to("tests/benchmarks")
+                path.is_relative_to("apps") or path.is_relative_to("benchmarks")
                 for path in scope
             ):
                 raise PlanError(

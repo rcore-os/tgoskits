@@ -57,7 +57,7 @@ export const CASES = {
       'AxVisor 上 Linux 与 Zephyr 客户机经 IVSHMEM 共享内存往返通信的带宽，按 Linux 发送与接收方向、数据块大小分别记录，单位 MiB/s。',
     category: 'virtualization',
     suite: {kind: 'axvisor-board', board: 'orangepi-5-plus', cases: ['board-orangepi-5-plus/ivshmem-benchmark']},
-    source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark',
+    source: 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark',
     // The report writes the two directions of the roundtrip as
     // `ivshmem-roundtrip/linux-send/<size>` and `.../linux-receive/<size>`.
     groups: {'linux-send': 'Linux 发送', 'linux-receive': 'Linux 接收'},
@@ -68,7 +68,7 @@ export const CASES = {
     description: 'AxVisor 中 ArceOS 客户机的 vCPU 整数运算吞吐量。',
     category: 'virtualization',
     suite: {kind: 'ktest-board', package: 'axvm', test: 'vcpu_perf'},
-    source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf',
+    source: 'benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf',
   },
   'task-switch-pmu': {
     title: '进程上下文切换开销（真实 PMU）',
@@ -77,7 +77,7 @@ export const CASES = {
       'AxVisor 正式 axvm task_switch 系统 ktest：在 OrangePi 5 Plus 的 CPU 0x400 上以 FIFO(80) 执行 30 轮、每轮 10000000 次切换，读取真实 PMU 周期并聚合展示每次切换的平均值；无物理 GPIO 和设备直通。原 GPIO 口径保留为 task-switch 手工诊断历史记录。',
     category: 'virtualization',
     suite: {kind: 'ktest-board', package: 'axvm', test: 'task_switch'},
-    source: 'benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu',
+    source: 'benchmarks/axvisor/board-orangepi-5-plus/task-switch',
     groups: {avg_cycles: '每次切换平均 CPU 周期'},
     // index-0..29 are 30 rounds of the same measurement, not 30 metrics.
     aggregate: true,
@@ -89,7 +89,7 @@ export const CASES = {
       'ArceOS 单核环境下的组件调用延迟对比（ns）。ax-sched-rr、ax-timer-list、ax-memory-set、ax-io 和 ax-cpumask 各加载 31 轮（合计 155 次），分别统计 ELF 装载、初始化与首次功能验证、加载至就绪的耗时中位数（μs），不含磁盘读取和卸载。',
     category: 'cpu',
     suite: {kind: 'arceos-app-board', board: 'orangepi-5-plus'},
-    source: 'apps/arceos/component-bench',
+    source: 'benchmarks/arceos/component-bench',
   },
   sysbench: {
     title: 'sysbench CPU',
@@ -97,7 +97,7 @@ export const CASES = {
     description: 'sysbench 在不同线程数下的 CPU 事件吞吐量。',
     category: 'cpu',
     suite: {kind: 'starry-app-qemu', cases: ['sysbench']},
-    source: 'tests/benchmarks/starry/sysbench',
+    source: 'benchmarks/starry/sysbench',
   },
   'compile-sim': {
     title: '并行编译依赖图模拟',
@@ -105,7 +105,7 @@ export const CASES = {
     description: '模拟多进程编译依赖图，比较不同并行度下的构建耗时与加速比。',
     category: 'scheduling',
     suite: {kind: 'starry-app-qemu', cases: ['qemu/compile-sim-bench']},
-    source: 'tests/benchmarks/starry/qemu/compile-sim-bench',
+    source: 'benchmarks/starry/qemu/compile-sim-bench',
   },
   hackbench: {
     title: 'LTP hackbench',
@@ -113,7 +113,7 @@ export const CASES = {
     description: '调度器、进程/线程与管道 IPC 工作负载的耗时与多核加速比。',
     category: 'scheduling',
     suite: {kind: 'starry-app-qemu', cases: ['qemu/ltp-hackbench']},
-    source: 'tests/benchmarks/starry/qemu/ltp-hackbench',
+    source: 'benchmarks/starry/qemu/ltp-hackbench',
     groups: {process: '进程', thread: '线程'},
   },
   wakeup: {
@@ -122,7 +122,7 @@ export const CASES = {
     description: 'futex、定时器与调度让出在不同调度策略下的线程唤醒延迟分位数。',
     category: 'scheduling',
     suite: {kind: 'starry-app-qemu', cases: ['wakeup-latency-bench']},
-    source: 'tests/benchmarks/starry/wakeup-latency-bench',
+    source: 'benchmarks/starry/wakeup-latency-bench',
     groupParts: {
       thread_futex_same_cpu: '线程 futex · 同核',
       thread_futex_cross_cpu: '线程 futex · 跨核',
@@ -144,7 +144,7 @@ export const CASES = {
     description: 'Starry 文件系统块设备的读写、fsync 与一致性重写吞吐量。',
     category: 'storage',
     suite: {kind: 'starry-app-qemu', cases: ['block-io-bench']},
-    source: 'tests/benchmarks/starry/block-io-bench',
+    source: 'benchmarks/starry/block-io-bench',
   },
   'block-rw': {
     title: '块读写吞吐（按 I/O 粒度）',
@@ -152,7 +152,7 @@ export const CASES = {
     description: 'Starry 在不同 I/O 模型、请求边界与多任务并发下的块读写性能。',
     category: 'storage',
     suite: {kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['block-rw-bench']},
-    source: 'tests/benchmarks/starry/block-rw-bench',
+    source: 'benchmarks/starry/block-rw-bench',
   },
   netstress: {
     title: 'LTP netstress',
@@ -160,7 +160,7 @@ export const CASES = {
     description: '回环 TCP/UDP 请求响应、连接建立与大块传输的耗时。',
     category: 'network',
     suite: {kind: 'starry-app-qemu', cases: ['qemu/ltp-netstress']},
-    source: 'tests/benchmarks/starry/qemu/ltp-netstress',
+    source: 'benchmarks/starry/qemu/ltp-netstress',
   },
   'network-throughput': {
     title: 'HTTP 流式吞吐',
@@ -168,7 +168,7 @@ export const CASES = {
     description: 'OrangePi 5 Plus 上 Starry 到 ostool-server 的 HTTP 流式吞吐量，按用例与方向记录。',
     category: 'network',
     suite: {kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['network-throughput']},
-    source: 'tests/benchmarks/starry/network-throughput',
+    source: 'benchmarks/starry/network-throughput',
   },
   iperf3: {
     title: 'iperf3（历史）',
@@ -183,7 +183,7 @@ export const CASES = {
     description: 'UVC 摄像头采集的平均帧率与数据吞吐量。',
     category: 'media',
     suite: {kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['orangepi-5-plus-uvc']},
-    source: 'tests/benchmarks/starry/orangepi-5-plus-uvc',
+    source: 'benchmarks/starry/orangepi-5-plus-uvc',
   },
   'uvc-rknn': {
     title: 'UVC 采集 + RKNN 推理',
@@ -191,7 +191,7 @@ export const CASES = {
     description: 'UVC 采集、解码与 RKNN 推理流水线的帧率、吞吐量与分阶段延迟。',
     category: 'media',
     suite: {kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['orangepi-5-plus-uvc-rknn']},
-    source: 'tests/benchmarks/starry/orangepi-5-plus-uvc-rknn',
+    source: 'benchmarks/starry/orangepi-5-plus-uvc-rknn',
   },
   'tennis-yolo': {
     title: 'YOLOv8 TPU 推理',
@@ -199,7 +199,7 @@ export const CASES = {
     description: 'SG2002 TPU 固定图片推理的分阶段耗时。',
     category: 'media',
     suite: {kind: 'starry-app-board', board: 'aka-00-sg2002', cases: ['aka00-tennis-yolo']},
-    source: 'tests/benchmarks/starry/aka00-tennis-yolo',
+    source: 'benchmarks/starry/aka00-tennis-yolo',
     // The manifest keeps this check commented out until its toolchain download
     // is fixed, so the case is hidden instead of shown with stale numbers.
     disabled: true,
@@ -211,7 +211,7 @@ export const CASES = {
       '在相同工作负载下，比较 Linux 和 ArceOS 对应的 QEMU 宿主进程稳态 PSS，以及 ArceOS 相对 Linux 的 PSS 降幅。',
     category: 'memory',
     suite: {kind: 'arceos-benchmark-qemu', arch: 'aarch64', cases: ['runtime-memory']},
-    source: 'tests/benchmarks/arceos/runtime-memory',
+    source: 'benchmarks/arceos/runtime-memory',
     groups: {pss: '稳态 PSS', '': 'ArceOS 相对 Linux 的 PSS 降幅'},
   },
 };

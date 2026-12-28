@@ -19,12 +19,16 @@ fi
 
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
-ln -s "$module/samples/common" "$stage/common"
-cp -a -- "$module/samples/benchmark" "$stage/benchmark"
-patch --batch --forward -d "$stage/benchmark" -p1 < "$case_dir/zephyr-manual-start.patch"
+# Preserve the benchmark's relative includes in the private patch tree.
+benchmark=benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark
+staged="$stage/$benchmark"
+mkdir -p "$staged" "$stage/apps/zephyr/ivshmem/samples"
+cp -a -- "$module/samples/common" "$stage/apps/zephyr/ivshmem/samples/"
+cp -a -- "$workspace/$benchmark/"{zephyr,roundtrip.h} "$staged/"
+patch --batch --forward -d "$staged/zephyr" -p1 < "$case_dir/zephyr-manual-start.patch"
 
 IVSHMEM_BENCH_ITERATIONS=100 IVSHMEM_BENCH_PREPARED=1 \
-    cmake -S "$stage/benchmark" -B "$stage/build" -G Ninja \
+    cmake -S "$staged/zephyr" -B "$stage/build" -G Ninja \
     -DBOARD=orangepi_5_plus_rk3588 -DZEPHYR_EXTRA_MODULES="$module" "$@"
 cmake --build "$stage/build"
 

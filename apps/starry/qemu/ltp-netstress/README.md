@@ -2,7 +2,7 @@
 
 ## 1. 测量范围
 
-这个手动应用直接运行 LTP 20260529 的 `netstress`，测量 Starry 回环网络上的请求响应与连接建立成本。`ltp-netstress.sh` 只负责启动上游服务端、等待就绪、运行客户端、保存结果和回收自己的进程组；不复制 LTP 的 socket 测试实现。
+本目录的功能测试通过相对链接复用 [基准目录](../../../../benchmarks/starry/qemu/ltp-netstress/) 中的预构建和运行脚本。这个手动应用直接运行 LTP 20260529 的 `netstress`，测量 StarryOS 回环网络上的请求响应与连接建立成本。`ltp-netstress.sh` 只负责启动上游服务端、等待就绪、运行客户端、保存结果和回收自己的进程组；不复制 LTP 的 socket 测试实现。
 
 ### 1.1 与已有测试的关系
 
@@ -10,7 +10,7 @@ PR #1417 的 TCP 单流、多流和反向吞吐场景由 nightly 性能用例中
 
 | 场景 | 复用入口 | 结果含义 |
 | --- | --- | --- |
-| TCP 连续流单向、双向、多流吞吐 | `tests/benchmarks/starry/network-throughput` | 服务端上传和板端下载的 Mbps |
+| TCP 连续流单向、双向、多流吞吐 | `benchmarks/starry/network-throughput` | 服务端上传和板端下载的 Mbps |
 | TCP/UDP 小消息、并行请求响应 | 本应用的 `tcp-rr`、`udp-rr` 及 parallel 场景 | 固定请求数的总耗时 |
 | TCP 大消息请求响应 | `tcp-large`，双方消息均为 16384 字节 | 固定工作负载耗时 |
 | TCP 每次请求重新建立连接 | `tcp-connect-rr`，上游服务端 `-R 1` | 包含连接建立与关闭的耗时 |

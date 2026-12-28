@@ -260,7 +260,7 @@ tools/ci/ltp-syscalls/generate-common.sh \
 这次接管的边界有意收缩：PR #1775 新增或修改过可执行 C 源码的 Starry cases 从发现
 流程中整项移除，由最终共同集中的官方 LTP 结果承担回归；原 C cases 中 LTP 没有表达的
 自定义断言不再保留，也不再宣称仍被覆盖。ArceOS C 测试仍由 ArceOS 自己的测试入口维护。
-性能基准 `tests/benchmarks/starry/wakeup-latency-bench` 作为独立 Starry app 保留，供后续调优使用。
+性能基准 `benchmarks/starry/wakeup-latency-bench` 作为独立 Starry app 保留，供后续调优使用。
 
 逐项 syscall 迁移以 `tools/ci/ltp-syscalls/migration.csv` 为账本。按当前工作约定，
 候选 LTP 出错时保留原测试，记录候选、失败架构、错误输出和证据路径后暂缓，先处理

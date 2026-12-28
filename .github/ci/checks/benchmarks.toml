@@ -40,8 +40,8 @@ kind = "ktest-board"
 package = "axvm"
 test = "vcpu_perf"
 board = "orangepi-5-plus"
-config = "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
-board_config = "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml"
+config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
+board_config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml"
 
 # Formal task-switch benchmark: virtualized PMU-only path without GPIO
 # passthrough. The original GPIO passthrough diagnostic remains manual.
@@ -61,6 +61,8 @@ command = "cargo xtask bench --os axvisor --test task-switch"
 kind = "ktest-board"
 package = "axvm"
 test = "task_switch"
+# The PMU profile shares the host and guest sources with manual diagnostics.
+cases = ["benchmarks/axvisor/board-orangepi-5-plus/task-switch"]
 board = "orangepi-5-plus"
 config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/host.toml"
 board_config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/run.toml"
@@ -263,5 +265,5 @@ kind = "starry-app-board"
 board = "orangepi-5-plus"
 cases = ["orangepi-5-plus-uvc-rknn"]
 
-# 暂时停用该 check：tests/benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh 下载
+# 暂时停用该 check：benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh 下载
 # Xuantie 工具链时连接易中断导致 SHA256 校验失败，待下载源与重试策略修复后恢复。

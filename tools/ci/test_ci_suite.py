@@ -20,7 +20,7 @@ assert SPEC is not None and SPEC.loader is not None
 ci_suite = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci_suite)
 
-DEMO_CASE_DIR = "tests/benchmarks/axvisor/board-demo/demo"
+DEMO_CASE_DIR = "benchmarks/axvisor/board-demo/demo"
 DEMO_BUILD = f"{DEMO_CASE_DIR}/build-aarch64-unknown-none-softfloat.toml"
 DEMO_BOARD = f"{DEMO_CASE_DIR}/board-demo.toml"
 DEMO_CHECK_ID = "check-demo"
@@ -123,6 +123,22 @@ class KtestBoardSuiteTests(unittest.TestCase):
         self.assertEqual(selections[0].template_id, DEMO_CHECK_ID)
         self.assertEqual(selections[0].command, check["command"])
 
+    def test_shared_sources_route_to_the_nested_ktest_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_board_case(root, "demo-package", "demo_case")
+            source_root = Path(DEMO_CASE_DIR).parent
+            check = check_with(board_registration(cases=[source_root.as_posix()]))
+            ci_suite.validate_suite_catalog(root, [check])
+            selections = ci_suite.resolve_suite_selections(
+                root, [check], [DEMO_BOARD, f"{source_root}/guest/src/main.rs"]
+            )
+            self.assertEqual([s.template_id for s in selections], [DEMO_CHECK_ID])
+
+            check["suite"][0]["cases"] = ["vendored"]
+            with self.assertRaisesRegex(ci_suite.SuiteRouteError, "declared config"):
+                ci_suite.validate_suite_catalog(root, [check])
+
     def test_case_directory_owner_route_is_stable_across_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -183,7 +199,7 @@ class KtestBoardSuiteTests(unittest.TestCase):
                 ci_suite.resolve_suite_selections(root, [], [DEMO_BOARD])
 
 
-ARCEOS_APP_ROOT = "apps/arceos"
+ARCEOS_APP_ROOT = "benchmarks/arceos"
 
 
 def write_arceos_app(root: Path, name: str = "demo-bench") -> None:
@@ -220,16 +236,16 @@ class ArceosAppSuiteTests(unittest.TestCase):
             write_arceos_app(root)
             check = arceos_app_check(
                 "check-arceos-bench",
-                "apps/arceos/demo-bench/run.sh board --raw",
+                "benchmarks/arceos/demo-bench/run.sh board --raw",
                 ["demo-bench", "demo-bench/board-demo.toml"],
             )
 
             ci_suite.validate_suite_catalog(root, [check])
             board = ci_suite.resolve_suite_selections(
-                root, [check], ["apps/arceos/demo-bench/board-demo.toml"]
+                root, [check], ["benchmarks/arceos/demo-bench/board-demo.toml"]
             )
             runner = ci_suite.resolve_suite_selections(
-                root, [check], ["apps/arceos/demo-bench/run.sh"]
+                root, [check], ["benchmarks/arceos/demo-bench/run.sh"]
             )
 
         self.assertEqual(
@@ -238,10 +254,10 @@ class ArceosAppSuiteTests(unittest.TestCase):
         self.assertEqual(
             [selection.template_id for selection in runner], ["check-arceos-bench"]
         )
-        self.assertEqual(board[0].command, "apps/arceos/demo-bench/run.sh board --raw")
+        self.assertEqual(board[0].command, "benchmarks/arceos/demo-bench/run.sh board --raw")
         # Two files of one benchmark produce one row, not one row per declared path.
         self.assertEqual(board[0].row_id, runner[0].row_id)
-        self.assertEqual(board[0].source_path, "apps/arceos/demo-bench/board-demo.toml")
+        self.assertEqual(board[0].source_path, "benchmarks/arceos/demo-bench/board-demo.toml")
 
     def test_shared_case_selects_every_owner_and_the_deepest_case_wins(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -250,22 +266,22 @@ class ArceosAppSuiteTests(unittest.TestCase):
             checks = [
                 arceos_app_check(
                     "check-load",
-                    "apps/arceos/demo-bench/run.sh board load --raw",
+                    "benchmarks/arceos/demo-bench/run.sh board load --raw",
                     ["demo-bench", "demo-bench/board-demo.toml"],
                 ),
                 arceos_app_check(
                     "check-call",
-                    "apps/arceos/demo-bench/run.sh board call --raw",
+                    "benchmarks/arceos/demo-bench/run.sh board call --raw",
                     ["demo-bench", "demo-bench/call-board.toml"],
                 ),
             ]
 
             ci_suite.validate_suite_catalog(root, checks)
             for path, expected in (
-                ("apps/arceos/demo-bench", ["check-load", "check-call"]),
-                ("apps/arceos/demo-bench/run.sh", ["check-load", "check-call"]),
-                ("apps/arceos/demo-bench/board-demo.toml", ["check-load"]),
-                ("apps/arceos/demo-bench/call-board.toml", ["check-call"]),
+                ("benchmarks/arceos/demo-bench", ["check-load", "check-call"]),
+                ("benchmarks/arceos/demo-bench/run.sh", ["check-load", "check-call"]),
+                ("benchmarks/arceos/demo-bench/board-demo.toml", ["check-load"]),
+                ("benchmarks/arceos/demo-bench/call-board.toml", ["check-call"]),
             ):
                 with self.subTest(path=path):
                     selections = ci_suite.resolve_suite_selections(
@@ -308,7 +324,7 @@ class ArceosAppSuiteTests(unittest.TestCase):
 
             with self.assertRaises(ci_suite.SuiteRouteError):
                 ci_suite.resolve_suite_selections(
-                    root, [], ["apps/arceos/demo-bench/run.sh"]
+                    root, [], ["benchmarks/arceos/demo-bench/run.sh"]
                 )
 
 
@@ -342,7 +358,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
     def test_script_case_routes_only_its_own_files_and_requires_a_matching_build(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            case = Path("tests/benchmarks/arceos/demo")
+            case = Path("benchmarks/arceos/demo")
             (root / case).mkdir(parents=True)
             script = case / "benchmark.sh"
             build = root / case / "arceos-build.toml"
@@ -373,7 +389,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
             self.assertFalse(ci_suite.check_matches_input(check, "arceos:qemu:aarch64"))
             self.assertFalse(ci_suite.check_matches_input(check, "arceos:all"))
             with self.assertRaisesRegex(ci_suite.SuiteRouteError, "not registered"):
-                ci_suite.resolve_suite_selections(root, [check], ["tests/benchmarks/starry/demo/run.py"])
+                ci_suite.resolve_suite_selections(root, [check], ["benchmarks/starry/demo/run.py"])
 
             build.write_text('target = "x86_64-unknown-none"\n')
             with self.assertRaisesRegex(ci_suite.SuiteRouteError, "x86_64-unknown-none"):

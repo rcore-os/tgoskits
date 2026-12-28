@@ -364,7 +364,7 @@ command = "cargo xtask clippy --all"
                     selections = ci_plan.resolve_suite_selections(
                         ci_plan.WORKSPACE_ROOT,
                         checks,
-                        [f"apps/arceos/{case}"],
+                        [f"benchmarks/arceos/{case}"],
                     )
                     self.assertIn(
                         check["id"],
@@ -384,7 +384,7 @@ command = "cargo xtask clippy --all"
             ("call-build.toml", ("call",)),
             ("src/call.rs", ("call",)),
         ):
-            path = "apps/arceos/component-bench" + (
+            path = "benchmarks/arceos/component-bench" + (
                 f"/{filename}" if filename else ""
             )
             with self.subTest(path=path):
@@ -402,7 +402,7 @@ command = "cargo xtask clippy --all"
                 )
 
     def test_component_benchmark_path_reaches_main_plan_impact(self) -> None:
-        path = "apps/arceos/component-bench/src/dynamic.rs"
+        path = "benchmarks/arceos/component-bench/src/dynamic.rs"
         impact = analyze_changed_paths(
             ci_plan.WORKSPACE_ROOT,
             [Path(path)],
@@ -838,7 +838,7 @@ upload_xtask_bin_artifact = true
         suite_trees = (
             "apps/axvisor/normal",
             "tests/system/axvisor",
-            "tests/benchmarks/axvisor",
+            "benchmarks/axvisor",
         )
         for suite_tree, independent in itertools.product(suite_trees, (False, True)):
             with (
@@ -992,10 +992,11 @@ upload_xtask_bin_artifact = true
 
     def test_benchmark_changes_run_host_checks_without_measurements_on_pr(self) -> None:
         for path, suite_only in (
-            ("tests/benchmarks/arceos/runtime-memory/benchmark.sh", True),
-            ("tests/benchmarks/starry/block-rw-bench/rust/tests/board_profiles.rs", True),
-            ("apps/arceos/component-bench/module/src/rr.rs", True),
-            ("apps/arceos/task-switch/src/convert.rs", False),
+            ("benchmarks/arceos/runtime-memory/benchmark.sh", True),
+            ("benchmarks/arceos/scheduler-latency-bench/src/lib.rs", True),
+            ("benchmarks/starry/block-rw-bench/rust/tests/board_profiles.rs", True),
+            ("benchmarks/arceos/component-bench/module/src/rr.rs", True),
+            ("benchmarks/axvisor/board-orangepi-5-plus/task-switch/guest/src/convert.rs", True),
             ("tools/axbuild/src/execution/board.rs", False),
         ):
             with self.subTest(path=path):
@@ -1502,7 +1503,7 @@ node_version = "latest"
         }
         packages = {"app": Path("apps/demo"), "tool": Path("tools/demo")}
         for scope in (
-            {"impact_paths": ["tests/benchmarks/example"]},
+            {"impact_paths": ["benchmarks/example"]},
             {"impact_packages": ["app"]},
             {"impact_paths": ["apps/example"], "impact_packages": ["app"]},
         ):

@@ -29,17 +29,22 @@ class MirroredPayloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             smoke = root / "apps/starry/generated-case"
-            benchmark = root / "tests/benchmarks/starry/generated-case"
+            benchmark = root / "benchmarks/starry/generated-case"
             smoke.mkdir(parents=True)
             benchmark.mkdir(parents=True)
             (smoke / "payload.sh").write_text("same\n", encoding="utf-8")
             (benchmark / "payload.sh").write_text("same\n", encoding="utf-8")
+            # Even byte-identical copies can drift. The benchmark owns the file.
+            self.assertTrue(check_mirrored_payload_consistency(root))
+            (smoke / "payload.sh").unlink()
+            (smoke / "payload.sh").symlink_to(os.path.relpath(benchmark / "payload.sh", smoke))
             self.assertEqual(check_mirrored_payload_consistency(root), [])
-            (benchmark / "payload.sh").write_text("changed\n", encoding="utf-8")
+            (benchmark / "payload.sh").unlink()
             errors = check_mirrored_payload_consistency(root)
             self.assertEqual(len(errors), 1)
             self.assertIn("generated-case/payload.sh", errors[0])
 
+            (benchmark / "payload.sh").write_text("changed\n", encoding="utf-8")
             (smoke / "payload.sh").unlink()
             errors = check_mirrored_payload_consistency(root)
             self.assertEqual(len(errors), 1)
@@ -49,12 +54,11 @@ class MirroredPayloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             smoke = root / "apps/starry/generated-case"
-            benchmark = root / "tests/benchmarks/starry/generated-case"
+            benchmark = root / "benchmarks/starry/generated-case"
             smoke.mkdir(parents=True)
             benchmark.mkdir(parents=True)
-            (smoke / "build-x86_64-unknown-none.toml").write_text(
-                "features = []\n", encoding="utf-8"
-            )
+            build = "build-x86_64-unknown-none.toml"
+            (smoke / build).symlink_to(os.path.relpath(benchmark / build, smoke))
             (benchmark / "build-x86_64-unknown-none.toml").write_text(
                 "features = []\n", encoding="utf-8"
             )
@@ -64,7 +68,8 @@ class MirroredPayloadTests(unittest.TestCase):
             )
 
             self.assertEqual(check_mirrored_payload_consistency(root), [])
-            (benchmark / "build-x86_64-unknown-none.toml").write_text(
+            (smoke / build).unlink()
+            (smoke / build).write_text(
                 "features = ['changed']\n", encoding="utf-8"
             )
             errors = check_mirrored_payload_consistency(root)

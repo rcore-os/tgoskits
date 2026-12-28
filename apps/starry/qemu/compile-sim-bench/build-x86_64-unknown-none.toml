@@ -1,4 +1,1 @@
-target = "x86_64-unknown-none"
-log = "Warn"
-max_cpu_num = 4
-features = ["ax-driver/nvme"]
+../../../../benchmarks/starry/qemu/compile-sim-bench/build-x86_64-unknown-none.toml

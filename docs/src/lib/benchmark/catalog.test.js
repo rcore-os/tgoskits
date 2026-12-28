@@ -141,7 +141,7 @@ test('matchChecks requires every declared suite field to match', () => {
 test('component-bench maps its OrangePi 5 Plus board check', () => {
   const definition = caseDefinition('component-bench');
   assert.equal(definition.category, 'cpu');
-  assert.equal(definition.source, 'apps/arceos/component-bench');
+  assert.equal(definition.source, 'benchmarks/arceos/component-bench');
   for (const module of ['ax-sched-rr', 'ax-timer-list', 'ax-memory-set', 'ax-io', 'ax-cpumask']) {
     assert.ok(definition.description.includes(module), module);
   }
@@ -190,7 +190,7 @@ test('describeProvenance resolves checks, physical environments, and source dire
   assert.deepEqual(blockIo.environments, [
     {id: 'qemu:x86_64', kind: 'qemu', arch: 'x86_64', board: null, label: 'QEMU · x86_64'},
   ]);
-  assert.equal(blockIo.source, 'tests/benchmarks/starry/block-io-bench');
+  assert.equal(blockIo.source, 'benchmarks/starry/block-io-bench');
 
   // Board-specific suite names map to the canonical physical board environment.
   assert.deepEqual(
@@ -216,7 +216,7 @@ test('task-switch-pmu is the live PMU case and does not inherit the old GPIO ref
   ]) {
     assert.ok(definition.description.includes(token), token);
   }
-  assert.equal(definition.source, 'benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu');
+  assert.equal(definition.source, 'benchmarks/axvisor/board-orangepi-5-plus/task-switch');
   assert.equal(groupTitle('task-switch-pmu', 'avg_cycles'), '每次切换平均 CPU 周期');
 
   const provenance = describeProvenance('task-switch-pmu', checks);
@@ -226,7 +226,7 @@ test('task-switch-pmu is the live PMU case and does not inherit the old GPIO ref
   assert.deepEqual(provenance.environments.map((environment) => environment.id), [
     'board:orangepi-5-plus',
   ]);
-  assert.equal(provenance.source, 'benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu');
+  assert.equal(provenance.source, 'benchmarks/axvisor/board-orangepi-5-plus/task-switch');
 
   assert.deepEqual(comparisonsFor('task-switch-pmu/avg_cycles'), []);
   assert.deepEqual(comparisonsFor('task-switch-pmu/avg_cycles/index-0'), []);

@@ -13,18 +13,18 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 性能 check 的唯一定义位置是共享清单 `.github/ci/checks/benchmarks.toml`。`load_catalog()` 在文件名识别为 `benchmarks.toml` 时自动为每个 check 设置 `nightly_only` 与 `performance_report`，因此单项不再重复声明这两个字段；`group` 仍由每个 check 覆盖，用来选择矩阵和报告前缀。
 
-主 CI 在 [Workspace 清单](https://github.com/rcore-os/tgoskits/blob/dev/.github/ci/checks/workspace.toml) 中登记 `benchmark-host-checks`。修改 `tools/axbuild/`、`tests/benchmarks/`、`apps/arceos/task-switch/` 或 `apps/arceos/component-bench/` 时，拉取请求会在 `ubuntu-base` 上执行以下检查。
+主 CI 在 [Workspace 清单](https://github.com/rcore-os/tgoskits/blob/dev/.github/ci/checks/workspace.toml) 中登记 `benchmark-host-checks`。修改 `tools/axbuild/` 或 `benchmarks/` 时，拉取请求会在 `ubuntu-base` 上执行以下检查。
 
 - 在 AArch64 上交叉测试 `task-switch` 的数据转换。
 - 检查 `block-rw-bench/rust` 的格式，运行 Clippy 和 `board_profiles` 测试。
 - 关闭默认功能，运行 `arceos-component-bench` 装载器库测试。
-- 显式指定 `apps/arceos/component-bench/module/Cargo.toml`，测试独立工作区的所有二进制目标。
+- 显式指定 `benchmarks/arceos/component-bench/module/Cargo.toml`，测试独立工作区的所有二进制目标。
 
 各命令依次执行，任一失败都会使任务失败。宿主机检查不占用实体板卡，也不向性能矩阵提供构建产物。
 
 ### 1.1 统一性能入口
 
-`cargo xtask bench` 用一个入口覆盖 ArceOS、AxVisor、StarryOS 以及 StarryOS/Linux 对照。`--list` 列出可运行项，`--plan` 打印选中项实际使用的配置、执行器和配对顺序，这两个参数都不启动被测系统。常规运行必须显式给出 `--os` 与 `--test`，默认架构、QEMU 配置、板卡配置和板卡类型直接沿用原性能清单。
+`cargo xtask bench` 用一个入口覆盖 ArceOS、AxVisor、StarryOS 以及 StarryOS/Linux 对照。`--list` 列出可运行项和仓库内的源码目录，`--plan` 打印选中项实际使用的配置、执行器和配对顺序，这两个参数都不启动被测系统。常规运行必须显式给出 `--os` 与 `--test`，默认架构、QEMU 配置、板卡配置和板卡类型直接沿用原性能清单。
 
 | `--os` | `--test` | 默认执行边界 |
 | --- | --- | --- |
@@ -33,9 +33,9 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 | `starry` | QEMU：`block-io`、`compile-sim`、`ltp-hackbench`、`ltp-netstress`、`wakeup-latency`、`sysbench`；板卡：`block-rw`、`network-throughput`、`uvc`、`uvc-rknn`；手工：`aka00-tennis-yolo`、`sysbench-board` | QEMU 与板卡项默认先运行真实 Linux，再运行 StarryOS，并分别使用 `benchmark_qemu()` 与 `benchmark_board()` 管理生命周期 |
 | `linux` | 上述 Starry 配对项 | 只运行 Linux 端，用于准备检查或排查 Linux 基线；不生成正式的双端对比结果 |
 
-`LinuxBaseline` 在 `scripts/axbuild/src/app/starry/mod.rs` 中定义 `Compare` 与 `Only`，`--os starry` 选择 `Compare`，按 Linux 后 Starry 的顺序执行，`--os linux` 选择 `Only`。两条路径都把准备、身份核对、运行和清理失败原样向外传播。QEMU 配对复用同一份 rootfs，只改变启动镜像并丢弃写入。板卡配对使用同一块板卡和同一设备，Linux 端通过默认系统自动登录普通用户 shell。任一端都不得模拟、上传后跳过、引用历史结果或改用宿主替身。
+`LinuxBaseline` 在 `tools/axbuild/src/app/starry/mod.rs` 中定义 `Compare` 与 `Only`，`--os starry` 选择 `Compare`，按 Linux 后 Starry 的顺序执行，`--os linux` 选择 `Only`。两条路径都把准备、身份核对、运行和清理失败原样向外传播。QEMU 配对复用同一份 rootfs，只改变启动镜像并丢弃写入。板卡配对使用同一块板卡和同一设备，Linux 端通过默认系统自动登录普通用户 shell。任一端都不得模拟、上传后跳过、引用历史结果或改用宿主替身。
 
-QEMU 项支持 `--arch` 与 `--qemu-config` 覆盖，ArceOS `runtime-memory` 仅允许 `--linux-kernel` 这一项覆盖；`--linux-kernel` 也可用于 Starry QEMU 配对。`--qemu-config` 与 `--board-config` 必须指向当前用例已有的性能配置；例如 `sysbench` QEMU 只接受默认的 `qemu-aarch64-matrix.toml`，`qemu-aarch64.toml` 只是 smoke 诊断，`uvc-rknn` 只接受 `configs/board-orangepi-5-plus-bench.toml`，smoke 与长跑配置仅用于单端诊断。`--board-config` 与 `--board-type` 仅适用于 Starry/Linux 板卡项，ArceOS 与 AxVisor 板卡项固定使用清单默认配置，不能通过 `bench` 覆盖；统一入口也不支持 `--server`、`--port`。ArceOS `component-load` 与 `component-call` 保留原板卡执行流程；AxVisor `vcpu-perf` 与 `task-switch` 保留 `axvm` 内核执行器及 `ktest-board` 登记，公开入口统一为 `bench`。
+QEMU 项支持 `--arch` 与 `--qemu-config` 覆盖，ArceOS `runtime-memory` 仅允许 `--linux-kernel` 这一项覆盖；`--linux-kernel` 也可用于 Starry QEMU 配对。`--qemu-config` 与 `--board-config` 必须指向当前用例已有的性能配置；例如 `compile-sim` 只接受 `qemu-x86_64-benchmark.toml`，同目录的 LTP 配置仅作诊断。`sysbench` QEMU 只接受默认的 `qemu-aarch64-matrix.toml`，`qemu-aarch64.toml` 只是 smoke 诊断，`uvc-rknn` 只接受 `configs/board-orangepi-5-plus-bench.toml`，smoke 与长跑配置仅用于单端诊断。`--board-config` 与 `--board-type` 仅适用于 Starry/Linux 板卡项，ArceOS 与 AxVisor 板卡项固定使用清单默认配置，不能通过 `bench` 覆盖；统一入口也不支持 `--server`、`--port`。ArceOS `component-load` 与 `component-call` 保留原板卡执行流程；AxVisor `vcpu-perf` 与 `task-switch` 保留 `axvm` 内核执行器及 `ktest-board` 登记，公开入口统一为 `bench`。
 
 ### 1.2 三条入口
 
@@ -91,13 +91,13 @@ QEMU 项支持 `--arch` 与 `--qemu-config` 覆盖，ArceOS `runtime-memory` 仅
 | `starry_board_performance_matrix` | `starry-performance-uvc-orangepi-5-plus` | `cargo xtask bench --os starry --test uvc` |
 | `starry_board_performance_matrix` | `starry-performance-uvc-rknn-orangepi-5-plus` | `cargo xtask bench --os starry --test uvc-rknn` |
 
-ArceOS 矩阵中的两个组件板卡 check 各自构建并运行一次 OrangePi 5 Plus 单核基准（`--smp 1`）。两者都使用 `board` profile、`resource_group = "orangepi-5-plus"` 和 `arceos-nightly-performance` 报告前缀，统一入口保留原始板端协议供 `ci_perf_report.py` 解析。两条 check 仍以 `arceos-app-board` 注册各自的 `cases`；套件路由按最深路径匹配，各配置只对应所属 check，共享的 `run.sh` 对应两者。命中 `apps/arceos/component-bench` 的 PR 改动会保留在 CI 影响面统计中并进入套件路由；这些 check 只在基准工作流的定时或手动入口运行。`call` 启用 `call-only` feature，不构建动态模块。它对同一 `u64` 操作比较内联、直接调用和组件接口调用，预热后执行 31 轮，每条路径每轮 100,000 次；对每轮批耗时配对求差、折算到单次调用，再取中位数。
+ArceOS 矩阵中的两个组件板卡 check 各自构建并运行一次 OrangePi 5 Plus 单核基准（`--smp 1`）。两者都使用 `board` profile、`resource_group = "orangepi-5-plus"` 和 `arceos-nightly-performance` 报告前缀，统一入口保留原始板端协议供 `ci_perf_report.py` 解析。两条 check 仍以 `arceos-app-board` 注册各自的 `cases`；套件路由按最深路径匹配，各配置只对应所属 check，共享的 `run.sh` 对应两者。命中 `benchmarks/arceos/component-bench` 的 PR 改动会保留在 CI 影响面统计中并进入套件路由；这些 check 只在基准工作流的定时或手动入口运行。`call` 启用 `call-only` feature，不构建动态模块。它对同一 `u64` 操作比较内联、直接调用和组件接口调用，预热后执行 31 轮，每条路径每轮 100,000 次；对每轮批耗时配对求差、折算到单次调用，再取中位数。
 
 组件模式仍是真实 Orange Pi 5 Plus 板测微基准，不是 `ktest`，因此保留原板卡构建和运行器，只通过 `cargo xtask bench --os arceos --test component-load` 或 `cargo xtask bench --os arceos --test component-call` 统一选择。`load` 与 `call` 的底层配置分别为 `build-aarch64-unknown-none-softfloat.toml` / `board-orangepi-5-plus.toml` 和 `call-build.toml` / `call-board.toml`。
 
 动态加载基准使用 `ax-sched-rr`、`ax-timer-list`、`ax-memory-set`、`ax-io` 和 `ax-cpumask` 五个独立编译的 AArch64 ELF。每轮各加载一次，第 r 轮从第 `(r-1) mod 5` 个模块开始（第一轮按上述顺序，第二轮从 `ax-timer-list` 开始，第三轮从 `ax-memory-set` 开始，第四轮从 `ax-io` 开始，第五轮从 `ax-cpumask` 开始，此后循环），共 31 轮、155 条样本。每次从读取内存中的 ELF 开始，先完成段装载、重定位、页权限设置和指令缓存同步，再执行初始化和首次功能验证。每次测量后卸载；固件传输、系统启动、物理磁盘 I/O 和卸载均不计时。
 
-同一 `arceos_performance_matrix` 还包含 `arceos-performance-runtime-memory-aarch64`。三个 check 共用 `ArceOS` 组、矩阵和 `arceos-nightly-performance` 前缀，但每个 check 以 `${performance_artifact_prefix}-${check_id}` 独立上传报告与 JSON；组件指标使用 `component-bench/` 用例前缀，运行时内存指标使用 `runtime-memory/` 用例前缀，进入同一 `arceos` 历史后仍按用例分组。`cargo xtask bench --os arceos --test task` 使用 `apps/arceos/scheduler-latency-bench` 的 x86_64 单核 QEMU 配置，属于手工入口，不进入当前 16 条 CI 清单。
+同一 `arceos_performance_matrix` 还包含 `arceos-performance-runtime-memory-aarch64`。三个 check 共用 `ArceOS` 组、矩阵和 `arceos-nightly-performance` 前缀，但每个 check 以 `${performance_artifact_prefix}-${check_id}` 独立上传报告与 JSON；组件指标使用 `component-bench/` 用例前缀，运行时内存指标使用 `runtime-memory/` 用例前缀，进入同一 `arceos` 历史后仍按用例分组。`cargo xtask bench --os arceos --test task` 使用 `benchmarks/arceos/scheduler-latency-bench` 的 x86_64 单核 QEMU 配置，属于手工入口，不进入当前 16 条 CI 清单。
 
 Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使用独立的 concurrency group。`resource_group` 继续记录板卡资源类型，但不把同组矩阵项合并到同一个 GitHub 锁中；拥有多个相同标签的空闲板卡时，runner 池可以同时分发同组任务。板卡会话服务负责每个会话的资源分配和隔离。QEMU 矩阵保持并行；ArceOS 性能矩阵与 AxVisor 性能矩阵保持 `fail_fast: false`，一个场景失败不会取消其他性能用例。
 
@@ -179,14 +179,14 @@ flowchart TD
 未注册定时 CI 的 Starry 手工板卡项仍可在本地解析完整配对日志。`sysbench-board` 使用独立 check id `starry-performance-sysbench-board`，不得混用正式 QEMU matrix 的 `starry-performance-sysbench`；`aka00-tennis-yolo` 使用 `starry-performance-aka00-tennis-yolo`。两个命令都把 `--log` 指向完整配对日志，并同时提供 `--check-name`、`--output` 和 `--json-output`：
 
 ```bash
-python3 scripts/test/ci_perf_report.py \
+python3 tools/ci/ci_perf_report.py \
   --check-id starry-performance-sysbench-board \
   --check-name 'Starry sysbench board' \
   --log target/bench/sysbench-board.log \
   --output target/bench/sysbench-board.md \
   --json-output target/bench/sysbench-board.json
 
-python3 scripts/test/ci_perf_report.py \
+python3 tools/ci/ci_perf_report.py \
   --check-id starry-performance-aka00-tennis-yolo \
   --check-name 'Starry AKA-00 tennis YOLO' \
   --log target/bench/aka00-tennis-yolo.log \
@@ -214,7 +214,7 @@ component_dynamic_sample module=ax-sched-rr round=1 load_us=123.456 init_us=0.00
 
 依次使用 `ax_sched_rr`、`ax_timer_list`、`ax_memory_set`、`ax_io`、`ax_cpumask` 作为指标前缀，共 15 项，例如 `ax_sched_rr_dynamic_load_to_ready_median_us=196.583 μs`。`Dynamic loading (median, μs)` 表每个组件一行，列出 `ELF load`、`Init + check` 和加粗的总耗时 `To ready`。缺项（包括旧的四个模块日志）、重复、模块名错配（例如 `ax-net`）、顺序错误、分段和不符、单位混用、中位数不符、旧单模块日志或模拟镜像加载结果均不能生成有效报告。
 
-**本地复核**：常规测量从仓库根目录运行 `cargo xtask bench --os arceos --test component-load` 或 `cargo xtask bench --os arceos --test component-call`，统一入口沿用清单中的单核板卡配置并保留原始协议输出。若需要在主机侧查看过滤后的摘要或只保留一份唯一日志，仍可使用底层 `apps/arceos/component-bench/run.sh board load` 或 `apps/arceos/component-bench/run.sh board call`；每次只能选一项，省略 `--raw` 时脚本用 `mktemp` 新建 `target/arceos-component-bench/board.<模式>.XXXXXXXX.log`，实时显示构建、板卡分配、U-Boot、内核、ArceOS 启动和诊断，只在终端隐藏基准机器记录、成功标记和样本。结束后脚本校验原始日志并打印本模式的摘要与路径。也可直接复核之前保存的日志（替换示例文件名）：
+**本地复核**：常规测量从仓库根目录运行 `cargo xtask bench --os arceos --test component-load` 或 `cargo xtask bench --os arceos --test component-call`，统一入口沿用清单中的单核板卡配置并保留原始协议输出。若需要在主机侧查看过滤后的摘要或只保留一份唯一日志，仍可使用底层 `benchmarks/arceos/component-bench/run.sh board load` 或 `benchmarks/arceos/component-bench/run.sh board call`；每次只能选一项，省略 `--raw` 时脚本用 `mktemp` 新建 `target/arceos-component-bench/board.<模式>.XXXXXXXX.log`，实时显示构建、板卡分配、U-Boot、内核、ArceOS 启动和诊断，只在终端隐藏基准机器记录、成功标记和样本。结束后脚本校验原始日志并打印本模式的摘要与路径。也可直接复核之前保存的日志（替换示例文件名）：
 
 ```bash
 python3 tools/ci/ci_perf_report.py --summary --mode load --log target/arceos-component-bench/board.load.4Fh2xQ9a.log

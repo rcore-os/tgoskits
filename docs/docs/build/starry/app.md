@@ -41,7 +41,7 @@ cargo xtask starry app <subcommand> [options]
 
 ### 2.1 应用忽略
 
-`apps/.ignore` 和 `tests/benchmarks/.ignore`（每行一个应用名，`#` 开头为注释）可排除特定应用；`apps/starry` 与 `tests/benchmarks/starry` 各自的用例写在相邻的忽略文件中。匹配规则支持裸名（`my-app`）、`starry/my-app`、`apps/starry/my-app`，以及 benchmark 用例的 `benchmark/my-app`、`tests/benchmarks/starry/my-app` 形式。
+`apps/.ignore` 和 `benchmarks/.ignore`（每行一个应用名，`#` 开头为注释）可排除特定应用；`apps/starry` 与 `benchmarks/starry` 各自的用例写在相邻的忽略文件中。匹配规则支持裸名（`my-app`）、`starry/my-app`、`apps/starry/my-app`，以及 benchmark 用例的 `benchmark/my-app`、`benchmarks/starry/my-app` 形式。
 
 ### 2.2 能力要求
 
