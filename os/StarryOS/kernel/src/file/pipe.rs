@@ -1359,13 +1359,50 @@ impl FileLike for Pipe {
                 self.shared
                     .update_state(|state| -> StarryResult<(usize, usize, bool, bool)> {
                         let was_full = !state.has_free_buffer();
-                        let (left, right) = state.buffer.as_slices();
-                        let mut count = dst.write(left)?;
-                        if count >= left.len() {
-                            count += dst.write(right)?;
+                        let mut count = 0;
+                        // Deliver pipe_buffer by pipe_buffer — the same copy
+                        // unit as Linux pipe_read's copy_page_to_iter call.
+                        // Each buffer copies all-or-error (a torn copy
+                        // discards that buffer's progress entirely, like
+                        // Linux leaving buf->offset/buf->len untouched);
+                        // once a buffer was delivered, a later fault breaks
+                        // out and returns the delivered prefix as a short
+                        // read. Ring wrap is storage layout only: a logical
+                        // buffer may straddle it and still copies as one.
+                        while dst.remaining_mut() > 0 {
+                            let Some(front) = state.buffers.front() else {
+                                break;
+                            };
+                            let want = front.length.min(dst.remaining_mut());
+                            let (phys_left, phys_right) = state.buffer.as_slices();
+                            let take1 = want.min(phys_left.len());
+                            let take2 = want - take1;
+                            let copied = match dst.write(&phys_left[..take1]) {
+                                Ok(first) if take2 == 0 => Ok(first),
+                                Ok(first) => dst.write(&phys_right[..take2]).map(|n| first + n),
+                                Err(error) => Err(error),
+                            };
+                            match copied {
+                                Ok(n) if n == want => {
+                                    count += want;
+                                    unsafe { state.buffer.advance_read_index(want) };
+                                    state.consume(want);
+                                }
+                                _ => {
+                                    if count == 0 {
+                                        return Err(StarryError::BadAddress);
+                                    }
+                                    return Ok((
+                                        count,
+                                        state.writers,
+                                        count > 0 && was_full && state.has_free_buffer(),
+                                        count > 0
+                                            && selected_for_handoff
+                                            && !state.buffer.is_empty(),
+                                    ));
+                                }
+                            }
                         }
-                        unsafe { state.buffer.advance_read_index(count) };
-                        state.consume(count);
                         Ok((
                             count,
                             state.writers,

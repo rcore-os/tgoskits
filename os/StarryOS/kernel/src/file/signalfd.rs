@@ -158,8 +158,26 @@ impl FileLike for Signalfd {
 
                     loop {
                         let sfd_info = SignalfdSiginfo::from_signal_info(&sig_info);
-                        dst.write(sfd_info.as_bytes())?;
-                        written += SIGNALFD_SIGINFO_SIZE;
+                        // Each record copies record-atomically (Linux
+                        // signalfd.c:148-149 `copy_to_iter_full`): a torn
+                        // record fails whole and is never counted. The signal
+                        // was dequeued before the copy (:216-221), so it is
+                        // consumed either way, and the read returns
+                        // `total ? total : ret` (:226): the completed prefix
+                        // wins over a later fault; only a zero-progress fault
+                        // reports EFAULT.
+                        let copied = dst.write(sfd_info.as_bytes());
+                        match copied {
+                            Ok(copied) if copied == SIGNALFD_SIGINFO_SIZE => {
+                                written += SIGNALFD_SIGINFO_SIZE;
+                            }
+                            _ => {
+                                if written == 0 {
+                                    return Err(StarryError::BadAddress);
+                                }
+                                break;
+                            }
+                        }
 
                         if written / SIGNALFD_SIGINFO_SIZE == max_records {
                             break;

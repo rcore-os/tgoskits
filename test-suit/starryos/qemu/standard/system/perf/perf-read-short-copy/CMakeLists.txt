@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(perf-read-short-copy C)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+add_executable(perf-read-short-copy src/perf_read_short_copy.c)
+target_compile_options(perf-read-short-copy PRIVATE -Wall -Wextra -Werror)
+install(TARGETS perf-read-short-copy RUNTIME DESTINATION usr/bin/starry-test-suit)

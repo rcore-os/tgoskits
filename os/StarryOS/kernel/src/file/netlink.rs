@@ -47,6 +47,7 @@ use super::{InodeKey, allocate_socket_inode, link, net};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{FileLike, IoDst, IoSrc, Socket, StatfsIdentity},
+    mm::write_record,
     namespace::NetNamespaceView,
     sync::Mutex,
     task::{
@@ -692,7 +693,10 @@ impl NetlinkSocket {
         };
         // Cap at the message length; netlink datagrams are not coalesced.
         let full = msg.payload.len();
-        let copied = dst.write(&msg.payload)?;
+        // Record semantics: a user-copy fault is EFAULT (Linux
+        // `skb_copy_datagram_msg`), and `truncated` then only ever means the
+        // declared capacity was smaller than the datagram.
+        let copied = write_record(dst, &msg.payload)?;
         Ok(NetlinkRead {
             len: if truncate { full } else { copied },
             truncated: full > copied,

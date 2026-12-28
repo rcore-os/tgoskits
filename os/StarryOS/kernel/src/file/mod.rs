@@ -213,8 +213,30 @@ impl From<Kstat> for statx {
     }
 }
 
-pub trait WriteBuf: Write + IoBufMut {}
-impl<T: Write + IoBufMut> WriteBuf for T {}
+/// A destination buffer for read-like file operations.
+///
+/// [`Write::write`] keeps Linux all-or-error copy discipline for the range
+/// it accepts: the whole `min(remaining_mut(), buf.len())` prefix reaches the
+/// destination or the call fails with `ax_io::IoError::BadAddress`, so
+/// record readers (eventfd, signalfd, inotify, datagrams, pipes) treat a
+/// user-copy fault as `-EFAULT` without special-casing torn prefixes.
+/// Stream-like readers that must commit a delivered prefix use
+/// [`WriteBuf::write_partial`] instead.
+///
+/// Both policies share one segmented cursor
+/// (`crate::mm::copy_cursor::CopyCursor`); a successful return of `n` always
+/// advances the destination by exactly `n`.
+pub trait WriteBuf: Write + IoBufMut {
+    /// Copy `buf` stopping at the first user-copy fault and report the prefix
+    /// that reached the destination.  A fault before the first byte is
+    /// `BadAddress`; a later fault returns the copied prefix as a short
+    /// write.  In-memory destinations copy up to capacity and never fault,
+    /// so the default implementation forwards to [`Write::write`].
+    fn write_partial(&mut self, buf: &[u8]) -> ax_io::Result<usize> {
+        self.write(buf)
+    }
+}
+impl WriteBuf for &mut [u8] {}
 pub type IoDst<'a> = dyn WriteBuf + 'a;
 
 /// A sampled `/proc` fd slot: the installed file and its identity token.

@@ -53,6 +53,9 @@
 #ifndef PERF_COUNT_SW_DUMMY
 #define PERF_COUNT_SW_DUMMY 9u
 #endif
+#ifndef PERF_COUNT_SW_CPU_CLOCK
+#define PERF_COUNT_SW_CPU_CLOCK 0u
+#endif
 #ifndef ARM_PMU_EVT_CPU_CYCLES
 #define ARM_PMU_EVT_CPU_CYCLES 0x11ull
 #endif
@@ -176,13 +179,65 @@ static int fail(const char *reason) {
     return 1;
 }
 
-int main(int argc, char **argv) {
-#if !defined(__aarch64__)
-    /* Hardware-PMU perf is aarch64-only (ARM PMUv3); skip-as-pass on other
-     * architectures so the cross-arch grouped C build/run stays green. */
-    printf("STARRY_PERF_RECORD_IOCTL_OK\n");
+/*
+ * A perf read must fail as a whole when the user buffer faults mid-copy.
+ * With read_format == 0 the kernel copies a single 8-byte counter, so a
+ * buffer ending 6 bytes before a PROT_NONE page boundary faults on byte 7:
+ * the read must report -1/EFAULT, never a success count whose last bytes
+ * the user never received (Linux copy_to_user semantics: the reported
+ * count never exceeds what was actually copied).
+ */
+static int test_read_crossing_buffer_reports_efault(void) {
+    struct perf_event_attr attr;
+    zero_attr(&attr);
+    attr.type = PERF_TYPE_SOFTWARE;
+    attr.config = PERF_COUNT_SW_CPU_CLOCK;
+    attr.flags = PERF_ATTR_FLAG_DISABLED;
+
+    long pfd = perf_event_open(&attr, 0, -1, -1, 0ul);
+    if (pfd < 0) {
+        return fail("torn-read: perf_event_open");
+    }
+
+    long page = sysconf(_SC_PAGESIZE);
+    char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED) {
+        close((int)pfd);
+        return fail("torn-read: mmap");
+    }
+    if (mprotect(area + page, (size_t)page, PROT_NONE) != 0) {
+        munmap(area, (size_t)page * 2);
+        close((int)pfd);
+        return fail("torn-read: mprotect");
+    }
+
+    /* Positive control: the same read into a fully valid buffer succeeds
+     * with the full 8 bytes, so a blanket EFAULT cannot pass this test. */
+    uint64_t good = 0;
+    if (read((int)pfd, &good, sizeof good) != (ssize_t)sizeof good) {
+        munmap(area, (size_t)page * 2);
+        close((int)pfd);
+        return fail("torn-read: control read into valid buffer");
+    }
+
+    char *crossing = area + page - 6;
+    errno = 0;
+    ssize_t ret = read((int)pfd, crossing, 8);
+    int saved = errno;
+    munmap(area, (size_t)page * 2);
+    close((int)pfd);
+    if (ret != -1 || saved != EFAULT) {
+        char msg[96];
+        snprintf(msg, sizeof msg,
+                 "torn-read: read returned %zd errno=%d (want -1/EFAULT)",
+                 ret, saved);
+        return fail(msg);
+    }
     return 0;
-#endif
+}
+
+int main(int argc, char **argv) {
     /* Post-exec child: burn cycles so the attached counter overflows often. */
     if (argc > 1 && strcmp(argv[1], "--busy") == 0) {
         volatile uint64_t spin = 0;
@@ -197,6 +252,18 @@ int main(int argc, char **argv) {
         (void)spin;
         return 0;
     }
+
+    /* Arch-independent torn-copy guard; runs before the aarch64-only
+     * hardware-PMU skip below. */
+    if (test_read_crossing_buffer_reports_efault() != 0) {
+        return 1;
+    }
+#if !defined(__aarch64__)
+    /* Hardware-PMU perf is aarch64-only (ARM PMUv3); skip-as-pass on other
+     * architectures so the cross-arch grouped C build/run stays green. */
+    printf("STARRY_PERF_RECORD_IOCTL_OK\n");
+    return 0;
+#endif
 
     int go[2];
     if (pipe(go) != 0) {
