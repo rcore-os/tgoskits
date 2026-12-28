@@ -66,6 +66,10 @@ fn dynamic_table(bytes: &[u8]) -> Result<(u64, u64), InvalidImage> {
             7 => &mut address,    // DT_RELA
             8 => &mut len,        // DT_RELASZ
             9 => &mut entry_size, // DT_RELAENT
+            // The hot entry applies only RELA. Reject a RELR table address
+            // or a nonzero size, including incomplete table declarations.
+            35 if Le::read_u64(&entry[8..]) != 0 => return Err(InvalidImage::Dynamic), // DT_RELRSZ
+            36 => return Err(InvalidImage::Dynamic),                                   // DT_RELR
             _ => continue,
         };
         if field.replace(Le::read_u64(&entry[8..])).is_some() {
@@ -241,4 +245,49 @@ fn find_names<R: ImageReader>(
         return Err(InvalidImage::Symbols.into());
     }
     Ok((begin, end))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::{InvalidImage, LINK_BASE, RELA_SIZE, dynamic_table};
+
+    const RELA_ADDRESS: u64 = LINK_BASE + 0x1000;
+
+    fn parse_with(extra: &[(u64, u64)]) -> Result<(u64, u64), InvalidImage> {
+        let rela = [
+            (7, RELA_ADDRESS),
+            (8, RELA_SIZE as u64),
+            (9, RELA_SIZE as u64),
+        ];
+        let mut bytes = Vec::new();
+        for &(tag, value) in rela.iter().chain(extra).chain(&[(0, 0)]) {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        dynamic_table(&bytes)
+    }
+
+    #[test]
+    fn accepts_rela_without_a_relr_table() {
+        assert_eq!(parse_with(&[]), Ok((RELA_ADDRESS, RELA_SIZE as u64)));
+        assert_eq!(
+            parse_with(&[(35, 0), (37, 8)]),
+            Ok((RELA_ADDRESS, RELA_SIZE as u64))
+        );
+    }
+
+    #[test]
+    fn rejects_relr_table_declarations() {
+        let relr = (36, RELA_ADDRESS + 0x1000);
+        let relr_size = (35, 8);
+        let relr_entry = (37, 8);
+        assert_eq!(
+            parse_with(&[relr, relr_size, relr_entry]),
+            Err(InvalidImage::Dynamic)
+        );
+        assert_eq!(parse_with(&[relr]), Err(InvalidImage::Dynamic));
+        assert_eq!(parse_with(&[relr_size]), Err(InvalidImage::Dynamic));
+    }
 }
