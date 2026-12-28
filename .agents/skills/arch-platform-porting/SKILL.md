@@ -21,7 +21,6 @@ description: 为 ArceOS、StarryOS、Axvisor、someboot、动态统一可扩展�
 
 执行非审查任务时先读上述各篇，沿用以下适用规则。
 
-
 Starry 发行版调试涉及串口登录、交互日志或从串口启动 Wayland 应用时，读取[串口与图形会话](references/starry-serial-console.md)，先区分控制台、登录服务和实际图形会话。
 
 任务涉及早期启动、陷阱向量、内存管理单元、对称多处理、退出统一可扩展固件接口启动服务或 Axvisor LoongArch 虚拟化扩展 QEMU 时，完整读取 `references/boot-debugging.md`。
