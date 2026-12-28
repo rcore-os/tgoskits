@@ -22,8 +22,9 @@ pub(super) struct Telemetry {
 impl Telemetry {
     pub(super) fn require_codex_read(&self, name: &str) -> anyhow::Result<()> {
         ensure!(
-            self.observed_reads.as_ref().is_some_and(|paths|
-                paths.contains(&format!(".agent-review-context/{name}"))),
+            self.observed_reads
+                .as_ref()
+                .is_some_and(|paths| paths.contains(&format!(".agent-review-context/{name}"))),
             "no successful read of {name} observed in Codex trace"
         );
         Ok(())

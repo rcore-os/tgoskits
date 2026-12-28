@@ -81,6 +81,8 @@ cargo xtask agent-review-bench run --staged \
   --min-recall 100 --min-blocking-recall 100
 ```
 
+下图展示每类会话能看到的输入。草稿供最后复核用，已知问题只在报告完成后进入评分。
+
 ```mermaid
 flowchart LR
     diff[同一份补丁和只读参考源码] --> local[按文件分组检查实现]
@@ -101,6 +103,23 @@ flowchart LR
 分组仅用合成仓库的 `git diff --numstat -z --no-renames bench-base..HEAD`。每个文件按增删总行数计权，小文件及二进制文件至少计 80。将累计权重按每组 800、最多 12 组均分，按各文件的权重中点分组。保留完整文件和原顺序，跳过空组。每题另有跨层、设计、测试和复核各一次，总计 5 到 16 次评审，外加一次独立评分。提交较大时请预留时间和推理用量。比较不同模式时同时报告成本，不能把分阶段成绩当成单次调用的能力。
 
 每题的 `stages/plan.json` 保存分组和任务顺序。按序号打开 `stages/<序号>/review.json` 查看草稿，最后一阶段直接写题目目录的最终审查。各阶段的 `usage.json` 记录耗时和用量。题目级用量求和，显式读取路径取并集，某阶段缺少的指标整体记为未知。
+
+### 1.5 用同一批草稿比较复核方法
+
+当草稿已经指出问题，最终报告却撤回了它，重新生成所有草稿会同时改变取证和判断。保留上次完整分阶段回放的输出目录，把它传给 `--drafts-from`。用相同的参考源码环境变量和题目选择，只更换复核技能版本，就能单独观察最后这一步。
+
+```bash
+cargo xtask agent-review-bench run --staged \
+  --drafts-from target/agent-review-bench/original \
+  --output target/agent-review-bench/verify-only \
+  --agent codex --profile deepseek --model deepseek-flash \
+  --grader-model gpt-6.3-astra --skills-rev HEAD \
+  --min-recall 100 --min-blocking-recall 100
+```
+
+`DraftSource` 从原始 `summary.json` 读取来源信息，要求原技能已经固定提交，参考库名称与提交一致，每题的基准和被审提交相同。`stages::review` 从补丁重新生成分组，逐项核对任务与路径。复核只接收每个阶段的结构化草稿，不读取旧的最终报告和评分。历史 Codex 产物若没有阶段读取记录，或来源本身已经复用了草稿，不能作为输入。请使用保留原样的本地可信产物，这些检查不能鉴别被人改写的草稿。
+
+新目录的 `summary.json` 用 `frozen_drafts` 单列原始时间、技能提交、参考版本和评审配置。复用的草稿保存在对应阶段，只有新执行的复核记录 `usage.json`。本轮审查用量只含这一次调用，之后另行独立评分。报告注明「固定草稿复核」，整套技能从头取证的能力仍需完整回放验证。
 
 ## 2. 新增题目
 

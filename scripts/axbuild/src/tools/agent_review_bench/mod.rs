@@ -794,10 +794,15 @@ mod tests {
         assert_eq!(replayed["cases"][0]["telemetry"]["input_tokens"], 10);
         assert_eq!(replayed["caught"], 0);
         let calls = fs::read_to_string(program.with_extension("args")).unwrap();
-        assert_eq!(calls.matches("$review-single-pr offline-benchmark").count(), 6);
+        assert_eq!(
+            calls.matches("$review-single-pr offline-benchmark").count(),
+            6
+        );
         let mut versions = Inputs::prepare(root, None).unwrap().versions;
         assert!(stages::DraftSource::open(replay, &versions).is_err());
-        versions.references.insert("linux".into(), case.head.clone());
+        versions
+            .references
+            .insert("linux".into(), case.head.clone());
         assert!(stages::DraftSource::open(output, &versions).is_err());
         let plan = artifacts.join("stages/plan.json");
         fs::write(&plan, "[]").unwrap();
