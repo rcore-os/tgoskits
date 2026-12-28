@@ -1215,6 +1215,9 @@ fn do_io_getevents(
             return Ok(completed as isize);
         }
         if context.destroying.load(Ordering::Acquire) {
+            if completed == 0 {
+                return Err(invalid_context());
+            }
             return Ok(completed as isize);
         }
 
@@ -1270,11 +1273,10 @@ pub fn sys_io_setup(
     ));
     AIO_CONTEXTS.write().insert(ctx_id, context.clone());
 
-    // If writing ctxp fails, roll back both the global entry and mapping.
+    // If writing ctxp fails, remove the global entry and let the last owner unmap the ring.
     let ctx_value = ring_vaddr.as_usize();
     if let Err(err) = ctxp.vm_write(current, ctx_value) {
         AIO_CONTEXTS.write().remove(&ctx_id);
-        let _ = context.aspace.lock().unmap(ring_vaddr, ring_size);
         return Err(err.into());
     }
     debug!(
