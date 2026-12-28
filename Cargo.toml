@@ -408,6 +408,7 @@ rand_core = { version = "0.6.4", default-features = false }
 # Match tungstenite so AxVisor can force software hashing on soft-float targets.
 sha1-websocket = { package = "sha1", version = "0.10" }
 sha1 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.10", default-features = false }
 syn = "3.0.3"
 subtle = { version = "2.6.1", default-features = false }
 toml = { version = "1", default-features = false }
