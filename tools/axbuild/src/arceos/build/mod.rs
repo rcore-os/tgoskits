@@ -24,8 +24,9 @@ pub use super::config::ArceosConfig;
 use crate::context::{AppContext, ResolvedBuildRequest};
 
 const PLATFORM: &str = "axplat-dyn-arceos";
+const APP_RUNNER: &str = "arceos-app-runner";
 
-// Cargo names every selected application after the platform binary. Keep the
+// Cargo names routed applications after their shared entry binary. Keep the
 // application paths used by bootloaders and by multi-guest configurations
 // across sequential builds of different applications on the same platform.
 pub(crate) async fn build_application(
@@ -33,7 +34,8 @@ pub(crate) async fn build_application(
     request: &ResolvedBuildRequest,
     cargo: Cargo,
 ) -> anyhow::Result<PathBuf> {
-    let selected = cargo.package == PLATFORM && request.package != PLATFORM;
+    let selected =
+        matches!(cargo.package.as_str(), PLATFORM | APP_RUNNER) && cargo.package != request.package;
     let to_bin = cargo.to_bin;
     let output = app
         .build(cargo, request.config_path().map(Path::to_path_buf))

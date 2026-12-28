@@ -320,6 +320,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-app-runner"
+version = "0.5.16"
+dependencies = [
+ "arceos",
+ "arceos-arce-agent",
+ "arceos-axtest-sg2002-usb-msc",
+ "arceos-component-bench",
+ "arceos-httpclient",
+ "arceos-httpserver",
+ "arceos-io-test",
+ "arceos-ivshmem-publisher",
+ "arceos-ivshmem-subscriber",
+ "arceos-pci-memory-test",
+ "arceos-scheduler-latency-bench",
+ "arceos-shell",
+ "arceos-thread-test",
+ "arceos-tokio-test",
+ "arceos-virtio-blk-test",
+ "arceos-virtio-net-peer",
+ "ax-driver",
+ "ax-runtime",
+ "ax-std",
+ "axplat-dyn",
+ "task-switch",
+]
+
+[[package]]
 name = "arceos-arce-agent"
 version = "0.2.0"
 dependencies = [
@@ -1845,27 +1872,11 @@ name = "axplat-dyn-arceos"
 version = "0.5.16"
 dependencies = [
  "arceos",
- "arceos-arce-agent",
- "arceos-axtest-sg2002-usb-msc",
- "arceos-component-bench",
  "arceos-helloworld",
- "arceos-httpclient",
- "arceos-httpserver",
- "arceos-io-test",
- "arceos-ivshmem-publisher",
- "arceos-ivshmem-subscriber",
- "arceos-pci-memory-test",
- "arceos-scheduler-latency-bench",
- "arceos-shell",
- "arceos-thread-test",
- "arceos-tokio-test",
- "arceos-virtio-blk-test",
- "arceos-virtio-net-peer",
  "ax-driver",
  "ax-runtime",
  "ax-std",
  "axplat-dyn",
- "task-switch",
 ]
 
 [[package]]

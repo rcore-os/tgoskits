@@ -19,6 +19,8 @@ Starry 发行版调试涉及串口登录、交互日志或从串口启动 Waylan
 
 先核对最终程序 `#[platform::export] impl platform::Platform for Machine` 选择的各项实现，再核对 `Kernel::<Machine>` 消费的启动凭证。实现板级接口的普通 `impl` 不能同时再导出同一份 `trait-ffi` 符号。`platforms/axplat-dyn/src/boot/mod.rs` 绑定处理器入口并向内核交接，`boot/resources.rs` 实现 `BootIf`，负责发布启动参数、设备树和初始内存文件系统资源。最终程序从各自的 `bin` 目录构建，板卡运行配置在 `platforms/axplat-dyn/boards/`，ArceOS 的 C 静态库适配在 `platforms/axplat-dyn/adapters/arceos-c/`。
 
+`platforms/axplat-dyn/bin/arceos` 仅装配 Hello World，不在这里添加其他应用的选择逻辑。其他内置 Rust 应用共用 `apps/arceos/runner`。排查构建或独立导出时，核对 `--package` 指定的应用、实际链接的入口和按应用名保存的镜像，不能用 Hello World 的输出证明其他应用已启动。
+
 仓库外的 Axvisor 后端通过 `axvisor` 的 `runtime` 功能使用 `axvisor::Kernel::<Machine>::new(boot).run(application)`，并在运行时入口初始化 `GuestBackend` 后调用 `backend::boot_guests`。客户机目录和启动筛选由 Axvisor 负责，设备和虚拟处理器由后端负责。多核平台启用 `smp` 并调用 `Kernel::<Machine>::start_secondary(boot)`。目标支持仓库的标准库兼容层时，可启用 `std-compat` 并调用 `Kernel::<Machine>::new(boot).run_rust_main()`。内置后端由官方平台选择 `axvm` 功能。
 
 - 处理器指令放在 `ax-cpu` 或外部后端。官方 `axplat-arch` 实现公共硬件契约。固定板卡不得被迫链接设备树、ACPI、驱动发现或虚拟化后端。

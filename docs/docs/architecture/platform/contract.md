@@ -52,7 +52,7 @@ impl platform::Platform for Machine {
 }
 ```
 
-主核和次核属性分别接入 `__someboot_main` 和 `__somehal_secondary`。开启 `smp` 时，两个入口放在同一模块，缺少次核入口将无法通过编译。主核负责一次性初始化，次核收到放行信号后进入同一装配的调度器。这里的 `application` 是最终程序选择的应用模块。`main()` 不是固件入口，不能在初始化标准库之前直接调用它。
+主核和次核属性分别接入 `__someboot_main` 和 `__somehal_secondary`。开启 `smp` 时，两个入口放在同一模块，缺少次核入口将无法通过编译。主核负责一次性初始化，次核收到放行信号后进入同一装配的调度器。平台示例只启动 Hello World，其他内置 Rust 应用在 `apps/arceos/runner` 中选择。`main()` 不是固件入口，不能在初始化标准库之前直接调用它。
 
 ```rust
 #[axplat_dyn::primary_cpu]
@@ -62,7 +62,7 @@ fn kernel_main(boot: PrimaryBoot) -> ! {
 }
 
 fn main() {
-    application::run();
+    arceos_helloworld::run();
 }
 
 #[axplat_dyn::secondary_cpu]

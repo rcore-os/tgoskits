@@ -1,4 +1,4 @@
-//! Select the application library linked by this platform.
+//! Select the application library linked by the runner.
 
 #[cfg(feature = "app-arceos-arce-agent")]
 pub use arceos_arce_agent::run;
@@ -6,8 +6,6 @@ pub use arceos_arce_agent::run;
 pub use arceos_axtest_sg2002_usb_msc::run;
 #[cfg(feature = "app-arceos-component-bench")]
 pub use arceos_component_bench::run;
-#[cfg(feature = "app-arceos-helloworld")]
-pub use arceos_helloworld::run;
 #[cfg(feature = "app-arceos-httpclient")]
 pub use arceos_httpclient::run;
 #[cfg(feature = "app-arceos-httpserver")]

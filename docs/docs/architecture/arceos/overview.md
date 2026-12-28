@@ -10,7 +10,9 @@ ArceOS 将内存分配、任务调度、中断和时间服务组装为内核库�
 
 ## 1. 从应用到镜像
 
-例如执行 `cargo xtask arceos build --package arceos-helloworld --arch aarch64` 时，构建工具根据应用包名选中 `axplat-dyn-arceos` 的应用功能。最终可执行目标为 `arceos`，应用的公开函数位于 `apps/arceos/helloworld/src/lib.rs`。
+执行 `cargo xtask arceos build --package arceos-helloworld --arch aarch64` 时，构建工具选择 `platforms/axplat-dyn/bin/arceos`。这里仅演示 Hello World：`main()` 直接调用 `apps/arceos/helloworld/src/lib.rs` 提供的 `arceos_helloworld::run()`。
+
+指定其他内置 Rust 应用时，例如 `--package arceos-thread-test`，构建工具选择 `apps/arceos/runner`，只链接选中的应用库。镜像仍按请求的应用包名保存。添加这类应用时，在 `apps/arceos/` 下维护应用和选择逻辑，无需改平台示例。
 
 ### 1.1 入口选择
 

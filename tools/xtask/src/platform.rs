@@ -12,6 +12,9 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use toml::{Table, Value};
 
+const HELLO_WORLD: &str = "arceos-helloworld";
+const ARCEOS_RUNNER: &str = "apps/arceos/runner";
+
 #[derive(Parser)]
 #[command(name = "cargo xtask platform")]
 struct Options {
@@ -27,7 +30,7 @@ enum PlatformCommand {
         platform: String,
         #[arg(long, value_enum)]
         kernel: Kernel,
-        /// ArceOS application library selected by this platform.
+        /// ArceOS application library included in the exported project.
         #[arg(long)]
         package: Option<String>,
         /// New directory. Existing projects are never overwritten.
@@ -54,7 +57,7 @@ pub fn run(root: &Path, arguments: impl Iterator<Item = OsString>) -> Result<()>
     let (name, app) = match kernel {
         Kernel::Arceos => (
             "arceos",
-            Some(package.unwrap_or_else(|| "arceos-helloworld".into())),
+            Some(package.unwrap_or_else(|| HELLO_WORLD.into())),
         ),
         Kernel::Starry | Kernel::Axvisor => {
             ensure!(
@@ -72,7 +75,12 @@ pub fn run(root: &Path, arguments: impl Iterator<Item = OsString>) -> Result<()>
         }
     };
     ensure!(!output.exists(), "{} already exists", output.display());
-    let entry = PathBuf::from(format!("platforms/{platform}/bin/{name}"));
+    let runner_app = app.as_deref().filter(|app| *app != HELLO_WORLD);
+    let entry = if runner_app.is_some() {
+        PathBuf::from(ARCEOS_RUNNER)
+    } else {
+        PathBuf::from(format!("platforms/{platform}/bin/{name}"))
+    };
     let mut image = manifest(&root.join(&entry))?;
     if let Some(app) = &app {
         select_application(&mut image, app)?;
@@ -106,9 +114,9 @@ pub fn run(root: &Path, arguments: impl Iterator<Item = OsString>) -> Result<()>
     fs::create_dir_all(parent)?;
     let stage = tempfile::tempdir_in(parent)?;
     let dest = stage.path();
-    copy_sources(root, dest, &entry, &packages)?;
+    copy_sources(root, dest, &entry, name, &packages)?;
     write_workspace(dest, &mut workspace, &entry, &packages, &inherited)?;
-    if let Some(app) = &app {
+    if let Some(app) = runner_app {
         fs::write(
             dest.join(&entry).join("src/application.rs"),
             format!("pub use {}::run;\n", app.replace('-', "_")),
@@ -209,6 +217,7 @@ fn copy_sources(
     root: &Path,
     dest: &Path,
     entry: &Path,
+    kernel: &str,
     packages: &BTreeMap<PathBuf, Table>,
 ) -> Result<()> {
     let listing = Command::new("git")
@@ -227,9 +236,11 @@ fn copy_sources(
         "git ls-files failed: {}",
         String::from_utf8_lossy(&listing.stderr)
     );
+    // The runner gets a pruned selector below; Hello World needs none.
+    let application = (kernel == "arceos").then(|| entry.join("src/application.rs"));
     for file in listing.stdout.split(|b| *b == 0).filter(|f| !f.is_empty()) {
         let path = Path::new(std::str::from_utf8(file)?);
-        if !belongs_to_entry(path, entry, packages) {
+        if application.as_deref() == Some(path) || !belongs_to_entry(path, kernel, packages) {
             continue;
         }
         let source = root.join(path).canonicalize()?;
@@ -247,7 +258,7 @@ fn copy_sources(
 
 // The platform library contains sibling binaries and board presets. Copy
 // shared hardware and firmware, but only the selected system's sources.
-fn belongs_to_entry(path: &Path, entry: &Path, packages: &BTreeMap<PathBuf, Table>) -> bool {
+fn belongs_to_entry(path: &Path, kernel: &str, packages: &BTreeMap<PathBuf, Table>) -> bool {
     let Ok(relative) = path.strip_prefix("platforms/axplat-dyn") else {
         return true;
     };
@@ -261,7 +272,7 @@ fn belongs_to_entry(path: &Path, entry: &Path, packages: &BTreeMap<PathBuf, Tabl
         && let Some(owner) = board.iter().nth(1)
         && matches!(owner.to_str(), Some("arceos" | "starry" | "axvisor"))
     {
-        return Some(owner) == entry.file_name();
+        return owner == kernel;
     }
     true
 }

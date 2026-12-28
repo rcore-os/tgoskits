@@ -38,6 +38,10 @@ flowchart TD
 
 ### 2.2 应用边界
 
+`platforms/axplat-dyn/bin/arceos` 只演示 Hello World。它在 `main()` 里直接调用 `arceos_helloworld::run()`，不维护其他应用的依赖和选择表。其他内置 Rust 应用在 `apps/arceos/runner` 共用一套主次核入口，在构建时选择一个应用库。这样既不要求板级示例了解所有应用，也不用给每个应用复制启动代码。两个入口分别链接，不能在同一镜像里同时导出平台。
+
+`cargo xtask arceos` 仍按应用包名选择目标；`platform export` 默认导出 Hello World，指定其他应用时只保留该应用及其依赖。构建产物按所选应用命名，避免多个客户机读到同一个镜像。导出未知应用时应报错，不得回退到默认示例。自带入口的工程不经过这两个应用入口。
+
 `Kernel::run_rust_main` 保留 ArceOS 和 Axvisor 的标准库准备与编译器入口，不直接从主核回调执行 Rust `main`。ArceOS 可选裸机或 C 回调，使用 `Automatic`；Axvisor 以 `Deferred` 将根资源准备交给宿主。应用返回后统一关机。Starry 的 `run` 保留 `EarlyUserspace` 和首个进程的发布顺序，自定义系统调用入口在创建用户线程前安装；首线程退出不代替用户空间决定关机。缺少实际入口、启动凭证不匹配及重复导出需在构建时暴露，平台或设备失败沿用已有日志和终止路径。
 
 ### 2.3 切换与验收

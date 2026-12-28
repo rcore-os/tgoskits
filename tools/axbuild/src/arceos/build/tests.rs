@@ -2,7 +2,8 @@ use std::fs;
 
 use tempfile::tempdir;
 
-use super::{ArceosConfig, CommonConfig, resolve_app_c_dir, resolve_cargo_config};
+use super::{APP_RUNNER, PLATFORM, resolve_app_c_dir, resolve_cargo_config};
+use crate::context::{WorkspaceContext, test_support::arceos_request};
 
 #[test]
 fn app_c_build_config_rejects_missing_source_dir() {
@@ -39,56 +40,98 @@ fn app_c_source_dir_must_be_absolute() {
 }
 
 #[test]
-fn resolved_platform_application_adds_boot_display_without_losing_app_features() {
-    let workspace = crate::context::WorkspaceContext::discover(None).unwrap();
-    for (requested, retained) in [
-        ("boot-splash", "arceos-helloworld/boot-splash"),
-        ("local-terminal", "arceos-helloworld/local-terminal"),
-        ("ax-std/boot-splash", "arceos-helloworld/boot-splash"),
+fn resolved_application_selects_the_entry_and_forwards_features() {
+    let workspace = WorkspaceContext::discover(None).unwrap();
+    let scratch = tempdir().unwrap();
+    let input = scratch.path().join("build.toml");
+    let cases: [(_, _, _, &[&str], &[&str]); 5] = [
         (
-            "arceos-helloworld/local-terminal",
-            "arceos-helloworld/local-terminal",
+            "arceos-helloworld",
+            PLATFORM,
+            "arceos",
+            &["boot-splash"],
+            &["arceos-helloworld/boot-splash", "axplat-dyn/boot-display"],
         ),
-    ] {
-        let common = CommonConfig {
-            target: Some("x86_64-unknown-none".to_owned()),
-            features: vec![requested.to_owned()],
-            ..CommonConfig::default()
-        };
-        let runtime_env = ax_config::RuntimeEnv::default();
-        let runtime =
-            ax_config::resolve_runtime(common.max_cpu_num, common.runtime.clone(), &runtime_env)
-                .unwrap();
-        let mut config = ArceosConfig::default();
-        config.package = Some("arceos-helloworld".to_owned());
-        config.common = common;
-        let request = crate::context::ResolvedBuildRequest {
-            package: "arceos-helloworld".to_owned(),
-            arch: "x86_64".to_owned(),
-            target: "x86_64-unknown-none".to_owned(),
-            smp: None,
-            debug: false,
-            source: crate::build::ConfigSource::Custom,
-            config,
-            runtime,
-            runtime_env,
-            environment_features: Vec::new(),
-            qemu_config: None,
-            uboot_config: None,
-        };
+        (
+            "arceos-helloworld",
+            PLATFORM,
+            "arceos",
+            &["ax-std/boot-splash"],
+            &["arceos-helloworld/boot-splash", "axplat-dyn/boot-display"],
+        ),
+        (
+            "arceos-shell",
+            APP_RUNNER,
+            APP_RUNNER,
+            &["local-terminal", "ax-std/efi-handoff", "smp"],
+            &[
+                "arceos-shell/local-terminal",
+                "axplat-dyn/boot-display",
+                "axplat-dyn/efi",
+                "axplat-dyn/efi-handoff",
+                "ax-std/efi-handoff",
+                "ax-std/smp",
+            ],
+        ),
+        (
+            "arceos-shell",
+            APP_RUNNER,
+            APP_RUNNER,
+            &["arceos-shell/local-terminal"],
+            &["arceos-shell/local-terminal", "axplat-dyn/boot-display"],
+        ),
+        (
+            "arceos-axtest-sg2002-usb-msc",
+            APP_RUNNER,
+            APP_RUNNER,
+            &[
+                "axplat-dyn/thead-mae",
+                "ax-driver/serial",
+                "ax-driver/sg2002-dwc2",
+            ],
+            &[
+                "axplat-dyn/thead-mae",
+                "ax-driver/serial",
+                "ax-driver/sg2002-dwc2",
+            ],
+        ),
+    ];
+    for (app, entry, bin, requested, retained) in cases {
+        let mut request = arceos_request(&input, app, "riscv64", "riscv64gc-unknown-none-elf");
+        request.config.common.features =
+            requested.iter().map(|feature| (*feature).into()).collect();
+        request.config.common.no_default_features = true;
 
         let (cargo, _) = resolve_cargo_config(&request, &workspace).unwrap();
 
-        assert_eq!(cargo.package, super::PLATFORM);
-        assert_eq!(cargo.bin.as_deref(), Some("arceos"));
-        assert!(cargo.features.iter().any(|feature| feature == retained));
-        assert!(
+        assert_eq!(cargo.package, entry);
+        assert_eq!(cargo.bin.as_deref(), Some(bin));
+        assert_eq!(
             cargo
                 .features
                 .iter()
-                .any(|feature| feature == "axplat-dyn/boot-display"),
-            "missing platform display feature for {requested}: {:?}",
-            cargo.features
+                .map(String::as_str)
+                .filter(|feature| feature.starts_with("app-"))
+                .collect::<Vec<_>>(),
+            [format!("app-{app}").as_str()],
         );
+        assert_eq!(
+            cargo
+                .args
+                .iter()
+                .filter(|arg| *arg == "--no-default-features")
+                .count(),
+            1,
+        );
+        for feature in retained {
+            assert!(
+                cargo
+                    .features
+                    .iter()
+                    .any(|actual| actual.as_str() == *feature),
+                "missing feature {feature} for {app}: {:?}",
+                cargo.features,
+            );
+        }
     }
 }

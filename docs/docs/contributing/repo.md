@@ -4,15 +4,16 @@
 
 以给新开发板运行 Starry 为例。先看 `platforms/axplat-dyn/bin/starry/src/main.rs`。这个文件决定最终执行哪个内核。`#[platform::export]` 标记的 `impl` 逐项选择硬件实现。主核调用 `Kernel::<Machine>::new(boot).run()`，次核调用 `Kernel::<Machine>::start_secondary(boot)`。替换板级实现不需要修改内核。
 
-图中实线表示软件包依赖，虚线表示接口实现。三个程序分别编译，每次只选择一个内核。应用与平台在最终链接时相遇。
+图中实线表示软件包依赖，虚线表示接口实现。每个程序独立编译，每次只选择一个内核。ArceOS 的平台示例只运行 Hello World，其他内置 Rust 应用共用 `apps/arceos/runner`。
 
 ```mermaid
 flowchart TD
-  A["bin/arceos"] --> AC["arceos 应用库"]
-  A --> K1["kernels/arceos"]
+  A["bin/arceos"] --> AC["Hello World"]
+  T["apps/arceos/runner"] --> TC["选中的其他应用库"]
+  A & T --> K1["kernels/arceos"]
   S["bin/starry"] --> K2["kernels/starry"]
   V["bin/axvisor"] --> K3["kernels/axvisor"]
-  A & S & V --> P["platforms/axplat-dyn"]
+  A & T & S & V --> P["platforms/axplat-dyn"]
   P --> B["boot 与 platforms/common"]
   P -. 实现 .-> I["components/platform/ax-plat"]
   K1 & K2 & K3 --> R["ax-runtime 和各自启用的组件"]

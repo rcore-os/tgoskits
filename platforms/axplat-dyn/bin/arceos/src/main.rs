@@ -1,6 +1,4 @@
-//! The platform owns the executable and chooses one application at link time.
-
-mod application;
+//! An explicit dynamic platform assembly running ArceOS Hello World.
 
 use arceos::{Kernel, PrimaryBoot, platform};
 
@@ -26,7 +24,7 @@ fn primary(boot: PrimaryBoot) -> ! {
 }
 
 fn main() {
-    application::run();
+    arceos_helloworld::run();
 }
 
 #[axplat_dyn::secondary_cpu]

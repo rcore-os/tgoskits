@@ -9,10 +9,11 @@ sidebar_label: "验证与调试"
 
 ## 1. 独立构建
 
-从仓库根目录运行导出命令。输出目录必须不存在。导出工具按依赖关系复制选中的平台、应用、内核和本地依赖，保留目标描述文件和独立的构建入口。三个示例分别使用自己的目录。
+从仓库根目录运行导出命令。输出目录必须不存在。导出工具按依赖关系复制选中的平台、应用、内核和本地依赖，保留目标描述文件和独立的构建入口。ArceOS 默认导出 Hello World；指定其他应用时，从 `apps/arceos/runner` 导出仅含所选应用的工程。
 
 ```bash
-cargo xtask platform export --platform axplat-dyn --kernel arceos --package arceos-helloworld --output /tmp/platform-arceos
+cargo xtask platform export --platform axplat-dyn --kernel arceos --output /tmp/platform-arceos
+cargo xtask platform export --kernel arceos --package arceos-thread-test --output /tmp/platform-threads
 cargo xtask platform export --kernel starry --output /tmp/platform-starry
 cargo xtask platform export --kernel axvisor --output /tmp/platform-axvisor
 ```
@@ -21,6 +22,7 @@ cargo xtask platform export --kernel axvisor --output /tmp/platform-axvisor
 
 ```bash
 (cd /tmp/platform-arceos && cargo xtask arceos build --arch aarch64 -p arceos-helloworld)
+(cd /tmp/platform-threads && cargo xtask arceos build --arch aarch64 -p arceos-thread-test)
 (cd /tmp/platform-starry && cargo xtask starry build --arch aarch64)
 (cd /tmp/platform-axvisor && cargo xtask axvisor build --arch aarch64)
 ```
@@ -33,6 +35,7 @@ cargo xtask platform export --kernel axvisor --output /tmp/platform-axvisor
 
 ```bash
 cargo xtask arceos qemu --arch aarch64 --package arceos-helloworld
+cargo xtask arceos qemu --arch aarch64 --package arceos-thread-test
 cargo xtask arceos test qemu --arch aarch64 --test-group c
 cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case task-ipi
 cargo xtask starry test qemu --arch aarch64 --test-case qemu/host-initramfs

@@ -1,6 +1,6 @@
 # ArceOS 动态平台入口
 
-此处装配 ArceOS 内核和所选的 Rust 应用，生成 `arceos` 可执行文件。[`src/main.rs`](src/main.rs) 用 `#[platform::export]` 明确选择板级实现，并用 `#[axplat_dyn::primary_cpu]` 和 `#[axplat_dyn::secondary_cpu]` 绑定主次核的 Rust 回调。编译输入由 `ax_config::CommonConfig` 和 `ArceosConfig` 表达，内置配方位于仓库根目录下的 `tools/axbuild/src/arceos/config/presets/`。
+此处只装配 ArceOS 内核和 Hello World，生成 `arceos` 可执行文件。[`src/main.rs`](src/main.rs) 用 `#[platform::export]` 明确选择九项板级实现，用 `#[axplat_dyn::primary_cpu]` 和 `#[axplat_dyn::secondary_cpu]` 绑定主次核回调，并在 `main()` 中直接调用 `arceos_helloworld::run()`。其他内置 Rust 应用使用独立的[共享入口](../../../../apps/arceos/runner/)。编译输入由 `ax_config::CommonConfig` 和 `ArceosConfig` 表达，内置配方位于仓库根目录下的 `tools/axbuild/src/arceos/config/presets/`。
 
 动态平台启用 `smp` 时，两个入口属性必须放在同一个 Rust 模块内。未启用时，次核属性会丢弃整个函数，包括签名和函数体。
 
