@@ -98,13 +98,12 @@ pub(crate) async fn prepare_resolved_qemu_cases(
                     case.case.display_name
                 )
             })?;
-        qemu_test::apply_smp_qemu_arg(
-            &mut qemu,
-            request
-                .smp
-                .or(request.config.common.max_cpu_num)
-                .or(Some(1)),
-        );
+        let effective_smp = request
+            .smp
+            .or_else(|| qemu_test::smp_from_qemu_arg(&qemu))
+            .or(request.config.common.max_cpu_num)
+            .or(Some(1));
+        qemu_test::apply_smp_qemu_arg(&mut qemu, effective_smp);
         if let Some(configure) = configure {
             configure(&mut qemu, case.feature.as_deref());
         }

@@ -153,7 +153,6 @@ fn plan_run(
         bail!("Rust profile `{profile}` selects no target tests");
     }
     build_config.common.validate()?;
-    let guest_cpus = build_config.common.max_cpu_num.unwrap_or(1);
     let build_identity = serde_json::to_vec(&(
         &case.package,
         target,
@@ -164,6 +163,9 @@ fn plan_run(
         &build,
     ))?;
     let mut checks: ostool::run::qemu::QemuConfig = runtime.clone().try_into()?;
+    let guest_cpus = crate::execution::qemu::smp_from_qemu_arg(&checks)
+        .or(build_config.common.max_cpu_num)
+        .unwrap_or(1);
     crate::execution::qemu::apply_smp_qemu_arg(&mut checks, Some(guest_cpus));
     apply_rust_qemu_feature_overrides(&mut checks, Some(profile));
     crate::execution::qemu::apply_timeout_scale(&mut checks);
@@ -340,8 +342,25 @@ category='example'
         )
         .unwrap();
         assert_eq!(one.cargo_features, ["ax-std/smp", "sample"]);
+        assert_eq!(one.guest_cpus, 4);
         assert_eq!(counts(&[one, two]), (1, 2, 1));
         assert!(!dir.path().join("does-not-exist.img").exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        fs::write(
+            &case.case.qemu_config_path,
+            "args = ['-smp', '5']\nuefi = false\nfail_regex = []\ntimeout = 1\n",
+        )
+        .unwrap();
+        let explicit_smp = plan_run(
+            &case,
+            "riscv64",
+            "target",
+            &graph,
+            &catalog,
+            &["smp".into()],
+        )
+        .unwrap();
+        assert_eq!(explicit_smp.guest_cpus, 5);
     }
 }

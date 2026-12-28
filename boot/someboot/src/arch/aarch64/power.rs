@@ -130,3 +130,27 @@ pub(crate) fn cpu_on(
     };
     Ok(())
 }
+
+pub(crate) fn cpu_off() -> smccc::psci::error::Error {
+    let Some(method) = *METHOD else {
+        return smccc::psci::error::Error::NotSupported;
+    };
+    let result = match method {
+        Method::Smc => psci::cpu_off::<Smc>(),
+        Method::Hvc => psci::cpu_off::<Hvc>(),
+    };
+    match result {
+        Err(error) => error,
+        // PSCI CPU_OFF must never return on success; returning SUCCESS
+        // indicates a non-compliant firmware response.
+        Ok(()) => smccc::psci::error::Error::InternalFailure,
+    }
+}
+
+pub(crate) fn affinity_info(cpu_id: u64) -> Result<psci::AffinityState, smccc::psci::error::Error> {
+    let method = (*METHOD).ok_or(smccc::psci::error::Error::NotSupported)?;
+    match method {
+        Method::Smc => psci::affinity_info::<Smc>(cpu_id, psci::LowestAffinityLevel::All),
+        Method::Hvc => psci::affinity_info::<Hvc>(cpu_id, psci::LowestAffinityLevel::All),
+    }
+}

@@ -22,10 +22,10 @@ pub(crate) use paging::visit_boot_mappings;
 pub use relocate::apply as relocate;
 
 use crate::{
-    ArchTrait, DCacheOp, SystimerArch,
+    ArchTrait, CpuOffArch, DCacheOp, SystimerArch,
     boot_cell::BootCell,
     mem::{PageTableInfo, mmu},
-    power::CpuOnError,
+    power::{CpuOffError, CpuOnError, CpuPowerState},
 };
 
 const DEFAULT_TIMEBASE_FREQ: usize = 10_000_000;
@@ -214,6 +214,37 @@ impl SystimerArch for Arch {
     fn systimer_cancel_oneshot() {
         Self::systimer_irq_disable();
         let _ = sbi::set_timer(crate::timer::riscv64_interval::stopped_deadline());
+    }
+}
+
+impl CpuOffArch for Arch {
+    unsafe fn cpu_off_current() -> CpuOffError {
+        // SAFETY: caller upholds the CpuOffArch precondition that local
+        // supervisor interrupts are masked and runtime participation ended.
+        match unsafe { sbi::hart_stop() } {
+            sbi::HartStopError::NotSupported => CpuOffError::NotSupported,
+            sbi::HartStopError::Denied => CpuOffError::Denied,
+            sbi::HartStopError::Failed(code) => CpuOffError::FirmwareError(code),
+        }
+    }
+
+    fn cpu_power_state(hartid: usize) -> Result<CpuPowerState, CpuOffError> {
+        match sbi::hart_get_status(hartid) {
+            Ok(sbi::HartStatus::Stopped) => Ok(CpuPowerState::Stopped),
+            Ok(sbi::HartStatus::Started | sbi::HartStatus::Suspended) => Ok(CpuPowerState::On),
+            Ok(
+                sbi::HartStatus::StartPending
+                | sbi::HartStatus::StopPending
+                | sbi::HartStatus::SuspendPending
+                | sbi::HartStatus::ResumePending,
+            ) => Ok(CpuPowerState::Transitioning),
+            Err(sbi::HartStatusError::NotSupported) => Err(CpuOffError::NotSupported),
+            Err(sbi::HartStatusError::InvalidParam) => Err(CpuOffError::InvalidParameters),
+            Err(sbi::HartStatusError::Failed(code)) => Err(CpuOffError::FirmwareError(code)),
+            Err(sbi::HartStatusError::UnknownStatus(raw)) => {
+                Err(CpuOffError::FirmwareError(raw as isize))
+            }
+        }
     }
 }
 

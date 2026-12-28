@@ -1,11 +1,11 @@
 //! Secondary CPU startup lifecycle and platform power controls.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const NO_ACTIVE_SECONDARY_CPU: usize = usize::MAX;
 static ACTIVE_SECONDARY_CPU: SecondaryCpuOwner = SecondaryCpuOwner::new();
 
-pub use someboot::power::CpuOnError;
+pub use someboot::power::{CpuOffError, CpuOnError, CpuPowerState};
 #[cfg(not(target_arch = "loongarch64"))]
 pub use someboot::power::{reset, shutdown};
 
@@ -184,6 +184,79 @@ pub enum SecondaryCpuStartupStatus {
     Alive,
 }
 
+/// Powers off the calling secondary CPU through platform firmware.
+///
+/// On success, firmware takes ownership of this CPU and this function never
+/// returns. The per-CPU boot synchronization state remains `STOPPING` until
+/// another CPU observes [`CpuPowerState::Stopped`] through
+/// [`secondary_cpu_power_state`], preventing a concurrent
+/// [`start_secondary_cpu`] from racing firmware teardown. If firmware rejects
+/// the stop request, the per-CPU state is rolled back to online before
+/// returning the error.
+///
+/// # Safety
+/// The calling CPU must be a secondary CPU with local interrupts masked that
+/// has already withdrawn from scheduler, IRQ, timer, and TLB participation. No
+/// live stack frames or drop guards on this CPU may expect execution to
+/// continue after firmware accepts the stop request.
+pub unsafe fn stop_current_cpu() -> CpuOffError {
+    if ax_cpu::interrupt::irqs_enabled() {
+        return CpuOffError::IrqsEnabled;
+    }
+    let Some(cpu_idx) = crate::setup::kernel()
+        .current_cpu_idx()
+        .or_else(someboot::smp::try_early_cpu_idx)
+    else {
+        return CpuOffError::InvalidParameters;
+    };
+    if cpu_idx == 0 {
+        return CpuOffError::PrimaryCpuNotAllowed;
+    }
+    let Some(sync) = cpu_boot_sync(cpu_idx) else {
+        return CpuOffError::InvalidParameters;
+    };
+    // SAFETY: local interrupts were verified masked above, cpu_idx != 0, and
+    // the caller guarantees runtime participation on this CPU has ended.
+    stop_cpu_with(sync, || unsafe { someboot::power::cpu_off_current() })
+}
+
+/// Queries the firmware-reported hardware power state of logical CPU `cpu_idx`.
+///
+/// When a secondary CPU that initiated [`stop_current_cpu`] is confirmed
+/// [`CpuPowerState::Stopped`] by firmware for the same stop generation
+/// observed before querying firmware, this query advances its boot
+/// synchronization back to `DEAD` so a subsequent [`start_secondary_cpu`] may
+/// restart it. If the per-CPU lifecycle state changed while firmware was
+/// queried, the stale sample is discarded and [`CpuPowerState::Transitioning`]
+/// is returned instead.
+pub fn secondary_cpu_power_state(cpu_idx: usize) -> Result<CpuPowerState, CpuOffError> {
+    query_power_state_with(cpu_boot_sync(cpu_idx), || {
+        someboot::power::secondary_cpu_power_state(cpu_idx)
+    })
+}
+
+fn query_power_state_with(
+    sync: Option<&CpuBootSync>,
+    query_firmware: impl FnOnce() -> Result<CpuPowerState, CpuOffError>,
+) -> Result<CpuPowerState, CpuOffError> {
+    let before = sync.map(CpuBootSync::snapshot);
+    let firmware_state = query_firmware()?;
+    let Some((sync, before)) = sync.zip(before) else {
+        return Ok(firmware_state);
+    };
+    Ok(sync.reconcile_power_state(before, firmware_state))
+}
+
+fn stop_cpu_with(sync: &CpuBootSync, firmware_stop: impl FnOnce() -> CpuOffError) -> CpuOffError {
+    let Ok(stopping) = sync.prepare_stop() else {
+        return CpuOffError::InvalidState;
+    };
+    let error = firmware_stop();
+    sync.abort_stop(stopping)
+        .expect("a CPU whose firmware stop returned must still own STOPPING state");
+    error
+}
+
 fn prepare_error(logical_cpu: usize, hardware_id: usize, error: CpuBootPrepareError) -> CpuOnError {
     CpuOnError::Other(anyhow::anyhow!(
         "cannot kick logical CPU {logical_cpu} (hardware ID {hardware_id:#x}): {error}"
@@ -245,6 +318,41 @@ const CPU_BOOT_DEAD: u32 = 0;
 const CPU_BOOT_KICKED: u32 = 1;
 const CPU_BOOT_ALIVE: u32 = 2;
 const CPU_BOOT_SHOULD_ONLINE: u32 = 3;
+const CPU_BOOT_STOPPING: u32 = 4;
+
+const CPU_BOOT_PHASE_BITS: u32 = 4;
+const CPU_BOOT_PHASE_MASK: u64 = (1 << CPU_BOOT_PHASE_BITS) - 1;
+const CPU_BOOT_GEN_MASK: u64 = u64::MAX >> CPU_BOOT_PHASE_BITS;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CpuBootSnapshot {
+    raw: u64,
+}
+
+impl CpuBootSnapshot {
+    const fn new(generation: u64, phase: u32) -> Self {
+        Self {
+            raw: ((generation & CPU_BOOT_GEN_MASK) << CPU_BOOT_PHASE_BITS)
+                | ((phase as u64) & CPU_BOOT_PHASE_MASK),
+        }
+    }
+
+    const fn phase(self) -> u32 {
+        (self.raw & CPU_BOOT_PHASE_MASK) as u32
+    }
+
+    const fn generation(self) -> u64 {
+        self.raw >> CPU_BOOT_PHASE_BITS
+    }
+
+    const fn with_phase(self, phase: u32) -> Self {
+        Self::new(self.generation(), phase)
+    }
+
+    const fn next_generation(self, phase: u32) -> Self {
+        Self::new(self.generation().wrapping_add(1), phase)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CpuBootStatus {
@@ -256,45 +364,62 @@ pub(crate) enum CpuBootStatus {
 ///
 /// This object is deliberately separate from [`someboot::smp::PerCpuMeta`]. Metadata is an
 /// immutable trampoline ABI after publication, while this object is the sole
-/// mutable owner of the `DEAD -> KICKED -> ALIVE -> SHOULD_ONLINE` handshake.
+/// mutable owner of the `DEAD -> KICKED -> ALIVE -> SHOULD_ONLINE -> STOPPING -> DEAD`
+/// lifecycle handshake.
+///
+/// The upper 60 bits store a monotonically incremented stop generation and the
+/// lower 4 bits store the lifecycle phase. Every `SHOULD_ONLINE -> STOPPING`
+/// transition advances the generation so concurrent firmware power-state
+/// queries can only reclaim the exact `STOPPING` generation they sampled before
+/// calling into firmware.
 #[repr(C)]
 pub(crate) struct CpuBootSync {
-    state: AtomicU32,
+    state: AtomicU64,
 }
 
 impl CpuBootSync {
     const fn new() -> Self {
         Self {
-            state: AtomicU32::new(CPU_BOOT_DEAD),
+            state: AtomicU64::new(CpuBootSnapshot::new(0, CPU_BOOT_DEAD).raw),
         }
     }
 
-    fn prepare_kick(&self) -> Result<(), CpuBootPrepareError> {
+    fn snapshot(&self) -> CpuBootSnapshot {
+        CpuBootSnapshot {
+            raw: self.state.load(Ordering::Acquire),
+        }
+    }
+
+    fn transition_same_generation(&self, from: u32, to: u32) -> Result<(), CpuBootPrepareError> {
+        let current = self.snapshot();
+        if current.phase() != from {
+            return Err(CpuBootPrepareError::UnexpectedState {
+                state: current.phase(),
+            });
+        }
         self.state
             .compare_exchange(
-                CPU_BOOT_DEAD,
-                CPU_BOOT_KICKED,
+                current.raw,
+                current.with_phase(to).raw,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
             .map(|_| ())
-            .map_err(|state| CpuBootPrepareError::UnexpectedState { state })
+            .map_err(|raw| CpuBootPrepareError::UnexpectedState {
+                state: CpuBootSnapshot { raw }.phase(),
+            })
+    }
+
+    fn prepare_kick(&self) -> Result<(), CpuBootPrepareError> {
+        self.transition_same_generation(CPU_BOOT_DEAD, CPU_BOOT_KICKED)
     }
 
     fn report_alive(&self) -> Result<(), CpuBootPrepareError> {
-        self.state
-            .compare_exchange(
-                CPU_BOOT_KICKED,
-                CPU_BOOT_ALIVE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .map(|_| ())
-            .map_err(|state| CpuBootPrepareError::UnexpectedState { state })
+        self.transition_same_generation(CPU_BOOT_KICKED, CPU_BOOT_ALIVE)
     }
 
     fn status(&self) -> Result<CpuBootStatus, CpuBootPrepareError> {
-        match self.state.load(Ordering::Acquire) {
+        match self.snapshot().phase() {
             CPU_BOOT_KICKED => Ok(CpuBootStatus::WaitingForAlive),
             CPU_BOOT_ALIVE => Ok(CpuBootStatus::Alive),
             state => Err(CpuBootPrepareError::UnexpectedState { state }),
@@ -302,26 +427,100 @@ impl CpuBootSync {
     }
 
     fn release_alive(&self) -> Result<(), CpuBootPrepareError> {
+        self.transition_same_generation(CPU_BOOT_ALIVE, CPU_BOOT_SHOULD_ONLINE)
+    }
+
+    fn prepare_stop(&self) -> Result<CpuBootSnapshot, CpuBootPrepareError> {
+        let current = self.snapshot();
+        if current.phase() != CPU_BOOT_SHOULD_ONLINE {
+            return Err(CpuBootPrepareError::UnexpectedState {
+                state: current.phase(),
+            });
+        }
+        let stopping = current.next_generation(CPU_BOOT_STOPPING);
         self.state
             .compare_exchange(
-                CPU_BOOT_ALIVE,
-                CPU_BOOT_SHOULD_ONLINE,
+                current.raw,
+                stopping.raw,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map(|_| stopping)
+            .map_err(|raw| CpuBootPrepareError::UnexpectedState {
+                state: CpuBootSnapshot { raw }.phase(),
+            })
+    }
+
+    fn abort_stop(&self, stopping: CpuBootSnapshot) -> Result<(), CpuBootPrepareError> {
+        self.state
+            .compare_exchange(
+                stopping.raw,
+                stopping.with_phase(CPU_BOOT_SHOULD_ONLINE).raw,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
             .map(|_| ())
-            .map_err(|state| CpuBootPrepareError::UnexpectedState { state })
+            .map_err(|raw| CpuBootPrepareError::UnexpectedState {
+                state: CpuBootSnapshot { raw }.phase(),
+            })
+    }
+
+    fn reconcile_power_state(
+        &self,
+        before: CpuBootSnapshot,
+        firmware_state: CpuPowerState,
+    ) -> CpuPowerState {
+        match before.phase() {
+            CPU_BOOT_STOPPING => match firmware_state {
+                CpuPowerState::Stopped => {
+                    let reclaimed = before.with_phase(CPU_BOOT_DEAD);
+                    if self
+                        .state
+                        .compare_exchange(
+                            before.raw,
+                            reclaimed.raw,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        CpuPowerState::Stopped
+                    } else {
+                        CpuPowerState::Transitioning
+                    }
+                }
+                CpuPowerState::On | CpuPowerState::Transitioning => CpuPowerState::Transitioning,
+            },
+            CPU_BOOT_KICKED | CPU_BOOT_ALIVE | CPU_BOOT_SHOULD_ONLINE => match firmware_state {
+                CpuPowerState::Stopped => CpuPowerState::Transitioning,
+                state => {
+                    if self.snapshot() == before {
+                        state
+                    } else {
+                        CpuPowerState::Transitioning
+                    }
+                }
+            },
+            CPU_BOOT_DEAD => {
+                if self.snapshot() == before {
+                    firmware_state
+                } else {
+                    CpuPowerState::Transitioning
+                }
+            }
+            _ => CpuPowerState::Transitioning,
+        }
     }
 
     fn wait_until_released(&self) {
-        while self.state.load(Ordering::Acquire) != CPU_BOOT_SHOULD_ONLINE {
+        while self.snapshot().phase() != CPU_BOOT_SHOULD_ONLINE {
             core::hint::spin_loop();
         }
     }
 
     #[cfg(test)]
     fn state(&self) -> u32 {
-        self.state.load(Ordering::Acquire)
+        self.snapshot().phase()
     }
 }
 
@@ -488,5 +687,189 @@ mod tests {
         assert_eq!(ACTIVE_SECONDARY_CPU.active_cpu(), Some(LOGICAL_CPU));
         assert_eq!(ACTIVE_SECONDARY_CPU.try_claim(18), Err(LOGICAL_CPU));
         ACTIVE_SECONDARY_CPU.release(LOGICAL_CPU).unwrap();
+    }
+
+    #[test]
+    fn boot_sync_allows_restart_only_after_firmware_confirms_stopped() {
+        let sync = CpuBootSync::new();
+
+        sync.prepare_kick().unwrap();
+        sync.report_alive().unwrap();
+        sync.release_alive().unwrap();
+
+        sync.prepare_stop().unwrap();
+        assert_eq!(sync.state(), CPU_BOOT_STOPPING);
+        assert_eq!(
+            sync.prepare_kick(),
+            Err(CpuBootPrepareError::UnexpectedState {
+                state: CPU_BOOT_STOPPING,
+            })
+        );
+        assert_eq!(
+            query_power_state_with(Some(&sync), || Ok(CpuPowerState::On)),
+            Ok(CpuPowerState::Transitioning)
+        );
+        assert_eq!(sync.state(), CPU_BOOT_STOPPING);
+
+        assert_eq!(
+            query_power_state_with(Some(&sync), || Ok(CpuPowerState::Stopped)),
+            Ok(CpuPowerState::Stopped)
+        );
+        assert_eq!(sync.state(), CPU_BOOT_DEAD);
+        // Repeated observation after reclamation stays idempotent.
+        assert_eq!(
+            query_power_state_with(Some(&sync), || Ok(CpuPowerState::Stopped)),
+            Ok(CpuPowerState::Stopped)
+        );
+
+        // A subsequent boot cycle succeeds cleanly from DEAD.
+        sync.prepare_kick().unwrap();
+        sync.report_alive().unwrap();
+        sync.release_alive().unwrap();
+        assert_eq!(sync.state(), CPU_BOOT_SHOULD_ONLINE);
+    }
+
+    #[test]
+    fn failed_firmware_stop_rolls_back_stopping_state_to_online() {
+        let sync = CpuBootSync::new();
+        sync.prepare_kick().unwrap();
+        sync.report_alive().unwrap();
+        sync.release_alive().unwrap();
+
+        assert_eq!(
+            stop_cpu_with(&sync, || CpuOffError::Denied),
+            CpuOffError::Denied
+        );
+        assert_eq!(sync.state(), CPU_BOOT_SHOULD_ONLINE);
+        assert_eq!(
+            sync.prepare_kick(),
+            Err(CpuBootPrepareError::UnexpectedState {
+                state: CPU_BOOT_SHOULD_ONLINE,
+            })
+        );
+    }
+
+    #[test]
+    fn stop_rejects_cpus_not_released_online() {
+        let dead = CpuBootSync::new();
+        assert_eq!(
+            stop_cpu_with(&dead, || panic!("firmware stop must not run from DEAD")),
+            CpuOffError::InvalidState
+        );
+        assert_eq!(dead.state(), CPU_BOOT_DEAD);
+
+        dead.prepare_kick().unwrap();
+        assert_eq!(
+            stop_cpu_with(&dead, || panic!("firmware stop must not run from KICKED")),
+            CpuOffError::InvalidState
+        );
+        assert_eq!(dead.state(), CPU_BOOT_KICKED);
+    }
+
+    #[test]
+    fn kicked_cpu_is_not_reported_stopped_before_firmware_transitions() {
+        let sync = CpuBootSync::new();
+        sync.prepare_kick().unwrap();
+
+        assert_eq!(
+            query_power_state_with(Some(&sync), || Ok(CpuPowerState::Stopped)),
+            Ok(CpuPowerState::Transitioning)
+        );
+        assert_eq!(sync.state(), CPU_BOOT_KICKED);
+
+        sync.report_alive().unwrap();
+        assert_eq!(
+            query_power_state_with(Some(&sync), || Ok(CpuPowerState::Stopped)),
+            Ok(CpuPowerState::Transitioning)
+        );
+        assert_eq!(sync.state(), CPU_BOOT_ALIVE);
+    }
+
+    #[test]
+    fn stale_stopped_query_cannot_reclaim_next_stop_generation() {
+        let sync = CpuBootSync::new();
+
+        // Round 1: bring CPU online and enter STOPPING.
+        sync.prepare_kick().unwrap();
+        sync.report_alive().unwrap();
+        sync.release_alive().unwrap();
+        sync.prepare_stop().unwrap();
+
+        // Reader A samples round 1's STOPPING snapshot and obtains Stopped
+        // from firmware, then stalls before reconciling.
+        let stale_reader_a_snapshot = sync.snapshot();
+        let stale_reader_a_result = CpuPowerState::Stopped;
+
+        // Meanwhile reader B completes round 1 reclamation, restarts the CPU,
+        // and the secondary begins round 2 stop without having entered firmware yet.
+        assert_eq!(
+            query_power_state_with(Some(&sync), || Ok(CpuPowerState::Stopped)),
+            Ok(CpuPowerState::Stopped)
+        );
+        assert_eq!(sync.state(), CPU_BOOT_DEAD);
+
+        sync.prepare_kick().unwrap();
+        sync.report_alive().unwrap();
+        sync.release_alive().unwrap();
+
+        // Round 2 enters STOPPING inside `stop_cpu_with`; before round 2's
+        // firmware stop returns Denied, reader A resumes with round 1's stale
+        // Stopped sample. It must not reclaim round 2, must not unblock
+        // `prepare_kick`, and round 2's rejection must roll back without panic.
+        assert_eq!(
+            stop_cpu_with(&sync, || {
+                assert_eq!(
+                    sync.reconcile_power_state(stale_reader_a_snapshot, stale_reader_a_result),
+                    CpuPowerState::Transitioning
+                );
+                assert_eq!(sync.state(), CPU_BOOT_STOPPING);
+                assert_eq!(
+                    sync.prepare_kick(),
+                    Err(CpuBootPrepareError::UnexpectedState {
+                        state: CPU_BOOT_STOPPING,
+                    })
+                );
+                CpuOffError::Denied
+            }),
+            CpuOffError::Denied
+        );
+        assert_eq!(sync.state(), CPU_BOOT_SHOULD_ONLINE);
+
+        // Round 3: enter STOPPING again. A query whose firmware call is
+        // interleaved by reclamation + restart + another stop must also return
+        // Transitioning and leave the latest STOPPING generation intact until
+        // a fresh Stopped sample arrives for that generation.
+        sync.prepare_stop().unwrap();
+        assert_eq!(
+            query_power_state_with(Some(&sync), || {
+                assert_eq!(
+                    query_power_state_with(Some(&sync), || Ok(CpuPowerState::Stopped)),
+                    Ok(CpuPowerState::Stopped)
+                );
+                sync.prepare_kick().unwrap();
+                sync.report_alive().unwrap();
+                sync.release_alive().unwrap();
+                sync.prepare_stop().unwrap();
+                Ok(CpuPowerState::Stopped)
+            }),
+            Ok(CpuPowerState::Transitioning)
+        );
+        assert_eq!(sync.state(), CPU_BOOT_STOPPING);
+        assert_eq!(
+            sync.prepare_kick(),
+            Err(CpuBootPrepareError::UnexpectedState {
+                state: CPU_BOOT_STOPPING,
+            })
+        );
+
+        // Only a fresh Stopped observation for the current generation reclaims
+        // STOPPING -> DEAD and allows the next startup.
+        assert_eq!(
+            query_power_state_with(Some(&sync), || Ok(CpuPowerState::Stopped)),
+            Ok(CpuPowerState::Stopped)
+        );
+        assert_eq!(sync.state(), CPU_BOOT_DEAD);
+        sync.prepare_kick().unwrap();
+        assert_eq!(sync.state(), CPU_BOOT_KICKED);
     }
 }

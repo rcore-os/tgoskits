@@ -36,13 +36,20 @@ impl CpuInterfaceSlot {
         }
     }
 
-    unsafe fn set(&self, cpu_idx: usize, cpu_if: CpuInterface) {
+    unsafe fn init_or_reinit(
+        &self,
+        make_new: impl FnOnce() -> CpuInterface,
+        init_fn: impl FnOnce(&mut CpuInterface) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
         let slot = unsafe { &mut *self.inner.get() };
-        assert!(
-            slot.is_none(),
-            "GICv3 CPU interface for CPU index {cpu_idx} is already initialized"
-        );
-        *slot = Some(cpu_if);
+        if let Some(cpu_if) = slot.as_mut() {
+            init_fn(cpu_if)
+        } else {
+            let mut cpu_if = make_new();
+            init_fn(&mut cpu_if)?;
+            *slot = Some(cpu_if);
+            Ok(())
+        }
     }
 
     unsafe fn get(&self, cpu_idx: usize) -> &CpuInterface {
@@ -332,21 +339,26 @@ fn init_cpu_interface(
     cpu_interface_init: &CpuInterfaceInit,
     cpu_idx: usize,
 ) -> Result<(), &'static str> {
-    let mut cpu = cpu_interface_init.cpu_interface();
-    cpu.init_current_cpu()?;
-    #[cfg(feature = "hv")]
-    {
-        // Hypervisor-owned physical interrupts must remain active after EOIR
-        // until the guest completes the corresponding virtual interrupt. The
-        // normal host path still performs both operations in `ActiveIrq::drop`.
-        cpu.set_eoi_mode(true);
-        info!("GICv3 CPU {cpu_idx} EOI mode: two_step={}", cpu.eoi_mode());
-    }
-
     // SAFETY: CPU_IF was preallocated during BSP probe. Each CPU initializes
-    // only its own logical CPU slot before it can send SGIs through that slot.
-    unsafe { cpu_interface_slot(cpu_idx).set(cpu_idx, cpu) };
-    Ok(())
+    // or reinitializes only its own logical CPU slot while offline with IRQs
+    // masked, before sending or receiving SGIs through that slot.
+    unsafe {
+        cpu_interface_slot(cpu_idx).init_or_reinit(
+            || cpu_interface_init.cpu_interface(),
+            |cpu| {
+                cpu.init_current_cpu()?;
+                #[cfg(feature = "hv")]
+                {
+                    // Hypervisor-owned physical interrupts must remain active after EOIR
+                    // until the guest completes the corresponding virtual interrupt. The
+                    // normal host path still performs both operations in `ActiveIrq::drop`.
+                    cpu.set_eoi_mode(true);
+                    info!("GICv3 CPU {cpu_idx} EOI mode: two_step={}", cpu.eoi_mode());
+                }
+                Ok(())
+            },
+        )
+    }
 }
 
 fn current_cpu_interface() -> &'static CpuInterface {

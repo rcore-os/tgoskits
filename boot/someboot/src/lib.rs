@@ -379,6 +379,31 @@ cfg_select! {
             }
         }
 
+        /// Firmware-backed per-CPU power-off and stopped-state query capability.
+        ///
+        /// Implemented only by architectures whose platform firmware provides
+        /// self-stop and hardware power-state inspection (RISC-V SBI HSM and
+        /// AArch64 PSCI). Architectures without this capability do not implement
+        /// this trait; [`power::cpu_off_current`] and
+        /// [`power::secondary_cpu_power_state`] select it at one compile-time
+        /// dispatch point.
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        pub(crate) trait CpuOffArch: ArchTrait {
+            /// Powers off the calling CPU through platform firmware.
+            ///
+            /// Never returns on success. Returns an error only if firmware
+            /// rejects the request.
+            ///
+            /// # Safety
+            /// Local interrupts must be masked on the calling CPU, runtime
+            /// participation (scheduler, IRQ, timer, TLB) must have ended, and
+            /// no live stack frames may expect execution to continue.
+            unsafe fn cpu_off_current() -> power::CpuOffError;
+
+            /// Queries the firmware-reported power state of hardware CPU `hartid`.
+            fn cpu_power_state(hartid: usize) -> Result<power::CpuPowerState, power::CpuOffError>;
+        }
+
         #[derive(Debug, Clone, Copy)]
         /// Data-cache maintenance operation applied to a memory range.
         pub enum DCacheOp {
