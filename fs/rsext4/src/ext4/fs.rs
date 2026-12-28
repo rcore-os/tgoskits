@@ -391,7 +391,7 @@ impl Ext4FileSystem {
             if has_csum {
                 ext4_update_raw_inode_checksum(&sb, inode_num, inode, raw_inode)?;
             } else {
-                inode.to_disk_bytes(raw_inode);
+                inode.to_disk_bytes_checked(raw_inode)?;
             }
             Ok(())
         };

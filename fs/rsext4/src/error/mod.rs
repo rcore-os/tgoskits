@@ -2,7 +2,7 @@
 
 mod context;
 
-pub use context::{ErrorContext, FeatureSet};
+pub use context::{ErrorContext, FeatureSet, RawHead};
 #[cfg(feature = "verus")]
 use vstd::prelude::*;
 
@@ -321,6 +321,11 @@ impl Ext4Error {
     }
 
     /// Creates a file-too-large error.
+    /// A fixed-offset disk-format write hit a buffer shorter than the field.
+    pub const fn bad_slice(site: &'static str, need: usize, got: usize) -> Self {
+        Self::corrupted().with_context(ErrorContext::BadSlice { site, need, got })
+    }
+
     pub const fn file_too_large() -> Self {
         Self::new(Ext4ErrorKind::FileTooLarge)
     }
@@ -389,6 +394,49 @@ mod tests {
     fn allocation_failure_has_a_distinct_domain_error() {
         let error = Ext4Error::no_memory();
         assert_eq!(error.kind(), Ext4ErrorKind::NoMemory);
+    }
+
+    #[test]
+    fn bad_slice_carries_site_need_got() {
+        let error = Ext4Error::bad_slice("inode.i_mode", 2, 1);
+        assert_eq!(error.kind(), Ext4ErrorKind::Corrupted);
+        assert_eq!(
+            error.context(),
+            Some(ErrorContext::BadSlice {
+                site: "inode.i_mode",
+                need: 2,
+                got: 1,
+            })
+        );
+        let text = error.to_string();
+        assert!(text.contains("BadSlice"), "{text}");
+        let ctx = error.context().expect("context present");
+        assert_eq!(
+            ctx.to_string(),
+            "bad_slice site=inode.i_mode need=2 got=1"
+        );
+    }
+
+    #[test]
+    fn bad_range_carries_site_and_bounds() {
+        let error = Ext4Error::bad_range("inode.to_disk_bytes", 130, 132, 128);
+        assert_eq!(error.kind(), Ext4ErrorKind::Corrupted);
+        assert_eq!(
+            error.context(),
+            Some(ErrorContext::BadRange {
+                site: "inode.to_disk_bytes",
+                start: 130,
+                end: 132,
+                len: 128,
+            })
+        );
+        let text = error.to_string();
+        assert!(text.contains("BadRange"), "{text}");
+        let ctx = error.context().expect("context present");
+        assert_eq!(
+            ctx.to_string(),
+            "bad_range site=inode.to_disk_bytes range=130..132 len=128"
+        );
     }
 }
 

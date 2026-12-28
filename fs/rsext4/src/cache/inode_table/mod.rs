@@ -9,6 +9,8 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::AtomicBool;
+#[cfg(probe)]
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) use demand::InodeLoadVersion;
 pub use reader::InodeCacheReader;
@@ -21,6 +23,9 @@ use crate::{
     disknode::*,
     error::*,
 };
+
+#[cfg(probe)]
+static INODE_GUARD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Cache key for one global inode number.
 pub type InodeCacheKey = InodeNumber;
@@ -314,6 +319,39 @@ impl InodeCache {
     /// A closure error does not replace the cached record. When
     /// [`crate::config::USE_MULTILEVEL_CACHE`] is disabled, the updated record
     /// is written through immediately and left clean.
+    /// Best-effort structural guard on the raw inode buffer before decode.
+    ///
+    /// Detects the Vec-header-vs-inode_size mismatch signature of the
+    /// `{0x1, 0x21}` poison family, and the global diagnostic counter.
+    ///
+    /// Triage matrix:
+    /// - candidate A (Vec header stomped): cap still sane (e.g. 256) with
+    ///   len = 1 while inode_size >= 128;
+    /// - candidate B (inode_size stomped): inode_size = 1 and a legitimately
+    ///   short Vec (len = cap = 1, built by `initialize_zeroed`);
+    /// - poison texture in the buffer itself: head shows 0x01/0x21 bytes.
+    #[cfg(probe)]
+    fn guard_raw_inode_len(&self, cached: &CachedInode) -> Ext4Result<()> {
+        let raw: &Vec<u8> = &cached.raw_inode;
+        let (vec_len, vec_cap) = (raw.len(), raw.capacity());
+        if self.inode_size >= 128 && vec_len == self.inode_size {
+            return Ok(());
+        }
+        let counter = INODE_GUARD_COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Best-effort read under corruption: clamp to cap so a stomped huge
+        // len cannot push the probe past the allocation.
+        let take = core::cmp::min(16, core::cmp::min(vec_len, vec_cap));
+        let head = RawHead::capture(&raw[..take]);
+        Err(Ext4Error::corrupted().with_context(ErrorContext::InodeCacheGuard {
+            counter,
+            inode_size: self.inode_size,
+            vec_ptr: raw.as_ptr() as usize,
+            vec_cap,
+            vec_len,
+            head,
+        }))
+    }
+
     pub fn modify<B, F>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -337,6 +375,8 @@ impl InodeCache {
             .get(&inode_num)
             .cloned()
             .ok_or(Ext4Error::corrupted())?;
+        #[cfg(probe)]
+        self.guard_raw_inode_len(&cached)?;
         f(
             &mut cached.inode,
             Arc::make_mut(&mut cached.raw_inode).as_mut_slice(),

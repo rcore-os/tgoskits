@@ -102,11 +102,30 @@ impl Ext4FileSystem {
         }
     }
 
-    fn inode_cache_size(superblock: &Ext4Superblock) -> usize {
-        match superblock.s_inode_size {
+    /// Resolves the on-disk inode record size advertised by `superblock`.
+    ///
+    /// `s_inode_size == 0` keeps the legacy fallback to `GOOD_OLD_INODE_SIZE` (128)
+    /// used by rev-0 superblocks; any other value must be a power of two, at least
+    /// `GOOD_OLD_INODE_SIZE`, and no larger than the filesystem block size (the
+    /// Linux ext4 mount checks). Rejecting impossible sizes here stops `InodeCache`
+    /// from ever sizing a 1-byte inode buffer, which previously panicked in
+    /// `disk_format.rs` `to_disk_bytes` with "range end index 2 out of range for
+    /// slice of length 1".
+    fn inode_cache_size(superblock: &Ext4Superblock) -> Ext4Result<usize> {
+        let inode_size = match superblock.s_inode_size {
             0 => GOOD_OLD_INODE_SIZE as usize,
             n => n as usize,
+        };
+        let block_size = superblock.checked_block_size()? as usize;
+        if inode_size < GOOD_OLD_INODE_SIZE as usize
+            || !inode_size.is_power_of_two()
+            || inode_size > block_size
+        {
+            return Err(
+                Ext4Error::bad_superblock().with_operation("superblock:inode_size"),
+            );
         }
+        Ok(inode_size)
     }
 
     /// Reloads descriptors from `block_dev` using this mount's current superblock
@@ -131,7 +150,7 @@ impl Ext4FileSystem {
         self.inode_allocator = InodeAllocator::new(&self.superblock);
         self.bitmap_cache = BitmapCache::create_default();
         self.inodetable_cache =
-            InodeCache::new(INODE_CACHE_MAX, Self::inode_cache_size(&self.superblock));
+            InodeCache::new(INODE_CACHE_MAX, Self::inode_cache_size(&self.superblock)?);
         self.datablock_cache = DataBlockCache::new(DATABLOCK_CACHE_MAX, self.block_size());
         Ok(())
     }
@@ -613,7 +632,7 @@ impl Ext4FileSystem {
         // NOTE: inode size is a filesystem property (superblock.s_inode_size), not a fixed constant.
         // Using a wrong inode size will make inode table offsets incorrect and may read zeroed inodes
         // (e.g. /dev becomes mode=0, then VFS mount fails with ENOTDIR).
-        let inode_cache = InodeCache::new(INODE_CACHE_MAX, Self::inode_cache_size(&superblock));
+        let inode_cache = InodeCache::new(INODE_CACHE_MAX, Self::inode_cache_size(&superblock)?);
 
         let filesystem_block_size = superblock.checked_block_size()? as usize;
         let datablock_cache = DataBlockCache::new(DATABLOCK_CACHE_MAX, filesystem_block_size);
@@ -1070,6 +1089,32 @@ impl Ext4FileSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inode_cache_size_rejects_impossible_superblock_values() {
+        let mk = |inode_size: u16| Ext4Superblock {
+            s_log_block_size: 2,
+            s_inode_size: inode_size,
+            ..Default::default()
+        };
+
+        // Regular and legacy-fallback sizes stay accepted.
+        assert_eq!(Ext4FileSystem::inode_cache_size(&mk(256)).unwrap(), 256);
+        assert_eq!(
+            Ext4FileSystem::inode_cache_size(&mk(0)).unwrap(),
+            GOOD_OLD_INODE_SIZE as usize
+        );
+
+        // The poison value {N=1} that produced "slice of length 1" must be
+        // rejected at mount time instead of sizing a 1-byte inode buffer;
+        // non-powers-of-two and sizes above the block size are out too.
+        for size in [1u16, 300, 8192] {
+            assert!(
+                Ext4FileSystem::inode_cache_size(&mk(size)).is_err(),
+                "s_inode_size={size} must be rejected"
+            );
+        }
+    }
 
     #[test]
     fn journal_mapping_must_not_change_during_replay() {

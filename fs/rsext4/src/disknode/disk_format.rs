@@ -30,6 +30,11 @@ impl DiskFormat for Ext4ExtentHeader {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         write_u16_le(self.eh_magic, &mut bytes[0..2]);
         write_u16_le(self.eh_entries, &mut bytes[2..4]);
         write_u16_le(self.eh_max, &mut bytes[4..6]);
@@ -48,6 +53,11 @@ impl DiskFormat for Ext4ExtentIdx {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         write_u32_le(self.ei_block, &mut bytes[0..4]);
         write_u32_le(self.ei_leaf_lo, &mut bytes[4..8]);
         write_u16_le(self.ei_leaf_hi, &mut bytes[8..10]);
@@ -65,6 +75,11 @@ impl DiskFormat for Ext4Extent {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         write_u32_le(self.ee_block, &mut bytes[0..4]);
         write_u16_le(self.ee_len, &mut bytes[4..6]);
         write_u16_le(self.ee_start_hi, &mut bytes[6..8]);
@@ -150,6 +165,11 @@ impl DiskFormat for Ext4Inode {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         write_u16_le(self.i_mode, &mut bytes[0..2]);
         write_u16_le(self.i_uid, &mut bytes[2..4]);
         write_u32_le(self.i_size_lo, &mut bytes[4..8]);
@@ -255,5 +275,62 @@ mod tests {
 
         assert_eq!(u32::from_le_bytes(raw[16..20].try_into().unwrap()), 99);
         assert_eq!(&raw[132..], original_tail.as_slice());
+    }
+}
+
+
+#[cfg(test)]
+mod output_len_tests {
+    use super::*;
+    use alloc::vec;
+    use crate::endian::DiskFormat;
+
+    #[test]
+    fn to_disk_bytes_rejects_short_buffers_without_panicking() {
+        let inode = Ext4Inode::default();
+        // A sub-128 buffer must be rejected, not panic.
+        for len in [0usize, 1, 127] {
+            let mut buf = vec![0u8; len];
+            inode.to_disk_bytes(&mut buf); // must not panic
+            let err = inode
+                .to_disk_bytes_checked(&mut buf)
+                .expect_err("short inode buffer must be rejected");
+            assert_eq!(err.kind(), crate::Ext4ErrorKind::Corrupted);
+        }
+        // A GOOD_OLD-sized buffer is accepted.
+        let mut buf = vec![0u8; Ext4Inode::GOOD_OLD_INODE_SIZE as usize];
+        inode
+            .to_disk_bytes_checked(&mut buf)
+            .expect("128-byte inode buffer must be accepted");
+    }
+
+    #[test]
+    fn inode_roundtrip_preserves_core_fields() {
+        let mut inode = Ext4Inode::default();
+        inode.i_mode = 0o100644;
+        inode.i_size_lo = 4242;
+        let mut buf = vec![0u8; Ext4Inode::GOOD_OLD_INODE_SIZE as usize];
+        inode.to_disk_bytes_checked(&mut buf).unwrap();
+        let back = Ext4Inode::from_disk_bytes(&buf);
+        assert_eq!(back.i_mode, 0o100644);
+        assert_eq!(back.i_size_lo, 4242);
+    }
+
+    #[test]
+    fn extent_short_buffer_rejected_without_panic() {
+        let hdr = Ext4ExtentHeader {
+            eh_magic: 0xF30A,
+            eh_entries: 1,
+            eh_max: 4,
+            eh_depth: 0,
+            eh_generation: 0,
+        };
+        for len in [0usize, 1, 11] {
+            let mut buf = vec![0u8; len];
+            hdr.to_disk_bytes(&mut buf); // must not panic
+            assert!(hdr.to_disk_bytes_checked(&mut buf).is_err());
+        }
+        let mut buf = vec![0u8; 12];
+        assert!(hdr.to_disk_bytes_checked(&mut buf).is_ok());
     }
 }

@@ -52,7 +52,7 @@ pub fn ext4_inode_csum32(
         return Err(Ext4Error::invalid_input().with_operation("inode:checksum"));
     }
     let mut inode_bytes = alloc::vec![0u8; inode_size];
-    inode.to_disk_bytes(&mut inode_bytes);
+    inode.to_disk_bytes_checked(&mut inode_bytes)?;
     inode_csum_from_raw(sb, inode_num, generation, inode, &inode_bytes)
 }
 
@@ -63,7 +63,7 @@ pub(crate) fn ext4_update_raw_inode_checksum(
     inode: &mut Ext4Inode,
     raw_inode: &mut [u8],
 ) -> Ext4Result<()> {
-    inode.to_disk_bytes(raw_inode);
+    inode.to_disk_bytes_checked(raw_inode)?;
     let checksum = inode_csum_from_raw(sb, inode_num, inode.i_generation, inode, raw_inode)?;
     inode.l_i_checksum_lo = (checksum & 0xFFFF) as u16;
     raw_inode[INODE_CHECKSUM_LO_OFFSET..INODE_CHECKSUM_LO_OFFSET + 2]
