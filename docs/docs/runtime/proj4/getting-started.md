@@ -10,7 +10,16 @@ title: "Proj4 网球机器人上手指南"
 
 这套硬件有 RK3588 和 SG2002 两条路线，它们共用同一台车，只有主控板不同，因此编译、写卡、启动方式都不一样。凡是不同的地方都分开写清楚，相同的部分合并说明。
 
-使用 AKA-00 的 SG2002 车板时，可以直接按 [SG2002 部署指南](./sg2002-starryos-deployment.md)完成编译、串口引导、配网和捡球测试。
+**第一次使用 AKA-00（SG2002）**，可以先不接相机、不给电机和机械臂上电。第一次验收只需让板子对三张固定图片完成推理。
+
+| 你手上有什么 | 接下来做什么 | 通过标志 |
+| --- | --- | --- |
+| 只有源码和 SD 卡 | 按 2.1、3.1、3.2 编译，再看 4.3 | 得到 FIT 内核、配套设备树和 `akars_tennis` 目录 |
+| 已有启动文件 | 按 5.2 通过串口进入 StarryOS | 能执行命令，核对内核和根分区 |
+| 已经进入 StarryOS | 按 5.3 配网、登录并传包 | SSH 能读回系统版本，板端校验归档通过 |
+| 板上已有校验包 | 按 6.3 第一步运行固定图片测试 | `AKARS_TENNIS_VALIDATE_PASS images=3` |
+
+下文的**开发机**指保存源码的电脑，**U-Boot** 是上电后、系统内核运行前的引导命令行，**板端**指已经进入操作系统的串口或 SSH 终端。命令行里的提示符不用复制。
 
 ## 1. 认识这套硬件
 
@@ -67,6 +76,15 @@ SG2002 侧的 `akars` 给这三个设备都设了默认值（`--camera /dev/cvi-
 ## 2. 准备开发环境
 
 有两种准备方式，推荐用容器，因为 SG2002 需要的 RISC-V 交叉编译工具链在普通电脑上通常没有。不管你用哪种方式，最后都要能跑通一次 QEMU 启动，才算环境真的可用。
+
+第一次获取源码时，在装有 Git 的开发机 Bash 终端执行下列命令。已有仓库时进入其根目录，从第三行开始。记下提交号，方便在另一台电脑复现同一版本。
+
+```bash
+git clone --branch dev https://github.com/rcore-os/tgoskits.git
+cd tgoskits
+git rev-parse HEAD
+ls Cargo.toml os/StarryOS/configs/board/aka-00-sg2002.dtb
+```
 
 ### 2.1 用容器
 
@@ -169,6 +187,14 @@ benchmarks/starry/aka00-tennis-yolo/build-validator.sh
 ```
 
 第一步会下载工具链和 TPU SDK 并校验哈希，联网不方便时可以用 `--toolchain-archive` 和 `--sdk-archive` 指定本地压缩包。第二步的产物在 `benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl/akars_tennis/`，`install/` 是生成物，不进仓库。
+
+第一次只做固定图片测试，在上一步构建环境中检查以下产物。都存在就可以直接看 4.3，不必先编译外部应用。
+
+```bash
+PKG=benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl/akars_tennis
+ls -l "$PKG/akars-tennis-validator" "$PKG/run.sh" "$PKG/model/yolov8n_tennis_v2.cvimodel"
+ls "$PKG/lib" "$PKG/validation"
+```
 
 需要完整自主捡球程序时，再用外部仓库 `BattiestStone4/akars`，它是一个独立的 Rust 项目，代码不在本仓库里：
 
@@ -314,70 +340,54 @@ SG2002 的卡上分两个区：第一个区是 FAT，放 `fip.bin`、设备树�
 
 落到这条流程上就是：**内核和设备树在烧卡之后由开发机写进 FAT 分区，用户程序等板子起来之后再在 StarryOS 里写进 rootfs。** 开发机始终不碰 ext4 分区。
 
-第一步，把底包镜像整卡写入 SD 卡：
+**第一步，判断是否需要写整卡。** 已有可启动的卡时，先备份，再跳到第二步。空卡需要与载板匹配的整卡底包，例如项目提供的 `sdcard_akars.img`。也可以从 [AKA-00 发布页](https://github.com/chenlongos/AKA-00/releases) 获取厂商 Linux 镜像做对照。厂商 Linux 能启动，只验证了这套引导文件和 Linux 系统；还要确认所用的 StarryOS 根文件系统包含 5.3 所需的工具。
+
+若下载的是 `.img.xz`，先解压。以下在开发机下载目录执行，示例版本按实际文件替换。已有未压缩的整卡镜像时跳过解压。
 
 ```bash
-# <底包镜像> 指解压后的 raw 整卡镜像，不是 .img.xz 压缩包，展开写法见本步结尾
-# macOS
-diskutil list                      # 先确认设备号，别烧错盘
-diskutil unmountDisk /dev/diskN
-sudo dd if=<底包镜像> of=/dev/rdiskN bs=4m
-diskutil eject /dev/diskN
-
-# Linux
-lsblk                              # 找 SD 卡，如 /dev/sdX
-sudo dd if=<底包镜像> of=/dev/sdX bs=4M conv=fsync
+xz -dk sd_licheervnano_with_AKA00_v0_5.img.xz
+IMAGE=sd_licheervnano_with_AKA00_v0_5.img
+md5sum "$IMAGE"    # Linux；macOS 使用 md5 -q "$IMAGE"
 ```
 
-`<底包镜像>` 换成整卡镜像的文件路径，来源有三条路：用荔枝派官方的镜像，用 `chenlongos/AKA-00` 仓库 releases 里的 `sd_licheervnano_with_AKA00_v0_*.img.xz`（那是一个跑厂商 Linux 的镜像，适合做性能对照），或者用已经配好的 `sdcard_akars.img`。前面两个的 `fip.bin` 需要从荔枝派官方镜像里提取。
+若发布方提供 `.img.md5`，核对解压后的镜像摘要。若提供 SHA-256，按发布说明核对指定文件。校验失败就停止。不要将单个 `starryos.uimg` 当成整卡镜像。
 
-**`dd` 的输入必须是解压后的 raw 整卡镜像。** AKA-00 releases 里那份文件名以 `.img.xz` 结尾，同目录还有一份 `.img.md5`，里面记的是解压后 `.img` 的摘要。把压缩包直接交给 `dd`，写进卡里的是压缩数据，卡上不会有分区表，第二步找 FAT 分区、第三步引导都无从谈起，所以下载完先解压。开发机上没有 `xz` 的话，按 9.1 的办法装一个或换工具：
+**下面的写入会覆盖整张卡。** 插卡前后分别在 Linux 执行 `lsblk -o NAME,SIZE,MODEL,TYPE,MOUNTPOINTS`，或在 macOS 执行 `diskutil list`。确认新增设备、型号、容量与读卡器一致，卸载该卡的所有分区。只执行对应平台的一组，替换整盘设备名。若跳过了解压，先将 `IMAGE` 设为实际整卡镜像路径。
 
 ```bash
-# 解压成 raw 镜像，再拿它替换上面命令里的 <底包镜像>
-xz -dc sd_licheervnano_with_AKA00_v0_5.img.xz > sdcard.img
-md5 -q sdcard.img                  # macOS，和 .img.md5 里那 32 位十六进制对一遍
-md5sum sdcard.img                  # Linux
-
-# 也可以不落盘，直接管道进 dd
-xz -dc sd_licheervnano_with_AKA00_v0_5.img.xz | sudo dd of=/dev/rdiskN bs=4m           # macOS
-xz -dc sd_licheervnano_with_AKA00_v0_5.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync   # Linux
+# Linux，确认 /dev/sdX 为目标整盘，且它的所有分区都已卸载
+sudo dd if="$IMAGE" of=/dev/sdX bs=4M status=progress conv=fsync
 ```
-
-示例里的版本号按实际下载的那份替换。解压出来的是一个完整的整卡镜像，比压缩包大得多，先确认本地空间够再解压。
-
-本节末尾核对 `fip.bin` 板型时，比对的是从解压后的 raw 镜像里取出来的那份：xz 是单一压缩流，没法按偏移直接从压缩包里取文件。
-
-第二步，把内核和设备树放进第一个分区。整卡写完、重新插卡之后，第一个 FAT 分区就是一个普通移动盘：macOS 上会出现在 `/Volumes/` 下，Linux 上挂载 `/dev/sdX1` 即可。这一步不需要 loop 设备和分区偏移，直接往里拷文件。命令在仓库根目录执行，两个源文件都按仓库内的相对路径给：
 
 ```bash
-cp target/riscv64gc-unknown-none-elf/release/starryos.uimg \
-   os/StarryOS/configs/board/aka-00-sg2002.dtb /Volumes/<第一个分区>/
-sync    # 写完先把数据落到盘上，再弹出
+# macOS，将两处 N 改为同一块卡的编号
+diskutil unmountDisk /dev/diskN &&
+  sudo dd if="$IMAGE" of=/dev/rdiskN bs=4m && sync
 ```
 
-挂载点按平台替换：macOS 上是 `/Volumes/` 下的那个卷，Linux 上是 `mount` 里看到的那个挂载点。内核产物在 `target/riscv64gc-unknown-none-elf/release/` 下，编译出来的名字就是 `starryos.uimg`，和 3.1 里 `mkimage -l` 用的是同一个文件；设备树（`aka-00-sg2002.dtb`）在 `os/StarryOS/configs/board/` 下，`aka-00-sg2002-uboot.toml` 里的 `dtb_file` 指的就是它。换内核之前先把分区里那份旧的改名留一份备份，对应 4.1 第三条；FAT 分区结构简单，这一步在开发机上做没有问题。
-
-第三步，上电并从第一个分区引导，命令见 5.2。
-
-第四步，进系统之后把用户程序写进 rootfs。这一步的写入由板子上的 `rsext4` 完成，开发机只负责把数据送过去，走的是 5.3 里那条 SSH 管道：
+**第二步，在开发机检查 FAT 分区。** 安全弹出再插卡，找到挂载点。回到 tgoskits 根目录，在开发机 Bash 执行：
 
 ```bash
-# 在 akars 仓库目录下执行；编译产物在 target/riscv64gc-unknown-linux-musl/release/ 下
-cat target/riscv64gc-unknown-linux-musl/release/akars | \
-  ssh root@<板子IP> 'mkdir -p /usr/local/bin && cat > /usr/local/bin/akars && chmod +x /usr/local/bin/akars && sync'
+read -r -p '第一分区 FAT 的实际挂载目录：' FAT
+ls -l "$FAT"
+df -h "$FAT"
+FIT=target/riscv64gc-unknown-none-elf/release/starryos.uimg
+DTB=os/StarryOS/configs/board/aka-00-sg2002.dtb
+wc -c "$FIT" "$DTB"
 ```
 
-管道左边是本机文件的路径，右边引号里是板子上的目标路径，两者不一样，别照着左边去板子上找。装到 `/usr/local/bin` 是因为 Starry 磁盘根的 `/etc/profile.d/starry.sh` 把 `PATH` 设成 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`，里面没有 `/root`。装在别的目录就得每次写全路径，6.3 那张子命令表里的 `akars` 也就不能照着敲了。
+确认 FAT 挂载正确、可用空间大于两份文件的总大小。保留原有 `fip.bin` 和厂商启动文件 `boot.sd`。如果空间不足，先停下，按 5.2 查第二分区是否已有可用的内核和设备树，或改用准备好的备用卡。不要删除厂商内核腾空间。
 
-`akars` 运行时需要的 `libcviruntime.so`、`libcvikernel.so`、`libstdc++.so.6` 和 `libgcc_s.so.1` 按同一条通道送进 `/lib`，送完 `sync`。这四个文件在 `benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl/akars_tennis/lib/` 下，`build-validator.sh` 把 TPU SDK 里的 `.so` 和工具链里的 `libstdc++.so.6`、`libgcc_s.so.1` 一起收在这个目录。要跑 6.3 里的固定图片推理校验，还要把 `benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl/akars_tennis/` 这个目录放到第二个分区根下的 `/akars_tennis`，`lib/`、`model/`、`validation/` 三份都要在。上面那条管道一次只送一个文件，装不下整个目录，先在开发机上打包再在板子上解开：
+将已有的同名文件备份到电脑后，在同一终端执行：
 
 ```bash
-tar -C benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl -cf - akars_tennis | \
-  ssh root@<板子IP> 'cd / && tar -xf - && sync'
+cp "$FIT" "$DTB" "$FAT/" && sync &&
+  cmp "$FIT" "$FAT/starryos.uimg" &&
+  cmp "$DTB" "$FAT/aka-00-sg2002.dtb" &&
+  echo BOOT_FILES_OK
 ```
 
-判断这一步是否成功，看的是**板子读得回来**，不是开发机写得进去：在 StarryOS 里 `ls -l` 一遍传上去的文件、再把程序实际跑一次，才算过。真遇到读回出错，往上面那三个方向查，不用怀疑内核镜像本身。
+**第三步，看到 `BOOT_FILES_OK` 后安全弹出。** 按 4.4 装卡，按 5.2 引导。应用部署放到 5.3 的 SSH 登录验证之后。
 
 第一个分区里的 `fip.bin` **不要换**。这个文件和板型是绑死的，里面是 OpenSBI 加 SPL，负责初始化 DDR 和 SDIO 物理层，包含采样延迟参数，换错板型的 fip 会导致无线大包传输失败甚至启动异常。荔枝派 Nano 的 fip 是 440832 字节（sha1 `5b4d1faf…`），AKA-00 车板是 509440 字节。
 
@@ -440,31 +450,48 @@ rootfs 的分区参数写在内核自带设备树的 `chosen` 节点里，值是
 
 ### 5.2 SG2002 启动
 
-SG2002 的 U-Boot 默认会去加载第一个分区里的旧内核 `boot.sd`（一个跑厂商 Linux 5.10 的镜像），那不是 StarryOS，直接回车走自动启动就会进旧系统。所以上电后要在倒计时结束前按键打断自动启动，进入 U-Boot 命令行手动引导。
+SG2002 的 U-Boot 默认会去加载第一个分区里的旧内核 `boot.sd`（一个跑厂商 Linux 5.10 的镜像），那不是 StarryOS，倒计时期间不按键就会进入厂商 Linux。所以上电后要在倒计时结束前按键打断自动启动，进入 U-Boot 命令行手动引导。
 
-按 4.3 的做法，内核和设备树都在第一个 FAT 分区里，从第一分区引导：
+在断电状态下接好调试串口，TX 与 RX 交叉并共地，不接适配器的 VCC。串口设为 115200、8 位数据、无校验、1 位停止位、无流控。打开串口再上电，倒计时期间按空格，出现 `soph#` 后逐行执行：
 
-```bash
-load mmc 0:1 0x82200000 starryos.uimg
-load mmc 0:1 0x83000000 aka-00-sg2002.dtb
-bootm 0x82200000 - 0x83000000
+```text
+mmc part
+fatls mmc 0:1 /
 ```
 
-如果第二个分区的 rootfs 里也留着一份内核，可以改从第二个分区读内核，设备树仍从第一个分区读：
+**路径 A，按 4.3 复制到 FAT 的文件。** 先确认列表里有两个文件。
+
+```text
+fatload mmc 0:1 0x82200000 starryos.uimg
+fatload mmc 0:1 0x83000000 aka-00-sg2002.dtb
+```
+
+**路径 B，已有第二分区内核的卡。** 先用 `ext4ls mmc 0:2 /` 找到文件。以下示例假定内核在第二分区根目录，设备树仍在第一分区。若设备树也在第二分区，用 `ext4load mmc 0:2 0x83000000` 加实际绝对路径。两条路径任选一条。
+
+```text
+ext4load mmc 0:2 0x82200000 /starryos.uimg
+fatload mmc 0:1 0x83000000 aka-00-sg2002.dtb
+```
+
+两条加载命令都应显示非零 `bytes read`，与文件大小一致。执行 `iminfo 0x82200000` 核对 FIT 信息和校验结果。任一文件加载失败都不要继续使用内存中的旧数据。
+
+**需要为无线认证提供启动熵时**，若镜像支持从设备树读取 `/chosen/rng-seed`，在开发机 Bash 执行以下命令。每次启动重新生成，不要将输出放进公开日志。
 
 ```bash
-fatload  mmc 0:1 0x83000000 aka-00-sg2002.dtb
-ext4load mmc 0:2 0x82200000 /starryos.uimg
-bootm    0x82200000 - 0x83000000
+python3 -c 'import secrets; print("fdt set /chosen rng-seed [" + secrets.token_bytes(32).hex(" ") + "]")'
+```
+
+回到 U-Boot，按顺序执行 `fdt addr 0x83000000`、`fdt resize 0x1000`，再粘贴开发机输出的整行 `fdt set` 命令。检查每一步没有报错。此后不要重新加载设备树。这里的 Python 只运行在开发机上。
+
+最后在 U-Boot 执行：
+
+```text
+bootm 0x82200000 - 0x83000000
 ```
 
 这些地址里 `0x82200000` 和 `0x80200000` 对应板卡配置里的两个键，不能混。`0x82200000` 是 `fit_load_addr`——FIT 镜像 `starryos.uimg` 在内存里的落点；`0x80200000` 是 `kernel_load_addr`——内核自己的运行地址，由 `.its` 里的 `load` 和 `entry` 决定，`bootm` 负责把镜像解包过去。把 FIT 镜像直接加载到 `0x80200000`，这两个地址就重叠了：`bootm` 要在同一个位置把内核解开并跳过去，结果通常是引导失败。设备树那份 `0x83000000` 不是配置里的键，是这一段流程自己选的落点，只要不和内核、FIT 镜像重叠就可以，上面两段示例用的是同一个值。快速开始文档里讲本地串口启动的那一节（`docs/docs/quickstart/starryos.md`）用的是同一组键名和取值，可以对照。
 
-如果第一个分区里没有放设备树，可以改用 U-Boot 自带的设备树：
-
-```bash
-bootm 0x82200000 - $fdtcontroladdr
-```
+使用外部设备树时，`bootm` 的第三个参数应保持为刚才加载和修改的地址。切换到 `$fdtcontroladdr` 会改用另一份设备树。
 
 两条路径里的设备树文件名要和手上这块板对应，车板是 `aka-00-sg2002.dtb`，荔枝派 Nano 是 `licheerv-nano-sg2002.dtb`，都在 `os/StarryOS/configs/board/` 下。
 
@@ -474,26 +501,129 @@ bootm 0x82200000 - $fdtcontroladdr
 
 ### 5.3 登录、配网与传文件
 
-系统启动后可以通过串口或者 SSH 登录。SSH 服务需要手动拉起：
+#### 先在目标系统核对依赖
 
-```bash
+以下步骤面向 SG2002。**切换到 StarryOS 之后**，在板端串口执行。即使厂商 Linux 上运行过相同命令，也要再查一次。
+
+```sh
+cat /proc/sys/kernel/osrelease
+cat /proc/mounts
+command -v wifi_switch
+command -v dropbear
+command -v ip
+command -v tar
+command -v sha256sum
+command -v stty
+```
+
+- 用内核版本和启动日志确认当前是目标 StarryOS。若仍是厂商 Linux，先回 5.2。仅看到串口提示符或 `uname` 输出 Linux 不足以判断。
+- 找挂载点为 `/` 的行。`rw` 表示根分区可写，`ro` 表示只读。只读时可以检查已有工具，不能向根目录安装程序。若 `/tmp` 为 tmpfs，重启前记得导出日志。
+- 下面的标准路径要求目标 rootfs 预装静态 `wifi_switch`、Dropbear、网络查询和文件校验工具，并具备可用的登录凭据。不要等联网后才准备配网程序。`wifi_switch` 独立于内核构建，缺失时参考仓库的 `tools/sg2002-wifi/WIFI_SWITCH_DEMO.md` 编译，将可执行文件随目标 rootfs 安装到 `/usr/bin/wifi_switch`。按实际分区表选根分区，不照搬另一种镜像的分区号。
+- 缺少 Dropbear 或其他工具时，先在制备镜像阶段补齐，或者换用已包含这些工具的匹配镜像。重新启动后重复上面的检查。自定义镜像若已有可用网络和其他 SSH 服务，可直接验证连接，无需同时启动两个 SSH 服务。标准路径不要求板端安装 Python 或 OpenSSH。
+
+#### 连接无线网络
+
+开发机和小车接入同一可互访的 2.4 GHz WPA2 网络。以下在板端串口执行。先停止串口录屏和日志采集，下列命令通过交互方式读入口令。`wifi_switch` 通过参数接收口令，运行期间本机其他进程可能看到参数，只在可信设备上使用。
+
+```sh
+(
+  printf 'SSID: '
+  IFS= read -r SSID || exit 1
+  printf 'WPA2 passphrase: '
+  stty -echo || exit 1
+  trap 'stty echo' EXIT
+  IFS= read -r PASS || exit 1
+  stty echo
+  printf '\n'
+  test -n "$SSID" && test -n "$PASS" || exit 1
+  wifi_switch sta "$SSID" "$PASS"
+)
+```
+
+看到 `Station commit OK` 表明配置已提交。等驱动完成关联和 DHCP 分配，再运行 `ip addr show wlan0`。记录 `inet` 后面、斜杠前面的 IPv4。只看到 `UP`、原来热点模式的地址或手动配置的静态地址，不能证明本次认证成功。若报 `EntropyUnavailable`，回 5.2 检查传入的设备树和启动熵。需要切回开放热点时，先阅读上述工具说明，切换模式会中断当前网络。
+
+#### 启动 SSH 并验证登录
+
+先在板端执行 `ps` 检查是否已有 SSH 服务。已有服务时确认其实际端口并跳过启动。使用 Dropbear 的镜像先按镜像说明准备已授权的登录密钥或账户，确认主机密钥可读。`-R` 允许按需生成缺失的主机密钥，目标密钥目录需可写。
+
+```sh
 dropbear -R -p22
 ```
 
-StarryOS 上 SSH 的默认密码是 `starry`。板子上没有装 scp 和 sftp 服务，传文件要用管道的方式：
+在开发机 **Bash** 打开终端，进入 tgoskits 根目录。后面几步共用这两个变量。端口不同就替换 `22`。使用非默认私钥时，为下文每条 `ssh` 命令加上 `-i` 和本机私钥路径。
 
 ```bash
-cat <本机文件路径> | ssh root@<板子IP> 'cat > <板子上的目标路径>'
+read -r -p '小车 IPv4：' BOARD_IP
+PORT=22
+ssh -p "$PORT" "root@$BOARD_IP" 'cat /proc/sys/kernel/osrelease; cat /proc/mounts'
 ```
 
-左边是本机文件，右边引号里是板子上的落点，两边路径各写各的。以 `akars` 为例，完整命令和它为什么要装在 `/usr/local/bin` 见 4.3。写完记得 sync。配网用一个叫 `wifi_switch` 的程序，它装在板子的 `/usr/bin` 下，这个目录在 `PATH` 里，直接敲命令名就行。这个程序不参与内核构建，源码是 `tools/sg2002-wifi/wifi_switch.c`，编译出来之后按同目录 `WIFI_SWITCH_DEMO.md` 里的步骤放到板子的 `/usr/bin` 下：
+首次连接先用可信串口核对主机指纹。若板端有 `dropbearkey`，可对实际使用的主机密钥执行 `dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key`。密钥类型或路径随镜像而异。不要关闭主机校验。远端输出应与串口一致。连接超时、指纹变化和认证拒绝分别按 8.3 排查。
+
+#### 上传固定图片校验包
+
+本步骤要求根目录可写，并有足够空间同时存放归档和解压文件。板端不必安装 SCP 或 SFTP。只上传本次构建的校验目录，运行库留在应用自己的 `lib/` 下。
+
+**开发机 Bash，在 tgoskits 根目录执行：**
 
 ```bash
-wifi_switch sta <SSID> <密码>   # 连到 WPA2 热点
-wifi_switch ap <SSID>           # 把网卡设成热点
+(
+  set -eu
+  : "${BOARD_IP:?请先完成 SSH 登录验证}" "${PORT:?请设置端口}"
+  DIR=benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl
+  test -x "$DIR/akars_tennis/akars-tennis-validator"
+  tar -C "$DIR" -cf "$DIR/tennis.tar" akars_tennis
+  cd "$DIR"
+  sha256sum tennis.tar
+  ssh -T -p "$PORT" "root@$BOARD_IP" \
+    'umask 077; mkdir /akars-stage && cat > /akars-stage/tennis.tar && sha256sum /akars-stage/tennis.tar' \
+    < tennis.tar
+)
 ```
 
-SG2002 的 IP 地址取决于它连的是哪个热点（比如 iPhone 热点通常是 `172.20.10.x`），昨天能连今天连不上，首先要怀疑 IP 变了而不是系统坏了。串口是最后的兜底手段，SSH 连不上时用串口进去执行 `ip addr` 查地址。如果 SSH 报 host key 冲突，先执行 `ssh-keygen -R <板子IP>` 清掉旧记录。
+macOS 如没有 `sha256sum`，将开发机那行改为 `shasum -a 256 tennis.tar`。检查两行摘要完全一致。若目录已存在，先核实旧内容，避免覆盖已有部署。此处归档包含顶层 `akars_tennis/`，不要直接换成目录结构不同的归档。
+
+**板端 Shell**，摘要一致后再执行：
+
+```sh
+(
+  set -e
+  test ! -e /akars_tennis
+  cd /akars-stage
+  tar -xf tennis.tar
+  test -x akars_tennis/run.sh
+  test -x akars_tennis/akars-tennis-validator
+  test -s akars_tennis/model/yolov8n_tennis_v2.cvimodel
+  test -s akars_tennis/validation/images.txt
+  test -s akars_tennis/validation/expected.txt
+  mv akars_tennis /akars_tennis
+  sync
+  echo TENNIS_INSTALLED
+)
+```
+
+看到 `TENNIS_INSTALLED` 就去 6.3 第一步。若已安装，先检查原目录并运行校验，不必再次上传。首次验收不需要给执行器上电。
+
+#### 可选：安装实景程序 akars
+
+固定图片通过后，再按 3.2 构建外部项目。切换到开发机 **akars 仓库根目录**，沿用同一组登录参数。
+
+```bash
+BIN=target/riscv64gc-unknown-linux-musl/release/akars
+ssh -T -p "$PORT" "root@$BOARD_IP" \
+  'set -e; mkdir -p /usr/local/bin; test ! -e /usr/local/bin/akars; cat > /usr/local/bin/akars; chmod 755 /usr/local/bin/akars; sync' \
+  < "$BIN"
+```
+
+在板端设置应用路径。新开终端后需要重新设置：
+
+```sh
+export PATH="/usr/local/bin:$PATH"
+export LD_LIBRARY_PATH="/akars_tennis/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+command -v akars
+```
+
+应显示 `/usr/local/bin/akars`。此时先验证图像输入，底盘和机械臂的测试见 6.3、6.4。
 
 ## 6. 跑通抓球闭环
 
@@ -560,13 +690,13 @@ cargo xtask starry app board -t aka-rk3588 -b OrangePi-5-Plus-robot
 
 SG2002 上有两条路径，先跑通仓库内的推理自检，再上完整的自主捡球。
 
-第一步是仓库里的 `benchmarks/starry/aka00-tennis-yolo`。它用三张固定图片跑一遍 TPU 推理并比对结果，不接摄像头也不需要机械臂，是最快的"板子到底能不能推理"判据。按 3.2 编译、按 4.3 部署到 `/akars_tennis` 之后，在板子上执行：
+第一步是仓库里的 `benchmarks/starry/aka00-tennis-yolo`。它用三张固定图片跑一遍 TPU 推理并比对结果，不接摄像头也不需要机械臂，是最快的"板子到底能不能推理"判据。按 3.2 编译、按 5.3 部署到 `/akars_tennis` 之后，在板子上执行：
 
 ```bash
-cd /akars_tennis && ./run.sh
+test -e /dev/cvi-tpu0 && cd /akars_tennis && ./run.sh
 ```
 
-跑通会看到 `AKARS_TENNIS_VALIDATE_PASS images=3`，随后是 `STARRY_AKA00_TENNIS_DETECT_OK`。这条路径也进了自动测试：`cargo xtask starry app board -t benchmark/aka00-tennis-yolo -b AKA-00-SG2002`。推理链路确认无误之后再往下走。
+若没有输出，先用 `ls -l /dev/cvi-tpu0 /akars_tennis/run.sh` 核对原生 TPU 节点和脚本。缺少设备时检查内核与设备树，不在 StarryOS 上手动插入 Linux 驱动模块。跑通会看到 `AKARS_TENNIS_VALIDATE_PASS images=3`，随后是 `STARRY_AKA00_TENNIS_DETECT_OK`。这条路径也进了自动测试：`cargo xtask starry app board -t benchmark/aka00-tennis-yolo -b AKA-00-SG2002`。推理链路确认无误之后再往下走。
 
 第二步是 `akars`，也就是完整的自主捡球程序。它按 3.2 的方式交叉编译后传到板子上，提供四个子命令，对应从粗到细的验证层次，调试时按这个顺序逐层往上走最省事。
 
@@ -577,20 +707,29 @@ cd /akars_tennis && ./run.sh
 | `akars capture` | 抓取单帧存图，会先丢弃前若干帧等曝光和白平衡稳定 |
 | `akars serve` | 浏览器遥控，见 6.4 |
 
-从上往下依次跑通，就能把问题定位到具体是哪一层：模型对不对、摄像头通不通、遥控链路通不通。三个设备名都有默认值，只有接线和默认不一致时才需要在命令行上覆盖：
+先在不启动底盘的情况下验证相机。按 5.3 设置搜索路径，在板端执行：
+
+```sh
+cd /akars_tennis && akars capture --camera /dev/cvi-usb-camera0 --warmup 6 --out /tmp/aka-check.jpg &&
+  akars detect model/yolov8n_tennis_v2.cvimodel /tmp/aka-check.jpg --out /tmp/aka-box.jpg
+```
+
+检查原图和标注图。原图中目标可见但没有检测框时，先核对模型和光照。以下命令会驱动小车。先清空场地，核对电机控制板和舵机实际接线，在空载下确认机械臂能够自行回升。若出现回升无位移、触底或异响，停止测试并按 8.3 排查。
+
+三个设备名都有默认值，只有接线和默认不一致时才需要在命令行上覆盖：
 
 ```bash
-akars yolov8n_tennis_v2.cvimodel \
+akars /akars_tennis/model/yolov8n_tennis_v2.cvimodel \
   --camera /dev/cvi-usb-camera0 --motor /dev/ttyS3 --arm /dev/ttyS2
 ```
 
-模型这一项给的是路径，例子用的是相对路径，所以执行时当前目录要在模型文件所在的那一级，或者直接写成绝对路径。程序本身在 `PATH` 里，不用带路径。
+使用 5.3 安装的模型时可以从任意目录传入上面的绝对路径。示例中的 `ttyS3` 是应用默认值。底盘接在 UART1 的车辆应改成 `--motor /dev/ttyS1`，机械臂端口另行核对。调试串口不能同时用来驱动执行器。检测到球、完成夹合和持球回升要分别记录，不能由停车日志推断已经捡球。
 
 akars 在开发机上也能编译运行：没有 TPU 时用桩函数替代，Web 部分加 `--mock` 参数，这样图像管线、状态机和网页都能在没有硬件的情况下先调通。这是它相对 C++ 版本的一个明显好处——改逻辑不必每次都上板。
 
 ### 6.4 SG2002 上用浏览器遥控
 
-遥控模式适合先把小车开起来看看，也适合调试接线。启动后板子会开一个网页服务，手机连上板子的热点，用浏览器打开就能看到摄像头画面并操作底盘和机械臂：
+遥控模式适合先把小车开起来看看，也适合调试接线。启动后板子会开一个网页服务，手机与小车连到同一可互访网络，用浏览器打开就能看到摄像头画面并操作底盘和机械臂：
 
 ```bash
 akars serve --listen 0.0.0.0:8080
@@ -615,7 +754,8 @@ akars serve --listen 0.0.0.0:8080
 | RK3588 | 追球 | 完整闭环跑起来，日志里出现 `[STATE] CHASE zone=FAR` 一类的状态行，车跟着球转向和前进 |
 | RK3588 | 完整闭环跑完一轮 | 日志里依次出现 `[STATE] STOPPED area=... -> GRAB`、`[GAME] -> FIND_BUCKET`、`[GAME] DEPOSIT – releasing ball...`、`[GAME] -> CHASE_BALL (next round)` |
 | SG2002 | 固定图片 TPU 推理 | `AKARS_TENNIS_VALIDATE_PASS images=3` |
-| SG2002 | 板级自动测试 | `STARRY_AKA00_TENNIS_DETECT_OK` |
+| SG2002 | 手动执行校验包 run.sh | `STARRY_AKA00_TENNIS_DETECT_OK` |
+| SG2002 | 板级 benchmark 自动测试 | `STARRY_AKA00_TENNIS_BENCH_PASSED` |
 | SG2002 | 浏览器遥控 | 网页能打开，底盘和机械臂响应操作 |
 | SG2002 | 自主捡球 | 小车能自行完成一次追球和抓取 |
 
@@ -696,6 +836,8 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 
 ### 8.2 写卡与启动阶段
 
+若厂商 Linux 报 `Failed to load 'boot.sd'` 并返回 `soph#`，在 U-Boot 执行 `fatls mmc 0:1 /`。缺少文件时，从匹配载板的可信备份恢复厂商启动文件，或在备用卡上验证原厂镜像。不要将 `starryos.uimg` 改名为 `boot.sd`。
+
 这个阶段的问题要先看串口输出停在哪个环节，再判断是镜像本身、分区结构还是固件不匹配。串口完全没有输出和串口有输出但崩溃，是两类完全不同的故障。
 
 | 现象 | 原因 | 处理 |
@@ -723,9 +865,13 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 | RK3588 底盘或机械臂没反应 | 串口设备名和实际接线不一致 | 按 1.3 用 `ls /dev/ttyS* /dev/ttyUSB*` 核对节点，再用 `test-motor` / `test-arm` 单独试哪一路不通 |
 | RK3588 摄像头出不了帧 | 摄像头没被识别，或者编号不是 `0` | 先用 `./build/tennis test-uvc <编号>` 逐个试，确认枚举出了 UVC 设备，再用 `./run_vision_once.sh` 确认采集这一层 |
 | SG2002 底盘或机械臂没反应 | 串口设备名和实际接线不一致 | 按 1.3 核对，用 `--motor` / `--arm` 覆盖默认值，避开控制台 `ttyS0` |
-| SG2002 报找不到共享库 | 缺 musl 运行库 | 按 4.3 补进 `/lib` |
+| SG2002 报找不到共享库 | 应用运行库不全或搜索路径丢失 | 按 5.3 检查 `/akars_tennis/lib` 和 `LD_LIBRARY_PATH` |
+| SG2002 大臂无法回升 | 关节受阻、供电不足或负载过大 | 停止发令，支撑负载后断开执行器电源。检查连杆干涉与供电，先通过空载回升再抓球 |
 | SG2002 推理程序报错 | rootfs 里的模型或库缺失 | 检查 `libcviruntime.so`、`libcvikernel.so`、`libstdc++.so.6` |
-| SSH 连不上 | IP 随热点变化，或 host key 变更 | 串口查地址，执行 `ssh-keygen -R` |
+| SSH 超时或拒绝连接 | 地址、监听端口或热点隔离 | 串口用 `ip addr` 核对地址，用 `ps` 检查服务，再核对端口和两端网络 |
+| SSH 提示主机密钥变化 | 换卡、重建密钥或地址被复用 | 先从可信串口核对指纹，确认身份后只更新对应主机记录 |
+| SSH 提示 `Permission denied` | 账户或认证方式不匹配 | 检查目标 rootfs 中的授权公钥、文件权限和客户端使用的私钥 |
+| 找不到 `wifi_switch` 或 `dropbear` | 当前镜像未预装或 PATH 不完整 | 在 StarryOS 中按 5.3 核对，缺失时回到镜像准备阶段 |
 | WiFi 报 CRC 错误、大包传输失败 | fip 和板型不匹配 | 换回对应板型的 fip，见 4.3 |
 | 网页能开但很卡 | 没点开始就卡说明瓶颈在网络上 | 按 6.4 分辨是画面还是状态请求造成的 |
 
