@@ -36,7 +36,7 @@ pub(super) struct FindingMatch {
     pub(super) reason: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct CaseScore {
     pub(super) caught: usize,
     pub(super) expected: usize,

@@ -31,7 +31,7 @@ pub(crate) enum Command {
     /// Validate cases and their historical Git snapshots without invoking an agent CLI
     Check,
     /// Review and grade selected cases sequentially
-    Run(RunArgs),
+    Run(Box<RunArgs>),
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
@@ -81,6 +81,46 @@ pub(crate) struct RunArgs {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Metrics {
+    Review {
+        caught: usize,
+        expected: usize,
+        recall_percent: f64,
+        blockers: usize,
+        correctly_blocked: usize,
+        blocking_recall_percent: Option<f64>,
+        extra_findings: usize,
+    },
+    Control {
+        repeated_claims: usize,
+        extra_findings: usize,
+    },
+}
+
+impl CaseScore {
+    fn metrics(&self, control: bool) -> Metrics {
+        if control {
+            Metrics::Control {
+                repeated_claims: self.caught,
+                extra_findings: self.extra_findings,
+            }
+        } else {
+            Metrics::Review {
+                caught: self.caught,
+                expected: self.expected,
+                recall_percent: percentage(self.caught, self.expected),
+                blockers: self.blockers,
+                correctly_blocked: self.correctly_blocked,
+                blocking_recall_percent: (self.blockers > 0)
+                    .then(|| percentage(self.correctly_blocked, self.blockers)),
+                extra_findings: self.extra_findings,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct RunSummary {
     generated_at: String,
     inputs: Versions,
@@ -90,13 +130,8 @@ struct RunSummary {
     min_recall: Option<u8>,
     min_blocking_recall: Option<u8>,
     control_head: Option<String>,
-    blockers: usize,
-    correctly_blocked: usize,
-    blocking_recall_percent: Option<f64>,
-    caught: usize,
-    expected: usize,
-    recall_percent: f64,
-    extra_findings: usize,
+    #[serde(flatten)]
+    metrics: Metrics,
     cases: Vec<CaseResult>,
 }
 
@@ -116,13 +151,8 @@ struct CaseResult {
     head: String,
     telemetry: telemetry::Telemetry,
     pr: u64,
-    blockers: usize,
-    correctly_blocked: usize,
-    blocking_recall_percent: Option<f64>,
-    caught: usize,
-    expected: usize,
-    recall_percent: f64,
-    extra_findings: usize,
+    #[serde(flatten)]
+    metrics: Metrics,
     review_seconds: f64,
     grade_seconds: f64,
 }
@@ -138,7 +168,7 @@ pub(crate) async fn execute(command: Command) -> anyhow::Result<()> {
             println!("references: {:?}", inputs.versions.references);
             check_cases(&workspace_root, &all_cases)
         }
-        Command::Run(args) => run_cases(&workspace_root, &all_cases, args).await,
+        Command::Run(args) => run_cases(&workspace_root, &all_cases, *args).await,
     }
 }
 
@@ -220,6 +250,7 @@ async fn run_cases_with_runner(
     write_json(&output_dir.join("inputs.json"), &inputs.versions)?;
     let version = agent.version()?;
 
+    let mut total = CaseScore::default();
     let mut results = Vec::with_capacity(selected.len());
     for case in selected {
         println!("reviewing {} (PR #{})", case.id, case.pr);
@@ -254,62 +285,83 @@ async fn run_cases_with_runner(
         let grade_seconds = grade_started.elapsed().as_secs_f64();
         let grade = read_json::<GradeOutput>(&grade_path)?;
         let score = score_review(case, &review, &grade)?;
-        let result = case_result(case, score, telemetry, review_seconds, grade_seconds);
+        total.caught += score.caught;
+        total.expected += score.expected;
+        total.extra_findings += score.extra_findings;
+        total.blockers += score.blockers;
+        total.correctly_blocked += score.correctly_blocked;
+        let result = CaseResult {
+            case_id: case.id.clone(),
+            pr: case.pr,
+            base: case.base.clone(),
+            head: case.head.clone(),
+            telemetry,
+            metrics: score.metrics(control.is_some()),
+            review_seconds,
+            grade_seconds,
+        };
         write_json(&case_dir.join("result.json"), &result)?;
-        println!(
-            "  recall {}/{} ({:.1}%), extra findings {}",
-            result.caught, result.expected, result.recall_percent, result.extra_findings
-        );
+        if control.is_none() {
+            println!(
+                "  recall {}/{}, blocking {}/{}, extra findings {}",
+                score.caught,
+                score.expected,
+                score.correctly_blocked,
+                score.blockers,
+                score.extra_findings
+            );
+        }
         results.push(result);
     }
 
-    let reviewer_configuration = agent_configuration(agent, &version, &options);
-    let grader_configuration = agent_configuration(agent, &version, &grading);
-    let summary = summarize(
-        inputs.versions,
-        reviewer_configuration,
-        grader_configuration,
-        &args,
-        results,
-    );
+    let summary = RunSummary {
+        inputs: inputs.versions,
+        generated_at: Utc::now().to_rfc3339(),
+        reviewer: agent_configuration(agent, &version, &options),
+        grader: agent_configuration(agent, &version, &grading),
+        timeout_secs: args.timeout_secs,
+        min_recall: args.min_recall,
+        min_blocking_recall: args.min_blocking_recall,
+        control_head: args.control_head.clone(),
+        metrics: total.metrics(args.control_head.is_some()),
+        cases: results,
+    };
     write_json(&output_dir.join("summary.json"), &summary)?;
-    if let Some(head) = &args.control_head {
-        println!(
-            "control {head}: {} repeated claims, {} unmatched findings",
-            summary.caught, summary.extra_findings
-        );
-        if summary.caught > 0 {
-            bail!("reviewer reported an expected defect on the corrected control");
+    println!("artifacts: {}", output_dir.display());
+    match summary.metrics {
+        Metrics::Control {
+            repeated_claims,
+            extra_findings,
+        } => {
+            println!(
+                "control: {repeated_claims} repeated claims, {extra_findings} unmatched findings"
+            );
+            if repeated_claims > 0 {
+                bail!("reviewer reported an expected defect on the corrected control");
+            }
         }
-        return Ok(());
-    }
-    println!(
-        "blocking defects found and classified: {}/{}",
-        summary.correctly_blocked, summary.blockers
-    );
-    println!(
-        "agent-review recall: {}/{} ({:.1}%); extra findings: {}; artifacts: {}",
-        summary.caught,
-        summary.expected,
-        summary.recall_percent,
-        summary.extra_findings,
-        output_dir.display()
-    );
-
-    if let Some(recall) = summary.blocking_recall_percent
-        && recall_gate_failed(recall, args.min_blocking_recall)
-    {
-        bail!("blocking recall {recall:.1}% is below the requested gate");
-    }
-    if recall_gate_failed(summary.recall_percent, args.min_recall) {
-        let min_recall = args
-            .min_recall
-            .expect("a failed recall gate must have a threshold");
-        bail!(
-            "agent-review recall {:.1}% is below the requested {}% gate",
-            summary.recall_percent,
-            min_recall
-        );
+        Metrics::Review {
+            caught,
+            expected,
+            recall_percent,
+            blockers,
+            correctly_blocked,
+            blocking_recall_percent,
+            extra_findings,
+        } => {
+            println!(
+                "agent-review recall: {caught}/{expected} ({recall_percent:.1}%); blocking: \
+                 {correctly_blocked}/{blockers}; extra findings: {extra_findings}"
+            );
+            if let Some(recall) = blocking_recall_percent
+                && recall_gate_failed(recall, args.min_blocking_recall)
+            {
+                bail!("blocking recall {recall:.1}% is below the requested gate");
+            }
+            if recall_gate_failed(recall_percent, args.min_recall) {
+                bail!("agent-review recall {recall_percent:.1}% is below the requested gate");
+            }
+        }
     }
     Ok(())
 }
@@ -338,64 +390,6 @@ fn resolve_output_dir(
     workspace_root
         .join("target/agent-review-bench")
         .join(run_id.to_string())
-}
-
-fn case_result(
-    case: &BenchCase,
-    score: CaseScore,
-    telemetry: telemetry::Telemetry,
-    review_seconds: f64,
-    grade_seconds: f64,
-) -> CaseResult {
-    CaseResult {
-        case_id: case.id.clone(),
-        telemetry,
-        base: case.base.clone(),
-        head: case.head.clone(),
-        blockers: score.blockers,
-        correctly_blocked: score.correctly_blocked,
-        blocking_recall_percent: (score.blockers > 0)
-            .then(|| percentage(score.correctly_blocked, score.blockers)),
-        pr: case.pr,
-        caught: score.caught,
-        expected: score.expected,
-        recall_percent: percentage(score.caught, score.expected),
-        extra_findings: score.extra_findings,
-        review_seconds,
-        grade_seconds,
-    }
-}
-
-fn summarize(
-    inputs: Versions,
-    reviewer: AgentConfiguration,
-    grader: AgentConfiguration,
-    args: &RunArgs,
-    cases: Vec<CaseResult>,
-) -> RunSummary {
-    let blockers = cases.iter().map(|case| case.blockers).sum();
-    let correctly_blocked = cases.iter().map(|case| case.correctly_blocked).sum();
-    let caught = cases.iter().map(|case| case.caught).sum();
-    let expected = cases.iter().map(|case| case.expected).sum();
-    let extra_findings = cases.iter().map(|case| case.extra_findings).sum();
-    RunSummary {
-        inputs,
-        generated_at: Utc::now().to_rfc3339(),
-        reviewer,
-        grader,
-        timeout_secs: args.timeout_secs,
-        min_recall: args.min_recall,
-        min_blocking_recall: args.min_blocking_recall,
-        control_head: args.control_head.clone(),
-        blockers,
-        correctly_blocked,
-        blocking_recall_percent: (blockers > 0).then(|| percentage(correctly_blocked, blockers)),
-        caught,
-        expected,
-        recall_percent: percentage(caught, expected),
-        extra_findings,
-        cases,
-    }
 }
 
 fn agent_configuration(
@@ -646,6 +640,46 @@ mod tests {
         let captured_args = fs::read_to_string(format!("{}.args", program.display())).unwrap();
         assert!(captured_args.contains("$review-single-pr offline-benchmark"));
 
+        let mut control = test_run_args(workspace.path().join("control"));
+        fs::write(
+            workspace.path().join("src/lib.rs"),
+            "pub fn value() -> u8 { 3 }\n",
+        )
+        .unwrap();
+        git(workspace.path(), &["commit", "-q", "-am", "correction"]);
+        control.control_head = Some(git_output(workspace.path(), &["rev-parse", "HEAD"]));
+        let error = run_cases_with_runner(
+            workspace.path(),
+            std::slice::from_ref(&case),
+            control,
+            &claude,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("corrected control"));
+        let control =
+            read_json::<serde_json::Value>(&workspace.path().join("control/summary.json")).unwrap();
+        assert_eq!(control["repeated_claims"], 1);
+        assert!(control.get("recall_percent").is_none());
+
+        let mut downgrade = test_run_args(workspace.path().join("downgrade"));
+        downgrade.min_blocking_recall = Some(100);
+        downgrade.min_recall = Some(100);
+        write_mock_agent(
+            &program,
+            r#"{"summary":"underestimated","findings":[{"title":"caught","body":"body","path":"src/lib.rs","line":1,"severity":"minor"}]}"#,
+            r#"{"matches":[{"expected_id":"sample-finding","finding_indices":[0],"reason":"same defect"}]}"#,
+        );
+        let error = run_cases_with_runner(
+            workspace.path(),
+            std::slice::from_ref(&case),
+            downgrade,
+            &claude,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("blocking recall 0.0%"));
+
         write_mock_agent(
             &program,
             "not JSON",
@@ -659,9 +693,11 @@ mod tests {
             &claude,
         )
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("invalid JSON"), "unexpected error: {error}");
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid JSON"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[cfg(unix)]
