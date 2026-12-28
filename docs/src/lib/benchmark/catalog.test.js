@@ -214,8 +214,8 @@ test('describeProvenance resolves checks, physical environments, and source dire
 
   // Board-specific suite names map to the canonical physical board environment.
   for (const [caseId, source] of [
-    ['ivshmem-roundtrip', 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark'],
-    ['ivshmem-latency', 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency'],
+    ['ivshmem-roundtrip', 'tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark'],
+    ['ivshmem-latency', 'tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency'],
   ]) {
     const provenance = describeProvenance(caseId, checks);
     assert.deepEqual(

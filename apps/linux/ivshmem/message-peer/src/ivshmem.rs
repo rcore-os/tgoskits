@@ -301,7 +301,7 @@ impl ExclusiveDevice {
         let peer = self
             .legacy_remote_peer()
             .ok_or_else(|| anyhow::Error::new(PeerSelectionRequired))?;
-        self.take_peer_endpoint(u32::from(peer), Arc::new(AtomicBool::new(true)))
+        self.take_peer_endpoint(u32::from(peer), Arc::new(ConnectionNotify::new()))
     }
 
     fn message_lanes(&self) -> Result<&IvshmemLaneLayout> {
@@ -347,14 +347,17 @@ impl ExclusiveDevice {
     pub(crate) fn take_peer_endpoint(
         &self,
         peer: u32,
-        notify: Arc<AtomicBool>,
+        notify: Arc<ConnectionNotify>,
     ) -> Result<PendingEndpoint<'_>> {
         let (local, remote) = self.endpoint_sections(peer)?;
         let local_pointer = self.shared_pointer(local.clone())?;
         let remote_pointer = self.shared_pointer(remote.clone())?;
 
         let registers = Registers {
-            device: self.device.raw,
+            backend: AdapterRegisterBackend {
+                device: self.device.raw,
+                _device: PhantomData,
+            },
             len: self.registers.len,
             max_peers: self.max_peers,
             local_peer_id: u16::try_from(self.peer_id)
@@ -362,7 +365,6 @@ impl ExclusiveDevice {
             remote_peer_id: u16::try_from(peer).context("ivshmem peer does not fit u16")?,
             register_lock: &self.register_lock,
             notify,
-            _device: PhantomData,
         };
         let local_epoch_value = registers.observe_epoch(registers.local_peer_id)?;
         let remote_epoch_value = registers.observe_epoch(registers.remote_peer_id)?;
@@ -559,7 +561,7 @@ impl SessionEvents<'_> {
 pub struct MessageSession<'a> {
     port: IvshmemMessagePort<'a>,
     events: SessionEvents<'a>,
-    registers: Registers<'a>,
+    registers: DeviceRegisters<'a>,
     local_epoch: PeerEpoch,
     remote_epoch: PeerEpoch,
     started: bool,
@@ -678,7 +680,7 @@ impl PeerEpoch {
         }
     }
 
-    fn observe(&mut self, registers: &Registers<'_>, peer_id: u16) -> Result<()> {
+    fn observe(&mut self, registers: &DeviceRegisters<'_>, peer_id: u16) -> Result<()> {
         let observed = registers.observe_epoch(peer_id)?;
         // Zero means this peer's host epoch has not been published yet.
         if observed == 0 {
@@ -697,7 +699,7 @@ impl PeerEpoch {
         )))
     }
 
-    fn is_current(&self, registers: &Registers<'_>, peer_id: u16) -> Result<bool> {
+    fn is_current(&self, registers: &DeviceRegisters<'_>, peer_id: u16) -> Result<bool> {
         let observed = registers.observe_epoch(peer_id)?;
         // `PeerEpochTracker` is `Copy`, so this probe never latches loss; the
         // next `observe` call reports the change through its own path.
@@ -708,20 +710,44 @@ impl PeerEpoch {
     }
 }
 
-struct Registers<'a> {
+/// Connection-wide notification policy shared by an ABI handle and its session.
+pub(crate) struct ConnectionNotify {
+    enabled: AtomicBool,
+}
+
+impl ConnectionNotify {
+    pub(crate) const fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn set(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+}
+
+/// Register operations needed to observe epochs and notify a peer.
+///
+/// Implementations must address the live BAR0 mapping owned by the enclosing
+/// `ExclusiveDevice`; `Registers` validates the fixed doorbell range and
+/// serializes writers before writing.
+trait RegisterBackend {
+    fn observe_peer_epoch(&self, peer_id: u16) -> Result<u64>;
+    fn write_reg32(&self, offset: u32, value: u32);
+}
+
+struct AdapterRegisterBackend<'a> {
     device: NonNull<FfiDevice>,
-    len: usize,
-    max_peers: u32,
-    local_peer_id: u16,
-    remote_peer_id: u16,
-    register_lock: &'a Mutex<()>,
-    /// Shared with the owning handle: zero silences every peer notification.
-    notify: Arc<AtomicBool>,
     _device: PhantomData<&'a ExclusiveDevice>,
 }
 
-impl Registers<'_> {
-    fn observe_epoch(&self, peer_id: u16) -> Result<u64> {
+impl RegisterBackend for AdapterRegisterBackend<'_> {
+    fn observe_peer_epoch(&self, peer_id: u16) -> Result<u64> {
         let mut epoch = 0;
         // SAFETY: the device handle is live for this borrow and `epoch` is a
         // valid initialized output slot for exactly one u64 value.
@@ -731,13 +757,42 @@ impl Registers<'_> {
         Ok(epoch)
     }
 
+    fn write_reg32(&self, offset: u32, value: u32) {
+        // SAFETY: this backend is constructed only for the live
+        // `ExclusiveDevice` whose BAR0 mapping was validated on open.
+        // `Registers::ring_peer` checks the doorbell range and serializes
+        // writers before calling here.
+        unsafe {
+            ivshmem_write_reg32(self.device.as_ptr(), offset, value);
+        }
+    }
+}
+
+struct Registers<'a, B: RegisterBackend> {
+    backend: B,
+    len: usize,
+    max_peers: u32,
+    local_peer_id: u16,
+    remote_peer_id: u16,
+    register_lock: &'a Mutex<()>,
+    /// Shared with the owning handle: zero silences every peer notification.
+    notify: Arc<ConnectionNotify>,
+}
+
+type DeviceRegisters<'a> = Registers<'a, AdapterRegisterBackend<'a>>;
+
+impl<B: RegisterBackend> Registers<'_, B> {
+    fn observe_epoch(&self, peer_id: u16) -> Result<u64> {
+        self.backend.observe_peer_epoch(peer_id)
+    }
+
     /// Publishes all prior shared-memory stores before ringing the peer.
     pub fn ring_peer(&self) -> Result<()> {
         // A silent connection makes progress through the shared rings alone, so
         // the doorbell write is skipped before any register is validated or
         // touched. The flag is stored by the serialized caller of
         // `ivshmem_set_notify`, which is the only writer.
-        if !self.notify.load(Ordering::Relaxed) {
+        if !self.notify.enabled() {
             return Ok(());
         }
         let target = u32::from(self.remote_peer_id);
@@ -755,12 +810,7 @@ impl Registers<'_> {
             .map_err(|_| anyhow!("ivshmem register lock is poisoned"))?;
 
         atomic::fence(Ordering::SeqCst);
-        // SAFETY: the device and BAR0 mapping are owned by ExclusiveDevice,
-        // which remains borrowed for `self`, and the C adapter validated the
-        // fixed 4 KiB register page before returning the mapping.
-        unsafe {
-            ivshmem_write_reg32(self.device.as_ptr(), REGISTER_DOORBELL as u32, value);
-        }
+        self.backend.write_reg32(REGISTER_DOORBELL as u32, value);
         Ok(())
     }
 
@@ -1059,6 +1109,73 @@ fn check_adapter(operation: &'static str, code: c_int) -> Result<()> {
 mod tests {
     use super::*;
 
+    struct SimulatedRegisterStorage {
+        bytes: [u8; REGISTER_PAGE_SIZE],
+        writes: Vec<(u32, u32)>,
+    }
+
+    struct RecordingRegisterBackend {
+        storage: Arc<Mutex<SimulatedRegisterStorage>>,
+    }
+
+    impl RegisterBackend for RecordingRegisterBackend {
+        fn observe_peer_epoch(&self, _peer_id: u16) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn write_reg32(&self, offset: u32, value: u32) {
+            let byte_offset = usize::try_from(offset).expect("register offset fits usize");
+            let end = byte_offset + mem::size_of::<u32>();
+            assert!(byte_offset.is_multiple_of(mem::align_of::<u32>()));
+            assert!(end <= REGISTER_PAGE_SIZE);
+
+            let mut storage = self
+                .storage
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            storage.bytes[byte_offset..end].copy_from_slice(&value.to_ne_bytes());
+            storage.writes.push((offset, value));
+        }
+    }
+
+    fn registers_for_test<'a>(
+        notify: Arc<ConnectionNotify>,
+        remote_peer_id: u16,
+        register_lock: &'a Mutex<()>,
+    ) -> (
+        Registers<'a, RecordingRegisterBackend>,
+        Arc<Mutex<SimulatedRegisterStorage>>,
+    ) {
+        let storage = Arc::new(Mutex::new(SimulatedRegisterStorage {
+            bytes: [0; REGISTER_PAGE_SIZE],
+            writes: Vec::new(),
+        }));
+        let registers = Registers {
+            backend: RecordingRegisterBackend {
+                storage: Arc::clone(&storage),
+            },
+            len: REGISTER_PAGE_SIZE,
+            max_peers: 3,
+            local_peer_id: 0,
+            remote_peer_id,
+            register_lock,
+            notify,
+        };
+        (registers, storage)
+    }
+
+    fn assert_doorbell_ring(storage: &Arc<Mutex<SimulatedRegisterStorage>>, remote_peer_id: u16) {
+        let expected = (u32::from(remote_peer_id) << 16) | u32::from(DOORBELL_VECTOR);
+        let storage = storage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(storage.writes, vec![(REGISTER_DOORBELL as u32, expected)]);
+        assert_eq!(
+            &storage.bytes[REGISTER_DOORBELL..REGISTER_DOORBELL + mem::size_of::<u32>()],
+            &expected.to_ne_bytes()
+        );
+    }
+
     #[test]
     fn feature_word_selects_only_explicit_multi_peer_profiles() {
         assert!(matches!(
@@ -1089,22 +1206,62 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_connection_rings_nothing_and_reads_no_bar0_register() {
+    fn default_connection_writes_the_peer_doorbell() {
         let register_lock = Mutex::new(());
-        let registers = Registers {
-            // A dangling device handle is never dereferenced: the disabled path
-            // returns before the register range or the BAR0 mapping is used, so
-            // any device access here would fault instead of passing.
-            device: NonNull::dangling(),
-            len: REGISTER_PAGE_SIZE,
-            max_peers: 3,
-            local_peer_id: 0,
-            remote_peer_id: 1,
-            register_lock: &register_lock,
-            notify: Arc::new(AtomicBool::new(false)),
-            _device: PhantomData,
-        };
+        let (registers, storage) =
+            registers_for_test(Arc::new(ConnectionNotify::new()), 1, &register_lock);
 
-        assert!(registers.ring_peer().is_ok());
+        registers.ring_peer().unwrap();
+
+        assert_doorbell_ring(&storage, 1);
+    }
+
+    #[test]
+    fn silent_connection_skips_doorbell_access_until_reenabled() {
+        let register_lock = Mutex::new(());
+        let notify = Arc::new(ConnectionNotify::new());
+        let (registers, storage) = registers_for_test(Arc::clone(&notify), 1, &register_lock);
+
+        notify.set(false);
+        registers.ring_peer().unwrap();
+        {
+            let storage = storage
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(storage.writes.is_empty());
+            assert!(storage.bytes.iter().all(|byte| *byte == 0));
+        }
+
+        notify.set(true);
+        registers.ring_peer().unwrap();
+        assert_doorbell_ring(&storage, 1);
+    }
+
+    #[test]
+    fn connection_notification_switches_are_independent() {
+        let first_lock = Mutex::new(());
+        let second_lock = Mutex::new(());
+        let first_notify = Arc::new(ConnectionNotify::new());
+        let second_notify = Arc::new(ConnectionNotify::new());
+        let (first, first_storage) = registers_for_test(Arc::clone(&first_notify), 1, &first_lock);
+        let (second, second_storage) =
+            registers_for_test(Arc::clone(&second_notify), 2, &second_lock);
+
+        first_notify.set(false);
+        first.ring_peer().unwrap();
+        second.ring_peer().unwrap();
+
+        assert!(
+            first_storage
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .writes
+                .is_empty()
+        );
+        assert_doorbell_ring(&second_storage, 2);
+
+        first_notify.set(true);
+        first.ring_peer().unwrap();
+        assert_doorbell_ring(&first_storage, 1);
     }
 }

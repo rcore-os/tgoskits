@@ -7,6 +7,6 @@ features = [
 log = "Error"
 target = "aarch64-unknown-none-softfloat"
 vm_configs = [
-  "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency/guest-linux.toml",
-  "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency/guest-zephyr.toml",
+  "tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency/guest-linux.toml",
+  "tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency/guest-zephyr.toml",
 ]

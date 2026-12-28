@@ -4,10 +4,7 @@ use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr, slice,
-    sync::{
-        Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -20,8 +17,8 @@ use axivshmem::{
 
 use crate::{
     ivshmem::{
-        AdapterError, ExclusiveDevice, InvalidPeer, LaneBusy, LaneLease, PeerSelectionRequired,
-        UnsupportedProfile, WriterLockBusy,
+        AdapterError, ConnectionNotify, ExclusiveDevice, InvalidPeer, LaneBusy, LaneLease,
+        PeerSelectionRequired, UnsupportedProfile, WriterLockBusy,
     },
     record::{LinuxMessageEndpoint, PendingEndpoint, PendingReady, SessionLost},
 };
@@ -39,7 +36,7 @@ pub struct LinuxIvshmem {
     session: Option<Session>,
     lost: bool,
     /// Connection-wide notification switch, shared with the live session.
-    notify: Arc<AtomicBool>,
+    notify: Arc<ConnectionNotify>,
     _lane: Option<LaneLease>,
 }
 
@@ -71,7 +68,7 @@ impl StableDevice {
     fn take_endpoint(
         &self,
         peer: u16,
-        notify: Arc<AtomicBool>,
+        notify: Arc<ConnectionNotify>,
     ) -> Result<PendingEndpoint<'static>> {
         let device = Arc::as_ptr(&self.0);
         // SAFETY: StableDevice owns an Arc clone and is stored beside the
@@ -83,7 +80,7 @@ impl StableDevice {
 }
 
 impl OwnedPending {
-    fn open(device: StableDevice, peer: u16, notify: Arc<AtomicBool>) -> Result<Self> {
+    fn open(device: StableDevice, peer: u16, notify: Arc<ConnectionNotify>) -> Result<Self> {
         let pending = device.take_endpoint(peer, notify)?;
         Ok(Self {
             pending,
@@ -146,7 +143,7 @@ impl LinuxIvshmem {
         let lane = device.claim_lane(u32::from(peer))?;
         let stable = StableDevice(Arc::clone(&device));
         // Every connection starts with the doorbell notification path enabled.
-        let notify = Arc::new(AtomicBool::new(true));
+        let notify = Arc::new(ConnectionNotify::new());
         let pending = OwnedPending::open(stable, peer, Arc::clone(&notify))?;
         Ok(Self {
             session: Some(Session::Pending(pending)),
@@ -864,7 +861,7 @@ pub unsafe extern "C" fn ivshmem_set_notify(
     }
     // SAFETY: the caller guarantees a live handle and serialized access, so the
     // shared switch is not written while another operation reads it.
-    unsafe { (&*connection).notify.store(enabled != 0, Ordering::Relaxed) };
+    unsafe { (&*connection).notify.set(enabled != 0) };
     0
 }
 
@@ -1038,7 +1035,7 @@ mod tests {
         let mut handle = LinuxIvshmem {
             session: None,
             lost: true,
-            notify: Arc::new(AtomicBool::new(true)),
+            notify: Arc::new(ConnectionNotify::new()),
             _lane: None,
         };
         let mut output = [0; 1];
@@ -1060,7 +1057,7 @@ mod tests {
         let mut handle = LinuxIvshmem {
             session: None,
             lost: true,
-            notify: Arc::new(AtomicBool::new(true)),
+            notify: Arc::new(ConnectionNotify::new()),
             _lane: None,
         };
         let shared = Arc::clone(&handle.notify);
@@ -1069,9 +1066,9 @@ mod tests {
         // exported entry point requires.
         unsafe {
             assert_eq!(ivshmem_set_notify(&mut handle, 0), 0);
-            assert!(!shared.load(Ordering::Relaxed));
+            assert!(!shared.enabled());
             assert_eq!(ivshmem_set_notify(&mut handle, 7), 0);
-            assert!(shared.load(Ordering::Relaxed));
+            assert!(shared.enabled());
         }
     }
 

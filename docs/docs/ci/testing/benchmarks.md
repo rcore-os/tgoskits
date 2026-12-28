@@ -29,7 +29,7 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 | `--os` | `--test` | 默认执行边界 |
 | --- | --- | --- |
 | `arceos` | `task`、`component-load`、`component-call`、`runtime-memory` | `task` 是 x86_64 单核 QEMU 手工基准；`component-load`/`component-call` 是 Orange Pi 5 Plus 单核板测微基准；`runtime-memory` 在 AArch64 QEMU 内自行比较 Linux 与 ArceOS |
-| `axvisor` | `ivshmem`、`vcpu-perf`、`task-switch` | Orange Pi 5 Plus 实体板运行；`ivshmem` 比较 Linux 与 Zephyr 客户机，`vcpu-perf` 与 `task-switch` 继续由 `axvm` 内核 axtest 执行器驱动，`task-switch` 使用虚拟化 PMU 配置 |
+| `axvisor` | `ivshmem`、`vcpu-perf`、`task-switch` | Orange Pi 5 Plus 实体板运行；`ivshmem` 测量 Linux 与 Zephyr 客户机之间的往返带宽和延迟，`vcpu-perf` 与 `task-switch` 继续由 `axvm` 内核 axtest 执行器驱动，`task-switch` 使用虚拟化 PMU 配置 |
 | `starry` | QEMU：`block-io`、`compile-sim`、`ltp-hackbench`、`ltp-netstress`、`wakeup-latency`、`sysbench`；板卡：`block-rw`、`network-throughput`、`uvc`、`uvc-rknn`；手工：`aka00-tennis-yolo`、`sysbench-board` | 只运行 StarryOS |
 | `linux` | 上述 Starry 配对项 | 只运行 Linux，提供相同负载的对照数据 |
 
@@ -51,7 +51,7 @@ QEMU 项支持 `--arch` 与 `--qemu-config` 覆盖，ArceOS `runtime-memory` 仅
 
 ### 1.3 基准调度
 
-性能工作流按 UTC `40 21 * * *` 调度，对应北京时间次日 05:40；它与 Starry Apps 的 `0 18 * * *`、AxVisor Nightly 的 `20 19 * * *` 分开。该时间给 AxVisor 当前最长的 90 分钟板卡检查留出间隔，但 GitHub 调度延迟、runner 排队和实体板卡占用仍可能改变实际开始时间。
+性能工作流按 UTC `40 21 * * *` 调度，对应北京时间次日 05:40；它与 Starry Apps 的 `0 18 * * *`、AxVisor Nightly 的 `20 19 * * *` 分开。该时间给 AxVisor 当前最长的 135 分钟板卡检查留出间隔，但 GitHub 调度延迟、runner 排队和实体板卡占用仍可能改变实际开始时间。
 
 `benchmarks.yml` 的 workflow concurrency group 使用 `benchmarks-${{ github.ref }}` 且 `cancel-in-progress: false`。因此新事件不会取消正在运行的同一分支基准任务。结束后的 `benchmark-updates` job 只整理本次增量并 dispatch `docs.yml`；Pages 发布由 docs workflow 的 `docs-pages` 队列串行处理。
 
@@ -77,7 +77,7 @@ QEMU 项支持 `--arch` 与 `--qemu-config` 覆盖，ArceOS `runtime-memory` 仅
 | `arceos_performance_matrix` | `arceos-performance-component-load-orangepi-5-plus` | `cargo xtask benchmark --os arceos --test component-load` |
 | `arceos_performance_matrix` | `arceos-performance-component-call-orangepi-5-plus` | `cargo xtask benchmark --os arceos --test component-call` |
 | `arceos_performance_matrix` | `arceos-performance-runtime-memory-aarch64` | `cargo xtask benchmark --os arceos --test runtime-memory` |
-| `axvisor_performance_matrix` | `test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark` | `cargo xtask benchmark --os axvisor --test ivshmem` |
+| `axvisor_performance_matrix` | `test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem` | `cargo xtask benchmark --os axvisor --test ivshmem` |
 | `axvisor_performance_matrix` | `test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf` | `cargo xtask benchmark --os axvisor --test vcpu-perf` |
 | `axvisor_performance_matrix` | `test-axvisor-self-hosted-board-orangepi-5-plus-task-switch` | `cargo xtask benchmark --os axvisor --test task-switch` |
 | `starry_performance_matrix` | `starry-performance-block-io-x86-64` | `cargo xtask benchmark --os linux --test block-io`<br/>`cargo xtask benchmark --os starry --test block-io` |
@@ -108,6 +108,10 @@ AxVisor 板卡性能用例位于 `tests/benchmarks/axvisor`，统一入口将 `i
 原 root 直通 GPIO 与 `latency/` 配置仅保留为手工诊断。直通资源在客户机完成测量后无法确认 DMA 停止，宿主销毁必然失败；即使客户机成功也不能作为正式有效测量，不能关闭清理门禁或把旧路径写成通过。
 
 运行 Orange Pi 5 Plus 的 `ivshmem-benchmark` 测例前，部署方将同批 Linux `Image`、`ivshmem.ko`、`ivshmem-linux-bench` 与 Zephyr 镜像、DTB 从 tgosimages `orangepi.tar.xz` 安装到板端持久根分区 `/guest/ivshmem/benchmark/`。Linux 逐轮发出整块载荷，Zephyr 读完后原样回传，Linux 校验全部字节。`ci_perf_report.py` 将 Linux 发送与接收的速率写入 `ivshmem-roundtrip/` 序列。Linux 从 SD 卡根分区 `/dev/mmcblk0p2` 启动，DTB 由 AxVisor 生成。 [板卡基准与镜像准备](https://github.com/rcore-os/tgoskits/tree/dev/tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark)
+
+`ivshmem-latency` 测量同一对客户机往返一条 48 字节探针消息的延迟。两侧在 MessageLanes 轮询 profile 下打开连接并用 `ivshmem_set_notify` 关闭门铃通知，计时传输期间不写 BAR0 门铃、也不读事件状态寄存器，只靠轮询 BAR2 共享内存推进，所以一次往返不包含任何 MMIO 陷入；模式行与统计行都以 `notify=poll` 标注这一口径。与 `ivshmem-benchmark` 一样，两台客户机都从板端根文件系统启动：Linux 从 `/dev/mmcblk0p2` 启动并在板端 shell 里用 `sudo -n` 运行普通用户态程序 `/guest/ivshmem/latency/linux/ivshmem-linux-latency`，内核与 `ivshmem.ko` 沿用 `/guest/ivshmem/benchmark/linux/`，Zephyr 则加载 `/guest/ivshmem/latency/zephyr/zephyr.bin` 与 `zephyr.dtb`，没有 initramfs，也不从宿主内存加载镜像。程序内部仍以纳秒计时，统计行改为微秒并保留三位小数（`min_us`、`avg_us`、`p50_us`、`p95_us`、`p99_us`、`max_us`，小数部分就是原来的纳秒余数）；`ci_perf_report.py` 把明确 `notify=poll` 的微秒样本发布为 `ivshmem-latency/roundtrip/` 下的最小值、平均值与 p50/p95/p99/最大值六个序列，单位标注为 `us`，此前的 `*_ns` 纳秒旧日志继续按原单位解析为 `ns` 序列，报告按单位分小节（`IVSHMEM latency metrics (us)` 与 `(ns)`）列出，不与微秒数值混列。发布阶段只写入明确 `notify=poll` 的样本；`notify=doorbell` 与缺失通知模式（解析为 `notify=unknown`）的样本只保留在明细中并注明未发布原因，正式板测缺少有效 `poll` 结果时明确报错，其它 `notify` 取值作为异常样本忽略。宿主 `cargo xtask test` 已包含 Linux C ABI 契约（含 `ivshmem_set_notify`）与 Starry 对 `ivshmem_set_notify` 返回 `-EOPNOTSUPP` 的不支持契约检查。结果行只作为验收记录。 [板卡基准与镜像准备](https://github.com/rcore-os/tgoskits/tree/dev/tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency)
+
+统一入口 `cargo xtask benchmark --os axvisor --test ivshmem` 通过 `--board orangepi-5-plus --test-case ivshmem-benchmark,ivshmem-latency` 依次运行往返带宽和延迟用例。性能清单在同一个 check 的 `[[check.suite]]` 下登记两个用例。每个用例会单独申请板卡会话，`resource_group` 相同只表示板卡类型相同，实际分配的物理板可能不同。展示平台按各自的 `source` 目录区分两组指标，二者都归入 `board:orangepi-5-plus` 环境，保留各自的历史序列。
 
 OrangePi 网络吞吐检查默认沿用 `benchmarks.toml` 中的 `board-orangepi-5-plus.toml` 与 `OrangePi-5-Plus`，也可用 `--board-config`、`--board-type` 覆盖。配对时两端使用同一块网卡、同一设备与本次重新上传的程序，不回退到宿主或历史结果。`tests/benchmarks/starry/network-throughput/network-bench.sh` 使用 ostool-server 专用 3000 端口的 HTTP 上传、下载和终态查询接口；每条流只有在 `completed` 且客户端与服务端字节数一致时才计入结果。Starry 端 `STARRY_NETWORK_BENCH_RESULT` 仍保存为 `network-throughput/<case>/<direction>`，Linux 端同名指标增加 `linux/` 前缀并在同一 check 中并列展示。
 
