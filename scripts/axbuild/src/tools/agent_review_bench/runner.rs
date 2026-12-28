@@ -19,6 +19,10 @@ use crate::support::process::{retry_text_file_busy, run_process};
 
 const CODEX_REVIEW_PROMPT: &str = "$review-single-pr offline-benchmark";
 const CLAUDE_REVIEW_PROMPT: &str = "/review-single-pr offline-benchmark";
+const STATIC_REVIEW: &str = "本次是离线基准，只做静态审查。即使直接修改 \
+                             apps/**，也禁止启动应用、构建或运行任何测试、执行项目脚本、启动 QEMU \
+                             或连接设备。在线审查的应用验证例外不适用。只读补丁、\
+                             仓库源码与随附参考资料，依据代码说明行为，不得声称已做运行验证。";
 const GRADE_PROMPT: &str =
     "You are grading one offline code-review case. Read only `known_findings.json` and \
      `candidate_findings.json` in the current directory. For every known finding, decide whether \
@@ -217,7 +221,9 @@ impl AgentRunner {
                 temporary_output.with_extension("jsonl"),
             )?));
         apply_codex_options(&mut command, options);
-        command.arg(CODEX_REVIEW_PROMPT);
+        // Keep the invocation on a separate line so the skill receives exactly
+        // "offline-benchmark" even when replaying older project instructions.
+        command.arg(format!("{STATIC_REVIEW}\n\n{CODEX_REVIEW_PROMPT}"));
 
         run_process(&mut command, options.timeout_secs, "Codex reviewer").await?;
         let usage = telemetry::codex(&temporary_output.with_extension("jsonl"))?;
@@ -239,6 +245,7 @@ impl AgentRunner {
         command
             .current_dir(sandbox.repo())
             .args(CLAUDE_COMMON_ARGS)
+            .args(["--append-system-prompt", STATIC_REVIEW])
             .args(["--setting-sources", CLAUDE_REVIEW_SETTING_SOURCES])
             .args(["--settings", CLAUDE_REVIEW_SETTINGS])
             .args(["--tools", CLAUDE_REVIEW_TOOLS])

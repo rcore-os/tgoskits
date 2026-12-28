@@ -7,7 +7,7 @@ sidebar_label: "评审基准"
 
 `cargo xtask agent-review-bench` 把一个历史 PR 还原成只有两次提交的临时仓库。评审者看补丁，独立评分会话只看已知问题和候选问题。这样可以分别测出“有没有发现”和“发现后有没有要求修改”。
 
-评审禁止联网和运行项目验证。准备阶段可能从用例指定的远端获取缺少的 Git 提交，模型客户端仍需要可用的推理服务。请只提供可以交给所选模型查看的源码。
+评审只读源码。即使补丁直接修改 `apps/**`，也不能启动应用、运行测试、构建镜像或连接设备。正常在线审查允许的应用验证例外在这里不生效。准备阶段可能从用例指定的远端获取缺少的 Git 提交，模型客户端仍需要可用的推理服务。请只提供可以交给所选模型查看的源码。
 
 ## 1. 跑一轮
 
@@ -56,6 +56,8 @@ done
 ```
 
 `--skills-rev` 从指定提交同时取 `AGENTS.md`、`CLAUDE.md` 和 `.agents/skills/`，省略时使用当前工作树。两侧使用同一套指令，Claude Code 使用等价的 `.claude/skills/`。合成提交只保留中性说明，排除 `scripts/agent-review-bench/` 的题目、历史分析及答案。评审者通过 Codex 的 `$review-single-pr offline-benchmark` 或 Claude Code 的 `/review-single-pr offline-benchmark` 进入。
+
+`AgentRunner` 每次启动评审都单独传入静态限制。Codex 在技能调用前收到这段要求，Claude Code 通过 `--append-system-prompt` 接收，斜杠命令仍是完整的单独参数。这条提示与仓库内的离线约定同时生效，包含分阶段、最终复核和修复对照。评审应读入口、配置和断言，明确哪些运行结果没有验证。提示词用于约束模型行为，不能代替进程隔离。需要强制限制可执行程序时，仍应在受限环境中运行客户端。
 
 `--agent` 支持 `codex`（默认）和 `claude`。省略 `--model` 时沿用客户端设置。评审和评分默认用同一客户端及参数，但进程和目录隔离。传 `--grader-model` 或 `--grader-profile` 时独立解析评分模型与配置，未设置的字段用客户端默认值。两个 profile 参数仅适用于 Codex。推理强度默认 `high`。
 
