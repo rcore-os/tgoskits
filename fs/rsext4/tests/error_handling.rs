@@ -237,7 +237,8 @@ mod error_handling_tests {
     /// checks that the last successful file is still readable.
     #[test]
     fn test_resource_exhaustion() {
-        let device = ErrorMockDevice::new(50 * 1024 * 1024); // 50MB
+        // Leave only a few MiB after the 16 MiB journal and inode table.
+        let device = ErrorMockDevice::new(22 * 1024 * 1024);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
 
         mkfs(&mut jbd2_dev).expect("mkfs failed");
@@ -265,7 +266,7 @@ mod error_handling_tests {
 
             // Guard against an infinite loop if the device is larger than expected.
             assert!(
-                file_count <= 40,
+                file_count <= 6,
                 "fixture must exhaust before its safety bound"
             );
         }

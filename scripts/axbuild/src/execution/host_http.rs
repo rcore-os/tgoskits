@@ -35,8 +35,16 @@ pub(crate) struct HostHttpServerGuard {
 
 impl HostHttpServerGuard {
     pub(crate) fn start(config: &HostHttpServerConfig, case_name: &str) -> anyhow::Result<Self> {
+        Self::start_with_retry(config, case_name, || thread::sleep(BIND_RETRY_INTERVAL))
+    }
+
+    fn start_with_retry(
+        config: &HostHttpServerConfig,
+        case_name: &str,
+        retry: impl FnMut(),
+    ) -> anyhow::Result<Self> {
         let addr = format!("{}:{}", config.bind, config.port);
-        let listener = bind_listener(&addr, case_name)?;
+        let listener = bind_listener(&addr, case_name, retry)?;
         listener
             .set_nonblocking(true)
             .with_context(|| format!("failed to configure host HTTP server `{addr}`"))?;
@@ -78,7 +86,11 @@ impl HostHttpServerGuard {
     }
 }
 
-fn bind_listener(addr: &str, case_name: &str) -> anyhow::Result<TcpListener> {
+fn bind_listener(
+    addr: &str,
+    case_name: &str,
+    mut retry: impl FnMut(),
+) -> anyhow::Result<TcpListener> {
     let started = Instant::now();
     let mut reported_wait = false;
 
@@ -96,7 +108,7 @@ fn bind_listener(addr: &str, case_name: &str) -> anyhow::Result<TcpListener> {
                     );
                     reported_wait = true;
                 }
-                thread::sleep(BIND_RETRY_INTERVAL);
+                retry();
             }
             Err(err) => {
                 return Err(err).with_context(|| {
@@ -333,12 +345,7 @@ impl Drop for HostHttpServerGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::{TcpListener, TcpStream},
-        sync::mpsc,
-        thread,
-        time::Duration,
-    };
+    use std::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -385,29 +392,18 @@ mod tests {
             dir: None,
         };
 
-        let first_guard = HostHttpServerGuard::start(&config, "first").unwrap();
-        let second_config = config.clone();
-        let (tx, rx) = mpsc::channel();
-        let second_thread = thread::spawn(move || {
-            let result = HostHttpServerGuard::start(&second_config, "second").map(|_guard| ());
-            tx.send(result.map_err(|err| err.to_string())).unwrap();
-        });
-
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(err) => panic!("second host HTTP guard channel failed: {err}"),
-            Ok(result) => {
-                panic!("second host HTTP guard did not wait for the first guard: {result:?}")
-            }
-        }
-
-        drop(first_guard);
-
-        let result = rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("second host HTTP guard did not start after the first guard dropped");
-        assert!(result.is_ok(), "{result:?}");
-        second_thread.join().unwrap();
+        let mut first = Some(HostHttpServerGuard::start(&config, "first").unwrap());
+        let second = HostHttpServerGuard::start_with_retry(&config, "second", || {
+            // Only release the port once bind has actually returned AddrInUse.
+            drop(
+                first
+                    .take()
+                    .expect("the port must be reusable after guard teardown"),
+            );
+        })
+        .unwrap();
+        assert!(first.is_none());
+        drop(second);
     }
 
     #[test]

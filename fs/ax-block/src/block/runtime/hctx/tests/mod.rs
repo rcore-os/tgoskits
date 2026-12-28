@@ -7,7 +7,6 @@ use core::{
 use std::{
     sync::{Mutex, mpsc},
     thread,
-    time::Instant,
 };
 
 use dma_api::DeviceDma;
@@ -17,7 +16,9 @@ use rdif_block::{
 };
 
 use super::{submission::collect_submission_batch, *};
-use crate::block::runtime::{completion::CompletionSubscription, irq::BlockIrqAction};
+use crate::block::runtime::{
+    completion::CompletionSubscription, irq::BlockIrqAction, test_progress::Progress,
+};
 
 mod progress;
 mod queue_info;
@@ -25,8 +26,8 @@ mod submission;
 
 #[derive(Default)]
 struct QueueCounters {
-    submitted: AtomicUsize,
-    committed: AtomicUsize,
+    submitted: Progress,
+    committed: Progress,
     drained: AtomicUsize,
     shutdown: AtomicUsize,
     dropped: AtomicUsize,
@@ -34,28 +35,30 @@ struct QueueCounters {
 
 #[derive(Default)]
 struct TestObserver {
-    completed: AtomicUsize,
-    failed: AtomicUsize,
+    completed: Progress,
+    failed: Progress,
 }
 
 impl HctxObserver for TestObserver {
     fn request_completed(&self, _op: RequestOp) {
-        self.completed.fetch_add(1, Ordering::AcqRel);
+        self.completed.record();
     }
 
     fn hctx_failed(&self, _hctx_id: usize, _error: BlkError) {
-        self.failed.fetch_add(1, Ordering::AcqRel);
+        self.failed.record();
     }
 }
 
 #[derive(Default)]
 struct TestControllerPort {
+    posted: Progress,
     events: Mutex<Vec<ControllerEvent>>,
 }
 
 impl ControllerEventPort for TestControllerPort {
     fn post(&self, event: ControllerEvent) {
         self.events.lock().unwrap().push(event);
+        self.posted.record();
     }
 
     fn call(&self, event: ControllerEvent) -> Result<rdif_block::ControllerState, BlkError> {
@@ -318,7 +321,7 @@ impl HardwareQueue for NeverCompletesQueue {
             self.pending.push(id);
             sink.accepted(id);
             accepted += 1;
-            self.counters.submitted.fetch_add(1, Ordering::AcqRel);
+            self.counters.submitted.record();
         }
         let disposition = if requests.is_empty() {
             BatchSubmitDisposition::Continue
@@ -329,7 +332,7 @@ impl HardwareQueue for NeverCompletesQueue {
     }
 
     fn commit_submissions(&mut self) -> Result<(), BlkError> {
-        self.counters.committed.fetch_add(1, Ordering::AcqRel);
+        self.counters.committed.record();
         Ok(())
     }
 
@@ -407,13 +410,13 @@ impl HardwareQueue for UnderreportedAcceptanceQueue {
             if index == 0 {
                 sink.accepted(id);
             }
-            self.counters.submitted.fetch_add(1, Ordering::AcqRel);
+            self.counters.submitted.record();
         }
         rdif_block::BatchSubmitResult::new(2, BatchSubmitDisposition::Continue)
     }
 
     fn commit_submissions(&mut self) -> Result<(), BlkError> {
-        self.counters.committed.fetch_add(1, Ordering::AcqRel);
+        self.counters.committed.record();
         Ok(())
     }
 
@@ -458,7 +461,7 @@ impl HardwareQueue for ReverseCompletionQueue {
             self.pending.push(id);
             sink.accepted(id);
             accepted += 1;
-            self.counters.submitted.fetch_add(1, Ordering::AcqRel);
+            self.counters.submitted.record();
         }
         let disposition = if self.fatal_after_accept && accepted != 0 {
             BatchSubmitDisposition::Fatal(BlkError::Io)
@@ -471,7 +474,7 @@ impl HardwareQueue for ReverseCompletionQueue {
     }
 
     fn commit_submissions(&mut self) -> Result<(), BlkError> {
-        self.counters.committed.fetch_add(1, Ordering::AcqRel);
+        self.counters.committed.record();
         if self.fail_commit {
             Err(BlkError::Io)
         } else {
@@ -632,20 +635,4 @@ fn flush_submission_at(lba: u64) -> (CompletionSubscription, Submission) {
             completion,
         },
     )
-}
-
-fn wait_for_submissions(counters: &QueueCounters, expected: usize) {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while counters.submitted.load(Ordering::Acquire) < expected {
-        assert!(Instant::now() < deadline, "maintenance task did not submit");
-        thread::yield_now();
-    }
-}
-
-fn wait_for_commits(counters: &QueueCounters, expected: usize) {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while counters.committed.load(Ordering::Acquire) < expected {
-        assert!(Instant::now() < deadline, "maintenance task did not commit");
-        thread::yield_now();
-    }
 }

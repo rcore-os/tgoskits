@@ -376,14 +376,13 @@ fn check_coalesced_fill(fail: bool) {
         let first = std::thread::spawn(move || read_one(&first, 0));
         observed.recv_timeout(Duration::from_secs(5)).unwrap();
         let second = cached.clone();
-        let second = std::thread::spawn(move || read_one(&second, PAGE_SIZE as u64));
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while cached.shared.pending_fills.waiter_count() == 0
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::yield_now();
-        }
-        let joined_pending = cached.shared.pending_fills.waiter_count() == 1;
+        let (entered, blocked) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            crate::os::task::observe_next_wait(entered);
+            read_one(&second, PAGE_SIZE as u64)
+        });
+        let joined_pending = blocked.recv_timeout(Duration::from_secs(3)).is_ok()
+            && cached.shared.pending_fills.waiter_count() == 1;
         if fail {
             provider.fail_after(0);
         }

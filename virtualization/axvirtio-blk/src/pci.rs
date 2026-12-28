@@ -496,16 +496,6 @@ mod tests {
         memory.set_available_head(0);
     }
 
-    fn wait_for_reset_status<D: VirtioDeviceCore>(transport: &VirtioPciTransport<D>) {
-        for _ in 0..100_000 {
-            if transport.status() & VIRTIO_STATUS_DEVICE_NEEDS_RESET as u8 != 0 {
-                return;
-            }
-            thread::yield_now();
-        }
-        panic!("reset did not publish DEVICE_NEEDS_RESET");
-    }
-
     #[test]
     fn reset_waits_for_block_backend_before_guest_visible_completion() {
         let entered = Arc::new(Barrier::new(2));
@@ -531,20 +521,14 @@ mod tests {
         });
         entered.wait();
 
-        let reset_started = Arc::new(Barrier::new(2));
-        let reset_finished = Arc::new(AtomicBool::new(false));
         let reset_transport = Arc::clone(&transport);
-        let reset_started_thread = Arc::clone(&reset_started);
-        let reset_finished_thread = Arc::clone(&reset_finished);
-        let reset = thread::spawn(move || {
-            reset_started_thread.wait();
-            let result = reset_transport.reset();
-            reset_finished_thread.store(true, Ordering::Release);
-            result
-        });
-        reset_started.wait();
-        wait_for_reset_status(&transport);
-        assert!(!reset_finished.load(Ordering::Acquire));
+        let (resume, reset) =
+            axvirtio_common::host_test::pause_at_reset_drain(move || reset_transport.reset());
+        assert_ne!(
+            transport.status() & VIRTIO_STATUS_DEVICE_NEEDS_RESET as u8,
+            0
+        );
+        assert!(!reset.is_finished());
         assert_eq!(write_count.load(Ordering::Acquire), 0);
 
         release.wait();
@@ -554,9 +538,10 @@ mod tests {
         assert_eq!(guest.bytes[STATUS as usize], VIRTIO_BLK_S_OK);
         assert_eq!(guest.used_idx(), 1);
         drop(guest);
-        assert!(!reset_finished.load(Ordering::Acquire));
+        assert!(!reset.is_finished());
 
         drop(notification);
+        resume.send(()).unwrap();
         reset
             .join()
             .expect("reset should finish after block completion")
@@ -583,16 +568,14 @@ mod tests {
         assert_eq!(memory.bytes[STATUS as usize], VIRTIO_BLK_S_OK);
         assert_eq!(memory.used_idx(), 1);
 
-        let reset_finished = Arc::new(AtomicBool::new(false));
         let reset_transport = Arc::clone(&transport);
-        let reset_finished_thread = Arc::clone(&reset_finished);
-        let reset = thread::spawn(move || {
-            let result = reset_transport.reset();
-            reset_finished_thread.store(true, Ordering::Release);
-            result
-        });
-        wait_for_reset_status(&transport);
-        assert!(!reset_finished.load(Ordering::Acquire));
+        let (resume, reset) =
+            axvirtio_common::host_test::pause_at_reset_drain(move || reset_transport.reset());
+        assert_ne!(
+            transport.status() & VIRTIO_STATUS_DEVICE_NEEDS_RESET as u8,
+            0
+        );
+        assert!(!reset.is_finished());
 
         let published = Arc::new(AtomicBool::new(false));
         let published_callback = Arc::clone(&published);
@@ -603,6 +586,7 @@ mod tests {
             })
             .unwrap();
         assert!(published.load(Ordering::Acquire));
+        resume.send(()).unwrap();
         reset
             .join()
             .expect("reset should finish after publication")

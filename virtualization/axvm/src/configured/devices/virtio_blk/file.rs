@@ -1076,14 +1076,23 @@ mod tests {
 
         let suspend_backend = backend.clone();
         let suspend = std::thread::spawn(move || suspend_backend.suspend_worker());
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(
-            !suspend.is_finished(),
-            "suspend must not succeed while a read is still running"
-        );
-
+        let (shared, _) = backend
+            .idle
+            .wait_timeout_while(
+                lock_state(&backend.shared),
+                Duration::from_secs(2),
+                |state| !state.suspended,
+            )
+            .unwrap();
+        let draining = shared.suspended && matches!(shared.state, State::Running { .. });
+        let returned_early = suspend.is_finished();
+        drop(shared);
         observer.release();
         suspend.join().unwrap().unwrap();
+        assert!(
+            draining && !returned_early,
+            "suspend must drain the running read"
+        );
 
         // Resume re-opens the device and the completion produced during the
         // suspend is still consumable.

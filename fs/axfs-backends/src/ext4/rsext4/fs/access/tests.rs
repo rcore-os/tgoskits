@@ -117,11 +117,7 @@ fn writer_waits_for_every_reader_and_spurious_wakes_do_not_admit_it() {
 
 #[test]
 fn real_waiter_wakes_after_the_final_reader_releases() {
-    use std::{
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{sync::mpsc, thread, time::Duration};
 
     ax_block::os::task::install_test_runtime_ops();
     let gate = Arc::new(AccessGate::new());
@@ -129,20 +125,14 @@ fn real_waiter_wakes_after_the_final_reader_releases() {
     let second = gate.read().unwrap();
     let (acquired, result) = mpsc::channel();
     let writer_gate = gate.clone();
+    let (entered, blocked) = mpsc::channel();
     let writer = thread::spawn(move || {
+        ax_block::os::task::observe_next_wait(entered);
         let _writer = writer_gate.write().unwrap();
         acquired.send(()).unwrap();
     });
-    // Scheduling only chooses when registration happens, not the tested order.
-    // The deadline is a failure watchdog, never the progress predicate.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while gate.changed.is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "writer never registered its wait"
-        );
-        thread::yield_now();
-    }
+    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(gate.changed.len(), 1);
     assert_eq!(gate.state.lock_irqsave().waiting_writers, 1);
     assert!(gate.try_read().unwrap().is_none());
     drop(first);

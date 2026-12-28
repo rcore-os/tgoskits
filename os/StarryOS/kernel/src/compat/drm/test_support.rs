@@ -21,6 +21,8 @@ static HOST_CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
 static NEXT_HOST_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 std::thread_local! {
+    static LOGICAL_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static WAIT_ENTERED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
     static HOST_TASK_ID: u64 = NEXT_HOST_TASK_ID.fetch_add(1, Ordering::Relaxed);
     static HOST_ADMIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HOST_SIGNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -40,7 +42,28 @@ pub fn with_task_policy<T>(admin: bool, signal: bool, run: impl FnOnce() -> T) -
 
 static HOST_WAIT_STATE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
+/// Only this caller advances directly to its requested timeout.
+pub(crate) fn advance_on_timeout() -> impl Drop {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOGICAL_NS.set(self.0);
+        }
+    }
+    Restore(LOGICAL_NS.replace(Some(0)))
+}
+
+/// Signal once the wait has observed a false predicate under its wake generation.
+pub(crate) fn observe_next_wait() -> std::sync::mpsc::Receiver<()> {
+    let (entered, observed) = std::sync::mpsc::channel();
+    assert!(WAIT_ENTERED.replace(Some(entered)).is_none());
+    observed
+}
+
 pub(crate) fn host_now_ns() -> u64 {
+    if let Some(now) = LOGICAL_NS.get() {
+        return now;
+    }
     HOST_CLOCK_ORIGIN
         .get_or_init(Instant::now)
         .elapsed()
@@ -129,8 +152,7 @@ fn lock_host_wait_state() -> std::sync::MutexGuard<'static, u64> {
 }
 
 pub(crate) fn host_wait_timeout_until(timeout_ns: Option<u64>, ready: &dyn Fn() -> bool) -> bool {
-    let deadline =
-        timeout_ns.and_then(|timeout| Instant::now().checked_add(Duration::from_nanos(timeout)));
+    let deadline = timeout_ns.and_then(|timeout| host_now_ns().checked_add(timeout));
     loop {
         // Checking fence completion can itself wake this provider.
         // Evaluate the predicate outside the wait-state lock.
@@ -138,7 +160,7 @@ pub(crate) fn host_wait_timeout_until(timeout_ns: Option<u64>, ready: &dyn Fn() 
         if ready() {
             return false;
         }
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+        if deadline.is_some_and(|end| host_now_ns() >= end) {
             return true;
         }
 
@@ -150,8 +172,16 @@ pub(crate) fn host_wait_timeout_until(timeout_ns: Option<u64>, ready: &dyn Fn() 
             continue;
         }
 
+        if let Some(entered) = WAIT_ENTERED.take() {
+            entered.send(()).unwrap();
+        }
         if let Some(deadline) = deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            if LOGICAL_NS.get().is_some() {
+                LOGICAL_NS.set(Some(deadline));
+                drop(generation);
+                continue;
+            }
+            let remaining = Duration::from_nanos(deadline.saturating_sub(host_now_ns()));
             if remaining.is_zero() {
                 drop(generation);
                 continue;

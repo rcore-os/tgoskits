@@ -104,7 +104,10 @@ pub fn register_ext4() -> VfsResult<()> {
     block_filesystem::register(BlockFilesystemType::new("ext4"), &Ext4Backend)
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "host-image-tests", all(feature = "memory", feature = "vfs"))
+))]
 pub(crate) fn test_register_ext4() {
     static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     REGISTERED.get_or_init(|| register_ext4().expect("test ext4 registration succeeds"));
@@ -136,5 +139,5 @@ pub(crate) fn mount_test_volume(
     )
 }
 
-#[cfg(all(test, feature = "host-test"))]
+#[cfg(all(test, feature = "host-image-tests"))]
 mod boot_tests;

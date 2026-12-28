@@ -83,10 +83,7 @@ impl Clock for CountingTestClock {
 
 fn shared_counting_mount() -> (TestMount, Arc<AtomicI64>) {
     let ticks = Arc::new(AtomicI64::new(1_800_000_000));
-    let device = MemoryDevice {
-        bytes: Arc::new(Mutex::new(alloc::vec![0; 64 * 1024 * 1024])),
-    };
-    let device = format(device, TestClock, MkfsOptions::default()).unwrap();
+    let device = formatted_device();
     let mut mount = Ext4::mount(
         device,
         MountServices::new(CountingTestClock(ticks.clone()), (), NoopObserver),

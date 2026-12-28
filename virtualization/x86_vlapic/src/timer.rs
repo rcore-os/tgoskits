@@ -424,7 +424,7 @@ mod tests {
     use self::std::{
         sync::{Arc, Condvar, Mutex, mpsc},
         thread,
-        time::{Duration, Instant},
+        time::Duration,
         vec::Vec,
     };
     use crate::{
@@ -905,43 +905,20 @@ mod tests {
         // timer lock for the whole stop, so the handshake goes through the
         // registration.
         let registration = Arc::clone(&timer.lock().unwrap().shared.registration);
+        let (entered, waiting) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let cancelling_timer = Arc::clone(&timer);
         let cancelling = thread::spawn(move || {
+            crate::timer_registration::CANCEL_WAIT.set(Some(entered));
             let result = cancelling_timer.lock().unwrap().write_icr(0);
             done_tx.send(result).unwrap();
         });
 
-        // Deterministic ordering: hold the callback blocked mid-fire until
-        // the cancelling side has claimed the registration under its lock
-        // while the stable handle is still retained. Every failure exit
-        // first releases the blocked callback and joins both threads, then
-        // reports; the deadline only bounds the wait.
-        let handshake_deadline = Instant::now() + Duration::from_secs(30);
-        let failure = loop {
-            match registration.current_cancel_claim() {
-                Some(true) => break None,
-                Some(false) => {
-                    break Some(
-                        "stop took the handle while its claimed callback was still running",
-                    );
-                }
-                None if done_rx.try_recv().is_ok() => {
-                    break Some("stop returned while its claimed callback was still running");
-                }
-                None if Instant::now() >= handshake_deadline => {
-                    break Some("stop never claimed the mid-fire registration");
-                }
-                _ => thread::yield_now(),
-            }
-        };
-        if let Some(message) = failure {
-            TimerHost::release_time_read();
-            let _ = firing.join();
-            let _ = cancelling.join();
-            panic!("{message}");
-        }
-
+        // The reprogram barrier reports its first wait after dropping the raw
+        // arm guard. Keep the callback live until the handle has been observed.
+        let blocked = waiting.recv_timeout(Duration::from_secs(5));
+        let claim = registration.current_cancel_claim();
+        let returned_early = cancelling.is_finished();
         TimerHost::release_time_read();
         firing.join().unwrap();
         let cancellation = done_rx
@@ -949,6 +926,12 @@ mod tests {
             .expect("stop must return once its claimed callback retires");
         cancelling.join().unwrap();
 
+        blocked.expect("stop did not wait for the in-flight callback");
+        assert_eq!(claim, Some(true), "stop must retain the claimed handle");
+        assert!(
+            !returned_early,
+            "stop returned while the callback was still running"
+        );
         cancellation.unwrap();
         assert_eq!(
             TimerHost::cancelled(),
