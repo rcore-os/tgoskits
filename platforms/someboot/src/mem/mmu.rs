@@ -307,6 +307,21 @@ impl MappingPlan {
         false
     }
 
+    /// Reuse the frozen EFI runtime aliases without making them global across CR3 switches.
+    #[cfg(all(target_arch = "x86_64", efi))]
+    pub(crate) fn runtime_aliases(&self) -> impl Iterator<Item = MapConfig<PteConfig>> + '_ {
+        WORKSPACE.requests.iter().filter_map(|request| {
+            let mut config = request.config;
+            if request.purpose != MappingPurpose::Memory(super::MemoryType::FirmwareRuntime)
+                || config.vaddr.as_usize() != super::__va(config.paddr.as_usize()) as usize
+            {
+                return None;
+            }
+            config.pte.global = false;
+            Some(config)
+        })
+    }
+
     pub(crate) fn build(self) -> PagingResult<ArchPageTable<Ram>> {
         #[cfg(target_arch = "aarch64")]
         let (plan, secondary) = {
