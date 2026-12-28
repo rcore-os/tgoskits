@@ -201,6 +201,7 @@ ls "$PKG/lib" "$PKG/validation"
 ```bash
 git clone https://github.com/BattiestStone4/akars
 cd akars
+git checkout --detach fc15c583849a84126a24660e97e983fbf327ff69  # 复现本文示例时使用
 scripts/setup.sh    # 装 Rust target、初始化 TPU SDK 子模块、下载并校验玄铁 V3.4.0 musl 工具链
 scripts/build.sh
 ```
@@ -621,9 +622,11 @@ ssh -T -p "$PORT" "root@$BOARD_IP" \
 export PATH="/usr/local/bin:$PATH"
 export LD_LIBRARY_PATH="/akars_tennis/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 command -v akars
+akars capture --help
+akars detect --help
 ```
 
-应显示 `/usr/local/bin/akars`。此时先验证图像输入，底盘和机械臂的测试见 6.3、6.4。
+第一条查询应输出 `/usr/local/bin/akars`。对照 [akars 参数解析源码（fc15c58）](https://github.com/BattiestStone4/akars/blob/fc15c583849a84126a24660e97e983fbf327ff69/src/main.rs)，确认 `capture` 支持 `--camera`、`--warmup` 和 `--out`，`detect` 支持 `--out`。若与帮助信息不符，先核对 3.2 的源码版本和板端程序路径。
 
 ## 6. 跑通抓球闭环
 
@@ -707,7 +710,7 @@ test -e /dev/cvi-tpu0 && cd /akars_tennis && ./run.sh
 | `akars capture` | 抓取单帧存图，会先丢弃前若干帧等曝光和白平衡稳定 |
 | `akars serve` | 浏览器遥控，见 6.4 |
 
-先在不启动底盘的情况下验证相机。按 5.3 设置搜索路径，在板端执行：
+先按 5.3 设置搜索路径，在板端单独验证相机和推理。示例用 `--warmup 6` 丢弃前 6 帧，再保存一张原图。若曝光尚未稳定，可去掉该参数，使用此版本默认的 30 帧。
 
 ```sh
 cd /akars_tennis && akars capture --camera /dev/cvi-usb-camera0 --warmup 6 --out /tmp/aka-check.jpg &&
@@ -716,14 +719,14 @@ cd /akars_tennis && akars capture --camera /dev/cvi-usb-camera0 --warmup 6 --out
 
 检查原图和标注图。原图中目标可见但没有检测框时，先核对模型和光照。以下命令会驱动小车。先清空场地，核对电机控制板和舵机实际接线，在空载下确认机械臂能够自行回升。若出现回升无位移、触底或异响，停止测试并按 8.3 排查。
 
-三个设备名都有默认值，只有接线和默认不一致时才需要在命令行上覆盖：
+以下是该版本的默认设备名。先按载板接线图和当前系统的设备树核对串口映射，不能仅凭 UART 编号推断设备名。只有确认底盘控制板对应 `/dev/ttyS1` 时，才把示例中的 `--motor /dev/ttyS3` 换成 `--motor /dev/ttyS1`。独立核对机械臂的 `--arm`，两者都不能占用调试串口。
 
 ```bash
 akars /akars_tennis/model/yolov8n_tennis_v2.cvimodel \
   --camera /dev/cvi-usb-camera0 --motor /dev/ttyS3 --arm /dev/ttyS2
 ```
 
-使用 5.3 安装的模型时可以从任意目录传入上面的绝对路径。示例中的 `ttyS3` 是应用默认值。底盘接在 UART1 的车辆应改成 `--motor /dev/ttyS1`，机械臂端口另行核对。调试串口不能同时用来驱动执行器。检测到球、完成夹合和持球回升要分别记录，不能由停车日志推断已经捡球。
+使用 5.3 安装的模型时可以从任意目录传入上面的绝对路径。检测到球、完成夹合和持球回升要分别记录，不能由停车日志推断已经捡球。
 
 akars 在开发机上也能编译运行：没有 TPU 时用桩函数替代，Web 部分加 `--mock` 参数，这样图像管线、状态机和网页都能在没有硬件的情况下先调通。这是它相对 C++ 版本的一个明显好处——改逻辑不必每次都上板。
 
@@ -904,3 +907,13 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 **StarryOS 下板载网卡不稳。** 运行中会打印 `realtek-rtl8125: transmit failed: Again`，SSH 会话会断。跑耗时较长的命令时把结果从串口读，不要指望 SSH 撑到结束。
 
 **换内核这一步没法全在开发机上完成。** 把新内核写进 `/boot/starry/` 可以在开发机上用 `scp` 做完（4.2），但从重启到进入新内核这三条 U-Boot 命令，只能在串口前手工敲（5.1）。`cargo starry uboot` 和 `quick-start` 这两条自动化通道要 FIT 产物，在这块板上没有东西可以送（3.1），排计划时要把"人守在串口前"这一步算进去。
+
+## 10. 外部仓库与工具
+
+如果只验证 SG2002 的三张固定图片，使用本仓库的校验包即可。以下资源按需选用。
+
+- [chenlongos/AKA-00](https://github.com/chenlongos/AKA-00) 提供 AKA-00 项目资料。准备 SG2002 启动卡时，可在 Releases 中查找与载板匹配的厂商 Linux 镜像（4.3）。
+- [BattiestStone4/akars](https://github.com/BattiestStone4/akars/tree/fc15c583849a84126a24660e97e983fbf327ff69) 是 SG2002 的 Rust 实景捡球程序。链接指向本文示例对应的版本，可查阅相机采集、单图检测和浏览器遥控的用法（6.3、6.4）。
+- [pengzechen/aka-sg2002](https://github.com/pengzechen/aka-sg2002) 提供 C++ 实现，适合与 Rust 版对照排查推理和运动控制问题。
+- [AKA-Studio 桌面工作台](https://github.com/Rose-ZG/AKA-Studio) 是面向 AKA-00 的第三方 Windows 工具，支持串口引导、SSH 连接、实时画面预览和底盘、机械臂控制。项目正在持续开发中，使用前请查看仓库中的版本说明。
+- [Joshua-Riek/ubuntu-rockchip](https://github.com/Joshua-Riek/ubuntu-rockchip) 提供 Rockchip 平台的 Ubuntu 镜像。走 RK3588 路线时，按 4.2 选择 Orange Pi 5 Plus 对应的版本。
