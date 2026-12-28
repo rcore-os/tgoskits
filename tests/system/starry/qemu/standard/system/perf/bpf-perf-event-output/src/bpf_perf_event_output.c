@@ -13,6 +13,11 @@
  * stopped by the time limit before CLOSE_MIN_ROUNDS rounds fails, because it
  * has not covered the round range where the unfixed kernel was seen to
  * panic.
+ *
+ * The raw tracepoint is system wide, so every thread of every process reaches
+ * the program. The program calls the helper for every thread but records the
+ * helper result only for the thread the result slot names, and only once per
+ * arming, so the recorded value belongs to the syscall this thread issues.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -51,6 +56,7 @@
 #define BPF_PSEUDO_MAP_FD 1
 
 #define BPF_LD 0x00
+#define BPF_LDX 0x01
 #define BPF_ST 0x02
 #define BPF_STX 0x03
 #define BPF_JMP 0x05
@@ -65,10 +71,12 @@
 #define BPF_ADD 0x00
 #define BPF_MOV 0xb0
 #define BPF_JEQ 0x10
+#define BPF_JNE 0x50
 #define BPF_CALL 0x80
 #define BPF_EXIT 0x90
 
 #define HELPER_MAP_LOOKUP_ELEM 1
+#define HELPER_GET_CURRENT_PID_TGID 14
 #define HELPER_PERF_EVENT_OUTPUT 25
 #define BPF_F_CURRENT_CPU 0xffffffffu
 
@@ -126,6 +134,18 @@ struct perf_event_attr {
     uint64_t config1;
     uint64_t config2;
 };
+
+/* Array map value shared with the BPF program. The program records the
+ * helper result only for the thread named by `pid_tgid`, and only once per
+ * arming, so the value belongs to the syscall the test issues. */
+struct result_slot {
+    uint64_t pid_tgid; /* only this thread's helper results are recorded */
+    uint64_t armed;    /* one-shot gate for the recording */
+    uint64_t ret;      /* helper return value */
+};
+
+/* Value the slot carries until the program records a helper result. */
+#define RET_UNSET 0x5a5a5a5a5a5a5a5aull
 
 struct perf_event_header {
     uint32_t type;
@@ -212,7 +232,16 @@ static int map_elem(int cmd, int map_fd, uint32_t key, void *value) {
     return (int)sys_bpf(cmd, &attr, sizeof(attr));
 }
 
-/* ret = bpf_perf_event_output(ctx, perf_map, CURRENT_CPU, &zero, 8); *result = ret */
+/*
+ * ret = bpf_perf_event_output(ctx, perf_map, CURRENT_CPU, &zero, 8);
+ * the result slot records that ret for the armed thread only.
+ *
+ * The helper call stays unconditional: every thread must keep reaching it,
+ * because the race under test is the helper call while user space closes perf
+ * events. Only the recording is limited. r6 and r8 are callee-saved, so the
+ * helper result and the slot pointer survive the helper calls below. Every
+ * branch ends at the same `mov r0, 0`, so the program always returns zero.
+ */
 static int load_program(int perf_map, int result_map) {
     struct bpf_insn prog[] = {
         insn(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_MAP_FD, 0, perf_map),
@@ -227,6 +256,7 @@ static int load_program(int perf_map, int result_map) {
         insn(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0),
         insn(BPF_ALU64 | BPF_MOV | BPF_K, 5, 0, 0, 8),
         insn(BPF_JMP | BPF_CALL, 0, 0, 0, HELPER_PERF_EVENT_OUTPUT),
+        /* Keep the helper result across the map lookup below. */
         insn(BPF_ALU64 | BPF_MOV | BPF_X, 6, 0, 0, 0),
         insn(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, result_map),
         insn(0, 0, 0, 0, 0),
@@ -234,8 +264,17 @@ static int load_program(int perf_map, int result_map) {
         insn(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -12),
         insn(BPF_ST | BPF_MEM | BPF_W, 10, 0, -12, 0),
         insn(BPF_JMP | BPF_CALL, 0, 0, 0, HELPER_MAP_LOOKUP_ELEM),
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0),
-        insn(BPF_STX | BPF_MEM | BPF_DW, 0, 6, 0, 0),
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 9, 0), /* no slot -> exit */
+        insn(BPF_ALU64 | BPF_MOV | BPF_X, 8, 0, 0, 0),
+        insn(BPF_LDX | BPF_MEM | BPF_DW, 1, 8, 8, 0),
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 6, 0), /* not armed -> exit */
+        insn(BPF_JMP | BPF_CALL, 0, 0, 0, HELPER_GET_CURRENT_PID_TGID),
+        insn(BPF_LDX | BPF_MEM | BPF_DW, 1, 8, 0, 0),
+        insn(BPF_JMP | BPF_JNE | BPF_X, 0, 1, 3, 0), /* another thread -> exit */
+        /* Close the gate first, then publish the result. */
+        insn(BPF_ALU64 | BPF_MOV | BPF_K, 1, 0, 0, 0),
+        insn(BPF_STX | BPF_MEM | BPF_DW, 8, 1, 8, 0),
+        insn(BPF_STX | BPF_MEM | BPF_DW, 8, 6, 16, 0),
         insn(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
         insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
     };
@@ -306,6 +345,9 @@ static long read_tracepoint_id(void) {
 static int perf_map;
 static int result_map;
 static int ncpu;
+/* This thread as bpf_get_current_pid_tgid() reports it: tgid in the high
+ * half, tid in the low half. */
+static uint64_t self_pid_tgid;
 
 static int publish(int fd) {
     uint32_t value = (uint32_t)fd;
@@ -318,15 +360,40 @@ static int publish(int fd) {
     return 0;
 }
 
-/* Run the program on this thread's next syscall and return the helper result. */
-static int64_t helper_result(void) {
-    uint64_t value = 0x5a5a5a5a5a5a5a5aull;
-    if (map_elem(BPF_MAP_UPDATE_ELEM, result_map, 0, &value) != 0 ||
-        map_elem(BPF_MAP_LOOKUP_ELEM, result_map, 0, &value) != 0) {
-        printf("result map access failed errno=%d\n", errno);
-        return INT64_MIN;
+/*
+ * Collect the helper result of this thread's own syscall. The slot names this
+ * thread and arms a one-shot gate, so the program records exactly the helper
+ * call made for the syscall issued here: another thread's sys_enter neither
+ * records nor overwrites the value. Returns 0 and stores the helper return
+ * value in *ret; returns -1 when the slot could not be written or read, or
+ * when the program recorded nothing for this thread.
+ */
+static int helper_result(int64_t *ret) {
+    struct result_slot slot = {
+        .pid_tgid = self_pid_tgid,
+        .armed = 1,
+        .ret = RET_UNSET,
+    };
+    if (map_elem(BPF_MAP_UPDATE_ELEM, result_map, 0, &slot) != 0) {
+        printf("result map update failed errno=%d\n", errno);
+        return -1;
     }
-    return (int64_t)value;
+    /* The program runs on the entry of this thread's next syscall. */
+    if (syscall(SYS_getpid) < 0) {
+        printf("getpid failed errno=%d\n", errno);
+        return -1;
+    }
+    struct result_slot read;
+    if (map_elem(BPF_MAP_LOOKUP_ELEM, result_map, 0, &read) != 0) {
+        printf("result map lookup failed errno=%d\n", errno);
+        return -1;
+    }
+    if (read.ret == RET_UNSET) {
+        printf("the program recorded no helper result for this thread\n");
+        return -1;
+    }
+    *ret = (int64_t)read.ret;
+    return 0;
 }
 
 /* Read by the caller threads, set by the main thread once the race rounds
@@ -368,8 +435,10 @@ static int check_targets(uint32_t tp_id) {
         printf("enable BPF output event failed errno=%d\n", errno);
         failures++;
     }
-    int64_t ret = helper_result();
-    if (ret != 0) {
+    int64_t ret;
+    if (helper_result(&ret) != 0) {
+        failures++;
+    } else if (ret != 0) {
         printf("BPF output target: ret=%lld, expected 0\n", (long long)ret);
         failures++;
     }
@@ -437,24 +506,30 @@ static int check_targets(uint32_t tp_id) {
         printf("open tracepoint event failed errno=%d\n", errno);
         return 1;
     }
-    ret = helper_result();
-    if (ret == 0) {
+    if (helper_result(&ret) != 0) {
+        failures++;
+    } else if (ret == 0) {
         printf("tracepoint target without an output ring succeeded\n");
         failures++;
     }
-    close(tp_fd);
+    if (close(tp_fd) != 0) {
+        printf("close tracepoint event failed errno=%d\n", errno);
+        failures++;
+    }
 
     /* The closed fd number now names nothing; the output event is untouched. */
-    ret = helper_result();
-    if (ret == 0) {
+    if (helper_result(&ret) != 0) {
+        failures++;
+    } else if (ret == 0) {
         printf("closed fd succeeded\n");
         failures++;
     }
     if (publish(out_fd) != 0) {
         return 1;
     }
-    ret = helper_result();
-    if (ret != 0) {
+    if (helper_result(&ret) != 0) {
+        failures++;
+    } else if (ret != 0) {
         printf("BPF output target after closing another event: ret=%lld\n",
                (long long)ret);
         failures++;
@@ -467,8 +542,9 @@ static int check_targets(uint32_t tp_id) {
         printf("reopen BPF output event failed errno=%d\n", errno);
         return 1;
     }
-    ret = helper_result();
-    if (ret != 0) {
+    if (helper_result(&ret) != 0) {
+        failures++;
+    } else if (ret != 0) {
         printf("reopened BPF output target: ret=%lld\n", (long long)ret);
         failures++;
     }
@@ -525,12 +601,19 @@ static int close_while_helpers_run(uint32_t tp_id) {
 int main(void) {
     long online = sysconf(_SC_NPROCESSORS_ONLN);
     long tp_id = read_tracepoint_id();
+    long pid = syscall(SYS_getpid);
+    long tid = syscall(SYS_gettid);
     if (online <= 0 || tp_id < 0) {
         return 1;
     }
+    if (pid <= 0 || tid <= 0) {
+        printf("getpid/gettid failed errno=%d\n", errno);
+        return 1;
+    }
+    self_pid_tgid = ((uint64_t)pid << 32) | (uint64_t)tid;
     ncpu = (int)online;
     perf_map = map_create(BPF_MAP_TYPE_PERF_EVENT_ARRAY, sizeof(uint32_t), (uint32_t)ncpu);
-    result_map = map_create(BPF_MAP_TYPE_ARRAY, sizeof(uint64_t), 1);
+    result_map = map_create(BPF_MAP_TYPE_ARRAY, sizeof(struct result_slot), 1);
     if (perf_map < 0 || result_map < 0) {
         printf("BPF_MAP_CREATE failed errno=%d\n", errno);
         return 1;
