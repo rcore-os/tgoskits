@@ -771,7 +771,15 @@ mod tests {
     async fn staged_review_grades_only_the_verified_output() {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path();
-        let case = create_test_case(root);
+        let mut case = create_test_case(root);
+        fs::write(
+            root.join("src/guard.rs"),
+            "struct Guard;\nimpl Drop for Guard {\n    fn drop(&mut self) {}\n}\n",
+        )
+        .unwrap();
+        git(root, &["add", "src/guard.rs"]);
+        git(root, &["commit", "--quiet", "-m", "introduce a guard"]);
+        case.head = git_output(root, &["rev-parse", "HEAD"]);
         let program = root.join("mock-codex");
         let agent = AgentRunner::from_program(AgentKind::Codex, program.clone());
         write_mock_agent(
@@ -862,6 +870,26 @@ mod tests {
         run_cases_with_runner(root, std::slice::from_ref(&case), combined.clone(), &agent)
             .await
             .unwrap();
+        // A newer skill can extend the three frozen checks. It must actually
+        // run the new inspection before asking for the single final verdict.
+        fs::write(refs.join("destruction.md"), "trace implicit exits").unwrap();
+        git(root, &["add", ".agents"]);
+        git(root, &["commit", "--quiet", "-m", "inspect implicit exits"]);
+        let extended = root.join("extended");
+        let mut latest = combined.clone();
+        latest.output = Some(extended.clone());
+        run_cases_with_runner(root, std::slice::from_ref(&case), latest, &agent)
+            .await
+            .unwrap();
+        let plan =
+            read_json::<serde_json::Value>(&extended.join(&case.id).join("stages/plan.json"))
+                .unwrap();
+        assert_eq!(
+            plan[7],
+            serde_json::json!({"task":"destruction","paths":["src/guard.rs"]})
+        );
+        let updated = read_json::<serde_json::Value>(&extended.join("summary.json")).unwrap();
+        assert_eq!(updated["cases"][0]["telemetry"]["input_tokens"], 20);
         fs::remove_file(program.with_extension("extra")).unwrap();
         fs::write(checked.join(&case.id).join("stages/1/review.json"), "{}").unwrap();
         combined.output = Some(root.join("different-input"));
@@ -1049,6 +1077,7 @@ elif [ -f .agent-review-context/stage.json ]; then
         grep -q '"task": "verify"' .agent-review-context/stage.json
         count=4
         if [ -f "$0.extra" ]; then count=7; fi
+        if [ -f "$0.extra" ] && [ -f .agents/skills/review-single-pr/references/destruction.md ]; then count=8; fi
         test "$(grep -c 'L1 Major caught' .agent-review-context/stage.json)" = "$count"
         test "$(grep -c 'draft-only' .agent-review-context/stage.json || true)" = 0
         test "$(grep -c draft-only .agent-review-context/drafts.json)" = "$count"
