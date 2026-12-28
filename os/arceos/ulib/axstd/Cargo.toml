@@ -19,6 +19,7 @@ name = "ax_std"
 crate-type = ["rlib", "staticlib"]
 
 [features]
+kext4 = ["fs", "ax-runtime/kext4"]
 default = ["alloc", "tls", "fd"]
 
 # Baseline required by every ArceOS Rust application. Applications enable this

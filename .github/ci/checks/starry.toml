@@ -18,7 +18,9 @@ cache_key = "test-starry-riscv64"
 command = '''
 # Discovers both qemu/riscv64-serial-irq profiles along with the standard suite.
 cargo xtask starry test qemu --arch riscv64
-cargo xtask ktest qemu -p starry-kernel --arch riscv64
+cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch riscv64
+cargo xtask ktest qemu -p starry-kernel --test axtest_kext4 --arch riscv64 \
+  --config test-suit/starryos/qemu/standard/build-riscv64gc-unknown-none-elf.toml
 '''
 
 [[check.suite]]
@@ -32,7 +34,7 @@ name = "QEMU aarch64 · Suites"
 cache_key = "test-starry-aarch64"
 command = '''
 cargo xtask starry test qemu --arch aarch64
-cargo xtask ktest qemu -p starry-kernel --arch aarch64 \
+cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch aarch64 \
   --config test-suit/starryos/qemu/standard/build-aarch64-unknown-none-softfloat.toml
 '''
 
@@ -47,7 +49,7 @@ name = "QEMU loongarch64 · Suites"
 cache_key = "test-starry-loongarch64"
 command = '''
 cargo xtask starry test qemu --arch loongarch64
-cargo xtask ktest qemu -p starry-kernel --arch loongarch64
+cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch loongarch64
 '''
 
 [[check.suite]]
@@ -61,7 +63,7 @@ name = "QEMU x86_64 · Suites"
 cache_key = "test-starry-x86_64"
 command = '''
 cargo xtask starry test qemu --arch x86_64
-cargo xtask ktest qemu -p starry-kernel --arch x86_64
+cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64
 '''
 
 [[check.suite]]

@@ -10,6 +10,7 @@ license.workspace = true
 default = []
 memory = ["ax-fs-ng/native-resident", "dep:axfs-ramfs", "dep:ax-fs-ng", "dep:axfs-ng-vfs"]
 fat = ["dep:ax-block", "ax-fs-ng/native-block", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:chrono", "dep:fatfs", "dep:log", "dep:slab"]
+kext4 = ["dep:ax-block", "ax-fs-ng/native-block", "dep:axfs-ng-vfs", "dep:kext4", "dep:log", "dep:atomic-waker"]
 ext4 = ["dep:ax-block", "ax-fs-ng/native-block", "dep:axfs-ng-vfs", "dep:rsext4", "dep:log"]
 squashfs = ["dep:ax-block", "ax-fs-ng/native-block", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:log", "dep:lru", "dep:miniz_oxide", "dep:lzokay", "dep:xz4rust"]
 vfs = ["ax-fs-ng?/vfs"]
@@ -26,6 +27,8 @@ chrono = { workspace = true, optional = true }
 fatfs = { workspace = true, optional = true }
 slab = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
+atomic-waker = { workspace = true, optional = true }
+kext4 = { workspace = true, optional = true }
 rsext4 = { workspace = true, optional = true }
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
@@ -58,3 +61,8 @@ optional = true
 name = "prepared-file-image"
 target = "x86_64-unknown-linux-gnu"
 features = ["host-test", "vfs"]
+
+[[package.metadata.clippy.configurations]]
+name = "kext4-async"
+target = "x86_64-unknown-linux-gnu"
+features = ["host-test", "vfs", "kext4"]

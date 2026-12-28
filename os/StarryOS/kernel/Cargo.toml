@@ -22,6 +22,7 @@ targets = [
 ]
 
 [features]
+kext4 = ["ax-runtime/kext4"]
 local-terminal = ["boot-splash","ax-runtime/local-terminal"]
 boot-splash = ["ax-runtime/boot-splash-handoff"]
 default = ["dynamic_debug"]
@@ -211,6 +212,12 @@ name = "axtest_kernel"
 path = "src/axtest_kernel.rs"
 harness = false
 required-features = ["axtest"]
+
+[[test]]
+name = "axtest_kext4"
+path = "src/axtest_kext4.rs"
+harness = false
+required-features = ["axtest", "kext4"]
 
 [package.metadata.axtest]
 runtime = "starry"

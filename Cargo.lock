@@ -1669,6 +1669,7 @@ dependencies = [
 name = "axfs-backends"
 version = "0.1.0"
 dependencies = [
+ "atomic-waker",
  "ax-block",
  "ax-fs-ng",
  "ax-runtime",
@@ -1676,6 +1677,7 @@ dependencies = [
  "axfs-ng-vfs",
  "axfs-ramfs",
  "chrono",
+ "kext4",
  "log",
  "lru 0.19.2",
  "lzokay",
@@ -5170,6 +5172,16 @@ dependencies = [
  "heapless",
  "num-align",
  "ranges-ext",
+]
+
+[[package]]
+name = "kext4"
+version = "0.1.0"
+source = "git+https://gitee.com/zr233/x-kernel.git?rev=1d5c559ab6c1db742f5e5616f5e83fd9effb3e19#1d5c559ab6c1db742f5e5616f5e83fd9effb3e19"
+dependencies = [
+ "bitflags 2.13.2",
+ "crc",
+ "zerocopy",
 ]
 
 [[package]]

@@ -5,6 +5,7 @@
 #[cfg(any(
     feature = "fat",
     feature = "ext4",
+    feature = "kext4",
     feature = "overlay",
     feature = "memory",
     feature = "squashfs"
@@ -15,6 +16,11 @@ extern crate ax_runtime;
 #[cfg(test)]
 extern crate std;
 
+// Cargo unifies additive features. Only kext4 owns the ext4 registration
+// when another consumer also enables the legacy backend.
+#[cfg(all(feature = "ext4", feature = "kext4"))]
+use rsext4 as _;
+
 #[cfg(feature = "fat")]
 mod fat;
 
@@ -22,7 +28,7 @@ mod fat;
 pub use fat::register_vfat;
 
 /// Extended filesystem adapter for block-backed volumes.
-#[cfg(feature = "ext4")]
+#[cfg(any(feature = "ext4", feature = "kext4"))]
 pub mod ext4;
 
 #[cfg(feature = "overlay")]

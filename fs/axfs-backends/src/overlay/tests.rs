@@ -889,6 +889,7 @@ fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
 
 /// Uses the ext4 fixture's real rename and installs the fault only at the
 /// publication boundary, after the work entry has been initialized.
+#[cfg(not(feature = "kext4"))]
 pub(crate) fn assert_copy_up_after_publish_failure(
     root: &Location,
     reuse_work_slot: bool,

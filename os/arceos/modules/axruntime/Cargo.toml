@@ -8,6 +8,7 @@ repository = "https://github.com/rcore-os/tgoskits"
 version = "0.13.5"
 
 [features]
+kext4 = ["fs", "axfs-backends/kext4", "axfs-backends/vfs"]
 host-firmware = ["ax-hal/host-firmware"]
 default = []
 

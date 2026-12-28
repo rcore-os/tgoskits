@@ -19,6 +19,7 @@ name = "ax_libc"
 crate-type = ["staticlib"]
 
 [features]
+kext4 = ["fs", "ax-runtime/kext4"]
 default = []
 
 # Multicore

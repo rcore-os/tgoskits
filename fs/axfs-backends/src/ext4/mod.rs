@@ -1,18 +1,23 @@
+#[cfg(feature = "kext4")]
+mod kext4;
 pub(crate) mod probe;
+#[cfg(not(feature = "kext4"))]
 mod rsext4;
 
 use alloc::{boxed::Box, string::String, sync::Arc};
 
 use ax_block::{BlockDevice, BlockResult, block::BlockRegion};
+#[cfg(not(feature = "kext4"))]
+use ax_fs_ng::block_filesystem::{BlockFilesystemGrower, PreparedBlockFilesystem};
 use ax_fs_ng::{
     BlockFilesystemType,
-    block_filesystem::{
-        self, BlockFilesystemAccess, BlockFilesystemBackend, BlockFilesystemGrower,
-        PreparedBlockFilesystem,
-    },
+    block_filesystem::{self, BlockFilesystemAccess, BlockFilesystemBackend},
 };
-use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsError, VfsResult};
+#[cfg(not(feature = "kext4"))]
+use axfs_ng_vfs::VfsError;
+use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsResult};
 
+#[cfg(not(feature = "kext4"))]
 use self::rsext4::{Ext4Filesystem, MountedExt4, ext4_error_to_vfs_error, prepare_root_growth};
 
 struct Ext4Backend;
@@ -30,6 +35,31 @@ impl BlockFilesystemBackend for Ext4Backend {
         probe::read_uuid(device, region)
     }
 
+    #[cfg(feature = "kext4")]
+    fn mount(
+        &self,
+        domain: &Arc<VfsDomain>,
+        device: Box<dyn BlockDevice>,
+        region: BlockRegion,
+        access: BlockFilesystemAccess,
+        cache: Arc<dyn CacheHost>,
+    ) -> VfsResult<Filesystem> {
+        kext4::wait(self.mount_async(domain, device, region, access, cache))
+    }
+
+    #[cfg(feature = "kext4")]
+    fn mount_async<'a>(
+        &'a self,
+        domain: &'a Arc<VfsDomain>,
+        device: Box<dyn BlockDevice>,
+        region: BlockRegion,
+        access: BlockFilesystemAccess,
+        cache: Arc<dyn CacheHost>,
+    ) -> axfs_ng_vfs::VfsFuture<'a, Filesystem> {
+        Box::pin(kext4::mount(domain, device, region, access, cache))
+    }
+
+    #[cfg(not(feature = "kext4"))]
     fn mount(
         &self,
         domain: &Arc<VfsDomain>,
@@ -49,15 +79,18 @@ impl BlockFilesystemBackend for Ext4Backend {
         )
     }
 
+    #[cfg(not(feature = "kext4"))]
     fn grower(&self) -> Option<&dyn BlockFilesystemGrower> {
         Some(self)
     }
 }
 
+#[cfg(not(feature = "kext4"))]
 struct PreparedExt4 {
     mounted: MountedExt4,
 }
 
+#[cfg(not(feature = "kext4"))]
 impl PreparedBlockFilesystem for PreparedExt4 {
     fn into_filesystem(
         self: Box<Self>,
@@ -68,6 +101,7 @@ impl PreparedBlockFilesystem for PreparedExt4 {
     }
 }
 
+#[cfg(not(feature = "kext4"))]
 impl BlockFilesystemGrower for Ext4Backend {
     fn prepare(
         &self,
@@ -136,5 +170,5 @@ pub(crate) fn mount_test_volume(
     )
 }
 
-#[cfg(all(test, feature = "host-test"))]
+#[cfg(all(test, feature = "host-test", not(feature = "kext4")))]
 mod boot_tests;
