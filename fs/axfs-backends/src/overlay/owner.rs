@@ -286,45 +286,62 @@ impl InodeOwner {
         fs.transition_retired_binding(&self.identity, private_backing);
     }
 
-    /// Updates persistent overlay lifecycle state after one merged namespace
-    /// binding (via unlink or rename overwrite) has definitively disappeared.
+    /// Prepares file-removal accounting inside the active `NamespaceWrite`
+    /// transaction (outside table locks) before a destructive unlink or rename
+    /// overwrite executes.
     ///
-    /// Metadata and private-backing verification I/O errors are treated as
-    /// indeterminate and never trigger premature retirement.
-    pub(super) fn record_binding_removed(
-        &self,
-        txn: &mut NamespaceWrite<'_>,
-        fs: &OverlayFs,
-        removed_binding: &OverlayBacking,
-    ) {
-        if let OverlayBacking::Lower { selected } = removed_binding
-            && let Some(lower_slot) = LowerSlotBinding::from_location(selected)
-        {
-            self.identity.record_removed_lower_slot(lower_slot);
-        }
-
-        let Some((visible_upper_nlink, has_live_private)) =
-            self.refresh_visible_upper_nlink(txn.access(), fs, removed_binding)
-        else {
-            fs.sync_retained_identity(&self.identity);
-            return;
+    /// Fails closed before any physical mutation if private-backing
+    /// verification or required metadata cannot be read reliably.
+    pub(super) fn prepare_binding_removal(
+        self: &Arc<Self>,
+        access: NamespaceAccess<'_>,
+        fs: &Arc<OverlayFs>,
+        binding: &OverlayBacking,
+    ) -> VfsResult<PreparedBindingRemoval> {
+        let has_live_private = self.identity.verify_private_backing_in(fs, access)?;
+        let (removed_upper, lower_slot, upper_loc) = match binding {
+            OverlayBacking::Upper { selected } => (true, None, Some(selected.clone())),
+            OverlayBacking::Lower { selected } => (
+                false,
+                LowerSlotBinding::from_location(selected),
+                self.upper(),
+            ),
+            OverlayBacking::Directory { .. } => return Err(VfsError::IsADirectory),
         };
-
-        let Some(zero_links) = self.resolve_zero_links(visible_upper_nlink) else {
-            fs.sync_retained_identity(&self.identity);
-            return;
+        let pre_visible_upper_nlink = match upper_loc {
+            Some(upper) => match upper.metadata() {
+                Ok(meta) => LowerAliasState::visible_upper_nlink(meta.nlink, has_live_private),
+                // Backends without orphan storage (such as FAT) report NotFound
+                // if the upper entry was already unlinked by an earlier removal.
+                Err(VfsError::NotFound)
+                    if !removed_upper && self.identity.last_known_upper_nlink() == 0 =>
+                {
+                    0
+                }
+                Err(error) => return Err(error),
+            },
+            None => self.identity.last_known_upper_nlink(),
         };
-
-        if zero_links {
-            let private_backing = self.identity.mark_retired_and_detach(fs);
-            let cleanup_locator = has_live_private.then_some(private_backing).flatten();
-            fs.transition_retired_binding(&self.identity, cleanup_locator.clone());
-            if let Some(locator) = cleanup_locator {
-                fs.remove_private_backing_in(txn, self.identity.inode(), &locator);
-            }
+        let initial_lower_nlink = if self.identity.needs_initial_lower_nlink() {
+            let lower_src = match binding {
+                OverlayBacking::Lower { selected } => Some(selected),
+                _ => (!self.origin_is_upper)
+                    .then_some(self.origin.as_ref())
+                    .flatten(),
+            };
+            Some(lower_src.ok_or(VfsError::BadState)?.metadata()?.nlink)
         } else {
-            fs.sync_retained_identity(&self.identity);
-        }
+            None
+        };
+        Ok(PreparedBindingRemoval {
+            owner: self.clone(),
+            fs: fs.clone(),
+            removed_upper,
+            lower_slot,
+            initial_lower_nlink,
+            pre_visible_upper_nlink,
+            has_live_private,
+        })
     }
 
     pub(super) fn copied(
@@ -337,7 +354,7 @@ impl InodeOwner {
     ) {
         let lower_slot = lower.as_ref().and_then(LowerSlotBinding::from_location);
         if let Some(locator) = private_backing
-            && let Err(unused) = self.identity.install_private_backing(locator)
+            && let Err(unused) = self.identity.install_private_backing(fs, locator)
         {
             let cleanup_id = fs.register_cleanup_pending(unused.clone());
             fs.remove_private_backing_in(txn, cleanup_id, &unused);
@@ -358,52 +375,48 @@ impl InodeOwner {
             .record_copy_up(lower_slot, visible_upper_nlink);
         fs.sync_retained_identity(&self.identity);
     }
+}
 
-    fn refresh_visible_upper_nlink(
-        &self,
-        access: NamespaceAccess<'_>,
-        fs: &OverlayFs,
-        removed_binding: &OverlayBacking,
-    ) -> Option<(u64, bool)> {
-        let has_private = match self.identity.verify_private_backing_in(fs, access) {
-            Ok(present) => present,
-            Err(_) => return None,
+/// Pre-verified file-removal accounting snapshot captured inside
+/// `NamespaceWrite` before a destructive unlink or rename overwrite.
+///
+/// Once the physical mutation definitively removes the binding, [`Self::commit`]
+/// performs logical link accounting and retirement purely in memory without
+/// relying on post-commit metadata or `work_dir` verification I/O.
+pub(super) struct PreparedBindingRemoval {
+    owner: Arc<InodeOwner>,
+    fs: Arc<OverlayFs>,
+    removed_upper: bool,
+    lower_slot: Option<LowerSlotBinding>,
+    initial_lower_nlink: Option<u64>,
+    pre_visible_upper_nlink: u64,
+    has_live_private: bool,
+}
+
+impl PreparedBindingRemoval {
+    pub(super) fn commit(self, txn: &mut NamespaceWrite<'_>) {
+        let post_visible_upper_nlink = if self.removed_upper {
+            self.pre_visible_upper_nlink.saturating_sub(1)
+        } else {
+            self.pre_visible_upper_nlink
         };
-        let upper_loc = removed_binding.upper().cloned().or_else(|| self.upper());
-        match upper_loc {
-            Some(upper) => match upper.metadata() {
-                Ok(meta) => {
-                    let visible = LowerAliasState::visible_upper_nlink(meta.nlink, has_private);
-                    self.identity.record_upper_nlink(visible);
-                    Some((visible, has_private))
-                }
-                // Backends without orphan storage (such as FAT) report NotFound
-                // once their sole directory record has been removed.
-                Err(VfsError::NotFound)
-                    if removed_binding.upper().is_some()
-                        || self.identity.last_known_upper_nlink() == 0 =>
-                {
-                    self.identity.record_upper_nlink(0);
-                    Some((0, has_private))
-                }
-                Err(_) => None,
-            },
-            None => Some((self.identity.last_known_upper_nlink(), has_private)),
+        let zero_links = self.owner.identity.apply_prepared_removal(
+            self.lower_slot,
+            self.initial_lower_nlink,
+            post_visible_upper_nlink,
+        );
+        if zero_links {
+            let private_backing = self.owner.identity.mark_retired_and_detach(&self.fs);
+            let cleanup_locator = self.has_live_private.then_some(private_backing).flatten();
+            self.fs
+                .transition_retired_binding(&self.owner.identity, cleanup_locator.clone());
+            if let Some(locator) = cleanup_locator {
+                self.fs
+                    .remove_private_backing_in(txn, self.owner.identity.inode(), &locator);
+            }
+        } else {
+            self.fs.sync_retained_identity(&self.owner.identity);
         }
-    }
-
-    fn resolve_zero_links(&self, visible_upper_nlink: u64) -> Option<bool> {
-        if let Some(zero) = self.identity.is_zero_links(visible_upper_nlink) {
-            return Some(zero);
-        }
-        if self.origin_is_upper {
-            return None;
-        }
-        let meta = self.origin.as_ref()?.metadata().ok()?;
-        Some(
-            self.identity
-                .cache_initial_lower_nlink_and_check_zero(meta.nlink, visible_upper_nlink),
-        )
     }
 }
 

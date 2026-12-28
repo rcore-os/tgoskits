@@ -74,6 +74,10 @@ impl LowerAliasState {
         self.initial_nlink
     }
 
+    pub(super) fn needs_initial_nlink(&self) -> bool {
+        self.origin_is_lower && self.initial_nlink.is_none()
+    }
+
     pub(super) fn set_initial_nlink(&mut self, nlink: u64) {
         self.initial_nlink = Some(nlink);
     }
@@ -101,11 +105,28 @@ impl LowerAliasState {
         slot.and_then(|slot| self.copied_slots.insert(slot.key, slot.parent_reservation))
     }
 
-    pub(super) fn record_removed(
+    /// Commits a pre-verified binding removal in memory without performing I/O.
+    ///
+    /// Returns any displaced lower-slot parent reservation (to drop outside
+    /// locks) along with whether zero logical links now remain.
+    pub(super) fn record_removal(
         &mut self,
-        slot: LowerSlotBinding,
-    ) -> Option<Option<InodeIdentityToken>> {
-        self.removed_slots.insert(slot.key, slot.parent_reservation)
+        lower_slot: Option<LowerSlotBinding>,
+        initial_lower_nlink: Option<u64>,
+        post_visible_upper_nlink: u64,
+    ) -> (Option<Option<InodeIdentityToken>>, bool) {
+        if self.initial_nlink.is_none()
+            && let Some(nlink) = initial_lower_nlink
+        {
+            self.initial_nlink = Some(nlink);
+        }
+        let displaced = lower_slot
+            .and_then(|slot| self.removed_slots.insert(slot.key, slot.parent_reservation));
+        self.last_known_upper_nlink = post_visible_upper_nlink;
+        let zero_links = self
+            .is_zero_links(post_visible_upper_nlink)
+            .unwrap_or(false);
+        (displaced, zero_links)
     }
 
     /// Returns the union cardinality of copied and removed lower slots.

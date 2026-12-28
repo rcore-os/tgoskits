@@ -1,9 +1,9 @@
 use ax_fs_ng::os::memory::test_support::lock_test_page_provider;
-use axfs_ng_vfs::{CreateSpec, InodeId};
+use axfs_ng_vfs::{CreateSpec, InodeId, NamespaceOutcome, RenameEffect, SlotAfter};
 
 use super::{
     super::{
-        PrivateBackingRemoveFault,
+        PrivateBackingRemoveFault, RetainedBinding,
         copy_up::{open_read, open_write},
         *,
     },
@@ -432,17 +432,21 @@ fn overlay_private_backing_verify_lookup_failure_preserves_state_and_recovery_fa
             2
         );
 
-        // (c) verify-lookup failure directly inside `record_binding_removed`
-        //     must also preserve Active state and never retire as zero links;
+        // (c) verify-lookup failure directly inside `prepare_binding_removal`
+        //     must fail closed with Io and keep Active state intact;
         {
             let file_b = node_b.entry().downcast::<OverlayFile>().unwrap();
             let binding_b = file_b.binding.lock().clone();
-            let mut txn = domain.write_namespace();
+            let txn = domain.write_namespace();
             *overlay_fs.private_backing_remove_fault.lock() =
                 Some(PrivateBackingRemoveFault::VerifyLookup(VfsError::Io));
-            file_b
-                .owner
-                .record_binding_removed(&mut txn, &overlay_fs, &binding_b);
+            assert_eq!(
+                file_b
+                    .owner
+                    .prepare_binding_removal(txn.access(), &overlay_fs, &binding_b)
+                    .err(),
+                Some(VfsError::Io)
+            );
         }
         assert!(
             overlay_fs.private_backing_remove_fault.lock().is_none(),
@@ -510,5 +514,332 @@ fn overlay_private_backing_verify_lookup_failure_preserves_state_and_recovery_fa
         drop(merged);
         drop(mount);
         drop(fs);
+    }
+}
+
+#[test]
+fn overlay_final_unlink_and_rename_overwrite_prepare_and_commit_retirement() {
+    let _pages = lock_test_page_provider();
+    let root = isolated_root();
+    let domain = root.mountpoint().domain();
+    let observer = RecordingObserver::register(domain);
+
+    let has_active_binding = |overlay_fs: &OverlayFs| -> bool {
+        overlay_fs
+            .retained_bindings
+            .lock()
+            .values()
+            .any(|binding| matches!(binding, RetainedBinding::Active(_)))
+    };
+
+    for use_rename in [false, true] {
+        let mode = if use_rename { "rename" } else { "unlink" };
+
+        // 1. Preparation failure before destructive mutation preserves the
+        //    original visible binding; once preparation succeeds, even a
+        //    subsequent cleanup lookup/unlink failure commits logical
+        //    retirement, drops Active retention, notifies exactly once on
+        //    final close (without another unlink or unmount), and preserves a
+        //    same-name replacement in work_dir.
+        for cleanup_fault_is_lookup in [false, true] {
+            let tag = alloc::format!(
+                "final_{mode}_cleanup_{}",
+                if cleanup_fault_is_lookup {
+                    "lookup"
+                } else {
+                    "unlink"
+                }
+            );
+            let (fs, mount, merged, work) = make_lower_hardlink_overlay(&root, &tag, b"orig");
+            let fs_id = merged.mountpoint().filesystem_id();
+            let overlay_fs = merged.entry().downcast::<OverlayDir>().unwrap().fs.clone();
+
+            let node_a = merged.lookup_no_follow("a").unwrap();
+            let ino = node_a.inode();
+            assert_eq!(
+                open_write(node_a.clone())
+                    .unwrap()
+                    .write_at(b"copy".as_slice(), 0),
+                Ok(4)
+            );
+            let backings = list_work_backings(&work);
+            assert_eq!(backings.len(), 1);
+            let backing_name = backings[0].clone();
+            let open_a = open_read(node_a).unwrap();
+
+            // Remove `b` cleanly first so `a` is the sole remaining visible link.
+            merged.unlink("b", false).unwrap();
+            assert!(observer.take_for(fs_id).is_empty());
+
+            let src_name = "repl_src";
+            if use_rename {
+                let src = merged.create(src_name, CreateSpec::Regular, ATTR).unwrap();
+                assert_eq!(
+                    open_write(src).unwrap().write_at(b"new!".as_slice(), 0),
+                    Ok(4)
+                );
+            }
+
+            // (a) Preparation verify-lookup error fails closed BEFORE any
+            //     destructive mutation: original name `a` stays intact.
+            *overlay_fs.private_backing_remove_fault.lock() =
+                Some(PrivateBackingRemoveFault::VerifyLookup(VfsError::Io));
+            let prep_res = if use_rename {
+                merged.rename(src_name, &merged, "a")
+            } else {
+                merged.unlink("a", false)
+            };
+            assert_eq!(
+                prep_res.err(),
+                Some(VfsError::Io),
+                "[{tag}] preparation verify failure must return Io"
+            );
+            assert!(overlay_fs.private_backing_remove_fault.lock().is_none());
+            assert!(observer.take_for(fs_id).is_empty());
+            let still_a = merged
+                .lookup_no_follow("a")
+                .expect("failed preparation must keep original name intact");
+            assert_eq!(still_a.inode(), ino);
+            assert_eq!(still_a.metadata().unwrap().nlink, 1);
+            let mut buf = [0u8; 4];
+            assert_eq!(
+                open_read(still_a).unwrap().read_at(buf.as_mut_slice(), 0),
+                Ok(4)
+            );
+            assert_eq!(&buf, b"copy");
+            if use_rename {
+                assert!(merged.lookup_no_follow(src_name).is_ok());
+            }
+
+            // (b) Now allow preparation to succeed, and inject a post-commit
+            //     cleanup fault (Lookup or Unlink): logical retirement must
+            //     still commit immediately, leave no Active entry, and fire
+            //     once on final close without waiting for unlink or unmount.
+            *overlay_fs.private_backing_remove_fault.lock() = Some(if cleanup_fault_is_lookup {
+                PrivateBackingRemoveFault::Lookup(VfsError::Io)
+            } else {
+                PrivateBackingRemoveFault::Unlink(VfsError::Io)
+            });
+            if use_rename {
+                merged.rename(src_name, &merged, "a").unwrap();
+                let replaced = merged.lookup_no_follow("a").unwrap();
+                assert_ne!(replaced.inode(), ino);
+                drop(replaced);
+            } else {
+                merged.unlink("a", false).unwrap();
+                assert_eq!(merged.lookup_no_follow("a").err(), Some(VfsError::NotFound));
+            }
+            assert!(
+                overlay_fs.private_backing_remove_fault.lock().is_none(),
+                "[{tag}] cleanup fault must have been exercised"
+            );
+            assert!(
+                !has_active_binding(&overlay_fs),
+                "[{tag}] retired inode must leave no Active binding even when cleanup fails"
+            );
+            assert_eq!(
+                overlay_fs.retained_bindings.lock().len(),
+                1,
+                "[{tag}] failed cleanup must keep CleanupPending for unmount retry"
+            );
+            assert_eq!(open_a.location().metadata().unwrap().nlink, 0);
+            assert!(
+                observer.take_for(fs_id).is_empty(),
+                "[{tag}] open handle must defer retirement until close"
+            );
+
+            // Drop the final reference BEFORE any further unlink or unmount.
+            drop(open_a);
+            assert_eq!(
+                observer.take_for(fs_id),
+                alloc::vec![InodeId::new(ino)],
+                "[{tag}] final close must notify retirement once without waiting for unmount"
+            );
+
+            // Replace the work_dir entry before unmount and verify unmount
+            // retry preserves the same-name replacement and emits no duplicate
+            // retirement notification.
+            work.unlink(&backing_name, false).unwrap();
+            let replacement = work
+                .create(&backing_name, CreateSpec::Regular, ATTR)
+                .unwrap();
+            assert_eq!(
+                open_write(replacement)
+                    .unwrap()
+                    .write_at(b"keep-after!!".as_slice(), 0),
+                Ok(12)
+            );
+            drop(overlay_fs);
+            drop(merged);
+            drop(mount);
+            drop(fs);
+            assert!(
+                observer.take_for(fs_id).is_empty(),
+                "[{tag}] unmount must not emit a duplicate retirement"
+            );
+            let kept = work
+                .lookup_no_follow(&backing_name)
+                .expect("unmount retry must preserve same-name replacement");
+            let mut rbuf = [0u8; 12];
+            assert_eq!(
+                open_read(kept).unwrap().read_at(rbuf.as_mut_slice(), 0),
+                Ok(12)
+            );
+            assert_eq!(&rbuf, b"keep-after!!");
+        }
+
+        // 2. Regression for the baseline bug (pre-check succeeds, post-commit
+        //    would fail if a second verify-lookup ran): verify only one
+        //    work_dir verification runs in the transaction and final close
+        //    always retires cleanly.
+        {
+            let tag = alloc::format!("final_{mode}_no_second_verify");
+            let (fs, mount, merged, work) = make_lower_hardlink_overlay(&root, &tag, b"orig");
+            let fs_id = merged.mountpoint().filesystem_id();
+            let overlay_fs = merged.entry().downcast::<OverlayDir>().unwrap().fs.clone();
+
+            let node_a = merged.lookup_no_follow("a").unwrap();
+            let ino = node_a.inode();
+            assert_eq!(
+                open_write(node_a.clone())
+                    .unwrap()
+                    .write_at(b"copy".as_slice(), 0),
+                Ok(4)
+            );
+            let open_a = open_read(node_a).unwrap();
+            merged.unlink("b", false).unwrap();
+
+            let src_name = "repl_src";
+            if use_rename {
+                let src = merged.create(src_name, CreateSpec::Regular, ATTR).unwrap();
+                assert_eq!(
+                    open_write(src).unwrap().write_at(b"new!".as_slice(), 0),
+                    Ok(4)
+                );
+            }
+
+            // Fail if a 2nd verify-lookup happens during the same mutation.
+            *overlay_fs.private_backing_remove_fault.lock() = Some(
+                PrivateBackingRemoveFault::VerifyLookupAfter(1, VfsError::Io),
+            );
+            if use_rename {
+                merged.rename(src_name, &merged, "a").unwrap();
+            } else {
+                merged.unlink("a", false).unwrap();
+            }
+            assert!(
+                overlay_fs.private_backing_remove_fault.lock().is_some(),
+                "[{tag}] commit path must not trigger a second verify-lookup"
+            );
+            *overlay_fs.private_backing_remove_fault.lock() = None;
+            assert!(overlay_fs.retained_bindings.lock().is_empty());
+            assert!(list_work_backings(&work).is_empty());
+
+            drop(open_a);
+            assert_eq!(
+                observer.take_for(fs_id),
+                alloc::vec![InodeId::new(ino)],
+                "[{tag}] final close must notify retirement once"
+            );
+
+            drop(overlay_fs);
+            drop(merged);
+            drop(mount);
+            drop(fs);
+        }
+    }
+
+    // 3. Rename effect semantics:
+    //    - Indeterminate target effect must NOT infer zero links or retire.
+    //    - Effective target replacement with a trailing completion error
+    //      (`SlotAfter::Source` + `Err(Io)`) MUST still commit retirement.
+    for target_indeterminate in [true, false] {
+        let tag = if target_indeterminate {
+            "rename_effect_indeterminate"
+        } else {
+            "rename_effect_source_with_err"
+        };
+        let (fs, mount, merged, work) = make_lower_hardlink_overlay(&root, tag, b"orig");
+        let fs_id = merged.mountpoint().filesystem_id();
+        let overlay_fs = merged.entry().downcast::<OverlayDir>().unwrap().fs.clone();
+
+        let node_a = merged.lookup_no_follow("a").unwrap();
+        let ino = node_a.inode();
+        assert_eq!(
+            open_write(node_a.clone())
+                .unwrap()
+                .write_at(b"copy".as_slice(), 0),
+            Ok(4)
+        );
+        let open_a = open_read(node_a).unwrap();
+        merged.unlink("b", false).unwrap();
+
+        let src = merged.create("src", CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(src).unwrap().write_at(b"src!".as_slice(), 0),
+            Ok(4)
+        );
+
+        if target_indeterminate {
+            *overlay_fs.fault.lock() = Some(Box::new(|_, _, _, _, _, _| {
+                Ok(NamespaceOutcome::rejected(
+                    RenameEffect {
+                        source: SlotAfter::Source,
+                        target: SlotAfter::Indeterminate,
+                    },
+                    VfsError::Io,
+                ))
+            }));
+            assert_eq!(merged.rename("src", &merged, "a").err(), Some(VfsError::Io));
+            assert!(
+                overlay_fs.fault.lock().is_none(),
+                "[{tag}] fault hook must be consumed"
+            );
+            assert!(has_active_binding(&overlay_fs));
+            assert_eq!(open_a.location().metadata().unwrap().nlink, 1);
+            assert!(observer.take_for(fs_id).is_empty());
+
+            // Dropping the open handle must NOT fire retirement because the
+            // indeterminate rename never deduced zero links; unmount still
+            // cleans up the retained private backing.
+            drop(open_a);
+            assert!(
+                observer.take_for(fs_id).is_empty(),
+                "[{tag}] indeterminate rename must not retire inode on close"
+            );
+        } else {
+            *overlay_fs.fault.lock() = Some(Box::new(|txn, source, from, target, to, options| {
+                let mut outcome = source.rename_in(txn, from, target, to, options)?;
+                assert!(matches!(outcome.effect.target, SlotAfter::Source));
+                outcome.status = Err(VfsError::Io);
+                Ok(outcome)
+            }));
+            assert_eq!(merged.rename("src", &merged, "a").err(), Some(VfsError::Io));
+            assert!(
+                overlay_fs.fault.lock().is_none(),
+                "[{tag}] fault hook must be consumed"
+            );
+            assert!(!has_active_binding(&overlay_fs));
+            assert!(overlay_fs.retained_bindings.lock().is_empty());
+            assert!(list_work_backings(&work).is_empty());
+            assert_eq!(open_a.location().metadata().unwrap().nlink, 0);
+            assert!(observer.take_for(fs_id).is_empty());
+
+            drop(open_a);
+            assert_eq!(
+                observer.take_for(fs_id),
+                alloc::vec![InodeId::new(ino)],
+                "[{tag}] final close must notify retirement once"
+            );
+        }
+
+        drop(overlay_fs);
+        drop(merged);
+        drop(mount);
+        drop(fs);
+        assert!(
+            list_work_backings(&work).is_empty(),
+            "[{tag}] unmount must clean up any retained private backing"
+        );
     }
 }

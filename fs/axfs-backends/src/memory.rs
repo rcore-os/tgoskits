@@ -577,4 +577,86 @@ mod tests {
             assert_eq!(root.metadata().unwrap().ctime, FileTime::ZERO);
         });
     }
+
+    #[test]
+    fn ramfs_inode_identity_token_prevents_aba_without_delaying_retirement() {
+        use alloc::{sync::Arc, vec::Vec};
+        use core::num::NonZeroU64;
+
+        use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+        use ax_sync::Mutex;
+        use axfs_ng_vfs::{FilesystemId, InodeId, InodeLifecycleObserver, Mountpoint, VfsDomain};
+
+        struct Observer {
+            retired: Mutex<Vec<(FilesystemId, InodeId)>>,
+        }
+
+        impl InodeLifecycleObserver for Observer {
+            fn on_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
+                self.retired.lock().push((filesystem, inode));
+            }
+        }
+
+        with_test_page_provider(true, |_| {
+            let domain = VfsDomain::new();
+            let observer = Arc::new(Observer {
+                retired: Mutex::new_initialized(Vec::new()),
+            });
+            let observer_dyn: Arc<dyn InodeLifecycleObserver> = observer.clone();
+            domain.register_inode_lifecycle_observer(Arc::downgrade(&observer_dyn));
+
+            let (fs, mem_fs) = MemoryFs::create(
+                &domain,
+                MemoryKind::Tmpfs {
+                    bytes: None,
+                    inodes: Some(NonZeroU64::new(3).unwrap()),
+                },
+                resident_file,
+            );
+            let mount = Mountpoint::new_root(&fs);
+            let root = mount.root_location();
+            let fs_id = mount.filesystem_id();
+            let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0);
+
+            let alpha = root.create("alpha", CreateSpec::Regular, attr).unwrap();
+            let old_ino = alpha.inode();
+            let fs_refs_before = Arc::strong_count(&mem_fs);
+            let token = alpha
+                .entry()
+                .retain_inode_identity()
+                .expect("ramfs should return an identity reservation token");
+            assert_eq!(
+                Arc::strong_count(&mem_fs),
+                fs_refs_before,
+                "identity token must not retain a strong MemoryFs reference"
+            );
+            let free_with_alpha = fs.stat().unwrap().free_file_count;
+
+            root.unlink("alpha", false).unwrap();
+            drop(alpha);
+
+            // Holding the token must NOT delay retirement notification or hold quota.
+            assert_eq!(
+                core::mem::take(&mut *observer.retired.lock()),
+                alloc::vec![(fs_id, InodeId::new(old_ino))]
+            );
+            assert_eq!(fs.stat().unwrap().free_file_count, free_with_alpha + 1);
+
+            // While the token is held, a new file must NOT reuse `old_ino`.
+            let beta = root.create("beta", CreateSpec::Regular, attr).unwrap();
+            assert_ne!(beta.inode(), old_ino);
+
+            // Dropping the token frees the reserved slab slot for reuse.
+            drop(token);
+            let gamma = root.create("gamma", CreateSpec::Regular, attr).unwrap();
+            assert_eq!(gamma.inode(), old_ino);
+
+            drop(beta);
+            drop(gamma);
+            drop(root);
+            drop(mount);
+            drop(mem_fs);
+            drop(fs);
+        });
+    }
 }

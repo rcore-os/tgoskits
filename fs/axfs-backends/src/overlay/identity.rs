@@ -61,14 +61,35 @@ impl NativeKeyBinding {
 ///
 /// Created only when a multi-link lower-origin file is promoted to upper while
 /// unpromoted lower hardlink peers remain. Holds no `Location`, `DirEntry`,
-/// `Mountpoint`, or `InodeOwner` strong references, and is unaffected by
-/// visible renames, parent directory moves, visible upper unlinks, or cache
-/// eviction.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// `Mountpoint`, or `InodeOwner` strong references (only the backing's
+/// lightweight `InodeIdentityToken` reservation so slab-backed upper layers
+/// such as ramfs/FAT cannot recycle `upper_key` while cleanup is pending), and
+/// is unaffected by visible renames, parent directory moves, visible upper
+/// unlinks, or cache eviction.
+#[derive(Clone)]
 pub(super) struct PrivateBackingLocator {
     pub(super) work_name: Arc<str>,
     pub(super) upper_key: NativeInode,
+    _upper_reservation: Option<Arc<InodeIdentityToken>>,
 }
+
+impl PrivateBackingLocator {
+    pub(super) fn new(work_name: impl Into<Arc<str>>, upper: &Location) -> Self {
+        Self {
+            work_name: work_name.into(),
+            upper_key: NativeInode::of(upper, true),
+            _upper_reservation: upper.entry().retain_inode_identity().map(Arc::new),
+        }
+    }
+}
+
+impl PartialEq for PrivateBackingLocator {
+    fn eq(&self, other: &Self) -> bool {
+        self.work_name == other.work_name && self.upper_key == other.upper_key
+    }
+}
+
+impl Eq for PrivateBackingLocator {}
 
 #[derive(Clone, PartialEq, Eq)]
 struct PrivateBackingState {
@@ -80,6 +101,16 @@ struct PrivateBackingState {
     /// point to `locator.upper_key` and therefore contributes 1 hidden link to
     /// the native upper inode's `nlink`.
     link_present: bool,
+    /// Odd `VfsDomain::namespace_epoch` of the active `NamespaceWrite` in
+    /// which `link_present` was most recently verified, allowing later steps
+    /// in the same write transaction to reuse the verified result without
+    /// redundant `work_dir` lookups.
+    verified_write_epoch: Option<u64>,
+}
+
+fn active_write_epoch(fs: &OverlayFs) -> Option<u64> {
+    let epoch = fs.domain.namespace_epoch();
+    (epoch & 1 == 1).then_some(epoch)
 }
 
 struct IdentityState {
@@ -164,13 +195,16 @@ impl OverlayIdentity {
 
     pub(super) fn install_private_backing(
         &self,
+        fs: &OverlayFs,
         locator: PrivateBackingLocator,
     ) -> Result<(), PrivateBackingLocator> {
+        let write_epoch = active_write_epoch(fs);
         let mut state = self.state.lock_irqsave();
         if state.private_backing.is_none() && !state.retired {
             state.private_backing = Some(PrivateBackingState {
                 locator,
                 link_present: true,
+                verified_write_epoch: write_epoch,
             });
             Ok(())
         } else {
@@ -178,12 +212,18 @@ impl OverlayIdentity {
         }
     }
 
-    fn set_private_backing_link_present(&self, expected: &PrivateBackingLocator, present: bool) {
+    fn set_private_backing_link_present(
+        &self,
+        expected: &PrivateBackingLocator,
+        present: bool,
+        write_epoch: Option<u64>,
+    ) {
         let mut state = self.state.lock_irqsave();
         if let Some(backing) = state.private_backing.as_mut()
             && backing.locator == *expected
         {
             backing.link_present = present;
+            backing.verified_write_epoch = write_epoch;
         }
     }
 
@@ -191,27 +231,37 @@ impl OverlayIdentity {
     /// overlay table locks) whether the recorded `work_dir` private backing
     /// link still points to `locator.upper_key`.
     ///
-    /// Updates `link_present` when confirmed matching, absent, or replaced,
-    /// while keeping `locator` intact so recovery never falls back to lower.
-    /// Lookup errors leave state unchanged and are propagated to the caller.
+    /// Reuses a verification already completed within the same active
+    /// `NamespaceWrite` transaction. Updates `link_present` when confirmed
+    /// matching, absent, or replaced, while keeping `locator` intact so
+    /// recovery never falls back to lower. Lookup errors leave state unchanged
+    /// and are propagated to the caller.
     pub(super) fn verify_private_backing_in(
         &self,
         fs: &OverlayFs,
         access: NamespaceAccess<'_>,
     ) -> VfsResult<bool> {
+        let write_epoch = active_write_epoch(fs);
         let locator = {
             let state = self.state.lock_irqsave();
             if state.retired {
                 return Ok(false);
             }
             match &state.private_backing {
-                Some(backing) => backing.locator.clone(),
+                Some(backing) => {
+                    if let Some(epoch) = write_epoch
+                        && backing.verified_write_epoch == Some(epoch)
+                    {
+                        return Ok(backing.link_present);
+                    }
+                    backing.locator.clone()
+                }
                 None => return Ok(false),
             }
         };
         let status = fs.inspect_private_backing_in(access, &locator)?;
         let present = matches!(status, PrivateBackingStatus::Matching);
-        self.set_private_backing_link_present(&locator, present);
+        self.set_private_backing_link_present(&locator, present, write_epoch);
         Ok(present)
     }
 
@@ -225,6 +275,7 @@ impl OverlayIdentity {
         fs: &OverlayFs,
         access: NamespaceAccess<'_>,
     ) -> VfsResult<Option<Location>> {
+        let write_epoch = active_write_epoch(fs);
         let locator = {
             let state = self.state.lock_irqsave();
             if state.retired {
@@ -240,17 +291,17 @@ impl OverlayIdentity {
         {
             Ok(Some(found)) => found,
             Ok(None) | Err(VfsError::NotFound) => {
-                self.set_private_backing_link_present(&locator, false);
+                self.set_private_backing_link_present(&locator, false, write_epoch);
                 return Err(VfsError::Io);
             }
             Err(error) => return Err(error),
         };
         if NativeInode::of(&found, true) != locator.upper_key {
             access.defer_drop(found);
-            self.set_private_backing_link_present(&locator, false);
+            self.set_private_backing_link_present(&locator, false, write_epoch);
             return Err(VfsError::Io);
         }
-        self.set_private_backing_link_present(&locator, true);
+        self.set_private_backing_link_present(&locator, true, write_epoch);
         Ok(Some(found))
     }
 
@@ -303,13 +354,26 @@ impl OverlayIdentity {
         drop(replaced);
     }
 
-    pub(super) fn record_removed_lower_slot(&self, lower_slot: LowerSlotBinding) {
-        let replaced = self
-            .state
+    pub(super) fn needs_initial_lower_nlink(&self) -> bool {
+        self.state
             .lock_irqsave()
             .lower_aliases
-            .record_removed(lower_slot);
+            .needs_initial_nlink()
+    }
+
+    pub(super) fn apply_prepared_removal(
+        &self,
+        lower_slot: Option<LowerSlotBinding>,
+        initial_lower_nlink: Option<u64>,
+        post_visible_upper_nlink: u64,
+    ) -> bool {
+        let (replaced, zero_links) = self.state.lock_irqsave().lower_aliases.record_removal(
+            lower_slot,
+            initial_lower_nlink,
+            post_visible_upper_nlink,
+        );
         drop(replaced);
+        zero_links
     }
 
     pub(super) fn record_upper_nlink(&self, visible_upper_nlink: u64) {
@@ -324,26 +388,6 @@ impl OverlayIdentity {
             .lock_irqsave()
             .lower_aliases
             .last_known_upper_nlink()
-    }
-
-    pub(super) fn is_zero_links(&self, visible_upper_nlink: u64) -> Option<bool> {
-        self.state
-            .lock_irqsave()
-            .lower_aliases
-            .is_zero_links(visible_upper_nlink)
-    }
-
-    pub(super) fn cache_initial_lower_nlink_and_check_zero(
-        &self,
-        initial_nlink: u64,
-        visible_upper_nlink: u64,
-    ) -> bool {
-        let mut state = self.state.lock_irqsave();
-        state.lower_aliases.set_initial_nlink(initial_nlink);
-        state
-            .lower_aliases
-            .is_zero_links(visible_upper_nlink)
-            .unwrap_or(false)
     }
 
     pub(super) fn logical_nlink(&self, native_nlink: u64, has_upper: bool) -> u64 {
@@ -416,6 +460,7 @@ impl Drop for OverlayIdentity {
     fn drop(&mut self) {
         let this: *const Self = self;
         let state = self.state.get_mut();
+        let private_backing = state.private_backing.take();
         let tokens = if let Some(fs) = self.fs.upgrade() {
             let mut table = fs.identities.0.lock_irqsave();
             detach_state_keys(state, Some(&mut table), this)
@@ -424,6 +469,7 @@ impl Drop for OverlayIdentity {
         };
         // Drop all backing identity tokens outside the overlay registry lock.
         drop(tokens);
+        drop(private_backing);
     }
 }
 

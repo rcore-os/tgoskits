@@ -14,7 +14,7 @@ use super::{
     OverlayFs,
     backing::{OverlayBacking, OverlayFile},
     directory::{OverlayDir, lookup_native},
-    identity::{NativeInode, PrivateBackingLocator},
+    identity::PrivateBackingLocator,
 };
 
 impl OverlayDir {
@@ -127,19 +127,14 @@ impl OverlayFile {
             let installed = match &result.effect {
                 InstallEffect::Installed(entry) => {
                     let installed = Location::new(upper.mountpoint().clone(), entry.clone());
-                    let locator = private_backing.map(|private| PrivateBackingLocator {
-                        work_name: Arc::from(private.name),
-                        upper_key: NativeInode::of(&installed, true),
-                    });
+                    let locator = private_backing
+                        .map(|private| PrivateBackingLocator::new(private.name, &installed));
                     self.record_upper(txn, installed.clone(), Some(lower.clone()), locator);
                     Some(installed)
                 }
                 _ => {
                     if let Some(private) = private_backing {
-                        let locator = PrivateBackingLocator {
-                            work_name: Arc::from(private.name),
-                            upper_key: NativeInode::of(&private.location, true),
-                        };
+                        let locator = PrivateBackingLocator::new(private.name, &private.location);
                         txn.access().defer_drop(private.location);
                         let cleanup_id = self.fs.register_cleanup_pending(locator.clone());
                         self.fs.remove_private_backing_in(txn, cleanup_id, &locator);
@@ -161,10 +156,7 @@ impl OverlayFile {
         let need_private = self.owner.needs_private_backing_on_copy_up(lower)?;
         let (upper, private_backing) = if need_private {
             let backing = copy_into_private_backing(txn, &self.fs, lower)?;
-            let locator = PrivateBackingLocator {
-                work_name: Arc::from(backing.name),
-                upper_key: NativeInode::of(&backing.location, true),
-            };
+            let locator = PrivateBackingLocator::new(backing.name, &backing.location);
             (backing.location, Some(locator))
         } else {
             (copy_into_orphan(txn, &self.fs, lower)?, None)

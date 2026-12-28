@@ -28,9 +28,9 @@ use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
     FileRangeOperation, FileTime, Filesystem, FilesystemId, FilesystemMountLease, FilesystemOps,
-    InodeId, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    Reference, RegularFileOps, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult,
-    WeakDirEntry, XattrOps, XattrSetMode,
+    InodeId, InodeIdentityReservation, InodeIdentityToken, InodeLock, Metadata, MetadataUpdate,
+    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs, SymlinkOps,
+    TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -166,9 +166,9 @@ pub struct MemoryFs {
     inode_limit: Option<NonZeroU64>,
     used_inodes: AtomicU64,
     // Inodes may be released from atomic cleanup paths, so the slab and
-    // metadata locks must not sleep. `None` reserves a retiring inode slot
-    // while domain lifecycle observers run outside locks.
-    inodes: RawSpinLock<Slab<Option<Arc<Inode>>>>,
+    // metadata locks must not sleep. Retired slots stay reserved while
+    // domain lifecycle observers run outside locks or identity tokens remain.
+    inodes: RawSpinLock<Slab<InodeSlot>>,
     // root_dir() is used while mounting pseudofs during early startup, before
     // Starry has reached a sleepable task context.
     root: RawSpinLock<Option<WeakDirEntry>>,
@@ -178,6 +178,37 @@ pub struct MemoryFs {
 #[derive(Debug)]
 struct MemoryMountLease {
     _filesystem: Arc<MemoryFs>,
+}
+
+struct InodeSlot {
+    inode: Option<Arc<Inode>>,
+    reservations: usize,
+    notifying: bool,
+}
+
+struct RamInodeReservation {
+    fs: Weak<MemoryFs>,
+    slot: usize,
+}
+
+impl InodeIdentityReservation for RamInodeReservation {}
+
+impl Drop for RamInodeReservation {
+    fn drop(&mut self) {
+        let Some(fs) = self.fs.upgrade() else {
+            return;
+        };
+        let mut inodes = fs.inodes.lock_irqsave();
+        if let Some(slot) = inodes.get_mut(self.slot) {
+            slot.reservations = slot
+                .reservations
+                .checked_sub(1)
+                .expect("memory inode reservation underflow");
+            if slot.inode.is_none() && !slot.notifying && slot.reservations == 0 {
+                inodes.remove(self.slot);
+            }
+        }
+    }
 }
 
 impl core::fmt::Debug for MemoryFs {
@@ -268,6 +299,7 @@ impl MemoryFs {
 
     fn get(&self, ino: u64) -> Arc<Inode> {
         self.inodes.lock_irqsave()[ino as usize - 1]
+            .inode
             .as_ref()
             .expect("live memory inode")
             .clone()
@@ -436,11 +468,14 @@ fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
         }
         metadata.nlink -= nlink;
         if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
-            // Keep the slab slot reserved as `None` while notifying lifecycle
-            // observers outside locks so the inode number cannot be reused first.
-            inodes[metadata.inode as usize - 1]
-                .take()
-                .map(|removed| (metadata.inode, removed))
+            // Keep the slab slot reserved while notifying lifecycle observers
+            // outside locks (and while any identity reservations remain) so
+            // the inode number cannot be reused first.
+            let slot = &mut inodes[metadata.inode as usize - 1];
+            slot.inode.take().map(|removed| {
+                slot.notifying = true;
+                (metadata.inode, removed)
+            })
         } else {
             None
         }
@@ -448,7 +483,13 @@ fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
     if let Some((ino, removed)) = retired {
         drop(removed);
         fs.domain.notify_inode_retired(fs.id, InodeId::new(ino));
-        fs.inodes.lock_irqsave().remove(ino as usize - 1);
+        let mut inodes = fs.inodes.lock_irqsave();
+        let slot_idx = ino as usize - 1;
+        let slot = &mut inodes[slot_idx];
+        slot.notifying = false;
+        if slot.inode.is_none() && slot.reservations == 0 {
+            inodes.remove(slot_idx);
+        }
     }
 }
 
@@ -566,7 +607,11 @@ impl Inode {
             user_data: axfs_ng_vfs::RawSpinLock::new_initialized(user_data),
             xattrs: Mutex::new_initialized(BTreeMap::new()),
         });
-        entry.insert(Some(result.clone()));
+        entry.insert(InodeSlot {
+            inode: Some(result.clone()),
+            reservations: 0,
+            notifying: false,
+        });
         drop(inodes);
         if let NodeContent::Dir(dir) = &result.content {
             let mut entries = dir.entries.lock_irqsave_nested(dir_entries_subclass);
@@ -874,6 +919,28 @@ impl NodeOps for MemoryNode {
 
     fn xattr_ops(&self) -> Option<&dyn XattrOps> {
         Some(self.inode.as_ref())
+    }
+
+    fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
+        let slot_idx = self.inode.ino as usize - 1;
+        let mut inodes = self.fs.inodes.lock_irqsave();
+        let slot = inodes.get_mut(slot_idx)?;
+        if !slot
+            .inode
+            .as_ref()
+            .is_some_and(|live| Arc::ptr_eq(live, &self.inode))
+        {
+            return None;
+        }
+        slot.reservations = slot
+            .reservations
+            .checked_add(1)
+            .expect("memory inode reservation overflow");
+        drop(inodes);
+        Some(InodeIdentityToken::new(Arc::new(RamInodeReservation {
+            fs: Arc::downgrade(&self.fs),
+            slot: slot_idx,
+        })))
     }
 }
 

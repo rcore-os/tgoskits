@@ -408,6 +408,7 @@ pub(super) enum PrivateBackingStatus {
 #[cfg(all(test, feature = "host-test"))]
 enum PrivateBackingRemoveFault {
     VerifyLookup(VfsError),
+    VerifyLookupAfter(usize, VfsError),
     Lookup(VfsError),
     Unlink(VfsError),
 }
@@ -673,10 +674,23 @@ impl OverlayFs {
     #[cfg(all(test, feature = "host-test"))]
     fn take_private_backing_verify_lookup_fault(&self) -> Option<VfsError> {
         let mut guard = self.private_backing_remove_fault.lock();
-        if matches!(*guard, Some(PrivateBackingRemoveFault::VerifyLookup(_)))
-            && let Some(PrivateBackingRemoveFault::VerifyLookup(err)) = guard.take()
-        {
-            return Some(err);
+        match guard.as_mut() {
+            Some(PrivateBackingRemoveFault::VerifyLookup(_)) => {
+                if let Some(PrivateBackingRemoveFault::VerifyLookup(err)) = guard.take() {
+                    return Some(err);
+                }
+            }
+            Some(PrivateBackingRemoveFault::VerifyLookupAfter(skip, _)) => {
+                if *skip == 0 {
+                    if let Some(PrivateBackingRemoveFault::VerifyLookupAfter(_, err)) = guard.take()
+                    {
+                        return Some(err);
+                    }
+                } else {
+                    *skip -= 1;
+                }
+            }
+            _ => {}
         }
         None
     }
