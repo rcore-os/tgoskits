@@ -136,7 +136,7 @@ pub const KVM_CAP_ENABLE_CAP_VM: u32 = 98;
 pub const KVM_CAP_IOEVENTFD_NO_LENGTH: u32 = 100;
 /// Supports `KVM_CHECK_EXTENSION` directly on VM fds.
 pub const KVM_CAP_CHECK_EXTENSION_VM: u32 = 105;
-/// Supports any valid access width (`0, 1, 2, 4, 8`) on `KVM_IOEVENTFD`.
+/// Zero-length `KVM_IOEVENTFD` bindings match guest writes of any byte length (not only `1`, `2`, `4`, or `8`).
 pub const KVM_CAP_IOEVENTFD_ANY_LENGTH: u32 = 122;
 /// Maximum allowed `vcpu_id` value.
 pub const KVM_CAP_MAX_VCPU_ID: u32 = 128;

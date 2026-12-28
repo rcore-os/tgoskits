@@ -46,7 +46,7 @@ pub const KVM_GET_API_VERSION: u32 = io(0x00);
 pub const KVM_CREATE_VM: u32 = io(0x01);
 /// Fills `KvmMsrListHeader` and trailing `u32` MSR indices supported for guests.
 pub const KVM_GET_MSR_INDEX_LIST: u32 = iowr::<KvmMsrListHeader>(0x02);
-/// Queries whether a `KVM_CAP_*` extension (passed as scalar `arg`) is supported.
+/// Queries whether a `KVM_CAP_*` extension (passed as scalar `arg`) is supported on `/dev/kvm` (or on `vm_fd` when `KVM_CAP_CHECK_EXTENSION_VM` is advertised).
 pub const KVM_CHECK_EXTENSION: u32 = io(0x03);
 /// Returns the byte length of the per-vCPU shared memory region to `mmap` on a `vcpu_fd` (requires scalar `arg == 0`).
 pub const KVM_GET_VCPU_MMAP_SIZE: u32 = io(0x04);
@@ -56,6 +56,8 @@ pub const KVM_GET_SUPPORTED_CPUID: u32 = iowr::<KvmCpuid2Header>(0x05);
 pub const KVM_GET_EMULATED_CPUID: u32 = iowr::<KvmCpuid2Header>(0x09);
 /// Fills `KvmMsrListHeader` and trailing `u32` feature MSR indices.
 pub const KVM_GET_MSR_FEATURE_INDEX_LIST: u32 = iowr::<KvmMsrListHeader>(0x0a);
+/// Queries supported virtual Machine Check Exception capabilities (`u64`) on `/dev/kvm`.
+pub const KVM_X86_GET_MCE_CAP_SUPPORTED: u32 = ior::<u64>(0x9d);
 
 // --- VM-level ioctls (on vm_fd) ---
 
@@ -112,7 +114,7 @@ pub const KVM_SIGNAL_MSI: u32 = iow::<KvmMsi>(0xa5);
 
 // --- vCPU-level ioctls (on vcpu_fd) ---
 
-/// Enters guest execution until a userspace-visible exit or signal occurs (requires scalar `arg == 0`).
+/// Runs a vCPU (completing any pending operation and executing guest instructions until a userspace-visible exit, `immediate_exit` gate, or signal; requires scalar `arg == 0`).
 pub const KVM_RUN: u32 = io(0x80);
 /// Reads general-purpose registers, `rip`, and `rflags` (`KvmRegs`).
 pub const KVM_GET_REGS: u32 = ior::<KvmRegs>(0x81);
@@ -131,7 +133,7 @@ pub const KVM_INTERRUPT: u32 = iow::<KvmInterrupt>(0x86);
 pub const KVM_GET_MSRS: u32 = iowr::<KvmMsrsHeader>(0x88);
 /// Writes a batch of guest MSRs (`KvmMsrsHeader` + `KvmMsrEntry` array).
 pub const KVM_SET_MSRS: u32 = iow::<KvmMsrsHeader>(0x89);
-/// Configures the signal mask active during `KVM_RUN`.
+/// Configures the signal mask active during `KVM_RUN` (`KvmSignalMaskHeader` + `sigset_t`, or `arg == 0` to clear the custom mask).
 pub const KVM_SET_SIGNAL_MASK: u32 = iow::<KvmSignalMaskHeader>(0x8b);
 /// Reads legacy x87/SSE state (`KvmFpu`).
 pub const KVM_GET_FPU: u32 = ior::<KvmFpu>(0x8c);
@@ -157,9 +159,6 @@ pub const KVM_NMI: u32 = io(0x9a);
 pub const KVM_SET_GUEST_DEBUG: u32 = iow::<KvmGuestDebug>(0x9b);
 /// Configures virtual Machine Check Exception banks (`u64` `mcg_cap`).
 pub const KVM_X86_SETUP_MCE: u32 = iow::<u64>(0x9c);
-/// Queries supported virtual Machine Check Exception capabilities (`u64`);
-/// invoked on the `/dev/kvm` system fd.
-pub const KVM_X86_GET_MCE_CAP_SUPPORTED: u32 = ior::<u64>(0x9d);
 /// Injects a virtual Machine Check Exception (`KvmX86Mce`).
 pub const KVM_X86_SET_MCE: u32 = iow::<KvmX86Mce>(0x9e);
 /// Reads pending/injected exception, interrupt, NMI, and SIPI state (`KvmVcpuEvents`).
@@ -173,9 +172,9 @@ pub const KVM_SET_DEBUGREGS: u32 = iow::<KvmDebugregs>(0xa2);
 /// Selectively enables an optional capability (`KvmEnableCap`) on `vcpu_fd`,
 /// or on `vm_fd` when `KVM_CAP_ENABLE_CAP_VM` is advertised.
 pub const KVM_ENABLE_CAP: u32 = iow::<KvmEnableCap>(0xa3);
-/// Configures the guest virtual TSC frequency in kHz (passed as scalar `arg`).
+/// Configures the guest virtual TSC frequency in kHz (passed as scalar `arg` on `vcpu_fd`, or on `vm_fd` when `KVM_CAP_VM_TSC_CONTROL` is advertised).
 pub const KVM_SET_TSC_KHZ: u32 = io(0xa2);
-/// Queries the guest virtual TSC frequency in kHz (returned as positive `ioctl` result).
+/// Queries the guest virtual TSC frequency in kHz on `vcpu_fd` (returned as positive `ioctl` result).
 pub const KVM_GET_TSC_KHZ: u32 = io(0xa3);
 /// Reads the 4096-byte `XSAVE` area (`KvmXsave`).
 pub const KVM_GET_XSAVE: u32 = ior::<KvmXsave>(0xa4);

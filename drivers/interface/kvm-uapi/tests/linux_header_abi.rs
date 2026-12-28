@@ -143,8 +143,8 @@ fn all_ioctls() -> Vec<(IoctlScope, &'static str, u32, u32)> {
         (Vm, "KVM_GET_PIT2", KVM_GET_PIT2, 0x8070_ae9f),
         (Vm, "KVM_SET_PIT2", KVM_SET_PIT2, 0x4070_aea0),
         (Vm, "KVM_SIGNAL_MSI", KVM_SIGNAL_MSI, 0x4020_aea5),
-        // vCPU-level ioctls (vcpu_fd; KVM_ENABLE_CAP / KVM_SET_TSC_KHZ / KVM_GET_TSC_KHZ
-        // also apply to vm_fd when the corresponding capability is enabled)
+        // vCPU-level ioctls (vcpu_fd; KVM_ENABLE_CAP / KVM_SET_TSC_KHZ also apply
+        // to vm_fd when the corresponding VM capability is enabled)
         (Vcpu, "KVM_RUN", KVM_RUN, 0x0000_ae80),
         (Vcpu, "KVM_GET_REGS", KVM_GET_REGS, 0x8090_ae81),
         (Vcpu, "KVM_SET_REGS", KVM_SET_REGS, 0x4090_ae82),

@@ -24,7 +24,7 @@ pub const KVM_EXIT_DEBUG: u32 = 4;
 pub const KVM_EXIT_HLT: u32 = 5;
 /// Memory-mapped I/O read or write requiring userspace emulation (`KvmExitMmio`).
 pub const KVM_EXIT_MMIO: u32 = 6;
-/// Guest `RFLAGS.IF` opened while `request_interrupt_window` was active.
+/// Guest became ready to accept an external interrupt while `request_interrupt_window` was active.
 pub const KVM_EXIT_IRQ_WINDOW_OPEN: u32 = 7;
 /// Triple fault / guest shutdown reset request.
 pub const KVM_EXIT_SHUTDOWN: u32 = 8;
@@ -160,7 +160,7 @@ pub struct KvmRun {
     pub padding1: [u8; 6],
     /// `KVM_EXIT_*` reason populated by the kernel on exit.
     pub exit_reason: u32,
-    /// Non-zero when userspace irqchip mode (without in-kernel PIC) may inject an external interrupt immediately via `KVM_INTERRUPT`.
+    /// In userspace-irqchip mode, non-zero when an external interrupt may be injected immediately via `KVM_INTERRUPT` (always set to `1` by Linux when in-kernel irqchip is active).
     pub ready_for_interrupt_injection: u8,
     /// Snapshot of guest `RFLAGS.IF` (`1` if interrupts enabled, `0` otherwise).
     pub if_flag: u8,
@@ -245,12 +245,16 @@ pub struct KvmExitIo {
     pub size: u8,
     /// Target 16-bit x86 I/O port address.
     pub port: u16,
-    /// Number of datum repetitions (`1` for scalar `IN`/`OUT`, `>= 1` for `REP INS`/`OUTS`).
+    /// Number of `size`-byte items transferred in this exit (`1` for scalar PIO; `>= 1` for string PIO, bounded to the current PIO buffer / guest page batch).
     pub count: u32,
     /// Byte offset from the start of `KvmRun` to the PIO data buffer within
-    /// the `vcpu_fd` mapping (typically `KVM_PIO_PAGE_OFFSET * PAGE_SIZE`);
-    /// populated by the kernel on `KVM_EXIT_IO_OUT` exit and filled by
-    /// userspace before the next `KVM_RUN` when completing `KVM_EXIT_IO_IN`.
+    /// the `vcpu_fd` mapping (typically `KVM_PIO_PAGE_OFFSET * PAGE_SIZE`),
+    /// populated by the kernel on both `KVM_EXIT_IO_IN` and `KVM_EXIT_IO_OUT` exits.
+    ///
+    /// At that buffer offset (`size * count` bytes), the kernel writes the
+    /// outbound port data on `KVM_EXIT_IO_OUT`, whereas userspace fills the
+    /// inbound bytes before the next `KVM_RUN` to complete `KVM_EXIT_IO_IN`
+    /// using the device layer's saved I/O context.
     pub data_offset: u64,
 }
 
@@ -258,13 +262,15 @@ pub struct KvmExitIo {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct KvmExitMmio {
-    /// Guest physical address accessed by the faulted instruction.
+    /// Guest physical address of the current MMIO fragment.
     pub phys_addr: u64,
-    /// Little-endian data bytes (`data[..len]`, `1..=8` valid bytes): written
+    /// Little-endian fragment bytes (`data[..len]`, `1..=8` valid bytes): written
     /// by the kernel on MMIO write exit (`is_write == 1`) and supplied by
     /// userspace before the next `KVM_RUN` when completing an MMIO read (`is_write == 0`).
     pub data: [u8; 8],
-    /// Access width in bytes (`1`, `2`, `4`, or `8`).
+    /// Valid byte count of this MMIO exit fragment (`1..=8`); may be smaller
+    /// than the instruction's full access width when an access is split across
+    /// a page boundary (e.g. `3` + `1` bytes), and only `data[..len]` is read or written.
     pub len: u32,
     /// `1` for MMIO write, `0` for MMIO read.
     pub is_write: u8,
@@ -294,7 +300,7 @@ pub struct KvmExitDebug {
 pub struct KvmExitInternal {
     /// `KVM_INTERNAL_ERROR_*` classification.
     pub suberror: u32,
-    /// Number of valid elements in `data`.
+    /// Number of valid elements in `data` (populated when `KVM_CAP_INTERNAL_ERROR_DATA` is supported).
     pub ndata: u32,
     /// Diagnostic words describing the internal error.
     pub data: [u64; 16],
@@ -308,7 +314,7 @@ pub struct KvmExitSystemEvent {
     pub event_type: u32,
     /// Number of valid elements in `data`.
     pub ndata: u32,
-    /// Event flags and optional arguments.
+    /// Event flags (`data[0]`) and optional arguments.
     pub data: [u64; 16],
 }
 

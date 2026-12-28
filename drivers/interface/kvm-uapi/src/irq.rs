@@ -72,7 +72,7 @@ pub struct KvmPicState {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct KvmIoapicState {
-    /// Guest physical MMIO base address (`0xfec0_0000`).
+    /// Guest physical MMIO base address (typically `0xfec0_0000`).
     pub base_address: u64,
     /// Current `IOREGSEL` index register.
     pub ioregsel: u32,
@@ -161,7 +161,7 @@ pub struct KvmPitConfig {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct KvmPitChannelState {
-    /// Reload divisor (`1..=65536`).
+    /// Reload divisor (`1..=65536`, or `0` on input which encodes `65536`).
     pub count: u32,
     /// Latched counter value.
     pub latched_count: u16,
@@ -177,9 +177,9 @@ pub struct KvmPitChannelState {
     pub write_state: u8,
     /// Low byte latched awaiting high-byte write.
     pub write_latch: u8,
-    /// Access mode (`1` = LSB, `2` = MSB, `3` = LSB then MSB).
+    /// Access mode (`0` = unconfigured, `1` = LSB, `2` = MSB, `3` = LSB then MSB).
     pub rw_mode: u8,
-    /// Operating mode (`0..=5`).
+    /// Operating mode (`0..=5`, or `6..=7` hardware aliases for modes `2..=3`).
     pub mode: u8,
     /// Binary-coded decimal mode flag.
     pub bcd: u8,
@@ -343,7 +343,7 @@ pub struct KvmIoeventfd {
     pub datamatch: u64,
     /// Guest physical MMIO address or 16-bit PIO port number.
     pub addr: u64,
-    /// Access width in bytes (`0` matches any width, or `1, 2, 4, 8`).
+    /// Match write width in bytes (`1`, `2`, `4`, or `8`; `0` wildcards any write width when `KVM_CAP_IOEVENTFD_NO_LENGTH` is supported and `KVM_IOEVENTFD_FLAG_DATAMATCH` is clear).
     pub len: u32,
     /// Target `eventfd` file descriptor in the calling process.
     pub fd: i32,
