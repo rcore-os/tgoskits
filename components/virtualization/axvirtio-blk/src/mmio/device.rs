@@ -574,18 +574,6 @@ mod tests {
         configure_queue_from_registers(device, memory);
     }
 
-    fn wait_for_reset_status<B: BlockBackend, T: GuestMemoryAccessor + Clone>(
-        device: &VirtioMmioBlockDevice<B, T>,
-    ) {
-        for _ in 0..100_000 {
-            if device.get_status() == 0 {
-                return;
-            }
-            thread::yield_now();
-        }
-        panic!("MMIO reset did not publish status zero");
-    }
-
     #[test]
     fn unaligned_segment_completes_with_ioerr() {
         let (device, queue, mut memory) = fixture(513, 0);
@@ -853,21 +841,23 @@ mod tests {
         });
         entered.wait();
 
-        let reset_started = Arc::new(Barrier::new(2));
-        let reset_finished = Arc::new(AtomicBool::new(false));
         let reset_device = Arc::clone(&device);
-        let reset_started_thread = Arc::clone(&reset_started);
-        let reset_finished_thread = Arc::clone(&reset_finished);
+        let waiting = Arc::new(AtomicBool::new(false));
+        let signal = (thread::current(), Arc::clone(&waiting));
         let reset = thread::spawn(move || {
-            reset_started_thread.wait();
+            crate::host_lock_provider::NEXT_WAIT.set(Some(signal));
             let mut memory = TestMemory::new();
-            let event = write_register(&reset_device, &mut memory, vc::VIRTIO_MMIO_STATUS, 0);
-            reset_finished_thread.store(true, Ordering::Release);
-            event
+            write_register(&reset_device, &mut memory, vc::VIRTIO_MMIO_STATUS, 0)
         });
-        reset_started.wait();
-        wait_for_reset_status(&device);
-        assert!(!reset_finished.load(Ordering::Acquire));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !waiting.load(Ordering::Acquire) {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("reset did not block on the queue lease");
+            thread::park_timeout(remaining);
+        }
+        assert_eq!(device.get_status(), 0);
+        assert!(!reset.is_finished());
         assert_eq!(reset_calls.load(Ordering::Acquire), 0);
         assert!(
             blocked_under_lease.load(Ordering::Acquire),
@@ -883,7 +873,6 @@ mod tests {
             reset.join().expect("reset should finish after queue lease"),
             BlockDeviceEvent::Reset
         );
-        assert!(reset_finished.load(Ordering::Acquire));
         assert_eq!(device.get_status(), 0);
         assert_eq!(reset_calls.load(Ordering::Acquire), 1);
         assert_eq!(*device.pending_head.lock(), None);

@@ -254,6 +254,8 @@ fn run_loader_build(
     append_target_rustflags(&mut args, &plan);
     if release {
         args.push("--release".to_string());
+    } else {
+        crate::build::enable_dev_debuginfo(&mut args);
     }
     let mut command = StdCommand::new("cargo");
     command

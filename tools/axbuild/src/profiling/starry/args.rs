@@ -1,34 +1,21 @@
 use anyhow::bail;
-use ostool::build::config::Cargo;
+use ax_config::CommonConfig;
 
 use crate::starry::{ArgsPerf, PerfCallchain, PerfFormat};
 
-pub(crate) fn apply_perf_cargo_features(cargo: &mut Cargo, args: &ArgsPerf) {
+pub(crate) fn apply_perf_config(config: &mut CommonConfig, args: &ArgsPerf) {
     // `starry perf` is an explicit command selection. The package owns the complete feature
     // preset so axbuild only selects that declared command capability.
-    cargo.features.push("qperf".to_string());
+    config.features.push("qperf".to_string());
     if args.qperf_metrics {
-        cargo.features.push("qperf-metrics".to_string());
+        config.features.push("qperf-metrics".to_string());
     }
-    cargo.features.sort();
-    cargo.features.dedup();
     if perf_needs_debuginfo(args) {
-        cargo.env.insert("DWARF".to_string(), "y".to_string());
+        config.env.insert("DWARF".to_string(), "y".to_string());
     }
     if perf_needs_frame_pointers(args) {
-        cargo.env.insert("BACKTRACE".to_string(), "y".to_string());
+        config.env.insert("BACKTRACE".to_string(), "y".to_string());
     }
-    apply_perf_rustflags(cargo);
-}
-
-fn apply_perf_rustflags(cargo: &mut Cargo) {
-    let flags = crate::build::toolchain_rustflags(&cargo.env);
-    if flags.is_empty() {
-        return;
-    }
-
-    let flags = flags.iter().map(String::as_str).collect::<Vec<_>>();
-    crate::build::append_cargo_rustflags(cargo, &flags);
 }
 
 pub(crate) fn validate_args(args: &ArgsPerf) -> anyhow::Result<()> {
@@ -134,10 +121,12 @@ pub(crate) fn perf_needs_frame_pointers(args: &ArgsPerf) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
-    use ostool::build::config::Cargo;
+    use std::path::Path;
 
-    use super::{ArgsPerf, apply_perf_cargo_features};
+    use clap::Parser;
+
+    use super::{ArgsPerf, apply_perf_config};
+    use crate::{context::WorkspaceContext, starry};
 
     #[derive(Parser)]
     struct PerfTestCli {
@@ -147,43 +136,24 @@ mod tests {
 
     #[test]
     fn perf_rustflags_preserve_inline_target_linker_contract() {
-        let args = PerfTestCli::parse_from([
-            "perf-test",
-            "--perf-debuginfo",
-            "--perf-force-frame-pointers",
-        ])
-        .perf;
-        let mut cargo = Cargo {
-            target: "x86_64-unknown-none".into(),
-            package: "starry".into(),
-            args: vec![
-                "--config".into(),
-                concat!(
-                    "target.x86_64-unknown-none.rustflags=[",
-                    "\"-Crelocation-model=pic\", ",
-                    "\"-Clink-args=-Tlinker.x\"",
-                    "]"
-                )
-                .into(),
-            ],
-            ..Cargo::default()
-        };
-
-        apply_perf_cargo_features(&mut cargo, &args);
-
-        let rendered = cargo.args.join("\n");
-        assert!(rendered.contains("-Clink-args=-Tlinker.x"));
-        assert!(rendered.contains("-Cdebuginfo=2"));
-        assert!(rendered.contains("-Cforce-frame-pointers=yes"));
-        assert_eq!(
-            rendered
-                .matches("target.x86_64-unknown-none.rustflags=")
-                .count(),
-            1
-        );
-        assert!(
-            !cargo.env.contains_key("CARGO_ENCODED_RUSTFLAGS"),
-            "encoded rustflags would shadow the inline target linker contract"
-        );
+        let workspace = WorkspaceContext::discover(None).unwrap();
+        for (option, expected) in [
+            (None, "-Cdebuginfo=limited"),
+            (Some("--perf-debuginfo"), "-Cdebuginfo=2"),
+            (Some("--full-stack"), "-Cdebuginfo=2"),
+        ] {
+            let args = PerfTestCli::parse_from(["perf-test"].into_iter().chain(option)).perf;
+            let mut request =
+                starry::test_request(Path::new("unused.toml"), "x86_64", "x86_64-unknown-none");
+            apply_perf_config(&mut request.config.common, &args);
+            let cargo = starry::build::load_cargo_config(&request, &workspace).unwrap();
+            let rendered = cargo.args.join("\n");
+            assert!(rendered.contains("-Clink-args=-Tlinker.x"));
+            assert!(rendered.contains(expected), "{rendered}");
+            assert_eq!(rendered.matches("-Cdebuginfo=").count(), 1);
+            assert!(rendered.contains("-Cforce-frame-pointers=yes"));
+            assert_eq!(rendered.matches("rustflags=").count(), 1);
+            assert!(!cargo.env.contains_key("CARGO_ENCODED_RUSTFLAGS"));
+        }
     }
 }

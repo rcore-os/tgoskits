@@ -435,7 +435,7 @@ cargo xtask starry perf [options]
 | `--flamegraph-kind` | 火焰图格式：`svg`（默认）/`html`/`folded` |
 | `--full-stack` | 保留本构建可采集的最深栈 |
 | `--perf-callchain`（别名 `--callchain`） | 调用栈采集模式：支持 `leaf`、`fp`，当前不支持 `logical`。不指定时默认 `leaf`；指定 `--full-stack` 时有效模式为 `fp` |
-| `--perf-debuginfo` | 添加 DWARF 调试信息并保留符号 |
+| `--perf-debuginfo` | 从保留函数完整路径的 `limited` 切换到完整 DWARF。`--full-stack` 也会启用完整 DWARF |
 | `--perf-force-frame-pointers` | 强制帧指针以支持 FP 解栈 |
 | `--demangle` | 在 qperf-analyzer 中强制 Rust demangle |
 | `--no-truncate` | 火焰图中保留极小帧（min width 设为 0） |

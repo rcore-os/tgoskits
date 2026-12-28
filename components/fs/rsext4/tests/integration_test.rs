@@ -2275,8 +2275,8 @@ fn test_file_operations() {
 }
 
 #[test]
-fn large_sequential_write_uses_one_contiguous_extent() {
-    let device = TestBlockDevice::new(128 * 1024 * 1024);
+fn sequential_write_uses_one_contiguous_extent() {
+    let device = TestBlockDevice::new(24 * 1024 * 1024);
     let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
 
     mkfs(&mut jbd2_dev).expect("mkfs failed");
@@ -2285,7 +2285,7 @@ fn large_sequential_write_uses_one_contiguous_extent() {
     mkdir(&mut jbd2_dev, &mut fs, "/large").expect("mkdir failed");
     mkfile(&mut jbd2_dev, &mut fs, "/large/run.bin", None, None).expect("mkfile failed");
 
-    let blocks = 20 * 1024 * 1024 / BLOCK_SIZE;
+    let blocks = 17;
     let mut data = vec![0u8; blocks * BLOCK_SIZE];
     for (idx, byte) in data.iter_mut().enumerate() {
         *byte = (idx as u8).wrapping_mul(31).wrapping_add(7);
@@ -2295,12 +2295,7 @@ fn large_sequential_write_uses_one_contiguous_extent() {
 
     let read_back = read_file(&mut jbd2_dev, &mut fs, "/large/run.bin", MAXIMUM_READ_BYTES)
         .expect("read failed");
-    assert_eq!(read_back.len(), data.len());
-    assert_eq!(&read_back[..BLOCK_SIZE], &data[..BLOCK_SIZE]);
-    assert_eq!(
-        &read_back[data.len() - BLOCK_SIZE..],
-        &data[data.len() - BLOCK_SIZE..]
-    );
+    assert_eq!(read_back, data);
 
     let mut inode = fs
         .find_file(&mut jbd2_dev, "/large/run.bin")

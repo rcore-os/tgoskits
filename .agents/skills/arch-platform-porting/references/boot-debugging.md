@@ -872,6 +872,8 @@ AxVM 的 `vcpu_runtime` 在 `Jumping to main entry point` 后没有运行时输�
 
 ## QEMU 调试模式
 
+排查内核启动时，StarryOS 默认行号表支持源码定位。需要查看类型和变量时，用 `cargo xtask starry build --arch <arch> --debug` 生成完整调试信息。复现只出现在优化构建中的问题时，在 Build Config 的 `[env]` 中设置 `DWARF = "y"`，保持原优化级别。GDB 必须加载与本次启动匹配的 ELF。
+
 ### 测试资产 prebuild 的 system emulator
 
 无 qemu-user 时，`tools/axbuild` 使用 `LinuxQemuSpec` 选择目标

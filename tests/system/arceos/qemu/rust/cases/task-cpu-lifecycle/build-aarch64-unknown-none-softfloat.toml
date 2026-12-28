@@ -10,4 +10,4 @@ exclusive_cpu_pool = "3"
 
 [env]
 BACKTRACE = "y"
-DWARF = "y"
+CARGO_PROFILE_RELEASE_DEBUG = "line-tables-only"

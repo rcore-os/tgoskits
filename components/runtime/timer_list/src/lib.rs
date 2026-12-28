@@ -132,56 +132,32 @@ impl TimerEvent for TimerEventFn {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-
-    use super::{TimeValue, TimerEvent, TimerList};
+    use super::*;
 
     #[test]
-    fn test_timer_list() {
-        const EVENT_ORDER: &[usize; 4] = &[1, 4, 3, 0]; // timer 2 was canceled
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-
-        struct TestTimerEvent(usize, TimeValue);
-
-        impl TimerEvent for TestTimerEvent {
+    fn deadlines_expire_in_order_and_cancelled_events_never_fire() {
+        struct Event(Duration);
+        impl TimerEvent for Event {
             fn callback(self, now: TimeValue) {
-                let idx = COUNT.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(self.0, EVENT_ORDER[idx]);
-                println!(
-                    "timer {} expired at {:?}, delta = {:?}",
-                    self.0,
-                    now,
-                    now - self.1
-                );
+                assert!(now >= self.0);
             }
         }
 
-        let mut timer_list = TimerList::new();
-        let start_time = Instant::now();
-        let deadlines = [
-            Duration::new(3, 0),            // 3.0 sec
-            Duration::from_micros(500_000), // 0.5 sec
-            Duration::from_secs(4),         // 4.0 sec, canceled
-            Duration::new(2, 990_000_000),  // 2.99 sec
-            Duration::from_millis(1000),    // 1.0 sec,
-        ];
-
-        for (i, &ddl) in deadlines.iter().enumerate() {
-            timer_list.set(ddl, TestTimerEvent(i, ddl));
+        let mut timers = TimerList::new();
+        for at in [3000, 500, 4000, 2990, 1000] {
+            let deadline = Duration::from_millis(at);
+            timers.set(deadline, Event(deadline));
         }
-
-        while !timer_list.is_empty() {
-            let now = Instant::now().duration_since(start_time);
-            if now.as_secs() > 3 {
-                timer_list.cancel(|e| e.0 == 2);
-            }
-            while let Some((_deadline, event)) = timer_list.expire_one(now) {
-                event.callback(now);
-            }
-            std::thread::sleep(Duration::from_millis(10)); // sleep 10 ms
+        timers.cancel(|event| event.0 == Duration::from_secs(4));
+        assert_eq!(timers.next_deadline(), Some(Duration::from_millis(500)));
+        assert!(timers.expire_one(Duration::from_millis(499)).is_none());
+        for (now, expected) in [(500, 500), (2990, 1000), (2990, 2990), (3000, 3000)] {
+            let deadline = Duration::from_millis(expected);
+            let (due, event) = timers.expire_one(Duration::from_millis(now)).unwrap();
+            assert_eq!((due, event.0), (deadline, deadline));
+            event.callback(Duration::from_millis(now));
         }
-
-        assert_eq!(COUNT.load(Ordering::SeqCst), 4);
+        assert!(timers.is_empty());
+        assert!(timers.expire_one(Duration::MAX).is_none());
     }
 }

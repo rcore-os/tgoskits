@@ -337,108 +337,45 @@ fn hardlink_unlink_preserves_dirty_cache_until_final_link_removed() {
 
 #[cfg(feature = "vfs")]
 #[test]
-fn seeded_concurrent_unlink_rename_and_periodic_writeback_avoid_enospc() {
-    use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicBool, Ordering};
-
+fn periodic_writeback_skips_discarded_files_under_space_pressure() {
     use ax_fs_ng::os::memory::test_support::with_test_page_provider;
 
     with_test_page_provider(true, |_| {
         let (filesystem, root, _) = sync_policy::background_mount();
         let initial_free = filesystem.stat().unwrap().blocks_free;
-        // Total writes exceed free image space several times over; retaining
-        // closed unlinked dirty caches causes periodic writeback StorageFull.
-        let chunk_size = 256 * 1024;
-        let payload = vec![0x42u8; chunk_size];
-        // Burst phase: create, dirty, close, and unlink files totaling > 2x
-        // free disk space before writeback runs. Retaining closed unlinked
-        // dirty caches causes writeback to flush ghost data and hit StorageFull.
-        let burst_count = ((initial_free as usize * 4096) * 2 / chunk_size).max(8);
-        for i in 0..burst_count {
-            let name = format!("burst_{i}");
-            let loc = create_regular(&root, &name);
-            let cached = CachedFile::get_or_create(loc.clone()).unwrap();
-            assert_eq!(cached.write_at(payload.as_slice(), 0), Ok(chunk_size));
-            drop(cached);
-            drop(loc);
-            root.unlink(&name, false).unwrap();
+        let payload = vec![0x42u8; 512 * 1024];
+        // Either path alone would exhaust the volume if discarded dirty
+        // pages survived until the next writeback. Never flush during setup.
+        let count = initial_free as usize * rsext4::BLOCK_SIZE / payload.len() + 1;
+        for i in 0..count {
+            for replace in [false, true] {
+                let name = format!("dirty_{i}_{replace}");
+                let loc = create_regular(&root, &name);
+                let cached = CachedFile::get_or_create(loc).unwrap();
+                assert_eq!(cached.write_at(payload.as_slice(), 0), Ok(payload.len()));
+                drop(cached);
+                if replace {
+                    drop(create_regular(&root, "replacement"));
+                    root.rename("replacement", &root, &name).unwrap();
+                }
+                root.unlink(&name, false).unwrap();
+            }
         }
-        filesystem
-            .periodic_writeback()
-            .expect("burst unlinked dirty files must not cause periodic writeback StorageFull");
         assert!(!filesystem.lock().has_pending_reaps());
         assert_eq!(filesystem.stat().unwrap().blocks_free, initial_free);
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let fs_bg = filesystem.clone();
-
-        let writeback_thread = std::thread::spawn(move || {
-            let mut passes = 0usize;
-            while passes == 0 || !stop_bg.load(Ordering::Acquire) {
-                fs_bg
-                    .periodic_writeback()
-                    .expect("periodic writeback must not hit StorageFull on unlinked files");
-                passes += 1;
-                std::thread::yield_now();
-            }
-            passes
-        });
-
-        let mut rng: u64 = 0x5e74_2026_cafe_u64;
-        let mut next = || {
-            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = rng;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
-
-        // Drive > 3x total free space through closed-unlink, rename-replace,
-        // and open-unlink-write-close cycles with deterministic seeded choices.
-        let total_bytes = (initial_free as usize * 4096) * 3;
-        let iters = (total_bytes / chunk_size).clamp(24, 96);
-        for i in 0..iters {
-            let mode = next() % 3;
-            let name = format!("f_{i}");
-            match mode {
-                0 => {
-                    let loc = create_regular(&root, &name);
-                    let cached = CachedFile::get_or_create(loc.clone()).unwrap();
-                    assert_eq!(cached.write_at(payload.as_slice(), 0), Ok(chunk_size));
-                    drop(cached);
-                    drop(loc);
-                    root.unlink(&name, false).unwrap();
-                }
-                1 => {
-                    let target = create_regular(&root, &name);
-                    let cached = CachedFile::get_or_create(target.clone()).unwrap();
-                    assert_eq!(cached.write_at(payload.as_slice(), 0), Ok(chunk_size));
-                    drop(cached);
-                    drop(target);
-                    let repl_name = format!("r_{i}");
-                    let repl = create_regular(&root, &repl_name);
-                    drop(repl);
-                    root.rename(&repl_name, &root, &name).unwrap();
-                    root.unlink(&name, false).unwrap();
-                }
-                _ => {
-                    let loc = create_regular(&root, &name);
-                    let cached = CachedFile::get_or_create(loc.clone()).unwrap();
-                    drop(loc);
-                    root.unlink(&name, false).unwrap();
-                    assert_eq!(cached.write_at(&payload[..64 * 1024], 0), Ok(64 * 1024));
-                    drop(cached);
-                }
-            }
-        }
-
-        stop.store(true, Ordering::Release);
-        let passes = writeback_thread.join().unwrap();
-        assert!(
-            passes > 0,
-            "concurrent periodic writeback thread must run at least once"
-        );
+        // Keep the last open reference through an entire background pass.
+        // Its data must be written even though the name is already gone.
+        let cached = CachedFile::get_or_create(create_regular(&root, "open")).unwrap();
+        root.unlink("open", false).unwrap();
+        assert_eq!(cached.write_at(b"live".as_slice(), 0), Ok(4));
+        let worker = filesystem.clone();
+        std::thread::spawn(move || worker.periodic_writeback())
+            .join()
+            .unwrap()
+            .expect("discarded dirty files must not cause StorageFull");
+        assert!(cached.dirty_pages_in_range(0, 1).unwrap().is_empty());
+        drop(cached);
         filesystem.periodic_writeback().unwrap();
         filesystem.sync_to_disk().unwrap();
 

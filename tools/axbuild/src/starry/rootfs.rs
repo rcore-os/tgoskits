@@ -537,8 +537,8 @@ mod tests {
         assert!(qemu.args.iter().any(|arg| arg == "user,id=net0"));
     }
 
-    #[cfg(unix)]
-    mod managed_rootfs_image {
+    #[cfg(all(unix, feature = "host-image-tests"))]
+    mod image_tests {
         use std::{env, path::Path, process::Command};
 
         use sha2::{Digest, Sha256};

@@ -37,8 +37,12 @@ arceos-efi = [
 httpboot-protocol = { workspace = true }
 serde = { workspace = true, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
-sha2 = { version = "0.10", default-features = false }
+sha2.workspace = true
 thiserror = { workspace = true }
+
+# LLVM cannot lower the unoptimized SIMD backend on soft-float x86_64.
+[target.'cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))'.dependencies]
+sha2 = { workspace = true, features = ["force-soft"] }
 
 [target.'cfg(any(windows, unix))'.dependencies]
 anyhow = { workspace = true }

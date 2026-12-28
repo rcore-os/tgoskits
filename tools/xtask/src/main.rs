@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "linux")]
 mod foreground;
+#[cfg(any(windows, unix))]
+mod host_tests;
 #[cfg(target_os = "linux")]
 mod record;
 
@@ -61,6 +63,16 @@ async fn main() -> anyhow::Result<()> {
     let Some(command) = args.next() else {
         return axbuild::run().await;
     };
+    if let Some(name @ ("test-fs-images" | "test-boot-artifacts")) = command.to_str() {
+        anyhow::ensure!(args.next().is_none(), "usage: cargo xtask {name}");
+        let root = workspace_root_from(&std::env::current_dir()?)
+            .ok_or_else(|| anyhow::anyhow!("run {name} from the TGOSKits workspace"))?;
+        return if name == "test-fs-images" {
+            host_tests::filesystem_images(&root)
+        } else {
+            host_tests::boot_artifacts(&root)
+        };
+    }
     #[cfg(any(windows, unix))]
     if command == "platform" {
         let cwd = std::env::current_dir()?;

@@ -1,4 +1,4 @@
-//! A long-running journal workload: how often it rewrites the journal
+//! A small journal workload: how often it rewrites the journal
 //! superblock, and what a power cut around each rewrite leaves.
 //!
 //! Small transactions fill the journal ring several times over. Each time
@@ -15,30 +15,32 @@ use std::{
     rc::Rc,
 };
 
-use rsext4::{error::Ext4Result, *};
+use rsext4::{
+    checksum::jbd2_update_superblock_checksum, endian::DiskFormat, error::Ext4Result,
+    jbd2::jbdstruct::JournalSuperBlock, *,
+};
 
-const VOLUME_BYTES: usize = 32 << 20;
+const VOLUME_BYTES: usize = 22 << 20;
+/// Limit the usable ring within the allocated journal inode so that even
+/// a short sequence of real transactions exercises repeated checkpoints.
+/// A transaction can claim one third of the ring minus bookkeeping.
+/// This leaves room for the 39 credits reserved by file creation.
+const JOURNAL_BLOCKS: u32 = 192;
 /// The files the workload rewrites in turn.
-const FILES: u64 = 10;
+const FILES: u64 = 3;
 /// The write-and-sync steps of the workload.
-const STEPS: u64 = 3000;
+const STEPS: u64 = 144;
 /// Every this many steps, one file is removed and created again.
-const RECREATE_EVERY: u64 = 40;
+const RECREATE_EVERY: u64 = FILES * FILE_BLOCKS;
 /// The blocks of each file that the workload rewrites.
 const FILE_BLOCKS: u64 = 4;
 /// The most journal superblock writes allowed per fill of the journal ring,
 /// from mount to the last sync. Each due checkpoint empties the ring with
 /// one tail update, and the next commit records the new tail, so a fill
-/// costs about two writes besides those of mount: the workload makes 9 over
-/// 3 fills. Eight per fill leaves room for a policy that checkpoints
-/// somewhat earlier and still fails one that checkpoints for nearly every
-/// transaction, as a checkpoint of only the shortfall did with 2101 writes.
+/// costs about two writes besides those of mount. The bound allows earlier
+/// checkpoints but rejects moving the tail for nearly every transaction.
 const MAXIMUM_JOURNAL_SUPERBLOCK_WRITES_PER_RING_FILL: usize = 8;
-/// The most cut points the power-cut test mounts. It cuts around every
-/// journal superblock write, so its cuts grow with them: about 60 with a
-/// checkpoint of every committed transaction, over 8000 with a checkpoint of
-/// only the shortfall, which took about 35 minutes. Past this cap the test
-/// stops before mounting anything.
+/// Fail before replaying an excessive number of cuts if the policy regresses.
 const MAXIMUM_CUTS: usize = 200;
 
 /// The journal superblock magic and its two block types, version 1 and version 2.
@@ -267,6 +269,19 @@ fn recorded_workload(operations: &[Operation]) -> (Vec<u8>, Vec<Write>) {
         MkfsOptions::default(),
     )
     .unwrap();
+    {
+        let mut storage = device.0.borrow_mut();
+        let (blocks, _) = storage.bytes.as_chunks_mut::<BLOCK_SIZE>();
+        let block = blocks
+            .iter_mut()
+            .find(|block| is_journal_superblock(block.as_slice()))
+            .expect("fresh journal superblock");
+        let mut journal = JournalSuperBlock::decode_checked(block).unwrap();
+        assert!(journal.s_maxlen >= JOURNAL_BLOCKS);
+        journal.s_maxlen = JOURNAL_BLOCKS;
+        jbd2_update_superblock_checksum(&mut journal);
+        journal.to_disk_bytes(block);
+    }
     let pristine = device.0.borrow().bytes.clone();
     device.0.borrow_mut().log = Some(Vec::new());
     let storage = Rc::clone(&device.0);
@@ -340,7 +355,7 @@ fn journal_ring(log: &[Write]) -> Range<usize> {
 /// update, every prefix of its checkpoint, home blocks and the update
 /// itself. Elsewhere it takes a sparse sample.
 fn cut_points(log: &[Write]) -> Vec<usize> {
-    const SAMPLE_EVERY: usize = 1009;
+    const SAMPLE_EVERY: usize = 31;
     let ring = journal_ring(log);
     let mut cuts = BTreeSet::new();
     let mut last_log_write = 0;

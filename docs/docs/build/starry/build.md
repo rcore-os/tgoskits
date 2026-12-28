@@ -64,7 +64,7 @@ CLI `--smp` 覆盖配置或 Snapshot 中的 `max_cpu_num`。`FEATURES` 环境变
 - 保持无内核 TLS 的独立 `no_std` 镜像契约；
 - 固定 package 为 `starry`，并确保 Cargo 选择其 binary；
 - 写入 `AX_ARCH`、`AX_TARGET`，以及本次配置的日志、有效 runtime 参数和其他环境。
-- 默认追加 `-Cdebuginfo=2`、`-Cstrip=none` 和 `-Cforce-frame-pointers=yes`，保证每个 Starry ELF 都能生成带文件行号的 AXBT map；不需要在 Build Config 中设置 `BACKTRACE` 或 `DWARF`。
+- 默认使用 `-Cdebuginfo=line-tables-only`，保留符号表和帧指针。AXBT 从 ELF 符号表读取函数名，从行号表读取源码位置。使用 `--debug` 或在 Build Config 的 `[env]` 中设置 `DWARF = "y"` 可启用完整调试信息。
 
 共享基础配置的 `to_bin` 为 `false`。因此 `starry build` 的直接产物是 ELF；运行和部署阶段按 QEMU 或板卡配置决定是否转换。
 

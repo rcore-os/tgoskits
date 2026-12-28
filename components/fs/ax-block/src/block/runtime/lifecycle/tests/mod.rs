@@ -11,7 +11,6 @@ use std::{
     alloc::{alloc_zeroed, dealloc},
     sync::mpsc,
     thread,
-    time::Instant,
 };
 
 use dma_api::{
@@ -27,7 +26,10 @@ use rdif_block::{
 };
 
 use super::{device::create_cpu_channels, *};
-use crate::os::{BlockIrqOutcome, BlockIrqRegistrar, set_irq_registrar};
+use crate::{
+    block::runtime::test_progress::Progress,
+    os::{BlockIrqOutcome, BlockIrqRegistrar, set_irq_registrar},
+};
 
 mod async_submission;
 mod batching;
@@ -234,7 +236,7 @@ struct BatchingQueueCounters {
     submitted: AtomicUsize,
     completed: AtomicUsize,
     fua_submitted: AtomicUsize,
-    commits: AtomicUsize,
+    commits: Progress,
     largest_batch: AtomicUsize,
     peak_pending: AtomicUsize,
     /// Logical addresses accepted by the fake hardware queue.
@@ -352,7 +354,7 @@ impl HardwareQueue for BatchingReadQueue {
     }
 
     fn commit_submissions(&mut self) -> Result<(), BlkError> {
-        self.counters.commits.fetch_add(1, Ordering::AcqRel);
+        self.counters.commits.record();
         Ok(())
     }
 

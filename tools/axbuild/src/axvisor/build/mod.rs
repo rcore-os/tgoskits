@@ -94,6 +94,9 @@ fn to_cargo_config(
     // The std helper prepares the target, linker and MMU flags. Its generic
     // application feature forwarding assumes a direct ax-std dependency.
     cargo.features = features;
+    if request.debug {
+        crate::build::enable_dev_debuginfo(&mut cargo.args);
+    }
     patch_axvisor_cargo_config(&mut cargo, request);
     Ok(cargo)
 }

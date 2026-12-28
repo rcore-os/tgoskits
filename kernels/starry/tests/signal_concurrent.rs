@@ -1,9 +1,6 @@
 #![cfg(feature = "native-abi")]
 
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
+use std::thread;
 
 use ax_cpu::user::UserContext;
 use starry::user_abi::{SignalDisposition, SignalInfo, SignalOSAction, SignalSet, Signo};
@@ -11,22 +8,6 @@ use starry::user_abi::{SignalDisposition, SignalInfo, SignalOSAction, SignalSet,
 #[path = "signal/common/mod.rs"]
 mod common;
 use common::*;
-
-fn wait_until<F>(mut check: F) -> bool
-where
-    F: FnMut() -> bool,
-{
-    const TIMEOUT: Duration = Duration::from_millis(100);
-
-    let start = Instant::now();
-    while start.elapsed() < TIMEOUT {
-        if check() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    false
-}
 
 #[test]
 fn concurrent_send_signal() {
@@ -38,14 +19,13 @@ fn concurrent_send_signal() {
     thread::spawn({
         let thr = thr.clone();
         move || {
-            thread::sleep(Duration::from_millis(10));
             let _ = thr.send_signal(sig, false);
         }
-    });
+    })
+    .join()
+    .unwrap();
 
-    assert!(wait_until(
-        || thr.pending().has(signo) || proc.pending().has(signo)
-    ));
+    assert!(thr.pending().has(signo) || proc.pending().has(signo));
 }
 
 #[test]
@@ -64,31 +44,27 @@ fn concurrent_blocked() {
     thread::spawn({
         let thr = thr.clone();
         move || {
-            thread::sleep(Duration::from_millis(10));
             let _ = thr.send_signal(sig, false);
         }
-    });
+    })
+    .join()
+    .unwrap();
 
-    assert!(wait_until(|| thr.pending().has(signo)));
+    assert!(thr.pending().has(signo));
 
     thr.set_blocked(SignalSet::default());
     assert!(!thr.signal_blocked(signo));
 
     let mut uctx = UserContext::new(0, 0.into(), 0);
-    let res = wait_until(|| {
-        if let Some((si, _)) = thr.check_signals(
+    let (signal, _) = thr
+        .check_signals(
             &mut vm(),
             &mut uctx,
             None,
             starry::user_abi::SignalFpState::default,
-        ) {
-            assert_eq!(si.signo(), signo);
-            true
-        } else {
-            false
-        }
-    });
-    assert!(res);
+        )
+        .unwrap();
+    assert_eq!(signal.signo(), signo);
 }
 
 #[test]
@@ -126,10 +102,12 @@ fn concurrent_check_signals() {
             let _ = thr.send_signal(SignalInfo::new_user(Signo::SIGINT, 2, 2, 0), false);
             let _ = thr.send_signal(SignalInfo::new_user(Signo::SIGTERM, 3, 3, 0), false);
         }
-    });
+    })
+    .join()
+    .unwrap();
 
-    assert!(wait_until(|| thr.pending().has(Signo::SIGTERM)));
-    assert!(wait_until(|| thr.pending().has(Signo::SIGINT)));
+    assert!(thr.pending().has(Signo::SIGTERM));
+    assert!(thr.pending().has(Signo::SIGINT));
 
     prepare_restore_context(&mut uctx);
     thr.restore(&mut vm(), &mut uctx).unwrap();
@@ -137,15 +115,16 @@ fn concurrent_check_signals() {
     assert!(!thr.signal_blocked(Signo::SIGTERM));
 
     let mut delivered = SignalSet::default();
-    assert!(wait_until(|| {
-        if let Some((sig, _)) = thr.check_signals(
-            &mut vm(),
-            &mut uctx,
-            None,
-            starry::user_abi::SignalFpState::default,
-        ) {
-            delivered.add(sig.signo());
-        }
-        delivered.has(Signo::SIGINT) && delivered.has(Signo::SIGTERM)
-    }));
+    for _ in 0..2 {
+        let (sig, _) = thr
+            .check_signals(
+                &mut vm(),
+                &mut uctx,
+                None,
+                starry::user_abi::SignalFpState::default,
+            )
+            .unwrap();
+        delivered.add(sig.signo());
+    }
+    assert!(delivered.has(Signo::SIGINT) && delivered.has(Signo::SIGTERM));
 }

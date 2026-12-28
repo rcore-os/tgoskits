@@ -60,33 +60,33 @@ fn patch_starry_cargo_config_sets_environment() {
 }
 
 #[test]
-fn load_cargo_config_enables_target_symbolization_by_default() {
+fn symbolization_keeps_source_locations_and_respects_debug_requests() {
+    let workspace = workspace();
     let mut request = request(
         PathBuf::from("/tmp/.build.toml"),
         "x86_64",
         "x86_64-unknown-none",
     );
-    request.config.common = CommonConfig::default();
-    request.config.common.target = Some(request.target.clone());
-    request.runtime = ax_config::resolve_runtime(
-        request.config.common.max_cpu_num,
-        request.config.common.runtime,
-        &request.runtime_env,
-    )
-    .unwrap();
-
-    let cargo = load_cargo_config(&request, &workspace()).unwrap();
-    let flags = cargo
-        .args
-        .windows(2)
-        .find(|pair| pair[0] == "--config")
-        .map(|pair| pair[1].clone())
-        .or_else(|| cargo.env.get("CARGO_ENCODED_RUSTFLAGS").cloned())
-        .unwrap_or_default();
-
-    assert!(flags.contains("-Cdebuginfo=2"), "{flags}");
-    assert!(flags.contains("-Cstrip=none"), "{flags}");
-    assert!(flags.contains("-Cforce-frame-pointers=yes"), "{flags}");
+    for (debug, dwarf, expected) in [
+        (false, false, "-Cdebuginfo=line-tables-only"),
+        (true, false, "-Cdebuginfo=2"),
+        (false, true, "-Cdebuginfo=2"),
+    ] {
+        request.debug = debug;
+        if dwarf {
+            request.config.common.env.insert("DWARF".into(), "y".into());
+        }
+        let cargo = load_cargo_config(&request, &workspace).unwrap();
+        let flags = cargo
+            .env
+            .get("CARGO_ENCODED_RUSTFLAGS")
+            .cloned()
+            .unwrap_or_else(|| cargo.args.join(" "));
+        assert!(flags.contains(expected), "{flags}");
+        assert_eq!(flags.matches("-Cdebuginfo=").count(), 1, "{flags}");
+        assert!(flags.contains("-Cstrip=none"), "{flags}");
+        assert!(flags.contains("-Cforce-frame-pointers=yes"), "{flags}");
+    }
 }
 
 #[test]

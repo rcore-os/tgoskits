@@ -78,6 +78,9 @@ fn resolve_cargo_config_with_defaults(
             &mut files,
         )?
     };
+    if request.debug {
+        build::enable_dev_debuginfo(&mut cargo.args);
+    }
     cargo.env.insert("AX_BOOT_PRODUCT".into(), "ArceOS".into());
     cargo.to_bin |= to_bin;
     Ok((cargo, files))
@@ -101,6 +104,9 @@ pub(crate) fn load_c_app_cargo_config(
         build::BareKernelLinkMode::Default,
         request.runtime,
     )?;
+    if request.debug {
+        build::enable_dev_debuginfo(&mut cargo.args);
+    }
     cargo.env.insert("AX_BOOT_PRODUCT".into(), "ArceOS".into());
     cargo.to_bin = to_bin;
     Ok(cargo)

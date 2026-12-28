@@ -108,7 +108,7 @@ flowchart TD
 
 ### 单个 case 运行
 
-`qemu.rs::run_qemu_case()` 在 QEMU 运行前准备测试资产。启用 `BACKTRACE=y` 或 `DWARF=y` 的构建会生成 ELF 旁的 AXBT map；带 host-initramfs 的用例把 map 放入 `/symbols/kernel.axbt`，目标输出直接包含函数名和 `file:line`。map 尚未就绪时保留地址级回溯，测试只应断言目标实际输出的协议和符号字段。
+`qemu.rs::run_qemu_case()` 在 QEMU 运行前准备测试资产。Rust 测试用 `BACKTRACE = "y"` 保留帧指针，用 `CARGO_PROFILE_RELEASE_DEBUG = "line-tables-only"` 保留源码位置。构建器从最终 ELF 生成 AXBT map。带 host-initramfs 的用例把 map 放入 `/symbols/kernel.axbt`，目标输出直接包含函数名和 `file:line`。map 尚未就绪时保留地址级回溯，测试只应断言目标实际输出的协议和符号字段。
 
 1. **Host HTTP fixture**：若用例 QEMU TOML 声明了 `[host_http_server]`，启动 `HostHttpServerGuard`（见 [测试基础设施](../test_infra#10-host-http-fixture)）。
 2. **覆盖率**：`run_qemu_with_axtest_coverage()` 在启用 `AXTEST_COVERAGE` 时额外配置 QEMU monitor 和覆盖率正则。

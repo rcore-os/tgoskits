@@ -10,7 +10,7 @@ description: 使用 QEMU gdbstub 和 GDB/codelldb 调试 TGOSKits、ArceOS、Sta
 ## 调试前的边界
 
 1. 记录当前提交、目标架构、构建配置、内核 ELF 的绝对路径和 SHA-256。调试时加载与 QEMU 正在运行的同一份 ELF；不要把另一次构建的 DWARF 当作符号来源。
-2. 使用项目入口构建和运行（`cargo xtask ...`）。内核需要保留 DWARF；若 perf/debug 镜像启动失败，先用同一 rootfs 和 ESP 做普通 QEMU 验证，不能把调试工具失败误判为内核失败。
+2. 使用项目入口构建和运行（`cargo xtask ...`）。StarryOS 日常构建和 ArceOS Rust 测试默认保留行号表。需要查看类型和局部变量时使用 `--debug`，或在 Build Config 的 `[env]` 中设置 `DWARF = "y"` 保持 release 优化。若 perf/debug 镜像启动失败，先用同一 rootfs 和 ESP 做普通 QEMU 验证，不能把调试工具失败误判为内核失败。
 3. `-S` 会暂停所有 vCPU，只有需要在早期启动入口断点时才使用；普通运行用 `-s`，启动后再连接 GDB。退出时先 `detach`/`quit`，再以 QEMU 的退出命令结束实例。
 4. 只读定位优先。临时断点、Python 输出和 QEMU 参数不得进入产品代码；根因确认后删除临时调试标记。
 

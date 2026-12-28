@@ -12,3 +12,7 @@ license = "Apache-2.0"
 
 [dependencies]
 ax-linked-list-r4l = { workspace = true }
+
+[[bench]]
+name = "remove"
+harness = false

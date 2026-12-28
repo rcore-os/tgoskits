@@ -244,7 +244,7 @@ ax-task = { workspace = true }
 rand = { optional = true, version = "0.10", default-features = false, features = ["alloc", "chacha"] }
 ringbuf = { optional = true, workspace = true, features = ["alloc"] }
 scope-local = { optional = true, workspace = true }
-sha2 = { optional = true, version = "0.10", default-features = false }
+sha2 = { optional = true, workspace = true }
 slab = { workspace = true, optional = true }
 zeroize = { optional = true, workspace = true }
 strum = { workspace = true, features = ["derive"] }
@@ -297,6 +297,10 @@ required-features = ["axtest"]
 
 [package.metadata.axtest]
 runtime = "starry"
+
+# LLVM cannot lower the unoptimized SIMD backend on soft-float x86_64.
+[target.'cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))'.dependencies]
+sha2 = { optional = true, workspace = true, features = ["force-soft"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 num_enum = { optional = true, version = "0.7", default-features = false }

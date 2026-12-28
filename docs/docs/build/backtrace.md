@@ -27,8 +27,9 @@ BACKTRACE_END
 ```
 
 没有 map 时 `BT` 行只包含 `ip` 和 `fp`，不会阻塞错误处理。`BACKTRACE=y`
-仍负责保留帧指针；`DWARF=y` 只影响构建期 map 生成，不要求 target 在线
-解析 DWARF。
+仍负责保留帧指针；StarryOS 和 ArceOS Rust 测试默认用行号表生成带源码位置的 map。
+在 Build Config 的 `[env]` 中设置 `DWARF = "y"` 可保留完整调试信息。
+目标机只读取 map。
 
 ## 构建和打包
 

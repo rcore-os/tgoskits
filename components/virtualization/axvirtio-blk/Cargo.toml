@@ -24,6 +24,7 @@ log.workspace = true
 ax-sync = { workspace = true, features = ["context", "mutex"] }
 
 [dev-dependencies]
+axvirtio-common = { workspace = true, features = ["host-test"] }
 ax-memory-addr = { path = "../../memory/memory_addr" }
 ax-sync = { path = "../../sync/ax-sync", default-features = false, features = ["context", "mutex", "spin", "host-test"] }
 ax-crate-interface = { workspace = true }

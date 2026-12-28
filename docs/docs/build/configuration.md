@@ -217,7 +217,17 @@ ArceOS 默认 Rust app 和 Axvisor 使用 `into_prepared_base_cargo_config_with_
 5. 生成 `<target_directory>/axbuild/std-libs/` 下的占位库和 linker wrapper，避免宿主静态库污染内核链接。
 6. 设置对应的 musl `CC_*`、`AR_*`、`CFLAGS_*` 和 bindgen 参数；release profile 使用 `panic = "abort"` 且关闭 LTO。
 
-Build Config 中 `[env]` 的以下键会补充 Rust 工具链选项：
+#### 调试信息
+
+工作区的 `dev` 和继承它的 `test` 默认使用 `line-tables-only`，为宿主工具和测试保留回溯所需的文件名和行号。调试宿主工具时可用 `CARGO_PROFILE_DEV_DEBUG=2 cargo xtask --help` 重新编译。调试宿主测试时使用 `CARGO_PROFILE_TEST_DEBUG=2`。
+
+ArceOS、StarryOS、Axvisor 和 Axloader 的 `build --debug` 选择 dev 构建，并为目标程序启用完整调试信息。例如：
+
+```bash
+cargo xtask starry build --preset qemu-x86_64 --debug
+```
+
+要在保留优化的情况下检查内核类型和变量，可在 ArceOS、StarryOS 或 Axvisor 的 Build Config 中设置 `[env]` 下的 `DWARF = "y"`，再用原来的构建命令加载该配置。优化器仍可能消除部分变量。以下选项作用于目标构建：
 
 | 条件 | 追加 rustflags |
 | --- | --- |
