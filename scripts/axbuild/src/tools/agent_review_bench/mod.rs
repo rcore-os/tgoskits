@@ -73,6 +73,9 @@ pub(crate) struct RunArgs {
     /// Reuse the drafts from a pinned staged run and evaluate any added checks and the final review
     #[arg(long, requires = "staged", value_name = "RUN_DIR")]
     drafts_from: Option<PathBuf>,
+    /// Reuse all three checks added to the specified original drafts
+    #[arg(long, requires_all = ["drafts_from", "cross_check"], value_name = "RUN_DIR")]
+    checks_from: Option<PathBuf>,
     /// Timeout for each reviewer or grader invocation
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
     timeout_secs: u64,
@@ -138,6 +141,8 @@ struct RunSummary {
     cross_check: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     frozen_drafts: Option<stages::DraftOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frozen_checks: Option<stages::DraftOrigin>,
     reviewer: AgentConfiguration,
     grader: AgentConfiguration,
     timeout_secs: u64,
@@ -149,7 +154,7 @@ struct RunSummary {
     cases: Vec<CaseResult>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 struct AgentConfiguration {
     agent: String,
     profile: Option<String>,
@@ -264,7 +269,21 @@ async fn run_cases_with_runner(
     let source = args
         .drafts_from
         .as_ref()
-        .map(|path| stages::DraftSource::open(workspace_root.join(path), &inputs.versions))
+        .map(|path| stages::DraftSource::open(workspace_root.join(path), &inputs.versions, None))
+        .transpose()?;
+    let checks = args
+        .checks_from
+        .as_ref()
+        .map(|path| {
+            let original = source
+                .as_ref()
+                .context("--checks-from requires --drafts-from")?;
+            stages::DraftSource::open(
+                workspace_root.join(path),
+                &inputs.versions,
+                Some(&original.origin),
+            )
+        })
         .transpose()?;
     write_json(&output_dir.join("inputs.json"), &inputs.versions)?;
     let version = agent.version()?;
@@ -289,12 +308,14 @@ async fn run_cases_with_runner(
         let review_started = Instant::now();
         let telemetry = if args.staged {
             let frozen = source.as_ref().map(|s| s.for_case(case)).transpose()?;
+            let added = checks.as_ref().map(|s| s.for_case(case)).transpose()?;
             stages::review(
                 agent,
                 &sandbox,
                 &case_dir,
                 &options,
                 frozen.as_ref(),
+                added.as_ref(),
                 args.cross_check,
             )
             .await
@@ -350,6 +371,7 @@ async fn run_cases_with_runner(
         staged: args.staged,
         cross_check: args.cross_check,
         frozen_drafts: source.map(|s| s.origin),
+        frozen_checks: checks.map(|s| s.origin),
         reviewer: agent_configuration(agent, &version, &options),
         grader: agent_configuration(agent, &version, &grading),
         timeout_secs: args.timeout_secs,
@@ -828,17 +850,37 @@ mod tests {
         run_cases_with_runner(root, std::slice::from_ref(&case), extra, &agent)
             .await
             .unwrap();
+        let mut combined = args.clone();
+        combined.cross_check = true;
+        combined.checks_from = Some(checked.clone());
+        let verified = root.join("verified");
+        combined.output = Some(verified.clone());
+        run_cases_with_runner(root, std::slice::from_ref(&case), combined.clone(), &agent)
+            .await
+            .unwrap();
         fs::remove_file(program.with_extension("extra")).unwrap();
+        fs::write(checked.join(&case.id).join("stages/1/review.json"), "{}").unwrap();
+        combined.output = Some(root.join("different-input"));
+        let error = run_cases_with_runner(root, std::slice::from_ref(&case), combined, &agent)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("differs from original draft"));
+        let result = read_json::<serde_json::Value>(&verified.join("summary.json")).unwrap();
         let checked = read_json::<serde_json::Value>(&checked.join("summary.json")).unwrap();
+        assert_eq!(
+            result["frozen_checks"]["generated_at"],
+            checked["generated_at"]
+        );
+        assert_eq!(result["cases"][0]["telemetry"]["input_tokens"], 10);
         assert_eq!(checked["cross_check"], true);
         assert_eq!(checked["cases"][0]["telemetry"]["input_tokens"], 40);
         assert_eq!(checked["caught"], 0);
         let mut versions = Inputs::prepare(root, None).unwrap().versions;
-        assert!(stages::DraftSource::open(replay, &versions).is_err());
+        assert!(stages::DraftSource::open(replay, &versions, None).is_err());
         versions
             .references
             .insert("linux".into(), case.head.clone());
-        assert!(stages::DraftSource::open(output, &versions).is_err());
+        assert!(stages::DraftSource::open(output, &versions, None).is_err());
         let plan = artifacts.join("stages/plan.json");
         fs::write(&plan, "[]").unwrap();
         args.output = Some(root.join("different-plan"));
@@ -859,7 +901,7 @@ mod tests {
             calls
                 .matches("You are grading one offline code-review case")
                 .count(),
-            3
+            4
         );
     }
 
@@ -935,6 +977,7 @@ mod tests {
             staged: false,
             cross_check: false,
             drafts_from: None,
+            checks_from: None,
             timeout_secs: 30,
             min_recall: None,
             min_blocking_recall: None,

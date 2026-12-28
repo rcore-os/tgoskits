@@ -17,7 +17,7 @@ use super::sandbox::extract_snapshot;
 const SOURCE: &str = "AGENT_REVIEW_REF_";
 const REVISION: &str = "AGENT_REVIEW_REV_";
 
-#[derive(Debug, serde::Deserialize, Serialize)]
+#[derive(Debug, serde::Deserialize, Serialize, PartialEq)]
 pub(super) struct Versions {
     pub skills_commit: Option<String>,
     pub references: BTreeMap<String, String>,

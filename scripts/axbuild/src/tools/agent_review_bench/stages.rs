@@ -35,7 +35,7 @@ enum Task {
 
 // Read only provenance from the earlier run. Never pass scores, the earlier
 // final review, original file paths or the benchmark identity to the reviewer.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub(super) struct DraftOrigin {
     generated_at: String,
     inputs: Versions,
@@ -47,7 +47,8 @@ struct SourceRun {
     #[serde(flatten)]
     origin: DraftOrigin,
     staged: bool,
-    frozen_drafts: Option<serde::de::IgnoredAny>,
+    frozen_drafts: Option<DraftOrigin>,
+    frozen_checks: Option<serde::de::IgnoredAny>,
     cases: Vec<SourceCase>,
 }
 
@@ -65,11 +66,19 @@ pub(super) struct DraftSource {
 }
 
 impl DraftSource {
-    pub fn open(root: PathBuf, inputs: &Versions) -> anyhow::Result<Self> {
+    pub fn open(
+        root: PathBuf,
+        inputs: &Versions,
+        parent: Option<&DraftOrigin>,
+    ) -> anyhow::Result<Self> {
         let run: SourceRun = read_json(&root.join("summary.json"))?;
         ensure!(
-            run.staged && run.frozen_drafts.is_none() && run.origin.inputs.skills_commit.is_some(),
-            "--drafts-from requires a full staged run with pinned skills"
+            run.staged && run.origin.inputs.skills_commit.is_some() && run.frozen_checks.is_none(),
+            "expected a staged source with pinned skills and original checks"
+        );
+        ensure!(
+            run.frozen_drafts.as_ref() == parent,
+            "the recorded draft source does not match the requested run"
         );
         ensure!(
             run.origin.inputs.references == inputs.references,
@@ -123,6 +132,7 @@ pub(super) async fn review(
     case_dir: &Path,
     options: &AgentOptions,
     frozen: Option<&FrozenCase>,
+    checks: Option<&FrozenCase>,
     cross_check: bool,
 ) -> anyhow::Result<Telemetry> {
     let repo = sandbox.repo();
@@ -144,10 +154,7 @@ pub(super) async fn review(
             [Task::Concurrency, Task::Recovery, Task::Structure],
         );
     }
-    let reused = match frozen {
-        Some(source) => reusable_count(&plan, basic, &source.stages)?,
-        None => 0,
-    };
+    let mut replay = load_drafts(&plan, basic, frozen, checks)?.into_iter();
     let artifacts = case_dir.join("stages");
     fs::create_dir(&artifacts)?;
     write_json(&artifacts.join("plan.json"), &plan)?;
@@ -165,10 +172,7 @@ pub(super) async fn review(
     for (index, task) in plan.iter().enumerate() {
         let dir = artifacts.join((index + 1).to_string());
         fs::create_dir(&dir)?;
-        if let Some(source) = frozen
-            && index < reused
-        {
-            let draft = source.draft(index + 1)?;
+        if let Some(draft) = replay.next() {
             write_json(&dir.join("review.json"), &draft)?;
             drafts.push(draft);
             continue;
@@ -213,10 +217,19 @@ pub(super) async fn review(
 
 // The only allowed change to a frozen plan is appending all independent
 // checks before verification. Never drop or cherry-pick individual drafts.
-fn reusable_count(plan: &[Task], basic: usize, stages: &Path) -> anyhow::Result<usize> {
-    let original: Vec<Task> = read_json(&stages.join("plan.json"))?;
-    if original == plan {
-        return Ok(plan.len() - 1);
+fn load_drafts(
+    plan: &[Task],
+    basic: usize,
+    frozen: Option<&FrozenCase>,
+    checks: Option<&FrozenCase>,
+) -> anyhow::Result<Vec<ReviewOutput>> {
+    let Some(source) = frozen else {
+        ensure!(checks.is_none(), "missing original drafts");
+        return Ok(Vec::new());
+    };
+    let original: Vec<Task> = read_json(&source.stages.join("plan.json"))?;
+    if original == plan && checks.is_none() {
+        return (1..plan.len()).map(|i| source.draft(i)).collect();
     }
     ensure!(
         original.len() == basic + 1
@@ -224,7 +237,31 @@ fn reusable_count(plan: &[Task], basic: usize, stages: &Path) -> anyhow::Result<
             && original.last() == Some(&Task::Verify),
         "draft stage plan differs from the current patch"
     );
-    Ok(basic)
+    let mut drafts = (1..=basic)
+        .map(|i| source.draft(i))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if let Some(extra) = checks {
+        ensure!(
+            plan.len() > basic + 1
+                && read_json::<Vec<Task>>(&extra.stages.join("plan.json"))? == plan,
+            "cross-check stage plan differs from the requested plan"
+        );
+        for (index, draft) in drafts.iter().enumerate() {
+            let copy = extra
+                .stages
+                .join((index + 1).to_string())
+                .join("review.json");
+            ensure!(
+                read_json::<serde_json::Value>(&copy)? == serde_json::to_value(draft)?,
+                "cross-check input differs from original draft {}",
+                index + 1
+            );
+        }
+        for i in basic + 1..plan.len() {
+            drafts.push(extra.draft(i)?);
+        }
+    }
+    Ok(drafts)
 }
 
 fn plan(repo: &Path) -> anyhow::Result<Vec<Task>> {
