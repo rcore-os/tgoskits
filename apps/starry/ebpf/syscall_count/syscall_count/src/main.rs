@@ -39,6 +39,9 @@ async fn main() -> anyhow::Result<()> {
     // on x86_64, 64 on aarch64/riscv64/loongarch64); a probe filter that drops
     // this id turns the check below into a hard failure.
     let payload = b"syscall_count\n";
+    // SAFETY: `c"/dev/null"` is a NUL-terminated string literal with no
+    // interior NUL bytes, and the pointer stays valid for the duration of the
+    // call, so `libc::open` only reads a well-formed path.
     let null_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY) };
     if null_fd < 0 {
         anyhow::bail!(
@@ -46,8 +49,14 @@ async fn main() -> anyhow::Result<()> {
             std::io::Error::last_os_error()
         );
     }
+    // SAFETY: `null_fd` is a valid open descriptor: the `libc::open` call above
+    // succeeded and the fd has not been closed yet. `payload.as_ptr()` and
+    // `payload.len()` describe the same initialized, readable buffer, which is
+    // not moved or mutated and stays valid until the synchronous call returns.
     let written =
         unsafe { libc::syscall(libc::SYS_write, null_fd, payload.as_ptr(), payload.len()) };
+    // SAFETY: `null_fd` was opened by this function, is still valid because it
+    // has not been closed before, and is closed exactly once here.
     unsafe { libc::close(null_fd) };
     if written != payload.len() as libc::c_long {
         anyhow::bail!(
