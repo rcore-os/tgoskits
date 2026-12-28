@@ -8,7 +8,6 @@ license = "Apache-2.0"
 description = "Board-level I2C, I2S and GDMA primitives for ESP32-S31 audio"
 keywords = ["esp32s31", "audio", "i2s", "gdma", "no-std"]
 categories = ["embedded", "hardware-support", "no-std"]
-publish = false
 
 [[package.metadata.clippy.configurations]]
 name = "x86_64-none"
