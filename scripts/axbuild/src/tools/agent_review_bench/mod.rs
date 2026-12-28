@@ -64,7 +64,7 @@ pub(crate) struct RunArgs {
     /// Reasoning effort passed unchanged to the reviewer CLI
     #[arg(long, default_value = "high")]
     reasoning_effort: String,
-    /// Review local changes, integration and tests separately, then verify one final report
+    /// Check implementation, integration, design and tests separately, then verify one report
     #[arg(long)]
     staged: bool,
     /// Timeout for each reviewer or grader invocation
@@ -739,11 +739,11 @@ mod tests {
         assert_eq!(summary["staged"], true);
         assert_eq!(summary["caught"], 0);
         assert_eq!(summary["extra_findings"], 0);
-        assert_eq!(summary["cases"][0]["telemetry"]["input_tokens"], 40);
+        assert_eq!(summary["cases"][0]["telemetry"]["input_tokens"], 50);
         let calls = fs::read_to_string(format!("{}.args", program.display())).unwrap();
         assert_eq!(
             calls.matches("$review-single-pr offline-benchmark").count(),
-            4
+            5
         );
         assert_eq!(
             calls
@@ -752,7 +752,7 @@ mod tests {
             1
         );
         let artifacts = output.join(case.id);
-        for stage in 1..=3 {
+        for stage in 1..=4 {
             let draft =
                 read_json::<ReviewOutput>(&artifacts.join(format!("stages/{stage}/review.json")))
                     .unwrap();
@@ -865,7 +865,7 @@ elif [ -f .agent-review-context/stage.json ]; then
     test -z "$(git status --porcelain)"
     test ! -e known_findings.json
     if grep -q '"verify"' .agent-review-context/stage.json; then
-        test "$(grep -c draft-only .agent-review-context/drafts.json)" = 3
+        test "$(grep -c draft-only .agent-review-context/drafts.json)" = 4
         payload='{review}'
     else
         test ! -e .agent-review-context/drafts.json

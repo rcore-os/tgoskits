@@ -25,6 +25,7 @@ use super::{
 enum Task {
     Local { paths: Vec<String> },
     Integration,
+    Design,
     Tests,
     Verify,
 }
@@ -110,10 +111,8 @@ fn partition(numstat: &str) -> anyhow::Result<Vec<Task>> {
     // Keep each file intact. Bound the number of paid sessions even for large imports.
     const MAX_GROUPS: usize = 12;
     const GROUP_LINES: usize = 800;
-    const GROUP_FILES: usize = 10;
-    let mut tasks = Vec::new();
-    let mut paths = Vec::new();
-    let mut lines = 0;
+    const FILE_WEIGHT: usize = GROUP_LINES / 10;
+    let mut files = Vec::new();
     for record in numstat.split_terminator('\0') {
         let mut fields = record.splitn(3, '\t');
         let mut count = 0;
@@ -124,21 +123,32 @@ fn partition(numstat: &str) -> anyhow::Result<Vec<Task>> {
             }
         }
         let path = fields.next().context("missing change path")?;
-        if !paths.is_empty()
-            && tasks.len() + 1 < MAX_GROUPS
-            && (lines + count > GROUP_LINES || paths.len() == GROUP_FILES)
-        {
+        files.push((path, count.max(FILE_WEIGHT)));
+    }
+    ensure!(!files.is_empty(), "empty patch for staged review");
+
+    // Assign each file by the midpoint of its span in the cumulative weight.
+    // This keeps neighbours together and distributes excess work across all
+    // groups. A large indivisible file may span multiple empty buckets.
+    let weight = files.iter().map(|(_, size)| size).sum::<usize>();
+    let width = weight.div_ceil(MAX_GROUPS).max(GROUP_LINES);
+    let mut tasks = Vec::new();
+    let mut paths = Vec::new();
+    let mut offset = 0;
+    let mut previous = 0;
+    for (path, size) in files {
+        let bucket = (offset + size / 2) / width;
+        if bucket != previous && !paths.is_empty() {
             tasks.push(Task::Local {
                 paths: std::mem::take(&mut paths),
             });
-            lines = 0;
         }
         paths.push(path.to_owned());
-        lines += count;
+        previous = bucket;
+        offset += size;
     }
-    ensure!(!paths.is_empty(), "empty patch for staged review");
     tasks.push(Task::Local { paths });
-    tasks.extend([Task::Integration, Task::Tests, Task::Verify]);
+    tasks.extend([Task::Integration, Task::Design, Task::Tests, Task::Verify]);
     Ok(tasks)
 }
 
@@ -153,7 +163,7 @@ mod tests {
             stat.push_str(&format!("8\t900\tf{i}\0"));
         }
         let tasks = partition(&stat).unwrap();
-        assert_eq!(tasks.len(), 15);
+        assert_eq!(tasks.len(), 16);
         // Twenty equal-size large files fit in twelve buckets with at most two
         // large files per bucket. No tail bucket may absorb the whole remainder.
         for task in &tasks {
@@ -175,7 +185,10 @@ mod tests {
         assert_eq!(paths.len(), 22);
         assert_eq!(paths[1], "b\tc");
         assert_eq!(paths[21], "f19");
-        assert_eq!(tasks[12..], [Task::Integration, Task::Tests, Task::Verify]);
+        assert_eq!(
+            tasks[12..],
+            [Task::Integration, Task::Design, Task::Tests, Task::Verify]
+        );
         assert!(partition("").is_err());
         assert!(partition("1\t2\0").is_err());
     }
