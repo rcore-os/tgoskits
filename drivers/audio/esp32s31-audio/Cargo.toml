@@ -18,5 +18,12 @@ target = "x86_64-unknown-none"
 name = "riscv32imac-none"
 target = "riscv32imac-unknown-none-elf"
 
+[features]
+host-test = ["rdif-audio/host-test"]
+
 [dependencies]
+rdif-audio.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+rdif-audio = { workspace = true, features = ["host-test"] }

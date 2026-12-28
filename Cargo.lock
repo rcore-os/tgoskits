@@ -3837,6 +3837,7 @@ dependencies = [
 name = "esp32s31-audio"
 version = "0.1.0"
 dependencies = [
+ "rdif-audio",
  "thiserror 2.0.21",
 ]
 

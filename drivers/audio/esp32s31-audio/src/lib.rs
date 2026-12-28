@@ -4,6 +4,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+/// `rdif-audio` control/data adapter for the existing StarryOS `/dev/snd` path.
+pub mod rdif;
+
 /// Errors returned by the board-level audio primitives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -310,8 +313,8 @@ mod tests {
         let mut master = I2cMaster::new(lines, 0x18).unwrap();
         master.write_register(0x31, 0x60).unwrap();
         let lines = master.into_inner();
-        assert!(lines.events.iter().any(|event| *event == "sda=0"));
-        assert!(lines.events.iter().any(|event| *event == "scl=1"));
+        assert!(lines.events.contains(&"sda=0"));
+        assert!(lines.events.contains(&"scl=1"));
     }
 
     #[test]
