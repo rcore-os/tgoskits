@@ -577,4 +577,68 @@ mod tests {
             assert_eq!(root.metadata().unwrap().ctime, FileTime::ZERO);
         });
     }
+
+    #[test]
+    fn ramfs_rename_advances_source_inode_ctime() {
+        use core::{
+            sync::atomic::{AtomicU64, Ordering},
+            time::Duration,
+        };
+
+        use ax_fs_ng::os::memory::test_support::with_test_page_provider;
+        use axfs_ng_vfs::{FileTime, Mountpoint, VfsDomain};
+
+        static TEST_CLOCK_SECS: AtomicU64 = AtomicU64::new(0);
+        fn test_wall_clock() -> Duration {
+            Duration::from_secs(TEST_CLOCK_SECS.load(Ordering::Acquire))
+        }
+
+        with_test_page_provider(true, |_| {
+            let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o644), 10, 20);
+            TEST_CLOCK_SECS.store(100, Ordering::Release);
+            let (fs, _) = MemoryFs::create_with_clock(
+                &VfsDomain::new(),
+                MemoryKind::Ramfs,
+                resident_file,
+                Some(test_wall_clock),
+            );
+            let root = Mountpoint::new_root(&fs).root_location();
+
+            // Renaming a regular file advances its ctime while atime/mtime keep
+            // their values, matching Linux rename semantics.
+            root.create("alpha", CreateSpec::Regular, attr).unwrap();
+            TEST_CLOCK_SECS.store(150, Ordering::Release);
+            root.rename("alpha", &root, "beta").unwrap();
+            let renamed = root.lookup_no_follow("beta").unwrap().metadata().unwrap();
+            assert_eq!(renamed.ctime, FileTime::from_secs(150));
+            assert_eq!(renamed.mtime, FileTime::from_secs(100));
+            assert_eq!(renamed.atime, FileTime::from_secs(100));
+            assert!(matches!(
+                root.lookup_no_follow("alpha"),
+                Err(VfsError::NotFound)
+            ));
+
+            // Directory renames advance the moved directory inode's ctime too.
+            let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
+            let dir_created = dir.metadata().unwrap();
+            TEST_CLOCK_SECS.store(200, Ordering::Release);
+            root.rename("dir", &root, "renamed-dir").unwrap();
+            let dir_renamed = root
+                .lookup_no_follow("renamed-dir")
+                .unwrap()
+                .metadata()
+                .unwrap();
+            assert_eq!(dir_renamed.ctime, FileTime::from_secs(200));
+            assert_eq!(dir_renamed.mtime, dir_created.mtime);
+
+            // Replacing an existing destination still advances the moved
+            // source inode's ctime and preserves its older mtime.
+            root.create("victim", CreateSpec::Regular, attr).unwrap();
+            TEST_CLOCK_SECS.store(250, Ordering::Release);
+            root.rename("beta", &root, "victim").unwrap();
+            let replaced = root.lookup_no_follow("victim").unwrap().metadata().unwrap();
+            assert_eq!(replaced.ctime, FileTime::from_secs(250));
+            assert_eq!(replaced.mtime, FileTime::from_secs(100));
+        });
+    }
 }
