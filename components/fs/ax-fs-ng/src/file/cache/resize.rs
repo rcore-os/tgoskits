@@ -9,6 +9,7 @@ struct PreparedPageWrite {
     page_offset: usize,
     generation: u64,
     was_dirty: bool,
+    inserted: bool,
     original_data: Vec<u8>,
     zeroed_data: Vec<u8>,
 }
@@ -394,20 +395,63 @@ impl CacheIo {
         actual_len == expected.len()
     }
 
-    pub(super) fn zero_partial_page_locked(
+    // Layout, writeback and I/O exclusion cover both rollback and publication.
+    pub(super) fn grow_locked(
         &self,
-        file: &FileNode,
-        page_number: u32,
-        zero_start: usize,
-        zero_end: usize,
+        range: core::ops::Range<u64>,
+        commit: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<()> {
-        self.shared.ensure_writeback_owner_active()?;
-        self.with_page_or_insert(file, page_number, true, |page, _| {
-            page.data()[zero_start..zero_end].fill(0);
-            if !self.in_memory() {
-                page.mark_dirty();
+        let file = &self.file;
+        let old_len = self.shared.len();
+        let len = range.end;
+        let next_epoch = self.shared.prepare_mapping_epoch()?;
+        let tail = (old_len / PAGE_SIZE as u64) as u32;
+        let start = u64::from(tail) * PAGE_SIZE as u64;
+        // Only a gap needs zeroes. A contiguous write supplies all newly visible bytes.
+        let prepared = if range.start > old_len
+            && old_len != start
+            && (!self.in_memory() || self.is_page_cached(tail))
+        {
+            Some(self.prepare_zero_write_locked(
+                file,
+                tail,
+                (old_len - start) as usize,
+                PAGE_SIZE,
+                (len - start).min(PAGE_SIZE as u64) as usize,
+            )?)
+        } else {
+            None
+        };
+        if let Err(err) = self.resize_backing(len) {
+            let restored = self.restore_backing_length_after_error(file, old_len, old_len);
+            if let Some(page) = &prepared {
+                self.restore_prepared_cache(page, restored);
             }
-        })
+            return Err(err);
+        }
+        let persist = || {
+            if let Some(page) = &prepared {
+                self.persist_prepared_page(file, page)?;
+            }
+            commit()
+        };
+        if let Err(err) = persist() {
+            // Restore tail bytes before shrinking, since writing them can extend EOF.
+            let restored = prepared
+                .as_ref()
+                .is_none_or(|page| self.rollback_prepared_backing(file, page));
+            let length_restored = self.restore_backing_length_after_error(file, old_len, len);
+            if let Some(page) = &prepared {
+                self.restore_prepared_cache(page, restored && length_restored);
+            }
+            return Err(err);
+        }
+        self.shared.update_len_max(len);
+        self.shared.publish_mapping_epoch(next_epoch);
+        if let Some(page) = &prepared {
+            self.finish_prepared_page(page);
+        }
+        Ok(())
     }
 
     fn prepare_zero_write_locked(
@@ -435,8 +479,8 @@ impl CacheIo {
         zeroed_data
             .try_reserve_exact(zeroed_len)
             .map_err(|_| VfsError::NoMemory)?;
-        let (was_dirty, generation) =
-            self.with_page_or_insert(file, page_number, true, |page, _| {
+        let (was_dirty, generation, inserted) =
+            self.with_page_or_insert(file, page_number, true, |page, new| {
                 let was_dirty = page.dirty;
                 original_data.extend_from_slice(&page.data()[zero_start..zero_end]);
                 page.data()[zero_start..zero_end].fill(0);
@@ -445,13 +489,14 @@ impl CacheIo {
                 }
                 let generation = page.dirty_generation;
                 zeroed_data.extend_from_slice(&page.data()[zero_start..persist_end]);
-                (was_dirty, generation)
+                (was_dirty, generation, new)
             })?;
         Ok(PreparedPageWrite {
             page_number,
             page_offset: zero_start,
             generation,
             was_dirty,
+            inserted,
             original_data,
             zeroed_data,
         })
@@ -469,7 +514,7 @@ impl CacheIo {
         if self.in_memory() {
             return Ok(());
         }
-        if file.writeback_at(&prepared.zeroed_data, Self::prepared_offset(prepared))?
+        if file.write_at(&prepared.zeroed_data, Self::prepared_offset(prepared))?
             != prepared.zeroed_data.len()
         {
             return Err(VfsError::Io);
@@ -492,6 +537,19 @@ impl CacheIo {
 
     fn restore_prepared_cache(&self, prepared: &PreparedPageWrite, backing_restored: bool) {
         let mut guard = self.shared.page_cache.lock();
+        if backing_restored
+            && prepared.inserted
+            && guard
+                .get(&prepared.page_number)
+                .is_some_and(|page| page.pins == 0 && page.dirty_generation == prepared.generation)
+        {
+            let retired = guard.pop(&prepared.page_number);
+            drop(guard);
+            if let Some(page) = retired {
+                page.retire_invalidated();
+            }
+            return;
+        }
         if let Some(mut page) = guard.get_mut(&prepared.page_number)
             && page.dirty_generation == prepared.generation
         {
@@ -507,7 +565,7 @@ impl CacheIo {
             return true;
         }
         let original_backing_data = &prepared.original_data[..prepared.zeroed_data.len()];
-        match file.writeback_at(original_backing_data, Self::prepared_offset(prepared)) {
+        match file.write_at(original_backing_data, Self::prepared_offset(prepared)) {
             Ok(written) if written == original_backing_data.len() => true,
             Ok(_) => {
                 warn!("short write while rolling back a failed cached-file resize");
@@ -590,7 +648,16 @@ impl CacheIo {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.set_len_with_commit(len, || Ok(()))
+    }
+
+    pub(super) fn set_len_with_commit(
+        &self,
+        len: u64,
+        commit: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        self.shared.ensure_writeback_owner_active()?;
         let file = &self.file;
         loop {
             let observed_len = self.shared.len();
@@ -680,60 +747,7 @@ impl CacheIo {
             }
 
             if old_len < len {
-                let Some(next_epoch) = prepared_epoch else {
-                    drop(io);
-                    if let Some(retired) = retired_pages.take() {
-                        retired.restore(self);
-                    }
-                    return Err(VfsError::BadState);
-                };
-                let prepared = if let Some(page_number) = affected_page {
-                    let page_start = u64::from(page_number) * PAGE_SIZE as u64;
-                    let old_page_offset = (old_len - page_start) as usize;
-                    let new_page_offset = (len - page_start).min(PAGE_SIZE as u64) as usize;
-                    match self.prepare_zero_write_locked(
-                        file,
-                        page_number,
-                        old_page_offset,
-                        PAGE_SIZE,
-                        new_page_offset,
-                    ) {
-                        Ok(prepared) => Some(prepared),
-                        Err(error) => {
-                            drop(io);
-                            return Err(error);
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                if let Err(err) = self.resize_backing(len) {
-                    let length_restored =
-                        self.restore_backing_length_after_error(file, old_len, old_len);
-                    if length_restored && let Some(prepared) = prepared.as_ref() {
-                        self.restore_prepared_cache(prepared, true);
-                    }
-                    drop(io);
-                    return Err(err);
-                }
-                if let Some(prepared) = prepared.as_ref()
-                    && let Err(err) = self.persist_prepared_page(file, prepared)
-                {
-                    if self.restore_backing_length_after_error(file, old_len, len) {
-                        self.restore_prepared_cache(prepared, true);
-                    }
-                    drop(io);
-                    return Err(err);
-                }
-
-                self.shared.set_len(len);
-                self.shared.publish_mapping_epoch(next_epoch);
-                if let Some(prepared) = prepared.as_ref() {
-                    self.finish_prepared_page(prepared);
-                }
-                drop(io);
-                return Ok(());
+                return self.grow_locked(len..len, commit);
             }
 
             if len < old_len {
@@ -811,13 +825,15 @@ impl CacheIo {
                 if let Some(retired) = retired_pages {
                     retired.retire_invalidated();
                 }
-                return Ok(());
+                // The backing shrink is irreversible. Retire the old frames
+                // even if publishing the logical modification fails.
+                return commit();
             }
 
             self.resize_backing(len)?;
             self.shared.set_len(len);
             drop(io);
-            return Ok(());
+            return commit();
         }
     }
 }

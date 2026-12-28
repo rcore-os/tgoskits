@@ -4,10 +4,12 @@ use core::io::BorrowedCursor;
 
 use ax_io::prelude::*;
 use axfs_ng_vfs::{
-    FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, Location, NodeFlags, NodeType,
-    PreallocationMode, RegularFileOps, VfsError, VfsResult, WritebackPolicy,
+    AccessPolicy, AllowAllPolicy, FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation,
+    Location, NodeFlags, NodeType, PreallocationMode, RegularFileOps, VfsError, VfsResult,
+    WritebackPolicy,
 };
 
+use super::apply_file_modified_metadata;
 use crate::{file::cache::CachedFile, io_error_to_vfs_error, vfs_error_to_io_error};
 
 /// Bounds the kernel copy of one write to a packet node.
@@ -235,24 +237,53 @@ impl FileBackend {
 
     /// Writes `src` to the file at `offset`.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        match self {
-            Self::Cached(cached) => cached.write_at_with_completion(src, offset, |written| {
-                Self::finish_cached_write(cached, written)
-            }),
-            Self::Direct(location) => Self::write_direct(location, src, offset),
-            Self::OpenedRegular { operations, .. } => Self::write_direct(operations, src, offset),
-            Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
-        }
+        self.write_at_with_policy(src, offset, &AllowAllPolicy)
     }
 
-    fn write_direct(
-        io: &dyn OpenedFileIo,
-        mut src: impl Read + IoBuf,
-        mut offset: u64,
+    /// Like [`Self::write_at`] with the caller's content modification policy.
+    pub fn write_at_with_policy(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<usize> {
+        self.write_at_inner(src, offset, || {
+            apply_file_modified_metadata(self.location(), policy)
+        })
+    }
+
+    /// Storage I/O for layered files whose outer inode owns logical metadata.
+    pub fn write_storage_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        self.write_at_inner(src, offset, || Ok(()))
+    }
+
+    fn write_at_inner(
+        &self,
+        src: impl Read + IoBuf,
+        offset: u64,
+        modified: impl Fn() -> VfsResult<()>,
+    ) -> VfsResult<usize> {
+        let io: &dyn OpenedFileIo = match self {
+            Self::Cached(cached) => {
+                return cached
+                    .write_with_completion(src, Some(offset), modified, |written| {
+                        Self::finish_cached_write(cached, written)
+                    })
+                    .map(|(n, _)| n);
+            }
+            Self::Direct(location) => location,
+            Self::OpenedRegular { operations, .. } => operations,
+            Self::Opened { io, .. } => io.as_ref(),
+        };
+        let mut src = src;
+        let mut offset = offset;
         if io.flags().contains(NodeFlags::PACKET) {
             let record = Self::stage_record(src)?;
-            return io.write_at(&record, offset);
+            let written = io.write_at(&record, offset)?;
+            if written != 0 {
+                modified()?;
+            }
+            return Ok(written);
         }
         let mut total = 0;
         let mut buf = [0; ax_io::DEFAULT_BUF_SIZE];
@@ -271,6 +302,9 @@ impl FileBackend {
                 };
                 if written == 0 {
                     return Ok(total);
+                }
+                if total == 0 {
+                    modified()?;
                 }
                 offset += written as u64;
                 total += written;
@@ -293,53 +327,54 @@ impl FileBackend {
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        match self {
-            Self::Cached(cached) => cached
-                .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
-            Self::Opened { io, .. } => Self::append_direct(io.as_ref(), src, |buf| io.append(buf)),
-            Self::Direct(_) | Self::OpenedRegular { .. } => {
-                let operations = self.regular_operations()?;
-                let ops = operations.inner().as_ref();
-                Self::append_staged(
-                    src,
-                    ops.flags().contains(NodeFlags::PACKET),
-                    || ops.len(),
-                    |buf| RegularFileOps::append(ops, buf),
-                )
-            }
-        }
+        self.append_with_policy(src, &AllowAllPolicy)
     }
 
-    /// Appends `src` through an opened I/O provider.
-    fn append_direct(
-        io: &dyn OpenedFileIo,
+    /// Like [`Self::append`] with the caller's content modification policy.
+    pub(super) fn append_with_policy(
+        &self,
         src: impl Read + IoBuf,
-        append: impl FnMut(&[u8]) -> VfsResult<(usize, u64)>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<(usize, u64)> {
-        Self::append_staged(
-            src,
-            io.flags().contains(NodeFlags::PACKET),
-            || io.len(),
-            append,
-        )
+        self.append_inner(src, || {
+            apply_file_modified_metadata(self.location(), policy)
+        })
     }
 
-    /// Appends `src` through `append`, staging whole records for packet files.
-    ///
-    /// `packet` selects the record-staging rule, `end` reports the file length
-    /// before the first append, and `append` performs one append step. The
-    /// returned end offset is the one reported by the last successful append.
-    fn append_staged(
-        mut src: impl Read + IoBuf,
-        packet: bool,
-        end: impl FnOnce() -> VfsResult<u64>,
-        mut append: impl FnMut(&[u8]) -> VfsResult<(usize, u64)>,
+    /// Storage I/O for layered files whose outer inode owns logical metadata.
+    pub fn append_storage(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        self.append_inner(src, || Ok(()))
+    }
+
+    fn append_inner(
+        &self,
+        src: impl Read + IoBuf,
+        modified: impl Fn() -> VfsResult<()>,
     ) -> VfsResult<(usize, u64)> {
-        if packet {
+        let io: &dyn OpenedFileIo = match self {
+            Self::Cached(cached) => {
+                return cached.write_with_completion(src, None, modified, |written| {
+                    Self::finish_cached_write(cached, written)
+                });
+            }
+            Self::Opened { io, .. } => io.as_ref(),
+            Self::Direct(_) | Self::OpenedRegular { .. } => self.regular_operations()?,
+        };
+        let mut appended = false;
+        let mut append = |buf: &[u8]| {
+            let result = io.append(buf)?;
+            if !appended && result.0 != 0 {
+                modified()?;
+                appended = true;
+            }
+            Ok(result)
+        };
+        if io.flags().contains(NodeFlags::PACKET) {
             return append(&Self::stage_record(src)?);
         }
+        let mut src = src;
         let mut total = 0;
-        let mut end = end()?;
+        let mut end = io.len()?;
         while src.remaining() > 0 {
             let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
             let written = match src
@@ -406,8 +441,22 @@ impl FileBackend {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.set_len_with_policy(len, &AllowAllPolicy)
+    }
+
+    /// Resizes with the caller's content modification policy.
+    pub fn set_len_with_policy(&self, len: u64, policy: &dyn AccessPolicy) -> VfsResult<()> {
+        if let Self::Cached(cached) = self {
+            return cached.set_len_with_policy(len, policy);
+        }
+        self.set_len_storage(len)?;
+        apply_file_modified_metadata(self.location(), policy)
+    }
+
+    /// Resizes storage for a layered file whose outer inode owns metadata.
+    pub fn set_len_storage(&self, len: u64) -> VfsResult<()> {
         match self {
-            Self::Cached(cached) => cached.set_len(len),
+            Self::Cached(cached) => crate::file::CacheIo::set_len(cached, len),
             Self::Direct(loc) => loc.entry().as_file()?.set_len(len),
             Self::OpenedRegular { operations, .. } => {
                 RegularFileOps::set_len(operations.inner().as_ref(), len)

@@ -333,15 +333,21 @@ impl RegularFileOps for OverlayFile {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        open_write(self.ensure_upper()?)?.write_at(buf, offset)
+        open_write(self.ensure_upper()?)?
+            .backend()?
+            .write_storage_at(buf, offset)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        open_write(self.ensure_upper()?)?.backend()?.append(buf)
+        open_write(self.ensure_upper()?)?
+            .backend()?
+            .append_storage(buf)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        open_write(self.ensure_upper()?)?.set_len(len)
+        open_write(self.ensure_upper()?)?
+            .backend()?
+            .set_len_storage(len)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {

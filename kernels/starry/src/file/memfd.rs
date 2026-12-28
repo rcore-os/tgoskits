@@ -291,7 +291,9 @@ impl Memfd {
         if n == 0 {
             return Ok(0);
         }
-        Ok(writer.write_at_current(&buf[..n])?)
+        Ok(crate::syscall::with_current_cred_policy(|policy| {
+            writer.write_at_current_with_policy(&buf[..n], policy)
+        })?)
     }
 
     /// Wraps a fresh open description without copying inode state.
@@ -331,18 +333,21 @@ impl Memfd {
 
     /// Called after the VFS has admitted the resolved inode and writer lease.
     /// Procfs magic links and direct opens use the same truncation transaction.
-    pub(crate) fn truncate_on_open(backend: &FileBackend) -> VfsResult<()> {
+    pub(crate) fn truncate_on_open(
+        backend: &FileBackend,
+        policy: &dyn axfs_ng_vfs::AccessPolicy,
+    ) -> VfsResult<()> {
         let inode = backend
             .location()
             .user_data()
             .get::<MemfdRef>()
             .map(|s| s.0.clone());
         let Some(inode) = inode else {
-            return backend.set_len(0);
+            return backend.set_len_with_policy(0, policy);
         };
         let _guard = inode.truncate_mtx.lock();
         inode.check_truncate(backend.location().len()?, 0)?;
-        backend.set_len(0)
+        backend.set_len_with_policy(0, policy)
     }
 
     /// Seal-aware `ftruncate`. Holds `truncate_mtx` across the length
@@ -357,10 +362,9 @@ impl Memfd {
         let _guard = self.inode.truncate_mtx.lock();
         let current_len = self.inner.inner().backend()?.location().len()?;
         self.inode.check_truncate(current_len, new_len)?;
-        self.inner
-            .inner()
-            .access(FileFlags::WRITE)?
-            .set_len(new_len)?;
+        crate::syscall::with_current_cred_policy(|policy| {
+            self.inner.inner().set_len_with_policy(new_len, policy)
+        })?;
         Ok(())
     }
 
@@ -377,6 +381,17 @@ impl Memfd {
     /// the unsealed fast path could escape into a write that grows
     /// the file after the seal landed.
     pub fn write_at(&self, data: &[u8], offset: u64) -> StarryResult<usize> {
+        crate::syscall::with_current_cred_policy(|policy| {
+            self.write_at_with_policy(data, offset, policy)
+        })
+    }
+
+    pub(crate) fn write_at_with_policy(
+        &self,
+        data: &[u8],
+        offset: u64,
+        policy: &dyn axfs_ng_vfs::AccessPolicy,
+    ) -> StarryResult<usize> {
         self.inner.validate_write_access()?;
         // Zero-length pwrite/pwritev succeeds unconditionally on Linux,
         // even on a sealed memfd, and does not advance the file size.
@@ -393,7 +408,7 @@ impl Memfd {
             return Err(StarryError::OperationNotPermitted);
         }
         if seals & F_SEAL_GROW == 0 {
-            return Ok(f.write_at(data, offset)?);
+            return Ok(f.write_at_with_policy(data, offset, policy)?);
         }
         // F_SEAL_GROW Linux semantics (verified against memfd_create +
         // F_ADD_SEALS(F_SEAL_GROW) on a stock host):
@@ -409,7 +424,7 @@ impl Memfd {
         if writable == 0 {
             return Err(StarryError::OperationNotPermitted);
         }
-        Ok(f.write_at(&data[..writable], offset)?)
+        Ok(f.write_at_with_policy(&data[..writable], offset, policy)?)
     }
 }
 

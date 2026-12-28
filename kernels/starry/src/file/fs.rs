@@ -382,9 +382,11 @@ impl File {
         } else {
             None
         };
-        let mut write = |src: &mut IoSrc| match cursor.as_deref_mut() {
-            Some(writer) => writer.write(src),
-            None => inner.write(src),
+        let mut write = |src: &mut IoSrc| {
+            crate::syscall::with_current_cred_policy(|policy| match cursor.as_deref_mut() {
+                Some(writer) => writer.write_with_policy(src, policy),
+                None => inner.write_with_policy(src, policy),
+            })
         };
         let result: StarryResult<usize> = if likely(self.is_blocking()) {
             Ok(write(src)?)

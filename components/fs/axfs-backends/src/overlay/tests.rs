@@ -1703,3 +1703,51 @@ fn lower_hard_links_in_distinct_directories_share_copy_up_but_not_bindings() {
     assert!(right.lookup_no_follow("moved").unwrap().ptr_eq(&alias));
     assert!(left.lookup_no_follow("file").unwrap().ptr_eq(&original));
 }
+
+#[test]
+fn overlay_storage_preserves_the_outer_writers_setid_policy() {
+    use axfs_ng_vfs::{AccessPolicy, FileTime, Metadata};
+
+    struct Preserve;
+    impl AccessPolicy for Preserve {
+        fn mode_after_content_modification(&self, _: &Metadata) -> Option<NodePermission> {
+            None
+        }
+        fn check_access(&self, _: &Location, _: NodePermission) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+        fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+            Ok(())
+        }
+    }
+
+    let _pages = lock_test_page_provider();
+    let fs = seeded_overlay(&[], &[("input", b"old")], false).unwrap();
+    let root = Mountpoint::new_root(&fs).root_location();
+    let entry = root.lookup_no_follow("input").unwrap();
+    let upper = backing_entry(entry.entry()).unwrap();
+    let file = open_write(entry.clone()).unwrap();
+    let old = FileTime::new(-1, 0).unwrap();
+    for truncate in [false, true] {
+        entry
+            .update_metadata(MetadataUpdate {
+                mode: Some(NodePermission::from_bits_truncate(0o6755)),
+                mtime: Some(old),
+                ctime: Some(old),
+                ..Default::default()
+            })
+            .unwrap();
+        if truncate {
+            file.set_len_with_policy(1, &Preserve).unwrap();
+        } else {
+            assert_eq!(file.write_with_policy(&b"new"[..], &Preserve).unwrap(), 3);
+        }
+        for meta in [entry.metadata().unwrap(), upper.metadata().unwrap()] {
+            assert_eq!(meta.mode.bits(), 0o6755);
+            assert!(meta.mtime > old && meta.mtime == meta.ctime);
+        }
+    }
+}

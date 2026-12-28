@@ -241,7 +241,6 @@ impl Ext4Filesystem {
         inode: InodeNumber,
         offset: u64,
         bytes: &[u8],
-        writeback: bool,
     ) -> Ext4Result<()> {
         let _commit = self.writeback.gate.lock();
         self.sync_with_commit_gate(CheckpointPolicy::Drain)?;
@@ -250,11 +249,9 @@ impl Ext4Filesystem {
             state.ext4.disable_background_writeback()?;
         }
         state.dirty = true;
-        let result = if writeback {
-            state.ext4.writeback_inode(inode, offset, bytes)
-        } else {
-            state.ext4.write_inode(inode, offset, bytes)
-        };
+        let result = state
+            .ext4
+            .write_inode_without_timestamps(inode, offset, bytes);
         if self.writeback.enabled {
             // Re-enable without another mount-time sync. The caller retains
             // exclusion, so no mutation can observe the temporary mode.

@@ -15,7 +15,9 @@ mod stat;
 mod timerfd;
 mod xattr;
 
-use axfs_ng_vfs::{AccessPolicy, Location, NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{
+    AccessPolicy, AllowAllPolicy, Location, Metadata, NodePermission, NodeType, VfsError, VfsResult,
+};
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use lock::render_file_lock_metrics;
 
@@ -109,7 +111,25 @@ impl Cred {
     }
 }
 
+pub(crate) fn with_current_cred_policy<R>(f: impl FnOnce(&dyn AccessPolicy) -> R) -> R {
+    match crate::task::try_current_user_task() {
+        Ok(Some(task)) => f(task.as_thread().cred().as_ref()),
+        _ => f(&AllowAllPolicy),
+    }
+}
+
 impl AccessPolicy for Cred {
+    fn mode_after_content_modification(&self, metadata: &Metadata) -> Option<NodePermission> {
+        if metadata.node_type != NodeType::RegularFile || self.has_cap_fsetid() {
+            return None;
+        }
+        let mut cleared = metadata.mode & NodePermission::SET_UID;
+        if metadata.mode.contains(NodePermission::GROUP_EXEC) || !self.in_group(metadata.gid) {
+            cleared |= metadata.mode & NodePermission::SET_GID;
+        }
+        (!cleared.is_empty()).then_some(metadata.mode - cleared)
+    }
+
     fn check_access(&self, location: &Location, required: NodePermission) -> VfsResult<()> {
         if self.bypasses_mode(location.is_dir(), required) {
             return Ok(());
@@ -155,6 +175,48 @@ mod tests {
     use alloc::sync::Arc;
 
     use super::*;
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn content_changes_follow_fsetid_and_group_membership() {
+        let mut cred = Cred::root();
+        cred.groups = Arc::from([42]);
+        let mut meta = Metadata {
+            device: 0,
+            inode: 1,
+            nlink: 1,
+            mode: NodePermission::from_bits_truncate(0o6755),
+            node_type: NodeType::RegularFile,
+            uid: 0,
+            gid: 42,
+            size: 0,
+            block_size: 4096,
+            blocks: 0,
+            rdev: Default::default(),
+            atime: Default::default(),
+            mtime: Default::default(),
+            ctime: Default::default(),
+        };
+        assert!(cred.mode_after_content_modification(&meta).is_none());
+        cred.cap_effective = 0;
+        for (mode, gid, expected) in [
+            (0o6755, 42, Some(0o755)),
+            (0o2644, 42, None),
+            (0o2644, 43, Some(0o644)),
+            (0o6644, 42, Some(0o2644)),
+            (0o6644, 43, Some(0o644)),
+        ] {
+            meta.gid = gid;
+            meta.mode = NodePermission::from_bits_truncate(mode);
+            assert_eq!(
+                cred.mode_after_content_modification(&meta)
+                    .map(|m| m.bits()),
+                expected
+            );
+        }
+        meta.node_type = NodeType::Directory;
+        assert!(cred.mode_after_content_modification(&meta).is_none());
+    }
 
     #[cfg_attr(axtest, axtest::axtest)]
     #[cfg_attr(not(axtest), test)]

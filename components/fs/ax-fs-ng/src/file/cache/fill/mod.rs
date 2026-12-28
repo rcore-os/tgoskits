@@ -178,14 +178,13 @@ impl CacheIo {
                     drop(prepared);
                     return owner.finish(Ok(())).map(|_| false);
                 }
-                let result = prepared.and_then(|mut pages| {
+                let result = prepared.map(|mut pages| {
                     // Publish the demand page last so a small retention target
                     // cannot evict it while inserting this same readahead run.
                     pages.rotate_left(1);
                     for (number, page) in pages {
-                        self.insert_prepared_page_locked(file, number, page)?;
+                        self.install_page_locked(number, page, |_, _| {});
                     }
-                    Ok(())
                 });
                 drop(io);
                 if result.is_ok() && purpose == FillPurpose::Demand {

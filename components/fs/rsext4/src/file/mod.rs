@@ -77,7 +77,7 @@ pub(crate) use crate::dir::ParentDirEntry;
 /// Controls whether a block-data or range operation applies logical write
 /// metadata (`mtime`/`ctime` advancement and set-id clearing).
 ///
-/// `Preserve` covers internal staging and physical cache writeback.
+/// Staging and storage writes with VFS-owned metadata use `Preserve`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteMetadataPolicy {
     UpdateWriteAccess,

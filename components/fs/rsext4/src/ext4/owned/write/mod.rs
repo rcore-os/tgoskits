@@ -114,6 +114,37 @@ where
     where
         D: ForkBlockIo,
     {
+        self.prepare_inode_write_with_policy(
+            number,
+            offset,
+            input,
+            WriteMetadataPolicy::UpdateWriteAccess,
+        )
+    }
+
+    /// Like [`Self::prepare_inode_write`] with timestamps and set-id bits managed by the VFS.
+    pub fn prepare_inode_write_without_timestamps<'a>(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &'a [u8],
+    ) -> Ext4Result<Option<PreparedInodeWrite<'a, D>>>
+    where
+        D: ForkBlockIo,
+    {
+        self.prepare_inode_write_with_policy(number, offset, input, WriteMetadataPolicy::Preserve)
+    }
+
+    fn prepare_inode_write_with_policy<'a>(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &'a [u8],
+        policy: WriteMetadataPolicy,
+    ) -> Ext4Result<Option<PreparedInodeWrite<'a, D>>>
+    where
+        D: ForkBlockIo,
+    {
         self.ensure_writable("inode:prepare_write")?;
         self.writes.ensure_inode_idle(number)?;
         if input.is_empty() || !self.filesystem.datablock_cache.uses_shared_device_cache() {
@@ -136,6 +167,7 @@ where
             &mut self.filesystem,
             number,
             offset..end,
+            policy,
         )?;
         let identity = self.writes.register(number)?;
         Ok(Some(PreparedInodeWrite {
@@ -156,19 +188,6 @@ where
     /// Returns the data/metadata failure or rejects a foreign/consumed receipt.
     /// Dropping an unaccepted receipt keeps its lease pending, not successful.
     pub fn finish_inode_write(&mut self, receipt: &mut CompletedInodeWrite) -> Ext4Result<()> {
-        self.finish_write(receipt, WriteMetadataPolicy::UpdateWriteAccess)
-    }
-
-    /// Publishes completed cache I/O while retaining current inode metadata.
-    pub fn finish_inode_writeback(&mut self, receipt: &mut CompletedInodeWrite) -> Ext4Result<()> {
-        self.finish_write(receipt, WriteMetadataPolicy::Preserve)
-    }
-
-    fn finish_write(
-        &mut self,
-        receipt: &mut CompletedInodeWrite,
-        policy: WriteMetadataPolicy,
-    ) -> Ext4Result<()> {
         if !self.device.owns_read_mount(&receipt.mount) {
             return Err(Ext4Error::invalid_input().with_operation("inode:foreign_write_receipt"));
         }
@@ -178,7 +197,7 @@ where
         })?;
         let result = completed.io_result().and_then(|()| {
             self.ensure_writable("inode:finish_write")?;
-            completed.finish(&mut self.device, &mut self.filesystem, policy)
+            completed.finish(&mut self.device, &mut self.filesystem)
         });
         if !result
             .as_ref()

@@ -412,25 +412,32 @@ where
         offset: u64,
         input: &[u8],
     ) -> Ext4Result<()> {
-        self.ensure_writable("inode:write")?;
-        self.writes.ensure_inode_idle(number)?;
-        write_inode_data(
-            &mut self.device,
-            &mut self.filesystem,
+        self.write_inode_with_policy(
             number,
             offset,
             input,
+            WriteMetadataPolicy::UpdateWriteAccess,
         )
     }
 
-    /// Persists cached bytes without repeating logical write metadata changes.
-    pub fn writeback_inode(
+    /// Like [`Self::write_inode`] with timestamps and set-id bits managed by the VFS.
+    pub fn write_inode_without_timestamps(
         &mut self,
         number: InodeNumber,
         offset: u64,
         input: &[u8],
     ) -> Ext4Result<()> {
-        self.ensure_writable("inode:writeback")?;
+        self.write_inode_with_policy(number, offset, input, WriteMetadataPolicy::Preserve)
+    }
+
+    fn write_inode_with_policy(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &[u8],
+        policy: WriteMetadataPolicy,
+    ) -> Ext4Result<()> {
+        self.ensure_writable("inode:write")?;
         self.writes.ensure_inode_idle(number)?;
         write_inode_data_with_policy(
             &mut self.device,
@@ -438,23 +445,7 @@ where
             number,
             offset,
             input,
-            WriteMetadataPolicy::Preserve,
-        )
-    }
-
-    /// Records a logical write before the cache exposes modified data.
-    pub fn prepare_cached_write(&mut self, number: InodeNumber) -> Ext4Result<()> {
-        self.ensure_writable("inode:cached_write")?;
-        self.writes.ensure_inode_idle(number)?;
-        let mut inode = self.filesystem.get_inode_by_num(&mut self.device, number)?;
-        if inode.i_mode & Ext4Inode::S_IFMT != Ext4Inode::S_IFREG {
-            return Err(Ext4Error::invalid_input());
-        }
-        self.filesystem.finalize_inode_update(
-            &mut self.device,
-            number,
-            &mut inode,
-            Ext4InodeMetadataUpdate::write_access(),
+            policy,
         )
     }
 

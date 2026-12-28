@@ -4439,9 +4439,13 @@ impl AddrSpace {
                 )
                 .map(|()| AddressSpaceMutationOutcome::Complete);
         }
-        if populate
-            && let Err(populate_error) =
-                self.apply_populate_area(start, size, permissions.current, None)
+        // Eager population of shared file mappings must not simulate a store.
+        let access = if populate && backend.shared_file_lease().is_some() {
+            permissions.current - MappingFlags::WRITE
+        } else {
+            permissions.current
+        };
+        if populate && let Err(populate_error) = self.apply_populate_area(start, size, access, None)
         {
             return self
                 .abort_unpublished_parked_mapping_mutation(
@@ -6953,7 +6957,15 @@ impl AddrSpace {
         if attempt.prepared().materialization.owner().is_none() {
             return PageFaultApplyOutcome::Cancel(FaultResult::Handled);
         }
-        let (owner_va, owner_paddr, owner_page_size, owner_transition, desired_flags, owner_page) = {
+        let (
+            owner_va,
+            owner_paddr,
+            owner_page_size,
+            owner_transition,
+            desired_flags,
+            owner_page,
+            expected_generation,
+        ) = {
             let prepared = attempt.prepared();
             let owner = prepared
                 .materialization
@@ -6969,6 +6981,7 @@ impl AddrSpace {
                 owner.transition,
                 desired_flags,
                 owner.page.clone(),
+                owner.expected_writeback_generation,
             )
         };
         let mapping_preimage = match self.capture_mapping_preimage(range) {
@@ -7073,6 +7086,7 @@ impl AddrSpace {
                     .map(|(slot, reservation)| FaultSlotPublication { slot, reservation });
                 match owner_page.with_fault_pte_graph(
                     write_access,
+                    expected_generation,
                     publish,
                     pt,
                     |pt| fault_preimage.matches(range.start, pt),
@@ -7963,6 +7977,71 @@ mod tests {
         let data = alloc::vec![fill; PAGE_SIZE_4K * pages];
         cache.write_at(data.as_slice(), 0).unwrap();
         cache
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
+    fn completed_writeback_invalidates_prepared_write_fault() {
+        use super::{
+            AddrSpace, FaultResult, MappingFlags, MappingOperation, PageFaultApplyOutcome,
+            PagingError,
+        };
+        use ax_fs_ng::file::{CachedFile, FileFlags};
+        use ax_runtime::hal::trap::PageFaultFlags;
+
+        // Keep tmpfs as independent backing and exercise the disk cache above it.
+        let backing = create_test_cached_file("fault-writeback-complete", 0x5a, 1);
+        let location = backing.location().clone();
+        let resident = core::mem::take(&mut *location.user_data());
+        let cache = CachedFile::get_or_create(location.clone()).unwrap();
+        let detached = core::mem::replace(&mut *location.user_data(), resident);
+        drop(detached);
+        assert!(!cache.in_memory());
+        let start = VirtAddr::from(0x7400_0000);
+        let mut space = AddrSpace::new_empty(start, PAGE_SIZE_4K).unwrap();
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let op = MappingOperation::new_file(
+            start,
+            cache.clone(),
+            FileFlags::READ | FileFlags::WRITE,
+            0,
+            true,
+        )
+        .unwrap();
+        space.map(start, PAGE_SIZE_4K, flags, false, op).unwrap();
+        let write = PageFaultFlags::WRITE | PageFaultFlags::USER;
+        let plan = space
+            .plan_page_fault(start, write, Default::default())
+            .ok()
+            .unwrap();
+        let prepared = AddrSpace::prepare_page_fault(plan).ok().unwrap();
+        assert_eq!(cache.writeback().unwrap(), [0]);
+        assert!(cache.dirty_pages_in_range(0, 1).unwrap().is_empty());
+        let mut attempt = prepared.into_apply_attempt();
+        assert!(matches!(
+            space.apply_prepared_page_fault(&mut attempt),
+            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+        ));
+        attempt.cancel().unwrap();
+        assert!(matches!(space.pt.query(start), Err(PagingError::NotMapped)));
+        assert!(matches!(
+            space.handle_page_fault_result(start, write),
+            FaultResult::Handled
+        ));
+        assert!(
+            space
+                .pt
+                .query(start)
+                .unwrap()
+                .1
+                .contains(MappingFlags::WRITE)
+        );
+        space.write(start, &[0x72]).unwrap();
+        space.reset_uninstalled_for_loader().unwrap();
+        assert_eq!(cache.writeback().unwrap(), [0]);
+        let mut byte = [0];
+        assert_eq!(backing.read_at(&mut byte[..], 0), Ok(1));
+        assert_eq!(byte, [0x72]);
     }
 
     #[cfg(axtest)]

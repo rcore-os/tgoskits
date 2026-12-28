@@ -274,7 +274,7 @@ pub fn sys_truncate(
         .write(true)
         .open_loc(location)?
         .into_file()?;
-    file.set_len(length as _)?;
+    file.set_len_with_policy(length as _, cred.as_ref())?;
     Ok(0)
 }
 
@@ -306,7 +306,7 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
     if (length as u64) > u32::MAX as u64 * 4096 {
         return Err(StarryError::from(Errno::EFBIG));
     }
-    f.inner().access(FileFlags::WRITE)?.set_len(length as _)?;
+    super::with_current_cred_policy(|policy| f.inner().set_len_with_policy(length as _, policy))?;
     Ok(0)
 }
 
@@ -382,7 +382,9 @@ pub fn sys_fallocate(
                     return Err(StarryError::OperationNotSupported);
                 }
                 if new_len != old_len {
-                    file.set_len(new_len)?;
+                    super::with_current_cred_policy(|policy| {
+                        file.set_len_with_policy(new_len, policy)
+                    })?;
                 }
             } else {
                 let mode = if keep_size {
@@ -576,7 +578,11 @@ pub(crate) fn sys_pwrite64(
     check_access(buf as usize, len)?;
     memfd_checks_before_write_at(&file_like, offset as u64, len as u64)?;
     let data = copy_user_read_buf(current, buf, len)?;
-    let write = f.inner().write_at(data.as_slice(), offset as _)?;
+    let write = f.inner().write_at_with_policy(
+        data.as_slice(),
+        offset as _,
+        current.as_thread().cred().as_ref(),
+    )?;
     Ok(write as _)
 }
 
@@ -693,7 +699,11 @@ pub(crate) fn sys_pwritev2(
         } else {
             memfd_checks_before_write_at(&file_like, offset as u64, source.byte_len() as u64)?;
             let data = copy_user_iov_read_buf(source)?;
-            Ok(file.inner().write_at(data.as_slice(), offset as _)? as _)
+            Ok(file.inner().write_at_with_policy(
+                data.as_slice(),
+                offset as _,
+                current.as_thread().cred().as_ref(),
+            )? as _)
         }
     }
 }
@@ -840,7 +850,11 @@ impl SendFileDestination {
             SendFileDestination::Offset(file, user, pos) => {
                 let file_like: Arc<dyn FileLike> = file.clone();
                 super::memfd::memfd_checks_before_write_at(&file_like, *pos, buf.len() as u64)?;
-                let bytes_written = file.inner().write_at(buf, *pos)?;
+                let bytes_written = file.inner().write_at_with_policy(
+                    buf,
+                    *pos,
+                    current.as_thread().cred().as_ref(),
+                )?;
                 *pos += bytes_written as u64;
                 user.vm_write(current, *pos)?;
                 Ok(bytes_written)

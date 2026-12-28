@@ -340,6 +340,43 @@ mod tests {
     }
 
     #[test]
+    fn ramfs_overwrite_and_shared_store_update_times() {
+        use ax_fs_ng::{file::CachedFile, os::memory::test_support::with_test_page_provider};
+        use axfs_ng_vfs::{FileTime, MetadataUpdate, Mountpoint};
+
+        with_test_page_provider(true, |_| {
+            let root = Mountpoint::new_root(&ramfs()).root_location();
+            let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0);
+            let entry = root.create("input", CreateSpec::Regular, attr).unwrap();
+            let file = CachedFile::get_or_create(entry.clone()).unwrap();
+            file.set_len(1).unwrap();
+            let old = FileTime::new(-1, 123).unwrap();
+            let reset = |mode| {
+                entry
+                    .update_metadata(MetadataUpdate {
+                        mode: Some(NodePermission::from_bits_truncate(mode)),
+                        mtime: Some(old),
+                        ctime: Some(old),
+                        ..Default::default()
+                    })
+                    .unwrap()
+            };
+            reset(0o644);
+            assert_eq!(file.write_at(&b"x"[..], 0), Ok(1));
+            let meta = entry.metadata().unwrap();
+            assert_eq!(meta.mode.bits(), 0o644);
+            assert!(meta.mtime > old && meta.mtime == meta.ctime);
+            reset(0o6755);
+            let _pin = file.pin_page_or_insert(0).unwrap();
+            assert_eq!(entry.metadata().unwrap().mtime, old);
+            file.mark_mmap_dirty_page(0).unwrap();
+            let mapped = entry.metadata().unwrap();
+            assert_eq!(mapped.mode.bits(), 0o6755);
+            assert!(mapped.mtime > old && mapped.mtime == mapped.ctime);
+        });
+    }
+
+    #[test]
     fn ramfs_timestamps_track_creation_metadata_and_hard_links() {
         use core::{
             sync::atomic::{AtomicU64, Ordering},

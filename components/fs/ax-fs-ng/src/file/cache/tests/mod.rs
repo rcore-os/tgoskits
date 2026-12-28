@@ -120,6 +120,8 @@ type BeforeBackingIo = Box<dyn FnOnce() -> VfsResult<()> + Send>;
 type WriteObserver = Arc<dyn Fn(bool) + Send + Sync>;
 
 struct CacheTestFile {
+    metadata_lock: axfs_ng_vfs::InodeLock,
+    before_metadata: StdMutex<Option<BeforeBackingIo>>,
     state: std::sync::Mutex<CacheTestFileState>,
     read_observer: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(feature = "vfs")]
@@ -143,6 +145,8 @@ impl CacheTestFile {
     fn new_on(physical_data: Vec<u8>, filesystem: &'static CacheTestFilesystem) -> Self {
         let logical_len = physical_data.len();
         Self {
+            metadata_lock: axfs_ng_vfs::InodeLock::new(),
+            before_metadata: StdMutex::new(None),
             state: std::sync::Mutex::new(CacheTestFileState {
                 logical_len,
                 physical_data,
@@ -220,8 +224,13 @@ impl NodeOps for CacheTestFile {
         })
     }
 
+    fn metadata_lock(&self) -> Option<&axfs_ng_vfs::InodeLock> {
+        Some(&self.metadata_lock)
+    }
+
     fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
-        Ok(())
+        let hook = self.before_metadata.lock().unwrap().take();
+        hook.map_or(Ok(()), |f| f())
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -1838,7 +1847,9 @@ fn failed_shrink_restores_cached_and_backing_tail() {
         let cached = reopen_cached_file(backing.clone());
         backing.fail_next_set_len();
 
+        *backing.before_metadata.lock().unwrap() = Some(Box::new(|| Ok(())));
         assert_eq!(cached.set_len((PAGE_SIZE / 2) as u64), Err(VfsError::Io));
+        assert!(backing.before_metadata.lock().unwrap().is_some());
         assert_eq!(cached.len(), PAGE_SIZE as u64);
         let mut tail = vec![0; PAGE_SIZE / 2];
         assert_eq!(
@@ -1896,7 +1907,9 @@ fn failed_extension_zero_write_rolls_back_backing_length() {
         let cached = reopen_cached_file(backing.clone());
         backing.fail_next_write();
 
+        *backing.before_metadata.lock().unwrap() = Some(Box::new(|| Ok(())));
         assert_eq!(cached.set_len(PAGE_SIZE as u64), Err(VfsError::Io));
+        assert!(backing.before_metadata.lock().unwrap().is_some());
         assert_eq!(cached.len(), old_len as u64);
         assert_eq!(backing.metadata().unwrap().size, old_len as u64);
     });
@@ -2015,10 +2028,12 @@ fn rejected_truncate_preserves_cache_and_backing_length() {
         cached.install_mapping_endpoint(&endpoint).unwrap();
         let epoch = cached.mapping_epoch();
 
+        *backing.before_metadata.lock().unwrap() = Some(Box::new(|| Ok(())));
         assert_eq!(
             cached.set_len(PAGE_SIZE as u64),
             Err(VfsError::ResourceBusy)
         );
+        assert!(backing.before_metadata.lock().unwrap().is_some());
         assert_eq!(cached.len(), (PAGE_SIZE * 2) as u64);
         assert_eq!(backing.metadata().unwrap().size, (PAGE_SIZE * 2) as u64);
         assert!(cached.is_page_cached(1));
@@ -2070,10 +2085,12 @@ fn mapping_epoch_overflow_precedes_truncate_side_effects() {
             .mapping_epoch
             .store(u64::MAX, Ordering::Release);
 
+        *backing.before_metadata.lock().unwrap() = Some(Box::new(|| Ok(())));
         assert_eq!(
             cached.set_len(PAGE_SIZE as u64),
             Err(VfsError::ValueOverflow)
         );
+        assert!(backing.before_metadata.lock().unwrap().is_some());
         assert_eq!(cached.len(), (PAGE_SIZE * 2) as u64);
         assert_eq!(backing.metadata().unwrap().size, (PAGE_SIZE * 2) as u64);
         assert!(cached.is_page_cached(1));
@@ -2600,13 +2617,15 @@ fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanl
 }
 
 #[test]
-fn cached_write_applies_permissions_on_first_successful_input() {
+fn append_charges_and_publishes_only_the_committed_prefix() {
     use axfs_ng_vfs::{CreateAttr, CreateSpec};
+
+    use crate::file::{File, FileBackend, FileFlags};
 
     struct FaultAfter(usize);
     impl IoBuf for FaultAfter {
         fn remaining(&self) -> usize {
-            self.0 + 1
+            self.0 + PAGE_SIZE
         }
     }
     impl Read for FaultAfter {
@@ -2620,44 +2639,143 @@ fn cached_write_applies_permissions_on_first_successful_input() {
             Ok(n)
         }
     }
+
     with_test_page_provider(true, |_| {
-        let fs = crate::test_memory::tmpfs_with_limits(Some(2 * PAGE_SIZE as u64), None);
+        let backing = Arc::new(CacheTestFile::new(Vec::new()));
+        let disk = reopen_cached_file(backing.clone());
+        let epoch = disk.mapping_epoch();
+        let bytes = 3 * PAGE_SIZE;
+        *backing.before_metadata.lock().unwrap() = Some(Box::new(|| Err(VfsError::Io)));
+        assert_eq!(disk.append(FaultAfter(bytes)), Err(VfsError::Io));
+        assert_eq!((disk.len(), disk.mapping_epoch()), (0, epoch));
+        assert_eq!(backing.len(), Ok(0));
+        assert!((0..3).all(|pn| !disk.is_page_cached(pn)));
+
+        assert_eq!(disk.append(FaultAfter(bytes)), Ok((bytes, bytes as u64)));
+        assert_eq!(disk.len(), bytes as u64);
+        assert_eq!(disk.mapping_epoch(), epoch + 1);
+        disk.append(&b"a"[..]).unwrap();
+        disk.append(&b"b"[..]).unwrap();
+        assert!(backing.write_lengths().is_empty());
+        disk.sync(false).unwrap();
+        let state = backing.state.lock().unwrap();
+        assert_eq!(state.physical_data[..bytes], vec![42; bytes]);
+        assert_eq!(&state.physical_data[bytes..], b"ab");
+    });
+
+    with_test_page_provider(true, |_| {
+        let page = PAGE_SIZE as u64;
+        let fs = crate::test_memory::tmpfs_with_limits(Some(2 * page), None);
         let root = Mountpoint::new_root(&fs).root_location();
-        let entry = root
-            .create(
-                "input",
-                CreateSpec::Regular,
-                CreateAttr::new(NodePermission::default(), 0, 0),
+        let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+        let entry = root.create("input", CreateSpec::Regular, attr).unwrap();
+        let cached = CachedFile::get_or_create(entry.clone()).unwrap();
+        cached.set_len(page).unwrap();
+        let file = File::new(
+            FileBackend::Cached(cached.clone()),
+            FileFlags::WRITE | FileFlags::APPEND,
+        );
+        (&file).seek(ax_io::SeekFrom::End(0)).unwrap();
+        let fixed = MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o6755)),
+            mtime: Some(FileTime::from_secs(123)),
+            ctime: Some(FileTime::from_secs(456)),
+            ..Default::default()
+        };
+        let snapshot = || {
+            let m = entry.metadata().unwrap();
+            (
+                m.mode.bits(),
+                m.mtime,
+                m.ctime,
+                m.size,
+                cached.mapping_epoch(),
             )
-            .unwrap();
-        let file = CachedFile::get_or_create(entry.clone()).unwrap();
-        file.set_len(2 * PAGE_SIZE as u64).unwrap();
-        for mode in [0o6755, 0o6644] {
-            entry
-                .update_metadata(MetadataUpdate {
-                    mode: Some(NodePermission::from_bits_truncate(mode)),
-                    ..Default::default()
-                })
-                .unwrap();
-            let before = entry.metadata().unwrap();
-            assert_eq!(file.append(&b"x"[..]), Err(VfsError::StorageFull));
-            let after = entry.metadata().unwrap();
-            assert_eq!(after.mode.bits(), mode);
-            assert_eq!((after.mtime, after.ctime), (before.mtime, before.ctime));
-            assert_eq!(file.append(FaultAfter(0)), Err(VfsError::BadAddress));
-            assert_eq!(file.len(), 2 * PAGE_SIZE as u64);
-            let after = entry.metadata().unwrap();
-            assert_eq!((after.mtime, after.ctime), (before.mtime, before.ctime));
-            assert_eq!(file.write_at(FaultAfter(0), 0), Err(VfsError::BadAddress));
-            assert_eq!(entry.metadata().unwrap().mode.bits(), mode);
-            assert_eq!(
-                file.write_at(FaultAfter(PAGE_SIZE), 0),
-                Err(VfsError::BadAddress)
-            );
-            assert_eq!(entry.metadata().unwrap().mode.bits(), mode & 0o777);
-            let mut bytes = [0; 2];
-            file.read_at(&mut bytes[..], PAGE_SIZE as u64 - 1).unwrap();
-            assert_eq!(bytes, [42, 0]);
+        };
+        entry.update_metadata(fixed.clone()).unwrap();
+        let before = snapshot();
+        let free = fs.stat().unwrap().blocks_free;
+        assert_eq!(cached.write_at(&[][..], 2 * page), Ok(0));
+        assert_eq!(cached.append(FaultAfter(0)), Err(VfsError::BadAddress));
+        assert_eq!(cached.mark_mmap_dirty_page(0), Err(VfsError::BadState));
+        {
+            let _update = cached.begin_mapping_update().unwrap();
+            assert_eq!(cached.mark_mmap_dirty_page(0), Err(VfsError::ResourceBusy));
         }
+        let reject = || {
+            assert_eq!(fs.stat().unwrap().blocks_free, free - 1);
+            Err(VfsError::Io)
+        };
+        let result = cached.write_with_completion(&b"x"[..], None, reject, |_| Ok(()));
+        assert_eq!(result, Err(VfsError::Io));
+        assert_eq!(snapshot(), before);
+        assert_eq!(fs.stat().unwrap().blocks_free, free);
+        assert!(!cached.is_page_cached(1));
+        assert_eq!(file.write(FaultAfter(PAGE_SIZE)), Ok(PAGE_SIZE));
+        assert_eq!(file.position(), Some(2 * page));
+        assert_eq!(cached.len(), 2 * page);
+        assert_eq!(entry.metadata().unwrap().mode.bits(), 0o755);
+        assert_eq!(fs.stat().unwrap().blocks_free, free - 1);
+        let mut data = vec![0; PAGE_SIZE];
+        assert_eq!(cached.read_at(data.as_mut_slice(), page), Ok(PAGE_SIZE));
+        assert!(data.iter().all(|&byte| byte == 42));
+        entry.update_metadata(fixed).unwrap();
+        let full = snapshot();
+        assert_eq!(file.set_len(3 * page), Err(VfsError::StorageFull));
+        assert_eq!(snapshot(), full);
+        assert_eq!(fs.stat().unwrap().blocks_free, free - 1);
+        assert_eq!(cached.append(&b"x"[..]), Err(VfsError::StorageFull));
+        assert_eq!(snapshot(), full);
+        assert!(!cached.is_page_cached(2));
+        file.set_len(2 * page).unwrap();
+        assert_eq!(snapshot().0, 0o755);
+        assert_ne!(snapshot().1, full.1);
+        assert_ne!(snapshot().2, full.2);
+    });
+}
+
+#[test]
+fn failed_write_metadata_rolls_back_growth_and_cursor() {
+    use crate::file::{File, FileBackend, FileFlags};
+
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(b"old".to_vec()));
+        let cached = reopen_cached_file(backing.clone());
+        let file = File::new(FileBackend::Cached(cached.clone()), FileFlags::WRITE);
+        let epoch = cached.mapping_epoch();
+        *backing.before_metadata.lock().unwrap() = Some(Box::new(|| Err(VfsError::Io)));
+        assert_eq!(file.set_len(PAGE_SIZE as u64), Err(VfsError::Io));
+        assert_eq!((cached.len(), backing.len().unwrap()), (3, 3));
+        assert_eq!(cached.mapping_epoch(), epoch);
+        assert!(!cached.is_page_cached(0));
+        let observed = backing.clone();
+        *backing.before_metadata.lock().unwrap() = Some(Box::new(move || {
+            assert_eq!(observed.len(), Ok(6));
+            Err(VfsError::Io)
+        }));
+        assert_eq!(file.write(&b"longer"[..]), Err(ax_io::IoError::Io));
+        assert_eq!(file.position(), Some(0));
+        assert_eq!(cached.mapping_epoch(), epoch);
+        assert_eq!((cached.len(), backing.len().unwrap()), (3, 3));
+        assert!(!cached.is_page_cached(0));
+        *backing.before_metadata.lock().unwrap() = Some(Box::new(|| Err(VfsError::Io)));
+        assert_eq!(
+            file.write_at(&b"x"[..], PAGE_SIZE as u64),
+            Err(VfsError::Io)
+        );
+        assert!(!cached.is_page_cached(0) && !cached.is_page_cached(1));
+        assert_eq!((cached.len(), backing.len().unwrap()), (3, 3));
+        assert_eq!(&backing.state.lock().unwrap().physical_data[..3], b"old");
+        let mut data = [0; 3];
+        assert_eq!(cached.read_at(&mut data[..], 0), Ok(3));
+        assert_eq!(&data, b"old");
+
+        // A late metadata error cannot resurrect an already discarded tail.
+        *backing.before_metadata.lock().unwrap() = Some(Box::new(|| Err(VfsError::Io)));
+        assert_eq!(file.set_len(1), Err(VfsError::Io));
+        assert_eq!((cached.len(), backing.len().unwrap()), (1, 1));
+        assert_eq!(cached.mapping_epoch(), epoch + 1);
+        assert_eq!(cached.read_at(&mut data[..], 0), Ok(1));
+        assert_eq!(data[0], b'o');
     });
 }

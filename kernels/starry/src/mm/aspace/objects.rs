@@ -585,13 +585,17 @@ impl PageObject {
     pub(crate) fn with_fault_pte_graph<C, T, E>(
         &self,
         write_access: bool,
+        expected_writeback_generation: Option<u64>,
         publish: Option<FaultSlotPublication<'_, '_, '_>>,
         ctx: &mut C,
         preimage_matches: impl Fn(&C) -> bool,
         apply_pte: impl FnOnce(&mut C) -> Result<T, E>,
     ) -> Result<(T, bool), FaultPteGuardError<E>> {
         let _graph = self.mapping_graph.lock_irqsave();
-        if Self::classify_publish_state(self.state()).is_err() {
+        // A completed protection round can leave a clean page back in Present.
+        if Self::classify_publish_state(self.state()).is_err()
+            || expected_writeback_generation.is_some_and(|g| g != self.writeback_generation())
+        {
             return Err(FaultPteGuardError::PageUnavailable);
         }
         if !preimage_matches(ctx) {
@@ -879,6 +883,10 @@ impl PageObject {
             return Err(EvictionError::Busy);
         }
         Ok(EvictionLease { page: self.clone() })
+    }
+
+    pub(crate) fn writeback_generation(&self) -> u64 {
+        self.writeback_generation.load(Ordering::Acquire)
     }
 
     /// Begins one writeback protection generation.  While this lease exists a
@@ -1482,6 +1490,7 @@ mod tests {
         let mut pte_written = false;
         let result = page.with_fault_pte_graph(
             true,
+            None,
             Some(FaultSlotPublication {
                 slot: &slot_b,
                 reservation: &mut reservation,
@@ -1668,6 +1677,7 @@ mod tests {
             page.with_fault_pte_graph(
                 true,
                 None,
+                None,
                 &mut pte_calls,
                 |_| true,
                 |calls| {
@@ -1693,6 +1703,7 @@ mod tests {
             page.with_fault_pte_graph(
                 true,
                 None,
+                None,
                 &mut pte_calls,
                 |_| true,
                 |calls| {
@@ -1706,6 +1717,7 @@ mod tests {
         assert!(matches!(
             page.with_fault_pte_graph(
                 true,
+                None,
                 Some(FaultSlotPublication {
                     slot: &slot,
                     reservation: &mut wb_reservation,
@@ -1735,6 +1747,7 @@ mod tests {
         assert!(matches!(
             page.with_fault_pte_graph(
                 true,
+                None,
                 None,
                 &mut pte_calls,
                 |_| true,
@@ -1777,6 +1790,7 @@ mod tests {
             page.with_fault_pte_graph(
                 true,
                 None,
+                None,
                 &mut pte_calls,
                 |_| true,
                 |calls| {
@@ -1814,6 +1828,7 @@ mod tests {
         let mut stale_reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
         let stale = page.with_fault_pte_graph(
             true,
+            None,
             Some(FaultSlotPublication {
                 slot: &slot,
                 reservation: &mut stale_reservation,
@@ -1836,6 +1851,7 @@ mod tests {
         let unchanged_update = page.with_fault_pte_graph(
             true,
             None,
+            None,
             &mut pte_written,
             |written| !*written,
             |_written| Err::<(), &str>("unchanged-update"),
@@ -1853,6 +1869,7 @@ mod tests {
         let mut unchanged_reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
         let unchanged_install = page.with_fault_pte_graph(
             true,
+            None,
             Some(FaultSlotPublication {
                 slot: &slot,
                 reservation: &mut unchanged_reservation,
@@ -1879,6 +1896,7 @@ mod tests {
         let mut partial_reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
         let partial_install = page.with_fault_pte_graph(
             true,
+            None,
             Some(FaultSlotPublication {
                 slot: &slot,
                 reservation: &mut partial_reservation,

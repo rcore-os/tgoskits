@@ -67,7 +67,7 @@ fn prepare_is_read_only_and_admission_selects_the_exact_binding() {
     let ControlFlow::Continue(admitted) = options.admit(missing, &AllowAllPolicy).unwrap();
     assert!(admitted.newly_created);
     let opened = options
-        .open_admitted(admitted)
+        .open_admitted(admitted, &AllowAllPolicy)
         .unwrap()
         .into_file()
         .unwrap();
@@ -139,7 +139,7 @@ fn epoch_changes_are_rejected_before_mutation_and_admitted_io_does_not_rewalk() 
         .unwrap();
     replacement.entry().as_file().unwrap().set_len(24).unwrap();
     let opened = truncate
-        .open_admitted(admitted)
+        .open_admitted(admitted, &AllowAllPolicy)
         .unwrap()
         .into_file()
         .unwrap();

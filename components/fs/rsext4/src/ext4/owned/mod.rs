@@ -44,7 +44,7 @@ use crate::{
         XattrName, XattrNamespace, XattrSetMode, create_inode_at_with_effect, error_after_cleanup,
         find_named_entry_in_parent, get_inode_xattr, inspect_inode_extents, list_inode_xattrs,
         operate_inode_range, read_inode_data_into, reap_unlinked_inode, remove_inode_xattr,
-        set_inode_xattr, truncate_inode, write_inode_data, write_inode_data_with_policy,
+        set_inode_xattr, truncate_inode, write_inode_data_with_policy,
     },
     hashtree::{
         Ext4InodeHashTreeExt, IndexedDirectoryRange, IndexedDirectoryRecord,

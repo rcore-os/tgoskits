@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -634,44 +635,111 @@ cleanup:
 	TEST_DONE();
 }
 
-static void test_writeback_and_cached_write_setid(const char *ext4_dir)
+static const struct timespec fixed[2] = { { 123, 456 }, { 789, 123 } };
+
+static void check_final_close(const char *path, int sync_file, int duplicate)
 {
-	TEST_START("writeback_and_cached_write_setid");
-	const struct timespec fixed_times[2] = {
-		{ 1600000000, 123456789 },
-		{ 1600000001, 987654321 },
-	};
-	struct stat st = { 0 };
+	int fd = sys_open_at(path, O_CREAT | O_EXCL | O_RDWR, 0644);
+	int last = duplicate ? dup(fd) : fd;
+	CHECK(last >= 0, "dup");
+	CHECK_RET(write(fd, "a", 1), 1, "initial write");
+	CHECK_RET(fchmod(fd, 04755), 0, "set mode after write");
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "set times after write");
+	if (last >= 0 && duplicate)
+		CHECK_RET(close(fd), 0, "close original");
+	if (last < 0)
+		last = fd;
+	struct stat before = fd_status(last), after = { 0 };
+	if (sync_file)
+		CHECK_RET(fsync(last), 0, "fsync");
+	CHECK_RET(close(last), 0, "last close");
+	CHECK_RET(stat(path, &after), 0, "stat after close");
+	CHECK((after.st_mode & 07777) == 04755, "close changed mode");
+	CHECK(timespec_eq(after.st_atim, fixed[0]), "close changed atime");
+	CHECK(timespec_eq(after.st_mtim, fixed[1]), "close changed mtime");
+	CHECK(timespec_eq(after.st_ctim, before.st_ctim), "close changed ctime");
+	CHECK_CLEANUP(unlink(path) == 0, "unlink close target");
+}
+
+static void check_write_mode(int fd, mode_t mode, gid_t gid, mode_t expected)
+{
+	CHECK_RET(fchmod(fd, mode), 0, "set write mode");
+	CHECK((fd_status(fd).st_mode & 07777) == mode, "initial set-id mode");
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork writer");
+	if (pid == 0) {
+		/* The inherited descriptor stays writable after dropping privileges. */
+		if (gid && (syscall(SYS_setgroups, 0, NULL) ||
+			    syscall(SYS_setresgid, gid, gid, gid) ||
+			    syscall(SYS_setresuid, 1000, 1000, 1000)))
+			_exit(2);
+		_exit(pwrite(fd, "b", 1, 0) != 1);
+	}
+	int status = 0;
+	if (pid > 0)
+		CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+			      WEXITSTATUS(status) == 0, "child write");
+	CHECK_RET(fd_status(fd).st_mode & 07777, expected, "mode after pwrite");
+}
+
+static void test_write_metadata(const char *name, const char *dir)
+{
+	TEST_START(name);
 	char path[256];
-	int n = snprintf(path, sizeof(path), "%s/setid", ext4_dir);
-	CHECK(n > 0 && (size_t)n < sizeof(path), "build setid path");
-	if (fail_count)
-		TEST_DONE();
+	int n = snprintf(path, sizeof(path), "%s/write-meta-%ld", dir, (long)getpid());
+	CHECK(n > 0 && (size_t)n < sizeof(path), "format write target");
+	sys_unlink_ignore(path);
+	check_final_close(path, 1, 0);
+	check_final_close(path, 0, 0);
+	check_final_close(path, 0, 1);
 
-	int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0755);
-	CHECK(fd >= 0, "create setid file");
-	if (fd < 0)
-		TEST_DONE();
+	int fd = sys_open_at(path, O_CREAT | O_EXCL | O_RDWR, 0644);
+	CHECK_RET(fchown(fd, (uid_t)-1, 1001), 0, "set file group");
+	check_write_mode(fd, 06755, 0, 06755);
+	check_write_mode(fd, 06755, 1001, 0755);
+	check_write_mode(fd, 06644, 1001, 02644);
+	check_write_mode(fd, 02644, 1001, 02644);
+	check_write_mode(fd, 02644, 1002, 0644);
+	check_write_mode(fd, 06644, 1002, 0644);
 
-	CHECK_RET(write(fd, "hello", 5), 5, "dirty cached page");
-	CHECK_RET(fchmod(fd, 04755), 0, "chmod 04755");
-	CHECK_RET(syscall(SYS_utimensat, fd, NULL, fixed_times, 0), 0,
-		  "set fixed timestamps");
-	CHECK_RET(fsync(fd), 0, "flush dirty page");
-	CHECK_RET(fstat(fd, &st), 0, "fstat after fsync");
-	CHECK((st.st_mode & 07777) == 04755, "writeback preserves setuid");
-	CHECK(timespec_eq(st.st_mtim, fixed_times[1]), "writeback preserves mtime");
+	CHECK_RET(fchmod(fd, 0644), 0, "ordinary mode");
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before pwrite");
+	struct stat before = fd_status(fd);
+	wait_timestamp_tick();
+	CHECK_RET(pwrite(fd, "c", 1, 0), 1, "overwrite");
+	struct stat written = fd_status(fd);
+	CHECK(timespec_gt(written.st_mtim, fixed[1]) &&
+		      timespec_gt(written.st_ctim, before.st_ctim), "overwrite times");
 
-	CHECK_RET(fchmod(fd, 06755), 0, "chmod 06755");
-	CHECK_RET(pwrite(fd, "", 0, 0), 0, "zero-length write");
-	CHECK_RET(fstat(fd, &st), 0, "fstat after zero-length write");
-	CHECK((st.st_mode & 07777) == 06755, "zero-length write preserves setid");
-	CHECK_RET(pwrite(fd, "world", 5, 0), 5, "overwrite cached page");
-	CHECK_RET(fstat(fd, &st), 0, "fstat after cached overwrite");
-	CHECK((st.st_mode & 07777) == 0755, "cached overwrite clears setid");
-
-	CHECK_CLEANUP(close(fd) == 0, "close setid file");
-	CHECK_CLEANUP(unlink(path) == 0, "unlink setid file");
+	CHECK_RET(fchmod(fd, 06755), 0, "set mode before mmap");
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before mmap");
+	before = fd_status(fd);
+	volatile char *map = mmap(NULL, 1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(map != MAP_FAILED, "shared mmap");
+	if (map != MAP_FAILED) {
+		CHECK(map[0] == 'c', "mapped read");
+		CHECK(timespec_eq(fd_status(fd).st_mtim, fixed[1]), "read changed mtime");
+		wait_timestamp_tick();
+		map[0] = 'd';
+		written = fd_status(fd);
+		CHECK(timespec_gt(written.st_mtim, fixed[1]) &&
+			      timespec_gt(written.st_ctim, before.st_ctim), "shared store times");
+		CHECK_RET(mprotect((void *)map, 1, PROT_READ), 0, "revoke write");
+		CHECK_RET(mprotect((void *)map, 1, PROT_READ | PROT_WRITE), 0, "restore write");
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset after mprotect");
+		map[0] = 'e';
+		written = fd_status(fd);
+		CHECK(timespec_gt(written.st_mtim, fixed[1]), "store after mprotect");
+		CHECK_RET(msync((void *)map, 1, MS_SYNC), 0, "msync");
+		CHECK_RET(munmap((void *)map, 1), 0, "munmap");
+	}
+	CHECK_RET(close(fd), 0, "close mapped file");
+	struct stat after = { 0 };
+	CHECK_RET(stat(path, &after), 0, "stat after msync and close");
+	CHECK((after.st_mode & 07777) == 06755, "shared store changed mode");
+	CHECK(timespec_eq(after.st_mtim, written.st_mtim) &&
+		      timespec_eq(after.st_ctim, written.st_ctim), "shared times replayed");
+	CHECK_CLEANUP(unlink(path) == 0, "unlink write target");
 	TEST_DONE();
 }
 
@@ -689,7 +757,7 @@ int main(void)
 		failed_tests++;
 	} else {
 		test_utimens_abi_on_dir("utimens_abi_ext4", ext4_dir, 1);
-		test_writeback_and_cached_write_setid(ext4_dir);
+		test_write_metadata("write_metadata_ext4", ext4_dir);
 		if (rmdir(ext4_dir) != 0) {
 			perror("FAIL:main: cleanup_failure rmdir ext4_dir");
 			cleanup_failures++;
@@ -700,6 +768,7 @@ int main(void)
 	const char *tmpfs_dir =
 		(workspace != NULL && workspace[0] == '/') ? workspace : "/tmp";
 	test_utimens_abi_on_dir("utimens_abi_tmpfs", tmpfs_dir, 0);
+	test_write_metadata("write_metadata_tmpfs", tmpfs_dir);
 	test_utimensat_non_owner_permissions();
 
 	if (cleanup_failures)
