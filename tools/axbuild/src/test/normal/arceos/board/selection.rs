@@ -195,7 +195,8 @@ log = "Info"
 max_cpu_num = 8
 "#;
 
-    fn fixture(root: &Path) -> Vec<ArceosBoardTestGroup> {
+    fn fixture(workspace_root: &Path) -> Vec<ArceosBoardTestGroup> {
+        let root = workspace_root.join("tests/system/arceos/board/fixture");
         fs::create_dir_all(root.join("combined")).unwrap();
         fs::write(root.join("combined/build.toml"), BUILD).unwrap();
         fs::write(
@@ -231,7 +232,7 @@ features = ["delivery-feature"]
 "#,
         )
         .unwrap();
-        collect(root).unwrap()
+        collect(workspace_root, &root).unwrap()
     }
     #[test]
     fn discovery_selection_and_build_identity_share_one_batch() {
