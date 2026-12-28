@@ -187,8 +187,12 @@ mod tests {
             std::fs::create_dir_all(root.join(directory).join("src")).unwrap();
             std::fs::write(root.join(directory).join("src/lib.rs"), "").unwrap();
             let dependency = if directory == "entry" {
-                "[dependencies]\nax-std={path=\"../runtime\"}\n[package.metadata.axbuild]\\
-                 nqemu_suite=\"normal/suite.toml\"\n"
+                concat!(
+                    "[dependencies]\n",
+                    "ax-std={path=\"../runtime\"}\n",
+                    "[package.metadata.axbuild]\n",
+                    "qemu_suite=\"normal/suite.toml\"\n",
+                )
             } else {
                 ""
             };
