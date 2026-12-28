@@ -1,10 +1,3 @@
-#[cfg(any(
-    feature = "audio",
-    feature = "graphics",
-    feature = "input",
-    feature = "net",
-    feature = "usb"
-))]
 use alloc::sync::Arc;
 
 use axfs_ng_vfs::{Location, NodeFlags, VfsError, VfsResult};
