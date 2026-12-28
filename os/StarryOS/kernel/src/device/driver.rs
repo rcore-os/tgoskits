@@ -36,6 +36,14 @@ pub trait DeviceDriver: Send + Sync {
         Err(VfsError::InvalidInput)
     }
 
+    /// Whether the device accepts user requests with an explicit I/O offset.
+    ///
+    /// A device can ignore its cursor (for example, /dev/null) and still
+    /// accept positioned reads and writes.
+    fn supports_positioned_io(&self) -> bool {
+        true
+    }
+
     /// Reads data from the device at the specified offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     /// Prepares a blocking task read using this opened driver's readiness rules.
