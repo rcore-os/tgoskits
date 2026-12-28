@@ -5,7 +5,7 @@ sidebar_label: "命令索引"
 
 # 命令索引
 
-所有命令由 `scripts/axbuild` 实现，通过 `cargo xtask` 统一入口调用。本文是**完整的命令参考**：列出每个 `cargo xtask` 顶层命令及其全部子命令、参数和用法示例，并提供到详细原理文档的链接。
+所有命令由 `scripts/axbuild` 实现，通过 `cargo xtask` 统一入口调用。本文是常用命令和核心参数的索引，帮助读者定位入口、了解常用选项并跳转到详细文档。完整参数、默认值、冲突规则和最新子命令以 `cargo xtask <命令> --help` 和对应系统的文档为准。
 
 ## 1. 调用方式
 
@@ -201,10 +201,18 @@ TGOS rootfs/guest 镜像管理。**全局选项**（所有子命令可用）：`
 |--------|------|------|
 | `ls` | `image ls [-v] [PATTERN]` | 列出注册表镜像（`-v` 详情，`PATTERN` 正则过滤） |
 | `pull` | `image pull [<IMAGE>] [--arch <ARCH>] [--no-extract]` | 拉取镜像并校验 SHA-256 |
-| `resize` | `image resize <IMAGE> --size-mib <MIB> [-o <OUT>]` | 扩容 ext rootfs（不支持缩容） |
+| `resize` | `image resize <IMAGE> --size-mib <MIB> [-o <OUT>]` | 扩容 ext rootfs；不指定 `-o/--output` 时原地修改 `IMAGE`，建议先复制备份或显式指定独立的输出文件；不支持缩容 |
 | `check` | `image check <IMAGE> [--sha256 <HASH>]` | 输出并可选校验本地镜像 SHA-256 |
 
 `pull` 的 `<IMAGE>` 可选带 `:version`（如 `rootfs-riscv64-alpine.img:0.0.11`）；省略时配合 `--arch` 拉取该架构默认 rootfs。
+
+`resize` 不指定 `-o/--output` 时会直接修改输入镜像。如果这个 rootfs 还要继续使用，建议先备份，或者用 `-o` 把扩容结果写到新文件：
+
+```bash
+cargo xtask image resize rootfs-riscv64-alpine.img \
+  --size-mib 4096 \
+  -o rootfs-expanded.img
+```
 
 详见 [镜像管理](./image)。
 
@@ -285,9 +293,22 @@ cargo xtask agent-review-bench run --case <id> --agent codex --min-recall 100
 
 | 子命令 | 用法 |
 |--------|------|
+| `test qemu` | 详见下面的参数表 |
 | `test board` | `[-c/--test-case <C>] [--board <B>] [-b/--board-type <T>] [--server <H>] [--port <P>] [--list]` |
 
-ArceOS Build Config 通过 `CommonConfig` 的 features、log、max_cpu_num、env、runtime 与 rustflags 描述构建输入；`validate_features()` 验证能力。`--preset` 直接展开静态配方，`--config` 可选择稀疏覆盖或完整自定义文件。构建命令输出 ELF，QEMU TOML 的 `to_bin` 决定运行阶段是否准备 BIN。
+`test qemu` 的常用参数：
+
+| 参数 | 说明 |
+|------|------|
+| `--arch <ARCH>` | 选择目标架构，如 `riscv64`、`aarch64`；正常运行时至少需要 `--arch` 或 `--target`，`--list` 除外 |
+| `-t/--target <TARGET>` | 指定完整 target triple |
+| `-g/--test-group <GROUP>` | 选择测试组，如 `rust`、`c`、`cpu`、`drivers` 或其它目录型测试组 |
+| `-c/--test-case <CASE>` | 只运行一个测试批次或测试用例 |
+| `-l/--list` | 列出发现的测试用例，不构建、不启动 QEMU |
+| `--plan` | 只打印测试启动计划，不构建、不启动 QEMU |
+| `--host-cpu-affinity <CPU_LIST>` | 在 Linux 宿主上把 QEMU 测试绑定到指定 CPU，如 `0` 或 `0,1` |
+
+ArceOS Build Config 通过 `CommonConfig` 的 features、log、max_cpu_num、env、runtime 与 rustflags 描述构建输入；`validate_features()` 验证能力。`--preset` 直接展开静态配方，`--config` 可选择稀疏覆盖或完整自定义文件。Cargo 基础配置默认 `to_bin = false`，所以普通 `build` 默认产出 ELF。ArceOS 的 Build Config 也可以在根级显式写 `to_bin = true`，让构建阶段同时保留 ELF 和 raw BIN。执行 `qemu`、`uboot` 或 `board` 等运行命令时，是否再准备 BIN 由所选运行配置决定，例如 QEMU TOML 的 `to_bin`；部分 UEFI 路径还要求同时显式设置 `uefi = true` 和 `to_bin = true`。
 
 ```bash
 cargo xtask arceos build --package arceos-helloworld --arch aarch64
@@ -322,7 +343,8 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 | `perf` | qperf 性能剖析 |
 | `kmod build` | 编译内核模块 |
 | `rootfs` | 准备默认 managed rootfs |
-| `defconfig <BOARD>` / `config ls` | 板卡配置 |
+| `defconfig <PRESET>` | 导出指定预设，并更新默认选择 |
+| `config ls` / `config show` | 列出可用预设、板卡 ID 和目标，或展示解析结果而不写快照 |
 | `quick-start ...` | 兼容便捷入口 |
 
 **各运行目标的额外参数**：
@@ -348,49 +370,6 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 | `app qemu` | `app qemu [--all] [-t <CASE>] [--cap <CAP>...] [--arch <A>] [--qemu-config <P>] [--debug]` | `--all` 跑全部；`--cap` 声明能力 |
 | `app board` | `app board -t <CASE> [--board-config <P>] [-b <T>] [--server <H>] [--port <P>] [--debug] [--linux-stage]` | `-t` 必需 |
 
-**性能剖析**（`perf`）：
-
-```bash
-cargo xtask starry perf [options]
-```
-
-| 参数 | 默认 | 说明 |
-|------|------|------|
-| `-c/--case <NAME>` | `boot` | 性能测试用例名 |
-| `--arch <ARCH>` | `riscv64` | 目标架构 |
-| `--freq <HZ>` | `99` | 采样频率 |
-| `--format` | `all` | `folded`/`svg`/`pprof`/`all` |
-| `--mode` | `tb` | `tb`（trace buffer）/ `insn`（指令级） |
-| `--max-depth <N>` | `128` | 最大调用栈深度 |
-| `--timeout <SEC>` | `20` | 采集超时 |
-| `--output-dir <DIR>` | — | 输出根目录，报告位于 `<DIR>/perf/<arch>/latest` |
-| `--shell-init-cmd <CMD>` | — | Guest shell 就绪后发送的命令（别名 `--workload`） |
-| `--shell-prefix <STR>` | — | 发送 `--shell-init-cmd` 前匹配的提示子串 |
-| `--start-marker` / `--stop-marker` | — | 采样窗口起止标记 |
-| `--workload-timeout <SEC>` | — | 采样窗口超时 |
-| `--host-time` / `--no-host-time` | 开 | 收集/禁用 QEMU 进程 host CPU 时间 |
-| `--host-perf` | — | 用 host `perf stat` 采集 QEMU 进程指标 |
-| `--host-perf-events <LIST>` | 默认集 | host perf stat 事件（逗号分隔） |
-| `--qperf-metrics` | — | 启用 in-guest qperf 指标计数 |
-| `--flamegraph` | — | 即使 `--format` 非 SVG 也生成火焰图 |
-| `--flamegraph-kind` | `svg` | `svg`/`html`/`folded` |
-| `--full-stack` | — | 保留最深栈 |
-| `--perf-callchain`（别名 `--callchain`） | — | `leaf`/`fp`/`logical` |
-| `--perf-debuginfo` | — | 添加 DWARF 调试信息 |
-| `--perf-force-frame-pointers` | — | 强制帧指针 |
-| `--demangle` | — | 强制 Rust demangle |
-| `--no-truncate` | — | 火焰图保留极小帧 |
-| `--include-kernel-symbols` | 开 | 包含内核符号 |
-| `--include-user-symbols` | — | 包含用户符号 |
-| `--symbol-style` | `full` | `full`/`short`/`module` |
-| `--focus <REGEX>` | — | 为匹配帧生成聚焦火焰图 |
-| `--kernel-filter` | — | 仅保留内核态帧 |
-| `--qemu-arg <ARG>`（可重复） | — | 追加原始 QEMU 参数 |
-| `--smp <CPUS>` | — | CPU 核数 |
-| `--debug` | — | debug 构建 |
-
-详见 [StarryOS 性能剖析](./starry/perf)。
-
 **内核模块**（`kmod build`）：
 
 ```bash
@@ -408,8 +387,9 @@ cargo xtask starry kmod build [--arch <A>] [--target <T>] [--config <P>] [--smp 
 | 子命令 | 用法 |
 |--------|------|
 | `rootfs` | `rootfs [--arch <ARCH>]`（准备默认 managed rootfs） |
-| `defconfig` | `defconfig <BOARD>` |
-| `config ls` | `config ls` |
+| `defconfig` | `defconfig <PRESET>` |
+| `config ls` | 列出可用预设、板卡 ID 和目标 |
+| `config show` | `config show --preset <NAME>`，展示解析结果，不修改快照 |
 | `quick-start` | `quick-start <platform> {build\|run}`（支持 `qemu-{aarch64,riscv64,loongarch64,x86_64}`/`orangepi-5-plus`/`licheerv-nano-sg2002`） |
 
 ```bash
@@ -417,7 +397,7 @@ cargo xtask starry build
 cargo xtask starry qemu
 cargo xtask starry test qemu --arch riscv64
 cargo xtask starry app qemu --all
-cargo xtask starry perf --format Svg
+cargo xtask starry perf --format svg
 cargo xtask starry kmod build --all
 ```
 
@@ -432,11 +412,14 @@ cargo xtask starry perf [options]
 | 参数 | 说明 |
 |------|------|
 | `-c/--case` | 性能测试用例名（默认 `boot`） |
+| `--test-case <CASE>` | 复用 Starry QEMU test-suit 用例的构建、设备和 rootfs 资产 |
 | `--arch` | 目标架构 |
 | `--freq` | 采样频率（Hz，默认 99） |
-| `--format` | 输出格式：`Folded`/`Svg`/`Pprof`/`All`（默认 `All`） |
-| `--mode` | 采样模式：`Tb`（trace buffer，默认）/ `Insn`（指令级） |
+| `--format` | 输出格式：`folded`、`svg` 或 `all`，默认 `all`。`pprof` 取值虽然保留，但当前会报 `not supported yet` |
+| `--mode` | 采样模式：`tb`（translation block，默认）/ `insn`（指令级） |
 | `--max-depth` | 最大调用栈深度（默认 128） |
+| `--top <N>` | 输出热点函数排名的数量（默认 80） |
+| `--min-percent <PERCENT>` | 火焰图最小帧宽度百分比（默认 0.3，必须非负） |
 | `--timeout` | 采集超时（秒，默认 20） |
 | `--output-dir`/`--out` | 输出根目录，最终报告位于 `<DIR>/perf/<arch>/latest` |
 | `--host-time`/`--no-host-time` | 收集/禁用 QEMU 进程的 host wall/user/system CPU 时间 |
@@ -446,18 +429,19 @@ cargo xtask starry perf [options]
 | `--shell-prefix` | 发送 `--shell-init-cmd` 前匹配的提示子串 |
 | `--start-marker`/`--stop-marker` | Guest stdout 标记，控制采样窗口起止 |
 | `--workload-timeout` | 采样窗口超时（秒），超时则停止 QEMU |
+| `--qemu-arg <ARG>` | 追加一个原始 QEMU 参数，可重复；选项和值分别传入 |
 | `--qperf-metrics` | 启用 feature-gated 的 in-guest qperf 指标计数 |
 | `--flamegraph` | 即使 `--format` 非 SVG 也生成火焰图 |
-| `--flamegraph-kind` | 火焰图格式：`Svg`（默认）/`Html`/`Folded` |
+| `--flamegraph-kind` | 火焰图格式：`svg`（默认）/`html`/`folded` |
 | `--full-stack` | 保留本构建可采集的最深栈 |
-| `--perf-callchain`（别名 `--callchain`） | qperf callchain 模式：`Leaf`（最快）/`Fp`（需帧指针）/`Logical` |
+| `--perf-callchain`（别名 `--callchain`） | 调用栈采集模式：支持 `leaf`、`fp`，当前不支持 `logical`。不指定时默认 `leaf`；指定 `--full-stack` 时有效模式为 `fp` |
 | `--perf-debuginfo` | 添加 DWARF 调试信息并保留符号 |
 | `--perf-force-frame-pointers` | 强制帧指针以支持 FP 解栈 |
 | `--demangle` | 在 qperf-analyzer 中强制 Rust demangle |
 | `--no-truncate` | 火焰图中保留极小帧（min width 设为 0） |
 | `--include-kernel-symbols` | 包含内核符号（StarryOS 默认开启） |
 | `--include-user-symbols` | 包含用户符号（当前 qperf 仅解析内核 ELF） |
-| `--symbol-style` | 折叠栈符号风格：`Full`（默认）/`Short`/`Module` |
+| `--symbol-style` | 折叠栈符号风格：`full`（默认）/`short`/`module` |
 | `--focus` | 为匹配正则的帧生成额外的聚焦折叠栈/火焰图 |
 | `--kernel-filter` | 仅保留内核态帧 |
 | `--smp` | CPU 核数 |
@@ -491,7 +475,7 @@ cargo xtask starry kmod build [--arch <ARCH>] [--target <TARGET>] [--config <PAT
 | `-t/--target <TARGET>` | target triple |
 | `--smp <CPUS>` | CPU 核数 |
 | `--debug` | debug 构建 |
-| `--vmconfigs <VMCONFIGS>`（可重复） | Guest VM 配置文件列表 |
+| `--vmconfig <VMCONFIGS>`（可重复） | Guest VM 配置文件列表 |
 
 | 子命令 | 说明 |
 |--------|------|
@@ -502,8 +486,9 @@ cargo xtask starry kmod build [--arch <ARCH>] [--target <TARGET>] [--config <PAT
 | `test qemu` | QEMU 测试 |
 | `test uboot` | U-Boot 测试（Axvisor 独有） |
 | `test board` | 板级测试 |
-| `defconfig <BOARD>` | 生成默认板卡配置 |
-| `config ls` | 列出可用板卡名称 |
+| `defconfig <PRESET>` | 导出指定预设的构建配置 |
+| `config ls` | 列出可用预设、板卡 ID 和目标 |
+| `config show` | `config show --preset <NAME>`，展示解析结果，不修改快照 |
 
 **各运行目标的额外参数**：
 
@@ -521,10 +506,10 @@ cargo xtask starry kmod build [--arch <ARCH>] [--target <TARGET>] [--config <PAT
 | `test uboot` | `-b/--board <BOARD> [--guest <GUEST>] [--uboot-config <P>]` | `--guest` 默认 `linux` |
 | `test board` | `[-g/--test-group <G>] [-c/--test-case <C>] [--board <B>] [-b/--board-type <T>] [--server <H>] [--port <P>] [--list]` | — |
 
-Axvisor 的平台与 x86 虚拟化后端由 Build Config 的 feature 声明，QEMU CPU、UEFI 和设备参数由所选 TOML 定义。`vmx` 与 `svm` 分别对应 Intel 和 AMD 的虚拟化构建能力。
+Axvisor 的平台支持由 Build Config 的 features 选择，QEMU CPU、UEFI 和设备参数由所选 TOML 定义。x86 虚拟化后端不在 Build Config 的 features 中选择：`vmx` 和 `svm` 不是合法的构建 feature，axbuild 会拒绝；运行时 Axvisor 根据 CPUID 探测当前环境支持的 Intel VMX 或 AMD SVM 能力，并选用对应后端。QEMU CPU 参数或真实硬件负责向 Axvisor 暴露这些能力。
 
 ```bash
 cargo xtask axvisor build
-cargo xtask axvisor qemu --vmconfigs os/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
+cargo xtask axvisor qemu --vmconfig os/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
 cargo xtask axvisor test uboot --board OrangePi-5-Plus
 ```
