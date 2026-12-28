@@ -18,40 +18,72 @@ on:
       - "kernels/**/Cargo.toml"
       - "kernels/**/README*.md"
       - "apps/**"
+      - "scripts/jenkins/checks/benchmarks/**"
       - ".github/workflows/docs.yml"
-  # Fallback for nights when the benchmark update job cannot dispatch this workflow.
   schedule:
-    - cron: "0 23 * * *"
+    # Jenkins starts at 21:40 UTC. Wait for that build if it is still running.
+    - cron: "15 22 * * *"
   workflow_dispatch:
     inputs:
-      benchmark_run_id:
-        description: Benchmarks workflow run containing the current updates.
-        required: false
-        default: ""
-        type: string
-      benchmark_revision:
-        description: Tested revision for the benchmark updates.
-        required: false
-        default: ""
-        type: string
-      benchmark_date:
-        description: UTC date for the benchmark updates.
+      benchmark_build:
+        description: "Scheduled Jenkins build number, latest, or blank for docs only"
         required: false
         default: ""
         type: string
 
 permissions:
-  actions: read
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: docs-pages
   queue: max
 
 jobs:
+  reports:
+    name: Collect Jenkins benchmarks
+    permissions:
+      contents: read
+    if: >-
+      (github.event_name == 'schedule' || inputs.benchmark_build != '') &&
+      github.repository == 'rcore-os/tgoskits' &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/jenkins-test')
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    outputs:
+      revision: ${{ steps.read.outputs.revision }}
+      date: ${{ steps.read.outputs.date }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/jenkins
+            tools/ci
+      - id: read
+        name: Collect Jenkins reports
+        env:
+          JENKINS_JOB_URL: https://jenkins.rcoreos.com/job/TGOSKits/job/Common/job/tgoskits-ci/
+          JENKINS_USER: ${{ secrets.JENKINS_USER }}
+          JENKINS_API_TOKEN: ${{ secrets.JENKINS_API_TOKEN }}
+          BENCHMARK_BUILD: ${{ inputs.benchmark_build != 'latest' && inputs.benchmark_build || '' }}
+        run: python3 scripts/jenkins/github/benchmark_docs.py
+      - uses: actions/upload-artifact@v7
+        if: steps.read.outputs.directory != ''
+        with:
+          name: benchmark-updates
+          path: ${{ steps.read.outputs.directory }}/*.json
+          if-no-files-found: error
+          retention-days: 30
+
   build:
+    needs: reports
+    if: >-
+      !cancelled() &&
+      (needs.reports.result == 'success' ||
+       (needs.reports.result == 'skipped' && github.event_name != 'schedule' && !inputs.benchmark_build))
+    permissions:
+      contents: read
+      pages: write
     name: Build docs
     runs-on: ubuntu-latest
     steps:
@@ -66,22 +98,18 @@ jobs:
         uses: actions/configure-pages@v6
 
       - name: Download benchmark updates
-        if: >-
-          github.event_name == 'workflow_dispatch' &&
-          inputs.benchmark_run_id != ''
+        if: needs.reports.outputs.revision != ''
         uses: actions/download-artifact@v8
         with:
           name: benchmark-updates
-          run-id: ${{ inputs.benchmark_run_id }}
-          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/benchmark-updates
 
       - name: Prepare performance dashboard
         env:
           PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
-          BENCHMARK_RUN_ID: ${{ github.event.inputs.benchmark_run_id || '' }}
-          BENCHMARK_REVISION: ${{ github.event.inputs.benchmark_revision || '' }}
-          BENCHMARK_DATE: ${{ github.event.inputs.benchmark_date || '' }}
+          BENCHMARK_RUN_ID: ${{ needs.reports.outputs.revision != '' && github.run_id || '' }}
+          BENCHMARK_REVISION: ${{ needs.reports.outputs.revision }}
+          BENCHMARK_DATE: ${{ needs.reports.outputs.date }}
           BENCHMARK_UPDATES: ${{ runner.temp }}/benchmark-updates
         run: |
           python3 tools/ci/ci_perf_pages.py \
@@ -98,6 +126,10 @@ jobs:
           path: docs/build
 
   deploy:
+    if: "!cancelled() && needs.build.result == 'success'"
+    permissions:
+      pages: write
+      id-token: write
     name: Deploy to GitHub Pages
     needs: build
     runs-on: ubuntu-latest

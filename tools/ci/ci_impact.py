@@ -34,7 +34,7 @@ FULL_PATHS = {
 SOFT_GLOBAL_PATHS = {Path("Cargo.lock")}
 FULL_PREFIXES = (
     Path(".cargo"),
-    Path(".github/ci"),
+    Path("scripts/jenkins/checks"),
     Path(".github/workflows"),
     Path("tools/axbuild"),
     Path("tools/ci"),

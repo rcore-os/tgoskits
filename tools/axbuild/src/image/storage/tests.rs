@@ -96,10 +96,29 @@ async fn storage_fetches_registry_on_every_creation() {
 
     Storage::new_from_config(&config).await.unwrap();
     let requests_after_first_creation = registry_url.request_count();
+    let path = config.download_dir.join(REGISTRY_FILENAME);
+    let previous = fs::read_to_string(&path).unwrap();
+    let mut reader = fs::File::open(&path).unwrap();
+    let replacement = test_support::register_text(
+        "updated.toml",
+        sample_registry().replace("0.0.1", "0.0.2").into_bytes(),
+    );
     Storage::new_from_config(&config).await.unwrap();
-
     assert!(registry_url.request_count() > requests_after_first_creation);
-    assert!(config.download_dir.join(REGISTRY_FILENAME).is_file());
+    let updated = ImageConfig {
+        registry: replacement.url().into(),
+        ..config
+    };
+    Storage::new_from_config(&updated).await.unwrap();
+
+    let mut snapshot = String::new();
+    reader.read_to_string(&mut snapshot).unwrap();
+    assert_eq!(
+        snapshot, previous,
+        "a reader must retain its complete snapshot"
+    );
+    let current: ImageRegistry = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(current.images[0].version, "0.0.2");
 }
 
 #[tokio::test]
@@ -132,7 +151,7 @@ async fn pull_image_uses_separate_download_and_extract_dirs() {
 }
 
 #[tokio::test]
-async fn unchanged_archive_preserves_modified_extracted_image_without_marker() {
+async fn unchanged_archive_preserves_modified_image_and_protects_untracked_output() {
     let archive = make_tar_gz(&[("kernel.bin", b"kernel")]);
     let sha256 = sha256_hex(&archive);
     let archive_url = test_support::register_bytes("linux.tar.gz", archive);
@@ -158,6 +177,42 @@ async fn unchanged_archive_preserves_modified_extracted_image_without_marker() {
     assert_eq!(extracted_again, extracted);
     assert_eq!(fs::read(extracted.join("sentinel")).unwrap(), b"keep");
     assert_eq!(archive_url.request_count(), 1);
+
+    // Older versions removed the lock when closing it.
+    fs::remove_file(storage.extract_dir.join("linux.lock")).unwrap();
+    let error = storage
+        .pull_image(ImageSpecRef::parse("linux"), true)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("unknown image source"));
+    assert_eq!(fs::read(extracted.join("sentinel")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn shared_download_refresh_cannot_reuse_an_older_extraction() {
+    let root = tempdir().unwrap();
+    let store = |archive: Vec<u8>| {
+        let digest = sha256_hex(&archive);
+        let url = test_support::register_bytes("linux.tar.gz", archive);
+        test_storage(
+            root.path(),
+            ImageRegistry {
+                images: vec![image_entry("linux", "1", &digest, url.url())],
+            },
+        )
+    };
+    let spec = ImageSpecRef::parse("linux");
+    let first = store(make_tar_gz(&[("kernel", b"first")]));
+    let original = first.pull_image(spec, true).await.unwrap();
+    let invalid = store(b"not an archive".to_vec());
+    for _ in 0..2 {
+        assert!(invalid.pull_image(spec, true).await.is_err());
+        assert_eq!(fs::read(original.join("kernel")).unwrap(), b"first");
+    }
+    let updated = store(make_tar_gz(&[("kernel", b"replacement")]));
+    updated.pull_image(spec, false).await.unwrap();
+    let extracted = updated.pull_image(spec, true).await.unwrap();
+    assert_eq!(fs::read(extracted.join("kernel")).unwrap(), b"replacement");
 }
 
 #[tokio::test]
@@ -242,6 +297,51 @@ async fn fixed_registry_preserves_modified_rootfs_across_storage_reloads() {
     assert_eq!(fs::read(rootfs_again).unwrap(), b"locally modified");
     assert_eq!(registry_url.request_count(), 2);
     assert_eq!(archive_url.request_count(), 1);
+
+    // Evicting the shared archive must not reset a workspace pinned to the
+    // same source digest.
+    fs::remove_file(config.download_dir.join(format!("{image_name}.tar.xz"))).unwrap();
+    let restored = reloaded_storage
+        .pull_rootfs_image(ImageSpecRef::parse(image_name))
+        .await
+        .unwrap();
+    assert_eq!(archive_url.request_count(), 2);
+    assert_eq!(fs::read(restored).unwrap(), b"locally modified");
+
+    let base = workspace.path().join("offline");
+    fs::create_dir(&base).unwrap();
+    fs::write(base.join(image_name), b"offline").unwrap();
+    fs::write(
+        base.join("SHA256SUMS"),
+        format!("{}  {image_name}\n", sha256_hex(b"offline")),
+    )
+    .unwrap();
+    let mut storage = reloaded_storage;
+    let spec = ImageSpecRef::parse(image_name);
+    storage.prebuilt = Some(base.clone());
+    assert!(
+        storage
+            .pull_rootfs_image_with_prepare(spec, |_| bail!("prepare failed"))
+            .await
+            .is_err()
+    );
+    storage.prebuilt = None;
+    storage.pull_rootfs_image(spec).await.unwrap();
+    assert_eq!(fs::read(&rootfs).unwrap(), b"locally modified");
+    storage.prebuilt = Some(base.clone());
+    storage.pull_rootfs_image(spec).await.unwrap();
+    assert_eq!(fs::read(&rootfs).unwrap(), b"offline");
+    storage.prebuilt = None;
+    storage.pull_rootfs_image(spec).await.unwrap();
+    assert_eq!(fs::read(&rootfs).unwrap(), b"rootfs");
+    fs::remove_file(rootfs.with_extension("img.lock")).unwrap();
+    fs::write(&rootfs, b"untracked").unwrap();
+    for source in [None, Some(base)] {
+        storage.prebuilt = source;
+        let error = storage.pull_rootfs_image(spec).await.unwrap_err();
+        assert!(format!("{error:#}").contains("unknown image source"));
+        assert_eq!(fs::read(&rootfs).unwrap(), b"untracked");
+    }
 }
 
 #[tokio::test]
@@ -275,6 +375,12 @@ async fn changed_archive_replaces_modified_rootfs() {
         },
     );
 
+    // Another task has already refreshed the shared download, but the
+    // original workspace still contains the modified, older extraction.
+    new_storage
+        .pull_image(ImageSpecRef::parse(image_name), false)
+        .await
+        .unwrap();
     let published_during_prepare = rootfs.clone();
     let error = new_storage
         .pull_rootfs_image_with_prepare(ImageSpecRef::parse(image_name), move |image| {
@@ -316,7 +422,6 @@ async fn changed_archive_replaces_modified_rootfs() {
         .unwrap();
 
     assert_eq!(fs::read(&updated_rootfs).unwrap(), b"prepared new rootfs");
-    assert!(!updated_rootfs.with_extension("img.pending").exists());
     assert!(
         fs::read_dir(root.path().join("extracted"))
             .unwrap()
@@ -342,6 +447,7 @@ async fn corrupt_archive_is_redownloaded_and_reextracted() {
         },
     );
     fs::write(root.path().join("downloads/linux.tar.gz"), b"corrupt").unwrap();
+    fs::write(root.path().join("extracted/linux.lock"), sha256_hex(b"old")).unwrap();
     let stale_extract_dir = root.path().join("extracted/linux");
     fs::create_dir_all(&stale_extract_dir).unwrap();
     fs::write(stale_extract_dir.join("rootfs.img"), b"old-rootfs").unwrap();
@@ -410,8 +516,8 @@ async fn ensure_managed_rootfs_accepts_locally_prepared_non_registry_image() {
         .expect("locally prepared non-registry rootfs should be accepted");
 }
 
-#[test]
-fn offline_rootfs_prepares_private_copy_and_rejects_corruption() {
+#[tokio::test]
+async fn offline_rootfs_prepares_private_copy_and_rejects_corruption() {
     let dir = tempdir().unwrap();
     let base = dir.path().join("base");
     fs::create_dir(&base).unwrap();
@@ -423,13 +529,26 @@ fn offline_rootfs_prepares_private_copy_and_rejects_corruption() {
         format!("{}  rootfs-test.img\n", sha256_hex(b"original")),
     )
     .unwrap();
-    publish_prebuilt_rootfs(&source, &target, |image| {
-        fs::write(image, b"private")?;
-        Ok(())
-    })
+    publish_prebuilt_rootfs(
+        acquire_path_lock(&target).await.unwrap(),
+        &source,
+        &target,
+        |image| {
+            fs::write(image, b"private")?;
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(fs::read(&source).unwrap(), b"original");
     fs::write(&source, b"corrupt").unwrap();
-    assert!(publish_prebuilt_rootfs(&source, &target, |_| panic!("must validate first")).is_err());
+    assert!(
+        publish_prebuilt_rootfs(
+            acquire_path_lock(&target).await.unwrap(),
+            &source,
+            &target,
+            |_| panic!("must validate first")
+        )
+        .is_err()
+    );
     assert_eq!(fs::read(&target).unwrap(), b"private");
 }

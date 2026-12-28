@@ -29,8 +29,8 @@ UEFI load options 时读取该文件。排查候选入口 panic 时先检查实�
 验收仍须获得 pid1、activation、systemd、marker 与
 `STARRY_NIXOS_SYSTEM_PASSED` 的完整有序证据；ESP 准备测试不能替代真实启动。
 
-宿主没有 Nix 时，先检查 `.github/ci/checks/starry-apps.toml` 中
-`starry-nixos-x86-64-qemu` 的容器入口。该检查通过 `nixos/nix:2.33.1`
+宿主没有 Nix 时，先检查 `scripts/jenkins/checks/apps/starry/nixos.toml` 中
+`nixos-qemu-x86-64` 的容器入口。该检查通过 `nixos/nix:2.33.1`
 与 `nix develop --accept-flake-config -c` 提供固定开发环境，运行
 `cargo xtask starry app qemu -t nixos --arch x86_64 --cap nix`；
 不要仅因宿主缺少 Nix 就认定无法执行验收。
@@ -89,7 +89,7 @@ UEFI 原生（`loader::boot_server::UefiBackend`）、LoongArch `arceos-efi`（`
 
 ## D3 外置 UEFI 栈无人值守启动
 
-当前版本 D3 CI 检查在 `.github/ci/checks/axvisor.toml` 中保持注释；旧 CI 环境没有登记 D3 板卡，启用后会因板卡申请返回 HTTP 404，须待板卡服务迁移并确认可用后启用。在此之前，D3 验收只能按 [D3 test suite](../../../../tests/system/axvisor/board/tianhong-minipc-d3/README.md) 的构建与运行命令手动执行，历史记录不能替代本版 `test pass!`。
+D3 的 Linux 客户机检查已在 `scripts/jenkins/checks/test-suit/axvisor/boards.toml` 启用。验收步骤见 [D3 test suite](../../../../tests/system/axvisor/board/tianhong-minipc-d3/README.md)，历史记录不能替代本版 `test pass!`。
 
 D3 若固件只提供 UNDI/NII，不先识别缺失的 DPC、SNP、MNP、ARP、IP4、UDP4、DHCP4 或 TCP 协议，就不能把“无网卡”归因于 Realtek NII。
 
@@ -481,7 +481,7 @@ RISC-V 退出 Boot Services 前核对最终内存图。读取 EFI 描述符时�
 RISC-V EFI 在退出启动服务前确认启动 hart 对应逻辑 CPU 0；没有固件拓扑时，单核回退使用实际启动 hart ID。入口切换私有栈时短暂屏蔽中断，调用固件启动服务时启用 SIE，保留固件陷阱向量和 sscratch。退出服务成功后立即屏蔽本地中断，并使用 PC 相对地址把 stvec 指向内核的启动异常向量，再写入内核 sscratch。进入链接虚址后重新安装虚址形式的 stvec。退出前核对内核和逐处理器虚址与 RAM 映射的区间；映像装载地址偏离平坦链接地址时，链接地址可能已被 RAM 的恒等映射占用。启动服务仍可用时，载荷或静态资源准备失败应通过原 `FirmwareBootContext` 释放此前取得的 EFI 页，并将错误返回加载器。每次预检以该次原始 EFI 描述符核对 `earlycon` 的设备所有权。确认的 UART 页先记入候选内存图，再计算拆分后的 RAM 映射和 UART 别名的页表预算。UART 映射无法放入预算时，在退出服务前回退到保留原内存图的 SBI 方案。退出后才访问已选设备，实际建表消费已验证的映射序列。
 
 使用 `cargo xtask axloader test qemu --target riscv64-unknown-uefi` 复现
-`.github/ci/checks/boot.toml` 中的 `test-axloader-riscv64-efi`。
+`scripts/jenkins/checks/test-suit/axvisor/qemu.toml` 中的 `axloader-qemu-riscv64`。
 默认使用 ostool 缓存的 RISC-V EDK II，可成对传入 `--firmware-code` 和
 `--firmware-vars` 复核其他固件。若内核在解析固件设备树时返回
 `EFI_COMPROMISED_DATA`，在 `efi_pe_entry` 对照 `sp` 与设备树物理范围。
@@ -949,7 +949,7 @@ staging、case 和工作目录执行 `prebuild.sh`。排查时区分启动、网
 - create 只校验清单，upload 校验长度/摘要并移入不可变缓冲；`ready` 仅表示传输完成。装载或交接准备失败返回顶层 `{code,message}`，保留 failed 事务的首错并释放源缓冲；相同清单重试不清错，DELETE 后才可重新创建。旧 epoch、错误 binding、文件未齐或其他 boot ID 不得破坏当前事务。设备明确拒绝必须经 server/WebSocket 到达 CLI 并终止会话，不能继续等待广播。
 - `prepare` 产生拥有目标镜像及载荷的执行对象；成功写完 `202 ready_to_handoff` 后才能进入终结分支。响应写失败须析构本次执行对象、回滚临时资源，保留 ready 事务；成功后关闭连接/网络并释放 server 和源上传缓冲，再交接自有目标载荷。LoongArch axstd 的普通 heap 析构必须早于运行时停稳和 handoff seal。主机 start 响应不确定时仅查询同 epoch/ID；明确 ready 才能同 ID 重试，否则报告交接结果未确认并继续串口观察，不能自动重建或跨代重启。
 - 切换 v7 前暂停新 session/OTA，确认旧设备没有 pending/trial，停止旧 server，备份配置及 OTA 数据。人工移除旧 `boot_arch`、`uefi_http` 和 `loader_network.public_base_url` 配置，仅清理已备份的 `loader-ota/devices.json` 观测缓存；保留 jobs、images、板卡身份、电源配置及设备回滚记录。离线安装配套 v7 launcher/loader 和 host/server，再重新发现验证，不通过旧协议 OTA 过渡。
-- 实体板卡发布通过 `context::board_elf::BoardElf` 持有独立的 ELF 传输副本，使用固定 Rust 工具链 `llvm-tools` 组件中的 `llvm-objcopy --strip-debug` 去掉 DWARF，防止 Starry 的调试 ELF 超过已部署 ostool-server 的 64 MiB 内核上传上限。原始 ELF、AXBT/AXKS 保留用于调试；传输副本必须保留符号表、EFI 入口和全部装载段，不能使用 `--strip-all`。临时 ELF/BIN 由板卡运行结束后统一清理。ASUS NUC15CRH 沿用板卡配置中的 `RDRIVE_ACPI_LOAD_AML=0`；Linux 客体测试先执行 `.github/ci/checks/axvisor.toml` 中的两条镜像准备命令，缺少构建机镜像时不能将目标内核的路径错误归因于 axloader。
+- 实体板卡发布通过 `context::board_elf::BoardElf` 持有独立的 ELF 传输副本，使用固定 Rust 工具链 `llvm-tools` 组件中的 `llvm-objcopy --strip-debug` 去掉 DWARF，防止 Starry 的调试 ELF 超过已部署 ostool-server 的 64 MiB 内核上传上限。原始 ELF、AXBT/AXKS 保留用于调试；传输副本必须保留符号表、EFI 入口和全部装载段，不能使用 `--strip-all`。临时 ELF/BIN 由板卡运行结束后统一清理。ASUS NUC15CRH 沿用板卡配置中的 `RDRIVE_ACPI_LOAD_AML=0`；Linux 客体测试入口是 `scripts/jenkins/checks/test-suit/axvisor/boards.toml` 中的 `axvisor-board-nuc15crh`。若提示缺少客户机启动文件，先核对 `linux-smp1.toml` 的镜像路径和 `tools/axbuild/src/axvisor/rootfs.rs` 中 `ensure_guest_image_bundles()` 的准备结果，再排查 axloader。
 - `cargo xtask axloader test qemu --target x86_64-unknown-uefi` 必须上传真实 ArceOS UEFI ELF，跨同一 FAT 镜像的独立启动验证无附加字段、仅 cmdline、仅 initramfs、两者都有以及 ESP initramfs 回退；成功证据来自内核的 `HOST_CMDLINE`、`HOST_INITRAMFS_PASSED`，不能只停在 `ready_to_handoff`。
 - 同一入口的 `ota_qemu::payloads::OsPayloads` 构建 Starry 和 AxVisor，再复用 HTTP 事务上传真实 ELF 与归档。Starry 用户态和 AxVisor Linux 客体须在内存根运行 `axloader-smoke.sh`、检查参数及文件写读，输出各自完整成功行；不能把 cmdline 回显、host banner 或 VM 创建日志当作客体执行证据。AxVisor 用例等待管理 shell 后执行 `vm console 1`，要求嵌套 KVM（VMX/SVM）、2 vCPU、2 GiB、`host,-la57`；不改为 TCG 或跳过客体来掩盖缺失能力。证据保存在 `target/axbuild/axloader/qemu/x86-*` 的独立 ESP、VARS、串口和 stderr。
 - 三系统夹具通过 `AXBUILD_NO_SNAPSHOT=1` 子进程调用 OS 的 `cargo xtask` 构建，检查 `.starry.toml`/`.axvisor.toml` 构建前后字节不变。直接调用保存快照的 CLI 路径会改变用户后续默认选择；不要在多线程父进程中设置全局环境来关闭持久化。

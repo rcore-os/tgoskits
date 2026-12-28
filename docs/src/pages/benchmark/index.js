@@ -29,7 +29,7 @@ import {
 
 const DIRECTION_LABELS = {higher: '越高越好', lower: '越低越好', neutral: '无方向'};
 const WORST_FIRST = ['regressed', 'watch', 'improved', 'stable', 'new', 'absent'];
-const WORKFLOW_URL = 'https://github.com/rcore-os/tgoskits/actions/workflows/benchmarks.yml';
+const WORKFLOW_URL = 'https://github.com/rcore-os/tgoskits/actions/workflows/docs.yml';
 const SOURCE_URL = 'https://github.com/rcore-os/tgoskits/tree/main/tests/benchmarks';
 const NAV_ID = 'benchmark-side-nav';
 const DOCS_URL = '/docs/ci/testing/benchmarks';
@@ -75,7 +75,7 @@ export default function BenchmarkPage() {
   const navLinks = useMemo(
     () => [
       {label: '原始数据 history.json', href: url, external: true},
-      {label: '基准工作流', href: WORKFLOW_URL, external: true},
+      {label: '文档发布工作流', href: WORKFLOW_URL, external: true},
       {label: '基准验证说明', href: DOCS_URL},
       {label: 'tests/benchmarks 目录', href: SOURCE_URL, external: true},
     ],
@@ -461,10 +461,10 @@ export default function BenchmarkPage() {
         {loadStatus === 'ready' && !view && (
           <State title="暂无基准数据">
             <p>
-              历史数据为空。基准工作流成功运行并发布后，这里会显示每次构建的结果。
+              历史数据为空。Jenkins 完成基准测试并由 GitHub 发布报告后，这里会显示测试结果。
             </p>
             <a href={WORKFLOW_URL} target="_blank" rel="noreferrer">
-              查看基准工作流
+              查看文档发布工作流
             </a>
           </State>
         )}
@@ -557,7 +557,7 @@ export default function BenchmarkPage() {
                       基线取每条折线在当前构建之前的最近 10 个有效数据点（不含当前这次），去掉一个最大值和一个最小值后求平均；有效点不足 10 个就有几个算几个，只有
                       1~2 个时不去极值直接求平均；当前构建之前没有有效数据点的指标标为新增，不计入综合变化。相对基线劣化超过 10% 标为退化、超过 5% 标为关注，改善超过 5% 标为改善，其余视为持平。指标名称和单位由
                       <code>tools/ci/ci_perf_report.py</code> 从各测例的结果行解析，
-                      <code>.github/ci/checks/benchmarks.toml</code> 说明每个用例在哪个架构或板卡上运行。
+                      <code>scripts/jenkins/checks/benchmarks/</code> 说明每个用例在哪个架构或板卡上运行。
                     </p>
                   </div>
                 </>

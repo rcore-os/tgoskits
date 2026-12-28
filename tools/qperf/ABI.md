@@ -66,7 +66,7 @@ flowchart LR
 ## 3. 验证与迁移
 
 与 QEMU 版本无关的确定性回归仍在持续集成中执行：主 CI 的 `std tests` 检查
-（`.github/ci/checks/workspace.toml`）运行 `cargo test -p qperf --test reg` 与
+（`scripts/jenkins/checks/workspace/tools.toml`）运行 `cargo test -p qperf --test reg` 与
 `python3 tools/qperf/tests/prebuild.py`。插件构建、真实加载与采样回归严格绑定
 QEMU 11.1.1，不在持续集成中运行，需要在项目容器中按下述序列手动复现；宿主还需要
 `cc` 与用户态 `qemu-x86_64`（`qemu_sample.py` 编译并在 QEMU 下运行 `workload.c`）：

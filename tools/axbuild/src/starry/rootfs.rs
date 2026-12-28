@@ -791,6 +791,11 @@ url = "https://example.invalid/fixture.tar.gz"
         /// current (child) process so Storage exercises its cache-hit path.
         fn write_cached_registry_config(root: &Path, image_name: &str) {
             let archive = b"cached archive";
+            fs::write(
+                root.join(image_name).with_extension("img.lock"),
+                sha256_hex(archive),
+            )
+            .unwrap();
             fs::write(root.join("fixture.tar.gz"), archive).unwrap();
             let registry = test_support::register_text(
                 "registry.toml",
@@ -840,6 +845,7 @@ url = "https://example.invalid/fixture.tar.gz"
             fs::create_dir_all(&cache_dir).unwrap();
             let cached = cache_dir.join(image_name);
             fs::write(&cached, b"pre-existing cached rootfs image").unwrap();
+            fs::write(cached.with_extension("img.lock"), file_sha256_hex(&cached)).unwrap();
             ImageConfig::write_config(
                 root,
                 &ImageConfig {
@@ -1131,8 +1137,9 @@ exec debugfs "$@"
                 case.rootfs_path, published,
                 "run copy must be an independent path from the cached image"
             );
-            assert!(
-                !published.with_extension("img.pending").exists(),
+            assert_eq!(
+                fs::read(published.with_extension("img.lock")).unwrap(),
+                b"prebuilt",
                 "successful prebuilt publication must not leave a pending marker"
             );
             // The cached image is the prepared publish copy: its APK mirror
@@ -1231,8 +1238,8 @@ exec debugfs "$@"
                 let sentinel_bytes = b"pre-existing clean cached image";
                 let sentinel_digest = sha256_hex(sentinel_bytes);
                 fs::write(&cached, sentinel_bytes).unwrap();
-                let pending_marker = cached.with_extension("img.pending");
-                fs::write(&pending_marker, b"rootfs publication pending\n").unwrap();
+                let pending_marker = cached.with_extension("img.lock");
+                fs::write(&pending_marker, b"pending").unwrap();
 
                 let write_log = root.join("debugfs-writes.log");
                 run_child_test(
@@ -1252,7 +1259,7 @@ exec debugfs "$@"
                 );
                 assert_eq!(
                     fs::read(&pending_marker).unwrap(),
-                    b"rootfs publication pending\n",
+                    b"pending",
                     "failed extraction must preserve the pending marker for retry"
                 );
                 let leftover_extract_temp = fs::read_dir(root).unwrap().any(|entry| {
@@ -1306,7 +1313,8 @@ exec debugfs "$@"
                     },
                 );
                 assert_no_debugfs_writes(&write_log);
-                assert_eq!(fs::read_dir(root.join("cache")).unwrap().count(), 1);
+                // Only the original image and its source lock may remain.
+                assert_eq!(fs::read_dir(root.join("cache")).unwrap().count(), 2);
                 assert_eq!(
                     file_sha256_hex(&source),
                     source_original,
@@ -1317,13 +1325,10 @@ exec debugfs "$@"
                     cached_original,
                     "pre-existing same-name cache image must remain unchanged"
                 );
-                assert!(
-                    !root
-                        .join("cache")
-                        .join(IMAGE)
-                        .with_extension("img.pending")
-                        .exists(),
-                    "unexpected pending publication marker in cache"
+                assert_eq!(
+                    fs::read_to_string(cached.with_extension("img.lock")).unwrap(),
+                    cached_original,
+                    "failed preparation must preserve the cached source identity"
                 );
                 let cache_pending = fs::read_dir(root.join("cache")).unwrap().any(|entry| {
                     entry

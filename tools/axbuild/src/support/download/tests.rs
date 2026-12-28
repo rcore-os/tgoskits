@@ -3,12 +3,41 @@ use tempfile::tempdir;
 use super::*;
 
 #[tokio::test]
-async fn recoverable_lock_accepts_dead_process_pid() {
+async fn path_lock_excludes_other_openers_and_recovers_abandoned_locks() {
     let workspace = tempdir().unwrap();
-    let lock_path = workspace.path().join("download.lock");
-    fs::write(&lock_path, "pid=999999\n").unwrap();
+    let output = workspace.path().join("download");
+    let path = lock_path(&output);
+    fs::write(&path, "pid=4294967295\n").unwrap();
+    let owner = tokio::time::timeout(Duration::from_secs(5), acquire_path_lock(&output))
+        .await
+        .expect("an abandoned lock must not block a new download")
+        .unwrap();
 
-    assert!(recoverable_lock(&lock_path).await.unwrap());
+    // Another namespace cannot rely on the recorded PID or clock.
+    let waiter = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    waiter
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(matches!(
+        waiter.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(owner);
+    // A concurrent fork can retain the descriptor briefly until exec. Exercise
+    // the actual bounded acquisition path and check the original inode again.
+    let next = tokio::time::timeout(Duration::from_secs(5), acquire_path_lock(&output))
+        .await
+        .expect("the next owner must make progress once the first owner exits")
+        .unwrap();
+    assert!(matches!(
+        waiter.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(next);
 }
 
 #[tokio::test]

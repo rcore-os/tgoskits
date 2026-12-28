@@ -1,6 +1,7 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Barrier},
+    sync::{Arc, Barrier, Mutex, mpsc},
+    time::Duration,
 };
 
 use super::common::FakeCargoRunner;
@@ -65,13 +66,37 @@ fn parallel_checks_run_concurrently_and_collect_failures() {
         })
         .collect::<Vec<_>>();
     let barrier = Arc::new(Barrier::new(2));
-    let report = run_parallel_checks(root.path(), root.path(), &checks, 2, |_, target, check| {
-        assert!(target.ends_with("worker-0") || target.ends_with("worker-1"));
-        barrier.wait();
-        Ok((check.package != "package-0", Vec::new(), Vec::new()))
-    })
+    let (send, receive) = mpsc::channel();
+    let receive = Mutex::new(receive);
+    let mut progress = Vec::new();
+    let report = run_parallel_checks(
+        root.path(),
+        root.path(),
+        &checks,
+        2,
+        |line| {
+            progress.push(line.to_owned());
+            send.send(()).unwrap();
+        },
+        |_, target, check| {
+            assert!(target.ends_with("worker-0") || target.ends_with("worker-1"));
+            barrier.wait();
+            if check.package == "package-1" {
+                // The first failure must be reported while its peer is still running.
+                receive
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
+            Ok((check.package != "package-0", Vec::new(), Vec::new()))
+        },
+    )
     .unwrap();
 
+    assert_eq!(progress.len(), 2);
+    assert!(progress[0].contains("1/2 FAIL package-0"));
+    assert!(progress[1].contains("2/2 PASS package-1"));
     assert_eq!(report.passed_checks, 1);
     assert_eq!(report.failed_packages(), vec!["package-0"]);
     assert_eq!(
@@ -96,9 +121,14 @@ fn parallel_fail_fast_does_not_dispatch_remaining_checks() {
         })
         .collect::<Vec<_>>();
     // One worker exercises the same dispatch boundary without scheduling races.
-    let report = run_parallel_checks(root.path(), root.path(), &checks, 1, |_, _, _| {
-        Ok((false, Vec::new(), Vec::new()))
-    })
+    let report = run_parallel_checks(
+        root.path(),
+        root.path(),
+        &checks,
+        1,
+        |_| {},
+        |_, _, _| Ok((false, Vec::new(), Vec::new())),
+    )
     .unwrap();
 
     assert_eq!(report.failed_packages(), vec!["package-0"]);

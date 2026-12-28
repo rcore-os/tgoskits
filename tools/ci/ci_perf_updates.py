@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Collect performance report metrics into the benchmark bridge artifact.
 
-The benchmark matrices upload one JSON array per check.  Without expected
-matrices, this helper preserves partial local collection.  When repeatable
-``--expected-matrix SOURCE=JSON`` entries are provided, every source and report
-must exactly match the planner before any output is written.
+The Jenkins exporter verifies the scheduled build and its per-check reports.
+This helper combines the metrics in deterministic order into one JSON array
+per source. Sources with no active checks produce no update.
 """
 
 from __future__ import annotations

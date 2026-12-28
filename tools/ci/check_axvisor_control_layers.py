@@ -32,7 +32,7 @@ constants this check compares (one regex per language, because no compiler sees
 both).
 
 This file is only as strong as the command that runs it. It is wired into the
-always-run static check (`.github/ci/checks/static.toml`) on purpose: the
+Jenkins Preflight check (`scripts/jenkins/checks/common/formatting.toml`) on purpose: the
 incremental `cargo xtask test --since` derives its package set from changed
 paths, while the static check covers the control-plane source tree regardless
 of the target or Cargo features. `check_scan_coverage` asserts that the path

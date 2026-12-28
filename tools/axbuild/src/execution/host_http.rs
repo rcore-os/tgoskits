@@ -393,16 +393,19 @@ mod tests {
         };
 
         let mut first = Some(HostHttpServerGuard::start(&config, "first").unwrap());
+        let mut conflicts = 0;
         let second = HostHttpServerGuard::start_with_retry(&config, "second", || {
-            // Only release the port once bind has actually returned AddrInUse.
-            drop(
-                first
-                    .take()
-                    .expect("the port must be reusable after guard teardown"),
-            );
+            // Keep the port busy through one retry. Even after teardown another
+            // listener can hold the port, so later retries must remain valid.
+            conflicts += 1;
+            match conflicts {
+                1 => {}
+                2 => drop(first.take()),
+                _ => thread::sleep(BIND_RETRY_INTERVAL),
+            }
         })
         .unwrap();
-        assert!(first.is_none());
+        assert!(conflicts >= 2 && first.is_none());
         drop(second);
     }
 

@@ -496,7 +496,7 @@ legacy `scripts/loong-qemu-smoke.py` 继续保留用于旧 axstd loader 回归�
 需要隔离 TAP 网络或实体板卡。
 
 当前 native Loong QEMU 结果不构成实体 LoongArch 硬件验收。实体板卡通过
-`.github/ci/checks/arceos.toml` 中的 native firmware 用例直接启动 ArceOS：
+`scripts/jenkins/checks/test-suit/arceos/qemu.toml` 中的 native firmware 用例直接启动 ArceOS：
 
 ```bash
 cargo xtask arceos test board \

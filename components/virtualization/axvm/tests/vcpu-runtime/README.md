@@ -39,4 +39,4 @@ cargo xtask ktest qemu -p axvm --test vcpu_runtime --arch riscv64 \
   --qemu-config components/virtualization/axvm/tests/vcpu-runtime/riscv64/qemu.toml
 ```
 
-[CI 配置](../../../../../.github/ci/checks/axvisor.toml) 按架构分别登记这两组路径。运行器检查 `AXTEST_CASE` 和 `AXTEST_SUMMARY`，要求至少一个用例通过、没有失败，并收到 `AXTEST_SUITE_OK`。
+[CI 配置](../../../../../scripts/jenkins/checks/test-suit/axvisor/qemu.toml) 按架构分别登记这两组路径。运行器检查 `AXTEST_CASE` 和 `AXTEST_SUMMARY`，要求至少一个用例通过、没有失败，并收到 `AXTEST_SUITE_OK`。

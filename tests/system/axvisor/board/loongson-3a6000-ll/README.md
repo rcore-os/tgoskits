@@ -65,9 +65,8 @@ AXBUILD_NO_SNAPSHOT=1 cargo xtask axvisor test board \
 
 ### 2.2 持续集成
 
-`.github/ci/checks/axvisor.toml` 以 `axvisor-board` 注册本用例，使用 `board` runner
-和空 `cache_key`，默认每次执行一次 Linux 完整验收。它替换了龙芯 ArceOS Hello
-的默认实板 CI；原 `cargo xtask arceos test board --board loongson-3a6000-ll --test-case http-boot`
+`scripts/jenkins/checks/test-suit/axvisor/boards.toml` 保留了龙芯板测模板，暂未启用。
+原 `cargo xtask arceos test board --board loongson-3a6000-ll --test-case http-boot`
 仍可用于手动检查加载器与早期控制台。QEMU 的两个 Linux 客户机检查独立保留。
 
 镜像下载沿用 `Storage::pull_image()` 和 `download_file_verified_sha256()`：自托管

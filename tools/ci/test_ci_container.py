@@ -1,66 +1,12 @@
 #!/usr/bin/env python3
-import contextlib
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
-from ci_images import IMAGES, STARRY, build_config, image_tag, matrix_images, resolve, reusable_archives
-from ci_plan import PlanContext, build_main_plan
+from ci_images import IMAGES, STARRY, build_config, image_tag, matrix_images, resolve
 
 
 class ContainerTests(unittest.TestCase):
-    def test_branch_plan_reuses_only_matching_archives_from_one_successful_push(self):
-        repo = "owner/project"
-        branch = "topic/images"
-        env = dict(GITHUB_REPOSITORY=repo, GITHUB_REF="refs/heads/" + branch,
-                   GITHUB_EVENT_NAME="push", GITHUB_RUN_ID="11")
-        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
-            def git(*args):
-                return subprocess.check_output(["git", *args], text=True).strip()
-
-            def commit(path):
-                Path(path).parent.mkdir(parents=True, exist_ok=True)
-                Path(path).touch()
-                git("add", ".")
-                git("-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgSign=false",
-                    "commit", "-qm", path)
-                return git("rev-parse", "HEAD")
-
-            git("init", "-q")
-            run = dict(id=10, event="push", conclusion="success", head_branch=branch,
-                       head_repository={"full_name": repo}, head_sha=commit("kernel.rs"),
-                       path=".github/workflows/ci.yml")
-            artifacts = [dict(name="ci-image-" + name, expired=name == "axvisor-lvz")
-                         for name in IMAGES]
-
-            def plan(missing=IMAGES, **overrides):
-                with patch("ci_images.actions_api", side_effect=[
-                        {"workflow_runs": [run]}, {"artifacts": artifacts}]):
-                    return reusable_archives(missing, env | overrides)
-
-            commit("tools/containers/starry/aarch64.toml")
-            expected = set(IMAGES) - {"starry-aarch64", "axvisor-lvz"}
-            self.assertEqual(plan(), {name: 10 for name in expected})
-            self.assertEqual(plan(["base"]), {"base": 10})
-            self.assertEqual(plan(["starry-x86_64"]), {})
-            for event in ("pull_request", "workflow_dispatch"):
-                self.assertEqual(plan(GITHUB_EVENT_NAME=event), {})
-            for branch_name in ("dev", "main"):
-                with patch.dict(run, head_branch=branch_name):
-                    self.assertEqual(plan(GITHUB_REF="refs/heads/" + branch_name), {})
-            for field, value in (("head_repository", {"full_name": "fork/project"}),
-                                 ("head_branch", "other"), ("head_sha", "f" * 40),
-                                 ("event", "pull_request"), ("conclusion", "failure"),
-                                 ("id", 11), ("path", ".github/workflows/other.yml")):
-                with self.subTest(field=field), patch.dict(run, {field: value}):
-                    self.assertEqual(plan(), {})
-            with patch.dict(artifacts[0], expired=True):
-                self.assertEqual(plan(), {})
-            commit("rust-toolchain.toml")
-            self.assertEqual(plan(), {})
-
     def test_rebuilds_only_changed_node_and_descendants(self):
         def missing(*changed):
             def lookup(name, parent):
@@ -71,6 +17,11 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(missing("base"), set(IMAGES))
         self.assertEqual(missing("starry-x86_64"), {"starry-x86_64"})
         self.assertEqual(missing("axvisor-lvz"), {"axvisor-lvz"})
+        # CI may hand off after LVZ. All other derived images still need publication.
+        plan = resolve("auto", lambda *_: "")
+        self.assertEqual(set(plan["additional"]), set(plan["derived"]) - {"axvisor-lvz"})
+        lvz_only = resolve("auto", lambda name, _: "" if name == "axvisor-lvz" else "pinned")
+        self.assertEqual(lvz_only["additional"], [])
         self.assertNotEqual(image_tag("starry-aarch64", "one"), image_tag("starry-aarch64", "two"))
 
     def test_workspace_dependency_changes_reuse_published_images(self):
@@ -143,13 +94,6 @@ class ContainerTests(unittest.TestCase):
         for branch in ("dev", "main"):
             build_config("base", dict(PUBLISH="true", GITHUB_REF="refs/heads/" + branch,
                                       GITHUB_EVENT_NAME="push"))
-
-    def test_guest_architecture_selects_prebuilt_environment(self):
-        plan = build_main_plan(PlanContext(repository="rcore-os/tgoskits",
-                                           repository_owner="rcore-os", event_name="push"))
-        images = {row["container_image"] for row in plan["starry_matrix"]["include"]
-                  if "starry test qemu" in row["command"]}
-        self.assertEqual(images, set(STARRY))
 
 
 if __name__ == "__main__":

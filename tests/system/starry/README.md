@@ -91,9 +91,8 @@ AKA-00-SG2002在原无线条件齐备时，五项按`boot → tennis-yolo → us
 
 ## CI范围与未自动执行
 
-- 主CI四架构QEMU及AKA、VisionFive2、JL在`.github/ci/checks/starry.toml`；普通OrangePi和robot selector在`axvisor.toml`。
-- 真实robot工作流在`axvisor-nightly.toml`；Apps和benchmark由各自清单/入口负责。
-- LicheeRV Nano两份运行配置、Rock4D一份目前未注册主CI/nightly，不因搬目录自动启用。
+- 日常 CI 运行四架构 QEMU 和 SG2002、VisionFive2、BananaPi K3 板测，见 `scripts/jenkins/checks/test-suit/starryos/`。
+- OrangePi 等未启用板测保留为注释。应用和性能任务由 `scripts/jenkins/checks/apps/` 和 `scripts/jenkins/checks/benchmarks/` 分别调度。
 - AKA `usb2-libuvc-init`保留disabled模板；旧注释中的网络限制是历史描述，不据此认定当前网络必然不可用。
 - system仍有5项安装到`starry-known-fail`，默认不执行；其余部分程序可能因架构/设备不适用输出skip。编译、被发现与有效功能通过必须分开记录。
 

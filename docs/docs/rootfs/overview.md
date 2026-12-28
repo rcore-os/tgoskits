@@ -89,17 +89,18 @@ registry 每次创建 `Storage` 时都会重新获取，并把展开后的副本
 
 ### 2.3 拉取流程
 
-`Storage::pull_rootfs_image()` 先通过 registry 解析镜像，再调用 `download_file_verified_sha256()` 准备归档。归档复用且目标 rootfs 已存在时，函数会保留现有工作镜像；只有归档新增、归档被替换或目标 rootfs 缺失时，才通过 `extract_rootfs_archive()` 重新解包。
+`Storage::pull_rootfs_image()` 先通过 registry 解析镜像，再调用 `download_file_verified_sha256()` 准备归档。`Extraction::begin()` 根据工作镜像的来源摘要和上次解压状态决定是否保留本地改动。归档和工作镜像可以独立清理，旧镜像首次使用时的处理见[镜像更新规则](../build/image.md#更新规则)。
 
 ```mermaid
 flowchart TD
     START["pull_rootfs_image"] --> RESOLVE["resolve_image"]
     RESOLVE --> DOWNLOAD["ensure_archive + sha256"]
     DOWNLOAD --> LOCK["acquire_path_lock(rootfs_path)"]
-    LOCK --> REUSE{"归档复用且 rootfs 存在"}
+    LOCK --> REUSE{"rootfs 已就绪且来源匹配"}
     REUSE -->|是| KEEP["保留 extract_dir 中的工作 rootfs"]
     REUSE -->|否| EXTRACT["临时目录解包并查找同名 rootfs"]
     EXTRACT --> REPLACE["rename 或替换目标 rootfs"]
+    REPLACE --> DONE["记录来源摘要"]
 ```
 
 并发控制使用 `acquire_path_lock()` 锁住目标 rootfs 路径，避免多个 xtask 同时解包或改写同一个镜像。压缩格式由文件魔数判断，支持 gzip、xz 和未压缩 tar。

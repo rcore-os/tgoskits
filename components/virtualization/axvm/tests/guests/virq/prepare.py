@@ -23,15 +23,15 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+import tomllib
 from typing import Sequence
 
-ZEPHYR_REVISION = "32229d0b6cc60a1906307311b8e79ec483ad1e88"
+PINS = tomllib.loads(Path(__file__).with_name("inputs.toml").read_text())
+ZEPHYR_REVISION = PINS["zephyr"]
 ZEPHYR_REPOSITORY = "https://github.com/zephyrproject-rtos/zephyr"
-TOOLCHAIN_ARCHIVE_URL = (
-    "https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu-a/10.3-2021.07/binrel/"
-    "gcc-arm-10.3-2021.07-x86_64-aarch64-none-elf.tar.xz"
-)
-TOOLCHAIN_ARCHIVE_SHA256 = "6f74b1ee370caeb716688d2e467e5b44727fdc0ed56023fe5c72c0620019ecef"
+TOOLCHAIN_ARCHIVE_URL = PINS["url"]
+TOOLCHAIN_ARCHIVE_SHA256 = PINS["sha256"]
 TOOLCHAIN_ROOT_NAME = "gcc-arm-10.3-2021.07-x86_64-aarch64-none-elf"
 # The old standalone workflow pinned these versions; keep the same set so the
 # guest build stays byte-comparable with the previous runs.
@@ -137,23 +137,23 @@ def clone_pinned(source: Path) -> None:
     source.parent.mkdir(parents=True, exist_ok=True)
     print(f"[virq] cloning Zephyr {ZEPHYR_REVISION} into {source}")
     run(["git", "init", "--quiet", str(source)])
-    run(["git", "-C", str(source), "remote", "add", "origin", ZEPHYR_REPOSITORY])
-    try:
-        run(
-            [
-                "git",
-                "-C",
-                str(source),
-                "fetch",
-                "--depth",
-                "1",
-                "origin",
-                ZEPHYR_REVISION,
-            ]
-        )
-    except RuntimeError:
-        print("[virq] shallow fetch of the pinned revision failed; fetching all refs")
-        run(["git", "-C", str(source), "fetch", "origin"])
+    # Fetch by URL so a retry can reuse an interrupted checkout, even if an
+    # older run already registered origin. Never expand to the full history.
+    delays = (0, 2, 4, 8)
+    for attempt, delay in enumerate(delays, start=1):
+        if delay:
+            print(f"[virq] retrying pinned Zephyr fetch in {delay}s (attempt {attempt}/{len(delays)})", flush=True)
+            time.sleep(delay)
+        command = ["git", "-C", str(source)]
+        if delay:
+            command.extend(["-c", "http.version=HTTP/1.1"])
+        command.extend(["fetch", "--no-tags", "--depth", "1", ZEPHYR_REPOSITORY, ZEPHYR_REVISION])
+        try:
+            run(command)
+            break
+        except RuntimeError:
+            if attempt == len(delays):
+                raise
     run(["git", "-C", str(source), "checkout", "--detach", ZEPHYR_REVISION])
 
 
@@ -196,6 +196,11 @@ def install_toolchain(cache: Path) -> str:
         if archive.is_file() and hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
             print(f"[virq] removing corrupt toolchain archive {archive}")
             archive.unlink()
+        shared = os.getenv("VIRQ_TOOLCHAIN_ARCHIVE")
+        if shared and Path(shared).is_file():
+            with Path(shared).open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() == expected:
+                    archive = Path(shared)
         if not archive.is_file():
             print(f"[virq] downloading {TOOLCHAIN_ARCHIVE_URL}")
             with tempfile.NamedTemporaryFile(
@@ -224,7 +229,18 @@ def install_toolchain(cache: Path) -> str:
             finally:
                 temporary.unlink(missing_ok=True)
         print(f"[virq] unpacking {archive}")
-        run(["tar", "-xJf", str(archive), "-C", str(root)])
+        # Keep the build user's ownership even when container UID 0 lacks CAP_CHOWN.
+        with tempfile.TemporaryDirectory(dir=root, prefix=".unpack-") as tmp:
+            run(["tar", "--no-same-owner", "-xJf", str(archive), "-C", tmp])
+            staged = Path(tmp) / TOOLCHAIN_ROOT_NAME
+            if not (staged / "bin/aarch64-none-elf-gcc").is_file():
+                raise RuntimeError(f"Missing compiler in {archive}")
+            destination = root / TOOLCHAIN_ROOT_NAME
+            if not Path(f"{prefix}gcc").is_file():
+                # Retire incomplete installs left by earlier in-place extraction.
+                if destination.is_dir() and not destination.is_symlink():
+                    destination.rename(Path(tmp) / "previous")
+                staged.rename(destination)
     if not Path(f"{prefix}gcc").is_file():
         raise RuntimeError(f"{prefix}gcc is missing after unpacking {archive}")
     return str(prefix)

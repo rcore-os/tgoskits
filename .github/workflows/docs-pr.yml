@@ -19,7 +19,7 @@ on:
       - "kernels/**/README*.md"
       - "apps/**"
       - "!apps/common/**"
-      - ".github/ci/checks/benchmarks.toml"
+      - "scripts/jenkins/checks/benchmarks/**"
       - ".github/actions/build-docs/**"
       - ".github/workflows/docs-pr.yml"
 

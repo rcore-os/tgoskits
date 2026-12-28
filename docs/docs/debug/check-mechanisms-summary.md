@@ -95,7 +95,7 @@ cargo xtask sync-lint
 
 - `tools/axbuild/src/checks/sync_lint/mod.rs`
 - [`docs/docs/build/sync_lint.md`](/docs/build/sync_lint)
-- `.github/workflows/ci.yml`
+- `.github/workflows/jenkins-ci.yml`
 
 后续改进方向：
 

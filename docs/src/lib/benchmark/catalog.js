@@ -45,7 +45,7 @@ export const BOARDS = {
 
 /**
  * `suite` mirrors the `[[check.suite]]` fields of
- * `.github/ci/checks/benchmarks.toml`; `source` is the repository directory
+ * `scripts/jenkins/checks/benchmarks/`; `source` is the repository directory
  * that holds the benchmark. `plugins/benchmark` keeps both in sync with the
  * manifest.
  */

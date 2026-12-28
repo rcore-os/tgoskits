@@ -163,7 +163,7 @@ FEATURES=block-root-smoke cargo xtask arceos qemu -p arceos-helloworld --arch aa
 cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/http-control-plane/control-plane
 ```
 
-ArceOS 配置通过 `-device nvme,drive=disk0` 接入下载后的 Alpine 根盘，并以 `root=/dev/nvme0n1 rw` 选择该盘。应用断言根类型为块设备、`/etc/alpine-release` 非空且 `/etc/issue` 不再来自测试归档，最后输出 `HOST_DISK_ROOT_PASSED`；该完整入口已纳入 `.github/ci/checks/arceos.toml` 的 AArch64 应用与套件作业。
+ArceOS 配置通过 `-device nvme,drive=disk0` 接入下载后的 Alpine 根盘，并以 `root=/dev/nvme0n1 rw` 选择该盘。应用断言根类型为块设备、`/etc/alpine-release` 非空且 `/etc/issue` 不再来自测试归档，最后输出 `HOST_DISK_ROOT_PASSED`；该完整入口已纳入 `scripts/jenkins/checks/test-suit/arceos/qemu.toml` 的 AArch64 boot 测试组。
 
 Axvisor HTTP 用例显式切到 NVMe 根，删除、重建并再次启动 VM，创建请求使用打包后的自带配置和镜像路径；无需旧 initramfs 或内核内嵌镜像。
 

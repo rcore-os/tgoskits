@@ -1,110 +1,25 @@
 #!/usr/bin/env python3
-"""Verify cross-file CI invariants that unit tests cannot observe alone.
-
-Specifically:
-1. Every top-level workspace source root in Cargo.toml is covered by `ci.yml`
-   `pull_request.paths`, and `!**/*.md` stays last.
-2. Shared Starry smoke payloads link to the canonical benchmark sources.
-3. Fork pull requests cannot route onto non-board or Wi-Fi-secret self-hosted
-   runners in `reusable-check-matrix.yml`, and public container images avoid
-   injecting registry login credentials.
-4. `benchmarks.yml` `benchmark-updates` depends on every performance producer.
-"""
+"""Validate Jenkins suite ownership and mirrored StarryOS payloads."""
 
 from pathlib import Path
-import re
 import sys
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
-WORKSPACE_MANIFEST = WORKSPACE_ROOT / "Cargo.toml"
-CI_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/ci.yml"
-REUSABLE_MATRIX_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/reusable-check-matrix.yml"
-BENCHMARKS_WORKFLOW = WORKSPACE_ROOT / ".github/workflows/benchmarks.yml"
 
 
 def main() -> int:
-    errors: list[str] = []
+    sys.path.insert(0, str(WORKSPACE_ROOT / "scripts/jenkins/planning"))
+    from ci_suite import validate_suite_catalog
+    from matrix import CATALOGS, catalog
+    from routing import route_checks
 
-    for workflow in (CI_WORKFLOW, REUSABLE_MATRIX_WORKFLOW, BENCHMARKS_WORKFLOW):
-        if not workflow.is_file():
-            errors.append(f"missing workflow: {workflow.relative_to(WORKSPACE_ROOT)}")
-    if errors:
-        return report(errors)
-
-    ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
-    reusable_text = REUSABLE_MATRIX_WORKFLOW.read_text(encoding="utf-8")
-    benchmarks_text = BENCHMARKS_WORKFLOW.read_text(encoding="utf-8")
-
-    # 1. Workspace source roots vs ci.yml pull_request.paths
-    pr_paths = list_items_in_order(mapping_block(ci_text, "pull_request", 2), "paths", 4)
-    if not pr_paths or pr_paths[-1] != "!**/*.md":
-        errors.append("ci.yml pull_request.paths must end with '!**/*.md'")
-    for source_root in sorted(workspace_source_roots()):
-        expected = f"{source_root}/**"
-        if expected not in pr_paths:
-            errors.append(
-                f"ci.yml pull_request.paths is missing workspace root '{expected}'"
-            )
-
-    # 2. Starry smoke and benchmark cases use one copy of each shared file
-    errors.extend(check_mirrored_payload_consistency(WORKSPACE_ROOT))
-
-    # 3. Fork PR runner security boundary and public GHCR credentials
-    reusable_run = mapping_block(reusable_text, "run", 2)
-    require_contains(
-        errors,
-        reusable_run,
-        "github.event.pull_request.head.repo.full_name != github.repository",
-        "reusable-check-matrix must detect fork pull requests before selecting self-hosted runners",
-    )
-    require_contains(
-        errors,
-        reusable_run,
-        "matrix.allow_fork_pull_request",
-        "reusable-check-matrix must require allow_fork_pull_request for fork board opt-in",
-    )
-    require_contains(
-        errors,
-        reusable_run,
-        "!matrix.wifi_secrets",
-        "reusable-check-matrix must block fork pull requests from Wi-Fi secret checks",
-    )
-    credentials = mapping_block(reusable_run, "credentials", 6)
-    require_contains(
-        errors,
-        credentials,
-        "username: anonymous",
-        "reusable-check-matrix must set anonymous container username to skip GHCR login",
-    )
-    if "password:" in credentials:
-        errors.append(
-            "reusable-check-matrix container credentials must omit password for public GHCR images"
-        )
-
-    # 4. benchmarks.yml updates job depends on every performance producer.
-    updates_job = mapping_block(benchmarks_text, "benchmark-updates", 2)
-    updates_needs = set(list_items_in_order(updates_job, "needs", 4))
-    for required_producer in (
-        "plan",
-        "arceos_performance",
-        "axvisor_performance",
-        "starry_performance",
-        "starry_board_performance",
-    ):
-        if required_producer not in updates_needs:
-            errors.append(
-                f"benchmarks.yml benchmark-updates must depend on '{required_producer}'"
-            )
-
+    errors = check_mirrored_payload_consistency(WORKSPACE_ROOT)
+    for mode in CATALOGS:
+        checks = catalog(mode, workspace=WORKSPACE_ROOT)
+        if mode == "main":
+            checks, _, _ = route_checks(WORKSPACE_ROOT, checks)
+        validate_suite_catalog(WORKSPACE_ROOT, checks)
     return report(errors)
-
-
-def workspace_source_roots() -> set[str]:
-    manifest = WORKSPACE_MANIFEST.read_text(encoding="utf-8")
-    members = manifest.split("members = [", maxsplit=1)[1].split("]", maxsplit=1)[0]
-    package_paths = re.findall(r'^\s+"([^"]+)",?$', members, flags=re.MULTILINE)
-    package_paths.extend(re.findall(r'\bpath\s*=\s*"([^"]+)"', manifest))
-    return {Path(package_path).parts[0] for package_path in package_paths}
 
 
 def check_mirrored_payload_consistency(workspace_root: Path) -> list[str]:
@@ -223,27 +138,6 @@ def list_items_in_order(text: str, key: str, indent: int) -> list[str]:
         for line in mapping_block(text, key, indent).splitlines()
         if line.strip().startswith("- ")
     ]
-
-
-def named_step_block(text: str, name: str) -> str:
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if line.strip() != f"- name: {name}":
-            continue
-        indent = len(line) - len(line.lstrip())
-        block = [line]
-        for nested_line in lines[index + 1 :]:
-            nested_indent = len(nested_line) - len(nested_line.lstrip())
-            if nested_line and nested_indent <= indent:
-                break
-            block.append(nested_line)
-        return "\n".join(block)
-    return ""
-
-
-def require_contains(errors: list[str], text: str, fragment: str, message: str) -> None:
-    if fragment not in text:
-        errors.append(message)
 
 
 def report(errors: list[str]) -> int:

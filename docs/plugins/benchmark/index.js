@@ -2,29 +2,33 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {parse} = require('smol-toml');
 
-const MANIFEST = path.join('.github', 'ci', 'checks', 'benchmarks.toml');
+const DIRECTORY = path.join('scripts', 'jenkins', 'checks', 'benchmarks');
+const GROUPS = {arceos: 'ArceOS', axvisor: 'AxVisor', starry: 'Starry Apps'};
 
-/**
- * Read the performance checks from the shared CI manifest.
- *
- * The manifest is the single source of truth for which check runs which
- * benchmark on which architecture or board, so the page derives provenance
- * from it instead of keeping a second copy.
- */
+function manifestFiles(directory, prefix = '') {
+  return fs.readdirSync(path.join(directory, prefix), {withFileTypes: true}).flatMap((entry) => {
+    const file = path.join(prefix, entry.name);
+    if (entry.isDirectory()) return manifestFiles(directory, file);
+    return entry.isFile() && file.endsWith('.toml') ? [file] : [];
+  });
+}
+
 function readChecks(root) {
-  const file = path.join(root, MANIFEST);
-  if (!fs.existsSync(file)) {
-    throw new Error(`benchmark manifest not found: ${file}`);
-  }
-  const manifest = parse(fs.readFileSync(file, 'utf8'));
-  const defaults = manifest.defaults ?? {};
-  return (manifest.check ?? []).map((check) => ({
-    id: check.id,
-    name: check.name,
-    group: check.group ?? defaults.group ?? manifest.group,
-    runner: check.runner ?? defaults.runner ?? manifest.default_runner,
-    suites: (check.suite ?? []).map((suite) => ({...suite})),
-  }));
+  const directory = path.join(root, DIRECTORY);
+  const files = fs.existsSync(directory) ? manifestFiles(directory).sort() : [];
+  if (!files.length) throw new Error(`benchmark manifest not found: ${directory}`);
+  return files.flatMap((file) => {
+    const group = GROUPS[file.split(path.sep)[0]];
+    if (!group) throw new Error(`unknown benchmark group: ${file}`);
+    const manifest = parse(fs.readFileSync(path.join(directory, file), 'utf8'));
+    return (manifest.check ?? []).filter((check) => check.performance_report).map((check) => ({
+      id: check.id,
+      name: check.name,
+      group,
+      runner: path.basename(file) === 'boards.toml' || check.board ? 'board' : 'linux',
+      suites: check.suite ?? [],
+    }));
+  });
 }
 
 module.exports = function benchmarkPlugin(context) {
@@ -32,7 +36,7 @@ module.exports = function benchmarkPlugin(context) {
   return {
     name: 'tgoskits-benchmark',
     getPathsToWatch() {
-      return [path.join(root, MANIFEST)];
+      return [path.join(root, DIRECTORY, '**', '*.toml')];
     },
     loadContent() {
       return {checks: readChecks(root)};

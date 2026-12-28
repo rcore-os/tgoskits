@@ -1,0 +1,215 @@
+name: PR images and external checks
+
+on:
+  workflow_call:
+    inputs:
+      external:
+        type: boolean
+        required: true
+  # Same-repository PRs need a hosted image check only when image inputs change.
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main, dev, jenkins-test]
+    paths:
+      - "tools/containers/**"
+      - "tools/ci/ci_images.py"
+      - "rust-toolchain.toml"
+      - "apps/starry/hdl-lang/setup-hdl-toolchain.sh"
+      - "drivers/net/aic8800/firmware.sha256"
+      - ".github/actions/load-container/**"
+      - ".github/actions/publish-container/**"
+      - ".github/workflows/container-prepare.yml"
+      - ".github/workflows/container-publish.yml"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  route:
+    name: Prepare PR images
+    if: >-
+      github.repository == 'rcore-os/tgoskits' && github.event_name == 'pull_request' &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
+      (inputs.external ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      checks: ${{ steps.external.outputs.checks }}
+      images: ${{ steps.images.outputs.images }}
+    steps:
+      - uses: actions/checkout@v6
+        if: inputs.external
+        with:
+          path: trusted
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/jenkins
+            tools/ci
+      - uses: actions/checkout@v6
+        if: inputs.external
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: source
+          persist-credentials: false
+          sparse-checkout: scripts/jenkins/checks
+      - id: external
+        if: inputs.external
+        working-directory: source
+        run: |
+          set -eo pipefail
+          checks=$(python3 ../trusted/scripts/jenkins/planning/local_ci.py --hosted-matrix)
+          echo "checks=$checks" >> "$GITHUB_OUTPUT"
+
+      - name: Inspect the PR merge against its base
+        uses: actions/checkout@v6
+        with:
+          path: image-inputs
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout: |
+            tools/containers
+            apps/starry/hdl-lang
+            drivers/net/aic8800
+            tools/ci
+      - id: images
+        working-directory: image-inputs
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          EXTERNAL_CHECKS: ${{ steps.external.outputs.checks }}
+        run: |
+          set -euo pipefail
+          unchanged() {
+            git diff --quiet --no-renames "$BASE" HEAD -- "$@" && return 0
+            test "$?" = 1 || exit 1
+            return 1
+          }
+          if ! unchanged tools/ci/ci_images.py .github/actions/{load,publish}-container \
+              .github/workflows/container-{prepare,publish}.yml; then
+            # The build logic itself is outside the immutable image tags.
+            target=all
+          elif ! unchanged tools/containers rust-toolchain.toml apps/starry/hdl-lang/setup-hdl-toolchain.sh \
+              drivers/net/aic8800/firmware.sha256; then
+            target=auto
+          elif [[ -n "$EXTERNAL_CHECKS" ]]; then
+            export MATRIX_IMAGES='["base","axvisor-lvz"]'
+            target=auto
+          else
+            echo 'images={"missing":[],"derived":[]}' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -I tools/ci/ci_images.py --target "$target" >> "$GITHUB_OUTPUT"
+
+      - name: Validate route
+        shell: python3 {0}
+        env:
+          EXTERNAL: ${{ inputs.external }}
+          CHECKS: ${{ steps.external.outputs.checks }}
+          IMAGES: ${{ steps.images.outputs.images }}
+        run: |
+          import json, os
+          images = json.loads(os.environ["IMAGES"])
+          if not all(isinstance(images[key], list) for key in ("missing", "derived")):
+              raise SystemExit("Invalid image plan")
+          if os.environ["EXTERNAL"] == "true":
+              checks = json.loads(os.environ["CHECKS"])
+              if not all(isinstance(checks[key], list) and checks[key] for key in ("hosted", "portable")):
+                  raise SystemExit("Incomplete external PR plan")
+
+  verify_base:
+    needs: route
+    if: github.event_name == 'pull_request' && contains(fromJSON(needs.route.outputs.images).missing, 'base')
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      names: '["base"]'
+      publish: false
+
+  verify_derived:
+    needs: [route, verify_base]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' && needs.route.result == 'success' &&
+      needs.verify_base.result != 'failure' && fromJSON(needs.route.outputs.images).derived[0] != null
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      names: ${{ toJSON(fromJSON(needs.route.outputs.images).derived) }}
+      base_ref: ${{ fromJSON(needs.route.outputs.images).refs.base }}
+      publish: false
+
+  hosted:
+    needs: [route, verify_base, verify_derived]
+    if: >-
+      !cancelled() && inputs.external && needs.route.result == 'success' && needs.route.outputs.checks != '' &&
+      needs.verify_base.result != 'failure' && needs.verify_derived.result != 'failure'
+    name: Preflight / ${{ matrix.id }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.route.outputs.checks).hosted }}
+    steps: &external_steps
+      - uses: actions/checkout@v6
+        with:
+          path: trusted
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/jenkins
+            tools/ci
+            .github/actions/load-container
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - id: image
+        if: matrix.image != 'host'
+        uses: ./trusted/.github/actions/load-container
+        with:
+          name: ${{ matrix.image == 'lvz' && 'axvisor-lvz' || 'base' }}
+          ref: ${{ fromJSON(needs.route.outputs.images).refs[matrix.image == 'lvz' && 'axvisor-lvz' || 'base'] }}
+      - name: Run the selected Jenkins check
+        working-directory: source
+        env:
+          CHECK_ID: ${{ matrix.id }}
+          SINCE_REF: ${{ github.event.pull_request.base.sha }}
+          IMAGE_KIND: ${{ matrix.image }}
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          runner=../trusted/scripts/jenkins/planning/local_ci.py
+          if [[ "$IMAGE_KIND" == host ]]; then
+            exec python3 "$runner" --hosted-check "$CHECK_ID"
+          fi
+          exec docker run --rm -v "$PWD:/ci/source" -w /ci/source \
+            -v "$GITHUB_WORKSPACE/trusted:/ci/trusted:ro" \
+            -e CI=true -e SINCE_REF -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/ci/source \
+            --entrypoint python3 "${IMAGE_REF:?missing CI image}" \
+            "$runner" --hosted-check "$CHECK_ID"
+
+  portable:
+    name: Tests / ${{ matrix.id }}
+    needs: [route, hosted]
+    if: "!cancelled() && needs.hosted.result == 'success'"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.route.outputs.checks).portable }}
+    steps: *external_steps

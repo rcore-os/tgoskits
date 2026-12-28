@@ -162,7 +162,7 @@ cargo xtask axvisor test qemu --arch x86_64 \
 
 两者共用 `tests/system/axvisor/qemu/x86_64/common/guests/acpi-ovmf/guest.toml`、同一 BusyBox initramfs 和同一 4 MiB guest firmware 输出。build config 不选择 `vmx` 或 `svm` Cargo feature；唯一的 backend 差异是外层 QEMU 的 `-cpu` 能力：VMX 暴露 EPT、unrestricted guest 和 flexpriority，SVM 暴露 SVM、NPT 和 NRIP save。因此应分别在 Intel/VMX 与 AMD/SVM KVM 宿主上运行对应 case。
 
-两项检查均登记在 `.github/ci/checks/axvisor.toml`：分别由 `kvm-intel` 与 `kvm-amd` 作业选择对应的 `functional` 启动组，在组内执行 `ovmf-acpi`。
+`scripts/jenkins/checks/test-suit/axvisor/qemu.toml` 在 Intel KVM 上运行 VMX 的 `smoke`、`functional` 和 `web-ui`。AMD SVM 仅供手动验证。
 
 资产准备复用 Ostool 的 x86_64 OVMF 缓存，可先用以下命令确认来源路径：
 
@@ -204,7 +204,7 @@ cargo xtask axvisor test qemu --arch x86_64 \
 
 ### 7.2 持续集成
 
-`.github/ci/checks/axvisor.toml` 生成一个 `kvm-amd` SVM 作业，`cache_key = ""`。`smoke` 使用 `root=/dev/nvme0n1 rw`，检查宿主磁盘读写和双 VM 磁盘隔离；`functional` 使用无盘宿主及内存根，检查过程中依次接入、退出并删除客户机。VMX/SVM 分别需要 Intel/AMD KVM 环境，互不替代验收。
+`smoke` 使用 `root=/dev/nvme0n1 rw`，检查宿主磁盘读写和双 VM 磁盘隔离；`functional` 使用无盘宿主及内存根，检查过程中依次接入、退出并删除客户机。VMX/SVM 分别需要 Intel/AMD KVM 环境，互不替代验收。
 
 ## 8. 应用入口
 

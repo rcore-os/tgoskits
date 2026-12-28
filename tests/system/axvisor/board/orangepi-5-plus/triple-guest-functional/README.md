@@ -167,4 +167,4 @@ sync
 
 ## 8. CI 注册
 
-本目录的用例登记在 `.github/ci/checks/axvisor-nightly.toml` 中，作为自托管板卡 nightly 检查 `test-axvisor-self-hosted-board-orangepi-5-plus-triple-guest-functional`，与直接运行 `cargo xtask axvisor test board` 使用同一套 `shell_check_steps` 判定。因用例直接读写板卡共享持久镜像（异常中止时可能残留未完成的 `dpkg` 状态或未修复的文件系统状态），不将其放在 PR 主门禁中。
+本目录的用例登记在 `scripts/jenkins/checks/apps/axvisor/boards.toml` 中，当前保留为注释模板，与直接运行 `cargo xtask axvisor test board` 使用同一套 `shell_check_steps` 判定。因用例直接读写板卡共享持久镜像（异常中止时可能残留未完成的 `dpkg` 状态或未修复的文件系统状态），不将其放在 PR 主门禁中。

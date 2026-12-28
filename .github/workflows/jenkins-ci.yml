@@ -1,0 +1,142 @@
+name: Jenkins CI
+run-name: Jenkins CI · ${{ github.base_ref || github.ref_name }} · ${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && 'metadata' || github.event_name }}
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main, dev, jenkins-test]
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Jenkins test selection
+        type: choice
+        options: [ci, cargo, qemu-standard, qemu, sg2002, visionfive2]
+        default: ci
+      since_sha:
+        description: Full 40-character base commit SHA for incremental CI checks.
+        required: false
+        type: string
+
+env:
+  CI_INCREMENTAL_FETCH_DEPTH: '50'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jenkins-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.ref || (github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id) || format('{0}-{1}-{2}', github.event_name, github.ref, inputs.scope || 'ci') }}
+  queue: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && 'max' || 'single' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+jobs:
+  route:
+    name: Select CI
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'rcore-os/tgoskits'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      since_ref: ${{ steps.since.outputs.since_ref }}
+    steps:
+      - name: Validate manual branch
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/main|refs/heads/dev|refs/heads/jenkins-test) ;;
+            *) echo "::error::Unsupported CI ref"; exit 1 ;;
+          esac
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}
+          sparse-checkout: tools/ci
+      - name: Resolve incremental base revision
+        id: since
+        env:
+          EVENT_NAME: workflow_dispatch
+          SINCE_SHA: ${{ inputs.since_sha }}
+        run: bash tools/ci/ci_resolve_since.sh
+
+  external:
+    name: External PR
+    if: >-
+      github.repository == 'rcore-os/tgoskits' && github.event_name == 'pull_request' &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from) &&
+      (github.event.pull_request.head.repo.full_name != github.repository ||
+       github.event.pull_request.user.login == 'dependabot[bot]' || github.actor == 'dependabot[bot]')
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/jenkins-external-pr.yml
+    with:
+      external: true
+
+  publish_images:
+    if: >-
+      github.repository == 'rcore-os/tgoskits' && github.event_name == 'push' &&
+      (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
+    permissions: &publish_permissions
+      contents: read
+      packages: write
+    uses: ./.github/workflows/container-publish.yml
+
+  publish_additional:
+    needs: publish_images
+    if: needs.publish_images.result == 'success' && fromJSON(needs.publish_images.outputs.images).additional[0] != null
+    permissions: *publish_permissions
+    uses: ./.github/workflows/container-prepare.yml
+    with:
+      names: ${{ toJSON(fromJSON(needs.publish_images.outputs.images).additional) }}
+      base_ref: ${{ fromJSON(needs.publish_images.outputs.images).refs.base }}
+      publish: true
+
+  test:
+    name: Jenkins / On demand
+    needs: route
+    if: github.event_name == 'workflow_dispatch' && needs.route.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    steps:
+      - name: ${{ vars.JENKINS_WEBHOOK == 'true' && 'Load trusted verifier' || 'Direct dispatch' }}
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          path: bridge
+          sparse-checkout: scripts/jenkins
+      - name: Validate daily check catalog
+        working-directory: bridge
+        run: python3 scripts/jenkins/planning/local_ci.py --group all --include-board --list
+      - name: Publish selection for the webhook
+        if: vars.JENKINS_WEBHOOK == 'true'
+        id: selection
+        env:
+          TEST_BASE_SHA: ${{ needs.route.outputs.since_ref }}
+          TEST_SELECTION: ${{ inputs.scope || 'ci' }}
+        run: |
+          echo "name=jenkins-input-$GITHUB_RUN_ATTEMPT-${TEST_SELECTION}_${TEST_BASE_SHA:-none}" >> "$GITHUB_OUTPUT"
+          echo "$GITHUB_RUN_ID" > "$RUNNER_TEMP/jenkins-input"
+      - name: Webhook dispatch
+        uses: actions/upload-artifact@v7
+        if: vars.JENKINS_WEBHOOK == 'true'
+        with:
+          name: ${{ steps.selection.outputs.name }}
+          path: ${{ runner.temp }}/jenkins-input
+          retention-days: 1
+          if-no-files-found: error
+      - name: Verify Jenkins accepts this commit
+        env:
+          USE_WEBHOOK: ${{ vars.JENKINS_WEBHOOK == 'true' }}
+          GITHUB_TOKEN: ${{ github.token }}
+          JENKINS_APP_SLUG: ${{ vars.JENKINS_APP_SLUG }}
+          TEST_SHA: ${{ github.sha }}
+          TEST_BASE_SHA: ${{ needs.route.outputs.since_ref }}
+          TEST_SELECTION: ${{ inputs.scope || 'ci' }}
+          JENKINS_JOB_URL: https://jenkins.rcoreos.com/job/TGOSKits/job/Common/job/tgoskits-ci/
+          JENKINS_USER: ${{ vars.JENKINS_WEBHOOK != 'true' && secrets.JENKINS_USER || '' }}
+          JENKINS_API_TOKEN: ${{ vars.JENKINS_WEBHOOK != 'true' && secrets.JENKINS_API_TOKEN || '' }}
+        run: |
+          exec python3 bridge/scripts/jenkins/github/github_gate.py --trigger

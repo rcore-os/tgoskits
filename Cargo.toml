@@ -438,10 +438,10 @@ cvi-vdec-uapi = { version = "0.1", path = "drivers/interface/cvi-vdec-uapi" }
 lock_api = { version = "0.5", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
-# Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
+# Remote U-Boot sessions use the ostool-server WebSocket endpoint.
 tokio-tungstenite = "0.30"
-ostool = "0.34.0"
-ostool-service = "0.2.0"
+ostool = "0.35.0"
+ostool-service = "0.3.0"
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.42"

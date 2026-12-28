@@ -85,7 +85,7 @@ python3 -m unittest tools/ci/test_ci_perf_dashboard.py tools/ci/test_ci_perf_pag
 
 ### PR 自动验证
 
-文档站点与目录/性能清单相关改动会触发 **Docs PR / Verify Docs**，复用 `.github/actions/build-docs` 执行 `yarn test` 与 `yarn build`（含 `onBrokenLinks` / `onBrokenMarkdownLinks` 校验）。性能历史发布脚本的 Python 单元测试由主 CI（`.github/workflows/ci.yml`）统一运行；此工作流不发布 Pages，也不运行 benchmark 配方。
+文档站点与目录/性能清单相关改动会触发 **Docs PR / Verify Docs**，复用 `.github/actions/build-docs` 执行 `yarn test` 与 `yarn build`（含 `onBrokenLinks` / `onBrokenMarkdownLinks` 校验）。性能历史发布脚本的 Python 单元测试由主 CI（`scripts/jenkins/checks/common/regression.toml`）统一运行；此工作流不发布 Pages，也不运行 benchmark 配方。
 
 ## 目录结构
 
@@ -113,7 +113,7 @@ python3 -m unittest tools/ci/test_ci_perf_dashboard.py tools/ci/test_ci_perf_pag
 
 `useVisualHeight()` 返回页面根节点的 ref，仅观察该页面的 `data-visual-pair` 与 `data-visual-copy`，更新共享的 `--visual-copy-height`。插图通过 `visual` 和自身宽高比等比缩放；卸载页面时断开观察器。不要再为页面追加另一套 Hero 高度、文字拉伸或局部图文高度覆盖。
 
-首页由 `src/pages/index.js` 和 `src/pages/index.css` 维护，保留终端演示、组件关系、三套系统、四层架构、仓库同步、硬件平台、验证与文档导航。`ArchitectureIllustration()` 维护四层架构图，`ComponentWorkspaceDiagram()` 维护仓库同步图。Components 首屏的层级框架图位于 `static/images/showcase/component-hierarchy.svg`，以 ArceOS、Starry、Axvisor 为顶层，说明系统集成、共享组件与平台适配的四层逻辑视图，不代替逐包依赖图。
+首页由 `src/pages/index.js` 和 `src/pages/index.css` 维护，保留终端演示、组件关系、三套系统、四层架构、硬件平台、验证与文档导航。`ArchitectureIllustration()` 维护四层架构图。Components 首屏的层级框架图位于 `static/images/showcase/component-hierarchy.svg`，以 ArceOS、StarryOS、Axvisor 为顶层，说明系统集成、共享组件与平台适配的四层逻辑视图，不代替逐包依赖图。
 
 OSs 菜单进入 `/oss`，由 `src/pages/oss.js` 按 ArceOS、AxVisor、Starry 的顺序组织三套系统的架构图和说明。`static/images/oss/` 保存各系统的完整 SVG，页面以内联 SVG 继承明暗主题，也提供原图入口；`oss.module.css` 维护响应式图文布局，桌面内容区沿用站点的 80% 宽度。
 
@@ -121,7 +121,7 @@ OSs 菜单进入 `/oss`，由 `src/pages/oss.js` 按 ArceOS、AxVisor、Starry �
 
 导航中的 Components 和应用案例分别进入 `/components` 与 `/apps`。Components 支持搜索与分类筛选。Components 依次展示整屏架构介绍 Hero、COMPONENT MAP 层级依赖全图和全部组件卡片；总体介绍集中在 Hero，不再设置重复介绍区或背景动画按钮。背景动效播放一次，并遵循减少动态效果设置；`src/components/catalog/Architecture.js` 组织说明，`ComponentGraph.js` 展示全部目录节点和依赖，支持缩放、定位、高亮直接依赖与使用方以及 SVG 下载。`plugins/catalog/graph-layout.js` 按系统集成、共享领域和平台归属排列节点，不把领域层次当成依赖的拓扑层次，最下方以等宽等高的卡片网格展示全部目录条目；卡片提供摘要和功能数量，点击后查看完整详情。手机端 Hero 按内容自然增高，框架图可点击打开原始 SVG。应用案例由 `src/pages/apps.js` 的 `products` 选择 PostgreSQL、Nginx、llama.cpp、Redis 和 FFmpeg，以图文说明应用场景、功能范围和运行准备，配置与源码入口仍来自插件扫描数据。页面只展示精选案例，保留 `/apps` 和已有详情路由；新增案例需核对应用 README 与运行配置。动效遵循系统的减少动态效果设置。
 
-`plugins/catalog/index.js` 的 `collectCatalog()` 在站点启动或构建时生成目录：组件取自 `components/`、`drivers/`、`memory/`、`virtualization/`、`fs/`、`net/`、`platforms/` 和三套系统目录下的 Cargo 软件包，排除测试、示例与 xtask 目录；应用取自 `apps/arceos/`、`apps/starry/` 的直接子目录及 `apps/` 顶层工具目录，排除共享脚本目录 `common`。组件以 Cargo.toml 为元数据来源，应用优先使用 README 的正文摘要。运行配置标签仅表示仓库存在对应配置，不代表当前持续集成结果。
+`plugins/catalog/index.js` 的 `collectCatalog()` 在站点启动或构建时生成目录：组件取自 `components/`、`drivers/`、`memory/`、`components/virtualization/`、`fs/`、`net/`、`platforms/` 和三套系统目录下的 Cargo 软件包，排除测试、示例与 xtask 目录；应用取自 `apps/arceos/`、`apps/starry/` 的直接子目录及 `apps/` 顶层工具目录，排除共享脚本目录 `common`。组件以 Cargo.toml 为元数据来源，应用优先使用 README 的正文摘要。运行配置标签仅表示仓库存在对应配置，不代表当前持续集成结果。
 
 新增条目无需维护页面清单。更新对应软件包的 Cargo.toml、README 或应用目录后，执行 `yarn build` 即可更新列表和详情页；缺少 README 时仍保留源码入口。`src/pages/components.js` 与 `src/pages/apps.js` 通过 `usePluginData()` 读取目录插件用 `setGlobalData()` 提供的数据，列表路由由 Docusaurus 自动注册。插件只用 `addRoute()` 为每个条目注册详情路由，统一使用 `src/templates/CatalogDetail.js`。共享图标和标题位于 `src/components/catalog/Emblem.js`、`titles.js`，详情模板不依赖列表页。运行网站需要完整仓库，以便插件读取这些目录。
 
@@ -131,7 +131,7 @@ OSs 菜单进入 `/oss`，由 `src/pages/oss.js` 按 ArceOS、AxVisor、Starry �
 
 导航中的 Benchmarks 进入 `/benchmark`。页面默认显示跨来源的性能总览；左侧是层级树导航，第一级是总览、告警和各数据源，点击数据源切换到它并紧接着展开它的分类（URL 参数 `cat`），点击分类把页面筛选到该分类并紧接着展开它的用例（URL 参数 `cases`），点击用例选中它并滚动到该用例区块，再点一次取消选中。侧栏高度固定为视口高度减去导航栏高度并在内部滚动，右边框因此通到窗口底部。顶部控制条只保留当前构建、趋势范围和视图。告警页（URL 参数 `page=alerts`）与总览、数据源并列，列出 ArceOS、AxVisor 与 Starry 中相对基线变化超过 5% 的指标，默认显示最新一次构建当天的告警，可按时间范围或指定日期查看历史，并可从任一条告警跳到对应图表。页面在浏览器里读取 `benchmark/history.json`，该文件由 `tools/ci/ci_perf_pages.py` 在 Pages 构建时维护；`plugins/benchmark` 在构建后把页面同时发布到 `benchmark/index.html`，所以旧的目录地址 `/benchmark/` 也是同一份页面。
 
-`src/lib/benchmark/` 是不依赖 React 的纯函数数据层：归一化历史数据、用例目录、基线对比、格式化、视图状态、跨来源总览、告警和 CSV 导出，测试用 `node --test` 运行。`src/components/benchmark/` 提供层级树导航、控制栏、跨来源总览、告警看板、概览、筛选、SVG 趋势图和表格；趋势图不引入图表库。`plugins/benchmark` 读取 `.github/ci/checks/benchmarks.toml`，把用例和 check、架构或板卡对应起来；`yarn test` 同时校验用例目录、清单和仓库目录一致。新增性能用例时，在 `src/lib/benchmark/catalog.js` 补一条目录项即可获得标题、分类和源码入口，不补也能显示；折线默认一个指标一张图，同一路径与单位下有多条折线就逐条拆开，只有目录项带 `aggregate` 的用例（重复采样轮次）才聚合成均值带，带 `disabled` 的用例不进入归一化后的数据。
+`src/lib/benchmark/` 是不依赖 React 的纯函数数据层：归一化历史数据、用例目录、基线对比、格式化、视图状态、跨来源总览、告警和 CSV 导出，测试用 `node --test` 运行。`src/components/benchmark/` 提供层级树导航、控制栏、跨来源总览、告警看板、概览、筛选、SVG 趋势图和表格；趋势图不引入图表库。`plugins/benchmark` 读取 `scripts/jenkins/checks/benchmarks/`，把用例和 check、架构或板卡对应起来；`yarn test` 同时校验用例目录、清单和仓库目录一致。新增性能用例时，在 `src/lib/benchmark/catalog.js` 补一条目录项即可获得标题、分类和源码入口，不补也能显示；折线默认一个指标一张图，同一路径与单位下有多条折线就逐条拆开，只有目录项带 `aggregate` 的用例（重复采样轮次）才聚合成均值带，带 `disabled` 的用例不进入归一化后的数据。
 
 ## 部署
 

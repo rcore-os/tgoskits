@@ -125,4 +125,4 @@ tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/
 └── task-switch.toml                          # 手工诊断
 ```
 
-`test board` 的默认 `.` 组仍搜索 `test-suit/axvisor` 与 `tests/benchmarks/axvisor`，`discovery.rs::CaseSource` 将应用与测试分开。正式性能测量使用 `cargo xtask benchmark --os axvisor --test task-switch` 和 `pmu/` 配置；`.github/ci/checks/benchmarks.toml` 继续以 `ktest-board` 登记 `package`、`test`、`board` 与配置路径，规划器据此校验并路由改动。root 直通 GPIO 与 `latency/` 只保留为手工诊断，不进入正式报告，不能把旧路径成功摘要写成 `task-switch-pmu` 结果。
+`test board` 的默认 `.` 组仍搜索 `test-suit/axvisor` 与 `tests/benchmarks/axvisor`，`discovery.rs::CaseSource` 将应用与测试分开。正式性能测量使用 `cargo xtask benchmark --os axvisor --test task-switch` 和 `pmu/` 配置；Jenkins 的 OrangePi 板测模板保留在 `scripts/jenkins/checks/benchmarks/axvisor/boards.toml`，默认关闭。root 直通 GPIO 与 `latency/` 只保留为手工诊断，不进入正式报告，不能把旧路径成功摘要写成 `task-switch-pmu` 结果。

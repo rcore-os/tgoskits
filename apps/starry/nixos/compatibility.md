@@ -61,7 +61,7 @@ marker contract is the current acceptance boundary.
 
 ### 2026-12-05 cgroup2 Stage-2 red/green
 
-The local CI command from `.github/ci/checks/starry-apps.toml` was used for both
+The local CI command from `scripts/jenkins/checks/apps/starry/nixos.toml` was used for both
 Stage-2 runs:
 
 ```bash

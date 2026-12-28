@@ -35,7 +35,7 @@
 
 Clippy 命令同时请求过 `--package axvisor`，现有通用入口明确跳过该软件包，因为需要专用目标及构建配置；没有把这项跳过写成通过。Axvisor 本身由实际目标构建、AArch64 内核测试及 SVM/HTTP 系统测试验证。
 
-CI 规划器检查使用 `uv run --python 3.13 --no-project python3 -m unittest discover -s tools/ci -p 'test_ci_*.py'`。`.github/ci/checks/axvisor.toml` 中仅保留一个 SVM `kvm-amd` 作业，`cache_key = ""`、`timeout_minutes = 120`，用一条命令选择六个用例；规划出的 self-hosted AMD/KVM 作业与该登记一致。
+CI 规划器检查使用 `uv run --python 3.13 --no-project python3 -m unittest discover -s tools/ci -p 'test_ci_*.py'`。当时验证的 GitHub CI 包括 AMD SVM 作业。当前 Jenkins 清单 `scripts/jenkins/checks/test-suit/axvisor/qemu.toml` 未启用 AMD SVM。
 
 ### 2.2 确定性回归
 
@@ -224,7 +224,7 @@ ASUS 原作业在加载器串口尚未完成身份绑定时由服务端于 60 �
 
 `builtin::validate_builtin()` 只解析自带包内镜像，外部资源必须是绝对路径，但其存在性延迟到相应 VM 加载。`install_builtin()` 通过私有 `validate_builtin_assets()` 显式传入准备好的目标根，继续在发布和切根前拒绝缺失、空或非普通文件的外部资源。增强现有无盘启动回归，提供完整自带内核及不存在的外部设备树：原实现因 `/board/missing.dtb` 返回 NotFound 并触发恐慌，`cargo xtask ktest qemu` 返回非零；修复后同一入口 86/86 通过，并继续断言空自带内核被拒绝。已有外部资源安装回归仍验证缺失、空资源保留旧包以及补齐后的整包替换。
 
-`.github/ci/checks/arceos.toml` 的 AArch64 应用与套件作业现在先通过 `cargo xtask image pack-initramfs` 生成归档、通过 `cargo xtask image pull --arch aarch64` 准备并校验 Alpine 根盘，再执行 `FEATURES=block-root-smoke cargo xtask arceos qemu -p arceos-helloworld --arch aarch64 --qemu-config apps/arceos/helloworld/qemu-host-initramfs-root-aarch64.toml`。同一命令本地成功，输出 `HOST_CMDLINE: root=/dev/nvme0n1 rw` 和 `HOST_DISK_ROOT_PASSED`。持续集成规划、路由和报告测试 140/140 通过。
+当前 `scripts/jenkins/checks/test-suit/arceos/qemu.toml` 的 `arceos-qemu-aarch64` 通过 boot 组运行 `tests/system/arceos/boot/host-initramfs-root`。当时本地验证输出 `HOST_CMDLINE: root=/dev/nvme0n1 rw` 和 `HOST_DISK_ROOT_PASSED`，持续集成规划、路由和报告测试 140/140 通过。
 
 ### 6.7 挂载可见性依据
 

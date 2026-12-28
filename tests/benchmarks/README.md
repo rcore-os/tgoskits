@@ -8,7 +8,7 @@ cargo xtask benchmark --os axvisor --test task-switch --plan
 cargo xtask benchmark --os starry --test compile-sim --plan
 ```
 
-[入口清单](../../tools/xtask/src/benchmark/catalog.rs) 的 `BENCHMARKS` 定义命令和目录的对应关系。[定时清单](../../.github/ci/checks/benchmarks.toml) 只登记需要自动采样的用例。手工测量和发布规则见[基准验证](../../docs/docs/ci/testing/benchmarks.md)。
+[入口清单](../../tools/xtask/src/benchmark/catalog.rs) 的 `BENCHMARKS` 定义命令和目录的对应关系。Jenkins 按[定时清单](../../scripts/jenkins/checks/benchmarks/)运行启用的测量。手工测量和发布规则见[基准验证](../../docs/docs/ci/testing/benchmarks.md)。
 
 ## 1. ArceOS 和 AxVisor
 

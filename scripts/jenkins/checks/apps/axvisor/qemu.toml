@@ -1,0 +1,23 @@
+[[check]]
+id = "axvisor-qemu-gicv2-aarch64"
+name = "QEMU aarch64 · GICv2 timer"
+timeout_minutes = 30
+impact_targets = ["axvisor:aarch64"]
+suite = [{ kind = "axvisor-qemu", arch = "aarch64", cases = ["qemu-timer-stress-v2/gicv2-timer-stress"] }]
+command = "cargo xtask axvisor app qemu --arch aarch64 -t qemu-timer-stress-v2/gicv2-timer-stress"
+
+[[check]]
+id = "axvisor-qemu-gicv3-aarch64"
+name = "QEMU aarch64 · GICv3 timer"
+timeout_minutes = 30
+impact_targets = ["axvisor:aarch64"]
+suite = [{ kind = "axvisor-qemu", arch = "aarch64", cases = ["qemu-timer-stress/gicv3-timer-stress"] }]
+command = "cargo xtask axvisor app qemu --arch aarch64 -t qemu-timer-stress/gicv3-timer-stress"
+
+[[check]]
+id = "axvisor-qemu-ivshmem-mesh-aarch64"
+name = "QEMU aarch64 · IVSHMEM 99-peer mesh"
+timeout_minutes = 90
+impact_targets = ["axvisor:aarch64"]
+suite = [{ kind = "axvisor-qemu", arch = "aarch64", cases = ["qemu/aarch64/ivshmem-mesh"] }]
+command = "cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-mesh"

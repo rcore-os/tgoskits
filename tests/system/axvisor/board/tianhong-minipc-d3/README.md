@@ -18,7 +18,7 @@ D3 是独立的 AMD 实体板卡，不复用 ASUS NUC15CRH 的 VMX 身份。仓�
 | 虚拟化能力 | AMD SVM/NPT，由运行时 CPUID 选择 | BIOS 应允许 SVM/NPT；构建不选择 `svm` 或 `vmx` Cargo feature |
 | Host UART | `/dev/ttyUSB1`，CP2102 | 仅表示当前主机线路，不证明固件暴露 UEFI `SerialIo` |
 
-`.github/ci/checks/axvisor.toml` 中保留了 D3 的实体板卡 profile `board`（`self-hosted`、`linux`、`board` runner 标签）检查模板，但该检查当前保持注释。旧 CI 环境尚未登记 D3 板卡，直接启用会在申请板卡时返回 HTTP 404；需先完成板卡服务迁移、确认 D3 可用后再取消注释启用。在此之前，本目录用例只能按第 2.2 节手动执行。仅提供 AMD KVM 的 `kvm-amd` runner 执行的是 QEMU 嵌套 SVM，不是 D3 实体板卡。
+Jenkins 的 AxVisor 流水线使用 `OSTOOL_SERVER` 指定的服务执行 D3 板测。
 
 ### 1.2 串口与 CPUID 边界
 
@@ -50,7 +50,7 @@ D3 build 显式设置 `RDRIVE_ACPI_LOAD_AML=0`。该模式仍读取 ACPI 静态�
 
 `--list` 只发现 case，不申请板卡或执行内核。宿主构建成功也只证明映像、guest 配置和 host initramfs 可以生成；实体板卡验收仍需同一 case 执行到 VM 1 控制台并取得完整 guest 输出。
 
-当前 D3 CI 检查被注释，因此以下命令都是手动入口；只有实际执行构建与板卡测试并在 VM 1 取得 `test pass!`，才能作为当前提交的板卡验收证据。
+以下命令用于手动复测。只有在 VM 1 取得 `test pass!`，才能作为当前提交的板卡验收证据。
 
 历史实机记录显示 D3 已配置 AC 来电自启动。2026-11-26 的两次正式 Linux case 均由 ostool 通过继电器自动停电/上电冷启动，全程无人工操作且两轮之间未改代码；这些记录仅说明当时的手动运行方式，不代表本版已自动或手动复验。
 
@@ -102,23 +102,11 @@ SVM 边界由 `components/virtualization/axvm/src/arch/x86_64/policy/svm/vcpu.rs
 
 2026-11-26 历史记录中的 axvm 21 个 clippy 组合与 `cargo fmt` 结果仅作为当时的静态证据，不能替代本版的编译、静态检查或实体板卡验收；本版仍需重新执行相应检查，并按第 2.2 节手动取得 D3 板卡 `test pass!`。
 
-### 3.3 CI 注释配置与清单校验
+### 3.3 CI 配置与清单校验
 
-`.github/ci/checks/axvisor.toml` 中 D3 的 `[[check]]` 与 `[[check.suite]]` 当前全部保持注释，仅保留为待启用模板。`resource_group` 是当前 CI schema 的正式字段，值必须为小写 kebab-case，并且只能用于 `board` runner；注释模板使用 `resource_group = "tianhong-minipc-d3"` 记录板卡资源类型。旧 CI 环境尚未登记 D3 板卡，启用后会返回 HTTP 404；必须先完成板卡服务迁移并确认可用，再取消注释启用。共享继电器 key 与 ASUS 相同不改变这一边界，不增加 CI 锁或专用调度逻辑。
-
-仓库没有 `cargo xtask ci` 子命令，CI 清单规划和路由校验使用已有 Python 入口。规划器默认输出 JSON；前两条命令验证 workflow 路由和 planner suite 契约，第三条命令按调度事件生成当前主 CI 矩阵。由于 D3 检查保持注释，这些命令不会生成 D3 job，不能据此宣称 D3 已有 CI 覆盖。
+`scripts/jenkins/checks/test-suit/axvisor/boards.toml` 已启用 D3 Linux 检查。以下命令校验清单，不会申请设备。
 
 ```bash
-uv run --python 3.13 --no-project python3 tools/ci/check_ci_routing.py
-
-uv run --python 3.13 --no-project python3 -m unittest discover \
-  -s tools/ci -p 'test_ci_*.py'
-
-uv run --python 3.13 --no-project python3 tools/ci/ci_plan.py \
-  --mode main \
-  --repository rcore-os/tgoskits \
-  --repository-owner rcore-os \
-  --event-name schedule
+python3 tools/ci/check_ci_routing.py
+cargo xtask ci test --manifest test-suit/axvisor/boards.toml --include-board --list
 ```
-
-需要把规划收敛到已提交的 PR 差异时，向 `ci_plan.py` 传入 `--event-name pull_request`、`--head-repository rcore-os/tgoskits` 和明确的 `--since-ref`；工作区未提交文件不在该三点 diff 中，不能据此宣称 PR 路由或 D3 验收已验证。

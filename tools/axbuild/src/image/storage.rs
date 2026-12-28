@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::Read,
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -16,7 +16,7 @@ use super::{
     spec::ImageSpecRef,
 };
 use crate::support::download::{
-    DownloadOutcome, PathLock, acquire_path_lock, download_file_verified_sha256, http_client,
+    PathLock, acquire_path_lock, download_file_verified_sha256, http_client,
 };
 
 pub const REGISTRY_FILENAME: &str = "images.toml";
@@ -41,6 +41,57 @@ pub(crate) fn prebuilt_assets() -> anyhow::Result<Option<PathBuf>> {
         path.display()
     );
     Ok(Some(path))
+}
+
+/// The archive cache and the extraction directory can outlive each other.
+/// Record the source digest on the destination's stable lock, never in a guest
+/// image. An interrupted replacement must not make the old output reusable.
+struct Extraction {
+    lock: PathLock,
+    source: String,
+    reusable: bool,
+}
+
+impl Extraction {
+    const PREBUILT: &str = "prebuilt";
+
+    fn begin(mut lock: PathLock, target: &Path, source: &str) -> anyhow::Result<Self> {
+        let mut previous = Vec::new();
+        if target.try_exists()? {
+            (&mut lock.file).take(65).read_to_end(&mut previous)?;
+            // The shared archive may have been refreshed by another workspace.
+            // It cannot prove which version produced an unmarked local image.
+            if previous != b"pending"
+                && previous != Self::PREBUILT.as_bytes()
+                && !(previous.len() == 64 && previous.iter().all(u8::is_ascii_hexdigit))
+            {
+                bail!(
+                    "unknown image source for {}; move the existing output aside before pulling \
+                     again",
+                    target.display()
+                );
+            }
+        }
+        Ok(Self {
+            lock,
+            source: source.to_owned(),
+            reusable: source != Self::PREBUILT && previous == source.as_bytes(),
+        })
+    }
+
+    fn record(lock: &mut PathLock, state: &str) -> std::io::Result<()> {
+        lock.file.rewind()?;
+        lock.file.write_all(state.as_bytes())?;
+        lock.file.set_len(state.len() as u64)
+    }
+
+    fn publish(mut self, replace: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        // Staging failures leave both the old output and its identity intact.
+        Self::record(&mut self.lock, "pending")?;
+        replace()?;
+        Self::record(&mut self.lock, &self.source)
+            .context("failed to record extracted image digest")
+    }
 }
 
 impl Storage {
@@ -70,8 +121,13 @@ impl Storage {
         let registry_filepath = registry_filepath(&config.download_dir);
         let toml_content = toml::to_string_pretty(&image_registry)
             .map_err(|e| anyhow!("Failed to serialize registry: {e}"))?;
-        fs::write(&registry_filepath, toml_content)
-            .map_err(|e| anyhow!("Failed to write registry file: {e}"))?;
+        // A reader that already opened the index must keep its complete snapshot.
+        let mut temp = tempfile::NamedTempFile::new_in(&config.download_dir)
+            .with_context(|| format!("failed to stage {}", registry_filepath.display()))?;
+        temp.write_all(toml_content.as_bytes())
+            .with_context(|| format!("failed to write {}", registry_filepath.display()))?;
+        temp.persist(&registry_filepath)
+            .with_context(|| format!("failed to publish {}", registry_filepath.display()))?;
 
         Ok(Self {
             download_dir: config.download_dir.clone(),
@@ -88,7 +144,7 @@ impl Storage {
     ) -> anyhow::Result<PathBuf> {
         let image = self.resolve_image(spec)?;
         let archive_path = self.download_dir.join(image_archive_filename(image, spec));
-        let archive_outcome = self.ensure_archive(image, &archive_path).await?;
+        let archive = self.ensure_archive(image, &archive_path).await?;
 
         if !extract {
             println!("image archive ready at {}", archive_path.display());
@@ -96,19 +152,12 @@ impl Storage {
         }
 
         let extract_dir = self.extract_dir.join(image_extract_dir_name(spec));
-        if archive_outcome == DownloadOutcome::Reused && extract_dir.is_dir() {
-            println!(
-                "image archive is unchanged; keeping extracted image at {}",
-                extract_dir.display()
-            );
+        let image_lock = acquire_path_lock(&extract_dir).await?;
+        let extraction = Extraction::begin(image_lock, &extract_dir, &image.sha256)?;
+        if extraction.reusable && extract_dir.is_dir() {
             return Ok(extract_dir);
         }
-
-        let _lock = acquire_path_lock(&extract_dir).await?;
-        if archive_outcome == DownloadOutcome::Reused && extract_dir.is_dir() {
-            return Ok(extract_dir);
-        }
-        extract_archive(&archive_path, &extract_dir).await?;
+        extract_archive(&archive_path, archive, &extract_dir, extraction).await?;
         println!("image extracted to {}", extract_dir.display());
         Ok(extract_dir)
     }
@@ -137,43 +186,26 @@ impl Storage {
             let lock = acquire_path_lock(&rootfs_path).await?;
             let destination = rootfs_path.clone();
             tokio::task::spawn_blocking(move || {
-                let _lock = lock;
-                publish_prebuilt_rootfs(&source, &destination, prepare_new)
+                publish_prebuilt_rootfs(lock, &source, &destination, prepare_new)
             })
             .await
             .context("offline rootfs preparation failed")??;
             return Ok(rootfs_path);
         }
         let archive_path = self.download_dir.join(image_archive_filename(image, spec));
-        let archive_outcome = self.ensure_archive(image, &archive_path).await?;
+        let archive = self.ensure_archive(image, &archive_path).await?;
         let image_lock = acquire_path_lock(&rootfs_path).await?;
-        let pending_path = rootfs_path.with_extension("img.pending");
 
-        if archive_outcome == DownloadOutcome::Reused
-            && rootfs_path.is_file()
-            && !pending_path.exists()
-        {
-            println!(
-                "image archive is unchanged; keeping rootfs at {}",
-                rootfs_path.display()
-            );
+        let extraction = Extraction::begin(image_lock, &rootfs_path, &image.sha256)?;
+        if extraction.reusable && rootfs_path.is_file() {
             return Ok(rootfs_path);
         }
-
-        // This is an unfinished publication, not an image version. A failed
-        // preparation keeps the old image, but must not let archive reuse
-        // suppress the next extraction attempt.
-        fs::write(&pending_path, b"rootfs publication pending\n").with_context(|| {
-            format!(
-                "failed to start rootfs publication {}",
-                rootfs_path.display()
-            )
-        })?;
         extract_rootfs_archive(
             &archive_path,
+            archive,
             &rootfs_path,
             &image.name,
-            image_lock,
+            extraction,
             prepare_new,
         )
         .await?;
@@ -197,26 +229,28 @@ impl Storage {
         &self,
         image: &ImageEntry,
         archive_path: &Path,
-    ) -> anyhow::Result<DownloadOutcome> {
+    ) -> anyhow::Result<fs::File> {
         anyhow::ensure!(
             self.prebuilt.is_none(),
             "archive {} unavailable offline",
             image.name
         );
         let client = http_client()?;
-        let outcome =
+        let archive =
             download_file_verified_sha256(&client, &image.url, archive_path, &image.sha256).await?;
         println!("image archive verified at {}", archive_path.display());
-        Ok(outcome)
+        Ok(archive)
     }
 }
 
 /// Never mutate a shared image or reuse a copy left by a previous invocation.
 fn publish_prebuilt_rootfs(
+    lock: PathLock,
     source: &Path,
     destination: &Path,
     prepare: impl FnOnce(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    let extraction = Extraction::begin(lock, destination, Extraction::PREBUILT)?;
     let parent = destination.parent().context("missing rootfs directory")?;
     anyhow::ensure!(
         source
@@ -260,7 +294,7 @@ fn publish_prebuilt_rootfs(
             destination.display()
         )
     })?;
-    replace_extracted_rootfs(&copy, destination)
+    extraction.publish(|| replace_extracted_rootfs(&copy, destination))
 }
 
 /// Returns the default managed rootfs image filename for a given architecture.
@@ -443,57 +477,44 @@ fn registry_filepath(storage_path: &Path) -> PathBuf {
     storage_path.join(REGISTRY_FILENAME)
 }
 
-async fn extract_archive(archive_path: &Path, extract_dir: &Path) -> anyhow::Result<()> {
-    if extract_dir.exists() {
-        if extract_dir.is_dir() {
-            fs::remove_dir_all(extract_dir)
-        } else {
-            fs::remove_file(extract_dir)
-        }
-        .with_context(|| format!("failed to remove {}", extract_dir.display()))?;
-    }
-    fs::create_dir_all(extract_dir)
-        .with_context(|| format!("failed to create {}", extract_dir.display()))?;
-
+async fn extract_archive(
+    archive_path: &Path,
+    mut archive: fs::File,
+    extract_dir: &Path,
+    extraction: Extraction,
+) -> anyhow::Result<()> {
     let archive_path = archive_path.to_path_buf();
     let extract_dir = extract_dir.to_path_buf();
-    let archive_path_for_task = archive_path.clone();
-    let extract_dir_for_task = extract_dir.clone();
-    let progress = ProgressBar::new_spinner();
-    progress.set_message(format!("extracting {}", archive_path.display()));
-    progress.enable_steady_tick(std::time::Duration::from_millis(100));
-
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let mut archive_file = fs::File::open(&archive_path_for_task)
-            .with_context(|| format!("failed to open {}", archive_path_for_task.display()))?;
-        unpack_archive(
-            &archive_path_for_task,
-            &mut archive_file,
-            &extract_dir_for_task,
-        )?;
-        Ok(())
+    tokio::task::spawn_blocking(move || {
+        // Keep the destination locked through publication, even on cancellation.
+        let parent = extract_dir.parent().context("missing extraction parent")?;
+        let staged = tempfile::Builder::new()
+            .prefix(".image-extract-")
+            .tempdir_in(parent)
+            .with_context(|| format!("failed to stage {}", extract_dir.display()))?;
+        unpack_archive(&archive_path, &mut archive, staged.path())?;
+        extraction.publish(|| {
+            if extract_dir.is_dir() {
+                fs::remove_dir_all(&extract_dir)
+                    .with_context(|| format!("failed to remove {}", extract_dir.display()))?;
+            } else if extract_dir.exists() {
+                fs::remove_file(&extract_dir)
+                    .with_context(|| format!("failed to remove {}", extract_dir.display()))?;
+            }
+            fs::rename(staged.path(), &extract_dir)
+                .with_context(|| format!("failed to publish {}", extract_dir.display()))
+        })
     })
     .await
-    .context("extract task failed")?;
-
-    match result {
-        Ok(()) => {
-            progress.finish_with_message(format!("extracted {}", extract_dir.display()));
-            Ok(())
-        }
-        Err(err) => {
-            progress.abandon_with_message(format!("failed to extract {}", archive_path.display()));
-            let _ = fs::remove_dir_all(extract_dir);
-            Err(err)
-        }
-    }
+    .context("extract task failed")?
 }
 
 async fn extract_rootfs_archive(
     archive_path: &Path,
+    mut archive_file: fs::File,
     rootfs_path: &Path,
     image_name: &str,
-    image_lock: PathLock,
+    extraction: Extraction,
     prepare_new: impl FnOnce(&Path) -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let archive_path = archive_path.to_path_buf();
@@ -508,7 +529,6 @@ async fn extract_rootfs_archive(
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         // Cancellation of the async caller must not unlock a publication
         // whose extraction and preparation are still running.
-        let _lock = image_lock;
         let extract_parent = rootfs_path_for_task.parent().ok_or_else(|| {
             anyhow!(
                 "rootfs output path has no parent: {}",
@@ -524,8 +544,6 @@ async fn extract_rootfs_archive(
                     extract_parent.display()
                 )
             })?;
-        let mut archive_file = fs::File::open(&archive_path_for_task)
-            .with_context(|| format!("failed to open {}", archive_path_for_task.display()))?;
         unpack_archive(&archive_path_for_task, &mut archive_file, temp_dir.path())?;
         let extracted_rootfs = find_extracted_rootfs_image(temp_dir.path(), &image_name)?;
         prepare_new(&extracted_rootfs).with_context(|| {
@@ -534,13 +552,7 @@ async fn extract_rootfs_archive(
                 archive_path_for_task.display()
             )
         })?;
-        replace_extracted_rootfs(&extracted_rootfs, &rootfs_path_for_task)?;
-        fs::remove_file(rootfs_path_for_task.with_extension("img.pending")).with_context(|| {
-            format!(
-                "failed to finish rootfs publication {}",
-                rootfs_path_for_task.display()
-            )
-        })
+        extraction.publish(|| replace_extracted_rootfs(&extracted_rootfs, &rootfs_path_for_task))
     })
     .await
     .context("rootfs extraction task failed")?;

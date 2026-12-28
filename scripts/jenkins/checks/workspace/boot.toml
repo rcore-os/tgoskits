@@ -1,0 +1,5 @@
+[[check]]
+id = "someboot-artifacts"
+name = "Someboot · Boot artifacts"
+impact_packages = ["someboot", "arceos-helloworld"]
+command = "cargo xtask test-boot-artifacts"

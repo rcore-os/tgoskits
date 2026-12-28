@@ -63,7 +63,7 @@ reached kernel build and image-registry fetch. Wrapping the same command in `pro
 
 ## CI-like P1 run
 
-`.github/ci/checks/starry-apps.toml` still schedules only the legacy app command inside `docker.io/nixos/nix:2.33.1`. P1 is not added to CI. The native-host TCG P1 command already produced the T021 evidence above; repeating the container app path would duplicate T027 rather than exercise `cargo xtask starry test nixos`.
+`scripts/jenkins/checks/apps/starry/nixos.toml` still schedules only the legacy app command inside `docker.io/nixos/nix:2.33.1`. P1 is not added to CI. The native-host TCG P1 command already produced the T021 evidence above; repeating the container app path would duplicate T027 rather than exercise `cargo xtask starry test nixos`.
 
 
 ## Scope

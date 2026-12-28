@@ -72,7 +72,7 @@ cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/ivshmem-mix
 ```
 
-`.github/ci/checks/axvisor.toml` 的合并 qcs 作业
+`scripts/jenkins/checks/test-suit/axvisor/qemu.toml` 的合并 qcs 作业
 `test-axvisor-aarch64-qemu-http-ivshmem` 使用一条 `cargo xtask` 调用依次选择
 HTTP control-plane、`ivshmem-smoke`、`ivshmem-mesh` 和 `ivshmem-mix`，不设置
 `pull_request_command` 或专用准备环境。修复后的权限回归仍使用 tgosimages v0.0.17

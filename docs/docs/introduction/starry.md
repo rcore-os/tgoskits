@@ -45,16 +45,17 @@ cargo xtask starry qemu
 
 ### 2.2 实体板卡
 
-`cargo xtask starry test board --list` 列出从 `tests/system/starry/` 根目录递归发现的板测用例。运行配置为 `board-*.toml`，构建配置位于用例目录或上层最近的构建目录。仓库现有实机用例放在 `board/` 下，例如 `tests/system/starry/board/visionfive2/boot/`。下表列出代表性平台和自托管 CI 的登记情况。
+`cargo xtask starry test board --list` 列出从 `tests/system/starry/` 根目录递归发现的板测用例。运行配置为 `board-*.toml`，构建配置位于用例目录或上层最近的构建目录。仓库现有实机用例放在 `board/` 下，例如 `tests/system/starry/board/visionfive2/boot/`。下表列出代表性平台和 Jenkins 日常板测的启用情况。
 
-| 开发板 | 架构或 SoC | 板测或预设 | 自托管 CI |
+| 开发板 | 架构或 SoC | 板测或预设 | Jenkins 日常板测 |
 | --- | --- | --- | --- |
-| OrangePi 5 Plus | AArch64 / RK3588 | 启动、USB、网络、PCIe、PWM 和 NPU 等 | 已登记 |
-| AKA-00 SG2002 | RISC-V 64 / SG2002 | 启动、USB、无线网络与 TPU 等 | 已登记 |
-| VisionFive 2 | RISC-V 64 / JH7110 | 现有根文件系统的交互 Shell 启动用例 | 已登记 |
-| JL-LSGD2K10 | LoongArch64 / LS2K1000 | 启动用例，另有 U-Boot 快速上手 | 已登记 |
-| LicheeRV Nano SG2002 | RISC-V 64 / SG2002 | 可手动运行的启动与 PWM 用例 | 未登记 |
-| ROCK 4D | AArch64 / RK3576 | 可手动运行的启动用例 | 未登记 |
-| K230 CanMV | RISC-V 64 / K230 | `k230-canmv` 构建预设 | 未登记 |
+| OrangePi 5 Plus | AArch64 / RK3588 | 启动、USB、网络、PCIe、PWM 和 NPU 等 | 已注释 |
+| AKA-00 SG2002 | RISC-V 64 / SG2002 | 启动、USB、无线网络与 TPU 等 | 已注释 |
+| VisionFive 2 | RISC-V 64 / JH7110 | 现有根文件系统的交互 Shell 启动用例 | 已启用 |
+| JL-LSGD2K10 | LoongArch64 / LS2K1000 | 启动用例，另有 U-Boot 快速上手 | 已注释 |
+| LicheeRV Nano SG2002 | RISC-V 64 / SG2002 | 启动与 PWM 用例 | 仅启用启动用例 |
+| BananaPi K3 | RISC-V 64 | BusyBox 启动及串口接收检查 | 已启用 |
+| ROCK 4D | AArch64 / RK3576 | 可手动运行的启动用例 | 未启用 |
+| K230 CanMV | RISC-V 64 / K230 | `k230-canmv` 构建预设 | 未启用 |
 
-常规 CI 板测清单（包含 OrangePi 5 Plus 原生 Starry 套件）位于 `.github/ci/checks/starry.toml`；跨 OS 机器人对照场景仍由 `.github/ci/checks/axvisor.toml` 联合登记。
+以 `scripts/jenkins/checks/test-suit/starryos/boards.toml` 中启用的检查为准。OrangePi 5 Plus 的跨系统机器人对照命令还涉及 `scripts/jenkins/checks/test-suit/axvisor/boards.toml`。两份清单目前都注释了对应的板测。

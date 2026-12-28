@@ -14,7 +14,7 @@ function temporaryRoot(name) {
 }
 
 function writeManifest(root, content) {
-  const file = path.join(root, '.github', 'ci', 'checks', 'benchmarks.toml');
+  const file = path.join(root, 'scripts', 'jenkins', 'checks', 'benchmarks', 'starry', 'qemu.toml');
   fs.mkdirSync(path.dirname(file), {recursive: true});
   fs.writeFileSync(file, content);
   return file;
@@ -26,14 +26,13 @@ test('the plugin parses manifest checks and exposes them as global data', async 
     writeManifest(
       root,
       `
-schema_version = 3
-phase = "benchmark"
-group = "Benchmarks"
-default_runner = "qcs"
+[[check]]
+id = "prepare"
+phase = "starry_build"
 
 [[check]]
 id = "demo-qemu-bench"
-group = "Demo"
+performance_report = "demo"
 name = "Demo QEMU bench"
 command = "echo ok"
 
@@ -44,9 +43,9 @@ cases = ["demo-bench"]
 
 [[check]]
 id = "demo-board-bench"
-group = "AxVisor"
+performance_report = true
 name = "Demo board bench"
-runner = "board"
+board = true
 command = "echo ok"
 
 [[check.suite]]
@@ -60,7 +59,7 @@ board = "demo-board"
     const plugin = benchmarkPlugin({siteDir: path.join(root, 'docs')});
     assert.equal(plugin.name, 'tgoskits-benchmark');
     assert.deepEqual(plugin.getPathsToWatch(), [
-      path.join(root, '.github', 'ci', 'checks', 'benchmarks.toml'),
+      path.join(root, 'scripts', 'jenkins', 'checks', 'benchmarks', '**', '*.toml'),
     ]);
 
     const content = plugin.loadContent();
@@ -69,14 +68,14 @@ board = "demo-board"
         {
           id: 'demo-qemu-bench',
           name: 'Demo QEMU bench',
-          group: 'Demo',
-          runner: 'qcs',
+          group: 'Starry Apps',
+          runner: 'linux',
           suites: [{kind: 'starry-app-qemu', arch: 'x86_64', cases: ['demo-bench']}],
         },
         {
           id: 'demo-board-bench',
           name: 'Demo board bench',
-          group: 'AxVisor',
+          group: 'Starry Apps',
           runner: 'board',
           suites: [{kind: 'ktest-board', package: 'axvm', test: 'demo_perf', board: 'demo-board'}],
         },
@@ -106,7 +105,7 @@ test('a missing manifest fails the build instead of hiding provenance', () => {
 test('a manifest without checks loads an empty list', () => {
   const root = temporaryRoot('empty');
   try {
-    writeManifest(root, 'schema_version = 3\nphase = "benchmark"\n');
+    writeManifest(root, '# Disabled template');
     assert.deepEqual(benchmarkPlugin({siteDir: path.join(root, 'docs')}).loadContent(), {checks: []});
   } finally {
     fs.rmSync(root, {recursive: true, force: true});
@@ -147,14 +146,29 @@ test('postBuild leaves a build without the benchmark page alone', async () => {
 
 test('the case catalog stays in sync with the manifest and the repository', async () => {
   const {CASES, matchChecks} = await import('../../src/lib/benchmark/catalog.js');
-  const {checks} = benchmarkPlugin({siteDir: path.join(repositoryRoot, 'docs')}).loadContent();
+  // The page only lists active jobs. Validate paused boards in a disposable catalog too.
+  const root = temporaryRoot('catalog');
+  const dir = path.join('scripts', 'jenkins', 'checks', 'benchmarks');
+  let checks;
+  try {
+    fs.cpSync(path.join(repositoryRoot, dir), path.join(root, dir), {recursive: true});
+    for (const group of fs.readdirSync(path.join(root, dir))) {
+      const file = path.join(root, dir, group, 'boards.toml');
+      if (fs.existsSync(file)) {
+        fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^# ?/gm, ''));
+      }
+    }
+    ({checks} = benchmarkPlugin({siteDir: path.join(root, 'docs')}).loadContent());
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
 
   for (const [caseId, definition] of Object.entries(CASES)) {
     const matched = matchChecks(definition.suite, checks);
     if (definition.disabled) {
       assert.equal(matched.length, 0, `${caseId} is marked disabled but the manifest registers it`);
     } else if (definition.suite) {
-      assert.ok(matched.length > 0, `${caseId} has no check in benchmarks.toml`);
+      assert.ok(matched.length > 0, `${caseId} has no Jenkins benchmark check`);
     }
     if (definition.source) {
       assert.ok(

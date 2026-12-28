@@ -117,7 +117,7 @@ def main():
         changed += subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard"], cwd=root, text=True).splitlines()
         boundaries = [Path(p["manifest_path"]).parent.relative_to(root) for p in packages.values()]
         boundaries += [Path("tools/xtask"), Path("tests/system/arceos"), Path("tools/ci"),
-                       Path(".github/ci")]
+                       Path("scripts/jenkins")]
         manifests = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "kernels/axvisor/Cargo.toml",
                      "platforms/axplat-dyn/bin/starry/Cargo.toml"}
         if not any(name in manifests or any(Path(name).is_relative_to(p) for p in boundaries)
@@ -127,6 +127,7 @@ def main():
     output = (args.output or Path(metadata["target_directory"]) / "axbuild-independence").resolve()
     output.mkdir(parents=True, exist_ok=True)
     sources = output / "sources"
+    archives = output / "packaging/package"
     with tempfile.TemporaryDirectory(prefix="axbuild-package-") as directory:
         command = ["cargo", "package", "--manifest-path", root / "Cargo.toml", "--locked",
                    "--no-verify", "--allow-dirty", "--target-dir", output / "packaging"]
@@ -136,9 +137,19 @@ def main():
         if args.registry_sources:
             shutil.copytree(args.registry_sources.resolve(), sources, dirs_exist_ok=True)
         else:
-            run(["cargo", "vendor", "--locked", "--versioned-dirs", "--manifest-path",
-                 root / "Cargo.toml", sources], cwd=directory, env=cargo_env)
-    archives = output / "packaging/package"
+            # Published manifests replace Git dependencies with registry versions.
+            # Resolve that graph using only disposable copies of the packaged crates.
+            # The offline check below uses the original, locked archive without patches.
+            staging = Path(directory)
+            overrides = []
+            for name, package in packages.items():
+                label = f"{name}-{package['version']}"
+                unpack(archives / f"{label}.crate", staging)
+                if name != "axbuild":
+                    overrides += ["--config", f"patch.crates-io.{name}.path={json.dumps(str(staging / label))}"]
+            manifest = staging / f"axbuild-{packages['axbuild']['version']}" / "Cargo.toml"
+            run(["cargo", "vendor", "--versioned-dirs", "--manifest-path",
+                 manifest, *overrides, sources], cwd=directory, env=cargo_env)
     for name, package in packages.items():
         install_package(archives / f"{name}-{package['version']}.crate", sources)
     with tempfile.TemporaryDirectory(prefix="axbuild-isolated-") as directory:

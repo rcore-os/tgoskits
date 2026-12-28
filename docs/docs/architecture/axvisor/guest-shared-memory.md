@@ -453,7 +453,7 @@ cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-me
 cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-mix
 ```
 
-这三个用例均在 [Axvisor 普通 CI job](https://github.com/rcore-os/tgoskits/blob/dev/.github/ci/checks/axvisor.toml) 中声明。真实硬件上可按 [Orange Pi 5 Plus 板卡用例说明](https://github.com/rcore-os/tgoskits/blob/dev/tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) 准备配套镜像、模块和应用，再运行 Linux 发起、Zephyr 回显、Linux 全量校验的往返基准。
+这三个用例均在 [Axvisor 普通 CI job](https://github.com/rcore-os/tgoskits/blob/dev/scripts/jenkins/checks/test-suit/axvisor/qemu.toml) 中声明。真实硬件上可按 [Orange Pi 5 Plus 板卡用例说明](https://github.com/rcore-os/tgoskits/blob/dev/tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) 准备配套镜像、模块和应用，再运行 Linux 发起、Zephyr 回显、Linux 全量校验的往返基准。
 
 ```bash
 cargo xtask axvisor test board \
