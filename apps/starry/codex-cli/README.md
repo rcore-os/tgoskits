@@ -105,7 +105,7 @@ STARRY_CODEX_STAGE_G_CODEX_HELP_PASSED
 
 ## 功能回归
 
-`tests/run.py` 启动一个本地模拟 Responses API，使用真实的 Codex 0.115.0 按顺序运行两个场景。每个场景独立创建 `HOME`、`CODEX_HOME`、临时 Git 仓库和空 hooks 目录。构建仍使用宿主工具链环境。应用从空环境启动，只传入本次测试所需的变量，不继承模型认证、在线配置、代理或 Git 配置注入。Git 忽略系统配置，使用临时全局配置文件，关闭提交签名。
+`tests/run.py` 启动一个本地模拟 Responses API，使用真实的 Codex 0.115.0 默认按顺序运行两个场景。每个场景独立创建 `HOME`、`CODEX_HOME`、临时 Git 仓库和空 hooks 目录。构建仍使用宿主工具链环境。应用从空环境启动，只传入本次测试所需的变量，不继承模型认证、在线配置、代理或 Git 配置注入。Git 忽略系统配置，使用临时全局配置文件，关闭提交签名。
 
 - 非交互场景执行读取、搜索、`apply_patch`、脚本、Git 提交和本地 HTTP 请求。脚本先以无效参数运行，模拟服务核对 Codex 回传的标准错误和退出码 27，再提供正确参数继续执行。模拟服务核对六次工具结果，共收到七次模型请求，并验证 HTTP 资源确实被取回。脚本再检查文件内容、执行结果和 Git 历史。
 - TUI 场景通过 `tests/tui.c` 在伪终端里检查两轮对话、上下文保留、Shell 写文件和 `/exit` 之后的终端属性。每轮都要收到普通 PTY 输出中的回复和匹配的完整 OSC 9 轮次完成通知，两者共用 45 秒，不重用前一轮的数据。通知可以跨多次读取，以 BEL 或 ST 结束。这里验证的是 PTY 输出及轮次完成通知，不覆盖完整的终端渲染。模拟服务收到三次模型请求，核对工具退出码和输出，测试脚本再读回文件。
@@ -123,18 +123,20 @@ python3 apps/starry/codex-cli/tests/run.py \
   --output-dir target/codex/test-results/linux
 ```
 
-单独验证驱动和 Linux 监督器时可运行以下命令，无需下载 Codex 或启动 QEMU。
+单独验证模拟服务、终端驱动和 Linux 监督器时可运行以下命令，无需下载 Codex 或启动 QEMU。
 
 ```bash
 python3 apps/starry/codex-cli/tests/test_driver.py -v
 ```
 
-受控程序使用真实伪终端，分别发送完整回复、只有通知、只有文本和未结束的通知。它用光标查询应答强制一次通知跨两次读取。还会模拟异常退出、未恢复终端、驱动收到 TERM 和驱动被强制结束，检查不会误发下一条消息、遗留子进程或中断无关进程。
+模拟服务自测检查能否拒绝混入其他会话标记的历史，以及退出码为 17 却在标准输出中打印成功字样的工具结果。
+
+终端驱动自测中的受控程序使用真实伪终端，分别发送完整回复、只有通知、只有文本和未结束的通知。它用光标查询应答强制一次通知跨两次读取。还会模拟异常退出、未恢复终端、驱动收到 TERM 和驱动被强制结束，检查不会误发下一条消息、遗留子进程或中断无关进程。
 
 ### Starry 对比
 
-`prebuild.sh` 把测试脚本和终端驱动注入客机。`tests/run.py` 通过 `cargo xtask starry app qemu` 选择 `qemu-x86_64-regression.toml`。
-完整回归包含两个场景，合成一批，只启动一次 QEMU。客机通过 `10.0.2.2` 访问宿主模拟服务，测试驱动和 QEMU 应在同一宿主环境中运行。
+`prebuild.sh` 把测试脚本注入客机，并为使用 TUI 的场景编译终端驱动。`tests/run.py` 通过 `cargo xtask starry app qemu` 选择 `qemu-x86_64-regression.toml`。
+默认回归包含两个场景，合成一批，只启动一次 QEMU。客机通过 `10.0.2.2` 访问宿主模拟服务，测试驱动和 QEMU 应在同一宿主环境中运行。
 
 ```bash
 python3 apps/starry/codex-cli/tests/run.py \
@@ -145,7 +147,7 @@ python3 apps/starry/codex-cli/tests/run.py \
 两个场景都通过时，驱动输出 `CODEX_REGRESSION_SUITE_PASSED platform=...`。
 任一场景失败会结束整批并返回非零。排查单个场景时，可以给上述命令加 `--noninteractive` 或 `--tui`。
 
-每次运行在输出目录下创建独立子目录。完整回归的 `noninteractive/` 和 `tui/` 分别保留模型往返记录。
+每次运行在输出目录下创建独立子目录。默认回归的 `noninteractive/` 和 `tui/` 分别保留模型往返记录。
 单项模式把往返记录直接放在本次运行的目录下。
 
 - `requests.jsonl` 保存模型请求，包含 Codex 已回传的工具结果。
@@ -153,18 +155,42 @@ python3 apps/starry/codex-cli/tests/run.py \
 - `run.log` 保存各场景的开始和通过标记，以及 `CODEX_SCENARIO_FAILED` 里的场景名和退出状态。非交互场景实时输出 Codex JSON，可以用 `item.started`、`item.completed` 和 `exit_code` 查看命令执行情况。
 - `result.json` 汇总整批退出状态和各场景的请求数、结果及错误。
 
+### 中断与同会话恢复
+
+给上述 Linux 或 Starry 命令加 `--interrupt`，可单独运行以下三组对照。每组在一个新的 Codex 会话里先记住临时仓库的初始提交 ID，再通过 `exec_command` 启动后台脚本写入 `1`。模拟服务确认工具返回了运行中的会话 ID，才发出 `WriterReady`。
+
+| 分组 | 终端操作 | 恢复前的检查 |
+| --- | --- | --- |
+| `control` | 等待本轮完成，放行脚本 | 原脚本写完 `2`、`3` 并退出 |
+| `interrupt` | 回复流尚未结束时按 Ctrl+C，收到中断提示后放行 | 原脚本仍能写完 `2`、`3` 并退出 |
+| `stop` | 同样中断，原脚本写完 `2` 后保持等待，再发送 `/stop` | 发送前脚本存在，发送后 PID 消失，且没有自然完成标记 |
+
+中断组暂停发送 SSE 的 `response.completed`，避免在空闲提示符上按 Ctrl+C。各组都在 `/exit` 和驱动清理之前检查写入进程。下一轮请求必须保留首轮用户消息，两个中断组还须包含 `<turn_aborted>`。模拟服务从请求历史取回提交 ID，安排工具写入 `answer`，仅在 `stop` 组追加 `3`。脚本逐字节核对答案以及 `numbers` 恰有三行 `1`、`2`、`3`。
+
+通过时输出 `CODEX_INTERRUPT_SUITE_PASSED platform=...`。每组应有 5 次模拟模型请求，分别记录在 `control/`、`interrupt/` 和 `stop/`。该实验覆盖固定版本的终端中断和同会话工具恢复，未覆盖重启客户端后的历史加载或真实模型的决策。
+
+### 退出后按 ID 恢复指定会话
+
+在 Linux 或 Starry 的回归命令中添加 `--resume`，单独验证 `codex exec resume`。每批运行依次启动三个独立的 CLI 进程，共用本批私有的 `CODEX_HOME` 和临时仓库。每个进程都要正常结束后才继续。
+
+1. 先后创建会话 A 和 B，分别发送带不同随机标记的消息。模拟服务只回复确认。记录各自的 `thread.started`，要求两个 ID 不同。
+2. 在 B 成为最近会话后，第三个进程显式指定 A 的 ID，提示只有 `Continue the session.`。检查恢复的 ID 等于 A，并核对恢复请求的用户历史。A 的记忆消息必须恰好出现一次，历史中不能含有 B 的标记。
+3. 模拟服务从恢复的历史中取出标记，通过 `exec_command` 写入 `resume-marker.txt`。只读取工具结果中 `Output:` 之前的退出状态，要求唯一的退出码为 0。脚本再逐字节核对新文件与 A 的原始标记。
+
+`run.log` 中的 `CODEX_RESUME_IDS` 可用于比对三个 ID，`result.json` 中的 `scenarios.resume.history_check` 记录历史检查结果。成功时共收到 4 次模拟模型请求，运行器输出 `CODEX_RESUME_SUITE_PASSED platform=...`。此场景只验证正常退出后恢复已保存的对话并执行新命令，未覆盖异常退出、旧后台进程恢复或跨系统重启。
+
 ### 超时和退出
 
 终端驱动在启动 Codex 前设置子进程托管和 TERM、INT 处理。正常 `/exit` 要在 30 秒内退出，驱动检查退出码和终端属性。中断或超时时，先通知所属进程组和子进程退出，等 1 秒后强制结束，最多再用 2 秒回收。此时即使清理成功，原来的错误仍会向外传递。
 
 Linux 运行器只启动本批任务，作为子进程托管者接收异常退出后留下的后代。超时或中断时先给进程组 5 秒清理，再给强制结束留 2 秒。即使外层 shell 已退出，也会检查托管的后代，单独限时回收，直到没有子进程。发现仍在运行的后代或清理失败均会报错。若宿主监督器本身被 SIGKILL，进程内无法继续清理，需要依靠外层容器回收。Starry 客机仍受原 QEMU 超时限制。
 
-模拟 SSE 流空闲 30 秒时由 Codex 报错，`exec` 进程另有 120 秒总时限。
+模拟 SSE 流空闲 30 秒时由 Codex 报错，每个非交互式 CLI 进程另有 120 秒时限。
 如果客机没有发出成功或失败信号，QEMU 仍以 420 秒为上限。发生超时时，
 可对照最后一条模型请求、响应写入记录和最后一个 Codex 事件，判断停在哪一步。
 
 测试通过本地模拟 API 运行，沿用现有在线示例的 `--dangerously-bypass-approvals-and-sandbox`。
-终端缩放、Ctrl+C 中断和默认沙箱仍待单独验证。
+请在隔离的测试环境运行。终端缩放和默认沙箱仍待单独验证。
 
 ## 在线仓库 Demo
 

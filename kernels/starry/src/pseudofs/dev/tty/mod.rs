@@ -258,6 +258,10 @@ fn caller_view(current: &crate::task::UserTaskRef) -> PidView {
 }
 
 impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
+    fn supports_positioned_io(&self) -> bool {
+        false
+    }
+
     fn open(&self, _exclusive: bool) -> VfsResult<()> {
         // The writer accounts for the open before the count moves: a pty refuses
         // an open whose peer is already gone, and a refused open must not count.

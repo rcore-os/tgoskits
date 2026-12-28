@@ -154,7 +154,7 @@ populate_overlay() {
             printf 'export CODEX_TEST_SUITE=%s\n' "$(shell_quote "$CODEX_TEST_SUITE")"
             printf 'export CODEX_TEST_BIN_DIR=/usr/local/bin\n'
         } > "$overlay_dir/etc/codex-test-env"
-        if [[ "$CODEX_TEST_SUITE" != noninteractive ]]; then
+        if [[ "$CODEX_TEST_SUITE" != noninteractive && "$CODEX_TEST_SUITE" != resume ]]; then
             x86_64-linux-musl-gcc -static -O2 -Wall -Wextra -Werror \
                 "$app_dir/tests/tui.c" -o "$overlay_dir/usr/libexec/codex-cli/codex-tui-drive"
         fi

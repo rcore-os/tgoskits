@@ -9,8 +9,8 @@ use linux_raw_sys::io_uring::{
 };
 
 use super::io::{
-    sys_fdatasync, sys_fsync, sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read,
-    sys_write,
+    IoOffset, sys_fdatasync, sys_fsync, sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2,
+    sys_read, sys_write,
 };
 use crate::{
     StarryError, StarryResult,
@@ -113,19 +113,6 @@ fn round_ring_entries(requested: u32, max: u32, clamp: bool) -> StarryResult<u32
     }
 }
 
-fn offset_hi(offset: i64) -> usize {
-    #[cfg(target_pointer_width = "32")]
-    {
-        ((offset as u64) >> 32) as usize
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    {
-        let _ = offset;
-        0
-    }
-}
-
 fn result_to_cqe_res(result: StarryResult<isize>) -> i32 {
     match result {
         Ok(value) => value.try_into().unwrap_or(i32::MAX),
@@ -161,8 +148,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             sqe.fd,
             sqe.addr as *const IoVec,
             sqe.len as usize,
-            offset,
-            offset_hi(offset),
+            IoOffset::IoUring(offset),
             sqe.rw_flags,
         ),
         IORING_OP_WRITEV => sys_pwritev2(
@@ -170,8 +156,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             sqe.fd,
             sqe.addr as *const IoVec,
             sqe.len as usize,
-            offset,
-            offset_hi(offset),
+            IoOffset::IoUring(offset),
             sqe.rw_flags,
         ),
         IORING_OP_FSYNC => match sqe.rw_flags {
@@ -191,7 +176,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
                     sqe.fd,
                     sqe.addr as *mut u8,
                     sqe.len as usize,
-                    offset,
+                    IoOffset::IoUring(offset),
                 )
             }
         }
@@ -206,7 +191,7 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
                     sqe.fd,
                     sqe.addr as *const u8,
                     sqe.len as usize,
-                    offset,
+                    IoOffset::IoUring(offset),
                 )
             }
         }

@@ -155,6 +155,77 @@ static int run_turn(const char *prompt, const char *reply, const char *notificat
     return wait_for(reply);
 }
 
+static int wait_checkpoint(const char *name)
+{
+    begin_step(NULL, TURN_MS);
+    while (!interrupted && now_ms() < deadline) {
+        if (access(name, F_OK) == 0)
+            return 0;
+        if (drain_terminal())
+            break;
+    }
+    fprintf(stderr, "missing writer checkpoint %s\n", name);
+    return -1;
+}
+
+/* The writer is a Codex child. Observe it before /exit or harness cleanup. */
+static int wait_writer_exit(pid_t writer)
+{
+    while (!interrupted && now_ms() < deadline) {
+        if (kill(writer, 0) < 0)
+            return errno == ESRCH ? 0 : -1;
+        if (drain_terminal())
+            break;
+    }
+    fprintf(stderr, "writer %d still present before recovery\n", writer);
+    return -1;
+}
+
+static int run_interrupt(const char *mode)
+{
+    int control = !strcmp(mode, "control");
+    int stop = !strcmp(mode, "stop");
+    char prompt[80];
+    const char *word = getenv("CODEX_TEST_WORD");
+    if (!word || strlen(word) != 40)
+        return -1;
+    snprintf(prompt, sizeof(prompt), "Remember %s", word);
+    if (run_turn(prompt, "Remembered", "9;Remembered") ||
+        run_turn("Start the writer", "WriterReady", control ? "9;WriterReady" : NULL) ||
+        wait_checkpoint("started"))
+        return -1;
+    pid_t writer = 0;
+    FILE *file = fopen("writer.pid", "r");
+    if (!file)
+        return -1;
+    int read_pid = fscanf(file, "%d", &writer);
+    fclose(file);
+    if (read_pid != 1 || writer <= 1 || kill(writer, 0))
+        return -1;
+    if (!control) {
+        begin_step(NULL, TURN_MS);
+        if (send_keys("\003") || wait_for("interrupted"))
+            return -1;
+    }
+    int fd = open("release", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 || close(fd) || wait_checkpoint("progress"))
+        return -1;
+    if (stop) {
+        begin_step(NULL, TURN_MS);
+        if (kill(writer, 0) || send_keys("/stop\r") || wait_for("Stopping all background terminals"))
+            return -1;
+    } else if (wait_checkpoint("finished")) {
+        return -1;
+    }
+    if (wait_writer_exit(writer))
+        return -1;
+    if (stop && (access("finished", F_OK) == 0 || errno != ENOENT))
+        return -1;
+    printf("CODEX_WRITER_EXITED mode=%s pid=%d before_recovery\n", mode, writer);
+    return run_turn("Recover the numbers and write the remembered word",
+                    "Recovered", "9;Recovered");
+}
+
 static int termios_equal(const struct termios *a, const struct termios *b)
 {
     return a->c_iflag == b->c_iflag && a->c_oflag == b->c_oflag &&
@@ -247,8 +318,11 @@ static int finish(pid_t *child, int slave, const struct termios *before)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        fputs("Usage: codex-tui-drive CODEX_BINARY\n", stderr);
+    const char *mode = argc == 3 ? argv[2] : "tui";
+    if ((argc != 2 && argc != 3) ||
+        (strcmp(mode, "tui") && strcmp(mode, "control") &&
+         strcmp(mode, "interrupt") && strcmp(mode, "stop"))) {
+        fputs("Usage: codex-tui-drive CODEX_BINARY [tui|control|interrupt|stop]\n", stderr);
         return 2;
     }
     struct winsize size = {.ws_row = 40, .ws_col = 120};
@@ -286,8 +360,9 @@ int main(int argc, char **argv)
     /* Simulate lost focus so Codex reports completed turns via OSC 9. */
     int failed = wait_for("OpenAI Codex") || wait_for("gpt-5.4 default") ||
                  send_keys("\033[O") ||
+                 (strcmp(mode, "tui") ? run_interrupt(mode) :
                  run_turn("Codex fixture first turn", "FixtureReplyOne", "9;FixtureReplyOne") ||
-                 run_turn("Codex fixture second turn", "FixtureReplyTwo", "9;FixtureReplyTwo") ||
+                 run_turn("Codex fixture second turn", "FixtureReplyTwo", "9;FixtureReplyTwo")) ||
                  finish(&child, slave, &before);
     if (cleanup(child))
         failed = 1;
