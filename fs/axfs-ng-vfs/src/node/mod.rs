@@ -66,6 +66,13 @@ bitflags! {
         /// This preserves device-defined read boundaries, such as PTY control
         /// notifications, without imposing record semantics on writes.
         const READ_ONCE = 0x0020;
+
+        /// Indicates that `SEEK_END` is rejected with `EINVAL` for this file.
+        ///
+        /// Sequential files (such as Linux `seq_file` nodes in `/proc`) keep
+        /// seekable `SEEK_SET` and `SEEK_CUR` offsets while rejecting
+        /// `SEEK_END` without modifying the current position.
+        const NO_SEEK_END = 0x0040;
     }
 }
 

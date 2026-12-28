@@ -13,8 +13,8 @@ use ax_lazyinit::LazyInit;
 use ax_runtime::hal::time::monotonic_time;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, MetadataUpdate, NamespaceAccess, NodeOps, OpenAccess, Reference,
-    VfsError, VfsResult,
+    DirEntry, Filesystem, MetadataUpdate, NamespaceAccess, NodeFlags, NodeOps, OpenAccess,
+    Reference, VfsError, VfsResult,
 };
 use directory::{ProcBinding, ProcDirOps, ProcDirectory, ProcPidRole, parse_number};
 use inode::ProcInodes;
@@ -488,15 +488,15 @@ fn proc_sequence(
 struct ProcSequence(SeqObject);
 
 impl DirectRwFsFileOps for ProcSequence {
+    fn flags(&self) -> NodeFlags {
+        self.0.flags()
+    }
+
     fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
         let Some(inner) = self.0.open(access)? else {
             return Ok(None);
         };
         Ok(Some(Self(inner)))
-    }
-
-    fn supports_seek_end(&self) -> bool {
-        self.0.supports_seek_end()
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {

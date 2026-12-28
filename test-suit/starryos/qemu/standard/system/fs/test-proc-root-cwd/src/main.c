@@ -1151,6 +1151,75 @@ static int check_proc_continuation(void)
     return 0;
 }
 
+static int read_entire_file_checked(int fd, char *dst, size_t cap, size_t *out_len)
+{
+    size_t total = 0;
+
+    if (cap == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    while (total < cap - 1) {
+        ssize_t n = read(fd, dst + total, cap - 1 - total);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0) {
+            dst[total] = '\0';
+            *out_len = total;
+            return 0;
+        }
+        total += (size_t)n;
+    }
+
+    /* Probe one more byte to distinguish exact-fit EOF from truncation. */
+    for (;;) {
+        char extra;
+        ssize_t n = read(fd, &extra, 1);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0) {
+            dst[total] = '\0';
+            *out_len = total;
+            return 0;
+        }
+        errno = EOVERFLOW;
+        return -1;
+    }
+}
+
+static int maps_contains_addr(const char *maps, unsigned long addr)
+{
+    const char *line = maps;
+
+    while (*line != '\0') {
+        char *endp = NULL;
+        errno = 0;
+        unsigned long start = strtoul(line, &endp, 16);
+        if (errno == 0 && endp != line && *endp == '-') {
+            const char *end_str = endp + 1;
+            char *after_end = NULL;
+            unsigned long end = strtoul(end_str, &after_end, 16);
+            if (errno == 0 && after_end != end_str &&
+                (*after_end == ' ' || *after_end == '\t') &&
+                start < end && start <= addr && addr < end) {
+                return 1;
+            }
+        }
+        const char *nl = strchr(line, '\n');
+        if (nl == NULL)
+            break;
+        line = nl + 1;
+    }
+    return 0;
+}
+
 static int check_seq_file_seek_semantics(void)
 {
     int failed = 1;
@@ -1192,72 +1261,60 @@ static int check_seq_file_seek_semantics(void)
         if (n == 0) break;
     }
 
-    /* 2. mmap a region, rewind maps, verify new content appears */
+    /* 2. mmap a region, rewind maps, verify new mapping covers mmap_addr */
     mmap_addr = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     FIXTURE_CHECK(mmap_addr != MAP_FAILED);
 
-    /* Seek to 0 and re-read maps with a large buffer so the mmap'd region
-     * is never missed by truncation. */
+    /* Seek to 0 and read the complete maps output without truncation */
     FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_SET) == 0);
-    total = 0;
-    while (total < sizeof(maps_buf) - 1) {
-        n = read(maps_fd, maps_buf + total, sizeof(maps_buf) - 1 - total);
-        if (n <= 0) break;
-        total += (size_t)n;
-    }
-    maps_buf[total] = '\0';
+    FIXTURE_CHECK(read_entire_file_checked(maps_fd, maps_buf, sizeof(maps_buf), &total) == 0);
+    FIXTURE_CHECK(total > 0);
+    FIXTURE_CHECK(maps_contains_addr(maps_buf, (unsigned long)mmap_addr));
 
-    /* Look for the mmap'd address in the output */
-    char addr_str[32];
-    snprintf(addr_str, sizeof(addr_str), "%lx", (unsigned long)mmap_addr);
-    FIXTURE_CHECK(strstr(maps_buf, addr_str) != NULL);
+    /* 3. Independent open vs dup() on active non-EOF positions */
+    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_SET) == 0);
+    ssize_t n_a1 = read(maps_fd, buf, 32);
+    FIXTURE_CHECK(n_a1 > 0);
+    off_t pos_a = lseek(maps_fd, 0, SEEK_CUR);
+    FIXTURE_CHECK(pos_a == n_a1);
 
-    /* 3. Independent open vs dup() */
     maps_fd2 = open("/proc/self/maps", O_RDONLY);
     FIXTURE_CHECK(maps_fd2 >= 0);
 
-    /* Read from fd2: independent position */
-    n = read(maps_fd2, buf, 32);
-    FIXTURE_CHECK(n > 0);
-    off_t pos2 = lseek(maps_fd2, 0, SEEK_CUR);
-    FIXTURE_CHECK(pos2 == n);
+    /* Reading B from offset 0 must leave A at exact offset pos_a */
+    ssize_t n_b = read(maps_fd2, buf, 48);
+    FIXTURE_CHECK(n_b > 0);
+    off_t pos_b = lseek(maps_fd2, 0, SEEK_CUR);
+    FIXTURE_CHECK(pos_b == n_b);
+    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_CUR) == pos_a);
 
-    /* maps_fd position is still at total (from the SEEK_SET + full read above) */
-    off_t pos1 = lseek(maps_fd, 0, SEEK_CUR);
-    FIXTURE_CHECK(pos1 != pos2 || pos1 == 0);
-
-    /* Reading maps_fd2 from offset 0 while maps_fd is mid-read must not
-     * alter maps_fd's offset or subsequent chunked reads. */
-    FIXTURE_CHECK(lseek(maps_fd2, 0, SEEK_SET) == 0);
-    n = read(maps_fd2, buf, sizeof(buf));
-    FIXTURE_CHECK(n > 0);
-    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_CUR) == pos1);
-
-    /* dup() of maps_fd: shares position */
+    /* dup(A) shares the open description offset with A while leaving B unchanged */
     maps_dup = dup(maps_fd);
     FIXTURE_CHECK(maps_dup >= 0);
-    FIXTURE_CHECK(lseek(maps_dup, 0, SEEK_CUR) == lseek(maps_fd, 0, SEEK_CUR));
+    FIXTURE_CHECK(lseek(maps_dup, 0, SEEK_CUR) == pos_a);
 
-    /* Read from dup advances both */
-    n = read(maps_dup, buf, 16);
-    FIXTURE_CHECK(n >= 0);
-    FIXTURE_CHECK(lseek(maps_dup, 0, SEEK_CUR) == lseek(maps_fd, 0, SEEK_CUR));
+    ssize_t n_dup = read(maps_dup, buf, 16);
+    FIXTURE_CHECK(n_dup > 0);
+    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_CUR) == pos_a + n_dup);
+    FIXTURE_CHECK(lseek(maps_dup, 0, SEEK_CUR) == pos_a + n_dup);
+    FIXTURE_CHECK(lseek(maps_fd2, 0, SEEK_CUR) == pos_b);
 
-    /* 4. /proc/devices: SEEK_END -> EINVAL, chunked read + rewind */
+    /* Reading from A also advances dup(A) in lockstep while B stays at pos_b */
+    ssize_t n_a2 = read(maps_fd, buf, 16);
+    FIXTURE_CHECK(n_a2 > 0);
+    FIXTURE_CHECK(lseek(maps_fd, 0, SEEK_CUR) == pos_a + n_dup + n_a2);
+    FIXTURE_CHECK(lseek(maps_dup, 0, SEEK_CUR) == pos_a + n_dup + n_a2);
+    FIXTURE_CHECK(lseek(maps_fd2, 0, SEEK_CUR) == pos_b);
+
+    /* 4. /proc/devices: SEEK_END -> EINVAL, complete read + rewind */
     devices_fd = open("/proc/devices", O_RDONLY);
     FIXTURE_CHECK(devices_fd >= 0);
 
     errno = 0;
     FIXTURE_CHECK(lseek(devices_fd, 0, SEEK_END) == -1 && errno == EINVAL);
 
-    /* Chunked read */
-    total = 0;
-    while (total < sizeof(buf) - 1) {
-        n = read(devices_fd, buf + total, sizeof(buf) - 1 - total);
-        if (n <= 0) break;
-        total += (size_t)n;
-    }
+    FIXTURE_CHECK(read_entire_file_checked(devices_fd, buf, sizeof(buf), &total) == 0);
     FIXTURE_CHECK(total > 0);
 
     /* Rewind and re-read */

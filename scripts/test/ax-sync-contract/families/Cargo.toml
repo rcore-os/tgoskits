@@ -6,4 +6,5 @@ publish = false
 
 [dependencies]
 ax-sync = { path = "../../../../components/ax-sync", default-features = false, features = ["mutex", "spin", "rwlock", "lock-api"] }
+axfs-ng-vfs = { path = "../../../../fs/axfs-ng-vfs", default-features = false, features = ["lock-api"] }
 lock_api.workspace = true

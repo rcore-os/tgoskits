@@ -337,14 +337,6 @@ pub trait DirectRwFsFileOps: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// Returns whether `SEEK_END` is accepted for this file.
-    ///
-    /// Sequential files (e.g. Linux `seq_file`) reject `SEEK_END` with
-    /// `EINVAL`; the default is `true`.
-    fn supports_seek_end(&self) -> bool {
-        true
-    }
-
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     /// Writes a number of bytes starting from a given offset.
@@ -409,10 +401,6 @@ impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
         }))))
     }
 
-    fn supports_seek_end(&self) -> bool {
-        self.ops.supports_seek_end()
-    }
-
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.ops.read_at(buf, offset)
     }
@@ -443,12 +431,14 @@ pub struct SeqObject {
 }
 
 impl DirectRwFsFileOps for SeqObject {
-    fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
-        Ok(access.contains(OpenAccess::READ).then(|| self.new_open()))
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE | NodeFlags::NO_SEEK_END
     }
 
-    fn supports_seek_end(&self) -> bool {
-        false
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
+        Ok(access
+            .contains(OpenAccess::READ)
+            .then(|| Self::from_ops(self.ops.clone())))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
@@ -475,19 +465,15 @@ impl SeqObject {
     /// need a separate trait for `SeqObject` in the future when we want to support
     /// more features like iterating content.
     pub fn new(ops: impl SimpleFileOps) -> Self {
-        Self {
-            content_cache: Mutex::new_initialized(None),
-            ops: Arc::new(ops),
-        }
+        Self::from_ops(Arc::new(ops))
     }
 
-    /// Creates a per-open instance sharing the same content provider but with
-    /// an independent, empty cache. Two independent `open()` calls get
-    /// isolated caches; duplicated file handles (`dup()`) share one.
-    fn new_open(&self) -> Self {
+    /// Single construction point so every published `SeqObject` (inode-owned or
+    /// per-open) initializes its dynamic mutex before publication.
+    fn from_ops(ops: Arc<dyn SimpleFileOps>) -> Self {
         Self {
-            ops: self.ops.clone(),
-            content_cache: Mutex::new(None),
+            ops,
+            content_cache: Mutex::new_initialized(None),
         }
     }
 }

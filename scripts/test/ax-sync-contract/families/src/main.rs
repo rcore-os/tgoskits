@@ -1,10 +1,15 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use ax_sync::{
     lock_api::{RawMutex, RawRwLock, bind_mutex, bind_rwlock, bind_spin_lock},
     mutex::Mutex,
     rwlock::RawSpinRwLock,
     spin::RawSpinLock,
+};
+use axfs_ng_vfs::{
+    NodeFlags, OpenAccess,
+    tree::{DirectRwFsFileOps, SeqObject},
 };
 
 static ACQUIRED: AtomicUsize = AtomicUsize::new(0);
@@ -302,4 +307,59 @@ fn main() {
     assert_eq!(WRITE_RELEASED.load(Ordering::Relaxed), 1);
     assert_eq!(LAST_WRITE_TOKEN.load(Ordering::Relaxed), 2);
     assert_eq!(WRITE_TOKEN_DROPS.load(Ordering::Relaxed), 1);
+
+    verify_seq_object_external_mutex();
+}
+
+fn verify_seq_object_external_mutex() {
+    let version = Arc::new(AtomicUsize::new(1));
+    let version_for_seq = Arc::clone(&version);
+    let seq = SeqObject::new(move || {
+        let current = version_for_seq.load(Ordering::Relaxed);
+        Ok(format!("line-v{current}\n"))
+    });
+
+    assert_eq!(
+        seq.flags().bits(),
+        (NodeFlags::NON_CACHEABLE | NodeFlags::NO_SEEK_END).bits()
+    );
+    assert!(seq.open(OpenAccess::WRITE).unwrap().is_none());
+
+    let first = seq
+        .open(OpenAccess::READ)
+        .unwrap()
+        .expect("readable SeqObject open must allocate a per-open description");
+    let second = seq
+        .open(OpenAccess::READ)
+        .unwrap()
+        .expect("second readable SeqObject open must allocate a per-open description");
+    assert_eq!(
+        first.flags().bits(),
+        (NodeFlags::NON_CACHEABLE | NodeFlags::NO_SEEK_END).bits()
+    );
+    assert_eq!(
+        second.flags().bits(),
+        (NodeFlags::NON_CACHEABLE | NodeFlags::NO_SEEK_END).bits()
+    );
+
+    let acquired_before = ACQUIRED.load(Ordering::Relaxed);
+    let mut buf = [0u8; 32];
+
+    // First read on description 1 initializes and locks its erased backend.
+    let n = first.read_at(&mut buf[..5], 0).unwrap();
+    assert_eq!(&buf[..n], b"line-");
+
+    // Advance source content and perform the first read on description 2.
+    version.store(2, Ordering::Relaxed);
+    let n = second.read_at(&mut buf[..], 0).unwrap();
+    assert_eq!(&buf[..n], b"line-v2\n");
+
+    // Description 1 still finishes reading its own cached snapshot.
+    let n = first.read_at(&mut buf[..], 5).unwrap();
+    assert_eq!(&buf[..n], b"v1\n");
+
+    let acquired_after = ACQUIRED.load(Ordering::Relaxed);
+    let released_after = RELEASED.load(Ordering::Relaxed);
+    assert!(acquired_after >= acquired_before + 3);
+    assert_eq!(acquired_after, released_after);
 }
