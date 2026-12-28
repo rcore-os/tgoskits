@@ -132,10 +132,11 @@ pub trait NodeOps: Send + Sync + 'static {
 
     /// Returns an optional identity-retention token that keeps this node's
     /// `(FilesystemId, InodeId)` stable across dentry or object cache eviction
-    /// and subsequent lookup while linked.
+    /// and prevents premature inode-number reuse while held.
     ///
-    /// Backends whose inode numbers already persist across cache eviction (such
-    /// as on-disk ext4 or resident ramfs) return `None`. Returned tokens must
+    /// Backends whose inode numbers already persist without slab-style reuse
+    /// (such as on-disk ext4) return `None`; backends with reusable slab-backed
+    /// inode tables (such as FAT and ramfs) return a token. Returned tokens must
     /// not hold open file handles, data storage, or strong filesystem/mount
     /// references that would block unlink retirement or unmount.
     fn retain_inode_identity(&self) -> Option<InodeIdentityToken> {
