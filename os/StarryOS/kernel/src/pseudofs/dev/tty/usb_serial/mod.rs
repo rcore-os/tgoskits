@@ -1252,7 +1252,7 @@ mod tests {
     use crate::{
         StarryError, StarryResult,
         pseudofs::dev::tty::terminal::{
-            ldisc::{TtyRead, TtyWrite, write_tty_output},
+            ldisc::{TtyRead, TtyWrite, TxWriteSession, write_tty_output},
             termios::Termios2,
         },
     };
@@ -2462,6 +2462,229 @@ mod tests {
         session2.wait_until_sent_len(11);
         writer.drain().unwrap();
         assert_eq!(session2.sent(), b"G2_ONLY_NEW");
+        assert_eq!(session2.bulk_out_calls(), 1);
+
+        session2.push_rx_action(BulkInAction::Error(VfsError::Io));
+        wait_until(|| spawner.active_rx_workers() == 0, "G2 RX worker exit");
+    }
+
+    /// Barrier 3c (pre-lock contention across G1->G2): Writer A holds the
+    /// endpoint write lock while waiting on G1's full TX queue. Writer B calls
+    /// into `Tty::run_write_session` on G1, captures G1's generation BEFORE
+    /// blocking on the write lock, and waits for A to release the lock. While B
+    /// is queued on the write lock, G1 disconnects and another thread opens G2,
+    /// then A finishes and releases the lock. When B finally acquires the write
+    /// lock, it publishes its pre-lock G1 snapshot so its first commit fails with
+    /// `Io` without sending a single byte to G2, while a fresh write on G2
+    /// succeeds and drains cleanly.
+    #[test]
+    fn usb_barrier_write_waiting_on_write_lock_during_g1_disconnect_and_g2_reopen_errors_without_leaking()
+    {
+        use crate::device::DeviceDriver;
+
+        let session1 = FakeBlockingSession::new(true, []);
+        session1.set_rx_blocked(true);
+        let session2 = FakeBlockingSession::new(false, []);
+        session2.set_rx_blocked(true);
+
+        let provider = SequenceProvider::new([session1.clone(), session2.clone()]);
+        let spawner = StdThreadSpawner::with_rx();
+        let (tty, writer, backend) = new_test_usb_tty(64, provider, spawner.clone());
+
+        tty.open(false).unwrap();
+        let gen1 = backend.current_session_gen_for_test();
+        session1.wait_until_entered_bulk_in(1);
+
+        // Simulated endpoint `write_lock` held by Writer A while Writer B
+        // contends for it inside the shared `Tty::run_write_session` path.
+        let sim_write_lock = Arc::new(StdMutex::new(()));
+        let a_holding_gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let b_waiting_gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+
+        // Writer A acquires `sim_write_lock` first, writes a prefix into G1,
+        // and pauses while holding the lock until G1 disconnects and G2 opens.
+        let writer_a = {
+            let tty = tty.clone();
+            let sim_lock = sim_write_lock.clone();
+            let a_gate = a_holding_gate.clone();
+            thread::spawn(move || {
+                let mut run_a = || -> StarryResult<usize> {
+                    assert_eq!(tty.write_at(&[b'A'; 64], 0).unwrap(), 64);
+                    {
+                        let (lock, cv) = &*a_gate;
+                        let mut st = lock.lock().unwrap();
+                        st.0 = true;
+                        cv.notify_all();
+                        while !st.1 {
+                            st = cv.wait(st).unwrap();
+                        }
+                    }
+                    // Stale retry after G1->G2 must fail generation check.
+                    let err = tty
+                        .write_at(b"A_SUFFIX", 0)
+                        .expect_err("A's stale retry must fail after G2 reopen");
+                    assert_eq!(err, VfsError::Io);
+                    Ok(64)
+                };
+                tty.run_write_session_with_lock_for_test(
+                    || Ok(sim_lock.lock().unwrap()),
+                    &mut run_a,
+                )
+            })
+        };
+
+        // Wait until Writer A holds `sim_write_lock` and has written into G1.
+        session1.wait_until_entered_bulk_out(1);
+        {
+            let (lock, cv) = &*a_holding_gate;
+            let st = lock.lock().unwrap();
+            let (_g, timeout) = cv
+                .wait_timeout_while(st, Duration::from_secs(3), |s| !s.0)
+                .unwrap();
+            assert!(!timeout.timed_out(), "Writer A must hold write_lock on G1");
+        }
+
+        // Verify a failed lock acquisition never publishes a stale session.
+        let mut unused_run = || -> StarryResult<usize> { unreachable!("lock acquisition failed") };
+        assert!(matches!(
+            tty.run_write_session_with_lock_for_test::<()>(
+                || Err(StarryError::WouldBlock),
+                &mut unused_run,
+            ),
+            Err(StarryError::WouldBlock)
+        ));
+        assert_eq!(tty.active_write_session_for_test(), TxWriteSession::pinned(gen1));
+
+        // Writer B enters `run_write_session` on G1: captures G1's session
+        // BEFORE blocking on `sim_write_lock` (held by A).
+        let writer_b = {
+            let tty = tty.clone();
+            let sim_lock = sim_write_lock.clone();
+            let b_gate = b_waiting_gate.clone();
+            thread::spawn(move || {
+                let mut run_b = || -> StarryResult<usize> {
+                    let mut src = SliceSrc {
+                        bytes: b"B_WHOLE_COMMAND_FOR_G1",
+                        pos: 0,
+                    };
+                    let mut scratch = [0u8; 64];
+                    write_staged(
+                        &mut src,
+                        &mut scratch,
+                        StagedWritePolicy::StreamProgressFirst { nonblocking: false },
+                        |slice| tty.write_at(slice, 0).map_err(StarryError::from),
+                    )
+                };
+                tty.run_write_session_with_lock_for_test(
+                    || {
+                        // Signal that B has already captured G1's session and is
+                        // now contending for `write_lock`.
+                        {
+                            let (lock, cv) = &*b_gate;
+                            let mut st = lock.lock().unwrap();
+                            st.0 = true;
+                            cv.notify_all();
+                        }
+                        let guard = sim_lock.lock().unwrap();
+                        // Ensure G2 reopen completed before B runs its body.
+                        let (lock, cv) = &*b_gate;
+                        let mut st = lock.lock().unwrap();
+                        while !st.1 {
+                            st = cv.wait(st).unwrap();
+                        }
+                        Ok(guard)
+                    },
+                    &mut run_b,
+                )
+            })
+        };
+
+        // Wait until B has captured G1 and entered lock contention.
+        {
+            let (lock, cv) = &*b_waiting_gate;
+            let st = lock.lock().unwrap();
+            let (_g, timeout) = cv
+                .wait_timeout_while(st, Duration::from_secs(3), |s| !s.0)
+                .unwrap();
+            assert!(
+                !timeout.timed_out(),
+                "Writer B must capture G1 before waiting on write_lock"
+            );
+        }
+
+        // Disconnect G1 and reopen G2 while A still holds `write_lock` and B is
+        // waiting to acquire it.
+        session1.set_blocked(false);
+        session1.push_rx_action(BulkInAction::Error(VfsError::Io));
+        wait_until(
+            || spawner.active_rx_workers() == 0 && backend.rx_worker_gen_for_test().is_none(),
+            "G1 RX teardown before G2 reopen",
+        );
+
+        tty.open(false).unwrap();
+        let gen2 = backend.current_session_gen_for_test();
+        assert_ne!(gen2, gen1);
+        session2.wait_until_entered_bulk_in(1);
+
+        // Release A so it drops `write_lock`, and release B's post-reopen gate.
+        {
+            let (lock, cv) = &*a_holding_gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*b_waiting_gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+
+        assert_eq!(writer_a.join().unwrap().unwrap(), 64);
+
+        let b_err = writer_b
+            .join()
+            .unwrap()
+            .expect_err("Writer B captured G1 before lock wait and must fail with Io under G2");
+        assert!(
+            matches!(b_err, StarryError::Vfs(axfs_ng_vfs::VfsError::Io) | StarryError::Io),
+            "expected Io for Writer B, got {b_err:?}"
+        );
+        assert_eq!(tty.active_write_session_for_test(), TxWriteSession::ANY);
+
+        // G2 must receive ZERO bytes from either A or B.
+        assert!(
+            session2.sent().is_empty(),
+            "G2 must not receive any bytes from Writer B, got {:?}",
+            session2.sent()
+        );
+        assert_eq!(session2.bulk_out_calls(), 0);
+
+        // An independent fresh write on G2 succeeds and drains cleanly.
+        let mut run_c = || -> StarryResult<usize> {
+            let mut src = SliceSrc {
+                bytes: b"G2_INDEPENDENT",
+                pos: 0,
+            };
+            let mut scratch = [0u8; 32];
+            write_staged(
+                &mut src,
+                &mut scratch,
+                StagedWritePolicy::StreamProgressFirst { nonblocking: false },
+                |slice| tty.write_at(slice, 0).map_err(StarryError::from),
+            )
+        };
+        assert_eq!(
+            tty.run_write_session_with_lock_for_test(
+                || Ok(sim_write_lock.lock().unwrap()),
+                &mut run_c,
+            )
+            .unwrap(),
+            14
+        );
+        session2.wait_until_sent_len(14);
+        writer.drain().unwrap();
+        assert_eq!(session2.sent(), b"G2_INDEPENDENT");
         assert_eq!(session2.bulk_out_calls(), 1);
 
         session2.push_rx_action(BulkInAction::Error(VfsError::Io));

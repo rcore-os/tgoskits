@@ -600,14 +600,45 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
         // Host unit tests run without the bare-metal `ax-task` scheduler
         // runtime that `crate::sync::Mutex` validates; exercise the exact
         // session-pinning lifecycle without acquiring the sleeping mutex.
-        self.with_pinned_write_session(run)
+        self.run_write_session(|| Ok(()), run)
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn run_write_session_with_lock_for_test<G>(
+        &self,
+        acquire_lock: impl FnOnce() -> StarryResult<G>,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        self.run_write_session(acquire_lock, run)
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(super) fn active_write_session_for_test(&self) -> TxWriteSession {
+        TxWriteSession::from_raw(self.active_write_session.load(Ordering::Acquire))
+    }
+
+    fn run_write_session<G>(
+        &self,
+        acquire_lock: impl FnOnce() -> StarryResult<G>,
+        run: &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        // Capture the backend write session BEFORE sleeping on `write_lock`:
+        // `capture_write_session()` drops its backend queue lock immediately,
+        // and only after acquiring `write_lock` do we publish that pre-lock
+        // snapshot. If G1 disconnects and another open installs G2 while this
+        // caller was waiting for `write_lock`, the first commit under G2 sees
+        // the stale G1 snapshot and fails with `EIO` instead of leaking G1's
+        // payload into G2.
+        let session = self.writer.capture_write_session();
+        let _guard = acquire_lock()?;
+        self.with_pinned_write_session(session, run)
     }
 
     fn with_pinned_write_session(
         &self,
+        session: TxWriteSession,
         run: &mut dyn FnMut() -> StarryResult<usize>,
     ) -> StarryResult<usize> {
-        let session = self.writer.capture_write_session();
         self.active_write_session
             .store(session.to_raw(), Ordering::Release);
         let _session = TtyWriteSessionGuard { tty: self };
@@ -632,12 +663,16 @@ impl<R: TtyRead, W: TtyWrite> StreamWrite for Tty<R, W> {
         nonblocking: bool,
         run: &mut dyn FnMut() -> StarryResult<usize>,
     ) -> StarryResult<usize> {
-        let guard = crate::sync::lock_mutex_for_user(&self.write_lock, task, nonblocking)?;
-        let _write_guard = TtyWriteGuard {
-            tty: self,
-            guard: Some(guard),
-        };
-        self.with_pinned_write_session(run)
+        self.run_write_session(
+            || {
+                let guard = crate::sync::lock_mutex_for_user(&self.write_lock, task, nonblocking)?;
+                Ok(TtyWriteGuard {
+                    tty: self,
+                    guard: Some(guard),
+                })
+            },
+            run,
+        )
     }
 }
 
