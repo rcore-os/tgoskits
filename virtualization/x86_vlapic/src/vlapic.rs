@@ -81,9 +81,18 @@ pub struct VirtualApicRegs<H: X86VlapicHostOps> {
 }
 
 impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
-    /// Create new virtual-APIC registers by allocating a 4-KByte page for the virtual-APIC page.
-    pub fn new(runtime: H::Runtime, vm_id: X86VmId, vcpu_id: X86VcpuId) -> Self {
-        let apic_frame = PhysFrame::<H>::alloc_zero().expect("allocate virtual-APIC page failed");
+    /// Creates virtual-APIC registers on an owned 4 KiB page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::X86VlapicError::NoMemory`] if the host cannot allocate the
+    /// register page.
+    pub(super) fn try_new(
+        runtime: H::Runtime,
+        vm_id: X86VmId,
+        vcpu_id: X86VcpuId,
+    ) -> X86VlapicResult<Self> {
+        let apic_frame = PhysFrame::<H>::alloc_zero()?;
         let regs = Self {
             // virtual-APIC ID is the same as the VCPU ID.
             vapic_id: vcpu_id as _,
@@ -106,7 +115,7 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
         regs.regs()
             .VERSION
             .set(APIC_VERSION_INTEGRATED | APIC_VERSION_MAX_LVT_ENTRIES);
-        regs
+        Ok(regs)
     }
 
     const fn regs(&self) -> &LocalAPICRegs {
@@ -1050,7 +1059,8 @@ mod vlapic_tests {
         Mutex::new(Vec::new());
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
-    struct TestHost;
+    struct MockHost<const FAIL_ALLOCATION: bool>;
+    type TestHost = MockHost<false>;
 
     #[derive(Clone)]
     struct TestRuntime {
@@ -1058,7 +1068,7 @@ mod vlapic_tests {
         vcpu_id: X86VcpuId,
     }
 
-    impl TestHost {
+    impl MockHost<false> {
         fn reset_injections() {
             INJECTED_INTERRUPTS.lock().unwrap().clear();
         }
@@ -1068,11 +1078,14 @@ mod vlapic_tests {
         }
     }
 
-    impl X86VlapicHostOps for TestHost {
+    impl<const FAIL_ALLOCATION: bool> X86VlapicHostOps for MockHost<FAIL_ALLOCATION> {
         type TimerHandle = usize;
         type Runtime = TestRuntime;
 
         fn alloc_frame() -> Option<X86HostPhysAddr> {
+            if FAIL_ALLOCATION {
+                return None;
+            }
             let layout = Layout::from_size_align(X86_PAGE_SIZE_4K, X86_PAGE_SIZE_4K).unwrap();
             // SAFETY: one 4-KiB frame; `dealloc_frame` returns it with the
             // same layout.
@@ -1167,7 +1180,17 @@ mod vlapic_tests {
 
     fn new_vlapic(vcpu_id: X86VcpuId) -> VirtualApicRegs<TestHost> {
         let runtime = <TestHost as X86VlapicHostOps>::unbound_runtime(0, vcpu_id);
-        VirtualApicRegs::new(runtime, 0, vcpu_id)
+        VirtualApicRegs::try_new(runtime, 0, vcpu_id).expect("allocate test virtual-APIC page")
+    }
+
+    #[test]
+    fn apic_register_page_allocation_failure_returns_no_memory() {
+        type FailingHost = MockHost<true>;
+
+        let runtime = FailingHost::unbound_runtime(0, 0);
+        let result = crate::EmulatedLocalApic::<FailingHost>::try_new(runtime, 0, 0);
+
+        assert!(matches!(result, Err(crate::X86VlapicError::NoMemory)));
     }
 
     /// Vectors below 32 live in ISR[0]; accepting one must become the

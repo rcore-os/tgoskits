@@ -163,7 +163,12 @@ pub struct VmxVcpu<H: X86HostOps, M: ControlMemory> {
 }
 
 impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
-    /// Create a new [`VmxVcpu`].
+    /// Creates a VMX vCPU with the supplied control memory and guest extended state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the hardware state cannot be initialized, or
+    /// [`X86VcpuError::NoMemory`] if the host cannot allocate the vLAPIC register page.
     pub fn new(
         vm_id: usize,
         vcpu_id: usize,
@@ -189,7 +194,7 @@ impl<H: X86HostOps, M: ControlMemory> VmxVcpu<H, M> {
             pending_events: VecDeque::with_capacity(8),
             injecting_event: None,
             reinjection_event: None,
-            vlapic: EmulatedLocalApic::<H>::new(config.runtime, vm_id, vcpu_id),
+            vlapic: EmulatedLocalApic::<H>::try_new(config.runtime, vm_id, vcpu_id)?,
             guest_memory_regions: Vec::new(),
         };
         info!(
