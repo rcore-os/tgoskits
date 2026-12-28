@@ -23,6 +23,21 @@ fetch_depth = "full"
 upload_xtask_bin_artifact = true
 command = '''
 cargo xtask sync-lint --since "$SINCE_REF"
+if [[ "${GITHUB_REF:-}" == "refs/heads/refactor/kext4-async" ]]; then
+    # Share just the locked Git crate, not the whole X-Kernel history or registry.
+    stage=target/ci-kext4
+    mkdir -p "$stage/src"
+    touch "$stage/src/lib.rs"
+    cp Cargo.lock "$stage/"
+    {
+        printf '[workspace]\n[package]\nname = "stage-kext4"\nversion = "0.0.0"\nedition = "2024"\n[dependencies]\n'
+        grep '^kext4 = ' Cargo.toml
+    } > "$stage/Cargo.toml"
+    cargo vendor --manifest-path "$stage/Cargo.toml" "$stage/vendor" > "$stage/sources.toml"
+    sed -n '/^\[source\."git+/,$p' "$stage/sources.toml" > "$stage/config.toml"
+    test -s "$stage/config.toml"
+    test -s "$stage/vendor/kext4/.cargo-checksum.json"
+fi
 # Self-hosted consumers use the same verified firmware as the image.
 mkdir -p target/aic8800-firmware
 cp "${AIC8800_FIRMWARE_DIR:?}"/*.bin target/aic8800-firmware/

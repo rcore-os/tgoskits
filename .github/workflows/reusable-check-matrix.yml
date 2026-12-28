@@ -95,6 +95,23 @@ jobs:
         if: contains(toJSON(matrix.runs_on), 'self-hosted') && matrix.require_kvm
         run: test -r /dev/kvm && test -w /dev/kvm
 
+      - name: Download pinned kext4 source for board and KVM runners
+        id: kext4
+        if: >-
+          github.workflow == 'CI' && github.ref == 'refs/heads/refactor/kext4-async' &&
+          (contains(matrix.runs_on, 'board') || matrix.require_kvm)
+        uses: actions/download-artifact@v8
+        with:
+          name: kext4-source
+          path: target/ci-kext4
+
+      - name: Use the preflight Git source in this checkout
+        if: steps.kext4.outcome == 'success'
+        run: |
+          test -s target/ci-kext4/vendor/kext4/.cargo-checksum.json
+          test ! -e .cargo/.config-local.toml
+          cp target/ci-kext4/config.toml .cargo/.config-local.toml
+
       - name: Load prepared image on the runner
         id: image
         if: matrix.container_image != '' && !fromJSON(inputs.images).refs[matrix.container_image]
@@ -222,7 +239,7 @@ jobs:
               -v "$GITHUB_WORKSPACE:/workspace" -w /workspace
               -v "$command_file:/run-check.sh:ro"
               -e GITHUB_WORKSPACE=/workspace -e RUNNER_TEMP=/tmp
-              -e CI=true -e CARGO_TERM_COLOR -e SINCE_REF -e USE_XTASK_BIN -e STARRY_QEMU
+              -e CI=true -e GITHUB_REF -e CARGO_TERM_COLOR -e SINCE_REF -e USE_XTASK_BIN -e STARRY_QEMU
               -e STARRY_APK_REGION -e STARRY_APK_MIRROR
               "$PREPARED_IMAGE" bash -e -o pipefail -c '
                 test "$TGOSKITS_PREBUILT_CONTAINER" = 1
@@ -268,6 +285,18 @@ jobs:
           path: ${{ runner.temp }}/performance-report/${{ matrix.id }}.*
           if-no-files-found: error
           retention-days: 30
+
+      - name: Share the pinned kext4 source from preflight
+        if: github.ref == 'refs/heads/refactor/kext4-async' && matrix.upload_xtask_bin_artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kext4-source
+          path: |
+            target/ci-kext4/config.toml
+            target/ci-kext4/vendor/kext4
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Package tg-xtask binary artifact
         if: success() && matrix.upload_xtask_bin_artifact
