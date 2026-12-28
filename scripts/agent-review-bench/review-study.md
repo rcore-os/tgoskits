@@ -1,6 +1,6 @@
 # 审查改进计划与五天样本
 
-逐题召回、严重级别、复测和未通过项见[Flash 回放记录](review-results.md)。
+逐题召回、严重级别和复测见[首轮回放](review-results.md)与[后续分阶段回放](review-staged.md)。
 
 ## 从哪里取样
 
