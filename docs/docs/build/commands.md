@@ -412,11 +412,14 @@ cargo xtask starry perf [options]
 | 参数 | 说明 |
 |------|------|
 | `-c/--case` | 性能测试用例名（默认 `boot`） |
+| `--test-case <CASE>` | 复用 Starry QEMU test-suit 用例的构建、设备和 rootfs 资产 |
 | `--arch` | 目标架构 |
 | `--freq` | 采样频率（Hz，默认 99） |
 | `--format` | 输出格式：`folded`、`svg` 或 `all`，默认 `all`。`pprof` 取值虽然保留，但当前会报 `not supported yet` |
-| `--mode` | 采样模式：`tb`（trace buffer，默认）/ `insn`（指令级） |
+| `--mode` | 采样模式：`tb`（translation block，默认）/ `insn`（指令级） |
 | `--max-depth` | 最大调用栈深度（默认 128） |
+| `--top <N>` | 输出热点函数排名的数量（默认 80） |
+| `--min-percent <PERCENT>` | 火焰图最小帧宽度百分比（默认 0.3，必须非负） |
 | `--timeout` | 采集超时（秒，默认 20） |
 | `--output-dir`/`--out` | 输出根目录，最终报告位于 `<DIR>/perf/<arch>/latest` |
 | `--host-time`/`--no-host-time` | 收集/禁用 QEMU 进程的 host wall/user/system CPU 时间 |
@@ -426,6 +429,7 @@ cargo xtask starry perf [options]
 | `--shell-prefix` | 发送 `--shell-init-cmd` 前匹配的提示子串 |
 | `--start-marker`/`--stop-marker` | Guest stdout 标记，控制采样窗口起止 |
 | `--workload-timeout` | 采样窗口超时（秒），超时则停止 QEMU |
+| `--qemu-arg <ARG>` | 追加一个原始 QEMU 参数，可重复；选项和值分别传入 |
 | `--qperf-metrics` | 启用 feature-gated 的 in-guest qperf 指标计数 |
 | `--flamegraph` | 即使 `--format` 非 SVG 也生成火焰图 |
 | `--flamegraph-kind` | 火焰图格式：`svg`（默认）/`html`/`folded` |

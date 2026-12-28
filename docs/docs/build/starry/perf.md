@@ -5,7 +5,7 @@ sidebar_label: "性能剖析"
 
 # StarryOS 性能剖析
 
-`cargo xtask starry perf` 构建 StarryOS 并通过 qperf 进行性能剖析，输出火焰图（SVG/HTML/Folded）、Pprof 或 callchain 数据。这是 StarryOS 独有的命令，[ArceOS](../arceos/overview) 和 [Axvisor](../axvisor/overview) 没有。qperf 是运行在宿主 QEMU 中的 TCG translation-block profiler，不是 guest 的 Linux `perf_event_open(2)` 或 PMUv3；AArch64 guest perf 的 ABI、计数器、采样 ring 和 upstream `perf` 验证由 Starry system tests 与 `apps/starry/linux-perf` 承担。
+`cargo xtask starry perf` 构建 StarryOS 并通过 qperf 进行性能剖析，输出火焰图（SVG/HTML/Folded）、折叠栈或 callchain 数据。这是 StarryOS 独有的命令，[ArceOS](../arceos/overview) 和 [Axvisor](../axvisor/overview) 没有。qperf 是运行在宿主 QEMU 中的 TCG translation-block profiler，不是 guest 的 Linux `perf_event_open(2)` 或 PMUv3；AArch64 guest perf 的 ABI、计数器、采样 ring 和 upstream `perf` 验证由 Starry system tests 与 `apps/starry/linux-perf` 承担。
 
 目前支持 `riscv64`、`loongarch64` 和 `x86_64`，要求 QEMU 11.1.1（Plugin API v7）。
 x86_64 和 LoongArch 按用例的 UEFI 配置启动，并通过 Ostool 的固定版本和 SHA-256
@@ -50,8 +50,8 @@ flowchart TD
 | `-c/--case <NAME>` | 性能测试用例名（默认 `boot`） |
 | `--arch <ARCH>` | 目标架构：`riscv64`/`loongarch64`/`x86_64`（默认 `riscv64`） |
 | `--freq <HZ>` | 采样频率（默认 99） |
-| `--format` | 输出格式：`Folded`/`Svg`/`Pprof`/`All`（默认 `All`） |
-| `--mode` | 采样模式：`Tb`（translation block，默认）/ `Insn`（指令级） |
+| `--format <FORMAT>` | 输出格式：`folded`、`svg` 或 `all`，默认 `all`。`pprof` 取值虽然保留，但当前会报 `not supported yet` |
+| `--mode <MODE>` | 采样模式：`tb`（translation block，默认）/ `insn`（指令级） |
 | `--max-depth <N>` | 最大调用栈深度（默认 128） |
 | `--timeout <SEC>` | 采集超时（默认 20） |
 | `--output-dir`/`--out <DIR>` | 输出根目录，报告位于 `<DIR>/perf/<arch>/latest` |
@@ -64,20 +64,24 @@ flowchart TD
 | `--workload-timeout <SEC>` | 采样窗口超时，超时则停止 QEMU |
 | `--qperf-metrics` | 启用 feature-gated 的 in-guest qperf 指标计数 |
 | `--flamegraph` | 即使 `--format` 非 SVG 也生成火焰图 |
-| `--flamegraph-kind` | 火焰图格式：`Svg`（默认）/`Html`/`Folded` |
+| `--flamegraph-kind <KIND>` | 火焰图格式：`svg`（默认）/`html`/`folded` |
 | `--full-stack` | 保留本构建可采集的最深栈 |
-| `--perf-callchain`（别名 `--callchain`） | qperf callchain 模式：`Leaf`/`Fp`/`Logical` |
+| `--perf-callchain`（别名 `--callchain`） | qperf callchain 模式：支持 `leaf`、`fp`；不指定时有效模式为 `leaf`；指定 `--full-stack` 时有效模式为 `fp`。`logical` 当前不支持 |
 | `--perf-debuginfo` | 添加 DWARF 调试信息并保留符号 |
 | `--perf-force-frame-pointers` | 强制帧指针以支持 FP 解栈 |
 | `--demangle` | 在 qperf-analyzer 中强制 Rust demangle |
 | `--no-truncate` | 火焰图中保留极小帧（min width 设为 0） |
 | `--include-kernel-symbols` | 包含内核符号（StarryOS 默认开启） |
 | `--include-user-symbols` | 包含用户符号 |
-| `--symbol-style` | 折叠栈符号风格：`Full`（默认）/`Short`/`Module` |
+| `--symbol-style <STYLE>` | 折叠栈符号风格：`full`（默认）/`short`/`module` |
 | `--focus <REGEX>` | 为匹配正则的帧生成额外的聚焦折叠栈/火焰图 |
 | `--kernel-filter` | 仅保留内核态帧 |
 | `--smp <N>` | CPU 核数 |
 | `--debug` | debug 构建 |
+| `--test-case <CASE>` | 复用 Starry QEMU test-suit 用例的构建、设备和 rootfs 资产 |
+| `--top <N>` | 输出热点函数排名的数量（默认 80；0 表示不输出） |
+| `--min-percent <PERCENT>` | 火焰图最小帧宽度，单位为百分比（默认 0.3，不能为负） |
+| `--qemu-arg <ARG>` | 追加一个原始 QEMU 参数，可重复使用；选项及其值分别传入 |
 
 ### Guest 调度指标
 
@@ -101,8 +105,8 @@ flowchart TD
 
 | 模式 | 说明 |
 |------|------|
-| `Tb`（translation block，默认） | 在 QEMU 翻译块执行回调中采样，开销较低 |
-| `Insn`（指令级） | 指令级采样，精度高但开销大 |
+| `tb`（translation block，默认） | 在 QEMU 翻译块执行回调中采样，开销较低 |
+| `insn`（指令级） | 指令级采样，精度高但开销大 |
 
 ## 4. Callchain 解栈模式
 
@@ -110,9 +114,10 @@ Callchain 模式决定 analyzer 如何从采样点恢复调用栈。
 
 | 模式 | 说明 |
 |------|------|
-| `Leaf` | 最快，仅依赖采样点的 PC/LR |
-| `Fp` | 需要帧指针（配合 `--perf-force-frame-pointers`） |
-| `Logical` | 逻辑推导，最完整但最慢 |
+| `leaf` | 最快，仅依赖采样点的 PC/LR |
+| `fp` | 需要帧指针（配合 `--perf-force-frame-pointers`） |
+
+`--perf-callchain` 当前只支持 `leaf` 和 `fp`，`logical` 当前不支持。不指定时为 `leaf`；指定 `--full-stack` 时有效模式为 `fp`。
 
 ## 5. 输出产物
 
