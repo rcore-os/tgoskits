@@ -140,7 +140,7 @@ pub const KVM_CAP_CHECK_EXTENSION_VM: u32 = 105;
 pub const KVM_CAP_IOEVENTFD_ANY_LENGTH: u32 = 122;
 /// Maximum allowed `vcpu_id` value.
 pub const KVM_CAP_MAX_VCPU_ID: u32 = 128;
-/// Supports `kvm_run.immediate_exit` fast signal exit.
+/// Supports `KvmRun::immediate_exit` entry sampling on `KVM_RUN`.
 pub const KVM_CAP_IMMEDIATE_EXIT: u32 = 136;
 /// Supports `KVM_GET_MSR_FEATURE_INDEX_LIST`.
 pub const KVM_CAP_GET_MSR_FEATURES: u32 = 153;

@@ -98,44 +98,63 @@ pub const KVM_SYNC_X86_VALID_FIELDS: u64 =
 ///   guarantee an atomic multi-field snapshot.
 /// - Field ownership across the shared `vcpu_fd` mapping depends on the
 ///   `KVM_RUN` execution step rather than a fixed byte prefix:
-///   1. **Entry sampling, copy-in & validation**: sample `immediate_exit` once
-///      at the start of `KVM_RUN` via audited atomic/synchronization primitives
-///      over the shared host mapping (returning `-EINTR` immediately when
-///      `KVM_CAP_IMMEDIATE_EXIT` is supported and the byte is non-zero; Linux
-///      UAPI does not guarantee that asynchronously writing `immediate_exit`
-///      alone kicks an already-running guest vCPU without host signal delivery,
-///      and any extra checks at internal re-entry points are optional
-///      device-layer policy while concurrent userspace access still forbids
-///      `&KvmRun` / `&mut KvmRun` references). Copy only the phase-relevant
-///      userspace inputs (`request_interrupt_window`; `cr8` when in-kernel
-///      LAPIC is not active; `kvm_valid_regs`, `kvm_dirty_regs`, and the
-///      `sync_regs` subsets selected by `kvm_dirty_regs` when
-///      `KVM_CAP_SYNC_REGS` is supported; and pending `KVM_EXIT_IO_IN` /
-///      `KVM_EXIT_MMIO` read-completion bytes when resuming an in-flight I/O
-///      read) into private kernel storage, then validate all single-field and
-///      cross-field bounds on that private copy against TOCTOU mutation. Both
-///      `kvm_valid_regs` and `kvm_dirty_regs` are validated on entry, returning
-///      `-EINVAL` if either sets any bit outside [`KVM_SYNC_X86_VALID_FIELDS`].
-///   2. **Pre-guest dirty-register consumption**: when the validated
-///      `kvm_dirty_regs` mask is non-zero, load the requested `sync_regs`
-///      subsets (`regs`, `sregs`, `events`) into the vCPU and clear the
-///      consumed bits in shared `kvm_dirty_regs` so subsequent `KVM_RUN` calls
-///      do not replay stale `sync_regs` state.
-///   3. **Exit writeback**: write back only the kernel-produced fields valid
-///      for the active exit transition (`exit_reason`,
-///      `ready_for_interrupt_injection`, `if_flag`, `flags`, `cr8`,
-///      `apic_base`, active `exit_payload` bytes, `KVM_EXIT_IO_OUT` PIO output
-///      bytes, and the `sync_regs` subsets requested by the entry-validated
-///      `kvm_valid_regs` mask when `KVM_CAP_SYNC_REGS` is supported, even when
-///      `kvm_dirty_regs` was `0`), without blindly overwriting
-///      `request_interrupt_window`, `immediate_exit`, `kvm_valid_regs`, or
-///      unowned `sync_regs` and PIO regions.
+///   1. **Entry sampling & validation**: when `KVM_CAP_IMMEDIATE_EXIT` is
+///      supported, sample `immediate_exit` once on `KVM_RUN` entry via audited
+///      atomic/synchronization primitives over the shared host mapping without
+///      forming `&KvmRun` / `&mut KvmRun` references (a non-zero value prevents
+///      continuing guest instruction execution rather than returning before
+///      pending completion; asynchronously writing `immediate_exit` alone is
+///      not guaranteed to kick an already-running vCPU without host signal
+///      delivery, and extra checks at internal re-entry points are optional
+///      device-layer policy). Copy entry control and mask inputs
+///      (`request_interrupt_window`, and `kvm_valid_regs` / `kvm_dirty_regs`
+///      when `KVM_CAP_SYNC_REGS` is supported) into private kernel storage and
+///      validate them first, returning `-EINVAL` ahead of any `immediate_exit`
+///      `-EINTR` return if either mask sets any bit outside
+///      [`KVM_SYNC_X86_VALID_FIELDS`].
+///   2. **Dirty-register consumption & applicable `cr8` input**: when the
+///      validated `kvm_dirty_regs` mask is non-zero, copy and validate the
+///      selected `sync_regs` subsets (`regs`, `sregs`, `events`) in private
+///      storage, load them into the vCPU, and clear the consumed bits in shared
+///      `kvm_dirty_regs` so subsequent `KVM_RUN` calls do not replay stale
+///      state; when in-kernel LAPIC is not active, also read `cr8` to update
+///      guest TPR.
+///   3. **Pending operation completion**: whether a pending operation from the
+///      previous exit exists must be determined from device-owned vCPU state,
+///      never inferred from the user-writable shared `exit_reason`. Only a
+///      pending read completion (`KVM_EXIT_IO_IN` or read `KVM_EXIT_MMIO`)
+///      copies input bytes from the corresponding shared buffer
+///      (`KVM_PIO_PAGE_OFFSET` data area or `KvmExitMmio::data`) into private
+///      storage for bounds validation before completing the operation once.
+///   4. **Continuation check**: if step 3 produces an error or another
+///      userspace exit (e.g. multi-chunk PIO), proceed to writeback and return
+///      that error or exit first. Only when no earlier error or new userspace
+///      exit must be returned, check the entry-sampled `immediate_exit`: if
+///      non-zero, do not continue executing guest instructions and take the
+///      `-EINTR` return path; otherwise enter guest execution.
+///   5. **Path-specific partial writeback**: along the actual return path,
+///      write back only the kernel-produced fields valid for that return
+///      transition (`exit_reason`, active `exit_payload` bytes, and
+///      `KVM_EXIT_IO_OUT` PIO output bytes when returning a userspace exit;
+///      common post-run snapshots such as `ready_for_interrupt_injection`,
+///      `if_flag`, `flags`, `cr8`, `apic_base`; and the `sync_regs` subsets
+///      requested by the entry-validated `kvm_valid_regs` mask when
+///      `KVM_CAP_SYNC_REGS` is supported, even when `kvm_dirty_regs` was `0`),
+///      without blindly overwriting `request_interrupt_window`,
+///      `immediate_exit`, `kvm_valid_regs`, or unowned `sync_regs` and PIO
+///      regions.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct KvmRun {
     /// Userspace request to exit as soon as guest interrupts become unmasked.
     pub request_interrupt_window: u8,
-    /// Userspace flag sampled at the start of `KVM_RUN` (when `KVM_CAP_IMMEDIATE_EXIT` is supported) to return `-EINTR` immediately; kicking an already-running vCPU still relies on host signal delivery.
+    /// Userspace flag sampled once on `KVM_RUN` entry when `KVM_CAP_IMMEDIATE_EXIT` is supported.
+    ///
+    /// Non-zero prevents continuing guest instruction execution: the normal x86 `KVM_RUN` path
+    /// still processes valid pending operations first, and returns `-EINTR` if no earlier error
+    /// or new userspace exit needs to be returned. Asynchronously writing this byte alone is not
+    /// guaranteed to kick an already-running vCPU (host signal delivery is still required), and
+    /// device code must never form Rust references over the active shared mapping.
     pub immediate_exit: u8,
     /// Explicit alignment padding; must remain zeroed in kernel writes.
     pub padding1: [u8; 6],
