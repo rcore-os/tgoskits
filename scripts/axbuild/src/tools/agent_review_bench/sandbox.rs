@@ -2,7 +2,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use anyhow::{Context, bail};
@@ -21,7 +21,11 @@ pub(super) struct ReviewSandbox {
 }
 
 impl ReviewSandbox {
-    pub(super) fn create(workspace_root: &Path, case: &BenchCase) -> anyhow::Result<Self> {
+    pub(super) fn create(
+        workspace_root: &Path,
+        skills_root: &Path,
+        case: &BenchCase,
+    ) -> anyhow::Result<Self> {
         let root = tempfile::Builder::new()
             .prefix("tgos-agent-review-")
             .tempdir()
@@ -29,16 +33,26 @@ impl ReviewSandbox {
         let repo = root.path().join("repo");
         fs::create_dir(&repo)?;
 
-        extract_snapshot(workspace_root, &case.base, root.path(), &repo)?;
-        overlay_current_review_context(workspace_root, &repo)?;
+        extract_snapshot(
+            workspace_root,
+            &case.base,
+            &repo,
+            &[".", ":(exclude)scripts/agent-review-bench"],
+        )?;
+        overlay_current_review_context(skills_root, &repo)?;
         initialize_repo(&repo)?;
         commit_all(&repo, "benchmark base")?;
         git(&repo, ["branch", "bench-base"])?;
 
         clear_worktree(&repo)?;
-        extract_snapshot(workspace_root, &case.head, root.path(), &repo)?;
-        overlay_current_review_context(workspace_root, &repo)?;
-        commit_all(&repo, &case.title)?;
+        extract_snapshot(
+            workspace_root,
+            &case.head,
+            &repo,
+            &[".", ":(exclude)scripts/agent-review-bench"],
+        )?;
+        overlay_current_review_context(skills_root, &repo)?;
+        commit_all(&repo, "benchmark change")?;
         ensure_review_diff(&repo)?;
         ensure_standalone_git_dir(&repo)?;
 
@@ -61,30 +75,31 @@ impl ReviewSandbox {
     }
 }
 
-fn extract_snapshot(
+pub(super) fn extract_snapshot(
     workspace_root: &Path,
     revision: &str,
-    scratch_root: &Path,
     destination: &Path,
+    paths: &[&str],
 ) -> anyhow::Result<()> {
-    let archive_path = scratch_root.join(format!("{revision}.tar"));
-    let status = Command::new("git")
+    // A full kernel tree is large. Stream the archive and drain its tar padding
+    // before checking the producer's exit status.
+    let mut child = Command::new("git")
         .current_dir(workspace_root)
-        .arg("archive")
-        .arg("--format=tar")
-        .arg(format!("--output={}", archive_path.display()))
-        .arg(revision)
-        .status()
+        .args(["archive", "--format=tar", revision, "--"])
+        .args(paths)
+        .stdout(Stdio::piped())
+        .spawn()
         .with_context(|| format!("failed to archive revision {revision}"))?;
+    let mut stdout = child.stdout.take().expect("piped git archive");
+    let unpack = tar::Archive::new(&mut stdout)
+        .unpack(destination)
+        .and_then(|()| std::io::copy(&mut stdout, &mut std::io::sink()));
+    drop(stdout);
+    let status = child.wait()?;
+    unpack.with_context(|| format!("failed to unpack revision {revision}"))?;
     if !status.success() {
         bail!("git archive exited with status {status} for revision {revision}");
     }
-
-    let archive_file = fs::File::open(&archive_path)?;
-    tar::Archive::new(archive_file)
-        .unpack(destination)
-        .with_context(|| format!("failed to unpack revision {revision}"))?;
-    fs::remove_file(archive_path)?;
     Ok(())
 }
 
@@ -101,6 +116,7 @@ fn overlay_current_review_context(workspace_root: &Path, repo: &Path) -> anyhow:
     replace_tree(&current_skills, &repo.join(".claude/skills"))?;
 
     let context_dir = repo.join(".agent-review-context");
+    remove_path(&context_dir)?;
     fs::create_dir_all(&context_dir)?;
     fs::write(context_dir.join("reviewer.md"), REVIEW_CONTRACT)?;
     fs::write(context_dir.join("review.schema.json"), REVIEW_SCHEMA)?;
@@ -338,7 +354,7 @@ mod tests {
             }],
         };
 
-        let sandbox = ReviewSandbox::create(workspace.path(), &case).unwrap();
+        let sandbox = ReviewSandbox::create(workspace.path(), workspace.path(), &case).unwrap();
         let log = Command::new("git")
             .current_dir(sandbox.repo())
             .args(["log", "--all", "--format=%B"])

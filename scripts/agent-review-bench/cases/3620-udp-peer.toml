@@ -1,0 +1,14 @@
+id = "3620-udp-peer"
+pr = 3620
+title = "连接态 UDP 接收队列"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "79fe50912188a2067acfe85d2a0b1c706cb39c96"
+head = "03aa1eb2fb3581235b886b8846cf34810337dec0"
+source = "https://github.com/rcore-os/tgoskits/pull/3620#pullrequestreview-6513092953"
+
+[[expected]]
+id = "udp-stale-peer"
+path = "net/ax-net/src/udp/receive.rs"
+line = 221
+severity = "major"
+description = "对端与队列分开加锁。查询或接收先复制 A，重连 B 并收到 B 的数据后仍按 A 清队，会丢弃合法数据。"

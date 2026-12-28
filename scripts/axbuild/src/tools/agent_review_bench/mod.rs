@@ -10,11 +10,14 @@ use serde::Serialize;
 use crate::context;
 
 mod cases;
+mod inputs;
 mod runner;
 mod sandbox;
 mod scoring;
+mod telemetry;
 
 use cases::{BenchCase, load_cases, prepare_case, select_cases};
+use inputs::{Inputs, Versions};
 use runner::{AgentKind, AgentOptions, AgentRunner};
 use sandbox::ReviewSandbox;
 use scoring::{CaseScore, GradeOutput, ReviewOutput, score_review};
@@ -42,6 +45,18 @@ pub(crate) struct RunArgs {
     /// CLI used for review
     #[arg(long, value_enum, default_value_t = AgentKind::Codex)]
     agent: AgentKind,
+    /// Codex configuration profile used by the reviewer
+    #[arg(long)]
+    profile: Option<String>,
+    /// Independent grader model (uses the same CLI without the review profile)
+    #[arg(long)]
+    grader_model: Option<String>,
+    /// Optional Codex configuration profile for independent grading
+    #[arg(long)]
+    grader_profile: Option<String>,
+    /// Read project instructions and skills from this Git revision
+    #[arg(long)]
+    skills_rev: Option<String>,
     /// Model passed unchanged to the reviewer CLI; omit to inherit its configuration
     #[arg(long)]
     model: Option<String>,
@@ -54,6 +69,12 @@ pub(crate) struct RunArgs {
     /// Fail when total recall is below this percentage
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
     min_recall: Option<u8>,
+    /// Minimum percentage of blocking defects both found and marked major or critical
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    min_blocking_recall: Option<u8>,
+    /// Replay a corrected squash commit for one case and fail on repeated claims
+    #[arg(long, conflicts_with_all = ["min_recall", "min_blocking_recall"])]
+    control_head: Option<String>,
     /// Artifact directory; relative paths are resolved from the workspace root
     #[arg(long)]
     output: Option<PathBuf>,
@@ -62,10 +83,16 @@ pub(crate) struct RunArgs {
 #[derive(Debug, Serialize)]
 struct RunSummary {
     generated_at: String,
+    inputs: Versions,
     reviewer: AgentConfiguration,
     grader: AgentConfiguration,
     timeout_secs: u64,
     min_recall: Option<u8>,
+    min_blocking_recall: Option<u8>,
+    control_head: Option<String>,
+    blockers: usize,
+    correctly_blocked: usize,
+    blocking_recall_percent: Option<f64>,
     caught: usize,
     expected: usize,
     recall_percent: f64,
@@ -76,6 +103,7 @@ struct RunSummary {
 #[derive(Clone, Debug, Serialize)]
 struct AgentConfiguration {
     agent: String,
+    profile: Option<String>,
     version: String,
     model: Option<String>,
     reasoning_effort: String,
@@ -84,7 +112,13 @@ struct AgentConfiguration {
 #[derive(Debug, Serialize)]
 struct CaseResult {
     case_id: String,
+    base: String,
+    head: String,
+    telemetry: telemetry::Telemetry,
     pr: u64,
+    blockers: usize,
+    correctly_blocked: usize,
+    blocking_recall_percent: Option<f64>,
     caught: usize,
     expected: usize,
     recall_percent: f64,
@@ -99,7 +133,11 @@ pub(crate) async fn execute(command: Command) -> anyhow::Result<()> {
 
     match command {
         Command::List => list_cases(&all_cases),
-        Command::Check => check_cases(&workspace_root, &all_cases),
+        Command::Check => {
+            let inputs = Inputs::prepare(&workspace_root, None)?;
+            println!("references: {:?}", inputs.versions.references);
+            check_cases(&workspace_root, &all_cases)
+        }
         Command::Run(args) => run_cases(&workspace_root, &all_cases, args).await,
     }
 }
@@ -150,7 +188,13 @@ async fn run_cases_with_runner(
     }
 
     let selected = select_cases(all_cases, &args.cases, &args.prs)?;
+    if args.control_head.is_some() && selected.len() != 1 {
+        bail!("--control-head requires exactly one case");
+    }
     let output_dir = resolve_output_dir(workspace_root, args.output.as_deref());
+    if output_dir.join("inputs.json").exists() || output_dir.join("summary.json").exists() {
+        bail!("benchmark output already exists, choose another --output directory");
+    }
     fs::create_dir_all(&output_dir).with_context(|| {
         format!(
             "failed to create benchmark artifact directory {}",
@@ -159,35 +203,58 @@ async fn run_cases_with_runner(
     })?;
 
     let options = resolve_agent_options(&args);
+    if agent.kind() != AgentKind::Codex && (args.profile.is_some() || args.grader_profile.is_some())
+    {
+        bail!("--profile and --grader-profile require Codex");
+    }
+    let grading = if args.grader_model.is_some() || args.grader_profile.is_some() {
+        AgentOptions {
+            profile: args.grader_profile.clone(),
+            model: args.grader_model.clone(),
+            ..options.clone()
+        }
+    } else {
+        options.clone()
+    };
+    let inputs = Inputs::prepare(workspace_root, args.skills_rev.as_deref())?;
+    write_json(&output_dir.join("inputs.json"), &inputs.versions)?;
     let version = agent.version()?;
 
     let mut results = Vec::with_capacity(selected.len());
     for case in selected {
         println!("reviewing {} (PR #{})", case.id, case.pr);
         prepare_case(workspace_root, case)?;
+        let control = args
+            .control_head
+            .as_deref()
+            .map(|head| cases::control_case(workspace_root, case, head))
+            .transpose()?;
+        let case = control.as_ref().unwrap_or(case);
         let case_dir = output_dir.join(&case.id);
         fs::create_dir_all(&case_dir)?;
 
-        let sandbox = ReviewSandbox::create(workspace_root, case)?;
+        let sandbox = ReviewSandbox::create(workspace_root, &inputs.skills, case)?;
+        inputs.attach(sandbox.repo())?;
         let review_path = case_dir.join("review.json");
         let review_started = Instant::now();
-        agent
+        let telemetry = agent
             .review(&sandbox, &review_path, &options)
             .await
             .with_context(|| format!("reviewer failed for `{}`", case.id))?;
+        inputs.detach(sandbox.repo())?;
         let review_seconds = review_started.elapsed().as_secs_f64();
         let review = read_json::<ReviewOutput>(&review_path)?;
 
         let grade_path = case_dir.join("grade.json");
         let grade_started = Instant::now();
         agent
-            .grade(case, &review.findings, &grade_path, &options)
+            .grade(case, &review.findings, &grade_path, &grading)
             .await
             .with_context(|| format!("grader failed for `{}`", case.id))?;
         let grade_seconds = grade_started.elapsed().as_secs_f64();
         let grade = read_json::<GradeOutput>(&grade_path)?;
         let score = score_review(case, &review, &grade)?;
-        let result = case_result(case, score, review_seconds, grade_seconds);
+        let result = case_result(case, score, telemetry, review_seconds, grade_seconds);
         write_json(&case_dir.join("result.json"), &result)?;
         println!(
             "  recall {}/{} ({:.1}%), extra findings {}",
@@ -197,15 +264,29 @@ async fn run_cases_with_runner(
     }
 
     let reviewer_configuration = agent_configuration(agent, &version, &options);
-    let grader_configuration = reviewer_configuration.clone();
+    let grader_configuration = agent_configuration(agent, &version, &grading);
     let summary = summarize(
+        inputs.versions,
         reviewer_configuration,
         grader_configuration,
-        args.timeout_secs,
-        args.min_recall,
+        &args,
         results,
     );
     write_json(&output_dir.join("summary.json"), &summary)?;
+    if let Some(head) = &args.control_head {
+        println!(
+            "control {head}: {} repeated claims, {} unmatched findings",
+            summary.caught, summary.extra_findings
+        );
+        if summary.caught > 0 {
+            bail!("reviewer reported an expected defect on the corrected control");
+        }
+        return Ok(());
+    }
+    println!(
+        "blocking defects found and classified: {}/{}",
+        summary.correctly_blocked, summary.blockers
+    );
     println!(
         "agent-review recall: {}/{} ({:.1}%); extra findings: {}; artifacts: {}",
         summary.caught,
@@ -215,6 +296,11 @@ async fn run_cases_with_runner(
         output_dir.display()
     );
 
+    if let Some(recall) = summary.blocking_recall_percent
+        && recall_gate_failed(recall, args.min_blocking_recall)
+    {
+        bail!("blocking recall {recall:.1}% is below the requested gate");
+    }
     if recall_gate_failed(summary.recall_percent, args.min_recall) {
         let min_recall = args
             .min_recall
@@ -230,6 +316,7 @@ async fn run_cases_with_runner(
 
 fn resolve_agent_options(args: &RunArgs) -> AgentOptions {
     AgentOptions {
+        profile: args.profile.clone(),
         model: args.model.clone(),
         reasoning_effort: args.reasoning_effort.clone(),
         timeout_secs: args.timeout_secs,
@@ -256,11 +343,19 @@ fn resolve_output_dir(
 fn case_result(
     case: &BenchCase,
     score: CaseScore,
+    telemetry: telemetry::Telemetry,
     review_seconds: f64,
     grade_seconds: f64,
 ) -> CaseResult {
     CaseResult {
         case_id: case.id.clone(),
+        telemetry,
+        base: case.base.clone(),
+        head: case.head.clone(),
+        blockers: score.blockers,
+        correctly_blocked: score.correctly_blocked,
+        blocking_recall_percent: (score.blockers > 0)
+            .then(|| percentage(score.correctly_blocked, score.blockers)),
         pr: case.pr,
         caught: score.caught,
         expected: score.expected,
@@ -272,21 +367,29 @@ fn case_result(
 }
 
 fn summarize(
+    inputs: Versions,
     reviewer: AgentConfiguration,
     grader: AgentConfiguration,
-    timeout_secs: u64,
-    min_recall: Option<u8>,
+    args: &RunArgs,
     cases: Vec<CaseResult>,
 ) -> RunSummary {
+    let blockers = cases.iter().map(|case| case.blockers).sum();
+    let correctly_blocked = cases.iter().map(|case| case.correctly_blocked).sum();
     let caught = cases.iter().map(|case| case.caught).sum();
     let expected = cases.iter().map(|case| case.expected).sum();
     let extra_findings = cases.iter().map(|case| case.extra_findings).sum();
     RunSummary {
+        inputs,
         generated_at: Utc::now().to_rfc3339(),
         reviewer,
         grader,
-        timeout_secs,
-        min_recall,
+        timeout_secs: args.timeout_secs,
+        min_recall: args.min_recall,
+        min_blocking_recall: args.min_blocking_recall,
+        control_head: args.control_head.clone(),
+        blockers,
+        correctly_blocked,
+        blocking_recall_percent: (blockers > 0).then(|| percentage(correctly_blocked, blockers)),
         caught,
         expected,
         recall_percent: percentage(caught, expected),
@@ -301,6 +404,7 @@ fn agent_configuration(
     options: &AgentOptions,
 ) -> AgentConfiguration {
     AgentConfiguration {
+        profile: options.profile.clone(),
         agent: runner.kind().as_str().to_string(),
         version: version.to_string(),
         model: options.model.clone(),
@@ -350,6 +454,121 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn pinned_sources_are_reused_outside_the_review_history() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let case = create_test_case(root);
+        symlink("../outside", root.join("external")).unwrap();
+        symlink("src/lib.rs", root.join("internal")).unwrap();
+        git(root, &["add", "internal", "external"]);
+        git(root, &["commit", "--quiet", "-m", "links"]);
+        let head = git_output(root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("AGENTS.md"), "uncommitted rules").unwrap();
+        fs::write(root.join("src/lib.rs"), "uncommitted data").unwrap();
+        fs::write(root.join("local"), "local data").unwrap();
+        let vars = [
+            ("AGENT_REVIEW_REF_FIRST".into(), root.as_os_str().to_owned()),
+            (
+                "AGENT_REVIEW_REF_SECOND".into(),
+                root.as_os_str().to_owned(),
+            ),
+            ("AGENT_REVIEW_REV_SECOND".into(), case.base.clone().into()),
+        ];
+        let inputs = Inputs::from_vars(root, Some(&case.base), vars.into_iter()).unwrap();
+        assert_eq!(inputs.versions.references["first"], head);
+        assert_eq!(inputs.versions.references["second"], case.base);
+        git(root, &["add", "src/lib.rs"]);
+        git(root, &["commit", "--quiet", "-m", "move HEAD"]);
+        let sandbox = ReviewSandbox::create(root, &inputs.skills, &case).unwrap();
+        let repo = sandbox.repo();
+        assert_eq!(
+            fs::read_to_string(repo.join("AGENTS.md")).unwrap(),
+            "current rules\n"
+        );
+        for _ in 0..2 {
+            inputs.attach(repo).unwrap();
+            let context = repo.join(".agent-review-context");
+            let versions = fs::read_to_string(context.join("references.json")).unwrap();
+            assert!(versions.contains(&head));
+            assert!(!versions.contains(root.to_str().unwrap()));
+            let first = context.join("refs/first");
+            assert_eq!(
+                fs::read_to_string(first.join("internal")).unwrap(),
+                "pub fn value() -> u8 { 2 }\n"
+            );
+            assert!(
+                first
+                    .join("internal")
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            );
+            assert_eq!(
+                fs::read_to_string(context.join("refs/second/src/lib.rs")).unwrap(),
+                "pub fn value() -> u8 { 1 }\n"
+            );
+            for name in [
+                "external",
+                ".git",
+                "AGENTS.md",
+                "CLAUDE.md",
+                ".agents",
+                "local",
+            ] {
+                assert!(first.join(name).symlink_metadata().is_err());
+            }
+            assert_eq!(git_output(repo, &["status", "--porcelain"]), "");
+            assert!(!git_output(repo, &["ls-files"]).contains(".agent-review-context/refs"));
+            inputs.detach(repo).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+            "uncommitted rules"
+        );
+        assert!(cases::control_case(root, &case, &head).is_err());
+        assert_eq!(
+            cases::control_case(root, &case, &git_output(root, &["rev-parse", "HEAD"]))
+                .unwrap()
+                .base,
+            head
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_invalid_sources_and_dangling_revisions() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let dir = root.to_str().unwrap();
+        let prepare = |vars: Vec<(&str, &str)>| {
+            Inputs::from_vars(
+                root,
+                None,
+                vars.into_iter().map(|(k, v)| (k.into(), v.into())),
+            )
+        };
+        assert!(prepare(vec![("AGENT_REVIEW_REF_X", dir)]).is_err());
+        create_test_case(root);
+        for vars in [
+            vec![("AGENT_REVIEW_REF_../X", dir)],
+            vec![("AGENT_REVIEW_REF_", "")],
+            vec![("AGENT_REVIEW_REF_X", "")],
+            vec![("AGENT_REVIEW_REV_X", "HEAD")],
+            vec![
+                ("AGENT_REVIEW_REF_X", dir),
+                ("AGENT_REVIEW_REV_X", "missing"),
+            ],
+            vec![("AGENT_REVIEW_REF_X", dir), ("AGENT_REVIEW_REV_X", "")],
+        ] {
+            assert!(prepare(vars).is_err());
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn mock_agents_write_artifacts_and_reject_invalid_json() {
         let workspace = tempfile::tempdir().unwrap();
@@ -384,6 +603,9 @@ mod tests {
         let summary = read_json::<serde_json::Value>(&output.join("summary.json")).unwrap();
         assert_eq!(summary["caught"], 1);
         assert_eq!(summary["expected"], 1);
+        assert_eq!(summary["correctly_blocked"], 1);
+        assert_eq!(summary["blocking_recall_percent"], 100.0);
+        assert_eq!(summary["cases"][0]["telemetry"]["input_tokens"], 23);
         assert_eq!(summary["extra_findings"], 1);
         assert_eq!(summary["timeout_secs"], 30);
         assert_eq!(summary["reviewer"]["agent"], "claude");
@@ -505,10 +727,16 @@ mod tests {
             cases: Vec::new(),
             prs: Vec::new(),
             agent: AgentKind::Claude,
+            profile: None,
+            grader_profile: None,
+            grader_model: None,
+            skills_rev: None,
             model: Some("mock model".into()),
             reasoning_effort: "custom effort".into(),
             timeout_secs: 30,
             min_recall: None,
+            min_blocking_recall: None,
+            control_head: None,
             output: Some(output),
         }
     }
@@ -516,13 +744,29 @@ mod tests {
     #[cfg(unix)]
     fn write_mock_agent(program: &Path, review: &str, grade: &str) {
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli mock'; exit 0; \
-             fi\nprintf '%s\\n' \"$@\" >> \"$0.args\"\nmode=review\nif [ -f known_findings.json \
-             ]; then mode=grade; fi\noutput=\nwhile [ \"$#\" -gt 0 ]; do\ncase \"$1\" in\n--cd) \
-             shift; mode=grade ;;\n--output-last-message|-o) shift; output=$1 \
-             ;;\nesac\nshift\ndone\nif [ \"$mode\" = review ]; then payload='{review}'; else ls \
-             -1 > \"$0.files\"; payload='{grade}'; fi\nif [ -n \"$output\" ]; then printf '%s\\n' \
-             \"$payload\" > \"$output\"; else printf '%s\\n' \"$payload\"; fi\n"
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'codex-cli mock'; exit 0; fi
+printf '%s\n' "$@" >> "$0.args"
+output=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output-last-message|-o) shift; output=$1 ;;
+    esac
+    shift
+done
+if [ -f known_findings.json ]; then
+    ls -1 > "$0.files"
+    payload='{grade}'
+else
+    payload='{review}'
+fi
+if [ -n "$output" ]; then
+    printf '%s\n' "$payload" > "$output"
+    echo '{{"type":"item.completed","item":{{"type":"command_execution","command":"git diff bench-base..HEAD","aggregated_output":"diff --git a/x b/x","exit_code":0}}}}'
+else
+    printf '{{"structured_output":%s,"usage":{{"input_tokens":10,"cache_read_input_tokens":8,"cache_creation_input_tokens":5}}}}\n' "$payload"
+fi
+"#
         );
         fs::write(program, script).unwrap();
         fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
