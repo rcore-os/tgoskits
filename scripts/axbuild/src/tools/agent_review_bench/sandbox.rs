@@ -308,6 +308,9 @@ mod tests {
             "pub fn value() -> u8 { 1 }\n",
         )
         .unwrap();
+        let answers = workspace.path().join("scripts/agent-review-bench/cases");
+        fs::create_dir_all(&answers).unwrap();
+        fs::write(answers.join("old.toml"), "secret answer").unwrap();
         commit_all(workspace.path(), "base").unwrap();
         let base = rev_parse(workspace.path(), "HEAD");
         fs::write(
@@ -321,7 +324,7 @@ mod tests {
         let case = BenchCase {
             id: "0001-sample".into(),
             pr: 1,
-            title: "sample change".into(),
+            title: "secret title".into(),
             remote: "https://github.com/example/repo.git".into(),
             base,
             head,
@@ -336,6 +339,14 @@ mod tests {
         };
 
         let sandbox = ReviewSandbox::create(workspace.path(), &case).unwrap();
+        let log = Command::new("git")
+            .current_dir(sandbox.repo())
+            .args(["log", "--all", "--format=%B"])
+            .output()
+            .unwrap();
+        assert!(log.status.success());
+        assert!(!String::from_utf8(log.stdout).unwrap().contains(&case.title));
+        assert!(!sandbox.repo().join("scripts/agent-review-bench").exists());
         assert!(sandbox.repo().join(".git").is_dir());
         assert!(!sandbox.repo().join(".git/objects/info/alternates").exists());
         assert_eq!(
