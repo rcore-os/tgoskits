@@ -408,13 +408,17 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                 }
                 TCSBRK => {
                     self.writer.drain()?;
-                    if arg == 0 {
+                    // Linux send_break() treats devices without break_ctl
+                    // (PTYs) as a no-op success; hardware keeps rejecting it.
+                    if arg == 0 && matches!(self.origin, TtyOrigin::Hardware) {
                         return Err(StarryError::Unsupported);
                     }
                 }
                 TCSBRKP => {
                     self.writer.drain()?;
-                    return Err(StarryError::Unsupported);
+                    if matches!(self.origin, TtyOrigin::Hardware) {
+                        return Err(StarryError::Unsupported);
+                    }
                 }
                 TCFLSH => match arg {
                     TCIFLUSH => self.ldisc.lock().drain_input()?,
