@@ -78,12 +78,6 @@ _Static_assert(ESR_MAGIC == 0x45535201u,
 #define FPSR_HANDLER 0x08u
 #define FPCR_HANDLER (1u << 25)
 
-/* execve_seeded below hardcodes these two values in asm; pin the pairing. */
-_Static_assert(FPSR_PATTERN == 0x00000001u,
-               "execve_seeded asm must seed the FPSR_PATTERN value");
-_Static_assert(FPCR_PATTERN == 0x03000000u,
-               "execve_seeded asm must seed the FPCR_PATTERN value");
-
 /* ---- register plumbing -------------------------------------------------- */
 
 /* `x9` points at a 16-byte-aligned 512-byte block of 128-bit patterns. */
@@ -554,6 +548,12 @@ static void run_signal_round(pid_t pid, pid_t tid)
  * reserved bits, so arbitrary pattern bytes would never read back equal. */
 #define FPCR_PATTERN 0x03000000u /* FZ | DN */
 #define FPSR_PATTERN 0x00000001u /* IOC */
+
+/* execve_seeded below hardcodes these two values in asm; pin the pairing. */
+_Static_assert(FPSR_PATTERN == 0x00000001u,
+               "execve_seeded asm must seed the FPSR_PATTERN value");
+_Static_assert(FPCR_PATTERN == 0x03000000u,
+               "execve_seeded asm must seed the FPCR_PATTERN value");
 
 /* void fp_sig_roundtrip(const unsigned char *pre, unsigned char *post,
  *                       int sig, int pid, int tid,
