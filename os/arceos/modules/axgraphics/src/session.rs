@@ -543,6 +543,27 @@ impl DisplaySession {
         Ok((display.topology().clone(), display.state().clone()))
     }
 
+    /// Replace a departing primary with the leased text image on this pipeline.
+    /// The boot owner keeps the image imported. The caller submits the binding
+    /// through the usual checked path and retires its own views on completion.
+    pub fn console_binding(&self, pipeline: PipelineId) -> Option<DisplayTransaction> {
+        if self.id != GRAPHICS.boot {
+            return None;
+        }
+        let runtime = self.owner.control.lock();
+        let BootPath::Native {
+            boot: Some(boot),
+            events,
+        } = &runtime.boot_path
+        else {
+            return None;
+        };
+        if events.lost || !GRAPHICS.leased.load(Ordering::Acquire) {
+            return None;
+        }
+        boot.console_binding(pipeline)
+    }
+
     /// Check the complete transaction without creating views or reserving slots.
     pub fn check(
         &self,

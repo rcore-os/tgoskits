@@ -61,6 +61,8 @@ pub struct DrmAtomicCommit {
     pub(crate) allow_modeset: bool,
     pub(crate) legacy_cursor_update: bool,
     pub(crate) async_update: bool,
+    /// Planes detached by file cleanup, excluding explicit RMFB and modesets.
+    pub(crate) released_planes: u32,
     pub(crate) requested_planes: Option<u32>,
     pub(crate) planes: Vec<PlaneSlot>,
     pub(crate) crtcs: Vec<CrtcSlot>,
@@ -76,6 +78,7 @@ impl DrmAtomicCommit {
             allow_modeset: true,
             legacy_cursor_update: false,
             async_update: false,
+            released_planes: 0,
             requested_planes: None,
             planes: Vec::new(),
             crtcs: Vec::new(),

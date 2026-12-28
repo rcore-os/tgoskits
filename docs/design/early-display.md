@@ -186,7 +186,10 @@ StarryOS 复用 evdev 事件和 TTY 行规程。按 Ctrl+Alt+F1 到 F6 切换，
 1. 通过 VT_GETSTATE、VT_OPENQRY 查询终端，用 VT_ACTIVATE 请求切换，VT_WAITACTIVE 等待前台编号。改变终端配置需要控制终端或 CAP_SYS_TTY_CONFIG。
 2. 图形会话用 VT_SETMODE 注册 VT_PROCESS 及释放、获取信号。切出时可用 VT_RELDISP 拒绝或同意，重新获得前台后用 VT_ACKACQ 确认。KD_GRAPHICS 和 K_OFF 可阻止 Shell 接收图形程序的输入。
 3. 图形程序通过 KMS 提交替换主平面。文本网格可继续更新。DRM 主控释放、关闭或前台切回文本时请求恢复，绘制线程重新提交文本画面。后到的图形主平面提交会取消旧的恢复请求。
-4. 先 DROP_MASTER 再关闭文件时，DRM 回收旧帧缓冲可能再次禁用主平面。[最终关闭](../../os/StarryOS/kernel/src/compat/drm/session/auth.rs)在主控锁内检查设备。只有该文件曾经持有主控且当前没有继任者时，才为对应启动设备再次请求恢复。
+4. 图形程序直接关闭文件或先执行 `DROP_MASTER` 再关闭时，[帧缓冲清理](../../os/StarryOS/kernel/src/compat/drm/buffer/framebuffer.rs)在显示模式锁内只记录仍引用旧帧的平面。若继任者已提交另一帧，旧文件关闭不会替换它。
+5. 如果旧主平面仍在使用且同一启动管线有本地终端租约，[KMS 提交](../../os/StarryOS/kernel/src/compat/drm/backend/kms.rs)直接绑定[终端图像](../../os/arceos/modules/axgraphics/src/session.rs)，同时隐藏图形光标。旧图像按原有完成通知回收。这样不需要先关屏再等绘制线程唤醒。[主控释放](../../os/StarryOS/kernel/src/compat/drm/session/auth.rs)仍在没有继任者时请求刷新，补上后台更新的文字。
+
+Linux DRM 在[文件关闭](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_file.c)时先清理帧缓冲，再释放主控权。[帧缓冲接口](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_framebuffer.c)区分只放弃文件引用的 `CLOSEFB` 和可能停止当前显示的 `RMFB`。StarryOS 沿用这一区分，在文件清理路径增加终端替换。显式 `RMFB`、主动关屏和没有终端租约的场景保留原有行为。
 
 [BusyBox](https://github.com/mirror/busybox/blob/master/libbb/get_console.c) 通过 KDGKBTYPE 查找可用的虚拟终端。本地 tty 按 Linux 语义向用户缓冲写入一个字节 KB_101，串口继续使用原有语义。
 
@@ -221,8 +224,10 @@ Studio 使用 x86_64 UEFI 预设。关闭默认 VGA，添加单个 `virtio-gpu-p
 | 动作 | 需要观察的结果 |
 | --- | --- |
 | 直接关闭主控文件 | 黑色图像消失，恢复命令历史和提示符 |
-| DROP_MASTER 后等待六秒再关闭 | 释放后文字立即恢复，最终关闭后仍可输入。曾在最终关闭时稳定重现黑屏 |
+| DROP_MASTER 后等待六秒再关闭 | 释放后文字立即恢复，最终关闭后仍可输入。旧文件关闭时不能再提交关屏事务 |
 | 旧主控释放，新进程打开并提交，旧文件随后关闭 | 新进程持有主控期间仍显示其黑色图像，等新进程关闭才恢复文字 |
+
+另用带色块的图形画面检查退出瞬间。连续采样色块位置，确认它直接回到终端底色。采样有时间间隔，短于间隔的黑帧仍可能漏检，因此用 `primary_cleanup_replaces_scanout_without_an_intermediate_disable` 对比整个显示事务，检查其中没有多余的关屏操作。
 
 ![三种交接结束后回到同一终端](early-display/kms-handoff.png)
 

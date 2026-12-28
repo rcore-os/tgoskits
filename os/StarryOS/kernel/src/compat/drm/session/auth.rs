@@ -331,8 +331,8 @@ pub(crate) unsafe fn drm_master_release(file_priv: *mut DrmFile) {
             {
                 drm_master_put(&raw mut (*dev).master);
             }
-            // Closing after DROP_MASTER can detach an old framebuffer during
-            // drm_fb_release, after the first console restore has completed.
+            // Refresh text written during graphics ownership, including when
+            // file cleanup already rebound the console or no FB was attached.
             #[cfg(feature = "local-terminal")]
             if (*file_priv)
                 .was_master

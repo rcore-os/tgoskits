@@ -204,6 +204,11 @@ impl NativeBoot {
         })
     }
 
+    pub(super) fn console_binding(&self, pipeline: PipelineId) -> Option<DisplayTransaction> {
+        let console = self.console.as_ref()?;
+        (console.route.pipeline == pipeline).then(|| console.bind())
+    }
+
     fn bind(&self) -> DisplayTransaction {
         let Route {
             output,

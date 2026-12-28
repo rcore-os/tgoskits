@@ -390,6 +390,7 @@ struct Resolved {
     /// Plane source crop in 16.16 image pixels.
     source: tx::Crop,
     primary_update: bool,
+    console: Option<tx::DisplayTransaction>,
     damage: tx::Damage,
     surface: Option<Surface>,
     cursor: Option<(tx::LayerId, cursor::Update)>,
@@ -494,7 +495,16 @@ unsafe fn resolve(
     let active = crtc.enable && crtc.active && !plane.crtc.is_null();
     // SAFETY: Both intent queries use this transaction's retained plane states.
     let primary_update = unsafe { primary_requested(atomic, pipe) };
+    // SAFETY: The checked state and registered primary are pinned for this
+    // callback. Plane indices fit the DRM plane mask.
+    let released = unsafe { (*atomic).released_planes & (1 << (*pipe).plane.index) != 0 };
+    let console = if primary_update && released && plane.fb.is_null() {
+        private.session.console_binding(pipeline)
+    } else {
+        None
+    };
     let cursor = match &private.cursor {
+        Some(cursor) if console.is_some() => Some((cursor.layer, cursor::Update::Hide)),
         // SAFETY: The cursor belongs to this CRTC and is pinned with the pipe.
         Some(cursor) => {
             unsafe { cursor::resolve(cursor, atomic, crtc)? }.map(|update| (cursor.layer, update))
@@ -503,6 +513,7 @@ unsafe fn resolve(
     };
     let mut resolved = Resolved {
         primary_update,
+        console,
         cursor,
         output: private.output,
         pipeline,
@@ -751,7 +762,9 @@ fn primary_transaction(
 
 impl Resolved {
     fn transaction(&self, images: [Option<tx::DisplayImageId>; 2]) -> tx::DisplayTransaction {
-        let mut request = if self.primary_update {
+        let mut request = if let Some(console) = &self.console {
+            console.clone()
+        } else if self.primary_update {
             primary_transaction(self, images[0])
         } else {
             tx::DisplayTransaction {
@@ -1184,6 +1197,84 @@ fn session_errno(error: tx::DisplayError) -> i32 {
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_cleanup_replaces_scanout_without_an_intermediate_disable() {
+        let output = OutputId::new(1);
+        let pipeline = tx::PipelineId::new(1);
+        let layer = tx::LayerId::new(1);
+        let size = tx::Size {
+            width: 640,
+            height: 480,
+        };
+        let mode = tx::Mode::Virtual(tx::VirtualMode {
+            size,
+            refresh_millihertz: None,
+        });
+        let mut cleanup = Resolved {
+            output,
+            pipeline,
+            layer,
+            connected: true,
+            active: false,
+            mode: None,
+            mode_size: size,
+            source: tx::Crop {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            primary_update: true,
+            console: None,
+            damage: tx::Damage::Full,
+            surface: None,
+            cursor: None,
+        };
+        // Without a replacement, explicit disable must still turn the pipe off.
+        let disable = cleanup.transaction([None; 2]);
+        assert_eq!(disable.pipelines, [tx::PipelineChange::Disable(pipeline)]);
+        assert_eq!(disable.layers, [tx::LayerChange::Disable(layer)]);
+
+        // The console is already imported. No user view should be allocated
+        // or retained, but the old primary must still retire on completion.
+        let console = tx::DisplayTransaction {
+            outputs: vec![tx::OutputChange::Bind { output, pipeline }],
+            pipelines: vec![tx::PipelineChange::SetMode { pipeline, mode }],
+            layers: vec![tx::LayerChange::Surface {
+                layer,
+                change: tx::SurfaceChange::Set {
+                    state: tx::SurfaceState {
+                        image: tx::DisplayImageId::new(42),
+                        pipeline,
+                        geometry: tx::SurfaceGeometry {
+                            source: tx::Crop {
+                                x: 0,
+                                y: 0,
+                                width: 640 << 16,
+                                height: 480 << 16,
+                            },
+                            destination: tx::Rect {
+                                origin: tx::Point { x: 0, y: 0 },
+                                size,
+                            },
+                        },
+                        composition: tx::Composition {
+                            z_order: 0,
+                            alpha: u16::MAX,
+                            blend: tx::BlendMode::Opaque,
+                        },
+                    },
+                    damage: tx::Damage::Full,
+                },
+            }],
+            policy: tx::CommitPolicy::Ordered,
+        };
+        cleanup.console = Some(console.clone());
+        assert_eq!(cleanup.transaction([None; 2]), console);
+        assert_eq!(cleanup.replacements(), [true, false]);
+        assert!(cleanup.surfaces().into_iter().all(|s| s.is_none()));
+    }
 
     #[test]
     fn read_boundary_exists_only_when_a_different_object_is_replaced() {
