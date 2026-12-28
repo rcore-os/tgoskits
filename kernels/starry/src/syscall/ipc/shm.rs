@@ -126,8 +126,24 @@ pub fn sys_shmat(
         mapping_flags.remove(MappingFlags::WRITE);
     }
 
-    // SHM_RND and SHM_REMAP retain their existing unsupported behavior here.
-    let start_aligned = ax_memory_addr::align_down_4k(addr);
+    // Mirror Linux do_shmat(): a nonzero shmaddr must be SHMLBA-aligned unless
+    // SHM_RND rounds it down, and SHM_REMAP requires a nonzero resulting address.
+    let start_aligned = if addr == 0 {
+        if shm_flg.contains(ShmAtFlags::SHM_REMAP) {
+            return Err(StarryError::InvalidInput);
+        }
+        0
+    } else if shm_flg.contains(ShmAtFlags::SHM_RND) {
+        let rounded = ax_memory_addr::align_down_4k(addr);
+        if rounded == 0 && shm_flg.contains(ShmAtFlags::SHM_REMAP) {
+            return Err(StarryError::InvalidInput);
+        }
+        rounded
+    } else if addr & (PAGE_SIZE_4K - 1) != 0 {
+        return Err(StarryError::InvalidInput);
+    } else {
+        addr
+    };
     let length = mapping.length;
     let aspace_arc = proc_data.pin_aspace()?;
     let (start_addr, outcome) = {
