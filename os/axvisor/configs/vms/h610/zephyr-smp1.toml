@@ -1,0 +1,25 @@
+# Zephyr VM on host CPU2. CPU0 remains for the AxVisor management shell and
+# CPU1 belongs to VM1.
+[base]
+id = 2
+name = "zephyr-h610"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_sets = [4]
+
+# The 16-bit BIOS entry starts at 0x8000; the flat kernel image itself is
+# loaded at 0x20_0000.
+[kernel]
+entry_point = 0x8000
+kernel_path = "${workspace}/target/axbuild/images/qemu-x86_64/zephyr/zephyr-qemu"
+kernel_load_addr = 0x20_0000
+enable_bios = true
+boot_protocol = "multiboot"
+memory_regions = [
+  { gpa = 0x0000_0000, size = 0x0200_0000 }, # System RAM 32 MiB
+]
+
+# Virtual-machine profile: no host devices are assigned to VM2.
+[devices]
+passthrough = []
+disabled = []

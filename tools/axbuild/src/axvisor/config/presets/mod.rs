@@ -38,6 +38,7 @@ impl AxvisorPreset {
 pub(crate) static PRESETS: &[&AxvisorPreset] = &[
     &asus_nuc15crh_x86_64::ASUS_NUC15CRH_X86_64,
     &h610_x86_64::H610_X86_64,
+    &h610_x86_64::H610_LINUX_ZEPHYR_X86_64,
     &orangepi_5_plus::ORANGEPI_5_PLUS,
     &phytiumpi::PHYTIUMPI,
     &qemu_aarch64::QEMU_AARCH64_VCPUS,
@@ -55,7 +56,10 @@ pub(crate) static PRESETS: &[&AxvisorPreset] = &[
 ];
 
 /// Presets that also publish native firmware images and their EFI filenames.
-static NATIVE_EXPORTS: &[(&AxvisorPreset, &str)] = &[(&h610_x86_64::H610_X86_64, "h610.efi")];
+static NATIVE_EXPORTS: &[(&AxvisorPreset, &str)] = &[
+    (&h610_x86_64::H610_X86_64, "h610.efi"),
+    (&h610_x86_64::H610_LINUX_ZEPHYR_X86_64, "h610.efi"),
+];
 
 pub(crate) fn find_preset(name: &str) -> Option<&'static AxvisorPreset> {
     PRESETS.iter().copied().find(|preset| preset.name == name)
