@@ -271,7 +271,7 @@ impl MappingPlan {
     }
 
     /// Checks the actual frozen translation, including aliases that share a root.
-    #[cfg(all(efi, not(target_arch = "loongarch64")))]
+    #[cfg(not(target_arch = "loongarch64"))]
     pub(crate) fn maps_range(
         &self,
         va: usize,

@@ -65,7 +65,7 @@ fn file_or_espipe_write(fd: c_int) -> StarryResult<Arc<File>> {
 ///
 /// Linux rejects nonseekable objects with `ESPIPE`, but a seekable file that
 /// is not open for writing must report `EBADF` before user-buffer import.
-fn positioned_write_file(file_like: &Arc<dyn FileLike>) -> StarryResult<&File> {
+fn positioned_write_file(file_like: &Arc<dyn FileLike>, offset: IoOffset) -> StarryResult<&File> {
     let file = if let Some(file) = file_like.downcast_ref::<File>() {
         file
     } else if let Some(memfd) = file_like.downcast_ref::<Memfd>() {
@@ -77,8 +77,36 @@ fn positioned_write_file(file_like: &Arc<dyn FileLike>) -> StarryResult<&File> {
     } else {
         return Err(StarryError::from(Errno::ESPIPE));
     };
+    offset.validate(file)?;
     file.validate_write_access()?;
     Ok(file)
+}
+
+/// The pread/pwrite ABI checks a device's positioned-I/O capability.
+/// Linux io_uring passes an offset directly to the file operations.
+#[derive(Clone, Copy)]
+pub(crate) enum IoOffset {
+    Syscall(__kernel_off_t),
+    IoUring(__kernel_off_t),
+}
+
+impl IoOffset {
+    pub(crate) fn from_syscall_parts(pos_l: __kernel_off_t, pos_h: usize) -> Self {
+        Self::Syscall(offset_from_hilo(pos_l, pos_h))
+    }
+
+    fn value(self) -> __kernel_off_t {
+        match self {
+            Self::Syscall(offset) | Self::IoUring(offset) => offset,
+        }
+    }
+
+    fn validate(self, file: &File) -> StarryResult {
+        match self {
+            Self::Syscall(_) => file.validate_positioned_io(),
+            Self::IoUring(_) => Ok(()),
+        }
+    }
 }
 
 fn offset_from_hilo(pos_l: __kernel_off_t, _pos_h: usize) -> __kernel_off_t {
@@ -489,19 +517,21 @@ pub fn sys_fadvise64(
     Ok(0)
 }
 
-pub fn sys_pread64(
+pub(crate) fn sys_pread64(
     current: &UserTaskRef,
     fd: c_int,
     buf: *mut u8,
     len: usize,
-    offset: __kernel_off_t,
+    io_offset: IoOffset,
 ) -> StarryResult<isize> {
     // Linux validates the signed offset before resolving the descriptor.  In
     // particular, pread64(-1, ..., -1) returns EINVAL rather than EBADF.
+    let offset = io_offset.value();
     if offset < 0 {
         return Err(StarryError::InvalidInput);
     }
     let f = file_or_espipe(fd)?;
+    io_offset.validate(&f)?;
     f.wait_device_readable(current)?;
     let read = f
         .inner()
@@ -509,13 +539,14 @@ pub fn sys_pread64(
     Ok(read as _)
 }
 
-pub fn sys_pwrite64(
+pub(crate) fn sys_pwrite64(
     current: &UserTaskRef,
     fd: c_int,
     buf: *const u8,
     len: usize,
-    offset: __kernel_off_t,
+    io_offset: IoOffset,
 ) -> StarryResult<isize> {
+    let offset = io_offset.value();
     if offset < 0 {
         return Err(StarryError::InvalidInput);
     }
@@ -523,7 +554,8 @@ pub fn sys_pwrite64(
     // `F_SEAL_WRITE`/`F_SEAL_GROW` apply to offset writes the same
     // as they do to seq writes; otherwise `pwrite64` would silently
     // bypass the seal by writing straight to the inner file.
-    if let Ok(memfd) = Memfd::from_fd(fd) {
+    let file_like = get_file_like(fd)?;
+    if let Some(memfd) = file_like.downcast_ref::<Memfd>() {
         memfd.validate_write_access()?;
         if len == 0 {
             return Ok(0);
@@ -534,12 +566,13 @@ pub fn sys_pwrite64(
         let write = memfd.write_at(data.as_slice(), offset as u64)?;
         return Ok(write as _);
     }
-    let f = file_or_espipe_write(fd)?;
+    let f = positioned_write_file(&file_like, io_offset)?;
+    // Preserve the scalar write's filesystem write-access check.
+    f.inner().access(FileFlags::WRITE)?;
     if len == 0 {
         // Linux: 0-byte pwrite is a no-op and must not fail with F_SEAL_WRITE.
         return Ok(0);
     }
-    let file_like = get_file_like(fd)?;
     check_access(buf as usize, len)?;
     memfd_checks_before_write_at(&file_like, offset as u64, len as u64)?;
     let data = copy_user_read_buf(current, buf, len)?;
@@ -560,7 +593,7 @@ pub fn sys_preadv(
     if offset < 0 {
         return Err(StarryError::InvalidInput);
     }
-    sys_preadv2(current, fd, iov, iovcnt, offset, 0, 0)
+    sys_preadv2(current, fd, iov, iovcnt, IoOffset::Syscall(offset), 0)
 }
 
 pub fn sys_pwritev(
@@ -576,7 +609,7 @@ pub fn sys_pwritev(
     if offset < 0 {
         return Err(StarryError::InvalidInput);
     }
-    sys_pwritev2(current, fd, iov, iovcnt, offset, 0, 0)
+    sys_pwritev2(current, fd, iov, iovcnt, IoOffset::Syscall(offset), 0)
 }
 
 /// Validate preadv2/pwritev2 flags.
@@ -588,29 +621,31 @@ fn validate_rwf_flags(flags: u32) -> StarryResult<()> {
     Ok(())
 }
 
-pub fn sys_preadv2(
+pub(crate) fn sys_preadv2(
     current: &UserTaskRef,
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
-    pos_h: usize,
+    io_offset: IoOffset,
     flags: u32,
 ) -> StarryResult<isize> {
-    let offset = offset_from_hilo(pos_l, pos_h);
+    let offset = io_offset.value();
     debug!("sys_preadv2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {flags}");
-    validate_rwf_flags(flags)?;
     if offset < -1 {
         return Err(StarryError::InvalidInput);
     }
-    let destination = IoVectorBuf::new(current, iov, iovcnt)?;
     if offset == -1 {
         // offset == -1: use current file position (like readv)
+        validate_rwf_flags(flags)?;
+        let destination = IoVectorBuf::new(current, iov, iovcnt)?;
         let f = get_file_like(fd)?;
         f.validate_vectored_io(destination.byte_len())?;
         f.read(&mut destination.into_io()).map(|n| n as _)
     } else {
         let f = file_or_espipe(fd)?;
+        io_offset.validate(&f)?;
+        validate_rwf_flags(flags)?;
+        let destination = IoVectorBuf::new(current, iov, iovcnt)?;
         f.wait_device_readable(current)?;
         Ok(f.inner()
             .read_at(destination.into_io(), offset as _)
@@ -618,23 +653,22 @@ pub fn sys_preadv2(
     }
 }
 
-pub fn sys_pwritev2(
+pub(crate) fn sys_pwritev2(
     current: &UserTaskRef,
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
-    pos_h: usize,
+    io_offset: IoOffset,
     flags: u32,
 ) -> StarryResult<isize> {
-    let offset = offset_from_hilo(pos_l, pos_h);
+    let offset = io_offset.value();
     debug!("sys_pwritev2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {flags}");
-    validate_rwf_flags(flags)?;
     if offset < -1 {
         return Err(StarryError::InvalidInput);
     }
     if offset == -1 {
         // offset == -1: use current file position (like writev)
+        validate_rwf_flags(flags)?;
         let file_like = get_file_like(fd)?;
         file_like.validate_write_access()?;
         let source = IoVectorBuf::new_with_len_validator(current, iov, iovcnt, |len| {
@@ -646,7 +680,8 @@ pub fn sys_pwritev2(
         file_like.write(&mut data.as_slice()).map(|n| n as _)
     } else {
         let file_like = get_file_like(fd)?;
-        let file = positioned_write_file(&file_like)?;
+        let file = positioned_write_file(&file_like, io_offset)?;
+        validate_rwf_flags(flags)?;
         let source = IoVectorBuf::new(current, iov, iovcnt)?;
         if let Some(memfd) = file_like.downcast_ref::<Memfd>() {
             // Route memfd offset writes through the seal-aware path.

@@ -10,6 +10,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+host-firmware = ["someboot/host-firmware"]
+boot-display = ["someboot/boot-display"]
 default = ["smp"]
 smp = ["ax-plat/smp"]
 rtc = []

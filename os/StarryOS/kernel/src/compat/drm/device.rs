@@ -50,6 +50,13 @@ pub(super) const VERSION: super::DriverVersion = super::DriverVersion {
     description: c"VirtIO GPU",
 };
 
+pub(super) const SOFTWARE_VERSION: super::DriverVersion = super::DriverVersion {
+    numbers: [1, 0, 0],
+    name: c"simpledrm",
+    date: c"0",
+    description: c"Firmware framebuffer",
+};
+
 /// # Safety
 /// `dev` is live and was allocated by this driver's registration.
 unsafe fn prime_dma_device(
@@ -57,7 +64,7 @@ unsafe fn prime_dma_device(
     key: *mut c_void,
 ) -> Result<dma_api::DeviceDma, i32> {
     // SAFETY: The device's private reference owns this registration.
-    let private = unsafe { private_from_device(dev) }.ok_or(-ENODEV)?;
+    let private = unsafe { private_from_device(dev) }.ok_or(-ENODEV)?.gpu()?;
     // The core passes the registration's stable address as an opaque key.
     // Authenticate it against this device, not the global default renderer.
     if !ptr::eq(key.cast_const(), ptr::from_ref(&private.prime_dma).cast()) {
@@ -68,13 +75,20 @@ unsafe fn prime_dma_device(
 
 /// Adapter state retained by the core DRM device until its final release.
 pub(crate) struct DriverPrivate {
+    gpu: Option<RenderPrivate>,
+    kms: Option<KmsPrivate>,
+}
+pub(super) struct RenderPrivate {
     prime_dma: dma_api::DeviceDma,
     pub(super) render: RenderSession,
     pub(super) bar_slots: Arc<BarSlots>,
-    kms: Option<KmsPrivate>,
 }
 
 impl DriverPrivate {
+    pub(super) fn gpu(&self) -> Result<&RenderPrivate, i32> {
+        self.gpu.as_ref().ok_or(-ENODEV)
+    }
+
     fn new(render: RenderSession) -> Result<(Arc<Self>, Vec<u32>), i32> {
         let (kms, formats) = match open_kms(&render) {
             Some((kms, formats)) => (Some(kms), formats),
@@ -83,9 +97,11 @@ impl DriverPrivate {
         let prime_dma = render.dma().map_err(gem::gpu_error_to_errno)?;
         Ok((
             Arc::new(Self {
-                prime_dma,
-                render,
-                bar_slots: Arc::default(),
+                gpu: Some(RenderPrivate {
+                    prime_dma,
+                    render,
+                    bar_slots: Arc::default(),
+                }),
                 kms,
             }),
             formats,
@@ -93,7 +109,7 @@ impl DriverPrivate {
     }
 }
 
-/// KMS objects exist only when the render registration can drive an output.
+/// KMS objects belong to the selected output, including display-only owners.
 /// The core retains their stable addresses through its private reference.
 pub(super) struct KmsPrivate {
     pub(crate) output: OutputId,
@@ -142,6 +158,24 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
         | DRIVER_CURSOR_HOTSPOT
         | super::DRIVER_SYNCOBJ
         | super::DRIVER_SYNCOBJ_TIMELINE,
+});
+
+static SOFTWARE_DRIVER: SyncDriver = SyncDriver(DrmDriver {
+    load: None,
+    open: None,
+    postclose: None,
+    unload: None,
+    release: Some(drm_release),
+    debugfs_init: None,
+    gem_prime_import: None,
+    prime_dma_device: None,
+    gem_prime_import_mapping: None,
+    major: SOFTWARE_VERSION.numbers[0],
+    minor: SOFTWARE_VERSION.numbers[1],
+    patchlevel: SOFTWARE_VERSION.numbers[2],
+    name: SOFTWARE_VERSION.name.as_ptr().cast_mut(),
+    desc: SOFTWARE_VERSION.description.as_ptr().cast_mut(),
+    driver_features: DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
 });
 
 static MODE_FUNCS: DrmModeConfigFuncs = DrmModeConfigFuncs {
@@ -194,10 +228,16 @@ struct DeviceRef(NonNull<DrmDevice>);
 
 impl DeviceRef {
     fn allocate(private: &Arc<DriverPrivate>) -> Result<Self, i32> {
-        let parent = ptr::from_ref(&private.prime_dma).cast_mut().cast();
+        let (driver, parent) = match &private.gpu {
+            Some(gpu) => (
+                &DRM_DRIVER.0,
+                ptr::from_ref(&gpu.prime_dma).cast_mut().cast(),
+            ),
+            None => (&SOFTWARE_DRIVER.0, ptr::null_mut()),
+        };
         // SAFETY: The driver is static. The core retains the parent through
         // the private reference transferred below until its release callback.
-        let drm = unsafe { drm_dev_alloc(&DRM_DRIVER.0, parent) };
+        let drm = unsafe { drm_dev_alloc(driver, parent) };
         let device = Self(NonNull::new(drm).ok_or(-crate::compat::drm::runtime::config::ENOMEM)?);
         // SAFETY: Initialization is exclusive until the device is registered.
         unsafe {
@@ -288,19 +328,31 @@ pub(crate) fn init_device() -> Result<(), i32> {
     if DEVICE.is_inited() {
         return Ok(());
     }
-    let Some(id) = ax_graphics::default_render_id() else {
-        return Ok(());
+    let (private, formats) = if let Some(id) = ax_graphics::default_render_id() {
+        let render = RenderSession::open(id).map_err(gem::gpu_error_to_errno)?;
+        if render
+            .identity()
+            .map_err(gem::gpu_error_to_errno)?
+            .driver_name
+            != "virtio_gpu"
+        {
+            return Ok(());
+        }
+        DriverPrivate::new(render)?
+    } else {
+        let Some(id) = ax_graphics::boot_display_id() else {
+            return Ok(());
+        };
+        let session = DisplaySession::open(id).map_err(|_| -ENODEV)?;
+        let (kms, formats) = display_kms(session).ok_or(-ENODEV)?;
+        (
+            Arc::new(DriverPrivate {
+                gpu: None,
+                kms: Some(kms),
+            }),
+            formats,
+        )
     };
-    let render = RenderSession::open(id).map_err(gem::gpu_error_to_errno)?;
-    if render
-        .identity()
-        .map_err(gem::gpu_error_to_errno)?
-        .driver_name
-        != "virtio_gpu"
-    {
-        return Ok(());
-    }
-    let (private, formats) = DriverPrivate::new(render)?;
     super::runtime::init()?;
 
     let device = DeviceRef::allocate(&private)?;
@@ -316,9 +368,9 @@ pub(crate) fn init_device() -> Result<(), i32> {
     // Interruptless devices depend on this pump. Start it before userspace
     // can open the node and arm its first fence.
     fence::init()?;
-    private
-        .render
-        .set_completion_notifier(fence::on_gpu_completion);
+    if let Some(gpu) = &private.gpu {
+        gpu.render.set_completion_notifier(fence::on_gpu_completion);
+    }
 
     // SAFETY: `drm` is fully initialized and ready to be registered with the system.
     let register_result = unsafe { drm_dev_register(drm, 0) };
@@ -363,6 +415,9 @@ fn open_kms(render: &RenderSession) -> Option<(KmsPrivate, Vec<u32>)> {
         return None;
     }
     let session = DisplaySession::open(render.device_id()).ok()?;
+    display_kms(session)
+}
+fn display_kms(session: DisplaySession) -> Option<(KmsPrivate, Vec<u32>)> {
     let (topology, _) = session.snapshot().ok()?;
     let (output, formats) = topology
         .outputs
@@ -446,7 +501,10 @@ pub(super) unsafe fn private_from_device<'a>(drm: *mut DrmDevice) -> Option<&'a 
     // SAFETY: The caller holds the live device. The immutable driver table
     // identifies the type of the private Arc installed before publication.
     unsafe {
-        if drm.is_null() || !ptr::eq((*drm).driver, &DRM_DRIVER.0) {
+        if drm.is_null()
+            || (!ptr::eq((*drm).driver, &DRM_DRIVER.0)
+                && !ptr::eq((*drm).driver, &SOFTWARE_DRIVER.0))
+        {
             return None;
         }
         (*drm).dev_private.cast::<DriverPrivate>().as_ref()
@@ -796,7 +854,9 @@ mod tests {
             open.driver_features() & (DRIVER_RENDER | DRIVER_GEM | DRIVER_MODESET),
             DRIVER_RENDER | DRIVER_GEM
         );
-        let key = ptr::from_ref(&private.prime_dma).cast_mut().cast();
+        let key = ptr::from_ref(&private.gpu().unwrap().prime_dma)
+            .cast_mut()
+            .cast();
         // SAFETY: The opened device pins the driver and its DMA key.
         let dma = unsafe { prime_dma_device(dev, key) }.unwrap();
         assert!(dma.same_scope(&target_dma));

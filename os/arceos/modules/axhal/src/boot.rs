@@ -199,8 +199,6 @@ pub fn boot_entropy() -> Option<[u8; 32]> {
 }
 
 #[cfg(not(any(test, feature = "host-test")))]
-pub use axplat_dyn::boot_resources;
-#[cfg(not(any(test, feature = "host-test")))]
 #[doc(hidden)]
 pub use axplat_dyn::deferred_boot_console_failure;
 /// Reports host archive pages transferred to the general allocator.
@@ -208,3 +206,7 @@ pub use axplat_dyn::deferred_boot_console_failure;
 pub use axplat_dyn::reclaimed_initramfs;
 #[cfg(not(any(test, feature = "host-test")))]
 pub use axplat_dyn::{ExecutionSnapshot, HandoffError, PhysicalRange};
+#[cfg(not(any(test, feature = "host-test")))]
+pub use axplat_dyn::{
+    FirmwareScanout, boot_resources, draw_early_display, retire_early_display, take_early_display,
+};

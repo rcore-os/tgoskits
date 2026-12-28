@@ -71,6 +71,17 @@ impl OutputObjects {
             if status != 0 {
                 return status;
             }
+            let clips = (*dev).mode_config.prop_fb_damage_clips;
+            if !clips.is_null()
+                && (*dev).driver_features & crate::compat::drm::display::mode_object::DRIVER_RENDER
+                    == 0
+            {
+                crate::compat::drm::display::mode_object::drm_object_attach_property(
+                    &raw mut self.plane.base,
+                    clips,
+                    0,
+                );
+            }
             let status = crate::compat::drm::display::crtc::drm_crtc_init_with_planes(
                 dev,
                 &raw mut self.crtc,

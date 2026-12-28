@@ -79,7 +79,7 @@ impl RenderSession {
     pub fn dma(&self) -> Result<dma_api::DeviceDma, GpuError> {
         let runtime = self.owner.control.lock();
         runtime.ensure_running()?;
-        Ok(runtime.dma.clone())
+        runtime.dma.clone().ok_or(GpuError::NotAvailable)
     }
 
     pub fn allocate_mappable_backing(
@@ -472,6 +472,9 @@ impl DisplaySession {
         if !GRAPHICS.is_inited() || !GPU_WORK_NOTIFY.is_inited() {
             return Err(DisplayError::Unsupported);
         }
+        if GRAPHICS.boot == id && GRAPHICS.writing.load(Ordering::Acquire) {
+            return Err(DisplayError::Busy);
+        }
         let owner = GRAPHICS
             .devices
             .get(id)
@@ -499,7 +502,7 @@ impl DisplaySession {
         runtime
             .ensure_running()
             .map_err(|_| DisplayError::DeviceLost)?;
-        Ok(runtime.dma.clone())
+        runtime.dma.clone().ok_or(DisplayError::Unsupported)
     }
 
     /// Requests fail-closed recovery when a client can no longer reconcile
@@ -540,6 +543,27 @@ impl DisplaySession {
         Ok((display.topology().clone(), display.state().clone()))
     }
 
+    /// Replace a departing primary with the leased text image on this pipeline.
+    /// The boot owner keeps the image imported. The caller submits the binding
+    /// through the usual checked path and retires its own views on completion.
+    pub fn console_binding(&self, pipeline: PipelineId) -> Option<DisplayTransaction> {
+        if self.id != GRAPHICS.boot {
+            return None;
+        }
+        let runtime = self.owner.control.lock();
+        let BootPath::Native {
+            boot: Some(boot),
+            events,
+        } = &runtime.boot_path
+        else {
+            return None;
+        };
+        if events.lost || !GRAPHICS.leased.load(Ordering::Acquire) {
+            return None;
+        }
+        boot.console_binding(pipeline)
+    }
+
     /// Check the complete transaction without creating views or reserving slots.
     pub fn check(
         &self,
@@ -553,6 +577,21 @@ impl DisplaySession {
             .native_display()
             .ok_or(DisplayError::Unsupported)?
             .check(request, candidates)
+    }
+
+    /// Import retained shared pages into a CPU-driven output.
+    pub fn cpu_image_view(
+        &self,
+        image: Arc<super::SharedFramebuffer>,
+        layout: &ImageLayout,
+    ) -> Result<DisplayImageId, DisplayError> {
+        let mut runtime = self.owner.control.lock();
+        runtime.session_events()?;
+        runtime
+            .device
+            .native_display()
+            .ok_or(DisplayError::Unsupported)?
+            .import_cpu_image(image, layout)
     }
 
     /// Creates a view of a render resource on this exact owner. Not for use
@@ -662,7 +701,20 @@ impl DisplaySession {
                 error: DisplayError::Unsupported,
             });
         };
+        let switches_image = request.layers.iter().any(|layer| {
+            matches!(
+                layer,
+                rdif_display::transaction::LayerChange::Surface {
+                    change: rdif_display::transaction::SurfaceChange::Set { .. },
+                    ..
+                }
+            )
+        });
         let tracked = events.submit(&self.owner, display, request, presentation);
+        if switches_image && tracked.is_ok() && self.id == GRAPHICS.boot {
+            // A later primary commit supersedes an older pending console restore.
+            GRAPHICS.restore.store(false, Ordering::Release);
+        }
         drop(runtime);
         kick_worker(&self.owner);
         tracked

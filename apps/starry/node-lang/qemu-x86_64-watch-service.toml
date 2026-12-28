@@ -1,0 +1,36 @@
+# Directed config for the persistent-service restart scenario
+# (node-watch-service-restart.sh + watch-service-target.cjs).
+args = [
+    "-nographic",
+    "-m",
+    "512M",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = true
+to_bin = true
+fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^TEST FAILED\s*$']
+timeout = 1800
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+# No-KVM StarryOS boots and runs slower than the Linux host: measured wait
+# latency in this environment reached 140s (V1) / 93s (V2), so the wait
+# budgets are raised to 240s here. The driver defaults (90s) stay in place
+# for Linux runs.
+#
+# NODE_VER_TIMEOUT is set explicitly for this guest only. The Node version query
+# `node -p process.versions.node` was measured on this no-KVM guest and takes
+# about 10 seconds (rc=0, output 22.24.0); the driver's Linux default of 10s left
+# no margin and the INIT self-check timed out with rc=143. 30s gives roughly 3x
+# margin over the measured cost while keeping the query bounded. The Linux
+# default of 10s is unchanged, and START_TIMEOUT/RESTART_TIMEOUT (240s here, 90s
+# on Linux) plus the overall timeout = 1800 are unchanged.
+shell_cmd = "START_TIMEOUT=240 RESTART_TIMEOUT=240 NODE_VER_TIMEOUT=30 sh /usr/bin/node-watch-service-restart.sh"
+success_regex = ['(?m)^TEST PASSED\s*$']

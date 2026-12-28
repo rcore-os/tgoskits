@@ -1,4 +1,8 @@
 package
+ax-boot-splash
+ax-raster
+simple-display
+ax-terminal-core
 ax-net
 ax-hal
 ax-alloc
@@ -21,6 +25,7 @@ rdif-block
 aic8800
 rdif-eth
 ax-runtime
+ax-std
 ax-block
 ax-fs-ng
 ax-io
@@ -85,6 +90,7 @@ axvirtio-blk
 axvirtio-common
 axvirtio-net
 axvm
+axvm-execution
 axvmconfig
 riscv-h
 virtualization-tests

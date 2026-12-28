@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <poll.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -150,6 +151,120 @@ static int test_packet_mode(int master, int slave)
     size = syscall(SYS_read, master, bytes, sizeof(bytes));
     PACKET_CHECK(size == 1 && bytes[0] == 'D', "disabled mode returns unframed output");
     return packet_failures != 0;
+}
+
+/* A PTY has no addressable offset, but v2's -1 offset requests stream I/O. */
+static int check_positioned_io(int master, int slave)
+{
+    struct termios saved, raw;
+    int master_flags = fcntl(master, F_GETFL);
+    int slave_flags = fcntl(slave, F_GETFL);
+    if (master_flags < 0 || slave_flags < 0 || tcgetattr(slave, &saved) != 0) {
+        FAIL("save PTY settings for positioned I/O");
+        return 1;
+    }
+    raw = saved;
+    cfmakeraw(&raw);
+    int failed = 0;
+    if (tcsetattr(slave, TCSANOW, &raw) != 0 ||
+        fcntl(master, F_SETFL, master_flags | O_NONBLOCK) != 0 ||
+        fcntl(slave, F_SETFL, slave_flags | O_NONBLOCK) != 0) {
+        FAIL("configure raw nonblocking PTY");
+        failed = 1;
+        goto restore;
+    }
+
+    int endpoints[] = {master, slave};
+    for (int i = 0; i < 2; i++) {
+        int fd = endpoints[i], peer = endpoints[1 - i];
+        char input = 'X', output = 'Y';
+        struct iovec in = {.iov_base = &input, .iov_len = 1};
+        struct iovec out = {.iov_base = &output, .iov_len = 1};
+        if (write(peer, &output, 1) != 1) {
+            FAIL("queue PTY input");
+            failed = 1;
+            break;
+        }
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        if (poll(&ready, 1, 2000) != 1) {
+            FAIL("wait for PTY input");
+            failed = 1;
+            break;
+        }
+
+#define EXPECT_ESPIPE(call) do { \
+    errno = 0; \
+    long result = (call); \
+    if (result != -1 || errno != ESPIPE) { \
+        printf("PTY_FAIL: %s on endpoint %d returned %ld errno=%d\n", \
+               #call, i, result, errno); \
+        failed = 1; \
+    } \
+} while (0)
+        EXPECT_ESPIPE(syscall(SYS_pread64, fd, &input, 1, 0L));
+        EXPECT_ESPIPE(syscall(SYS_pwrite64, fd, &output, 1, 0L));
+        EXPECT_ESPIPE(syscall(SYS_preadv, fd, &in, 1, 0L, 0L));
+        EXPECT_ESPIPE(syscall(SYS_pwritev, fd, &out, 1, 0L, 0L));
+        EXPECT_ESPIPE(syscall(SYS_preadv2, fd, &in, 1, 0L, 0L, 0));
+        EXPECT_ESPIPE(syscall(SYS_pwritev2, fd, &out, 1, 0L, 0L, 0));
+        EXPECT_ESPIPE(syscall(SYS_pread64, fd, NULL, 0, 0L));
+        EXPECT_ESPIPE(syscall(SYS_pwrite64, fd, NULL, 0, 0L));
+        EXPECT_ESPIPE(syscall(SYS_preadv2, fd, NULL, 0, 0L, 0L, 0));
+        EXPECT_ESPIPE(syscall(SYS_pwritev2, fd, NULL, 0, 0L, 0L, 0));
+        EXPECT_ESPIPE(syscall(SYS_preadv, fd, NULL, 1, 0L, 0L));
+        EXPECT_ESPIPE(syscall(SYS_pwritev, fd, NULL, 1, 0L, 0L));
+        EXPECT_ESPIPE(syscall(SYS_preadv2, fd, &in, 1, 0L, 0L, 0x80000000U));
+        EXPECT_ESPIPE(syscall(SYS_pwritev2, fd, &out, 1, 0L, 0L, 0x80000000U));
+#undef EXPECT_ESPIPE
+
+        if (input != 'X' ||
+            syscall(SYS_preadv2, fd, &in, 1, -1L, -1L, 0) != 1 ||
+            input != 'Y') {
+            FAIL("positioned reads preserve queued input for stream reads");
+            failed = 1;
+        }
+        ready.fd = peer;
+        if (poll(&ready, 1, 0) != 0) {
+            FAIL("rejected positioned writes leave peer queue empty");
+            failed = 1;
+        }
+        if (syscall(SYS_pwritev2, fd, &out, 1, -1L, -1L, 0) != 1 ||
+            poll(&ready, 1, 2000) != 1 ||
+            read(peer, &input, 1) != 1 || input != 'Y') {
+            FAIL("v2 offset -1 supports stream writes");
+            failed = 1;
+        }
+        if (failed) break;
+    }
+
+restore:
+    if (tcsetattr(slave, TCSANOW, &saved) != 0) {
+        FAIL("restore PTY termios after positioned I/O");
+        failed = 1;
+    }
+    if (fcntl(master, F_SETFL, master_flags) != 0 ||
+        fcntl(slave, F_SETFL, slave_flags) != 0) {
+        FAIL("restore PTY flags after positioned I/O");
+        failed = 1;
+    }
+    /* /dev/null also has no advancing cursor, but accepts positioned I/O. */
+    int null_fd = open("/dev/null", O_RDWR);
+    char byte = 'N';
+    struct iovec vector = {.iov_base = &byte, .iov_len = 1};
+    if (null_fd < 0 ||
+        syscall(SYS_pread64, null_fd, &byte, 1, 0L) != 0 ||
+        syscall(SYS_pwrite64, null_fd, &byte, 1, 0L) != 1 ||
+        syscall(SYS_preadv, null_fd, &vector, 1, 0L, 0L) != 0 ||
+        syscall(SYS_pwritev, null_fd, &vector, 1, 0L, 0L) != 1) {
+        FAIL("positioned I/O remains supported on /dev/null");
+        failed = 1;
+    }
+    if (null_fd >= 0 && close(null_fd) != 0) {
+        FAIL("close /dev/null");
+        failed = 1;
+    }
+    if (!failed) PASS("PTY positioned I/O rejects offsets and preserves stream I/O");
+    return failed;
 }
 
 static int check_pty_lock_state(int master, const char *slave_name, int slave)
@@ -503,11 +618,12 @@ int main(void)
 
     int settings_failed = check_initial_termios(slave);
     int packet_failed = test_packet_mode(master, slave);
-    int lock_failed = check_pty_lock_state(master, slave_name, slave);
-    int sid_failed = check_tiocgsid(master, slave);
+    int positioned_failed = check_positioned_io(master, slave);
+    int lock_failed = positioned_failed ? 0 : check_pty_lock_state(master, slave_name, slave);
+    int sid_failed = positioned_failed ? 0 : check_tiocgsid(master, slave);
     close(slave);
     close(master);
-    if (settings_failed || packet_failed || lock_failed || sid_failed) return 1;
+    if (settings_failed || packet_failed || positioned_failed || lock_failed || sid_failed) return 1;
     printf("PTY_ALL_PASSED\n");
     return 0;
 }

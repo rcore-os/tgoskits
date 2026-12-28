@@ -32,9 +32,15 @@ const AX_HAL_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfil
 
 const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     PackageFeatureProfile {
-        name: "host-test+rtc+serial+starfive-jh7110-dwmmc",
+        name: "host-test+display+rtc+serial+starfive-jh7110-dwmmc",
         no_default_features: false,
-        features: &["host-test", "rtc", "serial", "starfive-jh7110-dwmmc"],
+        features: &[
+            "host-test",
+            "display",
+            "rtc",
+            "serial",
+            "starfive-jh7110-dwmmc",
+        ],
     },
     PackageFeatureProfile {
         name: "pci-fdt-irq-capability",
@@ -454,6 +460,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "ax-log"
         | "ax-task"
         | "ax-runtime"
+        | "ax-std"
         | "ax-api"
         | "ax-posix-api"
         | "rdrive"
@@ -478,6 +485,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         "ax-config" => Some(AX_CONFIG_FEATURE_PROFILES),
         "someboot" => Some(SOMEBOOT_FEATURE_PROFILES),
         "virtio-gpu" => Some(VIRTIO_GPU_FEATURE_PROFILES),
+        "ax-percpu" => Some(HOST_TEST_FEATURE_PROFILES),
         _ => None,
     }
 }

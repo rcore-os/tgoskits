@@ -11,7 +11,6 @@ pub mod cpu;
 pub(crate) mod earlycon;
 mod handle;
 pub mod power;
-// pub mod ram;
 
 pub(crate) use handle::AcpiHandle;
 
@@ -86,18 +85,19 @@ fn check_console_tables(address: usize, pages: &Range<usize>) -> Option<()> {
     Some(())
 }
 
+// ACPI 1.0 stops immediately before the extended Length field.
+const LEGACY_RSDP_LEN: usize = offset_of!(Rsdp, length);
+
 /// # Safety
 /// `pointer` must map the firmware RSDP at `address` for the extent required
 /// by its revision, except for any overlap with the excluded `pages`.
 unsafe fn read_rsdp(pointer: NonNull<u8>, address: usize, pages: &Range<usize>) -> Option<Rsdp> {
-    // ACPI 1.0 stops immediately before the extended Length field.
-    const LEGACY_LEN: usize = offset_of!(Rsdp, length);
-    let legacy_end = address.checked_add(LEGACY_LEN)?;
+    let legacy_end = address.checked_add(LEGACY_RSDP_LEN)?;
     if address == 0 || crate::mem::overlaps(pages, &(address..legacy_end)) {
         return None;
     }
     // SAFETY: this part exists for every RSDP revision and is outside the UART pages.
-    let legacy = unsafe { pointer.cast::<[u8; LEGACY_LEN]>().as_ref() };
+    let legacy = unsafe { pointer.cast::<[u8; LEGACY_RSDP_LEN]>().as_ref() };
     if legacy[offset_of!(Rsdp, revision)] > 1 {
         let end = address.checked_add(size_of::<Rsdp>())?;
         if crate::mem::overlaps(pages, &(legacy_end..end)) {
@@ -108,29 +108,121 @@ unsafe fn read_rsdp(pointer: NonNull<u8>, address: usize, pages: &Range<usize>) 
         return Some(unsafe { pointer.cast::<Rsdp>().as_ptr().read_unaligned() });
     }
     let mut bytes = [0; size_of::<Rsdp>()];
-    bytes[..LEGACY_LEN].copy_from_slice(legacy);
+    bytes[..LEGACY_RSDP_LEN].copy_from_slice(legacy);
     // SAFETY: Rsdp is packed and all its fields accept every bit pattern.
     Some(unsafe { bytes.as_ptr().cast::<Rsdp>().read_unaligned() })
 }
 
+cfg_select! {
+    any(test, target_arch = "x86_64") => {
+        /// Validates the firmware ACPI 2.0 RSDP and XSDT before warm boot
+        /// publishes the RSDP. Sub-tables and firmware device data are trusted.
+        ///
+        /// # Safety
+        /// `reserved` must accept only nonempty, non-wrapping RESERVED ranges
+        /// at nonzero addresses that remain readable and immutable.
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) unsafe fn validate_warm_acpi(
+            rsdp: usize,
+            reserved: impl Fn(usize, usize) -> bool,
+        ) -> Option<()> {
+            // SAFETY: phys_to_virt maps retained firmware tables across boot phases.
+            unsafe { validate_warm_acpi_with(rsdp, reserved, phys_to_virt) }
+        }
+
+        /// # Safety
+        /// `to_virt` must map every range accepted by `reserved` to readable,
+        /// immutable bytes for its full length.
+        unsafe fn validate_warm_acpi_with(
+            rsdp: usize,
+            reserved: impl Fn(usize, usize) -> bool,
+            to_virt: impl Fn(usize) -> *mut u8,
+        ) -> Option<()> {
+            if rsdp == 0 || !reserved(rsdp, size_of::<Rsdp>()) {
+                return None;
+            }
+            let pointer = NonNull::new(to_virt(rsdp))?;
+            // SAFETY: the full RSDP lies in original RESERVED firmware memory and
+            // the caller maps retained pages as readable and immutable.
+            let rsdp = unsafe { read_rsdp(pointer, rsdp, &(0..0)) }?;
+            if rsdp.revision() != 2 || rsdp.length() as usize != size_of::<Rsdp>() {
+                return None;
+            }
+            // SAFETY: the full descriptor was checked above and remains mapped and
+            // immutable under the warm boot contract.
+            let bytes = unsafe { pointer.cast::<[u8; size_of::<Rsdp>()]>().as_ref() };
+            // `acpi` only sums the 36-byte extended descriptor for revision 2,
+            // while ACPI 6.5 Table 5.3 also requires the 20-byte legacy prefix.
+            valid_checksum(&bytes[..LEGACY_RSDP_LEN])?;
+            match rsdp.validate() {
+                Ok(()) => {}
+                // The library checks the signature first, then returns on invalid
+                // OEM text before checking the full ACPI 2.0 descriptor checksum.
+                Err(AcpiError::RsdpInvalidOemId) => valid_checksum(bytes)?,
+                Err(_) => return None,
+            }
+            let xsdt = rsdp.xsdt_address() as usize;
+            if xsdt == 0 || !reserved(xsdt, size_of::<SdtHeader>()) {
+                return None;
+            }
+            let header = read_sdt_with(&(0..0), xsdt, &to_virt)?;
+            let len = header.length() as usize;
+            if header.signature != Signature::XSDT
+                || !(len - size_of::<SdtHeader>()).is_multiple_of(8)
+            {
+                return None;
+            }
+            if !reserved(xsdt, len) {
+                return None;
+            }
+            // SAFETY: the reserved check and `read_sdt_with` cover the whole root
+            // table, which the caller maps as readable and immutable.
+            let bytes = unsafe { core::slice::from_raw_parts(to_virt(xsdt).cast_const(), len) };
+            valid_checksum(bytes)
+        }
+
+        fn valid_checksum(bytes: &[u8]) -> Option<()> {
+            (bytes.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)) == 0).then_some(())
+        }
+    }
+    _ => {}
+}
+
 fn console_table_ptr<T>(pages: &Range<usize>, address: usize, len: usize) -> Option<NonNull<T>> {
+    table_ptr_with(pages, address, len, phys_to_virt)
+}
+
+fn table_ptr_with<T>(
+    pages: &Range<usize>,
+    address: usize,
+    len: usize,
+    to_virt: impl Fn(usize) -> *mut u8,
+) -> Option<NonNull<T>> {
     let end = address.checked_add(len)?;
     if address == 0 || crate::mem::overlaps(pages, &(address..end)) {
         return None;
     }
-    NonNull::new(phys_to_virt(address).cast())
+    NonNull::new(to_virt(address).cast())
 }
 
 fn read_sdt(pages: &Range<usize>, address: usize) -> Option<SdtHeader> {
-    let pointer = console_table_ptr::<SdtHeader>(pages, address, size_of::<SdtHeader>())?;
+    read_sdt_with(pages, address, phys_to_virt)
+}
+
+fn read_sdt_with(
+    pages: &Range<usize>,
+    address: usize,
+    to_virt: impl Fn(usize) -> *mut u8,
+) -> Option<SdtHeader> {
+    let pointer = table_ptr_with::<SdtHeader>(pages, address, size_of::<SdtHeader>(), &to_virt)?;
     // SAFETY: the validated ACPI root names this firmware-owned header, and
     // its address is outside the unchecked UART window.
-    let header = unsafe { *pointer.as_ref() };
+    let header = unsafe { pointer.as_ptr().read_unaligned() };
     let len = header.length() as usize;
     if len < size_of::<SdtHeader>() {
         return None;
     }
-    console_table_ptr::<SdtHeader>(pages, address, len)?;
+    table_ptr_with::<SdtHeader>(pages, address, len, to_virt)?;
     Some(header)
 }
 
@@ -207,6 +299,26 @@ pub fn cpu_id_list() -> Option<impl Iterator<Item = usize>> {
 }
 
 #[cfg(test)]
+fn checksum(bytes: &[u8]) -> u8 {
+    bytes.iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte))
+}
+
+#[cfg(test)]
+pub(crate) fn init_test_tables(rsdp: &mut [u8; 36], xsdt: &mut [u8; 44]) {
+    xsdt[..4].copy_from_slice(b"XSDT");
+    xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
+    xsdt[9] = checksum(xsdt);
+
+    rsdp[..8].copy_from_slice(b"RSD PTR ");
+    rsdp[9..15].copy_from_slice(b"BOCHS ");
+    rsdp[15] = 2;
+    rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+    rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
+    rsdp[8] = checksum(&rsdp[..20]);
+    rsdp[32] = checksum(rsdp);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -251,5 +363,58 @@ mod tests {
             rsdp_root(rsdp),
             Err(AcpiError::RsdpIncorrectSignature)
         ));
+    }
+
+    #[test]
+    fn warm_acpi_validates_reserved_rsdp_and_xsdt() {
+        let mut xsdt = [0u8; 44];
+        let mut rsdp = [0u8; 36];
+        init_test_tables(&mut rsdp, &mut xsdt);
+
+        let rsdp_len = rsdp.len();
+        let check_warm_acpi = |rsdp: &[u8; 36], xsdt: &[u8; 44], xsdt_len: usize| {
+            let rsdp_address = rsdp.as_ptr() as usize;
+            let xsdt_address = xsdt.as_ptr() as usize;
+            let reserved = move |start: usize, len: usize| {
+                (start == rsdp_address && len <= rsdp_len)
+                    || (start == xsdt_address && len <= xsdt_len)
+            };
+            // SAFETY: the stack fixtures back the complete tables and `reserved`
+            // bounds direct reads to their extents on any host architecture.
+            unsafe { validate_warm_acpi_with(rsdp_address, reserved, |addr| addr as *mut u8) }
+        };
+        let assert_rejects_broken_prefix_checksum = |rsdp: &mut [u8; 36], xsdt: &[u8; 44]| {
+            let saved = (rsdp[8], rsdp[32]);
+            rsdp[8] = rsdp[8].wrapping_add(1);
+            rsdp[32] = 0;
+            rsdp[32] = checksum(rsdp);
+            assert!(valid_checksum(rsdp).is_some());
+            assert!(valid_checksum(&rsdp[..LEGACY_RSDP_LEN]).is_none());
+            assert!(check_warm_acpi(rsdp, xsdt, xsdt.len()).is_none());
+            (rsdp[8], rsdp[32]) = saved;
+        };
+
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_some());
+        assert_rejects_broken_prefix_checksum(&mut rsdp, &xsdt);
+        rsdp[32] ^= 1;
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
+        rsdp[32] ^= 1;
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len() - 1).is_none());
+        // The OEM field need not be UTF-8. Repair the legacy checksum so
+        // the full descriptor still has the same byte sum.
+        rsdp[9] = 0xff;
+        rsdp[8] = 0;
+        rsdp[8] = checksum(&rsdp[..LEGACY_RSDP_LEN]);
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_some());
+        assert_rejects_broken_prefix_checksum(&mut rsdp, &xsdt);
+        rsdp[32] ^= 1;
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
+        rsdp[32] ^= 1;
+
+        xsdt[9] ^= 1;
+        rsdp[24..32].copy_from_slice(&(xsdt.as_ptr() as u64).to_le_bytes());
+        rsdp[32] = 0;
+        rsdp[32] = checksum(&rsdp);
+        assert!(check_warm_acpi(&rsdp, &xsdt, xsdt.len()).is_none());
     }
 }

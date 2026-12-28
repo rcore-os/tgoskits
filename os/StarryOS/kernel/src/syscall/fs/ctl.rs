@@ -248,10 +248,12 @@ pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isi
     Ok(0)
 }
 
-pub fn sys_fchdir(dirfd: i32) -> StarryResult<isize> {
+pub fn sys_fchdir(current: &UserTaskRef, dirfd: i32) -> StarryResult<isize> {
     debug!("sys_fchdir <= dirfd: {dirfd}");
 
-    let entry = with_fs_snapshot(dirfd, |fs| Ok(fs.current_dir().clone()))?;
+    let dir = Directory::from_fd(dirfd)?;
+    let entry = dir.inner().clone();
+    current.as_thread().cred().check_search(&entry)?;
     current_fs_context().lock().set_current_dir(entry)?;
     Ok(0)
 }

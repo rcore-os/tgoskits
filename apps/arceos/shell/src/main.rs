@@ -1,6 +1,19 @@
 #[cfg(feature = "arceos")]
 use ax_std as _;
 
+#[cfg(feature = "local-terminal")]
+mod local;
+
+#[cfg(feature = "local-terminal")]
+macro_rules! println {
+    () => {println!("")};
+    ($($arg:tt)*) => {{
+        if let Some(console)=crate::local::current(){
+            crate::local::line(console,format_args!($($arg)*));
+        }else{std::println!($($arg)*);}
+    }};
+}
+
 mod cmd;
 
 use std::io::prelude::*;
@@ -18,6 +31,17 @@ fn path_to_str(path: &impl AsRef<std::ffi::OsStr>) -> &str {
 }
 
 fn print_prompt() {
+    #[cfg(feature = "local-terminal")]
+    if let Some(console) = local::current() {
+        console.write(
+            format!(
+                "arceos:{}$ ",
+                path_to_str(&std::env::current_dir().unwrap())
+            )
+            .as_bytes(),
+        );
+        return;
+    }
     print!(
         "arceos:{}$ ",
         path_to_str(&std::env::current_dir().unwrap())
@@ -26,9 +50,12 @@ fn print_prompt() {
 }
 
 fn main() {
-    let mut stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
+    #[cfg(feature = "local-terminal")]
+    local::start();
+    shell(std::io::stdin(), std::io::stdout());
+}
 
+fn shell(mut stdin: impl Read, mut stdout: impl Write) {
     let mut buf = [0; MAX_CMD_LEN];
     let mut cursor = 0;
     cmd::run_cmd("help".as_bytes());
