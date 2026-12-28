@@ -23,9 +23,9 @@ use inherit_methods_macro::inherit_methods;
 use smallvec::SmallVec;
 
 use crate::{
-    FilesystemOps, InodeLock, Metadata, MetadataUpdate, FileTime, NamespaceAccess, NodeType,
-    RawSpinLock,
-    RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, namespace::BindingCheck, path::PathBuf,
+    FileTime, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NamespaceAccess, NodeType,
+    RawSpinLock, RawSpinLockGuard, VfsError, VfsResult, WritebackPolicy, namespace::BindingCheck,
+    path::PathBuf,
 };
 
 bitflags! {

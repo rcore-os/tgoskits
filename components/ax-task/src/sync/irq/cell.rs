@@ -652,9 +652,7 @@ impl IrqWaitCell {
         !waiter.is_null() && waiter != pending_waiter() && !is_notification_sentinel(waiter)
     }
 
-    fn wake_registration(
-        registration: &IrqWaitNode,
-    ) -> Option<(u64, crate::thread::WakeResult)> {
+    fn wake_registration(registration: &IrqWaitNode) -> Option<(u64, crate::thread::WakeResult)> {
         let generation = registration.begin_notification()?;
         let result = registration.wake.wake();
         Some((generation, result))

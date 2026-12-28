@@ -2,7 +2,7 @@
 
 mod context;
 
-pub use context::{ErrorContext, FeatureSet, RawHead};
+pub use context::{ErrorContext, FeatureSet};
 #[cfg(feature = "verus")]
 use vstd::prelude::*;
 
@@ -411,10 +411,7 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("BadSlice"), "{text}");
         let ctx = error.context().expect("context present");
-        assert_eq!(
-            ctx.to_string(),
-            "bad_slice site=inode.i_mode need=2 got=1"
-        );
+        assert_eq!(ctx.to_string(), "bad_slice site=inode.i_mode need=2 got=1");
     }
 
     #[test]

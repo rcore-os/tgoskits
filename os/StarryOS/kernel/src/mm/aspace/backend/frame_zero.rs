@@ -47,7 +47,11 @@ mod tests {
             super::clear_owned(address.add(PAGE_SIZE_4K), PAGE_SIZE_4K);
             let bytes = core::slice::from_raw_parts(address, PAGE_SIZE_4K * 4);
             assert!(bytes[..PAGE_SIZE_4K].iter().all(|byte| *byte == 0x5a));
-            assert!(bytes[PAGE_SIZE_4K..PAGE_SIZE_4K * 2].iter().all(|byte| *byte == 0));
+            assert!(
+                bytes[PAGE_SIZE_4K..PAGE_SIZE_4K * 2]
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
             assert!(bytes[PAGE_SIZE_4K * 2..].iter().all(|byte| *byte == 0x5a));
         }
         super::super::dealloc_frame(frame, PAGE_SIZE_4K * 4);

@@ -109,24 +109,13 @@ pub trait DiskFormat: Sized {
     fn to_disk_bytes_checked(&self, bytes: &mut [u8]) -> Ext4Result<()> {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            return Err(Ext4Error::bad_slice(core::any::type_name::<Self>(), need, bytes.len()));
+            return Err(Ext4Error::bad_slice(
+                core::any::type_name::<Self>(),
+                need,
+                bytes.len(),
+            ));
         }
         self.to_disk_bytes(bytes);
         Ok(())
-    }
-}
-
-/// Records a rejected short destination buffer instead of panicking on write.
-///
-/// Retains the `fix7b` `[DFMT]` breadcrumb (counted, rate-limited to the first
-/// few hits) so the wild-writer hunt still sees the short-buffer texture that
-/// previously reached `to_disk_bytes`'s unguarded slice writes.
-pub(crate) fn reject_short(site: &'static str, need: usize, got: usize, bytes: &[u8]) {
-    use core::sync::atomic::{AtomicU32, Ordering};
-    static HITS: AtomicU32 = AtomicU32::new(0);
-    let hits = HITS.fetch_add(1, Ordering::Relaxed);
-    if hits < 8 {
-        let n = bytes.len().min(16);
-        log::warn!("[DFMT] SHORT-BUF-REJECT site={} need={} got={} buf_ptr={:p} head={:02x?} hits={}", site, need, got, bytes.as_ptr(), &bytes[..n], hits + 1);
     }
 }

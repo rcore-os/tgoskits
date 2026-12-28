@@ -814,8 +814,7 @@ impl QueueGroupExecutor {
             .irq_control
             .rearm_and_check(ax_hal::time::monotonic_time_nanos())
         {
-            Ok(NetRearmResult::Idle) => {
-            }
+            Ok(NetRearmResult::Idle) => {}
             Ok(NetRearmResult::WorkPending(_)) => {
                 self.shared.stats.rearm_race.fetch_add(1, Ordering::Relaxed);
                 self.shared.schedule_task();

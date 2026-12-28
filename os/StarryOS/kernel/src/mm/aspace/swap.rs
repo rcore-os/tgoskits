@@ -813,9 +813,7 @@ mod tests {
 mod unit_tests {
     use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 
-    use super::{
-        RECENT_FAULT_PROTECTION_PASSES, RECENT_FAULT_WINDOW_CAPACITY, RecentFaultWindow,
-    };
+    use super::{RECENT_FAULT_PROTECTION_PASSES, RECENT_FAULT_WINDOW_CAPACITY, RecentFaultWindow};
 
     #[test]
     fn recent_fault_window_tracks_lru_and_evicts_oldest() {

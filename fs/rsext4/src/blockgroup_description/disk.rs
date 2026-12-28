@@ -161,7 +161,6 @@ impl DiskFormat for Ext4GroupDesc {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         self.write_validated_disk_bytes(bytes);

@@ -293,9 +293,7 @@ impl NetControl {
                             .interfaces
                             .iter()
                             .find(|interface| interface.id == route.interface_id)
-                            .is_some_and(|interface| {
-                                interface.flags.contains(InterfaceFlags::UP)
-                            })
+                            .is_some_and(|interface| interface.flags.contains(InterfaceFlags::UP))
                     })
             })
             .ok_or(NetError::NoSuchDeviceOrAddress)?;

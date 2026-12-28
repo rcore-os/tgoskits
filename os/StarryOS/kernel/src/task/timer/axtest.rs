@@ -6,7 +6,6 @@ use super::{
     time_value_from_nanos,
 };
 
-
 fn interval_timer_active_gate_rules_hold_for_test() -> bool {
     let mut timers = ProcessTimerManager::new();
     let snapshot = ProcessCpuTimeSnapshot {
@@ -119,7 +118,6 @@ fn zero_process_cpu_time_delta_avoids_publication_for_test() -> bool {
 fn alarm_generation_rules_hold_for_test() -> bool {
     alarm::stale_alarm_cancellation_preserves_new_generation_for_test()
 }
-
 
 #[axtest::axtest]
 fn interval_timer_active_gate_rules_hold() {

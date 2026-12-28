@@ -771,14 +771,10 @@ impl Router {
 
     /// Returns the device index and interface id of the loopback endpoint.
     fn loopback_endpoint(&self) -> Option<(usize, InterfaceId)> {
-        self.devices
-            .iter()
-            .enumerate()
-            .find_map(|(index, device)| {
-                let device = device.as_ref()?;
-                (device.interface_id == InterfaceId::LOOPBACK)
-                    .then_some((index, device.interface_id))
-            })
+        self.devices.iter().enumerate().find_map(|(index, device)| {
+            let device = device.as_ref()?;
+            (device.interface_id == InterfaceId::LOOPBACK).then_some((index, device.interface_id))
+        })
     }
 
     /// Moves device-produced packets into the smoltcp RX buffer.
@@ -2394,8 +2390,10 @@ mod tests {
         ));
         let shared_table: SharedRouteTable = Arc::new(RawSpinRwLock::new(route_table));
 
-        let mut rx_buffer: RouterPacketBuffer =
-            PacketBuffer::new(vec![PacketMetadata::EMPTY; 1], vec![0u8; super::STANDARD_MTU]);
+        let mut rx_buffer: RouterPacketBuffer = PacketBuffer::new(
+            vec![PacketMetadata::EMPTY; 1],
+            vec![0u8; super::STANDARD_MTU],
+        );
         let mut sockets = SocketSet::new(vec![]);
         let packet = [0u8; 64];
 

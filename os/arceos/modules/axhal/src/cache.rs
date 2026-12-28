@@ -543,8 +543,13 @@ mod tests {
             writes_synchronized: Cell::new(false),
         };
 
-        let result =
-            flush_tlb_range_on_cpus_with(&runtime, usize::MAX, VirtAddr::from(0x4000), 0x2000, true);
+        let result = flush_tlb_range_on_cpus_with(
+            &runtime,
+            usize::MAX,
+            VirtAddr::from(0x4000),
+            0x2000,
+            true,
+        );
 
         assert_eq!(result, Err(TlbShootdownError::Timeout));
         assert_eq!(runtime.remote_mask.get(), (1usize << 1) | (1usize << 2));
@@ -565,8 +570,13 @@ mod tests {
             writes_synchronized: Cell::new(false),
         };
 
-        let result =
-            flush_tlb_range_on_cpus_with(&runtime, usize::MAX, VirtAddr::from(0x4000), 0x2000, true);
+        let result = flush_tlb_range_on_cpus_with(
+            &runtime,
+            usize::MAX,
+            VirtAddr::from(0x4000),
+            0x2000,
+            true,
+        );
 
         assert_eq!(result, Err(TlbShootdownError::CpuOffline));
         assert_eq!(runtime.remote_mask.get(), 0);
@@ -584,8 +594,13 @@ mod tests {
             writes_synchronized: Cell::new(false),
         };
 
-        let result =
-            flush_tlb_range_on_cpus_with(&runtime, 1usize << 2, VirtAddr::from(0x4000), 0x2000, true);
+        let result = flush_tlb_range_on_cpus_with(
+            &runtime,
+            1usize << 2,
+            VirtAddr::from(0x4000),
+            0x2000,
+            true,
+        );
 
         assert_eq!(result, Ok(()));
         assert_eq!(runtime.remote_mask.get(), 1usize << 2);

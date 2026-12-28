@@ -12,8 +12,8 @@ use syscalls::Sysno;
 #[cfg(target_arch = "loongarch64")]
 use super::unaligned::{UnalignedEmulationResult, emulate_user_unaligned};
 use super::{
-    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber, check_signals,
-    check_signals_with_outcome, current_user_task, ptrace_stop_current,
+    FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber,
+    check_signals, check_signals_with_outcome, current_user_task, ptrace_stop_current,
     ptrace_syscall_stop_current, raise_signal_fatal, wait_existing_ptrace_stop_current,
 };
 use crate::{
@@ -411,10 +411,9 @@ fn handle_user_exception(
         // Misaligned access: Linux SIGBUS/BUS_ADRALN publishes the faulting
         // access address as `si_addr`; fall back to the trapping PC when the
         // trap reports no data address.
-        ExceptionKind::Misaligned => SignalInfo::new_kernel_at(
-            Signo::SIGBUS,
-            exc_info.fault_addr().unwrap_or(uctx.ip()),
-        ),
+        ExceptionKind::Misaligned => {
+            SignalInfo::new_kernel_at(Signo::SIGBUS, exc_info.fault_addr().unwrap_or(uctx.ip()))
+        }
         // `int3` / BRK: Linux publishes `si_addr` = trapping PC (TRAP_BRKPT).
         ExceptionKind::Breakpoint => SignalInfo::new_kernel_at(Signo::SIGTRAP, uctx.ip()),
         ExceptionKind::IllegalInstruction => {

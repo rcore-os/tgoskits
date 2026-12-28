@@ -219,7 +219,6 @@ impl DiskFormat for JournalHeaderS {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         bytes[0..4].copy_from_slice(&self.h_magic.to_be_bytes());
@@ -543,7 +542,6 @@ impl DiskFormat for JournalSuperBlock {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         self.write_validated_disk_bytes(bytes);
@@ -588,7 +586,6 @@ impl DiskFormat for JournalBlockTagS {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         bytes[0..4].copy_from_slice(&self.t_blocknr.to_be_bytes());
@@ -631,7 +628,6 @@ impl DiskFormat for JournalBlockTag3S {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         bytes[0..4].copy_from_slice(&self.t_blocknr.to_be_bytes());
@@ -658,7 +654,6 @@ impl DiskFormat for Jbd2JournalBlockTail {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         bytes[0..4].copy_from_slice(&self.t_checksum.to_be_bytes());
@@ -686,7 +681,6 @@ impl DiskFormat for Jbd2JournalRevokeHeadS {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         self.r_header.to_disk_bytes(&mut bytes[0..12]);
@@ -711,7 +705,6 @@ impl DiskFormat for Jbd2JournalRevokeTail {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         bytes[0..4].copy_from_slice(&self.r_checksum.to_be_bytes());
@@ -777,7 +770,6 @@ impl DiskFormat for CommitHeader {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         self.h_header.to_disk_bytes(&mut bytes[0..12]);

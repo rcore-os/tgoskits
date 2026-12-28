@@ -34,8 +34,7 @@ impl PublicationObserver {
 impl WaitObserver for PublicationObserver {
     fn before_publish(&mut self, park: &PreparedCurrentPark) {
         self.hits += 1;
-        self.blocking_forbidden =
-            scheduler::thread::current::validate_blocking_context().is_err();
+        self.blocking_forbidden = scheduler::thread::current::validate_blocking_context().is_err();
         // Inject the wake before the domain waiter is linked; the scheduler
         // retains it as a sticky park notification without needing a second task.
         let _ = park.wake_handle().wake();

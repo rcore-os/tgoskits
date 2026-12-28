@@ -130,7 +130,9 @@ impl AutoPayloadLease {
             self.attachment.bar2_policy(),
             IvshmemBar2Policy::NormalNonCacheable
         );
-        Ok(SharedMapping::restricted_device(range, retain, !peer, uncached))
+        Ok(SharedMapping::restricted_device(
+            range, retain, !peer, uncached,
+        ))
     }
 }
 
@@ -582,7 +584,6 @@ impl DeviceDriver for IvshmemManager {
             _ => Err(VfsError::NotATty),
         }
     }
-
 }
 
 impl IvshmemAutoEndpoint {

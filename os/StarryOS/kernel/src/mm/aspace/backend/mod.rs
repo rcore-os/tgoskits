@@ -1350,19 +1350,6 @@ impl MappingOperation {
         page: &super::objects::PageObject,
         publish: impl FnOnce() -> Result<T, E>,
     ) -> Result<Option<T>, E> {
-        {
-            static WCGB_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-            let wcn = WCGB_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if wcn < 2000 {
-                warn!(
-                    "[WCGB] #{:x} self={:p} page={:p} closure={:p}",
-                    wcn,
-                    self,
-                    page,
-                    &publish as *const _ as *const u8
-                );
-            }
-        }
         match &self.kind {
             MappingOperationKind::Cow(cow) => cow.with_current_page_backing(page, publish),
             _ => publish().map(Some),

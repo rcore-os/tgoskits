@@ -166,10 +166,7 @@ impl CowPageIndex {
     }
 
     /// Defers a displaced owner the same way.
-    pub(super) fn bury_owner(
-        &mut self,
-        owner: CowPageIndexOwner,
-    ) -> Option<CowPageIndexOwner> {
+    pub(super) fn bury_owner(&mut self, owner: CowPageIndexOwner) -> Option<CowPageIndexOwner> {
         if self.graveyard.retired_owner.is_none() {
             self.graveyard.retired_owner = Some(owner);
             None
@@ -414,7 +411,6 @@ impl CowPageIndex {
     }
 }
 
-
 fn height(link: &Link) -> usize {
     link.as_deref().map_or(0, |node| node.height)
 }
@@ -554,7 +550,6 @@ mod tests {
         assert_eq!(node.height, 1 + left_height.max(right_height));
         (node.height, 1 + left_count + right_count)
     }
-
 
     #[axtest::axtest]
     fn cow_page_index_rejects_overlapping_frame_owners() {

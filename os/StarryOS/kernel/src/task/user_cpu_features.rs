@@ -5,7 +5,10 @@ use ax_cpu::capability::IdRegister;
 /// Emulates a supported ID read after copying the instruction through the
 /// process-owned user-memory boundary. Unreadable or other instructions retain
 /// the existing illegal-instruction path.
-pub(super) fn emulate_mrs_id_reg(current: &super::UserTaskRef, context: &mut ax_cpu::user::UserContext) -> bool {
+pub(super) fn emulate_mrs_id_reg(
+    current: &super::UserTaskRef,
+    context: &mut ax_cpu::user::UserContext,
+) -> bool {
     let Ok(insn) = crate::mm::UserConstPtr::<u32>::from(context.elr as usize).read(current) else {
         return false;
     };

@@ -121,9 +121,7 @@ impl Ext4FileSystem {
             || !inode_size.is_power_of_two()
             || inode_size > block_size
         {
-            return Err(
-                Ext4Error::bad_superblock().with_operation("superblock:inode_size"),
-            );
+            return Err(Ext4Error::bad_superblock().with_operation("superblock:inode_size"));
         }
         Ok(inode_size)
     }

@@ -327,9 +327,8 @@ fn futex_pending_interrupt_aborts_prepared_park() {
 
 #[axtest::axtest]
 fn wait_queue_repark_pending_interrupt_aborts_before_reblock() {
-    let outcome = run_wait_queue_repark_scenario("wq-repark-intr", None, || {
-        ReparkScenario::Interrupt
-    });
+    let outcome =
+        run_wait_queue_repark_scenario("wq-repark-intr", None, || ReparkScenario::Interrupt);
     assert_eq!(outcome.result, Err(Errno::EINTR));
     assert!(outcome.queue_empty);
     assert!(!outcome.interrupt_pending);
@@ -360,9 +359,8 @@ fn futex_repark_pending_interrupt_aborts_before_reblock() {
 
 #[axtest::axtest]
 fn wait_queue_repark_wake_wins_over_pending_interrupt() {
-    let outcome = run_wait_queue_repark_scenario("wq-repark-wake", None, || {
-        ReparkScenario::WakeAndInterrupt
-    });
+    let outcome =
+        run_wait_queue_repark_scenario("wq-repark-wake", None, || ReparkScenario::WakeAndInterrupt);
     assert_eq!(outcome.result, Ok(true));
     assert_eq!(outcome.wake_selected_count, Some(1));
     assert!(outcome.queue_empty);
@@ -428,11 +426,8 @@ fn wait_queue_repark_interrupt_cancel_survives_contended_queue_lock() {
     let queue_child = Arc::clone(&queue);
     let prepared_child = Arc::clone(&repark_prepared_seen);
     let worker = spawn_staged_user_task("wq-contend-cancel", move |task, entering| {
-        let mut observer = ReparkObserver::with_prepared_event(
-            ReparkScenario::Interrupt,
-            || 0,
-            prepared_child,
-        );
+        let mut observer =
+            ReparkObserver::with_prepared_event(ReparkScenario::Interrupt, || 0, prepared_child);
         let raw = queue_child.wait_if_impl(
             || task.clone(),
             u32::MAX,
@@ -499,7 +494,8 @@ fn wait_queue_repark_interrupt_cancel_survives_contended_queue_lock() {
         "wq-contend-cancel",
         || {
             format!(
-                "repark_prepared_seen={prepared_flag}, contended_block_observed={contended_block_observed}"
+                "repark_prepared_seen={prepared_flag}, \
+                 contended_block_observed={contended_block_observed}"
             )
         },
         || drop(lock_guard.take()),
@@ -518,30 +514,24 @@ fn wait_queue_repark_interrupt_cancel_survives_contended_queue_lock() {
 
 #[axtest::axtest]
 fn wait_queue_timed_repark_reports_etimedout_and_preserves_selected_wake() {
-    let expired = run_wait_queue_repark_scenario(
-        "wq-timed-expired",
-        Some(REPARK_TIMEOUT_WINDOW),
-        || {
+    let expired =
+        run_wait_queue_repark_scenario("wq-timed-expired", Some(REPARK_TIMEOUT_WINDOW), || {
             ReparkScenario::ExpiredDeadlineNotified(ClockDeadline::Monotonic(
                 monotonic_time().saturating_add(REPARK_TIMEOUT_WINDOW),
             ))
-        },
-    );
+        });
     assert_eq!(expired.result, Err(Errno::ETIMEDOUT));
     assert!(expired.queue_empty);
     assert!(!expired.interrupt_pending);
     assert!(expired.wait_state_clean);
     assert_eq!(expired.before_repark_hits, 1);
 
-    let woken = run_wait_queue_repark_scenario(
-        "wq-timed-wake-wins",
-        Some(REPARK_TIMEOUT_WINDOW),
-        || {
+    let woken =
+        run_wait_queue_repark_scenario("wq-timed-wake-wins", Some(REPARK_TIMEOUT_WINDOW), || {
             ReparkScenario::ExpiredDeadlineWakeWins(ClockDeadline::Monotonic(
                 monotonic_time().saturating_add(REPARK_TIMEOUT_WINDOW),
             ))
-        },
-    );
+        });
     assert_eq!(woken.result, Ok(true));
     assert_eq!(woken.wake_selected_count, Some(1));
     assert!(woken.queue_empty);

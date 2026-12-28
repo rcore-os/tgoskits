@@ -7638,7 +7638,6 @@ version = "0.10.0"
 dependencies = [
  "ax-sync",
  "bitflags 2.13.2",
- "log",
  "thiserror 2.0.21",
  "vstd",
 ]

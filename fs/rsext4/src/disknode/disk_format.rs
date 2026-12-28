@@ -32,7 +32,6 @@ impl DiskFormat for Ext4ExtentHeader {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         write_u16_le(self.eh_magic, &mut bytes[0..2]);
@@ -55,7 +54,6 @@ impl DiskFormat for Ext4ExtentIdx {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         write_u32_le(self.ei_block, &mut bytes[0..4]);
@@ -77,7 +75,6 @@ impl DiskFormat for Ext4Extent {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         write_u32_le(self.ee_block, &mut bytes[0..4]);
@@ -167,7 +164,6 @@ impl DiskFormat for Ext4Inode {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         write_u16_le(self.i_mode, &mut bytes[0..2]);
@@ -278,11 +274,11 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod output_len_tests {
-    use super::*;
     use alloc::vec;
+
+    use super::*;
     use crate::endian::DiskFormat;
 
     #[test]

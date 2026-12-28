@@ -243,7 +243,6 @@ impl DiskFormat for Ext4Superblock {
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
         let need = Self::min_disk_bytes();
         if bytes.len() < need {
-            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
             return;
         }
         let mut offset = 0;

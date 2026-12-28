@@ -1137,13 +1137,12 @@ impl CowBackend {
                             .unwrap_or(false)
                     });
                     if flipped {
-                        let resident_kind = if self.file.is_some()
-                            && vma_flags.contains(MappingFlags::WRITE)
-                        {
-                            Some(RssKind::Anon)
-                        } else {
-                            page.resident_kind()
-                        };
+                        let resident_kind =
+                            if self.file.is_some() && vma_flags.contains(MappingFlags::WRITE) {
+                                Some(RssKind::Anon)
+                            } else {
+                                page.resident_kind()
+                            };
                         return Ok(PreparedPteOwner::updated(
                             vaddr,
                             paddr,
@@ -1221,13 +1220,6 @@ impl CowBackend {
         vma_flags: MappingFlags,
         allow_exclusive_update: bool,
     ) -> StarryResult<PreparedPteOwner> {
-        {
-            static COWWP_HITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-            let h = COWWP_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if h < 32 {
-                warn!("[COWWP] prepare-cow-fault-inner vaddr={:#x} paddr={:#x} hits={}", vaddr, paddr, h + 1);
-            }
-        }
         let page = self
             .page_object_for_frame(paddr)
             .ok_or(StarryError::BadAddress)?;
@@ -1279,15 +1271,6 @@ impl CowBackend {
                     return Err(error.into());
                 }
             } else {
-                // copy-pre-sample: read first/last words of source and dest
-                // before the raw copy to detect concurrent source mutation and
-                // cross-domain canary leftovers in the destination frame.
-                static COPY_SAMPLES: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                let src0 = phys_to_virt(paddr);
-                let dst0 = phys_to_virt(new_frame);
-                let src_first = unsafe { src0.as_ptr().cast::<u64>().read_volatile() };
-                let dst_first = unsafe { dst0.as_ptr().cast::<u64>().read_volatile() };
                 // SAFETY: the retained source page stays alive through the copy;
                 // the destination is an unpublished, distinct owned allocation.
                 unsafe {
@@ -1296,20 +1279,6 @@ impl CowBackend {
                         phys_to_virt(new_frame).as_mut_ptr(),
                         leaf_size,
                     );
-                }
-                let src_after = unsafe { src0.as_ptr().cast::<u64>().read_volatile() };
-                if src_first != src_after {
-                    warn!(
-                        "cow-copy-source-changed vaddr={vaddr:?} paddr={paddr:?} first={src_first:#018x} after={src_after:#018x}"
-                    );
-                }
-                if dst_first != 0 {
-                    let n = COPY_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    if n < 20 {
-                        warn!(
-                            "cow-copy-dst-nonzero #{n} vaddr={vaddr:?} new_frame={new_frame:?} dst_first={dst_first:#018x}"
-                        );
-                    }
                 }
             }
         }
@@ -3933,7 +3902,10 @@ mod tests {
             false,
         )
         .unwrap();
-        aspace.lock().map(start, size, flags, false, operation.clone()).unwrap();
+        aspace
+            .lock()
+            .map(start, size, flags, false, operation.clone())
+            .unwrap();
 
         let pin = owner.pin().unwrap();
         let before = rmap_mm_registry_lookup_count_for_test();
@@ -3976,7 +3948,11 @@ mod tests {
         let before_populate = rmap_mm_registry_lookup_count_for_test();
         aspace
             .lock()
-            .populate_area(start + PAGE_SIZE_4K * 3, PAGE_SIZE_4K * 3, MappingFlags::READ)
+            .populate_area(
+                start + PAGE_SIZE_4K * 3,
+                PAGE_SIZE_4K * 3,
+                MappingFlags::READ,
+            )
             .unwrap();
         assert_eq!(
             rmap_mm_registry_lookup_count_for_test() - before_populate,

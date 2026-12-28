@@ -970,8 +970,8 @@ mod axtests {
     fn periodic_timer_rejects_a_target_exiting_before_pid_retirement() {
         use super::*;
         use crate::task::{
-            PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid,
-            UserThreadOptions, prepare_user_thread,
+            PidReservation, PidReservationKind, ROOT_PID_NS, Tgid, Thread, Tid, UserThreadOptions,
+            prepare_user_thread,
         };
 
         let reservation =
@@ -983,13 +983,22 @@ mod axtests {
         let mut blocked = starry_signal::SignalSet::default();
         blocked.add(Signo::SIGCONT);
         let thread = Thread::new(
-            identity.clone(), tid, process.clone(), None, blocked, scope_local::Scope::new(),
-        ).unwrap();
+            identity.clone(),
+            tid,
+            process.clone(),
+            None,
+            blocked,
+            scope_local::Scope::new(),
+        )
+        .unwrap();
         let staged = prepare_user_thread(
             || panic!("staged timer target must not execute"),
             thread,
             UserThreadOptions::new("timer-exit-window").unwrap(),
-        ).unwrap().stage().unwrap();
+        )
+        .unwrap()
+        .stage()
+        .unwrap();
         reservation.publish().unwrap();
         staged.with_task(|task| {
             identity.attach_task(task);
@@ -998,33 +1007,60 @@ mod axtests {
                 let _update = process.thread_group_update();
                 assert!(thread.begin_exit());
             }
-            assert!(identity.live_task().is_some(), "exercise the pre-retirement window");
+            assert!(
+                identity.live_task().is_some(),
+                "exercise the pre-retirement window"
+            );
             let table = PosixTimerTable::default();
-            let id = table.create(CLOCK_MONOTONIC, TimerEvent {
-                notify: SIGEV_THREAD_ID,
-                signo: Signo::SIGCONT as i32,
-                value: 1,
-                thread_target: Some(identity.clone()),
-            }).unwrap();
-            table.settime(test_alarm_target(), id, 0, TimerSpec {
-                value_sec: 3600,
-                value_nsec: 0,
-                interval_sec: 3600,
-                interval_nsec: 0,
-            }).unwrap();
+            let id = table
+                .create(
+                    CLOCK_MONOTONIC,
+                    TimerEvent {
+                        notify: SIGEV_THREAD_ID,
+                        signo: Signo::SIGCONT as i32,
+                        value: 1,
+                        thread_target: Some(identity.clone()),
+                    },
+                )
+                .unwrap();
+            table
+                .settime(
+                    test_alarm_target(),
+                    id,
+                    0,
+                    TimerSpec {
+                        value_sec: 3600,
+                        value_nsec: 0,
+                        interval_sec: 3600,
+                        interval_nsec: 0,
+                    },
+                )
+                .unwrap();
             let (slot, deadline) = {
                 let timers = table.timers.lock();
                 let timer = &timers[&id];
                 (timer.alarm_slot.clone(), timer.deadline_ns)
             };
             let generation = process.continue_generation();
-            table.poll_expired_at(test_alarm_target(), None, |_| deadline,
-                |_| panic!("thread timer became process directed"));
-            assert!(!thread.signal().pending().has(Signo::SIGCONT),
-                "timer signal was queued after begin_exit");
-            assert_eq!(process.continue_generation(), generation,
-                "rejected timer signal resumed the process");
-            assert!(!slot.is_queued_for_test(), "exiting target retained its periodic alarm");
+            table.poll_expired_at(
+                test_alarm_target(),
+                None,
+                |_| deadline,
+                |_| panic!("thread timer became process directed"),
+            );
+            assert!(
+                !thread.signal().pending().has(Signo::SIGCONT),
+                "timer signal was queued after begin_exit"
+            );
+            assert_eq!(
+                process.continue_generation(),
+                generation,
+                "rejected timer signal resumed the process"
+            );
+            assert!(
+                !slot.is_queued_for_test(),
+                "exiting target retained its periodic alarm"
+            );
             assert!(!table.has_armed_timers());
             assert!(table.delete(id));
             identity.mark_task_exited().complete();
