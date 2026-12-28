@@ -11,7 +11,7 @@ performance claims.
 ## Measurement contract
 
 - Workload: LTP 20260529 `hackbench`, launched through
-  `benchmarks/starry/qemu/ltp-hackbench`.
+  `tests/benchmarks/starry/qemu/ltp-hackbench`.
 - Arguments: one group, 1,000 loops, and five measured rounds for both process
   and thread modes.
 - CPU sets: CPU 0 for the one-CPU case and CPUs 0-3 for the four-CPU case.
@@ -24,7 +24,7 @@ performance claims.
 - Host: Linux 6.8.0-124-generic x86_64, 16 logical CPUs, QEMU 10.1.0. No other
   CPU-heavy local test ran during either baseline.
 
-The StarryOS command is:
+The Starry command is:
 
 ```sh
 set -o pipefail

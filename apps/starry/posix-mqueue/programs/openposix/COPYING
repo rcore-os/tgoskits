@@ -19,9 +19,9 @@ Every vendored .c/.h file carries the original upstream header:
 
 This COPYING file is that referenced top-level license: the GNU General
 Public License version 2, reproduced verbatim below. The files are used
-unmodified as an on-target standards-compliance reference for the StarryOS
+unmodified as an on-target standards-compliance reference for the Starry
 POSIX message-queue implementation; see ../../README.md for provenance and how
-they are built and run. The rest of the StarryOS repository is licensed
+they are built and run. The rest of the Starry repository is licensed
 separately (see the repository-root LICENSE); this GPL-2.0 notice applies only
 to the vendored Open POSIX Test Suite sources under this directory.
 

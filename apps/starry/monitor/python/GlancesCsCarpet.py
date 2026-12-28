@@ -3,7 +3,7 @@
 # on loopback, waits until the server is actually answering XML-RPC with real stats, then runs a
 # glances client (`glances -c`) that connects to it and pulls a one-shot snapshot over the wire.
 # Asserts the client received a plausible mem.total FROM the server -> proves the XML-RPC server
-# (bind/listen/accept) + client (connect) round-trip on StarryOS loopback.
+# (bind/listen/accept) + client (connect) round-trip on Starry loopback.
 #
 # Readiness matters: glances prints "XML-RPC server is running" from GlancesServer.__init__, but the
 # instance it then registers runs a full initial stats.update() *before* main enters the accept
@@ -62,7 +62,7 @@ def server_reports_ready(server):
 def probe_mem_total(server, deadline):
     """Poll the server over XML-RPC until getAll() yields a real mem.total (bytes), or the deadline
     passes / the server dies. Uses the same xmlrpc.client transport the glances client uses, so a
-    success here proves the C/S round-trip works at the protocol level on StarryOS loopback."""
+    success here proves the C/S round-trip works at the protocol level on Starry loopback."""
     socket.setdefaulttimeout(15)
     try:
         while time.time() < deadline:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Introspection & reflection — carpet coverage for StarryOS python-lang (#764)."""
+"""Introspection & reflection — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):

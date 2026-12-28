@@ -48,7 +48,7 @@ Direct DMA 中命令流仍可编码任意物理地址；CAP_SYS_RAWIO 持有者�
 
 ## 系统调用兼容性对照
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | ioctl / AArch64 29：RKNPU_SUBMIT | [Rockchip 77168c8 rknpu_job.c](https://github.com/rockchip-linux/kernel/blob/77168c8d5ab82399f65a80e9f807b50ba37cf483/drivers/rknpu/rknpu_job.c) | 从 vendor GEM 对象取得任务，提交并返回完成状态 | sys_ioctl → Card1File::ioctl → handle_submit → submit_rawio；per-open 锁保护对象 | 部分正确 | 对齐对象 ABI；Direct DMA 额外要求 CAP_SYS_RAWIO，尚无无特权 IOMMU 路径。板上测试结果见本轮报告。 |
 

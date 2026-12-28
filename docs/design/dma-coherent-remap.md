@@ -35,7 +35,7 @@ Buddy 管理同一组真实 RAM 区段，接收半开 PA 范围、带余数的 P
 早期 UART 及主核启动阶段的普通 WB 映射不缩减为这个次核最小根。
 
 `somehal::post_paging()` 在发布所有次核启动记录后，通过同一个 `POST_PAGING`
-门闩发布 `ax_hal::boot::initial_wb_root_retired()`。无独立运行时页表时返回
+门闩发布 `ax_plat::boot::initial_wb_root_retired()`。无独立运行时页表时返回
 `false`。这个事实只排除次核重新装载初始宽根；它不能证明全部 CPU 的缓存/TLB
 维护已完成，也不能排除用户、其他内核映射或虚拟机 Stage-2 造成的别名。
 

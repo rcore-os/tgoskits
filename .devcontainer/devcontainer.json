@@ -2,7 +2,7 @@
   "name": "tgoskits Dev Container",
   "build": {
     "context": "..",
-    "dockerfile": "../container/Dockerfile"
+    "dockerfile": "../tools/containers/Dockerfile"
   },
   "hostRequirements": {
     "memory": "16gb"

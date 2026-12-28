@@ -2,14 +2,14 @@
 
 ## 概述
 
-使用 `cargo metadata --no-deps` 枚举工作区软件包，与 `scripts/test/std_crates.csv` 比较，再依据宿主机上完整 `cargo test -p <package>` 或仓库正式 `cargo xtask test` profile 的结果分类缺失软件包。
+使用 `cargo metadata --no-deps` 枚举工作区软件包，与 `tools/ci/std_crates.csv` 比较，再依据宿主机上完整 `cargo test -p <package>` 或仓库正式 `cargo xtask test` profile 的结果分类缺失软件包。
 
 只把宿主可确定执行的算法、数据结构、状态机、协议解析和错误转换纳入 std。依赖假调度器、假 IRQ、假 timer、假 SMP 或假设备来证明真实运行时语义的测试不属于 std，应迁移到 ArceOS QEMU、Starry/Axvisor axtest 或板卡流程。纯协议测试可以使用局部数据夹具，但不得伪造 OS/runtime 行为。
 
 ## 候选来源
 
 - 只从当前工作区取得软件包。
-- 把 `scripts/test/std_crates.csv` 视为现有允许列表的事实来源。
+- 把 `tools/ci/std_crates.csv` 视为现有允许列表的事实来源。
 - 忽略逗号分隔值文件中的空行，并要求表头只有一个 `package` 字段。
 
 ## 纳入规则

@@ -1,4 +1,4 @@
-// KotlinJsCarpet.js — carpet for the Kotlin/JS delivery on Node.js 22 LTS (StarryOS target runtime).
+// KotlinJsCarpet.js — carpet for the Kotlin/JS delivery on Node.js 22 LTS (Starry target runtime).
 //
 // Runs the Kotlin->JS module (kotlin-app.js, generated in prebuild from the committed Kotlin
 // source assets/kotlin-app.kt by the Kotlin 2.0.21 JS/IR backend with -module-kind commonjs; see

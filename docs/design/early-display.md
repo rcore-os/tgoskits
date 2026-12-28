@@ -9,8 +9,8 @@ ArceOS、StarryOS 和 Axvisor 共享启动画面。主核在能安全写屏时�
 | 目标 | 在已有构建配置中增加的功能 | 停止写屏的边界 |
 | --- | --- | --- |
 | ArceOS Hello World | `boot-splash`，示例同时启用 VirtIO GPU | 应用构造器之前 |
-| StarryOS | `boot-splash`，原生路径另加 `ax-driver/virtio-gpu` | [注册 DRM](../../os/StarryOS/kernel/src/entry.rs) 之前，早于 devfs 发布 fb0 |
-| Axvisor | `host-firmware` 或 `boot-splash` 配合原生驱动，仅限显卡归宿主且没有内置客户机的配置 | [启动虚拟机](../../os/axvisor/src/main.rs) 之前 |
+| StarryOS | `boot-splash`，原生路径另加 `ax-driver/virtio-gpu` | [注册 DRM](../../kernels/starry/src/boot/init.rs) 之前，早于 devfs 发布 fb0 |
+| Axvisor | `host-firmware` 或 `boot-splash` 配合原生驱动，仅限显卡归宿主且没有内置客户机的配置 | [启动虚拟机](../../kernels/axvisor/src/run.rs) 之前 |
 
 其他 ArceOS 应用可以只转发 `ax-std/boot-splash` 使用固件静态画面。使用原生显示时另外启用 `ax-std/display` 和对应驱动。不要把底层 `ax-runtime/boot-splash-handoff` 单独用于应用，该功能要求系统入口负责调用 `finish_boot_display`。
 
@@ -18,21 +18,15 @@ ArceOS、StarryOS 和 Axvisor 共享启动画面。主核在能安全写屏时�
 
 ### 1.1 主核时序
 
-按照 [Stepdown Rule](../../.agents/skills/studio/references/development.md) 组织 [rust_main](../../os/arceos/modules/axruntime/src/bootstrap.rs)，入口只编排阶段。以下省略条件编译和未启用画面时的原生显示分支。
+主核通过平台的 `PrimaryBoot` 进入公共运行时。[`ax_runtime::start`](../../components/runtime/ax-runtime/src/bootstrap.rs) 按 [Stepdown Rule](../../.agents/skills/studio/references/development.md) 编排阶段。启动归档由运行时取得一次，绘图和字体加载只是借用；是否挂载为根文件系统仍由内核选择的 `RootPolicy` 决定。
 
-```rust
-initialize_primary(cpu_id, arg);
-let archive = ax_hal::boot::take_initramfs_range();
-let (scene, skip) = crate::splash::start(archive.as_ref());
-log_boot(cpu_id, arg);
-initialize_memory();
-initialize_kernel_services(cpu_id, arg);
-crate::local_terminal::load_font(archive.as_ref());
-discover_devices(cpu_id);
-let animation = crate::splash::activate_display(scene, archive.as_ref());
-initialize_system_services(cpu_id, archive, skip);
-crate::splash::finish(animation);
-enter_system(cpu_id)
+```mermaid
+flowchart LR
+    Boot[主核与启动资源] --> Early[尝试固件首帧]
+    Early --> Memory[内存与调度器]
+    Memory --> Devices[设备探测与显示接管]
+    Devices --> Services[文件系统及其他服务]
+    Services --> Entry[应用、用户空间或客户机]
 ```
 
 早期 HAL 可用后先尝试固件帧，写入借用结束后才能切换页表。内核服务保持调度器、平台后期初始化、中断、时钟和延迟任务的顺序。进入设备探测前结束早期借用，记录受保护的物理区间。显示登记、驱动首帧和完成服务移到文件系统前。输入、网络、vsock、次核、构造器与 CPU 就绪屏障维持原有顺序。
@@ -54,7 +48,7 @@ enter_system(cpu_id)
 
 1. 固件留下已经点亮的屏幕和线性像素内存。旧页表下的指针只用于首帧。切换页表后，运行时逐页核对物理地址、可写权限和缓存属性。
 2. 原生探测要复位控制器时，先向[设备层](../../drivers/ax-driver/src/display/mod.rs)声明物理区间。重叠或归属未知会撤销固件候选。复位后即使驱动初始化失败也不能再写旧地址。已证明不相交的设备不撤销候选。VirtIO 探测时物理范围未知，且测量 BAR 大小会写配置空间，因此在测量前按未知区间处理。
-3. 没有原生设备且候选仍有效时，[运行时](../../os/arceos/modules/axruntime/src/devices.rs)锁定该区间，拒绝后续冲突复位，将 [FixedOutput](../../drivers/display/simple-display/src/controller.rs) 注册到同一显示框架。启动后不支持热替换。需要切回原生路径时启用对应驱动并重启。
+3. 没有原生设备且候选仍有效时，[运行时](../../components/runtime/ax-runtime/src/devices.rs)锁定该区间，拒绝后续冲突复位，将 [FixedOutput](../../drivers/display/simple-display/src/controller.rs) 注册到同一显示框架。启动后不支持热替换。需要切回原生路径时启用对应驱动并重启。
 4. 固定输出只有一个模式和一个主平面。CPU 从保留的 XRGB8888 图像读像素，按目标格式和行距写入，普通缓存内存写完后清理缓存。新图像首次显示时完整复制，同一存储的后续提交可只复制脏矩形。先检查全部矩形，避免无效请求只改了一半屏幕。完成事件表示复制结束，不能据此推断真实垂直同步或无撕裂。
 
 ## 2. 架构选择
@@ -80,9 +74,10 @@ Linux 7.1 的 [EFI Stub](https://github.com/torvalds/linux/blob/v7.1/drivers/fir
 flowchart TD
     Product[三系统构建目标与品牌资源] --> Runtime[ax-runtime 启动编排]
     Runtime --> Scene[ax-boot-splash 场景]
-    Runtime --> HAL[ax-hal / somehal 早期映射]
+    Runtime --> HAL[ax-plat 平台契约]
+    HAL --> Board[axplat-dyn / somehal 早期映射]
     Runtime --> Graphics[ax-graphics 显示会话]
-    HAL --> Boot[someboot 启动资源]
+    Board --> Boot[someboot 启动资源]
     Graphics --> RDIF[rdif-display / rdif-image]
     Graphics --> Fixed[simple-display 固定模式输出]
     Fixed --> RDIF
@@ -98,7 +93,7 @@ flowchart TD
 
 ## 3. 标准绘制与像素存储
 
-[ax-boot-splash](../../components/ax-boot-splash/src/lib.rs) 使用 [embedded-graphics DrawTarget](https://docs.rs/embedded-graphics/0.8.2/embedded_graphics/draw_target/trait.DrawTarget.html)、Triangle、Circle 和 MonoFont。标准接口足够表达图标、字标和旋转光点，不需要额外的绘图协议。内置 Framebuffer 使用常量宽高，固件却在启动时才提供分辨率和行距，因此 [ax-raster](../../components/ax-raster/src/lib.rs) 的 `Pixels` 在 `draw_iter` 裁剪负坐标和越界点，再将逻辑 RGB 交给受控写入回调。
+[ax-boot-splash](../../components/graphics/ax-boot-splash/src/lib.rs) 使用 [embedded-graphics DrawTarget](https://docs.rs/embedded-graphics/0.8.2/embedded_graphics/draw_target/trait.DrawTarget.html)、Triangle、Circle 和 MonoFont。标准接口足够表达图标、字标和旋转光点，不需要额外的绘图协议。内置 Framebuffer 使用常量宽高，固件却在启动时才提供分辨率和行距，因此 [ax-raster](../../components/graphics/ax-raster/src/lib.rs) 的 `Pixels` 在 `draw_iter` 裁剪负坐标和越界点，再将逻辑 RGB 交给受控写入回调。
 
 [rdif-image-core](../../drivers/interface/rdif-image-core/src/lib.rs) 提供无堆的 FourCC、矩形和 Scanout，原 rdif-image 继续导出同一组类型。Scanout 校验尺寸、行距、对齐、乘法溢出与容量。小端 XRGB8888 按 B、G、R、0 写入，XBGR8888 按 R、G、B、0 写入，RGB565 使用 16 位。行尾填充保持原值。场景不依赖文件系统、分配器、时钟或设备锁。
 
@@ -106,17 +101,17 @@ flowchart TD
 
 ## 4. 固件交接
 
-[平台层](../../platforms/someboot/src/display.rs) 在退出 EFI 启动服务前读取 GOP 当前模式，关闭协议句柄并释放枚举缓冲。控制台和设备指向同一模式时允许合并。不同线性输出、仅支持 Blt 的输出及未确认的位掩码模式不用于绘制。DT 只解析启用的 `/chosen` 下的 simple-framebuffer，要求地址直接对应物理资源。
+[平台层](../../boot/someboot/src/display.rs) 在退出 EFI 启动服务前读取 GOP 当前模式，关闭协议句柄并释放枚举缓冲。控制台和设备指向同一模式时允许合并。不同线性输出、仅支持 Blt 的输出及未确认的位掩码模式不用于绘制。DT 只解析启用的 `/chosen` 下的 simple-framebuffer，要求地址直接对应物理资源。
 
 每次候选内存规划重新检查页范围，在分配器取得空闲页之前保留扫描区。禁止写入 no-map 和未知归属区间。静态预留区仅凭 DT 地址重合不足以授权写入。只有最终接受的映射计划覆盖完整区间且属性匹配才发布。主核在原页表下通过限定范围的 volatile 写入绘制，RAM 路径随后清理缓存。无法证明有效映射时等待原生驱动。
 
-[HandoffRecord](../../platforms/someboot/src/handoff/protocol.rs) 升到 v5。全零字段表示无显示，其他记录携带物理起点、长度、宽高、行距和 FourCC，内存图必须证明该区间已保留或属于 MMIO。LoongArch 退出启动服务后的交接使用此记录，已撤销的输出不再转交。旧版与新版映像不能混装，回滚时需成套恢复。
+[HandoffRecord](../../boot/someboot/src/handoff/protocol.rs) 升到 v5。全零字段表示无显示，其他记录携带物理起点、长度、宽高、行距和 FourCC，内存图必须证明该区间已保留或属于 MMIO。LoongArch 退出启动服务后的交接使用此记录，已撤销的输出不再转交。旧版与新版映像不能混装，回滚时需成套恢复。
 
 ## 5. 原生首帧和动画
 
-[NativeBoot::create](../../os/arceos/modules/axgraphics/src/native_boot.rs) 在导入图像、首次绑定前调用绘制回调。独占 DMA 使用 CPU 访问窗口。StarryOS 的共享页在建立 DMA 映射前绘制，后续只通过逐像素写入更新，避免把设备可能读取的内存暴露为可变切片。
+[NativeBoot::create](../../components/graphics/ax-graphics/src/native_boot.rs) 在导入图像、首次绑定前调用绘制回调。独占 DMA 使用 CPU 访问窗口。StarryOS 的共享页在建立 DMA 映射前绘制，后续只通过逐像素写入更新，避免把设备可能读取的内存暴露为可变切片。
 
-[BootWriter](../../os/arceos/modules/axgraphics/src/boot_framebuffer.rs) 持有写入权。此时共享页取得、独占绘制、外部刷新和显示会话都拒绝接管。显示完成服务就绪后，[动画任务](../../os/arceos/modules/axruntime/src/splash.rs) 每 75 毫秒按单调时间选择光点位置，只写 41 × 41 像素并提交 RDIF 区域更新。实际传输量由后端决定。没有刷新服务或创建任务失败时保留静态画面。
+[BootWriter](../../components/graphics/ax-graphics/src/boot_framebuffer.rs) 持有写入权。此时共享页取得、独占绘制、外部刷新和显示会话都拒绝接管。显示完成服务就绪后，[动画任务](../../components/runtime/ax-runtime/src/splash.rs) 每 75 毫秒按单调时间选择光点位置，只写 41 × 41 像素并提交 RDIF 区域更新。实际传输量由后端决定。没有刷新服务或创建任务失败时保留静态画面。
 
 停止方发出通知并在锁外等待任务结束。短启动可产生零帧动画。刷新失败停止绘制，超时无法确认完成时保持资源封闭直到重启。普通结束清除光点并释放写入权，后续客户可取得显示。ArceOS 直接等待，StarryOS 和 Axvisor 只暂存任务句柄，到表中边界取出并等待。
 
@@ -151,13 +146,13 @@ cargo xtask image pack-boot-assets theme boot-assets.cpio
 
 | 产品 | 谁决定交接 | 输入和退出行为 |
 | --- | --- | --- |
-| [ArceOS Shell](../../apps/arceos/shell/src/main.rs) | 应用可显式打开 LocalConsole，也可直接画 GUI | 示例增加本地命令循环，串口独立收发。两个循环仍共享应用进程和工作目录 |
-| [Axvisor](../../os/axvisor/src/guest_console/host.rs) | 宿主应用选择独占键盘或继续用串口 | 选用本地控制台时保留串口输出，宿主命令只读本地键盘。获取失败沿用串口。客户机不得同时直通该设备 |
-| [StarryOS](../../os/StarryOS/kernel/src/pseudofs/dev/tty/local.rs) | 内核提供终端设备，根文件系统决定启动哪些会话 | 随附 Alpine 通过 setsid 为 tty1 到 tty6 分别启动 Shell。串口保留独立会话。自定义根文件系统可用自己的登录程序和显示管理器 |
+| [ArceOS Shell](../../apps/arceos/shell/src/lib.rs) | 应用可显式打开 LocalConsole，也可直接画 GUI | 示例增加本地命令循环，串口独立收发。两个循环仍共享应用进程和工作目录 |
+| [Axvisor](../../kernels/axvisor/src/guest_console/host.rs) | 宿主应用选择独占键盘或继续用串口 | 选用本地控制台时保留串口输出，宿主命令只读本地键盘。获取失败沿用串口。客户机不得同时直通该设备 |
+| [StarryOS](../../kernels/starry/src/pseudofs/dev/tty/local.rs) | 内核提供终端设备，根文件系统决定启动哪些会话 | 随附 Alpine 通过 setsid 为 tty1 到 tty6 分别启动 Shell。串口保留独立会话。自定义根文件系统可用自己的登录程序和显示管理器 |
 
 ### 7.1 输入和显示所有权
 
-[运行时](../../os/arceos/modules/axruntime/src/local_terminal.rs)把每个终端的字符、颜色和光标单独保存，写入只更新字符和脏行。绘制线程使用一份独立的扫描图像，不向 fb0 映射这份内存。按变化行范围重画和提交。1280 × 800 的 XRGB8888 图像每份占 4,096,000 字节，启动图、终端和用户缓冲同时存在时需分别计入，另有字符网格和字体开销。旧应用通过 `with_framebuffer` 请求可变切片时，CPU 后端临时多分配一帧，回调前后复制像素。启动画面、终端和 KMS 均不经过这个兼容入口。单应用释放 LocalConsole 后归还输入设备，并通知绘制线程退出。直接使用 Seat 的调用者负责结束时调用 stop。
+[运行时](../../components/runtime/ax-runtime/src/local_terminal.rs)把每个终端的字符、颜色和光标单独保存，写入只更新字符和脏行。绘制线程使用一份独立的扫描图像，不向 fb0 映射这份内存。按变化行范围重画和提交。1280 × 800 的 XRGB8888 图像每份占 4,096,000 字节，启动图、终端和用户缓冲同时存在时需分别计入，另有字符网格和字体开销。旧应用通过 `with_framebuffer` 请求可变切片时，CPU 后端临时多分配一帧，回调前后复制像素。启动画面、终端和 KMS 均不经过这个兼容入口。单应用释放 LocalConsole 后归还输入设备，并通知绘制线程退出。直接使用 Seat 的调用者负责结束时调用 stop。
 
 StarryOS 复用 evdev 事件和 TTY 行规程。按 Ctrl+Alt+F1 到 F6 切换，打开 /dev/tty0 时绑定当时的前台终端。已有文件描述符仍通向原终端。图形模式、键盘关闭或文本图像尚未显示时，普通按键不会输入后台 Shell。内置 Shell 使用受信任的开发镜像，部署前应按产品要求配置登录认证。
 
@@ -168,8 +163,8 @@ StarryOS 复用 evdev 事件和 TTY 行规程。按 Ctrl+Alt+F1 到 F6 切换，
 1. 通过 VT_GETSTATE、VT_OPENQRY 查询终端，用 VT_ACTIVATE 请求切换，VT_WAITACTIVE 等待前台编号。改变终端配置需要控制终端或 CAP_SYS_TTY_CONFIG。
 2. 图形会话用 VT_SETMODE 注册 VT_PROCESS 及释放、获取信号。切出时可用 VT_RELDISP 拒绝或同意，重新获得前台后用 VT_ACKACQ 确认。KD_GRAPHICS 和 K_OFF 可阻止 Shell 接收图形程序的输入。
 3. 图形程序通过 KMS 提交替换主平面。文本网格可继续更新。DRM 主控释放、关闭或前台切回文本时请求恢复，绘制线程重新提交文本画面。后到的图形主平面提交会取消旧的恢复请求。
-4. 图形程序直接关闭文件或先执行 `DROP_MASTER` 再关闭时，[帧缓冲清理](../../os/StarryOS/kernel/src/compat/drm/buffer/framebuffer.rs)在显示模式锁内只记录仍引用旧帧的平面。若继任者已提交另一帧，旧文件关闭不会替换它。
-5. 如果旧主平面仍在使用且同一启动管线有本地终端租约，[KMS 提交](../../os/StarryOS/kernel/src/compat/drm/backend/kms.rs)直接绑定[终端图像](../../os/arceos/modules/axgraphics/src/session.rs)，同时隐藏图形光标。旧图像按原有完成通知回收。这样不需要先关屏再等绘制线程唤醒。[主控释放](../../os/StarryOS/kernel/src/compat/drm/session/auth.rs)仍在没有继任者时请求刷新，补上后台更新的文字。
+4. 图形程序直接关闭文件或先执行 `DROP_MASTER` 再关闭时，[帧缓冲清理](../../kernels/starry/src/compat/drm/buffer/framebuffer.rs)在显示模式锁内只记录仍引用旧帧的平面。若继任者已提交另一帧，旧文件关闭不会替换它。
+5. 如果旧主平面仍在使用且同一启动管线有本地终端租约，[KMS 提交](../../kernels/starry/src/compat/drm/backend/kms.rs)直接绑定[终端图像](../../components/graphics/ax-graphics/src/session.rs)，同时隐藏图形光标。旧图像按原有完成通知回收。这样不需要先关屏再等绘制线程唤醒。[主控释放](../../kernels/starry/src/compat/drm/session/auth.rs)仍在没有继任者时请求刷新，补上后台更新的文字。
 
 Linux DRM 在[文件关闭](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_file.c)时先清理帧缓冲，再释放主控权。[帧缓冲接口](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_framebuffer.c)区分只放弃文件引用的 `CLOSEFB` 和可能停止当前显示的 `RMFB`。StarryOS 沿用这一区分，在文件清理路径增加终端替换。显式 `RMFB`、主动关屏和没有终端租约的场景保留原有行为。
 

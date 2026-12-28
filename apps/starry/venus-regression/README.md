@@ -45,7 +45,7 @@ Venus，设备名可能包含 `Virtio-GPU Venus (llvmpipe ...)`；这是宿主�
 这些结果证明 QEMU 和当前主机渲染栈上的命令、映射与回收路径，不代表其他物理
 GPU 或显示器的扫描输出已验证。
 
-CI 边界：仓库 `container/Dockerfile` 已选用 QEMU 11.1.1，但普通容器不声明 `virgl`，
+CI 边界：仓库 `tools/containers/Dockerfile` 已选用 QEMU 11.1.1，但普通容器不声明 `virgl`，
 也未构建图形渲染依赖，因此普通 `starry app qemu --all` 跳过此应用，不构成 Venus
 已验证。图形运行器必须提供 KVM、宿主渲染栈并显式传入 `--cap virgl`；版本不满足时
 预构建直接失败，不降级到旧 QEMU 参数或关闭反馈。普通四架构 2D/system 门禁不变。

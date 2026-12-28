@@ -20,7 +20,7 @@ timeout = 1800
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
-# No-KVM StarryOS boots and runs slower than the Linux host: measured wait
+# No-KVM Starry boots and runs slower than the Linux host: measured wait
 # latency in this environment reached 140s (V1) / 93s (V2), so the wait
 # budgets are raised to 240s here. The driver defaults (90s) stay in place
 # for Linux runs.

@@ -1,4 +1,4 @@
-# StarryWRT x86_64 - the OpenWrt-userland distribution on the StarryOS kernel. x86_64 boots the
+# StarryWRT x86_64 - the OpenWrt-userland distribution on the Starry kernel. x86_64 boots the
 # ELF kernel via the dynamic platform + OVMF (xtask prepares firmware automatically). prebuild
 # cross-compiles uci + opkg from OpenWrt source and provisions the dropbear + dnsmasq stacks
 # from Alpine (virtio-net user networking), then assembles the OpenWrt /etc layout. The boot

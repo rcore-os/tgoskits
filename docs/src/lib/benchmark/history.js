@@ -30,7 +30,7 @@ import {
   seriesLabel,
 } from './catalog.js';
 
-export const SOURCE_TITLES = {axvisor: 'AxVisor', starry: 'StarryOS', arceos: 'ArceOS'};
+export const SOURCE_TITLES = {axvisor: 'AxVisor', starry: 'Starry', arceos: 'ArceOS'};
 
 const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
 

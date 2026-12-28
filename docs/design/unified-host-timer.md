@@ -73,7 +73,7 @@ state and prevents device code from taking over the physical timer.
 | Linux v7.1 owner | TGOSKits owner | Invariant |
 | --- | --- | --- |
 | KVM LAPIC and architectural timer | AxVM and architecture vCPU crates | Own guest-visible registers, masking, periodic state, and interrupt level |
-| hrtimer per-CPU bases | `components/ax-task::CpuDeadlineState` | Own typed task deadlines, kernel timers, generation, and callback lifecycle |
+| hrtimer per-CPU bases | `components/runtime/ax-task::CpuDeadlineState` | Own typed task deadlines, kernel timers, generation, and callback lifecycle |
 | clockevents | `axruntime::LocalClockEvent` | Exclusively own physical one-shot comparator programming |
 | `kvm_vcpu_kick` and vCPU wait condition | `VcpuRunState`, generation-bound `VcpuKickHandle`, and VM-owned deferred worker | Publish pending state before waking; send an IPI only for a remote running guest |
 
@@ -203,7 +203,7 @@ sequenceDiagram
     VCPU-->>AXVM: X86VmExit::Nothing
 ```
 
-On x86, `ax_hal::irq::handle_irq()` resolves the trap vector into a platform
+On x86, `ax_irq::handle_irq()` resolves the trap vector into a platform
 `ActiveIrq`. Constructing that object does not acknowledge the LAPIC a second
 time; dropping it performs the required EOI before the IRQ-return preemption
 boundary. The callback is synchronous, so the vCPU cannot unbind or migrate
@@ -258,7 +258,7 @@ exhaustion are typed errors. Identity or epoch exhaustion is never wrapped.
 ## 8. Migration and validation
 
 The final tree has no temporary timer compatibility entry point. AxVM consumes
-only `HostTimer`; `components/ax-task` owns every logical registration, and
+only `HostTimer`; `components/runtime/ax-task` owns every logical registration, and
 `axruntime::LocalClockEvent` owns the only physical comparator. AxVM's old timer
 wheel, timer worker, external deadline source, IRQ callback, direct
 `ax-timer-list` dependency, and legacy ArceOS scheduler bridge are absent.
