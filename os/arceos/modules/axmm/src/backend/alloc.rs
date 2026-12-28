@@ -160,6 +160,63 @@ impl KernelVirtualAllocationBackend {
     }
 }
 
+
+// ===== poison sentinel (forensic build only) =====
+/// MASTER SWITCH: disabled by default (forensic builds only); see kernel-side
+/// note — sentinel cannot tell true free-after-write from legal cross-domain reuse.
+#[cfg(probe)]
+const POISON_SENTINEL: bool = false;
+#[cfg(probe)]
+const POISON_CANARY: u64 = 0xDEAD_BEEF_CAFE_F00D;
+
+/// Fill a to-be-freed frame with the canary pattern.
+#[cfg(probe)]
+fn poison_free_frame(vaddr: VirtAddr, size: usize) {
+    if !POISON_SENTINEL {
+        return;
+    }
+    let words = size / core::mem::size_of::<u64>();
+    let p = vaddr.as_mut_ptr().cast::<u64>();
+    for i in 0..words {
+        unsafe { p.add(i).write_volatile(POISON_CANARY) };
+    }
+}
+
+/// Check canary integrity of a freshly allocated (not yet zeroed) frame.
+/// Partial canary = a stale writer wrote into this frame while it was free.
+#[cfg(probe)]
+fn poison_check_frame(paddr: PhysAddr, vaddr: VirtAddr, size: usize) {
+    if !POISON_SENTINEL {
+        return;
+    }
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    const SKIP_HEAD_BYTES: usize = 128;
+    let words = (size - SKIP_HEAD_BYTES) / core::mem::size_of::<u64>();
+    let p = unsafe { vaddr.as_mut_ptr().cast::<u64>().add(SKIP_HEAD_BYTES / 8) };
+    let mut canary_words = 0usize;
+    let mut first_bad_off = usize::MAX;
+    let mut first_bad_val = 0u64;
+    for i in 0..words {
+        let v = unsafe { p.add(i).read_volatile() };
+        if v == POISON_CANARY {
+            canary_words += 1;
+        } else if first_bad_off == usize::MAX {
+            first_bad_off = i * 8;
+            first_bad_val = v;
+        }
+    }
+    if canary_words > 0 && canary_words < words {
+        let n = HITS.fetch_add(1, Ordering::Relaxed);
+        if n < 50 {
+            warn!(
+                "POISON-HIT #{n} frame {paddr:?} size={size:#x}: {canary_words}/{words} canary, first_clobber_off={first_bad_off:#x} val={first_bad_val:#018x}"
+            );
+        }
+    }
+}
+// ===== end poison sentinel =====
+
 fn alloc_frame(zeroed: bool, usage: UsageKind) -> Option<PhysAddr> {
     let request = PageRequest::contiguous(NonZeroUsize::MIN, usage);
     let mut pages = global_allocator().allocate_pages(request).ok()?;
@@ -306,11 +363,26 @@ impl Backend {
             false // Populated mappings should not trigger page faults.
         } else {
             // Allocate a physical frame lazily and map it to the fault address.
+            //
+            // A brand-new lazy mapping replaces a retained
+            // non-present leaf. x86_64 never caches a translation for a
+            // non-present entry, and `handle_page_fault` completes every
+            // pending shootdown before this publishes (the
+            // `retry_tlb_quarantine` gate), so no CPU can hold a stale entry
+            // and the all-CPU shootdown is skipped for it. A previously
+            // present leaf keeps the full flush, as do non-x86 targets
+            // (conservative).
+            let replaced_present =
+                matches!(pt.query_occupied(vaddr), Ok((entry, _)) if entry.present());
             remap_frame_or_dealloc(
                 alloc_frame(true, UsageKind::VirtMem),
                 |frame| pt.remap_page(vaddr, frame, orig_flags).is_ok(),
                 dealloc_frame,
-                |_| gather.invalidate(vaddr.align_down_4k(), PAGE_SIZE_4K),
+                |_| {
+                    if replaced_present || !cfg!(target_arch = "x86_64") {
+                        gather.invalidate(vaddr.align_down_4k(), PAGE_SIZE_4K);
+                    }
+                },
             )
         }
     }
@@ -593,6 +665,32 @@ mod tests {
             matches!(outcome, Ok(false)),
             "a recoverable rollback failure must not panic or claim success"
         );
+        // Even an incomplete rollback must invalidate the whole published
+        // prefix: a still-mapped leaf keeps a translation that other CPUs may
+        // have cached, so the conservative invalidation cannot be skipped.
+        assert_eq!(ops.invalidated, [(start, 2 * PAGE_SIZE_4K)]);
+    }
+
+    #[test]
+    fn rollback_invalidates_the_whole_published_prefix() {
+        let start = VirtAddr::from(START);
+        let mut ops = MockPopulatePageOps::with_map_failure(start + 3 * PAGE_SIZE_4K);
+
+        assert!(!populate_pages(&mut ops, start, 5 * PAGE_SIZE_4K));
+        assert!(ops.mapped.is_empty());
+        assert_eq!(ops.invalidated, [(start, 3 * PAGE_SIZE_4K)]);
+    }
+
+    #[test]
+    fn failed_first_allocation_publishes_no_invalidation() {
+        let start = VirtAddr::from(START);
+        let mut ops = MockPopulatePageOps::with_allocation_limit(0);
+
+        assert!(!populate_pages(&mut ops, start, 3 * PAGE_SIZE_4K));
+        assert!(ops.mapped.is_empty());
+        assert!(ops.deallocated.is_empty());
+        // Nothing was ever published, so no translation can be stale.
+        assert!(ops.invalidated.is_empty());
     }
 
     #[test]

@@ -254,6 +254,65 @@ where
     complete
 }
 
+
+// ===== poison sentinel (forensic build only) =====
+/// MASTER SWITCH: poison sentinel is DISABLED by default (forensic builds
+/// only). The sentinel cannot distinguish true free-after-write from legal
+/// cross-allocator-domain frame reuse (kernel stacks/page tables bypass it),
+/// so every hit is a suspected false positive; enable manually for forensics.
+#[allow(dead_code)]
+const POISON_SENTINEL: bool = true;
+#[allow(dead_code)]
+const POISON_CANARY: u64 = 0xDEAD_BEEF_CAFE_F00D;
+
+/// Fill a to-be-freed frame with the canary pattern.
+#[allow(dead_code)]
+fn poison_free_frame(vaddr: VirtAddr, size: usize) {
+    if !POISON_SENTINEL {
+        return;
+    }
+    let words = size / core::mem::size_of::<u64>();
+    let p = vaddr.as_mut_ptr().cast::<u64>();
+    for i in 0..words {
+        unsafe { p.add(i).write_volatile(POISON_CANARY) };
+    }
+}
+
+/// Check canary integrity of a freshly allocated (not yet zeroed) frame.
+/// Partial canary = a stale writer wrote into this frame while it was free.
+#[allow(dead_code)]
+fn poison_check_frame(paddr: PhysAddr, vaddr: VirtAddr, size: usize) {
+    if !POISON_SENTINEL {
+        return;
+    }
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    const SKIP_HEAD_BYTES: usize = 128;
+    let words = (size - SKIP_HEAD_BYTES) / core::mem::size_of::<u64>();
+    let p = unsafe { vaddr.as_mut_ptr().cast::<u64>().add(SKIP_HEAD_BYTES / 8) };
+    let mut canary_words = 0usize;
+    let mut first_bad_off = usize::MAX;
+    let mut first_bad_val = 0u64;
+    for i in 0..words {
+        let v = unsafe { p.add(i).read_volatile() };
+        if v == POISON_CANARY {
+            canary_words += 1;
+        } else if first_bad_off == usize::MAX {
+            first_bad_off = i * 8;
+            first_bad_val = v;
+        }
+    }
+    if canary_words > 0 && canary_words < words {
+        let n = HITS.fetch_add(1, Ordering::Relaxed);
+        if n < 50 {
+            warn!(
+                "POISON-HIT #{n} frame {paddr:?} size={size:#x}: {canary_words}/{words} canary, first_clobber_off={first_bad_off:#x} val={first_bad_val:#018x}"
+            );
+        }
+    }
+}
+// ===== end poison sentinel =====
+
 fn divide_page(size: usize, page_size: usize) -> usize {
     assert!(size.is_multiple_of(page_size), "unaligned");
     size >> page_size.trailing_zeros()
@@ -1350,6 +1409,19 @@ impl MappingOperation {
         page: &super::objects::PageObject,
         publish: impl FnOnce() -> Result<T, E>,
     ) -> Result<Option<T>, E> {
+        {
+            static WCGB_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            let wcn = WCGB_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if wcn < 2000 {
+                warn!(
+                    "[WCGB] #{:x} self={:p} page={:p} closure={:p}",
+                    wcn,
+                    self,
+                    page,
+                    &publish as *const _ as *const u8
+                );
+            }
+        }
         match &self.kind {
             MappingOperationKind::Cow(cow) => cow.with_current_page_backing(page, publish),
             _ => publish().map(Some),
@@ -1411,6 +1483,32 @@ impl MappingOperation {
         va: VirtAddr,
         page: &Arc<super::objects::PageObject>,
     ) -> StarryResult {
+        {
+            // fix-tlb2 NSPROXY-PROBE (patch3b): handle sanity on the R6 crash
+            // chain, from objdump of the misbehaving build:
+            //   mov 0x10(%r12),%rax -> mov 0x20(%rax),%rcx -> lock incq (%rcx)
+            // r12 ~= &self, so the bad slot is *( *(self+0x10) + 0x20 ).
+            let page_h = Arc::as_ptr(page) as usize;
+            let selfp = self as *const Self as usize;
+            let _discr = unsafe { (selfp.wrapping_add(152) as *const usize).read() };
+            // DWARF: MappingOperationKind discr at self+152; Linear=3/Cow=DEFAULT(none)/Shared=5/File=6
+            // payloads hold INTEGER fields at +8 (CowBackend.page_size=0x1000),
+            // so the chain check only applies to Shared=5/File=6.
+            let skip = true; // [PUBCH] probe DISABLED: the chain offsets encode the R6 crash-context, not a runtime invariant (false-positive flood; see NSPROXY-PANIC-FORENSICS.md 11.5)
+            let k = unsafe { (selfp.wrapping_add(0x10) as *const usize).read() };
+            let k_ok = (0xffff_8000_0000_0000usize..=0xffff_ffff_ffff_0000usize).contains(&k);
+            let slot = if k_ok {
+                unsafe { (k.wrapping_add(0x20) as *const usize).read() }
+            } else {
+                0usize
+            };
+            if !skip && (page_h < 0x10000 || !k_ok || slot < 0x10000) {
+                warn!(
+                    "[PUBCH] BAD handle page={:#x} self={:#x} k10={:#x} slot20={:#x} va={:#x}",
+                    page_h, selfp, k, slot, va.as_usize()
+                );
+            }
+        }
         match &self.kind {
             MappingOperationKind::Cow(cow) => cow.publish_page_object(page),
             MappingOperationKind::File(file) => file.finish_page_publication(va, page),

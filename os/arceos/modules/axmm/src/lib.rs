@@ -13,6 +13,8 @@ mod aspace;
 mod backend;
 mod dma_memory;
 mod error;
+#[cfg(test)]
+mod host_sync;
 mod kernel_alloc;
 mod nc_extent;
 mod nc_pool;

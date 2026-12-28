@@ -59,6 +59,7 @@ pub(super) struct CowRollbackOwner {
 
 impl CowRollbackOwner {
     pub(super) fn complete(self) -> StarryResult {
+        pages_drain(&self.pages);
         if ZeroPage::owns(&self.page) {
             return Ok(());
         }
@@ -73,9 +74,28 @@ impl CowRollbackOwner {
             let mut pages = self.pages.lock_irqsave();
             pages.discard_pending(&self.page)?
         };
-        drop(retired);
+        pages_bury(&self.pages, retired);
         Ok(())
     }
+}
+
+/// Reclaims one operation cycle of deferred index retirement storage.
+/// Destruction runs outside every guard; the drain only swaps pointers.
+fn pages_drain(pages: &Arc<RawSpinLock<CowPageIndex>>) {
+    let graveyard = pages.lock_irqsave().take_graveyard();
+    drop(graveyard);
+}
+
+/// Defers destruction of a retirement to the next safe-point drain.
+fn pages_bury(pages: &Arc<RawSpinLock<CowPageIndex>>, reservation: CowPageIndexReservation) {
+    let overflow = pages.lock_irqsave().bury(reservation);
+    drop(overflow);
+}
+
+/// Defers destruction of a displaced owner the same way.
+fn pages_bury_owner(pages: &Arc<RawSpinLock<CowPageIndex>>, owner: CowPageIndexOwner) {
+    let overflow = pages.lock_irqsave().bury_owner(owner);
+    drop(overflow);
 }
 
 impl CowPageIndexOwner {
@@ -114,6 +134,10 @@ impl CowPageIndexEntry {
             size: page.frame().size(),
             owner: CowPageIndexOwner::Pending(page.clone()),
         }
+    }
+
+    fn replace_owner(&mut self, new: CowPageIndexOwner) -> CowPageIndexOwner {
+        core::mem::replace(&mut self.owner, new)
     }
 
     fn published(page: &Arc<PageObject>) -> Self {
@@ -327,10 +351,12 @@ impl CowBackend {
     }
 
     pub(crate) fn page_object_for_frame(&self, paddr: PhysAddr) -> Option<Arc<PageObject>> {
+        pages_drain(&self.pages);
         self.pages.lock_irqsave().get(paddr)
     }
 
     pub(crate) fn publish_page_object(&self, page: &Arc<PageObject>) -> StarryResult {
+        pages_drain(&self.pages);
         if ZeroPage::owns(page) {
             return Ok(());
         }
@@ -346,11 +372,12 @@ impl CowBackend {
             let mut pages = self.pages.lock_irqsave();
             pages.publish(page)?
         };
-        drop(displaced);
+        pages_bury_owner(&self.pages, displaced);
         Ok(())
     }
 
     pub(crate) fn restore_page_identity(&self, page: &Arc<PageObject>) -> StarryResult {
+        pages_drain(&self.pages);
         if ZeroPage::owns(page) {
             return self
                 .pages
@@ -385,11 +412,14 @@ impl CowBackend {
             };
             // A missing identity may replace storage and expired Weak owners;
             // an existing identity returns its displaced strong/weak owner.
-            // Release both only after the IRQ-saving index guard is gone.
-            drop(reservation);
+            // Release both only after the IRQ-saving index guard is gone —
+            // deferred through the graveyard to the next safe-point drain.
+            pages_bury(&self.pages, reservation);
             match result {
                 Ok(displaced) => {
-                    drop(displaced);
+                    if let Some(displaced) = displaced {
+                        pages_bury_owner(&self.pages, displaced);
+                    }
                     return Ok(());
                 }
                 Err(CowPageIndexInsertError::StaleReservation) => continue,
@@ -563,6 +593,7 @@ impl CowBackend {
     }
 
     fn discard_pending_index_entry(&self, page: &Arc<PageObject>) -> StarryResult {
+        pages_drain(&self.pages);
         if ZeroPage::owns(page) {
             return Ok(());
         }
@@ -578,11 +609,12 @@ impl CowBackend {
             let mut pages = self.pages.lock_irqsave();
             pages.discard_pending(page)?
         };
-        drop(retired);
+        pages_bury(&self.pages, retired);
         Ok(())
     }
 
     fn insert_pending_page(&self, page: &Arc<PageObject>) -> StarryResult {
+        pages_drain(&self.pages);
         loop {
             let capacity = {
                 let pages = self.pages.lock_irqsave();
@@ -595,8 +627,9 @@ impl CowBackend {
             };
             // This owns both replaced storage and expired Weak entries.
             // Neither is allowed to reach its allocator destructor under the
-            // IRQ-saving index guard.
-            drop(reservation);
+            // IRQ-saving index guard, so both are deferred through the
+            // graveyard and only destroyed at the next safe-point drain.
+            pages_bury(&self.pages, reservation);
             match result {
                 Ok(()) => return Ok(()),
                 Err(CowPageIndexInsertError::StaleReservation) => continue,
@@ -1082,15 +1115,57 @@ impl CowBackend {
         vma_flags: MappingFlags,
         pt: &mut PageTable,
     ) -> StarryResult<PreparedPteOwner> {
-        let owner = self.prepare_cow_fault(space_id, vaddr, paddr, leaf_size, vma_flags)?;
+        // Fast path: decide frame exclusivity AND flip the write bit in one
+        // `mapping_graph` critical section.  The previous unlock-to-flip gap
+        // between `prepare_cow_fault`'s `exclusively_mapped_by` and this
+        // function's `protect_page` let a concurrent fork/reap publish or
+        // detach another address space's reverse-mapping key in between, so
+        // two address spaces could hold writable PTEs to one frame
+        // (double-sided single-frame corruption, e.g. bash `& + wait`
+        // clobbering `bgpids`).  When the gate declines, the copy fallback
+        // below is always correct.
+        if leaf_size >= PAGE_SIZE_4K && leaf_size.is_power_of_two() {
+            if let Some(page) = self.page_object_for_frame(paddr) {
+                let zero = ZeroPage::owns(&page);
+                let cached_source = page.frame().provider::<CachedFilePage>();
+                if !zero && cached_source.is_none() {
+                    let flipped = page.try_exclusive_write_flip(space_id, || {
+                        // Preserve the original ordering: publish CPU-written
+                        // bytes before the write-enable becomes visible.
+                        page.prepare_executable_mapping(paddr, leaf_size, vma_flags);
+                        pt.protect_page(vaddr, vma_flags)
+                            .map(|installed| installed == leaf_size)
+                            .unwrap_or(false)
+                    });
+                    if flipped {
+                        let resident_kind = if self.file.is_some()
+                            && vma_flags.contains(MappingFlags::WRITE)
+                        {
+                            Some(RssKind::Anon)
+                        } else {
+                            page.resident_kind()
+                        };
+                        return Ok(PreparedPteOwner::updated(
+                            vaddr,
+                            paddr,
+                            leaf_size,
+                            page.clone(),
+                            resident_kind,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Copy path (shared / zero / cached source / gate declined): unchanged
+        // semantics.  The unlocked `Updated` decision is disabled here because
+        // the gate above already made that decision atomically; re-deciding
+        // without the graph lock would reopen the window just closed.
+        let owner = self.prepare_cow_fault_copy(space_id, vaddr, paddr, leaf_size, vma_flags)?;
         owner
             .page
             .prepare_executable_mapping(owner.paddr, leaf_size, vma_flags);
-        let apply_result = match owner.transition {
-            super::PteOwnerTransition::Updated => pt.protect_page(vaddr, vma_flags),
-            super::PteOwnerTransition::Replaced => pt.remap_page(vaddr, owner.paddr, vma_flags),
-            super::PteOwnerTransition::Installed => return Err(StarryError::BadState),
-        };
+        let apply_result = pt.remap_page(vaddr, owner.paddr, vma_flags);
         match apply_result {
             Ok(installed_size) if installed_size == leaf_size => Ok(owner),
             Ok(_) => {
@@ -1108,6 +1183,11 @@ impl CowBackend {
         }
     }
 
+    /// Batch/populate flow: the PTE write-enable is applied later by the
+    /// outer mutation gate, so the `Updated` decision cannot be fused with
+    /// the flip here and keeps its historical unlocked check.  The single
+    /// fault flow (`handle_cow_fault`) fuses both under
+    /// `PageObject::try_exclusive_write_flip`.
     fn prepare_cow_fault(
         &self,
         space_id: AddressSpaceId,
@@ -1116,18 +1196,55 @@ impl CowBackend {
         leaf_size: usize,
         vma_flags: MappingFlags,
     ) -> StarryResult<PreparedPteOwner> {
+        self.prepare_cow_fault_inner(space_id, vaddr, paddr, leaf_size, vma_flags, true)
+    }
+
+    /// Copy-only variant used by `handle_cow_fault`'s post-gate fallback: the
+    /// atomic gate already decided the `Updated` outcome, so a second unlocked
+    /// exclusivity decision here would reopen the decide/act window.
+    fn prepare_cow_fault_copy(
+        &self,
+        space_id: AddressSpaceId,
+        vaddr: VirtAddr,
+        paddr: PhysAddr,
+        leaf_size: usize,
+        vma_flags: MappingFlags,
+    ) -> StarryResult<PreparedPteOwner> {
+        self.prepare_cow_fault_inner(space_id, vaddr, paddr, leaf_size, vma_flags, false)
+    }
+
+    fn prepare_cow_fault_inner(
+        &self,
+        space_id: AddressSpaceId,
+        vaddr: VirtAddr,
+        paddr: PhysAddr,
+        leaf_size: usize,
+        vma_flags: MappingFlags,
+        allow_exclusive_update: bool,
+    ) -> StarryResult<PreparedPteOwner> {
+        {
+            static COWWP_HITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let h = COWWP_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if h < 32 {
+                warn!("[COWWP] prepare-cow-fault-inner vaddr={:#x} paddr={:#x} hits={}", vaddr, paddr, h + 1);
+            }
+        }
         let page = self
             .page_object_for_frame(paddr)
             .ok_or(StarryError::BadAddress)?;
-        if page.mapping_refs() == 0 {
-            return Err(StarryError::BadState);
-        }
+        // A PTE can outlive a transient/rebuilding reverse-mapping graph during
+        // THP split publication.  In that case do not reject the fault; the
+        // copy path below restores a valid independent page.
         if leaf_size < PAGE_SIZE_4K || !leaf_size.is_power_of_two() {
             return Err(StarryError::BadState);
         }
         let zero = ZeroPage::owns(&page);
         let cached_source = page.frame().provider::<CachedFilePage>();
-        if !zero && cached_source.is_none() && page.exclusively_mapped_by(space_id) {
+        if allow_exclusive_update
+            && !zero
+            && cached_source.is_none()
+            && page.exclusively_mapped_by(space_id)
+        {
             let resident_kind = if self.file.is_some() && vma_flags.contains(MappingFlags::WRITE) {
                 Some(RssKind::Anon)
             } else {
@@ -1163,6 +1280,15 @@ impl CowBackend {
                     return Err(error.into());
                 }
             } else {
+                // copy-pre-sample: read first/last words of source and dest
+                // before the raw copy to detect concurrent source mutation and
+                // cross-domain canary leftovers in the destination frame.
+                static COPY_SAMPLES: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                let src0 = phys_to_virt(paddr);
+                let dst0 = phys_to_virt(new_frame);
+                let src_first = unsafe { src0.as_ptr().cast::<u64>().read_volatile() };
+                let dst_first = unsafe { dst0.as_ptr().cast::<u64>().read_volatile() };
                 // SAFETY: the retained source page stays alive through the copy;
                 // the destination is an unpublished, distinct owned allocation.
                 unsafe {
@@ -1171,6 +1297,20 @@ impl CowBackend {
                         phys_to_virt(new_frame).as_mut_ptr(),
                         leaf_size,
                     );
+                }
+                let src_after = unsafe { src0.as_ptr().cast::<u64>().read_volatile() };
+                if src_first != src_after {
+                    warn!(
+                        "cow-copy-source-changed vaddr={vaddr:?} paddr={paddr:?} first={src_first:#018x} after={src_after:#018x}"
+                    );
+                }
+                if dst_first != 0 {
+                    let n = COPY_SAMPLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if n < 20 {
+                        warn!(
+                            "cow-copy-dst-nonzero #{n} vaddr={vaddr:?} new_frame={new_frame:?} dst_first={dst_first:#018x}"
+                        );
+                    }
                 }
             }
         }

@@ -993,6 +993,37 @@ unsafe impl VmIo for UserMemoryProvider<'_> {
         if buf.is_empty() {
             return Ok(());
         }
+        // WTRACE-nsproxy-panic: owner-accounting for kernel->user writes whose
+        // payload head is zero/small (the observed pointer-corruption signature).
+        // Cross-check: if such a write resolves to a paddr/linear-vaddr that later
+        // holds a corrupted kernel object, the write went through a stale PTE.
+        {
+            static WTRACE_EPOCH: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let mut head: u64 = 0;
+            let hn = if buf.len() < 8 { buf.len() } else { 8 };
+            for hi in 0..hn {
+                head |= (buf[hi] as u64) << (8 * hi);
+            }
+            if head <= 1 {
+                let epoch = WTRACE_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if epoch < 50 {
+                    match self.task.as_thread().proc_data.pin_aspace() {
+                        Ok(pin) => {
+                            let sp = pin.id();
+                            match pin.try_lock() {
+                                Some(g) => match g.translate(VirtAddr::from(start)) {
+                                    Ok(p) => warn!("[WTRACE] #{:x} va={:#x} paddr={:?} space={:?} len={} head={:#x}", epoch, start, p, sp, buf.len(), head),
+                                    Err(_) => warn!("[WTRACE] #{:x} va={:#x} paddr=XLATE_ERR space={:?} len={} head={:#x}", epoch, start, sp, buf.len(), head),
+                                },
+                                None => warn!("[WTRACE] #{:x} va={:#x} paddr=BUSY space={:?} len={} head={:#x}", epoch, start, sp, buf.len(), head),
+                            }
+                        }
+                        Err(_) => warn!("[WTRACE] #{:x} va={:#x} paddr=NOPIN space=NOPIN len={} head={:#x}", epoch, start, buf.len(), head),
+                    }
+                }
+            }
+        }
         UserAccess::<Faultable>::new(start, buf.len(), UserAccessIntent::Write)?
             .copy_to_user(self.task, buf)
     }

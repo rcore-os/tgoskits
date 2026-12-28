@@ -79,11 +79,29 @@ pub enum EvictionResult {
 pub struct TlbRange {
     pub start: VirtAddr,
     pub size: usize,
+    /// Whether this range's bytes can enter the instruction stream (old or
+    /// new executable state). Conservative `true` by default: only sites that
+    /// can prove the range is data-only may clear it, and clearing only
+    /// suppresses the per-CPU instruction-fetch serialization of the flush,
+    /// never the translation invalidation itself.
+    pub exec_related: bool,
 }
 
 impl TlbRange {
     pub fn new(start: VirtAddr, size: usize) -> Option<Self> {
-        VirtAddrRange::try_from_start_size(start, size).map(|_| Self { start, size })
+        VirtAddrRange::try_from_start_size(start, size).map(|_| Self {
+            start,
+            size,
+            exec_related: true,
+        })
+    }
+
+    /// Marks the range data-only (no executable state before or after the
+    /// mutation), allowing the flush path to skip cross-modifying-code
+    /// serialization. Translation invalidation is unaffected.
+    pub fn with_exec_related(mut self, exec_related: bool) -> Self {
+        self.exec_related = exec_related;
+        self
     }
 
     fn overlaps(self, other: Self) -> bool {
