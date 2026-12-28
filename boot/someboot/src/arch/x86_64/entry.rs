@@ -1,5 +1,8 @@
 use super::head::_head;
-use crate::entry::PrimaryCpuInitInfo;
+use crate::{
+    entry::PrimaryCpuInitInfo,
+    handoff::{protocol::HandoffRecord, received},
+};
 
 unsafe extern "C" {
     fn __kernel_code_end();
@@ -10,6 +13,27 @@ pub extern "C" fn kernel_entry() -> ! {
     ax_cpu::interrupt::disable_irqs();
     clear_bss();
     crate::entry::prepare_primary(primary_info(), None);
+    enter_with_boot_state(crate::entry::direct_plan())
+}
+
+/// x86_64 warm-boot receiver reached from `x86_64_warm_entry`.
+///
+/// # Safety
+/// A trusted loader verified relocation and identity mapping for one CPU with
+/// local interrupts masked and `RSP % 16 == 8`. RDI is a valid post-EBS v5
+/// `HandoffRecord` and RSI the ACPI 2 RSDP physical address. The record, stack
+/// and ACPI tables lie in RESERVED ranges and do not overlap the target image
+/// or one another; ACPI data referenced by those ranges is readable and
+/// immutable within the identity mapping, and the stack remains writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn x86_64_warm_entry_rust(pointer: *const HandoffRecord, rsdp: usize) -> ! {
+    ax_cpu::interrupt::disable_irqs();
+    clear_bss();
+    let info = primary_info();
+    // SAFETY: the loader supplies the identity-mapped record and firmware tables.
+    let map = unsafe { received::x86_64::receive(pointer, rsdp, &info) };
+    crate::entry::prepare_primary(info, None);
+    received::restore_inherited_memory_map(&map);
     enter_with_boot_state(crate::entry::direct_plan())
 }
 
