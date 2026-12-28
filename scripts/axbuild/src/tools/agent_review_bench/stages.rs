@@ -1,6 +1,7 @@
 //! Keep review drafts independent. Only the final reviewer sees the drafts.
 //! The plan depends exclusively on the synthetic patch, never the case metadata.
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -68,7 +69,7 @@ pub(super) struct DraftSource {
 impl DraftSource {
     pub fn open(
         root: PathBuf,
-        inputs: &Versions,
+        references: &BTreeMap<String, String>,
         parent: Option<&DraftOrigin>,
     ) -> anyhow::Result<Self> {
         let run: SourceRun = read_json(&root.join("summary.json"))?;
@@ -81,7 +82,7 @@ impl DraftSource {
             "the recorded draft source does not match the requested run"
         );
         ensure!(
-            run.origin.inputs.references == inputs.references,
+            &run.origin.inputs.references == references,
             "reference commits differ from the draft run"
         );
         Ok(Self {
@@ -221,7 +222,7 @@ pub(super) async fn review(
 // a command result. Keep a locator for every opinion, without ranking by votes
 // or consulting the benchmark. The original drafts remain authoritative.
 fn verification_index(drafts: &[ReviewOutput]) -> serde_json::Value {
-    let mut index = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    let mut index = BTreeMap::<&str, Vec<String>>::new();
     for (i, draft) in drafts.iter().enumerate() {
         for (j, finding) in draft.findings.iter().enumerate() {
             index.entry(&finding.path).or_default().push(format!(

@@ -23,6 +23,24 @@ pub(super) struct Versions {
     pub references: BTreeMap<String, String>,
 }
 
+impl Versions {
+    // The full manifest stays attached to the new review. Compare the remaining
+    // set exactly with each source run, so an existing version cannot be replaced.
+    pub fn original_references(
+        &self,
+        additions: &[String],
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        let mut original = self.references.clone();
+        for name in additions {
+            ensure!(
+                original.remove(&name.to_ascii_lowercase()).is_some(),
+                "missing additional reference or duplicate name: {name}"
+            );
+        }
+        Ok(original)
+    }
+}
+
 pub(super) struct Inputs {
     root: TempDir,
     pub skills: PathBuf,

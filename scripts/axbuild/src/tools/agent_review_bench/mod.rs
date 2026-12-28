@@ -76,6 +76,9 @@ pub(crate) struct RunArgs {
     /// Reuse all three checks added to the specified original drafts
     #[arg(long, requires_all = ["drafts_from", "cross_check"], value_name = "RUN_DIR")]
     checks_from: Option<PathBuf>,
+    /// Explicitly add a named reference absent from frozen inputs, without replacing any
+    #[arg(long = "additional-ref", requires = "drafts_from", value_name = "NAME")]
+    additional_refs: Vec<String>,
     /// Timeout for each reviewer or grader invocation
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
     timeout_secs: u64,
@@ -266,10 +269,11 @@ async fn run_cases_with_runner(
         options.clone()
     };
     let inputs = Inputs::prepare(workspace_root, args.skills_rev.as_deref())?;
+    let original_refs = inputs.versions.original_references(&args.additional_refs)?;
     let source = args
         .drafts_from
         .as_ref()
-        .map(|path| stages::DraftSource::open(workspace_root.join(path), &inputs.versions, None))
+        .map(|path| stages::DraftSource::open(workspace_root.join(path), &original_refs, None))
         .transpose()?;
     let checks = args
         .checks_from
@@ -280,7 +284,7 @@ async fn run_cases_with_runner(
                 .context("--checks-from requires --drafts-from")?;
             stages::DraftSource::open(
                 workspace_root.join(path),
-                &inputs.versions,
+                &original_refs,
                 Some(&original.origin),
             )
         })
@@ -896,11 +900,25 @@ mod tests {
             .unwrap_err();
         assert!(format!("{error:#}").contains("missing additional reference"));
         let mut versions = Inputs::prepare(root, None).unwrap().versions;
-        assert!(stages::DraftSource::open(replay, &versions, None).is_err());
+        assert!(stages::DraftSource::open(replay, &versions.references, None).is_err());
         versions
             .references
             .insert("linux".into(), case.head.clone());
-        assert!(stages::DraftSource::open(output, &versions, None).is_err());
+        assert!(stages::DraftSource::open(output.clone(), &versions.references, None).is_err());
+        let additional = ["LINUX".to_owned()];
+        let original = versions.original_references(&additional).unwrap();
+        stages::DraftSource::open(output.clone(), &original, None).unwrap();
+        assert_eq!(versions.references["linux"], case.head);
+        assert!(
+            versions
+                .original_references(&["linux".into(), "LINUX".into()])
+                .is_err()
+        );
+        versions
+            .references
+            .insert("other".into(), case.base.clone());
+        let undeclared = versions.original_references(&additional).unwrap();
+        assert!(stages::DraftSource::open(output, &undeclared, None).is_err());
         let plan = artifacts.join("stages/plan.json");
         fs::write(&plan, "[]").unwrap();
         args.output = Some(root.join("different-plan"));
@@ -998,6 +1016,7 @@ mod tests {
             cross_check: false,
             drafts_from: None,
             checks_from: None,
+            additional_refs: Vec::new(),
             timeout_secs: 30,
             min_recall: None,
             min_blocking_recall: None,
