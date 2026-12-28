@@ -57,6 +57,8 @@ Environment (set by the generic runner):
 
 import base64
 import json
+import runpy
+from pathlib import Path
 import os
 import re
 import select
@@ -67,13 +69,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+EVENT_PROGRESS = runpy.run_path(str(
+    Path(__file__).resolve().parents[2] / "common/event_progress.py"
+))
+
 BASE = os.environ.get("AXVISOR_HTTP_BASE", "http://127.0.0.1:8080").rstrip("/")
 CONNECT_TIMEOUT = float(os.environ.get("AXVISOR_HTTP_CONNECT_TIMEOUT", "120"))
 REQUEST_TIMEOUT = float(os.environ.get("AXVISOR_HTTP_REQUEST_TIMEOUT", "5"))
 # Deadline for VM state transitions (guest entry, delete): well below the case
 # `timeout` so a stuck transition fails on the probe, not on QEMU.
 POLL_DEADLINE = 120.0
-POLL_INTERVAL = 1.0
+POLL_INTERVAL = EVENT_PROGRESS["RECHECK_INTERVAL"]
 # The event watcher samples the registry every 250ms, so a frame takes a moment.
 EVENT_TIMEOUT = 60.0
 # The guest fixture boots a Linux kernel and a BusyBox initramfs; its shell
@@ -97,6 +103,8 @@ GUEST_INPUT_REJECTED = b"is not running; input was dropped"
 # value cannot appear in the command text, so seeing it proves the guest ran it.
 GUEST_ISOLATION_COMMAND = b"echo $((222*222))\r"
 GUEST_ISOLATION_RESULT = b"49284"
+GUEST_BARRIER_COMMAND = b"echo $((333*333))\r"
+GUEST_BARRIER_RESULT = b"110889"
 
 # The builtin guest (`linux-virtio-blk-fs.toml` in the shared config library),
 # indexed at build time and created on the first HTTP start request.
@@ -166,7 +174,7 @@ def asset_references(payload):
     return found
 
 
-def request(method, path, body=None):
+def _request(method, path, body=None):
     """One HTTP request; returns (status, parsed JSON or None).
 
     The control plane has no authentication, so no request carries an
@@ -196,6 +204,13 @@ def request(method, path, body=None):
     if not raw:
         return status, None
     return status, json.loads(raw.decode("utf-8"))
+
+
+def request(method, path, body=None):
+    return EVENT_PROGRESS["advance"](
+        _request, lambda: expect_upgrade("/ws/events", 101),
+        receive_text, method, path, body, budget=POLL_DEADLINE,
+    )
 
 
 def get(path, label):
@@ -290,22 +305,35 @@ class WebSocket:
         return output
 
     def recv_frame(self, deadline=None):
-        first, second = self.recv_exact(2, deadline)
-        opcode = first & 0x0F
-        length = second & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self.recv_exact(2, deadline))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self.recv_exact(8, deadline))[0]
-        if second & 0x80:
-            mask = self.recv_exact(4, deadline)
-            payload = bytes(
-                byte ^ mask[index % 4]
-                for index, byte in enumerate(self.recv_exact(length, deadline))
-            )
-        else:
-            payload = self.recv_exact(length, deadline)
-        return opcode, payload
+        consumed = []
+
+        def take(length):
+            chunk = self.recv_exact(length, deadline)
+            consumed.append(chunk)
+            return chunk
+
+        try:
+            first, second = take(2)
+            opcode = first & 0x0F
+            length = second & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", take(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", take(8))[0]
+            if second & 0x80:
+                mask = take(4)
+                payload = bytes(
+                    byte ^ mask[index % 4]
+                    for index, byte in enumerate(take(length))
+                )
+            else:
+                payload = take(length)
+            return opcode, payload
+        except TimeoutError:
+            # A short event wait may expire inside a frame. Restore its prefix
+            # so the next read resumes this frame, not a payload as a header.
+            self.buffered = b"".join(consumed) + self.buffered
+            raise
 
     def send_binary(self, payload):
         mask = os.urandom(4)
@@ -364,11 +392,11 @@ def receive_text(websocket, deadline):
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise AssertionError("no event frame arrived before the deadline")
+            raise TimeoutError("no event frame arrived before the deadline")
         if not websocket.buffered:
             ready, _, _ = select.select([websocket.stream], [], [], remaining)
             if not ready:
-                raise AssertionError("no event frame arrived before the deadline")
+                raise TimeoutError("no event frame arrived before the deadline")
         opcode, payload = websocket.recv_frame(deadline)
         if opcode == 1:
             return json.loads(payload.decode("utf-8"))
@@ -408,7 +436,7 @@ def receive_until_prompt(websocket, timeout=REQUEST_TIMEOUT):
     while not re.search(rb"axvisor:[^\r\n]*\$ ", output):
         if time.monotonic() >= deadline:
             raise AssertionError("management shell prompt never arrived: %r" % (output[-200:],))
-        opcode, payload = websocket.recv_frame()
+        opcode, payload = websocket.recv_frame(deadline)
         if opcode in (1, 2):
             output += payload
             continue
@@ -443,10 +471,11 @@ def receive_some(websocket, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise AssertionError("no console output arrived before the deadline")
-        ready, _, _ = select.select([websocket.stream], [], [], remaining)
-        if not ready:
-            continue
-        opcode, payload = websocket.recv_frame()
+        if not websocket.buffered:
+            ready, _, _ = select.select([websocket.stream], [], [], remaining)
+            if not ready:
+                continue
+        opcode, payload = websocket.recv_frame(deadline)
         if opcode == 8:
             raise AssertionError("the console closed before the output arrived")
         if opcode not in (1, 2):
@@ -454,22 +483,6 @@ def receive_some(websocket, deadline):
         if TERMINAL_STATUS_QUERY in payload:
             websocket.send_binary(TERMINAL_STATUS_REPLY)
         return payload
-
-
-def drain_available(websocket, seconds):
-    """Everything that arrives within `seconds`; an idle lane returns b""."""
-    out = b""
-    deadline = time.monotonic() + seconds
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return out
-        ready, _, _ = select.select([websocket.stream], [], [], remaining)
-        if not ready:
-            return out
-        opcode, payload = websocket.recv_frame()
-        if opcode in (1, 2):
-            out += payload
 
 
 def receive_output_until(websocket, marker, deadline, label):
@@ -859,16 +872,26 @@ def check_lifecycle(events):
         time.monotonic() + GUEST_BOOT_DEADLINE,
         "guest ran a second command with the management lane attached",
     )
-    stray = drain_available(shell, 2.0)
-    if GUEST_ISOLATION_RESULT in stray:
-        raise AssertionError("guest output leaked into the management lane: %r" % (stray[-200:],))
+    # Complete a command on each destination after observing the source's
+    # output. FIFO lane output puts any misrouted bytes before that reply;
+    # silence for a fixed duration is not an isolation postcondition.
     shell.send_binary(b"vm list\r")
-    receive_output_until(
-        shell, b"VM ID", time.monotonic() + REQUEST_TIMEOUT * 3, "management lane lists VMs"
+    stray = receive_until_prompt(shell, timeout=REQUEST_TIMEOUT * 3)
+    if (GUEST_ISOLATION_RESULT in stray
+            or b"[Axvisor browser console dropped " in stray):
+        raise AssertionError("guest output leaked or console bytes dropped: %r" % (stray[-200:],))
+    if b"VM ID" not in stray:
+        raise AssertionError("management lane did not list VMs: %r" % (stray[-200:],))
+    guest.send_binary(GUEST_BARRIER_COMMAND)
+    stray = receive_output_until(
+        guest,
+        GUEST_BARRIER_RESULT,
+        time.monotonic() + GUEST_BOOT_DEADLINE,
+        "guest reply after management output",
     )
-    stray = drain_available(guest, 2.0)
-    if b"VM ID" in stray or b"linux-web-ui" in stray:
-        raise AssertionError("management output leaked into the guest lane: %r" % (stray[-200:],))
+    if (b"VM ID" in stray or b"linux-web-ui" in stray
+            or b"[Axvisor browser console dropped " in stray):
+        raise AssertionError("management output leaked or console bytes dropped: %r" % (stray[-200:],))
     shell.close()
     print("  web-ui probe: management and guest lanes carry separate streams")
 

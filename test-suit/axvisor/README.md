@@ -72,22 +72,22 @@ cargo xtask axvisor test board --list
 cargo xtask axvisor app qemu --app-root apps/suite/axvisor --group qemu --arch aarch64 --list
 ```
 
-`--list`表示可以发现的启动组，不表示进入CI或已经通过。自动范围以`.github/ci/checks/axvisor.toml`为准；夜间仍由`axvisor-nightly.toml`选择`apps/axvisor`，性能仍由`benchmarks.toml`选择原入口。
+`--list`表示可以发现的启动组，不表示进入CI或已经通过。自动范围以`.github/ci/checks/axvisor.toml`为准；夜间由`axvisor-nightly.toml`选择`apps/axvisor`应用与`qemu/aarch64/ivshmem-mesh`用例，性能仍由`benchmarks.toml`选择原入口。
 
 | normal QEMU | 启动组总数 | 主CI启动组 |
 | --- | ---: | ---: |
-| AArch64 | 7 | 7 |
+| AArch64 | 9 | 8 |
 | RISC-V | 1 | 1 |
 | LoongArch | 1 | 1 |
 | Intel VMX | 3 | 3 |
 | AMD SVM | 2 | 2 |
-| 合计 | 14 | 14 |
+| 合计 | 16 | 15 |
 
 AArch64 `memory-web`以一次SMP1无盘启动承接原`qemu-host-initramfs`及`web-ui-diskless`两项检查；原90秒日志期限和180秒probe预算保留，整组270秒。`--test-case qemu/aarch64/memory-web`执行整组；追加`/memory-root`或`/dashboard`可单独选择其中一项，同时选择两项仍只启动一次。具体分组、单项命令和不能合并的边界见[qemu/README.md](qemu/README.md)。
 
-AArch64 `ivshmem-mesh` 让 99 台 ArceOS 客户机通过 ivshmem 完成 Message V1 全互联；`ivshmem-mix` 覆盖 ArceOS、Linux、StarryOS 和 Zephyr 四端协议，后三端从既有 `qemu-aarch64` managed image bundle 的 `ivshmem-mix/` 子树启动；`ivshmem-smoke` 从当前 checkout 构建 publisher 和 subscriber，验证双端 48 字节消息交换。各项的完整边界和运行输入见[qemu/README.md](qemu/README.md)。
+AArch64 `ivshmem-mesh` 让 99 台 ArceOS 客户机通过 ivshmem 完成 Message V1 全互联；`ivshmem-mix` 覆盖 ArceOS、Linux、StarryOS 和 Zephyr 四端协议，后三端从既有 `qemu-aarch64` managed image bundle 的 `ivshmem-mix/` 子树启动；`ivshmem-smoke` 从当前 checkout 构建 publisher 和 subscriber，验证双端 48 字节消息交换。`ivshmem-mesh` 证明 99 台规模下的全互联压力，协议与适配器正确性由 `ivshmem-mix` 的四端组合和 `ivshmem-smoke` 的源码双端证明，mesh 不替代这两项。各项的完整边界和运行输入见[qemu/README.md](qemu/README.md)。
 
-当前 AArch64 HTTP control-plane、`ivshmem-mesh`、`ivshmem-mix` 和 `ivshmem-smoke` 同属主 CI 的 `test-axvisor-aarch64-qemu-http-ivshmem` 作业；RISC-V `smoke/smp-ipi` 和 `manual` 下的两个三 ArceOS 控制台变体仍保持手动。
+当前 AArch64 HTTP control-plane、`ivshmem-mix` 和 `ivshmem-smoke` 同属主 CI 的 `test-axvisor-aarch64-qemu-smoke-axtest` 合并作业；`ivshmem-mesh` 改由夜间清单 `axvisor-nightly.toml` 的 `test-axvisor-aarch64-qemu-ivshmem-mesh` 作业运行，仍可用 `cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-mesh` 手动执行。RISC-V `smoke/smp-ipi` 和 `manual` 下的两个三 ArceOS 控制台变体仍保持手动。
 
 板卡保留13个normal入口，其中8个进入主CI：OrangePi的三客机、两个单客机机器人、两个UART6双客机，以及ASUS、ROC、Phytium各一项。其余普通Linux/Starry启动、24客机网络、Rock4D、RDK-S100保持原未登记状态。两个perf30变体与virtcpufreq模板已整合到`apps/suite/axvisor/board/orangepi-5-plus/robot-linux-perf30`，不再由本目录发现，也未新增自动登记。`board --list`另兼容展示3个性能目录入口，不应将它们重复计入本目录CI。
 

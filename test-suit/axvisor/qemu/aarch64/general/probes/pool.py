@@ -72,6 +72,8 @@ serve, and the event frames must follow the create/remove cycle.
 
 import base64
 import json
+import runpy
+from pathlib import Path
 import os
 import re
 import select
@@ -84,6 +86,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+EVENT_PROGRESS = runpy.run_path(str(
+    Path(__file__).resolve().parents[3] / "common/event_progress.py"
+))
+
 BASE = os.environ.get("AXVISOR_HTTP_BASE", "http://127.0.0.1:8080").rstrip("/")
 CASE_DIR = os.environ.get(
     "AXVISOR_HTTP_CASE_DIR", os.path.dirname(os.path.abspath(__file__))
@@ -93,7 +99,7 @@ REQUEST_TIMEOUT = float(os.environ.get("AXVISOR_HTTP_REQUEST_TIMEOUT", "5"))
 # Deadline for VM state transitions (boot, delete): stays well below the case
 # `timeout` (600s) so a stuck transition fails on the probe, not on QEMU.
 POLL_DEADLINE = 120.0
-POLL_INTERVAL = 1.0
+POLL_INTERVAL = EVENT_PROGRESS["RECHECK_INTERVAL"]
 # The event watcher samples the registry every 250ms, so a frame can take a
 # moment to arrive; this is far above that and only bounds a broken channel.
 EVENT_TIMEOUT = 60.0
@@ -137,7 +143,7 @@ memory_regions = [{{ gpa = 0x8000_0000, size = 0x1000000 }}]
 """
 
 
-def request(method, path, body=None):
+def _request(method, path, body=None):
     """One HTTP request; returns (status, parsed JSON or None).
 
     The control plane has no authentication, so no request carries an
@@ -170,6 +176,13 @@ def request(method, path, body=None):
     if not raw:
         return status, None
     return status, json.loads(raw.decode("utf-8"))
+
+
+def request(method, path, body=None):
+    return EVENT_PROGRESS["advance"](
+        _request, lambda: open_websocket("/ws/events"),
+        read_json_frame, method, path, body, budget=POLL_DEADLINE,
+    )
 
 
 def get(path, label):
@@ -515,22 +528,35 @@ class WebSocket:
         return output
 
     def recv_frame(self, deadline):
-        first, second = self.recv_exact(2, deadline)
-        opcode = first & 0x0F
-        length = second & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self.recv_exact(2, deadline))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self.recv_exact(8, deadline))[0]
-        if second & 0x80:
-            mask = self.recv_exact(4, deadline)
-            payload = bytes(
-                byte ^ mask[index % 4]
-                for index, byte in enumerate(self.recv_exact(length, deadline))
-            )
-        else:
-            payload = self.recv_exact(length, deadline)
-        return opcode, payload
+        consumed = []
+
+        def take(length):
+            chunk = self.recv_exact(length, deadline)
+            consumed.append(chunk)
+            return chunk
+
+        try:
+            first, second = take(2)
+            opcode = first & 0x0F
+            length = second & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", take(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", take(8))[0]
+            if second & 0x80:
+                mask = take(4)
+                payload = bytes(
+                    byte ^ mask[index % 4]
+                    for index, byte in enumerate(take(length))
+                )
+            else:
+                payload = take(length)
+            return opcode, payload
+        except TimeoutError:
+            # A short event wait may expire inside a frame. Restore its prefix
+            # so the next read resumes this frame, not a payload as a header.
+            self.buffered = b"".join(consumed) + self.buffered
+            raise
 
     def send_binary(self, payload):
         # The cleanup command fits in a short WebSocket frame.
@@ -620,27 +646,10 @@ def vm_status(body):
 
 
 def poll_vm_status(vm_id, expected):
-    """Poll `GET /api/vms/{id}` until it reports `expected`.
-
-    `start` waits for the lifecycle operation to complete, and the running state
-    is still observed through the detail endpoint. A transition that never
-    arrives fails on the poll deadline.
-    """
-    start = time.monotonic()
-    last = None
-    while True:
-        if time.monotonic() - start > POLL_DEADLINE:
-            raise AssertionError(
-                "VM[%d] never reached %s within %.0fs (last %r)"
-                % (vm_id, expected, POLL_DEADLINE, last)
-            )
-        status, body = get("/api/vms/%d" % vm_id, "VM[%d] detail" % vm_id)
-        if status == 200:
-            last = vm_status(body)
-            if last == expected:
-                print("  pool http probe: VM[%d] -> status %s" % (vm_id, expected))
-                return body
-        time.sleep(POLL_INTERVAL)
+    """Recheck authoritative state, including a lost action response."""
+    return EVENT_PROGRESS["wait_state"](
+        _request, vm_id, expected, time.monotonic() + POLL_DEADLINE
+    )
 
 
 def check_guest_ran(vm_id):
@@ -717,21 +726,10 @@ def close_vm(vm_id):
 
 
 def poll_vm_gone(vm_id):
-    """Poll `GET /api/vms/{id}` until it returns 404."""
-    start = time.monotonic()
-    last = None
-    while True:
-        if time.monotonic() - start > POLL_DEADLINE:
-            raise AssertionError(
-                "VM[%d] was still registered within %.0fs (last status %r)"
-                % (vm_id, POLL_DEADLINE, last)
-            )
-        status, _ = get("/api/vms/%d" % vm_id, "VM[%d] detail" % vm_id)
-        if status == 404:
-            print("  pool http probe: GET /api/vms/%d after delete -> 404" % vm_id)
-            return
-        last = status
-        time.sleep(POLL_INTERVAL)
+    """A removed notification is not proof until REST returns 404."""
+    return EVENT_PROGRESS["wait_state"](
+        _request, vm_id, None, time.monotonic() + POLL_DEADLINE
+    )
 
 
 def list_report(label, *, retry=True):
@@ -984,7 +982,7 @@ def cleanup_pool(shell, owns_registry_ids):
                 errors.append("list registry before cleanup: %s" % exc)
                 registered = {}
             for vm_id in sorted(owned_ids.intersection(registered)):
-                status, _ = request("DELETE", f"/api/vms/{vm_id}")
+                status, _ = _request("DELETE", f"/api/vms/{vm_id}")
                 if status not in (204, 404):
                     errors.append("DELETE /api/vms/%d returned %d" % (vm_id, status))
 

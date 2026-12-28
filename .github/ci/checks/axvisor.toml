@@ -17,7 +17,7 @@ command = '''
 status=0
 echo "==> axvisor aarch64 QEMU suites (general, guest devices, web, HTTP, IVSHMEM)"
 cargo xtask axvisor test qemu --arch aarch64 \
-  --test-case qemu/aarch64/general,qemu/aarch64/virtio-blk-test,qemu/aarch64/virtio-net-peer-vcpus,qemu/aarch64/pci-memory-test,qemu/aarch64/memory-web,qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-smoke,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix || status=1
+  --test-case qemu/aarch64/general,qemu/aarch64/virtio-blk-test,qemu/aarch64/virtio-net-peer-vcpus,qemu/aarch64/pci-memory-test,qemu/aarch64/memory-web,qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-smoke,qemu/aarch64/ivshmem-mix || status=1
 echo "==> axvisor aarch64 axtest"
 cargo xtask ktest qemu -p axvisor --test axtest --arch aarch64 \
   --config os/axvisor/tests/build-memory-root-aarch64.toml \
@@ -35,6 +35,9 @@ exit "$status"
 '''
 
 [[check.suite]]
+# The 99-peer `qemu/aarch64/ivshmem-mesh` case is registered by the nightly
+# manifest `axvisor-nightly.toml`; it stays runnable by hand with the same
+# `cargo xtask axvisor test qemu --arch aarch64 --test-case` selector.
 kind = "axvisor-qemu"
 arch = "aarch64"
 cases = [
@@ -45,7 +48,6 @@ cases = [
   "qemu/aarch64/memory-web",
   "qemu/aarch64/http-control-plane",
   "qemu/aarch64/ivshmem-smoke",
-  "qemu/aarch64/ivshmem-mesh",
   "qemu/aarch64/ivshmem-mix",
 ]
 

@@ -56,8 +56,9 @@ identity。该行随后使用同一份 `test-suit/starryos/qemu/standard/build-a
 AxVisor 在下一窗口开始前完成当前 owner 的收尾，即使失败的是 prerequisite；检查或收尾
 任一失败都会停止本次启动的后续成员。
 
-AxVisor 功能夜测关闭矩阵 fail-fast，GICv2、GICv3 压力测试以及原生 StarryOS、
-AxVisor+StarryOS、AxVisor+Linux 真机器人场景各使用独立矩阵行。每行有自己的
+AxVisor 功能夜测关闭矩阵 fail-fast，GICv2、GICv3 压力测试、99 台 `ivshmem-mesh`
+QEMU 场景以及原生 StarryOS、AxVisor+StarryOS、AxVisor+Linux 真机器人场景各使用
+独立矩阵行。每行有自己的
 超时、日志和结果；一个场景失败或超时不会取消其他场景。板卡服务按租约分配实体板，
 资源不足时等待可用资源，不代表必须并行操作同一块板。最终 Nightly Result 仍要求
 全部检查成功，失败不会被转为通过。

@@ -31,6 +31,21 @@ kind = "axvisor-qemu"
 arch = "aarch64"
 cases = ["qemu-timer-stress/gicv3-timer-stress"]
 
+[[check]]
+id = "test-axvisor-aarch64-qemu-ivshmem-mesh"
+impact_targets = ["axvisor:aarch64"]
+name = "QEMU aarch64 · IVSHMEM 99-peer mesh"
+# The case boots 99 ArceOS guests and declares `timeout = 1800` in its own
+# `qemu-aarch64.toml`, so the job budget must cover that QEMU deadline plus
+# checkout, the host and guest builds and the generated VM manifests.
+timeout_minutes = 90
+command = "cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-mesh"
+
+[[check.suite]]
+kind = "axvisor-qemu"
+arch = "aarch64"
+cases = ["qemu/aarch64/ivshmem-mesh"]
+
 # 暂时禁用 BallPick-Robot 两项板卡测试：当前自托管 nightly 缺少可独占分配的板卡资源，
 # 跟踪：https://github.com/rcore-os/tgoskits/issues/2676
 

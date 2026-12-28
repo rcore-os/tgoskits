@@ -128,12 +128,18 @@ the disk root after the host initramfs has been detached and released.
 """
 
 import json
+import runpy
+from pathlib import Path
 import re
 import os
 import sys
 import time
 import urllib.error
 import urllib.request
+
+EVENT_PROGRESS = runpy.run_path(str(
+    Path(__file__).resolve().parents[3] / "common/event_progress.py"
+))
 
 BASE = os.environ.get("AXVISOR_HTTP_BASE", "http://127.0.0.1:8080").rstrip("/")
 CASE_DIR = os.environ.get(
@@ -151,10 +157,10 @@ COMPLETION_TIMEOUT = float(
 # below the case `timeout` (600s) so a stuck transition fails on the probe, not
 # on the QEMU timeout.
 POLL_DEADLINE = 120.0
-POLL_INTERVAL = 1.0
+POLL_INTERVAL = EVENT_PROGRESS["RECHECK_INTERVAL"]
 
 
-def request(method, path, body=None, timeout=None):
+def _request(method, path, body=None, timeout=None):
     """One HTTP request; returns (status, parsed JSON or None).
 
     The control plane has no authentication: no request carries an
@@ -205,6 +211,21 @@ def request(method, path, body=None, timeout=None):
     if not raw:
         return status, None
     return status, json.loads(raw.decode("utf-8"))
+
+
+# Reuse the existing dashboard frame reader rather than maintain a third
+# event protocol implementation. Loading by __file__ also works outside cwd.
+EVENT_CLIENT = runpy.run_path(str(
+    Path(__file__).resolve().parents[3] / "common/web-ui/http_probe.py"
+))
+
+
+def request(method, path, body=None, timeout=None):
+    return EVENT_PROGRESS["advance"](
+        _request, lambda: EVENT_CLIENT["expect_upgrade"]("/ws/events", 101),
+        EVENT_CLIENT["receive_text"], method, path, body,
+        timeout=timeout, budget=POLL_DEADLINE,
+    )
 
 
 def request_status(method, path):
@@ -824,41 +845,17 @@ def poll_ready():
 
 
 def poll_vm_status(vm_id, expected):
-    """Poll `GET /api/vms/{id}` until its status equals `expected`."""
-    start = time.monotonic()
-    while True:
-        if time.monotonic() - start > POLL_DEADLINE:
-            raise AssertionError(
-                "VM[%d] never became %s within %.0fs" % (vm_id, expected, POLL_DEADLINE)
-            )
-        try:
-            status, body = request("GET", "/api/vms/%d" % vm_id)
-            if status == 200 and vm_status(body) == expected:
-                print("  http probe: VM[%d] -> %s" % (vm_id, expected))
-                return
-        except (RuntimeError, AssertionError):
-            # A non-200 or transport error during a transition (e.g. the VM is
-            # being torn down) is transient; keep polling until the deadline.
-            pass
-        time.sleep(POLL_INTERVAL)
+    """Recheck authoritative state, including a lost action response."""
+    return EVENT_PROGRESS["wait_state"](
+        _request, vm_id, expected, time.monotonic() + POLL_DEADLINE
+    )
 
 
 def poll_vm_gone(vm_id):
-    """Poll `GET /api/vms/{id}` until it returns 404 (the VM was deleted)."""
-    start = time.monotonic()
-    while True:
-        if time.monotonic() - start > POLL_DEADLINE:
-            raise AssertionError(
-                "VM[%d] never disappeared within %.0fs" % (vm_id, POLL_DEADLINE)
-            )
-        try:
-            status, _ = request("GET", "/api/vms/%d" % vm_id)
-            if status == 404:
-                print("  http probe: VM[%d] -> gone" % vm_id)
-                return
-        except RuntimeError:
-            pass
-        time.sleep(POLL_INTERVAL)
+    """A removed notification is not proof until REST returns 404."""
+    return EVENT_PROGRESS["wait_state"](
+        _request, vm_id, None, time.monotonic() + POLL_DEADLINE
+    )
 
 
 def main():

@@ -19,6 +19,8 @@ every enabled check in that manifest without changed-file filtering. The
 currently enabled checks cover:
 
 - AArch64 GICv2/GICv3 timer stress.
+- AArch64 `qemu/aarch64/ivshmem-mesh`, the 99 ArceOS peer mesh with its own
+  1800 s QEMU deadline.
 - Robot USB tests on native StarryOS and the AxVisor
   [StarryOS](board/orangepi-5-plus/robot-real-starry/README.md) and
   [Linux](board/orangepi-5-plus/robot-real-linux/README.md) guest board suites.
@@ -40,7 +42,9 @@ run through `.github/workflows/benchmarks.yml`. This is not a claim that every
 AxVisor feature or every test-suit directory has a corresponding nightly test.
 
 Nightly board suites under `test-suit/axvisor` run through
-`cargo xtask axvisor test board`. Nightly applications under
+`cargo xtask axvisor test board`. Nightly QEMU cases under
+`test-suit/axvisor/qemu/<arch>/...` run through
+`cargo xtask axvisor test qemu`. Nightly applications under
 `apps/axvisor/<group>/...` run through `cargo xtask axvisor app`.
 Use `app list` to list board and QEMU applications.
 
@@ -59,7 +63,11 @@ shell commands in the board suite or application configuration.
 Default CI runs the functional `axvisor.toml` checks. The GICv2/GICv3 timer
 stress, OrangePi Linux PCI network ping and OrangePi virtio-net peer were split
 into `axvisor-nightly.toml`. The latter two checks are temporarily disabled;
-actual coverage follows the enabled checks in the manifest. The manifest file
+actual coverage follows the enabled checks in the manifest. The 99-peer
+`qemu/aarch64/ivshmem-mesh` case also moved from the default AArch64 QEMU check
+to `axvisor-nightly.toml`; it keeps its own nightly check and stays runnable by
+hand with `cargo xtask axvisor test qemu --arch aarch64 --test-case
+qemu/aarch64/ivshmem-mesh`. The manifest file
 name is the only authority for automatic nightly semantics, so individual
 checks no longer declare `nightly_only`. Ordinary CI excludes the nightly
 manifest for PRs, pushes and manual runs, even if the change precisely selects
