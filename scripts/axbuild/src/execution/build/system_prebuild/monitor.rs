@@ -146,10 +146,7 @@ fn contains_bytes(output: &[u8], marker: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        process::{Command, Stdio},
-        time::{Duration, Instant},
-    };
+    use std::process::{Command, Stdio};
 
     use super::*;
 
@@ -167,19 +164,23 @@ mod tests {
         let mut success = Command::new("sh");
         success.args([
             "-c",
-            &format!("printf '%s' {PREBUILD_PASSED_MARKER}; sleep 10"),
+            &format!("printf '%s' {PREBUILD_PASSED_MARKER}; read -r done"),
         ]);
-        success.stdout(Stdio::piped()).stderr(Stdio::null());
-        let started = Instant::now();
+        success
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         monitor_prebuild_process(success, Path::new("successful-prebuild"), None, false).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
 
         let mut failure = Command::new("sh");
         failure.args([
             "-c",
-            &format!("printf '%s' {PREBUILD_FAILED_MARKER}; sleep 10"),
+            &format!("printf '%s' {PREBUILD_FAILED_MARKER}; read -r done"),
         ]);
-        failure.stdout(Stdio::piped()).stderr(Stdio::null());
+        failure
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         let error = monitor_prebuild_process(failure, Path::new("failed-prebuild"), None, false)
             .unwrap_err();
         assert!(error.to_string().contains("prebuild.sh failed"));
@@ -188,7 +189,8 @@ mod tests {
     #[test]
     fn cleanup_stops_running_child() {
         let mut child = Command::new("sh")
-            .args(["-c", "exec sleep 30"])
+            .args(["-c", "read -r done"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

@@ -2779,8 +2779,11 @@ mod tests {
 
             let dev_addr = dev as usize;
             let hw = Arc::clone(&fx.hw);
+            let waiting = crate::compat::drm::test_support::observe_next_wait();
             let worker = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                waiting
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
                 hw.counter.store(2, Ordering::SeqCst);
                 drm_handle_vblank(dev_addr as *mut DrmDevice, 0);
             });
@@ -2797,6 +2800,7 @@ mod tests {
 
     #[test]
     fn wait_vblank_ioctl_times_out_with_ebusy() {
+        let _clock = crate::compat::drm::test_support::advance_on_timeout();
         let mut fx = Fixture::new(1);
         let dev = fx.dev();
         // SAFETY: Calls `drm_wait_vblank_ioctl` with future target sequence on fixture and verifies timeout returns -EBUSY.

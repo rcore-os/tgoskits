@@ -26,6 +26,8 @@ fn test_mkdir<B: BlockIo + rsext4::Clock>(
     mkdir(device, fs, path)
 }
 
+const TEST_DEVICE_BYTES: usize = 24 * 1024 * 1024;
+
 /// In-memory block device used by directory tests.
 struct MockBlockDevice {
     data: Vec<u8>,
@@ -105,7 +107,7 @@ mod directory_functional_tests {
 
     #[test]
     fn directory_rename_traverses_indexed_parent_dotdot() {
-        let device = MockBlockDevice::new(64 * 1024 * 1024);
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
         mkfs(&mut jbd2_dev).expect("mkfs failed");
         let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
@@ -192,7 +194,7 @@ mod directory_functional_tests {
     fn indexed_directory_growth_accounts_for_extent_tree_blocks() {
         use rsext4::extents_tree::{ExtentNode, ExtentTree};
 
-        let device = MockBlockDevice::new(64 * 1024 * 1024);
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut journal = Jbd2Dev::initial_jbd2dev(0, device, true);
         mkfs(&mut journal).expect("format directory accounting fixture");
         let mut fs = Ext4FileSystem::mount(&mut journal).expect("mount accounting fixture");
@@ -247,7 +249,7 @@ mod directory_functional_tests {
 
     #[test]
     fn indexed_directory_link_count_uses_dir_nlink_sentinel_at_linux_limit() {
-        let device = MockBlockDevice::new(100 * 1024 * 1024);
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
         mkfs(&mut jbd2_dev).expect("mkfs failed");
         let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
@@ -264,7 +266,7 @@ mod directory_functional_tests {
 
     #[test]
     fn directory_link_limit_without_dir_nlink_fails_before_allocation() {
-        let device = MockBlockDevice::new(100 * 1024 * 1024);
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
         mkfs(&mut jbd2_dev).expect("mkfs failed");
         let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
@@ -293,7 +295,7 @@ mod directory_functional_tests {
 
     #[test]
     fn failed_directory_allocation_rolls_back_child_and_parent_accounting() {
-        let device = MockBlockDevice::new(64 * 1024 * 1024);
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
         mkfs(&mut jbd2_dev).expect("mkfs failed");
         let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
@@ -356,7 +358,7 @@ mod directory_functional_tests {
 
     #[test]
     fn created_directory_block_checksum_matches_persisted_inode_generation() {
-        let device = MockBlockDevice::new(100 * 1024 * 1024);
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
 
         mkfs(&mut jbd2_dev).expect("mkfs failed");
@@ -393,7 +395,7 @@ mod directory_functional_tests {
 
     #[test]
     fn empty_directory_rejects_dot_entry_for_another_inode() {
-        let device = MockBlockDevice::new(100 * 1024 * 1024);
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
         mkfs(&mut jbd2_dev).expect("mkfs failed");
         let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
@@ -425,7 +427,7 @@ mod directory_functional_tests {
     /// recreating paths under a directory that was previously removed.
     #[test]
     fn test_directory_delete() {
-        let device = MockBlockDevice::new(100 * 1024 * 1024); // 100MB
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
 
         mkfs(&mut jbd2_dev).expect("mkfs failed");
@@ -471,7 +473,7 @@ mod directory_functional_tests {
     /// can be read back through their full paths.
     #[test]
     fn test_directory_file_operations() {
-        let device = MockBlockDevice::new(100 * 1024 * 1024); // 100MB
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
 
         mkfs(&mut jbd2_dev).expect("mkfs failed");
@@ -528,7 +530,7 @@ mod directory_functional_tests {
     /// files and one guaranteed-missing path from the same directory.
     #[test]
     fn test_directory_file_find() {
-        let device = MockBlockDevice::new(100 * 1024 * 1024); // 100MB
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
 
         mkfs(&mut jbd2_dev).expect("mkfs failed");
@@ -576,7 +578,7 @@ mod directory_functional_tests {
     /// Verifies recursive helper deletion and exact namespace errors.
     #[test]
     fn test_directory_error_handling() {
-        let device = MockBlockDevice::new(100 * 1024 * 1024); // 100MB
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
 
         mkfs(&mut jbd2_dev).expect("mkfs failed");
@@ -631,7 +633,7 @@ mod directory_functional_tests {
     /// ensure traversal continues to work across a wider namespace.
     #[test]
     fn test_complex_directory_structure() {
-        let device = MockBlockDevice::new(200 * 1024 * 1024); // 200MB
+        let device = MockBlockDevice::new(TEST_DEVICE_BYTES);
         let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
 
         mkfs(&mut jbd2_dev).expect("mkfs failed");

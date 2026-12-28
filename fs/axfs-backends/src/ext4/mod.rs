@@ -136,5 +136,5 @@ pub(crate) fn mount_test_volume(
     )
 }
 
-#[cfg(all(test, feature = "host-test"))]
+#[cfg(all(test, feature = "host-image-tests"))]
 mod boot_tests;

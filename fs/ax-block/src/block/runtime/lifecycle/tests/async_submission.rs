@@ -1322,6 +1322,7 @@ fn passthrough_drains_data_and_flushes_before_disabling_irqs() {
 
 #[test]
 fn passthrough_timeout_keeps_owners_until_a_suspended_sender_cancels() {
+    let _clock = crate::os::task::advance_on_timeout();
     let _registrar_guard = lock_test_irq_registrar();
     crate::os::task::install_test_runtime_ops();
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -67,3 +67,6 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, default-features = true }
+
+[features]
+host-image-tests = []

@@ -25,7 +25,7 @@ mod sync_policy;
 mod write;
 mod writeback;
 
-const TEST_DEVICE_BYTES: usize = 64 * 1024 * 1024;
+const TEST_DEVICE_BYTES: usize = 24 * 1024 * 1024;
 const TEST_SECTOR_BYTES: usize = 512;
 
 #[derive(Clone)]

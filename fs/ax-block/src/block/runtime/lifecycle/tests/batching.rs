@@ -33,63 +33,36 @@ fn read_blocks_queues_the_next_bounded_window_before_waiting() {
 
     let reader = Arc::clone(&handle);
     let (result_tx, result_rx) = mpsc::channel();
+    let (waiting, waits) = mpsc::channel();
     let read_thread = thread::spawn(move || {
+        crate::block::runtime::test_progress::observe(waiting);
         let mut buffer = vec![0; 8 * 512];
         result_tx.send(reader.read_blocks(0, &mut buffer)).unwrap();
     });
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while counters.submitted.load(Ordering::Acquire) < 4 {
-        assert!(
-            Instant::now() < deadline,
-            "synchronous wrapper waited before submitting the full I/O window"
-        );
-        thread::yield_now();
-    }
-    while counters.commits.load(Ordering::Acquire) < 1 {
-        assert!(
-            Instant::now() < deadline,
-            "maintenance task did not commit the submitted I/O window"
-        );
-        thread::yield_now();
-    }
+    counters.commits.wait_for(1);
+    assert_eq!(counters.submitted.load(Ordering::Acquire), 4);
 
+    waits.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(counters.largest_batch.load(Ordering::Acquire), 4);
-    assert_eq!(counters.commits.load(Ordering::Acquire), 1);
-    while handle
-        .inner
-        .cpu_channels
-        .lock_irqsave()
-        .iter()
-        .map(|channel| channel.channel.queued_len())
-        .sum::<usize>()
-        < 4
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the requester did not queue the second window before the first IRQ"
-        );
-        thread::yield_now();
-    }
+    assert_eq!(counters.commits.get(), 1);
+    assert_eq!(
+        handle
+            .inner
+            .cpu_channels
+            .lock_irqsave()
+            .iter()
+            .map(|channel| channel.channel.queued_len())
+            .sum::<usize>(),
+        4
+    );
     assert_eq!(counters.submitted.load(Ordering::Acquire), 4);
     assert!(result_rx.try_recv().is_err());
     assert_eq!(
         TEST_IRQ_REGISTRAR.run_registered_action(),
         BlockIrqOutcome::Wake
     );
-    while counters.submitted.load(Ordering::Acquire) < 8 {
-        assert!(
-            Instant::now() < deadline,
-            "maintenance task did not refill from the queued second window"
-        );
-        thread::yield_now();
-    }
-    while counters.commits.load(Ordering::Acquire) < 2 {
-        assert!(
-            Instant::now() < deadline,
-            "maintenance task did not commit the refilled second window"
-        );
-        thread::yield_now();
-    }
+    counters.commits.wait_for(2);
+    assert_eq!(counters.submitted.load(Ordering::Acquire), 8);
     assert_eq!(
         TEST_IRQ_REGISTRAR.run_registered_action(),
         BlockIrqOutcome::Wake
@@ -143,21 +116,8 @@ fn fua_write_marks_every_split_request() {
         let buffer = vec![0x5a; 4 * 512];
         result_tx.send(writer.write_blocks_fua(0, &buffer)).unwrap();
     });
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while counters.submitted.load(Ordering::Acquire) < 4 {
-        assert!(
-            Instant::now() < deadline,
-            "FUA write requests were not submitted"
-        );
-        thread::yield_now();
-    }
-    while counters.commits.load(Ordering::Acquire) < 1 {
-        assert!(
-            Instant::now() < deadline,
-            "maintenance task did not commit the FUA write window"
-        );
-        thread::yield_now();
-    }
+    counters.commits.wait_for(1);
+    assert_eq!(counters.submitted.load(Ordering::Acquire), 4);
     assert_eq!(counters.fua_submitted.load(Ordering::Acquire), 4);
     assert_eq!(
         TEST_IRQ_REGISTRAR.run_registered_action(),
@@ -241,7 +201,9 @@ fn failed_io_drains_windows(scenario: IoScenario) {
 
     let writer = Arc::clone(&handle);
     let (result_tx, result_rx) = mpsc::channel();
+    let (waiting, waits) = mpsc::channel();
     let write_thread = thread::spawn(move || {
+        crate::block::runtime::test_progress::observe(waiting);
         let buffer = vec![0x42; 8 * 512];
         DMA_ALLOCATIONS.set(0);
         let result = if read {
@@ -272,50 +234,36 @@ fn failed_io_drains_windows(scenario: IoScenario) {
         };
         result_tx.send((result, DMA_ALLOCATIONS.get())).unwrap();
     });
-    let deadline = Instant::now() + Duration::from_secs(1);
     let first_window = if native { 1 } else { 4 };
-    while counters.submitted.load(Ordering::Acquire) < first_window {
-        assert!(
-            Instant::now() < deadline,
-            "first I/O window was not submitted"
-        );
-        thread::yield_now();
-    }
+    counters.commits.wait_for(1);
+    waits.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(counters.submitted.load(Ordering::Acquire), first_window);
     assert!(
         result_rx.try_recv().is_err(),
         "I/O must wait for the accepted request's completion IRQ"
     );
     if !native {
-        while handle
-            .inner
-            .cpu_channels
-            .lock_irqsave()
-            .iter()
-            .map(|channel| channel.channel.queued_len())
-            .sum::<usize>()
-            < 4
-        {
-            assert!(
-                Instant::now() < deadline,
-                "second I/O window was not queued"
-            );
-            thread::yield_now();
-        }
+        assert_eq!(
+            handle
+                .inner
+                .cpu_channels
+                .lock_irqsave()
+                .iter()
+                .map(|channel| channel.channel.queued_len())
+                .sum::<usize>(),
+            4
+        );
     }
     assert_eq!(
         TEST_IRQ_REGISTRAR.run_registered_action(),
         BlockIrqOutcome::Wake
     );
     if !native {
-        while counters.submitted.load(Ordering::Acquire) < 8 {
-            assert!(
-                Instant::now() < deadline,
-                "second I/O window was not submitted"
-            );
-            thread::yield_now();
-        }
+        counters.commits.wait_for(2);
+        waits.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(counters.submitted.load(Ordering::Acquire), 8);
         assert!(
-            result_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            matches!(result_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
             "I/O returned while an already submitted window was still in flight"
         );
 
@@ -428,7 +376,9 @@ fn zero_ranges_pipeline_across_gaps_and_recycle_completed_dma() {
         assert_eq!(counters.submitted.load(Ordering::Acquire), 0);
         let writer = Arc::clone(&handle);
         let (tx, rx) = mpsc::channel();
+        let (waiting, waits) = mpsc::channel();
         let thread = thread::spawn(move || {
+            crate::block::runtime::test_progress::observe(waiting);
             let ranges: Vec<_> = if native {
                 vec![
                     crate::block::BlockRegion::new(0, 7),
@@ -443,39 +393,25 @@ fn zero_ranges_pipeline_across_gaps_and_recycle_completed_dma() {
             let result = writer.write_zeroes(&ranges);
             tx.send((result, DMA_ALLOCATIONS.get())).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
         let requests_per_window = if native { 1 } else { 4 };
         for window in 1..=4 {
-            while counters.submitted.load(Ordering::Acquire) < window * requests_per_window {
-                assert!(
-                    Instant::now() < deadline,
-                    "range pipeline stopped before hardware completion"
-                );
-                thread::yield_now();
-            }
-            while counters.commits.load(Ordering::Acquire) < window {
-                assert!(
-                    Instant::now() < deadline,
-                    "zero window was not committed to hardware"
-                );
-                thread::yield_now();
-            }
+            counters.commits.wait_for(window);
+            waits.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                counters.submitted.load(Ordering::Acquire),
+                window * requests_per_window
+            );
             if window == 1 && !native {
-                while handle
-                    .inner
-                    .cpu_channels
-                    .lock_irqsave()
-                    .iter()
-                    .map(|channel| channel.channel.queued_len())
-                    .sum::<usize>()
-                    < 4
-                {
-                    assert!(
-                        Instant::now() < deadline,
-                        "next range window must queue before the first IRQ"
-                    );
-                    thread::yield_now();
-                }
+                assert_eq!(
+                    handle
+                        .inner
+                        .cpu_channels
+                        .lock_irqsave()
+                        .iter()
+                        .map(|channel| channel.channel.queued_len())
+                        .sum::<usize>(),
+                    4
+                );
                 assert!(rx.try_recv().is_err());
             }
             if native {

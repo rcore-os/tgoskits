@@ -8,6 +8,8 @@ mod io_stats;
 mod irq;
 mod lifecycle;
 mod metrics;
+#[cfg(test)]
+mod test_progress;
 mod waiters;
 
 pub use completion::{CompletionGroup, CompletionSubscription};

@@ -170,6 +170,7 @@ mod tests {
 
     #[test]
     fn timed_wait_reports_zero_when_nothing_completes() {
+        let _clock = crate::compat::drm::test_support::advance_on_timeout();
         let completion = Completion::new();
         assert_eq!(completion.wait_timeout(1), 0);
         assert_eq!(completion.wait_interruptible_timeout(1), 0);
@@ -179,8 +180,11 @@ mod tests {
     fn unbounded_wait_returns_after_complete_all_from_another_thread() {
         let completion = Arc::new(Completion::new());
         let signaller = Arc::clone(&completion);
+        let waiting = crate::compat::drm::test_support::observe_next_wait();
         let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
             signaller.complete_all();
         });
         assert_eq!(completion.wait_interruptible(), 0);

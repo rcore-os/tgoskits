@@ -191,6 +191,8 @@ impl CompletionGroup {
     /// releasing range exclusion before completion could let an old write
     /// overwrite a later operation. No allocation occurs while receiving.
     pub(crate) fn drain_admitted(self, mut visit: impl FnMut(CompletedRequest)) {
+        #[cfg(test)]
+        super::test_progress::checkpoint();
         for subscription in self.subscriptions {
             visit(subscription.recv_admitted());
         }

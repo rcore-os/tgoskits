@@ -1,7 +1,3 @@
-#![feature(test)]
-
-extern crate test;
-
 use ax_io::{Cursor, SeekFrom, prelude::*};
 
 #[cfg(feature = "alloc")]
@@ -389,18 +385,4 @@ fn vec_seek_and_write_past_usize_max() {
     let mut c = Cursor::new(Vec::new());
     c.set_position(usize::MAX as u64 + 1);
     assert!(c.write_all(&[1, 2, 3]).is_err());
-}
-
-#[cfg(feature = "alloc")]
-#[bench]
-fn bench_write_vec(b: &mut test::Bencher) {
-    let slice = &[1; 128];
-
-    b.iter(|| {
-        let mut buf = b"some random data to overwrite".to_vec();
-        let mut cursor = Cursor::new(&mut buf);
-
-        let _ = cursor.write_all(slice);
-        test::black_box(&cursor);
-    })
 }

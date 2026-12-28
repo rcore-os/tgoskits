@@ -937,35 +937,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn overlay_injection_handles_host_paths_with_spaces() {
-        let root = tempdir().unwrap();
-        let rootfs_img = root.path().join("rootfs.img");
-        let truncate_status = Command::new("truncate")
-            .args(["-s", "16M"])
-            .arg(&rootfs_img)
-            .status()
-            .unwrap();
-        assert!(truncate_status.success());
-        let mkfs_status = Command::new("mkfs.ext4")
-            .args(["-q", "-F"])
-            .arg(&rootfs_img)
-            .status()
-            .unwrap();
-        assert!(mkfs_status.success());
-
-        let overlay_dir = root.path().join("overlay source");
-        fs::create_dir(&overlay_dir).unwrap();
-        fs::write(overlay_dir.join("payload file.bin"), b"injected payload").unwrap();
-
-        inject_overlay(&rootfs_img, &overlay_dir).unwrap();
-        assert_eq!(
-            read_binary_file(&rootfs_img, "/payload file.bin").unwrap(),
-            Some(b"injected payload".to_vec())
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn overlay_size_rounds_entries_up_to_blocks() {
         let root = tempdir().unwrap();
         let overlay_dir = root.path().join("overlay");
@@ -979,46 +950,91 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ensure_overlay_fits_grows_the_image_before_injection() {
+    fn overlay_preserves_path_boundaries_in_debugfs_commands() {
         let root = tempdir().unwrap();
-        let rootfs_img = root.path().join("rootfs.img");
-        assert!(
-            Command::new("truncate")
+        let dir = root.path().join("overlay files");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("test file"), b"x").unwrap();
+        let mut commands = Vec::new();
+        collect_overlay_debugfs_commands(&dir, Path::new(""), &mut commands).unwrap();
+        assert!(commands.contains(&format!(
+            r#"write "{}/test file" "/test file""#,
+            dir.display()
+        )));
+        fs::write(dir.join("invalid\nname"), b"x").unwrap();
+        assert!(collect_overlay_debugfs_commands(&dir, Path::new(""), &mut commands).is_err());
+    }
+
+    #[cfg(all(unix, feature = "host-image-tests"))]
+    mod image_tests {
+        use super::*;
+
+        #[test]
+        fn overlay_injection_handles_host_paths_with_spaces() {
+            let root = tempdir().unwrap();
+            let rootfs_img = root.path().join("rootfs.img");
+            let truncate_status = Command::new("truncate")
                 .args(["-s", "16M"])
                 .arg(&rootfs_img)
                 .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("mkfs.ext4")
+                .unwrap();
+            assert!(truncate_status.success());
+            let mkfs_status = Command::new("mkfs.ext4")
                 .args(["-q", "-F"])
                 .arg(&rootfs_img)
                 .status()
+                .unwrap();
+            assert!(mkfs_status.success());
+
+            let overlay_dir = root.path().join("overlay source");
+            fs::create_dir(&overlay_dir).unwrap();
+            fs::write(overlay_dir.join("payload file.bin"), b"injected payload").unwrap();
+
+            inject_overlay(&rootfs_img, &overlay_dir).unwrap();
+            assert_eq!(
+                read_binary_file(&rootfs_img, "/payload file.bin").unwrap(),
+                Some(b"injected payload".to_vec())
+            );
+        }
+
+        #[test]
+        fn ensure_overlay_fits_grows_the_image_before_injection() {
+            let root = tempdir().unwrap();
+            let rootfs_img = root.path().join("rootfs.img");
+            assert!(
+                Command::new("truncate")
+                    .args(["-s", "16M"])
+                    .arg(&rootfs_img)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("mkfs.ext4")
+                    .args(["-q", "-F"])
+                    .arg(&rootfs_img)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            let overlay_dir = root.path().join("overlay");
+            fs::create_dir(&overlay_dir).unwrap();
+            let payload = vec![0x5a; 12 * 1024 * 1024];
+            fs::write(overlay_dir.join("libgallium.so"), &payload).unwrap();
+
+            ensure_overlay_fits(&rootfs_img, &overlay_dir, 8 * 1024 * 1024).unwrap();
+            inject_overlay(&rootfs_img, &overlay_dir).unwrap();
+
+            let injected = read_binary_file(&rootfs_img, "/libgallium.so")
                 .unwrap()
-                .success()
-        );
-
-        let overlay_dir = root.path().join("overlay");
-        fs::create_dir(&overlay_dir).unwrap();
-        let payload = vec![0x5a; 12 * 1024 * 1024];
-        fs::write(overlay_dir.join("libgallium.so"), &payload).unwrap();
-
-        ensure_overlay_fits(&rootfs_img, &overlay_dir, 8 * 1024 * 1024).unwrap();
-        inject_overlay(&rootfs_img, &overlay_dir).unwrap();
-
-        let injected = read_binary_file(&rootfs_img, "/libgallium.so")
-            .unwrap()
-            .unwrap();
-        assert_eq!(injected.len(), payload.len());
-        assert_eq!(injected.first(), Some(&0x5a));
-        assert_eq!(injected.last(), Some(&0x5a));
+                .unwrap();
+            assert_eq!(injected.len(), payload.len());
+            assert_eq!(injected.first(), Some(&0x5a));
+            assert_eq!(injected.last(), Some(&0x5a));
+        }
     }
 
-    #[cfg(unix)]
-    /// Symlinks are written after regular files (two-pass) with the correct
-    /// debugfs syntax: `symlink <link_path> <target_content>`.
-    /// Relative targets are converted to absolute guest paths.
     #[cfg(unix)]
     #[test]
     fn silent_empty_extraction_fails_top_level_validation() {

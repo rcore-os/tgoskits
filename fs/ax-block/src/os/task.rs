@@ -139,6 +139,9 @@ pub fn test_wait_timeout_count() -> usize {
     tests::TEST_WAIT_TIMEOUTS.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) use tests::{advance_on_timeout, observe_waits};
+
 #[cfg(any(test, feature = "host-test"))]
 mod tests {
     use alloc::{boxed::Box, string::String, sync::Arc};
@@ -163,6 +166,30 @@ mod tests {
 
     std::thread_local! {
         static TEST_CAN_BLOCK: Cell<bool> = const { Cell::new(true) };
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static LOGICAL_TIME: Cell<Option<Duration>> = const { Cell::new(None) };
+        static WAIT_EVENTS: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Only the requesting test and workers it creates advance to their own deadlines.
+    #[cfg(test)]
+    pub(crate) fn advance_on_timeout() -> impl Drop {
+        struct Restore(Option<Duration>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LOGICAL_TIME.set(self.0);
+            }
+        }
+        Restore(LOGICAL_TIME.replace(Some(Duration::ZERO)))
+    }
+
+    /// Observe the actual blocking boundary of this test's short-lived caller thread.
+    #[cfg(test)]
+    pub(crate) fn observe_waits(events: std::sync::mpsc::Sender<()>) {
+        WAIT_EVENTS.set(Some(events));
     }
 
     pub(super) struct TestRuntimeOps;
@@ -211,6 +238,14 @@ mod tests {
                 "block notification wait cannot hold a non-sleeping lock"
             );
             let mut pending = self.pending.lock().unwrap();
+            #[cfg(test)]
+            if !*pending {
+                WAIT_EVENTS.with_borrow(|observer| {
+                    if let Some(events) = observer {
+                        let _ = events.send(());
+                    }
+                });
+            }
             while !*pending {
                 pending = self.ready.wait(pending).unwrap();
             }
@@ -230,6 +265,11 @@ mod tests {
             TEST_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
             let mut pending = self.pending.lock().unwrap();
             if !*pending {
+                #[cfg(test)]
+                if let Some(now) = LOGICAL_TIME.get() {
+                    LOGICAL_TIME.set(Some(now.saturating_add(duration)));
+                    return true;
+                }
                 let (next, timeout) = self.ready.wait_timeout(pending, duration).unwrap();
                 pending = next;
                 if timeout.timed_out() && !*pending {
@@ -272,7 +312,16 @@ mod tests {
             _cpu: usize,
             entry: Box<dyn FnOnce() + Send + 'static>,
         ) -> BlockResult<Box<dyn BlockThread>> {
-            let join = thread::Builder::new().name(name).spawn(entry).unwrap();
+            #[cfg(test)]
+            let time = LOGICAL_TIME.get();
+            let join = thread::Builder::new()
+                .name(name)
+                .spawn(move || {
+                    #[cfg(test)]
+                    LOGICAL_TIME.set(time);
+                    entry();
+                })
+                .unwrap();
             Ok(Box::new(TestThread {
                 join: Mutex::new(Some(join)),
             }))
@@ -281,11 +330,15 @@ mod tests {
 
     impl BlockTimeProvider for TestTimeProvider {
         fn wall_time(&self) -> Duration {
+            #[cfg(test)]
+            if let Some(now) = LOGICAL_TIME.get() {
+                return now;
+            }
             TEST_START.get_or_init(Instant::now).elapsed()
         }
 
         fn monotonic_time(&self) -> Duration {
-            TEST_START.get_or_init(Instant::now).elapsed()
+            self.wall_time()
         }
     }
 }

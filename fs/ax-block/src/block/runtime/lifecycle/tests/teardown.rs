@@ -311,20 +311,24 @@ fn group_teardown_wakes_every_concurrent_waiter() {
         drop_shutdown_skipped: AtomicBool::new(false),
     });
     let (completed_tx, completed_rx) = mpsc::channel();
+    let (entered, waiting) = mpsc::channel();
     let waiters = (0..2)
         .map(|_| {
             let group = Arc::clone(&group);
             let completed_tx = completed_tx.clone();
+            let entered = entered.clone();
             thread::spawn(move || {
+                crate::os::task::observe_waits(entered);
                 completed_tx.send(group.shutdown_result()).unwrap();
             })
         })
         .collect::<Vec<_>>();
     drop(completed_tx);
 
-    while group.teardown_waiters.len() != 2 {
-        thread::yield_now();
+    for _ in 0..2 {
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
     }
+    assert_eq!(group.teardown_waiters.len(), 2);
     assert_eq!(group.finish_shutdown(Ok(1)), Ok(1));
     let first = completed_rx.recv_timeout(Duration::from_millis(100));
     let second = completed_rx.recv_timeout(Duration::from_millis(100));
@@ -527,7 +531,11 @@ fn teardown_shutdowns_queue_rolled_back_while_shutdown_is_queued() {
         });
 
     let device = Arc::clone(&handle.inner);
-    let shutdown = thread::spawn(move || device.shutdown_result());
+    let (waiting, waits) = mpsc::channel();
+    let shutdown = thread::spawn(move || {
+        crate::block::runtime::test_progress::observe(waiting);
+        device.shutdown_result()
+    });
     if !disable_gate.wait_until_entered(Duration::from_secs(1)) {
         disable_gate.release();
         update_gate.release();
@@ -543,14 +551,12 @@ fn teardown_shutdowns_queue_rolled_back_while_shutdown_is_queued() {
         panic!("controller did not begin the late IRQ update");
     }
     disable_gate.release();
-    let queued_deadline = Instant::now() + Duration::from_secs(1);
-    while handle.inner.controller.commands.queued_len() == 0 && Instant::now() < queued_deadline {
-        thread::yield_now();
-    }
+    let waiting_for_shutdown = waits.recv_timeout(Duration::from_secs(2));
     let shutdown_was_queued = handle.inner.controller.commands.queued_len() != 0;
     update_gate.release();
 
     let result = shutdown.join().unwrap();
+    waiting_for_shutdown.unwrap();
     let detached_is_empty = handle.inner.detached_queues.lock_irqsave().is_empty();
     let registrations_are_empty = handle.inner.irq_registrations.lock_irqsave().is_empty();
     let (active_dropped, late_irq_registered, late_queue_dropped) = {

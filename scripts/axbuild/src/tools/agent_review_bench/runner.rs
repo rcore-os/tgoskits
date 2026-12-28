@@ -354,8 +354,9 @@ mod tests {
         assert!(run_process(&mut failure, 1, "mock failure").await.is_err());
 
         let mut slow = Command::new("sh");
-        slow.args(["-c", "sleep 2"]);
-        let error = run_process(&mut slow, 1, "mock timeout")
+        // A stopped shell cannot exit before the already due timeout.
+        slow.args(["-c", "kill -STOP $$"]);
+        let error = run_process(&mut slow, 0, "mock timeout")
             .await
             .unwrap_err()
             .to_string();

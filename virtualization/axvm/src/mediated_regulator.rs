@@ -540,7 +540,10 @@ impl axdevice_base::Device for MediatedGpioRegulatorDevice {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
         thread,
         time::Duration,
     };
@@ -559,6 +562,7 @@ mod tests {
     use crate::native_power::test_serial_guard;
 
     struct FakeVoltageProxy {
+        on_write: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         actual_uv: Mutex<u32>,
         calls: AtomicUsize,
         restore_calls: AtomicUsize,
@@ -574,6 +578,7 @@ mod tests {
     impl FakeVoltageProxy {
         fn new() -> Arc<Self> {
             Arc::new(Self {
+                on_write: Mutex::new(None),
                 actual_uv: Mutex::new(3_300_000),
                 calls: AtomicUsize::new(0),
                 restore_calls: AtomicUsize::new(0),
@@ -620,7 +625,11 @@ mod tests {
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active.fetch_max(now, Ordering::SeqCst);
             self.calls.fetch_add(1, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(2));
+            let gate = self.on_write.lock_unpoisoned().take();
+            if let Some((entered, release)) = gate {
+                entered.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
             if self.fail_set_before.swap(false, Ordering::SeqCst) {
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 return Err(ScmiProxyError::Firmware(
@@ -1025,29 +1034,27 @@ mod tests {
         let device = Arc::new(new_device(proxy.clone(), base, 1));
         device.initialize().unwrap();
 
-        let gate = Arc::new(std::sync::Barrier::new(3));
-        let threads: Vec<_> = [0u64, 1u64]
-            .into_iter()
-            .map(|value| {
-                let device = device.clone();
-                let gate = gate.clone();
-                thread::spawn(move || {
-                    gate.wait();
-                    let mut context = NullContext;
-                    device.write(&access(base), value, &mut context)
-                })
-            })
-            .collect();
-        gate.wait();
-        for thread in threads {
-            thread.join().unwrap().unwrap();
-        }
-        assert!(proxy.calls() <= 2);
+        let (entered, in_flight) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *proxy.on_write.lock_unpoisoned() = Some((entered, resume));
+        let first = device.clone();
+        let writer = thread::spawn(move || first.write(&access(base), 0, &mut NullContext));
+        in_flight.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = device.clone();
+        let (attempted, observed) = mpsc::channel();
+        let follower = thread::spawn(move || {
+            attempted.send(second.state.try_lock().is_err()).unwrap();
+            second.write(&access(base), 1, &mut NullContext)
+        });
+        let locked = observed.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        follower.join().unwrap().unwrap();
+        assert_eq!(locked, Ok(true));
+        assert_eq!(proxy.calls(), 2);
         assert_eq!(proxy.max_active.load(Ordering::SeqCst), 1);
-        let mut context = NullContext;
-        let level = device.read(&access(base), &mut context).unwrap();
-        let expected_uv = if level == 0 { 1_800_000 } else { 3_300_000 };
-        assert_eq!(proxy.actual_uv(), expected_uv);
+        assert_eq!(device.read(&access(base), &mut NullContext).unwrap(), 1);
+        assert_eq!(proxy.actual_uv(), 3_300_000);
         axdevice::DeviceLifecycle::stop(device.as_ref()).unwrap();
     }
 
