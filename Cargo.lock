@@ -1115,6 +1115,7 @@ dependencies = [
  "cv181x-sdhci",
  "dma-api",
  "dwmmc-host",
+ "esp32s31-audio",
  "eth-intel",
  "fdt-edit",
  "fxmac_rs",

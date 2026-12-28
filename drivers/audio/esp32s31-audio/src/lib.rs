@@ -4,7 +4,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-mod engine;
+pub mod engine;
 mod hardware;
 pub use hardware::EngineHardware;
 

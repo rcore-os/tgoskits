@@ -25,6 +25,7 @@ net = ["dep:ax-sync", "dep:rd-net"]
 audio = ["dep:rdif-audio"]
 intel-hda = ["audio", "pci", "dep:intel-hda", "intel-hda/rdif"]
 sg200x-audio = ["audio", "dep:sg200x-audio", "ax-sync/mutex"]
+esp32s31-audio = ["audio", "dep:esp32s31-audio", "ax-sync/mutex"]
 virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd", "ax-sync/mutex"]
 # Use a weak feature edge to select the managed types without enabling the
 # same-named local feature that registers VirtIO GPU probes.
@@ -270,3 +271,6 @@ x86.workspace = true
 [[test]]
 name = "std"
 path = "tests/std.rs"
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+esp32s31-audio = { workspace = true, optional = true }

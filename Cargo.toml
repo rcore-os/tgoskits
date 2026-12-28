@@ -282,6 +282,7 @@ riscv_vplic = { version = "0.5", path = "components/virtualization/riscv_vplic" 
 nvme-driver = { version = "0.8", path = "drivers/blk/nvme-driver" }
 intel-itco-watchdog = { version = "0.1", path = "drivers/watchdog/intel-itco" }
 intel-hda = { version = "0.1", path = "drivers/audio/intel-hda" }
+esp32s31-audio = { version = "0.1", path = "drivers/audio/esp32s31-audio" }
 sg200x-audio = { version = "0.2", path = "drivers/audio/sg200x-audio" }
 virtio-snd = { version = "0.2", path = "drivers/audio/virtio-snd" }
 acpica-interpreter = { version = "0.1", path = "drivers/firmware/acpica-interpreter" }
