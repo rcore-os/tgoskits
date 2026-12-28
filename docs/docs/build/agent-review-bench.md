@@ -133,7 +133,21 @@ cargo xtask agent-review-bench run --staged \
 | `recovery` | 每个操作生效前后的拒绝和失败会留下什么，谁负责继续处理 |
 | `structure` | 重复的决定分散在哪些位置，测试是否能直接验证生产定义 |
 
-从头执行共 8 到 19 次评审。配合 `--drafts-from` 从基础分阶段回放追加这三项时，`reusable_count()` 要求原始分组与基础任务全部匹配，不能选择其中一部分。复用的基础草稿保持不变，新增三次取证和一次最终复核都用当前指定的技能版本并计入消耗。来源已经包含三项检查时必须保留 `--cross-check`，只重跑复核。无论哪种方式，评分器只接收一份最终报告。对比时应分别列出来源版本、复用数量和新执行次数。
+从头执行共 8 到 19 次评审。配合 `--drafts-from` 从基础分阶段回放追加这三项时，`load_drafts()` 要求原始分组与基础任务全部匹配，不能选择其中一部分。复用的基础草稿保持不变，新增三次取证和一次最终复核都用当前指定的技能版本并计入消耗。来源已经包含三项检查时必须保留 `--cross-check`，只重跑复核。无论哪种方式，评分器只接收一份最终报告。
+
+如果分两次生成了基础草稿与追加检查，复测时同时给出原始目录和追加目录。下面的命令只重新运行最终复核及独立评分。三次调用要保持参考环境一致，示例中的两个输入目录分别由 `--staged` 和 `--staged --cross-check --drafts-from target/agent-review-bench/original` 产生。
+
+```bash
+cargo xtask agent-review-bench run --staged --cross-check \
+  --drafts-from target/agent-review-bench/original \
+  --checks-from target/agent-review-bench/added \
+  --output target/agent-review-bench/reconcile \
+  --agent codex --profile deepseek --model deepseek-flash \
+  --grader-model gpt-6.3-astra --skills-rev HEAD \
+  --min-recall 100 --min-blocking-recall 100
+```
+
+`--checks-from` 会核对原始时间、评审配置、技能提交、每题快照和任务计划，并逐份比较追加时保存的基础草稿。另一个批次、改过的输入、缺少任一阶段的记录都会被拒绝。汇总的 `frozen_drafts` 和 `frozen_checks` 分别保存两次来源。对比时分别报告来源版本、复用数量和新执行次数。
 
 ## 2. 新增题目
 
