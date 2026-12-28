@@ -3,7 +3,7 @@ use alloc::{sync::Arc, vec::Vec};
 use bitflags::bitflags;
 use linux_raw_sys::general::{
     __WALL, __WCLONE, __WNOTHREAD, P_ALL, P_PGID, P_PID, P_PIDFD, WCONTINUED, WEXITED, WNOHANG,
-    WNOWAIT, WUNTRACED,
+    WNOWAIT, WUNTRACED, rusage,
 };
 use starry_signal::{SignalInfo, Signo};
 
@@ -12,6 +12,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{PidFd, get_file_like},
     mm::{VmMutPtr, VmPtr},
+    syscall::resources::write_reaped_child_rusage,
     task::{
         JobStatus, PgidNumber, PidIdentity, PidIdentityId, PidNumber, Process, ProcessGroup,
         PtraceWaitAction, PtraceWaitStop, ROOT_PID_NS, Tgid, Tid, TidNumber, current_pid_view,
@@ -375,6 +376,7 @@ pub fn sys_waitpid(
     pid: i32,
     exit_code: *mut i32,
     options: u32,
+    usage: *mut rusage,
 ) -> StarryResult<isize> {
     let options = WaitPidOptions::from_bits(options).ok_or(StarryError::InvalidInput)?;
     info!("sys_waitpid <= pid: {pid:?}, options: {options:?}");
@@ -446,6 +448,9 @@ pub fn sys_waitpid(
             let reported_pid = visible_process(child);
             if let Some(cpu_time) = reap_process(child) {
                 proc_data.add_child_cpu_time(cpu_time.user(), cpu_time.system());
+                if let Some(usage) = usage.nullable() {
+                    write_reaped_child_rusage(current, usage, cpu_time)?;
+                }
                 return Ok(Some(reported_pid as _));
             }
         }
@@ -503,6 +508,7 @@ pub fn sys_waitid(
     id: i32,
     infop: *mut linux_raw_sys::general::siginfo,
     options: u32,
+    usage: *mut rusage,
 ) -> crate::StarryResult<isize> {
     let curr = current;
     let thr = curr.as_thread();
@@ -636,6 +642,9 @@ pub fn sys_waitid(
             }
             if let Some(cpu_time) = reap_process(child) {
                 proc_data.add_child_cpu_time(cpu_time.user(), cpu_time.system());
+                if let Some(usage) = usage.nullable() {
+                    write_reaped_child_rusage(current, usage, cpu_time)?;
+                }
                 return Ok(Some(0));
             }
         }
