@@ -151,6 +151,19 @@ cargo xtask agent-review-bench run --staged --cross-check \
 
 `--checks-from` 会核对原始时间、评审配置、技能提交、每题快照和任务计划，并逐份比较追加时保存的基础草稿。另一个批次、改过的输入、缺少任一阶段的记录都会被拒绝。汇总的 `frozen_drafts` 和 `frozen_checks` 分别保存两次来源。对比时分别报告来源版本、复用数量和新执行次数。
 
+### 1.7 复核时补充依赖源码
+
+草稿对外部接口的行为有分歧时，可以单独测量补充参考资料的影响。保留生成草稿时的全部参考环境变量和版本，给新资料另取名字，再在复核命令中显式声明 `--additional-ref <名称>`。例如已有一份按包名和版本组织的依赖源码 Git 仓库，可以在上一节的复核命令前设置以下变量，并在命令中添加 `--additional-ref CRATES`。
+
+```bash
+export AGENT_REVIEW_REF_CRATES="$HOME/workspace-vendor"
+export AGENT_REVIEW_REV_CRATES="$(git -C "$AGENT_REVIEW_REF_CRATES" rev-parse HEAD)"
+```
+
+该选项要求 `--drafts-from`，多个名称分别声明。仅新执行的会话能读到补充资料。`Versions::original_references` 从本次清单的副本中扣除新增名称，`DraftSource::open` 再与每个来源逐项比对。缺少资料、重复声明、替换或移除原版本、未声明的新增资料都会失败。第一次从头运行时直接设置环境变量即可。
+
+汇报时分别注明本轮 `inputs.references` 和来源清单。资料不同的两轮不能用来单独判断提示词的效果。对照历史补丁时要确认锁文件中的版本和来源。例如 Cargo 归档可对照 `.cargo-checksum.json` 中的包校验值，当前仓库里同名的另一个版本不能代替被审提交的实际依赖。
+
 ## 2. 新增题目
 
 每个用例放在 `scripts/agent-review-bench/cases/*.toml`，例如下列结构。
