@@ -471,7 +471,7 @@ mod tests {
     fn pruning_keeps_a_cache_reopened_during_ownership_claim() {
         // Unrelated inode publication must not affect this registry's lifetime checks.
         let _unrelated_index = super::super::CACHED_FILE_BY_INODE.lock();
-        let inode_index = Mutex::new(InodeCacheIndex::new());
+        let inode_index = Mutex::new_initialized(InodeCacheIndex::new());
         let registry = CachedFileRegistry::new();
         let cached = Arc::new(CachedFileShared::new_unbounded(0));
         let weak = Arc::downgrade(&cached);
@@ -506,7 +506,7 @@ mod tests {
 
     #[test]
     fn pruning_keeps_dirty_pages_after_a_racing_open_and_close() {
-        let inode_index = Mutex::new(InodeCacheIndex::new());
+        let inode_index = Mutex::new_initialized(InodeCacheIndex::new());
         let registry = CachedFileRegistry::new();
         let cached = Arc::new(CachedFileShared::new_unbounded(4096));
         let weak = Arc::downgrade(&cached);
@@ -546,7 +546,7 @@ mod tests {
     fn registry_does_not_restore_retired_cache_owners_after_pruning() {
         // Retire cached owners after a scan while checking registry visibility.
         for unlinked in [true, false] {
-            let inode_index = Mutex::new(InodeCacheIndex::new());
+            let inode_index = Mutex::new_initialized(InodeCacheIndex::new());
             let registry = CachedFileRegistry::new();
             let cached = Arc::new(CachedFileShared::new_unbounded(0));
             let lifetime = Arc::downgrade(&cached);
@@ -582,7 +582,7 @@ mod tests {
 
         use axfs_ng_vfs::InodeId;
 
-        let inode_index = Mutex::new(InodeCacheIndex::new());
+        let inode_index = Mutex::new_initialized(InodeCacheIndex::new());
         let registry = CachedFileRegistry::new();
         let key = (
             FilesystemId::allocate(crate::filesystem_domain()),

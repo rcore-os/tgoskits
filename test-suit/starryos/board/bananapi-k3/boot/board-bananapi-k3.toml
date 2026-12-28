@@ -1,9 +1,10 @@
 board_type = "BananaPi-K3"
-dtb_file = "${workspace}/target/axbuild/board-assets/bananapi-k3/board.dtb"
+# Use the DTB assigned by ostool-server to the leased board.
 kernel_load_addr = "0x102200000"
 fit_load_addr = "0x140000000"
 bootm_addr = "0x140000000"
-initramfs = "${workspace}/target/axbuild/board-assets/bananapi-k3/root.cpio.gz"
+# cargo xtask image pull initramfs-riscv64-busybox.cpio.gz --extract-dir target/axbuild/images
+initramfs = "${workspace}/target/axbuild/images/initramfs-riscv64-busybox.cpio.gz/initramfs-riscv64-busybox.cpio.gz"
 cmdline = "earlycon=xscale,mmio32,0xd4017000 rdinit=/init"
 fail_regex = [
     '(?i)\bpanic(?:ked)?\b',
@@ -32,13 +33,22 @@ success_regex = ['serial runtime NS16550 UART ready:.*cells: \[42, 4\].*polling=
 success_regex = ['runtime console active: serial0, ttyS0']
 
 [[shell_check_steps]]
-shell_prefix = 'starry-bpi> '
+shell_prefix = '~ # '
 shell_cmd = 'test "$(/bin/busybox uname -m)" = riscv64 && test "$(/bin/busybox cat /sys/devices/system/cpu/online)" = 0-15 && echo STARRY_K3_BOOT_"OK" || echo STARRY_K3_BOOT_"FAILED"'
 success_regex = ['(?m)^STARRY_K3_BOOT_OK\s*$']
 
+# BusyBox /init mounts sysfs over the kernel's initial debugfs mount.
+[[shell_check_steps]]
+shell_prefix = '~ # '
+shell_cmd = '''
+irq=/sys/kernel/debug/serial_irq
+if [ ! -r "$irq" ]; then /bin/busybox mount -t debugfs debugfs /sys/kernel/debug; fi
+test -r "$irq" && echo STARRY_K3_IRQ_"READY" || echo STARRY_K3_BOOT_"FAILED"'''
+success_regex = ['(?m)^STARRY_K3_IRQ_READY\s*$']
+
 # Each write includes a newline and stays below the XScale RX FIFO threshold.
 [[shell_check_steps]]
-shell_prefix = 'starry-bpi> '
+shell_prefix = '~ # '
 shell_cmd = '''
 irq_count() { /bin/busybox awk '$1 == "ttyS0" && $3 ~ /^[0-9]+$/ { print $3; exit }' /sys/kernel/debug/serial_irq; }; for expected in K m7 R x2; do before=$(irq_count); printf '\nSTARRY_K3_RX_READY_%s\n' "$expected"; IFS= read -r input; after=$(irq_count); if [ "$input" = "$expected" ] && [ "$after" -gt "$before" ]; then printf '\nSTARRY_K3_RX_OK_%s: %s -> %s\n' "$expected" "$before" "$after"; else echo STARRY_K3_BOOT_"FAILED"; break; fi; done'''
 

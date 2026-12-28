@@ -107,7 +107,7 @@ impl ContiguousBufferPool {
         }
 
         ContiguousBufferPool {
-            inner: Arc::new(RawSpinLock::new(Inner { dev, pool, config })),
+            inner: Arc::new(RawSpinLock::new_initialized(Inner { dev, pool, config })),
         }
     }
 
