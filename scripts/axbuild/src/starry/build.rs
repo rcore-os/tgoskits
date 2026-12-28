@@ -21,11 +21,6 @@ use crate::{
 };
 
 const STARRY_MMU_FEATURE: &str = "ax-std/paging";
-const STARRY_SYMBOLIZATION_RUSTFLAGS: &[&str] = &[
-    "-Cdebuginfo=2",
-    "-Cstrip=none",
-    "-Cforce-frame-pointers=yes",
-];
 
 pub(crate) fn load_build_info(request: &ResolvedStarryRequest) -> anyhow::Result<CommonConfig> {
     request.config.validate()?;
@@ -56,10 +51,19 @@ pub(crate) fn load_cargo_config(
         request.runtime,
     )?;
     patch_starry_cargo_config(&mut cargo, request, metadata)?;
-    // Starry always ships target-side symbol maps. Keep the ELF information
-    // needed by the build-time AXBT generator and the frame-pointer walk
-    // independent of per-test environment variables.
-    crate::build::append_cargo_rustflags(&mut cargo, STARRY_SYMBOLIZATION_RUSTFLAGS);
+    // AXBT takes names from the ELF symbol table. qperf also needs DWARF
+    // linkage names to distinguish functions in different Rust modules.
+    let debuginfo = if request.debug || crate::build::env_truthy(&cargo.env, "DWARF") {
+        "-Cdebuginfo=2"
+    } else if cargo.features.iter().any(|feature| feature == "qperf") {
+        "-Cdebuginfo=limited"
+    } else {
+        "-Cdebuginfo=line-tables-only"
+    };
+    crate::build::append_cargo_rustflags(
+        &mut cargo,
+        &[debuginfo, "-Cstrip=none", "-Cforce-frame-pointers=yes"],
+    );
     crate::build::append_cargo_rustflags(&mut cargo, &["-D", "warnings"]);
     Ok(cargo)
 }

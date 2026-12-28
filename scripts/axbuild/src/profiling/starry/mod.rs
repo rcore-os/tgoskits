@@ -65,7 +65,7 @@ pub(crate) async fn run(starry: &mut Starry, args: ArgsPerf) -> anyhow::Result<(
         smp: args.smp,
         debug: args.debug,
     };
-    let request = starry.prepare_request_from_input(
+    let mut request = starry.prepare_request_from_input(
         StarryCliArgs::from(&build_args),
         input,
         environment,
@@ -76,10 +76,10 @@ pub(crate) async fn run(starry: &mut Starry, args: ArgsPerf) -> anyhow::Result<(
         SnapshotPersistence::Store,
     )?;
 
-    let mut cargo = build::load_cargo_config(&request, starry.app.workspace_context())?;
-    args_support::apply_perf_cargo_features(&mut cargo, &args);
+    args_support::apply_perf_config(&mut request.config.common, &args);
+    let cargo = build::load_cargo_config(&request, starry.app.workspace_context())?;
     starry.app.set_debug_mode(args.debug)?;
-    let build_output = starry.build_artifact(&request, cargo).await?;
+    let build_output = starry.build_artifact(&request, cargo.clone()).await?;
     rootfs::ensure_qemu_rootfs_ready(
         &request,
         starry.app.workspace_root(),
@@ -87,8 +87,6 @@ pub(crate) async fn run(starry: &mut Starry, args: ArgsPerf) -> anyhow::Result<(
         None,
     )
     .await?;
-    let mut cargo = build::load_cargo_config(&request, starry.app.workspace_context())?;
-    args_support::apply_perf_cargo_features(&mut cargo, &args);
     let mut qemu = rootfs::load_patched_qemu_config(
         starry,
         &request,

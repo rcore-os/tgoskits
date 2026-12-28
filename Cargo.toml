@@ -7,6 +7,10 @@ repository = "https://github.com/rcore-os/tgoskits"
 keywords = ["arceos", "kernel"]
 categories = ["os", "no-std"]
 
+[profile.dev]
+# Keep source locations for host tools and tests. Target --debug builds opt in to full DWARF.
+debug = "line-tables-only"
+
 [profile.release]
 # Optimize the scheduler/runtime boundary across crate and codegen-unit edges.
 lto = "fat"

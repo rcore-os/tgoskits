@@ -80,6 +80,9 @@ fn to_cargo_config(
         &workspace.axbuild_artifact_dir(),
         request.runtime,
     )?;
+    if request.debug {
+        crate::build::enable_dev_debuginfo(&mut cargo.args);
+    }
     patch_axvisor_cargo_config(&mut cargo, request);
     Ok(cargo)
 }
