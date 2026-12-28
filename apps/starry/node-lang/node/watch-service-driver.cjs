@@ -136,6 +136,7 @@ async function startAndConfirmV1(ctx) {
     await pause(50, until);
   }
   assertWatcher(ctx);
+  ctx.verifiedGroup = ctx.watcher.pid;
   const first = await confirmVersion(ctx, 'V1', deadline);
   await assertResponse(ctx, first);
   return first;
@@ -348,6 +349,39 @@ async function stopProcess(ctx, pid, deadline) {
   }
 }
 
+// A service can spawn after registration. Probe the verified group without
+// signalling its members: a surviving group alone cannot prove ownership.
+async function checkGroupEmpty(pgid, problems, deadline) {
+  if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid > 0x7fffffff) {
+    out(`WATCHSRV cleanup: group_probe pgid=${pgid} result=unconfirmed error=invalid_pgid`);
+    problems.push(`group_unconfirmed:${pgid}:invalid_pgid`);
+    return;
+  }
+  // This brief recheck covers only reaping already in progress within the
+  // original cleanup deadline. It never waits for a live descendant to exit.
+  const until = Math.min(deadline, now() + 200);
+  for (;;) {
+    try {
+      const returned = process.kill(-pgid, 0);
+      out(`WATCHSRV cleanup: group_probe pgid=${pgid} result=present return=${returned}`);
+      if (now() >= until) {
+        problems.push(`group_not_empty:${pgid}`);
+        return;
+      }
+    } catch (err) {
+      const code = err.code || err.message || 'unknown';
+      if (code === 'ESRCH') {
+        out(`WATCHSRV cleanup: group_probe pgid=${pgid} result=empty error=ESRCH`);
+        return;
+      }
+      out(`WATCHSRV cleanup: group_probe pgid=${pgid} result=unconfirmed error=${code}`);
+      problems.push(`group_unconfirmed:${pgid}:${code}`);
+      return;
+    }
+    await sleep(Math.min(50, remaining(until)));
+  }
+}
+
 async function cleanupGroup(ctx, reason) {
   const deadline = end(CLEANUP_TIMEOUT_S);
   out(`WATCHSRV cleanup: begin group=${ctx.group} reason=[${reason}]`);
@@ -375,6 +409,10 @@ async function cleanupGroup(ctx, reason) {
       problems.push(err.message);
     }
   }
+  if (ctx.watcher) {
+    if (ctx.verifiedGroup) await checkGroupEmpty(ctx.verifiedGroup, problems, deadline);
+    else problems.push('watcher_group_unverified');
+  }
   if (ctx.work && !problems.length && now() < deadline) {
     try {
       fs.rmSync(ctx.work, { recursive: true });
@@ -391,7 +429,8 @@ async function cleanupGroup(ctx, reason) {
     out(detail);
     if (exists) {
       fs.writeFileSync(path.join(ctx.work, 'cleanup-diagnostics.txt'),
-        JSON.stringify({ detail, reason, watcher, owned: [...ctx.owned], port: ctx.port }) + '\n', { flag: 'wx' });
+        JSON.stringify({ detail, reason, watcher, verified_group: ctx.verifiedGroup,
+          owned: [...ctx.owned], port: ctx.port }) + '\n', { flag: 'wx' });
     }
     return false;
   }

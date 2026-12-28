@@ -201,13 +201,101 @@ NODE_LANG_NODE_MAJOR=22 cargo xtask starry app qemu -t node-lang --arch x86_64 \
 - 每组独立创建工作目录和 watcher。驱动保留直接子进程句柄，并核对独立会话与进程组。
   服务监听后向本轮私有文件登记身份。驱动在首个请求前核对登记信息、父子关系与
   进程组，失败立即停止该组。HTTP 响应只用于断言。
-- 每组统一清理，先停 watcher，再处理已验证的服务及登记的子进程。
-  对非直接子进程，每次发信号前复核启动时间、会话、进程组和本轮标记。
-  只检查本轮已知进程，不扫描全局进程表。收到 SIGINT 或 SIGTERM 后仍执行清理，
-  本次测试判失败。若驱动被 SIGKILL，需由外层隔离环境回收残留资源。
-- 清理须确认 watcher 已退出、已知进程无存活或未知状态、已选端口可重新绑定、
-  临时目录已删除，且总预算未耗尽，才输出 `verified_clean`。清理失败时报告
-  `CLEANUP_FAIL` 和目录状态。A 组任一环节失败都不会启动 B 组。
+- watcher 的身份、独立会话和本轮标记验证成功后才记录 PGID。清理保留直接子进程
+  句柄及已登记 PID 的身份复核，先停止 watcher，再处理已验证的服务和登记子进程。
+  对非直接子进程，每次发信号前复核启动时间、会话、进程组和本轮标记；收到 SIGINT
+  或 SIGTERM 后仍执行清理，本次测试判失败。
+- 既有回收和端口检查结束后，在删除工作目录及输出 `verified_clean` 前，对已验证且
+  大于 1 的整数 PGID 用信号 0 做最终探测。仅 `ESRCH` 证明组已空；探测成功表示组仍
+  存在，`EPERM` 或其他不确定结果也不能报空。必要时只在原清理截止内短暂复核已经
+  开始的回收，不等待晚生子进程自行退出。
+- 组仍存在、状态未知，或 watcher 已启动但归属未验证时，保留工作目录和
+  `cleanup-diagnostics.txt`，输出 `CLEANUP_FAIL` 并非零退出；A 组失败不启动 B 组，
+  也不输出该组 `verified_clean` 或 `TEST PASSED`。从未启动 watcher 不额外要求组归属。
+  不向未确认身份的进程或整组发 TERM/KILL，信号 0 只做查询，不扫描全局 `/proc`、不使用
+  `pkill` 或按路径清扫；未知残留交给外层隔离环境回收。若驱动被 SIGKILL，同样由外层
+  环境回收。
+
+### Linux 晚生子进程回归
+
+以下命令只使用仓库中的四个正式脚本，在独立用户、PID、挂载和网络命名空间内创建临时
+`TARGET_SOURCE`，不依赖本地日志目录或个人工具脚本，也不向正式服务加入故障开关。需要
+Node.js 22.24.0 在 `PATH`，以及 `python3`、`unshare`、`mount`、`ip`、可写的 `/tmp`、可读
+的 `/proc` 和回环网络。入口还使用常规 POSIX shell 工具 `sh`、`timeout`、`kill`、`grep`、
+`sed`、`tr`、`date`、`sleep`、`dirname` 和 `pwd`；宿主须允许上述命名空间。不要改为普通
+宿主进程裸跑。
+
+在仓库根目录执行下列命令。入口返回 1 是该故障注入的预期结果；只有进程观察、组检查、
+诊断和输出断言全部成立，命令才以 0 输出 `OUTER_VERIFICATION=PASS`。命令不向未知 PID
+或进程组发送终止信号，对已验证的 A 组仅用信号 0 查询；晚生 `sleep 15` 由命名空间
+退出时回收，不计作脚本清理成功。
+
+```bash
+unshare --user --map-root-user --pid --fork --mount-proc --mount --net python3 - <<'PY'
+import os, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+def check(ok, message):
+    if not ok:
+        raise AssertionError(message)
+
+run = None
+try:
+    check(os.getpid() == 1, 'PID 1 required')
+    subprocess.run(['mount', '-t', 'tmpfs', 'tmpfs', '/var/run'], check=True)
+    subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
+    node = shutil.which('node'); check(node, 'node missing')
+    version = subprocess.check_output([node, '--version'], text=True).strip()
+    check(version == 'v22.24.0', f'expected Node v22.24.0, got {version}')
+    source = Path('apps/starry/node-lang/node').resolve()
+    run = Path(tempfile.mkdtemp(prefix='late-regression-', dir='/tmp'))
+    staged = run / 'node'; staged.mkdir()
+    names = ('node-watch-service-restart.sh', 'node-bounded-run.sh',
+             'watch-service-driver.cjs', 'watch-service-target.cjs')
+    for name in names:
+        shutil.copy2(source / name, staged / name)
+    target = staged / 'watch-service-target.cjs'; original = target.read_text()
+    addition = """  if (!global.child && RUN_ID.startsWith('A-')) {
+    global.child = require('node:child_process').spawn('sleep', ['15'], {stdio:'ignore'});
+    fs.writeFileSync(process.env.WORK_ROOT + '/late', String(global.child.pid));
+  }
+"""
+    check(original.count('  res.writeHead(') == 1, 'injection anchor changed')
+    target.write_text(original.replace('  res.writeHead(', addition + '  res.writeHead(', 1))
+    work = run / 'work'
+    env = dict(os.environ, NODE=node, WORK_ROOT=str(work), TARGET_SOURCE=str(target), QUIET_SECS='1')
+    result = subprocess.run(['sh', str(staged / 'node-watch-service-restart.sh')], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
+    log = result.stdout; print(log, end='')
+    m = re.search(r'WATCHSRV run=A ownership OK watcher_pid=(\d+)', log); check(m, 'A watcher ownership missing')
+    pgid = int(m.group(1)); late = int((work / 'late').read_text())
+    raw = Path(f'/proc/{late}/stat').read_text(); f = raw[raw.rfind(')') + 2:].split()
+    state, ppid, actual_pgid, sid = f[0], int(f[1]), int(f[2]), int(f[3])
+    try:
+        os.kill(-pgid, 0); present = True
+    except ProcessLookupError:
+        present = False
+    print(f'entry_rc={result.returncode} watcher_pgid={pgid} late_pid={late} state={state} '
+          f'ppid={ppid} pgid={actual_pgid} sid={sid} group_present={present}')
+    check(result.returncode == 1, f'expected entry rc=1, got {result.returncode}; old driver may have misreported success')
+    check(state in ('S', 'R') and ppid == 1 and actual_pgid == pgid and sid == pgid, raw)
+    check(present, 'late child group unexpectedly empty')
+    check(f'group_not_empty:{pgid}' in log and 'WATCHSRV CLEANUP_FAIL group=A' in log, log)
+    check(log.index('WATCHSRV CLEANUP_FAIL group=A') < log.index(f'group_not_empty:{pgid}') < log.index('TEST FAILED'), log)
+    check('WATCHSRV cleanup: verified_clean group=A' not in log, log)
+    check('WATCHSRV run=B ' not in log and 'TEST PASSED' not in log, log)
+    check(log.count('TEST FAILED') == 1, log)
+    ds = list(work.glob('watchsrv-A-*/cleanup-diagnostics.txt')); check(len(ds) == 1 and f'group_not_empty:{pgid}' in ds[0].read_text(), ds)
+    shutil.rmtree(run)
+    print('OUTER_VERIFICATION=PASS (expected entry failure was detected)')
+except Exception as error:
+    detail = f'; preserved_run={run}' if run is not None else ''
+    print(f'OUTER_VERIFICATION=FAIL: {error}{detail}', file=sys.stderr); sys.exit(1)
+PY
+```
+
+在临时副本中仅把驱动替换为 `fcfed28b7` 版本可作旧版负对照。若旧驱动误报，同一命令应
+输出 `OUTER_VERIFICATION=FAIL` 并指出旧驱动误报；该非零表示检出反例，不是测试通过。
 
 ### 时间预算
 
@@ -233,6 +321,9 @@ TEST PASSED
 
 ### 已验证范围
 
-当前驱动已在 Linux x86_64 和 StarryOS x86_64（QEMU UEFI，无 KVM）上使用
-Node.js v22.24.0 验证。两端运行相同的入口，A、B 两组均通过。此场景尚未验证
-Node.js 24、其他架构或实体板卡。
+最终驱动已在 Linux x86_64 的 Node.js 22.24.0 与 24.15.0 上通过正常 A→B、晚生
+子进程拒绝、组状态未知、非法 PGID、watcher 归属未验证、从未启动 watcher 和已登记
+子进程清理场景。StarryOS x86_64（QEMU UEFI，无 KVM）使用 Node.js 22.24.0 在同一次
+启动中先通过正常 A→B，再让晚生子进程场景以 `CLEANUP_FAIL` 返回 1；B 未启动，独立
+观察确认子进程存活且属于原 PGID/SID，组探测返回 `true`。尚未验证 StarryOS 的 Node.js
+24、其他架构、实体板卡或默认 367 项套件。
