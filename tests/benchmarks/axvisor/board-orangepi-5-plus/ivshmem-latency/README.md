@@ -1,6 +1,6 @@
 # Orange Pi 5 Plus Linux 与 Zephyr ivshmem 往返延迟基准
 
-本用例测量 AxVisor 下 Linux 客户机与 Zephyr 客户机经 `ivshmem-pci` 往返一条 48 字节消息的延迟。Linux 在 Zephyr 上报延迟模式就绪后逐个发送探针帧，Zephyr 原样回显同一帧字节，Linux 逐字段校验回显并记录每次往返耗时。两侧打开连接后都会关闭门铃通知，此后只通过共享内存环轮询推进，一次往返里没有任何 MMIO 陷入。实现位于 [Linux 发起端](../../../../apps/linux/ivshmem/latency/main.c)、[Zephyr 回显端](../../../../apps/zephyr/ivshmem/samples/latency/src/main.c) 和 [公共帧定义](../../../../apps/common/ivshmem/include/tgos_ivshmem_app.h)。
+本用例测量 AxVisor 下 Linux 客户机与 Zephyr 客户机经 `ivshmem-pci` 往返一条 48 字节消息的延迟。Linux 在 Zephyr 上报延迟模式就绪后逐个发送探针帧，Zephyr 原样回显同一帧字节，Linux 逐字段校验回显并记录每次往返耗时。两侧打开连接后都会关闭门铃通知，此后只通过共享内存环轮询推进，一次往返里没有任何 MMIO 陷入。实现位于 [Linux 发起端](../../../../../apps/linux/ivshmem/latency/main.c)、[Zephyr 回显端](../../../../../apps/zephyr/ivshmem/samples/latency/src/main.c) 和 [公共帧定义](../../../../../apps/common/ivshmem/include/tgos_ivshmem_app.h)。
 
 与 [往返带宽基准](../ivshmem-benchmark/README.md) 相同，本用例的两台客户机都从板端根文件系统启动：Linux 从 `/dev/mmcblk0p2` 的 ext4 根分区启动，测试在板端 shell 里用 `sudo -n` 运行普通用户态程序；Zephyr 从板端 SD 分区加载 `zephyr.bin` 与 `zephyr.dtb`。本用例不使用 initramfs，也不从宿主内存加载任何客户机镜像。
 
@@ -33,7 +33,7 @@ musl-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -fno-common \
   -static -no-pie -Wl,--gc-sections -o ivshmem-linux-latency
 ```
 
-Zephyr 镜像由 [Zephyr 延迟 sample](../../../../apps/zephyr/ivshmem/samples/latency) 以板级 `orangepi_5_plus_rk3588` 构建，模块与设备树沿用现有 benchmark sample 的共享 profile；构建脚本会把 DTB 归一到运行时形态。两侧镜像的 `TGOS_IVSHMEM_LATENCY_ITERATIONS`（默认 1000）与 `TGOS_IVSHMEM_LATENCY_WARMUP`（默认 200）必须一致，板级 TOML 的成功正则也按默认值检查。
+Zephyr 镜像由 [Zephyr 延迟 sample](../../../../../apps/zephyr/ivshmem/samples/latency) 以板级 `orangepi_5_plus_rk3588` 构建，模块与设备树沿用现有 benchmark sample 的共享 profile；构建脚本会把 DTB 归一到运行时形态。两侧镜像的 `TGOS_IVSHMEM_LATENCY_ITERATIONS`（默认 1000）与 `TGOS_IVSHMEM_LATENCY_WARMUP`（默认 200）必须一致，板级 TOML 的成功正则也按默认值检查。
 
 ### 1.2 安装资产
 
@@ -98,7 +98,7 @@ cargo xtask axvisor test board \
   --board-type OrangePi-5-Plus
 ```
 
-性能清单把本用例与往返带宽用例合并成同一个板卡 check（`test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem`）：清单中的单个 `[[check.suite]]` 在 `orangepi-5-plus` 板卡下同时登记 `board-orangepi-5-plus/ivshmem-benchmark` 与 `board-orangepi-5-plus/ivshmem-latency`，一次调用就能在同一次上板里顺序跑完两个用例：
+性能清单把本用例与往返带宽用例归入同一个板卡 check（`test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem`）：清单中的单个 `[[check.suite]]` 在 `orangepi-5-plus` 板卡类型下同时登记 `board-orangepi-5-plus/ivshmem-benchmark` 与 `board-orangepi-5-plus/ivshmem-latency`；一条 `xtask` 命令会按顺序运行两个用例，但两个用例会各自申请独立的板卡会话，可能分配到不同物理板，因此同一个 check 与 `resource_group` 不保证同一次上板、同一会话或同一块物理板：
 
 ```sh
 cargo xtask axvisor test board \
@@ -143,11 +143,11 @@ IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency
 
 验收需要按顺序看到准备标记、模式行、统计行、Linux 的 `PASS` 行、包装脚本的退出标记和 Zephyr 的结束行。`echoes` 等于预热与测量轮数之和（默认 1200）。`IVSHMEM_LATENCY_DONE` 是程序在 `PASS` 行之后打印的哨兵行，用于在客户机日志里标出测量结束；脱离 VM 1 的前缀用的是它后面的退出标记行，两者顺序固定。板级 TOML 还覆盖客户机启动失败、根设备等待、段错误、`CONFIG_MAX_XLAT_TABLES` 不足、准备阶段失败以及两端基准 `FAIL`。Zephyr 回显的逐字段正确性由 Linux 侧校验保证，Zephyr 结束行只确认回显计数与结束状态。
 
-完整板测通过后，需要分项定位时，可按下列三个入口单独验证。三项入口分别覆盖 Linux 侧 Rust 行为、公共 C ABI 契约和 AxVisor 上的 Zephyr 板端流程。
+完整板测通过后，需要分项定位时，可按下列三个入口单独验证。三项入口分别覆盖 Linux 侧 Rust 与宿主契约、公共 C ABI 的单独复现和 AxVisor 上的 Zephyr 板端流程。
 
-1. **Linux Rust 单测**：`apps/linux/ivshmem/message-peer` 的 `ffi.rs` 与 `ivshmem.rs` 包含通知开关及轮询行为的 `#[cfg(test)]` 用例。该包当前不在 `scripts/test/std_crates.csv` 白名单中，`cargo xtask test --since <REF>` 不会选中它；按 `update-std-tests` 流程纳入白名单后，用 `cargo xtask test --since <REF>` 或完整白名单 `cargo xtask test` 执行，不能用 Clippy 替代行为测试。
+1. **Linux 宿主测试**：`apps/linux/ivshmem/message-peer`（软件包 `linux-ivshmem-subscriber`）的 `ffi.rs` 与 `ivshmem.rs` 包含通知开关及轮询行为的 `#[cfg(test)]` 用例，且该软件包已列入 `tools/ci/std_crates.csv` 白名单。`cargo xtask test` 的宿主测试入口已同时包含 `apps/linux/ivshmem/message-peer/tests/ivshmem_abi_contract.c` 的 Linux C ABI 契约（含 `ivshmem_set_notify`）与 Starry 对 `ivshmem_set_notify` 返回 `-EOPNOTSUPP` 的不支持契约。本次改动提交后，用 `cargo xtask test --since <REF>`（确认选中 `linux-ivshmem-subscriber`）或完整白名单 `cargo xtask test` 执行，不能用 Clippy 替代行为测试。
 
-2. **公共 C ABI 契约**：按 [`ivshmem_abi_contract.c`](../../../../apps/linux/ivshmem/message-peer/tests/ivshmem_abi_contract.c) 文件头的编译参数，从仓库根目录使用完整测试源路径，并通过带引号的环境变量指定与当前 Linux 主机同架构的静态库文件；交叉编译出的异构目标静态库不能直接链接运行。产物运行后输出 `ivshmem C ABI contract pass` 表示符号和空句柄错误语义通过：
+2. **公共 C ABI 契约的单独复现**：宿主 `cargo xtask test` 已包含该契约；如需脱离 cargo 单独定位，按 [`ivshmem_abi_contract.c`](../../../../../apps/linux/ivshmem/message-peer/tests/ivshmem_abi_contract.c) 文件头的编译参数，从仓库根目录使用完整测试源路径，并通过带引号的环境变量指定与当前 Linux 主机同架构的静态库文件；交叉编译出的异构目标静态库不能直接链接运行。产物运行后输出 `ivshmem C ABI contract pass` 表示所有导出符号（含 `ivshmem_set_notify`）和空句柄错误语义通过：
 
    ```sh
    IVSHMEM_STATIC_LIB=/path/to/liblinux_ivshmem.a
@@ -170,9 +170,11 @@ IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency
 
 协议状态（会话头、代际、`tx_tail`/`rx_head`、信用与载荷）全在 BAR2 共享内存里，BAR2 由 Stage-2 直映，读写不陷入；AxVisor 的 ivshmem 设备在门铃写时只更新两端的 BAR0 镜像寄存器与 MSI-X 待决位，不修改共享内存，宿主也不依赖门铃推进任何状态。因此两侧只要都不发门铃、都改成轮询共享内存，往返就只剩共享内存的读写。
 
-本用例通过公共 ABI 新增的开关（[`ivshmem_set_notify`](../../../../apps/common/ivshmem/include/ivshmem.h)）实现这一点：连接默认开启通知，保持所有既有应用的行为；调用 `ivshmem_set_notify(conn, 0)` 之后，该连接在 `send`/`recv`/`write_shared`/`read_shared`/`close` 路径上不再写对端门铃；延迟用例使用 MessageLanes 轮询 profile，因此这些路径也不再读写 BAR0 的事件状态与清除寄存器。两个延迟程序都在 `ivshmem_open_peer` 成功后立刻调用该函数关闭通知。
+本用例通过公共 ABI 新增的开关（[`ivshmem_set_notify`](../../../../../apps/common/ivshmem/include/ivshmem.h)）实现这一点：连接默认开启通知，保持所有既有应用的行为；调用 `ivshmem_set_notify(conn, 0)` 之后，该连接在 `send`/`recv`/`write_shared`/`read_shared`/`close` 路径上不再写对端门铃；延迟用例使用 MessageLanes 轮询 profile，因此这些路径也不再读写 BAR0 的事件状态与清除寄存器。两个延迟程序都在 `ivshmem_open_peer` 成功后立刻调用该函数关闭通知。
 
 边界要说清三点。其一，**打开连接这一步仍然带通知**：`ivshmem_open_peer` 发布会话时会各写一次门铃，开关只能对已打开的连接生效，所以模式行与统计行里的 `notify=poll` 描述的是打开之后的所有传输。其二，**两侧必须同时静默**：一侧关掉通知而另一侧还在等中断，等待方永远不会被唤醒，只会一直等到超时；对端关闭会话、会话失效这些事件同样写在共享会话状态里，轮询就能观察为 `-EPIPE`，不需要门铃。其三，**hello 等待与计时轮询不同**：Linux 在打印模式行前调用 `wait_for_hello()`，每次 `ivshmem_recv` 都传入 `timeout_ms = 1000` 作为单次有界等待，并由外层 60 秒截止时间兜底；进入 `exchange_probe()` 后，`send_until()` 与 `recv_until()` 才固定使用 `timeout_ms = 0` 的忙等轮询，使发送、Zephyr 回显接收和逐字段校验全部落在 `CLOCK_MONOTONIC_RAW` 计时窗口内。
+
+报告层只把统计行中明确带有 `notify=poll` 的样本发布到 `ivshmem-latency/roundtrip/*` 正式性能曲线；`notify=doorbell` 或缺少通知模式标记（解析为 `notify=unknown`）的样本只保留在报告明细中并注明未发布原因，正式板测若没有有效 `poll` 结果会直接报错。
 
 实测效果：改为轮询后，2026-12-23 板测的 `p50_us` 由旧版门铃模式的 178 µs 降到 3.500 µs、`p99_us` 由 249 µs 降到 3.792 µs，下降约 50 倍（旧版同批实测为 min/avg/p50/p95/p99/max ≈ 151/187/178/230/249/343 µs）。下面 §4.2 的表格都是轮询版的数据：板端 rootfs 启动形态的数据见 4.2 的第一张表，其余 11 步与 13 步两类记录来自改为板端 rootfs 启动之前的 initramfs 启动形态，程序侧的轮询与统计逻辑没有变化，数字只作量级参考。
 

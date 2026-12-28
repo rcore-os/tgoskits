@@ -77,7 +77,7 @@ cargo xtask axvisor test board \
   --board-type OrangePi-5-Plus
 ```
 
-性能清单把本用例与 [延迟基准](../ivshmem-latency/README.md) 合并成同一个板卡 check（`test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem`）：清单中的单个 `[[check.suite]]` 在 `orangepi-5-plus` 板卡下同时登记 `board-orangepi-5-plus/ivshmem-benchmark` 与 `board-orangepi-5-plus/ivshmem-latency`。需要与延迟用例共享一次上板时，从 TGOSKits 仓库根目录运行：
+性能清单把本用例与 [延迟基准](../ivshmem-latency/README.md) 归入同一个板卡 check（`test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem`）：清单中的单个 `[[check.suite]]` 在 `orangepi-5-plus` 板卡类型下同时登记 `board-orangepi-5-plus/ivshmem-benchmark` 与 `board-orangepi-5-plus/ivshmem-latency`。从 TGOSKits 仓库根目录可用一条 `xtask` 命令顺序运行两个用例；但两个用例会各自申请独立的板卡会话，可能分配到不同物理板，因此同一个 check 与 `resource_group` 不保证同一次上板、同一会话或同一块物理板：
 
 ```sh
 cargo xtask axvisor test board \

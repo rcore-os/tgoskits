@@ -49,67 +49,101 @@ struct latency {
   uint32_t iteration;
 };
 
-static uint64_t monotonic_ns(clockid_t clock_id) {
-  struct timespec now;
+struct latency_samples {
+  uint64_t values[TGOS_IVSHMEM_LATENCY_ITERATIONS];
+  uint64_t total_ns;
+};
 
-  if (clock_gettime(clock_id, &now) != 0) {
-    return 0U;
-  }
-  return (uint64_t)now.tv_sec * NS_PER_SECOND + (uint64_t)now.tv_nsec;
-}
+static int configure_polling(struct ivshmem *connection, struct latency *lat);
+static int wait_for_hello(struct ivshmem *connection, struct latency *lat);
+static void announce_mode(void);
+static int warmup_exchanges(struct ivshmem *connection, struct latency *lat);
+static int sample_exchanges(struct ivshmem *connection, struct latency *lat,
+                            struct latency_samples *samples);
+static void summarize_samples(const struct latency_samples *samples);
+static int finish_exchange(struct ivshmem *connection, struct latency *lat);
+static int close_connection(struct ivshmem *connection, struct latency *lat,
+                            int result);
+static int report_result(const struct latency *lat, int result);
 
-static int deadline_from(uint64_t span_ns, uint64_t *deadline) {
-  uint64_t start = monotonic_ns(CLOCK_MONOTONIC);
-
-  if (start == 0U) {
-    return -EIO;
-  }
-  *deadline = start + span_ns;
-  return 0;
-}
-
+static int exchange_probe(struct ivshmem *connection, struct latency *lat,
+                          enum probe_phase phase, uint32_t seq,
+                          uint64_t *elapsed_ns);
 static int send_until(struct ivshmem *connection, const void *data, size_t len,
-                      uint64_t deadline) {
-  for (;;) {
-    int result = ivshmem_send(connection, data, len, 0);
-
-    if (result == 0) {
-      return 0;
-    }
-    if (result != -EAGAIN) {
-      return result;
-    }
-    if (monotonic_ns(CLOCK_MONOTONIC) >= deadline) {
-      return -ETIMEDOUT;
-    }
-  }
-}
-
+                      uint64_t deadline);
 static int recv_until(struct ivshmem *connection, void *buffer, size_t cap,
-                      uint64_t deadline, uint32_t *spins) {
-  for (;;) {
-    int result = ivshmem_recv(connection, buffer, cap, 0);
+                      uint64_t deadline, uint32_t *spins);
+static int deadline_from(uint64_t span_ns, uint64_t *deadline);
+static uint64_t monotonic_ns(clockid_t clock_id);
+static const char *send_stage(enum probe_phase phase);
+static const char *recv_stage(enum probe_phase phase);
+static const char *verify_stage(enum probe_phase phase);
+static int compare_u64(const void *left, const void *right);
+static uint64_t percentile(const uint64_t *sorted, size_t count,
+                           uint32_t percent);
+static void print_us(const char *name, uint64_t nanoseconds);
 
-    if (result >= 0) {
-      return result;
-    }
-    if (result != -EAGAIN) {
-      return result;
-    }
-    *spins += 1U;
-    if ((*spins & 0x3fU) == 0U &&
-        monotonic_ns(CLOCK_MONOTONIC) >= deadline) {
-      return -ETIMEDOUT;
-    }
+int main(void) {
+  struct ivshmem *connection = NULL;
+  struct latency lat = {.stage = "open", .iteration = 0U};
+  static struct latency_samples samples;
+  int result;
+
+  setvbuf(stdout, NULL, _IONBF, 0);
+
+  /*
+   * The board root filesystem already has the ivshmem module loaded and the
+   * device node in place; the library finds the endpoint through the PCI sysfs
+   * attributes and its own device node, so opening the peer lane is the first
+   * step here, exactly as in the roundtrip benchmark program.
+   */
+  result = ivshmem_open_peer(0U, &connection);
+  if (result == 0) {
+    result = configure_polling(connection, &lat);
   }
+  if (result == 0) {
+    result = wait_for_hello(connection, &lat);
+  }
+  if (result == 0) {
+    announce_mode();
+  }
+  if (result == 0) {
+    result = warmup_exchanges(connection, &lat);
+  }
+  if (result == 0) {
+    result = sample_exchanges(connection, &lat, &samples);
+  }
+  if (result == 0) {
+    summarize_samples(&samples);
+  }
+  if (result == 0) {
+    result = finish_exchange(connection, &lat);
+  }
+  if (connection != NULL) {
+    result = close_connection(connection, &lat, result);
+  }
+  return report_result(&lat, result);
 }
 
-static int wait_for_hello(struct ivshmem *connection) {
+static int configure_polling(struct ivshmem *connection, struct latency *lat) {
+  /*
+   * Switch the connection silent before the first measured exchange. The
+   * session open just published is still announced, and from here on the peer
+   * sees this end only through the shared rings, which the spin loops below
+   * poll. Both ends must run silent: a peer still waiting for a doorbell would
+   * only ever time out.
+   */
+  lat->stage = "notify-mode";
+  return ivshmem_set_notify(connection, 0);
+}
+
+static int wait_for_hello(struct ivshmem *connection, struct latency *lat) {
   struct tgos_ivshmem_frame hello;
   struct tgos_ivshmem_frame frame;
   uint64_t deadline;
   int result;
 
+  lat->stage = "hello";
   tgos_ivshmem_latency_hello(&hello);
   result = deadline_from(HELLO_TIMEOUT_NS, &deadline);
   if (result != 0) {
@@ -142,16 +176,147 @@ static int wait_for_hello(struct ivshmem *connection) {
   }
 }
 
-static const char *send_stage(enum probe_phase phase) {
-  return phase == PROBE_WARMUP ? "warmup-send" : "measure-send";
+static void announce_mode(void) {
+  printf("AXVISOR_IVSHMEM_LATENCY_MODE=roundtrip frame_bytes=%u warmup=%u "
+         "iterations=%u notify=%s\n",
+         TGOS_IVSHMEM_FRAME_BYTES, TGOS_IVSHMEM_LATENCY_WARMUP,
+         TGOS_IVSHMEM_LATENCY_ITERATIONS, LATENCY_NOTIFY_TOKEN);
+  fflush(stdout);
 }
 
-static const char *recv_stage(enum probe_phase phase) {
-  return phase == PROBE_WARMUP ? "warmup-recv" : "measure-recv";
+static int warmup_exchanges(struct ivshmem *connection, struct latency *lat) {
+  uint64_t elapsed = 0U;
+
+  for (uint32_t iteration = 0U; iteration < TGOS_IVSHMEM_LATENCY_WARMUP;
+       iteration++) {
+    int result;
+
+    lat->iteration = iteration;
+    result = exchange_probe(connection, lat, PROBE_WARMUP, iteration, &elapsed);
+    if (result != 0) {
+      return result;
+    }
+  }
+  return 0;
 }
 
-static const char *verify_stage(enum probe_phase phase) {
-  return phase == PROBE_WARMUP ? "warmup-verify" : "measure-verify";
+static int sample_exchanges(struct ivshmem *connection, struct latency *lat,
+                            struct latency_samples *samples) {
+  samples->total_ns = 0U;
+  for (uint32_t iteration = 0U; iteration < TGOS_IVSHMEM_LATENCY_ITERATIONS;
+       iteration++) {
+    int result;
+
+    lat->iteration = iteration;
+    result = exchange_probe(connection, lat, PROBE_MEASURE, iteration,
+                            &samples->values[iteration]);
+    if (result != 0) {
+      return result;
+    }
+    samples->total_ns += samples->values[iteration];
+  }
+  return 0;
+}
+
+/*
+ * The measurement stays in nanoseconds; the published line reports
+ * microseconds with the nanosecond remainder kept as three decimals, so a
+ * value like 3208 ns prints as 3.208 without losing resolution.
+ */
+static void summarize_samples(const struct latency_samples *samples) {
+  static uint64_t sorted[TGOS_IVSHMEM_LATENCY_ITERATIONS];
+
+  memcpy(sorted, samples->values, sizeof(sorted));
+  qsort(sorted, TGOS_IVSHMEM_LATENCY_ITERATIONS, sizeof(sorted[0]), compare_u64);
+  printf("[test_output] latency roundtrip frame_bytes=%u iterations=%u "
+         "warmup=%u",
+         TGOS_IVSHMEM_FRAME_BYTES, TGOS_IVSHMEM_LATENCY_ITERATIONS,
+         TGOS_IVSHMEM_LATENCY_WARMUP);
+  print_us("min", sorted[0]);
+  print_us("avg", samples->total_ns / TGOS_IVSHMEM_LATENCY_ITERATIONS);
+  print_us("p50", percentile(sorted, TGOS_IVSHMEM_LATENCY_ITERATIONS, 50U));
+  print_us("p95", percentile(sorted, TGOS_IVSHMEM_LATENCY_ITERATIONS, 95U));
+  print_us("p99", percentile(sorted, TGOS_IVSHMEM_LATENCY_ITERATIONS, 99U));
+  print_us("max", sorted[TGOS_IVSHMEM_LATENCY_ITERATIONS - 1U]);
+  printf(" notify=%s\n", LATENCY_NOTIFY_TOKEN);
+  fflush(stdout);
+}
+
+static int finish_exchange(struct ivshmem *connection, struct latency *lat) {
+  struct tgos_ivshmem_frame done;
+  struct tgos_ivshmem_frame ack;
+  uint64_t deadline;
+  uint32_t spins = 0U;
+  int result;
+
+  tgos_ivshmem_latency_done(&done, TGOS_IVSHMEM_LATENCY_ITERATIONS,
+                            (uint64_t)TGOS_IVSHMEM_LATENCY_ITERATIONS);
+  lat->iteration = TGOS_IVSHMEM_LATENCY_ITERATIONS - 1U;
+
+  lat->stage = "done-send";
+  result = deadline_from(EXCHANGE_TIMEOUT_NS, &deadline);
+  if (result != 0) {
+    return result;
+  }
+  result = send_until(connection, &done, sizeof(done), deadline);
+  if (result != 0) {
+    return result;
+  }
+
+  lat->stage = "done-ack";
+  result = deadline_from(EXCHANGE_TIMEOUT_NS, &deadline);
+  if (result != 0) {
+    return result;
+  }
+  result = recv_until(connection, &ack, sizeof(ack), deadline, &spins);
+  if (result < 0) {
+    return result;
+  }
+  if (result != (int)sizeof(ack)) {
+    return -EPROTO;
+  }
+  return tgos_ivshmem_latency_ack_matches(&done, &ack) ? 0 : -EPROTO;
+}
+
+static int close_connection(struct ivshmem *connection, struct latency *lat,
+                            int result) {
+  int close_result = ivshmem_close(connection);
+
+  /*
+   * Close on every path after a successful open, including a notify-mode
+   * failure, so a failed start never leaves the session published. Preserve an
+   * earlier failure as the reported cause, and only surface a close failure
+   * when everything before it succeeded.
+   */
+  if (result == 0) {
+    lat->stage = "close";
+    result = close_result;
+  }
+  return result;
+}
+
+static int report_result(const struct latency *lat, int result) {
+  if (result != 0) {
+    printf("AXVISOR_IVSHMEM_BENCH_RESULT=FAIL mode=latency reason=%s "
+           "iteration=%" PRIu32 " error=%d\n",
+           lat->stage, lat->iteration, result);
+    fflush(stdout);
+    return 1;
+  }
+
+  printf("AXVISOR_IVSHMEM_BENCH_RESULT=PASS mode=latency iterations=%u "
+         "frame_bytes=%u roundtrips=%u verified=%u\n",
+         TGOS_IVSHMEM_LATENCY_ITERATIONS, TGOS_IVSHMEM_FRAME_BYTES,
+         TGOS_IVSHMEM_LATENCY_ITERATIONS, TGOS_IVSHMEM_LATENCY_ITERATIONS);
+  /*
+   * Sentinel line: it names the end of the measurement inside the guest log,
+   * so the board steps can tell a program that finished from one that is still
+   * running. The console wrapper prints its own exit marker after this line,
+   * and that marker is what detaches the console.
+   */
+  printf("IVSHMEM_LATENCY_DONE\n");
+  fflush(stdout);
+  return 0;
 }
 
 /*
@@ -211,6 +376,73 @@ static int exchange_probe(struct ivshmem *connection, struct latency *lat,
   return 0;
 }
 
+static const char *send_stage(enum probe_phase phase) {
+  return phase == PROBE_WARMUP ? "warmup-send" : "measure-send";
+}
+
+static const char *recv_stage(enum probe_phase phase) {
+  return phase == PROBE_WARMUP ? "warmup-recv" : "measure-recv";
+}
+
+static const char *verify_stage(enum probe_phase phase) {
+  return phase == PROBE_WARMUP ? "warmup-verify" : "measure-verify";
+}
+
+static int send_until(struct ivshmem *connection, const void *data, size_t len,
+                      uint64_t deadline) {
+  for (;;) {
+    int result = ivshmem_send(connection, data, len, 0);
+
+    if (result == 0) {
+      return 0;
+    }
+    if (result != -EAGAIN) {
+      return result;
+    }
+    if (monotonic_ns(CLOCK_MONOTONIC) >= deadline) {
+      return -ETIMEDOUT;
+    }
+  }
+}
+
+static int recv_until(struct ivshmem *connection, void *buffer, size_t cap,
+                      uint64_t deadline, uint32_t *spins) {
+  for (;;) {
+    int result = ivshmem_recv(connection, buffer, cap, 0);
+
+    if (result >= 0) {
+      return result;
+    }
+    if (result != -EAGAIN) {
+      return result;
+    }
+    *spins += 1U;
+    if ((*spins & 0x3fU) == 0U &&
+        monotonic_ns(CLOCK_MONOTONIC) >= deadline) {
+      return -ETIMEDOUT;
+    }
+  }
+}
+
+static int deadline_from(uint64_t span_ns, uint64_t *deadline) {
+  uint64_t start = monotonic_ns(CLOCK_MONOTONIC);
+
+  if (start == 0U) {
+    return -EIO;
+  }
+  *deadline = start + span_ns;
+  return 0;
+}
+
+static uint64_t monotonic_ns(clockid_t clock_id) {
+  struct timespec now;
+
+  if (clock_gettime(clock_id, &now) != 0) {
+    return 0U;
+  }
+  return (uint64_t)now.tv_sec * NS_PER_SECOND + (uint64_t)now.tv_nsec;
+}
+
 static int compare_u64(const void *left, const void *right) {
   uint64_t first = *(const uint64_t *)left;
   uint64_t second = *(const uint64_t *)right;
@@ -232,173 +464,7 @@ static uint64_t percentile(const uint64_t *sorted, size_t count,
   return sorted[rank - 1U];
 }
 
-/*
- * The measurement stays in nanoseconds; the published line reports
- * microseconds with the nanosecond remainder kept as three decimals, so a
- * value like 3208 ns prints as 3.208 without losing resolution.
- */
 static void print_us(const char *name, uint64_t nanoseconds) {
   printf(" %s_us=%" PRIu64 ".%03" PRIu64, name, nanoseconds / NS_PER_US,
          nanoseconds % NS_PER_US);
-}
-
-static int measure(struct ivshmem *connection, struct latency *lat) {
-  static uint64_t samples[TGOS_IVSHMEM_LATENCY_ITERATIONS];
-  static uint64_t sorted[TGOS_IVSHMEM_LATENCY_ITERATIONS];
-  uint64_t total = 0U;
-  uint64_t elapsed = 0U;
-  int result;
-
-  for (uint32_t iteration = 0U; iteration < TGOS_IVSHMEM_LATENCY_WARMUP;
-       iteration++) {
-    lat->iteration = iteration;
-    result = exchange_probe(connection, lat, PROBE_WARMUP, iteration, &elapsed);
-    if (result != 0) {
-      return result;
-    }
-  }
-
-  for (uint32_t iteration = 0U; iteration < TGOS_IVSHMEM_LATENCY_ITERATIONS;
-       iteration++) {
-    lat->iteration = iteration;
-    result = exchange_probe(connection, lat, PROBE_MEASURE, iteration,
-                            &samples[iteration]);
-    if (result != 0) {
-      return result;
-    }
-    total += samples[iteration];
-  }
-
-  memcpy(sorted, samples, sizeof(samples));
-  qsort(sorted, TGOS_IVSHMEM_LATENCY_ITERATIONS, sizeof(sorted[0]), compare_u64);
-  printf("[test_output] latency roundtrip frame_bytes=%u iterations=%u "
-         "warmup=%u",
-         TGOS_IVSHMEM_FRAME_BYTES, TGOS_IVSHMEM_LATENCY_ITERATIONS,
-         TGOS_IVSHMEM_LATENCY_WARMUP);
-  print_us("min", sorted[0]);
-  print_us("avg", total / TGOS_IVSHMEM_LATENCY_ITERATIONS);
-  print_us("p50", percentile(sorted, TGOS_IVSHMEM_LATENCY_ITERATIONS, 50U));
-  print_us("p95", percentile(sorted, TGOS_IVSHMEM_LATENCY_ITERATIONS, 95U));
-  print_us("p99", percentile(sorted, TGOS_IVSHMEM_LATENCY_ITERATIONS, 99U));
-  print_us("max", sorted[TGOS_IVSHMEM_LATENCY_ITERATIONS - 1U]);
-  printf(" notify=%s\n", LATENCY_NOTIFY_TOKEN);
-  fflush(stdout);
-  return 0;
-}
-
-static int finish_exchange(struct ivshmem *connection, struct latency *lat) {
-  struct tgos_ivshmem_frame done;
-  struct tgos_ivshmem_frame ack;
-  uint64_t deadline;
-  uint32_t spins = 0U;
-  int result;
-
-  tgos_ivshmem_latency_done(&done, TGOS_IVSHMEM_LATENCY_ITERATIONS,
-                            (uint64_t)TGOS_IVSHMEM_LATENCY_ITERATIONS);
-  lat->iteration = TGOS_IVSHMEM_LATENCY_ITERATIONS - 1U;
-
-  lat->stage = "done-send";
-  result = deadline_from(EXCHANGE_TIMEOUT_NS, &deadline);
-  if (result != 0) {
-    return result;
-  }
-  result = send_until(connection, &done, sizeof(done), deadline);
-  if (result != 0) {
-    return result;
-  }
-
-  lat->stage = "done-ack";
-  result = deadline_from(EXCHANGE_TIMEOUT_NS, &deadline);
-  if (result != 0) {
-    return result;
-  }
-  result = recv_until(connection, &ack, sizeof(ack), deadline, &spins);
-  if (result < 0) {
-    return result;
-  }
-  if (result != (int)sizeof(ack)) {
-    return -EPROTO;
-  }
-  return tgos_ivshmem_latency_ack_matches(&done, &ack) ? 0 : -EPROTO;
-}
-
-static int run_latency(struct ivshmem *connection, struct latency *lat) {
-  int result;
-
-  /*
-   * Switch the connection silent before the first measured exchange. The
-   * session open just published is still announced, and from here on the peer
-   * sees this end only through the shared rings, which the spin loops below
-   * poll. Both ends must run silent: a peer still waiting for a doorbell would
-   * only ever time out.
-   */
-  lat->stage = "notify-mode";
-  result = ivshmem_set_notify(connection, 0);
-  if (result != 0) {
-    return result;
-  }
-
-  lat->stage = "hello";
-  result = wait_for_hello(connection);
-  if (result != 0) {
-    return result;
-  }
-
-  printf("AXVISOR_IVSHMEM_LATENCY_MODE=roundtrip frame_bytes=%u warmup=%u "
-         "iterations=%u notify=%s\n",
-         TGOS_IVSHMEM_FRAME_BYTES, TGOS_IVSHMEM_LATENCY_WARMUP,
-         TGOS_IVSHMEM_LATENCY_ITERATIONS, LATENCY_NOTIFY_TOKEN);
-  fflush(stdout);
-  result = measure(connection, lat);
-  if (result != 0) {
-    return result;
-  }
-  return finish_exchange(connection, lat);
-}
-
-int main(void) {
-  struct ivshmem *connection = NULL;
-  struct latency lat = {.stage = "open", .iteration = 0U};
-  int result;
-
-  setvbuf(stdout, NULL, _IONBF, 0);
-
-  /*
-   * The board root filesystem already has the ivshmem module loaded and the
-   * device node in place; the library finds the endpoint through the PCI sysfs
-   * attributes and its own device node, so opening the peer lane is the first
-   * step here, exactly as in the roundtrip benchmark program.
-   */
-  result = ivshmem_open_peer(0U, &connection);
-  if (result == 0) {
-    int close_result;
-
-    result = run_latency(connection, &lat);
-    close_result = ivshmem_close(connection);
-    if (result == 0) {
-      lat.stage = "close";
-      result = close_result;
-    }
-  }
-  if (result != 0) {
-    printf("AXVISOR_IVSHMEM_BENCH_RESULT=FAIL mode=latency reason=%s "
-           "iteration=%" PRIu32 " error=%d\n",
-           lat.stage, lat.iteration, result);
-    fflush(stdout);
-    return 1;
-  }
-
-  printf("AXVISOR_IVSHMEM_BENCH_RESULT=PASS mode=latency iterations=%u "
-         "frame_bytes=%u roundtrips=%u verified=%u\n",
-         TGOS_IVSHMEM_LATENCY_ITERATIONS, TGOS_IVSHMEM_FRAME_BYTES,
-         TGOS_IVSHMEM_LATENCY_ITERATIONS, TGOS_IVSHMEM_LATENCY_ITERATIONS);
-  /*
-   * Sentinel line: it names the end of the measurement inside the guest log,
-   * so the board steps can tell a program that finished from one that is still
-   * running. The console wrapper prints its own exit marker after this line,
-   * and that marker is what detaches the console.
-   */
-  printf("IVSHMEM_LATENCY_DONE\n");
-  fflush(stdout);
-  return 0;
 }

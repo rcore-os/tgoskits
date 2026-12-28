@@ -264,7 +264,7 @@ class PerformanceReportTests(unittest.TestCase):
                 "task-switch", "Task switch", "AXVISOR_TASK_SWITCH_BENCH_BEGIN groups=10"
             )
 
-    def test_performance_report_renders_ivshmem_latency_result(self):
+    def test_historical_ivshmem_latency_without_notify_remains_unpublished(self):
         log_text = "\n".join(
             [
                 "[VM 1] AXVISOR_IVSHMEM_LATENCY_MODE=roundtrip frame_bytes=48 "
@@ -277,34 +277,27 @@ class PerformanceReportTests(unittest.TestCase):
             ]
         )
         report = ci_perf_report.render_report(
-            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-latency",
-            "Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip latency",
+            "board",
+            "IVSHMEM latency",
             log_text,
         )
 
+        *_, parsed_latency = ci_perf_report.parse_log(log_text)
+        self.assertEqual([row["notify"] for row in parsed_latency], ["unknown"])
         self.assertIn("#### IVSHMEM latency metrics (ns)", report)
         self.assertIn(
             "| frame_bytes | iterations | warmup | min_ns | avg_ns | p50_ns | "
-            "p95_ns | p99_ns | max_ns |",
+            "p95_ns | p99_ns | max_ns | notify | publish_status |",
             report,
         )
         self.assertIn(
-            "| 48 | 1000 | 200 | 21400 | 25150 | 24800 | 30200 | 35100 | 41200 |",
+            "| 48 | 1000 | 200 | 21400 | 25150 | 24800 | 30200 | 35100 | "
+            "41200 | unknown | not published: notify must be poll |",
             report,
         )
         self.assertIn("#### IVSHMEM benchmark result", report)
         self.assertIn("| PASS | latency | 48 | 1000 | 1000 | 1000 |", report)
-        self.assertEqual(
-            ci_perf_report.render_benchmarks(log_text),
-            [
-                {"name": "ivshmem-latency/roundtrip/min", "unit": "ns", "value": 21400.0},
-                {"name": "ivshmem-latency/roundtrip/avg", "unit": "ns", "value": 25150.0},
-                {"name": "ivshmem-latency/roundtrip/p50", "unit": "ns", "value": 24800.0},
-                {"name": "ivshmem-latency/roundtrip/p95", "unit": "ns", "value": 30200.0},
-                {"name": "ivshmem-latency/roundtrip/p99", "unit": "ns", "value": 35100.0},
-                {"name": "ivshmem-latency/roundtrip/max", "unit": "ns", "value": 41200.0},
-            ],
-        )
+        self.assertEqual(ci_perf_report.render_benchmarks(log_text), [])
         # A latency run never feeds the bandwidth tables or series.
         self.assertNotIn("#### IVSHMEM roundtrip per-case bandwidth", report)
         self.assertNotIn("#### IVSHMEM benchmark per-case bandwidth", report)
@@ -313,7 +306,7 @@ class PerformanceReportTests(unittest.TestCase):
         good = (
             "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
             "warmup=200 min_ns=21400 avg_ns=25150 p50_ns=24800 p95_ns=30200 "
-            "p99_ns=35100 max_ns=41200"
+            "p99_ns=35100 max_ns=41200 notify=poll"
         )
         unordered = (
             "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
@@ -346,7 +339,8 @@ class PerformanceReportTests(unittest.TestCase):
         report = ci_perf_report.render_report("board", "IVSHMEM latency", log_text)
 
         self.assertIn(
-            "| 48 | 1000 | 200 | 21400 | 25150 | 24800 | 30200 | 35100 | 41200 |",
+            "| 48 | 1000 | 200 | 21400 | 25150 | 24800 | 30200 | 35100 | "
+            "41200 | poll | published |",
             report,
         )
         self.assertNotIn("| 64 |", report)
@@ -395,11 +389,12 @@ class PerformanceReportTests(unittest.TestCase):
 
         self.assertIn(
             "| frame_bytes | iterations | warmup | min_ns | avg_ns | p50_ns | "
-            "p95_ns | p99_ns | max_ns | notify |",
+            "p95_ns | p99_ns | max_ns | notify | publish_status |",
             report,
         )
         self.assertIn(
-            "| 48 | 1000 | 200 | 3100 | 4200 | 4100 | 5600 | 6900 | 8200 | poll |",
+            "| 48 | 1000 | 200 | 3100 | 4200 | 4100 | 5600 | 6900 | 8200 | "
+            "poll | published |",
             report,
         )
         self.assertEqual(
@@ -414,31 +409,223 @@ class PerformanceReportTests(unittest.TestCase):
             ],
         )
 
-    def test_ivshmem_latency_keeps_known_notify_modes_and_rejects_unknown_ones(self):
+    def test_ivshmem_latency_keeps_unpublished_modes_and_rejects_invalid_notify(self):
         doorbell = (
             "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
             "warmup=200 min_ns=21400 avg_ns=25150 p50_ns=24800 p95_ns=30200 "
             "p99_ns=35100 max_ns=41200 notify=doorbell"
         )
-        unknown = (
+        invalid = (
             "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
             "warmup=200 min_ns=21400 avg_ns=25150 p50_ns=24800 p95_ns=30200 "
             "p99_ns=35100 max_ns=41200 notify=sleep"
         )
-        # A line from before the notify token existed keeps parsing under the
-        # original rules and needs no notification column of its own.
+        # A line from before the notify token existed stays in the details as
+        # unknown, but is never published as poll.
         legacy = (
             "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
             "warmup=200 min_ns=51400 avg_ns=60150 p50_ns=59800 p95_ns=67200 "
             "p99_ns=70100 max_ns=71200"
         )
-        log_text = "\n".join([doorbell, unknown, legacy])
+        log_text = "\n".join([doorbell, invalid, legacy])
+        *_, parsed_latency = ci_perf_report.parse_log(log_text)
+        self.assertEqual(
+            [row["notify"] for row in parsed_latency],
+            ["doorbell", "sleep", "unknown"],
+        )
         report = ci_perf_report.render_report("board", "IVSHMEM latency", log_text)
 
-        self.assertIn("| doorbell |", report)
+        self.assertIn("| doorbell | not published: notify must be poll |", report)
+        self.assertIn("| unknown | not published: notify must be poll |", report)
         self.assertNotIn("| sleep |", report)
         self.assertIn("> 已忽略 1 条不一致的 IVSHMEM 延迟样本", report)
-        self.assertEqual(len(ci_perf_report.render_benchmarks(log_text)), 12)
+        self.assertEqual(ci_perf_report.render_benchmarks(log_text), [])
+
+    def test_ivshmem_latency_publishes_only_poll_and_preserves_bandwidth(self):
+        bandwidth_256 = (
+            "[test_output] average sendBandwidth = 2263.10 MB/s, "
+            "average receiveBandwidth = 1505.03 MB/s, "
+            "testTime = 100, datasize = 262144"
+        )
+        bandwidth_1m = (
+            "[test_output] average sendBandwidth = 1000.00 MB/s, "
+            "average receiveBandwidth = 900.00 MB/s, "
+            "testTime = 100, datasize = 1048576"
+        )
+        poll = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=3.208 avg_us=3.621 p50_us=3.500 p95_us=3.500 "
+            "p99_us=3.792 max_us=60.958 notify=poll"
+        )
+        doorbell = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=4.208 avg_us=4.621 p50_us=4.500 p95_us=4.500 "
+            "p99_us=4.792 max_us=60.958 notify=doorbell"
+        )
+        unknown = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=5.208 avg_us=5.621 p50_us=5.500 p95_us=5.500 "
+            "p99_us=5.792 max_us=60.958"
+        )
+        log_text = "\n".join([bandwidth_256, bandwidth_1m, poll, doorbell, unknown])
+
+        *_, parsed_latency = ci_perf_report.parse_log(log_text)
+        self.assertEqual(
+            [row["notify"] for row in parsed_latency],
+            ["poll", "doorbell", "unknown"],
+        )
+
+        poll_metrics = [
+            {"name": "ivshmem-latency/roundtrip/min", "unit": "us", "value": 3.208},
+            {"name": "ivshmem-latency/roundtrip/avg", "unit": "us", "value": 3.621},
+            {"name": "ivshmem-latency/roundtrip/p50", "unit": "us", "value": 3.5},
+            {"name": "ivshmem-latency/roundtrip/p95", "unit": "us", "value": 3.5},
+            {"name": "ivshmem-latency/roundtrip/p99", "unit": "us", "value": 3.792},
+            {"name": "ivshmem-latency/roundtrip/max", "unit": "us", "value": 60.958},
+        ]
+        bandwidth_metrics = [
+            {"name": "ivshmem-bench/send/256KiB", "unit": "MB/s", "value": 2263.10},
+            {"name": "ivshmem-bench/receive/256KiB", "unit": "MB/s", "value": 1505.03},
+            {"name": "ivshmem-bench/send/1MiB", "unit": "MB/s", "value": 1000.0},
+            {"name": "ivshmem-bench/receive/1MiB", "unit": "MB/s", "value": 900.0},
+        ]
+        published = ci_perf_report.render_benchmarks(log_text)
+        self.assertEqual(len(published), 10)
+        self.assertEqual(published, [*bandwidth_metrics, *poll_metrics])
+        self.assertEqual(ci_perf_report.render_benchmarks(poll), poll_metrics)
+        self.assertEqual(ci_perf_report.render_benchmarks(doorbell), [])
+        self.assertEqual(ci_perf_report.render_benchmarks(unknown), [])
+
+        report = ci_perf_report.render_report("board", "IVSHMEM latency", log_text)
+        self.assertIn("#### IVSHMEM benchmark per-case bandwidth", report)
+        self.assertIn(
+            "| 48 | 1000 | 200 | 3.208 | 3.621 | 3.500 | 3.500 | 3.792 | "
+            "60.958 | poll | published |",
+            report,
+        )
+        self.assertIn(
+            "| 48 | 1000 | 200 | 4.208 | 4.621 | 4.500 | 4.500 | 4.792 | "
+            "60.958 | doorbell | not published: notify must be poll |",
+            report,
+        )
+        self.assertIn(
+            "| 48 | 1000 | 200 | 5.208 | 5.621 | 5.500 | 5.500 | 5.792 | "
+            "60.958 | unknown | not published: notify must be poll |",
+            report,
+        )
+
+    def test_formal_ivshmem_publish_requires_poll_while_report_keeps_details(self):
+        bandwidth = (
+            "[test_output] average sendBandwidth = 2263.10 MB/s, "
+            "average receiveBandwidth = 1505.03 MB/s, "
+            "testTime = 100, datasize = 262144"
+        )
+        poll = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=3.208 avg_us=3.621 p50_us=3.500 p95_us=3.500 "
+            "p99_us=3.792 max_us=60.958 notify=poll"
+        )
+        doorbell = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=4.208 avg_us=4.621 p50_us=4.500 p95_us=4.500 "
+            "p99_us=4.792 max_us=60.958 notify=doorbell"
+        )
+        unknown = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=5.208 avg_us=5.621 p50_us=5.500 p95_us=5.500 "
+            "p99_us=5.792 max_us=60.958"
+        )
+        invalid_poll = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=3.208 avg_us=3.621 p50_us=4.000 p95_us=3.500 "
+            "p99_us=3.792 max_us=60.958 notify=poll"
+        )
+        formal_ids = (
+            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem",
+            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-latency",
+        )
+        missing_poll_logs = (
+            (doorbell, "| doorbell | not published: notify must be poll |"),
+            (unknown, "| unknown | not published: notify must be poll |"),
+            (bandwidth, "#### IVSHMEM benchmark per-case bandwidth"),
+            (
+                "\n".join([bandwidth, doorbell, unknown]),
+                "| unknown | not published: notify must be poll |",
+            ),
+            (
+                "\n".join([bandwidth, invalid_poll]),
+                "> 已忽略 1 条不一致的 IVSHMEM 延迟样本",
+            ),
+        )
+        for check_id in formal_ids:
+            for log_text, expected_detail in missing_poll_logs:
+                with self.subTest(check_id=check_id, log=log_text):
+                    with self.assertRaisesRegex(
+                        ValueError, "missing valid poll IVSHMEM latency result"
+                    ):
+                        ci_perf_report.render_benchmarks(log_text, check_id)
+                    report = ci_perf_report.render_report(check_id, "IVSHMEM", log_text)
+                    self.assertIn(expected_detail, report)
+
+            mixed = "\n".join([bandwidth, poll, doorbell, unknown])
+            metrics = ci_perf_report.render_benchmarks(mixed, check_id)
+            self.assertEqual(len(metrics), 8)
+            self.assertEqual(
+                metrics[2:],
+                [
+                    {"name": "ivshmem-latency/roundtrip/min", "unit": "us", "value": 3.208},
+                    {"name": "ivshmem-latency/roundtrip/avg", "unit": "us", "value": 3.621},
+                    {"name": "ivshmem-latency/roundtrip/p50", "unit": "us", "value": 3.5},
+                    {"name": "ivshmem-latency/roundtrip/p95", "unit": "us", "value": 3.5},
+                    {"name": "ivshmem-latency/roundtrip/p99", "unit": "us", "value": 3.792},
+                    {"name": "ivshmem-latency/roundtrip/max", "unit": "us", "value": 60.958},
+                ],
+            )
+            report = ci_perf_report.render_report(check_id, "IVSHMEM", mixed)
+            self.assertIn("| poll | published |", report)
+            self.assertIn("| doorbell | not published: notify must be poll |", report)
+            self.assertIn("| unknown | not published: notify must be poll |", report)
+
+    def test_cli_keeps_formal_detail_before_publish_failure(self):
+        doorbell = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=4.208 avg_us=4.621 p50_us=4.500 p95_us=4.500 "
+            "p99_us=4.792 max_us=60.958 notify=doorbell"
+        )
+        unknown = (
+            "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
+            "warmup=200 min_us=5.208 avg_us=5.621 p50_us=5.500 p95_us=5.500 "
+            "p99_us=5.792 max_us=60.958"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "log.txt"
+            report = Path(directory) / "report.md"
+            output = Path(directory) / "metrics.json"
+            log.write_text("\n".join([doorbell, unknown]), encoding="utf-8")
+            args = [
+                "ci_perf_report.py",
+                "--check-id",
+                "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem",
+                "--check-name",
+                "IVSHMEM",
+                "--log",
+                str(log),
+                "--output",
+                str(report),
+                "--json-output",
+                str(output),
+            ]
+            stderr = io.StringIO()
+            with patch.object(sys, "argv", args), redirect_stderr(stderr):
+                self.assertEqual(ci_perf_report.main(), 1)
+
+            report_text = report.read_text(encoding="utf-8")
+            self.assertIn("| doorbell | not published: notify must be poll |", report_text)
+            self.assertIn("| unknown | not published: notify must be poll |", report_text)
+            self.assertFalse(output.exists())
+            self.assertIn(
+                "missing valid poll IVSHMEM latency result", stderr.getvalue()
+            )
 
     def test_performance_report_renders_microsecond_latency_result(self):
         log_text = "\n".join(
@@ -462,11 +649,12 @@ class PerformanceReportTests(unittest.TestCase):
         self.assertNotIn("#### IVSHMEM latency metrics (ns)", report)
         self.assertIn(
             "| frame_bytes | iterations | warmup | min_us | avg_us | p50_us | "
-            "p95_us | p99_us | max_us | notify |",
+            "p95_us | p99_us | max_us | notify | publish_status |",
             report,
         )
         self.assertIn(
-            "| 48 | 1000 | 200 | 3.208 | 3.621 | 3.500 | 3.500 | 3.792 | 60.958 | poll |",
+            "| 48 | 1000 | 200 | 3.208 | 3.621 | 3.500 | 3.500 | 3.792 | "
+            "60.958 | poll | published |",
             report,
         )
         self.assertEqual(
@@ -490,7 +678,7 @@ class PerformanceReportTests(unittest.TestCase):
         nanosecond = (
             "[test_output] latency roundtrip frame_bytes=48 iterations=1000 "
             "warmup=200 min_ns=21400 avg_ns=25150 p50_ns=24800 p95_ns=30200 "
-            "p99_ns=35100 max_ns=41200"
+            "p99_ns=35100 max_ns=41200 notify=poll"
         )
         log_text = "\n".join([microsecond, nanosecond])
         report = ci_perf_report.render_report("board", "IVSHMEM latency", log_text)
@@ -500,11 +688,13 @@ class PerformanceReportTests(unittest.TestCase):
         self.assertIn("#### IVSHMEM latency metrics (us)", report)
         self.assertIn("#### IVSHMEM latency metrics (ns)", report)
         self.assertIn(
-            "| 48 | 1000 | 200 | 3.208 | 3.621 | 3.500 | 3.500 | 3.792 | 60.958 | poll |",
+            "| 48 | 1000 | 200 | 3.208 | 3.621 | 3.500 | 3.500 | 3.792 | "
+            "60.958 | poll | published |",
             report,
         )
         self.assertIn(
-            "| 48 | 1000 | 200 | 21400 | 25150 | 24800 | 30200 | 35100 | 41200 |",
+            "| 48 | 1000 | 200 | 21400 | 25150 | 24800 | 30200 | 35100 | "
+            "41200 | poll | published |",
             report,
         )
         self.assertNotIn("已忽略", report)
@@ -599,7 +789,8 @@ class PerformanceReportTests(unittest.TestCase):
 
         self.assertIn("#### IVSHMEM latency metrics (us)", report)
         self.assertIn(
-            "| 48 | 1000 | 200 | 3.208 | 3.621 | 3.500 | 3.500 | 3.792 | 60.958 | poll |",
+            "| 48 | 1000 | 200 | 3.208 | 3.621 | 3.500 | 3.500 | 3.792 | "
+            "60.958 | poll | published |",
             report,
         )
         self.assertNotIn("| 0.000 |", report)

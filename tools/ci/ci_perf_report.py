@@ -47,8 +47,8 @@ IVSHMEM_LATENCY_PATTERN = re.compile(
     r"p99_ns\s*=\s*(?P<p99_ns>\d+)\s+"
     r"max_ns\s*=\s*(?P<max_ns>\d+)"
     r")"
-    # The trailing notification mode is optional: a log written before the
-    # benchmark switched to polling keeps parsing under the original rules.
+    # The trailing notification mode is optional: historical logs without it
+    # still parse, and parse_log marks them unknown instead of guessing poll.
     r"(?:\s+notify\s*=\s*(?P<notify>\S+))?\s*$"
 )
 IVSHMEM_LATENCY_STATISTICS = ("min", "avg", "p50", "p95", "p99", "max")
@@ -58,9 +58,19 @@ IVSHMEM_LATENCY_FIELDS = {
     "ns": tuple(f"{name}_ns" for name in IVSHMEM_LATENCY_STATISTICS),
 }
 IVSHMEM_LATENCY_FRAME_BYTES = 48
-# Only the two paths the benchmark can take are accepted: doorbell
-# notifications, or both peers polling their shared rings.
-IVSHMEM_LATENCY_NOTIFY_MODES = ("poll", "doorbell")
+IVSHMEM_LATENCY_UNKNOWN_NOTIFY = "unknown"
+# `unknown` marks historical rows that predate the notify token. Doorbell and
+# unknown rows stay visible in report details but never enter the formal poll
+# series.
+IVSHMEM_LATENCY_NOTIFY_MODES = (
+    "poll",
+    "doorbell",
+    IVSHMEM_LATENCY_UNKNOWN_NOTIFY,
+)
+IVSHMEM_LATENCY_PUBLISHED_NOTIFY = "poll"
+IVSHMEM_LATENCY_FORMAL_CHECK_PREFIX = "test-axvisor-self-hosted-board-"
+IVSHMEM_LATENCY_FORMAL_CHECK_SUFFIXES = ("-ivshmem", "-ivshmem-latency")
+IVSHMEM_LATENCY_PUBLISH_STATUS_FIELD = "publish_status"
 
 
 def ivshmem_latency_row_unit(row: dict[str, str]) -> str | None:
@@ -113,7 +123,7 @@ def ivshmem_latency_row_is_valid(row: dict[str, str]) -> bool:
     if row.get("frame_bytes") != str(IVSHMEM_LATENCY_FRAME_BYTES):
         return False
     notify = row.get("notify")
-    if notify is not None and notify not in IVSHMEM_LATENCY_NOTIFY_MODES:
+    if notify not in IVSHMEM_LATENCY_NOTIFY_MODES:
         return False
     unit = ivshmem_latency_row_unit(row)
     if unit is None:
@@ -133,6 +143,21 @@ def ivshmem_latency_row_is_valid(row: dict[str, str]) -> bool:
     if any(left > right for left, right in zip(ordered, ordered[1:])):
         return False
     return ordered[0] <= average <= ordered[-1]
+
+
+def ivshmem_latency_row_is_publishable(row: dict[str, str]) -> bool:
+    """Return whether a valid latency row may enter the formal poll series."""
+    return (
+        row.get("notify") == IVSHMEM_LATENCY_PUBLISHED_NOTIFY
+        and ivshmem_latency_row_is_valid(row)
+    )
+
+
+def ivshmem_latency_publish_status(row: dict[str, str]) -> str:
+    """Explain whether a valid detail row is written to the formal series."""
+    if ivshmem_latency_row_is_publishable(row):
+        return "published"
+    return "not published: notify must be poll"
 
 
 RUNTIME_MEMORY_MARKER = "ARCEOS_RUNTIME_MEMORY_RESULT"
@@ -280,6 +305,7 @@ COLUMN_ORDER = (
     "p99_us",
     "max_us",
     "notify",
+    IVSHMEM_LATENCY_PUBLISH_STATUS_FIELD,
 )
 
 
@@ -551,10 +577,18 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
     roundtrip_cases = [case for case in ivshmem_cases if case.get("mode") == "roundtrip"]
     legacy_cases = [case for case in ivshmem_cases if "mode" not in case]
     latency_rows = [row for row in ivshmem_latency if ivshmem_latency_row_is_valid(row)]
+    latency_detail_rows = [
+        {**row, IVSHMEM_LATENCY_PUBLISH_STATUS_FIELD: ivshmem_latency_publish_status(row)}
+        for row in latency_rows
+    ]
     # The microsecond and the legacy nanosecond batches never share a table:
     # each section title carries the unit of every number it lists.
-    latency_us_rows = [row for row in latency_rows if ivshmem_latency_row_unit(row) == "us"]
-    latency_ns_rows = [row for row in latency_rows if ivshmem_latency_row_unit(row) == "ns"]
+    latency_us_rows = [
+        row for row in latency_detail_rows if ivshmem_latency_row_unit(row) == "us"
+    ]
+    latency_ns_rows = [
+        row for row in latency_detail_rows if ivshmem_latency_row_unit(row) == "ns"
+    ]
     rejected_latency = len(ivshmem_latency) - len(latency_rows)
 
     sections = [
@@ -641,12 +675,11 @@ def parse_log(log_text: str) -> tuple[
             ivshmem_cases.append(case)
         if match := IVSHMEM_LATENCY_PATTERN.search(line):
             # A statistics line names either the `*_us` or the `*_ns` fields.
-            # Drop the groups the other branch did not match, and the absent
-            # notification mode, so every row and its table only list the
-            # fields the line actually carried.
-            ivshmem_latency.append(
-                {key: value for key, value in match.groupdict().items() if value is not None}
-            )
+            # Keep the original notify token when present, and make historical
+            # rows without one explicit so publication never guesses poll.
+            row = {key: value for key, value in match.groupdict().items() if value is not None}
+            row.setdefault("notify", IVSHMEM_LATENCY_UNKNOWN_NOTIFY)
+            ivshmem_latency.append(row)
         if match := IVSHMEM_RESULT_PATTERN.search(line):
             fields = {"status": match.group("status")}
             fields.update(parse_fields(match.group("fields")))
@@ -673,8 +706,6 @@ def render_benchmarks(log_text: str, check_id: str = "") -> list[dict[str, objec
     runtime_metrics = _runtime_memory_metrics(
         log_text, check_id, mode, axvisor_results, starry_metrics
     )
-    if runtime_metrics:
-        return runtime_metrics
     (
         _,
         vcpu_results,
@@ -683,6 +714,18 @@ def render_benchmarks(log_text: str, check_id: str = "") -> list[dict[str, objec
         task_switch_groups,
         ivshmem_latency,
     ) = axvisor_results
+    published_latency_rows = [
+        row for row in ivshmem_latency if ivshmem_latency_row_is_publishable(row)
+    ]
+    is_formal_ivshmem_check = check_id.startswith(
+        IVSHMEM_LATENCY_FORMAL_CHECK_PREFIX
+    ) and check_id.endswith(IVSHMEM_LATENCY_FORMAL_CHECK_SUFFIXES)
+    if is_formal_ivshmem_check and not published_latency_rows:
+        raise ValueError(
+            f"missing valid poll IVSHMEM latency result for formal board benchmark: {check_id}"
+        )
+    if runtime_metrics:
+        return runtime_metrics
     benchmarks: list[dict[str, object]] = []
     for result in vcpu_results:
         if "blocks_per_second" in result:
@@ -717,9 +760,9 @@ def render_benchmarks(log_text: str, check_id: str = "") -> list[dict[str, objec
                 "value": float(group["avg_cycles"]),
             }
         )
-    for row in ivshmem_latency:
+    for row in published_latency_rows:
         unit = ivshmem_latency_row_unit(row)
-        if unit is None or not ivshmem_latency_row_is_valid(row):
+        if unit is None:
             continue
         # The series names stay the same across both forms; the unit field
         # records which scale the numbers were published in.
@@ -940,8 +983,8 @@ def main() -> int:
         report = render_report(args.check_id, args.check_name, log_text)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(report, encoding="utf-8")
+        benchmarks = render_benchmarks(log_text, args.check_id)
         if args.json_output is not None:
-            benchmarks = render_benchmarks(log_text, args.check_id)
             args.json_output.parent.mkdir(parents=True, exist_ok=True)
             args.json_output.write_text(
                 json.dumps(benchmarks, indent=2, ensure_ascii=False), encoding="utf-8"
