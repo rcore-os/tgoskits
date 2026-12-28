@@ -109,10 +109,12 @@ fn gpu_identity() -> Option<GpuIdentity> {
         .map(|(_, identity)| identity)
 }
 
+#[cfg(feature = "graphics")]
 fn card_present() -> bool {
     crate::compat::drm::device().is_some_and(|d| d.primary_minor_index().is_some())
 }
 
+#[cfg(feature = "graphics")]
 fn gpu_present() -> bool {
     crate::compat::drm::device().is_some_and(|d| d.render_minor_index().is_some())
 }
