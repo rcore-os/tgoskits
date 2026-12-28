@@ -870,6 +870,13 @@ mod tests {
         run_cases_with_runner(root, std::slice::from_ref(&case), combined.clone(), &agent)
             .await
             .unwrap();
+        let grading_calls = || {
+            fs::read_to_string(program.with_extension("args"))
+                .unwrap()
+                .matches("You are grading one offline code-review case")
+                .count()
+        };
+        assert_eq!(grading_calls(), 4);
         // A newer skill can extend the three frozen checks. It must actually
         // run the new inspection before asking for the single final verdict.
         fs::write(refs.join("destruction.md"), "trace implicit exits").unwrap();
@@ -890,6 +897,7 @@ mod tests {
         );
         let updated = read_json::<serde_json::Value>(&extended.join("summary.json")).unwrap();
         assert_eq!(updated["cases"][0]["telemetry"]["input_tokens"], 20);
+        assert_eq!(grading_calls(), 5);
         fs::remove_file(program.with_extension("extra")).unwrap();
         fs::write(checked.join(&case.id).join("stages/1/review.json"), "{}").unwrap();
         combined.output = Some(root.join("different-input"));
@@ -962,13 +970,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("drafts.json"));
-        let calls = fs::read_to_string(format!("{}.args", program.display())).unwrap();
-        assert_eq!(
-            calls
-                .matches("You are grading one offline code-review case")
-                .count(),
-            4
-        );
+        assert_eq!(grading_calls(), 5);
     }
 
     #[cfg(unix)]
