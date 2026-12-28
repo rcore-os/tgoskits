@@ -640,7 +640,13 @@ mod tests {
         assert_eq!(summary["reviewer"]["reasoning_effort"], "custom effort");
         assert_eq!(summary["grader"], summary["reviewer"]);
         let captured_args = fs::read_to_string(format!("{}.args", program.display())).unwrap();
-        assert!(captured_args.contains("/review-single-pr offline-benchmark"));
+        assert!(
+            captured_args
+                .lines()
+                .any(|s| s == "/review-single-pr offline-benchmark")
+        );
+        assert!(captured_args.contains("--append-system-prompt\n"));
+        assert_eq!(captured_args.matches("禁止启动应用").count(), 1);
         assert_eq!(
             captured_args
                 .matches("You are grading one offline code-review case")
@@ -671,7 +677,8 @@ mod tests {
         assert_eq!(reverse_summary["grader"], reverse_summary["reviewer"]);
         assert_eq!(reverse_summary["caught"], 1);
         let captured_args = fs::read_to_string(format!("{}.args", program.display())).unwrap();
-        assert!(captured_args.contains("$review-single-pr offline-benchmark"));
+        assert!(captured_args.contains("\n\n$review-single-pr offline-benchmark\n"));
+        assert_eq!(captured_args.matches("禁止启动应用").count(), 2);
 
         let mut control = test_run_args(workspace.path().join("control"));
         fs::write(
@@ -774,6 +781,7 @@ mod tests {
             calls.matches("$review-single-pr offline-benchmark").count(),
             5
         );
+        assert_eq!(calls.matches("禁止启动应用").count(), 5);
         assert_eq!(
             calls
                 .matches("You are grading one offline code-review case")
