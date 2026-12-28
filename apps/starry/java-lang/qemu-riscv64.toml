@@ -1,4 +1,4 @@
-# java-lang riscv64 — multi-JDK (17/21/23/25) language carpet on StarryOS.
+# java-lang riscv64 — multi-JDK (17/21/23/25) language carpet on Starry.
 # Runnable JDK set = 17/21/23/25 (matches run-java.sh `RUNNABLE JDKs:` gate output, README,
 # and PR body). JDK25 now RUNS on riscv64: the prebuilt riscv64 server VMs emitted the
 # reserved compressed instruction C.LUI x5,0 (0x6281) from JIT code → IllegalInstruction on

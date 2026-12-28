@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a single Codex task or an interactive session inside StarryOS QEMU."""
+"""Run a single Codex task or an interactive session inside Starry QEMU."""
 import argparse
 from contextlib import contextmanager
 import getpass
@@ -217,12 +217,12 @@ def main():
     elif not sys.stdin.isatty() or not sys.stdout.isatty():
         parser.error('chat requires an interactive terminal')
     session = Session(read_key(parser), args.model, [args.mode], prompt=prompt)
-    print(f'Starting StarryOS with {args.model} ...', file=sys.stderr, flush=True)
+    print(f'Starting Starry with {args.model} ...', file=sys.stderr, flush=True)
     status = launch(session, args.mode)
     if session.error:
         raise SystemExit(session.error)
     if status:
-        raise SystemExit(f'StarryOS session failed (status {status})')
+        raise SystemExit(f'Starry session failed (status {status})')
     stats = session.stats
     print(f"MiMo responses: {stats['completed']}, tool calls: {stats['tool_calls'][args.mode]}",
           file=sys.stderr)

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-cd ../../../../../test-suit/starryos
+cd ../../../../../tests/system/starry
 (cd common && sh runner/prepare-system-runner.sh)
 mkdir "$AXBUILD_HOST_ASSETS/projects"
 cd qemu/standard/system

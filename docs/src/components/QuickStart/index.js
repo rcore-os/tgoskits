@@ -3,7 +3,7 @@ import Link from '@docusaurus/Link';
 import styles from './styles.module.css';
 
 const checkout = 'git clone https://github.com/rcore-os/tgoskits.git\ncd tgoskits';
-const prompt = '$studio 运行 StarryOS';
+const prompt = '$studio 运行 Starry';
 const command = 'cargo xtask starry defconfig qemu-x86_64\ncargo xtask starry qemu';
 
 export default function QuickStart({children}) {
@@ -28,7 +28,7 @@ export default function QuickStart({children}) {
             </li>
             {terminal ? (
               <li>
-                <h3>在仓库根目录启动 StarryOS</h3>
+                <h3>在仓库根目录启动 Starry</h3>
                 <CopyBlock key="terminal" label="运行命令" text={command} />
               </li>
             ) : (

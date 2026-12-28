@@ -3,23 +3,23 @@ sidebar_position: 14
 sidebar_label: "系统集成"
 ---
 
-# ArceOS、StarryOS 与 Axvisor 内存集成
+# ArceOS、Starry 与 Axvisor 内存集成
 
-三套系统共享启动内存、运行时分配器和页表机制，但不共享同一套地址空间策略。ArceOS 使用 `ax-mm`，StarryOS 在公共机制上增加 Linux 虚拟内存策略，Axvisor 使用 `axaddrspace` 管理客户机第二阶段地址转换；设备分别通过 `dma-api` 和 `mmio-api` 获取 DMA 内存与 MMIO 寄存器能力。
+三套系统共享启动内存、运行时分配器和页表机制，但不共享同一套地址空间策略。ArceOS 使用 `ax-mm`，Starry 在公共机制上增加 Linux 虚拟内存策略，Axvisor 使用 `axaddrspace` 管理客户机第二阶段地址转换；设备分别通过 `dma-api` 和 `mmio-api` 获取 DMA 内存与 MMIO 寄存器能力。
 
 ## 1. 启动顺序
 
-系统集成从 `someboot` 已交接的内存图开始，不重复解释固件扫描、区间裁剪或 Buddy 内部算法。组件边界和禁止依赖见[内存管理源码结构](./source-map.md)，本章只说明 ArceOS、StarryOS 与 Axvisor 如何按顺序接入公共机制。
+系统集成从 `someboot` 已交接的内存图开始，不重复解释固件扫描、区间裁剪或 Buddy 内部算法。组件边界和禁止依赖见[内存管理源码结构](./source-map.md)，本章只说明 ArceOS、Starry 与 Axvisor 如何按顺序接入公共机制。
 
 ### 1.1 引导处理器路径
 
-动态平台的引导处理器从 `someboot` 已交接的内存图进入 `ax-runtime::rust_main()`。固件解析、early bump 和每 CPU 区域构造见[启动内存发现与交接](./boot-memory.md#13-完整启动流程)，这里从所有权交接点开始。
+动态平台的引导处理器从 `someboot` 已交接的内存图进入 `ax-runtime::ax_runtime::start()`。固件解析、early bump 和每 CPU 区域构造见[启动内存发现与交接](./boot-memory.md#13-完整启动流程)，这里从所有权交接点开始。
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Boot as someboot
-    participant Hal as ax-hal / axplat-dyn
+    participant Hal as ax-plat / axplat-dyn
     participant Alloc as ax-alloc
     participant Mm as ax-mm
     participant Rt as ax-runtime
@@ -43,7 +43,7 @@ sequenceDiagram
 | 顺序 | 操作 | 保证条件 |
 | --- | --- | --- |
 | 1 | 超出编译 CPU capacity 的 hart 停驻 | 不索引越界 per-CPU storage |
-| 2 | `ax_hal::percpu::init_secondary(cpu_id)` | 本 CPU per-CPU address 有效 |
+| 2 | `ax_percpu::init_secondary(cpu_id)` | 本 CPU per-CPU address 有效 |
 | 3 | `ax_alloc::init_percpu_slab(cpu_id)` | scheduler/中断请求前 local Slab ready |
 | 4 | `ax_mm::init_memory_management_secondary()` | 加载共享 kernel root 并 local flush |
 | 5 | scheduler/处理器间中断/中断请求 init | 此后运行正常并发路径 |
@@ -61,7 +61,7 @@ ArceOS 是公共 runtime 和 Host Stage-1 的主要集成者。它使用统一 a
 | 资源 | ArceOS 路径 | Usage |
 | --- | --- | --- |
 | Rust heap/object | `GlobalAlloc` → Slab/Buddy | `RustHeap` |
-| Stage-1 page table | `ax-hal::paging::PagingAllocator` → Normal pages | `PageTable` |
+| Stage-1 page table | `ax-mm::paging::PagingAllocator` → Normal pages | `PageTable` |
 | allocation-backed 虚拟内存区域 | `ax-mm::Backend::Alloc` | `VirtMem` |
 | kernel task stack | `StackHandle` → `RuntimeStack` → heap / `KernelVirtualAllocation` | `RustHeap` 或 `TaskStack` |
 | MMIO 虚拟地址 | `ax-mm::iomap` → Linear backend | 不拥有物理 RAM |
@@ -81,9 +81,9 @@ runtime page-fault handler 先诊断 kernel stack guard，再把其他 fault 交
 
 驱动 core 不依赖 `ax-mm` 或 `ax-alloc`，只依赖 `dma-api`。OS glue 不能把 allocator raw page token泄露给 portable driver。
 
-## 3. StarryOS 集成
+## 3. Starry 集成
 
-StarryOS 复用 ArceOS 运行时、主机页表、分配器与驱动框架，再通过 Starry kernel `mm/`、syscall 和 procfs 接线提供 Linux 进程虚拟内存。
+Starry 复用 ArceOS 运行时、主机页表、分配器与驱动框架，再通过 Starry kernel `mm/`、syscall 和 procfs 接线提供 Linux 进程虚拟内存。
 
 ### 3.1 进程虚拟内存
 
@@ -92,7 +92,7 @@ Starry kernel 的 `AddrSpace` 与 ArceOS `ax-mm::AddrSpace` 并列，不在后�
 | 能力 | 公共机制 | Starry 专属策略 |
 | --- | --- | --- |
 | 虚拟地址 range container | `ax-memory-set` | Linux mmap/mprotect/mremap 的区域查找与拆分 |
-| 页表项 | `ax-hal::paging::PageTable`（`ArchPagingMeta` 来自 `axcpu`） | Cow/Shared/File/Linear backend |
+| 页表项 | `ax-mm::paging::PageTable`（`ArchPagingMeta` 来自 `ax-mm`） | Cow/Shared/File/Linear backend |
 | physical pages | `ax-alloc` | 常驻内存集大小 category、写时复制 refs、page cache owner |
 | 内存不足 | allocator 释放内部锁后调用有界 clean-page reclaim 并重试 | `FaultResult` 区分成功、暂态重试、权限错误、未映射和 SIGBUS |
 | admission | 无公共 allocator policy | syscall/resource 层处理 `RLIMIT_AS`；`Committed_AS` 当前展示为 0 |
@@ -194,7 +194,7 @@ Starry 和 hypervisor 在同一底座上增加所需策略，不迫使嵌入式�
 
 ## 6. 资源路径实例
 
-三套系统共享物理页和页表机制，但它们的最终 owner、错误翻译和 teardown 顺序不同。同一个“需要 16 KiB memory”的规模请求会在 ArceOS、StarryOS 与 Axvisor 中走过不同的实际路径。
+三套系统共享物理页和页表机制，但它们的最终 owner、错误翻译和 teardown 顺序不同。同一个“需要 16 KiB memory”的规模请求会在 ArceOS、Starry 与 Axvisor 中走过不同的实际路径。
 
 ### 6.1 ArceOS 映射
 

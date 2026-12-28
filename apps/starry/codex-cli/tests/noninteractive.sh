@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run the same real Codex workflow on Linux and StarryOS.
+# Run the same real Codex workflow on Linux and Starry.
 set -eu
 
 : "${CODEX_TEST_API_URL:?set the mock Responses API base URL}"
@@ -40,7 +40,7 @@ metrics_exporter = "none"
 [features]
 unified_exec = true
 [model_providers.starry_mock]
-name = "StarryOS deterministic test"
+name = "Starry deterministic test"
 base_url = "$CODEX_TEST_API_URL"
 wire_api = "responses"
 requires_openai_auth = false

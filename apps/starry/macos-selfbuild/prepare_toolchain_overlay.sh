@@ -21,7 +21,7 @@ Usage:
   apps/starry/macos-selfbuild/prepare_toolchain_overlay.sh [--output DIR] [--force]
 
 Internal/helper stage: downloads and prepares the AArch64 guest toolchain
-overlay used by the macOS StarryOS self-build app.
+overlay used by the macOS Starry self-build app.
 
 The output is a filesystem tree, not a rootfs image. prebuild.sh copies this
 cache into the Starry app runner overlay before QEMU starts.
@@ -380,7 +380,7 @@ CARGO_CFG
 
     rm -rf "$prefetch_source_dir"
     mkdir -p "$prefetch_source_dir"
-    for path in Cargo.toml Cargo.lock rust-toolchain.toml .cargo apps bootloader components drivers memory net os platforms scripts test-suit tools vendor virtualization xtask; do
+    for path in Cargo.toml Cargo.lock rust-toolchain.toml .cargo apps bootloader components drivers memory net os platforms scripts tests/system tools vendor virtualization xtask; do
         if [[ -e "$source_dir/$path" ]]; then
             cp -a "$source_dir/$path" "$prefetch_source_dir/"
         fi

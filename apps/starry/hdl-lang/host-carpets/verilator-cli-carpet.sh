@@ -1,7 +1,7 @@
 #!/bin/sh
 # =============================================================================
 # verilator-cli-carpet.sh  --  INDUSTRIAL-GRADE doc-grounded CLI/feature carpet
-# for Verilator (the SystemVerilog -> C++/SystemC compiler) for StarryOS #764 HDL.
+# for Verilator (the SystemVerilog -> C++/SystemC compiler) for Starry #764 HDL.
 #
 # Ground truth:
 #   * host `verilator --help` (ARGUMENT SUMMARY, ~178 option tokens)
@@ -22,7 +22,7 @@
 # OK token printed on success with zero failures: VERILATOR_CLI_OK
 #
 # Portable: tool path overridable via $VERILATOR ; fixtures in a temp workdir;
-# no host abs paths in test logic (runs later on-target StarryOS).
+# no host abs paths in test logic (runs later on-target Starry).
 # =============================================================================
 
 VERILATOR="${VERILATOR:-verilator}"
@@ -663,7 +663,7 @@ run $VERILATOR --cc --output-split 1 --Mdir split_out --top-module Counter Count
 
 # Tools requiring external programs unavailable/undesired on-target: explicit skips.
 skip "verilator --gdb / --gdbbt" "interactive GDB driver; not run in automated on-target carpet"
-skip "verilator --valgrind"      "requires valgrind; out of scope for on-target StarryOS run"
+skip "verilator --valgrind"      "requires valgrind; out of scope for on-target Starry run"
 skip "verilator --rr"            "requires rr record/replay; out of scope for on-target run"
 
 # -----------------------------------------------------------------------------
