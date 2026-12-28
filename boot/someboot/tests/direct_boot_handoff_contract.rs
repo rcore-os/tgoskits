@@ -14,7 +14,7 @@ use efi_archive::EfiArchive;
 const AARCH64_TARGET: &str = "aarch64-unknown-none-softfloat";
 const RISCV64_TARGET: &str = "riscv64gc-unknown-none-elf";
 const AARCH64_IMAGE_MAGIC: &str = "0x644d5241";
-const AARCH64_IMAGE_SIZE_OFFSET: &str = "0000000000000010:";
+const IMAGE_SIZE_OFFSET: &str = "0000000000000010:";
 const RISCV64_PRIMARY_ENTRY: &str = "someboot::arch::entry::primary_head_entry";
 
 /// Linux arm64 kexec places the initrd at `kernel + image_size`. `_head` must
@@ -42,7 +42,7 @@ fn aarch64_image_header_sizes_bss_and_boot_stack() {
         );
         let size_reloc = head_block
             .lines()
-            .find(|line| line.trim_start().starts_with(AARCH64_IMAGE_SIZE_OFFSET))
+            .find(|line| line.trim_start().starts_with(IMAGE_SIZE_OFFSET))
             .unwrap_or_else(|| {
                 panic!(
                     "AArch64 _head missing image_size relocation at offset 0x10 \
@@ -60,6 +60,55 @@ fn aarch64_image_header_sizes_bss_and_boot_stack() {
              (features={features:?}):\n{size_reloc}"
         );
     }
+}
+
+/// RISC-V kexec and bootloaders place the initrd and DTB after `kernel + image_size`.
+/// `_head` must size the image to `__kernel_code_end - _head` (covering BSS and
+/// the CPU0 boot stack) rather than stopping at `__kernel_load_end`.
+#[test]
+fn riscv64_image_header_sizes_bss_and_boot_stack() {
+    let archive = EfiArchive::build(RISCV64_TARGET, "");
+    let head = run_objdump(
+        &[
+            "-dr",
+            "-C",
+            "-j",
+            ".head.text",
+            archive.path("someboot").to_str().unwrap(),
+        ],
+        "disassemble RISC-V64 .head.text",
+    );
+
+    let head_block = section_symbol_block(&head, "<_head>:");
+    let size_relocs: Vec<&str> = head_block
+        .lines()
+        .filter(|line| line.trim_start().starts_with(IMAGE_SIZE_OFFSET))
+        .collect();
+    assert!(
+        !size_relocs.is_empty(),
+        "RISC-V64 _head missing image_size relocations at offset 0x10:\n{head_block}"
+    );
+    assert!(
+        size_relocs
+            .iter()
+            .any(|line| line.contains("R_RISCV_ADD64") && line.contains("__kernel_code_end")),
+        "RISC-V64 _head image_size must add __kernel_code_end via R_RISCV_ADD64, got:\n{}",
+        size_relocs.join("\n")
+    );
+    assert!(
+        size_relocs
+            .iter()
+            .any(|line| line.contains("R_RISCV_SUB64") && line.contains("_head")),
+        "RISC-V64 _head image_size must subtract _head via R_RISCV_SUB64, got:\n{}",
+        size_relocs.join("\n")
+    );
+    assert!(
+        size_relocs
+            .iter()
+            .all(|line| !line.contains("__kernel_load_end")),
+        "RISC-V64 _head image_size must not stop at __kernel_load_end, got:\n{}",
+        size_relocs.join("\n")
+    );
 }
 
 /// A previous kernel (such as Linux kexec) may hand off RISC-V with

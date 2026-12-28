@@ -260,16 +260,53 @@ fn load_cargo_config_rejects_std_compat_for_freestanding_kernel() {
 }
 
 #[test]
-fn riscv_image_header_accepts_compact_entry_and_fixed_offsets() {
-    let image = riscv_image_fixture(0x0032_2297, 0x4982_8067);
+fn riscv_image_header_accepts_compact_entry_and_bss_sized_image() {
+    let head_addr = 0xffff_ffff_8000_0000_u64;
+    let load_end_addr = head_addr + 0x40_0000;
+    let code_end_addr = head_addr + 0x48_0000;
+    let image = riscv_image_fixture(0x0032_2297, 0x4982_8067, code_end_addr - head_addr);
 
-    validate_riscv_image_header(&image).unwrap();
+    validate_riscv_image_header(
+        &image,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(0x40_0000),
+    )
+    .unwrap();
+
+    let load_only = riscv_image_fixture(0x0032_2297, 0x4982_8067, load_end_addr - head_addr);
+    let err = validate_riscv_image_header(
+        &load_only,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(0x40_0000),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("__kernel_code_end - _head"),
+        "{err:#}"
+    );
+
+    let err = validate_riscv_image_header(
+        &image,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(code_end_addr - head_addr),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("must exceed"), "{err:#}");
 }
 
 #[test]
 fn riscv_image_header_rejects_legacy_sixteen_byte_entry() {
+    let head_addr = 0xffff_ffff_8000_0000_u64;
+    let load_end_addr = head_addr + 0x40_0000;
+    let code_end_addr = head_addr + 0x48_0000;
     let mut image = vec![0_u8; 0x80];
-    let image_size = image.len() as u64;
+    let image_size = code_end_addr - head_addr;
     put_u32(&mut image, 0x00, 0x0032_2297);
     put_u32(&mut image, 0x04, 0x0002_8293); // addi t0, t0, 0 from the old lla expansion
     put_u32(&mut image, 0x08, 0x4982_8067);
@@ -279,7 +316,14 @@ fn riscv_image_header_rejects_legacy_sixteen_byte_entry() {
     image[0x38..0x3d].copy_from_slice(b"RISCV");
     image[0x40..0x44].copy_from_slice(b"RSC\x05");
 
-    let error = validate_riscv_image_header(&image).unwrap_err();
+    let error = validate_riscv_image_header(
+        &image,
+        head_addr,
+        load_end_addr,
+        code_end_addr,
+        Some(0x40_0000),
+    )
+    .unwrap_err();
 
     assert!(error.to_string().contains("code1"), "{error:#}");
 }
@@ -348,9 +392,8 @@ fn aarch64_image_fixture(image_size: u64) -> Vec<u8> {
     head
 }
 
-fn riscv_image_fixture(code0: u32, code1: u32) -> Vec<u8> {
+fn riscv_image_fixture(code0: u32, code1: u32, image_size: u64) -> Vec<u8> {
     let mut image = vec![0_u8; 0x80];
-    let image_size = image.len() as u64;
     put_u32(&mut image, 0x00, code0);
     put_u32(&mut image, 0x04, code1);
     put_u64(&mut image, 0x08, 0x20_0000);

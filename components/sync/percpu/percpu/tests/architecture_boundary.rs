@@ -157,7 +157,13 @@ fn safe_current_access_requires_a_verified_scoped_cpu_pin() {
     assert!(!area_api.contains("pub struct BoundCpuPin"));
     assert!(area_api.contains("pub fn current_area(pin: &CpuPin<'_>)"));
     assert!(value_api.contains("pin: &CpuPin<'_>"));
-    assert!(library.contains("pin.area().base() + offset"));
+    assert!(
+        area_api.contains(
+            "pub(crate) fn checked_symbol_ptr<T>(base: usize, offset: usize) -> NonNull<T>"
+        )
+    );
+    assert!(area_api.contains("checked_add(offset)"));
+    assert!(library.contains("checked_symbol_ptr::<T>(pin.area().base(), offset)"));
     assert!(!library.contains("platform::current_cpu_binding()"));
     assert!(!library.contains("current_area_base_raw"));
 }

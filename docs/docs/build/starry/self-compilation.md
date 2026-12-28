@@ -40,6 +40,18 @@ QEMU 通过 user-mode networking 联网。来宾 runner 会：
 app runner 检测到成功标记后可安全结束 QEMU。来宾还会把当前构建阶段写入 rootfs；若内核
 在编译中途异常重启，下一次登录会输出包含中断阶段的失败标记，而不会等待到全局超时。
 
+来宾的 Rust host 是 `x86_64-unknown-linux-musl`，静态 musl 不支持 `dlopen`，主机
+build script 无法加载 libclang。runner 仅在构建内核前设置
+`CARGO_UNSTABLE_HOST_CONFIG=true`、`CARGO_UNSTABLE_TARGET_APPLIES_TO_HOST=true` 与
+`CARGO_HOST_RUSTFLAGS="-C target-feature=-crt-static"`，不写配置文件，不改变裸目标。
+已安装 musl Rust 工具链、裸机目标和 libclang 的客机重启后，可用以下命令离线验证。
+输出 `SELFHOST_HOST_DLOPEN_PASS` 表示验证通过。
+
+```sh
+export PATH="/root/.rustup/toolchains/nightly-2026-11-13-x86_64-unknown-linux-musl/bin:$PATH"
+/bin/sh /opt/test-host-build-script-dlopen.sh
+```
+
 ### 1.2 前置条件
 
 - Linux x86_64 host，并可读写 `/dev/kvm`；本应用依赖 `qemu-x86_64.toml` 中成对配置的

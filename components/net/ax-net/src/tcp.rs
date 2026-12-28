@@ -791,7 +791,22 @@ impl SocketOps for TcpSocket {
     }
 
     fn shutdown(&self, how: Shutdown) -> NetResult {
-        // TODO(mivik): shutdown
+        // Linux's inet_shutdown() reports ENOTCONN only when the TCP socket is
+        // in TCP_CLOSE. The public `State::Closed` also covers a connected
+        // socket that already completed shutdown(SHUT_RDWR): it moves to the
+        // FIN-draining states (FinWait1/FinWait2/Closing/LastAck/TimeWait),
+        // where repeated shutdown calls must still succeed. Check smoltcp's
+        // state to distinguish those from a socket that never connected, and
+        // keep listening sockets (which live in LISTEN_TABLE with a closed
+        // underlying smoltcp socket) on their existing path.
+        let never_connected = match self.state.get() {
+            State::Idle => true,
+            State::Closed => self.with_smol_socket(|socket| socket.state() == smol::State::Closed),
+            _ => false,
+        };
+        if never_connected {
+            return Err(NetError::NotConnected);
+        }
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
             // rx_closed is visible before waking RDHUP/EOF waiters.
