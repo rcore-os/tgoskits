@@ -13,11 +13,13 @@ mod local_lock;
 #[cfg(feature = "lockdep")]
 pub(crate) mod lockdep;
 pub(crate) mod mutex;
+mod notification;
 mod rt_rwlock;
 mod rt_spin;
 mod rwsem;
 mod semaphore;
 pub(crate) mod wait;
+pub use notification::{NotificationError, NotifyAction, TaskNotification};
 pub use semaphore::{Semaphore, SemaphoreError};
 pub use wait::WaitOrder;
 

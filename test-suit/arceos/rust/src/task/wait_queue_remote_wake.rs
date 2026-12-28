@@ -1,4 +1,5 @@
 mod generation;
+mod notification;
 use core::sync::atomic::AtomicUsize;
 use std::{
     println,
@@ -260,5 +261,6 @@ pub fn run() -> crate::TestResult {
     );
     (sleeper).join().expect("remote sleeper must exit cleanly");
     peer.join().expect("pre-park peer must exit cleanly");
+    notification::run();
     Ok(())
 }
