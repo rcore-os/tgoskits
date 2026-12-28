@@ -25,6 +25,7 @@
 #define _GNU_SOURCE
 #include "test_framework.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -76,6 +77,12 @@ _Static_assert(ESR_MAGIC == 0x45535201u,
 #define FPCR_OUTER ((1u << 24) | (1u << 25))
 #define FPSR_HANDLER 0x08u
 #define FPCR_HANDLER (1u << 25)
+
+/* execve_seeded below hardcodes these two values in asm; pin the pairing. */
+_Static_assert(FPSR_PATTERN == 0x00000001u,
+               "execve_seeded asm must seed the FPSR_PATTERN value");
+_Static_assert(FPCR_PATTERN == 0x03000000u,
+               "execve_seeded asm must seed the FPCR_PATTERN value");
 
 /* ---- register plumbing -------------------------------------------------- */
 
@@ -671,6 +678,59 @@ __asm__(
 unsigned char pattern_b[FPBUF_BYTES] __attribute__((aligned(16)));
 volatile sig_atomic_t handler_ran;
 
+/* execve seed image and the pre-CRT snapshot stay external-linkage globals:
+ * module-level asm cannot reliably name LLVM-internalized symbols (see the
+ * note on pattern_b above). */
+unsigned char exec_seed_pattern[FPBUF_BYTES] __attribute__((aligned(16)));
+unsigned char fp_entry_snapshot[FPBUF_BYTES] __attribute__((aligned(16)));
+
+/* fp_exec_entry becomes the ELF entry point (linked with
+ * -Wl,-e,fp_exec_entry, static, no interpreter): the kernel transfers
+ * control here before CRT or libc runs, so the captured registers are
+ * exactly the state execve left behind - no user startup code can have
+ * rewritten them yet. Afterwards it jumps to the ordinary CRT _start. */
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    ".global fp_exec_entry\n"
+    "fp_exec_entry:\n"
+    "    adrp x9, fp_entry_snapshot\n"
+    "    add  x9, x9, :lo12:fp_entry_snapshot\n"
+    STORE_V0_V31 "\n"
+    "    mrs  x10, fpcr\n"
+    "    str  w10, [x9, #512]\n"
+    "    mrs  x11, fpsr\n"
+    "    str  w11, [x9, #516]\n"
+    "    b    _start\n");
+
+/* long execve_seeded(path, argv, envp) - seed V0-V31 from exec_seed_pattern
+ * and FPCR/FPSR with the legal nonzero pattern values, then issue the raw
+ * execve syscall with no C instruction between the seed and the svc, so the
+ * new image can only ever observe the kernel's reset. Returns -errno when
+ * execve fails; it does not return on success. */
+__asm__(
+    ".text\n"
+    ".balign 4\n"
+    ".global execve_seeded\n"
+    "execve_seeded:\n"
+    "    mov  x13, x0\n"
+    "    mov  x14, x1\n"
+    "    mov  x15, x2\n"
+    "    adrp x9, exec_seed_pattern\n"
+    "    add  x9, x9, :lo12:exec_seed_pattern\n"
+    LOAD_V0_V31 "\n"
+    "    mov  x10, #0x00000001\n"
+    "    msr  fpsr, x10\n"
+    "    mov  x11, #0x03000000\n"
+    "    msr  fpcr, x11\n"
+    "    isb\n"
+    "    mov  x0, x13\n"
+    "    mov  x1, x14\n"
+    "    mov  x2, x15\n"
+    "    mov  x8, #221\n"
+    "    svc  #0\n"
+    "    ret\n");
+
 /* void fp_clobber_handler(int sig) — dedicated assembly signal-handler
  * boundary with no C call contract: the kernel restores every register from
  * the signal frame at sigreturn, so this handler may overwrite all of
@@ -717,6 +777,7 @@ void fp_sig_roundtrip(const unsigned char *pre, unsigned char *post, int sig,
                       int pid, int tid, uint32_t fpcr, uint32_t fpsr);
 void fp_read_all(unsigned char *buf);
 void fp_clobber_handler(int sig);
+long execve_seeded(const char *path, char *const argv[], char *const envp[]);
 
 /* The roundtrip buffers carry the vregs plus the live FPCR/FPSR tail, so this
  * fill differs from `fill_pattern` above (record layout only). */
@@ -812,15 +873,12 @@ static void *thread_roundtrip(void *arg)
 
 int main(int argc, char **argv)
 {
-    /* Samples at the first statement of main, before any other work. The
-     * zero check presumes the loader and CRT startup path leave FP/SIMD
-     * untouched, which holds on this -neon softfloat target where ordinary
-     * startup code cannot emit vector loads/stores. */
+    /* fp_exec_entry snapshotted V0-V31/FPCR/FPSR at the ELF entry, before
+     * CRT or libc ran, so this check sees only what execve left behind -
+     * user startup code cannot mask a missing kernel reset. */
     if (argc > 1 && strcmp(argv[1], "--fp-init-check") == 0) {
-        unsigned char live[FPBUF_BYTES];
-        fp_read_all(live);
         for (size_t i = 0; i < FPBUF_BYTES; i++) {
-            if (live[i] != 0)
+            if (fp_entry_snapshot[i] != 0)
                 return 1;
         }
         return 0;
@@ -996,37 +1054,33 @@ int main(int argc, char **argv)
               "every threaded round delivered its signal");
     }
 
-    /* execve resets FP/SIMD to the architecture initial state. */
+    /* execve resets FP/SIMD to the architecture initial state. The child
+     * seeds V0-V31 and FPCR/FPSR in assembly immediately before a raw
+     * execve syscall (execve_seeded runs no C between the seed and the
+     * svc), and the new image snapshots every register in its ELF entry
+     * (fp_exec_entry) before CRT or libc can rewrite them - so a pass can
+     * only come from the kernel's reset, never from user startup code. */
     {
-        /* Seed a deliberately non-initial live FP image first: the clobber
-         * handler loads V0-V31 from pattern_b (non-zero here), so the child's
-         * zero check can only pass if execve reset the register file. */
-        memset(pattern_b, 0x5A, FPBUF_BYTES);
-        int seed_base = handler_ran;
-        raise(SIGUSR1);
-        CHECK(handler_ran == seed_base + 1,
-              "seed handler delivered before execve");
-        unsigned char seed_live[FPBUF_BYTES];
-        fp_read_all(seed_live);
-        int seed_nonzero = 0;
-        for (size_t i = 0; i < FPBUF_BYTES; i++) {
-            if (seed_live[i] != 0) {
-                seed_nonzero = 1;
-                break;
-            }
-        }
-        CHECK(seed_nonzero,
-              "parent FP state is non-initial before execve");
+        static char *const child_argv[] = { (char *)"t-fp-init",
+                                            (char *)"--fp-init-check",
+                                            NULL };
+        static char *const child_envp[] = { NULL };
+        memset(exec_seed_pattern, 0x77, sizeof(exec_seed_pattern));
 
         pid_t child = fork();
         if (child < 0) {
             CHECK(0, "fork for execve initial-state check");
         } else if (child == 0) {
-            execl(self_exe(), "t-fp-init", "--fp-init-check", (char *)NULL);
+            /* Path/argv/envp are prepared before the asm seed; the execve
+             * itself is issued from inside execve_seeded. */
+            execve_seeded(self_exe(), child_argv, child_envp);
             _exit(91);
         } else {
             int status = 0;
-            pid_t reaped = waitpid(child, &status, 0);
+            pid_t reaped;
+            do {
+                reaped = waitpid(child, &status, 0);
+            } while (reaped < 0 && errno == EINTR);
             CHECK(reaped == child, "execve child reaped by waitpid");
             CHECK(WIFEXITED(status), "execve child exited normally");
             CHECK(!(WIFEXITED(status) && WEXITSTATUS(status) == 91),
