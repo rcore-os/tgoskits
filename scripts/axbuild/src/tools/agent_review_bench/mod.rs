@@ -875,6 +875,26 @@ mod tests {
         assert_eq!(checked["cross_check"], true);
         assert_eq!(checked["cases"][0]["telemetry"]["input_tokens"], 40);
         assert_eq!(checked["caught"], 0);
+        let Command::Run(extra) = TestCli::try_parse_from([
+            "bench",
+            "run",
+            "--staged",
+            "--drafts-from",
+            output.to_str().unwrap(),
+            "--additional-ref",
+            "deps",
+            "--output",
+            root.join("missing-ref").to_str().unwrap(),
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!();
+        };
+        let error = run_cases_with_runner(root, std::slice::from_ref(&case), *extra, &agent)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("missing additional reference"));
         let mut versions = Inputs::prepare(root, None).unwrap().versions;
         assert!(stages::DraftSource::open(replay, &versions, None).is_err());
         versions
