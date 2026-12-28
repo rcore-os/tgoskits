@@ -3,25 +3,25 @@
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::Instant,
 };
 
 use anyhow::{Context, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
-    read_json,
-    runner::{AgentOptions, AgentRunner},
+    AgentConfiguration, BenchCase, Versions, read_json,
+    runner::{AgentKind, AgentOptions, AgentRunner},
     sandbox::ReviewSandbox,
     scoring::ReviewOutput,
     telemetry::Telemetry,
     write_json,
 };
 
-#[derive(Serialize, Debug, PartialEq)]
-#[serde(tag = "task", rename_all = "lowercase")]
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
+#[serde(tag = "task", rename_all = "lowercase", deny_unknown_fields)]
 enum Task {
     Local { paths: Vec<String> },
     Integration,
@@ -30,11 +30,96 @@ enum Task {
     Verify,
 }
 
+// Read only provenance from the earlier run. Never pass scores, the earlier
+// final review, original file paths or the benchmark identity to the reviewer.
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct DraftOrigin {
+    generated_at: String,
+    inputs: Versions,
+    reviewer: AgentConfiguration,
+}
+
+#[derive(Deserialize)]
+struct SourceRun {
+    #[serde(flatten)]
+    origin: DraftOrigin,
+    staged: bool,
+    frozen_drafts: Option<serde::de::IgnoredAny>,
+    cases: Vec<SourceCase>,
+}
+
+#[derive(Deserialize)]
+struct SourceCase {
+    case_id: String,
+    base: String,
+    head: String,
+}
+
+pub(super) struct DraftSource {
+    pub origin: DraftOrigin,
+    root: PathBuf,
+    cases: Vec<SourceCase>,
+}
+
+impl DraftSource {
+    pub fn open(root: PathBuf, inputs: &Versions) -> anyhow::Result<Self> {
+        let run: SourceRun = read_json(&root.join("summary.json"))?;
+        ensure!(
+            run.staged && run.frozen_drafts.is_none() && run.origin.inputs.skills_commit.is_some(),
+            "--drafts-from requires a full staged run with pinned skills"
+        );
+        ensure!(
+            run.origin.inputs.references == inputs.references,
+            "reference commits differ from the draft run"
+        );
+        Ok(Self {
+            origin: run.origin,
+            root,
+            cases: run.cases,
+        })
+    }
+
+    pub fn for_case(&self, case: &BenchCase) -> anyhow::Result<FrozenCase> {
+        let mut matches = self.cases.iter().filter(|entry| entry.case_id == case.id);
+        let entry = matches.next().context("case missing from draft run")?;
+        ensure!(
+            matches.next().is_none() && entry.base == case.base && entry.head == case.head,
+            "ambiguous or mismatched draft snapshots for {}",
+            case.id
+        );
+        Ok(FrozenCase {
+            stages: self.root.join(&case.id).join("stages"),
+            codex: self.origin.reviewer.agent == "codex",
+        })
+    }
+}
+
+pub(super) struct FrozenCase {
+    stages: PathBuf,
+    codex: bool,
+}
+
+impl FrozenCase {
+    fn draft(&self, number: usize) -> anyhow::Result<ReviewOutput> {
+        #[derive(Deserialize)]
+        struct Usage {
+            telemetry: Telemetry,
+        }
+        let dir = self.stages.join(number.to_string());
+        let usage: Usage = read_json(&dir.join("usage.json"))?;
+        if self.codex {
+            usage.telemetry.require_codex_read("stage.json")?;
+        }
+        read_json(&dir.join("review.json"))
+    }
+}
+
 pub(super) async fn review(
     agent: &AgentRunner,
     sandbox: &ReviewSandbox,
     case_dir: &Path,
     options: &AgentOptions,
+    frozen: Option<&FrozenCase>,
 ) -> anyhow::Result<Telemetry> {
     let repo = sandbox.repo();
     ensure!(
@@ -43,6 +128,12 @@ pub(super) async fn review(
         "selected review skill does not support --staged"
     );
     let plan = plan(repo)?;
+    if let Some(source) = frozen {
+        ensure!(
+            read_json::<Vec<Task>>(&source.stages.join("plan.json"))? == plan,
+            "draft stage plan differs from the current patch"
+        );
+    }
     let artifacts = case_dir.join("stages");
     fs::create_dir(&artifacts)?;
     write_json(&artifacts.join("plan.json"), &plan)?;
@@ -58,9 +149,17 @@ pub(super) async fn review(
     let mut drafts = Vec::new();
     let mut total: Option<Telemetry> = None;
     for (index, task) in plan.iter().enumerate() {
-        println!("  review stage {}/{}", index + 1, plan.len());
         let dir = artifacts.join((index + 1).to_string());
         fs::create_dir(&dir)?;
+        if let Some(source) = frozen
+            && *task != Task::Verify
+        {
+            let draft = source.draft(index + 1)?;
+            write_json(&dir.join("review.json"), &draft)?;
+            drafts.push(draft);
+            continue;
+        }
+        println!("  review stage {}/{}", index + 1, plan.len());
         write_json(&context.join("stage.json"), task)?;
         let path = if *task == Task::Verify {
             write_json(&context.join("drafts.json"), &drafts)?;
@@ -80,9 +179,12 @@ pub(super) async fn review(
                 "seconds": elapsed, "telemetry": usage,
             }),
         )?;
-        usage.require_context("stage.json")?;
-        if *task == Task::Verify {
-            usage.require_context("drafts.json")?;
+        // Claude does not expose individual command events.
+        if agent.kind() == AgentKind::Codex {
+            usage.require_codex_read("stage.json")?;
+            if *task == Task::Verify {
+                usage.require_codex_read("drafts.json")?;
+            }
         }
         total = Some(match total {
             Some(sum) => sum.combine(usage),

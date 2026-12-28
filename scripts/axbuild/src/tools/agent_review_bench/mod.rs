@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf, time::Instant};
 use anyhow::{Context, bail};
 use chrono::Utc;
 use clap::{Args, Subcommand};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::context;
 
@@ -67,6 +67,9 @@ pub(crate) struct RunArgs {
     /// Check implementation, integration, design and tests separately, then verify one report
     #[arg(long)]
     staged: bool,
+    /// Re-evaluate only the final reviewer on the drafts from a pinned staged run
+    #[arg(long, requires = "staged", value_name = "RUN_DIR")]
+    drafts_from: Option<PathBuf>,
     /// Timeout for each reviewer or grader invocation
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
     timeout_secs: u64,
@@ -129,6 +132,8 @@ struct RunSummary {
     generated_at: String,
     inputs: Versions,
     staged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frozen_drafts: Option<stages::DraftOrigin>,
     reviewer: AgentConfiguration,
     grader: AgentConfiguration,
     timeout_secs: u64,
@@ -140,7 +145,7 @@ struct RunSummary {
     cases: Vec<CaseResult>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct AgentConfiguration {
     agent: String,
     profile: Option<String>,
@@ -252,6 +257,11 @@ async fn run_cases_with_runner(
         options.clone()
     };
     let inputs = Inputs::prepare(workspace_root, args.skills_rev.as_deref())?;
+    let source = args
+        .drafts_from
+        .as_ref()
+        .map(|path| stages::DraftSource::open(workspace_root.join(path), &inputs.versions))
+        .transpose()?;
     write_json(&output_dir.join("inputs.json"), &inputs.versions)?;
     let version = agent.version()?;
 
@@ -274,7 +284,8 @@ async fn run_cases_with_runner(
         let review_path = case_dir.join("review.json");
         let review_started = Instant::now();
         let telemetry = if args.staged {
-            stages::review(agent, &sandbox, &case_dir, &options).await
+            let frozen = source.as_ref().map(|s| s.for_case(case)).transpose()?;
+            stages::review(agent, &sandbox, &case_dir, &options, frozen.as_ref()).await
         } else {
             agent.review(&sandbox, &review_path, &options).await
         }
@@ -325,6 +336,7 @@ async fn run_cases_with_runner(
         inputs: inputs.versions,
         generated_at: Utc::now().to_rfc3339(),
         staged: args.staged,
+        frozen_drafts: source.map(|s| s.origin),
         reviewer: agent_configuration(agent, &version, &options),
         grader: agent_configuration(agent, &version, &grading),
         timeout_secs: args.timeout_secs,
@@ -730,6 +742,9 @@ mod tests {
         let refs = root.join(".agents/skills/review-single-pr/references");
         fs::create_dir_all(&refs).unwrap();
         fs::write(refs.join("stages.md"), "stage instructions").unwrap();
+        git(root, &["add", ".agents"]);
+        git(root, &["commit", "--quiet", "-m", "staged skill"]);
+        args.skills_rev = Some("HEAD".into());
         let output = root.join("staged");
         args.output = Some(output.clone());
         run_cases_with_runner(root, std::slice::from_ref(&case), args.clone(), &agent)
@@ -765,6 +780,34 @@ mod tests {
                 .is_empty()
         );
 
+        // The source report and grade must play no role in the new review.
+        fs::remove_file(artifacts.join("review.json")).unwrap();
+        fs::remove_file(artifacts.join("grade.json")).unwrap();
+        let replay = root.join("verify-only");
+        args.drafts_from = Some(output.clone());
+        args.output = Some(replay.clone());
+        run_cases_with_runner(root, std::slice::from_ref(&case), args.clone(), &agent)
+            .await
+            .unwrap();
+        let replayed = read_json::<serde_json::Value>(&replay.join("summary.json")).unwrap();
+        assert_eq!(replayed["frozen_drafts"]["inputs"], summary["inputs"]);
+        assert_eq!(replayed["cases"][0]["telemetry"]["input_tokens"], 10);
+        assert_eq!(replayed["caught"], 0);
+        let calls = fs::read_to_string(program.with_extension("args")).unwrap();
+        assert_eq!(calls.matches("$review-single-pr offline-benchmark").count(), 6);
+        let mut versions = Inputs::prepare(root, None).unwrap().versions;
+        assert!(stages::DraftSource::open(replay, &versions).is_err());
+        versions.references.insert("linux".into(), case.head.clone());
+        assert!(stages::DraftSource::open(output, &versions).is_err());
+        let plan = artifacts.join("stages/plan.json");
+        fs::write(&plan, "[]").unwrap();
+        args.output = Some(root.join("different-plan"));
+        let error = run_cases_with_runner(root, std::slice::from_ref(&case), args.clone(), &agent)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("draft stage plan differs"));
+
+        args.drafts_from = None;
         fs::write(program.with_extension("ignore-drafts"), "").unwrap();
         args.output = Some(root.join("missing-evidence"));
         let error = run_cases_with_runner(root, &[case], args, &agent)
@@ -776,7 +819,7 @@ mod tests {
             calls
                 .matches("You are grading one offline code-review case")
                 .count(),
-            1
+            2
         );
     }
 
@@ -850,6 +893,7 @@ mod tests {
             model: Some("mock model".into()),
             reasoning_effort: "custom effort".into(),
             staged: false,
+            drafts_from: None,
             timeout_secs: 30,
             min_recall: None,
             min_blocking_recall: None,

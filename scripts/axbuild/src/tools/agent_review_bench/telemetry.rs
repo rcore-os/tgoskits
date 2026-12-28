@@ -11,7 +11,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, serde::Deserialize, Serialize)]
 pub(super) struct Telemetry {
     input_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
@@ -20,14 +20,12 @@ pub(super) struct Telemetry {
 }
 
 impl Telemetry {
-    pub(super) fn require_context(&self, name: &str) -> anyhow::Result<()> {
-        // Claude does not expose individual command events.
-        if let Some(paths) = &self.observed_reads {
-            ensure!(
-                paths.contains(&format!(".agent-review-context/{name}")),
-                "no successful read of {name} observed in Codex trace"
-            );
-        }
+    pub(super) fn require_codex_read(&self, name: &str) -> anyhow::Result<()> {
+        ensure!(
+            self.observed_reads.as_ref().is_some_and(|paths|
+                paths.contains(&format!(".agent-review-context/{name}"))),
+            "no successful read of {name} observed in Codex trace"
+        );
         Ok(())
     }
 
