@@ -450,7 +450,7 @@ cleanup:
     CHECK_CLEANUP(rmdir(alias_mount) == 0, "remove the second mountpoint");
 }
 
-static void check_control_entries(const char *path, int pids_enabled)
+static void check_control_entries(const char *path, const char *child_name, int pids_enabled)
 {
     struct {
         const char *name;
@@ -475,7 +475,7 @@ static void check_control_entries(const char *path, int pids_enabled)
     struct dirent *entry;
     errno = 0;
     while ((entry = readdir(dir)) != NULL) {
-        if (strcmp(entry->d_name, "b") == 0)
+        if (strcmp(entry->d_name, child_name) == 0)
             children++;
         for (size_t i = 0; i < n; i++) {
             if (strcmp(entry->d_name, controls[i].name) == 0) {
@@ -814,7 +814,7 @@ int main(void)
     b = expect_mkdir_ok(GROUP("/a/b"), "mkdir nested child cgroup succeeds") == 0;
     if (!b)
         goto restore_membership;
-    check_control_entries(GROUP("/a"), 0);
+    check_control_entries(GROUP("/a"), "b", 0);
     expect_empty_file(GROUP("/a/cgroup.procs"),
                       "child cgroup.procs is empty before migration exists");
     expect_empty_file(GROUP("/a/cgroup.controllers"),
@@ -828,7 +828,7 @@ int main(void)
     CHECK(ret == 0, "enable pids only for children of the owned subtree");
     if (ret != 0)
         goto restore_membership;
-    check_control_entries(GROUP("/a"), 1);
+    check_control_entries(GROUP("/a"), "b", 1);
 
     expect_rmdir_errno(GROUP("/a"), EBUSY,
                        "rmdir cgroup with child fails with EBUSY");

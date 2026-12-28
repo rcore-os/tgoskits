@@ -663,7 +663,7 @@ impl NamespaceDirMutOps for CgroupDir {
         attr: CreateAttr,
     ) -> NamespaceOutcome<InstallEffect> {
         let name = slot.key().as_str();
-        if crate::cgroup::is_interface_file_name(name) {
+        if CgroupFileKind::from_name(name).is_some() {
             return NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::AlreadyExists);
         }
         if spec != CreateSpec::Directory {
@@ -707,7 +707,7 @@ impl NamespaceDirMutOps for CgroupDir {
         slot: &CanonicalSlot<'_>,
     ) -> NamespaceOutcome<RemoveEffect> {
         let name = slot.key().as_str();
-        if crate::cgroup::is_interface_file_name(name) {
+        if CgroupFileKind::from_name(name).is_some() {
             return NamespaceOutcome::rejected(
                 RemoveEffect::Unchanged,
                 VfsError::OperationNotPermitted,
