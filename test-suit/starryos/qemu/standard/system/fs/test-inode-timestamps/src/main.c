@@ -333,15 +333,15 @@ static void test_rename_ctime(void)
 	struct stat base = fd_status(fd);
 
 	wait_timestamp_tick();
-	CHECK_RET(syscall(SYS_renameat, AT_FDCWD, TMPFILE, AT_FDCWD, TMPFILE2),
-		  0, "renameat");
+	CHECK_RET(syscall(SYS_renameat2, AT_FDCWD, TMPFILE, AT_FDCWD, TMPFILE2, 0),
+		  0, "renameat2");
 	struct stat renamed = fd_status(fd);
 	CHECK(timespec_gt(renamed.st_ctim, base.st_ctim),
-	      "renameat did not advance source inode ctime");
+	      "renameat2 did not advance source inode ctime");
 	CHECK(timespec_eq(renamed.st_mtim, base.st_mtim),
-	      "renameat altered source inode mtime");
+	      "renameat2 altered source inode mtime");
 	CHECK(timespec_eq(renamed.st_atim, base.st_atim),
-	      "renameat altered source inode atime");
+	      "renameat2 altered source inode atime");
 
 	CHECK_RET(syscall(SYS_close, fd), 0, "close renamed file");
 	CHECK_CLEANUP(syscall(SYS_unlinkat, AT_FDCWD, TMPFILE2, 0) == 0,
