@@ -67,7 +67,10 @@ pub(crate) struct RunArgs {
     /// Check implementation, integration, design and tests separately, then verify one report
     #[arg(long)]
     staged: bool,
-    /// Re-evaluate only the final reviewer on the drafts from a pinned staged run
+    /// Independently check shared state, failure paths and module boundaries before verification
+    #[arg(long, requires = "staged")]
+    cross_check: bool,
+    /// Reuse the drafts from a pinned staged run and evaluate any added checks and the final review
     #[arg(long, requires = "staged", value_name = "RUN_DIR")]
     drafts_from: Option<PathBuf>,
     /// Timeout for each reviewer or grader invocation
@@ -132,6 +135,7 @@ struct RunSummary {
     generated_at: String,
     inputs: Versions,
     staged: bool,
+    cross_check: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     frozen_drafts: Option<stages::DraftOrigin>,
     reviewer: AgentConfiguration,
@@ -285,7 +289,15 @@ async fn run_cases_with_runner(
         let review_started = Instant::now();
         let telemetry = if args.staged {
             let frozen = source.as_ref().map(|s| s.for_case(case)).transpose()?;
-            stages::review(agent, &sandbox, &case_dir, &options, frozen.as_ref()).await
+            stages::review(
+                agent,
+                &sandbox,
+                &case_dir,
+                &options,
+                frozen.as_ref(),
+                args.cross_check,
+            )
+            .await
         } else {
             agent.review(&sandbox, &review_path, &options).await
         }
@@ -336,6 +348,7 @@ async fn run_cases_with_runner(
         inputs: inputs.versions,
         generated_at: Utc::now().to_rfc3339(),
         staged: args.staged,
+        cross_check: args.cross_check,
         frozen_drafts: source.map(|s| s.origin),
         reviewer: agent_configuration(agent, &version, &options),
         grader: agent_configuration(agent, &version, &grading),
@@ -742,6 +755,7 @@ mod tests {
         let refs = root.join(".agents/skills/review-single-pr/references");
         fs::create_dir_all(&refs).unwrap();
         fs::write(refs.join("stages.md"), "stage instructions").unwrap();
+        fs::write(refs.join("cross-check.md"), "check instructions").unwrap();
         git(root, &["add", ".agents"]);
         git(root, &["commit", "--quiet", "-m", "staged skill"]);
         args.skills_rev = Some("HEAD".into());
@@ -798,6 +812,19 @@ mod tests {
             calls.matches("$review-single-pr offline-benchmark").count(),
             6
         );
+        let checked = root.join("checked");
+        let mut extra = args.clone();
+        extra.cross_check = true;
+        extra.output = Some(checked.clone());
+        fs::write(program.with_extension("extra"), "").unwrap();
+        run_cases_with_runner(root, std::slice::from_ref(&case), extra, &agent)
+            .await
+            .unwrap();
+        fs::remove_file(program.with_extension("extra")).unwrap();
+        let checked = read_json::<serde_json::Value>(&checked.join("summary.json")).unwrap();
+        assert_eq!(checked["cross_check"], true);
+        assert_eq!(checked["cases"][0]["telemetry"]["input_tokens"], 40);
+        assert_eq!(checked["caught"], 0);
         let mut versions = Inputs::prepare(root, None).unwrap().versions;
         assert!(stages::DraftSource::open(replay, &versions).is_err());
         versions
@@ -824,7 +851,7 @@ mod tests {
             calls
                 .matches("You are grading one offline code-review case")
                 .count(),
-            2
+            3
         );
     }
 
@@ -898,6 +925,7 @@ mod tests {
             model: Some("mock model".into()),
             reasoning_effort: "custom effort".into(),
             staged: false,
+            cross_check: false,
             drafts_from: None,
             timeout_secs: 30,
             min_recall: None,
@@ -928,7 +956,9 @@ elif [ -f .agent-review-context/stage.json ]; then
     test -z "$(git status --porcelain)"
     test ! -e known_findings.json
     if grep -q '"verify"' .agent-review-context/stage.json; then
-        test "$(grep -c draft-only .agent-review-context/drafts.json)" = 4
+        count=4
+        if [ -f "$0.extra" ]; then count=7; fi
+        test "$(grep -c draft-only .agent-review-context/drafts.json)" = "$count"
         payload='{review}'
     else
         test ! -e .agent-review-context/drafts.json

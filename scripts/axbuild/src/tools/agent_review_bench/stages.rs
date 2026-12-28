@@ -27,6 +27,9 @@ enum Task {
     Integration,
     Design,
     Tests,
+    Concurrency,
+    Recovery,
+    Structure,
     Verify,
 }
 
@@ -120,6 +123,7 @@ pub(super) async fn review(
     case_dir: &Path,
     options: &AgentOptions,
     frozen: Option<&FrozenCase>,
+    cross_check: bool,
 ) -> anyhow::Result<Telemetry> {
     let repo = sandbox.repo();
     ensure!(
@@ -127,13 +131,23 @@ pub(super) async fn review(
             .is_file(),
         "selected review skill does not support --staged"
     );
-    let plan = plan(repo)?;
-    if let Some(source) = frozen {
+    let mut plan = plan(repo)?;
+    let basic = plan.len() - 1;
+    if cross_check {
         ensure!(
-            read_json::<Vec<Task>>(&source.stages.join("plan.json"))? == plan,
-            "draft stage plan differs from the current patch"
+            repo.join(".agents/skills/review-single-pr/references/cross-check.md")
+                .is_file(),
+            "selected review skill does not support --cross-check"
+        );
+        plan.splice(
+            basic..basic,
+            [Task::Concurrency, Task::Recovery, Task::Structure],
         );
     }
+    let reused = match frozen {
+        Some(source) => reusable_count(&plan, basic, &source.stages)?,
+        None => 0,
+    };
     let artifacts = case_dir.join("stages");
     fs::create_dir(&artifacts)?;
     write_json(&artifacts.join("plan.json"), &plan)?;
@@ -152,7 +166,7 @@ pub(super) async fn review(
         let dir = artifacts.join((index + 1).to_string());
         fs::create_dir(&dir)?;
         if let Some(source) = frozen
-            && *task != Task::Verify
+            && index < reused
         {
             let draft = source.draft(index + 1)?;
             write_json(&dir.join("review.json"), &draft)?;
@@ -195,6 +209,22 @@ pub(super) async fn review(
         }
     }
     total.context("empty staged review plan")
+}
+
+// The only allowed change to a frozen plan is appending all independent
+// checks before verification. Never drop or cherry-pick individual drafts.
+fn reusable_count(plan: &[Task], basic: usize, stages: &Path) -> anyhow::Result<usize> {
+    let original: Vec<Task> = read_json(&stages.join("plan.json"))?;
+    if original == plan {
+        return Ok(plan.len() - 1);
+    }
+    ensure!(
+        original.len() == basic + 1
+            && original[..basic] == plan[..basic]
+            && original.last() == Some(&Task::Verify),
+        "draft stage plan differs from the current patch"
+    );
+    Ok(basic)
 }
 
 fn plan(repo: &Path) -> anyhow::Result<Vec<Task>> {
