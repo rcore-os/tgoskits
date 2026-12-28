@@ -46,6 +46,23 @@ class Session:
         self.stats = {'requests': 0, 'completed': 0, 'tokens': 0,
                       'tool_calls': dict.fromkeys(modes, 0)}
         self.error = None
+        self.interactive = set(self.routes.values()) == {'chat'}
+        self.limited_at = None
+
+    def finish_request(self, request_id, error=None, *, rate_limited=False):
+        with self.lock:
+            if error is not None:
+                if self.interactive and rate_limited:
+                    if self.error and self.limited_at is None:
+                        return  # Preserve an earlier non-recoverable failure.
+                    # Already in-flight requests cannot prove recovery.
+                    self.limited_at = self.stats['requests']
+                else:
+                    self.limited_at = None
+                self.error = error
+            elif self.limited_at is not None and request_id > self.limited_at:
+                self.error = None
+                self.limited_at = None
 
     def record(self, event, mode):
         if not isinstance(event, dict):
@@ -118,9 +135,10 @@ class Session:
                         self.send_error(429)
                         return
                     session.stats['requests'] += 1
-                self.forward(body, mode)
+                    request_id = session.stats['requests']
+                self.forward(body, mode, request_id)
 
-            def forward(self, body, mode):
+            def forward(self, body, mode, request_id):
                 upstream = http.client.HTTPSConnection('token-plan-cn.xiaomimimo.com', timeout=60)
                 started = False
                 try:
@@ -133,8 +151,9 @@ class Session:
                     if response.status != 200:
                         hint = {401: 'check the Token Plan key', 403: 'access denied',
                                 429: 'rate limit or quota exceeded'}.get(response.status, 'request failed')
-                        session.error = f'MiMo HTTP {response.status}: {hint}'
-                        self.send_error(502, session.error)
+                        error = f'MiMo HTTP {response.status}: {hint}'
+                        session.finish_request(request_id, error, rate_limited=response.status == 429)
+                        self.send_error(429 if response.status == 429 else 502, error)
                         return
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/event-stream')
@@ -148,12 +167,13 @@ class Session:
                             if event.get('type') == 'response.completed':
                                 completed = True
                         self.wfile.write(line)
-                    if not completed:
-                        session.error = 'MiMo stream ended before response.completed'
+                    error = None if completed else 'MiMo stream ended before response.completed'
+                    session.finish_request(request_id, error)
                 except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
-                    session.error = f'MiMo transport failed: {type(exc).__name__}'
+                    error = f'MiMo transport failed: {type(exc).__name__}'
+                    session.finish_request(request_id, error)
                     if not started:
-                        self.send_error(502, session.error)
+                        self.send_error(502, error)
                 finally:
                     upstream.close()
 
