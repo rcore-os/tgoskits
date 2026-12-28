@@ -700,8 +700,9 @@ fn run_owner(
                 .and_then(|outcome| match outcome {
                     EngineOutcome::Interrupted => Ok(None),
                     EngineOutcome::Exit(exit) => {
-                        let count = port.progress.entries.fetch_add(1, Ordering::Relaxed);
-                        if count == 0 {
+                        if CurrentArch::did_enter(&exit)
+                            && port.progress.entries.fetch_add(1, Ordering::Relaxed) == 0
+                        {
                             control.post_event(VcpuEvent::FirstEntered {
                                 instance: port.instance,
                             });

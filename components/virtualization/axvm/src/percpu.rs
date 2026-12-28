@@ -37,12 +37,6 @@ pub(crate) fn reset_enabled_cpu_mask() {
     CPUS.reset();
 }
 
-pub(crate) fn mark_cpu_enabled(cpu_id: usize) {
-    if !CPUS.mark_enabled(cpu_id) {
-        warn!("host CPU ID {cpu_id} exceeds AxVM enabled CPU mask width");
-    }
-}
-
 pub(crate) fn enabled_cpu_mask() -> usize {
     CPUS.mask()
 }
@@ -73,40 +67,41 @@ pub(crate) fn select_cpu_virtualization_capability<R>(
     ))
 }
 
-pub(crate) fn init_current_cpu() -> AxVmResult {
-    with_current_percpu_mut(|percpu| {
-        percpu.init(default_host().this_cpu_id()).map_err(|error| {
-            crate::vcpu::map_vcpu_backend_error("initialize per-CPU virtualization", error)
-        })
-    })
-}
-
+// AxVisor keeps the static slot enabled until machine shutdown. Construction,
+// enable and capability publication must observe one pinned physical CPU.
 pub(crate) fn enable_current_cpu() -> AxVmResult {
     with_current_percpu_mut(|percpu| {
         let cpu_id = default_host().this_cpu_id();
-        let arch = percpu.enable(cpu_id).map_err(|error| {
-            crate::vcpu::map_vcpu_backend_error("enable hardware virtualization", error)
+        percpu.init(cpu_id).map_err(|error| {
+            crate::vcpu::map_vcpu_backend_error("initialize per-CPU virtualization", error)
         })?;
-        #[cfg(target_arch = "riscv64")]
-        if let Some(bytes) = CPU_VECTOR_REGISTER_BYTES.get(cpu_id) {
-            bytes.store(
-                ax_cpu::capability::vector_register_bytes().unwrap_or(0),
-                Ordering::Release,
-            );
-        }
-        if let Some(levels) = CPU_MAX_GPT_LEVELS.get(cpu_id) {
-            levels.store(arch.max_guest_page_table_levels(), Ordering::Release);
-        }
-        if let Some(bits) = CPU_GPA_BITS.get(cpu_id) {
-            bits.store(arch.guest_phys_addr_bits(), Ordering::Release);
-        }
-        if let Some(frequency) = arch.timer_frequency_hz()
-            && let Some(recorded) = CPU_TIMER_FREQUENCY_HZ.get(cpu_id)
-        {
-            recorded.store(frequency, Ordering::Release);
-        }
-        Ok(())
+        percpu
+            .enable(cpu_id, &CPUS, |arch| record_capabilities(cpu_id, arch))
+            .map_err(|error| {
+                crate::vcpu::map_vcpu_backend_error("enable hardware virtualization", error)
+            })
     })
+}
+
+fn record_capabilities(cpu_id: usize, arch: &impl VmArchPerCpuOps) {
+    #[cfg(target_arch = "riscv64")]
+    if let Some(bytes) = CPU_VECTOR_REGISTER_BYTES.get(cpu_id) {
+        bytes.store(
+            ax_cpu::capability::vector_register_bytes().unwrap_or(0),
+            Ordering::Release,
+        );
+    }
+    if let Some(levels) = CPU_MAX_GPT_LEVELS.get(cpu_id) {
+        levels.store(arch.max_guest_page_table_levels(), Ordering::Release);
+    }
+    if let Some(bits) = CPU_GPA_BITS.get(cpu_id) {
+        bits.store(arch.guest_phys_addr_bits(), Ordering::Release);
+    }
+    if let Some(frequency) = arch.timer_frequency_hz()
+        && let Some(recorded) = CPU_TIMER_FREQUENCY_HZ.get(cpu_id)
+    {
+        recorded.store(frequency, Ordering::Release);
+    }
 }
 
 fn cpu_enabled(cpu_id: usize) -> Option<()> {

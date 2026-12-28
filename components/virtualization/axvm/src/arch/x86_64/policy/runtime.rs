@@ -178,17 +178,29 @@ impl<H: X86HostOps, M: ControlMemory> X86Vcpu<H, M> {
     }
 
     /// Set one byte-encoded guest register while preserving adjacent bytes.
-    pub fn set_gpr_byte(&mut self, reg: X86ByteRegister, value: u8) {
+    ///
+    /// # Errors
+    ///
+    /// Propagates failures to read or update guest register state.
+    pub fn set_gpr_byte(&mut self, reg: X86ByteRegister, value: u8) -> X86VcpuResult {
         dispatch_vcpu!(self, set_gpr_byte, reg, value)
     }
 
     /// Set one 16-bit guest register while preserving adjacent bytes.
-    pub fn set_gpr_word(&mut self, reg: usize, value: u16) {
+    ///
+    /// # Errors
+    ///
+    /// Propagates failures to read or update guest register state.
+    pub fn set_gpr_word(&mut self, reg: usize, value: u16) -> X86VcpuResult {
         dispatch_vcpu!(self, set_gpr_word, reg, value)
     }
 
     /// Set the architectural RSP according to the destination-operand width.
-    pub fn set_gpr_rsp(&mut self, width: X86AccessWidth, value: u64) {
+    ///
+    /// # Errors
+    ///
+    /// Propagates failures to read or update guest register state.
+    pub fn set_gpr_rsp(&mut self, width: X86AccessWidth, value: u64) -> X86VcpuResult {
         dispatch_vcpu!(self, set_gpr_rsp, width, value)
     }
 

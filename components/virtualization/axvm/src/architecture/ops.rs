@@ -106,6 +106,12 @@ pub(crate) trait ArchOps {
     ) -> AxVmResult<Self::Exit> {
         Ok(exit)
     }
+    /// Whether an exit proves guest entry, independent of later device errors.
+    /// Backends that report rejected entries as exits must distinguish them.
+    fn did_enter(_exit: &Self::Exit) -> bool {
+        true
+    }
+
     fn handle_exit(
         exit: Self::Exit,
         vcpu_id: usize,

@@ -617,6 +617,10 @@ impl<H: X86HostOps, M: ControlMemory> SvmVcpu<H, M> {
                 ax_cpu::virtualization::Exit::Vmx(_) => unreachable!("SVM policy CPU"),
             };
 
+            // A rejected entry consumed neither the instruction nor the event.
+            if X86EntryFailure::svm(exit_info.exit_code).is_some() {
+                return Ok(exit_info);
+            }
             self.complete_event_injection();
             self.clear_event_inj();
 
@@ -2052,6 +2056,9 @@ impl<H: X86HostOps, M: ControlMemory> SvmVcpu<H, M> {
     pub fn run(&mut self) -> X86VcpuResult<X86VmExit> {
         {
             let exit_info = self.inner_run()?;
+            if let Some(reason) = X86EntryFailure::svm(exit_info.exit_code) {
+                return Ok(X86VmExit::FailEntry(reason));
+            }
             let exit_code = match exit_info.exit_code {
                 Ok(code) => code,
                 Err(code) => {
@@ -2061,13 +2068,6 @@ impl<H: X86HostOps, M: ControlMemory> SvmVcpu<H, M> {
             };
 
             Ok(match exit_code {
-                SvmExitCode::Invalid | SvmExitCode::Busy => X86VmExit::FailEntry {
-                    hardware_entry_failure_reason: match exit_code {
-                        SvmExitCode::Invalid => usize::MAX,
-                        SvmExitCode::Busy => usize::MAX - 1,
-                        _ => unreachable!(),
-                    },
-                },
                 SvmExitCode::Vmmcall => {
                     self.advance_rip(3)?;
                     X86VmExit::Hypercall {
@@ -2171,21 +2171,24 @@ impl<H: X86HostOps, M: ControlMemory> SvmVcpu<H, M> {
     }
 
     /// Sets one byte-encoded guest register while preserving adjacent bytes.
-    pub fn set_gpr_byte(&mut self, reg: X86ByteRegister, value: u8) {
+    pub fn set_gpr_byte(&mut self, reg: X86ByteRegister, value: u8) -> X86VcpuResult {
         self.write_byte_register(reg, value);
+        Ok(())
     }
 
     /// Sets one 16-bit guest register while preserving adjacent bytes.
-    pub fn set_gpr_word(&mut self, reg: usize, value: u16) {
+    pub fn set_gpr_word(&mut self, reg: usize, value: u16) -> X86VcpuResult {
         self.write_word_register(reg, value);
+        Ok(())
     }
 
     /// Sets the architectural RSP according to the destination-operand width.
-    pub fn set_gpr_rsp(&mut self, width: X86AccessWidth, value: u64) {
+    pub fn set_gpr_rsp(&mut self, width: X86AccessWidth, value: u64) -> X86VcpuResult {
         let old = self.read_rsp();
         self.write_rsp(crate::arch::x86_64::policy::decode::x86_rsp_merge(
             old, width, value,
         ));
+        Ok(())
     }
 
     pub fn inject_interrupt(&mut self, vector: usize) -> X86VcpuResult {

@@ -61,8 +61,11 @@ pub struct NestedPageFaultExit {
 /// A captured guest exit. The host handles devices after hardware retirement.
 /// An I/O continuation advances the instruction only when service succeeds.
 /// Architecture-specific operations retain their typed payload in `Arch`.
+///
+/// `F` preserves the backend's entry-failure details without prescribing a
+/// vendor-specific recovery policy. Numeric reason codes remain the default.
 #[derive(Debug)]
-pub enum VmExit<A> {
+pub enum VmExit<A, F = usize> {
     /// The guest invoked a hypercall.
     Hypercall {
         /// Hypercall number supplied by the guest.
@@ -111,8 +114,8 @@ pub enum VmExit<A> {
     Halt,
     /// The guest entered a shutdown state and the host should stop the VM.
     Shutdown,
-    /// Guest entry failed with the backend-specific reason code in the payload.
-    FailEntry(usize),
+    /// Guest entry failed with the backend-specific reason in the payload.
+    FailEntry(F),
     /// The backend needs no further exit handling before reentry.
     Nothing,
     /// A backend-specific exit with its typed payload, such as string I/O or MSR access.
