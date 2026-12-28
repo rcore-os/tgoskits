@@ -5,40 +5,74 @@ sidebar_label: "评审基准"
 
 # 评审基准
 
-`cargo xtask agent-review-bench` 是历史拉取请求评审的离线基准工具。它读取 `scripts/agent-review-bench/cases/*.toml`，准备基准与待审提交的 Git 快照，在隔离目录中调用指定评审命令行程序，并将报告与预期问题比较后输出召回率和额外问题数量。
+`cargo xtask agent-review-bench` 把一个历史 PR 还原成只有两次提交的临时仓库。评审者看补丁，独立评分会话只看已知问题和候选问题。这样可以分别测出“有没有发现”和“发现后有没有要求修改”。
 
-它不参与 ArceOS、StarryOS 或 Axvisor 的构建、运行和持续集成产物生成；用途是维护评审能力的可重复评估。
+评审禁止联网和运行项目验证。准备阶段可能从用例指定的远端获取缺少的 Git 提交，模型客户端仍需要可用的推理服务。请只提供可以交给所选模型查看的源码。
 
-## 1. 命令接口
+## 1. 跑一轮
 
-该命令将只读校验与实际评审执行分开，便于先验证历史快照可复现，再消耗评审资源。`list` 和 `check` 不调用评审命令行程序，`run` 才会创建隔离工作目录并评分。
-
-### 1.1 命令形式
-
-三个子命令共用用例选择和产物路径约定，但只有 `run` 接收评审程序选择、模型和召回率门槛。
+从 TGOSKits 根目录执行。先用 `list` 看题目，用 `check` 校验所有用例、历史提交、变更行和参考配置。这两步都不调用模型。
 
 ```bash
-# 列出用例标识、拉取请求和预期问题数量
 cargo xtask agent-review-bench list
-
-# 只校验 TOML schema、Git commit 和预期行是否有效
 cargo xtask agent-review-bench check
-
-# 执行所选或全部用例
-cargo xtask agent-review-bench run \
-  [--case <ID>...] [--pr <NUMBER>...] \
-  [--agent codex|claude] [--model <MODEL>] \
-  [--reasoning-effort <LEVEL>] [--timeout-secs <SECONDS>] \
-  [--min-recall <0-100>] [--output <DIR>]
+cargo xtask agent-review-bench run --pr 3597 --min-blocking-recall 100
 ```
 
-### 1.2 选择规则
+`--case <ID>` 和 `--pr <NUMBER>` 可以重复指定，取并集。省略时依次回放全部用例。每次评审和评分的超时由 `--timeout-secs` 单独控制，默认 1800 秒。
 
-未传 `--case` 或 `--pr` 时，`run` 执行全部用例；两个选择器可以重复使用，选择结果为并集。`--timeout-secs` 默认 1800 秒且必须大于 0；`--min-recall` 设定总召回率的失败门槛。
+### 1.1 对照本机 Linux
 
-## 2. 用例契约
+给每份参考资料取一个名称，用大写英文字母、数字和下划线。路径指向本机 Git 工作树根目录。版本可填完整提交、标签或分支，省略时固定到启动时的 HEAD。
 
-每个用例通过 TOML 声明：
+```bash
+export AGENT_REVIEW_REF_LINUX="$HOME/linux-src"
+export AGENT_REVIEW_REV_LINUX=v7.1
+# 第二个名称也可指向另一份仓库
+export AGENT_REVIEW_REF_OTHER="$HOME/other-src"
+cargo xtask agent-review-bench check
+```
+
+只需 Linux 时省去第二个目录。每份源码按解析出的提交执行 Git 归档，不包含本机未提交内容、Git 历史和嵌套仓库内容。移除项目指令和指向外部的符号链接。源码快照放在合成仓库的 `.agent-review-context/refs/linux/` 等目录，文件在 Unix 上设为只读。目录和清单不进入提交或补丁。评审之间复用本轮快照，结束后清理，准备时需预留解包空间。
+
+`.agent-review-context/references.json` 给出小写名称到完整提交的映射。需要判断兼容性时，沿源码入口查到决定结果的辅助函数，在总结中注明版本、文件、符号和关键分支。参考源码仅作证据，问题必须落在被审仓库。路径无效、版本不存在或只设版本未设目录时，在调用模型前失败。没有任何参考配置时仍可运行，缺失的对照依据应明确说明。
+
+### 1.2 比较两版技能
+
+两轮用相同的题目、模型和参考提交。先把候选技能提交到本地，确保 `HEAD` 包含改动。示例假设本机已有名为 `deepseek` 的 Codex profile，模型名和评分模型请按实际服务填写。
+
+```bash
+export AGENT_REVIEW_REF_LINUX="$HOME/linux-src"
+export AGENT_REVIEW_REV_LINUX="$(git -C "$AGENT_REVIEW_REF_LINUX" rev-parse HEAD)"
+baseline=$(git rev-parse origin/dev)
+candidate=$(git rev-parse HEAD)
+for revision in "$baseline" "$candidate"; do
+  cargo xtask agent-review-bench run \
+    --agent codex --profile deepseek --model deepseek-flash \
+    --grader-model gpt-6.3-astra --reasoning-effort high \
+    --skills-rev "$revision" --pr 3597 --pr 3620 \
+    --output "target/agent-review-bench/$revision"
+done
+```
+
+`--skills-rev` 从指定提交同时取 `AGENTS.md`、`CLAUDE.md` 和 `.agents/skills/`，省略时使用当前工作树。两侧使用同一套指令，Claude Code 使用等价的 `.claude/skills/`。合成提交只保留中性说明，排除 `scripts/agent-review-bench/` 的题目、历史分析及答案。评审者通过 Codex 的 `$review-single-pr offline-benchmark` 或 Claude Code 的 `/review-single-pr offline-benchmark` 进入。
+
+`--agent` 支持 `codex`（默认）和 `claude`。省略 `--model` 时沿用客户端设置。评审和评分默认用同一客户端及参数，但进程和目录隔离。传 `--grader-model` 或 `--grader-profile` 时独立解析评分模型与配置，未设置的字段用客户端默认值。两个 profile 参数仅适用于 Codex。推理强度默认 `high`。
+
+### 1.3 检查已修复版本
+
+确认某个单父提交完整修复了所选题目的全部已知问题后，将其完整 SHA 传给 `--control-head`。例如下方是该 PR 最终合入的修复。
+
+```bash
+cargo xtask agent-review-bench run --pr 3597 \
+  --control-head 79fe50912188a2067acfe85d2a0b1c706cb39c96
+```
+
+该模式一次只接受一道题，审查修复提交相对其父提交的差异。工具核实目标文件仍被修改，是否真正修复需要事先人工确认。再次报告同一缺陷时命令失败。对照不计入召回，不能与召回门槛同时使用。
+
+## 2. 新增题目
+
+每个用例放在 `scripts/agent-review-bench/cases/*.toml`，例如下列结构。
 
 ```toml
 id = "example-pr"
@@ -57,10 +91,20 @@ severity = "major"
 description = "Expected review finding"
 ```
 
-加载时会验证标识、提交散列值、远程网址、预期问题去重和路径安全性。`check` 还确保两个提交可获得、`base` 是 `head` 的祖先、预期文件确实由 `base..head` 修改，并且预期行位于 `HEAD` 一侧的变更块内。
+固定当时的合并基点与被审提交。逐项确认缺陷由这段差异引入，给出可达反例和 HEAD 侧变更块内的锚点。不同原因即使在同一行也拆开评分。用例与问题 ID 各自全局唯一。只依赖线上讨论、后续提交或基准已有的缺陷留在分析记录里。
 
-## 3. 评分产物
+## 3. 读懂结果
 
-运行默认将结果写入工作区内的基准产物目录；`--output` 可覆盖。每个用例产生 `review.json`、`grade.json`、`result.json`，总目录产生 `summary.json`。终端输出包含命中数、总预期问题数、召回率、额外问题数和产物位置。
+默认产物位于 `target/agent-review-bench/<时间>/`。可用 `--output` 另选新目录，避免把不同轮次混在一起。根目录的 `inputs.json` 固定参考提交和技能版本，`summary.json` 汇总客户端、参数、逐题结果和门槛。每题有三个文件。
 
-评分以用例的 `expected` 作为基准；当设置 `--min-recall` 且总召回率低于门槛时，命令以失败状态退出。
+| 文件 | 内容 |
+| --- | --- |
+| `review.json` | 原始总结和带严重级别的候选问题 |
+| `grade.json` | 每项已知问题对应的候选下标和判定依据 |
+| `result.json` | 提交对、得分、评审与评分耗时、评审用量和可观察到的资料读取路径 |
+
+`--min-recall` 按找到同一根因的数量除以全部已知问题数。`--min-blocking-recall` 只考察已知 critical 和 major，且至少一条匹配意见也必须判为 critical 或 major。两者均接受 0 到 100，低于任何已设门槛时先保存结果再返回失败。没有阻塞样本时阻塞召回为 null。对照的 `repeated_claims` 表示在已修复提交上重复提出的已知问题。`extra_findings` 仅表示没有匹配已知问题，需要另行核实。
+
+`telemetry` 记录客户端报告的输入、其中的缓存命中以及输出令牌。Codex 从成功的只读命令中提取显式路径，未观察到读取补丁时本题不计分并返回错误。命令中出现路径不能证明模型理解了内容，自动注入和间接读取也可能未被记录。Claude 的结构化结果没有逐条读取记录，缺失指标为 null。原始命令流只保留在临时目录。
+
+新增应用受理和中文总评分别按仓库内的 `scripts/agent-review-bench/app-admission.md` 与 `review-writing.md` 独立模拟。五天样本、去重理由及验收计划见同目录的 `review-study.md`。
