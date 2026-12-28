@@ -537,7 +537,7 @@ pub(crate) fn sys_pread64(
     f.wait_device_readable(current)?;
     let read = f
         .inner()
-        .read_at(VmBytesMut::new(current, buf, len), offset as _)?;
+        .read_for_io(VmBytesMut::new(current, buf, len), offset as _)?;
     Ok(read as _)
 }
 
@@ -654,7 +654,7 @@ pub(crate) fn sys_preadv2(
         let destination = IoVectorBuf::new(current, iov, iovcnt)?;
         f.wait_device_readable(current)?;
         Ok(f.inner()
-            .read_at(destination.into_io(), offset as _)
+            .read_for_io(destination.into_io(), offset as _)
             .map(|n| n as _)?)
     }
 }

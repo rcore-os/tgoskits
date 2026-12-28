@@ -56,7 +56,7 @@ fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
 }
 
 #[test]
-fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
+fn read_publishes_atime_before_close_without_forcing_a_filesystem_commit() {
     ax_block::os::task::install_test_runtime_ops();
     let sentinel = FileTime::new(1_700_000_100, 111_000_000).unwrap();
 
@@ -86,8 +86,7 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     filesystem.sync_to_disk().unwrap();
     let before = flushes.load(Ordering::Relaxed);
 
-    // Pure read followed by close updates only atime, leaving mtime and ctime
-    // unchanged without forcing an immediate disk flush, and persists on sync.
+    // The read publishes atime without forcing a flush. Close must not replay it.
     let file = OpenOptions::new()
         .read(true)
         .direct(true)
@@ -96,9 +95,8 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
         .into_file()
         .unwrap();
     let mut bytes = [0; 5];
-    assert_eq!(file.read(&mut bytes[..]).unwrap(), bytes.len());
     let lo_read = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
-    drop(file);
+    assert_eq!(file.read(&mut bytes[..]).unwrap(), bytes.len());
     let hi_read = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
 
     assert_eq!(&bytes, b"hello");
@@ -107,6 +105,12 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     assert_ne!(after_read.atime, sentinel);
     assert_eq!(after_read.mtime, sentinel);
     assert_eq!(after_read.ctime, sentinel);
+    drop(file);
+    let closed = entry.metadata().unwrap();
+    assert_eq!(
+        (closed.atime, closed.mtime, closed.ctime),
+        (after_read.atime, sentinel, sentinel)
+    );
     assert_eq!(flushes.load(Ordering::Relaxed), before);
     entry.sync(false).unwrap();
     assert!(flushes.load(Ordering::Relaxed) > before);

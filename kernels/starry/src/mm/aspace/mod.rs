@@ -7987,7 +7987,7 @@ mod tests {
             PagingError,
         };
         use ax_fs_ng::file::{CachedFile, FileFlags};
-        use ax_runtime::hal::trap::PageFaultFlags;
+        use ax_plat::arch::trap::PageFaultFlags;
 
         // Keep tmpfs as independent backing and exercise the disk cache above it.
         let backing = create_test_cached_file("fault-writeback-complete", 0x5a, 1);

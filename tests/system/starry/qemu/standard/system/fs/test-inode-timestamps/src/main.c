@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -643,6 +644,14 @@ static void check_final_close(const char *path, int sync_file, int duplicate)
 	int last = duplicate ? dup(fd) : fd;
 	CHECK(last >= 0, "dup");
 	CHECK_RET(write(fd, "a", 1), 1, "initial write");
+	if (duplicate) {
+		char byte;
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before read");
+		CHECK_RET(lseek(fd, 0, SEEK_SET), 0, "rewind for read");
+		CHECK_RET(syscall(SYS_read, fd, &byte, 1), 1, "read before utimensat");
+		CHECK(timespec_gt(fd_status(last).st_atim, fixed[0]),
+		      "read did not publish atime before close");
+	}
 	CHECK_RET(fchmod(fd, 04755), 0, "set mode after write");
 	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "set times after write");
 	if (last >= 0 && duplicate)
@@ -692,6 +701,7 @@ static void test_write_metadata(const char *name, const char *dir)
 	check_final_close(path, 1, 0);
 	check_final_close(path, 0, 0);
 	check_final_close(path, 0, 1);
+	check_final_close(path, 1, 1);
 
 	int fd = sys_open_at(path, O_CREAT | O_EXCL | O_RDWR, 0644);
 	CHECK_RET(fchown(fd, (uid_t)-1, 1001), 0, "set file group");
@@ -701,6 +711,15 @@ static void test_write_metadata(const char *name, const char *dir)
 	check_write_mode(fd, 02644, 1001, 02644);
 	check_write_mode(fd, 02644, 1002, 0644);
 	check_write_mode(fd, 06644, 1002, 0644);
+
+	char byte;
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before pread");
+	CHECK_RET(syscall(SYS_pread64, fd, &byte, 1, 0), 1, "pread after write");
+	CHECK(timespec_gt(fd_status(fd).st_atim, fixed[0]), "pread did not publish atime");
+	struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before preadv");
+	CHECK_RET(syscall(SYS_preadv, fd, &iov, 1, 0, 0), 1, "preadv after write");
+	CHECK(timespec_gt(fd_status(fd).st_atim, fixed[0]), "preadv did not publish atime");
 
 	CHECK_RET(fchmod(fd, 0644), 0, "ordinary mode");
 	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before pwrite");
