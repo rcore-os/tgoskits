@@ -69,6 +69,9 @@ fn patch_starry_cargo_config(
     request: &ResolvedStarryRequest,
     metadata: &Metadata,
 ) -> anyhow::Result<()> {
+    cargo
+        .env
+        .insert("AX_BOOT_PRODUCT".into(), "StarryOS".into());
     cargo.package = request.package.clone();
     if request.package == crate::context::STARRY_PACKAGE {
         cargo.bin = Some("starry".into());

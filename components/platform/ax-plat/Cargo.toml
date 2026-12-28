@@ -22,6 +22,7 @@ irq-framework.workspace = true
 log.workspace = true
 page-table-generic.workspace = true
 rdif-intc.workspace = true
+rdif-image-core.workspace = true
 rdif-serial.workspace = true
 thiserror.workspace = true
 trait-ffi.workspace = true

@@ -23,6 +23,8 @@ targets = [
 
 [features]
 default = ["linux", "dynamic_debug", "ext4", "fat", "net", "graphics", "input", "usb", "rtc", "paging", "ptrace-registers"]
+local-terminal = ["linux", "graphics", "input", "boot-splash", "ax-runtime/local-terminal"]
+boot-splash = ["linux", "ax-runtime/boot-splash-handoff"]
 linux = [
     "native-abi",
     "ax-runtime/native-uspace",

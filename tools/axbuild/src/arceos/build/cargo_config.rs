@@ -77,6 +77,7 @@ fn resolve_cargo_config_with_defaults(
             &mut files,
         )?
     };
+    cargo.env.insert("AX_BOOT_PRODUCT".into(), "ArceOS".into());
     cargo.to_bin |= to_bin;
     Ok((cargo, files))
 }
@@ -99,6 +100,7 @@ pub(crate) fn load_c_app_cargo_config(
         build::BareKernelLinkMode::Default,
         request.runtime,
     )?;
+    cargo.env.insert("AX_BOOT_PRODUCT".into(), "ArceOS".into());
     cargo.to_bin = to_bin;
     Ok(cargo)
 }
@@ -120,6 +122,11 @@ pub(crate) fn select_platform_application(cargo: &mut Cargo, metadata: &cargo_me
         return;
     }
     let mut features = vec![selector];
+    let selects_host_display = cargo.features.iter().any(|feature| {
+        let (owner, name) = feature.split_once('/').unwrap_or(("", feature.as_str()));
+        matches!(name, "boot-splash" | "local-terminal")
+            && (owner.is_empty() || owner == "ax-std" || owner == app)
+    });
     for feature in &cargo.features {
         match feature.as_str() {
             "arceos" | "ax-std" => continue,
@@ -136,6 +143,11 @@ pub(crate) fn select_platform_application(cargo: &mut Cargo, metadata: &cargo_me
             other => features.push(format!("{app}/{other}")),
         }
     }
+    if selects_host_display {
+        features.push("axplat-dyn/boot-display".to_owned());
+    }
+    features.sort();
+    features.dedup();
     cargo.features = features;
     cargo.package = super::PLATFORM.into();
     if !cargo.args.iter().any(|arg| arg == "--no-default-features") {

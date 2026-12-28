@@ -65,8 +65,9 @@ pub use page_table_generic::{PagingError, PagingResult};
 pub use platform::platform_name;
 pub use setup::KernelOp;
 pub use someboot::{
-    InitramfsRange, boot_entropy, boot_resources::PhysicalRange, bootargs, entry, fdt_addr,
-    fdt_addr_phys, handoff::HandoffError, mem, rsdp_addr_phys, smp,
+    FirmwareScanout, InitramfsRange, boot_entropy, boot_resources::PhysicalRange, bootargs,
+    draw_early_display, entry, fdt_addr, fdt_addr_phys, handoff::HandoffError, mem,
+    retire_early_display, rsdp_addr_phys, smp, take_early_display,
 };
 /// Declares the callback that continues secondary CPU startup in the kernel.
 ///

@@ -19,9 +19,42 @@ pub fn start(boot: ax_plat::boot::PrimaryBoot, root: crate::RootPolicy, entry: i
     let arg = boot.arg();
     initialize_current_cpu(BootCpu::Primary(boot));
     initialize_logging(cpu_id, arg);
+    initialize_allocator();
+
+    #[cfg(any(feature = "fs", feature = "boot-splash", feature = "local-terminal"))]
+    let archive = ax_plat::boot::take_initramfs_range();
+    #[cfg(not(any(feature = "fs", feature = "boot-splash", feature = "local-terminal")))]
+    let archive = None;
+    #[cfg(feature = "boot-splash")]
+    let scene = crate::splash::start(archive.as_ref());
+
+    // SAFETY: primary boot has not changed the page tables or begun device
+    // discovery, and the scoped early painter (if enabled) has returned.
+    let inherited_display = unsafe { ax_plat::boot::take_early_display() };
+    #[cfg(feature = "display")]
+    let inherited_display = inherited_display.filter(crate::devices::inherit_display);
+    #[cfg(not(feature = "display"))]
+    let _ = inherited_display;
+
     initialize_memory();
     start_scheduler(cpu_id, arg);
-    initialize_services(cpu_id, root);
+    #[cfg(feature = "local-terminal")]
+    crate::local_terminal::load_font(archive.as_ref());
+    initialize_devices(cpu_id);
+
+    #[cfg(all(feature = "display", feature = "boot-splash"))]
+    let animation = crate::splash::activate_display(scene, archive.as_ref(), inherited_display);
+    #[cfg(all(feature = "display", not(feature = "boot-splash")))]
+    {
+        let _ = crate::devices::init_gpu(inherited_display, None);
+        crate::gpu_irq_work::start();
+    }
+    #[cfg(all(feature = "boot-splash", not(feature = "display")))]
+    let _ = scene;
+
+    initialize_services(root, archive);
+    #[cfg(all(feature = "display", feature = "boot-splash"))]
+    crate::splash::finish(animation);
     complete_boot(cpu_id);
     entry();
     crate::terminate();
@@ -98,7 +131,7 @@ fn initialize_logging(cpu_id: usize, arg: usize) {
     info!("Primary CPU {cpu_id} started, arg = {arg:#x}.");
 }
 
-fn initialize_memory() {
+fn initialize_allocator() {
     info!("Found physical memory regions:");
     for region in ax_plat::mem::memory_regions() {
         info!(
@@ -111,6 +144,9 @@ fn initialize_memory() {
     }
 
     crate::boot_memory::init_allocator();
+}
+
+fn initialize_memory() {
     // Fix native CPU DVFS ownership before any rdrive probe can touch power
     // hardware. Allocator initialization above is memory setup only.
     #[cfg(feature = "drivers")]
@@ -282,7 +318,7 @@ fn initialize_primary_platform(cpu_id: usize, arg: usize) {
         .unwrap_or_else(|error| panic!("failed to initialize boot IRQs: {error:?}"));
 }
 
-fn initialize_services(cpu_id: usize, root: crate::RootPolicy) {
+fn initialize_devices(cpu_id: usize) {
     #[cfg(feature = "drivers")]
     initialize_drivers(cpu_id);
     #[cfg(not(feature = "drivers"))]
@@ -293,14 +329,10 @@ fn initialize_services(cpu_id: usize, root: crate::RootPolicy) {
         "Boot at {}\n",
         chrono::DateTime::from_timestamp_nanos(ax_time::wall_time_nanos() as _),
     );
+}
 
-    crate::fs::init(root, ax_plat::boot::bootargs());
-
-    #[cfg(feature = "display")]
-    {
-        crate::devices::init_gpu();
-        crate::gpu_irq_work::start();
-    }
+fn initialize_services(root: crate::RootPolicy, archive: Option<ax_plat::boot::Initramfs>) {
+    crate::fs::init(root, ax_plat::boot::bootargs(), archive);
 
     #[cfg(feature = "input")]
     crate::devices::init_input();

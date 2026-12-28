@@ -57,6 +57,7 @@ members = [
     "components/diagnostics/ax-tracepoint",
     "components/diagnostics/axbacktrace",
     "components/diagnostics/axpanic",
+    "components/fs/ax-newc",
     "components/fs/ax-block",
     "components/fs/ax-fs-ng",
     "components/fs/axfs-backends",
@@ -64,6 +65,10 @@ members = [
     "components/fs/axfs-ng-vfs",
     "components/fs/fatfs",
     "components/fs/rsext4",
+    "components/graphics/ax-terminal-core",
+    "components/graphics/ax-terminal",
+    "components/graphics/ax-raster",
+    "components/graphics/ax-boot-splash",
     "components/graphics/ax-graphics",
     "components/graphics/linux-drm-uapi",
     "components/input/ax-input",
@@ -95,6 +100,7 @@ members = [
     "drivers/audio/virtio-snd",
     "drivers/ax-driver",
     "drivers/blk/*",
+    "drivers/display/*",
     "drivers/examples/*",
     "drivers/firmware/*",
     "drivers/gpu/*",
@@ -180,12 +186,23 @@ ax-cgroup = { version = "0.3", path = "components/runtime/ax-cgroup" }
 ax-ctor-bare = { version = "0.4", path = "components/base/ctor_bare/ctor_bare" }
 ax-ctor-bare-macros = { version = "0.4", path = "components/base/ctor_bare/ctor_bare_macros" }
 ax-graphics = { version = "0.1", path = "components/graphics/ax-graphics" }
+ax-terminal-core = { version = "0.1", path = "components/graphics/ax-terminal-core" }
+ax-terminal = { version = "0.1", path = "components/graphics/ax-terminal" }
+ax-raster = { version = "0.1", path = "components/graphics/ax-raster" }
+ax-boot-splash = { version = "0.1", path = "components/graphics/ax-boot-splash" }
+vte = { version = "0.15", default-features = false }
+unicode-width = { version = "0.2", default-features = false }
+tinybmp = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+resvg = { version = "0.45", default-features = false }
+embedded-graphics = { version = "0.8.2", default-features = false }
 linux-drm-uapi = { version = "0.1", path = "components/graphics/linux-drm-uapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
 ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "components/fs/ax-block" }
+ax-newc = { version = "0.1", path = "components/fs/ax-newc" }
 ax-fs-ng = { version = "0.11", path = "components/fs/ax-fs-ng" }
 axfs-backends = { version = "0.1", path = "components/fs/axfs-backends" }
 axfs-ramfs = { version = "0.1", path = "components/fs/axfs-backends/ramfs" }
@@ -269,6 +286,8 @@ rdif-cpufreq = { version = "0.1", path = "drivers/interface/rdif-cpufreq" }
 rdif-def = { version = "0.4", path = "drivers/interface/rdif-def" }
 rdif-display = { version = "0.5", path = "drivers/interface/rdif-display" }
 rdif-image = { version = "0.1", path = "drivers/interface/rdif-image" }
+rdif-image-core = { version = "0.1", path = "drivers/interface/rdif-image-core" }
+simple-display = { version = "0.1", path = "drivers/display/simple-display" }
 rdif-eth = { version = "0.6", path = "drivers/interface/rdif-eth" }
 rdif-input = { version = "0.3", path = "drivers/interface/rdif-input" }
 rdif-intc = { version = "0.16", path = "drivers/interface/rdif-intc" }

@@ -1,6 +1,8 @@
 mod capacity;
 pub(crate) use capacity::{CPU_CAPACITY_SCALE, CpuCapacities};
+mod display;
 mod earlycon;
+pub(crate) use display::visit_framebuffers;
 mod memory;
 mod resource;
 pub(crate) use earlycon::confirms_uart;

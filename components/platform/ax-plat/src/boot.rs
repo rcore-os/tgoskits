@@ -5,6 +5,7 @@ use core::{fmt, marker::PhantomData, num::NonZeroUsize};
 
 #[cfg(feature = "fdt")]
 pub use fdt_parser::Fdt;
+pub use rdif_image_core::Scanout;
 use trait_ffi::def_extern_trait;
 
 use crate::mem::PhysAddrRange;
@@ -138,6 +139,42 @@ pub trait BootIf {
     fn reclaimed_initramfs() -> Option<PhysicalRange> {
         None
     }
+
+    /// Draws through the current boot mapping without exporting its address.
+    /// Returns `false` if no usable display was supplied.
+    ///
+    /// # Safety
+    /// Call once on the primary CPU while the initial display mapping is
+    /// still active, before releasing other CPUs or allowing driver probes.
+    /// The platform must only offer bounded writes to its reserved scanout.
+    unsafe fn draw_early_display(_draw: &mut EarlyDisplayDraw<'_>) -> bool {
+        false
+    }
+
+    /// Revokes access through the boot mapping and transfers the reserved
+    /// physical display resource at most once. Absence does not release pages.
+    ///
+    /// # Safety
+    /// Only the primary CPU may call this, after all early writes and before
+    /// any driver probe or other CPU can access the display. Validate the
+    /// replacement mapping and arbitrate controller ownership before writing.
+    unsafe fn take_early_display() -> Option<FirmwareScanout> {
+        None
+    }
+}
+
+/// A renderer receiving fixed geometry and a scoped, bounded pixel writer.
+pub type EarlyDisplayDraw<'a> = dyn FnMut(Scanout, &mut dyn FnMut(usize, &[u8])) + 'a;
+
+/// A claimed physical scanout. The platform keeps the extent reserved even
+/// if the runtime cannot adopt the output.
+pub struct FirmwareScanout {
+    /// Physical start of the visible image.
+    pub physical: usize,
+    /// Fixed geometry validated by the platform.
+    pub layout: Scanout,
+    /// Device memory requires I/O attributes instead of a cacheable alias.
+    pub device: bool,
 }
 
 /// The validated, reserved physical extent of the host archive.

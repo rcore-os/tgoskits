@@ -46,6 +46,9 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     crate::perf::perf_event_init();
     crate::kmod::init_kmod();
 
+    #[cfg(feature = "boot-splash")]
+    ax_runtime::finish_boot_display();
+
     // DRM uses the same Starry task, fd, user-memory and eventfd services
     // regardless of which GPU backend owns the device.
     #[cfg(feature = "graphics")]
@@ -316,6 +319,7 @@ fn known_kernel_option(token: &str) -> bool {
             | "earlyprintk"
             | "keep_bootcon"
             | "loglevel"
+            | "splash"
             | "debug"
             | "initcall_debug"
             | "oops"

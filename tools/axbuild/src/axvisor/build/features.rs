@@ -29,6 +29,14 @@ pub(super) fn forward_platform_features(
                 _ => {}
             }
         }
+        if matches!(owner, "" | "axvisor")
+            && matches!(name, "boot-splash" | "local-terminal" | "host-firmware")
+        {
+            // Keep the capability on the platform binary so its feature can
+            // select the matching axplat-dyn host-display combination.
+            forwarded.push(name.to_owned());
+            continue;
+        }
         if matches!(owner, "" | "ax-std")
             && let Some([driver_feature]) = ax_std
                 .and_then(|package| package.features.get(name))
@@ -56,6 +64,11 @@ pub(super) fn forward_platform_features(
     forwarded.sort();
     forwarded.dedup();
     Ok(forwarded)
+}
+
+pub(super) fn is_host_display_feature(feature: &str) -> bool {
+    let name = feature.strip_prefix("axvisor/").unwrap_or(feature);
+    matches!(name, "boot-splash" | "local-terminal" | "host-firmware")
 }
 
 pub(crate) fn reject_unsupported_nested_platform_features(

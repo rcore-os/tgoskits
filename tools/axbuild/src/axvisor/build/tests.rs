@@ -206,3 +206,56 @@ log = "Info"
     assert!(err.to_string().contains("dynamic platform features"));
     assert!(err.to_string().contains("axplat-dyn/efi"));
 }
+
+#[test]
+fn host_display_features_forward_to_axvisor_and_exclude_builtin_guests() {
+    let workspace = workspace();
+    for feature in ["host-firmware", "boot-splash", "local-terminal"] {
+        let root = tempdir().unwrap();
+        let path = root.path().join(".build.toml");
+        fs::write(&path, format!("features = [\"{feature}\"]\n")).unwrap();
+        let mut host = request(path, "x86_64", "x86_64-unknown-none");
+        let cargo = load_cargo_config(&host, &workspace).unwrap();
+
+        assert_eq!(
+            cargo.env.get("AX_BOOT_PRODUCT").map(String::as_str),
+            Some("Axvisor")
+        );
+        assert!(
+            cargo.features.iter().any(|selected| selected == feature),
+            "missing forwarded bin feature {feature}: {:?}",
+            cargo.features
+        );
+        assert!(super::validate_workspace_features(&host.config, workspace.metadata()).is_ok());
+
+        let rejected = |host: &ResolvedAxvisorRequest| {
+            let error = load_cargo_config(host, &workspace)
+                .err()
+                .expect("guest configuration accepted");
+            assert!(error.to_string().contains("host-only display"));
+        };
+        host.vmconfigs.push(root.path().join("guest.toml"));
+        rejected(&host);
+        host.config.vm_configs = std::mem::take(&mut host.vmconfigs);
+        rejected(&host);
+    }
+}
+
+#[test]
+fn explicitly_qualified_host_display_features_still_select_bin_aliases() {
+    let workspace = workspace();
+    let root = tempdir().unwrap();
+    for feature in ["host-firmware", "boot-splash", "local-terminal"] {
+        let path = root.path().join(format!("{feature}.toml"));
+        fs::write(&path, format!("features = [\"axvisor/{feature}\"]\n")).unwrap();
+        let cargo =
+            load_cargo_config(&request(path, "x86_64", "x86_64-unknown-none"), &workspace).unwrap();
+        assert!(cargo.features.iter().any(|selected| selected == feature));
+        assert!(
+            !cargo
+                .features
+                .iter()
+                .any(|selected| selected == &format!("axvisor/{feature}"))
+        );
+    }
+}

@@ -28,6 +28,9 @@ use crate::sync::MutexExt;
 const HOST_OUTPUT_QUEUE_CAPACITY: usize = 64 * 1024;
 const HOST_OUTPUT_BATCH_CAPACITY: usize = 512;
 
+#[cfg(feature = "local-terminal")]
+static LOCAL: OnceLock<ax_runtime::local_terminal::LocalConsole> = OnceLock::new();
+
 struct HostConsole {
     input: Option<TaskConsoleInput>,
     logs: Option<ConsoleLogSubscription>,
@@ -82,6 +85,13 @@ pub(crate) fn configure_host_console() -> Result<()> {
         Err(error) => return Err(error).context("failed to take host console input"),
     };
     let output = console::output().context("failed to open host console output")?;
+    #[cfg(feature = "local-terminal")]
+    let input = if let Ok(local) = ax_runtime::local_terminal::LocalConsole::open() {
+        let _ = LOCAL.set(local);
+        None
+    } else {
+        input
+    };
     let host_console = HostConsole { input, logs };
     let cpus = housekeeping_cpu_set().context("failed to read housekeeping CPUs")?;
     ax_std::os::arceos::thread::builder("axvisor-console-output".into())
@@ -102,6 +112,10 @@ fn host_console() -> Option<&'static HostConsole> {
 ///
 /// No other Axvisor component may own the runtime RX subscription.
 pub(crate) fn read_host_byte() -> Option<u8> {
+    #[cfg(feature = "local-terminal")]
+    if let Some(local) = LOCAL.get() {
+        return local.read();
+    }
     let input = host_console()?.input.as_ref()?;
     let mut item = [console::RxItem::default()];
     while input.try_read(&mut item) != 0 {
@@ -148,6 +162,11 @@ pub(crate) fn subscribe_lifecycle() -> VmLifecycleSubscription {
 
 /// Sleeps until input/output or a durable lifecycle invalidation is published.
 pub(crate) fn wait_for_host_event(lifecycle: &VmLifecycleSubscription) {
+    #[cfg(feature = "local-terminal")]
+    if LOCAL.get().is_some() {
+        std::thread::sleep(core::time::Duration::from_millis(10));
+        return;
+    }
     let Some(console) = host_console() else {
         LIFECYCLE_PROGRESS.wait_until(|| lifecycle.has_changed());
         return;
@@ -248,6 +267,10 @@ fn write_host_output_batch(
         })?;
     }
     terminal.write(&batch.bytes[..batch.len], |bytes| {
+        #[cfg(feature = "local-terminal")]
+        if let Some(local) = LOCAL.get() {
+            local.write(bytes)
+        }
         output.write_all(bytes).map(|_| ())
     })
 }

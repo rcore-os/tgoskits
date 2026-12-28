@@ -46,6 +46,8 @@ pub fn run() {
     #[cfg(feature = "web")]
     control::domain::host::mark_boot();
 
+    #[cfg(feature = "local-terminal")]
+    ax_runtime::finish_boot_display();
     guest_console::configure_host_console()
         .unwrap_or_else(|error| panic!("failed to configure host console: {error:#}"));
 
@@ -77,6 +79,9 @@ pub fn run() {
     // first subscriber cannot miss a change.
     #[cfg(feature = "web")]
     control::domain::events::start();
+
+    #[cfg(all(feature = "boot-splash", not(feature = "local-terminal")))]
+    ax_runtime::finish_boot_display();
 
     manager
         .start_builtin_guests(&selection)

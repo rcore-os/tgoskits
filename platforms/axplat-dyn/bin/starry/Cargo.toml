@@ -25,6 +25,8 @@ usb = ["starry/usb"]
 rtc = ["starry/rtc", "axplat-dyn/rtc"]
 paging = ["starry/paging"]
 tls = ["starry/tls"]
+local-terminal = ["starry/local-terminal", "boot-splash"]
+boot-splash = ["starry/boot-splash", "axplat-dyn/boot-display"]
 ptrace-registers = ["starry/ptrace-registers"]
 nixos = ["starry/nixos"]
 # The profiling command selects this package-level preset; axbuild must not assemble the

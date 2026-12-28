@@ -6,8 +6,8 @@ use core::{fmt, num::NonZeroUsize, ptr::NonNull};
 use ax_lazyinit::{LazyLock, OnceLock};
 use ax_plat::{
     boot::{
-        BootIf, Fdt, Initramfs, InitramfsOwner, InitramfsRange, InitramfsReclaim,
-        InitramfsReclaimError, InitramfsTransfer, PhysicalRange,
+        BootIf, EarlyDisplayDraw, Fdt, FirmwareScanout, Initramfs, InitramfsOwner, InitramfsRange,
+        InitramfsReclaim, InitramfsReclaimError, InitramfsTransfer, PhysicalRange,
     },
     impl_plat_interface,
     mem::PhysAddrRange,
@@ -66,6 +66,22 @@ impl BootIf for BootPlatform {
 
     fn reclaimed_initramfs() -> Option<PhysicalRange> {
         somehal::reclaimed_initramfs().map(|range| PhysicalRange::new(range.start, range.len))
+    }
+
+    unsafe fn draw_early_display(draw: &mut EarlyDisplayDraw<'_>) -> bool {
+        // SAFETY: BootIf requires exclusive access on the original boot mapping.
+        unsafe { somehal::draw_early_display(draw) }
+    }
+
+    unsafe fn take_early_display() -> Option<FirmwareScanout> {
+        // SAFETY: BootIf requires primary ownership after all early writes,
+        // before any probe or other CPU has access.
+        let resource = unsafe { somehal::take_early_display() }?;
+        Some(FirmwareScanout {
+            physical: resource.physical,
+            layout: resource.layout,
+            device: resource.device,
+        })
     }
 }
 

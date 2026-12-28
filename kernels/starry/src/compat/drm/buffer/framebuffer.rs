@@ -495,11 +495,17 @@ pub struct DrmModeRmfbWork {
     fbs: ListHead,
 }
 
+#[derive(Clone, Copy)]
+enum Removal {
+    Rmfb,
+    FileRelease,
+}
+
 // upstream: drm_framebuffer.c drm_mode_rmfb_work_fn()
 /// # Safety
 ///
 /// `arg` must point to a live `DrmModeRmfbWork` structure with an initialized `fbs` list.
-unsafe fn drm_mode_rmfb_work_fn(arg: *mut DrmModeRmfbWork) {
+unsafe fn drm_mode_rmfb_work_fn(arg: *mut DrmModeRmfbWork, reason: Removal) {
     // SAFETY: `arg` points to stack-allocated `DrmModeRmfbWork`; get pointer to `fbs` list head.
     let head = unsafe { core::ptr::addr_of_mut!((*arg).fbs) };
     // SAFETY: `head` is a valid pointer to an initialized `ListHead`.
@@ -520,7 +526,7 @@ unsafe fn drm_mode_rmfb_work_fn(arg: *mut DrmModeRmfbWork) {
         // SAFETY: Remove framebuffer from the work item list.
         unsafe { list_del_init(core::ptr::addr_of_mut!((*fb).filp_head)) };
         // SAFETY: Remove framebuffer from all active CRTC/plane pipelines.
-        unsafe { drm_framebuffer_remove(fb) };
+        unsafe { drm_framebuffer_remove(fb, reason) };
     }
 }
 
@@ -616,7 +622,7 @@ pub unsafe extern "C" fn drm_mode_rmfb(
         unsafe { list_add_tail(core::ptr::addr_of_mut!((*fb).filp_head), arg_head) };
         // schedule_work() + flush_work(): see the module note.
         // SAFETY: Work list is non-empty; process removal of framebuffers from active pipelines.
-        unsafe { drm_mode_rmfb_work_fn(&mut arg as *mut DrmModeRmfbWork) };
+        unsafe { drm_mode_rmfb_work_fn(&raw mut arg, Removal::Rmfb) };
     } else {
         // SAFETY: Drop lookup reference to fb.
         unsafe { drm_framebuffer_put(fb) };
@@ -1031,7 +1037,7 @@ pub unsafe extern "C" fn drm_fb_release(priv_: *mut DrmFile) {
     if !unsafe { list_empty(&*arg_head) } {
         // schedule_work() + flush_work(): see the module note.
         // SAFETY: Process removal of framebuffers on work list.
-        unsafe { drm_mode_rmfb_work_fn(&mut arg as *mut DrmModeRmfbWork) };
+        unsafe { drm_mode_rmfb_work_fn(&raw mut arg, Removal::FileRelease) };
     }
 }
 
@@ -1249,7 +1255,7 @@ pub unsafe extern "C" fn drm_framebuffer_cleanup(fb: *mut DrmFramebuffer) {
 /// # Safety
 ///
 /// `fb` must point to a live `DrmFramebuffer` being removed.
-unsafe fn atomic_remove_fb(fb: *mut DrmFramebuffer) -> i32 {
+unsafe fn atomic_remove_fb(fb: *mut DrmFramebuffer, reason: Removal) -> i32 {
     let mut ctx = core::mem::MaybeUninit::<DrmModesetAcquireCtx>::zeroed();
     let ctx = ctx.as_mut_ptr();
     // SAFETY: `fb` is valid; read its device pointer.
@@ -1377,6 +1383,12 @@ unsafe fn atomic_remove_fb(fb: *mut DrmFramebuffer) -> i32 {
                     }
                 }
                 if ret == 0 && plane_mask != 0 {
+                    // Only planes still referencing this file's framebuffer under
+                    // the modeset locks are eligible for console takeover.
+                    if matches!(reason, Removal::FileRelease) {
+                        // SAFETY: owner exclusively holds this unsubmitted state.
+                        unsafe { (*state).released_planes = plane_mask };
+                    }
                     // SAFETY: Commit atomic state changes to hardware.
                     ret = unsafe { owner.submit(false) };
                 }
@@ -1500,7 +1512,7 @@ unsafe fn legacy_remove_locked(dev: *mut DrmDevice, fb: *mut DrmFramebuffer) {
 ///
 /// `fb` must be null or point to a valid, initialized `DrmFramebuffer`. If non-null, caller must
 /// be in process context able to acquire mode_config and modeset locks to detach the framebuffer.
-pub unsafe extern "C" fn drm_framebuffer_remove(fb: *mut DrmFramebuffer) {
+unsafe fn drm_framebuffer_remove(fb: *mut DrmFramebuffer, reason: Removal) {
     if fb.is_null() {
         return;
     }
@@ -1515,7 +1527,7 @@ pub unsafe extern "C" fn drm_framebuffer_remove(fb: *mut DrmFramebuffer) {
         // SAFETY: The framebuffer pins the device and its mode callbacks.
         if unsafe { drm_drv_uses_atomic_modeset(dev) } {
             // SAFETY: Remove framebuffer via atomic modeset pipeline.
-            let ret = unsafe { atomic_remove_fb(fb) };
+            let ret = unsafe { atomic_remove_fb(fb, reason) };
             warn_on(ret != 0);
         } else {
             // SAFETY: Remove framebuffer via legacy modeset pipeline.

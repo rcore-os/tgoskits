@@ -110,6 +110,8 @@ virtio-input = ["ax-driver/virtio-input"]
 virtio-socket = ["ax-driver/virtio-socket"]
 
 # Display
+local-terminal = ["ax-runtime/local-terminal"]
+boot-splash = ["ax-runtime/boot-splash"]
 display = ["ax-api/display", "ax-runtime/display"]
 
 # Input

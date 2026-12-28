@@ -23,14 +23,6 @@ pub(crate) use self::{
 pub use crate::build::LogLevel;
 use crate::context::{ResolvedAxvisorRequest, WorkspaceContext};
 
-/// Check metadata-dependent policy before a resolved selection can be persisted.
-pub(crate) fn validate_workspace_features(
-    config: &AxvisorConfig,
-    metadata: &cargo_metadata::Metadata,
-) -> Result<(), ax_config::ConfigError> {
-    resolve_platform_features(config, metadata).map(|_| ())
-}
-
 fn resolve_platform_features(
     config: &AxvisorConfig,
     metadata: &cargo_metadata::Metadata,
@@ -40,6 +32,14 @@ fn resolve_platform_features(
         &platform_feature_names(metadata),
     )?;
     features::forward_platform_features(&config.common.features, metadata)
+}
+
+/// Validate feature forwarding before a resolved build selection is persisted.
+pub(crate) fn validate_workspace_features(
+    config: &AxvisorConfig,
+    metadata: &cargo_metadata::Metadata,
+) -> Result<(), ax_config::ConfigError> {
+    resolve_platform_features(config, metadata).map(|_| ())
 }
 
 pub(crate) fn load_cargo_config(
@@ -72,6 +72,17 @@ fn to_cargo_config(
     crate::build::apply_makefile_features(&mut config.common, makefile_features)?;
     let features = resolve_platform_features(&config, workspace.metadata())?;
     config.common.features.clone_from(&features);
+    if config
+        .common
+        .features
+        .iter()
+        .any(|feature| features::is_host_display_feature(feature))
+    {
+        anyhow::ensure!(
+            config.vm_configs.is_empty() && request.vmconfigs.is_empty(),
+            "boot-splash requires a host-only display configuration without builtin guests"
+        );
+    }
     let mut cargo = crate::build::into_prepared_std_cargo_config_with_metadata(
         config.common,
         &request.package,
@@ -88,6 +99,7 @@ fn to_cargo_config(
 }
 
 fn patch_axvisor_cargo_config(cargo: &mut Cargo, request: &ResolvedAxvisorRequest) {
+    cargo.env.insert("AX_BOOT_PRODUCT".into(), "Axvisor".into());
     cargo.package = request.package.clone();
     cargo.bin = Some(AXVISOR_BIN.to_owned());
     cargo

@@ -109,9 +109,12 @@ fn gpu_identity() -> Option<GpuIdentity> {
         .map(|(_, identity)| identity)
 }
 
-#[cfg(feature = "graphics")]
+fn card_present() -> bool {
+    crate::compat::drm::device().is_some_and(|d| d.primary_minor_index().is_some())
+}
+
 fn gpu_present() -> bool {
-    ax_graphics::has_gpu()
+    crate::compat::drm::device().is_some_and(|d| d.render_minor_index().is_some())
 }
 
 #[cfg(feature = "graphics")]
@@ -234,8 +237,11 @@ impl SimpleDirOps for DevCharDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         let mut v: Vec<Cow<'a, str>> = Vec::new();
         #[cfg(feature = "graphics")]
-        if gpu_present() {
+        if card_present() {
             v.push(Cow::Owned(format!("{DRM_MAJOR}:0")));
+        }
+        #[cfg(feature = "graphics")]
+        if gpu_present() {
             v.push(Cow::Owned(format!("{DRM_MAJOR}:128")));
         }
         #[cfg(feature = "graphics")]
@@ -260,7 +266,7 @@ impl SimpleDirOps for DevCharDir {
             .ok_or(VfsError::NotFound)?;
         let target = match (maj, min) {
             #[cfg(feature = "graphics")]
-            (DRM_MAJOR, 0) if gpu_present() => "../../devices/virtual/drm/card0".to_owned(),
+            (DRM_MAJOR, 0) if card_present() => "../../devices/virtual/drm/card0".to_owned(),
             #[cfg(feature = "graphics")]
             (DRM_MAJOR, 128) if gpu_present() => "../../devices/virtual/drm/renderD128".to_owned(),
             #[cfg(feature = "graphics")]
@@ -313,7 +319,7 @@ const CLASS_ENTRIES: &[StaticEntry<SysfsDirs>] = &[
 
 #[cfg(feature = "graphics")]
 const DRM_CLASS: &[StaticEntry<Arc<SimpleFs>>] = &[
-    sysfs_entry!("card0", |fs| class_link(fs, gpu_present(), "drm/card0")),
+    sysfs_entry!("card0", |fs| class_link(fs, card_present(), "drm/card0")),
     sysfs_entry!("renderD128", |fs| class_link(
         fs,
         gpu_present(),
@@ -749,6 +755,8 @@ const VIRTUAL_ENTRIES: &[StaticEntry<SysfsDirs>] = &[
                 ("card0", (DRM_MAJOR, 0), "dri/card0"),
                 ("renderD128", (DRM_MAJOR, 128), "dri/renderD128"),
             ][..]
+        } else if card_present() {
+            &[("card0", (DRM_MAJOR, 0), "dri/card0")][..]
         } else {
             &[]
         };
