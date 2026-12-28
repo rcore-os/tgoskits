@@ -155,39 +155,6 @@ where
         }
     }
 
-    /// Returns `true` if the range is empty.
-    ///
-    /// It's also guaranteed that `false` will be returned if the range is
-    /// invalid (i.e., `start > end`).
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use ax_memory_addr::AddrRange;
-    ///
-    /// assert!(AddrRange::new(0x1000usize, 0x1000).is_empty());
-    /// assert!(!AddrRange::new(0x1000usize, 0x2000).is_empty());
-    /// ```
-    #[inline]
-    pub fn is_empty(self) -> bool {
-        self.start >= self.end
-    }
-
-    /// Returns the size of the range.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use ax_memory_addr::AddrRange;
-    ///
-    /// assert_eq!(AddrRange::new(0x1000usize, 0x1000).size(), 0);
-    /// assert_eq!(AddrRange::new(0x1000usize, 0x2000).size(), 0x1000);
-    /// ```
-    #[inline]
-    pub fn size(self) -> usize {
-        self.end.wrapping_sub_addr(self.start)
-    }
-
     /// Checks if the range contains the given address range.
     ///
     /// # Example
@@ -398,6 +365,71 @@ where
             assert(result <==> crate::verification::ordering_is_lt(left.partial_cmp_spec(&right)));
         }
         result
+    }
+
+    /// Returns `true` if the range is empty.
+    ///
+    /// It's also guaranteed that `false` will be returned if the range is
+    /// invalid (i.e., `start > end`).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ax_memory_addr::AddrRange;
+    ///
+    /// assert!(AddrRange::new(0x1000usize, 0x1000).is_empty());
+    /// assert!(!AddrRange::new(0x1000usize, 0x2000).is_empty());
+    /// ```
+    #[inline]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_ordering_consistent::<A>(),
+            ensures
+                #[verifier::proof_note("addr_view_and_order_matches_numeric_view")]
+                crate::verification::addr_range_is_empty_matches(self.start, self.end, ret),
+        )
+    )]
+    pub fn is_empty(self) -> bool {
+        let result = self.end <= self.start;
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_addr_le_matches(self.end, self.start);
+            assert(result <==> crate::verification::ordering_is_le(
+                self.end.partial_cmp_spec(&self.start)
+            ));
+            assert(result <==> (crate::verification::addr_to_usize(self.end)
+                <= crate::verification::addr_to_usize(self.start)));
+        }
+        result
+    }
+
+    /// Returns the size of the range.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ax_memory_addr::AddrRange;
+    ///
+    /// assert_eq!(AddrRange::new(0x1000usize, 0x1000).size(), 0);
+    /// assert_eq!(AddrRange::new(0x1000usize, 0x2000).size(), 0x1000);
+    /// ```
+    #[inline]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<A>(),
+                crate::verification::addr_to_usize(self.start)
+                    <= crate::verification::addr_to_usize(self.end),
+            ensures
+                #[verifier::proof_note("addr_view_and_order_matches_numeric_view")]
+                crate::verification::addr_range_size_matches(self.start, self.end, ret),
+        )
+    )]
+    pub fn size(self) -> usize {
+        self.end.wrapping_sub_addr(self.start)
     }
 }
 

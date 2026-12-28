@@ -1,5 +1,8 @@
 use core::cmp::Ord;
 
+#[cfg(feature = "verus")]
+use vstd::prelude::*;
+
 /// A trait for memory address types.
 ///
 /// Memory address types here include both physical and virtual addresses, as
@@ -9,6 +12,7 @@ use core::cmp::Ord;
 /// This trait is automatically implemented for any type that is `Copy`,
 /// `From<usize>`, `Into<usize>`, and `Ord`, providing a set of utility methods
 /// for address alignment and arithmetic.
+#[cfg_attr(feature = "verus", verus_verify)]
 pub trait MemoryAddr:
     // The address type should be trivially copyable. This implies `Clone`.
     Copy
@@ -27,69 +31,298 @@ pub trait MemoryAddr:
     /// Aligns the address downwards to the given alignment.
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                crate::verification::into_usize_obeys::<U>(),
+                crate::verification::is_power_of_two(crate::verification::addr_usize(align)),
+            ensures
+                #[verifier::proof_note("addr_alignment_matches_numeric_view")]
+                crate::verification::addr_align_down_matches(
+                    self,
+                    crate::verification::addr_usize(align),
+                    ret,
+                ),
+        )
+    )]
     fn align_down<U>(self, align: U) -> Self
     where
         U: Into<usize>,
     {
-        Self::from(crate::align_down(self.into(), align.into()))
+        let addr: usize = self.into();
+        let align_value: usize = align.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(addr as int == crate::verification::addr_to_usize(self));
+            assert(align_value == crate::verification::addr_usize(align));
+        }
+        let result = crate::align_down(addr, align_value);
+        let converted = Self::from(result);
+        #[cfg(verus_only)]
+        proof! {
+            assert(converted == crate::verification::usize_to_addr::<Self>(result));
+            assert(crate::verification::addr_to_usize(converted) == result as int);
+            assert(result as int == crate::verification::align_down_value(addr, align_value));
+        }
+        converted
     }
 
     /// Aligns the address upwards to the given alignment.
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                crate::verification::into_usize_obeys::<U>(),
+                crate::verification::is_power_of_two(crate::verification::addr_usize(align)),
+                crate::verification::align_up_value(
+                    crate::verification::addr_usize(self),
+                    crate::verification::addr_usize(align),
+                ) <= usize::MAX as int,
+            ensures
+                #[verifier::proof_note("addr_alignment_matches_numeric_view")]
+                crate::verification::addr_align_up_matches(
+                    self,
+                    crate::verification::addr_usize(align),
+                    ret,
+                ),
+        )
+    )]
     fn align_up<U>(self, align: U) -> Self
     where
         U: Into<usize>,
     {
-        Self::from(crate::align_up(self.into(), align.into()))
+        let addr: usize = self.into();
+        let align_value: usize = align.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(addr as int == crate::verification::addr_to_usize(self));
+            assert(align_value == crate::verification::addr_usize(align));
+            assert(addr == crate::verification::addr_usize(self));
+        }
+        let result = crate::align_up(addr, align_value);
+        let converted = Self::from(result);
+        #[cfg(verus_only)]
+        proof! {
+            assert(converted == crate::verification::usize_to_addr::<Self>(result));
+            assert(crate::verification::addr_to_usize(converted) == result as int);
+            assert(result as int == crate::verification::align_up_value(addr, align_value));
+        }
+        converted
     }
 
     /// Returns the offset of the address within the given alignment.
     #[inline]
     #[must_use = "this function has no side effects, so it can be removed if the return value is not used"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                crate::verification::into_usize_obeys::<U>(),
+                crate::verification::is_power_of_two(crate::verification::addr_usize(align)),
+            ensures
+                #[verifier::proof_note("addr_alignment_matches_numeric_view")]
+                crate::verification::addr_align_offset_matches(
+                    self,
+                    crate::verification::addr_usize(align),
+                    ret,
+                ),
+        )
+    )]
     fn align_offset<U>(self, align: U) -> usize
     where
         U: Into<usize>,
     {
-        crate::align_offset(self.into(), align.into())
+        let addr: usize = self.into();
+        let align_value: usize = align.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(addr as int == crate::verification::addr_to_usize(self));
+            assert(align_value == crate::verification::addr_usize(align));
+        }
+        let result = crate::align_offset(addr, align_value);
+        #[cfg(verus_only)]
+        proof! {
+            assert(result as int == crate::verification::alignment_offset(addr, align_value));
+        }
+        result
     }
 
     /// Checks whether the address has the demanded alignment.
     #[inline]
     #[must_use = "this function has no side effects, so it can be removed if the return value is not used"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                crate::verification::into_usize_obeys::<U>(),
+                crate::verification::is_power_of_two(crate::verification::addr_usize(align)),
+            ensures
+                #[verifier::proof_note("addr_alignment_matches_numeric_view")]
+                crate::verification::addr_is_aligned_matches(
+                    self,
+                    crate::verification::addr_usize(align),
+                    ret,
+                ),
+        )
+    )]
     fn is_aligned<U>(self, align: U) -> bool
     where
         U: Into<usize>,
     {
-        crate::is_aligned(self.into(), align.into())
+        let addr: usize = self.into();
+        let align_value: usize = align.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(addr as int == crate::verification::addr_to_usize(self));
+            assert(align_value == crate::verification::addr_usize(align));
+        }
+        let result = crate::is_aligned(addr, align_value);
+        #[cfg(verus_only)]
+        proof! {
+            assert(result == (crate::verification::alignment_offset(addr, align_value) == 0));
+        }
+        result
     }
 
     /// Aligns the address downwards to 4096 (bytes).
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+            ensures
+                #[verifier::proof_note("addr_alignment_matches_numeric_view")]
+                crate::verification::addr_align_down_matches(
+                    self,
+                    crate::PAGE_SIZE_4K,
+                    ret,
+                ),
+        )
+    )]
     fn align_down_4k(self) -> Self {
-        Self::from(crate::align_down(self.into(), crate::PAGE_SIZE_4K))
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_is_power_of_two_4k();
+        }
+        let addr: usize = self.into();
+        let result = crate::align_down(addr, crate::PAGE_SIZE_4K);
+        let converted = Self::from(result);
+        #[cfg(verus_only)]
+        proof! {
+            assert(converted == crate::verification::usize_to_addr::<Self>(result));
+            assert(crate::verification::addr_to_usize(converted) == result as int);
+            assert(result as int == crate::verification::align_down_value(addr, crate::PAGE_SIZE_4K));
+        }
+        converted
     }
 
     /// Aligns the address upwards to 4096 (bytes).
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                crate::verification::align_up_value(
+                    crate::verification::addr_usize(self),
+                    crate::PAGE_SIZE_4K,
+                ) <= usize::MAX as int,
+            ensures
+                #[verifier::proof_note("addr_alignment_matches_numeric_view")]
+                crate::verification::addr_align_up_matches(
+                    self,
+                    crate::PAGE_SIZE_4K,
+                    ret,
+                ),
+        )
+    )]
     fn align_up_4k(self) -> Self {
-        Self::from(crate::align_up(self.into(), crate::PAGE_SIZE_4K))
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_is_power_of_two_4k();
+        }
+        let addr: usize = self.into();
+        let result = crate::align_up(addr, crate::PAGE_SIZE_4K);
+        let converted = Self::from(result);
+        #[cfg(verus_only)]
+        proof! {
+            assert(converted == crate::verification::usize_to_addr::<Self>(result));
+            assert(crate::verification::addr_to_usize(converted) == result as int);
+            assert(result as int == crate::verification::align_up_value(addr, crate::PAGE_SIZE_4K));
+        }
+        converted
     }
 
     /// Returns the offset of the address within a 4K-sized page.
     #[inline]
     #[must_use = "this function has no side effects, so it can be removed if the return value is not used"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+            ensures
+                #[verifier::proof_note("addr_alignment_matches_numeric_view")]
+                crate::verification::addr_align_offset_matches(
+                    self,
+                    crate::PAGE_SIZE_4K,
+                    ret,
+                ),
+        )
+    )]
     fn align_offset_4k(self) -> usize {
-        crate::align_offset(self.into(), crate::PAGE_SIZE_4K)
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_is_power_of_two_4k();
+        }
+        let addr: usize = self.into();
+        let result = crate::align_offset(addr, crate::PAGE_SIZE_4K);
+        #[cfg(verus_only)]
+        proof! {
+            assert(result as int == crate::verification::alignment_offset(addr, crate::PAGE_SIZE_4K));
+        }
+        result
     }
 
     /// Checks whether the address is 4K-aligned.
     #[inline]
     #[must_use = "this function has no side effects, so it can be removed if the return value is not used"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+            ensures
+                #[verifier::proof_note("addr_alignment_matches_numeric_view")]
+                crate::verification::addr_is_aligned_matches(
+                    self,
+                    crate::PAGE_SIZE_4K,
+                    ret,
+                ),
+        )
+    )]
     fn is_aligned_4k(self) -> bool {
-        crate::is_aligned(self.into(), crate::PAGE_SIZE_4K)
+        #[cfg(verus_only)]
+        proof! {
+            crate::verification::lemma_is_power_of_two_4k();
+        }
+        let addr: usize = self.into();
+        let result = crate::is_aligned(addr, crate::PAGE_SIZE_4K);
+        #[cfg(verus_only)]
+        proof! {
+            assert(result == (crate::verification::alignment_offset(addr, crate::PAGE_SIZE_4K) == 0));
+        }
+        result
     }
 
     //
@@ -103,9 +336,36 @@ pub trait MemoryAddr:
     /// Panics if the result overflows.
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                crate::verification::addr_to_usize(self) + offset as int >= 0,
+                crate::verification::addr_to_usize(self) + offset as int <= usize::MAX as int,
+            ensures
+                crate::verification::addr_to_usize(ret)
+                    == crate::verification::addr_to_usize(self) + offset as int,
+        )
+    )]
     fn offset(self, offset: isize) -> Self {
         // todo: use `strict_add_signed` when it's stable.
-        Self::from(usize::checked_add_signed(self.into(), offset).expect("overflow in `MemoryAddr::offset`"))
+        let value: usize = self.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(value as int == crate::verification::addr_to_usize(self));
+            assert(value as int + offset as int >= 0);
+            assert(value as int + offset as int <= usize::MAX as int);
+            assert(usize::checked_add_signed(value, offset) is Some);
+        }
+        let sum = usize::checked_add_signed(value, offset).expect("overflow in `MemoryAddr::offset`");
+        let converted = Self::from(sum);
+        #[cfg(verus_only)]
+        proof! {
+            assert(converted == crate::verification::usize_to_addr::<Self>(sum));
+            assert(crate::verification::addr_to_usize(converted) == sum as int);
+        }
+        converted
     }
 
     /// Adds a given offset to the address to get a new address.
@@ -124,12 +384,73 @@ pub trait MemoryAddr:
     /// Panics if the result is not representable by `isize`.
     #[inline]
     #[must_use = "this function has no side effects, so it can be removed if the return value is not used"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                isize::MIN as int
+                    <= crate::verification::addr_to_usize(self)
+                        - crate::verification::addr_to_usize(base),
+                crate::verification::addr_to_usize(self)
+                    - crate::verification::addr_to_usize(base) <= isize::MAX as int,
+            ensures
+                ret as int == crate::verification::addr_to_usize(self)
+                    - crate::verification::addr_to_usize(base),
+        )
+    )]
     fn offset_from(self, base: Self) -> isize {
-        let result = usize::wrapping_sub(self.into(), base.into()) as isize;
-        if (result > 0) ^ (base < self) {
-            // The result has overflowed.
-            panic!("overflow in `MemoryAddr::offset_from`");
+        let left: usize = self.into();
+        let right: usize = base.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(left as int == crate::verification::addr_to_usize(self));
+            assert(right as int == crate::verification::addr_to_usize(base));
+            if left >= right {
+                assert(left - right <= isize::MAX as usize);
+            } else {
+                assert(right - left <= (isize::MAX as usize) + 1);
+            }
+        }
+        if left >= right {
+            let diff = left - right;
+            #[cfg(verus_only)]
+            proof! {
+                assert(diff as int <= isize::MAX as int);
+                assert(isize::MIN as int <= diff as int);
+            }
+            let result = isize::try_from(diff)
+                .expect("overflow in `MemoryAddr::offset_from`");
+            #[cfg(verus_only)]
+            proof! {
+                assert(result as int == diff as int);
+                assert(left as int - right as int == diff as int);
+            }
+            result
         } else {
+            let diff = right - left;
+            let reduced = diff - 1;
+            #[cfg(verus_only)]
+            proof! {
+                assert(1 <= diff as int);
+                assert(diff as int <= (isize::MAX as int) + 1);
+                assert(reduced as int == diff as int - 1);
+                assert(0 <= reduced as int);
+                assert(reduced as int <= isize::MAX as int);
+            }
+            let positive = isize::try_from(reduced)
+                .expect("overflow in `MemoryAddr::offset_from`");
+            #[cfg(verus_only)]
+            proof! {
+                assert(positive as int == diff as int - 1);
+                assert(0 <= positive as int && positive as int <= isize::MAX as int);
+            }
+            let result = -positive - 1;
+            #[cfg(verus_only)]
+            proof! {
+                assert(result as int == -(diff as int));
+                assert(left as int - right as int == -(diff as int));
+            }
             result
         }
     }
@@ -143,8 +464,33 @@ pub trait MemoryAddr:
     /// Panics if the result overflows.
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                crate::verification::addr_to_usize(self) + rhs as int <= usize::MAX as int,
+            ensures
+                crate::verification::addr_to_usize(ret)
+                    == crate::verification::addr_to_usize(self) + rhs as int,
+        )
+    )]
     fn add(self, rhs: usize) -> Self {
-        Self::from(usize::checked_add(self.into(), rhs).expect("overflow in `MemoryAddr::add`"))
+        let value: usize = self.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(value as int == crate::verification::addr_to_usize(self));
+            assert(value as int + rhs as int <= usize::MAX as int);
+            assert(usize::checked_add(value, rhs) is Some);
+        }
+        let sum = usize::checked_add(value, rhs).expect("overflow in `MemoryAddr::add`");
+        let converted = Self::from(sum);
+        #[cfg(verus_only)]
+        proof! {
+            assert(converted == crate::verification::usize_to_addr::<Self>(sum));
+            assert(crate::verification::addr_to_usize(converted) == sum as int);
+        }
+        converted
     }
 
     /// Adds a given **unsigned** offset to the address to get a new address.
@@ -163,8 +509,12 @@ pub trait MemoryAddr:
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
     fn overflowing_add(self, rhs: usize) -> (Self, bool) {
-        let (result, overflow) = self.into().overflowing_add(rhs);
-        (Self::from(result), overflow)
+        let value: usize = self.into();
+        if let Some(result) = value.checked_add(rhs) {
+            (Self::from(result), false)
+        } else {
+            (Self::from(value.wrapping_add(rhs)), true)
+        }
     }
 
     /// Adds a given **unsigned** offset to the address to get a new address.
@@ -172,8 +522,33 @@ pub trait MemoryAddr:
     /// Unlike `add`, this method returns `None` on overflow.
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+            ensures
+                #[verifier::proof_note("addr_arithmetic_matches_numeric_view")]
+                crate::verification::checked_add_matches(self, rhs, ret),
+        )
+    )]
     fn checked_add(self, rhs: usize) -> Option<Self> {
-        usize::checked_add(self.into(), rhs).map(Self::from)
+        let value: usize = self.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(value as int == crate::verification::addr_to_usize(self));
+        }
+        if let Some(sum) = usize::checked_add(value, rhs) {
+            let converted = Self::from(sum);
+            #[cfg(verus_only)]
+            proof! {
+                assert(converted == crate::verification::usize_to_addr::<Self>(sum));
+                assert(crate::verification::addr_to_usize(converted) == sum as int);
+            }
+            Some(converted)
+        } else {
+            None
+        }
     }
 
     /// Subtracts a given **unsigned** offset from the address to get a new address.
@@ -185,8 +560,33 @@ pub trait MemoryAddr:
     /// Panics if the result overflows.
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                crate::verification::addr_to_usize(self) >= rhs as int,
+            ensures
+                crate::verification::addr_to_usize(ret)
+                    == crate::verification::addr_to_usize(self) - rhs as int,
+        )
+    )]
     fn sub(self, rhs: usize) -> Self {
-        Self::from(usize::checked_sub(self.into(), rhs).expect("overflow in `MemoryAddr::sub`"))
+        let value: usize = self.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(value as int == crate::verification::addr_to_usize(self));
+            assert(value as int >= rhs as int);
+            assert(usize::checked_sub(value, rhs) is Some);
+        }
+        let difference = usize::checked_sub(value, rhs).expect("overflow in `MemoryAddr::sub`");
+        let converted = Self::from(difference);
+        #[cfg(verus_only)]
+        proof! {
+            assert(converted == crate::verification::usize_to_addr::<Self>(difference));
+            assert(crate::verification::addr_to_usize(converted) == difference as int);
+        }
+        converted
     }
 
     /// Subtracts a given **unsigned** offset from the address to get a new address.
@@ -205,8 +605,12 @@ pub trait MemoryAddr:
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
     fn overflowing_sub(self, rhs: usize) -> (Self, bool) {
-        let (result, overflow) = self.into().overflowing_sub(rhs);
-        (Self::from(result), overflow)
+        let value: usize = self.into();
+        if let Some(result) = value.checked_sub(rhs) {
+            (Self::from(result), false)
+        } else {
+            (Self::from(value.wrapping_sub(rhs)), true)
+        }
     }
 
     /// Subtracts a given **unsigned** offset from the address to get a new address.
@@ -214,8 +618,33 @@ pub trait MemoryAddr:
     /// Unlike `sub`, this method returns `None` on overflow.
     #[inline]
     #[must_use = "this returns a new address, without modifying the original"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+            ensures
+                #[verifier::proof_note("addr_arithmetic_matches_numeric_view")]
+                crate::verification::checked_sub_matches(self, rhs, ret),
+        )
+    )]
     fn checked_sub(self, rhs: usize) -> Option<Self> {
-        usize::checked_sub(self.into(), rhs).map(Self::from)
+        let value: usize = self.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(value as int == crate::verification::addr_to_usize(self));
+        }
+        if let Some(difference) = usize::checked_sub(value, rhs) {
+            let converted = Self::from(difference);
+            #[cfg(verus_only)]
+            proof! {
+                assert(converted == crate::verification::usize_to_addr::<Self>(difference));
+                assert(crate::verification::addr_to_usize(converted) == difference as int);
+            }
+            Some(converted)
+        } else {
+            None
+        }
     }
 
     /// Subtracts another address from the address to get the offset between them.
@@ -225,8 +654,28 @@ pub trait MemoryAddr:
     /// Panics if the result overflows.
     #[inline]
     #[must_use = "this function has no side effects, so it can be removed if the return value is not used"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+                crate::verification::addr_to_usize(self) >= crate::verification::addr_to_usize(rhs),
+            ensures
+                #[verifier::proof_note("addr_arithmetic_matches_numeric_view")]
+                crate::verification::sub_addr_matches(self, rhs, ret),
+        )
+    )]
     fn sub_addr(self, rhs: Self) -> usize {
-        usize::checked_sub(self.into(), rhs.into()).expect("overflow in `MemoryAddr::sub_addr`")
+        let left: usize = self.into();
+        let right: usize = rhs.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(left as int == crate::verification::addr_to_usize(self));
+            assert(right as int == crate::verification::addr_to_usize(rhs));
+            assert(left >= right);
+            assert(usize::checked_sub(left, right) is Some);
+        }
+        usize::checked_sub(left, right).expect("overflow in `MemoryAddr::sub_addr`")
     }
 
     /// Subtracts another address from the address to get the offset between them.
@@ -234,8 +683,25 @@ pub trait MemoryAddr:
     /// Unlike `sub_addr`, this method always wraps around on overflow.
     #[inline]
     #[must_use = "this function has no side effects, so it can be removed if the return value is not used"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+            ensures
+                #[verifier::proof_note("addr_arithmetic_matches_numeric_view")]
+                crate::verification::wrapping_sub_addr_matches(self, rhs, ret),
+        )
+    )]
     fn wrapping_sub_addr(self, rhs: Self) -> usize {
-        usize::wrapping_sub(self.into(), rhs.into())
+        let left: usize = self.into();
+        let right: usize = rhs.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(left as int == crate::verification::addr_to_usize(self));
+            assert(right as int == crate::verification::addr_to_usize(rhs));
+        }
+        usize::wrapping_sub(left, right)
     }
 
     /// Subtracts another address from the address to get the offset between them.
@@ -245,7 +711,13 @@ pub trait MemoryAddr:
     #[inline]
     #[must_use = "this function has no side effects, so it can be removed if the return value is not used"]
     fn overflowing_sub_addr(self, rhs: Self) -> (usize, bool) {
-        usize::overflowing_sub(self.into(), rhs.into())
+        let left: usize = self.into();
+        let right: usize = rhs.into();
+        if let Some(result) = left.checked_sub(right) {
+            (result, false)
+        } else {
+            (left.wrapping_sub(right), true)
+        }
     }
 
     /// Subtracts another address from the address to get the offset between them.
@@ -253,8 +725,25 @@ pub trait MemoryAddr:
     /// Unlike `sub_addr`, this method returns `None` on overflow.
     #[inline]
     #[must_use = "this function has no side effects, so it can be removed if the return value is not used"]
+    #[cfg_attr(
+        feature = "verus",
+        verus_spec(
+            ret => requires
+                crate::verification::addr_laws::<Self>(),
+            ensures
+                #[verifier::proof_note("addr_arithmetic_matches_numeric_view")]
+                crate::verification::checked_sub_addr_matches(self, rhs, ret),
+        )
+    )]
     fn checked_sub_addr(self, rhs: Self) -> Option<usize> {
-        usize::checked_sub(self.into(), rhs.into())
+        let left: usize = self.into();
+        let right: usize = rhs.into();
+        #[cfg(verus_only)]
+        proof! {
+            assert(left as int == crate::verification::addr_to_usize(self));
+            assert(right as int == crate::verification::addr_to_usize(rhs));
+        }
+        usize::checked_sub(left, right)
     }
 }
 
@@ -313,31 +802,67 @@ macro_rules! def_usize_addr {
         #[repr(transparent)]
         #[derive(Copy, Clone, Default, Ord, PartialOrd, Eq, PartialEq)]
         $(#[$meta])*
-        pub struct $name(usize);
+        #[cfg_attr(all(feature = "verus", verus_only), verus_verify)]
+        pub struct $name(pub usize);
 
+        #[cfg_attr(all(feature = "verus", verus_only), verus_verify)]
         impl $name {
             #[doc = concat!("Converts an `usize` to an [`", stringify!($name), "`].")]
             #[inline]
+            #[cfg_attr(
+                feature = "verus",
+                verus_spec(ret => ensures
+                    #[verifier::proof_note("addr_wrapper_conversion_matches_view")]
+                    match ret {
+                        result => result
+                            == <$name as vstd::std_specs::convert::FromSpec<usize>>::from_spec(addr),
+                    }
+                )
+            )]
             pub const fn from_usize(addr: usize) -> Self {
                 Self(addr)
             }
 
             #[doc = concat!("Converts an [`", stringify!($name), "`] to an `usize`.")]
             #[inline]
+            #[cfg_attr(
+                feature = "verus",
+                verus_spec(ret => ensures
+                    #[verifier::proof_note("addr_wrapper_conversion_matches_view")]
+                    match ret {
+                        result => result
+                            == <usize as vstd::std_specs::convert::FromSpec<$name>>::from_spec(self),
+                    }
+                )
+            )]
             pub const fn as_usize(self) -> usize {
                 self.0
             }
         }
 
+        #[cfg_attr(all(feature = "verus", verus_only), verus_verify)]
         impl From<usize> for $name {
             #[inline]
+            #[cfg_attr(
+                feature = "verus",
+                verus_spec(ret => ensures
+                    ret == <$name as vstd::std_specs::convert::FromSpec<usize>>::from_spec(addr)
+                )
+            )]
             fn from(addr: usize) -> Self {
                 Self(addr)
             }
         }
 
+        #[cfg_attr(all(feature = "verus", verus_only), verus_verify)]
         impl From<$name> for usize {
             #[inline]
+            #[cfg_attr(
+                feature = "verus",
+                verus_spec(ret => ensures
+                    ret == <usize as vstd::std_specs::convert::FromSpec<$name>>::from_spec(addr)
+                )
+            )]
             fn from(addr: $name) -> usize {
                 addr.0
             }

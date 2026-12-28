@@ -7,7 +7,7 @@ fn size_summary_prunes_thousands_of_unusable_gaps() {
         index.occupy(start..start + 1);
     }
     let search = GapSearch::new(0, 8196, 4, 1).unwrap();
-    assert_eq!(search.in_tree(index.root.as_deref()), None);
+    assert_eq!(search.in_tree(&index.root), None);
     assert_eq!(search.visited.get(), 1);
     assert_eq!(index.find(0, 8196, 4, 1), Some(8191));
     GapNode::check(&index.root, 0..index.tail_start);
