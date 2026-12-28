@@ -176,9 +176,10 @@ impl ThreadHandle {
         // core-before-lease release order without changing either Arc count
         // or the external lease count.
         unsafe {
+            let carry_signal = core::ptr::read(&handle.reap_signal);
             ThreadWakeHandle {
                 core: core::ptr::read(&handle.core),
-                reap_signal: core::ptr::read(&handle.reap_signal),
+                reap_signal: carry_signal,
             }
         }
     }
@@ -576,7 +577,13 @@ impl ThreadCore {
             scheduler_inbox_deliveries: AtomicUsize::new(0),
             affinity_completion: ThreadAffinityCompletion::new(1),
             park_generation: AtomicU64::new(0),
-            park_sequence: AtomicU64::new(0),
+            // park_sequence seeds generations at 0x100 (first park = 0x101):
+            // generation values are AtomicU64s that a mixed-layout wild write
+            // can drop into pointer slots; seeding at 0x100 keeps every
+            // generation disjoint from sentinel-shaped values 0x1/0x10 so a
+            // mis-placed generation can never masquerade as a poison pointer
+            // (WAKESTATE-LAYOUT-AUDIT.md 5).
+            park_sequence: AtomicU64::new(0x100),
             rt_lock_depth: AtomicUsize::new(0),
             wake_cpu_hint: AtomicU32::new(u32::MAX),
             wake_affinity: WakeAffinityState::new(),

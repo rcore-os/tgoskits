@@ -101,16 +101,16 @@ pub fn idle_current_cpu_once() -> Result<(), TaskError> {
     // leaving the CPU-global polling bit attached to an ordinary task. Wakers
     // would then suppress the IPI/preemption fold for a poller no longer running.
     let _preempt = PreemptScope::enter();
-    let may_wait = {
+    let decision = {
         let cpu = runtime_current_cpu()?;
-        let may_wait = cpu.prepare_idle_wait();
+        let decision = cpu.prepare_idle_wait();
         #[cfg(feature = "fault-injection")]
-        if may_wait {
+        if decision.may_wait {
             idle_probe::wake_after_polling(cpu.owner());
         }
-        may_wait
+        decision
     };
-    if may_wait {
+    if decision.may_wait {
         task_runtime::wait_for_interrupt();
     }
     Ok(())
