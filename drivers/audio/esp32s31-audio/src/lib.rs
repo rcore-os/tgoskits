@@ -4,6 +4,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+mod engine;
+mod hardware;
+pub use hardware::EngineHardware;
+
 /// `rdif-audio` control/data adapter for the existing StarryOS `/dev/snd` path.
 pub mod rdif;
 
