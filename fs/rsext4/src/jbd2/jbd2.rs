@@ -787,6 +787,7 @@ impl JBD2DEVSYSTEM {
             phase: Jbd2CommitPhase::Flush,
             updates: running.updates.into(),
             revoked_blocks: running.revoked_blocks.into(),
+            freed_blocks: running.freed_blocks,
         });
         Ok(true)
     }
@@ -2215,7 +2216,7 @@ mod tests {
                     AbsoluteBN::new(HOME_BLOCK),
                     vec![0x5a; BLOCK_SIZE].into_boxed_slice(),
                 )],
-                revoked_blocks: Vec::new(),
+                ..Default::default()
             },
             committing_transaction: None,
             checkpoint_transactions: Vec::new(),

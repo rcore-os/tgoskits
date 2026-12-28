@@ -14,6 +14,9 @@ pub(super) fn write_legacy_inode_data<B: BlockIo>(
     let block_bytes = fs.block_size() as u64;
     let start_lbn = write.offset / block_bytes;
     let end_lbn = (write.end - 1) / block_bytes;
+    // Each block adds at most its pointer blocks on three levels.
+    let blocks = end_lbn - start_lbn + 1;
+    fs.release_freed_blocks_for(device, 0, blocks.saturating_mul(4))?;
     let mut allocations = Vec::new();
     let mut inode_update_attempted = false;
     let operation = (|| {

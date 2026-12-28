@@ -17,10 +17,12 @@ pub(crate) fn link_inode_at_with_effect<'a, B: BlockIo>(
     request: LinkEntryRequest<'a>,
 ) -> NamespaceOutcome<CreateEffect<'a>, Ext4Inode> {
     let mut progress = CreateProgress::default();
-    let completion =
-        fs.with_metadata_transaction(block_dev, HARD_LINK_TRANSACTION_CREDITS, |fs, block_dev| {
-            link_inode_at_in_transaction(fs, block_dev, request, &mut progress)
-        });
+    let completion = fs.with_allocating_transaction(
+        block_dev,
+        HARD_LINK_TRANSACTION_CREDITS,
+        0,
+        |fs, block_dev| link_inode_at_in_transaction(fs, block_dev, request, &mut progress),
+    );
     progress.finish(block_dev, completion)
 }
 
