@@ -802,6 +802,11 @@ int main(void)
     errno = 0;
     CHECK(syscall(SYS_unlinkat, AT_FDCWD, GROUP("/a"), 0) == -1 && errno == EISDIR,
           "unlink cannot remove a cgroup directory");
+    expect_mkdir_errno(GROUP("/a/cgroup.procs"), EEXIST,
+                       "mkdir cannot replace a cgroup control file");
+    errno = 0;
+    CHECK(syscall(SYS_unlinkat, AT_FDCWD, GROUP("/a/cgroup.procs"), 0) == -1 && errno == EPERM,
+          "unlink cannot remove a cgroup control file");
     expect_rmdir_errno(GROUP("/a/cgroup.procs"), ENOTDIR,
                        "rmdir cannot remove a cgroup control file");
     check_cgroup_handle(GROUP("/a"));
