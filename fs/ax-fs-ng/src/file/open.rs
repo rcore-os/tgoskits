@@ -217,6 +217,15 @@ impl OpenOptions {
         credentials: &dyn AccessPolicy,
         access_checked: bool,
     ) -> VfsResult<OpenResult> {
+        crate::synchronous(self.open_pin::<false>(pin, credentials, access_checked))
+    }
+
+    async fn open_pin<const ASYNC: bool>(
+        &self,
+        pin: PinnedLocation,
+        credentials: &dyn AccessPolicy,
+        access_checked: bool,
+    ) -> VfsResult<OpenResult> {
         let loc = pin.location().clone();
         let flags = self.to_flags()?;
 
@@ -264,7 +273,13 @@ impl OpenOptions {
         // Fixes bug-open-unix-socket-no-enxio.
         if !self.path
             && !matches!(self.create_kind, OpenCreateKind::Socket)
-            && loc.metadata()?.node_type == NodeType::Socket
+            && (if ASYNC {
+                loc.metadata_async().await?
+            } else {
+                loc.metadata()?
+            })
+            .node_type
+                == NodeType::Socket
         {
             return Err(VfsError::NoSuchDeviceOrAddress);
         }
@@ -297,11 +312,12 @@ impl OpenOptions {
             let backend = if self.path || node_type != NodeType::RegularFile {
                 FileBackend::new_direct(loc)
             } else {
-                self.regular_backend(loc, flags)?
+                self.regular_backend::<ASYNC>(loc, flags).await?
             };
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
                 match self.truncate_with {
                     Some(truncate) => truncate(&backend)?,
+                    None if ASYNC => backend.set_len_async(0).await?,
                     None => backend.set_len(0)?,
                 }
             }
@@ -315,13 +331,22 @@ impl OpenOptions {
 
     // The caller has admitted this exact object and acquired any writer
     // lease. Run the factory before truncation, outside namespace guards.
-    fn regular_backend(&self, loc: Location, flags: FileFlags) -> VfsResult<FileBackend> {
+    async fn regular_backend<const ASYNC: bool>(
+        &self,
+        loc: Location,
+        flags: FileFlags,
+    ) -> VfsResult<FileBackend> {
         let mut access = OpenAccess::empty();
         access.set(OpenAccess::READ, flags.contains(FileFlags::READ));
         access.set(OpenAccess::WRITE, flags.contains(FileFlags::WRITE));
         let node_flags = loc.flags();
         let always_cache = node_flags.contains(NodeFlags::ALWAYS_CACHE);
-        if let Some(operations) = loc.entry().as_file()?.open(access)? {
+        let file = loc.entry().as_file()?;
+        if let Some(operations) = if ASYNC {
+            file.open_async(access).await?
+        } else {
+            file.open(access)?
+        } {
             // A shared page cache cannot represent per-description data.
             if always_cache || operations.inner().flags().contains(NodeFlags::ALWAYS_CACHE) {
                 return Err(VfsError::OperationNotSupported);
@@ -459,16 +484,78 @@ impl OpenOptions {
         resolver: &mut dyn LinkResolver<T>,
         mode: WalkMode,
     ) -> WalkResult<PreparedPath<T>> {
-        let intent = WalkIntent {
+        let intent = self.intent();
+        context.prepare_path(path, flags, intent, mode, resolver, |directory| {
+            credentials.check_access(directory, NodePermission::OTHER_EXEC)
+        })
+    }
+
+    fn intent(&self) -> WalkIntent {
+        WalkIntent {
             follow_final: !self.no_follow,
             allow_missing: (self.create || self.create_new) && !self.path,
             require_directory: self.directory,
             exclusive: self.create_new && !self.path,
             allow_terminal: (!self.create_new || self.path) && !self.directory,
+        }
+    }
+
+    /// Opens a path using asynchronous lookup and regular file operations.
+    pub async fn open_async(
+        &self,
+        context: &FsContext,
+        path: impl AsRef<Path>,
+    ) -> VfsResult<OpenResult> {
+        self.open_with_credentials_async(context, path, &AllowAllPolicy)
+            .await
+    }
+
+    /// Checks search and final access using the supplied policy.
+    pub async fn open_with_credentials_async(
+        &self,
+        context: &FsContext,
+        path: impl AsRef<Path>,
+        credentials: &dyn AccessPolicy,
+    ) -> VfsResult<OpenResult> {
+        if !self.is_valid() || ((self.create || self.create_new) && self.directory && !self.path) {
+            return Err(VfsError::InvalidInput);
+        }
+        let mut intent = self.intent();
+        let pin = loop {
+            let prepared = context
+                .prepare_async(path.as_ref(), intent, credentials)
+                .await?;
+            match &prepared.target {
+                WalkTarget::Missing { parent, name } => {
+                    let parent_pin = PinnedLocation::new(parent.clone())?;
+                    let created = parent
+                        .create_checked_async(
+                            name,
+                            self.create_kind.into(),
+                            self.create_attributes(),
+                            credentials,
+                        )
+                        .await;
+                    match created {
+                        Err(VfsError::AlreadyExists)
+                            if !self.create_new && intent.allow_missing =>
+                        {
+                            // A concurrent creator won. Authorize the actual winner,
+                            // including link traversal, without retrying the mutation.
+                            intent.allow_missing = false;
+                            continue;
+                        }
+                        result => break parent_pin.with_same_mount(result?)?,
+                    }
+                }
+                WalkTarget::Existing(_) => match self.admit_existing(&prepared, credentials)? {
+                    ControlFlow::Continue(admitted) => break admitted.pin,
+                    ControlFlow::Break(never) => match never {},
+                },
+                WalkTarget::Terminal(never) => match *never {},
+            }
         };
-        context.prepare_path(path, flags, intent, mode, resolver, |directory| {
-            credentials.check_access(directory, NodePermission::OTHER_EXEC)
-        })
+        self.open_pin::<true>(pin, credentials, true).await
     }
 
     fn acquire_read<'d>(
@@ -835,6 +922,27 @@ mod tests {
     }
 
     impl RegularFileOps for TestFile {
+        fn read_at_async<'a>(
+            &'a self,
+            buf: &'a mut [u8],
+            offset: u64,
+        ) -> axfs_ng_vfs::VfsFuture<'a, usize> {
+            alloc::boxed::Box::pin(async move {
+                let mut pending = true;
+                core::future::poll_fn(|cx| {
+                    if core::mem::take(&mut pending) {
+                        cx.waker().wake_by_ref();
+                        core::task::Poll::Pending
+                    } else {
+                        core::task::Poll::Ready(())
+                    }
+                })
+                .await;
+                buf[0] = offset as u8;
+                Ok(1)
+            })
+        }
+
         fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
             Ok(0)
         }
@@ -886,6 +994,33 @@ mod tests {
             }),
         );
         Location::new(Mountpoint::new_root(&filesystem), test_entry(metadata))
+    }
+
+    #[test]
+    fn positioned_async_read_suspends_without_advancing_the_cursor() {
+        use core::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let location = test_location(metadata(0, 0, 90, NodePermission::default()));
+        let file = OpenOptions::new()
+            .read(true)
+            .direct(true)
+            .open_loc(location)
+            .unwrap()
+            .into_file()
+            .unwrap();
+        let mut bytes = [0; 1];
+        {
+            let mut operation = pin!(file.read_at_async(&mut bytes, 7));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(operation.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(file.position(), Some(0));
+            assert_eq!(operation.as_mut().poll(&mut cx), Poll::Ready(Ok(1)));
+        }
+        assert_eq!(bytes, [7]);
+        assert_eq!(file.position(), Some(0));
     }
 
     struct TestPolicy<'a> {

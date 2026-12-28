@@ -370,6 +370,26 @@ impl NodeOps for ScriptedDirectory {
 }
 
 impl DirNodeOps for ScriptedDirectory {
+    fn supports_async_namespace(&self) -> bool {
+        true
+    }
+
+    fn lookup_async<'a>(&'a self, key: &'a NameKey) -> crate::VfsFuture<'a, DirEntry> {
+        Box::pin(async move {
+            let mut entries = self.entries.lock();
+            let entry = entries.get_mut(key.as_str()).ok_or(VfsError::NotFound)?;
+            // The backing name survived cancellation. Like a disk lookup,
+            // reconstitute a new binding rather than returning a retired one.
+            if let crate::DentryPosition::Indeterminate { parent, name } = entry.position() {
+                *entry = DirEntry::new_file(
+                    entry.as_file()?.clone(),
+                    Reference::new(Some(parent), name.as_ref().into()),
+                );
+            }
+            Ok(entry.clone())
+        })
+    }
+
     fn lookup_in(&self, _: NamespaceAccess<'_>, key: &NameKey) -> VfsResult<DirEntry> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         self.entries
@@ -387,6 +407,29 @@ impl DirNodeOps for ScriptedDirectory {
 }
 
 impl NamespaceDirMutOps for ScriptedDirectory {
+    fn unlink_async<'a>(
+        &'a self,
+        slot: &'a CanonicalSlot<'a>,
+    ) -> crate::NamespaceFuture<'a, RemoveEffect> {
+        Box::pin(async move {
+            let mut first = true;
+            core::future::poll_fn(|cx| {
+                if mem::take(&mut first) {
+                    cx.waker().wake_by_ref();
+                    core::task::Poll::Pending
+                } else {
+                    core::task::Poll::Ready(())
+                }
+            })
+            .await;
+            self.entries.lock().remove(slot.key().as_str()).unwrap();
+            NamespaceOutcome {
+                effect: RemoveEffect::Removed,
+                status: Err(VfsError::StorageFull),
+            }
+        })
+    }
+
     fn create_in(
         &self,
         _: &mut NamespaceWrite<'_>,
@@ -443,5 +486,67 @@ impl NamespaceDirMutOps for ScriptedDirectory {
             },
             status: Err(VfsError::StorageFull),
         }
+    }
+}
+
+#[test]
+fn async_removal_releases_the_gate_and_retires_cancelled_bindings() {
+    use core::task::{Context, Poll, Waker};
+
+    struct Signal(AtomicUsize);
+    impl alloc::task::Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let domain = VfsDomain::new();
+    let fs = scripted_transaction_fs(&domain);
+    let root = Mountpoint::new_root(&fs).root_location();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let sibling = root.create("sibling", CreateSpec::Directory, attr).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    for (name, cancel) in [("uncertain", true), ("completed", false)] {
+        let held = root.create(name, CreateSpec::Regular, attr).unwrap();
+        let mut pending =
+            Box::pin(root.unlink_checked_async(name, false, false, &crate::AllowAllPolicy));
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert!(domain.namespace.try_lock().is_some());
+        assert!(matches!(
+            root.lookup_no_follow(name),
+            Err(VfsError::WouldBlock)
+        ));
+        let signal = Arc::new(Signal(AtomicUsize::new(0)));
+        let waker = Waker::from(signal.clone());
+        let mut waiter = Context::from_waker(&waker);
+        let mut cancelled = Box::pin(root.lookup_no_follow_async(name));
+        let mut observer = core::pin::pin!(root.lookup_no_follow_async(name));
+        assert!(cancelled.as_mut().poll(&mut waiter).is_pending());
+        assert!(observer.as_mut().poll(&mut waiter).is_pending());
+        drop(cancelled);
+        sibling.create(name, CreateSpec::Regular, attr).unwrap();
+        if !cancel {
+            assert_eq!(
+                pending.as_mut().poll(&mut cx),
+                Poll::Ready(Err(VfsError::StorageFull))
+            );
+        }
+        drop(pending);
+        assert_eq!(signal.0.load(Ordering::Relaxed), 1);
+        let Poll::Ready(result) = observer.as_mut().poll(&mut waiter) else {
+            panic!("observer not resumed")
+        };
+        if cancel {
+            let live = result.unwrap();
+            assert_eq!(live.inode(), held.inode());
+            assert!(!live.ptr_eq(&held));
+            assert!(root.lookup_no_follow(name).unwrap().ptr_eq(&live));
+        } else {
+            assert_eq!(result.unwrap_err(), VfsError::NotFound);
+        }
+        assert!(
+            held.validate_namespace_origin_in(domain.read_namespace().access())
+                .is_err()
+        );
     }
 }

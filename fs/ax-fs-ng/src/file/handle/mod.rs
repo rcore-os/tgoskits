@@ -478,6 +478,102 @@ impl Drop for File {
     }
 }
 
+impl File {
+    // Async cursor operations account for timestamps before returning so
+    // releasing the last file owner does not have to issue synchronous I/O.
+    async fn account_async(&self, written: bool) {
+        let location = self.location();
+        if location.is_readonly() {
+            return;
+        }
+        let now = drop_wall_time();
+        let update = axfs_ng_vfs::MetadataUpdate {
+            atime: Some(now),
+            mtime: written.then_some(now),
+            ctime: written.then_some(now),
+            ..Default::default()
+        };
+        if let Err(error) = location.update_metadata_async(update).await {
+            warn!("Failed to update asynchronous file times: {error:?}");
+        }
+    }
+
+    /// Reads at the current cursor. Exclusive access keeps it stable while
+    /// the backend waits without requiring a cursor lock across suspension.
+    pub async fn read_async(&mut self, buf: &mut [u8]) -> VfsResult<usize> {
+        let offset = self
+            .position
+            .as_mut()
+            .map_or(0, |position| *position.lock());
+        let count = self.read_at_async(buf, offset).await?;
+        if let Some(position) = self.position.as_mut() {
+            *position.lock() = offset
+                .checked_add(count as u64)
+                .ok_or(VfsError::ValueOverflow)?;
+        }
+        self.account_async(false).await;
+        Ok(count)
+    }
+
+    /// Writes through the current cursor, respecting atomic append.
+    pub async fn write_async(&mut self, buf: &[u8]) -> VfsResult<usize> {
+        let offset = self
+            .position
+            .as_mut()
+            .map_or(0, |position| *position.lock());
+        let (count, end) = if self.has_position()
+            && !self.location().node_type().is_device()
+            && self.flags().contains(FileFlags::APPEND)
+        {
+            self.append_async(buf).await?
+        } else {
+            let count = self.write_at_async(buf, offset).await?;
+            (
+                count,
+                offset
+                    .checked_add(count as u64)
+                    .ok_or(VfsError::ValueOverflow)?,
+            )
+        };
+        if count != 0
+            && let Some(position) = self.position.as_mut()
+        {
+            *position.lock() = end;
+        }
+        self.account_async(true).await;
+        Ok(count)
+    }
+
+    /// Asynchronous read at using this description's selected backend.
+    pub async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.access(FileFlags::READ)?
+            .read_at_async(buf, offset)
+            .await
+    }
+
+    /// Asynchronous write at using this description's selected backend.
+    pub async fn write_at_async(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.access(FileFlags::WRITE)?
+            .write_at_async(buf, offset)
+            .await
+    }
+
+    /// Asynchronous append using this description's selected backend.
+    pub async fn append_async(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        self.access(FileFlags::WRITE)?.append_async(buf).await
+    }
+
+    /// Asynchronous set len using this description's selected backend.
+    pub async fn set_len_async(&self, len: u64) -> VfsResult<()> {
+        self.access(FileFlags::WRITE)?.set_len_async(len).await
+    }
+
+    /// Asynchronous sync using this description's selected backend.
+    pub async fn sync_async(&self, data_only: bool) -> VfsResult<()> {
+        self.access(FileFlags::empty())?.sync_async(data_only).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;

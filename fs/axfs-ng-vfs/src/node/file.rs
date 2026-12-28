@@ -160,6 +160,30 @@ pub trait RegularFileOps: NodeOps {
     ) -> VfsResult<FileExtentMap> {
         Err(VfsError::OperationNotSupported)
     }
+    /// Asynchronous counterpart of [`Self::open`].
+    fn open_async(&self, access: OpenAccess) -> crate::VfsFuture<'_, Option<FileNode>> {
+        alloc::boxed::Box::pin(async move { self.open(access) })
+    }
+
+    /// Asynchronous counterpart of [`Self::read_at`].
+    fn read_at_async<'a>(&'a self, buf: &'a mut [u8], offset: u64) -> crate::VfsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async move { self.read_at(buf, offset) })
+    }
+
+    /// Asynchronous counterpart of [`Self::write_at`].
+    fn write_at_async<'a>(&'a self, buf: &'a [u8], offset: u64) -> crate::VfsFuture<'a, usize> {
+        alloc::boxed::Box::pin(async move { self.write_at(buf, offset) })
+    }
+
+    /// Asynchronous counterpart of [`Self::append`].
+    fn append_async<'a>(&'a self, buf: &'a [u8]) -> crate::VfsFuture<'a, (usize, u64)> {
+        alloc::boxed::Box::pin(async move { self.append(buf) })
+    }
+
+    /// Asynchronous counterpart of [`Self::set_len`].
+    fn set_len_async(&self, len: u64) -> crate::VfsFuture<'_, ()> {
+        alloc::boxed::Box::pin(async move { self.set_len(len) })
+    }
 }
 
 /// Shared handle to a regular file's backend operations.

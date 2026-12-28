@@ -13,7 +13,7 @@ pub mod sync;
 pub mod volume;
 pub use access::{DiskMaintenance, VolumeAccess, VolumeDescriptor, VolumeLease, VolumePermissions};
 #[cfg(feature = "cache")]
-pub use block::RegionBlockDevice;
+pub use block::{AsyncBlockIo, BlockFuture, RegionBlockDevice};
 pub use block::{
     BlockDevice, BlockRegion,
     runtime::{BlockIoStats, DeviceRef},

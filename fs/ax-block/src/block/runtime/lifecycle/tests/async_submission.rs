@@ -1563,3 +1563,58 @@ fn async_reads_respect_single_hardware_inflight_slot_and_return_dma() {
     drop(second);
     assert_eq!(handle.shutdown(), 1);
 }
+
+#[cfg(feature = "cache")]
+#[test]
+fn async_region_keeps_admitted_volume_until_device_completion() {
+    use crate::{
+        BlockDevice, BlockRegion, RegionBlockDevice, VolumeAccess, block::NativeHandleBlockDevice,
+    };
+    crate::os::task::install_test_runtime_ops();
+    let handle = async_submission_handle();
+    // Like the cancellation test above, keep the worker off this channel
+    // so the exact terminal completion can be supplied by this test.
+    let original = handle.inner.cpu_channels.lock_irqsave()[0].clone();
+    let channel = original.hctx.new_submission_channel().unwrap();
+    handle.inner.cpu_channels.lock_irqsave()[0] = CpuSubmissionChannel {
+        hctx: original.hctx.clone(),
+        channel: channel.clone(),
+    };
+    let region = BlockRegion {
+        start_lba: 4,
+        end_lba: 8,
+    };
+    let descriptor = handle.describe_volume(region).unwrap();
+    let acquire = || {
+        handle
+            .access_domain()
+            .open(&descriptor, VolumeAccess::ReadWrite)
+    };
+    let device = NativeHandleBlockDevice::with_owner(handle.clone(), acquire().unwrap());
+    let io = RegionBlockDevice::new(device, region).async_io().unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        io.write(4, &[1; 512]).as_mut().poll(&mut cx),
+        Poll::Ready(Err(BlockError::InvalidRequest))
+    );
+    assert_eq!(
+        io.write(0, &[1; 511]).as_mut().poll(&mut cx),
+        Poll::Ready(Err(BlockError::InvalidRequest))
+    );
+    let mut write = io.write(1, &[2; 512]);
+    assert!(write.as_mut().poll(&mut cx).is_pending());
+    drop(write);
+    drop(io);
+    assert!(matches!(acquire(), Err(BlockError::ResourceBusy)));
+    let submitted = channel.try_recv().unwrap();
+    assert_eq!(submitted.request.lba, 5);
+    assert_eq!(submitted.request.op, RequestOp::Write);
+    let data = submitted.request.data.map(|d| d.complete_without_device());
+    handle.inner.request_completed(RequestOp::Write);
+    submitted
+        .completion
+        .complete(CompletedRequest::new(RequestId::new(1), Ok(()), data));
+    assert!(acquire().is_ok());
+    handle.inner.cpu_channels.lock_irqsave()[0] = original;
+    let _ = handle.shutdown();
+}

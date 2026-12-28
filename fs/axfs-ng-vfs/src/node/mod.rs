@@ -141,6 +141,25 @@ pub trait NodeOps: Send + Sync + 'static {
     fn metadata_lock(&self) -> Option<&InodeLock> {
         None
     }
+    /// Asynchronous counterpart of [`Self::metadata`].
+    fn metadata_async(&self) -> crate::VfsFuture<'_, Metadata> {
+        alloc::boxed::Box::pin(async move { self.metadata() })
+    }
+
+    /// Asynchronous counterpart of [`Self::len`].
+    fn len_async(&self) -> crate::VfsFuture<'_, u64> {
+        alloc::boxed::Box::pin(async move { self.len() })
+    }
+
+    /// Asynchronous counterpart of [`Self::update_metadata`].
+    fn update_metadata_async(&self, update: MetadataUpdate) -> crate::VfsFuture<'_, ()> {
+        alloc::boxed::Box::pin(async move { self.update_metadata(update) })
+    }
+
+    /// Asynchronous counterpart of [`Self::sync`].
+    fn sync_async(&self, data_only: bool) -> crate::VfsFuture<'_, ()> {
+        alloc::boxed::Box::pin(async move { self.sync(data_only) })
+    }
 }
 
 /// Persistent extended-attribute capability owned by a filesystem inode.
@@ -178,6 +197,10 @@ pub trait SymlinkOps: NodeOps {
     /// change for as long as this backing object lives.
     fn has_immutable_target(&self) -> bool {
         false
+    }
+    /// Asynchronous counterpart of [`Self::read_link`].
+    fn read_link_async(&self) -> crate::VfsFuture<'_, String> {
+        alloc::boxed::Box::pin(async move { self.read_link() })
     }
 }
 
@@ -588,6 +611,10 @@ impl DirEntry {
         self.0.node.update_metadata(update)
     }
 
+    pub(crate) async fn apply_metadata_async(&self, update: MetadataUpdate) -> VfsResult<()> {
+        self.0.node.update_metadata_async(update).await
+    }
+
     /// Creates a regular-file dentry for `node` with the supplied reference.
     pub fn new_file(node: FileNode, reference: Reference) -> Self {
         Self::new_file_cyclic(|_| node, reference)
@@ -664,6 +691,18 @@ impl DirEntry {
             metadata.node_type = self.0.node.node_type();
             metadata
         })
+    }
+
+    /// Retrieves backend metadata, preserving the dentry's node type.
+    pub async fn metadata_async(&self) -> VfsResult<Metadata> {
+        let mut metadata = self.0.node.metadata_async().await?;
+        metadata.node_type = self.0.node.node_type();
+        Ok(metadata)
+    }
+
+    /// Synchronizes changes on this inode.
+    pub async fn sync_async(&self, data_only: bool) -> VfsResult<()> {
+        self.0.node.sync_async(data_only).await
     }
 
     /// Downcasts the underlying node operations to a concrete backend type.

@@ -89,6 +89,28 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     kind: BlockFilesystemType,
     readonly: bool,
 ) -> VfsResult<Filesystem> {
+    crate::synchronous(mount_volume::<false>(dev, descriptor, kind, readonly))
+}
+
+/// Opens a volume with asynchronous backend recovery and construction.
+/// The publication admission and device lease stay owned until completion.
+#[cfg(all(feature = "vfs", feature = "native-block"))]
+pub async fn new_from_handle_async(
+    dev: Arc<DeviceRef>,
+    descriptor: &ax_block::VolumeDescriptor,
+    kind: BlockFilesystemType,
+    readonly: bool,
+) -> VfsResult<Filesystem> {
+    mount_volume::<true>(dev, descriptor, kind, readonly).await
+}
+
+#[cfg(feature = "native-block")]
+async fn mount_volume<const ASYNC: bool>(
+    dev: Arc<DeviceRef>,
+    descriptor: &ax_block::VolumeDescriptor,
+    kind: BlockFilesystemType,
+    readonly: bool,
+) -> VfsResult<Filesystem> {
     let publication = crate::mounts::registry().begin()?;
     let region = descriptor.region();
     dev.validate_volume_descriptor(descriptor)
@@ -130,13 +152,16 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     let access =
         crate::block_filesystem::BlockFilesystemAccess::volume(readonly, lease.permissions())?;
     let backend: Box<dyn FsBlockDevice> = Box::new(lease);
-    let filesystem = block_backend(kind)?.mount(
-        crate::filesystem_domain(),
-        backend,
-        region,
-        access,
-        crate::block_filesystem::page_cache_host(),
-    )?;
+    let provider = block_backend(kind)?;
+    let domain = crate::filesystem_domain();
+    let cache = crate::block_filesystem::page_cache_host();
+    let filesystem = if ASYNC {
+        provider
+            .mount_async(domain, backend, region, access, cache)
+            .await?
+    } else {
+        provider.mount(domain, backend, region, access, cache)?
+    };
     filesystem.set_readonly(readonly || filesystem.is_readonly())?;
     publication.track(&filesystem);
     let mut registry = NATIVE_FILESYSTEMS.lock();

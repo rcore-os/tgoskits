@@ -6,7 +6,11 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use crate::{BlockError, BlockResult};
 
+#[cfg(feature = "cache")]
+mod asynchronous;
 pub mod runtime;
+#[cfg(feature = "cache")]
+pub use asynchronous::{AsyncBlockIo, BlockFuture};
 
 #[cfg(all(test, feature = "write-zeroes"))]
 mod region_tests;
@@ -158,6 +162,12 @@ pub fn zero_range_bounds(
 /// the underlying device geometry and report invalid requests or unsupported
 /// operations through `BlockResult`.
 pub trait BlockDevice: Send {
+    /// Returns a shared asynchronous endpoint in this device's LBA space.
+    #[cfg(feature = "cache")]
+    fn async_io(&self) -> Option<Arc<dyn AsyncBlockIo>> {
+        None
+    }
+
     /// Returns the stable human-readable name of this device.
     fn name(&self) -> &str;
     /// Returns the number of logical blocks accessible through this device.
@@ -256,6 +266,12 @@ pub trait BlockDevice: Send {
 }
 
 impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
+    /// Returns a shared asynchronous endpoint in this device's LBA space.
+    #[cfg(feature = "cache")]
+    fn async_io(&self) -> Option<Arc<dyn AsyncBlockIo>> {
+        (**self).async_io()
+    }
+
     #[cfg(feature = "write-zeroes")]
     fn write_zeroes(&mut self, ranges: &[BlockRegion]) -> BlockResult {
         (**self).write_zeroes(ranges)
@@ -325,6 +341,7 @@ pub struct RegionBlockDevice<T> {
     region: BlockRegion,
 }
 
+#[derive(Clone)]
 pub(crate) struct NativeHandleBlockDevice {
     /// Runtime and DMA lifetime of the physical endpoint.
     handle: Arc<DeviceRef>,
@@ -433,6 +450,16 @@ impl<T: BlockDevice> RegionBlockDevice<T> {
 
 #[cfg(feature = "cache")]
 impl<T: BlockDevice> BlockDevice for RegionBlockDevice<T> {
+    /// Returns a shared asynchronous endpoint in this device's LBA space.
+    #[cfg(feature = "cache")]
+    fn async_io(&self) -> Option<Arc<dyn AsyncBlockIo>> {
+        Some(Arc::new(asynchronous::RegionIo::new(
+            self.inner.async_io()?,
+            self.region,
+            self.block_size(),
+        )))
+    }
+
     #[cfg(feature = "write-zeroes")]
     fn write_zeroes(&mut self, ranges: &[BlockRegion]) -> BlockResult {
         zero_range_bounds(ranges, self.num_blocks())?;
@@ -530,6 +557,12 @@ impl<T: BlockDevice> BlockDevice for RegionBlockDevice<T> {
 }
 
 impl BlockDevice for NativeHandleBlockDevice {
+    /// Returns a shared asynchronous endpoint in this device's LBA space.
+    #[cfg(feature = "cache")]
+    fn async_io(&self) -> Option<Arc<dyn AsyncBlockIo>> {
+        Some(Arc::new(asynchronous::NativeIo::new(self.clone())))
+    }
+
     #[cfg(feature = "write-zeroes")]
     fn write_zeroes(&mut self, ranges: &[BlockRegion]) -> BlockResult {
         self.handle.write_zeroes_retained(ranges, self.io_owner()?)
@@ -626,15 +659,15 @@ fn cached_block_device(
 ) -> BlockResult<Option<Box<dyn BlockDevice>>> {
     let device_key = Arc::as_ptr(&handle) as usize;
     let endpoint = Box::new(NativeHandleBlockDevice::new(handle.clone()));
-    let writeback = Box::new(NativeHandleBlockDevice::for_writeback(
-        handle.clone(),
-        &owner,
-    ));
+    let writeback = NativeHandleBlockDevice::for_writeback(handle.clone(), &owner);
+    let inner = NativeHandleBlockDevice::with_owner(handle, owner);
+    let endpoints = (inner.clone(), writeback.clone());
     cached_block_device_from_parts(
         device_key,
         endpoint,
-        NativeHandleBlockDevice::with_owner(handle, owner),
-        writeback,
+        inner,
+        Box::new(writeback),
+        Some(endpoints),
     )
 }
 
@@ -644,11 +677,16 @@ fn cached_block_device_from_parts<T: BlockDevice + 'static>(
     endpoint: Box<dyn BlockDevice>,
     inner: T,
     writeback: Box<dyn BlockDevice>,
+    endpoints: Option<(NativeHandleBlockDevice, NativeHandleBlockDevice)>,
 ) -> BlockResult<Option<Box<dyn BlockDevice>>> {
     resolve_cache_creation(BufferedBlockDevice::with_device_key(
         device_key, endpoint, inner, writeback,
     ))
-    .map(|cached| cached.map(|buffered| Box::new(buffered) as Box<dyn BlockDevice>))
+    .map(|cached| {
+        cached.map(|buffered| {
+            Box::new(buffered.with_async_endpoints(endpoints)) as Box<dyn BlockDevice>
+        })
+    })
 }
 
 #[cfg(feature = "cache")]
@@ -711,6 +749,7 @@ mod tests {
             Box::new(test_device(512)),
             test_device(512),
             Box::new(test_device(512)),
+            None,
         );
 
         assert!(matches!(result, Err(BlockError::NoMemory)));
@@ -724,6 +763,7 @@ mod tests {
             Box::new(test_device(1000)),
             test_device(1000),
             Box::new(test_device(1000)),
+            None,
         );
 
         assert!(matches!(result, Ok(None)));

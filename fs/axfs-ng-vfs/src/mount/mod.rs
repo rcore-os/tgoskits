@@ -1116,7 +1116,18 @@ impl Mountpoint {
 /// Callbacks running inside a metadata transaction must not re-enter
 /// [`Location::with_metadata_transaction`] on the same inode and must never
 /// acquire this sleeping lock from an atomic or IRQ-disabled context.
-pub struct InodeLock(ax_sync::Mutex<()>);
+pub struct InodeLock {
+    gate: ax_sync::Mutex<()>,
+    pending: AtomicBool,
+}
+
+struct MetadataReservation<'a>(&'a InodeLock);
+
+impl Drop for MetadataReservation<'_> {
+    fn drop(&mut self) {
+        self.0.pending.store(false, Ordering::Release);
+    }
+}
 
 /// Scoped RAII transaction bound to one [`Location`]'s [`InodeLock`].
 ///
@@ -1147,12 +1158,15 @@ impl InodeLock {
     /// Creates a new inode-owned metadata lock.
     #[track_caller]
     pub fn new() -> Self {
-        Self(ax_sync::Mutex::new_initialized(()))
+        Self {
+            gate: ax_sync::Mutex::new_initialized(()),
+            pending: AtomicBool::new(false),
+        }
     }
 
     #[track_caller]
     pub(crate) fn lock(&self) -> ax_sync::MutexGuard<'_, ()> {
-        self.0.lock()
+        self.gate.lock()
     }
 }
 
@@ -1264,7 +1278,7 @@ impl Location {
         }
     }
 
-    fn wrap(&self, entry: DirEntry) -> Self {
+    pub(crate) fn wrap(&self, entry: DirEntry) -> Self {
         Self::new(self.mountpoint.clone(), entry)
     }
 
@@ -1319,6 +1333,9 @@ impl Location {
             .metadata_lock()
             .ok_or(VfsError::OperationNotSupported)?;
         let _guard = lock.lock();
+        if lock.pending.load(Ordering::Acquire) {
+            return Err(VfsError::WouldBlock.into());
+        }
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem.into());
         }
@@ -1333,6 +1350,31 @@ impl Location {
     /// unless the mount or filesystem is read-only.
     pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         self.with_metadata_transaction(|tx| tx.update(update))
+    }
+
+    /// Applies a metadata update without holding the inode mutex during I/O.
+    /// A competing transaction receives WouldBlock until completion or cancellation.
+    pub async fn update_metadata_async(&self, update: MetadataUpdate) -> VfsResult<()> {
+        let lock = self
+            .entry
+            .metadata_lock()
+            .ok_or(VfsError::OperationNotSupported)?;
+        let _reservation = {
+            let _guard = lock.gate.try_lock().ok_or(VfsError::WouldBlock)?;
+            if self.is_readonly() {
+                return Err(VfsError::ReadOnlyFilesystem);
+            }
+            if lock.pending.swap(true, Ordering::AcqRel) {
+                return Err(VfsError::WouldBlock);
+            }
+            MetadataReservation(lock)
+        };
+        self.entry.apply_metadata_async(update).await
+    }
+
+    /// Synchronizes this inode using its backend's completion contract.
+    pub async fn sync_async(&self, data_only: bool) -> VfsResult<()> {
+        self.entry.sync_async(data_only).await
     }
 
     /// Applies an explicit timestamp update transaction (`utimens`-style) under
@@ -1447,6 +1489,18 @@ impl Location {
         let mut metadata = self.entry.metadata()?;
         metadata.device = self.mountpoint.device();
         Ok(metadata)
+    }
+
+    /// Retrieves metadata using this mount's device identity.
+    pub async fn metadata_async(&self) -> VfsResult<Metadata> {
+        let mut metadata = self.entry.metadata_async().await?;
+        metadata.device = self.mountpoint.device();
+        Ok(metadata)
+    }
+
+    /// Reads the target without following it.
+    pub async fn read_link_async(&self) -> VfsResult<String> {
+        self.entry.as_symlink()?.read_link_async().await
     }
 
     /// Builds the absolute path of this location by walking parents across mounts.
@@ -1723,6 +1777,15 @@ impl Location {
         sink: &mut dyn DirEntrySink,
     ) -> VfsResult<usize> {
         self.entry.as_dir()?.read_dir(cursor, sink)
+    }
+
+    /// Reads entries without holding a namespace guard during I/O.
+    pub async fn read_dir_async(
+        &self,
+        cursor: DirectoryCursor,
+        sink: &mut dyn DirEntrySink,
+    ) -> VfsResult<usize> {
+        self.entry.as_dir()?.read_dir_async(cursor, sink).await
     }
 
     /// Creates filesystem-private state for this open directory description.
@@ -3928,7 +3991,14 @@ mod tests {
 
             // Prove deterministically (without sleeping) that the shared
             // inode mutex is actually held while `holder` is inside `f(&mut tx)`.
-            assert!(loc2.entry().metadata_lock().unwrap().0.try_lock().is_none());
+            assert!(
+                loc2.entry()
+                    .metadata_lock()
+                    .unwrap()
+                    .gate
+                    .try_lock()
+                    .is_none()
+            );
 
             // Distinct inode transaction completes while loc1's lock is held.
             loc3.with_metadata_transaction(|tx| -> VfsResult<()> {
@@ -3967,7 +4037,14 @@ mod tests {
             }),
             Err(VfsError::PermissionDenied)
         );
-        assert!(loc2.entry().metadata_lock().unwrap().0.try_lock().is_some());
+        assert!(
+            loc2.entry()
+                .metadata_lock()
+                .unwrap()
+                .gate
+                .try_lock()
+                .is_some()
+        );
         loc2.with_metadata_transaction(|tx| -> VfsResult<()> {
             assert_eq!(tx.metadata()?.mode.bits(), 0o644);
             Ok(())

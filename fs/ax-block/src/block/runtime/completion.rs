@@ -231,7 +231,7 @@ impl CompletionGroup {
         Ok((Self { subscriptions }, senders))
     }
 
-    #[cfg(any(test, axtest))]
+    #[cfg(any(test, axtest, feature = "cache"))]
     pub(super) fn retain_single_owner(&self, owner: crate::access::RequestOwnership) {
         assert_eq!(self.subscriptions.len(), 1);
         self.subscriptions[0].retain_owner(owner);

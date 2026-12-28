@@ -450,3 +450,64 @@ impl FileBackend {
             .map_extents(offset, len, target, extent_limit)
     }
 }
+
+impl FileBackend {
+    /// Asynchronous read at using this description's selected backend.
+    pub async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        match self {
+            Self::Cached(_) | Self::Opened { .. } => self.read_at(buf, offset),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?
+                    .inner()
+                    .read_at_async(buf, offset)
+                    .await
+            }
+        }
+    }
+
+    /// Asynchronous write at using this description's selected backend.
+    pub async fn write_at_async(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        match self {
+            Self::Cached(_) | Self::Opened { .. } => self.write_at(buf, offset),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?
+                    .inner()
+                    .write_at_async(buf, offset)
+                    .await
+            }
+        }
+    }
+
+    /// Asynchronous append using this description's selected backend.
+    pub async fn append_async(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        match self {
+            Self::Cached(_) | Self::Opened { .. } => self.append(buf),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?.inner().append_async(buf).await
+            }
+        }
+    }
+
+    /// Asynchronous set len using this description's selected backend.
+    pub async fn set_len_async(&self, len: u64) -> VfsResult<()> {
+        match self {
+            Self::Cached(_) | Self::Opened { .. } => self.set_len(len),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?.inner().set_len_async(len).await
+            }
+        }
+    }
+
+    /// Asynchronous sync using this description's selected backend.
+    pub async fn sync_async(&self, data_only: bool) -> VfsResult<()> {
+        match self {
+            Self::Cached(_) | Self::Opened { .. } => self.sync(data_only),
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                self.regular_operations()?
+                    .inner()
+                    .sync_async(data_only)
+                    .await
+            }
+        }
+    }
+}

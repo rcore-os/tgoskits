@@ -1,9 +1,10 @@
 //! Exact range exclusion between direct requests and cache consumers.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 use crate::{
     BlockError, BlockResult,
+    block::runtime::AsyncWaiters,
     os::{sync::RawSpinLock, waiters::TaskWaiters},
 };
 
@@ -22,6 +23,7 @@ impl FrameRange {
 pub(super) struct RangeLocks {
     active: RawSpinLock<Vec<FrameRange>>,
     waiters: TaskWaiters,
+    asynchronous: AsyncWaiters,
 }
 
 impl RangeLocks {
@@ -29,6 +31,7 @@ impl RangeLocks {
         Self {
             active: RawSpinLock::new_initialized(Vec::new()),
             waiters: TaskWaiters::new_initialized(),
+            asynchronous: AsyncWaiters::new(),
         }
     }
 
@@ -40,32 +43,12 @@ impl RangeLocks {
             first: first_frame,
             last: last_frame,
         };
-        let mut spare = Vec::new();
         loop {
-            {
-                let mut active = self.active.lock_irqsave();
-                if !active.iter().any(|range| range.overlaps(requested)) {
-                    if active.len() == active.capacity() {
-                        let required = active.len().checked_add(1).ok_or(BlockError::NoMemory)?;
-                        if spare.capacity() < required {
-                            drop(active);
-                            spare
-                                .try_reserve_exact(required)
-                                .map_err(|_| BlockError::NoMemory)?;
-                            continue;
-                        }
-                        // Grow outside IRQ exclusion; move existing entries
-                        // into the already-reserved buffer while locked.
-                        spare.extend(active.drain(..));
-                        core::mem::swap(&mut *active, &mut spare);
-                    }
-                    active.push(requested);
-                    drop(active);
-                    return Ok(RangeGuard {
-                        ranges: self,
-                        reserved: requested,
-                    });
-                }
+            if self.try_reserve(requested)? {
+                return Ok(RangeGuard {
+                    ranges: self,
+                    reserved: requested,
+                });
             }
             self.waiters.wait_while(|| {
                 self.active
@@ -74,6 +57,64 @@ impl RangeLocks {
                     .any(|range| range.overlaps(requested))
             })?;
         }
+    }
+
+    pub(super) async fn reserve(
+        self: &Arc<Self>,
+        first: u64,
+        last: u64,
+    ) -> BlockResult<OwnedRange> {
+        if first > last {
+            return Err(BlockError::InvalidRequest);
+        }
+        let requested = FrameRange { first, last };
+        loop {
+            // Register before checking so a release cannot race parking.
+            let waiter = self.asynchronous.listen();
+            if self.try_reserve(requested)? {
+                return Ok(OwnedRange {
+                    ranges: self.clone(),
+                    reserved: requested,
+                });
+            }
+            waiter.await
+        }
+    }
+
+    fn try_reserve(&self, requested: FrameRange) -> BlockResult<bool> {
+        let mut spare = Vec::new();
+        loop {
+            let mut active = self.active.lock_irqsave();
+            if active.iter().any(|range| range.overlaps(requested)) {
+                return Ok(false);
+            }
+            if active.len() == active.capacity() {
+                let required = active.len().checked_add(1).ok_or(BlockError::NoMemory)?;
+                if spare.capacity() < required {
+                    drop(active);
+                    spare
+                        .try_reserve_exact(required)
+                        .map_err(|_| BlockError::NoMemory)?;
+                    continue;
+                }
+                spare.append(&mut *active);
+                core::mem::swap(&mut *active, &mut spare);
+            }
+            active.push(requested);
+            return Ok(true);
+        }
+    }
+
+    fn release(&self, reserved: FrameRange) {
+        let mut active = self.active.lock_irqsave();
+        let position = active
+            .iter()
+            .position(|range| *range == reserved)
+            .expect("active range reservation missing");
+        active.swap_remove(position);
+        drop(active);
+        self.waiters.notify_all();
+        self.asynchronous.notify_all();
     }
 }
 
@@ -84,14 +125,18 @@ pub(super) struct RangeGuard<'a> {
 
 impl Drop for RangeGuard<'_> {
     fn drop(&mut self) {
-        let mut active = self.ranges.active.lock_irqsave();
-        let position = active
-            .iter()
-            .position(|range| *range == self.reserved)
-            .expect("active range reservation missing");
-        active.swap_remove(position);
-        drop(active);
-        self.ranges.waiters.notify_all();
+        self.ranges.release(self.reserved)
+    }
+}
+
+/// Completion-owned reservation for a submitted asynchronous request.
+pub(super) struct OwnedRange {
+    ranges: Arc<RangeLocks>,
+    reserved: FrameRange,
+}
+impl Drop for OwnedRange {
+    fn drop(&mut self) {
+        self.ranges.release(self.reserved)
     }
 }
 

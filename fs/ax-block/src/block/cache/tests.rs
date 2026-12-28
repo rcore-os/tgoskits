@@ -1179,3 +1179,67 @@ fn cache_drop_cleanup_skips_a_contended_registry_lock() {
 
     cached.unregister_while_registry_locked_for_test();
 }
+
+#[test]
+fn async_direct_write_preserves_dirty_data_and_excludes_overlap_until_completion() {
+    use core::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::{AsyncBlockIo, BlockFuture};
+
+    struct Writeback(RecordingDevice);
+    impl AsyncBlockIo for Writeback {
+        fn read<'a>(&'a self, _: u64, _: &'a mut [u8]) -> BlockFuture<'a> {
+            panic!("unexpected read")
+        }
+        fn write<'a>(&'a self, lba: u64, data: &'a [u8]) -> BlockFuture<'a> {
+            Box::pin(async move { self.0.clone().write_block(lba, data) })
+        }
+        fn flush(&self) -> BlockFuture<'_> {
+            panic!("unexpected flush")
+        }
+    }
+    crate::os::task::install_test_runtime_ops();
+    let (mut dev, state) = RecordingDevice::new(32, 512);
+    let writeback = Writeback(dev.clone());
+    let cache = BlockAddressSpace::new(FolioGeometry::new(512).unwrap());
+    cache.write_buffered(&mut dev, 0, 1, &[1; 512]).unwrap();
+    cache.write_buffered(&mut dev, 2, 1, &[2; 512]).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let range = Some((0, 1));
+    let reserved = match Box::pin(cache.reserve_async(range)).as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(guards)) => Arc::new(guards),
+        _ => panic!("uncontended range"),
+    };
+    state.lock().unwrap().fail_writes = true;
+    let prepare = || Box::pin(cache.prepare_async(&writeback, range, true));
+    assert_eq!(
+        prepare().as_mut().poll(&mut cx),
+        Poll::Ready(Err(BlockError::Io))
+    );
+    assert!(cache.has_dirty());
+    state.lock().unwrap().fail_writes = false;
+    assert_eq!(prepare().as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+    assert!(!cache.has_dirty());
+    assert_eq!(&state.lock().unwrap().storage[1024..1536], &[2; 512]);
+    let hardware = reserved.clone();
+    drop(reserved);
+    let mut waiting = Box::pin(cache.reserve_async(range));
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        Box::pin(cache.reserve_async(Some((8, 1))))
+            .as_mut()
+            .poll(&mut cx)
+            .is_ready()
+    );
+    dev.write_block(0, &[3; 512]).unwrap();
+    drop(hardware);
+    assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    let mut data = [0; 512];
+    cache
+        .read_buffered(&mut dev, None, 0, 1, &mut data)
+        .unwrap();
+    assert_eq!(data, [3; 512]);
+}

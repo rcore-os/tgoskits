@@ -236,6 +236,52 @@ impl File {
         })
     }
 
+    /// Opens an asynchronous file without holding the current context lock.
+    pub async fn open_async(path: &str, opts: &OpenOptions) -> VfsResult<Self> {
+        let context = current_fs_context().lock().clone();
+        let inner = opts
+            .to_core()
+            .open_async(&context, path)
+            .await?
+            .into_file()?;
+        Ok(Self { inner })
+    }
+
+    /// Reads at the cursor and advances by the successful count.
+    pub async fn read_async(&mut self, buf: &mut [u8]) -> VfsResult<usize> {
+        self.inner.read_async(buf).await
+    }
+
+    /// Reads without moving the cursor.
+    pub async fn read_at_async(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
+        self.inner.read_at_async(buf, offset).await
+    }
+
+    /// Writes at the cursor or appends if requested at open.
+    pub async fn write_async(&mut self, buf: &[u8]) -> VfsResult<usize> {
+        self.inner.write_async(buf).await
+    }
+
+    /// Writes without moving the cursor.
+    pub async fn write_at_async(&self, offset: u64, buf: &[u8]) -> VfsResult<usize> {
+        self.inner.write_at_async(buf, offset).await
+    }
+
+    /// Synchronizes data and metadata.
+    pub async fn flush_async(&self) -> VfsResult {
+        self.inner.sync_async(false).await
+    }
+
+    /// Truncates or extends the open file.
+    pub async fn truncate_async(&self, size: u64) -> VfsResult {
+        self.inner.set_len_async(size).await
+    }
+
+    /// Returns attributes of the retained file.
+    pub async fn get_attr_async(&self) -> VfsResult<FileAttr> {
+        self.inner.location().metadata_async().await
+    }
+
     /// Truncates or extends the file to `size` bytes.
     pub fn truncate(&self, size: u64) -> VfsResult {
         self.inner.set_len(size)?;
@@ -365,6 +411,17 @@ impl Directory {
     /// flag causes [`VfsError::InvalidInput`]. The directory's entries are
     /// materialized into the returned handle.
     pub fn open_dir(path: &str, opts: &OpenOptions) -> VfsResult<Self> {
+        Self::validate_options(opts)?;
+        let context = current_fs_context().lock().clone();
+        let mut options = opts.to_core();
+        options.directory(true);
+        match options.open(&context, path)? {
+            OpenResult::Dir(pin) => Self::from_pinned(pin),
+            OpenResult::File(_) => Err(VfsError::NotADirectory),
+        }
+    }
+
+    fn validate_options(opts: &OpenOptions) -> VfsResult {
         if !opts.read
             || opts.write
             || opts.append
@@ -374,13 +431,60 @@ impl Directory {
         {
             return Err(VfsError::InvalidInput);
         }
+        Ok(())
+    }
+
+    /// Materializes one directory using the backend's continuation cookies.
+    pub async fn open_dir_async(path: &str, opts: &OpenOptions) -> VfsResult<Self> {
+        Self::validate_options(opts)?;
         let context = current_fs_context().lock().clone();
-        let mut options = opts.to_core();
-        options.directory(true);
-        match options.open(&context, path)? {
-            OpenResult::Dir(pin) => Self::from_pinned(pin),
-            OpenResult::File(_) => Err(VfsError::NotADirectory),
+        let OpenResult::Dir(location) = opts
+            .to_core()
+            .directory(true)
+            .open_async(&context, path)
+            .await?
+        else {
+            return Err(VfsError::NotADirectory);
+        };
+        let mut cursor = axfs_ng_vfs::DirectoryCursor::START;
+        let mut entries = Vec::new();
+        loop {
+            let start = cursor;
+            let mut invalid = false;
+            let count = location
+                .read_dir_async(
+                    start,
+                    &mut |name: &[u8], ino, ty, next: axfs_ng_vfs::DirectoryCursor| {
+                        let Ok(name) = core::str::from_utf8(name) else {
+                            invalid = true;
+                            return false;
+                        };
+                        entries.push(DirEntry {
+                            name: name.into(),
+                            ty,
+                            ino,
+                            next_offset: next.offset(),
+                        });
+                        cursor = next;
+                        true
+                    },
+                )
+                .await?;
+            if invalid {
+                return Err(VfsError::InvalidData);
+            }
+            if count == 0 {
+                break;
+            }
+            if start == cursor {
+                return Err(VfsError::Io);
+            }
         }
+        Ok(Self {
+            location,
+            entries,
+            cursor: 0,
+        })
     }
 
     pub(crate) fn from_pinned(location: PinnedLocation) -> VfsResult<Self> {

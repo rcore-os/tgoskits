@@ -229,6 +229,60 @@ pub trait NamespaceDirMutOps: Send + Sync {
             VfsError::OperationNotSupported,
         )
     }
+    /// Commit a reserved create without re-entering the namespace.
+    fn create_async<'a>(
+        &'a self,
+        _slot: &'a CanonicalSlot<'a>,
+        _spec: CreateSpec<'a>,
+        _attr: CreateAttr,
+    ) -> crate::NamespaceFuture<'a, InstallEffect> {
+        alloc::boxed::Box::pin(async move {
+            NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::OperationNotSupported)
+        })
+    }
+
+    /// Commit a reserved link without re-entering the namespace.
+    fn link_async<'a>(
+        &'a self,
+        _slot: &'a CanonicalSlot<'a>,
+        _source: &'a DirEntry,
+    ) -> crate::NamespaceFuture<'a, InstallEffect> {
+        alloc::boxed::Box::pin(async move {
+            NamespaceOutcome::rejected(InstallEffect::Unchanged, VfsError::OperationNotSupported)
+        })
+    }
+
+    /// Commit a reserved unlink without re-entering the namespace.
+    fn unlink_async<'a>(
+        &'a self,
+        _slot: &'a CanonicalSlot<'a>,
+    ) -> crate::NamespaceFuture<'a, RemoveEffect> {
+        alloc::boxed::Box::pin(async move {
+            NamespaceOutcome::rejected(RemoveEffect::Unchanged, VfsError::OperationNotSupported)
+        })
+    }
+
+    /// Commit a reserved rename without re-entering the namespace.
+    fn rename_async<'a>(
+        &'a self,
+        _source: &'a CanonicalSlot<'a>,
+        target: &'a CanonicalSlot<'a>,
+        _options: RenameOptions,
+    ) -> crate::NamespaceFuture<'a, RenameEffect> {
+        alloc::boxed::Box::pin(async move {
+            NamespaceOutcome::rejected(
+                RenameEffect {
+                    source: SlotAfter::Source,
+                    target: if target.entry().is_some() {
+                        SlotAfter::Target
+                    } else {
+                        SlotAfter::Absent
+                    },
+                },
+                VfsError::OperationNotSupported,
+            )
+        })
+    }
 }
 
 impl DirNode {
@@ -239,6 +293,10 @@ impl DirNode {
     /// still resolves. The transaction must still select and validate its slot.
     pub fn prepare_namespace_lookup(&self, name: &str) -> VfsResult<()> {
         let name = ValidatedName::parse(name)?;
+        if self.pending.active() {
+            self.filesystem()
+                .wait_namespace(alloc::boxed::Box::pin(self.wait_available()))?;
+        }
         self.ops.prepare_namespace_lookup(name)
     }
 
@@ -306,6 +364,7 @@ impl DirNode {
         key: &NameKey,
         policy: NamespaceLookupPolicy,
     ) -> VfsResult<DirEntry> {
+        self.ensure_available()?;
         let (hit, generation) =
             self.lookup_transaction_cache(key.as_str(), policy.retains_identity())?;
         if let Some(entry) = hit {
@@ -497,21 +556,7 @@ impl DirNode {
             }
             let _admission = authorize()?;
             let mut outcome = commit(self.ops.namespace_mut_ops()?, txn, &slot);
-            match &outcome.effect {
-                InstallEffect::Installed(entry) if slot.is_fresh_binding(entry) => {
-                    slot.publish(txn, Some(entry.clone()), false);
-                }
-                InstallEffect::Installed(_) | InstallEffect::Indeterminate => {
-                    slot.publish(txn, None, true);
-                    let retired = mem::replace(&mut outcome.effect, InstallEffect::Indeterminate);
-                    txn.defer(move || drop(retired));
-                    outcome.status = Err(VfsError::Io);
-                }
-                InstallEffect::Unchanged if outcome.status.is_ok() => {
-                    outcome.status = Err(VfsError::Io);
-                }
-                InstallEffect::Unchanged => {}
-            }
+            publish_install(txn, &slot, &mut outcome);
             Ok(outcome)
         };
         run().unwrap_or_else(|err| NamespaceOutcome::rejected(InstallEffect::Unchanged, err))
@@ -551,30 +596,7 @@ impl DirNode {
             let _admission = authorize(entry)?;
             let _change = entry.begin_name_change()?;
             let mut outcome = self.ops.namespace_mut_ops()?.unlink_in(txn, &slot);
-            match &outcome.effect {
-                RemoveEffect::Removed => {
-                    entry.disconnect();
-                    slot.publish(txn, None, false);
-                    retire_directory(txn, entry);
-                }
-                RemoveEffect::Revealed(next) if slot.is_fresh_binding(next) => {
-                    entry.disconnect();
-                    slot.publish(txn, Some(next.clone()), false);
-                    retire_directory(txn, entry);
-                }
-                RemoveEffect::Indeterminate | RemoveEffect::Revealed(_) => {
-                    entry.end_binding(true);
-                    slot.publish(txn, None, true);
-                    retire_directory(txn, entry);
-                    let retired = mem::replace(&mut outcome.effect, RemoveEffect::Indeterminate);
-                    txn.access().defer_drop(retired);
-                    outcome.status = Err(VfsError::Io);
-                }
-                RemoveEffect::Unchanged if outcome.status.is_ok() => {
-                    outcome.status = Err(VfsError::Io);
-                }
-                RemoveEffect::Unchanged => {}
-            }
+            publish_remove(txn, &slot, entry, &mut outcome);
             Ok(outcome)
         };
         run().unwrap_or_else(|err| NamespaceOutcome::rejected(RemoveEffect::Unchanged, err))
@@ -605,28 +627,9 @@ impl DirNode {
     ) -> VfsResult<NamespaceOutcome<RenameEffect>> {
         let source = self.select_slot(txn.access(), source)?;
         let target = destination.0.select_slot(txn.access(), destination.1)?;
-        if !ptr::addr_eq(source.parent.filesystem(), target.parent.filesystem()) {
-            return Err(VfsError::CrossesDevices);
-        }
+        let no_op = check_rename(&source, &target, options)?;
         let from = source.entry.as_ref().ok_or(VfsError::NotFound)?;
         let to = target.entry.as_ref();
-        if options.no_replace() && to.is_some() {
-            return Err(VfsError::AlreadyExists);
-        }
-        if options.exchange() && to.is_none() {
-            return Err(VfsError::NotFound);
-        }
-        let no_op = !options.whiteout()
-            && to.is_some_and(|to| {
-                if from.ptr_eq(to) {
-                    source.spelling == target.spelling || options.exchange()
-                } else {
-                    !options.exchange()
-                        && !from.is_dir()
-                        && !to.is_dir()
-                        && from.inode() == to.inode()
-                }
-            });
         let _admission = authorize(from, to, no_op)?;
         if no_op {
             return Ok(NamespaceOutcome::committed(RenameEffect {
@@ -808,3 +811,86 @@ fn retire_directory(txn: &mut NamespaceWrite<'_>, entry: &DirEntry) {
         }
     });
 }
+
+fn publish_install(
+    txn: &mut NamespaceWrite<'_>,
+    slot: &CanonicalSlot<'_>,
+    outcome: &mut NamespaceOutcome<InstallEffect>,
+) {
+    match &outcome.effect {
+        InstallEffect::Installed(entry) if slot.is_fresh_binding(entry) => {
+            slot.publish(txn, Some(entry.clone()), false);
+        }
+        InstallEffect::Installed(_) | InstallEffect::Indeterminate => {
+            slot.publish(txn, None, true);
+            let retired = mem::replace(&mut outcome.effect, InstallEffect::Indeterminate);
+            txn.defer(move || drop(retired));
+            outcome.status = Err(VfsError::Io);
+        }
+        InstallEffect::Unchanged if outcome.status.is_ok() => {
+            outcome.status = Err(VfsError::Io);
+        }
+        InstallEffect::Unchanged => {}
+    }
+}
+
+fn publish_remove(
+    txn: &mut NamespaceWrite<'_>,
+    slot: &CanonicalSlot<'_>,
+    entry: &DirEntry,
+    outcome: &mut NamespaceOutcome<RemoveEffect>,
+) {
+    match &outcome.effect {
+        RemoveEffect::Removed => {
+            entry.disconnect();
+            slot.publish(txn, None, false);
+            retire_directory(txn, entry);
+        }
+        RemoveEffect::Revealed(next) if slot.is_fresh_binding(next) => {
+            entry.disconnect();
+            slot.publish(txn, Some(next.clone()), false);
+            retire_directory(txn, entry);
+        }
+        RemoveEffect::Indeterminate | RemoveEffect::Revealed(_) => {
+            entry.end_binding(true);
+            slot.publish(txn, None, true);
+            retire_directory(txn, entry);
+            let retired = mem::replace(&mut outcome.effect, RemoveEffect::Indeterminate);
+            txn.access().defer_drop(retired);
+            outcome.status = Err(VfsError::Io);
+        }
+        RemoveEffect::Unchanged if outcome.status.is_ok() => {
+            outcome.status = Err(VfsError::Io);
+        }
+        RemoveEffect::Unchanged => {}
+    }
+}
+
+fn check_rename(
+    source: &CanonicalSlot<'_>,
+    target: &CanonicalSlot<'_>,
+    options: RenameOptions,
+) -> VfsResult<bool> {
+    if !ptr::addr_eq(source.parent.filesystem(), target.parent.filesystem()) {
+        return Err(VfsError::CrossesDevices);
+    }
+    let from = source.entry.as_ref().ok_or(VfsError::NotFound)?;
+    let to = target.entry.as_ref();
+    if options.no_replace() && to.is_some() {
+        return Err(VfsError::AlreadyExists);
+    }
+    if options.exchange() && to.is_none() {
+        return Err(VfsError::NotFound);
+    }
+    let no_op = !options.whiteout()
+        && to.is_some_and(|to| {
+            if from.ptr_eq(to) {
+                source.spelling == target.spelling || options.exchange()
+            } else {
+                !options.exchange() && !from.is_dir() && !to.is_dir() && from.inode() == to.inode()
+            }
+        });
+    Ok(no_op)
+}
+
+mod asynchronous;

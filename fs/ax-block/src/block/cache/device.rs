@@ -17,7 +17,13 @@ use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::address_space::{BlockAddressSpace, FolioGeometry};
-use crate::{BlockError, BlockResult, block::BlockDevice, os::sync::Mutex};
+use crate::{
+    BlockError, BlockResult,
+    block::{
+        AsyncBlockIo, BlockDevice, BlockFuture, NativeHandleBlockDevice, asynchronous::NativeIo,
+    },
+    os::sync::Mutex,
+};
 
 /// The shared per-device cache tree and its global-writeback endpoint.
 ///
@@ -109,6 +115,7 @@ pub(crate) struct BufferedBlockDevice<T: BlockDevice> {
     /// Separate physical cache endpoint; ordinary data stays on `inner`.
     writeback: Box<dyn BlockDevice>,
     shared: Arc<BlockCacheShared>,
+    endpoints: Option<(NativeHandleBlockDevice, NativeHandleBlockDevice)>,
 }
 
 impl<T: BlockDevice> BufferedBlockDevice<T> {
@@ -136,7 +143,16 @@ impl<T: BlockDevice> BufferedBlockDevice<T> {
             inner,
             writeback,
             shared,
+            endpoints: None,
         })
+    }
+
+    pub(crate) fn with_async_endpoints(
+        mut self,
+        endpoints: Option<(NativeHandleBlockDevice, NativeHandleBlockDevice)>,
+    ) -> Self {
+        self.endpoints = endpoints;
+        self
     }
 
     /// Writes back every dirty slot, then issues the device flush barrier
@@ -175,6 +191,15 @@ impl<T: BlockDevice> BufferedBlockDevice<T> {
 }
 
 impl<T: BlockDevice> BlockDevice for BufferedBlockDevice<T> {
+    fn async_io(&self) -> Option<Arc<dyn AsyncBlockIo>> {
+        let (inner, writeback) = self.endpoints.clone()?;
+        Some(Arc::new(CachedIo {
+            inner,
+            writeback,
+            shared: self.shared.clone(),
+        }))
+    }
+
     #[cfg(feature = "write-zeroes")]
     fn write_zeroes(&mut self, ranges: &[crate::block::BlockRegion]) -> BlockResult<()> {
         self.shared
@@ -191,6 +216,7 @@ impl<T: BlockDevice> BlockDevice for BufferedBlockDevice<T> {
             inner,
             writeback,
             shared: Arc::clone(&self.shared),
+            endpoints: self.endpoints.clone(),
         }))
     }
     fn name(&self) -> &str {
@@ -293,5 +319,77 @@ impl<T: BlockDevice> Drop for BufferedBlockDevice<T> {
             error!("failed to flush block cache while dropping device: {error:?}");
             super::registry::retain_failed_writeback(&self.shared);
         }
+    }
+}
+
+struct CachedIo {
+    inner: NativeHandleBlockDevice,
+    writeback: NativeHandleBlockDevice,
+    shared: Arc<BlockCacheShared>,
+}
+
+impl AsyncBlockIo for CachedIo {
+    fn read<'a>(&'a self, lba: u64, out: &'a mut [u8]) -> BlockFuture<'a> {
+        Box::pin(async move {
+            if out.is_empty() {
+                return Ok(());
+            }
+            self.prepare(Some((lba, out.len())), false)
+                .await?
+                .read(lba, out)
+                .await
+        })
+    }
+    fn write<'a>(&'a self, lba: u64, data: &'a [u8]) -> BlockFuture<'a> {
+        Box::pin(async move {
+            if data.is_empty() {
+                return Ok(());
+            }
+            self.prepare(Some((lba, data.len())), true)
+                .await?
+                .write(lba, data)
+                .await
+        })
+    }
+    fn flush(&self) -> BlockFuture<'_> {
+        Box::pin(async move {
+            self.prepare(None, false).await?.flush().await?;
+            super::registry::release_successful_writeback(&self.shared);
+            Ok(())
+        })
+    }
+}
+
+impl CachedIo {
+    async fn prepare(
+        &self,
+        request: Option<(u64, usize)>,
+        invalidate: bool,
+    ) -> BlockResult<NativeIo> {
+        let range = if let Some((first, bytes)) = request {
+            let size = self.shared.state.geometry().block_size();
+            let count = (bytes / size) as u64;
+            if !bytes.is_multiple_of(size)
+                || first
+                    .checked_add(count)
+                    .is_none_or(|end| end > self.inner.num_blocks())
+            {
+                return Err(BlockError::InvalidRequest);
+            }
+            Some((first, count))
+        } else {
+            None
+        };
+        let reserved = self.shared.state.reserve_async(range).await?;
+        // Keep the registry entry and both exclusions until terminal device
+        // completion even when the waiting task drops its future.
+        let occupancy = self.inner.io_owner()?.request_flush()?;
+        let retention = Arc::new((reserved, self.shared.clone(), occupancy));
+        let writeback = NativeIo::retained(self.writeback.clone(), retention.clone());
+        self.shared
+            .state
+            .prepare_async(&writeback, range, invalidate)
+            .await?;
+        Ok(NativeIo::retained(self.inner.clone(), retention))
     }
 }

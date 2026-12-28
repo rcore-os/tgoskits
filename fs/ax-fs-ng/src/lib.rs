@@ -65,6 +65,9 @@ pub mod vfs {
     /// Create a filesystem from a native block runtime handle.
     #[cfg(feature = "native-block")]
     pub use crate::fs::new_from_handle as new_filesystem_from_handle;
+    /// Opens a native block volume using asynchronous filesystem operations.
+    #[cfg(feature = "native-block")]
+    pub use crate::fs::new_from_handle_async as new_filesystem_from_handle_async;
     pub use crate::highlevel::*;
 }
 
@@ -134,4 +137,18 @@ fn prepare_shutdown() -> VfsResult<()> {
     #[cfg(feature = "vfs")]
     highlevel::sync_all_cached_files(false)?;
     Ok(())
+}
+
+// Shared state machines specialize away all suspension points for synchronous
+// callers. A Pending result would mean a new wait was added to the wrong path.
+fn synchronous<F: core::future::Future>(operation: F) -> F::Output {
+    use core::task::{Context, Poll, Waker};
+    let mut operation = core::pin::pin!(operation);
+    match operation
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(output) => output,
+        Poll::Pending => unreachable!("synchronous operation suspended"),
+    }
 }

@@ -20,7 +20,10 @@
 //!
 //! # Deviations from Linux (recorded deliberately)
 //!
-//! * Calls remain synchronous, but independent endpoints can progress in
+//! * Async endpoints reserve the same frames as synchronous consumers, drain
+//!   dirty runs, then invalidate before a direct write. The device keeps
+//!   these reservations until completion even after cancellation.
+//! * Independent endpoints can progress in
 //!   parallel. A short index lock pins entries; each folio owns I/O and data
 //!   exclusion. Immutable writeback snapshots permit concurrent redirty.
 //! * Resident and in-flight frames share a 1024-frame budget. With no spare
