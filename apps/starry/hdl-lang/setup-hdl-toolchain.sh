@@ -47,7 +47,7 @@ if [[ "${INSTALL_SYSTEM_DEPS:-1}" = 1 ]] && command -v apt-get >/dev/null 2>&1; 
 fi
 
 # ------------------------------------------------------------------- verilator
-if verilator --version 2>/dev/null | grep -q "5.008"; then
+if verilator --version 2>/dev/null | grep "5.008" >/dev/null; then
   echo "verilator 5.008 present — skip"
 else
   log "build verilator $VERILATOR_TAG"
@@ -56,7 +56,7 @@ else
 fi
 
 # -------------------------------------------------------------------- iverilog
-if command -v iverilog >/dev/null 2>&1 && iverilog -V 2>&1 | grep -qE "version 12"; then
+if command -v iverilog >/dev/null 2>&1 && iverilog -V 2>&1 | grep -E "version 12" >/dev/null; then
   echo "iverilog 12 present — skip"
 else
   log "build iverilog $IVERILOG_TAG"
@@ -65,7 +65,7 @@ else
 fi
 
 # ----------------------------------------------------------------------- yosys
-if yosys -V 2>/dev/null | grep -q "0.58"; then
+if yosys -V 2>/dev/null | grep "0.58" >/dev/null; then
   echo "yosys 0.58 present — skip"
 else
   log "build yosys $YOSYS_TAG (with bundled abc)"
@@ -74,7 +74,7 @@ else
 fi
 
 # ------------------------------------------------------------------------- bsc
-if [ -x "$BSC_DIR/bin/bsc" ] && "$BSC_DIR/bin/bsc" -v 2>&1 | grep -q "$BSC_VER"; then
+if [ -x "$BSC_DIR/bin/bsc" ] && "$BSC_DIR/bin/bsc" -v 2>&1 | grep "$BSC_VER" >/dev/null; then
   echo "bsc $BSC_VER present — skip"
 else
   log "install bsc $BSC_VER (prebuilt release tarball)"
@@ -100,11 +100,11 @@ done
 
 # ------------------------------------------------------------------------ verify
 log "verify pinned versions"
-verilator --version | head -1
+verilator --version | sed -n '1p'
 iverilog -V 2>&1 | sed -n '1p'
-yosys -V | head -1
-"$BSC_DIR/bin/bsc" -v 2>&1 | head -1
-for a in $MUSL_ARCHES; do printf '%s g++: ' "$a"; "$MUSL_ROOT/${a}-linux-musl-cross/bin/${a}-linux-musl-g++" --version | head -1; done
+yosys -V | sed -n '1p'
+"$BSC_DIR/bin/bsc" -v 2>&1 | sed -n '1p'
+for a in $MUSL_ARCHES; do printf '%s g++: ' "$a"; "$MUSL_ROOT/${a}-linux-musl-cross/bin/${a}-linux-musl-g++" --version | sed -n '1p'; done
 for a in aarch64 riscv64 loongarch64; do printf 'qemu-%s-static: ' "$a"; command -v "qemu-${a}-static" || echo MISSING; done
 echo
 echo "HDL toolchain ready. Now:  cargo xtask starry app qemu -t hdl-lang --arch riscv64"

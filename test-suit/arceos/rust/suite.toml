@@ -21,6 +21,12 @@ run_order = [
 [batches.general]
 
 [[batches.general.tests]]
+id = "atomic64"
+name = "64-bit atomic operations under timer preemption"
+entry = "crate::atomic64::run"
+category = "atomic"
+
+[[batches.general.tests]]
 id = "cpu-capacity"
 name = "published CPU capacity across online CPUs"
 entry = "crate::cpu_capacity::run"

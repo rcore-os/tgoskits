@@ -159,6 +159,13 @@ pub(crate) fn build_c_app(
         if archived { "built" } else { "reused" },
         if linked { "built" } else { "reused" }
     );
+    crate::build::post_build::run_for_cargo(
+        &cargo,
+        workspace_root,
+        &elf_path,
+        &input.app_name,
+        workspace.target_dir(),
+    )?;
     Ok(ArceosCBuildOutput { elf_path })
 }
 

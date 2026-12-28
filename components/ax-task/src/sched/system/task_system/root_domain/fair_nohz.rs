@@ -1,6 +1,6 @@
 //! Root-domain Fair NOHZ idle-load-balancer ownership.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use ax_atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 

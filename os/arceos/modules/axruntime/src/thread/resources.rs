@@ -1,11 +1,11 @@
 use alloc::boxed::Box;
-#[cfg(feature = "paging")]
-use core::sync::atomic::{AtomicPtr, Ordering};
 use core::{
     alloc::Layout,
     ptr::{self, NonNull},
 };
 
+#[cfg(feature = "paging")]
+use ax_atomic::{AtomicPtr, Ordering};
 use ax_task::runtime::{
     RuntimeHandleResult, RuntimeStatus,
     resource::{StackHandle, StackRequest, TlsHandle},

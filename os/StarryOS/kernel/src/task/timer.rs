@@ -4,10 +4,9 @@ use alloc::{
     borrow::ToOwned,
     sync::{Arc, Weak},
 };
-use core::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{time::Duration};
+use ax_atomic::{AtomicU64, Ordering};
+
 
 use ax_lazyinit::LazyLock;
 use ax_runtime::hal::time::{NANOS_PER_SEC, TimeValue, monotonic_time_nanos};

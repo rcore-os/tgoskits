@@ -6,9 +6,9 @@ use core::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::atomic::AtomicUsize,
 };
 
+use ax_atomic::AtomicUsize;
 use trait_ffi::def_extern_trait;
 
 #[cfg(feature = "context")]

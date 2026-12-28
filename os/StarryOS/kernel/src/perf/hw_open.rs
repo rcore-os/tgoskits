@@ -1,7 +1,7 @@
 //! Validation and resource construction for ARM PMUv3 `perf_event_open`.
 
 use alloc::sync::Arc;
-use core::sync::atomic::AtomicBool;
+use ax_atomic::AtomicBool;
 
 use axpoll_set::PollSet;
 use kbpf_basic::linux_bpf::{perf_event_attr, perf_hw_id, perf_type_id};
@@ -228,9 +228,9 @@ pub(super) fn perf_event_open_hw(
             read: Arc::new(SamplingReadState {
                 loss: Arc::new(sampling::LossState::new()),
                 sample_count: Arc::new(sampling::SamplingCount::new()),
-                enabled_at_ns: core::sync::atomic::AtomicU64::new(0),
-                time_enabled_ns: core::sync::atomic::AtomicU64::new(0),
-                time_running_ns: core::sync::atomic::AtomicU64::new(0),
+                enabled_at_ns: ax_atomic::AtomicU64::new(0),
+                time_enabled_ns: ax_atomic::AtomicU64::new(0),
+                time_running_ns: ax_atomic::AtomicU64::new(0),
             }),
         }
     });

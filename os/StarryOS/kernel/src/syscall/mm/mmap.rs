@@ -164,7 +164,7 @@ pub fn sys_mmap(
     prot: u32,
     flags: u32,
     fd: i32,
-    offset: isize,
+    offset: i64,
 ) -> StarryResult<isize> {
     if length == 0 {
         return Err(StarryError::InvalidInput);
@@ -219,8 +219,8 @@ pub fn sys_mmap(
         // 4 KiB mapping with a huge-page ABI request.
         return Err(StarryError::OperationNotSupported);
     }
-    let offset: usize = offset.try_into().map_err(|_| StarryError::InvalidInput)?;
-    if !offset.is_multiple_of(PAGE_SIZE_4K) {
+    let offset: u64 = offset.try_into().map_err(|_| StarryError::InvalidInput)?;
+    if !offset.is_multiple_of(PAGE_SIZE_4K as u64) {
         return Err(StarryError::InvalidInput);
     }
     if !anonymous && fd < 0 {
@@ -347,7 +347,7 @@ pub fn sys_mmap(
                 if !file_flags.contains(FileFlags::READ) {
                     return Err(StarryError::PermissionDenied);
                 }
-                MappingOperation::new_cow(start, page_size, backend, offset as u64, None, false)?
+                MappingOperation::new_cow(start, page_size, backend, offset, None, false)?
             } else {
                 MappingOperation::new_alloc(start, page_size, "")
             }
@@ -415,12 +415,14 @@ pub fn sys_mmap(
             prot |= 2;
         }
         prot |= 4; // PROT_EXEC
+        #[cfg(not(target_arch = "riscv32"))]
         let path = file.path();
+        #[cfg(not(target_arch = "riscv32"))]
         crate::perf::task::on_mmap_sideband(
             curr.as_thread(),
             start.as_usize(),
             length,
-            offset,
+            offset as usize,
             prot,
             matches!(map_type, MmapFlags::SHARED),
             &path,

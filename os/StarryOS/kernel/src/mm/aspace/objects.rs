@@ -1,12 +1,11 @@
 //! Typed page ownership and reverse-mapping records.
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{
-    any::Any,
-    fmt,
-    hash::{Hash, Hasher},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
-};
+use core::{any::Any, fmt, hash::{Hash, Hasher}};
+use ax_atomic::{AtomicBool, AtomicU8, Ordering};
+
 
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::paging::HugeSplitDeposit;
@@ -19,7 +18,7 @@ pub struct PageId(u64);
 
 impl PageId {
     pub fn allocate() -> Self {
-        static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        static NEXT_ID: ax_atomic::AtomicU64 = ax_atomic::AtomicU64::new(1);
         Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
     }
 
@@ -432,8 +431,8 @@ pub struct PageObject {
     /// Number of installed mapping slots referring to this page.  The frame
     /// lease is released only after the last slot is detached and the registry
     /// drops its own reference.
-    mapping_refs: core::sync::atomic::AtomicU32,
-    writeback_generation: core::sync::atomic::AtomicU64,
+    mapping_refs: ax_atomic::AtomicU32,
+    writeback_generation: ax_atomic::AtomicU64,
     /// Set only after every TLB obligation for the most recently detached
     /// reverse mapping has completed.  An evicting page cannot resume its
     /// cache eviction while this flag is false.
@@ -461,8 +460,8 @@ impl PageObject {
             frame,
             state: AtomicU8::new(PageState::Reserved as u8),
             resident_kind: AtomicU8::new(RssKind::slot_value(resident_kind)),
-            mapping_refs: core::sync::atomic::AtomicU32::new(0),
-            writeback_generation: core::sync::atomic::AtomicU64::new(0),
+            mapping_refs: ax_atomic::AtomicU32::new(0),
+            writeback_generation: ax_atomic::AtomicU64::new(0),
             eviction_tlb_ready: AtomicBool::new(false),
             mapping_graph: RawSpinLock::new(()),
             rmap: RmapSet::default(),
@@ -1429,7 +1428,7 @@ impl MappingSlot {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::AtomicUsize;
+    use ax_atomic::AtomicUsize;
 
     use super::*;
 

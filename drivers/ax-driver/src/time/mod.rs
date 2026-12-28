@@ -1,4 +1,6 @@
+#[cfg(not(target_arch = "riscv32"))]
 use log::{debug, info};
+#[cfg(not(target_arch = "riscv32"))]
 use rdrive::probe::OnProbeError;
 
 #[cfg(target_arch = "x86_64")]
@@ -27,6 +29,7 @@ mod starfive;
 #[cfg(any(test, target_arch = "riscv64"))]
 mod starfive_decode;
 
+#[cfg(not(target_arch = "riscv32"))]
 fn init_epoch_offset(node_name: &str, unix_timestamp: u64) -> Result<(), OnProbeError> {
     if unix_timestamp == 0 {
         return Err(OnProbeError::other(alloc::format!(

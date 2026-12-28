@@ -104,14 +104,15 @@ class CiImpactTests(unittest.TestCase):
             impact.affected_packages,
             ("arceos-test-suit", "axvisor", "shared", "starryos"),
         )
-        self.assertEqual(
-            set(impact.targets),
-            {
-                f"{os_name}:{arch}"
-                for os_name in ("arceos", "starry", "axvisor")
-                for arch in ci_impact.ARCH_TARGETS
-            },
-        )
+        expected = {
+            f"{os_name}:{arch}"
+            for os_name, arches in ci_impact.CI_IMPACT_ARCHES.items()
+            for arch in arches
+        }
+        self.assertEqual(set(impact.targets), expected)
+        self.assertIn("starry:riscv32", impact.targets)
+        self.assertIn("arceos:riscv32", impact.targets)
+        self.assertNotIn("axvisor:riscv32", impact.targets)
 
     def test_markdown_does_not_expand_a_mixed_code_change(self) -> None:
         impact = ci_impact.analyze_changed_paths(
@@ -133,8 +134,8 @@ class CiImpactTests(unittest.TestCase):
             set(impact.targets),
             {
                 f"{os_name}:{arch}"
-                for os_name in ("arceos", "starry", "axvisor")
-                for arch in ci_impact.ARCH_TARGETS
+                for os_name, arches in ci_impact.CI_IMPACT_ARCHES.items()
+                for arch in arches
             },
         )
 
@@ -151,7 +152,7 @@ class CiImpactTests(unittest.TestCase):
         self.assertEqual(impact.affected_oses, ("axvisor",))
         self.assertEqual(
             impact.targets,
-            tuple(f"axvisor:{arch}" for arch in ci_impact.ARCH_TARGETS),
+            tuple(f"axvisor:{arch}" for arch in ci_impact.CI_IMPACT_ARCHES["axvisor"]),
         )
 
     def test_standalone_crate_does_not_select_an_os(self) -> None:
@@ -208,7 +209,7 @@ class CiImpactTests(unittest.TestCase):
                         {
                             f"{os_name}:{arch}"
                             for os_name in ci_impact.OS_ROOT_PACKAGES
-                            for arch in ci_impact.ARCH_TARGETS
+                            for arch in ci_impact.CI_IMPACT_ARCHES[os_name]
                         },
                     )
                 else:
@@ -293,6 +294,44 @@ class CiImpactTests(unittest.TestCase):
             self.assertEqual(unrelated.input_selections, ())
             self.assertNotIn("axvisor:aarch64", unrelated.targets)
 
+    def test_riscv32_suite_path_routes_to_arceos_riscv32(self) -> None:
+        self.assertEqual(ci_impact.ARCH_TARGETS["riscv32"], "riscv32imac-unknown-none-elf")
+        self.assertEqual(
+            ci_impact._arch_hints(Path("test-suit/arceos/rust/qemu-riscv32.toml")),
+            {"riscv32"},
+        )
+        self.assertEqual(
+            ci_impact._arch_hints(
+                Path("test-suit/arceos/rust/build-riscv32imac-unknown-none-elf.toml")
+            ),
+            {"riscv32"},
+        )
+        impact = ci_impact.analyze_changed_paths(
+            self.workspace_root,
+            [Path("test-suit/arceos/rust/qemu-riscv32.toml")],
+            self.metadata_by_arch,
+        )
+        self.assertFalse(impact.full)
+        self.assertTrue(impact.exclusive)
+        self.assertEqual(
+            impact.test_suite_paths,
+            ("test-suit/arceos/rust/qemu-riscv32.toml",),
+        )
+
+    def test_input_selection_targets_follow_registered_os_arches(self) -> None:
+        self.assertEqual(
+            ci_impact._input_selection_targets("starry:qemu:riscv32"),
+            {"starry:riscv32"},
+        )
+        self.assertEqual(
+            ci_impact._input_selection_targets("arceos:qemu:riscv32"),
+            {"arceos:riscv32"},
+        )
+        self.assertEqual(
+            ci_impact._input_selection_targets("axvisor:qemu:riscv32"),
+            set(),
+        )
+
     def test_os_specific_config_without_arch_hint_selects_all_os_arches(self) -> None:
         impact = ci_impact.analyze_changed_paths(
             self.workspace_root,
@@ -303,7 +342,7 @@ class CiImpactTests(unittest.TestCase):
         self.assertFalse(impact.full)
         self.assertEqual(
             impact.targets,
-            tuple(f"arceos:{arch}" for arch in ci_impact.ARCH_TARGETS),
+            tuple(f"arceos:{arch}" for arch in ci_impact.CI_IMPACT_ARCHES["arceos"]),
         )
 
     def test_deleted_package_manifest_falls_back_to_full(self) -> None:
@@ -354,8 +393,8 @@ class CiImpactTests(unittest.TestCase):
         )
         expected_targets = {
             f"{os_name}:{arch}"
-            for os_name in ("arceos", "starry", "axvisor")
-            for arch in ci_impact.ARCH_TARGETS
+            for os_name, arches in ci_impact.CI_IMPACT_ARCHES.items()
+            for arch in arches
         }
         self.assertEqual(set(metadata_failure.targets), expected_targets)
 

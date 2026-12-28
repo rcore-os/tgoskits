@@ -861,7 +861,10 @@ impl FileBackend {
         if range.is_empty() {
             return None;
         }
-        let local_start = range.start.as_usize().checked_sub(self.0.start.as_usize())?;
+        let local_start = range
+            .start
+            .as_usize()
+            .checked_sub(self.0.start.as_usize())?;
         let local_end = range.end.as_usize().checked_sub(self.0.start.as_usize())?;
         let start_pn_u64 =
             u64::from(self.0.offset_page).checked_add((local_start / PAGE_SIZE_4K) as u64)?;
@@ -1333,14 +1336,14 @@ impl MappingOperation {
         start: VirtAddr,
         cache: CachedFile,
         flags: FileFlags,
-        offset: usize,
+        offset: u64,
         shared: bool,
     ) -> StarryResult<Self> {
-        if !offset.is_multiple_of(PAGE_SIZE_4K) {
+        if !offset.is_multiple_of(PAGE_SIZE_4K as u64) {
             return Err(StarryError::InvalidInput);
         }
         let offset_page =
-            u32::try_from(offset / PAGE_SIZE_4K).map_err(|_| StarryError::InvalidInput)?;
+            u32::try_from(offset / PAGE_SIZE_4K as u64).map_err(|_| StarryError::InvalidInput)?;
         let mount_use = cache.location().mountpoint().acquire_use()?;
         let page_domain = FilePageDomain::get_or_create(&cache)?;
         let inner = Arc::new(FileBackendInner {

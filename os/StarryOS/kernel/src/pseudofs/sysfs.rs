@@ -102,11 +102,21 @@ fn gpu_identity() -> Option<GpuIdentity> {
         .map(|(_, identity)| identity)
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn card_present() -> bool {
     crate::compat::drm::device().is_some_and(|d| d.primary_minor_index().is_some())
 }
+#[cfg(target_arch = "riscv32")]
+fn card_present() -> bool {
+    false
+}
+#[cfg(not(target_arch = "riscv32"))]
 fn gpu_present() -> bool {
     crate::compat::drm::device().is_some_and(|d| d.render_minor_index().is_some())
+}
+#[cfg(target_arch = "riscv32")]
+fn gpu_present() -> bool {
+    ax_graphics::has_gpu()
 }
 
 fn framebuffer_present() -> bool {
@@ -687,7 +697,11 @@ fn cpu_directory(fs: Arc<SimpleFs>, cpu: usize) -> DirMaker {
             })
         }),
     );
+    #[cfg(not(target_arch = "riscv32"))]
     let mut identification = DirSchema::new();
+    #[cfg(target_arch = "riscv32")]
+    let identification = DirSchema::new();
+    #[cfg(not(target_arch = "riscv32"))]
     identification.add(
         "midr_el1",
         sysfs_file(fs.clone(), move || {

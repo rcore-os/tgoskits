@@ -1,7 +1,7 @@
 mod id_map;
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use ax_atomic::{AtomicU64, Ordering};
 
 pub(crate) use id_map::{IdMapExtent, UserIdMap};
 

@@ -1,9 +1,7 @@
 use alloc::string::String;
-use core::{
-    fmt::Write,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{fmt::Write, time::Duration};
+use ax_atomic::{AtomicU64, Ordering};
+
 
 use super::{FCNTL_LOCKS, FLOCK_LOCKS, FLockEntry, FlockEntry, LockState};
 

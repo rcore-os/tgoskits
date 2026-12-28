@@ -11,6 +11,7 @@ license.workspace = true
 host-firmware = ["axplat-dyn/host-firmware"]
 boot-display = ["axplat-dyn/boot-display"]
 smp = [
+    "ax-atomic/smp",
     "axplat-dyn/smp",
     "ax-plat/smp",
 ]
@@ -68,3 +69,12 @@ thiserror.workspace = true
 [build-dependencies]
 ax-config.workspace = true
 quote = { workspace = true }
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+ax-atomic = { workspace = true, features = ["fallback"] }
+
+[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+ax-atomic.workspace = true

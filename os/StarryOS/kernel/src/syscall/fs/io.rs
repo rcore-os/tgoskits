@@ -86,8 +86,8 @@ fn positioned_write_file(file_like: &Arc<dyn FileLike>, offset: IoOffset) -> Sta
 /// Linux io_uring passes an offset directly to the file operations.
 #[derive(Clone, Copy)]
 pub(crate) enum IoOffset {
-    Syscall(__kernel_off_t),
-    IoUring(__kernel_off_t),
+    Syscall(i64),
+    IoUring(i64),
 }
 
 impl IoOffset {
@@ -95,7 +95,7 @@ impl IoOffset {
         Self::Syscall(offset_from_hilo(pos_l, pos_h))
     }
 
-    fn value(self) -> __kernel_off_t {
+    fn value(self) -> i64 {
         match self {
             Self::Syscall(offset) | Self::IoUring(offset) => offset,
         }
@@ -109,15 +109,15 @@ impl IoOffset {
     }
 }
 
-fn offset_from_hilo(pos_l: __kernel_off_t, _pos_h: usize) -> __kernel_off_t {
+pub(crate) fn offset_from_hilo(pos_l: __kernel_off_t, pos_h: usize) -> i64 {
     #[cfg(target_pointer_width = "32")]
     {
-        let offset = ((_pos_h as u64) << 32) | (pos_l as u32 as u64);
-        offset as i64 as __kernel_off_t
+        (((pos_h as u64) << 32) | (pos_l as u32 as u64)) as i64
     }
 
     #[cfg(target_pointer_width = "64")]
     {
+        let _ = pos_h;
         pos_l
     }
 }
@@ -185,7 +185,21 @@ pub fn sys_writev(
     file_like.write(&mut data.as_slice()).map(|n| n as _)
 }
 
+#[cfg(target_pointer_width = "32")]
+fn offset_i64(offset: __kernel_off_t) -> i64 {
+    i64::from(offset)
+}
+
+#[cfg(target_pointer_width = "64")]
+fn offset_i64(offset: __kernel_off_t) -> i64 {
+    offset
+}
+
 pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResult<isize> {
+    lseek_i64(fd, offset_i64(offset), whence).map(|offset| offset as isize)
+}
+
+fn lseek_i64(fd: c_int, offset: i64, whence: c_int) -> StarryResult<i64> {
     debug!("sys_lseek <= {fd} {offset} {whence}");
     let any_file = get_file_like(fd)?;
     let pos = match whence {
@@ -206,11 +220,11 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResu
     // through to ESPIPE.
     if let Ok(f) = File::from_fd(fd) {
         let off = f.inner().seek(pos)?;
-        return Ok(off as _);
+        return Ok(off as i64);
     }
 
     if let Ok(mq) = any_file.clone().downcast_arc::<MqDescriptor>() {
-        return Ok(mq.seek_status(pos)? as _);
+        return Ok(mq.seek_status(pos)? as i64);
     }
 
     if let Ok(d) = any_file.clone().downcast_arc::<Directory>() {
@@ -234,16 +248,34 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResu
         }
         position.cursor = DirectoryCursor::new(new_pos);
         position.read_state = None;
-        return Ok(new_pos as _);
+        return Ok(new_pos as i64);
     }
 
-    Ok(any_file.seek(pos)? as _)
+    Ok(any_file.seek(pos)? as i64)
+}
+
+/// `llseek(2)` for the 32-bit ABI: the 64-bit offset is split across two args
+/// and the resulting position is written back through `result`.
+#[cfg(target_pointer_width = "32")]
+pub fn sys_llseek(
+    current: &UserTaskRef,
+    fd: c_int,
+    offset_high: u32,
+    offset_low: u32,
+    result: *mut i64,
+    whence: c_int,
+) -> StarryResult<isize> {
+    let offset = offset_from_hilo(offset_low as __kernel_off_t, offset_high as usize);
+    let pos = lseek_i64(fd, offset, whence)?;
+    let result = result.nullable().ok_or(StarryError::BadAddress)?;
+    result.vm_write(current, pos)?;
+    Ok(0)
 }
 
 pub fn sys_truncate(
     current: &UserTaskRef,
     path: *const c_char,
-    length: __kernel_off_t,
+    length: i64,
 ) -> StarryResult<isize> {
     let path = vm_load_path_string(current, path)?;
     debug!("sys_truncate <= {path:?} {length}");
@@ -278,7 +310,7 @@ pub fn sys_truncate(
     Ok(0)
 }
 
-pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
+pub fn sys_ftruncate(fd: c_int, length: i64) -> StarryResult<isize> {
     debug!("sys_ftruncate <= {fd} {length}");
     if length < 0 {
         return Err(StarryError::InvalidInput);
@@ -310,12 +342,7 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
     Ok(0)
 }
 
-pub fn sys_fallocate(
-    fd: c_int,
-    mode: u32,
-    offset: __kernel_off_t,
-    len: __kernel_off_t,
-) -> StarryResult<isize> {
+pub fn sys_fallocate(fd: c_int, mode: u32, offset: i64, len: i64) -> StarryResult<isize> {
     debug!("sys_fallocate <= fd: {fd}, mode: {mode}, offset: {offset}, len: {len}");
     // Linux resolves the descriptor before entering vfs_fallocate, but range
     // and mode checks precede write access and inode-type checks after that.
@@ -489,12 +516,7 @@ pub fn sys_sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: u32) -> S
     Ok(0)
 }
 
-pub fn sys_fadvise64(
-    fd: c_int,
-    offset: __kernel_off_t,
-    len: __kernel_off_t,
-    advice: u32,
-) -> StarryResult<isize> {
+pub fn sys_fadvise64(fd: c_int, offset: i64, len: i64, advice: u32) -> StarryResult<isize> {
     debug!("sys_fadvise64 <= fd: {fd}, offset: {offset}, len: {len}, advice: {advice}");
     // Like Linux fdget(), reject path-only descriptors before checking
     // the file type or advice.
@@ -585,10 +607,8 @@ pub fn sys_preadv(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
-    pos_h: usize,
+    offset: i64,
 ) -> StarryResult<isize> {
-    let offset = offset_from_hilo(pos_l, pos_h);
     // preadv (unlike preadv2) does not accept offset=-1; reject negative offsets.
     if offset < 0 {
         return Err(StarryError::InvalidInput);
@@ -601,10 +621,8 @@ pub fn sys_pwritev(
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
-    pos_l: __kernel_off_t,
-    pos_h: usize,
+    offset: i64,
 ) -> StarryResult<isize> {
-    let offset = offset_from_hilo(pos_l, pos_h);
     // pwritev (unlike pwritev2) does not accept offset=-1; reject negative offsets.
     if offset < 0 {
         return Err(StarryError::InvalidInput);
@@ -1260,13 +1278,22 @@ fn io_rwf_flags_validation_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn io_offset_from_hilo_rules_hold_for_test() -> bool {
-    // Test offset_from_hilo function
-    // On 64-bit, offset_from_hilo should return pos_l directly
     let result = offset_from_hilo(1000, 0);
     assert!(result == 1000);
 
-    let neg_result = offset_from_hilo(-1, 0);
-    assert!(neg_result == -1);
+    // On 32-bit, pos_h is the sign extension of pos_l, so (-1, 0) is not -1.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let neg_result = offset_from_hilo(-1, 0);
+        assert!(neg_result == -1);
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(offset_from_hilo(-1, 0), u32::MAX as i64);
+        assert_eq!(offset_from_hilo(0, 1), 1i64 << 32);
+        assert_eq!(offset_from_hilo(-1, -1i32 as usize), -1);
+    }
 
     true
 }

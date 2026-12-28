@@ -32,19 +32,61 @@ fn read_if_matches(path: &Path, expected_sha256: &str) -> Option<Vec<u8>> {
     (sha256_hex(&bytes) == expected_sha256).then_some(bytes)
 }
 
+/// Mirrors for a pinned raw GitHub blob, primary first.
+fn mirror_urls(url: &str) -> Vec<String> {
+    let mut urls = vec![url.to_string()];
+    if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
+        let mut parts = rest.splitn(4, '/');
+        if let (Some(owner), Some(repo), Some(commit), Some(path)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            urls.push(format!(
+                "https://cdn.jsdelivr.net/gh/{owner}/{repo}@{commit}/{path}"
+            ));
+        }
+    }
+    urls
+}
+
 /// Download a blob from the pinned upstream commit and verify its digest.
-fn download(url: &str, sha256: &str) -> Vec<u8> {
-    let mut resp = ureq::get(url)
-        .call()
-        .unwrap_or_else(|e| panic!("failed to GET {url}: {e}"));
-    let bytes = resp
-        .body_mut()
-        .read_to_vec()
-        .unwrap_or_else(|e| panic!("failed to read body of {url}: {e}"));
+fn download(url: &str, sha256: &str, name: &str) -> Vec<u8> {
+    let urls = mirror_urls(url);
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 1;
+    let bytes = loop {
+        let mut last_err = None;
+        let mut bytes = None;
+        for url in &urls {
+            match ureq::get(url)
+                .call()
+                .and_then(|mut resp| resp.body_mut().read_to_vec())
+            {
+                Ok(body) => {
+                    bytes = Some(body);
+                    break;
+                }
+                Err(e) => last_err = Some((url.as_str(), e)),
+            }
+        }
+        if let Some(bytes) = bytes {
+            break bytes;
+        }
+        let (url, e) = last_err.expect("at least one firmware mirror URL");
+        if attempt < ATTEMPTS {
+            eprintln!(
+                "firmware {name}: attempt {attempt}/{ATTEMPTS} failed: {e} (last {url}); retrying"
+            );
+            std::thread::sleep(std::time::Duration::from_secs(1 << (attempt - 1)));
+            attempt += 1;
+        } else {
+            panic!("failed to GET firmware {name} after {ATTEMPTS} attempts: {e} (last {url})");
+        }
+    };
     let actual = sha256_hex(&bytes);
     assert!(
         actual == sha256,
-        "firmware sha256 mismatch: expected {sha256}, got {actual} (from {url})"
+        "firmware {name} sha256 mismatch: expected {sha256}, got {actual} (from pinned upstream \
+         mirror)"
     );
     bytes
 }
@@ -81,7 +123,7 @@ fn main() {
             .as_ref()
             .and_then(|d| read_if_matches(&d.join(name), sha256))
             .or_else(|| read_if_matches(&in_tree.join(name), sha256))
-            .unwrap_or_else(|| download(&format!("{base_url}/{remote_path}"), sha256));
+            .unwrap_or_else(|| download(&format!("{base_url}/{remote_path}"), sha256, name));
 
         std::fs::write(&dest, &bytes)
             .unwrap_or_else(|e| panic!("failed to write {}: {e}", dest.display()));

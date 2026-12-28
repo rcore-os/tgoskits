@@ -3,6 +3,7 @@
 pub(crate) mod cgroup;
 pub mod debug;
 pub mod dev;
+#[cfg(not(target_arch = "riscv32"))]
 mod dyn_debug;
 pub(crate) mod mount_types;
 mod mqueue;

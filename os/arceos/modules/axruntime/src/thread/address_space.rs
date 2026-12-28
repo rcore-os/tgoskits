@@ -1,15 +1,11 @@
 //! Runtime-owned address-space tokens and per-CPU active-mm state.
 
 use alloc::{boxed::Box, sync::Arc};
-#[cfg(feature = "qperf-metrics")]
-use core::sync::atomic::AtomicU64;
-use core::{
-    marker::PhantomData,
-    mem::align_of,
-    ptr,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-};
+use core::{marker::PhantomData, mem::align_of, ptr};
 
+#[cfg(feature = "qperf-metrics")]
+use ax_atomic::AtomicU64;
+use ax_atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use ax_hal::percpu::CpuPin;
 use ax_memory_addr::PhysAddr;
 use ax_task::{
@@ -72,7 +68,7 @@ impl<T: Send + Sync> TaskAddressSpaceOwner for RetainedTaskAddressSpaceOwner<T> 
 
 struct DetachableTaskAddressSpaceOwner<T> {
     owner: T,
-    detached: core::sync::atomic::AtomicBool,
+    detached: ax_atomic::AtomicBool,
     detach: fn(&T),
 }
 
@@ -456,7 +452,7 @@ impl TaskAddressSpace {
             cpu_state,
             super::allocation::try_box(DetachableTaskAddressSpaceOwner {
                 owner,
-                detached: core::sync::atomic::AtomicBool::new(false),
+                detached: ax_atomic::AtomicBool::new(false),
                 detach,
             })
             .map_err(|status| TaskError::RuntimeFailure(status as u32))?,
@@ -1121,7 +1117,7 @@ pub(super) fn prepare_runtime_address_space_switch<'pin, 'cpu>(
             // Common four-architecture counterpart of Linux switch_mm() and
             // mmdrop's ordering after rq->curr publication and before user
             // execution.
-            core::sync::atomic::fence(Ordering::SeqCst);
+            ax_atomic::fence(Ordering::SeqCst);
         }
 
         Ok(PreparedAddressSpaceSwitch {
@@ -1404,7 +1400,8 @@ pub fn detach_current_address_space() -> Result<(), TaskError> {
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use ax_atomic::{AtomicUsize, Ordering};
 
     use super::*;
 

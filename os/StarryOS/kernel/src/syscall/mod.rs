@@ -1,6 +1,8 @@
+mod abi;
 mod fs;
 mod io_mpx;
 mod ipc;
+#[cfg(not(target_arch = "riscv32"))]
 mod kmod;
 mod mm;
 mod net;
@@ -16,6 +18,7 @@ use ax_runtime::hal::cpu::user::UserContext;
 use starry_signal::{SeccompSignal, SignalInfo, Signo};
 use syscalls::Sysno;
 
+pub(crate) use self::abi::*;
 pub use self::{
     fs::*, io_mpx::*, ipc::*, mm::*, net::*, resources::*, signal::*, sync::*, sys::*, task::*,
     time::*,
@@ -49,15 +52,30 @@ impl SyscallRestart {
     }
 }
 
+/// Decodes a raw syscall number for the active architecture.
+///
+/// The `syscalls` crate's RISC-V32 table still contains the legacy
+/// getrlimit/setrlimit entries (163/164) inherited from RISC-V64. Linux
+/// RISC-V32 omits them and returns ENOSYS, so reject those raw numbers before
+/// `Sysno::new` can map them to a 64-bit rlimit operation.
+fn sysno_from_raw(raw: usize) -> Option<Sysno> {
+    #[cfg(target_arch = "riscv32")]
+    if matches!(raw, 163 | 164) {
+        return None;
+    }
+    Sysno::new(raw)
+}
+
 pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
     // Linux never restarts sleep, fd-multiplexing waits, or System V message-queue
     // blocking calls, even when the delivered handler uses SA_RESTART. Keep
     // the classification here because signal delivery only sees the syscall
     // number and the interrupted -EINTR result.
-    let Some(sysno) = Sysno::new(sysno) else {
+    let Some(sysno) = sysno_from_raw(sysno) else {
         return true;
     };
 
+    #[cfg(not(target_pointer_width = "32"))]
     if matches!(
         sysno,
         Sysno::nanosleep
@@ -68,6 +86,22 @@ pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
             | Sysno::epoll_pwait2
             | Sysno::msgsnd
             | Sysno::msgrcv
+    ) {
+        return false;
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    if matches!(
+        sysno,
+        Sysno::clock_nanosleep_time64
+            | Sysno::ppoll_time64
+            | Sysno::pselect6_time64
+            | Sysno::epoll_pwait
+            | Sysno::epoll_pwait2
+            | Sysno::msgsnd
+            | Sysno::msgrcv
+            | Sysno::io_pgetevents_time64
+            | Sysno::rt_sigtimedwait_time64
     ) {
         return false;
     }
@@ -175,7 +209,7 @@ pub fn handle_syscall(
     // enabled check and does not collect the six arguments.
     trace_sys_enter(uctx, raw_sysno as i64);
 
-    let Some(sysno) = Sysno::new(raw_sysno) else {
+    let Some(sysno) = sysno_from_raw(raw_sysno) else {
         warn!("Invalid syscall number: {raw_sysno}");
         uctx.set_retval(-Errno::ENOSYS.into_raw() as _);
         return SyscallRestart::Allowed;
@@ -258,7 +292,7 @@ pub fn handle_syscall(
         ),
         #[cfg(target_arch = "x86_64")]
         Sysno::rename => sys_rename(current, uctx.arg0() as _, uctx.arg1() as _),
-        #[cfg(not(target_arch = "riscv64"))]
+        #[cfg(all(not(target_arch = "riscv64"), not(target_pointer_width = "32")))]
         Sysno::renameat => sys_renameat(
             current,
             uctx.arg0() as _,
@@ -427,7 +461,16 @@ pub fn handle_syscall(
         Sysno::utime => sys_utime(current, uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::utimes => sys_utimes(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::utimensat => sys_utimensat(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::utimensat_time64 => sys_utimensat(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
@@ -470,12 +513,21 @@ pub fn handle_syscall(
         #[cfg(target_arch = "x86_64")]
         Sysno::dup2 => sys_dup2(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::dup3 => sys_dup3(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::fcntl => sys_fcntl(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::fcntl64 => sys_fcntl(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
+
         Sysno::flock => sys_flock(current, uctx.arg0() as _, uctx.arg1() as _),
 
         // io
@@ -503,29 +555,81 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::lseek => sys_lseek(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::llseek => sys_llseek(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+        ),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::truncate => sys_truncate(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::truncate64 => sys_truncate(
+            current,
+            uctx.arg0() as _,
+            offset_from_hilo(uctx.arg1() as _, uctx.arg2()),
+        ),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::ftruncate => sys_ftruncate(uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::ftruncate64 => sys_ftruncate(
+            uctx.arg0() as _,
+            offset_from_hilo(uctx.arg1() as _, uctx.arg2()),
+        ),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::fallocate => sys_fallocate(
             uctx.arg0() as _,
             uctx.arg1() as _,
-            uctx.arg2() as _,
-            uctx.arg3() as _,
+            uctx.arg2() as i64,
+            uctx.arg3() as i64,
+        ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::fallocate => sys_fallocate(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            offset_from_hilo(uctx.arg2() as _, uctx.arg3()),
+            offset_from_hilo(uctx.arg4() as _, uctx.arg5()),
         ),
         Sysno::fsync => sys_fsync(uctx.arg0() as _),
         Sysno::fdatasync => sys_fdatasync(uctx.arg0() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::sync_file_range => sys_sync_file_range(
             uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2() as _,
+            uctx.arg1() as i64,
+            uctx.arg2() as i64,
             uctx.arg3() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::sync_file_range => sys_sync_file_range(
+            uctx.arg0() as _,
+            offset_from_hilo(uctx.arg1() as _, uctx.arg2()),
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
+            uctx.arg5() as _,
+        ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::fadvise64 => sys_fadvise64(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::fadvise64_64 => sys_fadvise64(
+            uctx.arg0() as _,
+            offset_from_hilo(uctx.arg1() as _, uctx.arg2()),
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
+            uctx.arg5() as _,
+        ),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::pread64 => sys_pread64(
             current,
             uctx.arg0() as _,
@@ -533,6 +637,15 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             IoOffset::Syscall(uctx.arg3() as _),
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::pread64 => sys_pread64(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            IoOffset::Syscall(offset_from_hilo(uctx.arg3() as _, uctx.arg4())),
+        ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::pwrite64 => sys_pwrite64(
             current,
             uctx.arg0() as _,
@@ -540,21 +653,27 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             IoOffset::Syscall(uctx.arg3() as _),
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::pwrite64 => sys_pwrite64(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            IoOffset::Syscall(offset_from_hilo(uctx.arg3() as _, uctx.arg4())),
+        ),
         Sysno::preadv => sys_preadv(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
-            uctx.arg4(),
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
         ),
         Sysno::pwritev => sys_pwritev(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
-            uctx.arg4(),
+            offset_from_hilo(uctx.arg3() as _, uctx.arg4()),
         ),
         // Kernel ABI: SYSCALL_DEFINE6(preadv2, fd, vec, vlen, pos_l, pos_h, flags)
         // arg4 is pos_h (high 32 bits of offset); flags is arg5.
@@ -600,6 +719,7 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::io_getevents => sys_io_getevents(
             current,
             uctx.arg0() as _,
@@ -608,6 +728,8 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4() as _,
         ),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::io_pgetevents => sys_io_pgetevents(
             current,
             uctx.arg0() as _,
@@ -617,6 +739,17 @@ pub fn handle_syscall(
             uctx.arg4() as _,
             uctx.arg5(),
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::io_pgetevents_time64 => sys_io_pgetevents(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+            uctx.arg5(),
+        ),
+
         Sysno::io_cancel => sys_io_cancel(
             current,
             uctx.arg0() as _,
@@ -640,6 +773,7 @@ pub fn handle_syscall(
             uctx.arg2(),
             uctx.arg3() as _,
         ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::sendfile => sys_sendfile(
             current,
             uctx.arg0() as _,
@@ -647,6 +781,15 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::sendfile64 => sys_sendfile(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+
         Sysno::copy_file_range => sys_copy_file_range(
             current,
             uctx.arg0() as _,
@@ -676,6 +819,7 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::ppoll => sys_ppoll(
             current,
             uctx.arg0().into(),
@@ -684,6 +828,16 @@ pub fn handle_syscall(
             uctx.arg3().into(),
             uctx.arg4() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::ppoll_time64 => sys_ppoll(
+            current,
+            uctx.arg0().into(),
+            uctx.arg1() as _,
+            uctx.arg2().into(),
+            uctx.arg3().into(),
+            uctx.arg4() as _,
+        ),
+
         #[cfg(target_arch = "x86_64")]
         Sysno::select => sys_select(
             current,
@@ -693,6 +847,7 @@ pub fn handle_syscall(
             uctx.arg3().into(),
             uctx.arg4().into(),
         ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::pselect6 => sys_pselect6(
             current,
             uctx.arg0() as _,
@@ -702,6 +857,17 @@ pub fn handle_syscall(
             uctx.arg4().into(),
             uctx.arg5().into(),
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::pselect6_time64 => sys_pselect6(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2().into(),
+            uctx.arg3().into(),
+            uctx.arg4().into(),
+            uctx.arg5().into(),
+        ),
+
         #[cfg(target_arch = "x86_64")]
         Sysno::epoll_create => sys_epoll_create(uctx.arg0() as _),
         Sysno::epoll_create1 => sys_epoll_create1(uctx.arg0() as _),
@@ -808,6 +974,7 @@ pub fn handle_syscall(
         ),
         Sysno::inotify_rm_watch => sys_inotify_rm_watch(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::timerfd_create => sys_timerfd_create(uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::timerfd_settime => sys_timerfd_settime(
             current,
             uctx.arg0() as _,
@@ -815,7 +982,21 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::timerfd_settime64 => sys_timerfd_settime(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::timerfd_gettime => sys_timerfd_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::timerfd_gettime64 => {
+            sys_timerfd_gettime(current, uctx.arg0() as _, uctx.arg1() as _)
+        }
 
         // pidfd
         Sysno::pidfd_open => sys_pidfd_open(current, uctx.arg0() as _, uctx.arg1() as _),
@@ -839,7 +1020,9 @@ pub fn handle_syscall(
         // fs stat
         #[cfg(target_arch = "x86_64")]
         Sysno::stat => sys_stat(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::fstat => sys_fstat(current, uctx.arg0() as _, uctx.arg1() as _),
+
         #[cfg(target_arch = "x86_64")]
         Sysno::lstat => sys_lstat(current, uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
@@ -850,7 +1033,11 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_pointer_width = "32"
+        )))]
         Sysno::fstatat => sys_fstatat(
             current,
             uctx.arg0() as _,
@@ -882,8 +1069,26 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::statfs => sys_statfs(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::statfs64 => sys_statfs64(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::fstatfs => sys_fstatfs(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::fstatfs64 => sys_fstatfs64(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
+
         Sysno::name_to_handle_at => sys_name_to_handle_at(
             current,
             uctx.arg0() as _,
@@ -896,6 +1101,7 @@ pub fn handle_syscall(
 
         // mm
         Sysno::brk => sys_brk(current, uctx.arg0() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::mmap => sys_mmap(
             current,
             uctx.arg0(),
@@ -905,6 +1111,17 @@ pub fn handle_syscall(
             uctx.arg4() as _,
             uctx.arg5() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::mmap2 => sys_mmap(
+            current,
+            uctx.arg0(),
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+            (uctx.arg5() as u64 * 4096) as i64,
+        ),
+
         Sysno::munmap => sys_munmap(current, uctx.arg0(), uctx.arg1() as _),
         Sysno::mprotect => sys_mprotect(current, uctx.arg0(), uctx.arg1() as _, uctx.arg2() as _),
         Sysno::mincore => sys_mincore(
@@ -935,7 +1152,10 @@ pub fn handle_syscall(
 
         // task sched
         Sysno::sched_yield => sys_sched_yield(),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::nanosleep => sys_nanosleep(current, uctx.arg0() as _, uctx.arg1() as _),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::clock_nanosleep => sys_clock_nanosleep(
             current,
             uctx.arg0() as _,
@@ -943,6 +1163,15 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::clock_nanosleep_time64 => sys_clock_nanosleep(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+
         Sysno::sched_getaffinity => sys_sched_getaffinity(
             current,
             uctx.arg0() as _,
@@ -966,10 +1195,15 @@ pub fn handle_syscall(
         Sysno::sched_setparam => sys_sched_setparam(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::sched_get_priority_min => sys_sched_get_priority_min(uctx.arg0() as _),
         Sysno::sched_get_priority_max => sys_sched_get_priority_max(uctx.arg0() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::sched_rr_get_interval => {
             sys_sched_rr_get_interval(current, uctx.arg0() as _, uctx.arg1() as _)
         }
-        #[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_pointer_width = "32"
+        ))]
         Sysno::sched_rr_get_interval_time64 => {
             sys_sched_rr_get_interval_time64(current, uctx.arg0() as _, uctx.arg1() as _)
         }
@@ -1047,6 +1281,8 @@ pub fn handle_syscall(
         // 64-bit arch, layout-identical to `rlimit64`, so route through prlimit64
         // with pid=0 (== current process). Go's syscall package invokes the legacy
         // getrlimit directly (consul on riscv64 aborts with ENOSYS otherwise).
+        // RISC-V32 rejects raw 163/164 in `sysno_from_raw`, so these arms are
+        // unreachable on that target.
         Sysno::getrlimit => sys_prlimit64(
             current,
             0,
@@ -1127,12 +1363,14 @@ pub fn handle_syscall(
         Sysno::setns => sys_setns(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::exit => sys_exit(uctx.arg0() as _),
         Sysno::exit_group => sys_exit_group(uctx.arg0() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::wait4 => sys_waitpid(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+
         Sysno::waitid => sys_waitid(
             current,
             uctx.arg0() as _,
@@ -1171,6 +1409,7 @@ pub fn handle_syscall(
         ),
         Sysno::rt_sigpending => sys_rt_sigpending(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::rt_sigreturn => sys_rt_sigreturn(current, uctx),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::rt_sigtimedwait => sys_rt_sigtimedwait(
             current,
             uctx,
@@ -1179,6 +1418,16 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::rt_sigtimedwait_time64 => sys_rt_sigtimedwait(
+            current,
+            uctx,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+
         Sysno::rt_sigsuspend => {
             sys_rt_sigsuspend(current, uctx, uctx.arg0() as _, uctx.arg1() as _)
         }
@@ -1204,6 +1453,7 @@ pub fn handle_syscall(
             uctx.arg3() as _,
         ),
         Sysno::sigaltstack => sys_sigaltstack(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::futex => sys_futex(
             futex_context,
             uctx.arg0() as _,
@@ -1213,6 +1463,17 @@ pub fn handle_syscall(
             uctx.arg4() as _,
             uctx.arg5() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::futex_time64 => sys_futex(
+            futex_context,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+            uctx.arg5() as _,
+        ),
+
         Sysno::get_robust_list => sys_get_robust_list(
             current,
             uctx.arg0() as _,
@@ -1281,9 +1542,9 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
         Sysno::riscv_flush_icache => sys_riscv_flush_icache(uctx.arg0(), uctx.arg1(), uctx.arg2()),
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
         Sysno::riscv_hwprobe => sys_riscv_hwprobe(
             current,
             uctx.arg0() as _,
@@ -1313,11 +1574,25 @@ pub fn handle_syscall(
         Sysno::time => sys_time(current, uctx.arg0() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::alarm => sys_alarm(current, uctx.arg0() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::gettimeofday => sys_gettimeofday(current, uctx.arg0() as _, uctx.arg1() as _),
+
         Sysno::times => sys_times(current, uctx.arg0() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::clock_gettime => sys_clock_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::clock_gettime64 => sys_clock_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::clock_settime => sys_clock_settime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::clock_settime64 => sys_clock_settime(current, uctx.arg0() as _, uctx.arg1() as _),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::clock_getres => sys_clock_getres(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::clock_getres_time64 => sys_clock_getres(current, uctx.arg0() as _, uctx.arg1() as _),
+
         Sysno::getitimer => sys_getitimer(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::setitimer => sys_setitimer(
             current,
@@ -1340,7 +1615,7 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
-            uctx.arg3() as _,
+            msgtyp_from_arg(uctx.arg3()),
             uctx.arg4() as _,
         ),
         Sysno::msgctl => sys_msgctl(
@@ -1359,6 +1634,7 @@ pub fn handle_syscall(
             uctx.arg3() as _,
         ),
         Sysno::mq_unlink => sys_mq_unlink(current, uctx.arg0() as _),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::mq_timedsend => sys_mq_timedsend(
             current,
             uctx.arg0() as _,
@@ -1367,6 +1643,17 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::mq_timedsend_time64 => sys_mq_timedsend(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+        ),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::mq_timedreceive => sys_mq_timedreceive(
             current,
             uctx.arg0() as _,
@@ -1375,6 +1662,16 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::mq_timedreceive_time64 => sys_mq_timedreceive(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+        ),
+
         Sysno::mq_notify => sys_mq_notify(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::mq_getsetattr => sys_mq_getsetattr(
             current,
@@ -1494,6 +1791,7 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::recvmmsg => sys_recvmmsg(
             current,
             uctx.arg0() as _,
@@ -1502,6 +1800,16 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4().into(),
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::recvmmsg_time64 => sys_recvmmsg(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1().into(),
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4().into(),
+        ),
+
         Sysno::getsockopt => sys_getsockopt(
             current,
             uctx.arg0() as _,
@@ -1533,9 +1841,11 @@ pub fn handle_syscall(
         // Neither operation is implemented; do not publish a placeholder fd.
         Sysno::userfaultfd | Sysno::memfd_secret => Err(StarryError::Unsupported),
 
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::bpf => {
             crate::ebpf::sys_bpf(current, uctx.arg0() as _, uctx.arg1(), uctx.arg2() as _)
         }
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::perf_event_open => crate::perf::sys_perf_event_open(
             current,
             uctx.arg0(),
@@ -1544,18 +1854,21 @@ pub fn handle_syscall(
             uctx.arg3() as _,
             uctx.arg4() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::init_module => kmod::sys_init_module(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::finit_module => kmod::sys_finit_module(
             current,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_arch = "riscv32"))]
         Sysno::delete_module => {
             kmod::sys_delete_module(current, uctx.arg0() as _, uctx.arg1() as _)
         }
@@ -1568,6 +1881,7 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::timer_settime => sys_timer_settime(
             current,
             uctx.arg0() as _,
@@ -1575,21 +1889,38 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::timer_settime64 => sys_timer_settime(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+
+        #[cfg(not(target_pointer_width = "32"))]
         Sysno::timer_gettime => sys_timer_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
+        #[cfg(target_pointer_width = "32")]
+        Sysno::timer_gettime64 => sys_timer_gettime(current, uctx.arg0() as _, uctx.arg1() as _),
+
         Sysno::timer_delete => sys_timer_delete(current, uctx.arg0() as _),
 
         _ => {
             let tid = current.as_thread().tid();
-            warn!("Unimplemented syscall: {sysno} (tid={tid})");
+            warn!("Unimplemented syscall: {raw_sysno} (tid={tid})");
             Err(StarryError::Unsupported)
         }
     };
-    debug!("Syscall {sysno} return {result:?}");
+    debug!("Syscall {raw_sysno} return {result:?}");
     let restart = if matches!(&result, Err(StarryError::InterruptedNoRestart)) {
         SyscallRestart::Suppressed
-    } else if matches!(&result, Err(StarryError::Interrupted))
-        && matches!(sysno, Sysno::wait4 | Sysno::waitid)
-    {
+    } else if matches!(&result, Err(StarryError::Interrupted)) && {
+        #[cfg(not(target_pointer_width = "32"))]
+        let wait_family = matches!(sysno, Sysno::wait4 | Sysno::waitid);
+        #[cfg(target_pointer_width = "32")]
+        let wait_family = matches!(sysno, Sysno::waitid);
+        wait_family
+    } {
         // Linux do_wait() returns ERESTARTSYS. Other interrupted operations
         // may need restart-block state (for example a saved sleep deadline),
         // so do not infer the no-handler policy from EINTR alone.

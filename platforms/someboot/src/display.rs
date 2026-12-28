@@ -159,7 +159,7 @@ fn pages(display: FirmwareDisplay) -> Result<Range<usize>, NoMapError> {
 }
 
 fn reserve(map: &mut MemoryMap, pages: Range<usize>, gop: bool) -> Result<bool, NoMapError> {
-    if pages.start == 0 || pages.end > 1usize << 48 {
+    if pages.start == 0 || pages.end as u64 > 1u64 << 48 {
         return Ok(false);
     }
     if mem::covers_range(map, &pages, MemoryType::Free) {

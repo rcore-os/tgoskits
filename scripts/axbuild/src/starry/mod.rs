@@ -6,8 +6,8 @@ use ostool::{
 };
 
 use crate::context::{
-    AppContext, RequestEnvironment, ResolvedStarryRequest, SnapshotPersistence, StarryCliArgs,
-    board_run_request, new_board_run_request,
+    AppContext, PreparedBoardRequest, RequestEnvironment, ResolvedStarryRequest,
+    SnapshotPersistence, StarryCliArgs, board_run_request,
 };
 
 pub(crate) mod apk;
@@ -401,7 +401,7 @@ impl Starry {
                     "[axbuild] board session upload root: {}",
                     assets.root.display()
                 );
-                new_board_run_request(board_config, options)
+                PreparedBoardRequest::new(board_config, options)
                     .with_session_files(&assets.root, &assets.relative_paths)?
             }
             None => board_run_request(&board_config_path, board_config, options)?,
@@ -426,7 +426,8 @@ impl Starry {
     async fn run_build_request(&mut self, request: ResolvedStarryRequest) -> anyhow::Result<()> {
         self.app.set_debug_mode(request.debug)?;
         let cargo = build::load_cargo_config(&request, self.app.workspace_context())?;
-        self.build_artifact(&request, cargo).await.map(|_| ())
+        self.build_artifact(&request, cargo).await?;
+        Ok(())
     }
 
     async fn run_uboot_request(&mut self, request: ResolvedStarryRequest) -> anyhow::Result<()> {

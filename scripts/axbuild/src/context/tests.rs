@@ -116,3 +116,27 @@ fn build_prebuild_hook_does_not_inherit_cargo_env() {
     assert_eq!(final_smp, original_smp);
     assert_eq!(final_test_env, original_test_env);
 }
+
+#[cfg(unix)]
+#[test]
+fn qemu_preflight_accepts_only_executable_qemu_system_on_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = common::ENV_LOCK.lock().unwrap();
+    let bin_dir = common::tempdir().unwrap();
+    let _path = common::TempEnvVar::set("PATH", bin_dir.path());
+
+    let error = ensure_qemu_system_available("riscv32")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("qemu-system-riscv32"), "{error}");
+    assert!(error.contains("container image"), "{error}");
+
+    let qemu = bin_dir.path().join("qemu-system-riscv32");
+    std::fs::write(&qemu, "").unwrap();
+    std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(ensure_qemu_system_available("riscv32").is_err());
+
+    std::fs::set_permissions(&qemu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ensure_qemu_system_available("riscv32").unwrap();
+}

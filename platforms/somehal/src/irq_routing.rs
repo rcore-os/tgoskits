@@ -1,8 +1,12 @@
-#![cfg(any(test, target_arch = "loongarch64", target_arch = "riscv64"))]
+#![cfg(any(
+    test,
+    target_arch = "loongarch64",
+    any(target_arch = "riscv32", target_arch = "riscv64")
+))]
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 use crate::irq::{CPU_LOCAL_IRQ_DOMAIN, IrqSource};
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 use crate::irq::{HwIrq, IrqError, IrqId};
 
 #[cfg(any(test, target_arch = "loongarch64"))]
@@ -116,7 +120,7 @@ pub(super) const fn external_vector_failure_policy(err: IrqError) -> ExternalVec
 
 /// Install the sole supervisor external backend without starting a conflicting
 /// candidate's register setup. An unsuccessful setup leaves the slot empty.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn publish_riscv_external_backend<T>(
     backend: &ax_lazyinit::OnceLock<T>,
     setup: impl FnOnce() -> Result<T, rdrive::probe::OnProbeError>,
@@ -137,22 +141,26 @@ pub(crate) fn publish_riscv_external_backend<T>(
     Ok(())
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_INTERRUPT_BIT: usize = 1usize << (usize::BITS as usize - 1);
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_SOFT_CAUSE: usize = 1;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_TIMER_CAUSE: usize = 5;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_EXT_CAUSE: usize = 9;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
+pub(crate) const RISCV_CLIC_EXT_INPUT_MIN: usize = 16;
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
+pub(crate) const RISCV_CLIC_EXT_INPUT_MAX: usize = 48;
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_SOFT_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_SOFT_CAUSE;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_TIMER_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_TIMER_CAUSE;
 #[cfg(test)]
 pub(crate) const RISCV_S_EXT_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_EXT_CAUSE;
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RiscvTrapIrq {
     Timer,
@@ -162,13 +170,15 @@ pub(crate) enum RiscvTrapIrq {
     BareSource(usize),
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn classify_riscv_trap(raw: usize) -> RiscvTrapIrq {
     if raw & RISCV_INTERRUPT_BIT == 0 {
         return RiscvTrapIrq::BareSource(raw);
     }
 
-    match raw & !RISCV_INTERRUPT_BIT {
+    // CLIC mode keeps the interrupt level in bits 23:16 and the input id in the
+    // low 12 bits; direct mode leaves the cause in those same low bits.
+    match raw & 0x0fff {
         RISCV_S_TIMER_CAUSE => RiscvTrapIrq::Timer,
         RISCV_S_SOFT_CAUSE => RiscvTrapIrq::Ipi,
         RISCV_S_EXT_CAUSE => RiscvTrapIrq::External,
@@ -176,22 +186,41 @@ pub(crate) fn classify_riscv_trap(raw: usize) -> RiscvTrapIrq {
     }
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
-pub(crate) fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
+pub(crate) const fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
     matches!(
         hwirq.0 as usize,
         RISCV_S_TIMER_CAUSE | RISCV_S_SOFT_CAUSE | RISCV_S_EXT_CAUSE
     )
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
+pub(crate) const fn riscv_cpu_local_hwirq_is_clic_external(hwirq: HwIrq) -> bool {
+    let input = hwirq.0 as usize;
+    input >= RISCV_CLIC_EXT_INPUT_MIN && input < RISCV_CLIC_EXT_INPUT_MAX
+}
+
+/// Central CPU-local hardware line validation for both trap models.
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
+pub(crate) fn riscv_cpu_local_hwirq_is_valid(hwirq: HwIrq, clic_active: bool) -> bool {
+    if clic_active {
+        matches!(hwirq.0 as usize, RISCV_S_TIMER_CAUSE | RISCV_S_SOFT_CAUSE)
+            || riscv_cpu_local_hwirq_is_clic_external(hwirq)
+    } else {
+        riscv_cpu_local_hwirq_is_runtime_irq(hwirq)
+    }
+}
+
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_cpu_local_irq_from_raw(raw: usize) -> Option<IrqId> {
-    let cause = raw & !RISCV_INTERRUPT_BIT;
+    // CLIC mode keeps the interrupt level in bits 23:16 and the input id in
+    // bits 11:0; direct mode leaves the cause in bits 11:0.
+    let cause = raw & 0x0fff;
     let hwirq = HwIrq(u32::try_from(cause).ok()?);
     riscv_cpu_local_hwirq_is_runtime_irq(hwirq).then_some(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq))
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_local_irq_raw(irq: IrqId) -> Result<usize, IrqError> {
     if irq.domain != CPU_LOCAL_IRQ_DOMAIN || !riscv_cpu_local_hwirq_is_runtime_irq(irq.hwirq) {
         return Err(IrqError::InvalidIrq);
@@ -199,7 +228,7 @@ pub(crate) fn riscv_local_irq_raw(irq: IrqId) -> Result<usize, IrqError> {
     Ok(RISCV_INTERRUPT_BIT | irq.hwirq.0 as usize)
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_plic_hwirq_from_source(
     source: usize,
     source_count: usize,
@@ -211,7 +240,7 @@ pub(crate) fn riscv_plic_hwirq_from_source(
     Ok(HwIrq(source))
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_source_from_plic_hwirq(
     hwirq: HwIrq,
     source_count: usize,
@@ -223,14 +252,15 @@ pub(crate) fn riscv_source_from_plic_hwirq(
     Ok(source)
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_resolve_controller_line(
     source: IrqSource,
     is_plic_domain: impl FnOnce() -> bool,
+    clic_active: bool,
 ) -> Result<(), IrqError> {
     match source {
         IrqSource::ControllerLine { domain, hwirq } if domain == CPU_LOCAL_IRQ_DOMAIN => {
-            if riscv_cpu_local_hwirq_is_runtime_irq(hwirq) {
+            if riscv_cpu_local_hwirq_is_valid(hwirq, clic_active) {
                 Ok(())
             } else {
                 Err(IrqError::InvalidIrq)
@@ -377,6 +407,14 @@ mod tests {
             classify_riscv_trap(RISCV_INTERRUPT_BIT | 3),
             RiscvTrapIrq::UnknownInterrupt { cause: 3 }
         );
+        assert_eq!(
+            classify_riscv_trap(RISCV_INTERRUPT_BIT | (7 << 16) | 5),
+            RiscvTrapIrq::Timer
+        );
+        assert_eq!(
+            classify_riscv_trap(RISCV_INTERRUPT_BIT | (1 << 16) | 32),
+            RiscvTrapIrq::UnknownInterrupt { cause: 32 }
+        );
         assert_eq!(classify_riscv_trap(10), RiscvTrapIrq::BareSource(10));
     }
 
@@ -393,6 +431,51 @@ mod tests {
         )));
         assert!(!riscv_cpu_local_hwirq_is_runtime_irq(HwIrq(0)));
         assert!(!riscv_cpu_local_hwirq_is_runtime_irq(HwIrq(10)));
+    }
+
+    #[test]
+    fn riscv_clic_hwirq_validation_accepts_external_inputs() {
+        for input in [RISCV_CLIC_EXT_INPUT_MIN, 32, RISCV_CLIC_EXT_INPUT_MAX - 1] {
+            assert!(riscv_cpu_local_hwirq_is_valid(HwIrq(input as u32), true));
+        }
+        assert!(riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_S_SOFT_CAUSE as u32),
+            true
+        ));
+        assert!(riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_S_TIMER_CAUSE as u32),
+            true
+        ));
+        assert!(!riscv_cpu_local_hwirq_is_valid(HwIrq(15), true));
+        assert!(!riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_CLIC_EXT_INPUT_MAX as u32),
+            true
+        ));
+        assert!(!riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_S_EXT_CAUSE as u32),
+            true
+        ));
+        assert!(!riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_CLIC_EXT_INPUT_MIN as u32),
+            false
+        ));
+        assert!(riscv_cpu_local_hwirq_is_valid(
+            HwIrq(RISCV_S_EXT_CAUSE as u32),
+            false
+        ));
+    }
+
+    #[test]
+    fn riscv_cpu_local_irq_from_raw_ignores_clic_status_bits() {
+        let raw = RISCV_INTERRUPT_BIT | (1 << 29) | (7 << 16) | RISCV_S_SOFT_CAUSE;
+
+        assert_eq!(
+            riscv_cpu_local_irq_from_raw(raw),
+            Some(IrqId::new(
+                CPU_LOCAL_IRQ_DOMAIN,
+                HwIrq(RISCV_S_SOFT_CAUSE as u32)
+            ))
+        );
     }
 
     #[test]
@@ -457,14 +540,30 @@ mod tests {
             hwirq: HwIrq(10),
         };
 
-        assert_eq!(riscv_resolve_controller_line(cpu_local, || false), Ok(()));
         assert_eq!(
-            riscv_resolve_controller_line(invalid_cpu_local, || false),
+            riscv_resolve_controller_line(cpu_local, || false, false),
+            Ok(())
+        );
+        assert_eq!(
+            riscv_resolve_controller_line(invalid_cpu_local, || false, false),
             Err(IrqError::InvalidIrq)
         );
-        assert_eq!(riscv_resolve_controller_line(plic, || true), Ok(()));
+        assert_eq!(riscv_resolve_controller_line(plic, || true, false), Ok(()));
         assert_eq!(
-            riscv_resolve_controller_line(other, || false),
+            riscv_resolve_controller_line(other, || false, false),
+            Err(IrqError::InvalidIrq)
+        );
+
+        let clic_external = IrqSource::ControllerLine {
+            domain: CPU_LOCAL_IRQ_DOMAIN,
+            hwirq: HwIrq(RISCV_CLIC_EXT_INPUT_MIN as u32),
+        };
+        assert_eq!(
+            riscv_resolve_controller_line(clic_external, || false, true),
+            Ok(())
+        );
+        assert_eq!(
+            riscv_resolve_controller_line(clic_external, || false, false),
             Err(IrqError::InvalidIrq)
         );
     }

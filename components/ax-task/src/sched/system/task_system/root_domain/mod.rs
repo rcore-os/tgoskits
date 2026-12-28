@@ -3,12 +3,9 @@
 mod fair_nohz;
 mod rt_bandwidth;
 
-use core::{
-    cmp::Reverse,
-    ops::Deref,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::{cmp::Reverse, ops::Deref};
 
+use ax_atomic::{AtomicUsize, Ordering};
 use fair_nohz::RootDomainFairNoHz;
 pub(in crate::sched::system::task_system) use fair_nohz::RootDomainFairNoHzClaim;
 
