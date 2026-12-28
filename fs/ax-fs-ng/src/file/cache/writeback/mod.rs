@@ -35,9 +35,71 @@ struct WritebackPages<'a> {
 }
 
 impl CachedFileShared {
+    pub(super) async fn flush_async(&self, barrier: Option<bool>, periodic: bool) -> VfsResult<()> {
+        let _round = self.writeback_lock.reserve().await;
+        self.settle_resize().await?;
+        #[cfg(feature = "vfs")]
+        if barrier.is_none()
+            && (self.retired.load(core::sync::atomic::Ordering::Acquire)
+                || self.is_unlinked()
+                || self.is_closed_zero_link())
+        {
+            return Ok(());
+        }
+        let mut pages = WritebackPages::begin_locked(self, None, self.io_lock.lock_async().await)?;
+        if periodic {
+            pages.protect_available()?;
+        } else {
+            pages.protect()?;
+        }
+        pages.write_async().await?;
+        drop(pages);
+        if let Some(data_only) = barrier {
+            self.backing()?.inner().sync_async(data_only).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn balance_async(&self, growing: bool) -> VfsResult<()> {
+        let Some((selected, over_capacity)) = self.balance_target(growing)? else {
+            return Ok(());
+        };
+        let Some(_round) = self.writeback_lock.try_reserve() else {
+            return Ok(());
+        };
+        let mut round =
+            WritebackPages::begin_locked(self, Some(&selected), self.io_lock.lock_async().await)?;
+        round.protect()?;
+        round.write_async().await?;
+        drop(round);
+        if over_capacity {
+            self.trim_capacity();
+        }
+        Ok(())
+    }
+
     /// Runs after the writer publishes its current stable page and releases
     /// io_lock. Concurrent writeback may temporarily exceed the soft target.
     pub(super) fn balance_dirty_pages(&self, growing: bool) -> VfsResult<()> {
+        let Some((selected, over_capacity)) = self.balance_target(growing)? else {
+            return Ok(());
+        };
+        // Buffered redirty can occur inside an explicit round's backing call.
+        // It must never recursively wait for that same writeback owner.
+        let Some(_writeback) = self.writeback_lock.try_lock() else {
+            return Ok(());
+        };
+        let mut round = WritebackPages::begin(self, Some(&selected))?;
+        round.protect()?;
+        round.write_back()?;
+        drop(round);
+        if over_capacity {
+            self.trim_capacity();
+        }
+        Ok(())
+    }
+
+    fn balance_target(&self, growing: bool) -> VfsResult<Option<(Vec<u32>, bool)>> {
         let over_capacity = {
             let cache = self.page_cache.lock();
             cache.len() > cache.cap().get()
@@ -46,7 +108,7 @@ impl CachedFileShared {
         // publication. Keep those bytes cached instead of applying the fixed
         // overwrite watermarks; explicit and periodic sync still flush them.
         if growing && !over_capacity {
-            return Ok(());
+            return Ok(None);
         }
         let dirty_count = self.dirty_page_count();
         let flush_to_low_watermark = dirty_count >= DIRTY_PAGE_BACKGROUND_WATERMARK;
@@ -63,39 +125,31 @@ impl CachedFileShared {
             false
         };
         if self.has_mapping_endpoint() || (!over_capacity && !flush_to_low_watermark) {
-            return Ok(());
+            return Ok(None);
         }
-        // Buffered redirty can occur inside an explicit round's backing call.
-        // It must never recursively wait for that same writeback owner.
-        let Some(_writeback) = self.writeback_lock.try_lock() else {
-            return Ok(());
-        };
         let count = if flush_to_low_watermark {
             dirty_count.saturating_sub(DIRTY_PAGE_LOW_WATERMARK)
         } else {
             1
         };
         let selected = self.oldest_dirty_pages(count)?;
-        let mut round = WritebackPages::begin(self, Some(&selected))?;
-        round.protect()?;
-        round.write_back()?;
-        drop(round);
-        if over_capacity {
-            loop {
-                let retired = {
-                    let mut cache = self.page_cache.lock();
-                    if cache.len() <= cache.cap().get() {
-                        break;
-                    }
-                    self.detach_clean_capacity_victim(&mut cache)
-                };
-                if retired.is_none() {
+        Ok(Some((selected, over_capacity)))
+    }
+
+    fn trim_capacity(&self) {
+        loop {
+            let retired = {
+                let mut cache = self.page_cache.lock();
+                if cache.len() <= cache.cap().get() {
                     break;
                 }
-                drop(retired);
+                self.detach_clean_capacity_victim(&mut cache)
+            };
+            if retired.is_none() {
+                break;
             }
+            drop(retired);
         }
-        Ok(())
     }
 
     pub(super) fn dirty_page_count(&self) -> usize {
@@ -103,7 +157,8 @@ impl CachedFileShared {
     }
 
     fn oldest_dirty_pages(&self, count: usize) -> VfsResult<Vec<u32>> {
-        let _io = self.io_lock.lock();
+        // This is only a selection hint. The round revalidates dirtiness
+        // and pins frames under I/O exclusion before dispatch.
         let mut selected = Vec::new();
         selected
             .try_reserve_exact(count)
@@ -121,7 +176,8 @@ impl CachedFileShared {
 
     #[cfg(feature = "vfs")]
     pub(super) fn writeback_dirty_for_background(&self) -> VfsResult<()> {
-        let _writeback = self.writeback_lock.lock();
+        let _writeback = self.writeback_lock.lock()?;
+        self.settle_resize_sync()?;
         let count = self.dirty_page_count();
         if count < DIRTY_PAGE_BACKGROUND_WATERMARK {
             return Ok(());
@@ -132,13 +188,15 @@ impl CachedFileShared {
 
     #[cfg(any(feature = "vfs", feature = "native-block"))]
     pub(super) fn writeback_dirty_for_periodic(&self) -> VfsResult<()> {
-        let _writeback = self.writeback_lock.lock();
+        let _writeback = self.writeback_lock.lock()?;
+        self.settle_resize_sync()?;
         self.writeback_registered_pages(None, WritebackProtection::Opportunistic)
     }
 
     #[cfg(any(feature = "vfs", feature = "native-block"))]
     pub(super) fn writeback_dirty_for_global_sync(&self) -> VfsResult<()> {
-        let _writeback = self.writeback_lock.lock();
+        let _writeback = self.writeback_lock.lock()?;
+        self.settle_resize_sync()?;
         self.writeback_registered_pages(None, WritebackProtection::Required)
     }
 
@@ -164,7 +222,8 @@ impl CachedFileShared {
     }
 
     pub(super) fn writeback(&self) -> VfsResult<Vec<u32>> {
-        let _writeback = self.writeback_lock.lock();
+        let _writeback = self.writeback_lock.lock()?;
+        self.settle_resize_sync()?;
         let mut round = WritebackPages::begin(self, None)?;
         let numbers = round.numbers()?;
         round.protect()?;
@@ -175,7 +234,8 @@ impl CachedFileShared {
     }
 
     pub(super) fn writeback_pages(&self, pns: &[u32]) -> VfsResult<()> {
-        let _writeback = self.writeback_lock.lock();
+        let _writeback = self.writeback_lock.lock()?;
+        self.settle_resize_sync()?;
         let mut round = WritebackPages::begin(self, Some(pns))?;
         round.protect()?;
         round.write_back()?;
@@ -184,7 +244,8 @@ impl CachedFileShared {
     }
 
     pub(super) fn sync(&self, data_only: bool) -> VfsResult<()> {
-        let _writeback = self.writeback_lock.lock();
+        let _writeback = self.writeback_lock.lock()?;
+        self.settle_resize_sync()?;
         let mut round = WritebackPages::begin(self, None)?;
         round.protect()?;
         round.write_back()?;
@@ -196,7 +257,8 @@ impl CachedFileShared {
     pub(super) fn retire_from_writeback_registry(self: &Arc<Self>) -> VfsResult<()> {
         #[cfg(test)]
         self.notify_retirement_lock_attempt();
-        let _writeback = self.writeback_lock.lock();
+        let _writeback = self.writeback_lock.lock()?;
+        self.settle_resize_sync()?;
         if self.is_closed_zero_link() {
             super::reclaim::reclaim_closed_zero_link(self);
             return Ok(());

@@ -7,6 +7,14 @@ impl<'a> WritebackPages<'a> {
         shared: &'a CachedFileShared,
         requested: Option<&[u32]>,
     ) -> VfsResult<Self> {
+        Self::begin_locked(shared, requested, shared.io_lock.lock())
+    }
+
+    pub(super) fn begin_locked(
+        shared: &'a CachedFileShared,
+        requested: Option<&[u32]>,
+        io: super::super::admission::IoGuard<'_>,
+    ) -> VfsResult<Self> {
         let requested = requested
             .map(|numbers| -> VfsResult<Vec<u32>> {
                 let mut copy = Vec::new();
@@ -24,7 +32,7 @@ impl<'a> WritebackPages<'a> {
             pages: Vec::new(),
         };
         let result = (|| -> VfsResult<()> {
-            let _io = shared.io_lock.lock();
+            let _io = io;
             let file_len = shared.len();
             round.file_len = file_len;
             let selected = |number: u32| {
@@ -74,7 +82,6 @@ impl<'a> WritebackPages<'a> {
         Ok(())
     }
 
-    #[cfg(any(feature = "vfs", feature = "native-block"))]
     pub(super) fn protect_available(&mut self) -> VfsResult<()> {
         for page in &mut self.pages {
             match self

@@ -22,9 +22,11 @@ use axfs_ng_vfs::{
 mod device;
 mod directory;
 mod engine;
+pub(super) mod grow;
 mod inode;
 mod lifecycle;
 mod runtime;
+mod xattr;
 
 use device::Volume;
 use engine::Engine;
@@ -56,6 +58,16 @@ pub(super) async fn mount(
         "ext4: kext4 mounted, block size {}, readonly={readonly}",
         engine.core.block_size()
     );
+    publish(domain, engine, cache, readonly, access.into_permissions())
+}
+
+fn publish(
+    domain: &Arc<VfsDomain>,
+    engine: Arc<Engine>,
+    cache: Arc<dyn CacheHost>,
+    readonly: bool,
+    permissions: Option<VolumePermissions>,
+) -> VfsResult<Filesystem> {
     Filesystem::try_new_with(domain, |id| {
         let fs = Arc::new_cyclic(|weak| Ext4Filesystem {
             id,
@@ -63,7 +75,7 @@ pub(super) async fn mount(
             engine,
             cache,
             readonly,
-            _permissions: access.into_permissions(),
+            _permissions: permissions,
             this: weak.clone(),
             root: Mutex::new_initialized(None),
             identities: Mutex::new_initialized(BTreeMap::new()),
@@ -81,9 +93,12 @@ async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> 
         let core = Core::open(&bytes, volume.bytes, readonly).map_err(vfs_error)?;
         volume.check_geometry(core.superblock())?;
         let dirty = core.superblock().features().needs_recovery();
-        let orphan = core.superblock().last_orphan();
+        let orphan = (
+            core.superblock().last_orphan(),
+            core.superblock().features().has_orphan_present(),
+        );
         let engine = Engine::new(core, volume.clone())?;
-        if !dirty && orphan == 0 {
+        if !dirty && orphan == (0, false) {
             return Ok(engine);
         }
         if previous == Some((dirty, orphan)) {
@@ -91,7 +106,7 @@ async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> 
         }
         previous = Some((dirty, orphan));
         engine
-            .execute((!dirty).then_some(Operation::Evict { ino: orphan }))
+            .execute((!dirty).then_some(Operation::RecoverOrphans))
             .await?;
     }
 }
@@ -222,10 +237,16 @@ impl FilesystemOps for Ext4Filesystem {
         wait(self.flush_async())
     }
     fn flush_async(&self) -> VfsFuture<'_, ()> {
-        Box::pin(async move { self.run_async(Operation::Sync).await.map(|_| ()) })
+        Box::pin(async move {
+            self.cache
+                .writeback_filesystem_async(self.id, axfs_ng_vfs::CacheWriteback::Sync)
+                .await?;
+            self.run_async(Operation::Sync).await.map(|_| ())
+        })
     }
 
     fn shutdown(&self) -> VfsResult<()> {
+        self.flush()?;
         wait(self.engine.shutdown())?;
         self.cache.retire_filesystem(self.id)
     }
@@ -296,11 +317,14 @@ fn vfs_error(error: Error) -> VfsError {
         Error::Pending | Error::Busy => VfsError::WouldBlock,
         Error::Invalid => VfsError::InvalidInput,
         Error::NotFound => VfsError::NotFound,
+        Error::NoAttribute => VfsError::DataMissing,
         Error::Exists => VfsError::AlreadyExists,
         Error::NotDirectory => VfsError::NotADirectory,
         Error::IsDirectory => VfsError::IsADirectory,
         Error::NotEmpty => VfsError::DirectoryNotEmpty,
         Error::NoSpace => VfsError::StorageFull,
+        Error::QuotaExceeded => VfsError::QuotaExceeded,
+        Error::CrossProject => VfsError::CrossesDevices,
         Error::ReadOnly => VfsError::ReadOnlyFilesystem,
         Error::Cancelled => VfsError::Interrupted,
         Error::Overflow => VfsError::ValueOverflow,

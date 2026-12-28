@@ -28,12 +28,26 @@ use ax_fs_ng::{
     root::{RootSelector, host_test::RootObservation},
 };
 use axfs_ng_vfs::{Mountpoint, VfsError};
+#[cfg(not(feature = "kext4"))]
 use rsext4::{endian::DiskFormat, superblock::Ext4Superblock};
 
 use super::{
     Ext4Backend,
     probe::{read_filesystem_bytes, read_uuid},
 };
+
+fn filesystem_geometry(bytes: &[u8]) -> (u64, u64) {
+    #[cfg(feature = "kext4")]
+    {
+        let sb = ::kext4::Ext4DiskSuperblock::decode(bytes).unwrap();
+        (sb.blocks_count(), u64::from(sb.block_size()))
+    }
+    #[cfg(not(feature = "kext4"))]
+    {
+        let sb = Ext4Superblock::from_disk_bytes(bytes);
+        (sb.blocks_count(), sb.block_size())
+    }
+}
 
 /// Counts actual device operations across independent views of one fixture.
 #[derive(Default)]
@@ -196,6 +210,8 @@ fn grow_observed_image(
 /// A fresh read-only backend also verifies persisted namespace-specific xattrs.
 #[test]
 fn root_growth_preserves_other_partitions_and_ext4_contents() {
+    #[cfg(feature = "kext4")]
+    ax_block::os::task::install_test_runtime_ops();
     super::test_register_ext4();
     // Cover both a usable partial group and a tail too small for metadata.
     for (table, disk_bytes) in [
@@ -269,18 +285,11 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
             assert!(output.status.success());
             assert_eq!(output.stdout, b"preserved-root-payload");
             let capacity = raw.num_blocks();
-            let superblock = read_filesystem_bytes(
-                &mut raw,
-                BlockRegion::from_num_blocks(capacity),
-                1024,
-                rsext4::SUPERBLOCK_SIZE,
-            )
-            .unwrap();
-            let superblock = Ext4Superblock::from_disk_bytes(&superblock);
-            assert_eq!(
-                superblock.blocks_count() * superblock.block_size(),
-                96 * 1024 * 1024
-            );
+            let superblock =
+                read_filesystem_bytes(&mut raw, BlockRegion::from_num_blocks(capacity), 1024, 1024)
+                    .unwrap();
+            let (blocks, block_size) = filesystem_geometry(&superblock);
+            assert_eq!(blocks * block_size, 96 * 1024 * 1024);
         }
         if table == "gpt" {
             partition_image_tool(&[
@@ -457,12 +466,12 @@ fn root_growth_preserves_other_partitions_and_ext4_contents() {
                 &mut disk,
                 BlockRegion::new(region.start_block, region.num_blocks),
                 1024,
-                rsext4::SUPERBLOCK_SIZE,
+                1024,
             )
             .unwrap();
-            let sb = Ext4Superblock::from_disk_bytes(&raw);
-            assert_eq!(sb.blocks_count(), 32 * 1024);
-            assert_eq!(region.num_blocks * 512 / 4096, sb.blocks_count() + 1);
+            let (blocks, _) = filesystem_geometry(&raw);
+            assert_eq!(blocks, 32 * 1024);
+            assert_eq!(region.num_blocks * 512 / 4096, blocks + 1);
         }
         // Recreate the interruption between GPT publication and ext4 growth:
         // equal GPT bounds must not treat the old filesystem as complete.

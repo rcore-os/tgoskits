@@ -57,6 +57,7 @@ impl CacheIo {
 
 impl<'a> CachedRead<'a> {
     fn new(cached: &'a CacheIo, offset: u64, capacity: usize) -> VfsResult<Option<Self>> {
+        cached.shared.recover_resize_sync()?;
         let end = offset
             .saturating_add(capacity as u64)
             .min(cached.shared.len());
@@ -111,7 +112,8 @@ impl<'a> CachedRead<'a> {
                 Err(axfs_ng_vfs::VfsError::ResourceBusy) => {
                     // Ordinary buffered readers may wait for a layout mutation;
                     // fault preparation uses the same fill API and retries in MM.
-                    drop(self.cached.shared.mapping_layout_lock.lock());
+                    let _layout = self.cached.shared.mapping_layout_lock.lock()?;
+                    self.cached.shared.recover_resize_sync()?;
                 }
                 Err(error) => return Err(error),
             }

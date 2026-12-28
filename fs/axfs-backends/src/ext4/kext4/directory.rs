@@ -148,7 +148,15 @@ impl Inode {
                 uid,
                 gid,
             },
-            _ => return Err(VfsError::OperationNotSupported),
+            special => Operation::Mknod {
+                parent,
+                name,
+                uid,
+                gid,
+                mode: mode | ((special.node_type() as u16) << 12),
+                device: u32::try_from(special.device().unwrap_or_default().0)
+                    .map_err(|_| VfsError::InvalidInput)?,
+            },
         })
     }
 

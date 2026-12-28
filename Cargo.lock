@@ -1131,6 +1131,7 @@ dependencies = [
  "axfs-ramfs",
  "axpoll",
  "bitflags 2.13.2",
+ "event-listener",
  "heapless",
  "irq-framework",
  "log",
@@ -5177,7 +5178,7 @@ dependencies = [
 [[package]]
 name = "kext4"
 version = "0.1.0"
-source = "git+https://gitee.com/zr233/x-kernel.git?rev=1d5c559ab6c1db742f5e5616f5e83fd9effb3e19#1d5c559ab6c1db742f5e5616f5e83fd9effb3e19"
+source = "git+https://gitee.com/zr233/x-kernel.git?rev=9ab01160645d69974bdf3c211398c801ad21f7e4#9ab01160645d69974bdf3c211398c801ad21f7e4"
 dependencies = [
  "bitflags 2.13.2",
  "crc",

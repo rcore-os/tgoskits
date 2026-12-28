@@ -22,9 +22,11 @@ TGOSKits 的 `kext4` 功能开关把 ext4 挂载交给 X-Kernel 仓库维护的�
 
 ### 1.2 文件操作
 
-`resolve_async`、`metadata_async`、`read_dir_async`、`create_dir_async`、`link_async`、`rename_async` 和删除操作处理路径与名称。`read_at_async` 和 `write_at_async` 使用显式偏移，顺序读写在完成后更新文件位置。`append_async` 在事务内确定旧文件末尾并返回写入长度和新位置。`set_len_async` 和 `sync_async` 分别处理截断和持久化。
+`resolve_async`、`metadata_async`、`read_dir_async`、`create_dir_async`、`link_async`、`rename_async` 和删除操作处理路径与名称。`read_at_async` 和 `write_at_async` 使用显式偏移，顺序读写在完成后更新文件位置。`append_async` 在同一文件的布局变更范围内确定文件末尾并返回写入长度和新位置。`set_len_async` 和 `sync_async` 分别处理截断和持久化。
 
-`Inode` 使用 `NON_CACHEABLE`，让同步和异步文件读写观察同一块数据。常规文件单次最多传递 128 KiB，调用者须处理短读和短写。旧的缓存文件和已打开设备继续遵守各自提供者的兼容契约。
+普通文件的同步、异步和追加写共用 `ax-fs-ng` 的页缓存。命中同一页的并发读取共用一次填充，等待者可取消。每个 inode 的布局变更和写回各有独立的执行资格。脏页带版本，旧写回完成不会把更新的内容标为干净。截断等待者消失后，下一次访问通过 `settle_resize_async` 等先前发布结束并重新确认磁盘长度。底层单次传输最多 128 KiB，缓存层继续推进剩余范围或返回已完成长度。
+
+宿主管理页、内存回收、目录项和回写队列。共享引擎只在块版本有效时复用有限的元数据镜像，负责 extent、空洞、分配、日志和恢复。X-Kernel 使用 KVFS 和 PageCache，TGOSKits 使用自身的文件缓存。两边读写同一种磁盘格式。
 
 ## 2. 同一挂载点内的并发
 
@@ -57,7 +59,7 @@ sequenceDiagram
     E-->>F: try_take 的结果
 ```
 
-`Versions` 将块映射到 4096 个版本槽。偶数表示可读，奇数表示有写入者。读前观察版本，授权时按序占用写槽并复核读版本。冲突会释放本次预留，等待版本改变并重取快照。碰撞只增加重试。不同文件可在多个 CPU 上计算和提交读请求。共用 JBD2 日志的写事务仍按序发布，当前实现没有组提交。
+`Versions` 在 64 个分片中按物理块保存独立的版本。每片最多保留八个元数据块。偶数表示可读，奇数表示有写入者。授权时先预留写集合再复核读版本。冲突会释放预留，登记等待者后再检查冲突条件并重新取数。不同文件可在多个 CPU 上计算和提交读请求。共享 JBD2 日志的独立写事务仍按序发布。
 
 `Volume` 把分区起点加一次，每批最多 16 个请求。带异步端点的原生设备走拥有缓冲区的提交路径。设备完成前保留设备权限和缓存范围，等待者取消也不会提前释放。只有同步接口的文件镜像使用专用任务，队列中的命令拥有自己的数据。
 
@@ -81,7 +83,7 @@ sequenceDiagram
 
 在 `axfs-backends` 或向下传递该开关的系统入口启用 `kext4`。两个开关同时打开时只有共享后端注册 ext4，失败直接上报。要切回原实现需重新构建并关闭 `kext4`。同一卷不能被两套后端同时写入。
 
-当前只写入支持的带日志 extent 布局。索引目录变更、深层 extent 树修改、部分孤儿恢复格式和根分区扩容尚未覆盖。保留 `rsext4`，直至这些卷格式、恢复和根分区维护用例达到兼容要求。
+可写模式要求内置日志和支持的 extent 布局。共享库处理 HTree、深层 extent、两种孤儿记录、扩展属性、内部配额以及挂载前扩容。TGOSKits 通过 `grow` 在独占卷上扩容，完成后重新读取几何。两边的 VFS 暴露能力各受其 API 限制，TGOSKits 当前未接入 KVFS 的配额管理接口。外部日志、外部配额和已挂载卷的在线扩容仍不支持。保留默认的 `rsext4`，直到兼容性验证完成。
 
 ### 3.2 验收入口
 
@@ -92,4 +94,4 @@ cargo xtask ktest qemu -p starry-kernel --test axtest_kext4 --arch riscv64 \
   --config test-suit/starryos/qemu/standard/build-riscv64gc-unknown-none-elf.toml
 ```
 
-共享库的镜像和断电边界测试由 X-Kernel 的 `fs/filesystems/kext4/tests/operations.rs` 维护。KVFS 的测试另外验证缓存中尚未写回的目录变化，确保查找不会绕开已有事务。
+X-Kernel 的 `fs/filesystems/kext4/tests/` 验证真实镜像和断电边界。`kext4-kvfs/ut-tests/engine/` 验证内核 BIO、页缓存、挂载隔离及失败处置。

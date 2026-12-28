@@ -3,7 +3,6 @@
 
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -13,7 +12,10 @@ use core::{
     task::Poll,
 };
 
-use ::kext4::{AccessPlan, Effect, Error, Filesystem, Input, Operation, Output, Request, Step};
+use ::kext4::{
+    AccessPlan, Effect, Error, Filesystem, Input, Operation, Output, Request, Step,
+    access::{BlockVersion, Conflict, Observations, Reservation, VersionIndex},
+};
 use atomic_waker::AtomicWaker;
 use ax_block::os::sync::Mutex;
 use axfs_ng_vfs::{VfsError, VfsResult};
@@ -26,7 +28,7 @@ use super::{
     vfs_error,
 };
 
-const SLOTS: usize = 4096;
+const SHARDS: usize = 64;
 const BATCH: usize = 16;
 
 pub(super) struct Engine {
@@ -112,6 +114,8 @@ impl Engine {
                         None => engine.core.recover(id),
                     }
                     .map_err(vfs_error)?;
+                    let request =
+                        request.with_context(ax_block::os::time::wall_time().as_secs(), 0);
                     match engine.drive(request, &publishing).await {
                         Err(Error::Busy) => continue,
                         result => {
@@ -134,22 +138,36 @@ impl Engine {
         mut request: Request<'_>,
         publishing: &AtomicBool,
     ) -> ::kext4::Result<Output> {
-        let mut observed = BTreeMap::new();
+        let mut observed = Observations::default();
         let mut grant = None;
         let mut step = request.advance(Input::Run, BATCH)?;
         loop {
             step = match step {
                 Step::SubmitIo(batch) => {
+                    let mut next = Step::Wait;
                     let mut pending = Vec::with_capacity(batch.len());
                     for io in batch {
                         if let ::kext4::io::IoOperation::Read { block, .. } = &io.operation {
-                            self.versions.observe(*block, &mut observed).await?;
+                            if let Err(conflict) = observed.observe(self.versions.pin(*block)) {
+                                self.versions.wait_changed(conflict).await;
+                                return Err(Error::Busy);
+                            }
+                        }
+                        if let Some(block) = request.metadata_read(io.id) {
+                            let bytes = self.versions.shard(block).lock().cached(&observed, block);
+                            if let Some(bytes) = bytes {
+                                let done = ::kext4::io::IoCompletion {
+                                    id: io.id,
+                                    result: Ok(bytes.to_vec()),
+                                };
+                                next = request.advance(Input::Completion(done), BATCH)?;
+                                continue;
+                            }
                         }
                         pending.push(Box::pin(self.volume.submit(io, self.core.block_size())));
                     }
                     // Poll every transfer, retiring completions in device order.
                     // A failed member still drains all other admitted owners.
-                    let mut next = Step::Wait;
                     while !pending.is_empty() {
                         let done = poll_fn(|cx| {
                             for i in 0..pending.len() {
@@ -161,6 +179,9 @@ impl Engine {
                             Poll::Pending
                         })
                         .await;
+                        if let Some((block, image)) = request.metadata_image(&observed, &done) {
+                            self.versions.shard(block).lock().remember(image, 8);
+                        }
                         next = request.advance(Input::Completion(done), BATCH)?;
                     }
                     next
@@ -183,7 +204,20 @@ impl Engine {
                     drop(grant);
                     return outcome.result;
                 }
-                Step::Yield => request.advance(Input::Run, BATCH)?,
+                Step::Yield => {
+                    let mut yielded = false;
+                    poll_fn(|cx| {
+                        if yielded {
+                            Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    request.advance(Input::Run, BATCH)?
+                }
                 Step::Wait => return Err(Error::Invalid),
             };
         }
@@ -191,121 +225,87 @@ impl Engine {
 }
 
 struct Versions {
-    stamps: Vec<AtomicU64>,
+    index: Vec<Mutex<VersionIndex>>,
     waiters: Mutex<Vec<Weak<AtomicWaker>>>,
 }
 
 impl Versions {
     fn new() -> Self {
         Self {
-            stamps: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            index: (0..SHARDS)
+                .map(|_| Mutex::new_initialized(VersionIndex::default()))
+                .collect(),
             waiters: Mutex::new_initialized(Vec::new()),
         }
     }
 
-    async fn observe(
-        &self,
-        block: u64,
-        observed: &mut BTreeMap<usize, u64>,
-    ) -> ::kext4::Result<()> {
-        let slot = block as usize % SLOTS;
-        let value = self.stamps[slot].load(Ordering::Acquire);
-        if value % 2 != 0 {
-            self.wait_changed(slot, value).await;
-            return Err(Error::Busy);
-        }
-        if observed
-            .insert(slot, value)
-            .is_some_and(|previous| previous != value)
-        {
-            return Err(Error::Busy);
-        }
-        Ok(())
+    fn shard(&self, block: u64) -> &Mutex<VersionIndex> {
+        &self.index[block as usize % SHARDS]
+    }
+
+    fn pin(&self, block: u64) -> BlockVersion {
+        self.shard(block).lock().pin(block)
     }
 
     async fn reserve(
         &self,
         plan: &AccessPlan,
-        observed: &BTreeMap<usize, u64>,
-    ) -> ::kext4::Result<Reservation<'_>> {
-        let mut slots: Vec<_> = plan
-            .exclusive
-            .iter()
-            .map(|block| *block as usize % SLOTS)
-            .collect();
-        slots.sort_unstable();
-        slots.dedup();
-        let mut lease = Reservation {
-            versions: self,
-            held: Vec::with_capacity(slots.len()),
-        };
-        for index in slots {
-            let stamp = &self.stamps[index];
-            let version = stamp.load(Ordering::Acquire);
-            if version % 2 != 0 {
-                drop(lease);
-                self.wait_changed(index, version).await;
-                return Err(Error::Busy);
-            }
-            if stamp
-                .compare_exchange(version, version + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return Err(Error::Busy);
-            }
-            lease.held.push(index);
-        }
-        for (&index, &version) in observed {
-            let held = lease.held.binary_search(&index).is_ok();
-            if self.stamps[index].load(Ordering::Acquire) != version + u64::from(held) {
-                return Err(Error::Busy);
+        observed: &Observations,
+    ) -> ::kext4::Result<Grant<'_>> {
+        match observed.reserve(plan, |block| self.pin(block)) {
+            Ok(lease) => Ok(Grant {
+                owner: self,
+                lease: Some(lease),
+                publishing: !plan.exclusive.is_empty(),
+            }),
+            Err(conflict) => {
+                // A failed multi-block reservation may have released a prefix.
+                self.notify();
+                self.wait_changed(conflict).await;
+                Err(Error::Busy)
             }
         }
-        Ok(lease)
     }
 
-    async fn wait_changed(&self, index: usize, value: u64) {
+    async fn wait_changed(&self, conflict: Conflict) {
+        if !conflict.pending() {
+            return;
+        }
         let wake = Arc::new(AtomicWaker::new());
-
         poll_fn(|cx| {
             wake.register(cx.waker());
             let waiter = Arc::downgrade(&wake);
             let mut queue = self.waiters.lock();
+            if !conflict.pending() {
+                return Poll::Ready(());
+            }
             if !queue.iter().any(|item| item.ptr_eq(&waiter)) {
                 queue.push(waiter);
             }
-            if self.stamps[index].load(Ordering::Acquire) == value {
-                Poll::Pending
-            } else {
-                Poll::Ready(())
-            }
+            Poll::Pending
         })
         .await;
     }
 
     fn notify(&self) {
         let waiters = core::mem::take(&mut *self.waiters.lock());
-        for signal in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
-            signal.wake();
+        for waiter in waiters.into_iter().filter_map(|item| item.upgrade()) {
+            waiter.wake();
         }
     }
 }
 
-/// This token contains no lock guard. It can follow an in-flight transaction
-/// across CPUs and is released only after the last completion.
-struct Reservation<'a> {
-    versions: &'a Versions,
-    held: Vec<usize>,
+struct Grant<'a> {
+    owner: &'a Versions,
+    lease: Option<Reservation>,
+    publishing: bool,
 }
 
-impl Drop for Reservation<'_> {
+impl Drop for Grant<'_> {
     fn drop(&mut self) {
-        if self.held.is_empty() {
-            return;
+        drop(self.lease.take());
+        if self.publishing {
+            self.owner.notify();
         }
-        for &slot in &self.held {
-            self.versions.stamps[slot].fetch_add(1, Ordering::Release);
-        }
-        self.versions.notify();
     }
 }

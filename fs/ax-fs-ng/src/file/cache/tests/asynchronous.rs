@@ -1,0 +1,103 @@
+//! Deterministic suspension points at backing I/O boundaries.
+
+use core::{
+    future::poll_fn,
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+
+use super::*;
+
+pub(super) async fn suspend_once() {
+    let mut pending = true;
+    poll_fn(|cx| {
+        if core::mem::take(&mut pending) {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+}
+
+#[test]
+fn coalesced_fill_rechecks_a_sync_overwrite_before_publishing() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![1; PAGE_SIZE]));
+        let cached = reopen_cached_file(backing.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = [0];
+        let mut second = [0];
+        {
+            let mut owner = pin!(cached.read_at_async(&mut first, 0));
+            let mut joined = pin!(cached.read_at_async(&mut second, 0));
+            assert!(owner.as_mut().poll(&mut cx).is_pending());
+            assert!(joined.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(backing.state.lock().unwrap().read_calls, 1);
+            cached.write_at(&[2; PAGE_SIZE][..], 0).unwrap();
+            assert_eq!(owner.as_mut().poll(&mut cx), Poll::Ready(Ok(1)));
+            assert_eq!(joined.as_mut().poll(&mut cx), Poll::Ready(Ok(1)));
+        }
+        assert_eq!((first, second), ([2], [2]));
+        cached.sync(false).unwrap();
+    });
+}
+
+#[test]
+fn writeback_cancellation_and_redirty_retain_the_newest_generation() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![1; PAGE_SIZE]));
+        let cached = reopen_cached_file(backing.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        cached.write_at(&[2; PAGE_SIZE][..], 0).unwrap();
+        {
+            let mut cancelled = pin!(cached.sync_async(false));
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        }
+        let mut sync = pin!(cached.sync_async(false));
+        assert!(sync.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            pin!(cached.write_at_async(&[3], 0)).poll(&mut cx),
+            Poll::Ready(Ok(1))
+        );
+        assert_eq!(sync.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert_eq!(backing.state.lock().unwrap().physical_data[0], 2);
+        assert_eq!(cached.dirty_pages_in_range(0, 1).unwrap(), vec![0]);
+        cached.sync(false).unwrap();
+        assert_eq!(backing.state.lock().unwrap().physical_data[0], 3);
+    });
+}
+
+#[test]
+fn cancelled_truncate_settles_before_append_selects_eof() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![1; PAGE_SIZE]));
+        let cached = reopen_cached_file(backing.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        cached.write_at(&[2; PAGE_SIZE][..], 0).unwrap();
+        crate::os::task::install_test_runtime_ops();
+        let (waiting, registered) = std::sync::mpsc::channel();
+        cached
+            .shared
+            .writeback_lock
+            .on_wait(move || waiting.send(()).unwrap());
+        let reader = {
+            let mut truncate = pin!(cached.set_len_async(0));
+            assert!(truncate.as_mut().poll(&mut cx).is_pending());
+            let other = cached.clone();
+            let reader = std::thread::spawn(move || other.read_at(&mut [0][..], 0));
+            // Registration proves the synchronous reader really observed the
+            // pending resize. Cancellation must wake it and allow settlement.
+            registered.recv_timeout(Duration::from_secs(2)).unwrap();
+            reader
+        };
+        assert_eq!(reader.join().unwrap(), Ok(0));
+        let mut append = pin!(cached.append_async(&[3]));
+        assert!(append.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(append.as_mut().poll(&mut cx), Poll::Ready(Ok((1, 1))));
+        cached.sync(false).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(backing.state.lock().unwrap().physical_data[0], 3);
+    });
+}

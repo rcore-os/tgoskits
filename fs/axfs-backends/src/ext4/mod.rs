@@ -7,11 +7,12 @@ mod rsext4;
 use alloc::{boxed::Box, string::String, sync::Arc};
 
 use ax_block::{BlockDevice, BlockResult, block::BlockRegion};
-#[cfg(not(feature = "kext4"))]
-use ax_fs_ng::block_filesystem::{BlockFilesystemGrower, PreparedBlockFilesystem};
 use ax_fs_ng::{
     BlockFilesystemType,
-    block_filesystem::{self, BlockFilesystemAccess, BlockFilesystemBackend},
+    block_filesystem::{
+        self, BlockFilesystemAccess, BlockFilesystemBackend, BlockFilesystemGrower,
+        PreparedBlockFilesystem,
+    },
 };
 #[cfg(not(feature = "kext4"))]
 use axfs_ng_vfs::VfsError;
@@ -79,7 +80,6 @@ impl BlockFilesystemBackend for Ext4Backend {
         )
     }
 
-    #[cfg(not(feature = "kext4"))]
     fn grower(&self) -> Option<&dyn BlockFilesystemGrower> {
         Some(self)
     }
@@ -101,8 +101,17 @@ impl PreparedBlockFilesystem for PreparedExt4 {
     }
 }
 
-#[cfg(not(feature = "kext4"))]
 impl BlockFilesystemGrower for Ext4Backend {
+    #[cfg(feature = "kext4")]
+    fn prepare(
+        &self,
+        device: Box<dyn BlockDevice>,
+        region: BlockRegion,
+    ) -> VfsResult<Box<dyn PreparedBlockFilesystem>> {
+        kext4::grow::prepare(device, region)
+    }
+
+    #[cfg(not(feature = "kext4"))]
     fn prepare(
         &self,
         device: Box<dyn BlockDevice>,
@@ -170,5 +179,5 @@ pub(crate) fn mount_test_volume(
     )
 }
 
-#[cfg(all(test, feature = "host-test", not(feature = "kext4")))]
+#[cfg(all(test, feature = "host-test"))]
 mod boot_tests;

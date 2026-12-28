@@ -18,24 +18,55 @@ struct PageVersion {
 impl WritebackPages<'_> {
     pub(super) fn write_back(&self) -> VfsResult<()> {
         let mut cursor = 0;
-        while let Some(batch) = self.prepare_batch(&mut cursor)? {
+        while let Some(batch) = self.prepare_batch(&mut cursor, self.shared.io_lock.lock())? {
             super::super::backing::write_all_at(
                 self.shared.backing()?,
                 &batch.bytes,
                 batch.offset,
             )?;
-            self.complete_batch(&batch);
+            self.complete_batch(&batch, self.shared.io_lock.lock());
         }
         Ok(())
     }
 
-    fn prepare_batch(&self, cursor: &mut usize) -> VfsResult<Option<WritebackBatch>> {
+    pub(super) async fn write_async(&self) -> VfsResult<()> {
+        let mut cursor = 0;
+        while let Some(batch) =
+            self.prepare_batch(&mut cursor, self.shared.io_lock.lock_async().await)?
+        {
+            let mut done = 0;
+            while done < batch.bytes.len() {
+                let bytes = &batch.bytes[done..];
+                let offset = batch
+                    .offset
+                    .checked_add(done as u64)
+                    .ok_or(VfsError::InvalidInput)?;
+                let n = self
+                    .shared
+                    .backing()?
+                    .inner()
+                    .write_at_async(bytes, offset)
+                    .await?;
+                if n == 0 || n > bytes.len() {
+                    return Err(VfsError::Io);
+                }
+                done += n;
+            }
+            self.complete_batch(&batch, self.shared.io_lock.lock_async().await);
+        }
+        Ok(())
+    }
+
+    fn prepare_batch(
+        &self,
+        cursor: &mut usize,
+        _io: super::super::admission::IoGuard<'_>,
+    ) -> VfsResult<Option<WritebackBatch>> {
         let capacity = (self.pages.len() - *cursor).min(MAX_BATCH_PAGES);
         if capacity == 0 {
             return Ok(None);
         }
         let mut batch = WritebackBatch::new(capacity)?;
-        let _io = self.shared.io_lock.lock();
         #[cfg(feature = "vfs")]
         if self.shared.is_unlinked() || self.shared.is_closed_zero_link() {
             return Ok(None);
@@ -79,8 +110,7 @@ impl WritebackPages<'_> {
         Ok((!batch.bytes.is_empty()).then_some(batch))
     }
 
-    fn complete_batch(&self, batch: &WritebackBatch) {
-        let _io = self.shared.io_lock.lock();
+    fn complete_batch(&self, batch: &WritebackBatch, _io: super::super::admission::IoGuard<'_>) {
         let mut cache = self.shared.page_cache.lock();
         for version in &batch.versions {
             let tracked = &self.pages[version.selection_index];

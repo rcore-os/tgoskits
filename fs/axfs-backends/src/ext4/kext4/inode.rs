@@ -36,7 +36,10 @@ impl NodeOps for Inode {
         self
     }
     fn flags(&self) -> NodeFlags {
-        NodeFlags::BLOCKING | NodeFlags::NON_CACHEABLE
+        NodeFlags::BLOCKING
+    }
+    fn xattr_ops(&self) -> Option<&dyn axfs_ng_vfs::XattrOps> {
+        Some(self)
     }
     fn metadata_lock(&self) -> Option<&InodeLock> {
         Some(&self.identity.lock)
@@ -65,7 +68,7 @@ impl NodeOps for Inode {
                 size: inode.size,
                 block_size: self.fs().engine.core.superblock().block_size().into(),
                 blocks: inode.blocks,
-                rdev: Default::default(),
+                rdev: axfs_ng_vfs::DeviceId(u64::from(inode.device)),
                 atime: FileTime::from_secs(inode.atime.into()),
                 mtime: FileTime::from_secs(inode.mtime.into()),
                 ctime: FileTime::from_secs(inode.ctime.into()),
@@ -95,15 +98,14 @@ impl NodeOps for Inode {
     }
 
     fn sync_async(&self, _data_only: bool) -> VfsFuture<'_, ()> {
-        self.fs().flush_async()
+        Box::pin(async move { self.fs().run_async(Operation::Sync).await.map(|_| ()) })
     }
 }
 
 impl RegularFileOps for Inode {
     fn pin_data(self: Arc<Self>) -> VfsResult<FileNode> {
-        if self.metadata()?.node_type != NodeType::RegularFile {
-            return Err(VfsError::InvalidInput);
-        }
+        // Only regular files receive a FileNode at lookup. Pinning their
+        // existing identity must not issue blocking I/O during async open.
         Ok(FileNode::new(self))
     }
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
@@ -114,6 +116,42 @@ impl RegularFileOps for Inode {
     }
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         wait(self.append_async(buf))
+    }
+    fn settle_resize(&self) -> VfsResult<u64> {
+        wait(self.settle_resize_async())
+    }
+    fn settle_resize_async(&self) -> VfsFuture<'_, u64> {
+        Box::pin(async move {
+            self.fs().engine.admit()?.drain_earlier().await;
+            Ok(self.metadata_async().await?.size)
+        })
+    }
+    fn operate_range(
+        &self,
+        offset: u64,
+        len: u64,
+        op: axfs_ng_vfs::FileRangeOperation,
+    ) -> VfsResult<()> {
+        let axfs_ng_vfs::FileRangeOperation::Allocate(mode) = op else {
+            return Err(VfsError::OperationNotSupported);
+        };
+        self.fs().run(Operation::Preallocate {
+            ino: self.number(),
+            offset,
+            len,
+            keep_size: mode == axfs_ng_vfs::PreallocationMode::KeepSize,
+        })?;
+        Ok(())
+    }
+
+    fn map_extents(
+        &self,
+        offset: u64,
+        len: u64,
+        target: axfs_ng_vfs::FileExtentTarget,
+        limit: usize,
+    ) -> VfsResult<axfs_ng_vfs::FileExtentMap> {
+        self.extents(offset, len, target, limit)
     }
     fn set_len(&self, len: u64) -> VfsResult<()> {
         wait(self.set_len_async(len))
@@ -199,5 +237,67 @@ impl SymlinkOps for Inode {
             };
             String::from_utf8(bytes).map_err(|_| VfsError::InvalidData)
         })
+    }
+}
+
+impl Inode {
+    fn extents(
+        &self,
+        offset: u64,
+        len: u64,
+        target: axfs_ng_vfs::FileExtentTarget,
+        limit: usize,
+    ) -> VfsResult<axfs_ng_vfs::FileExtentMap> {
+        use axfs_ng_vfs::{FileExtent, FileExtentMap, FileExtentState, FileExtentTarget};
+        if target != FileExtentTarget::Data {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let bs = self.fs().engine.core.block_size() as u64;
+        let mut start = offset / bs;
+        let end = offset.saturating_add(len).div_ceil(bs).min(u32::MAX as u64);
+        let mut result = FileExtentMap {
+            extents: alloc::vec::Vec::new(),
+            mapped_extents: 0,
+            complete: true,
+        };
+        while start < end {
+            let Output::Mapped {
+                physical,
+                len,
+                unwritten,
+            } = self.fs().run(Operation::MapRange {
+                ino: self.number(),
+                logical: start as u32,
+                len: (end - start) as u32,
+            })?
+            else {
+                return Err(VfsError::Io);
+            };
+            if len == 0 {
+                return Err(VfsError::FilesystemCorrupted);
+            }
+            if let Some(block) = physical {
+                if limit != 0 {
+                    if result.extents.len() >= limit {
+                        result.complete = false;
+                        break;
+                    }
+                    result.extents.push(FileExtent {
+                        logical_start: start * bs,
+                        physical_start: block * bs,
+                        length: u64::from(len) * bs,
+                        state: if unwritten {
+                            FileExtentState::Unwritten
+                        } else {
+                            FileExtentState::Initialized
+                        },
+                        merged: false,
+                    });
+                }
+                result.mapped_extents += 1;
+            }
+            start += u64::from(len);
+        }
+        Ok(result)
     }
 }

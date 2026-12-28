@@ -180,6 +180,19 @@ pub trait RegularFileOps: NodeOps {
         alloc::boxed::Box::pin(async move { self.append(buf) })
     }
 
+    /// Synchronous settlement after a possibly cancelled resize. Backends
+    /// with detached commits must wait for those commits before reading EOF.
+    fn settle_resize(&self) -> VfsResult<u64> {
+        self.len()
+    }
+
+    /// Returns the authoritative length after all previously submitted
+    /// resizes have settled. Providers that commit after cancellation must
+    /// order this query behind those commits, even after the future is dropped.
+    fn settle_resize_async(&self) -> crate::VfsFuture<'_, u64> {
+        self.len_async()
+    }
+
     /// Asynchronous counterpart of [`Self::set_len`].
     fn set_len_async(&self, len: u64) -> crate::VfsFuture<'_, ()> {
         alloc::boxed::Box::pin(async move { self.set_len(len) })

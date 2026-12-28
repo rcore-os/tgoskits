@@ -2,13 +2,12 @@
 
 use core::{io::BorrowedCursor, ops::Range, sync::atomic::Ordering};
 
-use super::CachedFileShared;
-use crate::os::sync::MutexGuard;
+use super::{CachedFileShared, admission::IoGuard};
 
 /// Keeps tentative content changes hidden until commit or rollback completes.
 pub(super) struct CacheUpdateGuard<'a> {
     shared: &'a CachedFileShared,
-    io: Option<MutexGuard<'a, ()>>,
+    io: Option<IoGuard<'a>>,
 }
 
 impl CacheUpdateGuard<'_> {
@@ -27,7 +26,14 @@ impl CacheUpdateGuard<'_> {
 
 impl CachedFileShared {
     pub(super) fn lock_for_update(&self) -> CacheUpdateGuard<'_> {
-        let io = self.io_lock.lock();
+        self.start_update(self.io_lock.lock())
+    }
+
+    pub(super) async fn update_async(&self) -> CacheUpdateGuard<'_> {
+        self.start_update(self.io_lock.lock_async().await)
+    }
+
+    fn start_update<'a>(&'a self, io: IoGuard<'a>) -> CacheUpdateGuard<'a> {
         self.pending_fills.invalidate();
         // Only this lock's owner can publish or clear the update state. Every
         // content mutation subsequently takes page_cache, in that order.

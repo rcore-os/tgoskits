@@ -23,6 +23,7 @@ struct TestMappingEndpoint {
     callback: Arc<dyn Fn(CacheMappingEvent) -> CacheMappingResult + Send + Sync>,
 }
 
+mod asynchronous;
 mod fill;
 mod mapping;
 mod read;
@@ -246,6 +247,37 @@ impl NodeOps for CacheTestFile {
 }
 
 impl RegularFileOps for CacheTestFile {
+    fn read_at_async<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+        offset: u64,
+    ) -> axfs_ng_vfs::VfsFuture<'a, usize> {
+        Box::pin(async move {
+            let count = self.read_at(buf, offset)?;
+            asynchronous::suspend_once().await;
+            Ok(count)
+        })
+    }
+
+    fn write_at_async<'a>(
+        &'a self,
+        buf: &'a [u8],
+        offset: u64,
+    ) -> axfs_ng_vfs::VfsFuture<'a, usize> {
+        Box::pin(async move {
+            asynchronous::suspend_once().await;
+            self.write_at(buf, offset)
+        })
+    }
+
+    fn set_len_async(&self, len: u64) -> axfs_ng_vfs::VfsFuture<'_, ()> {
+        Box::pin(async move {
+            let result = self.set_len(len);
+            asynchronous::suspend_once().await;
+            result
+        })
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let observer = self.read_observer.lock().unwrap().clone();
         if let Some(observer) = observer {

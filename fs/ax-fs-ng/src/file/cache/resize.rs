@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use axfs_ng_vfs::{FileNode, FileRangeOperation, PreallocationMode, VfsError, VfsResult};
 
@@ -89,8 +90,12 @@ impl DetachedPageBatch {
 }
 
 impl RetiredPageBatch {
-    fn restore(mut self, cached: &CacheIo) {
-        let mut guard = cached.shared.page_cache.lock();
+    fn restore(self, cached: &CacheIo) {
+        self.restore_shared(&cached.shared);
+    }
+
+    fn restore_shared(mut self, shared: &super::CachedFileShared) {
+        let mut guard = shared.page_cache.lock();
         while let Some((page_number, page)) = self.pages.pop() {
             if let Some(page) = guard.put(page_number, page) {
                 self.replaced.push(page);
@@ -114,8 +119,10 @@ impl CacheIo {
     pub fn preallocate(&self, offset: u64, len: u64, mode: PreallocationMode) -> VfsResult<()> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
-        let _layout = self.shared.mapping_layout_lock.lock();
-        let _writeback = self.shared.writeback_lock.lock();
+        let _layout = self.shared.mapping_layout_lock.lock()?;
+        self.shared.recover_resize_sync()?;
+        let _writeback = self.shared.writeback_lock.lock()?;
+        self.shared.settle_resize_sync()?;
         let _io = self.shared.io_lock.lock();
         let next_epoch = (mode == PreallocationMode::ExtendSize && end > self.shared.len())
             .then(|| self.shared.prepare_mapping_epoch())
@@ -175,7 +182,8 @@ impl CacheIo {
                 self.writeback_pages(&affected_pages)?;
             }
 
-            let _writeback = self.shared.writeback_lock.lock();
+            let _writeback = self.shared.writeback_lock.lock()?;
+            self.shared.settle_resize_sync()?;
             let _io = self.shared.io_lock.lock();
             if self.shared.len() != observed_len
                 || !self.cached_page_set_matches(start_page, end_page, &affected_pages)
@@ -271,7 +279,8 @@ impl CacheIo {
             }
 
             let mut discarded = DetachedPageBatch::prepare(affected_pages.len())?;
-            let _writeback = self.shared.writeback_lock.lock();
+            let _writeback = self.shared.writeback_lock.lock()?;
+            self.shared.settle_resize_sync()?;
             let io = self.shared.io_lock.lock();
             if self.shared.len() != observed_len {
                 continue;
@@ -604,7 +613,8 @@ impl CacheIo {
             let _mapping_update = (observed_len != len)
                 .then(|| self.begin_mapping_update())
                 .transpose()?;
-            let _writeback = self.shared.writeback_lock.lock();
+            let _writeback = self.shared.writeback_lock.lock()?;
+            self.shared.settle_resize_sync()?;
             if self.shared.len() != observed_len
                 || prepared_epoch
                     .is_some_and(|epoch| !self.shared.prepared_mapping_epoch_is_current(epoch))
@@ -819,5 +829,187 @@ impl CacheIo {
             drop(io);
             return Ok(());
         }
+    }
+}
+
+/// If a submitted resize outlives its future, this inode retains both
+/// the discarded frames and the publication barrier until settlement.
+pub(super) struct PendingResize {
+    len: u64,
+    epoch: u64,
+    retired: Option<RetiredPageBatch>,
+}
+
+impl super::CachedFileShared {
+    pub(super) fn recover_resize_sync(&self) -> VfsResult<()> {
+        if self.resize_pending.load(Ordering::Acquire) {
+            let _round = self.writeback_lock.lock()?;
+            self.settle_resize_sync()?;
+        }
+        Ok(())
+    }
+
+    // The caller owns writeback admission. Settlement can run without
+    // layout admission because the mapping barrier excludes other updates.
+    pub(super) fn settle_resize_sync(&self) -> VfsResult<()> {
+        if self.resize_pending.load(Ordering::Acquire) {
+            let len = self.backing()?.inner().settle_resize()?;
+            self.finish_resize(len)?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn settle_resize(&self) -> VfsResult<()> {
+        if self.resize_pending.load(Ordering::Acquire) {
+            let len = self.backing()?.inner().settle_resize_async().await?;
+            self.finish_resize(len)?;
+        }
+        Ok(())
+    }
+
+    // The writeback reservation and published mapping barrier exclude
+    // content mutation. All older fills were invalidated under I/O exclusion.
+    fn finish_resize(&self, len: u64) -> VfsResult<()> {
+        let old = self.len();
+        let mut pending = self.pending_resize.lock();
+        if len != old && pending.as_ref().is_none_or(|resize| resize.len != len) {
+            return Err(VfsError::BadState);
+        }
+        let resize = pending.take().ok_or(VfsError::BadState)?;
+        drop(pending);
+        if old != len {
+            let boundary = old.min(len);
+            let tail = (boundary % PAGE_SIZE as u64) as usize;
+            if tail != 0
+                && let Some(mut page) = self
+                    .page_cache
+                    .lock()
+                    .get_mut(&((boundary / PAGE_SIZE as u64) as u32))
+            {
+                page.data()[tail..].fill(0);
+                if old < len && self.backing.is_some() {
+                    page.mark_dirty();
+                }
+            }
+            self.set_len(len);
+            self.publish_mapping_epoch(resize.epoch);
+        }
+        if let Some(retired) = resize.retired {
+            if len == old {
+                retired.restore_shared(self);
+            } else {
+                retired.retire_invalidated();
+            }
+        }
+        self.mapping_update_in_progress
+            .store(false, Ordering::Release);
+        self.resize_pending.store(false, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl CacheIo {
+    // The caller owns layout admission, including append offset selection.
+    pub(super) async fn resize_async(&self, len: u64) -> VfsResult<()> {
+        let _round = self.shared.writeback_lock.reserve().await;
+        self.shared.settle_resize().await?;
+        self.shared.ensure_writeback_owner_active()?;
+        let old = self.shared.len();
+        if old == len {
+            if let Some(resize) = &self.resident_resize {
+                return resize.set_len(len);
+            }
+            return self.file.inner().set_len_async(len).await;
+        }
+        let epoch = self.shared.prepare_mapping_epoch()?;
+        // Preserve the prefix and sanitize the old EOF tail even when the
+        // backing device retains unused bytes in a partially allocated block.
+        let _boundary_pin =
+            if !self.in_memory() && old < len && !old.is_multiple_of(PAGE_SIZE as u64) {
+                let pn =
+                    u32::try_from(old / PAGE_SIZE as u64).map_err(|_| VfsError::FileTooLarge)?;
+                loop {
+                    self.fill_async(pn, 1).await?;
+                    if let Some(pin) = self.pin_cached_page_if_present(pn)? {
+                        break Some(pin);
+                    }
+                }
+            } else {
+                None
+            };
+        let io = self.shared.io_lock.lock_async().await;
+        self.shared
+            .mapping_update_in_progress
+            .store(true, Ordering::Release);
+        let retired = match self.prepare_resize(io, old, len) {
+            Ok(retired) => retired,
+            Err(error) => {
+                self.shared
+                    .mapping_update_in_progress
+                    .store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
+        *self.shared.pending_resize.lock() = Some(PendingResize {
+            len,
+            epoch,
+            retired,
+        });
+        self.shared.resize_pending.store(true, Ordering::Release);
+        if let Some(resize) = &self.resident_resize {
+            // Resident quota accounting is local. Publish it and the new EOF
+            // in the same poll, with no cancellable interval between them.
+            let result = resize.set_len(len);
+            self.shared
+                .finish_resize(if result.is_ok() { len } else { old })?;
+            return result;
+        }
+        match self.file.inner().set_len_async(len).await {
+            Ok(()) => self.shared.finish_resize(len),
+            Err(error) => {
+                self.shared.settle_resize().await?;
+                Err(error)
+            }
+        }
+    }
+
+    fn prepare_resize(
+        &self,
+        io: super::admission::IoGuard<'_>,
+        old: u64,
+        len: u64,
+    ) -> VfsResult<Option<RetiredPageBatch>> {
+        let discarded = {
+            self.shared.pending_fills.invalidate();
+            (len < old)
+                .then(|| self.take_discarded_pages_locked(len))
+                .transpose()?
+        };
+        drop(io);
+        let boundary = old.min(len);
+        let retired = discarded
+            .map(|pages| self.notify_discarded_pages(pages))
+            .transpose()?;
+        if !boundary.is_multiple_of(PAGE_SIZE as u64) {
+            let pn = (boundary / PAGE_SIZE as u64) as u32;
+            let result = if len < old {
+                self.invalidate_page_mappings(pn).and_then(|ok| {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(VfsError::ResourceBusy)
+                    }
+                })
+            } else {
+                self.shared.protect_dirty_pages_before_writeback(&[pn])
+            };
+            if let Err(error) = result {
+                if let Some(retired) = retired {
+                    retired.restore(self);
+                }
+                return Err(error);
+            }
+        }
+        Ok(retired)
     }
 }

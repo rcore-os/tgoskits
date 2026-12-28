@@ -357,7 +357,13 @@ impl OpenOptions {
             });
         }
         if always_cache || (!self.direct && !node_flags.contains(NodeFlags::NON_CACHEABLE)) {
-            FileBackend::new_cached(loc)
+            if ASYNC {
+                Ok(FileBackend::Cached(
+                    super::CachedFile::get_or_create_async(loc).await?,
+                ))
+            } else {
+                FileBackend::new_cached(loc)
+            }
         } else {
             Ok(FileBackend::new_direct(loc))
         }

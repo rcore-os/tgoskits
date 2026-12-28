@@ -159,7 +159,7 @@ impl FileBackend {
     /// Returns the backend-visible file length.
     pub fn len(&self) -> VfsResult<u64> {
         match self {
-            Self::Cached(cached) => Ok(cached.len()),
+            Self::Cached(cached) => cached.settled_len(),
             Self::Direct(loc) => loc.len(),
             Self::OpenedRegular { operations, .. } => operations.inner().len(),
             Self::Opened { io, .. } => io.len(),
@@ -455,7 +455,8 @@ impl FileBackend {
     /// Asynchronous read at using this description's selected backend.
     pub async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         match self {
-            Self::Cached(_) | Self::Opened { .. } => self.read_at(buf, offset),
+            Self::Cached(cache) => cache.read_at_async(buf, offset).await,
+            Self::Opened { .. } => self.read_at(buf, offset),
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 self.regular_operations()?
                     .inner()
@@ -468,7 +469,8 @@ impl FileBackend {
     /// Asynchronous write at using this description's selected backend.
     pub async fn write_at_async(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         match self {
-            Self::Cached(_) | Self::Opened { .. } => self.write_at(buf, offset),
+            Self::Cached(cache) => cache.write_at_async(buf, offset).await,
+            Self::Opened { .. } => self.write_at(buf, offset),
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 self.regular_operations()?
                     .inner()
@@ -481,7 +483,8 @@ impl FileBackend {
     /// Asynchronous append using this description's selected backend.
     pub async fn append_async(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         match self {
-            Self::Cached(_) | Self::Opened { .. } => self.append(buf),
+            Self::Cached(cache) => cache.append_async(buf).await,
+            Self::Opened { .. } => self.append(buf),
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 self.regular_operations()?.inner().append_async(buf).await
             }
@@ -491,7 +494,8 @@ impl FileBackend {
     /// Asynchronous set len using this description's selected backend.
     pub async fn set_len_async(&self, len: u64) -> VfsResult<()> {
         match self {
-            Self::Cached(_) | Self::Opened { .. } => self.set_len(len),
+            Self::Cached(cache) => cache.set_len_async(len).await,
+            Self::Opened { .. } => self.set_len(len),
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 self.regular_operations()?.inner().set_len_async(len).await
             }
@@ -501,7 +505,8 @@ impl FileBackend {
     /// Asynchronous sync using this description's selected backend.
     pub async fn sync_async(&self, data_only: bool) -> VfsResult<()> {
         match self {
-            Self::Cached(_) | Self::Opened { .. } => self.sync(data_only),
+            Self::Cached(cache) => cache.sync_async(data_only).await,
+            Self::Opened { .. } => self.sync(data_only),
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 self.regular_operations()?
                     .inner()

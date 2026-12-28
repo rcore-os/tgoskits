@@ -156,6 +156,11 @@ pub trait NodeOps: Send + Sync + 'static {
         alloc::boxed::Box::pin(async move { self.update_metadata(update) })
     }
 
+    /// Asynchronous counterpart of [`Self::writeback_policy`].
+    fn writeback_policy_async(&self) -> crate::VfsFuture<'_, WritebackPolicy> {
+        alloc::boxed::Box::pin(async move { self.writeback_policy() })
+    }
+
     /// Asynchronous counterpart of [`Self::sync`].
     fn sync_async(&self, data_only: bool) -> crate::VfsFuture<'_, ()> {
         alloc::boxed::Box::pin(async move { self.sync(data_only) })

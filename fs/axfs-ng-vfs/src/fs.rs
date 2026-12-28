@@ -240,6 +240,15 @@ pub trait CacheHost: Send + Sync {
     /// Writes back cached files belonging to `id` using the requested `mode`.
     fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()>;
 
+    /// Awaits file data publication before the filesystem barrier.
+    fn writeback_filesystem_async(
+        &self,
+        id: FilesystemId,
+        mode: CacheWriteback,
+    ) -> crate::VfsFuture<'_, ()> {
+        alloc::boxed::Box::pin(async move { self.writeback_filesystem(id, mode) })
+    }
+
     /// Retires page-cache ownership for filesystem `id` after its last user leaves.
     fn retire_filesystem(&self, id: FilesystemId) -> VfsResult<()>;
 
