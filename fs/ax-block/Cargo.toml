@@ -7,6 +7,7 @@ repository = "https://github.com/rcore-os/tgoskits"
 description = "Portable physical block runtime, coherent cache and volume layout"
 
 [features]
+host-image-tests = ["host-test"]
 cache = ["dep:bitflags", "dep:hashbrown"]
 write-zeroes = ["cache"]
 reclaim = ["cache"]
@@ -37,3 +38,7 @@ name = "axtest"
 target = "x86_64-unknown-linux-gnu"
 features = ["host-test", "write-zeroes", "reclaim"]
 rustflags = ["--cfg", "axtest"]
+
+[[test]]
+name = "partition_growth"
+required-features = ["host-image-tests"]

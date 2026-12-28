@@ -591,7 +591,10 @@ mod capture {
                 let mut reader = io::BufReader::new(&mut server);
                 reader.read_line(&mut command).unwrap();
                 assert!(command.starts_with("memsave 0x1234 4 "));
-                std::thread::sleep(Duration::from_millis(100));
+                assert!(
+                    !writer_path.exists(),
+                    "stale data must be removed before memsave"
+                );
                 fs::write(writer_path, b"new!").unwrap();
                 let mut quit = String::new();
                 reader.read_line(&mut quit).unwrap();

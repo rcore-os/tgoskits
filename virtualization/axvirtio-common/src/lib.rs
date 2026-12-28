@@ -7,8 +7,11 @@
 #![no_std]
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(any(test, all(feature = "host-test", not(target_os = "none"))))]
 extern crate std;
+
+#[cfg(any(test, all(feature = "host-test", not(target_os = "none"))))]
+pub mod host_test;
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]

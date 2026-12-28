@@ -145,18 +145,14 @@ fn reset_waits_for_command_interrupt_transition() {
         .expect("command transition should be admitted");
 
     let reset_transport = StdArc::clone(&transport);
-    let reset = thread::spawn(move || reset_transport.reset());
-    while !transport.activity.resetting.load(Ordering::Acquire)
-        || transport.activity.accepting.load(Ordering::Acquire)
-    {
-        thread::yield_now();
-    }
+    let (resume, reset) = crate::host_test::pause_at_reset_drain(move || reset_transport.reset());
     assert!(transport.activity.resetting.load(Ordering::Acquire));
     assert!(!transport.activity.accepting.load(Ordering::Acquire));
 
     transport.complete_interrupt_transition(transition.transition(), true);
     allow_reset.store(true, Ordering::Release);
     drop(transition);
+    resume.send(()).unwrap();
     assert!(reset.join().expect("reset thread should finish").is_ok());
 }
 
@@ -253,17 +249,13 @@ fn reset_waits_for_isr_read_transition() {
     assert_eq!(value, 1);
 
     let reset_transport = StdArc::clone(&transport);
-    let reset = thread::spawn(move || reset_transport.reset());
-    while !transport.activity.resetting.load(Ordering::Acquire)
-        || transport.activity.accepting.load(Ordering::Acquire)
-    {
-        thread::yield_now();
-    }
+    let (resume, reset) = crate::host_test::pause_at_reset_drain(move || reset_transport.reset());
     assert!(transport.activity.resetting.load(Ordering::Acquire));
     assert!(!transport.activity.accepting.load(Ordering::Acquire));
 
     transport.complete_interrupt_transition(transition.transition(), true);
     allow_reset.store(true, Ordering::Release);
     drop(transition);
+    resume.send(()).unwrap();
     assert!(reset.join().expect("reset thread should finish").is_ok());
 }

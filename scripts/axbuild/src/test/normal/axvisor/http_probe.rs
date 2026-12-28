@@ -288,9 +288,9 @@ fn wait_probe_asset(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     #[cfg(unix)]
-    use std::{fs, time::Instant};
+    use std::fs;
+    use std::path::PathBuf;
 
     use super::*;
 
@@ -334,14 +334,19 @@ mod tests {
     fn bounded_probe_reaps_a_running_child_and_does_not_report_success() {
         let dir = fixture_dir();
         let script = write_blocking_fixture_probe(dir.path(), "blocking.sh");
-        let config = test_config(script);
+        let mut config = test_config(script);
+        let ready = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        config.env.insert(
+            "PROBE_READY_PORT".into(),
+            ready.local_addr().unwrap().port().to_string(),
+        );
         let outcome = run_bounded(
             "127.0.0.1:1",
             &config,
             dir.path(),
             None,
             Arc::new(AtomicBool::new(false)),
-            Some(Duration::from_millis(50)),
+            Some(Duration::ZERO),
         );
         assert!(
             outcome
@@ -367,13 +372,17 @@ mod tests {
         path
     }
 
-    /// Write an executable probe asset that records startup and then blocks.
+    /// A private datagram socket acknowledges startup without polling the filesystem.
     #[cfg(unix)]
     fn write_blocking_fixture_probe(dir: &Path, name: &str) -> PathBuf {
         use std::{fs, os::unix::fs::PermissionsExt};
         let path = dir.join(name);
-        let script =
-            "#!/bin/sh\nprintf started > \"$AXVISOR_HTTP_CASE_DIR/started.txt\"\nexec sleep 30\n";
+        let script = r#"#!/usr/bin/env python3
+import os, signal, socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.sendto(b"started", ("127.0.0.1", int(os.environ["PROBE_READY_PORT"])))
+signal.pause()
+"#;
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
@@ -486,25 +495,28 @@ mod tests {
     fn run_kills_the_probe_asset_when_stop_is_requested() {
         let dir = fixture_dir();
         write_blocking_fixture_probe(dir.path(), "http_probe.py");
-        let config = test_config(PathBuf::from("http_probe.py"));
+        let ready = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        ready
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut config = test_config(PathBuf::from("http_probe.py"));
+        config.env.insert(
+            "PROBE_READY_PORT".into(),
+            ready.local_addr().unwrap().port().to_string(),
+        );
         let case_dir = dir.path().to_path_buf();
-        let started = case_dir.join("started.txt");
         let stop = Arc::new(AtomicBool::new(false));
         let run_stop = stop.clone();
         let probe_thread =
             thread::spawn(move || run("127.0.0.1:12345", &config, &case_dir, None, run_stop));
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !started.is_file() {
-            assert!(
-                Instant::now() < deadline,
-                "probe asset did not start before the test deadline"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        let mut message = [0; 7];
+        let received = ready.recv(&mut message);
         stop.store(true, Ordering::Release);
-
-        let error = probe_thread.join().unwrap().verdict.unwrap_err();
+        let outcome = probe_thread.join().unwrap();
+        assert_eq!(received.unwrap(), message.len(), "{:?}", outcome.verdict);
+        assert_eq!(&message, b"started");
+        let error = outcome.verdict.unwrap_err();
         assert!(
             error.to_string().contains("was killed"),
             "unexpected error: {error:#}"

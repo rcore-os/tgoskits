@@ -84,12 +84,8 @@ pub(crate) fn ensure_rootfs_free_space(
     let current_size = fs::metadata(image)
         .with_context(|| format!("failed to stat {}", image.display()))?
         .len();
-    let margin = std::cmp::max(GROW_MARGIN, deficit / 10);
-    let target_size = current_size
-        .checked_add(deficit)
-        .and_then(|size| size.checked_add(margin))
+    let target_mib = growth_target_mib(current_size, deficit)
         .ok_or_else(|| anyhow::anyhow!("rootfs image is too large to grow: {}", image.display()))?;
-    let target_mib = target_size.div_ceil(MIB);
 
     println!(
         "[axbuild] growing rootfs {}: free {} MiB, required {} MiB, target {} MiB",
@@ -119,6 +115,16 @@ pub(crate) fn ensure_rootfs_free_space(
         required_free_bytes / MIB
     );
     Ok(())
+}
+
+fn growth_target_mib(current_size: u64, deficit: u64) -> Option<u64> {
+    let margin = std::cmp::max(GROW_MARGIN, deficit / 10);
+    Some(
+        current_size
+            .checked_add(deficit)?
+            .checked_add(margin)?
+            .div_ceil(MIB),
+    )
 }
 
 /// Returns the ext4 block size and free block count reported by `debugfs`.
@@ -260,11 +266,30 @@ fn find_in_path(tool_name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn growth_reserves_metadata_space_and_rounds_up() {
+        assert_eq!(growth_target_mib(8 * MIB, 1), Some(25));
+        assert_eq!(growth_target_mib(8 * MIB, 200 * MIB), Some(228));
+        assert_eq!(growth_target_mib(u64::MAX - MIB, MIB), None);
+    }
+
+    #[test]
+    fn parse_stats_fields() {
+        let text = "Block count: 4096\nFree blocks: 1234\nBlock size: 4096\n";
+        assert_eq!(parse_stat(text, "Block size"), Some(4096));
+        assert_eq!(parse_stat(text, "Free blocks"), Some(1234));
+        assert_eq!(parse_stat(text, "Missing"), None);
+    }
+}
+
+#[cfg(all(test, unix, feature = "host-image-tests"))]
+mod image_tests {
     use tempfile::tempdir;
 
     use super::*;
 
-    #[cfg(unix)]
     fn make_ext4(path: &Path, size: &str) {
         assert!(
             Command::new("truncate")
@@ -285,15 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_stats_fields() {
-        let text = "Block count: 4096\nFree blocks: 1234\nBlock size: 4096\n";
-        assert_eq!(parse_stat(text, "Block size"), Some(4096));
-        assert_eq!(parse_stat(text, "Free blocks"), Some(1234));
-        assert_eq!(parse_stat(text, "Missing"), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn ext4_space_reads_a_real_image() {
         let root = tempdir().unwrap();
         let image = root.path().join("rootfs.img");
@@ -304,7 +320,6 @@ mod tests {
         assert!(free_blocks > 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn ensure_free_space_grows_a_small_image() {
         let root = tempdir().unwrap();
@@ -323,7 +338,6 @@ mod tests {
         assert!(block_size * free_blocks >= required);
     }
 
-    #[cfg(unix)]
     #[test]
     fn ensure_free_space_keeps_an_image_that_already_fits() {
         let root = tempdir().unwrap();

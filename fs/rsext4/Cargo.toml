@@ -17,6 +17,7 @@ thiserror.workspace = true
 vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false, features = ["alloc"], optional = true }
 
 [features]
+host-image-tests = ["host-test"]
 default = ["USE_MULTILEVEL_CACHE"]
 host-test = ["std"]
 std = []
@@ -179,3 +180,11 @@ witnesses = [
   "rsext4::bmalloc::verification::witness_allocator_no_solution",
   "rsext4::bmalloc::verification::witness_allocator_zero_count_rejected",
 ]
+
+[[test]]
+name = "linux_image_repro"
+required-features = ["host-image-tests"]
+
+[[test]]
+name = "filesystem_growth"
+required-features = ["host-image-tests"]

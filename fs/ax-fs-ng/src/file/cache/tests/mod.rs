@@ -624,7 +624,8 @@ fn cached_hit_does_not_expose_failed_truncate_preparation() {
 #[test]
 fn repeated_large_file_reads_reuse_cached_pages() {
     with_test_page_provider(true, |_| {
-        let contents = vec![0x5a; 64 * 1024 * 1024];
+        // Cross the minimum retention limit so a fixed-size cache would evict page zero.
+        let contents = vec![0x5a; (MIN_DISK_PAGE_CACHE_PAGES + 1) * PAGE_SIZE];
         let backing = Arc::new(CacheTestFile::new(contents.clone()));
         let cached = reopen_cached_file(backing.clone());
         let mut first = vec![0; contents.len()];

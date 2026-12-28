@@ -33,9 +33,10 @@ fn orphan_retry_merges_concurrent_transfers_without_dropping_owners() {
     let _test_lock = ORPHAN_QUEUE_TEST_LOCK.lock().unwrap();
     PciRootBinding::retry_orphaned_irq_withdrawals().unwrap();
 
+    let (started, withdrawing) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
     let first = Arc::new(BlockingWithdrawalFunction {
-        started: AtomicBool::new(false),
-        release: AtomicBool::new(false),
+        pause: Some((started, Mutex::new(resume))),
         withdrawals: AtomicUsize::new(0),
     });
     ORPHANED_IRQ_WITHDRAWALS
@@ -43,18 +44,17 @@ fn orphan_retry_merges_concurrent_transfers_without_dropping_owners() {
         .push(pending_withdrawal(1, first.clone()));
 
     let retry = std::thread::spawn(PciRootBinding::retry_orphaned_irq_withdrawals);
-    while !first.started.load(Ordering::Acquire) {
-        std::thread::yield_now();
-    }
+    withdrawing
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
 
     let second = Arc::new(BlockingWithdrawalFunction {
-        started: AtomicBool::new(false),
-        release: AtomicBool::new(true),
+        pause: None,
         withdrawals: AtomicUsize::new(0),
     });
     let incoming = ax_sync::Mutex::new_initialized(vec![pending_withdrawal(2, second.clone())]);
     transfer_pending_irq_withdrawals(&incoming);
-    first.release.store(true, Ordering::Release);
+    release.send(()).unwrap();
     retry.join().unwrap().unwrap();
 
     assert_eq!(first.withdrawals.load(Ordering::Relaxed), 1);

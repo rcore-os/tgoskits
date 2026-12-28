@@ -433,9 +433,11 @@ impl<T: fmt::Debug, F: FnOnce() -> T> fmt::Debug for LazyLock<T, F> {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread,
-        time::Duration,
     };
 
     use super::*;
@@ -458,22 +460,25 @@ mod tests {
     #[test]
     fn lazyinit_concurrent() {
         const N: usize = 16;
-        static VALUE: LazyInit<usize> = LazyInit::new();
+        let value = Arc::new(LazyInit::<usize>::new());
 
+        let start = Arc::new(Barrier::new(N));
         let threads: Vec<_> = (0..N)
             .map(|i| {
+                let value = value.clone();
+                let start = start.clone();
                 thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(10));
-                    VALUE.call_once(|| i)
+                    start.wait();
+                    value.call_once(|| i).is_some()
                 })
             })
             .collect();
 
         let mut ok = 0;
         for (i, thread) in threads.into_iter().enumerate() {
-            if thread.join().unwrap().is_some() {
+            if thread.join().unwrap() {
                 ok += 1;
-                assert_eq!(*VALUE, i);
+                assert_eq!(**value, i);
             }
         }
         assert_eq!(ok, 1);

@@ -1,5 +1,6 @@
 use super::{
-    BlockReader, BlockRegion, DiskId, Error, PartitionId, PartitionTableKind, Result, scan_volumes,
+    BlockReader, BlockRegion, BlockWriter, DiskId, Error, PartitionId, PartitionTableKind, Result,
+    grow_partition, partition_growth, scan_volumes,
 };
 
 const BLOCK_SIZE: usize = 512;
@@ -7,6 +8,8 @@ const BLOCK_SIZE: usize = 512;
 struct MemReader {
     data: Vec<u8>,
     block_size: usize,
+    fail_write: Option<u64>,
+    writes: usize,
 }
 
 impl MemReader {
@@ -14,6 +17,8 @@ impl MemReader {
         Self {
             data: vec![0; blocks * BLOCK_SIZE],
             block_size: BLOCK_SIZE,
+            fail_write: None,
+            writes: 0,
         }
     }
 
@@ -40,6 +45,21 @@ impl BlockReader for MemReader {
         let end = start + self.block_size;
         let src = self.data.get(start..end).ok_or(Error::OutOfRange)?;
         buf.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+impl BlockWriter for MemReader {
+    fn write_block(&mut self, block: u64, buffer: &[u8]) -> Result<()> {
+        if self.fail_write == Some(block) {
+            return Err(Error::Writer);
+        }
+        self.block_mut(block as usize).copy_from_slice(buffer);
+        self.writes += 1;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
         Ok(())
     }
 }
@@ -324,4 +344,50 @@ fn gpt_corruption_is_not_published_as_partitions() {
         scan_volumes(&mut reader, DiskId(12)),
         Err(Error::InvalidPartitionTable)
     );
+}
+
+#[test]
+fn mbr_growth_stops_before_the_next_partition() {
+    let mut disk = MemReader::new(128);
+    let mbr = disk.block_mut(0);
+    write_mbr_signature(mbr);
+    write_mbr_entry(mbr, 0, 0x83, 8, 16, true);
+    write_mbr_entry(mbr, 1, 0x83, 40, 40, false);
+    let plan = partition_growth(&mut disk, PartitionId(1)).unwrap();
+    assert_eq!(plan.current, BlockRegion::new(8, 16));
+    assert_eq!(plan.target, BlockRegion::new(8, 32));
+    assert_eq!(disk.writes, 0);
+    assert_eq!(grow_partition(&mut disk, PartitionId(1)), Ok(plan.target));
+    let scan = scan_volumes(&mut disk, DiskId(1)).unwrap();
+    assert!(scan.volumes[0].bootable);
+    assert_eq!(scan.volumes[0].region, plan.target);
+    assert_eq!(scan.volumes[1].region, BlockRegion::new(40, 40));
+}
+
+#[test]
+fn gpt_growth_retries_an_interrupted_primary_update() {
+    let mut disk = MemReader::new(128);
+    write_protective_gpt_header(&mut disk, 127, 34, 125, 2, 4);
+    let entry = disk.block_mut(2);
+    entry[0] = 0xaf;
+    entry[16] = 0x42;
+    entry[32..40].copy_from_slice(&40u64.to_le_bytes());
+    entry[40..48].copy_from_slice(&63u64.to_le_bytes());
+    seal_primary_gpt(&mut disk);
+    let original = scan_volumes(&mut disk, DiskId(1)).unwrap();
+    disk.data.resize(256 * BLOCK_SIZE, 0);
+
+    // The new backup survives, but the primary header still has the old CRC.
+    disk.fail_write = Some(1);
+    let id = PartitionId(1);
+    assert_eq!(grow_partition(&mut disk, id), Err(Error::Writer));
+    let target = BlockRegion::new(40, 214);
+    disk.fail_write = None;
+    assert_eq!(grow_partition(&mut disk, id), Ok(target));
+    let recovered = scan_volumes(&mut disk, DiskId(1)).unwrap();
+    assert_eq!(recovered.volumes[0].partuuid, original.volumes[0].partuuid);
+    assert_eq!(recovered.volumes[0].region, target);
+    let writes = disk.writes;
+    assert_eq!(grow_partition(&mut disk, id), Ok(target));
+    assert_eq!(disk.writes, writes);
 }

@@ -152,18 +152,14 @@ mod tests {
         let first = ranges.lock(3, 3).unwrap();
         let waiting = ranges.clone();
         let (done, received) = mpsc::channel();
+        let (entered, blocked) = mpsc::channel();
         let task = thread::spawn(move || {
+            crate::os::task::observe_next_wait(entered);
             let _overlap = waiting.lock(3, 4).unwrap();
             done.send(()).unwrap();
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while ranges.waiters.len() == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "overlap did not enter the wait path"
-            );
-            thread::yield_now();
-        }
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ranges.waiters.len(), 1);
         assert!(matches!(
             received.try_recv(),
             Err(mpsc::TryRecvError::Empty)

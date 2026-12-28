@@ -66,6 +66,8 @@ impl QueueActivity {
             if self.active.load(Ordering::Acquire) == 0 {
                 return true;
             }
+            #[cfg(any(test, all(feature = "host-test", not(target_os = "none"))))]
+            crate::host_test::observe_drain();
             core::hint::spin_loop();
         }
         false

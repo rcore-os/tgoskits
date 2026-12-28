@@ -59,7 +59,19 @@ enum TimerArmPhase {
 /// mid-fire is running on another CPU and retires on its own; retrying under
 /// the arm state lock observes its retirement.
 fn wait_without_scheduler() {
+    #[cfg(test)]
+    if let Some(entered) = CANCEL_WAIT.take() {
+        let _ = entered.send(());
+    }
     core::hint::spin_loop();
+}
+
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static CANCEL_WAIT: core::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { core::cell::Cell::new(None) };
 }
 
 struct TimerArmState<T> {
