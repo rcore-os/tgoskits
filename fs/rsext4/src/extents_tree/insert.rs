@@ -2,12 +2,13 @@
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
-use super::merge_verification::{leaf_blocks, leaf_entries_valid};
+use super::merge_verification::{insertion_fits, leaf_blocks, leaf_entries_valid, leaf_within};
 use super::{parse::child_upper_bound, split::SplitInfo, *};
 use crate::blockdev::{TransactionCredits, TransactionHandleExtension};
 
 impl<'a> ExtentTree<'a> {
-    /// Inserts a new extent into the inode's extent tree.
+    /// Inserts a new extent into a logical hole. Overlap with an existing
+    /// mapping is rejected before modifying the leaf or allocating split nodes.
     pub fn insert_extent<B: BlockIo>(
         &mut self,
         fs: &mut Ext4FileSystem,
@@ -148,7 +149,7 @@ impl<'a> ExtentTree<'a> {
                 let pos = entries
                     .binary_search_by_key(&new_ext.ee_block, |e| e.ee_block)
                     .unwrap_or_else(|i| i);
-                Self::insert_and_merge_leaf_extent(entries, pos, new_ext)?;
+                Self::insert_and_merge_leaf_extent(entries, pos, new_ext, upper)?;
                 header.eh_entries = entries.len() as u16;
 
                 // If the leaf still fits, write it back and stop bubbling.
@@ -335,9 +336,15 @@ impl<'a> ExtentTree<'a> {
             leaf_entries_valid(old(entries)@),
         ensures
             #[verifier::proof_note("extent_adjacent_merge")]
-            (leaf_blocks(final(entries)@)
+            (ret is Ok ==> leaf_blocks(final(entries)@)
                 == leaf_blocks(old(entries)@.insert(inserted_index as int, new_extent))),
-            ret == Ok(()),
+            #[verifier::proof_note("extent_leaf_insertion")]
+            match ret {
+                Ok(()) => insertion_fits(old(entries)@, inserted_index as int, new_extent, upper)
+                    && (leaf_within(old(entries)@, upper) ==> leaf_within(final(entries)@, upper)),
+                Err(_) => !insertion_fits(old(entries)@, inserted_index as int, new_extent, upper)
+                    && final(entries)@ == old(entries)@,
+            },
             leaf_entries_valid(final(entries)@),
         )
     )]
@@ -345,12 +352,35 @@ impl<'a> ExtentTree<'a> {
         entries: &mut Vec<Ext4Extent>,
         inserted_index: usize,
         new_extent: Ext4Extent,
+        upper: Option<u32>,
     ) -> Ext4Result<()> {
+        // Both the input and the loaded leaf have checked logical ends. Test
+        // the gap before a split can separate a pair of overlapping entries.
+        let end = new_extent.ee_block + new_extent.len();
+        match upper {
+            Some(limit) if end > limit => {
+                return Err(Ext4Error::corrupted().with_operation("extent:child_range"));
+            }
+            _ => {}
+        }
+        if inserted_index < entries.len() && end > entries[inserted_index].ee_block {
+            return Err(Ext4Error::corrupted().with_operation("extent:overlap_or_order"));
+        }
         let merged_len = if inserted_index > 0 {
-            merged_leaf_extent_len(entries[inserted_index - 1], new_extent)?
+            let prev = entries[inserted_index - 1];
+            if prev.ee_block + prev.len() > new_extent.ee_block {
+                return Err(Ext4Error::corrupted().with_operation("extent:overlap_or_order"));
+            }
+            merged_leaf_extent_len(prev, new_extent)?
         } else {
             None
         };
+        #[cfg(verus_only)]
+        proof! {
+            merge_verification::lemma_insert_within(
+                old(entries)@, inserted_index as int, new_extent, upper,
+            );
+        }
         let merge_index = if let Some(raw_len) = merged_len {
             // Extend a sequential write in place rather than inserting and removing a slot.
             let left_index = inserted_index - 1;
@@ -406,6 +436,8 @@ impl<'a> ExtentTree<'a> {
         ensures
             #[verifier::proof_note("extent_adjacent_merge")]
             (leaf_blocks(final(entries)@) == leaf_blocks(old(entries)@)),
+            forall|upper: Option<u32>| leaf_within(old(entries)@, upper)
+                ==> leaf_within(final(entries)@, upper),
             ret == Ok(()),
             leaf_entries_valid(final(entries)@),
         )
@@ -419,6 +451,8 @@ impl<'a> ExtentTree<'a> {
             verus_spec(
                 invariant
                     leaf_blocks(entries@) == leaf_blocks(old(entries)@),
+                    forall|upper: Option<u32>| leaf_within(old(entries)@, upper)
+                        ==> leaf_within(entries@, upper),
                     leaf_entries_valid(entries@),
                 decreases entries@.len(),
             )
@@ -434,6 +468,8 @@ impl<'a> ExtentTree<'a> {
         ensures
             #[verifier::proof_note("extent_adjacent_merge")]
             (leaf_blocks(final(entries)@) == leaf_blocks(old(entries)@)),
+            forall|upper: Option<u32>| leaf_within(old(entries)@, upper)
+                ==> leaf_within(final(entries)@, upper),
             leaf_entries_valid(final(entries)@),
             ret == Ok(left_index as int + 1 < old(entries).len()
                 && crate::verification::merge_conditions(
@@ -540,3 +576,24 @@ fn merged_leaf_extent(left: Ext4Extent, raw_len: u16) -> Ext4Extent {
     merged.ee_len = raw_len;
     merged
 }
+
+#[cfg(verus_only)]
+verus! {
+
+/// Exercise the actual mutation, including rejection with an unchanged leaf.
+pub(crate) fn witness_insertion_bounds() {
+    let mut entries = Vec::new();
+    let left = Ext4Extent::new(0, 30, 4);
+    entries.push(left);
+    let crossing = Ext4Extent::new(8, 50, 3);
+    let rejected = ExtentTree::insert_and_merge_leaf_extent(&mut entries, 1, crossing, Some(10));
+    assert(rejected is Err && entries@ == seq![left]);
+    let touching = Ext4Extent::new(8, 50, 2);
+    let accepted = ExtentTree::insert_and_merge_leaf_extent(&mut entries, 1, touching, Some(10));
+    assert(accepted is Ok && leaf_within(entries@, Some(10)));
+    let mut last = Vec::new();
+    let unbounded = ExtentTree::insert_and_merge_leaf_extent(&mut last, 0, crossing, None);
+    assert(unbounded is Ok);
+}
+
+} // verus!

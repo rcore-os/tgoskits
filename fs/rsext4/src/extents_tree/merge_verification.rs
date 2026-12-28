@@ -2,14 +2,16 @@
 
 use vstd::prelude::*;
 
+use super::verification::leaf_extent_bounded;
 use crate::{
     disknode::Ext4Extent,
     verification::{
         encode_len_result, extent_end_representable, extent_is_unwritten, extent_len,
-        extent_length_codec_accepts, extent_physical_raw, extent_physical_start, leaf_entry_valid,
-        lemma_encode_len_properties, lemma_extent_len_bound, lemma_extent_physical_start_bound,
-        lemma_merge_mapping_preserved, lemma_merge_raw_len, merge_conditions,
-        merge_mapping_preserved, merged_extent_from, merged_leaf_result,
+        extent_length_codec_accepts, extent_logical_end, extent_physical_raw,
+        extent_physical_start, leaf_entry_valid, lemma_encode_len_properties,
+        lemma_extent_len_bound, lemma_extent_physical_start_bound, lemma_merge_mapping_preserved,
+        lemma_merge_raw_len, merge_conditions, merge_mapping_preserved, merged_extent_from,
+        merged_leaf_result,
     },
 };
 
@@ -19,6 +21,51 @@ type Block = (nat, nat, bool);
 
 pub(crate) open spec fn leaf_entries_valid(entries: Seq<Ext4Extent>) -> bool {
     forall|i: int| 0 <= i < entries.len() ==> leaf_entry_valid(entries[i])
+}
+
+/// The caller supplies a validated leaf. The two neighbors delimit the hole;
+/// the next subtree (possibly an ancestor's sibling) limits the final gap.
+pub(crate) open spec fn insertion_fits(
+    entries: Seq<Ext4Extent>, at: int, new_extent: Ext4Extent, upper: Option<u32>,
+) -> bool {
+    (at == 0 || extent_logical_end(entries[at - 1]) <= new_extent.ee_block)
+        && (at == entries.len() || extent_logical_end(new_extent) <= entries[at].ee_block)
+        && leaf_extent_bounded(new_extent, None, upper)
+}
+
+/// Every entry ends before or at its successor, and within the parent range.
+pub(crate) open spec fn leaf_within(entries: Seq<Ext4Extent>, upper: Option<u32>) -> bool {
+    forall|i: int| 0 <= i < entries.len() ==>
+        #[trigger] leaf_extent_bounded(entries[i], None, upper)
+        && (i + 1 < entries.len() ==> extent_logical_end(entries[i]) <= entries[i + 1].ee_block)
+}
+
+pub(crate) proof fn lemma_insert_within(
+    before: Seq<Ext4Extent>, at: int, inserted: Ext4Extent, upper: Option<u32>,
+)
+    requires
+        0 <= at <= before.len(),
+        insertion_fits(before, at, inserted, upper),
+    ensures
+        leaf_within(before, upper) ==> leaf_within(before.insert(at, inserted), upper),
+{
+    if leaf_within(before, upper) {
+        let after = before.insert(at, inserted);
+        before.insert_ensures(at, inserted);
+        assert forall|i: int| 0 <= i < after.len() implies
+            #[trigger] leaf_extent_bounded(after[i], None, upper)
+                && (i + 1 < after.len() ==> extent_logical_end(after[i]) <= after[i + 1].ee_block)
+        by {
+            if i != at {
+                let prev = if i < at { i } else { i - 1 };
+                assert(after[i] == before[prev]);
+                assert(leaf_extent_bounded(before[prev], None, upper));
+                if i + 1 < after.len() && i + 1 != at {
+                    assert(after[i + 1] == before[prev + 1]);
+                }
+            }
+        }
+    }
 }
 
 spec fn blocks(ext: Ext4Extent) -> Seq<Block> {
@@ -129,6 +176,9 @@ pub(crate) proof fn lemma_merge_leaf_blocks(
     ensures
         leaf_blocks(before.update(at, merged_extent_from(before[at], raw)).remove(at + 1))
             == leaf_blocks(before),
+        forall|upper: Option<u32>| leaf_within(before, upper) ==> leaf_within(
+            before.update(at, merged_extent_from(before[at], raw)).remove(at + 1), upper,
+        ),
         leaf_entries_valid(before) ==> leaf_entries_valid(
             before.update(at, merged_extent_from(before[at], raw)).remove(at + 1),
         ),
@@ -148,6 +198,22 @@ pub(crate) proof fn lemma_merge_leaf_blocks(
         }
     }
     before.update(at, merged).remove_ensures(at + 1);
+    // A merged pair keeps the left start and the right end. Every post-merge
+    // gap is therefore an unchanged gap in the input leaf.
+    assert(extent_logical_end(merged) == extent_logical_end(right));
+    assert forall|upper: Option<u32>| leaf_within(before, upper) implies leaf_within(after, upper) by {
+        assert forall|i: int| 0 <= i < after.len() implies
+            #[trigger] leaf_extent_bounded(after[i], None, upper)
+                && (i + 1 < after.len() ==> extent_logical_end(after[i]) <= after[i + 1].ee_block)
+        by {
+            let end_index = if i < at { i } else { i + 1 };
+            assert(leaf_extent_bounded(before[end_index], None, upper));
+            assert(extent_logical_end(after[i]) == extent_logical_end(before[end_index]));
+            if i + 1 < after.len() {
+                assert(after[i + 1].ee_block == before[end_index + 1].ee_block);
+            }
+        }
+    }
     if leaf_entries_valid(before) {
         assert(leaf_entry_valid(merged));
         assert forall|i: int| 0 <= i < after.len() implies leaf_entry_valid(after[i]) by {
@@ -183,6 +249,8 @@ pub(crate) proof fn lemma_insert_merged_blocks(
     ensures
         leaf_blocks(entries.update(at - 1, merged_extent_from(entries[at - 1], raw)))
             == leaf_blocks(entries.insert(at, new_extent)),
+        forall|upper: Option<u32>| leaf_within(entries.insert(at, new_extent), upper)
+            ==> leaf_within(entries.update(at - 1, merged_extent_from(entries[at - 1], raw)), upper),
         leaf_entries_valid(entries) && leaf_entry_valid(new_extent) ==>
             leaf_entries_valid(entries.update(at - 1, merged_extent_from(entries[at - 1], raw))),
 {

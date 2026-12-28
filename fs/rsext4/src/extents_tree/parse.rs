@@ -2301,6 +2301,141 @@ mod tests {
         assert_eq!(split[1].len(), 2);
     }
 
+    fn inode_bytes(inode: &Ext4Inode) -> [u8; Ext4Inode::LARGE_INODE_SIZE as usize] {
+        let mut bytes = [0; Ext4Inode::LARGE_INODE_SIZE as usize];
+        inode.to_disk_bytes(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn insertion_respects_sibling_and_inherited_limits_before_writeback() {
+        let (mut dev, mut fs) = setup_fs(16 * 1024);
+        let ino = InodeNumber::new(12).unwrap();
+        let index = |key, block: AbsoluteBN| Ext4ExtentIdx {
+            ei_block: key,
+            ei_leaf_lo: block.raw() as u32,
+            ei_leaf_hi: (block.raw() >> 32) as u16,
+            ei_unused: 0,
+        };
+        let header = |depth, count| Ext4ExtentHeader {
+            eh_depth: depth,
+            eh_entries: count,
+            ..Ext4ExtentHeader::new()
+        };
+        let leaf_bytes = |dev: &mut Jbd2Dev<MemBlockDev>, block| {
+            dev.read_block(block).unwrap();
+            dev.buffer().to_vec()
+        };
+        for depth in [1, 2] {
+            let mut inode = new_extent_inode();
+            let left = alloc_contiguous(&mut fs, &mut dev, 4);
+            let right = alloc_contiguous(&mut fs, &mut dev, 2);
+            let candidate = alloc_contiguous(&mut fs, &mut dev, 3);
+            let leaves = [
+                fs.alloc_block(&mut dev).unwrap(),
+                fs.alloc_block(&mut dev).unwrap(),
+            ];
+            let mut tree = ExtentTree::with_filesystem(&mut inode, &fs, ino);
+            let mut branches = Vec::new();
+            for (block, key, data, len) in [(leaves[0], 0, left, 4), (leaves[1], 10, right, 2)] {
+                let leaf = ExtentNode::Leaf {
+                    header: header(0, 1),
+                    entries: vec![Ext4Extent::new(key, data.raw(), len)],
+                };
+                tree.write_node_to_block(&mut dev, block, &leaf).unwrap();
+                let mut link = index(key, block);
+                if depth == 2 {
+                    // The sole child has no next key here and must inherit 10
+                    // from the root when descending through the left branch.
+                    let parent = fs.alloc_block(&mut dev).unwrap();
+                    let node = ExtentNode::Index {
+                        header: header(1, 1),
+                        entries: vec![link],
+                    };
+                    tree.write_node_to_block(&mut dev, parent, &node).unwrap();
+                    link = index(key, parent);
+                }
+                branches.push(link);
+            }
+            tree.store_root_to_inode(&ExtentNode::Index {
+                header: header(depth, 2),
+                entries: branches,
+            })
+            .unwrap();
+
+            let before = inode_bytes(tree.inode);
+            let blocks = leaves.map(|block| leaf_bytes(&mut dev, block));
+            let crossing = Ext4Extent::new(8, candidate.raw(), 3);
+            assert_eq!(
+                tree.insert_extent(&mut fs, crossing, &mut dev),
+                Err(Ext4Error::corrupted().with_operation("extent:child_range")),
+            );
+            assert_eq!(inode_bytes(&inode), before);
+            assert_eq!(leaves.map(|block| leaf_bytes(&mut dev, block)), blocks);
+            let mut tree = ExtentTree::with_filesystem(&mut inode, &fs, ino);
+            for (logical, data) in [(0, left), (10, right)] {
+                assert_eq!(
+                    tree.map_block(&mut dev, logical),
+                    Ok(ExtentBlockMapping::Initialized(data))
+                );
+            }
+            assert_eq!(tree.map_block(&mut dev, 8), Ok(ExtentBlockMapping::Hole));
+
+            let touching = Ext4Extent::new(8, candidate.raw(), 2);
+            tree.insert_extent(&mut fs, touching, &mut dev).unwrap();
+            let mut reloaded = ExtentTree::with_filesystem(&mut inode, &fs, ino);
+            assert_eq!(reloaded.find_extent(&mut dev, 9), Ok(Some(touching)));
+            assert_eq!(
+                reloaded.map_block(&mut dev, 10),
+                Ok(ExtentBlockMapping::Initialized(right))
+            );
+            assert_eq!(
+                reloaded.initialized_runs_in_range(&mut dev, 8, 11).unwrap(),
+                [
+                    ExtentRun {
+                        logical_start: 8,
+                        physical_start: candidate,
+                        len: 2
+                    },
+                    ExtentRun {
+                        logical_start: 10,
+                        physical_start: right,
+                        len: 2
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn full_leaf_rejects_neighbor_overlap_before_allocating_split_blocks() {
+        let (mut dev, mut fs) = setup_fs(16 * 1024);
+        let mut inode = new_extent_inode();
+        let ino = InodeNumber::new(12).unwrap();
+        let mut tree = ExtentTree::with_filesystem(&mut inode, &fs, ino);
+        for start in [0, 4, 8, 12] {
+            let data = alloc_contiguous(&mut fs, &mut dev, 2);
+            tree.insert_extent(&mut fs, Ext4Extent::new(start, data.raw(), 2), &mut dev)
+                .unwrap();
+        }
+        let data = alloc_contiguous(&mut fs, &mut dev, 2);
+        let before = inode_bytes(tree.inode);
+        let free = fs.superblock.free_blocks_count();
+        // Both cuts would put the overlapping pair on opposite sides of the split.
+        for start in [3, 5] {
+            assert_eq!(
+                tree.insert_extent(&mut fs, Ext4Extent::new(start, data.raw(), 2), &mut dev),
+                Err(Ext4Error::corrupted().with_operation("extent:overlap_or_order")),
+            );
+            assert_eq!(inode_bytes(tree.inode), before);
+            assert_eq!(fs.superblock.free_blocks_count(), free);
+        }
+        let fits = Ext4Extent::new(6, data.raw(), 2);
+        tree.insert_extent(&mut fs, fits, &mut dev).unwrap();
+        let mut reloaded = ExtentTree::with_filesystem(&mut inode, &fs, ino);
+        assert_eq!(reloaded.find_extent(&mut dev, 7), Ok(Some(fits)));
+    }
+
     #[test]
     fn inserted_extent_merge_is_persisted_in_an_external_leaf() {
         let (mut dev, mut fs) = setup_fs(32 * 1024);

@@ -475,6 +475,20 @@ proofs = [
 note = "extent_prepared_finish"
 
 [[package.metadata.tgoskits.verification.properties]]
+id = "extent_leaf_insertion"
+production = ["rsext4::extents_tree::root::ExtentTree::insert_and_merge_leaf_extent"]
+proofs = [
+  "rsext4::extents_tree::merge_verification::insertion_fits",
+  "rsext4::extents_tree::merge_verification::leaf_within",
+  "rsext4::extents_tree::merge_verification::lemma_insert_within",
+  "rsext4::extents_tree::merge_verification::lemma_merge_leaf_blocks",
+  "rsext4::extents_tree::merge_verification::lemma_insert_merged_blocks",
+  "rsext4::extents_tree::verification::leaf_extent_bounded",
+]
+note = "extent_leaf_insertion"
+witnesses = ["rsext4::extents_tree::insert::witness_insertion_bounds"]
+
+[[package.metadata.tgoskits.verification.properties]]
 id = "extent_adjacent_merge"
 production = [
   "rsext4::extents_tree::insert::merged_leaf_extent_len",
