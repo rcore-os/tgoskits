@@ -29,6 +29,8 @@ typedef unsigned long long u64;
 #define SYS_MEMFD_CREATE 279
 #define SYS_PREADV2 286
 #define SYS_PWRITEV2 287
+#define SYS_MUNMAP 215
+#define SYS_MMAP2 222
 #define SYS_KILL 129
 #define SYS_RT_SIGALTSTACK 132
 #define SYS_RT_SIGACTION 134
@@ -69,6 +71,8 @@ typedef unsigned long long u64;
 #define F_ADD_SEALS 1033
 #define F_SEAL_GROW 4
 
+#define PROT_READ 1
+#define MAP_PRIVATE 2
 #define AT_FDCWD (-100)
 #define O_RDONLY 0
 #define O_DIRECTORY 0x10000
@@ -400,6 +404,22 @@ struct abi_statfs64 {
 
 _Static_assert(sizeof(struct abi_statfs64) == 88, "RV32 statfs64 ABI size");
 
+static void check_high_offset_mmap(void) {
+    const char name[] = "rv32-mmap2";
+    long fd = sys2(SYS_MEMFD_CREATE, (long)name, 0);
+    CHECK(fd >= 0);
+
+    // pgoff 0x100000 is 4 GiB, the first page offset whose byte count no
+    // longer fits in 32 bits; the kernel must keep the file offset 64-bit.
+    long just_below = sys6(SYS_MMAP2, 0, 4096, PROT_READ, MAP_PRIVATE, fd, 0xFFFFF);
+    CHECK(just_below > 0);
+    CHECK(sys2(SYS_MUNMAP, just_below, 4096) == 0);
+    long at_4gib = sys6(SYS_MMAP2, 0, 4096, PROT_READ, MAP_PRIVATE, fd, 0x100000);
+    CHECK(at_4gib > 0);
+    CHECK(sys2(SYS_MUNMAP, at_4gib, 4096) == 0);
+    CHECK(sys1(SYS_CLOSE, fd) == 0);
+}
+
 static void check_statfs64(void) {
     struct abi_statfs64 buf;
     struct abi_statfs64 fbuf;
@@ -544,6 +564,7 @@ void __attribute__((noreturn)) _start(void) {
     CHECK(ds[9] == SHM_SIZE);
 
     check_high_offset_vectors();
+    check_high_offset_mmap();
     check_statfs64();
     check_riscv_probes();
 

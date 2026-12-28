@@ -22,7 +22,7 @@ pub struct SharedMapping {
 #[derive(Clone, Copy)]
 struct Placement {
     start: VirtAddr,
-    offset: usize,
+    offset: u64,
     length: usize,
     page_size: usize,
     file_access: Option<FileFlags>,
@@ -60,7 +60,7 @@ impl SharedMapping {
     pub(crate) fn finish(
         self,
         start: VirtAddr,
-        offset: usize,
+        offset: u64,
         length: usize,
         page_size: usize,
     ) -> StarryResult<SharedMappingParts> {
@@ -83,9 +83,11 @@ impl SharedMapping {
     ) -> Self {
         Self::new(move |placement| {
             if matches!(offset_mode, OffsetMode::Bytes) {
+                let offset =
+                    usize::try_from(placement.offset).map_err(|_| StarryError::InvalidInput)?;
                 range.start = range
                     .start
-                    .checked_add(placement.offset)
+                    .checked_add(offset)
                     .ok_or(StarryError::InvalidInput)?;
             }
             if range.is_empty() {
@@ -121,13 +123,16 @@ impl SharedMapping {
             let segment = buffer
                 .contiguous_segment()
                 .ok_or(StarryError::InvalidInput)?;
+            let offset = match mode {
+                OffsetMode::Bytes => {
+                    usize::try_from(placement.offset).map_err(|_| StarryError::InvalidInput)?
+                }
+                OffsetMode::Resolved => 0,
+            };
             let (start_paddr, length) = shared_window(
                 segment,
                 buffer.mapped_len(),
-                match mode {
-                    OffsetMode::Bytes => placement.offset,
-                    OffsetMode::Resolved => 0,
-                },
+                offset,
                 placement.length,
                 placement.page_size,
             )?;
