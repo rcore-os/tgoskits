@@ -32,7 +32,9 @@ pub(crate) struct FirmwareRuntimeContext {
 
 pub(crate) struct ExitedBootServices {
     pub(super) runtime: FirmwareRuntimeContext,
-    pub(super) plan: crate::entry::PrimaryBootPlan,
+    pub(crate) plan: crate::entry::PrimaryBootPlan,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) transition: crate::arch::efi::Transition,
     pub(super) addressing: super::runtime::RuntimeAddressing,
 }
 
@@ -58,7 +60,7 @@ pub(crate) fn exit_boot_services(
         Err(status) => return Err((boot, status)),
     };
     let fdt = crate::fdt::fdt_base();
-    let (runtime, (plan, addressing)) = exit_validated(
+    let (runtime, complete) = exit_validated(
         boot,
         |map, tables, inventory| {
             let archive = memmap::fdt_initramfs(fdt.as_ref(), map)?;
@@ -91,18 +93,24 @@ pub(crate) fn exit_boot_services(
                 addressing,
                 mapped,
             )?;
-            Ok((plan, addressing))
+            #[cfg(target_arch = "x86_64")]
+            let transition =
+                crate::arch::efi::Transition::plan(map, inventory, &plan.memory.mappings)?;
+            // A stale key drops the entire candidate, including its scratch range.
+            Ok(move |runtime| ExitedBootServices {
+                runtime,
+                plan,
+                addressing,
+                #[cfg(target_arch = "x86_64")]
+                transition,
+            })
         },
         || {
             #[cfg(target_arch = "riscv64")]
             crate::arch::take_over_traps();
         },
     )?;
-    Ok(ExitedBootServices {
-        runtime,
-        plan,
-        addressing,
-    })
+    Ok(complete(runtime))
 }
 
 // Exercised by the AArch64 firmware-context lifetime contract.

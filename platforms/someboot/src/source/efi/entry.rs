@@ -133,6 +133,7 @@ pub(crate) fn finish_firmware_handoff(
         runtime,
         plan,
         addressing,
+        ..
     } = exited;
     let table = match addressing {
         #[cfg(any(target_arch = "riscv64", test))]
