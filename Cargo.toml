@@ -123,6 +123,7 @@ members = [
     "drivers/soc/cv181x-clock",
     "drivers/audio/intel-hda",
     "drivers/audio/esp32s31-es8311",
+    "drivers/audio/esp32s31-audio",
     "drivers/audio/sg200x-audio",
     "drivers/audio/virtio-snd",
     "drivers/test_crates/*",

@@ -3834,6 +3834,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "esp32s31-audio"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "esp32s31-es8311"
 version = "0.1.0"
 dependencies = [
