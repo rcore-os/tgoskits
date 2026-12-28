@@ -217,6 +217,11 @@ impl DiskFormat for JournalHeaderS {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         bytes[0..4].copy_from_slice(&self.h_magic.to_be_bytes());
         bytes[4..8].copy_from_slice(&self.h_blocktype.to_be_bytes());
         bytes[8..12].copy_from_slice(&self.h_sequence.to_be_bytes());
@@ -536,6 +541,11 @@ impl DiskFormat for JournalSuperBlock {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         self.write_validated_disk_bytes(bytes);
     }
 
@@ -576,6 +586,11 @@ impl DiskFormat for JournalBlockTagS {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         bytes[0..4].copy_from_slice(&self.t_blocknr.to_be_bytes());
         bytes[4..6].copy_from_slice(&self.t_checksum.to_be_bytes());
         bytes[6..8].copy_from_slice(&self.t_flags.to_be_bytes());
@@ -614,6 +629,11 @@ impl DiskFormat for JournalBlockTag3S {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         bytes[0..4].copy_from_slice(&self.t_blocknr.to_be_bytes());
         bytes[4..8].copy_from_slice(&self.t_flags.to_be_bytes());
         bytes[8..12].copy_from_slice(&self.t_blocknr_high.to_be_bytes());
@@ -636,6 +656,11 @@ impl DiskFormat for Jbd2JournalBlockTail {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         bytes[0..4].copy_from_slice(&self.t_checksum.to_be_bytes());
     }
 }
@@ -659,6 +684,11 @@ impl DiskFormat for Jbd2JournalRevokeHeadS {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         self.r_header.to_disk_bytes(&mut bytes[0..12]);
         bytes[12..16].copy_from_slice(&self.r_count.to_be_bytes());
     }
@@ -679,6 +709,11 @@ impl DiskFormat for Jbd2JournalRevokeTail {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         bytes[0..4].copy_from_slice(&self.r_checksum.to_be_bytes());
     }
 }
@@ -740,6 +775,11 @@ impl DiskFormat for CommitHeader {
     }
 
     fn to_disk_bytes(&self, bytes: &mut [u8]) {
+        let need = Self::min_disk_bytes();
+        if bytes.len() < need {
+            crate::endian::reject_short(core::any::type_name::<Self>(), need, bytes.len(), bytes);
+            return;
+        }
         self.h_header.to_disk_bytes(&mut bytes[0..12]);
         bytes[12] = self.h_chksum_type;
         bytes[13] = self.h_chksum_size;
@@ -753,6 +793,11 @@ impl DiskFormat for CommitHeader {
 
         bytes[48..56].copy_from_slice(&self.h_commit_sec.to_be_bytes());
         bytes[56..60].copy_from_slice(&self.h_commit_nsec.to_be_bytes());
+    }
+
+    fn min_disk_bytes() -> usize {
+        // h_header(12)+type+size+pad(4)+h_chksum[8](32)+h_commit_sec(8)+h_commit_nsec(4).
+        60
     }
 }
 

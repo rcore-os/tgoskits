@@ -1272,6 +1272,7 @@ version = "0.8.4"
 dependencies = [
  "ax-alloc",
  "ax-cpu",
+ "ax-crate-interface",
  "ax-hal",
  "ax-lazyinit",
  "ax-memory-addr",
@@ -1479,6 +1480,7 @@ dependencies = [
  "ax-sched",
  "axpanic",
  "intrusive-collections",
+ "log",
  "loom",
  "sbi-rt",
  "thiserror 2.0.21",
@@ -7636,6 +7638,7 @@ version = "0.10.0"
 dependencies = [
  "ax-sync",
  "bitflags 2.13.2",
+ "log",
  "thiserror 2.0.21",
  "vstd",
 ]

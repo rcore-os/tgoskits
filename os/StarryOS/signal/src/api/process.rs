@@ -80,6 +80,7 @@ impl ProcessSignalManager {
         default_restorer: usize,
         group_exit: Arc<GroupExit>,
     ) -> Self {
+        let empty_children: Vec<(u32, Weak<ThreadSignalManager>)> = Vec::new();
         Self {
             global_init: false,
             init_unkillable: AtomicBool::new(false),
@@ -87,7 +88,7 @@ impl ProcessSignalManager {
             pending: RawSpinLock::new(PendingSignals::default()),
             actions_slot: RawSpinLock::new(actions),
             default_restorer,
-            children: RawSpinLock::new(Vec::new()),
+            children: RawSpinLock::new(empty_children),
             possibly_has_signal: AtomicBool::new(false),
         }
     }
@@ -121,7 +122,8 @@ impl ProcessSignalManager {
     /// callers can freely lock the returned inner mutex without blocking
     /// concurrent `execve` swap.
     pub fn actions(&self) -> Arc<RawSpinLock<SignalActions>> {
-        self.actions_slot.lock_irqsave().clone()
+        let guard = self.actions_slot.lock_irqsave();
+        guard.clone()
     }
 
     pub(crate) fn register_child(
@@ -195,13 +197,14 @@ impl ProcessSignalManager {
     pub(super) fn unregister_child(&self, identity: *const ThreadSignalManager) {
         let removed = {
             let mut children = self.children.lock();
-            children
+            let removed = children
                 .iter()
                 // Exec may replace the TID. The caller's Weak or the Arc
                 // destructor's implicit Weak keeps this allocation identity
                 // from being reused until removal finishes.
                 .position(|(_, child)| core::ptr::eq(child.as_ptr(), identity))
-                .map(|index| children.swap_remove(index))
+                .map(|index| children.swap_remove(index));
+            removed
         };
         // A final Weak drop may release the allocation. Keep it out of the
         // non-sleeping registry lock.
@@ -388,7 +391,10 @@ impl ProcessSignalManager {
             }
         }
         let replacement = Arc::new(RawSpinLock::new(new_actions));
-        let previous = core::mem::replace(&mut *self.actions_slot.lock_irqsave(), replacement);
+        let previous = {
+            let mut guard = self.actions_slot.lock_irqsave();
+            core::mem::replace(&mut *guard, replacement)
+        };
         // The old Arc may own the final allocation reference.
         drop(previous);
     }

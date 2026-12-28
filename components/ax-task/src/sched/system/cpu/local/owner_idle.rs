@@ -9,7 +9,9 @@ impl CpuLocal {
     }
 
     /// Publishes the idle/polling state and performs the final WFI recheck.
-    pub(crate) fn prepare_idle_wait(&self) -> bool {
+    pub(crate) fn prepare_idle_wait(
+        &self,
+    ) -> crate::sched::system::cpu::remote::IdleWaitDecision {
         self.remote.prepare_idle_wait()
     }
 

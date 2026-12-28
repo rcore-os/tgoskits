@@ -1234,6 +1234,18 @@ impl EpollInner {
             return;
         }
 
+        // Task-context producers can fan out readiness immediately: the
+        // registered epoll waiters are ordinary tasks, and waking them here
+        // avoids a round trip through the single notification worker. That
+        // worker is only required for hard-IRQ producers, where `PollSet`
+        // fan-out is not safe. Routing task-context wakes through it made
+        // every readiness delivery wait for the worker to be scheduled, which
+        // showed up as multi-second `epoll_wait` latencies under load.
+        if !ax_runtime::hal::irq::in_irq_context() {
+            self.wake_ready_waiters(published);
+            return;
+        }
+
         // Keep the count-before-CAS and clear-before-swap pairs in one order:
         // a producer that observes an already queued node must have its count
         // included in that worker's swap, or another node will be queued.

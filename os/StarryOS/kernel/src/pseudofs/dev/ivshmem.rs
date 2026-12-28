@@ -799,22 +799,24 @@ impl Pollable for IvshmemAutoEndpoint {
     }
 
     unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        if self
-            .ready_events()
-            .intersects(events | IoEvents::ALWAYS_POLL)
-        {
-            sink.waker().wake_by_ref();
-            return;
-        }
+        // Always arm the registration on the channel's PollSet before waking.
+        // The previous short-circuit ("already ready -> wake and return")
+        // skipped `sink.register_shared`, so the PollRegistrar had no queued
+        // lease, `is_armed()` was false, and the epoll layer re-registered the
+        // interest on every `epoll_wait`.  Each re-registration re-woke the
+        // interest while `ready_events()` kept matching (the OUT bit is sticky:
+        // `available_slots() != 0`), feeding a self-sustaining ready loop that
+        // made epoll_wait return immediately forever with zero external events.
+        // Waking after registration keeps the one-shot "initial readiness"
+        // notification that epoll users expect.
         if let Some(poll_set) = self.channel_poll_set() {
             unsafe { sink.register_shared(poll_set.as_ref(), events) };
-            if self
+        }
+        if self.channel_poll_set().is_none()
+            || self
                 .ready_events()
                 .intersects(events | IoEvents::ALWAYS_POLL)
-            {
-                sink.waker().wake_by_ref();
-            }
-        } else {
+        {
             sink.waker().wake_by_ref();
         }
     }

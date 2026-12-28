@@ -75,6 +75,7 @@ impl NsProxy {
     /// staged for the next child. Preparing an unrelated unshare operation
     /// must not discard pending `unshare(CLONE_NEWPID)` or `setns` state.
     pub fn clone_for_unshare(&self) -> Self {
+        warn!("[NSCTOR] clone_for_unshare");
         Self {
             uts_ns: self.uts_ns.clone(),
             ipc_ns: self.ipc_ns.clone(),

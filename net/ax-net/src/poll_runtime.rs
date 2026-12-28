@@ -97,6 +97,7 @@ impl ProtocolPollRuntime {
     pub(crate) fn schedule(&self) {
         if !self.scheduled.swap(true, Ordering::AcqRel) {
             self.executor_wake.notify_one();
+        } else {
         }
     }
 

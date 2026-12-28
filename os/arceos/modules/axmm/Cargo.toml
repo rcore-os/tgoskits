@@ -24,4 +24,5 @@ page-table-generic = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
+ax-crate-interface.workspace = true
 ax-hal = { path = "../axhal", features = ["host-test"] }

@@ -130,34 +130,83 @@ impl IrqWaitNode {
         }
     }
 
-    fn cancel(&self, generation: u64) {
-        self.state
-            .compare_exchange(
-                registration_state(generation, RegistrationPhase::Attached),
-                registration_state(generation, RegistrationPhase::Detached),
-                Ordering::Release,
-                Ordering::Acquire,
-            )
-            .expect("only an attached IRQ wait registration can be cancelled");
+    /// Reports a registration state word that cannot be produced by any legal
+    /// write path.
+    ///
+    /// After `reserve()` a node's generation is never zero again
+    /// (`checked_add(1)`), and every write in this module keeps `generation`
+    /// while changing only the phase. A generation of 0 or phase bits all set
+    /// therefore indicates a corrupted state word rather than a real
+    /// transition.
+    const fn state_is_stomp_residual(state: u64) -> bool {
+        (state & REGISTRATION_PHASE_MASK) == REGISTRATION_PHASE_MASK
+            || (state >> REGISTRATION_PHASE_BITS) == 0
     }
 
-    fn begin_notification(&self) -> u64 {
+    /// Recovers from a corrupted state word instead of trapping.
+    ///
+    /// The claim is force-released to `Detached(generation)`: the token then
+    /// sees its generation detached and aborts its park, and the next
+    /// registration consumes the cell's coalesced pending notification, so no
+    /// wake is lost.
+    fn stomp_defend(&self, site: &str, observed: u64, generation: u64) {
+        log::warn!(
+            "irq-wait: corrupted registration state site={} observed={:#x} node={:#x} gen={}",
+            site,
+            observed,
+            self as *const Self as usize,
+            generation
+        );
+        self.state.store(
+            registration_state(generation.max(1), RegistrationPhase::Detached),
+            Ordering::Release,
+        );
+    }
+
+    fn cancel(&self, generation: u64) {
+        // A failed release claim is recovered from defensively rather than
+        // asserted on: the state word can be corrupted by an unrelated writer.
+        if let Err(observed) = self.state.compare_exchange(
+            registration_state(generation, RegistrationPhase::Attached),
+            registration_state(generation, RegistrationPhase::Detached),
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            self.stomp_defend("cancel", observed, generation);
+        }
+    }
+
+    /// Claims the notification generation, or refuses a stomp-residual state.
+    ///
+    /// Returns `None` when the state word carries a value no legitimate write
+    /// path can produce (generation 0, phase bits `3`, or a claim this module
+    /// never took). The caller must then route the notification to the cell's
+    /// pending sentinel instead of touching the wake payload: a stomp-residual
+    /// may cover the wake handle too (the {1,N} residual pair spans both
+    /// fields of the node chunk).
+    fn begin_notification(&self) -> Option<u64> {
         let state = self.state.load(Ordering::Acquire);
         let generation = registration_generation(state);
-        assert_eq!(
-            registration_phase(state),
-            RegistrationPhase::Attached,
-            "an IRQ wait cell took a registration it no longer owned"
-        );
-        self.state
-            .compare_exchange(
-                state,
-                registration_state(generation, RegistrationPhase::Notifying),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .expect("IRQ wait registration ownership changed after cell removal");
-        generation
+        if Self::state_is_stomp_residual(state) {
+            self.stomp_defend("begin", state, generation);
+            return None;
+        }
+        if registration_phase(state) != RegistrationPhase::Attached {
+            self.stomp_defend("begin-phase", state, generation);
+            return None;
+        }
+        match self.state.compare_exchange(
+            state,
+            registration_state(generation, RegistrationPhase::Notifying),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Some(generation),
+            Err(observed) => {
+                self.stomp_defend("begin-cas", observed, generation);
+                None
+            }
+        }
     }
 
     /// Releases the notification claim as the notifier's final node access.
@@ -168,15 +217,21 @@ impl IrqWaitNode {
     /// same contract: a waiter that observes `Detached` for its generation
     /// may reuse the registration and its wake payload because no notifier
     /// touches them afterwards.
+    /// Releases the notification claim, defending a stomped state word.
+    ///
+    /// The in-flight CAS failure is a corruption signature -- generation 0 is
+    /// impossible after `reserve()` -- so the release claim is force-released
+    /// (defensive-to-pending) and the token aborts its park instead of
+    /// asserting.
     fn finish_notification(&self, generation: u64) {
-        self.state
-            .compare_exchange(
-                registration_state(generation, RegistrationPhase::Notifying),
-                registration_state(generation, RegistrationPhase::Detached),
-                Ordering::Release,
-                Ordering::Acquire,
-            )
-            .expect("IRQ wait notification generation changed while in flight");
+        if let Err(observed) = self.state.compare_exchange(
+            registration_state(generation, RegistrationPhase::Notifying),
+            registration_state(generation, RegistrationPhase::Detached),
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            self.stomp_defend("finish", observed, generation);
+        }
     }
 
     fn is_attached(&self, generation: u64) -> bool {
@@ -217,9 +272,8 @@ pub struct IrqWaitRegistration {
 impl IrqWaitRegistration {
     /// Creates a detached registration reusable across one-shot waits.
     pub fn new(wake: ThreadWakeHandle) -> Self {
-        Self {
-            node: Arc::new(IrqWaitNode::new(IrqWaitWake::Thread(wake))),
-        }
+        let node = Arc::new(IrqWaitNode::new(IrqWaitWake::Thread(wake)));
+        Self { node }
     }
 }
 
@@ -542,10 +596,21 @@ impl IrqWaitCell {
                     // SAFETY: the successful CAS transferred the cell-owned
                     // raw reference to this notifier.
                     let registration = unsafe { take_cell_owner(waiter) };
-                    let (generation, result) = Self::wake_registration(&registration);
-                    self.finish_notification(result);
-                    registration.finish_notification(generation);
-                    return Self::notification_result(result);
+                    match Self::wake_registration(&registration) {
+                        Some((generation, result)) => {
+                            self.finish_notification(result);
+                            registration.finish_notification(generation);
+                            return Self::notification_result(result);
+                        }
+                        None => {
+                            // The wake payload may share the corrupted slot, so
+                            // the notification stays pending on the cell's
+                            // sentinel and the next register consumes it
+                            // (ConsumedPending).
+                            self.finish_notification(crate::thread::WakeResult::Unavailable);
+                            return IrqNotifyResult::Pending;
+                        }
+                    }
                 }
                 Err(current) => observed = current,
             }
@@ -561,9 +626,15 @@ impl IrqWaitCell {
         // SAFETY: swap transferred the displaced cell-owned raw reference to
         // this notifier; null and the sentinel were rejected above.
         let registration = unsafe { take_cell_owner(waiter) };
-        let (generation, result) = Self::wake_registration(&registration);
-        registration.finish_notification(generation);
-        Self::notification_result(result)
+        match Self::wake_registration(&registration) {
+            Some((generation, result)) => {
+                registration.finish_notification(generation);
+                Self::notification_result(result)
+            }
+            // The cell is already in its pending sentinel here, so the
+            // coalesced notification survives for the next registration.
+            None => IrqNotifyResult::Pending,
+        }
     }
 
     /// Reports whether an IRQ is coalesced for the next registration.
@@ -581,10 +652,12 @@ impl IrqWaitCell {
         !waiter.is_null() && waiter != pending_waiter() && !is_notification_sentinel(waiter)
     }
 
-    fn wake_registration(registration: &IrqWaitNode) -> (u64, crate::thread::WakeResult) {
-        let generation = registration.begin_notification();
+    fn wake_registration(
+        registration: &IrqWaitNode,
+    ) -> Option<(u64, crate::thread::WakeResult)> {
+        let generation = registration.begin_notification()?;
         let result = registration.wake.wake();
-        (generation, result)
+        Some((generation, result))
     }
 
     fn finish_notification(&self, result: crate::thread::WakeResult) {

@@ -187,6 +187,29 @@ const WAIT_QUEUED: u8 = 2;
 const WAIT_WOKEN: u8 = 3;
 const WAIT_CANCELLED: u8 = 4;
 
+/// Outcome of the cancellation side of the `WAIT_QUEUED` phase election.
+///
+/// [`ThreadWaitState::mark_cancelled`] and [`ThreadWaitState::mark_woken`]
+/// both transition `WAIT_QUEUED` with a CAS, so exactly one side retires
+/// the generation. A cancellation that loses must report
+/// [`WaiterCancellation::AlreadyWoken`] so the caller completes the wait as
+/// woken: the winning waker has already counted and queued its wake, and
+/// reporting the wait as cancelled would silently drop it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WaiterCancellation {
+    /// This caller retired the generation as cancelled.
+    Cancelled,
+    /// A waker had already elected this generation.
+    AlreadyWoken,
+}
+
+impl WaiterCancellation {
+    /// Whether a waker had already elected the generation.
+    fn woken_by_waker(self) -> bool {
+        self == Self::AlreadyWoken
+    }
+}
+
 /// Generation-bearing wait state embedded in every Starry thread.
 ///
 /// Queue entries retain a checked [`UserTaskRef`], so this storage cannot be
@@ -257,17 +280,23 @@ impl ThreadWaitState {
                 .is_ok()
     }
 
-    fn mark_cancelled(&self, generation: u64) -> bool {
-        self.is_generation(generation)
-            && self
-                .phase
-                .compare_exchange(
-                    WAIT_QUEUED,
-                    WAIT_CANCELLED,
-                    AtomicOrdering::AcqRel,
-                    AtomicOrdering::Acquire,
-                )
-                .is_ok()
+    /// Retires the wait `generation` as cancelled, reporting the phase
+    /// election against [`ThreadWaitState::mark_woken`].
+    fn mark_cancelled(&self, generation: u64) -> WaiterCancellation {
+        if !self.is_generation(generation) {
+            return WaiterCancellation::Cancelled;
+        }
+        match self.phase.compare_exchange(
+            WAIT_QUEUED,
+            WAIT_CANCELLED,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => WaiterCancellation::Cancelled,
+            Err(WAIT_WOKEN) => WaiterCancellation::AlreadyWoken,
+            // A concurrent cancellation already retired this generation.
+            Err(_) => WaiterCancellation::Cancelled,
+        }
     }
 
     fn finish(&self, generation: u64) {
@@ -516,16 +545,23 @@ impl WaitQueue {
             if let Some(deadline) = deadline
                 && let Err(error) = park.arm_deadline(deadline)
             {
-                let park_result = park.cancel().map_err(map_park_error);
-                let _ = Self::cancel_waiter(self, &task, generation);
-                park_result?;
+                let outcome = Self::cancel_waiter(self, &task, generation);
+                if outcome.woken_by_waker() {
+                    task.as_thread().wait_state().finish(generation);
+                    let _ = park.cancel().map_err(map_park_error);
+                    return Ok(true);
+                }
+                park.cancel().map_err(map_park_error)?;
                 return Err(map_park_error(error).into());
             }
 
             let resume = match park.commit() {
                 Ok(resume) => resume,
                 Err(error) => {
-                    let _ = Self::cancel_waiter(self, &task, generation);
+                    if Self::cancel_waiter(self, &task, generation).woken_by_waker() {
+                        task.as_thread().wait_state().finish(generation);
+                        return Ok(true);
+                    }
                     return Err(map_park_error(error).into());
                 }
             };
@@ -534,7 +570,8 @@ impl WaitQueue {
                 return Ok(true);
             }
             if task.interrupted() {
-                if !Self::cancel_waiter(self, &task, generation) {
+                if Self::cancel_waiter(self, &task, generation).woken_by_waker() {
+                    task.as_thread().wait_state().finish(generation);
                     return Ok(true);
                 }
                 let _ = task.take_interrupt();
@@ -543,13 +580,15 @@ impl WaitQueue {
             if resume.deadline_expired()
                 || deadline.is_some_and(|deadline| scheduler_monotonic_now().reached(deadline))
             {
-                if !Self::cancel_waiter(self, &task, generation) {
+                if Self::cancel_waiter(self, &task, generation).woken_by_waker() {
+                    task.as_thread().wait_state().finish(generation);
                     return Ok(true);
                 }
                 return Err(FutexAccessError::Operation(crate::Errno::ETIMEDOUT).into());
             }
             if park_disposition_requires_condition_recheck(resume.disposition()) {
-                if !Self::cancel_waiter(self, &task, generation) {
+                if Self::cancel_waiter(self, &task, generation).woken_by_waker() {
+                    task.as_thread().wait_state().finish(generation);
                     return Ok(true);
                 }
                 return Err(FutexWaitError::SchedulerNotification);
@@ -565,14 +604,16 @@ impl WaitQueue {
                     return Ok(true);
                 }
                 CurrentParkStart::Notified if task.interrupted() => {
-                    if !Self::cancel_waiter(self, &task, generation) {
+                    if Self::cancel_waiter(self, &task, generation).woken_by_waker() {
+                        task.as_thread().wait_state().finish(generation);
                         return Ok(true);
                     }
                     let _ = task.take_interrupt();
                     return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
                 }
                 CurrentParkStart::Notified => {
-                    if !Self::cancel_waiter(self, &task, generation) {
+                    if Self::cancel_waiter(self, &task, generation).woken_by_waker() {
+                        task.as_thread().wait_state().finish(generation);
                         return Ok(true);
                     }
                     let deadline_expired = deadline
@@ -599,9 +640,9 @@ impl WaitQueue {
                         if park_result.is_ok() {
                             observer.before_interrupt_cancel(&task);
                         }
-                        let cancelled = Self::cancel_waiter(self, &task, generation);
+                        let outcome = Self::cancel_waiter(self, &task, generation);
                         park_result?;
-                        if !cancelled {
+                        if outcome.woken_by_waker() {
                             return Ok(true);
                         }
                         let _ = task.take_interrupt();
@@ -613,16 +654,19 @@ impl WaitQueue {
         }
     }
 
-    /// Cancels a queued waiter and returns `false` if a concurrent wake already
-    /// won the `WAIT_QUEUED -> WAIT_WOKEN` transition.
-    fn cancel_waiter(queue: &Self, task: &UserTaskRef, generation: u64) -> bool {
+    /// Cancels the published waiter for `generation`, reporting whether a
+    /// waker had already elected it. See [`cancel_futex_waiter`]: the woken
+    /// case is finished as woken by the caller.
+    fn cancel_waiter(queue: &Self, task: &UserTaskRef, generation: u64) -> WaiterCancellation {
         let state = task.as_thread().wait_state();
-        let cancelled = state.mark_cancelled(generation);
-        if cancelled && !state.remove_from_current_queue(task, generation) {
+        let outcome = state.mark_cancelled(generation);
+        if !state.remove_from_current_queue(task, generation) {
             queue.remove_waiter(task, generation);
         }
-        state.finish(generation);
-        cancelled
+        if outcome == WaiterCancellation::Cancelled {
+            state.finish(generation);
+        }
+        outcome
     }
 
     fn begin_repark(
@@ -631,18 +675,24 @@ impl WaitQueue {
         generation: u64,
     ) -> Result<CurrentParkStart, FutexAccessError> {
         Self::begin_repark_with(scheduler::thread::current::begin_current_park, || {
-            let _ = Self::cancel_waiter(self, task, generation);
+            Self::cancel_waiter(self, task, generation)
         })
     }
 
     fn begin_repark_with(
         begin: impl FnOnce() -> Result<CurrentParkStart, scheduler::thread::TaskError>,
-        cleanup: impl FnOnce(),
+        cleanup: impl FnOnce() -> WaiterCancellation,
     ) -> Result<CurrentParkStart, FutexAccessError> {
         match begin() {
             Ok(start) => Ok(start),
             Err(error) => {
-                cleanup();
+                // A waker may have elected this generation while park setup
+                // failed. Surface the sticky notification so the caller's
+                // `Notified if is_woken` arm completes the wait as woken
+                // instead of dropping an already counted wake.
+                if cleanup().woken_by_waker() {
+                    return Ok(CurrentParkStart::Notified);
+                }
                 Err(map_park_error(error))
             }
         }
@@ -1151,16 +1201,23 @@ impl ResolvedFutex<'_> {
             if let Some(deadline) = scheduler_deadline
                 && let Err(error) = park.arm_deadline(deadline)
             {
-                let park_result = park.cancel().map_err(map_park_error);
-                let _ = cancel_futex_waiter(&task, generation);
-                park_result?;
+                let outcome = cancel_futex_waiter(&task, generation);
+                if outcome.woken_by_waker() {
+                    task.as_thread().wait_state().finish(generation);
+                    let _ = park.cancel().map_err(map_park_error);
+                    return Ok(true);
+                }
+                park.cancel().map_err(map_park_error)?;
                 return Err(map_park_error(error).into());
             }
 
             let resume = match park.commit() {
                 Ok(resume) => resume,
                 Err(error) => {
-                    let _ = cancel_futex_waiter(&task, generation);
+                    if cancel_futex_waiter(&task, generation).woken_by_waker() {
+                        task.as_thread().wait_state().finish(generation);
+                        return Ok(true);
+                    }
                     return Err(map_park_error(error).into());
                 }
             };
@@ -1169,21 +1226,24 @@ impl ResolvedFutex<'_> {
                 return Ok(true);
             }
             if task.interrupted() {
-                if !cancel_futex_waiter(&task, generation) {
+                if cancel_futex_waiter(&task, generation).woken_by_waker() {
+                    task.as_thread().wait_state().finish(generation);
                     return Ok(true);
                 }
                 let _ = task.take_interrupt();
                 return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
             }
             if deadline.is_some_and(|deadline| deadline.lag().is_some()) {
-                if !cancel_futex_waiter(&task, generation) {
+                if cancel_futex_waiter(&task, generation).woken_by_waker() {
+                    task.as_thread().wait_state().finish(generation);
                     return Ok(true);
                 }
                 return Err(FutexAccessError::Operation(crate::Errno::ETIMEDOUT).into());
             }
             clock_changed |= clock_waiter.as_mut().is_some_and(WallClockWaiter::refresh);
             if !clock_changed && park_disposition_requires_condition_recheck(resume.disposition()) {
-                if !cancel_futex_waiter(&task, generation) {
+                if cancel_futex_waiter(&task, generation).woken_by_waker() {
+                    task.as_thread().wait_state().finish(generation);
                     return Ok(true);
                 }
                 return Err(FutexWaitError::SchedulerNotification);
@@ -1200,7 +1260,8 @@ impl ResolvedFutex<'_> {
                         return Ok(true);
                     }
                     Ok(CurrentParkStart::Notified) if task.interrupted() => {
-                        if !cancel_futex_waiter(&task, generation) {
+                        if cancel_futex_waiter(&task, generation).woken_by_waker() {
+                            task.as_thread().wait_state().finish(generation);
                             return Ok(true);
                         }
                         let _ = task.take_interrupt();
@@ -1217,7 +1278,8 @@ impl ResolvedFutex<'_> {
                             // already queued wait after userspace changed the word.
                             continue;
                         }
-                        if !cancel_futex_waiter(&task, generation) {
+                        if cancel_futex_waiter(&task, generation).woken_by_waker() {
+                            task.as_thread().wait_state().finish(generation);
                             return Ok(true);
                         }
                         let deadline_expired =
@@ -1244,9 +1306,10 @@ impl ResolvedFutex<'_> {
                             if park_result.is_ok() {
                                 observer.before_interrupt_cancel(&task);
                             }
-                            let cancelled = cancel_futex_waiter(&task, generation);
+                            let outcome = cancel_futex_waiter(&task, generation);
                             park_result?;
-                            if !cancelled {
+                            if outcome.woken_by_waker() {
+                                task.as_thread().wait_state().finish(generation);
                                 return Ok(true);
                             }
                             let _ = task.take_interrupt();
@@ -1255,7 +1318,10 @@ impl ResolvedFutex<'_> {
                         break park;
                     }
                     Err(error) => {
-                        let _ = cancel_futex_waiter(&task, generation);
+                        if cancel_futex_waiter(&task, generation).woken_by_waker() {
+                            task.as_thread().wait_state().finish(generation);
+                            return Ok(true);
+                        }
                         return Err(map_park_error(error).into());
                     }
                 }
@@ -1439,16 +1505,18 @@ impl ResolvedFutex<'_> {
     }
 }
 
-/// Cancels a queued futex waiter and returns `false` if a concurrent wake
-/// already won the `WAIT_QUEUED -> WAIT_WOKEN` transition.
-fn cancel_futex_waiter(task: &UserTaskRef, generation: u64) -> bool {
+/// Cancels the published futex waiter for `generation`, reporting whether a
+/// waker had already elected it. The woken case is finished as woken by the
+/// caller, so a wake that `FUTEX_WAKE` already counted is never discarded as
+/// a cancellation.
+fn cancel_futex_waiter(task: &UserTaskRef, generation: u64) -> WaiterCancellation {
     let state = task.as_thread().wait_state();
-    let cancelled = state.mark_cancelled(generation);
-    if cancelled {
-        let _ = state.remove_from_current_queue(task, generation);
+    let outcome = state.mark_cancelled(generation);
+    let _ = state.remove_from_current_queue(task, generation);
+    if outcome == WaiterCancellation::Cancelled {
+        state.finish(generation);
     }
-    state.finish(generation);
-    cancelled
+    outcome
 }
 
 fn collect_futex_wakes(

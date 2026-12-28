@@ -567,19 +567,20 @@ impl CpuRemote {
             .restore_claimed_park_preemption(request);
     }
 
-    pub(crate) fn prepare_idle_wait(&self) -> bool {
+    pub(crate) fn prepare_idle_wait(&self) -> crate::sched::system::cpu::remote::IdleWaitDecision {
         let previous = self
             .scheduler_request
             .request
             .fetch_or(REQUEST_IDLE_POLLING, Ordering::AcqRel);
-        let may_wait = previous & REQUEST_REASON_MASK == 0
-            && !self.needs_reschedule()
-            && !self.has_remote_work()
-            && self.queued_summary() == 0;
+        let req = previous & REQUEST_REASON_MASK != 0;
+        let resched = self.needs_reschedule();
+        let remote = self.has_remote_work();
+        let queued = self.queued_summary() != 0;
+        let may_wait = !req && !resched && !remote && !queued;
         if !may_wait {
             self.finish_idle_wait();
         }
-        may_wait
+        crate::sched::system::cpu::remote::IdleWaitDecision { may_wait }
     }
 
     pub(crate) fn finish_idle_wait(&self) {

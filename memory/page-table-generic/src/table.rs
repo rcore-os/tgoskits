@@ -2133,18 +2133,33 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
     /// flush domain. A shared table needs external shootdown before the caller
     /// may rely on access being revoked for every hardware user.
     pub fn protect_page(&mut self, vaddr: VirtAddr, config: PteConfigOf<T>) -> PagingResult<usize> {
-        let (page_size, requires_bbm) =
+        let (page_size, requires_bbm, old_config) =
             self.root
                 .protect_recursive(vaddr, config, Frame::<T, A>::PT_LEVEL)?;
         if requires_bbm {
             T::complete_replaced_leaf(vaddr);
         } else {
-            T::flush_leaf_batch(&[vaddr]);
+            T::flush_leaf_batch_data(core::slice::from_ref(&vaddr));
+            // Cross-modifying-code serialization only when the old or the new
+            // permissions can place bytes into the instruction stream. Data
+            // mappings never contribute stale instructions.
+            if T::P::config_is_executable(&old_config) || T::P::config_is_executable(&config) {
+                T::serialize_instruction_fetch();
+            }
         }
         Ok(page_size)
     }
 
     /// Changes flags for a region. Unmapped base pages are skipped.
+    ///
+    /// Leaf invalidation stays per page, but the cross-modifying-code
+    /// instruction serialization is hoisted to one barrier at the end of the
+    /// region when the old or new permissions are executable. A serializing
+    /// barrier is a global instruction-ordering point, so one after the last
+    /// invalidation covers every earlier descriptor write; the local CPU runs
+    /// kernel code in between, and remote CPUs synchronize through the
+    /// platform shootdown (same batching argument as Linux mmu_gather and
+    /// text_poke).
     pub fn protect_region(
         &mut self,
         start_vaddr: VirtAddr,
@@ -2170,9 +2185,20 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
         )?;
 
         let mut vaddr = start_vaddr;
+        let mut exec_related = false;
         while vaddr.as_usize() < end {
-            match self.protect_page(vaddr, config) {
-                Ok(page_size) => {
+            match self
+                .root
+                .protect_recursive(vaddr, config, Frame::<T, A>::PT_LEVEL)
+            {
+                Ok((page_size, requires_bbm, old_config)) => {
+                    if requires_bbm {
+                        T::complete_replaced_leaf(vaddr);
+                    } else {
+                        T::flush_leaf_batch_data(core::slice::from_ref(&vaddr));
+                    }
+                    exec_related |= T::P::config_is_executable(&old_config)
+                        || T::P::config_is_executable(&config);
                     vaddr = vaddr
                         .as_usize()
                         .checked_add(page_size)
@@ -2190,8 +2216,16 @@ impl<T: TableMeta, A: FrameAllocator> PageTableRef<T, A> {
                             PagingError::address_overflow("protect_region address advance")
                         })?;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if exec_related {
+                        T::serialize_instruction_fetch();
+                    }
+                    return Err(err);
+                }
             }
+        }
+        if exec_related {
+            T::serialize_instruction_fetch();
         }
         Ok(())
     }

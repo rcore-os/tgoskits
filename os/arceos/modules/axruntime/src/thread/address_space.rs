@@ -679,22 +679,47 @@ pub(super) fn validate_current_user_address_space(
     selected: AddressSpaceHandle,
 ) -> Result<(), RuntimeStatus> {
     if selected.is_none() {
+        warn!("[ASV] BRANCH=sel_none handle-corrupt: selected handle none");
         return Err(RuntimeStatus::InvalidHandle);
     }
+    let selected_raw = selected.into_raw();
     let active_raw = ACTIVE_ADDRESS_SPACE.read_current(pin);
     if active_raw == 0 {
+        warn!("[ASV] BRANCH=act_raw0 no-active-as-on-cpu sel_raw={:#x}", selected_raw);
         return Err(RuntimeStatus::InvalidHandle);
     }
     // SAFETY: a non-zero CPU-local publication originates from a live active
     // lease and remains pinned by the IRQ-off caller.
-    let active = runtime_address_space(unsafe { AddressSpaceHandle::from_raw(active_raw) })?;
-    let selected = runtime_address_space(selected)?;
+    let active = runtime_address_space(unsafe { AddressSpaceHandle::from_raw(active_raw) }).map_err(|e| {
+        warn!("[ASV] BRANCH=hcorrupt_act active-handle-raw-invalid act_raw={:#x}", active_raw);
+        e
+    })?;
+    let selected = runtime_address_space(unsafe { AddressSpaceHandle::from_raw(selected_raw) }).map_err(|e| {
+        warn!("[ASV] BRANCH=hcorrupt_sel selected-handle-raw-invalid sel_raw={:#x}", selected_raw);
+        e
+    })?;
     let cpu_bit = AddressSpaceCpuState::cpu_bit(pin.area().cpu_index().as_usize());
-    if !same_logical_address_space(active, selected)
-        || active.active_leases.load(Ordering::Acquire) == 0
-        || active.cpu_state.active_mask() & cpu_bit == 0
-        || current_hardware_root() != active.root()
-    {
+    let same = same_logical_address_space(active, selected);
+    let leases = active.active_leases.load(Ordering::Acquire);
+    let mask = active.cpu_state.active_mask();
+    let root_now = current_hardware_root();
+    let root_active = active.root();
+    if !same || leases == 0 || mask & cpu_bit == 0 || root_now != root_active {
+        warn!(
+            "[ASV] BRANCH=validate_fail foreign={} lease0={} nomask={} cr3mis={} sel_raw={:#x} act_raw={:#x} sel_root={:#x} act_root={:#x} hw_root={:#x} leases={} mask={:#x} cpu_bit={:#x}",
+            !same,
+            leases == 0,
+            mask & cpu_bit == 0,
+            root_now != root_active,
+            selected_raw,
+            active_raw,
+            selected.root(),
+            root_active,
+            root_now,
+            leases,
+            mask,
+            cpu_bit
+        );
         return Err(RuntimeStatus::InvalidHandle);
     }
     Ok(())

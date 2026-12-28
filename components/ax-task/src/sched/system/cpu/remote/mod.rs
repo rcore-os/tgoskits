@@ -33,6 +33,13 @@ pub(crate) use scheduler::{RescheduleKind, SchedulerRequestClaim, SchedulerReque
 const ACTIVE_TICK_ELIGIBLE: u8 = 1;
 const ACTIVE_TICK_UPDATE: u8 = 2;
 
+/// Outcome of one idle-wait preparation: whether the CPU may enter WFI now.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IdleWaitDecision {
+    /// No request, reschedule, remote work, or queued entry is pending.
+    pub(crate) may_wait: bool,
+}
+
 /// Stable cross-CPU publication endpoint for one scheduler owner.
 ///
 /// This object owns the IRQ-safe target runqueue, atomic delivery state, and

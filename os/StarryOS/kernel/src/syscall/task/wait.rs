@@ -376,6 +376,7 @@ pub fn sys_waitpid(
     exit_code: *mut i32,
     options: u32,
 ) -> StarryResult<isize> {
+    { static WN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0); let wn = WN.fetch_add(1, core::sync::atomic::Ordering::Relaxed); if wn < 3000 { warn!("[WAIT] #{:x}", wn); } }
     let options = WaitPidOptions::from_bits(options).ok_or(StarryError::InvalidInput)?;
     info!("sys_waitpid <= pid: {pid:?}, options: {options:?}");
 

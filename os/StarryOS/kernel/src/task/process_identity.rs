@@ -85,6 +85,13 @@ pub(crate) fn reap_process(process: &Arc<Process>) -> Option<ProcessCpuTime> {
     process.retire();
     identity.finish_reap();
     let cpu_time = zombie.cpu_time;
+    warn!(
+        "[PDRW] kind=zombie-dismantle iid={} wptid={} nice={} clone={} tracer={} cred={:#x}",
+        identity.id().get() as usize,
+        zombie.wait_parent_tid.get(), zombie.nice, zombie.is_clone_child,
+        zombie.ptrace_tracer.as_ref().map_or(0usize, |t| t.identity_id().get() as usize),
+        Arc::as_ptr(&zombie.cred) as usize
+    );
     let tid_lease = zombie.tid_lease;
     let tgid_lease = zombie.tgid_lease;
     unsafe {
