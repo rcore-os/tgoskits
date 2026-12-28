@@ -467,26 +467,38 @@ const _: () = assert!(size_of::<ReclaimRange>() == RECLAIM_ENTRY_SIZE);
 
 static HOT_RECORD: BootCell<Option<KexecBootInfo>> = BootCell::new(None);
 
-/// Prechecks the handoff header and returns the validated RELA physical start
-/// without reading any global or GOT-backed value. Zero means rejection; a
-/// valid zero-length table returns the sentinel `1`.
-///
-/// The caller runs before relocations with translation disabled. Only the
-/// fixed header fields and the image/RELA bounds are read from the immutable
-/// window; full record validation still happens in [`receive`] after the
-/// returned range has been applied.
+/// The physical stop loop preserves the reason in x0/a0. `apply_hot` reserves
+/// 0 for success and 1 for a failure in the ELF relocation walker.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+#[derive(Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub(crate) enum HotRelocationError {
+    InvalidRecord = 2,
+    ImageMismatch = 3,
+    RelaMismatch  = 4,
+}
+
+/// Check the fixed header against PC-relative linker addresses before any
+/// relocation writes. Full record validation happens in [`receive`] afterwards.
 ///
 /// # Safety
-/// `window_paddr` must be a readable, aligned two-page window owned by the
-/// outgoing kernel.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn precheck_hot_relocations(window_paddr: usize) -> u64 {
-    const INVALID: u64 = 0;
+/// `window_paddr` must address a readable, immutable two-page handoff window
+/// in the current address space. At physical entry this excludes any reliance
+/// on global or GOT-backed data.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+pub(crate) unsafe fn precheck_hot_relocations(
+    window_paddr: usize,
+    live_image_start: usize,
+    live_rela: core::ops::Range<usize>,
+) -> Result<(), HotRelocationError> {
+    use HotRelocationError::{ImageMismatch, InvalidRecord, RelaMismatch};
 
     if window_paddr == 0 || !window_paddr.is_multiple_of(WINDOW_ALIGN) {
-        return INVALID;
+        return Err(InvalidRecord);
     }
 
+    // SAFETY: both readers use fixed offsets wholly inside the 104-byte
+    // header of the caller-owned window. All integer bit patterns are valid.
     macro_rules! read_u64 {
         ($offset:expr) => {
             unsafe { core::ptr::read_unaligned((window_paddr + $offset) as *const u64) }
@@ -500,54 +512,57 @@ pub unsafe extern "C" fn precheck_hot_relocations(window_paddr: usize) -> u64 {
 
     if read_u64!(0) != RECORD_MAGIC || read_u32!(8) != RECORD_VERSION || read_u32!(16) != RECORD_ABI
     {
-        return INVALID;
+        return Err(InvalidRecord);
     }
     let size = read_u32!(12) as usize;
     if !(HEADER_SIZE..=WINDOW_SIZE).contains(&size) {
-        return INVALID;
+        return Err(InvalidRecord);
     }
     let cmdline_len = read_u32!(20) as usize;
     let map_len = read_u32!(96) as usize;
     let reclaim_len = read_u32!(100) as usize;
     if cmdline_len > MAX_CMDLINE || map_len > MAX_MAP_ENTRIES || reclaim_len > MAX_RECLAIM_RANGES {
-        return INVALID;
+        return Err(InvalidRecord);
     }
     if size
         != HEADER_SIZE + map_len * MAP_ENTRY_SIZE + reclaim_len * RECLAIM_ENTRY_SIZE + cmdline_len
     {
-        return INVALID;
+        return Err(InvalidRecord);
     }
 
     let image_start = read_u64!(24);
     let image_len = read_u64!(32);
     let entry = read_u64!(40);
-    let rela_start = read_u64!(48);
-    let rela_len = read_u64!(56);
     let Some(image_end) = image_start.checked_add(image_len) else {
-        return INVALID;
+        return Err(InvalidRecord);
     };
     if image_start == 0 || image_len == 0 || entry < image_start || entry >= image_end {
-        return INVALID;
+        return Err(InvalidRecord);
     }
-    if rela_len != 0 {
-        let Some(rela_end) = rela_start.checked_add(rela_len) else {
-            return INVALID;
-        };
-        if rela_len % 24 != 0
-            || rela_start % 8 != 0
-            || rela_start < image_start
-            || rela_end > image_end
-        {
-            return INVALID;
-        }
+    if image_start != live_image_start as u64 {
+        return Err(ImageMismatch);
     }
 
+    let rela_len = read_u64!(56);
     if rela_len == 0 {
-        // A zero-length table still passes the precheck; `apply_hot` checks
-        // the length before using this sentinel.
-        return 1;
+        // An empty record has no meaningful table address, but it must not
+        // suppress relocations required by the running image.
+        return if live_rela.start == live_rela.end {
+            Ok(())
+        } else {
+            Err(RelaMismatch)
+        };
     }
-    rela_start
+    let rela_start = read_u64!(48);
+    let rela_end = rela_start.checked_add(rela_len).ok_or(InvalidRecord)?;
+    if rela_len % 24 != 0 || rela_start % 8 != 0 || rela_start < image_start || rela_end > image_end
+    {
+        return Err(InvalidRecord);
+    }
+    if rela_start != live_rela.start as u64 || rela_end != live_rela.end as u64 {
+        return Err(RelaMismatch);
+    }
+    Ok(())
 }
 
 /// Validates and publishes a record supplied by the outgoing kernel.
@@ -703,13 +718,40 @@ mod tests {
         record
     }
 
+    impl AlignedWindow {
+        fn precheck(
+            &self,
+            image: usize,
+            rela: core::ops::Range<usize>,
+        ) -> Result<(), HotRelocationError> {
+            // SAFETY: the aligned window is fully initialized and borrowed
+            // immutably. The simulated linker addresses are never dereferenced.
+            unsafe { precheck_hot_relocations(self.0.as_ptr() as usize, image, rela) }
+        }
+    }
+
     #[test]
-    fn hot_precheck_returns_the_validated_relocation_range() {
-        let record = sample();
+    fn hot_precheck_requires_the_live_image_and_relocation_table() {
+        use HotRelocationError::{ImageMismatch, RelaMismatch};
+
+        let mut record = sample();
+        let image = record.image.start as usize;
+        let begin = record.rela.start as usize;
+        let end = record.rela.end().unwrap() as usize;
         let mut window = AlignedWindow([0u8; WINDOW_SIZE]);
         record.encode(&mut window.0).unwrap();
-        let result = unsafe { precheck_hot_relocations(window.0.as_ptr() as usize) };
-        assert_eq!(result, record.rela.start);
+        assert_eq!(window.precheck(image, begin..end), Ok(()));
+        assert_eq!(window.precheck(image, begin + 24..end), Err(RelaMismatch));
+        assert_eq!(window.precheck(image, begin..end - 24), Err(RelaMismatch));
+
+        record.rela = PhysicalRange::new(0, 0);
+        record.encode(&mut window.0).unwrap();
+        assert_eq!(window.precheck(image, begin..begin), Ok(()));
+        assert_eq!(window.precheck(image, begin..end), Err(RelaMismatch));
+        assert_eq!(
+            window.precheck(image + 4096, begin..begin),
+            Err(ImageMismatch)
+        );
     }
 
     #[test]
@@ -717,19 +759,23 @@ mod tests {
         let record = sample();
         let mut window = AlignedWindow([0u8; WINDOW_SIZE]);
         record.encode(&mut window.0).unwrap();
-        let call =
-            |window: &mut [u8]| unsafe { precheck_hot_relocations(window.as_mut_ptr() as usize) };
+        let call = |window: &AlignedWindow| {
+            window.precheck(
+                record.image.start as usize,
+                record.rela.start as usize..record.rela.end().unwrap() as usize,
+            )
+        };
 
         window.0[0] ^= 0xff;
-        assert_eq!(call(&mut window.0), 0);
+        assert_eq!(call(&window), Err(HotRelocationError::InvalidRecord));
 
         record.encode(&mut window.0).unwrap();
         put_u64(&mut window.0, 48, record.image.start - 1);
-        assert_eq!(call(&mut window.0), 0);
+        assert_eq!(call(&window), Err(HotRelocationError::InvalidRecord));
 
         record.encode(&mut window.0).unwrap();
         put_u64(&mut window.0, 48, record.rela.start + 1);
-        assert_eq!(call(&mut window.0), 0);
+        assert_eq!(call(&window), Err(HotRelocationError::InvalidRecord));
         assert_eq!(
             KexecBootInfo::decode(&window.0).unwrap_err(),
             KexecError::InvalidField
@@ -737,7 +783,7 @@ mod tests {
 
         record.encode(&mut window.0).unwrap();
         put_u32(&mut window.0, 96, MAX_MAP_ENTRIES as u32 + 1);
-        assert_eq!(call(&mut window.0), 0);
+        assert_eq!(call(&window), Err(HotRelocationError::InvalidRecord));
     }
 
     #[test]

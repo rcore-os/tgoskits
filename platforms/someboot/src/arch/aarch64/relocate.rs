@@ -29,33 +29,21 @@ pub(crate) extern "C" fn try_apply() -> bool {
     }
 }
 
-/// Applies relocations from the prechecked handoff record.
-///
-/// This runs at the physical entry before any GOT or global value is usable.
-/// It reads only its arguments and the validated record range.
+/// Returns zero on success or a diagnostic code for the physical stop loop.
 ///
 /// # Safety
 /// `window_paddr` must be the readable, aligned, immutable two-page handoff
 /// window and the caller must run at the physical entry with translation off.
 pub unsafe extern "C" fn apply_hot(window_paddr: usize) -> usize {
-    let rela_start = unsafe { precheck_hot_relocations(window_paddr) };
-    if rela_start == 0 {
-        return 1;
+    let image = sym_addr!(_head);
+    let begin = ext_sym_addr!(__rela_dyn_begin);
+    let end = ext_sym_addr!(__rela_dyn_end);
+    // SAFETY: the entry contract keeps the window readable and immutable;
+    // all three live addresses come from PC-relative instructions, not the GOT.
+    if let Err(error) = unsafe { precheck_hot_relocations(window_paddr, image, begin..end) } {
+        return error as usize;
     }
-    let rela_len = unsafe { core::ptr::read_unaligned((window_paddr + 56) as *const u64) };
-    if rela_len == 0 {
-        return 0;
-    }
-    let image_start = unsafe { core::ptr::read_unaligned((window_paddr + 24) as *const u64) };
-    // The handoff and the live image must agree on the only RELA table.
-    // Use the same PC-relative writable bounds and validation as cold boot.
-    if image_start as usize != sym_addr!(_head)
-        || rela_start as usize != ext_sym_addr!(__rela_dyn_begin)
-        || (rela_start + rela_len) as usize != ext_sym_addr!(__rela_dyn_end)
-    {
-        return 1;
-    }
-    usize::from(!try_apply())
+    usize::from(begin != end && !try_apply())
 }
 
 pub fn reset() {

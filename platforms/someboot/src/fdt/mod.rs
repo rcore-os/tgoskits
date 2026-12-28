@@ -429,12 +429,3 @@ mod tests {
         Property::new(name, data)
     }
 }
-
-/// Whether any device-tree node advertises one of the given compatible
-/// strings. Used by the kexec runtime gate to reject an enabled ITS.
-pub fn has_compatible(compatible: &str) -> bool {
-    fdt_base().is_some_and(|fdt| {
-        fdt.all_nodes()
-            .any(|node| node.compatibles().any(|candidate| candidate == compatible))
-    })
-}
