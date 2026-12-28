@@ -2,12 +2,6 @@
 
 ArceOS、StarryOS 和 Axvisor 共享启动画面。主核在能安全写屏时绘制系统图标、名称和 `Powered by TGOSKITS`。运行期显示就绪后，旋转光点表示系统还在准备。应用、用户空间或客户机即将接管时，启动任务清除光点并退出。保留串口输出。系统不会为了播放动画延迟启动。
 
-下表来自 x86_64 QEMU 的实际屏幕。StarryOS 动图把有变化的采样帧按每秒 10 帧循环播放，方便查看光点及退出效果，不代表实际启动耗时。
-
-| ArceOS | StarryOS | Axvisor |
-| --- | --- | --- |
-| ![ArceOS 启动画面](early-display/arceos.png) | ![StarryOS 准备动画](early-display/starry.gif) | ![Axvisor 宿主画面](early-display/axvisor.png) |
-
 ## 1. 启动和配置
 
 产品通过 axbuild 选择。三种目标分别写入 `AX_BOOT_PRODUCT=ArceOS`、`StarryOS` 和 `Axvisor`，缺少有效身份时跳过绘制。各产品使用独立几何图标和字标。新增配置只在支持宿主显示的机器上启用。
@@ -151,10 +145,6 @@ cargo xtask image pack-boot-assets theme boot-assets.cpio
 
 同一份 ArceOS EFI 在两次启动中只替换 ESP 资源包。EFI 的 SHA-256 均为 `908844ff8eecd547ac922cf2980fc43808b2b698eaebe81927f6c47287acd5e3`。
 
-| 主题 A | 主题 B |
-| --- | --- |
-| ![外部主题 A](early-display/theme-a.png) | ![外部主题 B](early-display/theme-b.png) |
-
 ## 7. 从启动画面到可操作的终端
 
 `boot-splash` 和是否启动本地 Shell 分开选择。默认应用继续使用原有输入输出。启用 `local-terminal` 的示例需要运行期显示和键盘。ArceOS Shell 使用 `local-terminal` 配合 UEFI GOP 和 `virtio-keyboard-pci` 即可，使用 VirtIO GPU 时再加 `native-gpu`。Axvisor 使用固件显示时同时选择 `host-firmware`。
@@ -165,19 +155,11 @@ cargo xtask image pack-boot-assets theme boot-assets.cpio
 | [Axvisor](../../os/axvisor/src/guest_console/host.rs) | 宿主应用选择独占键盘或继续用串口 | 选用本地控制台时保留串口输出，宿主命令只读本地键盘。获取失败沿用串口。客户机不得同时直通该设备 |
 | [StarryOS](../../os/StarryOS/kernel/src/pseudofs/dev/tty/local.rs) | 内核提供终端设备，根文件系统决定启动哪些会话 | 随附 Alpine 通过 setsid 为 tty1 到 tty6 分别启动 Shell。串口保留独立会话。自定义根文件系统可用自己的登录程序和显示管理器 |
 
-| ArceOS 执行 echo | Axvisor 执行 help | StarryOS 本地 Shell |
-| --- | --- | --- |
-| ![ArceOS Shell](early-display/arceos-shell.png) | ![Axvisor Shell](early-display/axvisor-shell.png) | ![StarryOS Shell](early-display/starry-shell.png) |
-
 ### 7.1 输入和显示所有权
 
 [运行时](../../os/arceos/modules/axruntime/src/local_terminal.rs)把每个终端的字符、颜色和光标单独保存，写入只更新字符和脏行。绘制线程使用一份独立的扫描图像，不向 fb0 映射这份内存。按变化行范围重画和提交。1280 × 800 的 XRGB8888 图像每份占 4,096,000 字节，启动图、终端和用户缓冲同时存在时需分别计入，另有字符网格和字体开销。旧应用通过 `with_framebuffer` 请求可变切片时，CPU 后端临时多分配一帧，回调前后复制像素。启动画面、终端和 KMS 均不经过这个兼容入口。单应用释放 LocalConsole 后归还输入设备，并通知绘制线程退出。直接使用 Seat 的调用者负责结束时调用 stop。
 
 StarryOS 复用 evdev 事件和 TTY 行规程。按 Ctrl+Alt+F1 到 F6 切换，打开 /dev/tty0 时绑定当时的前台终端。已有文件描述符仍通向原终端。图形模式、键盘关闭或文本图像尚未显示时，普通按键不会输入后台 Shell。内置 Shell 使用受信任的开发镜像，部署前应按产品要求配置登录认证。
-
-| 切回 tty1，保留原内容 | tty2 的独立命令 |
-| --- | --- |
-| ![tty1](early-display/tty1.png) | ![tty2](early-display/tty2.png) |
 
 ### 7.2 图形程序交接
 
@@ -193,13 +175,11 @@ Linux DRM 在[文件关闭](https://github.com/torvalds/linux/blob/master/driver
 
 [BusyBox](https://github.com/mirror/busybox/blob/master/libbb/get_console.c) 通过 KDGKBTYPE 查找可用的虚拟终端。本地 tty 按 Linux 语义向用户缓冲写入一个字节 KB_101，串口继续使用原有语义。
 
-当前提供六个固定终端和 K_XLATE、K_UNICODE、K_OFF。原始扫描码模式没有实现。完整桌面登录管理、seatd、复杂文字排版和历史滚屏不在已验证范围。图形接管与退出需要用实际合成器另做验收。Studio 当前设备服务不能从浏览器发送所有功能键，切换截图通过 QEMU 键盘完成。在 Alpine 的本地 Shell 中还可执行 `chvt 2`，输入 `tty` 检查设备名，再执行 `chvt 1` 返回。
+当前提供六个固定终端和 K_XLATE、K_UNICODE、K_OFF。原始扫描码模式没有实现。完整桌面登录管理、seatd、复杂文字排版和历史滚屏不在已验证范围。图形接管与退出需要用实际合成器另做验收。Studio 当前设备服务不能从浏览器发送所有功能键，切换测试通过 QEMU 键盘完成。在 Alpine 的本地 Shell 中还可执行 `chvt 2`，输入 `tty` 检查设备名，再执行 `chvt 1` 返回。
 
 ### 7.3 没有原生 GPU 时运行图形程序
 
 StarryOS 的软件输出使用 `/dev/dri/card0`。应用通过 KMS 查询固定模式，以 CREATE_DUMB、MAP_DUMB 和 mmap 取得普通内存，按返回行距绘制，再通过 ADDFB2 和原子提交显示。也可使用 SETCRTC 和 PAGE_FLIP。局部变化可通过 FB_DAMAGE_CLIPS 或 DIRTYFB 提交。驱动持有源页到显示使用结束，用户空间不直接映射固件物理地址。此设备没有 renderD128、PRIME 或 GPU 命令提交能力。软件合成器可自行选择 CPU 绘图库。
-
-![StarryOS 用户态在 1280 × 800 的 GOP 输出上绘制并逐段更新进度条](early-display/cpu-kms.png)
 
 ## 8. 验证
 
@@ -229,6 +209,4 @@ Studio 使用 x86_64 UEFI 预设。关闭默认 VGA，添加单个 `virtio-gpu-p
 
 另用带色块的图形画面检查退出瞬间。连续采样色块位置，确认它直接回到终端底色。采样有时间间隔，短于间隔的黑帧仍可能漏检，因此用 `primary_cleanup_replaces_scanout_without_an_intermediate_disable` 对比整个显示事务，检查其中没有多余的关屏操作。
 
-![三种交接结束后回到同一终端](early-display/kms-handoff.png)
-
-这是独立的图形交接实测。仓库的 virtual-terminal 用例通过串口运行，检查 VT 和 KD 接口，不能代替主平面截图。
+仓库的 `virtual-terminal` 用例通过串口检查 VT 和 KD 接口。验证图形交接时还需单独观察主平面的实际输出。
