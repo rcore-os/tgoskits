@@ -23,11 +23,13 @@ use rsext4::{
 const VOLUME_BYTES: usize = 22 << 20;
 /// Limit the usable ring within the allocated journal inode so that even
 /// a short sequence of real transactions exercises repeated checkpoints.
-const JOURNAL_BLOCKS: u32 = 64;
+/// A transaction can claim one third of the ring minus bookkeeping.
+/// This leaves room for the 39 credits reserved by file creation.
+const JOURNAL_BLOCKS: u32 = 192;
 /// The files the workload rewrites in turn.
 const FILES: u64 = 3;
 /// The write-and-sync steps of the workload.
-const STEPS: u64 = 52;
+const STEPS: u64 = 144;
 /// Every this many steps, one file is removed and created again.
 const RECREATE_EVERY: u64 = FILES * FILE_BLOCKS;
 /// The blocks of each file that the workload rewrites.
@@ -269,10 +271,10 @@ fn recorded_workload(operations: &[Operation]) -> (Vec<u8>, Vec<Write>) {
     .unwrap();
     {
         let mut storage = device.0.borrow_mut();
-        let block = storage
-            .bytes
-            .chunks_exact_mut(BLOCK_SIZE)
-            .find(|block| is_journal_superblock(block))
+        let (blocks, _) = storage.bytes.as_chunks_mut::<BLOCK_SIZE>();
+        let block = blocks
+            .iter_mut()
+            .find(|block| is_journal_superblock(block.as_slice()))
             .expect("fresh journal superblock");
         let mut journal = JournalSuperBlock::decode_checked(block).unwrap();
         assert!(journal.s_maxlen >= JOURNAL_BLOCKS);
