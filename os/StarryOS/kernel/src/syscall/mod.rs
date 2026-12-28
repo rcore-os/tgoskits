@@ -1,6 +1,8 @@
 mod fs;
 mod io_mpx;
 mod ipc;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+mod kexec;
 mod kmod;
 mod mm;
 mod net;
@@ -1255,6 +1257,15 @@ pub fn handle_syscall(
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
+        ),
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        Sysno::kexec_file_load => kexec::load(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2(),
+            uctx.arg3() as _,
+            uctx.arg4(),
         ),
         Sysno::reboot => sys_reboot(
             current,

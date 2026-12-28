@@ -76,6 +76,8 @@ const LINUX_REBOOT_CMD_CAD_ON: u32 = 0x89ab_cdef;
 const LINUX_REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
 const LINUX_REBOOT_CMD_HALT: u32 = 0xcdef_0123;
 const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+const LINUX_REBOOT_CMD_KEXEC: u32 = 0x4558_4543;
 
 struct SyslogState {
     buffer: HeapRb<u8>,
@@ -136,6 +138,9 @@ impl SyslogState {
 static SYSLOG_STATE: LazyLock<Mutex<SyslogState>> =
     LazyLock::new(|| Mutex::new(SyslogState::new()));
 
+/// Handle Linux reboot commands after checking the caller's boot capability and
+/// the reboot magic values. The AArch64 kexec command validates the staged image
+/// and the supported execution environment before entering the next kernel.
 pub fn sys_reboot(
     current: &crate::task::UserTaskRef,
     magic: u32,
@@ -169,6 +174,8 @@ pub fn sys_reboot(
         LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => {
             ax_runtime::hal::power::system_reset()
         }
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        LINUX_REBOOT_CMD_KEXEC => super::kexec::execute(current),
         LINUX_REBOOT_CMD_HALT | LINUX_REBOOT_CMD_POWER_OFF => ax_runtime::hal::power::system_off(),
         _ => Err(StarryError::from(Errno::EINVAL)),
     }
