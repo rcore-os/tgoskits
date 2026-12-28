@@ -743,9 +743,9 @@ mod axtests {
 
         let namespace = crate::task::new_test_pid_namespace();
         let (identity, tgid) = crate::task::new_test_process_identity(&namespace);
+        let (sibling_identity, sibling_tgid) = crate::task::new_test_process_identity(&namespace);
         let (tracer_identity, tracer_tgid) = crate::task::new_test_process_identity(&namespace);
         let parent = TidNumber::from(identity.root_number());
-        let sibling = TidNumber::try_from(parent.get() + 100).unwrap();
         let data = new_test_process_data(identity.clone(), tgid);
         assert!(data.attach_ptrace_thread(
             &identity,
@@ -753,9 +753,25 @@ mod axtests {
             crate::task::PtraceAttachMode::Attach,
             0,
         ));
+        let parent_rel = data.prepare_ptrace_stop_for(&identity).unwrap();
         let uctx = UserContext::new(0, 0.into(), 0);
-        data.set_ptrace_pending_event(parent, super::super::ptrace::PTRACE_EVENT_CLONE, 2);
-        data.set_ptrace_stop(parent, Signo::SIGTRAP, &uctx);
+        assert!(data.queue_ptrace_event_if_option(
+            &identity,
+            0,
+            super::super::ptrace::PTRACE_EVENT_CLONE,
+            2,
+        ));
+        assert!(matches!(
+            data.commit_ptrace_stop_for(
+                &identity,
+                parent_rel,
+                Signo::SIGTRAP,
+                &uctx,
+                crate::task::PtraceStopKind::Signal,
+                None,
+            ),
+            crate::task::PtraceStopCommit::Committed(_)
+        ));
         let stop = data
             .ptrace_wait_stop_for_tracer(
                 &tracer_identity,
@@ -766,7 +782,8 @@ mod axtests {
 
         // A sibling can publish its initial stop after wait has selected the
         // parent's clone event, but before wait encodes the status word.
-        data.set_ptrace_stop(sibling, Signo::SIGSTOP, &uctx);
+        let parent_relation = data.ptrace_thread_relation(&identity).unwrap();
+        data.inherit_ptrace_thread_stopped(&sibling_identity, &parent_relation, &uctx);
         assert_eq!(super::stopped_wait_status(stop), 0x0003_057f);
         assert_eq!(super::stopped_wait_signo(stop), 0x0305);
         assert!(
@@ -784,14 +801,17 @@ mod axtests {
             &tracer_identity,
             super::PTRACE_O_TRACESYSGOOD,
         ));
-        data.set_ptrace_syscall_stop(
-            parent,
-            Signo::SIGTRAP,
-            &uctx,
-            crate::task::PtraceSyscallPhase::Entry,
-            39,
-            0,
-        );
+        assert!(matches!(
+            data.commit_ptrace_stop_for(
+                &identity,
+                parent_rel,
+                Signo::SIGTRAP,
+                &uctx,
+                crate::task::PtraceStopKind::syscall(crate::task::PtraceSyscallPhase::Entry, 39, 0),
+                None,
+            ),
+            crate::task::PtraceStopCommit::Committed(_)
+        ));
         let observed = data
             .ptrace_wait_stop_for_tracer(
                 &tracer_identity,
@@ -799,7 +819,6 @@ mod axtests {
                 super::PtraceWaitAction::Observe,
             )
             .unwrap();
-        data.set_ptrace_stop(sibling, Signo::SIGSTOP, &uctx);
         assert_eq!(super::stopped_wait_signo(observed), 0x85);
         let consumed = data
             .ptrace_wait_stop_for_tracer(
@@ -817,6 +836,8 @@ mod axtests {
             )
             .is_none()
         );
+        sibling_identity.mark_task_exited().complete();
+        sibling_tgid.release();
         tracer_identity.mark_task_exited().complete();
         tracer_tgid.release();
     }

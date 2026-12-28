@@ -84,18 +84,16 @@ pub fn new_user_task(
 
         info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-        let resumed_from_initial_ptrace_stop =
-            if thr.proc_data.ptrace_stop_signo_for(thr.tid()).is_some() {
-                wait_existing_ptrace_stop_current(thr, &mut uctx);
-                true
-            } else if thr.tid().pid_number() == thr.proc_data.proc.pid().pid_number()
-                && thr.proc_data.ptrace_stop_signo().is_some()
-            {
-                let _ = ptrace_stop_current(thr, Signo::SIGSTOP, &mut uctx);
-                true
-            } else {
-                false
-            };
+        let resumed_from_initial_ptrace_stop = if thr
+            .proc_data
+            .active_ptrace_stop_for(&thr.pid_identity())
+            .is_some()
+        {
+            wait_existing_ptrace_stop_current(thr, &mut uctx);
+            true
+        } else {
+            false
+        };
         if resumed_from_initial_ptrace_stop {
             // `block_on_user` consumes the interruption that aborted the stop.
             // Re-scan pending signals before the first user instruction so an

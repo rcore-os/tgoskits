@@ -185,10 +185,8 @@ impl ProcMemFile {
 
         let target_identity = target_thread.pid_identity();
         let is_tracer = proc_data
-            .is_thread_ptraced_by(&target_identity, &current_proc.identity())
-            && proc_data
-                .ptrace_stop_signo_for(target_thread.tid())
-                .is_some();
+            .verify_stopped_ptrace_thread(&target_identity, &current_proc.identity())
+            .is_some();
         if is_tracer {
             Ok(())
         } else {

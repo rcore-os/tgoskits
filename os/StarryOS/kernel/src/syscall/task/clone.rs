@@ -622,10 +622,10 @@ impl CloneArgs {
                 .proc_data
                 .ptrace_thread_relation(&parent_identity)
         {
-            // Explicitly register the new child/thread identity into the
-            // inherited trace relationship for both CLONE_THREAD and fork/vfork.
-            new_proc_data.inherit_ptrace_thread(&identity, &relation);
-            new_proc_data.set_ptrace_stop(root_tid, starry_signal::Signo::SIGSTOP, &new_uctx);
+            // Explicitly register the new child/thread identity and publish its
+            // initial SIGSTOP atomically under `traced_threads -> stops` for
+            // both CLONE_THREAD and fork/vfork.
+            new_proc_data.inherit_ptrace_thread_stopped(&identity, &relation, &new_uctx);
         }
 
         cgroup_guard.commit();

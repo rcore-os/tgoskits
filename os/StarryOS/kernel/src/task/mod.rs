@@ -44,9 +44,11 @@ use alloc::sync::Arc;
 use core::any::Any;
 
 pub(crate) use process_ptrace::{
-    PtraceAccessMode, PtraceAttachMode, PtraceStopKind, PtraceStopObservation, PtraceStopSnapshot,
-    PtraceStopUpdateError, PtraceSyscallPhase, PtraceTargetContext, PtraceWaitAction,
-    PtraceWaitStop, ptrace_authorize_context, ptrace_may_access,
+    PtraceAccessMode, PtraceAttachMode, PtraceRelationToken, PtraceResumeMode, PtraceStopCommit,
+    PtraceStopKind, PtraceStopObservation, PtraceStopSnapshot, PtraceStopUpdateError,
+    PtraceSyscallPhase, PtraceTargetContext, PtraceWaitAction, PtraceWaitStop,
+    capture_current_fp_for_ptrace, ptrace_authorize_context, ptrace_may_access,
+    restore_ptrace_fp_data,
 };
 pub use process_ptrace::{PtraceStopFpData, SyscallTraceState};
 use starry_signal::{
