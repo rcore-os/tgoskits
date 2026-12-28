@@ -67,13 +67,13 @@ pub(crate) struct RunArgs {
     /// Check implementation, integration, design and tests separately, then verify one report
     #[arg(long)]
     staged: bool,
-    /// Independently check shared state, failure paths and module boundaries before verification
+    /// Check shared state, failure paths, structure and changed Rust destructors independently
     #[arg(long, requires = "staged")]
     cross_check: bool,
     /// Reuse the drafts from a pinned staged run and evaluate any added checks and the final review
     #[arg(long, requires = "staged", value_name = "RUN_DIR")]
     drafts_from: Option<PathBuf>,
-    /// Reuse all three checks added to the specified original drafts
+    /// Reuse all recorded checks added to the specified original drafts
     #[arg(long, requires_all = ["drafts_from", "cross_check"], value_name = "RUN_DIR")]
     checks_from: Option<PathBuf>,
     /// Explicitly add a named reference absent from frozen inputs, without replacing any

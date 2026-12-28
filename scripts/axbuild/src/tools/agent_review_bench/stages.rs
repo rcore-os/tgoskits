@@ -31,6 +31,7 @@ enum Task {
     Concurrency,
     Recovery,
     Structure,
+    Destruction { paths: Vec<String> },
     Verify,
 }
 
@@ -154,6 +155,15 @@ pub(super) async fn review(
             basic..basic,
             [Task::Concurrency, Task::Recovery, Task::Structure],
         );
+        if repo
+            .join(".agents/skills/review-single-pr/references/destruction.md")
+            .is_file()
+        {
+            let paths = destructor_changes(repo)?;
+            if !paths.is_empty() {
+                plan.insert(plan.len() - 1, Task::Destruction { paths });
+            }
+        }
     }
     let mut replay = load_drafts(&plan, basic, frozen, checks)?.into_iter();
     let artifacts = case_dir.join("stages");
@@ -234,8 +244,17 @@ fn verification_index(drafts: &[ReviewOutput]) -> serde_json::Value {
     serde_json::json!({ "task": "verify", "by_file": index })
 }
 
-// The only allowed change to a frozen plan is appending all independent
-// checks before verification. Never drop or cherry-pick individual drafts.
+// A run made before destructor inspection existed can supply its full prefix.
+// Never skip an existing check, reorder it or reuse it for different files.
+fn same_or_extended(previous: &[Task], plan: &[Task]) -> bool {
+    previous == plan
+        || matches!(
+            plan,
+            [prefix @ .., Task::Destruction { .. }, Task::Verify]
+                if previous.strip_suffix(&[Task::Verify]) == Some(prefix)
+        )
+}
+
 fn load_drafts(
     plan: &[Task],
     basic: usize,
@@ -247,8 +266,8 @@ fn load_drafts(
         return Ok(Vec::new());
     };
     let original: Vec<Task> = read_json(&source.stages.join("plan.json"))?;
-    if original == plan && checks.is_none() {
-        return (1..plan.len()).map(|i| source.draft(i)).collect();
+    if checks.is_none() && same_or_extended(&original, plan) {
+        return (1..original.len()).map(|i| source.draft(i)).collect();
     }
     ensure!(
         original.len() == basic + 1
@@ -260,9 +279,9 @@ fn load_drafts(
         .map(|i| source.draft(i))
         .collect::<anyhow::Result<Vec<_>>>()?;
     if let Some(extra) = checks {
+        let checked: Vec<Task> = read_json(&extra.stages.join("plan.json"))?;
         ensure!(
-            plan.len() > basic + 1
-                && read_json::<Vec<Task>>(&extra.stages.join("plan.json"))? == plan,
+            checked.len() > basic + 1 && same_or_extended(&checked, plan),
             "cross-check stage plan differs from the requested plan"
         );
         for (index, draft) in drafts.iter().enumerate() {
@@ -276,11 +295,38 @@ fn load_drafts(
                 index + 1
             );
         }
-        for i in basic + 1..plan.len() {
+        for i in basic + 1..checked.len() {
             drafts.push(extra.draft(i)?);
         }
     }
     Ok(drafts)
+}
+
+// This is a routing hint, not a parser or an assertion of a defect. Keep
+// deleted declarations too: removing cleanup can change the ownership contract.
+fn destructor_changes(repo: &Path) -> anyhow::Result<Vec<String>> {
+    let diff = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            r"-G^[[:space:]]*(impl.*[[:space:]]Drop[[:space:]]+for|fn[[:space:]]+drop[[:space:]]*\()",
+            "bench-base..HEAD",
+            "--",
+            "*.rs",
+        ])
+        .output()?;
+    ensure!(
+        diff.status.success(),
+        "could not enumerate changed destructors"
+    );
+    Ok(std::str::from_utf8(&diff.stdout)
+        .context("non-UTF-8 destructor path")?
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
 }
 
 fn plan(repo: &Path) -> anyhow::Result<Vec<Task>> {
