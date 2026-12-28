@@ -14,6 +14,7 @@ mod inputs;
 mod runner;
 mod sandbox;
 mod scoring;
+mod stages;
 mod telemetry;
 
 use cases::{BenchCase, load_cases, prepare_case, select_cases};
@@ -63,6 +64,9 @@ pub(crate) struct RunArgs {
     /// Reasoning effort passed unchanged to the reviewer CLI
     #[arg(long, default_value = "high")]
     reasoning_effort: String,
+    /// Review local changes, integration and tests separately, then verify one final report
+    #[arg(long)]
+    staged: bool,
     /// Timeout for each reviewer or grader invocation
     #[arg(long, default_value_t = DEFAULT_TIMEOUT_SECS)]
     timeout_secs: u64,
@@ -124,6 +128,7 @@ impl CaseScore {
 struct RunSummary {
     generated_at: String,
     inputs: Versions,
+    staged: bool,
     reviewer: AgentConfiguration,
     grader: AgentConfiguration,
     timeout_secs: u64,
@@ -268,10 +273,12 @@ async fn run_cases_with_runner(
         inputs.attach(sandbox.repo())?;
         let review_path = case_dir.join("review.json");
         let review_started = Instant::now();
-        let telemetry = agent
-            .review(&sandbox, &review_path, &options)
-            .await
-            .with_context(|| format!("reviewer failed for `{}`", case.id))?;
+        let telemetry = if args.staged {
+            stages::review(agent, &sandbox, &case_dir, &options).await
+        } else {
+            agent.review(&sandbox, &review_path, &options).await
+        }
+        .with_context(|| format!("reviewer failed for `{}`", case.id))?;
         inputs.detach(sandbox.repo())?;
         let review_seconds = review_started.elapsed().as_secs_f64();
         let review = read_json::<ReviewOutput>(&review_path)?;
@@ -317,6 +324,7 @@ async fn run_cases_with_runner(
     let summary = RunSummary {
         inputs: inputs.versions,
         generated_at: Utc::now().to_rfc3339(),
+        staged: args.staged,
         reviewer: agent_configuration(agent, &version, &options),
         grader: agent_configuration(agent, &version, &grading),
         timeout_secs: args.timeout_secs,
@@ -701,6 +709,64 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_review_grades_only_the_verified_output() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let case = create_test_case(root);
+        let program = root.join("mock-codex");
+        let agent = AgentRunner::from_program(AgentKind::Codex, program.clone());
+        write_mock_agent(
+            &program,
+            r#"{"summary":"retracted","findings":[]}"#,
+            r#"{"matches":[{"expected_id":"sample-finding","finding_indices":[],"reason":"absent"}]}"#,
+        );
+        let mut args = test_run_args(root.join("unsupported"));
+        args.staged = true;
+        let error = run_cases_with_runner(root, std::slice::from_ref(&case), args.clone(), &agent)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("does not support --staged"));
+        let refs = root.join(".agents/skills/review-single-pr/references");
+        fs::create_dir_all(&refs).unwrap();
+        fs::write(refs.join("stages.md"), "stage instructions").unwrap();
+        let output = root.join("staged");
+        args.output = Some(output.clone());
+        run_cases_with_runner(root, std::slice::from_ref(&case), args, &agent)
+            .await
+            .unwrap();
+        let summary = read_json::<serde_json::Value>(&output.join("summary.json")).unwrap();
+        assert_eq!(summary["staged"], true);
+        assert_eq!(summary["caught"], 0);
+        assert_eq!(summary["extra_findings"], 0);
+        assert_eq!(summary["cases"][0]["telemetry"]["input_tokens"], 40);
+        let calls = fs::read_to_string(format!("{}.args", program.display())).unwrap();
+        assert_eq!(
+            calls.matches("$review-single-pr offline-benchmark").count(),
+            4
+        );
+        assert_eq!(
+            calls
+                .matches("You are grading one offline code-review case")
+                .count(),
+            1
+        );
+        let artifacts = output.join(case.id);
+        for stage in 1..=3 {
+            let draft =
+                read_json::<ReviewOutput>(&artifacts.join(format!("stages/{stage}/review.json")))
+                    .unwrap();
+            assert_eq!(draft.findings.len(), 1);
+        }
+        assert!(
+            read_json::<ReviewOutput>(&artifacts.join("review.json"))
+                .unwrap()
+                .findings
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
     fn create_test_case(workspace: &Path) -> BenchCase {
         fs::write(workspace.join("AGENTS.md"), "current rules\n").unwrap();
         fs::write(workspace.join("CLAUDE.md"), "see AGENTS.md\n").unwrap();
@@ -769,6 +835,7 @@ mod tests {
             skills_rev: None,
             model: Some("mock model".into()),
             reasoning_effort: "custom effort".into(),
+            staged: false,
             timeout_secs: 30,
             min_recall: None,
             min_blocking_recall: None,
@@ -793,11 +860,23 @@ done
 if [ -f known_findings.json ]; then
     ls -1 > "$0.files"
     payload='{grade}'
+elif [ -f .agent-review-context/stage.json ]; then
+    set -eu
+    test -z "$(git status --porcelain)"
+    test ! -e known_findings.json
+    if grep -q '"verify"' .agent-review-context/stage.json; then
+        test "$(grep -c draft-only .agent-review-context/drafts.json)" = 3
+        payload='{review}'
+    else
+        test ! -e .agent-review-context/drafts.json
+        payload='{{"summary":"draft-only","findings":[{{"title":"caught","body":"body","path":"src/lib.rs","line":1,"severity":"major"}}]}}'
+    fi
 else
     payload='{review}'
 fi
 if [ -n "$output" ]; then
     printf '%s\n' "$payload" > "$output"
+    echo '{{"type":"turn.completed","usage":{{"input_tokens":10}}}}'
     echo '{{"type":"item.completed","item":{{"type":"command_execution","command":"git diff bench-base..HEAD","aggregated_output":"diff --git a/x b/x","exit_code":0}}}}'
 else
     printf '{{"structured_output":%s,"usage":{{"input_tokens":10,"cache_read_input_tokens":8,"cache_creation_input_tokens":5}}}}\n' "$payload"

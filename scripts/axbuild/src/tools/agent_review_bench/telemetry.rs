@@ -19,6 +19,25 @@ pub(super) struct Telemetry {
     observed_reads: Option<BTreeSet<String>>,
 }
 
+impl Telemetry {
+    // Never turn missing usage from one invocation into a partial total.
+    pub(super) fn combine(self, next: Self) -> Self {
+        let sum = |a: Option<u64>, b| a.zip(b).and_then(|(a, b)| a.checked_add(b));
+        Self {
+            input_tokens: sum(self.input_tokens, next.input_tokens),
+            cached_input_tokens: sum(self.cached_input_tokens, next.cached_input_tokens),
+            output_tokens: sum(self.output_tokens, next.output_tokens),
+            observed_reads: self
+                .observed_reads
+                .zip(next.observed_reads)
+                .map(|(mut a, b)| {
+                    a.extend(b);
+                    a
+                }),
+        }
+    }
+}
+
 pub(super) fn codex(trace: &Path) -> anyhow::Result<Telemetry> {
     let mut usage = Telemetry::default();
     let paths = Regex::new(
