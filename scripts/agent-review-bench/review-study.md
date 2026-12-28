@@ -60,7 +60,7 @@
 | #3605 | [7a2a41f31](https://github.com/rcore-os/tgoskits/commit/7a2a41f31c9ff48fb6ccc200ef68eed7c3da92a6) | [mai](https://github.com/rcore-os/tgoskits/pull/3605#pullrequestreview-6512828954) | [ZR233](https://github.com/rcore-os/tgoskits/pull/3605#pullrequestreview-6513087095) | 验证 | 溢出输入都恰好回绕为零，仅检查空指针的错误实现也能通过。 | [回放](cases/3605-percpu-offset.toml) |
 | #3615 | [a755766e8](https://github.com/rcore-os/tgoskits/commit/a755766e8f0c561136f885527b0d0c991d83be32) | [mai](https://github.com/rcore-os/tgoskits/pull/3615#pullrequestreview-6513901277) | [ZR233](https://github.com/rcore-os/tgoskits/pull/3615#pullrequestreview-6515446288) | 平台 | 替代解析路径只验总校验和，不能证明旧版前缀校验成立。 | [回放](cases/3615-warm-acpi.toml) |
 | #3617 | [ee54ea92f](https://github.com/rcore-os/tgoskits/commit/ee54ea92f31f5a6faff799c4818b99c775a09152) | [mai](https://github.com/rcore-os/tgoskits/pull/3617#pullrequestreview-6511057238) | [ZR233](https://github.com/rcore-os/tgoskits/pull/3617#pullrequestreview-6513090739) | 兼容 | 逻辑长度与实际占用不同，空洞被计入块数。批准正文提过风险但未阻塞。 | [回放](cases/3617-ramfs-blocks.toml) |
-| #3620 | [03aa1eb2f](https://github.com/rcore-os/tgoskits/commit/03aa1eb2fb3581235b886b8846cf34810337dec0) | [mai](https://github.com/rcore-os/tgoskits/pull/3620#pullrequestreview-6512896947) | [ZR233](https://github.com/rcore-os/tgoskits/pull/3620#pullrequestreview-6513092953) | 所有权 | 连接对端与队列分开加锁，旧对端快照能误删重连后新到的数据。 | [回放](cases/3620-udp-peer.toml) |
+| #3620 | [03aa1eb2f](https://github.com/rcore-os/tgoskits/commit/03aa1eb2fb3581235b886b8846cf34810337dec0) | [mai](https://github.com/rcore-os/tgoskits/pull/3620#pullrequestreview-6512896947) | [ZR233](https://github.com/rcore-os/tgoskits/pull/3620#pullrequestreview-6513092953) | 所有权 | 连接对端与队列分开加锁，旧对端快照能误删重连后应保留的队列数据。 | [回放](cases/3620-udp-peer.toml) |
 | #3622 | [0eeb9cf6a](https://github.com/rcore-os/tgoskits/commit/0eeb9cf6affd3201a5a5838be7e875bed44f03cb) | [mai](https://github.com/rcore-os/tgoskits/pull/3622#pullrequestreview-6511811063) | [ZR233](https://github.com/rcore-os/tgoskits/pull/3622#pullrequestreview-6513053527) | 验证 | 测试服务器只接受一次请求，跳过同源重试直接换源仍会通过。 | [回放](cases/3622-firmware-provision.toml) |
 | #3627 | [dd5ac6b46](https://github.com/rcore-os/tgoskits/commit/dd5ac6b46c13ff2ce64721a862e90892a1dd5d8c) | [mai](https://github.com/rcore-os/tgoskits/pull/3627#pullrequestreview-6525108095) | [ZR233](https://github.com/rcore-os/tgoskits/pull/3627#pullrequestreview-6525492318) | 平台 | FailEntry 未修复即重入，写寄存器失败仍提交 RIP，共享 CPU 状态销毁缺少原核约束。 | — |
 | #3628 | [ef1e5a4a2](https://github.com/rcore-os/tgoskits/commit/ef1e5a4a2b83751726c5f654f3856b198c6d55ea) | [mai](https://github.com/rcore-os/tgoskits/pull/3628#pullrequestreview-6525603206) | [ZR233](https://github.com/rcore-os/tgoskits/pull/3628#pullrequestreview-6525929490) | 接口 | 截断请求不等于实际截断，链接和改名授权丢失操作对象，还需协调相邻 PR。 | — |
@@ -88,3 +88,18 @@
 单次模式将这套方法放在审查入口。分阶段模式让评审模型独立核对逐处实现、整体调用者和验收办法，再读取草稿、回到源码复核。固定分组只取自补丁统计，不向模型提供历史 PR 身份、预期问题位置、数量、严重性或任何打分反馈。分阶段模式只给最终报告评分。两种模式的成绩分开列出。
 
 已向 mai 提交 [#68](https://github.com/ZR233/mai-team/issues/68)。议题讨论读取实现前必须激活全部匹配技能的约束。这里的回放绕开 mai，不能用来断言强制加载导致了以上漏报。
+
+### 核对历史反例的可达性
+
+[#3620 的原评论](https://github.com/rcore-os/tgoskits/pull/3620#discussion_r5059404770)中，旧查询暂停后再让新包入队，这个顺序在被审提交上走不通。[查询](https://github.com/rcore-os/tgoskits/blob/03aa1eb2fb3581235b886b8846cf34810337dec0/net/ax-net/src/udp.rs#L577-L585)和[接收](https://github.com/rcore-os/tgoskits/blob/03aa1eb2fb3581235b886b8846cf34810337dec0/net/ax-net/src/udp.rs#L309-L335)都在[外层锁](https://github.com/rcore-os/tgoskits/blob/03aa1eb2fb3581235b886b8846cf34810337dec0/net/ax-net/src/wrapper.rs#L77-L84)中执行，[入队](https://github.com/rcore-os/tgoskits/blob/03aa1eb2fb3581235b886b8846cf34810337dec0/net/ax-net/src/lib.rs#L737)也依赖它。
+
+同一根因仍有可达反例。已绑定的套接字在未连接时依次排入 A、B 两个来源的数据。连接 A 时[清理在第一个匹配项处停止](https://github.com/rcore-os/tgoskits/blob/03aa1eb2fb3581235b886b8846cf34810337dec0/net/ax-net/src/udp/receive.rs#L168-L188)。另一执行者可以在已绑定的套接字上[切换对端](https://github.com/rcore-os/tgoskits/blob/03aa1eb2fb3581235b886b8846cf34810337dec0/net/ax-net/src/udp.rs#L257-L275)，无需进入上述外层锁。
+
+| 步骤 | 当前对端 | 队列 | 查询持有的快照 |
+| --- | --- | --- | --- |
+| 连接 A 后 | A | A、B | — |
+| 读出对端，尚未取队列锁 | A | A、B | A |
+| 重连 B，移除队首 A 后停止 | B | B | A |
+| [恢复旧查询](https://github.com/rcore-os/tgoskits/blob/03aa1eb2fb3581235b886b8846cf34810337dec0/net/ax-net/src/udp/receive.rs#L220-L235)，按 A 过滤 | B | 空 | A |
+
+查询单独放在重连之前或之后都会报告可读且保留 B。实际交错却会误删 B 并报告不可读。题目保留原来的根因、锚点和级别，只修正触发过程。仅指出重连会清除旧数据，无法解释旧快照为何误删当前合法数据，仍算漏报。更正前各轮按当时的题面单列，不能用新题面追认得分。

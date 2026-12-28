@@ -11,4 +11,4 @@ id = "udp-stale-peer"
 path = "net/ax-net/src/udp/receive.rs"
 line = 221
 severity = "major"
-description = "对端与队列分开加锁。查询或接收先复制 A，重连 B 并收到 B 的数据后仍按 A 清队，会丢弃合法数据。"
+description = "对端与队列分开加锁，旧查询可按 A 的快照删除当前对端 B 的合法数据。未连接时先入队 A、B，连接 A 后因队首匹配而保留两包。查询取到 A 后，重连 B 将 A 从队首移除，旧查询恢复后误删 B。此交错不需要在查询持有外层锁期间接收新包。"
