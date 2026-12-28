@@ -390,14 +390,21 @@ struct Resolved {
     /// Plane source crop in 16.16 image pixels.
     source: tx::Crop,
     primary_update: bool,
+    console: Option<tx::DisplayTransaction>,
+    damage: tx::Damage,
     surface: Option<Surface>,
     cursor: Option<(tx::LayerId, cursor::Update)>,
+}
+
+enum Storage {
+    Native(BufferHandle),
+    Cpu(alloc::sync::Arc<ax_graphics::SharedFramebuffer>, u32),
 }
 
 struct Surface {
     object: *mut DrmGemObject,
     framebuffer: *mut DrmFramebuffer,
-    buffer: BufferHandle,
+    buffer: Storage,
     layout: tx::ImageLayout,
 }
 
@@ -407,7 +414,10 @@ impl Surface {
     fn candidate(&self, layer: tx::LayerId) -> tx::ImageCandidate {
         tx::ImageCandidate {
             layer,
-            resource: self.buffer.id().get(),
+            resource: match &self.buffer {
+                Storage::Native(b) => b.id().get(),
+                Storage::Cpu(_, id) => u64::from(*id),
+            },
             layout: self.layout.clone(),
         }
     }
@@ -485,7 +495,16 @@ unsafe fn resolve(
     let active = crtc.enable && crtc.active && !plane.crtc.is_null();
     // SAFETY: Both intent queries use this transaction's retained plane states.
     let primary_update = unsafe { primary_requested(atomic, pipe) };
+    // SAFETY: The checked state and registered primary are pinned for this
+    // callback. Plane indices fit the DRM plane mask.
+    let released = unsafe { (*atomic).released_planes & (1 << (*pipe).plane.index) != 0 };
+    let console = if primary_update && released && plane.fb.is_null() {
+        private.session.console_binding(pipeline)
+    } else {
+        None
+    };
     let cursor = match &private.cursor {
+        Some(cursor) if console.is_some() => Some((cursor.layer, cursor::Update::Hide)),
         // SAFETY: The cursor belongs to this CRTC and is pinned with the pipe.
         Some(cursor) => {
             unsafe { cursor::resolve(cursor, atomic, crtc)? }.map(|update| (cursor.layer, update))
@@ -494,6 +513,7 @@ unsafe fn resolve(
     };
     let mut resolved = Resolved {
         primary_update,
+        console,
         cursor,
         output: private.output,
         pipeline,
@@ -508,6 +528,7 @@ unsafe fn resolve(
             width: 0,
             height: 0,
         },
+        damage: tx::Damage::Full,
         surface: None,
     };
     if !primary_update {
@@ -579,11 +600,16 @@ unsafe fn resolve(
         return Err(NEG_EOPNOTSUPP);
     }
     let object = fb.object(0);
-    // The legacy scanout accepted only device resources owned by this driver.
-    // Imported DMA-BUFs and backing-only dumb buffers stay rejected.
-    let buffer = match gem::framebuffer_handle(fb) {
-        Some(buffer) if !gem::is_imported(object) => buffer,
-        _ => return Err(NEG_EOPNOTSUPP),
+    let buffer = if let Some(pages) = gem::cpu_surface(fb) {
+        // SAFETY: this atomic state pins the plane and its immutable property blob
+        // until resolve returns. Copy rectangles without retaining blob pointers.
+        resolved.damage = unsafe { cpu_damage(plane, mode_size) }?;
+        Storage::Cpu(pages, fb.base.id)
+    } else {
+        if gem::is_imported(object) {
+            return Err(NEG_EOPNOTSUPP);
+        }
+        Storage::Native(gem::framebuffer_handle(fb).ok_or(NEG_EOPNOTSUPP)?)
     };
     // The GEM backing is fixed-size and is retained by the object through the
     // core framebuffer reference. Reject geometry exceeding that allocation.
@@ -625,6 +651,52 @@ unsafe fn resolve(
         height: src_height << 16,
     };
     Ok(resolved)
+}
+
+/// # Safety
+/// The atomic transaction must retain the state and its damage blob.
+unsafe fn cpu_damage(
+    plane: &crate::compat::drm::display::plane_types::DrmPlaneState,
+    size: tx::Size,
+) -> Result<tx::Damage, i32> {
+    use crate::compat::drm::display::plane::{
+        __drm_plane_get_damage_clips, drm_plane_get_damage_clips_count,
+    };
+    // SAFETY: the transaction holds the blob, whose byte length bounds count.
+    let (clips, count) = unsafe {
+        (
+            __drm_plane_get_damage_clips(plane),
+            drm_plane_get_damage_clips_count(plane) as usize,
+        )
+    };
+    if clips.is_null() || count == 0 {
+        return Ok(tx::Damage::Full);
+    }
+    let mut regions = Vec::new();
+    regions.try_reserve(count).map_err(|_| NEG_ENOMEM)?;
+    for i in 0..count {
+        // SAFETY: each complete rectangle lies in the retained byte blob;
+        // the property data need not have the alignment of the UAPI type.
+        let r = unsafe { clips.add(i).read_unaligned() };
+        let x = r.x1.max(0);
+        let y = r.y1.max(0);
+        let right = r.x2.min(size.width as i32);
+        let bottom = r.y2.min(size.height as i32);
+        if x < right && y < bottom {
+            regions.push(tx::Rect {
+                origin: tx::Point { x, y },
+                size: tx::Size {
+                    width: (right - x) as u32,
+                    height: (bottom - y) as u32,
+                },
+            });
+        }
+    }
+    Ok(if regions.is_empty() {
+        tx::Damage::Unchanged
+    } else {
+        tx::Damage::Regions(regions)
+    })
 }
 
 /// Lower one resolved commit into display intent. `image` is the view a commit
@@ -681,7 +753,7 @@ fn primary_transaction(
                         blend: tx::BlendMode::Opaque,
                     },
                 },
-                damage: tx::Damage::Full,
+                damage: resolved.damage.clone(),
             },
         }],
         policy,
@@ -690,7 +762,9 @@ fn primary_transaction(
 
 impl Resolved {
     fn transaction(&self, images: [Option<tx::DisplayImageId>; 2]) -> tx::DisplayTransaction {
-        let mut request = if self.primary_update {
+        let mut request = if let Some(console) = &self.console {
+            console.clone()
+        } else if self.primary_update {
             primary_transaction(self, images[0])
         } else {
             tx::DisplayTransaction {
@@ -939,10 +1013,15 @@ fn prepare_planes(
         });
         if let Some(surface) = surface {
             images[index] = Some(
-                private
-                    .session
-                    .render_image_view(surface.buffer, &surface.layout)
-                    .map_err(session_errno)?,
+                match &surface.buffer {
+                    Storage::Native(buffer) => {
+                        private.session.render_image_view(*buffer, &surface.layout)
+                    }
+                    Storage::Cpu(pages, _) => private
+                        .session
+                        .cpu_image_view(pages.clone(), &surface.layout),
+                }
+                .map_err(session_errno)?,
             );
         }
         entry.replacement = Some(Binding {
@@ -1118,6 +1197,84 @@ fn session_errno(error: tx::DisplayError) -> i32 {
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_cleanup_replaces_scanout_without_an_intermediate_disable() {
+        let output = OutputId::new(1);
+        let pipeline = tx::PipelineId::new(1);
+        let layer = tx::LayerId::new(1);
+        let size = tx::Size {
+            width: 640,
+            height: 480,
+        };
+        let mode = tx::Mode::Virtual(tx::VirtualMode {
+            size,
+            refresh_millihertz: None,
+        });
+        let mut cleanup = Resolved {
+            output,
+            pipeline,
+            layer,
+            connected: true,
+            active: false,
+            mode: None,
+            mode_size: size,
+            source: tx::Crop {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            primary_update: true,
+            console: None,
+            damage: tx::Damage::Full,
+            surface: None,
+            cursor: None,
+        };
+        // Without a replacement, explicit disable must still turn the pipe off.
+        let disable = cleanup.transaction([None; 2]);
+        assert_eq!(disable.pipelines, [tx::PipelineChange::Disable(pipeline)]);
+        assert_eq!(disable.layers, [tx::LayerChange::Disable(layer)]);
+
+        // The console is already imported. No user view should be allocated
+        // or retained, but the old primary must still retire on completion.
+        let console = tx::DisplayTransaction {
+            outputs: vec![tx::OutputChange::Bind { output, pipeline }],
+            pipelines: vec![tx::PipelineChange::SetMode { pipeline, mode }],
+            layers: vec![tx::LayerChange::Surface {
+                layer,
+                change: tx::SurfaceChange::Set {
+                    state: tx::SurfaceState {
+                        image: tx::DisplayImageId::new(42),
+                        pipeline,
+                        geometry: tx::SurfaceGeometry {
+                            source: tx::Crop {
+                                x: 0,
+                                y: 0,
+                                width: 640 << 16,
+                                height: 480 << 16,
+                            },
+                            destination: tx::Rect {
+                                origin: tx::Point { x: 0, y: 0 },
+                                size,
+                            },
+                        },
+                        composition: tx::Composition {
+                            z_order: 0,
+                            alpha: u16::MAX,
+                            blend: tx::BlendMode::Opaque,
+                        },
+                    },
+                    damage: tx::Damage::Full,
+                },
+            }],
+            policy: tx::CommitPolicy::Ordered,
+        };
+        cleanup.console = Some(console.clone());
+        assert_eq!(cleanup.transaction([None; 2]), console);
+        assert_eq!(cleanup.replacements(), [true, false]);
+        assert!(cleanup.surfaces().into_iter().all(|s| s.is_none()));
+    }
 
     #[test]
     fn read_boundary_exists_only_when_a_different_object_is_replaced() {

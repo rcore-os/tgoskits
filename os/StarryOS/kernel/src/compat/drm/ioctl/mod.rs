@@ -87,8 +87,14 @@ unsafe fn dispatch(
         if !request.permits(current, open) {
             return -EACCES;
         }
+        let render = open.core.driver_features() & super::display::mode_object::DRIVER_RENDER != 0;
+        let version = if render {
+            super::device::VERSION
+        } else {
+            super::device::SOFTWARE_VERSION
+        };
         match request.handler {
-            Handler::Version => super::device::VERSION
+            Handler::Version => version
                 .query(current, payload)
                 .map_or_else(|err| -err.into_raw(), |()| 0),
             Handler::Master => {
@@ -107,7 +113,7 @@ unsafe fn dispatch(
                 let Ok(args) = record(payload) else {
                     return -EINVAL;
                 };
-                super::device::VERSION
+                version
                     .negotiate(args)
                     .map_or_else(|err| -err.into_raw(), |()| 0)
             }
@@ -168,6 +174,7 @@ unsafe fn dispatch(
             Handler::Gem => {
                 gem::handle(&open.core, request.cmd, payload).map_or_else(|error| error, |()| 0)
             }
+            Handler::VirtGpu if !render => -ENOTTY,
             Handler::VirtGpu => {
                 super::backend::virtgpu::handle(current, open, request.cmd, payload)
                     .map_or_else(|error| error, |()| 0)

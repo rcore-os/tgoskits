@@ -8,6 +8,8 @@ description = "ArceOS hardware abstraction layer, provides unified APIs for plat
 license.workspace = true
 
 [features]
+host-firmware = ["axplat-dyn/host-firmware"]
+boot-display = ["axplat-dyn/boot-display"]
 smp = [
     "axplat-dyn/smp",
     "ax-plat/smp",

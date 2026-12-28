@@ -15,7 +15,11 @@ pub use timeline::{Timeline, TimelineError, TimelinePoint, TimelineSignal};
 
 mod backing;
 mod boot_framebuffer;
+mod console;
+pub use console::{ConsoleLease, request_console};
+mod firmware;
 mod native_boot;
+pub use firmware::init_firmware_display;
 mod session;
 mod shared_framebuffer;
 
@@ -30,7 +34,8 @@ use ax_driver::display::GraphicsOwner;
 use ax_lazyinit::LazyInit;
 pub use backing::MappableBacking;
 pub use boot_framebuffer::{
-    DisplayInfo, boot_framebuffer_info, shared_boot_framebuffer, with_boot_framebuffer,
+    BootPixels, BootWriter, DisplayInfo, boot_framebuffer_info, shared_boot_framebuffer,
+    with_boot_framebuffer,
 };
 use dma_api::DeviceDma;
 use irq_framework::IrqId;
@@ -58,7 +63,7 @@ pub struct GpuRegistration {
 
 struct GpuRuntime {
     device: Box<dyn GraphicsOwner>,
-    dma: DeviceDma,
+    dma: Option<DeviceDma>,
     boot_path: BootPath,
 }
 
@@ -102,6 +107,9 @@ impl GpuRuntime {
 }
 
 struct RegisteredGraphics {
+    writing: AtomicBool,
+    leased: AtomicBool,
+    restore: AtomicBool,
     devices: Registry<RegisteredGpu>,
     boot: DeviceId,
     default_render: Option<DeviceId>,
@@ -144,36 +152,68 @@ pub enum BootDisplay {
 /// Register platform-discovered devices and select the boot rendering owner.
 /// Its framebuffer is separate from the availability of any rendering engine.
 pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display: BootDisplay) {
-    let mut devices = devices.into_iter();
+    drop(init_gpu_with_frame(devices, boot_display, None));
+}
+
+/// Render the first image before binding. A returned writer delays publication
+/// of the boot output to clients until its owner has finished all updates.
+pub fn init_gpu_with_frame(
+    devices: impl IntoIterator<Item = GpuRegistration>,
+    boot_display: BootDisplay,
+    mut paint: Option<&mut dyn FnMut(&mut BootPixels<'_>)>,
+) -> Option<BootWriter> {
+    let mut devices = devices.into_iter().peekable();
     let Some(mut registration) = devices.next() else {
         log::warn!("No GPU device found");
-        return;
+        return None;
     };
+    if devices.peek().is_some() {
+        // The native default is not proof of firmware output identity.
+        paint = None;
+    }
     let boot_can_render = registration.device.gpu().is_some();
     log::info!(
         "Use graphics device for startup: {}",
         registration.device.name()
     );
-    let path = select_boot_path(&mut registration, boot_display);
+    let path = select_boot_path(&mut registration, boot_display, &mut paint);
+    let writer = match &path {
+        BootPath::Native {
+            boot: Some(boot), ..
+        } if paint.is_some() => Some(BootWriter {
+            retained: false,
+            memory: boot.memory.clone(),
+            info: boot.info,
+        }),
+        _ => None,
+    };
     let mut registry = Registry::new();
     let boot = register_gpu(&mut registry, registration, path);
     let mut default_render = boot_can_render.then_some(boot);
     for mut registration in devices {
         let can_render = registration.device.gpu().is_some();
-        let path = select_boot_path(&mut registration, BootDisplay::NativeSession);
+        let path = select_boot_path(&mut registration, BootDisplay::NativeSession, &mut None);
         let id = register_gpu(&mut registry, registration, path);
         if can_render && default_render.is_none() {
             default_render = Some(id);
         }
     }
     GRAPHICS.init_once(RegisteredGraphics {
+        leased: AtomicBool::new(false),
+        restore: AtomicBool::new(false),
+        writing: AtomicBool::new(writer.is_some()),
         devices: registry,
         boot,
         default_render,
     });
+    writer
 }
 
-fn select_boot_path(registration: &mut GpuRegistration, mode: BootDisplay) -> BootPath {
+fn select_boot_path(
+    registration: &mut GpuRegistration,
+    mode: BootDisplay,
+    paint: &mut Option<&mut dyn FnMut(&mut BootPixels<'_>)>,
+) -> BootPath {
     let owner = registration.device.as_mut();
     if let Err(error) = owner.select_native_display() {
         log::warn!("native display unavailable: {error}");
@@ -182,8 +222,12 @@ fn select_boot_path(registration: &mut GpuRegistration, mode: BootDisplay) -> Bo
     let boot = if matches!(mode, BootDisplay::NativeSession) {
         None
     } else {
-        let shared = matches!(mode, BootDisplay::NativeMappable).then_some(&registration.dma);
-        match native_boot::NativeBoot::create(owner, shared) {
+        let storage = if matches!(mode, BootDisplay::NativeMappable) {
+            native_boot::BootStorage::Mappable(&registration.dma)
+        } else {
+            native_boot::BootStorage::Exclusive
+        };
+        match native_boot::NativeBoot::create(owner, storage, paint) {
             Ok(boot) => Some(Box::new(boot)),
             Err(DisplayError::NotAvailable) => None,
             Err(error) => {
@@ -201,18 +245,34 @@ fn select_boot_path(registration: &mut GpuRegistration, mode: BootDisplay) -> Bo
 
 fn register_gpu(
     registry: &mut Registry<RegisteredGpu>,
-    mut registration: GpuRegistration,
+    registration: GpuRegistration,
     boot_path: BootPath,
 ) -> DeviceId {
-    let endpoint = registration.device.take_irq_endpoint();
+    register_owner(
+        registry,
+        registration.device,
+        Some(registration.dma),
+        registration.irq,
+        boot_path,
+    )
+}
+
+fn register_owner(
+    registry: &mut Registry<RegisteredGpu>,
+    mut device: Box<dyn GraphicsOwner>,
+    dma: Option<DeviceDma>,
+    irq: Option<IrqId>,
+    boot_path: BootPath,
+) -> DeviceId {
+    let endpoint = device.take_irq_endpoint();
     registry
         .register(RegisteredGpu {
             control: Mutex::new(GpuRuntime {
-                device: registration.device,
-                dma: registration.dma,
+                device,
+                dma,
                 boot_path,
             }),
-            irq: registration.irq,
+            irq,
             endpoint,
             work_pending: AtomicBool::new(false),
             completion_wait: WaitQueue::new(),
@@ -402,6 +462,21 @@ pub fn set_irq_work_notifier(notify: fn()) {
 
 /// Rebind the boot image after a modeset, or refresh only if it is still active.
 pub fn update_boot_scanout(restore: bool) -> Result<(), DisplayError> {
+    if GRAPHICS.is_inited() && GRAPHICS.writing.load(Ordering::Acquire) {
+        return Err(DisplayError::Busy);
+    }
+    submit_boot_scanout(restore, rdif_image::Damage::Full)
+}
+
+fn submit_boot_scanout(restore: bool, damage: rdif_image::Damage) -> Result<(), DisplayError> {
+    submit_scanout(false, restore, damage)
+}
+
+fn submit_scanout(
+    console: bool,
+    restore: bool,
+    damage: rdif_image::Damage,
+) -> Result<(), DisplayError> {
     let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let operation = {
         let mut runtime = owner.control.lock();
@@ -424,7 +499,17 @@ pub fn update_boot_scanout(restore: bool) -> Result<(), DisplayError> {
                 let Some(display) = device.native_display() else {
                     return Err(DisplayError::NotAvailable);
                 };
-                let Some(request) = boot.transaction(display, restore) else {
+                let (boot, restore) = if console {
+                    let console = boot.console.as_ref().ok_or(DisplayError::NotAvailable)?;
+                    let restore = GRAPHICS.restore.swap(false, Ordering::AcqRel);
+                    (console, restore)
+                } else {
+                    if restore && GRAPHICS.leased.load(Ordering::Acquire) {
+                        return Err(DisplayError::Busy);
+                    }
+                    (&*boot, restore)
+                };
+                let Some(request) = boot.transaction(display, restore, damage) else {
                     return Ok(());
                 };
                 // Selecting the boot image and admitting its refresh happen

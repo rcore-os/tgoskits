@@ -48,6 +48,8 @@ target = "x86_64-unknown-uefi"
 features = ["boot-resources"]
 
 [features]
+host-firmware = ["boot-display"]
+boot-display = []
 efi = ["dep:efi-boot", "dep:uefi", "dep:uefi-raw"]
 boot-resources = []
 test-fixtures = []
@@ -70,6 +72,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [dependencies]
+ax-newc.workspace = true
+rdif-image-core.workspace = true
 thiserror.workspace = true
 log.workspace = true
 

@@ -39,6 +39,11 @@ fn query(open: &Client, cap: u32) -> Result<u64, i32> {
     let features = open.core.driver_features();
     match cap {
         DRM_CAP_TIMESTAMP_MONOTONIC => return Ok(1),
+        DRM_CAP_PRIME
+            if features & crate::compat::drm::display::mode_object::DRIVER_RENDER == 0 =>
+        {
+            return Ok(0);
+        }
         DRM_CAP_PRIME => return Ok(u64::from(DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)),
         DRM_CAP_SYNCOBJ => return Ok(u64::from(features & DRIVER_SYNCOBJ != 0)),
         DRM_CAP_SYNCOBJ_TIMELINE => return Ok(u64::from(features & DRIVER_SYNCOBJ_TIMELINE != 0)),

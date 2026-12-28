@@ -32,25 +32,50 @@ pub(crate) fn probe_all_devices() {
 }
 
 #[cfg(feature = "display")]
-pub(crate) fn init_gpu() {
+pub(crate) fn init_gpu(
+    paint: Option<&mut dyn FnMut(&mut ax_graphics::BootPixels<'_>)>,
+) -> Option<ax_graphics::BootWriter> {
     let boot_display = if cfg!(feature = "starry-init") {
         ax_graphics::BootDisplay::NativeMappable
     } else {
         ax_graphics::BootDisplay::Native
     };
-    if !rdrive::is_initialized() {
-        ax_graphics::init_gpu(
-            core::iter::empty::<ax_graphics::GpuRegistration>(),
-            boot_display,
-        );
-        return;
+    let devices = if rdrive::is_initialized() {
+        ax_driver::display::take_gpu_devices()
+            .unwrap_or_else(|err| panic!("failed to open GPU devices: {err:?}"))
+    } else {
+        alloc::vec::Vec::new()
+    };
+    #[cfg(not(any(test, feature = "host-test")))]
+    if devices.is_empty()
+        && let Some(resource) = FIRMWARE.get()
+    {
+        if ax_driver::display::claim_firmware_display() {
+            let Some(base) = firmware_mapping(resource) else {
+                warn!("Boot display: firmware mapping unavailable");
+                return None;
+            };
+            // SAFETY: someboot reserved the physical interval. All early stores
+            // have ended, no destructive probe was admitted, and the verified
+            // direct mapping is permanent. Host firmware excludes passthrough.
+            return unsafe {
+                ax_graphics::init_firmware_display(base, resource.layout, resource.device, paint)
+            }
+            .unwrap_or_else(|error| {
+                warn!("Boot display registration failed: {error}");
+                None
+            });
+        }
+        warn!("Boot display: native probe invalidated the firmware output");
     }
-    let devices = ax_driver::display::take_gpu_devices()
-        .unwrap_or_else(|err| panic!("failed to open GPU devices: {err:?}"));
     if !devices.is_empty() {
         UNSUPPORTED_BINDING.store(true, Ordering::Release);
     }
-    ax_graphics::init_gpu(devices.into_iter().map(adapt_gpu_device), boot_display);
+    ax_graphics::init_gpu_with_frame(
+        devices.into_iter().map(adapt_gpu_device),
+        boot_display,
+        paint,
+    )
 }
 
 #[cfg(feature = "display")]
@@ -199,4 +224,35 @@ pub(crate) fn init_vsock() {
         .expect("vsock initialization requires an online scheduler CPU");
     ax_net::init_vsock(inputs, &crate::irq::NET_IRQ_REGISTRAR, active_cpus)
         .unwrap_or_else(|error| panic!("failed to initialize vsock IRQ runtime: {error}"));
+}
+
+#[cfg(all(feature = "display", not(any(test, feature = "host-test"))))]
+pub(crate) static FIRMWARE: ax_lazyinit::OnceLock<ax_hal::boot::FirmwareScanout> =
+    ax_lazyinit::OnceLock::new();
+
+#[cfg(all(feature = "display", not(any(test, feature = "host-test"))))]
+fn firmware_mapping(resource: &ax_hal::boot::FirmwareScanout) -> Option<ax_hal::mem::VirtAddr> {
+    use ax_hal::{
+        mem::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, phys_to_virt},
+        paging::MappingFlags,
+    };
+    let phys = PhysAddr::from_usize(resource.physical);
+    let base = phys_to_virt(phys);
+    let end = resource.physical.checked_add(resource.layout.len_bytes())?;
+    base.as_usize().checked_add(resource.layout.len_bytes())?;
+    let space = ax_mm::kernel_aspace().lock_irqsave();
+    for address in (phys.align_down_4k().as_usize()..end).step_by(PAGE_SIZE_4K) {
+        let page = PhysAddr::from_usize(address);
+        let va = phys_to_virt(page);
+        if !space.contains_range(va, PAGE_SIZE_4K) || space.translate(va).ok()? != page {
+            return None;
+        }
+        let flags = space.mapping_flags(va).ok()?;
+        if !flags.contains(MappingFlags::WRITE)
+            || flags.intersects(MappingFlags::DEVICE | MappingFlags::UNCACHED) != resource.device
+        {
+            return None;
+        }
+    }
+    Some(base)
 }

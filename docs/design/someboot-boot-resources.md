@@ -30,11 +30,13 @@ someboot 通过 `take_boot_arena()` 一次性移交 `BootResourceArena`。要使
 
 ### 2.1 协议与继承
 
-[`protocol::HandoffRecord`](../../platforms/someboot/src/handoff/protocol.rs) 使用 v4 和 GUID `7b9fa931-a25b-d043-b13c-63435428c473`，采用 `repr(C)`、固定宽度整数及有界数组：最多 8 个资源、128 个存活分配、128 个内存区、4095 字节 ASCII cmdline、512 字节应用元数据。它不保存 OTA 槽位或固定池。`boot_services_exited` 区分固件活动与继承阶段：前者不替代固件内存图，也不携带资源或归档；后者验证资源范围由保留的启动内存覆盖，镜像与归档分别属于显式存活分配、不覆盖不可变前缀，并验证区间、版本和边界。`caller_image` 描述旧阶段镜像，仅用于记账与验收，不授予访问权限。
+[`protocol::HandoffRecord`](../../platforms/someboot/src/handoff/protocol.rs) 使用 v5 和 GUID `7b9fa931-a25b-d043-b13c-63435428c473`，采用 `repr(C)`、固定宽度整数及有界数组：最多 8 个资源、128 个存活分配、128 个内存区、4095 字节 ASCII cmdline、512 字节应用元数据。它不保存 OTA 槽位或固定池。`boot_services_exited` 区分固件活动与继承阶段：前者不替代固件内存图，也不携带资源或归档；后者验证资源范围由保留的启动内存覆盖，镜像与归档分别属于显式存活分配、不覆盖不可变前缀，并验证区间、版本和边界。`caller_image` 描述旧阶段镜像，仅用于记账与验收，不授予访问权限。
 
 LoongArch 的 [`handoff/received/loongarch64.rs`](../../platforms/someboot/src/handoff/received/loongarch64.rs) 在复用固件配置表之前，将完整记录复制到本镜像的私有存储，并负责继承资源及内存图的恢复；通用元数据副本属于 `handoff/received`，`handoff::inherited_metadata()` 不返回可被下一次生产事务改写的共享表引用。`boot_payload` 保存并交出唯一归档句柄，somehal 管理运行时领取、退役和回收记录。`arch/loongarch64/efi/mod.rs` 只转换固件表存储地址，函数指针保持原值；目标恢复内存图并跳过第二次 ExitBootServices。普通 EFI 消费端始终随 `cfg(efi)` 编译，资源恢复仅要求 `boot-resources`，与生产端 `efi-handoff` 独立。
 
-v4 与旧记录不兼容，沿用 v3 GUID，通过版本和结构大小拒绝旧记录。LoongArch 遇到旧 GUID 明确拒绝；生产者、目标和 A/B 槽必须在本次迁移中一起重建，不承诺旧二进制槽与新协议互相交接。持久 `State` 记录格式不变，但不能靠回滚至旧协议 loader 绕过这个重建要求。
+新增的显示描述只在退出启动服务后使用。全零表示无可继承输出，非空时必须校验像素布局和完整区间的 RESERVED 或 MMIO 归属，详见[早期显示](early-display.md)。
+
+v5 与旧记录不兼容，沿用 v3 GUID，通过版本和结构大小拒绝旧记录。LoongArch 遇到旧 GUID 明确拒绝；生产者、目标和 A/B 槽必须在本次迁移中一起重建，不承诺旧二进制槽与新协议互相交接。持久 `State` 记录格式不变，但不能靠回滚至旧协议 loader 绕过这个重建要求。
 
 ### 2.2 固件路径
 
@@ -153,9 +155,9 @@ sequenceDiagram
     R->>R: stop I/O, tasks, DMA, IRQ
     R->>A: execution snapshot
     A->>B: project memory map (no allocation)
-    A->>A: publish v4 record
+    A->>A: publish v5 record
     A->>B: enter EFI image
-    B->>T: EFI entry with v4 record
+    B->>T: EFI entry with v5 record
     T->>T: copy record, own tables/vectors/stack
     T->>T: bind own CPU-local
     T->>B: complete_boot_takeover
@@ -175,7 +177,7 @@ sequenceDiagram
 
 平台启动内存列表完成后保持不可变。`plan_archive()` 标记的 `ReclaimableInitramfs` 页在 LoongArch 交接记录中编码为 `BOOT_DATA`。axloader 把归还凭据中的完整物理区间交给 `project_memory_map()`，由 `BootMap` 检查原归档范围和 `BOOT_DATA` 归属，再将已归还的页标为 `FREE`。凭据另记扣除元数据和对齐填充后的分配器管理量。该数值只证明分配器接纳了容量，不能代替重新分配和读写验证。
 
-现有 LoongArch smoke 从运行时 `axloader_memory` 记录取得两级 loader 的 EFI 实际镜像范围，以最后一次冷启动记录划分生命周期，不依赖早期内存图打印。它临时生成 1 MiB 归档夹具，独立 helloworld 目标使用普通 `alloc_pages` 从回收的旧镜像、资源池和消费完成的归档中取得页面，写满一页并读回，输出 `HANDOFF_MEMORY_RECLAIM_PASSED` 与 `HANDOFF_INITRAMFS_RECLAIM_PASSED`。组件验证覆盖任意顺序释放、容量失败、代际拒绝、版本拒绝、页边界与区间裁剪；页表验证包含四帧根表和巨大叶映射。A/B 文件与目标必须一起重建至 v4，持久 OTA 状态格式不变。
+现有 LoongArch smoke 从运行时 `axloader_memory` 记录取得两级 loader 的 EFI 实际镜像范围，以最后一次冷启动记录划分生命周期，不依赖早期内存图打印。它临时生成 1 MiB 归档夹具，独立 helloworld 目标使用普通 `alloc_pages` 从回收的旧镜像、资源池和消费完成的归档中取得页面，写满一页并读回，输出 `HANDOFF_MEMORY_RECLAIM_PASSED` 与 `HANDOFF_INITRAMFS_RECLAIM_PASSED`。组件验证覆盖任意顺序释放、容量失败、代际拒绝、版本拒绝、页边界与区间裁剪；页表验证包含四帧根表和巨大叶映射。A/B 文件与目标必须一起重建至 v5，持久 OTA 状态格式不变。
 
 验证边界需要分开记录：somehal 宿主测试使用真实 `BootResourceArena` 夹具验证整段归还资源池（`ReturnedToPool`）、普通分配器接纳后的退役与回执（`Transferred`）、拒收后保持存活（`Retained`）以及已验证记录缺失时不发布终态，但不证明真实硬件或固件交接；隔离的 buddy-slab 分配器测试只证明 `add_compact_region` 接纳区间后能重新分配和复用，不证明真实启动交接；QEMU axloader 交接用例证明该虚拟平台上的真实接管、资源池与归档回收及页面写读路径；EFI 固件路径目前尚未通过，隔离分配器结果和 QEMU 交接结果都不能标为 EFI 固件验证。
 
