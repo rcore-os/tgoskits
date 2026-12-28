@@ -154,6 +154,16 @@ mod tests {
         }
         let tasks = partition(&stat).unwrap();
         assert_eq!(tasks.len(), 15);
+        // Twenty equal-size large files fit in twelve buckets with at most two
+        // large files per bucket. No tail bucket may absorb the whole remainder.
+        for task in &tasks {
+            if let Task::Local { paths } = task {
+                assert!(
+                    paths.iter().filter(|path| path.starts_with('f')).count() <= 2,
+                    "unbalanced local batch: {paths:?}"
+                );
+            }
+        }
         let paths: Vec<_> = tasks
             .iter()
             .filter_map(|task| match task {
