@@ -6,7 +6,7 @@ mod _macros;
 mod addrspace;
 pub(crate) mod console;
 #[cfg(efi)]
-mod efi;
+pub(crate) mod efi;
 pub(crate) mod entry;
 mod head;
 pub(crate) mod irq;

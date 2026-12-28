@@ -4,12 +4,16 @@ use core::{arch::naked_asm, ffi::c_void, ptr::NonNull};
 
 use efi_boot::payload::boot_entropy;
 use uefi::{Handle, Status};
+use x86::controlregs::{Cr4, cr4};
+
+mod transition;
+pub(crate) use transition::Transition;
 
 use crate::{
     ArchTrait,
     source::efi::{
         entry::{
-            begin_firmware, discard_firmware_boot, finish_firmware_handoff, prepare_firmware_boot,
+            begin_firmware, discard_firmware_boot, prepare_firmware_boot,
             remember_firmware_metadata,
         },
         exit::exit_boot_services,
@@ -41,6 +45,12 @@ unsafe extern "C" fn efi_pe_entry_main(image: Handle, system_table: *const c_voi
     let Some(system) = NonNull::new(system_table.cast_mut().cast()) else {
         return Status::INVALID_PARAMETER;
     };
+    // SAFETY: EFI enters at CPL0. The transition borrows a non-null,
+    // identity-mapped PML4 and the kernel also requires four-level paging.
+    if unsafe { cr4() }.contains(Cr4::CR4_ENABLE_LA57) || super::trap::current_cr3().as_usize() == 0
+    {
+        return Status::UNSUPPORTED;
+    }
     // SAFETY: the trampoline preserved the live arguments and firmware stack.
     let boot = unsafe { begin_firmware(system, image) };
     // SAFETY: the boot context owns the firmware's native record.
@@ -60,7 +70,8 @@ unsafe extern "C" fn efi_pe_entry_main(image: Handle, system_table: *const c_voi
             return status;
         }
     };
-    let plan = finish_firmware_handoff(runtime);
+    // SAFETY: only the boot CPU is running, still on the firmware identity map.
+    let plan = unsafe { transition::convert(runtime) };
     crate::source::efi::entry::save_primary_plan(plan);
 
     // SAFETY: the EFI handoff is complete and the native continuation can
