@@ -522,6 +522,58 @@ static void check_route_socket(int fd, int index, int visible) {
     check_getroute_dump(fd, &route);
 }
 
+/* A file opened before unshare keeps its network, even on the first read. */
+static void check_proc_dev(int fd, const char *name, int visible, const char *description) {
+    FILE *file = fd < 0 ? NULL : fdopen(fd, "r");
+    if (!file) {
+        CHECK(0, description);
+        if (fd >= 0)
+            close(fd);
+        return;
+    }
+    char line[512];
+    int loopback = 0, found = 0;
+    while (fgets(line, sizeof(line), file)) {
+        char *colon = strchr(line, ':');
+        if (colon) {
+            *colon = '\0';
+            const char *iface = line + strspn(line, " \t");
+            loopback |= !strcmp(iface, "lo");
+            found |= !strcmp(iface, name);
+        }
+    }
+    CHECK(!ferror(file) && loopback && found == visible, description);
+    CHECK_RET(fclose(file), 0, "close proc net dev");
+}
+
+static void check_proc_net(int old_dev, const char *name) {
+    char link[32] = {0};
+    CHECK(syscall(SYS_readlinkat, AT_FDCWD, "/proc/net", link, sizeof(link)) == 8 &&
+          !memcmp(link, "self/net", 8), "/proc/net links to self/net");
+    check_proc_dev(old_dev, name, 1, "open dev retains the original network");
+    check_proc_dev(syscall(SYS_openat, AT_FDCWD, "/proc/net/dev", O_RDONLY, 0),
+                   name, 0, "new proc net dev hides the original interface");
+    char parent[64];
+    snprintf(parent, sizeof(parent), "/proc/%d/net/dev", getppid());
+    check_proc_dev(syscall(SYS_openat, AT_FDCWD, parent, O_RDONLY, 0),
+                   name, 1, "parent dev shows the target network");
+    FILE *arp = fopen("/proc/net/arp", "r");
+    char line[512];
+    CHECK(arp && fgets(line, sizeof(line), arp) && strstr(line, "IP address") &&
+          !fgets(line, sizeof(line), arp) && feof(arp), "fresh network has an empty ARP table");
+    if (arp)
+        fclose(arp);
+    FILE *snmp = fopen("/proc/net/snmp", "r");
+    int tcp = 0, udp = 0;
+    while (snmp && fgets(line, sizeof(line), snmp)) {
+        tcp |= !strncmp(line, "Tcp:", 4);
+        udp |= !strncmp(line, "Udp:", 4);
+    }
+    CHECK(snmp && !ferror(snmp) && tcp && udp, "proc net snmp lists TCP and UDP");
+    if (snmp)
+        fclose(snmp);
+}
+
 static void check_socket_namespace(int channel) {
     int old_ip = socket(AF_INET, SOCK_DGRAM, 0);
     int old_route = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
@@ -536,9 +588,11 @@ static void check_socket_namespace(int channel) {
         }
     }
     CHECK(ifr.ifr_name[0], "original namespace has a non-loopback IPv4 interface");
+    int old_dev = syscall(SYS_openat, AT_FDCWD, "/proc/net/dev", O_RDONLY, 0);
     CHECK_RET(syscall(SYS_unshare, CLONE_NEWNET), 0, "enter a new network namespace");
     if (__fail)
         return;
+    check_proc_net(old_dev, ifr.ifr_name);
     int new_ip = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK_RET(ioctl(old_ip, SIOCGIFINDEX, &ifr), 0, "old IP socket retains interface");
     int index = ifr.ifr_ifindex;

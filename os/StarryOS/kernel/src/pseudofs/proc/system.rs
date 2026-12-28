@@ -12,7 +12,7 @@ use ax_runtime::hal::time::{monotonic_time, wall_time};
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::VfsResult;
 
-use crate::task::tasks;
+use crate::{namespace::NetNamespaceView, task::tasks};
 
 pub(super) fn render_meminfo() -> String {
     let total = ax_runtime::hal::mem::total_ram_size();
@@ -268,8 +268,8 @@ pub(super) fn render_stat() -> VfsResult<String> {
     Ok(buf)
 }
 
-pub(super) fn render_proc_net_arp() -> String {
-    let mut entries = ax_net::arp_entries();
+pub(super) fn render_proc_net_arp(network: &NetNamespaceView) -> String {
+    let mut entries = network.arp_entries();
     entries.sort_by(|a, b| {
         a.device
             .cmp(&b.device)
@@ -301,8 +301,8 @@ pub(super) fn render_proc_net_arp() -> String {
     buf
 }
 
-pub(super) fn render_proc_net_dev() -> String {
-    let stats = ax_net::net_dev_stats();
+pub(super) fn render_proc_net_dev(network: &NetNamespaceView) -> String {
+    let stats = network.net_dev_stats();
     render_proc_net_dev_from_stats(&stats)
 }
 

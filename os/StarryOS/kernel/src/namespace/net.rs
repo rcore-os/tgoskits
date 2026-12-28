@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicU64;
 
 use axfs_ng_vfs::WeakFilesystem;
@@ -15,7 +15,7 @@ pub static ROOT_NET_NS: ax_lazyinit::LazyLock<Arc<RawSpinLock<NetNamespace>>> =
 
 /// Network namespace identity shared through `NsProxy`.
 ///
-/// Sockets and sysfs retain a view of their creating namespace.
+/// Sockets, sysfs and proc network files retain a view of the selected namespace.
 /// Interface and routing control state remains owned by the global `ax_net`
 /// service and control objects.
 pub struct NetNamespace {
@@ -86,6 +86,21 @@ impl NetNamespaceView {
         ax_net::interfaces()
             .into_iter()
             .filter(|info| self.visible(info.id))
+    }
+
+    pub(crate) fn net_dev_stats(&self) -> Vec<ax_net::NetDevStats> {
+        let mut stats = ax_net::net_dev_stats();
+        stats.retain(|stat| self.visible(stat.interface_id));
+        stats
+    }
+
+    pub(crate) fn arp_entries(&self) -> Vec<ax_net::ArpEntry> {
+        // Non-root namespaces currently expose only loopback, which has no ARP.
+        if self.is_root() {
+            ax_net::arp_entries()
+        } else {
+            Vec::new()
+        }
     }
 
     pub(crate) fn interface_by_id(&self, id: ax_net::InterfaceId) -> Option<ax_net::InterfaceInfo> {

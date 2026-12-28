@@ -22,8 +22,8 @@ use symbols::read_kallsyms;
 #[cfg(feature = "jpeg")]
 use system::read_dt_root_property;
 use system::{
-    render_cpuinfo, render_diskstats, render_meminfo, render_proc_bus_usb_devices,
-    render_proc_net_arp, render_proc_net_dev, render_proc_net_snmp, render_stat, render_vmstat,
+    render_cpuinfo, render_diskstats, render_meminfo, render_proc_bus_usb_devices, render_stat,
+    render_vmstat,
 };
 use task::thread_directory;
 
@@ -390,23 +390,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
 
     root.add("sys", sysctl::root(&fs));
 
-    root.add("net", {
-        let mut net = DirSchema::new();
-
-        net.add(
-            "arp",
-            SimpleFile::new_regular(fs.clone(), || Ok(render_proc_net_arp())),
-        );
-        net.add(
-            "dev",
-            SimpleFile::new_regular(fs.clone(), || Ok(render_proc_net_dev())),
-        );
-        net.add(
-            "snmp",
-            SimpleFile::new_regular(fs.clone(), || Ok(render_proc_net_snmp())),
-        );
-        SimpleDir::new_maker(fs.clone(), Arc::new(net))
-    });
+    root.add("net", proc_link(fs.clone(), || Ok("self/net")));
 
     root.add("bus", {
         let mut bus = DirSchema::new();

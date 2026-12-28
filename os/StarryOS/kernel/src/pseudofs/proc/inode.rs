@@ -15,7 +15,7 @@ use axfs_ng_vfs::{
 };
 use inherit_methods_macro::inherit_methods;
 
-use super::schema::{NamespaceEntry, ThreadDirectoryKind, ThreadEntry};
+use super::schema::{NamespaceEntry, NetEntry, ThreadDirectoryKind, ThreadEntry};
 use crate::{
     pseudofs::{NodeOpsMux, SimpleFs, SimpleFsNode, static_dir::mode},
     sync::Mutex,
@@ -47,6 +47,8 @@ pub(super) enum ProcInodeKind {
     FdInfoSlot(ThreadDirectoryKind, usize),
     /// `ns/<kind>` inside a TGID- or TID-view directory.
     NsEntry(ThreadDirectoryKind, NamespaceEntry),
+    /// A network report under a TGID or TID directory.
+    NetEntry(ThreadDirectoryKind, NetEntry),
 }
 
 struct LiveProcInode {
