@@ -610,23 +610,14 @@ impl CloneArgs {
         } else {
             super::ptrace::PTRACE_EVENT_FORK
         };
-        let trace_clone = super::ptrace::ptrace_notify_clone(
-            parent_pid,
+        let trace_clone = super::ptrace::ptrace_inherit_clone(
+            &curr.as_thread().proc_data,
             &parent_identity,
+            &new_proc_data,
             &identity,
             ptrace_event,
+            &new_uctx,
         );
-        if trace_clone
-            && let Some(relation) = curr
-                .as_thread()
-                .proc_data
-                .ptrace_thread_relation(&parent_identity)
-        {
-            // Explicitly register the new child/thread identity and publish its
-            // initial SIGSTOP atomically under `traced_threads -> stops` for
-            // both CLONE_THREAD and fork/vfork.
-            new_proc_data.inherit_ptrace_thread_stopped(&identity, &relation, &new_uctx);
-        }
 
         cgroup_guard.commit();
         clone_transaction.commit();

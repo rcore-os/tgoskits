@@ -865,20 +865,33 @@ pub struct PtraceStopFpData;
 #[derive(Clone, Copy)]
 pub struct PtraceStopFpData(pub ax_cpu::registers::UserXstate);
 
+/// Qualification snapshot binding a clone/fork/vfork ptrace inheritance and
+/// its parent event to one specific installation of the parent's relation.
+#[derive(Clone)]
+pub(crate) struct PtraceCloneInheritance {
+    parent_identity: Arc<PidIdentity>,
+    parent_relation: PtraceThreadRelation,
+    option_flag: usize,
+    event: u32,
+}
+
 impl ProcessData {
     /// Marks one exact thread identity as traceable by this process's parent
-    /// (`PTRACE_TRACEME`). Returns `false` if this process has no parent or if
-    /// `target` is already traced.
+    /// (`PTRACE_TRACEME`). Returns `false` if this process has no parent, if
+    /// the parent is exiting, or if `target` is already traced.
     pub(crate) fn set_ptrace_traceme_for(&self, target: &Arc<PidIdentity>) -> bool {
         let Some(parent) = self.proc.parent() else {
             return false;
         };
         let tracer = parent.identity();
         let tid = TidNumber::from(target.root_number());
-        // Publish the tracer-side gate first. A waiter that still observes
-        // false cannot race with an already visible tracee relationship.
+        // Publish the tracer-side gate first. A waiter or tracer-exit scan that
+        // still observes false cannot race with an already visible relationship.
         tracer.mark_ptrace_tracee_registered();
         let mut traced = self.ptrace.traced_threads.lock();
+        if tracer.is_ptrace_tracer_exiting() {
+            return false;
+        }
         if traced
             .get(&tid)
             .is_some_and(|entry| Arc::ptr_eq(&entry.identity, target))
@@ -902,8 +915,8 @@ impl ProcessData {
     }
 
     /// Installs an authorized `PTRACE_ATTACH` or `PTRACE_SEIZE` relationship
-    /// bound to one exact thread identity. Returns `false` if `target` is
-    /// already traced.
+    /// bound to one exact thread identity. Returns `false` if `tracer` is
+    /// exiting or if `target` is already traced.
     pub(crate) fn attach_ptrace_thread(
         &self,
         target: &Arc<PidIdentity>,
@@ -912,10 +925,13 @@ impl ProcessData {
         options: usize,
     ) -> bool {
         let tid = TidNumber::from(target.root_number());
-        // Publish the tracer-side gate first. A waiter that still observes
-        // false cannot race with an already visible tracee relationship.
+        // Publish the tracer-side gate first. A waiter or tracer-exit scan that
+        // still observes false cannot race with an already visible relationship.
         tracer.mark_ptrace_tracee_registered();
         let mut traced = self.ptrace.traced_threads.lock();
+        if tracer.is_ptrace_tracer_exiting() {
+            return false;
+        }
         if traced
             .get(&tid)
             .is_some_and(|entry| Arc::ptr_eq(&entry.identity, target))
@@ -938,18 +954,149 @@ impl ProcessData {
         true
     }
 
-    /// Registers a newly cloned/forked child thread into an inherited ptrace
-    /// relationship and atomically publishes its initial `SIGSTOP` stop under
-    /// the unified `traced_threads -> stops` lock order.
-    pub(crate) fn inherit_ptrace_thread_stopped(
+    /// Captures the parent's current relation installation token and options
+    /// when `option_flag` enables clone/fork/vfork event reporting and tracing
+    /// inheritance. Does not queue the parent event yet; event publication and
+    /// child inheritance commit atomically together in
+    /// [`Self::commit_ptrace_clone_inheritance`].
+    pub(crate) fn prepare_ptrace_clone_inheritance(
+        &self,
+        parent: &Arc<PidIdentity>,
+        option_flag: usize,
+        event: u32,
+    ) -> Option<PtraceCloneInheritance> {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return None;
+        }
+        let tid = TidNumber::from(parent.root_number());
+        let traced = self.ptrace.traced_threads.lock();
+        let rel = traced.get(&tid)?;
+        if !Arc::ptr_eq(&rel.identity, parent)
+            || (option_flag != 0 && rel.options & option_flag == 0)
+            || rel.tracer.is_ptrace_tracer_exiting()
+        {
+            return None;
+        }
+        Some(PtraceCloneInheritance {
+            parent_identity: parent.clone(),
+            parent_relation: rel.clone(),
+            option_flag,
+            event,
+        })
+    }
+
+    /// Atomically validates `inheritance` against the parent's current relation
+    /// token, queues the parent's clone/fork/vfork event, and installs the
+    /// child's inherited relation and initial `SIGSTOP` stop.
+    ///
+    /// - For `CLONE_THREAD` (`core::ptr::eq(self, child_proc)`), parent token
+    ///   validation, child relation insertion, child initial stop publication,
+    ///   and parent pending-event queuing happen inside a single
+    ///   `traced_threads -> stops` critical section.
+    /// - For `fork`/`vfork` (distinct `ProcessData`), the child must already be
+    ///   published in the process table and not yet activated. We install the
+    ///   child relation and stop under `child_proc`'s `traced_threads -> stops`,
+    ///   issue a `SeqCst` fence against concurrent `detach_live_tracees_of`,
+    ///   then re-validate the parent's relation token and tracer exit state
+    ///   under `self.traced_threads` to queue the parent event. If validation
+    ///   fails, the child is rolled back strictly by its newly allocated
+    ///   `child_token` without disturbing any newer attachment.
+    pub(crate) fn commit_ptrace_clone_inheritance(
+        &self,
+        inheritance: &PtraceCloneInheritance,
+        child_proc: &ProcessData,
+        child: &Arc<PidIdentity>,
+        initial_uctx: &UserContext,
+    ) -> bool {
+        if core::ptr::eq(self, child_proc) {
+            let parent_tid = TidNumber::from(inheritance.parent_identity.root_number());
+            let child_tid = TidNumber::from(child.root_number());
+            let mut traced = self.ptrace.traced_threads.lock();
+            let Some(parent_rel) = traced.get(&parent_tid) else {
+                return false;
+            };
+            if !Arc::ptr_eq(&parent_rel.identity, &inheritance.parent_identity)
+                || parent_rel.relation_id != inheritance.parent_relation.relation_id
+                || (inheritance.option_flag != 0
+                    && parent_rel.options & inheritance.option_flag == 0)
+                || parent_rel.tracer.is_ptrace_tracer_exiting()
+            {
+                return false;
+            }
+            if traced.contains_key(&child_tid) {
+                return false;
+            }
+            let tracer = parent_rel.tracer.clone();
+            let mode = parent_rel.mode;
+            let traceme = parent_rel.traceme;
+            let options = parent_rel.options;
+            let child_token = self.ptrace.alloc_relation_token();
+            traced.insert(
+                child_tid,
+                PtraceThreadRelation {
+                    relation_id: child_token,
+                    identity: child.clone(),
+                    tracer,
+                    mode,
+                    traceme,
+                    options,
+                },
+            );
+            self.ptrace.traced_present.store(true, Ordering::Release);
+            let mut stops = self.ptrace.stops.lock();
+            self.ptrace.publish_stop_locked(
+                &mut stops,
+                child_tid,
+                PtraceStopPayload {
+                    relation_id: child_token,
+                    signo: Signo::SIGSTOP,
+                    uctx: initial_uctx,
+                    kind: PtraceStopKind::Signal,
+                    fp_data: None,
+                },
+            );
+            self.ptrace.pending_events.insert(
+                parent_tid,
+                PtracePendingEvent {
+                    event: inheritance.event,
+                    msg: PtraceEventMessage::Pid(child.snapshot()),
+                },
+            );
+            return true;
+        }
+
+        let Some(child_token) = child_proc.install_inherited_ptrace_child_stopped(
+            child,
+            &inheritance.parent_relation,
+            initial_uctx,
+        ) else {
+            return false;
+        };
+        // Pair with `close_ptrace_tracer_for_exit()` (`SeqCst`) before the
+        // tracer-exit `processes()` snapshot: either we observe exit below and
+        // roll back `child_token`, or the exit scan observes `child_proc` with
+        // `child_token` already installed.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.commit_ptrace_clone_parent_event(inheritance, child) {
+            true
+        } else {
+            child_proc.rollback_inherited_ptrace_child(child, child_token);
+            false
+        }
+    }
+
+    fn install_inherited_ptrace_child_stopped(
         &self,
         child: &Arc<PidIdentity>,
         parent_relation: &PtraceThreadRelation,
         initial_uctx: &UserContext,
-    ) {
+    ) -> Option<PtraceRelationToken> {
         let tid = TidNumber::from(child.root_number());
         parent_relation.tracer.mark_ptrace_tracee_registered();
         let mut traced = self.ptrace.traced_threads.lock();
+        if parent_relation.tracer.is_ptrace_tracer_exiting() || traced.contains_key(&tid) {
+            return None;
+        }
         let relation_id = self.ptrace.alloc_relation_token();
         traced.insert(
             tid,
@@ -975,6 +1122,64 @@ impl ProcessData {
                 fp_data: None,
             },
         );
+        Some(relation_id)
+    }
+
+    fn commit_ptrace_clone_parent_event(
+        &self,
+        inheritance: &PtraceCloneInheritance,
+        child: &Arc<PidIdentity>,
+    ) -> bool {
+        if !self.ptrace.traced_present.load(Ordering::Acquire) {
+            return false;
+        }
+        let parent_tid = TidNumber::from(inheritance.parent_identity.root_number());
+        let traced = self.ptrace.traced_threads.lock();
+        let Some(rel) = traced.get(&parent_tid) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&rel.identity, &inheritance.parent_identity)
+            || rel.relation_id != inheritance.parent_relation.relation_id
+            || (inheritance.option_flag != 0 && rel.options & inheritance.option_flag == 0)
+            || rel.tracer.is_ptrace_tracer_exiting()
+        {
+            return false;
+        }
+        self.ptrace.pending_events.insert(
+            parent_tid,
+            PtracePendingEvent {
+                event: inheritance.event,
+                msg: PtraceEventMessage::Pid(child.snapshot()),
+            },
+        );
+        true
+    }
+
+    fn rollback_inherited_ptrace_child(
+        &self,
+        child: &Arc<PidIdentity>,
+        expected_relation: PtraceRelationToken,
+    ) {
+        let tid = TidNumber::from(child.root_number());
+        let woke = {
+            let mut traced = self.ptrace.traced_threads.lock();
+            let matches = traced.get(&tid).is_some_and(|entry| {
+                Arc::ptr_eq(&entry.identity, child) && entry.relation_id == expected_relation
+            });
+            if !matches {
+                return;
+            }
+            let woke = self.ptrace.clear_tid_runtime_state(tid);
+            traced.remove(&tid);
+            if traced.is_empty() {
+                self.ptrace.traced_present.store(false, Ordering::Release);
+            }
+            woke
+        };
+        if woke {
+            // Ptrace stop state is cleared before waking waiters.
+            unsafe { self.ptrace.stop_event.wake(IoEvents::IN) };
+        }
     }
 
     /// Transfers a traced non-leader thread's relationship and runtime ptrace
@@ -1030,23 +1235,6 @@ impl ProcessData {
             .is_some_and(|entry| {
                 Arc::ptr_eq(&entry.identity, target) && Arc::ptr_eq(&entry.tracer, tracer)
             })
-    }
-
-    /// Returns a cloned ptrace relationship snapshot for `target`, if traced.
-    pub(crate) fn ptrace_thread_relation(
-        &self,
-        target: &Arc<PidIdentity>,
-    ) -> Option<PtraceThreadRelation> {
-        if !self.ptrace.traced_present.load(Ordering::Acquire) {
-            return None;
-        }
-        let tid = TidNumber::from(target.root_number());
-        self.ptrace
-            .traced_threads
-            .lock()
-            .get(&tid)
-            .filter(|entry| Arc::ptr_eq(&entry.identity, target))
-            .cloned()
     }
 
     /// Returns the tracer process identity for one exact thread, if traced.
@@ -2608,10 +2796,22 @@ mod axtests {
         );
 
         // 2. Inherited tracing atomically registers child_id and publishes its initial stop.
-        let leader_relation = data.ptrace_thread_relation(&leader_id).unwrap();
-        data.inherit_ptrace_thread_stopped(&child_id, &leader_relation, &uctx);
+        assert!(data.set_ptrace_options_for_thread(
+            &leader_id,
+            &tracer_id,
+            crate::syscall::ptrace::PTRACE_O_TRACECLONE,
+        ));
+        let inheritance = data
+            .prepare_ptrace_clone_inheritance(
+                &leader_id,
+                crate::syscall::ptrace::PTRACE_O_TRACECLONE,
+                crate::syscall::ptrace::PTRACE_EVENT_CLONE,
+            )
+            .expect("leader with PTRACE_O_TRACECLONE must prepare inheritance");
+        assert!(data.commit_ptrace_clone_inheritance(&inheritance, &data, &child_id, &uctx));
         assert!(data.is_thread_ptraced_by(&child_id, &tracer_id));
         assert!(data.active_ptrace_stop_for(&child_id).is_some());
+        assert!(data.has_ptrace_pending_event_for(leader_tid));
         assert!(
             data.ptrace_wait_stop_for_tracer(&other_tracer_id, Some(child_tid), PtraceWaitAction::Observe)
                 .is_none()
@@ -2853,6 +3053,230 @@ mod axtests {
         data.detach_all_ptraced_threads_of(&tracer_b);
         assert!(!data.has_any_ptraced_thread());
 
+        tracer_a.mark_task_exited().complete();
+        tracer_a_tgid.release();
+        tracer_b.mark_task_exited().complete();
+        tracer_b_tgid.release();
+    }
+
+    #[axtest::axtest]
+    fn clone_inheritance_aborts_after_tracer_exit_or_reattach_and_rolls_back_fork_child() {
+        use crate::syscall::ptrace::{
+            PTRACE_EVENT_CLONE, PTRACE_EVENT_FORK, PTRACE_O_TRACECLONE, PTRACE_O_TRACEFORK,
+        };
+        use crate::task::{
+            PtraceAttachMode, PtraceResumeMode, PtraceWaitAction, TidNumber,
+            new_test_pid_namespace, new_test_process_data, new_test_process_identity,
+        };
+
+        let namespace = new_test_pid_namespace();
+        let (leader_id, leader_tgid) = new_test_process_identity(&namespace);
+        let (thread_child_id, thread_child_tgid) = new_test_process_identity(&namespace);
+        let (fork_child_id, fork_child_tgid) = new_test_process_identity(&namespace);
+        let (tracer_exit_id, tracer_exit_tgid) = new_test_process_identity(&namespace);
+        let (tracer_a, tracer_a_tgid) = new_test_process_identity(&namespace);
+        let (tracer_b, tracer_b_tgid) = new_test_process_identity(&namespace);
+
+        let leader_tid = TidNumber::from(leader_id.root_number());
+        let thread_child_tid = TidNumber::from(thread_child_id.root_number());
+        let fork_child_tid = TidNumber::from(fork_child_id.root_number());
+        let parent_data = new_test_process_data(leader_id.clone(), leader_tgid);
+        let fork_child_data = new_test_process_data(fork_child_id.clone(), fork_child_tgid);
+        let uctx = UserContext::new(0x402000, 0x7000_2000usize.into(), 0);
+
+        // 1. CLONE_THREAD: prepare parent inheritance -> tracer exits and cleans
+        // up -> late inheritance commit must abort with zero child relation,
+        // zero child stop, and zero parent pending event.
+        assert!(parent_data.attach_ptrace_thread(
+            &leader_id,
+            &tracer_exit_id,
+            PtraceAttachMode::Seize,
+            PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK,
+        ));
+        let late_clone_inh = parent_data
+            .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACECLONE, PTRACE_EVENT_CLONE)
+            .expect("parent with PTRACE_O_TRACECLONE must prepare");
+        let late_fork_inh = parent_data
+            .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACEFORK, PTRACE_EVENT_FORK)
+            .expect("parent with PTRACE_O_TRACEFORK must prepare");
+
+        tracer_exit_id.close_ptrace_tracer_for_exit();
+        parent_data.detach_all_ptraced_threads_of(&tracer_exit_id);
+
+        assert!(!parent_data.commit_ptrace_clone_inheritance(
+            &late_clone_inh,
+            &parent_data,
+            &thread_child_id,
+            &uctx,
+        ));
+        assert!(!parent_data.is_thread_ptraced(&thread_child_id));
+        assert!(!parent_data.has_ptrace_stop(thread_child_tid));
+        assert!(!parent_data.has_ptrace_pending_event_for(leader_tid));
+
+        // 2a. fork/vfork (distinct ProcessData): late inheritance after tracer
+        // exit must abort without installing child relation/stop or parent event.
+        assert!(!parent_data.commit_ptrace_clone_inheritance(
+            &late_fork_inh,
+            &fork_child_data,
+            &fork_child_id,
+            &uctx,
+        ));
+        assert!(!fork_child_data.is_thread_ptraced(&fork_child_id));
+        assert!(!fork_child_data.has_ptrace_stop(fork_child_tid));
+        assert!(!parent_data.has_ptrace_pending_event_for(leader_tid));
+
+        // 2b. fork/vfork rollback when parent detaches while tracer is still live:
+        // child install succeeds first, parent token recheck fails, child is
+        // rolled back by its token with zero residual relation/stop/event.
+        assert!(parent_data.attach_ptrace_thread(
+            &leader_id,
+            &tracer_a,
+            PtraceAttachMode::Seize,
+            PTRACE_O_TRACEFORK,
+        ));
+        let rollback_fork_inh = parent_data
+            .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACEFORK, PTRACE_EVENT_FORK)
+            .unwrap();
+        parent_data.detach_all_ptraced_threads_of(&tracer_a);
+        assert!(!parent_data.commit_ptrace_clone_inheritance(
+            &rollback_fork_inh,
+            &fork_child_data,
+            &fork_child_id,
+            &uctx,
+        ));
+        assert!(!fork_child_data.is_thread_ptraced(&fork_child_id));
+        assert!(!fork_child_data.has_ptrace_stop(fork_child_tid));
+        assert!(!parent_data.has_ptrace_pending_event_for(leader_tid));
+
+        // 3. Same-TID re-attach to tracer_b: stale inheritance captured from
+        // tracer_a must not inherit or queue old events onto tracer_b's relation.
+        assert!(parent_data.attach_ptrace_thread(
+            &leader_id,
+            &tracer_a,
+            PtraceAttachMode::Seize,
+            PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK,
+        ));
+        let stale_clone_inh = parent_data
+            .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACECLONE, PTRACE_EVENT_CLONE)
+            .unwrap();
+        let stale_fork_inh = parent_data
+            .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACEFORK, PTRACE_EVENT_FORK)
+            .unwrap();
+        parent_data.detach_all_ptraced_threads_of(&tracer_a);
+        assert!(parent_data.attach_ptrace_thread(
+            &leader_id,
+            &tracer_b,
+            PtraceAttachMode::Seize,
+            PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK,
+        ));
+
+        assert!(!parent_data.commit_ptrace_clone_inheritance(
+            &stale_clone_inh,
+            &parent_data,
+            &thread_child_id,
+            &uctx,
+        ));
+        assert!(!parent_data.is_thread_ptraced(&thread_child_id));
+        assert!(!parent_data.has_ptrace_stop(thread_child_tid));
+        assert!(!parent_data.has_ptrace_pending_event_for(leader_tid));
+
+        assert!(!parent_data.commit_ptrace_clone_inheritance(
+            &stale_fork_inh,
+            &fork_child_data,
+            &fork_child_id,
+            &uctx,
+        ));
+        assert!(!fork_child_data.is_thread_ptraced(&fork_child_id));
+        assert!(!fork_child_data.has_ptrace_stop(fork_child_tid));
+        assert!(!parent_data.has_ptrace_pending_event_for(leader_tid));
+        assert!(parent_data.is_thread_ptraced_by(&leader_id, &tracer_b));
+
+        // 4. Existing child relation must not be overwritten by inheritance.
+        assert!(fork_child_data.attach_ptrace_thread(
+            &fork_child_id,
+            &tracer_a,
+            PtraceAttachMode::Seize,
+            0,
+        ));
+        let blocked_fork_inh = parent_data
+            .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACEFORK, PTRACE_EVENT_FORK)
+            .unwrap();
+        assert!(!parent_data.commit_ptrace_clone_inheritance(
+            &blocked_fork_inh,
+            &fork_child_data,
+            &fork_child_id,
+            &uctx,
+        ));
+        assert!(fork_child_data.is_thread_ptraced_by(&fork_child_id, &tracer_a));
+        assert!(!parent_data.has_ptrace_pending_event_for(leader_tid));
+        fork_child_data.detach_all_ptraced_threads_of(&tracer_a);
+
+        // 5. Normal inheritance (CLONE_THREAD and fork) under tracer_b commits,
+        // allows wait/consume, and resumes cleanly.
+        let valid_clone_inh = parent_data
+            .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACECLONE, PTRACE_EVENT_CLONE)
+            .unwrap();
+        assert!(parent_data.commit_ptrace_clone_inheritance(
+            &valid_clone_inh,
+            &parent_data,
+            &thread_child_id,
+            &uctx,
+        ));
+        assert!(parent_data.is_thread_ptraced_by(&thread_child_id, &tracer_b));
+        assert!(parent_data.has_ptrace_pending_event_for(leader_tid));
+        let (child_rel, child_sig, child_tracer) = parent_data
+            .active_ptrace_stop_for(&thread_child_id)
+            .expect("inherited CLONE_THREAD child must have initial SIGSTOP");
+        assert_eq!(child_sig, Signo::SIGSTOP);
+        assert!(Arc::ptr_eq(&child_tracer, &tracer_b));
+        let waited = parent_data
+            .ptrace_wait_stop_for_tracer(&tracer_b, Some(thread_child_tid), PtraceWaitAction::Consume)
+            .expect("tracer_b must wait inherited child stop");
+        assert_eq!(waited.signo, Signo::SIGSTOP);
+        assert!(parent_data.resume_ptrace_thread(
+            &thread_child_id,
+            &tracer_b,
+            PtraceResumeMode::Cont,
+            0,
+        ));
+        assert!(parent_data.ptrace_stop_released_for(thread_child_tid, child_rel));
+        assert!(parent_data.take_ptrace_stop_resume_state_for(thread_child_tid, child_rel).is_some());
+
+        let valid_fork_inh = parent_data
+            .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACEFORK, PTRACE_EVENT_FORK)
+            .unwrap();
+        assert!(parent_data.commit_ptrace_clone_inheritance(
+            &valid_fork_inh,
+            &fork_child_data,
+            &fork_child_id,
+            &uctx,
+        ));
+        let (fork_rel, fork_sig, fork_tracer) = fork_child_data
+            .active_ptrace_stop_for(&fork_child_id)
+            .expect("inherited fork child must have initial SIGSTOP");
+        assert_eq!(fork_sig, Signo::SIGSTOP);
+        assert!(Arc::ptr_eq(&fork_tracer, &tracer_b));
+        let fork_waited = fork_child_data
+            .ptrace_wait_stop_for_tracer(&tracer_b, Some(fork_child_tid), PtraceWaitAction::Consume)
+            .expect("tracer_b must wait inherited fork stop");
+        assert_eq!(fork_waited.signo, Signo::SIGSTOP);
+        assert!(fork_child_data.resume_ptrace_thread(
+            &fork_child_id,
+            &tracer_b,
+            PtraceResumeMode::Cont,
+            0,
+        ));
+        assert!(fork_child_data.take_ptrace_stop_resume_state_for(fork_child_tid, fork_rel).is_some());
+
+        parent_data.detach_all_ptraced_threads_of(&tracer_b);
+        fork_child_data.detach_all_ptraced_threads_of(&tracer_b);
+        assert!(!parent_data.has_any_ptraced_thread());
+        assert!(!fork_child_data.has_any_ptraced_thread());
+
+        thread_child_id.mark_task_exited().complete();
+        thread_child_tgid.release();
+        tracer_exit_id.mark_task_exited().complete();
+        tracer_exit_tgid.release();
         tracer_a.mark_task_exited().complete();
         tracer_a_tgid.release();
         tracer_b.mark_task_exited().complete();

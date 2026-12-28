@@ -775,7 +775,7 @@ mod axtests {
             &identity,
             &tracer_identity,
             crate::task::PtraceAttachMode::Attach,
-            0,
+            super::super::ptrace::PTRACE_O_TRACECLONE,
         ));
         let parent_rel = data.prepare_ptrace_stop_for(&identity).unwrap();
         let uctx = UserContext::new(0, 0.into(), 0);
@@ -806,8 +806,19 @@ mod axtests {
 
         // A sibling can publish its initial stop after wait has selected the
         // parent's clone event, but before wait encodes the status word.
-        let parent_relation = data.ptrace_thread_relation(&identity).unwrap();
-        data.inherit_ptrace_thread_stopped(&sibling_identity, &parent_relation, &uctx);
+        let inheritance = data
+            .prepare_ptrace_clone_inheritance(
+                &identity,
+                super::super::ptrace::PTRACE_O_TRACECLONE,
+                super::super::ptrace::PTRACE_EVENT_CLONE,
+            )
+            .unwrap();
+        assert!(data.commit_ptrace_clone_inheritance(
+            &inheritance,
+            &data,
+            &sibling_identity,
+            &uctx,
+        ));
         assert_eq!(super::stopped_wait_status(stop), 0x0003_057f);
         assert_eq!(super::stopped_wait_signo(stop), 0x0305);
         assert!(

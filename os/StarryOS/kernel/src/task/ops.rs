@@ -78,7 +78,15 @@ pub(crate) fn get_user_task_by_number(tid: TidNumber) -> StarryResult<UserTaskRe
 /// `ptrace_stop_current()` so it can continue without consulting the dead
 /// tracer again.
 pub fn detach_live_tracees_of(tracer: &Arc<PidIdentity>) {
-    if !tracer.may_have_ptrace_tracees() {
+    // Permanently close this tracer to new ptrace relationships BEFORE checking
+    // `may_have_ptrace_tracees_seqcst()` and BEFORE taking the `processes()`
+    // snapshot. Concurrent attach / clone / fork inheritance publishes its
+    // child and relation (or `mark_ptrace_tracee_registered`) before reading
+    // `is_ptrace_tracer_exiting()` with SeqCst ordering, so either the
+    // inheritance sees exit and aborts/rolls back, or this scan observes the
+    // child and detaches it.
+    tracer.close_ptrace_tracer_for_exit();
+    if !tracer.may_have_ptrace_tracees_seqcst() {
         return;
     }
     for tracee in processes() {

@@ -73,9 +73,9 @@ const NT_FPREGSET: usize = 2;
 const NT_X86_XSTATE: usize = 0x202;
 
 const PTRACE_O_TRACESYSGOOD: usize = 1;
-const PTRACE_O_TRACEFORK: usize = 1 << 1;
-const PTRACE_O_TRACEVFORK: usize = 1 << 2;
-const PTRACE_O_TRACECLONE: usize = 1 << 3;
+pub(crate) const PTRACE_O_TRACEFORK: usize = 1 << 1;
+pub(crate) const PTRACE_O_TRACEVFORK: usize = 1 << 2;
+pub(crate) const PTRACE_O_TRACECLONE: usize = 1 << 3;
 const PTRACE_O_TRACEEXEC: usize = 1 << 4;
 const PTRACE_O_TRACEVFORKDONE: usize = 1 << 5;
 const PTRACE_O_TRACEEXIT: usize = 1 << 6;
@@ -2240,27 +2240,26 @@ fn ptrace_write_u32_unlocked(aspace: &mut AddrSpace, addr: usize, data: u32) -> 
     Ok(())
 }
 
-pub fn ptrace_notify_clone(
-    parent_tgid: TgidNumber,
+pub fn ptrace_inherit_clone(
+    parent: &ProcessData,
     parent_identity: &Arc<PidIdentity>,
-    child_identity: &PidIdentity,
+    child_proc: &ProcessData,
+    child_identity: &Arc<PidIdentity>,
     event: u32,
+    initial_uctx: &ax_runtime::hal::cpu::user::UserContext,
 ) -> bool {
-    let Ok(parent) = get_process_data_by_number(parent_tgid) else {
-        return false;
-    };
     let option_flag = match event {
         PTRACE_EVENT_FORK => PTRACE_O_TRACEFORK,
         PTRACE_EVENT_VFORK => PTRACE_O_TRACEVFORK,
         PTRACE_EVENT_CLONE => PTRACE_O_TRACECLONE,
         _ => return false,
     };
-    parent.queue_ptrace_pid_event_if_option(
-        parent_identity,
-        option_flag,
-        event,
-        child_identity.snapshot(),
-    )
+    let Some(inheritance) =
+        parent.prepare_ptrace_clone_inheritance(parent_identity, option_flag, event)
+    else {
+        return false;
+    };
+    parent.commit_ptrace_clone_inheritance(&inheritance, child_proc, child_identity, initial_uctx)
 }
 
 pub fn ptrace_notify_exec(tracee_identity: &Arc<PidIdentity>, former_tid: PidSnapshot) -> bool {
