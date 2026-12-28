@@ -1,9 +1,24 @@
 //! Off-line materialization of an owned second-stage translation snapshot.
 
 use ax_memory_addr::PhysAddr;
-use axvm_types::GuestPhysAddr;
+use axvm_types::{GuestPhysAddr, MappingFlags};
 
 use crate::{AddrSpace, AddrSpaceResult, LinearMapping, NestedPageTableOps};
+
+/// Stage-two permissions for ordinary, executable guest RAM only.
+///
+/// NPT checks guest accesses as user accesses, independent of guest privilege.
+/// EPT encodes only the R/W/X bits. Each alias needs its own write grant.
+pub const fn guest_ram_flags(writable: bool) -> MappingFlags {
+    let ram = MappingFlags::READ
+        .union(MappingFlags::EXECUTE)
+        .union(MappingFlags::USER);
+    if writable {
+        ram.union(MappingFlags::WRITE)
+    } else {
+        ram
+    }
+}
 
 /// A validated, immutable snapshot of RAM grants and reserved device windows.
 ///
@@ -55,6 +70,13 @@ impl<T: NestedPageTableOps, M: MappingOwner> Stage2Root<T, M> {
     /// Backing retained until every user has retired this root.
     pub fn owner(&self) -> &M {
         &self.owner
+    }
+
+    /// Destroy a retired table before returning the backing for deferred release.
+    /// The caller must first exclude new users and finish hardware retirement.
+    pub fn into_owner(self) -> M {
+        drop(self.space);
+        self.owner
     }
 
     /// Exchange both parts under the VM owner's publication lock. The caller
