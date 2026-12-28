@@ -37,6 +37,8 @@ cargo xtask test-fs-images
 
 该命令单独启用 `host-image-tests`，覆盖 rsext4 的两种缓存配置、分区与根文件系统扩容、FAT 和 axbuild 镜像操作。各组分别执行，失败或未运行任何用例都会报错。镜像验证和基准测试均不进入主 CI。
 
+`someboot` 的启动产物检查需要跨架构编译、反汇编和链接。CI 在启动检查中单独执行一次，各个 std 配置只验证宿主机上的功能。在装有仓库工具链、交叉编译目标和二进制分析工具的 x86_64 Linux 主机上，可用 `cargo xtask test-boot-artifacts` 复验。
+
 ## 2. 执行架构
 
 标准测试将白名单解析和逐包执行分开，以便在 host 环境稳定验证明确支持的 crate。下图对应 `run_std_test_command()` 的主要数据流。

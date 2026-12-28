@@ -48,6 +48,7 @@ target = "x86_64-unknown-uefi"
 features = ["boot-resources"]
 
 [features]
+boot-artifact-tests = []
 host-firmware = ["boot-display"]
 boot-display = []
 efi = ["dep:efi-boot", "dep:uefi", "dep:uefi-raw"]
@@ -147,3 +148,19 @@ syn = { workspace = true }
 [dev-dependencies]
 fdt-edit.workspace = true
 libc.workspace = true
+
+[[test]]
+name = "aarch64_efi_handoff_contract"
+required-features = ["boot-artifact-tests"]
+
+[[test]]
+name = "direct_boot_handoff_contract"
+required-features = ["boot-artifact-tests"]
+
+[[test]]
+name = "native_uefi_library_contract"
+required-features = ["boot-artifact-tests"]
+
+[[test]]
+name = "x86_relocation_contract"
+required-features = ["boot-artifact-tests"]
