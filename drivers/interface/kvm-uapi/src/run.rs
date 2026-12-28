@@ -160,7 +160,7 @@ pub struct KvmRun {
     pub padding1: [u8; 6],
     /// `KVM_EXIT_*` reason populated by the kernel on exit.
     pub exit_reason: u32,
-    /// In userspace-irqchip mode, non-zero when an external interrupt may be injected immediately via `KVM_INTERRUPT` (always set to `1` by Linux when in-kernel irqchip is active).
+    /// When userspace owns the PIC (no in-kernel irqchip or split-irqchip mode), non-zero when an external interrupt may be injected immediately via `KVM_INTERRUPT` (always set to `1` by Linux only under full in-kernel irqchip with an in-kernel PIC).
     pub ready_for_interrupt_injection: u8,
     /// Snapshot of guest `RFLAGS.IF` (`1` if interrupts enabled, `0` otherwise).
     pub if_flag: u8,

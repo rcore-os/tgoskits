@@ -14,7 +14,7 @@
 
 ### 1.2 共享运行区与阶段所有权
 
-用户态通过系统级 `KVM_GET_VCPU_MMAP_SIZE` 动态查询单个 `vcpu_fd` 共享映射区的字节长度，本包不将具体映射页数硬编码为协议常量，也不内置 `RunArea` 类型。在该映射区内，第 `0` 页存放 `KvmRun`（`2352` 字节）；当设备层暴露对应附加页时，`KVM_PIO_PAGE_OFFSET`（第 `1` 页）用作端口输入输出数据缓冲，`KVM_COALESCED_MMIO_PAGE_OFFSET`（第 `2` 页）用作由 `KvmCoalescedMmioRingHeader` 与最多 `KVM_COALESCED_MMIO_MAX`（`170`）项 `KvmCoalescedMmio` 构成的合并内存映射输入输出环形队列。实际映射页数、能力开关与单份共享运行区对象（例如 StarryOS 唯一 `/dev/kvm` 设备入口在交付项 E 约定的 3 页 `RunArea` 及其并发回归测试）均由设备适配层独立拥有。
+用户态通过系统级 `KVM_GET_VCPU_MMAP_SIZE` 动态查询单个 `vcpu_fd` 共享映射区的字节长度，本包不将具体映射页数硬编码为协议常量，也不内置 `RunArea` 类型。在该映射区内，第 `0` 页存放 `KvmRun`（`2352` 字节）；当设备层暴露对应附加页时，`KVM_PIO_PAGE_OFFSET`（第 `1` 页）用作端口输入输出数据缓冲，`KVM_COALESCED_MMIO_PAGE_OFFSET`（第 `2` 页）用作由 `KvmCoalescedMmioRingHeader` 与最多 `KVM_COALESCED_MMIO_MAX`（`170`）项 `KvmCoalescedMmio` 构成的合并内存映射输入输出环形队列。实际映射页数、能力开关与单份共享运行区对象（例如 Starry 唯一 `/dev/kvm` 设备入口在交付项 E 约定的 3 页 `RunArea` 及其并发回归测试）均由设备适配层独立拥有。
 
 `vcpu_fd` 映射页在运行期仍可被其他用户线程并发读写。适配层严禁在活跃共享映射上构造 `&KvmRun` 或 `&mut KvmRun` 引用；单独使用 `read_volatile`、`write_volatile` 或整块字节拷贝既不提供 Rust 并发内存模型下的原子同步保证，也不能构成跨字段一致快照。共享页各区域的所有权随 `KVM_RUN` 执行阶段切换，不可简化为跳过固定头部前缀。
 
