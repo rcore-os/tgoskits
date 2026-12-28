@@ -245,7 +245,8 @@ impl<'a> ExtentTree<'a> {
                 )?;
 
                 let new_child_key = Self::get_node_start_block(&child_node);
-                if entries[idx_pos].ei_block != new_child_key {
+                let key_changed = child_index.ei_block != new_child_key;
+                if key_changed {
                     entries[idx_pos].ei_block = new_child_key;
                 }
 
@@ -317,6 +318,11 @@ impl<'a> ExtentTree<'a> {
                         phy_block: new_phy_block,
                     }))
                 } else {
+                    // Prepending can lower the first key at every level even
+                    // without a split. The caller persists the inline root.
+                    if key_changed && let Some(block_id) = phy_block {
+                        self.write_node_to_block(block_dev, block_id, node)?;
+                    }
                     Ok(None)
                 }
             }

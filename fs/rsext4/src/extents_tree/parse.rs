@@ -2307,10 +2307,13 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn insertion_respects_sibling_and_inherited_limits_before_writeback() {
-        let (mut dev, mut fs) = setup_fs(16 * 1024);
-        let ino = InodeNumber::new(12).unwrap();
+    fn install_two_leaf_root(
+        tree: &mut ExtentTree<'_>,
+        fs: &mut Ext4FileSystem,
+        dev: &mut Jbd2Dev<MemBlockDev>,
+        depth: u16,
+        extents: [Ext4Extent; 2],
+    ) -> [AbsoluteBN; 2] {
         let index = |key, block: AbsoluteBN| Ext4ExtentIdx {
             ei_block: key,
             ei_leaf_lo: block.raw() as u32,
@@ -2322,6 +2325,69 @@ mod tests {
             eh_entries: count,
             ..Ext4ExtentHeader::new()
         };
+        let leaves = [fs.alloc_block(dev).unwrap(), fs.alloc_block(dev).unwrap()];
+        let mut branches = Vec::with_capacity(2);
+        for (block, extent) in leaves.into_iter().zip(extents) {
+            let leaf = ExtentNode::Leaf {
+                header: header(0, 1),
+                entries: vec![extent],
+            };
+            tree.write_node_to_block(dev, block, &leaf).unwrap();
+            let mut link = index(extent.ee_block, block);
+            // Each intermediate index has a single child, so the left leaf
+            // inherits the right branch's key from the root.
+            for level in 1..depth {
+                let parent = fs.alloc_block(dev).unwrap();
+                let node = ExtentNode::Index {
+                    header: header(level, 1),
+                    entries: vec![link],
+                };
+                tree.write_node_to_block(dev, parent, &node).unwrap();
+                link = index(extent.ee_block, parent);
+            }
+            branches.push(link);
+        }
+        tree.store_root_to_inode(&ExtentNode::Index {
+            header: header(depth, 2),
+            entries: branches,
+        })
+        .unwrap();
+        leaves
+    }
+
+    #[test]
+    fn prepend_without_split_persists_the_external_index_key() {
+        let (mut dev, mut fs) = setup_fs(16 * 1024);
+        let ino = InodeNumber::new(12).unwrap();
+        let mut inode = new_extent_inode();
+        let mut tree = ExtentTree::with_filesystem(&mut inode, &fs, ino);
+        let [left, right, prefix] = [4, 10, 0].map(|key| {
+            let data = alloc_contiguous(&mut fs, &mut dev, 2);
+            Ext4Extent::new(key, data.raw(), 2)
+        });
+        install_two_leaf_root(&mut tree, &mut fs, &mut dev, 2, [left, right]);
+        let free = fs.superblock.free_blocks_count();
+        tree.insert_extent(&mut fs, prefix, &mut dev).unwrap();
+        assert_eq!(fs.superblock.free_blocks_count(), free);
+
+        // Reload through both parent links. A stale intermediate key of 4
+        // would reject the new prefix and the previously readable left leaf.
+        let mut reloaded = ExtentTree::with_filesystem(&mut inode, &fs, ino);
+        assert_eq!(reloaded.find_extent(&mut dev, 0), Ok(Some(prefix)));
+        assert_eq!(
+            reloaded.map_block(&mut dev, 2),
+            Ok(ExtentBlockMapping::Hole)
+        );
+        assert_eq!(
+            reloaded.all_extents(&mut dev).unwrap(),
+            [prefix, left, right]
+        );
+    }
+
+    #[test]
+    fn insertion_respects_sibling_and_inherited_limits_before_writeback() {
+        let (mut dev, mut fs) = setup_fs(16 * 1024);
+        let ino = InodeNumber::new(12).unwrap();
         let leaf_bytes = |dev: &mut Jbd2Dev<MemBlockDev>, block| {
             dev.read_block(block).unwrap();
             dev.buffer().to_vec()
@@ -2331,37 +2397,17 @@ mod tests {
             let left = alloc_contiguous(&mut fs, &mut dev, 4);
             let right = alloc_contiguous(&mut fs, &mut dev, 2);
             let candidate = alloc_contiguous(&mut fs, &mut dev, 3);
-            let leaves = [
-                fs.alloc_block(&mut dev).unwrap(),
-                fs.alloc_block(&mut dev).unwrap(),
-            ];
             let mut tree = ExtentTree::with_filesystem(&mut inode, &fs, ino);
-            let mut branches = Vec::new();
-            for (block, key, data, len) in [(leaves[0], 0, left, 4), (leaves[1], 10, right, 2)] {
-                let leaf = ExtentNode::Leaf {
-                    header: header(0, 1),
-                    entries: vec![Ext4Extent::new(key, data.raw(), len)],
-                };
-                tree.write_node_to_block(&mut dev, block, &leaf).unwrap();
-                let mut link = index(key, block);
-                if depth == 2 {
-                    // The sole child has no next key here and must inherit 10
-                    // from the root when descending through the left branch.
-                    let parent = fs.alloc_block(&mut dev).unwrap();
-                    let node = ExtentNode::Index {
-                        header: header(1, 1),
-                        entries: vec![link],
-                    };
-                    tree.write_node_to_block(&mut dev, parent, &node).unwrap();
-                    link = index(key, parent);
-                }
-                branches.push(link);
-            }
-            tree.store_root_to_inode(&ExtentNode::Index {
-                header: header(depth, 2),
-                entries: branches,
-            })
-            .unwrap();
+            let leaves = install_two_leaf_root(
+                &mut tree,
+                &mut fs,
+                &mut dev,
+                depth,
+                [
+                    Ext4Extent::new(0, left.raw(), 4),
+                    Ext4Extent::new(10, right.raw(), 2),
+                ],
+            );
 
             let before = inode_bytes(tree.inode);
             let blocks = leaves.map(|block| leaf_bytes(&mut dev, block));
