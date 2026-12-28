@@ -96,9 +96,9 @@ def run_guest(vm_id):
 
 
 def remove_guest(vm_id):
-    status, _ = probe.request("POST", "/api/vms/%d/stop" % vm_id)
+    status, _, detail = probe.request("POST", "/api/vms/%d/stop" % vm_id, with_detail=True)
     probe.expect_status("stop default guest", status, 200)
-    probe.check("stopped guest state", probe.vm_detail(vm_id, "stopped guest")["status"], "stopped")
+    probe.check("stopped guest state", detail["status"], "stopped")
     status, _ = probe.request("DELETE", "/api/vms/%d" % vm_id)
     probe.expect_status("delete default guest", status, 204)
     probe.poll_consoles_for("deleted guest lane", ["axvisor"], time.monotonic() + 10)

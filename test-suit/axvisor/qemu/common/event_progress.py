@@ -81,7 +81,7 @@ def wait_state(request, vm_id, expected, deadline, websocket=None, read_frame=No
 
 
 def advance(request, open_events, read_frame, method, path, *args,
-            budget, **kwargs):
+            budget, with_detail=False, **kwargs):
     """Subscribe before the action, with one owner and one bounded lifetime.
 
     Keep explicit event-contract assertions on their own subscription. This
@@ -89,7 +89,8 @@ def advance(request, open_events, read_frame, method, path, *args,
     """
     target = lifecycle_target(method, path)
     if target is None:
-        return request(method, path, *args, **kwargs)
+        result = request(method, path, *args, **kwargs)
+        return (*result, None) if with_detail else result
     deadline = time.monotonic() + budget
     websocket = open_events()
     try:
@@ -98,6 +99,7 @@ def advance(request, open_events, read_frame, method, path, *args,
             raise AssertionError("expected initial event snapshot, got %r" % snapshot)
         result = request(method, path, *args, **kwargs)
         status, body = result
+        detail = None
         if 200 <= status < 300:
             vm_id, expected = target
             if vm_id is None:
@@ -106,10 +108,12 @@ def advance(request, open_events, read_frame, method, path, *args,
                 vm_id = body["id"]
             # Completion-awaited HTTP routes have their own request timeout.
             # Preserve the separate postcondition budget used by the probes.
-            wait_state(
+            detail = wait_state(
                 request, vm_id, expected, time.monotonic() + budget,
                 websocket, read_frame,
             )
-        return result
+        # Return the just-verified observation explicitly, never as a cache:
+        # another action can invalidate both status and per-run counters.
+        return (*result, detail) if with_detail else result
     finally:
         websocket.close()

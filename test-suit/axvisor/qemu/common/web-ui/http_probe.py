@@ -55,23 +55,19 @@ Environment (set by the generic runner):
     AXVISOR_HTTP_REQUEST_TIMEOUT seconds per HTTP request
 """
 
-import base64
 import json
-import runpy
-from pathlib import Path
 import os
+from pathlib import Path
 import re
 import select
-import socket
-import struct
+import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 
-EVENT_PROGRESS = runpy.run_path(str(
-    Path(__file__).resolve().parents[2] / "common/event_progress.py"
-))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from http_client import HttpClient
+import websocket_client
+import web_contract
+import event_progress
 
 BASE = os.environ.get("AXVISOR_HTTP_BASE", "http://127.0.0.1:8080").rstrip("/")
 CONNECT_TIMEOUT = float(os.environ.get("AXVISOR_HTTP_CONNECT_TIMEOUT", "120"))
@@ -79,7 +75,7 @@ REQUEST_TIMEOUT = float(os.environ.get("AXVISOR_HTTP_REQUEST_TIMEOUT", "5"))
 # Deadline for VM state transitions (guest entry, delete): well below the case
 # `timeout` so a stuck transition fails on the probe, not on QEMU.
 POLL_DEADLINE = 120.0
-POLL_INTERVAL = EVENT_PROGRESS["RECHECK_INTERVAL"]
+POLL_INTERVAL = event_progress.RECHECK_INTERVAL
 # The event watcher samples the registry every 250ms, so a frame takes a moment.
 EVENT_TIMEOUT = 60.0
 # The guest fixture boots a Linux kernel and a BusyBox initramfs; its shell
@@ -110,12 +106,6 @@ GUEST_BARRIER_RESULT = b"110889"
 # indexed at build time and created on the first HTTP start request.
 DEFAULT_VM_ID = int(os.environ.get("AXVISOR_HTTP_VM_ID", "1"))
 DEFAULT_VM_ROUTE = "vm-%d" % DEFAULT_VM_ID
-# The one path the bundle has to carry: `GET /api/manifest` is the bootstrap, and
-# it cannot come from the manifest itself. Every other path the dashboard calls
-# is read out of that response, so this is the whole list by design — a bundle
-# that does not carry it cannot learn anything else.
-BUNDLE_ENDPOINTS = (b"/api/manifest",)
-
 # The operations each panel declares, as the dashboard relies on them: the shell
 # opens a panel per kind, the VM panel drives the whole lifecycle and the pool,
 # the console panel lists lanes and streams one, and the management panel streams
@@ -154,75 +144,25 @@ MANIFEST_ROOTS = {
     "console": "/api/consoles",
     "shell": "/ws",
 }
-IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 
-# How the emitted bundle names the assets it needs. vite lists the chunks in the
-# preload map as bare `assets/<name>` entries, and imports the panel chunks by
-# relative name (`import("./chunk.js")`), so both forms have to be followed —
-# following only the shell would miss every lazily loaded panel.
-ASSET_REFERENCE_PATTERNS = (
-    re.compile(rb"/?assets/([A-Za-z0-9._-]+)"),
-    re.compile(rb"""import\(\s*["']\./([A-Za-z0-9._-]+)["']\s*\)"""),
-)
+HTTP = HttpClient(BASE, REQUEST_TIMEOUT)
 
 
-def asset_references(payload):
-    """Every asset path `payload` refers to, as absolute `/assets/...` paths."""
-    found = set()
-    for pattern in ASSET_REFERENCE_PATTERNS:
-        found.update(b"/assets/" + name for name in pattern.findall(payload))
-    return found
 
 
 def _request(method, path, body=None):
-    """One HTTP request; returns (status, parsed JSON or None).
-
-    The control plane has no authentication, so no request carries an
-    Authorization header. A non-2xx response is not an error here — the caller
-    asserts the status. A transport error (the single-threaded server is busy
-    building a VM) raises RuntimeError for the caller to retry or verify.
-    """
-    headers = {}
-    data = None
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-        data = body.encode("utf-8")
-    req = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-            status = resp.status
-            raw = resp.read()
-    except urllib.error.HTTPError as err:
-        status = err.code
-        raw = err.read()
-    except urllib.error.URLError as err:
-        raise RuntimeError("request %s %s failed: %s" % (method, path, err.reason))
-    except OSError as err:
-        # `resp.read()` raises a bare socket timeout that the URLError handler
-        # does not wrap (QEMU hostfwd accepts before the in-guest server binds).
-        raise RuntimeError("request %s %s failed: %s" % (method, path, err))
-    if not raw:
-        return status, None
-    return status, json.loads(raw.decode("utf-8"))
+    return HTTP.json(method, path, body)
 
 
-def request(method, path, body=None):
-    return EVENT_PROGRESS["advance"](
+def request(method, path, body=None, *, with_detail=False):
+    return event_progress.advance(
         _request, lambda: expect_upgrade("/ws/events", 101),
-        receive_text, method, path, body, budget=POLL_DEADLINE,
+        receive_text, method, path, body, budget=POLL_DEADLINE, with_detail=with_detail,
     )
 
 
 def get(path, label):
-    """One GET, retried until the deadline (the server blocks while creating)."""
-    start = time.monotonic()
-    while True:
-        try:
-            return request("GET", path)
-        except RuntimeError as error:
-            if time.monotonic() - start > POLL_DEADLINE:
-                raise AssertionError("%s: %s (and it never recovered)" % (label, error))
-            time.sleep(POLL_INTERVAL)
+    return HTTP.get(path, label, POLL_DEADLINE, POLL_INTERVAL)
 
 
 def check(label, actual, expected):
@@ -238,170 +178,25 @@ def expect_status(label, actual, expected):
 
 
 def poll_ready():
-    """Poll `GET /api/vms` until it answers 200 or the connect deadline passes."""
-    start = time.monotonic()
-    while True:
-        if time.monotonic() - start > CONNECT_TIMEOUT:
-            raise AssertionError(
-                "guest management HTTP server never became reachable within %.0fs"
-                % CONNECT_TIMEOUT
-            )
-        try:
-            status, _ = request("GET", "/api/vms")
-            if status == 200:
-                print("  web-ui probe: guest management HTTP server reachable")
-                return
-        except RuntimeError:
-            pass
-        time.sleep(POLL_INTERVAL)
+    HTTP.poll_ready("/api/vms", CONNECT_TIMEOUT, POLL_INTERVAL)
+    print("  web-ui probe: guest management HTTP server reachable")
 
 
-def raw_get(path):
-    """GET without JSON parsing; returns (status, headers, body).
-
-    The dashboard serves HTML and JavaScript and its response headers are part
-    of the contract, so this bypasses the JSON helper. Header names are
-    lowercased because HTTP header names are case-insensitive.
-    """
-    req = urllib.request.Request(BASE + path, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-            return (
-                resp.status,
-                {name.lower(): value for name, value in resp.headers.items()},
-                resp.read(),
-            )
-    except urllib.error.HTTPError as err:
-        return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
-    except (urllib.error.URLError, OSError) as err:
-        raise RuntimeError("GET %s failed: %s" % (path, err))
 
 
-class WebSocket:
-    """Minimal RFC 6455 client for the in-guest socket checks."""
-
-    def __init__(self, stream, buffered):
-        self.stream = stream
-        self.buffered = buffered
-
-    def recv_exact(self, length, deadline=None):
-        timeout = self.stream.gettimeout()
-        try:
-            while len(self.buffered) < length:
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("WebSocket frame deadline expired")
-                    self.stream.settimeout(remaining if timeout is None else min(timeout, remaining))
-                chunk = self.stream.recv(length - len(self.buffered))
-                if not chunk:
-                    raise AssertionError("WebSocket closed while receiving a frame")
-                self.buffered += chunk
-        finally:
-            if deadline is not None:
-                self.stream.settimeout(timeout)
-        output = self.buffered[:length]
-        self.buffered = self.buffered[length:]
-        return output
-
-    def recv_frame(self, deadline=None):
-        consumed = []
-
-        def take(length):
-            chunk = self.recv_exact(length, deadline)
-            consumed.append(chunk)
-            return chunk
-
-        try:
-            first, second = take(2)
-            opcode = first & 0x0F
-            length = second & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", take(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", take(8))[0]
-            if second & 0x80:
-                mask = take(4)
-                payload = bytes(
-                    byte ^ mask[index % 4]
-                    for index, byte in enumerate(take(length))
-                )
-            else:
-                payload = take(length)
-            return opcode, payload
-        except TimeoutError:
-            # A short event wait may expire inside a frame. Restore its prefix
-            # so the next read resumes this frame, not a payload as a header.
-            self.buffered = b"".join(consumed) + self.buffered
-            raise
-
-    def send_binary(self, payload):
-        mask = os.urandom(4)
-        length = len(payload)
-        if length < 126:
-            header = bytes([0x82, 0x80 | length])
-        elif length <= 0xFFFF:
-            header = bytes([0x82, 0x80 | 126]) + struct.pack("!H", length)
-        else:
-            header = bytes([0x82, 0x80 | 127]) + struct.pack("!Q", length)
-        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        self.stream.sendall(header + mask + masked)
-
-    def close(self):
-        self.stream.close()
 
 
-def open_websocket(path):
-    parsed = urllib.parse.urlsplit(BASE)
-    host = parsed.hostname
-    port = parsed.port or 80
-    authority = "%s:%d" % (host, port)
-    key = base64.b64encode(os.urandom(16)).decode("ascii")
-    stream = socket.create_connection((host, port), timeout=REQUEST_TIMEOUT)
-    stream.settimeout(REQUEST_TIMEOUT)
-    handshake = (
-        "GET %s HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "Origin: %s\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Version: 13\r\n"
-        "Sec-WebSocket-Key: %s\r\n\r\n"
-    ) % (path, authority, BASE, key)
-    stream.sendall(handshake.encode("ascii"))
-    response = b""
-    while b"\r\n\r\n" not in response:
-        chunk = stream.recv(4096)
-        if not chunk:
-            raise AssertionError("HTTP server closed during WebSocket upgrade")
-        response += chunk
-    response_head, buffered = response.split(b"\r\n\r\n", 1)
-    return WebSocket(stream, buffered), response_head
 
 
-def expect_upgrade(path, expected):
-    websocket, response = open_websocket(path)
-    if not response.startswith(("HTTP/1.1 %d" % expected).encode("ascii")):
-        websocket.close()
-        raise AssertionError("%s upgrade returned %r" % (path, response))
-    return websocket
+def open_websocket(path, origin=None):
+    return websocket_client.open_websocket(BASE, path, REQUEST_TIMEOUT, origin)
 
 
-def receive_text(websocket, deadline):
-    """One Text frame (the event channel sends JSON texts and nothing else)."""
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("no event frame arrived before the deadline")
-        if not websocket.buffered:
-            ready, _, _ = select.select([websocket.stream], [], [], remaining)
-            if not ready:
-                raise TimeoutError("no event frame arrived before the deadline")
-        opcode, payload = websocket.recv_frame(deadline)
-        if opcode == 1:
-            return json.loads(payload.decode("utf-8"))
-        if opcode == 8:
-            raise AssertionError("the event socket closed before the frame arrived")
+def expect_upgrade(path, expected, origin=None):
+    return websocket_client.expect_upgrade(BASE, path, expected, REQUEST_TIMEOUT, origin)
+
+
+receive_text = websocket_client.receive_text
 
 
 def expect_event(websocket, expected_type, vm_id, deadline, label):
@@ -451,7 +246,7 @@ def receive_until(websocket, marker, timeout=REQUEST_TIMEOUT):
     while marker not in output:
         if time.monotonic() >= deadline:
             raise AssertionError("WebSocket output did not contain %r" % marker)
-        opcode, payload = websocket.recv_frame()
+        opcode, payload = websocket.recv_frame(deadline)
         if opcode in (1, 2):
             output += payload
             continue
@@ -582,140 +377,14 @@ def vm_detail(vm_id, label):
 
 
 def check_dashboard():
-    """The dashboard shell, its hashed assets, the headers, and the bundle wiring."""
-    status, headers, page = raw_get("/")
-    expect_status("GET /", status, 200)
-    for marker in (b'<div id="root">', "<title>AxVisor 管理台</title>".encode("utf-8")):
-        if marker not in page:
-            raise AssertionError("dashboard shell is missing %r" % marker)
-    if "text/html" not in headers.get("content-type", ""):
-        raise AssertionError("GET / served %r" % headers.get("content-type"))
-    if headers.get("cache-control") != "no-cache":
-        raise AssertionError("GET / Cache-Control=%r" % headers.get("cache-control"))
-    if headers.get("x-content-type-options") != "nosniff":
-        raise AssertionError("GET / is missing nosniff")
-    csp = headers.get("content-security-policy", "")
-    if "default-src 'self'" not in csp or "frame-ancestors 'none'" not in csp:
-        raise AssertionError("GET / Content-Security-Policy=%r" % csp)
-
-    # Every asset the shell references must resolve, and so must every chunk
-    # those assets lazily import: the panels are separate chunks, so the entry
-    # only carries their URLs. A missing chunk would break the dashboard at the
-    # moment a user opens its panel, which is exactly what this crawl prevents.
-    fetched = {}
-    pending = asset_references(page)
-    if not pending:
-        raise AssertionError("dashboard shell references no assets")
-    while pending:
-        path = pending.pop().decode("utf-8")
-        if path in fetched:
-            continue
-        status, headers, payload = raw_get(path)
-        expect_status("GET %s" % path, status, 200)
-        if not payload:
-            raise AssertionError("%s served an empty body" % path)
-        if headers.get("cache-control") != IMMUTABLE_CACHE:
-            raise AssertionError("%s Cache-Control=%r" % (path, headers.get("cache-control")))
-        if headers.get("x-content-type-options") != "nosniff":
-            raise AssertionError("%s is missing nosniff" % path)
-        content_type = headers.get("content-type", "")
-        if path.endswith(".js"):
-            if "javascript" not in content_type:
-                raise AssertionError("%s served as %r" % (path, content_type))
-        elif path.endswith(".css") and "css" not in content_type:
-            raise AssertionError("%s served as %r" % (path, content_type))
-        fetched[path] = headers
-        for reference in asset_references(payload):
-            if reference not in fetched:
-                pending.add(reference)
-    scripts = sorted(path for path in fetched if path.endswith(".js"))
-    stylesheets = sorted(path for path in fetched if path.endswith(".css"))
-    # The panels are lazily imported chunks, so the graph always holds more than
-    # the shell script, and it always holds the stylesheet that comes with the
-    # terminal chunk. A graph without them means the crawl stopped following the
-    # bundle's references: the check would keep passing while covering almost
-    # nothing, which is worse than failing.
-    if len(scripts) < 2:
-        raise AssertionError(
-            "the shell is the only script in the asset graph: %r" % (scripts,)
-        )
-    if not stylesheets:
-        raise AssertionError("the asset graph carries no stylesheet")
-    print("  web-ui probe: asset graph resolved -> %d files" % len(fetched))
-    for path in sorted(fetched):
-        print("  web-ui probe:   asset %s" % path)
-
-    # No SPA catch-all: an unknown path keeps the router's 404, and the asset
-    # table is exact rather than a directory listing.
-    status, _, _ = raw_get("/no-such-dashboard-page")
-    expect_status("GET /no-such-dashboard-page", status, 404)
-    status, _, _ = raw_get("/assets/no-such-asset.js")
-    expect_status("GET /assets/no-such-asset.js", status, 404)
-
-    # The served bundle must be the one wired to this contract. What the UI is
-    # wired to is now the manifest, so the bundle only has to carry the bootstrap
-    # path; the operations themselves are checked against the declaration above,
-    # which is where they are actually read from. The path has to appear as a
-    # quoted literal: a substring match would also accept a longer path that
-    # happens to start with it, and the point is that this bundle carries it.
-    union = b"".join(raw_get(path)[2] for path in scripts)
-    missing = [
-        path
-        for path in BUNDLE_ENDPOINTS
-        if b'"%s"' % path not in union and b"'%s'" % path not in union
-    ]
-    if missing:
-        raise AssertionError("the served bundle is missing %r" % (missing,))
-    print("  web-ui probe: bundle carries the bootstrap path")
+    web_contract.check_dashboard(HTTP, 'web-ui probe')
 
 
-def request_status(method, path):
-    """One request, returning only the status.
 
-    The link check asks whether a route answers the method it declares, so the
-    body is not parsed: an empty `POST` body is refused by the JSON extractor
-    with a plain-text 4xx, which is still a registered route answering. Transport
-    errors are retried while the guest server is busy.
-    """
-    deadline = time.monotonic() + POLL_DEADLINE
-    while True:
-        request = urllib.request.Request(BASE + path, method=method)
-        try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                return response.status
-        except urllib.error.HTTPError as error:
-            return error.code
-        except (OSError, urllib.error.URLError) as error:
-            if time.monotonic() > deadline:
-                raise AssertionError("%s %s never answered: %s" % (method, path, error))
-            time.sleep(POLL_INTERVAL)
 
 
 def check_manifest_links(panels):
-    """Assert every declared link is served, not merely declared.
-
-    A link whose method its route does not implement answers 405, so calling
-    each declared link is what makes the declaration falsifiable. `{id}` is
-    filled with a VM id this probe never creates and `{endpoint}` with the
-    management lane, so every call stays side-effect free.
-    """
-    calls = 0
-    for panel in panels:
-        links = panel.get("links")
-        if not isinstance(links, list) or not links:
-            raise AssertionError("manifest panel %r declared no links" % (panel,))
-        for link in links:
-            if not link.get("name") or not link.get("verb"):
-                raise AssertionError("manifest link had no name/verb: %r" % (link,))
-            path = link["href"].replace("{id}", "4242").replace("{endpoint}", "axvisor")
-            status = request_status(link["method"], path)
-            if status == 405:
-                raise AssertionError(
-                    "%s link %s %s is declared but not served"
-                    % (panel.get("kind"), link["method"], path)
-                )
-            calls += 1
-    print("  web ui probe: manifest links all served (%d)" % calls)
+    web_contract.check_manifest_links(HTTP, panels, 'web-ui probe', POLL_DEADLINE, POLL_INTERVAL)
 
 
 def check_manifest():
@@ -797,7 +466,7 @@ def check_lifecycle(events):
     """Drive the registry the dashboard renders, watching the event channel."""
     # The registry is empty at boot. A start request resolves the builtin
     # catalog, creates VM[1], and starts it in one operation.
-    status, body = request("POST", "/api/vms/%d/start" % DEFAULT_VM_ID)
+    status, body = _request("POST", "/api/vms/%d/start" % DEFAULT_VM_ID)
     expect_status(f"POST /api/vms/{DEFAULT_VM_ID}/start (lazy builtin)", status, 200)
     if body.get("ok") is not True:
         raise AssertionError("start returned %r" % (body,))
@@ -808,8 +477,8 @@ def check_lifecycle(events):
     expect_started_event(events, DEFAULT_VM_ID, time.monotonic() + EVENT_TIMEOUT)
 
     deadline = time.monotonic() + POLL_DEADLINE
+    detail = event_progress.wait_state(_request, DEFAULT_VM_ID, "running", deadline)
     while True:
-        detail = vm_detail(DEFAULT_VM_ID, f"GET /api/vms/{DEFAULT_VM_ID} (waiting for guest entry)")
         if (detail.get("guest_entry_count") or 0) >= 1 and detail.get("status") == "running":
             print(
                 f"  web-ui probe: VM[{DEFAULT_VM_ID}] running, guest_entry_count=%d"
@@ -819,6 +488,7 @@ def check_lifecycle(events):
         if time.monotonic() >= deadline:
             raise AssertionError(f"VM[{DEFAULT_VM_ID}] never entered the guest: %r" % (detail,))
         time.sleep(POLL_INTERVAL)
+        detail = vm_detail(DEFAULT_VM_ID, f"GET /api/vms/{DEFAULT_VM_ID} (waiting for guest entry)")
 
     # Attach after lazy creation. The route did not exist in the initial
     # console list, and now appears with the configured guest name.
@@ -898,17 +568,16 @@ def check_lifecycle(events):
     # `stop` settles the guest but keeps it registered, so its console lane stays
     # in place and input is still routed -- and still rejected. This proves the
     # rejection notice is re-armed after a successful guest session.
-    status, body = request("POST", "/api/vms/%d/stop" % DEFAULT_VM_ID)
+    status, body = _request("POST", "/api/vms/%d/stop" % DEFAULT_VM_ID)
     expect_status(f"POST /api/vms/{DEFAULT_VM_ID}/stop", status, 200)
-    deadline = time.monotonic() + POLL_DEADLINE
-    while True:
-        detail = vm_detail(DEFAULT_VM_ID, f"GET /api/vms/{DEFAULT_VM_ID} (waiting for stop)")
-        if detail.get("status") == "stopped":
-            print(f"  web-ui probe: VM[{DEFAULT_VM_ID}] stopped, console lane kept")
-            break
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"VM[{DEFAULT_VM_ID}] never stopped: %r" % (detail,))
-        time.sleep(POLL_INTERVAL)
+    # This stream was subscribed before every action. Reuse it for the stop
+    # wakeup without consuming any later create/remove contract evidence.
+    detail = event_progress.wait_state(
+        _request, DEFAULT_VM_ID, "stopped", time.monotonic() + POLL_DEADLINE,
+        events, receive_text,
+    )
+    check("stopped guest state", detail["status"], "stopped")
+    print(f"  web-ui probe: VM[{DEFAULT_VM_ID}] stopped, console lane kept")
     guest.send_binary(b"x")
     receive_output_until(
         guest,
@@ -925,11 +594,12 @@ def check_lifecycle(events):
         time.monotonic() + POLL_DEADLINE,
     )
 
-    status, _ = request("DELETE", "/api/vms/%d" % DEFAULT_VM_ID)
+    status, _ = _request("DELETE", "/api/vms/%d" % DEFAULT_VM_ID)
     expect_status(f"DELETE /api/vms/{DEFAULT_VM_ID}", status, 204)
     expect_event(
         events, "removed", DEFAULT_VM_ID, time.monotonic() + EVENT_TIMEOUT, "close event frame"
     )
+    event_progress.wait_state(_request, DEFAULT_VM_ID, None, time.monotonic() + POLL_DEADLINE)
     poll_consoles_for(
         "GET /api/consoles (guest closed)", ["axvisor"], time.monotonic() + POLL_DEADLINE
     )
@@ -941,7 +611,7 @@ def check_recreate(events):
     # The build rewrites managed image paths when it packages the guest. Read
     # the resulting candidate from the control plane instead of sending the
     # source fixture's `${workspace}` path back to the hypervisor.
-    status, pool = request("GET", "/api/vms/pool")
+    status, pool = _request("GET", "/api/vms/pool")
     expect_status("GET /api/vms/pool (recreate source)", status, 200)
     builtin = pool.get("builtin")
     if not isinstance(builtin, list):
@@ -952,7 +622,7 @@ def check_recreate(events):
     vm_config = candidates[0].get("toml")
     if not isinstance(vm_config, str) or not vm_config:
         raise AssertionError("pool candidate did not contain TOML: %r" % candidates[0])
-    status, body = request(
+    status, body = _request(
         "POST", "/api/vms/create", json.dumps({"toml": vm_config})
     )
     expect_status("POST /api/vms/create", status, 200)
@@ -960,13 +630,15 @@ def check_recreate(events):
     expect_event(
         events, "created", DEFAULT_VM_ID, time.monotonic() + EVENT_TIMEOUT, "create event frame"
     )
+    event_progress.wait_state(_request, DEFAULT_VM_ID, "ready", time.monotonic() + POLL_DEADLINE)
     poll_consoles_for(
         "GET /api/consoles (guest recreated)",
         ["axvisor", DEFAULT_VM_ROUTE],
         time.monotonic() + POLL_DEADLINE,
     )
-    status, _ = request("DELETE", "/api/vms/%d" % DEFAULT_VM_ID)
+    status, _ = _request("DELETE", "/api/vms/%d" % DEFAULT_VM_ID)
     expect_status(f"DELETE /api/vms/{DEFAULT_VM_ID} (cleanup)", status, 204)
+    event_progress.wait_state(_request, DEFAULT_VM_ID, None, time.monotonic() + POLL_DEADLINE)
 
 
 def main():

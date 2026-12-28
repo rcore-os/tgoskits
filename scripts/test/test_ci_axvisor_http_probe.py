@@ -1,75 +1,59 @@
 #!/usr/bin/env python3
 """Exercise the CI event reader with real sockets and controlled frame delivery."""
 
-import importlib.util
 import json
 import socket
+import struct
+import sys
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
-PROBE_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "test-suit/axvisor/qemu/aarch64/general/probes/pool.py"
-)
-SPEC = importlib.util.spec_from_file_location("pool_http_probe", PROBE_PATH)
-probe = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(probe)
-
-WEB_SPEC = importlib.util.spec_from_file_location(
-    "dashboard_http_probe",
-    Path(__file__).resolve().parents[2] / "test-suit/axvisor/qemu/common/web-ui/http_probe.py",
-)
-dashboard = importlib.util.module_from_spec(WEB_SPEC)
-WEB_SPEC.loader.exec_module(dashboard)
-
-CONTROL_SPEC = importlib.util.spec_from_file_location(
-    "control_plane_http_probe",
-    Path(__file__).resolve().parents[2]
-    / "test-suit/axvisor/qemu/aarch64/http-control-plane/control-plane/http_probe.py",
-)
-control = importlib.util.module_from_spec(CONTROL_SPEC)
-CONTROL_SPEC.loader.exec_module(control)
+sys.path.insert(0, str(
+    Path(__file__).resolve().parents[2] / "test-suit/axvisor/qemu/common"
+))
+import event_progress as progress
+import websocket_client as websocket
+from http_client import HttpClient
 
 
 def text_frame(body):
     payload = json.dumps(body).encode("utf-8")
-    return bytes([0x81, len(payload)]) + payload
+    if len(payload) < 126:
+        header = bytes([0x81, len(payload)])
+    elif len(payload) <= 0xFFFF:
+        header = b"\x81\x7e" + struct.pack("!H", len(payload))
+    else:
+        header = b"\x81\x7f" + struct.pack("!Q", len(payload))
+    return header + payload
 
 
 class EventReaderTests(unittest.TestCase):
-    def test_partial_frame_can_resume_after_a_short_read_deadline(self):
-        expected = {"type": "status", "id": 7, "status": "running"}
-        frame = text_frame(expected)
-        for module, reader in (
-            (probe, probe.read_json_frame),
-            (dashboard, dashboard.receive_text),
-        ):
-            for split in (1, 2, len(frame) - 1):
-                with self.subTest(module=module.__name__, split=split):
+    def test_partial_frame_resumes_without_losing_the_next_frame(self):
+        for size in (0, 126, 65536):
+            expected = {"type": "status", "id": 7, "padding": "x" * size}
+            frame = text_frame(expected)
+            for split in (1, 2, 3, len(frame) - 1):
+                with self.subTest(size=size, split=split):
                     client, server = self.socket_pair()
-                    websocket = module.WebSocket(client, frame[:split])
+                    stream = websocket.WebSocket(client, frame[:split])
                     with self.assertRaises(TimeoutError):
-                        reader(websocket, time.monotonic() + 0.01)
-                    server.sendall(frame[split:] + frame)
+                        websocket.receive_text(stream, time.monotonic() + 0.01)
+                    # Preload the suffix: large frames must not deadlock a
+                    # blocking socketpair write before the reader starts.
+                    if size <= 126:
+                        server.sendall(frame[split:] + frame)
+                    else:
+                        stream.buffered += frame[split:] + frame
                     for _ in range(2):
                         self.assertEqual(
-                            reader(websocket, time.monotonic() + 0.1), expected
+                            websocket.receive_text(stream, time.monotonic() + 1), expected
                         )
-
-    def test_dashboard_consumes_buffered_snapshot_and_bounds_partial_frames(self):
-        client, _server = self.socket_pair()
-        snapshot = {"type": "snapshot", "vms": []}
-        stream = dashboard.WebSocket(client, text_frame(snapshot) + b"\x81")
-        self.assertEqual(dashboard.receive_text(stream, time.monotonic() + 0.05), snapshot)
-        client.settimeout(10)
-        started = time.monotonic()
-        with self.assertRaises((AssertionError, TimeoutError)):
-            dashboard.receive_text(stream, started + 0.05)
-        self.assertLess(time.monotonic() - started, 1)
 
     def socket_pair(self):
         client, server = socket.socketpair()
@@ -88,27 +72,17 @@ class EventReaderTests(unittest.TestCase):
             + text_frame(snapshot)
             + text_frame(event)
         )
-        with patch.object(probe.socket, "create_connection", return_value=client):
-            websocket = probe.open_websocket("/ws/events")
+        with patch.object(websocket.socket, "create_connection", return_value=client):
+            stream = websocket.expect_upgrade("http://127.0.0.1:8080", "/ws/events", 101, 0.5)
+        self.addCleanup(stream.close)
 
         for expected in (snapshot, event):
             self.assertEqual(
-                probe.read_json_frame(websocket, time.monotonic() + 0.05),
+                websocket.receive_text(stream, time.monotonic() + 0.05),
                 expected,
             )
 
-    def test_reads_frames_split_between_buffer_and_socket(self):
-        expected = {"type": "removed", "id": 7}
-        frame = text_frame(expected)
-        for split in (0, 1, 2, len(frame) - 1):
-            with self.subTest(split=split):
-                client, server = self.socket_pair()
-                server.sendall(frame[split:])
-                websocket = probe.WebSocket(client, frame[:split])
-                self.assertEqual(
-                    probe.read_json_frame(websocket, time.monotonic() + 1),
-                    expected,
-                )
+
 
     def test_incomplete_frames_report_the_read_deadline(self):
         frame = text_frame({"type": "snapshot", "vms": []})
@@ -117,12 +91,43 @@ class EventReaderTests(unittest.TestCase):
                 client, server = self.socket_pair()
                 if prefix:
                     server.sendall(prefix)
-                websocket = probe.WebSocket(client, b"")
+                stream = websocket.WebSocket(client, b"")
+                client.settimeout(10)
+                started = time.monotonic()
                 with self.assertRaisesRegex(TimeoutError, "WebSocket frame"):
-                    probe.read_json_frame(websocket, time.monotonic() + 0.05)
+                    websocket.receive_text(stream, started + 0.05)
+                self.assertLess(time.monotonic() - started, 1)
+
+    def test_upgrade_preserves_origin_and_non_switching_statuses(self):
+        for status in (403, 404, 409):
+            with self.subTest(status=status):
+                client, server = self.socket_pair()
+                server.sendall(("HTTP/1.1 %d Refused\r\nContent-Length: 0\r\n\r\n" % status).encode())
+                with patch.object(websocket.socket, "create_connection", return_value=client):
+                    stream = websocket.expect_upgrade(
+                        "http://127.0.0.1:8080", "/ws/axvisor", status, 0.5,
+                        origin="https://unrelated.example",
+                    )
+                self.addCleanup(stream.close)
+                request = server.recv(4096)
+                self.assertIn(b"GET /ws/axvisor HTTP/1.1\r\n", request)
+                self.assertIn(b"Origin: https://unrelated.example\r\n", request)
+                self.assertIn(b"Host: 127.0.0.1:8080\r\n", request)
+                stream.close()
+
+    def test_failed_upgrade_closes_its_socket(self):
+        for response in (b"", b"HTTP/1.1 403 Refused\r\n\r\n"):
+            with self.subTest(response=response):
+                client, server = self.socket_pair()
+                server.sendall(response)
+                server.shutdown(socket.SHUT_WR)
+                with patch.object(websocket.socket, "create_connection", return_value=client):
+                    with self.assertRaises(AssertionError):
+                        websocket.expect_upgrade("http://127.0.0.1:8080", "/ws/events", 101, 0.5)
+                self.assertEqual(client.fileno(), -1)
 
     def test_subscribes_before_action_and_only_matching_events_advance_rest(self):
-        advance = probe.EVENT_PROGRESS["advance"]
+        advance = progress.advance
         for expected, method, path, event, final in (
             ("running", "POST", "/api/vms/7/resume",
              {"type": "status", "id": 7, "status": "running"},
@@ -131,8 +136,8 @@ class EventReaderTests(unittest.TestCase):
              {"type": "removed", "id": 7}, (404, None)),
         ):
             with self.subTest(expected=expected):
-                websocket = SimpleNamespace(buffered=b"frames", close=Mock())
-                open_events = Mock(return_value=websocket)
+                stream = SimpleNamespace(buffered=b"frames", close=Mock())
+                open_events = Mock(return_value=stream)
                 frames = [
                     {"type": "snapshot", "vms": [{"id": 7, "status": "paused"}]},
                     {"type": event["type"], "id": 8, "status": "running"},
@@ -142,9 +147,9 @@ class EventReaderTests(unittest.TestCase):
                 subscribed = False
                 reads = 0
 
-                def read_frame(stream, deadline):
+                def read_frame(connection, deadline):
                     nonlocal subscribed
-                    self.assertIs(stream, websocket)
+                    self.assertIs(connection, stream)
                     frame = frames.pop(0)
                     if frame["type"] == "snapshot":
                         subscribed = True
@@ -172,52 +177,58 @@ class EventReaderTests(unittest.TestCase):
                 self.assertEqual(result[0], 204 if expected is None else 200)
                 self.assertEqual(reads, 2)
                 open_events.assert_called_once_with()
-                websocket.close.assert_called_once()
+                stream.close.assert_called_once()
 
-    def test_ready_rest_returns_without_waiting_for_an_event(self):
-        for module, client, opener, reader_name in (
-            (probe, probe.__dict__, "open_websocket", "read_json_frame"),
-            (dashboard, dashboard.__dict__, "expect_upgrade", "receive_text"),
-            (control, control.EVENT_CLIENT, "expect_upgrade", "receive_text"),
-        ):
-            with self.subTest(module=module.__name__):
-                websocket = SimpleNamespace(buffered=b"unused", close=Mock())
-                reader = Mock(return_value={"type": "snapshot", "vms": []})
-                request = Mock(side_effect=[
-                    (200, {"ok": True}), (200, {"status": "running"}),
-                ])
-                with (
-                    patch.dict(client, {
-                        opener: Mock(return_value=websocket), reader_name: reader,
-                    }),
-                    patch.object(module, "_request", request),
-                    patch.object(
-                        module.EVENT_PROGRESS["wait_state"].__globals__["time"],
-                        "sleep", side_effect=AssertionError("unnecessary wait"),
-                    ),
-                ):
-                    module.request("POST", "/api/vms/7/start")
-                reader.assert_called_once()
-                websocket.close.assert_called_once()
+    def test_ready_rest_returns_detail_without_waiting_or_reissuing_the_action(self):
+        stream = SimpleNamespace(buffered=b"unused", close=Mock())
+        reader = Mock(return_value={"type": "snapshot", "vms": []})
+        detail = {"status": "running", "guest_entry_count": 3}
+        now = 0.0
+
+        def respond(method, path):
+            nonlocal now
+            if method == "POST":
+                # A completion-awaited route may consume more than the event
+                # budget. Its later authoritative check gets its own budget.
+                now = 5.0
+                return 200, {"ok": True}
+            return 200, detail
+
+        request = Mock(side_effect=respond)
+        with patch.object(progress, "time", SimpleNamespace(
+            monotonic=lambda: now,
+            sleep=Mock(side_effect=AssertionError("unnecessary wait")),
+        )):
+            result = progress.advance(
+                request, lambda: stream, reader,
+                "POST", "/api/vms/7/start", budget=1, with_detail=True,
+            )
+        self.assertEqual(result, (200, {"ok": True}, detail))
+        self.assertEqual(request.call_args_list, [
+            unittest.mock.call("POST", "/api/vms/7/start"),
+            unittest.mock.call("GET", "/api/vms/7"),
+        ])
+        reader.assert_called_once()
+        stream.close.assert_called_once()
 
     def test_missing_or_stalled_notification_allows_authoritative_rest_resync(self):
         for prefix in (b"", b"\x81"):
             with self.subTest(prefix=prefix):
                 client, _server = self.socket_pair()
-                websocket = probe.WebSocket(client, prefix)
+                stream = websocket.WebSocket(client, prefix)
                 request = Mock(side_effect=[
                     (200, {"status": "paused"}), (200, {"status": "running"}),
                 ])
-                wait_state = probe.EVENT_PROGRESS["wait_state"]
+                wait_state = progress.wait_state
                 with patch.dict(wait_state.__globals__, {"EVENT_RESYNC_INTERVAL": 0.01}):
                     body = wait_state(
                         request, 7, "running", time.monotonic() + 0.5,
-                        websocket, probe.read_json_frame,
+                        stream, websocket.receive_text,
                     )
                 self.assertEqual(body["status"], "running")
 
     def test_event_wait_prefers_matching_notification_to_resync(self):
-        wait_state = probe.EVENT_PROGRESS["wait_state"]
+        wait_state = progress.wait_state
         for matching_event in (True, False):
             with self.subTest(matching_event=matching_event):
                 now = 0.0
@@ -260,34 +271,97 @@ class EventReaderTests(unittest.TestCase):
         ):
             with self.subTest(expected=expected):
                 client, _server = self.socket_pair()
-                websocket = probe.WebSocket(client, text_frame(event))
+                stream = websocket.WebSocket(client, text_frame(event))
                 request = Mock(return_value=(200, {"status": "paused"}))
                 with self.assertRaisesRegex(AssertionError, "last REST"):
-                    probe.EVENT_PROGRESS["wait_state"](
+                    progress.wait_state(
                         request, 7, expected, time.monotonic() + 0.01,
-                        websocket, probe.read_json_frame,
+                        stream, websocket.receive_text,
                     )
 
     def test_failed_action_and_invalid_snapshot_close_subscription(self):
         for snapshot, result in (
             ({"type": "snapshot", "vms": []}, (409, {"error": "conflict"})),
+            ({"type": "snapshot", "vms": []}, RuntimeError("lost response")),
             ({"type": "status", "id": 7}, None),
         ):
             with self.subTest(snapshot=snapshot):
-                websocket = SimpleNamespace(close=Mock())
-                request = Mock(return_value=result)
+                stream = SimpleNamespace(close=Mock())
+                request = Mock(side_effect=result) if isinstance(result, Exception) else Mock(return_value=result)
                 args = (
-                    request, lambda: websocket, Mock(return_value=snapshot),
+                    request, lambda: stream, Mock(return_value=snapshot),
                     "POST", "/api/vms/7/start",
                 )
                 if result is None:
                     with self.assertRaisesRegex(AssertionError, "snapshot"):
-                        probe.EVENT_PROGRESS["advance"](*args, budget=1)
+                        progress.advance(*args, budget=1)
                     request.assert_not_called()
-                else:
-                    self.assertEqual(probe.EVENT_PROGRESS["advance"](*args, budget=1), result)
+                elif isinstance(result, Exception):
+                    with self.assertRaisesRegex(RuntimeError, "lost response"):
+                        progress.advance(*args, budget=1)
                     request.assert_called_once()
-                websocket.close.assert_called_once()
+                else:
+                    self.assertEqual(progress.advance(*args, budget=1), result)
+                    request.assert_called_once()
+                stream.close.assert_called_once()
+
+
+class HttpTransportTests(unittest.TestCase):
+    def test_real_requests_keep_raw_ranges_json_errors_and_empty_responses(self):
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.reply()
+
+            def do_POST(self):
+                self.reply()
+
+            def do_DELETE(self):
+                self.reply()
+
+            def reply(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                calls.append((self.command, self.path, self.headers, body))
+                status, content_type, payload = {
+                    "/bytes": (206, "application/octet-stream", b"\x00\xff"),
+                    "/json": (200, "application/json", b'{"ok": true}'),
+                    "/extractor": (400, "text/plain", b"missing body"),
+                    "/missing": (404, "application/json", b'{"error": "absent"}'),
+                    "/empty": (204, "application/json", b""),
+                }[self.path]
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Upload-Offset", "2")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+
+        def cleanup():
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "HTTP fixture did not terminate")
+
+        self.addCleanup(cleanup)
+        worker.start()
+        client = HttpClient("http://127.0.0.1:%d" % server.server_port, 1)
+        status, headers, payload = client.raw("GET", "/bytes", {"Range": "bytes=0-1"})
+        self.assertEqual((status, payload), (206, b"\x00\xff"))
+        self.assertEqual(headers.get("Upload-Offset"), "2")
+        self.assertEqual(client.json("POST", "/json", '{"input": 7}'), (200, {"ok": True}))
+        self.assertEqual(client.request_status("POST", "/extractor", 1, 0.01), 400)
+        self.assertEqual(client.json("GET", "/missing"), (404, {"error": "absent"}))
+        self.assertEqual(client.json("DELETE", "/empty"), (204, None))
+        self.assertEqual(calls[0][2].get("Range"), "bytes=0-1")
+        self.assertEqual(calls[1][2].get("Content-Type"), "application/json")
+        self.assertEqual(calls[1][3], b'{"input": 7}')
 
 
 if __name__ == "__main__":

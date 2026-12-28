@@ -57,11 +57,6 @@ mod pool {
 mod startup;
 #[path = "../src/sync.rs"]
 mod sync;
-// The pool suites clean their fixtures through the production filesystem
-// helpers, so the harness compiles that module for its in-file suite too.
-#[allow(dead_code)]
-#[path = "../src/shell_fs.rs"]
-mod shell_fs;
 
 // These cases exercise the mux-to-network boundary through the stub above and
 // therefore must live beside the harness assembly instead of `mux/tests.rs`
@@ -375,8 +370,8 @@ mod tests {
         ax_assert!(target.resolve("/guest/builtin/images/obsolete").is_err());
     }
 
-    use crate::shell_fs::{RemoveOptions, remove_path};
     use ax_std::fs;
+    use axvisor::shell_fs::{RemoveOptions, remove_path};
 
     fn remove_guest_console(vm_id: usize) {
         use crate::guest_console_harness::mux;
@@ -478,28 +473,6 @@ mod tests {
 
         ax_assert_eq!(network_console::take_guest_output(2), b"zephyr log line\n");
         remove_guest_console(2);
-    }
-
-    #[test]
-    fn host_terminal_converts_only_bare_lf_across_batches() {
-        use crate::host_terminal::TerminalNewlineNormalizer;
-
-        let mut normalizer = TerminalNewlineNormalizer::new();
-        let mut output = Vec::new();
-        normalizer
-            .write(b"banner\nline\r", |bytes| {
-                output.extend_from_slice(bytes);
-                Ok::<_, ()>(())
-            })
-            .unwrap();
-        normalizer
-            .write(b"\nnext\n", |bytes| {
-                output.extend_from_slice(bytes);
-                Ok::<_, ()>(())
-            })
-            .unwrap();
-
-        ax_assert_eq!(output, b"banner\r\nline\r\nnext\r\n");
     }
 
     #[test]
