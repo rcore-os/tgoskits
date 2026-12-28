@@ -45,6 +45,8 @@ impl<'a> ExtentTree<'a> {
             }
         }
 
+        // Check splits against the same inline capacity used at writeback.
+        root.header_mut().eh_max = self.inline_eh_max_for_node(&root);
         while cursor.remaining > 0 {
             if !self.remove_next(fs, block_dev, &mut root, &mut cursor, None, None)? {
                 return Err(Ext4Error::invalid_input());
@@ -52,13 +54,8 @@ impl<'a> ExtentTree<'a> {
         }
 
         // Collapse a one-child root back into the inode when it fits.
-        let en_max = self.inline_eh_max_for_node(&root);
-        match &mut root {
-            ExtentNode::Leaf { header, entries } => {
-                header.eh_entries = entries.len() as u16;
-                header.eh_max = en_max;
-                self.store_root_to_inode(&root)
-            }
+        match &root {
+            ExtentNode::Leaf { .. } => self.store_root_to_inode(&root),
             ExtentNode::Index { header, entries } => {
                 if entries.is_empty() {
                     let mut hdr = Ext4ExtentHeader::new();
@@ -90,8 +87,6 @@ impl<'a> ExtentTree<'a> {
                     }
                 }
 
-                header.eh_entries = entries.len() as u16;
-                header.eh_max = en_max;
                 self.store_root_to_inode(&root)
             }
         }
@@ -119,7 +114,7 @@ impl<'a> ExtentTree<'a> {
                 let first = AbsoluteBN::new(extent.start_block())
                     .checked_add(cut.start - extent.ee_block)?;
                 self.can_sub_inode_sectors_for_blocks(fs, u64::from(count))?;
-                rewrite_leaf_entry(entries, pos, cut)?;
+                rewrite_leaf_entry(entries, pos, cut, usize::from(header.eh_max))?;
                 header.eh_entries = entries.len() as u16;
 
                 // Even an empty external leaf must stop referencing its data
@@ -203,19 +198,22 @@ impl RemovalCursor {
     feature = "verus",
     verus_spec(ret =>
         requires
-            pos < old(entries)@.len(),
+            pos < old(entries)@.len() <= capacity,
             spec::leaf_entry_valid(old(entries)@[pos as int]),
             old(entries)@[pos as int].ee_block <= cut.start < cut.end,
             cut.end <= spec::extent_logical_end(old(entries)@[pos as int]),
         ensures
             #[verifier::proof_note("extent_removal_encoding")]
-            spec::removal_encoding_result(old(entries)@, pos, cut.end, final(entries)@, ret),
+            spec::removal_encoding_result(
+                old(entries)@, pos, cut.start, cut.end, capacity, final(entries)@, ret,
+            ),
     )
 )]
 fn rewrite_leaf_entry(
     entries: &mut Vec<Ext4Extent>,
     pos: usize,
     cut: Range<u32>,
+    capacity: usize,
 ) -> Ext4Result<()> {
     let original = &entries[pos];
     #[cfg(verus_only)]
@@ -245,6 +243,11 @@ fn rewrite_leaf_entry(
         }
         (Some(piece), None) | (None, Some(piece)) => entries[pos] = piece,
         (Some(left), Some(right)) => {
+            // Only a middle cut needs another on-disk slot. An inline root
+            // is serialized after the caller releases the removed blocks.
+            if entries.len() >= capacity {
+                return Err(Ext4Error::corrupted().with_operation("extent:node_capacity"));
+            }
             entries[pos] = left;
             entries.insert(pos + 1, right);
         }
@@ -286,13 +289,21 @@ pub(crate) fn witness_removal_encoding() {
     let original = Ext4Extent::new(4, Ext4Extent::MAX_PHYSICAL_START - 1, 0x8004);
     let mut entries = Vec::new();
     entries.push(original);
-    let trim = rewrite_leaf_entry(&mut entries, 0, 4..6);
+    let trim = rewrite_leaf_entry(&mut entries, 0, 4..6, 2);
     assert(trim is Err && entries@ == seq![original]);
-    let middle = rewrite_leaf_entry(&mut entries, 0, 5..7);
+    let middle = rewrite_leaf_entry(&mut entries, 0, 5..7, 2);
     assert(middle is Err && entries@ == seq![original]);
     let fits = retained_suffix(&original, 5);
     assert(fits is Ok);
     assert(spec::extent_physical_start(fits->Ok_0) == Ext4Extent::MAX_PHYSICAL_START);
+
+    let mapped = Ext4Extent::new(4, 30, 4);
+    let mut full = Vec::new();
+    full.push(mapped);
+    let split = rewrite_leaf_entry(&mut full, 0, 5..6, 1);
+    assert(split is Err && full@ == seq![mapped]);
+    let edge = rewrite_leaf_entry(&mut full, 0, 4..6, 1);
+    assert(edge is Ok && full@.len() == 1);
 }
 
 } // verus!
@@ -714,14 +725,14 @@ mod tests {
         for cut in [4..7, 4..9, 5..7, 5..9] {
             let mut entries = original.to_vec();
             assert_eq!(
-                rewrite_leaf_entry(&mut entries, 0, cut),
+                rewrite_leaf_entry(&mut entries, 0, cut, 3),
                 Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"))
             );
             assert_eq!(entries, original);
         }
 
         let mut entries = original.to_vec();
-        rewrite_leaf_entry(&mut entries, 0, 5..6).unwrap();
+        rewrite_leaf_entry(&mut entries, 0, 5..6, 3).unwrap();
         assert_eq!(
             entries,
             [
@@ -730,6 +741,47 @@ mod tests {
                 original[1],
             ]
         );
+    }
+
+    #[test]
+    fn full_inline_root_rejects_a_split_before_freeing_data_but_allows_a_trim() {
+        use crate::endian::DiskFormat;
+
+        let (mut dev, mut fs) = setup_fs(16 * 1024);
+        let mut inode = new_extent_inode();
+        let base = alloc_contiguous(&mut fs, &mut dev, 6);
+        for (logical, offset, len) in [(0, 0, 3), (4, 3, 1), (6, 4, 1), (8, 5, 1)] {
+            let extent = Ext4Extent::new(logical, base.checked_add(offset).unwrap().raw(), len);
+            insert_data_extent(&mut fs, &mut dev, &mut inode, extent);
+        }
+
+        let snapshot = |inode: &Ext4Inode| {
+            let mut bytes = [0; Ext4Inode::LARGE_INODE_SIZE as usize];
+            inode.to_disk_bytes(&mut bytes);
+            bytes
+        };
+        let before = snapshot(&inode);
+        let middle = base.checked_add(1).unwrap();
+        assert!(bitmap_block_is_allocated(&mut fs, &mut dev, middle));
+        let result = ExtentTree::new(&mut inode, BLOCK_SIZE).remove_extent(
+            &mut fs,
+            Ext4Extent::new(1, 0, 1),
+            &mut dev,
+        );
+        assert_eq!(
+            result,
+            Err(Ext4Error::corrupted().with_operation("extent:node_capacity"))
+        );
+        assert!(bitmap_block_is_allocated(&mut fs, &mut dev, middle));
+        assert_eq!(snapshot(&inode), before);
+
+        ExtentTree::new(&mut inode, BLOCK_SIZE)
+            .remove_extent(&mut fs, Ext4Extent::new(0, 0, 1), &mut dev)
+            .unwrap();
+        assert!(!bitmap_block_is_allocated(&mut fs, &mut dev, base));
+        assert!(bitmap_block_is_allocated(&mut fs, &mut dev, middle));
+        let extents = collect_extents_from_inode(&mut inode, &mut dev);
+        assert_eq!(extents[0], Ext4Extent::new(1, middle.raw(), 2));
     }
 
     #[test]

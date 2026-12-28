@@ -142,19 +142,29 @@ pub open spec fn checked_extent_result(
     }
 }
 
-/// Only a nonempty right remainder emits a shifted physical start.
+/// A retained suffix needs an encodable start and, if the prefix also
+/// survives, one spare slot. Neither failure may partially rewrite the leaf.
 pub(crate) open spec fn removal_encoding_result(
     before: Seq<Ext4Extent>,
     pos: usize,
+    start: u32,
     end: u32,
+    capacity: usize,
     after: Seq<Ext4Extent>,
     result: Ext4Result<()>,
 ) -> bool {
     let old = before[pos as int];
-    let overflow = end < extent_logical_end(old)
-        && extent_physical_start(old) + (end as int - old.ee_block as int)
-            > Ext4Extent::MAX_PHYSICAL_START;
-    (result is Err) == overflow && (overflow ==> after == before)
+    let prefix = old.ee_block < start;
+    let suffix = end < extent_logical_end(old);
+    let overflow = suffix && extent_physical_start(old) + (end as int - old.ee_block as int)
+        > Ext4Extent::MAX_PHYSICAL_START;
+    let full = prefix && suffix && before.len() >= capacity;
+    match result {
+        Err(_) => (overflow || full) && after == before,
+        Ok(()) => !overflow && !full && after.len() <= capacity
+            && after.len() == before.len() - 1 + (if prefix { 1int } else { 0int })
+                + (if suffix { 1int } else { 0int }),
+    }
 }
 
 pub(crate) open spec fn retained_suffix_result(
