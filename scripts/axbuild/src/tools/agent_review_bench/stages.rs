@@ -80,6 +80,10 @@ pub(super) async fn review(
                 "seconds": elapsed, "telemetry": usage,
             }),
         )?;
+        usage.require_context("stage.json")?;
+        if *task == Task::Verify {
+            usage.require_context("drafts.json")?;
+        }
         total = Some(match total {
             Some(sum) => sum.combine(usage),
             None => usage,

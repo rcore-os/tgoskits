@@ -20,6 +20,17 @@ pub(super) struct Telemetry {
 }
 
 impl Telemetry {
+    pub(super) fn require_context(&self, name: &str) -> anyhow::Result<()> {
+        // Claude does not expose individual command events.
+        if let Some(paths) = &self.observed_reads {
+            ensure!(
+                paths.contains(&format!(".agent-review-context/{name}")),
+                "no successful read of {name} observed in Codex trace"
+            );
+        }
+        Ok(())
+    }
+
     // Never turn missing usage from one invocation into a partial total.
     pub(super) fn combine(self, next: Self) -> Self {
         let sum = |a: Option<u64>, b| a.zip(b).and_then(|(a, b)| a.checked_add(b));
@@ -63,6 +74,12 @@ pub(super) fn codex(trace: &Path) -> anyhow::Result<Telemetry> {
                 let output = item["aggregated_output"].as_str().unwrap_or_default();
                 if output.is_empty() {
                     continue;
+                }
+                // A directory listing or a mere existence probe is not a content read.
+                for (name, field) in [("stage.json", "\"task\""), ("drafts.json", "\"findings\"")] {
+                    if command.contains(name) && output.contains(field) {
+                        reads.insert(format!(".agent-review-context/{name}"));
+                    }
                 }
                 saw_patch |= output.contains("diff --git ")
                     && (command.contains("diff") || command.contains("show"));
