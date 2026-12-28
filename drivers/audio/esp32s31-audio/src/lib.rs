@@ -279,6 +279,7 @@ mod tests {
     #[derive(Default)]
     struct FakeLines {
         events: StdVec<&'static str>,
+        reads: StdVec<bool>,
     }
 
     impl I2cLines for FakeLines {
@@ -289,7 +290,7 @@ mod tests {
             self.events.push(if release { "scl=1" } else { "scl=0" });
         }
         fn sample_sda(&mut self) -> bool {
-            false
+            self.reads.pop().unwrap_or(true)
         }
         fn sample_scl(&mut self) -> bool {
             true
