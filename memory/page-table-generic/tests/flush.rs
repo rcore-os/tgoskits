@@ -203,7 +203,7 @@ impl TableMeta for FailedPreMakeMeta {
         Err(PagingError::BreakBeforeMakeShootdownFailed)
     }
 
-    fn publish_new_mapping(_vaddr: VirtAddr) {
+    fn publish_new_mapping(_vaddr: VirtAddr, _config: PteConfigOf<Self>) {
         FAILED_PRE_MAKE_RESTORES.fetch_add(1, Ordering::Relaxed);
     }
 }

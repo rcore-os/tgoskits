@@ -243,7 +243,7 @@ where
         vaddr: VirtAddr,
         config: PteConfigOf<T>,
         level: usize,
-    ) -> PagingResult<(usize, bool)> {
+    ) -> PagingResult<(usize, bool, PteConfigOf<T>)> {
         let index = Self::virt_to_index(vaddr, level);
         let entry = self.as_slice()[index];
         if entry.unused() {
@@ -260,12 +260,12 @@ where
                 self.as_slice_mut()[index].clear();
                 if let Err(error) = T::flush_before_make(vaddr, page_size) {
                     self.as_slice_mut()[index] = entry;
-                    T::publish_new_mapping(vaddr);
+                    T::publish_new_mapping(vaddr, entry.config(is_dir));
                     return Err(error);
                 }
             }
             self.as_slice_mut()[index] = replacement;
-            return Ok((page_size, requires_bbm));
+            return Ok((page_size, requires_bbm, entry.config(is_dir)));
         }
         if !entry.present() {
             return Err(PagingError::not_mapped());
@@ -369,11 +369,11 @@ where
             self.as_slice_mut()[index].clear();
             if let Err(error) = T::flush_before_make(vaddr, Self::level_size(level)) {
                 self.as_slice_mut()[index] = entry;
-                T::publish_new_mapping(vaddr);
+                T::publish_new_mapping(vaddr, block_config);
                 return Err(error);
             }
             self.as_slice_mut()[index] = T::P::new_table(reserved.paddr);
-            T::publish_new_mapping(vaddr);
+            T::publish_new_mapping(vaddr, block_config);
             return Ok((block_paddr, block_config, Self::level_size(level)));
         }
         if level == 1 || !entry.present() {
@@ -414,11 +414,11 @@ where
             self.as_slice_mut()[index].clear();
             if let Err(error) = T::flush_before_make(block_vaddr, block_size) {
                 self.as_slice_mut()[index] = entry;
-                T::publish_new_mapping(block_vaddr);
+                T::publish_new_mapping(block_vaddr, block_config);
                 return Err(error);
             }
             self.as_slice_mut()[index] = T::P::new_page(block_paddr, block_config, true);
-            T::publish_new_mapping(block_vaddr);
+            T::publish_new_mapping(block_vaddr, block_config);
             return Ok(child);
         }
 
@@ -475,7 +475,7 @@ where
                 self.as_slice_mut()[index].clear();
                 if let Err(error) = T::flush_before_make(vaddr, page_size) {
                     self.as_slice_mut()[index] = entry;
-                    T::publish_new_mapping(vaddr);
+                    T::publish_new_mapping(vaddr, entry.config(is_dir));
                     return Err(error);
                 }
             }

@@ -102,8 +102,8 @@ impl TableMeta for ArchPagingMeta {
         CpuPagingMeta::complete_replaced_leaf(vaddr);
     }
 
-    fn publish_new_mapping(vaddr: VirtAddr) {
-        CpuPagingMeta::publish_new_mapping(vaddr);
+    fn publish_new_mapping(vaddr: VirtAddr, config: page_table_generic::PteConfigOf<Self>) {
+        CpuPagingMeta::publish_new_mapping(vaddr, config);
     }
 }
 

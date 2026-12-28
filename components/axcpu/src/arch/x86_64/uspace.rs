@@ -227,8 +227,15 @@ pub struct ExceptionInfo {
 
 impl ExceptionInfo {
     /// Returns the faulting virtual address when the CPU records one.
+    ///
+    /// CR2 is only written on `#PF` delivery; for any other vector it
+    /// holds a stale value and must not be reported.
     pub const fn fault_addr(&self) -> Option<usize> {
-        Some(self.cr2)
+        if self.vector == ExceptionVector::Page as u8 {
+            Some(self.cr2)
+        } else {
+            None
+        }
     }
 
     /// Returns architecture-neutral syndrome information for this exception.

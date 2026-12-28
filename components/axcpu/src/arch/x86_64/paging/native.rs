@@ -66,6 +66,10 @@ impl X64Pte {
 impl PageTableEntry for X64Pte {
     type PteConfig = MappingFlags;
 
+    fn config_is_executable(config: &Self::PteConfig) -> bool {
+        config.contains(MappingFlags::EXECUTE)
+    }
+
     fn new_page(paddr: PhysAddr, config: Self::PteConfig, is_huge: bool) -> Self {
         if config.is_empty() && paddr.as_usize() == 0 {
             return Self(0);
