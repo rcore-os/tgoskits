@@ -210,6 +210,10 @@ impl ConsoleAccess {
 
     fn wait_for_idle(&self) {
         while self.0.load(Ordering::Acquire) & Self::COUNT_MASK != 0 {
+            #[cfg(test)]
+            if let Some(entered) = tests::IDLE_WAIT.take() {
+                let _ = entered.send(());
+            }
             spin_loop();
         }
     }
@@ -269,10 +273,14 @@ mod tests {
     use std::{
         sync::{Arc, mpsc},
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use super::*;
+
+    std::thread_local! {
+        pub(super) static IDLE_WAIT: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    }
 
     #[test]
     fn committed_handoff_stops_platform_access() {
@@ -290,27 +298,19 @@ mod tests {
         let access = Arc::new(ConsoleAccess::new());
         let (finished_tx, finished_rx) = mpsc::channel();
 
-        let (preparing, finished_before_release, late_access, premature_commit) = access
+        let (entered, waiting) = mpsc::channel();
+        let (worker, preparing, finished_before_release, late_access, premature_commit) = access
             .with_early_access(|| {
                 let handoff = Arc::clone(&access);
-                thread::spawn(move || {
+                let worker = thread::spawn(move || {
+                    IDLE_WAIT.set(Some(entered));
                     let _ = finished_tx.send(handoff.begin());
                 });
-
-                let deadline = Instant::now() + WAIT;
-                let preparing = loop {
-                    if access.0.load(Ordering::Acquire) & ConsoleAccess::MODE_MASK
-                        == ConsoleAccess::PREPARING
-                    {
-                        break true;
-                    }
-                    if Instant::now() >= deadline {
-                        break false;
-                    }
-                    thread::yield_now();
-                };
-
+                let preparing = waiting.recv_timeout(WAIT).is_ok()
+                    && access.0.load(Ordering::Acquire) & ConsoleAccess::MODE_MASK
+                        == ConsoleAccess::PREPARING;
                 (
+                    worker,
                     preparing,
                     finished_rx.try_recv(),
                     access.with_early_access(|| 1),
@@ -326,6 +326,7 @@ mod tests {
                 .0
                 .fetch_and(ConsoleAccess::MODE_MASK, Ordering::Release);
         }
+        worker.join().unwrap();
 
         assert!(
             preparing,
