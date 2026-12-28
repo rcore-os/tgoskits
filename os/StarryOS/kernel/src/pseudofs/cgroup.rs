@@ -71,43 +71,44 @@ fn replace_mount_policy(current: &UserTaskRef, nsdelegate: bool) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CgroupFileKind {
-    Controllers,
-    Procs,
-    SubtreeControl,
-    PidsMax,
-    PidsCurrent,
-    PidsPeak,
-    PidsEvents,
+macro_rules! cgroup_files {
+    ($($kind:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        enum CgroupFileKind {
+            $($kind),+
+        }
+
+        const CGROUP_FILES: &[CgroupFileKind] = &[$(CgroupFileKind::$kind),+];
+
+        impl CgroupFileKind {
+            fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$kind),)+
+                    _ => None,
+                }
+            }
+
+            fn name(self) -> &'static str {
+                match self {
+                    $(Self::$kind => $name,)+
+                }
+            }
+        }
+    };
+}
+
+// Declaration order determines both inode cache slots and directory cookies.
+cgroup_files! {
+    Controllers => "cgroup.controllers",
+    Procs => "cgroup.procs",
+    SubtreeControl => "cgroup.subtree_control",
+    PidsMax => "pids.max",
+    PidsCurrent => "pids.current",
+    PidsPeak => "pids.peak",
+    PidsEvents => "pids.events",
 }
 
 impl CgroupFileKind {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "cgroup.controllers" => Some(Self::Controllers),
-            "cgroup.procs" => Some(Self::Procs),
-            "cgroup.subtree_control" => Some(Self::SubtreeControl),
-            "pids.max" => Some(Self::PidsMax),
-            "pids.current" => Some(Self::PidsCurrent),
-            "pids.peak" => Some(Self::PidsPeak),
-            "pids.events" => Some(Self::PidsEvents),
-            _ => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Controllers => "cgroup.controllers",
-            Self::Procs => "cgroup.procs",
-            Self::SubtreeControl => "cgroup.subtree_control",
-            Self::PidsMax => "pids.max",
-            Self::PidsCurrent => "pids.current",
-            Self::PidsPeak => "pids.peak",
-            Self::PidsEvents => "pids.events",
-        }
-    }
-
     fn permission(self) -> NodePermission {
         let mode = match self {
             Self::Controllers | Self::PidsCurrent | Self::PidsPeak | Self::PidsEvents => 0o444,
@@ -145,16 +146,6 @@ impl CgroupFileKind {
         self.is_procs() || self.is_parent_control()
     }
 }
-
-const CGROUP_FILES: [CgroupFileKind; 7] = [
-    CgroupFileKind::Controllers,
-    CgroupFileKind::Procs,
-    CgroupFileKind::SubtreeControl,
-    CgroupFileKind::PidsMax,
-    CgroupFileKind::PidsCurrent,
-    CgroupFileKind::PidsPeak,
-    CgroupFileKind::PidsEvents,
-];
 
 struct CgroupFile {
     cgroup: Arc<CgroupNode>,
