@@ -1,15 +1,27 @@
+#[cfg(any(
+    all(feature = "acpi", target_arch = "x86_64"),
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64"
+))]
 use log::{debug, info};
+#[cfg(any(
+    all(feature = "acpi", target_arch = "x86_64"),
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64"
+))]
 use rdrive::probe::OnProbeError;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "acpi", target_arch = "x86_64"))]
 mod cmos;
-#[cfg(any(test, target_arch = "x86_64"))]
+#[cfg(any(test, all(feature = "acpi", target_arch = "x86_64")))]
 mod cmos_decode;
 #[cfg(any(
     test,
     target_arch = "loongarch64",
     target_arch = "riscv64",
-    target_arch = "x86_64"
+    all(feature = "acpi", target_arch = "x86_64")
 ))]
 mod datetime;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -27,6 +39,12 @@ mod starfive;
 #[cfg(any(test, target_arch = "riscv64"))]
 mod starfive_decode;
 
+#[cfg(any(
+    all(feature = "acpi", target_arch = "x86_64"),
+    target_arch = "aarch64",
+    target_arch = "loongarch64",
+    target_arch = "riscv64"
+))]
 fn init_epoch_offset(node_name: &str, unix_timestamp: u64) -> Result<(), OnProbeError> {
     if unix_timestamp == 0 {
         return Err(OnProbeError::other(alloc::format!(

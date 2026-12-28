@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_arch = "riscv32")]
+use crate::atomic::AtomicU64UpdateExt as _;
 
 const INCOMING_MIGRATION_OVERFLOW_INVARIANT: u32 = 0x4d49_474f;
 const INCOMING_MIGRATION_RELEASE_INVARIANT: u32 = 0x4d49_4752;

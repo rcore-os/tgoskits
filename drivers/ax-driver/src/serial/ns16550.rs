@@ -3,14 +3,12 @@ use alloc::format;
 use fdt_edit::Node;
 use log::info;
 use rdif_serial::SerialAddress;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "acpi", target_arch = "x86_64"))]
 use rdrive::probe::acpi::AcpiResourceAddress;
+#[cfg(feature = "acpi")]
+use rdrive::probe::acpi::{AcpiId, AcpiInfo, AcpiSerialAddressSpace, ProbeAcpi};
 use rdrive::{
-    probe::{
-        OnProbeError,
-        acpi::{AcpiId, AcpiInfo, AcpiSerialAddressSpace, ProbeAcpi},
-        fdt::FdtInfo,
-    },
+    probe::{OnProbeError, fdt::FdtInfo},
     register::ProbeFdt,
 };
 use some_serial::ns16550::{
@@ -18,20 +16,22 @@ use some_serial::ns16550::{
     dw_apb::{DwApb, RK3588_UART_CLOCK, SG2002_UART_CLOCK},
 };
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "acpi", target_arch = "x86_64"))]
 use super::BindingIrq;
-use super::{
-    PlatformSerialDevice, ProbedUart, acpi_serial_device_info, erase_uart, serial_device_info,
-};
+use super::{PlatformSerialDevice, erase_uart, serial_device_info};
+#[cfg(feature = "acpi")]
+use super::{ProbedUart, acpi_serial_device_info};
 
 const STANDARD_COMPATIBLES: &[&str] = &["snps,dw-apb-uart", "ns16550a", "ns16550"];
 const XSCALE_COMPATIBLES: &[&str] = &["spacemit,k1-uart", "spacemit,k3-uart", "intel,xscale-uart"];
 
+#[cfg(feature = "acpi")]
 const ACPI_NS16550_CLOCK: u32 = 1_843_200;
+#[cfg(feature = "acpi")]
 const ACPI_NS16550_REG_WIDTH: usize = 1;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "acpi", target_arch = "x86_64"))]
 const LEGACY_COM1_PORT: u16 = 0x3f8;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "acpi", target_arch = "x86_64"))]
 const LEGACY_COM1_ISA_IRQ: u8 = 4;
 
 model_register!(
@@ -43,6 +43,7 @@ model_register!(
             compatibles: STANDARD_COMPATIBLES,
             on_probe: probe_standard
         },
+        #[cfg(feature = "acpi")]
         ProbeKind::Acpi {
             ids: &[
                 AcpiId {
@@ -56,7 +57,7 @@ model_register!(
             ],
             on_probe: probe_acpi
         },
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(feature = "acpi", target_arch = "x86_64"))]
         ProbeKind::Acpi {
             ids: &[],
             on_probe: probe_legacy_com1
@@ -75,7 +76,7 @@ model_register!(
     }],
 );
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "acpi", target_arch = "x86_64"))]
 fn probe_legacy_com1(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let route = probe
         .info()
@@ -323,11 +324,13 @@ fn uart_clock_rate(info: &FdtInfo<'_>, model: UartModel) -> Result<u32, OnProbeE
     })
 }
 
+#[cfg(feature = "acpi")]
 struct AcpiSerialResource {
     serial: ProbedUart,
     address: SerialAddress,
 }
 
+#[cfg(feature = "acpi")]
 fn probe_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
 
@@ -355,7 +358,7 @@ fn probe_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     Ok(())
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(feature = "acpi", any(target_arch = "x86", target_arch = "x86_64")))]
 fn acpi_io_serial(info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnProbeError> {
     let Some(range) = info.io_ranges().first() else {
         return Ok(None);
@@ -374,11 +377,15 @@ fn acpi_io_serial(info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnP
     }))
 }
 
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(
+    feature = "acpi",
+    not(any(target_arch = "x86", target_arch = "x86_64"))
+))]
 fn acpi_io_serial(_info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnProbeError> {
     Ok(None)
 }
 
+#[cfg(feature = "acpi")]
 fn acpi_mmio_serial(info: &AcpiInfo<'_>) -> Result<AcpiSerialResource, OnProbeError> {
     let range = info.memory_ranges().first().ok_or_else(|| {
         OnProbeError::other(format!(
@@ -402,6 +409,7 @@ fn acpi_mmio_serial(info: &AcpiInfo<'_>) -> Result<AcpiSerialResource, OnProbeEr
     })
 }
 
+#[cfg(feature = "acpi")]
 fn spcr_baudrate(info: &AcpiInfo<'_>, address: SerialAddress) -> u32 {
     let (space, base) = match address {
         SerialAddress::Mmio(base) => (AcpiSerialAddressSpace::Memory, base as u64),

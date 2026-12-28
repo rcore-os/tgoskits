@@ -2,23 +2,20 @@ pub mod common;
 
 use std::{ptr::NonNull, sync::Mutex};
 
-#[cfg(feature = "pci")]
-use ax_driver::PciIrqRequirement;
-#[cfg(feature = "pci")]
-use ax_driver::binding_info_from_pci;
+#[cfg(feature = "acpi")]
+use ax_driver::binding_info_from_acpi_route;
 use ax_driver::{
-    BindingIrq, BindingIrqSource, binding_info_from_acpi_route, binding_info_from_fdt,
-    binding_irq_from_named_fdt_interrupt,
+    BindingIrq, BindingIrqSource, binding_info_from_fdt, binding_irq_from_named_fdt_interrupt,
 };
+#[cfg(feature = "pci")]
+use ax_driver::{PciIrqRequirement, binding_info_from_pci};
 use fdt_edit::{Fdt, Node, Phandle, Property};
+use rdif_intc::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger};
 #[cfg(feature = "pci")]
 use rdrive::probe::pci::{PciAddress, PciInfo};
 use rdrive::{
     DriverGeneric, Platform,
-    probe::{
-        OnProbeError,
-        acpi::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger},
-    },
+    probe::OnProbeError,
     register::{DriverRegister, ProbeFdt, ProbeKind, ProbeLevel, ProbePriority},
 };
 
@@ -128,6 +125,7 @@ fn named_fdt_interrupt_binding_selects_matching_specifier() {
 }
 
 #[test]
+#[cfg(feature = "acpi")]
 fn acpi_binding_info_preserves_route_without_setup() {
     let _guard = RDRIVE_TEST_LOCK.lock().unwrap();
     *SETUP_ACPI_ROUTE.lock().unwrap() = None;

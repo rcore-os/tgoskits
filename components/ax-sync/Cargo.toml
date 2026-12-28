@@ -16,7 +16,11 @@ context = []
 lockdep = []
 lock-api = ["dep:lock_api"]
 host-test = []
+rv32-single-hart = ["portable-atomic/unsafe-assume-single-core"]
 
 [dependencies]
 trait-ffi.workspace = true
 lock_api = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+portable-atomic.workspace = true

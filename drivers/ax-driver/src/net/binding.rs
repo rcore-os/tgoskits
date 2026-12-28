@@ -6,8 +6,10 @@ use dma_api::DeviceDma;
 use rd_net::{NetDevice, NetError};
 use rdrive::{Device, DriverGeneric, probe::OnProbeError};
 
+#[cfg(feature = "acpi")]
+use crate::binding_info_from_acpi;
 use crate::{
-    BindingInfo, binding_info_from_acpi, binding_info_from_fdt,
+    BindingInfo, binding_info_from_fdt,
     registration::{BoundDevice, register_bound_device},
 };
 #[cfg(feature = "pci")]
@@ -134,12 +136,14 @@ impl ProbeFdtNet for rdrive::probe::fdt::ProbeFdt<'_> {
     }
 }
 
+#[cfg(feature = "acpi")]
 pub trait ProbeAcpiNet {
     fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static;
 }
 
+#[cfg(feature = "acpi")]
 impl ProbeAcpiNet for rdrive::probe::acpi::ProbeAcpi<'_> {
     fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
     where

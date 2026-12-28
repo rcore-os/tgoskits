@@ -21,6 +21,18 @@
 
 #![no_std]
 
+#[cfg(all(target_arch = "riscv32", not(feature = "rv32-single-hart")))]
+compile_error!("RV32 ax-sync requires the explicit rv32-single-hart atomic profile");
+
+#[doc(hidden)]
+pub mod atomic {
+    #[cfg(not(target_arch = "riscv32"))]
+    pub use core::sync::atomic::AtomicU64;
+
+    #[cfg(target_arch = "riscv32")]
+    pub use portable_atomic::AtomicU64;
+}
+
 pub use trait_ffi::impl_extern_trait;
 
 #[cfg(any(feature = "spin", feature = "rwlock", feature = "context"))]

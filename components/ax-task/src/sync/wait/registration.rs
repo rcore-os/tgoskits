@@ -1,8 +1,5 @@
 use alloc::sync::{Arc, Weak};
-use core::{
-    fmt,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
-};
+use core::{fmt, sync::atomic::Ordering::Relaxed};
 
 use intrusive_collections::{
     LinkedList, LinkedListAtomicLink, RBTreeAtomicLink, intrusive_adapter,
@@ -13,6 +10,7 @@ use super::{
     index::{CachedKey, Index},
 };
 use crate::{
+    atomic::AtomicU64,
     runtime::lock::RawTicketLock,
     sync::RawSpinLock,
     thread::{

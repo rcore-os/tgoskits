@@ -1,12 +1,10 @@
-use core::{
-    cell::Cell,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{cell::Cell, sync::atomic::Ordering};
 
 use super::{
     FastLockAttempt, FastReleaseAttempt, LockEntry, capture_current_and_prepare_slow,
     owner_spin_eligible, owner_spin_progress_gates, try_release_current_owner_word,
 };
+use crate::atomic::AtomicU64;
 
 #[test]
 fn uncontended_entry_does_not_validate_a_blocking_context() {

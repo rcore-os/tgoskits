@@ -1,8 +1,11 @@
 //! Task-local PI metadata and scheduler-owned per-lock waiter handles.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
+#[cfg(target_arch = "riscv32")]
+use crate::atomic::AtomicU64UpdateExt as _;
 use crate::{
+    atomic::AtomicU64,
     runtime::{
         lock::{RawTicketGuard, RawTicketLock},
         sync::{

@@ -1,8 +1,9 @@
 //! Static CPU domains and scheduler-owned exclusive placement.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 use super::*;
+use crate::atomic::AtomicU64;
 
 #[derive(Debug)]
 pub(super) struct CpuPartitionTable {

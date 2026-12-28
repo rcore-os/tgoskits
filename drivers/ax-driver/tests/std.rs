@@ -2,9 +2,9 @@ pub mod common;
 
 extern crate alloc;
 
-use ax_driver::{
-    BindingInfo, BindingIrq, BindingIrqSource, Error, FdtIrqSpec, binding_info_from_acpi_route,
-};
+#[cfg(feature = "acpi")]
+use ax_driver::binding_info_from_acpi_route;
+use ax_driver::{BindingInfo, BindingIrq, BindingIrqSource, Error, FdtIrqSpec};
 use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, HwIrq, IrqDomainId, IrqId,
     IrqSource,
@@ -116,8 +116,11 @@ fn ax_driver_converts_rdif_intc_acpi_routes_without_losing_metadata() {
         assert_eq!(converted.trigger, AcpiIrqTrigger::Edge);
         assert_eq!(converted.polarity, AcpiIrqPolarity::ActiveHigh);
 
-        let info = binding_info_from_acpi_route("mock", Some(rdif_route)).unwrap();
-        assert_eq!(info.irq_cloned(), Some(BindingIrq::Source(source)));
+        #[cfg(feature = "acpi")]
+        {
+            let info = binding_info_from_acpi_route("mock", Some(rdif_route)).unwrap();
+            assert_eq!(info.irq_cloned(), Some(BindingIrq::Source(source)));
+        }
     }
 }
 

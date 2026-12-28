@@ -6,13 +6,16 @@ use core::{
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::atomic::{AtomicU8, AtomicU64},
+    sync::atomic::AtomicU8,
 };
 
 use trait_ffi::def_extern_trait;
 
-use crate::inline_backend::{InlineState, lock_request, lock_storage};
 pub use crate::metadata::LockMetadata;
+use crate::{
+    atomic::AtomicU64,
+    inline_backend::{InlineState, lock_request, lock_storage},
+};
 
 /// A lockdep subclass identifier.
 pub type LockSubclass = u32;

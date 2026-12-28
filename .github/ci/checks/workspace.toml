@@ -50,6 +50,17 @@ python3 scripts/test/check_axbuild_independence.py --since "$SINCE_REF"
 '''
 
 [[check]]
+id = "check-riscv32-compat"
+name = "RISC-V 32-bit compatibility build"
+impact_packages = ["ax-task", "ax-sync", "rdrive", "irq-framework"]
+command = '''
+cargo check -p ax-task --target riscv32imac-unknown-none-elf -Z build-std=core,alloc --features rv32-single-hart
+cargo check -p ax-task --target riscv32imac-unknown-none-elf -Z build-std=core,alloc --features rv32-single-hart,fault-injection,lockdep,qperf-metrics,current-thread-exit-hook
+cargo check -p ax-sync --target riscv32imac-unknown-none-elf -Z build-std=core,alloc --features rv32-single-hart,mutex,spin,rwlock,context
+cargo check -p rdrive --target riscv32imac-unknown-none-elf -Z build-std=core,alloc --no-default-features --features ax-sync/rv32-single-hart
+'''
+
+[[check]]
 id = "build-rsext4-fuzz"
 name = "rsext4 fuzz targets build"
 # The fuzz crate has its own workspace, so cargo xtask never builds it.

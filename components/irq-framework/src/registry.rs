@@ -1,9 +1,5 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    ptr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{cell::UnsafeCell, ptr, sync::atomic::Ordering};
 
 use crate::{
     CpuId, CpuMask, IrqAffinity, IrqContext, IrqError, IrqExecution, IrqHandle, IrqId, IrqOps,
@@ -18,7 +14,6 @@ use crate::{
 pub struct Registry<O: IrqOps> {
     ops: O,
     lock: MetadataLock,
-    next_id: AtomicU64,
     state: UnsafeCell<RegistryState>,
     housekeeping: Option<HousekeepingIrqs>,
 }
@@ -27,6 +22,7 @@ unsafe impl<O: IrqOps + Send> Send for Registry<O> {}
 unsafe impl<O: IrqOps + Send> Sync for Registry<O> {}
 
 struct RegistryState {
+    next_id: u64,
     descriptors: Vec<Descriptor>,
     descriptor_ids: BTreeMap<IrqId, usize>,
     ready: [DispatchQueue; MAX_DISPATCH_CPUS],
@@ -36,6 +32,7 @@ struct RegistryState {
 impl RegistryState {
     fn new() -> Self {
         Self {
+            next_id: 1,
             descriptors: Vec::new(),
             descriptor_ids: BTreeMap::new(),
             ready: core::array::from_fn(|_| DispatchQueue::default()),
@@ -76,7 +73,6 @@ impl<O: IrqOps> Registry<O> {
         Self {
             ops,
             lock: MetadataLock::new(),
-            next_id: AtomicU64::new(1),
             state: UnsafeCell::new(RegistryState::new()),
             housekeeping: None,
         }
@@ -169,7 +165,14 @@ impl<O: IrqOps> Registry<O> {
 
     fn install_action(&self, irq: IrqId, mut request: IrqRequest) -> Result<IrqHandle, IrqError> {
         let snapshot = self.snapshot_and_disable_scope_line(irq, request.scope)?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // The metadata lock serializes ID allocation across CPUs and excludes
+        // local IRQ reentry. IDs retain the previous wrapping u64 semantics.
+        let irq_state = self.lock.lock(&self.ops);
+        // SAFETY: the metadata lock exclusively protects all registry state.
+        let state = unsafe { &mut *self.state.get() };
+        let id = state.next_id;
+        state.next_id = id.wrapping_add(1);
+        self.lock.unlock(&self.ops, irq_state);
         let action = Box::new(Action::new(id, &mut request));
         let action = Box::into_raw(action);
         let irq_state = self.lock.lock(&self.ops);

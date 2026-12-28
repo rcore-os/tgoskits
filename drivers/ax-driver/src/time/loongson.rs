@@ -1,8 +1,7 @@
+#[cfg(feature = "acpi")]
+use rdrive::probe::acpi::{AcpiId, ProbeAcpi};
 use rdrive::{
-    probe::{
-        OnProbeError,
-        acpi::{AcpiId, ProbeAcpi},
-    },
+    probe::OnProbeError,
     register::{ProbeFdt, ProbeKind},
 };
 
@@ -21,6 +20,7 @@ crate::model_register!(
             ],
             on_probe: probe_loongson_fdt
         },
+        #[cfg(feature = "acpi")]
         ProbeKind::Acpi {
             ids: &[AcpiId {
                 hid: "LOON0001",
@@ -38,6 +38,7 @@ fn probe_loongson_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     init_epoch_offset(info.node.name(), unix_timestamp)
 }
 
+#[cfg(feature = "acpi")]
 fn probe_loongson_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
     let range = info.memory_ranges().first().ok_or_else(|| {
