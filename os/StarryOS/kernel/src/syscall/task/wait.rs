@@ -144,11 +144,6 @@ impl WaitTarget {
         }
     }
 
-    fn matches_process_or_thread(&self, child: &Process) -> bool {
-        self.matches(child)
-            || matches!(self, WaitTarget::Identity(identity) if Self::identity_matches_thread(identity, child))
-    }
-
     fn ptrace_target_tid(&self, child: &Process) -> Option<TidNumber> {
         match self {
             WaitTarget::Identity(identity)
@@ -310,17 +305,46 @@ fn waitable_processes(
     // published before any tracee points at this tracer, so false is an
     // authoritative reason to skip both root PID snapshots.
     if proc.identity().may_have_ptrace_tracees() {
-        for data in processes() {
-            let traced = data.has_ptrace_tracer_id(tracer);
-            let proc = data.proc.clone();
-            if traced
-                && target.matches_process_or_thread(&proc)
-                && filter.matches_process(&proc, current_tid)
-                && !candidates
-                    .iter()
-                    .any(|candidate| candidate.pid() == proc.pid())
-            {
-                candidates.push(proc);
+        let tracer_identity = proc.identity();
+        match target {
+            WaitTarget::Identity(identity) | WaitTarget::PidFd(identity) => {
+                // Match Linux's do_wait_pid(): exact ptrace waiting checks
+                // whether the requested thread identity itself is traced by
+                // this waiter, not merely whether some sibling in its process
+                // is traced.
+                let exact_data = if identity.has_role::<Tgid>() {
+                    identity.live_data()
+                } else {
+                    identity
+                        .live_task()
+                        .map(|task| task.as_thread().proc_data.clone())
+                };
+                if let Some(data) = exact_data
+                    && data.is_thread_ptraced_by(identity, &tracer_identity)
+                {
+                    let child_proc = data.proc.clone();
+                    if filter.matches_process(&child_proc, current_tid)
+                        && !candidates
+                            .iter()
+                            .any(|candidate| candidate.pid() == child_proc.pid())
+                    {
+                        candidates.push(child_proc);
+                    }
+                }
+            }
+            WaitTarget::Any | WaitTarget::Group(_) => {
+                for data in processes() {
+                    let child_proc = data.proc.clone();
+                    if data.has_ptrace_tracer_id(tracer)
+                        && target.matches(&child_proc)
+                        && filter.matches_process(&child_proc, current_tid)
+                        && !candidates
+                            .iter()
+                            .any(|candidate| candidate.pid() == child_proc.pid())
+                    {
+                        candidates.push(child_proc);
+                    }
+                }
             }
         }
 

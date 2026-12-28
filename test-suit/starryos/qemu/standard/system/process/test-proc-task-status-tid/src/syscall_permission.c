@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
@@ -385,13 +386,25 @@ static int check_per_tid_keepcaps_authorization(void)
 
             /* Establish PTRACE_SEIZE on the allowed leader mtarget, then prove
              * the unauthorized PR_SET_KEEPCAPS sibling wtid STILL cannot be
-             * interrupted or have its registers read/written (ESRCH), while
-             * the authorized leader mtarget succeeds end-to-end. */
+             * waited on (ECHILD), interrupted, or have its registers read or
+             * written (ESRCH), while the authorized leader mtarget succeeds. */
             int lst = 0;
+            int wst = 0;
+            siginfo_t wsi;
             struct arch_user_regs regs;
             struct iovec iov = { .iov_base = &regs, .iov_len = sizeof(regs) };
             if (ptrace(PTRACE_SEIZE, mtarget, NULL, NULL) != 0) {
                 _exit(47);
+            }
+            errno = 0;
+            if (!(waitpid(wtid, &wst, __WALL | WNOHANG) == -1 && errno == ECHILD)) {
+                _exit(59);
+            }
+            memset(&wsi, 0, sizeof(wsi));
+            errno = 0;
+            if (!(waitid(P_PID, (id_t)wtid, &wsi, WSTOPPED | WNOHANG | __WALL) == -1 &&
+                  errno == ECHILD)) {
+                _exit(60);
             }
             if (!(ptrace(PTRACE_INTERRUPT, wtid, NULL, NULL) == -1 && errno == ESRCH)) {
                 _exit(48);
@@ -402,7 +415,7 @@ static int check_per_tid_keepcaps_authorization(void)
                 _exit(49);
             }
             if (ptrace(PTRACE_INTERRUPT, mtarget, NULL, NULL) != 0 ||
-                waitpid_bounded(mtarget, &lst, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+                waitpid_bounded(mtarget, &lst, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
                 !WIFSTOPPED(lst) || ((lst >> 16) != TEST_PTRACE_EVENT_STOP)) {
                 _exit(50);
             }
@@ -410,7 +423,18 @@ static int check_per_tid_keepcaps_authorization(void)
             if (ptrace(PTRACE_GETREGSET, mtarget, (void *)(uintptr_t)NT_PRSTATUS, &iov) != 0) {
                 _exit(51);
             }
-            /* Even while mtarget is stopped, wtid must reject GETREGSET and SETREGSET. */
+            /* Even while mtarget is stopped, wtid must reject GETREGSET, SETREGSET,
+             * waitpid, and waitid. */
+            errno = 0;
+            if (!(waitpid(wtid, &wst, __WALL | WNOHANG) == -1 && errno == ECHILD)) {
+                _exit(61);
+            }
+            memset(&wsi, 0, sizeof(wsi));
+            errno = 0;
+            if (!(waitid(P_PID, (id_t)wtid, &wsi, WSTOPPED | WNOHANG | __WALL) == -1 &&
+                  errno == ECHILD)) {
+                _exit(62);
+            }
             iov.iov_len = sizeof(regs);
             if (!(ptrace(PTRACE_GETREGSET, wtid, (void *)(uintptr_t)NT_PRSTATUS, &iov) == -1 &&
                   errno == ESRCH)) {
@@ -423,8 +447,16 @@ static int check_per_tid_keepcaps_authorization(void)
             }
             iov.iov_len = sizeof(regs);
             if (ptrace(PTRACE_SETREGSET, mtarget, (void *)(uintptr_t)NT_PRSTATUS, &iov) != 0 ||
-                ptrace(PTRACE_DETACH, mtarget, NULL, NULL) != 0) {
+                ptrace(PTRACE_CONT, mtarget, NULL, NULL) != 0) {
                 _exit(54);
+            }
+            /* Verify waitid also works normally on the authorized leader mtarget. */
+            memset(&wsi, 0, sizeof(wsi));
+            if (ptrace(PTRACE_INTERRUPT, mtarget, NULL, NULL) != 0 ||
+                waitid(P_PID, (id_t)mtarget, &wsi, WSTOPPED | __WALL) != 0 ||
+                wsi.si_pid != mtarget || wsi.si_code != CLD_TRAPPED ||
+                ptrace(PTRACE_DETACH, mtarget, NULL, NULL) != 0) {
+                _exit(63);
             }
 
             /* Also verify PTRACE_ATTACH on mtarget isolates wtid. */
