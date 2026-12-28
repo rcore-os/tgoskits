@@ -302,7 +302,11 @@ mod tests {
 
     #[test]
     fn i2c_write_emits_start_data_and_stop() {
-        let mut master = I2cMaster::new(FakeLines::default(), 0x18).unwrap();
+        let lines = FakeLines {
+            reads: std::vec![false, false, false, true],
+            ..Default::default()
+        };
+        let mut master = I2cMaster::new(lines, 0x18).unwrap();
         master.write_register(0x31, 0x60).unwrap();
         let lines = master.into_inner();
         assert!(lines.events.iter().any(|event| *event == "sda=0"));
