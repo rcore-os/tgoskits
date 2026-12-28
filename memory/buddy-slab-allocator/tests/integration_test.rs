@@ -1051,6 +1051,35 @@ fn global_rejects_region_without_one_managed_page() {
 }
 
 #[test]
+fn global_init_accepts_sub_granule_region_with_slab_alignment() {
+    let _ctx;
+    let mut region = HostRegion::new(432 * 1024 + PAGE_SIZE, PAGE_SIZE);
+    let slice = region.as_mut_slice();
+    let offset = if (slice.as_ptr() as usize).is_multiple_of(4 * PAGE_SIZE) {
+        PAGE_SIZE
+    } else {
+        0
+    };
+    let sub_slice = &mut slice[offset..offset + 432 * 1024];
+    let allocator = GlobalAllocator::<PAGE_SIZE>::new();
+    _ctx = init_global_slice(&allocator, sub_slice, 1);
+
+    let section = primary_section(&allocator);
+    assert!(section.size > 0);
+    assert_eq!(section.start % (4 * PAGE_SIZE), 0);
+
+    for size in [64usize, 512, 1024, 2048] {
+        let layout = Layout::from_size_align(size, 8).unwrap();
+        let ptr = allocator.alloc(layout).unwrap();
+        unsafe { allocator.dealloc(ptr, layout) };
+    }
+
+    let fb = allocator.alloc_pages(32, PAGE_SIZE).unwrap();
+    assert!(fb >= section.start && fb + 32 * PAGE_SIZE <= section.start + section.size);
+    allocator.dealloc_pages(fb, 32);
+}
+
+#[test]
 fn global_add_region_after_init_expands_capacity() {
     let _ctx;
     let mut first = HostRegion::new(4 * 1024 * 1024, PAGE_SIZE * 4);

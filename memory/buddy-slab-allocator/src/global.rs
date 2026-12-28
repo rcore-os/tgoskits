@@ -20,7 +20,7 @@ use crate::{
     interface,
     slab::{
         SlabAllocResult,
-        page::{SLAB_MAGIC, SlabPageHeader},
+        page::{MAX_SLAB_PAGES, SLAB_MAGIC, SlabPageHeader},
         size_class::{SLAB_MAX_SIZE, SizeClass},
     },
 };
@@ -96,6 +96,16 @@ impl<const PAGE_SIZE: usize> GlobalAllocator<PAGE_SIZE> {
                 raw_region_size,
                 REGION_GRANULE,
             )
+            .or_else(|| {
+                // Multi-page slabs up to `MAX_SLAB_PAGES` require buddy-aligned
+                // virtual starts divisible by `slab_bytes`, so sub-granule primary
+                // regions must align the managed heap to `MAX_SLAB_PAGES * PAGE_SIZE`.
+                BuddySection::compute_region_layout_with_heap_align::<PAGE_SIZE>(
+                    raw_region_start,
+                    raw_region_size,
+                    MAX_SLAB_PAGES * PAGE_SIZE,
+                )
+            })
             .ok_or(AllocError::InvalidParam)
             {
                 Ok(layout) => layout,
