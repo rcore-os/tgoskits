@@ -9,8 +9,11 @@ const EFAULT: isize = 14;
 const EINVAL: isize = 22;
 
 #[cfg(feature = "starry-app")]
-pub fn start(boot: starry::PrimaryBoot) -> ! {
-    starry::start_with_syscall_handler(boot, HANDLER)
+pub fn start<P>(boot: <P as starry::platform::Platform>::Boot) -> !
+where
+    P: starry::platform::ExportedPlatform,
+{
+    starry::Kernel::<P>::new(boot).run_with_syscall_handler(HANDLER)
 }
 
 pub const HANDLER: SyscallHandler = read_one_byte;

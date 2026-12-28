@@ -334,12 +334,18 @@ fn number(line: &str, name: &str) -> Result<u64> {
         .with_context(|| format!("invalid {name} in {line}"))
 }
 
-axplat_dyn::entry!(start_primary, ax_runtime::start_secondary);
+axplat_dyn::default_platform!(Machine);
 
+#[axplat_dyn::primary_cpu]
 fn start_primary(boot: ax_plat::boot::PrimaryBoot) -> ! {
     ax_runtime::start(
         boot,
         ax_runtime::RootPolicy::Deferred,
         ax_std::os::libc_compat::run_main,
     )
+}
+
+#[axplat_dyn::secondary_cpu]
+fn start_secondary(boot: ax_plat::boot::SecondaryBoot) -> ! {
+    ax_runtime::start_secondary(boot)
 }

@@ -17,7 +17,7 @@ Starry 在共享运行时、平台契约和设备能力之上，实现进程、�
 | `starry` | `kernels/starry/`（仓库根目录下） | Linux 兼容内核库及主核、次核启动入口 |
 | `axplat-dyn-starry` | `platforms/axplat-dyn/bin/starry/`（仓库根目录下） | 将动态平台和内核入口组合为 `starry` 启动镜像 |
 
-官方平台包用 `axplat_dyn::entry!` 绑定 `starry::start` 和 `starry::start_secondary`。主核通过运行时选择内存根或磁盘根，然后从选定根启动第一个用户进程。外部平台可以使用 `starry::start_with_syscall_handler`，在权限过滤和系统调用入口跟踪之后处理指定调用，或将其交回 Linux 系统调用表。`user_abi` 公开用户态执行、地址访问和信号帧接口。[独立消费示例](../../tests/contracts/starry-abi-consumer/)
+官方平台包通过 `starry::platform` 导出板级实现 `Machine`。主核调用 `starry::Kernel::<Machine>::new(boot).run()`，通过运行时选择内存根或磁盘根，再启动首个用户进程；次核调用 `starry::Kernel::<Machine>::start_secondary(boot)`。外部平台可以用 `.run_with_syscall_handler(handler)` 在发布首个用户进程前安装处理器。该处理器在权限过滤和系统调用入口跟踪之后处理指定调用，也可将其交回 Linux 系统调用表。`user_abi` 公开用户态执行、地址访问和信号帧接口。[独立消费示例](../../tests/contracts/starry-abi-consumer/)
 
 `starry` 库的 `linux` 功能包含现有的 Linux 进程、系统调用和内置信号帧实现，官方平台包始终选择该功能。外部软件包可关闭 `starry` 库的默认功能，使用 `starry::user_abi` 提供的通用接口。支持的体系结构可单独开启 `native-abi`，使用内置信号帧后端。
 

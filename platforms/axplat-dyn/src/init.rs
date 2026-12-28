@@ -1,9 +1,9 @@
 use ax_plat::init::InitIf;
 
-struct InitIfImpl;
+/// Early CPU setup and post-paging platform initialization.
+pub struct Initialization;
 
-#[impl_plat_interface]
-impl InitIf for InitIfImpl {
+impl InitIf for Initialization {
     fn init_early(_cpu_id: usize, _arg: usize) {
         enable_cpu_hardware();
     }

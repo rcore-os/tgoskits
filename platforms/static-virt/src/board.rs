@@ -48,7 +48,7 @@ static REGIONS: [PhysMemRegion; 7] = [
 ];
 
 static BOOT_ARG: AtomicUsize = AtomicUsize::new(0);
-struct VirtBoard;
+pub(super) struct VirtBoard;
 
 pub(super) fn initialize(arg: usize) {
     crate::uart::initialize();
@@ -67,7 +67,6 @@ pub(super) fn initialize(arg: usize) {
     BOOT_ARG.store(arg, Ordering::Release);
 }
 
-#[platform::impl_plat_interface]
 impl BootIf for VirtBoard {
     fn try_get_bootarg() -> Option<usize> {
         let address = BOOT_ARG.load(Ordering::Acquire);
@@ -75,14 +74,12 @@ impl BootIf for VirtBoard {
     }
 }
 
-#[platform::impl_plat_interface]
 impl PlatformInfoIf for VirtBoard {
     fn platform_name() -> &'static str {
         "QEMU virt static"
     }
 }
 
-#[platform::impl_plat_interface]
 impl CpuTopologyIf for VirtBoard {
     fn resolve_cpu_index(hardware_id: usize) -> Option<usize> {
         (hardware_id == 0).then_some(0)
@@ -93,14 +90,12 @@ impl CpuTopologyIf for VirtBoard {
     }
 }
 
-#[platform::impl_plat_interface]
 impl InitIf for VirtBoard {
     fn init_early(cpu_id: usize, _arg: usize) {
         assert_eq!(cpu_id, 0, "static virt admits one CPU");
     }
 }
 
-#[platform::impl_plat_interface]
 impl PowerIf for VirtBoard {
     fn cpu_num() -> usize {
         1
@@ -116,7 +111,6 @@ impl PowerIf for VirtBoard {
     }
 }
 
-#[platform::impl_plat_interface]
 impl MemIf for VirtBoard {
     fn cpu_shared_memory_model() -> CpuSharedMemoryModel {
         CpuSharedMemoryModel::Unsupported

@@ -30,6 +30,9 @@ mod weak;
 ///
 /// `cfg` and nested `cfg_attr` availability is selected by the defining crate.
 /// Unsafe methods remain unsafe through every calling entry point.
+/// For explicit assembly of a separately implemented provider, invoke the
+/// generated macro as `Interface!(@bind Provider)`. The provider may be a
+/// concrete associated type projection.
 #[proc_macro_attribute]
 pub fn def_extern_trait(args: TokenStream, input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(args as args::Args);

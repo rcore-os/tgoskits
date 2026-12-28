@@ -8,7 +8,7 @@ use ax_plat::irq::{
 use somehal::irq::RiscvExternalIrqClaimSlot;
 
 #[cfg(all(target_arch = "riscv64", feature = "hv"))]
-use super::{IrqIfImpl, RISCV_EXTERNAL_SOURCE_COUNT};
+use super::{InterruptController, RISCV_EXTERNAL_SOURCE_COUNT};
 
 #[cfg(all(target_arch = "riscv64", feature = "hv"))]
 static HOST_EXTERNAL_CLAIMS: [RiscvExternalIrqClaimSlot; RISCV_EXTERNAL_SOURCE_COUNT] =
@@ -49,8 +49,8 @@ fn active_external_domain() -> Result<IrqDomainId, IrqError> {
 }
 
 #[cfg(all(target_arch = "riscv64", feature = "hv"))]
-#[impl_plat_interface]
-impl RiscvHvIrqIf for IrqIfImpl {
+#[ax_plat::impl_plat_interface]
+impl RiscvHvIrqIf for InterruptController {
     fn resolve_guest_external_irq(controller: u32, source: u32) -> Result<IrqId, IrqError> {
         let domain = active_external_domain()?;
         let owner =

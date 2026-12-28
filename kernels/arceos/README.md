@@ -199,7 +199,7 @@ The build configuration selects the device drivers through `features`. Run
 
 ## How to integrate a platform
 
-Depend on `arceos` and implement the traits exported through `arceos::platform`. The [standalone platform](../../platforms/static-virt) shows both an existing architecture with `builtin-arch` and a platform-supplied CPU backend. See the [kernel manifest](Cargo.toml) for optional capabilities.
+Depend on `arceos` and use `#[platform::export] impl platform::Platform for Machine` with `use arceos::platform;` to select the final image's hardware providers. Pass the primary boot token to `arceos::Kernel::<Machine>::new(boot).run(application)`, or use `.run_rust_main()` with `std-compat`. With `smp`, each released CPU passes its own token to `arceos::Kernel::<Machine>::start_secondary(boot)`. The [standalone platform](../../platforms/static-virt) shows both an existing architecture with `builtin-arch` and a platform-supplied CPU backend. See the [kernel manifest](Cargo.toml) for optional capabilities.
 
 ## Design
 

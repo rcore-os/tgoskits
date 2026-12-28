@@ -5,7 +5,7 @@ sidebar_label: "总体架构"
 
 # 总体架构
 
-要找一块板最终运行的程序，先从平台开始。官方动态平台的三个入口位于 `platforms/axplat-dyn/bin/`。以 Starry 为例，`bin/starry/src/main.rs` 把平台启动代码绑定到 `starry::start` 和 `starry::start_secondary`。内核库负责启动系统服务和首个用户进程，平台负责生成最终镜像。
+要找一块板最终运行的程序，先从平台开始。官方动态平台的三个入口位于 `platforms/axplat-dyn/bin/`。以 Starry 为例，`bin/starry/src/main.rs` 在 `Machine` 上选择板级接口的实现，再分别通过 `Kernel::<Machine>::new(boot).run()` 和 `Kernel::<Machine>::start_secondary(boot)` 启动主核和从核。内核库负责启动系统服务和首个用户进程，平台负责生成最终镜像。
 
 ## 依赖方向
 

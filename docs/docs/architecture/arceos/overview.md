@@ -14,12 +14,12 @@ ArceOS 将内存分配、任务调度、中断和时间服务组装为内核库�
 
 ### 1.1 入口选择
 
-`kernels/arceos/src/lib.rs` 提供两条路径。裸机应用通过 `start(boot, application)` 接收回调。使用标准库的应用通过 `start_std` 完成标准库初始化，再由二进制的 Rust 主函数调用应用。C 程序由平台静态库和 C 编译器共同链接。
+在最终程序的 `main.rs` 中，`Machine` 为 `arceos::platform::Platform` 选择硬件实现。主核把 `PrimaryBoot` 交给 `Kernel::<Machine>::new(boot)`。裸机应用通过 `kernel.run(application)` 传入回调；标准库应用通过 `kernel.run_rust_main()` 完成标准库初始化，再由二进制的 Rust 主函数调用应用。C 程序由平台静态库和 C 编译器共同链接。
 
 ```mermaid
 flowchart TD
     P["板卡启动代码"] --> B["主处理器交接 PrimaryBoot"]
-    B --> K["arceos::start 或 start_std"]
+    B --> K["Kernel::run 或 run_rust_main"]
     K --> R["ax-runtime::start"]
     R --> A["内存分配和调度"]
     A --> D["中断、时钟和可选设备"]
@@ -27,7 +27,7 @@ flowchart TD
     U --> T["刷新输出并关机"]
 ```
 
-多核平台通过 `start_secondary` 接收从核。主核按照硬件数量、处理器区域数和构建容量确定实际参与启动的处理器集合。所有参与者发布就绪后，应用才开始执行。
+多核平台通过 `Kernel::<Machine>::start_secondary(boot)` 接收从核。主核按照硬件数量、处理器区域数和构建容量确定实际参与启动的处理器集合。所有参与者发布就绪后，应用才开始执行。
 
 ### 1.2 可选能力
 

@@ -23,6 +23,15 @@ pub mod platform;
 pub mod power;
 pub mod time;
 
+mod assembly;
+
+pub use assembly::{ExportedPlatform, Platform};
+pub use ax_plat_macros::export;
 pub use trait_ffi::{
     def_extern_trait, impl_extern_trait, impl_extern_trait as impl_plat_interface,
 };
+
+#[doc(hidden)]
+pub mod __private {
+    pub use ax_plat_macros::{primary_cpu, secondary_cpu};
+}

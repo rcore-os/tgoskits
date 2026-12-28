@@ -16,8 +16,8 @@ Starry 是建立在 ArceOS 基础能力之上的组件化宏内核系统，继�
 
 ```mermaid
 flowchart TD
-    entry["平台入口 axplat_dyn::entry!"] --> second["starry::start_secondary"]
-    entry --> main["starry::start"]
+    entry["平台装配 Machine"] --> second["Kernel::start_secondary"]
+    entry --> main["Kernel::run"]
     main --> runtime["ax_runtime::start"]
     runtime --> root["准备内存根或磁盘根"]
     root --> init["boot/init.rs 解析启动参数"]
@@ -123,7 +123,7 @@ sequenceDiagram
 
 ## 6. 启动流程
 
-`starry::start` 以 `RootPolicy::EarlyUserspace` 启动运行时。根文件系统就绪后，`start_init` 解析 `rdinit=`、`init=`、`--` 和环境变量，将候选程序交给 `init_candidates`。内存根和磁盘根的选择规则见[启动归档说明](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/host-initramfs.md)。
+`Kernel::run` 以 `RootPolicy::EarlyUserspace` 启动运行时。根文件系统就绪后，`start_init` 解析 `rdinit=`、`init=`、`--` 和环境变量，将候选程序交给 `init_candidates`。内存根和磁盘根的选择规则见[启动归档说明](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/host-initramfs.md)。
 
 `platforms/axplat-dyn/bin/starry/src/main.rs` 不再编入 shell 启动脚本。默认候选路径按 Linux 顺序为 `/sbin/init`、`/etc/init`、`/bin/init`、`/bin/sh`；早期 `/init` 或 `rdinit=` 可用时先尝试它。
 

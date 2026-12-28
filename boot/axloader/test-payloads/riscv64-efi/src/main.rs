@@ -33,8 +33,14 @@ fn check_runtime_services() {
     ax_std::process::exit(0);
 }
 
-axplat_dyn::entry!(start, arceos::start_secondary);
+axplat_dyn::default_platform!(Machine);
 
+#[axplat_dyn::primary_cpu]
 fn start(boot: arceos::PrimaryBoot) -> ! {
-    arceos::start(boot, check_runtime_services)
+    arceos::Kernel::<Machine>::new(boot).run(check_runtime_services)
+}
+
+#[axplat_dyn::secondary_cpu]
+fn start_secondary(boot: arceos::platform::boot::SecondaryBoot) -> ! {
+    arceos::Kernel::<Machine>::start_secondary(boot)
 }

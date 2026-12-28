@@ -16,6 +16,21 @@ mod interrupts;
 mod timer;
 mod uart;
 
+struct Machine;
+
+#[platform::export]
+impl platform::Platform for Machine {
+    type Boot = board::VirtBoard;
+    type Memory = board::VirtBoard;
+    type Console = uart::Pl011;
+    type Timer = timer::PhysicalTimer;
+    type Interrupts = interrupts::GicV2;
+    type Power = board::VirtBoard;
+    type CpuTopology = board::VirtBoard;
+    type Initialization = board::VirtBoard;
+    type Info = board::VirtBoard;
+}
+
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(include_str!("aarch64.S"), options(raw));
 #[cfg(target_arch = "arm")]
@@ -49,7 +64,7 @@ extern "C" fn static_virt_boot(arg: usize) -> ! {
     unsafe { cpu_local::install_cpu_area(area.cpu_area().unwrap()) }.expect("bind boot CPU area");
     // SAFETY: this is the unique boot CPU, with its live stack and CPU area.
     let boot = unsafe { platform::boot::PrimaryBoot::new(0, arg) };
-    arceos::start(boot, kernel_main)
+    arceos::Kernel::<Machine>::new(boot).run(kernel_main)
 }
 
 fn kernel_main() {

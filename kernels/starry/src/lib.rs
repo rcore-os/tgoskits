@@ -35,7 +35,6 @@ pub mod user_abi;
 
 #[cfg(feature = "linux")]
 include!("root.rs");
-
 // Both startup paths need these services to install the CPU-local area,
 // supply page tables and dispatch interrupts before user-mode entry.
 pub use ax_alloc as memory;
@@ -47,4 +46,6 @@ pub use ax_plat::boot::PrimaryBoot;
 #[cfg(feature = "smp")]
 pub use ax_plat::boot::SecondaryBoot;
 pub use ax_time as clock;
+#[cfg(feature = "linux")]
+pub use boot::Kernel;
 pub use cpu_local;

@@ -6,7 +6,7 @@ ArceOS 是集成在 TGOSKits 根工作区 `kernels/arceos` 下的组件化 Unike
 
 ## 1. 工作区定位
 
-应用提供一个库函数，平台负责启动硬件并把应用交给内核。板卡工程可以只依赖 `arceos`，从 `arceos::platform` 取得平台接口和实现宏。Starry 和 Axvisor 分别使用自己的内核库，三个内核复用公共组件。
+应用提供一个库函数，平台负责启动硬件并把应用交给内核。板卡工程可以只依赖 `arceos`，用 `#[platform::export] impl platform::Platform for Machine` 选择最终镜像的板级实现。主核调用 `arceos::Kernel::<Machine>::new(boot).run(application)`；启用 `std-compat` 时可以调用 `.run_rust_main()`。启用 `smp` 时，次核把自己的凭证交给 `arceos::Kernel::<Machine>::start_secondary(boot)`。Starry 和 Axvisor 分别使用自己的内核库，三个内核复用公共组件。
 
 ### 1.1 源码目录
 

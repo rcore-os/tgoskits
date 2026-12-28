@@ -9,19 +9,18 @@ sidebar_label: "平台契约"
 
 ## 1. 最终程序
 
-一个镜像的每个底层接口只能有一个实现者。Cargo 的依赖和功能决定参与链接的组件，`trait-ffi` 定义和绑定调用符号。应用和公共运行时都不指定最终平台。
+内核库公开 `platform::Platform` 契约。板卡库用普通 Rust `impl` 实现 `BootIf`、`ConsoleIf` 等接口，最终程序在本地类型 `Machine` 上选择每个接口的实现。只有标记 `#[platform::export]` 的装配才为这个镜像生成 `trait-ffi` 调用符号。不要再为同一接口单独导出一份实现。
 
 ### 1.1 静态平台
 
-板卡工程只依赖内核库即可取得所需的类型和宏。已支持的指令集可选用 `builtin-arch`，自带处理器实现的项目关闭它。下例在平台已安装处理器本地存储、栈、中断入口和内存描述之后运行。
+只运行串口应用的板卡可以使用 [static-virt 示例](https://github.com/rcore-os/tgoskits/blob/dev/platforms/static-virt/src/main.rs)，不需要动态平台启动代码。板卡完成栈、映射和本地中断准备后，将启动凭证交给内核。下面省略了板卡自己的 `Machine` 装配。
 
 ```rust
-use arceos::{PrimaryBoot, platform};
+use arceos::{Kernel, PrimaryBoot, platform};
 
 fn start(boot: PrimaryBoot) -> ! {
-    arceos::start(boot, || {
-        platform::console::write_text_bytes(b"ready\n");
-    })
+    let kernel = Kernel::<Machine>::new(boot);
+    kernel.run(|| platform::console::write_text_bytes(b"ready\\n"))
 }
 ```
 
@@ -29,17 +28,50 @@ fn start(boot: PrimaryBoot) -> ! {
 
 ### 1.2 动态平台
 
-`axplat_dyn::entry!` 把主处理器和从处理器回调绑定到 `__someboot_main` 和 `__somehal_secondary`。使用 Rust 标准库的最终程序由编译器提供标准库初始化入口，完成初始化后再调用应用库。
+从 [ArceOS 的最终程序](https://github.com/rcore-os/tgoskits/blob/dev/platforms/axplat-dyn/bin/arceos/src/main.rs) 可以看到完整装配。更换串口时，只需为新类型实现 `platform::console::ConsoleIf`，选择该类型作为 `Machine` 的 `Console`，并核对串口硬件和中断初始化是否匹配。不能仅仅引入另一个自动导出符号的库。
+
+以 ArceOS 为例，左侧是内核需要的能力，右侧是这块板选择的实现。普通 `impl` 定义类型关系，`#[platform::export]` 让这组选择真正参与链接。
 
 ```rust
-axplat_dyn::entry!(arceos::start_std, arceos::start_secondary);
+use arceos::{Kernel, PrimaryBoot, SecondaryBoot, platform};
+use axplat_dyn as board;
+
+struct Machine;
+
+#[platform::export]
+impl platform::Platform for Machine {
+    type Boot = board::BootResources;
+    type Memory = board::Memory;
+    type Console = board::Console;
+    type Timer = board::Timer;
+    type Interrupts = board::InterruptController;
+    type Power = board::Power;
+    type CpuTopology = board::CpuTopology;
+    type Initialization = board::Initialization;
+    type Info = board::BoardInfo;
+}
+```
+
+主核和次核属性分别接入 `__someboot_main` 和 `__somehal_secondary`。开启 `smp` 时，两个入口放在同一模块，缺少次核入口将无法通过编译。主核负责一次性初始化，次核收到放行信号后进入同一装配的调度器。这里的 `application` 是最终程序选择的应用模块。`main()` 不是固件入口，不能在初始化标准库之前直接调用它。
+
+```rust
+#[axplat_dyn::primary_cpu]
+fn kernel_main(boot: PrimaryBoot) -> ! {
+    let kernel = Kernel::<Machine>::new(boot);
+    kernel.run_rust_main()
+}
 
 fn main() {
     application::run();
 }
+
+#[axplat_dyn::secondary_cpu]
+fn secondary_main(boot: SecondaryBoot) -> ! {
+    Kernel::<Machine>::start_secondary(boot)
+}
 ```
 
-Starry 使用自己的内核启动函数。Axvisor 的标准库入口在初始化完成后运行客户机管理服务。C 程序的启动适配由 `platforms/axplat-dyn/adapters/arceos-c` 提供，构建工具把该静态库和 C 对象链接成一个镜像。
+[Starry](https://github.com/rcore-os/tgoskits/blob/dev/platforms/axplat-dyn/bin/starry/src/main.rs) 用 `run()` 启动首个用户进程，不需要 Rust 标准库入口。[Axvisor](https://github.com/rcore-os/tgoskits/blob/dev/platforms/axplat-dyn/bin/axvisor/src/main.rs) 在标准库就绪后启动客户机管理服务。C 应用由 `platforms/axplat-dyn/adapters/arceos-c` 将运行时回调接到 C 的 `main`。
 
 ## 2. 硬件实现
 

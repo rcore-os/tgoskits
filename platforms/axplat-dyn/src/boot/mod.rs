@@ -5,20 +5,18 @@ mod resources;
 use ax_plat::boot::PrimaryBoot;
 #[cfg(feature = "smp")]
 use ax_plat::boot::SecondaryBoot;
+pub use resources::BootResources;
 use somehal::{
     KernelOp,
     setup::{CpuBindError, CpuIndex, MapError, MmioAddr, MmioOp, MmioRaw},
 };
 
-/// Binds the kernel callbacks to the dynamic platform for the final binary.
-///
-/// Invoke once. The primary callback has signature
-/// `fn(ax_plat::boot::PrimaryBoot) -> !`. When this platform enables SMP the
-/// secondary callback must have signature `fn(ax_plat::boot::SecondaryBoot) -> !`.
-/// Without SMP the second argument can be omitted.
+#[doc(hidden)]
 #[macro_export]
-macro_rules! entry {
-    ($primary:path $(, $secondary:path)? $(,)?) => {
+macro_rules! __primary_cpu {
+    ($primary:ident) => {
+        $crate::__require_secondary_cpu!();
+
         const _: () = {
             #[unsafe(no_mangle)]
             unsafe extern "C" fn __someboot_main() -> ! {
@@ -27,15 +25,36 @@ macro_rules! entry {
                 unsafe { $crate::__entry::start_primary($primary) }
             }
         };
-        $crate::__dynamic_platform_secondary_entry!($($secondary)?);
     };
 }
 
 #[cfg(feature = "smp")]
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __dynamic_platform_secondary_entry {
-    ($secondary:path) => {
+macro_rules! __require_secondary_cpu {
+    () => {
+        // Resolve this item in the entry module, not in an enclosing module.
+        const _: () = self::__AXPLAT_DYN_SECONDARY_CPU_REQUIRED_IN_THIS_MODULE;
+    };
+}
+
+#[cfg(not(feature = "smp"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __require_secondary_cpu {
+    () => {};
+}
+
+#[cfg(feature = "smp")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __secondary_cpu {
+    ($secondary:ident, $function:item) => {
+        $function
+
+        // somehal has an ABI fallback; require a real callback during type checking instead.
+        const __AXPLAT_DYN_SECONDARY_CPU_REQUIRED_IN_THIS_MODULE: () = ();
+
         const _: () = {
             #[unsafe(no_mangle)]
             unsafe extern "C" fn __somehal_secondary(meta: &$crate::__entry::PerCpuMeta) {
@@ -45,16 +64,13 @@ macro_rules! __dynamic_platform_secondary_entry {
             }
         };
     };
-    () => {
-        compile_error!("axplat_dyn::entry! requires a secondary entry when SMP is enabled");
-    };
 }
 
 #[cfg(not(feature = "smp"))]
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __dynamic_platform_secondary_entry {
-    ($($secondary:path)?) => {};
+macro_rules! __secondary_cpu {
+    ($secondary:ident, $($function:tt)*) => {};
 }
 
 /// Starts the kernel on the primary CPU once the platform has its final mappings.

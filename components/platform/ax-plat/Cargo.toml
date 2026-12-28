@@ -16,6 +16,7 @@ fdt = ["dep:fdt-parser"]
 
 [dependencies]
 ax-memory-addr.workspace = true
+ax-plat-macros.workspace = true
 bitflags.workspace = true
 fdt-parser = { version = "0.4", optional = true }
 irq-framework.workspace = true

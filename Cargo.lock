@@ -1380,6 +1380,7 @@ name = "ax-plat"
 version = "0.16.0"
 dependencies = [
  "ax-memory-addr",
+ "ax-plat-macros",
  "bitflags 2.13.2",
  "fdt-parser",
  "irq-framework",
@@ -1390,6 +1391,15 @@ dependencies = [
  "rdif-serial",
  "thiserror 2.0.21",
  "trait-ffi",
+]
+
+[[package]]
+name = "ax-plat-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

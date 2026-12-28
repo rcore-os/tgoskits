@@ -18,9 +18,8 @@ const IPI_LINE: u32 = 0;
 pub(super) const GIC_DOMAIN: IrqDomainId = IrqDomainId(1);
 pub(super) const UART_LINE: u32 = 33;
 
-struct GicV2;
+pub(super) struct GicV2;
 
-#[platform::impl_plat_interface]
 impl IrqIf for GicV2 {
     fn prepare(_vector: TrapVector) {}
 

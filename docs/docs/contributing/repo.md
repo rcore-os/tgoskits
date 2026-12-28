@@ -2,7 +2,7 @@
 
 ## 1. 从开发板找到程序入口
 
-以给新开发板运行 Starry 为例。先看 `platforms/axplat-dyn/bin/starry/src/main.rs`。这个文件决定最终执行哪个内核。它调用 `axplat_dyn::entry!`，把主核入口绑定到 `starry::start`，把次核入口绑定到 `starry::start_secondary`。内核使用的硬件接口由平台提供。
+以给新开发板运行 Starry 为例。先看 `platforms/axplat-dyn/bin/starry/src/main.rs`。这个文件决定最终执行哪个内核。`#[platform::export]` 标记的 `impl` 逐项选择硬件实现。主核调用 `Kernel::<Machine>::new(boot).run()`，次核调用 `Kernel::<Machine>::start_secondary(boot)`。替换板级实现不需要修改内核。
 
 图中实线表示软件包依赖，虚线表示接口实现。三个程序分别编译，每次只选择一个内核。应用与平台在最终链接时相遇。
 

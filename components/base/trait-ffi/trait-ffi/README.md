@@ -33,6 +33,8 @@ fn main() {
 
 也可以继续使用 `clock::impl_trait! { impl Clock for Platform { ... } }`，这时 trait 名使用原始名称且无需导入。两种绑定形式最终都进入同一份定义侧导出逻辑。
 
+聚合多个独立实现时，可用 `Clock!(@bind <Machine as Assembly>::Clock)` 仅导出已有实现；它不生成 `impl`，也不向实现方重复声明签名、ABI 或 feature。仍须确保该接口在最终镜像中只绑定一次。
+
 调用方可以直接使用 `clock::ticks()`，或通过 `call_interface!(Clock::ticks())`、`call_interface!(Clock::ticks)` 和 `call_interface!(Clock::method, arguments)` 按 trait 路径调用。`call::expand` 只路由到普通调用函数，不插入 unsafe 块；unsafe 方法仍要求调用方显式满足契约。
 
 ### 1.2 路径与配置

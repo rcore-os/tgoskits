@@ -10,10 +10,10 @@ mod riscv64_hv;
 #[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
 const RISCV_EXTERNAL_SOURCE_COUNT: usize = 1024;
 
-struct IrqIfImpl;
+/// Discovered interrupt controllers and IRQ routing.
+pub struct InterruptController;
 
-#[impl_plat_interface]
-impl IrqIf for IrqIfImpl {
+impl IrqIf for InterruptController {
     fn prepare(_vector: TrapVector) {}
 
     fn init_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {

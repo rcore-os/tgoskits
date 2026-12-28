@@ -60,7 +60,7 @@ sequenceDiagram
 
 ## 启动入口和启动栈
 
-平台二进制用 `axplat_dyn::entry!(primary, secondary)` 绑定回调。动态平台构造逐核数据、接收早期控制台并安装平台回调，然后完成主核的资源和内存交接。此时本地中断保持屏蔽。
+平台二进制用 `#[platform::export]` 选择本镜像的板级接口实现。`#[axplat_dyn::primary_cpu]` 和 `#[axplat_dyn::secondary_cpu]` 负责接入主核和次核入口，内核启动仍是普通 Rust 调用。动态平台构造逐核数据、接收早期控制台并安装平台回调，然后完成主核的资源和内存交接。此时本地中断保持屏蔽。
 
 1. `bind_current_cpu()` 将主核的逐核区安装到 `cpu_local`，供后续平台锁使用。
 2. `somehal::initialize_boot_resources()` 接收启动资源池和 initramfs。

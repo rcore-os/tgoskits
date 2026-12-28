@@ -30,7 +30,27 @@ mod axstd_loader;
     not(target_os = "uefi"),
     feature = "arceos-efi"
 ))]
-axplat_dyn::entry!(arceos::start_std, arceos::start_secondary);
+axplat_dyn::default_platform!(Machine);
+
+#[cfg(all(
+    target_arch = "loongarch64",
+    not(target_os = "uefi"),
+    feature = "arceos-efi"
+))]
+#[axplat_dyn::primary_cpu]
+fn start_primary(boot: arceos::platform::boot::PrimaryBoot) -> ! {
+    arceos::Kernel::<Machine>::new(boot).run_rust_main()
+}
+
+#[cfg(all(
+    target_arch = "loongarch64",
+    not(target_os = "uefi"),
+    feature = "arceos-efi"
+))]
+#[axplat_dyn::secondary_cpu]
+fn start_secondary(boot: arceos::platform::boot::SecondaryBoot) -> ! {
+    arceos::Kernel::<Machine>::start_secondary(boot)
+}
 
 #[cfg(all(target_arch = "loongarch64", feature = "arceos-efi"))]
 fn main() {

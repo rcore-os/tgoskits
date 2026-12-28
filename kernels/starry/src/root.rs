@@ -11,10 +11,6 @@ pub mod dyn_debug; // Re-export debug macros for use in other modules. It will o
 
 pub mod boot;
 
-#[cfg(feature = "smp")]
-pub use boot::start_secondary;
-pub use boot::{start, start_with_syscall_handler};
-
 #[cfg(all(test, not(axtest)))]
 mod host_link_symbols {
     // Host unit tests do not execute the bare-metal boot path, but someboot's

@@ -341,7 +341,7 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 
 主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
 
-使用动态平台的最终二进制通过 `axplat_dyn::entry!(primary, secondary)` 绑定入口。主核回调接收 `ax_plat::boot::PrimaryBoot`，次核回调接收 `SecondaryBoot`。动态平台未启用对称多处理时可省略次核回调。动态平台继续负责移交早期控制台、启动资源和启动内存，完成后才调用主核回调。内核通过 `ax_plat::boot` 查询启动信息和领取初始内存文件系统，通过 `ax_plat::mem` 查询启动栈与内存映射。资源池操作保留在动态平台，由需要装载下一阶段的二进制显式调用。
+使用动态平台的最终二进制以 `#[platform::export]` 选择板级实现，以 `#[axplat_dyn::primary_cpu]` 和 `#[axplat_dyn::secondary_cpu]` 接入启动入口。核对主次核的 `Kernel<Machine>` 使用相同的已导出装配，检查最终镜像中的 `__someboot_main` 和启用对称多处理时的 `__somehal_secondary` 各有一份。主核回调接收 `ax_plat::boot::PrimaryBoot`，次核回调接收 `SecondaryBoot`。动态平台未启用对称多处理时可省略次核回调。动态平台继续负责移交早期控制台、启动资源和启动内存，完成后才调用主核回调。内核通过 `ax_plat::boot` 查询启动信息和领取初始内存文件系统，通过 `ax_plat::mem` 查询启动栈与内存映射。资源池操作保留在动态平台，由需要装载下一阶段的二进制显式调用。
 
 主核和从核凭证都绑定到创建凭证的处理器。排查早期停顿时，先核对本地存储与逻辑编号，再检查异常向量和 `InitIf` 早期钩子返回时的计数器读数。运行时此时在本地中断关闭的条件下调用一次 `ax_time::init_scheduler_clock`。平台只负责开启硬件计数器。不要在平台重复初始化调度时钟，或在后期钩子中提前开放中断。
 

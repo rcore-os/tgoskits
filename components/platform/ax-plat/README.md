@@ -1,9 +1,18 @@
 # ax-plat
 
 This crate defines the hardware contracts used by TGOSKits kernels.
-A platform provides one implementation of each required trait in the final
-image. The selected kernel re-exports the interfaces and the `trait-ffi`
-implementation macros through its `platform` module.
+Each final image selects one implementation of every required board interface.
+The kernels re-export these contracts as `platform`; an image that uses
+`use arceos::platform` (or the equivalent Axvisor or Starry re-export) does not
+need a direct `ax-plat` dependency.
+
+Define providers with ordinary Rust `impl`s, then put `#[platform::export]`
+on a concrete `impl platform::Platform for Machine` to bind the selected
+providers to the static calling functions below. `Platform` alone does not
+emit any exports. The attribute also supplies the `ExportedPlatform`
+credential needed by `Kernel<Machine>` and rejects multiple assemblies in
+one crate. Bind architecture and optional interfaces separately through
+`trait-ffi`.
 
 ## Platform responsibilities
 
@@ -28,5 +37,5 @@ runtime page tables in `ax-mm`. Enabling `smp` requires the corresponding
 secondary CPU operations. Select `fdt` only when a provider needs a device tree.
 The `host-test` feature selects hosted test providers.
 
-See the [standalone platform](https://github.com/rcore-os/tgoskits/tree/dev/platforms/examples/static)
-and [official platform projects](https://github.com/rcore-os/tgoskits/tree/dev/platforms/examples/axplat-dyn).
+See the [standalone platform](https://github.com/rcore-os/tgoskits/tree/dev/platforms/static-virt)
+and [official platform projects](https://github.com/rcore-os/tgoskits/tree/dev/platforms/axplat-dyn/bin).

@@ -5,8 +5,8 @@ mod paging;
 
 use ax_memory_addr::{pa, va};
 use ax_plat::{
+    Platform as HostedPlatformContract,
     console::{ConsoleDeviceIdError, ConsoleDeviceIdResult, ConsoleHandoffResult, ConsoleIf},
-    impl_plat_interface,
     init::InitIf,
     irq::{HwIrq, IpiTarget, IrqError, IrqId, IrqIf, IrqSource, TrapVector},
     mem::{CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemIf},
@@ -20,8 +20,21 @@ struct DummyMem;
 struct DummyTime;
 struct DummyPower;
 struct DummyIrq;
+struct Host;
 
-#[impl_plat_interface]
+#[ax_plat::export]
+impl HostedPlatformContract for Host {
+    type Boot = DummyInit;
+    type Memory = DummyMem;
+    type Console = DummyConsole;
+    type Timer = DummyTime;
+    type Interrupts = DummyIrq;
+    type Power = DummyPower;
+    type CpuTopology = DummyInit;
+    type Initialization = DummyInit;
+    type Info = DummyInit;
+}
+
 impl InitIf for DummyInit {
     fn init_early(_cpu_id: usize, _arg: usize) {}
 
@@ -34,7 +47,6 @@ impl InitIf for DummyInit {
     fn init_later_secondary(_cpu_id: usize) {}
 }
 
-#[impl_plat_interface]
 impl ConsoleIf for DummyConsole {
     fn write_bytes(_bytes: &[u8]) {
         unimplemented!()
@@ -77,7 +89,6 @@ impl ConsoleIf for DummyConsole {
     }
 }
 
-#[impl_plat_interface]
 impl MemIf for DummyMem {
     fn cpu_shared_memory_model() -> CpuSharedMemoryModel {
         CpuSharedMemoryModel::Coherent
@@ -122,7 +133,6 @@ impl MemIf for DummyMem {
     fn dcache_range(_op: DCacheOp, _addr: ax_memory_addr::VirtAddr, _size: usize) {}
 }
 
-#[impl_plat_interface]
 impl TimeIf for DummyTime {
     fn current_ticks() -> u64 {
         0
@@ -148,7 +158,6 @@ impl TimeIf for DummyTime {
     fn cancel_oneshot_timer() {}
 }
 
-#[impl_plat_interface]
 impl PowerIf for DummyPower {
     #[cfg(feature = "smp")]
     fn cpu_boot(_cpu_id: usize) {}
@@ -166,7 +175,6 @@ impl PowerIf for DummyPower {
     }
 }
 
-#[impl_plat_interface]
 impl IrqIf for DummyIrq {
     fn prepare(_vector: TrapVector) {}
 
@@ -221,10 +229,8 @@ impl IrqIf for DummyIrq {
     }
 }
 
-#[impl_plat_interface]
 impl ax_plat::boot::BootIf for DummyInit {}
 
-#[impl_plat_interface]
 impl ax_plat::cpu::CpuTopologyIf for DummyInit {
     fn resolve_cpu_index(id: usize) -> Option<usize> {
         (id == 0).then_some(0)
@@ -234,9 +240,32 @@ impl ax_plat::cpu::CpuTopologyIf for DummyInit {
     }
 }
 
-#[impl_plat_interface]
 impl ax_plat::platform::PlatformInfoIf for DummyInit {
     fn platform_name() -> &'static str {
         "host"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ax_plat::{ExportedPlatform, boot, platform, platform::PlatformInfoIf, time};
+
+    use super::{DummyConsole, Host};
+
+    impl PlatformInfoIf for DummyConsole {
+        fn platform_name() -> &'static str {
+            "unselected"
+        }
+    }
+
+    fn machine_is_exported<M: ExportedPlatform>() {}
+
+    #[test]
+    fn hosted_assembly_exports_only_the_selected_providers() {
+        machine_is_exported::<Host>();
+        assert_eq!(DummyConsole::platform_name(), "unselected");
+        assert_eq!(platform::platform_name(), "host");
+        assert_eq!(time::frequency_hz(), 1_000_000_000);
+        assert_eq!(boot::bootargs(), None);
     }
 }

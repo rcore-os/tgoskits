@@ -9,7 +9,6 @@ use ax_plat::{
         BootIf, EarlyDisplayDraw, Fdt, FirmwareScanout, Initramfs, InitramfsOwner, InitramfsRange,
         InitramfsReclaim, InitramfsReclaimError, InitramfsTransfer, PhysicalRange,
     },
-    impl_plat_interface,
     mem::PhysAddrRange,
 };
 
@@ -19,10 +18,10 @@ pub(super) fn publish_bootarg() -> usize {
     *BOOTARG.call_once(|| somehal::fdt_addr_phys().unwrap_or(0))
 }
 
-struct BootPlatform;
+/// Firmware boot metadata and transferable resources.
+pub struct BootResources;
 
-#[impl_plat_interface]
-impl BootIf for BootPlatform {
+impl BootIf for BootResources {
     fn bootargs() -> Option<&'static str> {
         somehal::bootargs().or_else(|| Self::get_fdt()?.chosen()?.bootargs())
     }

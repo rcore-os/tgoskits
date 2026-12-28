@@ -10,7 +10,7 @@ Starry combines the shared runtime with Linux-oriented process, memory, signal, 
 
 ### 1.1 Packages
 
-The `starry` library provides the Linux-compatible kernel. The official dynamic platform package binds its boot entry points and produces the `starry` image.
+The `starry` library provides the Linux-compatible kernel. The official dynamic platform exports its `Machine` through `starry::platform`, passes the primary boot token to `starry::Kernel::<Machine>::new(boot).run()`, and uses `starry::Kernel::<Machine>::start_secondary(boot)` for released CPUs. An external platform can use `.run_with_syscall_handler(handler)` to install its handler before starting the first process.
 
 | Package | Directory | Role |
 | --- | --- | --- |

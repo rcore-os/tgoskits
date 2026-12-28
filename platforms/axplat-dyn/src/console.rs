@@ -17,10 +17,10 @@ fn console_irq(raw: usize) -> Option<ax_plat::irq::IrqId> {
     Some(ax_irq::IrqNumber(raw).expect("console IRQ exceeds legacy IRQ width"))
 }
 
-struct ConsoleIfImpl;
+/// Early console and runtime serial handoff.
+pub struct Console;
 
-#[impl_plat_interface]
-impl ConsoleIf for ConsoleIfImpl {
+impl ConsoleIf for Console {
     /// Writes given bytes to the console.
     fn write_bytes(bytes: &[u8]) {
         let mut remaining = bytes;

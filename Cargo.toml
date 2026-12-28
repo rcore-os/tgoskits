@@ -75,6 +75,7 @@ members = [
     "components/memory/*",
     "components/net/ax-net",
     "components/platform/ax-plat",
+    "components/platform/ax-plat-macros",
     "components/runtime/ax-cgroup",
     "components/runtime/ax-config",
     "components/runtime/ax-irq",
@@ -224,6 +225,7 @@ ax-net = { version = "0.13", path = "components/net/ax-net" }
 ax-percpu = { version = "0.4", path = "components/sync/percpu/percpu" }
 ax-percpu-macros = { version = "0.4", path = "components/sync/percpu/percpu_macros" }
 ax-plat = { version = "0.16", path = "components/platform/ax-plat" }
+ax-plat-macros = { version = "0.1", path = "components/platform/ax-plat-macros" }
 axplat-arch = { version = "0.1", path = "platforms/common/axplat-arch" }
 ax-posix-api = { version = "0.6.8", path = "components/compat/ax-posix-api" }
 ax-riscv-plic = { version = "0.4", path = "drivers/intc/riscv_plic" }

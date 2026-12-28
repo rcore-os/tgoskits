@@ -1,11 +1,8 @@
 use ax_lazyinit::OnceLock;
-use ax_plat::{
-    impl_plat_interface,
-    mem::{
-        CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemIf,
-        MemRegionFlags, PhysAddr, PhysMemRegion, StageOneTlbDomain, VirtAddr, VirtAddrRange,
-        VirtualAddressSpaceError, VirtualAddressSpaceLayout,
-    },
+use ax_plat::mem::{
+    CpuSharedMemoryModel, DCacheOp, IomapAttrs, IomapDecision, IomapError, MemIf, MemRegionFlags,
+    PhysAddr, PhysMemRegion, StageOneTlbDomain, VirtAddr, VirtAddrRange, VirtualAddressSpaceError,
+    VirtualAddressSpaceLayout,
 };
 use heapless::Vec;
 use someboot::{
@@ -19,7 +16,8 @@ static VIRTUAL_ADDRESS_SPACE: OnceLock<
     Result<VirtualAddressSpaceLayout, VirtualAddressSpaceError>,
 > = OnceLock::new();
 
-struct MemIfImpl;
+/// Dynamic memory layout, mappings, and cache maintenance.
+pub struct Memory;
 
 fn region_flags(descriptor: &MemoryDescriptor) -> MemRegionFlags {
     let MemoryMapping::Mapped {
@@ -98,8 +96,7 @@ fn runtime_memory_regions() -> Vec<PhysMemRegion, MAX_PHYS_MEMORY_REGIONS> {
     output
 }
 
-#[impl_plat_interface]
-impl MemIf for MemIfImpl {
+impl MemIf for Memory {
     fn cpu_shared_memory_model() -> CpuSharedMemoryModel {
         // All architectures supported by the dynamic platform require their
         // firmware/interconnect to establish coherent cacheable RAM before

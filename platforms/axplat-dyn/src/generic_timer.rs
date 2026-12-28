@@ -5,10 +5,10 @@ use ax_plat::{
     time::{SchedulerClockStability, TimeIf},
 };
 
-struct GenericTimer;
+/// Architectural timer and scheduler clock.
+pub struct Timer;
 
-#[impl_plat_interface]
-impl TimeIf for GenericTimer {
+impl TimeIf for Timer {
     fn current_ticks() -> u64 {
         somehal::timer::ticks() as u64
     }

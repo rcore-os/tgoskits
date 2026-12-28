@@ -1,9 +1,11 @@
 //! An ArceOS kernel linked into a platform's executable.
 //!
-//! The platform implements the contracts in [`platform`], prepares the
-//! primary CPU and passes its boot token and the application to [`start`].
+//! The final image exports a [`platform::Platform`](trait@platform::Platform) and passes the prepared
+//! primary CPU's boot token to [`Kernel::new`].
 
 #![no_std]
+
+use core::marker::PhantomData;
 
 pub use ax_alloc as memory;
 #[cfg(feature = "drivers")]
@@ -23,8 +25,6 @@ pub use ax_net as net;
 pub use ax_percpu as percpu;
 pub use ax_plat as platform;
 pub use ax_plat::boot::{PrimaryBoot, SecondaryBoot};
-#[cfg(feature = "smp")]
-pub use ax_runtime::start_secondary;
 #[cfg(feature = "drivers")]
 pub use ax_runtime::{console, serial};
 pub use ax_runtime::{diagnostics, emergency_console, task, terminate, thread};
@@ -35,15 +35,37 @@ pub use ax_time as time;
 pub use axplat_arch as builtin_arch;
 pub use cpu_local;
 
-/// Runs the application on the primary CPU once shared services are ready.
-/// Returning from the application drains the console and shuts down the platform.
-pub fn start(boot: PrimaryBoot, application: impl FnOnce()) -> ! {
-    ax_runtime::start(boot, ax_runtime::RootPolicy::Automatic, application)
+/// An ArceOS kernel bound to the final image's exported platform.
+pub struct Kernel<P: platform::ExportedPlatform> {
+    boot: PrimaryBoot,
+    platform: PhantomData<fn() -> P>,
 }
 
-/// Enters the compiler-generated Rust startup routine of the platform binary.
-/// Its Rust `main` invokes the application library after standard library setup.
-#[cfg(feature = "std-compat")]
-pub fn start_std(boot: PrimaryBoot) -> ! {
-    start(boot, ax_std::os::libc_compat::run_main)
+impl<P: platform::ExportedPlatform> Kernel<P> {
+    /// Takes ownership of the prepared primary CPU's boot token.
+    pub fn new(boot: PrimaryBoot) -> Self {
+        Self {
+            boot,
+            platform: PhantomData,
+        }
+    }
+
+    /// Runs the application once shared services are ready.
+    /// Returning drains the console and shuts down the platform.
+    pub fn run(self, application: impl FnOnce()) -> ! {
+        ax_runtime::start(self.boot, ax_runtime::RootPolicy::Automatic, application)
+    }
+
+    /// Enters the compiler-generated startup routine, which initializes the
+    /// standard library before invoking the final image's Rust `main`.
+    #[cfg(feature = "std-compat")]
+    pub fn run_rust_main(self) -> ! {
+        self.run(ax_std::os::libc_compat::run_main)
+    }
+
+    /// Consumes the released secondary CPU's boot token and joins scheduling.
+    #[cfg(feature = "smp")]
+    pub fn start_secondary(boot: SecondaryBoot) -> ! {
+        ax_runtime::start_secondary(boot)
+    }
 }

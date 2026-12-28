@@ -24,7 +24,7 @@ const ERROR_IRQS: u32 = 0x780;
 const OVERRUN_IRQ: u32 = 1 << 10;
 
 static CLOSED: AtomicBool = AtomicBool::new(false);
-struct Pl011;
+pub(super) struct Pl011;
 
 pub(super) fn initialize() {
     write(0x30, 0);
@@ -43,7 +43,6 @@ pub(super) fn flush() {
     }
 }
 
-#[platform::impl_plat_interface]
 impl ConsoleIf for Pl011 {
     fn write_bytes(bytes: &[u8]) {
         for byte in bytes {

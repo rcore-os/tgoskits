@@ -9,9 +9,8 @@ use arceos::platform::{
 };
 
 pub(super) const TIMER_LINE: u32 = 30;
-struct PhysicalTimer;
+pub(super) struct PhysicalTimer;
 
-#[platform::impl_plat_interface]
 impl TimeIf for PhysicalTimer {
     fn current_ticks() -> u64 {
         counter()

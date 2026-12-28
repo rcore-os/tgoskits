@@ -92,8 +92,14 @@ pub fn boot_example(backend: &ExampleBackend) -> GuestResult<()> {
 
 /// Starts an Axvisor system with the example backend and a management entry.
 #[cfg(target_env = "musl")]
-pub fn start_example(boot: axvisor::PrimaryBoot, manage: impl FnOnce(ExampleBackend)) -> ! {
-    axvisor::start(boot, || {
+pub fn start_example<P>(
+    boot: <P as axvisor::platform::Platform>::Boot,
+    manage: impl FnOnce(ExampleBackend),
+) -> !
+where
+    P: axvisor::platform::ExportedPlatform,
+{
+    axvisor::Kernel::<P>::new(boot).run(|| {
         let backend = ExampleBackend::default();
         boot_example(&backend).expect("start example guests");
         manage(backend);
@@ -101,4 +107,9 @@ pub fn start_example(boot: axvisor::PrimaryBoot, manage: impl FnOnce(ExampleBack
 }
 
 #[cfg(target_env = "musl")]
-pub use axvisor::start_secondary;
+pub fn start_secondary<P>(boot: <P as axvisor::platform::Platform>::Boot) -> !
+where
+    P: axvisor::platform::ExportedPlatform,
+{
+    axvisor::Kernel::<P>::start_secondary(boot)
+}

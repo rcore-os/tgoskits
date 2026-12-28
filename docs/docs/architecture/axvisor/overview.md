@@ -20,7 +20,8 @@ Axvisor 是第一类虚拟机管理程序。平台工程把 `axvisor` 内核库�
 
 ```mermaid
 flowchart TD
-    P["动态平台入口"] --> H["axvisor::start_std 和从核入口"]
+    P["动态平台装配 Machine"] --> H["主核 Kernel::run_rust_main"]
+    P --> AP["从核 Kernel::start_secondary"]
     H --> R["ax-runtime 初始化宿主"]
     R --> M["平台 main 调用 axvisor::run"]
     B["板卡配置与客户机镜像"] -.-> M
@@ -34,7 +35,7 @@ flowchart TD
 
 ## 分层职责
 
-需要自带虚拟化后端的平台可以调用 `axvisor::start`，将客户机管理交给自己的启动函数。平台通过 `axvisor::backend::GuestBackend` 接入客户机操作，并用 `boot_guests` 复用启动选择逻辑。接口示例在 `tests/contracts/axvisor-backend/`。官方平台选择内置的 AxVM 实现。
+需要自带虚拟化后端的平台可以调用 `axvisor::Kernel::<Machine>::new(boot).run(application)`，将客户机管理交给自己的启动函数。平台通过 `axvisor::backend::GuestBackend` 接入客户机操作，并用 `boot_guests` 复用启动选择逻辑。接口示例在 `tests/contracts/axvisor-backend/`。官方平台选择内置的 AxVM 实现。
 
 ## 运行时模块
 

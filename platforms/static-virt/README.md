@@ -1,6 +1,6 @@
 # 静态 QEMU virt 平台
 
-这个示例是独立的 Cargo 工作区，只依赖 ArceOS 内核库。平台应用持有引导入口、链接脚本、处理器区域、内存清单、GICv2、PL011 和本地定时器。平台准备引导处理器后，将 `PrimaryBoot` 交给 `arceos::start`。应用创建工作任务并等待其退出。工作任务以单次定时器睡眠至少 25 毫秒，醒来后核对单调时钟。主任务回收后输出 `static virt: timer wake and task switch completed`，随后由运行时关机。
+这个示例是独立的 Cargo 工作区，只依赖 ArceOS 内核库。平台应用持有引导入口、链接脚本、处理器区域、内存清单、GICv2、PL011 和本地定时器，并在本地 `Machine` 上显式导出九项平台实现。平台准备引导处理器后，将 `PrimaryBoot` 交给 `arceos::Kernel::<Machine>::new(boot).run(kernel_main)`。应用创建工作任务并等待其退出。工作任务以单次定时器睡眠至少 25 毫秒，醒来后核对单调时钟。主任务回收后输出 `static virt: timer wake and task switch completed`，随后由运行时关机。
 
 - AArch64 通过 `arceos/builtin-arch` 选择官方处理器后端。此配置不启用性能监测单元，设备树解析和动态平台组件不进入依赖图。
 - ARMv7-A 由本项目的 `armv7.rs` 提供本地中断、屏障、处理器局部寄存器、陷阱向量和任务切换实现。它使用真实的特权指令，并通过同一平台契约接入运行时。
