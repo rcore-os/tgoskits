@@ -71,6 +71,7 @@ fn renders_common_symbols_for_all_arches() {
         LinkerArch::Loongarch64,
         LinkerArch::X86_64,
         LinkerArch::Riscv64,
+        LinkerArch::Riscv32,
     ] {
         let script = render_linker_script(arch, CONFIG);
         assert_common_contract(&script);
@@ -108,7 +109,11 @@ fn preserves_arch_specific_linker_contracts() {
     assert!(riscv64.contains(".dynamic : ALIGN(8)"));
     assert!(!riscv64.contains("*(.dynamic .dynsym .dynstr .hash .gnu.hash)"));
 
-    for script in [&aarch64, &loongarch64, &riscv64] {
+    let riscv32 = render_linker_script(LinkerArch::Riscv32, CONFIG);
+    assert!(riscv32.contains("OUTPUT_ARCH(riscv)"));
+    assert!(riscv32.contains("KEEP(*(.text._head))"));
+
+    for script in [&aarch64, &loongarch64, &riscv64, &riscv32] {
         assert!(!script.contains("__CPU_LOCAL_TSS_OFFSET"));
     }
 }
@@ -137,6 +142,7 @@ fn omits_tls_program_header_and_sections_when_kernel_tls_is_disabled() {
         LinkerArch::Loongarch64,
         LinkerArch::X86_64,
         LinkerArch::Riscv64,
+        LinkerArch::Riscv32,
     ] {
         let script = render_linker_script(arch, NO_TLS_CONFIG);
 
@@ -155,11 +161,29 @@ fn preserves_tls_sections_when_kernel_tls_is_enabled() {
         LinkerArch::Loongarch64,
         LinkerArch::X86_64,
         LinkerArch::Riscv64,
+        LinkerArch::Riscv32,
     ] {
         let script = render_linker_script(arch, CONFIG);
         assert!(script.contains(".tdata :"), "{arch:?} lost .tdata");
         assert!(script.contains(".tbss :"), "{arch:?} lost .tbss");
     }
+}
+
+#[test]
+fn source_paths_cover_all_linker_templates_and_fragments() {
+    let paths = linker::source_paths();
+    for template in [
+        "src/arch/aarch64/link.ld",
+        "src/arch/loongarch64/link.ld",
+        "src/arch/x86_64/link.ld",
+        "src/arch/riscv/link.ld",
+    ] {
+        assert!(
+            paths.contains(&template),
+            "missing linker template {template}"
+        );
+    }
+    assert!(paths.contains(&"src/ld/bss-no-tls.ld"));
 }
 
 #[test]

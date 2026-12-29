@@ -15,6 +15,8 @@ impl EfiArchive {
         Self::build_with_spec(target, None, features)
     }
 
+    /// Only the direct boot contract test supplies a target spec.
+    #[allow(dead_code)]
     pub(crate) fn build_with_target_spec(target: &str, target_spec: &Path, features: &str) -> Self {
         Self::build_with_spec(target, Some(target_spec), features)
     }
