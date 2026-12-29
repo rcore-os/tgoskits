@@ -16,23 +16,11 @@ Run the paired board benchmark:
 cargo xtask bench --os starry --test uvc --board-type OrangePi-5-Plus
 ```
 
-The default `--os starry` lifecycle runs the same workload on the board's
-default Linux first and then on StarryOS. The Linux side uses an auto-login
-ordinary user shell and verifies `uname` and `/proc/version`; it never elevates
-privileges. Reading `/dev/video0` is not sufficient by itself: libuvc also needs
-USB interface access, and missing permission makes `uvc_open` fail. Do not use a
-V4L2 smoke as a substitute for the UVC measurement. A board lease, a writable
-working directory, the same Orange Pi 5 Plus and UVC camera on both sides,
-network access to download current-session assets, `sha256sum`, and `mktemp`
-are required; never reuse an old program. `--os linux` runs only Linux for
-preflight and is not a formal pair. The underlying
-`cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc` command remains
-available for single-side protocol diagnostics.
+Linux 端通过内核 `uvcvideo` 驱动采集，自动登录用户需要对 `/dev/video0` 有读写权限（通常由 `video` 组提供）。程序检查驱动名和实际协商的 MJPEG 160×120、10 fps 模式，使用 V4L2 流式缓冲区接收真实帧。Starry 继续通过 libuvc 访问 USB 接口。对比结果包含两种系统采集栈的开销。Linux 无需写入原始 USB 节点，脚本不会修改设备权限或请求管理员密码。
 
-The lifecycle regression keeps one libuvc device handle open while it executes
-three `streaming -> alt 0 -> streaming` rounds. Each round receives frames,
-stops the stream, and starts it again. Success requires the lifecycle marker,
-non-zero aggregate frame/byte counters, and exactly one saved final frame:
+配对运行需要同一块板和摄像头、可写的临时目录、网络、`sha256sum` 和 `mktemp`。两端下载当前会话的程序。`--os linux` 只用于单端诊断。Starry 保留最低数据量模式选择，报告核对格式、分辨率、帧率、帧间隔和轮次。
+
+两端保持一个设备句柄打开，执行三轮各 3 秒的启停，检查每轮收到的帧和字节，最后保存一张 JPEG。Linux 检查 STREAMON 和 STREAMOFF，Starry 检查 libuvc 的异步传输取消。任一端失败或相机模式不匹配都会拒绝配对。Linux 日志包含 `backend=uvcvideo`。Starry 的输出如下。
 
 ```text
 uvc-fps: lifecycle PASS rounds=3 active_alt=streaming->0->streaming pause_resume=ok async_iso_cancel_completion=ok

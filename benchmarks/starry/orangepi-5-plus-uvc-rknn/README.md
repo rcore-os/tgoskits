@@ -227,21 +227,11 @@ cargo xtask bench --os starry --test uvc-rknn \
   --board-type OrangePi-5-Plus
 ```
 
-`--os starry` runs the benchmark board workload on the board's default Linux
-first, then boots StarryOS and runs the same UVC capture plus RKNN inference.
-The Linux side uses an auto-login ordinary user shell and verifies `uname` and
-`/proc/version`; it never elevates privileges. Both sides require the same
-Orange Pi 5 Plus, UVC camera and NPU with device access, a writable working
-directory, network access to download current-session assets, `sha256sum`,
-`mktemp`, and the predeployed runtime tree. Reading `/dev/video0` is not enough:
-libuvc needs USB interface access, and missing permission makes `uvc_open` fail.
-Do not replace the UVC measurement with a V4L2 smoke. Any upload must come from
-the current session, never an old program. `--os linux` runs only Linux for
-preflight and is not a formal pair. Only `configs/board-orangepi-5-plus-bench.toml`
-is the performance config for unified bench. The default smoke config
-`board-orangepi-5-plus.toml` and `configs/board-orangepi-5-plus-long-run.toml`
-remain original single-side diagnostics and are not valid `bench --board-config`
-values.
+`--os starry` 依次在同一块板的 Linux 和 Starry 上运行。两端使用当前会话部署包、同一摄像头和 NPU，完成固定图片校验，再执行 60 秒的 160×120、10 fps 采集与推理。Linux 普通用户需要可读写 `/dev/video0` 和访问 NPU。Linux 通过 [uvcvideo 采集实现](../orangepi-5-plus-uvc/linux_uvc.c) 获取 MJPEG 帧，Starry 使用 libuvc，两端共用帧处理、解码、推理和统计逻辑。结果包含系统采集栈和图像预处理路径的差异。
+
+Linux 的 NPU 与 RGA 可能使用不同的 IOMMU 地址空间。Linux 端通过 DMA-BUF 暂存 RGA 输出，再复制到 RKNN 输入映射，避免跨设备传递 NPU 地址。RGA 不可用时沿用原有的 CPU 图像转换，推理仍由 NPU 执行。Starry 配对端保留原有的直接写入路径。
+
+配对运行需要网络和可写的临时目录，不使用旧的持久化部署包。`--os linux` 只运行 Linux 端。统一入口只接受 `configs/board-orangepi-5-plus-bench.toml`，默认 smoke 和长跑配置用于单端诊断。
 
 For single-side protocol diagnostics, the underlying app command remains:
 

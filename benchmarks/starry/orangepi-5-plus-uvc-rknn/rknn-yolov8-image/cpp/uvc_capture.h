@@ -101,6 +101,8 @@ struct UvcCaptureOptions {
 };
 
 struct UvcCaptureSession {
+    struct linux_uvc *kernel_camera = nullptr;
+    UvcCaptureOptions kernel_mode;
     UvcApi api;
     uvc_context *ctx = NULL;
     uvc_device *dev = NULL;
@@ -135,7 +137,7 @@ bool uvc_yuyv_image_layout(
     size_t *source_size);
 
 bool start_uvc_capture(UvcCaptureSession *session, const UvcCaptureOptions *options);
-void stop_uvc_capture(UvcCaptureSession *session);
+bool stop_uvc_capture(UvcCaptureSession *session);
 bool snapshot_latest_capture(SharedState *state, LatestFrame *frame);
 UvcCaptureCounters capture_counters(SharedState *state);
 int frame_to_image(const LatestFrame &frame, image_buffer_t *image);

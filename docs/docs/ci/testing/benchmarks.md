@@ -117,7 +117,11 @@ Starry QEMU 与板卡基准都通过同一入口执行真实 Linux 对照。`--o
 
 QEMU 配对由 `benchmark_qemu()` 复用同一份 rootfs，只改变启动镜像并丢弃写入。板卡配对由 `benchmark_board()` 先在默认 Linux 上运行，再启动 StarryOS，两端使用同一块板卡、同一设备与同一组工作负载参数。Linux 端自动登录普通用户 shell 后核对 `uname` 与 `/proc/version`，命令不会自动提权；运行前必须具备目标设备访问权限和工作目录写权限。普通 Linux 进程按 Starry 最终 CPU 容量限制亲和性，必要时使用 `taskset`；逻辑 CPU 编号相同不代表两端硬件同构。两端会话脚本需要网络下载本次资产，并依赖 `sha256sum` 与 `mktemp`；离线板原 `cargo xtask starry app board --linux-stage` 仅用于手工诊断，不能用无网络的旧持久化程序参与统一配对。上传阶段只使用本次生成的新程序，不得复用旧程序；`block-rw` 还要求 `HOME` 与 `/` 位于同一根设备。两端原始输出保持分开，互不覆盖。
 
-两个 UVC 用例要求 libuvc 能访问 USB 接口。默认登录用户可读 `/dev/video0` 并不代表满足该权限，缺少 USB 接口权限时 `uvc_open` 会拒绝，不能用 V4L2 smoke 代替 UVC 测量。AKA-00 需先按文档准备并部署归档，预置串口自动登录的默认 Linux 和可用 TPU；出现登录提示时安全停止。
+两个 UVC 用例的 Linux 端通过内核 `uvcvideo` 驱动采集，自动登录用户需要对 `/dev/video0` 有读写权限（通常由 `video` 组提供）。程序检查驱动名和实际协商的 MJPEG 160×120、10 fps 模式，使用 V4L2 流式缓冲区接收真实帧。Starry 继续通过 libuvc 访问 USB 接口。对比结果包含两种系统采集栈的开销。Linux 无需写入原始 USB 节点，脚本不会修改设备权限或请求管理员密码。
+
+运行 `uvc` 时，两端各保持一个设备句柄打开，执行三轮各 3 秒的启停，检查每轮收到的帧和字节，最后保存一张 JPEG。Linux 检查 STREAMON 和 STREAMOFF，Starry 检查 libuvc 的异步传输取消。任一端失败或相机模式不匹配都会拒绝配对。`uvc-rknn` 在两端使用同一套图片校验、解码和 60 秒推理流程。
+
+AKA-00 需先按文档准备并部署归档，预置串口自动登录的默认 Linux 和可用 TPU；出现登录提示时安全停止。
 
 每一端在启动被测系统前打印一行开始边界，成功并完成清理后再打印结束边界；边界必须独立成行，若前一输出没有行尾换行，应先在边界前补换行，避免与原始输出粘连，其余原始输出保持不裁剪。边界中的 `case` 使用应用在磁盘和发现树中的实际路径，例如 CLI `ltp-hackbench` 对应 `benchmark/qemu/ltp-hackbench`，手工 CLI `sysbench-board` 也沿用实际应用路径 `benchmark/sysbench`，不能替换成短名；`os` 为 `linux` 或 `starry`。下面的 QEMU 示例也适用于板卡配对，只需替换实际应用路径：
 

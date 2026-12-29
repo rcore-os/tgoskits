@@ -119,7 +119,15 @@ else
   mkdir -p /root/uvc-frames
 fi
 sleep 5
-if "$program" --device 0 --format mjpeg --auto-min-data --interval-sec 1 \
+# Linux uvcvideo does not expose the raw descriptor bitrate used by
+# libuvc's minimum-data selection. Request the board camera's matching mode.
+# The paired report rejects any difference in format, size, rate or interval.
+if [ "$bench_os" = linux ]; then
+  set -- --width 160 --height 120 --fps 10
+else
+  set -- --auto-min-data
+fi
+if "$program" --device 0 --format mjpeg "$@" --interval-sec 1 \
   --duration-sec 3 --restart-rounds 3 --save-dir "$frames_dir" --save-last \
   --max-saved 1; then
   helper_status=0
