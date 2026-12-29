@@ -579,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn ramfs_rename_advances_source_inode_ctime() {
+    fn ramfs_rename_advances_inode_ctime() {
         use core::{
             sync::atomic::{AtomicU64, Ordering},
             time::Duration,
@@ -621,6 +621,10 @@ mod tests {
             // Directory renames advance the moved directory inode's ctime too.
             let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
             let dir_created = dir.metadata().unwrap();
+            let victim = root
+                .create("renamed-dir", CreateSpec::Directory, attr)
+                .unwrap();
+            let before = victim.metadata().unwrap();
             TEST_CLOCK_SECS.store(200, Ordering::Release);
             root.rename("dir", &root, "renamed-dir").unwrap();
             let dir_renamed = root
@@ -630,6 +634,11 @@ mod tests {
                 .unwrap();
             assert_eq!(dir_renamed.ctime, FileTime::from_secs(200));
             assert_eq!(dir_renamed.mtime, dir_created.mtime);
+            // The open handle still refers to the displaced directory.
+            let after = victim.metadata().unwrap();
+            assert_eq!(after.ctime, FileTime::from_secs(200));
+            assert_eq!(after.mtime, before.mtime);
+            assert_eq!(after.atime, before.atime);
 
             // Replacing an existing destination still advances the moved
             // source inode's ctime and preserves its older mtime.
