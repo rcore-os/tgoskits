@@ -180,3 +180,153 @@ impl super::mmu::El2 {
         unsafe { exception_return(argument) }
     }
 }
+
+core::arch::global_asm!(
+    ".pushsection .text.ax_cpu_el1_trampoline, \"ax\"",
+    ".balign 16",
+    ".global __ax_cpu_el1_trampoline_start",
+    ".hidden __ax_cpu_el1_trampoline_start",
+    ".global __ax_cpu_el1_trampoline_end",
+    ".hidden __ax_cpu_el1_trampoline_end",
+    "__ax_cpu_el1_trampoline_start:",
+    // Entry ABI at VA == PA inside an identity-mapped EL1 page:
+    //   x0 = opaque argument forwarded unchanged to the target entry (DTB PA)
+    //   x1 = target kernel physical entry address
+    "    msr daifset, #0xf",
+    "    mrs x2, sctlr_el1",
+    "    movz x3, #0x1005", // M (bit 0) | C (bit 2) | I (bit 12)
+    "    bic x2, x2, x3",
+    "    msr sctlr_el1, x2",
+    "    isb",
+    "    ic iallu",
+    "    dsb nsh",
+    "    isb",
+    "    tlbi vmalle1",
+    "    dsb nsh",
+    "    isb",
+    "    mov x4, x1",
+    "    mov x1, xzr",
+    "    mov x2, xzr",
+    "    mov x3, xzr",
+    "    br x4",
+    "__ax_cpu_el1_trampoline_end:",
+    ".popsection",
+);
+
+unsafe extern "C" {
+    static __ax_cpu_el1_trampoline_start: u8;
+    static __ax_cpu_el1_trampoline_end: u8;
+}
+
+/// Active EL1 stage-one translation parameters governing a `TTBR0_EL1` identity walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct El1IdentityGeometry {
+    /// Virtual-address width decoded from `TCR_EL1.T0SZ`.
+    pub va_bits: u32,
+    /// Effective physical-address width, bounded by `ID_AA64MMFR0_EL1.PARange`,
+    /// `TCR_EL1.IPS`, and 48 bits for four-level 4 KiB translation.
+    pub pa_bits: u32,
+    /// Whether `TCR_EL1.EPD0` disables `TTBR0_EL1` translation walks.
+    pub ttbr0_disabled: bool,
+    /// Whether `TCR_EL1.TG0` selects the 4 KiB translation granule.
+    pub tg0_is_4k: bool,
+    /// Whether `TCR_EL1.A1` selects `TTBR1_EL1.ASID` instead of `TTBR0_EL1.ASID`.
+    pub a1_uses_ttbr1_asid: bool,
+    /// Raw `MAIR_EL1` attribute-indirection register value.
+    pub mair: u64,
+}
+
+impl super::mmu::El1 {
+    /// Reads the active EL1 stage-one parameters needed to place and encode a
+    /// `TTBR0_EL1` identity-mapped trampoline table.
+    ///
+    /// Returns `None` if `ID_AA64MMFR0_EL1.PARange` or `TCR_EL1.IPS` carries a
+    /// reserved encoding.
+    pub fn identity_geometry() -> Option<El1IdentityGeometry> {
+        let va_bits = 64u32.checked_sub(TCR_EL1.read(TCR_EL1::T0SZ) as u32)?;
+        let mmfr0_pa_bits = decode_pa_range_bits(ID_AA64MMFR0_EL1.read(ID_AA64MMFR0_EL1::PARange))?;
+        let tcr_ips_bits = decode_pa_range_bits(TCR_EL1.read(TCR_EL1::IPS))?;
+        Some(El1IdentityGeometry {
+            va_bits,
+            pa_bits: mmfr0_pa_bits.min(tcr_ips_bits),
+            ttbr0_disabled: TCR_EL1.is_set(TCR_EL1::EPD0),
+            tg0_is_4k: TCR_EL1.matches_all(TCR_EL1::TG0::KiB_4),
+            a1_uses_ttbr1_asid: TCR_EL1.is_set(TCR_EL1::A1),
+            mair: MAIR_EL1.get(),
+        })
+    }
+
+    /// Returns the position-independent AArch64 EL1 terminal trampoline stub.
+    ///
+    /// Entry ABI (at `VA == PA` in an identity-mapped 4 KiB EL1 page):
+    /// - `x0`: opaque argument forwarded unchanged to the target entry (DTB PA).
+    /// - `x1`: target kernel physical entry address.
+    /// - Masks DAIF, disables `SCTLR_EL1.{M, C, I}`, invalidates local I-cache
+    ///   and TLB, clears `x1..=x3`, and branches to `x1`.
+    pub fn kernel_trampoline_bytes() -> &'static [u8] {
+        let start = (&raw const __ax_cpu_el1_trampoline_start).addr();
+        let end = (&raw const __ax_cpu_el1_trampoline_end).addr();
+        let len = end
+            .checked_sub(start)
+            .expect("EL1 trampoline end precedes start");
+        // SAFETY: `__ax_cpu_el1_trampoline_start..end` bounds the immutable,
+        // position-independent machine-code stub emitted in this module.
+        unsafe { core::slice::from_raw_parts(start as *const u8, len) }
+    }
+
+    /// Installs an owned `TTBR0_EL1` identity table and transfers execution
+    /// through the copied trampoline stub to `entry_pa` with MMU and caches
+    /// disabled, `x0 = arg0`, and `x1..=x3 = 0`.
+    ///
+    /// # Safety
+    /// - Execute at EL1 with all competing CPUs, interrupts, and DMA producers
+    ///   quiesced; this function never returns.
+    /// - `identity_root` must be a valid 4 KiB-aligned stage-1 root whose
+    ///   tables remain live, cleaned to PoC, and map `trampoline_pa` 1:1 with
+    ///   global read-only executable Normal attributes matching `MAIR_EL1` and
+    ///   `TCR_EL1` (ensuring safety even when `TCR_EL1.A1` selects
+    ///   `TTBR1_EL1.ASID` or `SCTLR_EL1.WXN` is set).
+    /// - `trampoline_pa` must hold a PoC-cleaned copy of
+    ///   [`Self::kernel_trampoline_bytes`].
+    /// - `entry_pa` and any data referenced via `arg0` must already be cleaned
+    ///   and invalidated to PoC.
+    pub unsafe fn enter_kernel_via_trampoline(
+        identity_root: crate::PhysAddr,
+        trampoline_pa: crate::PhysAddr,
+        entry_pa: crate::PhysAddr,
+        arg0: usize,
+    ) -> ! {
+        let space = crate::mmu::HardwareAddressSpace::new(identity_root, 0);
+        // SAFETY: the caller quiesced competing CPUs, IRQs, and DMA, and
+        // retains the PoC-cleaned identity tables, trampoline, and payload.
+        unsafe {
+            core::arch::asm!("msr daifset, #0xf", options(nostack));
+            Self::write_user_address_space(space);
+            Self::flush_tlb(None);
+            super::asm::flush_icache_all();
+            barrier::dsb(barrier::SY);
+            barrier::isb(barrier::SY);
+            core::arch::asm!(
+                "br {trampoline}",
+                trampoline = in(reg) trampoline_pa.as_usize(),
+                in("x0") arg0,
+                in("x1") entry_pa.as_usize(),
+                options(noreturn, nostack),
+            );
+        }
+    }
+}
+
+const fn decode_pa_range_bits(encoded: u64) -> Option<u32> {
+    match encoded {
+        0 => Some(32),
+        1 => Some(36),
+        2 => Some(40),
+        3 => Some(42),
+        4 => Some(44),
+        5 => Some(48),
+        // Clamp 52-bit hardware to 48 bits to match four-level 4 KiB paging.
+        6 => Some(48),
+        _ => None,
+    }
+}

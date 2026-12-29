@@ -78,7 +78,12 @@ pub(crate) fn fdt_base() -> Option<fdt_raw::Fdt<'static>> {
     .then_some(fdt)
 }
 
-pub(crate) fn fdt_bytes() -> Option<&'static [u8]> {
+/// Returns the validated read-only byte slice of the retained flattened device
+/// tree, if one was recorded by the platform.
+///
+/// Structural and reservation-table validation remain the caller's
+/// responsibility when consuming untrusted or edited device-tree contents.
+pub fn fdt_bytes() -> Option<&'static [u8]> {
     let fdt_addr = fdt_addr()?;
     // SAFETY: the global FDT address points to firmware memory or the saved
     // early RAM copy, both of which stay valid for the boot lifetime.
