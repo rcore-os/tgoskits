@@ -4,7 +4,8 @@ use ax_sync::RawSpinLock;
 use log::{info, warn};
 use pcie::CommandRegister;
 use rd_net::{
-    DriverGeneric, NetDevice, NetDeviceParts, NetError, NetPollIrqControl, NetRearmResult,
+    DriverGeneric, NetDevice, NetDeviceParts, NetError, NetPollIrqControl, NetQueueCounts,
+    NetRearmResult,
 };
 use rdrive::probe::{
     OnProbeError,
@@ -80,20 +81,35 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
     if dev.chip_version() == ChipVersion::Rtl8125B && revision == 0x05 {
         // RTL8125B ISR V2 uses non-contiguous table indices. Keep all
-        // reserved holes masked and publish only the five live bindings.
+        // reserved holes masked and publish only the live bindings.
         match PciIrqLease::allocate(probe.endpoint_mut(), info, 22) {
             Ok(lease) => {
                 let all = lease.binding_info();
                 let mut sources = Vec::new();
+                let requested = NetQueueCounts {
+                    rx: 2,
+                    tx: if cfg!(feature = "rtl8125-single-tx") {
+                        1
+                    } else {
+                        2
+                    },
+                };
+                let counts = dev
+                    .enable_rss(requested)
+                    .map_err(|_| OnProbeError::Unsupported("RTL8125B RSS configuration failed"))?;
                 for id in [0, 1, 16, 18, 21] {
+                    if id == 18 && counts.tx == 1 {
+                        continue;
+                    }
                     let irq = all
                         .irq_for_source_cloned(id)
                         .ok_or(OnProbeError::Unsupported("missing RTL8125B MSI-X source"))?;
                     sources.push((id, irq));
                 }
-                dev.enable_rss_pair()
-                    .map_err(|_| OnProbeError::Unsupported("RTL8125B RSS configuration failed"))?;
-                info!("RTL8125B at {address}: two RSS queue pairs, MSI-X RX 0/1 TX 16/18 link 21");
+                info!(
+                    "RTL8125B at {address}: RSS RX={} TX={}, MSI-X link 21",
+                    counts.rx, counts.tx
+                );
                 return probe.into_platform_device().register_net_with_info(
                     DRIVER_NAME,
                     MsixNic { dev, lease },

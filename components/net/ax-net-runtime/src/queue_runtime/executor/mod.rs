@@ -8,10 +8,10 @@ use rd_net::{
 };
 
 use super::{
-    COMMAND_PRUNE, COMMAND_QUARANTINE, COMMAND_RUN, COMMAND_STOP, COMMAND_WAIT, CPU_ROUND_BUDGET,
-    PollGroupState, QUEUE_BUDGET, QueueNotification, STATE_MASK, STATE_MISSED, STATE_POLLING,
-    STATE_SCHEDULED, STATUS_EMPTY, STATUS_FAILED, STATUS_PENDING, STATUS_READY, SpscConsumer,
-    SpscProducer, TxQueueDiscipline,
+    COMMAND_PARK, COMMAND_PRUNE, COMMAND_QUARANTINE, COMMAND_RUN, COMMAND_STOP, COMMAND_WAIT,
+    CPU_ROUND_BUDGET, PollGroupState, QUEUE_BUDGET, QueueNotification, STATE_MASK, STATE_MISSED,
+    STATE_POLLING, STATE_SCHEDULED, STATUS_EMPTY, STATUS_FAILED, STATUS_PENDING, STATUS_READY,
+    SpscConsumer, SpscProducer, TxQueueDiscipline,
 };
 use crate::{
     device::{
@@ -94,6 +94,7 @@ impl RxBufferRecycler for RxRecycler {
 }
 
 pub(super) struct ProtocolGroupPort {
+    pub(super) can_tx: bool,
     pub(super) rx_ready: SpscConsumer<RxCompletion>,
     pub(super) rx_recycler: Arc<RxRecycler>,
     pub(super) tx_ready: SpscProducer<TxRequest>,
@@ -145,6 +146,9 @@ impl ProtocolGroupPort {
         options: TxSubmitOptions,
         fill: &mut dyn FnMut(&mut [u8]),
     ) -> NetDeviceResult {
+        if self.shared.is_disabled() {
+            return Err(NetDeviceError::Stopped);
+        }
         let Some(mut buffer) = self.tx_spares.pop().or_else(|| self.tx_free.pop()) else {
             return Err(NetDeviceError::Again);
         };
@@ -218,7 +222,11 @@ impl EthernetFramePort for QueueFramePort {
         options: TxSubmitOptions,
         fill: &mut dyn FnMut(&mut [u8]),
     ) -> NetDeviceResult {
-        if self.groups.is_empty() {
+        if !self
+            .groups
+            .iter()
+            .any(|g| g.can_tx && !g.shared.is_disabled())
+        {
             return Err(NetDeviceError::Stopped);
         }
         let TxQueueDiscipline::Fifo { max_frames } = self.tx_queue_discipline else {
@@ -330,12 +338,24 @@ impl QueueFramePort {
         fill: &mut dyn FnMut(&mut [u8]),
     ) -> NetDeviceResult {
         if let Some(hash) = options.flow_hash {
-            let index = hash as usize % self.groups.len();
-            return self.groups[index].transmit_frame_with_options(frame_len, options, fill);
+            let count = self.groups.iter().filter(|g| g.can_tx).count();
+            if count == 0 {
+                return Err(NetDeviceError::Stopped);
+            }
+            let group = self
+                .groups
+                .iter_mut()
+                .filter(|g| g.can_tx)
+                .nth(hash as usize % count)
+                .ok_or(NetDeviceError::Stopped)?;
+            return group.transmit_frame_with_options(frame_len, options, fill);
         }
         for offset in 0..self.groups.len() {
             let index = (self.next_tx + offset) % self.groups.len();
             let mut filled = false;
+            if !self.groups[index].can_tx || self.groups[index].shared.is_disabled() {
+                continue;
+            }
             let mut fill_once = |target: &mut [u8]| {
                 filled = true;
                 fill(target);
@@ -505,10 +525,10 @@ impl QueueGroupExecutor {
         // In addition to the hardware ring, allow one ring/batch of detached
         // tokens. Protocol consumers cannot cause unbounded DMA allocation by
         // retaining received packets; reaching the limit uses the drop path.
-        if self.rx_extra_buffers >= self.group.rx.capacity().max(QUEUE_BUDGET) {
+        if self.rx_extra_buffers >= self.group.rx.as_ref()?.capacity().max(QUEUE_BUDGET) {
             return None;
         }
-        let buffer = self.group.rx.allocate_replacement().ok()?;
+        let buffer = self.group.rx.as_ref()?.allocate_replacement().ok()?;
         self.rx_extra_buffers += 1;
         Some(buffer)
     }
@@ -546,17 +566,17 @@ impl QueueGroupExecutor {
                 };
             }
         }
-        let tx_capacity = self.group.tx.capacity();
-        for _ in 0..tx_capacity {
-            let buffer = self
-                .group
-                .tx_pool
-                .allocate(self.group.tx_pool.buffer_size())?;
-            self.tx_free
-                .push(buffer)
-                .map_err(|_| NetError::InvalidParts)?;
+        if let Some((tx, pool)) = &self.group.tx {
+            for _ in 0..tx.capacity() {
+                let buffer = pool.allocate(pool.buffer_size())?;
+                self.tx_free
+                    .push(buffer)
+                    .map_err(|_| NetError::InvalidParts)?;
+            }
         }
-        self.group.rx.initial_refill(self.group.rx.capacity())?;
+        if let Some(rx) = &mut self.group.rx {
+            rx.initial_refill(rx.capacity())?;
+        }
         let pending = match self
             .group
             .irq_control
@@ -605,76 +625,74 @@ impl QueueGroupExecutor {
 
         let tx_completion_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let mut tx_completed = 0;
-        while tx_completed < tx_completion_budget {
-            let Some(buffer) = self.group.tx.reclaim() else {
-                break;
-            };
-            tx_completed += 1;
-            work += 1;
-            if let Err(buffer) = self.tx_free.push(buffer) {
-                self.pending_tx_free = Some(buffer);
-                return GroupPollOutcome::Blocked(work);
+        if let Some((tx, _)) = &mut self.group.tx {
+            while tx_completed < tx_completion_budget {
+                let Some(buffer) = tx.reclaim() else {
+                    break;
+                };
+                tx_completed += 1;
+                work += 1;
+                if let Err(buffer) = self.tx_free.push(buffer) {
+                    self.pending_tx_free = Some(buffer);
+                    return GroupPollOutcome::Blocked(work);
+                }
+                crate::request_poll();
             }
-            crate::request_poll();
         }
-
         let tx_submit_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let mut submitted = 0;
-        while submitted < tx_submit_budget {
-            let request = match self.pending_tx.take().or_else(|| self.tx_ready.pop()) {
-                Some(request) => request,
-                None => break,
-            };
-            // The protocol sets the buffer length to the frame length before
-            // queueing the request, so this is what the driver receives.
-            let frame_len = request.buffer.len();
-            match self
-                .group
-                .tx
-                .submit_with_options(request.buffer, request.options)
-            {
-                Ok(()) => {
-                    submitted += 1;
-                    work += 1;
-                    self.shared.stats.record_tx_submit(request.options);
-                    report_tx_submit(TxSubmitReport {
-                        checksum: request.options.checksum,
-                        tso_mss: request.options.tso_mss,
-                        identity: self.shared.identity,
-                        len: frame_len,
-                    });
-                }
-                Err(error) => {
-                    let (buffer, reason) = error.into_parts();
-                    if let Some(reported) = backpressure_reason(&reason) {
-                        report_queue_backpressure(QueueBackpressureReport {
+        if let Some((tx, _)) = &mut self.group.tx {
+            while submitted < tx_submit_budget {
+                let request = match self.pending_tx.take().or_else(|| self.tx_ready.pop()) {
+                    Some(request) => request,
+                    None => break,
+                };
+                // The protocol sets the buffer length to the frame length before
+                // queueing the request, so this is what the driver receives.
+                let frame_len = request.buffer.len();
+                match tx.submit_with_options(request.buffer, request.options) {
+                    Ok(()) => {
+                        submitted += 1;
+                        work += 1;
+                        self.shared.stats.record_tx_submit(request.options);
+                        report_tx_submit(TxSubmitReport {
+                            checksum: request.options.checksum,
+                            tso_mss: request.options.tso_mss,
                             identity: self.shared.identity,
-                            stage: QueueBackpressureStage::TxSubmit,
-                            reason: reported,
+                            len: frame_len,
                         });
-                        self.pending_tx = Some(TxRequest {
-                            buffer,
-                            options: request.options,
-                        });
-                        // RX completion and refill may release resources
-                        // needed by a busy software-backed TX queue. Retain
-                        // this request, but service RX before rearming IRQs.
-                        break;
                     }
-                    if let Err(buffer) = self.tx_free.push(buffer) {
-                        self.pending_tx_free = Some(buffer);
-                        if submitted > 0 {
-                            self.group.tx.flush();
+                    Err(error) => {
+                        let (buffer, reason) = error.into_parts();
+                        if let Some(reported) = backpressure_reason(&reason) {
+                            report_queue_backpressure(QueueBackpressureReport {
+                                identity: self.shared.identity,
+                                stage: QueueBackpressureStage::TxSubmit,
+                                reason: reported,
+                            });
+                            self.pending_tx = Some(TxRequest {
+                                buffer,
+                                options: request.options,
+                            });
+                            // RX completion and refill may release resources
+                            // needed by a busy software-backed TX queue. Retain
+                            // this request, but service RX before rearming IRQs.
+                            break;
                         }
-                        return GroupPollOutcome::Blocked(work);
+                        if let Err(buffer) = self.tx_free.push(buffer) {
+                            self.pending_tx_free = Some(buffer);
+                            if submitted > 0 {
+                                tx.flush();
+                            }
+                            return GroupPollOutcome::Blocked(work);
+                        }
                     }
                 }
             }
+            if submitted > 0 {
+                tx.flush();
+            }
         }
-        if submitted > 0 {
-            self.group.tx.flush();
-        }
-
         if let Some(completion) = self.pending_rx.take() {
             let len = completion.packet_len;
             let metadata = completion.metadata;
@@ -704,12 +722,12 @@ impl QueueGroupExecutor {
         let rx_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let mut received = 0;
         let mut rx_refill_blocked = false;
-        loop {
+        while let Some(rx) = &mut self.group.rx {
             while !rx_refill_blocked && work < cpu_budget {
                 let Some(pending) = self.pending_rx_refill.pop_front() else {
                     break;
                 };
-                match self.group.rx.recycle(pending.replacement) {
+                match rx.recycle(pending.replacement) {
                     Ok(()) => {
                         work += 1;
                         if let Some(completion) = pending.completion {
@@ -752,11 +770,11 @@ impl QueueGroupExecutor {
             }
             if work >= cpu_budget
                 || received >= rx_budget
-                || self.pending_rx_refill.len() >= self.group.rx.capacity()
+                || self.pending_rx_refill.len() >= rx.capacity()
             {
                 break;
             }
-            let Some(completion) = self.group.rx.reclaim() else {
+            let Some(completion) = rx.reclaim() else {
                 break;
             };
             received += 1;
@@ -863,6 +881,7 @@ pub(super) struct ExecutorControl {
     pub(super) command: AtomicU8,
     pub(super) affinity_status: AtomicU8,
     pub(super) startup_status: AtomicU8,
+    pub(super) parked: AtomicU8,
     pub(super) shutdown_status: AtomicU8,
     pub(super) prune_status: AtomicU8,
     pub(super) publication_status: AtomicU8,
@@ -995,6 +1014,18 @@ pub(super) fn queue_executor_main(
     }
 
     loop {
+        if control.command.load(Ordering::Acquire) == COMMAND_PARK {
+            for group in &mut groups {
+                group.shared.disable();
+                let _ = group.group.irq_control.quiesce();
+            }
+            // Release publishes the last descriptor access. From here until
+            // every owner has parked, only the coordinator may issue commands.
+            control.parked.store(STATUS_READY, Ordering::Release);
+            let synchronized = wait_for_cleanup_command(&control, &waiter);
+            release_executor_resources(groups, wifi, synchronized, &control);
+            return;
+        }
         if let Some(irq_synchronized) =
             requested_irq_synchronization(control.command.load(Ordering::Acquire))
         {

@@ -20,7 +20,8 @@ use queue::{QueueStart, QueueStartState, Rtl8125RxQueue, Rtl8125TxQueue};
 use rdif_eth::{
     NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
     NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
-    NetPollGroupParts, NetPollIrqControl, NetQueuePairParts, NetRearmResult, NetRxMode,
+    NetPollGroupParts, NetPollIrqControl, NetQueueCounts, NetQueuePairParts, NetRearmResult,
+    NetRxMode,
 };
 use registers::*;
 
@@ -232,6 +233,7 @@ pub struct Rtl8125 {
     mac: [u8; 6],
     chip: ChipVersion,
     rss: bool,
+    second_tx: bool,
     phy_ocp_base: u32,
     queue_start: QueueStart,
     link_up: Arc<AtomicBool>,
@@ -280,6 +282,7 @@ impl Rtl8125 {
             mac: [0; 6],
             chip,
             rss: false,
+            second_tx: false,
             phy_ocp_base: OCP_STD_PHY_BASE,
             queue_start: Arc::new(RawSpinLock::new(QueueStartState::default())),
             link_up: Arc::new(AtomicBool::new(false)),
@@ -305,15 +308,27 @@ impl Rtl8125 {
     /// Enables two queue pairs after the platform has reserved MSI-X
     /// vectors 0, 1, 16, 18 and 21 for this device.
     pub fn enable_rss_pair(&mut self) -> core::result::Result<(), NetError> {
-        if self.chip != ChipVersion::Rtl8125B {
+        self.enable_rss(NetQueueCounts { rx: 2, tx: 2 }).map(|_| ())
+    }
+
+    /// Requests two-way RSS with an independent transmit budget. The
+    /// caller reserves MSI-X 0, 1, 16 and 21, plus 18 for the second TX.
+    /// Single-RX platforms use the default legacy interrupt configuration.
+    pub fn enable_rss(
+        &mut self,
+        requested: NetQueueCounts,
+    ) -> core::result::Result<NetQueueCounts, NetError> {
+        let counts = requested.negotiate(NetQueueCounts { rx: 2, tx: 2 })?;
+        if self.chip != ChipVersion::Rtl8125B || counts.rx != 2 {
             return Err(NetError::NotSupported);
         }
         self.regs.disable_tx_rx();
-        self.mac_ocp_modify(0xe63e, 3 << 10, 1 << 10)
+        self.mac_ocp_modify(0xe63e, 3 << 10, (counts.tx - 1) << 10)
             .map_err(|_| NetError::InvalidParts)?;
         self.regs.configure_msix();
         self.rss = true;
-        Ok(())
+        self.second_tx = counts.tx == 2;
+        Ok(counts)
     }
 
     /// Resets and programs the controller into a running state.
@@ -416,6 +431,7 @@ impl NetDevice for Rtl8125 {
             mac,
             chip,
             rss,
+            second_tx,
             phy_ocp_base: _,
             queue_start,
             link_up,
@@ -424,34 +440,38 @@ impl NetDevice for Rtl8125 {
 
         let mut poll_groups = vec![];
         for index in 0..if rss { 2 } else { 1 } {
-            let mut tx_desc = dma
-                .coherent_array_zero_with_align::<TxDesc>(QUEUE_SIZE, DMA_ALIGN)
-                .map_err(NetError::from)?;
-            tx_desc.set_cpu(
-                QUEUE_SIZE - 1,
-                TxDesc {
-                    opts1: RING_END,
-                    opts2: 0,
-                    addr: 0,
-                },
-            );
+            let tx = if index == 0 || second_tx {
+                let mut tx_desc = dma
+                    .coherent_array_zero_with_align::<TxDesc>(QUEUE_SIZE, DMA_ALIGN)
+                    .map_err(NetError::from)?;
+                tx_desc.set_cpu(
+                    QUEUE_SIZE - 1,
+                    TxDesc {
+                        opts1: RING_END,
+                        opts2: 0,
+                        addr: 0,
+                    },
+                );
 
-            let tx = Rtl8125TxQueue {
-                tso: chip == ChipVersion::Rtl8125B,
-                dma: dma.clone(),
-                _mmio: _mmio.clone(),
-                index,
-                regs,
-                desc: tx_desc,
-                dma_mask: dma.info().constraints().addr_mask,
-                buffers: core::array::from_fn(|_| None),
-                next_submit: 0,
-                next_reclaim: 0,
-                link_up: Arc::clone(&link_up),
-                link_down_drops: 0,
-                submitted: 0,
-                reclaimed: 0,
-                notification: queue::TxNotificationState::default(),
+                Some(Rtl8125TxQueue {
+                    tso: chip == ChipVersion::Rtl8125B,
+                    dma: dma.clone(),
+                    _mmio: _mmio.clone(),
+                    index,
+                    regs,
+                    desc: tx_desc,
+                    dma_mask: dma.info().constraints().addr_mask,
+                    buffers: core::array::from_fn(|_| None),
+                    next_submit: 0,
+                    next_reclaim: 0,
+                    link_up: Arc::clone(&link_up),
+                    link_down_drops: 0,
+                    submitted: 0,
+                    reclaimed: 0,
+                    notification: queue::TxNotificationState::default(),
+                })
+            } else {
+                None
             };
 
             let rx_desc = if rss {
@@ -462,7 +482,10 @@ impl NetDevice for Rtl8125 {
             {
                 // SAFETY: setup is exclusive until all queue parts are returned.
                 let mut start = unsafe { queue_start.lock_raw() };
-                start.bases[index] = (tx.desc.dma_addr().as_u64(), rx_desc.base());
+                start.bases[index] = (
+                    tx.as_ref().map(|q| q.desc.dma_addr().as_u64()),
+                    rx_desc.base(),
+                );
                 start.rss = rss;
             }
             let rx = Rtl8125RxQueue {
@@ -486,7 +509,8 @@ impl NetDevice for Rtl8125 {
             let sources: &[u16] = match (rss, index) {
                 (false, _) => &[0],
                 (true, 0) => &[0, 16, 21],
-                (true, _) => &[1, 18],
+                (true, _) if second_tx => &[1, 18],
+                (true, _) => &[1],
             };
             let mask = if rss {
                 sources.iter().fold(0u32, |mask, &id| mask | (1 << id))
@@ -511,8 +535,8 @@ impl NetDevice for Rtl8125 {
             poll_groups.push(NetPollGroupParts {
                 id: NetPollGroupId::new(index as u16),
                 queues: NetQueuePairParts {
-                    tx: queue::boxed_tx(tx),
-                    rx: queue::boxed_rx(rx),
+                    tx: tx.map(queue::boxed_tx),
+                    rx: Some(queue::boxed_rx(rx)),
                 },
                 irq_control: Box::new(Rtl8125IrqControl {
                     regs,

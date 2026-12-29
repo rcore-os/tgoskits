@@ -183,16 +183,16 @@ impl NetDevice for FxmacNet {
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID,
                 queues: NetQueuePairParts {
-                    tx: Box::new(FxmacTxQueue {
+                    tx: Some(Box::new(FxmacTxQueue {
                         hw: Arc::clone(&hw),
                         tx_state,
                         irq_state: Arc::clone(&irq_state),
-                    }),
-                    rx: Box::new(FxmacRxQueue {
+                    })),
+                    rx: Some(Box::new(FxmacRxQueue {
                         hw: Arc::clone(&hw),
                         rx_state,
                         irq_state: Arc::clone(&irq_state),
-                    }),
+                    })),
                 },
                 irq_control: Box::new(FxmacIrqControl {
                     hw: Arc::clone(&hw),

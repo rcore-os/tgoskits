@@ -307,7 +307,10 @@ fn udp_port_unreachable_is_quoted_matched_and_consumed_once() {
         assert_eq!(stack.take_error(id), Ok(None));
         let error = stack.pop_packet().expect("missing ICMP error");
         let port = stack.addresses(id).unwrap().0.unwrap().port();
-        assert_eq!(ax_net::quoted_udp_port(&error), Some(port));
+        assert_eq!(
+            ax_net::quoted_flow(&error).map(|(_, local, _)| local.port()),
+            Some(port)
+        );
         assert_eq!(&error[header..header + 2], &code);
         let quote = &error[header + 8..];
         assert!(quote.len() >= header + 8 && packet.starts_with(quote));
@@ -343,4 +346,178 @@ fn udp_group_destinations_never_generate_icmp_errors() {
         stack.ingress(&packet).unwrap();
         assert!(stack.pop_packet().is_none());
     }
+}
+
+#[cfg(feature = "udp")]
+#[test]
+fn deadlines_and_close_return_owned_buffers_exactly_once() {
+    use ax_net::Request;
+    use ax_operation::{Submission, SubmitError};
+    let mut s = Stack::new(Config {
+        queue: 2,
+        sockets: 1,
+        socket_buffer_bytes: 128,
+        output_bytes: 64,
+        fragment_bytes: 64,
+        ..Default::default()
+    });
+    let id = s.open(Kind::Udp, false).unwrap();
+    let local = s.bind(id, SocketAddr::new(LOCAL, 1337)).unwrap();
+    assert_eq!(s.options(id).unwrap().recv_buf, 128);
+    let recv = || Request::Receive {
+        id,
+        buffer: vec![42; 16],
+        peek: false,
+    };
+    let Submission::Pending(first) = s.submit_until(recv(), Some(40)).unwrap() else {
+        panic!()
+    };
+    let Submission::Pending(second) = s.submit_until(recv(), Some(30)).unwrap() else {
+        panic!()
+    };
+    assert!(matches!(
+        s.submit(recv()),
+        Err(SubmitError::Busy(Request::Receive { .. }))
+    ));
+    assert_eq!(s.next_deadline(), Some(30));
+    s.advance(29, 8);
+    assert!(s.pop_completion().is_none());
+    s.advance(30, 1);
+    assert!(s.cancel(second).is_none());
+    let (Request::Receive { buffer, .. }, Error::TimedOut) =
+        s.take_completion(second).unwrap().unwrap_err()
+    else {
+        panic!()
+    };
+    assert_eq!(buffer, [42; 16]);
+    // Byte capacity can run out before the packet slots do.
+    s.send(id, &[0; 33], LOCAL, Some(local)).unwrap();
+    let send = Request::Send {
+        id,
+        data: vec![1; 24],
+        src: LOCAL,
+        dst: Some(local),
+    };
+    let Submission::Pending(tx) = s.submit(send).unwrap() else {
+        panic!()
+    };
+    s.pop_packet().unwrap();
+    s.advance(31, 4);
+    assert!(matches!(
+        s.take_completion(tx),
+        Some(Ok(ax_net::Outcome::Sent(24)))
+    ));
+    s.close(id);
+    s.advance(32, 4);
+    assert!(matches!(
+        s.take_completion(first),
+        Some(Err((Request::Receive { .. }, Error::Closed)))
+    ));
+    assert!(s.pop_completion().is_none());
+    assert_eq!(s.next_deadline(), None);
+}
+
+#[cfg(feature = "smp")]
+#[test]
+fn listener_replicas_reserve_one_backlog_until_accept_or_teardown() {
+    use std::sync::Arc;
+
+    use ax_net::Backlog;
+    let capacity = Arc::new(Backlog::new(1));
+    let setup = || {
+        let mut s = Stack::new(Config::default());
+        let listener = s.open(Kind::Tcp, false).unwrap();
+        let local = s.bind(listener, SocketAddr::new(LOCAL, 1443)).unwrap();
+        s.listen_shared(listener, capacity.clone()).unwrap();
+        let client = s.open(Kind::Tcp, false).unwrap();
+        s.connect(client, LOCAL, local).unwrap();
+        let syn = s.pop_packet().unwrap();
+        (s, listener, syn)
+    };
+    let (mut a, listener, syn) = setup();
+    let (mut b, other, second) = setup();
+    a.ingress(&syn).unwrap();
+    assert_eq!(b.ingress(&second), Err(Error::NoBuffer));
+    loopback(&mut a);
+    assert_eq!(b.ingress(&second), Err(Error::NoBuffer));
+    let first = a.accept(listener).unwrap();
+    b.ingress(&second).unwrap();
+    b.close(other);
+    assert!(a.readiness(first).unwrap().connected);
+    let (mut c, _, third) = setup();
+    c.ingress(&third).unwrap();
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn tcp_user_timeout_bounds_a_stalled_transfer_across_probes() {
+    let mut s = Stack::new(Config::default());
+    let sock = s.open(Kind::Tcp, false).unwrap();
+    let addr = s.bind(sock, SocketAddr::new(LOCAL, 3141)).unwrap();
+    s.listen(sock, 1).unwrap();
+    let client = s.open(Kind::Tcp, false).unwrap();
+    s.connect(client, LOCAL, addr).unwrap();
+    loopback(&mut s);
+    let mut opts = *s.options(client).unwrap();
+    opts.user_timeout_ms = 150;
+    s.set_options(client, opts).unwrap();
+    s.send(client, b"lost", LOCAL, None).unwrap();
+    s.pop_packet().unwrap();
+    s.advance(40, 10);
+    assert!(s.pop_packet().is_some());
+    assert_eq!(s.next_deadline(), Some(150));
+    s.advance(149, 10);
+    assert!(s.readiness(client).unwrap().connected);
+    s.advance(150, 10);
+    assert_eq!(s.take_error(client).unwrap(), Some(Error::TimedOut));
+}
+
+#[cfg(all(feature = "ipv6", feature = "icmp", feature = "udp"))]
+#[test]
+fn packet_too_big_updates_only_the_quoted_path_and_expires() {
+    use ax_net_buffer::Checksum;
+    use etherparse::{IpNumber, Ipv4Header};
+    let mut s = Stack::new(Config::default());
+    let client = s.open(Kind::Udp, false).unwrap();
+    let remote = "192.0.2.10:7000".parse::<SocketAddr>().unwrap();
+    let src = Ipv4Addr::new(192, 0, 2, 9);
+    let mut opts = *s.options(client).unwrap();
+    opts.recv_errors = true;
+    opts.pmtudisc = 2;
+    s.set_options(client, opts).unwrap();
+    s.connect(client, src.into(), remote).unwrap();
+    s.send(client, &[7; 1400], src.into(), None).unwrap();
+    let packet = s.pop_packet().unwrap();
+    let mut icmp = vec![3, 4, 0, 0, 0, 0, 5, 0];
+    icmp.extend_from_slice(&packet[..32]);
+    let mut sum = Checksum::default();
+    sum.update(&icmp);
+    icmp[2..4].copy_from_slice(&sum.finish().to_be_bytes());
+    let mut ip = Ipv4Header::new(
+        icmp.len() as u16,
+        64,
+        IpNumber::ICMP,
+        [192, 0, 2, 1],
+        src.octets(),
+    )
+    .unwrap();
+    ip.header_checksum = ip.calc_header_checksum();
+    let mut message = ip.to_bytes().to_vec();
+    message.extend_from_slice(&icmp);
+    s.ingress(&message).unwrap();
+    assert_eq!(s.path_mtu(src.into(), remote.ip()), 1280);
+    assert_eq!(s.path_mtu(src.into(), LOCAL), 1500);
+    let error = s.pop_error(client).unwrap();
+    assert_eq!(
+        (error.origin, error.kind, error.code, error.info),
+        (2, 3, 4, 1280)
+    );
+    assert_eq!(error.payload, [7; 4]);
+    assert_eq!(
+        s.send(client, &[7; 1400], src.into(), None),
+        Err(Error::MessageTooLong)
+    );
+    assert_eq!(s.pop_error(client).unwrap().origin, 1);
+    s.advance(600_000, 1);
+    assert_eq!(s.path_mtu(src.into(), remote.ip()), 1500);
 }

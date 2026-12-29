@@ -1,4 +1,5 @@
 pub(crate) mod network;
+mod timeout;
 
 use alloc::{
     borrow::Cow,
@@ -17,13 +18,15 @@ use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr, align_up_4
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::io_uring::{
-    IORING_FEAT_RW_CUR_POS, IORING_OFF_CQ_RING, IORING_OFF_SQ_RING, IORING_OFF_SQES,
-    io_uring_params,
+    IORING_FEAT_NODROP, IORING_FEAT_RW_CUR_POS, IORING_OFF_CQ_RING, IORING_OFF_SQ_RING,
+    IORING_OFF_SQES, io_uring_params,
 };
 
 use super::{FileLike, StatfsIdentity};
 use crate::{StarryError, StarryResult, mm::SharedMapping, sync::Mutex};
 
+const IOSQE_IO_LINK: u8 = 4;
+const IORING_SQ_CQ_OVERFLOW: u32 = 2;
 const SQ_HEAD_OFFSET: usize = 0;
 const SQ_TAIL_OFFSET: usize = 4;
 const SQ_RING_MASK_OFFSET: usize = 8;
@@ -247,7 +250,7 @@ impl RingWork {
                 continue;
             }
             if let Some(mut state) = ring.submit_lock.try_lock() {
-                if state.pending.is_empty() && state.deferred.is_empty() {
+                if state.idle() {
                     continue;
                 }
                 ring.arm_and_drain(current, &mut state);
@@ -270,6 +273,22 @@ impl Wake for SocketReady {
     }
 }
 
+// Kernel timers run in task context without socket locks. Wake the CQ
+// directly so a timeout does not depend on a network worker being active.
+struct TimerReady {
+    ready: Arc<AtomicBool>,
+    cq: Arc<PollSet>,
+}
+
+impl Wake for TimerReady {
+    fn wake(self: Arc<Self>) {
+        self.ready.store(true, Ordering::Release);
+        // SAFETY: shared observers own registrations and wake only requests
+        // a recheck. The ring lock serializes expiry against cancellation.
+        unsafe { self.cq.wake(IoEvents::IN) };
+    }
+}
+
 pub struct IoUring {
     rings: Arc<IoUringRings>,
     owner: u64,
@@ -282,7 +301,10 @@ impl IoUring {
         Ok(Self {
             rings: Arc::new(IoUringRings::new(entries, cq_entries)?),
             owner,
-            submit_lock: Mutex::new(network::Network::default()),
+            submit_lock: Mutex::new(network::Network::new(
+                entries as usize,
+                cq_entries as usize,
+            )?),
             poll_cq: Arc::new(PollSet::new()),
         })
     }
@@ -290,7 +312,7 @@ impl IoUring {
     pub fn fill_params(&self, params: &mut io_uring_params) {
         params.sq_entries = self.rings.entries;
         params.cq_entries = self.rings.cq_entries;
-        params.features = IORING_FEAT_RW_CUR_POS;
+        params.features = IORING_FEAT_RW_CUR_POS | IORING_FEAT_NODROP;
         params.wq_fd = 0;
         params.resv = [0; 3];
 
@@ -334,11 +356,28 @@ impl IoUring {
     }
 
     fn flush_deferred(&self, state: &mut network::Network) {
+        state.expire();
         while self.completion_count() < self.rings.cq_entries
-            && let Some(cqe) = state.deferred.pop_front()
+            && let Some(&cqe) = state.deferred.front()
         {
-            self.push_cqe(cqe);
+            if !self.push_cqe(cqe) {
+                break;
+            }
+            state.deferred.pop_front();
         }
+        self.rings.sq_ring.write_u32(
+            SQ_FLAGS_OFFSET,
+            if state.deferred.is_empty() {
+                0
+            } else {
+                IORING_SQ_CQ_OVERFLOW
+            },
+        );
+    }
+
+    fn post(&self, state: &mut network::Network, cqe: IoUringCqe) {
+        state.post(cqe);
+        self.flush_deferred(state);
     }
 
     fn drain(&self, current: &crate::task::UserTaskRef, state: &mut network::Network) {
@@ -354,7 +393,7 @@ impl IoUring {
                     return;
                 };
                 if let Some(cqe) = state.attempt(current, req) {
-                    self.push_cqe(cqe);
+                    self.post(state, cqe);
                     budget -= 1;
                     progress = true;
                 }
@@ -370,7 +409,7 @@ impl IoUring {
         current: &crate::task::UserTaskRef,
         state: &mut network::Network,
     ) {
-        if state.pending.is_empty() && state.deferred.is_empty() {
+        if state.idle() {
             return;
         }
         let work = &current.as_thread().ring_work;
@@ -411,10 +450,12 @@ impl IoUring {
 
         use crate::task::future::{UserWaitOutcome, block_on_user_until, poll_shared};
         let min = min.min(self.rings.cq_entries as usize) as u32;
+        let timeout_count = self.submit_lock.lock().timeout_count;
         let wait = poll_shared(
             || {
-                self.arm_and_drain(current, &mut self.submit_lock.lock());
-                if self.completion_count() >= min {
+                let mut state = self.submit_lock.lock();
+                self.arm_and_drain(current, &mut state);
+                if self.completion_count() >= min || state.timeout_count != timeout_count {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -455,25 +496,78 @@ impl IoUring {
         let count = pending.min(to_submit);
         let mut submitted = 0;
 
-        while submitted < count && self.completion_count() < self.rings.cq_entries {
-            let sq_pos = sq_head.wrapping_add(submitted) & (self.rings.entries - 1);
-            let sqe_index = self
+        let read_entry = |offset: u32| {
+            let pos = sq_head.wrapping_add(offset) & (self.rings.entries - 1);
+            let idx = self
                 .rings
                 .sq_ring
-                .read_u32(SQ_ARRAY_OFFSET + sq_pos as usize * size_of::<u32>());
-            if sqe_index >= self.rings.entries {
+                .read_u32(SQ_ARRAY_OFFSET + pos as usize * size_of::<u32>());
+            (idx < self.rings.entries).then(|| self.rings.sqes.read_sqe(idx))
+        };
+        while submitted < count && state.deferred.len() < self.rings.cq_entries as usize {
+            let Some(mut sqe) = read_entry(submitted) else {
                 let dropped = self.rings.sq_ring.read_u32(SQ_DROPPED_OFFSET);
                 self.rings
                     .sq_ring
                     .write_u32(SQ_DROPPED_OFFSET, dropped.wrapping_add(1));
+                submitted += 1;
                 break;
-            }
+            };
 
-            let sqe = self.rings.sqes.read_sqe(sqe_index);
+            let waker = || {
+                core::task::Waker::from(Arc::new(TimerReady {
+                    ready: current.as_thread().ring_work.ready.clone(),
+                    cq: self.poll_cq.clone(),
+                }))
+            };
+            let mut timer = None;
+            let mut linked = None;
+            if sqe.flags & IOSQE_IO_LINK != 0
+                && submitted + 1 < count
+                && let Some(next) = read_entry(submitted + 1)
+                && next.opcode == timeout::LINK_TIMEOUT
+                && network::can_link_timeout(sqe.opcode)
+            {
+                submitted += 1;
+                sqe.flags &= !IOSQE_IO_LINK;
+                match timeout::Timer::new(current, next, waker()) {
+                    Ok(t) => {
+                        timer = Some(t);
+                        linked = Some(next.user_data);
+                    }
+                    Err(err) => {
+                        self.post(
+                            &mut state,
+                            IoUringCqe {
+                                user_data: sqe.user_data,
+                                res: -crate::Errno::ECANCELED.into_raw(),
+                                flags: 0,
+                            },
+                        );
+                        self.post(
+                            &mut state,
+                            IoUringCqe {
+                                user_data: next.user_data,
+                                res: -err.linux_errno().into_raw(),
+                                flags: 0,
+                            },
+                        );
+                        submitted += 1;
+                        continue;
+                    }
+                }
+            }
             let completion = if network::OPS.contains(&sqe.opcode) {
                 state
-                    .submit(current, sqe, self.rings.entries as usize)
+                    .submit(current, sqe, self.rings.entries as usize, timer, waker)
                     .unwrap_or_else(|err| {
+                        if let Some(tag) = linked {
+                            state.deferred.push_back(IoUringCqe {
+                                user_data: tag,
+                                res: -crate::Errno::ECANCELED.into_raw(),
+                                flags: 0,
+                            });
+                        }
                         Some(IoUringCqe {
                             user_data: sqe.user_data,
                             res: -err.linux_errno().into_raw(),
@@ -488,7 +582,7 @@ impl IoUring {
                 })
             };
             if let Some(cqe) = completion {
-                self.push_cqe(cqe);
+                self.post(&mut state, cqe);
             }
             self.flush_deferred(&mut state);
             submitted += 1;
@@ -503,10 +597,10 @@ impl IoUring {
             // A different waiter may have registered before a new socket was queued.
             unsafe { self.poll_cq.wake(IoEvents::IN) };
             Ok(submitted)
-        } else if count == 0 || self.completion_count() == self.rings.cq_entries {
+        } else if count == 0 {
             Ok(0)
         } else {
-            Err(StarryError::InvalidInput)
+            Err(crate::Errno::EBUSY.into())
         }
     }
 
@@ -516,17 +610,12 @@ impl IoUring {
         tail.wrapping_sub(head).min(self.rings.cq_entries)
     }
 
-    fn push_cqe(&self, cqe: IoUringCqe) {
+    fn push_cqe(&self, cqe: IoUringCqe) -> bool {
         let head = self.rings.cq_ring.read_u32(CQ_HEAD_OFFSET);
         let tail = self.rings.cq_ring.read_u32(CQ_TAIL_OFFSET);
         if tail.wrapping_sub(head) >= self.rings.cq_entries {
-            let overflow = self.rings.cq_ring.read_u32(CQ_OVERFLOW_OFFSET);
-            self.rings
-                .cq_ring
-                .write_u32(CQ_OVERFLOW_OFFSET, overflow.wrapping_add(1));
-            return;
+            return false;
         }
-
         let cq_pos = tail & (self.rings.cq_entries - 1);
         self.rings.cq_ring.write_cqe(cq_pos, cqe);
         self.rings
@@ -534,6 +623,7 @@ impl IoUring {
             .write_u32(CQ_TAIL_OFFSET, tail.wrapping_add(1));
         // CQ tail is published before waking completion waiters.
         unsafe { self.poll_cq.wake(IoEvents::IN) };
+        true
     }
 }
 
@@ -556,7 +646,14 @@ impl FileLike for IoUring {
         "anon_inode:[io_uring]".into()
     }
 
-    fn shared_mapping(&self, offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
+        const MMAP_MASK: u64 = 0xf800_0000;
+        const PBUF_RING: u64 = 0x8000_0000;
+        if offset & MMAP_MASK == PBUF_RING {
+            let group = u16::try_from((offset & !MMAP_MASK) >> 16)
+                .map_err(|_| StarryError::InvalidInput)?;
+            return self.submit_lock.lock().map_buffers(group, length).map(Some);
+        }
         self.rings.mmap_region(offset)
     }
 }

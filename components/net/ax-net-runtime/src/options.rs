@@ -25,6 +25,33 @@ use crate::{InterfaceId, NetError, NetResult};
 /// policy. An unset option remains unset until packet construction.
 pub const DEFAULT_IP_TTL: u8 = 64;
 
+/// IPv6 packet address and interface, as selected by a sender or captured
+/// from the destination and ingress device on receive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6PacketInfo {
+    /// Requested source or observed destination address.
+    pub address: core::net::Ipv6Addr,
+    /// Explicit output interface or observed ingress interface.
+    pub interface: Option<InterfaceId>,
+}
+
+/// Metadata accompanying the quoted payload returned by MSG_ERRQUEUE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpExtendedError {
+    /// Transport failure translated to a target errno by the ABI adapter.
+    pub error: NetError,
+    /// Linux SO_EE_ORIGIN_* discriminator.
+    pub origin: u8,
+    /// ICMP message type.
+    pub kind: u8,
+    /// ICMP message code.
+    pub code: u8,
+    /// Additional information such as the discovered path MTU.
+    pub info: u32,
+    /// Sender of the ICMP error, represented in the socket address family.
+    pub offender: core::net::IpAddr,
+}
+
 /// Linux-like TCP connection state reported by TCP_INFO.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TcpState {
@@ -303,8 +330,18 @@ define_options! {
     RecvTos(bool),
     /// Enables reporting the received IPv6 traffic class in control messages.
     RecvTrafficClass(bool),
+    /// Request IPV6_PKTINFO ancillary data on receive.
+    RecvIpv6PacketInfo(bool),
+    /// Request IPV6_HOPLIMIT ancillary data on receive.
+    RecvIpv6HopLimit(bool),
+    /// Sticky IPv6 output packet information (set only).
+    Ipv6PacketInfo(Ipv6PacketInfo),
     /// Controls reporting of attached ICMP errors (`IP_RECVERR`).
     RecvErr(bool),
+    /// Controls reporting of IPv6 errors independently of IPv4.
+    RecvErrV6(bool),
+    /// Reads the cached path MTU of the connected route.
+    PathMtu(u32),
     /// Reads or sets the Linux `IP_MTU_DISCOVER` mode.
     IpMtuDiscover(u8),
 

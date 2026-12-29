@@ -171,7 +171,7 @@ impl NetControl {
                     if i.kind == InterfaceKind::Loopback {
                         a.is_loopback()
                     } else {
-                        self.routes.read().owns_ipv6(a)
+                        self.routes.read().owns_ipv6_on(i.id, a)
                     }
                 }
             }

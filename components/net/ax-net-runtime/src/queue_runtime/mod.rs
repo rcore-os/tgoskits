@@ -56,6 +56,7 @@ const COMMAND_STOP: u8 = 2;
 const COMMAND_QUARANTINE: u8 = 3;
 const COMMAND_RUN: u8 = 4;
 const COMMAND_PRUNE: u8 = 5;
+const COMMAND_PARK: u8 = 6;
 
 const STATUS_PENDING: u8 = 0;
 const STATUS_READY: u8 = 1;
@@ -485,6 +486,18 @@ impl NetworkQueueRuntime {
             handle.queue.stop();
             handle.notify.notify();
         }
+        // Reset affects the entire NIC. No owner may reset it while a
+        // sibling is still publishing descriptors or rearming a vector.
+        for executor in &self.executors {
+            executor
+                .control
+                .command
+                .store(COMMAND_PARK, Ordering::Release);
+            executor.control.notify.notify();
+        }
+        for executor in &self.executors {
+            wait_status(&executor.control.parked);
+        }
         let irq_synchronized = release_registrations(core::mem::take(&mut self.registrations));
         let runtime_side_resources = (
             core::mem::take(&mut self.group_states),
@@ -603,12 +616,18 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             let mut wifi_target = None;
             let mut device_group_locations = Vec::with_capacity(poll_groups.len());
             for mut group in poll_groups {
-                checksum_capabilities = Some(checksum_capabilities.map_or(
-                    group.tx.checksum_capabilities(),
-                    |current: rd_net::TxChecksumCapabilities| {
-                        current.intersection(group.tx.checksum_capabilities())
-                    },
-                ));
+                let tx_capacity = if let Some((tx, _)) = &group.tx {
+                    let caps = tx.checksum_capabilities();
+                    checksum_capabilities = Some(
+                        checksum_capabilities
+                            .map_or(caps, |current: rd_net::TxChecksumCapabilities| {
+                                current.intersection(caps)
+                            }),
+                    );
+                    tx.capacity()
+                } else {
+                    0
+                };
                 let owner_cpu = group_owners[flat_group];
                 let owner_group_index = groups_by_cpu[owner_cpu].len();
                 let shared = Arc::new(PollGroupState::new(
@@ -619,11 +638,11 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                     },
                     Arc::clone(&cpu_notifies[owner_cpu]),
                 ));
-                let rx_capacity = group.rx.capacity();
+                let rx_capacity = group.rx.as_ref().map_or(0, rd_net::RxQueue::capacity);
                 let (rx_ready_tx, rx_ready_rx) = spsc_ring(rx_capacity);
                 let (rx_recycle_tx, rx_recycle_rx) = spsc_ring(rx_capacity);
-                let (tx_ready_tx, tx_ready_rx) = spsc_ring(group.tx.capacity());
-                let (tx_free_tx, tx_free_rx) = spsc_ring(group.tx.capacity());
+                let (tx_ready_tx, tx_ready_rx) = spsc_ring(tx_capacity);
+                let (tx_free_tx, tx_free_rx) = spsc_ring(tx_capacity);
                 let rx_recycler = Arc::new(RxRecycler::new(
                     rx_recycle_tx,
                     Arc::clone(&shared),
@@ -648,11 +667,12 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                 }
 
                 protocol_groups.push(ProtocolGroupPort {
+                    can_tx: tx_capacity != 0,
                     rx_ready: rx_ready_rx,
                     rx_recycler: Arc::clone(&rx_recycler),
                     tx_ready: tx_ready_tx,
                     tx_free: tx_free_rx,
-                    tx_spares: Vec::with_capacity(group.tx.capacity()),
+                    tx_spares: Vec::with_capacity(tx_capacity),
                     shared: Arc::clone(&shared),
                 });
                 groups_by_cpu[owner_cpu].push(QueueGroupExecutor {
@@ -731,6 +751,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                 command: AtomicU8::new(COMMAND_WAIT),
                 affinity_status: AtomicU8::new(STATUS_PENDING),
                 startup_status: AtomicU8::new(STATUS_PENDING),
+                parked: AtomicU8::new(STATUS_PENDING),
                 shutdown_status: AtomicU8::new(STATUS_PENDING),
                 prune_status: AtomicU8::new(STATUS_PENDING),
                 publication_status: AtomicU8::new(STATUS_PENDING),

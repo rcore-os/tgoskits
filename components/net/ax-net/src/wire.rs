@@ -154,6 +154,57 @@ impl Stack {
         self.ingress_on(0, packet)
     }
 
+    /// Process a run of packets from the same interface in wire order. A
+    /// malformed packet never prevents subsequent frames from being processed.
+    /// Raw observers must always see the individual original packets.
+    pub fn ingress_batch(&mut self, interface: u32, mut packets: &[&[u8]]) -> usize {
+        let mut accepted = 0;
+        while let Some(&first) = packets.first() {
+            #[cfg(feature = "offload")]
+            if packets.len() > 1
+                && !self.has_raw(6)
+                && self.gro_candidate(first)
+                && let Some((count, merged)) = ax_net_buffer::tcp::coalesce(packets, 65535)
+            {
+                if self.process_ip(interface, &merged, false).is_ok() {
+                    accepted += count;
+                } else {
+                    #[cfg(feature = "metrics")]
+                    {
+                        self.metrics.rejected = self.metrics.rejected.saturating_add(count as u64);
+                    }
+                }
+                #[cfg(feature = "metrics")]
+                {
+                    self.metrics.gro_packets =
+                        self.metrics.gro_packets.saturating_add(count as u64);
+                    self.metrics.gro_batches = self.metrics.gro_batches.saturating_add(1);
+                    self.metrics.rx_packets = self.metrics.rx_packets.saturating_add(count as u64);
+                    let bytes = packets[..count].iter().map(|p| p.len() as u64).sum::<u64>();
+                    self.metrics.rx_bytes = self.metrics.rx_bytes.saturating_add(bytes);
+                }
+                packets = &packets[count..];
+                continue;
+            }
+            accepted += usize::from(self.ingress_on(interface, first).is_ok());
+            packets = &packets[1..];
+        }
+        accepted
+    }
+
+    #[cfg(feature = "offload")]
+    fn gro_candidate(&self, packet: &[u8]) -> bool {
+        let Ok(f) = parse(packet) else { return false };
+        if f.proto != 6 || f.body.len() < 20 || f.fragment.is_some() {
+            return false;
+        }
+        let local = SocketAddr::new(f.dst, word(&f.body[2..]));
+        let peer = SocketAddr::new(f.src, word(f.body));
+        self.flows
+            .get(&(local, peer))
+            .is_some_and(|id| self.sockets[id].tcp.active())
+    }
+
     pub fn ingress_on(&mut self, interface: u32, packet: &[u8]) -> R<()> {
         self.ingress_classified(interface, packet, false)
     }
@@ -211,6 +262,20 @@ impl Stack {
         }
         let key = (interface, f.src, f.dst, f.proto, id);
         if self.fragments.len() >= self.config.reassemblies && !self.fragments.contains_key(&key) {
+            return Err(Error::NoBuffer);
+        }
+        let retained: usize = self
+            .fragments
+            .values()
+            .map(|r| r.bytes + r.header.len())
+            .sum();
+        let added = f.body.len()
+            + if start == 0 {
+                packet.len() - f.body.len()
+            } else {
+                0
+            };
+        if added > self.config.fragment_bytes.saturating_sub(retained) {
             return Err(Error::NoBuffer);
         }
         let r = self.fragments.entry(key).or_insert_with(|| Fragments {
@@ -280,29 +345,38 @@ impl Stack {
         if b.len() > if v4 { 65515 } else { 65535 } {
             return Err(Error::MessageTooLong);
         }
-        let frag = b.len() + header > self.config.mtu;
-        if frag && opts.pmtudisc == 2 {
+        let mtu = if opts.pmtudisc == 3 {
+            self.config.mtu
+        } else {
+            self.path_mtu(src, dst)
+        };
+        let frag = b.len() + header > mtu;
+        if frag && matches!(opts.pmtudisc, 2 | 3) {
             return Err(Error::MessageTooLong);
         }
         if frag && !cfg!(feature = "fragmentation") {
             return Err(Error::Unsupported);
         }
         let step = if frag {
-            (self.config.mtu - header - if v4 { 0 } else { 8 }) & !7
+            (mtu - header - if v4 { 0 } else { 8 }) & !7
         } else {
-            self.config.mtu
+            mtu
         };
         let count = b.len().div_ceil(step).max(1);
-        if count > self.config.queue {
+        let bytes = b.len() + count * (header + if frag && !v4 { 8 } else { 0 });
+        if count > self.config.queue || bytes > self.config.output_bytes {
             return Err(Error::NoBuffer);
         }
-        if self.out.len() + count > self.config.queue {
+        if self.out.len() + count > self.config.queue
+            || bytes > self.config.output_bytes.saturating_sub(self.output_bytes)
+        {
             #[cfg(feature = "metrics")]
             {
                 self.metrics.tx_backpressure = self.metrics.tx_backpressure.saturating_add(1)
             }
             return Err(Error::WouldBlock);
         }
+        self.output_bytes += bytes;
         self.ip_id = self.ip_id.wrapping_add(1);
         for start in (0..b.len().max(1)).step_by(step) {
             let end = b.len().min(start + step);
@@ -316,7 +390,7 @@ impl Stack {
                     .copy_from_slice(&((start as u16 / 8) | ((more as u16) << 13)).to_be_bytes());
                 p[1] = opts.tos;
                 p[8] = opts.ttl;
-                if opts.pmtudisc == 2 {
+                if matches!(opts.pmtudisc, 2 | 3) {
                     p[6] |= 64;
                 }
                 p[9] = proto;

@@ -155,6 +155,10 @@ impl Stack {
             let check = sum(src, group, 0, &p[..24]);
             p[10..12].copy_from_slice(&check.to_be_bytes());
         }
+        if p.len() > self.config.output_bytes.saturating_sub(self.output_bytes) {
+            return Err(Error::WouldBlock);
+        }
+        self.output_bytes += p.len();
         self.out.push_back(p);
         Ok(())
     }

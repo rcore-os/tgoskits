@@ -4,6 +4,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <time.h>
+#include <linux/errqueue.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
@@ -12,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -65,6 +68,270 @@ static void stream(int family)
     close_fd(server);
     close_fd(client);
     close_fd(listener);
+}
+
+// Issue every open before draining the shared accept queue. The peer port,
+// not completion order, identifies each connection across listener replicas.
+static void concurrent_streams(void)
+{
+    enum { FLOWS = 16 };
+    int clients[FLOWS], servers[FLOWS];
+    in_port_t ports[FLOWS];
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(addr);
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int ep = epoll_create1(0);
+    struct epoll_event ev = {.events = EPOLLIN, .data.fd = listener};
+    CHECK(listener >= 0 && ep >= 0);
+    CHECK(bind(listener, (void *)&addr, len) == 0);
+    CHECK(getsockname(listener, (void *)&addr, &len) == 0);
+    CHECK(listen(listener, 1) == 0 && listen(listener, FLOWS) == 0);
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, listener, &ev) == 0);
+    for (int i = 0; i < FLOWS; i++) {
+        struct sockaddr_in local;
+        socklen_t size = sizeof(local);
+        servers[i] = -1;
+        clients[i] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        CHECK(clients[i] >= 0);
+        int rc = connect(clients[i], (void *)&addr, len);
+        CHECK(rc == 0 || (rc == -1 && errno == EINPROGRESS));
+        CHECK(getsockname(clients[i], (void *)&local, &size) == 0);
+        ports[i] = local.sin_port;
+    }
+    for (int i = 0; i < FLOWS; i++) {
+        struct sockaddr_in peer;
+        socklen_t size = sizeof(peer);
+        CHECK(epoll_wait(ep, &ev, 1, 2000) == 1);
+        CHECK(ev.data.fd == listener && (ev.events & EPOLLIN));
+        int fd = accept(listener, (void *)&peer, &size);
+        CHECK(fd >= 0);
+        int index = 0;
+        while (index < FLOWS && ports[index] != peer.sin_port)
+            index++;
+        CHECK(index < FLOWS && servers[index] == -1);
+        servers[index] = fd;
+    }
+    CHECK(epoll_wait(ep, &ev, 1, 0) == 0);
+    CHECK(accept(listener, NULL, NULL) == -1 && errno == EAGAIN);
+    close_fd(ep);
+    close_fd(listener);
+
+    // Accepted children survive their listener. Half-close all clients
+    // before reading any replies to keep every connection live together.
+    for (int i = 0; i < FLOWS; i++) {
+        uint8_t byte = i;
+        CHECK(write(clients[i], &byte, 1) == 1);
+        CHECK(shutdown(clients[i], SHUT_WR) == 0);
+    }
+    for (int i = FLOWS - 1; i >= 0; i--) {
+        uint8_t byte;
+        ready(servers[i]);
+        CHECK(read(servers[i], &byte, 1) == 1 && byte == i);
+        ready(servers[i]);
+        CHECK(read(servers[i], &byte, 1) == 0);
+        byte = i + FLOWS;
+        CHECK(write(servers[i], &byte, 1) == 1);
+        close_fd(servers[i]);
+    }
+    for (int i = 0; i < FLOWS; i++) {
+        uint8_t byte;
+        ready(clients[i]);
+        CHECK(read(clients[i], &byte, 1) == 1 && byte == i + FLOWS);
+        ready(clients[i]);
+        CHECK(read(clients[i], &byte, 1) == 0);
+        close_fd(clients[i]);
+    }
+}
+
+// Each connected socket sharing the same local port must receive only
+// its own peer's datagrams. Closing one must leave the other binding live.
+static void connected_datagrams(void)
+{
+    int receivers[2], senders[2], enabled = 1;
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(addr);
+    for (int i = 0; i < 2; i++) {
+        receivers[i] = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        senders[i] = socket(AF_INET, SOCK_DGRAM, 0);
+        CHECK(receivers[i] >= 0 && senders[i] >= 0);
+        CHECK(setsockopt(receivers[i], SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) == 0);
+        CHECK(bind(receivers[i], (void *)&addr, len) == 0);
+        CHECK(getsockname(receivers[i], (void *)&addr, &len) == 0);
+        struct sockaddr_in peer = {.sin_family = AF_INET, .sin_addr = addr.sin_addr};
+        CHECK(bind(senders[i], (void *)&peer, len) == 0);
+        CHECK(getsockname(senders[i], (void *)&peer, &len) == 0);
+        CHECK(connect(receivers[i], (void *)&peer, len) == 0);
+        CHECK(connect(senders[i], (void *)&addr, len) == 0);
+    }
+    int other = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(other >= 0);
+    CHECK(bind(other, (void *)&addr, len) == -1 && errno == EADDRINUSE);
+    CHECK(write(senders[0], "a", 1) == 1 && write(senders[1], "b", 1) == 1);
+    char byte;
+    for (int i = 0; i < 2; i++) {
+        ready(receivers[i]);
+        CHECK(read(receivers[i], &byte, 1) == 1 && byte == 'a' + i);
+        CHECK(read(receivers[i], &byte, 1) == -1 && errno == EAGAIN);
+        close_fd(receivers[i]);
+        close_fd(senders[i]);
+        if (i == 0)
+            CHECK(bind(other, (void *)&addr, len) == -1 && errno == EADDRINUSE);
+    }
+    CHECK(bind(other, (void *)&addr, len) == 0);
+    close_fd(other);
+}
+
+// Linux v7.4 net/ipv4/ip_sockglue.c:ip_recv_error and
+// net/ipv6/datagram.c:ipv6_recv_error distinguish the quoted destination
+// from the reporting router. SO_ERROR and MSG_ERRQUEUE have separate reads.
+static void datagram_errors(int family)
+{
+    const int v6 = family == AF_INET6;
+    const int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
+    const int option = v6 ? IPV6_RECVERR : IP_RECVERR;
+    const int mtu = v6 ? IPV6_MTU : IP_MTU;
+    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in6 v6addr = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    struct sockaddr *peer = v6 ? (void *)&v6addr : (void *)&v4;
+    socklen_t len = v6 ? sizeof(v6addr) : sizeof(v4);
+    int target = socket(family, SOCK_DGRAM, 0);
+    int fd = socket(family, SOCK_DGRAM, 0);
+    int value = 0, on = 1;
+    socklen_t size = sizeof(value);
+    CHECK(fd >= 0 && target >= 0);
+    CHECK(getsockopt(fd, level, mtu, &value, &size) == -1 && errno == ENOTCONN);
+    CHECK(setsockopt(fd, level, option, &on, sizeof(on)) == 0);
+    CHECK(getsockopt(fd, level, option, &value, &size) == 0 && value == 1);
+    if (v6)
+        CHECK(getsockopt(fd, IPPROTO_IP, IP_RECVERR, &value, &size) == 0 && value == 0);
+    CHECK(bind(target, peer, len) == 0 && getsockname(target, peer, &len) == 0);
+    CHECK(connect(fd, peer, len) == 0);
+    CHECK(getsockopt(fd, level, mtu, &value, &size) == 0 && value >= (v6 ? 1280 : 68));
+    close_fd(target);
+
+    struct pollfd p = {.fd = fd};
+    struct sockaddr_storage destination;
+    union {
+        struct cmsghdr align;
+        unsigned char data[128];
+    } control;
+    char payload[8];
+    struct iovec iov = {.iov_base = payload, .iov_len = sizeof(payload)};
+    struct msghdr msg = {.msg_name = &destination, .msg_namelen = sizeof(destination),
+                         .msg_iov = &iov, .msg_iovlen = 1,
+                         .msg_control = control.data, .msg_controllen = sizeof(control.data)};
+    CHECK(recvmsg(fd, &msg, MSG_ERRQUEUE) == -1 && errno == EAGAIN);
+    CHECK(send(fd, "quoted", 6, 0) == 6);
+    CHECK(poll(&p, 1, 2000) == 1 && (p.revents & POLLERR));
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size) == 0 && value == ECONNREFUSED);
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLERR));
+    CHECK(recvmsg(fd, &msg, MSG_ERRQUEUE) == 6 && !memcmp(payload, "quoted", 6));
+    CHECK(msg.msg_flags == MSG_ERRQUEUE && msg.msg_namelen == len);
+    CHECK(!memcmp(&destination, peer, len));
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    CHECK(c && c->cmsg_level == level && c->cmsg_type == option);
+    CHECK(c->cmsg_len == CMSG_LEN(sizeof(struct sock_extended_err) + len));
+    struct sock_extended_err *err = (void *)CMSG_DATA(c);
+    CHECK(err->ee_errno == ECONNREFUSED && err->ee_info == 0 && err->ee_data == 0);
+    CHECK(err->ee_origin == (v6 ? SO_EE_ORIGIN_ICMP6 : SO_EE_ORIGIN_ICMP));
+    CHECK(err->ee_type == (v6 ? 1 : 3) && err->ee_code == (v6 ? 4 : 3));
+    struct sockaddr *offender = SO_EE_OFFENDER(err);
+    CHECK(offender->sa_family == family);
+    if (v6) {
+        struct sockaddr_in6 *addr = (void *)offender;
+        CHECK(addr->sin6_port == 0 && IN6_IS_ADDR_LOOPBACK(&addr->sin6_addr));
+    } else {
+        struct sockaddr_in *addr = (void *)offender;
+        CHECK(addr->sin_port == 0 && addr->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    }
+    CHECK(poll(&p, 1, 0) == 0);
+    CHECK(send(fd, "again", 5, 0) == 5);
+    CHECK(poll(&p, 1, 2000) == 1 && (p.revents & POLLERR));
+    iov.iov_len = 2;
+    msg.msg_controllen = CMSG_LEN(sizeof(*err));
+    CHECK(recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_TRUNC | MSG_PEEK) == 2);
+    CHECK(!memcmp(payload, "ag", 2) && msg.msg_flags == (MSG_ERRQUEUE | MSG_TRUNC | MSG_CTRUNC));
+    c = CMSG_FIRSTHDR(&msg);
+    CHECK(c && c->cmsg_len == CMSG_LEN(sizeof(*err)));
+    CHECK(recvmsg(fd, &msg, MSG_ERRQUEUE) == -1 && errno == EAGAIN);
+    close_fd(fd);
+}
+
+// Linux v7.4 net/ipv6/datagram.c emits packet information before the hop
+// limit. A short control buffer still receives the prefix of the next cmsg.
+static void ipv6_control(void)
+{
+    int rx = socket(AF_INET6, SOCK_DGRAM, 0);
+    int tx = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 peer = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    struct ifreq lo = {.ifr_name = "lo"};
+    socklen_t len = sizeof(peer);
+    CHECK(rx >= 0 && tx >= 0 && ioctl(tx, SIOCGIFINDEX, &lo) == 0);
+    CHECK(bind(rx, (void *)&peer, len) == 0 && getsockname(rx, (void *)&peer, &len) == 0);
+    CHECK(connect(tx, (void *)&peer, len) == 0);
+    struct in6_pktinfo info = {.ipi6_addr = IN6ADDR_LOOPBACK_INIT, .ipi6_ifindex = lo.ifr_ifindex};
+    CHECK(setsockopt(tx, IPPROTO_IPV6, IPV6_PKTINFO, &info, sizeof(info) - 1) == -1 && errno == EINVAL);
+    CHECK(setsockopt(tx, IPPROTO_IPV6, IPV6_PKTINFO, &info, sizeof(info)) == 0);
+
+    enum { CAP = CMSG_SPACE(sizeof(info)) + CMSG_SPACE(sizeof(int)) };
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CAP];
+    } ctl = {0};
+    char data[2] = {'a', 0};
+    struct iovec iov = {.iov_base = data, .iov_len = 1};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
+                         .msg_control = ctl.bytes, .msg_controllen = CAP};
+    struct cmsghdr *pkt = CMSG_FIRSTHDR(&msg);
+    pkt->cmsg_level = IPPROTO_IPV6;
+    pkt->cmsg_type = IPV6_PKTINFO;
+    pkt->cmsg_len = CMSG_LEN(sizeof(info));
+    memcpy(CMSG_DATA(pkt), &info, sizeof(info));
+    struct cmsghdr *hop = CMSG_NXTHDR(&msg, pkt);
+    CHECK(hop);
+    hop->cmsg_level = IPPROTO_IPV6;
+    hop->cmsg_type = IPV6_HOPLIMIT;
+    hop->cmsg_len = CMSG_LEN(sizeof(int));
+    int limit = 256;
+    memcpy(CMSG_DATA(hop), &limit, sizeof(limit));
+    CHECK(sendmsg(tx, &msg, 0) == -1 && errno == EINVAL);
+
+    int on = 1, off = 0, enabled;
+    socklen_t size = sizeof(enabled);
+    CHECK(setsockopt(rx, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on)) == 0);
+    CHECK(setsockopt(rx, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &on, sizeof(on)) == 0);
+    CHECK(getsockopt(rx, IPPROTO_IPV6, IPV6_RECVPKTINFO, &enabled, &size) == 0 && enabled == 1);
+    CHECK(getsockopt(rx, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &enabled, &size) == 0 && enabled == 1);
+    limit = 37;
+    memcpy(CMSG_DATA(hop), &limit, sizeof(limit));
+    CHECK(sendmsg(tx, &msg, MSG_MORE) == 1);
+    CHECK(write(tx, "b", 1) == 1);
+    ready(rx);
+    iov.iov_len = 2;
+    msg.msg_controllen = CMSG_SPACE(sizeof(info)) + CMSG_LEN(1);
+    CHECK(recvmsg(rx, &msg, MSG_PEEK) == 2 && msg.msg_flags == MSG_CTRUNC);
+    pkt = CMSG_FIRSTHDR(&msg);
+    CHECK(pkt && pkt->cmsg_len == CMSG_LEN(sizeof(info)));
+    hop = CMSG_NXTHDR(&msg, pkt);
+    CHECK(hop && hop->cmsg_type == IPV6_HOPLIMIT && hop->cmsg_len == CMSG_LEN(1));
+    memset(&ctl, 0, sizeof(ctl));
+    msg.msg_controllen = CAP;
+    CHECK(recvmsg(rx, &msg, 0) == 2 && !memcmp(data, "ab", 2) && msg.msg_flags == 0);
+    pkt = CMSG_FIRSTHDR(&msg);
+    CHECK(pkt && pkt->cmsg_level == IPPROTO_IPV6 && pkt->cmsg_type == IPV6_PKTINFO);
+    CHECK(pkt->cmsg_len == CMSG_LEN(sizeof(info)) && !memcmp(CMSG_DATA(pkt), &info, sizeof(info)));
+    hop = CMSG_NXTHDR(&msg, pkt);
+    CHECK(hop && hop->cmsg_level == IPPROTO_IPV6 && hop->cmsg_type == IPV6_HOPLIMIT);
+    CHECK(hop->cmsg_len == CMSG_LEN(sizeof(limit)) && !memcmp(CMSG_DATA(hop), &limit, sizeof(limit)));
+
+    CHECK(setsockopt(rx, IPPROTO_IPV6, IPV6_RECVPKTINFO, &off, sizeof(off)) == 0);
+    CHECK(setsockopt(rx, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &off, sizeof(off)) == 0);
+    CHECK(write(tx, "x", 1) == 1);
+    ready(rx);
+    msg.msg_controllen = CAP;
+    CHECK(recvmsg(rx, &msg, 0) == 1 && data[0] == 'x' && msg.msg_controllen == 0 && msg.msg_flags == 0);
+    close_fd(tx);
+    close_fd(rx);
 }
 
 static void local_credentials(void)
@@ -174,6 +441,11 @@ int main(void)
     CHECK(recv(old, buf, sizeof(buf), 0) == -1 && errno == EAGAIN);
     stream(AF_INET);
     stream(AF_INET6);
+    concurrent_streams();
+    connected_datagrams();
+    datagram_errors(AF_INET);
+    datagram_errors(AF_INET6);
+    ipv6_control();
     CHECK(setns(orig, CLONE_NEWNET) == 0);
     CHECK(net_cookie(old) == original && net_cookie(server) != original);
     CHECK(recv(server, buf, sizeof(buf), 0) == 4 && !memcmp(buf, "abcd", 4));

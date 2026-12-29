@@ -125,10 +125,6 @@ impl RxDesc {
         self
     }
 
-    pub fn is_owned_by_hw(&self) -> bool {
-        self.opts1 & DESC_OWN != 0
-    }
-
     pub fn has_error(&self) -> bool {
         self.opts1 & (RX_RES | RX_RUNT | RX_CRC) != 0
     }
@@ -166,6 +162,35 @@ mod tests {
             assert!(!decode(partial).is_whole_packet());
         }
         assert!(decode(0x0310_006b).has_error());
+    }
+
+    #[test]
+    fn giant_send_keeps_ownership_with_cpu_until_release() {
+        let request = TxChecksumOffload {
+            network: TxNetworkProtocol::Ipv4,
+            transport: TxTransportProtocol::Tcp,
+            transport_offset: 34,
+        };
+        let desc = TxDesc::tso_ipv4(0x1000, 3054, true, request, 1460).unwrap();
+        assert_eq!(
+            desc.opts1,
+            RING_END | FIRST_FRAG | LAST_FRAG | (1 << 26) | (34 << 18) | 3054
+        );
+        assert_eq!(desc.opts2, 1460 << 18);
+        assert_eq!(desc.release_to_hw().opts1, desc.opts1 | DESC_OWN);
+        assert!(
+            TxDesc::tso_ipv4(
+                0x1000,
+                3054,
+                true,
+                TxChecksumOffload {
+                    network: TxNetworkProtocol::Ipv6,
+                    ..request
+                },
+                1460
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -324,8 +349,22 @@ impl RxRing {
         }
     }
 
-    pub fn read_cpu(&self, index: usize) -> Option<RxDesc> {
-        self.read_completion(index).map(|(desc, _)| desc)
+    /// Poll only the aligned ownership word until the DMA acquire barrier.
+    pub fn status(&self, index: usize) -> Option<u32> {
+        // SAFETY: both layouts place opts1 at a naturally aligned dword.
+        // The coherent ring lives for the entire borrow and the index is
+        // checked before forming the slot pointer. No payload is read here.
+        unsafe {
+            match self {
+                Self::Legacy(ring) if index < ring.len() => Some(
+                    core::ptr::addr_of!((*ring.as_ptr().as_ptr().add(index)).opts1).read_volatile(),
+                ),
+                Self::Rss(ring) if index < ring.len() => Some(
+                    core::ptr::addr_of!((*ring.as_ptr().as_ptr().add(index)).opts1).read_volatile(),
+                ),
+                _ => None,
+            }
+        }
     }
 
     pub fn read_completion(&self, index: usize) -> Option<(RxDesc, RxMetadata)> {

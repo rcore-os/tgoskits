@@ -1,13 +1,20 @@
 //! Namespace ownership and per-CPU transport processing.
 //!
 //! Socket operation order is serialized by its shard. Device work and user
-//! copies run outside that lock. A local port always maps to the same shard,
-//! including its listener, accepted connections and TIME_WAIT entries.
+//! copies run outside that lock. TCP hashes canonical wire tuples so
+//! handshakes, accepted sockets and TIME_WAIT stay on a single worker.
+//! UDP keeps a port index because connect can change peers without moving
+//! already queued datagrams. Lock order is socket state, UDP bucket, engine.
+//! Worker ingress queues never need the engine lock to publish a packet.
 use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::Weak,
 };
-use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize};
+use core::{
+    hash::BuildHasher,
+    net::SocketAddr,
+    sync::atomic::{AtomicU16, AtomicU64, AtomicUsize},
+};
 
 use ax_net::{Config, SocketId, Stack};
 
@@ -67,10 +74,60 @@ struct Input {
     delivery: Delivery,
 }
 
+const INGRESS_LIMIT: usize = 512;
+const POLL_BATCH: usize = 64;
+
+#[derive(Default)]
+struct Ingress {
+    packets: VecDeque<Input>,
+    drops: BTreeMap<InterfaceId, u64>,
+}
+
 pub(crate) struct Engine {
     pub stack: Stack,
+    // Connect is the only owned operation submitted by this runtime.
+    // Drain completed opens even if a nonblocking caller only uses epoll.
+    // Each live socket retains at most one result, consumed by status or close.
+    pub connects: BTreeMap<ax_net::RequestId, ax_net::R<()>>,
     pub interests: BTreeMap<SocketId, Weak<Interest>>,
-    ingress: VecDeque<Input>,
+}
+
+/// The UDP index mirrors only routing and bind constraints. Queued data
+/// and the endpoint itself remain exclusively on the selected shard.
+pub(crate) struct UdpRoute {
+    pub local: SocketAddr,
+    pub peer: Option<SocketAddr>,
+    pub opts: ax_net::Options,
+    pub shard: usize,
+    pub id: SocketId,
+    pub closed: bool,
+}
+
+impl UdpRoute {
+    pub fn conflicts(&self, local: SocketAddr, opts: ax_net::Options) -> bool {
+        let dual =
+            |a: SocketAddr, o: ax_net::Options| a.ip() == Ipv6Addr::UNSPECIFIED && !o.v6_only;
+        (local.is_ipv6() == self.local.is_ipv6()
+            || dual(local, opts)
+            || dual(self.local, self.opts))
+            && (local.ip().is_unspecified()
+                || self.local.ip().is_unspecified()
+                || self.local.ip() == local.ip())
+            && !(opts.reuse_port && self.opts.reuse_port)
+            && !(opts.reuse_addr && self.opts.reuse_addr)
+    }
+
+    fn rank(&self, local: SocketAddr, peer: SocketAddr) -> Option<(bool, bool)> {
+        if self.closed
+            || self.peer.is_some_and(|p| p != peer)
+            || (self.local.is_ipv6() != local.is_ipv6()
+                && !(self.local.is_ipv6() && !self.opts.v6_only))
+            || (!self.local.ip().is_unspecified() && self.local.ip() != local.ip())
+        {
+            return None;
+        }
+        Some((self.peer.is_some(), !self.local.ip().is_unspecified()))
+    }
 }
 
 /// A network namespace is kept alive by each of its open sockets.
@@ -80,6 +137,9 @@ pub struct NetworkNamespace {
     pub(crate) shards: Vec<Mutex<Engine>>,
     fragments: Mutex<Stack>,
     ephemeral: AtomicU16,
+    hash: hashbrown::DefaultHashBuilder,
+    ingress: Vec<Mutex<Ingress>>,
+    udp: Vec<Mutex<BTreeMap<u16, Vec<UdpRoute>>>>,
     // Only a subscribed raw protocol needs a copy on the control shard.
     pub(crate) raw_listeners: [AtomicUsize; 256],
     taps: Taps,
@@ -256,7 +316,7 @@ impl NetworkNamespace {
                 Mutex::new_initialized(Engine {
                     stack: stack(&mut random),
                     interests: BTreeMap::new(),
-                    ingress: VecDeque::new(),
+                    connects: BTreeMap::new(),
                 })
             })
             .collect();
@@ -268,6 +328,13 @@ impl NetworkNamespace {
             fragments: Mutex::new_initialized(stack(&mut random)),
             raw_listeners: [const { AtomicUsize::new(0) }; 256],
             ephemeral: AtomicU16::new(random.next_u32() as u16),
+            hash: hashbrown::DefaultHashBuilder::default(),
+            ingress: (0..count)
+                .map(|_| Mutex::new_initialized(Ingress::default()))
+                .collect(),
+            udp: (0..count)
+                .map(|_| Mutex::new_initialized(BTreeMap::new()))
+                .collect(),
             taps,
         });
         SPACES.lock().push(Arc::downgrade(&ns));
@@ -293,11 +360,41 @@ impl NetworkNamespace {
     pub(crate) fn port(&self) -> u16 {
         49152 + (self.ephemeral.fetch_add(1, Ordering::Relaxed) & 16383)
     }
-    pub(crate) fn owner(&self, port: u16) -> usize {
-        usize::from(port) % self.shards.len()
+    pub(crate) fn udp_bucket(&self, port: u16) -> &Mutex<BTreeMap<u16, Vec<UdpRoute>>> {
+        &self.udp[usize::from(port) % self.udp.len()]
     }
+
+    fn flow_hash(&self, local: SocketAddr, peer: SocketAddr) -> usize {
+        self.hash.hash_one((local, peer)) as usize
+    }
+
+    pub(crate) fn tcp_owner(&self, local: SocketAddr, peer: SocketAddr) -> usize {
+        self.flow_hash(local, peer) % self.shards.len()
+    }
+
+    fn udp_owner(&self, local: SocketAddr, peer: SocketAddr) -> usize {
+        let bucket = self.udp_bucket(local.port()).lock();
+        let Some(routes) = bucket.get(&local.port()) else {
+            return 0;
+        };
+        let Some(rank) = routes.iter().filter_map(|r| r.rank(local, peer)).max() else {
+            return 0;
+        };
+        let mut matches = routes
+            .iter()
+            .rev()
+            .filter(|r| r.rank(local, peer) == Some(rank));
+        let count = matches.clone().count();
+        let index = if matches.clone().all(|r| r.opts.reuse_port) {
+            self.flow_hash(local, peer) % count
+        } else {
+            0
+        };
+        matches.nth(index).map_or(0, |r| r.shard)
+    }
+
     fn receive(&self, id: InterfaceId, p: &[u8]) {
-        let Some((_, dst, offset, proto, fragment)) = endpoints(p) else {
+        let Some((src, dst, offset, proto, fragment)) = endpoints(p) else {
             return;
         };
         let broadcast = self.control.is_input_broadcast(id, dst);
@@ -311,18 +408,47 @@ impl NetworkNamespace {
             }
             return;
         }
-        let port = match proto {
+        let tuple = match proto {
             6 | 17 => {
-                let Some(bytes) = p.get(offset + 2..offset + 4) else {
+                let Some(ports) = p.get(offset..offset + 4) else {
                     return;
                 };
-                u16::from_be_bytes([bytes[0], bytes[1]])
+                let peer = SocketAddr::new(src, u16::from_be_bytes([ports[0], ports[1]]));
+                let local = SocketAddr::new(dst, u16::from_be_bytes([ports[2], ports[3]]));
+                if proto == 17 && (broadcast || dst.is_multicast()) {
+                    // Every member receives one copy. Only shard zero has raw sockets.
+                    let bucket = self.udp_bucket(local.port()).lock();
+                    let routes = bucket.get(&local.port()).map_or(&[][..], Vec::as_slice);
+                    for owner in 0..self.shards.len() {
+                        if owner == 0
+                            || routes
+                                .iter()
+                                .any(|r| r.shard == owner && r.rank(local, peer).is_some())
+                        {
+                            self.enqueue(
+                                owner,
+                                id,
+                                p,
+                                if broadcast {
+                                    Delivery::Broadcast
+                                } else {
+                                    Delivery::Normal
+                                },
+                            );
+                        }
+                    }
+                    return;
+                }
+                Some((proto, local, peer))
             }
-            // An ICMP error belongs to the sender of the quoted datagram.
-            1 | 58 => ax_net::quoted_udp_port(p).unwrap_or_default(),
+            1 | 58 => ax_net::quoted_flow(p),
+            _ => None,
+        };
+        let owner = match tuple {
+            Some((6, local, peer)) => self.tcp_owner(local, peer),
+            Some((17, local, peer)) => self.udp_owner(local, peer),
             _ => 0,
         };
-        let owner = self.owner(port);
         if owner != 0 && self.raw_listeners[usize::from(proto)].load(Ordering::Acquire) != 0 {
             self.enqueue(0, id, p, Delivery::RawOnly);
         }
@@ -339,42 +465,69 @@ impl NetworkNamespace {
     }
 
     fn enqueue(&self, owner: usize, id: InterfaceId, p: &[u8], delivery: Delivery) {
-        let mut engine = self.shards[owner].lock();
-        if engine.ingress.len() < 512 {
-            engine.ingress.push_back(Input {
-                id,
-                packet: p.to_vec(),
-                delivery,
-            });
-            drop(engine);
-            schedule(owner);
+        let mut queue = self.ingress[owner].lock();
+        if queue.packets.len() >= INGRESS_LIMIT {
+            let count = queue.drops.entry(id).or_default();
+            *count = count.saturating_add(1);
+            return;
         }
+        queue.packets.push_back(Input {
+            id,
+            packet: p.to_vec(),
+            delivery,
+        });
+        drop(queue);
+        schedule(owner);
     }
     fn drive(&self, index: usize) -> Option<u64> {
         let now = service::now();
+        let mut queue = self.ingress[index].lock();
+        let count = queue.packets.len().min(POLL_BATCH);
+        let batch: Vec<_> = queue.packets.drain(..count).collect();
+        let pending = !queue.packets.is_empty();
+        drop(queue);
         let mut e = self.shards[index].lock();
-        e.stack.advance(now, 64);
-        for _ in 0..64 {
-            let Some(Input {
-                id,
-                packet,
-                delivery,
-            }) = e.ingress.pop_front()
-            else {
-                break;
-            };
-            let _ = match delivery {
-                Delivery::Normal => e.stack.ingress_on(id.get(), &packet),
-                Delivery::Broadcast => e.stack.ingress_broadcast(id.get(), &packet),
-                Delivery::RawOnly => e.stack.ingress_raw(id.get(), &packet),
-            };
+        e.stack.advance(now, POLL_BATCH);
+        // Preserve order across interfaces and raw/broadcast delivery boundaries.
+        for run in batch.chunk_by(|a, b| {
+            a.id == b.id
+                && matches!(
+                    (a.delivery, b.delivery),
+                    (Delivery::Normal, Delivery::Normal)
+                )
+        }) {
+            let first = &run[0];
+            let interface = first.id.get();
+            match first.delivery {
+                Delivery::Normal => {
+                    let mut views = [&[][..]; POLL_BATCH];
+                    for (slot, input) in views.iter_mut().zip(run) {
+                        *slot = &input.packet;
+                    }
+                    let _ = e.stack.ingress_batch(interface, &views[..run.len()]);
+                }
+                Delivery::Broadcast => {
+                    let _ = e.stack.ingress_broadcast(interface, &first.packet);
+                }
+                Delivery::RawOnly => {
+                    let _ = e.stack.ingress_raw(interface, &first.packet);
+                }
+            }
         }
         let mut packets = Vec::new();
-        while packets.len() < 64 {
+        while packets.len() < POLL_BATCH {
             let Some(packet) = e.stack.pop_packet() else {
                 break;
             };
             packets.push(packet);
+        }
+        while let Some((token, completion)) = e.stack.pop_completion() {
+            let result = completion
+                .map(|outcome| {
+                    debug_assert!(matches!(outcome, ax_net::Outcome::Connected));
+                })
+                .map_err(|(_, error)| error);
+            e.connects.insert(token, result);
         }
         let mut wakes = Vec::new();
         while let Some(id) = e.stack.pop_event() {
@@ -383,7 +536,7 @@ impl NetworkNamespace {
             }
         }
         let next = e.stack.next_deadline();
-        let more = !e.ingress.is_empty() || packets.len() == 64;
+        let more = pending || packets.len() == POLL_BATCH;
         drop(e);
         if more {
             schedule(index);
@@ -425,7 +578,16 @@ impl NetworkNamespace {
     }
     /// Returns per-interface RX/TX byte and packet counters for `/proc/net/dev`.
     pub fn net_dev_stats(&self) -> Vec<NetDevStats> {
-        self.service.lock().net_dev_stats()
+        let mut stats = self.service.lock().net_dev_stats();
+        for ingress in &self.ingress {
+            let queue = ingress.lock();
+            for dev in &mut stats {
+                if let Some(&count) = queue.drops.get(&dev.interface_id) {
+                    dev.rx_dropped = dev.rx_dropped.saturating_add(count);
+                }
+            }
+        }
+        stats
     }
     /// Returns a snapshot of all configured network interfaces.
     pub fn interfaces(&self) -> Vec<InterfaceInfo> {
@@ -496,6 +658,11 @@ impl NetworkNamespace {
         let mut service = self.service.lock();
         if let Some(interface) = self.control.tun_interface(shared) {
             service.remove_tun_interface(interface.id);
+            for ingress in &self.ingress {
+                let mut queue = ingress.lock();
+                queue.packets.retain(|p| p.id != interface.id);
+                queue.drops.remove(&interface.id);
+            }
             drop(service);
             request_poll();
         }

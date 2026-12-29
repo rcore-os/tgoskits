@@ -14,6 +14,68 @@ pub struct IoVec {
     pub iov_len: isize,
 }
 
+/// A validated descriptor snapshot without pointers or a borrowed task.
+/// The original submitting task must perform every copy through its VM.
+pub(crate) struct IoVectorSnapshot {
+    ranges: Vec<(usize, usize)>,
+    len: usize,
+}
+
+impl IoVectorSnapshot {
+    pub(crate) fn capture(
+        task: &UserTaskRef,
+        ptr: *const IoVec,
+        count: usize,
+    ) -> StarryResult<Self> {
+        let source = IoVectorBuf::new(task, ptr, count)?;
+        let mut remaining = source.len.min(0x7fff_f000);
+        let len = remaining;
+        let mut ranges = Vec::new();
+        ranges
+            .try_reserve_exact(count)
+            .map_err(|_| StarryError::NoMemory)?;
+        for iov in source.iovs {
+            let take = remaining.min(iov.iov_len as usize);
+            if take > 0 {
+                ranges.push((iov.iov_base as usize, take));
+            }
+            remaining -= take;
+        }
+        Ok(Self { ranges, len })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn resume<'a>(
+        &self,
+        task: &'a UserTaskRef,
+        done: usize,
+    ) -> StarryResult<IoVectorBuf<'a>> {
+        let len = self
+            .len
+            .checked_sub(done)
+            .ok_or(StarryError::InvalidInput)?;
+        let mut skip = done;
+        let mut iovs = Vec::new();
+        iovs.try_reserve_exact(self.ranges.len())
+            .map_err(|_| StarryError::NoMemory)?;
+        for &(base, size) in &self.ranges {
+            if skip >= size {
+                skip -= size;
+                continue;
+            }
+            iovs.push(IoVec {
+                iov_base: (base + skip) as *mut u8,
+                iov_len: (size - skip) as isize,
+            });
+            skip = 0;
+        }
+        Ok(IoVectorBuf { task, iovs, len })
+    }
+}
+
 pub struct IoVectorBuf<'task> {
     task: &'task UserTaskRef,
     iovs: Vec<IoVec>,

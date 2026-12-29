@@ -1,5 +1,8 @@
 //! TCP sequence space is compared modulo 2^32. Outstanding data never
 //! exceeds 2^30 bytes. tx starts at UNA and includes unsent bytes.
+#[cfg(feature = "smp")]
+use alloc::sync::Arc;
+
 use super::*;
 
 const FIN: u8 = 1;
@@ -55,7 +58,12 @@ pub(super) struct Tcp {
     pub interface: u32,
     children: BTreeSet<SocketId>,
     parent: Option<SocketId>,
+    #[cfg(not(feature = "smp"))]
     backlog: usize,
+    #[cfg(feature = "smp")]
+    backlog: Option<Arc<Backlog>>,
+    #[cfg(feature = "smp")]
+    reservation: Option<backlog::Reservation>,
     una: u32,
     next: u32,
     rcv: u32,
@@ -82,6 +90,17 @@ pub(super) struct Tcp {
     retry: Option<u64>,
     ack_pending: bool,
     keep_count: u8,
+    // RACK compares transmit time first, and sequence order for equal ticks.
+    latest: Option<(u64, u32)>,
+    rack_rtt: u64,
+    reorder_at: Option<u64>,
+    min_rtt: Option<u64>,
+    stalled_since: Option<u64>,
+    user_timeout: u32,
+    last_window_seq: Option<u32>,
+    recent_gap: Option<u32>,
+    timestamp: Option<u32>,
+    ts_updated: u64,
 }
 
 fn before(a: u32, b: u32) -> bool {
@@ -93,11 +112,23 @@ impl Tcp {
         matches!(self.state, Established | CloseWait)
     }
 
+    fn user_deadline(&self) -> Option<u64> {
+        self.stalled_since
+            .filter(|_| self.user_timeout != 0)
+            .map(|start| start + u64::from(self.user_timeout))
+    }
+
     pub fn deadline(&self) -> Option<u64> {
         if matches!(self.state, Idle | Listen | Dead) {
             return None;
         }
-        let mut due = self.retry.into_iter().chain(self.expires).min();
+        let mut due = self
+            .retry
+            .into_iter()
+            .chain(self.expires)
+            .chain(self.reorder_at)
+            .chain(self.user_deadline())
+            .min();
         if let Some(f) = self.flight.front() {
             due = due.into_iter().chain(Some(f.sent + self.rto)).min();
             if !self.probe && self.srtt > 0 && self.active() {
@@ -137,6 +168,10 @@ impl Tcp {
             self.local_scale = 0
         }
         self.sack = opts.sack;
+        self.timestamp = opts.timestamp;
+        if self.timestamp.is_some() {
+            self.mss = self.mss.saturating_sub(12).max(1);
+        }
         self.cwnd = self.cwnd.min(10 * self.mss);
     }
 
@@ -185,6 +220,56 @@ impl Tcp {
         self.cwnd = (self.cwnd + increase).min(1 << 30);
     }
 
+    fn rack_deadline(&self, flight: &Flight) -> Option<u64> {
+        let (sent, end) = self.latest?;
+        if flight.sacked
+            || flight.len == 0
+            || flight.sent > sent
+            || (flight.sent == sent && !before(flight.end(), end))
+        {
+            return None;
+        }
+        let reorder = if self.duplicates >= 3 {
+            0
+        } else {
+            (self.min_rtt.unwrap_or(self.srtt) / 4).max(1)
+        };
+        Some(flight.sent + self.rack_rtt + reorder)
+    }
+
+    fn update_sack(&mut self, blocks: &[(u32, u32)], now: u64) {
+        for f in &mut self.flight {
+            if f.sacked
+                || !blocks.iter().any(|&(a, b)| {
+                    before(a, b)
+                        && !before(a, self.una)
+                        && !before(self.next, b)
+                        && !before(f.seq, a)
+                        && !before(b, f.end())
+                })
+            {
+                continue;
+            }
+            f.sacked = true;
+            if self
+                .latest
+                .is_none_or(|(time, end)| f.sent > time || (time == f.sent && before(end, f.end())))
+            {
+                self.latest = Some((f.sent, f.end()));
+                self.rack_rtt = now.saturating_sub(f.sent).max(1);
+            }
+        }
+        self.reorder_at = self
+            .flight
+            .iter()
+            .filter_map(|f| self.rack_deadline(f))
+            .min();
+    }
+
+    pub(super) fn timeout(&mut self, value: u32) {
+        self.user_timeout = value;
+    }
+
     fn acknowledge(&mut self, ack: u32, now: u64, algo: Congestion) {
         let mut bytes = 0;
         while let Some(f) = self.flight.front_mut() {
@@ -202,6 +287,7 @@ impl Tcp {
             bytes += f.len;
             if !f.retransmitted {
                 let r = (now - f.sent).max(1);
+                self.min_rtt = Some(self.min_rtt.map_or(r, |old| old.min(r)));
                 if self.srtt == 0 {
                     self.srtt = r;
                     self.variation = r / 2;
@@ -213,6 +299,11 @@ impl Tcp {
         }
         self.tx.retire(bytes);
         self.una = ack;
+        self.stalled_since = (!self.flight.is_empty()).then_some(now);
+        if self.latest.is_some_and(|(_, end)| !before(ack, end)) {
+            self.latest = None;
+            self.reorder_at = None;
+        }
         self.duplicates = 0;
         self.probe = false;
         self.retries = 0;
@@ -230,6 +321,7 @@ struct PeerOptions {
     scale: Option<u8>,
     sack: bool,
     blocks: Vec<(u32, u32)>,
+    timestamp: Option<u32>,
 }
 
 impl PeerOptions {
@@ -251,6 +343,7 @@ impl PeerOptions {
                 (2, 4) => o.mss = Some(word(&b[2..]) as usize),
                 (3, 3) => o.scale = Some(b[2].min(14)),
                 (4, 2) => o.sack = true,
+                (8, 10) => o.timestamp = Some(u32::from_be_bytes(b[2..6].try_into().unwrap())),
                 (5, _) => {
                     for pair in b[2..n].as_chunks::<8>().0 {
                         o.blocks.push((
@@ -268,13 +361,56 @@ impl PeerOptions {
 }
 
 impl Stack {
-    pub fn listen(&mut self, id: SocketId, backlog: usize) -> R<()> {
-        let s = self.get_mut(id)?;
-        if s.kind != Kind::Tcp || s.local.is_none() || !matches!(s.tcp.state, Idle | Listen) {
+    fn check_listener(&self, id: SocketId) -> R<u16> {
+        let s = self.get(id)?;
+        let local = s.local.ok_or(Error::Invalid)?;
+        if s.kind != Kind::Tcp || !matches!(s.tcp.state, Idle | Listen) {
             return Err(Error::Invalid);
         }
+        let dual = local.ip() == Ipv6Addr::UNSPECIFIED && s.accepts(false);
+        for &other in self.listeners.get(&local.port()).into_iter().flatten() {
+            let o = &self.sockets[&other];
+            if other != id && o.overlaps(local, dual) && !(s.opts.reuse_port && o.opts.reuse_port) {
+                return Err(Error::InUse);
+            }
+        }
+        Ok(local.port())
+    }
+
+    #[cfg(not(feature = "smp"))]
+    pub fn listen(&mut self, id: SocketId, backlog: usize) -> R<()> {
+        let port = self.check_listener(id)?;
+        let s = self.get_mut(id)?;
         s.tcp.state = Listen;
         s.tcp.backlog = backlog.max(1);
+        self.listeners.entry(port).or_default().insert(id);
+        Ok(())
+    }
+
+    #[cfg(feature = "smp")]
+    pub fn listen(&mut self, id: SocketId, backlog: usize) -> R<()> {
+        if let Some(existing) = &self.get(id)?.tcp.backlog {
+            existing.set_limit(backlog);
+            return Ok(());
+        }
+        self.listen_shared(id, Arc::new(Backlog::new(backlog)))
+    }
+
+    /// Install a listener replica without multiplying the accept capacity.
+    #[cfg(feature = "smp")]
+    pub fn listen_shared(&mut self, id: SocketId, backlog: Arc<Backlog>) -> R<()> {
+        let port = self.check_listener(id)?;
+        let s = self.get_mut(id)?;
+        s.tcp.state = Listen;
+        if s.tcp
+            .backlog
+            .as_ref()
+            .is_some_and(|old| !Arc::ptr_eq(old, &backlog))
+        {
+            return Err(Error::InUse);
+        }
+        s.tcp.backlog = Some(backlog);
+        self.listeners.entry(port).or_default().insert(id);
         Ok(())
     }
 
@@ -285,7 +421,12 @@ impl Stack {
         }
         let child = s.tcp.accepted.pop_front().ok_or(Error::WouldBlock)?;
         s.tcp.children.remove(&child);
-        self.get_mut(child)?.tcp.parent = None;
+        let child_state = &mut self.get_mut(child)?.tcp;
+        child_state.parent = None;
+        #[cfg(feature = "smp")]
+        {
+            child_state.reservation = None;
+        }
         Ok(child)
     }
 
@@ -304,18 +445,32 @@ impl Stack {
         let t = Tcp::start(
             SynSent,
             self.isn(),
-            self.get(id)?.opts.recv_buf,
-            self.config.mtu,
+            self.config.socket_buffer_bytes.saturating_sub(1),
+            self.path_mtu(local.ip(), peer.ip()),
             src.is_ipv6(),
         );
         let s = self.get_mut(id)?;
         s.local = Some(local);
         s.peer = Some(peer);
         s.tcp = t;
+        s.tcp.timeout(s.opts.user_timeout_ms);
         self.flows.insert((local, peer), id);
         self.pump(id);
         self.schedule(id);
         Ok(())
+    }
+
+    pub(super) fn abort_open(&mut self, id: SocketId) {
+        if let Some(s) = self.sockets.get_mut(&id)
+            && s.tcp.state == SynSent
+        {
+            if let (Some(local), Some(peer)) = (s.local, s.peer.take()) {
+                self.flows.remove(&(local, peer));
+            }
+            s.tcp = Tcp::default();
+            self.schedule(id);
+            self.events.insert(id);
+        }
     }
 
     pub(super) fn write_tcp(&mut self, id: SocketId, data: &[u8]) -> R<usize> {
@@ -336,6 +491,14 @@ impl Stack {
 
     pub(super) fn unlink_tcp(&mut self, id: SocketId, s: &Socket) {
         if s.kind == Kind::Tcp {
+            if let Some(local) = s.local
+                && let Some(ids) = self.listeners.get_mut(&local.port())
+            {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.listeners.remove(&local.port());
+                }
+            }
             if let (Some(l), Some(p)) = (s.local, s.peer) {
                 self.flows.remove(&(l, p));
             }
@@ -376,6 +539,7 @@ impl Stack {
             s.error = Some(error);
             s.tcp.state = Dead;
             self.schedule(id);
+            self.requests.notify(id);
             self.events.insert(id);
         }
     }
@@ -395,15 +559,37 @@ impl Stack {
         if syn {
             b.extend([2, 4]);
             b.extend(((self.config.mtu - if l.is_ipv6() { 60 } else { 40 }) as u16).to_be_bytes());
+            let ts = t.state == SynSent || t.timestamp.is_some();
             if t.state == SynSent || t.sack {
+                if !ts {
+                    b.extend([1, 1]);
+                }
                 b.extend([4, 2])
+            } else if ts {
+                b.extend([1, 1]);
+            }
+            if ts {
+                b.extend([8, 10]);
+                b.extend((self.now as u32).to_be_bytes());
+                b.extend(t.timestamp.unwrap_or_default().to_be_bytes());
             }
             if t.state == SynSent || t.scale.is_some() {
-                b.extend([3, 3, t.local_scale])
+                b.extend([1, 3, 3, t.local_scale])
             }
-        } else if t.sack && !t.gaps.is_empty() && len == 0 {
-            b.extend([5, 2 + 8 * t.gaps.len().min(4) as u8]);
-            for (&start, data) in t.gaps.iter().take(4) {
+        } else if let Some(echo) = t.timestamp {
+            b.extend([1, 1, 8, 10]);
+            b.extend((self.now as u32).to_be_bytes());
+            b.extend(echo.to_be_bytes());
+        }
+        if !syn && t.sack && !t.gaps.is_empty() && len == 0 {
+            let count = t.gaps.len().min((60 - b.len() - 4) / 8);
+            b.extend([1, 1, 5, 2 + 8 * count as u8]);
+            let recent = t.recent_gap.and_then(|key| t.gaps.get_key_value(&key));
+            for (&start, data) in recent
+                .into_iter()
+                .chain(t.gaps.iter().filter(|(key, _)| Some(**key) != t.recent_gap))
+                .take(count)
+            {
                 b.extend(start.to_be_bytes());
                 b.extend(start.wrapping_add(data.len() as u32).to_be_bytes());
             }
@@ -452,7 +638,9 @@ impl Stack {
                     let room = t.cwnd.min(t.window).saturating_sub(used);
                     if room == 0 {
                         if t.flight.is_empty() && (left != 0 || s.write_closed) {
-                            self.sockets.get_mut(&id).unwrap().tcp.retry = Some(self.now + 1000);
+                            let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
+                            t.stalled_since.get_or_insert(self.now);
+                            t.retry = Some(self.now + 1000);
                         }
                         return;
                     }
@@ -487,6 +675,7 @@ impl Stack {
                 retransmitted: false,
                 sacked: false,
             };
+            t.stalled_since.get_or_insert(self.now);
             t.next = f.end();
             t.flight.push_back(f);
             if flags & FIN != 0 {
@@ -498,6 +687,49 @@ impl Stack {
             }
         }
         self.sockets.get_mut(&id).unwrap().tcp.retry = Some(self.now + 1);
+    }
+
+    pub(super) fn outstanding(&self, id: SocketId, seq: u32) -> bool {
+        let t = &self.sockets[&id].tcp;
+        !before(seq, t.una) && before(seq, t.next)
+    }
+
+    /// A smaller path MTU changes segment boundaries, never sequence space
+    /// or ownership of queued bytes. Rebuild flight metadata from the retained
+    /// data and push the first outstanding range immediately.
+    pub(super) fn resegment(&mut self, id: SocketId) {
+        let s = &self.sockets[&id];
+        let local = s.local.unwrap().ip();
+        let mtu = self.path_mtu(local, s.peer.unwrap().ip());
+        let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
+        let mss = mtu
+            - if local.is_ipv6() { 60 } else { 40 }
+            - if t.timestamp.is_some() { 12 } else { 0 };
+        if mss >= t.mss {
+            return;
+        }
+        t.mss = mss;
+        let mut flight = VecDeque::new();
+        for mut f in t.flight.drain(..) {
+            while f.len > mss {
+                flight.push_back(Flight {
+                    seq: f.seq,
+                    len: mss,
+                    flags: f.flags & !(FIN | PSH),
+                    sent: f.sent,
+                    retransmitted: f.retransmitted,
+                    sacked: f.sacked,
+                });
+                f.seq = f.seq.wrapping_add(mss as u32);
+                f.len -= mss;
+            }
+            flight.push_back(f);
+        }
+        t.flight = flight;
+        if let Some(index) = t.flight.iter().position(|f| !f.sacked) {
+            self.retransmit(id, index);
+        }
+        self.schedule(id);
     }
 
     fn retransmit(&mut self, id: SocketId, index: usize) {
@@ -523,12 +755,33 @@ impl Stack {
             return;
         };
         let t = &mut s.tcp;
+        if t.user_deadline().is_some_and(|at| at <= now) {
+            self.fail(id, Error::TimedOut);
+            return;
+        }
+        if t.reorder_at.is_some_and(|at| at <= now) {
+            let index = t
+                .flight
+                .iter()
+                .position(|f| t.rack_deadline(f).is_some_and(|at| at <= now));
+            t.reorder_at = None;
+            if let Some(index) = index {
+                if t.recovery.is_none() {
+                    t.loss(s.opts.congestion);
+                }
+                self.retransmit(id, index);
+                let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
+                t.reorder_at = t.flight.iter().filter_map(|f| t.rack_deadline(f)).min();
+            }
+            return;
+        }
         if t.expires.is_some_and(|x| x <= now) {
             if t.state == TimeWait {
                 if s.detached {
                     self.remove(id)
                 } else {
                     t.state = Dead;
+                    self.requests.notify(id);
                     self.events.insert(id);
                 }
             } else {
@@ -569,12 +822,13 @@ impl Stack {
                 self.retransmit(id, last);
             }
         } else if t.active() && t.keep.is_some_and(|x| x <= now) {
-            if t.keep_count >= 9 {
+            if t.keep_count >= s.opts.keep_probes {
                 self.fail(id, Error::TimedOut);
                 return;
             }
+            t.stalled_since.get_or_insert(now);
             t.keep_count += 1;
-            t.keep = Some(now + 10000);
+            t.keep = Some(now.saturating_add(s.opts.keep_interval_ms));
             let seq = t.next.wrapping_sub(1);
             let _ = self.segment(id, seq, ACK, 0);
         }
@@ -624,41 +878,60 @@ impl Stack {
         let window = h.window_size() as usize;
         let Some(&id) = self.flows.get(&(l, p)) else {
             let listener = self
-                .ports
-                .get(&(Kind::Tcp, l.port()))
+                .listeners
+                .get(&l.port())
                 .into_iter()
                 .flatten()
                 .map(|id| (id, &self.sockets[id]))
                 .filter(|(_, s)| s.tcp.state == Listen && s.matches(l, p))
-                .max_by_key(|(_, s)| !s.local.unwrap().ip().is_unspecified())
+                .max_by_key(|(id, s)| {
+                    (
+                        !s.local.unwrap().ip().is_unspecified(),
+                        s.v6 == l.is_ipv6(),
+                        self.affinity(**id, l, p),
+                    )
+                })
                 .map(|(&id, _)| id);
             let Some(parent) = listener.filter(|_| flags & (ACK | RST | SYN | FIN) == SYN) else {
                 return self.reset(l, p, seq, ack, flags, data.len());
             };
             let s = self.get(parent)?;
+            #[cfg(not(feature = "smp"))]
             if s.tcp.children.len() >= s.tcp.backlog {
                 return Err(Error::NoBuffer);
             }
+            #[cfg(feature = "smp")]
+            let reservation = s.tcp.backlog.as_ref().ok_or(Error::Invalid)?.reserve()?;
             let options = s.opts;
             let id = self.open(Kind::Tcp, s.v6)?;
             let mut t = Tcp::start(
                 SynReceived,
                 self.isn(),
-                options.recv_buf,
-                self.config.mtu,
+                self.config.socket_buffer_bytes.saturating_sub(1),
+                self.path_mtu(l.ip(), p.ip()),
                 l.is_ipv6(),
             );
             t.parent = Some(parent);
+            #[cfg(feature = "smp")]
+            {
+                t.reservation = Some(reservation);
+            }
             t.rcv = seq.wrapping_add(1);
             t.negotiate(&opts);
+            t.ts_updated = self.now;
             t.window = window;
             let child = self.get_mut(id)?;
             child.local = Some(l);
             child.peer = Some(p);
             child.opts = options;
             child.tcp = t;
+            child.tcp.timeout(options.user_timeout_ms);
             self.get_mut(parent)?.tcp.children.insert(id);
             self.flows.insert((l, p), id);
+            self.ports
+                .entry((Kind::Tcp, l.port()))
+                .or_default()
+                .insert(id);
             self.pump(id);
             return Ok(());
         };
@@ -673,8 +946,14 @@ impl Stack {
                 if flags & ACK != 0 && ack == t.next {
                     self.fail(id, Error::Refused)
                 }
-            } else if seq == t.rcv {
-                self.fail(id, Error::Reset)
+            } else if t.state != TimeWait {
+                if seq == t.rcv {
+                    self.fail(id, Error::Reset)
+                } else if (seq.wrapping_sub(t.rcv) as usize)
+                    < s.opts.recv_buf.saturating_sub(t.rx.len())
+                {
+                    self.ack(id);
+                }
             }
             return Ok(());
         }
@@ -690,6 +969,7 @@ impl Stack {
                 return Err(Error::Invalid);
             }
             t.negotiate(&opts);
+            t.ts_updated = now;
             t.rcv = seq.wrapping_add(1);
         } else if flags & SYN != 0
             || (seq != t.rcv
@@ -707,9 +987,31 @@ impl Stack {
         if t.state == SynReceived && (ack != t.next || t.flight.is_empty() || seq != t.rcv) {
             return Ok(());
         }
+        if let (Some(recent), Some(ts)) = (t.timestamp, opts.timestamp) {
+            // RFC 7323 PAWS. A stale timestamp cannot advance the receive
+            // window, but cached values expire after 24 idle days.
+            if before(ts, recent) && now.saturating_sub(t.ts_updated) < 24 * 86_400_000 {
+                self.ack(id);
+                return Ok(());
+            }
+            if !before(t.rcv, seq) {
+                t.timestamp = Some(ts);
+                t.ts_updated = now;
+            }
+        }
         let previous = t.window;
-        if !before(ack, t.una) {
-            t.window = window << if active_open { 0 } else { t.scale.unwrap_or(0) };
+        let advertised = window << if active_open { 0 } else { t.scale.unwrap_or(0) };
+        if !before(ack, t.una)
+            && (before(t.una, ack)
+                || t.last_window_seq.is_none_or(|last| {
+                    before(last, seq) || (last == seq && advertised >= t.window)
+                }))
+        {
+            t.window = advertised;
+            t.last_window_seq = Some(seq);
+        }
+        if t.flight.is_empty() && t.window != 0 {
+            t.stalled_since = None;
         }
         t.keep = s.opts.keepalive_ms.map(|ms| now.saturating_add(ms));
         t.keep_count = 0;
@@ -745,24 +1047,10 @@ impl Stack {
                 fast = Some(0)
             }
         }
-        if t.sack && !opts.blocks.is_empty() {
-            let mut latest = None;
-            for seg in &mut t.flight {
-                if opts
-                    .blocks
-                    .iter()
-                    .any(|&(a, b)| !before(seg.seq, a) && !before(b, seg.end()))
-                {
-                    seg.sacked = true;
-                    latest = latest.max(Some(seg.sent));
-                }
-            }
-            if let Some(sent) = latest {
-                fast = fast.or_else(|| {
-                    t.flight
-                        .iter()
-                        .position(|f| !f.sacked && f.sent + (t.srtt / 4).max(1) < sent)
-                });
+        if t.sack && (!opts.blocks.is_empty() || t.latest.is_some()) {
+            t.update_sack(&opts.blocks, now);
+            if fast.is_some() {
+                fast = t.flight.iter().position(|seg| !seg.sacked);
             }
         }
         if fast.is_some() && t.recovery.is_none() {
@@ -783,6 +1071,7 @@ impl Stack {
         }
         if let Some(parent) = accepted {
             self.get_mut(parent)?.tcp.accepted.push_back(id);
+            self.requests.notify(parent);
             self.events.insert(parent);
         }
         if let Some(index) = fast {
@@ -791,6 +1080,7 @@ impl Stack {
         if active_open || !data.is_empty() || flags & FIN != 0 {
             self.ack(id)
         }
+        self.requests.notify(id);
         self.events.insert(id);
         self.pump(id);
         Ok(())
@@ -798,6 +1088,44 @@ impl Stack {
 }
 
 impl Tcp {
+    // All offsets are measured from RCV.NXT so that a range crossing the
+    // u32 wrap point is ordered like any other range. Preserve the bytes from
+    // the first arrival and merge adjacent SACK ranges on both sides.
+    fn insert_gap(&mut self, start: u32, data: &[u8]) {
+        let at = start.wrapping_sub(self.rcv) as usize;
+        let end = at + data.len();
+        let mut left = at;
+        let mut right = end;
+        let mut overlaps = Vec::new();
+        for (&key, old) in &self.gaps {
+            let a = key.wrapping_sub(self.rcv) as usize;
+            let b = a + old.len();
+            if b < at || a > end {
+                continue;
+            }
+            if a <= at && b >= end {
+                self.recent_gap = Some(key);
+                return;
+            }
+            overlaps.push(key);
+            left = left.min(a);
+            right = right.max(b);
+        }
+        if overlaps.is_empty() && self.gaps.len() >= 1024 {
+            return;
+        }
+        let mut merged = vec![0; right - left];
+        merged[at - left..end - left].copy_from_slice(data);
+        for key in overlaps {
+            let old = self.gaps.remove(&key).unwrap();
+            let begin = key.wrapping_sub(self.rcv) as usize - left;
+            merged[begin..begin + old.len()].copy_from_slice(&old);
+        }
+        let key = self.rcv.wrapping_add(left as u32);
+        self.gaps.insert(key, merged);
+        self.recent_gap = Some(key);
+    }
+
     fn receive(
         &mut self,
         seq: u32,
@@ -836,10 +1164,8 @@ impl Tcp {
                         self.rcv = self.rcv.wrapping_add((b.len() - n) as u32);
                     }
                 }
-            } else if self.gaps.len() < 1024
-                && self.gaps.values().map(Vec::len).sum::<usize>() + bytes.len() <= win
-            {
-                self.gaps.insert(start, bytes.to_vec());
+            } else {
+                self.insert_gap(start, bytes);
             }
         }
         if self.pending_fin == Some(self.rcv) {

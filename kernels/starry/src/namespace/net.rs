@@ -22,6 +22,7 @@ pub(crate) type NetNamespaceRef = Arc<RawSpinLock<NetNamespace>>;
 pub struct NetNamespace {
     runtime: Option<Arc<ax_net_runtime::NetworkNamespace>>,
     pub ns_id: u64,
+    ping_groups:(u32,u32),
     user_namespace: UserNamespaceRef,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
 }
@@ -29,6 +30,7 @@ pub struct NetNamespace {
 impl NetNamespace {
     pub fn new_root() -> Self {
         Self {
+            ping_groups:(1,0),
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             runtime: None,
             user_namespace: ROOT_USER_NS.clone(),
@@ -38,6 +40,7 @@ impl NetNamespace {
 
     pub(crate) fn create(user_namespace: UserNamespaceRef) -> NetNamespaceRef {
         Arc::new(RawSpinLock::new(Self {
+            ping_groups:(1,0),
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             runtime: Some(ax_net_runtime::NetworkNamespace::new()),
             user_namespace,
@@ -73,6 +76,14 @@ impl NetNamespaceView {
     /// inode numbering independent from that ABI convention.
     pub(crate) fn cookie(&self) -> u64 {
         self.0.lock_irqsave().ns_id + 1
+    }
+
+    pub(crate) fn ping_groups(&self)->(u32,u32) {
+        self.0.lock_irqsave().ping_groups
+    }
+
+    pub(crate) fn set_ping_groups(&self, first:u32, last:u32) {
+        self.0.lock_irqsave().ping_groups=if first<=last {(first,last)}else{(1,0)};
     }
 
     pub(crate) fn into_ref(self) -> NetNamespaceRef {

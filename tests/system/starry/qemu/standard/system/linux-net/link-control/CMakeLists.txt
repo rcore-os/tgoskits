@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
 project(link-control C)
-add_executable(link-control src/main.c)
+add_executable(link-control src/main.c src/protocols.c src/route.c)
 target_compile_options(link-control PRIVATE -Wall -Wextra -Werror)
 install(TARGETS link-control RUNTIME DESTINATION usr/bin/starry-test-suit)

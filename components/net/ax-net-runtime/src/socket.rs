@@ -123,6 +123,8 @@ bitflags! {
     pub struct RecvFlags: u32 {
         /// Receive data without removing it from the queue.
         const PEEK = 0x01;
+        /// Dequeue one asynchronous IP error instead of ordinary data.
+        const ERRQUEUE = 0x2000;
         /// For datagram-like sockets, requires [`SocketOps::recv`] to return
         /// the real size of the datagram, even when it is larger than the
         /// buffer.
@@ -189,6 +191,12 @@ pub enum IpCmsg {
     Ipv4Tos(u8),
     /// IPv6 traffic-class byte for `IPV6_RECVTCLASS`.
     Ipv6TrafficClass(u8),
+    /// IPv6 destination and input interface for IPV6_RECVPKTINFO.
+    Ipv6PacketInfo(crate::options::Ipv6PacketInfo),
+    /// IPv6 hop limit for IPV6_RECVHOPLIMIT.
+    Ipv6HopLimit(u8),
+    /// A transport error with its ICMP origin and reporting address.
+    ExtendedError(crate::options::IpExtendedError),
 }
 
 /// Per-message IPv4 source and output-interface selection.
@@ -247,6 +255,10 @@ pub struct SendOptions {
     pub sender_credentials: Option<SendCredentials>,
     /// Validated IPv4 `IP_PKTINFO` source/interface override for one datagram.
     pub ipv4_packet_info: Option<Ipv4SendPacketInfo>,
+    /// IPv6 IPV6_PKTINFO override for this message.
+    pub ipv6_packet_info: Option<crate::options::Ipv6PacketInfo>,
+    /// Explicit IPv6 hop limit for this message, including zero.
+    pub ipv6_hop_limit: Option<u8>,
 }
 
 /// Options for receiving data from a socket.

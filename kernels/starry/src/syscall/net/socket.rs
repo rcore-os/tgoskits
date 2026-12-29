@@ -90,14 +90,16 @@ pub fn sys_socket(
             socket.set_ipv6(domain == AF_INET6);
             socket.into()
         }
-        (AF_INET, SOCK_DGRAM) if proto == IPPROTO_ICMP as u32 => {
-            // Starry does not expose Linux's per-network-namespace
-            // `ping_group_range` policy yet, so keep ping sockets behind the
-            // existing CAP_NET_RAW capability boundary.
-            if !current.as_thread().cred().has_cap_net_raw(&network.owner()) {
-                return Err(crate::StarryError::from(crate::Errno::EPERM));
+        (AF_INET | AF_INET6, SOCK_DGRAM) if (domain==AF_INET && proto==IPPROTO_ICMP as u32)
+            || (domain==AF_INET6 && proto==linux_raw_sys::net::IPPROTO_ICMPV6 as u32) => {
+            let (low,high)=network.ping_groups();
+            let cred=current.as_thread().cred();
+            let contains=|gid:u32| (low..=high).contains(&gid);
+            if !contains(cred.egid) && !cred.groups.iter().copied().any(contains) {
+                return Err(Errno::EACCES.into());
             }
-            SocketInner::Raw(Box::new(RawSocket::new_ipv4_ping_in(network.runtime())))
+            let version=if domain==AF_INET { IpVersion::Ipv4 }else{ IpVersion::Ipv6 };
+            SocketInner::Raw(Box::new(RawSocket::new_ping_in(network.runtime(),version)))
         }
         (AF_INET | AF_INET6, SOCK_DGRAM) => {
             if proto != 0 && proto != IPPROTO_UDP as _ {
@@ -129,18 +131,18 @@ pub fn sys_socket(
         }
         #[cfg(feature = "net")]
         (AF_VSOCK, SOCK_STREAM) => VsockSocket::new().into(),
-        (AF_INET, SOCK_RAW) => {
-            if proto != IPPROTO_ICMP as u32 {
-                return Err(StarryError::from(Errno::EPROTONOSUPPORT));
-            }
+        (AF_INET | AF_INET6, SOCK_RAW) => {
+            if proto==0 || proto>255 { return Err(Errno::EPROTONOSUPPORT.into()); }
             if !current.as_thread().cred().has_cap_net_raw(&network.owner()) {
-                return Err(crate::StarryError::from(crate::Errno::EPERM));
+                return Err(Errno::EPERM.into());
             }
-            SocketInner::Raw(Box::new(RawSocket::new_in(
-                network.runtime(),
-                IpVersion::Ipv4,
-                IpProtocol::Icmp,
-            )))
+            let version=if domain==AF_INET {IpVersion::Ipv4}else{IpVersion::Ipv6};
+            let protocol=match proto {
+                1=>IpProtocol::Icmp,
+                58=>IpProtocol::Icmpv6,
+                n=>IpProtocol::Other(n as u8),
+            };
+            SocketInner::Raw(Box::new(RawSocket::new_in(network.runtime(),version,protocol)))
         }
         (AF_INET | AF_INET6, _) | (AF_UNIX, _) | (AF_NETLINK, _) | (AF_VSOCK, _) => {
             warn!("Unsupported socket type: domain: {domain}, ty: {ty}");

@@ -25,7 +25,6 @@ const IORING_OP_NOP: u8 = 0;
 const IORING_OP_READV: u8 = 1;
 const IORING_OP_WRITEV: u8 = 2;
 const IORING_OP_FSYNC: u8 = 3;
-const IORING_OP_TIMEOUT: u8 = 11;
 const IORING_OP_READ: u8 = 22;
 const IORING_OP_WRITE: u8 = 23;
 
@@ -39,12 +38,11 @@ const IO_URING_OP_SUPPORTED: u16 = 1 << 0;
 
 const SUPPORTED_SETUP_FLAGS: u32 = IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP;
 const SUPPORTED_ENTER_FLAGS: u32 = IORING_ENTER_GETEVENTS;
-const SUPPORTED_OPS: [u8; 7] = [
+const SUPPORTED_OPS: [u8; 6] = [
     IORING_OP_NOP,
     IORING_OP_READV,
     IORING_OP_WRITEV,
     IORING_OP_FSYNC,
-    IORING_OP_TIMEOUT,
     IORING_OP_READ,
     IORING_OP_WRITE,
 ];
@@ -75,13 +73,6 @@ struct InitializedIoUringParams(io_uring_params);
 // assertions below prove that neither the nested offset records nor the outer
 // record contain implicit padding on the supported 64-bit architectures.
 unsafe impl bytemuck::NoUninit for InitializedIoUringParams {}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct KernelTimespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
 
 const _: () = assert!(size_of::<IoUringProbeHeader>() == 16);
 const _: () = assert!(size_of::<IoUringProbeOp>() == 8);
@@ -120,21 +111,6 @@ fn result_to_cqe_res(result: StarryResult<isize>) -> i32 {
     }
 }
 
-fn execute_timeout(
-    current: &crate::task::UserTaskRef,
-    sqe: &IoUringSqe,
-) -> crate::StarryResult<isize> {
-    let ts = unsafe {
-        (sqe.addr as *const KernelTimespec)
-            .vm_read_uninit(current)?
-            .assume_init()
-    };
-    if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
-        return Err(StarryError::InvalidInput);
-    }
-    Ok(0)
-}
-
 fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
     if sqe.flags != 0 {
         return result_to_cqe_res(Err(StarryError::OperationNotSupported));
@@ -164,7 +140,6 @@ fn execute_sqe(current: &crate::task::UserTaskRef, sqe: &IoUringSqe) -> i32 {
             IORING_FSYNC_DATASYNC => sys_fdatasync(sqe.fd),
             _ => Err(StarryError::InvalidInput),
         },
-        IORING_OP_TIMEOUT => execute_timeout(current, sqe),
         IORING_OP_READ => {
             if sqe.rw_flags != 0 {
                 Err(StarryError::OperationNotSupported)
@@ -315,7 +290,7 @@ pub fn sys_io_uring_register(
     debug!("sys_io_uring_register <= fd: {fd}, opcode: {opcode}, nr_args: {nr_args}");
     let ring = IoUring::from_fd(fd)?;
     match opcode {
-        0 | 1 | 22 | 23 => ring.register_buffers(current, opcode, arg, nr_args),
+        0 | 1 | 22 | 23 | 26 => ring.register_buffers(current, opcode, arg, nr_args),
         IORING_REGISTER_PROBE => write_probe(current, arg as *mut u8, nr_args),
         IORING_REGISTER_EVENTFD | IORING_UNREGISTER_EVENTFD | IORING_REGISTER_EVENTFD_ASYNC => {
             Err(StarryError::OperationNotSupported)

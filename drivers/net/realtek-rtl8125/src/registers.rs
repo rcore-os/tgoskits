@@ -620,10 +620,12 @@ impl Regs {
         unsafe { self.raw_base().add(0xd04).cast::<u32>().read_volatile() & mask }
     }
 
-    pub fn configure_rss_pair(&self, tx: u64, rx: u64) {
+    pub fn configure_rss_pair(&self, tx: Option<u64>, rx: u64) {
         self.regs().cplus_cmd.modify(CPLUS_CMD::RX_CHKSUM::SET);
-        self.write32_at(0x2104, (tx >> 32) as u32);
-        self.write32_at(0x2100, tx as u32);
+        if let Some(tx) = tx {
+            self.write32_at(0x2104, (tx >> 32) as u32);
+            self.write32_at(0x2100, tx as u32);
+        }
         self.write32_at(0x4004, (rx >> 32) as u32);
         self.write32_at(0x4000, rx as u32);
         self.write16_at(0x4800, (self.read16_at(0x4800) & !0x1c) | 4);

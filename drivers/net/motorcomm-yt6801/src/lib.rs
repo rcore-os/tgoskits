@@ -313,8 +313,8 @@ impl NetDevice for Yt6801 {
             poll_groups: vec![NetPollGroupParts {
                 id: NetPollGroupId::new(0),
                 queues: NetQueuePairParts {
-                    tx: Box::new(TxQueue::new(regs.clone(), tx_ring)),
-                    rx: Box::new(RxQueue::new(regs.clone(), rx_ring)),
+                    tx: Some(Box::new(TxQueue::new(regs.clone(), tx_ring))),
+                    rx: Some(Box::new(RxQueue::new(regs.clone(), rx_ring))),
                 },
                 irq_control: Box::new(IrqControl {
                     regs: regs.clone(),

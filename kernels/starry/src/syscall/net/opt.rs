@@ -10,7 +10,7 @@ use ax_net_runtime::{
 };
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::net::{
-    AF_INET, AF_INET6, IP_RECVTTL, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS,
+    AF_INET, AF_INET6, IP_MTU, IPV6_MTU, IP_RECVERR, IPV6_RECVERR, IP_RECVTTL, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_PKTINFO, IPV6_RECVPKTINFO, IPV6_RECVHOPLIMIT, IPV6_RECVTCLASS, IPV6_TCLASS,
     IPV6_V6ONLY, TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK,
     TCPI_OPT_SYN_DATA, TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
 };
@@ -550,7 +550,6 @@ macro_rules! call_dispatch {
             (PROTO_TCP, TCP_USER_TIMEOUT) => TcpUserTimeout as Int<u32>,
 
             (PROTO_IP, linux_raw_sys::net::IP_RECVTOS) => RecvTos as IntBool,
-            (PROTO_IP, IP_RECVERR) => RecvErr as IntBool,  // TODO: hardcoded false, no errqueue support
             // Path-MTU discovery mode is stored for ABI compatibility (dnsmasq TFTP sets
             // IP_PMTUDISC_DONT on its transfer socket and aborts the transfer if the call fails);
             (PROTO_IP, linux_raw_sys::net::IP_MTU_DISCOVER) => IpMtuDiscover as Int<u8>,
@@ -713,6 +712,34 @@ pub fn sys_getsockopt(
     }
     let socket = socket_file.into_network()?;
 
+    if level == PROTO_IP && optname == IP_RECVERR {
+        let mut enabled=false;
+        socket.get_option(GetSocketOption::RecvErr(&mut enabled))?;
+        write_ip_bool_sockopt(current,optval,optlen_ptr,optlen,enabled)?;
+        return Ok(0);
+    }
+    let v6=level==IPPROTO_IPV6 as u32;
+    if (level==PROTO_IP && optname==IP_MTU) || (v6 && matches!(optname,IPV6_MTU|IPV6_RECVERR|IPV6_RECVPKTINFO|IPV6_RECVHOPLIMIT)){
+        if v6 {ensure_ipv6_socket(&socket)?;}
+        if (optlen as i32)<0{return Err(StarryError::InvalidInput);}
+        let mut value=0;
+        if v6 && optname!=IPV6_MTU {
+            let mut enabled=false;
+            socket.get_option(match optname {
+                IPV6_RECVPKTINFO=>GetSocketOption::RecvIpv6PacketInfo(&mut enabled),
+                IPV6_RECVHOPLIMIT=>GetSocketOption::RecvIpv6HopLimit(&mut enabled),
+                _=>GetSocketOption::RecvErrV6(&mut enabled),
+            })?;
+            value=u32::from(enabled);
+        }else{
+            socket.get_option(GetSocketOption::PathMtu(&mut value))?;
+        }
+        let count=(optlen as usize).min(size_of::<u32>());
+        optlen_ptr.write(current,count as socklen_t)?;
+        if count!=0{vm_write_slice(current,optval.as_ptr(),&value.to_ne_bytes()[..count])?;}
+        return Ok(0);
+    }
+
     if level == PROTO_IP && optname == IP_RECVTTL {
         let mut enabled = false;
         socket.get_option(GetSocketOption::RecvTtl(&mut enabled))?;
@@ -798,16 +825,9 @@ pub fn sys_getsockopt(
         return Ok(0);
     }
 
-    // Native IPv6 packet-info delivery is not implemented. Keep its existing
-    // option handling separate from the implemented IPv4 receive flag.
-    {
-        use linux_raw_sys::net::{IPV6_PKTINFO, IPV6_RECVPKTINFO};
-        if level == IPPROTO_IPV6 as u32 && (optname == IPV6_RECVPKTINFO || optname == IPV6_PKTINFO)
-        {
-            ensure_ipv6_socket(&socket)?;
-            write_fixed(current, optval, optlen_ptr, optlen, 0_i32)?;
-            return Ok(0);
-        }
+    // IPV6_PKTINFO is a sticky send option, not a read alias for IPV6_RECVPKTINFO.
+    if level==IPPROTO_IPV6 as u32 && optname==IPV6_PKTINFO {
+        return Err(StarryError::from(Errno::ENOPROTOOPT));
     }
 
     if level == IPPROTO_IPV6 as u32 && optname == IPV6_TCLASS {
@@ -996,6 +1016,21 @@ pub fn sys_setsockopt(
         socket.set_option(SetSocketOption::Ttl(&ttl))?;
         return Ok(0);
     }
+    if level==PROTO_IP && optname==IP_RECVERR{
+        let enabled=read_ip_bool_sockopt(current,optval,optlen)?;
+        socket.set_option(SetSocketOption::RecvErr(&enabled))?;
+        return Ok(0);
+    }
+    if level==IPPROTO_IPV6 as u32 && matches!(optname,IPV6_RECVERR|IPV6_RECVPKTINFO|IPV6_RECVHOPLIMIT){
+        ensure_ipv6_socket(&socket)?;
+        let enabled=read_int_sockopt(current,optval,optlen)?!=0;
+        socket.set_option(match optname{
+            IPV6_RECVPKTINFO=>SetSocketOption::RecvIpv6PacketInfo(&enabled),
+            IPV6_RECVHOPLIMIT=>SetSocketOption::RecvIpv6HopLimit(&enabled),
+            _=>SetSocketOption::RecvErrV6(&enabled),
+        })?;
+        return Ok(0);
+    }
     if level == PROTO_IP && optname == IP_RECVTTL {
         let enabled = read_ip_bool_sockopt(current, optval, optlen)?;
         socket.set_option(SetSocketOption::RecvTtl(&enabled))?;
@@ -1042,15 +1077,13 @@ pub fn sys_setsockopt(
         return Ok(0);
     }
 
-    // Native IPv6 packet-info delivery remains outside the IPv4 implementation.
-    {
-        use linux_raw_sys::net::{IPV6_PKTINFO, IPV6_RECVPKTINFO};
-        if level == IPPROTO_IPV6 as u32 && (optname == IPV6_RECVPKTINFO || optname == IPV6_PKTINFO)
-        {
-            ensure_ipv6_socket(&socket)?;
-            let _ = read_int_sockopt(current, optval, optlen)?;
-            return Ok(0);
-        }
+    if level==IPPROTO_IPV6 as u32 && optname==IPV6_PKTINFO {
+        ensure_ipv6_socket(&socket)?;
+        if optlen<20 || optval.as_ptr().is_null(){return Err(StarryError::InvalidInput);}
+        let data=optval.cast::<[u8;20]>().read(current)?;
+        let info=super::cmsg::ipv6_packet_info(&data)?;
+        socket.set_option(SetSocketOption::Ipv6PacketInfo(&info))?;
+        return Ok(0);
     }
 
     if level == IPPROTO_IPV6 as u32 && optname == IPV6_TCLASS {

@@ -53,6 +53,8 @@ nvme = ["block", "pci", "dep:nvme-driver"]
 fxmac = ["net", "dep:fxmac_rs"]
 intel-net = ["net", "pci", "dep:eth-intel"]
 realtek-rtl8125 = ["net", "pci", "dep:realtek-rtl8125"]
+# Keep both RSS rings but reserve just one TX queue on constrained boards.
+rtl8125-single-tx = ["realtek-rtl8125"]
 motorcomm-yt6801 = ["net", "pci", "dep:motorcomm-yt6801"]
 aic8800-wifi = [
     "net",

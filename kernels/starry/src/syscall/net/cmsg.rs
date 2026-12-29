@@ -1,6 +1,6 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
-use ax_net_runtime::options::UnixCredentials;
+use ax_net_runtime::{InterfaceId,options::{UnixCredentials,Ipv6PacketInfo}};
 use linux_raw_sys::net::{SCM_RIGHTS, SOL_SOCKET, cmsghdr};
 
 use crate::{
@@ -9,6 +9,13 @@ use crate::{
     mm::{UserPtr, vm_write_slice},
     task::{PidNumber, UserTaskRef, current_pid_view},
 };
+
+// Linux in6_pktinfo is a network-order address and a native u32 ifindex.
+pub(super) fn ipv6_packet_info(bytes:&[u8])->StarryResult<Ipv6PacketInfo>{
+    let (addr,rest)=bytes.split_first_chunk::<16>().ok_or(StarryError::InvalidInput)?;
+    let index=u32::from_ne_bytes(*rest.first_chunk::<4>().ok_or(StarryError::InvalidInput)?);
+    Ok(Ipv6PacketInfo{address:(*addr).into(),interface:(index!=0).then(||InterfaceId::new(index))})
+}
 
 pub fn cmsg_space(len: usize) -> Option<usize> {
     let align = size_of::<usize>();
@@ -209,6 +216,57 @@ impl<'task, 'a> CMsgBuilder<'task, 'a> {
             self.advance(installed * size_of::<i32>())?;
         }
         Ok(installed)
+    }
+
+    /// Linux sock_extended_err followed by sockaddr_in or sockaddr_in6.
+    /// Only the IP address is in network byte order. Local errors leave
+    /// the entire offender address zero (AF_UNSPEC).
+    pub(super) fn push_extended_error(&mut self,error:ax_net_runtime::options::IpExtendedError)->StarryResult<bool>{
+        use core::net::IpAddr;
+        use linux_raw_sys::net::{IPPROTO_IP,IPPROTO_IPV6,IP_RECVERR,IPV6_RECVERR,AF_INET,AF_INET6};
+        let mut bytes=[0u8;16+28];
+        let errno=StarryError::from(error.error).linux_errno().into_raw();
+        bytes[..4].copy_from_slice(&errno.to_ne_bytes());
+        bytes[4..7].copy_from_slice(&[error.origin,error.kind,error.code]);
+        bytes[8..12].copy_from_slice(&error.info.to_ne_bytes());
+        let (level,ty,len)=match error.offender {
+            IpAddr::V4(ip)=>{
+                if error.origin!=1 {
+                    bytes[16..18].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+                    bytes[20..24].copy_from_slice(&ip.octets());
+                }
+                (IPPROTO_IP as u32,IP_RECVERR,16+16)
+            }
+            IpAddr::V6(ip)=>{
+                if error.origin!=1 {
+                    bytes[16..18].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
+                    bytes[24..40].copy_from_slice(&ip.octets());
+                }
+                (IPPROTO_IPV6 as u32,IPV6_RECVERR,16+28)
+            }
+        };
+        self.push_bytes(level,ty,&bytes[..len])
+    }
+
+    pub(super) fn push_ipv6_packet_info(&mut self,info:Ipv6PacketInfo)->StarryResult<bool>{
+        use linux_raw_sys::net::{IPPROTO_IPV6,IPV6_PKTINFO};
+        let mut data=[0u8;20];
+        data[..16].copy_from_slice(&info.address.octets());
+        data[16..].copy_from_slice(&info.interface.map_or(0,InterfaceId::get).to_ne_bytes());
+        self.push_bytes(IPPROTO_IPV6 as u32,IPV6_PKTINFO,&data)
+    }
+
+    /// Linux put_cmsg copies a prefix when only part of the body fits.
+    pub(super) fn push_bytes(&mut self,level:u32,ty:u32,bytes:&[u8])->StarryResult<bool>{
+        let Some(capacity)=self.body_capacity() else{return Ok(false)};
+        let copied=capacity.min(bytes.len());
+        self.write_header(level,ty,copied)?;
+        if copied!=0 {
+            let offset=self.written+size_of::<cmsghdr>();
+            vm_write_slice(self.current,self.user_address(offset)?,&bytes[..copied])?;
+        }
+        self.advance(copied)?;
+        Ok(copied==bytes.len())
     }
 
     pub fn push_sized(

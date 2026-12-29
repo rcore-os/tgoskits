@@ -7,14 +7,14 @@ use core::{
 };
 
 use ax_io::prelude::*;
-use ax_net::{Error, Kind, Options, Outcome, Ready, Request, SocketId, Stack};
+use ax_net::{Backlog, Error, Kind, Options, Outcome, Ready, Request, RequestId, SocketId, Stack};
 use ax_operation::{Submission, SubmitError};
 use ax_sync::Mutex;
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 
 use crate::{
     general::GeneralOptions,
-    namespace::{Interest, schedule},
+    namespace::{Interest, UdpRoute, schedule},
     options::*,
     *,
 };
@@ -50,32 +50,43 @@ struct Binding {
 struct UdpCork {
     peer: SocketAddr,
     source: IpAddr,
+    hop_limit: Option<u8>,
     data: Vec<u8>,
 }
 
 struct State {
     binding: Option<Binding>,
+    connect: Option<RequestId>,
     opts: Options,
-    listening: bool,
+    // Bound TCP sockets have one reservation per shard until active open.
+    // Listeners retain all reservations and share one admission budget.
+    replicas: Vec<Binding>,
+    backlog: Option<Arc<Backlog>>,
+    cursor: usize,
+    udp_port: Option<u16>,
+    recv_ipv6_pktinfo: bool,
+    recv_ipv6_hops: bool,
+    sticky_ipv6: Option<Ipv6PacketInfo>,
     ttl: bool,
     timestamp: bool,
     keep_idle: u32,
-    keep_interval: u32,
-    keep_count: u32,
-    user_timeout: u32,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             binding: None,
+            connect: None,
             opts: Options::default(),
-            listening: false,
+            replicas: Vec::new(),
+            backlog: None,
+            cursor: 0,
+            udp_port: None,
+            recv_ipv6_pktinfo: false,
+            recv_ipv6_hops: false,
+            sticky_ipv6: None,
             ttl: false,
             timestamp: false,
             keep_idle: 7200,
-            keep_interval: 75,
-            keep_count: 9,
-            user_timeout: 0,
         }
     }
 }
@@ -93,7 +104,6 @@ pub struct Inet<const PROTO: u8> {
     cork: Mutex<Option<UdpCork>>,
     v6: AtomicBool,
     kind: Kind,
-    ping: bool,
 }
 
 impl TcpSocket {
@@ -103,7 +113,7 @@ impl TcpSocket {
     }
     /// Allocates a stream endpoint in the selected namespace.
     pub fn new_in(ns: Arc<NetworkNamespace>) -> NetResult<Self> {
-        Ok(Self::create(ns, Kind::Tcp, false, false))
+        Ok(Self::create(ns, Kind::Tcp, false))
     }
 }
 impl UdpSocket {
@@ -113,7 +123,7 @@ impl UdpSocket {
     }
     /// Allocates a datagram endpoint in the selected namespace.
     pub fn new_in(ns: Arc<NetworkNamespace>) -> Self {
-        Self::create(ns, Kind::Udp, false, false)
+        Self::create(ns, Kind::Udp, false)
     }
 }
 impl Default for UdpSocket {
@@ -133,12 +143,7 @@ impl RawSocket {
             IpProtocol::Icmpv6 => 58,
             IpProtocol::Other(n) => n,
         };
-        Self::create(
-            ns,
-            Kind::Raw(proto),
-            matches!(version, IpVersion::Ipv6),
-            false,
-        )
+        Self::create(ns, Kind::Raw(proto), matches!(version, IpVersion::Ipv6))
     }
     /// Opens an ICMP datagram socket.
     pub fn new_ipv4_ping() -> Self {
@@ -146,7 +151,14 @@ impl RawSocket {
     }
     /// Opens an ICMP datagram socket in the selected namespace.
     pub fn new_ipv4_ping_in(ns: Arc<NetworkNamespace>) -> Self {
-        Self::create(ns, Kind::Raw(1), false, true)
+        Self::new_ping_in(ns, IpVersion::Ipv4)
+    }
+    /// Opens a datagram ICMP echo endpoint with a transport-owned identifier.
+    pub fn new_ping_in(ns: Arc<NetworkNamespace>, version: IpVersion) -> Self {
+        match version {
+            IpVersion::Ipv4 => Self::create(ns, Kind::Ping(1), false),
+            IpVersion::Ipv6 => Self::create(ns, Kind::Ping(58), true),
+        }
     }
 }
 impl From<Error> for NetError {
@@ -175,28 +187,8 @@ pub(crate) fn events(ready: ax_net::R<Ready>) -> IoEvents {
     result.set(IoEvents::OUT, ready.writable);
     result.set(IoEvents::RDHUP, ready.closed);
     result.set(IoEvents::HUP, ready.closed && !ready.writable);
-    result.set(IoEvents::ERR, ready.error.is_some());
+    result.set(IoEvents::ERR, ready.error.is_some() || ready.error_queue);
     result
-}
-
-fn immediate(stack: &mut Stack, req: Request) -> NetResult<Outcome> {
-    submit_now(stack, req).map_err(|(error, _)| error)
-}
-
-fn submit_now(stack: &mut Stack, req: Request) -> Result<Outcome, (NetError, Request)> {
-    match stack.submit(req) {
-        Ok(Submission::Complete(value)) => Ok(value),
-        Ok(Submission::Pending(id)) => {
-            // The shard is still exclusively borrowed. No completion can race this
-            // cancellation. Blocking and async callers arm their PollSet and retry.
-            let req = stack
-                .cancel(id)
-                .expect("pending request is still owned by this shard");
-            Err((NetError::WouldBlock, req))
-        }
-        Err(SubmitError::Busy(req)) => Err((NetError::WouldBlock, req)),
-        Err(SubmitError::Rejected { error, request }) => Err((error.into(), request)),
-    }
 }
 
 // IPv6 excludes the fixed header. Mapped peers use the IPv4 limit.
@@ -215,11 +207,12 @@ fn buffer(len: usize) -> NetResult<Vec<u8>> {
     Ok(v)
 }
 impl<const P: u8> Inet<P> {
-    fn create(ns: Arc<NetworkNamespace>, kind: Kind, v6: bool, ping: bool) -> Self {
+    fn create(ns: Arc<NetworkNamespace>, kind: Kind, v6: bool) -> Self {
         let (ty, proto) = match kind {
             Kind::Tcp => (1, 6),
             Kind::Udp => (2, 17),
-            Kind::Raw(n) => (if ping { 2 } else { 3 }, i32::from(n)),
+            Kind::Raw(n) => (3, i32::from(n)),
+            Kind::Ping(n) => (2, i32::from(n)),
         };
         Self {
             ns,
@@ -230,7 +223,6 @@ impl<const P: u8> Inet<P> {
             general: GeneralOptions::new(ty, if v6 { 10 } else { 2 }, proto),
             kind,
             v6: AtomicBool::new(v6),
-            ping,
         }
     }
     /// Selects the address family before binding.
@@ -291,7 +283,7 @@ impl<const P: u8> Inet<P> {
         if addr.is_ipv6() != self.v6.load(Ordering::Acquire) {
             return Err(NetError::AddressFamilyUnsupported);
         }
-        if !addr.ip().is_unspecified()
+        if !addr.ip().to_canonical().is_unspecified()
             && !addr.ip().is_multicast()
             && !self.ns.control.owns(addr.ip().to_canonical())
             && addr.ip() != Ipv4Addr::BROADCAST
@@ -303,26 +295,15 @@ impl<const P: u8> Inet<P> {
             if auto {
                 addr.set_port(self.ns.port());
             }
-            let shard = if P == 255 {
-                0
-            } else {
-                self.ns.owner(addr.port())
+            let result = match P {
+                6 => self.reserve_tcp(state, addr),
+                17 => self.bind_udp(state, addr),
+                _ => self.open_on(0, addr, state.opts),
             };
-            let mut engine = self.ns.shards[shard].lock();
-            let id = engine.stack.open(self.kind, addr.is_ipv6())?;
-            let bind = engine
-                .stack
-                .set_options(id, state.opts)
-                .and_then(|_| engine.stack.bind(id, addr));
-            if let Err(e) = bind {
-                engine.stack.close(id);
-                if auto && e == Error::InUse {
-                    continue;
-                }
-                return Err(e.into());
-            }
-            let binding = Binding { shard, id };
-            engine.interests.insert(id, Arc::downgrade(&self.interest));
+            let binding = match result {
+                Err(Error::InUse) if auto => continue,
+                other => other?,
+            };
             if let Kind::Raw(proto) = self.kind {
                 self.ns.raw_listeners[usize::from(proto)].fetch_add(1, Ordering::Release);
             }
@@ -331,6 +312,100 @@ impl<const P: u8> Inet<P> {
         }
         Err(NetError::AddrInUse)
     }
+    fn open_on(&self, shard: usize, addr: SocketAddr, opts: Options) -> ax_net::R<Binding> {
+        let mut engine = self.ns.shards[shard].lock();
+        let id = engine.stack.open(self.kind, addr.is_ipv6())?;
+        if let Err(err) = engine
+            .stack
+            .set_options(id, opts)
+            .and_then(|_| engine.stack.bind(id, addr))
+        {
+            engine.stack.close(id);
+            return Err(err);
+        }
+        engine.interests.insert(id, Arc::downgrade(&self.interest));
+        Ok(Binding { shard, id })
+    }
+
+    fn release(&self, b: Binding) {
+        let mut engine = self.ns.shards[b.shard].lock();
+        engine.interests.remove(&b.id);
+        engine.stack.close(b.id);
+        drop(engine);
+        schedule(b.shard);
+    }
+
+    fn reserve_tcp(&self, state: &mut State, addr: SocketAddr) -> ax_net::R<Binding> {
+        // Reserve in increasing order, one engine lock at a time. This also
+        // checks detached and TIME_WAIT sockets on their original workers.
+        for shard in 0..self.ns.shards.len() {
+            match self.open_on(shard, addr, state.opts) {
+                Ok(b) => state.replicas.push(b),
+                Err(err) => {
+                    for b in state.replicas.drain(..) {
+                        self.release(b);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(state.replicas[0])
+    }
+
+    fn bind_udp(&self, state: &mut State, addr: SocketAddr) -> ax_net::R<Binding> {
+        let port = addr.port();
+        let local = SocketAddr::new(addr.ip().to_canonical(), port);
+        let mut bucket = self.ns.udp_bucket(port).lock();
+        let routes = bucket.get(&port).map_or(&[][..], Vec::as_slice);
+        if routes.iter().any(|r| r.conflicts(local, state.opts)) {
+            return Err(Error::InUse);
+        }
+        // Replace a departed reuse-port member on the least loaded worker.
+        let count = self.ns.shards.len();
+        let first = usize::from(port) % count;
+        let shard = if routes.is_empty() {
+            first
+        } else {
+            let mut load = vec![0usize; count];
+            for route in routes {
+                load[route.shard] += 1;
+            }
+            (0..count)
+                .map(|offset| (first + offset) % count)
+                .min_by_key(|&i| load[i])
+                .unwrap_or(first)
+        };
+        let b = self.open_on(shard, addr, state.opts)?;
+        bucket.entry(port).or_default().push(UdpRoute {
+            local,
+            peer: None,
+            opts: state.opts,
+            shard,
+            id: b.id,
+            closed: false,
+        });
+        state.udp_port = Some(port);
+        Ok(b)
+    }
+
+    fn update_udp(
+        &self,
+        port: u16,
+        b: Binding,
+        change: impl FnOnce(&mut UdpRoute) -> NetResult,
+    ) -> NetResult {
+        let mut bucket = self.ns.udp_bucket(port).lock();
+        let route = bucket
+            .get_mut(&port)
+            .and_then(|routes| {
+                routes
+                    .iter_mut()
+                    .find(|r| r.shard == b.shard && r.id == b.id)
+            })
+            .ok_or(NetError::NotConnected)?;
+        change(route)
+    }
+
     fn bound(&self) -> NetResult<Binding> {
         let mut state = self.state.lock();
         match state.binding {
@@ -339,7 +414,8 @@ impl<const P: u8> Inet<P> {
         }
     }
     fn addresses(&self) -> NetResult<(Option<SocketAddr>, Option<SocketAddr>)> {
-        let Some(b) = self.state.lock().binding else {
+        let state = self.state.lock();
+        let Some(b) = state.binding else {
             return Ok((None, None));
         };
         Ok(self.ns.shards[b.shard].lock().stack.addresses(b.id)?)
@@ -366,6 +442,58 @@ impl<const P: u8> Inet<P> {
         }
         Ok(route.source)
     }
+    fn ipv6_source(&self, peer: SocketAddr, info: Option<Ipv6PacketInfo>) -> NetResult<IpAddr> {
+        let sticky = self.state.lock().sticky_ipv6;
+        let mut binding = self.general.device_binding();
+        // Linux uses the sticky output device when no device was bound.
+        // A per-message source address never changes the bound endpoint.
+        binding.bound_if = binding.bound_if.or(sticky.and_then(|pkt| pkt.interface));
+        if let Some(id) = info.and_then(|pkt| pkt.interface) {
+            if binding.bound_if.is_some_and(|bound| bound != id) {
+                return Err(NetError::InvalidInput);
+            }
+            binding.bound_if = Some(id);
+        }
+        if let Some(id) = binding.bound_if
+            && self.ns.interface_by_id(id).is_none()
+        {
+            return Err(NetError::NoSuchDevice);
+        }
+        let explicit = info
+            .map(|pkt| pkt.address)
+            .filter(|addr| !addr.is_unspecified());
+        if let Some(ip) = explicit
+            && (ip.is_multicast()
+                || !self.ns.control.owns(ip.into())
+                || (ip.is_unicast_link_local() && binding.bound_if.is_none()))
+        {
+            return Err(NetError::InvalidInput);
+        }
+        let route = self
+            .ns
+            .control
+            .select_route_with_binding(&peer.ip(), binding)?;
+        if let Some(ip) = explicit {
+            if ip != route.source
+                && !self
+                    .ns
+                    .control
+                    .routes
+                    .read()
+                    .owns_ipv6_on(route.interface_id, ip)
+            {
+                return Err(NetError::InvalidInput);
+            }
+            return Ok(ip.into());
+        }
+        if let Some(local) = self.addresses()?.0
+            && !local.ip().is_unspecified()
+        {
+            return Ok(local.ip());
+        }
+        Ok(route.source)
+    }
+
     fn send_flow(&self, options: &SendOptions) -> NetResult<(SocketAddr, IpAddr)> {
         let peer = match (P, options.to.as_ref()) {
             (6, _) | (_, None) => self.addresses()?.1.ok_or(if P == 6 {
@@ -375,6 +503,9 @@ impl<const P: u8> Inet<P> {
             })?,
             (_, Some(addr)) => addr.clone().into_ip()?,
         };
+        if P != 6 && peer.ip().to_canonical().is_ipv6() {
+            return Ok((peer, self.ipv6_source(peer, options.ipv6_packet_info)?));
+        }
         Ok((peer, self.source(peer, options.ipv4_packet_info)?))
     }
     fn send_udp(&self, mut src: impl Read + IoBuf, options: &SendOptions) -> NetResult<usize> {
@@ -401,6 +532,11 @@ impl<const P: u8> Inet<P> {
                 UdpCork {
                     peer,
                     source,
+                    hop_limit: if source.is_ipv6() {
+                        options.ipv6_hop_limit
+                    } else {
+                        None
+                    },
                     data: Vec::new(),
                 }
             }
@@ -427,40 +563,104 @@ impl<const P: u8> Inet<P> {
             *pending = Some(cork);
             return Ok(len);
         }
-        let result = submit_now(
-            &mut self.ns.shards[b.shard].lock().stack,
-            Request::Send {
-                id: b.id,
-                data: cork.data,
-                src: cork.source,
-                dst: Some(cork.peer),
-            },
-        );
+        let request = Request::Send {
+            id: b.id,
+            data: core::mem::take(&mut cork.data),
+            src: cork.source,
+            dst: Some(cork.peer),
+        };
+        let result = self.ns.shards[b.shard]
+            .lock()
+            .stack
+            .try_submit_with_hop_limit(request, cork.hop_limit);
+        schedule(b.shard);
         match result {
-            Ok(Outcome::Sent(_)) => {
-                drop(pending);
-                schedule(b.shard);
-                Ok(len)
-            }
-            Ok(_) => unreachable!(),
-            Err((error, Request::Send { mut data, .. }))
-                if had_prefix && error == NetError::WouldBlock =>
-            {
-                // The caller retries only this write. Retain exactly the
-                // already acknowledged prefix, including an empty one.
+            Ok(Outcome::Sent(_)) => Ok(len),
+            Err((Request::Send { mut data, .. }, Error::WouldBlock)) if had_prefix => {
                 data.truncate(prefix);
                 cork.data = data;
                 *pending = Some(cork);
-                Err(error)
+                Err(NetError::WouldBlock)
             }
-            Err((error, _)) => Err(error),
+            Err((_, error)) => Err(error.into()),
+            _ => unreachable!("datagram submission returned a non-send outcome"),
         }
     }
+    fn path_mtu(&self, state: &State) -> NetResult<u32> {
+        let b = state.binding.ok_or(NetError::NotConnected)?;
+        let (local, peer) = self.ns.shards[b.shard].lock().stack.addresses(b.id)?;
+        let (local, peer) = local.zip(peer).ok_or(NetError::NotConnected)?;
+        let mut src = local.ip().to_canonical();
+        if src.is_unspecified() {
+            src = self.source(peer, None)?.to_canonical();
+        }
+        Ok(self.ns.shards[b.shard]
+            .lock()
+            .stack
+            .path_mtu(src, peer.ip().to_canonical()) as u32)
+    }
+
+    fn recv_error(
+        &self,
+        mut dst: impl Write + IoBufMut,
+        options: &mut RecvOptions<'_>,
+    ) -> NetResult<usize> {
+        // Linux dequeues even for MSG_PEEK and returns the copied prefix,
+        // independent of the input MSG_TRUNC flag. Never bind an idle socket.
+        if P != 17 {
+            return Err(NetError::WouldBlock);
+        }
+        let (b, timestamp) = {
+            let state = self.state.lock();
+            (state.binding.ok_or(NetError::WouldBlock)?, state.timestamp)
+        };
+        let record = self.with(b, |stack, id| stack.pop_error(id))?;
+        let present = |ip| match ip {
+            IpAddr::V4(v4) if self.v6.load(Ordering::Acquire) => IpAddr::V6(v4.to_ipv6_mapped()),
+            other => other,
+        };
+        let bytes = record.payload.len().min(dst.remaining_mut());
+        dst.write_all(&record.payload[..bytes])?;
+        if let Some(truncated) = options.truncated.as_deref_mut() {
+            *truncated = bytes < record.payload.len();
+        }
+        if let Some(from) = options.from.as_deref_mut() {
+            *from = SocketAddrEx::Ip(SocketAddr::new(
+                present(record.destination.ip()),
+                record.destination.port(),
+            ));
+        }
+        if let Some(cmsg) = options.cmsg.as_deref_mut() {
+            if timestamp {
+                cmsg.push(Box::new(SocketCmsg::Timestamp(Duration::from_nanos(
+                    ax_time::wall_time_nanos(),
+                ))));
+            }
+            cmsg.push(Box::new(IpCmsg::ExtendedError(IpExtendedError {
+                error: record.error.into(),
+                origin: record.origin,
+                kind: record.kind,
+                code: record.code,
+                info: record.info,
+                offender: present(record.offender),
+            })));
+        }
+        Ok(bytes)
+    }
+
     fn tcp_info(&self, state: &State) -> NetResult<TcpInfo> {
         let Some(b) = state.binding else {
             return Ok(TcpInfo::default());
         };
-        let t = self.ns.shards[b.shard].lock().stack.tcp_info(b.id)?;
+        let engine = self.ns.shards[b.shard].lock();
+        let t = engine.stack.tcp_info(b.id)?;
+        let (local, peer) = engine.stack.addresses(b.id)?;
+        let pmtu = local.zip(peer).map_or(0, |(l, p)| {
+            engine
+                .stack
+                .path_mtu(l.ip().to_canonical(), p.ip().to_canonical()) as u32
+        });
+        drop(engine);
         use TcpState::*;
         let mut options = TcpInfoOptions::empty();
         options.set(TcpInfoOptions::SACK, t.sack);
@@ -486,7 +686,7 @@ impl<const P: u8> Inet<P> {
             rto_micros: t.rto_ms.saturating_mul(1000).min(u32::MAX as u64) as u32,
             snd_mss: t.mss as u32,
             rcv_mss: t.mss as u32,
-            pmtu: consts::STANDARD_MTU as u32,
+            pmtu,
             advmss: t.mss as u32,
             snd_cwnd: (t.cwnd / t.mss.max(1)) as u32,
             snd_wnd: t.send_window as u32,
@@ -514,16 +714,80 @@ impl<const P: u8> SocketOps for Inet<P> {
             });
         }
         let src = self.source(peer, None)?;
-        if P == 6 && self.addresses()?.1.is_some() {
-            return Err(NetError::AlreadyConnected);
+        let mut state = self.state.lock();
+        let b = match state.binding {
+            Some(b) => b,
+            None => self.attach(&mut state, self.wildcard())?,
+        };
+        if P == 6 {
+            if state.backlog.is_some() {
+                return Err(NetError::InvalidInput);
+            }
+            if let Some(token) = state.connect {
+                let engine = self.ns.shards[b.shard].lock();
+                if !engine.connects.contains_key(&token) {
+                    return Ok(ConnectStatus::InProgress);
+                }
+            }
+            if state.replicas.is_empty() {
+                return Err(NetError::AlreadyConnected);
+            }
+            let (local, _) = self.ns.shards[b.shard].lock().stack.addresses(b.id)?;
+            let local = local.ok_or(NetError::NotConnected)?;
+            let ip = if local.ip().to_canonical().is_unspecified() {
+                src
+            } else {
+                local.ip()
+            };
+            let owner = self.ns.tcp_owner(
+                SocketAddr::new(ip.to_canonical(), local.port()),
+                SocketAddr::new(peer.ip().to_canonical(), peer.port()),
+            );
+            let selected = state.replicas[owner];
+            let request = Request::Connect {
+                id: selected.id,
+                src,
+                dst: peer,
+            };
+            let submission = self.ns.shards[owner].lock().stack.submit(request);
+            state.connect = match submission {
+                Ok(Submission::Pending(token)) => Some(token),
+                Ok(Submission::Complete(_)) => None,
+                Err(SubmitError::Busy(_)) => return Err(NetError::WouldBlock),
+                Err(SubmitError::Rejected { error, .. }) => return Err(error.into()),
+            };
+            schedule(owner);
+            state.binding = Some(selected);
+            for other in state.replicas.drain(..) {
+                if other.shard != owner {
+                    self.release(other);
+                }
+            }
+        } else if let Some(port) = state.udp_port {
+            self.update_udp(port, b, |route| {
+                self.with(b, |s, id| s.connect(id, src, peer))?;
+                route.peer = Some(SocketAddr::new(peer.ip().to_canonical(), peer.port()));
+                Ok(())
+            })?;
+        } else {
+            self.with(b, |s, id| s.connect(id, src, peer))?;
         }
-        let b = self.bound()?;
-        self.with(b, |s, id| s.connect(id, src, peer))?;
+        drop(state);
         self.connect_status()
     }
     fn connect_status(&self) -> NetResult<ConnectStatus> {
-        let b = self.state.lock().binding.ok_or(NetError::NotConnected)?;
-        let ready = self.ns.shards[b.shard].lock().stack.readiness(b.id)?;
+        let mut state = self.state.lock();
+        let b = state.binding.ok_or(NetError::NotConnected)?;
+        let mut engine = self.ns.shards[b.shard].lock();
+        if let Some(token) = state.connect {
+            let Some(result) = engine.connects.remove(&token) else {
+                return Ok(ConnectStatus::InProgress);
+            };
+            state.connect = None;
+            result?;
+            return Ok(ConnectStatus::Connected);
+        }
+        let ready = engine.stack.readiness(b.id)?;
         if let Some(error) = ready.error {
             return Err(error.into());
         }
@@ -539,35 +803,65 @@ impl<const P: u8> SocketOps for Inet<P> {
         if P != 6 {
             return Err(NetError::OperationNotSupported);
         }
-        let b = self.bound()?;
-        self.with(b, |s, id| s.listen(id, backlog.min(4096)))?;
-        self.state.lock().listening = true;
+        let mut state = self.state.lock();
+        if state.binding.is_none() {
+            self.attach(&mut state, self.wildcard())?;
+        }
+        if state.replicas.is_empty() {
+            return Err(NetError::InvalidInput);
+        }
+        let limit = backlog.clamp(1, 4096);
+        if let Some(shared) = &state.backlog {
+            shared.set_limit(limit);
+            return Ok(());
+        }
+        let shared = Arc::new(Backlog::new(limit));
+        for &b in &state.replicas {
+            self.with(b, |s, id| s.listen_shared(id, shared.clone()))?;
+        }
+        state.backlog = Some(shared);
         Ok(())
     }
     fn is_listening(&self) -> bool {
-        self.state.lock().listening
+        self.state.lock().backlog.is_some()
     }
+
     fn try_accept(&self) -> NetResult<Socket> {
         if P != 6 {
             return Err(NetError::OperationNotSupported);
         }
-        let b = self.state.lock().binding.ok_or(NetError::InvalidInput)?;
         let child = TcpSocket::new_in(self.ns.clone())?;
+        let mut listener = self.state.lock();
+        if listener.backlog.is_none() {
+            return Err(NetError::InvalidInput);
+        }
         child.set_ipv6(self.v6.load(Ordering::Acquire));
-        let (id, opts) = {
+        let mut accepted = None;
+        for offset in 0..listener.replicas.len() {
+            let index = (listener.cursor + offset) % listener.replicas.len();
+            let b = listener.replicas[index];
             let mut engine = self.ns.shards[b.shard].lock();
-            let Outcome::Accepted(id) = immediate(&mut engine.stack, Request::Accept { id: b.id })?
-            else {
-                unreachable!()
+            let id = match engine.stack.try_submit(Request::Accept { id: b.id }) {
+                Ok(Outcome::Accepted(id)) => id,
+                Err((_, Error::WouldBlock)) => continue,
+                Err((_, err)) => return Err(err.into()),
+                _ => unreachable!("accept returned a different operation"),
             };
             engine.interests.insert(id, Arc::downgrade(&child.interest));
-            (id, *engine.stack.options(id)?)
-        };
+            accepted = Some((Binding { shard: b.shard, id }, *engine.stack.options(id)?));
+            listener.cursor = (index + 1) % listener.replicas.len();
+            break;
+        }
+        drop(listener);
+        let (binding, opts) = accepted.ok_or(NetError::WouldBlock)?;
         child
             .general
             .set_device_binding(self.general.device_binding());
         let mut state = child.state.lock();
-        state.binding = Some(Binding { shard: b.shard, id });
+        state.binding = Some(binding);
+        if let Some(ms) = opts.keepalive_ms {
+            state.keep_idle = (ms / 1000) as u32;
+        }
         state.opts = opts;
         drop(state);
         Ok(child.into())
@@ -590,31 +884,35 @@ impl<const P: u8> SocketOps for Inet<P> {
         let mut data = buffer(len)?;
         let n = src.read(&mut data)?;
         data.truncate(n);
-        if self.ping && (data.len() < 8 || data[0] != 8 || data[1] != 0) {
-            return Err(NetError::InvalidInput);
-        }
-        let mut shard = self.ns.shards[b.shard].lock();
-        let Outcome::Sent(sent) = immediate(
-            &mut shard.stack,
-            Request::Send {
-                id: b.id,
-                data,
-                src: ip,
-                dst: Some(peer),
-            },
-        )?
-        else {
-            unreachable!()
-        };
-        drop(shard);
-        schedule(b.shard);
-        Ok(sent)
+        self.with(b, |stack, id| {
+            let hop_limit = if P != 6 && ip.is_ipv6() {
+                options.ipv6_hop_limit
+            } else {
+                None
+            };
+            match stack.try_submit_with_hop_limit(
+                Request::Send {
+                    id,
+                    data,
+                    src: ip,
+                    dst: Some(peer),
+                },
+                hop_limit,
+            ) {
+                Ok(Outcome::Sent(n)) => Ok(n),
+                Err((_, error)) => Err(error),
+                _ => unreachable!("send returned a different operation"),
+            }
+        })
     }
     fn try_recv(
         &self,
         mut dst: impl Write + IoBufMut,
         options: &mut RecvOptions<'_>,
     ) -> NetResult<usize> {
+        if options.flags.contains(RecvFlags::ERRQUEUE) {
+            return self.recv_error(dst, options);
+        }
         if options.flags.contains(RecvFlags::OOB) {
             return Err(NetError::OperationNotSupported);
         }
@@ -623,35 +921,32 @@ impl<const P: u8> SocketOps for Inet<P> {
         }
         let _reader = self.reader.lock();
         let b = if P == 6 {
-            self.state.lock().binding.ok_or(NetError::NotConnected)?
+            let state = self.state.lock();
+            if !state.replicas.is_empty() {
+                return Err(NetError::NotConnected);
+            }
+            state.binding.ok_or(NetError::NotConnected)?
         } else {
             self.bound()?
         };
-        let mut data = buffer(dst.remaining_mut().min(65535) + if self.ping { 60 } else { 0 })?;
-        let meta = {
-            let mut shard = self.ns.shards[b.shard].lock();
-            let Outcome::Received(meta, bytes) = immediate(
-                &mut shard.stack,
-                Request::Receive {
-                    id: b.id,
-                    buffer: data,
-                    peek: true,
-                },
-            )?
-            else {
-                unreachable!()
-            };
-            data = bytes;
-            meta
+        let data = buffer(dst.remaining_mut().min(65535))?;
+        // A faulting user copy cannot consume a datagram or advance the
+        // stream. The per-socket reader serializes peek, copy and commit.
+        let request = Request::Receive {
+            id: b.id,
+            buffer: data,
+            peek: true,
         };
-        let skip = if self.ping && meta.len > 0 {
-            usize::from(data[0] & 15) * 4
-        } else {
-            0
+        let Outcome::Received(meta, data) = self.ns.shards[b.shard]
+            .lock()
+            .stack
+            .try_submit(request)
+            .map_err(|(_, error)| NetError::from(error))?
+        else {
+            unreachable!("receive returned a different operation")
         };
-        let view = data.get(skip..meta.len).ok_or(NetError::InvalidData)?;
-        let actual = meta.total.saturating_sub(skip);
-        let n = dst.write(&view[..view.len().min(dst.remaining_mut())])?;
+        let actual = meta.total;
+        let n = dst.write(data.get(..meta.len).ok_or(NetError::InvalidData)?)?;
         if !options.flags.contains(RecvFlags::PEEK) && (P != 6 || n != 0) {
             self.with(b, |s, id| s.consume(id, n))?;
         }
@@ -663,7 +958,16 @@ impl<const P: u8> SocketOps for Inet<P> {
         }
         if let Some(cmsg) = options.cmsg.as_deref_mut() {
             let state = self.state.lock();
-            if let IpAddr::V4(dst) = meta.dst.ip() {
+            if P != 6
+                && state.recv_ipv6_pktinfo
+                && let IpAddr::V6(address) = meta.dst.ip()
+            {
+                cmsg.push(Box::new(IpCmsg::Ipv6PacketInfo(Ipv6PacketInfo {
+                    address,
+                    interface: InterfaceId::from_linux_ifindex(meta.interface as i32),
+                })));
+            }
+            if let IpAddr::V4(dst) = meta.dst.ip().to_canonical() {
                 if self.general.recv_packet_info() {
                     let interface = InterfaceId::from_linux_ifindex(meta.interface as i32);
                     let local_address = interface
@@ -688,8 +992,13 @@ impl<const P: u8> SocketOps for Inet<P> {
                 if state.ttl {
                     cmsg.push(Box::new(IpCmsg::Ipv4Ttl(meta.ttl)))
                 }
-            } else if self.general.recv_traffic_class() {
-                cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(meta.tos)))
+            } else {
+                if P != 6 && state.recv_ipv6_hops {
+                    cmsg.push(Box::new(IpCmsg::Ipv6HopLimit(meta.ttl)));
+                }
+                if self.general.recv_traffic_class() {
+                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(meta.tos)))
+                }
             }
             if state.timestamp {
                 cmsg.push(Box::new(SocketCmsg::Timestamp(Duration::from_nanos(
@@ -704,7 +1013,8 @@ impl<const P: u8> SocketOps for Inet<P> {
         })
     }
     fn recv_available(&self) -> NetResult<usize> {
-        let Some(b) = self.state.lock().binding else {
+        let state = self.state.lock();
+        let Some(b) = state.binding else {
             return Ok(0);
         };
         match self.ns.shards[b.shard].lock().stack.available(b.id) {
@@ -724,9 +1034,29 @@ impl<const P: u8> SocketOps for Inet<P> {
         ))
     }
     fn shutdown(&self, how: Shutdown) -> NetResult {
-        let b = self.state.lock().binding.ok_or(NetError::NotConnected)?;
-        let unconnected = self.addresses()?.1.is_none() && !self.is_listening();
-        self.with(b, |s, id| s.shutdown(id, how.has_read(), how.has_write()))?;
+        let state = self.state.lock();
+        let b = state.binding.ok_or(NetError::NotConnected)?;
+        let unconnected = state.backlog.is_none()
+            && self.ns.shards[b.shard]
+                .lock()
+                .stack
+                .addresses(b.id)?
+                .1
+                .is_none();
+        let shutdown = |b| self.with(b, |s, id| s.shutdown(id, how.has_read(), how.has_write()));
+        if let Some(port) = state.udp_port {
+            self.update_udp(port, b, |r| {
+                shutdown(b)?;
+                r.closed |= how.has_read();
+                Ok(())
+            })?;
+        } else if !state.replicas.is_empty() {
+            for &other in &state.replicas {
+                shutdown(other)?;
+            }
+        } else {
+            shutdown(b)?;
+        }
         if unconnected {
             Err(NetError::NotConnected)
         } else {
@@ -765,14 +1095,21 @@ impl<const P: u8> Configurable for Inet<P> {
             O::SendBuffer(v) => **v = s.opts.send_buf,
             O::ReceiveBuffer(v) => **v = s.opts.recv_buf,
             O::Ttl(v) => **v = NonZeroU8::new(s.opts.ttl),
+            O::RecvErr(v) => **v = s.opts.recv_errors,
+            O::RecvErrV6(v) if self.v6.load(Ordering::Acquire) => **v = s.opts.recv_errors_v6,
+            O::PathMtu(v) => **v = self.path_mtu(&s)?,
+            O::RecvIpv6PacketInfo(v) if self.v6.load(Ordering::Acquire) => {
+                **v = s.recv_ipv6_pktinfo
+            }
+            O::RecvIpv6HopLimit(v) if self.v6.load(Ordering::Acquire) => **v = s.recv_ipv6_hops,
             O::RecvTtl(v) => **v = s.ttl,
             O::ReceiveTimestamp(v) => **v = s.timestamp,
             O::NoDelay(v) if P == 6 => **v = s.opts.nodelay,
             O::KeepAlive(v) => **v = s.opts.keepalive_ms.is_some(),
             O::TcpKeepIdle(v) if P == 6 => **v = s.keep_idle,
-            O::TcpKeepInterval(v) if P == 6 => **v = s.keep_interval,
-            O::TcpKeepCount(v) if P == 6 => **v = s.keep_count,
-            O::TcpUserTimeout(v) if P == 6 => **v = s.user_timeout,
+            O::TcpKeepInterval(v) if P == 6 => **v = (s.opts.keep_interval_ms / 1000) as u32,
+            O::TcpKeepCount(v) if P == 6 => **v = u32::from(s.opts.keep_probes),
+            O::TcpUserTimeout(v) if P == 6 => **v = s.opts.user_timeout_ms,
             O::MaxSegment(v) if P == 6 => **v = self.tcp_info(&s)?.snd_mss as usize,
             O::TcpInfo(v) if P == 6 => **v = self.tcp_info(&s)?,
             O::TcpCongestionControl(v) if P == 6 => {
@@ -803,6 +1140,19 @@ impl<const P: u8> Configurable for Inet<P> {
                 s.opts.recv_buf = v.saturating_mul(2).clamp(2304, 16 * 1024 * 1024)
             }
             O::Ttl(v) => s.opts.ttl = v.map_or(DEFAULT_IP_TTL, NonZeroU8::get),
+            O::RecvErr(v) => s.opts.recv_errors = *v,
+            O::RecvErrV6(v) if self.v6.load(Ordering::Acquire) => s.opts.recv_errors_v6 = *v,
+            O::RecvIpv6PacketInfo(v) if self.v6.load(Ordering::Acquire) => s.recv_ipv6_pktinfo = *v,
+            O::RecvIpv6HopLimit(v) if self.v6.load(Ordering::Acquire) => s.recv_ipv6_hops = *v,
+            O::Ipv6PacketInfo(pkt) if self.v6.load(Ordering::Acquire) => {
+                if let (Some(bound), Some(id)) =
+                    (self.general.device_binding().bound_if, pkt.interface)
+                    && bound != id
+                {
+                    return Err(NetError::InvalidInput);
+                }
+                s.sticky_ipv6 = Some(*pkt);
+            }
             O::RecvTtl(v) => s.ttl = *v,
             O::ReceiveTimestamp(v) => s.timestamp = *v,
             O::NoDelay(v) if P == 6 => s.opts.nodelay = *v,
@@ -820,15 +1170,15 @@ impl<const P: u8> Configurable for Inet<P> {
                 if !(1..=32767).contains(v) {
                     return Err(NetError::InvalidInput);
                 }
-                s.keep_interval = *v;
+                s.opts.keep_interval_ms = u64::from(*v) * 1000;
             }
             O::TcpKeepCount(v) if P == 6 => {
                 if !(1..=127).contains(v) {
                     return Err(NetError::InvalidInput);
                 }
-                s.keep_count = *v;
+                s.opts.keep_probes = *v as u8;
             }
-            O::TcpUserTimeout(v) if P == 6 => s.user_timeout = *v,
+            O::TcpUserTimeout(v) if P == 6 => s.opts.user_timeout_ms = *v,
             O::TcpCongestionControl(v) if P == 6 => {
                 s.opts.congestion = match v {
                     TcpCongestionControl::Cubic => ax_net::Congestion::Cubic,
@@ -846,14 +1196,33 @@ impl<const P: u8> Configurable for Inet<P> {
         s.opts.tos = self.general.ip_tos();
         s.opts.pmtudisc = self.general.ip_mtu_discover();
         if let Some(b) = s.binding {
-            self.with(b, |stack, id| stack.set_options(id, s.opts))?
+            let update = |b| self.with(b, |stack, id| stack.set_options(id, s.opts));
+            if let Some(port) = s.udp_port {
+                self.update_udp(port, b, |r| {
+                    update(b)?;
+                    r.opts = s.opts;
+                    Ok(())
+                })?;
+            } else if !s.replicas.is_empty() {
+                for &other in &s.replicas {
+                    update(other)?;
+                }
+            } else {
+                update(b)?;
+            }
         }
         Ok(true)
     }
 }
 impl<const P: u8> Pollable for Inet<P> {
     fn poll(&self) -> IoEvents {
-        let Some(b) = self.state.lock().binding else {
+        let state = self.state.lock();
+        if state.backlog.is_some() {
+            return state.replicas.iter().fold(IoEvents::empty(), |ready, b| {
+                ready | events(self.ns.shards[b.shard].lock().stack.readiness(b.id))
+            });
+        }
+        let Some(b) = state.binding else {
             return if P == 6 {
                 IoEvents::OUT | IoEvents::HUP
             } else {
@@ -877,15 +1246,36 @@ impl<const P: u8> Pollable for Inet<P> {
 }
 impl<const P: u8> Drop for Inet<P> {
     fn drop(&mut self) {
-        if let Some(b) = self.state.lock().binding.take() {
-            let mut e = self.ns.shards[b.shard].lock();
-            if let Kind::Raw(proto) = self.kind {
-                self.ns.raw_listeners[usize::from(proto)].fetch_sub(1, Ordering::Release);
+        let mut state = self.state.lock();
+        let Some(b) = state.binding.take() else {
+            return;
+        };
+        if let Some(token) = state.connect.take() {
+            let mut engine = self.ns.shards[b.shard].lock();
+            // Polling drains completions under this same lock. A token absent
+            // from the result map is therefore still owned by the stack.
+            if engine.connects.remove(&token).is_none() {
+                let _ = engine.stack.cancel(token);
             }
-            e.interests.remove(&b.id);
-            e.stack.close(b.id);
-            drop(e);
-            schedule(b.shard);
+        }
+        if let Kind::Raw(proto) = self.kind {
+            self.ns.raw_listeners[usize::from(proto)].fetch_sub(1, Ordering::Release);
+        }
+        if let Some(port) = state.udp_port {
+            let mut bucket = self.ns.udp_bucket(port).lock();
+            if let Some(routes) = bucket.get_mut(&port) {
+                routes.retain(|r| r.shard != b.shard || r.id != b.id);
+                if routes.is_empty() {
+                    bucket.remove(&port);
+                }
+            }
+            self.release(b);
+        } else if !state.replicas.is_empty() {
+            for other in state.replicas.drain(..) {
+                self.release(other);
+            }
+        } else {
+            self.release(b);
         }
     }
 }

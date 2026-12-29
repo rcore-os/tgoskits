@@ -157,8 +157,8 @@ impl NetDevice for E1000 {
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID0,
                 queues: NetQueuePairParts {
-                    tx: Box::new(tx),
-                    rx: Box::new(rx),
+                    tx: Some(Box::new(tx)),
+                    rx: Some(Box::new(rx)),
                 },
                 irq_control: Box::new(E1000IrqControl { regs, _mmio }),
                 owner_startup: None,

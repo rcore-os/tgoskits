@@ -231,9 +231,6 @@ impl Configurable for GeneralOptions {
             O::ReceiveTimeout(timeout) => {
                 **timeout = Duration::from_nanos(self.recv_timeout_nanos.load(Ordering::Relaxed));
             }
-            O::RecvErr(val) => {
-                **val = false;
-            }
             O::IpTos(tos) => {
                 **tos = self.ip_tos.load(Ordering::Relaxed);
             }
@@ -305,9 +302,6 @@ impl Configurable for GeneralOptions {
                 self.set_device_binding(DeviceBinding {
                     bound_if: *interface_id,
                 });
-            }
-            O::RecvErr(_) => {
-                // TODO: Retrieve ICMP errors via errqueue
             }
             O::IpTos(tos) => {
                 self.set_ip_tos(*tos);

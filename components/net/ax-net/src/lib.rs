@@ -10,6 +10,7 @@ use alloc::{
 };
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+pub mod addr;
 #[cfg(feature = "dhcpv4")]
 pub mod dhcpv4;
 #[cfg(feature = "dns")]
@@ -17,23 +18,30 @@ pub mod dns;
 #[cfg(feature = "ethernet")]
 pub mod ethernet;
 mod multicast;
+#[cfg(feature = "ethernet")]
+pub mod neighbor;
+pub mod route;
 #[cfg(feature = "ipv6")]
 mod slaac;
 #[cfg(feature = "ipv6")]
 pub use slaac::Slaac;
+#[cfg(feature = "smp")]
+mod backlog;
+#[cfg(feature = "smp")]
+pub use backlog::Backlog;
+mod icmp_error;
 mod request;
 #[cfg(feature = "tcp")]
 mod send;
 #[cfg(feature = "tcp")]
 mod tcp;
-mod udp_error;
 mod wire;
+pub use icmp_error::{ExtendedError, quoted_flow};
 pub use request::*;
 #[cfg(feature = "tcp")]
 pub use tcp::TcpInfo;
 #[cfg(feature = "tcp")]
 use tcp::{State, Tcp};
-pub use udp_error::quoted_udp_port;
 pub use wire::fragmented;
 use wire::{Frame, sum, word};
 
@@ -60,6 +68,8 @@ pub enum Kind {
     Tcp,
     Udp,
     Raw(u8),
+    /// Echo datagram. The local port is the kernel-owned identifier.
+    Ping(u8),
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +79,12 @@ pub struct Config {
     pub sockets: usize,
     pub queue: usize,
     pub reassemblies: usize,
+    /// Maximum payload bytes held by incomplete IP datagrams.
+    pub fragment_bytes: usize,
+    /// Per-socket send/receive ceiling. This also limits the advertised scale.
+    pub socket_buffer_bytes: usize,
+    /// Maximum bytes retained in outgoing IP packets.
+    pub output_bytes: usize,
 }
 
 impl Default for Config {
@@ -79,6 +95,9 @@ impl Default for Config {
             sockets: 4096,
             queue: 1024,
             reassemblies: 32,
+            fragment_bytes: 2 * 1024 * 1024,
+            socket_buffer_bytes: 16 * 1024 * 1024,
+            output_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -100,12 +119,20 @@ pub struct Options {
     pub ttl: u8,
     pub tos: u8,
     pub pmtudisc: u8,
+    pub recv_errors: bool,
+    pub recv_errors_v6: bool,
     pub recv_buf: usize,
     pub send_buf: usize,
     #[cfg(feature = "tcp")]
     pub keepalive_ms: Option<u64>,
     #[cfg(feature = "tcp")]
     pub congestion: Congestion,
+    #[cfg(feature = "tcp")]
+    pub keep_interval_ms: u64,
+    #[cfg(feature = "tcp")]
+    pub keep_probes: u8,
+    #[cfg(feature = "tcp")]
+    pub user_timeout_ms: u32,
 }
 
 impl Default for Options {
@@ -119,12 +146,20 @@ impl Default for Options {
             ttl: 64,
             tos: 0,
             pmtudisc: 0,
+            recv_errors: false,
+            recv_errors_v6: false,
             recv_buf: 262144,
             send_buf: 262144,
             #[cfg(feature = "tcp")]
             keepalive_ms: None,
             #[cfg(feature = "tcp")]
             congestion: Congestion::Cubic,
+            #[cfg(feature = "tcp")]
+            keep_interval_ms: 75_000,
+            #[cfg(feature = "tcp")]
+            keep_probes: 9,
+            #[cfg(feature = "tcp")]
+            user_timeout_ms: 0,
         }
     }
 }
@@ -147,6 +182,7 @@ pub struct Ready {
     pub connected: bool,
     pub closed: bool,
     pub error: Option<Error>,
+    pub error_queue: bool,
 }
 
 struct Socket {
@@ -156,6 +192,7 @@ struct Socket {
     peer: Option<SocketAddr>,
     opts: Options,
     error: Option<Error>,
+    errors: VecDeque<ExtendedError>,
     read_closed: bool,
     write_closed: bool,
     #[cfg(feature = "tcp")]
@@ -171,7 +208,7 @@ struct Socket {
 impl Socket {
     fn can_reuse_addr(&self) -> bool {
         #[cfg(feature = "tcp")]
-        if self.tcp.state == State::TimeWait {
+        if self.kind == Kind::Tcp && self.tcp.state != State::Listen {
             return true;
         }
         self.kind == Kind::Udp
@@ -185,6 +222,7 @@ impl Socket {
             peer: None,
             opts: Options::default(),
             error: None,
+            errors: VecDeque::new(),
             read_closed: false,
             write_closed: false,
             #[cfg(feature = "tcp")]
@@ -214,7 +252,7 @@ impl Socket {
             || (self.v6
                 && !self.opts.v6_only
                 && cfg!(feature = "ipv4")
-                && !matches!(self.kind, Kind::Raw(_)))
+                && !matches!(self.kind, Kind::Raw(_) | Kind::Ping(_)))
     }
 
     fn canonical(&self, addr: SocketAddr) -> R<SocketAddr> {
@@ -223,6 +261,16 @@ impl Socket {
             return Err(Error::Invalid);
         }
         Ok(addr)
+    }
+
+    fn overlaps(&self, addr: SocketAddr, dual: bool) -> bool {
+        self.local.is_some_and(|a| {
+            let overlap = addr.is_ipv6() == a.is_ipv6()
+                || dual
+                || (a.ip() == Ipv6Addr::UNSPECIFIED && self.accepts(false));
+            overlap
+                && (a.ip() == addr.ip() || a.ip().is_unspecified() || addr.ip().is_unspecified())
+        })
     }
 
     fn matches(&self, dst: SocketAddr, src: SocketAddr) -> bool {
@@ -245,6 +293,8 @@ pub struct Metrics {
     pub tx_bytes: u64,
     pub retransmits: u64,
     pub tx_backpressure: u64,
+    pub gro_packets: u64,
+    pub gro_batches: u64,
 }
 
 pub struct Stack {
@@ -256,6 +306,7 @@ pub struct Stack {
     next: SocketId,
     now: u64,
     ip_id: u32,
+    paths: BTreeMap<(IpAddr, IpAddr), (usize, u64)>,
     port: u16,
     sockets: BTreeMap<SocketId, Socket>,
     ports: BTreeMap<(Kind, u16), BTreeSet<SocketId>>,
@@ -264,7 +315,11 @@ pub struct Stack {
     raw: BTreeMap<u8, BTreeSet<SocketId>>,
     #[cfg(feature = "tcp")]
     flows: BTreeMap<(SocketAddr, SocketAddr), SocketId>,
+    #[cfg(feature = "tcp")]
+    listeners: BTreeMap<u16, BTreeSet<SocketId>>,
     out: VecDeque<Vec<u8>>,
+    output_bytes: usize,
+    blocked_writers: BTreeSet<SocketId>,
     events: BTreeSet<SocketId>,
     fragments: BTreeMap<(u32, IpAddr, IpAddr, u8, u32), wire::Fragments>,
     requests: request::Queue,
@@ -276,6 +331,7 @@ pub struct Stack {
 impl Stack {
     pub fn new(mut config: Config) -> Self {
         config.mtu = config.mtu.clamp(128, 65535);
+        config.socket_buffer_bytes = config.socket_buffer_bytes.clamp(1, 1 << 30);
         Self {
             #[cfg(feature = "tcp")]
             sequences: rand_core::SeedableRng::seed_from_u64(config.seed),
@@ -284,6 +340,7 @@ impl Stack {
             next: 0,
             now: 0,
             ip_id: config.seed as u32,
+            paths: BTreeMap::new(),
             port: 49152 + (config.seed as u16 & 16383),
             config,
             legacy: BTreeMap::new(),
@@ -293,7 +350,11 @@ impl Stack {
             sockets: BTreeMap::new(),
             #[cfg(feature = "tcp")]
             flows: BTreeMap::new(),
+            #[cfg(feature = "tcp")]
+            listeners: BTreeMap::new(),
             out: VecDeque::new(),
+            output_bytes: 0,
+            blocked_writers: BTreeSet::new(),
             events: BTreeSet::new(),
             fragments: BTreeMap::new(),
             requests: Default::default(),
@@ -323,6 +384,7 @@ impl Stack {
             Kind::Tcp => cfg!(feature = "tcp"),
             Kind::Udp => cfg!(feature = "udp"),
             Kind::Raw(_) => cfg!(feature = "raw"),
+            Kind::Ping(protocol) => cfg!(feature = "icmp") && protocol == if v6 { 58 } else { 1 },
         };
         if !enabled || (v6 && !cfg!(feature = "ipv6")) || (!v6 && !cfg!(feature = "ipv4")) {
             return Err(Error::Unsupported);
@@ -331,7 +393,10 @@ impl Stack {
             return Err(Error::NoBuffer);
         }
         self.next = self.next.checked_add(1).ok_or(Error::NoBuffer)?;
-        self.sockets.insert(self.next, Socket::new(kind, v6));
+        let mut socket = Socket::new(kind, v6);
+        socket.opts.send_buf = socket.opts.send_buf.min(self.config.socket_buffer_bytes);
+        socket.opts.recv_buf = socket.opts.recv_buf.min(self.config.socket_buffer_bytes);
+        self.sockets.insert(self.next, socket);
         if let Kind::Raw(proto) = kind {
             self.raw.entry(proto).or_default().insert(self.next);
         }
@@ -360,15 +425,8 @@ impl Stack {
                     .flatten()
                     .any(|other| {
                         let o = &self.sockets[other];
-                        o.local.is_some_and(|a| {
-                            let overlap = addr.is_ipv6() == a.is_ipv6()
-                                || dual
-                                || (a.ip() == Ipv6Addr::UNSPECIFIED && o.accepts(false));
-                            overlap
-                                && (a.ip() == addr.ip()
-                                    || a.ip().is_unspecified()
-                                    || addr.ip().is_unspecified())
-                        }) && !(opts.reuse_port && o.opts.reuse_port)
+                        o.overlaps(addr, dual)
+                            && !(opts.reuse_port && o.opts.reuse_port)
                             && !(opts.reuse_addr && o.opts.reuse_addr && o.can_reuse_addr())
                     })
             {
@@ -449,6 +507,7 @@ impl Stack {
         }
         self.source(id, src)?;
         self.get_mut(id)?.peer = Some(peer);
+        self.requests.notify(id);
         self.events.insert(id);
         Ok(())
     }
@@ -458,13 +517,14 @@ impl Stack {
         if read {
             s.read_closed = true;
             s.packets.clear();
-            s.bytes = 0;
+            s.bytes = s.errors.iter().map(|e| e.payload.len()).sum();
             #[cfg(feature = "tcp")]
             s.tcp.rx.clear();
         }
         if write {
             s.write_closed = true
         }
+        self.requests.notify(id);
         self.events.insert(id);
         #[cfg(feature = "tcp")]
         {
@@ -499,7 +559,9 @@ impl Stack {
         }
         #[cfg(feature = "tcp")]
         self.unlink_tcp(id, &s);
+        self.requests.notify(id);
         self.events.remove(&id);
+        self.blocked_writers.remove(&id);
     }
 
     pub fn close(&mut self, id: SocketId) {
@@ -517,6 +579,7 @@ impl Stack {
                 return self.fail_tcp(id, error);
             }
             s.error = Some(error);
+            self.requests.notify(id);
             self.events.insert(id);
         }
     }
@@ -538,13 +601,13 @@ impl Stack {
         if opts.ttl == 0
             || opts.recv_buf == 0
             || opts.send_buf == 0
-            || opts.recv_buf > 1 << 30
-            || opts.send_buf > 1 << 30
+            || opts.recv_buf > self.config.socket_buffer_bytes
+            || opts.send_buf > self.config.socket_buffer_bytes
         {
             return Err(Error::Invalid);
         }
         #[cfg(feature = "tcp")]
-        if opts.keepalive_ms == Some(0) {
+        if opts.keepalive_ms == Some(0) || opts.keep_interval_ms == 0 || opts.keep_probes == 0 {
             return Err(Error::Invalid);
         }
         #[cfg(feature = "tcp")]
@@ -557,9 +620,18 @@ impl Stack {
         if opts.keepalive_ms != s.opts.keepalive_ms {
             s.tcp.keep = opts.keepalive_ms.map(|ms| now.saturating_add(ms));
         }
+        #[cfg(feature = "tcp")]
+        s.tcp.timeout(opts.user_timeout_ms);
+        if (s.opts.recv_errors && !opts.recv_errors)
+            || (s.opts.recv_errors_v6 && !opts.recv_errors_v6)
+        {
+            s.errors.clear();
+            s.bytes = s.packets.iter().map(|(_, data)| data.len()).sum();
+        }
         s.opts = opts;
         #[cfg(feature = "tcp")]
         self.schedule(id);
+        self.requests.notify(id);
         self.events.insert(id);
         Ok(())
     }
@@ -572,6 +644,7 @@ impl Stack {
             connected: s.peer.is_some(),
             closed: s.read_closed && s.write_closed,
             error: s.error,
+            error_queue: !s.errors.is_empty(),
         };
         #[cfg(feature = "tcp")]
         if s.kind == Kind::Tcp {
@@ -588,6 +661,7 @@ impl Stack {
                     || s.tcp.eof
                     || s.tcp.state == State::Dead,
                 error: s.error,
+                error_queue: !s.errors.is_empty(),
             });
         }
         Ok(ready)
@@ -599,6 +673,17 @@ impl Stack {
         data: &[u8],
         src: IpAddr,
         dst: Option<SocketAddr>,
+    ) -> R<usize> {
+        self.send_with_hop_limit(id, data, src, dst, None)
+    }
+
+    fn send_with_hop_limit(
+        &mut self,
+        id: SocketId,
+        data: &[u8],
+        src: IpAddr,
+        dst: Option<SocketAddr>,
+        hop_limit: Option<u8>,
     ) -> R<usize> {
         let s = self.get_mut(id)?;
         if let Some(e) = s.error {
@@ -621,7 +706,10 @@ impl Stack {
         if dst.is_ipv6() != src.is_ipv6() {
             return Err(Error::Invalid);
         }
-        let (kind, opts) = (s.kind, s.opts);
+        let (kind, mut opts) = (s.kind, s.opts);
+        if let Some(limit) = hop_limit {
+            opts.ttl = limit;
+        }
         let max_payload = if src.is_ipv4() { 65515 } else { 65535 };
         let transport = if kind == Kind::Udp { 8 } else { 0 };
         if data.len() > max_payload - transport {
@@ -630,9 +718,24 @@ impl Stack {
         if data.len() > opts.send_buf {
             return Err(Error::NoBuffer);
         }
-        let local = self.source(id, src)?;
-        if let Kind::Raw(proto) = kind {
-            self.emit(local.ip(), dst.ip(), proto, opts, data)?;
+        let mut local = self.source(id, src)?;
+        // The embedding namespace validates packet-info source selection.
+        // Retain the bound port without changing the socket's local address.
+        if kind == Kind::Udp && src.is_ipv6() && !src.is_unspecified() {
+            local.set_ip(src);
+        }
+        let result = if let Kind::Raw(proto) = kind {
+            self.emit(local.ip(), dst.ip(), proto, opts, data)
+        } else if let Kind::Ping(proto) = kind {
+            if data.len() < 8 || data[0] != if proto == 1 { 8 } else { 128 } || data[1] != 0 {
+                return Err(Error::Invalid);
+            }
+            let mut echo = data.to_vec();
+            echo[2..4].fill(0);
+            echo[4..6].copy_from_slice(&local.port().to_be_bytes());
+            let checksum = sum(local.ip(), dst.ip(), proto, &echo);
+            echo[2..4].copy_from_slice(&checksum.to_be_bytes());
+            self.emit(local.ip(), dst.ip(), proto, opts, &echo)
         } else {
             let n = u16::try_from(8 + data.len()).map_err(|_| Error::Invalid)?;
             let mut b = Vec::with_capacity(n.into());
@@ -643,9 +746,39 @@ impl Stack {
             b.extend(data);
             let check = sum(local.ip(), dst.ip(), 17, &b);
             b[6..8].copy_from_slice(&if check == 0 { 65535 } else { check }.to_be_bytes());
-            self.emit(local.ip(), dst.ip(), 17, opts, &b)?;
+            self.emit(local.ip(), dst.ip(), 17, opts, &b)
+        };
+        if result == Err(Error::WouldBlock) {
+            self.blocked_writers.insert(id);
+        } else if result == Err(Error::MessageTooLong)
+            && if dst.is_ipv6() {
+                opts.recv_errors_v6
+            } else {
+                opts.recv_errors
+            }
+        {
+            let mtu = self.path_mtu(local.ip(), dst.ip());
+            let s = self.sockets.get_mut(&id).unwrap();
+            if s.errors.len() < self.config.queue {
+                s.errors.push_back(ExtendedError {
+                    error: Error::MessageTooLong,
+                    origin: 1,
+                    kind: 0,
+                    code: 0,
+                    info: mtu as u32,
+                    offender: if dst.is_ipv6() {
+                        Ipv6Addr::UNSPECIFIED.into()
+                    } else {
+                        Ipv4Addr::UNSPECIFIED.into()
+                    },
+                    destination: dst,
+                    payload: Vec::new(),
+                });
+                self.requests.notify(id);
+                self.events.insert(id);
+            }
         }
-        Ok(data.len())
+        result.map(|()| data.len())
     }
 
     pub fn available(&self, id: SocketId) -> R<usize> {
@@ -742,7 +875,10 @@ impl Stack {
                 return Err(Error::Invalid);
             }
             s.tcp.rx.drain(..len);
-            if len > 0 {
+            // A small read need not generate a second ACK for every segment.
+            // Advertise promptly when reopening a zero/small window.
+            if len > 0 && s.opts.recv_buf.saturating_sub(s.tcp.rx.len() + len) < s.opts.recv_buf / 2
+            {
                 self.ack(id);
                 self.schedule(id)
             }
@@ -754,6 +890,23 @@ impl Stack {
             return Err(Error::WouldBlock);
         }
         Ok(())
+    }
+
+    // Rendezvous hashing keeps one peer on a single reuse-port member.
+    // Adding/removing a member only moves the flows it wins.
+    fn affinity(&self, id: SocketId, local: SocketAddr, remote: SocketAddr) -> u64 {
+        let mut x = self.config.seed ^ id.wrapping_mul(0x9e3779b97f4a7c15);
+        for addr in [local, remote] {
+            let bits = match addr.ip() {
+                IpAddr::V4(v) => u128::from(v.to_bits()),
+                IpAddr::V6(v) => v.to_bits(),
+            };
+            for word in [bits as u64, (bits >> 64) as u64, u64::from(addr.port())] {
+                x = (x ^ word).wrapping_mul(0x9e3779b97f4a7c15);
+                x ^= x >> 32;
+            }
+        }
+        x
     }
 
     pub fn has_raw(&self, proto: u8) -> bool {
@@ -786,6 +939,7 @@ impl Stack {
                     SocketAddr::new(f.dst, 0),
                     f.packet,
                 ) {
+                    self.requests.notify(id);
                     self.events.insert(id);
                 }
             }
@@ -845,18 +999,26 @@ impl Stack {
                     }
                     if all {
                         if s.enqueue(interface, f, src, dst, &b[8..n]) {
+                            self.requests.notify(id);
                             self.events.insert(id);
                         }
                     } else {
-                        best = best.max(Some((
+                        let rank = (
                             s.peer.is_some(),
                             !s.local.unwrap().ip().is_unspecified(),
-                            id,
-                        )));
+                            s.v6 == dst.is_ipv6(),
+                        );
+                        let score = if s.opts.reuse_port {
+                            self.affinity(id, dst, src)
+                        } else {
+                            id
+                        };
+                        best = best.max(Some((rank, score, id)));
                     }
                 }
                 if let Some((_, _, id)) = best {
                     if self.get_mut(id)?.enqueue(interface, f, src, dst, &b[8..n]) {
+                        self.requests.notify(id);
                         self.events.insert(id);
                     }
                 } else if !all {
@@ -873,8 +1035,30 @@ impl Stack {
                 if b.len() < 8 || sum(f.src, f.dst, f.proto, b) != 0 {
                     return Err(Error::Invalid);
                 }
-                if !broadcast && cfg!(feature = "udp") {
-                    self.udp_error(f);
+                if !broadcast {
+                    self.transport_error(f);
+                    if b[0] == if f.proto == 1 { 0 } else { 129 } && b[1] == 0 {
+                        let id = word(&b[4..]);
+                        let dst = SocketAddr::new(f.dst, id);
+                        let src = SocketAddr::new(f.src, 0);
+                        for &socket in self
+                            .ports
+                            .get(&(Kind::Ping(f.proto), id))
+                            .into_iter()
+                            .flatten()
+                        {
+                            let s = self.sockets.get_mut(&socket).unwrap();
+                            if !s.read_closed
+                                && s.peer.is_none_or(|a| a.ip() == f.src)
+                                && s.local
+                                    .is_some_and(|a| a.ip().is_unspecified() || a.ip() == f.dst)
+                                && s.enqueue(interface, f, src, dst, b)
+                            {
+                                self.requests.notify(socket);
+                                self.events.insert(socket);
+                            }
+                        }
+                    }
                 }
                 if b[0] == if f.proto == 1 { 8 } else { 128 }
                     && b[1] == 0
@@ -901,19 +1085,16 @@ impl Stack {
     }
 
     pub fn pop_packet(&mut self) -> Option<Vec<u8>> {
-        let full = self.out.len() == self.config.queue;
         let p = self.out.pop_front()?;
+        self.output_bytes -= p.len();
         #[cfg(feature = "metrics")]
         {
             self.metrics.tx_packets = self.metrics.tx_packets.saturating_add(1);
             self.metrics.tx_bytes = self.metrics.tx_bytes.saturating_add(p.len() as u64);
         }
-        if full {
-            for (&id, s) in &self.sockets {
-                if s.kind != Kind::Tcp {
-                    self.events.insert(id);
-                }
-            }
+        for id in core::mem::take(&mut self.blocked_writers) {
+            self.requests.notify(id);
+            self.events.insert(id);
         }
         Some(p)
     }

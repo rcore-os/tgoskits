@@ -48,7 +48,7 @@ impl TxNotificationState {
 
 #[derive(Default)]
 pub(crate) struct QueueStartState {
-    pub(crate) bases: [(u64, u64); 2],
+    pub(crate) bases: [(Option<u64>, u64); 2],
     pub(crate) rss: bool,
     pub(crate) rx_ready: u8,
     pub(crate) shutdown: Option<bool>,
@@ -316,10 +316,7 @@ impl IRxQueue for Rtl8125RxQueue {
                 was_ready
             };
             if !was_ready {
-                let last_opts1 = self
-                    .desc
-                    .read_cpu(QUEUE_SIZE - 1)
-                    .map_or(0, |desc| desc.opts1);
+                let last_opts1 = self.desc.status(QUEUE_SIZE - 1).unwrap_or(0);
                 info!(
                     "RTL8125 rx ring ready: submitted={}, last_desc_opts1={:#x}",
                     self.submitted, last_opts1
@@ -333,8 +330,8 @@ impl IRxQueue for Rtl8125RxQueue {
     fn reclaim(&mut self) -> Option<RxCompletion> {
         let idx = self.next_reclaim;
         self.buffers[idx].as_ref()?;
-        let desc = self.desc.read_cpu(idx)?;
-        if desc.is_owned_by_hw() {
+        let opts1 = self.desc.status(idx)?;
+        if opts1 & crate::descriptor::DESC_OWN != 0 {
             self.idle_polls = self.idle_polls.saturating_add(1);
             if self.idle_polls.saturating_sub(self.last_rx_rearm_idle)
                 >= RX_OVERFLOW_REARM_IDLE_POLLS
@@ -346,7 +343,7 @@ impl IRxQueue for Rtl8125RxQueue {
                 warn!(
                     "RTL8125 rx overflow rearm: idx={idx}, opts1={:#x}, submitted={}, \
                      reclaimed={}, status={status:?}",
-                    desc.opts1, self.submitted, self.reclaimed
+                    opts1, self.submitted, self.reclaimed
                 );
                 self.regs.write_interrupt_status(status.intr_status);
                 // Reapply the per-instance address policy under the shared
@@ -362,7 +359,7 @@ impl IRxQueue for Rtl8125RxQueue {
                 debug!(
                     "RTL8125 rx idle: idx={idx}, opts1={:#x}, submitted={}, reclaimed={}, \
                      status={:?}",
-                    desc.opts1, self.submitted, self.reclaimed, status,
+                    opts1, self.submitted, self.reclaimed, status,
                 );
             }
             return None;
@@ -451,7 +448,9 @@ pub(crate) fn try_start_queues(regs: Regs, dma_mask: u64, start: &QueueStart, fi
     if start.started || start.shutdown.is_some() || start.rx_ready != required {
         return;
     }
-    let (tx_base, rx_base) = start.bases[0];
+    let (Some(tx_base), rx_base) = start.bases[0] else {
+        return;
+    };
     wmb();
     regs.unlock_config();
     regs.write_tx_desc_base(tx_base);

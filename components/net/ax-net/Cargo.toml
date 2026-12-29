@@ -8,7 +8,7 @@ description = "Portable event-driven IP and transport stack"
 
 [features]
 default = ["full"]
-full = ["ipv4", "ipv6", "ethernet", "tcp", "udp", "raw", "icmp", "multicast", "fragmentation", "dhcpv4", "dns", "vlan", "metrics"]
+full = ["ipv4", "ipv6", "ethernet", "tcp", "udp", "raw", "icmp", "multicast", "fragmentation", "dhcpv4", "dns", "vlan", "metrics", "offload", "smp"]
 ipv4 = []
 ipv6 = []
 ethernet = []
@@ -22,6 +22,8 @@ dhcpv4 = ["ipv4", "udp", "dep:edge-dhcp"]
 dns = ["udp", "dep:domain"]
 vlan = ["ethernet"]
 metrics = []
+offload = ["tcp"]
+smp = ["tcp"]
 
 [dependencies]
 rand_chacha = { workspace = true, optional = true }

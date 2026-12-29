@@ -19,42 +19,9 @@
 use alloc::{string::String, vec::Vec};
 use core::net::Ipv4Addr;
 
+pub use ax_net::route::{InterfaceId, RouteInfo};
+
 use crate::{EthernetAddress, Ipv4Address, Ipv4Cidr};
-
-/// Stable network interface identifier.
-///
-/// The numeric value is also used as the Linux ifindex exposed by Starry.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct InterfaceId(u32);
-
-impl InterfaceId {
-    /// Stable interface identifier assigned to the loopback interface.
-    pub const LOOPBACK: Self = Self(1);
-
-    /// Creates an interface identifier from its raw numeric value.
-    pub const fn new(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    /// Returns the raw numeric identifier.
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// Convert to Linux ifindex (i32).
-    pub const fn to_linux_ifindex(self) -> i32 {
-        self.0 as i32
-    }
-
-    /// Create from Linux ifindex (i32), rejecting invalid values.
-    pub const fn from_linux_ifindex(ifindex: i32) -> Option<Self> {
-        if ifindex > 0 {
-            Some(Self(ifindex as u32))
-        } else {
-            None
-        }
-    }
-}
 
 /// Network interface kind.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -197,21 +164,6 @@ pub(crate) struct DnsServerEntry {
     pub metric: u32,
     /// Source used for priority and reporting decisions.
     pub source: DnsSource,
-}
-
-/// Public route snapshot.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct RouteInfo {
-    /// Destination prefix.
-    pub filter: crate::IpCidr,
-    /// Optional gateway/next hop.
-    pub via: Option<core::net::IpAddr>,
-    /// Egress interface.
-    pub interface_id: InterfaceId,
-    /// Source address selected by this route.
-    pub source: core::net::IpAddr,
-    /// Route metric; lower values are preferred.
-    pub metric: u32,
 }
 
 /// Ordinary socket interface binding.

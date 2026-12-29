@@ -1,30 +1,6 @@
 // SPDX-License-Identifier: MIT
 // An isolated TAP peer exercises rtnetlink, raw ingress and ARP egress.
-#define _GNU_SOURCE
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <net/if.h>
-#include <linux/capability.h>
-#include <linux/if_ether.h>
-#include <linux/if_packet.h>
-#include <linux/if_tun.h>
-#include <linux/rtnetlink.h>
-#include <poll.h>
-#include <sched.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-
-#define CHECK(x) do { if (!(x)) { \
-    fprintf(stderr, "link-control FAIL at %d: %s (%s)\n", __LINE__, #x, strerror(errno)); \
-    exit(1); \
-} } while (0)
+#include "control.h"
 
 static const char name[] = "tapprobe0";
 static const uint8_t ip[] = {192, 0, 2, 1};
@@ -32,12 +8,6 @@ static const uint8_t peer_ip[] = {192, 0, 2, 9};
 static const uint8_t peer_mac[] = {2, 0x45, 0x23, 0xab, 0xcd, 9};
 static uint8_t mac[6];
 static int index_tap;
-
-static void readable(int fd)
-{
-    struct pollfd p = {.fd = fd, .events = POLLIN};
-    CHECK(poll(&p, 1, 3000) == 1 && (p.revents & POLLIN));
-}
 
 static int link_record(struct nlmsghdr *h, int configured)
 {
@@ -47,18 +17,25 @@ static int link_record(struct nlmsghdr *h, int configured)
     const char *label = NULL;
     uint8_t address[6] = {0};
     uint32_t mtu = 0;
+    int qdisc = 0, txqlen = 0;
     for (struct rtattr *a = IFLA_RTA(link); RTA_OK(a, left); a = RTA_NEXT(a, left)) {
         if (a->rta_type == IFLA_IFNAME) {
             CHECK(memchr(RTA_DATA(a), 0, RTA_PAYLOAD(a)) != NULL);
             label = RTA_DATA(a);
         } else if (a->rta_type == IFLA_ADDRESS && RTA_PAYLOAD(a) == sizeof(address)) {
             memcpy(address, RTA_DATA(a), sizeof(address));
+        } else if (a->rta_type == IFLA_QDISC) {
+            CHECK(RTA_PAYLOAD(a) > 1 && ((char *)RTA_DATA(a))[RTA_PAYLOAD(a)-1] == 0);
+            qdisc = 1;
+        } else if (a->rta_type == IFLA_TXQLEN) {
+            CHECK(RTA_PAYLOAD(a) == sizeof(uint32_t));
+            txqlen = 1;
         } else if (a->rta_type == IFLA_MTU) {
             CHECK(RTA_PAYLOAD(a) == sizeof(mtu));
             memcpy(&mtu, RTA_DATA(a), sizeof(mtu));
         }
     }
-    CHECK(left == 0 && label != NULL);
+    CHECK(left == 0 && label != NULL && qdisc && txqlen);
     if (strcmp(label, name) != 0) {
         CHECK(strcmp(label, "lo") == 0);
         return 0;
@@ -97,6 +74,9 @@ static int addr_record(struct nlmsghdr *h)
 static void dump(int fd, int type, int expected, int configured)
 {
     static uint32_t seq;
+    struct sockaddr_nl owner;
+    socklen_t len = sizeof(owner);
+    CHECK(getsockname(fd, (void *)&owner, &len) == 0 && owner.nl_pid);
     struct {
         struct nlmsghdr h;
         union { struct ifinfomsg link; struct ifaddrmsg addr; } body;
@@ -120,6 +100,7 @@ static void dump(int fd, int type, int expected, int configured)
         CHECK(received > 0 && (size_t)received <= sizeof(bytes));
         unsigned left = received;
         for (struct nlmsghdr *h = (void *)bytes; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
+            CHECK(h->nlmsg_pid == owner.nl_pid);
             CHECK(h->nlmsg_seq == seq && (h->nlmsg_flags & NLM_F_MULTI));
             CHECK(!(h->nlmsg_flags & NLM_F_DUMP_INTR));
             CHECK(NLMSG_ALIGN(h->nlmsg_len) <= left);
@@ -163,12 +144,40 @@ static void check_packet_permission(void)
     CHECK(socket(AF_PACKET, SOCK_STREAM, 0) == -1 && errno == ESOCKTNOSUPPORT);
 }
 
-static void arp_exchange(int tap)
+static void check_arp(int expected)
+{
+    FILE *f = fopen("/proc/net/arp", "r");
+    char line[512], address[64], hw[64], mask[64], dev[64], extra;
+    unsigned type, flags;
+    CHECK(f && fgets(line, sizeof(line), f));
+    CHECK(strstr(line, "IP address") && strstr(line, "HW type") &&
+          strstr(line, "HW address") && strstr(line, "Device"));
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        CHECK(sscanf(line, "%63s %x %x %63s %63s %63s %c",
+                     address, &type, &flags, hw, mask, dev, &extra) == 6);
+        CHECK(!strcmp(dev, name));
+        if (strcmp(address, "192.0.2.9")) continue;
+        CHECK(type == 1 && (flags & 2) && !strcmp(hw, "02:45:23:ab:cd:09"));
+        ++found;
+    }
+    CHECK(!ferror(f) && fclose(f) == 0 && found == expected);
+}
+
+static void arp_exchange(int nl, int tap)
 {
     int packet = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP));
     struct sockaddr_ll bound = {.sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ARP),
                                 .sll_ifindex = index_tap};
     CHECK(packet >= 0 && bind(packet, (void *)&bound, sizeof(bound)) == 0);
+    check_message_faults(nl, packet);
+    int cooked = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_ARP));
+    CHECK(cooked >= 0 && bind(cooked, (void *)&bound, sizeof(bound)) == 0);
+    struct sockaddr_ll self;
+    socklen_t size = sizeof(self);
+    CHECK(getsockname(cooked, (void *)&self, &size) == 0);
+    CHECK(self.sll_ifindex == index_tap && self.sll_hatype == 1 && self.sll_halen == 6);
+    CHECK(!memcmp(self.sll_addr, mac, 6));
     uint8_t request[42] = {0};
     memset(request, 0xff, 6);
     memcpy(request + 6, peer_mac, 6);
@@ -187,6 +196,27 @@ static void arp_exchange(int tap)
     CHECK(from.sll_ifindex == index_tap && from.sll_protocol == htons(ETH_P_ARP));
     CHECK(from.sll_halen == 6 && memcmp(from.sll_addr, peer_mac, 6) == 0);
     CHECK(close(packet) == 0);
+    readable(cooked);
+    struct iovec vec[] = {{frame, sizeof(frame)}, {frame, sizeof(frame)}};
+    struct mmsghdr batch[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        batch[i].msg_hdr.msg_iov = &vec[i];
+        batch[i].msg_hdr.msg_iovlen = 1;
+    }
+    CHECK(recvmmsg(cooked, batch, 2, MSG_WAITFORONE, NULL) == 1);
+    CHECK(batch[0].msg_len == 28 && !memcmp(frame, request + 14, 28));
+    /* A cooked send must prepend exactly one Ethernet header. */
+    struct sockaddr_ll destination = bound;
+    destination.sll_halen = 6;
+    memset(destination.sll_addr, 0xff, 6);
+    uint8_t outbound[28];
+    memcpy(outbound, request + 14, 28);
+    memcpy(outbound + 8, mac, 6);
+    memcpy(outbound + 14, ip, 4);
+    memcpy(outbound + 24, peer_ip, 4);
+    CHECK(sendto(cooked, outbound, 28, 0, (void *)&destination, sizeof(destination)) == 28);
+    CHECK(close(cooked) == 0);
+    int sent = 0, replied = 0;
 
     /* Linux can send unrelated IPv6 neighbor discovery on a newly raised TAP. */
     for (int i = 0; i < 16; ++i) {
@@ -195,24 +225,64 @@ static void arp_exchange(int tap)
         CHECK(n >= 14);
         if (frame[12] != 8 || frame[13] != 6)
             continue;
-        CHECK(n >= 42 && !memcmp(frame, peer_mac, 6) && !memcmp(frame + 6, mac, 6));
+        CHECK(n >= 42 && !memcmp(frame + 6, mac, 6));
+        if (!memcmp(frame + 14, outbound, sizeof(outbound))) {
+            CHECK(!memcmp(frame, request, 6) && !sent);
+            sent = 1;
+            if (replied) return;
+            continue;
+        }
+        if (frame[21] != 2) continue;
+        CHECK(!memcmp(frame, peer_mac, 6) && !replied);
         CHECK(!memcmp(frame + 14, (uint8_t[]){0, 1, 8, 0, 6, 4, 0, 2}, 8));
         CHECK(!memcmp(frame + 22, mac, 6) && !memcmp(frame + 28, ip, 4));
         CHECK(!memcmp(frame + 32, peer_mac, 6) && !memcmp(frame + 38, peer_ip, 4));
-        return;
+        replied = 1;
+        if (sent) return;
     }
-    CHECK(0 && "missing ARP reply");
+    CHECK(0 && "missing ARP request or reply");
+}
+
+/* Exercise a socket obtained after unshare, distinct from inherited fds. */
+static int pass_route(int channel, int outgoing)
+{
+    char token = 'R';
+    struct iovec iov = {&token, 1};
+    _Alignas(struct cmsghdr) char bytes[CMSG_SPACE(sizeof(int))] = {0};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
+                         .msg_control = bytes, .msg_controllen = sizeof(bytes)};
+    if (outgoing >= 0) {
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &outgoing, sizeof(int));
+        CHECK(sendmsg(channel, &msg, 0) == 1);
+        return 0;
+    }
+    readable(channel);
+    CHECK(recvmsg(channel, &msg, 0) == 1 && !(msg.msg_flags & MSG_CTRUNC));
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    CHECK(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS);
+    CHECK(c->cmsg_len == CMSG_LEN(sizeof(int)));
+    int received;
+    memcpy(&received, CMSG_DATA(c), sizeof(int));
+    CHECK(received >= 0);
+    return received;
 }
 
 int main(void)
 {
+    alarm(30);
     CHECK(unshare(CLONE_NEWNET) == 0);
+    check_protocols();
     int nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
     struct sockaddr_nl local = {.nl_family = AF_NETLINK};
     CHECK(nl >= 0 && bind(nl, (void *)&local, sizeof(local)) == 0);
     dump(nl, RTM_GETLINK, 0, 0);
     int control = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(control >= 0);
+    check_ping(control);
     int tap = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
     struct ifreq ifr = {.ifr_name = "tapprobe0"};
     ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
@@ -239,8 +309,52 @@ int main(void)
     dump(nl, RTM_GETLINK, 1, 1);
     dump(nl, RTM_GETADDR, 1, 1);
     check_packet_permission();
-    arp_exchange(tap);
-    CHECK(close(tap) == 0);
+    check_arp(0);
+    arp_exchange(nl, tap);
+    check_arp(1);
+    check_routes(nl, index_tap, peer_ip);
+    int event = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+    CHECK(event >= 0);
+    int channel[2];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, channel) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(close(channel[0]) == 0);
+        CHECK(unshare(CLONE_NEWNET | CLONE_NEWUSER) == 0);
+        struct sockaddr_nl destination = {.nl_family = AF_NETLINK, .nl_pid = 1};
+        CHECK(sendto(event, "event", 5, 0, (void *)&destination, sizeof(destination)) == -1 && errno == EPERM);
+        check_protocols();
+        struct ifreq test = {.ifr_name = "tapprobe0"};
+        int ipv4 = socket(AF_INET, SOCK_DGRAM, 0);
+        CHECK(ipv4 >= 0 && ioctl(ipv4, SIOCGIFINDEX, &test) == -1 && errno == ENODEV);
+        CHECK(ioctl(control, SIOCGIFINDEX, &test) == 0 && test.ifr_ifindex == index_tap);
+        CHECK(close(ipv4) == 0);
+        int fresh = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        CHECK(fresh >= 0);
+        struct sockaddr_nl here = {.nl_family = AF_NETLINK};
+        CHECK(bind(fresh, (void *)&here, sizeof(here)) == 0);
+        dump(nl, RTM_GETLINK, 1, 1);
+        dump(nl, RTM_GETADDR, 1, 1);
+        int received = pass_route(channel[1], -1);
+        dump(received, RTM_GETLINK, 1, 1);
+        dump(received, RTM_GETADDR, 1, 1);
+        CHECK(close(received) == 0 && close(channel[1]) == 0);
+        dump(fresh, RTM_GETLINK, 0, 0);
+        dump(fresh, RTM_GETADDR, 0, 0);
+        check_arp(0);
+        CHECK(close(fresh) == 0);
+        _exit(0);
+    }
+    CHECK(close(channel[1]) == 0);
+    int other = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    CHECK(other >= 0 && bind(other, (void *)&local, sizeof(local)) == 0);
+    pass_route(channel[0], other);
+    CHECK(close(other) == 0 && close(channel[0]) == 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(close(event) == 0 && close(tap) == 0);
+    check_arp(0);
     dump(nl, RTM_GETLINK, 0, 0);
     dump(nl, RTM_GETADDR, 0, 0);
     CHECK(ioctl(control, SIOCGIFINDEX, &ifr) == -1 && errno == ENODEV);

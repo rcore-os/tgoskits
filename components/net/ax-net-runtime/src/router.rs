@@ -4,7 +4,7 @@ use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec::V
 use ax_sync::RawSpinRwLock;
 
 use crate::{
-    InterfaceId, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, RouteInfo,
+    InterfaceId, IpAddress, IpCidr, Ipv4Cidr,
     device::{ArpEntry, Device, NetDeviceError},
 };
 
@@ -33,241 +33,7 @@ pub struct NetDevStats {
     pub tx_dropped: u64,
 }
 
-#[derive(Debug)]
-pub struct Rule {
-    /// Destination prefix matched by this route.
-    pub filter: IpCidr,
-    /// Optional gateway. `None` means the destination is directly reachable.
-    pub via: Option<IpAddress>,
-    /// Index into `Router::devices`.
-    pub dev: usize,
-    /// Stable public interface id.
-    pub interface_id: InterfaceId,
-    /// Source address selected when this route is used.
-    pub src: IpAddress,
-    /// Route metric; lower values win for equal prefix lengths.
-    pub metric: u32,
-    /// Insertion order used as a stable tie-breaker.
-    pub order: u64,
-    automatic: bool,
-}
-
-impl Rule {
-    /// Creates a route rule before insertion order is assigned.
-    pub fn new(
-        filter: IpCidr,
-        via: Option<IpAddress>,
-        dev: usize,
-        interface_id: InterfaceId,
-        src: IpAddress,
-        metric: u32,
-    ) -> Self {
-        Self {
-            filter,
-            via,
-            dev,
-            interface_id,
-            src,
-            metric,
-            order: 0,
-            automatic: false,
-        }
-    }
-
-    fn to_info(&self) -> RouteInfo {
-        RouteInfo {
-            filter: self.filter,
-            via: self.via,
-            interface_id: self.interface_id,
-            source: self.src,
-            metric: self.metric,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct RouteDecision {
-    /// Selected router device index.
-    pub dev: usize,
-    /// Selected public interface id.
-    pub interface_id: InterfaceId,
-    /// Source address that should be used for this route.
-    pub source: IpAddress,
-    /// Next hop to pass to the device.
-    pub next_hop: IpAddress,
-    /// Metric of the selected route.
-    pub metric: u32,
-}
-
-/// Route table sorted by longest prefix, then metric, then insertion order.
-pub struct RouteTable {
-    rules: Vec<Rule>,
-    next_order: u64,
-}
-impl RouteTable {
-    /// Creates an empty route table.
-    pub fn new() -> Self {
-        Self {
-            rules: Vec::new(),
-            next_order: 0,
-        }
-    }
-
-    /// Adds one route and re-sorts according to lookup priority.
-    pub fn add_rule(&mut self, mut rule: Rule) {
-        rule.order = self.next_order;
-        self.next_order = self.next_order.saturating_add(1);
-        self.rules.push(rule);
-        self.sort_rules();
-    }
-
-    pub(crate) fn owns_ipv6(&self, addr: core::net::Ipv6Addr) -> bool {
-        self.rules.iter().any(|r| r.src == IpAddress::V6(addr))
-    }
-
-    fn replace_autoconf(
-        &mut self,
-        dev: usize,
-        id: InterfaceId,
-        metric: u32,
-        config: &crate::device::Ipv6Config,
-    ) {
-        use core::net::Ipv6Addr;
-        self.rules.retain(|r| r.dev != dev || !r.automatic);
-        let mut add = |prefix: Ipv6Addr, bits, via, source: Ipv6Addr| {
-            let mut rule = Rule::new(
-                IpCidr::Ipv6(prefix, bits),
-                via,
-                dev,
-                id,
-                source.into(),
-                metric,
-            );
-            rule.automatic = true;
-            self.add_rule(rule);
-        };
-        if let Some(local) = config.link_local {
-            add(local, 64, None, local);
-            add(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8, None, local);
-            for &address in &config.addresses {
-                add(address, 64, None, address);
-                if let Some(gateway) = config.router {
-                    add(Ipv6Addr::UNSPECIFIED, 0, Some(gateway.into()), address);
-                }
-            }
-        }
-    }
-
-    fn sort_rules(&mut self) {
-        self.rules.sort_by(|a, b| {
-            b.filter
-                .prefix_len()
-                .cmp(&a.filter.prefix_len())
-                .then_with(|| a.metric.cmp(&b.metric))
-                .then_with(|| a.order.cmp(&b.order))
-        });
-    }
-
-    /// Selects the best route to `dst` whose interface passes `is_usable`.
-    pub fn select_route_if(
-        &self,
-        dst: &IpAddress,
-        mut is_usable: impl FnMut(InterfaceId) -> bool,
-    ) -> Option<RouteDecision> {
-        self.select_rule(dst, |rule| is_usable(rule.interface_id))
-    }
-
-    /// Selects the best route to `dst` that preserves an already chosen source.
-    /// A loopback route owns every source in its configured local prefix.
-    pub fn select_route_for_source(
-        &self,
-        dst: &IpAddress,
-        source: &IpAddress,
-    ) -> Option<RouteDecision> {
-        let mut route = self.select_rule(dst, |rule| {
-            &rule.src == source
-                || (rule.interface_id == InterfaceId::LOOPBACK && rule.filter.contains_addr(source))
-        })?;
-        route.source = *source;
-        Some(route)
-    }
-
-    fn select_rule(
-        &self,
-        dst: &IpAddress,
-        mut accepts: impl FnMut(&Rule) -> bool,
-    ) -> Option<RouteDecision> {
-        let rule = self
-            .rules
-            .iter()
-            .find(|rule| rule.filter.contains_addr(dst) && accepts(rule))?;
-        Some(RouteDecision {
-            dev: rule.dev,
-            interface_id: rule.interface_id,
-            source: rule.src,
-            next_hop: rule.via.unwrap_or(*dst),
-            metric: rule.metric,
-        })
-    }
-
-    /// Returns public snapshots of IPv4 default routes.
-    pub fn default_routes(&self) -> Vec<RouteInfo> {
-        self.rules
-            .iter()
-            .filter(|rule| match rule.filter {
-                IpCidr::Ipv4(cidr) => {
-                    cidr.address() == Ipv4Address::UNSPECIFIED && cidr.prefix_len() == 0
-                }
-                _ => false,
-            })
-            .map(Rule::to_info)
-            .collect()
-    }
-
-    /// Removes the first route with this destination on one interface and,
-    /// when given, this gateway (`SIOCDELRT`). Returns whether one was removed.
-    pub fn remove_matching_rule(
-        &mut self,
-        filter: IpCidr,
-        via: Option<IpAddress>,
-        interface_id: InterfaceId,
-    ) -> bool {
-        let Some(index) = self.rules.iter().position(|rule| {
-            rule.interface_id == interface_id
-                && rule.filter == filter
-                && via.is_none_or(|via| rule.via == Some(via))
-        }) else {
-            return false;
-        };
-        self.rules.remove(index);
-        true
-    }
-
-    /// Removes IPv4 routes owned by one interface.
-    pub fn remove_ipv4_rules_for_interface(&mut self, interface_id: InterfaceId) {
-        self.rules.retain(|rule| {
-            !matches!(
-                rule.filter,
-                IpCidr::Ipv4(_) if rule.interface_id == interface_id
-            )
-        });
-    }
-
-    /// Atomically replaces IPv4 routes owned by one interface.
-    pub fn replace_ipv4_rules_for_interface(
-        &mut self,
-        interface_id: InterfaceId,
-        mut new_rules: Vec<Rule>,
-    ) {
-        self.remove_ipv4_rules_for_interface(interface_id);
-        for rule in &mut new_rules {
-            rule.order = self.next_order;
-            self.next_order = self.next_order.saturating_add(1);
-        }
-        self.rules.extend(new_rules);
-        self.sort_rules();
-    }
-}
+pub use ax_net::route::{RouteDecision, RouteTable, Rule};
 
 pub(crate) type SharedRouteTable = Arc<RawSpinRwLock<RouteTable>>;
 
@@ -390,7 +156,7 @@ impl Router {
     pub fn remove_device(&mut self, interface_id: InterfaceId) -> Option<usize> {
         let dev = self.device_index_for_interface_id(interface_id)?;
         self.devices[dev] = None;
-        self.table.write().rules.retain(|r| r.dev != dev);
+        self.table.write().remove_device(dev);
 
         Some(dev)
     }
@@ -448,28 +214,11 @@ impl Router {
             device.inner.set_ipv4_addr(address);
         }
 
-        let mut rules = Vec::new();
-        if let Some(address) = address {
-            rules.push(Rule::new(
-                address.into(),
-                None,
-                dev,
-                interface_id,
-                address.address().into(),
-                metric,
-            ));
-            if let Some(gateway) = gateway {
-                rules.push(Rule::new(
-                    Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0).into(),
-                    Some(gateway),
-                    dev,
-                    interface_id,
-                    address.address().into(),
-                    metric,
-                ));
-            }
-        }
-        rules
+        let gateway = gateway.and_then(|ip| match ip {
+            IpAddress::V4(ip) => Some(ip),
+            _ => None,
+        });
+        Rule::ipv4(dev, interface_id, metric, address, gateway)
     }
 
     pub fn send_frame(&mut self, id: InterfaceId, frame: &[u8]) -> crate::NetResult<usize> {
@@ -488,9 +237,14 @@ impl Router {
     pub fn set_ipv6_metric(&mut self, dev: usize, metric: u32) {
         if let Some(Some(d)) = self.devices.get_mut(dev) {
             d.ipv6_metric = metric;
-            self.table
-                .write()
-                .replace_autoconf(dev, d.interface_id, metric, &d.ipv6);
+            self.table.write().replace_autoconf(
+                dev,
+                d.interface_id,
+                metric,
+                d.ipv6.link_local,
+                &d.ipv6.addresses,
+                d.ipv6.router,
+            );
         }
     }
     pub fn poll(&mut self, now: u64, mut receive: impl FnMut(InterfaceId, &[u8])) -> bool {
@@ -520,7 +274,9 @@ impl Router {
                     dev,
                     device.interface_id,
                     device.ipv6_metric,
-                    config,
+                    config.link_local,
+                    &config.addresses,
+                    config.router,
                 );
                 device.ipv6.link_local = config.link_local;
                 device.ipv6.router = config.router;

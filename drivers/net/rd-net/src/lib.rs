@@ -186,11 +186,9 @@ pub struct PreparedNetPollGroup {
     /// Stable driver group identifier.
     pub id: NetPollGroupId,
     /// Exclusive TX queue.
-    pub tx: TxQueue,
+    pub tx: Option<(TxQueue, NetBufferPool)>,
     /// Exclusive RX queue.
-    pub rx: RxQueue,
-    /// TX allocation pool used by the protocol owner.
-    pub tx_pool: NetBufferPool,
+    pub rx: Option<RxQueue>,
     /// Task-context mask/rearm endpoint.
     pub irq_control: Box<dyn NetPollIrqControl>,
     /// Optional one-shot initialization executed by the fixed owner CPU.
@@ -229,18 +227,21 @@ pub fn prepare_device(
 
     let mut pools = Vec::with_capacity(parts.poll_groups.len());
     for group in &parts.poll_groups {
-        let tx_config = group.queues.tx.config();
-        let rx_config = group.queues.rx.config();
-        let tx_pool = match make_pool(&device_dma, tx_config, DmaDirection::ToDevice) {
-            Ok(pool) => pool,
-            Err(error) => {
-                core::mem::forget(parts);
-                return Err(error);
-            }
-        };
-        let rx_pool = match make_pool(&device_dma, rx_config, DmaDirection::FromDevice) {
-            Ok(pool) => pool,
-            Err(error) => {
+        let tx_pool = group
+            .queues
+            .tx
+            .as_ref()
+            .map(|q| make_pool(&device_dma, q.config(), DmaDirection::ToDevice))
+            .transpose();
+        let rx_pool = group
+            .queues
+            .rx
+            .as_ref()
+            .map(|q| make_pool(&device_dma, q.config(), DmaDirection::FromDevice))
+            .transpose();
+        let (tx_pool, rx_pool) = match (tx_pool, rx_pool) {
+            (Ok(tx), Ok(rx)) => (tx, rx),
+            (Err(error), _) | (_, Err(error)) => {
                 core::mem::forget(parts);
                 return Err(error);
             }
@@ -259,9 +260,16 @@ pub fn prepare_device(
     for (group, (tx_pool, rx_pool)) in raw_poll_groups.into_iter().zip(pools) {
         poll_groups.push(PreparedNetPollGroup {
             id: group.id,
-            tx: TxQueue::new(group.queues.tx),
-            rx: RxQueue::new(group.queues.rx, rx_pool),
-            tx_pool,
+            tx: group
+                .queues
+                .tx
+                .zip(tx_pool)
+                .map(|(q, pool)| (TxQueue::new(q), pool)),
+            rx: group
+                .queues
+                .rx
+                .zip(rx_pool)
+                .map(|(q, pool)| RxQueue::new(q, pool)),
             irq_control: group.irq_control,
             owner_startup: group.owner_startup,
             irq_endpoints: group.irq_endpoints,
@@ -282,19 +290,31 @@ fn validate_parts(parts: &NetDeviceParts) -> Result<(), NetError> {
     }
 
     let mut group_ids = BTreeSet::new();
-    let mut queue_ids = BTreeSet::new();
+    let mut tx_ids = BTreeSet::new();
+    let mut rx_ids = BTreeSet::new();
     for group in &parts.poll_groups {
-        if !group_ids.insert(group.id) || group.irq_endpoints.is_empty() {
-            return Err(NetError::InvalidParts);
-        }
-        if !queue_ids.insert((true, group.queues.tx.id()))
-            || !queue_ids.insert((false, group.queues.rx.id()))
+        if !group_ids.insert(group.id)
+            || group.irq_endpoints.is_empty()
+            || (group.queues.tx.is_none() && group.queues.rx.is_none())
         {
             return Err(NetError::InvalidParts);
         }
-        if group.queues.tx.config().ring_size < 2 || group.queues.rx.config().ring_size < 2 {
+        if group
+            .queues
+            .tx
+            .as_ref()
+            .is_some_and(|q| !tx_ids.insert(q.id()) || q.config().ring_size < 2)
+            || group
+                .queues
+                .rx
+                .as_ref()
+                .is_some_and(|q| !rx_ids.insert(q.id()) || q.config().ring_size < 2)
+        {
             return Err(NetError::InvalidParts);
         }
+    }
+    if tx_ids.is_empty() || rx_ids.is_empty() {
+        return Err(NetError::InvalidParts);
     }
     Ok(())
 }

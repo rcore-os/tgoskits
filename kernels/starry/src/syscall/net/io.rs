@@ -10,8 +10,8 @@ use ax_time::monotonic_time;
 use linux_raw_sys::{
     general::{timespec, timeval},
     net::{
-        IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_TCLASS, MSG_CMSG_CLOEXEC, MSG_CTRUNC,
-        MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SCM_TIMESTAMP, SOL_SOCKET,
+        IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_PKTINFO, IPV6_HOPLIMIT, IPV6_TCLASS, MSG_CMSG_CLOEXEC, MSG_CTRUNC,
+        MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SCM_TIMESTAMP, SOL_SOCKET,
         cmsghdr, mmsghdr, msghdr, sockaddr, socklen_t, ucred,
     },
 };
@@ -60,6 +60,14 @@ struct SendControl {
     messages: Vec<CMsgData>,
     credentials: Option<UnixCredentials>,
     ipv4_packet_info: Option<Ipv4SendPacketInfo>,
+    ipv6_packet_info: Option<ax_net_runtime::options::Ipv6PacketInfo>,
+    ipv6_hop_limit:Option<u8>,
+}
+
+impl SendControl {
+    fn has_ipv6_control(&self)->bool{
+        self.ipv6_packet_info.is_some() || self.ipv6_hop_limit.is_some()
+    }
 }
 
 // Linux in_pktinfo has a native 32-bit interface index followed by two
@@ -122,6 +130,19 @@ fn parse_send_cmsgs(
             control.credentials = Some(parse_unix_credentials(current, &body)?);
         } else if hdr.cmsg_level as u32 == PROTO_IP && hdr.cmsg_type as u32 == IP_PKTINFO {
             control.ipv4_packet_info = Some(parse_ipv4_packet_info(&body)?);
+        } else if hdr.cmsg_level as u32==IPPROTO_IPV6 as u32 {
+            match hdr.cmsg_type as u32{
+                IPV6_PKTINFO=>control.ipv6_packet_info=Some(super::cmsg::ipv6_packet_info(&body)?),
+                IPV6_HOPLIMIT=>{
+                    let value=i32::from_ne_bytes(body.as_slice().try_into().map_err(|_|StarryError::InvalidInput)?);
+                    control.ipv6_hop_limit=match value {
+                        -1=>None,
+                        0..=255=>Some(value as u8),
+                        _=>return Err(StarryError::InvalidInput),
+                    };
+                }
+                _=>return Err(StarryError::InvalidInput),
+            }
         } else if let Some(message) = CMsg::parse(&hdr, &body)? {
             control.messages.push(Box::new(message) as CMsgData);
         }
@@ -141,7 +162,7 @@ fn send_impl(
     control: SendControl,
 ) -> StarryResult<isize> {
     if let Ok(packet) = PacketSocket::from_fd(fd) {
-        if control.credentials.is_some() || control.ipv4_packet_info.is_some() {
+        if control.credentials.is_some() || control.ipv4_packet_info.is_some() || control.has_ipv6_control() {
             return Err(StarryError::InvalidInput);
         }
         let destination = if addr.is_null() {
@@ -159,7 +180,7 @@ fn send_impl(
     }
 
     if let Ok(netlink) = NetlinkSocket::from_fd(fd) {
-        if control.credentials.is_some() || control.ipv4_packet_info.is_some() {
+        if control.credentials.is_some() || control.ipv4_packet_info.is_some() || control.has_ipv6_control() {
             return Err(StarryError::InvalidInput);
         }
         let sent = if addr.is_null() {
@@ -243,8 +264,18 @@ impl RecvNameCapacity {
 }
 
 struct RecvOutcome {
+    output_flags:u32,
     received: isize,
     name_len: Option<socklen_t>,
+}
+
+impl RecvOutcome {
+    fn message_flags(&self,truncated:bool,control_truncated:bool)->u32 {
+        let mut flags=self.output_flags;
+        if truncated {flags|=MSG_TRUNC;}
+        if control_truncated {flags|=MSG_CTRUNC;}
+        flags
+    }
 }
 
 /// A receive target resolved once per entry point.
@@ -309,6 +340,7 @@ fn recv_impl(
                 builder.finish();
             }
             return Ok(RecvOutcome {
+                output_flags:0,
                 received: recv as isize,
                 name_len,
             });
@@ -396,6 +428,7 @@ fn recv_impl(
                 None => *control_truncated_out = pktinfo || credentials.is_some(),
             }
             return Ok(RecvOutcome {
+                output_flags:0,
                 received: received.len as isize,
                 name_len,
             });
@@ -403,6 +436,9 @@ fn recv_impl(
         RecvTarget::Stream(socket) => socket,
     };
     let mut recv_flags = RecvFlags::empty();
+    if flags & MSG_ERRQUEUE != 0 && matches!(socket.ip_domain(),linux_raw_sys::net::AF_INET|linux_raw_sys::net::AF_INET6) {
+        recv_flags |= RecvFlags::ERRQUEUE | RecvFlags::DONTWAIT;
+    }
     if flags & MSG_PEEK != 0 {
         recv_flags |= RecvFlags::PEEK;
     }
@@ -490,6 +526,9 @@ fn recv_impl(
                                 Ok(1)
                             })?
                         }
+                        IpCmsg::ExtendedError(error)=>builder.push_extended_error(error)?,
+                        IpCmsg::Ipv6PacketInfo(info)=>builder.push_ipv6_packet_info(info)?,
+                        IpCmsg::Ipv6HopLimit(hops)=>builder.push_bytes(IPPROTO_IPV6 as u32,IPV6_HOPLIMIT,&i32::from(hops).to_ne_bytes())?,
                         IpCmsg::Ipv6TrafficClass(tclass) => builder.push_sized(
                             IPPROTO_IPV6 as u32,
                             IPV6_TCLASS,
@@ -550,6 +589,7 @@ fn recv_impl(
 
     debug!("sys_recv => recv: {recv}");
     Ok(RecvOutcome {
+        output_flags:if recv_flags.contains(RecvFlags::ERRQUEUE){MSG_ERRQUEUE}else{0},
         received: recv as isize,
         name_len,
     })
@@ -641,14 +681,7 @@ pub fn sys_recvmsg(
         header.msg_namelen = name_len as _;
     }
     // Linux: on success, set msg.msg_flags to indicate truncation etc.
-    let mut mf = 0;
-    if truncated {
-        mf |= MSG_TRUNC;
-    }
-    if control_truncated {
-        mf |= MSG_CTRUNC;
-    }
-    header.msg_flags = mf;
+    header.msg_flags=outcome.message_flags(truncated,control_truncated);
     write_recvmsg_outputs(current, msg, &header)?;
     Ok(outcome.received)
 }
@@ -815,8 +848,7 @@ pub fn sys_recvmmsg(
             if let Some(name_len) = outcome.name_len {
                 msg.msg_hdr.msg_namelen = name_len as _;
             }
-            msg.msg_hdr.msg_flags =
-                u32::from(truncated) * MSG_TRUNC + u32::from(control_truncated) * MSG_CTRUNC;
+            msg.msg_hdr.msg_flags=outcome.message_flags(truncated,control_truncated);
             let header_pointer = slot
                 .cast::<u8>()
                 .wrapping_add(core::mem::offset_of!(mmsghdr, msg_hdr))
@@ -878,6 +910,9 @@ fn send_socket(
     if control.credentials.is_some() && !socket.is_unix() {
         return Err(StarryError::InvalidInput);
     }
+    if control.has_ipv6_control() && socket.ip_domain()!=linux_raw_sys::net::AF_INET6 {
+        return Err(StarryError::InvalidInput);
+    }
     if control.ipv4_packet_info.is_some() && !socket.is_inet() {
         return Err(StarryError::InvalidInput);
     }
@@ -906,6 +941,8 @@ fn send_socket(
             cmsg: control.messages,
             sender_credentials: control.credentials.map(SendCredentials::Explicit),
             ipv4_packet_info: control.ipv4_packet_info,
+            ipv6_packet_info:control.ipv6_packet_info,
+            ipv6_hop_limit:control.ipv6_hop_limit,
         }),
     )?;
 
@@ -917,6 +954,7 @@ pub(crate) fn uring_send(
     socket: &Socket,
     sqe: &crate::file::io_uring::IoUringSqe,
     message: bool,
+    vectors: Option<IoVectorBuf<'_>>,
 ) -> StarryResult<isize> {
     let flags = sqe.rw_flags | MSG_DONTWAIT;
     if message {
@@ -926,7 +964,11 @@ pub(crate) fn uring_send(
         send_socket(
             current,
             socket,
-            IoVectorBuf::new(current, msg.msg_iov.cast(), msg.msg_iovlen)?.into_io(),
+            match vectors {
+                Some(vectors) => vectors,
+                None => IoVectorBuf::new(current, msg.msg_iov.cast(), msg.msg_iovlen)?,
+            }
+            .into_io(),
             flags,
             msg.msg_name.cast(),
             decode_msg_namelen(msg.msg_namelen)?,
@@ -952,6 +994,7 @@ pub(crate) fn uring_recv(
     message: bool,
     selected: Option<(u64, usize)>,
     multi: bool,
+    vectors: Option<IoVectorBuf<'_>>,
 ) -> StarryResult<isize> {
     let target = RecvTarget::Stream(socket.clone());
     let flags = sqe.rw_flags | MSG_DONTWAIT;
@@ -1033,7 +1076,11 @@ pub(crate) fn uring_recv(
         recv_impl(
             current,
             &target,
-            IoVectorBuf::new(current, header.msg_iov.cast(), header.msg_iovlen)?.into_io(),
+            match vectors {
+                Some(vectors) => vectors,
+                None => IoVectorBuf::new(current, header.msg_iov.cast(), header.msg_iovlen)?,
+            }
+            .into_io(),
             flags,
             name,
             control,
@@ -1042,8 +1089,7 @@ pub(crate) fn uring_recv(
         )?
     };
     header.msg_namelen = outcome.name_len.unwrap_or_default() as _;
-    header.msg_flags =
-        if truncated { MSG_TRUNC } else { 0 } | if control_truncated { MSG_CTRUNC } else { 0 };
+    header.msg_flags=outcome.message_flags(truncated,control_truncated);
     if multi && let Some((addr, len)) = selected {
         if outcome.received == 0 && socket.is_stream_socket() {
             return Ok(0);

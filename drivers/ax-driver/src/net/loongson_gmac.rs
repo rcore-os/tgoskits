@@ -631,12 +631,12 @@ impl NetDevice for GmacNet {
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID,
                 queues: NetQueuePairParts {
-                    tx: Box::new(GmacTxQueue {
+                    tx: Some(Box::new(GmacTxQueue {
                         inner: Arc::clone(&inner),
-                    }),
-                    rx: Box::new(GmacRxQueue {
+                    })),
+                    rx: Some(Box::new(GmacRxQueue {
                         inner: Arc::clone(&inner),
-                    }),
+                    })),
                 },
                 irq_control: Box::new(GmacIrqControl {
                     inner,

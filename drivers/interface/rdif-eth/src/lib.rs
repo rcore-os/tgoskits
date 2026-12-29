@@ -135,9 +135,16 @@ impl TxChecksumCapabilities {
     /// TCP segmentation and checksum generation for IPv4.
     pub const TSO_IPV4: Self = Self(1 << 4);
 
+    /// TCP segmentation and checksum generation for IPv6.
+    pub const TSO_IPV6: Self = Self(1 << 5);
+
     /// Returns whether this queue can segment TCP for this IP version.
     pub const fn supports_tso(self, network: TxNetworkProtocol) -> bool {
-        matches!(network, TxNetworkProtocol::Ipv4) && self.0 & Self::TSO_IPV4.0 != 0
+        let flag = match network {
+            TxNetworkProtocol::Ipv4 => Self::TSO_IPV4,
+            TxNetworkProtocol::Ipv6 => Self::TSO_IPV6,
+        };
+        self.0 & flag.0 != 0
     }
 
     /// Combines independent checksum capabilities.
@@ -372,6 +379,29 @@ impl NetPollGroupId {
     /// Returns the raw device-local identifier.
     pub const fn get(self) -> u16 {
         self.0
+    }
+}
+
+/// Independent receive and transmit queue counts. Zero is invalid for a
+/// complete Ethernet device, even when individual IRQ groups are one-way.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct NetQueueCounts {
+    /// Number of receive rings.
+    pub rx: u16,
+    /// Number of transmit rings.
+    pub tx: u16,
+}
+
+impl NetQueueCounts {
+    /// Negotiates each direction against a caller's budget and a device's
+    /// maximum. Drivers must also enforce any chip-specific combinations.
+    pub fn negotiate(self, maximum: Self) -> Result<Self, NetError> {
+        let rx = self.rx.min(maximum.rx);
+        let tx = self.tx.min(maximum.tx);
+        if rx == 0 || tx == 0 {
+            return Err(NetError::InvalidParts);
+        }
+        Ok(Self { rx, tx })
     }
 }
 
@@ -668,12 +698,13 @@ impl NetControlEndpoint for FixedNetControl {
     }
 }
 
-/// One RX/TX hardware queue pair moved to a poll group owner.
+/// Independent queue directions moved to one IRQ owner. A group owns at
+/// least one direction, and the complete device must offer both.
 pub struct NetQueuePairParts {
     /// Transmit queue.
-    pub tx: Box<dyn ITxQueue>,
+    pub tx: Option<Box<dyn ITxQueue>>,
     /// Receive queue.
-    pub rx: Box<dyn IRxQueue>,
+    pub rx: Option<Box<dyn IRxQueue>>,
 }
 
 /// All driver-owned parts sharing one IRQ mask/rearm domain.
@@ -1015,7 +1046,7 @@ impl TxSubmitOptions {
 
 /// Transmit queue interface.
 ///
-/// A driver moves one TX queue into each [`NetPollGroupParts`].
+/// A driver moves at most one TX queue into each [`NetPollGroupParts`].
 pub trait ITxQueue: Send + 'static {
     /// Queue identifier (unique within the device).
     fn id(&self) -> NetQueueId;
@@ -1069,7 +1100,7 @@ pub trait ITxQueue: Send + 'static {
 
 /// Receive queue interface.
 ///
-/// A driver moves one RX queue into each [`NetPollGroupParts`].
+/// A driver moves at most one RX queue into each [`NetPollGroupParts`].
 pub trait IRxQueue: Send + 'static {
     /// Queue identifier (unique within the device).
     fn id(&self) -> NetQueueId;

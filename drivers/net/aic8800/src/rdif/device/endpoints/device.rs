@@ -188,8 +188,8 @@ impl<H: CompletionIrqRearmHost + Send + 'static> NetDevice for AicRdifDevice<H> 
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID,
                 queues: NetQueuePairParts {
-                    tx: Box::new(tx),
-                    rx: Box::new(rx),
+                    tx: Some(Box::new(tx)),
+                    rx: Some(Box::new(rx)),
                 },
                 irq_control: Box::new(AicPollIrqControl::new(owner_receiver, progress_signal)),
                 owner_startup: Some(Box::new(AicOwnerStartup::new(

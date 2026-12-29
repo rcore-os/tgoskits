@@ -64,7 +64,7 @@ static struct sqe *sqes;
 #define LOAD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 
-static void submit(struct sqe entry)
+static void enqueue(struct sqe entry)
 {
     uint32_t *tail = WORD(sq, params.sq.tail);
     uint32_t pos = LOAD(tail);
@@ -72,6 +72,11 @@ static void submit(struct sqe entry)
     sqes[slot] = entry;
     WORD(sq, params.sq.array)[slot] = slot;
     STORE(tail, pos + 1);
+}
+
+static void submit(struct sqe entry)
+{
+    enqueue(entry);
     CHECK(syscall(SYS_io_uring_enter, ring, 1, 0, 0, NULL, 0) == 1);
 }
 
@@ -167,11 +172,172 @@ static void registered_ring(void)
     struct cqe ack = first.tag == 5 ? first : second;
     CHECK(cancelled.tag == 3 && cancelled.res == -ECANCELED && !(cancelled.flags & MORE));
     CHECK(ack.tag == 5 && ack.res == 0);
-    reg.addr = 0;
-    reg.entries = 0;
+    uint32_t status[10] = {8};
+    CHECK(syscall(SYS_io_uring_register, ring, 26, status, 1) == 0);
+    CHECK(status[1] == 1);
+    status[2] = 1;
+    CHECK(syscall(SYS_io_uring_register, ring, 26, status, 1) == -1 && errno == EINVAL);
     CHECK(syscall(SYS_io_uring_register, ring, 23, &reg, 1) == 0);
     CHECK(munmap(descs, 4096) == 0);
     CHECK(close(fd[0]) == 0 && close(fd[1]) == 0);
+}
+
+/* Raw SQEs for the contracts in liburing-2.15 test/link-timeout.c,
+ * test/timeout.c, test/accept.c and test/cq-overflow.c. */
+static void expect_pair(uint64_t tag, int result, uint64_t other, int second)
+{
+    struct cqe a = completion(), b = completion();
+    if (a.tag == other) {
+        struct cqe tmp = a;
+        a = b;
+        b = tmp;
+    }
+    CHECK(a.tag == tag && a.res == result && !(a.flags & MORE));
+    CHECK(b.tag == other && b.res == second && !(b.flags & MORE));
+}
+
+static void timeouts(void)
+{
+    int64_t ts[2] = { 0, 1000000 };
+    struct sqe timer = { .op = 11, .fd = -1, .addr = (uintptr_t)ts, .len = 1, .tag = 10 };
+    submit(timer);
+    struct cqe event = completion();
+    CHECK(event.tag == 10 && event.res == -ETIME && !event.flags);
+    ts[0] = 60;
+    timer.off = 1;
+    submit(timer);
+    submit((struct sqe){ .tag = 11 });
+    expect_pair(10, 0, 11, 0);
+    timer.off = 0;
+    submit(timer);
+    submit((struct sqe){ .op = 12, .fd = -1, .addr = 10, .tag = 12 });
+    expect_pair(10, -ECANCELED, 12, 0);
+
+    int64_t soon[2] = {0, 1000000};
+    submit(timer);
+    submit((struct sqe){ .op = 12, .fd = -1, .addr = 10, .tag = 14,
+                         .op_flags = 2, .off = (uintptr_t)soon });
+    CHECK(syscall(SYS_io_uring_enter, ring, 0, 2, 1, NULL, 0) == 0);
+    expect_pair(10, -ETIME, 14, 0);
+    int fd[2];
+    pair(fd);
+    char byte = 0;
+    struct sqe recv = { .op = RECV, .flags = 4, .fd = fd[0], .addr = (uintptr_t)&byte,
+                        .len = 1, .tag = 13 };
+    timer.op = 15;
+    ts[0] = 0;
+    enqueue(recv);
+    enqueue(timer);
+    CHECK(syscall(SYS_io_uring_enter, ring, 2, 0, 0, NULL, 0) == 2);
+    expect_pair(13, -ECANCELED, 10, -ETIME);
+    ts[0] = 60;
+    enqueue(recv);
+    enqueue(timer);
+    CHECK(syscall(SYS_io_uring_enter, ring, 2, 0, 0, NULL, 0) == 2);
+    submit((struct sqe){ .op = 12, .fd = -1, .addr = 10, .tag = 15,
+                         .op_flags = 16, .off = (uintptr_t)soon });
+    struct cqe updated = completion();
+    CHECK(updated.tag == 15 && updated.res == 0);
+    expect_pair(13, -ECANCELED, 10, -ETIME);
+    CHECK(send(fd[1], "Z", 1, 0) == 1);
+    enqueue(recv);
+    enqueue(timer);
+    CHECK(syscall(SYS_io_uring_enter, ring, 2, 0, 0, NULL, 0) == 2);
+    expect_pair(13, 1, 10, -ECANCELED);
+    CHECK(byte == 'Z');
+    CHECK(close(fd[0]) == 0 && close(fd[1]) == 0);
+}
+
+static void multishot_accept(void)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
+    };
+    socklen_t len = sizeof(addr);
+    CHECK(listener >= 0 && bind(listener, (struct sockaddr *)&addr, len) == 0);
+    CHECK(listen(listener, 4) == 0);
+    CHECK(getsockname(listener, (struct sockaddr *)&addr, &len) == 0);
+    submit((struct sqe){ .op = 13, .fd = listener, .priority = 1, .tag = 20 });
+    for (int i = 0; i < 2; ++i) {
+        int client = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(client >= 0 && connect(client, (struct sockaddr *)&addr, len) == 0);
+        struct cqe accepted = completion();
+        CHECK(accepted.tag == 20 && accepted.res >= 0 && (accepted.flags & MORE));
+        char first[2] = {0}, second[3] = {0};
+        struct iovec vectors[] = {{first, sizeof(first)}, {NULL, 0}, {second, sizeof(second)}};
+        struct msghdr msg = { .msg_iov = vectors, .msg_iovlen = 3 };
+        CHECK(send(client, "ABC", 3, 0) == 3);
+        submit((struct sqe){ .op = RECVMSG, .fd = accepted.res, .addr = (uintptr_t)&msg,
+                             .len = 1, .op_flags = MSG_WAITALL, .tag = 23 });
+        CHECK(LOAD(WORD(cq, params.cq.head)) == LOAD(WORD(cq, params.cq.tail)));
+        CHECK(send(client, "DE", 2, 0) == 2);
+        struct cqe full = completion();
+        CHECK(full.tag == 23 && full.res == 5);
+        CHECK(!memcmp(first, "AB", 2) && !memcmp(second, "CDE", 3));
+        CHECK(send(client, "XY", 2, 0) == 2);
+        char data[4] = {0};
+        submit((struct sqe){ .op = RECV, .fd = accepted.res, .addr = (uintptr_t)data,
+                             .len = 4, .op_flags = MSG_WAITALL, .tag = 21 });
+        CHECK(shutdown(client, SHUT_WR) == 0);
+        struct cqe partial = completion();
+        CHECK(partial.tag == 21 && partial.res == 2 && !memcmp(data, "XY", 2));
+        CHECK(close(client) == 0 && close(accepted.res) == 0);
+    }
+    submit((struct sqe){ .op = CANCEL, .fd = listener, .op_flags = 2, .tag = 22 });
+    expect_pair(20, -ECANCELED, 22, 0);
+    CHECK(close(listener) == 0);
+}
+
+static void remap_group(void)
+{
+    struct registration reg = { .entries = 2, .group = 42, .flags = 1 };
+    struct registration unreg = { .group = 42 };
+    off_t offset = 0x80000000ULL | (42ULL << 16);
+    CHECK(syscall(SYS_io_uring_register, ring, 22, &reg, 1) == 0);
+    struct buffer *old = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, offset);
+    CHECK(old != MAP_FAILED);
+    CHECK(syscall(SYS_io_uring_register, ring, 22, &reg, 1) == -1 && errno == EEXIST);
+    CHECK(syscall(SYS_io_uring_register, ring, 23, &unreg, 1) == 0);
+    CHECK(syscall(SYS_io_uring_register, ring, 22, &reg, 1) == 0);
+    struct buffer *fresh = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, offset);
+    CHECK(fresh != MAP_FAILED);
+    STORE(&old->tail, 1);
+    CHECK(LOAD(&fresh->tail) == 0);
+    int fd[2];
+    pair(fd);
+    char byte = 0;
+    *fresh = (struct buffer){ .addr = (uintptr_t)&byte, .len = 1, .id = 33 };
+    STORE(&fresh->tail, 1);
+    CHECK(send(fd[1], "M", 1, 0) == 1);
+    submit((struct sqe){ .op = RECV, .fd = fd[0], .flags = SELECT_BUFFER, .group = 42, .tag = 53 });
+    struct cqe event = completion();
+    CHECK(event.tag == 53 && event.res == 1 && byte == 'M');
+    CHECK((event.flags & BUFFER) && (event.flags >> 16) == 33);
+    CHECK(syscall(SYS_io_uring_register, ring, 23, &unreg, 1) == 0);
+    CHECK(munmap(old, 4096) == 0 && munmap(fresh, 4096) == 0);
+    CHECK(close(fd[0]) == 0 && close(fd[1]) == 0);
+}
+
+static void overflow(void)
+{
+    int64_t ts[2] = {60, 0};
+    submit((struct sqe){ .op = 11, .fd = -1, .addr = (uintptr_t)ts, .len = 1, .tag = 54 });
+    for (unsigned i = 0; i <= params.cq_entries; ++i)
+        submit((struct sqe){ .tag = 100 + i });
+    CHECK(LOAD(WORD(sq, params.sq.word4)) & 2);
+    submit((struct sqe){ .op = CANCEL, .fd = -1, .addr = 54, .tag = 55 });
+    for (unsigned i = 0; i < params.cq_entries; ++i) {
+        struct cqe event = completion();
+        CHECK(event.tag == 100 + i && event.res == 0);
+    }
+    CHECK(syscall(SYS_io_uring_enter, ring, 0, 0, 1, NULL, 0) == 0);
+    struct cqe last = completion();
+    CHECK(last.tag == 100 + params.cq_entries && last.res == 0);
+    expect_pair(54, -ECANCELED, 55, 0);
+    CHECK(!(LOAD(WORD(sq, params.sq.word4)) & 2));
+    CHECK(LOAD(WORD(cq, params.cq.word4)) == 0);
+    CHECK(LOAD(WORD(cq, params.cq.head)) == LOAD(WORD(cq, params.cq.tail)));
 }
 
 int main(void)
@@ -187,6 +353,10 @@ int main(void)
     CHECK(sq != MAP_FAILED && cq != MAP_FAILED && sqes != MAP_FAILED);
     provided_buffers();
     registered_ring();
+    timeouts();
+    multishot_accept();
+    remap_group();
+    overflow();
     CHECK(munmap(sq, sq_bytes) == 0 && munmap(cq, cq_bytes) == 0);
     CHECK(munmap(sqes, entries_bytes) == 0 && close(ring) == 0);
     puts("uring-network PASS");

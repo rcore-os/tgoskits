@@ -2,7 +2,7 @@
 //! open socket, never the integer descriptor or a borrowed user pointer.
 use alloc::{
     collections::{BTreeMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 use core::sync::atomic::{Ordering, fence};
@@ -10,11 +10,14 @@ use core::sync::atomic::{Ordering, fence};
 use axpoll::IoEvents;
 use linux_raw_sys::net::{MSG_DONTWAIT, MSG_WAITALL};
 
-use super::{IoUringCqe, IoUringSqe};
+use super::{
+    IoUringCqe, IoUringSqe,
+    timeout::{LINK_TIMEOUT, TIMEOUT, TIMEOUT_REMOVE, Timer},
+};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{FileLike, Socket},
-    mm::{IoVec, VmPtr},
+    mm::{IoVec, IoVectorSnapshot, VmMutPtr, VmPtr},
     syscall,
     task::UserTaskRef,
 };
@@ -28,8 +31,22 @@ const SEND: u8 = 26;
 const RECV: u8 = 27;
 const PROVIDE: u8 = 31;
 const REMOVE: u8 = 32;
+pub(super) fn can_link_timeout(op: u8) -> bool {
+    matches!(op, SENDMSG | RECVMSG | CONNECT | ACCEPT | SEND | RECV)
+}
 pub(crate) const OPS: &[u8] = &[
-    SENDMSG, RECVMSG, ACCEPT, CANCEL, CONNECT, SEND, RECV, PROVIDE, REMOVE,
+    TIMEOUT,
+    TIMEOUT_REMOVE,
+    LINK_TIMEOUT,
+    SENDMSG,
+    RECVMSG,
+    ACCEPT,
+    CANCEL,
+    CONNECT,
+    SEND,
+    RECV,
+    PROVIDE,
+    REMOVE,
 ];
 
 const SELECT: u8 = 1 << 5;
@@ -56,9 +73,60 @@ struct Registration {
     reserved: [u64; 3],
 }
 
+enum Storage {
+    User(u64),
+    Mapped(Arc<super::RingMemory>),
+}
+
+impl Storage {
+    fn tail(&self, current: &UserTaskRef) -> StarryResult<u16> {
+        match self {
+            Self::User(addr) => Ok(((*addr + 14) as *const u16).vm_read(current)?),
+            Self::Mapped(pages) => {
+                // SAFETY: tail occupies the aligned last halfword of the first
+                // 16-byte descriptor. The mapping owner keeps it allocated.
+                Ok(
+                    unsafe { core::sync::atomic::AtomicU16::from_ptr(pages.ptr(14)) }
+                        .load(Ordering::Acquire),
+                )
+            }
+        }
+    }
+
+    fn read(&self, current: &UserTaskRef, index: u16) -> StarryResult<Buffer> {
+        match self {
+            Self::User(addr) => Ok((*addr as *const Buffer)
+                .wrapping_add(usize::from(index))
+                .vm_read(current)?),
+            Self::Mapped(pages) => {
+                // The masked index names a whole entry in this allocation.
+                // Use integer fields only. The tail is concurrently published
+                // by the producer and never read as part of the descriptor.
+                let offset = usize::from(index) * 16;
+                // SAFETY: the allocation is page-aligned, each field aligned
+                // and live while this Arc is held. All bit patterns are valid.
+                unsafe {
+                    Ok(Buffer {
+                        addr: core::sync::atomic::AtomicU64::from_ptr(pages.ptr(offset))
+                            .load(Ordering::Relaxed),
+                        len: pages.read_u32(offset + 8),
+                        id: core::sync::atomic::AtomicU16::from_ptr(pages.ptr(offset + 12))
+                            .load(Ordering::Relaxed),
+                        reserved: 0,
+                    })
+                }
+            }
+        }
+    }
+}
+
 enum Group {
     Queue(VecDeque<Buffer>),
-    Ring { addr: u64, entries: u16, head: u16 },
+    Ring {
+        storage: Storage,
+        entries: u16,
+        head: u16,
+    },
 }
 
 impl Group {
@@ -66,11 +134,11 @@ impl Group {
         match self {
             Self::Queue(queue) => queue.front().copied().ok_or(Errno::ENOBUFS.into()),
             Self::Ring {
-                addr,
+                storage,
                 entries,
                 head,
             } => {
-                let tail = ((*addr + 14) as *const u16).vm_read(current)?;
+                let tail = storage.tail(current)?;
                 if tail == *head {
                     return Err(Errno::ENOBUFS.into());
                 }
@@ -80,9 +148,7 @@ impl Group {
                 // Pair with the producer's release publication of tail.
                 fence(Ordering::Acquire);
                 let index = *head & (*entries - 1);
-                Ok((*addr as *const Buffer)
-                    .wrapping_add(index as usize)
-                    .vm_read(current)?)
+                storage.read(current, index)
             }
         }
     }
@@ -103,11 +169,27 @@ pub(super) struct Request {
     pub registrar: Option<axpoll::PollRegistrar<axpoll::SharedObserver>>,
     sqe: IoUringSqe,
     started: bool,
+    transferred: i32,
+    vectors: Option<IoVectorSnapshot>,
+    timer: Option<Timer>,
 }
 
 impl Request {
+    fn cancelled(&self) -> IoUringCqe {
+        IoUringCqe {
+            user_data: self.sqe.user_data,
+            res: if self.transferred > 0 {
+                self.transferred
+            } else {
+                -Errno::ECANCELED.into_raw()
+            },
+            flags: 0,
+        }
+    }
+
     pub fn events(&self) -> IoEvents {
         let direction = match self.sqe.opcode {
+            RECV | RECVMSG if self.sqe.rw_flags & linux_raw_sys::net::MSG_ERRQUEUE != 0 => IoEvents::empty(),
             ACCEPT | RECV | RECVMSG => IoEvents::IN,
             _ => IoEvents::OUT,
         };
@@ -124,10 +206,17 @@ impl Request {
 
     fn run(&mut self, current: &UserTaskRef, selected: Option<Buffer>) -> StarryResult<isize> {
         let s = &self.sqe;
+        let vectors = self
+            .vectors
+            .as_ref()
+            .map(|v| v.resume(current, self.transferred as usize))
+            .transpose()?;
         match s.opcode {
             CONNECT => syscall::uring_connect(current, &self.socket, s, &mut self.started),
             ACCEPT => syscall::uring_accept(current, &self.socket, s),
-            SEND | SENDMSG => syscall::uring_send(current, &self.socket, s, s.opcode == SENDMSG),
+            SEND | SENDMSG => {
+                syscall::uring_send(current, &self.socket, s, s.opcode == SENDMSG, vectors)
+            }
             RECV | RECVMSG => syscall::uring_recv(
                 current,
                 &self.socket,
@@ -135,6 +224,7 @@ impl Request {
                 s.opcode == RECVMSG,
                 selected.map(|b| (b.addr, b.len as usize)),
                 self.multi(),
+                vectors,
             ),
             _ => Err(StarryError::InvalidInput),
         }
@@ -143,25 +233,206 @@ impl Request {
 
 #[derive(Default)]
 pub(super) struct Network {
+    timers: VecDeque<Timer>,
+    pub timeout_count: u64,
     pub pending: VecDeque<Request>,
     pub deferred: VecDeque<IoUringCqe>,
+    mapped: Vec<Weak<super::RingMemory>>,
     groups: BTreeMap<u16, Group>,
     fixed: Vec<(u64, u64)>,
 }
 
 impl Network {
-    pub fn cancel_owner(&mut self, current: &UserTaskRef) {
-        self.pending.retain(|req| {
-            if req.owner != current.downgrade() {
+    pub fn new(entries: usize, cq_entries: usize) -> StarryResult<Self> {
+        let mut state = Self::default();
+        // Stop new submissions at cq_entries deferred CQEs. All existing
+        // requests may still terminate (including their linked timers),
+        // and the current submission can publish a pair or a cancel ACK.
+        state
+            .deferred
+            .try_reserve_exact(cq_entries + 2 * entries + 2)
+            .map_err(|_| StarryError::NoMemory)?;
+        Ok(state)
+    }
+
+    pub fn idle(&self) -> bool {
+        self.timers.is_empty() && self.pending.is_empty() && self.deferred.is_empty()
+    }
+
+    pub fn post(&mut self, cqe: IoUringCqe) {
+        for timer in &mut self.timers {
+            if let Some(count) = &mut timer.remaining {
+                *count = count.saturating_sub(1);
+            }
+        }
+        self.deferred.push_back(cqe);
+    }
+
+    pub fn expire(&mut self) {
+        self.timers.retain(|timer| {
+            if timer.remaining == Some(0) {
+                self.deferred.push_back(IoUringCqe {
+                    user_data: timer.tag,
+                    res: 0,
+                    flags: 0,
+                });
+            } else if timer.expired() {
+                self.timeout_count = self.timeout_count.wrapping_add(1);
+                self.deferred.push_back(timer.completion(Errno::ETIME));
+            } else {
                 return true;
             }
-            self.deferred.push_back(IoUringCqe {
-                user_data: req.sqe.user_data,
-                res: -Errno::ECANCELED.into_raw(),
-                flags: 0,
-            });
             false
         });
+        self.pending.retain(|req| {
+            if let Some(timer) = &req.timer
+                && timer.expired()
+            {
+                self.deferred.push_back(req.cancelled());
+                self.deferred.push_back(timer.completion(Errno::ETIME));
+                return false;
+            }
+            true
+        });
+    }
+
+    pub fn cancel_owner(&mut self, current: &UserTaskRef) {
+        self.cancel_matching(
+            |req| req.owner == current.downgrade(),
+            |t| t.owner == current.downgrade(),
+            true,
+        );
+    }
+
+    fn cancel_matching(
+        &mut self,
+        matches: impl Fn(&Request) -> bool,
+        timer_matches: impl Fn(&Timer) -> bool,
+        all: bool,
+    ) -> i32 {
+        let mut count = 0;
+        self.pending.retain_mut(|req| {
+            if !all && count != 0 {
+                return true;
+            }
+            if matches(req) {
+                self.deferred.push_back(req.cancelled());
+                if let Some(t) = &req.timer {
+                    self.deferred.push_back(t.completion(Errno::ECANCELED));
+                }
+                count += 1;
+                return false;
+            }
+            if req.timer.as_ref().is_some_and(&timer_matches)
+                && let Some(t) = req.timer.take()
+            {
+                self.deferred.push_back(t.completion(Errno::ECANCELED));
+                count += 1;
+            }
+            true
+        });
+        self.timers.retain(|t| {
+            if (all || count == 0) && timer_matches(t) {
+                self.deferred.push_back(t.completion(Errno::ECANCELED));
+                count += 1;
+                return false;
+            }
+            true
+        });
+        count
+    }
+
+    fn cancel(&mut self, s: &IoUringSqe) -> StarryResult<i32> {
+        let flags = s.rw_flags;
+        let all = flags & 1 != 0;
+        let any = flags & 4 != 0;
+        let by_fd = flags & 2 != 0;
+        let by_op = flags & 32 != 0;
+        let by_tag = flags & 16 != 0 || !(by_fd || by_op);
+        if s.flags != 0
+            || flags & !55 != 0
+            || s.splice_fd_in != 0
+            || (s.opcode == CANCEL && s.off != 0)
+            || (by_op && s.len >= 65)
+            || (any && (by_fd || by_op))
+            || (s.opcode == TIMEOUT_REMOVE
+                && (flags != 0 || s.addr3 != 0 || s.pad2 != 0 || s.buf_index != 0 || s.len != 0))
+        {
+            return Err(StarryError::InvalidInput);
+        }
+        let fd = if by_fd {
+            Some(Socket::from_fd(s.fd)?)
+        } else {
+            None
+        };
+        let count = self.cancel_matching(
+            |req| {
+                s.opcode == CANCEL
+                    && (any
+                        || ((!by_tag || s.addr == req.sqe.user_data)
+                            && (!by_op || s.len == u32::from(req.sqe.opcode))
+                            && fd
+                                .as_ref()
+                                .is_none_or(|socket| Arc::ptr_eq(socket, &req.socket))))
+            },
+            |t| {
+                !by_fd
+                    && (any
+                        || ((!by_tag || t.tag == s.addr)
+                            && (!by_op || s.len == u32::from(t.opcode))))
+            },
+            all || any,
+        );
+        if all || any {
+            Ok(count)
+        } else if count == 0 {
+            Err(Errno::ENOENT.into())
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn map_buffers(&self, group: u16, len: u64) -> StarryResult<crate::mm::SharedMapping> {
+        let Some(Group::Ring {
+            storage: Storage::Mapped(pages),
+            ..
+        }) = self.groups.get(&group)
+        else {
+            return Err(StarryError::InvalidInput);
+        };
+        if len > pages.size as u64 {
+            return Err(StarryError::InvalidInput);
+        }
+        Ok(crate::mm::SharedMapping::linear(
+            pages.phys_range(),
+            Some(pages.clone()),
+            crate::mm::OffsetMode::Resolved,
+            false,
+        ))
+    }
+
+    fn allocate_ring(&mut self, bytes: usize) -> StarryResult<Storage> {
+        // Charge live VMAs even after unregister. Only this ring lock can
+        // create a new backing, and unmap can only reduce the live charge.
+        const MAX_MAPPED_BYTES: usize = 8 * 1024 * 1024;
+        let mut total = ax_memory_addr::align_up_4k(bytes);
+        self.mapped.retain(|weak| {
+            if let Some(pages) = weak.upgrade() {
+                total += pages.size;
+                true
+            } else {
+                false
+            }
+        });
+        if total > MAX_MAPPED_BYTES {
+            return Err(StarryError::NoMemory);
+        }
+        self.mapped
+            .try_reserve(1)
+            .map_err(|_| StarryError::NoMemory)?;
+        let pages = Arc::new(super::RingMemory::new(bytes)?);
+        self.mapped.push(Arc::downgrade(&pages));
+        Ok(Storage::Mapped(pages))
     }
 
     pub fn register(
@@ -203,42 +474,60 @@ impl Network {
                 }
                 self.fixed.clear();
             }
-            22 | 23 if count == 1 => {
+            26 if count == 1 && arg != 0 => {
+                let mut status = (arg as *const [u32; 10]).vm_read(current)?;
+                if status[2..].iter().any(|&word| word != 0) {
+                    return Err(StarryError::InvalidInput);
+                }
+                let group = u16::try_from(status[0]).map_err(|_| Errno::ENOENT)?;
+                let Group::Ring { head, .. } = self.groups.get(&group).ok_or(Errno::ENOENT)? else {
+                    return Err(StarryError::InvalidInput);
+                };
+                status[1] = u32::from(*head);
+                (arg as *mut [u32; 10]).vm_write(current, status)?;
+            }
+            22 | 23 if count == 1 && arg != 0 => {
                 let reg = (arg as *const Registration).vm_read(current)?;
-                if reg.reserved != [0; 3] || reg.flags != 0 {
+                if reg.reserved != [0; 3] || reg.flags > 1 || (op == 23 && reg.flags != 0) {
                     return Err(StarryError::InvalidInput);
                 }
                 if op == 22 {
                     if !reg.entries.is_power_of_two()
                         || reg.entries > 32768
-                        || reg.addr == 0
+                        || (reg.addr == 0) != (reg.flags == 1)
                         || !reg.addr.is_multiple_of(4096)
                         || reg.addr.checked_add(16 * reg.entries as u64).is_none()
                     {
                         return Err(StarryError::InvalidInput);
                     }
-                    crate::mm::prepare_user_read(
-                        current,
-                        reg.addr as usize,
-                        reg.entries as usize * 16,
-                    )?;
-                    if self.groups.contains_key(&reg.group) {
+                    if self
+                        .groups
+                        .get(&reg.group)
+                        .is_some_and(|group| !matches!(group,Group::Queue(q) if q.is_empty()))
+                    {
                         return Err(Errno::EEXIST.into());
                     }
+                    let bytes = reg.entries as usize * 16;
+                    let storage = if reg.flags == 1 {
+                        self.allocate_ring(bytes)?
+                    } else {
+                        crate::mm::prepare_user_read(current, reg.addr as usize, bytes)?;
+                        Storage::User(reg.addr)
+                    };
                     self.groups.insert(
                         reg.group,
                         Group::Ring {
-                            addr: reg.addr,
+                            storage,
                             entries: reg.entries as u16,
                             head: 0,
                         },
                     );
                 } else {
-                    if reg.addr != 0 || reg.entries != 0 {
+                    if !matches!(
+                        self.groups.get(&reg.group).ok_or(Errno::ENOENT)?,
+                        Group::Ring { .. }
+                    ) {
                         return Err(StarryError::InvalidInput);
-                    }
-                    if !matches!(self.groups.get(&reg.group), Some(Group::Ring { .. })) {
-                        return Err(Errno::ENOENT.into());
                     }
                     self.groups.remove(&reg.group);
                 }
@@ -249,25 +538,38 @@ impl Network {
     }
 
     fn buffers(&mut self, s: &IoUringSqe) -> StarryResult<i32> {
-        if !(1..=65536).contains(&s.fd) || s.flags != 0 || s.rw_flags != 0 {
+        if s.flags != 0
+            || s.rw_flags != 0
+            || s.splice_fd_in != 0
+            || (s.opcode == REMOVE && (s.addr != 0 || s.len != 0 || s.off != 0))
+        {
+            return Err(StarryError::InvalidInput);
+        }
+        if !(1..=65536).contains(&s.fd) {
+            if s.opcode == PROVIDE {
+                return Err(Errno::E2BIG.into());
+            }
             return Err(StarryError::InvalidInput);
         }
         let n = s.fd as usize;
         if s.opcode == REMOVE {
-            let Some(Group::Queue(q)) = self.groups.get_mut(&s.buf_index) else {
-                return Err(Errno::ENOENT.into());
+            let Group::Queue(q) = self.groups.get_mut(&s.buf_index).ok_or(Errno::ENOENT)? else {
+                return Err(StarryError::InvalidInput);
             };
             let count = n.min(q.len());
             q.drain(..count);
-            if q.is_empty() {
-                self.groups.remove(&s.buf_index);
-            }
             return Ok(count as i32);
         }
-        if s.len == 0
-            || s.off > (65536 - n) as u64
-            || s.addr.checked_add(n as u64 * s.len as u64).is_none()
-        {
+        if s.len == 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        s.addr
+            .checked_add(n as u64 * u64::from(s.len))
+            .ok_or(Errno::EOVERFLOW)?;
+        if s.off > u64::from(u16::MAX) {
+            return Err(Errno::E2BIG.into());
+        }
+        if s.off > (65536 - n) as u64 {
             return Err(StarryError::InvalidInput);
         }
         let Group::Queue(q) = self
@@ -278,13 +580,13 @@ impl Network {
             return Err(StarryError::InvalidInput);
         };
         if q.len() + n > 65536 {
-            return Err(StarryError::NoMemory);
+            return Err(Errno::EOVERFLOW.into());
         }
         q.try_reserve(n).map_err(|_| StarryError::NoMemory)?;
         for i in 0..n {
             q.push_back(Buffer {
                 addr: s.addr + i as u64 * s.len as u64,
-                len: s.len,
+                len: s.len.min(0x7fff_f000),
                 id: (s.off + i as u64) as u16,
                 reserved: 0,
             });
@@ -297,6 +599,8 @@ impl Network {
         current: &UserTaskRef,
         s: IoUringSqe,
         limit: usize,
+        timer: Option<Timer>,
+        waker: impl FnOnce() -> core::task::Waker,
     ) -> StarryResult<Option<IoUringCqe>> {
         let complete = |res| {
             Some(IoUringCqe {
@@ -308,30 +612,32 @@ impl Network {
         if matches!(s.opcode, PROVIDE | REMOVE) {
             return Ok(complete(self.buffers(&s)?));
         }
-        if s.opcode == CANCEL {
-            if s.flags != 0 || s.rw_flags != 0 {
-                return Err(StarryError::InvalidInput);
-            }
-            let pos = self
-                .pending
-                .iter()
-                .position(|req| req.sqe.user_data == s.addr)
-                .ok_or(Errno::ENOENT)?;
-            self.pending.remove(pos);
-            self.deferred.push_back(IoUringCqe {
-                user_data: s.user_data,
-                res: 0,
-                flags: 0,
-            });
-            return Ok(Some(IoUringCqe {
-                user_data: s.addr,
-                res: -Errno::ECANCELED.into_raw(),
-                flags: 0,
-            }));
+        if s.opcode == TIMEOUT_REMOVE && s.rw_flags & (2 | 16) != 0 {
+            Timer::update(
+                current,
+                s,
+                self.timers
+                    .iter_mut()
+                    .chain(self.pending.iter_mut().filter_map(|r| r.timer.as_mut())),
+            )?;
+            return Ok(complete(0));
+        }
+        if matches!(s.opcode, CANCEL | TIMEOUT_REMOVE) {
+            return Ok(complete(self.cancel(&s)?));
+        }
+        if self.pending.len() + self.timers.len() >= limit {
+            return Err(Errno::EBUSY.into());
+        }
+        if s.opcode == TIMEOUT {
+            self.timers.push_back(Timer::new(current, s, waker())?);
+            return Ok(None);
+        }
+        if s.opcode == LINK_TIMEOUT {
+            return Err(StarryError::InvalidInput);
         }
         let recv = matches!(s.opcode, RECV | RECVMSG);
         let allowed = match s.opcode {
-            ACCEPT => 1,
+            ACCEPT => 7,
             RECV => 3 | FIXED,
             RECVMSG => 3,
             SEND => 1 | FIXED,
@@ -349,7 +655,7 @@ impl Network {
         {
             return Err(StarryError::InvalidInput);
         }
-        if s.ioprio & FIXED != 0 {
+        if s.opcode != ACCEPT && s.ioprio & FIXED != 0 {
             let &(start, end) = self.fixed.get(s.buf_index as usize).ok_or(Errno::EFAULT)?;
             if s.flags == SELECT
                 || s.addr < start
@@ -358,16 +664,42 @@ impl Network {
                 return Err(Errno::EFAULT.into());
             }
         }
-        if self.pending.len() >= limit {
-            return Err(Errno::EBUSY.into());
+
+        let mut s = s;
+        if matches!(s.opcode, SEND | RECV) {
+            s.len = s.len.min(0x7fff_f000);
         }
         let socket = Socket::from_fd(s.fd)?;
+        let vectors = if matches!(s.opcode, SENDMSG | RECVMSG)
+            && s.flags == 0
+            && s.rw_flags & MSG_WAITALL != 0
+            && socket.is_stream_socket()
+        {
+            // SAFETY: Linux msghdr contains integer and pointer fields only.
+            // Do not retain user pointers or references across suspension.
+            let header =
+                unsafe { (s.addr as *const linux_raw_sys::net::msghdr).vm_read_any(current)? };
+            if header.msg_controllen == 0 {
+                Some(IoVectorSnapshot::capture(
+                    current,
+                    header.msg_iov.cast(),
+                    header.msg_iovlen,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let request = Request {
+            vectors,
             socket,
             owner: current.downgrade(),
             registrar: None,
             sqe: s,
             started: false,
+            transferred: 0,
+            timer,
         };
         Ok(self.attempt(current, request))
     }
@@ -378,11 +710,10 @@ impl Network {
         // Cancellation by another thread remains possible through the ring.
         if req.owner != current.downgrade() {
             if matches!(req.owner.upgrade(), Ok(None)) {
-                return Some(IoUringCqe {
-                    user_data: s.user_data,
-                    res: -Errno::ECANCELED.into_raw(),
-                    flags: 0,
-                });
+                if let Some(timer) = &req.timer {
+                    self.deferred.push_back(timer.completion(Errno::ECANCELED));
+                }
+                return Some(req.cancelled());
             }
             self.pending.push_back(req);
             return None;
@@ -396,7 +727,7 @@ impl Network {
                 None
             };
             let bytes = req.run(current, selected)?;
-            if bytes == 0 && req.multi() && s.opcode != ACCEPT && req.socket.is_stream_socket() {
+            if bytes == 0 && matches!(s.opcode, RECV | RECVMSG) && req.socket.is_stream_socket() {
                 return Ok(0);
             }
             if let (Some(buf), Some(group)) = (selected, group.as_mut()) {
@@ -408,20 +739,54 @@ impl Network {
         let res = match result {
             Err(err)
                 if err.linux_errno() == Errno::EAGAIN
-                    && (s.opcode == ACCEPT || s.rw_flags & MSG_DONTWAIT == 0) =>
+                    && (if s.opcode == ACCEPT {
+                        s.ioprio & 2 == 0
+                    } else {
+                        s.rw_flags & MSG_DONTWAIT == 0
+                    }) =>
             {
                 self.pending.push_back(req);
                 return None;
             }
+            Err(_) if req.transferred > 0 => req.transferred,
             Err(err) => -err.linux_errno().into_raw(),
             Ok(n) => {
+                let remaining = match &req.vectors {
+                    Some(v) => v.len() - req.transferred as usize,
+                    None if matches!(s.opcode, SEND | RECV) => s.len as usize,
+                    None => 0,
+                };
+                if s.flags == 0
+                    && s.rw_flags & (MSG_WAITALL | MSG_DONTWAIT | linux_raw_sys::net::MSG_PEEK)
+                        == MSG_WAITALL
+                    && n > 0
+                    && n < remaining as isize
+                    && req.socket.is_stream_socket()
+                {
+                    req.transferred += n as i32;
+                    if req.vectors.is_none() {
+                        req.sqe.addr = req.sqe.addr.wrapping_add(n as u64);
+                        req.sqe.len -= n as u32;
+                    }
+                    self.pending.push_back(req);
+                    return None;
+                }
+                let total = req.transferred + n as i32;
                 if req.multi() && (s.opcode == ACCEPT || n > 0 || !req.socket.is_stream_socket()) {
                     flags |= MORE;
                     self.pending.push_back(req);
+                    return Some(IoUringCqe {
+                        user_data: s.user_data,
+                        res: total,
+                        flags,
+                    });
                 }
-                n as i32
+                total
             }
         };
+        if let Some(t) = req.timer {
+            self.deferred.push_back(t.completion(Errno::ECANCELED));
+        }
         Some(IoUringCqe {
             user_data: s.user_data,
             res,

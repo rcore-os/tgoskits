@@ -83,8 +83,13 @@ const FEATURE_VERSION_1: u64 = 1 << 32;
 const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
 const FEATURE_CSUM: u64 = 1;
 const FEATURE_HOST_TSO4: u64 = 1 << 11;
-const SUPPORTED_FEATURES: u64 =
-    FEATURE_MAC | FEATURE_VERSION_1 | FEATURE_ACCESS_PLATFORM | FEATURE_CSUM | FEATURE_HOST_TSO4;
+const FEATURE_HOST_TSO6: u64 = 1 << 12;
+const SUPPORTED_FEATURES: u64 = FEATURE_MAC
+    | FEATURE_VERSION_1
+    | FEATURE_ACCESS_PLATFORM
+    | FEATURE_CSUM
+    | FEATURE_HOST_TSO4
+    | FEATURE_HOST_TSO6;
 
 /// Guest page size the legacy MMIO layout expresses queue addresses in.
 const GUEST_PAGE_SIZE: usize = 0x1000;
@@ -220,7 +225,7 @@ fn begin_init_after_confirmed_reset(transport: &mut impl Transport) -> Result<u6
     let device_features = transport.read_device_features();
     let mut negotiated = device_features & SUPPORTED_FEATURES;
     if negotiated & FEATURE_CSUM == 0 {
-        negotiated &= !FEATURE_HOST_TSO4;
+        negotiated &= !(FEATURE_HOST_TSO4 | FEATURE_HOST_TSO6);
     }
     transport.write_driver_features(negotiated);
     transport
@@ -367,12 +372,12 @@ impl<T: Transport + Send + 'static> NetDevice for VirtioNet<T> {
             poll_groups: vec![NetPollGroupParts {
                 id: GROUP_ID0,
                 queues: NetQueuePairParts {
-                    tx: Box::new(TxQueue {
+                    tx: Some(Box::new(TxQueue {
                         cell: Arc::clone(&cell),
-                    }),
-                    rx: Box::new(RxQueue {
+                    })),
+                    rx: Some(Box::new(RxQueue {
                         cell: Arc::clone(&cell),
-                    }),
+                    })),
                 },
                 irq_control: Box::new(IrqControl {
                     cell: Arc::clone(&cell),
@@ -627,12 +632,16 @@ impl<T: Transport> NetInner<T> {
     fn tx_capabilities(&self) -> TxChecksumCapabilities {
         let features = self.backing.as_ref().map_or(0, |b| b.features);
         if features & FEATURE_CSUM == 0 {
-            TxChecksumCapabilities::NONE
-        } else if features & FEATURE_HOST_TSO4 != 0 {
-            TxChecksumCapabilities::TCP_UDP.union(TxChecksumCapabilities::TSO_IPV4)
-        } else {
-            TxChecksumCapabilities::TCP_UDP
+            return TxChecksumCapabilities::NONE;
         }
+        let mut caps = TxChecksumCapabilities::TCP_UDP;
+        if features & FEATURE_HOST_TSO4 != 0 {
+            caps = caps.union(TxChecksumCapabilities::TSO_IPV4);
+        }
+        if features & FEATURE_HOST_TSO6 != 0 {
+            caps = caps.union(TxChecksumCapabilities::TSO_IPV6);
+        }
+        caps
     }
 
     fn submit_tx(
@@ -998,15 +1007,14 @@ fn prepare_tx_header(
             return Err(NetError::NotSupported);
         }
         let hdr_len = start + usize::from(frame[start + 12] >> 4) * 4;
-        if features & FEATURE_HOST_TSO4 == 0
-            || c.network != TxNetworkProtocol::Ipv4
-            || mss == 0
-            || hdr_len < start + 20
-            || hdr_len >= frame.len()
-        {
+        let (feature, gso_type) = match c.network {
+            TxNetworkProtocol::Ipv4 => (FEATURE_HOST_TSO4, 1),
+            TxNetworkProtocol::Ipv6 => (FEATURE_HOST_TSO6, 4),
+        };
+        if features & feature == 0 || mss == 0 || hdr_len < start + 20 || hdr_len >= frame.len() {
             return Err(NetError::NotSupported);
         }
-        fields[1] = 1;
+        fields[1] = gso_type;
         fields[2..4].copy_from_slice(&(hdr_len as u16).to_le_bytes());
         fields[4..6].copy_from_slice(&mss.to_le_bytes());
     }
@@ -1034,9 +1042,8 @@ impl<T: Transport + Send + 'static> ITxQueue for TxQueue<T> {
 
     fn config(&self) -> QueueConfig {
         let mut config = NetInner::<T>::queue_config();
-        if self
-            .checksum_capabilities()
-            .supports_tso(TxNetworkProtocol::Ipv4)
+        let caps = self.checksum_capabilities();
+        if caps.supports_tso(TxNetworkProtocol::Ipv4) || caps.supports_tso(TxNetworkProtocol::Ipv6)
         {
             config.buf_size = 8192;
         }
@@ -1155,6 +1162,43 @@ impl<T: Transport + Send + 'static> NetPollIrqControl for IrqControl<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcpv6_segmentation_requires_its_own_feature_and_partial_checksum() {
+        let mut frame = [0_u8; 14 + 40 + 20 + 131];
+        frame[14] = 0x60;
+        frame[18..20].copy_from_slice(&151u16.to_be_bytes());
+        frame[20] = 6;
+        frame[37] = 1;
+        frame[53] = 2;
+        frame[66] = 0x50;
+        let mut options = TxSubmitOptions::deferred(Some(rd_net::TxChecksumOffload {
+            network: TxNetworkProtocol::Ipv6,
+            transport: TxTransportProtocol::Tcp,
+            transport_offset: 54,
+        }));
+        options.tso_mss = Some(128);
+        let mut fields = [0; HEADER_LEN_MAX];
+        assert!(
+            prepare_tx_header(
+                FEATURE_CSUM | FEATURE_HOST_TSO4,
+                options,
+                &mut frame,
+                &mut fields
+            )
+            .is_err()
+        );
+        prepare_tx_header(
+            FEATURE_CSUM | FEATURE_HOST_TSO6,
+            options,
+            &mut frame,
+            &mut fields,
+        )
+        .unwrap();
+        // NEEDS_CSUM, TCPv6, 74-byte headers, 128-byte MSS, checksum at 54+16.
+        assert_eq!(&fields[..10], &[1, 4, 74, 0, 128, 0, 54, 0, 16, 0]);
+        assert_eq!(frame[70..72], 160u16.to_be_bytes());
+    }
 
     /// A header the device writes when it offers no offload to the driver.
     const ZERO_HEADER: [u8; HEADER_PREFIX] = [0; HEADER_PREFIX];
