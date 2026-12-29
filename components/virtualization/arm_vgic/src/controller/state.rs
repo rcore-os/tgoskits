@@ -7,10 +7,11 @@ use super::{
     GicV3VcpuWake, SpiBacking, VcpuInterruptGuard, VcpuInterrupts,
 };
 use crate::{
-    CpuInterfaceState, GicVcpuId, IntId, InterruptState, ListRegisterBacking, ListRegisterFailure,
-    ListRegisterState, LpiId, PhysicalInterruptBinding, PhysicalIrqId, PpiId, QueuedDelivery,
-    RefillFailure, SpiId, TriggerMode, VgicError, VgicResult, cpu_interface::MAX_LIST_REGISTERS,
-    distributor::DistributorState, redistributor::lpi::LpiRecord,
+    CpuInterfaceSnapshot, GicVcpuId, IntId, InterruptState, ListRegisterBacking,
+    ListRegisterFailure, ListRegisterState, LpiId, PhysicalInterruptBinding, PhysicalIrqId, PpiId,
+    QueuedDelivery, RefillFailure, SpiId, TriggerMode, VgicError, VgicResult,
+    cpu_interface::MAX_LIST_REGISTERS, distributor::DistributorState,
+    redistributor::lpi::LpiRecord,
 };
 
 type DeliveryWake = (GicVcpuId, Arc<dyn GicV3VcpuWake>);
@@ -970,7 +971,7 @@ impl VcpuDelivery<'_> {
     pub(super) fn load(
         &mut self,
         levels: &[(PpiId, bool)],
-    ) -> Result<CpuInterfaceState, LoadPathFailure> {
+    ) -> Result<CpuInterfaceSnapshot, LoadPathFailure> {
         if self.state.phase != CpuInterfacePhase::Idle {
             return Err(LoadPathFailure::NativeState {
                 operation: "load CPU interface",
@@ -980,14 +981,14 @@ impl VcpuDelivery<'_> {
             });
         }
         self.state.set_ppi_levels(levels, false).0?;
-        let snapshot = self.refill()?;
+        let snapshot = self.refill_snapshot()?;
         self.state.phase = CpuInterfacePhase::Loaded;
         Ok(snapshot)
     }
 
-    pub(super) fn fold<const N: usize>(
+    pub(super) fn fold_snapshot<const N: usize>(
         &mut self,
-        saved: CpuInterfaceState,
+        observed: &mut CpuInterfaceSnapshot,
         levels: Option<[(PpiId, bool); N]>,
         retirements: &mut RetirementBatch,
     ) -> Result<(Result<(), LoadPathFailure>, [InterruptState; N]), LoadPathFailure> {
@@ -998,43 +999,58 @@ impl VcpuDelivery<'_> {
                 .0
                 .map_err(LoadPathFailure::from)
         });
-        self.merge(saved, retirements)?;
+        self.merge_snapshot(observed, retirements)?;
         let observations = levels.map_or([InterruptState::Inactive; N], |levels| {
             levels.map(|(ppi, _)| self.state.ppi_state(ppi))
         });
         Ok((samples, observations))
     }
 
-    pub(super) fn merge(
+    /// Merges a compact hardware observation into the canonical CPU interface.
+    pub(super) fn merge_snapshot(
         &mut self,
-        mut saved: CpuInterfaceState,
+        observed: &mut CpuInterfaceSnapshot,
         retirements: &mut RetirementBatch,
     ) -> Result<(), LoadPathFailure> {
-        let mut previous = [None; MAX_LIST_REGISTERS];
-        let mut current = [None; MAX_LIST_REGISTERS];
-        let count = saved.list_registers().len();
         let old = self.state.cpu_interface();
-        old.reconcile_withdrawn_pending(&mut saved)?;
-        previous[..count].copy_from_slice(old.list_registers());
-        current[..count].copy_from_slice(saved.list_registers());
-        self.state.replace_cpu_interface(saved);
-        for (index, (old, new)) in previous[..count].iter().zip(&current[..count]).enumerate() {
-            if let Some(old) = old {
-                if let Some(new) = new.filter(|new| new.intid() == old.intid()) {
-                    if new.backing() != old.backing() {
-                        return Err(LoadPathFailure::BackingChanged {
-                            intid: new.intid(),
-                            from: old.backing(),
-                            to: new.backing(),
-                        });
-                    }
-                } else {
-                    let delivery = QueuedDelivery::from_list_register(*old);
-                    retirements.push(self.retire(delivery, false)?);
-                }
+        let count = old.list_registers().len();
+        if observed.list_registers().len() != count {
+            return Err(LoadPathFailure::NativeState {
+                operation: "synchronize CPU interface",
+                vcpu: self.vcpu.raw(),
+                intid: None,
+                reason: "the backend changed the list register count",
+            });
+        }
+        old.reconcile_withdrawn_pending_snapshot(observed)?;
+        // Validate the whole bank before publishing it. A bad final slot must
+        // not retire an earlier interrupt or overwrite the saved interface.
+        for (prior, live) in old.list_registers().iter().zip(observed.list_registers()) {
+            if let (Some(prior), Some(live)) = (prior, live)
+                && prior.intid() == live.intid()
+                && prior.backing() != live.backing()
+            {
+                return Err(LoadPathFailure::BackingChanged {
+                    intid: live.intid(),
+                    from: prior.backing(),
+                    to: live.backing(),
+                });
             }
+        }
+        let mut previous = [None; MAX_LIST_REGISTERS];
+        previous[..count].copy_from_slice(old.list_registers());
+        self.state.cpu_interface_mut().apply_snapshot(observed);
+        for (index, old) in previous[..count].iter().enumerate() {
+            let new = observed.list_registers()[index];
+            if let Some(old) = old
+                && new.is_none_or(|new| new.intid() != old.intid())
+            {
+                let delivery = QueuedDelivery::from_list_register(*old);
+                retirements.push(self.retire(delivery, false)?);
+            }
+            // An unchanged LR can still have a new software route or priority.
             if let Some(new) = new {
-                self.fold_resident(index, *new, retirements)?;
+                self.fold_resident(index, new, retirements)?;
             }
         }
         let eoi_count = self.state.take_eoi_count();
@@ -1128,7 +1144,7 @@ impl VcpuDelivery<'_> {
         Ok(())
     }
 
-    pub(super) fn refill(&mut self) -> Result<CpuInterfaceState, LoadPathFailure> {
+    fn refill_core(&mut self) -> Result<(), LoadPathFailure> {
         #[cfg(feature = "rt-trace")]
         let started = self.trace.backend.trace_counter();
         let refill = self.state.refill_list_registers();
@@ -1150,7 +1166,12 @@ impl VcpuDelivery<'_> {
         for intid in refill.loaded() {
             self.mark_inflight(intid)?;
         }
-        Ok(self.state.cpu_interface().clone())
+        Ok(())
+    }
+
+    pub(super) fn refill_snapshot(&mut self) -> Result<CpuInterfaceSnapshot, LoadPathFailure> {
+        self.refill_core()?;
+        Ok(self.state.cpu_interface().snapshot())
     }
 
     pub(super) fn rollback_load(&mut self) -> Result<(), LoadPathFailure> {

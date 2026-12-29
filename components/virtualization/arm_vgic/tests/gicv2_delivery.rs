@@ -4,7 +4,7 @@ use std::{
 };
 
 use arm_vgic::{
-    ArmVgicConfig, CpuInterfaceState, GicAffinity, GicV3BackendError, GicV3VcpuWake, GicVcpuId,
+    ArmVgicConfig, CpuInterfaceSnapshot, GicAffinity, GicV3BackendError, GicV3VcpuWake, GicVcpuId,
     HostGicVersion, IntId, InterruptState, VgicBackend, VgicBackendCapabilities, VgicCore,
     VgicDeviceSet, VgicMmioRegion, VgicResult, VgicV2Config,
 };
@@ -40,7 +40,7 @@ const GIC_IDLE_RUNNING_PRIORITY: u64 = 0xff;
 
 #[derive(Default)]
 struct TestBackend {
-    interfaces: Mutex<BTreeMap<GicVcpuId, CpuInterfaceState>>,
+    interfaces: Mutex<BTreeMap<GicVcpuId, CpuInterfaceSnapshot>>,
     retired: Mutex<Vec<(GicVcpuId, IntId)>>,
 }
 
@@ -93,19 +93,19 @@ impl VgicBackend for TestBackend {
         VgicBackendCapabilities::new(HostGicVersion::V2, 4, 5, false)
     }
 
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &CpuInterfaceState,
+        state: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         self.interfaces.lock().unwrap().insert(vcpu, state.clone());
         Ok(())
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &mut CpuInterfaceState,
+        state: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         let interfaces = self.interfaces.lock().unwrap();
         let observed = &interfaces[&vcpu];

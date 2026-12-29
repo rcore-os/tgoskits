@@ -16,46 +16,15 @@ pub fn build_file_block_mapping_with_inode_num<B: BlockIo>(
     }
 
     if fs.superblock.has_extents() {
-        // Prefer extents and merge contiguous physical blocks into the same run.
+        // Finish encoding every run before replacing the inode's old mapping.
+        let extents = initialized_extents(data_blocks)?;
         inode.i_flags |= Ext4Inode::EXT4_EXTENTS_FL;
         inode.i_block = [0; 15];
         inode.write_extend_header();
 
-        let mut exts_vec: Vec<Ext4Extent> = Vec::new();
-
-        let mut run_start_lbn: u32 = 0;
-        let mut run_start_pblk = data_blocks[0].raw();
-        let mut run_len: u32 = 1;
-
-        for (idx, &pblk) in data_blocks.iter().enumerate().skip(1) {
-            let lbn = idx as u32;
-            let prev_lbn = lbn - 1;
-            let prev_pblk = data_blocks[prev_lbn as usize].raw();
-            let pblk = pblk.raw();
-
-            let is_contiguous = pblk == prev_pblk.saturating_add(1);
-
-            if is_contiguous {
-                run_len = run_len.saturating_add(1);
-            } else {
-                // Finish the current physical run and emit one extent.
-                let ext = Ext4Extent::new(run_start_lbn, run_start_pblk, run_len as u16);
-                exts_vec.push(ext);
-
-                run_start_lbn = lbn;
-                run_start_pblk = pblk;
-                run_len = 1;
-            }
-        }
-
-        let ext = Ext4Extent::new(run_start_lbn, run_start_pblk, run_len as u16);
-        exts_vec.push(ext);
-
-        // Insert the computed extents through `ExtentTree` so the inode root
-        // receives the same serialized structure as runtime writes.
         let mut tree = ExtentTree::with_filesystem(inode, fs, inode_num);
-        for extend in exts_vec {
-            tree.insert_extent(fs, extend, block_dev)?;
+        for extent in extents {
+            tree.insert_extent(fs, extent, block_dev)?;
         }
     } else {
         if data_blocks.len() > 12 {
@@ -66,4 +35,44 @@ pub fn build_file_block_mapping_with_inode_num<B: BlockIo>(
         }
     }
     Ok(())
+}
+
+fn initialized_extents(data_blocks: &[AbsoluteBN]) -> Ext4Result<Vec<Ext4Extent>> {
+    let mut extents = Vec::new();
+    let mut logical = 0u32;
+    for run in data_blocks.chunk_by(|a, b| a.raw().checked_add(1) == Some(b.raw())) {
+        // A longer raw length would change the record to unwritten.
+        for chunk in run.chunks(usize::from(Ext4Extent::EXT_INIT_MAX_LEN)) {
+            let len = chunk.len() as u32;
+            let extent = Ext4Extent::try_new(logical, chunk[0].raw(), len, false)
+                .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:physical_overflow"))?;
+            logical = logical
+                .checked_add(len)
+                .ok_or_else(Ext4Error::file_too_large)?;
+            extents.push(extent);
+        }
+    }
+    Ok(extents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contiguous_initialized_runs_split_without_changing_state_or_wrapping() {
+        let blocks: Vec<_> = (1..=32769).map(AbsoluteBN::new).collect();
+        assert_eq!(
+            initialized_extents(&blocks).unwrap(),
+            [
+                Ext4Extent::new(0, 1, 0x8000),
+                Ext4Extent::new(32768, 32769, 1)
+            ]
+        );
+        let invalid = [AbsoluteBN::new(8), AbsoluteBN::new((1u64 << 48) + 10)];
+        assert_eq!(
+            initialized_extents(&invalid),
+            Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"))
+        );
+    }
 }

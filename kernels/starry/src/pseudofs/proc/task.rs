@@ -24,12 +24,14 @@ use super::{
         render_thread_statm,
     },
     mount_table_node,
-    schema::{NamespaceEntry, ThreadDirectoryKind, ThreadEntry},
+    schema::{NamespaceEntry, NetEntry, ThreadDirectoryKind, ThreadEntry},
     status::ProcStatusFile,
+    system::{render_proc_net_arp, render_proc_net_dev, render_proc_net_snmp},
     user_namespace::{IdMapKind, id_map_node},
 };
 use crate::{
     file::{MountTableFormat, PidFd},
+    namespace::NetNamespaceView,
     pseudofs::{
         NodeOpsMux, RwFile, SeqObject, SimpleFile, SimpleFileOperation, SpecialFsFile,
         static_dir::{FIRST_CHILD, make_entry, mode, set_mode},
@@ -336,6 +338,70 @@ impl ProcDirOps for NsDir {
             reference,
             access,
         )
+    }
+}
+
+/// Resolve the target network at child lookup, so an open directory follows
+/// unshare while an already opened report keeps its original network.
+struct NetDir {
+    inodes: Arc<ProcInodes>,
+    task: WeakUserTaskRef,
+    kind: ThreadDirectoryKind,
+}
+
+impl ProcDirOps for NetDir {
+    fn children_after(&self, after: u64, limit: usize) -> VfsResult<Vec<(u64, Cow<'_, str>)>> {
+        use strum::IntoEnumIterator;
+        Ok(static_name_batch(
+            NetEntry::iter().map(Into::into),
+            after,
+            limit,
+        ))
+    }
+
+    fn end_cookie(&self) -> u64 {
+        use strum::IntoEnumIterator;
+        FIRST_CHILD + NetEntry::iter().count() as u64
+    }
+
+    fn child_binding(&self, _: &str) -> Option<ProcBinding> {
+        Some(ProcBinding::Task(self.task))
+    }
+
+    fn lookup_child(
+        &self,
+        name: &str,
+        reference: Reference,
+        access: NamespaceAccess<'_>,
+    ) -> VfsResult<DirEntry> {
+        let report = name.parse::<NetEntry>().map_err(|_| VfsError::NotFound)?;
+        let task = require_lookup_task(&self.task, access)?;
+        let thread = task.as_thread();
+        let pid = match self.kind {
+            ThreadDirectoryKind::Process => thread.proc_data.identity(),
+            ThreadDirectoryKind::Thread => thread.pid_identity(),
+        };
+        let namespaces = thread.proc_data.namespace_snapshot();
+        let network = NetNamespaceView::new(namespaces.net_ns.clone());
+        access.defer_drop(namespaces);
+        let (identity, owner) = network.proc_metadata();
+        let node = self.inodes.node(
+            &pid,
+            ProcInodeKind::NetEntry(self.kind, report),
+            NodeType::RegularFile,
+            0o444,
+            Some(&identity),
+        )?;
+        let file = SimpleFile::new_regular(self.inodes.fs.clone(), move || {
+            Ok(match report {
+                NetEntry::Arp => render_proc_net_arp(&network),
+                NetEntry::Dev => render_proc_net_dev(&network),
+                NetEntry::Snmp => render_proc_net_snmp(&network),
+            })
+        });
+        let entry = make_entry(node.file(file), reference);
+        set_mode(&entry, 0o444, owner)?;
+        Ok(entry)
     }
 }
 
@@ -699,6 +765,24 @@ impl ProcDirOps for ThreadDir {
                 )?;
                 ProcDirectory::with_node(
                     NsDir {
+                        inodes: self.inodes.clone(),
+                        task: task_ref,
+                        kind: self.kind,
+                    },
+                    identity,
+                )
+                .into()
+            }
+            ThreadEntry::Net => {
+                let identity = self.inodes.node(
+                    &pid,
+                    ProcInodeKind::ThreadChild(self.kind, entry),
+                    NodeType::Directory,
+                    bits,
+                    None,
+                )?;
+                ProcDirectory::with_node(
+                    NetDir {
                         inodes: self.inodes.clone(),
                         task: task_ref,
                         kind: self.kind,

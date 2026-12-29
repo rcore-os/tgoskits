@@ -321,6 +321,7 @@ impl Ext4Error {
     }
 
     /// Creates a file-too-large error.
+    #[cfg_attr(feature = "verus", verus_spec())]
     pub const fn file_too_large() -> Self {
         Self::new(Ext4ErrorKind::FileTooLarge)
     }

@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use arm_vgic::{
-    ArmVgicConfig, CpuInterfaceState, EventId, GicAffinity, GicV3Backend, GicV3BackendError,
+    ArmVgicConfig, CpuInterfaceSnapshot, EventId, GicAffinity, GicV3Backend, GicV3BackendError,
     GicV3Config, GicV3Controller, GicV3MmioRegion, GicV3SpiOwnership, GicV3VcpuWake, GicVcpuId,
     GuestMemory, GuestMemoryError, IntId, InterruptState, ItsConfig, ItsDeviceId,
     SoftwareGicV3Backend, VcpuInterruptBinding, VgicCore, VgicError, VgicResult, VgicV3Config,
@@ -739,7 +739,7 @@ impl GicV3VcpuWake for NoopWake {
 
 #[derive(Default)]
 struct TrackingBackend {
-    loaded: Mutex<Option<CpuInterfaceState>>,
+    loaded: Mutex<Option<CpuInterfaceSnapshot>>,
 }
 
 impl TrackingBackend {
@@ -749,7 +749,7 @@ impl TrackingBackend {
             .unwrap()
             .as_ref()
             .into_iter()
-            .flat_map(CpuInterfaceState::list_registers)
+            .flat_map(CpuInterfaceSnapshot::list_registers)
             .flatten()
             .map(|entry| entry.intid())
             .collect()
@@ -757,19 +757,19 @@ impl TrackingBackend {
 }
 
 impl GicV3Backend for TrackingBackend {
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        state: &CpuInterfaceState,
+        state: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         *self.loaded.lock().unwrap() = Some(state.clone());
         Ok(())
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         _vcpu: GicVcpuId,
-        state: &mut CpuInterfaceState,
+        state: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
         let mut loaded = self.loaded.lock().unwrap();
         let hardware = loaded
