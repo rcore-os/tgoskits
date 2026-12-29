@@ -254,3 +254,86 @@ fn duplicate_address_detection_precedes_router_solicitation() {
     assert!(duplicate.poll(2000).is_none());
     assert!(!duplicate.link_local_ready());
 }
+
+#[cfg(all(feature = "udp", feature = "ipv6", feature = "fragmentation"))]
+#[test]
+fn udp_size_limits_follow_wire_family_and_path_mtu() {
+    for (ip, header, limit) in [
+        (LOCAL, 28, 65507),
+        (IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 48, 65527),
+    ] {
+        let mut stack = Stack::new(Config::default());
+        let id = stack.open(Kind::Udp, ip.is_ipv6()).unwrap();
+        let addr = stack.bind(id, SocketAddr::new(ip, 9010)).unwrap();
+        let mut opts = *stack.options(id).unwrap();
+        opts.pmtudisc = 2;
+        stack.set_options(id, opts).unwrap();
+        let send = |s: &mut Stack, len: usize| s.send(id, &vec![1; len], ip, Some(addr));
+        send(&mut stack, 1500 - header).unwrap();
+        assert_eq!(stack.pop_packet().unwrap().len(), 1500);
+        let error = send(&mut stack, 1501 - header).unwrap_err();
+        assert_eq!(format!("{error:?}"), "MessageTooLong");
+        assert!(stack.pop_packet().is_none());
+        opts.pmtudisc = 0;
+        stack.set_options(id, opts).unwrap();
+        assert_eq!(send(&mut stack, limit + 1), Err(error));
+        assert_eq!(send(&mut stack, limit), Ok(limit));
+        while let Some(fragment) = stack.pop_packet() {
+            stack.ingress(&fragment).unwrap();
+        }
+        assert_eq!(stack.peek(id, &mut []).unwrap().total, limit);
+    }
+}
+
+#[cfg(all(feature = "udp", feature = "icmp", feature = "ipv6"))]
+#[test]
+fn udp_port_unreachable_is_quoted_matched_and_consumed_once() {
+    for (ip, header, code) in [
+        (LOCAL, 20, [3, 3]),
+        (IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 40, [1, 4]),
+    ] {
+        let mut stack = Stack::new(Config::default());
+        let id = stack.open(Kind::Udp, ip.is_ipv6()).unwrap();
+        let peer = SocketAddr::new(ip, 9020);
+        stack.connect(id, ip, peer).unwrap();
+        stack.send(id, &[8; 1300], ip, None).unwrap();
+        let packet = stack.pop_packet().unwrap();
+        assert_eq!(stack.ingress(&packet), Err(Error::Refused));
+        assert_eq!(stack.take_error(id), Ok(None));
+        let error = stack.pop_packet().expect("missing ICMP error");
+        assert_eq!(&error[header..header + 2], &code);
+        let quote = &error[header + 8..];
+        assert!(quote.len() >= header + 8 && packet.starts_with(quote));
+        assert!(error.len() <= if ip.is_ipv4() { 576 } else { 1280 });
+        stack.ingress(&error).unwrap();
+        let ready = stack.readiness(id).unwrap();
+        assert!(ready.connected && !ready.closed);
+        assert_eq!(ready.error, Some(Error::Refused));
+        assert_eq!(stack.take_error(id), Ok(Some(Error::Refused)));
+        assert_eq!(stack.take_error(id), Ok(None));
+        stack.ingress(&error).unwrap();
+        assert_eq!(stack.send(id, &[9], ip, None), Err(Error::Refused));
+        assert_eq!(stack.take_error(id), Ok(None));
+        stack.ingress(&error).unwrap();
+        assert_eq!(stack.peek(id, &mut []).unwrap_err(), Error::Refused);
+        assert_eq!(stack.peek(id, &mut []).unwrap_err(), Error::WouldBlock);
+        stack.connect(id, ip, SocketAddr::new(ip, 9021)).unwrap();
+        stack.ingress(&error).unwrap();
+        assert_eq!(stack.take_error(id), Ok(None));
+        assert!(stack.pop_packet().is_none());
+    }
+}
+
+#[cfg(all(feature = "udp", feature = "icmp"))]
+#[test]
+fn udp_group_destinations_never_generate_icmp_errors() {
+    let mut stack = Stack::new(Config::default());
+    let id = stack.open(Kind::Udp, false).unwrap();
+    for dst in [Ipv4Addr::BROADCAST, Ipv4Addr::new(239, 1, 1, 1)] {
+        let peer = SocketAddr::new(dst.into(), 9030);
+        stack.send(id, &[1], LOCAL, Some(peer)).unwrap();
+        let packet = stack.pop_packet().unwrap();
+        stack.ingress(&packet).unwrap();
+        assert!(stack.pop_packet().is_none());
+    }
+}
