@@ -14,9 +14,10 @@ fault-injection = []
 current-thread-exit-hook = []
 host-test = ["smp"]
 lockdep = ["dep:axpanic"]
-smp = ["ax-atomic/smp"]
+smp = []
 
 [dependencies]
+ax-atomic.workspace = true
 ax-sched.workspace = true
 intrusive-collections = { version = "0.9.7", default-features = false, features = ["alloc"] }
 axpanic = { workspace = true, optional = true }
@@ -32,11 +33,3 @@ loom.workspace = true
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true

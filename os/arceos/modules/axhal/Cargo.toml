@@ -9,7 +9,6 @@ license.workspace = true
 
 [features]
 smp = [
-    "ax-atomic/smp",
     "axplat-dyn/smp",
     "ax-plat/smp",
 ]
@@ -46,6 +45,7 @@ default = []
 ipi = []
 
 [dependencies]
+ax-atomic.workspace = true
 axbacktrace.workspace = true
 ax-alloc = { workspace = true, optional = true }
 ax-cpu = { workspace = true, features = ["context"] }
@@ -68,11 +68,3 @@ thiserror.workspace = true
 ax-config.workspace = true
 quote = { workspace = true }
 
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true

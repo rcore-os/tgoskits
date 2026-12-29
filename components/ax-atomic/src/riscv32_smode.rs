@@ -1,15 +1,16 @@
-//! Interrupt-safe 64-bit atomics for the RISC-V 32-bit Linux-ABI std target.
+//! Interrupt-safe 64-bit atomics for single-hart RISC-V 32 kernels.
 //!
-//! The ArceOS `riscv32gc-unknown-linux-musl` std test target reports
+//! The ArceOS `riscv32gc-unknown-linux-musl` std target reports
 //! `target_os = "linux"` so Rust's `std` shim can be used, but the binary runs
 //! in S-mode on a single hart. `portable-atomic`'s hosted seqlock fallback is
 //! not safe there: a timer or device IRQ can take the same seqlock while the
 //! interrupted context holds it, deadlocking the hart.
 //!
 //! This module keeps the native 8/16/32/pointer-width atomics from `core` and
-//! implements the missing 64-bit atomics by masking S-mode interrupts around
-//! each unsplit load/modify/store pair. This is sound only for single-hart
-//! S-mode kernels, which is the contract of the RISC-V 32-bit ArceOS path.
+//! implements the missing 64-bit atomics by masking the current privilege
+//! level's interrupt enable bit (`sstatus.SIE` or `mstatus.MIE`) around each
+//! unsplit load/modify/store pair. This is sound only for single-hart kernels,
+//! which is the contract of the RISC-V 32-bit ArceOS path.
 
 use core::{
     cell::UnsafeCell,
@@ -24,17 +25,35 @@ use core::{
 #[inline]
 fn irq_save_disable() -> bool {
     let old: usize;
-    // SAFETY: supervisor code may mask its own SIE bit; the returned value is
-    // restored by `irq_restore` after the atomic operation completes.
-    unsafe {
-        core::arch::asm!("csrrci {}, sstatus, 2", out(reg) old, options(nostack));
+    #[cfg(ax_atomic_mode = "bare_m_single")]
+    {
+        // SAFETY: machine-mode code may mask its own MIE bit; the returned
+        // value is restored by `irq_restore` after the atomic completes.
+        unsafe {
+            core::arch::asm!("csrrci {}, mstatus, 8", out(reg) old, options(nostack));
+        }
+        (old & 8) != 0
     }
-    (old & 2) != 0
+    #[cfg(not(ax_atomic_mode = "bare_m_single"))]
+    {
+        // SAFETY: supervisor code may mask its own SIE bit; the returned value
+        // is restored by `irq_restore` after the atomic completes.
+        unsafe {
+            core::arch::asm!("csrrci {}, sstatus, 2", out(reg) old, options(nostack));
+        }
+        (old & 2) != 0
+    }
 }
 
 #[inline]
 fn irq_restore(enabled: bool) {
     if enabled {
+        #[cfg(ax_atomic_mode = "bare_m_single")]
+        // SAFETY: restores the MIE state captured by `irq_save_disable`.
+        unsafe {
+            core::arch::asm!("csrsi mstatus, 8", options(nostack));
+        }
+        #[cfg(not(ax_atomic_mode = "bare_m_single"))]
         // SAFETY: restores the SIE state captured by `irq_save_disable`.
         unsafe {
             core::arch::asm!("csrsi sstatus, 2", options(nostack));
@@ -77,9 +96,9 @@ macro_rules! impl_atomic_64 {
             v: UnsafeCell<$value>,
         }
 
-        // SAFETY: every read and write of `v` occurs with supervisor
-        // interrupts masked, so an interrupt cannot observe a torn 64-bit
-        // value on the single-hart kernel this backend serves.
+        // SAFETY: every read and write of `v` occurs with the current
+        // privilege level's interrupts masked, so an interrupt cannot observe
+        // a torn 64-bit value on the single-hart kernel this backend serves.
         unsafe impl Sync for $name {}
         unsafe impl Send for $name {}
 

@@ -5,13 +5,16 @@
 //! concurrent `fetch_add` calls do not lose updates while timer interrupts are
 //! delivered.
 
+use core::sync::atomic::Ordering;
 use std::{
     sync::{Arc, Barrier},
     thread,
     time::Duration,
 };
 
-use ax_atomic::{AtomicExt, AtomicI64, AtomicU64, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicI64, AtomicU64};
 
 fn test_u64_operations() {
     let value = AtomicU64::new(5);
@@ -46,13 +49,18 @@ fn test_u64_operations() {
     );
     assert_eq!(value.load(Ordering::SeqCst), 0x11);
 
-    let updated = AtomicExt::try_update(&value, Ordering::AcqRel, Ordering::Acquire, |old| {
-        (old == 0x11).then_some(0x22)
-    })
-    .unwrap();
+    let updated = value
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            (old == 0x11).then_some(0x22)
+        })
+        .unwrap();
     assert_eq!(updated, 0x11);
     assert_eq!(value.load(Ordering::Acquire), 0x22);
-    assert!(AtomicExt::try_update(&value, Ordering::AcqRel, Ordering::Acquire, |_| None).is_err());
+    assert!(
+        value
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |_| None)
+            .is_err()
+    );
 }
 
 fn test_i64_operations() {

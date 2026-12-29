@@ -1,14 +1,12 @@
 //! Atomic types for targets without native 64-bit atomics.
 //!
 //! On targets with `target_has_atomic = "64"`, this re-exports `core`.
-//! On hosted Linux/Android targets, `portable-atomic` provides the lock-based
-//! fallback. On bare-metal targets, `portable-atomic` provides the 64-bit
-//! atomics; the implementation is selected by exactly one of `single-core` or
-//! `smp`, either through the corresponding Cargo feature or the equivalent
-//! `portable_atomic_unsafe_assume_*` cfgs injected by axbuild. The RISC-V
-//! 32-bit Linux-ABI std target used by ArceOS (`riscv32gc-unknown-linux-musl`)
-//! executes in S-mode, so its 64-bit atomics mask S-mode interrupts instead of
-//! using the hosted seqlock fallback (which is not interrupt-safe).
+//! Hosted Linux/Android targets without native 64-bit atomics use the
+//! `portable-atomic` lock-based fallback. Bare RISC-V 32 kernels and the ArceOS
+//! `riscv32gc-unknown-linux-musl` S-mode image are selected by the single
+//! `ax_atomic_mode` cfg emitted by axbuild from the final image configuration;
+//! they mask interrupts around each 64-bit access instead of using the hosted
+//! seqlock fallback. Missing or unsupported modes are rejected.
 
 #![no_std]
 
@@ -22,26 +20,22 @@ pub use core::sync::atomic::{
 
 #[cfg(all(
     not(target_has_atomic = "64"),
-    not(any(target_os = "linux", target_os = "android"))
-))]
-pub use ax_atomic_bare::*;
-#[cfg(all(
-    not(target_has_atomic = "64"),
     any(target_os = "linux", target_os = "android"),
     not(all(
         target_os = "linux",
         target_env = "musl",
         target_arch = "riscv32",
-        ax_atomic_riscv32_smode
+        ax_atomic_mode = "arceos_rv32_musl_s_single"
     ))
 ))]
 pub use portable_atomic::*;
+
 #[cfg(all(
     not(target_has_atomic = "64"),
     target_os = "linux",
     target_env = "musl",
     target_arch = "riscv32",
-    ax_atomic_riscv32_smode
+    ax_atomic_mode = "arceos_rv32_musl_s_single"
 ))]
 mod riscv32_smode;
 #[cfg(all(
@@ -49,11 +43,48 @@ mod riscv32_smode;
     target_os = "linux",
     target_env = "musl",
     target_arch = "riscv32",
-    ax_atomic_riscv32_smode
+    ax_atomic_mode = "arceos_rv32_musl_s_single"
 ))]
 pub use riscv32_smode::*;
+
 #[cfg(all(
-    ax_atomic_riscv32_smode,
+    not(target_has_atomic = "64"),
+    not(any(target_os = "linux", target_os = "android")),
+    target_arch = "riscv32",
+    any(ax_atomic_mode = "bare_s_single", ax_atomic_mode = "bare_m_single")
+))]
+mod riscv32_smode;
+#[cfg(all(
+    not(target_has_atomic = "64"),
+    not(any(target_os = "linux", target_os = "android")),
+    target_arch = "riscv32",
+    any(ax_atomic_mode = "bare_s_single", ax_atomic_mode = "bare_m_single")
+))]
+pub use riscv32_smode::*;
+
+#[cfg(all(
+    any(
+        ax_atomic_mode = "bare_m_single",
+        ax_atomic_mode = "bare_s_single",
+        ax_atomic_mode = "bare_m_smp",
+        ax_atomic_mode = "bare_s_smp",
+        ax_atomic_mode = "arceos_rv32_musl_s_single"
+    ),
+    target_has_atomic = "64"
+))]
+compile_error!("`ax_atomic_mode` must not be set on targets with native 64-bit atomics");
+
+#[cfg(all(
+    not(target_has_atomic = "64"),
+    any(ax_atomic_mode = "bare_m_smp", ax_atomic_mode = "bare_s_smp")
+))]
+compile_error!(
+    "multi-hart `ax_atomic_mode` values are not supported in this change and cannot be selected \
+     implicitly"
+);
+
+#[cfg(all(
+    ax_atomic_mode = "arceos_rv32_musl_s_single",
     not(all(
         not(target_has_atomic = "64"),
         target_os = "linux",
@@ -61,41 +92,39 @@ pub use riscv32_smode::*;
         target_arch = "riscv32"
     ))
 ))]
-compile_error!("`ax_atomic_riscv32_smode` is only valid on non-64-bit riscv32 Linux/musl targets");
-
-#[cfg(all(feature = "single-core", feature = "smp"))]
-compile_error!("ax-atomic features `single-core` and `smp` are mutually exclusive");
-
-#[cfg(any(
-    all(feature = "single-core", portable_atomic_unsafe_assume_privileged),
-    all(feature = "smp", portable_atomic_unsafe_assume_single_core),
-    all(
-        portable_atomic_unsafe_assume_single_core,
-        portable_atomic_unsafe_assume_privileged
-    ),
-))]
-compile_error!("ax-atomic selects more than one bare-metal atomic backend");
+compile_error!(
+    "`arceos_rv32_musl_s_single` is only valid on non-64-bit riscv32 Linux/musl targets"
+);
 
 #[cfg(all(
     not(target_has_atomic = "64"),
     any(target_os = "linux", target_os = "android"),
-    not(feature = "fallback"),
-    not(ax_atomic_riscv32_smode)
+    any(ax_atomic_mode = "bare_m_single", ax_atomic_mode = "bare_s_single")
 ))]
-compile_error!("on Linux/Android targets without native 64-bit atomics, enable `fallback`");
+compile_error!("bare single-hart atomic modes are only valid on bare-metal targets");
 
 #[cfg(all(
     not(target_has_atomic = "64"),
     not(any(target_os = "linux", target_os = "android")),
-    not(feature = "single-core"),
-    not(feature = "smp"),
-    not(feature = "fallback"),
-    not(portable_atomic_unsafe_assume_single_core),
-    not(portable_atomic_unsafe_assume_privileged)
+    any(ax_atomic_mode = "bare_m_single", ax_atomic_mode = "bare_s_single"),
+    not(target_arch = "riscv32")
+))]
+compile_error!("bare single-hart atomic modes are only supported on RISC-V 32");
+
+#[cfg(all(
+    not(target_has_atomic = "64"),
+    not(any(target_os = "linux", target_os = "android")),
+    not(any(
+        ax_atomic_mode = "bare_m_single",
+        ax_atomic_mode = "bare_s_single",
+        ax_atomic_mode = "bare_m_smp",
+        ax_atomic_mode = "bare_s_smp",
+        ax_atomic_mode = "arceos_rv32_musl_s_single"
+    ))
 ))]
 compile_error!(
-    "on bare-metal targets without native 64-bit atomics, enable `smp` for multi-hart kernels, \
-     `single-core` for single-hart kernels, or let axbuild select the backend"
+    "bare-metal targets without native 64-bit atomics require axbuild to pass `--cfg \
+     ax_atomic_mode=\"bare_m_single\"` or `\"bare_s_single\"` from the declared `riscv_privilege`"
 );
 
 /// Compatibility extension for atomic read-modify-write updates.

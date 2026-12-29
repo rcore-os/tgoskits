@@ -14,6 +14,7 @@ host-test = ["ax-sync/host-test"]
 lock-api = ["ax-sync/lock-api"]
 
 [dependencies]
+ax-atomic.workspace = true
 atomic-waker.workspace = true
 ax-lazyinit.workspace = true
 ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "rwlock", "spin"] }
@@ -38,12 +39,4 @@ target = "x86_64-unknown-linux-gnu"
 features = ["host-test", "write-zeroes", "reclaim"]
 rustflags = ["--cfg", "axtest"]
 
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true
 

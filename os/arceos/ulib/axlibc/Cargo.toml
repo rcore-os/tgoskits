@@ -22,7 +22,7 @@ crate-type = ["staticlib"]
 default = []
 
 # Multicore
-smp = ["ax-atomic/smp", "ax-runtime/smp", "ax-posix-api/smp"]
+smp = ["ax-runtime/smp", "ax-posix-api/smp"]
 
 # Floating point/SIMD
 fp-simd = ["ax-hal/fp-simd"]
@@ -51,6 +51,7 @@ poll = ["ax-posix-api/poll", "fd"]
 epoll = ["ax-posix-api/epoll", "fd"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-driver.workspace = true
 ax-hal.workspace = true
 ax-posix-api.workspace = true
@@ -58,12 +59,4 @@ ax-io.workspace = true
 ax-runtime.workspace = true
 syscalls.workspace = true
 
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true
 

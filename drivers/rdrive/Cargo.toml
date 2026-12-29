@@ -13,6 +13,7 @@ version = "0.25.0"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 
 [dependencies]
+ax-atomic.workspace = true
 ax-sync = { workspace = true, default-features = false, features = ["context", "rwlock", "spin"] }
 ax-lazyinit.workspace = true
 fdt-edit.workspace = true
@@ -47,11 +48,3 @@ ax-sync = { path = "../../components/ax-sync", default-features = false, feature
 [target.'cfg(not(target_arch = "riscv32"))'.dependencies]
 acpi.workspace = true
 
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true

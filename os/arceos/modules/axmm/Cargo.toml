@@ -11,6 +11,7 @@ license.workspace = true
 copy = ["dep:page-table-generic", "page-table-generic/copy-from"]
 
 [dependencies]
+ax-atomic.workspace = true
 ax-cpu.workspace = true
 ax-alloc = { workspace = true }
 ax-hal = { workspace = true, features = ["paging"] }
@@ -26,11 +27,3 @@ thiserror.workspace = true
 [dev-dependencies]
 ax-hal = { path = "../axhal", features = ["host-test"] }
 
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true

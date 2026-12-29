@@ -915,7 +915,6 @@ dependencies = [
 name = "ax-atomic"
 version = "0.1.0"
 dependencies = [
- "ax-atomic-bare",
  "portable-atomic",
 ]
 

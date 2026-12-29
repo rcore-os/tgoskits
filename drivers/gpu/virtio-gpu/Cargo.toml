@@ -10,6 +10,7 @@ keywords = ["virtio", "gpu", "virgl", "no-std"]
 categories = ["hardware-support", "no-std"]
 
 [dependencies]
+ax-atomic.workspace = true
 bitflags.workspace = true
 dma-api.workspace = true
 ax-virtio-queue.workspace = true
@@ -25,11 +26,3 @@ zerocopy = { workspace = true, features = ["derive"] }
 default = []
 render = ["dep:rdif-base", "dep:rdif-display", "dep:rdif-image"]
 
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true

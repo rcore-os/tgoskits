@@ -10,15 +10,8 @@ keywords = ["irq", "interrupt", "no-std", "kernel"]
 categories = ["no-std", "os"]
 
 [dependencies]
+ax-atomic.workspace = true
 thiserror.workspace = true
 
 [features]
 
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true

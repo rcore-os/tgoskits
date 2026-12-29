@@ -17,6 +17,7 @@ host-test = [
 vsock = ["dep:rdif-vsock"]
 
 [dependencies]
+ax-atomic.workspace = true
 async-channel = { version = "2.5", default-features = false }
 async-trait = "0.1"
 ax-hal = { workspace = true }
@@ -91,12 +92,4 @@ targets = [
     "loongarch64-unknown-none-softfloat",
 ]
 
-[target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-atomic.workspace = true
-
-[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
-ax-atomic = { workspace = true, features = ["fallback"] }
-
-[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
-ax-atomic.workspace = true
 
