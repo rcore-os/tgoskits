@@ -43,6 +43,8 @@ require_linux_header() {
 
 case ",${STARRY_GROUPED_C_SUBCASES:-}," in
     *,link-control,*) require_linux_header linux/capability.h ;;
+    *,host-network,*) require_linux_header linux/errqueue.h ;;
+    *,linux-bind-timewait,*|*,linux-bind-wildcard,*) require_linux_header linux/unistd.h ;;
 esac
 
 case ",${STARRY_GROUPED_C_SUBCASES:-}," in

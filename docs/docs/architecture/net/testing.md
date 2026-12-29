@@ -43,7 +43,7 @@ sidebar_label: "测试与限制"
 
 七个上游程序取自 [Linux v7.4 的网络自测目录](https://github.com/torvalds/linux/tree/87b69755cfd30f028f8f8822a7f1ea88036f7d88/tools/testing/selftests/net)。保留 `socket.c`、`sk_connect_zero_addr.c`、`reuseaddr_conflict.c`、`so_netns_cookie.c`、`bind_timewait.c`、`bind_wildcard.c` 和 `udp_splice_checksum.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供其中两份程序用到的 GNU 错误报告接口。`socket.c` 只依赖测试框架的 `ARRAY_SIZE`，其本地头还适配 musl 的 `strerror_r`，并按 v7.4 的 `include/linux/socket.h` 把旧交叉工具链里的 `AF_MAX` 从 45 更新为 46。45 已分配给 MCTP，不能用来验证未定义协议族。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。两项绑定测试直接使用上游 `kselftest_harness.h` 和 `kselftest.h`。检查 TAP 输出时，核对计划数、实际执行数和跳过数。
 
-[liburing 2.15 的 buf-ring-put.c](https://github.com/axboe/liburing/blob/d41bf9220ec39277ff235379e9089d9e0fd6c2a5/test/buf-ring-put.c) 保留原始测试主体。交叉工具链没有 liburing，测试目录里的两个头文件将所需的四个接口映射到真实系统调用。此程序只检查注销与映射的生命周期。其余三个程序由仓库维护，覆盖需要联合验证的主机、链路和异步 I/O 行为。缺少 `linux/errqueue.h` 的 sysroot 使用与 Linux v7.4 布局一致的 16 字节错误头。
+[liburing 2.15 的 buf-ring-put.c](https://github.com/axboe/liburing/blob/d41bf9220ec39277ff235379e9089d9e0fd6c2a5/test/buf-ring-put.c) 保留原始测试主体。交叉工具链没有 liburing，测试目录里的两个头文件将所需的四个接口映射到真实系统调用。此程序只检查注销与映射的生命周期。其余三个程序由仓库维护，覆盖需要联合验证的主机、链路和异步 I/O 行为。单独构建时，预构建脚本会为缺少 `linux/errqueue.h`、`linux/unistd.h` 或 `linux/capability.h` 的 Alpine 环境安装 Linux UAPI 头。
 
 `linux-udp-splice` 直接包含上游的 `tools/testing/selftests/kselftest.h`，检查管道拼接、奇偶长度的载荷和跨页输入。每种地址族都检查连接和未连接的 UDP 套接字。前缀即使为空也通过 `MSG_MORE` 保留目的地址，随后用 `SPLICE_F_MORE` 追加数据，最后一次零长度发送产生一份完整数据报。验收时核对 TAP 汇总中的通过数及跳过数。
 

@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
+#include <linux/errqueue.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
@@ -19,19 +20,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#if __has_include(<linux/errqueue.h>)
-#include <linux/errqueue.h>
-#else
-// Linux v7.4 UAPI, include/uapi/linux/errqueue.h. Some musl sysroots omit this header.
-struct sock_extended_err {
-    uint32_t ee_errno;
-    uint8_t ee_origin, ee_type, ee_code, ee_pad;
-    uint32_t ee_info, ee_data;
-};
-#define SO_EE_ORIGIN_ICMP 2
-#define SO_EE_ORIGIN_ICMP6 3
-#define SO_EE_OFFENDER(err) ((struct sockaddr *)((err) + 1))
-#endif
 _Static_assert(sizeof(struct sock_extended_err) == 16, "unexpected IP_RECVERR layout");
 
 #define CHECK(expr) do { if (!(expr)) { \
