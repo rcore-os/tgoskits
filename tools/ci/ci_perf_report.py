@@ -119,9 +119,36 @@ COMPONENT_RESULT_PREFIXES = COMPONENT_CALL_METRIC_NAMES + (
     "component_load",
     "COMPONENT_LOAD_",
 )
+TIERED_BACKENDS = ("kvm", "axvisor")
+TIERED_PROTOCOL = "industrial-tiered"
+TIERED_BOARD = "OrangePi-5-Plus"
+TIERED_METRIC = "closed_transactions_per_s"
+TIERED_RESULT_FIELDS = frozenset(
+    "comparable board board_id protocol period_ms periods settle_ms repeats "
+    "max_batch search asset_manifest asset_manifest_files "
+    "asset_manifest_sha256 kvm_closed_transactions_per_s "
+    "axvisor_closed_transactions_per_s closed_change_percent "
+    "improvement_percent threshold_percent verdict".split()
+)
+TIERED_RECORD_KEYS = {
+    "RESULT": "results",
+    "SUMMARY": "summaries",
+    "DONE": "dones",
+    "MANIFEST": "manifests",
+    "FAIL": "fails",
+    "SKIP": "skips",
+}
+TIERED_RECORD_RE = re.compile(
+    r"^INDUSTRIAL_TIERED_(RESULT|SUMMARY|DONE|MANIFEST|FAIL|SKIP)"
+    r"(?:\s+(.*))?$"
+)
+BOARD_TYPE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])board_type\s*[:=]\s*([A-Za-z0-9._-]+)"
+)
 FIELD_PATTERN = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\[[^\]]*\]|\S+)")
+ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
-LINE_PREFIXES = ("[VM 1] ", "[test_output] ")
+LINE_PREFIXES = ("[VM 1] ", "[VM 2] ", "[test_output] ")
 
 COLUMN_ORDER = (
     "status",
@@ -154,6 +181,7 @@ def parse_fields(text: str) -> dict[str, str]:
 
 
 def strip_line_prefixes(line: str) -> str:
+    line = ANSI_ESCAPE_PATTERN.sub("", line)
     for prefix in LINE_PREFIXES:
         line = line.removeprefix(prefix)
     return line.strip()
@@ -326,6 +354,227 @@ def component_report_section(mode: str, metrics: list[dict[str, str]]) -> str:
     )
 
 
+def _industrial_tiered_float(value: str | None) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _parse_industrial_tiered(log_text: str) -> dict[str, object]:
+    parsed: dict[str, object] = {
+        "results": [],
+        "summaries": [],
+        "dones": [],
+        "manifests": [],
+        "fails": [],
+        "skips": [],
+        "board_types": {backend: set() for backend in TIERED_BACKENDS},
+        "present": False,
+    }
+    current: str | None = None
+    for raw_line in log_text.splitlines():
+        line = strip_line_prefixes(raw_line)
+        if not line:
+            continue
+        if line.startswith("INDUSTRIAL_TIERED_"):
+            parsed["present"] = True
+        if match := TIERED_RECORD_RE.match(line):
+            fields = parse_fields(match.group(2) or "")
+            key = TIERED_RECORD_KEYS[match.group(1)]
+            parsed[key].append(fields)
+            backend = fields.get("backend")
+            if key != "results" and backend in TIERED_BACKENDS:
+                current = backend
+        elif current in TIERED_BACKENDS:
+            match = BOARD_TYPE_RE.search(line)
+            if match:
+                parsed["board_types"][current].add(match.group(1))
+    return parsed
+
+
+def _validate_industrial_tiered(parsed):
+    invalid = (None, {"status": "uncomparable", "reason": "invalid"})
+    if parsed["fails"]:
+        return None, {
+            "status": "failed",
+            "reason": parsed["fails"][-1].get("reason", "unknown"),
+        }
+    if parsed["skips"]:
+        skip = parsed["skips"][-1]
+        return None, {
+            "status": "skipped",
+            "backend": skip.get("backend", ""),
+            "reason": skip.get("reason", "missing-dependency"),
+        }
+    if len(parsed["results"]) != 1:
+        return invalid
+    result = parsed["results"][0]
+    if result.get("comparable") == "0":
+        if set(result) != {"comparable", "reason"}:
+            return invalid
+        return None, {
+            "status": "uncomparable",
+            "reason": result.get("reason") or "invalid",
+        }
+    if (
+        result.get("comparable") != "1"
+        or set(result) != TIERED_RESULT_FIELDS
+        or result.get("protocol") != TIERED_PROTOCOL
+        or result.get("board") != TIERED_BOARD
+        or not result.get("board_id")
+    ):
+        return invalid
+
+    kvm = _industrial_tiered_float(result.get("kvm_closed_transactions_per_s"))
+    axvisor = _industrial_tiered_float(
+        result.get("axvisor_closed_transactions_per_s")
+    )
+    change = _industrial_tiered_float(result.get("closed_change_percent"))
+    improvement = _industrial_tiered_float(result.get("improvement_percent"))
+    threshold = _industrial_tiered_float(result.get("threshold_percent"))
+    if None in (kvm, axvisor, change, improvement, threshold):
+        return invalid
+    if kvm <= 0 or axvisor <= 0 or threshold < 0:
+        return invalid
+    expected_change = (axvisor - kvm) / kvm * 100.0
+    verdict = "pass" if expected_change >= threshold else "below-threshold"
+    if (
+        abs(change - expected_change) > 0.001
+        or abs(improvement - expected_change) > 0.001
+        or abs(change - improvement) > 0.001
+        or result.get("verdict") != verdict
+    ):
+        return invalid
+
+    manifest = (
+        result.get("asset_manifest"),
+        result.get("asset_manifest_files"),
+        (result.get("asset_manifest_sha256") or "").lower(),
+    )
+    if not all(manifest):
+        return invalid
+    manifests = parsed["manifests"]
+    if (
+        {row.get("backend") for row in manifests} != set(TIERED_BACKENDS)
+        or any(
+            (
+                row.get("manifest"),
+                row.get("files"),
+                (row.get("sha256") or "").lower(),
+            )
+            != manifest
+            for row in manifests
+        )
+    ):
+        return invalid
+
+    summaries = parsed["summaries"]
+    if len(summaries) != 2 or {
+        row.get("backend") for row in summaries
+    } != set(TIERED_BACKENDS):
+        return invalid
+    for backend, expected_value in (("kvm", kvm), ("axvisor", axvisor)):
+        row = next(
+            row for row in summaries if row.get("backend") == backend
+        )
+        value = _industrial_tiered_float(row.get(TIERED_METRIC))
+        if (
+            row.get("valid") != "1"
+            or row.get("repeats") != result.get("repeats")
+            or ("board" in row and row["board"] != TIERED_BOARD)
+            or value is None
+            or value <= 0
+            or abs(value - expected_value) > 0.001
+        ):
+            return invalid
+
+    dones = parsed["dones"]
+    if {row.get("backend") for row in dones} != set(TIERED_BACKENDS) or any(
+        row.get("status") != "ok" for row in dones
+    ):
+        return invalid
+
+    if any(
+        parsed["board_types"][backend] != {TIERED_BOARD}
+        for backend in TIERED_BACKENDS
+    ):
+        return invalid
+
+    return {
+        "kvm": kvm,
+        "axvisor": axvisor,
+        "improvement": improvement,
+        "verdict": verdict,
+    }, None
+
+
+def render_industrial_tiered_report(log_text: str) -> str:
+    parsed = _parse_industrial_tiered(log_text)
+    if not parsed["present"]:
+        return ""
+    comparison, status = _validate_industrial_tiered(parsed)
+    if comparison is None:
+        status = status or {"status": "uncomparable", "reason": "invalid"}
+        if status["status"] == "failed":
+            return markdown_table(
+                "Industrial tiered execution status",
+                ["status", "reason"],
+                [["failed", status["reason"]]],
+            )
+        if status["status"] == "skipped":
+            return markdown_table(
+                "Industrial tiered deployment status",
+                ["status", "backend", "reason"],
+                [
+                    [
+                        "skipped",
+                        status.get("backend", ""),
+                        status["reason"],
+                    ]
+                ],
+            )
+        return markdown_table(
+            "Industrial tiered KVM vs AxVisor",
+            ["status", "reason"],
+            [["uncomparable", status["reason"]]],
+        )
+    return markdown_table(
+        "Industrial tiered KVM vs AxVisor",
+        ["metric", "KVM", "AxVisor", "improvement", "verdict"],
+        [
+            [
+                "closed-loop transactions (TPS)",
+                f"{comparison['kvm']:.3f}",
+                f"{comparison['axvisor']:.3f}",
+                f"{comparison['improvement']:.3f}%",
+                comparison["verdict"],
+            ]
+        ],
+    )
+
+
+def render_industrial_tiered_benchmarks(
+    log_text: str,
+) -> list[dict[str, object]]:
+    comparison, _status = _validate_industrial_tiered(
+        _parse_industrial_tiered(log_text)
+    )
+    if comparison is None:
+        return []
+    return [
+        {
+            "name": "industrial-tiered/closed-transactions",
+            "unit": "TPS",
+            "value": comparison["axvisor"],
+            "kvm_baseline": comparison["kvm"],
+            "verdict": comparison["verdict"],
+            "improvement_percent": comparison["improvement"],
+        }
+    ]
+
+
 def _component_mode(check_id: str) -> str | None:
     mode = COMPONENT_CHECK_MODES.get(check_id)
     if mode is None and check_id.startswith("arceos-performance-component-"):
@@ -438,6 +687,7 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
             )
             if runtime_metrics or starry_metrics
             else "",
+            render_industrial_tiered_report(log_text),
         )
         if section
     ]
@@ -547,6 +797,7 @@ def render_benchmarks(log_text: str, check_id: str = "") -> list[dict[str, objec
             }
         )
     benchmarks.extend(starry_metrics)
+    benchmarks.extend(render_industrial_tiered_benchmarks(log_text))
     return benchmarks
 
 

@@ -269,6 +269,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload benchmark raw evidence
+        if: always() && matrix.performance_report
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.performance_artifact_prefix }}-raw-${{ matrix.id }}
+          path: ${{ runner.temp }}/benchmark-raw/
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Package tg-xtask binary artifact
         if: success() && matrix.upload_xtask_bin_artifact
         run: |

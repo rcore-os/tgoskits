@@ -89,6 +89,15 @@ export const CASES = {
     suite: {kind: 'arceos-app-board', board: 'orangepi-5-plus'},
     source: 'apps/arceos/component-bench',
   },
+  'industrial-tiered': {
+    title: 'KVM vs AxVisor 工业分级实时闭环',
+    origin: 'custom',
+    description:
+      '同一 OrangePi 5 Plus 上 AxVisor 与 KVM 运行 Linux（OpenPLC Runtime v4.4.1）和 Zephyr 实时模拟设备的 IVSHMEM 工业控制闭环吞吐量（TPS）；报告值为 AxVisor，并保留 KVM 基线、提升率与判定。',
+    category: 'virtualization',
+    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus', cases: ['board-orangepi-5-plus/industrial-tiered']},
+    source: 'tests/benchmarks/axvisor/board-orangepi-5-plus/industrial-tiered',
+  },
   sysbench: {
     title: 'sysbench CPU',
     origin: 'suite',
@@ -257,6 +266,7 @@ const HIGHER_IS_BETTER = new Set([
   'events/s',
   'frames/s',
   'inferences/s',
+  'TPS',
   'x1000',
   '%',
 ]);
@@ -448,6 +458,7 @@ const SERIES_LABELS = {
   forward_us_p50: '推理延迟 p50',
   postprocess_us_p50: '后处理延迟 p50',
   total_us_p50: '总延迟 p50',
+  'closed-transactions': '工业控制闭环吞吐量',
 };
 
 const CASE_ORDER = Object.keys(CASES);

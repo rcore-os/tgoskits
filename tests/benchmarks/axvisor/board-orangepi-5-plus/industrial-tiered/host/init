@@ -1,0 +1,222 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: Apache-2.0
+# Temporary RAM init for the Orange Pi 5 Plus native-KVM host.
+
+set -u
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+hold_pid1() {
+    while :; do
+        /bin/busybox sleep 3600
+    done
+}
+
+fail_and_hold() {
+    printf 'TIERED_HOST_FAIL reason=%s\n' "$1"
+    hold_pid1
+    exit 1
+}
+
+wait_for_start() {
+    while :; do
+        printf 'TIERED_HOST_READY> '
+        tiered_host_command=
+        if ! IFS= read -r tiered_host_command; then
+            fail_and_hold wait-start-eof
+        fi
+        case "$tiered_host_command" in
+            start|start"$(printf '\r')")
+                printf '\n'
+                return 0
+                ;;
+            *)
+                printf '\n'
+                ;;
+        esac
+    done
+}
+
+is_mounted() {
+    wanted_mount=$1
+    while read -r mount_source mount_point mount_fs mount_options mount_dump mount_pass; do
+        if [ "$mount_point" = "$wanted_mount" ]; then
+            return 0
+        fi
+    done < /proc/mounts
+    return 1
+}
+
+find_cpufreq_policy() {
+    wanted_cpu=$1
+    for related in /sys/devices/system/cpu/cpufreq/policy*/related_cpus; do
+        [ -r "$related" ] || continue
+        related_cpus=
+        IFS= read -r related_cpus < "$related" || true
+        case " $related_cpus " in
+            *" $wanted_cpu "*)
+                printf '%s\n' "${related%/related_cpus}"
+                return 0
+                ;;
+        esac
+    done
+    direct_policy=/sys/devices/system/cpu/cpu${wanted_cpu}/cpufreq
+    if [ -d "$direct_policy" ]; then
+        printf '%s\n' "$direct_policy"
+        return 0
+    fi
+    return 1
+}
+
+print_cpufreq() {
+    cpu_label=$1
+    policy_path=$2
+    if [ -z "$policy_path" ]; then
+        printf 'TIERED_HOST_CPUFREQ cpu=%s governor=unavailable\n' "$cpu_label"
+        return 0
+    fi
+    governor=
+    if [ -r "$policy_path/scaling_governor" ]; then
+        IFS= read -r governor < "$policy_path/scaling_governor" || true
+    fi
+    [ -n "$governor" ] || governor=unavailable
+    printf 'TIERED_HOST_CPUFREQ cpu=%s policy=%s governor=%s\n' \
+        "$cpu_label" "$policy_path" "$governor"
+}
+
+print_time_in_state() {
+    phase=$1
+    seen_policies=
+    found_stats=0
+    for selected_policy in "$policy0" "$policy2"; do
+        [ -n "$selected_policy" ] || continue
+        case " $seen_policies " in
+            *" $selected_policy "*) continue ;;
+        esac
+        seen_policies="$seen_policies $selected_policy"
+        stats_file=$selected_policy/stats/time_in_state
+        [ -r "$stats_file" ] || continue
+        printf 'TIERED_HOST_TIME_IN_STATE phase=%s path=%s\n' "$phase" "$stats_file"
+        /bin/busybox cat "$stats_file"
+        found_stats=1
+    done
+    if [ "$found_stats" -eq 0 ]; then
+        printf 'TIERED_HOST_TIME_IN_STATE phase=%s path=unavailable\n' "$phase"
+    fi
+}
+
+/bin/busybox --install -s /bin 2>/dev/null || true
+
+mkdir -p /dev /proc /sys /board 2>/dev/null || true
+
+mount -t proc proc /proc 2>/dev/null || true
+if [ ! -r /proc/mounts ] || ! is_mounted /proc; then
+    fail_and_hold mount-proc
+fi
+
+mount -t sysfs sysfs /sys 2>/dev/null || true
+is_mounted /sys || fail_and_hold mount-sysfs
+
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+is_mounted /dev || fail_and_hold mount-devtmpfs
+
+mkdir -p /dev/shm || fail_and_hold mkdir-dev-shm
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
+is_mounted /dev/shm || fail_and_hold mount-dev-shm
+
+attempt=0
+while [ ! -b /dev/mmcblk0p2 ] && [ "$attempt" -lt 120 ]; do
+    sleep 1
+    attempt=$((attempt + 1))
+done
+[ -b /dev/mmcblk0p2 ] || fail_and_hold mmcblk0p2-missing
+
+if blockdev --setro /dev/mmcblk0p2 2>/dev/null; then
+    blockdev_ro=1
+else
+    blockdev_ro=0
+fi
+printf 'TIERED_HOST_MMC device=/dev/mmcblk0p2 blockdev_ro=%s\n' "$blockdev_ro"
+
+mount -t ext4 -o ro,noload /dev/mmcblk0p2 /board ||
+    fail_and_hold mount-board-ro-noload
+
+board_options=
+while read -r mount_source mount_point mount_fs mount_options mount_dump mount_pass; do
+    if [ "$mount_point" = "/board" ]; then
+        board_options=$mount_options
+        break
+    fi
+done < /proc/mounts
+
+case ",$board_options," in
+    *,ro,*)
+        printf 'TIERED_HOST_BOARD device=/dev/mmcblk0p2 mount=/board mode=ro options=%s\n' \
+            "$board_options"
+        ;;
+    *)
+        fail_and_hold board-not-readonly
+        ;;
+esac
+
+[ -c /dev/kvm ] || fail_and_hold dev-kvm-missing
+[ -r /dev/kvm ] && [ -w /dev/kvm ] || fail_and_hold dev-kvm-unusable
+printf 'TIERED_HOST_KVM device=/dev/kvm available=1\n'
+
+qemu_bin=$(command -v qemu-system-aarch64 2>/dev/null || true)
+[ -n "$qemu_bin" ] || fail_and_hold qemu-system-aarch64-missing
+[ -x "$qemu_bin" ] || fail_and_hold qemu-system-aarch64-not-executable
+printf 'TIERED_HOST_QEMU path=%s\n' "$qemu_bin"
+qemu-system-aarch64 --version 2>&1 || fail_and_hold qemu-version-failed
+
+device_help=$(qemu-system-aarch64 -device help 2>&1) ||
+    fail_and_hold qemu-device-help-failed
+case "$device_help" in
+    *ivshmem-plain*)
+        printf 'TIERED_HOST_QEMU_DEVICE ivshmem-plain=available\n'
+        ;;
+    *)
+        fail_and_hold ivshmem-plain-missing
+        ;;
+esac
+
+taskset_bin=$(command -v taskset 2>/dev/null || true)
+[ -n "$taskset_bin" ] || fail_and_hold taskset-missing
+printf 'TIERED_HOST_TOOLS taskset=%s\n' "$taskset_bin"
+
+policy0=$(find_cpufreq_policy 0 || true)
+policy2=$(find_cpufreq_policy 2 || true)
+print_cpufreq 0 "$policy0"
+print_cpufreq 2 "$policy2"
+
+isolated=
+if [ -r /sys/devices/system/cpu/isolated ]; then
+    IFS= read -r isolated < /sys/devices/system/cpu/isolated || true
+fi
+printf 'TIERED_HOST_CPU_ISOLATED cpus=%s\n' "${isolated:-none}"
+
+wait_for_start
+
+print_time_in_state before
+
+assets=/guest/industrial-tiered
+rc=0
+if [ -d "$assets" ]; then
+    [ -f "$assets/run-kvm.sh" ] || fail_and_hold run-kvm-missing
+    printf 'TIERED_HOST_RUN assets=%s\n' "$assets"
+    (
+        cd "$assets" || exit 125
+        TMPDIR=/dev/shm sh ./run-kvm.sh
+    )
+    rc=$?
+else
+    printf 'TIERED_HOST_READONLY tests=skipped\n'
+fi
+
+print_time_in_state after
+
+printf 'TIERED_HOST_END rc=%s\n' "$rc"
+
+hold_pid1
+exit 0

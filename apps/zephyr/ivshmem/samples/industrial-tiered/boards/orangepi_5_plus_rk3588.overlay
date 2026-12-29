@@ -1,0 +1,14 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Reuse the shared AxVisor PCI firmware view.  AxVisor strips this build-time
+ * bridge and installs the resolved runtime bridge, whose 32-bit aperture must
+ * cover the low 0x10000000 BAR window used by the industrial-tiered sample.
+ */
+
+#include "../../common/boards/orangepi_5_plus_rk3588_axvisor.dtsi"
+
+&axvisor_pci_ecam {
+	ranges = <0x02000000 0x0 0x10000000
+		  0x10000000 0x0 0x08000000>;
+};

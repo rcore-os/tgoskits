@@ -28,6 +28,25 @@ board = "orangepi-5-plus"
 cases = ["board-orangepi-5-plus/ivshmem-benchmark"]
 
 [[check]]
+id = "test-axvisor-self-hosted-board-orangepi-5-plus-industrial-tiered"
+group = "AxVisor"
+impact_targets = ["axvisor:aarch64"]
+name = "Board OrangePi 5 Plus · KVM vs AxVisor industrial tiered"
+runner = "board"
+resource_group = "orangepi-5-plus"
+timeout_minutes = 180
+command = '''
+echo "==> axvisor OrangePi 5 Plus KVM vs AxVisor industrial tiered"
+bash tests/benchmarks/axvisor/board-orangepi-5-plus/industrial-tiered/run.sh \
+  --allow-missing-dependencies
+'''
+
+[[check.suite]]
+kind = "axvisor-board"
+board = "orangepi-5-plus"
+cases = ["board-orangepi-5-plus/industrial-tiered"]
+
+[[check]]
 id = "test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf"
 group = "AxVisor"
 impact_targets = ["axvisor:aarch64"]

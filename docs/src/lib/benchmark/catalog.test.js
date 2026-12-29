@@ -46,10 +46,20 @@ const checks = [
     runner: 'board',
     suites: [{kind: 'ktest-board', package: 'axvm', test: 'vcpu_perf', board: 'orangepi-5-plus'}],
   },
+  {
+    id: 'test-axvisor-self-hosted-board-orangepi-5-plus-industrial-tiered',
+    name: 'Board OrangePi 5 Plus · KVM vs AxVisor industrial tiered',
+    runner: 'board',
+    suites: [{
+      kind: 'axvisor-board',
+      board: 'orangepi-5-plus',
+      cases: ['board-orangepi-5-plus/industrial-tiered'],
+    }],
+  },
 ];
 
 test('directionOf maps throughput units to higher, latency units to lower, and unknown to neutral', () => {
-  for (const unit of ['MB/s', 'MiB/s', 'Mbps', 'Gbps', 'blocks/s', 'events/s', 'frames/s', 'inferences/s', '×', 'ops/s', '%']) {
+  for (const unit of ['MB/s', 'MiB/s', 'Mbps', 'Gbps', 'blocks/s', 'events/s', 'TPS', 'frames/s', 'inferences/s', '×', 'ops/s', '%']) {
     assert.equal(directionOf(unit), 'higher', unit);
   }
   for (const unit of ['ns', 'us', 'μs', 'ms', 's', 'cycles', 'MiB']) {
@@ -63,6 +73,7 @@ test('groupTitle and groupTitleParts prefer catalog titles, parse profile detail
   assert.equal(groupTitle('ivshmem-roundtrip', 'linux-send'), 'Linux 发送');
   assert.equal(groupTitle('unknown-case', 'a/b'), 'a');
   assert.equal(groupTitle('vcpu-perf', ''), 'vCPU 整数运算吞吐');
+  assert.equal(groupTitle('industrial-tiered', ''), 'KVM vs AxVisor 工业分级实时闭环');
   assert.equal(groupTitle('unknown-case', ''), 'unknown-case');
 
   assert.deepEqual(
@@ -78,8 +89,27 @@ test('groupTitle and groupTitleParts prefer catalog titles, parse profile detail
 
 test('seriesLabel translates known suffixes and preserves unknown labels', () => {
   assert.equal(seriesLabel('write_mib_s'), '写入');
+  assert.equal(seriesLabel('closed-transactions'), '工业控制闭环吞吐量');
   assert.equal(seriesLabel('p99'), 'p99');
   assert.equal(seriesLabel('256KiB'), '256KiB');
+});
+
+test('industrial-tiered exposes one unversioned TPS metric', () => {
+  const definition = caseDefinition('industrial-tiered');
+  assert.equal(definition.title, 'KVM vs AxVisor 工业分级实时闭环');
+  assert.equal(definition.origin, 'custom');
+  assert.equal(definition.category, 'virtualization');
+  assert.equal(definition.groups, undefined);
+  assert.deepEqual(definition.suite, {
+    kind: 'axvisor-board',
+    board: 'orangepi-5-plus',
+    cases: ['board-orangepi-5-plus/industrial-tiered'],
+  });
+  assert.equal(definition.source, 'tests/benchmarks/axvisor/board-orangepi-5-plus/industrial-tiered');
+  assert.deepEqual(
+    Object.keys(CASES).filter((caseId) => caseId.startsWith('industrial-')),
+    ['industrial-tiered'],
+  );
 });
 
 test('case metadata and flags fall back cleanly for unknown cases', () => {
@@ -125,6 +155,17 @@ test('matchChecks requires every declared suite field to match', () => {
   assert.deepEqual(
     matchChecks({kind: 'ktest-board', package: 'axvm', test: 'vcpu_perf'}, checks).map((c) => c.id),
     ['test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf'],
+  );
+  assert.deepEqual(
+    matchChecks(
+      {
+        kind: 'axvisor-board',
+        board: 'orangepi-5-plus',
+        cases: ['board-orangepi-5-plus/industrial-tiered'],
+      },
+      checks,
+    ).map((c) => c.id),
+    ['test-axvisor-self-hosted-board-orangepi-5-plus-industrial-tiered'],
   );
   assert.deepEqual(matchChecks({kind: 'starry-app-qemu', cases: ['sysbench']}, checks), []);
   assert.deepEqual(matchChecks(null, checks), []);
@@ -187,9 +228,19 @@ test('describeProvenance resolves checks, physical environments, and source dire
 
   // Board-specific suite names map to the canonical physical board environment.
   assert.deepEqual(
+    describeProvenance('ivshmem-roundtrip', checks).checks.map((check) => check.id),
+    ['test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark'],
+  );
+  assert.deepEqual(
     describeProvenance('ivshmem-roundtrip', checks).environments.map((env) => env.id),
     ['board:orangepi-5-plus'],
   );
+  const industrial = describeProvenance('industrial-tiered', checks);
+  assert.deepEqual(industrial.checks.map((check) => check.id), [
+    'test-axvisor-self-hosted-board-orangepi-5-plus-industrial-tiered',
+  ]);
+  assert.deepEqual(industrial.environments.map((env) => env.id), ['board:orangepi-5-plus']);
+  assert.equal(industrial.source, 'tests/benchmarks/axvisor/board-orangepi-5-plus/industrial-tiered');
   assert.deepEqual(describeProvenance('brand-new', checks), {checks: [], environments: [], source: null});
   assert.deepEqual(describeProvenance('block-io', null).checks, []);
 });

@@ -24,6 +24,119 @@ ci_perf_report = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ci_perf_report)
 
 
+def industrial_tiered_backend_log(
+    backend: str,
+    *,
+    board_id: str = "OrangePi-5-Plus-1",
+    board_type: str = "OrangePi-5-Plus",
+    manifest_sha: str = "a" * 64,
+    tps: int | str = 112700,
+    summary_tps: int | str | None = None,
+    summary_valid: str = "1",
+    done_status: str | None = "ok",
+    include_board: bool = True,
+    include_manifest: bool = True,
+    include_summary: bool = True,
+) -> str:
+    heading = "KVM" if backend == "kvm" else "AxVisor"
+    lines = [f"==> {heading} board run on {board_id}"]
+    if include_manifest:
+        lines.append(
+            f"INDUSTRIAL_TIERED_MANIFEST backend={backend} "
+            f"manifest=SHA256SUMS files=6 sha256={manifest_sha}"
+        )
+    if include_board:
+        lines.extend(
+            [
+                f"  board_type: {board_type}",
+                f"  board_id: {board_id}",
+            ]
+        )
+    if include_summary:
+        metric = tps if summary_tps is None else summary_tps
+        lines.append(
+            f"INDUSTRIAL_TIERED_SUMMARY backend={backend} repeats=3 "
+            f"valid={summary_valid} closed_transactions_per_s={metric}"
+        )
+    if done_status is not None:
+        lines.append(
+            f"INDUSTRIAL_TIERED_DONE backend={backend} status={done_status}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def industrial_tiered_result_line(
+    kvm_tps: float,
+    axvisor_tps: float,
+    *,
+    board_id: str = "OrangePi-5-Plus-1",
+    protocol: str = "industrial-tiered",
+    manifest_sha: str = "a" * 64,
+    threshold: float = 10.0,
+    overrides: dict[str, str] | None = None,
+) -> str:
+    change = (axvisor_tps - kvm_tps) / kvm_tps * 100.0
+    verdict = "pass" if change >= threshold else "below-threshold"
+    fields = {
+        "comparable": "1",
+        "board": "OrangePi-5-Plus",
+        "board_id": board_id,
+        "protocol": protocol,
+        "period_ms": "10",
+        "periods": "100",
+        "settle_ms": "150",
+        "repeats": "3",
+        "max_batch": "32768",
+        "search": "double-then-bisect",
+        "asset_manifest": "SHA256SUMS",
+        "asset_manifest_files": "6",
+        "asset_manifest_sha256": manifest_sha,
+        "kvm_closed_transactions_per_s": f"{kvm_tps:.3f}",
+        "axvisor_closed_transactions_per_s": f"{axvisor_tps:.3f}",
+        "closed_change_percent": f"{change:.3f}",
+        "improvement_percent": f"{change:.3f}",
+        "threshold_percent": f"{threshold:.3f}",
+        "verdict": verdict,
+    }
+    if overrides:
+        fields.update(overrides)
+    return "INDUSTRIAL_TIERED_RESULT " + " ".join(
+        f"{key}={value}" for key, value in fields.items()
+    )
+
+
+def industrial_tiered_combined_log(
+    *,
+    kvm_log: str | None = None,
+    axvisor_log: str | None = None,
+    kvm_tps: float = 120000,
+    axvisor_tps: float = 112700,
+    protocol: str = "industrial-tiered",
+    manifest_sha: str = "a" * 64,
+    result_overrides: dict[str, str] | None = None,
+) -> str:
+    if kvm_log is None:
+        kvm_log = industrial_tiered_backend_log(
+            "kvm",
+            manifest_sha=manifest_sha,
+            tps=kvm_tps,
+        )
+    if axvisor_log is None:
+        axvisor_log = industrial_tiered_backend_log(
+            "axvisor",
+            manifest_sha=manifest_sha,
+            tps=axvisor_tps,
+        )
+    result = industrial_tiered_result_line(
+        kvm_tps,
+        axvisor_tps,
+        protocol=protocol,
+        manifest_sha=manifest_sha,
+        overrides=result_overrides,
+    )
+    return kvm_log + axvisor_log + result + "\n"
+
+
 class PerformanceReportTests(unittest.TestCase):
     def test_runtime_memory_requires_one_complete_formal_result(self):
         check = "arceos-performance-runtime-memory-aarch64"
@@ -263,6 +376,273 @@ class PerformanceReportTests(unittest.TestCase):
             ci_perf_report.render_report(
                 "task-switch", "Task switch", "AXVISOR_TASK_SWITCH_BENCH_BEGIN groups=10"
             )
+
+    def test_industrial_tiered_report_renders_single_tps_metric(self):
+        log_text = industrial_tiered_combined_log()
+        report = ci_perf_report.render_report(
+            "test-axvisor-self-hosted-board-orangepi-5-plus-industrial-tiered",
+            "Board OrangePi 5 Plus · KVM vs AxVisor industrial tiered",
+            log_text,
+        )
+        self.assertIn("Industrial tiered KVM vs AxVisor", report)
+        self.assertIn(
+            "| closed-loop transactions (TPS) | 120000.000 | 112700.000 "
+            "| -6.083% | below-threshold |",
+            report,
+        )
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(log_text),
+            [
+                {
+                    "name": "industrial-tiered/closed-transactions",
+                    "unit": "TPS",
+                    "value": 112700.0,
+                    "kvm_baseline": 120000.0,
+                    "verdict": "below-threshold",
+                    "improvement_percent": -6.083,
+                }
+            ],
+        )
+
+    def test_industrial_tiered_pass_verdict_keeps_positive_improvement(self):
+        log_text = industrial_tiered_combined_log(
+            kvm_tps=100000,
+            axvisor_tps=115000,
+        )
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(log_text),
+            [
+                {
+                    "name": "industrial-tiered/closed-transactions",
+                    "unit": "TPS",
+                    "value": 115000.0,
+                    "kvm_baseline": 100000.0,
+                    "verdict": "pass",
+                    "improvement_percent": 15.0,
+                }
+            ],
+        )
+
+    def test_industrial_tiered_comparable_zero_skip_and_fail_are_readable(self):
+        cases = (
+            (
+                "INDUSTRIAL_TIERED_RESULT comparable=0 reason=search-incomplete",
+                "| uncomparable | search-incomplete |",
+            ),
+            (
+                "INDUSTRIAL_TIERED_SKIP backend=all reason=assets-missing",
+                "| skipped | all | assets-missing |",
+            ),
+            (
+                "INDUSTRIAL_TIERED_FAIL backend=kvm reason=search-incomplete",
+                "| failed | search-incomplete |",
+            ),
+        )
+        for log_text, row in cases:
+            with self.subTest(row=row):
+                report = ci_perf_report.render_report(
+                    "industrial-tiered",
+                    "Industrial tiered",
+                    log_text,
+                )
+                self.assertIn(row, report)
+                self.assertEqual(
+                    ci_perf_report.render_benchmarks(log_text),
+                    [],
+                )
+
+    def test_industrial_tiered_requires_paired_evidence(self):
+        cases = (
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", include_summary=False
+                    )
+                ),
+                "summary missing",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", summary_tps=112701
+                    )
+                ),
+                "summary mismatch",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", summary_valid="0"
+                    )
+                ),
+                "summary invalid",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", done_status=None
+                    )
+                ),
+                "done missing",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", done_status="failed"
+                    )
+                ),
+                "done failed",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", include_manifest=False
+                    )
+                ),
+                "manifest missing",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", manifest_sha="b" * 64
+                    )
+                ),
+                "manifest mismatch",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", include_board=False
+                    )
+                ),
+                "board type missing",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", board_type="OtherBoard"
+                    )
+                ),
+                "board type mismatch",
+            ),
+        )
+        for log_text, label in cases:
+            with self.subTest(label=label):
+                report = ci_perf_report.render_report(
+                    "industrial-tiered",
+                    "Industrial tiered",
+                    log_text,
+                )
+                self.assertIn("| uncomparable | invalid |", report)
+                self.assertEqual(
+                    ci_perf_report.render_benchmarks(log_text),
+                    [],
+                )
+
+    def test_industrial_tiered_rejects_invalid_result_and_conflicts(self):
+        valid = industrial_tiered_combined_log()
+        cases = (
+            (
+                industrial_tiered_combined_log(protocol="invalid"),
+                "protocol",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    result_overrides={"unexpected": "1"}
+                ),
+                "unexpected field",
+            ),
+            (
+                valid
+                + industrial_tiered_result_line(120000, 112800)
+                + "\n",
+                "conflicting result",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    result_overrides={"closed_change_percent": "0.000"}
+                ),
+                "closed change",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    result_overrides={"improvement_percent": "0.000"}
+                ),
+                "improvement",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    result_overrides={"verdict": "pass"}
+                ),
+                "verdict",
+            ),
+        )
+        for log_text, label in cases:
+            with self.subTest(label=label):
+                report = ci_perf_report.render_report(
+                    "industrial-tiered",
+                    "Industrial tiered",
+                    log_text,
+                )
+                self.assertIn("| uncomparable | invalid |", report)
+                self.assertEqual(
+                    ci_perf_report.render_benchmarks(log_text),
+                    [],
+                )
+
+    def test_industrial_tiered_rejects_nonfinite_and_nonpositive_metrics(self):
+        cases = (
+            (
+                industrial_tiered_combined_log(
+                    result_overrides={
+                        "kvm_closed_transactions_per_s": "nan"
+                    }
+                ),
+                "nan kvm",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    result_overrides={
+                        "axvisor_closed_transactions_per_s": "inf"
+                    }
+                ),
+                "inf axvisor",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    result_overrides={"threshold_percent": "nan"}
+                ),
+                "nan threshold",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    result_overrides={
+                        "kvm_closed_transactions_per_s": "0.000"
+                    }
+                ),
+                "zero kvm",
+            ),
+            (
+                industrial_tiered_combined_log(
+                    axvisor_log=industrial_tiered_backend_log(
+                        "axvisor", summary_tps="nan"
+                    )
+                ),
+                "nan summary",
+            ),
+        )
+        for log_text, label in cases:
+            with self.subTest(label=label):
+                report = ci_perf_report.render_report(
+                    "industrial-tiered",
+                    "Industrial tiered",
+                    log_text,
+                )
+                self.assertIn("| uncomparable | invalid |", report)
+                self.assertEqual(
+                    ci_perf_report.render_benchmarks(log_text),
+                    [],
+                )
 
 
 class ArceOSComponentReportTests(unittest.TestCase):

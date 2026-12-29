@@ -1,0 +1,39 @@
+[base]
+id = 1
+name = "linux-industrial-tiered"
+guest_type = "virtualized"
+cpu_num = 1
+# Linux runs on A55 CPU0; Zephyr runs on A55 CPU2.
+phys_cpu_ids = [0x00]
+
+[kernel]
+entry_point = 0x8020_0000
+kernel_load_addr = 0x8020_0000
+dtb_load_addr = 0x8000_0000
+kernel_path = "${env:INDUSTRIAL_TIERED_BOARD_DIR:-/guest/industrial-tiered}/linux/Image"
+ramdisk_path = "${env:INDUSTRIAL_TIERED_BOARD_DIR:-/guest/industrial-tiered}/linux/initramfs.cpio.gz"
+ramdisk_load_addr = 0x8400_0000
+cmdline = "rdinit=/init console=ttyS0 loglevel=3 quiet industrial_tiered_backend=axvisor"
+memory_regions = [
+  { gpa = 0x8000_0000, size = 0x2000_0000 },
+]
+
+[devices]
+passthrough = []
+disabled = []
+
+[[devices.virtual]]
+id = "console0"
+model = "uart16550-mmio"
+address = 0xfeb50000
+
+[[devices.virtual]]
+id = "industrial-tiered-ivshmem"
+model = "ivshmem-pci"
+group_id = 11
+peer_id = 1
+max_peers = 2
+common_size = 0
+output_size = 0x10000
+message_lanes = false
+bar2_cache = "non-cacheable"

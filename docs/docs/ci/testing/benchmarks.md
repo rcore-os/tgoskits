@@ -34,7 +34,7 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 ### 1.2 基准调度
 
-性能工作流按 UTC `40 21 * * *` 调度，对应北京时间次日 05:40；它与 Starry Apps 的 `0 18 * * *`、AxVisor Nightly 的 `20 19 * * *` 分开。该时间给 AxVisor 当前最长的 90 分钟板卡检查留出间隔，但 GitHub 调度延迟、runner 排队和实体板卡占用仍可能改变实际开始时间。
+性能工作流按 UTC `40 21 * * *` 调度，对应北京时间次日 05:40；它与 Starry Apps 的 `0 18 * * *`、AxVisor Nightly 的 `20 19 * * *` 分开。该时间给 AxVisor 当前最长的 180 分钟板卡检查留出间隔，但 GitHub 调度延迟、runner 排队和实体板卡占用仍可能改变实际开始时间。
 
 `benchmarks.yml` 的 workflow concurrency group 使用 `benchmarks-${{ github.ref }}` 且 `cancel-in-progress: false`。因此新事件不会取消正在运行的同一分支基准任务。结束后的 `benchmark-updates` job 只整理本次增量并 dispatch `docs.yml`；Pages 发布由 docs workflow 的 `docs-pages` 队列串行处理。
 
@@ -44,7 +44,7 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 ### 2.1 矩阵分组
 
-`build_benchmarks_plan()` 在启用检查后按 `group` 和 `runs_on` 拆分矩阵。ArceOS 性能 check 进入单一 `arceos_performance_matrix`；AxVisor 性能 check 进入 `axvisor_performance_matrix`；Starry Apps 中不含 `board` 的行进入 `starry_performance_matrix`，含 `board` 的行进入 `starry_board_performance_matrix`。当前清单因此规划为 3 个 ArceOS（2 个板卡、1 个 QEMU）、3 个 AxVisor、6 个 Starry QEMU 和 4 个 Starry 板卡 check。
+`build_benchmarks_plan()` 在启用检查后按 `group` 和 `runs_on` 拆分矩阵。ArceOS 性能 check 进入单一 `arceos_performance_matrix`；AxVisor 性能 check 进入 `axvisor_performance_matrix`；Starry Apps 中不含 `board` 的行进入 `starry_performance_matrix`，含 `board` 的行进入 `starry_board_performance_matrix`。当前清单因此规划为 3 个 ArceOS（2 个板卡、1 个 QEMU）、4 个 AxVisor、6 个 Starry QEMU 和 4 个 Starry 板卡 check。
 
 | `group` | 矩阵 | 运行环境 | 报告前缀 |
 | --- | --- | --- | --- |
@@ -71,6 +71,27 @@ Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使
 AxVisor 板卡性能用例位于 `tests/benchmarks/axvisor`；`board_test_group_roots()` 将该目录纳入默认 `.` 组，因此 `--board` 和 `--test-case` 仍通过原入口选择用例。`vm_configs` 是宿主 initramfs 的打包输入，客户机启动资源由 `prepare_guest_payload()` 放到 `/guest/builtin`，不再嵌入宿主内核。无宿主块设备的 VCPU 用例直接保留内存根。
 
 运行 Orange Pi 5 Plus 的 `ivshmem-benchmark` 测例前，部署方将同批 Linux `Image`、`ivshmem.ko`、`ivshmem-linux-bench` 与 Zephyr 镜像、DTB 从 tgosimages `orangepi.tar.xz` 安装到板端持久根分区 `/guest/ivshmem/benchmark/`。Linux 逐轮发出整块载荷，Zephyr 读完后原样回传，Linux 校验全部字节。`ci_perf_report.py` 将 Linux 发送与接收的速率写入 `ivshmem-roundtrip/` 序列。Linux 从 SD 卡根分区 `/dev/mmcblk0p2` 启动，DTB 由 AxVisor 生成。 [板卡基准与镜像准备](https://github.com/rcore-os/tgoskits/tree/dev/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark)
+
+Orange Pi 5 Plus 的独立工业分级实时闭环基准位于
+`tests/benchmarks/axvisor/board-orangepi-5-plus/industrial-tiered/`。它在同一实体板上比较
+KVM 与 AxVisor：Linux 运行真实 OpenPLC Runtime v4.4.1（`plc_main`，上游 commit
+`fe0ccceb95406c3ad35ad9aa6490966b8cd09be7`），Zephyr 作为实时模拟设备，两端经 PCI
+IVSHMEM 通信。宿主与客户机均从内存启动，板载分区只读挂载，依赖、构建、宿主准备和
+运行脚本全部位于 `industrial-tiered` 目录内。
+
+基准使用 `protocol=industrial-tiered`，主机侧日志标记使用 `TIERED_HOST_` 前缀。
+CI 检查
+`test-axvisor-self-hosted-board-orangepi-5-plus-industrial-tiered` 的 suite 为
+`kind = "axvisor-board"`、`board = "orangepi-5-plus"` 与
+`cases = ["board-orangepi-5-plus/industrial-tiered"]`，执行
+`bash tests/benchmarks/axvisor/board-orangepi-5-plus/industrial-tiered/run.sh --allow-missing-dependencies`；
+缺少依赖时输出明确的跳过标记而不生成成绩。正式对比前仍需在同一实体板上约束调频、
+隔离与散热条件。
+
+站点只展示指标 `industrial-tiered/closed-transactions`，单位为 `TPS`，数值为 AxVisor
+的工业控制闭环吞吐量，并携带 `kvm_baseline`、`improvement_percent` 与 `verdict`。
+完整契约与复现方式见
+[工业分级实时闭环基准说明](https://github.com/rcore-os/tgoskits/tree/dev/tests/benchmarks/axvisor/board-orangepi-5-plus/industrial-tiered)。
 
 OrangePi 网络吞吐检查选择 `benchmark/network-throughput` 并显式传入 `--board-config board-orangepi-5-plus.toml`，避免应用同时提供 OrangePi 与 AKA 配置时无法确定配置文件。`tests/benchmarks/starry/network-throughput/network-bench.sh` 使用 ostool-server 专用 3000 端口的 HTTP 上传、下载和终态查询接口；每条流只有在 `completed` 且客户端与服务端字节数一致时才计入结果。`STARRY_NETWORK_BENCH_RESULT` 经报告器保存为 `network-throughput/<case>/<direction>`，与原 iperf3 指标分别保留历史。
 
@@ -112,7 +133,7 @@ flowchart TD
 
 ## 3. 报告与历史
 
-`reusable-check-matrix.yml` 负责单个 check 的报告渲染和 artifact 上传：`matrix.performance_report` 为真时，它调用 `tools/ci/ci_perf_report.py` 生成 Markdown 与 JSON，并把 artifact 命名为 `${performance_artifact_prefix}-${check_id}`。前缀由 `_normalize_check()` 根据解析后的 `group` 推导，因此各性能组的报告 artifact 前缀互不混用。
+`reusable-check-matrix.yml` 负责单个 check 的报告渲染和 artifact 上传：`matrix.performance_report` 为真时，它调用 `tools/ci/ci_perf_report.py` 生成 Markdown 与 JSON，并把 artifact 命名为 `${performance_artifact_prefix}-${check_id}`。前缀由 `_normalize_check()` 根据解析后的 `group` 推导，因此各性能组的报告 artifact 前缀互不混用。若检查在 `${runner.temp}/benchmark-raw/` 留下原始日志，matrix job 还会上传 `${performance_artifact_prefix}-raw-${check_id}` 制品；不存在原始目录的既有检查保持原行为。
 
 对于 ArceOS，`ci_perf_report.py` 按 check ID 区分组件基准与运行时内存：组件 check 只接受对应 `load` 或 `call` 协议，runtime-memory check 只接受一次完整的 `ARCEOS_RUNTIME_MEMORY_RESULT` 三项指标；缺失、重复、非有限值或混入其他协议都会失败。组件 JSON 使用 `component-bench/` 用例前缀，运行时内存 JSON 使用 `runtime-memory/` 用例前缀，因此同一 `arceos-nightly-performance` 报告前缀下仍能按 check 和用例分别归档，进入 `arceos` 历史后也不会合并成同一组指标。
 

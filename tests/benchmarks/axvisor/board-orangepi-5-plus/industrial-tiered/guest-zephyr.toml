@@ -1,0 +1,32 @@
+[base]
+id = 2
+name = "zephyr-industrial-tiered"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [0x200]
+
+[kernel]
+# Raw zephyr.bin enters at its load address; do not copy the ELF e_entry.
+entry_point = 0x4000_0000
+kernel_load_addr = 0x4000_0000
+dtb_load_addr = 0x4700_0000
+kernel_path = "${env:INDUSTRIAL_TIERED_BOARD_DIR:-/guest/industrial-tiered}/zephyr/axvisor/zephyr.bin"
+dtb_path = "${env:INDUSTRIAL_TIERED_BOARD_DIR:-/guest/industrial-tiered}/zephyr/axvisor/zephyr.dtb"
+memory_regions = [
+  { gpa = 0x4000_0000, size = 0x0800_0000 },
+]
+
+[devices]
+passthrough = []
+disabled = []
+
+[[devices.virtual]]
+id = "industrial-tiered-ivshmem"
+model = "ivshmem-pci"
+group_id = 11
+peer_id = 0
+max_peers = 2
+common_size = 0
+output_size = 0x10000
+message_lanes = false
+bar2_cache = "non-cacheable"

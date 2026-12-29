@@ -1,0 +1,30 @@
+board_type = "OrangePi-5-Plus"
+cmdline = "console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 cpufreq.default_governor=performance axvisor.vm_start=2 axvisor.vm_prepare=1"
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)kernel panic",
+  "Failed to initialize guest VM",
+  "Failed to start VM",
+  "VFS: Cannot open root device",
+  "(?m)^(?:\\[VM \\d+\\] )?INDUSTRIAL_TIERED_FAIL\\b.*$",
+  "(?m)^✗ VM\\[\\d+\\] failed to start: .*$",
+  "(?m)^✗ Failed to attach VM\\[\\d+\\] console: .*$",
+  "(?m)^Error: .*$",
+]
+timeout = 1800
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start --console 1"
+success_regex = [
+  "(?m)^✓ Attached VM\\[1\\] console; use Ctrl\\+X, then h to return to the shell\\s*$",
+]
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "industrial-tiered>"
+shell_cmd = "start"
+success_regex = [
+  "(?m)^(?:\\[VM \\d+\\] )?INDUSTRIAL_TIERED_DONE backend=axvisor status=ok\\s*$",
+]
+timeout = 1700
