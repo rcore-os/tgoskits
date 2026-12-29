@@ -1,6 +1,6 @@
-# 在 x86_64 Starry 里启动 RISC-V、x86_64 或 AArch64 Starry
+# 在 x86_64 Starry 里启动 RISC-V、x86_64、AArch64 或 LoongArch64 Starry
 
-外层 Starry 运行 QEMU。内层默认启动 RISC-V Starry，也可以选择 x86_64 或 AArch64 Starry。内层内核启动后，PID 1 做进程和文件读写测例，随后关机。外层检查串口输出和 QEMU 退出状态，确认本次测例确实执行完毕。RISC-V 场景可以直接运行，也可以让外层的 Codex CLI 执行命令并读回结果。
+外层 Starry 运行 QEMU。内层默认启动 RISC-V Starry，也可以选择 x86_64、AArch64 或 LoongArch64 Starry。内层内核启动后，PID 1 做进程和文件读写测例，随后关机。外层检查串口输出和 QEMU 退出状态，确认本次测例确实执行完毕。RISC-V 场景可以直接运行，也可以让外层的 Codex CLI 执行命令并读回结果。
 
 ## 1. 启动方式
 
@@ -46,7 +46,25 @@ bash apps/starry/nested-qemu/run.sh --inner-arch aarch64
 串口（`console=ttyAMA0`）报告启动和测例结果。PID 1 等串口发送完毕再关机，
 确保外层收到完整结果。此内层目标使用直接运行模式。
 
-### 1.4 通过 Codex 运行 RISC-V 内层客机
+### 1.4 启动 LoongArch64 内层客机
+
+需要 `qemu-system-loongarch64`、`loongarch64-linux-musl-gcc`、`llvm-objcopy`
+（也可使用 Rust 工具链中的 `llvm-tools`）和 LoongArch64 OVMF 固件。
+冷缓存时由 `cargo xtask ovmf --arch loongarch64` 准备固件。
+
+```bash
+bash apps/starry/nested-qemu/run.sh --inner-arch loongarch64
+```
+
+脚本用 `qemu-loongarch64` preset 构建单核 `loongarch64-unknown-none-softfloat`
+内核。已有镜像时，`NESTED_KERNEL` 接受同一 preset 生成的 `starry` ELF。
+脚本用 `llvm-objcopy --strip-all -O binary` 导出 `EFI/BOOT/BOOTLOONGARCH64.EFI`，
+并在同一 ESP 目录放置 `cmdline.txt` 与 `initramfs.cpio`。内层用 `virt`、
+`la464`、单核 TCG 和 512 MiB 内存启动。OVMF CODE 只读，VARS 和可写
+FAT ESP 使用逐轮副本。内层超时为 420 秒，为双层 TCG 下的 UEFI 启动和测例
+留出时间。PID 1 经 `console=ttyS0` 输出测例结果。此目标使用直接运行模式。
+
+### 1.5 通过 Codex 运行 RISC-V 内层客机
 
 [本地模拟服务](codex.py) 复用 [Codex CLI 测试驱动](../codex-cli/tests/run.py) 的 Responses API 消息格式。外层客机通过 QEMU 用户网络访问宿主回环地址。实际运行的 Codex CLI 先启动内层 QEMU，再读取日志最后两行。模型回复由测试驱动给出，无需 API 密钥。
 
@@ -70,7 +88,7 @@ bash apps/starry/nested-qemu/run.sh --codex
 
 [boot.sh](boot.sh) 先检查 QEMU 退出值，再核对内层标记。出现 `NESTED_INIT_FAILED` 时，步骤 1、2 对应身份和启动标识，步骤 3 至 5 对应创建子进程、等待和文件回读。
 
-串口判定读取内层 QEMU 的输出。x86_64 与 AArch64 都要求唯一的 `NESTED_INIT_STARTED` 先于唯一且完整匹配的 `NESTED_INIT_OK`，并持续扫描到输出结束。成功行之后如有失败标记，本轮仍判定失败。验收确认匹配启动参数和归档标识的 PID 1 完成了测例。内核日志等级与横幅供排障时参考，镜像摘要由 `run.sh` 在启动前记录。
+串口判定读取内层 QEMU 的输出。x86_64、AArch64 和 LoongArch64 都要求唯一的 `NESTED_INIT_STARTED` 先于唯一且完整匹配的 `NESTED_INIT_OK`，并持续扫描到输出结束。成功行之后如有失败标记，本轮仍判定失败。验收确认匹配启动参数和归档标识的 PID 1 完成了测例。内核日志等级与横幅供排障时参考，镜像摘要由 `run.sh` 在启动前记录。
 
 串口判定失败时，`NESTED_JUDGE` 输出架构及测例开始行和成功行的计数，分别为 `started` 和 `count`。`bad=1` 表示检测到标记顺序错误、成功行内容不匹配或失败标记。
 

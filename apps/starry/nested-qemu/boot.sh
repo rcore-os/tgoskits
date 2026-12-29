@@ -9,6 +9,7 @@ trap 'rm -rf -- "$dir"' EXIT
 
 loader=./lib/ld-linux-x86-64.so.2
 qemu=./qemu-system-$inner_arch
+time_limit=300
 set -- -accel tcg,thread=single,tb-size=32 -smp 1 \
     -nodefaults -display none -monitor none -serial stdio -nic none -no-reboot
 case "$inner_arch" in
@@ -18,10 +19,17 @@ case "$inner_arch" in
             -bios ./opensbi.bin -kernel ./inner.bin -initrd ./init.cpio \
             -append "console=ttyS0 rdinit=/init -- $id"
         ;;
-    x86_64)
+    x86_64|loongarch64)
         cp OVMF_VARS.fd "$dir/vars.fd"
         cp -R esp "$dir/esp"
-        set -- "$@" -L ./qemu-data -machine q35 -cpu IvyBridge -m 512M \
+        if [ "$inner_arch" = x86_64 ]; then
+            set -- "$@" -L ./qemu-data -machine q35 -cpu IvyBridge
+        else
+            # Leave room for UEFI and the guest under double TCG.
+            time_limit=420
+            set -- "$@" -machine virt -cpu la464
+        fi
+        set -- "$@" -m 512M \
             -drive if=pflash,format=raw,unit=0,readonly=on,file=./OVMF_CODE.fd \
             -drive "if=pflash,format=raw,unit=1,file=$dir/vars.fd" \
             -drive "format=raw,file=fat:rw:$dir/esp"
@@ -40,14 +48,14 @@ esac
     status=0
     echo NESTED_QEMU_START
     set -x
-    timeout -k 5 300 "$loader" --library-path ./lib "$qemu" "$@" 2>&1 || status=$?
+    timeout -k 5 "$time_limit" "$loader" --library-path ./lib "$qemu" "$@" 2>&1 || status=$?
     set +x
     echo "$status" > "$dir/status"
 } | tee "$log"
 status=$(cat "$dir/status")
 echo "NESTED_QEMU_EXIT $status"
 test "$status" = 0
-# Require one start and one success for x86_64 and AArch64, in that order,
+# Require one start and one success for x86_64, AArch64 and LoongArch64, in that order,
 # and reject any subsequent failure.
 tr -d '\r' < "$log" | awk -v id="$id" -v arch="$inner_arch" '
     BEGIN { require_start = arch != "riscv64" }
