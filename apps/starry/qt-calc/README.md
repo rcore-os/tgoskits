@@ -1,6 +1,6 @@
-# Qalculate-QT — Qt6 Calculator Test for StarryOS
+# Qalculate-QT — Qt6 Calculator Test for Starry
 
-Tests Qt6/Wayland integration on StarryOS by running the
+Tests Qt6/Wayland integration on Starry by running the
 [Qalculate-QT](https://qalculate.github.io/) calculator under the
 Weston compositor with the DRM backend (pixman software renderer).
 

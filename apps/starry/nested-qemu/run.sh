@@ -4,7 +4,7 @@ app=$(cd "$(dirname "$0")" && pwd)
 cd "$app/../../.."
 
 usage() {
-    echo "usage: $0 [--inner-arch riscv64|x86_64] [--codex]"
+    echo "usage: $0 [--inner-arch riscv64|x86_64|aarch64] [--codex]"
 }
 
 inner_arch=riscv64
@@ -13,7 +13,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --inner-arch)
             case "${2:-}" in
-                riscv64|x86_64) inner_arch=$2 ;;
+                riscv64|x86_64|aarch64) inner_arch=$2 ;;
                 *) usage >&2; exit 2 ;;
             esac
             shift 2
@@ -23,7 +23,7 @@ while [[ $# -gt 0 ]]; do
         *) usage >&2; exit 2 ;;
     esac
 done
-if [[ $inner_arch == x86_64 && ${NESTED_CODEX:-} == 1 ]]; then
+if [[ $inner_arch != riscv64 && ${NESTED_CODEX:-} == 1 ]]; then
     echo "--codex requires a riscv64 inner guest" >&2
     exit 2
 fi
@@ -38,14 +38,18 @@ if [[ -z ${NESTED_KERNEL:-} ]]; then
     case "$inner_arch" in
         riscv64)
             cargo xtask starry build --arch riscv64 --preset qemu-riscv64 --smp 1
-            NESTED_KERNEL=${CARGO_TARGET_DIR:-target}/riscv64gc-unknown-none-elf/release/starryos.bin
+            NESTED_KERNEL=${CARGO_TARGET_DIR:-target}/riscv64gc-unknown-none-elf/release/starry.bin
             ;;
         x86_64)
-            # The outer x86_64 build also emits a binary named starryos.
+            # The outer x86_64 build also emits a binary named starry.
             inner_target_dir="${CARGO_TARGET_DIR:-target}/nested-qemu-inner"
             CARGO_TARGET_DIR="$inner_target_dir" cargo xtask starry build \
                 --arch x86_64 --preset qemu-x86_64 --smp 1 -c "$app/inner-x86_64.toml"
-            NESTED_KERNEL=$inner_target_dir/x86_64-unknown-none/release/starryos
+            NESTED_KERNEL=$inner_target_dir/x86_64-unknown-none/release/starry
+            ;;
+        aarch64)
+            cargo xtask starry build --arch aarch64 --preset qemu-aarch64 --smp 1
+            NESTED_KERNEL=${CARGO_TARGET_DIR:-target}/aarch64-unknown-none-softfloat/release/starry.bin
             ;;
     esac
 fi
@@ -58,7 +62,7 @@ mkdir -p "$NESTED_ASSETS/initrd/tmp"
 cp "$NESTED_ASSETS/boot-id" "$NESTED_ASSETS/initrd/"
 
 case "$inner_arch" in
-    riscv64)
+    riscv64|aarch64)
         kernel="$NESTED_ASSETS/inner.bin"
         initramfs="$NESTED_ASSETS/init.cpio"
         cp "$NESTED_KERNEL" "$kernel"

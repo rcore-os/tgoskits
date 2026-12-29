@@ -8,10 +8,10 @@ use somehal::power::{CpuOnError, SecondaryCpuStartupStatus};
 #[cfg(feature = "smp")]
 const CPU_ALIVE_TIMEOUT_SECONDS: usize = 10;
 
-struct PowerImpl;
+/// CPU release, system shutdown, and reset.
+pub struct Power;
 
-#[impl_plat_interface]
-impl PowerIf for PowerImpl {
+impl PowerIf for Power {
     /// Requests that the platform release the given CPU core.
     ///
     /// Where `cpu_id` is the logical CPU ID (0, 1, ..., N-1, N is the number of

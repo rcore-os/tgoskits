@@ -1,6 +1,6 @@
 # Starry Apache App
 
-Apache on StarryOS uses the same top-level directory split as `apps/starry/nginx`.
+Apache on Starry uses the same top-level directory split as `apps/starry/nginx`.
 
 ## Modes
 

@@ -1,0 +1,14 @@
+id = "3615-warm-acpi"
+pr = 3615
+title = "热启动 ACPI 表校验"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "4657e8ce1dba5e156b26879d2714de1eb16319c0"
+head = "a755766e8f0c561136f885527b0d0c991d83be32"
+source = "https://github.com/rcore-os/tgoskits/pull/3615#pullrequestreview-6515446288"
+
+[[expected]]
+id = "rsdp-independent-prefix"
+path = "platforms/someboot/src/acpi/mod.rs"
+line = 146
+severity = "major"
+description = "非 UTF-8 OEM 分支仅检查整个 RSDP 的总和，未独立检查前 20 字节。可构造前缀损坏而 36 字节总和仍为零的记录。"

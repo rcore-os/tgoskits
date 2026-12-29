@@ -1,0 +1,14 @@
+id = "3428-regulator-claim"
+pr = 3428
+title = "电压域生命周期"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "c367b4e50f50e356e2f6d0d1d95415c023be1e4f"
+head = "b403d8fe62b9407848837c0cabc05644519996d0"
+source = "https://github.com/rcore-os/tgoskits/pull/3428#pullrequestreview-6493604293"
+
+[[expected]]
+id = "unknown-hardware-release"
+path = "virtualization/axvm/src/mediated_regulator.rs"
+line = 123
+severity = "major"
+description = "初始化可能已经写入硬件却未能确认默认电压，错误返回或异常析构仍释放域所有权，使下个使用者可认领状态未知的硬件。"

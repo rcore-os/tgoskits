@@ -75,7 +75,7 @@ sequenceDiagram
 
 新分配页没有隐式清零保证，具体文件系统在 EOF 可 short-read，因此 miss 路径必须显式把未读取尾部填零。否则 mmap 或扩展后的读取可能泄露旧物理页内容。
 
-目的 buffer 可能是 StarryOS 用户地址。实现先复制到临时 `PageCache` scratch，释放 cached-file 锁后再写入用户 buffer，使用户缺页可以取得 `AddrSpace` 锁，而不会形成 `CachedFile -> AddrSpace` 顺序。
+目的 buffer 可能是 Starry 用户地址。实现先复制到临时 `PageCache` scratch，释放 cached-file 锁后再写入用户 buffer，使用户缺页可以取得 `AddrSpace` 锁，而不会形成 `CachedFile -> AddrSpace` 顺序。
 
 ### 2.2 缓存写入
 

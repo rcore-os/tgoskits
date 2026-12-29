@@ -8,11 +8,11 @@
 
 `CommonConfig` 拥有 `target`、`features`、`rustflags`、确定性 `env`、`log`、`max_cpu_num` 和 `runtime`。默认配置不指定 target 和 CPU 上限，日志为 Warn，列表与环境为空。`RuntimeOptions` 中的缺省字段保持 `None`，不在反序列化时填入有效数值。
 
-`ArceosConfig` 组合公共配置与 package、to_bin、freestanding、app-c；`StarryConfig` 组合公共配置与 fit_its，package 固定为 starryos；`AxvisorConfig` 组合公共配置与 vm_configs，package 固定为 axvisor。仅在最外层 flatten 公共字段，末尾私有 extra 表收集并拒绝未知键。runtime 子表独立拒绝未知字段。输入 Schema 使用真实配置类型和 `OverlayControls`，隐藏 extra，限制根未知键，同时允许任意合法字符串环境键。
+`ArceosConfig` 组合公共配置与 package、to_bin、freestanding、app-c；`StarryConfig` 组合公共配置与 fit_its，package 固定为 starry；`AxvisorConfig` 组合公共配置与 vm_configs，package 固定为 axvisor。仅在最外层 flatten 公共字段，末尾私有 extra 表收集并拒绝未知键。runtime 子表独立拒绝未知字段。输入 Schema 使用真实配置类型和 `OverlayControls`，隐藏 extra，限制根未知键，同时允许任意合法字符串环境键。
 
 ### 1.2 依赖边界
 
-`components/ax-config` 是宿主 std 库，默认功能为空。Serde 和 thiserror 属于基本模型；可选 toml 功能启用工作区 TOML 与 Figment 0.10.19，可选 schema 功能启用工作区 Schemars。Figment 禁用默认功能和内置文件、环境 provider，由私有适配器提供已读取的原始 TOML 表。公开接口不暴露 Figment。
+`components/runtime/ax-config` 是宿主 std 库，默认功能为空。Serde 和 thiserror 属于基本模型；可选 toml 功能启用工作区 TOML 与 Figment 0.10.19，可选 schema 功能启用工作区 Schemars。Figment 禁用默认功能和内置文件、环境 provider，由私有适配器提供已读取的原始 TOML 表。公开接口不暴露 Figment。
 
 axbuild 启用 toml 与 schema。runtime/HAL 只通过 build-dependencies 使用基本 runtime helper，不向目标侧增加 TOML、Figment 或预设注册表。Cargo metadata、特性求解、MMU 和链接参数继续属于 axbuild 的自由函数，不在基础库复制。
 
@@ -69,7 +69,7 @@ CLI 和文件 preset 必须一致，预设的 target 约束 CLI target、arch �
 
 文件来源的有效 preset 与 CLI 选择不同：`ConfigInput::selection_preset` 只保存显式 CLI（含恢复的 CLI 选择）或 source-free 默认预设，文件自身的 preset 控制键随本次文件内容重新读取。快照不能将上次文件控制键提升为额外 CLI 约束，否则编辑同一文件选择另一个 preset 会产生伪冲突；显式 CLI preset 与新文件冲突时仍必须拒绝。
 
-`prepare_arceos_qemu_request()` 是允许无应用选择时使用 Hello World 的入口，仍先尝试恢复未被新选择器切断的快照；普通构建和 `config show` 使用 `prepare_arceos_request()`，缺少应用时明确报错。StarryOS 与 Axvisor 的无文件输入通过各自明确的标准 QEMU 映射选择预设。三个 resolver 都只返回待提交的快照，展示命令不保存它。
+`prepare_arceos_qemu_request()` 是允许无应用选择时使用 Hello World 的入口，仍先尝试恢复未被新选择器切断的快照；普通构建和 `config show` 使用 `prepare_arceos_request()`，缺少应用时明确报错。Starry 与 Axvisor 的无文件输入通过各自明确的标准 QEMU 映射选择预设。三个 resolver 都只返回待提交的快照，展示命令不保存它。
 
 OS 专属特性禁令也是请求有效性的一部分。Axvisor 的运行时 VMX/SVM 选择规则由同一校验器拒绝对应 Cargo 特性；依赖工作区 metadata 的平台特性限制也必须在 resolver 完成前执行，不能只在 Cargo 适配中才拒绝，否则 show 与 build 会不一致，失败输入还会抢先覆盖快照。
 

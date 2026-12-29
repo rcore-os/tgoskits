@@ -1,0 +1,14 @@
+id = "3268-overlay-retirement"
+pr = 3268
+title = "Overlay 文件身份生命周期"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "af9bb3799b4f19ba8b1c6f97f4f2d1a369e7dc83"
+head = "8907f58227ed0123eaa25f32cef679ebeaf182e0"
+source = "https://github.com/rcore-os/tgoskits/pull/3268#pullrequestreview-6525539723"
+
+[[expected]]
+id = "overlay-postcommit-retirement"
+path = "fs/axfs-backends/src/overlay/owner.rs"
+line = 309
+severity = "major"
+description = "最后一个可见绑定已删除后，重新读取上层链接或私有名字失败会提前返回，保留活跃身份，后续无删除再驱动逻辑退休，最终通知或资源回收可永久丢失。"

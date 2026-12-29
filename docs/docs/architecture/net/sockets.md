@@ -576,7 +576,7 @@ let (transport, peer_addr) = os_wait(future, timeout, signal_policy)?;
 ```
 
 这里的 `os_wait` 表示 consuming OS 的执行边界，不是 `ax-net` public API；ArceOS 和
-StarryOS 分别用自己的 scheduler/user-wait 语义驱动同一个 task-neutral future。
+Starry 分别用自己的 scheduler/user-wait 语义驱动同一个 task-neutral future。
 
 namespace 绑定代码只建立地址到 socket 的可见关联，实际 payload 传输仍由具体 `Transport` 拥有。Unix Stream 使用成对 ring buffer，和路径解析或文件系统节点生命周期分离。
 
@@ -636,12 +636,12 @@ datagram 的消息边界天然保留；`MSG_TRUNC`、接收缓冲区不足和 cm
 
 Unix transport 在 message metadata 中保存可 clone 的发送端凭据，并根据接收端 `SO_PASSCRED` 等选项生成控制消息。凭据来自 socket identity 和发送时上下文，不能在接收时用当前任务身份重新构造，否则跨进程传递会失真。
 
-- `PassCredentials(bool)` 启用后，datagram/seqpacket 接收端才会获得 `SocketCmsg::Credentials`；发送者 credentials 由 StarryOS 在每次 send 时注入。
-- `PeerCredentials(UnixCredentials)` 返回 transport 保存的 pid/uid/gid 和可选稳定进程 identity；StarryOS 会把 identity 投影到调用者的 PID namespace。
+- `PassCredentials(bool)` 启用后，datagram/seqpacket 接收端才会获得 `SocketCmsg::Credentials`；发送者 credentials 由 Starry 在每次 send 时注入。
+- `PeerCredentials(UnixCredentials)` 返回 transport 保存的 pid/uid/gid 和可选稳定进程 identity；Starry 会把 identity 投影到调用者的 PID namespace。
 - `ReceiveTimestamp(bool)` 在 Unix datagram/seqpacket 入队时记录 wall-clock 时间并返回 `SocketCmsg::Timestamp`；`MSG_PEEK` 不消费它。
 - stream channel 在连接建立时保存双方 credentials；datagram endpoint 保存创建者 credentials。
 
-`CMsgData` 是 `Box<dyn CMsgPayload>`。payload 必须可 clone，使 Unix datagram/seqpacket 的 `MSG_PEEK` 能复制 ancillary data 而不消费队首消息；StarryOS 仍负责 Linux `cmsghdr` 二进制编解码。`into_any()` 在 ABI 层恢复具体 payload 类型。
+`CMsgData` 是 `Box<dyn CMsgPayload>`。payload 必须可 clone，使 Unix datagram/seqpacket 的 `MSG_PEEK` 能复制 ancillary data 而不消费队首消息；Starry 仍负责 Linux `cmsghdr` 二进制编解码。`into_any()` 在 ABI 层恢复具体 payload 类型。
 
 ### 6.2 Vsock Socket
 
@@ -756,7 +756,7 @@ pub async fn poll_socket_io<P, F, T>(
 4. 否则注册 exclusive waker，再执行一次操作以闭合 readiness-versus-registration 窗口。
 5. 仍不可用时返回 `Pending`；future 被 drop 时清理 registrar，防止 timeout/signal 后留下 stale waiter。
 
-ArceOS 用自己的 executor 和相对 timeout 驱动该 future；StarryOS 用
+ArceOS 用自己的 executor 和相对 timeout 驱动该 future；Starry 用
 `block_on_user_timeout()` 同时观察用户 signal。按 Linux socket 语义，已完成或部分完成的
 I/O 优先返回；无限等待被 signal 打断时可进入 syscall restart policy，有限
 `SO_SNDTIMEO`/`SO_RCVTIMEO` 等待被 signal 打断时返回不可自动 restart 的 `EINTR`。

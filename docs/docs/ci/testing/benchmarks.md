@@ -11,7 +11,7 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 性能 check 的唯一定义位置是共享清单 `.github/ci/checks/benchmarks.toml`。`load_catalog()` 在文件名识别为 `benchmarks.toml` 时自动为每个 check 设置 `nightly_only` 与 `performance_report`，因此单项不再重复声明这两个字段；`group` 仍由每个 check 覆盖，用来选择矩阵和报告前缀。
 
-主 CI 在 [Workspace 清单](https://github.com/rcore-os/tgoskits/blob/dev/.github/ci/checks/workspace.toml) 中登记 `benchmark-host-checks`。修改 `scripts/axbuild/`、`benchmarks/`、`apps/arceos/task-switch/` 或 `apps/arceos/component-bench/` 时，拉取请求会在 `ubuntu-base` 上执行以下检查。
+主 CI 在 [Workspace 清单](https://github.com/rcore-os/tgoskits/blob/dev/.github/ci/checks/workspace.toml) 中登记 `benchmark-host-checks`。修改 `tools/axbuild/`、`tests/benchmarks/`、`apps/arceos/task-switch/` 或 `apps/arceos/component-bench/` 时，拉取请求会在 `ubuntu-base` 上执行以下检查。
 
 - 在 AArch64 上交叉测试 `task-switch` 的数据转换。
 - 检查 `block-rw-bench/rust` 的格式，运行 Clippy 和 `board_profiles` 测试。
@@ -68,15 +68,15 @@ ArceOS 矩阵中的两个组件板卡 check 各自构建并运行一次 OrangePi
 
 Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使用独立的 concurrency group。`resource_group` 继续记录板卡资源类型，但不把同组矩阵项合并到同一个 GitHub 锁中；拥有多个相同标签的空闲板卡时，runner 池可以同时分发同组任务。板卡会话服务负责每个会话的资源分配和隔离。QEMU 矩阵保持并行；ArceOS 性能矩阵与 AxVisor 性能矩阵保持 `fail_fast: false`，一个场景失败不会取消其他性能用例。
 
-AxVisor 板卡性能用例位于 `benchmarks/axvisor`；`board_test_group_roots()` 将该目录纳入默认 `.` 组，因此 `--board` 和 `--test-case` 仍通过原入口选择用例。`vm_configs` 是宿主 initramfs 的打包输入，客户机启动资源由 `prepare_guest_payload()` 放到 `/guest/builtin`，不再嵌入宿主内核。无宿主块设备的 VCPU 用例直接保留内存根。
+AxVisor 板卡性能用例位于 `tests/benchmarks/axvisor`；`board_test_group_roots()` 将该目录纳入默认 `.` 组，因此 `--board` 和 `--test-case` 仍通过原入口选择用例。`vm_configs` 是宿主 initramfs 的打包输入，客户机启动资源由 `prepare_guest_payload()` 放到 `/guest/builtin`，不再嵌入宿主内核。无宿主块设备的 VCPU 用例直接保留内存根。
 
 运行 Orange Pi 5 Plus 的 `ivshmem-benchmark` 测例前，部署方将同批 Linux `Image`、`ivshmem.ko`、`ivshmem-linux-bench` 与 Zephyr 镜像、DTB 从 tgosimages `orangepi.tar.xz` 安装到板端持久根分区 `/guest/ivshmem/benchmark/`。Linux 逐轮发出整块载荷，Zephyr 读完后原样回传，Linux 校验全部字节。`ci_perf_report.py` 将 Linux 发送与接收的速率写入 `ivshmem-roundtrip/` 序列。Linux 从 SD 卡根分区 `/dev/mmcblk0p2` 启动，DTB 由 AxVisor 生成。 [板卡基准与镜像准备](https://github.com/rcore-os/tgoskits/tree/dev/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark)
 
-OrangePi 网络吞吐检查选择 `benchmark/network-throughput` 并显式传入 `--board-config board-orangepi-5-plus.toml`，避免应用同时提供 OrangePi 与 AKA 配置时无法确定配置文件。`benchmarks/starry/network-throughput/network-bench.sh` 使用 ostool-server 专用 3000 端口的 HTTP 上传、下载和终态查询接口；每条流只有在 `completed` 且客户端与服务端字节数一致时才计入结果。`STARRY_NETWORK_BENCH_RESULT` 经报告器保存为 `network-throughput/<case>/<direction>`，与原 iperf3 指标分别保留历史。
+OrangePi 网络吞吐检查选择 `benchmark/network-throughput` 并显式传入 `--board-config board-orangepi-5-plus.toml`，避免应用同时提供 OrangePi 与 AKA 配置时无法确定配置文件。`tests/benchmarks/starry/network-throughput/network-bench.sh` 使用 ostool-server 专用 3000 端口的 HTTP 上传、下载和终态查询接口；每条流只有在 `completed` 且客户端与服务端字节数一致时才计入结果。`STARRY_NETWORK_BENCH_RESULT` 经报告器保存为 `network-throughput/<case>/<direction>`，与原 iperf3 指标分别保留历史。
 
 ### 2.2 ArceOS 运行时内存
 
-`arceos-performance-runtime-memory-aarch64` 在 `qcs` 上执行 `bash benchmarks/arceos/runtime-memory/benchmark.sh`。清单中的 `arceos-benchmark-qemu` suite 指定 `arch = "aarch64"` 和 `cases = ["runtime-memory"]`。脚本在相同的 QEMU 配置下分别运行 Linux 和 ArceOS 上的同一份常驻负载，读取宿主 QEMU 进程的 `Pss`，不是直接测量内核占用。
+`arceos-performance-runtime-memory-aarch64` 在 `qcs` 上执行 `bash tests/benchmarks/arceos/runtime-memory/benchmark.sh`。清单中的 `arceos-benchmark-qemu` suite 指定 `arch = "aarch64"` 和 `cases = ["runtime-memory"]`。脚本在相同的 QEMU 配置下分别运行 Linux 和 ArceOS 上的同一份常驻负载，读取宿主 QEMU 进程的 `Pss`，不是直接测量内核占用。
 
 正式测量对每端取 5 轮稳态 PSS 均值的中位数。`run.py` 用未舍入的数值判断 ArceOS 相对 Linux 的降幅是否至少为 15%。只有正式通过后，脚本才输出 `ARCEOS_RUNTIME_MEMORY_RESULT`，由 `ci_perf_report.py` 提取三项指标。失败或本地 `--smoke` 自检不产生可发布的测量结果。
 
@@ -112,7 +112,7 @@ flowchart TD
 
 ## 3. 报告与历史
 
-`reusable-check-matrix.yml` 负责单个 check 的报告渲染和 artifact 上传：`matrix.performance_report` 为真时，它调用 `scripts/test/ci_perf_report.py` 生成 Markdown 与 JSON，并把 artifact 命名为 `${performance_artifact_prefix}-${check_id}`。前缀由 `_normalize_check()` 根据解析后的 `group` 推导，因此各性能组的报告 artifact 前缀互不混用。
+`reusable-check-matrix.yml` 负责单个 check 的报告渲染和 artifact 上传：`matrix.performance_report` 为真时，它调用 `tools/ci/ci_perf_report.py` 生成 Markdown 与 JSON，并把 artifact 命名为 `${performance_artifact_prefix}-${check_id}`。前缀由 `_normalize_check()` 根据解析后的 `group` 推导，因此各性能组的报告 artifact 前缀互不混用。
 
 对于 ArceOS，`ci_perf_report.py` 按 check ID 区分组件基准与运行时内存：组件 check 只接受对应 `load` 或 `call` 协议，runtime-memory check 只接受一次完整的 `ARCEOS_RUNTIME_MEMORY_RESULT` 三项指标；缺失、重复、非有限值或混入其他协议都会失败。组件 JSON 使用 `component-bench/` 用例前缀，运行时内存 JSON 使用 `runtime-memory/` 用例前缀，因此同一 `arceos-nightly-performance` 报告前缀下仍能按 check 和用例分别归档，进入 `arceos` 历史后也不会合并成同一组指标。
 
@@ -137,8 +137,8 @@ component_dynamic_sample module=ax-sched-rr round=1 load_us=123.456 init_us=0.00
 **本地复核**：从仓库根目录运行 `apps/arceos/component-bench/run.sh board load` 或 `apps/arceos/component-bench/run.sh board call`。每次只能选一项；缺少模式或模式未知时只提示用法并以非零状态退出。省略 `--raw` 时，脚本用 `mktemp` 新建唯一日志 `target/arceos-component-bench/board.<模式>.XXXXXXXX.log`，实时显示构建、板卡分配、U-Boot、内核、ArceOS 启动和诊断，只在终端隐藏基准机器记录、成功标记和样本。结束后脚本校验原始日志并打印本模式的摘要与路径。也可直接复核之前保存的日志（替换示例文件名）：
 
 ```bash
-python3 scripts/test/ci_perf_report.py --summary --mode load --log target/arceos-component-bench/board.load.4Fh2xQ9a.log
-python3 scripts/test/ci_perf_report.py --summary --mode call --log target/arceos-component-bench/board.call.F5q7Na2p.log
+python3 tools/ci/ci_perf_report.py --summary --mode load --log target/arceos-component-bench/board.load.4Fh2xQ9a.log
+python3 tools/ci/ci_perf_report.py --summary --mode call --log target/arceos-component-bench/board.call.F5q7Na2p.log
 ```
 
 校验通过后才打印 `PASS`，数值固定三位小数。若 xtask、`tee`、终端过滤或日志校验失败，脚本输出失败原因、日志末尾 10 行和本次日志路径，保持非零退出码（优先保留 `cargo` 的退出码）。CI 使用 `--raw`，不走本地过滤与摘要路径。
@@ -149,11 +149,11 @@ python3 scripts/test/ci_perf_report.py --summary --mode call --log target/arceos
 
 ### 3.2 历史发布
 
-`benchmark-updates` 由 `scripts/test/ci_perf_updates.py` 将各来源的非空指标数组分别写入 `arceos.json`、`axvisor.json` 和 `starry.json`；ArceOS 目录包含组件与运行时内存各 check 的 JSON，指标名仍保留对应用例前缀。定时工作流在上传前额外检查 `arceos.json` 非空；如果 ArceOS 报告缺失或没有指标，即使其他来源有数据，也不会上传增量或触发发布。收集成功后，job 上传保留 30 天的 `benchmark-updates` artifact，为 docs-pages 排队或短暂部署故障保留恢复窗口，并执行 `gh workflow run docs.yml --ref dev`，携带 benchmark run ID、固定 revision 和 UTC 日期。
+`benchmark-updates` 由 `tools/ci/ci_perf_updates.py` 将各来源的非空指标数组分别写入 `arceos.json`、`axvisor.json` 和 `starry.json`；ArceOS 目录包含组件与运行时内存各 check 的 JSON，指标名仍保留对应用例前缀。定时工作流在上传前额外检查 `arceos.json` 非空；如果 ArceOS 报告缺失或没有指标，即使其他来源有数据，也不会上传增量或触发发布。收集成功后，job 上传保留 30 天的 `benchmark-updates` artifact，为 docs-pages 排队或短暂部署故障保留恢复窗口，并执行 `gh workflow run docs.yml --ref dev`，携带 benchmark run ID、固定 revision 和 UTC 日期。
 
 `ci_perf_pages.py` 按 `BENCHMARK_SOURCES` 读取三个来源的增量，兼容旧的双来源 artifact 和早期仅含 AxVisor 的历史数组。某个来源没有增量时保留它的原有历史；带 benchmark run ID 的派发如果找不到任何有效增量，或增量格式错误，构建失败，不发布部分合并结果。ArceOS 使用 `SOURCE_TITLES` 中的 `arceos` 来源，组件基准与运行时内存用例写入同一来源，页面按用例分别展示。
 
-`docs.yml` 是唯一 Pages publisher。`Prepare performance dashboard` 步骤只准备环境变量并调用 `scripts/test/ci_perf_pages.py`，该脚本通过 `actions/configure-pages` 的 `base_url` 读取线上 `benchmark/history.json`，并在脚本内复用 `ci_perf_dashboard.py` 的 `load_history`/`update_history` 合并增量。页面本身属于 Docusaurus 站点（`docs/src/pages/benchmark/`），由同一次 `yarn build` 生成，脚本只维护 `benchmark/history.json`，不再写出 `index.html`。history 存在时只使用 Pages 内容；仅当它返回 404 时，才一次性只读 `perf-data` 分支中的 `history.json` 作为 bootstrap。该 bootstrap 必须完整成功，普通文档发布才复制遗留 history；fetch 失败、文件缺失或为空都会阻止 Pages 部署。benchmark dispatch 还必须拿到线上或遗留 history 作为 seed，否则构建失败，避免空历史覆盖累计数据。随后脚本按原 schema 合并本次增量，并为新增条目记录产生它的 benchmark run ID，生成的 `history.json` 仍经现有 Pages artifact 与 deploy job 发布。线上读取使用 `Cache-Control: no-cache` 请求头和 cache-buster；线上读取的网络错误或非预期状态会阻止部署。首次 Pages 发布成功后，唯一持久历史是 Pages，`perf-data` 分支冻结且不再被任何 workflow 写入、推送或部署。
+`docs.yml` 是唯一 Pages publisher。`Prepare performance dashboard` 步骤只准备环境变量并调用 `tools/ci/ci_perf_pages.py`，该脚本通过 `actions/configure-pages` 的 `base_url` 读取线上 `benchmark/history.json`，并在脚本内复用 `ci_perf_dashboard.py` 的 `load_history`/`update_history` 合并增量。页面本身属于 Docusaurus 站点（`docs/src/pages/benchmark/`），由同一次 `yarn build` 生成，脚本只维护 `benchmark/history.json`，不再写出 `index.html`。history 存在时只使用 Pages 内容；仅当它返回 404 时，才一次性只读 `perf-data` 分支中的 `history.json` 作为 bootstrap。该 bootstrap 必须完整成功，普通文档发布才复制遗留 history；fetch 失败、文件缺失或为空都会阻止 Pages 部署。benchmark dispatch 还必须拿到线上或遗留 history 作为 seed，否则构建失败，避免空历史覆盖累计数据。随后脚本按原 schema 合并本次增量，并为新增条目记录产生它的 benchmark run ID，生成的 `history.json` 仍经现有 Pages artifact 与 deploy job 发布。线上读取使用 `Cache-Control: no-cache` 请求头和 cache-buster；线上读取的网络错误或非预期状态会阻止部署。首次 Pages 发布成功后，唯一持久历史是 Pages，`perf-data` 分支冻结且不再被任何 workflow 写入、推送或部署。
 
 ### 3.3 展示页面
 
