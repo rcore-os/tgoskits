@@ -56,7 +56,7 @@ const keys = (items) => items.map((item) => item.key);
 
 test('latestAlertDate and alertDates read every source', () => {
   const sources = history();
-  // StarryOS has one build more than AxVisor, so its date is the newest one.
+  // Starry has one build more than AxVisor, so its date is the newest one.
   assert.equal(latestAlertDate(sources), '2026-10-13');
   assert.equal(latestAlertDate([]), '');
 
@@ -72,7 +72,7 @@ test('collectAlerts defaults to the newest build date of all sources', () => {
   const items = collectAlerts(sources);
   assert.deepEqual(keys(items), ['starry/hackbench/elapsed@2026-10-13~rev0012']);
   assert.equal(items[0].status, 'regressed');
-  assert.equal(items[0].sourceTitle, 'StarryOS');
+  assert.equal(items[0].sourceTitle, 'Starry');
   assert.equal(items[0].caseId, 'hackbench');
   assert.equal(items[0].caseTitle, 'LTP hackbench');
   assert.equal(items[0].groupId, 'hackbench|ms');
@@ -149,7 +149,7 @@ test('summarizeAlerts counts severities in total and per source', () => {
   assert.deepEqual(summary.counts, {regressed: 3, watch: 1, improved: 1});
   assert.deepEqual(summary.sources, [
     {id: 'axvisor', title: 'AxVisor', counts: {regressed: 2, watch: 0, improved: 0}},
-    {id: 'starry', title: 'StarryOS', counts: {regressed: 1, watch: 1, improved: 1}},
+    {id: 'starry', title: 'Starry', counts: {regressed: 1, watch: 1, improved: 1}},
   ]);
 
   const empty = summarizeAlerts([]);

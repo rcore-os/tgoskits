@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-jse.sh — on-target gate for the StarryOS java-jse J2SE library + JSE stdlib carpet.
+# run-jse.sh — on-target gate for the Starry java-jse J2SE library + JSE stdlib carpet.
 #
 # Staged into the rootfs by prebuild.sh and invoked as the entire shell-check step command
 # (`sh /usr/bin/run-jse.sh`). The gate lives in a staged script, not inline in the toml, so
@@ -42,7 +42,7 @@ JH=/opt/jdk17
 printf '/lib\n/usr/lib\n%s/lib\n%s/lib/server\n' "$JH" "$JH" > "/etc/ld-musl-$ARCH.path"
 export JAVA_HOME="$JH" PATH="$JH/bin:$PATH"
 
-# StarryOS JIT is still unstable (#206) -> force the interpreter on every JVM.
+# Starry JIT is still unstable (#206) -> force the interpreter on every JVM.
 J="$JH/bin/java -Xint -Xms32m -Xmx384m"
 D=/root/jse
 L=$D/libs

@@ -1,0 +1,14 @@
+id = "3560-publish-kernel"
+pr = 3560
+title = "自编译内核发布流程"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "4c06621917a7ea0bcbfa47d775fcff6fe24a3b2a"
+head = "cd93799408b9fe17947a2392fba9971756f6fd17"
+source = "https://github.com/rcore-os/tgoskits/pull/3560#pullrequestreview-6493568057"
+
+[[expected]]
+id = "extracted-production-script"
+path = "apps/starry/selfhost/selfhost-full-kernel/test-publish-artifact.sh"
+line = 11
+severity = "major"
+description = "测试使用 sed 从生产脚本复制函数并替换依赖，没有经过真实发布入口，依赖源码排版且可能与真正的调用流程脱节。"

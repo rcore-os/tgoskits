@@ -9,7 +9,7 @@
 #   LISTEN -- `grafana server` reaches "HTTP Server Listen" and answers /api/health (server up +
 #             SQLite migrations done). Uses a fresh writable data dir seeded from the prebuild's
 #             pre-migrated arch-independent grafana.db when present (skips the 709 first-run
-#             migrations); otherwise grafana migrates on the spot (exercises the StarryOS ext4/fsync
+#             migrations); otherwise grafana migrates on the spot (exercises the Starry ext4/fsync
 #             path -- legitimate, just slower).
 #   HEALTH -- GET /api/health -> 200 + JSON {"database":"ok","version":"13.0.1"} (SQLite backend up).
 #   FRONTEND -- GET /login -> 200 serving the embedded Grafana SPA (title "Grafana" + bootdata).

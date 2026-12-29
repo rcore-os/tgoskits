@@ -1,0 +1,7 @@
+features = [
+
+    "ax-driver/phytium-mci",
+]
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = ["platforms/axplat-dyn/boards/phytiumpi/axvisor/guests/linux-smp1.toml"]
