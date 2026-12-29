@@ -227,7 +227,7 @@ fn atomic_mode_selection_covers_final_image_matrix() {
     let cases = [
         (
             false,
-            "ax-hal",
+            "someboot",
             "riscv32imac-unknown-none-elf",
             Some(1),
             Some(RiscvPrivilege::Supervisor),
@@ -236,7 +236,7 @@ fn atomic_mode_selection_covers_final_image_matrix() {
         ),
         (
             false,
-            "ax-hal",
+            "someboot",
             "riscv32imac-unknown-none-elf",
             Some(1),
             Some(RiscvPrivilege::Machine),
@@ -245,7 +245,7 @@ fn atomic_mode_selection_covers_final_image_matrix() {
         ),
         (
             false,
-            "ax-hal",
+            "someboot",
             "riscv64gc-unknown-none-elf",
             Some(4),
             None,
@@ -254,7 +254,7 @@ fn atomic_mode_selection_covers_final_image_matrix() {
         ),
         (
             false,
-            "ax-hal",
+            "someboot",
             "aarch64-unknown-none-softfloat",
             Some(4),
             Some(RiscvPrivilege::Machine),
@@ -263,7 +263,7 @@ fn atomic_mode_selection_covers_final_image_matrix() {
         ),
         (
             false,
-            "ax-hal",
+            "someboot",
             "riscv32gc-unknown-linux-musl",
             Some(1),
             None,
@@ -333,7 +333,7 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
                 max_cpu_num: Some(1),
                 ..CommonConfig::default()
             },
-            "ax-hal",
+            "someboot",
             "riscv32imac-unknown-none-elf",
             "riscv_privilege",
         ),
@@ -342,7 +342,7 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
                 riscv_privilege: Some(RiscvPrivilege::Supervisor),
                 ..CommonConfig::default()
             },
-            "ax-hal",
+            "someboot",
             "riscv32imac-unknown-none-elf",
             "max_cpu_num = 1",
         ),
@@ -352,7 +352,7 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
                 riscv_privilege: Some(RiscvPrivilege::Supervisor),
                 ..CommonConfig::default()
             },
-            "ax-hal",
+            "someboot",
             "riscv32imac-unknown-none-elf",
             "single-hart kernels",
         ),
@@ -373,7 +373,7 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
                 riscv_privilege: Some(RiscvPrivilege::Supervisor),
                 ..CommonConfig::default()
             },
-            "ax-hal",
+            "someboot",
             "thumbv6m-unknown-none-eabi",
             "no supported atomic backend",
         ),
@@ -498,9 +498,10 @@ fn atomic_mode_rejects_manual_and_removed_rustflags() {
             "removed",
         ),
     ] {
-        let error = prepare_bare_atomic(info, "ax-hal", "riscv32imac-unknown-none-elf", &metadata)
-            .unwrap_err()
-            .to_string();
+        let error =
+            prepare_bare_atomic(info, "someboot", "riscv32imac-unknown-none-elf", &metadata)
+                .unwrap_err()
+                .to_string();
         assert!(error.contains(expected), "{error}");
     }
 }
@@ -544,7 +545,7 @@ fn atomic_mode_cfgs_follow_active_environment_rustflags() {
             env,
             ..CommonConfig::default()
         },
-        "ax-hal",
+        "someboot",
         "riscv32imac-unknown-none-elf",
         &metadata,
     )
