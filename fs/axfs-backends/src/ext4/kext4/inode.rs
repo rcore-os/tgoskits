@@ -51,8 +51,7 @@ impl NodeOps for Inode {
     fn metadata_async(&self) -> VfsFuture<'_, Metadata> {
         Box::pin(async move {
             let Output::Metadata(inode) = self
-                .fs()
-                .run_async(Operation::Stat { ino: self.number() })
+                .access_file(Operation::Stat { ino: self.number() })
                 .await?
             else {
                 return Err(VfsError::Io);
@@ -69,9 +68,9 @@ impl NodeOps for Inode {
                 block_size: self.fs().engine.core.superblock().block_size().into(),
                 blocks: inode.blocks,
                 rdev: axfs_ng_vfs::DeviceId(u64::from(inode.device)),
-                atime: FileTime::from_secs(inode.atime.into()),
-                mtime: FileTime::from_secs(inode.mtime.into()),
-                ctime: FileTime::from_secs(inode.ctime.into()),
+                atime: FileTime::new(inode.atime.0, inode.atime.1).ok_or(VfsError::Io)?,
+                mtime: FileTime::new(inode.mtime.0, inode.mtime.1).ok_or(VfsError::Io)?,
+                ctime: FileTime::new(inode.ctime.0, inode.ctime.1).ok_or(VfsError::Io)?,
             })
         })
     }
@@ -82,23 +81,31 @@ impl NodeOps for Inode {
 
     fn update_metadata_async(&self, update: MetadataUpdate) -> VfsFuture<'_, ()> {
         Box::pin(async move {
-            let timestamp =
-                |time: FileTime| u32::try_from(time.sec()).map_err(|_| VfsError::ValueOverflow);
+            let timestamp = |time: FileTime| (time.sec(), time.nsec());
             let operation = Operation::SetAttr {
                 ino: self.number(),
                 mode: update.mode.map(|m| m.bits()),
                 uid: update.owner.map(|owner| owner.0),
                 gid: update.owner.map(|owner| owner.1),
-                atime: update.atime.map(timestamp).transpose()?,
-                mtime: update.mtime.map(timestamp).transpose()?,
-                ctime: update.ctime.map(timestamp).transpose()?,
+                atime: update.atime.map(timestamp),
+                mtime: update.mtime.map(timestamp),
+                ctime: update.ctime.map(timestamp),
             };
-            self.fs().run_async(operation).await.map(|_| ())
+            self.access_file(operation).await.map(|_| ())
         })
     }
 
-    fn sync_async(&self, _data_only: bool) -> VfsFuture<'_, ()> {
-        Box::pin(async move { self.fs().run_async(Operation::Sync).await.map(|_| ()) })
+    fn sync_async(&self, data_only: bool) -> VfsFuture<'_, ()> {
+        Box::pin(async move {
+            if self.this.is_some() {
+                return self.fs().run_async(Operation::Sync).await.map(|_| ());
+            }
+            self.fs()
+                .engine
+                .execute_file(Operation::Sync, self.identity.clone(), data_only)
+                .await
+                .map(|_| ())
+        })
     }
 }
 
@@ -111,6 +118,27 @@ impl RegularFileOps for Inode {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         wait(self.read_at_async(buf, offset))
     }
+    fn needs_cached_write_reservation(&self) -> bool {
+        true
+    }
+    fn reserve_cached_write(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> VfsResult<axfs_ng_vfs::CachedWriteBacking> {
+        wait(self.reserve_cached_write_async(start, end))
+    }
+    fn reserve_cached_write_async(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> VfsFuture<'_, axfs_ng_vfs::CachedWriteBacking> {
+        Box::pin(super::reservation::reserve(
+            self.identity.clone(),
+            start,
+            end,
+        ))
+    }
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         wait(self.write_at_async(buf, offset))
     }
@@ -122,7 +150,7 @@ impl RegularFileOps for Inode {
     }
     fn settle_resize_async(&self) -> VfsFuture<'_, u64> {
         Box::pin(async move {
-            self.fs().engine.admit()?.drain_earlier().await;
+            self.identity.writes.enter()?.drain_earlier().await;
             Ok(self.metadata_async().await?.size)
         })
     }
@@ -132,15 +160,32 @@ impl RegularFileOps for Inode {
         len: u64,
         op: axfs_ng_vfs::FileRangeOperation,
     ) -> VfsResult<()> {
-        let axfs_ng_vfs::FileRangeOperation::Allocate(mode) = op else {
-            return Err(VfsError::OperationNotSupported);
-        };
-        self.fs().run(Operation::Preallocate {
-            ino: self.number(),
-            offset,
-            len,
-            keep_size: mode == axfs_ng_vfs::PreallocationMode::KeepSize,
+        use axfs_ng_vfs::{FileRangeOperation as RangeOp, PreallocationMode};
+        // A fallocate request must not inherit the unpublished tail of a
+        // cancelled write and subsequently lose it to asynchronous cleanup.
+        let reservation = self.identity.reservations.enter()?;
+        wait(async {
+            reservation.drain_earlier().await;
+            Ok(())
         })?;
+        let ino = self.number();
+        wait(self.access_file(match op {
+            RangeOp::Allocate(mode) => Operation::Preallocate {
+                ino,
+                offset,
+                len,
+                keep_size: mode == PreallocationMode::KeepSize,
+            },
+            RangeOp::ZeroRange(mode) => Operation::ZeroRange {
+                ino,
+                offset,
+                len,
+                keep_size: mode == PreallocationMode::KeepSize,
+            },
+            RangeOp::PunchHole => Operation::PunchHole { ino, offset, len },
+            RangeOp::CollapseRange => Operation::CollapseRange { ino, offset, len },
+            RangeOp::InsertRange => Operation::InsertRange { ino, offset, len },
+        }))?;
         Ok(())
     }
 
@@ -164,7 +209,7 @@ impl RegularFileOps for Inode {
                 offset,
                 len: buf.len().min(MAX_TRANSFER),
             };
-            let Output::Data(data) = self.fs().run_async(operation).await? else {
+            let Output::Data(data) = self.access_file(operation).await? else {
                 return Err(VfsError::Io);
             };
             buf.get_mut(..data.len())
@@ -181,7 +226,7 @@ impl RegularFileOps for Inode {
                 offset,
                 data: buf[..buf.len().min(MAX_TRANSFER)].to_vec(),
             };
-            let Output::Written(len) = self.fs().run_async(operation).await? else {
+            let Output::Written(len) = self.access_file(operation).await? else {
                 return Err(VfsError::Io);
             };
             Ok(len)
@@ -194,7 +239,7 @@ impl RegularFileOps for Inode {
                 ino: self.number(),
                 data: buf[..buf.len().min(MAX_TRANSFER)].to_vec(),
             };
-            let Output::Appended { offset, written } = self.fs().run_async(operation).await? else {
+            let Output::Appended { offset, written } = self.access_file(operation).await? else {
                 return Err(VfsError::Io);
             };
             Ok((
@@ -208,13 +253,12 @@ impl RegularFileOps for Inode {
 
     fn set_len_async(&self, size: u64) -> VfsFuture<'_, ()> {
         Box::pin(async move {
-            self.fs()
-                .run_async(Operation::Truncate {
-                    ino: self.number(),
-                    size,
-                })
-                .await
-                .map(|_| ())
+            self.access_file(Operation::Truncate {
+                ino: self.number(),
+                size,
+            })
+            .await
+            .map(|_| ())
         })
     }
 }
@@ -265,11 +309,11 @@ impl Inode {
                 physical,
                 len,
                 unwritten,
-            } = self.fs().run(Operation::MapRange {
+            } = wait(self.access_file(Operation::MapRange {
                 ino: self.number(),
                 logical: start as u32,
                 len: (end - start) as u32,
-            })?
+            }))?
             else {
                 return Err(VfsError::Io);
             };

@@ -4,6 +4,7 @@
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
+    vec,
     vec::Vec,
 };
 use core::{
@@ -18,23 +19,27 @@ use ::kext4::{
 };
 use atomic_waker::AtomicWaker;
 use ax_block::os::sync::Mutex;
-use axfs_ng_vfs::{VfsError, VfsResult};
+use axfs_ng_vfs::VfsResult;
 
 use super::{
     Identity,
-    device::Volume,
+    device::{Volume, coalesce},
     lifecycle::{Admission, Lifecycle},
     runtime::{Ticket, Worker},
     vfs_error,
 };
 
 const SHARDS: usize = 64;
-const BATCH: usize = 16;
+const BATCH: usize = 32;
+
+mod journal;
+use journal::Journal;
 
 pub(super) struct Engine {
     pub(super) core: Filesystem,
     pub(super) volume: Arc<Volume>,
     versions: Versions,
+    journal: Journal,
     lifecycle: Arc<Lifecycle>,
     tickets: AtomicU64,
     pub(super) aborted: AtomicBool,
@@ -42,6 +47,7 @@ pub(super) struct Engine {
     // completion path must never queue behind a waiter for its own lease.
     pub(super) reaper: Worker,
     cleanup: Worker,
+    publisher: Worker,
 }
 
 impl Engine {
@@ -51,10 +57,12 @@ impl Engine {
             volume,
             lifecycle: Lifecycle::new(),
             versions: Versions::new(),
+            journal: Journal::new(),
             tickets: AtomicU64::new(1),
             aborted: AtomicBool::new(false),
             reaper: Worker::start("ext4-reaper")?,
             cleanup: Worker::start("ext4-cleanup")?,
+            publisher: Worker::start("ext4-commit")?,
         }))
     }
 
@@ -63,11 +71,17 @@ impl Engine {
         if matches!(op, Some(Operation::Sync)) {
             admission.drain_earlier().await;
         }
-        self.start(op, Some(admission), None).await
+        self.start(op, Some(admission), None, None).await
     }
 
     pub(super) fn admit(&self) -> VfsResult<Admission> {
+        self.volume.check_lease()?;
         self.lifecycle.enter()
+    }
+
+    pub(super) async fn flush_due(self: &Arc<Self>) -> VfsResult<()> {
+        let _admission = self.admit()?;
+        self.sync_journal(None).await.map_err(vfs_error)
     }
 
     pub(super) async fn shutdown(self: &Arc<Self>) -> VfsResult<()> {
@@ -76,7 +90,7 @@ impl Engine {
     }
 
     pub(super) async fn run_admitted(self: &Arc<Self>, op: Option<Operation>) -> VfsResult<Output> {
-        self.start(op, None, None).await
+        self.start(op, None, None, None).await
     }
 
     /// Keep the displaced inode alive until commit, even if the namespace
@@ -86,7 +100,37 @@ impl Engine {
         op: Operation,
         victim: Option<Arc<Identity>>,
     ) -> VfsResult<Output> {
-        self.start(Some(op), Some(self.admit()?), victim).await
+        let mount = self.admit()?;
+        let held = if let Some(inode) = &victim {
+            Some((inode.clone(), inode.writes.shared().await?, false))
+        } else {
+            None
+        };
+        self.start(Some(op), Some(mount), victim, held).await
+    }
+
+    pub(super) async fn execute_file(
+        self: &Arc<Self>,
+        op: Operation,
+        identity: Arc<Identity>,
+        data_only: bool,
+    ) -> VfsResult<Output> {
+        let mount = self.admit()?;
+        let file = if matches!(op, Operation::Truncate { .. }) {
+            identity.writes.exclusive().await?
+        } else {
+            identity.writes.shared().await?
+        };
+        if matches!(op, Operation::Sync) {
+            file.drain_earlier().await;
+        }
+        self.start(
+            Some(op),
+            Some(mount),
+            None,
+            Some((identity, file, data_only)),
+        )
+        .await
     }
 
     async fn start(
@@ -94,49 +138,101 @@ impl Engine {
         op: Option<Operation>,
         admission: Option<Admission>,
         victim: Option<Arc<Identity>>,
+        file: Option<(Arc<Identity>, Admission, bool)>,
     ) -> VfsResult<Output> {
         let engine = self.clone();
         Ticket::new(&self.cleanup, move |publishing| {
             Box::pin(async move {
                 let _admission = admission;
-                loop {
-                    if engine.aborted.load(Ordering::Acquire) {
-                        return Err(VfsError::Io);
-                    }
-                    let id = engine
-                        .tickets
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                            next.checked_add(1)
-                        })
-                        .map_err(|_| VfsError::ValueOverflow)?;
-                    let request = match &op {
-                        Some(operation) => engine.core.submit(id, operation.clone()),
-                        None => engine.core.recover(id),
-                    }
-                    .map_err(vfs_error)?;
-                    let request =
-                        request.with_context(ax_block::os::time::wall_time().as_secs(), 0);
-                    match engine.drive(request, &publishing).await {
-                        Err(Error::Busy) => continue,
-                        result => {
-                            if matches!(result, Ok(Output::Done))
-                                && let Some(identity) = victim
-                            {
-                                identity.removed.store(true, Ordering::Release);
-                            }
-                            return result.map_err(vfs_error);
-                        }
+                // Keep the inode and its fence live through detached publication.
+                if matches!(op, Some(Operation::Sync)) {
+                    let scope = file.as_ref().map(|(inode, _, data)| (inode.ino, *data));
+                    engine.sync_journal(scope).await.map_err(vfs_error)?;
+                    if scope.is_some() && engine.core.superblock().features().has_journal() {
+                        return Ok(Output::Done);
                     }
                 }
+                let _file = file;
+                engine
+                    .run_request(op.as_ref(), &publishing, victim.as_deref())
+                    .await
+                    .map_err(vfs_error)
             })
         })
         .await
     }
 
+    async fn run_request(
+        self: &Arc<Self>,
+        op: Option<&Operation>,
+        publishing: &AtomicBool,
+        victim: Option<&Identity>,
+    ) -> ::kext4::Result<Output> {
+        let mut continuing = false;
+        loop {
+            let result = match self.prepare(op, continuing) {
+                Ok(request) => self.drive(request, publishing, victim).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Err(Error::Busy) => continue,
+                Ok(Output::Restart) => {
+                    // The previous prefix is visible. Even a cancelled caller
+                    // must finish the orphan or shrink before releasing its lease.
+                    publishing.store(true, Ordering::Release);
+                    if let Err(error) = self.sync_journal(None).await {
+                        self.abort_journal();
+                        return Err(error);
+                    }
+                    continuing = true;
+                }
+                Err(error) if continuing => {
+                    self.abort_journal();
+                    return Err(error);
+                }
+                done => return done,
+            }
+        }
+    }
+
+    fn prepare(&self, op: Option<&Operation>, continuing: bool) -> ::kext4::Result<Request<'_>> {
+        if self.aborted.load(Ordering::Acquire) {
+            return Err(Error::Io);
+        }
+        let id = self.ticket()?;
+        let request = match op {
+            Some(operation) => self.core.submit(id, operation.clone())?,
+            None => self.core.recover(id)?,
+        };
+        let now = ax_block::os::time::wall_time();
+        let request = request
+            .restartable(continuing)
+            .with_context(now.as_secs(), 0)
+            .with_time_nanos(now.subsec_nanos());
+        if request.is_query()
+            || matches!(
+                op,
+                None | Some(Operation::Grow { .. } | Operation::RecoverOrphans | Operation::Sync)
+            )
+        {
+            return Ok(request);
+        }
+        Ok(request.buffered(&self.journal.state.lock().wb))
+    }
+
+    fn ticket(&self) -> ::kext4::Result<u64> {
+        self.tickets
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| Error::Overflow)
+    }
+
     async fn drive(
-        &self,
+        self: &Arc<Self>,
         mut request: Request<'_>,
         publishing: &AtomicBool,
+        victim: Option<&Identity>,
     ) -> ::kext4::Result<Output> {
         let mut observed = Observations::default();
         let mut grant = None;
@@ -149,17 +245,44 @@ impl Engine {
                     if self.aborted.load(Ordering::Acquire) {
                         return Err(Error::Io);
                     }
-                    publishing.store(!plan.exclusive.is_empty(), Ordering::Release);
+                    self.volume.check_lease().map_err(|_| Error::Io)?;
+                    if !plan.exclusive.is_empty() {
+                        let joined = {
+                            let mut journal = self.journal.state.lock();
+                            if self.aborted.load(Ordering::Acquire) {
+                                return Err(Error::Io);
+                            }
+                            let result = request.join(&mut journal.wb);
+                            self.journal
+                                .dirty
+                                .store(journal.wb.has_images(), Ordering::Release);
+                            result
+                        };
+                        if matches!(joined, Err(Error::Busy)) {
+                            drop(lease);
+                            self.sync_journal(None).await?;
+                            return Err(Error::Busy);
+                        }
+                        joined?;
+                        publishing.store(true, Ordering::Release);
+                    }
                     grant = Some(lease);
                     request.advance(Input::Grant, BATCH)?
                 }
                 Step::Complete => {
+                    let removed = request.committed_zero_link();
                     let outcome = request.try_take().ok_or(Error::Invalid)?;
                     if outcome.effect == Effect::Indeterminate {
                         // Do not allow a retry over a log of unknown durability.
-                        self.aborted.store(true, Ordering::Release);
+                        self.abort_journal();
                     }
                     drop(grant);
+                    if outcome.result.is_ok()
+                        && let Some(identity) = victim
+                        && removed == Some(identity.ino)
+                    {
+                        identity.mark_removed();
+                    }
                     return outcome.result;
                 }
                 Step::Yield => {
@@ -187,13 +310,29 @@ impl Engine {
         batch: Vec<::kext4::io::IoRequest>,
     ) -> ::kext4::Result<Step> {
         let mut next = Step::Wait;
-        let mut pending = Vec::with_capacity(batch.len());
+        let mut misses = Vec::with_capacity(batch.len());
         for io in batch {
             if let ::kext4::io::IoOperation::Read { block, .. } = &io.operation
                 && let Err(conflict) = observed.observe(self.versions.pin(*block))
             {
                 self.versions.wait_changed(conflict).await;
                 return Err(Error::Busy);
+            }
+            if let ::kext4::io::IoOperation::Read { block, .. } = &io.operation {
+                // A concurrent join invalidates the pinned generation.
+                let staged = if self.journal.dirty.load(Ordering::Acquire) {
+                    self.journal.state.lock().wb.lookup(*block)
+                } else {
+                    None
+                };
+                if let Some(bytes) = staged {
+                    let done = ::kext4::io::IoCompletion {
+                        id: io.id,
+                        result: Ok(bytes.to_vec()),
+                    };
+                    next = request.advance(Input::Completion(done), BATCH)?;
+                    continue;
+                }
             }
             if let Some(block) = request.metadata_read(io.id) {
                 let bytes = self.versions.shard(block).lock().cached(observed, block);
@@ -206,25 +345,52 @@ impl Engine {
                     continue;
                 }
             }
-            pending.push(Box::pin(self.volume.submit(io, self.core.block_size())));
+            misses.push(io);
         }
-        // Poll every transfer, retiring completions in device order.
-        // A failed member still drains all other admitted owners.
-        while !pending.is_empty() {
-            let done = poll_fn(|cx| {
-                for i in 0..pending.len() {
-                    if let Poll::Ready(done) = pending[i].as_mut().poll(cx) {
-                        drop(pending.swap_remove(i));
-                        return Poll::Ready(done);
-                    }
+        if misses.is_empty() {
+            return Ok(next);
+        }
+        self.device_batch(request, Some(observed), misses).await
+    }
+
+    async fn device_batch(
+        &self,
+        request: &mut Request<'_>,
+        observed: Option<&Observations>,
+        misses: Vec<::kext4::io::IoRequest>,
+    ) -> ::kext4::Result<Step> {
+        let mut next = Step::Wait;
+        let size = self.core.block_size();
+        let mut runs = coalesce(misses, size).into_iter().peekable();
+        while let Some(first) = runs.next() {
+            // Never poll a barrier alongside the transfers it orders.
+            let barrier = first.is_flush();
+            let mut pending = vec![Box::pin(self.volume.submit(first, size))];
+            if !barrier {
+                while let Some(run) = runs.next_if(|run| !run.is_flush()) {
+                    pending.push(Box::pin(self.volume.submit(run, size)));
                 }
-                Poll::Pending
-            })
-            .await;
-            if let Some((block, image)) = request.metadata_image(observed, &done) {
-                self.versions.shard(block).lock().remember(image, 8);
             }
-            next = request.advance(Input::Completion(done), BATCH)?;
+            while !pending.is_empty() {
+                let completed = poll_fn(|cx| {
+                    for i in 0..pending.len() {
+                        if let Poll::Ready(done) = pending[i].as_mut().poll(cx) {
+                            drop(pending.swap_remove(i));
+                            return Poll::Ready(done);
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await;
+                for done in completed {
+                    if let Some(observed) = observed
+                        && let Some((block, image)) = request.metadata_image(observed, &done)
+                    {
+                        self.versions.shard(block).lock().remember(image, 8);
+                    }
+                    next = request.advance(Input::Completion(done), BATCH)?;
+                }
+            }
         }
         Ok(next)
     }

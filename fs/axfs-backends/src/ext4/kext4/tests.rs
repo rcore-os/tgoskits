@@ -26,6 +26,9 @@ fn journaled_mount_open_unlink_and_reopen() {
                 .inner()
                 .supports_async_namespace()
         );
+        let stats = wait(fs.stat_async()).unwrap();
+        assert!(stats.blocks_free <= stats.blocks);
+        assert!(stats.blocks < (32 << 20) / u64::from(stats.block_size));
         wait(async {
             context
                 .create_dir_async(
@@ -43,7 +46,23 @@ fn journaled_mount_open_unlink_and_reopen() {
                 .open_async(&context, "/work/value")
                 .await?
                 .into_file()?;
+            let source = context.resolve_async("/work/value").await?;
+            context
+                .link_async(&source, "/work/alias", &AllowAllPolicy)
+                .await?;
+            open.sync_async(false).await?;
+            check_file_fence(&source.entry().downcast::<Inode>()?).await?;
+            check_cancelled_backing(&source.entry().downcast::<Inode>()?).await?;
+            drop(source);
             assert_eq!(open.append_async(b"-data").await?, (5, 8));
+            assert_eq!(context.read_async("/work/alias").await?, b"old-data");
+            context
+                .remove_file_async("/work/alias", &AllowAllPolicy)
+                .await?;
+            let backing = {
+                let entry = context.resolve_async("/work/value").await?;
+                Arc::downgrade(entry.entry().as_file()?.inner())
+            };
             context
                 .rename_async("/work/value", "/work/kept", &AllowAllPolicy)
                 .await?;
@@ -56,15 +75,18 @@ fn journaled_mount_open_unlink_and_reopen() {
             assert_eq!(open.read_at_async(&mut output, 0).await?, 3);
             assert_eq!(&output[..3], b"old");
             drop(open);
+            fs.flush_async().await?;
+            assert!(backing.upgrade().is_none());
             context.write_async("/work/value", b"new").await?;
             Ok(())
         })
         .unwrap();
         assert_eq!(context.read("/work/value").unwrap(), b"new");
-        image.cancel_publishing_unlink(&context);
+        image.cancel_publishing_unlink(&fs, &context);
         drop(context);
         fs.shutdown().unwrap();
         drop(fs);
+        assert!(!image.1.released.wait_timeout(Duration::from_secs(10)));
         let (fs, context) = image.mount();
         assert_eq!(context.read("/work/value").unwrap(), b"new");
         assert!(matches!(
@@ -85,6 +107,44 @@ fn journaled_mount_open_unlink_and_reopen() {
     });
 }
 
+// Returning a token must fence the next use of its range, including when
+// the caller drops it without publishing a single dirty page.
+async fn check_cancelled_backing(inode: &Arc<Inode>) -> VfsResult<()> {
+    use axfs_ng_vfs::RegularFileOps;
+    let initial = inode.fs().run_async(Operation::Space).await?;
+    let held = inode.reserve_cached_write_async(4096, 12288).await?;
+    assert!(held.is_some());
+    assert_ne!(inode.fs().run_async(Operation::Space).await?, initial);
+    drop(held);
+    let retry = inode.reserve_cached_write_async(4096, 12288).await?;
+    assert!(retry.is_some());
+    drop(retry);
+    inode.identity.reservations.drain(false).await;
+    assert_eq!(inode.fs().run_async(Operation::Space).await?, initial);
+    Ok(())
+}
+
+// A clean file has no device work. It must wait for its own earlier write
+// but can finish while unrelated mount admissions are still outstanding.
+async fn check_file_fence(inode: &Arc<Inode>) -> VfsResult<()> {
+    use axfs_ng_vfs::NodeOps;
+    let _other = inode.fs().engine.admit()?;
+    let writer = inode.identity.writes.enter()?;
+    let mut sync = inode.sync_async(true);
+    poll_fn(|cx| {
+        assert!(sync.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(writer);
+    poll_fn(|cx| {
+        assert!(matches!(sync.as_mut().poll(cx), Poll::Ready(Ok(()))));
+        Poll::Ready(())
+    })
+    .await;
+    Ok(())
+}
+
 struct Image(PathBuf, Arc<WriteGate>);
 
 struct WriteGate {
@@ -92,6 +152,7 @@ struct WriteGate {
     blocked: AtomicBool,
     ready: AtomicWaker,
     resume: Arc<dyn ax_block::os::BlockNotification>,
+    released: Arc<dyn ax_block::os::BlockNotification>,
 }
 
 impl WriteGate {
@@ -113,6 +174,7 @@ impl Image {
             blocked: AtomicBool::new(false),
             ready: AtomicWaker::new(),
             resume: ax_block::os::runtime_ops().unwrap().notification(),
+            released: ax_block::os::runtime_ops().unwrap().notification(),
         };
         let image = Self(path, Arc::new(gate));
         file.set_len(32 << 20).unwrap();
@@ -138,22 +200,24 @@ impl Image {
 
     // Stop at the first write, when the caller can no longer roll back.
     // Dropping its Future must leave a live commit and a recoverable name.
-    fn cancel_publishing_unlink(&self, context: &FsContext) {
+    fn cancel_publishing_unlink(&self, fs: &Filesystem, context: &FsContext) {
         let path = "/work/cancelled";
         context.write(path, b"orphan").unwrap();
-        let mut unlink = Box::pin(context.remove_file_async(path, &AllowAllPolicy));
+        wait(context.remove_file_async(path, &AllowAllPolicy)).unwrap();
+        let mut sync = Box::pin(fs.flush_async());
         self.1.armed.store(true, Ordering::Release);
         wait(poll_fn(|cx| {
             self.1.ready.register(cx.waker());
             if self.1.blocked.load(Ordering::Acquire) {
                 return Poll::Ready(Ok(()));
             }
-            assert!(unlink.as_mut().poll(cx).is_pending());
+            assert!(sync.as_mut().poll(cx).is_pending());
             Poll::Pending
         }))
         .unwrap();
-        drop(unlink);
+        drop(sync);
         self.1.resume.notify();
+        wait(fs.flush_async()).unwrap();
         assert!(matches!(
             wait(context.resolve_async(path)),
             Err(VfsError::NotFound)
@@ -182,6 +246,12 @@ impl Drop for Image {
 
 struct Partition(File, Arc<WriteGate>);
 
+impl Drop for Partition {
+    fn drop(&mut self) {
+        self.1.released.notify();
+    }
+}
+
 impl BlockDevice for Partition {
     fn name(&self) -> &str {
         "kext4-offset"
@@ -206,4 +276,99 @@ impl BlockDevice for Partition {
     fn flush(&mut self) -> BlockResult {
         self.0.sync_all().map_err(|_| BlockError::Io)
     }
+}
+
+#[test]
+fn device_runs_preserve_boundaries_and_completion_ids() {
+    use ::kext4::io::{IoId, IoOperation::*, IoRequest};
+    let batch = [
+        Read {
+            block: 3,
+            bytes: 512,
+        },
+        Read {
+            block: 4,
+            bytes: 512,
+        },
+        Read {
+            block: 6,
+            bytes: 512,
+        },
+        Flush,
+        Write {
+            block: 7,
+            data: alloc::vec![1; 512],
+        },
+        Write {
+            block: 8,
+            data: alloc::vec![2; 512],
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(sequence, operation)| IoRequest {
+        id: IoId {
+            ticket: 2,
+            sequence: sequence as u64,
+        },
+        operation,
+    });
+    let mut runs = device::coalesce(batch, 512).into_iter();
+    let mut bytes = alloc::vec![0; 1024];
+    bytes[512..].fill(1);
+    let reads = runs.next().unwrap().complete(Ok(bytes));
+    assert_eq!(reads.len(), 2);
+    for (offset, done) in reads.into_iter().enumerate() {
+        assert_eq!(done.id.sequence, offset as u64);
+        assert_eq!(done.result.unwrap(), alloc::vec![offset as u8; 512]);
+    }
+    assert!(!runs.next().unwrap().is_flush());
+    assert!(runs.next().unwrap().is_flush());
+    let writes = runs.next().unwrap().complete(Err(VfsError::Io));
+    assert_eq!(writes.len(), 2);
+    assert!(
+        writes
+            .iter()
+            .all(|done| matches!(done.result, Err(Error::Io)))
+    );
+    assert!(runs.next().is_none());
+}
+
+#[test]
+fn shrink_fence_orders_aliases_and_cancelled_waiters_leave() {
+    use core::task::{Context, Waker};
+    let writes = lifecycle::Lifecycle::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    let first = writes.enter().unwrap();
+    let mut shrink = Box::pin(writes.exclusive());
+    assert!(shrink.as_mut().poll(&mut cx).is_pending());
+    let mut alias = Box::pin(writes.shared());
+    assert!(alias.as_mut().poll(&mut cx).is_pending());
+    drop(first);
+    let Poll::Ready(Ok(held)) = shrink.as_mut().poll(&mut cx) else {
+        panic!("shrink blocked");
+    };
+    assert!(alias.as_mut().poll(&mut cx).is_pending());
+    drop(held);
+    assert!(alias.as_mut().poll(&mut cx).is_ready());
+    let reader = writes.enter().unwrap();
+    let mut cancelled = Box::pin(writes.exclusive());
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    drop(cancelled);
+    assert!(Box::pin(writes.shared()).as_mut().poll(&mut cx).is_ready());
+    drop(reader);
+}
+
+#[test]
+fn shutdown_excludes_new_cache_writes_before_the_last_flush() {
+    use core::task::{Context, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    let writes = lifecycle::CachedWrites::default();
+    writes.acquire().unwrap();
+    let mut drain = Box::pin(writes.close());
+    assert!(drain.as_mut().poll(&mut cx).is_pending());
+    assert!(writes.acquire().is_err());
+    writes.release();
+    assert!(matches!(drain.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    assert!(writes.acquire().is_err());
 }

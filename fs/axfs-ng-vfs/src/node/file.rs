@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use core::ops::Deref;
 
 use super::NodeOps;
@@ -94,6 +94,16 @@ bitflags::bitflags! {
     }
 }
 
+/// Backing storage held while a buffered write is publishing dirty pages.
+/// Dropping the token returns only unpublished blocks, including on cancellation.
+pub trait CachedWriteReservation: Send {
+    /// Commit backing for all dirty pages before this exclusive byte offset.
+    fn publish_through(&mut self, end: u64);
+}
+
+/// Optional admission token for a cache that writes back complete pages.
+pub type CachedWriteBacking = Option<Box<dyn CachedWriteReservation>>;
+
 /// Byte-addressed regular-file operations implemented by filesystem backends.
 pub trait RegularFileOps: NodeOps {
     /// Creates operations for one new open file description after access checks.
@@ -122,6 +132,27 @@ pub trait RegularFileOps: NodeOps {
 
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+
+    /// Whether dirty publication requires backing admission, including
+    /// shared writable mapping faults.
+    fn needs_cached_write_reservation(&self) -> bool {
+        false
+    }
+
+    /// Acquire backing for the page-aligned start and EOF-clipped end of
+    /// a buffered write. Providers without admission keep their existing path.
+    fn reserve_cached_write(&self, _start: u64, _end: u64) -> VfsResult<CachedWriteBacking> {
+        Ok(None)
+    }
+
+    /// Asynchronous counterpart of [`Self::reserve_cached_write`].
+    fn reserve_cached_write_async(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> crate::VfsFuture<'_, CachedWriteBacking> {
+        Box::pin(async move { self.reserve_cached_write(start, end) })
+    }
 
     /// Writes a number of bytes starting from a given offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;

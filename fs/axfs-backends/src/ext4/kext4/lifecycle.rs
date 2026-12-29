@@ -15,6 +15,7 @@ struct State {
     closing: bool,
     next: u64,
     live: BTreeSet<u64>,
+    exclusive: BTreeSet<u64>,
     waiters: Vec<Weak<AtomicWaker>>,
 }
 
@@ -26,6 +27,24 @@ impl Lifecycle {
     }
 
     pub(super) fn enter(self: &Arc<Self>) -> VfsResult<Admission> {
+        self.register(false)
+    }
+
+    pub(super) async fn shared(self: &Arc<Self>) -> VfsResult<Admission> {
+        let ticket = self.enter()?;
+        ticket.wait_turn().await;
+        Ok(ticket)
+    }
+
+    // Publish the exclusion and its sequence atomically. Earlier readers can
+    // finish, while later requests cannot observe a partially settled shrink.
+    pub(super) async fn exclusive(self: &Arc<Self>) -> VfsResult<Admission> {
+        let ticket = self.register(true)?;
+        ticket.drain_earlier().await;
+        Ok(ticket)
+    }
+
+    fn register(self: &Arc<Self>, exclusive: bool) -> VfsResult<Admission> {
         let mut state = self.0.lock();
         if state.closing {
             return Err(VfsError::BadState);
@@ -33,6 +52,9 @@ impl Lifecycle {
         let id = state.next;
         state.next = state.next.checked_add(1).ok_or(VfsError::ValueOverflow)?;
         state.live.insert(id);
+        if exclusive {
+            state.exclusive.insert(id);
+        }
         Ok(Admission {
             owner: self.clone(),
             id,
@@ -45,15 +67,26 @@ impl Lifecycle {
             state.closing |= shutdown;
             state.next
         };
-        self.wait_before(limit).await;
+        self.wait_before(limit, false).await;
     }
 
-    async fn wait_before(&self, limit: u64) {
+    async fn wait_before(&self, limit: u64, exclusive_only: bool) {
+        let ready = |state: &State| {
+            let earlier = if exclusive_only {
+                &state.exclusive
+            } else {
+                &state.live
+            };
+            earlier.first().is_none_or(|first| *first >= limit)
+        };
+        if ready(&self.0.lock()) {
+            return;
+        }
         let signal = Arc::new(AtomicWaker::new());
         poll_fn(|cx| {
             signal.register(cx.waker());
             let mut state = self.0.lock();
-            if state.live.first().is_none_or(|first| *first >= limit) {
+            if ready(&state) {
                 return Poll::Ready(());
             }
             let waiter = Arc::downgrade(&signal);
@@ -77,7 +110,11 @@ pub(super) struct Admission {
 
 impl Admission {
     pub(super) async fn drain_earlier(&self) {
-        self.owner.wait_before(self.id).await;
+        self.owner.wait_before(self.id, false).await;
+    }
+
+    pub(super) async fn wait_turn(&self) {
+        self.owner.wait_before(self.id, true).await;
     }
 }
 
@@ -86,10 +123,60 @@ impl Drop for Admission {
         let waiters = {
             let mut state = self.owner.0.lock();
             state.live.remove(&self.id);
+            state.exclusive.remove(&self.id);
             core::mem::take(&mut state.waiters)
         };
         for wake in waiters.into_iter().filter_map(|weak| weak.upgrade()) {
             wake.wake();
         }
+    }
+}
+
+/// Page dirtying can run outside engine tickets. Close its admission before
+/// the last cache pass, while backing I/O is still allowed to enter.
+#[derive(Default)]
+pub(super) struct CachedWrites {
+    count: core::sync::atomic::AtomicUsize,
+    drained: AtomicWaker,
+}
+
+impl CachedWrites {
+    const CLOSED: usize = 1 << (usize::BITS - 1);
+
+    pub(super) fn acquire(&self) -> VfsResult<()> {
+        use core::sync::atomic::Ordering;
+        self.count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < Self::CLOSED - 1).then(|| count + 1)
+            })
+            .map(|_| ())
+            .map_err(|_| VfsError::BadState)
+    }
+
+    pub(super) fn release(&self) {
+        use core::sync::atomic::Ordering;
+        if self.count.fetch_sub(1, Ordering::AcqRel) == Self::CLOSED + 1 {
+            self.drained.wake();
+        }
+    }
+
+    pub(super) async fn close(&self) -> VfsResult<()> {
+        use core::sync::atomic::Ordering;
+        if self.count.fetch_or(Self::CLOSED, Ordering::AcqRel) & Self::CLOSED != 0 {
+            return Err(VfsError::ResourceBusy);
+        }
+        poll_fn(|cx| {
+            self.drained.register(cx.waker());
+            if self.count.load(Ordering::Acquire) == Self::CLOSED {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    pub(super) fn reopen(&self) {
+        self.count.store(0, core::sync::atomic::Ordering::Release);
     }
 }

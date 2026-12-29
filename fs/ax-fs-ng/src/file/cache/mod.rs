@@ -884,7 +884,15 @@ impl CachedFile {
         }
 
         let existing = {
-            let guard = location.user_data();
+            let guard = if location
+                .filesystem()
+                .capabilities()
+                .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
+            {
+                location.entry().dentry_data()
+            } else {
+                location.user_data()
+            };
             guard
                 .get::<FileUserData>()
                 .as_deref()
@@ -926,7 +934,11 @@ impl CachedFile {
         let mut pending_user_data = Some(FileUserData::Strong(created.clone()));
 
         let shared = {
-            let mut guard = location.user_data();
+            let mut guard = if inode_key.is_some() {
+                location.entry().dentry_data()
+            } else {
+                location.user_data()
+            };
             if let Some(shared) = guard
                 .get::<FileUserData>()
                 .as_deref()
@@ -1359,6 +1371,24 @@ impl CacheIo {
         {
             return Err(VfsError::ResourceBusy);
         }
+        // A layout change may be waiting for this mapping's fault lock.
+        // Return for retry instead of sleeping behind that layout owner.
+        let (_layout, mut reservation, end) = if self.file.needs_cached_write_reservation() {
+            let layout = self
+                .shared
+                .mapping_layout_lock
+                .try_reserve()
+                .ok_or(VfsError::ResourceBusy)?;
+            let start = u64::from(pn) * PAGE_SIZE as u64;
+            let end = (start + PAGE_SIZE as u64).min(self.shared.len());
+            if end <= start {
+                return Err(VfsError::InvalidInput);
+            }
+            let token = self.file.reserve_cached_write(start, end)?;
+            (Some(layout), token, end)
+        } else {
+            (None, None, 0)
+        };
         let _io = self.shared.io_lock.lock();
         self.shared.ensure_writeback_owner_active()?;
         if self
@@ -1370,6 +1400,10 @@ impl CacheIo {
         }
         let mut guard = self.shared.page_cache.lock();
         guard.get_mut(&pn).ok_or(VfsError::BadState)?.mark_dirty();
+        drop(guard);
+        if let Some(token) = reservation.as_mut() {
+            token.publish_through(end);
+        }
         Ok(())
     }
 
@@ -1480,6 +1514,18 @@ impl CacheIo {
         )))
     }
 
+    // One dirty page is written from its start through the visible EOF.
+    fn writeback_range(offset: u64, end: u64, old: u64) -> VfsResult<(u64, u64)> {
+        let page = PAGE_SIZE as u64;
+        if (end - 1) / page > u64::from(u32::MAX) {
+            return Err(VfsError::FileTooLarge);
+        }
+        Ok((
+            offset / page * page,
+            end.max(old.min(end.div_ceil(page) * page)),
+        ))
+    }
+
     fn write_at_locked(
         &self,
         mut buf: impl Read + IoBuf,
@@ -1492,8 +1538,16 @@ impl CacheIo {
             return Ok(0);
         }
         let file = &self.file;
-        let end = offset.saturating_add(buf.remaining() as u64);
+        let end = offset
+            .checked_add(buf.remaining() as u64)
+            .ok_or(VfsError::FileTooLarge)?;
         let old_len = self.shared.len();
+        let (start, stop) = Self::writeback_range(offset, end, old_len)?;
+        let mut reservation = if file.needs_cached_write_reservation() {
+            update.without_io(|| file.reserve_cached_write(start, stop))?
+        } else {
+            None
+        };
         if end > old_len {
             update.without_io(|| -> VfsResult<()> {
                 let _writeback = self.shared.writeback_lock.lock()?;
@@ -1542,6 +1596,9 @@ impl CacheIo {
                     page.mark_dirty();
                 }
             })?;
+            if let Some(token) = reservation.as_mut() {
+                token.publish_through((page_start + PAGE_SIZE as u64).min(stop));
+            }
             if !self.in_memory() {
                 update.without_io(|| self.shared.balance_dirty_pages(end > old_len))?;
             }

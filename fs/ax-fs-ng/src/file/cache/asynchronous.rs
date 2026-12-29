@@ -82,9 +82,15 @@ impl CacheIo {
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or(VfsError::FileTooLarge)?;
-        if (end - 1) / PAGE_SIZE as u64 > u64::from(u32::MAX) {
-            return Err(VfsError::FileTooLarge);
-        }
+        let (first, stop) = Self::writeback_range(offset, end, old)?;
+        let mut reservation = if self.file.needs_cached_write_reservation() {
+            self.file
+                .inner()
+                .reserve_cached_write_async(first, stop)
+                .await?
+        } else {
+            None
+        };
         if end > old {
             self.resize_async(end).await?;
         }
@@ -117,11 +123,15 @@ impl CacheIo {
                     self.with_page_or_insert(&self.file, pn, false, |page, _| copy(page))?;
                 }
             }
+            if let Some(token) = reservation.as_mut() {
+                token.publish_through(((u64::from(pn) + 1) * PAGE_SIZE as u64).min(stop));
+            }
             written += count;
             if !self.in_memory() {
                 self.shared.balance_async(end > old).await?;
             }
         }
+        drop(reservation);
         drop(layout);
         // Keep write admission through the inode's required durability barrier.
         if self

@@ -5,7 +5,7 @@ use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 
 use ::kext4::{
     Ext4DiskSuperblock,
-    io::{IoCompletion, IoOperation, IoRequest},
+    io::{IoCompletion, IoId, IoOperation, IoRequest},
 };
 use ax_block::{AsyncBlockIo, BlockDevice, BlockRegion, os::sync::Mutex};
 use ax_fs_ng::block_error_to_vfs_error;
@@ -13,7 +13,12 @@ use axfs_ng_vfs::{VfsError, VfsResult};
 
 use super::runtime::Worker;
 
+mod mmp;
+
 pub(super) struct Volume {
+    mmp: Mutex<Option<mmp::Guard>>,
+    deadline: core::sync::atomic::AtomicU64,
+    flush_supported: bool,
     endpoint: Endpoint,
     region: BlockRegion,
     sector: usize,
@@ -34,6 +39,7 @@ enum Endpoint {
 impl Volume {
     pub(super) fn new(device: Box<dyn BlockDevice>, region: BlockRegion) -> VfsResult<Self> {
         let sector = device.block_size();
+        let flush_supported = device.supports_flush();
         if !sector.is_power_of_two()
             || !(512..=65536).contains(&sector)
             || region.start_lba >= region.end_lba
@@ -60,6 +66,9 @@ impl Volume {
             }
         };
         Ok(Self {
+            mmp: Mutex::new_initialized(None),
+            deadline: core::sync::atomic::AtomicU64::new(u64::MAX),
+            flush_supported,
             endpoint,
             region,
             sector,
@@ -82,18 +91,13 @@ impl Volume {
         Ok(())
     }
 
-    pub(super) async fn submit(&self, request: IoRequest, block_size: usize) -> IoCompletion {
-        let result = self
-            .transfer(block_size, request.operation)
-            .await
-            .map_err(|error| {
-                log::error!("kext4 I/O {:?} failed: {error}", request.id);
-                ::kext4::Error::Io
-            });
-        IoCompletion {
-            id: request.id,
-            result,
-        }
+    pub(super) async fn submit(&self, mut run: Run, block_size: usize) -> Vec<IoCompletion> {
+        let op = core::mem::replace(&mut run.operation, IoOperation::Flush);
+        let result = match self.check_lease() {
+            Ok(()) => self.transfer(block_size, op).await,
+            Err(error) => Err(error),
+        };
+        run.complete(result)
     }
 
     async fn transfer(&self, block_size: usize, op: IoOperation) -> VfsResult<Vec<u8>> {
@@ -146,5 +150,92 @@ impl Volume {
                     .await
             }
         }
+    }
+}
+
+/// One physical transfer retains the completion contract of every member.
+pub(super) struct Run {
+    operation: IoOperation,
+    members: Vec<(IoId, usize)>,
+}
+
+pub(super) fn coalesce(batch: impl IntoIterator<Item = IoRequest>, block_size: usize) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for IoRequest { id, operation } in batch {
+        let bytes = match &operation {
+            IoOperation::Read { bytes, .. } => *bytes,
+            _ => 0,
+        };
+        if let Some(run) = runs.last_mut()
+            && run.extend(&operation, block_size)
+        {
+            run.members.push((id, bytes));
+        } else {
+            runs.push(Run {
+                operation,
+                members: vec![(id, bytes)],
+            });
+        }
+    }
+    runs
+}
+
+impl Run {
+    pub(super) fn is_flush(&self) -> bool {
+        matches!(self.operation, IoOperation::Flush)
+    }
+
+    fn extend(&mut self, next: &IoOperation, size: usize) -> bool {
+        let adjacent = |start: u64, len: usize, block, extra| {
+            len != 0
+                && extra != 0
+                && len.is_multiple_of(size)
+                && len
+                    .checked_add(extra)
+                    .is_some_and(|total| total <= 128 * 1024)
+                && start.checked_add((len / size) as u64) == Some(block)
+        };
+        match (&mut self.operation, next) {
+            (
+                IoOperation::Read { block, bytes },
+                IoOperation::Read {
+                    block: next,
+                    bytes: len,
+                },
+            ) if adjacent(*block, *bytes, *next, *len) => *bytes += *len,
+            (
+                IoOperation::Write { block, data },
+                IoOperation::Write {
+                    block: next,
+                    data: extra,
+                },
+            ) if adjacent(*block, data.len(), *next, extra.len()) => data.extend_from_slice(extra),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn complete(self, result: VfsResult<Vec<u8>>) -> Vec<IoCompletion> {
+        let mut offset = 0;
+        let single = self.members.len() == 1;
+        let mut data = result.map_err(|error| {
+            log::error!("kext4 I/O {:?} failed: {error}", self.members[0].0);
+            ::kext4::Error::Io
+        });
+        self.members
+            .into_iter()
+            .map(|(id, len)| {
+                let result = match &mut data {
+                    Ok(bytes) if single => Ok(core::mem::take(bytes)),
+                    Ok(bytes) => {
+                        let start = offset;
+                        offset += len;
+                        Ok(bytes[start..offset].to_vec())
+                    }
+                    Err(_) => Err(::kext4::Error::Io),
+                };
+                IoCompletion { id, result }
+            })
+            .collect()
     }
 }

@@ -41,13 +41,13 @@ impl XattrOps for Inode {
 impl Inode {
     fn change_xattr(&self, name: &[u8], value: Option<&[u8]>, mode: XattrSetMode) -> VfsResult<()> {
         validate(name, false)?;
-        self.fs().run(Operation::SetXattr {
+        super::wait(self.access_file(Operation::SetXattr {
             ino: self.number(),
             name: name.to_vec(),
             value: value.map(<[u8]>::to_vec),
             create: mode == XattrSetMode::Create,
             replace: mode == XattrSetMode::Replace,
-        })?;
+        }))?;
         Ok(())
     }
 }

@@ -13,17 +13,9 @@ use axfs_ng_vfs::{
 
 use super::{Inode, wait};
 
-fn entries(output: Output) -> VfsResult<alloc::vec::Vec<::kext4::DirEntry>> {
-    match output {
-        Output::Entries(records) => Ok(records),
-        _ => Err(VfsError::Io),
-    }
-}
-
-fn emit(output: Output, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
-    let start = usize::try_from(cursor.offset()).map_err(|_| VfsError::ValueOverflow)?;
+fn emit(entries: alloc::vec::Vec<(::kext4::DirEntry, u64)>, sink: &mut dyn DirEntrySink) -> usize {
     let mut count = 0;
-    for (index, record) in entries(output)?.into_iter().enumerate().skip(start) {
+    for (record, next) in entries {
         let kind = match record.file_type {
             1 => NodeType::RegularFile,
             2 => NodeType::Directory,
@@ -38,13 +30,13 @@ fn emit(output: Output, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) ->
             &record.name,
             u64::from(record.ino),
             kind,
-            DirectoryCursor::new(index as u64 + 1),
+            DirectoryCursor::new(next),
         ) {
             break;
         }
         count += 1;
     }
-    Ok(count)
+    count
 }
 
 impl DirNodeOps for Inode {
@@ -69,11 +61,7 @@ impl DirNodeOps for Inode {
     }
 
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        emit(
-            self.fs().run(Operation::ReadDir { ino: self.number() })?,
-            cursor,
-            sink,
-        )
+        wait(self.read_page(cursor, sink))
     }
 
     fn read_dir_async<'a>(
@@ -81,22 +69,42 @@ impl DirNodeOps for Inode {
         cursor: DirectoryCursor,
         sink: &'a mut dyn DirEntrySink,
     ) -> VfsFuture<'a, usize> {
-        Box::pin(async move {
-            let output = self
-                .fs()
-                .run_async(Operation::ReadDir { ino: self.number() })
-                .await?;
-            emit(output, cursor, sink)
-        })
+        Box::pin(self.read_page(cursor, sink))
     }
 
     fn directory_end_cursor(&self) -> VfsResult<DirectoryCursor> {
-        let records = entries(self.fs().run(Operation::ReadDir { ino: self.number() })?)?;
-        Ok(DirectoryCursor::new(records.len() as u64))
+        let Output::Metadata(meta) = self.fs().run(Operation::Stat { ino: self.number() })? else {
+            return Err(VfsError::Io);
+        };
+        Ok(DirectoryCursor::new(meta.size))
     }
 }
 
 impl Inode {
+    async fn read_page(
+        &self,
+        cursor: DirectoryCursor,
+        sink: &mut dyn DirEntrySink,
+    ) -> VfsResult<usize> {
+        let mut offset = cursor.offset();
+        loop {
+            let Output::DirectoryPage { entries, next, end } = self
+                .fs()
+                .run_async(Operation::ReadDirPage {
+                    ino: self.number(),
+                    offset,
+                })
+                .await?
+            else {
+                return Err(VfsError::Io);
+            };
+            if !entries.is_empty() || next >= end {
+                return Ok(emit(entries, sink));
+            }
+            offset = next;
+        }
+    }
+
     fn lookup_operation(&self, key: &NameKey) -> Operation {
         Operation::Lookup {
             parent: self.number(),
@@ -195,13 +203,13 @@ impl Inode {
         target: &CanonicalSlot<'_>,
         options: RenameOptions,
     ) -> VfsResult<Operation> {
-        if options.exchange() || options.whiteout() {
-            return Err(VfsError::OperationNotSupported);
-        }
         if options.no_replace() && target.entry().is_some() {
             return Err(VfsError::AlreadyExists);
         }
-        Ok(Operation::Rename {
+        Ok(Operation::RenameWithFlags {
+            no_replace: options.no_replace(),
+            exchange: options.exchange(),
+            whiteout: options.whiteout(),
             parent: self.number(),
             name: source.key().as_str().as_bytes().to_vec(),
             new_parent: target.parent().downcast::<Self>()?.number(),
@@ -234,6 +242,9 @@ impl Inode {
     }
 
     async fn displace(&self, op: Operation, slot: &CanonicalSlot<'_>) -> VfsResult<Output> {
+        if matches!(&op, Operation::RenameWithFlags { exchange: true, .. }) {
+            return self.fs().run_async(op).await;
+        }
         let victim = slot
             .entry()
             .map(|entry| self.fs().retain(entry.inode() as u32));
@@ -242,12 +253,33 @@ impl Inode {
 
     fn renamed(
         &self,
+        source: &CanonicalSlot<'_>,
+        options: RenameOptions,
         target: &CanonicalSlot<'_>,
         result: VfsResult<Output>,
     ) -> NamespaceOutcome<RenameEffect> {
         match result {
+            Ok(output @ Output::Metadata(_)) if options.whiteout() => {
+                match self.child(source.key(), output) {
+                    Ok(entry) => NamespaceOutcome::committed(RenameEffect {
+                        source: SlotAfter::New(entry),
+                        target: SlotAfter::Source,
+                    }),
+                    Err(error) => NamespaceOutcome::rejected(
+                        RenameEffect {
+                            source: SlotAfter::Indeterminate,
+                            target: SlotAfter::Source,
+                        },
+                        error,
+                    ),
+                }
+            }
             Ok(Output::Done) => NamespaceOutcome::committed(RenameEffect {
-                source: SlotAfter::Absent,
+                source: if options.exchange() {
+                    SlotAfter::Target
+                } else {
+                    SlotAfter::Absent
+                },
                 target: SlotAfter::Source,
             }),
             Ok(_) | Err(VfsError::Io) => NamespaceOutcome::rejected(
@@ -385,7 +417,7 @@ impl NamespaceDirMutOps for Inode {
             .check_domain(self.fs().domain())
             .and_then(|()| self.rename_operation(source, target, options))
             .and_then(|op| wait(self.displace(op, target)));
-        self.renamed(target, result)
+        self.renamed(source, options, target, result)
     }
 
     fn rename_async<'a>(
@@ -399,7 +431,7 @@ impl NamespaceDirMutOps for Inode {
                 Ok(op) => self.displace(op, target).await,
                 Err(error) => Err(error),
             };
-            self.renamed(target, result)
+            self.renamed(source, options, target, result)
         })
     }
 }

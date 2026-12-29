@@ -313,7 +313,7 @@ rockchip-soc = { version = "0.4", path = "drivers/soc/rockchip/rockchip-soc" }
 sg2002-tpu = { version = "0.4", path = "drivers/tpu/sg2002-tpu" }
 rdrive = { version = "0.25", path = "drivers/rdrive" }
 rdrive-macros = { version = "0.4", path = "drivers/rdrive-macros" }
-kext4 = { git = "https://gitee.com/zr233/x-kernel.git", rev = "9ab01160645d69974bdf3c211398c801ad21f7e4", default-features = false }
+kext4 = { git = "https://gitee.com/zr233/x-kernel.git", rev = "d36f5283c4913a79db1cba9155518a876913f240", default-features = false }
 rsext4 = { version = "0.10", path = "fs/rsext4" }
 scope-local = { version = "0.6", path = "components/scope-local" }
 sdmmc-host = { version = "0.1", path = "drivers/blk/sdmmc-host" }

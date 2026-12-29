@@ -1071,6 +1071,12 @@ impl DirEntry {
         self.as_symlink()?.read_link()
     }
 
+    /// Locks state owned by this directory entry, even for shared inodes.
+    /// A lease that retains the inode must not be stored on the inode itself.
+    pub fn dentry_data(&self) -> RawSpinLockGuard<'_, TypeMap> {
+        self.0.user_data.lock()
+    }
+
     /// Locks and returns inode-owned state, falling back to dentry-local state.
     pub fn user_data(&self) -> RawSpinLockGuard<'_, TypeMap> {
         match self.0.node.inode_user_data() {

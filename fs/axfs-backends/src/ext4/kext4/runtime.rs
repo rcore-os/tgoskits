@@ -180,3 +180,48 @@ impl<T: Send + 'static> Drop for Ticket<'_, T> {
         }
     }
 }
+
+/// Periodic work holds only a weak engine between checks. In particular,
+/// releasing the last mount never has to join its own maintenance thread.
+pub(super) struct JournalTimer {
+    stop: Arc<dyn BlockNotification>,
+    _thread: Box<dyn BlockThread>,
+}
+
+impl JournalTimer {
+    pub(super) fn start(engine: &Arc<super::Engine>) -> VfsResult<Self> {
+        let runtime = runtime_ops().map_err(block_error_to_vfs_error)?;
+        let stop = runtime.notification();
+        let signal = stop.clone();
+        let weak = Arc::downgrade(engine);
+        let thread = runtime
+            .spawn_pinned(
+                "ext4-journal".into(),
+                runtime.current_cpu(),
+                Box::new(move || {
+                    while signal.wait_timeout(core::time::Duration::from_secs(1)) {
+                        let Some(engine) = weak.upgrade() else { break };
+                        if engine.journal_due()
+                            && let Err(error) = wait(engine.flush_due())
+                        {
+                            if error != VfsError::BadState {
+                                log::error!("kext4 periodic writeback failed: {error}");
+                            }
+                            break;
+                        }
+                    }
+                }),
+            )
+            .map_err(block_error_to_vfs_error)?;
+        Ok(Self {
+            stop,
+            _thread: thread,
+        })
+    }
+}
+
+impl Drop for JournalTimer {
+    fn drop(&mut self) {
+        self.stop.notify();
+    }
+}
