@@ -83,7 +83,7 @@ impl NamespaceDirMutOps for MemoryNode {
                 return Err(VfsError::OperationNotSupported);
             }
             let destination = target.directory().downcast::<Self>()?;
-            let (moved, _replaced) =
+            let moved =
                 self.move_link(source.key().as_str(), &destination, target.key().as_str())?;
             self.record_directory_change(Some(&destination));
             self.advance_inode_ctime(moved);
