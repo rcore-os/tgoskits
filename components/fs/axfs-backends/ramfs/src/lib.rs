@@ -1023,12 +1023,7 @@ impl MemoryNode {
         Ok(())
     }
 
-    fn move_link(
-        &self,
-        src_name: &str,
-        dst_node: &Self,
-        dst_name: &str,
-    ) -> VfsResult<(u64, Option<u64>)> {
+    fn move_link(&self, src_name: &str, dst_node: &Self, dst_name: &str) -> VfsResult<u64> {
         if !Arc::ptr_eq(&self.fs, &dst_node.fs) {
             return Err(VfsError::CrossesDevices);
         }
@@ -1059,14 +1054,14 @@ impl MemoryNode {
             let mut entries = dst_dir.entries.lock_irqsave();
             entries.insert(dst_name.into(), src_entry)
         };
-        // Use the entries actually removed and replaced, not an earlier
-        // lookup. The raw directory locks no longer order publication.
-        let replaced = overwritten.as_ref().map(|entry| entry.ino);
-        if let Some(entry) = overwritten {
-            Self::clear_dir_entries(&entry.get());
-            drop(entry);
+        if let Some(entry) = overwritten.filter(|entry| entry.node_type == NodeType::Directory) {
+            // release_inode only updates ctime for non-directory links.
+            let inode = entry.get();
+            self.fs
+                .record_inode_change(&mut inode.metadata.lock_irqsave());
+            Self::clear_dir_entries(&inode);
         }
-        Ok((source, replaced))
+        Ok(source)
     }
 }
 

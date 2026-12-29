@@ -61,7 +61,9 @@ name = "QEMU x86_64 · Suites"
 cache_key = "test-starry-x86_64"
 command = '''
 cargo xtask starry test qemu --arch x86_64
+# The default MM and virt MM use different pin and locking paths.
 cargo xtask ktest qemu -p starry --arch x86_64
+cargo xtask ktest qemu -p starry --arch x86_64 --features virt
 '''
 
 [[check.suite]]

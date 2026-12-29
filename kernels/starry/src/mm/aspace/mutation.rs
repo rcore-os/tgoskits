@@ -86,7 +86,7 @@ impl TlbRange {
         VirtAddrRange::try_from_start_size(start, size).map(|_| Self { start, size })
     }
 
-    fn overlaps(self, other: Self) -> bool {
+    pub(super) fn overlaps(self, other: Self) -> bool {
         let Some(left) = VirtAddrRange::try_from_start_size(self.start, self.size) else {
             return true;
         };

@@ -360,8 +360,21 @@ static void check_cgroup_handle(const char *path)
               "cgroup descriptor and path export the same handle");
         CHECK_CLEANUP(close(fd) == 0, "close cgroup test descriptor");
     }
-}
 
+    if (expect_mkdir_ok(alias_mount, "create cgroup bind mountpoint") != 0)
+        return;
+    int bound = mount(path, alias_mount, NULL, MS_BIND, NULL) == 0;
+    CHECK(bound, "bind mount the child cgroup");
+    if (bound) {
+        struct cgroup_file_handle alias = {.length = sizeof(alias.id)};
+        int alias_id;
+        ret = syscall(SYS_name_to_handle_at, AT_FDCWD, alias_mount, &alias, &alias_id, 0);
+        CHECK(ret == 0 && alias.length == named.length && alias.type == named.type &&
+              alias.id == named.id, "bind mount exports the same cgroup handle");
+        CHECK_CLEANUP(umount(alias_mount) == 0, "unmount cgroup bind view");
+    }
+    CHECK_CLEANUP(rmdir(alias_mount) == 0, "remove cgroup bind mountpoint");
+}
 
 static void check_shared_cgroup_slot(void)
 {
@@ -437,24 +450,59 @@ cleanup:
     CHECK_CLEANUP(rmdir(alias_mount) == 0, "remove the second mountpoint");
 }
 
-static void check_control_inode(const char *path)
+static void check_control_entries(const char *path, const char *child_name, int pids_enabled)
 {
+    struct {
+        const char *name;
+        mode_t mode;
+        unsigned int count;
+        ino_t ino;
+    } controls[] = {
+        {"cgroup.controllers", 0444, 0, 0},
+        {"cgroup.procs", 0644, 0, 0},
+        {"cgroup.subtree_control", 0644, 0, 0},
+        {"pids.max", 0644, 0, 0},
+        {"pids.current", 0444, 0, 0},
+        {"pids.peak", 0444, 0, 0},
+        {"pids.events", 0444, 0, 0},
+    };
+    const size_t n = sizeof(controls) / sizeof(controls[0]);
     DIR *dir = opendir(path);
-    CHECK(dir != NULL, "open cgroup to compare directory and file inode identities");
-    if (!dir) return;
-    int seen = 0;
+    CHECK(dir != NULL, "open cgroup to compare directory entries and fresh lookups");
+    if (!dir)
+        return;
+    int children = 0;
     struct dirent *entry;
+    errno = 0;
     while ((entry = readdir(dir)) != NULL) {
-        if (strcmp(entry->d_name, "cgroup.procs")) continue;
-        struct stat st;
-        char full[PATH_MAX];
-        snprintf(full, sizeof(full), "%s/cgroup.procs", path);
-        CHECK(stat(full, &st) == 0 && st.st_ino == entry->d_ino,
-              "cgroup.procs readdir inode matches stat through a fresh parent lookup");
-        seen = 1;
+        if (strcmp(entry->d_name, child_name) == 0)
+            children++;
+        for (size_t i = 0; i < n; i++) {
+            if (strcmp(entry->d_name, controls[i].name) == 0) {
+                controls[i].count++;
+                controls[i].ino = entry->d_ino;
+                break;
+            }
+        }
     }
-    CHECK(seen, "cgroup.procs was enumerated");
+    CHECK(errno == 0, "read cgroup directory to completion");
     CHECK_CLEANUP(closedir(dir) == 0, "close cgroup directory stream");
+    CHECK(children == 1, "dynamic child remains visible alongside control files");
+
+    for (size_t i = 0; i < n; i++) {
+        const char *name = controls[i].name;
+        char full[PATH_MAX];
+        snprintf(full, sizeof(full), "%s/%s", path, name);
+        struct stat st;
+        errno = 0;
+        int ret = stat(full, &st);
+        if (!pids_enabled && strncmp(name, "pids.", 5) == 0) {
+            CHECK(controls[i].count == 0 && ret == -1 && errno == ENOENT, full);
+        } else {
+            CHECK(controls[i].count == 1 && ret == 0 && st.st_ino == controls[i].ino &&
+                  S_ISREG(st.st_mode) && (st.st_mode & 0777) == controls[i].mode, full);
+        }
+    }
 }
 
 static void check_overlay_handle(const char *lower)
@@ -754,28 +802,30 @@ int main(void)
     errno = 0;
     CHECK(syscall(SYS_unlinkat, AT_FDCWD, GROUP("/a"), 0) == -1 && errno == EISDIR,
           "unlink cannot remove a cgroup directory");
+    expect_mkdir_errno(GROUP("/a/cgroup.procs"), EEXIST,
+                       "mkdir cannot replace a cgroup control file");
+    errno = 0;
+    CHECK(syscall(SYS_unlinkat, AT_FDCWD, GROUP("/a/cgroup.procs"), 0) == -1 && errno == EPERM,
+          "unlink cannot remove a cgroup control file");
     expect_rmdir_errno(GROUP("/a/cgroup.procs"), ENOTDIR,
                        "rmdir cannot remove a cgroup control file");
     check_cgroup_handle(GROUP("/a"));
+    if (__cleanup_failure)
+        goto restore_membership;
     check_shared_cgroup_slot();
     if (__cleanup_failure)
         goto restore_membership;
-    check_control_inode(GROUP("/a"));
     check_overlay_handle(GROUP("/a"));
+    b = expect_mkdir_ok(GROUP("/a/b"), "mkdir nested child cgroup succeeds") == 0;
+    if (!b)
+        goto restore_membership;
+    check_control_entries(GROUP("/a"), "b", 0);
     expect_empty_file(GROUP("/a/cgroup.procs"),
                       "child cgroup.procs is empty before migration exists");
     expect_empty_file(GROUP("/a/cgroup.controllers"),
                       "child cgroup.controllers is empty before pids is enabled");
     expect_empty_file(GROUP("/a/cgroup.subtree_control"),
                       "child cgroup.subtree_control is initially empty");
-    expect_path_missing(GROUP("/a/pids.max"),
-                        "child pids.max is hidden before parent enables pids");
-    expect_path_missing(GROUP("/a/pids.current"),
-                        "child pids.current is hidden before parent enables pids");
-    expect_path_missing(GROUP("/a/pids.peak"),
-                        "child pids.peak is hidden before parent enables pids");
-    expect_path_missing(GROUP("/a/pids.events"),
-                        "child pids.events is hidden before parent enables pids");
     expect_mkdir_errno(GROUP("/a"), EEXIST,
                        "duplicate mkdir child cgroup fails with EEXIST");
 
@@ -783,14 +833,8 @@ int main(void)
     CHECK(ret == 0, "enable pids only for children of the owned subtree");
     if (ret != 0)
         goto restore_membership;
-    expect_path_exists(GROUP("/a/pids.max"), "existing child gains pids.max");
-    expect_path_exists(GROUP("/a/pids.current"), "existing child gains pids.current");
-    expect_path_exists(GROUP("/a/pids.peak"), "existing child gains pids.peak");
-    expect_path_exists(GROUP("/a/pids.events"), "existing child gains pids.events");
+    check_control_entries(GROUP("/a"), "b", 1);
 
-    b = expect_mkdir_ok(GROUP("/a/b"), "mkdir nested child cgroup succeeds") == 0;
-    if (!b)
-        goto restore_membership;
     expect_rmdir_errno(GROUP("/a"), EBUSY,
                        "rmdir cgroup with child fails with EBUSY");
     expect_path_exists(GROUP("/a"), "parent cgroup remains after failed rmdir");

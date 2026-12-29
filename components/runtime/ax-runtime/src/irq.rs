@@ -206,6 +206,22 @@ impl ax_net::PinnedNetIrqRegistrar for RuntimeNetIrqRegistrar {
     }
 }
 
+/// Whether the target has an online, initialized notification endpoint.
+/// This is an admission check only. Delivery can still fail after this check.
+pub fn can_notify_cpu(cpu_id: usize) -> bool {
+    #[cfg(any(feature = "ipi", feature = "wake-ipi"))]
+    {
+        cpu_id < ax_percpu::cpu_num()
+            && ax_irq::is_cpu_online(cpu_id)
+            && ax_irq::ipi::is_cpu_ready(cpu_id)
+    }
+    #[cfg(not(any(feature = "ipi", feature = "wake-ipi")))]
+    {
+        let _ = cpu_id;
+        false
+    }
+}
+
 /// Arms the shared physical IPI delivery edge for one CPU.
 ///
 /// Callers must publish their logical pending state before this doorbell. The
@@ -224,6 +240,20 @@ pub fn notify_cpu(cpu_id: usize) -> Result<(), ax_irq::IrqError> {
     {
         let _ = cpu_id;
         Err(ax_irq::IrqError::Unsupported)
+    }
+}
+
+/// Require an armed IPI or a successful send to this CPU. Publish logical
+/// work first. No caller may infer target completion from this result.
+pub fn notify_cpu_armed(cpu_id: usize) -> Result<(), IrqError> {
+    #[cfg(any(feature = "ipi", feature = "wake-ipi"))]
+    {
+        ax_irq::ipi::notify_cpu_armed(ax_irq::CpuId(cpu_id)).map(|_| ())
+    }
+    #[cfg(not(any(feature = "ipi", feature = "wake-ipi")))]
+    {
+        let _ = cpu_id;
+        Err(IrqError::Unsupported)
     }
 }
 
