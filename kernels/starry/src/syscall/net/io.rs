@@ -18,7 +18,7 @@ use linux_raw_sys::{
 };
 
 use super::{
-    addr::{SocketAddrExt, normalize_socket_addr_ex_for_ip_stack, socket_addr_ex_for_user_name},
+    addr::{SocketAddrExt, socket_addr_ex_for_user_name},
     cmsg::parse_unix_credentials,
 };
 use crate::{
@@ -954,10 +954,7 @@ fn send_socket(
     } else if addrlen == 0 {
         return Err(StarryError::InvalidInput);
     } else {
-        let mut addr = SocketAddrEx::read_from_user(current, UserConstPtr::from(addr), addrlen)?;
-        if socket.ip_domain() == linux_raw_sys::net::AF_INET6 {
-            addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
-        }
+        let addr = SocketAddrEx::read_from_user(current, UserConstPtr::from(addr), addrlen)?;
         Some(addr)
     };
 

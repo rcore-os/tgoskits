@@ -19,9 +19,7 @@ use linux_raw_sys::{
     netlink::{NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE},
 };
 
-use super::addr::{
-    SocketAddrExt, normalize_socket_addr_ex_for_ip_stack, socket_addr_ex_for_user_name,
-};
+use super::addr::{SocketAddrExt, socket_addr_ex_for_user_name};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{FileLike, PacketSocket, SockAddrLl, Socket, add_file_like, netlink::NetlinkSocket},
@@ -198,10 +196,7 @@ pub fn sys_bind(
     }
 
     let socket = Socket::from_fd(fd)?;
-    let mut addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
-    if socket.ip_domain() == AF_INET6 {
-        addr = normalize_socket_addr_ex_for_ip_stack(addr, true)?;
-    }
+    let addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
 
     socket.bind(addr)?;
@@ -216,10 +211,7 @@ pub fn sys_connect(
     addrlen: u32,
 ) -> crate::StarryResult<isize> {
     let socket = Socket::from_fd(fd)?;
-    let mut addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
-    if socket.ip_domain() == AF_INET6 {
-        addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
-    }
+    let addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
     debug!("sys_connect <= fd: {fd}, addr: {addr:?}");
 
     socket.connect_user(current, addr)?;
@@ -424,14 +416,11 @@ pub(crate) fn uring_connect(
     let status = if *started {
         socket.connect_status()?
     } else {
-        let mut addr = SocketAddrEx::read_from_user(
+        let addr = SocketAddrEx::read_from_user(
             current,
             UserConstPtr::from(sqe.addr as *const sockaddr),
             sqe.off.try_into().map_err(|_| StarryError::InvalidInput)?,
         )?;
-        if socket.ip_domain() == AF_INET6 {
-            addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
-        }
         let status = socket.start_connect(addr)?;
         *started = true;
         status

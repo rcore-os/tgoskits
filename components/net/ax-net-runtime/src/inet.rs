@@ -705,7 +705,10 @@ impl<const P: u8> SocketOps for Inet<P> {
         Ok(())
     }
     fn start_connect(&self, addr: SocketAddrEx) -> NetResult<ConnectStatus> {
-        let mut peer = addr.into_ip()?;
+        let addr = addr.into_ip()?;
+        // Resolve mapped IPv4 destinations before the all-zero shortcut.
+        // Bind keeps the original family until the local socket is opened.
+        let mut peer = SocketAddr::new(addr.ip().to_canonical(), addr.port());
         if peer.ip().is_unspecified() {
             peer.set_ip(if peer.is_ipv6() {
                 Ipv6Addr::LOCALHOST.into()

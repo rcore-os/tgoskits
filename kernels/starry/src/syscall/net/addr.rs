@@ -19,21 +19,6 @@ use crate::{
     mm::{UserConstPtr, UserPtr},
 };
 
-pub fn normalize_socket_addr_ex_for_ip_stack(
-    addr: SocketAddrEx,
-    _is_bind: bool,
-) -> StarryResult<SocketAddrEx> {
-    if let SocketAddrEx::Ip(SocketAddr::V6(v6)) = &addr
-        && let Some(ip) = v6.ip().to_ipv4_mapped()
-    {
-        return Ok(SocketAddrEx::Ip(SocketAddr::V4(SocketAddrV4::new(
-            ip,
-            v6.port(),
-        ))));
-    }
-    Ok(addr)
-}
-
 pub fn socket_addr_ex_for_user_name(domain: u32, addr: SocketAddrEx) -> SocketAddrEx {
     if domain != AF_INET6 {
         return addr;
