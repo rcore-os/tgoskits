@@ -182,7 +182,10 @@ impl BootExecution {
             let kernel_pa = PhysAddr::from_usize(prepared.kernel.phys as usize);
             let trampoline_pa = PhysAddr::from_usize(prepared.trampoline.phys as usize);
 
-            // SAFETY: all devices and IRQs are quiesced on the single CPU, every
+            // SAFETY: the bare-metal loader is the sole running CPU. Its
+            // firmware permits EL1 set/way operations, and no other CPU or
+            // DMA producer can access the hierarchy during the transition.
+            // All devices and IRQs are quiesced on the single CPU, every
             // target buffer has been cleaned and invalidated to PoC, and the
             // owned identity table maps `trampoline_pa` 1:1 with global RO+X
             // Normal attributes matching active `MAIR_EL1`/`TCR_EL1`.
@@ -451,7 +454,7 @@ fn probe_translation_geometry() -> Result<TranslationGeometry, DeviceOperationEr
     // emits and verifies a global (`!USER`) leaf and `enter_kernel_via_trampoline`
     // issues a full local `tlbi vmalle1`.
     let effective_bits = hw.va_bits.min(hw.pa_bits);
-    let window_end = 1u64 << effective_bits.min(32);
+    let window_end = 1u64 << effective_bits;
     Ok(TranslationGeometry {
         va_bits: hw.va_bits,
         window_end,

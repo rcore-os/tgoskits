@@ -198,11 +198,65 @@ core::arch::global_asm!(
     "    bic x2, x2, x3",
     "    msr sctlr_el1, x2",
     "    isb",
-    "    ic iallu",
-    "    dsb nsh",
+    "    dsb sy",
+    // Clean and invalidate all data/unified cache levels up to CLIDR_EL1.LoC
+    // by set/way using registers only (no stack, no loads/stores, no calls).
+    // Preserves x0 (DTB PA) and x1 (target kernel physical entry).
+    "    mrs x2, clidr_el1",
+    "    ubfx x3, x2, #24, #3", // x3 = LoC (levels 0..x3)
+    "    cbz x3, 5f",
+    // s3_0_c0_c7_2 is ID_AA64MMFR2_EL1 (RAZ on pre-ARMv8.2 cores).
+    "    mrs x5, s3_0_c0_c7_2",
+    "    ubfx x5, x5, #20, #4", // x5 = ID_AA64MMFR2_EL1.CCIDX
+    "    mov x4, xzr",          // x4 = cache level index (0..x3)
+    "1:",
+    "    add x6, x4, x4, lsl #1", // x6 = level * 3 (Ctype field bit offset)
+    "    lsr x7, x2, x6",
+    "    and x7, x7, #0x7", // x7 = Ctype for this level
+    "    cmp w7, #2",       // 0: none, 1: I-cache only
+    "    b.lt 4f",
+    "    cmp w7, #4", // 2: D-cache, 3: separate I+D, 4: unified
+    "    b.gt 4f",
+    "    lsl x6, x4, #1", // x6 = CSSELR_EL1 (InD=0, Level=level)
+    "    msr csselr_el1, x6",
     "    isb",
+    "    mrs x7, ccsidr_el1",
+    "    and x8, x7, #0x7",
+    "    add x8, x8, #4",         // x8 = line_shift = LineSize + 4
+    "    cbnz x5, 2f",            // FEAT_CCIDX extended 64-bit CCSIDR_EL1 layout
+    "    ubfx x9, x7, #3, #10",   // x9 = max_way (bits [12:3])
+    "    ubfx x10, x7, #13, #15", // x10 = max_set (bits [27:13])
+    "    b 6f",
+    "2:",
+    "    ubfx x9, x7, #3, #21",   // x9 = max_way (bits [23:3])
+    "    ubfx x10, x7, #32, #24", // x10 = max_set (bits [55:32])
+    "6:",
+    "    clz w11, w9", // 32-bit CLZ: way_shift (32 if direct-mapped)
+    "7:",
+    "    lsl x13, x10, x8", // x13 = set << line_shift
+    "    orr x13, x13, x6", // x13 |= level << 1
+    "    mov x12, x9",      // x12 = way (max_way..=0)
+    "3:",
+    "    lsl x14, x12, x11", // 64-bit shift: 0 << 32 = 0 if direct-mapped
+    "    orr x14, x13, x14", // x14 = level | (set << L) | (way << A_shift)
+    "    dc cisw, x14",
+    "    subs x12, x12, #1",
+    "    b.hs 3b",
+    "    subs x10, x10, #1",
+    "    b.hs 7b",
+    // Ensure this level finishes before maintaining the next level toward PoC.
+    "    dsb sy",
+    "4:",
+    "    add x4, x4, #1",
+    "    cmp x4, x3",
+    "    b.lt 1b",
+    "5:",
+    "    msr csselr_el1, xzr",
+    "    dsb sy",
+    "    ic iallu",
+    "    dsb sy",
     "    tlbi vmalle1",
-    "    dsb nsh",
+    "    dsb sy",
     "    isb",
     "    mov x4, x1",
     "    mov x1, xzr",
@@ -261,8 +315,17 @@ impl super::mmu::El1 {
     /// Entry ABI (at `VA == PA` in an identity-mapped 4 KiB EL1 page):
     /// - `x0`: opaque argument forwarded unchanged to the target entry (DTB PA).
     /// - `x1`: target kernel physical entry address.
-    /// - Masks DAIF, disables `SCTLR_EL1.{M, C, I}`, invalidates local I-cache
-    ///   and TLB, clears `x1..=x3`, and branches to `x1`.
+    /// - Masks DAIF, disables `SCTLR_EL1.{M, C, I}`, cleans and invalidates
+    ///   all data/unified cache levels up to `CLIDR_EL1.LoC` by set/way using
+    ///   registers only (no stack, loads, stores, or calls), resets
+    ///   `CSSELR_EL1`, executes `dsb sy`, invalidates local I-cache and TLB,
+    ///   clears `x1..=x3`, and branches to `x1`.
+    /// - Supports both standard 32-bit `CCSIDR_EL1` and `FEAT_CCIDX` 64-bit
+    ///   `CCSIDR_EL1` encodings (selected via `ID_AA64MMFR2_EL1.CCIDX`) as well
+    ///   as direct-mapped caches.
+    /// - Intended strictly for a bare-metal single-CPU loader handoff that
+    ///   holds exclusive ownership of the cache hierarchy, with EL1 set/way
+    ///   maintenance permitted by higher exception levels.
     pub fn kernel_trampoline_bytes() -> &'static [u8] {
         let start = (&raw const __ax_cpu_el1_trampoline_start).addr();
         let end = (&raw const __ax_cpu_el1_trampoline_end).addr();
@@ -279,8 +342,11 @@ impl super::mmu::El1 {
     /// disabled, `x0 = arg0`, and `x1..=x3 = 0`.
     ///
     /// # Safety
-    /// - Execute at EL1 with all competing CPUs, interrupts, and DMA producers
-    ///   quiesced; this function never returns.
+    /// - Execute at EL1 as a bare-metal single-CPU loader with exclusive
+    ///   ownership of the cache hierarchy, all competing CPUs, interrupts, and
+    ///   DMA producers quiesced, and EL1 set/way cache maintenance permitted by
+    ///   higher exception levels (for example, `HCR_EL2.TSW` clear); this
+    ///   function never returns.
     /// - `identity_root` must be a valid 4 KiB-aligned stage-1 root whose
     ///   tables remain live, cleaned to PoC, and map `trampoline_pa` 1:1 with
     ///   global read-only executable Normal attributes matching `MAIR_EL1` and
