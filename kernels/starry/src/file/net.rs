@@ -7,6 +7,7 @@ use alloc::{
 use core::{
     ffi::c_int,
     mem::offset_of,
+    net::SocketAddr,
     ops::Deref,
     sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
@@ -28,7 +29,7 @@ use linux_raw_sys::{
         SIOCGIFNETMASK, SIOCGIFSLAVE, SIOCGIFTXQLEN, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
         SIOCSIFNAME, SIOCSIFNETMASK,
     },
-    net::{AF_INET, ifreq, net_device_flags::IFF_UP},
+    net::{AF_INET, AF_INET6, ifreq, net_device_flags::IFF_UP},
 };
 
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, link};
@@ -232,6 +233,31 @@ impl Socket {
 
     pub(crate) fn mark_bound(&self) {
         self.bound.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn check_v6only_address(
+        &self,
+        address: &SocketAddrEx,
+        is_bind: bool,
+    ) -> StarryResult<()> {
+        if self.ip_domain != AF_INET6 || !self.v6only() {
+            return Ok(());
+        }
+        match address {
+            SocketAddrEx::Ip(SocketAddr::V4(_)) => {
+                Err(StarryError::from(Errno::EAFNOSUPPORT))
+            }
+            SocketAddrEx::Ip(SocketAddr::V6(v6))
+                if v6.ip().to_ipv4_mapped().is_some() =>
+            {
+                Err(StarryError::from(if is_bind {
+                    Errno::EINVAL
+                } else {
+                    Errno::ENETUNREACH
+                }))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Captures the current process generation for Unix socket ownership.

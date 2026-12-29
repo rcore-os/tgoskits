@@ -1,5 +1,4 @@
 use alloc::boxed::Box;
-use core::net::SocketAddr;
 
 #[cfg(feature = "net")]
 use ax_net::vsock::VsockSocket;
@@ -172,6 +171,7 @@ pub fn sys_bind(
     let socket = Socket::from_fd(fd)?;
     let mut addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
     if socket.ip_domain() == AF_INET6 {
+        socket.check_v6only_address(&addr, true)?;
         addr = normalize_socket_addr_ex_for_ip_stack(addr, true)?;
     }
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
@@ -191,12 +191,7 @@ pub fn sys_connect(
     let socket = Socket::from_fd(fd)?;
     let mut addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
     if socket.ip_domain() == AF_INET6 {
-        if socket.v6only()
-            && let SocketAddrEx::Ip(SocketAddr::V6(addr)) = addr
-            && addr.ip().to_ipv4_mapped().is_some()
-        {
-            return Err(StarryError::from(Errno::ENETUNREACH));
-        }
+        socket.check_v6only_address(&addr, false)?;
         addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
     }
     debug!("sys_connect <= fd: {fd}, addr: {addr:?}");
@@ -223,6 +218,7 @@ pub fn sys_listen(fd: i32, backlog: i32) -> StarryResult<isize> {
     // takes the same clamp path as a positive oversized request.
     let backlog = usize::try_from(backlog).unwrap_or(usize::MAX);
     socket.listen(backlog)?;
+    socket.mark_bound();
 
     Ok(0)
 }

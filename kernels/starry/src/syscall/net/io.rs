@@ -165,6 +165,7 @@ fn send_impl(
             let mut addr =
                 SocketAddrEx::read_from_user(current, UserConstPtr::from(addr), addrlen)?;
             if socket.ip_domain() == linux_raw_sys::net::AF_INET6 {
+                socket.check_v6only_address(&addr, false)?;
                 addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
             }
             Some(addr)
@@ -174,6 +175,7 @@ fn send_impl(
 
         debug!("sys_send <= fd: {fd}, flags: {flags:#x}, addr: {addr:?}");
 
+        let has_address = addr.is_some();
         let sent = socket.send_from_user(
             &mut src,
             Socket::with_current_sender_credentials(SendOptions {
@@ -184,6 +186,9 @@ fn send_impl(
                 ipv4_packet_info: control.ipv4_packet_info,
             }),
         )?;
+        if has_address {
+            socket.mark_bound();
+        }
 
         return Ok(sent as isize);
     }
