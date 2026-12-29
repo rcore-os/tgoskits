@@ -9,14 +9,12 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use httpboot_protocol::MAX_HTTP_BOOT_INITRAMFS_BYTES;
+use httpboot_protocol::{MAX_HTTP_BOOT_DTB_BYTES, MAX_HTTP_BOOT_INITRAMFS_BYTES};
 use regex::Regex;
 use tempfile::TempDir;
 
 use super::ArgsTestBoard;
 
-/// Maximum device tree blob size in bytes accepted by HTTP v7 and session fetch.
-pub(super) const MAX_HTTP_BOOT_DTB_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum uncompressed AArch64 direct-boot kernel Image size in bytes.
 pub(super) const MAX_ARM64_KERNEL_BYTES: usize = 128 * 1024 * 1024;
 

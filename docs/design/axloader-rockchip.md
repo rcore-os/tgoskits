@@ -135,7 +135,9 @@ AArch64 直接交接按 [Linux AArch64 启动规范第 2、4 节](https://docs.k
 
 ### 3.4 服务端与依赖
 
-[ostool 的扩展](https://github.com/drivercraft/ostool/pull/244) 保持线上协议 v7，Rust 类型升级到 0.7。装载器在 `Cargo.toml` 固定协议提交 `390ec615`。可独立发布的 `axbuild` 保留已发布的 0.6 依赖，用私有序列化结构承载可选字段。待扩展版正式发布后，可以统一依赖并移除这层兼容代码。现有板池的 `session` 测试不依赖新版服务部署。
+宿主和装载器统一使用 crates.io 的 `httpboot-protocol 0.7.0`，线上协议仍为 v7。`axbuild` 使用 `ostool 0.34.0` 和 `ostool-service 0.2.0`。会话下载和直连上传使用同一个 `DeviceBootJob` 构造函数。旧设备可以省略能力声明和 DTB 接收标记。任务显式请求 DTB 时，宿主要求设备声明支持并明确回报接收状态，避免把旧版的默认值当作收到目标设备树的证据。
+
+[ostool-server 0.11.3](https://github.com/drivercraft/ostool/releases/tag/ostool-server-v0.11.3) 支持向登记为 `httpboot` 的设备推送独立的启动资源。临时加载阶段两板仍登记为 `uboot`，使用同一租约的 `/share/sessions/` 文件服务。两种方式都不要求目标内核识别服务端协议。
 
 ## 4. 验证与回退
 

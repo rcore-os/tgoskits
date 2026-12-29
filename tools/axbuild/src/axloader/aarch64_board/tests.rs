@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 
+use httpboot_protocol::{DeviceBootImage, DeviceBootJob, MAX_HTTP_BOOT_DTB_BYTES};
 use ostool_service::shell_check::{
     ShellCheckEvent, ShellCheckMatcher, normalize_shell_check_steps,
 };
@@ -78,10 +79,8 @@ fn session_manifest_is_compact_and_pinned_in_bootargs() {
     assert_eq!(manifest.kernel_size, kernel.len() as u64);
     assert_eq!(manifest.kernel_sha256, sha256_hex(kernel));
 
-    let decoded: BootJobManifest = serde_json::from_str(&manifest.json).unwrap();
+    let decoded: DeviceBootJob = serde_json::from_str(&manifest.json).unwrap();
     assert_eq!(manifest.json, serde_json::to_string(&decoded).unwrap());
-    let legacy_decoded: DeviceBootJob = serde_json::from_str(&manifest.json).unwrap();
-    assert_eq!(decoded.job, legacy_decoded);
     assert_eq!(decoded.boot_id, run_id);
     assert_eq!(decoded.kernel.size, manifest.kernel_size);
     assert_eq!(decoded.kernel.sha256, manifest.kernel_sha256);
@@ -134,7 +133,7 @@ fn custom_session_manifest_and_steps_preserve_exact_cmdline_and_stage_siblings()
     assert!(!manifest.json.contains("axloader.run_id="));
     assert_eq!(manifest.sha256, sha256_hex(manifest.json.as_bytes()));
 
-    let decoded: BootJobManifest = serde_json::from_str(&manifest.json).unwrap();
+    let decoded: DeviceBootJob = serde_json::from_str(&manifest.json).unwrap();
     assert_eq!(
         decoded.dtb,
         Some(DeviceBootImage {
@@ -638,8 +637,7 @@ fn payload_validation_enforces_flag_contracts_and_image_formats() {
     assert!(payload::validate_dtb_bytes(&[0_u8; 16], dtb_path).is_err());
     assert!(payload::validate_dtb_bytes(&vec![0_u8; 64], dtb_path).is_err());
     assert!(
-        payload::validate_dtb_bytes(&minimal_dtb(payload::MAX_HTTP_BOOT_DTB_BYTES + 1), dtb_path)
-            .is_err()
+        payload::validate_dtb_bytes(&minimal_dtb(MAX_HTTP_BOOT_DTB_BYTES + 1), dtb_path).is_err()
     );
 
     let overlay_args = payload::build_fdtoverlay_args(

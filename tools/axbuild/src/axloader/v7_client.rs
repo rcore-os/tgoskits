@@ -1,9 +1,6 @@
 //! Device HTTP v7 client reusing `httpboot-protocol` contracts.
 
-use std::{
-    ops::Deref,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use httpboot_protocol::{
@@ -13,7 +10,6 @@ use httpboot_protocol::{
     validate_device_protocol_version,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_RESPONSE_BYTES: usize = 8 * 1024;
@@ -23,68 +19,6 @@ const START_ACCEPTED_PHASE: &str = "ready_to_handoff";
 
 /// Fixed boot ID used by `boot/axloader` when `qemu-fail-202-write` is enabled.
 pub(crate) const QEMU_202_WRITE_FAILURE_BOOT_ID: &str = "qemu-202-write-failure";
-
-/// Optional v7 boot capabilities projected on top of `httpboot-protocol` 0.6.1.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BootCapabilities {
-    pub(crate) dtb: bool,
-    pub(crate) max_kernel_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) entry_el: Option<u8>,
-}
-
-/// `LoaderDeviceStatus` extended with the optional v7 `boot_capabilities` field.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct LoaderStatus {
-    #[serde(flatten)]
-    pub(crate) status: LoaderDeviceStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) boot_capabilities: Option<BootCapabilities>,
-}
-
-impl Deref for LoaderStatus {
-    type Target = LoaderDeviceStatus;
-
-    fn deref(&self) -> &Self::Target {
-        &self.status
-    }
-}
-
-/// `DeviceBootJob` extended with the optional v7 `dtb` image descriptor.
-///
-/// `dtb` is omitted when `None` so legacy v7 JSON remains byte-for-byte unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BootJobManifest {
-    #[serde(flatten)]
-    pub(crate) job: DeviceBootJob,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) dtb: Option<DeviceBootImage>,
-}
-
-impl Deref for BootJobManifest {
-    type Target = DeviceBootJob;
-
-    fn deref(&self) -> &Self::Target {
-        &self.job
-    }
-}
-
-/// `DeviceBootStatus` extended with the optional v7 `dtb_received` flag.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct BootJobStatus {
-    #[serde(flatten)]
-    pub(crate) status: DeviceBootStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) dtb_received: Option<bool>,
-}
-
-impl Deref for BootJobStatus {
-    type Target = DeviceBootStatus;
-
-    fn deref(&self) -> &Self::Target {
-        &self.status
-    }
-}
 
 /// Images and optional command line uploaded for a single HTTP v7 boot job.
 pub(crate) struct BootJobPayload<'a> {
@@ -99,7 +33,7 @@ pub(crate) struct BootJobPayload<'a> {
 /// Legacy devices that omit `boot_capabilities` remain compatible with
 /// kernel-only jobs, while DTB jobs require an explicit `dtb: true` signal.
 pub(crate) fn check_boot_capabilities(
-    status: &LoaderStatus,
+    status: &LoaderDeviceStatus,
     kernel_bytes: usize,
     has_dtb: bool,
 ) -> anyhow::Result<()> {
@@ -153,13 +87,10 @@ impl V7Client {
         &self,
         expected_arch: &str,
         timeout: Duration,
-    ) -> anyhow::Result<LoaderStatus> {
+    ) -> anyhow::Result<LoaderDeviceStatus> {
         let deadline = Instant::now() + timeout;
         loop {
-            let last_error = match self
-                .get_status_with_capabilities(Duration::from_secs(3))
-                .await
-            {
+            let last_error = match self.get_status(Duration::from_secs(3)).await {
                 Ok(status) if status.arch == expected_arch => return Ok(status),
                 Ok(status) => format!(
                     "unexpected loader arch `{}` (expected `{expected_arch}`)",
@@ -178,15 +109,6 @@ impl V7Client {
     }
 
     pub(crate) async fn get_status(&self, timeout: Duration) -> anyhow::Result<LoaderDeviceStatus> {
-        self.get_status_with_capabilities(timeout)
-            .await
-            .map(|status| status.status)
-    }
-
-    async fn get_status_with_capabilities(
-        &self,
-        timeout: Duration,
-    ) -> anyhow::Result<LoaderStatus> {
         let response = self
             .http
             .get(format!("{}/api/v1/status", self.base_url))
@@ -194,7 +116,7 @@ impl V7Client {
             .send()
             .await?;
         let bytes = expect_status(response, &[StatusCode::OK]).await?;
-        let parsed: LoaderStatus = serde_json::from_slice(&bytes)
+        let parsed: LoaderDeviceStatus = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid loader status JSON from {}", self.base_url))?;
         validate_device_protocol_version(parsed.protocol_version)
             .map_err(|err| anyhow::anyhow!("{}: {}", err.code, err.message))?;
@@ -225,19 +147,8 @@ impl V7Client {
 
         let bad_id = "axloader-negative-check";
         let bad_image = b"\x07invalid-aarch64-image";
-        let bad_hash = sha256_hex(bad_image);
-        let bad_job = BootJobManifest {
-            job: DeviceBootJob {
-                boot_id: bad_id.to_owned(),
-                kernel: DeviceBootImage {
-                    size: bad_image.len() as u64,
-                    sha256: bad_hash.clone(),
-                },
-                initramfs: None,
-                cmdline: None,
-            },
-            dtb: None,
-        };
+        let bad_job = boot_job(bad_id, bad_image, None, None, None)?;
+        let bad_hash = &bad_job.kernel.sha256;
         let stale_create = self
             .device_post("/api/v1/boot/jobs", STALE_BOOT_EPOCH)
             .json(&bad_job)
@@ -256,7 +167,7 @@ impl V7Client {
         self.create_job_manifest(epoch, &bad_job, &[StatusCode::CREATED])
             .await?;
         let upload = self
-            .put_image(epoch, bad_id, "kernel", &bad_hash, bad_image.to_vec())
+            .put_image(epoch, bad_id, "kernel", bad_hash, bad_image.to_vec())
             .await?;
         expect_status(upload, &[StatusCode::OK]).await?;
 
@@ -335,54 +246,40 @@ impl V7Client {
         payload: BootJobPayload<'_>,
     ) -> anyhow::Result<usize> {
         let kernel_bytes = payload.kernel.len();
-        let kernel_digest = sha256_hex(&payload.kernel);
-        let dtb_meta = payload.dtb.as_deref().map(image_descriptor).transpose()?;
-        let initramfs_meta = payload
-            .initramfs
-            .as_deref()
-            .map(image_descriptor)
-            .transpose()?;
-        let has_dtb = dtb_meta.is_some();
-        let has_initramfs = initramfs_meta.is_some();
-        let job = BootJobManifest {
-            job: DeviceBootJob {
-                boot_id: boot_id.to_owned(),
-                kernel: DeviceBootImage {
-                    size: u64::try_from(kernel_bytes)
-                        .context("kernel payload size overflows u64")?,
-                    sha256: kernel_digest.clone(),
-                },
-                initramfs: initramfs_meta.clone(),
-                cmdline: payload.cmdline.map(str::to_owned),
-            },
-            dtb: dtb_meta.clone(),
-        };
+        let job = boot_job(
+            boot_id,
+            &payload.kernel,
+            payload.dtb.as_deref(),
+            payload.initramfs.as_deref(),
+            payload.cmdline.map(str::to_owned),
+        )?;
+        let has_dtb = job.dtb.is_some();
         self.create_job_manifest(epoch, &job, &[StatusCode::CREATED, StatusCode::OK])
             .await?;
 
-        let after_create = self.get_job(boot_id).await?;
+        let after_create = self.get_job(boot_id, has_dtb).await?;
         validate_initial_job_status(&after_create, has_dtb)?;
 
         let upload = self
-            .put_image(epoch, boot_id, "kernel", &kernel_digest, payload.kernel)
+            .put_image(epoch, boot_id, "kernel", &job.kernel.sha256, payload.kernel)
             .await?;
         expect_status(upload, &[StatusCode::OK]).await?;
 
-        if let (Some(dtb), Some(meta)) = (payload.dtb, dtb_meta.as_ref()) {
+        if let (Some(dtb), Some(meta)) = (payload.dtb, job.dtb.as_ref()) {
             let upload = self
                 .put_image(epoch, boot_id, "dtb", &meta.sha256, dtb)
                 .await?;
             expect_status(upload, &[StatusCode::OK]).await?;
         }
-        if let (Some(initramfs), Some(meta)) = (payload.initramfs, initramfs_meta.as_ref()) {
+        if let (Some(initramfs), Some(meta)) = (payload.initramfs, job.initramfs.as_ref()) {
             let upload = self
                 .put_image(epoch, boot_id, "initramfs", &meta.sha256, initramfs)
                 .await?;
             expect_status(upload, &[StatusCode::OK]).await?;
         }
 
-        let after_upload = self.get_job(boot_id).await?;
-        validate_ready_job_status(&after_upload, has_dtb, has_initramfs)?;
+        let after_upload = self.get_job(boot_id, has_dtb).await?;
+        validate_ready_job_status(&after_upload, job.initramfs.is_some())?;
 
         self.grant_bound_serial(epoch, serial_id, binding_id)
             .await?;
@@ -512,39 +409,32 @@ impl V7Client {
         check_unbound_status(&status, epoch, serial_id)
     }
 
-    pub(crate) async fn get_job(&self, boot_id: &str) -> anyhow::Result<BootJobStatus> {
+    pub(crate) async fn get_job(
+        &self,
+        boot_id: &str,
+        has_dtb: bool,
+    ) -> anyhow::Result<DeviceBootStatus> {
         let response = self
             .http
             .get(format!("{}/api/v1/boot/jobs/{boot_id}", self.base_url))
             .send()
             .await?;
         let bytes = expect_status(response, &[StatusCode::OK]).await?;
-        serde_json::from_slice(&bytes).context("invalid boot job status JSON")
+        decode_job_status(&bytes, has_dtb)
     }
 
     async fn verify_body_digest_mismatch(&self, epoch: &str) -> anyhow::Result<()> {
         let digest_id = "axloader-digest-check";
         let expected = b"axloader-digest-payload";
-        let expected_hash = sha256_hex(expected);
         let mut wrong_body = expected.to_vec();
         wrong_body[0] ^= 0xff;
 
-        let digest_job = BootJobManifest {
-            job: DeviceBootJob {
-                boot_id: digest_id.to_owned(),
-                kernel: DeviceBootImage {
-                    size: expected.len() as u64,
-                    sha256: expected_hash.clone(),
-                },
-                initramfs: None,
-                cmdline: None,
-            },
-            dtb: None,
-        };
+        let digest_job = boot_job(digest_id, expected, None, None, None)?;
+        let expected_hash = &digest_job.kernel.sha256;
         self.create_job_manifest(epoch, &digest_job, &[StatusCode::CREATED])
             .await?;
         let bad_upload = self
-            .put_image(epoch, digest_id, "kernel", &expected_hash, wrong_body)
+            .put_image(epoch, digest_id, "kernel", expected_hash, wrong_body)
             .await?;
         expect_error_code(
             bad_upload,
@@ -560,13 +450,13 @@ impl V7Client {
                 STALE_BOOT_EPOCH,
                 digest_id,
                 "kernel",
-                &expected_hash,
+                expected_hash,
                 vec![0],
             )
             .await?;
         expect_error_code(stale_put, StatusCode::CONFLICT, "boot_epoch_mismatch").await?;
         let replay_put = self
-            .put_image(epoch, digest_id, "kernel", &expected_hash, vec![0])
+            .put_image(epoch, digest_id, "kernel", expected_hash, vec![0])
             .await?;
         expect_error_code(
             replay_put,
@@ -582,7 +472,7 @@ impl V7Client {
     async fn create_job_manifest(
         &self,
         epoch: &str,
-        job: &BootJobManifest,
+        job: &DeviceBootJob,
         expected: &[StatusCode],
     ) -> anyhow::Result<()> {
         let response = self
@@ -629,7 +519,7 @@ impl V7Client {
     }
 
     async fn expect_job_failed(&self, boot_id: &str, expected_code: &str) -> anyhow::Result<()> {
-        let failed = self.get_job(boot_id).await?;
+        let failed = self.get_job(boot_id, false).await?;
         ensure!(
             failed.phase == "failed" && !failed.kernel_received,
             "expected failed phase without kernel_received for `{boot_id}`, got {failed:?}"
@@ -676,7 +566,24 @@ impl V7Client {
     }
 }
 
-pub(crate) fn image_descriptor(bytes: &[u8]) -> anyhow::Result<DeviceBootImage> {
+/// Build the same manifest for session downloads and direct v7 uploads.
+pub(super) fn boot_job(
+    boot_id: &str,
+    kernel: &[u8],
+    dtb: Option<&[u8]>,
+    initramfs: Option<&[u8]>,
+    cmdline: Option<String>,
+) -> anyhow::Result<DeviceBootJob> {
+    Ok(DeviceBootJob {
+        boot_id: boot_id.to_owned(),
+        kernel: image_descriptor(kernel)?,
+        dtb: dtb.map(image_descriptor).transpose()?,
+        initramfs: initramfs.map(image_descriptor).transpose()?,
+        cmdline,
+    })
+}
+
+fn image_descriptor(bytes: &[u8]) -> anyhow::Result<DeviceBootImage> {
     Ok(DeviceBootImage {
         size: u64::try_from(bytes.len()).context("payload image size overflows u64")?,
         sha256: sha256_hex(bytes),
@@ -694,16 +601,27 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn validate_initial_job_status(status: &BootJobStatus, has_dtb: bool) -> anyhow::Result<()> {
-    let dtb_ok = if has_dtb {
-        status.dtb_received == Some(false)
-    } else {
-        status.dtb_received != Some(false)
-    };
+fn decode_job_status(bytes: &[u8], has_dtb: bool) -> anyhow::Result<DeviceBootStatus> {
+    let status: DeviceBootStatus =
+        serde_json::from_slice(bytes).context("invalid boot job status JSON")?;
+    // Protocol 0.7 defaults a missing receipt to true for legacy kernel-only jobs.
+    // A device accepting a target DTB must explicitly acknowledge it.
+    if has_dtb && status.dtb_received {
+        ensure!(
+            serde_json::from_slice::<serde_json::Value>(bytes)?
+                .get("dtb_received")
+                .is_some(),
+            "missing DTB receipt for a job with a target DTB"
+        );
+    }
+    Ok(status)
+}
+
+fn validate_initial_job_status(status: &DeviceBootStatus, has_dtb: bool) -> anyhow::Result<()> {
     ensure!(
         status.phase != "failed"
             && !status.kernel_received
-            && dtb_ok
+            && status.dtb_received != has_dtb
             && !status.initramfs_received
             && status.last_error.is_none(),
         "unexpected initial job state: {status:?}"
@@ -711,20 +629,11 @@ fn validate_initial_job_status(status: &BootJobStatus, has_dtb: bool) -> anyhow:
     Ok(())
 }
 
-fn validate_ready_job_status(
-    status: &BootJobStatus,
-    has_dtb: bool,
-    has_initramfs: bool,
-) -> anyhow::Result<()> {
-    let dtb_ok = if has_dtb {
-        status.dtb_received == Some(true)
-    } else {
-        status.dtb_received != Some(false)
-    };
+fn validate_ready_job_status(status: &DeviceBootStatus, has_initramfs: bool) -> anyhow::Result<()> {
     ensure!(
         status.phase == "ready"
             && status.kernel_received
-            && dtb_ok
+            && status.dtb_received
             && (!has_initramfs || status.initramfs_received)
             && status.last_error.is_none(),
         "expected ready phase after payload upload, got {status:?}"
@@ -880,30 +789,32 @@ fn check_unbound_status(
 
 #[cfg(test)]
 mod tests {
-    use httpboot_protocol::{LoaderHardwareInfo, LoaderSerialStatus, MacAddress};
+    use httpboot_protocol::{BootCapabilities, LoaderHardwareInfo, LoaderSerialStatus, MacAddress};
 
     use super::*;
 
-    fn sample_status(epoch: &str, serial_id: &str, binding: Option<SerialBinding>) -> LoaderStatus {
-        LoaderStatus {
-            status: LoaderDeviceStatus {
-                protocol_version: 7,
-                boot_epoch: epoch.to_owned(),
-                mac_address: MacAddress::new([2, 0, 0, 0, 0, 1]),
-                current_mac_address: MacAddress::new([2, 0, 0, 0, 0, 1]),
-                arch: "aarch64".to_owned(),
-                loader_version: "0.1.0".to_owned(),
-                hardware: LoaderHardwareInfo::default(),
-                boot: None,
-                ota: None,
-                serial: Some(LoaderSerialStatus {
-                    serial_id: serial_id.to_owned(),
-                    ready: true,
-                    parameters: None,
-                    binding,
-                    error: None,
-                }),
-            },
+    fn sample_status(
+        epoch: &str,
+        serial_id: &str,
+        binding: Option<SerialBinding>,
+    ) -> LoaderDeviceStatus {
+        LoaderDeviceStatus {
+            protocol_version: 7,
+            boot_epoch: epoch.to_owned(),
+            mac_address: MacAddress::new([2, 0, 0, 0, 0, 1]),
+            current_mac_address: MacAddress::new([2, 0, 0, 0, 0, 1]),
+            arch: "aarch64".to_owned(),
+            loader_version: "0.1.0".to_owned(),
+            hardware: LoaderHardwareInfo::default(),
+            boot: None,
+            ota: None,
+            serial: Some(LoaderSerialStatus {
+                serial_id: serial_id.to_owned(),
+                ready: true,
+                parameters: None,
+                binding,
+                error: None,
+            }),
             boot_capabilities: None,
         }
     }
@@ -935,136 +846,34 @@ mod tests {
     }
 
     #[test]
-    fn projections_preserve_legacy_json_and_round_trip_v7_fields() {
-        let epoch = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let serial_id = "0123456789abcdef0123456789abcdef";
-        let legacy_status = sample_status(epoch, serial_id, None);
-        let legacy_status_json = serde_json::to_string(&legacy_status).unwrap();
-        assert_eq!(
-            legacy_status_json,
-            serde_json::to_string(&legacy_status.status).unwrap()
-        );
-        assert!(!legacy_status_json.contains("boot_capabilities"));
-        let decoded_legacy: LoaderStatus = serde_json::from_str(&legacy_status_json).unwrap();
-        assert_eq!(decoded_legacy.boot_capabilities, None);
-
-        let mut cap_status = legacy_status;
-        cap_status.boot_capabilities = Some(BootCapabilities {
-            dtb: true,
-            max_kernel_bytes: 128 * 1024 * 1024,
-            entry_el: None,
-        });
-        let cap_json = serde_json::to_string(&cap_status).unwrap();
-        assert!(!cap_json.contains("entry_el"));
-        assert_eq!(
-            serde_json::from_str::<LoaderStatus>(&cap_json).unwrap(),
-            cap_status
-        );
-
-        let base_job = DeviceBootJob {
-            boot_id: "job-1".to_owned(),
-            kernel: DeviceBootImage {
-                size: 64,
-                sha256: "a".repeat(64),
-            },
-            initramfs: None,
-            cmdline: None,
-        };
-        let legacy_job = BootJobManifest {
-            job: base_job.clone(),
-            dtb: None,
-        };
-        let legacy_job_json = serde_json::to_string(&legacy_job).unwrap();
-        assert_eq!(legacy_job_json, serde_json::to_string(&base_job).unwrap());
-        assert!(!legacy_job_json.contains("\"dtb\""));
-        assert_eq!(
-            serde_json::from_str::<BootJobManifest>(&legacy_job_json).unwrap(),
-            legacy_job
-        );
-
-        let dtb_job = BootJobManifest {
-            job: base_job,
-            dtb: Some(DeviceBootImage {
-                size: 128,
-                sha256: "b".repeat(64),
-            }),
-        };
-        let dtb_job_json = serde_json::to_string(&dtb_job).unwrap();
-        assert_eq!(
-            serde_json::from_str::<BootJobManifest>(&dtb_job_json).unwrap(),
-            dtb_job
-        );
-    }
-
-    #[test]
     fn validate_job_status_checks_dtb_and_initramfs_flags() {
-        let initial_no_dtb = BootJobStatus {
-            status: DeviceBootStatus {
-                boot_id: "job-1".to_owned(),
-                phase: "receiving".to_owned(),
-                kernel_received: false,
-                initramfs_received: false,
-                last_error: None,
-            },
-            dtb_received: Some(true),
-        };
-        validate_initial_job_status(&initial_no_dtb, false).unwrap();
-        assert!(validate_initial_job_status(&initial_no_dtb, true).is_err());
+        let legacy = br#"{"boot_id":"job-1","phase":"ready","kernel_received":true,"initramfs_received":false,"last_error":null}"#;
+        let ready = decode_job_status(legacy, false).unwrap();
+        validate_ready_job_status(&ready, false).unwrap();
+        assert!(decode_job_status(legacy, true).is_err());
+        assert!(validate_ready_job_status(&ready, true).is_err());
 
-        let initial_legacy = BootJobStatus {
-            dtb_received: None,
-            ..initial_no_dtb.clone()
+        let mut initial = DeviceBootStatus {
+            phase: "receiving".to_owned(),
+            kernel_received: false,
+            ..ready.clone()
         };
-        validate_initial_job_status(&initial_legacy, false).unwrap();
-        assert!(validate_initial_job_status(&initial_legacy, true).is_err());
+        validate_initial_job_status(&initial, false).unwrap();
+        assert!(validate_initial_job_status(&initial, true).is_err());
+        initial.dtb_received = false;
+        validate_initial_job_status(&initial, true).unwrap();
+        assert!(validate_initial_job_status(&initial, false).is_err());
 
-        let initial_with_dtb = BootJobStatus {
-            dtb_received: Some(false),
-            ..initial_no_dtb.clone()
+        let mut uploaded = DeviceBootStatus {
+            dtb_received: false,
+            ..ready
         };
-        validate_initial_job_status(&initial_with_dtb, true).unwrap();
-        assert!(validate_initial_job_status(&initial_with_dtb, false).is_err());
-
-        let ready_missing_dtb = BootJobStatus {
-            status: DeviceBootStatus {
-                phase: "ready".to_owned(),
-                kernel_received: true,
-                ..initial_no_dtb.status.clone()
-            },
-            dtb_received: Some(false),
-        };
-        assert!(validate_ready_job_status(&ready_missing_dtb, false, false).is_err());
-        assert!(validate_ready_job_status(&ready_missing_dtb, true, false).is_err());
-
-        let ready_legacy = BootJobStatus {
-            dtb_received: None,
-            ..ready_missing_dtb.clone()
-        };
-        validate_ready_job_status(&ready_legacy, false, false).unwrap();
-        assert!(validate_ready_job_status(&ready_legacy, true, false).is_err());
-
-        let ready_with_dtb_only = BootJobStatus {
-            dtb_received: Some(true),
-            ..ready_missing_dtb
-        };
-        validate_ready_job_status(&ready_with_dtb_only, true, false).unwrap();
-        assert!(validate_ready_job_status(&ready_with_dtb_only, true, true).is_err());
-
-        let ready_with_initramfs = BootJobStatus {
-            status: DeviceBootStatus {
-                initramfs_received: true,
-                ..ready_with_dtb_only.status
-            },
-            dtb_received: ready_with_dtb_only.dtb_received,
-        };
-        validate_ready_job_status(&ready_with_initramfs, true, true).unwrap();
-
-        let legacy_json = serde_json::to_string(&ready_legacy.status).unwrap();
-        assert!(!legacy_json.contains("dtb_received"));
-        assert_eq!(
-            serde_json::from_str::<BootJobStatus>(&legacy_json).unwrap(),
-            ready_legacy
-        );
+        assert!(validate_ready_job_status(&uploaded, false).is_err());
+        uploaded.dtb_received = true;
+        let bytes = serde_json::to_vec(&uploaded).unwrap();
+        validate_ready_job_status(&decode_job_status(&bytes, true).unwrap(), false).unwrap();
+        uploaded.initramfs_received = true;
+        validate_ready_job_status(&uploaded, true).unwrap();
     }
 
     #[test]

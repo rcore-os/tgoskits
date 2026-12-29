@@ -1661,7 +1661,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
- "httpboot-protocol 0.6.1",
+ "httpboot-protocol",
  "image 0.25.10",
  "indicatif",
  "jkconfig",
@@ -1823,7 +1823,7 @@ dependencies = [
  "efi-boot",
  "fdt-edit",
  "fdt-raw",
- "httpboot-protocol 0.7.0",
+ "httpboot-protocol",
  "object 0.40.0",
  "serde",
  "serde_json",
@@ -4579,18 +4579,9 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "httpboot-protocol"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5a6a37360f8e0a87c87910b50a48cb501bfbd8b9182769ae914d4797e311db5"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "httpboot-protocol"
 version = "0.7.0"
-source = "git+https://github.com/drivercraft/ostool?rev=390ec615c544fde9362724849fc6199603d0b882#390ec615c544fde9362724849fc6199603d0b882"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65f517c2905f5972226488124588b8a44a3e043bb56d994a6e158481629a97a2"
 dependencies = [
  "serde",
  "serde_json",
@@ -6356,9 +6347,9 @@ dependencies = [
 
 [[package]]
 name = "ostool"
-version = "0.33.3"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b60588b0bf1fed7707b7135f87a8e4699076132fa4f9897a22e71fe4e7ede557"
+checksum = "7df368e41e02c9ab4ab168324dbb617b6b3f2c9501c4ccf645e6a557d0a9b519"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6372,7 +6363,7 @@ dependencies = [
  "fdt-edit",
  "fitimage",
  "futures",
- "httpboot-protocol 0.6.1",
+ "httpboot-protocol",
  "indicatif",
  "jkconfig",
  "log",
@@ -6400,13 +6391,13 @@ dependencies = [
 
 [[package]]
 name = "ostool-core"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249c261f050fd3d242f18cba3b25cd5dbdd5dd251f4ed7b00af84014f05f63d1"
+checksum = "b9467b96ee37ba086b1864dc8c0e79efa2860b9fe20364d4819387ad05aeec49"
 dependencies = [
  "anyhow",
  "chrono",
- "httpboot-protocol 0.6.1",
+ "httpboot-protocol",
  "log",
  "nix 0.30.1",
  "nusb",
@@ -6428,12 +6419,12 @@ dependencies = [
 
 [[package]]
 name = "ostool-serial"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8971d34e1fb1e8dbf4d64a48a1933fc5decf7eafa4e34f954f53f2f91147030"
+checksum = "e312ae953cecca018551bae1b58e3c821ce0dc7e8bf73d46163b46e091182b15"
 dependencies = [
  "futures-util",
- "httpboot-protocol 0.6.1",
+ "httpboot-protocol",
  "libc",
  "log",
  "nix 0.30.1",
@@ -6446,9 +6437,9 @@ dependencies = [
 
 [[package]]
 name = "ostool-service"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32994020958a11c200740f6515d93e8ee8ddae06576b5dca6f2afab20af47e79"
+checksum = "f69c6e53e4df24b187478af51b7d791c6125d196bb7c61e9ed3448e8738a33b9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6458,7 +6449,7 @@ dependencies = [
  "fs4",
  "futures",
  "futures-util",
- "httpboot-protocol 0.6.1",
+ "httpboot-protocol",
  "keyring",
  "log",
  "mime_guess",

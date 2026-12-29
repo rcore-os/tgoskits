@@ -168,7 +168,9 @@ async fn run_qemu_assertions(
         .await?;
     wait_for_injected_write_failure(child, log_path, log_offset, Duration::from_secs(15)).await?;
 
-    let after_fail = client.get_job(QEMU_202_WRITE_FAILURE_BOOT_ID).await?;
+    let after_fail = client
+        .get_job(QEMU_202_WRITE_FAILURE_BOOT_ID, false)
+        .await?;
     ensure!(
         after_fail.boot_id == QEMU_202_WRITE_FAILURE_BOOT_ID
             && after_fail.phase == "ready"

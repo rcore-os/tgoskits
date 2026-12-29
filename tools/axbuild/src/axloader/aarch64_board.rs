@@ -8,7 +8,6 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
-use httpboot_protocol::{DeviceBootImage, DeviceBootJob};
 use ostool::{
     board::{RunBoardOptions, config::BoardRunConfig},
     run::ShellCheckStep,
@@ -19,10 +18,7 @@ use tempfile::TempDir;
 use self::payload::{PayloadMode, PreparedPayload};
 use super::{
     ArgsTestBoard, BoardTransport, aarch64_direct as direct, serial,
-    v7_client::{
-        BootJobManifest, BootJobPayload, V7Client, check_boot_capabilities, image_descriptor,
-        sha256_hex,
-    },
+    v7_client::{BootJobPayload, V7Client, boot_job, check_boot_capabilities, sha256_hex},
 };
 use crate::{
     context::{AppContext, WorkspaceContext, board_run_request, new_board_run_request},
@@ -522,27 +518,13 @@ fn build_session_manifest(
     initramfs: Option<&[u8]>,
     cmdline: Option<String>,
 ) -> anyhow::Result<SessionManifest> {
-    let kernel_desc = image_descriptor(kernel)?;
-    let dtb_desc = dtb.map(image_descriptor).transpose()?;
-    let initramfs_desc = initramfs.map(image_descriptor).transpose()?;
-    let job = BootJobManifest {
-        job: DeviceBootJob {
-            boot_id: run_id.to_owned(),
-            kernel: DeviceBootImage {
-                size: kernel_desc.size,
-                sha256: kernel_desc.sha256.clone(),
-            },
-            initramfs: initramfs_desc,
-            cmdline,
-        },
-        dtb: dtb_desc,
-    };
+    let job = boot_job(run_id, kernel, dtb, initramfs, cmdline)?;
     let json =
         serde_json::to_string(&job).context("failed to serialize session boot job manifest")?;
     let sha256 = sha256_hex(json.as_bytes());
     Ok(SessionManifest {
-        kernel_size: kernel_desc.size,
-        kernel_sha256: kernel_desc.sha256,
+        kernel_size: job.kernel.size,
+        kernel_sha256: job.kernel.sha256,
         json,
         sha256,
     })

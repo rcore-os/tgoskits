@@ -240,6 +240,8 @@ cargo xtask axloader test board --board orangepi-5-plus \
 
 自动选择不向候选设备发送中断或探测字符。多口转接器可能共用序列号，遇到歧义应指定接口或物理路径。U-Boot 加载 FIT 后，宿主还要从同一控制台核对本轮身份帧。`--transport direct` 只选择网络传输方式，板测仍需确认 `bound`，不会自动放宽为串口协议的 `direct` 授权。
 
+临时联调时，板池中的启动方式保持 `uboot`。即使服务器升级到 `ostool-server 0.11.3`，这条路径仍由板端从会话文件服务下载启动资源。服务器主动推送需要板卡登记为 `httpboot`。`--transport direct` 则由执行命令的宿主直接连接设备。
+
 `session` 模式复用现有 `ostool-server` U-Boot 板卡租约，无需升级服务端。`aarch64_board.rs` 将 `kernel.bin` 及清单声明的同级 `target.dtb`、`initramfs.bin` 暂存为 `ostool` 临时会话文件，把紧凑 `DeviceBootJob` JSON 的 SHA-256 写入临时 U-Boot `bootargs` 的 `axloader.fetch=<64位小写十六进制>`；板端输出的身份帧与本轮 `axloader.seed` 一致且出现 `axloader_fetch_ready` 后，宿主经受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`boot/axloader/src/boot_fetch.rs` 先校验清单 SHA-256 与 `axloader.fetch=` 一致，再以明文 HTTP/1.1 GET（限定 IPv4:port/path，拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`）下载内核，存在 `dtb` 或 `initramfs` 时将末尾 `/kernel.bin` 替换为 `/target.dtb` 或 `/initramfs.bin`。逐项核对 `Content-Length` 与 SHA-256 后复用同一个 `BootJobStore` 与 `Arm64Backend` 准备交接。`session` 模式不是 v7 入站事务，也不声称完成了 v7 上传。
 
 未设置 `axloader.fetch=` 的设备始终进入 v7 服务端模式；畸形或重复的 `axloader.fetch` 参数直接失败退出。`--transport direct` 走完整 HTTP v7 路径，要求宿主可路由到板卡 IP 并支持可选 `dtb` 与 `initramfs`。默认内置 `arceos-helloworld` 的命令行由 `payload_cmdline()` 按白名单仅保留 `console=`、`earlycon=` 与本轮 `axloader.run_id=`，不透传 `root=`、`axloader.seed=`、`axloader.fetch=` 或 `irqchip.gicv3_nolpi=1`；自定义 `--kernel` 原样透传可选 `--cmdline`。
