@@ -12,7 +12,7 @@ categories = ["no-std", "hardware-support"]
 # Bare RISC-V 32 and ArceOS riscv32 musl S-mode select the in-package
 # interrupt-masked backend from the single `ax_atomic_mode` cfg emitted by
 # axbuild. This file is a temporary bridge until the #3612 ax-atomic snapshot
-# replaces the wrapper, portable-atomic fallback, and ax-atomic-bare.
+# replaces the wrapper and portable-atomic fallback.
 [target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 

@@ -1,0 +1,9 @@
+# ArceOS build configuration for the runtime memory benchmark guest.
+# `to_bin = true` makes axbuild produce the raw image QEMU loads with `-kernel`.
+# `target` selects the ArceOS platform target (`AX_TARGET`); the Rust std/PIE
+# build still reports its bin/elf under target/aarch64-unknown-linux-musl/
+# release because it compiles against tools/targets/std/pie/aarch64-unknown-linux-musl.json.
+log = "Warn"
+target = "aarch64-unknown-none-softfloat"
+max_cpu_num = 1
+to_bin = true

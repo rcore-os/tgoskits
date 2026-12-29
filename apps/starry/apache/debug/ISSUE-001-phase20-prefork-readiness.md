@@ -3,7 +3,7 @@
 ## Status
 
 - State: investigating
-- Scope: Apache `phase20` prefork readiness check on StarryOS
+- Scope: Apache `phase20` prefork readiness check on Starry
 - Impact: can make `apache-runner.sh all` fail at `phase20` with `APACHE_RUNNER_FAILED`
 
 ## Symptom

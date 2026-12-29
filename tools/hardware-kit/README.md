@@ -7,14 +7,14 @@
 在 Linux 开发机上用支持项目技能的智能体打开 TGOSKits 根目录，在对话框中发送一行提示词。
 
 ```text
-$studio 运行 StarryOS
+$studio 运行 Starry
 ```
 
-智能体会准备独立实验并用 QEMU 启动 StarryOS。按需提供浏览器所在的系统、终端和 SSH 目标。在浏览器所在电脑的终端执行它返回的一行命令。从总览打开运行中的实验，看到 `root@starry:~#` 后点击「接管输入」即可操作。切换页面或关闭浏览器会保留系统，结束时点击「停止」。
+智能体会准备独立实验并用 QEMU 启动 Starry。按需提供浏览器所在的系统、终端和 SSH 目标。在浏览器所在电脑的终端执行它返回的一行命令。从总览打开运行中的实验，看到 `root@starry:~#` 后点击「接管输入」即可操作。切换页面或关闭浏览器会保留系统，结束时点击「停止」。
 
-![StarryOS 原生 Shell 等待接管](web-shell.png)
+![Starry 原生 Shell 等待接管](web-shell.png)
 
-只想先配置时，发送 `$studio 配置 StarryOS`，之后在「实验」中点击「运行」。开发任务可直接说明目标，例如 `$studio 开发 RK3588 网卡驱动`。在「开发计划」中查看进度，打开「控制台」旁观设备启动或接管输入。
+只想先配置时，发送 `$studio 配置 Starry`，之后在「实验」中点击「运行」。开发任务可直接说明目标，例如 `$studio 开发 RK3588 网卡驱动`。在「开发计划」中查看进度，打开「控制台」旁观设备启动或接管输入。
 
 ### 1.1 手动打开工作台
 
@@ -39,7 +39,7 @@ cargo xtask studio connect --shell powershell --ssh dev-box
 
 ### 1.2 手动创建实验
 
-在「新建实验」中选择 StarryOS。工作台会优先推荐已安装模拟器的本机架构预设。「交互体验」从基础系统启动，「应用测试」保留应用的自动检查。使用命令行时，先查看模板和现有实验，再使用未占用的名称创建。
+在「新建实验」中选择 Starry。工作台会优先推荐已安装模拟器的本机架构预设。「交互体验」从基础系统启动，「应用测试」保留应用的自动检查。使用命令行时，先查看模板和现有实验，再使用未占用的名称创建。
 
 ```sh
 studio="${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"
@@ -49,7 +49,7 @@ studio="${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"
 "$studio" experiment show starry-shell
 ```
 
-新建的 StarryOS 基础 QEMU 实验使用 `starry defconfig <预设> --output` 将原生构建配置导出到实验目录。运行参数来自系统模板，保留磁盘隔离，关闭串口断言和测试超时。实验的构建和启动不会改写工作区默认选择。已有实验按各自配置运行。
+新建的 Starry 基础 QEMU 实验使用 `starry defconfig <预设> --output` 将原生构建配置导出到实验目录。运行参数来自系统模板，保留磁盘隔离，关闭串口断言和测试超时。实验的构建和启动不会改写工作区默认选择。已有实验按各自配置运行。
 
 点击「运行」或执行 `"$studio" hardware execute -- experiment run starry-shell` 启动会话。需要自动验证时，单独创建应用测试。
 
@@ -64,7 +64,7 @@ studio="${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"
 
 在 x86_64 Linux 主机上准备 KVM、QEMU、qemu-img 和 [Ubuntu 系统盘](../../apps/starry/ubuntu-desktop/README.md)。首次运行 `cargo xtask studio prepare --with-ostool`，Studio 会按工作区指定的版本安装 ostool。已有旧版运行包时执行 `cargo xtask studio upgrade --with-ostool`。确认没有正在使用的设备后再重启本地服务和 Studio，用 `cargo xtask hardware doctor --json` 检查返回的 `manual_desktop_v1` 能力。
 
-在「实验」选择 StarryOS 下的「Ubuntu Desktop」，创建后点「运行」。也可以用命令行启动。
+在「实验」选择 Starry 下的「Ubuntu Desktop」，创建后点「运行」。也可以用命令行启动。
 
 ```sh
 studio="${XDG_DATA_HOME:-$HOME/.local/share}/tgos-studio/current/tg-studio"
@@ -126,7 +126,7 @@ cargo xtask hardware export --format zip --output studio.zip
 
 图形会话默认铺满主视图。展开副视图后，可以在操作客体的同时查看串口回显。
 
-![StarryOS Qt 计算器与串口分屏](web-console.png)
+![Starry Qt 计算器与串口分屏](web-console.png)
 
 运行记录中的 `run.json` 保存实际命令、来源、时间、目标和退出状态。页面引用使用 `tgos://workspace/<workspace-uuid>/run/<run-id>` 或计划节点引用，必须先通过 `cargo xtask hardware context` 在当前工作区核对。
 

@@ -1,4 +1,4 @@
-# Interactive StarryOS x86_64 UEFI session for cmux-tui + Claude Code + Codex CLI.
+# Interactive Starry x86_64 UEFI session for cmux-tui + Claude Code + Codex CLI.
 # Omits shell_check_steps and timeout so QEMU attaches directly to the host terminal.
 args = [
     "-machine",

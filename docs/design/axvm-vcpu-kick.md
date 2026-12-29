@@ -27,7 +27,9 @@
 
 ## 2. 进入握手
 
-`VcpuSignals::mode` 为 `OUTSIDE`、`IN_GUEST(cpu)` 或 `EXITING(cpu)`，`exit_requested` 是跨 outside 窗口保留的请求。`VcpuGuestEntry` 在所有正常、重试和失败路径恢复 outside。
+`VcpuSignals::execution` 持有共享的 `axvm_execution::Vcpu`。它通过 `Vcpu::mode()` 提供 `GuestMode`，记录 `OUTSIDE`、`IN_GUEST(cpu)` 或 `EXITING(cpu)` 三种状态。`exit_requested` 会保留在 `OUTSIDE` 期间到达的退出请求。
+
+无论客机正常返回、进入失败，还是在最后检查时取消或重试，`axvm_execution::GuestEntry` 都会在销毁时将状态恢复为 `OUTSIDE`。此时原 CPU 可能仍在卸载后端，其他 CPU 还不能接手。
 
 ### 2.1 最后检查
 
@@ -44,11 +46,11 @@ sequenceDiagram
     P->>V: claim mode and conditional remote IPI
     V->>V: final request / admission / pending check
     alt request visible
-        V->>V: unload and return Interrupted
+        V->>V: OUTSIDE / unload / return Interrupted
     else guest admitted
         V->>H: enter guest
         H->>V: hardware exit
-        V->>V: capture / unload / restore
+        V->>V: OUTSIDE / capture / unload / restore
     end
 ```
 
@@ -58,7 +60,21 @@ sequenceDiagram
 
 `runtime::kick::kick_target` 在 raw guard 外发布 unblock 和退出请求，`request_exit` 原子认领 mode。outside 不发送 IPI，本地 guest 只认领退出，远端 guest 发送 IPI；线程唤醒通过预绑定 `ThreadWakeHandle` 执行。
 
-相同 guest mode 的多个发布者只认领一次远端退出。进入窗口结束后 mode 恢复，后续请求可以对新一次进入重新认领。CPU 迁移只能发生在后端已卸载时。
+远端请求者率先将状态改为 `EXITING` 时，`GuestMode::request_exit` 只向它返回目标 CPU。它要保留这个目标，直到通知被接受或这次进入结束。后来的请求者拿到 `None` 时，通知可能还没发出去，硬件也可能还在运行。宿主重试可合并的通知时，可以用 `GuestMode::exit_pending_on` 复查目标。相同 CPU 可能已经开始下一轮运行，因此这个快照不能用来确认某轮退出或卸载。
+
+### 2.3 硬件解绑
+
+`Vm::begin_run` 为一个 vCPU 创建独占的 `RunSession`。任务等待设备响应时可以保留会话和待回写的结果，但要先卸载硬件。每次调用 `RunSession::run_once` 时，`HostOps::with_pin` 固定当前 CPU，`Bindings::try_begin` 和 `CpuSet::claim` 分别检查 vCPU 和宿主 CPU 是否可用。
+
+加载成功后，即使进入客机失败，`axvm_execution::with_bound` 也要在原 CPU 上依次完成地址转换失效（`Invalidate`）、解绑（`Unbind`）和恢复 CPU 本地状态（`Disable`），才能释放这次硬件绑定。如果 `enable` 成功而 `load` 失败，只需执行 `Disable`。
+
+只有后端确认操作可安全重试，且 `Backend::retry_cpu` 返回原绑定 CPU 时，才允许在该 CPU 上重试失败的步骤一次。已完成的步骤不会重复执行。若不能重试或重试仍失败，该 vCPU 永久禁止重入。当前 AxVM 的 `PinnedBackend` 不支持重试或隔离，解绑失败时直接由 `retirement_failed` 停止宿主。
+
+### 2.4 物理核关闭
+
+AxVisor 的 `AXVM_PER_CPU` 使用静态存储，`enable_current_cpu` 在同一次 CPU 固定期间完成初始化、启用和能力发布。正常运行期间每个物理核保留自己的虚拟化状态。使用局部变量保存 `CpuState` 的宿主必须在原核显式关闭硬件。启用成功后若需回滚，也遵循同一顺序。
+
+宿主先关闭所有相关 VM 的准入，排空绑定，并在原 CPU 仍列入 `CpuSet` 时完成所需的失效操作。`CpuState::disable` 与 vCPU 绑定共用独占租约，若仍有绑定则返回 `ResourceBusy`，保留失效目标。取得租约后撤销可用性，再通过 `HostOps::with_pin` 核对当前 CPU。错核或硬件关闭失败时保留资源并隔离该核。若直接丢弃仍在运行的状态，析构函数会保留资源并报告契约错误，避免在任务迁移后操作其他 CPU 的硬件。
 
 ## 3. 硬中断与回收
 
@@ -66,7 +82,7 @@ hard IRQ 路径在 canonical pending 发布后调用 `RunSignals::kick_from_irq`
 
 ### 3.1 IRQ kick
 
-`kick_from_irq` 立即发布 sticky 请求并执行 `request_exit` 的配对屏障。远端 guest 通过宿主 `ax-ipi::notify_cpu` 接收不阻塞、可合并的 doorbell；其发送中状态允许 IRQ 重入，不等待另一个发送者。任务 wake 由 `RunSignalWorker` 消费预分配 bitmap 后执行。
+`kick_from_irq` 立即发布 sticky 请求并执行 `request_exit` 的配对屏障。远端 guest 通过[宿主适配层](../../components/virtualization/axvm/src/host/arceos.rs)的 `ax_std::os::arceos::irq::notify_cpu` 接收不阻塞、可合并的 doorbell；其发送中状态允许 IRQ 重入，不等待另一个发送者。任务 wake 由 `RunSignalWorker` 消费预分配 bitmap 后执行。
 
 不能只向 worker 排队而省略进入请求：native pending 可能在 `before_guest` 与最后入场检查之间到达，控制器快照还未同步，延后的 wake 也尚未执行。立即请求与 doorbell 封闭这条窗口。
 

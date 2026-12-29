@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # build-loong-binaries.sh -- reproducible LoongArch64 cross-compile of prometheus 3.11.3 + promtool
 # and node_exporter 1.11.1 from their pinned upstream source tags. Upstream ships NO loong64
-# prebuilt release, and StarryOS runs real loong64 -- so we cross-compile (Go makes this simple),
+# prebuilt release, and Starry runs real loong64 -- so we cross-compile (Go makes this simple),
 # NEVER skip the arch. Output tarball/binary land in $MONITOR_LOONG_OUT (default: current dir).
 #
 # Usage:  build-loong-binaries.sh prometheus     # -> prometheus-3.11.3.linux-loong64.tar.gz
@@ -10,7 +10,7 @@
 # Requirements: a Go toolchain >= 1.25 (prometheus/node_exporter go.mod require go 1.25). node_exporter
 # is a one-command cross-compile. prometheus additionally needs its web UI embedded (built once with
 # Node >= 22, arch-independent) so the binary carries `builtinassets`; if the prebuilt UI embed is
-# absent this script builds it. Both are CGO_ENABLED=0 pure-static Go -> no libc needed on StarryOS.
+# absent this script builds it. Both are CGO_ENABLED=0 pure-static Go -> no libc needed on Starry.
 set -euo pipefail
 what="${1:?usage: build-loong-binaries.sh prometheus|node_exporter|grafana}"
 OUT="${MONITOR_LOONG_OUT:-$(pwd)}"; mkdir -p "$OUT"

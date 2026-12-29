@@ -3,9 +3,9 @@ sidebar_position: 8
 sidebar_label: "rootfs 准备"
 ---
 
-# StarryOS rootfs 准备
+# Starry rootfs 准备
 
-`cargo xtask starry rootfs` 按架构准备默认 managed rootfs，并打印 image storage 中的最终路径。这是 StarryOS 独有的便捷命令；[ArceOS](../arceos/runtime) 和 [Axvisor](../axvisor/runtime) 不暴露对应子命令，它们在各自运行路径中准备所选 rootfs。
+`cargo xtask starry rootfs` 按架构准备默认 managed rootfs，并打印 image storage 中的最终路径。这是 Starry 独有的便捷命令；[ArceOS](../arceos/runtime) 和 [Axvisor](../axvisor/runtime) 不暴露对应子命令，它们在各自运行路径中准备所选 rootfs。
 
 ## 1. 命令
 

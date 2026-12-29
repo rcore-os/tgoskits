@@ -1,7 +1,7 @@
 use ax_atomic::{AtomicPtr, AtomicUsize, Ordering};
 use ax_plat::irq::{IrqId, IrqSource, LoongArchHvIrqIf};
 
-use super::IrqIfImpl;
+use super::InterruptController;
 
 const LOONGARCH_MAX_IRQ_COUNT: usize = 256;
 const IRQ_ROUTE_NONE: usize = 0;
@@ -40,8 +40,8 @@ fn set_physical_irq_enabled(physical_irq: usize, enabled: bool) {
     }
 }
 
-#[impl_plat_interface]
-impl LoongArchHvIrqIf for IrqIfImpl {
+#[ax_plat::impl_plat_interface]
+impl LoongArchHvIrqIf for InterruptController {
     fn register_virtual_irq_injector(injector: fn(usize, usize, usize, usize)) {
         VIRTUAL_IRQ_INJECTOR.store(injector as *mut (), Ordering::Release);
         debug!("LoongArch dynamic platform virtual IRQ injector registered");

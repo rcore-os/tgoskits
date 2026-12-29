@@ -19,7 +19,7 @@ TGOSKits 的驱动框架连接平台设备描述、硬件实现和系统消费�
 
 ### 1.2 系统边界
 
-ArceOS 的 HAL 与 `ax-runtime` 组织平台初始化、探测和领域启动；StarryOS 在相关宿主能力上建立用户态设备语义；Axvisor 的宿主模块按需消费平台设备。`virtualization/axdevice` 与 `virtualization/axdevice_base` 的 guest 模拟设备属于虚拟化层，不是宿主 probe 自动生成的对象。
+ArceOS 的 HAL 与 `ax-runtime` 组织平台初始化、探测和领域启动；Starry 在相关宿主能力上建立用户态设备语义；Axvisor 的宿主模块按需消费平台设备。`components/virtualization/axdevice` 与 `components/virtualization/axdevice_base` 的 guest 模拟设备属于虚拟化层，不是宿主 probe 自动生成的对象。
 
 挂载策略、IP 路由、Linux ioctl 和 guest 中断注入由各自系统或领域维护。硬件核心不应通过判断当前操作系统来接管这些策略。
 

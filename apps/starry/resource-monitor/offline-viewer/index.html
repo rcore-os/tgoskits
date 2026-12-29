@@ -220,14 +220,14 @@
 <body>
   <header>
     <h1>离线机器人监测平台</h1>
-    <p>RK3588 + StarryOS 离线日志回放、资源监测和 Linux 基线对比。</p>
+    <p>RK3588 + Starry 离线日志回放、资源监测和 Linux 基线对比。</p>
   </header>
   <main>
     <section>
       <h2>日志导入</h2>
       <div class="imports">
         <div class="import-box">
-          <h3>StarryOS</h3>
+          <h3>Starry</h3>
           <label for="starry-system">system_metrics.csv</label>
           <input id="starry-system" type="file" accept=".csv,text/csv">
           <label for="starry-robot">robot_trace.csv</label>
@@ -300,7 +300,7 @@
     </section>
 
     <section>
-      <h2>Linux 与 StarryOS 对比</h2>
+      <h2>Linux 与 Starry 对比</h2>
       <div class="table-scroll">
         <table id="compare-table"></table>
       </div>
@@ -338,7 +338,7 @@
     };
 
     const state = {
-      starry: emptyRun("StarryOS"),
+      starry: emptyRun("Starry"),
       linux: emptyRun("Linux"),
       currentMs: 0,
       timer: null
@@ -415,7 +415,7 @@
     }
 
     async function loadAll() {
-      state.starry = emptyRun("StarryOS");
+      state.starry = emptyRun("Starry");
       state.linux = emptyRun("Linux");
       const [ss, sr, se, ls, lr, le] = await Promise.all([
         text("starry-system"), text("starry-robot"), text("starry-events"),
@@ -507,11 +507,11 @@
     function chartDataSets() {
       return {
         "cpu-chart": [
-          series(state.starry.system, "timestamp_ms", "cpu_total_pct", COLORS.starry, "StarryOS CPU"),
+          series(state.starry.system, "timestamp_ms", "cpu_total_pct", COLORS.starry, "Starry CPU"),
           series(state.linux.system, "timestamp_ms", "cpu_total_pct", COLORS.linux, "Linux CPU")
         ],
         "mem-chart": [
-          series(state.starry.system.map(row => ({...row, mem_mib: num(row, "mem_used_kib") / 1024})), "timestamp_ms", "mem_mib", COLORS.starry, "StarryOS 内存"),
+          series(state.starry.system.map(row => ({...row, mem_mib: num(row, "mem_used_kib") / 1024})), "timestamp_ms", "mem_mib", COLORS.starry, "Starry 内存"),
           series(state.linux.system.map(row => ({...row, mem_mib: num(row, "mem_used_kib") / 1024})), "timestamp_ms", "mem_mib", COLORS.linux, "Linux 内存")
         ],
         "latency-chart": [
@@ -520,7 +520,7 @@
           series(state.starry.robot, "timestamp_ms", "e2e_ms", COLORS.rose, "端到端")
         ],
         "fps-chart": [
-          series(state.starry.robot, "timestamp_ms", "fps", COLORS.starry, "StarryOS 帧率"),
+          series(state.starry.robot, "timestamp_ms", "fps", COLORS.starry, "Starry 帧率"),
           series(state.linux.robot, "timestamp_ms", "fps", COLORS.linux, "Linux 帧率")
         ]
       };
@@ -579,7 +579,7 @@
         });
         kpis.appendChild(row);
       };
-      addRow("StarryOS", starryMetrics, "starry");
+      addRow("Starry", starryMetrics, "starry");
       addRow("Linux", linuxMetrics, "linux");
     }
 
@@ -780,7 +780,7 @@
       clearElement(table);
       const thead = table.createTHead();
       const headRow = thead.insertRow();
-      ["指标", "StarryOS", "Linux"].forEach(label => appendCell(headRow, "th", label));
+      ["指标", "Starry", "Linux"].forEach(label => appendCell(headRow, "th", label));
       const tbody = table.createTBody();
       rows.forEach(values => {
         const row = tbody.insertRow();
@@ -790,7 +790,7 @@
 
     function renderEvents() {
       const rows = [
-        ...state.starry.events.map(event => ({platform: "StarryOS", ...event})),
+        ...state.starry.events.map(event => ({platform: "Starry", ...event})),
         ...state.linux.events.map(event => ({platform: "Linux", ...event}))
       ].sort((a, b) => (a.timestamp_ms || 0) - (b.timestamp_ms || 0));
       const table = document.getElementById("events-table");
@@ -815,9 +815,9 @@
     function renderStatus() {
       const errors = [...state.starry.errors, ...state.linux.errors];
       const loaded = [
-        `StarryOS 系统 ${state.starry.system.length}`,
-        `StarryOS 机器人 ${state.starry.robot.length}`,
-        `StarryOS 事件 ${state.starry.events.length}`,
+        `Starry 系统 ${state.starry.system.length}`,
+        `Starry 机器人 ${state.starry.robot.length}`,
+        `Starry 事件 ${state.starry.events.length}`,
         `Linux 系统 ${state.linux.system.length}`,
         `Linux 机器人 ${state.linux.robot.length}`,
         `Linux 事件 ${state.linux.events.length}`
@@ -840,14 +840,14 @@
       return `
         <h1>离线监测分析报告</h1>
         <div class="report-grid">
-          <div class="report-card"><strong>StarryOS</strong><br>FPS ${fmt(starryMetrics.fpsAvg)} | E2E P95 ${fmt(starryMetrics.e2eP95, " ms")} | NPU P95 ${fmt(starryMetrics.npuP95, " ms")} | CPU 峰值 ${fmt(starryMetrics.cpuPeak, "%")} | 内存峰值 ${fmt(starryMetrics.memPeakMiB, " MiB")}</div>
+          <div class="report-card"><strong>Starry</strong><br>FPS ${fmt(starryMetrics.fpsAvg)} | E2E P95 ${fmt(starryMetrics.e2eP95, " ms")} | NPU P95 ${fmt(starryMetrics.npuP95, " ms")} | CPU 峰值 ${fmt(starryMetrics.cpuPeak, "%")} | 内存峰值 ${fmt(starryMetrics.memPeakMiB, " MiB")}</div>
           <div class="report-card"><strong>Linux</strong><br>FPS ${fmt(linuxMetrics.fpsAvg)} | E2E P95 ${fmt(linuxMetrics.e2eP95, " ms")} | NPU P95 ${fmt(linuxMetrics.npuP95, " ms")} | CPU 峰值 ${fmt(linuxMetrics.cpuPeak, "%")} | 内存峰值 ${fmt(linuxMetrics.memPeakMiB, " MiB")}</div>
         </div>
         <h2>CPU 总占用</h2><img alt="CPU 总占用" src="${document.getElementById("cpu-chart").toDataURL("image/png")}">
         <h2>内存已用</h2><img alt="内存已用" src="${document.getElementById("mem-chart").toDataURL("image/png")}">
         <h2>AI 推理链路</h2><img alt="AI 推理链路" src="${document.getElementById("latency-chart").toDataURL("image/png")}">
         <h2>帧率</h2><img alt="帧率" src="${document.getElementById("fps-chart").toDataURL("image/png")}">
-        <h2>Linux 与 StarryOS 对比</h2>${document.getElementById("compare-table").outerHTML}
+        <h2>Linux 与 Starry 对比</h2>${document.getElementById("compare-table").outerHTML}
         <h2>异常与事件</h2>${document.getElementById("events-table").outerHTML}
       `;
     }
@@ -890,7 +890,7 @@
     document.getElementById("load").addEventListener("click", loadAll);
     document.getElementById("clear").addEventListener("click", () => {
       for (const input of document.querySelectorAll("input[type=file]")) input.value = "";
-      state.starry = emptyRun("StarryOS");
+      state.starry = emptyRun("Starry");
       state.linux = emptyRun("Linux");
       state.currentMs = 0;
       render();

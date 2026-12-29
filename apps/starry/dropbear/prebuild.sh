@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prebuild.sh - provision the StarryOS dropbear SSH carpet.
+# prebuild.sh - provision the Starry dropbear SSH carpet.
 #
 # dropbear is a small musl-dynamic SSH suite distributed as Alpine apk packages. This script
 # provisions it the reproducible, network-free-at-runtime way: it resolves the CURRENT
@@ -34,7 +34,7 @@ rootfs_img="${STARRY_ROOTFS:-}"
 
 DL="${DROPBEAR_DL_ROOT:-${STARRY_STAGING_ROOT:-$app_dir}/.cache/dropbear-dl}"
 ROOTFS_SIZE="${DROPBEAR_ROOTFS_SIZE:-1536M}"
-# Alpine arch dir names match StarryOS arch names 1:1 (x86_64/aarch64/riscv64/loongarch64).
+# Alpine arch dir names match Starry arch names 1:1 (x86_64/aarch64/riscv64/loongarch64).
 case "$arch" in
     x86_64|aarch64|riscv64|loongarch64) ALPINE_ARCH="$arch" ;;
     *) echo "prebuild: unsupported arch: $arch" >&2; exit 1 ;;

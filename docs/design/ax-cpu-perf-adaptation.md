@@ -1,5 +1,7 @@
 # ax-cpu 与 perf 消费接口迁移
 
+> 本文记录当时的接口。当前 [Starry 采样实现](../../kernels/starry/src/perf/sampling.rs)通过 `ax_irq::interrupted_context()` 读取中断现场，现场类型由 `ax-irq` 公开。
+
 本文对照 PR #2274 的精确提交 `535c98535bb241e85c7181e85aaa16c3e2d25577`，记录 CPU 重构后的接口对应关系。该提交在 2026-09-10 核对时仍未合入 dev。本次不整体引入该 PR 的事件组、复用、sysfs 或 Linux ABI 功能，也不修改其远端分支。
 
 ## 1. CPU 契约
@@ -71,7 +73,7 @@ CPU 提供 `enable_user_access(readable_mask)` 和 `disable_user_access()`，不
 
 ### 3.1 CPU 集成用例
 
-`test-suit/arceos/cpu/pmu` 通过 ArceOS 运行期在 AArch64 A53 与 `max` QEMU 上验证计数、预装载、溢出状态、非法索引、授权清零和暂停恢复。`paging-el2` 与 `guest-entry` 分别核对显式 EL2 翻译和客户机退出后的宿主恢复。CPU crate 不包含测试或伪寄存器。
+`tests/system/arceos/common/cpu/src/pmu` 通过 ArceOS 运行期在 AArch64 A53 与 `max` QEMU 上验证计数、预装载、溢出状态、非法索引、授权清零和暂停恢复。`paging-el2` 与 `guest-entry` 分别核对显式 EL2 翻译和客户机退出后的宿主恢复。CPU crate 不包含测试或伪寄存器。
 
 ### 3.2 仍需真实环境的证据
 

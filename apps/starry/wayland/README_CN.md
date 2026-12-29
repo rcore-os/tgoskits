@@ -1,6 +1,6 @@
 # Starry Wayland/Weston 应用
 
-本应用用例在 StarryOS 上通过 QEMU virtio GPU 和输入设备运行 Weston
+本应用用例在 Starry 上通过 QEMU virtio GPU 和输入设备运行 Weston
 （Wayland 参考合成器）。自动化测试用 DRM/pixman 后端启动合成器，枚举其
 Wayland 全局接口，运行真实 Wayland 客户端（SHM、subsurface、damage、多客户端、
 客户端重连），检查客体 DRM/evdev 前提，并验证干净退出和重新启动。同一份脚本
@@ -96,7 +96,7 @@ WAYLAND_TEST_PASSED
 | `clean_shutdown` | SIGTERM 停止 Weston 并移除 socket |
 | `compositor_restart` | 新 Weston 实例可以重新启动并接受客户端 |
 
-DRM 和输入场景只会在 headless 宿主机上跳过。在 StarryOS 上缺少
+DRM 和输入场景只会在 headless 宿主机上跳过。在 Starry 上缺少
 `/dev/dri/card0` 是硬失败，因为本 app 就是 DRM 后端合成器测试。
 
 自动化测试覆盖的内核路径：
@@ -112,7 +112,7 @@ DRM 和输入场景只会在 headless 宿主机上跳过。在 StarryOS 上缺�
 ## 使用 VNC 手动复现
 
 手动流程刻意绕过 app 测试里的 `shell_cmd`，直接启动同一个内核和 Alpine
-rootfs。这样可以在 StarryOS shell 中手动输入命令，并通过 VNC 与 GTK 窗口交互。
+rootfs。这样可以在 Starry shell 中手动输入命令，并通过 VNC 与 GTK 窗口交互。
 直接启动的 riscv64 和 x86_64 流程进入客体后的 Weston 和 GTK 命令完全相同，只有
 宿主机侧的 QEMU 启动命令不同。aarch64 请使用后文 aarch64 说明中的辅助脚本。
 
@@ -153,7 +153,7 @@ RISC-V：
 ```bash
 qemu-system-riscv64 \
   -machine virt \
-  -kernel target/riscv64gc-unknown-none-elf/release/starryos.bin \
+  -kernel target/riscv64gc-unknown-none-elf/release/starry.bin \
   -m 1G \
   -cpu rv64 \
   -serial stdio \
@@ -167,7 +167,7 @@ qemu-system-riscv64 \
 ```
 
 x86_64 需要通过 `xtask` 启动 QEMU，因为当前 dynamic x86_64 平台通过生成的
-OVMF/ESP 启动，不能再直接使用 `qemu-system-x86_64 -kernel starryos`。创建一个
+OVMF/ESP 启动，不能再直接使用 `qemu-system-x86_64 -kernel starry`。创建一个
 手动 VNC QEMU 配置，并把 `<display>` 替换成 `VNC_DISPLAY`：
 
 ```toml
@@ -252,7 +252,7 @@ libinput、可用的 GTK 字体以及相关运行时依赖。
 
 ### 第六步：启动 Weston
 
-继续在 StarryOS 内执行：
+继续在 Starry 内执行：
 
 ```sh
 export XDG_RUNTIME_DIR=/tmp
@@ -349,7 +349,7 @@ Cocoa 抢占终端焦点。
 - Wayland SHM 所需的 `memfd_create` 和 Unix socket fd 传递。
 - 合成器事件循环使用的 `eventfd`。
 - libinput 设备发现所需的 `/run/udev/data/` udev seed。
-- app build config 中启用 `ax-runtime/display`。
+- app build config 中启用 `graphics`。
 
 如果复制出的 rootfs 中还没有这些用户态包，可选的手动安装包流程还需要启用了可用
 客体网络的内核/QEMU 启动方式。

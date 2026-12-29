@@ -766,7 +766,7 @@ Linux 在 `dequeue_task_dl()`、`inactive_task_timer()` 与 switch-tail 的
 旧 trait、旧 provider 或转发兼容层。
 
 `ax-runtime::sync` 是 OS capability 的唯一 provider，并重导出 `ax-task::sync` 的锁 API；
-StarryOS、`ax-std`、Axvisor 与其他 OS consumer 只能经过 runtime facade 使用这些锁，不能直接依赖
+Starry、`ax-std`、Axvisor 与其他 OS consumer 只能经过 runtime facade 使用这些锁，不能直接依赖
 `ax-sync`。因此 `ax-sync` 的职责是让 OS 无关组件通过外部函数接入唯一实现，而不是成为另一套可独立
 选择的 lock engine。PR #1962 只提供这种分层理念，具体锁语义与实现继续以本分支为准。
 
@@ -1059,7 +1059,7 @@ owner inbox，再由 scheduler IPI/safe point 激活，语义上没有永久丢�
 
 旧的 `futex-ping-pong-bench` 只用七轮完整往返推算单向 handoff，无法区分真正进入
 内核 park 的样本、同 CPU 与跨 CPU 调度、进程边界和 timer deadline。它已被
-`benchmarks/starry/wakeup-latency-bench` 破坏性替换，不保留旧应用或输出兼容。新基准在
+`tests/benchmarks/starry/wakeup-latency-bench` 破坏性替换，不保留旧应用或输出兼容。新基准在
 同一份 C 源码中逐样本记录从 producer 发布 wake 到 waiter 恢复运行的延迟，并报告
 `min / mean / stddev / p50 / p95 / p99 / p99.9 / max` 与固定直方图；`FUTEX_WAIT`
 返回 `EAGAIN` 的未 park 样本只进入 `not_parked`，不能伪装成低延迟。
@@ -1600,8 +1600,8 @@ area 校验的中间版（clock-pair 26.872 微秒），最终版八项 p50 全�
 ### 2026-08-05 唤醒基准的 syscall 测量边界
 
 重新沿用户态取时调用链核对后发现，旧基准使用 libc `clock_gettime()`：同一份静态
-源码在 Linux 上可以由 vDSO 完成，而 StarryOS 当前必须进入内核。因此上文历史表中的
-Linux RT 与 StarryOS 绝对 p50 混入了不同的取时路径，不能继续用来判断两者是否已经达到
+源码在 Linux 上可以由 vDSO 完成，而 Starry 当前必须进入内核。因此上文历史表中的
+Linux RT 与 Starry 绝对 p50 混入了不同的取时路径，不能继续用来判断两者是否已经达到
 同一水平；这些数字只保留为发现该测量缺陷前的历史趋势。
 
 当前基准强制通过 raw `SYS_clock_gettime` 读取每个 producer/consumer 时间戳，metadata
@@ -1614,14 +1614,14 @@ qperf 的 monitor 每次运行只消费第一对 start/stop marker。完整 work
 `WAKEUP_LATENCY_PROFILE_START/DONE`：策略能力探测和 metadata 位于窗口外，全部已选择
 场景位于窗口内。逐场景 marker 则移动到策略/亲和性配置之后、正式 benchmark 前，以及
 benchmark 返回后、排序和报告前；它只用于一次 QEMU 运行选择单个 case 时收窄调用链。
-下一轮 Linux RT/StarryOS 绝对对比必须重建同源 initramfs，并同时观察
+下一轮 Linux RT/Starry 绝对对比必须重建同源 initramfs，并同时观察
 `clock_read=raw_syscall` 与正式通过标志，不能沿用旧产物或旧绝对表。
 
 在同一宿主、Q35/TCG、2 vCPU、512 MiB 下重建 Linux v7.1 PREEMPT_RT initramfs 后，
-Linux 与当前 StarryOS 均打印 `clock_read=raw_syscall` 和正式通过标志。新的 p50 如下，
+Linux 与当前 Starry 均打印 `clock_read=raw_syscall` 和正式通过标志。新的 p50 如下，
 单位为微秒：
 
-| 策略与场景 | Linux RT | StarryOS | 倍数 |
+| 策略与场景 | Linux RT | Starry | 倍数 |
 | --- | ---: | ---: | ---: |
 | OTHER，同 CPU 线程 | 15.068 | 129.410 | 8.59x |
 | OTHER，跨 CPU 线程 | 25.488 | 120.884 | 4.74x |
@@ -1856,7 +1856,7 @@ Starry uaccess 也删除了同一次 copy 中的第二次任务查询：`prepare
 
 ### Starry 用户内存的显式 current capability
 
-syscall current capability 传播后，旧 `starry-vm` 仍通过全局 `VmImpl` provider 在任意
+syscall current capability 传播后，旧 `starry::user_abi` 仍通过全局 `VmImpl` provider 在任意
 `VmPtr`、`VmBytes` 或驱动 `ioctl` 内重新取得当前任务。这不仅重复前一节已经删除的
 current-handle 查询，还掩盖了更重要的生命周期差异：同步 syscall 借用当前任务、异步
 worker 保存用户指针、访问另一个进程的地址空间，三者不能共用一个无类型的全局入口。
@@ -4527,7 +4527,7 @@ xstate size），使用 standard/non-compacted xstate header，并在 payload �
 旧实现稳定失败为 `fpregs == NULL`，最终实现则在任何 libc 调用前观察到 interrupted low half 与
 handler-modified upper half，输出 `PASS: x86 rt_sigreturn restores handler-modified AVX xstate`。
 
-最终所有权边界没有让 `starry-signal` 依赖 ax-runtime，也没有为 host test 增加 fake task/runtime：
+最终所有权边界没有让 `starry::signal` 依赖 ax-runtime，也没有为 host test 增加 fake task/runtime：
 signal crate 只负责 Linux UABI 的 frame placement、编码、解析与纯 `UserXstate` 校验；Starry kernel
 在普通 current task 上通过 axruntime current-only API 捕获或安装状态。signal delivery 在发布
 frame 前捕获 current physical xstate，设置 `UC_FP_XSTATE` 与 64 字节对齐指针；sigreturn 对合法
@@ -4544,8 +4544,8 @@ system 均未引入。
 3.42 倍；下一步用 1 秒 qperf 计数同时核对 pipe read/write 字节与 syscall 次数、wait/wake/context
 switch 放大，以及不同 mm 切换的 active-mm/CR3 事务。
 
-质量门禁覆盖 ax-cpu `fp-simd + host-test + uspace` 的完整测试、ax-cpu 29/29 与 starry-signal
-1/1 clippy 组合、starry-signal 全部 host tests，以及 Starry kernel x86_64/riscv64 `smp` 两条实际
+质量门禁覆盖 ax-cpu `fp-simd + host-test + uspace` 的完整测试、ax-cpu 29/29 与 starry::signal
+1/1 clippy 组合、starry::signal 全部 host tests，以及 Starry kernel x86_64/riscv64 `smp` 两条实际
 架构分支的 `--no-deps -D warnings`。真实 x86_64 QEMU 的新增 AVX signal-frame 红绿用例、既有
 `test-sigreturn` 9/9 和 `test-rt_sigaction` 548/548 均通过。目标 Rust 文件 rustfmt 与
 `git diff --check` 作为提交前门禁执行。
@@ -4970,20 +4970,20 @@ collect_futex_wakes (0xffffffff800171e0)
 ## 2026-09-02：唤醒选核 ownership 成本复核
 
 本检查点基于当前代码提交 `c306f2ece7`。在保持 Linux RT 状态事务的前提下，
-`ThreadLifecycle::consume_wake_and_transition()`（`components/ax-task/src/thread/state.rs`）
+`ThreadLifecycle::consume_wake_and_transition()`（`components/runtime/ax-task/src/thread/state.rs`）
 把 wake publication 消费和 `Blocked -> Waking` 合并为一个 CAS；
-`TaskSystem::consume_wake_locked()`（`components/ax-task/src/system/task_system/dispatch/wake.rs`）
+`TaskSystem::consume_wake_locked()`（`components/runtime/ax-task/src/system/task_system/dispatch/wake.rs`）
 与同文件的 `consume_on_rq_wake_locked()` 分别对应 off-rq 和 `ttwu_runnable()` 的状态边界。
 `select_wake_target()` 现在只为 Deadline 读取 detached entity，RT/Fair 直接使用
 `ThreadCore::effective_policy_snapshot()`；共享的 `select_priority_cpu()`（
-`components/ax-task/src/system/task_system/switch.rs`）以 `Option<&SchedulingEntity>` 表示
+`components/runtime/ax-task/src/system/task_system/switch.rs`）以 `Option<&SchedulingEntity>` 表示
 该 Linux 语义差异，避免为 RT/Fair 做一次无意义的 detached `Box` ownership 往返。x86 的
-`cpu_local::current_cpu_index()`（`components/cpu-local/src/register/x86_64.rs`）通过 GS
+`cpu_local::current_cpu_index()`（`components/sync/cpu-local/src/register/x86_64.rs`）通过 GS
 标量读取 CPU index，`ArceOsTaskRuntime::current_cpu_id()`（
-`os/arceos/modules/axruntime/src/task/runtime_impl.rs`）不再构造 `CpuPin` 快照。
+`components/runtime/ax-runtime/src/task/runtime_impl.rs`）不再构造 `CpuPin` 快照。
 
 同一 `q35,accel=tcg,-cpu max,-smp 2,-m 512M` 配置下，release ELF
-`target/x86_64-unknown-none/release/starryos` 的 SHA-256 为
+`target/x86_64-unknown-none/release/starry` 的 SHA-256 为
 `a7894fa67674d1495c3be8efab973b2acfac0acd6b90115cf5bf514b17c681b3`。无断点完整基准输出
 `WAKEUP_LATENCY_PASSED`，本轮 p50（ns）为：
 
@@ -5019,7 +5019,7 @@ collect_futex_wakes (0xffffffff800171e0)
 ## 2026-09-02：Fair 选择与切换出 vtime 观测合并
 
 本检查点把两个 Linux RT 热路径差异收敛为通用实现。`FairRunQueue::pick_eligible()`
-（`components/ax-task/src/scheduler/fair_queue.rs`）现在让资格遍历直接返回可删除的
+（`components/runtime/ax-task/src/scheduler/fair_queue.rs`）现在让资格遍历直接返回可删除的
 `FairQueueKey`，并由 `remove_node_if()` 在同一次键遍历中完成条件删除；`take_delayed()`
 和受保护 current 路径复用同一操作。这样不再出现“资格查找 → `find_node()` →
 `remove_entry()`”的三次 AVL 遍历，同时保留 generation/index 校验和树-索引一致性断言。
@@ -5075,7 +5075,7 @@ Linux 的 `hrtimer_interrupt()` 只在当前 IRQ 确实把物理 comparator 留�
 当前实现此前在 `finish_scheduler_cpu_transaction()` 和
 `context_preempt_exit_irq_return()` 中无条件进入 `LocalClockEvent` 的独占 per-CPU 访问，
 即使 phase 不是 `Deferred` 也要走一次 accessor。现在由
-`os/arceos/modules/axruntime/src/clock_event_runtime.rs` 的
+`components/runtime/ax-runtime/src/clock_event_runtime.rs` 的
 `DEFERRED_REARM_PENDING` 保存同一 CPU 的 deferred edge：`ClockEventFiringTransaction::finish`
 和 `finish_early` 发布该位，scheduler/IRQ-return 尾部先以原子读取判断，只有命中时才获取
 clockevent 独占状态并清除该位。phase 状态机、IRQ 关闭范围、物理 rearm 顺序和 stale-edge

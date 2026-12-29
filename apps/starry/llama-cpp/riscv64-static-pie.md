@@ -5,7 +5,7 @@
 - Minimal C program (printf only)
 - Built with `riscv64-linux-musl-gcc -static-pie`
 - ELF Type: DYN (Position-Independent Executable)
-- QEMU on StarryOS riscv64
+- QEMU on Starry riscv64
 - Result: segfault, RC=139
 
 ```c
@@ -32,7 +32,7 @@ The binary has unresolved PLT relocations (from `readelf -r`):
 - `.rela.plt`: `R_RISCV_JUMP_SLOT` for `puts` and `__libc_start_main`
 - `.rela.dyn`: `R_RISCV_RELATIVE` entries for data pointers
 
-The StarryOS ELF loader (`os/StarryOS/kernel/src/mm/loader.rs`) maps segments
+The Starry ELF loader (`kernels/starry/src/mm/loader.rs`) maps segments
 and jumps to entry, but does NOT process `.rela.dyn` or `.rela.plt` relocations.
 The unresolved PLT entries cause a jump to 0x3b0 (PLT stub) which segfaults.
 

@@ -16,7 +16,7 @@ function entries(count, metricsAt) {
   return list;
 }
 
-/** AxVisor regresses on its last build, StarryOS improves on its last build. */
+/** AxVisor regresses on its last build, Starry improves on its last build. */
 function history() {
   return normalizeHistory({
     axvisor: entries(8, (index) => [
@@ -50,7 +50,7 @@ test('summarizeSources summarizes the latest build of every source', () => {
 
 test('summarizeSources groups cases by source and keeps the source page order', () => {
   const sources = normalizeHistory({
-    // The history lists StarryOS first and it is the worse source here.
+    // The history lists Starry first and it is the worse source here.
     starry: entries(4, (index) => [
       {name: 'sysbench/cpu-1', unit: 'events/s', value: index === 3 ? 60 : 100},
     ]),

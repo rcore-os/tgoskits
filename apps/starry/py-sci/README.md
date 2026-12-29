@@ -1,6 +1,6 @@
 # py-sci — Python 科学计算地毯式测试
 
-工业级、精确断言（exact-assertion）的科学计算库正确性测试：由 **musl 原生 CPython3** 在 StarryOS
+工业级、精确断言（exact-assertion）的科学计算库正确性测试：由 **musl 原生 CPython3** 在 Starry
 四个架构（x86_64 / aarch64 / riscv64 / loongarch64）上运行，覆盖五个科学计算库：
 
 | 模块 | 库 | 维度 | 标记 |
@@ -21,7 +21,7 @@
 
 `numba` 未纳入本测试：Alpine 没有 `py3-numba` 的 musl apk，且其依赖的 `llvmlite` / LLVM JIT
 没有 musl 发行版（无法在 musl 原生 CPython 上即时编译）。`run_pysci.py` 会就此打印一条信息性
-SKIP 行，**不计入** 通过/总数。这是发行版与工具链的客观边界，并非 StarryOS 的缺陷。
+SKIP 行，**不计入** 通过/总数。这是发行版与工具链的客观边界，并非 Starry 的缺陷。
 
 ## 运行
 

@@ -1,0 +1,17 @@
+[package]
+name = "ax-cgroup"
+version = "0.3.0"
+edition.workspace = true
+description = "Cgroup v2 hierarchy, membership, and namespace model"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
+ax-lazyinit.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ax-crate-interface.workspace = true
+ax-sync = { path = "../../sync/ax-sync", default-features = false, features = ["host-test", "context", "spin"] }
