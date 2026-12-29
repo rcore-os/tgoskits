@@ -596,6 +596,72 @@ static void check_irq_range(int kvm, size_t size)
     puts("KVM_INTERRUPT: accepted 0, 8, 15, 255 and rejected 256");
 }
 
+/* An exit decode error must not roll back a completed interrupt or hide the
+ * guest's segment change. Use separate counters to distinguish the next IRQ. */
+static void check_irq_delivery(int kvm, size_t size, int starry)
+{
+    const uint8_t code[] = {
+        0xb8, 0x23, 0x01, 0x8e, 0xc0, /* mov ax,0x123; mov es,ax */
+        0x6e,                         /* outsb at 0x1005 */
+        0xf4, 0xf4,                   /* stop after each IRQ */
+    };
+    struct guest g = guest_at(kvm, size, code, sizeof(code));
+    /* IVT entries 0x40 and 0x41 point to 0000:1600 and 0000:1605. */
+    const uint8_t vectors[] = {0, 0x16, 0, 0, 5, 0x16, 0, 0};
+    const uint8_t handlers[] = {
+        0xfe, 0x06, 0, 0x18, 0xcf, /* inc byte [0x1800]; iret */
+        0xfe, 0x06, 1, 0x18, 0xcf, /* inc byte [0x1801]; iret */
+    };
+    memcpy(g.ram + 0x500, vectors, sizeof(vectors));
+    memcpy(g.ram + 0x600, handlers, sizeof(handlers));
+    struct kvm_sregs s;
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0);
+    s.idt.base = 0x1400;
+    CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
+    struct kvm_regs regs = {.rip = 0x1000, .rsp = 0x2000, .rflags = 0x202,
+                            .rsi = 0x1800, .rdx = 0xe9};
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &regs) == 0);
+    struct kvm_interrupt irq = {.irq = 0x40};
+    CHECK(ioctl(g.cpu, KVM_INTERRUPT, &irq) == 0);
+    g.run->immediate_exit = 1;
+    CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EINTR);
+    CHECK(g.ram[0x800] == 0);
+    g.run->immediate_exit = 0;
+    if (starry) {
+        CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EOPNOTSUPP);
+    } else {
+        run_vcpu(g.cpu);
+        CHECK(g.run->exit_reason == KVM_EXIT_IO && g.run->io.direction == KVM_EXIT_IO_OUT);
+        CHECK(g.run->io.port == 0xe9 && g.run->io.size == 1 && g.run->io.count == 1);
+    }
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0);
+    CHECK(g.ram[0x800] == 1);
+    int ready = g.run->ready_for_interrupt_injection;
+    if (starry) {
+        CHECK(ioctl(g.cpu, KVM_GET_REGS, &regs) == 0 && regs.rip == 0x1005);
+        ++regs.rip; /* Starry does not emulate OUTSB. Skip just that byte. */
+        CHECK(ioctl(g.cpu, KVM_SET_REGS, &regs) == 0);
+    }
+    run_vcpu(g.cpu);
+    CHECK(g.run->exit_reason == KVM_EXIT_HLT);
+    printf("KVM IRQ: ES=%x base=%llx ready=%d count=%u\n", s.es.selector,
+           (unsigned long long)s.es.base, ready, g.ram[0x800]);
+    CHECK(s.es.selector == 0x123 && s.es.base == 0x1230);
+    CHECK(ready && g.ram[0x800] == 1);
+    irq.irq = 0x41;
+    CHECK(ioctl(g.cpu, KVM_INTERRUPT, &irq) == 0);
+    if (starry) {
+        /* Fail during root acquisition before entry, after a previous delivery. */
+        CHECK(mprotect(g.ram, 4096, PROT_NONE) == 0);
+        CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EFAULT);
+        CHECK(mprotect(g.ram, 4096, PROT_READ | PROT_WRITE) == 0);
+        CHECK(g.ram[0x801] == 0);
+    }
+    run_vcpu(g.cpu);
+    CHECK(g.ram[0x800] == 1 && g.ram[0x801] == 1);
+    release_guest(g, size);
+}
+
 /* Leave a read pending and the run area mapped at process exit. The next
  * caller must still be able to create a guest and use the physical CPU. */
 static void check_exit(int kvm, size_t size)
@@ -783,6 +849,7 @@ int main(int argc, char **argv)
     puts("KVM execution: pending IN completed once, IRQ delivered on resume");
     check_memory(kvm, (size_t)size, argc == 2);
     check_irq_range(kvm, (size_t)size);
+    check_irq_delivery(kvm, (size_t)size, argc == 2);
     check_run_mask(kvm, (size_t)size);
     check_exit(kvm, (size_t)size);
     check_pair(kvm, (size_t)size, argc == 2);

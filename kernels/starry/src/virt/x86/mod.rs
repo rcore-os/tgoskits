@@ -146,6 +146,8 @@ pub(crate) struct Session<'a> {
 
 impl Session<'_> {
     pub(crate) fn step(&mut self, cpu: &mut Vcpu, window: bool) -> StarryResult<Exit> {
+        // The runner can decline entry before calling the backend.
+        cpu.state().delivered = false;
         let pending = *self.pending.lock();
         let result = match cpu {
             Vcpu::Vmx(vmx) => self.runner.run_on(vmx, |vmx, root, resume| {
@@ -153,14 +155,16 @@ impl Session<'_> {
                     return Ok(Exit::Interrupt);
                 }
                 vmx.enter(root, pending, window)
-            })?,
+            }),
         };
-        let VcpuRunResult::VmExit(exit) = result else {
-            return Ok(Exit::Interrupt);
-        };
+        // Unloading is complete. A decode error cannot undo delivery. Only
+        // this session can consume the slot, and queue() never replaces it.
         if core::mem::take(&mut cpu.state().delivered) {
             *self.pending.lock() = None;
         }
+        let VcpuRunResult::VmExit(exit) = result? else {
+            return Ok(Exit::Interrupt);
+        };
         Ok(exit)
     }
 }

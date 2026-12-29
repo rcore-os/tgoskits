@@ -9,8 +9,8 @@ use ax_cpu::{
         Backend, EptPointer, Exit as HardwareExit, GuestXstate, PerCpu, Vcpu, VcpuControlMemory,
         VirtualizationError, VmcsControl32, VmcsControl64, VmcsControlNW, VmcsGuest16 as S,
         VmcsGuest32 as D, VmcsGuest64 as Q, VmcsGuestNW as N, VmcsReadOnly32, VmcsReadOnly64,
-        VmcsReadOnlyNW, VmxControl, VmxControlMemory, VmxControls, VmxExitReason, VmxInterruptInfo,
-        XstateLayout,
+        VmcsReadOnlyNW, VmxControl, VmxControlMemory, VmxControls, VmxExitInfo, VmxExitReason,
+        VmxInterruptInfo, XstateLayout,
     },
 };
 use ax_memory_addr::PAGE_SIZE_4K as PAGE;
@@ -23,6 +23,8 @@ use kvm_uapi::{KvmRegs as Regs, KvmSregs as Sregs};
 
 use super::{EntryFailure, Exit, State, X86Exit, pages::Pages, state};
 use crate::{Errno, StarryError, StarryResult, sync::PreemptIrqSaveGuard};
+
+const INTERRUPTION_VALID: u32 = 1 << 31;
 
 pub(crate) fn available() -> bool {
     let _pin = PreemptIrqSaveGuard::new();
@@ -201,42 +203,46 @@ impl Cpu {
         pending: Option<u8>,
         window: bool,
     ) -> StarryResult<Exit> {
-        self.state.delivered = false;
         // SAFETY: Runner pins and binds the local processor under D's MM
         // interval. The grant owner retains this root through invalidation.
         let ept = unsafe { EptPointer::for_current_cpu(root, false) }.map_err(device_error)?;
         self.pending_invalidation = Some(ept);
-        let result = self.run_bound(ept, pending, window)?;
-        // Do not bind separately behind the shared session for GET_SREGS.
-        // Make the stopped state self-contained before releasing the lease.
-        if !matches!(result, Exit::FailEntry(_)) {
-            self.read_stopped_state()?;
+        let inject = self.prepare_entry(ept, pending, window)?;
+        // SAFETY: the bound machine owns its xstate and controls. EPT covers
+        // only MM-authorized RAM. Port, MSR, debug and external interrupt exits
+        // are armed; host xstate is restored by ax-cpu before Rust resumes.
+        let exit = unsafe { self.cpu.run() }.map_err(|e| {
+            warn!("KVM run: {e:?}");
+            Errno::EIO
+        })?;
+        let HardwareExit::Vmx(exit) = exit else {
+            return Err(Errno::EIO.into());
+        };
+        if exit.entry_failure {
+            let reason = self
+                .cpu
+                .vmx_controls_mut()
+                .ok_or(StarryError::BadState)?
+                .read(VmcsReadOnly32::EXIT_REASON)
+                .map_err(device_error)?;
+            return Ok(Exit::FailEntry(EntryFailure {
+                reason: reason as u64,
+                cpu: ax_percpu::this_cpu_id() as u32,
+            }));
         }
-        Ok(result)
+
+        // An unsupported exit still stopped a running guest. Snapshot it
+        // while the VMCS is bound, before any fallible exit interpretation.
+        self.read_stopped_state(&exit, inject.is_some())?;
+        self.decode_exit(exit, pending)
     }
 
-    fn read_stopped_state(&mut self) -> StarryResult {
-        let c = self.cpu.vmx_controls_mut().ok_or(StarryError::BadState)?;
-        // Exit handling may have queued a fault (e.g. a rejected RDMSR).
-        self.state.unblocked =
-            !self.pending_gp && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
-        sync_segments(c, &mut self.state.sregs, false)?;
-        self.state.sregs.gdt.base = c.read(N::GDTR_BASE).map_err(device_error)? as u64;
-        self.state.sregs.gdt.limit = c.read(D::GDTR_LIMIT).map_err(device_error)? as u16;
-        self.state.sregs.idt.base = c.read(N::IDTR_BASE).map_err(device_error)? as u64;
-        self.state.sregs.idt.limit = c.read(D::IDTR_LIMIT).map_err(device_error)? as u16;
-        self.state.sregs.cr3 = c.read(N::CR3).map_err(device_error)? as u64;
-        self.state.sregs.cr0 =
-            (self.state.sregs.cr0 & !1) | (c.read(N::CR0).map_err(device_error)? as u64 & 1);
-        Ok(())
-    }
-
-    fn run_bound(
+    fn prepare_entry(
         &mut self,
         ept: EptPointer,
         pending: Option<u8>,
         window: bool,
-    ) -> StarryResult<Exit> {
+    ) -> StarryResult<Option<u8>> {
         let c = self.cpu.vmx_controls_mut().ok_or(StarryError::BadState)?;
         if !self.configured {
             configure(c, &mut self.state.sregs)?;
@@ -260,7 +266,6 @@ impl Cpu {
             .map_err(device_error)?;
         c.write(N::IA32_SYSENTER_EIP, self.state.model.sysenter[2] as usize)
             .map_err(device_error)?;
-        const VALID: u32 = 1 << 31;
         const WINDOW: u32 = 1 << 2;
         let ready = self.state.interrupts_enabled()
             && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
@@ -282,7 +287,7 @@ impl Cpu {
         } else {
             c.write(
                 VmcsControl32::VMENTRY_INTERRUPTION_INFO_FIELD,
-                inject.map_or(0, |v| VALID | u32::from(v)),
+                inject.map_or(0, |v| INTERRUPTION_VALID | u32::from(v)),
             )
             .map_err(device_error)?;
         }
@@ -303,28 +308,10 @@ impl Cpu {
         g.r13 = r.r13;
         g.r14 = r.r14;
         g.r15 = r.r15;
-        // SAFETY: the bound machine owns its xstate and controls. EPT covers
-        // only MM-authorized RAM. Port, MSR, debug and external interrupt exits
-        // are armed; host xstate is restored by ax-cpu before Rust resumes.
-        let exit = unsafe { self.cpu.run() }.map_err(|e| {
-            warn!("KVM run: {e:?}");
-            Errno::EIO
-        })?;
-        let HardwareExit::Vmx(exit) = exit else {
-            return Err(Errno::EIO.into());
-        };
-        if exit.entry_failure {
-            let reason = self
-                .cpu
-                .vmx_controls_mut()
-                .ok_or(StarryError::BadState)?
-                .read(VmcsReadOnly32::EXIT_REASON)
-                .map_err(device_error)?;
-            return Ok(Exit::FailEntry(EntryFailure {
-                reason: reason as u64,
-                cpu: ax_percpu::this_cpu_id() as u32,
-            }));
-        }
+        Ok(inject)
+    }
+
+    fn read_stopped_state(&mut self, exit: &VmxExitInfo, injected: bool) -> StarryResult {
         let g = self.cpu.registers();
         let r = &mut self.state.regs;
         r.rax = g.rax;
@@ -345,17 +332,33 @@ impl Cpu {
         let c = self.cpu.vmx_controls_mut().ok_or(StarryError::BadState)?;
         self.state.model.started = true;
         r.rip = exit.guest_rip as u64;
-        r.rsp = c.read(N::RSP).map_err(device_error)? as u64;
-        r.rflags = c.read(N::RFLAGS).map_err(device_error)? as u64;
         // EPT faults while fetching the IDT or writing the stack leave
         // delivery unfinished. Keep the vector pending until it completes.
-        let interrupted = (inject.is_some() || self.pending_gp)
+        let interrupted = (injected || self.pending_gp)
             && c.read(VmcsReadOnly32::IDT_VECTORING_INFO)
                 .map_err(device_error)?
-                & VALID
+                & INTERRUPTION_VALID
                 != 0;
-        self.state.delivered = inject.is_some() && !interrupted;
+        self.state.delivered = injected && !interrupted;
         self.pending_gp &= interrupted;
+        r.rsp = c.read(N::RSP).map_err(device_error)? as u64;
+        r.rflags = c.read(N::RFLAGS).map_err(device_error)? as u64;
+        self.state.unblocked =
+            !self.pending_gp && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
+        sync_segments(c, &mut self.state.sregs, false)?;
+        self.state.sregs.gdt.base = c.read(N::GDTR_BASE).map_err(device_error)? as u64;
+        self.state.sregs.gdt.limit = c.read(D::GDTR_LIMIT).map_err(device_error)? as u16;
+        self.state.sregs.idt.base = c.read(N::IDTR_BASE).map_err(device_error)? as u64;
+        self.state.sregs.idt.limit = c.read(D::IDTR_LIMIT).map_err(device_error)? as u16;
+        self.state.sregs.cr3 = c.read(N::CR3).map_err(device_error)? as u64;
+        self.state.sregs.cr0 =
+            (self.state.sregs.cr0 & !1) | (c.read(N::CR0).map_err(device_error)? as u64 & 1);
+        Ok(())
+    }
+
+    fn decode_exit(&mut self, exit: VmxExitInfo, pending: Option<u8>) -> StarryResult<Exit> {
+        let c = self.cpu.vmx_controls_mut().ok_or(StarryError::BadState)?;
+        let r = &mut self.state.regs;
         let next = r.rip.wrapping_add(u64::from(exit.exit_instruction_length));
         Ok(match exit.exit_reason {
             Ok(VmxExitReason::Cpuid) => {
@@ -376,6 +379,7 @@ impl Cpu {
                     r.rip = next;
                 } else {
                     self.pending_gp = true;
+                    self.state.unblocked = false;
                 }
                 Exit::Nothing
             }
