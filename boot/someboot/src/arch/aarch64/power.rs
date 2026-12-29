@@ -131,7 +131,13 @@ pub(crate) fn cpu_on(
     Ok(())
 }
 
-pub(crate) fn cpu_off() -> smccc::psci::error::Error {
+/// Requests PSCI `CPU_OFF` for the calling secondary CPU.
+///
+/// # Safety
+/// Local interrupts must be masked on the calling CPU and runtime participation
+/// must have ended; on success, firmware takes ownership of this CPU and this
+/// function never returns.
+pub(crate) unsafe fn cpu_off() -> smccc::psci::error::Error {
     let Some(method) = *METHOD else {
         return smccc::psci::error::Error::NotSupported;
     };

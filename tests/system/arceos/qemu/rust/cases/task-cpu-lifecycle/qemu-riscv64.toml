@@ -12,7 +12,7 @@ args = [
 timeout = 120
 uefi = false
 to_bin = false
-fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ARCEOS_TEST_FAIL"]
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ARCEOS_PANIC_EMERGENCY", "ARCEOS_TEST_FAIL"]
 
 [[shell_check_steps]]
 success_regex = ["task_cpu_lifecycle: platform cpu_off/cpu_boot round-trip OK on CPU 4"]

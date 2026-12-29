@@ -1,3 +1,14 @@
+use crate::power::{CpuOffError, CpuPowerState};
+
+// RISC-V SBI HSM §9.3 hart state IDs.
+const SBI_HSM_STATE_STARTED: usize = 0;
+const SBI_HSM_STATE_STOPPED: usize = 1;
+const SBI_HSM_STATE_START_PENDING: usize = 2;
+const SBI_HSM_STATE_STOP_PENDING: usize = 3;
+const SBI_HSM_STATE_SUSPENDED: usize = 4;
+const SBI_HSM_STATE_SUSPEND_PENDING: usize = 5;
+const SBI_HSM_STATE_RESUME_PENDING: usize = 6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HartStartError {
     Failed(isize),
@@ -8,30 +19,13 @@ pub enum HartStartError {
     AlreadyStarted,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HartStopError {
-    Failed(isize),
-    NotSupported,
-    Denied,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HartStatus {
-    Started,
-    Stopped,
-    StartPending,
-    StopPending,
-    Suspended,
-    SuspendPending,
-    ResumePending,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HartStatusError {
-    Failed(isize),
-    NotSupported,
-    InvalidParam,
-    UnknownStatus(usize),
+fn map_sbi_cpu_off_error(error: usize) -> CpuOffError {
+    match error {
+        x if x == sbi_rt::SbiRet::not_supported().error => CpuOffError::NotSupported,
+        x if x == sbi_rt::SbiRet::invalid_param().error => CpuOffError::InvalidParameters,
+        x if x == sbi_rt::SbiRet::denied().error => CpuOffError::Denied,
+        other => CpuOffError::FirmwareError(other as isize),
+    }
 }
 
 pub fn hart_start(hartid: usize, start_addr: usize, opaque: usize) -> Result<(), HartStartError> {
@@ -56,7 +50,7 @@ pub fn hart_start(hartid: usize, start_addr: usize, opaque: usize) -> Result<(),
 /// # Safety
 /// Local supervisor interrupts must already be masked (`sstatus.SIE == 0`) and
 /// the calling hart must have withdrawn from all runtime participation.
-pub unsafe fn hart_stop() -> HartStopError {
+pub unsafe fn hart_stop() -> CpuOffError {
     let saved_sie: usize;
     // SAFETY: local interrupts are masked by caller precondition; clearing
     // `sie` suppresses pending local interrupt sources before entering SBI
@@ -78,32 +72,23 @@ pub unsafe fn hart_stop() -> HartStopError {
             options(nomem, nostack, preserves_flags),
         );
     }
-    match ret.error {
-        x if x == sbi_rt::SbiRet::not_supported().error => HartStopError::NotSupported,
-        x if x == sbi_rt::SbiRet::denied().error => HartStopError::Denied,
-        other => HartStopError::Failed(other as isize),
-    }
+    map_sbi_cpu_off_error(ret.error)
 }
 
-pub fn hart_get_status(hartid: usize) -> Result<HartStatus, HartStatusError> {
+pub fn hart_get_status(hartid: usize) -> Result<CpuPowerState, CpuOffError> {
     let ret = sbi_rt::hart_get_status(hartid);
     if ret.error == sbi_rt::SbiRet::success(0).error {
         return match ret.value {
-            0 => Ok(HartStatus::Started),
-            1 => Ok(HartStatus::Stopped),
-            2 => Ok(HartStatus::StartPending),
-            3 => Ok(HartStatus::StopPending),
-            4 => Ok(HartStatus::Suspended),
-            5 => Ok(HartStatus::SuspendPending),
-            6 => Ok(HartStatus::ResumePending),
-            other => Err(HartStatusError::UnknownStatus(other)),
+            SBI_HSM_STATE_STOPPED => Ok(CpuPowerState::Stopped),
+            SBI_HSM_STATE_STARTED | SBI_HSM_STATE_SUSPENDED => Ok(CpuPowerState::On),
+            SBI_HSM_STATE_START_PENDING
+            | SBI_HSM_STATE_STOP_PENDING
+            | SBI_HSM_STATE_SUSPEND_PENDING
+            | SBI_HSM_STATE_RESUME_PENDING => Ok(CpuPowerState::Transitioning),
+            other => Err(CpuOffError::FirmwareError(other as isize)),
         };
     }
-    match ret.error {
-        x if x == sbi_rt::SbiRet::not_supported().error => Err(HartStatusError::NotSupported),
-        x if x == sbi_rt::SbiRet::invalid_param().error => Err(HartStatusError::InvalidParam),
-        other => Err(HartStatusError::Failed(other as isize)),
-    }
+    Err(map_sbi_cpu_off_error(ret.error))
 }
 
 pub fn set_timer(stime_value: u64) -> Result<(), isize> {

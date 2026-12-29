@@ -29,7 +29,7 @@ struct SuitePlan {
 }
 
 #[derive(Debug, Serialize)]
-struct RunPlan {
+pub(in crate::test::normal::arceos) struct RunPlan {
     profile: String,
     build_identity: String,
     build_config: String,
@@ -37,9 +37,9 @@ struct RunPlan {
     cargo_features: Vec<String>,
     build_configuration: toml::Value,
     runtime_configuration: toml::Value,
-    runtime_checks: serde_json::Value,
+    pub(in crate::test::normal::arceos) runtime_checks: serde_json::Value,
     host_fixtures: Vec<&'static str>,
-    guest_cpus: usize,
+    pub(in crate::test::normal::arceos) guest_cpus: usize,
     tests: Vec<PlannedTest>,
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn print_plan(
     Ok(())
 }
 
-fn plan_run(
+pub(in crate::test::normal::arceos) fn plan_run(
     case: &ArceosQemuCase,
     arch: &str,
     target: &str,
@@ -163,10 +163,11 @@ fn plan_run(
         &build,
     ))?;
     let mut checks: ostool::run::qemu::QemuConfig = runtime.clone().try_into()?;
-    let guest_cpus = crate::execution::qemu::smp_from_qemu_arg(&checks)
-        .or(build_config.common.max_cpu_num)
-        .unwrap_or(1);
-    crate::execution::qemu::apply_smp_qemu_arg(&mut checks, Some(guest_cpus));
+    let guest_cpus = crate::execution::qemu::resolve_smp_qemu_arg(
+        &mut checks,
+        None,
+        build_config.common.max_cpu_num,
+    )?;
     apply_rust_qemu_feature_overrides(&mut checks, Some(profile));
     crate::execution::qemu::apply_timeout_scale(&mut checks);
     let mut host_fixtures = Vec::new();
@@ -362,5 +363,47 @@ category='example'
         )
         .unwrap();
         assert_eq!(explicit_smp.guest_cpus, 5);
+        assert_eq!(
+            explicit_smp.runtime_checks["args"],
+            serde_json::json!(["-smp", "5"])
+        );
+
+        let topology = "cpus=4,sockets=2,cores=2,threads=1";
+        fs::write(
+            &case.case.qemu_config_path,
+            format!("args = ['-smp', '{topology}']\nuefi = false\nfail_regex = []\ntimeout = 1\n"),
+        )
+        .unwrap();
+        let topology_smp = plan_run(
+            &case,
+            "riscv64",
+            "target",
+            &graph,
+            &catalog,
+            &["smp".into()],
+        )
+        .unwrap();
+        assert_eq!(topology_smp.guest_cpus, 4);
+        assert_eq!(
+            topology_smp.runtime_checks["args"],
+            serde_json::json!(["-smp", topology])
+        );
+
+        fs::write(
+            &case.case.qemu_config_path,
+            "args = ['-smp', 'sockets=2,cores=2']\nuefi = false\nfail_regex = []\ntimeout = 1\n",
+        )
+        .unwrap();
+        assert!(
+            plan_run(
+                &case,
+                "riscv64",
+                "target",
+                &graph,
+                &catalog,
+                &["smp".into()],
+            )
+            .is_err()
+        );
     }
 }

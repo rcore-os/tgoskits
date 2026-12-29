@@ -1,7 +1,76 @@
 mod discovery;
 mod rendering;
 
-use super::{BuildConfigRef, prepare_case_build_groups};
+use ostool::run::qemu::QemuConfig;
+
+use super::{BuildConfigRef, prepare_case_build_groups, resolve_smp_qemu_arg};
+
+#[test]
+fn resolve_smp_qemu_arg_handles_overrides_topologies_fallbacks_and_errors() {
+    fn qemu_with_args(args: &[&str]) -> QemuConfig {
+        QemuConfig {
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            ..QemuConfig::default()
+        }
+    }
+
+    // Explicit CLI override replaces even a full topology argument.
+    let mut cli_override = qemu_with_args(&["-m", "256M", "-smp", "cpus=4,sockets=2,cores=2"]);
+    assert_eq!(
+        resolve_smp_qemu_arg(&mut cli_override, Some(3), Some(4)).unwrap(),
+        3
+    );
+    assert_eq!(cli_override.args, vec!["-m", "256M", "-smp", "3"]);
+
+    // Plain numeric `-smp 5` overrides build `max_cpu_num = 4`.
+    let mut plain_toml = qemu_with_args(&["-smp", "5"]);
+    assert_eq!(
+        resolve_smp_qemu_arg(&mut plain_toml, None, Some(4)).unwrap(),
+        5
+    );
+    assert_eq!(plain_toml.args, vec!["-smp", "5"]);
+
+    // Full QEMU topology argument is preserved verbatim while reporting guest_cpus.
+    let topology = "cpus=4,sockets=2,cores=2,threads=1";
+    let mut topology_toml = qemu_with_args(&["-m", "256M", "-smp", topology]);
+    assert_eq!(
+        resolve_smp_qemu_arg(&mut topology_toml, None, Some(8)).unwrap(),
+        4
+    );
+    assert_eq!(topology_toml.args, vec!["-m", "256M", "-smp", topology]);
+
+    // Missing `-smp` falls back to `max_cpu_num`, then default 1.
+    let mut fallback_max = qemu_with_args(&["-m", "256M"]);
+    assert_eq!(
+        resolve_smp_qemu_arg(&mut fallback_max, None, Some(4)).unwrap(),
+        4
+    );
+    assert_eq!(fallback_max.args, vec!["-m", "256M", "-smp", "4"]);
+
+    let mut fallback_default = qemu_with_args(&["-m", "256M"]);
+    assert_eq!(
+        resolve_smp_qemu_arg(&mut fallback_default, None, None).unwrap(),
+        1
+    );
+    assert_eq!(fallback_default.args, vec!["-m", "256M", "-smp", "1"]);
+
+    // Unparseable, duplicate, or valueless `-smp` fails explicitly without overwriting args.
+    for invalid_args in [
+        vec!["-smp", "sockets=2,cores=2"],
+        vec!["-smp", "invalid"],
+        vec!["-smp", "0"],
+        vec!["-smp"],
+        vec!["-smp", "2", "-smp", "5"],
+    ] {
+        let mut invalid = qemu_with_args(&invalid_args);
+        let original = invalid.args.clone();
+        assert!(
+            resolve_smp_qemu_arg(&mut invalid, None, Some(4)).is_err(),
+            "expected invalid `-smp` {invalid_args:?} to fail"
+        );
+        assert_eq!(invalid.args, original);
+    }
+}
 
 #[test]
 fn prepare_build_groups_reuses_equal_cargo_identity_across_runtime_configs() {

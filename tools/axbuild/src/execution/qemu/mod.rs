@@ -32,7 +32,7 @@ mod types;
 
 pub(crate) use boot::{
     HostCpuAffinityGuard, apply_smp_qemu_arg, apply_timeout_scale, qemu_timeout_summary,
-    scaled_timeout_secs, smp_from_qemu_arg,
+    resolve_smp_qemu_arg, scaled_timeout_secs, smp_from_qemu_arg,
 };
 pub(crate) use config::{
     load_qemu_case_fields_with_write_policy, load_qemu_case_host_http_server,

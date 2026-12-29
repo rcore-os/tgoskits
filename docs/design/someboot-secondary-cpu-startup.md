@@ -154,9 +154,9 @@ secondary 的公共启动路径先完成 `per_cpu_trap_init(false)` 并读取自
 - LoongArch：boot argument mailbox 和 boot IPI；
 - x86_64：共享 trampoline 准备、INIT assert/deassert 和两次 SIPI。
 
-支持固件次核下电的架构额外实现包内能力 trait `CpuOffArch: ArchTrait`（`boot/someboot/src/lib.rs`），由 `boot/someboot/src/power.rs` 通过唯一 `cfg_select!` 装配点分发给 `cpu_off_current()` 与 `secondary_cpu_power_state()`：
+支持固件次核下电的架构额外实现包内能力 trait `CpuOffArch: ArchTrait`，与内部分发适配一起收敛在 `boot/someboot/src/power.rs` 的唯一 `cfg_select!` 装配点内，由 `cpu_off_current()` 与 `secondary_cpu_power_state()` 统一完成参数、中断与元数据校验后分发：
 
-- AArch64：PSCI `CPU_OFF` 与 `affinity_info(..., LowestAffinityLevel::All)`；若固件意外返回成功则映射为错误。`somehal` 的 GICv3 `CpuInterfaceSlot::init_or_reinit` 允许停核后的次核在重新拉起时复用自身槽位重新初始化硬件接口。
+- AArch64：PSCI `CPU_OFF` 与 `affinity_info(..., LowestAffinityLevel::All)`；若固件意外返回成功则映射为错误。`somehal` 的 GICv3 `CpuInterfaceSlot::init_or_reinit` 允许停核后的次核在重新拉起时复用自身槽位重新初始化硬件接口；初始化或重初始化失败会立即 panic，避免静默继续执行。
 - RISC-V 64：SBI HSM `hart_stop`（调用前保存并清零 `sie`，若固件拒绝返回错误则恢复 `sie`）与 `hart_get_status`。
 - x86_64 / LoongArch64：不实现 `CpuOffArch`，不提供伪实现，入口统一返回 `CpuOffError::NotSupported`。
 
@@ -195,7 +195,7 @@ somehal 的放行先于 OS online 初始化。`axruntime` 的 `ENTERED_CPUS` 继
 
 - x86 单元测试验证 SIPI base 为 `0x600` 且不含 level-assert 位；旧 `0x4600` 必然失败。
 - x86 单元测试验证 BSP/AP 共用的 CR0 状态精确为 `0x8005_0033`；`bugfix-ap-cow-write-protect` 动态枚举允许 CPU，把 fork 后的 COW `read()` 写入逐一固定到每个 CPU，校验实际 CPU，并要求父页保持不变。测试另外覆盖 `mprotect(PROT_READ)` 目的页返回 `EFAULT`，但只把它作为 user-memory 权限校验，不作为 WP 的硬件证明；SMP 配置没有 secondary CPU 时直接失败，避免 AP 覆盖被静默跳过。
-- 状态机单元测试验证查询 `ALIVE` 不会 release，只有报告 `ALIVE` 的同一 `CpuBootSync` 可以 release，并覆盖非法顺序、未发布 CPU、停核回收与二次拉起、固件拒停回滚、`KICKED`/`ALIVE` 期间不误报 `Stopped`，以及 `stale_stopped_query_cannot_reclaim_next_stop_generation` 覆盖的并发查询 ABA 交错（第 1 轮旧 `Stopped` 样本不能回收第 2 轮 `STOPPING`、不放行 `prepare_kick()`，且第 2 轮固件拒停可正常回滚）。
+- 状态机与停核前置检查单元测试验证查询 `ALIVE` 不会 release，只有报告 `ALIVE` 的同一 `CpuBootSync` 可以 release，覆盖非法顺序、未发布 CPU、`stop_current_cpu_with` 复用生产检查顺序（开中断时惰性拒绝 `IrqsEnabled` 不触碰 CPU 查询、未知或未发布 CPU 返回 `InvalidParameters`、主核 0 返回 `PrimaryCpuNotAllowed`、非法阶段不进入固件、固件拒停按同代次原子回滚）、停核回收与二次拉起、`KICKED`/`ALIVE` 期间不误报 `Stopped`，以及 `stale_stopped_query_cannot_reclaim_next_stop_generation` 覆盖的并发查询 ABA 交错（第 1 轮旧 `Stopped` 样本不能回收第 2 轮 `STOPPING`、不放行 `prepare_kick()`，且第 2 轮固件拒停可正常回滚）。
 - owner 单元测试验证第二次 start 立即失败、错误 CPU 不能释放 owner、只有显式匹配 release 后下一个 CPU 才能获取 transport。
 - 项目标准库测试覆盖 somehal 的握手与停核回收以及 someboot 的布局。`cargo xtask clippy --package someboot`、`cargo xtask clippy --package somehal` 和 `cargo xtask clippy --package axplat-dyn` 各自展开软件包功能与目标组合。
-- 四架构 ArceOS `task-ipi` QEMU 用例承接原 `task-smp-online`，逐CPU执行普通任务并核对每个远端硬调用应答，验证实际secondary handoff后运行时可调度及IPI就绪；四架构 `task-cpu-lifecycle` 校验越界 CPU、`IrqsEnabled` 与主核 0 守卫以及不支持架构的 `NotSupported`，并在 AArch64 与 RISC-V 64 上以 `-smp 5`、`max_cpu_num = 4` 对多余硬件核 CPU 4 完成两轮 `cpu_boot -> cpu_off_current -> Stopped` 真实固件往返；somehal 的到达、放行与带代次回收状态转换仍由其状态机测试负责。
+- 四架构 ArceOS `task-ipi` QEMU 用例承接原 `task-smp-online`，逐CPU执行普通任务并核对每个远端硬调用应答，验证实际secondary handoff后运行时可调度及IPI就绪；四架构 `task-cpu-lifecycle` 校验安全状态查询（越界 CPU 返回 `InvalidCpu`、不支持架构返回 `NotSupported`），并在 AArch64（保留 GICv2 覆盖并补测 GICv3 重入路径）与 RISC-V 64 上以 `-smp 5`、`max_cpu_num = 4` 对多余硬件核 CPU 4 完成两轮 `cpu_boot -> cpu_off_current -> Stopped` 真实固件往返；`cpu_off_current()` 的负向前置检查与状态转换由 `somehal` 宿主单元测试负责，不违反 `unsafe` 契约在运行中的主核上触发。

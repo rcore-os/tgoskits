@@ -571,41 +571,12 @@ fn exclusive_donor_keeps_its_lease() {
 
 fn platform_cpu_off_round_trip() {
     use ax_plat::power::CpuOffError;
-    use ax_std::os::arceos::task::{
-        sched::{CpuId, CpuSet},
-        thread::current,
-    };
-
-    let original = current::current_thread_handle()
-        .unwrap()
-        .affinity()
-        .unwrap();
-    let mut primary = CpuSet::empty(ax_percpu::cpu_num());
-    primary.insert(CpuId::new(0));
-    current::set_current_thread_affinity(primary).unwrap();
 
     assert_eq!(
         ax_plat::power::cpu_power_state(usize::MAX),
         Err(CpuOffError::InvalidCpu),
         "out-of-range logical CPU must be rejected"
     );
-    // SAFETY: local IRQs are enabled here, so cpu_off_current must reject the
-    // call before touching firmware or lifecycle state.
-    assert_eq!(
-        unsafe { ax_plat::power::cpu_off_current() },
-        CpuOffError::IrqsEnabled,
-        "cpu_off_current must reject calls with local IRQs enabled"
-    );
-    {
-        let _irq = ax_std::os::arceos::guard::PreemptIrqSaveGuard::new();
-        // SAFETY: this thread is pinned to primary CPU 0 with local IRQs
-        // masked, so cpu_off_current must reject CPU 0 before firmware entry.
-        assert_eq!(
-            unsafe { ax_plat::power::cpu_off_current() },
-            CpuOffError::PrimaryCpuNotAllowed,
-            "cpu_off_current must refuse to power off the primary CPU"
-        );
-    }
 
     #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     {
@@ -660,6 +631,4 @@ fn platform_cpu_off_round_trip() {
         }
         println!("task_cpu_lifecycle: platform cpu_off/cpu_boot round-trip OK on CPU {spare_cpu}");
     }
-
-    current::set_current_thread_affinity(original).unwrap();
 }

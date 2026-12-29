@@ -140,7 +140,7 @@ pub(crate) fn load_catalog(root: &Path) -> anyhow::Result<SuiteCatalog> {
     )
 }
 
-pub(super) fn parse_catalog(source: &str) -> anyhow::Result<SuiteCatalog> {
+pub(in crate::test::normal::arceos) fn parse_catalog(source: &str) -> anyhow::Result<SuiteCatalog> {
     let mut declaration: SuiteDeclaration =
         toml::from_str(source).context("invalid ordered suite metadata")?;
     if declaration.schema_version != 3 || declaration.run_order.is_empty() {

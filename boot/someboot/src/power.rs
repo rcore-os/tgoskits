@@ -171,6 +171,50 @@ pub enum CpuOffError {
     FirmwareError(isize),
 }
 
+cfg_select! {
+    any(target_arch = "aarch64", target_arch = "riscv64") => {
+        /// Firmware-backed per-CPU power-off and stopped-state query capability.
+        ///
+        /// Implemented only by architectures whose platform firmware provides
+        /// self-stop and hardware power-state inspection (RISC-V SBI HSM and
+        /// AArch64 PSCI). Architectures without this capability do not implement
+        /// this trait.
+        pub(crate) trait CpuOffArch: ArchTrait {
+            /// Powers off the calling CPU through platform firmware.
+            ///
+            /// Never returns on success. Returns an error only if firmware
+            /// rejects the request.
+            ///
+            /// # Safety
+            /// Local interrupts must be masked on the calling CPU, runtime
+            /// participation (scheduler, IRQ, timer, TLB) must have ended, and
+            /// no live stack frames may expect execution to continue.
+            unsafe fn cpu_off_current() -> CpuOffError;
+
+            /// Queries the firmware-reported power state of hardware CPU `hartid`.
+            fn cpu_power_state(hartid: usize) -> Result<CpuPowerState, CpuOffError>;
+        }
+
+        unsafe fn arch_cpu_off_current() -> CpuOffError {
+            // SAFETY: caller upholds `cpu_off_current` preconditions.
+            unsafe { <Arch as CpuOffArch>::cpu_off_current() }
+        }
+
+        fn arch_cpu_power_state(hartid: usize) -> Result<CpuPowerState, CpuOffError> {
+            <Arch as CpuOffArch>::cpu_power_state(hartid)
+        }
+    }
+    _ => {
+        unsafe fn arch_cpu_off_current() -> CpuOffError {
+            CpuOffError::NotSupported
+        }
+
+        fn arch_cpu_power_state(_hartid: usize) -> Result<CpuPowerState, CpuOffError> {
+            Err(CpuOffError::NotSupported)
+        }
+    }
+}
+
 /// Requests platform firmware to power off the calling CPU.
 ///
 /// On success, firmware takes ownership of this CPU and this function never
@@ -185,26 +229,16 @@ pub unsafe fn cpu_off_current() -> CpuOffError {
     if ax_cpu::interrupt::irqs_enabled() {
         return CpuOffError::IrqsEnabled;
     }
-    cfg_select! {
-        any(target_arch = "aarch64", target_arch = "riscv64") => {
-            // SAFETY: local interrupts were verified masked above, and the
-            // caller guarantees all runtime participation has ended.
-            unsafe { <Arch as crate::CpuOffArch>::cpu_off_current() }
-        }
-        _ => CpuOffError::NotSupported,
-    }
+    // SAFETY: local interrupts were verified masked above, and the caller
+    // guarantees all runtime participation has ended.
+    unsafe { arch_cpu_off_current() }
 }
 
 /// Queries the firmware-reported power state of logical CPU `cpu_idx`.
 pub fn secondary_cpu_power_state(cpu_idx: usize) -> Result<CpuPowerState, CpuOffError> {
-    let meta = crate::smp::cpu_meta(cpu_idx).ok_or(CpuOffError::InvalidParameters)?;
-    cfg_select! {
-        any(target_arch = "aarch64", target_arch = "riscv64") => {
-            <Arch as crate::CpuOffArch>::cpu_power_state(meta.cpu_id)
-        }
-        _ => {
-            let _ = meta;
-            Err(CpuOffError::NotSupported)
-        }
-    }
+    let target = crate::smp::runtime_cpu_target(cpu_idx).map_err(|error| match error {
+        crate::smp::RuntimeCpuTargetError::Missing
+        | crate::smp::RuntimeCpuTargetError::IndexMismatch => CpuOffError::InvalidParameters,
+    })?;
+    arch_cpu_power_state(target.hardware_id())
 }

@@ -32,10 +32,10 @@ pub use paging::Entry;
 pub(crate) use paging::visit_boot_mappings;
 
 use crate::{
-    ArchTrait, CpuOffArch, SystimerArch,
+    ArchTrait, SystimerArch,
     arch::{addrspace::PAGE_OFFSET, trap::trap_addr},
     mem::PageTableInfo,
-    power::{CpuOffError, CpuPowerState},
+    power::{CpuOffArch, CpuOffError, CpuPowerState},
     timer::{self, ArchTimerMode},
 };
 
@@ -264,7 +264,9 @@ impl SystimerArch for Arch {
 
 impl CpuOffArch for Arch {
     unsafe fn cpu_off_current() -> CpuOffError {
-        map_psci_cpu_off_error(power::cpu_off())
+        // SAFETY: caller upholds the CpuOffArch precondition that local
+        // interrupts are masked and runtime participation has ended.
+        map_psci_cpu_off_error(unsafe { power::cpu_off() })
     }
 
     fn cpu_power_state(hartid: usize) -> Result<CpuPowerState, CpuOffError> {

@@ -22,10 +22,10 @@ pub(crate) use paging::visit_boot_mappings;
 pub use relocate::apply as relocate;
 
 use crate::{
-    ArchTrait, CpuOffArch, DCacheOp, SystimerArch,
+    ArchTrait, DCacheOp, SystimerArch,
     boot_cell::BootCell,
     mem::{PageTableInfo, mmu},
-    power::{CpuOffError, CpuOnError, CpuPowerState},
+    power::{CpuOffArch, CpuOffError, CpuOnError, CpuPowerState},
 };
 
 const DEFAULT_TIMEBASE_FREQ: usize = 10_000_000;
@@ -221,30 +221,11 @@ impl CpuOffArch for Arch {
     unsafe fn cpu_off_current() -> CpuOffError {
         // SAFETY: caller upholds the CpuOffArch precondition that local
         // supervisor interrupts are masked and runtime participation ended.
-        match unsafe { sbi::hart_stop() } {
-            sbi::HartStopError::NotSupported => CpuOffError::NotSupported,
-            sbi::HartStopError::Denied => CpuOffError::Denied,
-            sbi::HartStopError::Failed(code) => CpuOffError::FirmwareError(code),
-        }
+        unsafe { sbi::hart_stop() }
     }
 
     fn cpu_power_state(hartid: usize) -> Result<CpuPowerState, CpuOffError> {
-        match sbi::hart_get_status(hartid) {
-            Ok(sbi::HartStatus::Stopped) => Ok(CpuPowerState::Stopped),
-            Ok(sbi::HartStatus::Started | sbi::HartStatus::Suspended) => Ok(CpuPowerState::On),
-            Ok(
-                sbi::HartStatus::StartPending
-                | sbi::HartStatus::StopPending
-                | sbi::HartStatus::SuspendPending
-                | sbi::HartStatus::ResumePending,
-            ) => Ok(CpuPowerState::Transitioning),
-            Err(sbi::HartStatusError::NotSupported) => Err(CpuOffError::NotSupported),
-            Err(sbi::HartStatusError::InvalidParam) => Err(CpuOffError::InvalidParameters),
-            Err(sbi::HartStatusError::Failed(code)) => Err(CpuOffError::FirmwareError(code)),
-            Err(sbi::HartStatusError::UnknownStatus(raw)) => {
-                Err(CpuOffError::FirmwareError(raw as isize))
-            }
-        }
+        sbi::hart_get_status(hartid)
     }
 }
 

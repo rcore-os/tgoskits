@@ -200,24 +200,37 @@ pub enum SecondaryCpuStartupStatus {
 /// live stack frames or drop guards on this CPU may expect execution to
 /// continue after firmware accepts the stop request.
 pub unsafe fn stop_current_cpu() -> CpuOffError {
-    if ax_cpu::interrupt::irqs_enabled() {
+    // SAFETY: `stop_current_cpu_with` only invokes the firmware callback after
+    // verifying local interrupts are masked, resolving a non-primary CPU, and
+    // transitioning its `CpuBootSync` from `SHOULD_ONLINE` to `STOPPING`; the
+    // caller guarantees runtime participation on this CPU has ended.
+    stop_current_cpu_with(
+        ax_cpu::interrupt::irqs_enabled(),
+        crate::cpu::current_cpu_idx,
+        cpu_boot_sync,
+        || unsafe { someboot::power::cpu_off_current() },
+    )
+}
+
+fn stop_current_cpu_with<'a>(
+    irqs_enabled: bool,
+    current_cpu_idx: impl FnOnce() -> Option<usize>,
+    boot_sync_for: impl FnOnce(usize) -> Option<&'a CpuBootSync>,
+    firmware_stop: impl FnOnce() -> CpuOffError,
+) -> CpuOffError {
+    if irqs_enabled {
         return CpuOffError::IrqsEnabled;
     }
-    let Some(cpu_idx) = crate::setup::kernel()
-        .current_cpu_idx()
-        .or_else(someboot::smp::try_early_cpu_idx)
-    else {
+    let Some(cpu_idx) = current_cpu_idx() else {
         return CpuOffError::InvalidParameters;
     };
     if cpu_idx == 0 {
         return CpuOffError::PrimaryCpuNotAllowed;
     }
-    let Some(sync) = cpu_boot_sync(cpu_idx) else {
+    let Some(sync) = boot_sync_for(cpu_idx) else {
         return CpuOffError::InvalidParameters;
     };
-    // SAFETY: local interrupts were verified masked above, cpu_idx != 0, and
-    // the caller guarantees runtime participation on this CPU has ended.
-    stop_cpu_with(sync, || unsafe { someboot::power::cpu_off_current() })
+    stop_cpu_with(sync, firmware_stop)
 }
 
 /// Queries the firmware-reported hardware power state of logical CPU `cpu_idx`.
@@ -727,6 +740,100 @@ mod tests {
         sync.report_alive().unwrap();
         sync.release_alive().unwrap();
         assert_eq!(sync.state(), CPU_BOOT_SHOULD_ONLINE);
+    }
+
+    #[test]
+    fn stop_preconditions_reject_enabled_irqs_before_querying_cpu() {
+        assert_eq!(
+            stop_current_cpu_with(
+                true,
+                || panic!("current CPU index must not be queried while IRQs are enabled"),
+                |_| panic!("boot sync must not be looked up while IRQs are enabled"),
+                || panic!("firmware stop must not run while IRQs are enabled"),
+            ),
+            CpuOffError::IrqsEnabled
+        );
+    }
+
+    #[test]
+    fn stop_preconditions_reject_primary_and_invalid_cpu_indices() {
+        assert_eq!(
+            stop_current_cpu_with(
+                false,
+                || None,
+                |_| panic!("boot sync must not be looked up when current CPU is unknown"),
+                || panic!("firmware stop must not run when current CPU is unknown"),
+            ),
+            CpuOffError::InvalidParameters
+        );
+
+        assert_eq!(
+            stop_current_cpu_with(
+                false,
+                || Some(0),
+                |_| panic!("boot sync must not be looked up for primary CPU 0"),
+                || panic!("firmware stop must not run for primary CPU 0"),
+            ),
+            CpuOffError::PrimaryCpuNotAllowed
+        );
+
+        assert_eq!(
+            stop_current_cpu_with(
+                false,
+                || Some(usize::MAX),
+                |idx| {
+                    assert_eq!(idx, usize::MAX);
+                    None
+                },
+                || panic!("firmware stop must not run when boot sync slot is missing"),
+            ),
+            CpuOffError::InvalidParameters
+        );
+    }
+
+    #[test]
+    fn stop_entry_rejects_invalid_phase_and_rolls_back_same_generation_on_denial() {
+        let sync = CpuBootSync::new();
+
+        assert_eq!(
+            stop_current_cpu_with(
+                false,
+                || Some(1),
+                |idx| {
+                    assert_eq!(idx, 1);
+                    Some(&sync)
+                },
+                || panic!("firmware stop must not run from DEAD"),
+            ),
+            CpuOffError::InvalidState
+        );
+        assert_eq!(sync.state(), CPU_BOOT_DEAD);
+
+        sync.prepare_kick().unwrap();
+        sync.report_alive().unwrap();
+        sync.release_alive().unwrap();
+        let before = sync.snapshot();
+
+        assert_eq!(
+            stop_current_cpu_with(
+                false,
+                || Some(1),
+                |idx| {
+                    assert_eq!(idx, 1);
+                    Some(&sync)
+                },
+                || {
+                    let stopping = sync.snapshot();
+                    assert_eq!(stopping.phase(), CPU_BOOT_STOPPING);
+                    assert_eq!(stopping.generation(), before.generation() + 1);
+                    CpuOffError::Denied
+                },
+            ),
+            CpuOffError::Denied
+        );
+        let after = sync.snapshot();
+        assert_eq!(after.phase(), CPU_BOOT_SHOULD_ONLINE);
+        assert_eq!(after.generation(), before.generation() + 1);
     }
 
     #[test]
