@@ -14,6 +14,7 @@ mod aarch64_board;
 mod aarch64_direct;
 mod aarch64_qemu;
 mod esp_qemu;
+pub(crate) mod serial;
 mod v7_client;
 
 pub(crate) const AXLOADER_PACKAGE: &str = "axloader";

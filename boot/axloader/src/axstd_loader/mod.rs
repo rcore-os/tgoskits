@@ -9,6 +9,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     println,
     string::String,
+    time::{Duration, Instant},
 };
 
 use axloader::{
@@ -16,7 +17,8 @@ use axloader::{
     http_control::MAX_IMAGE_BYTES,
     http_session::{
         BodyReadError, BootBackend, BootController, ControllerConfig, OtaBackend, RequestIo,
-        SessionAction, format_http_response, hex_encode, read_and_handle_request,
+        SessionAction, format_http_response, format_serial_beacon_frame, hex_encode,
+        read_and_handle_request,
     },
 };
 use httpboot_protocol::{
@@ -25,6 +27,9 @@ use httpboot_protocol::{
 };
 use sha2::{Digest, Sha256};
 
+const BEACON_INTERVAL: Duration = Duration::from_millis(250);
+const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(2);
+const ACCEPT_RETRY: Duration = Duration::from_millis(20);
 const HTTP_PORT: u16 = 2999;
 const DISCOVERY_PORT: u16 = 2998;
 const MAX_UDP_ANNOUNCEMENT_BYTES: usize = 1400;
@@ -183,7 +188,7 @@ fn bootstrap_loong() -> (Interface, BootController, ota::LaOta) {
 
     let interface = select_interface().unwrap_or_else(|error| panic!("network_ready: {error}"));
     let epoch = efi_boot_epoch(interface.mac, ota.boot_identity(current_digest));
-    let controller = new_controller(epoch, interface);
+    let controller = new_controller(epoch.clone(), epoch, interface);
     (interface, controller, ota)
 }
 
@@ -218,11 +223,16 @@ pub fn run() {
         .unwrap_or_else(|error| fetch::fail_closed(error));
     let interface = select_interface().unwrap_or_else(|error| panic!("network_ready: {error}"));
     let execution = match fetch_digest {
-        Some(expected_sha256) => fetch::run_pull(&expected_sha256, &mut Arm64Backend)
-            .unwrap_or_else(|error| fetch::fail_closed(&error)),
+        Some(expected_sha256) => {
+            let seed = ax_plat::boot::bootargs()
+                .and_then(axloader::http_session::parse_axloader_seed)
+                .unwrap_or_else(|| fetch::fail_closed("missing or invalid axloader.seed"));
+            fetch::run_pull(&expected_sha256, &hex_encode(&seed), &mut Arm64Backend)
+                .unwrap_or_else(|error| fetch::fail_closed(&error))
+        }
         None => {
-            let epoch = direct_boot_epoch(interface.mac);
-            let controller = new_controller(epoch, interface);
+            let (epoch, serial_id) = direct_boot_identities(interface.mac);
+            let controller = new_controller(epoch, serial_id, interface);
             match serve(&interface, controller, Arm64Backend, None) {
                 ServerExit::Reset => panic!("ota_reset_unavailable"),
                 ServerExit::Boot(execution) => execution,
@@ -248,11 +258,34 @@ fn serve<B: BootBackend>(
     mut ota: Option<&mut dyn OtaBackend>,
 ) -> ServerExit<B::Execution> {
     let listener = bind_listener(interface, &controller);
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking loader listener");
+    let mut beacon_at: Option<Instant> = None;
+    let mut announce_at = beacon_at;
     loop {
-        emit_beacon_and_announce(interface, &controller);
-        let (mut stream, _) = listener
-            .accept()
-            .unwrap_or_else(|error| panic!("loader_accept: {error}"));
+        // Only the listener is nonblocking. The accepted stream still uses
+        // the same blocking request/response contract on both frontends.
+        if beacon_at.is_none_or(|last| last.elapsed() >= BEACON_INTERVAL) {
+            if let Some(id) = controller.serial_beacon_id() {
+                let _ = emit_serial_beacon(id);
+            }
+            beacon_at = Some(Instant::now());
+        }
+        if announce_at.is_none_or(|last| last.elapsed() >= ANNOUNCE_INTERVAL) {
+            announce_status(interface, controller.epoch(), controller.serial());
+            announce_at = Some(Instant::now());
+        }
+        let (mut stream, _) = match listener.accept() {
+            Ok(connection) => connection,
+            Err(std::StdError::Api(error))
+                if std::io::Error::from(error) == std::io::Error::WouldBlock =>
+            {
+                std::thread::sleep(ACCEPT_RETRY);
+                continue;
+            }
+            Err(error) => panic!("loader_accept: {error}"),
+        };
         match handle_connection(
             &mut stream,
             &mut backend,
@@ -290,8 +323,7 @@ struct Interface {
     broadcast: Ipv4Addr,
 }
 
-fn new_controller(epoch: String, interface: Interface) -> BootController {
-    let serial_id = epoch.clone();
+fn new_controller(epoch: String, serial_id: String, interface: Interface) -> BootController {
     let parameters = active_serial_parameters();
     BootController::new(ControllerConfig {
         epoch,
@@ -357,11 +389,13 @@ fn bind_listener(interface: &Interface, controller: &BootController) -> TcpListe
     listener
 }
 
-fn emit_beacon_and_announce(interface: &Interface, controller: &BootController) {
-    if let Some(serial_id) = controller.serial_beacon_id() {
-        println!("AXLOADER-SERIAL/1 {serial_id}");
-    }
-    announce(interface, controller.epoch(), controller.serial_ready());
+fn emit_serial_beacon(id: &str) -> Result<(), &'static str> {
+    let frame = format_serial_beacon_frame(id).map_err(|_| "invalid serial ID")?;
+    let output = ax_runtime::console::output().map_err(|_| "console output unavailable")?;
+    output
+        .write_all(&frame)
+        .map_err(|_| "serial beacon write failed")?;
+    output.drain().map_err(|_| "serial beacon drain failed")
 }
 
 #[cfg(feature = "arceos-efi")]
@@ -429,7 +463,7 @@ fn ipv4_from_interface(info: &ax_net::InterfaceInfo) -> (Option<Ipv4Addr>, Ipv4A
     (Some(ip), broadcast)
 }
 
-fn announce(interface: &Interface, epoch: &str, serial_ready: bool) {
+fn announce_status(interface: &Interface, epoch: &str, serial: &LoaderSerialStatus) {
     #[cfg(feature = "arceos-direct")]
     let Some(bind_ip) = interface.ip else {
         return;
@@ -447,8 +481,8 @@ fn announce(interface: &Interface, epoch: &str, serial_ready: bool) {
         loader_version: env!("CARGO_PKG_VERSION").into(),
         boot_epoch: epoch.into(),
         http_port: HTTP_PORT,
-        serial_id: Some(epoch.into()),
-        serial_ready,
+        serial_id: Some(serial.serial_id.clone()),
+        serial_ready: serial.ready,
     }) else {
         return;
     };
@@ -477,21 +511,30 @@ fn efi_boot_epoch(mac: MacAddress, fallback_identity: [u8; 32]) -> String {
 }
 
 #[cfg(feature = "arceos-direct")]
-fn direct_boot_epoch(mac: MacAddress) -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"axloader-direct-boot-v1");
-    hash.update(mac.octets());
-    if let Some(entropy) = ax_plat::boot::boot_entropy() {
-        hash.update(entropy);
-    } else {
-        let seed = ax_plat::boot::bootargs()
+fn direct_boot_identities(mac: MacAddress) -> (String, String) {
+    let entropy = ax_plat::boot::boot_entropy();
+    let seed = entropy.is_none().then(|| {
+        ax_plat::boot::bootargs()
             .and_then(axloader::http_session::parse_axloader_seed)
             .unwrap_or_else(|| {
                 panic!("boot_epoch: missing boot entropy and valid axloader.seed=<32 hex chars>")
-            });
-        hash.update(seed);
-    }
-    hex_encode(&hash.finalize()[..16])
+            })
+    });
+    let derive = |domain: &[u8]| {
+        let mut hash = Sha256::new();
+        hash.update(domain);
+        hash.update(mac.octets());
+        if let Some(entropy) = entropy.as_ref() {
+            hash.update(entropy);
+        } else if let Some(seed) = seed.as_ref() {
+            hash.update(seed);
+        }
+        hex_encode(&hash.finalize()[..16])
+    };
+    (
+        derive(b"axloader-direct-boot-v1"),
+        derive(b"axloader-direct-serial-v1"),
+    )
 }
 
 struct AxstdIo<'a>(&'a mut TcpStream);
@@ -532,12 +575,43 @@ fn active_serial_parameters() -> Option<SerialParameters> {
     let baud_rate = runtime
         .startup_baudrate()
         .map_or(runtime.info().initial_baudrate, core::num::NonZeroU32::get);
-    // The remaining fields use the protocol's 8N1/no-flow-control default.
-    let baud_rate = u64::from(baud_rate);
-    (baud_rate != 0).then(|| SerialParameters {
-        baud_rate,
+    // A bare -kernel launch can inherit an unprogrammed UART. Advertise
+    // a requested rate only after the active driver has applied it.
+    #[cfg(feature = "arceos-direct")]
+    let baud_rate = if baud_rate == 0 {
+        configure_uninitialized_uart()?
+    } else {
+        baud_rate
+    };
+    let parameters = SerialParameters {
+        baud_rate: u64::from(baud_rate),
         ..SerialParameters::default()
-    })
+    };
+    parameters.validate().ok().map(|()| parameters)
+}
+
+#[cfg(feature = "arceos-direct")]
+fn configure_uninitialized_uart() -> Option<u32> {
+    use ax_runtime::serial::{Config, DataBits, Parity, StopBits};
+
+    let mut rates = ax_plat::boot::bootargs()?
+        .split_ascii_whitespace()
+        .take_while(|arg| *arg != "--")
+        .filter_map(|arg| arg.strip_prefix("axloader.baud="));
+    let baud = rates.next()?.parse::<core::num::NonZeroU32>().ok()?.get();
+    if rates.next().is_some() {
+        return None;
+    }
+    let config = Config::new()
+        .baudrate(baud)
+        .data_bits(DataBits::Eight)
+        .stop_bits(StopBits::One)
+        .parity(Parity::None);
+    ax_runtime::console::output()
+        .ok()?
+        .reconfigure(Some(config), true, || {})
+        .ok()?;
+    Some(baud)
 }
 
 /// Report after the runtime console is active: firmware/early-map diagnostics

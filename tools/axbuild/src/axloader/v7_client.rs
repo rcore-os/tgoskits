@@ -6,7 +6,7 @@ use anyhow::{Context, bail, ensure};
 use httpboot_protocol::{
     DEVICE_PROTOCOL_VERSION_HEADER, DeviceBootImage, DeviceBootJob, DeviceBootStatus,
     LoaderDeviceStatus, SerialBinding, SerialBindingMode, UNSUPPORTED_PROTOCOL_CODE,
-    decode_device_operation_error, device_protocol_version_header_value,
+    decode_device_operation_error, device_protocol_version_header_value, valid_serial_id,
     validate_device_protocol_version,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -80,10 +80,11 @@ impl V7Client {
         Ok(parsed)
     }
 
-    /// Run negative v7 checks (protocol gate, stale epoch, digest mismatch, unbound/invalid start).
+    /// Run negative v7 checks (protocol gate, stale epoch, digest mismatch, unbound/wrong ID).
     pub(crate) async fn verify_negative_flows(
         &self,
         epoch: &str,
+        serial_id: &str,
         binding_id: &str,
     ) -> anyhow::Result<()> {
         let protocol_resp = self
@@ -145,7 +146,11 @@ impl V7Client {
         let unbound = self.start_request(epoch, None, bad_id).send().await?;
         expect_error_code(unbound, StatusCode::CONFLICT, "serial_binding_required").await?;
 
-        self.grant_direct_serial(epoch, binding_id).await?;
+        self.reject_wrong_serial_id(epoch, serial_id, binding_id)
+            .await?;
+
+        self.grant_bound_serial(epoch, serial_id, binding_id)
+            .await?;
 
         let bad_start = self
             .start_request(epoch, Some(binding_id), bad_id)
@@ -161,26 +166,28 @@ impl V7Client {
         self.cancel_job(epoch, bad_id).await
     }
 
-    /// Grant direct serial binding, create job, upload kernel, check phase progression, and start.
+    /// Grant bound serial binding, create job, upload kernel, check phase progression, and start.
     pub(crate) async fn upload_and_start(
         &self,
         epoch: &str,
+        serial_id: &str,
         binding_id: &str,
         boot_id: &str,
         kernel: Vec<u8>,
         cmdline: &str,
     ) -> anyhow::Result<()> {
         let uploaded_bytes = self
-            .stage_for_start(epoch, binding_id, boot_id, kernel, cmdline)
+            .stage_for_start(epoch, serial_id, binding_id, boot_id, kernel, cmdline)
             .await?;
         self.start_and_verify(epoch, binding_id, boot_id, uploaded_bytes)
             .await
     }
 
-    /// Create job, upload kernel, verify `ready` state, and grant direct serial binding.
+    /// Create job, upload kernel, verify `ready` state, and grant bound serial binding.
     pub(crate) async fn stage_for_start(
         &self,
         epoch: &str,
+        serial_id: &str,
         binding_id: &str,
         boot_id: &str,
         kernel: Vec<u8>,
@@ -217,7 +224,8 @@ impl V7Client {
             "expected ready phase after kernel upload, got {after_upload:?}"
         );
 
-        self.grant_direct_serial(epoch, binding_id).await?;
+        self.grant_bound_serial(epoch, serial_id, binding_id)
+            .await?;
         Ok(kernel_bytes)
     }
 
@@ -276,15 +284,24 @@ impl V7Client {
         Ok(())
     }
 
-    pub(crate) async fn grant_direct_serial(
+    pub(crate) async fn grant_bound_serial(
         &self,
         epoch: &str,
+        serial_id: &str,
         binding_id: &str,
     ) -> anyhow::Result<()> {
+        ensure!(
+            valid_serial_id(serial_id),
+            "serial_id must be 32 lowercase hexadecimal characters, got `{serial_id}`"
+        );
+        ensure!(
+            valid_serial_id(binding_id),
+            "binding_id must be 32 lowercase hexadecimal characters, got `{binding_id}`"
+        );
         let binding = SerialBinding {
-            serial_id: epoch.to_owned(),
+            serial_id: serial_id.to_owned(),
             binding_id: binding_id.to_owned(),
-            mode: SerialBindingMode::Direct,
+            mode: SerialBindingMode::Bound,
         };
         let response = self
             .device_post("/api/v1/serial/continue", epoch)
@@ -292,7 +309,47 @@ impl V7Client {
             .send()
             .await?;
         expect_status(response, &[StatusCode::OK]).await?;
-        Ok(())
+        self.verify_bound_status(epoch, serial_id, binding_id).await
+    }
+
+    pub(crate) async fn verify_bound_status(
+        &self,
+        epoch: &str,
+        serial_id: &str,
+        binding_id: &str,
+    ) -> anyhow::Result<()> {
+        let status = self.get_status(Duration::from_secs(3)).await?;
+        check_bound_status(&status, epoch, serial_id, binding_id)
+    }
+
+    async fn reject_wrong_serial_id(
+        &self,
+        epoch: &str,
+        serial_id: &str,
+        binding_id: &str,
+    ) -> anyhow::Result<()> {
+        let wrong_id = super::serial::mismatched_serial_id(serial_id);
+        let binding = SerialBinding {
+            serial_id: wrong_id,
+            binding_id: binding_id.to_owned(),
+            mode: SerialBindingMode::Bound,
+        };
+        let response = self
+            .device_post("/api/v1/serial/continue", epoch)
+            .json(&binding)
+            .send()
+            .await?;
+        expect_error_code(response, StatusCode::CONFLICT, "serial_binding_conflict").await?;
+        self.verify_unbound_status(epoch, serial_id).await
+    }
+
+    pub(crate) async fn verify_unbound_status(
+        &self,
+        epoch: &str,
+        serial_id: &str,
+    ) -> anyhow::Result<()> {
+        let status = self.get_status(Duration::from_secs(3)).await?;
+        check_unbound_status(&status, epoch, serial_id)
     }
 
     pub(crate) async fn get_job(&self, boot_id: &str) -> anyhow::Result<DeviceBootStatus> {
@@ -561,9 +618,91 @@ async fn decode_failure(response: Response) -> String {
     }
 }
 
+fn check_bound_status(
+    status: &LoaderDeviceStatus,
+    epoch: &str,
+    serial_id: &str,
+    binding_id: &str,
+) -> anyhow::Result<()> {
+    ensure!(
+        status.boot_epoch.eq_ignore_ascii_case(epoch),
+        "loader boot_epoch `{}` changed during bound verification (expected `{epoch}`)",
+        status.boot_epoch
+    );
+    let serial = super::serial::require_ready_serial(status)?;
+    ensure!(
+        serial.serial_id == serial_id,
+        "loader serial_id `{}` changed during bound verification (expected `{serial_id}`)",
+        serial.serial_id
+    );
+    let expected = SerialBinding {
+        serial_id: serial_id.to_owned(),
+        binding_id: binding_id.to_owned(),
+        mode: SerialBindingMode::Bound,
+    };
+    ensure!(
+        serial.binding.as_ref() == Some(&expected),
+        "expected confirmed bound serial state {:?}, got {:?}",
+        expected,
+        serial.binding
+    );
+    Ok(())
+}
+
+fn check_unbound_status(
+    status: &LoaderDeviceStatus,
+    epoch: &str,
+    serial_id: &str,
+) -> anyhow::Result<()> {
+    ensure!(
+        status.boot_epoch.eq_ignore_ascii_case(epoch),
+        "loader boot_epoch `{}` changed during negative serial check (expected `{epoch}`)",
+        status.boot_epoch
+    );
+    let serial = super::serial::require_ready_serial(status)?;
+    ensure!(
+        serial.serial_id == serial_id,
+        "loader serial_id `{}` changed during negative serial check (expected `{serial_id}`)",
+        serial.serial_id
+    );
+    ensure!(
+        serial.binding.is_none(),
+        "rejected wrong serial_id unexpectedly mutated serial binding: {:?}",
+        serial.binding
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use httpboot_protocol::{LoaderHardwareInfo, LoaderSerialStatus, MacAddress};
+
     use super::*;
+
+    fn sample_status(
+        epoch: &str,
+        serial_id: &str,
+        binding: Option<SerialBinding>,
+    ) -> LoaderDeviceStatus {
+        LoaderDeviceStatus {
+            protocol_version: 7,
+            boot_epoch: epoch.to_owned(),
+            mac_address: MacAddress::new([2, 0, 0, 0, 0, 1]),
+            current_mac_address: MacAddress::new([2, 0, 0, 0, 0, 1]),
+            arch: "aarch64".to_owned(),
+            loader_version: "0.1.0".to_owned(),
+            hardware: LoaderHardwareInfo::default(),
+            boot: None,
+            ota: None,
+            serial: Some(LoaderSerialStatus {
+                serial_id: serial_id.to_owned(),
+                ready: true,
+                parameters: None,
+                binding,
+                error: None,
+            }),
+        }
+    }
 
     #[test]
     fn parse_start_accepted_requires_ready_to_handoff_phase() {
@@ -572,5 +711,64 @@ mod tests {
         assert!(parse_start_accepted(b"{}").is_err());
         assert!(parse_start_accepted(br#"{"phase":"ready"}"#).is_err());
         assert!(parse_start_accepted(br#"{"phase":123}"#).is_err());
+    }
+
+    #[test]
+    fn check_bound_status_rejects_direct_mode_and_id_mismatch() {
+        let epoch = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let serial_id = "0123456789abcdef0123456789abcdef";
+        let binding_id = "fedcba9876543210fedcba9876543210";
+        let bound = SerialBinding {
+            serial_id: serial_id.to_owned(),
+            binding_id: binding_id.to_owned(),
+            mode: SerialBindingMode::Bound,
+        };
+        let direct = SerialBinding {
+            mode: SerialBindingMode::Direct,
+            ..bound.clone()
+        };
+
+        check_bound_status(
+            &sample_status(epoch, serial_id, Some(bound)),
+            epoch,
+            serial_id,
+            binding_id,
+        )
+        .unwrap();
+        assert!(
+            check_bound_status(
+                &sample_status(epoch, serial_id, Some(direct)),
+                epoch,
+                serial_id,
+                binding_id,
+            )
+            .is_err()
+        );
+        assert!(
+            check_bound_status(
+                &sample_status(epoch, epoch, None),
+                epoch,
+                serial_id,
+                binding_id,
+            )
+            .is_err()
+        );
+        check_unbound_status(&sample_status(epoch, serial_id, None), epoch, serial_id).unwrap();
+        assert!(
+            check_unbound_status(
+                &sample_status(
+                    epoch,
+                    serial_id,
+                    Some(SerialBinding {
+                        serial_id: serial_id.to_owned(),
+                        binding_id: binding_id.to_owned(),
+                        mode: SerialBindingMode::Bound,
+                    }),
+                ),
+                epoch,
+                serial_id,
+            )
+            .is_err()
+        );
     }
 }

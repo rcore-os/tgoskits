@@ -16,6 +16,7 @@ use super::{
         ConsoleEvidence, DEFAULT_BOOT_FILE, DirectPreset, build_bootargs, build_helloworld_payload,
         build_preset, fresh_run_id, fresh_seed_hex, require_cmdline,
     },
+    serial,
     v7_client::{QEMU_202_WRITE_FAILURE_BOOT_ID, V7Client, sha256_hex},
 };
 use crate::context::WorkspaceContext;
@@ -25,6 +26,8 @@ const EXT4_IMAGE_SIZE: &str = "16M";
 const QEMU_BINARY: &str = "qemu-system-aarch64";
 const BOOT_DISK_PLACEHOLDER: &str = "${workspace}/target/axbuild/axloader/aarch64-ext4.img";
 const HOSTFWD_PLACEHOLDER: &str = "hostfwd=tcp:127.0.0.1:3999-:2999";
+const SERIAL_BEACON_TIMEOUT: Duration = Duration::from_secs(15);
+const SERIAL_BEACON_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct QemuGuard {
     child: Child,
@@ -105,6 +108,7 @@ pub(crate) async fn test(workspace: &WorkspaceContext) -> anyhow::Result<()> {
     for line in fs::read_to_string(&log_path)?.lines().filter(|line| {
         line.starts_with("axloader_file_ok:")
             || line.starts_with("network_ready:")
+            || line.starts_with(serial::beacon_prefix())
             || line.starts_with("loader_http_error:")
             || line.starts_with("HOST_CMDLINE:")
             || matches!(
@@ -131,13 +135,25 @@ async fn run_qemu_assertions(
     let status =
         wait_for_loader_or_failure(child, log_path, &client, Duration::from_secs(120)).await?;
     let epoch = status.boot_epoch.clone();
+    let serial_status = serial::require_ready_serial(&status)?;
+    let serial_id = serial_status.serial_id.clone();
+    ensure!(
+        serial_status.binding.is_none(),
+        "expected unbound serial state before QEMU negative checks, got {:?}",
+        serial_status.binding
+    );
+    wait_for_serial_beacon(child, log_path, &serial_id, SERIAL_BEACON_TIMEOUT).await?;
+    client.verify_unbound_status(&epoch, &serial_id).await?;
     let binding_id = fresh_seed_hex()?;
 
-    client.verify_negative_flows(&epoch, &binding_id).await?;
+    client
+        .verify_negative_flows(&epoch, &serial_id, &binding_id)
+        .await?;
     let cmdline = format!("axloader.run_id={run_id}");
     let uploaded_bytes = client
         .stage_for_start(
             &epoch,
+            &serial_id,
             &binding_id,
             QEMU_202_WRITE_FAILURE_BOOT_ID,
             kernel_bytes,
@@ -161,6 +177,9 @@ async fn run_qemu_assertions(
         "expected ready job with no failure after injected 202 write error, got {after_fail:?}"
     );
     client
+        .verify_bound_status(&epoch, &serial_id, &binding_id)
+        .await?;
+    client
         .start_and_verify(
             &epoch,
             &binding_id,
@@ -170,11 +189,44 @@ async fn run_qemu_assertions(
         .await?;
 
     let evidence = wait_for_second_kernel(child, log_path, run_id, Duration::from_secs(90)).await?;
+    let raw_log =
+        fs::read(log_path).with_context(|| format!("failed to read {}", log_path.display()))?;
+    serial::verify_matching_beacon(&raw_log, &serial_id)?;
     evidence.verify_complete(
         DEFAULT_BOOT_FILE,
         Some((expected_bytes, expected_sha256)),
         run_id,
     )
+}
+
+async fn wait_for_serial_beacon(
+    child: &mut Child,
+    log_path: &Path,
+    expected_serial_id: &str,
+    timeout: Duration,
+) -> anyhow::Result<usize> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let status = child.try_wait().context("failed to poll QEMU process")?;
+        let raw_log = fs::read(log_path).unwrap_or_default();
+        ConsoleEvidence::parse(&String::from_utf8_lossy(&raw_log)).ensure_no_failure()?;
+        if let Some(count) = serial::poll_matching_beacon(&raw_log, expected_serial_id)? {
+            return Ok(count);
+        }
+        if let Some(status) = status {
+            bail!(
+                "QEMU exited with status {status} before emitting matching serial beacon \
+                 `{expected_serial_id}`"
+            );
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for clean standalone serial beacon `{expected_serial_id}` in {}",
+                log_path.display()
+            );
+        }
+        tokio::time::sleep(SERIAL_BEACON_POLL_INTERVAL).await;
+    }
 }
 
 async fn wait_for_loader_or_failure(

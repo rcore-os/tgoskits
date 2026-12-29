@@ -11,7 +11,8 @@ args = [
   "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:3999-:2999",
   "-serial", "mon:stdio",
 ]
-cmdline = "root=/dev/vda ro rootfstype=ext4 axloader.file=/etc/hostname"
+# No firmware sets a baud divisor for the virt PL011 with -kernel.
+cmdline = "axloader.baud=115200 root=/dev/vda ro rootfstype=ext4 axloader.file=/etc/hostname"
 uefi = false
 to_bin = true
 fail_regex = ["(?i)\\bpanic(?:ked)?\\b"]

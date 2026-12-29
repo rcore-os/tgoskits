@@ -110,8 +110,7 @@ impl BootController {
 
     /// Returns the serial ID when an unbound ready console should emit a beacon.
     pub fn serial_beacon_id(&self) -> Option<&str> {
-        (self.serial.ready && self.serial.binding.is_none())
-            .then_some(self.serial.serial_id.as_str())
+        super::beacon_serial_id(&self.serial, false)
     }
 
     /// Returns the recorded terminal failure for `id`, if any.

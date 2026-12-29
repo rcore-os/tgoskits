@@ -1,10 +1,14 @@
 //! Firmware UART identity output. No protocol borrow crosses network polling.
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String};
 
-use axloader::serial_path::console_matches;
+use axloader::{
+    http_session::{
+        SERIAL_BEACON_FRAME_LEN, beacon_serial_id, format_serial_beacon_frame, is_serial_bound,
+    },
+    serial_path::console_matches,
+};
 use httpboot_protocol::{
-    LoaderSerialStatus, SerialBindingMode, SerialFlowControl, SerialParameters, SerialParity,
-    SerialStopBits,
+    LoaderSerialStatus, SerialFlowControl, SerialParameters, SerialParity, SerialStopBits,
 };
 use uefi::{
     Event, Handle, Status,
@@ -25,7 +29,7 @@ pub struct SerialBeacon {
     timer: Option<Event>,
     force_parameters: bool,
     on_console: bool,
-    frame: Vec<u8>,
+    frame: [u8; SERIAL_BEACON_FRAME_LEN],
     offset: usize,
     write_failed: bool,
     startup_error: Option<String>,
@@ -57,8 +61,16 @@ impl SerialBeacon {
             Ok(timer) => (Some(timer), None),
             Err(error) => (None, Some(format!("UART timer unavailable: {error:?}"))),
         };
-        let ready = handle.is_some() && timer.is_some() && parameters.is_some();
-        let error = error.or(timer_error);
+        let (frame, frame_error) = match format_serial_beacon_frame(&serial_id) {
+            Ok(frame) => (frame, None),
+            Err(_) => (
+                [0; SERIAL_BEACON_FRAME_LEN],
+                Some(String::from("UART serial ID is invalid")),
+            ),
+        };
+        let ready =
+            handle.is_some() && timer.is_some() && parameters.is_some() && frame_error.is_none();
+        let error = error.or(timer_error).or(frame_error);
         let startup_error = error.clone();
         if ready {
             let parameters = parameters.expect("ready serial has parameters");
@@ -79,7 +91,6 @@ impl SerialBeacon {
                 error.as_deref().unwrap_or("UART identity unavailable")
             );
         }
-        let frame = format!("\r\nAXLOADER-SERIAL/1 {serial_id}\r\n").into_bytes();
         let state = LoaderSerialStatus {
             serial_id,
             ready,
@@ -105,12 +116,7 @@ impl SerialBeacon {
     /// A missing or slow terminal must not fail an otherwise valid upload.
     pub fn report(&self, state: &LoaderSerialStatus, message: &str) {
         crate::logln!("axloader: {message}");
-        if self.on_console
-            || !matches!(
-                state.binding.as_ref().map(|b| b.mode),
-                Some(SerialBindingMode::Bound)
-            )
-        {
+        if self.on_console || !is_serial_bound(state) {
             return;
         }
         if let Some(handle) = self.handle {
@@ -125,7 +131,7 @@ impl SerialBeacon {
     }
 
     pub fn progress(&mut self, state: &mut LoaderSerialStatus) {
-        if state.binding.is_some() || state.parameters.is_none() {
+        if beacon_serial_id(state, true).is_none() {
             self.offset = 0;
             return;
         }

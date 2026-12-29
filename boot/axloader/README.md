@@ -129,7 +129,7 @@ sequenceDiagram
 
 ### 2.1 本次身份与门禁
 
-每次启动的 `serial_id` 是独立 128 位 ID。两个网络启动目标都优先使用 UEFI RNG，
+原生 UEFI 每次启动生成独立的 128 位 `serial_id`。固件优先使用 UEFI RNG，
 缺失时使用固件单调计数和运行时信息派生控制面身份。
 `SerialBeacon::progress()` 每 250 ms 启动 ASCII 身份帧发送，以最多 4 字节的部分写入推进。
 `BootServer` 状态与 UDP 公告关联同一 serial_id 和 epoch；网络确认后停止身份帧。
@@ -142,7 +142,13 @@ sequenceDiagram
 启动需当前 epoch 和绑定令牌；上传、查询、OTA 不受 UART 门禁影响。撤销当前令牌后恢复发送。
 设备重启后任何旧 ID 和绑定均无效。
 
-### 2.2 固件借用与退出
+### 2.2 U-Boot 串口选择
+
+首次上传 FIT 时，板池根据板卡租约选择宿主串口。直连的 axbuild U-Boot 入口可以在本地配置中设置 `serial = "auto"`，多个 USB 串口并存时使用明确的序列号、接口或物理路径。具体写法见[构建指南](../../docs/docs/build/axloader.md)。
+
+AArch64 运行时通过活动控制台发送同格式的身份帧。`session` 在本次租约上核对宿主生成的随机标识，再发送 `AXFETCH`。`--transport direct` 表示网络可直达，板测仍需将身份帧与 HTTP 的 `serial.serial_id` 匹配并取得 `bound` 授权。绑定后停止重复发送，撤销后恢复。
+
+### 2.3 固件借用与退出
 
 现有 console driver 保持连接。每次参数读取或写入使用短期非独占 `GetProtocol` guard，
 在 `TPL_CALLBACK` 阻止竞争回调，先关闭 guard 再恢复 TPL；没有协议引用跨越网络轮询。
@@ -175,7 +181,7 @@ and rejects tables larger than 1 MiB.
 
 AArch64 `arceos-direct` 面向 `qemu-aarch64`、`orangepi-5-plus` 与 `roc-rk3568-pc` 预设：第一阶段保持板载 U-Boot 不变，仅设置临时 U-Boot 变量并将 `axloader` FIT 与板级 DTB 装入 RAM（不持久化环境变量，也不执行 fsck）；第二阶段由 `axloader` 在单核 EL1 运行，通过 `RootPolicy::Deferred` 与 `open_readonly_volume()` 严格只读探测预设 TOML 指定的普通文件（OrangePi-5-Plus：`PARTLABEL=bootfs` VFAT `/orangepiEnv.txt`；ROC-RK3568-PC：`PARTLABEL=boot` ext4 `/rk3568-firefly-roc-pc-se.dtb`；QEMU：`/dev/vda` ext4 `/etc/hostname`），遇到脏 ext4 卷直接中止、不回放日志、不写盘，并关闭句柄。
 
-`cargo xtask axloader test board` 通过 `--transport session|direct` 显式选择内核传输模式，默认 `session` 面向 `ostool` 私有子网：宿主把 `kernel.bin` 暂存为临时会话文件，将紧凑 `DeviceBootJob` JSON（无 `initramfs`）的 SHA-256 写入临时 `axloader.fetch=`，在 `axloader_fetch_ready` 后经受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`；`fetch::run_pull()` 校验清单摘要后向会话服务发起 HTTP GET，核对长度与 SHA-256 并复用同一 `BootJobStore` 与 `Arm64Backend`，输出 `axloader_fetch_ok:`。`session` 模式不支持 `initramfs`，不是 v7 入站事务，也不声称完成了 v7 上传。未设置 `axloader.fetch=` 的设备始终进入 v7 服务端模式；`--transport direct`（v7）要求宿主可达板卡 IP 并支持可选 `initramfs`。传递给第二内核的命令行仅含白名单 `console=`、`earlycon=` 与 `axloader.run_id=`，不包含装载器的 `root=`、`axloader.seed=` 或 `axloader.fetch=`。这些板卡不启用 OTA、A/B 槽或持久化；日志判据（`axloader_file_ok:`、`axloader_fetch_ok:` 或匹配的 `network_ready:`/`epoch`，以及有序的 `ready_to_handoff`、`runtime_handoff_devices_stopped`、`HOST_CMDLINE:`、`Hello, world!`）与命令见[构建指南](../../docs/docs/build/axloader.md)。实际验证结果归入对应拉取请求，本文不作未验证目标已通过的结论。
+`cargo xtask axloader test board` 通过 `--transport session|direct` 显式选择内核传输模式，默认 `session` 面向 `ostool` 私有子网：宿主把 `kernel.bin` 暂存为临时会话文件，将紧凑 `DeviceBootJob` JSON（无 `initramfs`）的 SHA-256 写入临时 `axloader.fetch=`，在串口身份匹配且收到 `axloader_fetch_ready` 后经受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`；`fetch::run_pull()` 校验清单摘要后向会话服务发起 HTTP GET，核对长度与 SHA-256 并复用同一 `BootJobStore` 与 `Arm64Backend`，输出 `axloader_fetch_ok:`。`session` 模式不支持 `initramfs`，不是 v7 入站事务，也不声称完成了 v7 上传。未设置 `axloader.fetch=` 的设备始终进入 v7 服务端模式；`--transport direct`（v7）要求宿主可达板卡 IP 并支持可选 `initramfs`。传递给第二内核的命令行仅含白名单 `console=`、`earlycon=` 与 `axloader.run_id=`，不包含装载器的 `root=`、`axloader.seed=` 或 `axloader.fetch=`。这些板卡不启用 OTA、A/B 槽或持久化；日志判据（`axloader_file_ok:`、`axloader_fetch_ok:` 或匹配的 `network_ready:`/`epoch`，以及有序的 `ready_to_handoff`、`runtime_handoff_devices_stopped`、`HOST_CMDLINE:`、`Hello, world!`）与命令见[构建指南](../../docs/docs/build/axloader.md)。实际验证结果归入对应拉取请求，本文不作未验证目标已通过的结论。
 
 x86_64 and LoongArch64 use the same native UEFI loader code, firmware network
 protocols, HTTP v7/OTA transaction, serial identity and ELF handoff. The device

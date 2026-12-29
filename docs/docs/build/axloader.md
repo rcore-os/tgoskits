@@ -194,9 +194,25 @@ cargo xtask axloader test board --board orangepi-5-plus --transport session
 cargo xtask axloader test board --board roc-rk3568-pc --transport direct
 ```
 
-`session` 模式面向 `ostool` 私有子网：`aarch64_board.rs` 将实际内核暂存为 `ostool` 临时会话文件 `kernel.bin`，把紧凑 `DeviceBootJob` JSON（无 `initramfs`）的 SHA-256 写入临时 U-Boot `bootargs` 的 `axloader.fetch=<64位小写十六进制>`；板端输出 `axloader_fetch_ready` 后，宿主经受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`boot/axloader/src/axstd_loader/fetch.rs` 先校验清单 SHA-256 与 `axloader.fetch=` 一致，再以明文 HTTP/1.1 GET（限定 IPv4:port/path，拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`）下载内核，核对 `Content-Length` 与 SHA-256，最后复用同一个 `BootJobStore` 与 `Arm64Backend` 准备交接。该模式拒绝 `initramfs`，不是 v7 入站事务，也不声称完成了 v7 上传。
+板池的 `test board` 按板型分配设备。多块同型号板并用时可传 `--board-id ROC-RK3568-PC-2`。服务端根据租约持有串口，宿主客户端无需指定 `/dev/ttyUSB*`。
+
+使用 axbuild 本地 U-Boot 入口时，`AppContext::run_prepared_uboot()` 在运行配置的 `serial` 字段中支持以下写法。波特率仍由 `baud_rate` 指定。接线主机可以用 `ls -l /dev/serial/by-id/ /dev/serial/by-path/` 核对 Linux 设备。
+
+| 本地配置示例 | 选择方式 |
+| --- | --- |
+| `serial = "auto"` | 只有一个 USB 串口时选中，缺失或多个候选时停止 |
+| `serial = "serial_number:FT123456"` | 按 USB 转串口设备的序列号匹配 |
+| `serial = "usb_id:/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_FT123456-if00-port0"` | 区分同一设备上的不同接口 |
+| `serial = "usb_path:/dev/serial/by-path/pci-0000:00:14.0-usb-0:1:1.0-port0"` | 按 USB 拓扑选择固定插口 |
+| `serial = "/dev/ttyUSB0"` | 沿用显式设备路径 |
+
+自动选择不向候选设备发送中断或探测字符。多口转接器可能共用序列号，遇到歧义应指定接口或物理路径。U-Boot 加载 FIT 后，宿主还要从同一控制台核对本轮身份帧。`--transport direct` 只选择网络传输方式，板测仍需确认 `bound`，不会自动放宽为串口协议的 `direct` 授权。
+
+`session` 模式面向 `ostool` 私有子网。`aarch64_board.rs` 将实际内核暂存为 `ostool` 临时会话文件 `kernel.bin`，把紧凑 `DeviceBootJob` JSON（无 `initramfs`）的 SHA-256 写入临时 U-Boot `bootargs` 的 `axloader.fetch=<64位小写十六进制>`；板端输出的身份帧与本轮 `axloader.seed` 一致且出现 `axloader_fetch_ready` 后，宿主经受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`boot/axloader/src/axstd_loader/fetch.rs` 先校验清单 SHA-256 与 `axloader.fetch=` 一致，再以明文 HTTP/1.1 GET（限定 IPv4:port/path，拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`）下载内核，核对 `Content-Length` 与 SHA-256，最后复用同一个 `BootJobStore` 与 `Arm64Backend` 准备交接。该模式拒绝 `initramfs`，不是 v7 入站事务，也不声称完成了 v7 上传。
 
 未设置 `axloader.fetch=` 的设备始终进入 v7 服务端模式；畸形或重复的 `axloader.fetch` 参数直接失败退出。`--transport direct` 走完整 HTTP v7 路径，要求宿主可路由到板卡 IP，支持可选 `initramfs`。两种模式下，传给第二内核的命令行都由 `payload_cmdline()` 按白名单仅保留 `console=`、`earlycon=` 与本轮 `axloader.run_id=`，不传递装载器的 `root=`、`axloader.seed=` 或 `axloader.fetch=`。
+
+QEMU 的 `-kernel` 启动可能未给 PL011 写入波特率分频值。测试配置显式传入 `axloader.baud=115200`。仅当活动 UART 没有已知速率时，`configure_uninitialized_uart()` 才会等待输出排空，调用控制台驱动设置 8N1，并在成功后报告速率。实板继续沿用 U-Boot 留下的有效设置。
 
 QEMU 回归会创建临时只读 ext4 镜像，并通过 `V7Client::verify_negative_flows()` 执行负向探测（旧协议版本、过期 epoch、未知任务 ID、摘要不匹配、未绑定串口启动以及无效 AArch64 `Image` 触发 `422 image_load_failed` 后重放/取消）；同时启用 `qemu-fail-202-write` 注入一次 `202` 响应写失败，确认作业保持 `ready` 并可按同 ID 重试后进入目标内核。
 
@@ -206,6 +222,7 @@ QEMU 回归会创建临时只读 ext4 镜像，并通过 `V7Client::verify_negat
 | --- | --- |
 | `axloader_file_ok: path=... bytes=... sha256=... volume=disk...` | 严格只读挂载未触发写入或日志回放，目标普通文件长度与摘要已核对 |
 | `axloader_file_error: ...` | 只读探测失败；诊断允许继续执行网络步骤，但最终仍判定失败 |
+| `AXLOADER-SERIAL/1 <32 位小写十六进制 ID>` | `session` 核对临时随机标识，v7 核对 HTTP 的 `serial.serial_id` 与真实控制台输出 |
 | `axloader_fetch_ready` 与 `axloader_fetch_ok: bytes=... sha256=...` | `session` 模式收到 `AXFETCH`，完成清单摘要、HTTP GET、长度与 SHA-256 校验（失败打印 `axloader_fetch_error: ...`） |
 | `network_ready: arch=aarch64 mac=... ip=... port=2999 epoch=...` | `direct`（v7）模式活动以太网口与本轮 `boot_epoch` 已就绪，须与 HTTP v7 查询结果一致 |
 | `ready_to_handoff`、`runtime_handoff_devices_stopped` | 交接准备完成且运行时已完成设备与中断停稳 |

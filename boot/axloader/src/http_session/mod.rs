@@ -20,12 +20,16 @@ use crate::{
 mod controller;
 mod dispatch;
 mod preflight;
+mod serial;
 mod wire;
 
 #[cfg(test)]
 mod tests;
 
 pub use controller::{BootController, ControllerConfig};
+pub use serial::{
+    SERIAL_BEACON_FRAME_LEN, beacon_serial_id, format_serial_beacon_frame, is_serial_bound,
+};
 use wire::write_error;
 pub use wire::{
     BodyReadError, BodySource, RECEIVE_WINDOW, error_response_body, format_http_headers,
@@ -192,7 +196,10 @@ where
 /// value is not exactly 32 ASCII hexadecimal digits.
 pub fn parse_axloader_seed(bootargs: &str) -> Option<[u8; SEED_BYTES]> {
     let mut found = None;
-    for token in bootargs.split_ascii_whitespace() {
+    for token in bootargs.split_ascii_whitespace().take_while(|t| *t != "--") {
+        if token == "axloader.seed" {
+            return None;
+        }
         let Some(value) = token.strip_prefix(SEED_BOOTARG_KEY) else {
             continue;
         };

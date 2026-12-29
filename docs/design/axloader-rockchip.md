@@ -42,12 +42,16 @@
 
 ```mermaid
 flowchart TD
-  U[U-Boot 提交 axloader 和板级 DTB] --> P[someboot 和 axplat-dyn 单核启动]
+  H[宿主按板卡租约或本地 USB 标识选定串口] --> U[U-Boot 加载 axloader 和板级 DTB 到内存]
+  U --> P[someboot 和 axplat-dyn 单核启动]
   P --> R[ArceOS 初始化存储和网络]
   R --> F[axloader 读取文件并关闭句柄]
-  F --> N[接收内核（session 拉取或 v7 上传）]
+  F --> B{串口身份帧与本轮匹配}
+  B -->|是| N[接收内核]
+  B -->|否| X[停止发送启动指令]
   N --> V[检查 Image 并准备独立 DTB]
-  V --> C[完整发送 202 后关闭连接]
+  V -->|v7 上传| C[完整发送 202 后关闭连接]
+  V -->|会话拉取| D
   C --> D[ax_runtime 停止设备和中断]
   D --> T[AArch64 物理入口]
   T --> K[目标 someboot 启动应用]
@@ -83,9 +87,13 @@ RK3568 不能套用已有 Loongson DWMAC 3.70a 描述符。对照 Linux v7.1 的
 
 ### 3.1 存储与网络
 
+板上固件看不到宿主为 USB 转串口设备分配的名称。上传 FIT 前，板池按租约解析串口，本地 `AppContext::run_prepared_uboot()` 可复用 ostool 的 USB 发现和唯一匹配。只有接线主机打开设备。后续阶段使用同一条连接，避免重新枚举时选错板或与现有租约争抢串口。
+
+axloader 启动后，UEFI 和 ArceOS 使用相同的 `AXLOADER-SERIAL/1` 帧格式。宿主通过 `httpboot_protocol::SerialFrameDecoder` 核对完整帧。`session` 使用宿主本轮新生成的 `axloader.seed` 关联临时会话，匹配后才允许发送下载指令。AArch64 v7 使用独立于 `boot_epoch` 的 `serial_id`，宿主核对 HTTP 状态和串口记录再申请 `bound`。USB 序列号只用于定位接线，身份帧用于区分本次启动，两者均不能证明镜像来源。
+
 复用 `ax-block`、`ax-fs-ng` 和已有分区选择，通过 `open_readonly_volume()`（`VolumeAccess::ReadOnly`）以严格只读方式访问指定文件并限长分段读取。挂载前确认不会触发介质写入或日志回放，脏 ext4 卷直接中止并报错，不做 fsck。指定文件缺失、空文件、越界或 I/O 错误单独输出 `axloader_file_error:`，不改读内存根或其他分区；诊断允许继续执行后续网络步骤，但缺少匹配的 `axloader_file_ok:` 仍判定最终失败。关闭句柄后继续网络流程，磁盘与网络结果分开记录。
 
-`cargo xtask axloader test board` 通过 `--transport session|direct` 显式选择内核传输方式，默认使用面向 `ostool` 私有子网的 `session` 模式。在 `session` 模式下，宿主将实际内核暂存为 `ostool` 临时会话文件 `kernel.bin`，把紧凑 `DeviceBootJob` 清单 JSON（`initramfs` 固定为 `None`）的 SHA-256 通过 RAM 中临时 U-Boot `bootargs` 的 `axloader.fetch=<64位小写十六进制>` 传入；板端就绪后打印 `axloader_fetch_ready`，宿主通过受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`fetch::run_pull()` 先核对清单 SHA-256 与 `axloader.fetch=` 一致，再仅允许明文 `http://` IPv4:port/path 执行 HTTP GET（拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`），核对 `Content-Length` 与 SHA-256，最后交由同一 `BootJobStore` 与 `Arm64Backend` 准备交接并输出 `axloader_fetch_ok: bytes=... sha256=...`（失败输出 `axloader_fetch_error: ...` 并中止）。`session` 不是 v7 入站任务，也不声称完成了 v7 上传。
+`cargo xtask axloader test board` 通过 `--transport session|direct` 显式选择内核传输方式，默认使用面向 `ostool` 私有子网的 `session` 模式。在 `session` 模式下，宿主将实际内核暂存为 `ostool` 临时会话文件 `kernel.bin`，把紧凑 `DeviceBootJob` 清单 JSON（`initramfs` 固定为 `None`）的 SHA-256 通过 RAM 中临时 U-Boot `bootargs` 的 `axloader.fetch=<64位小写十六进制>` 传入；板端在取得串口输入权后输出身份帧和 `axloader_fetch_ready`，宿主匹配本轮身份后通过受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`fetch::run_pull()` 先核对清单 SHA-256 与 `axloader.fetch=` 一致，再仅允许明文 `http://` IPv4:port/path 执行 HTTP GET（拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`），核对 `Content-Length` 与 SHA-256，最后交由同一 `BootJobStore` 与 `Arm64Backend` 准备交接并输出 `axloader_fetch_ok: bytes=... sha256=...`（失败输出 `axloader_fetch_error: ...` 并中止）。`session` 不是 v7 入站任务，也不声称完成了 v7 上传。
 
 未传入 `axloader.fetch=` 的设备始终进入 v7 服务端模式；显式传入 `--transport direct` 时要求宿主网络可达实验板 IP，并支持可选 `initramfs`（`--device-host` 仅允许配合 `direct` 使用）。v7 使用 `ax-net` 与实际可达的 IPv4 接口，MAC、广播源与监听地址来自同一接口；每次运行生成新代次，缺少可靠启动熵时由宿主通过本轮临时 `axloader.seed=` 注入一次性随机值，不持久化。沿用 UDP 2998 公告、TCP 2999、实际串口身份和显式 `direct` 或 `bound` 授权，并输出 `network_ready: arch=aarch64 mac=... ip=... port=2999 epoch=...`。
 

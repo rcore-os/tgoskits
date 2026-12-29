@@ -76,9 +76,12 @@ pub(super) fn parse_fetch_bootarg(
 /// Error strings never echo the URL or raw manifest.
 pub(super) fn run_pull<B: BootBackend>(
     expected_manifest_sha256: &[u8; 32],
+    serial_id: &str,
     backend: &mut B,
 ) -> Result<B::Execution, String> {
     let input = console::take_input().map_err(|_| "serial input unavailable")?;
+    super::active_serial_parameters().ok_or("active serial parameters unavailable")?;
+    super::emit_serial_beacon(serial_id)?;
     let line_result = emit_line("axloader_fetch_ready\n").and_then(|()| read_control_line(&input));
     // Release the exclusive RX lease before network I/O or handoff.
     drop(input);

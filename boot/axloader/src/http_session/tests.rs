@@ -4,13 +4,15 @@ use core::cell::Cell;
 use httpboot_protocol::{
     DEVICE_PROTOCOL_VERSION, DEVICE_PROTOCOL_VERSION_HEADER, DeviceBootImage, DeviceBootJob,
     DeviceOperationError, LoaderDeviceStatus, LoaderHardwareInfo, LoaderOtaState,
-    LoaderSerialStatus, MacAddress, OtaSource, SerialBinding, SerialBindingMode, SerialParameters,
+    LoaderSerialStatus, MacAddress, OtaSource, SerialBinding, SerialBindingMode,
+    SerialFrameDecoder, SerialParameters, SerialProtocolError,
 };
 use sha2::{Digest, Sha256};
 
 use super::{
     BodyReadError, BodySource, BootBackend, BootController, ControllerConfig, OtaBackend,
-    OtaUploadError, OtaUploadRequest, RequestIo, SessionAction, handle_request, hex_encode,
+    OtaUploadError, OtaUploadRequest, RequestIo, SERIAL_BEACON_FRAME_LEN, SessionAction,
+    beacon_serial_id, format_serial_beacon_frame, handle_request, hex_encode, is_serial_bound,
     parse_axloader_seed, read_exact_body, wire::IoBodySource,
 };
 use crate::{
@@ -556,6 +558,14 @@ fn parses_strict_axloader_seed_bootarg() {
     );
     assert!(parse_axloader_seed("axloader.seed=00112233445566778899AABBCCDDEEFF").is_some());
     assert_eq!(parse_axloader_seed("console=ttyS0"), None);
+    assert_eq!(
+        parse_axloader_seed("-- axloader.seed=00112233445566778899aabbccddeeff"),
+        None
+    );
+    assert_eq!(
+        parse_axloader_seed("axloader.seed axloader.seed=00112233445566778899aabbccddeeff"),
+        None
+    );
     assert_eq!(parse_axloader_seed("axloader.seed=short"), None);
     assert_eq!(
         parse_axloader_seed("axloader.seed=00112233445566778899aabbccddeefg"),
@@ -572,4 +582,75 @@ fn parses_strict_axloader_seed_bootarg() {
         parse_axloader_seed("other.axloader.seed=00112233445566778899aabbccddeeff"),
         None
     );
+}
+
+#[test]
+fn serial_beacon_frame_matches_protocol() {
+    let frame = format_serial_beacon_frame(TEST_EPOCH).unwrap();
+    assert_eq!(frame.len(), SERIAL_BEACON_FRAME_LEN);
+    assert_eq!(
+        frame.as_slice(),
+        format!("\r\nAXLOADER-SERIAL/1 {TEST_EPOCH}\r\n").as_bytes()
+    );
+    let mut decoder = SerialFrameDecoder::default();
+    let decoded: Vec<_> = frame.into_iter().filter_map(|b| decoder.push(b)).collect();
+    assert_eq!(
+        decoded,
+        [*TEST_EPOCH.as_bytes().first_chunk::<32>().unwrap()]
+    );
+
+    for invalid in [
+        "short",
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123456789abcdef0123456789abcdeg",
+    ] {
+        assert_eq!(
+            format_serial_beacon_frame(invalid),
+            Err(SerialProtocolError::InvalidId)
+        );
+    }
+}
+
+#[test]
+fn serial_beacon_policy_handles_bound_unready_and_invalid_states() {
+    let mut ctrl = controller();
+    assert_eq!(ctrl.serial_beacon_id(), Some(TEST_EPOCH));
+    assert_eq!(beacon_serial_id(ctrl.serial(), false), Some(TEST_EPOCH));
+    assert_eq!(beacon_serial_id(ctrl.serial(), true), Some(TEST_EPOCH));
+    assert!(!is_serial_bound(ctrl.serial()));
+
+    let mut unready = ctrl.serial().clone();
+    unready.ready = false;
+    assert_eq!(beacon_serial_id(&unready, false), None);
+    assert_eq!(beacon_serial_id(&unready, true), Some(TEST_EPOCH));
+
+    let mut no_params = ctrl.serial().clone();
+    no_params.parameters = None;
+    assert_eq!(beacon_serial_id(&no_params, true), None);
+
+    let mut bad_params = ctrl.serial().clone();
+    bad_params.parameters = Some(SerialParameters {
+        baud_rate: 0,
+        ..SerialParameters::default()
+    });
+    assert_eq!(beacon_serial_id(&bad_params, true), None);
+
+    let mut bad_id = ctrl.serial().clone();
+    bad_id.serial_id = "UPPERCASE00000000000000000000000".into();
+    assert_eq!(beacon_serial_id(&bad_id, true), None);
+
+    let mut direct_bound = ctrl.serial().clone();
+    direct_bound.binding = Some(SerialBinding {
+        serial_id: TEST_EPOCH.into(),
+        binding_id: TEST_BINDING.into(),
+        mode: SerialBindingMode::Direct,
+    });
+    assert_eq!(beacon_serial_id(&direct_bound, true), None);
+    assert!(!is_serial_bound(&direct_bound));
+
+    let mut boot = MockBoot::default();
+    grant_serial(&mut ctrl, &mut boot);
+    assert_eq!(ctrl.serial_beacon_id(), None);
+    assert_eq!(beacon_serial_id(ctrl.serial(), true), None);
+    assert!(is_serial_bound(ctrl.serial()));
 }

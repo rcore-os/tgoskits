@@ -1723,15 +1723,17 @@ async fn boot_smoke(
         .await?;
     let binding_id = "1234567890abcdef1234567890abcdef";
     let bound = scenario.name == "no-options";
-    let frame = if bound {
-        let id = observed["serial"]["serial_id"]
-            .as_str()
-            .context("missing UART ID")?;
-        format!("AXLOADER-SERIAL/1 {id}")
+    let serial_id = if bound {
+        Some(
+            observed["serial"]["serial_id"]
+                .as_str()
+                .context("missing UART ID")?
+                .to_owned(),
+        )
     } else {
-        String::new()
+        None
     };
-    if bound {
+    if let Some(id) = serial_id.as_deref() {
         ensure!(
             observed["serial"]["ready"] == true,
             "firmware UART unavailable: {}",
@@ -1739,13 +1741,14 @@ async fn boot_smoke(
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let log = fs::read_to_string(root.join("ota-qemu.log")).unwrap_or_default();
-            if log.lines().any(|line| line.trim_end_matches('\r') == frame) {
+            let log = fs::read(root.join("ota-qemu.log")).unwrap_or_default();
+            if crate::axloader::serial::poll_matching_beacon(&log, id)?.is_some() {
                 break;
             }
             ensure!(
                 Instant::now() < deadline,
-                "UART identity frame did not arrive: {log}"
+                "UART identity frame did not arrive: {}",
+                String::from_utf8_lossy(&log)
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1797,12 +1800,11 @@ async fn boot_smoke(
             granted.text().await?
         );
     }
-    if bound {
-        let frames_before_revoke = fs::read_to_string(root.join("ota-qemu.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.trim_end_matches('\r') == frame)
-            .count();
+    if let Some(id) = serial_id.as_deref() {
+        let frames_before_revoke = crate::axloader::serial::verify_matching_beacon(
+            &fs::read(root.join("ota-qemu.log")).unwrap_or_default(),
+            id,
+        )?;
         let revoked = client
             .delete(format!(
                 "http://127.0.0.1:{port}/api/v1/serial/bindings/{binding_id}"
@@ -1840,12 +1842,10 @@ async fn boot_smoke(
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let frames = fs::read_to_string(root.join("ota-qemu.log"))
-                .unwrap_or_default()
-                .lines()
-                .filter(|line| line.trim_end_matches('\r') == frame)
-                .count();
-            if frames > frames_before_revoke {
+            let log = fs::read(root.join("ota-qemu.log")).unwrap_or_default();
+            if crate::axloader::serial::poll_matching_beacon(&log, id)?
+                .is_some_and(|frames| frames > frames_before_revoke)
+            {
                 break;
             }
             ensure!(

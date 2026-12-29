@@ -17,7 +17,7 @@ use regex::Regex;
 use tempfile::TempDir;
 
 use super::{
-    ArgsTestBoard, BoardTransport, aarch64_direct as direct,
+    ArgsTestBoard, BoardTransport, aarch64_direct as direct, serial,
     v7_client::{V7Client, sha256_hex},
 };
 use crate::{
@@ -179,10 +179,11 @@ async fn run_session(
     prepared.cfg.fail_regex = fail.clone();
     prepared.cfg.shell_check_steps = build_session_steps(
         &prepared.expected_file,
+        &prepared.seed,
         &prepared.run_id,
         &manifest,
         Some(fail),
-    );
+    )?;
 
     let temp = TempDir::new().context("failed to create temporary session file directory")?;
     fs::write(temp.path().join(SESSION_KERNEL_FILE), &prepared.kernel)
@@ -202,16 +203,18 @@ async fn run_session(
     drop(temp);
     drop(guard); // Drain the tee thread before parsing final console evidence.
 
-    let (log, overflowed) = read_capture(&capture);
+    let (raw_bytes, overflowed) = read_capture_bytes(&capture);
+    let log = String::from_utf8_lossy(&raw_bytes);
     let ev = direct::ConsoleEvidence::parse(&log);
     let fetch_ok_re = Regex::new(&fetch_ok_pattern(
         manifest.kernel_size,
         &manifest.kernel_sha256,
     ))
     .context("failed to compile expected fetch proof regex")?;
+    let serial_ok = serial::verify_matching_beacon(&raw_bytes, &prepared.seed).is_ok();
     let summary = format!(
-        "transport=session file={} file_ok={} file_err={:?} fetch_ok={} ready={} stopped={} \
-         hello={} ovf={overflowed}",
+        "transport=session file={} file_ok={} file_err={:?} serial_ok={serial_ok} fetch_ok={} \
+         ready={} stopped={} hello={} ovf={overflowed}",
         prepared.expected_file,
         ev.file_proof.is_some(),
         ev.file_error,
@@ -228,9 +231,10 @@ async fn run_session(
         "console capture exceeded {MAX_CAPTURE_BYTES} bytes; {summary}"
     );
     verify_session_evidence(
-        &log,
+        &raw_bytes,
         &ev,
         &prepared.expected_file,
+        &prepared.seed,
         &prepared.run_id,
         &manifest,
     )
@@ -306,7 +310,8 @@ async fn run_direct(
     };
 
     drop(guard); // Drain the tee thread before parsing final console evidence.
-    let (ev, overflowed) = parse_capture(&capture);
+    let (raw_bytes, overflowed) = read_capture_bytes(&capture);
+    let ev = direct::ConsoleEvidence::parse(&String::from_utf8_lossy(&raw_bytes));
     let summary = format!(
         "transport=direct file={} ip={:?} epoch={:?} file_ok={} file_err={:?} ready={} stopped={} \
          hello={} ovf={overflowed}",
@@ -319,12 +324,12 @@ async fn run_direct(
         ev.devices_stopped,
         ev.hello_world,
     );
-    let epoch = match (board_res, v7_res) {
+    let (epoch, serial_id) = match (board_res, v7_res) {
         (Err(be), Some(Err(ve))) => bail!("board error: {be:#}; v7 error: {ve:#}; {summary}"),
         (Err(be), _) => bail!("board error: {be:#}; {summary}"),
         (Ok(()), Some(Err(ve))) => bail!("v7 error: {ve:#}; {summary}"),
         (Ok(()), None) => bail!("v7 flow produced no result; {summary}"),
-        (Ok(()), Some(Ok(epoch))) => epoch,
+        (Ok(()), Some(Ok(identity))) => identity,
     };
     ensure!(
         !overflowed,
@@ -337,6 +342,7 @@ async fn run_direct(
         "console boot_epoch {:?} != HTTP v7 epoch `{epoch}`; {summary}",
         ev.boot_epoch
     );
+    serial::verify_matching_beacon(&raw_bytes, &serial_id).with_context(|| summary.clone())?;
     ensure!(
         ev.ready_to_handoff && ev.devices_stopped,
         "missing stop markers (ready={}, stopped={}); {summary}",
@@ -459,10 +465,12 @@ fn merge_session_fail_regex(existing: &[String]) -> Vec<String> {
 
 fn build_session_steps(
     expected_file: &str,
+    expected_serial_id: &str,
     run_id: &str,
     manifest: &SessionManifest,
     fail: Option<Vec<String>>,
-) -> Vec<ShellCheckStep> {
+) -> anyhow::Result<Vec<ShellCheckStep>> {
+    let beacon_pattern = serial::exact_beacon_line_regex(expected_serial_id)?;
     let passive = |patterns: Vec<String>| ShellCheckStep {
         shell_prefix: None,
         shell_cmd: None,
@@ -470,13 +478,17 @@ fn build_session_steps(
         fail_regex: fail.clone(),
         timeout: None,
     };
-    vec![
+    Ok(vec![
         // Accept `axloader_file_error:` here so network fetch diagnostics still run;
         // post-run verification enforces a valid `axloader_file_ok:` proof for pass.
         passive(vec![
             file_ok_pattern(expected_file),
             FILE_ERROR_PATTERN.to_owned(),
         ]),
+        // Gate `AXFETCH` on the exact complete standalone beacon line after file proof.
+        // In `ostool`, passive steps advance inside the same chunk loop, so beacon and
+        // `axloader_fetch_ready` arriving together remain race-free.
+        passive(vec![beacon_pattern]),
         ShellCheckStep {
             shell_prefix: Some(SESSION_FETCH_PREFIX.to_owned()),
             shell_cmd: Some(format!(
@@ -496,7 +508,7 @@ fn build_session_steps(
         passive(vec![DEVICES_STOPPED_PATTERN.to_owned()]),
         passive(vec![host_cmdline_pattern(run_id)]),
         passive(vec![HELLO_WORLD_PATTERN.to_owned()]),
-    ]
+    ])
 }
 
 fn file_ok_pattern(expected_file: &str) -> String {
@@ -521,12 +533,14 @@ fn host_cmdline_pattern(run_id: &str) -> String {
 }
 
 fn verify_session_evidence(
-    log: &str,
+    raw_bytes: &[u8],
     ev: &direct::ConsoleEvidence,
     expected_file: &str,
+    expected_serial_id: &str,
     run_id: &str,
     manifest: &SessionManifest,
 ) -> anyhow::Result<()> {
+    let log = String::from_utf8_lossy(raw_bytes);
     ev.ensure_no_failure()?;
     ensure!(
         !log.contains(SESSION_FETCH_ERROR_MARKER),
@@ -534,7 +548,7 @@ fn verify_session_evidence(
     );
     let file_ok_re = Regex::new(&file_ok_pattern(expected_file))
         .context("failed to compile expected file proof regex")?;
-    if !file_ok_re.is_match(log) {
+    if !file_ok_re.is_match(&log) {
         match ev.file_error.as_deref() {
             Some(detail) => bail!(
                 "missing valid `axloader_file_ok:` proof for `{expected_file}` \
@@ -543,13 +557,17 @@ fn verify_session_evidence(
             None => bail!("missing valid `axloader_file_ok:` proof for `{expected_file}`"),
         }
     }
+    let fetch_ready_offset =
+        serial::find_standalone_line_offset(raw_bytes, SESSION_FETCH_PREFIX.as_bytes())
+            .context("missing standalone `axloader_fetch_ready` console line")?;
+    serial::verify_matching_beacon_before(raw_bytes, expected_serial_id, fetch_ready_offset)?;
     let fetch_ok_re = Regex::new(&fetch_ok_pattern(
         manifest.kernel_size,
         &manifest.kernel_sha256,
     ))
     .context("failed to compile expected fetch proof regex")?;
     ensure!(
-        fetch_ok_re.is_match(log),
+        fetch_ok_re.is_match(&log),
         "missing matching `axloader_fetch_ok:` console proof"
     );
     ensure!(
@@ -573,7 +591,7 @@ async fn run_v7_flow(
     explicit_host: Option<&str>,
     port: u16,
     run_timeout: Duration,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, String)> {
     let (board_ip, epoch) = loop {
         let (ev, overflowed) = parse_capture(capture);
         ensure!(
@@ -599,47 +617,79 @@ async fn run_v7_flow(
         "HTTP v7 boot_epoch `{}` != console epoch `{epoch}`",
         status.boot_epoch
     );
-    let binding = direct::fresh_seed_hex()?;
-    let (ev, overflowed) = parse_capture(capture);
+    let serial_status = serial::require_ready_serial(&status)?;
+    let serial_id = serial_status.serial_id.clone();
     ensure!(
-        !overflowed,
-        "console capture exceeded {MAX_CAPTURE_BYTES} bytes"
-    );
-    ev.ensure_no_failure()?;
-    ensure!(
-        ev.boot_epoch
-            .as_deref()
-            .is_none_or(|e| e.eq_ignore_ascii_case(&epoch)),
-        "console boot_epoch changed before HTTP v7 mutations"
+        serial_status.binding.is_none(),
+        "expected unbound serial state before HTTP v7 mutations, got {:?}",
+        serial_status.binding
     );
     let left = deadline.saturating_duration_since(Instant::now());
-    tokio::time::timeout(left, client.verify_negative_flows(&epoch, &binding))
-        .await
-        .context("timed out during HTTP v7 negative checks")??;
+    wait_for_serial_beacon(capture, &serial_id, &epoch, left).await?;
+    client.verify_unbound_status(&epoch, &serial_id).await?;
+    let binding = direct::fresh_seed_hex()?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    tokio::time::timeout(
+        left,
+        client.verify_negative_flows(&epoch, &serial_id, &binding),
+    )
+    .await
+    .context("timed out during HTTP v7 negative checks")??;
 
     let cmdline = payload_cmdline(run_id, base);
     let left = deadline.saturating_duration_since(Instant::now());
     tokio::time::timeout(
         left,
-        client.upload_and_start(&epoch, &binding, run_id, kernel, &cmdline),
+        client.upload_and_start(&epoch, &serial_id, &binding, run_id, kernel, &cmdline),
     )
     .await
     .context("timed out during HTTP v7 upload_and_start")??;
-    Ok(epoch)
+    Ok((epoch, serial_id))
 }
 
-fn read_capture(capture: &Mutex<CaptureBuffer>) -> (String, bool) {
+async fn wait_for_serial_beacon(
+    capture: &Mutex<CaptureBuffer>,
+    expected_serial_id: &str,
+    expected_epoch: &str,
+    timeout: Duration,
+) -> anyhow::Result<usize> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let (raw_bytes, overflowed) = read_capture_bytes(capture);
+        ensure!(
+            !overflowed,
+            "console capture exceeded {MAX_CAPTURE_BYTES} bytes"
+        );
+        let ev = direct::ConsoleEvidence::parse(&String::from_utf8_lossy(&raw_bytes));
+        ev.ensure_no_failure()?;
+        ensure!(
+            ev.boot_epoch
+                .as_deref()
+                .is_none_or(|e| e.eq_ignore_ascii_case(expected_epoch)),
+            "console boot_epoch changed while waiting for serial beacon"
+        );
+        if let Some(count) = serial::poll_matching_beacon(&raw_bytes, expected_serial_id)? {
+            return Ok(count);
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for clean standalone serial beacon `{expected_serial_id}`");
+        }
+        tokio::time::sleep(V7_POLL_INTERVAL).await;
+    }
+}
+
+fn read_capture_bytes(capture: &Mutex<CaptureBuffer>) -> (Vec<u8>, bool) {
     // Copy under the lock and drop it before parsing or awaiting.
     let buf = capture.lock().unwrap_or_else(PoisonError::into_inner);
-    (
-        String::from_utf8_lossy(&buf.bytes).into_owned(),
-        buf.overflowed,
-    )
+    (buf.bytes.clone(), buf.overflowed)
 }
 
 fn parse_capture(capture: &Mutex<CaptureBuffer>) -> (direct::ConsoleEvidence, bool) {
-    let (log, overflowed) = read_capture(capture);
-    (direct::ConsoleEvidence::parse(&log), overflowed)
+    let (bytes, overflowed) = read_capture_bytes(capture);
+    (
+        direct::ConsoleEvidence::parse(&String::from_utf8_lossy(&bytes)),
+        overflowed,
+    )
 }
 
 #[cfg(test)]
