@@ -157,8 +157,10 @@ static void check_packet_permission(void)
     caps[0].effective &= ~bit;
     CHECK(syscall(SYS_capset, &hdr, caps) == 0);
     CHECK(socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP)) == -1 && errno == EPERM);
+    CHECK(socket(AF_PACKET, SOCK_STREAM, 0) == -1 && errno == EPERM);
     caps[0].effective |= bit;
     CHECK(syscall(SYS_capset, &hdr, caps) == 0);
+    CHECK(socket(AF_PACKET, SOCK_STREAM, 0) == -1 && errno == ESOCKTNOSUPPORT);
 }
 
 static void arp_exchange(int tap)
