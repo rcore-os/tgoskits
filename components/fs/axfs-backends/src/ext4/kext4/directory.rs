@@ -73,10 +73,7 @@ impl DirNodeOps for Inode {
     }
 
     fn directory_end_cursor(&self) -> VfsResult<DirectoryCursor> {
-        let Output::Metadata(meta) = self.fs().run(Operation::Stat { ino: self.number() })? else {
-            return Err(VfsError::Io);
-        };
-        Ok(DirectoryCursor::new(meta.size))
+        Ok(DirectoryCursor::new(wait(self.identity.stat())?.size))
     }
 }
 
@@ -241,14 +238,27 @@ impl Inode {
         }
     }
 
-    async fn displace(&self, op: Operation, slot: &CanonicalSlot<'_>) -> VfsResult<Output> {
-        if matches!(&op, Operation::RenameWithFlags { exchange: true, .. }) {
-            return self.fs().run_async(op).await;
-        }
-        let victim = slot
-            .entry()
-            .map(|entry| self.fs().retain(entry.inode() as u32));
-        self.fs().engine.displace(op, victim).await
+    async fn mutate(&self, op: Operation, slot: &CanonicalSlot<'_>) -> VfsResult<Output> {
+        let peer = match &op {
+            Operation::RenameWithFlags { new_parent, .. } if *new_parent != self.number() => {
+                Some(self.fs().retain(*new_parent))
+            }
+            _ => None,
+        };
+        let affected = match &op {
+            Operation::Link { ino, .. } => Some(self.fs().retain(*ino)),
+            Operation::Unlink { .. }
+            | Operation::RenameWithFlags {
+                exchange: false, ..
+            } => slot
+                .entry()
+                .map(|entry| self.fs().retain(entry.inode() as u32)),
+            _ => None,
+        };
+        self.fs()
+            .engine
+            .namespace(op, self.identity.clone(), peer, affected)
+            .await
     }
 
     fn renamed(
@@ -333,7 +343,7 @@ impl NamespaceDirMutOps for Inode {
             .access()
             .check_domain(self.fs().domain())
             .and_then(|()| self.create_operation(slot, spec, attr))
-            .and_then(|op| self.fs().run(op));
+            .and_then(|op| wait(self.mutate(op, slot)));
         self.installed(slot, result)
     }
 
@@ -345,7 +355,7 @@ impl NamespaceDirMutOps for Inode {
     ) -> NamespaceFuture<'a, InstallEffect> {
         Box::pin(async move {
             let result = match self.create_operation(slot, spec, attr) {
-                Ok(op) => self.fs().run_async(op).await,
+                Ok(op) => self.mutate(op, slot).await,
                 Err(error) => Err(error),
             };
             self.installed(slot, result)
@@ -362,7 +372,7 @@ impl NamespaceDirMutOps for Inode {
             txn.access()
                 .check_domain(self.fs().domain())
                 .and_then(|()| self.link_operation(slot, source))
-                .and_then(|(op, entry)| Ok((self.fs().run(op)?, entry))),
+                .and_then(|(op, entry)| Ok((wait(self.mutate(op, slot))?, entry))),
         )
     }
 
@@ -373,7 +383,7 @@ impl NamespaceDirMutOps for Inode {
     ) -> NamespaceFuture<'a, InstallEffect> {
         Box::pin(async move {
             linked(match self.link_operation(slot, source) {
-                Ok((op, entry)) => self.fs().run_async(op).await.map(|output| (output, entry)),
+                Ok((op, entry)) => self.mutate(op, slot).await.map(|output| (output, entry)),
                 Err(error) => Err(error),
             })
         })
@@ -388,7 +398,7 @@ impl NamespaceDirMutOps for Inode {
             .access()
             .check_domain(self.fs().domain())
             .and_then(|()| self.unlink_operation(slot))
-            .and_then(|op| wait(self.displace(op, slot)));
+            .and_then(|op| wait(self.mutate(op, slot)));
         self.unlinked(result)
     }
 
@@ -398,7 +408,7 @@ impl NamespaceDirMutOps for Inode {
     ) -> NamespaceFuture<'a, RemoveEffect> {
         Box::pin(async move {
             let result = match self.unlink_operation(slot) {
-                Ok(op) => self.displace(op, slot).await,
+                Ok(op) => self.mutate(op, slot).await,
                 Err(error) => Err(error),
             };
             self.unlinked(result)
@@ -416,7 +426,7 @@ impl NamespaceDirMutOps for Inode {
             .access()
             .check_domain(self.fs().domain())
             .and_then(|()| self.rename_operation(source, target, options))
-            .and_then(|op| wait(self.displace(op, target)));
+            .and_then(|op| wait(self.mutate(op, target)));
         self.renamed(source, options, target, result)
     }
 
@@ -428,7 +438,7 @@ impl NamespaceDirMutOps for Inode {
     ) -> NamespaceFuture<'a, RenameEffect> {
         Box::pin(async move {
             let result = match self.rename_operation(source, target, options) {
-                Ok(op) => self.displace(op, target).await,
+                Ok(op) => self.mutate(op, target).await,
                 Err(error) => Err(error),
             };
             self.renamed(source, options, target, result)

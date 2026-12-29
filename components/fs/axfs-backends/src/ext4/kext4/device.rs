@@ -100,12 +100,28 @@ impl Volume {
         run.complete(result)
     }
 
-    async fn transfer(&self, block_size: usize, op: IoOperation) -> VfsResult<Vec<u8>> {
-        let (block, len) = match &op {
-            IoOperation::Read { block, bytes } => (*block, *bytes),
-            IoOperation::Write { block, data } => (*block, data.len()),
-            IoOperation::Flush => (0, 0),
+    /// Borrow the destination for native async I/O. Blocking image workers
+    /// must retain their own buffer if the caller cancels the read.
+    pub(super) async fn read_into(
+        &self,
+        block_size: usize,
+        block: u64,
+        output: &mut [u8],
+    ) -> VfsResult<()> {
+        self.check_lease()?;
+        if let Endpoint::Async { io, .. } = &self.endpoint {
+            let lba = self.lba(block_size, block, output.len())?;
+            return io.read(lba, output).await.map_err(block_error_to_vfs_error);
+        }
+        let op = IoOperation::Read {
+            block,
+            bytes: output.len(),
         };
+        output.copy_from_slice(&self.transfer(block_size, op).await?);
+        Ok(())
+    }
+
+    fn lba(&self, block_size: usize, block: u64, len: usize) -> VfsResult<u64> {
         let offset = block
             .checked_mul(block_size as u64)
             .ok_or(VfsError::ValueOverflow)?;
@@ -117,7 +133,16 @@ impl Volume {
         {
             return Err(VfsError::InvalidInput);
         }
-        let lba = self.region.start_lba + offset / self.sector as u64;
+        Ok(self.region.start_lba + offset / self.sector as u64)
+    }
+
+    pub(super) async fn transfer(&self, block_size: usize, op: IoOperation) -> VfsResult<Vec<u8>> {
+        let (block, len) = match &op {
+            IoOperation::Read { block, bytes } => (*block, *bytes),
+            IoOperation::Write { block, data } => (*block, data.len()),
+            IoOperation::Flush => (0, 0),
+        };
+        let lba = self.lba(block_size, block, len)?;
         let mut output = if matches!(op, IoOperation::Read { .. }) {
             vec![0; len]
         } else {

@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ops::Deref;
 
 use super::NodeOps;
@@ -104,6 +104,21 @@ pub trait CachedWriteReservation: Send {
 /// Optional admission token for a cache that writes back complete pages.
 pub type CachedWriteBacking = Option<Box<dyn CachedWriteReservation>>;
 
+/// One page-cache writeback round on a single file. Each call transfers
+/// ownership of a contiguous snapshot. Calls are sequential but may be sparse.
+/// Success covers every byte. Failure or cancellation leaves the snapshot
+/// dirty for retry. A subsequent file sync is the durability boundary.
+///
+/// Dropping the round must be safe after any prefix. An implementation that
+/// submits I/O must retain its data and layout until that I/O has finished.
+pub trait FileWriteback: Send {
+    /// Write the complete snapshot at its original byte offset.
+    fn write(&mut self, offset: u64, bytes: Vec<u8>) -> VfsResult<()>;
+
+    /// Asynchronous counterpart of [`Self::write`].
+    fn write_async(&mut self, offset: u64, bytes: Vec<u8>) -> crate::VfsFuture<'_, ()>;
+}
+
 /// Byte-addressed regular-file operations implemented by filesystem backends.
 pub trait RegularFileOps: NodeOps {
     /// Creates operations for one new open file description after access checks.
@@ -152,6 +167,12 @@ pub trait RegularFileOps: NodeOps {
         end: u64,
     ) -> crate::VfsFuture<'_, CachedWriteBacking> {
         Box::pin(async move { self.reserve_cached_write(start, end) })
+    }
+
+    /// Optionally consume owned snapshots throughout one cache writeback
+    /// round. The default uses the ordinary positional write methods.
+    fn begin_writeback(&self) -> Option<Box<dyn FileWriteback + '_>> {
+        None
     }
 
     /// Writes a number of bytes starting from a given offset.

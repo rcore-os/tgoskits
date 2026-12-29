@@ -1,6 +1,6 @@
 //! TGOSKits binding for the portable ext4 state machine.
 //!
-//! The mount owns the volume and delegates every operation to one request.
+//! The engine owns the volume. File identities retain validated query results.
 //! Only weak references point back into the VFS tree.
 
 use alloc::{
@@ -162,11 +162,6 @@ impl Ext4Filesystem {
     }
 
     async fn run_async(&self, operation: Operation) -> VfsResult<Output> {
-        if let Operation::Link { ino, .. } = &operation {
-            let fs = self.this.upgrade().ok_or(VfsError::BadState)?;
-            let identity = fs.retain(*ino);
-            return self.engine.execute_file(operation, identity, false).await;
-        }
         self.engine.execute(Some(operation)).await
     }
 
@@ -209,6 +204,7 @@ impl Ext4Filesystem {
             fs: self.clone(),
             ino,
             lock: InodeLock::new(),
+            snapshots: engine::Snapshots::new(),
             writes: lifecycle::Lifecycle::new(),
             reservations: lifecycle::Lifecycle::new(),
             file: Mutex::new_initialized(Weak::new()),
@@ -373,6 +369,7 @@ struct Identity {
     fs: Arc<Ext4Filesystem>,
     ino: u32,
     lock: InodeLock,
+    snapshots: engine::Snapshots,
     writes: Arc<lifecycle::Lifecycle>,
     reservations: Arc<lifecycle::Lifecycle>,
     file: Mutex<Weak<Inode>>,

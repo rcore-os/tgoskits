@@ -53,9 +53,17 @@ impl Engine {
         self.journal.state.lock().wb.due(now)
     }
 
-    pub(super) async fn sync_journal(self: &Arc<Self>, scope: Option<(u32, bool)>) -> Result<()> {
-        let target = self.journal.state.lock().wb.request_sync(scope);
-        while let Some(commit) = self.elect(target, scope.is_none()).await? {
+    pub(super) async fn sync_volume(self: &Arc<Self>) -> Result<()> {
+        let target = self.journal.state.lock().wb.request_sync(None);
+        self.commit_through(target, true).await
+    }
+
+    pub(super) async fn commit_through(
+        self: &Arc<Self>,
+        target: u64,
+        checkpoint: bool,
+    ) -> Result<()> {
+        while let Some(commit) = self.elect(target, checkpoint).await? {
             // Transfer ownership before the next await. A cancelled waiter
             // cannot strand the log or block the detached-ticket queue.
             let engine = self.clone();

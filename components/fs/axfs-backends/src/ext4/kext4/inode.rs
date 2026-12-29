@@ -14,7 +14,7 @@ use super::{Inode, wait};
 
 // Bound retained user data and the transaction journal footprint. A short
 // transfer is reported to the caller, including for a single atomic append.
-const MAX_TRANSFER: usize = 128 * 1024;
+pub(super) const MAX_TRANSFER: usize = 128 * 1024;
 
 impl NodeOps for Inode {
     fn inode(&self) -> u64 {
@@ -50,12 +50,7 @@ impl NodeOps for Inode {
 
     fn metadata_async(&self) -> VfsFuture<'_, Metadata> {
         Box::pin(async move {
-            let Output::Metadata(inode) = self
-                .access_file(Operation::Stat { ino: self.number() })
-                .await?
-            else {
-                return Err(VfsError::Io);
-            };
+            let inode = self.identity.stat().await?;
             Ok(Metadata {
                 inode: inode.ino.into(),
                 device: 0,
@@ -97,9 +92,8 @@ impl NodeOps for Inode {
 
     fn sync_async(&self, data_only: bool) -> VfsFuture<'_, ()> {
         Box::pin(async move {
-            if self.this.is_some() {
-                return self.fs().run_async(Operation::Sync).await.map(|_| ());
-            }
+            // Directory entries are metadata even for a data-only sync.
+            let data_only = data_only && self.this.is_none();
             self.fs()
                 .engine
                 .execute_file(Operation::Sync, self.identity.clone(), data_only)
@@ -117,6 +111,11 @@ impl RegularFileOps for Inode {
     }
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         wait(self.read_at_async(buf, offset))
+    }
+    fn begin_writeback(&self) -> Option<Box<dyn axfs_ng_vfs::FileWriteback + '_>> {
+        Some(Box::new(super::engine::Writeback::new(
+            self.identity.clone(),
+        )))
     }
     fn needs_cached_write_reservation(&self) -> bool {
         true
@@ -203,20 +202,8 @@ impl RegularFileOps for Inode {
     }
 
     fn read_at_async<'a>(&'a self, buf: &'a mut [u8], offset: u64) -> VfsFuture<'a, usize> {
-        Box::pin(async move {
-            let operation = Operation::Read {
-                ino: self.number(),
-                offset,
-                len: buf.len().min(MAX_TRANSFER),
-            };
-            let Output::Data(data) = self.access_file(operation).await? else {
-                return Err(VfsError::Io);
-            };
-            buf.get_mut(..data.len())
-                .ok_or(VfsError::Io)?
-                .copy_from_slice(&data);
-            Ok(data.len())
-        })
+        let len = buf.len().min(MAX_TRANSFER);
+        Box::pin(self.identity.read(&mut buf[..len], offset))
     }
 
     fn write_at_async<'a>(&'a self, buf: &'a [u8], offset: u64) -> VfsFuture<'a, usize> {

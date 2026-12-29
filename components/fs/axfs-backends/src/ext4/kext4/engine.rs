@@ -34,13 +34,19 @@ const CACHE_PER_SHARD: usize = 8;
 const BATCH: usize = 32;
 
 mod journal;
+mod mapping;
+mod writeback;
 use journal::Journal;
+pub(super) use mapping::Snapshots;
+use writeback::DataSync;
+pub(super) use writeback::Writeback;
 
 pub(super) struct Engine {
     pub(super) core: Filesystem,
     pub(super) volume: Arc<Volume>,
     versions: Versions,
     journal: Journal,
+    data: DataSync,
     lifecycle: Arc<Lifecycle>,
     tickets: AtomicU64,
     pub(super) aborted: AtomicBool,
@@ -51,6 +57,14 @@ pub(super) struct Engine {
     publisher: Worker,
 }
 
+// Namespace admissions are retained through detached publication. Each
+// parent fsync can then wait for its own mutations, including cross-dir moves.
+struct Namespace {
+    _parent: (Arc<Identity>, Admission),
+    _peer: Option<(Arc<Identity>, Admission)>,
+    affected: Option<(Arc<Identity>, Admission)>,
+}
+
 impl Engine {
     pub(super) fn new(core: Filesystem, volume: Arc<Volume>) -> VfsResult<Arc<Self>> {
         Ok(Arc::new(Self {
@@ -59,6 +73,7 @@ impl Engine {
             lifecycle: Lifecycle::new(),
             versions: Versions::new(),
             journal: Journal::new(),
+            data: DataSync::default(),
             tickets: AtomicU64::new(1),
             aborted: AtomicBool::new(false),
             reaper: Worker::start("ext4-reaper")?,
@@ -82,7 +97,7 @@ impl Engine {
 
     pub(super) async fn flush_due(self: &Arc<Self>) -> VfsResult<()> {
         let _admission = self.admit()?;
-        self.sync_journal(None).await.map_err(vfs_error)
+        self.sync_volume().await.map_err(vfs_error)
     }
 
     pub(super) async fn shutdown(self: &Arc<Self>) -> VfsResult<()> {
@@ -94,20 +109,30 @@ impl Engine {
         self.start(op, None, None, None).await
     }
 
-    /// Keep the displaced inode alive until commit, even if the namespace
-    /// future disappears while the volume is writing its journal.
-    pub(super) async fn displace(
+    pub(super) async fn namespace(
         self: &Arc<Self>,
         op: Operation,
-        victim: Option<Arc<Identity>>,
+        parent: Arc<Identity>,
+        peer: Option<Arc<Identity>>,
+        affected: Option<Arc<Identity>>,
     ) -> VfsResult<Output> {
         let mount = self.admit()?;
-        let held = if let Some(inode) = &victim {
-            Some((inode.clone(), inode.writes.shared().await?, false))
-        } else {
-            None
+        let register = |dir: Arc<Identity>| -> VfsResult<_> {
+            let admission = dir.writes.enter()?;
+            Ok((dir, admission))
         };
-        self.start(Some(op), Some(mount), victim, held).await
+        let scope = Namespace {
+            _parent: register(parent)?,
+            _peer: peer.map(register).transpose()?,
+            affected: match affected {
+                Some(inode) => {
+                    let guard = inode.writes.shared().await?;
+                    Some((inode, guard))
+                }
+                None => None,
+            },
+        };
+        self.start(Some(op), Some(mount), Some(scope), None).await
     }
 
     pub(super) async fn execute_file(
@@ -117,7 +142,17 @@ impl Engine {
         data_only: bool,
     ) -> VfsResult<Output> {
         let mount = self.admit()?;
-        let file = if matches!(op, Operation::Truncate { .. }) {
+        let file = if matches!(
+            op,
+            Operation::Truncate { .. }
+                | Operation::Write { .. }
+                | Operation::Append { .. }
+                | Operation::PunchHole { .. }
+                | Operation::ZeroRange { .. }
+                | Operation::CollapseRange { .. }
+                | Operation::InsertRange { .. }
+                | Operation::Preallocate { .. }
+        ) {
             identity.writes.exclusive().await?
         } else {
             identity.writes.shared().await?
@@ -138,29 +173,48 @@ impl Engine {
         self: &Arc<Self>,
         op: Option<Operation>,
         admission: Option<Admission>,
-        victim: Option<Arc<Identity>>,
+        namespace: Option<Namespace>,
         file: Option<(Arc<Identity>, Admission, bool)>,
     ) -> VfsResult<Output> {
+        if let Some(query) = op.as_ref().filter(|op| op.is_query()) {
+            return self.query(query).await.map(|(out, _)| out);
+        }
         let engine = self.clone();
         Ticket::new(&self.cleanup, move |publishing| {
             Box::pin(async move {
                 let _admission = admission;
                 // Keep the inode and its fence live through detached publication.
                 if matches!(op, Some(Operation::Sync)) {
-                    let scope = file.as_ref().map(|(inode, _, data)| (inode.ino, *data));
-                    engine.sync_journal(scope).await.map_err(vfs_error)?;
-                    if scope.is_some() && engine.core.superblock().features().has_journal() {
+                    if let Some((inode, _, data_only)) = &file
+                        && engine.core.superblock().features().has_journal()
+                    {
+                        engine.data.sync(&engine, (inode.ino, *data_only)).await?;
                         return Ok(Output::Done);
                     }
+                    engine.sync_volume().await.map_err(vfs_error)?;
                 }
                 let _file = file;
+                let victim = namespace
+                    .as_ref()
+                    .and_then(|change| change.affected.as_ref())
+                    .map(|(inode, _)| inode.as_ref());
                 engine
-                    .run_request(op.as_ref(), &publishing, victim.as_deref())
+                    .run_request(op.as_ref(), &publishing, victim)
                     .await
+                    .map(|(out, _)| out)
                     .map_err(vfs_error)
             })
         })
         .await
+    }
+
+    // Read-only requests never publish. The caller keeps the admissions
+    // until completion and can drop the entire request on cancellation.
+    async fn query(self: &Arc<Self>, op: &Operation) -> VfsResult<(Output, Observations)> {
+        debug_assert!(op.is_query());
+        Box::pin(self.run_request(Some(op), &AtomicBool::new(false), None))
+            .await
+            .map_err(vfs_error)
     }
 
     async fn run_request(
@@ -168,7 +222,7 @@ impl Engine {
         op: Option<&Operation>,
         publishing: &AtomicBool,
         victim: Option<&Identity>,
-    ) -> ::kext4::Result<Output> {
+    ) -> ::kext4::Result<(Output, Observations)> {
         let mut continuing = false;
         loop {
             let result = match self.prepare(op, continuing) {
@@ -177,11 +231,11 @@ impl Engine {
             };
             match result {
                 Err(Error::Busy) => continue,
-                Ok(Output::Restart) => {
+                Ok((Output::Restart, _)) => {
                     // The previous prefix is visible. Even a cancelled caller
                     // must finish the orphan or shrink before releasing its lease.
                     publishing.store(true, Ordering::Release);
-                    if let Err(error) = self.sync_journal(None).await {
+                    if let Err(error) = self.sync_volume().await {
                         self.abort_journal();
                         return Err(error);
                     }
@@ -205,17 +259,18 @@ impl Engine {
             Some(operation) => self.core.submit(id, operation.clone())?,
             None => self.core.recover(id)?,
         };
+        if request.is_query() {
+            return Ok(request);
+        }
         let now = ax_block::os::time::wall_time();
         let request = request
             .restartable(continuing)
             .with_context(now.as_secs(), 0)
             .with_time_nanos(now.subsec_nanos());
-        if request.is_query()
-            || matches!(
-                op,
-                None | Some(Operation::Grow { .. } | Operation::RecoverOrphans | Operation::Sync)
-            )
-        {
+        if matches!(
+            op,
+            None | Some(Operation::Grow { .. } | Operation::RecoverOrphans | Operation::Sync)
+        ) {
             return Ok(request);
         }
         Ok(request.buffered(&self.journal.state.lock().wb))
@@ -234,7 +289,7 @@ impl Engine {
         mut request: Request<'_>,
         publishing: &AtomicBool,
         victim: Option<&Identity>,
-    ) -> ::kext4::Result<Output> {
+    ) -> ::kext4::Result<(Output, Observations)> {
         let mut observed = Observations::default();
         let mut grant = None;
         let mut step = self.advance(&mut request, Input::Run, &mut observed)?;
@@ -261,7 +316,7 @@ impl Engine {
                         };
                         if matches!(joined, Err(Error::Busy)) {
                             drop(lease);
-                            self.sync_journal(None).await?;
+                            self.sync_volume().await?;
                             return Err(Error::Busy);
                         }
                         joined?;
@@ -284,7 +339,7 @@ impl Engine {
                     {
                         identity.mark_removed();
                     }
-                    return outcome.result;
+                    return outcome.result.map(|out| (out, observed));
                 }
                 Step::Yield => {
                     let mut yielded = false;

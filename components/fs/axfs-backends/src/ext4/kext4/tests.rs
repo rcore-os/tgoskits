@@ -39,6 +39,10 @@ fn journaled_mount_open_unlink_and_reopen() {
                     &AllowAllPolicy,
                 )
                 .await?;
+            fs.flush_async().await?;
+            let dir = context.resolve_async("/work").await?;
+            check_file_fence(&dir.entry().downcast::<Inode>()?).await?;
+            image.check_mapped_writeback(&fs, &context).await?;
             context.write_async("/work/value", b"old").await?;
             let open = OpenOptions::new()
                 .read(true)
@@ -196,6 +200,65 @@ impl Image {
                 .success()
         );
         image
+    }
+
+    // Suspend a sparse overwrite after device submission. Cancelling the
+    // waiter must not let a shrink recycle that block while I/O is in flight.
+    async fn check_mapped_writeback(&self, fs: &Filesystem, context: &FsContext) -> VfsResult<()> {
+        use axfs_ng_vfs::{FileRangeOperation, NodeOps, RegularFileOps};
+        let path = "/work/runs";
+        context.write_async(path, b"").await?;
+        let entry = context.resolve_async(path).await?;
+        let inode = entry.entry().downcast::<Inode>()?;
+        let page = [0x23; 4096];
+        assert_eq!(inode.write_at_async(&page.repeat(3), 0).await?, 12288);
+        fs.flush_async().await?;
+        let mut out = [0; 4096];
+        assert_eq!(inode.read_at_async(&mut out, 8192).await?, 4096);
+        assert_eq!(out, page);
+        assert!(
+            inode
+                .reserve_cached_write_async(8192, 12288)
+                .await?
+                .is_none()
+        );
+        let mut round = inode.begin_writeback().unwrap();
+        round.write_async(0, alloc::vec![0x44; 4096]).await?;
+        inode.read_at_async(&mut out, 0).await?;
+        assert_eq!(out, [0x44; 4096]);
+
+        self.1.armed.store(true, Ordering::Release);
+        let mut write = round.write_async(8192, alloc::vec![0x55; 4096]);
+        poll_fn(|cx| {
+            self.1.ready.register(cx.waker());
+            if self.1.blocked.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            assert!(write.as_mut().poll(cx).is_pending());
+            Poll::Pending
+        })
+        .await;
+        drop(write);
+        drop(round);
+        let mut shrink = inode.set_len_async(8193);
+        poll_fn(|cx| {
+            assert!(shrink.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        self.1.resume.notify();
+        shrink.await?;
+        self.1.blocked.store(false, Ordering::Release);
+        inode.sync_async(true).await?;
+        assert_eq!(inode.len_async().await?, 8193);
+        assert_eq!(inode.read_at_async(&mut out, 8192).await?, 1);
+        assert_eq!(out[0], 0x55);
+        assert_eq!(inode.read_at_async(&mut out, 4096).await?, 4096);
+        assert_eq!(out, page);
+        inode.operate_range(4096, 4096, FileRangeOperation::PunchHole)?;
+        assert_eq!(inode.read_at_async(&mut out, 4096).await?, 4096);
+        assert_eq!(out, [0; 4096]);
+        fs.flush_async().await
     }
 
     // Stop at the first write, when the caller can no longer roll back.
