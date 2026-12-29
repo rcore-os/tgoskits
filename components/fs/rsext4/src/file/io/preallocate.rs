@@ -154,22 +154,9 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
     if !options.keep_size {
         let allocated_end = core::cmp::min(logical.saturating_mul(block_size), end);
         if allocated_end > old_size {
-            // The last block may hold bytes past the old end, which a write
-            // whose size a power loss dropped leaves there.
-            zero_mapped_inode_tail(device, fs, inode_num, &mut inode, old_size)?;
-            let current_inode = inode;
-            let size_result = fs.with_metadata_transaction(device, 1, |fs, device| {
-                let mut updated_inode = current_inode;
-                updated_inode.i_size_lo = allocated_end as u32;
-                updated_inode.i_size_high = (allocated_end >> 32) as u32;
-                fs.finalize_inode_update(
-                    device,
-                    inode_num,
-                    &mut updated_inode,
-                    Ext4InodeMetadataUpdate::preserve_write_metadata(),
-                )?;
-                fs.inodetable_cache.flush(device, inode_num)
-            });
+            // An allocation that already failed is the error this reports.
+            let size_result =
+                publish_reserved_size(device, fs, inode_num, inode, old_size, allocated_end);
             if allocation_error.is_none() {
                 size_result?;
             }
@@ -177,6 +164,32 @@ pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
     }
 
     allocation_error.map_or(Ok(()), Err)
+}
+
+/// Zeroes the old last block past `old_size` and publishes `new_size`.
+fn publish_reserved_size<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    mut inode: Ext4Inode,
+    old_size: u64,
+    new_size: u64,
+) -> Ext4Result<()> {
+    // The last block may hold bytes past the old end, which a write whose
+    // size a power loss dropped leaves there.
+    zero_mapped_inode_tail(device, fs, inode_num, &mut inode, old_size)?;
+    fs.with_metadata_transaction(device, 1, |fs, device| {
+        let mut updated_inode = inode;
+        updated_inode.i_size_lo = new_size as u32;
+        updated_inode.i_size_high = (new_size >> 32) as u32;
+        fs.finalize_inode_update(
+            device,
+            inode_num,
+            &mut updated_inode,
+            Ext4InodeMetadataUpdate::preserve_write_metadata(),
+        )?;
+        fs.inodetable_cache.flush(device, inode_num)
+    })
 }
 
 struct PreallocationChunk<'a> {
