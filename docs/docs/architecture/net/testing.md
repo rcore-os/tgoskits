@@ -17,14 +17,15 @@ sidebar_label: "测试与限制"
 
 ### 1.2 Starry 系统测试
 
-执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下七个程序各自的执行结果。
+执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下八个程序各自的执行结果。
 
 | 程序 | 观察内容 |
 | --- | --- |
-| `linux-socket` | Linux v7.1 的协议族、套接字类型与协议号组合 |
-| `linux-connect-zero` | Linux v7.1 的零地址连接行为 |
-| `linux-reuseaddr-conflict` | Linux v7.1 的地址复用冲突判定 |
-| `linux-netns-cookie` | Linux v7.1 的网络空间标识非零且彼此不同 |
+| `linux-socket` | Linux v7.4 的协议族、套接字类型与协议号组合 |
+| `linux-connect-zero` | Linux v7.4 的零地址连接行为 |
+| `linux-reuseaddr-conflict` | Linux v7.4 的地址复用冲突判定 |
+| `linux-netns-cookie` | Linux v7.4 的网络空间标识非零且彼此不同 |
+| `linux-udp-splice` | Linux v7.4 新增的 UDP 分段校验测试，检查 IPv4、IPv6 与 IPv4 映射地址下的 54 种组合 |
 | `host-network` | 独立网络空间、流连接与本地凭据 |
 | `link-control` | TAP 生命周期、RTM_GETLINK 和 RTM_GETADDR 多段响应、AF_PACKET 权限与 ARP 回包 |
 | `uring-network` | 提供缓冲区及注册缓冲区环的接收行为 |
@@ -33,7 +34,9 @@ sidebar_label: "测试与限制"
 
 ## 2. 上游来源与适配范围
 
-四个上游程序取自 [Linux v7.1 的网络自测目录](https://github.com/torvalds/linux/tree/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/tools/testing/selftests/net)。保留 `socket.c`、`sk_connect_zero_addr.c`、`reuseaddr_conflict.c` 和 `so_netns_cookie.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供其中两份程序用到的 GNU 错误报告接口。`socket.c` 只依赖测试框架的 `ARRAY_SIZE`，其本地头还适配 musl 的 `strerror_r`，并按 v7.1 的 `include/linux/socket.h` 把旧交叉工具链里的 `AF_MAX` 从 45 更新为 46。45 已分配给 MCTP，不能用来验证未定义协议族。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。另三个程序是仓库内的端到端测试。
+五个上游程序取自 [Linux v7.4 的网络自测目录](https://github.com/torvalds/linux/tree/87b69755cfd30f028f8f8822a7f1ea88036f7d88/tools/testing/selftests/net)。保留 `socket.c`、`sk_connect_zero_addr.c`、`reuseaddr_conflict.c`、`so_netns_cookie.c` 和 `udp_splice_checksum.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供其中两份程序用到的 GNU 错误报告接口。`socket.c` 只依赖测试框架的 `ARRAY_SIZE`，其本地头还适配 musl 的 `strerror_r`，并按 v7.4 的 `include/linux/socket.h` 把旧交叉工具链里的 `AF_MAX` 从 45 更新为 46。45 已分配给 MCTP，不能用来验证未定义协议族。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。另三个程序是仓库内的端到端测试。
+
+`linux-udp-splice` 直接包含上游的 `tools/testing/selftests/kselftest.h`，检查管道拼接、奇偶长度的载荷和跨页输入。每种地址族都检查连接和未连接的 UDP 套接字。前缀即使为空也通过 `MSG_MORE` 保留目的地址，随后用 `SPLICE_F_MORE` 追加数据，最后一次零长度发送产生一份完整数据报。验收时核对 TAP 汇总中的通过数及跳过数。
 
 要单独诊断一个程序，可以运行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/uring-network`，将最后一段替换为表中程序名即可。系统调用的常见错误路径还由现有 `ltp-syscalls` 批次验证。Linux 网络自测中需要 veth、转发、BPF 或特定网卡的脚本具有额外前提，不能把这一小组程序的结果推广到整个上游套件。
 
