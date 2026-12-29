@@ -14,7 +14,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 
 [dependencies]
 ax-atomic.workspace = true
-ax-driver = { workspace = true, features = ["display"] }
+ax-driver = { workspace = true, default-features = false, features = ["display"] }
 ax-hal.workspace = true
 ax-lazyinit.workspace = true
 ax-memory-addr.workspace = true
@@ -29,3 +29,5 @@ rdif-image.workspace = true
 virtio-gpu = { workspace = true, features = ["render"] }
 thiserror.workspace = true
 
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-driver = { workspace = true, default-features = false, features = ["display", "acpi"] }

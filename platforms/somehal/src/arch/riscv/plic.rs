@@ -11,7 +11,9 @@ use rdrive::{
     register::{FdtInfo, ProbeFdt},
 };
 
-use super::irq::{ExternalIrqBackend, external_backend, install_backend};
+#[cfg(target_arch = "riscv64")]
+use super::irq::external_backend;
+use super::irq::{ExternalIrqBackend, install_backend};
 use crate::{
     common::ioremap,
     irq::{IrqDomainId, IrqError, IrqId},
@@ -77,10 +79,13 @@ impl PlicClaim {
 
 #[derive(Clone, Copy, Default)]
 struct PlicSourceState {
+    #[cfg(target_arch = "riscv64")]
     host_actions: usize,
     guest: GuestSource,
 }
 
+/// Guest ownership state; only riscv64 hypervisor paths construct `Active`/`Retired`.
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum GuestSource {
     #[default]
@@ -93,6 +98,7 @@ enum GuestSource {
     },
 }
 
+#[cfg(target_arch = "riscv64")]
 pub(crate) fn claim_host_line(hwirq: rdif_intc::HwIrq) -> Result<(), rdif_intc::IrqError> {
     use crate::irq::IrqError;
 
@@ -107,6 +113,7 @@ pub(crate) fn claim_host_line(hwirq: rdif_intc::HwIrq) -> Result<(), rdif_intc::
     Ok(())
 }
 
+#[cfg(target_arch = "riscv64")]
 pub(crate) fn release_host_line(hwirq: rdif_intc::HwIrq) {
     let handler = get_irq_handler().expect("reserved host PLIC IRQ has a controller");
     let mut sources = handler.states.lock_irqsave();
@@ -114,6 +121,7 @@ pub(crate) fn release_host_line(hwirq: rdif_intc::HwIrq) {
     *actions = actions.checked_sub(1).expect("reserved host PLIC IRQ");
 }
 
+#[cfg(target_arch = "riscv64")]
 pub(super) fn activate_guest_sources(
     sources: &[(u32, Option<rdif_intc::Trigger>)],
     target_cpu: usize,
@@ -178,6 +186,7 @@ pub(super) fn activate_guest_sources(
     .ok_or(IrqError::Controller)?
 }
 
+#[cfg(target_arch = "riscv64")]
 pub(super) fn deactivate_guest_source(source: NonZeroU32) -> Result<(), crate::irq::IrqError> {
     use crate::irq::IrqError;
 
@@ -206,6 +215,7 @@ pub(super) fn deactivate_guest_source(source: NonZeroU32) -> Result<(), crate::i
     .ok_or(IrqError::Controller)?
 }
 
+#[cfg(target_arch = "riscv64")]
 fn get_irq_handler() -> Option<&'static RiscvPlicIrqHandler> {
     match external_backend()? {
         ExternalIrqBackend::Plic(handler) => Some(*handler),
@@ -214,6 +224,7 @@ fn get_irq_handler() -> Option<&'static RiscvPlicIrqHandler> {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
 fn with_plic<R>(op: &str, f: impl FnOnce(&mut RiscvPlic) -> R) -> Option<R> {
     let handler = get_irq_handler()?;
     let intc = crate::irq::intc_by_domain(handler.domain()).ok()?;
@@ -448,6 +459,7 @@ impl RiscvPlicIrqHandler {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
 pub(super) fn complete_deferred_claim(context: usize, source: NonZeroU32) -> bool {
     let Some(ExternalIrqBackend::Plic(handler)) = external_backend() else {
         warn!("RISC-V PLIC IRQ handler is not registered when completing a deferred claim");
