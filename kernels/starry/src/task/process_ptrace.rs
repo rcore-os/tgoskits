@@ -2435,7 +2435,7 @@ mod axtests {
         SyscallTraceState,
     };
     use crate::{
-        signal::Signo,
+        signal::{SignalInfo, Signo},
         task::{PidIdentity, ProcessData, TidNumber},
     };
 
@@ -3121,6 +3121,10 @@ mod axtests {
         };
 
         let namespace = new_test_pid_namespace();
+        // Reserve PID 1 in this test namespace so `parent_data` exercises
+        // normal (non-init) signal delivery semantics rather than PID-1
+        // default-signal ignoring.
+        let (init_id, init_tgid) = new_test_process_identity(&namespace);
         let (leader_id, leader_tgid) = new_test_process_identity(&namespace);
         let (thread_child_id, thread_child_tgid) = new_test_process_identity(&namespace);
         let (fork_child_id, fork_child_tgid) = new_test_process_identity(&namespace);
@@ -3268,108 +3272,160 @@ mod axtests {
         // inherit -> exact wait -> edit regs -> PTRACE_SYSCALL -> child startup
         // entry -> edited regs applied, old stop cleared, next Entry commits
         // and can be waited/resumed.
-        let verify_early_syscall_resume_after_inherit = |child_data: &Arc<ProcessData>,
-                                                         child_id: &Arc<PidIdentity>,
-                                                         child_tid: TidNumber,
-                                                         option_flag: usize,
-                                                         event: u32,
-                                                         edited_arg0: usize| {
-            let initial_uctx = UserContext::new(0x1000, 0x2000.into(), 0x1111);
-            let inh = parent_data
-                .prepare_ptrace_clone_inheritance(&leader_id, option_flag, event)
-                .expect("leader must prepare inheritance");
-            assert!(parent_data.commit_ptrace_clone_inheritance(
-                &inh,
-                child_data,
-                child_id,
-                &initial_uctx,
-            ));
-            assert!(child_data.is_thread_ptraced_by(child_id, &tracer_b));
+        let verify_early_syscall_resume_after_inherit =
+            |child_data: &Arc<ProcessData>,
+             child_id: &Arc<PidIdentity>,
+             child_tid: TidNumber,
+             option_flag: usize,
+             event: u32,
+             edited_arg0: usize,
+             injected_sig: Option<Signo>| {
+                let initial_uctx = UserContext::new(0x1000, 0x2000.into(), 0x1111);
+                let inh = parent_data
+                    .prepare_ptrace_clone_inheritance(&leader_id, option_flag, event)
+                    .expect("leader must prepare inheritance");
+                assert!(parent_data.commit_ptrace_clone_inheritance(
+                    &inh,
+                    child_data,
+                    child_id,
+                    &initial_uctx,
+                ));
+                assert!(child_data.is_thread_ptraced_by(child_id, &tracer_b));
 
-            // Tracer consumes the inherited initial SIGSTOP, edits registers,
-            // and resumes with PTRACE_SYSCALL before the child runs.
-            let waited = child_data
-                .ptrace_wait_stop_for_tracer(&tracer_b, Some(child_tid), PtraceWaitAction::Consume)
-                .expect("tracer_b must wait inherited child stop");
-            assert_eq!(waited.signo, Signo::SIGSTOP);
-            child_data
-                .update_ptrace_stop_user_regs_for(child_tid, None, |reg_uctx, _| {
-                    reg_uctx.set_arg0(edited_arg0);
-                    Ok::<(), ()>(())
-                })
-                .expect("tracer_b register edit on initial stop must succeed");
-            assert!(child_data.resume_ptrace_thread(
-                child_id,
-                &tracer_b,
-                PtraceResumeMode::Syscall,
-                0,
-            ));
+                // Tracer consumes the inherited initial SIGSTOP, edits registers,
+                // and resumes with PTRACE_SYSCALL (with optional signal injection)
+                // before the child runs.
+                let waited = child_data
+                    .ptrace_wait_stop_for_tracer(
+                        &tracer_b,
+                        Some(child_tid),
+                        PtraceWaitAction::Consume,
+                    )
+                    .expect("tracer_b must wait inherited child stop");
+                assert_eq!(waited.signo, Signo::SIGSTOP);
+                child_data
+                    .update_ptrace_stop_user_regs_for(child_tid, None, |reg_uctx, _| {
+                        reg_uctx.set_arg0(edited_arg0);
+                        Ok::<(), ()>(())
+                    })
+                    .expect("tracer_b register edit on initial stop must succeed");
+                assert!(child_data.resume_ptrace_thread(
+                    child_id,
+                    &tracer_b,
+                    PtraceResumeMode::Syscall,
+                    injected_sig.map_or(0, |s| s as u32),
+                ));
 
-            // Child reaches its startup entry for the first time: must consume
-            // the pre-resumed stop without blocking or notifying, apply the
-            // edited registers, publish the updated context, and clear `stops`.
-            let mut child_uctx = initial_uctx;
-            let mut published_arg0 = None;
-            let handled = crate::task::handle_initial_ptrace_stop_with(
-                child_data,
-                child_id,
-                &mut child_uctx,
-                |_, _, _, _| panic!("pre-resumed initial stop must not enter wait_stopped"),
-                |resumed_uctx, _| {
-                    published_arg0 = Some(resumed_uctx.arg0());
-                },
-            );
-            assert!(handled);
-            assert_eq!(child_uctx.arg0(), edited_arg0);
-            assert_eq!(published_arg0, Some(edited_arg0));
-            assert!(!child_data.has_ptrace_stop(child_tid));
-            assert!(matches!(
-                child_data.inspect_initial_ptrace_stop_for(child_id),
-                InitialPtraceStop::None
-            ));
+                // Child reaches its startup entry for the first time: must consume
+                // the pre-resumed stop without blocking or notifying, apply the
+                // edited registers, publish the updated context, preserve the
+                // injected resume signal, and clear `stops`.
+                let mut child_uctx = initial_uctx;
+                let mut published_arg0 = None;
+                let resume_outcome = crate::task::handle_initial_ptrace_stop_with(
+                    child_data,
+                    child_id,
+                    &mut child_uctx,
+                    |_, _, _, _| panic!("pre-resumed initial stop must not enter wait_stopped"),
+                    |resumed_uctx, _| {
+                        published_arg0 = Some(resumed_uctx.arg0());
+                    },
+                );
+                assert_eq!(resume_outcome, Some(injected_sig));
+                assert_eq!(child_uctx.arg0(), edited_arg0);
+                assert_eq!(published_arg0, Some(edited_arg0));
+                assert!(!child_data.has_ptrace_stop(child_tid));
+                assert!(matches!(
+                    child_data.inspect_initial_ptrace_stop_for(child_id),
+                    InitialPtraceStop::None
+                ));
 
-            // Next syscall Entry must commit (never Busy), be waited, and resume.
-            let trace_state = child_data
-                .ptrace
-                .syscall_trace_if_active(|| (child_tid, child_id.clone()));
-            assert!(matches!(trace_state, Some((_, SyscallTraceState::Entry))));
-            let entry_rel = child_data
-                .prepare_ptrace_stop_for(child_id)
-                .expect("child must still be traced for next syscall Entry");
-            match child_data.commit_ptrace_stop_for(
-                child_id,
-                entry_rel,
-                Signo::SIGTRAP,
-                &child_uctx,
-                PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 39, edited_arg0),
-                None,
-            ) {
-                PtraceStopCommit::Committed(entry_tracer) => {
-                    assert!(Arc::ptr_eq(&entry_tracer, &tracer_b));
+                let thread_sig = crate::signal::api::ThreadSignalManager::new(
+                    child_tid.get(),
+                    child_data.signal.clone(),
+                )
+                .expect("test ThreadSignalManager allocation must succeed");
+                if let Some(sig) = injected_sig {
+                    // Unblocked injected signal is queued onto the thread and
+                    // bypasses a duplicate signal-delivery-stop (matching Linux
+                    // `ptrace_signal` on initial SIGSTOP).
+                    crate::task::deliver_initial_ptrace_resume_signal_with(
+                        child_data,
+                        child_id,
+                        thread_sig.signal_blocked(sig),
+                        sig,
+                        |s| {
+                            assert!(thread_sig.send_signal(SignalInfo::new_kernel(s), true));
+                        },
+                    );
+                    assert!(thread_sig.pending().has(sig));
+                    assert!(child_data.take_ptrace_resume_signal_bypass_for(child_tid, sig));
+
+                    // When the injected signal is blocked in the thread mask,
+                    // it is still queued but must NOT arm the ptrace bypass so
+                    // later unblocking reports a normal signal-delivery-stop.
+                    let mut blocked_mask = crate::signal::SignalSet::default();
+                    blocked_mask.add(sig);
+                    thread_sig.set_blocked(blocked_mask);
+                    crate::task::deliver_initial_ptrace_resume_signal_with(
+                        child_data,
+                        child_id,
+                        thread_sig.signal_blocked(sig),
+                        sig,
+                        |s| {
+                            assert!(!thread_sig.send_signal(SignalInfo::new_kernel(s), true));
+                        },
+                    );
+                    assert!(thread_sig.pending().has(sig));
+                    assert!(!child_data.take_ptrace_resume_signal_bypass_for(child_tid, sig));
                 }
-                PtraceStopCommit::Busy => {
-                    panic!("stale initial stop must not block next syscall Entry with Busy");
+
+                // Next syscall Entry must commit (never Busy), be waited, and resume.
+                let trace_state = child_data
+                    .ptrace
+                    .syscall_trace_if_active(|| (child_tid, child_id.clone()));
+                assert!(matches!(trace_state, Some((_, SyscallTraceState::Entry))));
+                let entry_rel = child_data
+                    .prepare_ptrace_stop_for(child_id)
+                    .expect("child must still be traced for next syscall Entry");
+                match child_data.commit_ptrace_stop_for(
+                    child_id,
+                    entry_rel,
+                    Signo::SIGTRAP,
+                    &child_uctx,
+                    PtraceStopKind::syscall(PtraceSyscallPhase::Entry, 39, edited_arg0),
+                    None,
+                ) {
+                    PtraceStopCommit::Committed(entry_tracer) => {
+                        assert!(Arc::ptr_eq(&entry_tracer, &tracer_b));
+                    }
+                    PtraceStopCommit::Busy => {
+                        panic!("stale initial stop must not block next syscall Entry with Busy");
+                    }
+                    PtraceStopCommit::Aborted => {
+                        panic!("active trace relation must not abort syscall Entry");
+                    }
                 }
-                PtraceStopCommit::Aborted => {
-                    panic!("active trace relation must not abort syscall Entry");
-                }
-            }
-            let entry_waited = child_data
-                .ptrace_wait_stop_for_tracer(&tracer_b, Some(child_tid), PtraceWaitAction::Consume)
-                .expect("tracer_b must wait next syscall Entry stop");
-            assert_eq!(entry_waited.signo, Signo::SIGTRAP);
-            assert!(child_data.resume_ptrace_thread(
-                child_id,
-                &tracer_b,
-                PtraceResumeMode::Cont,
-                0,
-            ));
-            let (entry_resumed_uctx, _, _) = child_data
-                .take_ptrace_stop_resume_state_for(child_tid, entry_rel)
-                .expect("child must consume resumed syscall Entry stop");
-            assert_eq!(entry_resumed_uctx.arg0(), edited_arg0);
-            assert!(!child_data.has_ptrace_stop(child_tid));
-        };
+                let entry_waited = child_data
+                    .ptrace_wait_stop_for_tracer(
+                        &tracer_b,
+                        Some(child_tid),
+                        PtraceWaitAction::Consume,
+                    )
+                    .expect("tracer_b must wait next syscall Entry stop");
+                assert_eq!(entry_waited.signo, Signo::SIGTRAP);
+                assert!(child_data.resume_ptrace_thread(
+                    child_id,
+                    &tracer_b,
+                    PtraceResumeMode::Cont,
+                    0,
+                ));
+                let (entry_resumed_uctx, _, _) = child_data
+                    .take_ptrace_stop_resume_state_for(child_tid, entry_rel)
+                    .expect("child must consume resumed syscall Entry stop");
+                assert_eq!(entry_resumed_uctx.arg0(), edited_arg0);
+                assert!(!child_data.has_ptrace_stop(child_tid));
+            };
 
         verify_early_syscall_resume_after_inherit(
             &parent_data,
@@ -3378,6 +3434,7 @@ mod axtests {
             PTRACE_O_TRACECLONE,
             PTRACE_EVENT_CLONE,
             0x2222_aaaa,
+            Some(Signo::SIGUSR1),
         );
         assert!(parent_data.has_ptrace_pending_event_for(leader_tid));
 
@@ -3388,12 +3445,59 @@ mod axtests {
             PTRACE_O_TRACEFORK,
             PTRACE_EVENT_FORK,
             0x3333_bbbb,
+            None,
         );
+
+        // 5b. Early PTRACE_DETACH(child, 0, SIGUSR2) before the child first
+        // runs: startup entry must still consume the stop and deliver SIGUSR2
+        // without arming a stale bypass on the now-detached thread.
+        fork_child_data.detach_all_ptraced_threads_of(&tracer_b);
+        let detach_inh = parent_data
+            .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACEFORK, PTRACE_EVENT_FORK)
+            .unwrap();
+        assert!(parent_data.commit_ptrace_clone_inheritance(
+            &detach_inh,
+            &fork_child_data,
+            &fork_child_id,
+            &uctx,
+        ));
+        assert!(fork_child_data.detach_ptrace_thread(
+            &fork_child_id,
+            &tracer_b,
+            Signo::SIGUSR2 as u32,
+        ));
+        let mut detach_uctx = uctx;
+        let detach_outcome = crate::task::handle_initial_ptrace_stop_with(
+            &fork_child_data,
+            &fork_child_id,
+            &mut detach_uctx,
+            |_, _, _, _| panic!("pre-detached initial stop must not enter wait_stopped"),
+            |_, _| {},
+        );
+        assert_eq!(detach_outcome, Some(Some(Signo::SIGUSR2)));
+        assert!(!fork_child_data.has_ptrace_stop(fork_child_tid));
+        let detached_sig = crate::signal::api::ThreadSignalManager::new(
+            fork_child_tid.get(),
+            fork_child_data.signal.clone(),
+        )
+        .expect("detached test ThreadSignalManager allocation must succeed");
+        crate::task::deliver_initial_ptrace_resume_signal_with(
+            &fork_child_data,
+            &fork_child_id,
+            detached_sig.signal_blocked(Signo::SIGUSR2),
+            Signo::SIGUSR2,
+            |s| {
+                assert!(detached_sig.send_signal(SignalInfo::new_kernel(s), true));
+            },
+        );
+        assert!(detached_sig.pending().has(Signo::SIGUSR2));
+        assert!(!fork_child_data.take_ptrace_resume_signal_bypass_for(fork_child_tid, Signo::SIGUSR2));
+        drop(detached_sig);
 
         // 6. Still-stopped initial stop path through the same startup entry:
         // when the tracer has not yet resumed, `wait_stopped` receives the
-        // exact `(relation_id, SIGSTOP, tracer)` and consumes it once resumed.
-        fork_child_data.detach_all_ptraced_threads_of(&tracer_b);
+        // exact `(relation_id, SIGSTOP, tracer)` and returns any injected
+        // resume signal once resumed.
         let still_stopped_inh = parent_data
             .prepare_ptrace_clone_inheritance(&leader_id, PTRACE_O_TRACEFORK, PTRACE_EVENT_FORK)
             .unwrap();
@@ -3405,7 +3509,7 @@ mod axtests {
         ));
         let mut fork_uctx = uctx;
         let mut waited_rel = None;
-        assert!(crate::task::handle_initial_ptrace_stop_with(
+        let still_stopped_outcome = crate::task::handle_initial_ptrace_stop_with(
             &fork_child_data,
             &fork_child_id,
             &mut fork_uctx,
@@ -3417,17 +3521,35 @@ mod axtests {
                     &fork_child_id,
                     &tracer_b,
                     PtraceResumeMode::Cont,
-                    0,
+                    Signo::SIGUSR1 as u32,
                 ));
-                let (resumed, _, _) = fork_child_data
+                let (resumed, _, resume_signo) = fork_child_data
                     .take_ptrace_stop_resume_state_for(fork_child_tid, rel)
                     .expect("wait_stopped path must consume resumed initial stop");
                 *wait_uctx = resumed;
+                resume_signo
             },
             |_, _| panic!("still-stopped initial stop must take wait_stopped path"),
-        ));
+        );
         assert!(waited_rel.is_some());
+        assert_eq!(still_stopped_outcome, Some(Some(Signo::SIGUSR1)));
         assert!(!fork_child_data.has_ptrace_stop(fork_child_tid));
+        let still_stopped_sig = crate::signal::api::ThreadSignalManager::new(
+            fork_child_tid.get(),
+            fork_child_data.signal.clone(),
+        )
+        .expect("still-stopped test ThreadSignalManager allocation must succeed");
+        crate::task::deliver_initial_ptrace_resume_signal_with(
+            &fork_child_data,
+            &fork_child_id,
+            still_stopped_sig.signal_blocked(Signo::SIGUSR1),
+            Signo::SIGUSR1,
+            |s| {
+                assert!(still_stopped_sig.send_signal(SignalInfo::new_kernel(s), true));
+            },
+        );
+        assert!(still_stopped_sig.pending().has(Signo::SIGUSR1));
+        assert!(fork_child_data.take_ptrace_resume_signal_bypass_for(fork_child_tid, Signo::SIGUSR1));
 
         parent_data.detach_all_ptraced_threads_of(&tracer_b);
         fork_child_data.detach_all_ptraced_threads_of(&tracer_b);
@@ -3442,5 +3564,7 @@ mod axtests {
         tracer_a_tgid.release();
         tracer_b.mark_task_exited().complete();
         tracer_b_tgid.release();
+        init_id.mark_task_exited().complete();
+        init_tgid.release();
     }
 }

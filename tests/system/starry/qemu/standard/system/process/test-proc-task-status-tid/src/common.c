@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,13 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+int64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
 
 int fail(const char *msg)
 {
@@ -159,7 +167,8 @@ int wait_until_blocked_read(int fd, int expected_fd, unsigned long expected_buf,
                             char *line, size_t line_sz, ssize_t *out_len)
 {
     line[0] = '\0';
-    for (int attempt = 0; attempt < 3000; ++attempt) {
+    int64_t deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+    for (;;) {
         ssize_t n = pread(fd, line, line_sz - 1, 0);
         if (n <= 0) {
             return -1;
@@ -175,7 +184,10 @@ int wait_until_blocked_read(int fd, int expected_fd, unsigned long expected_buf,
             }
             return 0;
         }
-        usleep(1000);
+        if (monotonic_ms() >= deadline) {
+            break;
+        }
+        usleep(5000);
     }
     errno = ETIMEDOUT;
     return -1;
@@ -190,14 +202,18 @@ int wait_for_blocked_read(pid_t child)
         return -1;
     }
     int ok = -1;
-    for (int attempt = 0; attempt < 3000; ++attempt) {
+    int64_t deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+    for (;;) {
         struct parsed_syscall snap;
         if (read_syscall_snapshot_at0(fd, line, sizeof(line), &snap) == 0 &&
             !snap.is_running && snap.nr == SYS_read) {
             ok = 0;
             break;
         }
-        usleep(1000);
+        if (monotonic_ms() >= deadline) {
+            break;
+        }
+        usleep(5000);
     }
     close(fd);
     if (ok != 0) {
@@ -210,7 +226,8 @@ int wait_for_proc_sleeping(pid_t pid)
 {
     char path[64];
     snprintf(path, sizeof(path), "/proc/%ld/status", (long)pid);
-    for (int attempt = 0; attempt < 3000; ++attempt) {
+    int64_t deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+    for (;;) {
         FILE *f = fopen(path, "r");
         if (f != NULL) {
             char line[256];
@@ -226,7 +243,10 @@ int wait_for_proc_sleeping(pid_t pid)
                 return 0;
             }
         }
-        usleep(1000);
+        if (monotonic_ms() >= deadline) {
+            break;
+        }
+        usleep(5000);
     }
     errno = ETIMEDOUT;
     return -1;
@@ -257,10 +277,51 @@ int read_byte_eintr(int fd, unsigned char *out, ssize_t *bad_n, int *bad_errno)
     }
 }
 
+int read_full_bounded(int fd, void *buf, size_t len, int timeout_ms)
+{
+    unsigned char *dst = buf;
+    size_t got = 0;
+    int64_t deadline = monotonic_ms() + timeout_ms;
+    while (got < len) {
+        int64_t remaining = deadline - monotonic_ms();
+        if (remaining <= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int prc = poll(&pfd, 1, (int)remaining);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (prc == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        ssize_t n = read(fd, dst + got, len - got);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n == 0) {
+            errno = EPIPE;
+            return -1;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
 int waitpid_bounded(pid_t pid, int *status, int options, int timeout_ms)
 {
     int local_status = 0;
-    for (int elapsed = 0; elapsed < timeout_ms; ++elapsed) {
+    int64_t deadline = monotonic_ms() + timeout_ms;
+    for (;;) {
         pid_t rc = waitpid(pid, &local_status, options | WNOHANG);
         if (rc == pid) {
             if (status != NULL) {
@@ -274,7 +335,34 @@ int waitpid_bounded(pid_t pid, int *status, int options, int timeout_ms)
             }
             return -1;
         }
-        usleep(1000);
+        if (monotonic_ms() >= deadline) {
+            break;
+        }
+        usleep(5000);
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+int waitid_bounded(idtype_t idtype, id_t id, siginfo_t *infop, int options, int timeout_ms)
+{
+    int64_t deadline = monotonic_ms() + timeout_ms;
+    for (;;) {
+        memset(infop, 0, sizeof(*infop));
+        int rc = waitid(idtype, id, infop, options | WNOHANG);
+        if (rc == 0 && infop->si_pid != 0) {
+            return 0;
+        }
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (monotonic_ms() >= deadline) {
+            break;
+        }
+        usleep(5000);
     }
     errno = ETIMEDOUT;
     return -1;

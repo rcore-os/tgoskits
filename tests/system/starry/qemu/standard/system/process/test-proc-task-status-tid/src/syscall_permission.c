@@ -102,14 +102,18 @@ static int check_same_uid_dumpable_attach_and_seize(void)
             _exit(28);
         }
         int saw_eperm = 0;
-        for (int attempt = 0; attempt < 3000; ++attempt) {
+        int64_t eperm_deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+        for (;;) {
             errno = 0;
             n = pread(fd, line, sizeof(line) - 1, 0);
             if (n == -1 && errno == EPERM) {
                 saw_eperm = 1;
                 break;
             }
-            usleep(1000);
+            if (monotonic_ms() >= eperm_deadline) {
+                break;
+            }
+            usleep(5000);
         }
         close_fd(&fd);
         int attach_denied = (ptrace(PTRACE_ATTACH, target, NULL, NULL) == -1 && errno == EPERM);
@@ -267,13 +271,17 @@ static int check_cross_uid_proc_syscall(void)
     }
 
     int owner_ready = 0;
-    for (int attempt = 0; attempt < 3000; ++attempt) {
+    int64_t owner_deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+    for (;;) {
         struct stat xst;
         if (stat(xpath, &xst) == 0 && xst.st_uid == 1000) {
             owner_ready = 1;
             break;
         }
-        usleep(1000);
+        if (monotonic_ms() >= owner_deadline) {
+            break;
+        }
+        usleep(5000);
     }
     if (!owner_ready) {
         fail("wait cross-uid target UID transition");
@@ -365,7 +373,8 @@ static int check_per_tid_keepcaps_authorization(void)
 
     int result = 0;
     pid_t wtid = 0;
-    int m_ok = (mtarget > 0 && read(tid_p[0], &wtid, sizeof(wtid)) == (ssize_t)sizeof(wtid) &&
+    int m_ok = (mtarget > 0 &&
+                read_full_bounded(tid_p[0], &wtid, sizeof(wtid), TEST_WAIT_TIMEOUT_MS) == 0 &&
                 wtid > 0 && wtid != mtarget);
     close_fd(&tid_p[0]);
 
@@ -453,7 +462,8 @@ static int check_per_tid_keepcaps_authorization(void)
             /* Verify waitid also works normally on the authorized leader mtarget. */
             memset(&wsi, 0, sizeof(wsi));
             if (ptrace(PTRACE_INTERRUPT, mtarget, NULL, NULL) != 0 ||
-                waitid(P_PID, (id_t)mtarget, &wsi, WSTOPPED | __WALL) != 0 ||
+                waitid_bounded(P_PID, (id_t)mtarget, &wsi, WSTOPPED | __WALL,
+                               TEST_WAIT_TIMEOUT_MS) != 0 ||
                 wsi.si_pid != mtarget || wsi.si_code != CLD_TRAPPED ||
                 ptrace(PTRACE_DETACH, mtarget, NULL, NULL) != 0) {
                 _exit(63);
@@ -526,12 +536,15 @@ int run_syscall_permission_checks(int *skipped_checks)
         return 0;
     }
 
+    test_set_stage("4a:same_uid_dumpable_attach_seize");
     if (check_same_uid_dumpable_attach_and_seize() != 0) {
         return 1;
     }
+    test_set_stage("4b:cross_uid_proc_syscall");
     if (check_cross_uid_proc_syscall() != 0) {
         return 1;
     }
+    test_set_stage("4c:per_tid_keepcaps_authorization");
     if (check_per_tid_keepcaps_authorization() != 0) {
         return 1;
     }

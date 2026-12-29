@@ -48,6 +48,7 @@ pub fn syscall_allows_signal_restart(sysno: usize) -> bool {
             | Sysno::epoll_pwait2
             | Sysno::msgsnd
             | Sysno::msgrcv
+            | Sysno::rt_sigreturn
     ) {
         return false;
     }
@@ -1569,7 +1570,9 @@ pub fn handle_syscall(
         }
     };
     debug!("Syscall {sysno} return {result:?}");
-    let restart = if matches!(&result, Err(StarryError::InterruptedNoRestart)) {
+    let restart = if matches!(&result, Err(StarryError::InterruptedNoRestart))
+        || matches!(sysno, Sysno::rt_sigreturn)
+    {
         SyscallRestart::Suppressed
     } else if matches!(&result, Err(StarryError::Interrupted))
         && matches!(sysno, Sysno::wait4 | Sysno::waitid)
@@ -1617,6 +1620,7 @@ fn syscall_signal_restart_rules_hold_for_test() -> bool {
         Sysno::epoll_pwait2,
         Sysno::msgsnd,
         Sysno::msgrcv,
+        Sysno::rt_sigreturn,
     ] {
         assert!(!syscall_allows_signal_restart(sysno as usize));
     }

@@ -90,8 +90,8 @@ static int check_blocked_before_first_open(void)
         return fail("fork blocked-before-open target");
     }
 
-    char c = 0;
-    if (read_byte_eintr(ready[0], (unsigned char *)&c, NULL, NULL) != 0 || c != 'b') {
+    unsigned char c = 0;
+    if (read_full_bounded(ready[0], &c, 1, TEST_WAIT_TIMEOUT_MS) != 0 || c != 'b') {
         fail("wait blocked-before-open ready handshake");
         goto cleanup;
     }
@@ -163,7 +163,7 @@ static int check_running_and_sigstop_snapshot(void)
 
     unsigned char c = 0;
     int result = 1;
-    if (read_byte_eintr(ready[0], &c, NULL, NULL) != 0) {
+    if (read_full_bounded(ready[0], &c, 1, TEST_WAIT_TIMEOUT_MS) != 0) {
         fail("wait running target ready");
         goto cleanup;
     }
@@ -179,7 +179,8 @@ static int check_running_and_sigstop_snapshot(void)
 
     char line[256] = "<unread>";
     ssize_t last_n = 0;
-    for (int attempt = 0; attempt < 3000; ++attempt) {
+    int64_t running_deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+    for (;;) {
         ssize_t n = pread(fd, line, sizeof(line) - 1, 0);
         if (n <= 0) {
             fail("read running target syscall");
@@ -191,7 +192,10 @@ static int check_running_and_sigstop_snapshot(void)
             result = 0;
             break;
         }
-        usleep(1000);
+        if (monotonic_ms() >= running_deadline) {
+            break;
+        }
+        usleep(5000);
     }
     if (result != 0 && last_n > 0) {
         printf("FAIL: expected running\\n for busy child, last=%s\n", line);
@@ -208,7 +212,8 @@ static int check_running_and_sigstop_snapshot(void)
         } else {
             struct parsed_syscall stopped;
             int got_stopped = 0;
-            for (int attempt = 0; attempt < 3000; ++attempt) {
+            int64_t stopped_deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+            for (;;) {
                 if (read_syscall_snapshot_at0(fd, line, sizeof(line), &stopped) != 0) {
                     break;
                 }
@@ -216,7 +221,10 @@ static int check_running_and_sigstop_snapshot(void)
                     got_stopped = 1;
                     break;
                 }
-                usleep(1000);
+                if (monotonic_ms() >= stopped_deadline) {
+                    break;
+                }
+                usleep(5000);
             }
             if (!got_stopped || stopped.nr != -1 || !stopped.sp || !stopped.pc) {
                 printf("FAIL: expected -1 sp pc for SIGSTOP'd busy child, got=%s\n", line);
@@ -304,7 +312,7 @@ static int check_multithread_distinct_tid_snapshots(void)
     close_fd(&tid_pipe[1]);
 
     pid_t worker_tid = 0;
-    if (read(tid_pipe[0], &worker_tid, sizeof(worker_tid)) != (ssize_t)sizeof(worker_tid) ||
+    if (read_full_bounded(tid_pipe[0], &worker_tid, sizeof(worker_tid), TEST_WAIT_TIMEOUT_MS) != 0 ||
         worker_tid <= 0 || worker_tid == child) {
         fail("receive distinct worker tid");
         goto reap_child;
@@ -323,7 +331,8 @@ static int check_multithread_distinct_tid_snapshots(void)
     }
 
     int leader_ok = 0, worker_ok = 0;
-    for (int attempt = 0; attempt < 3000 && (!leader_ok || !worker_ok); ++attempt) {
+    int64_t mt_deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+    while (!leader_ok || !worker_ok) {
         struct parsed_syscall s;
         if (!leader_ok && read_syscall_snapshot_at0(leader_fd, line, sizeof(line), &s) == 0 &&
             !s.is_running && s.nr == SYS_read &&
@@ -339,9 +348,13 @@ static int check_multithread_distinct_tid_snapshots(void)
             s.args[3] == 0x44UL && s.args[4] == 0x55UL && s.args[5] == 0x66UL && s.sp && s.pc) {
             worker_ok = 1;
         }
-        if (!leader_ok || !worker_ok) {
-            usleep(1000);
+        if (leader_ok && worker_ok) {
+            break;
         }
+        if (monotonic_ms() >= mt_deadline) {
+            break;
+        }
+        usleep(5000);
     }
 
     if (!leader_ok || !worker_ok) {
@@ -374,15 +387,19 @@ close_pipes:
 
 int run_syscall_snapshot_checks(void)
 {
+    test_set_stage("2a:self_syscall_snapshot");
     if (check_self_syscall_snapshot() != 0) {
         return 1;
     }
+    test_set_stage("2b:blocked_before_first_open");
     if (check_blocked_before_first_open() != 0) {
         return 1;
     }
+    test_set_stage("2c:running_and_sigstop_snapshot");
     if (check_running_and_sigstop_snapshot() != 0) {
         return 1;
     }
+    test_set_stage("2d:multithread_distinct_tid_snapshots");
     if (check_multithread_distinct_tid_snapshots() != 0) {
         return 1;
     }

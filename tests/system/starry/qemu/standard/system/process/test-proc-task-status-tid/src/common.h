@@ -3,7 +3,9 @@
 
 #include <pthread.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 
 #define TEST_PTRACE_EVENT_STOP 128
 #define TEST_WAIT_TIMEOUT_MS 5000
@@ -25,6 +27,8 @@ struct parsed_syscall {
     unsigned long pc;
 };
 
+void test_set_stage(const char *stage);
+int64_t monotonic_ms(void);
 int fail(const char *msg);
 pid_t raw_gettid(void);
 void close_fd(int *fd);
@@ -44,7 +48,9 @@ int wait_until_blocked_read(int fd, int expected_fd, unsigned long expected_buf,
 int wait_for_blocked_read(pid_t child);
 int wait_for_proc_sleeping(pid_t pid);
 int read_byte_eintr(int fd, unsigned char *out, ssize_t *bad_n, int *bad_errno);
+int read_full_bounded(int fd, void *buf, size_t len, int timeout_ms);
 int waitpid_bounded(pid_t pid, int *status, int options, int timeout_ms);
+int waitid_bounded(idtype_t idtype, id_t id, siginfo_t *infop, int options, int timeout_ms);
 int kill_and_reap(pid_t pid, int *out_status);
 
 int run_task_status_checks(void);

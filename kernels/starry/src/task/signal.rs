@@ -237,19 +237,60 @@ pub(crate) fn ptrace_syscall_stop_current(
 /// Handles an inherited initial ptrace stop once when a newly created user
 /// thread starts, distinguishing no stop, still stopped, and already resumed
 /// before first run.
-pub fn handle_initial_ptrace_stop_current(thr: &Thread, uctx: &mut UserContext) -> bool {
-    handle_initial_ptrace_stop_with(
+///
+/// Returns `None` if no initial ptrace stop existed. Returns
+/// `Some(resume_signo)` when an initial stop was handled; any non-zero
+/// `resume_signo` injected by the tracer on resume or detach is queued onto
+/// this thread before returning so the subsequent `check_signals` pass delivers
+/// it before the first user instruction.
+pub fn handle_initial_ptrace_stop_current(
+    thr: &Thread,
+    uctx: &mut UserContext,
+) -> Option<Option<Signo>> {
+    let resume_signo = handle_initial_ptrace_stop_with(
         &thr.proc_data,
         &thr.pid_identity(),
         uctx,
         |relation_id, signo, tracer, wait_uctx| {
             notify_ptrace_waiter(thr, &tracer, signo);
-            let _ = wait_ptrace_resume(thr, thr.tid(), relation_id, wait_uctx, false);
+            wait_ptrace_resume(thr, thr.tid(), relation_id, wait_uctx, false)
         },
         |resumed_uctx, fp_data| {
             publish_resumed_ptrace_context(thr, resumed_uctx, fp_data, false);
         },
-    )
+    )?;
+    if let Some(signo) = resume_signo {
+        deliver_initial_ptrace_resume_signal_with(
+            &thr.proc_data,
+            &thr.pid_identity(),
+            thr.signal().signal_blocked(signo),
+            signo,
+            |sig| {
+                let _ = queue_thread_signal(thr, SignalInfo::new_kernel(sig));
+            },
+        );
+    }
+    Some(resume_signo)
+}
+
+pub(crate) fn deliver_initial_ptrace_resume_signal_with(
+    proc_data: &ProcessData,
+    target: &Arc<PidIdentity>,
+    signal_blocked: bool,
+    signo: Signo,
+    enqueue: impl FnOnce(Signo),
+) {
+    let tid = TidNumber::from(target.root_number());
+    // The inherited initial stop is a signal-delivery-stop for SIGSTOP
+    // (matching Linux `ptrace_init_task` -> `ptrace_signal`). When the tracer
+    // injects a non-zero signal on resume or detach, deliver it directly when
+    // unblocked without entering a second signal-delivery-stop; if the signal
+    // is currently blocked, queue it normally without bypassing future ptrace
+    // stops once unblocked.
+    if signo != Signo::SIGKILL && !signal_blocked && proc_data.is_thread_ptraced(target) {
+        proc_data.set_ptrace_resume_signal_bypass_for(tid, signo);
+    }
+    enqueue(signo);
 }
 
 pub(crate) fn handle_initial_ptrace_stop_with(
@@ -261,28 +302,28 @@ pub(crate) fn handle_initial_ptrace_stop_with(
         Signo,
         Arc<PidIdentity>,
         &mut UserContext,
-    ),
+    ) -> Option<Signo>,
     on_resumed: impl FnOnce(&mut UserContext, Option<super::PtraceStopFpData>),
-) -> bool {
+) -> Option<Option<Signo>> {
     match proc_data.inspect_initial_ptrace_stop_for(target) {
-        super::InitialPtraceStop::None => false,
+        super::InitialPtraceStop::None => None,
         super::InitialPtraceStop::Stopped {
             relation_id,
             signo,
             tracer,
-        } => {
-            wait_stopped(relation_id, signo, tracer, uctx);
-            true
-        }
+        } => Some(wait_stopped(relation_id, signo, tracer, uctx)),
         super::InitialPtraceStop::Resumed { relation_id } => {
             let tid = TidNumber::from(target.root_number());
-            if let Some((resume_uctx, fp_data, _resume_signo)) =
+            let resume_signo = if let Some((resume_uctx, fp_data, resume_signo)) =
                 proc_data.take_ptrace_stop_resume_state_for(tid, relation_id)
             {
                 *uctx = resume_uctx;
                 on_resumed(uctx, fp_data);
-            }
-            true
+                resume_signo
+            } else {
+                None
+            };
+            Some(resume_signo)
         }
     }
 }
@@ -703,10 +744,6 @@ fn do_job_stop(thr: &Thread, signo: Signo, uctx: &mut UserContext) {
                 .then_some(())
         }));
     }
-}
-
-pub fn block_next_signal() {
-    current_user_task().as_thread().block_next_signal_check();
 }
 
 pub fn with_blocked_signals<R>(

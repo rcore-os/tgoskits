@@ -181,7 +181,6 @@ struct ThreadLifecycle {
     interrupted: InterruptState,
     user_memory_access: UserMemoryAccessDepth,
     no_fault_user_read: UserMemoryAccessDepth,
-    block_next_signal_check: NextSignalCheckBlock,
     exit_event: Arc<PollSet>,
     vfork_done: RawSpinLock<Option<VforkDone>>,
     exit_request: OneShotFlag,
@@ -212,7 +211,6 @@ impl ThreadLifecycle {
             interrupted: InterruptState::new(),
             user_memory_access: UserMemoryAccessDepth::new(),
             no_fault_user_read: UserMemoryAccessDepth::new(),
-            block_next_signal_check: NextSignalCheckBlock::new(),
             exit_event: super::allocation::try_arc(PollSet::new())?,
             vfork_done: RawSpinLock::new(None),
             exit_request: OneShotFlag::new(),
@@ -537,23 +535,6 @@ impl OneShotFlag {
     #[cfg(axtest)]
     fn consume_rmw_count(&self) -> usize {
         self.consume_rmws.load(Ordering::Relaxed)
-    }
-}
-
-/// A one-shot flag that suppresses exactly one signal check.
-struct NextSignalCheckBlock(OneShotFlag);
-
-impl NextSignalCheckBlock {
-    const fn new() -> Self {
-        Self(OneShotFlag::new())
-    }
-
-    fn block(&self) {
-        self.0.publish();
-    }
-
-    fn unblock(&self) -> bool {
-        self.0.consume()
     }
 }
 
@@ -1088,16 +1069,6 @@ impl Thread {
         self.lifecycle.rseq_signature.store(0, Ordering::SeqCst);
     }
 
-    /// Blocks the next signal check for this thread.
-    pub fn block_next_signal_check(&self) {
-        self.lifecycle.block_next_signal_check.block();
-    }
-
-    /// Consumes the one-shot signal-check block.
-    pub fn unblock_next_signal_check(&self) -> bool {
-        self.lifecycle.block_next_signal_check.unblock()
-    }
-
     /// Returns this thread's signal manager.
     pub fn signal(&self) -> &Arc<ThreadSignalManager> {
         &self.signals.manager
@@ -1352,7 +1323,7 @@ mod axtests {
 mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{NextSignalCheckBlock, ThreadSecurity};
+    use super::ThreadSecurity;
     use crate::{sync::Mutex, task::SeccompStateStore};
 
     #[test]
@@ -1365,35 +1336,6 @@ mod tests {
         }
 
         let _ = assert_security_lock_types as fn(&ThreadSecurity);
-    }
-
-    #[test]
-    fn old_global_signal_check_block_leaks_between_threads() {
-        static OLD_BLOCK_NEXT_SIGNAL_CHECK: AtomicBool = AtomicBool::new(false);
-
-        fn block_next_signal() {
-            OLD_BLOCK_NEXT_SIGNAL_CHECK.store(true, Ordering::SeqCst);
-        }
-
-        fn unblock_next_signal() -> bool {
-            OLD_BLOCK_NEXT_SIGNAL_CHECK.swap(false, Ordering::SeqCst)
-        }
-
-        block_next_signal();
-        assert!(unblock_next_signal());
-        assert!(!unblock_next_signal());
-    }
-
-    #[test]
-    fn per_thread_signal_check_block_is_isolated() {
-        let thread_a = NextSignalCheckBlock::new();
-        let thread_b = NextSignalCheckBlock::new();
-
-        thread_a.block();
-
-        assert!(!thread_b.unblock());
-        assert!(thread_a.unblock());
-        assert!(!thread_a.unblock());
     }
 
     #[test]

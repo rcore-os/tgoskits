@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -516,12 +517,149 @@ cleanup:
     return result;
 }
 
+static volatile sig_atomic_t g_initial_stop_usr1 = 0;
+
+static void initial_stop_usr1_handler(int sig)
+{
+    (void)sig;
+    g_initial_stop_usr1 = 1;
+}
+
+/* Verify that a tracer-injected resume signal on a PTRACE_O_TRACEFORK child's
+ * inherited initial SIGSTOP is delivered directly to the child without causing
+ * a duplicate signal-delivery ptrace stop (matching Linux ptrace_signal). */
+static int check_initial_ptrace_stop_resume_signal(void)
+{
+    int sig_p[2] = { -1, -1 };
+    int result = 1;
+    pid_t parent_child = -1;
+    pid_t grandchild = -1;
+
+    if (pipe(sig_p) < 0) {
+        return fail("create initial-stop resume-signal pipe");
+    }
+
+    parent_child = fork();
+    if (parent_child == 0) {
+        close_fd(&sig_p[0]);
+        g_initial_stop_usr1 = 0;
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = initial_stop_usr1_handler;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGUSR1, &sa, NULL) != 0) {
+            _exit(30);
+        }
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0 || raise(SIGSTOP) != 0) {
+            _exit(31);
+        }
+        /* Use raw SYS_clone(SIGCHLD, ...) rather than libc fork() because musl
+         * fork() masks all signals around clone(), which would legitimately
+         * defer an injected SIGUSR1 until __restore_sigs(). */
+        pid_t gc = (pid_t)syscall(SYS_clone, (unsigned long)SIGCHLD, 0UL, 0UL, 0UL, 0UL);
+        if (gc < 0) {
+            _exit(32);
+        }
+        if (gc == 0) {
+            unsigned char marker = g_initial_stop_usr1 ? 'U' : 'N';
+            ssize_t wn = write(sig_p[1], &marker, 1);
+            close_fd(&sig_p[1]);
+            syscall(SYS_exit_group, wn == 1 ? 0 : 33);
+            for (;;) {}
+        }
+        close_fd(&sig_p[1]);
+        int gst = 0;
+        (void)waitpid(gc, &gst, 0);
+        _exit(0);
+    }
+    close_fd(&sig_p[1]);
+    if (parent_child < 0) {
+        close_pipe(sig_p);
+        return fail("fork initial-stop resume-signal parent");
+    }
+
+    int status = 0;
+    if (waitpid_bounded(parent_child, &status, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) {
+        printf("FAIL: expected parent_child initial SIGSTOP, status=%#x\n", status);
+        goto cleanup;
+    }
+    if (ptrace(PTRACE_SETOPTIONS, parent_child, NULL, (void *)(uintptr_t)PTRACE_O_TRACEFORK) != 0 ||
+        ptrace(PTRACE_CONT, parent_child, NULL, NULL) != 0) {
+        fail("enable PTRACE_O_TRACEFORK");
+        goto cleanup;
+    }
+    if (waitpid_bounded(parent_child, &status, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(status) || ((status >> 16) != PTRACE_EVENT_FORK)) {
+        printf("FAIL: expected PTRACE_EVENT_FORK, status=%#x\n", status);
+        goto cleanup;
+    }
+    unsigned long gc_msg = 0;
+    if (ptrace(PTRACE_GETEVENTMSG, parent_child, NULL, &gc_msg) != 0 || gc_msg == 0) {
+        fail("PTRACE_GETEVENTMSG for forked grandchild");
+        goto cleanup;
+    }
+    grandchild = (pid_t)gc_msg;
+
+    int gstatus = 0;
+    if (waitpid_bounded(grandchild, &gstatus, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFSTOPPED(gstatus) || WSTOPSIG(gstatus) != SIGSTOP) {
+        printf("FAIL: expected grandchild initial SIGSTOP, status=%#x\n", gstatus);
+        goto cleanup;
+    }
+    if (ptrace(PTRACE_CONT, grandchild, NULL, (void *)(uintptr_t)SIGUSR1) != 0) {
+        fail("PTRACE_CONT grandchild with SIGUSR1");
+        goto cleanup;
+    }
+
+    unsigned char got_marker = 0;
+    if (read_full_bounded(sig_p[0], &got_marker, 1, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        got_marker != 'U') {
+        printf("FAIL: grandchild initial ptrace-stop dropped or stalled SIGUSR1 (got=%#x errno=%d)\n",
+               (unsigned)got_marker, errno);
+        goto cleanup;
+    }
+    if (waitpid_bounded(grandchild, &gstatus, __WALL, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFEXITED(gstatus) || WEXITSTATUS(gstatus) != 0) {
+        printf("FAIL: grandchild unexpected exit status after SIGUSR1 resume: %#x\n", gstatus);
+        goto cleanup;
+    }
+    grandchild = -1;
+
+    if (ptrace(PTRACE_DETACH, parent_child, NULL, NULL) != 0 ||
+        waitpid_bounded(parent_child, &status, 0, TEST_WAIT_TIMEOUT_MS) != 0 ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("FAIL: parent_child unexpected exit status: %#x\n", status);
+        goto cleanup;
+    }
+    parent_child = -1;
+
+    puts("PASS: initial ptrace-stop resume signal delivers SIGUSR1 without duplicate stop");
+    result = 0;
+
+cleanup:
+    close_pipe(sig_p);
+    if (grandchild > 0) {
+        kill_and_reap(grandchild, NULL);
+    }
+    if (parent_child > 0) {
+        kill_and_reap(parent_child, NULL);
+    }
+    return result;
+}
+
 int run_ptrace_register_checks(void)
 {
+    test_set_stage("5a:ptrace_regset_consistency");
     if (check_ptrace_regset_consistency() != 0) {
         return 1;
     }
+    test_set_stage("5b:entry_rewrite_interrupt_restart");
     if (check_entry_rewrite_survives_interrupt_restart() != 0) {
+        return 1;
+    }
+    test_set_stage("5c:initial_ptrace_stop_resume_signal");
+    if (check_initial_ptrace_stop_resume_signal() != 0) {
         return 1;
     }
     return 0;

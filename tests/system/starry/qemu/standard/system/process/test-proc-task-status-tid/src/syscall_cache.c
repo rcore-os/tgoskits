@@ -440,7 +440,8 @@ static int check_execve_cache_invalidation(void)
     }
 
     int ready_pre = 0;
-    for (int attempt = 0; attempt < 3000; ++attempt) {
+    int64_t pre_deadline = monotonic_ms() + TEST_WAIT_TIMEOUT_MS;
+    for (;;) {
         struct stat est;
         struct parsed_syscall esnap;
         if (stat(epath, &est) == 0 && est.st_uid == 1000 &&
@@ -449,7 +450,10 @@ static int check_execve_cache_invalidation(void)
             ready_pre = 1;
             break;
         }
-        usleep(1000);
+        if (monotonic_ms() >= pre_deadline) {
+            break;
+        }
+        usleep(5000);
     }
     if (!ready_pre || lseek(efd, 0, SEEK_SET) != 0 || read(efd, head, 4) != 4) {
         fail("cache pre-exec prefix on efd");
@@ -463,7 +467,7 @@ static int check_execve_cache_invalidation(void)
     ep_go_sent = 1;
 
     unsigned char ready_ch = 0;
-    if (read_byte_eintr(ep_ready[0], &ready_ch, NULL, NULL) != 0 || ready_ch != 'R') {
+    if (read_full_bounded(ep_ready[0], &ready_ch, 1, TEST_WAIT_TIMEOUT_MS) != 0 || ready_ch != 'R') {
         fail("wait for post-exec shell ready");
         goto cleanup;
     }
@@ -533,13 +537,16 @@ cleanup:
 
 int run_syscall_cache_checks(int *skipped_checks)
 {
+    test_set_stage("3a:per_open_cache_dup");
     if (check_per_open_cache_dup_and_discontinuous_pread(skipped_checks) != 0) {
         return 1;
     }
     if (geteuid() == 0) {
+        test_set_stage("3b:dumpable_refresh_invalidation");
         if (check_dumpable_transition_and_refresh_failure_invalidation() != 0) {
             return 1;
         }
+        test_set_stage("3c:execve_cache_invalidation");
         if (check_execve_cache_invalidation() != 0) {
             return 1;
         }

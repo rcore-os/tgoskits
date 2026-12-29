@@ -82,11 +82,19 @@ pub fn new_user_task(
 
         info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-        if handle_initial_ptrace_stop_current(thr, &mut uctx) {
+        if let Some(resume_signo) = handle_initial_ptrace_stop_current(thr, &mut uctx) {
             // `block_on_user` consumes the interruption that aborted the stop.
             // Re-scan pending signals before the first user instruction so an
-            // un-interceptable SIGKILL cannot be replaced by a racing `_exit(0)`.
+            // un-interceptable SIGKILL or a tracer-injected resume signal is
+            // delivered before userspace runs.
             while check_signals(&curr, &mut uctx, None, None) {}
+            if let Some(signo) = resume_signo {
+                // Clear any unconsumed bypass (e.g. if `signo` was ignored) so
+                // a later signal with the same number is never bypassed.
+                let _ = thr
+                    .proc_data
+                    .take_ptrace_resume_signal_bypass_for(thr.tid(), signo);
+            }
         }
         while !thr.pending_exit() {
             if thr.proc_data.has_ptrace_singlestep_work() {
@@ -172,6 +180,9 @@ pub fn new_user_task(
                     }
 
                     syscall_restart = handle_syscall(&curr, &mut uctx, &futex_context);
+                    if executed_sysno == Sysno::rt_sigreturn as usize {
+                        trap_published = false;
+                    }
                     if address_space_replaced {
                         uctx.refresh_address_space()
                             .expect("execve must leave a valid current address space");
@@ -225,7 +236,7 @@ pub fn new_user_task(
                 }
             }
 
-            if !thr.unblock_next_signal_check() && thr.has_user_return_work() {
+            if thr.has_user_return_work() {
                 if !trap_published {
                     thr.publish_user_trap(&uctx, false);
                 }

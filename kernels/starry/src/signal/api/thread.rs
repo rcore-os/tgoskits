@@ -492,11 +492,14 @@ impl ThreadSignalManager {
         registers: &mut B::Registers,
     ) -> SignalResult<B::RestoredFp> {
         let frame = backend.restore(vm, registers)?;
-        *self.blocked.lock_irqsave() = frame.blocked;
+        // Restore the pre-handler mask through `set_blocked` so unmasking
+        // serializes with concurrent `try_send_signal` under `actions`,
+        // strips uncatchable SIGKILL/SIGSTOP bits, and arms the return
+        // signal check for any signal queued while masked in the handler.
+        self.set_blocked(frame.blocked);
         if frame.used_alternate_stack {
             self.leave_stack();
         }
-        self.possibly_has_signal.store(true, Ordering::Release);
         Ok(frame.floating_point)
     }
 
@@ -817,5 +820,97 @@ mod tests {
         thread.finish_sigwait();
         thread.wake_sigwait(Signo::SIGCHLD);
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn restore_with_backend_unmasks_pending_signal_and_strips_uncatchable_bits() {
+        use core::mem::MaybeUninit;
+
+        use crate::{
+            signal::{RestoredSignalFrame, SignalFrameBackend, SignalHandlerFrame, SignalResult},
+            user_abi::{VmIo, VmResult},
+        };
+
+        struct DummyVm;
+        // SAFETY: `read` initializes the full buffer and `write` reads only the
+        // provided slice without retaining references.
+        unsafe impl VmIo for DummyVm {
+            fn read(&mut self, _start: usize, buf: &mut [MaybeUninit<u8>]) -> VmResult {
+                buf.fill(MaybeUninit::new(0));
+                Ok(())
+            }
+            fn write(&mut self, _start: usize, _buf: &[u8]) -> VmResult {
+                Ok(())
+            }
+        }
+
+        struct RestoreMaskBackend(SignalSet);
+        impl SignalFrameBackend for RestoreMaskBackend {
+            type Registers = ();
+            type CapturedFp = ();
+            type RestoredFp = ();
+
+            fn stack_pointer(&self, _registers: &Self::Registers) -> usize {
+                0
+            }
+            fn install<I: VmIo>(
+                &self,
+                _memory: &mut I,
+                _registers: &mut Self::Registers,
+                _frame: SignalHandlerFrame,
+                _floating_point: Self::CapturedFp,
+            ) -> SignalResult<()> {
+                Ok(())
+            }
+            fn restore<I: VmIo>(
+                &self,
+                _memory: &mut I,
+                _registers: &mut Self::Registers,
+            ) -> SignalResult<RestoredSignalFrame<Self::RestoredFp>> {
+                Ok(RestoredSignalFrame {
+                    blocked: self.0,
+                    used_alternate_stack: false,
+                    floating_point: (),
+                })
+            }
+        }
+
+        let actions = Arc::new(RawSpinLock::new(SignalActions::default()));
+        let process = Arc::new(ProcessSignalManager::new(actions, 0, Arc::default()));
+        let thread = ThreadSignalManager::new(1, process).unwrap();
+
+        // Simulate a signal arriving while masked inside an active handler
+        // (e.g. a second SIGSYNCCALL from back-to-back setgid/setuid).
+        let mut handler_mask = SignalSet::default();
+        handler_mask.add(Signo::SIGUSR1);
+        thread.set_blocked(handler_mask);
+
+        let deliverable = thread.send_signal(SignalInfo::new_kernel(Signo::SIGUSR1), false);
+        assert!(!deliverable);
+        assert!(thread.dequeue_deliverable(&!thread.blocked()).is_none());
+        assert!(!thread.has_pending_signal_work());
+
+        // Restore a frame mask that unblocks SIGUSR1 while attempting to block
+        // uncatchable SIGKILL and SIGSTOP.
+        let mut restored_mask = SignalSet::default();
+        restored_mask.add(Signo::SIGKILL);
+        restored_mask.add(Signo::SIGSTOP);
+        let backend = RestoreMaskBackend(restored_mask);
+        let mut vm = DummyVm;
+        let mut regs = ();
+        thread
+            .restore_with_backend(&backend, &mut vm, &mut regs)
+            .unwrap();
+
+        assert!(thread.has_pending_signal_work());
+        let final_mask = thread.blocked();
+        assert!(!final_mask.has(Signo::SIGUSR1));
+        assert!(!final_mask.has(Signo::SIGKILL));
+        assert!(!final_mask.has(Signo::SIGSTOP));
+
+        let delivered = thread
+            .dequeue_deliverable(&!final_mask)
+            .expect("signal queued while masked must become deliverable on sigreturn");
+        assert_eq!(delivered.signo(), Signo::SIGUSR1);
     }
 }
