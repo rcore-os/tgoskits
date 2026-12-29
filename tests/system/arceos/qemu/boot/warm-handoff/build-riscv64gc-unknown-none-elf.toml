@@ -4,4 +4,3 @@ log = "Info"
 target = "riscv64gc-unknown-none-elf"
 max_cpu_num = 1
 to_bin = true
-env = { WARM_ELF = "tests/system/arceos/qemu/boot/warm-handoff/warm-target-riscv64.elf" }

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     arceos::{ArceOS, build, rootfs},
+    axvisor::guest_build,
     context::SnapshotPersistence,
     execution::{host_http::HostHttpServerGuard, host_udp::HostUdpEchoGuard, qemu as qemu_test},
 };
@@ -17,6 +18,7 @@ pub(crate) fn resolve_qemu_case(
     arceos: &ArceOS,
     target: &str,
     case: ArceosQemuCase,
+    selection_env: impl IntoIterator<Item = (String, String)>,
 ) -> anyhow::Result<ResolvedArceosQemuCase> {
     qemu_test::validate_test_qemu_rootfs_write_policy(&case.case.qemu_config_path, "ArceOS")?;
     let request = arceos.prepare_request(
@@ -43,7 +45,15 @@ pub(crate) fn resolve_qemu_case(
             );
         }
     }
+    cargo.env.extend(selection_env);
+    let builds = guest_build::resolve_arceos_qemu(
+        &arceos.app,
+        &case.case.qemu_config_path,
+        &request.arch,
+        &mut cargo,
+    )?;
     Ok(ResolvedArceosQemuCase {
+        builds,
         files,
         case,
         request,
@@ -59,7 +69,7 @@ pub(crate) async fn prepare_qemu_cases(
 ) -> anyhow::Result<Vec<PreparedArceosQemuCase>> {
     let resolved = cases
         .into_iter()
-        .map(|case| resolve_qemu_case(arceos, target, case))
+        .map(|case| resolve_qemu_case(arceos, target, case, []))
         .collect::<anyhow::Result<Vec<_>>>()?;
     prepare_resolved_qemu_cases(arceos, resolved, configure).await
 }
@@ -71,6 +81,7 @@ pub(crate) async fn prepare_resolved_qemu_cases(
 ) -> anyhow::Result<Vec<PreparedArceosQemuCase>> {
     let mut prepared = Vec::with_capacity(cases.len());
     for ResolvedArceosQemuCase {
+        builds,
         files,
         case,
         request,
@@ -78,7 +89,6 @@ pub(crate) async fn prepare_resolved_qemu_cases(
     } in cases
     {
         files.materialize()?;
-        run_case_host_prebuild(&case, &request.arch)?;
         let mut qemu = arceos
             .load_qemu_config(&request, &cargo)
             .await?
@@ -99,12 +109,16 @@ pub(crate) async fn prepare_resolved_qemu_cases(
             configure(&mut qemu, case.feature.as_deref());
         }
         qemu_test::apply_timeout_scale(&mut qemu);
-        crate::axvisor::guest_build::prepare_with_env(
-            &mut arceos.app,
-            &case.case.qemu_config_path,
-            &[("AXBUILD_ARCH", request.arch.clone())],
-        )
-        .await?;
+        if let Some(builds) = builds {
+            guest_build::prepare_builds(
+                &mut arceos.app,
+                &case.case.qemu_config_path,
+                &[("AXBUILD_ARCH", request.arch.clone())],
+                builds,
+                Some((&request.arch, &cargo)),
+            )
+            .await?;
+        }
         qemu_test::prepare_host_initramfs(
             arceos.app.workspace_root(),
             arceos.app.target_dir(),
@@ -130,27 +144,6 @@ pub(crate) async fn prepare_resolved_qemu_cases(
         });
     }
     Ok(prepared)
-}
-
-fn run_case_host_prebuild(case: &ArceosQemuCase, arch: &str) -> anyhow::Result<()> {
-    let case_dir = &case.case.case_dir;
-    let script = case_dir.join("host-prebuild.sh");
-    if !script.is_file() {
-        return Ok(());
-    }
-    let status = std::process::Command::new("bash")
-        .arg(&script)
-        .current_dir(case_dir)
-        .env("AXBUILD_ARCH", arch)
-        .env("AXBUILD_CASE_DIR", case_dir)
-        .status()
-        .with_context(|| format!("failed to run {}", script.display()))?;
-    anyhow::ensure!(
-        status.success(),
-        "host prebuild for `{}` failed",
-        case.case.display_name
-    );
-    Ok(())
 }
 
 fn add_cargo_feature(cargo: &mut Cargo, feature: &str) {

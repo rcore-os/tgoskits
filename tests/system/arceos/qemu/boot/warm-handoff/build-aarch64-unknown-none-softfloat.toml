@@ -4,4 +4,3 @@ log = "Info"
 target = "aarch64-unknown-none-softfloat"
 max_cpu_num = 1
 to_bin = true
-env = { WARM_ELF = "tests/system/arceos/qemu/boot/warm-handoff/warm-target-aarch64.elf" }
