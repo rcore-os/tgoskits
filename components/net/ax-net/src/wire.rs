@@ -346,7 +346,7 @@ impl Stack {
             return Err(Error::MessageTooLong);
         }
         let mtu = if opts.pmtudisc == 3 {
-            self.config.mtu
+            self.link_mtu(dst)
         } else {
             self.path_mtu(src, dst)
         };

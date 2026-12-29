@@ -108,6 +108,16 @@ fn before(a: u32, b: u32) -> bool {
 }
 
 impl Tcp {
+    // IPv4's total length includes the header. The IPv6 payload length
+    // excludes it, so a 64 KiB loopback packet fits without a jumbogram.
+    fn path_mss(mtu: usize, v6: bool) -> usize {
+        if v6 {
+            mtu - 60
+        } else {
+            mtu.min(u16::MAX as usize) - 40
+        }
+    }
+
     pub fn active(&self) -> bool {
         matches!(self.state, Established | CloseWait)
     }
@@ -142,7 +152,7 @@ impl Tcp {
     }
 
     fn start(state: State, seq: u32, recv_buf: usize, mtu: usize, v6: bool) -> Self {
-        let mss = mtu - if v6 { 60 } else { 40 };
+        let mss = Self::path_mss(mtu, v6);
         let mut local_scale = 0;
         while (recv_buf >> local_scale) > 65535 && local_scale < 14 {
             local_scale += 1
@@ -558,7 +568,8 @@ impl Stack {
         let syn = flags & SYN != 0;
         if syn {
             b.extend([2, 4]);
-            b.extend(((self.config.mtu - if l.is_ipv6() { 60 } else { 40 }) as u16).to_be_bytes());
+            let mss = Tcp::path_mss(self.path_mtu(l.ip(), p.ip()), l.is_ipv6());
+            b.extend((mss as u16).to_be_bytes());
             let ts = t.state == SynSent || t.timestamp.is_some();
             if t.state == SynSent || t.sack {
                 if !ts {
@@ -702,9 +713,9 @@ impl Stack {
         let local = s.local.unwrap().ip();
         let mtu = self.path_mtu(local, s.peer.unwrap().ip());
         let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
-        let mss = mtu
-            - if local.is_ipv6() { 60 } else { 40 }
-            - if t.timestamp.is_some() { 12 } else { 0 };
+        let mss = Tcp::path_mss(mtu, local.is_ipv6())
+            .saturating_sub(if t.timestamp.is_some() { 12 } else { 0 })
+            .max(1);
         if mss >= t.mss {
             return;
         }

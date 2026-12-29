@@ -180,11 +180,43 @@ impl Stack {
         true
     }
 
+    /// Set the local interface limit independently of the physical links.
+    /// A standalone stack starts with the configured link MTU for both.
+    pub fn set_loopback_mtu(&mut self, mtu: usize) -> R<()> {
+        if !(68..=65536).contains(&mtu) {
+            return Err(Error::Invalid);
+        }
+        let previous = core::mem::replace(&mut self.loopback_mtu, mtu);
+        if mtu != previous {
+            self.paths.retain(|(_, dst), _| !dst.is_loopback());
+        }
+        #[cfg(feature = "tcp")]
+        if mtu < previous {
+            let local: Vec<_> = self
+                .flows
+                .iter()
+                .filter_map(|((_, peer), &id)| peer.ip().is_loopback().then_some(id))
+                .collect();
+            for id in local {
+                self.resegment(id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn link_mtu(&self, dst: IpAddr) -> usize {
+        if dst.is_loopback() {
+            self.loopback_mtu
+        } else {
+            self.config.mtu
+        }
+    }
+
     pub fn path_mtu(&self, src: IpAddr, dst: IpAddr) -> usize {
         self.paths
             .get(&(src, dst))
             .filter(|(_, until)| *until > self.now)
-            .map_or(self.config.mtu, |&(mtu, _)| mtu)
+            .map_or_else(|| self.link_mtu(dst), |&(mtu, _)| mtu)
     }
 
     pub(super) fn port_unreachable(&mut self, frame: Frame<'_>) -> R<()> {
@@ -200,7 +232,7 @@ impl Stack {
         let count = frame
             .packet
             .len()
-            .min(bound.min(self.config.mtu) - header - 8);
+            .min(bound.min(self.link_mtu(frame.src)) - header - 8);
         if count < frame.packet.len() - frame.body.len() + 8 {
             return Ok(());
         }

@@ -479,7 +479,7 @@ fn register_loopback(router: &mut Router, interfaces: &mut Vec<NetInterface>) ->
         mac: None,
         ipv4: Some(lo_ip),
         gateway: None,
-        mtu: consts::STANDARD_MTU,
+        mtu: consts::LOOPBACK_MTU,
         metric: 0,
         flags: InterfaceFlags::UP | InterfaceFlags::RUNNING | InterfaceFlags::LOOPBACK,
     });

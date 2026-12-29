@@ -472,6 +472,17 @@ impl NetControl {
         })
     }
 
+    pub(crate) fn set_loopback_mtu(&self, mtu: usize) -> NetResult {
+        let mut state = self.state.write();
+        let lo = state
+            .interfaces
+            .iter_mut()
+            .find(|i| i.id == InterfaceId::LOOPBACK)
+            .ok_or(NetError::NoSuchDevice)?;
+        lo.mtu = mtu;
+        Ok(())
+    }
+
     /// Records the MTU of a TUN or TAP interface and returns its queue. The
     /// shared protocol buffers hold at most a standard frame, so larger values
     /// are refused.

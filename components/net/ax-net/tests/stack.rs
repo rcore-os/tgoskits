@@ -284,6 +284,12 @@ fn udp_size_limits_follow_wire_family_and_path_mtu() {
         let error = send(&mut stack, 1501 - header).unwrap_err();
         assert_eq!(error, Error::MessageTooLong);
         assert!(stack.pop_packet().is_none());
+        stack.set_loopback_mtu(65536).unwrap();
+        assert_eq!(stack.path_mtu(ip, ip), 65536);
+        assert_eq!(stack.path_mtu(ip, "192.0.2.1".parse().unwrap()), 1500);
+        send(&mut stack, 1600 - header).unwrap();
+        assert_eq!(stack.pop_packet().unwrap().len(), 1600);
+        stack.set_loopback_mtu(1500).unwrap();
         opts.pmtudisc = 0;
         stack.set_options(id, opts).unwrap();
         assert_eq!(send(&mut stack, limit + 1), Err(error));

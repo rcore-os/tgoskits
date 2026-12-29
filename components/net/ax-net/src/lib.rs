@@ -310,6 +310,7 @@ pub struct Stack {
     next: SocketId,
     now: u64,
     ip_id: u32,
+    loopback_mtu: usize,
     paths: BTreeMap<(IpAddr, IpAddr), (usize, u64)>,
     port: u16,
     // Keep leaf nodes small even when only one socket exists. A new map
@@ -346,6 +347,7 @@ impl Stack {
             next: 0,
             now: 0,
             ip_id: config.seed as u32,
+            loopback_mtu: config.mtu,
             paths: BTreeMap::new(),
             port: 49152 + (config.seed as u16 & 16383),
             config,

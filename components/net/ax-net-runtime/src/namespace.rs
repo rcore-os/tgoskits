@@ -154,6 +154,8 @@ fn stack(random: &mut ChaCha20Rng) -> Stack {
         seed: random.next_u64(),
         ..Default::default()
     });
+    s.set_loopback_mtu(consts::LOOPBACK_MTU)
+        .expect("valid loopback MTU");
     let mut entropy = [0; 32];
     random.fill_bytes(&mut entropy);
     s.seed_tcp(entropy);
@@ -725,14 +727,25 @@ impl NetworkNamespace {
             request_poll();
         }
     }
-    /// Brings a TUN or TAP interface up or down (`SIOCSIFFLAGS`).
+    /// Brings loopback, TUN or TAP up or down (`SIOCSIFFLAGS`).
     pub fn set_interface_up(&self, interface_id: InterfaceId, up: bool) -> NetResult {
         self.control.set_up(interface_id, up)?;
         request_poll();
         Ok(())
     }
-    /// Sets the MTU of a TUN or TAP interface (`SIOCSIFMTU`).
+    /// Sets the MTU of loopback, TUN or TAP (`SIOCSIFMTU`).
     pub fn set_interface_mtu(&self, interface_id: InterfaceId, mtu: usize) -> NetResult {
+        if interface_id == InterfaceId::LOOPBACK {
+            // Serialize concurrent ioctl and rtnetlink changes. Each engine
+            // uses the same validation before touching any state. Publish
+            // the new control-plane value after updating every worker.
+            let _service = self.service.lock();
+            for (index, shard) in self.shards.iter().enumerate() {
+                shard.lock().stack.set_loopback_mtu(mtu)?;
+                schedule(index);
+            }
+            return self.control.set_loopback_mtu(mtu);
+        }
         self.control.set_tun_mtu(interface_id, mtu)?.set_mtu(mtu);
         Ok(())
     }

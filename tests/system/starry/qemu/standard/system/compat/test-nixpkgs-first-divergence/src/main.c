@@ -242,13 +242,12 @@ static int child_main(void *opaque)
     int old_mtu = request.ifr_mtu;
     int new_mtu = old_mtu > 1500 ? old_mtu - 64 : old_mtu + 64;
     request.ifr_mtu = new_mtu;
-    int changed_mtu = syscall(SYS_ioctl, socket_fd, SIOCSIFMTU, &request) == 0;
-    /* Starry has no private interface control plane yet. It must reject a
-       change rather than mutate the initial namespace's shared loopback. */
-    if (!changed_mtu && errno != EOPNOTSUPP)
+    /* Only the builder's loopback may change. The parent checks its own
+       interface again after the builder exits. */
+    if (syscall(SYS_ioctl, socket_fd, SIOCSIFMTU, &request) < 0)
         child_fail("loopback-private-mtu");
     if (syscall(SYS_ioctl, socket_fd, SIOCGIFMTU, &request) < 0 ||
-        request.ifr_mtu != (changed_mtu ? new_mtu : old_mtu))
+        request.ifr_mtu != new_mtu)
         child_fail("loopback-private-mtu-result");
     close(socket_fd);
     stage("loopback-up");

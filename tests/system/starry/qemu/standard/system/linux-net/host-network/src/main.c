@@ -561,6 +561,17 @@ int main(void)
     CHECK(ioctl(server, SIOCSIFFLAGS, &lo) == 0);
     CHECK(bind(server, (void *)&addr, sizeof(addr)) == 0);
     CHECK(connect(client, (void *)&addr, sizeof(addr)) == 0);
+    // A connected socket must see changes to its own route. The interface
+    // belongs to this unshared namespace and is discarded with it.
+    int limit, discover = IP_PMTUDISC_DO;
+    socklen_t limit_len = sizeof(limit);
+    CHECK(getsockopt(client, IPPROTO_IP, IP_MTU, &limit, &limit_len) == 0 && limit == 65536);
+    lo.ifr_mtu = 1400;
+    CHECK(ioctl(client, SIOCSIFMTU, &lo) == 0);
+    CHECK(getsockopt(client, IPPROTO_IP, IP_MTU, &limit, &limit_len) == 0 && limit == 1400);
+    CHECK(setsockopt(client, IPPROTO_IP, IP_MTU_DISCOVER, &discover, sizeof(discover)) == 0);
+    char too_large[1400 - 20 - 8 + 1] = {0};
+    CHECK(send(client, too_large, sizeof(too_large), 0) == -1 && errno == EMSGSIZE);
     CHECK(send(client, "abcd", 4, 0) == 4);
     ready(server);
     char buf[8] = {0};
