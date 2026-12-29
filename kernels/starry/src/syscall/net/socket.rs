@@ -52,13 +52,14 @@ pub fn sys_socket(
     }
 
     if domain == AF_PACKET {
-        if !matches!(ty, SOCK_DGRAM | SOCK_RAW) {
-            warn!("Unsupported packet socket type: {ty}");
-            return Err(StarryError::from(Errno::ESOCKTNOSUPPORT));
-        }
+        // Linux packet_create checks the namespace capability before the
+        // family-specific socket type, including unsupported stream sockets.
         let network = crate::namespace::NetNamespaceView::current();
         if !current.as_thread().cred().has_cap_net_raw(&network.owner()) {
             return Err(crate::StarryError::from(crate::Errno::EPERM));
+        }
+        if !matches!(ty, SOCK_DGRAM | SOCK_RAW) {
+            return Err(StarryError::from(Errno::ESOCKTNOSUPPORT));
         }
         let socket = PacketSocket::new(network, proto as u16, ty == SOCK_RAW)?;
         if raw_ty & O_NONBLOCK != 0 {
