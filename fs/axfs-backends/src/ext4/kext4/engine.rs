@@ -30,6 +30,7 @@ use super::{
 };
 
 const SHARDS: usize = 64;
+const CACHE_PER_SHARD: usize = 8;
 const BATCH: usize = 32;
 
 mod journal;
@@ -401,7 +402,10 @@ impl Engine {
                 for done in completed {
                     next = if let Some(observed) = observed.as_deref_mut() {
                         if let Some((block, image)) = request.metadata_image(observed, &done) {
-                            self.versions.shard(block).lock().remember(image, 8);
+                            self.versions
+                                .shard(block)
+                                .lock()
+                                .remember(image, CACHE_PER_SHARD);
                         }
                         self.advance(request, Input::Completion(done), observed)?
                     } else {

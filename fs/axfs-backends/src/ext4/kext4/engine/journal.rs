@@ -104,6 +104,16 @@ impl Engine {
         self.journal.notify();
         self.write_journal(commit.checkpoint(&self.core, self.ticket()?)?)
             .await?;
+        for block in commit.table_blocks() {
+            let pin = self.versions.pin(block);
+            let image = self.journal.state.lock().wb.checkpoint_image(commit, pin);
+            if let Some(image) = image {
+                self.versions
+                    .shard(block)
+                    .lock()
+                    .remember(image, super::CACHE_PER_SHARD);
+            }
+        }
         {
             let mut state = self.journal.state.lock();
             state.wb.finish(commit)?;
