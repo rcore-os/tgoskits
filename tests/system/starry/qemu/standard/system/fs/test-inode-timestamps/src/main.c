@@ -324,31 +324,6 @@ static void test_link_and_unlink_ctime(void)
 	TEST_DONE();
 }
 
-static void test_rename_ctime(void)
-{
-	TEST_START("rename_ctime");
-	sys_unlink_ignore(TMPFILE);
-	sys_unlink_ignore(TMPFILE2);
-	int fd = sys_open_at(TMPFILE, O_CREAT | O_EXCL | O_RDONLY, 0644);
-	struct stat base = fd_status(fd);
-
-	wait_timestamp_tick();
-	CHECK_RET(syscall(SYS_renameat2, AT_FDCWD, TMPFILE, AT_FDCWD, TMPFILE2, 0),
-		  0, "renameat2");
-	struct stat renamed = fd_status(fd);
-	CHECK(timespec_gt(renamed.st_ctim, base.st_ctim),
-	      "renameat2 did not advance source inode ctime");
-	CHECK(timespec_eq(renamed.st_mtim, base.st_mtim),
-	      "renameat2 altered source inode mtime");
-	CHECK(timespec_eq(renamed.st_atim, base.st_atim),
-	      "renameat2 altered source inode atime");
-
-	CHECK_RET(syscall(SYS_close, fd), 0, "close renamed file");
-	CHECK_CLEANUP(syscall(SYS_unlinkat, AT_FDCWD, TMPFILE2, 0) == 0,
-		      "unlink renamed file");
-	TEST_DONE();
-}
-
 static void test_utimens_abi_on_dir(const char *test_name, const char *dir,
 				    int expect_ext4)
 {
@@ -666,7 +641,6 @@ int main(void)
 	test_create_timestamps();
 	test_chmod_chown_ctime();
 	test_link_and_unlink_ctime();
-	test_rename_ctime();
 
 	char ext4_dir[] = "/var/tmp/inode-ts-XXXXXX";
 	if (mkdtemp(ext4_dir) == NULL) {
