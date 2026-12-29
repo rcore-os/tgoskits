@@ -508,7 +508,8 @@ fn strict_read_only_mount_issues_no_writes_or_flushes_including_on_drop() {
         ax_fs_ng::filesystem_domain(),
         ax_fs_ng::block_filesystem::page_cache_host(),
     )
-    .map(|_| ()).expect_err("error-state volume must fail strict read-only mount");
+    .map(|_| ())
+    .expect_err("error-state volume must fail strict read-only mount");
     assert_eq!(error, VfsError::FilesystemCorrupted);
     assert_eq!(dirty_device.counts(), (0, 0, 0));
 }
