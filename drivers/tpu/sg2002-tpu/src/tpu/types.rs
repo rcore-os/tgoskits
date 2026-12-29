@@ -327,59 +327,113 @@ pub enum TpuPmuEvent {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TdmaReg {
+    /// Descriptor valid bit (bit 0 of encoded word 0).
     pub vld: u32,
+    /// Enables compressed transfer handling (bit 1 of word 0).
     pub compress_en: u32,
+    /// Marks the end of a descriptor chain (bit 2 of word 0).
     pub eod: u32,
+    /// Enables interpolation for this transfer (bit 3 of word 0).
     pub intp_en: u32,
+    /// Enables barrier semantics for this transfer (bit 4 of word 0).
     pub bar_en: u32,
+    /// Enables BF16 value checking (bit 5 of word 0).
     pub check_bf16_value: u32,
+    /// Two-bit transfer-direction selector (bits 6-7 of word 0).
     pub trans_dir: u32,
+    /// Reserved two-bit field in word 0; keep zero.
     pub rsv00: u32,
+    /// Transfer-format selector (bit 10 of word 0).
     pub trans_fmt: u32,
+    /// Two-bit transpose-mode selector (bits 11-12 of word 0).
     pub transpose_md: u32,
+    /// Reserved bit in word 0; keep zero.
     pub rsv01: u32,
+    /// Enables parallelism between commands within one transfer (bit 14 of word 0).
     pub intra_cmd_paral: u32,
+    /// Allows multiple outstanding TDMA transactions (bit 15 of word 0).
     pub outstanding_en: u32,
+    /// 16-bit command identifier in the upper half of word 0.
     pub cmd_id: u32,
+    /// Three-bit special-function selector in word 1.
     pub spec_func: u32,
+    /// Two-bit destination data-format selector (bits 3-4 of word 1).
     pub dst_fmt: u32,
+    /// Two-bit source data-format selector (bits 5-6 of word 1).
     pub src_fmt: u32,
+    /// Compressed-format selector bit in word 1.
     pub cmprs_fmt: u32,
+    /// System data-type selector bit in word 1.
     pub sys_dtype: u32,
+    /// Reserved four-bit field in word 1; keep zero.
     pub rsv2_1: u32,
+    /// Selects signedness for 8-bit integer transfers (bit 13 of word 1).
     pub int8_sign: u32,
+    /// Enables zero-guard handling for compressed data (bit 14 of word 1).
     pub compress_zero_guard: u32,
+    /// Selects the 8-bit integer rounding mode (bit 15 of word 1).
     pub int8_rnd_mode: u32,
+    /// TPU command ID to wait for in the upper half of word 1.
     pub wait_id_tpu: u32,
+    /// Other-TDMA command ID to wait for in the lower half of word 2.
     pub wait_id_other_tdma: u32,
+    /// SDMA command ID to wait for in the upper half of word 2.
     pub wait_id_sdma: u32,
+    /// 16-bit constant value carried in the lower half of word 3.
     pub const_val: u32,
+    /// Three-bit source base-address register selector in word 3.
     pub src_base_reg_sel: u32,
+    /// One-bit MV LUT index selector in word 3.
     pub mv_lut_idx: u32,
+    /// Three-bit destination base-address register selector in word 3.
     pub dst_base_reg_sel: u32,
+    /// One-bit MV LUT base selector in word 3.
     pub mv_lut_base: u32,
+    /// Reserved eight-bit field in word 3; keep zero.
     pub rsv4_5: u32,
+    /// Destination height stride in the lower half of word 4.
     pub dst_h_stride: u32,
+    /// Low 16 bits of the destination channel stride in word 4.
     pub dst_c_stride_low: u32,
+    /// Destination batch stride stored in word 5.
     pub dst_n_stride: u32,
+    /// Source height stride in the lower half of word 6.
     pub src_h_stride: u32,
+    /// Low 16 bits of the source channel stride in word 6.
     pub src_c_stride_low: u32,
+    /// Source batch stride stored in word 7.
     pub src_n_stride: u32,
+    /// Destination channel count in the lower half of word 8.
     pub dst_c: u32,
+    /// Source channel count in the upper half of word 8.
     pub src_c: u32,
+    /// Destination width in the lower half of word 9.
     pub dst_w: u32,
+    /// Destination height in the upper half of word 9.
     pub dst_h: u32,
+    /// Source width in the lower half of word 10.
     pub src_w: u32,
+    /// Source height in the upper half of word 10.
     pub src_h: u32,
+    /// Low 32 bits of the destination base address in word 11.
     pub dst_base_addr_low: u32,
+    /// Low 32 bits of the source base address in word 12.
     pub src_base_addr_low: u32,
+    /// 16-bit source batch count in the lower half of word 13.
     pub src_n: u32,
+    /// Bits 32-39 of the destination base address in word 13.
     pub dst_base_addr_high: u32,
+    /// Bits 32-39 of the source base address in word 13.
     pub src_base_addr_high: u32,
+    /// High 16 bits of the source channel stride in word 14.
     pub src_c_stride_high: u32,
+    /// High 16 bits of the destination channel stride in word 14.
     pub dst_c_stride_high: u32,
+    /// Compression bias 0 in bits 0-7 of word 15.
     pub compress_bias0: u32,
+    /// Compression bias 1 in bits 8-15 of word 15.
     pub compress_bias1: u32,
+    /// 16-bit layer identifier in the upper half of word 15.
     pub layer_id: u32,
 }
 

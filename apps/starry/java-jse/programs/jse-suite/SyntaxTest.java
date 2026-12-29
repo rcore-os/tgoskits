@@ -7,7 +7,7 @@ import java.util.function.*;
  *
  * Every assertion checks an exact deterministic value (==, equals or a known
  * constant). No external I/O, no network, no JIT/timing dependence; pure
- * in-heap computation plus in-process annotation reflection. musl / StarryOS
+ * in-heap computation plus in-process annotation reflection. musl / Starry
  * safe.
  *
  * Coverage matrix:

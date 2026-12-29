@@ -55,18 +55,32 @@ pub use user::UserClassCtrl;
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtrlClass {
+    /// Legacy user-class controls such as brightness, contrast, and saturation.
     User           = 0x00980000, // 旧式 ‘user’ 控件
+    /// Stateful codec controls for MPEG, H.264, HEVC, and VP8/VP9 devices.
     Codec          = 0x00990000, // 有状态编解码控件
+    /// Camera controls for exposure, focus, zoom, and image stabilization.
     Camera         = 0x009a0000, // 相机类控件
+    /// FM modulator controls for RDS and stereo audio transmission.
     FmTx           = 0x009b0000, // FM 调制器控件
+    /// Camera flash and torch controls.
     Flash          = 0x009c0000, // 相机闪光灯控件
+    /// JPEG encoder controls such as chroma subsampling and quality.
     Jpeg           = 0x009d0000, // JPEG 压缩控件
+    /// Image-source timing, gain, and test-pattern controls.
     ImageSource    = 0x009e0000, // 图像源控件
+    /// Image-processing controls for rates, deinterlacing, and gain.
     ImageProc      = 0x009f0000, // 图像处理控件
+    /// Digital-video transmitter and receiver controls for HDMI and DVI.
     Dv             = 0x00a00000, // 数字视频控件
+    /// FM receiver and Radio Data System receive controls.
     FmRx           = 0x00a10000, // FM 接收器控件
+    /// RF tuner controls for bandwidth and per-stage gain.
     RfTuner        = 0x00a20000, // RF 调谐器控件
+    /// Motion and region detection controls.
     Detect         = 0x00a30000, // 检测控件
+    /// Stateless codec controls carrying per-frame decoder parameters.
     CodecStateless = 0x00a40000, // 无状态编解码控件
+    /// HDR10 and other colorimetry metadata controls.
     Colorimetry    = 0x00a50000, // 颜色计量控件
 }

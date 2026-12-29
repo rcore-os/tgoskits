@@ -15,7 +15,7 @@ args = [
     "-netdev",
     "user,id=net0",
 ]
-uefi = false
+uefi = true
 to_bin = true
 fail_regex = ['(?i)\bpanic(?:ked)?\b', "(?m)^Error: "]
 timeout = 240
@@ -23,4 +23,4 @@ timeout = 240
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
 shell_cmd = "/usr/bin/upb2"
-success_regex = ["Waiting for Ctrl-C\\.\\.\\."]
+success_regex = ['(?m)function called with args: /tmp/uprobe_test, 1ed(?:\x1b\[[0-9;]*m)*[ \t\r]*$']

@@ -1,0 +1,6 @@
+package = "arceos-helloworld"
+features = ["block-root-smoke"]
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+max_cpu_num = 1
+to_bin = true

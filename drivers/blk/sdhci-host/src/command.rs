@@ -266,6 +266,11 @@ impl Sdhci {
         )
     }
 
+    /// Consumes a completed command response or stored command error.
+    ///
+    /// The command state returns to idle and cached command IRQ status is
+    /// cleared when no data phase is active. Returns [`Error::InvalidArgument`]
+    /// while the command is idle, waiting, or still in progress.
     pub fn take_command_response(&mut self) -> Result<Response, Error> {
         match self.command_state {
             CommandState::Complete { response, .. } => {

@@ -3,9 +3,15 @@ use core::fmt::Display;
 pub use usb_if::err::{TransferError, USBError};
 use xhci::ring::trb::event::CompletionCode;
 
+/// Result type used by host operations, defaulting to `()` for unit-returning calls.
 pub type Result<T = ()> = core::result::Result<T, USBError>;
 
+/// Converts an xHCI completion status code into a transfer result.
 pub trait ConvertXhciError {
+    /// Converts this completion code into `Ok(())` or a [`TransferError`].
+    ///
+    /// `Success` and `ShortPacket` are successful; `StallError` maps to
+    /// [`TransferError::Stall`], and other codes map to [`TransferError::Other`].
     fn to_result(self) -> core::result::Result<(), TransferError>;
 }
 
@@ -26,6 +32,7 @@ impl ConvertXhciError for CompletionCode {
     }
 }
 
+/// Host-layer error wrapper used to bridge DMA and controller errors into [`USBError`].
 #[derive(thiserror::Error, Debug)]
 pub struct HostError(USBError);
 

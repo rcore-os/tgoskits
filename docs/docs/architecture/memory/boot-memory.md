@@ -15,14 +15,14 @@ sidebar_label: "启动内存"
 
 | 阶段 | 源码 | 发布的结果 |
 | --- | --- | --- |
-| 架构入口 | `platforms/someboot/src/arch/*/entry.rs` | 固件参数、当前 CPU 标识和初始执行环境 |
-| 设备树 RAM | `platforms/someboot/src/fdt/memory.rs` | 全部 RAM bank、reservation block、`/reserved-memory` |
-| UEFI RAM | `platforms/someboot/src/source/efi/memmap/mod.rs` | 归一后的 可分配 RAM、固件保留区和 MMIO 的描述符及映射策略 |
-| 描述符与区间操作 | `components/kernutil/src/memory.rs`、`memory/ranges-ext/src/lib.rs` | `MemoryDescriptor`、`MemoryType`、`RangeOp` 实现与 `VecOp::merge_add()` 区间覆盖 |
-| early allocator | `platforms/someboot/src/mem/ram.rs` | 引导处理器专用的线性 bump 分配器 |
-| 启动编排 | `platforms/someboot/src/mem/mod.rs` | KImage、架构保留区、已用 early 前缀和最终发布的 map |
-| 每 CPU 对象 | `platforms/someboot/src/smp/` | 全部 CPU 的 metadata、boot stack 和 linker data |
-| 运行时交接 | `axplat-dyn` → `axhal` → `axruntime` | 多个独立 Buddy section 和 CPU-local Slab |
+| 架构入口 | `boot/someboot/src/arch/*/entry.rs` | 固件参数、当前 CPU 标识和初始执行环境 |
+| 设备树 RAM | `boot/someboot/src/fdt/memory.rs` | 全部 RAM bank、reservation block、`/reserved-memory` |
+| UEFI RAM | `boot/someboot/src/source/efi/memmap/mod.rs` | 归一后的 可分配 RAM、固件保留区和 MMIO 的描述符及映射策略 |
+| 描述符与区间操作 | `components/base/kernutil/src/memory.rs`、`components/memory/ranges-ext/src/lib.rs` | `MemoryDescriptor`、`MemoryType`、`RangeOp` 实现与 `VecOp::merge_add()` 区间覆盖 |
+| early allocator | `boot/someboot/src/mem/ram.rs` | 引导处理器专用的线性 bump 分配器 |
+| 启动编排 | `boot/someboot/src/mem/mod.rs` | KImage、架构保留区、已用 early 前缀和最终发布的 map |
+| 每 CPU 对象 | `boot/someboot/src/smp/` | 全部 CPU 的 metadata、boot stack 和 linker data |
+| 运行时交接 | `axplat-dyn` → `ax-plat` → `ax-runtime` | 多个独立 Buddy section 和 CPU-local Slab |
 
 这些阶段按单向所有权交接排列：前一阶段发布的范围分类成为后一阶段的可信输入，后续代码不能重新解释或直接使用已经标记为保留的启动字节。
 
@@ -34,7 +34,7 @@ U-Boot 或 OpenSBI 通过架构启动协议传入设备树指针，由 `someboot
 
 ### 1.2 多段 RAM 扫描
 
-`platforms/someboot/src/fdt/memory.rs::append_fdt_ram()` 遍历每个 扁平设备树 memory node，并继续遍历该 node 的所有 `reg` region。每个非零且不溢出的范围都会以 `MemoryType::Free` 加入内存图，因此正常的多 bank RAM 会被完整保留为多个物理段。
+`boot/someboot/src/fdt/memory.rs::append_fdt_ram()` 遍历每个 扁平设备树 memory node，并继续遍历该 node 的所有 `reg` region。每个非零且不溢出的范围都会以 `MemoryType::Free` 加入内存图，因此正常的多 bank RAM 会被完整保留为多个物理段。
 
 ```rust
 for memory in fdt.memory() {
@@ -83,11 +83,11 @@ flowchart TD
 
 ## 2. 启动内存图
 
-启动内存图位于 `platforms/someboot/src/mem/mod.rs`，类型为 `heapless::Vec<MemoryDescriptor, MEMORY_MAP_CAPACITY>`。输入预算为 512 项。DTB 副本、逐核区域、页表和 early UART 各预留两个区间边界，建立页表后仅登记已使用的页表页。固定容量使启动阶段无需动态扩容。
+启动内存图位于 `boot/someboot/src/mem/mod.rs`，类型为 `heapless::Vec<MemoryDescriptor, MEMORY_MAP_CAPACITY>`。输入预算为 512 项。DTB 副本、逐核区域、页表和 early UART 各预留两个区间边界，建立页表后仅登记已使用的页表页。固定容量使启动阶段无需动态扩容。
 
 ### 2.1 描述符类型
 
-`components/kernutil/src/memory.rs` 定义了共享的 `MemoryDescriptor` 和 `MemoryType`。描述符保存物理起点、字节长度、内存归属和 `MemoryMapping`。缓存模式和访问权限随同一物理区间传递。
+`components/base/kernutil/src/memory.rs` 定义了共享的 `MemoryDescriptor` 和 `MemoryType`。描述符保存物理起点、字节长度、内存归属和 `MemoryMapping`。缓存模式和访问权限随同一物理区间传递。
 
 | `MemoryType` | 含义 | 是否进入运行时 Buddy |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ flowchart TD
 
 `Mmio` 不因为存在物理地址就属于 RAM。MMIO 映射只建立虚拟地址/页表项，不得把设备窗口加入 Buddy，也不得在 unmap 时释放其物理区。
 
-`MemoryType` 在 `components/kernutil/src/memory.rs` 中定义，公共枚举值见上表。`Free` 是枚举默认值，但 `MemoryDescriptor::default()` 的长度为零，不会凭空形成可分配区间；任何非空描述符都必须由固件解析或平台代码显式填写起点、长度和类型。
+`MemoryType` 在 `components/base/kernutil/src/memory.rs` 中定义，公共枚举值见上表。`Free` 是枚举默认值，但 `MemoryDescriptor::default()` 的长度为零，不会凭空形成可分配区间；任何非空描述符都必须由固件解析或平台代码显式填写起点、长度和类型。
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,7 +123,7 @@ pub enum MemoryType {
 }
 ```
 
-`RangeOp` 按 `MemoryType` 与 `MemoryMapping` 一同判断区间能否合并。常规 RAM、不可缓存 RAM 和设备映射保留各自的属性。动态平台在 `MemIf::phys_memory_regions()` 发布一份带分配与映射标志的有序清单，`ax-hal` 直接遍历这份清单。分配器只选 `FREE`，正式页表跳过 `NO_MAP`，并按同一条记录设置设备、缓存和访问权限。
+`RangeOp` 按 `MemoryType` 与 `MemoryMapping` 一同判断区间能否合并。常规 RAM、不可缓存 RAM 和设备映射保留各自的属性。动态平台在 `MemIf::phys_memory_regions()` 发布一份带分配与映射标志的有序清单，`ax-plat` 直接遍历这份清单。分配器只选 `FREE`，正式页表跳过 `NO_MAP`，并按同一条记录设置设备、缓存和访问权限。
 
 ### 2.2 区间合并与冲突
 
@@ -195,7 +195,7 @@ boot 页表引擎不依赖 `ax-alloc`，从而避免“建立运行时页表之�
 
 ### 4.2 每 CPU 预分配
 
-`platforms/someboot/src/smp/layout.rs` 在引导处理器上为固件报告的全部可用 CPU 一次性预留连续区域。每个 CPU 使用相同的 `area_stride`，内部依次放置 per-CPU linker data、按至少 64 B 对齐的 `PerCpuMeta`、页对齐填充和 boot stack。总大小通过 `area_stride.checked_mul(cpu_count)` 计算，CPU 数为零、对齐非法或地址运算溢出都会在分配前失败。
+`boot/someboot/src/smp/layout.rs` 在引导处理器上为固件报告的全部可用 CPU 一次性预留连续区域。每个 CPU 使用相同的 `area_stride`，内部依次放置 per-CPU linker data、按至少 64 B 对齐的 `PerCpuMeta`、页对齐填充和 boot stack。总大小通过 `area_stride.checked_mul(cpu_count)` 计算，CPU 数为零、对齐非法或地址运算溢出都会在分配前失败。
 
 ![启动期每 CPU 预分配区域](./images/boot-percpu-layout.svg)
 
@@ -211,7 +211,7 @@ boot 页表引擎不依赖 `ax-alloc`，从而避免“建立运行时页表之�
 
 ### 5.1 平台内存区规范化
 
-动态平台将 someboot 定稿的描述符一次转换为 `PhysMemRegion`，并对可分配页做对齐。静态平台直接报告同一类型。 `ax-hal::mem::memory_regions()` 借用 `MemIf::phys_memory_regions()` 的权威清单。分配器消费 `FREE` 区间，正式页表跳过 `NO_MAP` 并使用同一记录的缓存与访问权限。
+动态平台将 someboot 定稿的描述符一次转换为 `PhysMemRegion`，并对可分配页做对齐。静态平台直接报告同一类型。 `ax-plat::mem::memory_regions()` 借用 `MemIf::phys_memory_regions()` 的权威清单。分配器消费 `FREE` 区间，正式页表跳过 `NO_MAP` 并使用同一记录的缓存与访问权限。
 
 ### 5.2 多段内存进入页分配器
 
@@ -236,7 +236,7 @@ flowchart LR
 ```text
 someboot::MemoryDescriptor
   -> MemIf::phys_memory_regions
-  -> ax-hal::mem::memory_regions
+  -> ax-plat::mem::memory_regions
   -> ax-mm::new_kernel_aspace
 ```
 
@@ -310,3 +310,16 @@ someboot::MemoryDescriptor
 若它是固件私有窗口或地址空洞，主流做法是只保留区间元数据并排除分配，不为每个基础页建立普通内存映射。若它确实是 CPU 必须访问的同属性 RAM，页表层应在地址、长度和属性边界允许时选择最大的硬件页尺寸。当前 ArceOS 的 `ax-mm::Backend::Linear` 调用 Stage-1 `map_region(..., false)`，仍会为该范围建立 4 KiB 映射；这不会再导致 map 准备阶段保存 314 万项快照，但会产生约 314 万个叶子页表项，是需要继续测量和收敛的现有限制。
 
 大范围映射的页表与元数据成本见[虚拟内存区域管理](./address-space.md#6-12-gib-映射示例)，大页选择能力见[页表分层与实现](./page-table.md#33-区域页尺寸选择)。
+
+
+## AArch64 次核启动与 DMA
+
+`MappingPlan::select` 为每个候选内存区间计算启动页表用量。AArch64 还通过
+`TransitionPlan` 保存内核映像和每个处理器数据区的恒等映射与高地址别名，
+同时计入过渡根页表和 EL1 空低地址根页表。`MappingPlan::build` 用相同的映射
+创建这些页表，再把实际使用的页表内存登记为启动数据。
+
+最终内核页表使用 4 KiB 基页时，`ax-mm` 将可分配和可回收 RAM 的直映叶限制为
+最大 2 MiB，供后续独占页切换缓存属性。固件禁映区不会进入直映。
+只有次核启动记录全部改用最小过渡页表，且主核已经切换到独立的最终页表，
+`initial_wb_root_retired()` 才允许启用动态非缓存分配。

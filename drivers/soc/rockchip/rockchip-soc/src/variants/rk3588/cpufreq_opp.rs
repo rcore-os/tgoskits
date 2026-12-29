@@ -11,25 +11,35 @@ use fdt_edit::{Fdt, Node, Phandle, Status};
 /// Voltage requested by an OPP, with its regulator bounds in microvolts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OppVoltage {
+    /// Nominal regulator target in microvolts.
     pub target_uv: u32,
+    /// Minimum acceptable regulator output in microvolts.
     pub min_uv: u32,
+    /// Maximum acceptable regulator output in microvolts.
     pub max_uv: u32,
 }
 
 /// One selected CPU OPP. The second supply is the optional `mem-supply` entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CpuOpp {
+    /// CPU clock frequency in hertz.
     pub frequency_hz: u64,
+    /// Voltage bounds for the CPU supply.
     pub cpu: OppVoltage,
+    /// Optional `mem-supply` voltage bounds when the OPP describes a second rail.
     pub memory: Option<OppVoltage>,
 }
 
 /// The six-byte RK3588 `opp-info` OTP cell used by the BSP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OtpOppInfo {
+    /// Inclusive minimum frequency in megahertz for applying `added_mv`.
     pub min_freq_mhz: u16,
+    /// Inclusive maximum frequency in megahertz for applying `added_mv`.
     pub max_freq_mhz: u16,
+    /// Voltage increase in millivolts applied to both supplies; zero disables it.
     pub added_mv: u8,
+    /// Raw `pvtpll_length` byte retained for hardware-specific PVTM calibration.
     pub pvtpll_length: u8,
 }
 
@@ -63,8 +73,11 @@ impl OtpOppInfo {
 /// Confirmed RK3588 bin and voltage grade. Construction requires OTP cell data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HardwareSelection {
+    /// RK3588 bin (`0` generic, `1` RK3588M, `2` RK3588J).
     pub bin: u8,
+    /// Five-bit voltage-grade index used to select `opp-microvolt-L*` properties.
     pub voltage_grade: u8,
+    /// Parsed OTP voltage-correction record for the SoC.
     pub otp_opp_info: OtpOppInfo,
 }
 
@@ -98,14 +111,22 @@ impl HardwareSelection {
     }
 }
 
+/// Reasons an RK3588 OPP table or hardware-selection record is rejected.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OppTableError {
+    /// The CPU node's `operating-points-v2` phandle is absent, zero, or unresolved.
     MissingTable,
+    /// The OPP table is disabled, lacks required properties, or has a malformed child.
     InvalidTable,
+    /// An OPP row has malformed frequency, hardware-mask, voltage, or ordering data.
     InvalidOpp,
+    /// The OTP OPP cell has the wrong length or inconsistent correction bounds.
     InvalidOtp,
+    /// The SoC bin or voltage grade is outside the supported five-bit range.
     InvalidHardwareSelection,
+    /// No enabled OPP row matches the selected SoC bin and voltage grade.
     NoSupportedOpp,
+    /// Two selected OPP rows advertise the same frequency.
     DuplicateFrequency,
 }
 

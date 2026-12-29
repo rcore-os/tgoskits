@@ -11,14 +11,23 @@ const PLL_RATE_FIELDS: u32 = (0x7f << 17) | (0x7f << 8) | 0x7f;
 /// Read-only snapshot of the firmware clock configuration used by SG2002 capture.
 #[derive(Clone, Copy, Debug)]
 pub struct AudioClockRegisters {
+    /// Reference oscillator frequency in hertz.
     pub oscillator_hz: u32,
+    /// Raw CRG PLL G2 status register value, including update-in-progress bits.
     pub pll_g2_status: u32,
+    /// Raw MIPI M-PLL control and status register value.
     pub mipimpll_csr: u32,
+    /// Raw audio PLL0 control and status register value.
     pub apll0_csr: u32,
+    /// Raw PLL G2 synthesizer control register value.
     pub pll_g2_synth_control: u32,
+    /// Raw audio PLL synthesizer control register value.
     pub apll_synth_control: u32,
+    /// Raw audio PLL synthesizer configuration-set register value.
     pub apll_synth_set: u32,
+    /// Raw SDMA AUD0 clock divider and gate register value.
     pub sdma_aud0_divider: u32,
+    /// Raw SDMA AUD3 clock divider and gate register value.
     pub sdma_aud3_divider: u32,
 }
 

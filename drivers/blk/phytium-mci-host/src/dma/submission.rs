@@ -1,6 +1,11 @@
 use super::*;
 
 impl PhytiumMci {
+    /// Submits one block read through the controller IDMAC ring.
+    ///
+    /// `size` must be a nonzero multiple of 512 bytes. Returns an error, without
+    /// leaving the request slot active, if DMA is poisoned or the range cannot
+    /// be represented.
     pub fn submit_read_blocks(
         &mut self,
         start_block: u32,
@@ -21,6 +26,11 @@ impl PhytiumMci {
         }
     }
 
+    /// Submits one block write through the controller IDMAC ring.
+    ///
+    /// `size` must be a nonzero multiple of 512 bytes. Returns an error, without
+    /// leaving the request slot active, if DMA is poisoned or the range cannot
+    /// be represented.
     pub fn submit_write_blocks(
         &mut self,
         start_block: u32,
@@ -41,6 +51,11 @@ impl PhytiumMci {
         }
     }
 
+    /// Submits a block read using a caller-prepared DMA buffer.
+    ///
+    /// On validation or preparation failure, the returned error retains the
+    /// prepared buffer so the caller can recover it. On success, the request
+    /// owns the mapping until completion or abort.
     pub fn submit_prepared_read_blocks(
         &mut self,
         start_block: u32,
@@ -64,6 +79,11 @@ impl PhytiumMci {
         }
     }
 
+    /// Submits a block write using a caller-prepared DMA buffer.
+    ///
+    /// On validation or preparation failure, the returned error retains the
+    /// prepared buffer so the caller can recover it. On success, the request
+    /// owns the mapping until completion or abort.
     pub fn submit_prepared_write_blocks(
         &mut self,
         start_block: u32,
@@ -132,6 +152,11 @@ impl PhytiumMci {
         }
     }
 
+    /// Aborts the active block request and restores the IDMAC data path.
+    ///
+    /// The request slot returns to idle after controller recovery. Returns
+    /// [`Error::InvalidArgument`] when no active request is present, or a
+    /// recovery error if the FIFO or DMA engine could not be reset.
     pub fn abort_block_request_response(
         &mut self,
         request: &mut Option<BlockRequest>,

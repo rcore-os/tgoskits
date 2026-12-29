@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 850" role="img">
 <title>TGOSKits：以三套系统为顶层的四层组件视图</title>
-<desc>第一层 ArceOS、StarryOS 与 Axvisor；第二层系统接口与集成；第三层六类共享领域组件；第四层平台契约与架构适配。箭头表示能力使用方向，不表示每个软件包的直接依赖。</desc>
+<desc>第一层 ArceOS、Starry 与 Axvisor；第二层系统接口与集成；第三层六类共享领域组件；第四层平台契约与架构适配。箭头表示能力使用方向，不表示每个软件包的直接依赖。</desc>
 <rect width="1000" height="850" rx="16" fill="var(--diagram-bg, #fff)"/>
 <g font-family="system-ui, sans-serif" fill="var(--diagram-text, #213b47)">
 <text x="32" y="42" font-size="24" font-weight="700">三套系统 · 四层组件视图</text>
@@ -11,7 +11,7 @@
 <text x="188" y="142" font-size="24" font-weight="650" text-anchor="middle">ArceOS</text>
 <text x="188" y="170" font-size="18" font-weight="400" text-anchor="middle">模块化 Unikernel</text>
 <rect x="356" y="111" width="288" height="76" rx="10" fill="var(--diagram-cell, #fff)" stroke="var(--diagram-system-border, #d4e0ec)"/>
-<text x="500" y="142" font-size="24" font-weight="650" text-anchor="middle">StarryOS</text>
+<text x="500" y="142" font-size="24" font-weight="650" text-anchor="middle">Starry</text>
 <text x="500" y="170" font-size="18" font-weight="400" text-anchor="middle">Linux 兼容操作系统</text>
 <rect x="668" y="111" width="288" height="76" rx="10" fill="var(--diagram-cell, #fff)" stroke="var(--diagram-system-border, #d4e0ec)"/>
 <text x="812" y="142" font-size="24" font-weight="650" text-anchor="middle">Axvisor</text>
@@ -20,12 +20,12 @@
 <rect x="24" y="243" width="952" height="162" rx="10" fill="var(--diagram-entry, #f3f0fa)" stroke="var(--diagram-entry-border, #e1d9ed)"/>
 <text x="44" y="275" font-size="20" font-weight="650" text-anchor="start">L2  系统接口与集成</text>
 <text x="188" y="314" font-size="20" font-weight="650" text-anchor="middle">ulib / API / runtime</text>
-<text x="188" y="344" font-size="18" font-weight="400" text-anchor="middle">os/arceos/</text>
+<text x="188" y="344" font-size="18" font-weight="400" text-anchor="middle">kernels/arceos/</text>
 <text x="500" y="314" font-size="20" font-weight="650" text-anchor="middle">kernel / signal / vm</text>
-<text x="500" y="344" font-size="18" font-weight="400" text-anchor="middle">os/StarryOS/</text>
+<text x="500" y="344" font-size="18" font-weight="400" text-anchor="middle">kernels/starry/</text>
 <text x="812" y="314" font-size="20" font-weight="650" text-anchor="middle">VMM / HAL / shell</text>
-<text x="812" y="344" font-size="18" font-weight="400" text-anchor="middle">os/axvisor/</text>
-<text x="500" y="383" font-size="18" font-weight="400" text-anchor="middle">StarryOS 与 Axvisor 复用 ArceOS 基础能力；具体路径按配置装配</text>
+<text x="812" y="344" font-size="18" font-weight="400" text-anchor="middle">kernels/axvisor/</text>
+<text x="500" y="383" font-size="18" font-weight="400" text-anchor="middle">Starry 与 Axvisor 复用 ArceOS 基础能力；具体路径按配置装配</text>
 <path d="M500 409v24m-6-6 6 6 6-6" fill="none" stroke="var(--diagram-muted, #637b86)" stroke-width="2"/>
 <rect x="24" y="441" width="952" height="223" rx="10" fill="var(--diagram-shared, #edf6f1)" stroke="var(--diagram-shared-border, #d2e5da)"/>
 <text x="44" y="473" font-size="20" font-weight="650" text-anchor="start">L3  共享领域组件</text>

@@ -2,7 +2,7 @@
 
 ## 1. 配置所有权
 
-`ax_config::CommonConfig` 是 ArceOS、StarryOS 与 Axvisor 共享的构建输入，按[分层配置契约](layered-build-config.md)接替 axbuild 内的 `BuildInfo` 数据定义。固定 CPU 客户机需要选择代码生成参数，但不能为此复制或遮蔽 axbuild 自动生成的栈保护、调试与链接参数。
+`ax_config::CommonConfig` 是 ArceOS、Starry 与 Axvisor 共享的构建输入，按[分层配置契约](layered-build-config.md)接替 axbuild 内的 `BuildInfo` 数据定义。固定 CPU 客户机需要选择代码生成参数，但不能为此复制或遮蔽 axbuild 自动生成的栈保护、调试与链接参数。
 
 ### 1.1 追加参数
 
@@ -14,7 +14,7 @@ axbuild 的 std 与 no_std 构建适配函数先完成目标、工具链与链�
 
 Cargo 的 `CARGO_ENCODED_RUSTFLAGS`、`RUSTFLAGS` 与 target/build 配置不是无条件相加的来源。没有显式环境覆盖时，新增字段保持 target 配置来源，让生成的工具链参数与追加项共同生效。显式环境覆盖继续遵守 Cargo 既有优先级，追加项进入该有效来源；不会替调用者恢复被其主动遮蔽的默认参数。
 
-因此，想在 axbuild 默认值之上增加参数的配置应使用根级 `rustflags`，而不是 `[env] RUSTFLAGS`。后者仍作为兼容的环境输入保留，不改变其现有覆盖行为。依据为 [Cargo Book 的 build.rustflags](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags) 与 `scripts/axbuild/src/build/info.rs::append_cargo_rustflags()`。
+因此，想在 axbuild 默认值之上增加参数的配置应使用根级 `rustflags`，而不是 `[env] RUSTFLAGS`。后者仍作为兼容的环境输入保留，不改变其现有覆盖行为。依据为 [Cargo Book 的 build.rustflags](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags) 与 `tools/axbuild/src/build/info.rs::append_cargo_rustflags()`。
 
 ## 2. 工具链与部署边界
 

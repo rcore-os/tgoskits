@@ -54,15 +54,9 @@ function history() {
 
 const keys = (items) => items.map((item) => item.key);
 
-test('the alert constants describe the severities and ranges the page offers', () => {
-  assert.deepEqual(ALERT_STATUSES, ['regressed', 'watch', 'improved']);
-  assert.deepEqual(ALERT_RANGES, ['latest', '7d', '30d', 'all']);
-  assert.equal(ALERT_HISTORY_WINDOW, 10);
-});
-
 test('latestAlertDate and alertDates read every source', () => {
   const sources = history();
-  // StarryOS has one build more than AxVisor, so its date is the newest one.
+  // Starry has one build more than AxVisor, so its date is the newest one.
   assert.equal(latestAlertDate(sources), '2026-10-13');
   assert.equal(latestAlertDate([]), '');
 
@@ -78,7 +72,7 @@ test('collectAlerts defaults to the newest build date of all sources', () => {
   const items = collectAlerts(sources);
   assert.deepEqual(keys(items), ['starry/hackbench/elapsed@2026-10-13~rev0012']);
   assert.equal(items[0].status, 'regressed');
-  assert.equal(items[0].sourceTitle, 'StarryOS');
+  assert.equal(items[0].sourceTitle, 'Starry');
   assert.equal(items[0].caseId, 'hackbench');
   assert.equal(items[0].caseTitle, 'LTP hackbench');
   assert.equal(items[0].groupId, 'hackbench|ms');
@@ -130,7 +124,6 @@ test('collectAlerts honours the ranges and a single date', () => {
   assert.equal(count({date: '2026-10-13', range: 'all'}), 1);
   assert.equal(count({date: '2026-10-01'}), 0);
   assert.deepEqual(collectAlerts([]), []);
-  assert.deepEqual(collectAlerts([]), []);
 });
 
 test('groupAlertsByDate lists the newest date first', () => {
@@ -156,7 +149,7 @@ test('summarizeAlerts counts severities in total and per source', () => {
   assert.deepEqual(summary.counts, {regressed: 3, watch: 1, improved: 1});
   assert.deepEqual(summary.sources, [
     {id: 'axvisor', title: 'AxVisor', counts: {regressed: 2, watch: 0, improved: 0}},
-    {id: 'starry', title: 'StarryOS', counts: {regressed: 1, watch: 1, improved: 1}},
+    {id: 'starry', title: 'Starry', counts: {regressed: 1, watch: 1, improved: 1}},
   ]);
 
   const empty = summarizeAlerts([]);

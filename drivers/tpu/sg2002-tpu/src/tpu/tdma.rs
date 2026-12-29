@@ -23,34 +23,57 @@ pub const TDMA_INT_MASK: usize = 0x8;
 pub const TDMA_SYNC_STATUS: usize = 0xC;
 /// TDMA 命令接收寄存器 0-15
 pub const TDMA_CMD_ACCP0: usize = 0x10;
+/// Byte offset of TDMA command-receive register 1.
 pub const TDMA_CMD_ACCP1: usize = 0x14;
+/// Byte offset of TDMA command-receive register 2.
 pub const TDMA_CMD_ACCP2: usize = 0x18;
+/// Byte offset of TDMA command-receive register 3.
 pub const TDMA_CMD_ACCP3: usize = 0x1C;
+/// Byte offset of TDMA command-receive register 4.
 pub const TDMA_CMD_ACCP4: usize = 0x20;
+/// Byte offset of TDMA command-receive register 5.
 pub const TDMA_CMD_ACCP5: usize = 0x24;
+/// Byte offset of TDMA command-receive register 6.
 pub const TDMA_CMD_ACCP6: usize = 0x28;
+/// Byte offset of TDMA command-receive register 7.
 pub const TDMA_CMD_ACCP7: usize = 0x2C;
+/// Byte offset of TDMA command-receive register 8.
 pub const TDMA_CMD_ACCP8: usize = 0x30;
+/// Byte offset of TDMA command-receive register 9.
 pub const TDMA_CMD_ACCP9: usize = 0x34;
+/// Byte offset of TDMA command-receive register 10.
 pub const TDMA_CMD_ACCP10: usize = 0x38;
+/// Byte offset of TDMA command-receive register 11.
 pub const TDMA_CMD_ACCP11: usize = 0x3C;
+/// Byte offset of TDMA command-receive register 12.
 pub const TDMA_CMD_ACCP12: usize = 0x40;
+/// Byte offset of TDMA command-receive register 13.
 pub const TDMA_CMD_ACCP13: usize = 0x44;
+/// Byte offset of TDMA command-receive register 14.
 pub const TDMA_CMD_ACCP14: usize = 0x48;
+/// Byte offset of TDMA command-receive register 15.
 pub const TDMA_CMD_ACCP15: usize = 0x4C;
 
 /// Array base 寄存器 (低32位)
 pub const TDMA_ARRAYBASE0_L: usize = 0x70;
+/// Byte offset of the low 32 bits of TDMA array base address 1.
 pub const TDMA_ARRAYBASE1_L: usize = 0x74;
+/// Byte offset of the low 32 bits of TDMA array base address 2.
 pub const TDMA_ARRAYBASE2_L: usize = 0x78;
+/// Byte offset of the low 32 bits of TDMA array base address 3.
 pub const TDMA_ARRAYBASE3_L: usize = 0x7C;
+/// Byte offset of the low 32 bits of TDMA array base address 4.
 pub const TDMA_ARRAYBASE4_L: usize = 0x80;
+/// Byte offset of the low 32 bits of TDMA array base address 5.
 pub const TDMA_ARRAYBASE5_L: usize = 0x84;
+/// Byte offset of the low 32 bits of TDMA array base address 6.
 pub const TDMA_ARRAYBASE6_L: usize = 0x88;
+/// Byte offset of the low 32 bits of TDMA array base address 7.
 pub const TDMA_ARRAYBASE7_L: usize = 0x8C;
 
 /// Array base 寄存器 (高32位)
 pub const TDMA_ARRAYBASE0_H: usize = 0x90;
+/// Byte offset of the high 32 bits of TDMA array base address 1.
 pub const TDMA_ARRAYBASE1_H: usize = 0x94;
 
 /// TDMA 调试模式

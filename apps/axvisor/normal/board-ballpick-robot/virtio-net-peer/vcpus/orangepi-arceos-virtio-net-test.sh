@@ -47,7 +47,7 @@ entry_point = 0x80200000
 kernel_load_addr = 0x80200000
 kernel_path = "/guest/arceos/arceos-virtio-net-peer-mac.bin"
 dtb_load_addr = 0x80000000
-memory_regions = [[0x80000000, $((guest_memory_mib * 1024 * 1024)), 7, 0]]
+memory_regions = [{ gpa = 0x80000000, size = $((guest_memory_mib * 1024 * 1024)) }]
 
 [devices]
 passthrough = []

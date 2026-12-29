@@ -20,30 +20,75 @@ function writeManifest(root, content) {
   return file;
 }
 
-test('the plugin exposes the manifest checks as global data', async () => {
-  const plugin = benchmarkPlugin({siteDir: path.join(repositoryRoot, 'docs')});
-  assert.equal(plugin.name, 'tgoskits-benchmark');
-  assert.deepEqual(plugin.getPathsToWatch(), [
-    path.join(repositoryRoot, '.github', 'ci', 'checks', 'benchmarks.toml'),
-  ]);
+test('the plugin parses manifest checks and exposes them as global data', async () => {
+  const root = temporaryRoot('synthetic');
+  try {
+    writeManifest(
+      root,
+      `
+schema_version = 3
+phase = "benchmark"
+group = "Benchmarks"
+default_runner = "qcs"
 
-  const content = plugin.loadContent();
-  assert.ok(content.checks.length >= 13, 'the manifest registers the performance checks');
-  const blockIo = content.checks.find((check) => check.id === 'starry-performance-block-io-x86-64');
-  assert.deepEqual(blockIo, {
-    id: 'starry-performance-block-io-x86-64',
-    name: 'Starry performance · block I/O',
-    group: 'Starry Apps',
-    runner: 'qcs',
-    suites: [{kind: 'starry-app-qemu', arch: 'x86_64', cases: ['block-io-bench']}],
-  });
-  const vcpu = content.checks.find((check) => check.id.endsWith('-vcpu-perf'));
-  assert.equal(vcpu.runner, 'board');
-  assert.equal(vcpu.suites[0].test, 'vcpu_perf');
+[[check]]
+id = "demo-qemu-bench"
+group = "Demo"
+name = "Demo QEMU bench"
+command = "echo ok"
 
-  const published = [];
-  await plugin.contentLoaded({content, actions: {setGlobalData: (data) => published.push(data)}});
-  assert.deepEqual(published, [content]);
+[[check.suite]]
+kind = "starry-app-qemu"
+arch = "x86_64"
+cases = ["demo-bench"]
+
+[[check]]
+id = "demo-board-bench"
+group = "AxVisor"
+name = "Demo board bench"
+runner = "board"
+command = "echo ok"
+
+[[check.suite]]
+kind = "ktest-board"
+package = "axvm"
+test = "demo_perf"
+board = "demo-board"
+`,
+    );
+
+    const plugin = benchmarkPlugin({siteDir: path.join(root, 'docs')});
+    assert.equal(plugin.name, 'tgoskits-benchmark');
+    assert.deepEqual(plugin.getPathsToWatch(), [
+      path.join(root, '.github', 'ci', 'checks', 'benchmarks.toml'),
+    ]);
+
+    const content = plugin.loadContent();
+    assert.deepEqual(content, {
+      checks: [
+        {
+          id: 'demo-qemu-bench',
+          name: 'Demo QEMU bench',
+          group: 'Demo',
+          runner: 'qcs',
+          suites: [{kind: 'starry-app-qemu', arch: 'x86_64', cases: ['demo-bench']}],
+        },
+        {
+          id: 'demo-board-bench',
+          name: 'Demo board bench',
+          group: 'AxVisor',
+          runner: 'board',
+          suites: [{kind: 'ktest-board', package: 'axvm', test: 'demo_perf', board: 'demo-board'}],
+        },
+      ],
+    });
+
+    const published = [];
+    await plugin.contentLoaded({content, actions: {setGlobalData: (data) => published.push(data)}});
+    assert.deepEqual(published, [content]);
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
 });
 
 test('a missing manifest fails the build instead of hiding provenance', () => {

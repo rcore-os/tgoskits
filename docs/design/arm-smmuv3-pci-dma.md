@@ -36,6 +36,8 @@ flowchart LR
 
 控制器先建立控制队列与 Stream Table；设备绑定时发布 CD[0] 和 STE，完成配置失效与 `CMD_SYNC`。后续 DMA 分配先取得物理页和符合设备 mask 与域 aperture 的 IOVA；由于 PTE 暴露整页，OS 适配层在发布任何 PTE 前清零并同步全部物理页，包括请求长度之外的尾部，再建立逐页映射。PCI bus mastering 只在绑定成功后启用。Streaming DMA 在设备访问前后仍根据 `DmaCoherency` 和方向执行缓存同步。映射返回失败时逐步撤销已建 PTE；只有失效同步成功后才释放地址或缓冲区。
 
+S1 叶描述符从同一 Context Descriptor MAIR 选择三种实际内存类型：普通 WB RAM、Normal NC RAM 和 Device MMIO。普通非一致 WB 分配在写第一个 PTE 前 clean 整个已清零的映射范围，后续数据访问另按 DMA 方向维护。NC 请求必须同时有真实 Host 属性 owner 和域的 NC 映射能力；这个 SMMUv3 模式使用 MAIR[0] `0x44` 与 Normal Inner Shareable，不支持该属性的域在分配前明确拒绝，不回退为 WB 或 Device。平台未接实际 NC provider 时，不能把编码检查当作 NC 端到端验收。
+
 ### 2.2 MSI-X 路径
 
 `PciIrqLease` 在 MSI-X 表可对设备生效前，为中断控制器 doorbell 物理页建立写入映射。`rdif-msi::MsiMessage.address` 的页内偏移保持不变，表项中写入映射后的 IOVA。`allocate()` 与后续 `enable()` 或 `enable_source()` 重新编程表项时使用同一映射。首版的 PCI 域常驻，租约释放后也保留 doorbell 映射至域结束；仅屏蔽向量无法证明在途 MSI 写入已经排空。Linux 7.1 的 `iommu_dma_prepare_msi()` 与 `iommu_dma_compose_msi_msg()` 采用相同职责划分。

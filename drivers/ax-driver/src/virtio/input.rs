@@ -42,6 +42,11 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     Ok(())
 }
 
+/// Registers a VirtIO input transport with no pre-resolved interrupt binding.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the VirtIO input device cannot be initialized.
 pub fn register_transport<T: Transport + 'static>(
     plat_dev: PlatformDevice,
     transport: T,
@@ -49,6 +54,11 @@ pub fn register_transport<T: Transport + 'static>(
     register_transport_with_info(plat_dev, transport, BindingInfo::empty())
 }
 
+/// Registers a VirtIO input transport with explicit interrupt binding metadata.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the VirtIO input device cannot be initialized.
 pub fn register_transport_with_info<T: Transport + 'static>(
     plat_dev: PlatformDevice,
     transport: T,
@@ -64,7 +74,7 @@ pub fn register_transport_with_info<T: Transport + 'static>(
 
 struct VirtIoInputDevice<T: Transport + 'static> {
     // Drop masks the function before the raw driver's queues are released.
-    intx: Option<crate::pci::InputIntxControl>,
+    intx: Option<crate::pci::VirtioPciIntxControl>,
     raw: VirtIOInput<VirtIoHalImpl, T>,
     device_id: InputDeviceId,
     name: String,

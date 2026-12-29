@@ -1,6 +1,6 @@
 # AArch64 Linux perf E2E
 
-本应用用上游 Alpine `perf`（最低 `6.19.14-r0`）验证 StarryOS 的 Linux perf ABI。
+本应用用上游 Alpine `perf`（最低 `6.19.14-r0`）验证 Starry 的 Linux perf ABI。
 QEMU 和 OrangePi 5 Plus 共用同一组 workload、包版本约束和验收脚本；板卡资产通过
 `session_files` 上传到 `/tmp`，不会写入板卡的持久根文件系统。
 
@@ -40,5 +40,5 @@ cargo xtask starry app board -t linux-perf -b OrangePi-5-Plus
 该回归同时由 Workspace CI 的 `std tests` 检查执行。
 
 ```bash
-bash apps/starry/linux-perf/test-download.sh
+python3 apps/starry/linux-perf/test-download.py
 ```

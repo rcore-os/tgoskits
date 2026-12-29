@@ -1,17 +1,17 @@
 ---
 sidebar_position: 11
-sidebar_label: "StarryOS 内存"
+sidebar_label: "Starry 内存"
 ---
 
-# StarryOS Linux 兼容虚拟内存
+# Starry Linux 兼容虚拟内存
 
-StarryOS 在 Starry kernel 内实现 Linux 进程虚拟内存策略，不新增独立的 `starry-mm` crate。通用页表机制位于 `page-table-generic`、`ax-cpu` 和 `ax-mm`，而 VMA、进程地址空间生命周期、页对象、文件映射、Linux ABI 与 procfs 统计位于 `os/StarryOS/kernel/src/mm/`。这一边界让通用 crate 只提供页表与 frame 机制，Starry 负责 Linux 可见语义。
+Starry 在 Starry kernel 内实现 Linux 进程虚拟内存策略，不新增独立的 `starry-mm` crate。通用页表机制位于 `page-table-generic`、`ax-cpu` 和 `ax-mm`，而 VMA、进程地址空间生命周期、页对象、文件映射、Linux ABI 与 procfs 统计位于 `kernels/starry/src/mm/`。这一边界让通用 crate 只提供页表与 frame 机制，Starry 负责 Linux 可见语义。
 
 当前设计以四个单一事实源组织状态：`VmaMap` 发布 VMA，`MappingSlot`/`RmapSet` 发布驻留映射，`FrameLease` 持有物理页释放权，`MutationReceipt` 持有已发布修改的 TLB 与延迟回收义务。硬件页表只是这些软件状态的 materialized view，页表 root 不能替代地址空间身份或物理页 ownership。
 
 ## 1. 地址空间边界
 
-`AddrSpace` 是一个 MM 的可变实现对象，但进程、内核临时操作和 CPU 激活不再通过同一种 `Arc<Mutex<AddrSpace>>` 引用表达。`os/StarryOS/kernel/src/mm/aspace/mod.rs` 保存 VMA、页表和驻留状态，`lifecycle.rs` 则把外部引用拆成具有不同析构规则的类型。
+`AddrSpace` 是一个 MM 的可变实现对象，但进程、内核临时操作和 CPU 激活不再通过同一种 `Arc<Mutex<AddrSpace>>` 引用表达。`kernels/starry/src/mm/aspace/mod.rs` 保存 VMA、页表和驻留状态，`lifecycle.rs` 则把外部引用拆成具有不同析构规则的类型。
 
 ### 1.1 核心状态
 
@@ -138,7 +138,7 @@ VMA metadata 使用不可变 root 发布，避免返回跨锁、跨 I/O 存活�
 
 ### 3.2 Mutation receipt
 
-所有 map、unmap、mprotect、mremap、brk、fault、fork 与 THP split 都围绕同一 epoch protocol 发布。operation-specific 代码先验证输入、预留资源、构造 VMA successor 和 PTE/mapping preimage，再在固定 stripe 内 materialize PTE；`MutationGate` 只负责短时间的 epoch 校验与 receipt publication。
+所有 map、unmap、mprotect、mremap、brk、fault、fork 与 THP split 都围绕同一 epoch protocol 发布。operation-specific 代码先验证输入、预留资源、构造 VMA successor 和 PTE/mapping preimage，再由 `PageTableDomain::lock_ranges` 保护页表更新；`MutationGate` 只负责短时间的 epoch 校验与 receipt publication。
 
 ```mermaid
 stateDiagram-v2
@@ -164,7 +164,7 @@ VMA publication、PTE、page rmap 与 page cache 是不同锁层，符合 Linux 
 | --- | --- | --- |
 | outer `AddrSpace` mutex | 组合 successor、preimage 与 syscall 事务 | 把内部引用返回给跨锁 reader |
 | `MutationGate::commit_lock` | 冻结 active CPU、CAS epoch、发布 receipt | PTE walk、文件 I/O、callback |
-| `PteStripeCursor` | bounded PTE read/write；多 stripe 升序获取 | `.await`、VFS、用户 copy、未知 callback |
+| `PteStripeCursor` | 单分区更新或跨分区独占更新 | `.await`、VFS、用户 copy、未知 callback |
 | structure cursor | attach/detach 中间页表节点 | 文件 I/O 与 page-cache lock |
 | `PageObject::mapping_graph` | slot、rmap 与 mapping ref 原子更新 | VMA publication 或 TLB IPI |
 | page-cache index lock | cache identity/index publication | 地址空间回入与阻塞 writeback |
@@ -242,7 +242,9 @@ clean file eviction 先取得 `EvictionLease`，再从 `RmapSet` 撤销所有 PT
 
 ### 5.1 PageTableDomain
 
-`PageTableDomain` 使用 64 个固定 PTE stripe。跨范围操作先计算去重的 stripe id 并按升序获取，source/destination 同时参与的 mremap 也遵循同一顺序；中间页表 attach/detach 另用 structure cursor。
+`PageTableDomain::lock_ranges` 在加锁前合并所有范围涉及的分区，`mremap` 同时计入源和目标。空范围不加锁。只涉及一个分区时，先以读模式取得 `range_gate`，再锁定 64 个分区中的目标分区。不同分区的单区操作可以并行。释放时先解开分区锁，再释放读锁并恢复进入时的中断状态。
+
+大页拆分、跨分区移动等操作需要同时保护多个分区。这时直接以写模式独占本地址空间的 `range_gate`，直到更新或回滚完成。跨区操作会阻塞本地址空间内其他分区的页表更新，持锁数量与覆盖的页数无关。涉及中间页表节点时，先取得结构锁。两条路径都在加锁前选定模式，持锁期间不升级读锁。
 
 `PteStripeCursor` 只证明锁已持有，不返回 `&mut PageTable`。通用页表中的 detached page-table frame token 隐藏物理地址、frame 数量和 allocator，调用方只能在证明 TLB quiescence 后消费 token 执行 `reclaim()`。正常 MM teardown 已由 `RetirePermit` 证明 active CPU 集为空，因此可直接消费 detached token；仍有 TLB obligation 的 mutation 则必须保留在 quarantine。page-table frame 与 data frame 都不会因一个裸地址被提前释放。
 
@@ -354,7 +356,7 @@ MM 改动通常跨越 VMA、页表、page cache、scheduler 与 syscall。审计
 | `mm/access.rs` | typed faultable/nofault user-copy 与默认 probe capability |
 | `mm/stats.rs`、`mm/vm_stat.rs` | RSS/VmHWM/VSS/proc 聚合 |
 | `syscall/mm/`、`task/user.rs` | Linux 参数、errno、SIGSEGV/SIGBUS 转换 |
-| `components/axcpu`、`axtask` | InstalledAddressSpace 与 root-switch proof |
+| `components/arch/ax-cpu`、`axtask` | InstalledAddressSpace 与 root-switch proof |
 
 Linux 差分审查至少核对本地 v7.1 的 `include/linux/mm_types.h`、`include/linux/mmap_lock.h`、`kernel/fork.c`、`kernel/exit.c`、`kernel/sched/core.c`、`mm/mmap.c`、`mm/memory.c`、`mm/filemap.c`、`mm/truncate.c`、`mm/rmap.c` 与 `mm/mmu_gather.c`。这些路径是语义依据，不要求 Starry 复制 Linux 内部 API。
 

@@ -1,0 +1,89 @@
+#!/bin/sh
+set -eu
+
+case_id="@LTP_CASE_ID@"
+minimum_passes=@LTP_MIN_PASSES@
+filesystem_passes="@LTP_FILESYSTEM_PASSES@"
+ltp_root="/opt/ltp"
+binary_dir="${ltp_root}/testcases/bin"
+# The batch runner has already validated the manifest and its version.
+set -f
+set -- ${STARRY_LTP_COMMAND:?missing indexed LTP command}
+unset STARRY_LTP_COMMAND
+set +f
+binary="$1"
+if [ ! -x "${binary_dir}/${binary}" ]; then
+    echo "missing LTP testcase binary: ${binary_dir}/${binary}" >&2
+    exit 2
+fi
+
+case_tmp="$(mktemp -d "/tmp/ltp-syscalls-${case_id}.XXXXXX")"
+cleanup_case_tmp()
+{
+    rm -rf -- "${case_tmp}"
+}
+trap cleanup_case_tmp EXIT HUP INT TERM
+# LTP may drop privileges before resolving an absolute path to its own
+# workspace (for example ftok(getcwd())). Permit traversal, not listing.
+chmod 0711 "${case_tmp}"
+
+export LTPROOT="${ltp_root}"
+export PATH="${binary_dir}:${ltp_root}/bin:/usr/sbin:/sbin:/usr/bin:/bin"
+export TMPDIR="${case_tmp}"
+export LTP_TIMEOUT_MUL=1
+if [ "${case_id}" = "fcntl14" ]; then
+    export LTP_TIMEOUT_MUL=2
+fi
+case_output="${case_tmp}/ltp-output.log"
+
+set +e
+(
+    cd "${case_tmp}"
+    "$@"
+) > "${case_output}" 2>&1
+status=$?
+set -e
+if [ "${status}" -ne 0 ]; then
+    cat "${case_output}"
+    exit "${status}"
+fi
+
+# Replay output and enforce both old and new LTP completion formats in one pass.
+awk -v id="${case_id}" -v minimum="${minimum_passes}" -v contracts="${filesystem_passes}" '
+    BEGIN {
+        n = split(contracts, entries, " ")
+        for (i = 1; i <= n; ++i) {
+            split(entries[i], pair, ":")
+            required[pair[1]] = pair[2] + 0
+        }
+    }
+    { print }
+    /T(CONF|BROK|FAIL)[[:space:]]*:/ { failed = 1 }
+    /TINFO: === Testing on / {
+        active = ""
+        for (fs in required)
+            if (index($0, "Testing on " fs " ==="))
+                active = fs
+    }
+    /(^|[[:space:]])TPASS[[:space:]]*:/ {
+        ++passes
+        if (active != "")
+            ++completed[active]
+    }
+    END {
+        if (failed)
+            print "LTP testcase reported a non-passing result: " id
+        if (passes + 0 < minimum) {
+            printf "incomplete LTP testcase: %s: %d TPASS, expected at least %d\n", id, passes, minimum
+            failed = 1
+        }
+        for (fs in required) {
+            if (completed[fs] + 0 < required[fs]) {
+                printf "incomplete LTP filesystem: %s %s: %d TPASS, expected at least %d\n", id, fs, completed[fs], required[fs]
+                failed = 1
+            }
+        }
+        if (failed)
+            exit 1
+    }
+' "${case_output}"

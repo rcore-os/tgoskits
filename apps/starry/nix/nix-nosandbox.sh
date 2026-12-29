@@ -31,7 +31,7 @@ echo 'NIX_NOSANDBOX_PHASE_BUILD_BEGIN'
 # Use builtins.toFile for store path creation (no builder subprocess).
 # This verifies Nix expression evaluation + store write without depending on
 # the builder communication protocol (socketpair), which requires poll
-# notification semantics not yet complete on StarryOS.
+# notification semantics not yet complete on Starry.
 # See nix.sh (sandbox variant) for the full derivation workflow once
 # mount namespace isolation and builder protocol support are available.
 eval_output="/tmp/nix-nosandbox/eval_output"

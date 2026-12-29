@@ -11,10 +11,16 @@ pub enum TpuError {
     InvalidDmabuf,
     /// TDMA 错误
     #[error("TPU TDMA error: {0:#x}")]
-    TdmaError(u32),
+    TdmaError(
+        /// Raw TDMA error or status value reported by the hardware.
+        u32,
+    ),
     /// TIU 错误
     #[error("TPU TIU error: {0:#x}")]
-    TiuError(u32),
+    TiuError(
+        /// Raw TIU error or status value reported by the hardware.
+        u32,
+    ),
     /// 设备未初始化
     #[error("TPU is not initialized")]
     NotInitialized,

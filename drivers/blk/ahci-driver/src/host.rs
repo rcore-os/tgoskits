@@ -26,7 +26,12 @@ const MAX_TRANSFER_BYTES: usize = u16::MAX as usize * LOGICAL_BLOCK_SIZE;
 pub enum AhciError {
     /// The mapped register aperture cannot cover the requested register block.
     #[error("AHCI MMIO aperture is too small: actual={actual:#x}, required={required:#x}")]
-    MmioTooSmall { actual: usize, required: usize },
+    MmioTooSmall {
+        /// Observed mapped aperture size in bytes.
+        actual: usize,
+        /// Minimum aperture size required to map the controller registers.
+        required: usize,
+    },
     /// Firmware or HBA capability data names an inaccessible port.
     #[error("AHCI port {0} is outside the mapped aperture")]
     InvalidPort(u8),
@@ -611,6 +616,7 @@ fn narrow_dma_capability(dma: &DeviceDma, hba_mask: u64) -> DeviceDma {
         align: current.align.max(2),
         boundary: current.boundary,
         max_segment_size: Some(max_segment_size),
+        max_segments: current.max_segments,
     })
 }
 

@@ -158,7 +158,7 @@ function AlertGroup({group, defaultOpen, onOpenChart}) {
 }
 
 /**
- * Cross-source alert page: every metric of AxVisor and StarryOS whose change
+ * Cross-source alert page: every metric whose change
  * against its baseline is larger than 5%, worst first.
  *
  * The default range is the newest build date of all sources; the quick ranges
@@ -192,7 +192,7 @@ export default function AlertsBoard({sources, onOpenChart}) {
       <header className={styles.boardHead}>
         <h2 className={styles.boardTitle}>告警</h2>
         <p className={styles.boardLead}>
-          AxVisor 与 StarryOS 中相对基线变化超过 5% 的指标：劣化超过 10% 为退化，劣化超过 5% 为关注，改善超过
+          各数据源中相对基线变化超过 5% 的指标：劣化超过 10% 为退化，劣化超过 5% 为关注，改善超过
           5% 为改善。最新一次构建的日期是 <strong>{latestDate || '—'}</strong>，默认显示这一天的告警。
         </p>
       </header>

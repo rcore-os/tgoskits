@@ -91,9 +91,9 @@ impl ErrorContext {
 #[non_exhaustive]
 pub enum Error {
     /// No response from card within the deadline for the wrapped phase.
-    Timeout(ErrorContext),
+    Timeout(#[doc = "Phase and command context where the timeout occurred."] ErrorContext),
     /// CRC check failed during the wrapped phase.
-    Crc(ErrorContext),
+    Crc(#[doc = "Phase and command context where the CRC failure occurred."] ErrorContext),
     /// Card is not responding or not inserted.
     NoCard,
     /// Host/controller currently has another active request.
@@ -113,13 +113,13 @@ pub enum Error {
     /// An enabled SDIO function did not become ready before its deadline.
     SdioFunctionNotReady,
     /// Bad response received during the wrapped phase.
-    BadResponse(ErrorContext),
+    BadResponse(#[doc = "Phase and command context of the malformed response."] ErrorContext),
     /// Card returned an error in its R1 response.
-    CardError(CardError),
+    CardError(#[doc = "Decoded error flag from the card's R1 response."] CardError),
     /// Write operation failed during the wrapped phase.
-    WriteError(ErrorContext),
+    WriteError(#[doc = "Phase and command context of the failed write."] ErrorContext),
     /// Read operation failed during the wrapped phase.
-    ReadError(ErrorContext),
+    ReadError(#[doc = "Phase and command context of the failed read."] ErrorContext),
     /// Misaligned address or length passed by the caller.
     Misaligned,
     /// Caller passed an invalid argument.
@@ -127,7 +127,7 @@ pub enum Error {
     /// Card is locked (host needs to unlock before further I/O).
     CardLocked,
     /// Generic communication error on the bus during the wrapped phase.
-    BusError(ErrorContext),
+    BusError(#[doc = "Phase and command context of the bus failure."] ErrorContext),
 }
 
 /// Per-bit error status decoded out of an R1 response.
@@ -183,7 +183,7 @@ pub enum CardError {
     GenericError,
     /// Unknown / reserved error bit set. Carries the native 13-bit error
     /// nibble (`raw >> 19`) so the caller can log the exact pattern.
-    Unknown(u32),
+    Unknown(#[doc = "Raw native R1 error bits, shifted down by 19."] u32),
 }
 
 impl fmt::Display for Phase {

@@ -102,6 +102,14 @@ macro_rules! ioctl_body {
 }
 
 impl IoctlCmd {
+    /// Dispatches a modern V4L2 ioctl command to `ops`.
+    ///
+    /// The command-specific argument structure is decoded from `arg`, the
+    /// matching driver callback is invoked, and bidirectional structures are
+    /// copied back into `arg`. Returns `NotSupported` for ioctls handled by the
+    /// core outer layers and propagates driver errors unchanged. For commands
+    /// with a structure argument, panics if `arg` is shorter than that
+    /// structure.
     #[allow(clippy::too_many_lines)]
     pub fn dispatch(self, ops: &mut dyn V4L2DriverOps, arg: &mut [u8]) -> Result<()> {
         // SAFETY: `arg` 长度已由 VFS 层按 ioctl 编码保证，
@@ -194,6 +202,12 @@ impl IoctlCmd {
 }
 
 impl LegacyIoctlCmd {
+    /// Dispatches a legacy V4L2 ioctl command to `ops`.
+    ///
+    /// Decodes the legacy argument structure from `arg`, invokes the matching
+    /// driver callback, and writes mutated output fields back into `arg`.
+    /// Driver errors are propagated unchanged. For commands with a structure
+    /// argument, panics if `arg` is shorter than that structure.
     #[allow(clippy::too_many_lines)]
     pub fn dispatch(self, ops: &mut dyn V4L2DriverOps, arg: &mut [u8]) -> Result<()> {
         // SAFETY: `arg` 长度已由 VFS 层按 ioctl 编码保证。

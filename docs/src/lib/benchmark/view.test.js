@@ -7,7 +7,6 @@ import {
   MAX_CHART_LINES,
   STATUS_FILTERS,
   aggregateSeries,
-  baselineLabel,
   caseCategories,
   casesOfCategory,
   chartLines,
@@ -16,7 +15,6 @@ import {
   navCases,
   resolveView,
   selectSeries,
-  thresholdText,
 } from './view.js';
 
 function history(count = 12) {
@@ -108,14 +106,6 @@ test('resolveView accepts the window sizes the page offers', () => {
   assert.equal(resolveView({...emptyState, window: '0'}, sources).windowEnd, 11);
   assert.equal(MAX_CHART_LINES, 8);
   assert.ok(STATUS_FILTERS.includes('changed'));
-});
-
-test('baselineLabel and thresholdText state the rules the page uses', () => {
-  assert.equal(baselineLabel(), '当前构建之前最近 10 个有效数据点去掉一个最大值和一个最小值后的平均');
-  assert.equal(
-    thresholdText(),
-    '劣化超过 10% 标为退化，超过 5% 标为关注，改善超过 5% 标为改善，其余视为持平',
-  );
 });
 
 test('matchesStatus implements the status filter', () => {

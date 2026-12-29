@@ -17,11 +17,12 @@ function readChecks(root) {
     throw new Error(`benchmark manifest not found: ${file}`);
   }
   const manifest = parse(fs.readFileSync(file, 'utf8'));
+  const defaults = manifest.defaults ?? {};
   return (manifest.check ?? []).map((check) => ({
     id: check.id,
     name: check.name,
-    group: check.group,
-    runner: check.runner,
+    group: check.group ?? defaults.group ?? manifest.group,
+    runner: check.runner ?? defaults.runner ?? manifest.default_runner,
     suites: (check.suite ?? []).map((suite) => ({...suite})),
   }));
 }

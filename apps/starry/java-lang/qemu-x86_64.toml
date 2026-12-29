@@ -1,4 +1,4 @@
-# java-lang x86_64 — multi-JDK (17/21/23/25) language carpet on StarryOS.
+# java-lang x86_64 — multi-JDK (17/21/23/25) language carpet on Starry.
 # x86_64 boots the ELF kernel via the dynamic platform + OVMF (xtask prepares
 # firmware automatically; no PVH note needed). -m 6144M so 4 full JDKs fit.
 # The rootfs is the per-app rootfs-x86_64-alpine.img which prebuild.sh grows

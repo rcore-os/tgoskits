@@ -1,6 +1,6 @@
 [package]
 name = "virtio-snd"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -11,7 +11,6 @@ description = "Portable VirtIO sound PCM driver"
 mbarrier.workspace = true
 mmio-api.workspace = true
 rdif-audio.workspace = true
-spin.workspace = true
 virtio-drivers.workspace = true
 zerocopy.workspace = true
 
@@ -20,3 +19,6 @@ configurations = [
     { name = "x86_64-none", target = "x86_64-unknown-none" },
     { name = "aarch64-none", target = "aarch64-unknown-none-softfloat" },
 ]
+
+[dev-dependencies]
+rdif-audio = { workspace = true, features = ["host-test"] }

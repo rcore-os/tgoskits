@@ -8,7 +8,8 @@ use std::{
 
 use crate::{
     json::Value,
-    mock::{MockRequest, MockResponse, MockServer, ToolCall, ToolResult},
+    mock::{MockRequest, MockResponse, MockServer, MockStats, ToolCall, ToolResult},
+    workdir::{WorkdirGuard, configure_offline_claude_cmd, shell_quote},
 };
 
 const API_KEY: &str = "sk-ant-test-dummy";
@@ -18,78 +19,6 @@ const EXPECTED_HELLO_OK: &str = "CLAUDE_L2_HELLO_OK";
 const EXPECTED_TASK_DONE: &str = "CLAUDE_L2_TASK_DONE";
 const EXPECTED_HELLO_C: &str = "#include <stdio.h>\nint main(void) {\n    \
                                 printf(\"CLAUDE_L2_HELLO_OK\\n\");\n    return 0;\n}\n";
-
-struct WorkdirGuard(PathBuf);
-
-impl WorkdirGuard {
-    fn create(override_root: Option<PathBuf>) -> Result<Self, String> {
-        let abs = match override_root {
-            Some(root) => {
-                let abs = if root.is_absolute() {
-                    root
-                } else {
-                    std::env::current_dir()
-                        .map_err(|e| format!("current_dir: {e}"))?
-                        .join(root)
-                };
-                fs::create_dir(&abs).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        format!("refusing to use existing workdir {}", abs.display())
-                    } else {
-                        format!("create {}: {e}", abs.display())
-                    }
-                })?;
-                abs
-            }
-            None => Self::create_unique_in(Path::new("/var/tmp"), "claude-l2")?,
-        };
-        let guard = Self(abs);
-        for sub in ["home", "work"] {
-            let p = guard.0.join(sub);
-            fs::create_dir(&p).map_err(|e| format!("create {}: {e}", p.display()))?;
-        }
-        Ok(guard)
-    }
-
-    fn create_unique_in(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create parent {}: {e}", parent.display()))?;
-        let pid = std::process::id();
-        for seq in 0..64u32 {
-            let candidate = parent.join(format!("{prefix}-{pid}-{seq}"));
-            match fs::create_dir(&candidate) {
-                Ok(()) => return Ok(candidate),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("create {}: {e}", candidate.display())),
-            }
-        }
-        Err(format!(
-            "failed to allocate unique workdir under {}",
-            parent.display()
-        ))
-    }
-}
-
-impl Drop for WorkdirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn shell_quote(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('\'');
-    for ch in raw.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
 
 fn bad_req(msg: impl Into<String>) -> MockResponse {
     MockResponse::JsonError {
@@ -146,7 +75,7 @@ fn handle_l2_request(req: &MockRequest, hello_c: &Path, hello_bin: &Path) -> Moc
             input: Value::obj([(
                 "command",
                 format!(
-                    "gcc {} -o {} && {}",
+                    "gcc -Wall -Wextra -Werror {} -o {} && {}",
                     shell_quote(hello_c),
                     shell_quote(hello_bin),
                     shell_quote(hello_bin)
@@ -197,53 +126,29 @@ fn verify_disk_artifacts(hello_c: &Path, hello_bin: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Runs the Level 2 non-interactive 3-turn task (`Write` -> `Bash` -> `end_turn`).
-pub fn run_l2(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(), String> {
-    let guard = WorkdirGuard::create(workdir_override)?;
-    println!("L2 workdir: {}", guard.0.display());
-
-    let work_dir = guard.0.join("work");
+/// Runs the Level 2 non-interactive 3-turn task (`Write` -> `Bash` -> `end_turn`) and
+/// returns verified `MockStats` without printing the L2 pass banner (reused by L4 `D2_SHELL`).
+pub fn run_l2_checked(
+    workdir_override: Option<PathBuf>,
+    claude_bin: &str,
+) -> Result<MockStats, String> {
+    let guard = WorkdirGuard::create(workdir_override, "claude-l2")?;
+    println!("L2 workdir: {}", guard.root().display());
+    let work_dir = guard.work_dir();
     let (hello_c, hello_bin) = (work_dir.join("hello.c"), work_dir.join("hello"));
     let (c_mock, bin_mock) = (hello_c.clone(), hello_bin.clone());
     let server = MockServer::start(API_KEY, move |req| {
         handle_l2_request(req, &c_mock, &bin_mock)
     })?;
     let base_url = format!("http://127.0.0.1:{}", server.port());
-    let path_env =
-        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/sbin".into());
     let prompt = format!(
         "Write a C program hello.c in {}, compile it with gcc, run it, and report the output.",
         work_dir.display()
     );
 
-    let mut cmd = Command::new(claude_bin);
-    cmd.current_dir(&work_dir);
-    for key in [
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "ANTHROPIC_AUTH_TOKEN",
-    ] {
-        cmd.env_remove(key);
-    }
+    let mut cmd =
+        configure_offline_claude_cmd(claude_bin, &guard.home_dir(), &work_dir, &base_url, API_KEY);
     let output = cmd
-        .env("HOME", guard.0.join("home"))
-        .envs([
-            ("PATH", path_env.as_str()),
-            ("SHELL", "/bin/bash"),
-            ("NO_PROXY", "127.0.0.1,localhost"),
-            ("no_proxy", "127.0.0.1,localhost"),
-            ("ANTHROPIC_BASE_URL", &base_url),
-            ("ANTHROPIC_API_KEY", API_KEY),
-            ("DISABLE_AUTOUPDATER", "1"),
-            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-            ("DISABLE_TELEMETRY", "1"),
-            ("DISABLE_ERROR_REPORTING", "1"),
-            ("IS_SANDBOX", "1"),
-        ])
         .args([
             "--tools",
             "Bash,Read,Edit,Write,Glob,Grep,WebFetch",
@@ -283,6 +188,12 @@ pub fn run_l2(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
     {
         return Err(format!("L2 MockStats mismatch: {s:?}"));
     }
+    Ok(s)
+}
+
+/// CLI entrypoint for `claude-code-runner l2`.
+pub fn run_l2(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(), String> {
+    let s = run_l2_checked(workdir_override, claude_bin)?;
     println!(
         "L2_MOCK_STATS: total_requests={} sse_responses={} auth_verified={} tool_calls_emitted={} \
          tool_results_received={} tool_errors_received={}",
@@ -295,87 +206,4 @@ pub fn run_l2(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
     );
     println!("STARRY_CLAUDE_CODE_L2_PASSED");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_quote_handles_spaces_and_single_quotes() {
-        assert_eq!(
-            shell_quote(Path::new("/tmp/a b/c'd.c")),
-            "'/tmp/a b/c'\\''d.c'"
-        );
-    }
-
-    #[test]
-    fn workdir_guard_refuses_existing_directory_without_deleting_contents() {
-        let base =
-            std::env::temp_dir().join(format!("claude-l2-test-existing-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).expect("create temp test dir");
-        let sentinel = base.join("keep.txt");
-        fs::write(&sentinel, b"do-not-delete").expect("write sentinel");
-
-        let err = WorkdirGuard::create(Some(base.clone()))
-            .err()
-            .expect("existing workdir must be rejected");
-        assert!(err.contains("refusing to use existing workdir"), "{err}");
-        assert_eq!(
-            fs::read(&sentinel).expect("sentinel must remain intact"),
-            b"do-not-delete"
-        );
-
-        fs::remove_dir_all(&base).expect("cleanup temp test dir");
-    }
-
-    #[test]
-    fn workdir_guard_creates_and_cleans_only_new_directory() {
-        let parent =
-            std::env::temp_dir().join(format!("claude-l2-test-new-parent-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&parent);
-        fs::create_dir_all(&parent).expect("create parent");
-        let sibling = parent.join("sibling.txt");
-        fs::write(&sibling, b"untouched").expect("write sibling");
-
-        let target = parent.join("run-dir");
-        {
-            let guard = WorkdirGuard::create(Some(target.clone())).expect("create fresh workdir");
-            assert!(guard.0.join("home").is_dir());
-            assert!(guard.0.join("work").is_dir());
-        }
-        assert!(!target.exists(), "owned workdir must be removed on drop");
-        assert_eq!(
-            fs::read(&sibling).expect("sibling file must remain intact"),
-            b"untouched"
-        );
-
-        fs::remove_dir_all(&parent).expect("cleanup parent");
-    }
-
-    #[test]
-    fn workdir_guard_unique_default_skips_collision() {
-        let parent =
-            std::env::temp_dir().join(format!("claude-l2-test-unique-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&parent);
-        let occupied = parent.join(format!("claude-l2-{}-0", std::process::id()));
-        fs::create_dir_all(&occupied).expect("create occupied dir");
-        let sentinel = occupied.join("keep.txt");
-        fs::write(&sentinel, b"occupied").expect("write occupied sentinel");
-
-        let allocated =
-            WorkdirGuard::create_unique_in(&parent, "claude-l2").expect("allocate unique dir");
-        assert_eq!(
-            allocated,
-            parent.join(format!("claude-l2-{}-1", std::process::id()))
-        );
-        assert!(allocated.is_dir());
-        assert_eq!(
-            fs::read(&sentinel).expect("occupied dir sentinel must stay"),
-            b"occupied"
-        );
-
-        fs::remove_dir_all(&parent).expect("cleanup parent");
-    }
 }

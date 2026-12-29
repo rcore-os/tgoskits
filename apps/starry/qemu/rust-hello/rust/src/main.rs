@@ -6,7 +6,7 @@ use std::{env, process};
 const PREBUILD_MARKER: &str = include_str!(concat!(env!("OUT_DIR"), "/prebuild_marker.txt"));
 
 fn main() {
-    println!("Hello from Rust on StarryOS!");
+    println!("Hello from Rust on Starry!");
     println!("PID: {}", process::id());
     println!("Args: {:?}", env::args().collect::<Vec<_>>());
 

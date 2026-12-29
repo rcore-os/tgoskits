@@ -1,0 +1,27 @@
+[package]
+name = "ax-irq"
+version = "0.7.0"
+repository.workspace = true
+edition.workspace = true
+authors = ["Keyang Hu <keyang.hu@qq.com>"]
+description = "Interrupt dispatch, registration, and inter-processor calls for TGOSKits"
+license.workspace = true
+
+[features]
+default = []
+smp = ["ax-percpu/smp", "ax-plat/smp"]
+ipi = ["dep:ax-linked-list-r4l", "dep:log", "ax-sync/spin"]
+host-test = ["ax-percpu/host-test"]
+fault-injection = ["ipi"]
+
+[dependencies]
+ax-lazyinit.workspace = true
+ax-linked-list-r4l = { workspace = true, optional = true }
+ax-percpu.workspace = true
+ax-plat.workspace = true
+ax-sync = { workspace = true, features = ["context"] }
+irq-framework.workspace = true
+log = { workspace = true, optional = true }
+
+[dev-dependencies]
+ax-percpu = { workspace = true, features = ["host-test"] }

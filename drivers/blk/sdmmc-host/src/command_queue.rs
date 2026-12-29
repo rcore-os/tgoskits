@@ -5,9 +5,13 @@ use crate::block_queue::BlockConfig;
 /// Host-engine activation facts, prepared and checked by the card protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandQueueActivation {
+    /// Relative card address used by status and queue commands.
     pub rca: u16,
+    /// Queue depth advertised by the card.
     pub card_depth: usize,
+    /// Protocol-selected command used for cache flush or status polling.
     pub flush_command: crate::Command,
+    /// Protocol-selected status command for the active card.
     pub status_command: crate::Command,
 }
 /// Optional hardware queue owned by the SD/MMC block maintenance task.

@@ -5,9 +5,9 @@ sidebar_label: "测试"
 
 # Axvisor 测试
 
-Axvisor 复用了与 [StarryOS 测试](../starry/test) 相同的用例发现、资产准备和结果判定基础设施，但不支持 `test_commands` 分组命令。需要执行命令的 Axvisor 用例使用 `shell_check_steps`，明确指定提示符、命令和完成条件。
+Axvisor 复用了与 [Starry 测试](../starry/test) 相同的用例发现、资产准备和结果判定基础设施，但不支持 `test_commands` 分组命令。需要执行命令的 Axvisor 用例使用 `shell_check_steps`，明确指定提示符、命令和完成条件。
 
-测试编排（用例发现、分组构建、资产准备、结果判定）由 `scripts/axbuild/src/test/` 提供统一框架，核心原则是 **按 Cargo 身份复用构建，按启动组运行，组内按声明顺序检查**。共享框架的完整说明见 [测试基础设施](../test_infra)；本文描述 Axvisor 特有的测试目录结构、三种测试模式（QEMU / U-Boot / Board）的差异，以及 Axvisor 独有的 `test uboot` 模式。
+测试编排（用例发现、分组构建、资产准备、结果判定）由 `tools/axbuild/src/test/` 提供统一框架，核心原则是 **按 Cargo 身份复用构建，按启动组运行，组内按声明顺序检查**。共享框架的完整说明见 [测试基础设施](../test_infra)；本文描述 Axvisor 特有的测试目录结构、三种测试模式（QEMU / U-Boot / Board）的差异，以及 Axvisor 独有的 `test uboot` 模式。
 
 ## 1. 测试接口
 
@@ -24,7 +24,7 @@ cargo xtask axvisor test board --board <type> --server <h> --port <p> [--test-ca
 Axvisor 的主要测试资产位于套件根下的 `qemu/` 和 `board/`。下图展示常见的启动组布局：
 
 ```text
-test-suit/axvisor/
+tests/system/axvisor/
 ├── qemu/<架构>/<启动组>/
 │   ├── build-*.toml
 │   ├── qemu-*.toml                  # 单项完整运行配置
@@ -36,9 +36,9 @@ test-suit/axvisor/
     └── board-*.toml                # 启动和检查放在一起
 ```
 
-仓库测试默认以 `test-suit/axvisor/` 为扫描根。以板测为例，`board/` 中的场景和 `normal/board-loongson-3a6000-ll/` 中的启动用例都在这一范围。运行配置由 `qemu-<arch>.toml` 或 `board-*.toml` 指定，构建参数来自用例目录或上层最近的构建配置。
+仓库测试默认以 `tests/system/axvisor/` 为扫描根。运行配置由 `qemu-<arch>.toml` 或 `board-*.toml` 指定，构建参数来自用例目录或上层最近的构建配置。`qemu/profiles/` 只保存模板，不是测试组。龙芯启动用例在 `board/loongson-3a6000-ll/smoke/`，可用 `--board loongson-3a6000-ll --test-case smoke` 选择。原板测入口 `--test-group normal` 仍保留，默认列举时不会重复该用例。
 
-普通功能用例位于 `test-suit/axvisor/`，应用及部分 Nightly 场景位于 `apps/axvisor/`。`scripts/axbuild/src/test/normal/axvisor/discovery.rs::CaseSource` 将两者分开：`test qemu` 和 `test board` 使用 `Tests`，`app qemu` 和 `app board` 使用 `Apps`，不会跨命名空间扫描。板卡默认测试入口另保留 `benchmarks/axvisor/` 的兼容入口。应用入口与选择规则见第 8 节。
+普通功能用例位于 `tests/system/axvisor/`，应用及部分 Nightly 场景位于 `apps/axvisor/`。`tools/axbuild/src/test/normal/axvisor/discovery.rs::CaseSource` 将两者分开：`test qemu` 和 `test board` 使用 `Tests`，`app qemu` 和 `app board` 使用 `Apps`，不会跨命名空间扫描。板卡默认测试入口另保留 `tests/benchmarks/axvisor/` 的兼容入口。应用入口与选择规则见第 8 节。
 
 ## 3. 运行模式
 
@@ -52,7 +52,7 @@ test-suit/axvisor/
 
 ### 3.1 QEMU 测试
 
-最常用的测试模式，在 QEMU 中启动 Axvisor 和配置的 Guest VM。执行链位于 `scripts/axbuild/src/test/normal/axvisor/qemu/mod.rs::test_qemu()`，采用**两阶段**策略：先编译所有 build group，再运行所有 QEMU 用例。`vm_configs` 只构建 `/guest/builtin` catalog；每个需要开机客户机的 QEMU case 都必须在 host `cmdline`/`-append` 中显式写入 `axvisor.vm_start=<id>[,<id>...]`，没有 selector 的 case 应验证零启动或通过 shell/HTTP 按需启动。
+最常用的测试模式，在 QEMU 中启动 Axvisor 和配置的 Guest VM。执行链位于 `tools/axbuild/src/test/normal/axvisor/qemu/mod.rs::test_qemu()`，采用**两阶段**策略：先编译所有 build group，再运行所有 QEMU 用例。`vm_configs` 只构建 `/guest/builtin` catalog；每个需要开机客户机的 QEMU case 都必须在 host `cmdline`/`-append` 中显式写入 `axvisor.vm_start=<id>[,<id>...]`，没有 selector 的 case 应验证零启动或通过 shell/HTTP 按需启动。
 
 ```mermaid
 flowchart TD
@@ -81,7 +81,7 @@ flowchart TD
 
 | 步骤 | 源码位置 | 行为 |
 |------|----------|------|
-| 用例发现 | `discovery.rs::discover_qemu_cases()` | 仓库测试默认从 `test-suit/axvisor/` 根（group 为 `.`）发现；应用与外部命名分组默认仍为 `normal` |
+| 用例发现 | `discovery.rs::discover_qemu_cases()` | 仓库测试默认从 `tests/system/axvisor/` 根（group 为 `.`）发现；应用与外部命名分组默认仍为 `normal` |
 | VM 配置 | `qemu_case_build_context()` | 从用例 `host-initramfs.toml` 读取 VM 打包输入，缺省时使用构建配置的列表；只产生 builtin catalog |
 | rootfs 准备 | `rootfs::ensure_qemu_assets_ready()` | 根据每个用例的宿主根盘接线准备磁盘；纯 initramfs 用例不下载宿主根盘 |
 | 分组命令校验 | `discovery.rs::load_qemu_case()` | 在构建前拒绝非空 `test_commands`，提示改用 `shell_check_steps` |
@@ -91,7 +91,7 @@ flowchart TD
 
 ### 3.2 U-Boot 测试
 
-Axvisor 是唯一支持 U-Boot 测试模式的子系统。`cargo xtask axvisor test uboot --board <TYPE>` 在远程板卡上通过 U-Boot 引导 Axvisor 和 Guest。执行链位于 `scripts/axbuild/src/test/normal/axvisor/board.rs::test_uboot()`。
+Axvisor 是唯一支持 U-Boot 测试模式的子系统。`cargo xtask axvisor test uboot --board <TYPE>` 在远程板卡上通过 U-Boot 引导 Axvisor 和 Guest。执行链位于 `tools/axbuild/src/test/normal/axvisor/board.rs::test_uboot()`。
 
 ```mermaid
 flowchart TD
@@ -113,12 +113,12 @@ flowchart TD
 | 参数 | 说明 |
 |------|------|
 | `--board <BOARD>`（必需） | 用例配置名中的板卡部分，如 `orangepi-5-plus` |
-| `--guest <GUEST>` | 用例配置名中的客户机部分，默认为 `linux` |
+| `--guest <GUEST>` | 板内客户机用例名，默认为 `linux` |
 | `--uboot-config <CFG>` | U-Boot 配置文件，省略时自动发现 |
 
 关键步骤：
 
-- **用例定位**：`discover_uboot_test_group()` 组合板卡名和客户机名，在默认板测范围内匹配唯一的 `board-<板卡>-<客户机>.toml`。
+- **用例定位**：`discover_uboot_test_group()` 先按板卡过滤，再按客户机用例名选择，在默认板测范围内匹配唯一的 `board/<板卡>/<客户机>/board-<板卡>.toml`。
 - **U-Boot config 合并**：`merge_board_test_uboot_config()` 把 base config（来自 `--uboot-config` 或自动发现）与 board test config（来自 `board-<name>.toml`）合并。合并策略：board test 的 `fail_regex`、`uboot_cmd` 以及有序 `shell_check_steps` **整体覆盖** base；步骤内使用可选的 `shell_prefix`、`shell_cmd` 和成功/失败判定，无命令步骤可只检查自行产生的输出。地址类字段（`kernel_load_addr`、`fit_load_addr`、`bootm_addr`）仅在 board test 提供时覆盖；base 的 `local`（串口、波特率）和 `dtb_file` **保留**。`cmdline` 同样整体覆盖：board test 的 `cmdline`（或 `uboot_cmd` 中的 `setenv bootargs`）是宿主 bootargs 的**唯一来源**，用例必须写入该板卡所需的全部宿主启动参数和 `axvisor.vm_start`（接磁盘根的板卡含 `root=`、`console=`、`earlycon` 等；纯 initramfs、无磁盘根切换的板卡（如 ASUS NUC15CRH 的 x86_64 httpboot 用例）可以只含 selector），不存在向板卡环境 `${bootargs}` 或 base preset 的隐式追加；远端 `test board` 路径不经合并，行为与此一致。
 - **编译与运行**：`app.uboot()` 一次性完成编译和 U-Boot 运行，由合并后的 U-Boot config 判定结果。
 
@@ -126,11 +126,11 @@ flowchart TD
 
 ### 3.3 板卡测试
 
-板级测试通过 `board-{board_name}.toml` 配置文件定义。执行链位于 `scripts/axbuild/src/test/normal/axvisor/board.rs::test_board()`，使用 `BoardTestRunState` 逐 group 运行并收集结果（与 QEMU 测试的 `QemuTestSummary` 类似）。
+板级测试通过 `board-{board_name}.toml` 配置文件定义。执行链位于 `tools/axbuild/src/test/normal/axvisor/board.rs::test_board()`，使用 `BoardTestRunState` 逐 group 运行并收集结果（与 QEMU 测试的 `QemuTestSummary` 类似）。
 
 板卡运行先完成 guest 准备并按实际 Cargo 身份复用宿主构建，再由 `load_selected_board_config()` 读取当前完整板卡运行配置；外部应用原检查引用仍兼容。`prepare_guest_payload()` 为该场景准备资源，`app.board_prepared_elf()` 将保存的宿主产物部署到远程板卡并按完整检查序列判定；某项检查通过不能替代整组通过。
 
-`--test-case` 和 `--board` 支持按用例名和板卡名过滤；`--list` 列出所有 board test group。发现算法通过 `discover_board_test_groups()` 递归扫描，board 配置按板卡名命名（`board-{name}.toml`），通过 `nearest_build_wrapper()` 向上查找最近的构建配置。
+`--board` 只接受板卡名。指定一块板卡时，`--test-case` 可用板内唯一短名或完整路径，例如 `--board orangepi-5-plus --test-case ivshmem-benchmark`。短名有歧义时使用完整路径。`--list` 列出所有 board test group。发现算法通过 `discover_board_test_groups()` 递归扫描，board 配置按板卡名命名（`board-{name}.toml`），通过 `nearest_build_wrapper()` 向上查找最近的构建配置。
 
 ROCK 4D 用例将构建机上的 BSP kernel 和 guest DTB 打入宿主归档，运行前必须准备这两项本地资产。完整命令见 [ROCK 4D Linux Guest](./rock-4d)。
 
@@ -147,7 +147,7 @@ Axvisor 复用共享资产管线中的 C、Shell、Python、Rust 和 Plain 类�
 | Rust | 含 `rust/` 子目录（须含 `Cargo.toml`） | Rust 测试程序（交叉编译为 musl 静态二进制） |
 | Plain | 以上均不满足 | 最常见，纯 QEMU 启动验证 |
 
-pipeline 类型、检测优先级、资产准备、rootfs 缓存和 grouped runner 协议的完整说明见 [测试基础设施](../test_infra)。Axvisor 的 `prepare_staging_root` 钩子为空操作（`|_| Ok(())`），不做 StarryOS 那样的 DNS 注入和 APK 区域配置。
+pipeline 类型、检测优先级、资产准备、rootfs 缓存和 grouped runner 协议的完整说明见 [测试基础设施](../test_infra)。Axvisor 的 `prepare_staging_root` 钩子为空操作（`|_| Ok(())`），不做 Starry 那样的 DNS 注入和 APK 区域配置。
 
 ## 5. x86 嵌套 OVMF/ACPI 验证
 
@@ -160,7 +160,7 @@ cargo xtask axvisor test qemu --arch x86_64 \
   --test-case qemu/x86_64/svm/functional/ovmf-acpi
 ```
 
-两者共用 `test-suit/axvisor/qemu/x86_64/common/guests/acpi-ovmf/guest.toml`、同一 BusyBox initramfs 和同一 4 MiB guest firmware 输出。build config 不选择 `vmx` 或 `svm` Cargo feature；唯一的 backend 差异是外层 QEMU 的 `-cpu` 能力：VMX 暴露 EPT、unrestricted guest 和 flexpriority，SVM 暴露 SVM、NPT 和 NRIP save。因此应分别在 Intel/VMX 与 AMD/SVM KVM 宿主上运行对应 case。
+两者共用 `tests/system/axvisor/qemu/x86_64/common/guests/acpi-ovmf/guest.toml`、同一 BusyBox initramfs 和同一 4 MiB guest firmware 输出。build config 不选择 `vmx` 或 `svm` Cargo feature；唯一的 backend 差异是外层 QEMU 的 `-cpu` 能力：VMX 暴露 EPT、unrestricted guest 和 flexpriority，SVM 暴露 SVM、NPT 和 NRIP save。因此应分别在 Intel/VMX 与 AMD/SVM KVM 宿主上运行对应 case。
 
 两项检查均登记在 `.github/ci/checks/axvisor.toml`：分别由 `kvm-intel` 与 `kvm-amd` 作业选择对应的 `functional` 启动组，在组内执行 `ovmf-acpi`。
 
@@ -191,7 +191,7 @@ cargo xtask axvisor test qemu --arch x86_64 \
 
 ## 7. SVM 合并任务
 
-SVM 主 CI 保留六项功能检查，分为 `smoke` 与 `functional` 两次宿主启动。构建配置分别位于 `test-suit/axvisor/qemu/x86_64/svm/smoke/` 和 `functional/` 下的 `build-x86_64-unknown-none.toml`；两者均启用 `ax-driver/nvme`，具体客户机输入由场景的 `host-initramfs.toml` 声明。
+SVM 主 CI 保留六项功能检查，分为 `smoke` 与 `functional` 两次宿主启动。构建配置分别位于 `tests/system/axvisor/qemu/x86_64/svm/smoke/` 和 `functional/` 下的 `build-x86_64-unknown-none.toml`；两者均启用 `ax-driver/nvme`，具体客户机输入由场景的 `host-initramfs.toml` 声明。
 
 ### 7.1 连续运行
 
@@ -208,7 +208,7 @@ cargo xtask axvisor test qemu --arch x86_64 \
 
 ## 8. 应用入口
 
-`cargo xtask axvisor app` 运行 `apps/axvisor/` 下的应用，包含板卡场景与 QEMU 场景。`scripts/axbuild/src/app/axvisor/mod.rs` 用 `CaseSource::Apps` 调用共享的 `run_board_cases()` 和 `run_qemu_cases()`，复用构建、部署与结果判定流程；`test` 入口不再包含这些应用。升级后，原有 `test board --board orangepi-5-plus-linux` 仍可能成功运行测试套件的 smoke，但不会执行应用目录中的 PCIe 网卡直通。
+`cargo xtask axvisor app` 运行 `apps/axvisor/` 下的应用，包含板卡场景与 QEMU 场景。`tools/axbuild/src/app/axvisor/mod.rs` 用 `CaseSource::Apps` 调用共享的 `run_board_cases()` 和 `run_qemu_cases()`，复用构建、部署与结果判定流程；`test` 入口不再包含这些应用。`test board --board orangepi-5-plus --test-case linux` 运行测试套件的 Linux smoke，但不会执行应用目录中的 PCIe 网卡直通。
 
 ### 8.1 列表与目录选择
 
@@ -241,4 +241,4 @@ cargo xtask axvisor app qemu --arch aarch64 \
   -t qemu-timer-stress/gicv3-timer-stress
 ```
 
-两类运行器都在宿主构建前调用 `scripts/axbuild/src/axvisor/guest_build.rs::prepare()`，读取运行配置同目录下可选的 `guest-builds.toml`。其中 `host_prepare` 先准备共享资源，`arceos_build_configs` 再依次构建源码客户机；准备失败会阻止后续宿主构建与运行。没有该文件的应用继续使用自身配置和预先部署的镜像，运行前仍需满足各应用 README 的资源要求。
+两类运行器都在宿主构建前调用 `tools/axbuild/src/axvisor/guest_build.rs::prepare()`，读取运行配置同目录下可选的 `guest-builds.toml`。其中 `host_prepare` 先准备共享资源，`arceos_build_configs` 再依次构建源码客户机；准备失败会阻止后续宿主构建与运行。没有该文件的应用继续使用自身配置和预先部署的镜像，运行前仍需满足各应用 README 的资源要求。

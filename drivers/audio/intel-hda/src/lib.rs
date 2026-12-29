@@ -208,7 +208,11 @@ pub enum Error {
     BadState,
     /// The DMA capability rejected an allocation or violated its constraints.
     #[error(transparent)]
-    Dma(#[from] DmaError),
+    Dma(
+        #[doc = "Underlying DMA capability or allocation error."]
+        #[from]
+        DmaError,
+    ),
     /// A DMA address was not aligned or did not fit the HDA controller address width.
     #[error("HDA DMA allocation does not satisfy alignment or address-width constraints")]
     DmaAddress,

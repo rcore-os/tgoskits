@@ -127,6 +127,8 @@ pub const OUT_FMT_NV12: u32 = 3;
 pub const OUT_FMT_YUYV: u32 = 4;
 /// Bit position of `yuv_out_format` within `SWREG2`.
 pub const OUT_FMT_SHIFT: u32 = 27;
+/// Allow a soft reset even when the decoder is idle.
+pub const SYS_FORCE_SOFTRESET_VALID: u32 = 1 << 17;
 /// Fill the decoded output down to a 16-line boundary.
 pub const SYS_FILL_DOWN: u32 = 1 << 24;
 /// Tiled output sequence bit within `SWREG2`; the MPP node only accepts raster output.

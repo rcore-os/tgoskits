@@ -1,0 +1,22 @@
+# CPU-only Linux guest. Wait for a root device so that the kernel stays
+# active while the host replaces its stage-two root and tests retirement.
+[base]
+id = 7
+name = "exclusive-guest"
+guest_type = "virtualized"
+cpu_num = 2
+phys_cpu_ids = [0, 1]
+
+[kernel]
+entry_point = 0x8020_0000
+kernel_path = "/guest/linux/linux-qemu"
+kernel_load_addr = 0x8020_0000
+dtb_load_addr = 0x8000_0000
+cmdline = "root=/dev/vda ro rootwait console=ttyAMA0"
+memory_regions = [
+    { gpa = 0x8000_0000, size = 0x1000_0000, access = "guest-exclusive" },
+]
+
+[devices]
+passthrough = []
+disabled = [{ path = "/pcie@10000000" }, { path = "/intc@8000000/its@8080000" }]

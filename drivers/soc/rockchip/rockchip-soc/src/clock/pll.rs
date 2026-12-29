@@ -31,6 +31,7 @@ pub struct PllRateTable {
 /// PLL 速率参数 (根据芯片类型)
 #[derive(Debug, Clone, Copy)]
 pub enum PllRateParams {
+    /// Standard integer PLL dividers: reference, feedback, output, and bandwidth.
     Normal {
         /// 参考分频系数 (Reference Divider)
         nr: u32,

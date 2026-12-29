@@ -30,7 +30,7 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         endpoint.interrupt_line(),
         endpoint.command(),
     );
-    let dma = crate::pci::device_dma(probe.info(), u64::MAX)?;
+    let dma = crate::pci::device_dma(&probe, u64::MAX)?;
     let binding = binding_info_from_pci(probe.info(), PciIrqRequirement::Required)?;
     probe.endpoint_mut().update_command(|mut command| {
         command.insert(CommandRegister::MEMORY_ENABLE | CommandRegister::BUS_MASTER_ENABLE);

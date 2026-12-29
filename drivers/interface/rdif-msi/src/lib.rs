@@ -1,3 +1,5 @@
+//! Message-signaled interrupt provider driver interface.
+
 #![no_std]
 
 extern crate alloc;
@@ -8,37 +10,48 @@ use core::ops::{Deref, DerefMut};
 pub use irq_framework::{IrqAffinity, IrqError, IrqId};
 pub use rdif_base::DriverGeneric;
 
+/// Opaque identifier of an MSI controller provider.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MsiProviderId(pub u64);
+pub struct MsiProviderId(#[doc = "Raw provider identifier assigned by the MSI registry."] pub u64);
 
+/// Identifier of a device requesting MSI vectors.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MsiDeviceId(pub u32);
+pub struct MsiDeviceId(#[doc = "Raw requester or device identifier."] pub u32);
 
+/// Provider-local identifier of an MSI event.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct MsiEventId(pub u32);
+pub struct MsiEventId(#[doc = "Raw provider-defined event identifier."] pub u32);
 
+/// Zero-based index of a vector within an MSI allocation.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct MsiVectorIndex(pub u16);
+pub struct MsiVectorIndex(#[doc = "Raw index of the vector within its allocation."] pub u16);
 
+/// MSI address/data pair programmed into a device's interrupt capability.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MsiMessage {
+    /// Destination address written to the MSI capability.
     pub address: u64,
+    /// Data payload written with the address.
     pub data: u32,
 }
 
 impl MsiMessage {
+    /// Creates an MSI message from its address and data values.
     pub const fn new(address: u64, data: u32) -> Self {
         Self { address, data }
     }
 }
 
+/// One allocated MSI vector and its routing metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MsiVector {
+    /// Zero-based index of this vector within the allocation.
     pub index: MsiVectorIndex,
+    /// Provider-local event identifier associated with this vector.
     pub event: MsiEventId,
     /// IRQ registered by the device driver.
     pub irq: IrqId,
@@ -47,6 +60,7 @@ pub struct MsiVector {
 }
 
 impl MsiVector {
+    /// Creates a vector whose device-visible and parent IRQs are both `irq`.
     pub const fn new(index: MsiVectorIndex, event: MsiEventId, irq: IrqId) -> Self {
         Self {
             index,
@@ -56,6 +70,7 @@ impl MsiVector {
         }
     }
 
+    /// Creates a vector with distinct device-visible and parent-controller IRQs.
     pub const fn with_parent(
         index: MsiVectorIndex,
         event: MsiEventId,
@@ -71,6 +86,7 @@ impl MsiVector {
     }
 }
 
+/// Owned set of MSI vectors allocated to one device by one provider.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MsiAllocation {
     provider: MsiProviderId,
@@ -79,6 +95,7 @@ pub struct MsiAllocation {
 }
 
 impl MsiAllocation {
+    /// Creates an allocation record for `device` and `vectors` from `provider`.
     pub fn new(provider: MsiProviderId, device: MsiDeviceId, vectors: Box<[MsiVector]>) -> Self {
         Self {
             provider,
@@ -87,31 +104,40 @@ impl MsiAllocation {
         }
     }
 
+    /// Returns the provider that owns this allocation.
     pub const fn provider(&self) -> MsiProviderId {
         self.provider
     }
 
+    /// Returns the device that owns these vectors.
     pub const fn device(&self) -> MsiDeviceId {
         self.device
     }
 
+    /// Borrows the allocated vectors.
     pub fn vectors(&self) -> &[MsiVector] {
         &self.vectors
     }
 
+    /// Consumes the allocation and returns its boxed vector slice.
     pub fn into_vectors(self) -> Box<[MsiVector]> {
         self.vectors
     }
 }
 
+/// Parameters for requesting MSI vectors for a device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MsiRequest {
+    /// Device requesting the vectors.
     pub device: MsiDeviceId,
+    /// Number of vectors requested.
     pub vector_count: u16,
+    /// Preferred CPU affinity for the interrupt vectors.
     pub affinity: IrqAffinity,
 }
 
 impl MsiRequest {
+    /// Creates a request for `vector_count` vectors with [`IrqAffinity::Any`].
     pub const fn new(device: MsiDeviceId, vector_count: u16) -> Self {
         Self {
             device,
@@ -120,21 +146,31 @@ impl MsiRequest {
         }
     }
 
+    /// Sets the preferred CPU affinity for the requested vectors.
     pub const fn affinity(mut self, affinity: IrqAffinity) -> Self {
         self.affinity = affinity;
         self
     }
 }
 
+/// MSI provider operations for allocating, programming, and freeing vectors.
 pub trait Interface: DriverGeneric {
+    /// Allocates exactly `request.vector_count` vectors for `request.device`.
     fn allocate_vectors(&mut self, request: &MsiRequest) -> Result<Vec<MsiVector>, IrqError>;
 
+    /// Builds the MSI address/data message for `vector`.
     fn compose_message(&self, vector: &MsiVector) -> Result<MsiMessage, IrqError>;
 
+    /// Enables or disables interrupt generation for `vector`.
+    ///
+    /// The default implementation returns [`IrqError::Unsupported`].
     fn set_vector_enabled(&mut self, _vector: &MsiVector, _enabled: bool) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
     }
 
+    /// Updates the target CPU affinity of `vector`.
+    ///
+    /// The default implementation returns [`IrqError::Unsupported`].
     fn set_vector_affinity(
         &mut self,
         _vector: &MsiVector,
@@ -143,15 +179,18 @@ pub trait Interface: DriverGeneric {
         Err(IrqError::Unsupported)
     }
 
+    /// Releases a previously allocated vector set.
     fn free_vectors(&mut self, allocation: MsiAllocation) -> Result<(), IrqError>;
 }
 
+/// Type-erased MSI provider bound to a provider identifier.
 pub struct Msi {
     provider: MsiProviderId,
     inner: Box<dyn Interface>,
 }
 
 impl Msi {
+    /// Creates a provider wrapper with identity `provider` around `driver`.
     pub fn new<T: Interface>(provider: MsiProviderId, driver: T) -> Self {
         Self {
             provider,
@@ -159,10 +198,15 @@ impl Msi {
         }
     }
 
+    /// Returns the identifier of this provider.
     pub const fn provider(&self) -> MsiProviderId {
         self.provider
     }
 
+    /// Allocates vectors for `request` and records their ownership.
+    ///
+    /// Returns [`IrqError::InvalidIrq`] when the requested count is zero or the
+    /// provider returns a different number of vectors.
     pub fn allocate(&mut self, request: MsiRequest) -> Result<MsiAllocation, IrqError> {
         if request.vector_count == 0 {
             return Err(IrqError::InvalidIrq);
@@ -178,10 +222,12 @@ impl Msi {
         ))
     }
 
+    /// Builds the MSI message for `vector` through the wrapped provider.
     pub fn compose_message(&self, vector: &MsiVector) -> Result<MsiMessage, IrqError> {
         self.inner.compose_message(vector)
     }
 
+    /// Enables or disables interrupt generation for `vector`.
     pub fn set_vector_enabled(
         &mut self,
         vector: &MsiVector,
@@ -190,6 +236,7 @@ impl Msi {
         self.inner.set_vector_enabled(vector, enabled)
     }
 
+    /// Updates the target CPU affinity of `vector`.
     pub fn set_vector_affinity(
         &mut self,
         vector: &MsiVector,
@@ -198,6 +245,9 @@ impl Msi {
         self.inner.set_vector_affinity(vector, affinity)
     }
 
+    /// Releases `allocation` after verifying that it belongs to this provider.
+    ///
+    /// Returns [`IrqError::InvalidIrq`] when the provider identifiers differ.
     pub fn free(&mut self, allocation: MsiAllocation) -> Result<(), IrqError> {
         if allocation.provider != self.provider {
             return Err(IrqError::InvalidIrq);
@@ -205,10 +255,13 @@ impl Msi {
         self.inner.free_vectors(allocation)
     }
 
+    /// Borrows the wrapped provider as `T` when its concrete type is `T`.
     pub fn typed_ref<T: Interface>(&self) -> Option<&T> {
         self.raw_any()?.downcast_ref()
     }
 
+    /// Borrows the wrapped provider as `T` mutably when its concrete type is
+    /// `T`.
     pub fn typed_mut<T: Interface>(&mut self) -> Option<&mut T> {
         self.raw_any_mut()?.downcast_mut()
     }

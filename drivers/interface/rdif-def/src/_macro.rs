@@ -1,3 +1,9 @@
+/// Defines a transparent newtype around `$target`.
+///
+/// The generated type implements conversions in both directions and exposes a
+/// `raw` accessor. An optional documentation attribute in `$(#[$doc:meta])*`
+/// documents the generated type, while `$debug` is the format string used by
+/// its `Debug` implementation with the inner value as the argument.
 #[macro_export]
 macro_rules! custom_type {
     ($(#[$doc:meta])*, $name:ident, $target:ty, $debug: expr) => {
@@ -25,6 +31,7 @@ macro_rules! custom_type {
         }
 
         impl $name {
+            #[doc = concat!("Returns the underlying `", stringify!($target), "` value.")]
             pub fn raw(&self) -> $target {
                 self.0
             }

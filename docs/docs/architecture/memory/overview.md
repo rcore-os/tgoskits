@@ -5,13 +5,13 @@ sidebar_label: "总体架构"
 
 # 内存管理总体架构
 
-TGOSKits 的内存管理采用“启动期事实发现、运行期统一分配、页表机制复用、系统策略并列”的结构。公共层只维护地址、物理页、页表和虚拟区间等机制；ArceOS、StarryOS 与 Axvisor 分别实现内核地址空间、Linux 兼容虚拟内存和客户机第二阶段地址转换策略。
+TGOSKits 的内存管理采用“启动期事实发现、运行期统一分配、页表机制复用、系统策略并列”的结构。公共层只维护地址、物理页、页表和虚拟区间等机制；ArceOS、Starry 与 Axvisor 分别实现内核地址空间、Linux 兼容虚拟内存和客户机第二阶段地址转换策略。
 
 ## 1. 架构边界
 
-内存组件按资源所有权而不是按操作系统名称分层。这样可以让嵌入式配置裁剪不需要的策略，同时避免 StarryOS 和 Axvisor 复制底层页分配或页表实现。
+内存组件按资源所有权而不是按操作系统名称分层。这样可以让嵌入式配置裁剪不需要的策略，同时避免 Starry 和 Axvisor 复制底层页分配或页表实现。
 
-下图是源码级总体架构。纵向箭头表示所有权或能力向下传递，横向并列的 `ax-mm`、StarryOS memory management 和 `axaddrspace` 分别维护 ArceOS、Linux 兼容环境和客户机的策略，不形成彼此包装关系。
+下图是源码级总体架构。纵向箭头表示所有权或能力向下传递，横向并列的 `ax-mm`、Starry memory management 和 `axaddrspace` 分别维护 ArceOS、Linux 兼容环境和客户机的策略，不形成彼此包装关系。
 
 ![TGOSKits 内存管理总体架构](./images/memory-architecture.svg)
 
@@ -24,7 +24,7 @@ TGOSKits 的内存管理采用“启动期事实发现、运行期统一分配�
 | 层级 | 维护的不变量 | 代表性边界 |
 | --- | --- | --- |
 | 启动事实 | RAM、保留区和启动占用不重叠 | `MemoryDescriptor`、early bump used-range 发布 |
-| 公共机制 | 页恰好属于一个 owner；虚拟区域不重叠 | `GlobalPage`、`FrameAllocator`、`MemorySet` |
+| 公共机制 | 页恰好属于一个 owner；虚拟区域不重叠 | `OwnedPages`、`FrameAllocator`、`MemorySet` |
 | 系统策略 | ArceOS、Linux 进程和客户机分别解释映射与回收 | `ax-mm`、Starry memory management、`axaddrspace` |
 | 设备能力 | 驱动只消费已验证的 DMA 或寄存器映射能力 | `DeviceDma`、`Mmio` |
 
@@ -32,9 +32,9 @@ TGOSKits 的内存管理采用“启动期事实发现、运行期统一分配�
 
 ### 1.2 唯一入口
 
-同一种资源只有一个公共入口：物理页和内核堆进入 `ax-alloc`，页表帧由 `FrameAllocator` 注入，虚拟区域由 `MemorySet` 持有，StarryOS 的 Linux 兼容虚拟内存状态由 `os/StarryOS/kernel/src/mm` 维护，DMA 和内存映射输入输出分别进入其设备能力接口。
+同一种资源只有一个公共入口：物理页和内核堆进入 `ax-alloc`，页表帧由 `FrameAllocator` 注入，虚拟区域由 `MemorySet` 持有，Starry 的 Linux 兼容虚拟内存状态由 `kernels/starry/src/mm` 维护，DMA 和内存映射输入输出分别进入其设备能力接口。
 
-`buddy-slab-allocator` 只是 `ax-alloc` 的算法实现，不能成为普通消费者的第二入口；StarryOS `AddrSpace` 也不是 ArceOS `ax-mm` 的包装层。具体依赖方向和禁止的反向依赖只在[内存管理源码结构](./source-map.md#2-依赖方向)维护。
+`buddy-slab-allocator` 只是 `ax-alloc` 的算法实现，不能成为普通消费者的第二入口；Starry `AddrSpace` 也不是 ArceOS `ax-mm` 的包装层。具体依赖方向和禁止的反向依赖只在[内存管理源码结构](./source-map.md#2-依赖方向)维护。
 
 ## 2. 端到端数据流
 
@@ -52,7 +52,7 @@ flowchart TB
     BootMap --> BootObjects["登记 DTB 和逐核区域"]
     BootObjects --> Bump["按预算建表"]
     Bump --> Handoff["登记已用页表页并排序"]
-    Handoff --> Platform["axplat-dyn / ax-hal\nnormalized memory_regions"]
+    Handoff --> Platform["axplat-dyn / ax-plat\nnormalized memory_regions"]
     Platform --> Alloc["ax-runtime::init_allocator\nax-alloc"]
     Alloc --> Buddy["multi-section Buddy"]
     Alloc --> Slab["per-CPU Slab"]
@@ -71,12 +71,12 @@ DTB 副本和已用页表页标记为 `BootData`，逐核区域标记为 `PerCpu
 | --- | --- | --- | --- |
 | 小对象 | Rust allocator / `GlobalAlloc` | `ax-alloc` → per-CPU Slab | byte allocation 被释放 |
 | 大对象 | Rust allocator / `GlobalAlloc` | `ax-alloc` → Buddy pages | byte allocation 被释放 |
-| 显式物理页 | `global_allocator().alloc_pages(num, align, UsageKind)` 或 `GlobalPage` | `ax-alloc` → Buddy section | `GlobalPage::drop` 或对称 `dealloc_pages` |
+| 显式物理页 | `global_allocator().allocate_pages(PageRequest)` | `ax-alloc` → Buddy section | `OwnedPages` Drop，或显式移交给裸页边界 |
 | Stage-1 页表页 | `FrameAllocator` adapter | `ax-mm`/Starry adapter → `ax-alloc` | 页表层级销毁 |
 | Guest RAM | `NestedPageTableOps::alloc_frame` | `axaddrspace`/AxVM → `ax-alloc` | 客户机解除映射或虚拟机销毁 |
 | DMA buffer | `DeviceDma` 资源获取即初始化 API | `dma-api` → `axklib::dma` → `ax-alloc` | 高层 owner Drop 或显式 release |
 
-`FrameAllocator` 只隔离“页从哪里来”，不会在 `page-table-generic`、`axcpu::paging`、`axvm` 或 `someboot` 内注册回收策略。当前 StarryOS 在启动时把 `ax_fs_ng::vfs::page_cache_reclaim` 注册给 `ax-alloc`；`alloc_pages()` 和 `alloc_dma32_pages()` 失败时会在释放 allocator 锁后最多尝试 4 轮回收/重试。
+`FrameAllocator` 只隔离“页从哪里来”，不会在 `page-table-generic`、`axcpu::paging`、`axvm` 或 `someboot` 内注册回收策略。当前 Starry 在启动时把 `ax_fs_ng::vfs::page_cache_reclaim` 注册给 `ax-alloc`；`allocate_pages()` 遇到 `NoMemory` 时会在释放 allocator 锁后最多尝试 4 轮回收/重试。
 
 ## 3. 一致性保证
 
@@ -88,13 +88,13 @@ DTB 副本和已用页表页标记为 `BootData`，逐核区域标记为 `PerCpu
 
 | 资源 | 所有者或状态来源 | 关键类型 |
 | --- | --- | --- |
-| 普通页 / DMA32 页 | `ax-alloc` 内部 Buddy section | `alloc_pages()`、`alloc_dma32_pages()`、`GlobalPage` |
+| 普通页 / 受限物理页 | `ax-alloc` 内部 Buddy section | `PageRequest`、`OwnedPages`、裸连续页移交 |
 | Slab backing 页 | owner CPU 的 Slab | `SlabPageHeader`、remote-free stack |
 | 虚拟内存区域 | `MemorySet` | `BTreeMap` 中互不重叠的 `MemoryArea`；backend 直接修改页表 |
 | Starry resident 页 | `PageObject` 与其 `FrameLease` | 每个 PTE 的 `MappingSlot`/`RmapSet`、`MutationReceipt` |
 | DMA allocation/map | `dma-api` 资源获取即初始化 owner | `DmaAllocation`、`StreamingMap`、`DmaAllocHandle`、`DmaMapHandle` |
 
-当前 `DmaAllocHandle` 和 `DmaMapHandle` 在源码中派生了 `Clone + Copy`，高层 `DmaAllocation` / `StreamingMap` 才通过内部 `Option` 和 Drop 控制日常释放。`GlobalPage` 记录起始虚拟地址和页数，Drop 固定按 `UsageKind::Global` 归还；其他用途的长期 owner 必须保存原页数和 `UsageKind` 并调用对称释放。
+`OwnedPages` 保留原用途和实际分配的块。页表等必须交出裸页的调用方用 `into_raw_contiguous()` 移交，最后由对应的 `release_raw_contiguous()` 按原用途归还；不能拿任意 PA 或 VA 重造 owner。DMA 还必须遵守设备停止与映射释放协议；地址描述本身并不是停止证据。
 
 ### 3.2 上下文与并发约束
 
@@ -165,9 +165,10 @@ sequenceDiagram
 
     Fault->>Fault: snapshot VMA and release metadata lock
     Fault->>Op: prepare population
-    Op->>Alloc: alloc_pages(1, 4096, VirtMem)
-    Alloc->>Buddy: alloc_pages(1, 4096)
-    Buddy-->>Op: FrameLease inside PageObject
+    Op->>Alloc: allocate_pages(PageRequest with VirtMem)
+    Alloc->>Buddy: allocate one page
+    Buddy-->>Alloc: allocated block
+    Alloc-->>Op: OwnedPages transferred to FrameLease
     Op->>Op: zero page or copy source bytes
     Fault->>PT: lock stripe, recheck, install PTE
     Fault->>Graph: publish MappingSlot and rmap
@@ -181,7 +182,7 @@ publish 前失败会释放未发布的 `FrameLease` 并逆序恢复已应用的 
 
 ## 5. 主流实现依据
 
-TGOSKits 采用区间描述、分配器与页表策略分离的结构，不要求为每个固件物理页建立软件对象。这个选择同时适用于嵌入式实时配置、Linux 兼容的 StarryOS 和需要第二阶段地址转换的 Axvisor，但三类系统使用的上层策略不同。
+TGOSKits 采用区间描述、分配器与页表策略分离的结构，不要求为每个固件物理页建立软件对象。这个选择同时适用于嵌入式实时配置、Linux 兼容的 Starry 和需要第二阶段地址转换的 Axvisor，但三类系统使用的上层策略不同。
 
 ### 5.1 通用操作系统
 
@@ -196,7 +197,7 @@ Linux 启动期使用 `memblock` 保存物理内存与保留区间，而不是�
 | 新 Map 失败恢复 | 操作内清理已建部分 | 单页失败由 backend 就地清理；多页预读失败保留已成功页 | Map prepare 不保存逐基础页空快照 |
 | Unmap/Protect 恢复 | 锁与操作专用状态 | mremap 用逐页 `MovedPage` 记录并逆序回滚；unmap/protect 无整段旧映射快照 | 超大范围仍需容量测试或紧凑撤销表示 |
 
-StarryOS 兼容 Linux 用户态语义，不等于复制 Linux 的全部服务器级物理内存子系统。写时复制、文件映射、常驻内存集大小、提交记账和缺页结果属于 Starry 策略；非统一内存访问、内存压缩、页迁移和通用内存不足终止器不进入公共嵌入式分配器。
+Starry 兼容 Linux 用户态语义，不等于复制 Linux 的全部服务器级物理内存子系统。写时复制、文件映射、常驻内存集大小、提交记账和缺页结果属于 Starry 策略；非统一内存访问、内存压缩、页迁移和通用内存不足终止器不进入公共嵌入式分配器。
 
 ### 5.2 实时操作系统
 

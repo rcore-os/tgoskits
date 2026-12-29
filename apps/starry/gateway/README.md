@@ -1,7 +1,7 @@
-# gateway -- angie full-directive gateway carpet (StarryOS, 4 arch)
+# gateway -- angie full-directive gateway carpet (Starry, 4 arch)
 
 `gateway` exercises [angie](https://angie.software) 1.11.5 -- an nginx-compatible HTTP server /
-reverse-proxy fork -- as a carpet-grade API gateway on StarryOS across x86_64, aarch64, riscv64
+reverse-proxy fork -- as a carpet-grade API gateway on Starry across x86_64, aarch64, riscv64
 and loongarch64, covering the full HTTP / TLS / cache / gzip / stream directive surface. It is the
 `angie` half of the `gateway` sub-task. (The `higress` half is a multi-component Istio/Envoy
 control-plane stack, not a headless single binary, and is tracked separately.)

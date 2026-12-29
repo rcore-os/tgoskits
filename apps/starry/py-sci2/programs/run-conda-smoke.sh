@@ -1,5 +1,5 @@
 #!/bin/sh
-# Bring-up probe: can StarryOS run the glibc Miniforge Python + numba @njit JIT?
+# Bring-up probe: can Starry run the glibc Miniforge Python + numba @njit JIT?
 # Prints CONDA_* markers so the qemu log shows exactly how far the glibc conda stack gets.
 CP=/opt/miniconda/bin/python
 if [ ! -x "$CP" ]; then

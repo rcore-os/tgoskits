@@ -15,8 +15,8 @@ title: "Proj4 网球机器人上手指南"
 | 你手上有什么 | 接下来做什么 | 通过标志 |
 | --- | --- | --- |
 | 只有源码和 SD 卡 | 按 2.1、3.1、3.2 编译，再看 4.3 | 得到 FIT 内核、配套设备树和 `akars_tennis` 目录 |
-| 已有启动文件 | 按 5.2 通过串口进入 StarryOS | 能执行命令，核对内核和根分区 |
-| 已经进入 StarryOS | 按 5.3 配网、登录并传包 | SSH 能读回系统版本，板端校验归档通过 |
+| 已有启动文件 | 按 5.2 通过串口进入 Starry | 能执行命令，核对内核和根分区 |
+| 已经进入 Starry | 按 5.3 配网、登录并传包 | SSH 能读回系统版本，板端校验归档通过 |
 | 板上已有校验包 | 按 6.3 第一步运行固定图片测试 | `AKARS_TENNIS_VALIDATE_PASS images=3` |
 
 下文的**开发机**指保存源码的电脑，**U-Boot** 是上电后、系统内核运行前的引导命令行，**板端**指已经进入操作系统的串口或 SSH 终端。命令行里的提示符不用复制。
@@ -33,7 +33,7 @@ title: "Proj4 网球机器人上手指南"
 
 底盘和机械臂各占一路串口，都是 115200 8N1。底盘这一路的固件跑在 ESP32-C3 上，主控板通过 UART 下发速度和方向指令，帧格式是 `[0xAA] [0x55] [CMD] [LEN] [PAYLOAD] [CHK]`，整帧长度是 5 加载荷长度，校验字取 `CMD ^ LEN ^ PAYLOAD` 的逐字节异或，接收侧先扫 `0xAA` 再扫 `0x55` 重新同步；速度用命令字 `0x13` 下发，载荷是一对大端有符号百分比，钳位到 ±100；里程计遥测走命令字 `0x20`，下位机以两帧 `0x90` 回报左右轮转速。协议测试见 `chenlongos/AKA-00` 的 `tests/test_uart.py`。机械臂这一路走 ASCII 舵机协议，程序是阻塞式的：移动命令形如 `#000P1611T1000!`（依次是舵机号、脉宽、耗时），位置回读形如 `#002PRAD!`，一条命令发完要等舵机走到位才发下一条；角度按 270° 满量程折算成脉宽并叠加 500 µs 偏置，钳位在 500～2500 µs。
 
-两条路线的用户态程序互不相同：模型是同一个 YOLOv8n 网球模型，导出成各自要的格式；程序本体、运行方式和调参方式都不一样，分别在 3.2 里说明。两块主控板都跑 StarryOS，用户态程序根据摄像头画面决定底盘怎么走、机械臂什么时候动。
+两条路线的用户态程序互不相同：模型是同一个 YOLOv8n 网球模型，导出成各自要的格式；程序本体、运行方式和调参方式都不一样，分别在 3.2 里说明。两块主控板都跑 Starry，用户态程序根据摄像头画面决定底盘怎么走、机械臂什么时候动。
 
 ### 1.2 两条平台路线
 
@@ -83,7 +83,7 @@ SG2002 侧的 `akars` 给这三个设备都设了默认值（`--camera /dev/cvi-
 git clone --branch dev https://github.com/rcore-os/tgoskits.git
 cd tgoskits
 git rev-parse HEAD
-ls Cargo.toml os/StarryOS/configs/board/aka-00-sg2002.dtb
+ls Cargo.toml platforms/axplat-dyn/boards/aka-00-sg2002/hardware/aka-00-sg2002.dtb
 ```
 
 ### 2.1 用容器
@@ -96,7 +96,7 @@ docker run --rm -it -v "$PWD":/workspace -w /workspace \
   ghcr.io/rcore-os/tgoskits-container:latest
 ```
 
-镜像也可以自己构建：`docker build -t tgoskits-base:local -f container/Dockerfile .`。进入容器后，本文所有 `cargo starry` 命令都可以直接使用。容器把仓库目录挂载到了 `/workspace`，你在容器里编译产生的文件在宿主机上同样能看到。
+镜像也可以自己构建：`docker build -t tgoskits-base:local -f tools/containers/Dockerfile .`。进入容器后，本文所有 `cargo starry` 命令都可以直接使用。容器把仓库目录挂载到了 `/workspace`，你在容器里编译产生的文件在宿主机上同样能看到。
 
 ### 2.2 在本机装工具
 
@@ -121,15 +121,15 @@ cargo starry rootfs --arch aarch64
 cargo starry qemu --arch aarch64
 ```
 
-串口窗口里出现 StarryOS 的命令行提示符，就说明工具链和 QEMU 都没问题。如果这一步就失败，问题出在开发机上，和板子无关，先解决环境再往下走。
+串口窗口里出现 Starry 的命令行提示符，就说明工具链和 QEMU 都没问题。如果这一步就失败，问题出在开发机上，和板子无关，先解决环境再往下走。
 
 ## 3. 编译内核和用户程序
 
-需要编译两样东西：StarryOS 内核，和跑在内核上的用户态程序。内核由 `cargo starry` 命令负责，用户态程序各有各的编译方式，不在内核构建流程里。
+需要编译两样东西：Starry 内核，和跑在内核上的用户态程序。内核由 `cargo starry` 命令负责，用户态程序各有各的编译方式，不在内核构建流程里。
 
-### 3.1 编译 StarryOS 内核
+### 3.1 编译 Starry 内核
 
-内核用 `--preset` 选择 Rust 静态板卡配方，位于 `scripts/axbuild/src/starry/config/presets/`。RK3588 用 `orangepi-5-plus`，SG2002 根据板子形态选一个：裸板用 `licheerv-nano-sg2002`，带 WiFi 的版本用 `licheerv-nano-sg2002-wifi`，AKA-00 车板用 `aka-00-sg2002`。保留在 `os/StarryOS/configs/board/` 下的是运行配置、设备树和 ITS，不再存放编译预设 TOML。
+内核用 `--preset` 选择 Rust 静态板卡配方，位于 `tools/axbuild/src/starry/config/presets/`。RK3588 用 `orangepi-5-plus`，SG2002 根据板子形态选一个：裸板用 `licheerv-nano-sg2002`，带 WiFi 的版本用 `licheerv-nano-sg2002-wifi`，AKA-00 车板用 `aka-00-sg2002`。板卡资料集中在 `platforms/axplat-dyn/boards/<board>/` 下，分别用 `starry/`、`hardware/` 和 `boot/` 保存运行配置、设备树和 ITS。
 
 ```bash
 # 先写入板卡配置（会持久化一份到 tmp/axbuild 下）
@@ -150,19 +150,19 @@ docker run --rm -v "$PWD":/work -w /work \
   'cargo xtask starry build --preset aka-00-sg2002'
 ```
 
-SG2002 的产物在 `target/riscv64gc-unknown-none-elf/release/starryos.uimg`，另外还需要一份设备树。设备树由运行配置里的 `dtb_file` 指定：车板的 `aka-00-sg2002-board.toml` 和 `aka-00-sg2002-uboot.toml` 都指向 `os/StarryOS/configs/board/aka-00-sg2002.dtb`，荔枝派的两份指向同目录下的 `licheerv-nano-sg2002.dtb`。编译预设不提供 `dtb_file`，不要根据预设名称猜同名设备树。三份 SG2002 预设都带 `ax-driver/serial` 和 `ax-driver/cv181x-sdhci`；`ax-driver/aic8800-wifi` 在 `licheerv-nano-sg2002-wifi` 和 `aka-00-sg2002` 中；摄像头所需的 `starry-kernel/sg2002-cvi-usb-camera` 和 `ax-driver/sg2002-dwc2` 只有 `aka-00-sg2002` 带。这份指南里的推理和遥控都要用摄像头，所以车板一律选择 `--preset aka-00-sg2002`；对应 ITS 由配方显式关联。
+SG2002 的产物在 `target/riscv64gc-unknown-none-elf/release/starry.uimg`，另外还需要一份设备树。设备树由运行配置里的 `dtb_file` 指定：车板的 `aka-00-sg2002-board.toml` 和 `aka-00-sg2002-uboot.toml` 都指向 `platforms/axplat-dyn/boards/aka-00-sg2002/hardware/aka-00-sg2002.dtb`，荔枝派的两份指向 `platforms/axplat-dyn/boards/licheerv-nano-sg2002/hardware/licheerv-nano-sg2002.dtb`。编译预设不提供 `dtb_file`，不要根据预设名称猜同名设备树。三份 SG2002 预设都带 `ax-driver/serial` 和 `ax-driver/cv181x-sdhci`；`ax-driver/aic8800-wifi` 在 `licheerv-nano-sg2002-wifi` 和 `aka-00-sg2002` 中；摄像头所需的 `starry/sg2002-cvi-usb-camera` 和 `ax-driver/sg2002-dwc2` 只有 `aka-00-sg2002` 带。这份指南里的推理和遥控都要用摄像头，所以车板一律选择 `--preset aka-00-sg2002`；对应 ITS 由配方显式关联。
 
 SG2002 的产物编译完必须校验一次加载地址：
 
 ```bash
-mkimage -l target/riscv64gc-unknown-none-elf/release/starryos.uimg
+mkimage -l target/riscv64gc-unknown-none-elf/release/starry.uimg
 ```
 
 输出里的 `Load Address` 和 `Entry Point` 必须都是 `0x80200000`。如果这里是 0，说明打包模板 `.its` 没有被正确解析，这个镜像烧进去 `bootm` 会跳到地址 0 直接崩溃。
 
-RK3588 的产物和 SG2002 不是一回事：它只有 `target/aarch64-unknown-none-softfloat/release/starryos.bin`，一个裸内核二进制，没有配套的 FIT 镜像。是否打包 FIT 由 `StarryConfig.fit_its` 显式选择：`scripts/axbuild/src/starry/build.rs` 里的 `uimage_generation_plan` 在该字段指定 ITS 时才会调用 `mkimage` 产出 `starryos.uimg`，不再扫描板卡配置旁的同名模板。SG2002 的三个预设分别关联各自的 ITS；OrangePi-5-Plus 预设没有指定 `fit_its`，因此默认不生成 FIT 镜像。
+RK3588 的产物和 SG2002 不是一回事：它只有 `target/aarch64-unknown-none-softfloat/release/starry.bin`，一个裸内核二进制，没有配套的 FIT 镜像。是否打包 FIT 由 `StarryConfig.fit_its` 显式选择：`tools/axbuild/src/starry/build.rs` 里的 `uimage_generation_plan` 在该字段指定 ITS 时才会调用 `mkimage` 产出 `starry.uimg`，不再扫描板卡配置旁的同名模板。SG2002 的三个预设分别关联各自的 ITS；OrangePi-5-Plus 预设没有指定 `fit_its`，因此默认不生成 FIT 镜像。
 
-所以 RK3588 拿不到 FIT 产物，`cargo starry uboot` 和 `quick-start` 这两条要上传 FIT 镜像的通道在这块板上没有东西可以送。它走的是另一条路：拿 `starryos.bin` 打一个只装内核的 legacy uImage，和设备树分开加载，打包见 4.2，引导命令见 5.1。
+所以 RK3588 拿不到 FIT 产物，`cargo starry uboot` 和 `quick-start` 这两条要上传 FIT 镜像的通道在这块板上没有东西可以送。它走的是另一条路：拿 `starry.bin` 打一个只装内核的 legacy uImage，和设备树分开加载，打包见 4.2，引导命令见 5.1。
 
 ### 3.2 编译用户态程序
 
@@ -179,19 +179,19 @@ cd apps/starry/aka-rk3588
 
 脚本会把 `source.env` 里固定提交号的源码归档下载下来、校验 SHA256，再用仓库里的预编译程序替换归档中的构建产物，最后在 `target/aka-rk3588/aka-rk3588.tar.gz` 生成部署包。源码来自 `source.env` 里的 `AKA_RK3588_REPOSITORY`，也就是 `bullhh/aka-rk3588`；具体固定提交由同文件的 `AKA_RK3588_COMMIT` 决定，不在文档里写死。包里的 `config/`、`models/` 和几个 `run_*.sh` 都取自这份归档，本仓库只保存程序本体（预编译的 `prebuilt/aarch64/build/tennis`），其余文件都在那份归档里。后面 6.2、6.5 里引用的 `run_vision_once.sh` 和日志字符串都来自那份归档，要对照这个上游仓库看。要把源码版本换掉时，`source.env` 里的提交号、源码归档 SHA256 和二进制 SHA256 必须一起更新，不要用分支名或 `HEAD` 当输入。
 
-SG2002 上先跑仓库自带的最小推理校验，代码就在 `benchmarks/starry/aka00-tennis-yolo/`，不用另外下载。它依赖玄铁 V3.4.0 musl 工具链和 Milk-V 的 SG200x TPU SDK，用脚本一次装好：
+SG2002 上先跑仓库自带的最小推理校验，代码就在 `tests/benchmarks/starry/aka00-tennis-yolo/`，不用另外下载。它依赖玄铁 V3.4.0 musl 工具链和 Milk-V 的 SG200x TPU SDK，用脚本一次装好：
 
 ```bash
-benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh
-benchmarks/starry/aka00-tennis-yolo/build-validator.sh
+tests/benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh
+tests/benchmarks/starry/aka00-tennis-yolo/build-validator.sh
 ```
 
-第一步会下载工具链和 TPU SDK 并校验哈希，联网不方便时可以用 `--toolchain-archive` 和 `--sdk-archive` 指定本地压缩包。第二步的产物在 `benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl/akars_tennis/`，`install/` 是生成物，不进仓库。
+第一步会下载工具链和 TPU SDK 并校验哈希，联网不方便时可以用 `--toolchain-archive` 和 `--sdk-archive` 指定本地压缩包。第二步的产物在 `tests/benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl/akars_tennis/`，`install/` 是生成物，不进仓库。
 
 第一次只做固定图片测试，在上一步构建环境中检查以下产物。都存在就可以直接看 4.3，不必先编译外部应用。
 
 ```bash
-PKG=benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl/akars_tennis
+PKG=tests/benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl/akars_tennis
 ls -l "$PKG/akars-tennis-validator" "$PKG/run.sh" "$PKG/model/yolov8n_tennis_v2.cvimodel"
 ls "$PKG/lib" "$PKG/validation"
 ```
@@ -232,13 +232,13 @@ akars 在板子上运行还需要运行时库：`libcviruntime.so`、`libcvikern
 
 ### 3.3 改了配置文件为什么没生效
 
-这是编译阶段出现频率最高的问题，值得单独说清楚。`cargo starry build` 不带 `-c` 参数时，用的不是 `configs/board/` 下的模板文件，而是之前 `defconfig` 复制到 `tmp/axbuild/config/` 下的一份副本。所以你改了 board toml 里的内容，如果不带 `-c` 重新编译，生效的还是旧副本，看起来就像"改了没用"。
+Starry 的 `defconfig` 将选中的构建预设导出至 `tmp/axbuild/config/starry/build-<target>.toml`，并更新构建快照。重新构建时可通过 `--config` 指定要读取的构建配置，或使用 `--preset` 重新选择内置预设。板卡目录中的 TOML 由启动命令读取，负责设备树、串口和启动参数。
 
 记住一条：**改过 board toml 之后，编译时一定带上 `-c` 参数**。
 
 ## 4. 制作启动 SD 卡
 
-这一步是让板子能起系统、能跑程序。两块板要做的事完全不同：RK3588 的卡上跑的是一整套 Ubuntu 22.04（Jammy）系统，系统和数据都在 SD 卡里（这块板子没有 eMMC），卡在车到手时已经写好，要做的是把 StarryOS 内核和用户程序部署进这套系统；SG2002 则要从镜像开始自己做启动卡。两者的写盘风险也不一样，先看通用规则，再看各自的操作。
+这一步是让板子能起系统、能跑程序。两块板要做的事完全不同：RK3588 的卡上跑的是一整套 Ubuntu 22.04（Jammy）系统，系统和数据都在 SD 卡里（这块板子没有 eMMC），卡在车到手时已经写好，要做的是把 Starry 内核和用户程序部署进这套系统；SG2002 则要从镜像开始自己做启动卡。两者的写盘风险也不一样，先看通用规则，再看各自的操作。
 
 ### 4.1 写卡前的通用规则
 
@@ -252,7 +252,7 @@ akars 在板子上运行还需要运行时库：`libcviruntime.so`、`libcvikern
 
 第四条，手头保留一份能正常启动的底包镜像。卡写坏了直接重刷整卡，不要在已经损坏的卡上继续叠写，那样只会越写越乱。
 
-还有一条限制要知道：**StarryOS 的 ext4 实现只支持 ext4 特性集里的一个子集**。挂载时的检查在 `fs/rsext4/src/superblock/features.rs`。就特性位而言它只看两个字段——`s_feature_incompat` 和 `s_feature_ro_compat`，分别对照 `SUPPORTED_INCOMPAT_FEATURES` 和 `SUPPORTED_RO_COMPAT_FEATURES` 两份清单，清单外的特性位会让挂载失败（`s_feature_ro_compat` 只在读写挂载时才校验），第三个字段 `s_feature_compat` 不参与检查。特性位之外还有一项检查：`s_def_hash_version` 必须不超过 `MAX_DEFAULT_DIRECTORY_HASH_VERSION`（5），`mkfs.ext4` 的默认值在这之内。
+还有一条限制要知道：**Starry 的 ext4 实现只支持 ext4 特性集里的一个子集**。挂载时的检查在 `components/fs/rsext4/src/superblock/features.rs`。就特性位而言它只看两个字段——`s_feature_incompat` 和 `s_feature_ro_compat`，分别对照 `SUPPORTED_INCOMPAT_FEATURES` 和 `SUPPORTED_RO_COMPAT_FEATURES` 两份清单，清单外的特性位会让挂载失败（`s_feature_ro_compat` 只在读写挂载时才校验），第三个字段 `s_feature_compat` 不参与检查。特性位之外还有一项检查：`s_def_hash_version` 必须不超过 `MAX_DEFAULT_DIRECTORY_HASH_VERSION`（5），`mkfs.ext4` 的默认值在这之内。
 
 这个区别有实际影响：较新的 `mke2fs`（1.47 起）默认开出的 `orphan_file` 正是 `s_feature_compat` 里的位（`EXT4_FEATURE_COMPAT_ORPHAN_FILE`，`0x1000`），**不在检查范围内，不会导致挂载失败**，不需要为它做任何处理。用默认参数 `mkfs.ext4` 建出来的文件系统可以直接挂上。
 
@@ -274,7 +274,7 @@ dumpe2fs -h /dev/sdXY | grep -E '^Block size|^Filesystem features'
 
 ### 4.2 RK3588 写卡与部署
 
-RK3588 用 SD 卡存储（这块板子没有 eMMC），rootfs 直接用现成的 Ubuntu 22.04（Jammy）系统，不另外做一个最小系统。板子在 Linux 下本来就能跑，出问题时可以先用 Linux 对照一次；**StarryOS 复用这同一份 rootfs**，用户程序在 Linux 侧部署一次，切到 StarryOS 之后在同一份根文件系统里直接运行，两套系统共用一个应用目录，不需要维护两份。这条路径在实机上验证过。
+RK3588 用 SD 卡存储（这块板子没有 eMMC），rootfs 直接用现成的 Ubuntu 22.04（Jammy）系统，不另外做一个最小系统。板子在 Linux 下本来就能跑，出问题时可以先用 Linux 对照一次；**Starry 复用这同一份 rootfs**，用户程序在 Linux 侧部署一次，切到 Starry 之后在同一份根文件系统里直接运行，两套系统共用一个应用目录，不需要维护两份。这条路径在实机上验证过。
 
 用 Jammy 不是随便挑的。用户态程序最高依赖 `GLIBC_2.34`，只能跑在 Jammy 这类 glibc 系统上，放在只含 musl 的 Alpine 或自建的精简 rootfs 里会因为找不到 glibc 而起不来。
 
@@ -301,16 +301,16 @@ RK3588 用 SD 卡存储（这块板子没有 eMMC），rootfs 直接用现成的
 
 装好之后目录不要再搬动。程序从这个路径启动，也按相对路径找 `config/`、`models/` 和 `lib/`。覆盖部署之前，先把这台车原来的 `config/` 备份出来，免得被新包里的默认值盖掉。
 
-#### 放入 StarryOS 内核与设备树
+#### 放入 Starry 内核与设备树
 
-卡上还差 StarryOS 自己的内核和它的设备树，两者都放在卡上 ext4 分区的 `/boot/starry/` 下。先按 3.1 编出裸内核，再打一个 legacy uImage——这块板的 U-Boot 起不了 FIT，原因和现场表现见 5.1：
+卡上还差 Starry 自己的内核和它的设备树，两者都放在卡上 ext4 分区的 `/boot/starry/` 下。先按 3.1 编出裸内核，再打一个 legacy uImage——这块板的 U-Boot 起不了 FIT，原因和现场表现见 5.1：
 
 ```bash
 # 开发机上已经有 mkimage 时（Linux 装了 u-boot-tools，见 2.2）
 mkimage -A arm64 -O linux -T kernel -C none \
-  -a 0x00400000 -e 0x00400000 -n "StarryOS RK3588" \
-  -d target/aarch64-unknown-none-softfloat/release/starryos.bin \
-     target/aarch64-unknown-none-softfloat/release/starryos-legacy.uimg
+  -a 0x00400000 -e 0x00400000 -n "Starry RK3588" \
+  -d target/aarch64-unknown-none-softfloat/release/starry.bin \
+     target/aarch64-unknown-none-softfloat/release/starry-legacy.uimg
 ```
 
 开发机上没有 `mkimage` 时，借一个装有 `u-boot-tools` 的容器跑同一组参数，产物落在同一个位置：
@@ -319,9 +319,9 @@ mkimage -A arm64 -O linux -T kernel -C none \
 docker run --rm -v "$PWD":/workspace -w /workspace ubuntu:22.04 bash -c '
   apt-get update -qq && apt-get install -y -qq u-boot-tools >/dev/null
   mkimage -A arm64 -O linux -T kernel -C none \
-    -a 0x00400000 -e 0x00400000 -n "StarryOS RK3588" \
-    -d target/aarch64-unknown-none-softfloat/release/starryos.bin \
-       target/aarch64-unknown-none-softfloat/release/starryos-legacy.uimg
+    -a 0x00400000 -e 0x00400000 -n "Starry RK3588" \
+    -d target/aarch64-unknown-none-softfloat/release/starry.bin \
+       target/aarch64-unknown-none-softfloat/release/starry-legacy.uimg
 '
 ```
 
@@ -330,15 +330,15 @@ docker run --rm -v "$PWD":/workspace -w /workspace ubuntu:22.04 bash -c '
 打包好的镜像和设备树用 `scp` 送进卡里，板子上的 Linux 有完整的 SSH 服务，这样送文件不需要拆卡：
 
 ```bash
-scp target/aarch64-unknown-none-softfloat/release/starryos-legacy.uimg \
-    os/StarryOS/configs/board/orangepi-5-plus.dtb ubuntu@<板子IP>:/tmp/
+scp target/aarch64-unknown-none-softfloat/release/starry-legacy.uimg \
+    platforms/axplat-dyn/boards/orangepi-5-plus/hardware/orangepi-5-plus.dtb ubuntu@<板子IP>:/tmp/
 
 ssh ubuntu@<板子IP> 'sudo mkdir -p /boot/starry && \
-  sudo mv /tmp/starryos-legacy.uimg /tmp/orangepi-5-plus.dtb /boot/starry/ && \
+  sudo mv /tmp/starry-legacy.uimg /tmp/orangepi-5-plus.dtb /boot/starry/ && \
   sync && ls -l /boot/starry/'
 ```
 
-`sync` 不能省，理由见 4.1 第一条；换内核之前把 `/boot/starry/` 里旧的那份改名留一份，对应 4.1 第三条。设备树用的是仓库里 `os/StarryOS/configs/board/orangepi-5-plus.dtb` 这一份，它同时也是 `orangepi-5-plus-uboot.toml` 里 `dtb_file` 指向的文件，两份不要混。
+`sync` 不能省，理由见 4.1 第一条；换内核之前把 `/boot/starry/` 里旧的那份改名留一份，对应 4.1 第三条。设备树用的是仓库里 `platforms/axplat-dyn/boards/orangepi-5-plus/hardware/orangepi-5-plus.dtb` 这一份，它同时也是 `orangepi-5-plus-uboot.toml` 里 `dtb_file` 指向的文件，两份不要混。
 
 这里的 ext4 写入是板子上运行着的 Linux 在写自己的 rootfs，和 4.3 里"开发机不碰 ext4 分区"不矛盾：那一条说的是开发机直接往卡上的 ext4 分区里塞文件，两者不是同一回事。
 
@@ -348,13 +348,13 @@ ssh ubuntu@<板子IP> 'sudo mkdir -p /boot/starry && \
 
 SG2002 的卡上分两个区：第一个区是 FAT，放 `fip.bin`、设备树和内核；第二个区是 ext4，放 rootfs。
 
-这两个区之间有一条写入界线：**第一个 FAT 分区可以由开发机直接写，第二个 ext4 分区不行。** 仓库在自编译 rootfs 的实践中记过这件事，出处是 `os/StarryOS/docs/starryos-self-compilation.md`：在宿主机侧挂载并写入 rootfs 之后，`rsext4` 会读不回来，表现为 `Block num already free!` 或 `Input/output error`。那份记录给出的操作结论是 ext4 的写入尽量交给运行中的 StarryOS，宿主机只负责用 `mkfs.ext4` 建空文件系统，把宿主机侧的修改压到最少。
+这两个区之间有一条写入界线：**第一个 FAT 分区可以由开发机直接写，第二个 ext4 分区不行。** 仓库在自编译 rootfs 的实践中记过这件事，出处是 `kernels/starry/docs/starry-self-compilation.md`：在宿主机侧挂载并写入 rootfs 之后，`rsext4` 会读不回来，表现为 `Block num already free!` 或 `Input/output error`。那份记录给出的操作结论是 ext4 的写入尽量交给运行中的 Starry，宿主机只负责用 `mkfs.ext4` 建空文件系统，把宿主机侧的修改压到最少。
 
 那份记录后来在「根因分析（2026-05-25 更新）」里修正过归因：`rsext4` 本身不是根因，实际原因是宿主机侧的写法——`debugfs -w` 写裸块时不计算 `metadata_csum` 的校验和、`debugfs -w` 写出的目录项不可靠，以及反复 mount/unmount/e2fsck 累积损坏。归因变了，操作结论没变：宿主机侧的 ext4 写入越少越好。
 
-落到这条流程上就是：**内核和设备树在烧卡之后由开发机写进 FAT 分区，用户程序等板子起来之后再在 StarryOS 里写进 rootfs。** 开发机始终不碰 ext4 分区。
+落到这条流程上就是：**内核和设备树在烧卡之后由开发机写进 FAT 分区，用户程序等板子起来之后再在 Starry 里写进 rootfs。** 开发机始终不碰 ext4 分区。
 
-**第一步，判断是否需要写整卡。** 已有可启动的卡时，先备份，再跳到第二步。空卡需要与载板匹配的整卡底包，例如项目提供的 `sdcard_akars.img`。也可以从 [AKA-00 发布页](https://github.com/chenlongos/AKA-00/releases) 获取厂商 Linux 镜像做对照。厂商 Linux 能启动，只验证了这套引导文件和 Linux 系统；还要确认所用的 StarryOS 根文件系统包含 5.3 所需的工具。
+**第一步，判断是否需要写整卡。** 已有可启动的卡时，先备份，再跳到第二步。空卡需要与载板匹配的整卡底包，例如项目提供的 `sdcard_akars.img`。也可以从 [AKA-00 发布页](https://github.com/chenlongos/AKA-00/releases) 获取厂商 Linux 镜像做对照。厂商 Linux 能启动，只验证了这套引导文件和 Linux 系统；还要确认所用的 Starry 根文件系统包含 5.3 所需的工具。
 
 若下载的是 `.img.xz`，先解压。以下在开发机下载目录执行，示例版本按实际文件替换。已有未压缩的整卡镜像时跳过解压。
 
@@ -364,7 +364,7 @@ IMAGE=sd_licheervnano_with_AKA00_v0_5.img
 md5sum "$IMAGE"    # Linux；macOS 使用 md5 -q "$IMAGE"
 ```
 
-若发布方提供 `.img.md5`，核对解压后的镜像摘要。若提供 SHA-256，按发布说明核对指定文件。校验失败就停止。不要将单个 `starryos.uimg` 当成整卡镜像。
+若发布方提供 `.img.md5`，核对解压后的镜像摘要。若提供 SHA-256，按发布说明核对指定文件。校验失败就停止。不要将单个 `starry.uimg` 当成整卡镜像。
 
 **下面的写入会覆盖整张卡。** 插卡前后分别在 Linux 执行 `lsblk -o NAME,SIZE,MODEL,TYPE,MOUNTPOINTS`，或在 macOS 执行 `diskutil list`。确认新增设备、型号、容量与读卡器一致，卸载该卡的所有分区。只执行对应平台的一组，替换整盘设备名。若跳过了解压，先将 `IMAGE` 设为实际整卡镜像路径。
 
@@ -385,8 +385,8 @@ diskutil unmountDisk /dev/diskN &&
 read -r -p '第一分区 FAT 的实际挂载目录：' FAT
 ls -l "$FAT"
 df -h "$FAT"
-FIT=target/riscv64gc-unknown-none-elf/release/starryos.uimg
-DTB=os/StarryOS/configs/board/aka-00-sg2002.dtb
+FIT=target/riscv64gc-unknown-none-elf/release/starry.uimg
+DTB=platforms/axplat-dyn/boards/aka-00-sg2002/hardware/aka-00-sg2002.dtb
 wc -c "$FIT" "$DTB"
 ```
 
@@ -396,7 +396,7 @@ wc -c "$FIT" "$DTB"
 
 ```bash
 cp "$FIT" "$DTB" "$FAT/" && sync &&
-  cmp "$FIT" "$FAT/starryos.uimg" &&
+  cmp "$FIT" "$FAT/starry.uimg" &&
   cmp "$DTB" "$FAT/aka-00-sg2002.dtb" &&
   echo BOOT_FILES_OK
 ```
@@ -423,12 +423,12 @@ stat -f %z fip.bin && shasum fip.bin
 
 ```bash
 cargo starry board \
-  --board-config os/StarryOS/configs/board/aka-00-sg2002-board.toml \
+  --board-config platforms/axplat-dyn/boards/aka-00-sg2002/starry/aka-00-sg2002-board.toml \
   --server "${OSTOOL_SERVER:?set OSTOOL_SERVER}" \
   --port "${OSTOOL_PORT:?set OSTOOL_PORT}"
 ```
 
-车板用 `aka-00-sg2002-board.toml`，荔枝派 Nano 把 `--board-config` 换成 `os/StarryOS/configs/board/licheerv-nano-sg2002-board.toml`。板级测试的写法是 `cargo starry test board --board aka-00-sg2002`，荔枝派对应 `--board licheerv-nano-sg2002`，配置分别在 `test-suit/starryos/board/aka-00-sg2002` 和 `test-suit/starryos/board/licheerv-nano-sg2002` 下。两份板卡的 `shell_prefix` 都是 `root@starry:`，和 5.2 里的提示符一致。
+车板用 `aka-00-sg2002-board.toml`，荔枝派 Nano 把 `--board-config` 换成 `platforms/axplat-dyn/boards/licheerv-nano-sg2002/starry/licheerv-nano-sg2002-board.toml`。板级测试的写法是 `cargo starry test board --board aka-00-sg2002`，荔枝派对应 `--board licheerv-nano-sg2002`，配置分别在 `tests/system/starry/board/aka-00-sg2002` 和 `tests/system/starry/board/licheerv-nano-sg2002` 下。两份板卡的 `shell_prefix` 都是 `root@starry:`，和 5.2 里的提示符一致。
 
 和 6.3 里 `cargo xtask starry app board -t benchmark/aka00-tennis-yolo -b AKA-00-SG2002` 那条应用级测试是两回事：这里跑的是内核启动验证，那里跑的是用户程序。
 
@@ -438,7 +438,7 @@ cargo starry board \
 
 ## 5. 上电启动
 
-两块板的启动过程不一样：内核在卡上的位置不同，能用的镜像格式也不一样，但都要在 U-Boot 里手动敲命令，没有哪块板是按一下电源就进 StarryOS 的。
+两块板的启动过程不一样：内核在卡上的位置不同，能用的镜像格式也不一样，但都要在 U-Boot 里手动敲命令，没有哪块板是按一下电源就进 Starry 的。
 
 ### 5.1 RK3588 启动
 
@@ -447,7 +447,7 @@ cargo starry board \
 在 `=>` 提示符下敲三条命令，内核和设备树就是 4.2 里放进卡的那两个文件：
 
 ```text
-ext4load mmc 1:2 0x02000000 /boot/starry/starryos-legacy.uimg
+ext4load mmc 1:2 0x02000000 /boot/starry/starry-legacy.uimg
 ext4load mmc 1:2 0x0a100000 /boot/starry/orangepi-5-plus.dtb
 bootm 0x02000000 - 0x0a100000
 ```
@@ -464,7 +464,7 @@ rootfs 的分区参数写在内核自带设备树的 `chosen` 节点里，值是
 
 ### 5.2 SG2002 启动
 
-SG2002 的 U-Boot 默认会去加载第一个分区里的旧内核 `boot.sd`（一个跑厂商 Linux 5.10 的镜像），那不是 StarryOS，倒计时期间不按键就会进入厂商 Linux。所以上电后要在倒计时结束前按键打断自动启动，进入 U-Boot 命令行手动引导。
+SG2002 的 U-Boot 默认会去加载第一个分区里的旧内核 `boot.sd`（一个跑厂商 Linux 5.10 的镜像），那不是 Starry，倒计时期间不按键就会进入厂商 Linux。所以上电后要在倒计时结束前按键打断自动启动，进入 U-Boot 命令行手动引导。
 
 在断电状态下接好调试串口，TX 与 RX 交叉并共地，不接适配器的 VCC。串口设为 115200、8 位数据、无校验、1 位停止位、无流控。打开串口再上电，倒计时期间按空格，出现 `soph#` 后逐行执行：
 
@@ -476,14 +476,14 @@ fatls mmc 0:1 /
 **路径 A，按 4.3 复制到 FAT 的文件。** 先确认列表里有两个文件。
 
 ```text
-fatload mmc 0:1 0x82200000 starryos.uimg
+fatload mmc 0:1 0x82200000 starry.uimg
 fatload mmc 0:1 0x83000000 aka-00-sg2002.dtb
 ```
 
 **路径 B，已有第二分区内核的卡。** 先用 `ext4ls mmc 0:2 /` 找到文件。以下示例假定内核在第二分区根目录，设备树仍在第一分区。若设备树也在第二分区，用 `ext4load mmc 0:2 0x83000000` 加实际绝对路径。两条路径任选一条。
 
 ```text
-ext4load mmc 0:2 0x82200000 /starryos.uimg
+ext4load mmc 0:2 0x82200000 /starry.uimg
 fatload mmc 0:1 0x83000000 aka-00-sg2002.dtb
 ```
 
@@ -503,21 +503,21 @@ python3 -c 'import secrets; print("fdt set /chosen rng-seed [" + secrets.token_b
 bootm 0x82200000 - 0x83000000
 ```
 
-这些地址里 `0x82200000` 和 `0x80200000` 对应板卡配置里的两个键，不能混。`0x82200000` 是 `fit_load_addr`——FIT 镜像 `starryos.uimg` 在内存里的落点；`0x80200000` 是 `kernel_load_addr`——内核自己的运行地址，由 `.its` 里的 `load` 和 `entry` 决定，`bootm` 负责把镜像解包过去。把 FIT 镜像直接加载到 `0x80200000`，这两个地址就重叠了：`bootm` 要在同一个位置把内核解开并跳过去，结果通常是引导失败。设备树那份 `0x83000000` 不是配置里的键，是这一段流程自己选的落点，只要不和内核、FIT 镜像重叠就可以，上面两段示例用的是同一个值。快速开始文档里讲本地串口启动的那一节（`docs/docs/quickstart/starryos.md`）用的是同一组键名和取值，可以对照。
+这些地址里 `0x82200000` 和 `0x80200000` 对应板卡配置里的两个键，不能混。`0x82200000` 是 `fit_load_addr`——FIT 镜像 `starry.uimg` 在内存里的落点；`0x80200000` 是 `kernel_load_addr`——内核自己的运行地址，由 `.its` 里的 `load` 和 `entry` 决定，`bootm` 负责把镜像解包过去。把 FIT 镜像直接加载到 `0x80200000`，这两个地址就重叠了：`bootm` 要在同一个位置把内核解开并跳过去，结果通常是引导失败。设备树那份 `0x83000000` 不是配置里的键，是这一段流程自己选的落点，只要不和内核、FIT 镜像重叠就可以，上面两段示例用的是同一个值。快速开始文档里讲本地串口启动的那一节（`docs/docs/quickstart/starry.md`）用的是同一组键名和取值，可以对照。
 
 使用外部设备树时，`bootm` 的第三个参数应保持为刚才加载和修改的地址。切换到 `$fdtcontroladdr` 会改用另一份设备树。
 
-两条路径里的设备树文件名要和手上这块板对应，车板是 `aka-00-sg2002.dtb`，荔枝派 Nano 是 `licheerv-nano-sg2002.dtb`，都在 `os/StarryOS/configs/board/` 下。
+两条路径里的设备树文件名要和手上这块板对应，车板是 `aka-00-sg2002.dtb`，荔枝派 Nano 是 `licheerv-nano-sg2002.dtb`，分别位于 `platforms/axplat-dyn/boards/<board>/hardware/` 下。
 
 这块板子没有保存环境变量的地方，所以**每次重启都要重新敲这几条命令**。"重启之后又回到旧系统了"不是故障，是这条默认链路本身的行为。
 
-使用项目准备的 Starry 磁盘根时，启动成功的标志是串口出现 shell 提示符 `root@starry:~#`；`/etc/profile.d/starry.sh` 设置了 `PS1`。板级测试匹配其前缀 `root@starry:`，车板的 `os/StarryOS/configs/board/aka-00-sg2002-board.toml` 里的 `shell_prefix` 也是这个前缀。自定义磁盘根或内存根可以使用不同的 shell 配置，不能据此推断启动失败。
+使用项目准备的 Starry 磁盘根时，启动成功的标志是串口出现 shell 提示符 `root@starry:~#`；`/etc/profile.d/starry.sh` 设置了 `PS1`。板级测试匹配其前缀 `root@starry:`，车板的 `platforms/axplat-dyn/boards/aka-00-sg2002/starry/aka-00-sg2002-board.toml` 里的 `shell_prefix` 也是这个前缀。自定义磁盘根或内存根可以使用不同的 shell 配置，不能据此推断启动失败。
 
 ### 5.3 登录、配网与传文件
 
 #### 先在目标系统核对依赖
 
-以下步骤面向 SG2002。**切换到 StarryOS 之后**，在板端串口执行。即使厂商 Linux 上运行过相同命令，也要再查一次。
+以下步骤面向 SG2002。**切换到 Starry 之后**，在板端串口执行。即使厂商 Linux 上运行过相同命令，也要再查一次。
 
 ```sh
 cat /proc/sys/kernel/osrelease
@@ -530,7 +530,7 @@ command -v sha256sum
 command -v stty
 ```
 
-- 用内核版本和启动日志确认当前是目标 StarryOS。若仍是厂商 Linux，先回 5.2。仅看到串口提示符或 `uname` 输出 Linux 不足以判断。
+- 用内核版本和启动日志确认当前是目标 Starry。若仍是厂商 Linux，先回 5.2。仅看到串口提示符或 `uname` 输出 Linux 不足以判断。
 - 找挂载点为 `/` 的行。`rw` 表示根分区可写，`ro` 表示只读。只读时可以检查已有工具，不能向根目录安装程序。若 `/tmp` 为 tmpfs，重启前记得导出日志。
 - 下面的标准路径要求目标 rootfs 预装静态 `wifi_switch`、Dropbear、网络查询和文件校验工具，并具备可用的登录凭据。不要等联网后才准备配网程序。`wifi_switch` 独立于内核构建，缺失时参考仓库的 `tools/sg2002-wifi/WIFI_SWITCH_DEMO.md` 编译，将可执行文件随目标 rootfs 安装到 `/usr/bin/wifi_switch`。按实际分区表选根分区，不照搬另一种镜像的分区号。
 - 缺少 Dropbear 或其他工具时，先在制备镜像阶段补齐，或者换用已包含这些工具的匹配镜像。重新启动后重复上面的检查。自定义镜像若已有可用网络和其他 SSH 服务，可直接验证连接，无需同时启动两个 SSH 服务。标准路径不要求板端安装 Python 或 OpenSSH。
@@ -584,7 +584,7 @@ ssh -p "$PORT" "root@$BOARD_IP" 'cat /proc/sys/kernel/osrelease; cat /proc/mount
 (
   set -eu
   : "${BOARD_IP:?请先完成 SSH 登录验证}" "${PORT:?请设置端口}"
-  DIR=benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl
+  DIR=tests/benchmarks/starry/aka00-tennis-yolo/install/sg2002_riscv64_musl
   test -x "$DIR/akars_tennis/akars-tennis-validator"
   tar -C "$DIR" -cf "$DIR/tennis.tar" akars_tennis
   cd "$DIR"
@@ -670,7 +670,7 @@ SG2002 上的 `akars` 目前实现的是**追球和抓取两个阶段**，还没
 
 ### 6.2 RK3588 上跑完整流程
 
-这套程序连同 `run_vision_once.sh`、`config/`、`models/` 都来自 3.2 生成的部署包，出处见 3.2；下面引用的脚本名和日志字符串都来自那份归档，在本仓库里搜不到，属于正常。程序装在 `/home/orangepi/robot/aka-rk3588/` 下，所有命令都在这个目录里执行。画面按 640×480 处理，两个串口按 1.3 的办法确认之后传给程序，下面示例用的是 1.3 表里那台车的实际节点。视觉那几条命令在 Linux 和 StarryOS 下都能跑；涉及底盘和机械臂的要在 Linux 侧跑，StarryOS 下那两路串口没有设备节点，原因见 9.2。
+这套程序连同 `run_vision_once.sh`、`config/`、`models/` 都来自 3.2 生成的部署包，出处见 3.2；下面引用的脚本名和日志字符串都来自那份归档，在本仓库里搜不到，属于正常。程序装在 `/home/orangepi/robot/aka-rk3588/` 下，所有命令都在这个目录里执行。画面按 640×480 处理，两个串口按 1.3 的办法确认之后传给程序，下面示例用的是 1.3 表里那台车的实际节点。视觉那几条命令在 Linux 和 Starry 下都能跑；涉及底盘和机械臂的要在 Linux 侧跑，Starry 下那两路串口没有设备节点，原因见 9.2。
 
 先单独确认视觉链路。这两条命令只启动摄像头和识别，不初始化底盘和机械臂：
 
@@ -696,7 +696,7 @@ cd /home/orangepi/robot/aka-rk3588
 
 这条路径没有"只追球不抓球"的模式：车一旦把球对准停稳，机械臂就会开始抓球。所以第一次跑要在有人看管、场地空旷的条件下进行，手边随时能按 `Ctrl-C` 停车，需要急停就直接断电。想改追球的速度和判定阈值，改的是源码里的常量（`tennis.cpp` 顶部的 `AREA_*`、`STOP_*`、`CHASE_SPEED_*` 几组），改完要在板子的 Linux 上重新编译，源码就是 3.2 说的那份固定提交。
 
-仓库里还有一条自动测试通道，用来在不改板子的前提下确认这套程序在 StarryOS 上跑得通：
+仓库里还有一条自动测试通道，用来在不改板子的前提下确认这套程序在 Starry 上跑得通：
 
 ```bash
 cargo xtask starry app board -t aka-rk3588 -b OrangePi-5-Plus-robot
@@ -708,13 +708,13 @@ cargo xtask starry app board -t aka-rk3588 -b OrangePi-5-Plus-robot
 
 SG2002 上有两条路径，先跑通仓库内的推理自检，再上完整的自主捡球。
 
-第一步是仓库里的 `benchmarks/starry/aka00-tennis-yolo`。它用三张固定图片跑一遍 TPU 推理并比对结果，不接摄像头也不需要机械臂，是最快的"板子到底能不能推理"判据。按 3.2 编译、按 5.3 部署到 `/akars_tennis` 之后，在板子上执行：
+第一步是仓库里的 `tests/benchmarks/starry/aka00-tennis-yolo`。它用三张固定图片跑一遍 TPU 推理并比对结果，不接摄像头也不需要机械臂，是最快的"板子到底能不能推理"判据。按 3.2 编译、按 5.3 部署到 `/akars_tennis` 之后，在板子上执行：
 
 ```bash
 test -e /dev/cvi-tpu0 && cd /akars_tennis && ./run.sh
 ```
 
-若没有输出，先用 `ls -l /dev/cvi-tpu0 /akars_tennis/run.sh` 核对原生 TPU 节点和脚本。缺少设备时检查内核与设备树，不在 StarryOS 上手动插入 Linux 驱动模块。跑通会看到 `AKARS_TENNIS_VALIDATE_PASS images=3`，随后是 `STARRY_AKA00_TENNIS_DETECT_OK`。这条路径也进了自动测试：`cargo xtask starry app board -t benchmark/aka00-tennis-yolo -b AKA-00-SG2002`。推理链路确认无误之后再往下走。
+若没有输出，先用 `ls -l /dev/cvi-tpu0 /akars_tennis/run.sh` 核对原生 TPU 节点和脚本。缺少设备时检查内核与设备树，不在 Starry 上手动插入 Linux 驱动模块。跑通会看到 `AKARS_TENNIS_VALIDATE_PASS images=3`，随后是 `STARRY_AKA00_TENNIS_DETECT_OK`。这条路径也进了自动测试：`cargo xtask starry app board -t benchmark/aka00-tennis-yolo -b AKA-00-SG2002`。推理链路确认无误之后再往下走。
 
 第二步是 `akars`，也就是完整的自主捡球程序。它按 3.2 的方式交叉编译后传到板子上，提供四个子命令，对应从粗到细的验证层次，调试时按这个顺序逐层往上走最省事。
 
@@ -827,7 +827,7 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 
 这一行默认就会打印，不必特意加参数——默认是 `--warmup 0 --repeat 1`，也就是测一轮。`--warmup` 和 `--repeat` 调的是轮数：`--warmup 2 --repeat 5` 表示先热两轮不计入统计，再正式测五轮。轮数多一些数字才稳，跨机器比较时两边要用同样的参数。每一轮都会重新和预期结果比对，所以不会出现"用错误的检测结果换来更好看的耗时"这种情况。
 
-量测要在同样的条件下重复多次。场地光线、机器人的起始位置、热点距离都会影响结果，只测一次的数字不能用来说明问题。一个已知的参考量级：RK3588 上完整链路的帧到指令延迟在 Linux 上约 19 ms，在 StarryOS 上约 156 ms，差距集中在图像预处理和 NPU 输出两个环节。这组数字来自移植自同一上游程序的另一份实现，口径是帧到指令延迟，和上面 `[PERF]` 的 `frame_ms` 不是同一个量，只能当量级参考。
+量测要在同样的条件下重复多次。场地光线、机器人的起始位置、热点距离都会影响结果，只测一次的数字不能用来说明问题。一个已知的参考量级：RK3588 上完整链路的帧到指令延迟在 Linux 上约 19 ms，在 Starry 上约 156 ms，差距集中在图像预处理和 NPU 输出两个环节。这组数字来自移植自同一上游程序的另一份实现，口径是帧到指令延迟，和上面 `[PERF]` 的 `frame_ms` 不是同一个量，只能当量级参考。
 
 ### 7.2 找到瓶颈在哪一层
 
@@ -863,20 +863,20 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 | --- | --- | --- |
 | 改了 board toml 但行为没变 | 编译时没带 `-c`，用了旧副本 | 重新执行带 `-c` 的编译命令 |
 | SG2002 只产出 bin 没有 uimg | 打包模板 `.its` 缺失 | 确认模板文件在同一目录，重新编译 |
-| RK3588 编完只有 `starryos.bin`，没有 `starryos.uimg` | 仓库里没有这块板的打包模板 `orangepi-5-plus.its`，本来就不产出 FIT | 正常现象，按 4.2 拿裸内核打 legacy uImage |
+| RK3588 编完只有 `starry.bin`，没有 `starry.uimg` | 仓库里没有这块板的打包模板 `orangepi-5-plus.its`，本来就不产出 FIT | 正常现象，按 4.2 拿裸内核打 legacy uImage |
 | 应用在板子上报缺少 `GLIBC_2.34` | 用 musl 工具链编了 RK3588 程序 | 换用 glibc 的 aarch64 工具链 |
 | akars 启动报找不到加载器 | 用了 xthead 加载器 | 按 3.2 改成标准加载器重新编译 |
 | 本机编不了 riscv 目标 | 缺 musl 工具链或 C sysroot | 改用官方容器编译 |
 
 ### 8.2 写卡与启动阶段
 
-若厂商 Linux 报 `Failed to load 'boot.sd'` 并返回 `soph#`，在 U-Boot 执行 `fatls mmc 0:1 /`。缺少文件时，从匹配载板的可信备份恢复厂商启动文件，或在备用卡上验证原厂镜像。不要将 `starryos.uimg` 改名为 `boot.sd`。
+若厂商 Linux 报 `Failed to load 'boot.sd'` 并返回 `soph#`，在 U-Boot 执行 `fatls mmc 0:1 /`。缺少文件时，从匹配载板的可信备份恢复厂商启动文件，或在备用卡上验证原厂镜像。不要将 `starry.uimg` 改名为 `boot.sd`。
 
 这个阶段的问题要先看串口输出停在哪个环节，再判断是镜像本身、分区结构还是固件不匹配。串口完全没有输出和串口有输出但崩溃，是两类完全不同的故障。
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| SG2002 引导后立刻崩溃，`EPC=0` | 把 FIT 镜像 `starryos.uimg` 加载到了内核地址 `0x80200000`，两个地址重叠 | FIT 镜像要落在 `fit_load_addr`（`0x82200000`），再由 `bootm` 解包到 `kernel_load_addr`（`0x80200000`） |
+| SG2002 引导后立刻崩溃，`EPC=0` | 把 FIT 镜像 `starry.uimg` 加载到了内核地址 `0x80200000`，两个地址重叠 | FIT 镜像要落在 `fit_load_addr`（`0x82200000`），再由 `bootm` 解包到 `kernel_load_addr`（`0x80200000`） |
 | SG2002 重启后回到旧系统 | 自动启动走了第一个分区的旧内核 | 每次手动引导，见 5.2 |
 | RK3588 重启后直接进了 Linux，没停在 U-Boot 命令行 | 没在倒计时结束前按键打断自动启动 | 重新上电，出现 `Hit any key to stop autoboot` 时按任意键 |
 | RK3588 的 `bootm` 报 `bootm can't read dtb, ret=-1` | 拿 FIT 镜像去引导，这块板的 U-Boot 起不了 FIT | 改用 legacy uImage 加单独设备树，见 5.1 |
@@ -906,7 +906,7 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 | SSH 超时或拒绝连接 | 地址、监听端口或热点隔离 | 串口用 `ip addr` 核对地址，用 `ps` 检查服务，再核对端口和两端网络 |
 | SSH 提示主机密钥变化 | 换卡、重建密钥或地址被复用 | 先从可信串口核对指纹，确认身份后只更新对应主机记录 |
 | SSH 提示 `Permission denied` | 账户或认证方式不匹配 | 检查目标 rootfs 中的授权公钥、文件权限和客户端使用的私钥 |
-| 找不到 `wifi_switch` 或 `dropbear` | 当前镜像未预装或 PATH 不完整 | 在 StarryOS 中按 5.3 核对，缺失时回到镜像准备阶段 |
+| 找不到 `wifi_switch` 或 `dropbear` | 当前镜像未预装或 PATH 不完整 | 在 Starry 中按 5.3 核对，缺失时回到镜像准备阶段 |
 | WiFi 报 CRC 错误、大包传输失败 | fip 和板型不匹配 | 换回对应板型的 fip，见 4.3 |
 | 网页能开但很卡 | 没点开始就卡说明瓶颈在网络上 | 按 6.4 分辨是画面还是状态请求造成的 |
 
@@ -934,9 +934,9 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 
 ### 9.2 实机上的坑
 
-**底盘和机械臂那两路串口在 StarryOS 下没有设备节点。** 这块板的内核设备树（`os/StarryOS/configs/board/orangepi-5-plus.dtb`）里九条 uart 只有 `uart9` 是 `okay`，其余全是 `disabled`，连控制台走的那一条也是——控制台是内核按 bootargs 里的 `console=` 单独初始化的，不经过设备树枚举。驱动枚举会跳过 `disabled` 的节点（`drivers/rdrive/tests/fdt_probe.rs` 里有测试钉住这个行为），所以按 1.3 记下的那两路串口在 StarryOS 里打不开。想在 StarryOS 下真正驱动车轮和机械臂，要先把这两个节点在设备树里打开，那涉及 pinctrl 和时钟，属于仓库改动；在那之前，动作部分在 Linux 侧验证，StarryOS 侧先跑推理那一段。
+**底盘和机械臂那两路串口在 Starry 下没有设备节点。** 这块板的内核设备树（`platforms/axplat-dyn/boards/orangepi-5-plus/hardware/orangepi-5-plus.dtb`）里九条 uart 只有 `uart9` 是 `okay`，其余全是 `disabled`，连控制台走的那一条也是——控制台是内核按 bootargs 里的 `console=` 单独初始化的，不经过设备树枚举。驱动枚举会跳过 `disabled` 的节点（`drivers/rdrive/tests/fdt_probe.rs` 里有测试钉住这个行为），所以按 1.3 记下的那两路串口在 Starry 里打不开。想在 Starry 下真正驱动车轮和机械臂，要先把这两个节点在设备树里打开，那涉及 pinctrl 和时钟，属于仓库改动；在那之前，动作部分在 Linux 侧验证，Starry 侧先跑推理那一段。
 
-**StarryOS 下板载网卡不稳。** 运行中会打印 `realtek-rtl8125: transmit failed: Again`，SSH 会话会断。跑耗时较长的命令时把结果从串口读，不要指望 SSH 撑到结束。
+**Starry 下板载网卡不稳。** 运行中会打印 `realtek-rtl8125: transmit failed: Again`，SSH 会话会断。跑耗时较长的命令时把结果从串口读，不要指望 SSH 撑到结束。
 
 **换内核这一步没法全在开发机上完成。** 把新内核写进 `/boot/starry/` 可以在开发机上用 `scp` 做完（4.2），但从重启到进入新内核这三条 U-Boot 命令，只能在串口前手工敲（5.1）。`cargo starry uboot` 和 `quick-start` 这两条自动化通道要 FIT 产物，在这块板上没有东西可以送（3.1），排计划时要把"人守在串口前"这一步算进去。
 

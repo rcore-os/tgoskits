@@ -1,9 +1,9 @@
 use ax_plat::cpu::CpuTopologyIf;
 
-struct CpuTopologyImpl;
+/// Firmware-discovered CPU topology.
+pub struct CpuTopology;
 
-#[impl_plat_interface]
-impl CpuTopologyIf for CpuTopologyImpl {
+impl CpuTopologyIf for CpuTopology {
     fn resolve_cpu_index(hardware_id: usize) -> Option<usize> {
         somehal::smp::cpu_id_to_idx(hardware_id)
     }

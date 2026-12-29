@@ -120,6 +120,14 @@ html[data-theme='dark'] {
   gap: 0.5rem;
 }
 
+/* Keep the desktop links clear of search until the mobile menu takes over. */
+@media (min-width: 997px) and (max-width: 1260px) {
+  .navbar__item { padding-inline: .38rem; font-size: .91rem; }
+  .navbar__brand { margin-right: .5rem; flex-shrink: 0; }
+  .navbar .DocSearch-Button-Placeholder,
+  .navbar .DocSearch-Button-Keys { display: none; }
+}
+
 .markdown img {
   border-radius: 12px;
 }

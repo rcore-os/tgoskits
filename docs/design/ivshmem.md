@@ -29,7 +29,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph GuestA["客户机 A (ArceOS / StarryOS / Zephyr / Linux)"]
+    subgraph GuestA["客户机 A (ArceOS / Starry / Zephyr / Linux)"]
         AppA["应用层 (ivshmem.h / Rust API)"]
         AdaptA["OS 适配层 & PCI 驱动 (ax-driver / ko / uio)"]
         ProtoA["axivshmem 协议层 (Message V1 + Payload)"]
@@ -61,8 +61,8 @@ flowchart TB
 
 各层代码的明确职责如下：
 
-- **`axdevice::ivshmem`（机制与资源层）**：`IvshmemLinkRegistry`、`IvshmemLink`、`IvshmemMemoryLayout`、`IvshmemDirectPlan`、`IvshmemRegisters`、`SharedBarBacking`。负责通信组注册表、槽位预留与回收、BAR2 静态切片计算、Stage-2 直映权限规划、门铃路由与 `peer_epoch` 推进。完全独立于具体 OS 和虚拟中断控制器。
-- **`axvm::configured::devices::ivshmem_pci`（Hypervisor 设备适配层）**：`IvshmemPciModel`、`IvshmemPciFunction`、`DirectPlanManager`、`MsixDoorbellSink`。负责解析客户机 TOML 配置、接入 `ResolvedDeviceGraph`、随 `Command.MemorySpace` 与 BAR 重定位更新 Stage-2 页表，以及把门铃/代际事件经虚拟 ITS 注入目标客户机。
+- **`axdevice::ivshmem`（机制与资源层）**：`IvshmemLinkRegistry`、`IvshmemLink`、`IvshmemMemoryLayout`、`IvshmemDirectPlan`、`IvshmemRegisters`、`SharedMemory`。负责通信组注册表、槽位预留与回收、BAR2 静态切片计算、Stage-2 直映权限规划、门铃路由与 `peer_epoch` 推进。完全独立于具体 OS 和虚拟中断控制器。
+- **`axvm::configured::devices::ivshmem_pci`（Hypervisor 设备适配层）**：`IvshmemPciModel`、`IvshmemPciFunction`、`MsixDoorbellSink`。负责解析客户机 TOML 配置、接入 `ResolvedDeviceGraph`、随 `Command.MemorySpace` 与 BAR 重定位更新 Stage-2 页表，以及把门铃/代际事件经虚拟 ITS 注入目标客户机。
 - **`axivshmem`（`#![no_std]` 协议层）**：实现零堆分配的 `Message V1` SPSC 环形消息队列（`256 B` 槽位、`31` 槽）、`incarnation` 四步握手、多端 lane 切分（`IvshmemLaneLayout`）及可选的大载荷描述符（`IvshmemPayloadSession`）。
 - **客户机驱动与适配层**：探测 PCI 设备并校验 `AXIV` 能力，按协商策略映射 BAR0/BAR2，管理中断或轮询，向上提供统一接口（公共 C ABI [`ivshmem.h`](../../apps/common/ivshmem/include/ivshmem.h) 或 Rust 接口）。
 
@@ -72,7 +72,7 @@ flowchart TB
 
 ### 2.1 BAR2 的四段静态分区
 
-同一 `group_id` 内的所有客户机共享同一块宿主物理内存 `SharedBarBacking`，但它们各自的 PCI 总线可以为 BAR2 分配不同的客户机物理地址（GPA）。组内偏移统一相对于各自 BAR2 基址计算：
+同一 `group_id` 内的所有客户机共享同一块宿主物理内存 `SharedMemory`，但它们各自的 PCI 总线可以为 BAR2 分配不同的客户机物理地址（GPA）。组内偏移统一相对于各自 BAR2 基址计算：
 
 ```text
 BAR2 基址 + 0x0000  ┌──────────────────────────────────────────────────────────┐
@@ -108,8 +108,8 @@ $$\text{sections\_size} = \text{0x1000} + C + \text{max\_peers} \times S$$
 
 如果直接按 `bar2_size` 分配物理内存，100 个客户机的配置就会白白浪费大量连续物理页。因此 `IvshmemLink` 做了解耦：
 
-1. **物理分配按 `sections_size`**：`SharedBarBacking` 只向宿主申请精确覆盖有效区段的连续物理页（例如 100-peer 典型配置约 `154 MiB`，而非 `256 MiB`）。
-2. **Stage-2 映射按 `IvshmemDirectPlan`**：只为 `StateTable`、`Common`（若非零）和每个 `Output(p)` 生成 `DirectMapping`，**Reserved 尾区刻意保持未映射**。任何客户机越界访问 Reserved 尾区都会立即触发 Stage-2 缺页异常，而不会静默读写到邻近内存。
+1. **物理分配按 `sections_size`**：`SharedMemory` 只向宿主申请精确覆盖有效区段的连续物理页（例如 100-peer 典型配置约 `154 MiB`，而非 `256 MiB`）。
+2. **Stage-2 映射按 `IvshmemDirectPlan`**：只为 `StateTable`、`Common`（若非零）和每个 `Output(p)` 从 `SharedMemoryGrant` 派生 `MappingLease`，**Reserved 尾区刻意保持未映射**。任何客户机越界访问 Reserved 尾区都会立即触发 Stage-2 缺页异常，而不会静默读写到邻近内存。
 
 ### 2.3 最关键的读写模型：写本地 Output，读远端 Output
 
@@ -144,14 +144,9 @@ sequenceDiagram
 - **B 是 `Out_B` 的唯一写者**：负责写 B 的发送槽位/`tx_tail`，以及针对 A 流量的消费游标 `Out_B.rx_head`。
 - 双方即使只拥有对端 Output 区的只读权限，也能完成全双工的背压控制、credit 回收、握手互认与大载荷确认。
 
-### 2.4 Stage-2 直映的动态生命周期（`DirectPlanManager`）
+### 2.4 Stage-2 直映的动态生命周期
 
-PCI 固件在枚举 BAR 时通常会先关闭 `Command.MemorySpace` 解码位，重定位地址后再开启。`DirectPlanManager` 用事务锁串联以下所有 Stage-2 变更，保证不存在“旧映射尚未撤销或新地址尚未就绪”的半成品窗口：
-
-1. **绑定时（`notify_bar_assignment`）**：根据分配到的 BAR2 GPA 推导 `IvshmemDirectPlan` 并记录，供 VM 地址空间预留 GPA 范围；此时 `MemorySpace` 若尚未开启，暂不刷入 Stage-2。
-2. **开启/关闭解码（`command_changed`）**：仅当 `Command.MemorySpace == 1` 且存在有效计划时才通过 `Stage2Remap` 安装映射；客户机清零该位则立即撤销 Stage-2 映射（保留 GPA 以便重开恢复）。
-3. **BAR 重定位（`notify_bar_relocated`）**：按单调递增的 `PciBarRevision` 忽略乱序回调，在同一次 `Stage2Remap::update` 中完成“撤销旧范围 + 安装新映射”。
-4. **复位与停止**：设备复位恢复上电 GPA 并关闭解码位；`close()` 时先把门控置死并撤销全部 BAR2 映射，再标记 `online = false`，确保正在退出的 vCPU 不会把已停机设备的映射重新刷回页表。
+绑定、MemorySpace 切换、BAR 重定位、peer reset/leave 和 teardown 均由 `GuestMappingPort` 在授权的 aperture 内向 VM control owner 提交 lease 变更。PCI trap 的发起 vCPU 将未完成的 exit 交给控制流程，不持锁等待自身暂停；成功确认再发布 Guest 可见 BAR/Command 状态。失败不得提前报成功，切根或失效不确定时关闭准入、持有旧/新租约，直到真实退休。详情见 [Stage-2 资源授权与退休](axvisor-stage2-ownership.md)。
 
 ---
 
@@ -252,12 +247,12 @@ flowchart LR
 
 当某端 VM 关闭或释放最后一个持有槽位的所有权句柄时，`IvshmemLink` 按严格顺序执行回收：
 
-1. 撤销该端 Stage-2 BAR2 映射并分离 `PeerAttachment`（使在途或延迟的访问无法再触碰共享内存）。
-2. [`IvshmemLink::release_slot()`](../../virtualization/axdevice/src/ivshmem/link.rs) 在链路锁内将槽位标记为正在回收，清除 `State` 表项并保留共享内存引用。槽位在此阶段不可预约，也会阻止链路提前回收。
+1. 由 VM control owner 确认该端旧 Stage-2 BAR2 映射退休，关闭并排空该端访问后再分离 `PeerAttachment`。尚未确认时保留槽位和 backing，不进入清零。
+2. [`IvshmemLink::release_slot()`](../../components/virtualization/axdevice/src/ivshmem/link.rs) 在链路锁内将槽位标记为正在回收，清除 `State` 表项并保留共享内存引用。槽位在此阶段不可预约，也会阻止链路提前回收。
 3. 释放链路锁，再清零该槽位的整段 `Output(p)`。共享内存的访问锁每次只保护一页清零，不会为整段输出区关闭本地中断。
 4. 清零成功后重新取得链路锁，递增并发布 `peer_epoch`，再将槽位置为 `Vacant`。下一任 peer 不会读到前任遗留数据；清理失败不开放复用。
 5. 向组内其余仍在线的客户机发送 `peer_epoch_changed` 事件（置位其 `EVENT_STATUS.PEER_EPOCH` 并触发 MSI-X）。
-6. 若组内已没有任何预留或挂载，销毁链接并归还 `SharedBarBacking` 物理页，防止长期运行的 Hypervisor 累积空壳对象。
+6. 最后一个预留、挂载、映射 lease 和有效访问均已退休时，销毁链接并由 `SharedMemory` owner 归还物理页。无法确认退休则保留，不以 registry 移除为释放依据。
 
 ---
 
@@ -339,7 +334,9 @@ flowchart LR
 
 ### 6.1 `write-back` vs `non-cacheable`
 
-BAR2 在 Stage-2 页表与客户机 Stage-1 页表中的内存属性必须**双端严格匹配**：
+创建 link 时由 `SharedMemoryRequest` 提交大小、对齐和内存类型。Host provider 通过现有 `ax-mm::SharedBuffer` 提供实际持有 WB 页或动态 NC owner 的 `SharedMemory`，不从裸帧重造 owner。属性不匹配立即拒绝，不回退。所有 peer 共用这一属性，`IvshmemDirectPlan` 只从真实 grant 派生，PCI capability 报告已确认的实际类型。修改属性须先退休旧 link。
+
+Host 和遵守协议的 Guest 的有效内存属性必须相容。Stage-2 NC 本身并非对任意 ARM Stage-1 的属性强制；flush 或 doorbell 不能修复冲突别名。保留现有 raw-byte/atomic 访问方式，不为 Guest 并发写构造独占 Rust 引用。协议值如下：
 
 | 策略 | `AXIV` 协议号 | 默认适用场景 | 硬件与拓扑约束 |
 | --- | --- | --- | --- |
@@ -354,7 +351,7 @@ BAR2 在 Stage-2 页表与客户机 Stage-1 页表中的内存属性必须**双�
 | 客户机 | 发现与映射路径 | 通知与同步方式 |
 | --- | --- | --- |
 | **ArceOS** | `ax-driver` 的 `pci::ivshmem` 通过 `rdrive` 探测唯一端点，由 `take_single_endpoint()` 移交寄存器与 BAR2 物理范围及策略；应用层由 `apps/arceos/ivshmem-pci` 封装为安全接口。 | 支持 MSI-X 中断绑定（`PciIrqLease`）与轮询回退。 |
-| **StarryOS** | 内核驱动挂载 `/dev/ivshmem`（管理节点）与 `/dev/ivshmem*`（peer/auto 节点）；通过 `ioctl`（`IVSHMEM_LIST_PEERS`、`IVSHMEM_PAYLOAD_INFO`、`IVSHMEM_SHARED_ARG`）及受限 `mmap` 暴露给用户态，内核在 `mmap` 与操作时校验 `peer_epoch` 租约与本端写/对端只读权限。 | 硬中断仅通过原子变量收集 `EVENT_STATUS` 与来源位图，交由延迟服务唤醒 `PollSet`；C 应用链接 `starry_ivshmem.c` 实现 `ivshmem.h`。 |
+| **Starry** | 内核驱动挂载 `/dev/ivshmem`（管理节点）与 `/dev/ivshmem*`（peer/auto 节点）；通过 `ioctl`（`IVSHMEM_LIST_PEERS`、`IVSHMEM_PAYLOAD_INFO`、`IVSHMEM_SHARED_ARG`）及受限 `mmap` 暴露给用户态，内核在 `mmap` 与操作时校验 `peer_epoch` 租约与本端写/对端只读权限。 | 硬中断仅通过原子变量收集 `EVENT_STATUS` 与来源位图，交由延迟服务唤醒 `PollSet`；C 应用链接 `starry_ivshmem.c` 实现 `ivshmem.h`。 |
 | **Zephyr** | 编译期设备树中的 ECAM、PCI 内存窗口与 ITS 资源必须与 AxVisor 的 `ResolvedDeviceGraph` 对齐；`tgos_ivshmem_zephyr.c` 负责 PCI 绑定、MMU 映射与 MSI-X 挂接，`ivshmem_zephyr.c` 实现公共 C ABI。 | 通过 Zephyr 原生 MSI-X IRQ 唤醒线程或轮询。 |
 | **Linux** | 用户态链接 `liblinux_ivshmem.a`：通过 sysfs 校验 `class=0xff0000`、`rev=3` 与 `AXIV v2`。**NC 模式** mmap sysfs `resource2_wc`（配合 `uio_ivshmem.ko` 收 MSI-X 中断或轮询）；**WB 模式**必须通过专用内核模块 [`ivshmem.ko`](../../apps/linux/ivshmem/bar2-wb/ivshmem.c) 提供的 `/dev/tgos-ivshmem-<BDF>` 获取 arm64 `Normal Inner Shareable WB` 映射，严禁回退使用 `resource2_wc`。 | `message_lanes` 多端默认使用带门铃与来源位图的轮询后端；双端 NC 演示使用 `uio_ivshmem.ko` 验证真实用户态 MSI-X 中断。 |
 
@@ -388,14 +385,14 @@ output_size = 0x18000
   ```sh
   cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-mesh
   ```
-- **QEMU 四 OS 异构互通（手工用例，需配套 Linux/Zephyr/StarryOS 镜像产物）**：验证 ArceOS、Zephyr、StarryOS、Linux 四个客户机两两双向互通：
+- **QEMU 四 OS 异构互通（手工用例，需配套 Linux/Zephyr/Starry 镜像产物）**：验证 ArceOS、Zephyr、Starry、Linux 四个客户机两两双向互通：
   ```sh
   cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-mix
   ```
 - **Orange Pi 5 Plus 实板基准测试**：验证 Linux ↔ Zephyr 双向大载荷零拷贝传输与带宽：
   ```sh
   cargo xtask axvisor test board \
-    --board orangepi-5-plus-ivshmem-benchmark \
+    --board orangepi-5-plus --test-case ivshmem-benchmark \
     --board-type OrangePi-5-Plus
   ```
 
