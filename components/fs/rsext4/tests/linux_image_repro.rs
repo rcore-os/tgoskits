@@ -3602,6 +3602,153 @@ fn unwritten_preallocation_partial_write_remounts_and_passes_e2fsck() {
     fs::remove_dir_all(temp_dir).expect("remove unwritten temp dir");
 }
 
+/// The first byte and the contents of each write.
+type Writes = Vec<(usize, Vec<u8>)>;
+
+type RecordingMount = Ext4<RecordingDevice, MountedServices<(), NoopObserver>>;
+
+/// A device in memory that keeps every write a test makes to it.
+#[derive(Clone)]
+struct RecordingDevice {
+    bytes: Rc<RefCell<Vec<u8>>>,
+    writes: Rc<RefCell<Writes>>,
+}
+
+impl RecordingDevice {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: Rc::new(RefCell::new(bytes)),
+            writes: Rc::default(),
+        }
+    }
+
+    fn mount(&self) -> RecordingMount {
+        let clock = TestClock(Cell::new(1_800_000_000));
+        let services = MountServices::new(clock, (), NoopObserver);
+        Ext4::mount(self.clone(), services, MountOptions::read_write()).expect("mount image")
+    }
+}
+
+impl ForkBlockIo for RecordingDevice {
+    fn fork_io(&self) -> Ext4Result<Self> {
+        Ok(self.clone())
+    }
+}
+
+impl BlockIo for RecordingDevice {
+    fn read(&mut self, buffer: &mut [u8], sector: rsext4::SectorId, _count: u32) -> Ext4Result<()> {
+        let start = sector.raw() as usize * BLOCK_SIZE;
+        buffer.copy_from_slice(&self.bytes.borrow()[start..start + buffer.len()]);
+        Ok(())
+    }
+
+    fn write(&mut self, buffer: &[u8], sector: rsext4::SectorId, _count: u32) -> Ext4Result<()> {
+        let start = sector.raw() as usize * BLOCK_SIZE;
+        self.bytes.borrow_mut()[start..start + buffer.len()].copy_from_slice(buffer);
+        self.writes.borrow_mut().push((start, buffer.to_vec()));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Ext4Result<()> {
+        Ok(())
+    }
+
+    fn geometry(&self) -> rsext4::DeviceGeometry {
+        let blocks = self.bytes.borrow().len() / BLOCK_SIZE;
+        rsext4::DeviceGeometry::new(BLOCK_SIZE as u32, blocks as u64)
+    }
+
+    fn capabilities(&self) -> rsext4::DeviceCapabilities {
+        rsext4::DeviceCapabilities {
+            flush: true,
+            ..rsext4::DeviceCapabilities::default()
+        }
+    }
+}
+
+#[test]
+fn e2fsck_replays_a_power_cut_between_an_extent_split_and_its_conversion() {
+    for tool in ["mkfs.ext4", "e2fsck", "truncate"] {
+        require_tool(tool);
+    }
+    const STALE: u8 = 0xee;
+    const DATA: u8 = 7;
+    let (temp_dir, image) = create_ext4_test_image("rsext4-split-before-conversion", "16M");
+    let device = RecordingDevice::new(fs::read(&image).expect("read fresh image"));
+    let mut mount = device.mount();
+    mount.use_shared_device_cache().expect("share device cache");
+    let context = MutationContext::new(0, 0, 0, 0);
+    let number = mount
+        .create_regular_file(
+            context,
+            mount.root_inode(),
+            FileName::new(b"split").unwrap(),
+            FilePermissions::new(0o600).unwrap(),
+        )
+        .expect("create file")
+        .number;
+    let length = 16 * BLOCK_SIZE as u64;
+    mount
+        .preallocate_inode(number, 0, length, PreallocationOptions::EXTEND_SIZE)
+        .expect("preallocate file");
+    // Three extents in the inode, which holds four. The next write inside the
+    // last one leaves five and moves them to a new leaf.
+    let data = [DATA; BLOCK_SIZE];
+    mount
+        .write_inode(number, 2 * BLOCK_SIZE as u64, &data)
+        .expect("write first block");
+    mount.sync().expect("sync before the split");
+    let map = mount
+        .inode_extents(number, 0, length, FileExtentTarget::Data, 16)
+        .expect("read extents");
+    for extent in map.extents {
+        if extent.state == FileExtentState::Unwritten {
+            let start = extent.physical_start as usize;
+            device.bytes.borrow_mut()[start..start + extent.length as usize].fill(STALE);
+        }
+    }
+
+    let mut cut = device.bytes.borrow().clone();
+    device.writes.borrow_mut().clear();
+    let offset = 6 * BLOCK_SIZE as u64;
+    let prepared = mount.prepare_inode_write(number, offset, &data);
+    let prepared = prepared.expect("split extent").expect("detached write");
+    mount.sync().expect("commit the split");
+    let mut completed = prepared.execute();
+    mount.finish_inode_write(&mut completed).expect("convert");
+    mount.sync().expect("commit the conversion");
+
+    let mut stages = Vec::new();
+    for (start, bytes) in device.writes.take() {
+        cut[start..start + bytes.len()].copy_from_slice(&bytes);
+        fs::write(&image, &cut).expect("write cut image");
+        let mut replay = Command::new("e2fsck");
+        replay.args(["-y", "-E", "journal_only"]).arg(&image);
+        let replay = replay.output().expect("spawn e2fsck");
+        assert!(e2fsck_status_ok(&replay, true), "{}", command_text(&replay));
+        e2fsck_readonly_clean(&image, "split cut before its conversion");
+
+        // The replay of e2fsck and that of rsext4 leave the same file.
+        let results = [fs::read(&image).expect("read replayed image"), cut.clone()].map(|image| {
+            let mut mount = RecordingDevice::new(image).mount();
+            let mut content = vec![STALE; BLOCK_SIZE];
+            let read = mount.read_inode(number, offset, &mut content);
+            assert_eq!(read.expect("read split block"), BLOCK_SIZE);
+            assert!(content.iter().all(|byte| *byte == content[0]));
+            let sectors = mount.inode(number).expect("read inode").blocks;
+            (sectors / (BLOCK_SIZE as u64 / 512), content[0])
+        });
+        assert_eq!(results[0], results[1]);
+        stages.extend(results);
+    }
+    stages.sort_unstable();
+    stages.dedup();
+    // The blocks charged to the file, of which the split adds two, and what the
+    // written block reads as.
+    assert_eq!(stages, [(16, 0), (18, 0), (18, DATA)]);
+    fs::remove_dir_all(temp_dir).expect("remove split temp dir");
+}
+
 #[test]
 fn linux_uninit_bg_image_mounts_writable_and_remains_clean() {
     for tool in ["mkfs.ext4", "dumpe2fs", "e2fsck", "truncate"] {

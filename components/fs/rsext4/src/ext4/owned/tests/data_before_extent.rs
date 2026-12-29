@@ -4,7 +4,13 @@
 //! extent written before its data is durable would show them after a power
 //! loss.
 
-use super::{power_cut::cut_at_every_write, split_power_loss::block_is_used, *};
+use super::{
+    power_cut::cut_at_every_write,
+    split_power_loss::{
+        Extent, SECOND_SPLIT, assert_allocation_agrees, block_is_used, split_once, tree,
+    },
+    *,
+};
 use crate::{PreallocationOptions, bmalloc::AbsoluteBN};
 
 const BLOCK: usize = 4096;
@@ -34,6 +40,43 @@ fn a_write_into_an_unwritten_extent_is_durable_before_its_commit() {
             }
         }
     }
+}
+
+#[test]
+fn a_split_committed_before_its_conversion_shows_no_free_bytes() {
+    let mut mount = mounted_filesystem();
+    dirty_free_blocks(&mut mount);
+    let (mut mount, number) = split_once(mount, Extent::Unwritten);
+    mount.use_shared_device_cache().unwrap();
+    let offset = SECOND_SPLIT * BLOCK as u64;
+    let data = alloc::vec![DATA; BLOCK];
+    let mut stages = Vec::new();
+    cut_at_every_write(
+        &mut mount,
+        |mount| {
+            let prepared = mount.prepare_inode_write(number, offset, &data);
+            let prepared = prepared.unwrap().unwrap();
+            mount.device.commit().unwrap();
+            let mut completed = prepared.execute();
+            mount.finish_inode_write(&mut completed).unwrap();
+            mount.device.commit().unwrap();
+            mount.device.umount_commit().unwrap();
+        },
+        |cut| {
+            assert_allocation_agrees(cut, number);
+            let mut bytes = alloc::vec![1; BLOCK];
+            assert_eq!(cut.read_inode(number, offset, &mut bytes).unwrap(), BLOCK);
+            assert!(bytes.iter().all(|byte| *byte == bytes[0]));
+            let stage = (tree(cut, number).blocks.len(), bytes[0]);
+            if stages.last() != Some(&stage) {
+                stages.push(stage);
+            }
+        },
+    );
+    // No split, the split with its extent still unwritten, the written extent.
+    stages.sort_unstable();
+    stages.dedup();
+    assert_eq!(stages, [(0, 0), (2, 0), (2, DATA)]);
 }
 
 fn assert_no_cut_shows_free_bytes(target: Target, path: Path, offset: usize, length: usize) {
