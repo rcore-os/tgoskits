@@ -428,6 +428,38 @@ fn a_user_resize_to_the_same_size_frees_empty_indirect_blocks_past_it() {
     assert_eq!(m.inode(file).i_block[13], 0);
 }
 
+/// The size hides no data block here, only a pointer block that maps nothing.
+#[test]
+fn a_user_resize_to_the_same_size_frees_a_lone_empty_indirect_block() {
+    let mut m = mount();
+    let file = m.file("/legacy", true);
+    m.write(file, 0, 0);
+    let free = m.fs.superblock.free_blocks_count();
+    let sectors = m.inode(file).i_blocks_lo;
+    let block = m.fs.alloc_block(&mut m.dev).expect("allocate");
+    m.dev
+        .write_blocks(&[0; BLOCK], block, 1, true)
+        .expect("empty pointer block");
+    m.fs.modify_inode(&mut m.dev, file, |inode| {
+        inode.i_block[12] = block.to_u32().expect("block number");
+        inode.i_blocks_lo += (BLOCK / 512) as u32;
+    })
+    .expect("map pointer block");
+    set_times(&mut m, file, 7);
+    assert_eq!(m.mapped(file), [0]);
+    assert_eq!(m.fs.superblock.free_blocks_count(), free - 1);
+    m.truncate(file, BLOCK as u64).expect("same size");
+    assert_eq!(m.mapped(file), [0]);
+    assert_eq!(m.fs.superblock.free_blocks_count(), free);
+    let inode = m.inode(file);
+    assert_eq!(inode.i_block[12], 0);
+    assert_eq!(inode.i_blocks_lo, sectors);
+    assert_eq!(
+        (inode.i_mtime, inode.i_ctime),
+        (1_700_000_000, 1_700_000_000)
+    );
+}
+
 #[test]
 fn a_restarted_resize_to_the_same_size_finishes() {
     for legacy in [false, true] {
@@ -491,6 +523,11 @@ fn a_restarted_resize_to_the_same_size_survives_a_power_cut_at_every_write() {
             m.install_journal(FIVE_CREDIT_JOURNAL, 5);
             m.writes_before_cut.set(Some(cut));
             let done = m.truncate(file, 900).is_ok();
+            // Any other failure would repeat at every later cut, without end.
+            assert!(
+                done || m.writes_before_cut.get() == Some(0),
+                "cut {cut}: the truncate failed before the power cut"
+            );
             let mut m = m.power_loss();
             assert!(m.contents(file) == [0x5a; 900]);
             let mapped = m.mapped(file);
