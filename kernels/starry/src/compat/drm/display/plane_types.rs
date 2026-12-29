@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: MIT
+// Copyright 2026 TheKernel contributors. See ../LICENSE-MIT.
+//! Internal DRM state and driver callbacks based on `include/drm/drm_plane.h`.
+
+use core::{
+    ffi::{c_char, c_void},
+    mem::{align_of, size_of},
+};
+
+use crate::compat::drm::{
+    buffer::framebuffer_types::DrmFramebuffer,
+    display::{
+        atomic_types::{DrmAtomicCommit, DrmCrtcCommit},
+        color_mgmt_types::{DrmColorEncoding, DrmColorRange},
+        crtc_types::DrmCrtc,
+        mode_object_types::{DrmModeObject, DrmObjectProperties},
+        modeset_helper_vtables_types::DrmPlaneHelperFuncs,
+        modeset_lock_types::{DrmModesetAcquireCtx, DrmModesetLock},
+        property_types::{DrmProperty, DrmPropertyBlob},
+        rect_types::DrmRect,
+    },
+    runtime::{
+        kmsg_dump_types::KmsgDumper,
+        types::{DmaFence, ListHead},
+    },
+    session::device_types::DrmDevice,
+};
+
+#[repr(C)]
+/// Atomic state for a plane's assignment, rectangle, blending and color properties.
+pub struct DrmPlaneState {
+    /// Plane that owns this state.
+    pub plane: *mut DrmPlane,
+    /// CRTC currently displaying the plane, or null when the plane is disabled.
+    pub crtc: *mut DrmCrtc,
+    /// Framebuffer currently displayed by the plane, or null when disabled.
+    pub fb: *mut DrmFramebuffer,
+    /// DMA fence that must signal before scanout, or null.
+    pub fence: *mut DmaFence,
+    /// Destination left edge in CRTC pixels.
+    pub crtc_x: i32,
+    /// Destination top edge in CRTC pixels.
+    pub crtc_y: i32,
+    /// Destination width in CRTC pixels.
+    pub crtc_w: u32,
+    /// Destination height in CRTC lines.
+    pub crtc_h: u32,
+    /// Source left edge in 16.16 fixed-point framebuffer pixels.
+    pub src_x: u32,
+    /// Source top edge in 16.16 fixed-point framebuffer lines.
+    pub src_y: u32,
+    /// Source height in 16.16 fixed-point framebuffer lines.
+    pub src_h: u32,
+    /// Source width in 16.16 fixed-point framebuffer pixels.
+    pub src_w: u32,
+    /// Cursor hotspot X offset in source pixels.
+    pub hotspot_x: i32,
+    /// Cursor hotspot Y offset in source lines.
+    pub hotspot_y: i32,
+    /// Plane opacity from transparent (`0`) to opaque (`0xffff`).
+    pub alpha: u16,
+    /// Pixel blend mode (`DRM_MODE_BLEND_*`).
+    pub pixel_blend_mode: u16,
+    /// Rotation and reflection bitmask (`DRM_MODE_ROTATE_*`, `DRM_MODE_REFLECT_*`).
+    pub rotation: u32,
+    /// User-requested z-order value.
+    pub zpos: u32,
+    /// Normalized z-order assigned within the owning CRTC.
+    pub normalized_zpos: u32,
+    /// YCbCr encoding standard for the plane.
+    pub color_encoding: DrmColorEncoding,
+    /// YCbCr quantization range for the plane.
+    pub color_range: DrmColorRange,
+    /// Blob containing damage clips for this update, or null.
+    pub fb_damage_clips: *mut DrmPropertyBlob,
+    /// Whether damage clips should be ignored and the full plane updated.
+    pub ignore_damage_clips: bool,
+    /// Clipped source rectangle in 16.16 fixed-point framebuffer coordinates.
+    pub src: DrmRect,
+    /// Clipped destination rectangle in integer CRTC pixels.
+    pub dst: DrmRect,
+    /// Whether any part of the source remains visible after clipping.
+    pub visible: bool,
+    /// Selected scaling filter for the update.
+    pub scaling_filter: DrmScalingFilter,
+    /// Opaque color pipeline object selected for the plane, or null for bypass.
+    pub color_pipeline: *mut c_void,
+    /// CRTC commit associated with this plane state, or null before commit.
+    pub commit: *mut DrmCrtcCommit,
+    /// Atomic commit state that owns this plane state, or null when standalone.
+    pub state: *mut DrmAtomicCommit,
+    /// bit-fields color_mgmt_changed:1
+    pub _bitfields_176: [u8; 1],
+}
+
+impl DrmPlaneState {
+    #[inline]
+    /// Sets whether color-management properties changed in this plane state.
+    pub fn set_color_mgmt_changed(&mut self, val: bool) {
+        if val {
+            self._bitfields_176[0] |= 1;
+        } else {
+            self._bitfields_176[0] &= !1;
+        }
+    }
+}
+
+/// Legacy plane-update callback; coordinates follow the DRM UAPI units.
+pub type DrmPlaneUpdate = unsafe extern "C" fn(
+    *mut DrmPlane,
+    *mut DrmCrtc,
+    *mut DrmFramebuffer,
+    i32,
+    i32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut DrmModesetAcquireCtx,
+) -> i32;
+
+#[repr(C)]
+/// Driver callbacks for a DRM plane.
+pub struct DrmPlaneFuncs {
+    /// Legacy plane update callback using DRM UAPI coordinates; returns zero or
+    /// a negative errno.
+    pub update_plane: Option<DrmPlaneUpdate>,
+    /// Legacy plane disable callback; returns zero or a negative errno.
+    pub disable_plane:
+        Option<unsafe extern "C" fn(*mut DrmPlane, *mut DrmModesetAcquireCtx) -> i32>,
+    /// Release driver resources when the plane is destroyed.
+    pub destroy: Option<unsafe extern "C" fn(*mut DrmPlane)>,
+    /// Reset driver-owned plane state during initialization.
+    pub reset: Option<unsafe extern "C" fn(*mut DrmPlane)>,
+    /// Apply a legacy plane property; returns zero or a negative errno.
+    pub set_property: Option<unsafe extern "C" fn(*mut DrmPlane, *mut DrmProperty, u64) -> i32>,
+    /// Duplicate the current plane state for atomic commit; returns allocated state
+    /// or null on failure.
+    pub atomic_duplicate_state: Option<unsafe extern "C" fn(*mut DrmPlane) -> *mut DrmPlaneState>,
+    /// Destroy a plane state previously returned by `atomic_duplicate_state`.
+    pub atomic_destroy_state: Option<unsafe extern "C" fn(*mut DrmPlane, *mut DrmPlaneState)>,
+    /// Apply a driver-specific atomic property; returns zero or a negative errno.
+    pub atomic_set_property: Option<
+        unsafe extern "C" fn(*mut DrmPlane, *mut DrmPlaneState, *mut DrmProperty, u64) -> i32,
+    >,
+    /// Read a driver-specific atomic property; writes the value and returns zero or
+    /// a negative errno.
+    pub atomic_get_property: Option<
+        unsafe extern "C" fn(*mut DrmPlane, *mut DrmPlaneState, *mut DrmProperty, *mut u64) -> i32,
+    >,
+    /// Register the plane late after device registration; returns zero or a negative errno.
+    pub late_register: Option<unsafe extern "C" fn(*mut DrmPlane) -> i32>,
+    /// Unregister the plane before device teardown.
+    pub early_unregister: Option<unsafe extern "C" fn(*mut DrmPlane)>,
+    /// Return whether the plane supports a format and modifier pair.
+    pub format_mod_supported: Option<unsafe extern "C" fn(*mut DrmPlane, u32, u64) -> bool>,
+    /// Return whether asynchronous updates support a format and modifier pair.
+    pub format_mod_supported_async: Option<unsafe extern "C" fn(*mut DrmPlane, u32, u64) -> bool>,
+}
+
+#[repr(C, align(8))]
+/// A hardware scanout plane that can be composed onto a CRTC.
+pub struct DrmPlane {
+    /// DRM device that owns this plane.
+    pub dev: *mut DrmDevice,
+    /// List node linking this plane into `mode_config.plane_list`.
+    pub head: ListHead,
+    /// NUL-terminated human-readable plane name.
+    pub name: *mut c_char,
+    /// Modeset lock serializing plane state changes.
+    pub mutex: DrmModesetLock,
+    /// Base mode object carrying the userspace ID, properties and refcount.
+    pub base: DrmModeObject,
+    /// Bitmask of CRTC indices that this plane can drive.
+    pub possible_crtcs: u32,
+    /// Array of supported fourcc format codes.
+    pub format_types: *mut u32,
+    /// Number of entries in `format_types`.
+    pub format_count: u32,
+    /// Whether `format_types` is the core fallback list rather than driver data.
+    pub format_default: bool,
+    /// Array of supported DRM format modifiers.
+    pub modifiers: *mut u64,
+    /// Number of entries in `modifiers`.
+    pub modifier_count: u32,
+    /// CRTC currently using this plane, or null.
+    pub crtc: *mut DrmCrtc,
+    /// Framebuffer currently bound to this plane, or null.
+    pub fb: *mut DrmFramebuffer,
+    /// Previous framebuffer retained during a legacy update, or null.
+    pub old_fb: *mut DrmFramebuffer,
+    /// Driver callback table for this plane.
+    pub funcs: *mut DrmPlaneFuncs,
+    /// Attached property descriptors and current values.
+    pub properties: DrmObjectProperties,
+    /// Plane classification (`DrmPlaneType`).
+    pub r#type: DrmPlaneType,
+    /// Zero-based index of this plane within the DRM device.
+    pub index: u32,
+    /// Modeset helper callback table for this plane.
+    pub helper_private: *mut DrmPlaneHelperFuncs,
+    /// Current atomic state for this plane.
+    pub state: *mut DrmPlaneState,
+    /// ALPHA range property, or null when unsupported.
+    pub alpha_property: *mut DrmProperty,
+    /// ZPOS range property, or null when unsupported.
+    pub zpos_property: *mut DrmProperty,
+    /// ROTATION bitmask property, or null when unsupported.
+    pub rotation_property: *mut DrmProperty,
+    /// Pixel blend mode enum property, or null when unsupported.
+    pub blend_mode_property: *mut DrmProperty,
+    /// COLOR_ENCODING enum property, or null when unsupported.
+    pub color_encoding_property: *mut DrmProperty,
+    /// COLOR_RANGE enum property, or null when unsupported.
+    pub color_range_property: *mut DrmProperty,
+    /// COLOR_PIPELINE enum property, or null when unsupported.
+    pub color_pipeline_property: *mut DrmProperty,
+    /// SCALING_FILTER enum property, or null when unsupported.
+    pub scaling_filter_property: *mut DrmProperty,
+    /// HOTSPOT_X signed range property for cursor planes, or null.
+    pub hotspot_x_property: *mut DrmProperty,
+    /// HOTSPOT_Y signed range property for cursor planes, or null.
+    pub hotspot_y_property: *mut DrmProperty,
+    /// Panic-time kernel-log dumper that emits this plane's state.
+    pub kmsg_panic: KmsgDumper,
+}
+
+/// Scaling algorithm selector stored in plane and CRTC state.
+pub type DrmScalingFilter = u32;
+
+/// Classifies a DRM plane's role in the display pipeline.
+pub type DrmPlaneType = u32;
+/// Overlay plane composited above another plane.
+pub const DRM_PLANE_TYPE_OVERLAY: DrmPlaneType = 0;
+/// Primary plane providing the CRTC's main scanout surface.
+pub const DRM_PLANE_TYPE_PRIMARY: DrmPlaneType = 1;
+/// Hardware cursor plane with hotspot support.
+pub const DRM_PLANE_TYPE_CURSOR: DrmPlaneType = 2;
+
+const _: () = assert!(size_of::<DrmPlaneState>() == 184);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, plane) == 0);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, crtc) == 8);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, fb) == 16);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, fence) == 24);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, crtc_x) == 32);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, crtc_y) == 36);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, crtc_w) == 40);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, crtc_h) == 44);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, src_x) == 48);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, src_y) == 52);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, src_h) == 56);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, src_w) == 60);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, hotspot_x) == 64);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, hotspot_y) == 68);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, alpha) == 72);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, pixel_blend_mode) == 74);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, rotation) == 76);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, zpos) == 80);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, normalized_zpos) == 84);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, color_encoding) == 88);
+const _: () = assert!(size_of::<DrmColorEncoding>() == 4);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, color_range) == 92);
+const _: () = assert!(size_of::<DrmColorRange>() == 4);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, fb_damage_clips) == 96);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, ignore_damage_clips) == 104);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, src) == 108);
+const _: () = assert!(size_of::<DrmRect>() == 16);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, dst) == 124);
+const _: () = assert!(size_of::<DrmRect>() == 16);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, visible) == 140);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, scaling_filter) == 144);
+const _: () = assert!(size_of::<DrmScalingFilter>() == 4);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, color_pipeline) == 152);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, commit) == 160);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, state) == 168);
+const _: () = assert!(core::mem::offset_of!(DrmPlaneState, _bitfields_176) == 176);
+const _: () = assert!(align_of::<DrmPlane>() == 8);
+const _: () = assert!(size_of::<ListHead>() == 16);
+const _: () = assert!(size_of::<DrmModeObject>() == 32);
+const _: () = assert!(size_of::<DrmObjectProperties>() == 1032);
+const _: () = assert!(size_of::<DrmPlaneType>() == 4);
+const _: () = assert!(size_of::<KmsgDumper>() == 32);

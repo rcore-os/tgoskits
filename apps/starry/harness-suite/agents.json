@@ -1,0 +1,14 @@
+{
+  "agents": [
+    {
+      "id": "fake",
+      "adapter": "adapters/fake/adapter.json",
+      "protocol": "anthropic",
+      "tier": "required",
+      "status": "merged",
+      "owner": "harness-suite",
+      "arches": ["x86_64"],
+      "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"]
+    }
+  ]
+}

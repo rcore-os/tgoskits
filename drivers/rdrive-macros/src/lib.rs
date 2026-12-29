@@ -1,6 +1,14 @@
+//! Procedural macros used by `rdrive` to generate driver registration modules.
+
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 
+/// Rewrites a generated driver module and its registration static.
+///
+/// The input module must contain a static whose `name` field is a string
+/// literal. The module is renamed to `__mod_<lowercase_name>`, and each static
+/// in the module is renamed to `__DRIVER_<UPPERCASE_NAME>`. The original module
+/// and static items are otherwise preserved.
 #[proc_macro]
 pub fn __mod_maker(input: TokenStream) -> TokenStream {
     let mut _mod = syn::parse_macro_input!(input as syn::ItemMod);

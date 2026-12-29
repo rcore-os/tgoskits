@@ -32,6 +32,9 @@ impl USBHost {
     }
 
     #[cfg(any(kmod, umod))]
+    /// Enumerates devices and hubs, returning newly connected and disconnected devices.
+    ///
+    /// Returns a backend error if the controller cannot perform device discovery.
     pub async fn probe_devices(&mut self) -> Result<ProbeChanges> {
         let changes = self.backend.device_list().await?;
         let mut connected = Vec::new();
@@ -49,29 +52,42 @@ impl USBHost {
     }
 
     #[cfg(kmod)]
+    /// Creates an event handler bound to this controller's interrupt source.
     pub fn create_event_handler(&mut self) -> EventHandler {
         let handler = self.backend.create_event_handler();
         EventHandler { handler }
     }
 
+    /// Unmasks controller interrupts so completed transfers and port changes can be reported.
+    ///
+    /// Returns a backend error if the interrupt source cannot be enabled.
     pub fn enable_irq(&mut self) -> Result {
         self.backend.enable_irq()
     }
 
+    /// Masks controller interrupts while preserving controller state.
+    ///
+    /// Returns a backend error if the interrupt source cannot be disabled.
     pub fn disable_irq(&mut self) -> Result {
         self.backend.disable_irq()
     }
 
     #[cfg(kmod)]
+    /// Returns a snapshot of DWC2 transfer statistics, or `None` for other controllers.
     pub fn dwc2_transfer_stats(&self) -> Option<Dwc2TransferStats> {
         self.backend.dwc2_transfer_stats()
     }
 
     #[cfg(kmod)]
+    /// Resets DWC2 transfer statistics; does nothing for non-DWC2 controllers.
     pub fn reset_dwc2_transfer_stats(&self) {
         self.backend.reset_dwc2_transfer_stats();
     }
 
+    /// Opens and initializes a previously enumerated USB device.
+    ///
+    /// Returns a backend, initialization, or control-transfer error if the
+    /// device cannot be opened or its initial metadata cannot be read.
     pub async fn open_device(&mut self, dev: &DeviceInfo) -> Result<Device> {
         let device = self.backend.open_device(dev.inner.as_ref()).await?;
         let mut device: Device = device.into();
@@ -80,6 +96,7 @@ impl USBHost {
     }
 }
 
+/// Controller event handler that separates hard-IRQ acknowledgement from task-context draining.
 pub struct EventHandler {
     handler: Box<dyn EventHandlerOp>,
 }

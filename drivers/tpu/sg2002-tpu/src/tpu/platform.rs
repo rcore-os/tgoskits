@@ -28,24 +28,41 @@ pub type WaitIrqFn = fn(timeout_us: u64) -> bool;
 /// TPU 寄存器备份信息 (用于挂起/恢复)
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TpuRegBackup {
+    /// Snapshot of `TDMA_INT_MASK`, including pending interrupt status bits.
     pub tdma_int_mask: u32,
+    /// Snapshot of `TDMA_SYNC_STATUS`, whose upper half holds the TDMA command ID.
     pub tdma_sync_status: u32,
+    /// Snapshot of TIU descriptor-0 control and base-address word.
     pub tiu_ctrl_base_address: u32,
 
+    /// Snapshot of `TDMA_ARRAYBASE0_L`, the low address word for array base 0.
     pub tdma_arraybase0_l: u32,
+    /// Snapshot of `TDMA_ARRAYBASE1_L`, the low address word for array base 1.
     pub tdma_arraybase1_l: u32,
+    /// Snapshot of `TDMA_ARRAYBASE2_L`, the low address word for array base 2.
     pub tdma_arraybase2_l: u32,
+    /// Snapshot of `TDMA_ARRAYBASE3_L`, the low address word for array base 3.
     pub tdma_arraybase3_l: u32,
+    /// Snapshot of `TDMA_ARRAYBASE4_L`, the low address word for array base 4.
     pub tdma_arraybase4_l: u32,
+    /// Snapshot of `TDMA_ARRAYBASE5_L`, the low address word for array base 5.
     pub tdma_arraybase5_l: u32,
+    /// Snapshot of `TDMA_ARRAYBASE6_L`, the low address word for array base 6.
     pub tdma_arraybase6_l: u32,
+    /// Snapshot of `TDMA_ARRAYBASE7_L`, the low address word for array base 7.
     pub tdma_arraybase7_l: u32,
+    /// Snapshot of `TDMA_ARRAYBASE0_H`, the high address word for array base 0.
     pub tdma_arraybase0_h: u32,
+    /// Snapshot of `TDMA_ARRAYBASE1_H`, the high address word for array base 1.
     pub tdma_arraybase1_h: u32,
 
+    /// Snapshot of `TDMA_DES_BASE`, the TDMA descriptor-buffer base address.
     pub tdma_des_base: u32,
+    /// Snapshot of `TDMA_DEBUG_MODE`, the TDMA debug-mode control register.
     pub tdma_dbg_mode: u32,
+    /// Snapshot of `TDMA_DCM_DISABLE`, the TDMA DCM-disable control register.
     pub tdma_dcm_disable: u32,
+    /// Snapshot of `TDMA_CTRL`, including enable and descriptor-count fields.
     pub tdma_ctrl: u32,
 }
 

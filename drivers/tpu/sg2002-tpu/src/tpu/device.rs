@@ -106,7 +106,7 @@ impl Sg2002Tpu {
         Self {
             tdma_vaddr,
             tiu_vaddr,
-            inner: RawSpinLock::new(TpuDeviceInner {
+            inner: RawSpinLock::new_initialized(TpuDeviceInner {
                 tdma: unsafe { TdmaRegs::new(tdma_vaddr) },
                 tiu: unsafe { TiuRegs::new(tiu_vaddr) },
                 state: TpuState::Uninitialized,

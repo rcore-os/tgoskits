@@ -3,20 +3,34 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::Dwc2TransferFault;
 
+/// Cumulative counters for DWC2 host transfers, DMA activity, and controller faults.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Dwc2TransferStats {
+    /// Number of transfer requests processed.
     pub transfers: usize,
+    /// Number of transfer pipeline stages executed.
     pub stages: usize,
+    /// Number of DMA buffer allocations performed.
     pub dma_allocs: usize,
+    /// Total bytes copied into bounce buffers for OUT transfers.
     pub bounce_to_device_bytes: usize,
+    /// Total bytes copied out of bounce buffers for IN transfers.
     pub bounce_from_device_bytes: usize,
+    /// Number of NAK handshakes observed.
     pub naks: usize,
+    /// Number of transaction errors observed.
     pub xact_errors: usize,
+    /// Number of initialization or transfer timeouts observed.
     pub timeouts: usize,
+    /// Combined initialization and transfer busy-wait iterations.
     pub wait_iters: usize,
+    /// Busy-wait iterations spent during controller initialization.
     pub init_wait_iters: usize,
+    /// Busy-wait iterations spent waiting for transfers.
     pub transfer_busy_wait_iters: usize,
+    /// Number of controller interrupt events processed.
     pub irq_events: usize,
+    /// Number of host-channel completion events processed.
     pub channel_completions: usize,
 }
 

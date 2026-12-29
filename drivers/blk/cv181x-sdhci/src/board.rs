@@ -6,30 +6,37 @@ use super::{ControllerResources, Cv181xSdhci, host2::AfterBusOp};
 use crate::platform::*;
 
 impl Cv181xSdhci {
+    /// Restores 3.3 V card power, SDIO0 pin functions, pull-ups, and PHY timing.
     pub fn configure_sd_power_on(&mut self) {
         configure_sd_power_on(self.mmio, self.config);
     }
 
+    /// Detaches SDIO0 pads, applies pull-downs, and switches card power off.
     pub fn configure_sd_power_off(&mut self) {
         configure_sd_power_off(self.mmio, self.config);
     }
 
+    /// Programs the TOP power switch to restore the 3.3 V SD supply.
     pub fn restore_3v3_power(&mut self) {
         update_top_power(self.mmio, TOP_SD_PWRSW_3V3);
     }
 
+    /// Programs the TOP power switch to disable SD card power.
     pub fn close_power(&mut self) {
         update_top_power(self.mmio, TOP_SD_PWRSW_OFF);
     }
 
+    /// Routes SDIO0 pads for card use or unplug and applies board pin policy.
     pub fn setup_sd_pad(&mut self, unplug: bool) {
         setup_sd_pad(self.mmio, self.config, unplug);
     }
 
+    /// Sets SDIO0 data and command pull resistors for reset or active use.
     pub fn setup_sd_io(&mut self, reset: bool) {
         setup_sd_io(self.mmio, reset);
     }
 
+    /// Restores the CV181x DS/HS PHY control and delay registers after reset.
     pub fn restore_ds_hs_phy(&mut self) {
         restore_ds_hs_phy(self.mmio);
     }

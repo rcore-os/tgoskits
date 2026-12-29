@@ -14,14 +14,14 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
 
 [dependencies]
 acpi.workspace = true
-ax-sync = { workspace = true }
+ax-sync = { workspace = true, default-features = false, features = ["context", "rwlock", "spin"] }
 ax-lazyinit.workspace = true
 fdt-edit.workspace = true
 fdt-raw.workspace = true
-log = "0.4"
+log.workspace = true
 mmio-api.workspace = true
-paste = "1"
-thiserror = { version = "2", default-features = false }
+paste.workspace = true
+thiserror.workspace = true
 
 pcie.workspace = true
 
@@ -43,4 +43,4 @@ host-test = ["ax-sync/host-test"]
 
 [dev-dependencies]
 ax-crate-interface.workspace = true
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-sync = { path = "../../components/sync/ax-sync", default-features = false, features = ["context", "rwlock", "spin", "host-test"] }

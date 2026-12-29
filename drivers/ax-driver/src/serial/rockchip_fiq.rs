@@ -2,6 +2,7 @@ use alloc::{format, string::String};
 
 use fdt_edit::{Fdt, NodeType, RegFixed, Status};
 use log::{info, warn};
+use rdif_serial::SerialAddress;
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
 use some_serial::ns16550::rockchip_fiq::{
     ROCKCHIP_FIQ_DEFAULT_BAUDRATE, ROCKCHIP_FIQ_RK3588_UART_CLOCK, RockchipFiqConfig,
@@ -38,7 +39,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         );
     }
 
-    let raw = RockchipFiqSerial::new(mmio_base, fdt_config.config);
+    let raw = RockchipFiqSerial::new_raw(mmio_base, fdt_config.config);
     let serial = erase_uart(raw);
     let base = serial.hardware.register_base;
     info!(
@@ -63,7 +64,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         serial,
         fdt_config.uart_path,
         Some(fdt_config.config.serial_id as usize),
-        fdt_config.reg.address as usize,
+        SerialAddress::Mmio(fdt_config.reg.address as usize),
         irq,
     ));
     Ok(())

@@ -16,6 +16,7 @@ use crate::{
     platform::{MSHC_CTRL, PINMUX32, SD_CTRL_OPT},
 };
 
+/// Minimum wait after releasing SDIO1 reset before the first card command.
 pub const CV181X_SDIO1_RESET_SETTLE: Duration = Duration::from_millis(1);
 
 const RTC_PULL_REGISTERS: usize = 20;
@@ -97,6 +98,7 @@ pub struct Cv181xSdio1Mmio {
 }
 
 impl Cv181xSdio1Mmio {
+    /// Creates the SDIO1 resource bundle from its host, CRG, and RTCSYS mappings.
     pub const fn new(
         host: Cv181xMmio,
         crg: NonNull<u8>,
@@ -111,6 +113,7 @@ impl Cv181xSdio1Mmio {
         }
     }
 
+    /// Returns the SDHCI host and TOP/syscon mappings for SDIO1.
     pub const fn host(self) -> Cv181xMmio {
         self.host
     }

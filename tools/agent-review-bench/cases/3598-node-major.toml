@@ -1,0 +1,14 @@
+id = "3598-node-major"
+pr = 3598
+title = "Node 运行版本选择"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "4f6bc8ab0cedea9c7a65c65b60fcaef8170b42f4"
+head = "bb9220f41d5c3d4f587fbc1f7f2273327af0b10e"
+source = "https://github.com/rcore-os/tgoskits/pull/3598#pullrequestreview-6507967860"
+
+[[expected]]
+id = "node-version-proof"
+path = "apps/starry/node-lib/prebuild.sh"
+line = 175
+severity = "major"
+description = "宿主探测失败被放行，目标端没有核对期望主版本，测试随实际版本调整断言。请求 24、缓存实际为 22 时也可能报告成功。"

@@ -1,0 +1,16 @@
+args = [
+    "-machine", "q35,accel=kvm:tcg", "-nographic", "-m", "2G",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device", "virtio-net-pci,netdev=net0",
+    "-netdev", "user,id=net0",
+]
+uefi = true
+to_bin = true
+fail_regex = ['(?m)^NESTED_BOOT_FAILED', '(?i)panicked at', '(?i)segmentation fault']
+timeout = 480
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "sh /usr/libexec/nested-qemu/start.sh || printf 'NESTED_BOOT_%s\\n' FAILED"
+success_regex = ['(?m)^NESTED_BOOT_PASSED\s*$']

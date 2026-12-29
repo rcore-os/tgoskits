@@ -1,0 +1,8 @@
+[[images]]
+name = "rootfs-loongarch64-alpine.img"
+version = "0.0.19"
+released_at = "2026-12-09T13:32:26Z"
+description = "Alpine rootfs image for loongarch64"
+sha256 = "c4d483b1fe9c29db8a609fcee91384c7df1aebe3c65af83c995c31bc9b5142da"
+arch = "loongarch64"
+url = "https://github.com/rcore-os/tgosimages/releases/download/v0.0.19/rootfs-loongarch64-alpine.img.tar.xz"

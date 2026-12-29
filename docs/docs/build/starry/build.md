@@ -3,9 +3,9 @@ sidebar_position: 2
 sidebar_label: "构建"
 ---
 
-# StarryOS 构建
+# Starry 构建
 
-`cargo xtask starry build` 构建固定 package `starryos`。执行链位于 `starry/mod.rs` 和 `starry/build.rs`：先解析共享请求和系统配置，再生成 freestanding Cargo 配置，最后在 ELF 构建成功后生成同名 AXBT map，并按需生成 uImage。
+`cargo xtask starry build` 构建固定 package `starry`。执行链位于 `starry/mod.rs` 和 `starry/build.rs`：先解析共享请求和系统配置，再生成 freestanding Cargo 配置，最后在 ELF 构建成功后生成同名 AXBT map，并按需生成 uImage。
 
 ## 1. 构建流程
 
@@ -28,11 +28,13 @@ flowchart TD
 
 ### 1.1 配置装载
 
-`--preset` 选择 `starry/config/presets/` 中的静态配方；`--config` 选择稀疏覆盖或完全自定义 TOML。没有来源选择时，resolver 按 target 的明确映射选择标准 QEMU 预设，不创建配置文件。只有显式 `defconfig` 才导出到：
+`--preset` 选择 `starry/config/presets/` 中的静态配方；`--config` 选择稀疏覆盖或完全自定义 TOML。没有来源选择时，resolver 按 target 的明确映射选择标准 QEMU 预设，不创建配置文件。默认执行 `cargo xtask starry defconfig <preset>` 时会更新工作区选择，并将配置写到下列路径。
 
 ```text
-tmp/axbuild/config/starryos/build-<target>.toml
+tmp/axbuild/config/starry/build-<target>.toml
 ```
+
+需要独立副本时，执行 `cargo xtask starry defconfig qemu-x86_64 --output my-experiment/build.toml`。`--output` 使用相同的预设展开和校验，只创建指定文件，不更新命令快照或默认构建配置。目标文件已存在时会报错。Studio 以这种方式准备交互实验。
 
 `load_config_input()` 只读取本次选中的用户文件一次；显式文件缺失报错。CLI 与文件都声明 preset 时必须一致，预设 target 不能被文件或 CLI 改为另一架构。
 
@@ -57,12 +59,12 @@ CLI `--smp` 覆盖配置或 Snapshot 中的 `max_cpu_num`。`FEATURES` 环境变
 
 `starry/build.rs::load_cargo_config()` 使用共享 `CommonConfig` 和 axbuild 的裸机构建适配函数：
 
-- 逻辑裸机 target 映射到 `scripts/targets/bare/` 的 JSON target；
+- 逻辑裸机 target 映射到 `tools/targets/bare/` 的 JSON target；
 - 使用 `build-std = ["core", "alloc"]` 和 `BareKernelLinkMode::Pie`；
 - 保持无内核 TLS 的独立 `no_std` 镜像契约；
-- 固定 package 为 `starryos`，并确保 Cargo 选择其 binary；
+- 固定 package 为 `starry`，并确保 Cargo 选择其 binary；
 - 写入 `AX_ARCH`、`AX_TARGET`，以及本次配置的日志、有效 runtime 参数和其他环境。
-- 默认追加 `-Cdebuginfo=2`、`-Cstrip=none` 和 `-Cforce-frame-pointers=yes`，保证每个 Starry ELF 都能生成带文件行号的 AXBT map；不需要在 Build Config 中设置 `BACKTRACE` 或 `DWARF`。
+- 默认使用 `-Cdebuginfo=line-tables-only`，保留符号表和帧指针。AXBT 从 ELF 符号表读取函数名，从行号表读取源码位置。使用 `--debug` 或在 Build Config 的 `[env]` 中设置 `DWARF = "y"` 可启用完整调试信息。
 
 共享基础配置的 `to_bin` 为 `false`。因此 `starry build` 的直接产物是 ELF；运行和部署阶段按 QEMU 或板卡配置决定是否转换。
 
@@ -92,4 +94,4 @@ cargo xtask starry build --arch aarch64 --smp 4
 cargo xtask starry build --preset qemu-riscv64
 ```
 
-QEMU rootfs、UEFI 和 `to_bin` 的运行契约见 [StarryOS 运行](./runtime)。
+QEMU rootfs、UEFI 和 `to_bin` 的运行契约见 [Starry 运行](./runtime)。

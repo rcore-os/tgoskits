@@ -9,8 +9,11 @@ const DMA_BURST_WORDS: [u16; 8] = [1, 4, 8, 16, 32, 64, 128, 256];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FifoDataWidth {
+    /// 16-bit FIFO entries, encoded as two bytes per entry.
     Bits16 = 2,
+    /// 32-bit FIFO entries, encoded as four bytes per entry.
     Bits32 = 4,
+    /// 64-bit FIFO entries, encoded as eight bytes per entry.
     Bits64 = 8,
 }
 
@@ -33,10 +36,12 @@ impl FifoConfig {
         })
     }
 
+    /// Returns the configured FIFO depth in controller words.
     pub const fn depth_words(self) -> u16 {
         self.depth_words
     }
 
+    /// Returns the native width of one FIFO entry.
     pub const fn data_width(self) -> FifoDataWidth {
         self.data_width
     }

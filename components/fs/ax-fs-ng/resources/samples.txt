@@ -1,0 +1,1 @@
+../../fatfs/tests/common/samples.txt

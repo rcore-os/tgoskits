@@ -1,6 +1,6 @@
 # Starry Nix App
 
-This case runs a minimal Nix smoke test inside StarryOS through the app runner.
+This case runs a minimal Nix smoke test inside Starry through the app runner.
 Nix is installed from the Alpine community repository during the host-side
 prebuild/rootfs injection step and then run in single-user mode inside the
 guest. The guest verifies the prebuilt Nix binary, evaluates a Nix expression,
@@ -43,7 +43,7 @@ In the default path, Nix may substitute both `stdenv` and `hello` from
 ### Nix version and source
 
 The default path tests the **Alpine-packaged Nix** installed by `prebuild.sh`
-with the target rootfs apk before StarryOS boots. Alpine v3.23 community
+with the target rootfs apk before Starry boots. Alpine v3.23 community
 provides `nix 2.31.5-r0`. The Nix package manager itself may then evaluate
 expressions and import nixpkgs at its own version, independent of the
 apk-provided binary. This app path does **not** cover installation via the
@@ -85,7 +85,7 @@ failures.
 The host prebuild downloads an immutable nixpkgs commit archive, verifies its
 SHA256, and injects the extracted source tree at `/opt/nixpkgs`. The guest
 imports that path directly. This avoids Nix's Git-cache tarball import, whose
-metadata-heavy writes can exhaust the StarryOS test window before evaluation
+metadata-heavy writes can exhaust the Starry test window before evaluation
 starts.
 
 - Commit: `714a5f8c4ead6b31148d829288440ed033ccc041` (`release-26.05`)
@@ -123,13 +123,13 @@ cargo xtask starry test qemu --arch aarch64 -c qemu/system
 These C-language regression tests were migrated from the former
 `test-nix-prereqs` case and now live alongside other kernel regression tests
 under the unified system grouped suite.
-See `test-suit/starryos/qemu/standard/system/`.
+See `tests/system/starry/qemu/standard/system/`.
 
 ## Nix Sandbox System Regression Subcases (003)
 
 The Nix sandbox debug regressions were migrated from the former
 `qemu/nix-sandbox-debug` grouped suite into the unified `qemu/system` suite.
-They are CI-tracked system subcases under `test-suit/starryos/qemu/standard/system/`.
+They are CI-tracked system subcases under `tests/system/starry/qemu/standard/system/`.
 These tests run under `sandbox=off` (they do **not** exercise the nix sandbox
 builder directly); they verify kernel semantics that the nix sandbox path
 depends on.
@@ -145,17 +145,17 @@ and prints its own `<NAME>_PASSED` marker.
 
 ### Covered semantics
 
+The former `test-pivot-root` system test was removed; its pivot and old-root detach checks have no selected LTP replacement.
+
 | Test | Kernel area | Marker |
 |------|-------------|--------|
 | `test-mountinfo` | `/proc/<pid>/mountinfo` Linux-compatible format and dynamic mounts | `TEST_MOUNTINFO_PASSED` |
 | `test-nix-builder-init` | Nix builder initialization syscall sequence | `TEST_NIX_BUILDER_INIT_PASSED` |
 | `test-nix-builder-exec` | Nix builder exec path | `TEST_NIX_BUILDER_EXEC_PASSED` |
-| `test-nix-clone-parent` | `CLONE_PARENT` behavior used by Nix builder spawning | `TEST_NIX_CLONE_PARENT_PASSED` |
-| `test-per-ns-mounts` | Per-mount-namespace mount visibility (`CLONE_NEWNS`) | `TEST_PER_NS_MOUNTS_PASSED` |
+| `ltp-syscalls-clone01`, `ltp-syscalls-clone302` | Child creation and `clone3` argument validation | `STARRY_SYSTEM_TEST_PASSED` |
+| `ltp-syscalls-setns02` | Enter a UTS or IPC namespace through `setns` | `STARRY_SYSTEM_TEST_PASSED` |
 | `test-remount-flags` | `mount(MS_REMOUNT|MS_NOSUID)` reflected in mountinfo options | `TEST_REMOUNT_FLAGS_PASSED` |
-| `test-mount-bind` | `mount --bind` and `--rbind` semantics | `TEST_MOUNT_BIND_PASSED` |
-| `test-mount-propagation` | Shared peer group unmount propagation | `TEST_MOUNT_PROPAGATION_PASSED` |
-| `test-pivot-root` | resolved-location `pivot_root(".", "old")` and old-root detach | `TEST_PIVOT_ROOT_PASSED` |
+| `ltp-syscalls-mount05` | `mount(MS_BIND)` 的文件和目录绑定 | `STARRY_SYSTEM_TEST_PASSED` |
 | `test-cgroup-ns` | `unshare`/`clone`/`setns` for `CLONE_NEWCGROUP` + `/proc/self/ns/cgroup` | `TEST_CGROUP_NS_PASSED` |
 | `test-max-ns-entries` | All seven `/proc/sys/user/max_*_namespaces` files | `TEST_MAX_NS_ENTRIES_PASSED` |
 | `test-proc-environ` | `/proc/<pid>/environ` NUL-separated envp | `TEST_PROC_ENVIRON_PASSED` |

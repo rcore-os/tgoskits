@@ -1,0 +1,66 @@
+board_type = "BallPick-Robot"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"
+timeout = 300
+fail_regex = [
+    'Kernel panic - not syncing',
+    'Failed to initialize guest VM',
+    'Failed to start VM',
+]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm list"
+success_regex = ['(?m)^1[ \t]+openeuler-embedded[ \t]+running\b']
+timeout = 30
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ['Attached VM\[1\] console']
+timeout = 30
+
+# 正常 init 挂载 procfs 后，从串口查看四个 vCPU。
+[[shell_check_steps]]
+shell_prefix = "~ #"
+shell_cmd = "cat /proc/cpuinfo"
+success_regex = ['(?ms)^processor[ \t]*:[ \t]*0\r?$.*?^processor[ \t]*:[ \t]*1\r?$.*?^processor[ \t]*:[ \t]*2\r?$.*?^processor[ \t]*:[ \t]*3\r?$']
+timeout = 10
+
+# DHCP 由客户机启动流程完成。
+[[shell_check_steps]]
+# 用 SIGINT 结束 ping 并打印统计，与手动按 Ctrl+C 一致。
+shell_cmd = "timeout -s INT -k 2 8 ping www.baidu.com"
+success_regex = ['(?m)^[1-9][0-9]* packets transmitted, [1-9][0-9]* received,']
+fail_regex = [
+    'Temporary failure in name resolution',
+    'Name or service not known',
+    'Network is unreachable',
+    '(?m)^[0-9]+ packets transmitted, 0 received,',
+]
+timeout = 20
+
+# 写入并读回测试文件。
+[[shell_check_steps]]
+shell_cmd = 'probe=$(mktemp /root/.openeuler-embedded-functional.XXXXXX)'
+
+[[shell_check_steps]]
+shell_cmd = '''
+echo 'Hello, openEuler Embedded!' > "$probe"
+'''
+
+[[shell_check_steps]]
+shell_cmd = 'cat "$probe"'
+success_regex = ['(?m)^Hello, openEuler Embedded!\r?$']
+timeout = 10
+
+[[shell_check_steps]]
+shell_cmd = '''
+rm -f "$probe" && sync && printf '\nCASE_%s case=openeuler-embedded-functional\n' PASSED
+'''
+success_regex = ['(?m)^CASE_PASSED case=openeuler-embedded-functional\r?$']
+timeout = 10
+
+[[shell_check_steps]]
+shell_cmd = "poweroff"
+success_regex = ['reboot: Power down']
+timeout = 30

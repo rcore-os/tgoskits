@@ -1,0 +1,4 @@
+target = "riscv64gc-unknown-none-elf"
+features = ["ax-driver/serial"]
+log = "Info"
+max_cpu_num = 16

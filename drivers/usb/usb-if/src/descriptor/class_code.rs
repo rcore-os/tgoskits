@@ -54,138 +54,219 @@ pub enum Class {
     Vendor,
     /// Unknown/Other class codes
     Unknown {
+        /// Raw base class code (`bDeviceClass` or `bInterfaceClass`).
         class: u8,
+        /// Raw subclass code (`bDeviceSubClass` or `bInterfaceSubClass`).
         subclass: u8,
+        /// Raw protocol code (`bDeviceProtocol` or `bInterfaceProtocol`).
         protocol: u8,
     },
 }
 
+/// Transaction Translator configuration reported by a USB hub class code.
 #[derive(Debug, Clone, Copy)]
 pub enum HubSpeed {
+    /// Full-speed hub with protocol value `0x00`.
     Full,
+    /// High-speed hub with a single Transaction Translator (protocol `0x01`).
     HiSpeedSignalTT,
+    /// High-speed hub with multiple Transaction Translators (protocol `0x02`).
     HiSpeedMultipleTTs,
+    /// Hub class protocol value not recognized by this crate.
     Unknown,
 }
 
+/// Audio/Video Class subtype selected by the interface subclass code.
 #[derive(Debug, Clone, Copy)]
 pub enum AudioVideoType {
+    /// Audio/Video Control interface.
     AvControl,
+    /// Audio/Video Data interface carrying video streams.
     AvDataVideoStreaming,
+    /// Audio/Video Data interface carrying audio streams.
     AvDataAudioStreaming,
 }
 
+/// MCTP over USB endpoint role selected by the class subclass code.
 #[derive(Debug, Clone, Copy)]
 pub enum MctpType {
+    /// Management Controller endpoint.
     ManagementControllerEndpoint(MctpVersion),
+    /// Host Interface endpoint.
     HostInterfaceEndpoint(MctpVersion),
 }
 
+/// MCTP protocol version carried by a Management Controller or Host Interface descriptor.
 #[derive(Debug, Clone, Copy)]
 pub enum MctpVersion {
+    /// MCTP version 1.x.
     V1x,
+    /// MCTP version 2.x.
     V2x,
 }
 
+/// Diagnostic Device subclass and protocol combination.
 #[derive(Debug, Clone, Copy)]
 pub enum DiagnosticType {
+    /// USB 2.0 compliance test mode device.
     Usb2Compliance,
+    /// Debug target capable of exchanging debug protocol traffic.
     DebugTarget(DebugProtocol),
+    /// Trace source capable of exporting trace data.
     Trace(TraceProtocol),
+    /// Design-for-X (DFx) diagnostic device.
     Dfx(DfxProtocol),
+    /// Unrecognized diagnostic subclass and protocol pair.
     Unknown(u8, u8), // (subclass, protocol)
 }
 
+/// Protocol used by a USB debug target.
 #[derive(Debug, Clone, Copy)]
 pub enum DebugProtocol {
+    /// Vendor-defined debug protocol.
     VendorDefined,
+    /// GNU remote debug protocol.
     GnuRemoteDebug,
 }
 
+/// Protocol used by a USB trace source.
 #[derive(Debug, Clone, Copy)]
 pub enum TraceProtocol {
+    /// Vendor-defined trace protocol.
     VendorDefined,
 }
 
+/// Protocol used by a USB DFx diagnostic device.
 #[derive(Debug, Clone, Copy)]
 pub enum DfxProtocol {
+    /// Vendor-defined DFx protocol.
     VendorDefined,
 }
 
+/// Wireless Controller class subtype selected by subclass and protocol codes.
 #[derive(Debug, Clone, Copy)]
 pub enum WirelessType {
+    /// Bluetooth programming interface.
     BluetoothProgramming,
+    /// Ultra-Wideband (UWB) radio control interface.
     UwbRadioControl,
+    /// Remote Network Driver Interface Specification (RNDIS) interface.
     RemoteNdis,
+    /// Bluetooth AMP controller interface.
     BluetoothAmp,
+    /// Host-side wireless adapter interface.
     HostWireAdapter(WireAdapterInterface),
+    /// Device-side wireless adapter interface.
     DeviceWireAdapter(WireAdapterInterface),
 }
 
+/// Transport layout implemented by a wireless wire adapter.
 #[derive(Debug, Clone, Copy)]
 pub enum WireAdapterInterface {
+    /// Separate control and data channels.
     ControlData,
+    /// Isochronous data transport.
     Isochronous,
 }
 
+/// Miscellaneous class subtype selected by subclass and protocol codes.
 #[derive(Debug, Clone, Copy)]
 pub enum MiscellaneousType {
+    /// Microsoft ActiveSync device.
     ActiveSync,
+    /// Palm synchronization device.
     PalmSync,
+    /// Interface Association Descriptor grouping multiple interfaces.
     InterfaceAssociation,
+    /// Multifunction wire adapter.
     WireAdapterMultifunction,
+    /// Cable-based association model.
     CableBasedAssociation,
+    /// Remote NDIS networking interface.
     Rndis(RndisType),
+    /// USB3 Vision camera interface.
     Usb3Vision(VisionInterface),
+    /// Serial Test and Evaluation Protocol interface.
     Step(StepType),
+    /// DVB Common Interface (CI) transport.
     DvbCi(DvbInterface),
 }
 
+/// Network framing used by a Remote NDIS (RNDIS) interface.
 #[derive(Debug, Clone, Copy)]
 pub enum RndisType {
+    /// Ethernet framing.
     Ethernet,
+    /// Wi-Fi framing.
     Wifi,
+    /// WiMAX framing.
     Wimax,
+    /// Wireless WAN framing.
     Wwan,
+    /// Raw IPv4 packets.
     RawIpv4,
+    /// Raw IPv6 packets.
     RawIpv6,
+    /// GPRS cellular packet framing.
     Gprs,
 }
 
+/// USB3 Vision interface role.
 #[derive(Debug, Clone, Copy)]
 pub enum VisionInterface {
+    /// Camera control channel.
     Control,
+    /// Asynchronous event channel.
     Event,
+    /// Image streaming channel.
     Streaming,
 }
 
+/// STEP class protocol variant.
 #[derive(Debug, Clone, Copy)]
 pub enum StepType {
+    /// Standard STEP class protocol.
     Step,
+    /// Raw STEP class protocol.
     StepRaw,
 }
 
+/// DVB Common Interface role selected by protocol code.
 #[derive(Debug, Clone, Copy)]
 pub enum DvbInterface {
+    /// Command interface within an Interface Association Descriptor.
     CommandInIad,
+    /// Command interface within a standalone interface.
     CommandInInterface,
+    /// Media stream interface.
     MediaInInterface,
 }
 
+/// Application Specific class subtype.
 #[derive(Debug, Clone, Copy)]
 pub enum ApplicationType {
+    /// Device Firmware Upgrade (DFU) interface.
     DeviceFirmwareUpgrade,
+    /// IrDA bridge interface.
     IrdaBridge,
+    /// Test and measurement interface.
     TestMeasurement(TestMeasurementType),
 }
 
+/// Test and Measurement class protocol variant.
 #[derive(Debug, Clone, Copy)]
 pub enum TestMeasurementType {
+    /// Standard USBTMC protocol.
     Standard,
+    /// USBTMC protocol with USB488 subclass extensions.
     Usb488Subclass,
 }
 
 impl Class {
+    /// Maps raw USB class, subclass, and protocol codes to a [`Class`].
+    ///
+    /// Combinations not defined by the USB-IF class code table are preserved
+    /// in [`Class::Unknown`].
     pub fn from_class_and_subclass(class: u8, subclass: u8, protocol: u8) -> Self {
         match (class, subclass, protocol) {
             // Base Class 00h - Use class information in Interface Descriptors

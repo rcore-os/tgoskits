@@ -1,0 +1,3 @@
+# ArceOS peer 0 reuses the existing standalone publisher build. Its bootarg
+# selects the four-peer implementation compiled by the mesh worker.
+arceos_build_configs = ["../ivshmem-mesh/guest-build.toml"]

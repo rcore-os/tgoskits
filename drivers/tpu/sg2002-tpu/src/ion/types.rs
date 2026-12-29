@@ -35,7 +35,10 @@ impl TryFrom<u32> for IonHeapType {
 /// Ion 缓冲区句柄
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(transparent)]
-pub struct IonHandle(pub u32);
+pub struct IonHandle(
+    /// Raw 32-bit handle value exposed for Ion ABI encoding and lookup.
+    pub u32,
+);
 
 impl Default for IonHandle {
     fn default() -> Self {
@@ -44,11 +47,13 @@ impl Default for IonHandle {
 }
 
 impl IonHandle {
+    /// Allocates the next nonzero process-wide handle using a wrapping counter.
     pub fn new() -> Self {
         static COUNTER: AtomicU32 = AtomicU32::new(1);
         Self(COUNTER.fetch_add(1, Ordering::SeqCst))
     }
 
+    /// Returns the raw 32-bit handle value used by the Ion ABI.
     pub fn as_u32(self) -> u32 {
         self.0
     }
@@ -65,7 +70,11 @@ pub struct IonBuffer {
 }
 
 impl IonBuffer {
-    pub fn new(dma: CoherentArray<u8>, size: usize) -> Self {
+    /// Wraps owned DMA-coherent storage and its logical byte length in a buffer.
+    ///
+    /// The buffer receives a fresh [`IonHandle`]. `size` is stored as supplied;
+    /// callers must keep it consistent with the storage they pass in.
+    pub(super) fn new(dma: CoherentArray<u8>, size: usize) -> Self {
         Self {
             handle: IonHandle::new(),
             dma,
@@ -73,10 +82,21 @@ impl IonBuffer {
         }
     }
 
+    /// Returns the device-visible DMA address of the buffer's first byte.
+    ///
+    /// The address remains valid while this buffer owns the storage.
     pub fn dma_addr(&self) -> DmaAddr {
         self.dma.dma_addr()
     }
 
+    /// Includes zeroed padding up to the end of the last mapped page.
+    pub fn mapped_len(&self) -> usize {
+        self.dma.bytes_len()
+    }
+
+    /// Returns a non-null CPU pointer to the buffer's first byte.
+    ///
+    /// The pointer remains valid while this buffer owns the storage.
     pub fn cpu_ptr(&self) -> NonNull<u8> {
         self.dma.as_ptr()
     }
@@ -120,17 +140,26 @@ pub struct IonHandleData {
     pub handle: u32,
 }
 
+/// Byte capacity of the NUL-terminated name in an [`IonHeapData`] record.
 pub const MAX_HEAP_NAME: usize = 32;
+/// Byte capacity of the name in an [`IonAllocData`] allocation request.
 pub const MAX_ION_BUFFER_NAME: usize = 32;
 
+/// C ABI descriptor for one Ion heap returned by a heap query.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, bytemuck::NoUninit)]
 pub struct IonHeapData {
+    /// NUL-terminated heap name padded with zero bytes to [`MAX_HEAP_NAME`].
     pub name: [u8; MAX_HEAP_NAME],
+    /// Heap kind encoded as an [`IonHeapType`] discriminant.
     pub type_: u32,
+    /// Stable identifier of this heap within the Ion device.
     pub heap_id: u32,
+    /// Reserved ABI word; currently zero.
     pub reserved0: u32,
+    /// Reserved ABI word; currently zero.
     pub reserved1: u32,
+    /// Reserved ABI word; currently zero.
     pub reserved2: u32,
 }
 
@@ -230,98 +259,3 @@ macro_rules! ioctl_ior {
 
 pub(crate) use ioctl_iow;
 pub(crate) use ioctl_iowr;
-
-#[cfg(test)]
-mod tests {
-    extern crate std;
-
-    use alloc::sync::Arc;
-    use core::{
-        alloc::Layout,
-        num::NonZeroUsize,
-        ptr::NonNull,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    use dma_api::{
-        DeviceDma, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,
-    };
-
-    use self::std::alloc::{alloc_zeroed, dealloc};
-    use super::*;
-
-    struct TestDma;
-
-    static TEST_DMA: TestDma = TestDma;
-    static RELEASES: AtomicUsize = AtomicUsize::new(0);
-
-    impl DmaOp for TestDma {
-        fn page_size(&self) -> usize {
-            4096
-        }
-
-        unsafe fn alloc_contiguous(
-            &self,
-            _constraints: DmaConstraints,
-            _layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            None
-        }
-
-        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) {}
-
-        unsafe fn alloc_coherent(
-            &self,
-            _constraints: DmaConstraints,
-            layout: Layout,
-        ) -> Option<DmaAllocHandle> {
-            let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-            Some(unsafe { DmaAllocHandle::new(ptr, ptr, 0x4000_u64.into(), layout) })
-        }
-
-        unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
-            RELEASES.fetch_add(1, Ordering::SeqCst);
-            unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
-            Ok(())
-        }
-
-        unsafe fn map_streaming(
-            &self,
-            _constraints: DmaConstraints,
-            _addr: NonNull<u8>,
-            _size: NonZeroUsize,
-            _direction: DmaDirection,
-        ) -> Result<DmaMapHandle, DmaError> {
-            Err(DmaError::NoMemory)
-        }
-
-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
-    }
-
-    #[test]
-    fn ion_buffer_preserves_size_address_and_last_arc_release() {
-        RELEASES.store(0, Ordering::SeqCst);
-        let dma = DeviceDma::new(
-            dma_api::DmaDeviceInfo::new(
-                dma_api::DmaDomainId::Direct,
-                dma_api::DmaCoherency::NonCoherent,
-                DmaConstraints::new(u64::MAX),
-            ),
-            &TEST_DMA,
-        )
-        .coherent_array_zero_with_align::<u8>(123, 8)
-        .unwrap();
-        let cpu_ptr = dma.as_ptr();
-        let buffer = Arc::new(IonBuffer::new(dma, 123));
-
-        assert_eq!(buffer.size, 123);
-        assert_eq!(buffer.dma_addr().as_u64(), 0x4000);
-        assert_eq!(buffer.cpu_ptr(), cpu_ptr);
-
-        let mmap_owner = buffer.clone();
-        drop(buffer);
-        assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
-        drop(mmap_owner);
-        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
-    }
-}

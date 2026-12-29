@@ -1,6 +1,6 @@
 # cpu-audio-test - the "pyte for audio"
 
-An industrial-grade audio test carpet for StarryOS. Where `pyte` gives a headless terminal you can assert
+An industrial-grade audio test carpet for Starry. Where `pyte` gives a headless terminal you can assert
 against cell-by-cell, this gives a headless audio pipeline you can assert against **in the signal domain**:
 every cell decodes audio to in-memory PCM and checks the result against an analytically-known or golden
 reference - FFT bins, magnitudes, SNR, THD+N, PSNR, and lossless byte-exact checks - never a smoke test.
@@ -61,6 +61,9 @@ golden tsv is absent the cell **honest-skips** (prints `AUDIO_REALASSETS SKIP ..
 submodule never fails the gate - the synthetic legs always run and gate.
 
 ## Build / run
+
+Use the base rootfs's stable `main` and `community` repositories for FFmpeg. `cargo xtask`
+applies `STARRY_APK_REGION` or `STARRY_APK_MIRROR` before prebuild without changing the branch.
 
 `prebuild.sh` extracts the base Alpine rootfs, `apk add`s the `ffmpeg` runtime for the target arch via
 qemu-user, cross-compiles the four cells with a host musl-cross toolchain (the cells link only libc/libm

@@ -9,12 +9,19 @@ pub use rdrive::{DriverGeneric, IrqId, KError, PlatformDevice, ProbeError, probe
 #[doc(hidden)]
 pub use rdrive_macros::__mod_maker;
 
+/// Generates an `ax-driver` registration static in the `.driver.register`
+/// section.
+///
+/// The macro accepts the fields of rdrive's `DriverRegister` as `name: value`
+/// pairs. It creates a uniquely named module containing a static `DRIVER`
+/// value that rdrive discovers during system bring-up.
 #[macro_export]
 macro_rules! model_register {
     (
         $($i:ident : $t:expr),+,
     ) => {
         $crate::__mod_maker! {
+            /// Auto-generated driver registration module.
             pub mod some {
                 #[allow(unused_imports)]
                 use super::*;
@@ -45,10 +52,32 @@ model_register!(
 
 mod binding_info;
 mod binding_resolver;
+
 #[cfg(any(feature = "cv181x-sdhci", feature = "aic8800-wifi"))]
 mod cv181x;
+/// `dma-ranges` window composition for the two requesters that own it.
+///
+/// The VirtIO MMIO binder and the PCI requester path are the only callers of the
+/// composition, and the crate tests drive both, so the module exists exactly where
+/// one of them does. The DMA parent-chain walk it shares with the coherency reader
+/// lives in [`binding_resolver`], which the coherency consumers already compile.
+#[cfg(any(
+    test,
+    all(feature = "net", feature = "pci"),
+    feature = "ahci",
+    feature = "arm-smmu-v3",
+    feature = "intel-hda",
+    feature = "intel-net",
+    feature = "nvme",
+    feature = "realtek-rtl8125",
+    feature = "virtio-blk",
+    feature = "xhci-pci",
+))]
+mod dma_windows;
+/// Host driver discovery and binding error types.
 pub mod error;
 mod irq_binding;
+/// Physical MMIO mapping helpers used by host drivers.
 pub mod mmio;
 #[cfg(any(
     feature = "block",
@@ -73,37 +102,51 @@ pub mod audio;
 #[cfg(feature = "block")]
 pub mod block;
 #[cfg(feature = "display")]
+/// Display controller discovery and transport registration.
 pub mod display;
 #[cfg(feature = "input")]
+/// Input device discovery and transport registration.
 pub mod input;
 #[cfg(feature = "net")]
+/// Network controller discovery and transport registration.
 pub mod net;
 #[cfg(feature = "vsock")]
+/// Virtio socket device discovery and transport registration.
 pub mod vsock;
 
 #[cfg(feature = "jpeg")]
 pub mod jpeg;
 #[cfg(feature = "pci")]
+/// PCI endpoint discovery, ECAM registration, and interrupt binding.
 pub mod pci;
+pub mod platform_dma;
 #[cfg(feature = "pwm")]
+/// PWM controller discovery and registration.
 pub mod pwm;
 #[cfg(feature = "rga")]
+/// Rockchip RGA device discovery and registration.
 pub mod rga;
 #[cfg(feature = "rknpu")]
+/// Rockchip NPU device discovery and request submission.
 pub mod rknpu;
 #[cfg(feature = "serial")]
+/// Serial controller discovery and port registration.
 pub mod serial;
 #[cfg(any(
     feature = "rockchip-soc",
     feature = "rockchip-pm",
     feature = "starfive-soc"
 ))]
+/// SoC-specific platform helpers for Rockchip and StarFive integrations.
 pub mod soc;
 #[cfg(feature = "rtc")]
+/// Real-time clock discovery and registration.
 pub mod time;
 #[cfg(feature = "usb")]
+/// USB host controller discovery, registration, and IRQ handling.
 pub mod usb;
 #[cfg(virtio_dev)]
+/// Virtio MMIO transport discovery and device registration.
 pub mod virtio;
 
 #[cfg(feature = "pci")]
@@ -117,32 +160,6 @@ pub use binding_resolver::{
 };
 pub use error::{Error, Result};
 pub use irq_binding::IrqBindingLease;
-
-/// Resolves a portable device's DMA metadata to the ArceOS-owned backend.
-///
-/// Block runtimes must retain the bound backend when they allocate I/O
-/// buffers; rebuilding a direct capability from translated metadata would
-/// hand a physical address to an IOMMU-managed PCI device.
-pub fn dma_device_for_info(
-    info: dma_api::DmaDeviceInfo,
-) -> core::result::Result<dma_api::DeviceDma, dma_api::DmaError> {
-    match info.domain() {
-        dma_api::DmaDomainId::Direct => Ok(axklib::dma::device(info)),
-        dma_api::DmaDomainId::Translated(_) => {
-            #[cfg(feature = "arm-smmu-v3")]
-            {
-                pci::dma_for_info(info)
-            }
-            #[cfg(not(feature = "arm-smmu-v3"))]
-            {
-                Err(dma_api::DmaError::DomainMismatch {
-                    requested: info.domain(),
-                    backend: dma_api::DmaDomainId::Direct,
-                })
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]

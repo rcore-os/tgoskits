@@ -63,8 +63,12 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mut resources = Vec::new();
     for reg in info.node.regs() {
         let start_raw = reg.address as usize;
-        let size_raw = reg.size.unwrap_or(0x1000) as usize;
-        let (start, size, offset) = page_aligned_region(start_raw, size_raw);
+        let size_raw = reg
+            .size
+            .ok_or_else(|| OnProbeError::other("missing RGA window size"))?
+            as usize;
+        let (start, size, offset) = page_aligned_region(start_raw, size_raw)
+            .ok_or_else(|| OnProbeError::other("invalid RGA window"))?;
         // SAFETY: `start`/`size` are a page-aligned MMIO window from the FDT `reg`; iomap maps it and `offset` is within it.
         let base = unsafe { iomap(start, size)?.add(offset) };
         resources.push(RgaCoreResource {
@@ -75,12 +79,12 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         });
     }
 
-    let dma = axklib::dma::device(dma_api::DmaDeviceInfo::new(
-        dma_api::DmaDomainId::Direct,
-        crate::binding_resolver::dma_coherency_from_fdt(&info),
-        dma_api::DmaConstraints::new(u32::MAX as u64),
-    ));
-    let rga = RockchipRga::new(&resources, dma);
+    let dma = crate::platform_dma::fdt_direct_dma(&info)?
+        .ok_or_else(|| OnProbeError::other("no verified RK3588 DMA window"))?;
+    // SAFETY: these powered, clocked MMIO windows are registered once for
+    // this FDT node. The platform mapping, clocks and direct DMA are retained.
+    let rga = unsafe { RockchipRga::new(&resources, dma) }
+        .map_err(|_| OnProbeError::other("invalid RGA resources"))?;
     let core_count = rga.core_count();
     let version = rga.cores().first().map(|c| c.version());
     plat_dev.register(rga);
@@ -163,10 +167,15 @@ fn detect_core_config(info: &FdtInfo<'_>) -> Option<RgaCoreConfig> {
     None
 }
 
-fn page_aligned_region(start_raw: usize, size_raw: usize) -> (usize, usize, usize) {
+fn page_aligned_region(start_raw: usize, size_raw: usize) -> Option<(usize, usize, usize)> {
+    if size_raw == 0 {
+        return None;
+    }
     let page_size = 0x1000;
     let start = start_raw & !(page_size - 1);
     let offset = start_raw - start;
-    let end = (start_raw + size_raw + page_size - 1) & !(page_size - 1);
-    (start, end - start, offset)
+    let end = start_raw
+        .checked_add(size_raw)?
+        .checked_next_multiple_of(page_size)?;
+    Some((start, end - start, offset))
 }

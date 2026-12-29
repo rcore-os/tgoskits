@@ -4,9 +4,15 @@ use alloc::vec;
 
 use usb_if::err::USBError;
 
+/// Base wire length in bytes of the UVC 1.1 VS Probe/Commit control structure.
 pub const STREAM_CONTROL_LEN: usize = 26;
+/// Maximum wire length in bytes of the UVC 1.5 VS Probe/Commit control structure.
 pub const STREAM_CONTROL_MAX_LEN: usize = 48;
 
+/// Returns the Probe/Commit control length in bytes for a BCD UVC version.
+///
+/// Versions below 1.10 use 26 bytes, versions from 1.10 through 1.49 use 34
+/// bytes, and version 1.50 and later use 48 bytes.
 pub const fn stream_control_len(uvc_version: u16) -> usize {
     if uvc_version < 0x0110 {
         26
@@ -17,25 +23,46 @@ pub const fn stream_control_len(uvc_version: u16) -> usize {
     }
 }
 
+/// UVC VideoStreaming Probe/Commit control payload.
+///
+/// Fields are serialized as little-endian values. The trailing `extension`
+/// bytes preserve version-specific fields for UVC 1.1 and 1.5 devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamControl {
+    /// Negotiation hint mask (`bmHint`); bit 0 requests a fixed frame interval.
     pub hint: u16,
+    /// One-based format descriptor index (`bFormatIndex`) to stream.
     pub format_index: u8,
+    /// One-based frame descriptor index (`bFrameIndex`) to stream.
     pub frame_index: u8,
+    /// Requested frame interval (`dwFrameInterval`) in 100 ns units.
     pub frame_interval: u32,
+    /// Requested key-frame rate (`wKeyFrameRate`); zero lets the device choose.
     pub key_frame_rate: u16,
+    /// Requested P-frame rate (`wPFrameRate`); zero lets the device choose.
     pub p_frame_rate: u16,
+    /// Device-specific compression quality (`wCompQuality`); zero uses the default.
     pub comp_quality: u16,
+    /// Device-specific compression window size (`wCompWindowSize`); zero uses the default.
     pub comp_window_size: u16,
+    /// Requested pipeline delay (`wDelay`) in milliseconds; zero uses the default.
     pub delay: u16,
+    /// Maximum bytes required for one video frame (`dwMaxVideoFrameSize`).
     pub max_video_frame_size: u32,
+    /// Maximum payload bytes per USB transfer (`dwMaxPayloadTransferSize`).
     pub max_payload_transfer_size: u32,
     /// Opaque version-specific fields returned by the device.
     pub extension: [u8; STREAM_CONTROL_MAX_LEN - STREAM_CONTROL_LEN],
+    /// Serialized control length in bytes: 26, 34, or 48.
     pub wire_len: usize,
 }
 
 impl StreamControl {
+    /// Serializes this control structure into little-endian wire bytes.
+    ///
+    /// Only `wire_len` bytes are emitted, including version-specific extension
+    /// bytes. Returns [`USBError::InvalidParameter`] when `wire_len` is not 26,
+    /// 34, or 48.
     pub fn to_bytes(&self) -> Result<alloc::vec::Vec<u8>, USBError> {
         if !matches!(self.wire_len, 26 | 34 | 48) {
             return Err(USBError::InvalidParameter);
@@ -57,6 +84,11 @@ impl StreamControl {
         Ok(data)
     }
 
+    /// Parses a little-endian Probe/Commit control payload.
+    ///
+    /// Accepts 26, 34, or 48 bytes and returns [`USBError::InvalidParameter`]
+    /// for any other length. Bytes beyond the fixed 26-byte prefix are copied
+    /// into `extension`, and `wire_len` records the input length.
     pub fn parse(data: &[u8]) -> Result<Self, USBError> {
         if !matches!(data.len(), 26 | 34 | 48) {
             return Err(USBError::InvalidParameter);

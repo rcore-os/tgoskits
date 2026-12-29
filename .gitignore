@@ -71,7 +71,7 @@ __pycache__/
 .image.toml
 coverage/
 third_party/
-os/StarryOS-REF
+os/Starry-REF
 .DS_Store
 *.tmp
 *.swp
@@ -85,3 +85,12 @@ loongarch64-axvisor-guest-tests.md
 /logs/offline-monitor/
 /images/linux-qemu/
 offline-monitor-analysis*.html
+
+/.tgos/studio/
+
+/.tgos/runs/
+/.tgos/experiments/
+/.tgos/plans/
+/tools/hardware-kit/web/test-results/
+
+apps/arceos/component-bench/module/target/

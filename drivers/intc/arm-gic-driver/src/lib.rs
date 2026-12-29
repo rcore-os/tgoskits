@@ -20,6 +20,10 @@
 
 mod arch;
 pub(crate) mod define;
+mod documented_fields;
+pub(crate) use documented_fields::documented_bitfields;
+/// GICv3 system-register definitions, including CPU-interface and
+/// hypervisor-interface registers.
 pub mod sys_reg;
 
 #[cfg(test)]

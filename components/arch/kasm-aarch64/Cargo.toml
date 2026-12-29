@@ -1,0 +1,19 @@
+[package]
+name = "kasm-aarch64"
+authors.workspace = true
+categories.workspace = true
+description = "AArch64-specific assembly macros for kernel development."
+edition.workspace = true
+keywords.workspace = true
+license.workspace = true
+repository.workspace = true
+version = "0.2.3"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
+syn = { workspace = true, features = ["extra-traits", "full"] }
+darling.workspace = true

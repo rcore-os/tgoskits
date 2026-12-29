@@ -250,11 +250,17 @@ pub enum MsgType {
 /// Holds the message header, TX payload, and a pre-allocated RX buffer.
 /// A unique token is assigned on creation and released on drop.
 pub struct Xfer {
+    /// Monotonic internal transfer identifier used for transport correlation.
     pub transfer_id: i32,
+    /// SCMI message header containing protocol, message ID, and sequence token.
     pub hdr: MsgHeader,
+    /// Outbound payload bytes following the message header.
     pub tx: Vec<u8>,
+    /// Pre-allocated receive buffer for the response payload.
     pub rx: Vec<u8>,
+    /// In-flight marker used by transport or completion tracking.
     pub pending: bool,
+    /// Current send and response completion state.
     pub status: XferStatus,
 }
 
@@ -287,6 +293,7 @@ impl Xfer {
         }
     }
 
+    /// Returns the 16-bit sequence token assigned to this transfer.
     pub fn token(&self) -> u16 {
         self.hdr.seq
     }

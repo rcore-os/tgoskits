@@ -14,8 +14,8 @@ version = "0.9.1"
 [dependencies]
 async-trait = "0.1"
 rdif-def = { workspace = true}
-thiserror = {version = "2", default-features = false}
-paste = "1"
+thiserror.workspace = true
+paste.workspace = true
 
 [dev-dependencies]
-tokio = {version = "1", features = ["full"]}
+tokio = { workspace = true, features = ["full"] }

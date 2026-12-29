@@ -52,22 +52,27 @@ pub struct FXmacIrqStatus {
 }
 
 impl FXmacIrqStatus {
+    /// Wraps the raw interrupt-status register value without masking bits.
     pub const fn from_raw(raw: u32) -> Self {
         Self { raw }
     }
 
+    /// Returns the raw interrupt-status bits carried by this snapshot.
     pub const fn raw(self) -> u32 {
         self.raw
     }
 
+    /// Returns `true` when no interrupt-status bit is set.
     pub const fn is_empty(self) -> bool {
         self.raw == 0
     }
 
+    /// Returns `true` when a TX completion, TX error, or TX-used bit is set.
     pub const fn tx_ready(self) -> bool {
         (self.raw & (FXMAC_IXR_TXCOMPL_MASK | FXMAC_IXR_TX_ERR_MASK | FXMAC_IXR_TXUSED_MASK)) != 0
     }
 
+    /// Returns `true` when an RX completion or RX error bit is set.
     pub const fn rx_ready(self) -> bool {
         (self.raw & (FXMAC_IXR_RXCOMPL_MASK | FXMAC_IXR_RX_ERR_MASK)) != 0
     }
@@ -139,6 +144,9 @@ pub struct FxmacHardwareConfig {
 }
 
 impl FxmacHardwareConfig {
+    /// Creates a hardware configuration from the peripheral clock frequency.
+    ///
+    /// The clock frequency is expressed in hertz and must be non-zero.
     pub const fn new(peripheral_clock_hz: core::num::NonZeroU32) -> Self {
         Self {
             peripheral_clock_hz,
@@ -223,27 +231,55 @@ pub(crate) fn write_reg<T>(dst: *mut T, value: T) {
     unsafe { core::ptr::write_volatile(dst, value) }
 }
 
+/// Errors returned while constructing and initializing an FXMAC controller.
 #[derive(Debug, thiserror::Error)]
 pub enum FxmacInitError {
+    /// DMA allocation for the controller's interface buffers failed.
     #[error(transparent)]
-    Dma(#[from] DmaError),
+    Dma(
+        /// Underlying DMA API error.
+        #[from]
+        DmaError,
+    ),
+    /// The supplied MMIO aperture is smaller than the controller requires.
     #[error("FXMAC MMIO aperture is too small: {actual:#x} < {required:#x}")]
-    MmioTooSmall { actual: usize, required: usize },
+    MmioTooSmall {
+        /// Aperture size supplied by the caller, in bytes.
+        actual: usize,
+        /// Minimum aperture size required by the controller, in bytes.
+        required: usize,
+    },
+    /// A controller initialization step returned a nonzero status.
     #[error("FXMAC initialization failed during {stage} with status {status}")]
-    Hardware { stage: FxmacInitStage, status: u32 },
+    Hardware {
+        /// Initialization stage that reported the failure.
+        stage: FxmacInitStage,
+        /// Raw nonzero status returned by the failing stage.
+        status: u32,
+    },
+    /// Allocating an RX descriptor returned a null pointer.
     #[error("FXMAC RX descriptor allocation returned a null descriptor")]
     NullRxDescriptor,
 }
 
+/// Initialization stage associated with a hardware-status failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FxmacInitStage {
+    /// Programming the controller's primary MAC address.
     ProgramMacAddress,
+    /// Initializing and configuring the PHY.
     InitializePhy,
+    /// Creating the receive buffer-descriptor ring metadata.
     CreateRxRing,
+    /// Populating all receive descriptors from the template descriptor.
     CloneRxRing,
+    /// Creating the transmit buffer-descriptor ring metadata.
     CreateTxRing,
+    /// Populating all transmit descriptors from the template descriptor.
     CloneTxRing,
+    /// Allocating one receive descriptor for packet-buffer attachment.
     AllocateRxDescriptor,
+    /// Publishing one receive descriptor to hardware.
     SubmitRxDescriptor,
 }
 
@@ -472,6 +508,7 @@ impl FXmac {
         self.lwipport.hwaddr
     }
 
+    /// Returns `true` when the cached controller link status is up.
     pub fn is_link_up(&self) -> bool {
         self.link_status == FXMAC_LINKUP
     }

@@ -3,6 +3,7 @@ use super::*;
 /// R1: Standard response — contains status bits
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct R1Response {
+    /// Raw native R1 status word, or the SPI response byte in the low bits.
     pub raw: u32,
 }
 
@@ -149,14 +150,24 @@ impl R1Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CardState {
+    /// Card is in the idle state.
     Idle,
+    /// Card is ready for identification/operation.
     Ready,
+    /// Card is receiving or processing identification data.
     Identification,
+    /// Card is in the standby state.
     Standby,
+    /// Card is in the transfer state.
     Transfer,
+    /// Card is sending data to the host.
     SendingData,
+    /// Card is receiving data from the host.
     ReceiveData,
+    /// Card is programming internal storage.
     Programming,
+    /// Card is disconnected from the bus.
     Disconnect,
-    Reserved(u8),
+    /// Card reported a reserved state encoding.
+    Reserved(#[doc = "Raw reserved state value from the response."] u8),
 }

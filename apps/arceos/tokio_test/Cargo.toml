@@ -12,4 +12,4 @@ arceos = ["dep:ax-std", "ax-std/arceos"]
 
 [dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }
-tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }

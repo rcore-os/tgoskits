@@ -1,0 +1,103 @@
+schema_version = 1
+run_order = ["x86-q35", "x86-q35-hda-duplex", "virtio-snd-x86_64", "aarch64-virtio-sound", "riscv-aia", "riscv-plic"]
+
+[execution]
+batch_env = "AX_DRIVERS_BATCH"
+members_env = "AX_DRIVERS_CASES"
+completion = "DRIVERS_BATCH_OK batch={batch} selection={selection}"
+feature_scope = "selected"
+
+[batches.x86-q35]
+package = "arceos-driver-tests"
+image = "freestanding"
+mode = "normal"
+arch = "x86_64"
+build_config = "build-x86_64-unknown-none.toml"
+qemu_config = "qemu-x86_64.toml"
+features = ["ax-std"]
+
+[[batches.x86-q35.tests]]
+id = "acpica-interpreter"
+name = "ACPICA解释、通知与退出同步"
+entry = "crate::acpica::run"
+features = ["acpica"]
+
+[[batches.x86-q35.tests]]
+id = "intel-hda"
+name = "Intel HDA播放、真实INTx、排空与输出波形"
+entry = "crate::intel_hda::run"
+features = ["intel-hda"]
+pcm_waveform = true
+
+[batches.x86-q35-hda-duplex]
+package = "arceos-driver-tests"
+image = "freestanding"
+mode = "normal"
+arch = "x86_64"
+build_config = "build-x86_64-unknown-none.toml"
+qemu_config = "qemu-x86_64-hda-duplex.toml"
+features = ["ax-std"]
+
+[[batches.x86-q35-hda-duplex.tests]]
+id = "hda-duplex"
+name = "Intel HDA双工中断、捕获、独立停止与重开"
+entry = "crate::intel_hda::run_duplex"
+features = ["intel-hda"]
+
+[batches.virtio-snd-x86_64]
+package = "arceos-driver-tests"
+image = "freestanding"
+mode = "normal"
+arch = "x86_64"
+build_config = "build-x86_64-unknown-none.toml"
+qemu_config = "qemu-x86_64-virtio-snd.toml"
+features = ["ax-std"]
+
+[[batches.virtio-snd-x86_64.tests]]
+id = "virtio-snd"
+name = "VirtIO Sound四流共享队列中断与隔离停止"
+entry = "crate::virtio_snd::run"
+features = ["virtio-snd"]
+
+[batches.aarch64-virtio-sound]
+package = "arceos-driver-tests"
+image = "freestanding"
+mode = "normal"
+arch = "aarch64"
+build_config = "build-aarch64-unknown-none-softfloat.toml"
+qemu_config = "qemu-aarch64-virtio-snd.toml"
+features = ["ax-std"]
+
+[[batches.aarch64-virtio-sound.tests]]
+id = "virtio-snd-aarch64"
+name = "VirtIO Sound四流共享队列中断与隔离停止"
+entry = "crate::virtio_snd::run"
+features = ["virtio-snd"]
+
+[batches.riscv-aia]
+package = "arceos-driver-tests"
+image = "freestanding"
+mode = "normal"
+arch = "riscv64"
+build_config = "build-riscv64gc-unknown-none-elf.toml"
+qemu_config = "qemu-riscv64.toml"
+features = ["ax-std"]
+
+[[batches.riscv-aia.tests]]
+id = "aplic"
+name = "APLIC延期完成与来源退休"
+entry = "crate::aplic::run"
+
+[batches.riscv-plic]
+package = "arceos-driver-tests"
+image = "freestanding"
+mode = "normal"
+arch = "riscv64"
+build_config = "build-riscv64gc-unknown-none-elf.toml"
+qemu_config = "qemu-riscv64-plic.toml"
+features = ["ax-std", "plic-retirement"]
+
+[[batches.riscv-plic.tests]]
+id = "plic-ownership"
+name = "PLIC宿主线路与客户机批量申请"
+entry = "crate::plic::run"

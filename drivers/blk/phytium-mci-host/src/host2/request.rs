@@ -1,5 +1,6 @@
 use super::*;
 
+/// Borrowed-buffer DMA data request tied to the caller's buffer lifetime.
 pub struct DataRequest<'a> {
     pub(super) id: RequestId,
     pub(super) request: Option<BlockRequest>,
@@ -7,6 +8,7 @@ pub struct DataRequest<'a> {
     pub(super) _buffer: PhantomData<&'a [u8]>,
 }
 
+/// Pending command or data transaction with one-shot completion tracking.
 pub struct TransactionRequest<'a> {
     pub(super) owner: usize,
     pub(super) id: u64,

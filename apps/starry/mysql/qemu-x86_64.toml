@@ -13,7 +13,7 @@ args = [
     "-netdev",
     "user,id=net0",
 ]
-# StarryOS PIE images require the UEFI handoff; direct ELF loading requires a PVH note.
+# Starry PIE images require the UEFI handoff; direct ELF loading requires a PVH note.
 uefi = true
 to_bin = true
 fail_regex = [
@@ -25,6 +25,6 @@ fail_regex = [
 timeout = 2400
 
 [[shell_check_steps]]
-shell_prefix = "root@starry:"
+shell_prefix = "# "
 shell_cmd = "/usr/bin/mysql-test.sh"
 success_regex = ["(?m)^MYSQL_TEST_PASSED\\s*$"]

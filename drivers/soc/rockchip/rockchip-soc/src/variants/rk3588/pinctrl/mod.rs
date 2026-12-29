@@ -12,6 +12,10 @@ mod reg;
 
 use reg::*;
 
+/// RK3588 pin controller backed by its IOC mapping and five GPIO bank MMIO regions.
+///
+/// The mappings must remain valid for the controller's lifetime, and callers
+/// must synchronize concurrent register access.
 pub struct PinCtrl {
     /// Pinctrl 驱动（引脚功能配置）
     pinctrl: PinctrlReg,
@@ -94,6 +98,9 @@ impl PinCtrl {
         Ok(())
     }
 
+    /// Applies multiplexing, pull, and optional drive-strength settings.
+    ///
+    /// A later failure does not roll back earlier register writes.
     pub fn set_config(&mut self, config: PinConfig) -> PinctrlResult<()> {
         debug!("set_config: {:?}", config);
         self.set_mux(&config)?;
@@ -106,14 +113,21 @@ impl PinCtrl {
         Ok(())
     }
 
+    /// Sets the internal pull mode for `pin`.
+    ///
+    /// `BusHold` and `PullPinDefault` are rejected with `InvalidConfig`.
     pub fn set_pull(&mut self, pin: PinId, pull: crate::Pull) -> PinctrlResult<()> {
         self.pinctrl.set_pull(pin, pull)
     }
 
+    /// Writes the low four bits of `drive` into the pin's drive-strength field.
     pub fn set_drive(&mut self, pin: PinId, drive: u32) -> PinctrlResult<()> {
         self.pinctrl.set_drive(pin, drive)
     }
 
+    /// Reads the current mux, pull, and drive-strength settings for `pin`.
+    ///
+    /// The returned `drive` field is always `Some`.
     pub fn get_config(&self, pin: PinId) -> PinctrlResult<PinConfig> {
         // 获取 IomuxReg（组内偏移）
         let iomux_reg = self.bank(pin).iomux[pin.pin_in_bank() as usize / 8];
@@ -132,10 +146,12 @@ impl PinCtrl {
         })
     }
 
+    /// Reads the GPIO direction of `pin`, including its output latch when configured as output.
     pub fn gpio_direction(&self, pin: PinId) -> PinctrlResult<GpioDirection> {
         self.bank(pin).get_direction(pin)
     }
 
+    /// Changes the GPIO direction of `pin`, driving the initial level before enabling an output.
     pub fn set_gpio_direction(&self, pin: PinId, direction: GpioDirection) -> PinctrlResult<()> {
         self.bank(pin).set_direction(pin, direction)
     }

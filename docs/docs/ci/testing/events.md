@@ -9,7 +9,7 @@ sidebar_label: "事件与调度"
 
 ## 1. 仓库事件
 
-`on` 先按事件和路径过滤，`plan_ci.if` 再按 PR 来源决定是否启动规划 job。后者是 job 级条件，而不是占用 runner 后才执行的 Shell 判断。
+`on` 先按事件和路径过滤。主 CI 对同仓和跨仓拉取请求都执行规划，只有同仓请求会尝试复用推送检查。
 
 ### 1.1 触发过滤
 
@@ -19,18 +19,16 @@ sidebar_label: "事件与调度"
 | --- | --- | --- |
 | `push` | 排除 Markdown、RST、AsciiDoc 及配置列出的文档目录 | 普通分支按完整 topic 差异规划；`dev`、`main` 和 tag 保留完整矩阵，基线不可验证时也回退全量 |
 | 同仓 `pull_request` | 只包含声明的源码、配置和测试路径，最后排除 Markdown | 先尝试复用同 SHA push，无法复用时按 PR diff 规划 |
-| 跨仓 `pull_request` | 可能产生工作流记录 | `plan_ci` 在 runner 分配前跳过，下游矩阵不执行 |
+| 跨仓 `pull_request` | 与同仓拉取请求一致 | 直接按拉取请求差异规划，不查询主仓同名分支的推送 |
 | `workflow_dispatch` | 不受 push/PR 路径过滤限制 | 允许指定 `since_sha`，矩阵仍为完整选择 |
 
 PR 路径是允许列表，不等价于“所有非文档文件”。例如仅修改 Markdown 不会触发主 CI，但显式手动运行仍可执行。命令级增量范围与矩阵选择的区别见[检查规划](planning.md)。
 
-### 1.2 fork 的执行归属
+### 1.2 跨仓拉取请求的执行归属
 
-`plan_ci.if` 比较 `github.event.pull_request.head.repo.full_name` 与 `github.repository`。外部 fork 向主仓提 PR 时，两者不同，主仓不启动规划 runner，也不将测试转到主仓的 GitHub-hosted runner。
+主仓的 `plan_ci` 负责规划跨仓拉取请求的检查。来源仓库自己的推送检查独立运行，两者不共享并发组。
 
-贡献者向 fork 分支 push 后，由 fork 仓库自己的 `ci.yml` 执行。普通外部 fork 的 owner 不满足组织 profile 的限制，QCS 检查在该 fork 上下文中回退到 GitHub-hosted，组织专用板卡和 KVM 检查不启用。贡献者需要自行启用 Actions 并准备矩阵依赖的容器；主仓不会自动跨仓触发、配置或接管这些任务。
-
-`reusable-check-matrix.yml` 的 `run.if` 独立拒绝跨仓 PR，防止调用方仅修改矩阵绕过来源检查。该执行器同时保留 push、手动、同仓 PR 和 Starry Apps 所需的定时入口。
+`reusable-check-matrix.yml` 的 `runs-on` 默认将跨仓任务分配到 `ubuntu-latest`。在 `rcore-os/tgoskits` 中，来源仓库明确、允许跨仓运行、同时带有 `self-hosted` 和 `board` 标签且不需要无线网络密钥的矩阵项可以使用指定板卡运行器。
 
 ### 1.3 信任边界
 
@@ -61,22 +59,16 @@ PR 事件有时早于对应 push 记录可见，因此去重步骤最多查询�
 
 PR 不会为了去重取消当前 SHA 的 push，避免把正常验证显示成 cancelled。`test_ci_routing.py` 的 `DuplicateEventRoutingTests` 覆盖 API 查询失败、Plan-only push、被取消的 push 和同 SHA 实际矩阵存在等边界。
 
-## 3. 队列与清理
+## 3. 队列与取消
 
-workflow 层并发、matrix 层并发和机器可用容量是三个不同限制。`concurrency` 管理同一组的 run；`max-parallel` 管理矩阵行；runner 标签和在线状态决定任务何时真正开始。
+`ci.yml` 顶层的 `concurrency` 决定哪些工作流需要排队或相互替换。矩阵的 `max-parallel` 限制单次运行的并行任务数，运行器的标签和可用容量决定任务何时开始。
 
 ### 3.1 主分支保留规则
 
-`main` 和 `dev` 的非 PR run 使用按 ref 分开的固定 concurrency group，并声明 `queue: max`，保留各次提交顺序执行。两个分支不共用同一条 workflow 队列，但仍可能竞争相同的自托管机器。
+`github.ref` 为 `refs/heads/main` 或 `refs/heads/dev` 时，推送和手动运行沿用各分支原有的并发组。两个分支分别使用 `queue: max` 排队，关闭 `cancel-in-progress`。同一分支的新提交不会主动取消旧提交。
 
-PR 和普通分支的 run 使用带 `github.run_id` 的组名，不进入主分支队列。不能为了减少排队直接统一启用 `cancel-in-progress`，否则会改变主分支每个提交都保留 CI 的规则。
+### 3.2 拉取请求和普通分支
 
-### 3.2 复用规划 runner
+其他运行按工作流、事件和完整引用分组。同仓和跨仓拉取请求的 `github.ref` 都包含拉取请求编号，例如 `refs/pull/123/merge`。即使目标分支是 `dev`，该请求也有自己的并发组。普通分支上的推送和手动运行属于不同组。
 
-`Cancel older queued or running runs` 已在 `plan_ci` 中，并位于 checkout 之前。不再使用独立的 `ci-pr-cleanup.yml` 或单独的 `pull_request_target` 清理 runner。
-
-清理步骤查询 queued、in-progress、waiting 和 requested 的旧记录，按 `run_number` 排除当前及更新的 run。同仓 PR 只取消同一 PR 的旧 PR run；缺失 PR 关联时使用 head repository ID 和 head branch 匹配。普通分支的非 PR 事件按相同分支和事件筛选，`main`、`dev` 的非 PR run 不进入清理。
-
-即使当前 PR 已通过 `should_run=false` 复用 push，清理仍会执行。旧 run 先收到普通 cancel，复查尚未结束时再 force-cancel；查询和取消失败会打印 warning，不把基础设施查询故障隐藏成测试成功。
-
-清理复用已有 runner，代价是要等 `plan_ci` 获得执行机会；它不是独立的即时取消服务。当前设计避免为每次内部 PR 再启动一个清理 job，仍保留旧任务回收和主分支提交完整验证。
+当新事件通过路径过滤并进入调度时，`queue: single` 只保留同组最新的待执行项，`cancel-in-progress: true` 取消同组正在运行的旧任务。GitHub 在分配规划任务的运行器之前处理并发，`plan_ci` 只需读取推送检查状态，无需申请取消权限。

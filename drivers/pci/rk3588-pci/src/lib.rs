@@ -1,4 +1,9 @@
 #![no_std]
+//! Rockchip RK3588 DesignWare PCIe host controller support.
+//!
+//! The driver preserves firmware-trained links when possible, manages PERST
+//! timing through a platform callback, and programs downstream memory and
+//! configuration windows through the controller's outbound iATU.
 
 use core::{any::Any, mem::size_of};
 
@@ -66,25 +71,36 @@ const PCIE_LINK_STABLE_WAIT_MS: u64 = 50;
 const RK3588_PCIE_PERST_INACTIVE_MS: u64 = 200;
 const CFG_ATU_REGION: u8 = 0;
 
+/// First outbound iATU region available for memory windows after config region 0.
 pub const MEM_ATU_FIRST_REGION: u8 = 1;
 
+/// Platform busy-wait timing required during link training and reset sequencing.
 pub trait Delay {
+    /// Waits for at least `us` microseconds.
     fn delay_us(&self, us: u64);
+    /// Waits for at least `ms` milliseconds.
     fn delay_ms(&self, ms: u64);
 }
 
+/// Platform control for the PCIe endpoint reset (`PERST#`) signal.
 pub trait ResetControl {
+    /// Asserts PERST# to hold downstream endpoints in reset.
     fn assert_perst(&mut self);
+    /// Deasserts PERST# to release downstream endpoints from reset.
     fn deassert_perst(&mut self);
 }
 
+/// Register layout used to access RK3588 outbound iATU regions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IatuMode {
+    /// Dedicated register banks for each iATU region.
     Unroll,
+    /// Indirect viewport register bank selected by region index.
     Viewport,
 }
 
 impl IatuMode {
+    /// Returns the stable lowercase name for logging (`"unroll"` or `"viewport"`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unroll => "unroll",
@@ -93,49 +109,82 @@ impl IatuMode {
     }
 }
 
+/// Board and firmware configuration for one RK3588 PCIe host instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostConfig {
+    /// Physical base address of the RK3588 APB/client register block.
     pub apb_phys: u64,
+    /// Physical base address of the config-space MMIO window.
     pub cfg_phys: u64,
+    /// Size of the config-space MMIO window in bytes.
     pub cfg_size: usize,
+    /// Physical bus number mapped to logical root bus 0.
     pub bus_base: u8,
+    /// Highest logical bus number reachable behind the root port.
     pub logical_bus_end: u8,
+    /// iATU register layout selected by the integration.
     pub iatu_mode: IatuMode,
 }
 
+/// Link-state snapshot and training mode reported by [`Rk3588PcieHost::init`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkReport {
+    /// Whether the PCIe link is currently up.
     pub link_up: bool,
+    /// True when a firmware-trained link was preserved without resetting it.
     pub firmware_trained: bool,
+    /// Raw LTSSM status register value from the APB block.
     pub ltssm_status: u32,
+    /// Raw port DEBUG1 register value from the DBI window.
     pub debug1: u32,
+    /// iATU mode used by this host.
     pub iatu_mode: IatuMode,
 }
 
+/// Outbound iATU translation window from CPU addresses to PCI bus addresses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutboundWindow {
+    /// CPU-side base address of the window.
     pub cpu_base: u64,
+    /// PCI-side target base address.
     pub pci_base: u64,
+    /// Window size in bytes.
     pub size: u64,
 }
 
+/// Configuration identity of the direct downstream PCIe endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EndpointInfo {
+    /// PCI address of the probed endpoint.
     pub address: PciAddress,
+    /// PCI vendor identifier.
     pub vendor_id: u16,
+    /// PCI device identifier.
     pub device_id: u16,
+    /// PCI revision identifier.
     pub revision_id: u8,
+    /// PCI base class code.
     pub base_class: u8,
+    /// PCI subclass code.
     pub sub_class: u8,
+    /// PCI programming-interface byte.
     pub prog_if: u8,
 }
 
+/// PCIe host programming errors.
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 pub enum Error {
+    /// The requested CPU window overflows the 64-bit address space.
     #[error("invalid outbound iATU window cpu={cpu_base:#x} size={size:#x}")]
-    InvalidOutboundWindow { cpu_base: u64, size: u64 },
+    InvalidOutboundWindow {
+        /// CPU-side base address that overflowed when the window end was computed.
+        cpu_base: u64,
+        /// Requested window size in bytes.
+        size: u64,
+    },
 }
 
+/// RK3588 PCIe host controller and outbound iATU manager.
 pub struct Rk3588PcieHost {
     apb: MmioRaw,
     dbi: MmioRaw,
@@ -150,6 +199,9 @@ pub struct Rk3588PcieHost {
 }
 
 impl Rk3588PcieHost {
+    /// Wraps already-mapped APB, DBI, and config-space windows.
+    ///
+    /// No hardware registers are modified until [`Self::init`] runs.
     pub fn new(apb: MmioRaw, dbi: MmioRaw, cfg: MmioRaw, config: HostConfig) -> Self {
         Self {
             apb,
@@ -165,6 +217,12 @@ impl Rk3588PcieHost {
         }
     }
 
+    /// Initializes the root complex and brings up the PCIe link.
+    ///
+    /// Preserves an already active firmware-trained link. Otherwise asserts
+    /// optional PERST control, trains the link through the Rockchip reset
+    /// sequence, waits for link-up, and probes the config bus-number delta.
+    /// Returns a snapshot even when the link fails to come up.
     pub fn init(
         &mut self,
         delay: &dyn Delay,
@@ -236,26 +294,35 @@ impl Rk3588PcieHost {
         self.link_report(false)
     }
 
+    /// Returns the physical base address of the APB/client register block.
     pub fn apb_phys(&self) -> u64 {
         self.apb_phys
     }
 
+    /// Returns the iATU register-access mode configured for this host.
     pub fn iatu_mode(&self) -> IatuMode {
         self.iatu_mode
     }
 
+    /// Reads the DBI port link-up status bit.
     pub fn link_up(&self) -> bool {
         read32(&self.dbi, PCIE_PORT_DEBUG1) & PCIE_PORT_DEBUG1_LINK_UP != 0
     }
 
+    /// Returns the raw APB LTSSM status register.
     pub fn ltssm_status(&self) -> u32 {
         read32(&self.apb, PCIE_CLIENT_LTSSM_STATUS)
     }
 
+    /// Returns the raw DBI port DEBUG1 register.
     pub fn debug1(&self) -> u32 {
         read32(&self.dbi, PCIE_PORT_DEBUG1)
     }
 
+    /// Programs `region` as an outbound memory window.
+    ///
+    /// Returns [`Error::InvalidOutboundWindow`] when computing the inclusive
+    /// CPU limit overflows.
     pub fn program_memory_window(&self, region: u8, window: OutboundWindow) -> Result<(), Error> {
         self.program_outbound_atu(
             region,
@@ -266,6 +333,7 @@ impl Rk3588PcieHost {
         )
     }
 
+    /// Unmasks all four legacy PCI INTx lines in the APB client block.
     pub fn unmask_legacy_intx_all(&self) {
         write32(
             &self.apb,
@@ -274,6 +342,10 @@ impl Rk3588PcieHost {
         );
     }
 
+    /// Probes the direct downstream endpoint at logical bus 1, device 0.
+    ///
+    /// Returns `None` when the link is down or no endpoint responds. Otherwise
+    /// returns the endpoint's cached PCI identity and class information.
     pub fn direct_endpoint_info(&self) -> Option<EndpointInfo> {
         if !self.link_up() {
             return None;

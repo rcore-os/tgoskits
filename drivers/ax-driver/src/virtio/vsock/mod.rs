@@ -49,6 +49,15 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     register_transport_with_info(probe.into_platform_device(), transport, info)
 }
 
+/// Registers a VirtIO socket transport discovered from an FDT node.
+///
+/// Resolves the node's interrupt binding and registers the device with it.
+/// Registration requires exactly one interrupt binding.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the FDT binding cannot be resolved or the
+/// VirtIO socket cannot be initialized or registered.
 pub fn register_fdt_transport<T: Transport + 'static>(
     info: &rdrive::register::FdtInfo<'_>,
     platform_device: PlatformDevice,
@@ -57,6 +66,14 @@ pub fn register_fdt_transport<T: Transport + 'static>(
     register_transport_with_info(platform_device, transport, binding_info_from_fdt(info)?)
 }
 
+/// Registers a VirtIO socket transport with explicit interrupt bindings.
+///
+/// VirtIO sockets require exactly one interrupt binding.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError`] if the VirtIO socket cannot be initialized or the
+/// binding is rejected during registration.
 pub fn register_transport_with_info<T: Transport + 'static>(
     plat_dev: PlatformDevice,
     transport: T,

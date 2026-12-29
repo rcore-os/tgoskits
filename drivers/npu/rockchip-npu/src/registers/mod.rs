@@ -8,17 +8,28 @@
 
 use ::core::ptr::NonNull;
 
+/// CNA convolution-engine register definitions.
 pub mod cna;
 pub mod consts;
+/// CORE compute-engine register definitions.
 pub mod core;
+/// DDMA data-movement register definitions.
 pub mod ddma;
+/// DPU output-processing register definitions.
 pub mod dpu;
+/// DPU read-DMA register definitions.
 pub mod dpu_rdma;
+/// Global NPU control register definitions.
 pub mod global;
+/// Interrupt-controller register definitions.
 pub mod int;
+/// PC command-parser register definitions.
 pub mod pc;
+/// PPU pooling-engine register definitions.
 pub mod ppu;
+/// PPU read-DMA register definitions.
 pub mod ppu_rdma;
+/// SDMA data-movement register definitions.
 pub mod sdma;
 
 use consts::*;
@@ -55,50 +66,62 @@ impl RknpuCore {
         }
     }
 
+    /// Returns the PC command-parser register block.
     pub fn pc(&self) -> &pc::PcRegs {
         unsafe { self.offset_ptr(PC_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the interrupt-controller register block.
     pub fn int(&self) -> &IntRegs {
         unsafe { self.offset_ptr(INT_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the CNA convolution-engine register block.
     pub fn cna(&self) -> &cna::CnaRegs {
         unsafe { self.offset_ptr(CNA_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the CORE compute-engine register block.
     pub fn core(&self) -> &core::CoreRegs {
         unsafe { self.offset_ptr(CORE_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the DPU output-processing register block.
     pub fn dpu(&self) -> &dpu::DpuRegs {
         unsafe { self.offset_ptr(DPU_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the DPU read-DMA register block.
     pub fn dpu_rdma(&self) -> &dpu_rdma::DpuRdmaRegs {
         unsafe { self.offset_ptr(DPU_RDMA_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the PPU pooling-engine register block.
     pub fn ppu(&self) -> &ppu::PpuRegs {
         unsafe { self.offset_ptr(PPU_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the PPU read-DMA register block.
     pub fn ppu_rdma(&self) -> &ppu_rdma::PpuRdmaRegs {
         unsafe { self.offset_ptr(PPU_RDMA_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the DDMA data-movement register block.
     pub fn ddma(&self) -> &ddma::DdmaRegs {
         unsafe { self.offset_ptr(DDMA_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the SDMA data-movement register block.
     pub fn sdma(&self) -> &sdma::SdmaRegs {
         unsafe { self.offset_ptr(SDMA_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the global NPU control register block.
     pub fn global(&self) -> &global::GlobalRegs {
         unsafe { self.offset_ptr(GLOBAL_BASE_OFFSET).as_ref() }
     }
 
+    /// Returns the combined hardware version from the PC version registers.
     pub fn version(&self) -> u32 {
         self.pc().version()
     }
@@ -164,6 +187,11 @@ impl RknpuCore {
         Ok(())
     }
 
+    /// Submits `args` through this core's PC command parser.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `args.tasks.len()` exceeds `config.max_submit_number`.
     pub fn submit(&mut self, config: &RknpuData, args: &Submit) -> Result<(), RknpuError> {
         if args.tasks.len() > config.max_submit_number as usize {
             todo!()
@@ -171,6 +199,7 @@ impl RknpuCore {
         self.submit_pc(config, &args.as_ref())
     }
 
+    /// Reads and clears this core's PC interrupts, returning the normalized status.
     pub fn handle_interrupt(&self) -> u32 {
         let int_status = self.pc().interrupt_status.get();
         mb();
@@ -179,6 +208,9 @@ impl RknpuCore {
     }
 }
 
+/// Normalizes interrupt bits by replicating each 2-bit group's presence to both bits.
+///
+/// Only bits 0-11 of `status` are considered; all higher bits are cleared.
 #[inline(always)]
 pub fn rknpu_fuzz_status(status: u32) -> u32 {
     let mut fuzz_status = 0;

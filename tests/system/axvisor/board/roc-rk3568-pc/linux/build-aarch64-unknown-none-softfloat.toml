@@ -1,0 +1,7 @@
+features = [
+  "ax-driver/rockchip-sdhci",
+
+]
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = ["platforms/axplat-dyn/boards/roc-rk3568-pc/axvisor/guests/linux-smp1.toml"]

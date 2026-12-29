@@ -23,12 +23,12 @@ sidebar_label: "测试"
 | fixed capacity exhausted | 返回 `RangeError::Capacity`；注意 merge_add 原地修改，此前拆分不回滚，启动路径应立即 panic |
 | range/alignment overflow | 返回 typed error，无 wrapping range |
 | 多 memory nodes/regions | 每个合法 bank 都进入最终 Free 列表 |
-| early bump 交接 | `memory_map_setup()` 把 used prefix 变 Reserved；`memories()` 超过 128 ranges 时 `.ok()` 静默截断应被测试暴露 |
+| early bump 交接 | 检查 `BootAllocations::validate()` 在接管前拒绝容量不足的清单，建表后仅将已用页登记为 `BootData`，尾部仍为 `Free` |
 | 多段 RAM 与首个大段 | early arena 是排序后第一个大于 8 MiB 的 Free 段（与架构、地址高低无关）；无候选时启动失败 |
 | 12 GiB 固件保留区 | 启动内存图只增加一个区间描述符，不按 4 KiB 展开 |
 | RAM、MMIO 与地址空洞分类 | 只有 Free RAM 进入 Buddy；设备区使用设备属性；不可访问区不误作普通 RAM |
 
-板级启动日志应保存固件输入、someboot memory map、ax-hal normalized regions和 Buddy managed sections，逐层核对丢失的 bytes 属于哪类 metadata或对齐。
+板级启动日志应保存固件输入、someboot memory map、ax-plat normalized regions和 Buddy managed sections，逐层核对丢失的 bytes 属于哪类 metadata或对齐。
 
 ### 1.2 页与小对象分配
 
@@ -40,16 +40,16 @@ host test 使用可控内存 slice 建立多个 section，覆盖 page、lowmem�
 | add overlap | 返回 `MemoryOverlap` |
 | too-small added region | 明确 skip，不产生无效 section |
 | Normal page | size/alignment 满足，free 后可合并 |
-| Dma32 page | allocation 最后一个 byte 小于 4 GiB |
+| 低地址页 | 受限请求的整个实际 Buddy 块都在半开 `[0, 4 GiB)` 内 |
 | large contiguous | 不跨 section；无单 section 可满足时 内存不足 |
 | all size classes | round-up、bitmap 和 empty-slab return正确 |
 | cross-CPU free | remote stack只消费一次，owner drain 后可复用 |
 
-字节分配失败不触发 callback、虚拟文件系统、阻塞或隐式 retry。显式页分配（`alloc_pages()` / `alloc_dma32_pages()`）失败则会在释放 allocator 锁后调用已注册的 page reclaim callback 并最多重试 4 轮；使用 fake reclaim counter 可以验证“锁外执行、重试有界、回收 0 页即返回 `NoMemory`”。
+字节分配失败不触发 callback、虚拟文件系统、阻塞或隐式 retry。显式页分配 `allocate_pages()` 遇到 `NoMemory`则会在释放 allocator 锁后调用已注册的 page reclaim callback 并最多重试 4 轮；使用 fake reclaim counter 可以验证“锁外执行、重试有界、回收 0 页即返回 `NoMemory`”。
 
 ## 2. 页表与地址空间测试
 
-页表测试验证递归映射、页表帧和失效机制，地址空间测试验证区域元数据与具体 backend 的组合语义。不同 backend 的回滚边界并不相同，因此测试必须分别固定 ArceOS、StarryOS 和 Axvisor 的实际资源结果，不能用一个笼统的 all-or-rollback 预期替代。
+页表测试验证递归映射、页表帧和失效机制，地址空间测试验证区域元数据与具体 backend 的组合语义。不同 backend 的回滚边界并不相同，因此测试必须分别固定 ArceOS、Starry 和 Axvisor 的实际资源结果，不能用一个笼统的 all-or-rollback 预期替代。
 
 ### 2.1 页表能力
 
@@ -146,7 +146,7 @@ MMIO host test 使用记录型 `MmioOp` 统计映射和解除映射，平台测�
 
 ## 4. 测试命令
 
-内存 crate 的 host test可以使用 Cargo；ArceOS、StarryOS和 Axvisor 的系统构建/运行应使用 `cargo xtask`。文档改动另外执行 Docusaurus build。
+内存 crate 的 host test可以使用 Cargo；ArceOS、Starry和 Axvisor 的系统构建/运行应使用 `cargo xtask`。文档改动另外执行 Docusaurus build。
 
 ### 4.1 组件测试
 
@@ -163,7 +163,7 @@ cargo test -p ax-memory-set
 cargo test -p dma-api
 ```
 
-修改公共 walker 时运行 `page-table-generic` 测试；修改主机页表时按目标架构验证 `ax-cpu`；修改第二阶段或启动页表时分别验证 `axvm` 或 `someboot`。修改 `ax-alloc` 时覆盖实际存在的 feature 组合：`global-allocator`、`tlsf`、`buddy-slab` 与 `tracking`。hard-实时 与 reserve 尚不是 Cargo feature，只有增加真实消费者和构建配置后才加入对应矩阵。
+修改公共 walker 时运行 `page-table-generic` 测试；修改主机页表时按目标架构验证 `ax-cpu`；修改第二阶段或启动页表时分别验证 `axvm` 或 `someboot`。修改 `ax-alloc` 时覆盖实际存在的 feature 组合：`global-allocator`、`buddy-slab`、`tracking` 与 `alloc-audit`。hard-实时 与 reserve 尚不是 Cargo feature，只有增加真实消费者和构建配置后才加入对应矩阵。
 
 ### 4.2 工作区与系统测试
 
@@ -174,7 +174,7 @@ cargo metadata --format-version 1
 cargo tree --workspace
 ```
 
-ArceOS、StarryOS 和 Axvisor 至少各选择一个 paging 配置构建；Starry 另运行直接发现的内存相关 QEMU case，重型压力负载通过 `cargo xtask starry app` 执行。物理 board、自托管 runner 和设备压力测试按变更范围执行。
+ArceOS、Starry 和 Axvisor 至少各选择一个 paging 配置构建；Starry 另运行直接发现的内存相关 QEMU case，重型压力负载通过 `cargo xtask starry app` 执行。物理 board、自托管 runner 和设备压力测试按变更范围执行。
 
 ## 5. 性能与容量观测
 
@@ -295,7 +295,7 @@ map.merge_add(MemoryDescriptor::new_with_range(
 
 ### 8.2 地址空间确定性用例
 
-`memory/memory_set/src/tests.rs` 的 mock backend 记录直接 map/unmap/protect 调用。测试输入包含两个不连续区域和横跨边界的操作，用于核对 split/shrink 后的区域集合与 backend 调用范围。
+`components/memory/memory_set/src/tests.rs` 的 mock backend 记录直接 map/unmap/protect 调用。测试输入包含两个不连续区域和横跨边界的操作，用于核对 split/shrink 后的区域集合与 backend 调用范围。
 
 ```text
 initial VMAs: [0x1000,0x4000), [0x5000,0x8000)
@@ -312,7 +312,7 @@ no operation-sized snapshot or plan allocation
 
 ### 8.3 Starry MM 事务与 ownership 用例
 
-Starry 没有独立 `starry-mm` crate；可纯状态验证的生命周期、receipt、rmap 和 tag allocator 测试位于 `starry-kernel` axtest，真实 PTE、fault 与 syscall 语义由 grouped QEMU system case 覆盖。每个故障注入都要在旧实现上确定性失败，再由同一用例证明修复。
+Starry 没有独立 `starry-mm` crate；可纯状态验证的生命周期、receipt、rmap 和 tag allocator 测试位于 `starry` axtest，真实 PTE、fault 与 syscall 语义由 grouped QEMU system case 覆盖。每个故障注入都要在旧实现上确定性失败，再由同一用例证明修复。
 
 | 检查对象 | 注入或交错 | 必须保持的不变量 |
 | --- | --- | --- |
@@ -328,7 +328,7 @@ Starry 没有独立 `starry-mm` crate；可纯状态验证的生命周期、rece
 
 ```sh
 cargo xtask ktest qemu \
-  -p starry-kernel \
+  -p starry \
   --test axtest_kernel \
   --arch x86_64
 ```
@@ -337,7 +337,7 @@ cargo xtask ktest qemu \
 
 ### 8.4 分配器压力用例
 
-`memory/buddy-slab-allocator/tests/stress_test.rs` 的 ignored tests需要显式执行，并启用单 test thread，避免全局 allocator singleton用例互相干扰。
+`components/memory/buddy-slab-allocator/tests/stress_test.rs` 的 ignored tests需要显式执行，并启用单 test thread，避免全局 allocator singleton用例互相干扰。
 
 ```sh
 cargo test -p buddy-slab-allocator \
@@ -386,6 +386,6 @@ software undo log: none
 | 大页 capability | `allow_huge=true`，范围属性一致 | 生成 12 个 1 GiB 叶子项，不分配 4 KiB 叶子表 |
 | 属性边界 | 中间插入 2 MiB 设备或只读区 | 请求先按属性拆分；任何大页都不跨边界 |
 
-这些断言分别对应 `memory/memory_set/src/set.rs` 和 `memory/page-table-generic/src/table.rs::map_region()` 的当前控制流。若测试仍引用 `MappingPlan`、`previous.len()` 或 `previous.try_reserve()`，它验证的是已经删除的实现模型，应当改写而不是保留兼容 fixture。
+这些断言分别对应 `components/memory/memory_set/src/set.rs` 和 `components/memory/page-table-generic/src/table.rs::map_region()` 的当前控制流。若测试仍引用 `MappingPlan`、`previous.len()` 或 `previous.try_reserve()`，它验证的是已经删除的实现模型，应当改写而不是保留兼容 fixture。
 
-系统级 QEMU 回归还要使用真实固件内存清单复现原始 12 GiB 保留区。日志至少记录该区间的 `MemoryType`、是否进入 `ax-hal::memory_regions()`、是否进入 `new_kernel_aspace()`、实际页尺寸计数和页表 frame 总量。若区间属于固件私有窗口，正确结果是排除分配且不建立普通直接映射；若属于必须访问的保留 RAM，才比较大页与基础页映射成本。
+系统级 QEMU 回归还要使用真实固件内存清单复现原始 12 GiB 保留区。日志至少记录该区间的 `MemoryType`、是否进入 `ax-plat::memory_regions()`、是否进入 `new_kernel_aspace()`、实际页尺寸计数和页表 frame 总量。若区间属于固件私有窗口，正确结果是排除分配且不建立普通直接映射；若属于必须访问的保留 RAM，才比较大页与基础页映射成本。

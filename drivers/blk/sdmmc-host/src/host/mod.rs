@@ -11,11 +11,14 @@ use crate::{
 
 /// One physical bus transaction: a command and an optional data phase.
 pub struct Transaction<'a> {
+    /// Command packet sent on the CMD line.
     pub command: Command,
+    /// Optional data phase associated with the command.
     pub data: Option<DataPhase<'a>>,
 }
 
 impl<'a> Transaction<'a> {
+    /// Creates a command-only transaction.
     pub const fn command(command: Command) -> Self {
         Self {
             command,
@@ -23,6 +26,7 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    /// Creates a transaction with a command and an associated data phase.
     pub const fn with_data(command: Command, data: DataPhase<'a>) -> Self {
         Self {
             command,
@@ -37,11 +41,13 @@ impl<'a> Transaction<'a> {
 /// has accepted a transaction, the host must instead return a request and
 /// report any later failure through [`RequestProgress::Complete`].
 pub struct SubmitTransactionError<'a> {
+    /// Reason the host rejected the transaction before accepting it.
     pub error: Error,
     transaction: Box<Transaction<'a>>,
 }
 
 impl<'a> SubmitTransactionError<'a> {
+    /// Wraps a submission error with the rejected transaction.
     pub fn new(error: Error, transaction: Transaction<'a>) -> Self {
         Self {
             error,
@@ -49,10 +55,12 @@ impl<'a> SubmitTransactionError<'a> {
         }
     }
 
+    /// Discards the error and returns the original transaction.
     pub fn into_transaction(self) -> Transaction<'a> {
         *self.transaction
     }
 
+    /// Splits this failure into the error and original transaction.
     pub fn into_parts(self) -> (Error, Transaction<'a>) {
         (self.error, *self.transaction)
     }
@@ -73,7 +81,10 @@ pub enum ProgressCause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestProgress<T> {
     /// A register-only transition may be retried after this delay.
-    RegisterPending { retry_after: Duration },
+    RegisterPending {
+        /// Delay before retrying the register-only transition.
+        retry_after: Duration,
+    },
     /// Command or data progress requires a matching acknowledged IRQ.
     WaitingForIrq,
     /// The request reached a terminal state and hardware no longer accesses
@@ -91,9 +102,13 @@ pub enum RequestProgress<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AdvanceRequestError {
+    /// The request belongs to another host instance.
     WrongOwner,
+    /// The request was advanced through the wrong operation kind.
     WrongKind,
+    /// The request already reached its terminal state.
     AlreadyCompleted,
+    /// The request generation was superseded by a newer operation.
     StaleGeneration,
     /// Recovery could not be reported through the requested handle.
     ///
@@ -123,9 +138,11 @@ impl core::error::Error for AdvanceRequestError {}
 /// The base contract is single active transaction: a host may reject a submit
 /// with [`Error::Busy`] while another transaction or bus operation is active.
 pub trait SdMmcHost {
+    /// In-flight transaction handle tied to the caller buffer lifetime.
     type TransactionRequest<'a>: Send
     where
         Self: 'a;
+    /// In-flight non-data bus-operation handle.
     type BusRequest: Send;
 
     /// Submit one CMD/DAT transaction.
@@ -183,6 +200,9 @@ pub trait SdMmcHost {
     where
         Self: 'a;
 
+    /// Takes ownership of a completed DMA mapping, if the request owns one.
+    ///
+    /// The default returns `None` for hosts that do not support owned DMA.
     fn take_completed_dma<'a>(
         &mut self,
         _request: &mut Self::TransactionRequest<'a>,
@@ -202,6 +222,10 @@ pub trait SdMmcHost {
     /// being dropped.
     unsafe fn submit_bus_op(&mut self, op: BusOp) -> Result<Self::BusRequest, Error>;
 
+    /// Advances one bus operation for an explicit task-side cause.
+    ///
+    /// `Submitted` and `RegisterRetry` must never complete the operation;
+    /// terminal completion requires an acknowledged IRQ.
     fn advance_bus_op(
         &mut self,
         request: &mut Self::BusRequest,
@@ -215,6 +239,7 @@ pub trait SdMmcHost {
     /// value carries a diagnostic error.
     fn abort_bus_op(&mut self, request: &mut Self::BusRequest) -> Result<(), Error>;
 
+    /// Returns monotonic milliseconds when the host requires timed waits.
     fn now_ms(&self) -> Option<u64> {
         None
     }

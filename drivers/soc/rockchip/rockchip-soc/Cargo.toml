@@ -12,14 +12,14 @@ repository = "https://github.com/drivercraft/rockchip-soc"
 version = "0.4.8"
 
 [dependencies]
-bitflags = "2"
+bitflags.workspace = true
 dma-api = { workspace = true }
-enum_dispatch = "0.3.13"
+enum_dispatch.workspace = true
 fdt-edit = "0.2.3"
-log = "0.4"
+log.workspace = true
 mbarrier = "0.1"
-thiserror = {version = "2", default-features = false}
-tock-registers = "0.10"
+thiserror.workspace = true
+tock-registers.workspace = true
 
 # bare-test integration test is temporarily disabled.
 # [[test]]

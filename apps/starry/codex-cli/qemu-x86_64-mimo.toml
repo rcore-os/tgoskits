@@ -1,0 +1,25 @@
+# Opt-in sessions only. Keep stdin attached for the interactive TUI.
+args = [
+    "-machine", "q35",
+    "-nographic",
+    "-m", "2G",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device", "virtio-net-pci,netdev=net0",
+    "-netdev", "user,id=net0",
+]
+uefi = true
+to_bin = true
+timeout = 3600
+# Match early diagnostics even if the login script never runs. Require a
+# real line break: ^ also matches the start of a sliding window mid-prompt.
+fail_regex = [
+    '\nCODEX_MIMO_FAILED\r?\n',
+    '\nARCEOS_PANIC_EMERGENCY\r?\n',
+    '(?i)\n(?:\[[^\r\n]+\] +)?(?:kernel |thread .+ )?panic(?:ked)?\b',
+    '(?i)\n(?:\[[^\r\n]+\] +)?(?:unhandled )?(?:page fault\b|#PF @)',
+    '(?i)\n(?:[\w./-]+: )?(?:\d+ +)?segmentation fault\b',
+    '(?i)\n(?:\[[^\r\n]+\] +)?codex\b.*\bfatal\b',
+    '\n(?:[\w./-]+: )?No such process\b',
+    '\n(?:\[[^\r\n]+\] +)?sys_prctl: unsupported option 23',
+]

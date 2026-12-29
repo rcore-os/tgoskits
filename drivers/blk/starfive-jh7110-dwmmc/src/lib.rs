@@ -1,4 +1,8 @@
 #![no_std]
+//! StarFive JH7110 wrapper around the portable DesignWare MMC host driver.
+//!
+//! The wrapper applies JH7110 default clock and FIFO settings and rejects bus
+//! operations outside the board-configured width and signaling capabilities.
 
 #[cfg(test)]
 extern crate std;
@@ -13,15 +17,20 @@ use sdmmc_host::{
 };
 use sdmmc_protocol::{Error, sdio::host::SdMmcIrqHost};
 
+/// Default JH7110 reference clock frequency in hertz.
 pub const JH7110_STABLE_REFERENCE_CLOCK_HZ: u32 = 50_000_000;
+/// Native JH7110 controller FIFO depth in 32-bit words.
 pub const JH7110_FIFO_DEPTH_WORDS: u16 = 32;
+/// Validated JH7110 FIFO capability with 32-bit entries and 32-word depth.
 pub const JH7110_FIFO_CONFIG: FifoConfig =
     match FifoConfig::new(JH7110_FIFO_DEPTH_WORDS, FifoDataWidth::Bits32) {
         Some(config) => config,
         None => panic!("JH7110 FIFO capability is invalid"),
     };
+/// Device name exposed by this JH7110 MMC driver.
 pub const DEVICE_NAME: &str = "starfive-jh7110-mmc";
 
+/// JH7110 clock, FIFO, bus-width, and voltage policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Jh7110DwMmcConfig {
     reference_clock_hz: u32,
@@ -42,6 +51,7 @@ impl Default for Jh7110DwMmcConfig {
 }
 
 impl Jh7110DwMmcConfig {
+    /// Creates the default JH7110 configuration.
     pub const fn new() -> Self {
         Self {
             reference_clock_hz: JH7110_STABLE_REFERENCE_CLOCK_HZ,
@@ -51,26 +61,36 @@ impl Jh7110DwMmcConfig {
         }
     }
 
+    /// Sets the controller reference clock in hertz.
+    ///
+    /// A value of zero selects [`JH7110_STABLE_REFERENCE_CLOCK_HZ`] when the
+    /// configuration is applied.
     pub const fn with_reference_clock_hz(mut self, reference_clock_hz: u32) -> Self {
         self.reference_clock_hz = reference_clock_hz;
         self
     }
 
+    /// Sets the widest data bus width accepted by the host.
     pub const fn with_max_bus_width(mut self, max_bus_width: BusWidth) -> Self {
         self.max_bus_width = max_bus_width;
         self
     }
 
+    /// Replaces the FIFO depth and data-width capability.
     pub const fn with_fifo_config(mut self, fifo_config: FifoConfig) -> Self {
         self.fifo_config = fifo_config;
         self
     }
 
+    /// Enables or disables 1.8 V and switch-voltage bus operations.
     pub const fn with_1v8_support(mut self, supports_1v8: bool) -> Self {
         self.supports_1v8 = supports_1v8;
         self
     }
 
+    /// Returns the effective reference clock in hertz.
+    ///
+    /// Returns [`JH7110_STABLE_REFERENCE_CLOCK_HZ`] when configured as zero.
     pub const fn reference_clock_hz(&self) -> u32 {
         if self.reference_clock_hz == 0 {
             JH7110_STABLE_REFERENCE_CLOCK_HZ
@@ -79,14 +99,17 @@ impl Jh7110DwMmcConfig {
         }
     }
 
+    /// Returns the widest supported data bus width.
     pub const fn max_bus_width(&self) -> BusWidth {
         self.max_bus_width
     }
 
+    /// Returns the configured FIFO capability.
     pub const fn fifo_config(&self) -> FifoConfig {
         self.fifo_config
     }
 
+    /// Returns whether 1.8 V signaling and voltage switching are supported.
     pub const fn supports_1v8(&self) -> bool {
         self.supports_1v8
     }
@@ -107,6 +130,7 @@ impl Jh7110DwMmcConfig {
     }
 }
 
+/// JH7110 SD/MMC host endpoint with board-level capability enforcement.
 pub struct Jh7110DwMmc {
     inner: DwMmc,
     config: Jh7110DwMmcConfig,
@@ -134,22 +158,27 @@ impl Jh7110DwMmc {
         }
     }
 
+    /// Returns the normalized configuration applied to the controller.
     pub const fn config(&self) -> Jh7110DwMmcConfig {
         self.config
     }
 
+    /// Borrows the underlying portable DesignWare host.
     pub const fn inner(&self) -> &DwMmc {
         &self.inner
     }
 
+    /// Mutably borrows the underlying portable DesignWare host.
     pub fn inner_mut(&mut self) -> &mut DwMmc {
         &mut self.inner
     }
 
+    /// Consumes the JH7110 wrapper and returns the portable DesignWare host.
     pub fn into_inner(self) -> DwMmc {
         self.inner
     }
 
+    /// Resets the controller and performs initial controller setup.
     pub fn reset_and_init(&mut self) -> Result<(), Error> {
         self.inner.reset_and_init()
     }

@@ -1,0 +1,35 @@
+id = "3468-python-limits"
+pr = 3468
+title = "Python 资源限制与流套接字"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "c84ac61a568343fc78dad221f8a714b66560b83b"
+head = "f87702284dc19a2c6ad28783036c35bb08b08a98"
+source = "https://github.com/rcore-os/tgoskits/pull/3468#pullrequestreview-6504802694"
+
+[[expected]]
+id = "unbounded-limit-probe"
+path = "apps/starry/python-lang/python/t24_resource.py"
+line = 76
+severity = "major"
+description = "测试无限打开文件，依赖被测 NOFILE 自己终止循环。限制失效时会耗尽资源或超时，测试需要独立的尝试上限。"
+
+[[expected]]
+id = "stream-read-contract"
+path = "apps/starry/python-lang/python/t26_socket.py"
+line = 153
+severity = "major"
+description = "socketpair 流测试没有设置读超时，数据未送达时会无限阻塞。"
+
+[[expected]]
+id = "stream-short-read"
+path = "apps/starry/python-lang/python/t26_socket.py"
+line = 153
+severity = "major"
+description = "流套接字单次 recv 可以合法短读，测试直接与完整消息比较会误判失败，应在有界时间内累积到足够字节。"
+
+[[expected]]
+id = "timeout-no-lower-bound"
+path = "apps/starry/python-lang/python/t26_socket.py"
+line = 181
+severity = "major"
+description = "accept 超时测试缺少有效的等待下界，立即失败也会被认为验证了定时等待。"

@@ -1,0 +1,19 @@
+[package]
+name = "starry-abi-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["starry-app"]
+starry-app = ["starry/linux"]
+armv7-probe = []
+
+[dependencies]
+starry = { path = "../../../kernels/starry", default-features = false }
+
+[[example]]
+name = "armv7_abi"
+required-features = ["armv7-probe"]

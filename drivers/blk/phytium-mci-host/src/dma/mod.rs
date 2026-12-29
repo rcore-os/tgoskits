@@ -120,8 +120,10 @@ impl DmaRequestBuffer {
     }
 }
 
+/// Monotonic identifier assigned to a Phytium block request.
 pub type RequestId = BlockRequestId;
 
+/// Reusable slot that tracks one block request through its IDMAC lifecycle.
 #[derive(Default)]
 pub struct BlockRequestSlot {
     next: usize,
@@ -130,10 +132,14 @@ pub struct BlockRequestSlot {
 }
 
 impl BlockRequestSlot {
+    /// Takes the completed DMA mapping associated with the last finished request.
     pub fn take_completed_dma(&mut self) -> Option<CompletedDma> {
         self.completed_dma.take()
     }
 
+    /// Starts a new request and assigns it a wrapping identifier.
+    ///
+    /// Returns [`Error::UnsupportedCommand`] unless the slot is currently idle.
     pub fn start(
         &mut self,
         mode: BlockTransferMode,
@@ -152,6 +158,10 @@ impl BlockRequestSlot {
         Ok(id)
     }
 
+    /// Marks the active request `id` complete and returns the slot to idle.
+    ///
+    /// Returns [`Error::InvalidArgument`] when `id` does not identify the
+    /// request currently stored in the slot.
     pub fn complete(&mut self, id: RequestId) -> Result<(), Error> {
         self.complete_with_dma(id, None)
     }
@@ -169,11 +179,13 @@ impl BlockRequestSlot {
         Ok(())
     }
 
+    /// Returns the current transfer state and identifier, if submitted.
     pub fn state(&self) -> BlockTransferState {
         self.state
     }
 }
 
+/// Owned, in-flight DMA-backed block transaction.
 pub struct BlockRequest {
     inner: BlockRequestKind,
 }
@@ -227,6 +239,7 @@ enum BlockRequestStage {
 }
 
 impl BlockRequest {
+    /// Returns the identifier assigned when this request was submitted.
     pub fn id(&self) -> RequestId {
         match &self.inner {
             BlockRequestKind::DmaRead { id, .. } | BlockRequestKind::DmaWrite { id, .. } => *id,
@@ -256,6 +269,7 @@ impl BlockRequest {
         }
     }
 
+    /// Returns the submitted transfer state for this request.
     pub fn state(&self) -> BlockTransferState {
         match &self.inner {
             BlockRequestKind::DmaRead { id, .. } => BlockTransferState::Submitted {

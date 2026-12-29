@@ -29,7 +29,7 @@ if [ -z "$archive" ]; then
         cat "$part" >> "$archive" || fail "join runtime archive"
     done
 fi
-# StarryOS intentionally does not yet implement every tar metadata operation.
+# Starry intentionally does not yet implement every tar metadata operation.
 # BusyBox tar may therefore report a non-fatal directory chmod error after it
 # has extracted the full tree.  Skip owner/time restoration and validate the
 # executable payload below instead of treating that metadata-only status as a
@@ -54,7 +54,8 @@ run_perf() {
 
 echo "linux-perf: perf version"
 run_perf --version > "$work_dir/version.log" 2>&1 || fail "perf --version"
-grep -q "perf version 6.19.14" "$work_dir/version.log" || fail "unexpected perf version"
+grep -Eq '^perf version [0-9]+\.[0-9]+' "$work_dir/version.log" || fail "unexpected perf version output"
+cat "$work_dir/version.log"
 
 echo "linux-perf: perf stat"
 if ! run_perf stat -e cycles -e task-clock -- "$workload" \

@@ -1,6 +1,6 @@
 # Starry MariaDB App
 
-This case runs a MariaDB smoke test in StarryOS through the app runner.
+This case runs a MariaDB smoke test in Starry through the app runner.
 
 ```bash
 cargo xtask starry app qemu -t mariadb --arch x86_64

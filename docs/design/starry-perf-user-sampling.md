@@ -1,4 +1,4 @@
-# StarryOS 原生周期计数器采样
+# Starry 原生周期计数器采样
 
 本文约束 [议题 #2673](https://github.com/rcore-os/tgoskits/issues/2673) 的 AArch64 内核修复，补充[现有 perf 设计](starry-aarch64-linux-perf.md)。内核应按已解析的事件选择可用 PMU 资源，让周期事件使用原生周期计数器采样；修复不修改 QEMU、容器或运行环境，也不能仅凭一次绿色运行推断间歇失败已经解决。
 
@@ -8,7 +8,7 @@
 
 ### 1.1 真实中断现场
 
-`ax_hal::irq::interrupted_context()` 只表示本次 IRQ 动态作用域内的真实 `InterruptedContext`。`pmu_overflow_handler()` 必须从这份值快照取得 PC 和 privilege，`PERF_RECORD_MISC_USER/KERNEL` 不能因事件配置而改标。用户 SP、FP 和 LR 必须来自真实保存的用户寄存器，不能从内核寄存器或猜测地址构造。
+`ax_irq::interrupted_context()` 只表示本次 IRQ 动态作用域内的真实 `InterruptedContext`。`pmu_overflow_handler()` 必须从这份值快照取得 PC 和 privilege，`PERF_RECORD_MISC_USER/KERNEL` 不能因事件配置而改标。用户 SP、FP 和 LR 必须来自真实保存的用户寄存器，不能从内核寄存器或猜测地址构造。
 
 现有 `unwind::user_callchain()` 在 no-fault 用户内存边界内回溯，`build_sample()` 按请求字段编码记录。没有真实用户现场时，不能通过伪造 `PERF_CONTEXT_USER`、LR 或 ABI_64 满足测试。
 
@@ -60,4 +60,4 @@ Linux 的 [`armv8pmu_can_use_pmccntr()` 与 `armv8pmu_get_event_idx()`](https://
 
 算术边界由 `SamplingCount` 所属模块的既有测试证明 32/64 位模差、超过 u32 的真实计数范围及部分周期超期续接；相邻 period 用例证明真实切片续接，原用户用例证明 PMCCNTR overflow、四帧和 LR。各层证据不得互相冒充，不因补边界测试改变原用户负载。
 
-Starry 通过 `include!("root.rs")` 关联生产模块，常规 `cargo fmt` 不一定遍历其中的源文件，格式验收还须由固定工具链的 Rustfmt 直接覆盖实际变更文件。`axtest` feature 的 Clippy 检查不等于启用 `cfg(test)`；上述模块内测试必须由 `cargo xtask ktest qemu -p starry-kernel --arch aarch64 --config test-suit/starryos/qemu/standard/build-aarch64-unknown-none-softfloat.toml` 实际编译和执行。
+Starry 通过 `include!("root.rs")` 关联生产模块，常规 `cargo fmt` 不一定遍历其中的源文件，格式验收还须由固定工具链的 Rustfmt 直接覆盖实际变更文件。`axtest` feature 的 Clippy 检查不等于启用 `cfg(test)`；上述模块内测试必须由 `cargo xtask ktest qemu -p starry-kernel --arch aarch64 --config tests/system/starry/qemu/standard/build-aarch64-unknown-none-softfloat.toml` 实际编译和执行。

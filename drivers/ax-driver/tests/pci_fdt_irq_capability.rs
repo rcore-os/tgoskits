@@ -1,6 +1,6 @@
 #![cfg(feature = "pci")]
 
-mod common;
+pub mod common;
 
 use core::ptr::NonNull;
 

@@ -10,6 +10,10 @@ use rdif_iommu::IommuError;
 /// address spaces to `layout.align()`. The region must be coherent for SMMU
 /// table walks and queue accesses. It must remain allocated until `deallocate`.
 pub unsafe trait PhysicalMemory: Send + Sync {
+    /// Allocates physically contiguous, coherent SMMU memory for `layout`.
+    ///
+    /// Returns an error if a region satisfying the requested size and CPU and
+    /// device alignment cannot be provided.
     fn allocate(&'static self, layout: Layout) -> Result<PhysicalRegion, IommuError>;
 
     /// # Safety
@@ -48,14 +52,17 @@ impl PhysicalRegion {
         }
     }
 
+    /// Returns the device-visible physical base address of this allocation.
     pub const fn physical(&self) -> u64 {
         self.physical
     }
 
+    /// Returns the allocation size in bytes.
     pub const fn len(&self) -> usize {
         self.layout.size()
     }
 
+    /// Returns whether the allocation has zero length.
     pub const fn is_empty(&self) -> bool {
         self.layout.size() == 0
     }

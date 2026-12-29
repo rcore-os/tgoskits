@@ -1,0 +1,54 @@
+name: Container Images
+
+on:
+  workflow_call:
+    inputs:
+      names:
+        description: JSON array of images selected by the caller.
+        required: true
+        type: string
+      base_ref:
+        description: Published base digest, or empty for a same-run base.
+        type: string
+      reuse:
+        description: JSON map of temporary images to the matching branch run.
+        type: string
+        default: '{}'
+      publish:
+        required: true
+        type: boolean
+    outputs:
+      reuse:
+        description: Candidate images if their original base was restored.
+        value: ${{ jobs.build.outputs.reuse }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      reuse: ${{ matrix.image == 'base' && steps.restore.outcome == 'success' && inputs.reuse || '{}' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.names) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Restore matching branch image
+        id: restore
+        if: >-
+          !inputs.publish && github.event_name == 'push' &&
+          fromJSON(inputs.reuse || '{}')[matrix.image]
+        continue-on-error: true
+        uses: ./.github/actions/load-container
+        with:
+          name: ${{ matrix.image }}
+          run-id: ${{ fromJSON(inputs.reuse)[matrix.image] }}
+      - uses: ./.github/actions/publish-container
+        with:
+          name: ${{ matrix.image }}
+          restored: ${{ steps.restore.outcome == 'success' && steps.restore.outputs.ref || '' }}
+          parent: ${{ matrix.image != 'base' && 'base' || '' }}
+          parent_ref: ${{ inputs.base_ref }}
+          publish: ${{ inputs.publish }}

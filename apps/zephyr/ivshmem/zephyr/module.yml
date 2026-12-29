@@ -1,0 +1,5 @@
+name: tgos_ivshmem
+
+build:
+  cmake: .
+  kconfig: Kconfig
