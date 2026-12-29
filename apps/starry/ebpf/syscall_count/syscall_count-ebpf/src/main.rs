@@ -15,7 +15,7 @@ pub fn syscall_ebpf(ctx: TracePointContext) -> u32 {
 
 fn try_syscall_ebpf(ctx: TracePointContext) -> Result<u32, u32> {
     let syscall_num = unsafe { ctx.read_at::<i64>(SYSCALL_ID_OFFSET) }.map_err(|_| 1u32)?;
-    if syscall_num >= 0 && syscall_num != 1 {
+    if syscall_num >= 0 {
         let syscall_num = syscall_num as u32;
         unsafe {
             if let Some(v) = SYSCALL_LIST.get(&syscall_num) {
