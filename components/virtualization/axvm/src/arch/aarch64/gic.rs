@@ -7,7 +7,7 @@ use std::{
 
 use arm_gic_driver::v3::Trigger;
 use arm_vgic::{
-    AssignedSpiConfig, CpuInterfaceState, GicV3Backend, GicV3BackendError,
+    AssignedSpiConfig, CpuInterfaceSnapshot, GicV3Backend, GicV3BackendError,
     GicV3HardwareCapabilities, GicV3Native, GicVcpuId, HostGicVersion, IntId,
     PhysicalInterruptBinding, PpiId, VgicBackendCapabilities, VgicError, VgicResult,
 };
@@ -208,20 +208,20 @@ impl GicV3Backend for AxvmVgicBackend {
         );
     }
 
-    fn load_cpu_interface(
+    fn load_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &CpuInterfaceState,
+        state: &CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
-        cpu_interface::load(self.capabilities, vcpu, state)
+        cpu_interface::load_snapshot(self.capabilities, vcpu, state)
     }
 
-    fn save_cpu_interface(
+    fn save_cpu_interface_snapshot(
         &self,
         vcpu: GicVcpuId,
-        state: &mut CpuInterfaceState,
+        state: &mut CpuInterfaceSnapshot,
     ) -> Result<(), GicV3BackendError> {
-        cpu_interface::save(self.capabilities, vcpu, state)
+        cpu_interface::save_snapshot(self.capabilities, vcpu, state)
     }
 
     fn reset_cpu_interface(&self, vcpu: GicVcpuId) -> Result<(), GicV3BackendError> {

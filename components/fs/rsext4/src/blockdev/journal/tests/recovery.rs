@@ -175,26 +175,112 @@ fn replay_payload_read_and_home_write_failures_keep_replay_phase() {
 
 #[test]
 fn replay_persist_failure_is_typed_after_successful_home_write() {
-    let (mut inner, superblock, target) = committed_csum_v3_fixture();
-    inner.fail_flush = true;
-    let mut dev = Jbd2Dev::initial_jbd2dev(0, inner, true);
-    dev.set_journal_superblock_with_mapping(superblock, (128..192).map(AbsoluteBN::new).collect())
+    // The first flush makes the home blocks durable, the second one the
+    // journal superblock that empties the log.
+    for flush_call in [1, 2] {
+        let (mut inner, superblock, target) = committed_csum_v3_fixture();
+        inner.fail_flush_call = Some(flush_call);
+        let mut dev = Jbd2Dev::initial_jbd2dev(0, inner, true);
+        dev.set_journal_superblock_with_mapping(
+            superblock,
+            (128..192).map(AbsoluteBN::new).collect(),
+        )
         .expect("install replay fixture with persist fault");
 
+        let failure = dev
+            .journal_replay_checked()
+            .failure()
+            .expect("either replay flush fault must fail recovery");
+        assert_eq!(failure.phase(), JournalReplayPhase::Persist);
+        assert_eq!(failure.cause().kind(), crate::Ext4ErrorKind::Io);
+        assert_eq!(failure.persistence_error(), None);
+        let inner = dev.into_inner();
+        assert_eq!(inner.flush_calls, flush_call);
+        let target_start = target.as_usize().unwrap() * BLOCK_SIZE;
+        assert!(
+            inner.data[target_start..target_start + BLOCK_SIZE]
+                .iter()
+                .all(|byte| *byte == 0xa5)
+        );
+    }
+}
+
+/// Fails the flush of the replayed home blocks and checks that the medium
+/// still describes the whole log, also after the abort is recorded there.
+fn assert_failed_home_flush_keeps_the_log(second_home_write_fails: bool) {
+    let mut writer = Jbd2Dev::initial_jbd2dev(0, MemBlockDev::new(256), true);
+    let mut superblock = csum_v3_superblock();
+    writer
+        .set_journal_superblock(superblock, AbsoluteBN::new(128))
+        .expect("install csum-v3 journal");
+    let homes = [AbsoluteBN::new(10), AbsoluteBN::new(20)];
+    for home in homes {
+        writer
+            .write_blocks(&vec![0xa5; BLOCK_SIZE], home, 1, true)
+            .expect("queue metadata");
+        writer.commit().expect("commit one transaction per block");
+    }
+
+    let mut inner = writer.into_inner();
+    superblock.s_start = superblock.s_first;
+    superblock.s_sequence = 1;
+    crate::checksum::jbd2_update_superblock_checksum(&mut superblock);
+    superblock.to_disk_bytes(&mut inner.data[128 * BLOCK_SIZE..][..1024]);
+    if second_home_write_fails {
+        inner.fail_next_write_at_block(homes[1]);
+    }
+    inner.flush_calls = 0;
+    inner.fail_flush_call = Some(1);
+
+    let mut dev = Jbd2Dev::initial_jbd2dev(0, inner, true);
+    let mapping = (128..192).map(AbsoluteBN::new).collect();
+    dev.set_journal_superblock_with_mapping(superblock, mapping)
+        .expect("install two-transaction journal");
     let failure = dev
         .journal_replay_checked()
         .failure()
-        .expect("final replay flush fault must fail recovery");
-    assert_eq!(failure.phase(), JournalReplayPhase::Persist);
-    assert_eq!(failure.cause().kind(), crate::Ext4ErrorKind::Io);
-    assert_eq!(failure.persistence_error(), None);
-    let inner = dev.into_inner();
-    let target_start = target.as_usize().unwrap() * BLOCK_SIZE;
-    assert!(
-        inner.data[target_start..target_start + BLOCK_SIZE]
-            .iter()
-            .all(|byte| *byte == 0xa5)
+        .expect("a failed home flush must fail recovery");
+    if second_home_write_fails {
+        assert_eq!(failure.phase(), JournalReplayPhase::Replay);
+        assert!(failure.persistence_error().is_some());
+    } else {
+        assert_eq!(failure.phase(), JournalReplayPhase::Persist);
+    }
+
+    let mut inner = dev.into_inner();
+    let recorded = JournalSuperBlock::from_disk_bytes(&inner.data[128 * BLOCK_SIZE..][..1024]);
+    assert_eq!(
+        (recorded.s_start, recorded.s_sequence),
+        (superblock.s_start, superblock.s_sequence),
+        "home blocks that may not be durable must stay described by the log"
     );
+
+    // Lose every home write the failed flush covered, then replay again.
+    for home in homes {
+        inner.data[home.as_usize().unwrap() * BLOCK_SIZE..][..BLOCK_SIZE].fill(0);
+    }
+    let mut dev = Jbd2Dev::initial_jbd2dev(0, inner, true);
+    let mapping = (128..192).map(AbsoluteBN::new).collect();
+    dev.set_journal_superblock_with_mapping(recorded, mapping)
+        .expect("reinstall the journal the failed replay left");
+    assert_eq!(dev.journal_replay_checked(), ReplayStatus::Complete);
+    let inner = dev.into_inner();
+    for home in homes {
+        assert_eq!(
+            &inner.data[home.as_usize().unwrap() * BLOCK_SIZE..][..BLOCK_SIZE],
+            vec![0xa5; BLOCK_SIZE]
+        );
+    }
+}
+
+#[test]
+fn failed_home_flush_after_a_complete_replay_keeps_the_log() {
+    assert_failed_home_flush_keeps_the_log(false);
+}
+
+#[test]
+fn failed_home_flush_after_an_incomplete_replay_keeps_the_log() {
+    assert_failed_home_flush_keeps_the_log(true);
 }
 
 #[test]

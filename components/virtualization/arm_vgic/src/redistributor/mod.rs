@@ -569,10 +569,6 @@ impl VcpuInterruptState {
         &mut self.cpu_interface
     }
 
-    pub(crate) fn replace_cpu_interface(&mut self, state: CpuInterfaceState) {
-        self.cpu_interface = state;
-    }
-
     pub(crate) fn update_list_register_state(
         &mut self,
         index: usize,

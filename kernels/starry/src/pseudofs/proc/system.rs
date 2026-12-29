@@ -12,7 +12,7 @@ use ax_std::os::arceos::task::thread::ThreadState;
 use ax_time::{monotonic_time, wall_time};
 use axfs_ng_vfs::VfsResult;
 
-use crate::task::tasks;
+use crate::{namespace::NetNamespaceView, task::tasks};
 
 pub(super) fn render_meminfo() -> String {
     let total = ax_plat::mem::total_ram_size();
@@ -268,7 +268,7 @@ pub(super) fn render_stat() -> VfsResult<String> {
     Ok(buf)
 }
 
-pub(super) fn render_proc_net_arp(network: &crate::namespace::NetNamespaceView) -> String {
+pub(super) fn render_proc_net_arp(network: &NetNamespaceView) -> String {
     let mut entries = network.runtime().arp_entries();
     entries.sort_by(|a, b| {
         a.device
@@ -301,7 +301,7 @@ pub(super) fn render_proc_net_arp(network: &crate::namespace::NetNamespaceView) 
     buf
 }
 
-pub(super) fn render_proc_net_dev(network: &crate::namespace::NetNamespaceView) -> String {
+pub(super) fn render_proc_net_dev(network: &NetNamespaceView) -> String {
     let stats = network.runtime().net_dev_stats();
     render_proc_net_dev_from_stats(&stats)
 }
@@ -343,7 +343,7 @@ fn render_proc_net_dev_from_stats(stats: &[ax_net_runtime::NetDevStats]) -> Stri
     buf
 }
 
-pub(super) fn render_proc_net_snmp() -> String {
+pub(super) fn render_proc_net_snmp(_network: &NetNamespaceView) -> String {
     // The runtime has no per-protocol cumulative counters yet.
     // The fields below preserve the existing proc ABI.
     // TCP header/data layout matches Linux snmp4_tcp_list (net/ipv4/proc.c).

@@ -17,35 +17,51 @@ pub(crate) type NetNamespaceRef = Arc<RawSpinLock<NetNamespace>>;
 
 /// Network namespace identity shared through task and socket references.
 ///
-/// Sockets and sysfs retain a view of their creating namespace.
+/// Sockets, sysfs and proc reports retain a view of the selected namespace.
 /// The runtime owns independent device, route and transport tables.
 pub struct NetNamespace {
     runtime: Option<Arc<ax_net_runtime::NetworkNamespace>>,
     pub ns_id: u64,
     ping_groups: (u32, u32),
     user_namespace: UserNamespaceRef,
+    proc_owner: (u32, u32),
+    proc_identity: Arc<()>,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
 }
 
 impl NetNamespace {
     pub fn new_root() -> Self {
-        Self {
-            ping_groups: (1, 0),
-            ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            runtime: None,
-            user_namespace: ROOT_USER_NS.clone(),
-            sysfs: Arc::new(Mutex::new(None)),
-        }
+        Self::new(ROOT_USER_NS.clone(), None)
     }
 
     pub(crate) fn create(user_namespace: UserNamespaceRef) -> NetNamespaceRef {
-        Arc::new(RawSpinLock::new(Self {
+        Arc::new(RawSpinLock::new(Self::new(
+            user_namespace,
+            Some(ax_net_runtime::NetworkNamespace::new()),
+        )))
+    }
+
+    fn new(
+        user_namespace: UserNamespaceRef,
+        runtime: Option<Arc<ax_net_runtime::NetworkNamespace>>,
+    ) -> Self {
+        // proc_net_ns_init fixes each ID at creation, before a later uid/gid map.
+        let proc_owner = {
+            let user = user_namespace.lock_irqsave();
+            (
+                user.to_kernel_uid(0).unwrap_or(0),
+                user.to_kernel_gid(0).unwrap_or(0),
+            )
+        };
+        Self {
             ping_groups: (1, 0),
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            runtime: Some(ax_net_runtime::NetworkNamespace::new()),
+            runtime,
             user_namespace,
+            proc_owner,
+            proc_identity: Arc::new(()),
             sysfs: Arc::new(Mutex::new(None)),
-        }))
+        }
     }
 
     /// The immutable user namespace governing this network namespace.
@@ -88,6 +104,12 @@ impl NetNamespaceView {
 
     pub(crate) fn into_ref(self) -> NetNamespaceRef {
         self.0
+    }
+
+    /// Keep a task's old open reports distinct from a later network's inodes.
+    pub(crate) fn proc_metadata(&self) -> (Arc<()>, (u32, u32)) {
+        let network = self.0.lock_irqsave();
+        (network.proc_identity.clone(), network.proc_owner)
     }
 
     pub(crate) fn same_namespace(&self, other: &Self) -> bool {

@@ -23,10 +23,7 @@ use symbols::read_kallsyms;
 use system::read_dt_root_property;
 #[cfg(feature = "usb")]
 use system::render_proc_bus_usb_devices;
-use system::{
-    render_cpuinfo, render_diskstats, render_meminfo, render_proc_net_arp, render_proc_net_dev,
-    render_proc_net_snmp, render_stat, render_vmstat,
-};
+use system::{render_cpuinfo, render_diskstats, render_meminfo, render_stat, render_vmstat};
 use task::thread_directory;
 
 #[cfg(axtest_coverage)]
@@ -392,10 +389,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
 
     root.add("sys", sysctl::root(&fs));
 
-    root.add(
-        "net",
-        proc_link(fs.clone(), || Ok(String::from("self/net"))),
-    );
+    root.add("net", proc_link(fs.clone(), || Ok("self/net")));
 
     #[cfg(feature = "usb")]
     root.add("bus", {

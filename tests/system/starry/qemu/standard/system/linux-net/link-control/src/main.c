@@ -144,9 +144,9 @@ static void check_packet_permission(void)
     CHECK(socket(AF_PACKET, SOCK_STREAM, 0) == -1 && errno == ESOCKTNOSUPPORT);
 }
 
-static void check_arp(int expected)
+static void check_arp_at(const char *path, int expected)
 {
-    FILE *f = fopen("/proc/net/arp", "r");
+    FILE *f = fopen(path, "r");
     char line[512], address[64], hw[64], mask[64], dev[64], extra;
     unsigned type, flags;
     CHECK(f && fgets(line, sizeof(line), f));
@@ -154,6 +154,7 @@ static void check_arp(int expected)
           strstr(line, "HW address") && strstr(line, "Device"));
     int found = 0;
     while (fgets(line, sizeof(line), f)) {
+        CHECK(expected);
         CHECK(sscanf(line, "%63s %x %x %63s %63s %63s %c",
                      address, &type, &flags, hw, mask, dev, &extra) == 6);
         CHECK(!strcmp(dev, name));
@@ -162,6 +163,50 @@ static void check_arp(int expected)
         ++found;
     }
     CHECK(!ferror(f) && fclose(f) == 0 && found == expected);
+}
+
+static void check_arp(int expected)
+{
+    check_arp_at("/proc/net/arp", expected);
+}
+
+static void check_dev(FILE *file, int present)
+{
+    char line[512];
+    int loopback = 0, tap = 0;
+    CHECK(file);
+    while (fgets(line, sizeof(line), file)) {
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = 0;
+        const char *iface = line + strspn(line, " \t");
+        loopback |= !strcmp(iface, "lo");
+        tap |= !strcmp(iface, name);
+    }
+    CHECK(!ferror(file) && loopback && tap == present);
+    CHECK(fclose(file) == 0);
+}
+
+static void check_proc_net(FILE *original)
+{
+    char link[32], parent[64], line[512];
+    CHECK(readlink("/proc/net", link, sizeof(link)) == 8 && !memcmp(link, "self/net", 8));
+    // The old descriptor has not been read yet. Only a fresh lookup follows unshare.
+    check_dev(original, 1);
+    check_dev(fopen("/proc/net/dev", "r"), 0);
+    snprintf(parent, sizeof(parent), "/proc/%d/net/dev", getppid());
+    check_dev(fopen(parent, "r"), 1);
+    snprintf(parent, sizeof(parent), "/proc/%d/net/arp", getppid());
+    check_arp_at(parent, 1);
+    check_arp(0);
+    FILE *snmp = fopen("/proc/net/snmp", "r");
+    int tcp = 0, udp = 0;
+    CHECK(snmp);
+    while (fgets(line, sizeof(line), snmp)) {
+        tcp |= !strncmp(line, "Tcp:", 4);
+        udp |= !strncmp(line, "Udp:", 4);
+    }
+    CHECK(!ferror(snmp) && tcp && udp && fclose(snmp) == 0);
 }
 
 static void arp_exchange(int nl, int tap)
@@ -384,7 +429,10 @@ int main(void)
     CHECK(child >= 0);
     if (!child) {
         CHECK(close(channel[0]) == 0);
+        FILE *original = fopen("/proc/net/dev", "r");
+        CHECK(original);
         CHECK(unshare(CLONE_NEWNET | CLONE_NEWUSER) == 0);
+        check_proc_net(original);
         struct sockaddr_nl destination = {.nl_family = AF_NETLINK, .nl_pid = 1};
         CHECK(sendto(event, "event", 5, 0, (void *)&destination, sizeof(destination)) == -1 && errno == EPERM);
         check_protocols();
@@ -405,7 +453,6 @@ int main(void)
         CHECK(close(received) == 0 && close(channel[1]) == 0);
         dump(fresh, RTM_GETLINK, 0, 0);
         dump(fresh, RTM_GETADDR, 0, 0);
-        check_arp(0);
         CHECK(close(fresh) == 0);
         _exit(0);
     }
