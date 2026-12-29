@@ -634,10 +634,71 @@ cleanup:
 	TEST_DONE();
 }
 
+static void test_fcntl_noatime(void)
+{
+	TEST_START("fcntl_noatime");
+	sys_unlink_ignore(TMPFILE);
+	int writer = sys_open_at(TMPFILE, O_CREAT | O_EXCL | O_WRONLY, 0600);
+	CHECK_RET(write(writer, "x", 1), 1, "seed file");
+	CHECK_RET(close(writer), 0, "close writer");
+
+	struct timespec times[2] = { { .tv_sec = 42 }, { .tv_nsec = UTIME_OMIT } };
+	CHECK_RET(syscall(SYS_utimensat, AT_FDCWD, TMPFILE, times, 0), 0,
+		  "set old atime");
+	int fd = sys_open_at(TMPFILE, O_RDONLY, 0);
+	int other = sys_open_at(TMPFILE, O_RDONLY | O_NOATIME, 0);
+	int alias = dup(fd);
+	CHECK(alias >= 0, "duplicate fd");
+	int original = fcntl(fd, F_GETFL);
+	CHECK(original >= 0 && !(original & O_NOATIME), "initial flags");
+
+	CHECK_RET(fcntl(other, F_GETFL), original | O_NOATIME, "initial O_NOATIME");
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork non-owner");
+	if (pid == 0) {
+		if (syscall(SYS_setresuid, 1000, 1000, 1000) != 0)
+			_exit(2);
+		/* Only enabling the bit needs ownership. */
+		if (fcntl(other, F_SETFL, O_NOATIME) != 0 ||
+		    fcntl(other, F_SETFL, 0) != 0)
+			_exit(3);
+		int flags = O_NOATIME | O_APPEND | O_NONBLOCK;
+		_exit(fcntl(alias, F_SETFL, flags) == -1 && errno == EPERM ? 0 : 1);
+	}
+	if (pid > 0) {
+		int status;
+		CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+			      WEXITSTATUS(status) == 0, "non-owner can retain/clear but not enable");
+		CHECK_RET(fcntl(fd, F_GETFL), original, "rejection preserves all flags");
+	}
+
+	CHECK_RET(fcntl(alias, F_SETFL, O_NOATIME), 0, "enable via dup");
+	CHECK_RET(fcntl(fd, F_GETFL), original | O_NOATIME, "shared status flags");
+	CHECK_RET(fcntl(other, F_GETFL), original, "independent open");
+	char byte;
+	CHECK_RET(read(fd, &byte, 1), 1, "read with O_NOATIME");
+	/* Clearing before the last close must not retroactively charge the read. */
+	CHECK_RET(fcntl(fd, F_SETFL, 0), 0, "clear O_NOATIME");
+	CHECK_RET(fcntl(alias, F_GETFL), original, "dup sees cleared flags");
+	CHECK_RET(close(alias), 0, "close dup");
+	CHECK_RET(close(fd), 0, "close original");
+	CHECK(timespec_eq(fd_status(other).st_atim, times[0]), "atime preserved");
+
+	CHECK_RET(read(other, &byte, 1), 1, "ordinary read");
+	CHECK_RET(fcntl(other, F_SETFL, O_NOATIME), 0, "enable after read");
+	CHECK_RET(close(other), 0, "close independent fd");
+	struct stat st;
+	CHECK(stat(TMPFILE, &st) == 0 && st.st_atim.tv_sec > times[0].tv_sec,
+	      "earlier ordinary read still updates atime");
+	CHECK_CLEANUP(unlink(TMPFILE) == 0, "unlink noatime file");
+	TEST_DONE();
+}
+
 int main(void)
 {
 	printf("STARRY_GROUPED_TEST_START\n");
 
+	test_fcntl_noatime();
 	test_create_timestamps();
 	test_chmod_chown_ctime();
 	test_link_and_unlink_ctime();

@@ -5,7 +5,7 @@ use core::{
     ops::ControlFlow,
 };
 
-use ax_fs_ng::vfs::{OpenOptions, OpenResult, ResolveFlags};
+use ax_fs_ng::vfs::{FileFlags, OpenOptions, OpenResult, ResolveFlags};
 use ax_memory_addr::PAGE_SIZE_4K;
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
@@ -137,6 +137,14 @@ fn add_to_fd(
                 Arc::new(File::new_device(file, flags, device)?)
             } else {
                 let file = Arc::new(File::new(bind_opened_control(current, file, cred), flags)?);
+                // Only seed effective NOATIME for an authorized opener. Open
+                // admission is separate from changes to the live status flags.
+                if flags & O_NOATIME != 0
+                    && file.is_regular_file()
+                    && check_noatime_owner(cred, file.inner().location().metadata()?.uid).is_ok()
+                {
+                    file.inner().set_flag(FileFlags::NOATIME, true);
+                }
                 match Memfd::from_open_file(file.clone()) {
                     Some(memfd) => memfd,
                     None => file,
@@ -295,6 +303,14 @@ fn open_namespace(ns: Arc<NsFd>, flags: u32) -> StarryResult<i32> {
     add_file_like(ns, flags & O_CLOEXEC != 0)
 }
 
+fn check_noatime_owner(cred: &Cred, uid: u32) -> StarryResult<()> {
+    if cred.fsuid != uid && !cred.has_cap_fowner() {
+        Err(StarryError::OperationNotPermitted)
+    } else {
+        Ok(())
+    }
+}
+
 fn check_proc_pipe_reopen_permissions(cred: &Cred, stat: &Kstat, flags: u32) -> StarryResult<()> {
     use axfs_ng_vfs::NodePermission as Perm;
 
@@ -316,8 +332,8 @@ fn check_proc_pipe_reopen_permissions(cred: &Cred, stat: &Kstat, flags: u32) -> 
         false,
         required,
     )?;
-    if flags & O_NOATIME != 0 && cred.fsuid != stat.uid && !cred.has_cap_fowner() {
-        return Err(StarryError::OperationNotPermitted);
+    if flags & O_NOATIME != 0 {
+        check_noatime_owner(cred, stat.uid)?;
     }
     Ok(())
 }
@@ -790,6 +806,20 @@ pub fn sys_fcntl(
         F_DUPFD_CLOEXEC => dup_fd_min(current, fd, arg as _, true),
         F_SETFL => {
             let f = get_file_like(fd)?;
+            let noatime = arg & O_NOATIME as usize != 0;
+            let change_noatime = f.downcast_ref::<File>().filter(|file| {
+                file.is_regular_file()
+                    && file.inner().flags().contains(FileFlags::NOATIME) != noatime
+            });
+            // Check only the transition to O_NOATIME, before mutating any flags.
+            if let Some(file) = change_noatime
+                && noatime
+            {
+                check_noatime_owner(
+                    &current.as_thread().cred(),
+                    file.inner().location().metadata()?.uid,
+                )?;
+            }
             // linux-raw-sys exposes the O_ASYNC file status bit as FASYNC.
             let async_mode = arg & (FASYNC as usize) != 0;
             let async_mode_changed = async_mode != f.async_mode();
@@ -800,6 +830,9 @@ pub fn sys_fcntl(
             f.set_append(arg & (O_APPEND as usize) > 0)?;
             if async_mode_changed {
                 f.set_async_mode(async_mode)?;
+            }
+            if let Some(file) = change_noatime {
+                file.inner().set_flag(FileFlags::NOATIME, noatime);
             }
             Ok(0)
         }

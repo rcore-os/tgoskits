@@ -16,7 +16,7 @@ use axfs_ng_vfs::{
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
-    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL},
+    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL, O_NOATIME},
     ioctl::{FIONREAD, TIOCSCTTY},
 };
 
@@ -319,9 +319,13 @@ impl File {
         })
     }
 
+    pub(crate) fn is_regular_file(&self) -> bool {
+        !self.inner.is_path() && self.inner.location().node_type() == NodeType::RegularFile
+    }
+
     fn owner_state(&self) -> StarryResult<&Mutex<Option<FileOwner>>> {
         // File also wraps devices and path-only handles, which keep their prior behavior.
-        if self.inner.is_path() || self.inner.location().node_type() != NodeType::RegularFile {
+        if !self.is_regular_file() {
             return Err(StarryError::NotATty);
         }
         Ok(&self.owner)
@@ -590,7 +594,14 @@ impl FileLike for File {
     }
 
     fn open_flags(&self) -> u32 {
-        self.open_flags
+        if !self.is_regular_file() {
+            return self.open_flags;
+        }
+        if self.inner.flags().contains(FileFlags::NOATIME) {
+            self.open_flags | O_NOATIME
+        } else {
+            self.open_flags & !O_NOATIME
+        }
     }
 
     fn path(&self) -> Cow<'_, str> {

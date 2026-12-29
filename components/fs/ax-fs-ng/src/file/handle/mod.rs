@@ -25,6 +25,9 @@ mod data;
 pub use backend::{FileBackend, MAX_PACKET_RECORD, OpenedFileIo};
 pub use data::{FileDataBinding, FileDataHandle};
 
+const ACCESSED: u8 = 1;
+const WRITTEN: u8 = 2;
+
 /// Provides `std::fs::File`-like interface.
 pub struct File {
     pub(super) write_access: Option<Arc<WriteAccess>>,
@@ -330,7 +333,10 @@ impl File {
 
     /// Reads at an explicit offset with the access accounting of [Self::read].
     pub fn read_for_io(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        self.access_flags.fetch_or(1, Ordering::AcqRel);
+        // Sample at I/O time: F_SETFL can change NOATIME before the final close.
+        if !self.flags().contains(FileFlags::NOATIME) {
+            self.access_flags.fetch_or(ACCESSED, Ordering::AcqRel);
+        }
         self.read_at(dst, offset)
     }
 
@@ -349,7 +355,12 @@ impl File {
     }
 
     fn check_write(&self) -> ax_io::Result<()> {
-        self.access_flags.fetch_or(3, Ordering::AcqRel);
+        let updates = if self.flags().contains(FileFlags::NOATIME) {
+            WRITTEN
+        } else {
+            ACCESSED | WRITTEN
+        };
+        self.access_flags.fetch_or(updates, Ordering::AcqRel);
         // O_RDONLY|O_APPEND must not grant write access.
         self.access(FileFlags::WRITE)
             .map_err(vfs_error_to_io_error)?;
@@ -456,8 +467,8 @@ impl Drop for File {
         if needs_metadata_update_on_drop(self.inner.location(), flags) {
             #[cfg(test)]
             DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-            let read = flags & 1 != 0;
-            let written = flags & 2 != 0;
+            let read = flags & ACCESSED != 0;
+            let written = flags & WRITTEN != 0;
             let result = self.inner.location().with_metadata_transaction(|tx| {
                 // Sample once inside the inode transaction so commit order matches
                 // timestamp order. Pure reads update only `atime`; writes update
