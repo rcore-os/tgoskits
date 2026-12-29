@@ -1198,21 +1198,21 @@ pub fn sys_renameat2(
     Ok(0)
 }
 
-fn run_sync_stages<PageSync, RootSync, BlockSync>(
+fn run_sync_stages<PageSync, FilesystemSync, BlockSync>(
     page_sync: PageSync,
-    root_sync: RootSync,
+    filesystem_sync: FilesystemSync,
     block_sync: BlockSync,
 ) -> StarryResult<isize>
 where
     PageSync: FnOnce() -> StarryResult<()>,
-    RootSync: FnOnce() -> StarryResult<()>,
+    FilesystemSync: FnOnce() -> StarryResult<()>,
     BlockSync: FnOnce() -> StarryResult<()>,
 {
     if let Err(error) = page_sync() {
         warn!("sync(2) page-cache writeback failed: {error:?}");
     }
-    if let Err(error) = root_sync() {
-        warn!("sync(2) root-filesystem writeback failed: {error:?}");
+    if let Err(error) = filesystem_sync() {
+        warn!("sync(2) filesystem writeback failed: {error:?}");
     }
     if let Err(error) = block_sync() {
         warn!("sync(2) block-cache writeback failed: {error:?}");
@@ -1223,7 +1223,6 @@ where
 }
 
 pub fn sys_sync() -> StarryResult<isize> {
-    // Only syncs root filesystem; does not iterate all mount points like Linux sync(2).
     // Write back ax-fs-ng page cache first, then flush filesystem metadata.
     run_sync_stages(
         || {
@@ -1231,13 +1230,11 @@ pub fn sys_sync() -> StarryResult<isize> {
             Ok(())
         },
         || {
-            current_fs_context().lock().root_dir().sync(false)?;
+            ax_fs_ng::flush_filesystems()?;
             Ok(())
         },
         || {
-            // The root sync above only reaches the root filesystem's device path;
-            // write back block-cache dirt of every device (other partitions) and
-            // issue their flush barriers.
+            // Also flush block-cache writes outside a mounted filesystem.
             #[cfg(any(feature = "ext4", feature = "fat"))]
             ax_block::block::sync_all_block_caches()?;
             Ok(())
@@ -1266,7 +1263,7 @@ mod tests {
     #[test]
     fn sync_attempts_every_stage_and_returns_success() {
         let page_called = Cell::new(false);
-        let root_called = Cell::new(false);
+        let filesystem_called = Cell::new(false);
         let block_called = Cell::new(false);
 
         let result = run_sync_stages(
@@ -1275,7 +1272,7 @@ mod tests {
                 Err(StarryError::Io)
             },
             || {
-                root_called.set(true);
+                filesystem_called.set(true);
                 Err(StarryError::ReadOnlyFilesystem)
             },
             || {
@@ -1286,8 +1283,8 @@ mod tests {
 
         assert!(page_called.get());
         assert!(
-            root_called.get(),
-            "root sync was skipped after a page-cache error"
+            filesystem_called.get(),
+            "filesystem sync was skipped after a page-cache error"
         );
         assert!(
             block_called.get(),

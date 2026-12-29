@@ -478,6 +478,9 @@ impl Filesystem {
     /// Returns filesystem-wide usage statistics.
     pub fn stat(&self) -> VfsResult<StatFs>;
 
+    /// Flushes pending backend changes without closing the mount.
+    pub fn flush(&self) -> VfsResult<()>;
+
     /// Flushes and shuts down the filesystem before its backing store is released.
     pub fn shutdown(&self) -> VfsResult<()>;
 }

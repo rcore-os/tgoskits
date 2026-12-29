@@ -109,6 +109,13 @@ pub fn filesystem_domain() -> &'static Arc<VfsDomain> {
     DOMAIN.call_once(|| VfsDomain::with_mount_admission(Some(mounts::registry().clone())))
 }
 
+/// Flushes the live filesystem instances after global page writeback.
+/// Bind mounts share a single instance. A failed flush does not prevent
+/// the remaining backends from submitting their writes.
+pub fn flush_filesystems() -> VfsResult<()> {
+    mounts::registry().flush()
+}
+
 /// Reserves the mount set and flushes cached files before a terminal transition.
 /// Stop external producers first, as for [`shutdown_filesystems`]. This may
 /// block. A cache error or cancellation leaves active mounts available; no

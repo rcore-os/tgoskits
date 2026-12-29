@@ -51,6 +51,9 @@ fn disk_root_round_trip_and_shutdown() {
     );
 
     // Exclusive creation prevents a dirty fixture from silently passing.
+    // Start with a clean volume. Only a non-root parent and its new
+    // child will be dirty, so syncing the root inode cannot satisfy this.
+    parent.filesystem().flush().unwrap();
     context
         .create_dir(
             DIR,
@@ -60,6 +63,14 @@ fn disk_root_round_trip_and_shutdown() {
             &AllowAllPolicy,
         )
         .unwrap();
+    let pending = root_block_stats().unwrap().1.sectors_written;
+    ax_fs_ng::flush_filesystems().unwrap();
+    let committed = root_block_stats().unwrap().1.sectors_written;
+    ax_std::println!("kext4 nested directory sync sectors={pending}->{committed}");
+    assert!(
+        committed > pending,
+        "global sync did not submit the nested directory transaction"
+    );
     context.write(SOURCE, b"first").unwrap();
     let after_sync = root_block_stats().unwrap().1;
     block_on(Box::pin(async {

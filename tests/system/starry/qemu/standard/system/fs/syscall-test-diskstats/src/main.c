@@ -2,6 +2,8 @@
 #include "test_framework.h"
 #include <fcntl.h>
 #include <stdint.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 /*
@@ -165,9 +167,16 @@ int main(void)
 
         CHECK(s1[READS] >= s0[READS], "reads 单调不减");
         CHECK(s1[SECTORS_READ] >= s0[SECTORS_READ], "sectors_read 单调不减");
+        // Change metadata without dirtying a data page. Device counters are
+        // shared, so the isolated disk test checks the transaction itself.
+        unsigned long long s2[DISKSTATS_FIELDS] = {0};
+        CHECK(chmod(path, 0600) == 0, "change file metadata");
+        CHECK(syscall(SYS_sync) == 0, "sync returns zero");
+        CHECK(read_nvme(s2) == DISKSTATS_FIELDS && s2[SECTORS_WRITTEN] > s1[SECTORS_WRITTEN],
+              "writes observed after chmod and sync");
         unlink(path);
     }
 
-    // 15 = 本文件 CHECK 总数; 少跑(如探测路径不可写跳过写块) -> FAIL。
-    TEST_DONE(15);
+    // 18 = 本文件 CHECK 总数; 少跑(如探测路径不可写跳过写块) -> FAIL。
+    TEST_DONE(18);
 }
