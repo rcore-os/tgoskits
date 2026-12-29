@@ -48,11 +48,18 @@ struct Pending {
     deadline: Option<u64>,
 }
 
+// The slot's allocation follows ownership from submission through completion.
+// Keeping only pointers in the tree avoids reserving a full leaf of buffers.
+enum Slot {
+    Pending(Pending),
+    Complete(Completion),
+}
+
 #[derive(Default)]
 pub(super) struct Queue {
     sequence: u64,
-    waiting: BTreeMap<RequestId, Pending>,
-    completed: BTreeMap<RequestId, Completion>,
+    slots: BTreeMap<RequestId, Box<Slot>>,
+    completed: BTreeSet<RequestId>,
     deadlines: BTreeSet<(u64, RequestId)>,
     by_socket: BTreeMap<SocketId, BTreeSet<RequestId>>,
     runnable: BTreeSet<RequestId>,
@@ -65,10 +72,8 @@ impl Queue {
         }
     }
 
-    fn remove(&mut self, token: RequestId) -> Option<Pending> {
-        let pending = self.waiting.remove(&token)?;
-        let id = pending.request.socket();
-        if let Some(deadline) = pending.deadline {
+    fn detach(&mut self, token: RequestId, id: SocketId, deadline: Option<u64>) {
+        if let Some(deadline) = deadline {
             self.deadlines.remove(&(deadline, token));
         }
         self.runnable.remove(&token);
@@ -78,7 +83,6 @@ impl Queue {
                 self.by_socket.remove(&id);
             }
         }
-        Some(pending)
     }
 }
 
@@ -173,9 +177,7 @@ impl Stack {
                 error: Error::TimedOut,
             });
         }
-        if self.requests.waiting.len() + self.requests.completed.len() >= self.config.queue
-            || self.requests.sequence == u64::MAX
-        {
+        if self.requests.slots.len() >= self.config.queue || self.requests.sequence == u64::MAX {
             return Err(SubmitError::Busy(request));
         }
         match request.execute(self, true, None) {
@@ -191,9 +193,10 @@ impl Stack {
                 if let Some(at) = deadline {
                     self.requests.deadlines.insert((at, token));
                 }
-                self.requests
-                    .waiting
-                    .insert(token, Pending { request, deadline });
+                self.requests.slots.insert(
+                    token,
+                    Box::new(Slot::Pending(Pending { request, deadline })),
+                );
                 Ok(Submission::Pending(token))
             }
             Err(error) => Err(SubmitError::Rejected { request, error }),
@@ -210,17 +213,31 @@ impl Stack {
     }
 
     pub fn cancel(&mut self, token: RequestId) -> Option<Request> {
-        let request = self.requests.remove(token)?.request;
+        if self.requests.completed.contains(&token) {
+            return None;
+        }
+        let Slot::Pending(Pending { request, deadline }) = *self.requests.slots.remove(&token)?
+        else {
+            unreachable!("completed slot without a completion index")
+        };
+        self.requests.detach(token, request.socket(), deadline);
         self.abort_connect(&request);
         Some(request)
     }
 
     pub fn take_completion(&mut self, token: RequestId) -> Option<Completion> {
-        self.requests.completed.remove(&token)
+        if !self.requests.completed.remove(&token) {
+            return None;
+        }
+        let Slot::Complete(result) = *self.requests.slots.remove(&token).unwrap() else {
+            unreachable!("pending slot in completion index")
+        };
+        Some(result)
     }
 
     pub fn pop_completion(&mut self) -> Option<(RequestId, Completion)> {
-        self.requests.completed.pop_first()
+        let token = *self.requests.completed.first()?;
+        Some((token, self.take_completion(token)?))
     }
 
     pub(super) fn service_requests(&mut self, budget: usize) -> usize {
@@ -234,7 +251,10 @@ impl Stack {
             let Some(token) = expired.or_else(|| self.requests.runnable.pop_first()) else {
                 return used;
             };
-            let mut pending = self.requests.waiting.remove(&token).unwrap();
+            let mut slot = self.requests.slots.remove(&token).unwrap();
+            let Slot::Pending(mut pending) = *slot else {
+                unreachable!("completed slot still runnable")
+            };
             let id = pending.request.socket();
             let result = if expired.is_some() {
                 self.abort_connect(&pending.request);
@@ -242,14 +262,15 @@ impl Stack {
             } else {
                 pending.request.execute(self, false, None)
             };
-            self.requests.waiting.insert(token, pending);
-            if matches!(result, Err(Error::WouldBlock)) {
-                continue;
-            }
-            let pending = self.requests.remove(token).unwrap();
-            let completion = result.map_err(|error| (pending.request, error));
-            self.events.insert(id);
-            self.requests.completed.insert(token, completion);
+            *slot = if matches!(result, Err(Error::WouldBlock)) {
+                Slot::Pending(pending)
+            } else {
+                self.requests.detach(token, id, pending.deadline);
+                self.events.insert(id);
+                self.requests.completed.insert(token);
+                Slot::Complete(result.map_err(|error| (pending.request, error)))
+            };
+            self.requests.slots.insert(token, slot);
         }
         budget
     }

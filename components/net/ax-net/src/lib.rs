@@ -4,6 +4,7 @@
 extern crate alloc;
 
 use alloc::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
     vec,
     vec::Vec,
@@ -308,7 +309,9 @@ pub struct Stack {
     ip_id: u32,
     paths: BTreeMap<(IpAddr, IpAddr), (usize, u64)>,
     port: u16,
-    sockets: BTreeMap<SocketId, Socket>,
+    // Keep leaf nodes small even when only one socket exists. A new map
+    // otherwise allocates space for a full node of transport control blocks.
+    sockets: BTreeMap<SocketId, Box<Socket>>,
     ports: BTreeMap<(Kind, u16), BTreeSet<SocketId>>,
     legacy: BTreeMap<(u32, bool), u64>,
     groups: BTreeMap<(u32, IpAddr), multicast::Group>,
@@ -372,11 +375,14 @@ impl Stack {
     }
 
     fn get(&self, id: SocketId) -> R<&Socket> {
-        self.sockets.get(&id).ok_or(Error::Closed)
+        self.sockets.get(&id).map(Box::as_ref).ok_or(Error::Closed)
     }
 
     fn get_mut(&mut self, id: SocketId) -> R<&mut Socket> {
-        self.sockets.get_mut(&id).ok_or(Error::Closed)
+        self.sockets
+            .get_mut(&id)
+            .map(Box::as_mut)
+            .ok_or(Error::Closed)
     }
 
     pub fn open(&mut self, kind: Kind, v6: bool) -> R<SocketId> {
@@ -396,7 +402,7 @@ impl Stack {
         let mut socket = Socket::new(kind, v6);
         socket.opts.send_buf = socket.opts.send_buf.min(self.config.socket_buffer_bytes);
         socket.opts.recv_buf = socket.opts.recv_buf.min(self.config.socket_buffer_bytes);
-        self.sockets.insert(self.next, socket);
+        self.sockets.insert(self.next, Box::new(socket));
         if let Kind::Raw(proto) = kind {
             self.raw.entry(proto).or_default().insert(self.next);
         }
