@@ -9,8 +9,8 @@ pub(crate) const MAX_LIST_REGISTERS: usize = 16;
 /// Preemption requires a strict drop in group priority at every nesting level,
 /// and a group priority is derived from the 8-bit priority field, so no legal
 /// guest can hold more than 256 active priority layers. Keeping the stack
-/// inline makes `CpuInterfaceState::clone`, and therefore the CPU-interface
-/// snapshot on the load/save path, allocation-free.
+/// inline avoids allocation on acknowledgement. The backend snapshot excludes
+/// the stack because only the emulated GICv2 interface uses it.
 const MAX_V2_ACTIVE_DEPTH: usize = 256;
 
 /// Allocation-free failure of one list-register state check.
@@ -227,39 +227,155 @@ impl ListRegisterState {
     }
 }
 
-/// Complete ICH state saved for one vCPU.
+/// CPU-interface fields shared by the canonical state and its hot-path view.
+///
+/// This is the single declaration of the hardware-visible CPU-interface
+/// header, list registers and GICv2 configuration scalars. Adding a field
+/// here automatically keeps both [`CpuInterfaceState`] and
+/// [`CpuInterfaceSnapshot`] aligned.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CpuInterfaceState {
+struct CpuInterfaceCore {
     hcr: u64,
     vmcr: u64,
     apr: [u64; 4],
     list_registers: [Option<ListRegisterState>; MAX_LIST_REGISTERS],
-    withdrawn_pending: [Option<IntId>; MAX_LIST_REGISTERS],
     list_register_count: usize,
     v2_enabled: bool,
     v2_priority_mask: Priority,
     v2_binary_point: u8,
     v2_eoi_mode: bool,
+}
+
+impl CpuInterfaceCore {
+    fn new(list_register_count: usize) -> Self {
+        Self {
+            hcr: 1,
+            vmcr: ICH_VMCR_VENG1 | ICH_VMCR_VPMR_MASK,
+            apr: [0; 4],
+            list_registers: [None; MAX_LIST_REGISTERS],
+            list_register_count,
+            v2_enabled: false,
+            v2_priority_mask: Priority::new(0),
+            v2_binary_point: 0,
+            v2_eoi_mode: false,
+        }
+    }
+}
+
+/// Complete ICH state saved for one vCPU.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CpuInterfaceState {
+    core: CpuInterfaceCore,
+    withdrawn_pending: [Option<IntId>; MAX_LIST_REGISTERS],
     /// Active GICv2 deliveries, innermost (highest group priority) last.
     v2_active_stack: [Option<(IntId, Priority)>; MAX_V2_ACTIVE_DEPTH],
     /// Occupied entries at the front of [`Self::v2_active_stack`].
     v2_active_depth: usize,
 }
 
+/// Compact hot-path view of the CPU-interface header and list registers.
+///
+/// The GICv3 load/save transaction only programs header registers and a small
+/// set of list registers. Using this view instead of `CpuInterfaceState`
+/// avoids copying the inline GICv2 active-priority stack on every guest
+/// entry/exit while retaining every field the backend and merge need.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CpuInterfaceSnapshot {
+    core: CpuInterfaceCore,
+}
+
+impl CpuInterfaceSnapshot {
+    pub(crate) fn capture(state: &CpuInterfaceState) -> Self {
+        Self {
+            core: state.core.clone(),
+        }
+    }
+
+    /// Returns ICH_HCR_EL2 state.
+    pub const fn hcr(&self) -> u64 {
+        self.core.hcr
+    }
+
+    /// Updates ICH_HCR_EL2 state.
+    pub fn set_hcr(&mut self, value: u64) {
+        self.core.hcr = value;
+    }
+
+    /// Returns ICH_VMCR_EL2 state.
+    pub const fn vmcr(&self) -> u64 {
+        self.core.vmcr
+    }
+
+    /// Updates ICH_VMCR_EL2 state.
+    pub fn set_vmcr(&mut self, value: u64) {
+        self.core.vmcr = value;
+    }
+
+    /// Returns the guest-visible common ICC control bits.
+    pub const fn icc_control(&self) -> u64 {
+        ((self.core.vmcr & ICH_VMCR_VEOIM != 0) as u64) << 1
+    }
+
+    /// Returns saved active-priority registers.
+    pub const fn apr(&self) -> &[u64; 4] {
+        &self.core.apr
+    }
+
+    /// Updates one active-priority register.
+    pub fn set_apr(&mut self, index: usize, value: u64) -> bool {
+        if let Some(register) = self.core.apr.get_mut(index) {
+            *register = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns all list-register slots.
+    pub fn list_registers(&self) -> &[Option<ListRegisterState>] {
+        &self.core.list_registers[..self.core.list_register_count]
+    }
+
+    /// Returns mutable list-register slots for a checked backend save.
+    pub fn list_registers_mut(&mut self) -> &mut [Option<ListRegisterState>] {
+        &mut self.core.list_registers[..self.core.list_register_count]
+    }
+
+    /// Returns the span containing all occupied LRs, including holes.
+    pub fn used_list_registers(&self) -> usize {
+        self.list_registers()
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |index| index + 1)
+    }
+
+    /// Returns whether the GICv2 compatibility interface is enabled.
+    pub const fn v2_enabled(&self) -> bool {
+        self.core.v2_enabled
+    }
+
+    /// Returns the GICv2 virtual priority mask.
+    pub const fn v2_priority_mask(&self) -> Priority {
+        self.core.v2_priority_mask
+    }
+
+    /// Returns the GICv2 virtual binary point.
+    pub const fn v2_binary_point(&self) -> u8 {
+        self.core.v2_binary_point
+    }
+
+    /// Returns whether split EOI/deactivation mode is enabled.
+    pub const fn v2_eoi_mode(&self) -> bool {
+        self.core.v2_eoi_mode
+    }
+}
+
 impl CpuInterfaceState {
     pub(crate) fn new(list_register_count: usize) -> Self {
         assert!((1..=MAX_LIST_REGISTERS).contains(&list_register_count));
         Self {
-            hcr: 1,
-            vmcr: ICH_VMCR_VENG1 | ICH_VMCR_VPMR_MASK,
-            apr: [0; 4],
-            list_registers: [None; MAX_LIST_REGISTERS],
+            core: CpuInterfaceCore::new(list_register_count),
             withdrawn_pending: [None; MAX_LIST_REGISTERS],
-            list_register_count,
-            v2_enabled: false,
-            v2_priority_mask: Priority::new(0),
-            v2_binary_point: 0,
-            v2_eoi_mode: false,
             v2_active_stack: [None; MAX_V2_ACTIVE_DEPTH],
             v2_active_depth: 0,
         }
@@ -267,17 +383,17 @@ impl CpuInterfaceState {
 
     /// Returns ICH_HCR_EL2 state.
     pub const fn hcr(&self) -> u64 {
-        self.hcr
+        self.core.hcr
     }
 
     /// Updates ICH_HCR_EL2 state.
     pub fn set_hcr(&mut self, value: u64) {
-        self.hcr = value;
+        self.core.hcr = value;
     }
 
     pub(crate) fn take_eoi_count(&mut self) -> usize {
-        let count = ((self.hcr & ICH_HCR_EOI_COUNT_MASK) >> ICH_HCR_EOI_COUNT_SHIFT) as usize;
-        self.hcr &= !ICH_HCR_EOI_COUNT_MASK;
+        let count = ((self.core.hcr & ICH_HCR_EOI_COUNT_MASK) >> ICH_HCR_EOI_COUNT_SHIFT) as usize;
+        self.core.hcr &= !ICH_HCR_EOI_COUNT_MASK;
         count
     }
 
@@ -289,7 +405,7 @@ impl CpuInterfaceState {
     ) {
         let managed =
             ICH_HCR_UIE | ICH_HCR_LRENPIE | ICH_HCR_NPIE | ICH_HCR_TDIR | ICH_HCR_EOI_COUNT_MASK;
-        let mut hcr = (self.hcr & !managed) | ICH_HCR_ENABLE;
+        let mut hcr = (self.core.hcr & !managed) | ICH_HCR_ENABLE;
         if pending_outside_lrs || active_outside_lrs {
             hcr |= ICH_HCR_UIE;
         }
@@ -302,50 +418,52 @@ impl CpuInterfaceState {
         if trap_deactivation {
             hcr |= ICH_HCR_TDIR;
         }
-        self.hcr = hcr;
+        self.core.hcr = hcr;
     }
 
     /// Returns ICH_VMCR_EL2 state.
     pub const fn vmcr(&self) -> u64 {
-        self.vmcr
+        self.core.vmcr
     }
 
     /// Updates ICH_VMCR_EL2 state.
     pub fn set_vmcr(&mut self, value: u64) {
-        self.vmcr = value;
+        self.core.vmcr = value;
     }
 
     /// Returns the guest-visible common ICC control bits.
     pub const fn icc_control(&self) -> u64 {
-        ((self.vmcr & ICH_VMCR_VEOIM != 0) as u64) << 1
+        ((self.core.vmcr & ICH_VMCR_VEOIM != 0) as u64) << 1
     }
 
     /// Updates writable common ICC control bits.
     pub fn set_icc_control(&mut self, value: u64) {
         if value & (1 << 1) != 0 {
-            self.vmcr |= ICH_VMCR_VEOIM;
+            self.core.vmcr |= ICH_VMCR_VEOIM;
         } else {
-            self.vmcr &= !ICH_VMCR_VEOIM;
+            self.core.vmcr &= !ICH_VMCR_VEOIM;
         }
     }
 
     /// Returns the guest-visible virtual priority mask.
     pub const fn icc_priority_mask(&self) -> u8 {
-        ((self.vmcr & ICH_VMCR_VPMR_MASK) >> ICH_VMCR_VPMR_SHIFT) as u8
+        ((self.core.vmcr & ICH_VMCR_VPMR_MASK) >> ICH_VMCR_VPMR_SHIFT) as u8
     }
 
     pub(crate) const fn guest_group_enabled(&self) -> bool {
-        self.vmcr & ICH_VMCR_VENG1 != 0
+        self.core.vmcr & ICH_VMCR_VENG1 != 0
     }
 
     /// Updates the guest-visible virtual priority mask.
     pub fn set_icc_priority_mask(&mut self, value: u8) {
-        self.vmcr = (self.vmcr & !ICH_VMCR_VPMR_MASK) | (u64::from(value) << ICH_VMCR_VPMR_SHIFT);
+        self.core.vmcr =
+            (self.core.vmcr & !ICH_VMCR_VPMR_MASK) | (u64::from(value) << ICH_VMCR_VPMR_SHIFT);
     }
 
     /// Returns the priority of the highest-priority active LR.
     pub fn icc_running_priority(&self) -> Priority {
-        self.list_registers
+        self.core
+            .list_registers
             .iter()
             .flatten()
             .filter(|entry| {
@@ -361,12 +479,12 @@ impl CpuInterfaceState {
 
     /// Returns saved active-priority registers.
     pub const fn apr(&self) -> &[u64; 4] {
-        &self.apr
+        &self.core.apr
     }
 
     /// Updates one active-priority register.
     pub fn set_apr(&mut self, index: usize, value: u64) -> bool {
-        if let Some(register) = self.apr.get_mut(index) {
+        if let Some(register) = self.core.apr.get_mut(index) {
             *register = value;
             true
         } else {
@@ -376,12 +494,12 @@ impl CpuInterfaceState {
 
     /// Returns all list-register slots.
     pub fn list_registers(&self) -> &[Option<ListRegisterState>] {
-        &self.list_registers[..self.list_register_count]
+        &self.core.list_registers[..self.core.list_register_count]
     }
 
     /// Returns mutable list-register slots for a checked backend save.
     pub fn list_registers_mut(&mut self) -> &mut [Option<ListRegisterState>] {
-        &mut self.list_registers[..self.list_register_count]
+        &mut self.core.list_registers[..self.core.list_register_count]
     }
 
     /// Returns the span containing all occupied LRs, including any holes.
@@ -403,7 +521,7 @@ impl CpuInterfaceState {
     /// software queries until the hardware observation is reconciled.
     pub(crate) fn withdraw_pending_delivery(&mut self, intid: IntId, loaded: bool) -> bool {
         let mut canceled = false;
-        for (index, slot) in self.list_registers[..self.list_register_count]
+        for (index, slot) in self.core.list_registers[..self.core.list_register_count]
             .iter_mut()
             .enumerate()
         {
@@ -434,19 +552,34 @@ impl CpuInterfaceState {
         self.withdrawn_pending[index] = None;
     }
 
-    /// Applies the latest canonical withdrawals to a hardware observation.
-    ///
-    /// The input can change after the caller takes its save snapshot, so the
-    /// owner must call this while holding the controller state lock.
-    pub(crate) fn reconcile_withdrawn_pending(
+    /// Returns a compact snapshot of the fields used by CPU-interface load/save.
+    pub(crate) fn snapshot(&self) -> CpuInterfaceSnapshot {
+        CpuInterfaceSnapshot::capture(self)
+    }
+
+    /// Applies a backend observation to the canonical state in place.
+    pub(crate) fn apply_snapshot(&mut self, snapshot: &CpuInterfaceSnapshot) {
+        debug_assert_eq!(
+            self.core.list_register_count, snapshot.core.list_register_count,
+            "CPU-interface snapshot must come from the same LR configuration"
+        );
+        self.core = snapshot.core.clone();
+        self.withdrawn_pending = [None; MAX_LIST_REGISTERS];
+    }
+
+    /// Applies pending withdrawals to a compact hardware observation.
+    pub(crate) fn reconcile_withdrawn_pending_snapshot(
         &self,
-        observed: &mut CpuInterfaceState,
+        observed: &mut CpuInterfaceSnapshot,
     ) -> Result<(), ListRegisterFailure> {
-        for (index, withdrawal) in self.withdrawn_pending.iter().enumerate() {
+        for (index, withdrawal) in self.withdrawn_pending[..self.core.list_register_count]
+            .iter()
+            .enumerate()
+        {
             let Some(intid) = *withdrawal else {
                 continue;
             };
-            let slot = &mut observed.list_registers[index];
+            let slot = &mut observed.core.list_registers[index];
             if let Some(entry) = slot {
                 if entry.intid() != intid {
                     return Err(ListRegisterFailure::IntIdMismatch {
@@ -470,46 +603,45 @@ impl CpuInterfaceState {
                 }
             }
         }
-        observed.withdrawn_pending = [None; MAX_LIST_REGISTERS];
         Ok(())
     }
 
     /// Returns the guest-visible GICC_CTLR state.
     pub fn v2_control(&self) -> u32 {
-        self.v2_enabled as u32 | ((self.v2_eoi_mode as u32) << 9)
+        self.core.v2_enabled as u32 | ((self.core.v2_eoi_mode as u32) << 9)
     }
 
     pub(crate) fn set_v2_control(&mut self, value: u32) {
-        self.v2_enabled = value & 1 != 0;
-        self.v2_eoi_mode = value & (1 << 9) != 0;
+        self.core.v2_enabled = value & 1 != 0;
+        self.core.v2_eoi_mode = value & (1 << 9) != 0;
     }
 
     /// Returns whether the GICv2 virtual CPU interface is enabled.
     pub const fn v2_enabled(&self) -> bool {
-        self.v2_enabled
+        self.core.v2_enabled
     }
 
     /// Returns the GICv2 virtual priority mask.
     pub const fn v2_priority_mask(&self) -> Priority {
-        self.v2_priority_mask
+        self.core.v2_priority_mask
     }
 
     pub(crate) fn set_v2_priority_mask(&mut self, value: u8) {
-        self.v2_priority_mask = Priority::new(value);
+        self.core.v2_priority_mask = Priority::new(value);
     }
 
     /// Returns the GICv2 virtual binary point.
     pub const fn v2_binary_point(&self) -> u8 {
-        self.v2_binary_point
+        self.core.v2_binary_point
     }
 
     pub(crate) fn set_v2_binary_point(&mut self, value: u8) {
-        self.v2_binary_point = value & 0x7;
+        self.core.v2_binary_point = value & 0x7;
     }
 
     /// Returns whether split EOI/deactivation mode is enabled.
     pub const fn v2_eoi_mode(&self) -> bool {
-        self.v2_eoi_mode
+        self.core.v2_eoi_mode
     }
 
     /// Whether the inline active priority stack cannot accept another layer.
@@ -531,7 +663,7 @@ impl CpuInterfaceState {
         }
         let running = self.v2_active_stack[self.v2_active_depth - 1]
             .map_or(Priority::new(0xff), |(_, priority)| priority);
-        v2_group_priority(priority, self.v2_binary_point) < running
+        v2_group_priority(priority, self.core.v2_binary_point) < running
     }
 
     /// Pushes one active GICv2 delivery onto the inline stack.
@@ -540,8 +672,10 @@ impl CpuInterfaceState {
     /// changed canonical delivery state. Both calls run under the same raw
     /// guard, so no competing acknowledgement can exhaust that reserved slot.
     pub(crate) fn push_v2_active(&mut self, intid: IntId, priority: Priority) {
-        self.v2_active_stack[self.v2_active_depth] =
-            Some((intid, v2_group_priority(priority, self.v2_binary_point)));
+        self.v2_active_stack[self.v2_active_depth] = Some((
+            intid,
+            v2_group_priority(priority, self.core.v2_binary_point),
+        ));
         self.v2_active_depth += 1;
     }
 
