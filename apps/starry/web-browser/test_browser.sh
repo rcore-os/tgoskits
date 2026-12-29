@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# NetSurf web-browser graphical test for StarryOS.
+# NetSurf web-browser graphical test for Starry.
 # Starts a Weston compositor (DRM backend + pixman software renderer) and
 # launches NetSurf under Wayland to render a page, verifying the software
 # browser -> virtio-gpu -> QEMU VNC pipeline end to end.

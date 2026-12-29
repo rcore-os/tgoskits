@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Assembles an Alpine rootfs overlay for a headless remote desktop on StarryOS:
+# Assembles an Alpine rootfs overlay for a headless remote desktop on Starry:
 # Xvfb (a pure software X framebuffer, no /dev/dri) drives feh, and x11vnc
 # exports that framebuffer over VNC. QEMU forwards a host port to the guest's
 # x11vnc, so the GUI is viewed remotely with no GPU device present at all.

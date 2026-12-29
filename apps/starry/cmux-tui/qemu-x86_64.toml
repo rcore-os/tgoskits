@@ -1,4 +1,4 @@
-# StarryOS x86_64 UEFI boot configuration for cmux-tui + Claude Code + Codex CLI.
+# Starry x86_64 UEFI boot configuration for cmux-tui + Claude Code + Codex CLI.
 # Haswell CPU exposes AVX/AVX2 required by native linux-x64-musl Claude Code.
 args = [
     "-machine",

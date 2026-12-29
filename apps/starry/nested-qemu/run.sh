@@ -38,14 +38,14 @@ if [[ -z ${NESTED_KERNEL:-} ]]; then
     case "$inner_arch" in
         riscv64)
             cargo xtask starry build --arch riscv64 --preset qemu-riscv64 --smp 1
-            NESTED_KERNEL=${CARGO_TARGET_DIR:-target}/riscv64gc-unknown-none-elf/release/starryos.bin
+            NESTED_KERNEL=${CARGO_TARGET_DIR:-target}/riscv64gc-unknown-none-elf/release/starry.bin
             ;;
         x86_64)
-            # The outer x86_64 build also emits a binary named starryos.
+            # The outer x86_64 build also emits a binary named starry.
             inner_target_dir="${CARGO_TARGET_DIR:-target}/nested-qemu-inner"
             CARGO_TARGET_DIR="$inner_target_dir" cargo xtask starry build \
                 --arch x86_64 --preset qemu-x86_64 --smp 1 -c "$app/inner-x86_64.toml"
-            NESTED_KERNEL=$inner_target_dir/x86_64-unknown-none/release/starryos
+            NESTED_KERNEL=$inner_target_dir/x86_64-unknown-none/release/starry
             ;;
     esac
 fi

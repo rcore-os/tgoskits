@@ -4,7 +4,7 @@
 
 ## 交互体验
 
-用户想体验 StarryOS 时，默认用系统基础预设进入原生 Shell。「运行 Starry Hello World」也可以是第一次体验系统的表达。结合上下文判断，只有用户确实要执行具体程序或测试时才选应用入口。不要输出问候语、自动输入示例命令、加测试断言或安排自动退出。
+用户想体验 Starry 时，默认用系统基础预设进入原生 Shell。「运行 Starry Hello World」也可以是第一次体验系统的表达。结合上下文判断，只有用户确实要执行具体程序或测试时才选应用入口。不要输出问候语、自动输入示例命令、加测试断言或安排自动退出。
 
 先看 `experiment list` 和 `experiment templates --os starry`。用户指定的目标优先。没有指定架构时，优先使用 `recommended` 标记的本机可用 QEMU 预设，核实工具链、启动固件和镜像准备条件。没有可用目标时说明缺失的依赖，不擅自切换到真板。
 
@@ -15,7 +15,7 @@
 "$studio" experiment show starry-shell
 ```
 
-新建的 StarryOS QEMU 实验通过 `starry defconfig <预设> --output` 生成独立的 `build.toml`，`qemu.toml` 来自系统模板。检查 `experiment.toml` 的预设和目标，并确认运行配置没有自动命令、成功断言或测试超时，保留 ostool 所需的空列表 `fail_regex = []`。不要把旧应用实验或带自动检查的配置直接当成体验环境。仅要求配置时交付「实验」里的名称和运行入口，到此结束。
+新建的 Starry QEMU 实验通过 `starry defconfig <预设> --output` 生成独立的 `build.toml`，`qemu.toml` 来自系统模板。检查 `experiment.toml` 的预设和目标，并确认运行配置没有自动命令、成功断言或测试超时，保留 ostool 所需的空列表 `fail_regex = []`。不要把旧应用实验或带自动检查的配置直接当成体验环境。仅要求配置时交付「实验」里的名称和运行入口，到此结束。
 
 要求运行时通过[受管执行](execution.md)启动，已有对应活跃会话则直接查看。
 
@@ -37,7 +37,7 @@
 
 用户明确指定应用、测试或验证目标时，优先使用系统已有入口。通过 `cargo xtask starry app list --kind qemu` 和案例文件核对应用、启动方式和成功条件。测试目录可用对应系统的列表命令发现，例如 `cargo xtask arceos test qemu --list`。
 
-例如明确要求运行 StarryOS 的 Rust Hello World 自动测试时，保留应用自带的串口检查和退出条件。
+例如明确要求运行 Starry 的 Rust Hello World 自动测试时，保留应用自带的串口检查和退出条件。
 
 ```sh
 "$studio" experiment create rust-hello-test --os starry --app qemu/rust-hello --arch x86_64

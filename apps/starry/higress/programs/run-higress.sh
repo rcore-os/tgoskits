@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-higress.sh - higress standalone gateway carpet on StarryOS.
+# run-higress.sh - higress standalone gateway carpet on Starry.
 #
 # Brings up self-contained upstreams (the static `echod` HTTP echo backends and
 # an openssl s_server TLS upstream), starts Envoy against the static bootstrap,

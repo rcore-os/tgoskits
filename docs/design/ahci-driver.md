@@ -20,7 +20,7 @@ block device even when the HBA implements multiple SATA ports. Copying the
 controller object is invalid because every copy would reset the same HBA,
 modify the same global interrupt enable, and tear down sibling ports.
 
-The users of this change are ArceOS, StarryOS, Axvisor, and future Rust kernels
+The users of this change are ArceOS, Starry, Axvisor, and future Rust kernels
 that need the same AHCI hardware state machine with different probe and runtime
 services.
 

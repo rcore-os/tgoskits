@@ -3,10 +3,10 @@ slug: july-2026-retrospective
 title: 2026 年 7 月开发月报
 date: 2026-08-01T23:00:00+08:00
 authors: [tgoskits-team]
-tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
+tags: [monthly-report, arceos, starry, axvisor, axbuild, testing]
 ---
 
-2026 年 7 月，TGOSKits 的工作重点从“继续增加动态平台和真实应用支持”转向“统一实现路径、理清模块分工，并用完整应用场景检验系统”。全月 `dev` 分支共产生 **217 次非合并提交**，GitHub 仓库合并 **221 个 PR**，其中 **217 个直接进入 `dev`**，涉及 **24 个唯一提交作者邮箱**。本月的主要工作包括：彻底移除静态平台与 `axconfig` 生成路径，重新划分 AxVM/Axvisor 启动、架构、vCPU 和设备代码的职责，补齐 StarryOS 运行 Nix、OpenWrt 和浏览器所需的 Linux 接口，把块设备迁移到 IRQ 驱动的多队列运行方式，以及扩展 RK3588、RK3576、SG2002 和 LS2K1000 的板级与硬件加速支持。
+2026 年 7 月，TGOSKits 的工作重点从“继续增加动态平台和真实应用支持”转向“统一实现路径、理清模块分工，并用完整应用场景检验系统”。全月 `dev` 分支共产生 **217 次非合并提交**，GitHub 仓库合并 **221 个 PR**，其中 **217 个直接进入 `dev`**，涉及 **24 个唯一提交作者邮箱**。本月的主要工作包括：彻底移除静态平台与 `axconfig` 生成路径，重新划分 AxVM/Axvisor 启动、架构、vCPU 和设备代码的职责，补齐 Starry 运行 Nix、OpenWrt 和浏览器所需的 Linux 接口，把块设备迁移到 IRQ 驱动的多队列运行方式，以及扩展 RK3588、RK3576、SG2002 和 LS2K1000 的板级与硬件加速支持。
 
 <!-- truncate -->
 
@@ -28,8 +28,8 @@ GitHub 的 221 个合并 PR 中，除 217 个 `dev` PR 外，还有 [PR #1541](h
 
 | 一级目录 | 涉及提交数 | 主要内容 |
 |----------|------------|----------|
-| `os/` | 110 | StarryOS、ArceOS、Axvisor 内核与运行时 |
-| `test-suit/` | 66 | syscall、批量应用兼容性测试、QEMU 与板级回归 |
+| `os/` | 110 | Starry、ArceOS、Axvisor 内核与运行时 |
+| `tests/system/` | 66 | syscall、批量应用兼容性测试、QEMU 与板级回归 |
 | `drivers/` | 47 | 块设备、Rockchip 加速器、USB、SD/MMC、AHCI |
 | `virtualization/` | 43 | AxVM、各架构 vCPU、地址空间与模拟设备 |
 | `components/` | 42 | CPU-local、IRQ、运行时、文件系统与通用能力 |
@@ -44,7 +44,7 @@ GitHub 的 221 个合并 PR 中，除 217 个 `dev` PR 外，还有 [PR #1541](h
 | 贡献者 | 提交数 | 主要方向 |
 |--------|--------|----------|
 | 周睿 (ZR233) | 95 | AxVM/Axvisor 分层、动态平台、IRQ/块设备、CI 与开发规范 |
-| 禾可 (Lfan-ke) | 32 | StarryOS 应用兼容性测试、Nix/OpenWrt、procfs、网络与 Linux 兼容 |
+| 禾可 (Lfan-ke) | 32 | Starry 应用兼容性测试、Nix/OpenWrt、procfs、网络与 Linux 兼容 |
 | ZCShou | 17 | 动态平台唯一化、axbuild/QEMU 配置、文档与 CI |
 | Mr. why (silicalet) | 10 | Nix/Nixpkgs、mount tree、cgroup namespace、进程与网络语义 |
 | Shi Lei | 9 | might-sleep 检查、syscall conformance、atomic-context 与 scope 修复 |
@@ -53,7 +53,7 @@ GitHub 的 221 个合并 PR 中，除 217 个 `dev` PR 外，还有 [PR #1541](h
 | YanLien | 6 | LTP、LS2K1000、someboot CPU topology 与 RK3576 |
 | szy | 5 | TTY/USB、板级测试与 Axvisor Orange Pi guest |
 | Joseph Joshua Anggita、Antareske | 4/人 | RK3588 加速器/DVFS、网络统计与应用配置 |
-| 其他贡献者 | 若干 | vCPU、StarryOS、驱动、板卡、测试与文档修复 |
+| 其他贡献者 | 若干 | vCPU、Starry、驱动、板卡、测试与文档修复 |
 
 ---
 
@@ -68,7 +68,7 @@ GitHub 的 221 个合并 PR 中，除 217 个 `dev` PR 外，还有 [PR #1541](h
 - [PR #1466](https://github.com/rcore-os/tgoskits/pull/1466) — ArceOS dynamic board flow
 - [PR #1485](https://github.com/rcore-os/tgoskits/pull/1485) — 调整 someboot / somehal-macros 位置并补充文档
 - [PR #1513](https://github.com/rcore-os/tgoskits/pull/1513) — 移除 `ax-feat`，将选项重新分配给运行时、API 与用户库
-- [PR #1613](https://github.com/rcore-os/tgoskits/pull/1613) — ArceOS QEMU 配置布局与 StarryOS/Axvisor 统一
+- [PR #1613](https://github.com/rcore-os/tgoskits/pull/1613) — ArceOS QEMU 配置布局与 Starry/Axvisor 统一
 - [PR #1620](https://github.com/rcore-os/tgoskits/pull/1620) — axbuild 改为用明确配置控制构建与启动
 - [PR #1503](https://github.com/rcore-os/tgoskits/pull/1503)、[PR #1617](https://github.com/rcore-os/tgoskits/pull/1617) — qemu-user staging symlink 与 RISC-V global-pointer relaxation 修复
 - [PR #1421](https://github.com/rcore-os/tgoskits/pull/1421)、[PR #1619](https://github.com/rcore-os/tgoskits/pull/1619) — 移除 vendored spin 并更新到 workspace dependency
@@ -77,7 +77,7 @@ GitHub 的 221 个合并 PR 中，除 217 个 `dev` PR 外，还有 [PR #1541](h
 
 ### axbuild、测试编排与 CI
 
-测试基础设施不再只是增加更多 CI 任务，而是开始重点检查“测试是否真正运行并成功”。ArceOS 新增系统级 QEMU 启动测试，axtest 简化内核测试目标；Starry 的 SMP1/SMP4 QEMU 配置合并为统一入口，LTP 系统调用基础测试进入 `dev`，并新增大规模内核行为回归测试。月底，QEMU 必须输出预期的成功标记才算通过，Starry ktest 构建选项、aarch64 配置检查和 test-suit 日志也得到修复，避免出现“QEMU 已退出，但目标程序其实没有成功”或“测试配置没有真正参与构建，却被判定通过”的情况。
+测试基础设施不再只是增加更多 CI 任务，而是开始重点检查“测试是否真正运行并成功”。ArceOS 新增系统级 QEMU 启动测试，axtest 简化内核测试目标；Starry 的 SMP1/SMP4 QEMU 配置合并为统一入口，LTP 系统调用基础测试进入 `dev`，并新增大规模内核行为回归测试。月底，QEMU 必须输出预期的成功标记才算通过，Starry ktest 构建选项、aarch64 配置检查和 tests/system 日志也得到修复，避免出现“QEMU 已退出，但目标程序其实没有成功”或“测试配置没有真正参与构建，却被判定通过”的情况。
 
 - [PR #1365](https://github.com/rcore-os/tgoskits/pull/1365)、[PR #1470](https://github.com/rcore-os/tgoskits/pull/1470) — ArceOS QEMU 基础启动测试与 axtest 目标简化
 - [PR #1544](https://github.com/rcore-os/tgoskits/pull/1544) — Starry SMP1/SMP4 QEMU 测试入口统一
@@ -155,12 +155,12 @@ Axvisor 是 7 月调整最密集的子系统。月初多项相互衔接的 PR �
 
 ### 板级虚拟机、加载器与诊断
 
-AxLoader 和 Asus NUC15CRH 支持继续修复，Orange Pi 5 Plus 新增运行 StarryOS 虚拟机的场景；宿主机侧增加可选的 panic 调用栈，独立使用的 xtask 命令和 SVM 启动测试超时也得到修正。这些工作让调整后的 AxVM 不只通过库内测试，还实际覆盖 x86 主机、AArch64 开发板和虚拟机启动流程。
+AxLoader 和 Asus NUC15CRH 支持继续修复，Orange Pi 5 Plus 新增运行 Starry 虚拟机的场景；宿主机侧增加可选的 panic 调用栈，独立使用的 xtask 命令和 SVM 启动测试超时也得到修正。这些工作让调整后的 AxVM 不只通过库内测试，还实际覆盖 x86 主机、AArch64 开发板和虚拟机启动流程。
 
 - [PR #1555](https://github.com/rcore-os/tgoskits/pull/1555) — AxLoader 与 Asus NUC15CRH 支持增强
 - [PR #1611](https://github.com/rcore-os/tgoskits/pull/1611) — 为 SVM 启动测试设置明确的超时时间
 - [PR #1653](https://github.com/rcore-os/tgoskits/pull/1653) — Axvisor 宿主机可选输出 panic 调用栈
-- [PR #1684](https://github.com/rcore-os/tgoskits/pull/1684) — Orange Pi 5 Plus 上运行 StarryOS 虚拟机
+- [PR #1684](https://github.com/rcore-os/tgoskits/pull/1684) — Orange Pi 5 Plus 上运行 Starry 虚拟机
 - [PR #1651](https://github.com/rcore-os/tgoskits/pull/1651) — 修复独立使用 xtask 命令时的兼容问题
 
 ---
@@ -194,9 +194,9 @@ ArceOS 在 7 月集中处理“当前代码是在普通任务、中断还是调�
 
 ---
 
-## 四、StarryOS
+## 四、Starry
 
-7 月 StarryOS 的重点从单个应用测试扩展到发行版、包管理器和浏览器运行环境。Nix/Nixpkgs、StarryWRT/OpenWrt、语言工具链、监控与网关、科学计算和图形应用同时检验了 syscall、mount namespace、procfs、网络、TTY、文件系统和调度器，推动这些子系统在完整应用场景中配合工作。
+7 月 Starry 的重点从单个应用测试扩展到发行版、包管理器和浏览器运行环境。Nix/Nixpkgs、StarryWRT/OpenWrt、语言工具链、监控与网关、科学计算和图形应用同时检验了 syscall、mount namespace、procfs、网络、TTY、文件系统和调度器，推动这些子系统在完整应用场景中配合工作。
 
 ### 进程、信号与 Linux syscall 兼容性
 
@@ -237,10 +237,10 @@ procfs 中原先写死的占位内容继续改为读取内核实际状态，新�
 
 ### Nix、StarryWRT 与应用兼容性测试
 
-Nix 支持从无需沙箱的基础测试，扩展到由 Alpine `apk add nix` 提供的 `nix 2.31.5-r0`、固定版本的 nixpkgs 源码和二进制缓存，最终可以分别验证无沙箱、沙箱和 nixpkgs `hello`。这一过程同时发现并修复了文件描述符表死锁，以及 PTY、pidfd、管道轮询、挂载 namespace、文件打开后删除、文件锁和组合系统测试隔离等问题。StarryWRT 则把 OpenWrt 用户空间、UCI 和 opkg 带到 StarryOS，形成另一条发行版兼容路径。
+Nix 支持从无需沙箱的基础测试，扩展到由 Alpine `apk add nix` 提供的 `nix 2.31.5-r0`、固定版本的 nixpkgs 源码和二进制缓存，最终可以分别验证无沙箱、沙箱和 nixpkgs `hello`。这一过程同时发现并修复了文件描述符表死锁，以及 PTY、pidfd、管道轮询、挂载 namespace、文件打开后删除、文件锁和组合系统测试隔离等问题。StarryWRT 则把 OpenWrt 用户空间、UCI 和 opkg 带到 Starry，形成另一条发行版兼容路径。
 
 - [PR #1125](https://github.com/rcore-os/tgoskits/pull/1125) — Nix 基础测试与配套内核回归测试
-- [PR #1520](https://github.com/rcore-os/tgoskits/pull/1520) — 在 StarryOS 上启用 Nix 沙箱和 nixpkgs
+- [PR #1520](https://github.com/rcore-os/tgoskits/pull/1520) — 在 Starry 上启用 Nix 沙箱和 nixpkgs
 - [PR #1580](https://github.com/rcore-os/tgoskits/pull/1580)、[PR #1579](https://github.com/rcore-os/tgoskits/pull/1579) — StarryWRT、OpenWrt UCI 与 opkg 兼容性测试
 - [PR #1076](https://github.com/rcore-os/tgoskits/pull/1076) — x86_64 self-build 通过 Starry app 执行
 
@@ -277,11 +277,11 @@ RK3588 本月新增两条可直接供现有用户程序使用的驱动路径：�
 - [PR #1657](https://github.com/rcore-os/tgoskits/pull/1657) — RK3588 按负载动态调频与电压校准
 - [PR #1415](https://github.com/rcore-os/tgoskits/pull/1415) — Doom Wayland GL 测试与 DRM 行跨度修复
 
-SG2002 方向打通了 JPEG 解码、回放和推理性能测试，并新增 AKA-00 网球 YOLO 板级测试。LoongArch64 增加 LS2K1000 物理开发板支持；RK3576/Radxa ROCK 4D 也完成 SoC、时钟、电源域、U-Boot 和 StarryOS 板级配置的初始接入。不过，其自托管板级测试任务在月底暂时关闭，说明代码能够合入主线后，仍需继续解决硬件测试长期稳定运行的问题。
+SG2002 方向打通了 JPEG 解码、回放和推理性能测试，并新增 AKA-00 网球 YOLO 板级测试。LoongArch64 增加 LS2K1000 物理开发板支持；RK3576/Radxa ROCK 4D 也完成 SoC、时钟、电源域、U-Boot 和 Starry 板级配置的初始接入。不过，其自托管板级测试任务在月底暂时关闭，说明代码能够合入主线后，仍需继续解决硬件测试长期稳定运行的问题。
 
 - [PR #1530](https://github.com/rcore-os/tgoskits/pull/1530)、[PR #1572](https://github.com/rcore-os/tgoskits/pull/1572) — AKA-00 YOLO 板测与 SG2002 推理性能测试
 - [PR #1540](https://github.com/rcore-os/tgoskits/pull/1540)、[PR #1589](https://github.com/rcore-os/tgoskits/pull/1589)、[PR #1594](https://github.com/rcore-os/tgoskits/pull/1594) — SG2002 摄像头/JPU、缩放 JPEG 解码与回放流程
-- [PR #1368](https://github.com/rcore-os/tgoskits/pull/1368)、[PR #1635](https://github.com/rcore-os/tgoskits/pull/1635) — LS2K1000 平台与 StarryOS board support
+- [PR #1368](https://github.com/rcore-os/tgoskits/pull/1368)、[PR #1635](https://github.com/rcore-os/tgoskits/pull/1635) — LS2K1000 平台与 Starry board support
 - [PR #1704](https://github.com/rcore-os/tgoskits/pull/1704)、[PR #1781](https://github.com/rcore-os/tgoskits/pull/1781) — RK3576 ROCK 4D 支持与暂时关闭 board test
 
 ---
@@ -323,7 +323,7 @@ AHCI 进一步按控制器、端口和共享 IRQ 划分职责：可复用的驱�
 
 ### ax-net 与 Linux 网络行为
 
-网络栈同时改进设备配置、流量统计和 socket 行为。StarryOS 新增 rtnetlink IPv4 配置、`SO_REUSEPORT`、`IP_MTU_DISCOVER`、接口名查询，以及不同 socket 类型共用的设备 ioctl；ax-net 修复阻塞式 TCP 发送、Unix stream 写端关闭通知和 UDP 关闭前发送剩余数据。设备收发接口开始返回二层帧长度后，`/proc/net/dev` 也能显示真实的字节统计。
+网络栈同时改进设备配置、流量统计和 socket 行为。Starry 新增 rtnetlink IPv4 配置、`SO_REUSEPORT`、`IP_MTU_DISCOVER`、接口名查询，以及不同 socket 类型共用的设备 ioctl；ax-net 修复阻塞式 TCP 发送、Unix stream 写端关闭通知和 UDP 关闭前发送剩余数据。设备收发接口开始返回二层帧长度后，`/proc/net/dev` 也能显示真实的字节统计。
 
 - [PR #1497](https://github.com/rcore-os/tgoskits/pull/1497) — rtnetlink IPv4 配置
 - [PR #1518](https://github.com/rcore-os/tgoskits/pull/1518) — `SO_REUSEPORT`
@@ -344,7 +344,7 @@ AHCI 进一步按控制器、端口和共享 IRQ 划分职责：可复用的驱�
 1. **构建和平台路径统一**：静态平台、`axconfig` 生成代码和 `ax-feat` 退出主线，所有系统改用 dynamic platform、明确的 axbuild 配置和统一的 QEMU 布局。
 2. **虚拟化模块分工更清楚**：AxVM 负责虚拟机地址布局、内存与启动准备、各架构 vCPU、NPT 和设备运行；错误类型、虚拟中断和设备授权方式也随之统一。
 3. **SMP 和中断运行更稳定**：CPU-local、`might_sleep`、跨核唤醒、scope/IRQ 执行状态、someboot CPU 拓扑以及定时器/EFI 交接修复，减少了多核启动、调度和中断处理中的竞态与错误调用。
-4. **StarryOS 开始支持更完整的发行版和浏览器运行环境**：Nix/Nixpkgs、StarryWRT、LTP、mount/cgroup namespace、POSIX 消息队列、procfs 和浏览器所需系统调用，推动 Linux 兼容从零散接口修复走向完整应用验证。
+4. **Starry 开始支持更完整的发行版和浏览器运行环境**：Nix/Nixpkgs、StarryWRT、LTP、mount/cgroup namespace、POSIX 消息队列、procfs 和浏览器所需系统调用，推动 Linux 兼容从零散接口修复走向完整应用验证。
 5. **开发板不再只验证启动**：RK3588 JPEG/RGA/动态调频、SG2002 JPU/推理、LS2K1000 与 RK3576 ROCK 4D 把板级工作扩展到媒体、AI、图形和性能管理。
 6. **块设备改用纯 IRQ 多队列路径**：NVMe、SD/eMMC、AHCI 与文件系统运行时统一了 DMA 资源管理、硬件队列、IRQ 完成通知和关闭流程，QEMU 与开发板也开始测试同一套可复用实现。
 7. **测试结果更能反映真实运行情况**：内核行为回归测试、批量应用兼容性测试、QEMU 成功标记、源码路径检查、开发规范和新功能审查要求，共同减少“测试显示通过但功能实际没有运行”以及后续修改破坏已有行为的情况。

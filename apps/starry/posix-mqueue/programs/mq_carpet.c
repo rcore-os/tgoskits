@@ -1,5 +1,5 @@
 /*
- * Deterministic carpet coverage for the StarryOS POSIX message queue
+ * Deterministic carpet coverage for the Starry POSIX message queue
  * subsystem. Complements the LTP / Open POSIX conformance suites with the
  * edge cases those suites under-exercise on a single-user kernel: strict
  * priority ordering (across and within priority), full/empty blocking with
@@ -109,7 +109,7 @@ int main(void)
 	ok(bad == (mqd_t)-1 && errno == EINVAL, "mq_open name with embedded slash -> EINVAL");
 
 	/* ---- privileged caller may exceed the soft msg_max/msgsize_max
-	 * ceilings up to the hard limits (Linux CAP_SYS_RESOURCE). StarryOS
+	 * ceilings up to the hard limits (Linux CAP_SYS_RESOURCE). Starry
 	 * runs as root, so maxmsg=20 / msgsize=16384 must be accepted. ---- */
 	{
 		struct mq_attr big_attr;
@@ -348,7 +348,7 @@ int main(void)
 	}
 
 	/* ---- a privileged (CAP_SYS_RESOURCE) caller may create more than
-	 * mq_queues_max queues; StarryOS runs as root, so creating past the cap
+	 * mq_queues_max queues; Starry runs as root, so creating past the cap
 	 * must succeed (Linux mqueue_create_attr bypass). Use minimal queues
 	 * (maxmsg=1/msgsize=1, ~97 bytes of RLIMIT_MSGQUEUE charge each) so the
 	 * 260-queue run stays well under the per-user byte limit (819200) and this
@@ -482,7 +482,7 @@ int main(void)
 		ok(wrote && after == 5, "writing /proc/sys/fs/mqueue/msg_max updates it");
 
 		/* An unprivileged-ceiling attribute above the new msg_max is rejected;
-		 * StarryOS runs as root (CAP_SYS_RESOURCE) so it is still bounded only
+		 * Starry runs as root (CAP_SYS_RESOURCE) so it is still bounded only
 		 * by the hard limit — but an attr-less create clamps to msg_max. The
 		 * portable, capability-independent check is the attr-less default: a
 		 * queue created with no attr must now have maxmsg <= 5. */

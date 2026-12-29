@@ -5,7 +5,7 @@ sidebar_label: "客户机地址空间"
 
 # Axvisor 客户机地址空间设计与实现
 
-`virtualization/axaddrspace` 管理 Guest Physical Address（客户机物理地址，GPA）范围、客户机 RAM 后备页策略和第二阶段地址映射。它位于通用虚拟内存区域容器与具体架构嵌套页表之间，不管理客户机进程虚拟地址，也不替代宿主 ArceOS 的第一阶段地址空间。
+`components/virtualization/axaddrspace` 管理 Guest Physical Address（客户机物理地址，GPA）范围、客户机 RAM 后备页策略和第二阶段地址映射。它位于通用虚拟内存区域容器与具体架构嵌套页表之间，不管理客户机进程虚拟地址，也不替代宿主 ArceOS 的第一阶段地址空间。
 
 ## 1. 组件边界
 
@@ -61,7 +61,7 @@ Guest Virtual Address（客户机虚拟地址，GVA）由客户机自身第一�
 
 ### 2.2 地址空间对象
 
-`virtualization/axaddrspace/src/address_space/mod.rs` 中的核心对象只保存允许的 GPA 总范围、已登记区域和一个嵌套页表实例。
+`components/virtualization/axaddrspace/src/address_space/mod.rs` 中的核心对象只保存允许的 GPA 总范围、已登记区域和一个嵌套页表实例。
 
 ```rust
 pub struct AddrSpace<Npt: NestedPageTableOps> {
@@ -194,7 +194,7 @@ pt.remap(vaddr, frame, orig_flags)
 
 ### 5.1 能力接口
 
-`virtualization/axaddrspace/src/paging.rs` 定义的接口可分为页表身份、frame provider、单项操作和范围操作四组。
+`components/virtualization/axaddrspace/src/paging.rs` 定义的接口可分为页表身份、frame provider、单项操作和范围操作四组。
 
 | 方法组 | 方法 | 用途 |
 | --- | --- | --- |
@@ -207,7 +207,7 @@ pt.remap(vaddr, frame, orig_flags)
 
 ### 5.2 通用适配器
 
-`virtualization/axvm/src/npt.rs` 用 `GenericFrameAllocator<H>` 把 `HostPagingHandler` 接到 `page_table_generic::FrameAllocator`，再由 `LeveledPageTable` 实现 `NestedPageTableOps`。这个适配器同时保持页表帧来源、主机物理地址转换和架构几何的类型关系，不让 `axaddrspace` 直接依赖某个宿主 allocator。
+`components/virtualization/axvm/src/npt.rs` 用 `GenericFrameAllocator<H>` 把 `HostPagingHandler` 接到 `page_table_generic::FrameAllocator`，再由 `LeveledPageTable` 实现 `NestedPageTableOps`。这个适配器同时保持页表帧来源、主机物理地址转换和架构几何的类型关系，不让 `axaddrspace` 直接依赖某个宿主 allocator。
 
 ```text
 HostPagingHandler
@@ -261,7 +261,7 @@ let nested_paging = build_nested_paging(address_space.page_table_root())?;
 
 ### 6.2 发布客户机布局
 
-`virtualization/axvm/src/vm/prepare/address_space.rs` 先由 `build_address_layout()` 合并客户机 RAM、启动描述、保留区、直通范围和模拟设备资源，再逐项调用 `map_linear()`。
+`components/virtualization/axvm/src/vm/prepare/address_space.rs` 先由 `build_address_layout()` 合并客户机 RAM、启动描述、保留区、直通范围和模拟设备资源，再逐项调用 `map_linear()`。
 
 ```mermaid
 sequenceDiagram
@@ -301,7 +301,7 @@ AxVM 的镜像装载由控制 owner 通过内存写入入口完成；设备和�
 
 ### 7.1 控制与发布
 
-`virtualization/axvm/src/control/memory.rs` 在任务上下文准备新的 `AddrSpace<ArchNestedPageTable>` 和 `MemoryRevision`。页表分配、失败回滚、设备回调与等待都在可睡眠层完成，硬件进入路径只取得准备好的根与 revision。
+`components/virtualization/axvm/src/control/memory.rs` 在任务上下文准备新的 `AddrSpace<ArchNestedPageTable>` 和 `MemoryRevision`。页表分配、失败回滚、设备回调与等待都在可睡眠层完成，硬件进入路径只取得准备好的根与 revision。
 
 VM control owner 使用 revision、owner 和运行代次校验 `MappingUpdate`，从真实租约构造根；设备只可通过 `GuestMappingPort` 在自身 aperture 提交变更。GPA reservation 和模拟 trap 不产生 HPA 权限；这里的低层区域与页表操作不赋予所有权。完整契约见 [Stage-2 资源授权与退休](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axvisor-stage2-ownership.md)。
 
@@ -403,17 +403,17 @@ guest writes GPA 0x4000_1234
 
 | 源码 | 维护内容 |
 | --- | --- |
-| `virtualization/axaddrspace/src/address_space/mod.rs` | `AddrSpace` 状态、范围验证、公共 map/unmap/fault/query |
-| `virtualization/axaddrspace/src/address_space/backend/mod.rs` | `Linear`/`Alloc` dispatch 与 `MappingBackend` 适配 |
-| `virtualization/axaddrspace/src/address_space/backend/linear.rs` | 固定偏移换算与 Linear 范围操作 |
-| `virtualization/axaddrspace/src/address_space/backend/alloc.rs` | eager/lazy frame 分配、缺页和失败清理 |
-| `virtualization/axaddrspace/src/paging.rs` | `NestedPageTableOps` 与 `PageSize` |
-| `virtualization/axaddrspace/src/memory_accessor.rs` | 客户机对象和 buffer 访问 capability |
-| `virtualization/axaddrspace/src/error.rs` | 类型化范围、映射和访问错误 |
-| `virtualization/axvm/src/npt.rs` | 通用 Stage-2 adapter 与 frame provider 桥接 |
-| `virtualization/axvm/src/arch/*/npt.rs` | 架构页表项元数据和失效实现 |
-| `virtualization/axvm/src/vm/prepare/address_space.rs` | 生产客户机布局到 Linear 映射的接线 |
-| `virtualization/axvm/src/control/memory.rs`、`guest_memory.rs` | 控制 owner 的根切换、访问租约与 backing 退休 |
+| `components/virtualization/axaddrspace/src/address_space/mod.rs` | `AddrSpace` 状态、范围验证、公共 map/unmap/fault/query |
+| `components/virtualization/axaddrspace/src/address_space/backend/mod.rs` | `Linear`/`Alloc` dispatch 与 `MappingBackend` 适配 |
+| `components/virtualization/axaddrspace/src/address_space/backend/linear.rs` | 固定偏移换算与 Linear 范围操作 |
+| `components/virtualization/axaddrspace/src/address_space/backend/alloc.rs` | eager/lazy frame 分配、缺页和失败清理 |
+| `components/virtualization/axaddrspace/src/paging.rs` | `NestedPageTableOps` 与 `PageSize` |
+| `components/virtualization/axaddrspace/src/memory_accessor.rs` | 客户机对象和 buffer 访问 capability |
+| `components/virtualization/axaddrspace/src/error.rs` | 类型化范围、映射和访问错误 |
+| `components/virtualization/axvm/src/npt.rs` | 通用 Stage-2 adapter 与 frame provider 桥接 |
+| `components/virtualization/axvm/src/arch/*/npt.rs` | 架构页表项元数据和失效实现 |
+| `components/virtualization/axvm/src/vm/prepare/address_space.rs` | 生产客户机布局到 Linear 映射的接线 |
+| `components/virtualization/axvm/src/control/memory.rs`、`guest_memory.rs` | 控制 owner 的根切换、访问租约与 backing 退休 |
 
 巨大 Linear 映射、frame 释放和各架构构建的测试见[内存管理测试](./testing.md)。
 

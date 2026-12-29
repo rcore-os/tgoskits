@@ -1,18 +1,19 @@
 ---
 name: update-std-tests
-description: 审计并更新本 ArceOS 与 StarryOS 工作区的 `scripts/test/std_crates.csv`。用户提到标准库测试、允许列表、`cargo test` 验证、检查哪些软件包能通过宿主机测试、刷新测试套件，或要求向测试表格添加新软件包时使用。本技能是维护标准库测试候选列表的主要流程。
+description: 审计并更新本 ArceOS 与 Starry 工作区的 `tools/ci/std_crates.csv`。用户提到标准库测试、允许列表、`cargo test` 验证、检查哪些软件包能通过宿主机测试、刷新测试套件，或要求向测试表格添加新软件包时使用。本技能是维护标准库测试候选列表的主要流程。
 ---
 
 # 更新标准库测试列表
 
-本技能通过比较工作区软件包与宿主机完整 `cargo test` 结果，维护 `scripts/test/std_crates.csv` 中的标准库测试允许列表。
+本技能通过比较工作区软件包与宿主机完整 `cargo test` 结果，维护 `tools/ci/std_crates.csv` 中的标准库测试允许列表。
 
 ## 测试分层边界
 
 测试必要性、去重和 Rust 布局先按 `test-quality` 判断；不为进入允许列表而添加构造、参数回读或固定实例测试。再按被测语义选择执行环境并审计允许列表：
 
 - `std` 只验证算法、数据结构、状态机、协议解析、错误转换和可确定性模型。测试可以使用局部数据夹具，但不得实现或依赖假调度器、假 IRQ、假 timer、假 SMP 或假设备来证明运行时语义。
-- 真实调度、阻塞/唤醒、IPI、IRQ、timer、SMP、affinity、上下文切换和目标指令必须通过 `test-suit/arceos/rust` 的 ArceOS QEMU case 验证。`ax-task`、`ax-runtime` 等启动依赖库不创建独立 axtest target。
+- 只纳入快速、轻量的正确性测试。并发场景用通知和明确的状态转换控制时序，超时语义用可控时钟验证。基准放在 `benches/`，真实 ext4、FAT 和 axbuild 镜像兼容性用例通过 `cargo xtask test-fs-images` 手动运行。白名单配置不启用 `host-image-tests`，主 CI 不运行基准或镜像验证。
+- 真实调度、阻塞/唤醒、IPI、IRQ、timer、SMP、affinity、上下文切换和目标指令必须通过 `tests/system/arceos/qemu/rust` 的 ArceOS QEMU case 验证。`ax-task`、`ax-runtime` 等启动依赖库不创建独立 axtest target。
 - Starry kernel、Axvisor 和板卡专属行为使用 `cargo xtask ktest qemu` 或 `cargo xtask ktest board`；直接 axtest 依赖不会因为传递依赖而自动扩散。
 - ArceOS suite 的正式入口是 `cargo xtask arceos test qemu ...`，不是 `cargo xtask test arceos`。Starry suite 使用 `cargo xtask starry test ...`。
 

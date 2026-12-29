@@ -186,6 +186,32 @@ copy_so_closure() {
     done
 }
 
+stage_shared_node_helper() {
+    # node-bounded-run.sh is the single bounded-execution helper shared by the
+    # carpet runner and the watch-service scenario. Both entry points load it
+    # from beside themselves, so it is staged exactly once here (PR #3495
+    # removed the inline fallback, which makes the helper mandatory).
+    install -Dm0644 "$app_dir/node/node-bounded-run.sh" "$overlay_dir/usr/bin/node-bounded-run.sh"
+}
+
+stage_carpet_suite() {
+    # stage the carpet suite + the on-target runner under /usr/bin
+    install -Dm0644 "$app_dir/node/node-carpet.js"     "$overlay_dir/usr/bin/node-carpet.js"
+    install -Dm0644 "$app_dir/node/node-cli-carpet.sh" "$overlay_dir/usr/bin/node-cli-carpet.sh"
+    install -Dm0755 "$app_dir/node/run_node_carpet.sh" "$overlay_dir/usr/bin/run_node_carpet.sh"
+}
+
+# Stage the opt-in persistent-service restart scenario (see
+# qemu-x86_64-watch-service.toml and the watch-service section of README.md).
+# Kept separate from the default on-target carpet gate (not called by
+# run_node_carpet.sh). The shared helper is staged once by
+# stage_shared_node_helper, which populate_overlay calls first.
+stage_watch_service_scenario() {
+    install -Dm0644 "$app_dir/node/watch-service-target.cjs"      "$overlay_dir/usr/bin/watch-service-target.cjs"
+    install -Dm0644 "$app_dir/node/watch-service-driver.cjs"      "$overlay_dir/usr/bin/watch-service-driver.cjs"
+    install -Dm0755 "$app_dir/node/node-watch-service-restart.sh" "$overlay_dir/usr/bin/node-watch-service-restart.sh"
+}
+
 populate_overlay() {
     copy_to_overlay /usr/bin/node 0755
     copy_so_closure /usr/bin/node
@@ -220,12 +246,11 @@ populate_overlay() {
         printf '/lib\n/usr/lib\n/usr/local/lib\n' > "$overlay_dir/etc/ld-musl-${arch}.path"
     fi
 
-    # stage the carpet suite + the on-target runner under /usr/bin
-    install -Dm0644 "$app_dir/node/node-carpet.js"     "$overlay_dir/usr/bin/node-carpet.js"
-    install -Dm0644 "$app_dir/node/node-cli-carpet.sh" "$overlay_dir/usr/bin/node-cli-carpet.sh"
-    install -Dm0755 "$app_dir/node/run_node_carpet.sh" "$overlay_dir/usr/bin/run_node_carpet.sh"
+    stage_shared_node_helper
+    stage_carpet_suite
+    stage_watch_service_scenario
 
-    echo "prebuild: staged node + .so closure + ICU data + 2 carpets; overlay ready for $arch"
+    echo "prebuild: staged node + .so closure + ICU data + 2 carpets + watch-service scenario; overlay ready for $arch"
 }
 
 ensure_host_tools
