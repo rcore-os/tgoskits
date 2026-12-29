@@ -246,9 +246,9 @@ int ivshmem_read_shared(struct ivshmem *connection, int32_t timeout_ms,
  * the peer doorbell, and the receiving side consumes the endpoint event status
  * before it looks at the shared rings. Passing zero stops later send, receive,
  * shared payload, and close operations on this connection from writing the
- * peer doorbell. These operations are guaranteed not to read or clear endpoint
- * event status registers only on polling profiles, such as message-lane
- * profiles, or when an operation that waits for peer progress uses
+ * peer doorbell. Send, receive, and shared-payload operations are guaranteed
+ * not to read or clear endpoint event status registers on polling profiles,
+ * such as message-lane profiles, or when waiting for peer progress with
  * timeout_ms == 0. On an interrupt-driven two-peer profile, a call with
  * timeout_ms > 0 can still wait for and clear an endpoint event after
  * notifications are disabled. The records still travel through the same
@@ -266,6 +266,12 @@ int ivshmem_read_shared(struct ivshmem *connection, int32_t timeout_ms,
  * Opening a connection still notifies: the session that open publishes is
  * announced through the endpoint. The switch therefore takes effect from the
  * first call that follows it, and it may be changed again at any time.
+ *
+ * Close is not covered by the silent-transfer register guarantee. Endpoint
+ * teardown may still access endpoint registers: on Zephyr, opening a connection
+ * enables endpoint interrupts, and closing the last session disables them and
+ * resets endpoint event status even when the final session was switched
+ * silent.
  *
  * @param connection Live connection from ivshmem_open() or ivshmem_open_peer().
  * @param enabled    Zero disables peer doorbells for this connection; any

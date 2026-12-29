@@ -1305,9 +1305,14 @@ pub unsafe extern "C" fn tgos_ivshmem_recv_record(
 /// Selects whether one session notifies its peer through the endpoint.
 ///
 /// Zero makes every later send, receive, shared-payload and close operation on
-/// this session skip the peer doorbell and the BAR0 event status registers.
-/// The records still travel through the same shared rings, so the application
-/// drives progress itself with timeout_ms == 0.
+/// this session skip the peer doorbell. Send, receive and shared-payload
+/// operations also skip the BAR0 event status registers. The records still
+/// travel through the same shared rings, so the application drives progress
+/// itself with timeout_ms == 0.
+///
+/// Opening a session enables endpoint interrupts, so closing the last session
+/// always disables them and resets the endpoint event state, even when that
+/// final session was switched silent.
 #[unsafe(no_mangle)]
 pub extern "C" fn tgos_ivshmem_set_notify_peer(peer_id: u16, enabled: c_int) -> c_int {
     match with_session_mut(peer_id, |session| {
@@ -1322,15 +1327,13 @@ fn close_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16)
     let Some(slot) = slots.get_mut(usize::from(target_peer)) else {
         return -EINVAL;
     };
-    let mut notifications_used = true;
     if let Some(mut session) = slot.take() {
-        notifications_used = session.notify;
         session.shutdown();
     }
-    // A silent session never touched the endpoint event registers, so its
-    // teardown leaves them alone as well; the next open resets and re-enables
-    // them on the same path it always used.
-    if notifications_used && slots.iter().all(Option::is_none) {
+    // Opening any session enables endpoint interrupts. Closing the last
+    // session must therefore restore the idle endpoint state even when the
+    // session switched to silent polling before closing.
+    if slots.iter().all(Option::is_none) {
         unsafe {
             tgos_ivshmem_backend_disable_interrupts();
             tgos_ivshmem_backend_reset_event();
@@ -1648,4 +1651,78 @@ pub unsafe extern "C" fn tgos_ivshmem_read_shared_peer(
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { tgos_ivshmem_backend_abort() }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static TEST_DISABLE_INTERRUPTS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static TEST_RESET_EVENT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tgos_ivshmem_backend_disable_interrupts() {
+        TEST_DISABLE_INTERRUPTS_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tgos_ivshmem_backend_reset_event() {
+        TEST_RESET_EVENT_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tgos_ivshmem_backend_ring_peer(_target_peer: u16) -> c_int {
+        0
+    }
+
+    fn session(target_peer: u16, notify: bool) -> Session {
+        Session {
+            target_peer,
+            view: PlatformView::empty(),
+            port: None,
+            endpoints: None,
+            previous_session: None,
+            local_epoch: 0,
+            peer_epoch: None,
+            peer_online: false,
+            lost: false,
+            notify,
+        }
+    }
+
+    fn reset_endpoint_cleanup_calls() {
+        TEST_DISABLE_INTERRUPTS_CALLS.store(0, Ordering::SeqCst);
+        TEST_RESET_EVENT_CALLS.store(0, Ordering::SeqCst);
+    }
+
+    fn endpoint_cleanup_calls() -> (usize, usize) {
+        (
+            TEST_DISABLE_INTERRUPTS_CALLS.load(Ordering::SeqCst),
+            TEST_RESET_EVENT_CALLS.load(Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn mixed_notify_sessions_clean_up_endpoint_on_last_close() {
+        for (first_notify, last_notify) in [(true, false), (false, true)] {
+            reset_endpoint_cleanup_calls();
+            let mut slots = [const { None }; MAX_PEERS];
+            slots[1] = Some(session(1, first_notify));
+            slots[2] = Some(session(2, last_notify));
+
+            assert_eq!(close_peer_locked(&mut slots, 1), 0);
+            assert_eq!(endpoint_cleanup_calls(), (0, 0));
+
+            assert_eq!(close_peer_locked(&mut slots, 2), 0);
+            assert_eq!(endpoint_cleanup_calls(), (1, 1));
+        }
+
+        reset_endpoint_cleanup_calls();
+        let mut slots = [const { None }; MAX_PEERS];
+        slots[1] = Some(session(1, false));
+        assert_eq!(close_peer_locked(&mut slots, 1), 0);
+        assert_eq!(endpoint_cleanup_calls(), (1, 1));
+    }
 }

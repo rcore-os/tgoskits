@@ -88,6 +88,8 @@ orangepi ALL=(root) NOPASSWD: /usr/sbin/insmod /guest/ivshmem/benchmark/linux/iv
 
 `ivshmem.ko`、`ivshmem-linux-latency` 以及它们的所有上级路径必须由 root 拥有，`ivshmem-linux-latency` 必须可执行。[板级 TOML](./board-orangepi-5-plus.toml) 的准备步骤会核对 `uname -r` 为固定字符串 `6.1.99`，成功正则也检查同一 release；换内核时二者与所选 `ivshmem/manifest.toml` 的 `linux_release` 同步修改。sudo 要求密码、程序不可执行、模块缺失或字符设备未出现都会使准备阶段失败。
 
+准备步骤还会依次对 `/guest/ivshmem/latency/linux/ivshmem-linux-latency`、`/guest/ivshmem/latency/zephyr/zephyr.bin` 和 `/guest/ivshmem/latency/zephyr/zephyr.dtb` 输出 `sha256sum`；板端缺少 `sha256sum`、文件不可读或命令失败时，则对应输出 `IVSHMEM_LATENCY_SHA256_MISSING`。用这三条板端结果与本次提交对应的本地产物逐一比对即可确认部署一致性。普通 `ivshmem-benchmark` 用例不会自动部署这三项延迟运行物，仍须先按 §1.2 安装。
+
 ## 3. 运行验收
 
 板端准备完成后，从 TGOSKits 仓库根目录运行板测：
@@ -170,7 +172,7 @@ IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency
 
 协议状态（会话头、代际、`tx_tail`/`rx_head`、信用与载荷）全在 BAR2 共享内存里，BAR2 由 Stage-2 直映，读写不陷入；AxVisor 的 ivshmem 设备在门铃写时只更新两端的 BAR0 镜像寄存器与 MSI-X 待决位，不修改共享内存，宿主也不依赖门铃推进任何状态。因此两侧只要都不发门铃、都改成轮询共享内存，往返就只剩共享内存的读写。
 
-本用例通过公共 ABI 新增的开关（[`ivshmem_set_notify`](../../../../../apps/common/ivshmem/include/ivshmem.h)）实现这一点：连接默认开启通知，保持所有既有应用的行为；调用 `ivshmem_set_notify(conn, 0)` 之后，该连接在 `send`/`recv`/`write_shared`/`read_shared`/`close` 路径上不再写对端门铃；延迟用例使用 MessageLanes 轮询 profile，因此这些路径也不再读写 BAR0 的事件状态与清除寄存器。两个延迟程序都在 `ivshmem_open_peer` 成功后立刻调用该函数关闭通知。
+本用例通过公共 ABI 新增的开关（[`ivshmem_set_notify`](../../../../../apps/common/ivshmem/include/ivshmem.h)）实现这一点：连接默认开启通知，保持所有既有应用的行为；调用 `ivshmem_set_notify(conn, 0)` 后，`send`/`recv`/`write_shared`/`read_shared` 的计时传输不再写对端门铃，延迟用例使用 MessageLanes 轮询 profile，因此这些传输路径也不再读写 BAR0 的事件状态与清除寄存器。`close` 不属于该传输保证：Zephyr 端点在打开时启用中断，最后一个会话关闭时即使已静默也会禁用中断并重置端点事件；这属于计时传输之外的端点收尾，`notify=poll` 不承诺 `close` 一定不访问 BAR0。两个延迟程序都在 `ivshmem_open_peer` 成功后立刻调用该函数关闭通知。
 
 边界要说清三点。其一，**打开连接这一步仍然带通知**：`ivshmem_open_peer` 发布会话时会各写一次门铃，开关只能对已打开的连接生效，所以模式行与统计行里的 `notify=poll` 描述的是打开之后的所有传输。其二，**两侧必须同时静默**：一侧关掉通知而另一侧还在等中断，等待方永远不会被唤醒，只会一直等到超时；对端关闭会话、会话失效这些事件同样写在共享会话状态里，轮询就能观察为 `-EPIPE`，不需要门铃。其三，**hello 等待与计时轮询不同**：Linux 在打印模式行前调用 `wait_for_hello()`，每次 `ivshmem_recv` 都传入 `timeout_ms = 1000` 作为单次有界等待，并由外层 60 秒截止时间兜底；进入 `exchange_probe()` 后，`send_until()` 与 `recv_until()` 才固定使用 `timeout_ms = 0` 的忙等轮询，使发送、Zephyr 回显接收和逐字段校验全部落在 `CLOCK_MONOTONIC_RAW` 计时窗口内。
 
