@@ -6,7 +6,7 @@
 
 ### 1.1 本次验收
 
-首批板型为 ROC-RK3568-PC 和 OrangePi-5-Plus。每块板要在同一租约中留下三份互相对应的证据。先由 axloader 从实际 eMMC 的 ext4 分区只读打开指定的已有普通文件，报告分区、路径、长度与摘要。再用板上网卡实际收完 v7 事务。最后由第二个内核输出自身的应用结果，核对本次传入的参数。只有设备枚举、获得 IP、收到 HTTP 202 或打印跳转地址都不能判定通过。
+首批板型为 ROC-RK3568-PC 和 OrangePi-5-Plus。两板保持板载 U-Boot 不变，仅在内存中设置临时 U-Boot 变量并把 FIT 装入 RAM，不持久化环境变量，也不执行 fsck。每块板须在同一租约中依次留下文件、网络传输和第二内核三段证据：先由 axloader 通过 `open_readonly_volume()` 以严格只读方式打开板卡 TOML 指定的普通文件（遇到脏 ext4 卷直接中止，不回放日志、不写盘），输出分区、路径、长度与摘要；再按显式传输模式（`--transport session` 默认，或 `--transport direct` 走 v7）完成内核取得与校验；最后由第二内核输出带本轮 `axloader.run_id=` 的 `HOST_CMDLINE:` 与 `Hello, world!`。仅设备枚举、获得 IP、返回 HTTP 202 或打印跳转地址都不能判定通过。
 
 本次以网络传送目标内核、文件系统独立读通为最小闭环。板上不预装内核文件，不落盘缓存上传内容，不改 U-Boot 环境或启动顺序，不写 A/B 槽。安装、升级、断电恢复和持久启动策略单独设计。保留已有 UEFI 与 LoongArch 路径，首批目标采用项目构建的 ArceOS AArch64 Image。需要 EL2 的 Axvisor 和任意外部二进制的兼容性另行验证。
 
@@ -45,7 +45,7 @@ flowchart TD
   U[U-Boot 提交 axloader 和板级 DTB] --> P[someboot 和 axplat-dyn 单核启动]
   P --> R[ArceOS 初始化存储和网络]
   R --> F[axloader 读取文件并关闭句柄]
-  F --> N[v7 接收内核和可选归档]
+  F --> N[接收内核（session 拉取或 v7 上传）]
   N --> V[检查 Image 并准备独立 DTB]
   V --> C[完整发送 202 后关闭连接]
   C --> D[ax_runtime 停止设备和中断]
@@ -59,6 +59,8 @@ UEFI 和 ArceOS 的网络启动共用一次请求的处理顺序。公共层先�
 
 UEFI TCP4 在等待期间推进公告和串口，确认固件不再使用异步请求后才能释放缓冲。ArceOS 使用套接字和运行时控制台。两端在准备镜像时只借用经过校验的字节，返回的交接对象独占目标资源。发送失败时 UEFI 还要撤销已安装的固件状态，撤销失败进入复位路径。ArceOS 释放临时分配。一次提交成功之后，调用方才能消费交接对象。RISC-V 的本地装载路径不实例化 HTTP 服务。
 
+AArch64 板卡测试在未设置 `axloader.fetch=` 时始终运行上述 v7 服务端路径；启用 `session` 拉取模式时，`fetch::run_pull()` 先按 `axloader.fetch=` 校验清单摘要，再通过 HTTP GET 取得内核并校验长度与 SHA-256，最后复用同一个 `BootJobStore` 与 `Arm64Backend` 完成准备，不接受 `initramfs`，也不宣称执行了 v7 入站事务或 v7 上传。
+
 OTA 使用已有槽状态机。介质操作继续由对应环境执行，保留 UEFI 逐段写入非活动槽的方式和 LoongArch 的持久身份。AArch64 上 `ota` 为空并拒绝更新请求，无需模拟稳定槽。
 
 ### 2.2 板级资源
@@ -67,9 +69,11 @@ OTA 使用已有槽状态机。介质操作继续由对应环境执行，保留 
 
 | 资源 | ROC-RK3568-PC | OrangePi-5-Plus |
 | --- | --- | --- |
-| 存储 | Rockchip SDHCI、优先按 PARTLABEL=rootfs 解析 | Rockchip SDHCI、按该板现有 eMMC 分区配置解析 |
+| 存储 | Rockchip SDHCI、`PARTLABEL=boot`（ext4，`axloader.file=/rk3568-firefly-roc-pc-se.dtb`） | Rockchip SDHCI、`PARTLABEL=bootfs`（VFAT，`axloader.file=/orangepiEnv.txt`） |
 | 以太网 | 核实 `rockchip,rk3568-gmac` 与 `snps,dwmac-4.20a`、实际 PHY 和连线 | 复用 RK3588 PCIe 与 RTL8125，核实有链路的端口 |
 | 串口 | 使用实际控制台和生效线路参数 | 使用实际控制台和生效线路参数 |
+
+QEMU 运行配置 `boot/axloader/qemu-aarch64-http.toml` 则使用 `root=/dev/vda ro rootfstype=ext4` 与 `axloader.file=/etc/hostname`。各目标的 `root=` 与 `axloader.file=` 均以对应运行配置 TOML 为准。
 
 RK3568 不能套用已有 Loongson DWMAC 3.70a 描述符。对照 Linux v7.1 的 `drivers/net/ethernet/stmicro/stmmac/{dwmac-rk.c,dwmac4_dma.c,dwmac4_descs.c}`，将缺少的可移植控制器能力放在 `drivers/net`，板级时钟、GRF、引脚、PHY 与资源取得归 Rockchip 平台适配。复用 `rdif-eth` 的单一队列所有者、固定 IRQ 路由、任务排空和重新使能检查。通过 `mmio-api` 与 `dma-api` 管理设备地址、非一致性缓存和描述符生命周期。停止超时保留硬件可达内存并中止交接。
 
@@ -79,11 +83,13 @@ RK3568 不能套用已有 Loongson DWMAC 3.70a 描述符。对照 Linux v7.1 的
 
 ### 3.1 存储与网络
 
-复用 `ax-block`、`ax-fs-ng` 和已有分区选择，以只读方式访问指定文件，限长分段读取。挂载前确认不会触发介质写入或日志回放，不能安全读取时报告原因。指定文件缺失、空文件、越界或 I/O 错误单独计为失败，不得改读内存根或其他分区来通过验收。关闭句柄后继续网络诊断，磁盘与网络结果分开记录。
+复用 `ax-block`、`ax-fs-ng` 和已有分区选择，通过 `open_readonly_volume()`（`VolumeAccess::ReadOnly`）以严格只读方式访问指定文件并限长分段读取。挂载前确认不会触发介质写入或日志回放，脏 ext4 卷直接中止并报错，不做 fsck。指定文件缺失、空文件、越界或 I/O 错误单独输出 `axloader_file_error:`，不改读内存根或其他分区；诊断允许继续执行后续网络步骤，但缺少匹配的 `axloader_file_ok:` 仍判定最终失败。关闭句柄后继续网络流程，磁盘与网络结果分开记录。
 
-使用 `ax-net` 和实际可达的 IPv4 接口，DHCP 或显式配置由现有网络策略提供。MAC、广播源与监听地址来自同一接口。每次运行生成新代次，缺少可靠启动熵时由宿主为该次临时引导注入一次性随机值，不持久化。沿用 UDP 2998 公告、TCP 2999、实际串口身份和显式 direct 或 bound 授权。测试不抢占租约正在使用的串口。对端必须能到达实验板 IP，远程串口服务本身不证明该路由可用。
+`cargo xtask axloader test board` 通过 `--transport session|direct` 显式选择内核传输方式，默认使用面向 `ostool` 私有子网的 `session` 模式。在 `session` 模式下，宿主将实际内核暂存为 `ostool` 临时会话文件 `kernel.bin`，把紧凑 `DeviceBootJob` 清单 JSON（`initramfs` 固定为 `None`）的 SHA-256 通过 RAM 中临时 U-Boot `bootargs` 的 `axloader.fetch=<64位小写十六进制>` 传入；板端就绪后打印 `axloader_fetch_ready`，宿主通过受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`fetch::run_pull()` 先核对清单 SHA-256 与 `axloader.fetch=` 一致，再仅允许明文 `http://` IPv4:port/path 执行 HTTP GET（拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`），核对 `Content-Length` 与 SHA-256，最后交由同一 `BootJobStore` 与 `Arm64Backend` 准备交接并输出 `axloader_fetch_ok: bytes=... sha256=...`（失败输出 `axloader_fetch_error: ...` 并中止）。`session` 不是 v7 入站任务，也不声称完成了 v7 上传。
 
-沿用 v7 的版本、epoch、绑定、长度、摘要、取消和首错检查。只在可信实验网使用，摘要只能证明传输一致。主机不指定地址、入口或架构。板端固定接收未压缩 AArch64 Image、可选 initramfs 与命令行。拒绝错误格式，不回退到任意字节入口。禁止把上传的命令行作为装载器配置或板上路径执行。
+未传入 `axloader.fetch=` 的设备始终进入 v7 服务端模式；显式传入 `--transport direct` 时要求宿主网络可达实验板 IP，并支持可选 `initramfs`（`--device-host` 仅允许配合 `direct` 使用）。v7 使用 `ax-net` 与实际可达的 IPv4 接口，MAC、广播源与监听地址来自同一接口；每次运行生成新代次，缺少可靠启动熵时由宿主通过本轮临时 `axloader.seed=` 注入一次性随机值，不持久化。沿用 UDP 2998 公告、TCP 2999、实际串口身份和显式 `direct` 或 `bound` 授权，并输出 `network_ready: arch=aarch64 mac=... ip=... port=2999 epoch=...`。
+
+沿用 v7 的版本、epoch、绑定、长度、摘要、取消和首错检查。只在可信实验网使用，摘要只能证明传输一致。主机不指定地址、入口或架构。板端固定接收未压缩 AArch64 Image、v7 模式下可选 `initramfs` 与命令行，拒绝错误格式。传递给第二内核的命令行由 `payload_cmdline()` 按白名单仅保留 `console=`、`earlycon=` 与本轮 `axloader.run_id=`，不传递装载器的 `root=`、`axloader.seed=` 或 `axloader.fetch=`。
 
 ### 3.2 内存与处理器
 
@@ -103,4 +109,4 @@ RK3568 不能套用已有 Loongson DWMAC 3.70a 描述符。对照 Linux v7.1 的
 
 ### 4.2 实板证据
 
-两板分别保留构建配置、产物摘要、租约运行记录、只读文件证明、网卡身份、上传字节数、交接阶段和目标输出。记录镜像大小、等待网络及交接耗时供后续比较，首版不宣称性能提升。清理只释放本次作业和租约。板卡排队、设备未停稳或网络不可达均应单独报告。撤销本次运行后仍使用原有板载引导，没有待回滚的板上文件或环境变量。
+两板分别保留构建配置、产物摘要、租约运行记录、只读文件证明（`axloader_file_ok:`）、传输证明（`session` 为 `axloader_fetch_ok:`，`direct` 为与 HTTP v7 一致的 `network_ready:` 与 `epoch`）、有序交接标记（`ready_to_handoff`、`runtime_handoff_devices_stopped`）以及第二内核输出（含本轮 `axloader.run_id=` 的 `HOST_CMDLINE:` 与 `Hello, world!`）。实际验证结果归入对应拉取请求，本文不宣称未验证目标已通过。清理只释放本次作业和租约，板上无待回滚文件或环境变量，板载 U-Boot 与启动顺序保持原样。

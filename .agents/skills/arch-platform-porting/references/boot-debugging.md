@@ -67,6 +67,19 @@ QEMU `hostfwd` 发 `GET /api/v1/ota/status` 才能证明客户端可访问。
 `BOOTX64.PREVIOUS.EFI`，两种安装都需要外部启动介质。没有同网卡 TCP4
 服务绑定时观察 `ota_direct_unavailable`，服务端启动功能仍可使用。
 
+## axloader AArch64 直接启动与 Rockchip 调试
+
+UEFI 原生（`loader::boot_server::UefiBackend`）、LoongArch `arceos-efi`（`axstd_loader::LoongBackend`）与 AArch64 `arceos-direct`（`axstd_loader::Arm64Backend`）共用 `boot/axloader/src/http_session/` 的 v7 会话策略与 `202` 提交契约，传输与目标准备保持分离。AArch64 `arceos-direct` 采用两段内存启动：第一阶段保持板载 U-Boot 不变，仅设置临时 U-Boot 变量并将 `axloader` FIT 与板级 DTB 装入 RAM，不持久化环境变量，也不执行 fsck；第二阶段由 `axloader` 在单核 EL1 运行，无 OTA、无 A/B 槽（`ota = None`），不落盘缓存载荷。
+
+调试前先确认预设、传输模式与证据链一致。构建与测试入口（`cargo xtask axloader build --preset ...`、`test qemu --target aarch64-unknown-none-softfloat`、`test board --board ... --transport session|direct`）、日志判据与预设文件位置见 [Axloader 构建指南](../../../../docs/docs/build/axloader.md) 与 [axloader README](../../../../boot/axloader/README.md)。磁盘选择器以预设 TOML 为准：`orangepi-5-plus` 为 `PARTLABEL=bootfs`（VFAT，`/orangepiEnv.txt`），`roc-rk3568-pc` 为 `PARTLABEL=boot`（ext4，`/rk3568-firefly-roc-pc-se.dtb`），`qemu-aarch64` 为 `/dev/vda`（ext4，`/etc/hostname`）。
+
+排查重点按启动阶段区分：
+
+- 只读文件探测：`main.rs` 使用 `ax_runtime::RootPolicy::Deferred` 延迟默认根挂载，`storage::inspect()` 调用 `open_readonly_volume()`（`VolumeAccess::ReadOnly`，脏 ext4 卷直接中止、无日志回放、不写盘）打开普通文件并关闭句柄；出现 `axloader_file_error:` 时按磁盘/分区/路径单独定位，诊断可继续执行后续网络步骤，但最终仍须核对 `axloader_file_ok:`。
+- 传输与代次：`test board` 默认 `--transport session`（面向 `ostool` 私有子网），通过临时 `kernel.bin` 会话文件、`axloader.fetch=`（紧凑 `DeviceBootJob` JSON 的 SHA-256）和受管串口 `AXFETCH` 行驱动 `fetch::run_pull()` 发起 HTTP GET，核对长度与 SHA-256 后复用 `BootJobStore` 与 `Arm64Backend`（拒绝 `initramfs`，不是 v7 入站事务，也不声称完成了 v7 上传）。未设置 `axloader.fetch=` 的设备始终进入 v7 服务端模式；`--transport direct` 要求宿主可达板卡 IP 并支持可选 `initramfs`，其 `network_ready: arch=aarch64 ... epoch=...` 必须与 `GET /api/v1/status` 的 `boot_epoch` 一致；缺少启动熵时由宿主通过本轮临时 `axloader.seed=` 提供。
+- 内核参数与交接契约：`payload_cmdline()` 仅向第二内核透传白名单 `console=`、`earlycon=` 与 `axloader.run_id=`，不透传装载器的 `root=`、`axloader.seed=` 或 `axloader.fetch=`。`boot/axloader/src/arm64.rs` 要求单核、EL1 且 MMU 已启用，按 `arm64_image.rs` 校验未压缩 AArch64 `Image`、2 MiB 对齐基址加 `text_offset`、无重叠的源 DTB/保留区以及 4 级恒等跳板页表（global RO+X 叶表项），再由 `ax_runtime::handoff::enter()` 停稳设备与中断后调用 `El1::enter_kernel_via_trampoline()`。遇到 `ram_probe_failed`、`runtime_handoff_failed`、`arm64_handoff_aborted` 或 `handoff_aborted` 时先核对实际硬件 DTB 保留区、设备停稳结果与缓存同步范围。
+- 验收口径：须在同一租约内同时核对 `axloader_file_ok:`、对应传输证明（`session` 为 `axloader_fetch_ready`/`axloader_fetch_ok:`，`direct` 为匹配的 `network_ready:` 与 `epoch`），以及有序的 `ready_to_handoff`、`runtime_handoff_devices_stopped`、带本轮 `axloader.run_id=` 的 `HOST_CMDLINE:` 和 `Hello, world!`。实际验证结果归入对应拉取请求，不要在文档或调试结论中对未验证目标作已通过结论。
+
 本文件记录 LoongArch 动态统一可扩展固件接口平台启动、someboot 对称多处理、Starry 测试和 Axvisor LoongArch 虚拟化扩展 QEMU 冒烟测试的项目经验。
 
 ## D3 外置 UEFI 栈无人值守启动

@@ -1,6 +1,6 @@
 # axloader
 
-RISC-V 使用本地 ESP 启动。x86_64 和 LoongArch64 原生装载器提供下文的网络控制与 OTA。
+RISC-V 使用本地 ESP 启动。x86_64 和 LoongArch64 原生装载器、LoongArch64 `arceos-efi` 以及 AArch64 `arceos-direct` 共享同一套 HTTP v7 控制面会话策略，详见[构建指南](../../docs/docs/build/axloader.md)与[共享启动流程设计](../../docs/design/axloader-rockchip.md)。
 
 ## RISC-V 本地启动
 
@@ -72,8 +72,7 @@ move 后核对一次长度和摘要，任务只向 backend 借用不可变文件
 `kernel verified` 才表示摘要匹配。`preparing kernel handoff` 表示开始准备内核交接。
 进度按每个文件单独计算，沿用原有 v7 接口和文件格式，更新板上的 axloader 后生效。
 
-两个 frontend 的顺序固定为版本、epoch/trial、当前 ID/failed、长度/摘要、body
-读取与分配，最后才进入 route。旧 epoch 不因 failed 事务改成 422；当前 failed
+所有 HTTP 前端共用 `http_session`（`BootController`、`read_and_handle_request()`、`handle_request()`、`BootBackend`、`OtaBackend`、`RequestIo`、`SessionAction`），确保顺序固定为版本、epoch/trial、当前 ID/failed、长度/摘要、body 读取与分配，最后才进入 route。传输与目标准备仍按前端分离：原生 UEFI 使用 `loader::boot_server::UefiBackend`，LoongArch `arceos-efi` 使用 `axstd_loader::LoongBackend`，AArch64 `arceos-direct` 使用 `axstd_loader::Arm64Backend`（不挂载 OTA，`ota = None`）。旧 epoch 不因 failed 事务改成 422；当前 failed
 PUT/start 则在检查新长度或分配恢复缓冲前重放首错。真实 QEMU 构建启用默认关闭的
 `qemu-fail-202-write` feature，只对固定测试 boot ID 的首次真实提交注入一次错误；
 生产构建不保留注入分支，HTTP 也没有开关。测试要求同 ID 重试；x86_64 与
@@ -88,7 +87,7 @@ HTTP `CloseToken` 只做有界等待；超时后用 `Configure(NULL)` 按 Tcp4 r
 
 `cmdline` 与 `initramfs` 相互独立且都可省略。设备端固定 `TargetSpec` 决定 ELF
 machine、EFI 入口符号和装载约束。状态里的 `arch` 仅供诊断。
-HTTP 启动适用于 x86_64 UEFI 和 LoongArch64 UEFI/arceos-efi。RISC-V 从本地 ESP 读取内核。
+HTTP 启动适用于 x86_64 UEFI、LoongArch64 UEFI/`arceos-efi` 以及 AArch64 `arceos-direct`。RISC-V 从本地 ESP 读取内核。
 axloader 把命令行编码成带 NUL
 结尾的 UCS-2，临时安装到自身 `EFI_LOADED_IMAGE_PROTOCOL.LoadOptions`；没有
 命令行时显式安装空 LoadOptions，避免把 axloader 自身参数传给内核。归档存在时，
@@ -170,7 +169,13 @@ and rejects tables larger than 1 MiB.
 | --- | --- | --- | --- |
 | `x86_64` | `x86_64-unknown-uefi` | `BOOTX64.EFI` | A/B 启动器加载网络装载器 |
 | `loongarch64` | `loongarch64-unknown-uefi` | `BOOTLOONGARCH64.EFI` | A/B 启动器加载网络装载器 |
+| `loongarch64` | `loongarch64-unknown-none-softfloat` | `axloader` (`arceos-efi`) | ArceOS 继承 EFI 状态与 A/B OTA |
+| `aarch64` | `aarch64-unknown-none-softfloat` | `axloader` (`arceos-direct`) | 单核 EL1 内存启动，只读探测文件，通过 v7 接收未压缩 `Image` 并直接交接 DTB（无 OTA） |
 | `riscv64` | `riscv64-unknown-uefi` | `BOOTRISCV64.EFI` | axloader 直接读取同目录的 `kernel.elf` |
+
+AArch64 `arceos-direct` 面向 `qemu-aarch64`、`orangepi-5-plus` 与 `roc-rk3568-pc` 预设：第一阶段保持板载 U-Boot 不变，仅设置临时 U-Boot 变量并将 `axloader` FIT 与板级 DTB 装入 RAM（不持久化环境变量，也不执行 fsck）；第二阶段由 `axloader` 在单核 EL1 运行，通过 `RootPolicy::Deferred` 与 `open_readonly_volume()` 严格只读探测预设 TOML 指定的普通文件（OrangePi-5-Plus：`PARTLABEL=bootfs` VFAT `/orangepiEnv.txt`；ROC-RK3568-PC：`PARTLABEL=boot` ext4 `/rk3568-firefly-roc-pc-se.dtb`；QEMU：`/dev/vda` ext4 `/etc/hostname`），遇到脏 ext4 卷直接中止、不回放日志、不写盘，并关闭句柄。
+
+`cargo xtask axloader test board` 通过 `--transport session|direct` 显式选择内核传输模式，默认 `session` 面向 `ostool` 私有子网：宿主把 `kernel.bin` 暂存为临时会话文件，将紧凑 `DeviceBootJob` JSON（无 `initramfs`）的 SHA-256 写入临时 `axloader.fetch=`，在 `axloader_fetch_ready` 后经受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`；`fetch::run_pull()` 校验清单摘要后向会话服务发起 HTTP GET，核对长度与 SHA-256 并复用同一 `BootJobStore` 与 `Arm64Backend`，输出 `axloader_fetch_ok:`。`session` 模式不支持 `initramfs`，不是 v7 入站事务，也不声称完成了 v7 上传。未设置 `axloader.fetch=` 的设备始终进入 v7 服务端模式；`--transport direct`（v7）要求宿主可达板卡 IP 并支持可选 `initramfs`。传递给第二内核的命令行仅含白名单 `console=`、`earlycon=` 与 `axloader.run_id=`，不包含装载器的 `root=`、`axloader.seed=` 或 `axloader.fetch=`。这些板卡不启用 OTA、A/B 槽或持久化；日志判据（`axloader_file_ok:`、`axloader_fetch_ok:` 或匹配的 `network_ready:`/`epoch`，以及有序的 `ready_to_handoff`、`runtime_handoff_devices_stopped`、`HOST_CMDLINE:`、`Hello, world!`）与命令见[构建指南](../../docs/docs/build/axloader.md)。实际验证结果归入对应拉取请求，本文不作未验证目标已通过的结论。
 
 x86_64 and LoongArch64 use the same native UEFI loader code, firmware network
 protocols, HTTP v7/OTA transaction, serial identity and ELF handoff. The device
