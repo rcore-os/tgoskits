@@ -95,29 +95,8 @@ impl SendQueue {
 }
 
 impl Stack {
-    /// TCP retains accepted ranges, including their backing allocations,
-    /// until acknowledgement. Datagram output is copied into IP packets.
-    pub fn send_packet(
-        &mut self,
-        id: SocketId,
-        packet: &Packet,
-        src: IpAddr,
-        dst: Option<SocketAddr>,
-    ) -> R<usize> {
+    pub(super) fn send_tcp_packet(&mut self, id: SocketId, packet: &Packet) -> R<usize> {
         let s = self.get_mut(id)?;
-        if s.kind != Kind::Tcp {
-            if packet.len() > 65535 {
-                return Err(Error::MessageTooLong);
-            }
-            if let Some(data) = packet.chunks().next().filter(|b| b.len() == packet.len()) {
-                return self.send(id, data, src, dst);
-            }
-            let mut data = Vec::with_capacity(packet.len());
-            for chunk in packet.chunks() {
-                data.extend(chunk)
-            }
-            return self.send(id, &data, src, dst);
-        }
         if let Some(e) = s.error {
             return Err(e);
         }

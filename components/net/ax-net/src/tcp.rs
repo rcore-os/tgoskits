@@ -290,27 +290,14 @@ impl Stack {
     }
 
     fn isn(&mut self) -> u32 {
-        #[cfg(feature = "tcp")]
-        return rand_core::RngCore::next_u32(&mut self.sequences);
-        #[cfg(not(feature = "tcp"))]
-        unreachable!("TCP sockets are disabled")
+        rand_core::RngCore::next_u32(&mut self.sequences)
     }
 
-    pub fn connect(&mut self, id: SocketId, src: IpAddr, peer: SocketAddr) -> R<()> {
-        let s = self.get(id)?;
-        let peer = s.canonical(peer)?;
-        let src = src.to_canonical();
-        if src.is_ipv6() != peer.is_ipv6()
-            || (s.kind == Kind::Tcp && (s.tcp.state != Idle || peer.port() == 0))
-        {
+    pub(super) fn connect_tcp(&mut self, id: SocketId, src: IpAddr, peer: SocketAddr) -> R<()> {
+        if self.get(id)?.tcp.state != Idle || peer.port() == 0 {
             return Err(Error::Invalid);
         }
         let local = self.source(id, src)?;
-        if self.get(id)?.kind != Kind::Tcp {
-            self.get_mut(id)?.peer = Some(peer);
-            self.events.insert(id);
-            return Ok(());
-        }
         if self.flows.contains_key(&(local, peer)) {
             return Err(Error::InUse);
         }
@@ -347,45 +334,7 @@ impl Stack {
         Ok(len)
     }
 
-    pub fn shutdown(&mut self, id: SocketId, read: bool, write: bool) -> R<()> {
-        let s = self.get_mut(id)?;
-        if read {
-            s.read_closed = true;
-            s.packets.clear();
-            s.bytes = 0;
-            s.tcp.rx.clear();
-        }
-        if write {
-            s.write_closed = true
-        }
-        self.events.insert(id);
-        self.pump(id);
-        self.schedule(id);
-        Ok(())
-    }
-
-    fn remove(&mut self, id: SocketId) {
-        self.leave_all(id);
-        let Some(s) = self.sockets.remove(&id) else {
-            return;
-        };
-        if let Some(old) = s.scheduled {
-            self.timers.remove(&(old, id));
-        }
-        if let Some(addr) = s.local {
-            let key = (s.kind, addr.port());
-            if let Some(ids) = self.ports.get_mut(&key) {
-                ids.remove(&id);
-                if ids.is_empty() {
-                    self.ports.remove(&key);
-                }
-            }
-        }
-        if let Kind::Raw(proto) = s.kind
-            && let Some(ids) = self.raw.get_mut(&proto)
-        {
-            ids.remove(&id);
-        }
+    pub(super) fn unlink_tcp(&mut self, id: SocketId, s: &Socket) {
         if s.kind == Kind::Tcp {
             if let (Some(l), Some(p)) = (s.local, s.peer) {
                 self.flows.remove(&(l, p));
@@ -395,10 +344,9 @@ impl Stack {
                 parent.tcp.accepted.retain(|&i| i != id);
             }
         }
-        self.events.remove(&id);
     }
 
-    pub fn close(&mut self, id: SocketId) {
+    pub(super) fn close_tcp(&mut self, id: SocketId) {
         let Ok(s) = self.get(id) else { return };
         match s.tcp.state {
             Listen => {
@@ -419,16 +367,14 @@ impl Stack {
         }
     }
 
-    pub fn fail(&mut self, id: SocketId, error: Error) {
+    pub(super) fn fail_tcp(&mut self, id: SocketId, error: Error) {
         if let Some(s) = self.sockets.get_mut(&id) {
             if s.detached || s.tcp.parent.is_some() {
                 self.remove(id);
                 return;
             }
             s.error = Some(error);
-            if s.kind == Kind::Tcp {
-                s.tcp.state = Dead;
-            }
+            s.tcp.state = Dead;
             self.schedule(id);
             self.events.insert(id);
         }

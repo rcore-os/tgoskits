@@ -45,6 +45,7 @@ impl Request {
     }
 
     fn execute(&mut self, stack: &mut Stack) -> R<Outcome> {
+        #[cfg(feature = "tcp")]
         if stack.get(self.socket())?.detached {
             return Err(Error::Closed);
         }
@@ -59,6 +60,9 @@ impl Request {
                 }
                 Ok(Outcome::Received(meta, core::mem::take(buffer)))
             }
+            #[cfg(not(feature = "tcp"))]
+            Self::Accept { .. } => Err(Error::Unsupported),
+            #[cfg(feature = "tcp")]
             Self::Accept { id } => stack.accept(*id).map(Outcome::Accepted),
         }
     }

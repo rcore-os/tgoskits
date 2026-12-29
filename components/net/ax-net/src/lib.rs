@@ -22,12 +22,16 @@ mod slaac;
 #[cfg(feature = "ipv6")]
 pub use slaac::Slaac;
 mod request;
+#[cfg(feature = "tcp")]
 mod send;
+#[cfg(feature = "tcp")]
 mod tcp;
 mod udp_error;
 mod wire;
 pub use request::*;
+#[cfg(feature = "tcp")]
 pub use tcp::TcpInfo;
+#[cfg(feature = "tcp")]
 use tcp::{State, Tcp};
 pub use udp_error::quoted_udp_port;
 pub use wire::fragmented;
@@ -79,6 +83,7 @@ impl Default for Config {
     }
 }
 
+#[cfg(feature = "tcp")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Congestion {
     Reno,
@@ -90,13 +95,16 @@ pub struct Options {
     pub v6_only: bool,
     pub reuse_addr: bool,
     pub reuse_port: bool,
+    #[cfg(feature = "tcp")]
     pub nodelay: bool,
     pub ttl: u8,
     pub tos: u8,
     pub pmtudisc: u8,
     pub recv_buf: usize,
     pub send_buf: usize,
+    #[cfg(feature = "tcp")]
     pub keepalive_ms: Option<u64>,
+    #[cfg(feature = "tcp")]
     pub congestion: Congestion,
 }
 
@@ -106,13 +114,16 @@ impl Default for Options {
             v6_only: !cfg!(feature = "ipv4"),
             reuse_addr: false,
             reuse_port: false,
+            #[cfg(feature = "tcp")]
             nodelay: false,
             ttl: 64,
             tos: 0,
             pmtudisc: 0,
             recv_buf: 262144,
             send_buf: 262144,
+            #[cfg(feature = "tcp")]
             keepalive_ms: None,
+            #[cfg(feature = "tcp")]
             congestion: Congestion::Cubic,
         }
     }
@@ -147,14 +158,25 @@ struct Socket {
     error: Option<Error>,
     read_closed: bool,
     write_closed: bool,
+    #[cfg(feature = "tcp")]
     detached: bool,
+    #[cfg(feature = "tcp")]
     scheduled: Option<u64>,
     packets: VecDeque<(Received, Vec<u8>)>,
     bytes: usize,
+    #[cfg(feature = "tcp")]
     tcp: Tcp,
 }
 
 impl Socket {
+    fn can_reuse_addr(&self) -> bool {
+        #[cfg(feature = "tcp")]
+        if self.tcp.state == State::TimeWait {
+            return true;
+        }
+        self.kind == Kind::Udp
+    }
+
     fn new(kind: Kind, v6: bool) -> Self {
         Self {
             kind,
@@ -165,10 +187,13 @@ impl Socket {
             error: None,
             read_closed: false,
             write_closed: false,
+            #[cfg(feature = "tcp")]
             detached: false,
+            #[cfg(feature = "tcp")]
             scheduled: None,
             packets: VecDeque::new(),
             bytes: 0,
+            #[cfg(feature = "tcp")]
             tcp: Tcp::default(),
         }
     }
@@ -237,11 +262,13 @@ pub struct Stack {
     legacy: BTreeMap<(u32, bool), u64>,
     groups: BTreeMap<(u32, IpAddr), multicast::Group>,
     raw: BTreeMap<u8, BTreeSet<SocketId>>,
+    #[cfg(feature = "tcp")]
     flows: BTreeMap<(SocketAddr, SocketAddr), SocketId>,
     out: VecDeque<Vec<u8>>,
     events: BTreeSet<SocketId>,
     fragments: BTreeMap<(u32, IpAddr, IpAddr, u8, u32), wire::Fragments>,
     requests: request::Queue,
+    #[cfg(feature = "tcp")]
     timers: BTreeSet<(u64, SocketId)>,
     prefer_requests: bool,
 }
@@ -264,11 +291,13 @@ impl Stack {
             ports: BTreeMap::new(),
             raw: BTreeMap::new(),
             sockets: BTreeMap::new(),
+            #[cfg(feature = "tcp")]
             flows: BTreeMap::new(),
             out: VecDeque::new(),
             events: BTreeSet::new(),
             fragments: BTreeMap::new(),
             requests: Default::default(),
+            #[cfg(feature = "tcp")]
             timers: BTreeSet::new(),
             prefer_requests: false,
         }
@@ -340,9 +369,7 @@ impl Stack {
                                     || a.ip().is_unspecified()
                                     || addr.ip().is_unspecified())
                         }) && !(opts.reuse_port && o.opts.reuse_port)
-                            && !(opts.reuse_addr
-                                && o.opts.reuse_addr
-                                && (kind == Kind::Udp || o.tcp.state == State::TimeWait))
+                            && !(opts.reuse_addr && o.opts.reuse_addr && o.can_reuse_addr())
                     })
             {
                 self.get_mut(id)?.local = Some(addr);
@@ -381,6 +408,119 @@ impl Stack {
         }
     }
 
+    /// TCP retains accepted ranges, including their backing allocations,
+    /// until acknowledgement. Datagram output is copied into IP packets.
+    pub fn send_packet(
+        &mut self,
+        id: SocketId,
+        packet: &ax_net_buffer::Packet,
+        src: IpAddr,
+        dst: Option<SocketAddr>,
+    ) -> R<usize> {
+        #[cfg(not(feature = "tcp"))]
+        self.get(id)?;
+        #[cfg(feature = "tcp")]
+        if self.get(id)?.kind == Kind::Tcp {
+            return self.send_tcp_packet(id, packet);
+        }
+        if packet.len() > 65535 {
+            return Err(Error::MessageTooLong);
+        }
+        if let Some(data) = packet.chunks().next().filter(|b| b.len() == packet.len()) {
+            return self.send(id, data, src, dst);
+        }
+        let mut data = Vec::with_capacity(packet.len());
+        for chunk in packet.chunks() {
+            data.extend(chunk)
+        }
+        self.send(id, &data, src, dst)
+    }
+
+    pub fn connect(&mut self, id: SocketId, src: IpAddr, peer: SocketAddr) -> R<()> {
+        let s = self.get(id)?;
+        let peer = s.canonical(peer)?;
+        let src = src.to_canonical();
+        if src.is_ipv6() != peer.is_ipv6() {
+            return Err(Error::Invalid);
+        }
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            return self.connect_tcp(id, src, peer);
+        }
+        self.source(id, src)?;
+        self.get_mut(id)?.peer = Some(peer);
+        self.events.insert(id);
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self, id: SocketId, read: bool, write: bool) -> R<()> {
+        let s = self.get_mut(id)?;
+        if read {
+            s.read_closed = true;
+            s.packets.clear();
+            s.bytes = 0;
+            #[cfg(feature = "tcp")]
+            s.tcp.rx.clear();
+        }
+        if write {
+            s.write_closed = true
+        }
+        self.events.insert(id);
+        #[cfg(feature = "tcp")]
+        {
+            self.pump(id);
+            self.schedule(id);
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, id: SocketId) {
+        self.leave_all(id);
+        let Some(s) = self.sockets.remove(&id) else {
+            return;
+        };
+        #[cfg(feature = "tcp")]
+        if let Some(old) = s.scheduled {
+            self.timers.remove(&(old, id));
+        }
+        if let Some(addr) = s.local {
+            let key = (s.kind, addr.port());
+            if let Some(ids) = self.ports.get_mut(&key) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    self.ports.remove(&key);
+                }
+            }
+        }
+        if let Kind::Raw(proto) = s.kind
+            && let Some(ids) = self.raw.get_mut(&proto)
+        {
+            ids.remove(&id);
+        }
+        #[cfg(feature = "tcp")]
+        self.unlink_tcp(id, &s);
+        self.events.remove(&id);
+    }
+
+    pub fn close(&mut self, id: SocketId) {
+        #[cfg(feature = "tcp")]
+        if self.get(id).is_ok_and(|s| s.kind == Kind::Tcp) {
+            return self.close_tcp(id);
+        }
+        self.remove(id);
+    }
+
+    pub fn fail(&mut self, id: SocketId, error: Error) {
+        if let Some(s) = self.sockets.get_mut(&id) {
+            #[cfg(feature = "tcp")]
+            if s.kind == Kind::Tcp {
+                return self.fail_tcp(id, error);
+            }
+            s.error = Some(error);
+            self.events.insert(id);
+        }
+    }
+
     pub fn addresses(&self, id: SocketId) -> R<(Option<SocketAddr>, Option<SocketAddr>)> {
         let s = self.get(id)?;
         Ok((s.local.map(|a| s.present(a)), s.peer.map(|a| s.present(a))))
@@ -398,21 +538,27 @@ impl Stack {
         if opts.ttl == 0
             || opts.recv_buf == 0
             || opts.send_buf == 0
-            || opts.keepalive_ms == Some(0)
             || opts.recv_buf > 1 << 30
             || opts.send_buf > 1 << 30
         {
             return Err(Error::Invalid);
         }
+        #[cfg(feature = "tcp")]
+        if opts.keepalive_ms == Some(0) {
+            return Err(Error::Invalid);
+        }
+        #[cfg(feature = "tcp")]
         let now = self.now;
         let s = self.get_mut(id)?;
         if s.local.is_some() && s.opts.v6_only != opts.v6_only {
             return Err(Error::Invalid);
         }
+        #[cfg(feature = "tcp")]
         if opts.keepalive_ms != s.opts.keepalive_ms {
             s.tcp.keep = opts.keepalive_ms.map(|ms| now.saturating_add(ms));
         }
         s.opts = opts;
+        #[cfg(feature = "tcp")]
         self.schedule(id);
         self.events.insert(id);
         Ok(())
@@ -420,28 +566,31 @@ impl Stack {
 
     pub fn readiness(&self, id: SocketId) -> R<Ready> {
         let s = self.get(id)?;
-        let tcp = s.kind == Kind::Tcp;
-        Ok(Ready {
-            readable: s.read_closed
-                || s.error.is_some()
-                || !s.packets.is_empty()
-                || !s.tcp.rx.is_empty()
-                || !s.tcp.accepted.is_empty()
-                || s.tcp.eof,
-            writable: s.error.is_some()
-                || (!s.write_closed
-                    && if tcp {
-                        s.tcp.active() && s.tcp.tx.len() < s.opts.send_buf
-                    } else {
-                        self.out.len() < self.config.queue
-                    }),
-            connected: s.peer.is_some() && (!tcp || s.tcp.active()),
-            closed: (tcp && s.error.is_some())
-                || (s.read_closed && s.write_closed)
-                || s.tcp.eof
-                || s.tcp.state == State::Dead,
+        let ready = Ready {
+            readable: s.read_closed || s.error.is_some() || !s.packets.is_empty(),
+            writable: s.error.is_some() || (!s.write_closed && self.out.len() < self.config.queue),
+            connected: s.peer.is_some(),
+            closed: s.read_closed && s.write_closed,
             error: s.error,
-        })
+        };
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            return Ok(Ready {
+                readable: ready.readable
+                    || !s.tcp.rx.is_empty()
+                    || !s.tcp.accepted.is_empty()
+                    || s.tcp.eof,
+                writable: s.error.is_some()
+                    || (!s.write_closed && s.tcp.active() && s.tcp.tx.len() < s.opts.send_buf),
+                connected: ready.connected && s.tcp.active(),
+                closed: ready.closed
+                    || s.error.is_some()
+                    || s.tcp.eof
+                    || s.tcp.state == State::Dead,
+                error: s.error,
+            });
+        }
+        Ok(ready)
     }
 
     pub fn send(
@@ -461,6 +610,7 @@ impl Stack {
         if s.write_closed {
             return Err(Error::Closed);
         }
+        #[cfg(feature = "tcp")]
         if s.kind == Kind::Tcp {
             let result = self.write_tcp(id, data);
             self.schedule(id);
@@ -500,9 +650,11 @@ impl Stack {
 
     pub fn available(&self, id: SocketId) -> R<usize> {
         let s = self.get(id)?;
-        Ok(s.packets
-            .front()
-            .map_or(s.tcp.rx.len(), |(meta, _)| meta.total))
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            return Ok(s.tcp.rx.len());
+        }
+        Ok(s.packets.front().map_or(0, |(meta, _)| meta.total))
     }
 
     /// Peeking keeps data queued. A pending UDP error is consumed even with MSG_PEEK.
@@ -523,25 +675,6 @@ impl Stack {
                 ..*meta
             });
         }
-        if s.tcp.rx.is_empty() {
-            if let Some(e) = s.error {
-                return Err(e);
-            }
-            if s.tcp.state == State::Dead {
-                return Err(Error::Closed);
-            }
-            if !s.read_closed && !s.tcp.eof {
-                return Err(if s.kind == Kind::Tcp && s.peer.is_none() {
-                    Error::NotConnected
-                } else {
-                    Error::WouldBlock
-                });
-            }
-        }
-        let len = out.len().min(s.tcp.rx.len());
-        for (d, b) in out.iter_mut().zip(&s.tcp.rx) {
-            *d = *b
-        }
         let empty = SocketAddr::new(
             if s.v6 {
                 Ipv6Addr::UNSPECIFIED.into()
@@ -550,19 +683,60 @@ impl Stack {
             },
             0,
         );
+        #[cfg(feature = "tcp")]
+        if s.kind == Kind::Tcp {
+            if s.tcp.rx.is_empty() {
+                if let Some(e) = s.error {
+                    return Err(e);
+                }
+                if s.tcp.state == State::Dead {
+                    return Err(Error::Closed);
+                }
+                if !s.read_closed && !s.tcp.eof {
+                    return Err(if s.peer.is_none() {
+                        Error::NotConnected
+                    } else {
+                        Error::WouldBlock
+                    });
+                }
+            }
+            let len = out.len().min(s.tcp.rx.len());
+            for (d, b) in out.iter_mut().zip(&s.tcp.rx) {
+                *d = *b
+            }
+            return Ok(Received {
+                len,
+                interface: s.tcp.interface,
+                ttl: s.tcp.ttl,
+                tos: s.tcp.tos,
+                total: s.tcp.rx.len(),
+                src: s.present(s.peer.unwrap_or(empty)),
+                dst: s.present(s.local.unwrap_or(empty)),
+            });
+        }
+        if let Some(error) = s.error {
+            return Err(error);
+        }
+        if !s.read_closed {
+            return Err(Error::WouldBlock);
+        }
         Ok(Received {
-            len,
-            interface: s.tcp.interface,
-            ttl: s.tcp.ttl,
-            tos: s.tcp.tos,
-            total: s.tcp.rx.len(),
+            len: 0,
+            total: 0,
+            interface: 0,
+            ttl: 0,
+            tos: 0,
             src: s.present(s.peer.unwrap_or(empty)),
             dst: s.present(s.local.unwrap_or(empty)),
         })
     }
 
+    /// Consume a stream prefix or one complete datagram, even after a truncated read.
     pub fn consume(&mut self, id: SocketId, len: usize) -> R<()> {
+        #[cfg(not(feature = "tcp"))]
+        let _ = len;
         let s = self.get_mut(id)?;
+        #[cfg(feature = "tcp")]
         if s.kind == Kind::Tcp {
             if len > s.tcp.rx.len() {
                 return Err(Error::Invalid);
@@ -572,7 +746,9 @@ impl Stack {
                 self.ack(id);
                 self.schedule(id)
             }
-        } else if let Some((_, b)) = s.packets.pop_front() {
+            return Ok(());
+        }
+        if let Some((_, b)) = s.packets.pop_front() {
             s.bytes -= b.len();
         } else {
             return Err(Error::WouldBlock);
@@ -627,7 +803,8 @@ impl Stack {
         }
         let b = f.body;
         match f.proto {
-            6 if cfg!(feature = "tcp") && !broadcast && !f.dst.is_multicast() => {
+            #[cfg(feature = "tcp")]
+            6 if !broadcast && !f.dst.is_multicast() => {
                 let result = self.input_tcp(interface, f);
                 if f.body.len() >= 4 {
                     let local = SocketAddr::new(f.dst, word(&f.body[2..]));
@@ -745,6 +922,7 @@ impl Stack {
         self.events.pop_first()
     }
 
+    #[cfg(feature = "tcp")]
     fn schedule(&mut self, id: SocketId) {
         let Some(s) = self.sockets.get_mut(&id) else {
             return;
@@ -771,6 +949,7 @@ impl Stack {
         let limit = budget / 2 + usize::from(self.prefer_requests && budget % 2 == 1);
         let mut used = self.service_requests(limit);
         used += self.group_tick(budget - used);
+        #[cfg(feature = "tcp")]
         while used < budget {
             let Some(&(deadline, id)) = self.timers.first() else {
                 break;
@@ -791,14 +970,14 @@ impl Stack {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        self.timers
-            .first()
-            .map(|&(t, _)| t)
+        let deadlines = self
+            .fragment_deadline()
             .into_iter()
-            .chain(self.fragment_deadline())
             .chain(self.request_deadline())
-            .chain(self.group_deadline())
-            .min()
+            .chain(self.group_deadline());
+        #[cfg(feature = "tcp")]
+        let deadlines = deadlines.chain(self.timers.first().map(|&(t, _)| t));
+        deadlines.min()
     }
 }
 
