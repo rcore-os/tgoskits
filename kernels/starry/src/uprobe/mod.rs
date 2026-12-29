@@ -1,0 +1,72 @@
+//! Per-process uprobe support.
+//!
+//! A uprobe plants an `int3` (or arch breakpoint) into a *user* process' text
+//! and runs an eBPF program on every hit. Unlike kprobes — which share one
+//! global manager because the kernel text is shared — each process owns its own
+//! [`KprobeManager`](crate::kprobe::KprobeManager) /
+//! [`KprobePointList`](crate::kprobe::KprobePointList) on
+//! [`ProcessData`](crate::task::ProcessData), since user addresses are only
+//! meaningful within one address space.
+//!
+//! The heavy lifting (instruction decode, out-of-line single-step) lives in the
+//! `kprobe` crate; this module just routes the per-process manager and the
+//! trap/debug frames into it. The user-space breakpoint insertion and the
+//! out-of-line exec page come from the `KprobeAuxiliaryOps` user-mode paths in
+//! [`crate::kprobe`].
+
+use alloc::sync::Arc;
+
+use ax_cpu::context::UserRegisters;
+use kprobe::{ProbeBuilder, Uprobe};
+
+use crate::{
+    compat::probe_locks::KprobeLock,
+    kprobe::{KernelKprobeOps, ptregs_write_back, trapframe_to_ptregs},
+    task::{UserTaskRef, current_user_task},
+};
+
+/// Concrete `kprobe::Uprobe` parameterized on the kernel's raw mutex and
+/// auxiliary ops (the same `L` / `F` the kprobe types use).
+pub type KernelUprobe = Uprobe<KprobeLock, KernelKprobeOps>;
+
+/// Register a uprobe into the *current* process' per-process manager.
+pub fn register_uprobe(builder: ProbeBuilder<KernelKprobeOps>) -> Arc<KernelUprobe> {
+    let curr = current_user_task();
+    let thread = curr.as_thread();
+    let manager = &thread.proc_data.uprobe_manager;
+    let mut point_list = thread.proc_data.uprobe_point_list.lock();
+    kprobe::register_uprobe(manager, &mut point_list, builder).unwrap()
+}
+
+/// Unregister a previously registered uprobe from the current process.
+pub fn unregister_uprobe(uprobe: Arc<KernelUprobe>) {
+    let curr = current_user_task();
+    let thread = curr.as_thread();
+    let manager = &thread.proc_data.uprobe_manager;
+    let mut point_list = thread.proc_data.uprobe_point_list.lock();
+    kprobe::unregister_uprobe(manager, &mut point_list, uprobe);
+}
+
+/// Dispatch a breakpoint exception to the current process' uprobe manager.
+/// Returns `Some(())` if a uprobe handled it.
+///
+/// The manager snapshots its breakpoint list under the IRQ-save probe lock.
+/// Trap dispatch never acquires the sleeping probe-point update mutex.
+pub fn break_uprobe_handler(task: &UserTaskRef, tf: &mut UserRegisters) -> Option<()> {
+    let manager = &task.as_thread().proc_data.uprobe_manager;
+    let mut pt_regs = trapframe_to_ptregs(tf);
+    let res = kprobe::uprobe_handler_from_break(manager, &mut pt_regs);
+    ptregs_write_back(&pt_regs, tf);
+    res
+}
+
+/// Dispatch a debug (single-step) exception to the current process' uprobe
+/// manager — the out-of-line step completion path on x86_64.
+#[cfg(target_arch = "x86_64")]
+pub fn debug_uprobe_handler(task: &UserTaskRef, tf: &mut UserRegisters) -> Option<()> {
+    let manager = &task.as_thread().proc_data.uprobe_manager;
+    let mut pt_regs = trapframe_to_ptregs(tf);
+    let res = kprobe::uprobe_handler_from_debug(manager, &mut pt_regs);
+    ptregs_write_back(&pt_regs, tf);
+    res
+}

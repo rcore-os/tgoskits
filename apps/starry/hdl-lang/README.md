@@ -1,6 +1,6 @@
-# hdl-lang — HDL 语言级地毯式测试 (StarryOS app)
+# hdl-lang — HDL 语言级地毯式测试 (Starry app)
 
-面向 StarryOS 的 **HDL 语言/工具链**地毯式测试 app，对应 [#764](https://github.com/rcore-os/tgoskits/issues/764) 的
+面向 Starry 的 **HDL 语言/工具链**地毯式测试 app，对应 [#764](https://github.com/rcore-os/tgoskits/issues/764) 的
 `verilog <!-- verilator, iverilog, gnumake -->` 与 `bluesv <!-- bluespec systemverilog, system c -->`
 两个注释点名项中的语言层 + 综合层。**MODEL A（静态二进制）**：所有仿真在 **构建宿主**用官方工具链编译为
 **为 STARRY_ARCH 交叉编译的静态二进制 / Icarus 字节码**，宿主捕获确定性黄金，on-target 逐字节 `cmp`。
@@ -52,7 +52,7 @@ musl 交叉 `/opt/<arch>-linux-musl-cross`（riscv64/loongarch64 的 verilator �
 
 ## 宿主 CLI / EDA 地毯（host-validated auxiliary）
 
-`host-carpets/` 下六份脚本覆盖 HDL 工具链每个工具的 CLI 全选项面（verilator / iverilog+vvp / bsc / GNU make / yosys / yosys-sta），是 **host-validated 辅助**：这些 EDA / 综合 / 构建工具是宿主独占工具，没有在 StarryOS 上直跑的运行时（on-target 门控跑的是这些工具产出的门级网表/可执行的仿真，即上文 6 腿）。这六份脚本不参与 on-target `TEST PASSED` 门控，随 PR 附入供审阅，逐项对官方 `--help` 核对、每步带 `timeout`/`</dev/null`（工具永不阻塞终端）：
+`host-carpets/` 下六份脚本覆盖 HDL 工具链每个工具的 CLI 全选项面（verilator / iverilog+vvp / bsc / GNU make / yosys / yosys-sta），是 **host-validated 辅助**：这些 EDA / 综合 / 构建工具是宿主独占工具，没有在 Starry 上直跑的运行时（on-target 门控跑的是这些工具产出的门级网表/可执行的仿真，即上文 6 腿）。这六份脚本不参与 on-target `TEST PASSED` 门控，随 PR 附入供审阅，逐项对官方 `--help` 核对、每步带 `timeout`/`</dev/null`（工具永不阻塞终端）：
 - `host-carpets/verilator-cli-carpet.sh` —— verilator 命令/选项全树（`--cc`/`--binary`/`--lint-only`/`--trace`/`-Wall`/`-O3`/`--top-module`/`-I`/`-y`/`--exe` 等 120+ 选项），逐项对 `verilator --help` 核对 → `VERILATOR_CLI_OK`（95 检查）。权威：verilator.org。
 - `host-carpets/iverilog-cli-carpet.sh` —— iverilog 编译器（`-o`/`-s`/`-g2012`/`-D`/`-I`/`-y`/`-t`/`-Wall`）+ `vvp` 仿真器（flag + plusargs）全选项 → `IVERILOG_CLI_OK`（40 检查）。权威：github.com/steveicarus/iverilog。
 - `host-carpets/bsc-cli-carpet.sh` —— bsc（Bluespec 编译器）`bsc -help` 枚举的 77 选项（`-verilog`/`-sim`/`-systemc`/`-u`/`-g`/`-p`/`-bdir`/`-vdir`/`-Xc`/`-Xl` 等），含 `-systemc` SystemC 后端 → `BSC_CLI_OK 87/87`（+2 reasoned skip）。权威：github.com/B-Lang-org/bsc。
@@ -74,4 +74,4 @@ musl 交叉 `/opt/<arch>-linux-musl-cross`（riscv64/loongarch64 的 verilator �
 - x86_64 / aarch64 / riscv64：六条腿宿主自检（交叉二进制经 `qemu-<arch>-static` 跑、各 `cmp` 黄金）**全过 6/6**。
 - loongarch64：IVL/BSV/BH/MAKE/yosys 五条腿（静态 `vvp`/`make`）宿主自检全过；唯 **VLOG 腿**的 Verilator `--timing`
   C++20 协程在 `qemu-loongarch64-static`（用户态模拟器）下停滞——这是宿主模拟器限制，非靶上缺陷：二进制为干净
-  static-pie，黄金与其余 arch 逐字节相同（确定化），其权威运行在真 StarryOS 全系统 (TCG)。
+  static-pie，黄金与其余 arch 逐字节相同（确定化），其权威运行在真 Starry 全系统 (TCG)。

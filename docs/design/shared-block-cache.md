@@ -17,7 +17,7 @@ three problems:
 
 The users of this feature are the `ax-fs-ng` ext4 and FAT adapters, `rsext4`
 metadata and journal paths, allocator reclaim, filesystem shutdown, and the
-StarryOS durability syscalls that reach these layers.
+Starry durability syscalls that reach these layers.
 
 ## Success Criteria
 
@@ -40,8 +40,8 @@ StarryOS durability syscalls that reach these layers.
 ## Necessity Evidence
 
 At base commit `1d7bfd75492669a0dd09e8ff762d1edbe694c508`,
-`fs/rsext4/src/blockdev/cached_device.rs` owns a four-entry private clock cache,
-while `fs/ax-fs-ng/src/block.rs` exposes direct runtime-backed devices. There is
+`components/fs/rsext4/src/blockdev/cached_device.rs` owns a four-entry private clock cache,
+while `components/fs/ax-fs-ng/src/block.rs` exposes direct runtime-backed devices. There is
 no device-wide cache identity or invalidation operation. A concrete failure
 sequence is:
 
@@ -71,7 +71,7 @@ cross-cache race and duplicate the required writeback/error state machine.
 - Changing the on-disk ext4/JBD2 format or commit sequence.
 - Guaranteeing durability from `sync_file_range(2)`, which Linux also defines
   as a range writeback interface rather than a complete storage barrier.
-- Correcting StarryOS's pre-existing root-only filesystem-metadata scope for
+- Correcting Starry's pre-existing root-only filesystem-metadata scope for
   `sync(2)`. This PR adds a device-wide block-cache stage and fixes the return
   ABI; iterating every mounted filesystem requires a separate mount-registry
   change and multi-mount persistence test.
@@ -100,7 +100,7 @@ flusher implementation. The current block boundary is synchronous and has no
 observable writeback state, so each device uses one sleepable tree lock and
 per-operation synchronous writeback.
 
-Linux `sync(2)` iterates every superblock before syncing block devices. StarryOS
+Linux `sync(2)` iterates every superblock before syncing block devices. Starry
 currently syncs only its root filesystem metadata before the new device-wide
 cache stage. This document does not claim parity for that pre-existing mount
 scope limitation; it uses Linux here for block-cache ownership, direct-I/O
@@ -111,11 +111,11 @@ completion, ordering, and the syscall's unconditional return value.
 The base and history checks for this design cover:
 
 - the private `rsext4` clock cache in
-  `fs/rsext4/src/blockdev/cached_device.rs` and its journal adapter;
+  `components/fs/rsext4/src/blockdev/cached_device.rs` and its journal adapter;
 - the existing file page cache and reclaim boundary under
-  `fs/ax-fs-ng/src/file/cache`;
+  `components/fs/ax-fs-ng/src/file/cache`;
 - the owned block runtime lifecycle under
-  `fs/ax-fs-ng/src/block/runtime`, stabilized by commit `f96452ce89`;
+  `components/fs/ax-fs-ng/src/block/runtime`, stabilized by commit `f96452ce89`;
 - reclaim lock-order work from commit `2da2bb4d19` and PR
   [#2170](https://github.com/rcore-os/tgoskits/pull/2170);
 - prior `rsext4` cache changes `d974c5ae817cb5b4f810d97cd248d676d7cd6aea`
@@ -172,8 +172,8 @@ later without changing the registry or `FsBlockDevice` API.
 - ext4 and FAT adapters consume the wrapper but do not reach into cache state.
 - `rsext4` keeps journal and metadata ownership; it hands block traffic to the
   wrapper and never depends on physical-cache implementation types.
-- StarryOS calls the exported device-wide sync operation after its page-cache
-  and filesystem stages; cache types do not depend on StarryOS.
+- Starry calls the exported device-wide sync operation after its page-cache
+  and filesystem stages; cache types do not depend on Starry.
 
 The physical runtime and cache now reside in `ax-block`; filesystem adapters
 depend on that service without a reverse dependency on VFS.
@@ -256,7 +256,7 @@ the existing sequence remains descriptor/data write, barrier, commit-record
 write, barrier. A writeback failure preserves dirty ownership and prevents the
 later barrier or commit stage from being reported as successful.
 
-StarryOS `sync(2)` attempts page-cache, root-filesystem, and device-cache
+Starry `sync(2)` attempts page-cache, root-filesystem, and device-cache
 stages even after an earlier error. Matching Linux, it logs writeback failures
 but returns zero. The log is the only guaranteed observation of an error from
 that `sync(2)` invocation; there is no persistent writeback-error record that a
@@ -312,7 +312,7 @@ The runnable `block-io-bench` validates deterministic contents for repeated
 reads and truncate/rewrite generations observed through an already-open file
 descriptor. The host regressions exercise `sync_all_block_caches()` and the
 `sys_sync()` stage ordering directly. CI must additionally pass formatting,
-targeted clippy configurations, workspace host tests, and the StarryOS
+targeted clippy configurations, workspace host tests, and the Starry
 architecture matrix.
 
 The author-side commands and required observations are:
@@ -350,7 +350,7 @@ mount.
 
 ## Review Boundaries
 
-Before merge, reviewers for filesystem/cache ownership and StarryOS syscall
+Before merge, reviewers for filesystem/cache ownership and Starry syscall
 semantics must independently accept this design. Implementation review should
 then verify the code against the success criteria, I/O state machine, lock
 order, error rules, open-PR relationship, and validation plan above.

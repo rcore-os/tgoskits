@@ -1,10 +1,10 @@
 # Starry java-lang App — multi-JDK (OpenJDK 17 / 21 / 23 / 25) `javac` · `java` carpet
 
 This app runs an industrial, carpet-coverage Java **language + compiler + runtime**
-test suite inside StarryOS QEMU across `x86_64 / aarch64 / riscv64 / loongarch64`.
+test suite inside Starry QEMU across `x86_64 / aarch64 / riscv64 / loongarch64`.
 **aarch64 / riscv64 / loongarch64 run the full JDK 17 / 21 / 23 / 25 set today** (each
 `AGGREGATE PASS=13/13` + `TEST PASSED`). **x86_64 also passes 4/4 — but only on a
-kernel with its two companion StarryOS fixes #1366 + #1367 applied** (verified locally
+kernel with its two companion Starry fixes #1366 + #1367 applied** (verified locally
 on such a kernel: `segv34=0`, `AGGREGATE PASS=13/13`); it ships a `qemu-x86_64.toml`
 and is **Blocked-by #1366 + #1367** until they merge (on bare `dev` x86_64 still
 SIGSEGV-storms — see the **x86_64 status** note). With those two merged the carpet
@@ -126,13 +126,13 @@ riscv64-musl JDK25 (`openjdk25-riscv64-musl-srcbuild.tar.gz`) built from
 `openjdk/jdk25u` tag `jdk-25.0.4+5` with `rv-jdk25-musl-port.patch`, which guards the
 `lui→c_lui` peephole with `(imm & 0xfff)==0` so the JIT never emits `C.LUI rd,0`.
 
-The technical background on the StarryOS rv64 baseline is still worth recording, and
+The technical background on the Starry rv64 baseline is still worth recording, and
 it explains why **no JVM `-XX` ISA flags are needed**. The HotSpot RISC-V port probes
-ISA extensions via `riscv_hwprobe` (syscall 258) and `getauxval(AT_HWCAP)`; StarryOS
+ISA extensions via `riscv_hwprobe` (syscall 258) and `getauxval(AT_HWCAP)`; Starry
 reports the **RV64GC baseline** (`IMA + FD + C`, no `Zba/Zbb/Zbs`, no vector `V`).
 QEMU `-cpu rv64` already enables `Zba/Zbb/Zbc/Zbs` (bitmanip is pure userspace and
 needs no kernel support), but the **vector `V` extension is OFF and CANNOT be
-enabled by widening `-cpu`**: the generic StarryOS riscv64 kernel does not manage
+enabled by widening `-cpu`**: the generic Starry riscv64 kernel does not manage
 vector state (`sstatus.VS` is left `Off` outside the `riscv-thead-mae` board build, and
 there is no vector-register context save/restore), so any guest `vsetvli` traps as
 `IllegalInstruction` even with `v=true`. Since the JIT targets that baseline anyway
@@ -153,7 +153,7 @@ counted as a failure, but no arch currently triggers it.) On `aarch64`,
 
 On `x86_64` all four JDKs stage, `javac` works, and the **on-target JVM run now
 completes 4/4** (`AGGREGATE PASS=13/13` + `TEST PASSED`). Getting there root-caused
-and fixed two x86_64-only StarryOS kernel bugs (companion PRs, not yet merged); the
+and fixed two x86_64-only Starry kernel bugs (companion PRs, not yet merged); the
 x86_64 cell is enabled — and `qemu-x86_64.toml` ships — but is **Blocked-by: #1366 +
 #1367** until those merge:
 
@@ -175,7 +175,7 @@ x86_64 cell is enabled — and `qemu-x86_64.toml` ships — but is **Blocked-by:
 required and is already part of the kernel baseline; it eliminated the original
 near-null fault loop. #1366 + #1367 are the remaining two.)
 
-Because the StarryOS QEMU **app** workflow for `apps/starry/**` is **path-filtered
+Because the Starry QEMU **app** workflow for `apps/starry/**` is **path-filtered
 out of CI** (the same as every other `apps/starry` carpet, e.g. python-lang), the
 x86_64 cell does not block this PR's CI. Once #1366 + #1367 merge, x86_64 runs the
 full `17/21/23/25` exactly like the other three arches.
@@ -202,7 +202,7 @@ host-side disk only; the running QEMU only ever maps a `-Xmx512m` JVM.
 ```text
 apps/starry/java-lang/
   prebuild.sh                  # grow rootfs to 6G + stage full per-arch JDK(s) into overlay
-  build-<target>.toml          # StarryOS build config (4 targets)
+  build-<target>.toml          # Starry build config (4 targets)
   qemu-<arch>.toml             # QEMU run config (4 arches: x86_64/aarch64/riscv64/loongarch64; x86_64 gated on #1366+#1367)
   programs/
     Jdk17Features.java         # per-version language/stdlib feature self-tests
@@ -223,7 +223,7 @@ apps/starry/java-lang/
 The aggregate gate logic lives in **`programs/run-java.sh`**, staged into the rootfs
 at `/usr/bin/run-java.sh`; each `qemu-<arch>.toml` sets
 `shell_cmd = "sh /usr/bin/run-java.sh"`. The gate is a **staged script, not an
-inline `shell_cmd`**, on purpose: the StarryOS app harness echoes the
+inline `shell_cmd`**, on purpose: the Starry app harness echoes the
 `shell_cmd` text back over the serial console, so an inline `echo "TEST PASSED"`
 would land verbatim in the captured stream and be matched by
 `success_regex = (?m)^TEST PASSED$` as a **false positive** (it would "pass" even
@@ -249,7 +249,7 @@ cargo xtask starry app qemu -t java-lang --arch riscv64
 cargo xtask starry app qemu -t java-lang --arch loongarch64
 ```
 
-The staged gate (`run-java.sh`) forces `-Xint` (StarryOS JIT is unstable, #206) and
+The staged gate (`run-java.sh`) forces `-Xint` (Starry JIT is unstable, #206) and
 sets both `-Xms` and `-Xmx` (a bare ergonomic-heap JVM hits "Too small maximum heap"
 on starry). The aggregate gate prints `TEST PASSED`
 (`success_regex = (?m)^TEST PASSED\s*$`) only when `PASS == TOTAL` over the genuinely
@@ -260,8 +260,8 @@ remains as a defensive net per the partial-arch-deliver rule but is not triggere
 
 > **x86_64 is a runnable target in this PR** — it ships a `qemu-x86_64.toml` and runs
 > the full `17/21/23/25` (4/4). It is **Blocked-by: #1366 + #1367** (the two
-> x86_64-only StarryOS kernel fixes in the **x86_64 status** note) until those merge.
-> Note the local app-qemu path (`-kernel`, no PVH note) cannot boot x86 StarryOS via
+> x86_64-only Starry kernel fixes in the **x86_64 status** note) until those merge.
+> Note the local app-qemu path (`-kernel`, no PVH note) cannot boot x86 Starry via
 > `qemu-system-x86_64 -kernel` directly; x86_64 boots through the harness's
 > UEFI/OVMF path. apps/starry QEMU jobs are path-filtered out of CI for every arch.
 

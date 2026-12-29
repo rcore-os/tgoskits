@@ -8,7 +8,7 @@
 //! reachable when the board boot environment leaves the MDCR_EL2 `TPM` and
 //! `TPMCR` traps open. This is a deployment precondition of this case, not an
 //! AxVisor source guarantee:
-//! `virtualization/axvm/src/arch/aarch64/policy/vcpu.rs::init_vm_context`
+//! `components/virtualization/axvm/src/arch/aarch64/policy/vcpu.rs::init_vm_context`
 //! programs HCR_EL2 with only VM, TSC, TWI, RW, IMO and FMO, none of which
 //! relate to PMU trapping, and no MDCR_EL2 write exists in the repository. If a
 //! PMU trap is armed at runtime, the guest cannot continue measuring and the
@@ -26,7 +26,7 @@
 
 /// Reads the guest `MPIDR_EL1`, the virtual affinity from `VMPIDR_EL2`.
 ///
-/// `virtualization/axvm/src/arch/aarch64/policy/vcpu.rs` sets `VMPIDR_EL2`
+/// `components/virtualization/axvm/src/arch/aarch64/policy/vcpu.rs` sets `VMPIDR_EL2`
 /// (`system.vmpidr_el2`), so an EL1 read here returns the virtual CPU affinity
 /// AxVisor assigned, not the physical PE's own `MPIDR_EL1`.
 pub fn read_mpidr() -> u64 {

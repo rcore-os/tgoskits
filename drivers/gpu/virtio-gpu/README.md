@@ -40,7 +40,7 @@ The code derives from `rcore-os/virtio-drivers` and keeps its MIT license (see `
 
 ## 显式资源退休（`render`，#3170）
 
-ArceOS 启动画面和 StarryOS 的 DRM 都通过 `rdif_display::transaction` 提交显示请求。
+ArceOS 启动画面和 Starry 的 DRM 都通过 `rdif_display::transaction` 提交显示请求。
 `DisplaySession::check` 按图层同时检查主画面和光标的候选图像，试算不占用图像槽位。
 正式提交前，KMS 为旧画面保留引用和完成记录。设备拒绝提交时，同一条记录负责释放新视图。
 设备接受后，命令完成才允许投递事件，旧视图释放或设备确认停止之后才能解除旧画面的读依赖。
@@ -48,7 +48,7 @@ ArceOS 启动画面和 StarryOS 的 DRM 都通过 `rdif_display::transaction` �
 `VirtIoGpu::initialize` 在发布队列前检查
 [VirtIO 1.2 第 6.1 节](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)定义的
 `VIRTIO_F_ACCESS_PLATFORM`。当前队列使用客户机物理地址，因此拒绝提供该位的设备。
-平台从启动内存图中取出可用 RAM，并逐段核对物理范围。StarryOS 的
+平台从启动内存图中取出可用 RAM，并逐段核对物理范围。Starry 的
 `SharedFramebuffer::allocate` 在这些范围内分配连续页，`/dev/fb0` 映射与设备附件共享同一个
 `SharedBuffer`，用户映射持有的页不会随画面切换而释放。
 

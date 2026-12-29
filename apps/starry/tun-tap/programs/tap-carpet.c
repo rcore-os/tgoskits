@@ -1,4 +1,4 @@
-// tap-carpet - StarryOS TAP (/dev/net/tun, IFF_TAP) datapath and lifecycle carpet.
+// tap-carpet - Starry TAP (/dev/net/tun, IFF_TAP) datapath and lifecycle carpet.
 //
 // Covers:
 //   Phase 1 - SIOCGIFHWADDR: read the kernel-assigned MAC address of the TAP device.

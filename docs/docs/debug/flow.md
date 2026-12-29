@@ -13,8 +13,8 @@ VS Code 本地调试依次完成目标构建、QEMU 启动、调试器附加和�
 
 - `ArceOS Main`
 - `ArceOS Boot`
-- `StarryOS Main`
-- `StarryOS Boot`
+- `Starry Main`
+- `Starry Boot`
 - `Axvisor Main`
 - `Axvisor Boot`
 
