@@ -2361,26 +2361,42 @@ mod tests {
         let ino = InodeNumber::new(12).unwrap();
         let mut inode = new_extent_inode();
         let mut tree = ExtentTree::with_filesystem(&mut inode, &fs, ino);
-        let [left, right, prefix] = [4, 10, 0].map(|key| {
-            let data = alloc_contiguous(&mut fs, &mut dev, 2);
-            Ext4Extent::new(key, data.raw(), 2)
+        let [prefix, left, right] = [(1, 1), (4, 2), (10, 2)].map(|(key, len)| {
+            let data = alloc_contiguous(&mut fs, &mut dev, len);
+            Ext4Extent::try_new(key, data.raw(), len, false).unwrap()
         });
         install_two_leaf_root(&mut tree, &mut fs, &mut dev, 2, [left, right]);
         let free = fs.superblock.free_blocks_count();
         tree.insert_extent(&mut fs, prefix, &mut dev).unwrap();
         assert_eq!(fs.superblock.free_blocks_count(), free);
 
-        // Reload through both parent links. A stale intermediate key of 4
-        // would reject the new prefix and the previously readable left leaf.
         let mut reloaded = ExtentTree::with_filesystem(&mut inode, &fs, ino);
-        assert_eq!(reloaded.find_extent(&mut dev, 0), Ok(Some(prefix)));
+        let root = reloaded.load_root_from_inode().unwrap();
+        assert_eq!(root.header().eh_depth, 2);
+        assert_eq!(ExtentTree::get_node_start_block(&root), 1);
+
+        // A lookup checks both parent links against the first key on disk.
+        // A stale intermediate key of 4 would hide even the original left extent.
+        let extents = [prefix, left, right];
+        let runs = extents.map(|extent| ExtentRun {
+            logical_start: extent.ee_block,
+            physical_start: AbsoluteBN::new(extent.start_block()),
+            len: extent.len(),
+        });
+        for run in runs {
+            assert_eq!(
+                reloaded.map_block(&mut dev, run.logical_start),
+                Ok(ExtentBlockMapping::Initialized(run.physical_start))
+            );
+        }
         assert_eq!(
             reloaded.map_block(&mut dev, 2),
             Ok(ExtentBlockMapping::Hole)
         );
+        assert_eq!(reloaded.all_extents(&mut dev).unwrap(), extents);
         assert_eq!(
-            reloaded.all_extents(&mut dev).unwrap(),
-            [prefix, left, right]
+            reloaded.initialized_runs_in_range(&mut dev, 1, 11).unwrap(),
+            runs
         );
     }
 
