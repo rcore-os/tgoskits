@@ -19,23 +19,18 @@ impl Rela {
 pub(crate) mod hot {
     use core::ops::Range;
 
-    use crate::{boot_resources::PhysicalRange, kexec};
+    use crate::{arch::relocate, boot_resources::PhysicalRange, kexec};
 
-    /// Precheck the live image before the architecture's physical relocation pass.
-    /// The callback is statically dispatched: the GOT is not usable yet.
+    /// Check the image before calling the statically selected relocation pass.
+    /// No function pointer or GOT entry is available at physical entry.
     ///
     /// # Safety
     /// The boot CPU must have exclusive access to the image with translation off.
     /// `window_paddr` must name a readable, immutable two-page handoff window.
     /// `image` and `rela` must be PC-relative addresses from the same image that
-    /// `try_apply` relocates without accessing globals or the GOT.
+    /// `relocate::try_apply` relocates without accessing globals or the GOT.
     #[inline(always)]
-    pub(crate) unsafe fn apply(
-        window_paddr: usize,
-        image: usize,
-        rela: Range<usize>,
-        try_apply: impl FnOnce() -> bool,
-    ) -> usize {
+    pub(crate) unsafe fn apply(window_paddr: usize, image: usize, rela: Range<usize>) -> usize {
         let empty = rela.start == rela.end;
         // SAFETY: the physical entry supplies the live linker addresses and
         // keeps the handoff window readable and immutable through this check.
@@ -45,7 +40,7 @@ pub(crate) mod hot {
         if empty {
             return 0;
         }
-        usize::from(!try_apply())
+        usize::from(!relocate::try_apply())
     }
 
     /// Restore link-time values once the final mapping is available. Cold boots
@@ -55,15 +50,15 @@ pub(crate) mod hot {
     /// The boot CPU must still exclusively own the image and its writable
     /// destinations. The published record, if any, must describe the same
     /// immutable table already validated and applied with `r_type`.
-    pub(crate) unsafe fn reset(r_type: u32, reset_cold: impl FnOnce(), sync: impl FnOnce()) {
+    pub(crate) unsafe fn reset(r_type: u32, sync: impl FnOnce()) {
         let Some(record) = kexec::record() else {
-            return reset_cold();
+            return relocate::reset();
         };
         if record.rela.len == 0 {
             return;
         }
         let Some(table) = mapped_rela(&record.rela) else {
-            return reset_cold();
+            return relocate::reset();
         };
         // SAFETY: this is the live alias of the prechecked, unchanged table.
         // Its validated targets are writable at their linked addresses now.

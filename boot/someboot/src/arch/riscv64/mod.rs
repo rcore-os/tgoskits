@@ -11,7 +11,7 @@ pub(crate) mod irq;
 mod paging;
 mod pte;
 pub use pte::{Entry, Generic};
-mod relocate;
+pub(crate) mod relocate;
 pub(crate) mod sbi;
 mod trap;
 

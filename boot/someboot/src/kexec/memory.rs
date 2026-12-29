@@ -373,7 +373,7 @@ mod tests {
         bad_map.map_len = MAX_MAP_ENTRIES as u32 + 1;
         let mut bad_reclaim = record.clone();
         bad_reclaim.reclaim_len = MAX_RECLAIM_RANGES as u32 + 1;
-        record.cmdline_len = MAX_CMDLINE as u32 + 1;
+        record.cmdline_len = record.cmdline.len() as u32 + 1;
         for mut invalid in [bad_map, bad_reclaim, record] {
             let before = invalid.clone();
             assert_eq!(

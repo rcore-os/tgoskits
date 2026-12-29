@@ -39,7 +39,7 @@ pub unsafe extern "C" fn apply_hot(window_paddr: usize) -> usize {
     let rela = ext_sym_addr!(__rela_dyn_begin)..ext_sym_addr!(__rela_dyn_end);
     // SAFETY: the physical entry owns the image and immutable window. The
     // linker addresses here and in try_apply are all PC-relative.
-    unsafe { hot::apply(window_paddr, image, rela, || try_apply()) }
+    unsafe { hot::apply(window_paddr, image, rela) }
 }
 
 pub fn reset() {
@@ -57,7 +57,7 @@ pub fn reset() {
 pub fn reset_hot() {
     // SAFETY: only the boot CPU is running, both mappings are live, and the
     // physical pass validated the same AArch64 relative relocations.
-    unsafe { hot::reset(R_AARCH64_RELATIVE, reset, flush_icache_all) };
+    unsafe { hot::reset(R_AARCH64_RELATIVE, flush_icache_all) };
 }
 
 // pub(crate) fn print_reloc_info() {
