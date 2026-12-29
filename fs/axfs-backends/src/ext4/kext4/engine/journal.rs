@@ -54,7 +54,7 @@ impl Engine {
     }
 
     pub(super) async fn sync_journal(self: &Arc<Self>, scope: Option<(u32, bool)>) -> Result<()> {
-        let target = self.journal.state.lock().wb.target(scope);
+        let target = self.journal.state.lock().wb.request_sync(scope);
         while let Some(commit) = self.elect(target, scope.is_none()).await? {
             // Transfer ownership before the next await. A cancelled waiter
             // cannot strand the log or block the detached-ticket queue.

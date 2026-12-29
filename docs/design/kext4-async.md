@@ -75,9 +75,9 @@ sequenceDiagram
 
 有日志的可写卷通过 `Request::buffered` 准备修改。`Engine::drive` 取得块预留后执行 `Request::join`，使多个请求的修改进入同一事务。事务已满时，先释放预留，再提交并重新计算。读请求先查询 `Writeback::lookup` 中的新版本，再查元数据缓存，最后访问设备。没有日志的卷直接推进核心产生的写入和屏障。
 
-`Lifecycle` 分别记录挂载和每个 inode 上的在途操作。文件同步先写回该文件的脏页，再等待同一 inode 上更早进入的修改。`Writeback::target` 根据 inode 和 `data_only` 选择需要持久化的事务。整卷同步等待挂载内更早进入的请求，取卷级目标，等待日志完成回写并刷新设备。
+`Lifecycle` 分别记录挂载和每个 inode 上的在途操作。文件同步先写回该文件的脏页，再等待同一 inode 上更早进入的修改。`Writeback::request_sync` 根据 inode 和 `data_only` 选择需要持久化的事务。整卷同步等待挂载内更早进入的请求，取卷级目标，等待日志完成回写并刷新设备。
 
-`Engine::sync_journal` 在短锁内通过 `Writeback::begin` 选出唯一提交者，随后把快照交给独立任务。任务在锁外执行 `Commit::publish`。日志提交成功后，`Writeback::committed` 允许对应的文件同步返回。随后 `Commit::checkpoint` 把元数据写到原位置，`Writeback::finish` 释放日志供下一次提交使用。`JournalTimer` 定期检查 `Writeback::due`，空闲期间仅持有弱引用。
+`Engine::sync_journal` 在短锁内通过 `Writeback::begin` 选出唯一提交者，随后把快照交给独立任务。任务在锁外执行 `Commit::publish`。日志提交成功后，`Writeback::committed` 允许对应的文件同步返回。随后 `Commit::checkpoint` 把元数据写到原位置，`Writeback::finish` 释放提交权。小事务可向日志的空闲位置追加，已提交的记录仍保护原位置。整卷同步通过 `request_sync(None)` 要求先刷新原位置再清理日志。即使没有新增修改，之前的提交也可能需要一次清理。`JournalTimer` 定期检查 `Writeback::due`，空闲期间仅持有弱引用。
 
 ### 2.4 取消与卸载
 
