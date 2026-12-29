@@ -7,11 +7,14 @@
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -86,24 +89,45 @@ static void local_credentials(void)
     msg.msg_controllen = sizeof(control.bytes);
     CHECK(recvmsg(pair[1], &msg, MSG_CMSG_CLOEXEC) == 1 && !(msg.msg_flags & MSG_CTRUNC));
     int received = -1, cred = 0;
-    for (c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    CHECK(msg.msg_controllen <= sizeof(control.bytes));
+    for (size_t off = 0; off < msg.msg_controllen;) {
+        size_t left = msg.msg_controllen - off;
+        CHECK(left >= CMSG_LEN(0));
+        c = (struct cmsghdr *)(control.bytes + off);
+        CHECK(c->cmsg_len >= CMSG_LEN(0) && c->cmsg_len <= left);
         CHECK(c->cmsg_level == SOL_SOCKET);
         if (c->cmsg_type == SCM_RIGHTS) {
-            CHECK(c->cmsg_len == CMSG_LEN(sizeof(received)));
+            CHECK(received == -1 && c->cmsg_len == CMSG_LEN(sizeof(received)));
             memcpy(&received, CMSG_DATA(c), sizeof(received));
         } else if (c->cmsg_type == SCM_CREDENTIALS) {
             struct ucred u;
-            CHECK(c->cmsg_len == CMSG_LEN(sizeof(u)));
+            CHECK(!cred && c->cmsg_len == CMSG_LEN(sizeof(u)));
             memcpy(&u, CMSG_DATA(c), sizeof(u));
             CHECK(u.pid == getpid() && u.uid == getuid() && u.gid == getgid());
             cred = 1;
+        } else {
+            CHECK(0);
         }
+        off += CMSG_SPACE(c->cmsg_len - CMSG_LEN(0));
     }
     CHECK(cred && received >= 0 && fcntl(received, F_GETFD) == FD_CLOEXEC);
     CHECK(read(received, &ch, 1) == 0);
     close_fd(received);
     close_fd(pair[0]);
     close_fd(pair[1]);
+}
+
+#ifndef SO_NETNS_COOKIE
+#define SO_NETNS_COOKIE 71
+#endif
+
+static uint64_t net_cookie(int fd)
+{
+    uint64_t id = 0;
+    socklen_t len = sizeof(id);
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_NETNS_COOKIE, &id, &len) == 0);
+    CHECK(len == sizeof(id) && id != 0);
+    return id;
 }
 
 int main(void)
@@ -117,7 +141,23 @@ int main(void)
     socklen_t len = sizeof(addr);
     CHECK(old >= 0 && bind(old, (void *)&addr, len) == 0);
     CHECK(getsockname(old, (void *)&addr, &len) == 0);
+    uint64_t original = net_cookie(old);
+    struct sockaddr_un name = {.sun_family = AF_UNIX};
+    int n = snprintf(name.sun_path + 1, sizeof(name.sun_path) - 1, "net-%d", getpid());
+    CHECK(n > 0 && (size_t)n < sizeof(name.sun_path) - 1);
+    socklen_t namelen = offsetof(struct sockaddr_un, sun_path) + 1 + n;
+    int first = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(first >= 0 && bind(first, (void *)&name, namelen) == 0);
     CHECK(unshare(CLONE_NEWNET) == 0);
+    int second = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(second >= 0 && net_cookie(first) == original && net_cookie(second) != original);
+    CHECK(sendto(second, "x", 1, 0, (void *)&name, namelen) == -1 && errno == ECONNREFUSED);
+    CHECK(bind(second, (void *)&name, namelen) == 0);
+    close_fd(first);
+    CHECK(sendto(second, "y", 1, 0, (void *)&name, namelen) == 1);
+    char byte;
+    CHECK(recv(second, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'y');
+    close_fd(second);
     int server = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     int client = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(server >= 0 && client >= 0);
@@ -135,6 +175,7 @@ int main(void)
     stream(AF_INET);
     stream(AF_INET6);
     CHECK(setns(orig, CLONE_NEWNET) == 0);
+    CHECK(net_cookie(old) == original && net_cookie(server) != original);
     CHECK(recv(server, buf, sizeof(buf), 0) == 4 && !memcmp(buf, "abcd", 4));
     CHECK(send(client, "", 0, 0) == 0);
     ready(server);
