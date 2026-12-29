@@ -147,9 +147,12 @@ class ContainerTests(unittest.TestCase):
     def test_guest_architecture_selects_prebuilt_environment(self):
         plan = build_main_plan(PlanContext(repository="rcore-os/tgoskits",
                                            repository_owner="rcore-os", event_name="push"))
-        images = {row["container_image"] for row in plan["starry_matrix"]["include"]
-                  if "starry test qemu" in row["command"]}
+        rows = [row for row in plan["starry_matrix"]["include"]
+                if "starry test qemu" in row["command"]]
+        images = {row["container_image"] for row in rows if row["container_image"]}
+        host_ids = {row["id"] for row in rows if not row["container_image"]}
         self.assertEqual(images, set(STARRY))
+        self.assertEqual(host_ids, {"test-starry-self-hosted-x86-64-kvm"})
 
 
 if __name__ == "__main__":

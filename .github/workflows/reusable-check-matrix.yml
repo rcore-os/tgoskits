@@ -155,6 +155,7 @@ jobs:
         env:
           PREPARED_IMAGE: ${{ steps.image.outputs.ref }}
           STARRY_QEMU: ${{ startsWith(matrix.container_image, 'starry-') }}
+          CHECK_CARGO_LOCK: ${{ startsWith(matrix.container_image, 'starry-') || contains(matrix.command, 'starry test qemu') }}
           MATRIX_APK_REGION: ${{ matrix.apk_region }}
           MATRIX_APK_MIRROR: ${{ matrix.apk_mirror }}
           SINCE_REF: ${{ inputs.since_ref }}
@@ -212,7 +213,7 @@ jobs:
 
           PREPARE
           printf '%s\n' "${REUSABLE_COMMAND}" >> "${command_file}"
-          if [[ "$STARRY_QEMU" == true ]]; then
+          if [[ "$CHECK_CARGO_LOCK" == true ]]; then
             # Let Cargo fetch on demand without silently updating the lockfile.
             echo 'git diff --exit-code HEAD -- Cargo.lock' >> "${command_file}"
           fi
@@ -222,7 +223,7 @@ jobs:
               -v "$GITHUB_WORKSPACE:/workspace" -w /workspace
               -v "$command_file:/run-check.sh:ro"
               -e GITHUB_WORKSPACE=/workspace -e RUNNER_TEMP=/tmp
-              -e CI=true -e CARGO_TERM_COLOR -e SINCE_REF -e USE_XTASK_BIN -e STARRY_QEMU
+              -e CI=true -e CARGO_TERM_COLOR -e SINCE_REF -e USE_XTASK_BIN -e STARRY_QEMU -e CHECK_CARGO_LOCK
               -e STARRY_APK_REGION -e STARRY_APK_MIRROR
               "$PREPARED_IMAGE" bash -e -o pipefail -c '
                 test "$TGOSKITS_PREBUILT_CONTAINER" = 1

@@ -126,6 +126,13 @@ impl<M: ControlMemory> Vcpu<M> {
             Machine::Svm { controls, .. } => controls.image().state.cr2.get(),
         }
     }
+    /// Updates the saved guest page-fault linear address (CR2).
+    pub fn set_page_fault_address(&mut self, cr2: u64) {
+        match &mut self.machine {
+            Machine::Vmx { entry, .. } => entry.guest_cr2 = cr2,
+            Machine::Svm { controls, .. } => controls.image_mut().state.cr2.set(cr2),
+        }
+    }
     /// Copies the saved guest SYSCALL/SYSRET and SWAPGS register bank.
     pub fn syscall_registers(&self) -> super::SyscallRegisters {
         match &self.machine {
@@ -140,6 +147,13 @@ impl<M: ControlMemory> Vcpu<M> {
                     kernel_gs_base: state.kernel_gs_base.get(),
                 }
             }
+        }
+    }
+    /// Mutates the saved VMX guest SYSCALL/SYSRET and SWAPGS register bank.
+    pub fn syscall_registers_mut(&mut self) -> Option<&mut super::SyscallRegisters> {
+        match &mut self.machine {
+            Machine::Vmx { entry, .. } => Some(&mut entry.syscall),
+            Machine::Svm { .. } => None,
         }
     }
 

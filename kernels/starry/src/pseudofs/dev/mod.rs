@@ -29,6 +29,8 @@ pub mod ion;
 #[cfg(any(feature = "audio", feature = "input", feature = "k230-kpu", test))]
 mod irq_service;
 mod kmsg;
+#[cfg(all(target_arch = "x86_64", feature = "linux"))]
+mod kvm;
 #[cfg(feature = "k230-kpu")]
 mod kpu;
 #[cfg(feature = "dev-log")]
@@ -812,6 +814,8 @@ fn builder(
         })
         .expect("loop control metadata");
     root.add("loop-control", control.into_ops());
+    #[cfg(all(target_arch = "x86_64", feature = "linux"))]
+    kvm::register_dev_node(&fs, &mut root);
 
     #[cfg(feature = "input")]
     root.add(
