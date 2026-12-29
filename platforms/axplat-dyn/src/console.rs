@@ -6,21 +6,21 @@ use ax_plat::console::{
 #[cfg(target_arch = "x86_64")]
 fn console_irq(raw: usize) -> Option<ax_plat::irq::IrqId> {
     if let Some(gsi) = raw.checked_sub(rdrive::probe::acpi::PCI_INTX_VECTOR_BASE) {
-        ax_plat::irq::resolve_irq_source(ax_plat::irq::IrqSource::AcpiGsi(gsi as u32)).ok()
+        ax_irq::resolve_irq_source(ax_plat::irq::IrqSource::AcpiGsi(gsi as u32)).ok()
     } else {
-        Some(ax_plat::irq::IrqNumber(raw).expect("console IRQ exceeds legacy IRQ width"))
+        Some(ax_irq::IrqNumber(raw).expect("console IRQ exceeds legacy IRQ width"))
     }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 fn console_irq(raw: usize) -> Option<ax_plat::irq::IrqId> {
-    Some(ax_plat::irq::IrqNumber(raw).expect("console IRQ exceeds legacy IRQ width"))
+    Some(ax_irq::IrqNumber(raw).expect("console IRQ exceeds legacy IRQ width"))
 }
 
-struct ConsoleIfImpl;
+/// Early console and runtime serial handoff.
+pub struct Console;
 
-#[impl_plat_interface]
-impl ConsoleIf for ConsoleIfImpl {
+impl ConsoleIf for Console {
     /// Writes given bytes to the console.
     fn write_bytes(bytes: &[u8]) {
         let mut remaining = bytes;

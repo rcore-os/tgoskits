@@ -1,4 +1,4 @@
-# Interactive StarryOS aarch64 QEMU session for cmux-tui multi-terminal and cross-machine bridge.
+# Interactive Starry aarch64 QEMU session for cmux-tui multi-terminal and cross-machine bridge.
 # Omits shell_check_steps and timeout so QEMU attaches directly to the host terminal.
 args = [
     "-nographic",

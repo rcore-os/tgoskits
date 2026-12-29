@@ -36,6 +36,9 @@ case "$inner_arch" in
         install -m644 "$assets"/OVMF_{CODE,VARS}.fd "$dst/"
         cp -a "$assets/esp" "$dst/"
         ;;
+    aarch64)
+        install -m644 "$assets"/{inner.bin,init.cpio} "$dst/"
+        ;;
     *) echo "unsupported inner architecture: $inner_arch" >&2; exit 2 ;;
 esac
 install -m644 "$assets"/{boot-id,inner-arch} "$dst/"

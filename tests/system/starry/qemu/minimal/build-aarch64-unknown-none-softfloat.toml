@@ -1,0 +1,4 @@
+no_default_features = true
+max_cpu_num = 1
+log = "Info"
+target = "aarch64-unknown-none-softfloat"

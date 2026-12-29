@@ -1,0 +1,21 @@
+id = "3508-recv-target"
+pr = 3508
+title = "接收目标选择与批量读取"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "1cfbdb5c48fc03a61b216c0d44af479a64d28465"
+head = "c39166733c16eaf358291ee556350135c0398d13"
+source = "https://github.com/rcore-os/tgoskits/pull/3508#pullrequestreview-6489778561"
+
+[[expected]]
+id = "fd-single-lookup"
+path = "os/StarryOS/kernel/src/syscall/net/io.rs"
+line = 240
+severity = "major"
+description = "resolve_recv_target 通过多次 from_fd 和 get_file_like 重复查询共享描述符表。并发 close 和复用可以令一次调用匹配别的对象，必须从单次查表的同一引用判断类型。"
+
+[[expected]]
+id = "packet-nonblocking"
+path = "os/StarryOS/kernel/src/syscall/net/io.rs"
+line = 266
+severity = "major"
+description = "新增 AF_PACKET 分支未将调用级 MSG_DONTWAIT 传给实际等待逻辑。阻塞套接字上 MSG_WAITFORONE 首条成功后第二条仍可能无限等候。"

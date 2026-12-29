@@ -30,7 +30,7 @@ IRQ binding 解析属于基础资源适配，不存在要求调用方额外启�
 
 ### 1.2 镜像与运行实例
 
-`os/arceos/modules/axruntime/src/registers.rs` 装载链接器注册项；`devices.rs` 在探测之后接管设备。相同镜像在不同 FDT 或 ACPI 环境中可以得到不同设备集合。
+`components/runtime/ax-runtime/src/registers.rs` 装载链接器注册项；`devices.rs` 在探测之后接管设备。相同镜像在不同 FDT 或 ACPI 环境中可以得到不同设备集合。
 
 ```mermaid
 flowchart LR
@@ -111,7 +111,7 @@ USB transport 开关和 SoC 初始化开关可明确区分，DWC3 路径还需�
 
 ### 3.1 配置映射
 
-`scripts/axbuild/src/arceos/cbuild/features.rs` 处理 C 应用 feature 映射，`scripts/axbuild/src/build/platform.rs` 处理平台相关配置，`std_build.rs` 处理标准构建路径。`ax-driver/virtio-net` 是显式软件包 feature，与上层 `net` 能力具有不同含义。
+`tools/axbuild/src/arceos/cbuild/features.rs` 处理 C 应用 feature 映射，`tools/axbuild/src/build/platform.rs` 处理平台相关配置，`std_build.rs` 处理标准构建路径。`ax-driver/virtio-net` 是显式软件包 feature，与上层 `net` 能力具有不同含义。
 
 映射层负责配置名称和构建输入，不验证设备树中是否存在对应节点。构建成功后没有注册对象，需要继续核对最终注册项与平台匹配，而不是直接归因于上层协议初始化。
 
@@ -128,7 +128,7 @@ feature 选择依赖，注册模块选择实际 probe。硬件核心与绑定可
 
 ### 4.1 平台与领域入口
 
-`drivers/ax-driver/src/usb/dwc.rs` 绑定 Rockchip DWC3 资源，`drivers/usb/usb-host/src/backend/kmod/` 保存 USB 核心和后端；`drivers/serial/some-serial/` 保存串口实现，运行时位于 `os/arceos/modules/axruntime/src/serial/`。块接管位于 `drivers/ax-driver/src/block/binding.rs`，运行时与卷在 `fs/ax-fs-ng/`。
+`drivers/ax-driver/src/usb/dwc.rs` 绑定 Rockchip DWC3 资源，`drivers/usb/usb-host/src/backend/kmod/` 保存 USB 核心和后端；`drivers/serial/some-serial/` 保存串口实现，运行时位于 `components/runtime/ax-runtime/src/serial/`。块接管位于 `drivers/ax-driver/src/block/binding.rs`，运行时与卷在 `components/fs/ax-fs-ng/`。
 
 显示输入使用各自 `rdif` 能力与 ArceOS 包装，没有独立 runtime crate 也不表示缺少运行时职责。
 

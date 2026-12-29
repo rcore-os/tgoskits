@@ -48,10 +48,10 @@
 并在整个子类型借用期间保持外层设备锁，防止外层驱动替换子对象导致悬垂引用。
 转换失败会释放借用。原来的 `device.downcast::<T>()` 调用需迁移到这一形式。
 
-StarryOS 适配层负责当前任务标签和可睡眠上下文中的调度让步；rdrive 调用适配器前释放
+Starry 适配层负责当前任务标签和可睡眠上下文中的调度让步；rdrive 调用适配器前释放
 OSAL 注册锁。阻塞式 `lock()` 不能用于 IRQ、关中断或禁止抢占的上下文。
 设备会话、文件引用、异步请求取消及硬件 shutdown 属于 OS glue/runtime 或对应驱动。
-StarryOS 已有的 `close_all_fds()` 按共享文件表生命周期释放文件，不应按退出进程 PID
+Starry 已有的 `close_all_fds()` 按共享文件表生命周期释放文件，不应按退出进程 PID
 扫描全局设备并绕过其他文件引用或内核工作线程。
 
 这里参考 Linux 源码的 `kernel/exit.c::do_exit`、`fs/file.c::exit_files` /
@@ -62,7 +62,7 @@ Rust guard 可以跨线程转移，因此这里沿用的是独占访问和资源
 并不照搬 Linux mutex 的任务绑定规则。
 
 宿主验证：`cargo test -p rdrive --features host-test`。标准测试 runner 已通过
-`scripts/test/std_crates.csv` 和 axbuild 的 `host-test` profile 收录 rdrive。
+`tools/ci/std_crates.csv` 和 axbuild 的 `host-test` profile 收录 rdrive。
 借用和投影用例位于 `src/lock.rs`，OSAL 回调用例位于 `src/osal.rs`，
 均通过当前项目的 Cargo 单元测试布局发现执行。
 

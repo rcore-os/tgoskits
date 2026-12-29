@@ -1,0 +1,21 @@
+id = "3630-cached-write"
+pr = 3630
+title = "缓存写入与元数据准备"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "af9bb3799b4f19ba8b1c6f97f4f2d1a369e7dc83"
+head = "b722fe175df77018f09f9a4336151ca4421c77a4"
+source = "https://github.com/rcore-os/tgoskits/pull/3630#pullrequestreview-6526348785"
+
+[[expected]]
+id = "published-size-before-prepare"
+path = "fs/ax-fs-ng/src/file/cache/mod.rs"
+line = 1476
+severity = "major"
+description = "首次扩展写中 grow_for_write 先发布末端和长度，再调用可能失败的 prepare_cached_write。准备失败未提交任何数据也可能遗留扩大的文件。"
+
+[[expected]]
+id = "dirty-page-before-admission"
+path = "fs/ax-fs-ng/src/file/cache/mod.rs"
+line = 1308
+severity = "major"
+description = "mark_mmap_dirty_page 在检查映射更新、页存在或所有者状态前就调用 prepare_cached_write，后续拒绝或重试仍可能改变 inode 权限或时间戳。"

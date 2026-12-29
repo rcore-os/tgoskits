@@ -5,11 +5,13 @@ description: 编写、修改、重构或审查本 TGOSKits 仓库中的 Rust 代
 
 # Rust 代码质量
 
+审查时直接按下文的不变量检查代码。遇到术语不清、无法举证或项目特有规则时，选读对应参考资料。下文要求完整阅读、联读其他技能和本地运行的步骤适用于非审查任务。审查按审查入口的权限执行。
+
 ## 1. 适用方式
 
 本技能是所有 Rust 实现与审查的基础约束。先理解调用链、所有权、失败路径和验证入口，再判断是否同时读取公共接口、并发、`unsafe`、功能开发或领域技能。规则重叠时采用能够更直接保护实际不变量的一项，不复制多份相同结论。
 
-开始实现或审查前，完整阅读 [实现与表达](references/implementation.md)。任务涉及运行时失败、错误传播、错误修复、测试新增或验证证据时，再完整阅读 [错误与测试](references/errors-and-tests.md)。
+开始实现前，完整阅读 [实现与表达](references/implementation.md)。任务涉及运行时失败、错误传播、错误修复、测试新增或验证证据时，再完整阅读 [错误与测试](references/errors-and-tests.md)。
 
 ## 2. 相邻技能
 
@@ -25,7 +27,7 @@ description: 编写、修改、重构或审查本 TGOSKits 仓库中的 Rust 代
 
 ## 3. 项目验证
 
-使用仓库任务工具作为验证入口。修改代码后运行 `cargo fmt`；未提交的改动用 `cargo xtask clippy --package <软件包>` 检查受影响范围，提交后可用 `cargo xtask clippy --since <引用>` 并核对选中项。需要标准库测试证明改动行为时，按 `AGENTS.md` 使用 `cargo xtask test --since <引用>`；直接修改白名单时遵循 `update-std-tests`。ArceOS、StarryOS 和 Axvisor 的构建、测试与运行也使用相应的 `cargo xtask` 子命令，QEMU 或板卡测试按受影响目标和用例选择。提交拉取请求不要求额外执行全量本地矩阵。
+使用仓库任务工具作为验证入口。修改代码后运行 `cargo fmt`；未提交的改动用 `cargo xtask clippy --package <软件包>` 检查受影响范围，提交后可用 `cargo xtask clippy --since <引用>` 并核对选中项。需要标准库测试证明改动行为时，按 `AGENTS.md` 使用 `cargo xtask test --since <引用>`；直接修改白名单时遵循 `update-std-tests`。ArceOS、Starry 和 Axvisor 的构建、测试与运行也使用相应的 `cargo xtask` 子命令，QEMU 或板卡测试按受影响目标和用例选择。提交拉取请求不要求额外执行全量本地矩阵。
 
 模块通过 `include!` 等方式间接声明时，先确认 `cargo fmt` 是否覆盖实际变更文件；例如 Starry 的 `include!("root.rs")` 不保证 Rustfmt 会遍历其模块树。仍须运行 `cargo fmt`，并用仓库固定工具链的 `rustfmt --edition 2024` 对遗漏的变更文件定向格式化和检查，不能把未被遍历文件的格式问题记为通过。
 

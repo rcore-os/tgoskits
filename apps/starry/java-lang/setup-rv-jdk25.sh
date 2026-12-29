@@ -3,7 +3,7 @@
 # for the java-lang carpet's riscv64 JDK25 cell, and stage the result where prebuild.sh
 # expects it ($JAVA_DL_ROOT/jdk-multi/jdk25/openjdk25-riscv64-musl-srcbuild.tar.gz).
 #
-# WHY source build: the prebuilt riscv64 musl OpenJDK 25 options both fail on StarryOS:
+# WHY source build: the prebuilt riscv64 musl OpenJDK 25 options both fail on Starry:
 #   - Alpine's riscv64 openjdk25 is a Zero-interpreter VM (no server-compiler codegen path);
 #   - BellSoft's riscv64 JDK25 (server VM) emits a reserved RVC instruction in its CodeCache,
 #     C.LUI x5,imm=0 (0x6281), which traps as IllegalInstruction at run time.

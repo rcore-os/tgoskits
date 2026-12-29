@@ -3,7 +3,7 @@
 #
 # Invoked as the entire shell-check step command. It prints the StarryWRT banner (the distribution
 # identity) and then confirms every shipped software stack runs correctly on the single-core
-# StarryOS kernel, by running three carpets to their pinned OK lines:
+# Starry kernel, by running three carpets to their pinned OK lines:
 #
 #   uci-carpet.sh        - the config stack  (70 assertions: full uci command + option surface)
 #   opkg-carpet.sh       - the package stack (42 assertions: full opkg .ipk lifecycle offline)
@@ -31,7 +31,7 @@ run "starrywrt" sh /usr/bin/starrywrt-carpet.sh
 
 echo "================================================================"
 if [ "$rc" -eq 0 ]; then
-    echo "All StarryWRT software stacks verified on single-core StarryOS."
+    echo "All StarryWRT software stacks verified on single-core Starry."
     echo "TEST PASSED"
 else
     echo "TEST FAILED"

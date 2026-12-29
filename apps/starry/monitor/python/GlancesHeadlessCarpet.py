@@ -2,7 +2,7 @@
 # GlancesHeadlessCarpet.py -- glances one-shot NON-curses stdout path. Exercises the standalone
 # GlancesStdout interface (serve_n(1): one refresh, no curses) and asserts the psutil-read numbers
 # are real (mem.total a plausible RAM size, cpu has the canonical fields, load present), plus the
-# machine-readable --stdout-json path. This proves glances reads StarryOS /proc correctly, not just
+# machine-readable --stdout-json path. This proves glances reads Starry /proc correctly, not just
 # "it didn't crash". It also asserts the psutil plugins backed by the newer procfs sources --
 # network (/proc/net/dev), diskio (/proc/diskstats) and fs (/proc/mounts + statfs) -- return real,
 # non-empty stats: the loopback interface with a byte counter, the root NVMe disk "nvme0n1", and
@@ -122,7 +122,7 @@ def main():
     # 4. procfs-backed plugins: network (/proc/net/dev), diskio (/proc/diskstats),
     #    fs (/proc/mounts + statfs). Each `--stdout <plugin>` prints `<plugin>: [ {..}, .. ]` -- one
     #    dict per interface / disk / mount. Assert the lists are non-empty AND carry the specific
-    #    StarryOS entities with real values (not an empty list that a missing /proc source would give).
+    #    Starry entities with real values (not an empty list that a missing /proc source would give).
     # Drive deterministic loopback traffic first so `lo` has live byte counters (see warm_loopback).
     warm_loopback()
     rc, out, err = run(["--stdout", "network,diskio,fs"])

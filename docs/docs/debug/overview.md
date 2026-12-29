@@ -38,8 +38,8 @@ sidebar_label: "概述"
 
 - `ArceOS Main`
 - `ArceOS Boot`
-- `StarryOS Main`
-- `StarryOS Boot`
+- `Starry Main`
+- `Starry Boot`
 - `Axvisor Main`
 - `Axvisor Boot`
 
@@ -92,7 +92,7 @@ sidebar_label: "概述"
 
 ### 架构覆盖范围
 
-当前所有 6 个预置调试配置（ArceOS/Axvisor/StarryOS × Main/Boot）**仅支持 AArch64**。调试目标路径、QEMU 命令参数和 GDB stub 端口均围绕 `aarch64-unknown-none-softfloat` target 硬编码。
+当前所有 6 个预置调试配置（ArceOS/Axvisor/Starry × Main/Boot）**仅支持 AArch64**。调试目标路径、QEMU 命令参数和 GDB stub 端口均围绕 `aarch64-unknown-none-softfloat` target 硬编码。
 
 工作区虽然包含 RISC-V（`riscv_vcpu`、`riscv_plic`、`riscv_vplic`）和 x86（`x86_vcpu`、`x86_vlapic`）相关组件，但当前没有对应的调试配置。添加新架构支持需要：
 
