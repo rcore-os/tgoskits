@@ -29,12 +29,12 @@ crate::model_register!(
 );
 
 fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
+    let address = probe.info().address;
     let endpoint = probe.endpoint_mut();
     if !Rtl8125::check_vid_did(endpoint.vendor_id(), endpoint.device_id()) {
         return Err(OnProbeError::NotMatch);
     }
 
-    let address = endpoint.address();
     let revision = endpoint.revision_and_class().revision_id;
     let Some((bar_index, bar)) = first_mmio_bar(endpoint) else {
         warn!("RTL8125 at {address} left unused: no PCI MMIO BAR found");

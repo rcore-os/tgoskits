@@ -85,7 +85,7 @@ fn probe_generic_ecam(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         .map(|reg| reg.child_bus_address as u8)
         .max()
         .unwrap_or(0);
-    register_fdt_legacy_irq(&info, logical_bus_end);
+    register_fdt_legacy_irq(&info, 0, logical_bus_end);
 
     plat_dev.register_pcie(drv);
 
@@ -180,7 +180,7 @@ pub(super) fn set_pcie_mem_range(drv: &mut PcieController, range: &PciRange) {
     }
 }
 
-pub(super) fn register_fdt_legacy_irq(info: &FdtInfo<'_>, logical_bus_end: u8) {
+pub(super) fn register_fdt_legacy_irq(info: &FdtInfo<'_>, bus_base: u8, logical_bus_end: u8) {
     let Some(interrupt) = info
         .interrupts()
         .into_iter()
@@ -216,8 +216,8 @@ pub(super) fn register_fdt_legacy_irq(info: &FdtInfo<'_>, logical_bus_end: u8) {
         .map(|translation| translation.id)
         .ok();
     super::register_native_legacy_irq_route(
-        0,
-        logical_bus_end,
+        bus_base,
+        bus_base.saturating_add(logical_bus_end),
         BindingIrq::fdt_interrupt_with_controller(parent, interrupt.specifier),
         irq.and_then(axklib::irq::legacy_irq_raw),
     );

@@ -285,9 +285,12 @@ pub(super) fn probe_rk3588(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         host.apb_phys()
     );
     log_direct_endpoint(&host);
-    register_fdt_legacy_irq(&info, resources.logical_bus_end);
+    register_fdt_legacy_irq(&info, resources.bus_base, resources.logical_bus_end);
 
     let mut drv = PcieController::new(host);
+    // The host translates configuration cycles, but MSI and IOMMU maps
+    // are indexed by the bus number actually emitted on the link.
+    drv.set_requester_bus_base(resources.bus_base);
     drv.set_dma_coherent(matches!(
         crate::binding_resolver::dma_coherency_from_fdt(&info),
         dma_api::DmaCoherency::Coherent

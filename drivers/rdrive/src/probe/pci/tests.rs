@@ -129,6 +129,11 @@ static FDT_ROOT_DEVICE: AtomicU64 = AtomicU64::new(0);
 static FDT_ROOT_PROBES: AtomicUsize = AtomicUsize::new(0);
 
 fn probe_fdt_root(probe: ProbePci<'_>) -> Result<(), OnProbeError> {
+    let local = probe.endpoint().address();
+    let requester = probe.info().address;
+    assert_eq!(requester.bus(), local.bus() + 0x30);
+    assert_eq!(requester.device(), local.device());
+    assert_eq!(requester.function(), local.function());
     let root = probe.root();
     assert_eq!(
         u64::from(root.device_id()),
@@ -185,7 +190,7 @@ fn probe_reports_the_enumerating_root_identity() {
     // the same controller identity across probe attempts.
     for endpoint in endpoints {
         enumerator
-            .probe_one(endpoint, &FDT_ROOT_REGISTERS, true, false, None)
+            .probe_one(endpoint, &FDT_ROOT_REGISTERS, true, 0x30, false, None)
             .unwrap();
     }
     assert_eq!(FDT_ROOT_PROBES.load(Ordering::Relaxed), 2);
@@ -235,7 +240,7 @@ fn probe_reports_no_fdt_identity_for_non_fdt_root() {
         .expect("the fixture exposes at least one endpoint");
 
     enumerator
-        .probe_one(endpoint, &NON_FDT_ROOT_REGISTERS, true, false, None)
+        .probe_one(endpoint, &NON_FDT_ROOT_REGISTERS, true, 0, false, None)
         .unwrap();
     assert_eq!(NON_FDT_ROOT_PROBES.load(Ordering::Relaxed), 1);
 }

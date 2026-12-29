@@ -150,6 +150,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rss_receive_uses_v3_fragment_bits_and_keeps_length_and_errors() {
+        let decode = |opts1| {
+            RxDescV3 {
+                opts1,
+                ..RxDescV3::default()
+            }
+            .normalized()
+        };
+        let complete = decode(0x0300_006b);
+        assert!(complete.is_whole_packet());
+        assert!(!complete.has_error());
+        assert_eq!(complete.packet_len(), 0x6b - ETH_FCS_LEN);
+        for partial in [0x0100_006b, 0x0200_006b, 0x3000_006b] {
+            assert!(!decode(partial).is_whole_packet());
+        }
+        assert!(decode(0x0310_006b).has_error());
+    }
+
+    #[test]
     fn transmit_checksum_request_uses_csum_v2_descriptor_fields() {
         let desc = TxDesc::new_cpu_owned(
             0x1000,
@@ -206,6 +225,26 @@ const _: () = {
 };
 
 impl RxDescV3 {
+    fn normalized(self) -> RxDesc {
+        // V3 moves FirstFrag/LastFrag to bits 25/24. Bits 29/28
+        // belong to the descriptor type and must never imply a complete frame.
+        let mut opts1 = self.opts1 & (DESC_OWN | RING_END | RX_PACKET_LEN_MASK);
+        if self.opts1 & (1 << 25) != 0 {
+            opts1 |= FIRST_FRAG;
+        }
+        if self.opts1 & (1 << 24) != 0 {
+            opts1 |= LAST_FRAG;
+        }
+        if self.opts1 & ((1 << 20) | (1 << 19) | (1 << 18) | (1 << 17)) != 0 {
+            opts1 |= RX_RES;
+        }
+        RxDesc {
+            opts1,
+            opts2: self.opts2,
+            addr: self.addr,
+        }
+    }
+
     // r8125 rtl8125_rx_v3_csum uses DDWord4.opts2, whereas
     // rtl8125_rx_hash_v3 uses DDWord2.HeaderInfo and RSSResult.
     fn metadata(self) -> RxMetadata {
@@ -306,18 +345,7 @@ impl RxRing {
                 }
                 // SAFETY: same bounded coherent read as the legacy ring.
                 let raw = unsafe { ring.as_ptr().as_ptr().add(index).read_volatile() };
-                // Normalize V3 summary, runt and CRC errors to legacy format.
-                let mut opts1 =
-                    raw.opts1 & (DESC_OWN | RING_END | FIRST_FRAG | LAST_FRAG | RX_PACKET_LEN_MASK);
-                if raw.opts1 & ((1 << 20) | (1 << 19) | (1 << 17)) != 0 {
-                    opts1 |= RX_RES;
-                }
-                let desc = RxDesc {
-                    opts1,
-                    opts2: raw.opts2,
-                    addr: raw.addr,
-                };
-                Some((desc, raw.metadata()))
+                Some((raw.normalized(), raw.metadata()))
             }
         }
     }

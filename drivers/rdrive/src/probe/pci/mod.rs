@@ -119,7 +119,8 @@ pub struct PciIommuRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Firmware and routing metadata for one enumerated PCI endpoint.
 pub struct PciInfo {
-    /// Segment, bus, device, and function address of the endpoint.
+    /// Firmware-visible requester address. The configuration handle may use
+    /// host-local bus numbers, which must not be used for MSI or IOMMU maps.
     pub address: PciAddress,
     /// PCI interrupt pin encoded by the endpoint (INTA through INTD).
     pub interrupt_pin: u8,
@@ -136,12 +137,13 @@ pub struct PciInfo {
 impl PciInfo {
     fn from_endpoint(
         endpoint: &EndpointRc,
+        address: PciAddress,
         intx_route: Option<PciIntxRoute>,
         dma_coherent: bool,
         iommu: Option<PciIommuRoute>,
     ) -> Self {
         Self {
-            address: endpoint.address(),
+            address,
             interrupt_pin: endpoint.interrupt_pin(),
             interrupt_line: endpoint.interrupt_line(),
             intx_route,
@@ -315,6 +317,7 @@ impl PcieEnumterator {
         stop_if_fail: bool,
     ) -> Result<(), ProbeError> {
         let mut g = self.ctrl.lock().unwrap();
+        let requester_bus_base = g.requester_bus_base();
         let dma_coherent = g.dma_coherent();
         let iommu_map = g.iommu_map().cloned();
 
@@ -325,6 +328,7 @@ impl PcieEnumterator {
                 ep,
                 registers,
                 stop_if_fail,
+                requester_bus_base,
                 dma_coherent,
                 iommu_map.as_ref(),
             ) {
@@ -347,16 +351,25 @@ impl PcieEnumterator {
         endpoint: EnumeratedEndpoint,
         registers: &[DriverRegister],
         stop_if_fail: bool,
+        requester_bus_base: u8,
         dma_coherent: bool,
         iommu_map: Option<&PciIommuMap>,
     ) -> Result<(), ProbeError> {
         let intx_route = endpoint.intx_route;
         let bridge_depth = endpoint.bridge_depth;
         let endpoint = endpoint.endpoint;
-        let address = endpoint.address();
-        if self.probed.contains(&address) {
+        let local = endpoint.address();
+        if self.probed.contains(&local) {
             return Ok(());
         }
+        // Keep the local address for enumeration and config cycles. Routing
+        // identities must distinguish identical local BDFs on different roots.
+        let bus = local.bus().checked_add(requester_bus_base).ok_or_else(|| {
+            ProbeError::from(OnProbeError::other(format!(
+                "PCI endpoint {local} exceeds requester bus range at base {requester_bus_base}"
+            )))
+        })?;
+        let address = PciAddress::new(local.segment(), bus, local.device(), local.function());
         // The enumerated endpoint and its root are the same controller, so the
         // identity comes from this controller's own descriptor rather than from
         // the endpoint or another registered root.
@@ -441,17 +454,17 @@ impl PcieEnumterator {
             desc.name = register.name;
             desc.irq_parent = self.ctrl.descriptor().irq_parent;
 
-            let info = PciInfo::from_endpoint(&endpoint, intx_route, dma_coherent, iommu);
+            let info = PciInfo::from_endpoint(&endpoint, address, intx_route, dma_coherent, iommu);
             let plat_dev = PlatformDevice::new(desc);
             match (pci_probe)(ProbePci::new(info, &mut endpoint, plat_dev, route)) {
                 Ok(_) => {
-                    self.probed.insert(address);
+                    self.probed.insert(local);
                     return Ok(());
                 }
                 Err(e) if endpoint.0.is_none() => {
                     // The driver took ownership before failing. It may have
                     // quarantined resources, so no later probe may reuse it.
-                    self.probed.insert(address);
+                    self.probed.insert(local);
                     return Err(ProbeError::from(e));
                 }
                 Err(e) => match e {
