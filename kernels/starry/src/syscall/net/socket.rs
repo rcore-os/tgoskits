@@ -171,7 +171,7 @@ pub fn sys_bind(
     let socket = Socket::from_fd(fd)?;
     let mut addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
     if socket.ip_domain() == AF_INET6 {
-        socket.check_v6only_address(&addr, true)?;
+        socket.check_v6only_address(&addr, true, false)?;
         addr = normalize_socket_addr_ex_for_ip_stack(addr, true)?;
     }
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
@@ -191,7 +191,7 @@ pub fn sys_connect(
     let socket = Socket::from_fd(fd)?;
     let mut addr = SocketAddrEx::read_from_user(current, addr, addrlen)?;
     if socket.ip_domain() == AF_INET6 {
-        socket.check_v6only_address(&addr, false)?;
+        socket.check_v6only_address(&addr, false, false)?;
         addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
     }
     debug!("sys_connect <= fd: {fd}, addr: {addr:?}");

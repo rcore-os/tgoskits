@@ -258,6 +258,30 @@ static void test_v6only_sendto_implicit_bind_locks(void)
     close(fd);
 }
 
+static void test_v6only_rejects_sockaddr_in_sendto(void)
+{
+    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    CHECK(fd >= 0, "open UDP socket for AF_INET sendto");
+    if (fd < 0)
+        return;
+
+    int enabled = 1;
+    CHECK_RET(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)),
+              0, "enable IPV6_V6ONLY for AF_INET sendto");
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(9);
+    CHECK(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1,
+          "build AF_INET sendto address");
+    char payload = 'x';
+    CHECK_ERR(sendto(fd, &payload, 1, 0, (struct sockaddr *)&addr, sizeof(addr)),
+              ENETUNREACH, "V6ONLY socket rejects AF_INET sendto destination");
+
+    close(fd);
+}
+
 int main(void)
 {
     TEST_START("IPV6_V6ONLY socket option state and lifecycle");
@@ -268,6 +292,7 @@ int main(void)
     test_v6only_blocks_mapped_connect(SOCK_STREAM, "open TCP AF_INET6 socket for connect");
     test_v6only_rejects_mapped_bind();
     test_v6only_rejects_mapped_sendto();
+    test_v6only_rejects_sockaddr_in_sendto();
     test_v6only_zero_allows_mapped_connect();
     test_v6only_accept_inherits();
     test_v6only_listen_implicit_bind_locks();

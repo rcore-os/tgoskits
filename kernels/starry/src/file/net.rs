@@ -239,14 +239,17 @@ impl Socket {
         &self,
         address: &SocketAddrEx,
         is_bind: bool,
+        is_send: bool,
     ) -> StarryResult<()> {
         if self.ip_domain != AF_INET6 || !self.v6only() {
             return Ok(());
         }
         match address {
-            SocketAddrEx::Ip(SocketAddr::V4(_)) => {
-                Err(StarryError::from(Errno::EAFNOSUPPORT))
-            }
+            SocketAddrEx::Ip(SocketAddr::V4(_)) => Err(StarryError::from(if is_send {
+                Errno::ENETUNREACH
+            } else {
+                Errno::EAFNOSUPPORT
+            })),
             SocketAddrEx::Ip(SocketAddr::V6(v6))
                 if v6.ip().to_ipv4_mapped().is_some() =>
             {
