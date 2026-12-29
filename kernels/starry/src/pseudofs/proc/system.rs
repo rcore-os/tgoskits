@@ -346,9 +346,8 @@ fn render_proc_net_dev_from_stats(stats: &[ax_net::NetDevStats]) -> String {
 pub(super) fn render_proc_net_snmp(_network: &NetNamespaceView) -> String {
     // Smoltcp 0.13.1 does not expose per-protocol cumulative counters
     // (retransmits, out-of-order, etc.) through its public socket API.
-    // This file exists for Linux compatibility and reports zero counters;
-    // real values will be populated when the necessary infrastructure is
-    // added to the network stack.
+    // Until ax-net exposes per-namespace counters, `_network` is unused
+    // and all network namespaces report the same placeholder values.
     //
     // TCP header/data layout matches Linux snmp4_tcp_list (net/ipv4/proc.c).
     // UDP header/data layout matches Linux snmp4_udp_list including the
