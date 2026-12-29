@@ -91,11 +91,11 @@ impl Checksum {
             self.add(u16::from_be_bytes([high, data[0]]));
             data = &data[1..];
         }
-        let mut words = data.chunks_exact(2);
-        for bytes in &mut words {
+        let (words, remainder) = data.as_chunks::<2>();
+        for bytes in words {
             self.add(u16::from_be_bytes([bytes[0], bytes[1]]));
         }
-        self.high = words.remainder().first().copied();
+        self.high = remainder.first().copied();
     }
 
     fn add(&mut self, word: u16) {

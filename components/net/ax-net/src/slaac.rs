@@ -208,7 +208,7 @@ impl Slaac {
                 }
                 (25, n) if n >= 24 && n % 16 == 8 => {
                     let expiry = lifetime(now, &opt[4..]);
-                    for server in opt[8..].chunks_exact(16).map(address) {
+                    for server in opt[8..].as_chunks::<16>().0.iter().map(|ip| address(ip)) {
                         if server.is_multicast() || server.is_unspecified() {
                             continue;
                         }

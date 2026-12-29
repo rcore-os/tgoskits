@@ -252,7 +252,7 @@ impl PeerOptions {
                 (3, 3) => o.scale = Some(b[2].min(14)),
                 (4, 2) => o.sack = true,
                 (5, _) => {
-                    for pair in b[2..n].chunks_exact(8) {
+                    for pair in b[2..n].as_chunks::<8>().0 {
                         o.blocks.push((
                             u32::from_be_bytes(pair[..4].try_into().unwrap()),
                             u32::from_be_bytes(pair[4..].try_into().unwrap()),
@@ -382,10 +382,10 @@ impl Stack {
                 }
             }
         }
-        if let Kind::Raw(proto) = s.kind {
-            if let Some(ids) = self.raw.get_mut(&proto) {
-                ids.remove(&id);
-            }
+        if let Kind::Raw(proto) = s.kind
+            && let Some(ids) = self.raw.get_mut(&proto)
+        {
+            ids.remove(&id);
         }
         if s.kind == Kind::Tcp {
             if let (Some(l), Some(p)) = (s.local, s.peer) {
@@ -606,8 +606,12 @@ impl Stack {
                     return;
                 }
                 t.retries += 1;
-                t.loss(s.opts.congestion);
-                t.cwnd = t.mss;
+                // Linux tcp_init_transfer keeps the initial data window after
+                // a single SYN retransmit. Only subsequent losses reduce it.
+                if !matches!(t.state, SynSent | SynReceived) || t.retries > 1 {
+                    t.loss(s.opts.congestion);
+                    t.cwnd = t.mss;
+                }
                 t.rto = (t.rto * 2).min(60000);
                 t.probe = true;
                 self.retransmit(id, 0);
