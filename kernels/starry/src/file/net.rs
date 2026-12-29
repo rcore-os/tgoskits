@@ -140,6 +140,57 @@ impl Socket {
         )
     }
 
+    /// Offer both sides of the pipe ring as one message. A socket retry
+    /// must release the pipe before registering for writability.
+    pub(crate) fn splice_from_pipe(
+        &self,
+        pipe: &super::Pipe,
+        len: usize,
+        nonblock: bool,
+        more: bool,
+    ) -> StarryResult<usize> {
+        if len == 0 {
+            return Ok(0);
+        }
+        let mut options = Self::with_current_sender_credentials(SendOptions::default());
+        options.flags.set(SendFlags::MORE, more);
+        let policy = self.inner.send_wait_policy(false)?;
+        wait_socket_io(
+            &current_user_task(),
+            self,
+            IoEvents::OUT,
+            policy,
+            StarryError::WouldBlock,
+            || {
+                let mut output_blocked = false;
+                let result = pipe.read_with(nonblock, |first, second| {
+                    // Bound one batch to 16 pages. Only a wrapped read needs
+                    // a contiguous copy before the socket takes ownership.
+                    let count = len.min(64 * 1024).min(first.len() + second.len());
+                    let mut joined;
+                    let data = if count <= first.len() {
+                        &first[..count]
+                    } else {
+                        joined = allocate_socket_staging(count)?;
+                        joined[..first.len()].copy_from_slice(first);
+                        joined[first.len()..].copy_from_slice(&second[..count - first.len()]);
+                        &joined
+                    };
+                    let sent = self.inner.try_send(Cursor::new(data), &mut options);
+                    output_blocked = matches!(sent, Err(NetError::WouldBlock));
+                    Ok(sent?)
+                });
+                // SPLICE_F_NONBLOCK applies to the pipe. Waiting on a
+                // writable socket cannot make an empty pipe readable.
+                if output_blocked {
+                    Err(NetError::WouldBlock)
+                } else {
+                    Ok(result)
+                }
+            },
+        )?
+    }
+
     /// Receives into kernel memory and copies to the task only after ax-net
     /// releases its transport locks.
     ///

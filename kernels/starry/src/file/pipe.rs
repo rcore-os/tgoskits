@@ -1328,6 +1328,98 @@ fn raise_pipe() {
     .expect("Failed to send SIGPIPE");
 }
 
+impl Pipe {
+    /// Offer the readable prefix under the sleepable pipe mutex. The sink
+    /// must not re-enter the pipe. Advance only by bytes actually accepted,
+    /// and propagate sink errors without waiting for more pipe input.
+    pub(crate) fn read_with(
+        &self,
+        nonblock: bool,
+        mut accept: impl FnMut(&[u8], &[u8]) -> StarryResult<usize>,
+    ) -> StarryResult<usize> {
+        if !self.is_read() {
+            return Err(StarryError::BadFileDescriptor);
+        }
+        #[cfg(feature = "qperf-metrics")]
+        PIPE_READ_CALLS.fetch_add(1, Ordering::Relaxed);
+
+        let mut operation = |selected_for_handoff: bool| {
+            let (read, waiting, wake_writers, wake_next_reader) =
+                self.shared
+                    .update_state(|state| -> StarryResult<(usize, bool, bool, bool)> {
+                        let was_full = !state.has_free_buffer();
+                        let (left, right) = state.buffer.as_slices();
+                        if left.is_empty() && right.is_empty() {
+                            return Ok((0, state.writers != 0, false, false));
+                        }
+                        let count = accept(left, right)?;
+                        if count > left.len() + right.len() {
+                            return Err(StarryError::InvalidInput);
+                        }
+                        // SAFETY: both slices cover the readable prefix. The
+                        // state mutex excludes other readers until commit.
+                        unsafe { state.buffer.advance_read_index(count) };
+                        state.consume(count);
+                        Ok((
+                            count,
+                            false,
+                            count > 0 && was_full && state.has_free_buffer(),
+                            count > 0 && selected_for_handoff && !state.buffer.is_empty(),
+                        ))
+                    })?;
+            if read > 0 {
+                #[cfg(feature = "qperf-metrics")]
+                PIPE_READ_BYTES.fetch_add(read as u64, Ordering::Relaxed);
+                if wake_writers {
+                    // Pipe capacity was freed before waking writers.
+                    wake_pipe_waiter_sync(&self.shared.wait_tx, IoEvents::OUT);
+                }
+                if wake_next_reader {
+                    // A selected reader transfers remaining data to the next
+                    // exclusive waiter.
+                    wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
+                }
+                Ok(Some(read))
+            } else if !waiting {
+                Ok(Some(0))
+            } else {
+                Ok(None)
+            }
+        };
+
+        let mut selected_for_handoff = false;
+        let mut wait_recorded = false;
+        let mut task = None;
+        loop {
+            match operation(selected_for_handoff) {
+                Ok(Some(result)) => return Ok(result),
+                Ok(None) if nonblock || self.nonblocking() => return Err(StarryError::WouldBlock),
+                Ok(None) => {}
+                Err(error) => {
+                    if selected_for_handoff {
+                        wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
+                    }
+                    return Err(error);
+                }
+            }
+            if !wait_recorded {
+                #[cfg(feature = "qperf-metrics")]
+                PIPE_READ_WAITS.fetch_add(1, Ordering::Relaxed);
+                wait_recorded = true;
+            }
+
+            let task = task.get_or_insert_with(current_user_task);
+            if task.take_interrupt() {
+                return Err(StarryError::Interrupted);
+            }
+            selected_for_handoff = self
+                .shared
+                .wait_rx
+                .wait_until(|| self.shared.readiness().read_wait_ready() || task.interrupted());
+        }
+    }
+}
+
 impl FileLike for Pipe {
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         match self.named_file() {
@@ -1345,79 +1437,20 @@ impl FileLike for Pipe {
     }
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
-        if !self.is_read() {
-            return Err(StarryError::BadFileDescriptor);
-        }
         if dst.is_full() {
-            return Ok(0);
-        }
-        #[cfg(feature = "qperf-metrics")]
-        PIPE_READ_CALLS.fetch_add(1, Ordering::Relaxed);
-
-        let mut operation = |selected_for_handoff: bool| {
-            let (read, writers, wake_writers, wake_next_reader) =
-                self.shared
-                    .update_state(|state| -> StarryResult<(usize, usize, bool, bool)> {
-                        let was_full = !state.has_free_buffer();
-                        let (left, right) = state.buffer.as_slices();
-                        let mut count = dst.write(left)?;
-                        if count >= left.len() {
-                            count += dst.write(right)?;
-                        }
-                        unsafe { state.buffer.advance_read_index(count) };
-                        state.consume(count);
-                        Ok((
-                            count,
-                            state.writers,
-                            count > 0 && was_full && state.has_free_buffer(),
-                            count > 0 && selected_for_handoff && !state.buffer.is_empty(),
-                        ))
-                    })?;
-            if read > 0 {
-                #[cfg(feature = "qperf-metrics")]
-                PIPE_READ_BYTES.fetch_add(read as u64, Ordering::Relaxed);
-                if wake_writers {
-                    // Pipe capacity was freed before waking writers.
-                    wake_pipe_waiter_sync(&self.shared.wait_tx, IoEvents::OUT);
-                }
-                if wake_next_reader {
-                    // A selected reader transfers remaining data to the next
-                    // exclusive waiter.
-                    wake_pipe_waiter_sync(&self.shared.wait_rx, IoEvents::IN);
-                }
-                Ok(read)
-            } else if writers == 0 {
+            return if self.is_read() {
                 Ok(0)
             } else {
-                Err(StarryError::WouldBlock)
-            }
-        };
-
-        let mut selected_for_handoff = false;
-        let mut wait_recorded = false;
-        let mut task = None;
-        loop {
-            match operation(selected_for_handoff) {
-                Ok(result) => return Ok(result),
-                Err(error) if error.is_would_block() && self.nonblocking() => return Err(error),
-                Err(error) if error.is_would_block() => {}
-                Err(error) => return Err(error),
-            }
-            if !wait_recorded {
-                #[cfg(feature = "qperf-metrics")]
-                PIPE_READ_WAITS.fetch_add(1, Ordering::Relaxed);
-                wait_recorded = true;
-            }
-
-            let task = task.get_or_insert_with(current_user_task);
-            if task.take_interrupt() {
-                return Err(StarryError::Interrupted);
-            }
-            selected_for_handoff = self
-                .shared
-                .wait_rx
-                .wait_until(|| self.shared.readiness().read_wait_ready() || task.interrupted());
+                Err(StarryError::BadFileDescriptor)
+            };
         }
+        self.read_with(false, |left, right| {
+            let mut count = dst.write(left)?;
+            if count == left.len() {
+                count += dst.write(right)?;
+            }
+            Ok(count)
+        })
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {

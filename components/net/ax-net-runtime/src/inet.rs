@@ -46,6 +46,13 @@ struct Binding {
     id: SocketId,
 }
 
+// An empty first write with MSG_MORE still selects the datagram's flow.
+struct UdpCork {
+    peer: SocketAddr,
+    source: IpAddr,
+    data: Vec<u8>,
+}
+
 struct State {
     binding: Option<Binding>,
     opts: Options,
@@ -56,7 +63,6 @@ struct State {
     keep_interval: u32,
     keep_count: u32,
     user_timeout: u32,
-    cork: Vec<u8>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -70,7 +76,6 @@ impl Default for State {
             keep_interval: 75,
             keep_count: 9,
             user_timeout: 0,
-            cork: Vec::new(),
         }
     }
 }
@@ -83,6 +88,9 @@ pub struct Inet<const PROTO: u8> {
     general: GeneralOptions,
     state: Mutex<State>,
     reader: Mutex<()>,
+    // UDP writers take this before state or a shard. Last close discards any
+    // unfinished datagram with the socket, without submitting a final write.
+    cork: Mutex<Option<UdpCork>>,
     v6: AtomicBool,
     kind: Kind,
     ping: bool,
@@ -172,18 +180,31 @@ pub(crate) fn events(ready: ax_net::R<Ready>) -> IoEvents {
 }
 
 fn immediate(stack: &mut Stack, req: Request) -> NetResult<Outcome> {
+    submit_now(stack, req).map_err(|(error, _)| error)
+}
+
+fn submit_now(stack: &mut Stack, req: Request) -> Result<Outcome, (NetError, Request)> {
     match stack.submit(req) {
         Ok(Submission::Complete(value)) => Ok(value),
         Ok(Submission::Pending(id)) => {
             // The shard is still exclusively borrowed. No completion can race this
             // cancellation. Blocking and async callers arm their PollSet and retry.
-            stack
+            let req = stack
                 .cancel(id)
                 .expect("pending request is still owned by this shard");
-            Err(NetError::WouldBlock)
+            Err((NetError::WouldBlock, req))
         }
-        Err(SubmitError::Busy(_)) => Err(NetError::WouldBlock),
-        Err(SubmitError::Rejected { error, .. }) => Err(error.into()),
+        Err(SubmitError::Busy(req)) => Err((NetError::WouldBlock, req)),
+        Err(SubmitError::Rejected { error, request }) => Err((error.into(), request)),
+    }
+}
+
+// IPv6 excludes the fixed header. Mapped peers use the IPv4 limit.
+fn ip_payload_limit(peer: SocketAddr) -> usize {
+    if peer.ip().to_canonical().is_ipv4() {
+        65535 - 20
+    } else {
+        65535
     }
 }
 
@@ -205,6 +226,7 @@ impl<const P: u8> Inet<P> {
             interest: Interest::new(),
             state: Mutex::new_initialized(State::default()),
             reader: Mutex::new_initialized(()),
+            cork: Mutex::new_initialized(None),
             general: GeneralOptions::new(ty, if v6 { 10 } else { 2 }, proto),
             kind,
             v6: AtomicBool::new(v6),
@@ -344,6 +366,96 @@ impl<const P: u8> Inet<P> {
         }
         Ok(route.source)
     }
+    fn send_flow(&self, options: &SendOptions) -> NetResult<(SocketAddr, IpAddr)> {
+        let peer = match (P, options.to.as_ref()) {
+            (6, _) | (_, None) => self.addresses()?.1.ok_or(if P == 6 {
+                NetError::NotConnected
+            } else {
+                NetError::DestAddrRequired
+            })?,
+            (_, Some(addr)) => addr.clone().into_ip()?,
+        };
+        Ok((peer, self.source(peer, options.ipv4_packet_info)?))
+    }
+    fn send_udp(&self, mut src: impl Read + IoBuf, options: &SendOptions) -> NetResult<usize> {
+        let len = src.remaining();
+        if len > 65535 {
+            return Err(NetError::MessageTooLong);
+        }
+        let mut pending = self.cork.lock();
+        // IPv4 (including mapped) sends go through udp_sendmsg, which
+        // cannot append to an IPv6 datagram.
+        if let (Some(cork), Some(SocketAddrEx::Ip(addr))) = (&*pending, &options.to)
+            && cork.peer.ip().to_canonical().is_ipv6()
+            && addr.ip().to_canonical().is_ipv4()
+        {
+            return Err(NetError::InvalidInput);
+        }
+        let had_prefix = pending.is_some();
+        // Taking ownership makes append errors and terminal send errors flush
+        // the entire datagram, as in udp_flush_pending_frames().
+        let mut cork = match pending.take() {
+            Some(cork) => cork,
+            None => {
+                let (peer, source) = self.send_flow(options)?;
+                UdpCork {
+                    peer,
+                    source,
+                    data: Vec::new(),
+                }
+            }
+        };
+        let b = self.bound()?;
+        let prefix = cork.data.len();
+        if prefix + len > ip_payload_limit(cork.peer) - 8 {
+            return Err(NetError::MessageTooLong);
+        }
+        cork.data.try_reserve(len).map_err(|_| NetError::NoMemory)?;
+        cork.data.resize(prefix + len, 0);
+        if let Err(error) = src.read_exact(&mut cork.data[prefix..]) {
+            let error = match error {
+                ax_io::IoError::WouldBlock => NetError::WouldBlock,
+                other => other.into(),
+            };
+            if had_prefix && error == NetError::WouldBlock {
+                cork.data.truncate(prefix);
+                *pending = Some(cork);
+            }
+            return Err(error);
+        }
+        if options.flags.contains(SendFlags::MORE) {
+            *pending = Some(cork);
+            return Ok(len);
+        }
+        let result = submit_now(
+            &mut self.ns.shards[b.shard].lock().stack,
+            Request::Send {
+                id: b.id,
+                data: cork.data,
+                src: cork.source,
+                dst: Some(cork.peer),
+            },
+        );
+        match result {
+            Ok(Outcome::Sent(_)) => {
+                drop(pending);
+                schedule(b.shard);
+                Ok(len)
+            }
+            Ok(_) => unreachable!(),
+            Err((error, Request::Send { mut data, .. }))
+                if had_prefix && error == NetError::WouldBlock =>
+            {
+                // The caller retries only this write. Retain exactly the
+                // already acknowledged prefix, including an empty one.
+                data.truncate(prefix);
+                cork.data = data;
+                *pending = Some(cork);
+                Err(error)
+            }
+            Err((error, _)) => Err(error),
+        }
+    }
     fn tcp_info(&self, state: &State) -> NetResult<TcpInfo> {
         let Some(b) = state.binding else {
             return Ok(TcpInfo::default());
@@ -464,48 +576,20 @@ impl<const P: u8> SocketOps for Inet<P> {
         if options.flags.contains(SendFlags::OOB) {
             return Err(NetError::OperationNotSupported);
         }
-        let peer = match (P, options.to.as_ref()) {
-            (6, _) | (_, None) => self.addresses()?.1.ok_or(if P == 6 {
-                NetError::NotConnected
-            } else {
-                NetError::DestAddrRequired
-            })?,
-            (_, Some(addr)) => addr.clone().into_ip()?,
-        };
-        let ip = self.source(peer, options.ipv4_packet_info)?;
+        if P == 17 {
+            return self.send_udp(src, options);
+        }
+        let (peer, ip) = self.send_flow(options)?;
         let b = self.bound()?;
-        // The IPv6 payload length excludes its fixed header. An IPv4-mapped
-        // peer still uses the IPv4 total length limit.
-        let ip_header = if peer.ip().to_canonical().is_ipv4() {
-            20
-        } else {
-            0
-        };
-        let max_payload = 65535 - ip_header - if P == 17 { 8 } else { 0 };
         let mut len = src.remaining();
         if P == 6 {
             len = len.min(64 * 1024)
-        } else if len > max_payload {
+        } else if len > ip_payload_limit(peer) {
             return Err(NetError::MessageTooLong);
         }
         let mut data = buffer(len)?;
         let n = src.read(&mut data)?;
         data.truncate(n);
-        let mut state = self.state.lock();
-        if P == 17 && state.cork.len() + n > max_payload {
-            state.cork.clear();
-            return Err(NetError::MessageTooLong);
-        }
-        if P == 17 && options.flags.contains(SendFlags::MORE) {
-            state.cork.extend_from_slice(&data);
-            return Ok(n);
-        }
-        let corked = !state.cork.is_empty();
-        if corked {
-            let mut joined = state.cork.clone();
-            joined.extend_from_slice(&data);
-            data = joined;
-        }
         if self.ping && (data.len() < 8 || data[0] != 8 || data[1] != 0) {
             return Err(NetError::InvalidInput);
         }
@@ -524,8 +608,7 @@ impl<const P: u8> SocketOps for Inet<P> {
         };
         drop(shard);
         schedule(b.shard);
-        state.cork.clear();
-        Ok(if corked { n } else { sent })
+        Ok(sent)
     }
     fn try_recv(
         &self,

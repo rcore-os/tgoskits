@@ -19,7 +19,7 @@ use super::memfd::{
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, File, FileLike, MountTableFile, Pipe, get_file_like,
+        Directory, File, FileLike, MountTableFile, Pipe, Socket, get_file_like,
         memfd::{F_SEAL_ANY_WRITE, F_SEAL_GROW, Memfd},
     },
     ipc::mqueue::MqDescriptor,
@@ -1175,6 +1175,24 @@ pub fn sys_splice(
             return Err(StarryError::InvalidInput);
         }
         _ => {}
+    }
+
+    // A socket has no offset. Its zero-length write is a real operation
+    // (including the final flush of a corked UDP message), never a probe.
+    if let (Some(pipe), Some(output)) = (&in_pipe, &out_file)
+        && let Some(socket) = output.downcast_ref::<Socket>()
+    {
+        if !off_out.is_null() {
+            return Err(StarryError::from(Errno::ESPIPE));
+        }
+        return socket
+            .splice_from_pipe(
+                pipe,
+                len,
+                flags & SPLICE_F_NONBLOCK != 0,
+                flags & SPLICE_F_MORE != 0,
+            )
+            .map(|count| count as isize);
     }
 
     // 7. 读取 off_in。到这里时，如果 off_in 非空，fd_in 一定不是 pipe
