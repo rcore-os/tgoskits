@@ -859,9 +859,9 @@ class ExplicitAxvisorCheckRoutingTests(unittest.TestCase):
 class Riscv32SuitePathTests(unittest.TestCase):
     def test_riscv32_paths_resolve_to_the_riscv32_arch(self) -> None:
         for path, expected in (
-            ("test-suit/arceos/rust/qemu-riscv32.toml", {"riscv32"}),
+            ("tests/system/arceos/qemu/rust/qemu-riscv32.toml", {"riscv32"}),
             (
-                "test-suit/arceos/rust/build-riscv32imac-unknown-none-elf.toml",
+                "tests/system/arceos/qemu/rust/build-riscv32imac-unknown-none-elf.toml",
                 {"riscv32"},
             ),
             ("scripts/targets/std/pie/riscv32gc-unknown-linux-musl.json", {"riscv32"}),

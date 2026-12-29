@@ -452,7 +452,7 @@ command = "cargo xtask clippy --all"
         )
 
     def test_riscv32_rust_suite_path_selects_riscv32_qemu_check(self) -> None:
-        path = "test-suit/arceos/rust/qemu-riscv32.toml"
+        path = "tests/system/arceos/qemu/rust/qemu-riscv32.toml"
         context = ci_plan.replace(
             self.upstream,
             impact=ci_plan.CiImpact(

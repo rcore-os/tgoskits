@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import contextlib
+import hashlib
+import os
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -11,6 +14,17 @@ from ci_images import IMAGES, STARRY, build_config, image_tag, matrix_images, re
 from ci_plan import PlanContext, build_main_plan
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def named_step_block(workflow: str, name: str) -> str:
+    marker = f"      - name: {name}\n"
+    start = workflow.index(marker)
+    block = [marker]
+    for line in workflow[start + len(marker):].splitlines(keepends=True):
+        if line.startswith("      - "):
+            break
+        block.append(line)
+    return "".join(block)
 
 
 class ContainerTests(unittest.TestCase):
@@ -77,9 +91,9 @@ class ContainerTests(unittest.TestCase):
         self.assertNotEqual(image_tag("starry-aarch64", "one"), image_tag("starry-aarch64", "two"))
 
     def test_container_provides_and_bootstraps_riscv32_qemu(self) -> None:
-        dockerfile = (WORKSPACE_ROOT / "container/Dockerfile").read_text(encoding="utf-8")
+        dockerfile = (WORKSPACE_ROOT / "tools/containers/Dockerfile").read_text(encoding="utf-8")
         self.assertIn("riscv32-softmmu", dockerfile)
-        check_env = (WORKSPACE_ROOT / "container/check-env.sh").read_text(encoding="utf-8")
+        check_env = (WORKSPACE_ROOT / "tools/containers/check-env.sh").read_text(encoding="utf-8")
         self.assertIn("command -v qemu-system-riscv32", check_env)
 
         workflow = (
