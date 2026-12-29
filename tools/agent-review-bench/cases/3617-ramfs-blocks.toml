@@ -1,0 +1,14 @@
+id = "3617-ramfs-blocks"
+pr = 3617
+title = "ramfs 文件空间统计"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "4657e8ce1dba5e156b26879d2714de1eb16319c0"
+head = "ee54ea92f31f5a6faff799c4818b99c775a09152"
+source = "https://github.com/rcore-os/tgoskits/pull/3617#pullrequestreview-6513090739"
+
+[[expected]]
+id = "resident-not-logical"
+path = "fs/axfs-backends/ramfs/src/lib.rs"
+line = 805
+severity = "major"
+description = "用逻辑长度向上取整估算占用，将未分配的空洞也计入 st_blocks。只扩容或跨空洞写一个字节时应按实际驻留页数换算。"

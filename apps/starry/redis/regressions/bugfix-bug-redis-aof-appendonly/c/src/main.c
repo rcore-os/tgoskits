@@ -9,7 +9,7 @@
  *   Control without AOF on another port still PONGs.
  *
  * Likely root cause: Redis moves a temp AOF file onto the final name via
- * rename(2) (replace existing). StarryOS has known rename-replace issues;
+ * rename(2) (replace existing). Starry has known rename-replace issues;
  * see bugfix/bug-rename-replace and sys_renameat2 in kernel syscall/fs/ctl.rs.
  *
  * Do NOT add /usr/bin/bug-redis-aof-appendonly to bugfix/qemu-*.toml

@@ -1,7 +1,7 @@
 'use strict';
 /*
  * INDUSTRIAL carpet for stylus 0.64.0
- * Target runtime: Node.js v22.22.2 (StarryOS target). Host-verified on the same.
+ * Target runtime: Node.js v22.22.2 (Starry target). Host-verified on the same.
  * Deterministic only: no Date.now / Math.random / timestamps / wall-clock / network.
  * Every assertion is an exact-value check (=== against a golden baked from observed
  * real output of this exact stylus version).

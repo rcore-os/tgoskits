@@ -2,7 +2,7 @@
 
 ## 文档状态
 
-本文定义 ax-task 迁移后的 timer、hard IRQ、CPU-local 和物理 clockevent 所有权边界。它正式替代“`components/ax-task` 必须与 PR #1596 字节一致”的旧要求。
+本文定义 ax-task 迁移后的 timer、hard IRQ、CPU-local 和物理 clockevent 所有权边界。它正式替代“`components/runtime/ax-task` 必须与 PR #1596 字节一致”的旧要求。
 
 设计同时覆盖任务调度期限和内核 callback timer。两者共享同一个 per-CPU deadline owner
 和物理 clockevent，但使用相互独立的 typed clock base。普通 callback 由
@@ -370,7 +370,7 @@ publish payload -> Release sticky/epoch -> send IPI
 
 handler 入口先消费旧 doorbell，再 drain payload。并发 producer 看到旧 doorbell 已被 claim 后，可以创建新物理边。
 
-已合入 dev 的 `ax-ipi::DeliveryEdge` 是唯一物理 coalescer。ax-task 只维护 owner-rq 的逻辑
+[`ax-irq` 的 `DeliveryEdge`](../../components/runtime/ax-irq/src/ipi/notification.rs) 统一合并物理核间中断。ax-task 只维护 owner-rq 的逻辑
 request/ack generation；ax-runtime 在 IPI handler 入口统一 claim 物理 edge，随后读取 scheduler、
 hard-call 等各自的逻辑 pending 状态，不保留 scheduler 专用 claimed epoch。
 

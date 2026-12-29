@@ -1,0 +1,457 @@
+//! Prepare translations in task context and retain both roots until retirement.
+
+use std::sync::Arc;
+
+use axaddrspace::{LinearMapping, Stage2Root};
+use axvm_types::NestedPagingConfig;
+
+use super::{Confirmation, Owner};
+use crate::{
+    AxVmError, AxVmResult, OperationId, VmStatus,
+    arch::current::{ArchNestedPageTable, CurrentArch},
+    architecture::ArchOps,
+    guest_memory::{
+        CommittedMappings, DecodeMemory, GuestRange, MemoryRevision, MemoryUpdate, OwnedRamUpdate,
+    },
+    runtime::vcpus::VcpuCommand,
+    vm::stage2::Stage2Transaction,
+};
+
+/// Installation may have reached only some owners when it fails. This value
+/// remains attached to the run, preserving its root and all new backing leases.
+pub(super) struct PreparedMemoryUpdate {
+    pub(super) staged: Stage2Root<ArchNestedPageTable, CommittedMappings>,
+    decode: Arc<DecodeMemory>,
+    root: NestedPagingConfig,
+}
+
+enum TranslationChange<'a> {
+    Ram(&'a MemoryUpdate),
+    Bar,
+    HostWindows,
+}
+
+impl Owner {
+    fn prepare_memory_update(
+        &self,
+        change: TranslationChange<'_>,
+        transaction: &Stage2Transaction,
+    ) -> AxVmResult<PreparedMemoryUpdate> {
+        let run = self
+            .run
+            .as_ref()
+            .ok_or_else(|| AxVmError::invalid_state("update guest memory", "no active run"))?;
+        if run.pending_memory.is_some() || run.memory_operation.is_some() {
+            return Err(AxVmError::invalid_state(
+                "update guest memory",
+                "an installed translation transaction still needs cleanup",
+            ));
+        }
+        // Replay guard: the request must describe the run's published revision.
+        // A rejected request never reaches the translation table.
+        let committed = &run.committed;
+        let current = committed.revision();
+        if current != transaction.base {
+            return Err(AxVmError::StaleRevision {
+                expected: transaction.base,
+                current,
+            });
+        }
+        let revision = MemoryRevision {
+            run: run.id,
+            sequence: current.sequence.checked_add(1).ok_or_else(|| {
+                AxVmError::resource_unavailable("memory revision", "revision generation exhausted")
+            })?,
+        };
+        let candidate = match change {
+            TranslationChange::Ram(update) => committed.commit(update, revision)?,
+            TranslationChange::Bar => {
+                let mut candidate = committed.with_revision(revision);
+                let (owner, plan) = transaction
+                    .pci
+                    .as_ref()
+                    .expect("staged PCI write")
+                    .mapping();
+                candidate.set_bar(owner, plan)?;
+                candidate
+            }
+            TranslationChange::HostWindows => {
+                let mut candidate = committed.with_revision(revision);
+                candidate.activate_host_windows();
+                candidate
+            }
+        };
+        // The live table is evidence only. Both roots describe owner snapshots.
+        let mut expected: Vec<LinearMapping> = committed.translations().collect();
+        expected.sort_unstable_by_key(|entry| entry.guest);
+        let resources = &self.vm.resources;
+        let live = resources
+            .address_space
+            .lock_irqsave()
+            .linear_mappings()
+            .map_err(|error| AxVmError::from_addrspace("snapshot guest translations", error))?;
+        if live != expected {
+            return Err(AxVmError::invalid_state(
+                "update guest memory",
+                "guest translations disagree with the retained RAM and device mappings",
+            ));
+        }
+        let old = resources.nested_paging;
+        let staged = resources.stage2_remap.prepare_root(old.levels, candidate)?;
+        let root = NestedPagingConfig {
+            root_paddr: staged.root_paddr(),
+            ..old
+        };
+        Ok(PreparedMemoryUpdate {
+            decode: Arc::new(DecodeMemory::new(staged.owner().host_leases())),
+            staged,
+            root,
+        })
+    }
+
+    /// Replay one sealed change against its exact run revision.
+    pub(super) fn update_owned_ram(
+        &mut self,
+        operation: OperationId,
+        update: OwnedRamUpdate,
+    ) -> AxVmResult<MemoryRevision> {
+        self.require_free_aperture(update.range())?;
+        let expected = update.expected();
+        self.apply_memory_update(operation, update.into_memory_update(), expected)
+    }
+
+    /// Rejects an owner aperture that overlaps the final prepared VM's resources.
+    fn require_free_aperture(&self, range: GuestRange) -> AxVmResult<()> {
+        if self
+            .run
+            .as_ref()
+            .expect("aperture owner")
+            .committed
+            .overlaps_device_window(range)
+        {
+            return Err(AxVmError::resource_conflict(
+                "guest aperture",
+                "the requested guest range overlaps a reserved or committed device window",
+            ));
+        }
+        let graph = self.vm.resources.planned_devices().graph();
+        for node in graph.nodes() {
+            for (_, base, size) in graph.resources_for(node.id())?.mmio_ranges() {
+                if overlaps(base as usize, size as usize, range) {
+                    return Err(AxVmError::resource_conflict(
+                        "guest aperture",
+                        "the requested guest range overlaps a planned device window",
+                    ));
+                }
+            }
+        }
+        if let Some(layout) = self.vm.resources.address_layout.as_ref()
+            && layout
+                .owned_regions()
+                .any(|region| overlaps(region.gpa.as_usize(), region.size, range))
+        {
+            return Err(AxVmError::resource_conflict(
+                "guest aperture",
+                "the requested guest range overlaps a planned guest mapping",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The issuing vCPU is waiting for a reply but still processes park and
+    /// root commands. No device lock crosses a control-owner rendezvous.
+    pub(super) fn publish_pci_write(
+        &mut self,
+        operation: OperationId,
+        write: axdevice::PciOwnedConfigWrite,
+    ) -> AxVmResult {
+        let running = self.state == VmStatus::Running;
+        if running {
+            // The shared BAR's storage stays owned by its link, even with
+            // decoding disabled. These writes change CPU translations only.
+            self.pause_run(operation)?;
+        } else if self.state != VmStatus::Paused {
+            return Err(self.transition_error(VmStatus::Paused, "publish PCI configuration"));
+        }
+        let result = (|| {
+            let run = self.run.as_ref().expect("paused PCI owner");
+            let pending = run
+                .services
+                .devices()
+                .prepare_pci_write(write)
+                .map_err(|error| AxVmError::device("prepare PCI configuration", error))?;
+            let mut transaction = Stage2Transaction::new(&run.committed);
+            if !transaction.stage(&self.vm.resources.stage2_remap, &run.committed, pending)? {
+                // With decoding disabled (or unchanged), only PCI config changes.
+                return transaction.confirm_pci();
+            }
+            let prepared = self.prepare_memory_update(TranslationChange::Bar, &transaction)?;
+            self.install_memory_update(operation, prepared, transaction)?;
+            Ok(())
+        })();
+        if running
+            && self.state == VmStatus::Paused
+            && self.run.as_ref().is_some_and(|run| run.failure.is_none())
+        {
+            self.resume(operation)?;
+        }
+        self.publish();
+        result
+    }
+
+    fn apply_memory_update(
+        &mut self,
+        operation: OperationId,
+        update: MemoryUpdate,
+        expected: MemoryRevision,
+    ) -> AxVmResult<MemoryRevision> {
+        // Adding a nonoverlapping lease preserves every existing translation
+        // and backing owner. Physical DMA can keep using those addresses while
+        // the CPU owners install the new root. Revocation still needs a driver
+        // or IOMMU quiescence capability; CPU stop is not evidence of DMA stop.
+        if matches!(&update, MemoryUpdate::Unmap(_))
+            && let Some(blocker) = self.prepared_host_dma().revoke_blocker()
+        {
+            return Err(blocker.into_error("update guest memory"));
+        }
+        let committed = &self.run.as_ref().expect("memory transaction run").committed;
+        let transaction = Stage2Transaction::new(committed);
+        if expected != transaction.base {
+            return Err(AxVmError::StaleRevision {
+                expected,
+                current: transaction.base,
+            });
+        }
+        let prepared = self.prepare_memory_update(TranslationChange::Ram(&update), &transaction)?;
+        self.apply_prepared_memory(operation, prepared, transaction)
+    }
+
+    pub(super) fn activate_host_windows(&mut self, operation: OperationId) -> AxVmResult {
+        let committed = &self.run.as_ref().expect("host window owner").committed;
+        let transaction = Stage2Transaction::new(committed);
+        let prepared = self.prepare_memory_update(TranslationChange::HostWindows, &transaction)?;
+        self.apply_prepared_memory(operation, prepared, transaction)
+            .map(|_| ())
+    }
+
+    fn apply_prepared_memory(
+        &mut self,
+        operation: OperationId,
+        prepared: PreparedMemoryUpdate,
+        transaction: Stage2Transaction,
+    ) -> AxVmResult<MemoryRevision> {
+        self.run
+            .as_mut()
+            .expect("prepared memory transaction")
+            .memory_operation = Some(operation);
+        let result = self.install_memory_update(operation, prepared, transaction);
+        if let Some(run) = &mut self.run {
+            run.memory_operation = None;
+        }
+        // Confirmation events can publish Paused while installing a root.
+        // Refresh the observation after restoring execution, before replying.
+        self.publish();
+        result
+    }
+
+    fn install_memory_update(
+        &mut self,
+        operation: OperationId,
+        prepared: PreparedMemoryUpdate,
+        transaction: Stage2Transaction,
+    ) -> AxVmResult<MemoryRevision> {
+        let was_ready = self.state == VmStatus::Ready;
+        let was_running = self.state == VmStatus::Running;
+        if !matches!(
+            self.state,
+            VmStatus::Running | VmStatus::Paused | VmStatus::Ready
+        ) {
+            return Err(self.transition_error(VmStatus::Paused, "update memory"));
+        }
+        if was_running {
+            // Physical revocation was rejected before this point; additive
+            // mappings preserve all translations and backing used by DMA.
+            self.pause_run(operation)?;
+        } else if was_ready {
+            let run = self.run.as_ref().expect("quiesce prepared devices");
+            let quiet = run.ports.suspend().and_then(|()| {
+                run.services
+                    .devices()
+                    .suspend_lifecycle_devices()
+                    .map_err(|error| AxVmError::device("suspend prepared memory producers", error))
+            });
+            if let Err(error) = quiet {
+                let rollback = run
+                    .services
+                    .devices()
+                    .resume_lifecycle_devices()
+                    .map_err(|failure| AxVmError::device("undo prepared device suspend", failure))
+                    .and_then(|()| run.ports.resume());
+                if let Err(rollback) = rollback {
+                    let failure =
+                        AxVmError::lifecycle_rollback("quiesce prepared memory", error, rollback);
+                    self.record_failure(failure.clone());
+                    return Err(failure);
+                }
+                return Err(error);
+            }
+        }
+        let run = self.run.as_ref().expect("memory transaction run");
+        run.admission.close();
+        run.services.memory().close();
+        self.pump_until(|owner| {
+            owner
+                .run
+                .as_ref()
+                .expect("memory access owner")
+                .services
+                .memory()
+                .quiescent()
+        })?;
+        self.run.as_mut().expect("installing memory").pending_memory = Some(prepared);
+        let result: AxVmResult<MemoryRevision> = (|| {
+            let run = self.run.as_mut().expect("installing memory");
+            let prepared = run.pending_memory.as_ref().expect("retained prepared root");
+            let mut instances = Vec::new();
+            for participant in run
+                .participants
+                .values_mut()
+                .filter(|participant| !participant.returned)
+            {
+                instances.push(participant.instance);
+                participant
+                    .root_installed
+                    .request(participant.instance, operation);
+                participant.port.send(VcpuCommand::InstallRoot {
+                    operation,
+                    root: prepared.root,
+                    revision: prepared.staged.owner().revision(),
+                    decode: prepared.decode.clone(),
+                })?;
+            }
+            self.wait_confirm(operation, &instances, Confirmation::RootInstalled)?;
+            self.invalidate_root(self.vm.resources.nested_paging)?;
+            let run = self.run.as_mut().expect("publishing memory");
+            let prepared = run
+                .pending_memory
+                .as_ref()
+                .expect("translation installation confirmed");
+            run.services.memory().publish_after(
+                prepared.staged.owner().revision(),
+                prepared.staged.owner().host_leases(),
+                || transaction.confirm_pci(),
+            )?;
+            let prepared = run
+                .pending_memory
+                .take()
+                .expect("published translation revision");
+            let old_root = {
+                let mut address_space = self.vm.resources.address_space.lock_irqsave();
+                prepared
+                    .staged
+                    .replace(&mut address_space, &mut run.committed)
+            };
+            self.vm.resources.nested_paging = prepared.root;
+            let old_decode = std::mem::replace(&mut run.decode, prepared.decode);
+            self.vm
+                .resources
+                .stage2_remap
+                .publish_committed(&run.committed);
+            // All owners use the new root and every enabled host CPU retired its
+            // old translations. The old decode views retired with owner acks.
+            drop((old_root, old_decode));
+            run.services.memory().reopen(run.committed.revision())?;
+            Ok(run.committed.revision())
+        })();
+        match result {
+            Ok(revision) => {
+                if was_running {
+                    if let Err(error) = self.resume(operation) {
+                        self.record_failure(error.clone());
+                        return Err(error);
+                    }
+                } else if was_ready {
+                    let run = self.run.as_ref().expect("resume prepared devices");
+                    let resumed = run
+                        .services
+                        .devices()
+                        .resume_lifecycle_devices()
+                        .map_err(|error| {
+                            AxVmError::device("resume prepared memory producers", error)
+                        })
+                        .and_then(|()| run.ports.resume());
+                    if let Err(error) = resumed {
+                        self.record_failure(error.clone());
+                        return Err(error);
+                    }
+                }
+                Ok(revision)
+            }
+            Err(error) => {
+                self.record_failure(error.clone());
+                // Both roots remain owned if any installation or retirement
+                // failed. stop/destroy retries retirement after owner exits.
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn invalidate_root(&self, old_root: NestedPagingConfig) -> AxVmResult {
+        let Some(run) = &self.run else {
+            return Ok(());
+        };
+        struct Rendezvous<'a> {
+            entry: &'a <CurrentArch as ArchOps>::Entry,
+            root: NestedPagingConfig,
+            result: AxVmResult,
+        }
+        unsafe fn retire(argument: *mut ()) {
+            // SAFETY: run_on_cpu_sync retains the stack-owned rendezvous until
+            // this callback returns. It invokes each callback synchronously and
+            // sequentially, so the result slot is exclusively writable here.
+            let rendezvous = unsafe { &mut *argument.cast::<Rendezvous<'_>>() };
+            let irq = ax_std::os::arceos::guard::IrqSaveGuard::new();
+            rendezvous.result =
+                CurrentArch::invalidate_translations(rendezvous.entry, rendezvous.root);
+            drop(irq);
+        }
+        crate::percpu::CPUS.invalidate_all(|cpu| {
+            let mut rendezvous = Rendezvous {
+                entry: &run.architecture,
+                root: old_root,
+                result: Ok(()),
+            };
+            crate::host::task::run_on_cpu_sync(
+                cpu,
+                retire,
+                (&mut rendezvous as *mut Rendezvous<'_>).cast(),
+            )
+            .map_err(|error| AxVmError::host("retire guest translations on CPU", error))?;
+            rendezvous.result
+        })
+    }
+
+    pub(super) fn retire_failed_memory_update(&mut self) -> AxVmResult {
+        let root = self
+            .run
+            .as_ref()
+            .and_then(|run| run.pending_memory.as_ref())
+            .map(|pending| pending.root);
+        if let Some(root) = root {
+            self.invalidate_root(root)?;
+            // Every vCPU has exited; no backend can still consume this root.
+            let pending = self
+                .run
+                .as_mut()
+                .expect("retiring pending memory")
+                .pending_memory
+                .take();
+            drop(pending);
+        }
+        Ok(())
+    }
+}
+
+fn overlaps(start: usize, length: usize, range: GuestRange) -> bool {
+    start < range.start.as_usize() + range.length && range.start.as_usize() < start + length
+}

@@ -53,18 +53,18 @@ Clippy 的代码按选择、展开、执行和报告划分，避免参数解析�
 
 | 代码位置 | 作用 |
 |----------|------|
-| `scripts/axbuild/src/cli/mod.rs` | `ClippyArgs` 参数定义与命令分派 |
-| `scripts/axbuild/src/checks/clippy/mod.rs` | 检查入口、模块级常量（如 `AXSTD_STD_*`、`AX_HAL_PACKAGE`） |
-| `scripts/axbuild/src/checks/clippy/selection.rs` | 参数校验、包选择（全量 / `--package` / `--since` 增量）、不支持的包过滤 |
-| `scripts/axbuild/src/checks/clippy/check.rs` | `ClippyCheck` / `ClippyCheckKind` 数据模型与 `cargo_args` 构造 |
-| `scripts/axbuild/src/checks/clippy/configurations.rs` | 解析并校验 package metadata 中声明的命名 target 配置 |
-| `scripts/axbuild/src/checks/clippy/expand.rs` | 把每个包按 feature × target 展开为 `ClippyCheck` 列表 |
-| `scripts/axbuild/src/checks/clippy/env.rs` | 为特殊 check 计算所需环境变量；普通包当前不额外注入环境变量 |
-| `scripts/axbuild/src/checks/clippy/targets.rs` | 从 docs.rs metadata 提取包支持的 target，以及 feature↔target 兼容性判断 |
-| `scripts/axbuild/src/checks/clippy/runner.rs` | `CargoRunner` trait 与 `ProcessCargoRunner`，fail-fast 执行 |
-| `scripts/axbuild/src/checks/clippy/report.rs` | `ClippyRunReport` 聚合与人类可读报告 |
-| `scripts/axbuild/src/checks/clippy/timing.rs` | 起止时间记录与耗时打印 |
-| `scripts/axbuild/src/checks/clippy/tests.rs`, `tests/` | 展开与选择逻辑的回归测试 |
+| `tools/axbuild/src/cli/mod.rs` | `ClippyArgs` 参数定义与命令分派 |
+| `tools/axbuild/src/checks/clippy/mod.rs` | 检查入口、模块级常量（如 `AXSTD_STD_*`、`AX_HAL_PACKAGE`） |
+| `tools/axbuild/src/checks/clippy/selection.rs` | 参数校验、包选择（全量 / `--package` / `--since` 增量）、不支持的包过滤 |
+| `tools/axbuild/src/checks/clippy/check.rs` | `ClippyCheck` / `ClippyCheckKind` 数据模型与 `cargo_args` 构造 |
+| `tools/axbuild/src/checks/clippy/configurations.rs` | 解析并校验 package metadata 中声明的命名 target 配置 |
+| `tools/axbuild/src/checks/clippy/expand.rs` | 把每个包按 feature × target 展开为 `ClippyCheck` 列表 |
+| `tools/axbuild/src/checks/clippy/env.rs` | 为特殊 check 计算所需环境变量；普通包当前不额外注入环境变量 |
+| `tools/axbuild/src/checks/clippy/targets.rs` | 从 docs.rs metadata 提取包支持的 target，以及 feature↔target 兼容性判断 |
+| `tools/axbuild/src/checks/clippy/runner.rs` | `CargoRunner` trait 与 `ProcessCargoRunner`，fail-fast 执行 |
+| `tools/axbuild/src/checks/clippy/report.rs` | `ClippyRunReport` 聚合与人类可读报告 |
+| `tools/axbuild/src/checks/clippy/timing.rs` | 起止时间记录与耗时打印 |
+| `tools/axbuild/src/checks/clippy/tests.rs`, `tests/` | 展开与选择逻辑的回归测试 |
 
 ## 3. 包选择
 
@@ -74,7 +74,7 @@ Clippy 的代码按选择、展开、执行和报告划分，避免参数解析�
 |------|----------|------|
 | 全量 | `--all` 或不带任何参数 | 对全部 workspace 成员执行完整检查矩阵 |
 | 显式 | `--package <name>`（可多次） | 仅指定包，未知包名直接报错 |
-| 增量 | `--since <git-ref>` | 选择直接变更包，以及受影响的 `ax-std`、`starry-kernel` 和 `starryos` |
+| 增量 | `--since <git-ref>` | 选择直接变更包，以及受影响的 `ax-std`、`starry` 和 `starry` |
 
 `--since` 模式先通过 `support::git::select_incremental_packages` 计算直接变更包和反向依赖闭包，再从中选出直接变更包与受影响的 OS 根。Git 差异包含重命名的来源和目标路径，跨软件包移动文件时两侧都参与选择。所有选中包都使用 `--no-deps` 并展开完整 feature、target 和命名配置矩阵。Git 差异读取失败或遇到全局输入时，选择器按回退规则打印原因并全量检查。
 
@@ -86,7 +86,6 @@ Incremental Clippy 与 Std 和 CI 规划共用 50 层的浅检出设置。CI 直
 
 | 包 | 原因 |
 |----|------|
-| `axvisor` | 需要 Axvisor target/build 配置；应走 `cargo xtask axvisor` 流程 |
 | `mingo` | 依赖 chainloader Makefile、BSP feature 和自定义 `RUSTFLAGS` |
 
 ## 4. 检查展开
@@ -138,9 +137,8 @@ targets = ["aarch64-unknown-linux-gnu", "riscv64gc-unknown-none-elf"]
 
 ### 4.2 特性约束
 
-`feature_supported_on_clippy_target` 保留了按 target 约束 feature 的扩展点：它会检查 `ax-hal/<feature>` 或 `ax-hal?/<feature>` 依赖是否出现在内置的架构约束表中，并在没有 target 或架构不匹配时跳过该 feature check。
+功能按软件包元数据声明的目标展开。平台入口通过显式配置选择真实的应用和硬件组合。
 
-`AX_HAL_PLATFORM_FEATURE_TARGET_ARCHES` 当前为空，因此 `feature_supported_on_clippy_target()` 不会为 `ax-hal` feature 增加额外 target 限制；普通 feature check 在 docs.rs metadata 声明的每个 target 上展开。
 
 ### 4.3 执行环境
 
@@ -209,7 +207,7 @@ cargo xtask clippy --all
 
 # 只检查指定包
 cargo xtask clippy --package ax-cpu --package page-table-generic
-cargo xtask clippy --package starry-kernel --jobs 4
+cargo xtask clippy --package starry --jobs 4
 
 # 增量：只检查相对基线已提交的差异；未提交改动使用 --package
 cargo xtask clippy --since origin/dev

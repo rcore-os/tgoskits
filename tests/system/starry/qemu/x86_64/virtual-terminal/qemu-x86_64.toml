@@ -1,0 +1,17 @@
+args = [
+    "-machine", "q35", "-m", "512M",
+    "-vga", "none", "-display", "none", "-serial", "stdio",
+    "-device", "virtio-gpu-pci,xres=1024,yres=768",
+    "-device", "virtio-keyboard-pci",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+]
+to_bin = true
+uefi = true
+timeout = 240
+fail_regex = ["(?i)kernel panic", "(?m)^VT_FAILED", "lockdep fatal violation"]
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/vt-session || echo VT_FAILED"
+success_regex = ['(?m)^VT_SESSION_PASSED\s*$']

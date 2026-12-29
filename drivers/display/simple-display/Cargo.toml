@@ -1,0 +1,15 @@
+[package]
+name = "simple-display"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fixed-mode CPU scanout for inherited linear framebuffers"
+
+[dependencies]
+rdif-image-core.workspace = true
+ax-raster.workspace = true
+rdif-base.workspace = true
+rdif-display.workspace = true
+rdif-image.workspace = true
+rdif-blit.workspace = true

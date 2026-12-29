@@ -5,9 +5,9 @@ sidebar_label: "测试"
 
 # ArceOS 测试
 
-ArceOS 的 suite 测试覆盖两类用例：**Rust 用例**（统一入口为 `arceos-test-suit`，单个用例由 crate feature 控制）和 **C 用例**（通过 Makefile 构建的 C 语言程序，由 `test_cmd` 文件定义测试序列）。Cargo `[[test]]` 形式的 crate axtest 不再由本命令发现，统一使用 [`cargo xtask ktest qemu`](../ktest)。
+ArceOS 系统测试按执行环境组织。模拟器从 `tests/system/arceos/qemu/` 选择场景，实机从 `board/<板型>/` 选择场景。两者复用 `common/` 下的测试实现与构建支持。Cargo `[[test]]` 形式的 crate 测试使用 [`cargo xtask ktest qemu`](../ktest)，不混入系统测试组。
 
-普通测试适配位于 `scripts/axbuild/src/test/normal/`，共用构建/运行能力位于 `scripts/axbuild/src/execution/`。具有相同有效构建身份的用例共享编译；Rust每个批次启动一次，批次内逐项执行并判定结果。共享框架的完整说明见 [测试基础设施](../test_infra)；本文描述 ArceOS 特有的测试目录结构和两类用例的处理差异。
+`tools/axbuild/src/test/normal/arceos/` 负责解释测试清单，`tools/axbuild/src/execution/` 提供共用的构建和运行能力。具有相同有效构建身份的用例共享编译；同一批次只启动一次，批次内逐项执行并判定结果。共用流程见[测试基础设施](../test_infra)。
 
 ## 命令
 
@@ -21,15 +21,18 @@ ArceOS 测试命令支持通过 `--test-group` 选择测试组（`rust`、`c` �
 
 ## 测试组
 
-ArceOS 测试提供 `rust` 和 `c` 两个预定义组，以及自定义组：
+`--test-group` 使用组名，不加 `qemu/` 前缀。下面的路径相对于 `tests/system/arceos/`，板卡名由 `cargo xtask arceos test board --list` 单独列出。
 
-| 组 | 路径 | 说明 |
-|----|------|------|
-| `rust` | `test-suit/arceos/rust/` | Rust feature 测试 |
-| `c` | `test-suit/arceos/c/` | C 语言测试 |
-| 自定义 | `test-suit/arceos/<group>/` | 通过 `--test-group` 选择 |
+| 组 | 场景入口 | 说明 |
+|----|----------|------|
+| `rust` | `qemu/rust/suite.toml` | 按架构与批次选择 Rust 测试 |
+| `c` | `qemu/c/suite.toml` | 选择 C/POSIX 测试 |
+| `cpu` | `qemu/cpu/normal/suite.toml` | 选择架构、特权级与镜像类型 |
+| `drivers` | `qemu/drivers/suite.toml` | 按设备组合启动 |
+| `boot` | `qemu/boot/` | 按启动场景选择配置 |
+| 自定义 | `qemu/<group>/` | 通过 `--test-group` 选择 |
 
-Rust 组和 C 组是预定义的标准组，分别用于验证 ArceOS 的 Rust 应用和 C 语言兼容性。自定义组允许开发者按需添加新的测试类别。
+例如，`cargo xtask arceos test qemu --arch aarch64 --test-group cpu --list` 会列出 CPU 批次及其成员。板卡使用独立的启动配置：`board/orangepi-5-plus/suite.toml` 将 `pmu`、`ipi`、`cpufreq` 合并在 `kernel` 批次中，`user-entry` 由 `pmu-user` 批次执行。
 
 ### 组分发逻辑
 
@@ -38,23 +41,26 @@ Rust 组和 C 组是预定义的标准组，分别用于验证 ArceOS 的 Rust �
 | QemuTestFlow | 处理函数 | 说明 |
 |--------------|----------|------|
 | `Rust` | `rust_suite::test_rust_qemu()` | feature-based runner，共享编译 |
-| `C` | `c_suite::test_c_qemu()` | 每个 feature 独立 CMake 编译 |
+| `C` | `c_suite::test_c_qemu()` | 按所选批次生成 C 调用表 |
 | `Generic(group)` | `directory::test_generic_qemu()` | 自定义组，走共享发现流程 |
 
 分发后，每个 flow 独立打印进度（`[N/M] arceos <flow> qemu <case>`）和结果汇总（`QemuTestSummary`），最终由 `summary.finish_with_total_detail()` 统一判定退出码。
 
 ## Rust 用例
 
-Rust 组只保留一个 Cargo 项目，测例按模块分层存放，并通过 feature 选择：
+`common/rust/` 只维护一个 `arceos-test-suit` 包。模拟器与板卡可以选择不同的测试成员，而无需复制实现。修改 QEMU 顺序时编辑 `qemu/rust/suite.toml` 的 `run_order`，修改实现时进入 `common/rust/src/`。
 
 ```text
-test-suit/arceos/rust/
-├── Cargo.toml
-├── suite.toml         # run_order列启动顺序，具名batches登记tests
-├── build.rs           # 按声明顺序生成目标函数表
-├── src/
-├── build-{target}.toml
-└── qemu-{arch}.toml
+tests/system/arceos/
+├── common/rust/
+│   ├── Cargo.toml
+│   ├── build.rs        # 按当前环境的清单生成目标函数表
+│   └── src/
+└── qemu/rust/
+    ├── suite.toml
+    ├── cases/
+    ├── build-{target}.toml
+    └── qemu-{arch}.toml
 ```
 
 ### 执行流程
@@ -102,7 +108,7 @@ flowchart TD
 
 ### 单个 case 运行
 
-`qemu.rs::run_qemu_case()` 在 QEMU 运行前准备测试资产。启用 `BACKTRACE=y` 或 `DWARF=y` 的构建会生成 ELF 旁的 AXBT map；带 host-initramfs 的用例把 map 放入 `/symbols/kernel.axbt`，目标输出直接包含函数名和 `file:line`。map 尚未就绪时保留地址级回溯，测试只应断言目标实际输出的协议和符号字段。
+`qemu.rs::run_qemu_case()` 在 QEMU 运行前准备测试资产。Rust 测试用 `BACKTRACE = "y"` 保留帧指针，用 `CARGO_PROFILE_RELEASE_DEBUG = "line-tables-only"` 保留源码位置。构建器从最终 ELF 生成 AXBT map。带 host-initramfs 的用例把 map 放入 `/symbols/kernel.axbt`，目标输出直接包含函数名和 `file:line`。map 尚未就绪时保留地址级回溯，测试只应断言目标实际输出的协议和符号字段。
 
 1. **Host HTTP fixture**：若用例 QEMU TOML 声明了 `[host_http_server]`，启动 `HostHttpServerGuard`（见 [测试基础设施](../test_infra#10-host-http-fixture)）。
 2. **覆盖率**：`run_qemu_with_axtest_coverage()` 在启用 `AXTEST_COVERAGE` 时额外配置 QEMU monitor 和覆盖率正则。
@@ -110,60 +116,17 @@ flowchart TD
 
 ### FAT32 rootfs 准备
 
-`rootfs::prepare_default_qemu_fat32_rootfs()` 为需要磁盘的 feature（如 `fs-basic`、`general`）在 `tmp/axbuild/runtime-assets/arceos/rust/` 下生成临时 FAT32 镜像，并补丁到 QEMU 的 `-drive`。这与 StarryOS/Axvisor 的 managed rootfs 注入是不同的路径——ArceOS 不经过共享的 `test/case/` 资产注入层。
+`rootfs::prepare_default_qemu_fat32_rootfs()` 为需要磁盘的 feature（如 `fs-basic`、`general`）在 `tmp/axbuild/runtime-assets/arceos/rust/` 下生成临时 FAT32 镜像，并补丁到 QEMU 的 `-drive`。这与 Starry/Axvisor 的 managed rootfs 注入是不同的路径——ArceOS 不经过共享的 `test/case/` 资产注入层。
 
 ## C 用例
 
-通过 `test_cmd` 文件定义调用序列，支持 `test_one` 指令：
+`qemu/c/suite.toml` 的 `run_order` 指定批次顺序，`batches.general.tests` 登记测试 ID 和 C 函数入口，实现放在 `qemu/c/src/`。默认的 `general` 批次只启动一次，`all` 是它的兼容别名。用 `--test-case` 可以只选择其中一个成员：
 
 ```bash
-# test_cmd 格式：每行一个 test_one 指令
-# test_one <KEY=VALUE...> <expect_output_file>
-test_one ARCH=riscv64 FEATURES=net expect_net.out
+cargo xtask arceos test qemu --arch aarch64 --test-group c --test-case mem
 ```
 
-每个 C 用例目录可包含：
-- `.c` 源文件
-- `axbuild.mk`：标记文件，指示该目录为 C 测试用例（与 `test_cmd`、`features.txt` 同为标识文件）
-- `features.txt`：Cargo features
-- `test_cmd`：测试调用定义
-- `expect_*.out`：预期输出
-
-### 执行流程
-
-C 测试的执行链位于 `c_qemu.rs::test_c_qemu_axbuild()` → `build_and_run_c_test()`。每个 C 用例独立编译和运行（不像 Rust 那样按 feature 分组共享编译）。
-
-```mermaid
-flowchart TD
-    A["test_c_qemu_axbuild"] --> B["c_qemu_features_for_run<br/>解析要运行的 feature"]
-    B --> C["load_arceos_c_test_suit_qemu_case<br/>定位 build/qemu config"]
-    C --> D["逐 feature：build_and_run_c_test"]
-    D --> E["load_c_test_build_config<br/>要求 app-c 字段"]
-    E --> F["load_arceos_build_mode<br/>解析 app-c 目录与名称"]
-    F --> G["prepare_request<br/>锁定 package = ax-libc"]
-    G --> H["cbuild::build_c_app<br/>CMake 交叉编译"]
-    H --> I["prepare_elf_artifact<br/>按 to_bin 决定 ELF/BIN"]
-    I --> J["run_prepared_qemu<br/>启动 QEMU"]
-    J --> K{"success_regex"}
-    K -->|是| L["ok: c/feature"]
-    K -->|否| M["failed: c/feature"]
-    L --> N["QemuTestSummary"]
-    M --> N
-```
-
-关键步骤的源码行为：
-
-| 步骤 | 源码位置 | 行为 |
-|------|----------|------|
-| Feature 解析 | `c_qemu.rs::c_qemu_features_for_run()` | `--test-case` 选中单个，省略时选 `all`；未知 feature 报错 |
-| 配置定位 | `c_qemu.rs::load_arceos_c_test_suit_qemu_case()` | 从 `test-suit/arceos/c/` 定位 `build-<target>.toml` 和 `qemu-<arch>.toml` |
-| Build Config 校验 | `c_qemu.rs::load_c_test_build_config()` | 必须含 `app-c` 字段（如 `app-c = "c"`），否则报错 |
-| Package 锁定 | `build_and_run_c_test()` | `prepare_request` 时 `package = "ax-libc"`，与 C app 路径绑定 |
-| C 编译 | `cbuild::build_c_app()` | 使用 CMake + musl 交叉工具链，注入 `c-define:<FEATURE>` 宏选择用例 |
-| 产物处理 | `prepare_elf_artifact()` | 根据 QEMU TOML 的 `to_bin` 决定是否从 ELF 生成 raw BIN |
-| 结果判定 | `run_prepared_qemu()` | 由 QEMU TOML 中 `shell_check_steps` 的 step-local `success_regex` 和根 `fail_regex` 判定，与 Rust 用例相同 |
-
-C 用例与 Rust 用例的核心区别：Rust 用例通过 axbuild 的标准发现和分组流程执行（相同 feature 的 case 共享编译），而 C 用例**每个 feature 独立编译独立运行**，使用 `cbuild.rs` 的 CMake/musl 管线而非共享 std-aware Cargo 路径。
+`c_suite.rs::test_c_qemu()` 按选择结果准备构建和运行配置。生成的声明头用于校验函数原型，调用表只包含选中成员；即使多个成员共用编译特性，也不会多执行其他成员。任一成员失败即中止批次，全部通过才输出与这次选择对应的 `C_BATCH_OK` 标记。
 
 ## C 应用构建管线
 
@@ -181,7 +144,7 @@ flowchart TD
 
 构建步骤：
 1. **构建 ax-libc**：先编译 `ax-libc` Rust 包，生成 `libax_libc.a` 静态库和 `linker.x` 链接脚本
-2. **编译 C 运行时**：将 `os/arceos/ulib/axlibc/c/` 下的 C 源码（如 `libc.c`）交叉编译为 `.o` 文件并归档为 `libc.a`
+2. **编译 C 运行时**：将 `components/compat/ax-libc/c/` 下的 C 源码（如 `libc.c`）交叉编译为 `.o` 文件并归档为 `libc.a`
 3. **编译用户 C 源码**：将用户 C 源码目录下的文件交叉编译为 `.o` 文件
 4. **链接**：将 Rust 静态库、C 运行时库、用户程序和链接脚本合并为 ELF 可执行文件
 5. **Strip**：去除调试信息生成最终二进制
@@ -190,10 +153,4 @@ C 交叉编译使用与目标架构匹配的 musl 工具链（如 `aarch64-linux
 
 ### C 测试流程与 C 应用构建管线的关系
 
-ArceOS 的 C 测试涉及两套不同的构建流程：
-
-- **C 测试用例流程**（`test_cmd` + Makefile）：用于 `cargo xtask arceos test qemu --test-group c`，通过 `test_cmd` 文件定义编译-运行-比对序列，使用传统的 Makefile 构建系统。每条 `test_one` 指令指定编译参数和预期输出文件，由 Makefile 驱动 `defconfig` → `build` → `justrun` 流程。
-
-- **C 应用构建管线**（`cbuild.rs` + CMake）：独立的 C 应用构建能力，通过 `ax-libc` 包提供 C 语言运行时支持，使用 CMake + musl 交叉编译工具链将用户 C 源码编译为可在 ArceOS 上运行的 ELF 可执行文件。此管线不依赖测试框架，可独立使用。
-
-两者的核心区别在于：C 测试流程是测试框架的一部分，负责"编译 → 运行 → 比对"的完整测试循环；C 应用构建管线是纯构建能力，仅负责将 C 源码编译为 ArceOS 可执行文件。
+`cargo xtask arceos test qemu --test-group c` 由测试层读取 `qemu/c/suite.toml`，生成所选成员的调用表，再把源码和生成的头文件交给 C 应用构建管线。构建管线只负责生成可执行文件，不解释测试组和批次。启动 QEMU 并核对输出仍由测试层负责。

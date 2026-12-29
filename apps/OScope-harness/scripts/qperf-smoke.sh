@@ -7,7 +7,7 @@ if [[ -z "$workspace" ]]; then
     workspace="$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null || pwd)"
 fi
 
-if ! grep -q "pub case:" "$workspace/scripts/axbuild/src/starry/mod.rs" 2>/dev/null; then
+if ! grep -q "pub case:" "$workspace/tools/axbuild/src/starry/mod.rs" 2>/dev/null; then
     cat >&2 <<'EOF'
 error: qperf smoke requires the Starry qperf runtime companion.
 

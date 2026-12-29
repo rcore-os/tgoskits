@@ -1,0 +1,64 @@
+[package]
+name = "axplat-dyn-arceos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hello World example for the ArceOS dynamic platform"
+publish = false
+
+[[bin]]
+name = "arceos"
+path = "src/main.rs"
+test = false
+required-features = ["app-arceos-helloworld"]
+
+[package.metadata.docs.rs]
+targets = ["aarch64-unknown-linux-musl"]
+
+[features]
+default = ["app-arceos-helloworld"]
+app-arceos-helloworld = ["dep:arceos-helloworld", "arceos-helloworld/arceos"]
+
+[dependencies]
+arceos = { workspace = true, features = ["std-compat", "smp", "paging", "tls"] }
+axplat-dyn = { workspace = true, features = ["smp", "tls"] }
+ax-std = { workspace = true, features = ["default", "arceos"] }
+ax-driver.workspace = true
+ax-runtime.workspace = true
+arceos-helloworld = { path = "../../../../apps/arceos/helloworld", optional = true, default-features = false }
+
+[[package.metadata.clippy.configurations]]
+name = "x86_64-application"
+target = "x86_64-unknown-linux-musl"
+features = []
+
+[package.metadata.clippy.configurations.env]
+AX_TARGET = "x86_64-unknown-linux-musl"
+CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"
+
+[[package.metadata.clippy.configurations]]
+name = "aarch64-application"
+target = "aarch64-unknown-linux-musl"
+features = []
+
+[package.metadata.clippy.configurations.env]
+AX_TARGET = "aarch64-unknown-linux-musl"
+CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64gc-application"
+target = "riscv64gc-unknown-linux-musl"
+features = []
+
+[package.metadata.clippy.configurations.env]
+AX_TARGET = "riscv64gc-unknown-linux-musl"
+CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"
+
+[[package.metadata.clippy.configurations]]
+name = "loongarch64-application"
+target = "loongarch64-unknown-linux-musl"
+features = []
+
+[package.metadata.clippy.configurations.env]
+AX_TARGET = "loongarch64-unknown-linux-musl"
+CARGO_CFG_HTTPARSE_DISABLE_SIMD = "1"

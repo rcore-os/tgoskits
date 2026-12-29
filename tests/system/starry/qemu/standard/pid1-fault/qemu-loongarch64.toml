@@ -1,0 +1,17 @@
+cmdline = "rdinit=/init"
+args = [
+    "-machine",
+    "virt",
+    "-cpu",
+    "la464",
+    "-nographic",
+    "-m",
+    "2G",
+    "-smp",
+    "4",
+]
+uefi = true
+to_bin = true
+shell_check_steps = [{ success_regex = ["Attempted to kill init! exitcode=0x0000008b"] }]
+fail_regex = ["STARRY_PID1_FAULT_FAILED"]
+timeout = 120

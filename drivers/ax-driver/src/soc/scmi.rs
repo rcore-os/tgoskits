@@ -150,7 +150,10 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         bus_address: shmem_addr,
         size: shmem_size,
     };
-    let agent = Arc::new(RawSpinLock::new(Scmi::new(Smc::new(smc_id, None), shmem)));
+    let agent = Arc::new(RawSpinLock::new_initialized(Scmi::new(
+        Smc::new(smc_id, None),
+        shmem,
+    )));
     let protected_clocks = clock_protocol_phandle
         .map(|phandle| {
             rdrive::with_fdt(|fdt| protected_clock_ids(fdt, phandle)).unwrap_or_default()
@@ -514,7 +517,9 @@ mod tests {
 
     #[test]
     fn protected_clock_ids_guard_cpu_memory_and_console_consumers() {
-        let bytes = include_bytes!("../../../../os/axvisor/configs/board/orangepi-5-plus.dtb");
+        let bytes = include_bytes!(
+            "../../../../platforms/axplat-dyn/boards/orangepi-5-plus/hardware/orangepi-5-plus.dtb"
+        );
         let fdt = fdt_edit::Fdt::from_bytes(bytes).unwrap();
         let protocol_phandle = fdt
             .get_by_path_id("/firmware/scmi/protocol@14")
