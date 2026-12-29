@@ -42,7 +42,7 @@ fn main() -> ExitCode {
 }
 
 fn print_usage() {
-    println!("harness-suite: StarryOS harness test runner");
+    println!("harness-suite: Starry harness test runner");
     println!("usage: harness-suite <run|list|selftest> [options]");
     println!("  list [--json] [--registry <path>]  list registered agents");
     println!(

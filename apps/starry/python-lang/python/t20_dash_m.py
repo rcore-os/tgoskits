@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """`python3 -m <module>` — every documented stdlib CLI tool, carpet coverage for
-StarryOS python-lang (#764).
+Starry python-lang (#764).
 
 The CPython stdlib ships many modules with a command-line entry point (a
 `__main__.py` or an `if __name__ == '__main__'` block). The iron-clad standard is

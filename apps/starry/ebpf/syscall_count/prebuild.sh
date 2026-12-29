@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the `syscall_count` demo (aya loader + embedded eBPF bytecode) as a
-# static musl binary and install it into the StarryOS rootfs overlay.
+# static musl binary and install it into the Starry rootfs overlay.
 #
 # The loader attaches to Linux-compatible `raw_syscalls:sys_enter`, drives a
 # fixed number of getpid(2) calls, then reads the per-syscall hit count back

@@ -1,6 +1,6 @@
 # Starry PostgreSQL App
 
-This case runs a PostgreSQL smoke test in StarryOS through the app runner.
+This case runs a PostgreSQL smoke test in Starry through the app runner.
 
 ## Automated Test
 
@@ -24,12 +24,12 @@ structured SQL workload over the `starry_test` database. The workload covers:
 
 ## Manual Reproduction (without test script)
 
-These steps let you interactively run PostgreSQL on StarryOS for demonstrations
-or debugging. All commands are typed at the StarryOS shell prompt (`root@starry:`).
+These steps let you interactively run PostgreSQL on Starry for demonstrations
+or debugging. All commands are typed at the Starry shell prompt (`root@starry:`).
 
 ### Prerequisites
 
-Build and boot StarryOS with networking enabled:
+Build and boot Starry with networking enabled:
 
 ```bash
 # Prepare rootfs (once)

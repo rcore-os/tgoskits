@@ -1,6 +1,6 @@
 ---
 name: board-uboot-fsck-repair
-description: 通过 `ostool-server` 中断 U-Boot，临时注入 `extraboardargs=fsckfix`，启动 Linux 并确认登录、管理员或用户命令行提示符，以修复远程实体板卡的 Linux 第四扩展文件系统根文件系统。适用于初始内存文件系统的文件系统检查因日志、孤儿项或索引节点损坏而阻止启动，StarryOS 或 ArceOS 板卡测试可能损坏 OrangePi-5-Plus 根文件系统，用户要求通过 U-Boot 修复文件系统，或需要在 Starry 板卡文件系统测试前后确认 Linux 能正常启动。
+description: 通过 `ostool-server` 中断 U-Boot，临时注入 `extraboardargs=fsckfix`，启动 Linux 并确认登录、管理员或用户命令行提示符，以修复远程实体板卡的 Linux 第四扩展文件系统根文件系统。适用于初始内存文件系统的文件系统检查因日志、孤儿项或索引节点损坏而阻止启动，Starry 或 ArceOS 板卡测试可能损坏 OrangePi-5-Plus 根文件系统，用户要求通过 U-Boot 修复文件系统，或需要在 Starry 板卡文件系统测试前后确认 Linux 能正常启动。
 ---
 
 # 通过 U-Boot 修复板卡文件系统
@@ -62,7 +62,7 @@ boot
 
 ## 板卡测试前后检查
 
-破坏性板卡验证前执行一次修复；StarryOS 写入 Linux 根文件系统后再检查一次：
+破坏性板卡验证前执行一次修复；Starry 写入 Linux 根文件系统后再检查一次：
 
 1. 按本技能修复并证明 Linux 能启动。
 2. 运行 Starry 板卡工作负载，优先使用 `cargo xtask starry test board ...`。若只需最小根文件系统安全检查，在仓库外创建临时配置：

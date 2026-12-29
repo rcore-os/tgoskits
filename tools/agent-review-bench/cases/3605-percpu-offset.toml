@@ -1,0 +1,14 @@
+id = "3605-percpu-offset"
+pr = 3605
+title = "每 CPU 符号地址计算"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "e6d8b09a1760546b62490251bef758a941602e5c"
+head = "7a2a41f31c9ff48fb6ccc200ef68eed7c3da92a6"
+source = "https://github.com/rcore-os/tgoskits/pull/3605#pullrequestreview-6513087095"
+
+[[expected]]
+id = "zero-wrap-only"
+path = "components/percpu/percpu/tests/test_percpu.rs"
+line = 368
+severity = "major"
+description = "两处溢出测试的地址都恰好回绕到零。仅用 wrapping_add 和非空指针判断也能通过，缺少回绕后仍为非零的独立判据。"

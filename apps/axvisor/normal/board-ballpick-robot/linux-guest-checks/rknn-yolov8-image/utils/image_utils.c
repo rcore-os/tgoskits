@@ -386,7 +386,7 @@ static int crop_and_scale_image_c(int channel, unsigned char *src, int src_width
     // printf("channel=%d x_ratio=%f y_ratio=%f\n", channel, x_ratio, y_ratio);
 
     // Standard bilinear sampling with clamped edges. This CPU path is used on
-    // StarryOS when RGA is unavailable, so keep it close to normal resize
+    // Starry when RGA is unavailable, so keep it close to normal resize
     // behavior instead of sampling backwards at the last row/column.
     for (int dst_y = dst_box_y; dst_y < dst_box_y + dst_box_height; dst_y++) {
         for (int dst_x = dst_box_x; dst_x < dst_box_x + dst_box_width; dst_x++) {

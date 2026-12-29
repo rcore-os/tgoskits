@@ -1,7 +1,7 @@
 #!/bin/sh
 # =============================================================================
 # yosys-sta-carpet.sh -- INDUSTRIAL-GRADE doc-grounded carpet for the Yosys side
-# of the yosys-sta ASIC PPA flow (StarryOS #764 HDL item:  yosys-sta).
+# of the yosys-sta ASIC PPA flow (Starry #764 HDL item:  yosys-sta).
 #
 # Ground truth -- the OSCPU/yosys-sta project:
 #   https://github.com/OSCPU/yosys-sta
@@ -60,7 +60,7 @@
 # OK token printed on success with zero failures: YOSYS_STA_OK
 #
 # Portable: $YOSYS overridable; fixtures in a temp workdir; liberty is generated
-# in-tree (no host abs paths); ports to on-target StarryOS.
+# in-tree (no host abs paths); ports to on-target Starry.
 # =============================================================================
 
 YOSYS="${YOSYS:-yosys}"

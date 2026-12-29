@@ -5,14 +5,14 @@ runtime path as the `kpu-nncase-runtime` test case:
 
 ```text
 yolov8n_320.kmodel
-  -> K230 SDK NNCase runtime in StarryOS userspace
+  -> K230 SDK NNCase runtime in Starry userspace
   -> KPU command stream
   -> /dev/kpu ioctl/mmap
   -> QEMU K230 KPU model
   -> done/IRQ and output tensor hashes
 ```
 
-The lower-level device regression remains under `test-suit/starryos`; the demo
+The lower-level device regression remains under `tests/system/starry`; the demo
 application, build helper, and teacher script live here under `apps/starry`.
 
 ## Local Assets
@@ -26,7 +26,7 @@ target/official-k230/k230-sdk-src/
 
 See `docs/docs/runtime/k230-kpu-nncase-runtime.md` for the full SDK preparation flow.
 
-Build the ignored StarryOS guest binaries with:
+Build the ignored Starry guest binaries with:
 
 ```sh
 bash apps/starry/k230-kpu-nncase/c/tools/build-nncase-runtime-binaries.sh

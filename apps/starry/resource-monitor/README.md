@@ -1,7 +1,7 @@
-# StarryOS Resource Monitor Viewer
+# Starry Resource Monitor Viewer
 
 This directory contains a small user-space helper for collecting and replaying
-resource-monitoring data for StarryOS application experiments. It is intended
+resource-monitoring data for Starry application experiments. It is intended
 for offline board/QEMU debugging and demo evidence, not for cloud monitoring.
 
 The feature has three parts:
@@ -16,7 +16,7 @@ The feature has three parts:
 
 ## Scope
 
-This is an application-layer tool for StarryOS user-space experiments. It does
+This is an application-layer tool for Starry user-space experiments. It does
 not add kernel counters, drivers, NPU tracing, USB tracing, robot control logic,
 online telemetry services, or test-suite regression coverage. When a metric is
 not exposed by the current OS interface, the collector writes `NA` instead of
@@ -29,7 +29,7 @@ helper only defines and visualizes the log format.
 
 ## Log Files
 
-The viewer accepts the following files for both StarryOS and Linux baseline
+The viewer accepts the following files for both Starry and Linux baseline
 runs:
 
 - `system_metrics.csv`
@@ -48,8 +48,8 @@ or device/runtime events.
 ## Collect Logs
 
 Run the collector inside the target system. If it runs on host Linux, it collects
-host Linux data; if it runs inside StarryOS QEMU or a StarryOS board shell, it
-collects StarryOS data.
+host Linux data; if it runs inside Starry QEMU or a Starry board shell, it
+collects Starry data.
 
 ```sh
 cd apps/starry/resource-monitor
@@ -95,12 +95,12 @@ STARRY_EVENTS_END
 If the collector is missing, exits with an error, or does not generate both log
 files, the wrapper prints `OFFLINE_MONITOR_FAILED` and exits non-zero.
 
-## StarryOS QEMU Or Board Usage
+## Starry QEMU Or Board Usage
 
-This app is not wired into `test-suit/starryos`. To use it in StarryOS QEMU or on
+This app is not wired into `tests/system/starry`. To use it in Starry QEMU or on
 a board, make sure `system-monitor.sh` and, optionally,
 `scripts/run-offline-monitor.sh` are present in the guest rootfs or copied into
-the running system. Then run one of the commands above from the StarryOS shell.
+the running system. Then run one of the commands above from the Starry shell.
 
 Export the generated files to the host through any local/offline path available
 for the environment:
@@ -126,7 +126,7 @@ sh system-monitor.sh \
 ```
 
 Host Linux data is useful for viewer smoke testing, but it should not be treated
-as a strict performance baseline against StarryOS QEMU. A meaningful comparison
+as a strict performance baseline against Starry QEMU. A meaningful comparison
 needs matching CPU count, memory size, runtime duration, and application
 workload.
 
@@ -147,12 +147,12 @@ http://127.0.0.1:8000/
 
 The page can also be opened directly from the filesystem in browsers that allow
 local file import. Import `system_metrics.csv`, optional `robot_trace.csv`, and
-`events.jsonl` for StarryOS and/or Linux.
+`events.jsonl` for Starry and/or Linux.
 
-## Current StarryOS Metric Limits
+## Current Starry Metric Limits
 
 The collector only reads interfaces that already exist in the running system. On
-current StarryOS builds, some `/proc` counters may be absent or partial. The
+current Starry builds, some `/proc` counters may be absent or partial. The
 following fields may therefore be `NA` or less meaningful than the Linux
 baseline:
 
@@ -162,6 +162,6 @@ baseline:
 - context-switch counters when `/proc/stat` does not expose real `ctxt` data;
 - robot/AI timing fields unless the application provides `robot_trace.csv`.
 
-Keeping these fields in the schema lets the viewer compare Linux and StarryOS
+Keeping these fields in the schema lets the viewer compare Linux and Starry
 logs without inventing unavailable data, and leaves room for future app or kernel
 instrumentation to fill them in.

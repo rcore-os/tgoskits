@@ -1,0 +1,17 @@
+target = "x86_64-unknown-none"
+log = "Warn"
+features = [
+  "starry/audio",
+  "ax-driver/virtio-snd",
+  "graphics",
+  "ax-driver/ahci",
+  "ax-driver/intel-net",
+  "ax-driver/nvme",
+  "ax-driver/virtio-net",
+  "ax-driver/virtio-gpu",
+  "ax-driver/virtio-input",
+  "ax-driver/virtio-socket",
+  "ax-driver/xhci-pci",
+  "tls",
+]
+max_cpu_num = 4

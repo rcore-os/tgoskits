@@ -1,0 +1,13 @@
+# Four-core QEMU configuration; board runs use the project board profile.
+features = [
+  "graphics",
+  "rtc",
+  "ax-driver/nvme",
+  "ax-driver/virtio-net",
+  "ax-driver/virtio-gpu",
+  "ax-driver/virtio-input",
+  "ax-driver/virtio-socket",
+]
+max_cpu_num = 4
+log = "Warn"
+target = "aarch64-unknown-none-softfloat"
