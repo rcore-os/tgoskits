@@ -1,4 +1,4 @@
-# StarryWRT riscv64 - OpenWrt-userland distribution on StarryOS. Platform: dynamic (uefi=false /
+# StarryWRT riscv64 - OpenWrt-userland distribution on Starry. Platform: dynamic (uefi=false /
 # to_bin=true). prebuild cross-compiles uci + opkg and provisions dropbear + dnsmasq from Alpine
 # (v3.23 ships riscv64 packages) over virtio-net; the boot gate verifies every software stack
 # under TCG.

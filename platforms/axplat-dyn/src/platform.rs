@@ -1,9 +1,9 @@
 use ax_plat::platform::PlatformInfoIf;
 
-struct PlatformInfoImpl;
+/// Board identity reported by firmware or the architecture.
+pub struct BoardInfo;
 
-#[impl_plat_interface]
-impl PlatformInfoIf for PlatformInfoImpl {
+impl PlatformInfoIf for BoardInfo {
     fn platform_name() -> &'static str {
         somehal::platform_name().unwrap_or(default_platform_name())
     }

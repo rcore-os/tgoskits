@@ -1,6 +1,6 @@
 # cpu-video-test - industrial-grade video test carpet ("pyte for video")
 
-Deterministic, per-frame + per-codec + A/V-sync assertions for the StarryOS multimedia stack. The
+Deterministic, per-frame + per-codec + A/V-sync assertions for the Starry multimedia stack. The
 carpet decodes video to raw pixels and audio to raw PCM with the Alpine musl `ffmpeg`/`ffprobe` CLI and
 asserts in the **pixel / signal / timing** domains against analytically-known or golden references. It
 mirrors the `cpu-audio-test` carpet's structure and gate conventions.
@@ -85,7 +85,7 @@ gate.
 - avsync golden: analytical - `testsrc` 50 frames @ 25fps + `sine` 88200 samples @ 44100 Hz, tone bin
   `round(1000*8192/44100)=186`, both spanning exactly 2.0 s.
 
-The golden is exactly what host ffmpeg decodes; the carpet re-decodes (StarryOS ffmpeg on-target, the
+The golden is exactly what host ffmpeg decodes; the carpet re-decodes (Starry ffmpeg on-target, the
 same host at validation time) and asserts byte-exact (lossless) / PSNR+SSIM (lossy) / PTS-aligned == that
 golden.
 

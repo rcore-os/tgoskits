@@ -39,17 +39,31 @@ fn main() {
     let record = kexec::record().expect("expected a hot entry");
     assert_eq!(record.cmdline().unwrap(), "warm=arceos");
     assert!(record.reclaim_len > 0);
-    let pc = ax_hal::mem::virt_to_phys((main as *const () as usize).into());
+    let pc = ax_plat::mem::virt_to_phys((main as *const () as usize).into());
     assert!(
         record
             .image
             .contains(PhysicalRange::new(pc.as_usize() as u64, 1))
     );
-    let args = ax_hal::boot::bootargs().unwrap();
+    let args = ax_plat::boot::bootargs().unwrap();
     assert_eq!(args, "warm=arceos");
     prepare_next_handoff();
     std::println!("WARM_TARGET_OK ranges={}", record.reclaim_len);
     std::println!("HOST_CMDLINE: {args}");
     std::println!("Hello, world!");
     std::process::exit(0);
+}
+
+// The receiver needs a high-half image even on RISC-V. Bind the platform
+// directly so its uspace layout is independent of the loader's TLS profile.
+axplat_dyn::default_platform!(Machine);
+
+#[axplat_dyn::primary_cpu]
+fn start(boot: arceos::PrimaryBoot) -> ! {
+    arceos::Kernel::<Machine>::new(boot).run(main)
+}
+
+#[axplat_dyn::secondary_cpu]
+fn start_secondary(boot: arceos::SecondaryBoot) -> ! {
+    arceos::Kernel::<Machine>::start_secondary(boot)
 }

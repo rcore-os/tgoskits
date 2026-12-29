@@ -1,8 +1,8 @@
-# StarryOS BusyBox 兼容性测试报告
+# Starry BusyBox 兼容性测试报告
 
 ## 1. 概述
 
-本报告记录 StarryOS BusyBox 兼容性测试用例的当前结构、判定逻辑、本次新增覆盖项以及验证结果。
+本报告记录 Starry BusyBox 兼容性测试用例的当前结构、判定逻辑、本次新增覆盖项以及验证结果。
 
 BusyBox 测试位于：
 
@@ -10,7 +10,7 @@ BusyBox 测试位于：
 apps/starry/qemu/busybox
 ```
 
-该用例通过 StarryOS QEMU 测试框架启动 Alpine rootfs，进入 guest 后执行：
+该用例通过 Starry QEMU 测试框架启动 Alpine rootfs，进入 guest 后执行：
 
 ```text
 /usr/bin/busybox-tests.sh
@@ -58,7 +58,7 @@ apps/starry/qemu/busybox/
 - `sh/busybox-tests.sh` 是注入 guest rootfs 后执行的 BusyBox 测试脚本；
 - `qemu-smp1` 是构建 wrapper，复用上层 `build-*.toml`，以单核 QEMU 环境运行该 normal case。
 
-该 case 使用 StarryOS test-suit 的 shell asset pipeline。测试运行前，框架会把 `sh/busybox-tests.sh` 注入 rootfs 的：
+该 case 使用 Starry tests/system 的 shell asset pipeline。测试运行前，框架会把 `sh/busybox-tests.sh` 注入 rootfs 的：
 
 ```text
 /usr/bin/busybox-tests.sh
@@ -138,7 +138,7 @@ _m1="Test"; _m2="run"; _m3="completed"; echo "$_m1 $_m2 $_m3"
 - 对可能阻塞的命令加 `timeout`；
 - 对字节级输出使用 `od` 后精确比较；
 - 不使用过宽的 `grep` 条件造成误判；
-- 失败时打印命令原始输出，便于定位 StarryOS syscall、fs 或 shell 行为问题。
+- 失败时打印命令原始输出，便于定位 Starry syscall、fs 或 shell 行为问题。
 
 ## 5. 本次新增测试项
 
@@ -235,7 +235,7 @@ busybox realpath /tmp/bb_sem_real/./d/..//d
 /tmp/bb_sem_real/d
 ```
 
-该测试对 StarryOS path resolution 尤其重要。大量用户态脚本会生成包含 `.`、`..` 或重复分隔符的路径。
+该测试对 Starry path resolution 尤其重要。大量用户态脚本会生成包含 `.`、`..` 或重复分隔符的路径。
 
 ### 5.6 busybox_stat_mode_size
 
@@ -382,9 +382,9 @@ busybox sh -c 'export BB_SEM_ENV=ok; cd /tmp && [ "$BB_SEM_ENV:$PWD" = "ok:/tmp"
 
 该测试对后续移植 shell 脚本、configure 脚本和包管理脚本很关键。
 
-## 6. 涉及的 StarryOS 行为
+## 6. 涉及的 Starry 行为
 
-这批 BusyBox 测试虽然位于用户态 applet 层，但实际会间接覆盖多类 StarryOS 内核和文件系统行为：
+这批 BusyBox 测试虽然位于用户态 applet 层，但实际会间接覆盖多类 Starry 内核和文件系统行为：
 
 - `open` / `read` / `write`；
 - `mkdir` / `unlink` / `rmdir`；
@@ -396,7 +396,7 @@ busybox sh -c 'export BB_SEM_ENV=ok; cd /tmp && [ "$BB_SEM_ENV:$PWD" = "ok:/tmp"
 - shell 环境变量和当前工作目录；
 - tmpfs 或 rootfs overlay 中的临时文件读写。
 
-本次新增测试没有暴露新的 StarryOS bug，因此没有修改内核、VFS 或 syscall 代码。
+本次新增测试没有暴露新的 Starry bug，因此没有修改内核、VFS 或 syscall 代码。
 
 ## 7. 验证过程
 
@@ -473,11 +473,11 @@ git diff --check
 
 ### 7.4 clippy 验证
 
-按照仓库要求，运行了 StarryOS 包 clippy：
+按照仓库要求，运行了 Starry 包 clippy：
 
 ```bash
 docker run --rm -v "$PWD":/work -w /work b7c4600e825d \
-  bash -lc 'cargo xtask clippy --package starryos'
+  bash -lc 'cargo xtask clippy --package starry'
 ```
 
 结果：
@@ -506,4 +506,4 @@ all clippy checks passed
 - 为已有宽松测试补充更严格的语义断言；
 - 增加 applet coverage summary，自动对比 `busybox --list` 与测试项；
 - 在 aarch64、loongarch64、x86_64 上分别运行 BusyBox case 后再声明多架构通过；
-- 对新增失败项优先定位真实 StarryOS syscall、VFS、tmpfs 或 exec/wait 行为，而不是降低测试有效性。
+- 对新增失败项优先定位真实 Starry syscall、VFS、tmpfs 或 exec/wait 行为，而不是降低测试有效性。

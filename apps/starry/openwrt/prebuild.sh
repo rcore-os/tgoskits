@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# prebuild.sh - provision the StarryOS OpenWrt-userland carpet (uci + opkg).
+# prebuild.sh - provision the Starry OpenWrt-userland carpet (uci + opkg).
 #
 # uci (Unified Configuration Interface) and opkg (the .ipk package manager) are the two
 # signature OpenWrt userland tools. Neither is packaged by Alpine, so - unlike the apk-based
 # apps - this app CROSS-COMPILES them from the OpenWrt upstream C source IN-PREBUILD, exactly
 # the way the language apps cross-build their native bits: the per-arch musl cross-toolchain is
-# supplied out-of-band (StarryOS .starry-env.sh PATH), the sources are pinned to immutable
+# supplied out-of-band (Starry .starry-env.sh PATH), the sources are pinned to immutable
 # commits (reproducible - no drifting HEAD, no committed binaries), and only the resulting
 # static-musl binaries are staged into the overlay. QEMU then needs no guest network.
 #

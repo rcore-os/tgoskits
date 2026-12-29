@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Python core-language correctness test running inside StarryOS.
+"""Python core-language correctness test running inside Starry.
 
 Companion to the python-hello smoke: this exercises the broad Python *language*
 surface with EXACT assertions -- data model, OOP, generators, coroutines/async,
@@ -38,8 +38,8 @@ chk("float_round", round(2.5) == 2 and round(3.5) == 4)  # banker's rounding
 chk("complex", (complex(1, 2) * complex(3, 4)) == complex(-5, 10))
 
 # --- strings / f-strings / bytes ---
-s = "StarryOS"
-chk("str_slice", s[::-1] == "SOyrratS" and s[2:5] == "arr" and s.lower() == "starryos")
+s = "Starry"
+chk("str_slice", s[::-1] == "SOyrratS" and s[2:5] == "arr" and s.lower() == "starry")
 chk("str_methods", " a,b,c ".strip().split(",") == ["a", "b", "c"] and "x".join("123") == "1x2x3")
 v, w = 42, 3.14159
 chk("fstring", f"{v:#06x}|{w:.2f}|{v=}" == "0x002a|3.14|v=42")

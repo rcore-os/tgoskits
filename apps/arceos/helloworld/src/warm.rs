@@ -7,6 +7,7 @@
 use core::num::NonZeroUsize;
 
 use ax_alloc::{OwnedPages, PageRequest, PageSegment, UsageKind};
+use ax_plat::boot::PhysicalRange as ExecutionRange;
 use someboot::{
     boot_resources::PhysicalRange,
     kernel_image::{Architecture, probe_layout},
@@ -53,13 +54,11 @@ fn range(pages: &OwnedPages) -> PhysicalRange {
 
 fn clean_cache(pages: &OwnedPages) {
     let segment = segment(pages);
-    let bytes = ax_hal::cpu::cache::CacheRange::new(
-        segment.virtual_start,
-        segment.page_count.get() * PAGE_SIZE,
-    )
-    .unwrap();
+    let bytes =
+        ax_cpu::cache::CacheRange::new(segment.virtual_start, segment.page_count.get() * PAGE_SIZE)
+            .unwrap();
     // SAFETY: the allocation is exclusively owned until the target takes over.
-    unsafe { ax_hal::cpu::cache::clean_dcache_range_to_pou(bytes) };
+    unsafe { ax_cpu::cache::clean_dcache_range_to_pou(bytes) };
 }
 
 fn allocate(count: usize, alignment: usize) -> OwnedPages {
@@ -74,7 +73,7 @@ fn allocate(count: usize, alignment: usize) -> OwnedPages {
 }
 
 pub(super) fn run() {
-    assert_eq!(ax_hal::cpu_num(), 1, "warm loader requires one CPU");
+    assert_eq!(ax_plat::power::cpu_num(), 1, "warm loader requires one CPU");
     let elf: &[u8] = include_bytes!(env!("WARM_ELF"));
     #[cfg(target_arch = "aarch64")]
     let arch = Architecture::Aarch64;
@@ -134,14 +133,18 @@ pub(super) fn run() {
         ax_runtime::handoff::enter(move |mut snapshot| {
             let old = kexec::current_image_range();
             snapshot
-                .protect(PhysicalRange::new(old.start as u64, old.len() as u64))
+                .protect(ExecutionRange::new(old.start as u64, old.len() as u64))
                 .expect("snapshot image");
-            snapshot.protect(stub).expect("snapshot trampoline");
-            snapshot.protect(slot).expect("snapshot window");
+            snapshot
+                .protect(ExecutionRange::new(stub.start, stub.len))
+                .expect("snapshot trampoline");
+            snapshot
+                .protect(ExecutionRange::new(slot.start, slot.len))
+                .expect("snapshot window");
             table
                 .visit_table_frames(|addr, len| {
                     snapshot
-                        .protect(PhysicalRange::new(addr.as_usize() as u64, len as u64))
+                        .protect(ExecutionRange::new(addr.as_usize() as u64, len as u64))
                         .map_err(|_| ())
                 })
                 .expect("snapshot private page table");
@@ -149,14 +152,19 @@ pub(super) fn run() {
             identity
                 .visit_table_frames(|addr, len| {
                     snapshot
-                        .protect(PhysicalRange::new(addr.as_usize() as u64, len as u64))
+                        .protect(ExecutionRange::new(addr.as_usize() as u64, len as u64))
                         .map_err(|_| ())
                 })
                 .expect("snapshot identity page table");
 
-            record
-                .seal_memory_map(snapshot.ranges())
-                .expect("seal memory map");
+            let mut ranges = [PhysicalRange::new(0, 0); kexec::MAX_RECLAIM_RANGES];
+            let retired = ranges
+                .get_mut(..snapshot.ranges().len())
+                .expect("too many retired ranges");
+            for (dest, source) in retired.iter_mut().zip(snapshot.ranges()) {
+                *dest = PhysicalRange::new(source.start, source.len);
+            }
+            record.seal_memory_map(retired).expect("seal memory map");
             record
                 .encode(pages_mut(&mut window))
                 .expect("encode record");
@@ -164,15 +172,15 @@ pub(super) fn run() {
             clean_cache(&image.pages);
             clean_cache(&window);
             clean_cache(&jump);
-            ax_hal::cpu::cache::flush_icache_all();
+            ax_cpu::cache::flush_icache_all();
 
             // SAFETY: the terminal root retains this task and all code until
             // the copied trampoline disables translation and enters the target.
             table.install();
             #[cfg(target_arch = "aarch64")]
             {
-                ax_hal::cpu::mmu::write_user_page_table(identity.root());
-                ax_hal::cpu::mmu::flush_tlb(None);
+                ax_cpu::mmu::write_user_page_table(identity.root());
+                ax_cpu::mmu::flush_tlb(None);
                 let branch: extern "C" fn(usize, usize) -> ! =
                     core::mem::transmute(stub_paddr.as_usize());
                 branch(record.entry as usize, slot.start as usize);

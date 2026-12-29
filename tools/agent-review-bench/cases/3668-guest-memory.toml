@@ -1,0 +1,21 @@
+id = "3668-guest-memory"
+pr = 3668
+title = "客户机内存授权与撤权"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "33ced40b9ea583e6cd0d5a41df5f35991d4f70d6"
+head = "cb5f79dca6dd3f20f190a2df17274611ace89a42"
+source = "https://github.com/rcore-os/tgoskits/pull/3668#pullrequestreview-6525256697"
+
+[[expected]]
+id = "guest-npt-attributes"
+path = "os/StarryOS/kernel/src/virt/memory.rs"
+line = 85
+severity = "major"
+description = "普通客户机 RAM 的映射没有传递 MappingFlags::USER，NPT 据此缺少 U/S，宿主用户页验证无法代替二级页表属性，客户机访问可能失败。"
+
+[[expected]]
+id = "lost-exit-notification"
+path = "os/StarryOS/kernel/src/mm/aspace/lifecycle/secondary.rs"
+line = 76
+severity = "major"
+description = "退出请求在发送通知前进入 EXITING。首次跨核通知失败只打日志，同一轮再次请求已取不到通知目标，可能无法唤出客户机或使撤权者一直等待。"

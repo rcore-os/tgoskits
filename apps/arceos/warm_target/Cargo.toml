@@ -6,8 +6,9 @@ publish = false
 
 [dependencies]
 ax-alloc.workspace = true
-ax-hal.workspace = true
-ax-runtime = { workspace = true, features = ["uspace", "smp"] }
+arceos = { workspace = true, features = ["smp", "paging"] }
+axplat-dyn = { workspace = true, features = ["smp", "uspace"] }
+ax-plat.workspace = true
 ax-std = { workspace = true, features = ["alloc", "uspace"] }
 someboot = { workspace = true, features = ["boot-resources"] }
 

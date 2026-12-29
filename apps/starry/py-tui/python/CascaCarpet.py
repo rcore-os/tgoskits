@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # CascaCarpet.py — industrial, exact-assertion carpet for the `casca` TUI framework running
-# headless on musl-native CPython3 (StarryOS, 4 arches).
+# headless on musl-native CPython3 (Starry, 4 arches).
 #
 # casca is a fully synchronous, dependency-free TUI framework. Every widget lays itself out via
 # calculate_layout(w, h) and paints via render(app)->draw_text(x, y, text); every interactive

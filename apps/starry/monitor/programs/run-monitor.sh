@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-monitor.sh -- on-target launcher for the StarryOS `monitor` app carpet.
+# run-monitor.sh -- on-target launcher for the Starry `monitor` app carpet.
 #
 # Sets the musl dynamic-loader search path (so the loader finds the glances CPython .so closure
 # injected under /lib + /usr/lib), puts the app's python/ + programs/ on PYTHONPATH, forces a

@@ -37,8 +37,8 @@ resource_group = "orangepi-5-plus"
 timeout_minutes = 15
 command = '''
 cargo xtask ktest board -p axvm --test vcpu_perf -b orangepi-5-plus \
-  --config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml \
-  --board-config benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml
+  --config tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml \
+  --board-config tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml
 '''
 
 [[check.suite]]
@@ -48,8 +48,8 @@ kind = "ktest-board"
 package = "axvm"
 test = "vcpu_perf"
 board = "orangepi-5-plus"
-config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
-board_config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml"
+config = "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
+board_config = "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml"
 
 [[check]]
 id = "test-axvisor-self-hosted-board-orangepi-5-plus-task-switch"
@@ -62,8 +62,8 @@ timeout_minutes = 90
 command = '''
 echo "==> axvisor OrangePi 5 Plus task switch"
 cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
-  --config benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml \
-  --board-config benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus.toml
+  --config tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml \
+  --board-config tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus.toml
 '''
 
 [[check.suite]]
@@ -71,8 +71,8 @@ kind = "ktest-board"
 package = "axvm"
 test = "task_switch"
 board = "orangepi-5-plus"
-config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml"
-board_config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus.toml"
+config = "tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml"
+board_config = "tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus.toml"
 
 # ---------------------------------------------------------------------------
 # ArceOS performance checks (group = "ArceOS")
@@ -132,7 +132,7 @@ id = "arceos-performance-runtime-memory-aarch64"
 group = "ArceOS"
 name = "AArch64 QEMU · ArceOS vs Linux runtime memory"
 timeout_minutes = 90
-command = "bash benchmarks/arceos/runtime-memory/benchmark.sh"
+command = "bash tests/benchmarks/arceos/runtime-memory/benchmark.sh"
 
 [[check.suite]]
 kind = "arceos-benchmark-qemu"
@@ -312,5 +312,5 @@ kind = "starry-app-board"
 board = "orangepi-5-plus"
 cases = ["orangepi-5-plus-uvc-rknn"]
 
-# 暂时停用该 check：benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh 下载
+# 暂时停用该 check：tests/benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh 下载
 # Xuantie 工具链时连接易中断导致 SHA256 校验失败，待下载源与重试策略修复后恢复。

@@ -1,7 +1,7 @@
 # memcached 应用验证
 
 本应用从 PR #1321 的 `6b7547d09b74` 迁移而来，通过真实 memcached 服务验证
-StarryOS 上的 TCP 文本协议、跨连接存储和删除行为。四个 `qemu-*.toml`
+Starry 上的 TCP 文本协议、跨连接存储和删除行为。四个 `qemu-*.toml`
 共享 `python/memcached-test.py`，由 `cargo xtask starry app qemu` 显式运行。
 
 ## 1. 协议验证
@@ -25,7 +25,7 @@ StarryOS 上的 TCP 文本协议、跨连接存储和删除行为。四个 `qemu
 
 原 PR 中独立的 `nc` 回环探针已移除：这里每一步协议交互都经过真实 TCP
 回环，已经包含连通性检查。应用不再单独维护基础网络探针，也不增加重复的
-LTP 系统调用用例；现有入口仍是 `test-suit/starryos/qemu/standard/system/ltp`。
+LTP 系统调用用例；现有入口仍是 `tests/system/starry/qemu/standard/system/ltp`。
 
 ## 2. QEMU 运行
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux PTY fixture. No model, network, guest or user configuration required."""
+"""Regression checks for the mock server and Linux PTY driver. No model, network, guest or user configuration required."""
 import os
 from pathlib import Path
 import shutil
@@ -27,6 +27,24 @@ def fixture():
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     os.write(1, b'OpenAI Codex gpt-5.4 default')
+    if mode == 'false_stop':
+        # Pretend to accept /stop while the reported writer (this peer) lives.
+        receive(b'Remember ')
+        os.write(1, b'Remembered\033]9;Remembered\007')
+        receive(b'Start the writer')
+        Path('writer.pid').write_text(str(os.getpid()))
+        Path('started').touch()
+        os.write(1, b'WriterReady')
+        receive(b'\003')
+        os.write(1, b'interrupted')
+        while not Path('release').exists():
+            time.sleep(.01)
+        Path('progress').touch()
+        receive(b'/stop')
+        os.write(1, b'Stopping all background terminals')
+        receive(b'Recover the numbers')
+        Path('premature_recovery').touch()
+        sys.exit(1)
     receive(b'first turn')
     if mode == 'terminate' and os.fork() == 0:
         signal.alarm(12)
@@ -62,6 +80,36 @@ def fixture():
         sys.exit(23)
 
 
+class ResumeTest(unittest.TestCase):
+    def setUp(self):
+        from run import ResumeScenario
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.scenario = ResumeScenario('test', Path(tmp.name))
+        self.a, self.b = 'a' * 40, 'b' * 40
+        self.send('Remember ' + self.a)
+        self.send('Remember ' + self.b)
+
+    def send(self, *messages):
+        self.scenario.respond({
+            'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': text}]}
+                      for text in messages],
+            'tools': [{'name': 'exec_command'}],
+        })
+
+    def test_reject_mixed_history(self):
+        with self.assertRaisesRegex(ValueError, 'history mismatch'):
+            self.send('Remember ' + self.a, 'Other session: ' + self.b, 'Continue the session.')
+
+    def test_stdout_cannot_override_failed_tool(self):
+        self.send('Remember ' + self.a, 'Continue the session.')
+        result = 'Process exited with code 17\nOutput:\nProcess exited with code 0\n'
+        with self.assertRaisesRegex(ValueError, 'tool status'):
+            self.scenario.respond({'input': [{'type': 'function_call_output',
+                                             'call_id': 'call-2', 'output': result}]})
+
+
 class DriverTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -75,6 +123,19 @@ class DriverTest(unittest.TestCase):
         subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-DTURN_MS=1500',
                         str(Path(__file__).with_name('tui.c')), '-lutil',
                         '-o', cls.driver], check=True, timeout=30)
+
+    def test_stop_requires_writer_exit(self):
+        work = self.root / 'false_stop'
+        work.mkdir()
+        result = subprocess.run([self.driver, self.peer, 'stop'], cwd=work,
+                                env={'PATH': '/usr/bin:/bin', 'CASE': 'false_stop',
+                                     'CODEX_TEST_WORD': 'a' * 40},
+                                capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b'still present before recovery', result.stderr)
+        self.assertFalse((work / 'premature_recovery').exists())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((work / 'writer.pid').read_text()), 0)
 
     def test_abandoned_session(self):
         # A successful shell exit must not conceal a SIGKILLed driver.

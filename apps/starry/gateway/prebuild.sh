@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prebuild.sh -- provision the StarryOS `gateway` app overlay: angie 1.11.5 (an nginx-compatible
+# prebuild.sh -- provision the Starry `gateway` app overlay: angie 1.11.5 (an nginx-compatible
 # HTTP server / reverse-proxy fork) plus the gateway carpet configs + on-target driver.
 #
 #   * x86_64 / aarch64: angie ships an official musl apk (download.angie.software, Alpine v3.23

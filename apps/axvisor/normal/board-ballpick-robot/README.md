@@ -15,12 +15,12 @@
 
 | 场景 | 验证内容 | 操作说明 |
 | --- | --- | --- |
-| `kernel-types` | openEuler Embedded、Ubuntu、Zephyr、StarryOS 和 ArceOS 的功能检查，以及 cyclictest、LMBench 和 IOZone 测量 | [客户机检查](kernel-types/README.md) |
+| `kernel-types` | openEuler Embedded、Ubuntu、Zephyr、Starry 和 ArceOS 的功能检查，以及 cyclictest、LMBench 和 IOZone 测量 | [客户机检查](kernel-types/README.md) |
 | RK3588 芯片适配 | AxVisor 与 Ubuntu 客户机启动，内核、设备树和 CPU 信息查询 | [芯片适配测试](kernel-types/linux/functional/README.md#21-瑞芯微-rk3588-芯片适配测试) |
 | `pci-network` | Linux 直通 PCIe 网卡、驱动、DHCP 和 ping | [物理网络](pci-network/README.md) |
 | `virtio-net-peer` | 128 台 ArceOS 的虚拟网络及同次启动下的移除验证 | [虚拟网络](virtio-net-peer/README.md) |
-| `robot-real-starry-zephyr` | StarryOS 感知与 Zephyr 控制端协作 | [AKA 联调](robot-real-starry-zephyr/README.md) |
-| `robot-real-linux`、`robot-real-starry` | 单个客户机通过 USB 运行摄像头、NPU 与完整捡球程序 | [Linux 机器人检查](robot-real-linux/README.md)、[StarryOS 机器人检查](robot-real-starry/README.md) |
+| `robot-real-starry-zephyr` | Starry 感知与 Zephyr 控制端协作 | [AKA 联调](robot-real-starry-zephyr/README.md) |
+| `robot-real-linux`、`robot-real-starry` | 单个客户机通过 USB 运行摄像头、NPU 与完整捡球程序 | [Linux 机器人检查](robot-real-linux/README.md)、[Starry 机器人检查](robot-real-starry/README.md) |
 | `linux-guest-checks` | 检查直通 Ubuntu 的 RKNPU 驱动、NPU 设备信息、YOLOv8 图片推理和 Linux 基础功能 | [启动与检查](linux-guest-checks/README.md)、[推理包构建与部署](linux-guest-checks/rknn-yolov8-image/README.md#编译运行包) |
 | `four-vm-test` | openEuler Embedded、Linux、Zephyr、ArceOS 同次启动下的功能和并发性能检查 | [四客户机交互检查](four-vm-test/README.md) |
 
@@ -33,7 +33,7 @@
 | 场景 | 工作量 | 正式入口 |
 | --- | --- | --- |
 | [ivshmem](ivshmem/README.md) | Ubuntu 从既有 VirtIO 根盘启动，手动开始与 Zephyr 的四档共享内存往返测试 | `cargo xtask axvisor board`，由用例交互配置启动 |
-| [Orange Pi 5 Plus ivshmem 传输基准](../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Linux 发起、Zephyr 回显，四档各 100 次整块往返并全量核验 | `cargo xtask axvisor test board --board orangepi-5-plus --test-case ivshmem-benchmark` |
+| [Orange Pi 5 Plus ivshmem 传输基准](../../../../tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Linux 发起、Zephyr 回显，四档各 100 次整块往返并全量核验 | `cargo xtask axvisor test board --board orangepi-5-plus --test-case ivshmem-benchmark` |
 | [task-switch](task-switch/README.md) | Zephyr 两个线程交替执行，10 组各 1 亿次切换 | 进入 Zephyr Shell 执行 `run_task_switch` |
 
 `task-switch` 通过 `ktest board` 启动专用板测程序，由测试程序设置宿主 vCPU 的 FIFO 策略，并提供人工 Shell 和自动执行入口。
@@ -76,7 +76,7 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot --list \
 
 ### 镜像与文件系统
 
-各应用的 `vm_configs` 决定打包的客户机描述；`/guest` 绝对路径由板卡 AxVisor 宿主读取。Linux 和 StarryOS 常用的独立磁盘分别是 `rootfs-aarch64-orangepi-jammy-0.img` 和 `-1.img`。部署时先备份原文件，再配套替换内核、DTB 和 rootfs，执行 `sync` 后释放原生 Linux 会话。
+各应用的 `vm_configs` 决定打包的客户机描述；`/guest` 绝对路径由板卡 AxVisor 宿主读取。Linux 和 Starry 常用的独立磁盘分别是 `rootfs-aarch64-orangepi-jammy-0.img` 和 `-1.img`。部署时先备份原文件，再配套替换内核、DTB 和 rootfs，执行 `sync` 后释放原生 Linux 会话。
 
 `linux-guest-checks` 使用 `/guest/linux/orangepi-5-plus`、板卡原生 Ubuntu 根分区和 `/guest/axvisor/npu/` 下的推理包。ArceOS 功能用例使用板端预置的 `/guest/arceos/arceos-vm-shell.bin`。ArceOS 网络客户机由本仓库构建。Zephyr 任务切换使用板端预置的 `/guest/zephyr/task-switch/`。openEuler Embedded 使用官方内核和独立根盘，详见[镜像准备](kernel-types/README.md#openeuler-embedded-镜像)。其他发布资源和工具由 tgosimages 提供。
 
@@ -90,13 +90,13 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot --list \
 
 ### 退出与记录
 
-`Ctrl+X` 后按 `h` 返回 AxVisor，`Ctrl+A` 后按 `x` 结束串口会话。Linux、StarryOS 的文件写入完成后先执行 `sync`；涉及直通设备的场景按应用说明执行关机或板级复位，不用 VM 重置替代设备回收。
+`Ctrl+X` 后按 `h` 返回 AxVisor，`Ctrl+A` 后按 `x` 结束串口会话。Linux、Starry 的文件写入完成后先执行 `sync`；涉及直通设备的场景按应用说明执行关机或板级复位，不用 VM 重置替代设备回收。
 
 记录源码版本、发布版本、内核与 DTB 摘要、磁盘来源、运行命令及日志。历史通过记录不能替代修改后的实测；启动停滞、退出失败和未完成的阶段应独立记录。
 
 ### 板卡复核入口
 
-从仓库根目录使用仓库内的 StarryOS 交互配置启动宿主，直接指定配置路径和板卡连接参数。该配置启动 VM1，测试命令由测试者手动输入。
+从仓库根目录使用仓库内的 Starry 交互配置启动宿主，直接指定配置路径和板卡连接参数。该配置启动 VM1，测试命令由测试者手动输入。
 
 ```bash
 cargo xtask axvisor board \
@@ -112,6 +112,6 @@ vm list
 vm console 1
 ```
 
-进入 StarryOS 客户机的 Shell 后，按 [StarryOS 功能测试](kernel-types/README.md#starryos-功能测试) 依次检查系统信息、文件读写和网络。
+进入 Starry 客户机的 Shell 后，按 [Starry 功能测试](kernel-types/README.md#starry-功能测试) 依次检查系统信息、文件读写和网络。
 
 通过后按 Ctrl+X、h 返回宿主，执行 `vm reset 1`。确认 VM1 恢复为 `running` 后再次进入串口并重复三项检查，共复位三轮。

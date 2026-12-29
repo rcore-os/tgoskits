@@ -1,6 +1,6 @@
 # pip + uv 离线测试 (4-arch)
 
-在 StarryOS 的 Alpine musl 根文件系统中，使用 `apk add python3` 提供的解释器验证 Python 包管理器 **pip 26.1.2** 与 **uv 0.11.19** 的常用操作。覆盖 x86_64 / aarch64 / riscv64 / loongarch64 四个架构：stages 1–17 使用本地 wheel 和本地 uv 二进制离线运行，stages 18–20 通过 QEMU 用户网络从宿主本地 wheel 索引下载，不访问外网。
+在 Starry 的 Alpine musl 根文件系统中，使用 `apk add python3` 提供的解释器验证 Python 包管理器 **pip 26.1.2** 与 **uv 0.11.19** 的常用操作。覆盖 x86_64 / aarch64 / riscv64 / loongarch64 四个架构：stages 1–17 使用本地 wheel 和本地 uv 二进制离线运行，stages 18–20 通过 QEMU 用户网络从宿主本地 wheel 索引下载，不访问外网。
 
 ## 测试内容
 
@@ -55,7 +55,7 @@ cargo xtask starry app qemu -t pip-uv --arch x86_64
 | `PIPUV_DOWNLOAD_DIR` | `$HOME/rcore/download/pip-uv` | per-arch uv tarball/apk 和 loongarch64 libbz2 apk |
 | `PIPUV_WHEELS_DIR` | `$HOME/rcore/pipuv-work/offline-wheels` | pip 与离线 build-backend wheels |
 | `PIPUV_APK_MIRROR` | 空 | 本应用单独的 Alpine 镜像基地址（不含 `/v3.24` 前缀），优先级最高 |
-| `STARRY_APK_MIRROR` / `STARRY_APK_REGION` | 空 / `us` | 与 axbuild 共享的 apk 镜像配置（见 `scripts/axbuild/src/starry/apk.rs`）：`STARRY_APK_MIRROR` 直接指定基地址；`STARRY_APK_REGION` 支持 `china`/`cn`、`local`/`lan`、`us`/`usa`，非法值直接报错。重写 repositories 时保留基础镜像的 release 路径（如 `v3.23/main`），只替换镜像源前缀；显式 mirror/region 在文件中找不到可识别的未标记 `main` 条目时直接报错。loongarch64 的 uv/libbz2 下载与 `apk add python3` 走同一镜像，保证受限网络下行为一致；只有 uv/libbz2 的独立下载固定使用 Alpine v3.24 |
+| `STARRY_APK_MIRROR` / `STARRY_APK_REGION` | 空 / `us` | 与 axbuild 共享的 apk 镜像配置（见 `tools/axbuild/src/starry/apk.rs`）：`STARRY_APK_MIRROR` 直接指定基地址；`STARRY_APK_REGION` 支持 `china`/`cn`、`local`/`lan`、`us`/`usa`，非法值直接报错。重写 repositories 时保留基础镜像的 release 路径（如 `v3.23/main`），只替换镜像源前缀；显式 mirror/region 在文件中找不到可识别的未标记 `main` 条目时直接报错。loongarch64 的 uv/libbz2 下载与 `apk add python3` 走同一镜像，保证受限网络下行为一致；只有 uv/libbz2 的独立下载固定使用 Alpine v3.24 |
 
 校验（uv 静态二进制可在 host 直跑；loong 动态需在 rootfs 内验）：
 

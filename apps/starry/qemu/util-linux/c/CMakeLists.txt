@@ -11,7 +11,7 @@ target_compile_options(util-linux-test PRIVATE -Wall -Wextra -Werror)
 
 # Create a 4MB ext4 test image at build time using host mkfs.ext4.
 # This image is used at runtime for mount -t ext4 testing since
-# mkfs.ext4 does not work reliably on the StarryOS guest.
+# mkfs.ext4 does not work reliably on the Starry guest.
 # 4MB is sufficient for ext4 and avoids excessive memory use when the
 # kernel buffers the entire image in RAM.
 set(EXT4_TEST_IMG "${CMAKE_CURRENT_BINARY_DIR}/test-ext4.img")

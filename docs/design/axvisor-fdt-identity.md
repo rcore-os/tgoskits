@@ -1,6 +1,6 @@
 # Axvisor 宿主与客户机设备树身份
 
-本文定义宿主资源与客户机固件节点的对应规则。实现位于 `virtualization/axvm/src/boot/fdt/core/`，资源归属仍由既有设备图和 VM 配置决定；phandle 转换不新增资源分配权限。本次修改需要在合入前接受虚拟化领域设计审查。
+本文定义宿主资源与客户机固件节点的对应规则。实现位于 `components/virtualization/axvm/src/boot/fdt/core/`，资源归属仍由既有设备图和 VM 配置决定；phandle 转换不新增资源分配权限。本次修改需要在合入前接受虚拟化领域设计审查。
 
 以下带日期、提交号和 `--test-case smoke` 的命令是当时的验证记录，保留原样。当前仓库已迁移选择器：AArch64 的对应双客户机 shell/block 检查为 `qemu/aarch64/general/shell-and-block`，RISC-V 为 `qemu/riscv64/smoke/shell-and-block`；复验应使用这两个完整路径，旧命令不再是当前执行入口。
 

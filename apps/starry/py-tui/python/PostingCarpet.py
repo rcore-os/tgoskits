@@ -61,7 +61,7 @@ os.environ["POSTING_HEADING__HOSTNAME"] = "starry"
 # At mount posting starts three `@work` file watchers — watch_env_files / watch_collection_files /
 # watch_themes — each backed by `watchfiles.awatch`, which runs its Rust `notify` backend in a
 # dedicated AnyIO worker THREAD. On a normal host with inotify those threads sleep. On the emulated
-# StarryOS target there is NO inotify, so watchfiles' Rust backend cannot arm a kernel watch and its
+# Starry target there is NO inotify, so watchfiles' Rust backend cannot arm a kernel watch and its
 # thread spins (observed as 101% CPU), starving the Python event loop; the app's widget message
 # queues therefore NEVER fully drain, so textual's `Pilot._wait_for_screen()` waits forever and
 # eventually raises WaitForScreenTimeout — the app can never even become testable. Live file-watching
