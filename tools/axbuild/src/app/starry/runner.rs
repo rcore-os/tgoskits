@@ -125,12 +125,11 @@ impl Starry {
         result
     }
 
-    /// Runs one explicit Starry benchmark on Linux and optionally Starry.
+    /// Run one workload on the selected kernel with a fresh, disposable rootfs.
     pub async fn benchmark_qemu(
         &mut self,
         args: app::ArgsAppQemu,
-        mode: app::LinuxBaseline,
-        linux_kernel: Option<std::path::PathBuf>,
+        target: app::QemuBenchmark,
     ) -> anyhow::Result<()> {
         super::qemu::linux_qemu::validate_benchmark_args(&args)?;
         let apps = app::selected_apps(self.app.workspace_root(), &args, app::StarryAppKind::Qemu)?;
@@ -186,46 +185,41 @@ impl Starry {
             cleanup,
         } = prepared;
 
-        let rootfs_is_disposable = cleanup.owns_rootfs(&rootfs_path);
-        let compare = matches!(mode, app::LinuxBaseline::Compare);
-        let result: anyhow::Result<()> = async {
+        let os = match target {
+            app::QemuBenchmark::Starry => "starry",
+            app::QemuBenchmark::Linux { .. } => "linux",
+        };
+        let result = async {
+            app::print_benchmark_boundary("BEGIN", os, &app.name)?;
+            let app::QemuBenchmark::Linux { kernel } = target else {
+                return self.run_qemu_artifact(&request, cargo, qemu).await;
+            };
             anyhow::ensure!(
-                rootfs_is_disposable,
+                cleanup.owns_rootfs(&rootfs_path),
                 "Starry benchmark `{}` requires a disposable rootfs copy for the Linux init script",
                 app.name
             );
             super::qemu::linux_qemu::install_linux_init(&rootfs_path)?;
-
             let linux_kernel = super::qemu::linux_qemu::ensure_linux_kernel(
                 self.app.workspace_root(),
                 self.app.target_dir(),
                 &request.arch,
-                linux_kernel,
+                kernel,
             )
             .await?;
             let linux_qemu = super::qemu::linux_qemu::linux_benchmark_config(
                 &request.arch,
-                qemu.clone(),
+                qemu,
                 &rootfs_path,
                 &linux_kernel,
             )?;
-
-            app::print_benchmark_boundary("BEGIN", "linux", &app.name)?;
             self.app
                 .run_qemu_external_kernel(&cargo, &request.arch, linux_qemu)
-                .await?;
-            if !compare {
-                return Ok(());
-            }
-
-            app::print_benchmark_boundary("END", "linux", &app.name)?;
-            app::print_benchmark_boundary("BEGIN", "starry", &app.name)?;
-            self.run_qemu_artifact(&request, cargo, qemu).await
+                .await
         }
         .await;
         combine_benchmark_results(result, cleanup.finish())?;
-        app::print_benchmark_boundary("END", if compare { "starry" } else { "linux" }, &app.name)?;
-        Ok(())
+        app::print_benchmark_boundary("END", os, &app.name)
     }
 
     async fn prepare_app_qemu_context(
@@ -508,13 +502,13 @@ impl Starry {
         .await
     }
 
-    /// Run one explicit board benchmark on the default Linux baseline and, for
-    /// comparison mode, on StarryOS using the same physical board.
-    pub async fn benchmark_board(
+    async fn prepare_benchmark_board(
         &mut self,
-        args: app::ArgsAppBoard,
-        mode: app::LinuxBaseline,
-    ) -> anyhow::Result<()> {
+        args: &app::ArgsAppBoard,
+    ) -> anyhow::Result<(
+        PreparedBoardApp,
+        super::board_assets::AppBoardSessionUploads,
+    )> {
         let valid_case = args
             .test_case
             .strip_prefix("benchmark/")
@@ -536,37 +530,39 @@ impl Starry {
             );
         }
 
-        let PreparedBoardApp {
-            case,
-            request,
-            cargo,
-            board_config,
-            board_config_path,
-        } = self.prepare_board_app(&args).await?;
+        let prepared = self.prepare_board_app(args).await?;
+        let case = &prepared.case;
         anyhow::ensure!(
             case.name.starts_with("benchmark/") && case.name.len() > "benchmark/".len(),
             "benchmark board execution resolved unexpected case `{}`",
             case.name
         );
+        let assets = self
+            .prepare_board_app_assets(case, &prepared.board_config)
+            .await?;
+        let uploads = super::board_assets::app_board_session_uploads(
+            &prepared.board_config_path,
+            &prepared.board_config,
+            assets.as_ref(),
+        )?;
+        Ok((prepared, uploads))
+    }
 
+    /// Run only the default Linux workload and return the released board's ID.
+    pub async fn benchmark_linux_board(
+        &mut self,
+        args: app::ArgsAppBoard,
+    ) -> anyhow::Result<String> {
+        let (prepared, uploads) = self.prepare_benchmark_board(&args).await?;
+        let PreparedBoardApp {
+            case,
+            request,
+            board_config,
+            ..
+        } = prepared;
         let linux_script =
             super::board::benchmark_board_script(&board_config, &case.init_cmd, "linux")?;
         let cpu_budget = super::linux_stage::shared_cpu_budget(&request.runtime)?;
-        let session_assets = self.prepare_board_app_assets(&case, &board_config).await?;
-        let uploads = super::board_assets::app_board_session_uploads(
-            &board_config_path,
-            &board_config,
-            session_assets.as_ref(),
-        )?;
-        let starry_plan = match mode {
-            app::LinuxBaseline::Compare => Some(super::board::prepare_starry_benchmark_board(
-                &board_config,
-                &case.init_cmd,
-                &uploads.relative_paths,
-            )?),
-            app::LinuxBaseline::Only => None,
-        };
-
         app::print_benchmark_boundary("BEGIN", "linux", &case.name)?;
         let board_id = super::linux_stage::run_benchmark_linux(
             &args,
@@ -578,9 +574,28 @@ impl Starry {
         .await?;
         app::print_benchmark_boundary("END", "linux", &case.name)?;
 
-        let Some(starry_plan) = starry_plan else {
-            return Ok(());
-        };
+        Ok(board_id)
+    }
+
+    /// Run only StarryOS, optionally requiring the physical board used by Linux.
+    pub async fn benchmark_starry_board(
+        &mut self,
+        args: app::ArgsAppBoard,
+        board_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        let (prepared, uploads) = self.prepare_benchmark_board(&args).await?;
+        let PreparedBoardApp {
+            case,
+            request,
+            cargo,
+            board_config,
+            board_config_path,
+        } = prepared;
+        let starry_plan = super::board::prepare_starry_benchmark_board(
+            &board_config,
+            &case.init_cmd,
+            &uploads.relative_paths,
+        )?;
         let (staging_dir, staged_assets) = super::board_assets::stage_board_session_uploads(
             &uploads,
             &starry_plan.generated_uploads,
@@ -599,7 +614,7 @@ impl Starry {
                         server: args.server,
                         port: args.port,
                     },
-                    board_id: Some(board_id),
+                    board_id,
                 },
             )
             .await;

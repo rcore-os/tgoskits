@@ -258,14 +258,14 @@ cargo xtask agent-review-bench run --case <id> --agent codex --min-recall 100
 
 ### 4.7 性能基准
 
-`cargo xtask bench` 是所有性能测量的公开入口。它只接受显式单选的一个清单用例，按 `--os` 选择后端并沿用原性能清单的默认配置；`--list` 枚举可运行项，`--plan` 打印实际配置、执行器和配对顺序而不启动被测系统。
+`cargo xtask bench` 是所有性能测量的公开入口。它只接受显式单选的一个清单用例，按 `--os` 选择后端并沿用原性能清单的默认配置；`--list` 枚举可运行项，`--plan` 打印实际配置、执行器和实际运行的系统而不启动被测系统。
 
 ```bash
 cargo xtask bench --list
 cargo xtask bench --os arceos --test task
 cargo xtask bench --os starry --test block-io --plan
-cargo xtask bench --os starry --test block-io
 cargo xtask bench --os linux --test block-io
+cargo xtask bench --os starry --test block-io
 ```
 
 参数按运行目标生效，配置覆盖只能使用该条目已有的性能配置，板卡覆盖参数仅用于 Starry/Linux 的板卡项。
@@ -280,9 +280,9 @@ cargo xtask bench --os linux --test block-io
 | `--qemu-config <PATH>` | QEMU 项选择该条目已有的性能配置，ArceOS runtime-memory 不支持 |
 | `--board-config <PATH>` | Starry/Linux 板卡项选择该条目已有的性能配置 |
 | `--board-type <TYPE>` | 仅 Starry/Linux 板卡项覆盖物理板卡类型 |
-| `--linux-kernel <PATH>` | Starry QEMU 配对或 ArceOS runtime-memory 指定内核 |
+| `--linux-kernel <PATH>` | Linux QEMU 或 ArceOS runtime-memory 指定内核 |
 
-`--qemu-config` 与 `--board-config` 只能选择当前条目已有的性能配置；`sysbench` 的 `qemu-aarch64.toml` 短烟测以及 `uvc-rknn` 的 smoke、长跑配置仅供单端诊断，不能传给 `bench`。ArceOS `runtime-memory` 只允许 `--linux-kernel` 覆盖，该参数也适用于 Starry QEMU 配对。ArceOS 与 AxVisor 的板卡项固定使用清单默认配置，`bench` 不接受 `--board-config` 或 `--board-type`，也不支持 `--server`、`--port`。需要非默认板卡服务时使用对应 `starry app board`、`axvisor test board` 或 `ktest board` 单端诊断命令。ArceOS 提供 `task`、`component-load`、`component-call` 和 `runtime-memory`，AxVisor 提供 `ivshmem`、`vcpu-perf` 和 `task-switch`。Starry 的 QEMU 项为 `block-io`、`compile-sim`、`ltp-hackbench`、`ltp-netstress`、`wakeup-latency`、`sysbench`，板卡项为 `block-rw`、`network-throughput`、`uvc`、`uvc-rknn`，另有手工项 `aka00-tennis-yolo` 和 `sysbench-board`。`--os starry` 默认先在同配置、同硬件输入上运行真实 Linux，再运行 StarryOS；`--os linux` 只运行 Linux 端，不生成正式双端对比。
+`--qemu-config` 与 `--board-config` 只能选择当前条目已有的性能配置；`sysbench` 的 `qemu-aarch64.toml` 短烟测以及 `uvc-rknn` 的 smoke、长跑配置仅供单端诊断，不能传给 `bench`。ArceOS `runtime-memory` 只允许 `--linux-kernel` 覆盖，该参数也适用于 `--os linux` 的 QEMU 用例。ArceOS 与 AxVisor 的板卡项固定使用清单默认配置，`bench` 不接受 `--board-config` 或 `--board-type`，也不支持 `--server`、`--port`。需要非默认板卡服务时使用对应 `starry app board`、`axvisor test board` 或 `ktest board` 单端诊断命令。ArceOS 提供 `task`、`component-load`、`component-call` 和 `runtime-memory`，AxVisor 提供 `ivshmem`、`vcpu-perf` 和 `task-switch`。Starry 的 QEMU 项为 `block-io`、`compile-sim`、`ltp-hackbench`、`ltp-netstress`、`wakeup-latency`、`sysbench`，板卡项为 `block-rw`、`network-throughput`、`uvc`、`uvc-rknn`，另有手工项 `aka00-tennis-yolo` 和 `sysbench-board`。`--os linux` 和 `--os starry` 各自只运行一个系统。CI 在同一任务中按此顺序执行两条命令并打印对比表。
 
 AxVisor 的 `task-switch` 正式运行沿用同一个 `axvm` `task_switch` ktest、Orange Pi 5 Plus、固定 CPU `@0x400` 的单 vCPU、FIFO(80)、PMU、`rdtsc`、500,000 次 `spawn` 与 30 轮每轮 10,000,000 次切换，使用 `benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/{host.toml,run.toml,guest-builds.toml,guest-build.toml,vm.toml}` 的无 GPIO、无直通虚拟化客户机。它要求 `TASK_SWITCH_PROFILE=pmu` 且完整宿主 ktest 输出 `AXTEST_SUITE_OK`，正式历史指标为 `task-switch-pmu/avg_cycles/index-<n>`，与旧 GPIO 数据分离。原 root 直通和 `latency/` 仅保留为手工诊断，直通资源无法确认 DMA 停止会导致宿主销毁失败，guest 成功也不能视为正式有效测量，不能关闭清理门禁或把旧路径写成通过。
 

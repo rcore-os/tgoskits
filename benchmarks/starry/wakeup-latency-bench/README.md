@@ -50,12 +50,11 @@ futex 场景只把 `FUTEX_WAIT` 确实返回“已被唤醒”的样本计入分
 常规配对测量：
 
 ```bash
+cargo xtask bench --os linux --test wakeup-latency
 cargo xtask bench --os starry --test wakeup-latency
 ```
 
-`--os starry` 默认沿用基准清单中的 x86_64 QEMU 配置，先运行真实 Linux，再运行
-StarryOS；可用 `--linux-kernel PATH` 指定已准备的 Linux 内核，或用 `--arch`、
-`--qemu-config` 覆盖 QEMU 参数。`--os linux` 只运行 Linux 端，不能替代正式双端对照。
+两条命令各运行一个系统，默认使用清单中的 x86_64 QEMU 配置。使用 `--arch` 或 `--qemu-config` 时，两端应保持一致。只有 Linux 命令接受 `--linux-kernel PATH`。
 报告保留 Starry 端原始指标名，Linux 端同名指标使用 `linux/` 前缀并在同一 check 中并列展示。
 
 以下命令保留为 Starry 单端的底层诊断入口，排查周期 tick 是否掩盖调度进展缺陷时，可以把主动 CPU 的 scheduler tick 间隔临时拉长到 1 秒：

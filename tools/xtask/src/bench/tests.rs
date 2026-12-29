@@ -22,23 +22,18 @@ fn execute_plan(line: &str) -> BenchmarkPlan {
     }
 }
 
-fn qemu_parts(plan: &BenchmarkPlan) -> (&ArgsAppQemu, LinuxBaseline, &Option<PathBuf>) {
-    let BenchmarkBackend::StarryQemu {
-        args,
-        mode,
-        linux_kernel,
-    } = &plan.backend
-    else {
+fn qemu_parts(plan: &BenchmarkPlan) -> (&ArgsAppQemu, &QemuBenchmark) {
+    let BenchmarkBackend::StarryQemu { args, target } = &plan.backend else {
         panic!("expected a Starry QEMU backend");
     };
-    (args, *mode, linux_kernel)
+    (args, target)
 }
 
-fn board_parts(plan: &BenchmarkPlan) -> (&ArgsAppBoard, LinuxBaseline) {
-    let BenchmarkBackend::StarryBoard { args, mode } = &plan.backend else {
+fn board_args(plan: &BenchmarkPlan) -> &ArgsAppBoard {
+    let BenchmarkBackend::StarryBoard(args) = &plan.backend else {
         panic!("expected a Starry board backend");
     };
-    (args, *mode)
+    args
 }
 
 fn assert_arch_config(args: &ArgsAppQemu, arch: &str, config: Option<&Path>) {
@@ -63,7 +58,7 @@ fn assert_board(
 fn qemu_overrides_keep_compatible_configs_and_reject_conflicts() {
     let plan = execute_plan("--os starry --test compile-sim --arch x86_64");
     assert!(render_plan(&plan).contains("case=benchmarks/starry/qemu/compile-sim-bench"));
-    let (args, mode, linux_kernel) = qemu_parts(&plan);
+    let (args, target) = qemu_parts(&plan);
     assert_eq!(
         args.test_case.as_deref(),
         Some("benchmark/qemu/compile-sim-bench")
@@ -73,20 +68,21 @@ fn qemu_overrides_keep_compatible_configs_and_reject_conflicts() {
         "x86_64",
         Some(Path::new("qemu-x86_64-benchmark.toml")),
     );
-    assert_eq!(mode, LinuxBaseline::Compare);
-    assert!(linux_kernel.is_none());
+    assert_eq!(target, &QemuBenchmark::Starry);
+    assert!(render_plan(&plan).ends_with("runs=starry"));
 
     let plan = execute_plan("--os starry --test block-io --arch aarch64");
-    let (args, mode, linux_kernel) = qemu_parts(&plan);
+    let (args, target) = qemu_parts(&plan);
     assert_arch_config(args, "aarch64", None);
-    assert_eq!(mode, LinuxBaseline::Compare);
-    assert!(linux_kernel.is_none());
+    assert_eq!(target, &QemuBenchmark::Starry);
+    assert!(render_plan(&plan).ends_with("runs=starry"));
     assert!(render_plan(&plan).contains("qemu_config=qemu-aarch64.toml"));
 
     let plan = execute_plan("--os linux --test sysbench --qemu-config qemu-aarch64-matrix.toml");
-    let (args, mode, _) = qemu_parts(&plan);
+    let (args, target) = qemu_parts(&plan);
     assert_arch_config(args, "aarch64", Some(Path::new("qemu-aarch64-matrix.toml")));
-    assert_eq!(mode, LinuxBaseline::Only);
+    assert_eq!(target, &QemuBenchmark::Linux { kernel: None });
+    assert!(render_plan(&plan).ends_with("runs=linux"));
 
     for line in [
         "--os starry --test block-io --arch aarch64 --qemu-config qemu-x86_64.toml",
@@ -118,17 +114,17 @@ fn typed_backends_and_side_effect_policy_share_one_catalog() {
     assert_eq!(render_script_args(args), "board load --raw");
 
     let plan = execute_plan("--os starry --test block-rw");
-    let (args, mode) = board_parts(&plan);
+    let args = board_args(&plan);
     assert_board(
         args,
         "benchmark/block-rw-bench",
         Some(Path::new("board-orangepi-5-plus.toml")),
         Some("OrangePi-5-Plus"),
     );
-    assert_eq!(mode, LinuxBaseline::Compare);
+    assert!(render_plan(&plan).ends_with("runs=starry"));
 
     let plan = execute_plan("--os starry --test block-rw --board-type OrangePi-5-Plus");
-    let (args, _) = board_parts(&plan);
+    let args = board_args(&plan);
     assert_eq!(
         args.board_config.as_deref(),
         Some(Path::new("board-orangepi-5-plus.toml"))
@@ -136,14 +132,14 @@ fn typed_backends_and_side_effect_policy_share_one_catalog() {
 
     let plan =
         execute_plan("--os linux --test sysbench-board --board-config board-orangepi-5-plus.toml");
-    let (args, mode) = board_parts(&plan);
+    let args = board_args(&plan);
     assert_board(
         args,
         "benchmark/sysbench",
         Some(Path::new("board-orangepi-5-plus.toml")),
         None,
     );
-    assert_eq!(mode, LinuxBaseline::Only);
+    assert!(render_plan(&plan).ends_with("runs=linux"));
 
     let list = command("--list --os linux").expect("list should parse");
     assert!(matches!(
@@ -316,7 +312,8 @@ fn rejects_unknown_empty_inapplicable_and_escaping_options() {
         "--os starry --test block-rw --linux-kernel /tmp/linux",
         "--os starry --test block-io --qemu-config ../qemu.toml",
         "--os starry --test block-io --qemu-config /etc/qemu.toml",
-        "--os starry --test block-io --linux-kernel ../linux",
+        "--os linux --test block-io --linux-kernel ../linux",
+        "--os starry --test block-io --linux-kernel /tmp/linux",
         "--os starry --test block-io --arch mips",
         "--list --test block-io",
         "--list --arch x86_64",

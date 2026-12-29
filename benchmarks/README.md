@@ -30,7 +30,7 @@ ArceOS 直接启动测量程序。AxVisor 需要同时检查宿主的生命周�
 
 ## 2. Starry 和 Linux
 
-[Starry 用例](starry/) 的两端复用同一份负载。`--os starry` 先测 Linux 再测 Starry，`--os linux` 仅运行 Linux 端以诊断环境。
+[Starry 用例](starry/) 的两端复用同一份负载。`--os linux` 只运行 Linux，`--os starry` 只运行 StarryOS。CI 在同一任务中先后执行两条命令，按命令折叠日志，校验两端结果后在日志和任务摘要中打印性能对比表。
 
 ### 2.1 QEMU 负载
 
@@ -39,3 +39,16 @@ ArceOS 直接启动测量程序。AxVisor 需要同时检查宿主的生命周�
 ### 2.2 实体板负载
 
 [块设备读写](starry/block-rw-bench/)、[网络吞吐](starry/network-throughput/)、[UVC](starry/orangepi-5-plus-uvc/)、[UVC 与 RKNN](starry/orangepi-5-plus-uvc-rknn/) 和 [AKA 网球检测](starry/aka00-tennis-yolo/) 各自管理板端启动脚本和资源。`sysbench-board` 与 QEMU 共用 [sysbench](starry/sysbench/) 目录，按目标选取配置。
+
+手工比较实板性能时，在子 Shell 中为本次测量创建一个临时文件。Linux 成功后写入实际板卡编号，StarryOS 读取并申请同一块板。单独运行任何一端时无需设置 `TG_BENCH_BOARD_ID_FILE`。
+
+```bash
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  cargo xtask bench --os linux --test uvc
+  cargo xtask bench --os starry --test uvc
+)
+```

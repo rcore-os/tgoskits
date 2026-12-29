@@ -24,7 +24,7 @@ Starry 的固定内核构建单元使其命令围绕运行资产和扩展工作�
 
 默认 arch 是 `riscv64`。共享参数为 `--preset`、`--config`、`--arch`、`--target`、`--smp`、`--debug`；QEMU 额外接受 `--qemu-config`、`--rootfs` 和 `--rootfs-write-policy`。
 
-nightly 性能应用统一通过 `cargo xtask bench --os starry --test <name>` 运行；默认先在同配置、同一硬件输入上运行真实 Linux，再运行 StarryOS。`--os linux` 只排查 Linux 端，不产生正式对比。选项和配对规则见[基准验证](../../ci/testing/benchmarks)。
+nightly 对比在同一任务中先运行 `cargo xtask bench --os linux --test <name>`，再运行 `cargo xtask bench --os starry --test <name>`。每条命令只启动所选系统。选项和配对规则见[基准验证](../../ci/testing/benchmarks)。
 
 ## 2. 配置选择
 

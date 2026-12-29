@@ -328,9 +328,18 @@ sudo -E ./rknn_yolov8_bench \
 StarryOS 与 Linux 配对的板端 benchmark 使用统一入口：
 
 ```bash
-cargo xtask bench --os starry --test uvc-rknn \
-  --board-config configs/board-orangepi-5-plus-bench.toml \
-  --board-type OrangePi-5-Plus
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  cargo xtask bench --os linux --test uvc-rknn \
+    --board-config configs/board-orangepi-5-plus-bench.toml \
+    --board-type OrangePi-5-Plus
+  cargo xtask bench --os starry --test uvc-rknn \
+    --board-config configs/board-orangepi-5-plus-bench.toml \
+    --board-type OrangePi-5-Plus
+)
 ```
 
 统一入口不支持 `--server`、`--port`。如果开发板通过非默认共享服务租用，改用底层单端诊断命令 `cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc-rknn` 并追加对应服务和端口参数。

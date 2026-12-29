@@ -22,20 +22,39 @@ OrangePi 配置通过 `cmdline` 设置 `init=/bin/sh` 并建立 `root@starry:` �
 
 ### 2.1 启动命令
 
-OrangePi 可以直接运行；AKA 构建还需要 Wi-Fi 凭据，以便启动后取得地址。两者均由统一入口负责构建、会话文件上传、Linux 基线、Starry 运行和失败标记检查。Linux 端通过默认系统自动登录普通用户 shell，并核对 `uname` 与 `/proc/version`；不会自动提权，运行前必须具备网卡访问和工作目录写权限。两端使用同一块板卡、同一网卡和本次重新上传的资产，不复用旧程序。会话脚本需要网络下载本轮资产并使用 `sha256sum`、`mktemp`；离线板不得以旧持久化程序进入统一配对。
+OrangePi 可以直接运行；AKA 构建还需要 Wi-Fi 凭据，以便启动后取得地址。两条命令各自构建、上传会话文件，运行指定系统的负载并检查失败标记。Linux 端通过默认系统自动登录普通用户 shell，并核对 `uname` 与 `/proc/version`；不会自动提权，运行前必须具备网卡访问和工作目录写权限。两端使用同一块板卡、同一网卡和本次重新上传的资产，不复用旧程序。会话脚本需要网络下载本轮资产并使用 `sha256sum`、`mktemp`；离线板不得以旧持久化程序进入统一配对。
 
 ```bash
-cargo xtask bench --os starry --test network-throughput \
-  --board-config board-orangepi-5-plus.toml \
-  --board-type OrangePi-5-Plus
-
-STARRY_WIFI_SSID='<ssid>' STARRY_WIFI_PASSWORD='<password>' \
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  cargo xtask bench --os linux --test network-throughput \
+    --board-config board-orangepi-5-plus.toml \
+    --board-type OrangePi-5-Plus
   cargo xtask bench --os starry --test network-throughput \
-  --board-config board-aka-00-sg2002.toml \
-  --board-type AKA-00-SG2002
+    --board-config board-orangepi-5-plus.toml \
+    --board-type OrangePi-5-Plus
+)
+
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  STARRY_WIFI_SSID='<ssid>' STARRY_WIFI_PASSWORD='<password>' \
+    cargo xtask bench --os linux --test network-throughput \
+    --board-config board-aka-00-sg2002.toml \
+    --board-type AKA-00-SG2002
+  STARRY_WIFI_SSID='<ssid>' STARRY_WIFI_PASSWORD='<password>' \
+    cargo xtask bench --os starry --test network-throughput \
+    --board-config board-aka-00-sg2002.toml \
+    --board-type AKA-00-SG2002
+)
 ```
 
-`--os linux` 只运行 Linux 端以排查环境，不作为正式双端对比。需要绕过配对流程查看单端协议时，底层 `cargo xtask starry app board -t benchmark/network-throughput` 仍保留。
+对比时两端应使用相同配置。需要绕过配对流程查看单端协议时，底层 `cargo xtask starry app board -t benchmark/network-throughput` 仍保留。
 
 ### 2.2 测量档位
 

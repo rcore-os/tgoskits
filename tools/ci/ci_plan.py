@@ -648,19 +648,18 @@ def _validate_benchmark_command(check: dict[str, Any], location: str) -> None:
     if expected_os is None:
         raise PlanError(f"{location} has unsupported benchmark group '{group}'")
     command = check["command"].strip()
-    try:
-        tokens = shlex.split(command)
-    except ValueError as error:
-        raise PlanError(
-            f"{location} benchmark command is not valid shell words: {error}"
-        ) from error
-    prefix = ["cargo", "xtask", "bench", "--os", expected_os, "--test"]
-    if (
-        len(tokens) != 7
-        or tokens[:6] != prefix
-        or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", tokens[6]) is None
-        or command != shlex.join(tokens)
-    ):
+    test_name = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+    if expected_os == "starry":
+        if not re.fullmatch(
+            rf"cargo xtask bench --os linux --test ({test_name})\n"
+            r"cargo xtask bench --os starry --test \1",
+            command,
+        ):
+            raise PlanError(
+                f"{location} requires two canonical bench commands, "
+                "Linux then StarryOS with the same --test name"
+            )
+    elif not re.fullmatch(rf"cargo xtask bench --os {expected_os} --test {test_name}", command):
         raise PlanError(
             f"{location} command must be a single canonical "
             f"`cargo xtask bench --os {expected_os} --test <name>` invocation"

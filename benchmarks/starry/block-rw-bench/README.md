@@ -5,12 +5,23 @@ Starry board file-I/O benchmark with a Linux baseline and board-specific runtime
 Run a paired profile with its explicit board config, for example:
 
 ```bash
-cargo xtask bench --os starry --test block-rw \
-  --board-config board-orangepi-5-plus.toml \
-  --board-type OrangePi-5-Plus
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  cargo xtask bench --os linux --test block-rw \
+    --board-config board-orangepi-5-plus.toml \
+    --board-type OrangePi-5-Plus
+  cargo xtask bench --os starry --test block-rw \
+    --board-config board-orangepi-5-plus.toml \
+    --board-type OrangePi-5-Plus
+)
 ```
 
-`--os starry` runs the same helper and workload on the board's default Linux first, then boots StarryOS. Linux uses an auto-login ordinary user shell and verifies `uname` and `/proc/version`; it never elevates privileges. The board must already allow access to the target block device and writes in the working directory, `HOME` and `/` must be on the same root device, and each run must upload the current helper rather than reuse an old program. Both sides need network access to download current-session assets and require `sha256sum` and `mktemp`; an offline board must not reuse an old persistent helper for unified pairing. `--os linux` runs only Linux for preflight and is not a formal pair.
+两条命令通过临时文件传递板卡编号，在同一块板上分别运行 Linux 和 StarryOS。
+
+Linux uses an auto-login ordinary user shell and verifies `uname` and `/proc/version`; it never elevates privileges. The board must already allow access to the target block device and writes in the working directory, `HOME` and `/` must be on the same root device, and each run must upload the current helper rather than reuse an old program. Both sides need network access to download current-session assets and require `sha256sum` and `mktemp`; an offline board must not reuse an old persistent helper for unified pairing.
 
 For single-side protocol diagnostics, the underlying `cargo xtask starry app board -t benchmark/block-rw-bench ...` command remains available:
 
@@ -28,11 +39,8 @@ is unavailable. It does not call `ip` to guess readiness. If neither helper
 can execute successfully, the wrapper emits only the failure marker and
 cannot produce the benchmark success marker.
 
-Ordinary `starry app board --linux-stage` behavior is unchanged, but it is no
-longer the regular comparison path: unified `bench --os starry` handles the
-Linux-then-Starry lifecycle when the board's default Linux shell and uploaded
-assets are usable. It is manual diagnostics only and cannot pass an old staged
-program to unified pairing. For a board whose Starry image has no network
+`starry app board --linux-stage` 仅用于手工排查。配对测量需要两端分别上传本次生成的程序。
+For a board whose Starry image has no network
 driver, the diagnostic helper upload flow can still connect to the board's
 default Linux without first booting Starry:
 

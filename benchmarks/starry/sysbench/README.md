@@ -2,7 +2,7 @@
 
 这个条目同时提供 QEMU 功能验证和板卡测量。板卡测量在同一块 OrangePi-5-Plus 上先运行真实 Linux，再运行相同的 sysbench、动态库和测量工具到 StarryOS，并保留两端完整输出。它覆盖逐核绑核吞吐、内存首次接触、线程扩展、线程同步和顺序写内存。结果用于观察差异，不能单独证明差异来自调频、调度或内存管理。
 
-`sysbench` 通过统一性能入口运行。板卡配对使用 `cargo xtask bench --os starry --test sysbench-board`，QEMU 使用 `cargo xtask bench --os starry --test sysbench`。`apps/.ignore` 仍将它排除在普通应用批量发现和 `app qemu --all` 之外，工具回归与单端诊断保留原入口。
+`sysbench` 通过统一性能入口运行。板卡使用 `--test sysbench-board`，QEMU 使用 `--test sysbench`。两种环境都需分别运行 `--os linux` 和 `--os starry` 才能对比。`apps/.ignore` 仍将它排除在普通应用批量发现和 `app qemu --all` 之外，工具回归与单端诊断保留原入口。
 
 ## 1. 运行流程
 
@@ -13,10 +13,17 @@
 从仓库根目录执行统一板卡入口：
 
 ```bash
-cargo xtask bench --os starry --test sysbench-board --board-type OrangePi-5-Plus
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  cargo xtask bench --os linux --test sysbench-board --board-type OrangePi-5-Plus
+  cargo xtask bench --os starry --test sysbench-board --board-type OrangePi-5-Plus
+)
 ```
 
-`--os starry` 默认先在同一块板卡的 Linux 上运行，再启动 StarryOS 运行相同负载，两端保持相同参数和 CPU 掩码。Linux 端通过默认系统自动登录普通用户 shell，并核对 `uname` 与 `/proc/version`；不会自动提权，运行前必须具备基准工作目录的写权限，并使用本次重新上传的 `share/sysbench.tar.gz`，不得复用旧程序。会话脚本需要网络下载本轮资产并使用 `sha256sum`、`mktemp`；离线板不得以旧持久化程序进入统一配对。`--os linux` 只验证 Linux 端，不生成正式双端对比。需要单端协议诊断时仍可运行 `cargo xtask starry app board -t benchmark/sysbench -b OrangePi-5-Plus`。
+两条命令通过临时文件传递板卡编号，在同一块板上保持相同参数和 CPU 掩码。Linux 端通过默认系统自动登录普通用户 shell，并核对 `uname` 与 `/proc/version`；不会自动提权，运行前必须具备基准工作目录的写权限，并使用本次重新上传的 `share/sysbench.tar.gz`，不得复用旧程序。会话脚本需要网络下载本轮资产并使用 `sha256sum`、`mktemp`；离线板不得以旧持久化程序进入统一配对。需要单端协议诊断时仍可运行 `cargo xtask starry app board -t benchmark/sysbench -b OrangePi-5-Plus`。
 
 `init.sh` 在临时目录下载并解包文件，记录 SHA256，然后执行 `harness/run.sh board`。下载仅作有界重试，工作负载失败直接输出失败标记。板卡配对使用 OrangePi-5-Plus 默认 preset，提供 8 核、网卡与存储；同目录 QEMU 仍保持 4 核，并使用 `build-aarch64-unknown-none-softfloat-qemu.toml`。两者是不同的对照入口，`qemu-aarch64-matrix.toml` 的 QEMU matrix 结果不能替代 `sysbench-board` 的实板结果。配对时 Linux 按解析出的 Starry 最终 CPU 预算匹配亲和性与线程数，实际预算和结果以本次运行日志中的 `expected`、`observed` 与 `ENV affinity` 为准，不把 8 核或任何固定 CPU 数量当作已验证或固定配置；无需在共享根文件系统安装软件。
 
@@ -75,11 +82,12 @@ QEMU 统一入口只接受默认性能配置 `qemu-aarch64-matrix.toml`。同目
 默认矩阵配置执行 1、2、4 线程 CPU、线程同步、互斥锁和内存操作；`qemu-aarch64.toml` 只执行短烟测，不产生完整矩阵，也不算正式基准。QEMU 数据包含模拟器、宿主调度和虚拟设备开销，只作为功能验证。
 
 ```bash
+cargo xtask bench --os linux --test sysbench
 cargo xtask bench --os starry --test sysbench
 cargo xtask starry app qemu -t benchmark/sysbench --arch aarch64 --qemu-config qemu-aarch64.toml
 ```
 
-第一条是统一性能入口，只使用默认矩阵配置。第二条保留原短烟测诊断功能，不替代统一性能入口，也不能产生完整矩阵或正式指标。
+前两条命令分别在 Linux 和 StarryOS 上执行默认矩阵。第三条命令仅运行短烟测，不能产生完整矩阵或正式指标。
 
 ### 3.2 工具回归
 

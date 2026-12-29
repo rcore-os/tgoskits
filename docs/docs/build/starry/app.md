@@ -5,7 +5,7 @@ sidebar_label: "应用运行"
 
 # Starry 应用运行
 
-`cargo xtask starry app` 管理 `apps/starry/` 目录下发现的可运行应用。压力测试、K230、visual 等重型用例已从 `tests/system/starry/` 迁移到 `apps/starry/`，通过 `app` 子命令显式运行，避免污染常规测试套件。nightly 性能应用位于 `benchmarks/starry/`，常规测量统一使用 `cargo xtask bench --os starry --test <name>`，仅 Linux 端时使用 `cargo xtask bench --os linux --test <name>`；`app qemu/board -t benchmark/<CASE>` 仍可用于单端 smoke、长跑或协议诊断，不进入 `app qemu --all`。
+`cargo xtask starry app` 管理 `apps/starry/` 目录下发现的可运行应用。压力测试、K230、visual 等重型用例已从 `tests/system/starry/` 迁移到 `apps/starry/`，通过 `app` 子命令显式运行，避免污染常规测试套件。nightly 性能应用位于 `benchmarks/starry/`，对比测量分别运行 `cargo xtask bench --os linux --test <name>` 和 `cargo xtask bench --os starry --test <name>`；`app qemu/board -t benchmark/<CASE>` 仍可用于单端 smoke、长跑或协议诊断，不进入 `app qemu --all`。
 
 Starry 只维护 DeepSeek Harness（DSH）、Claude Code 和 Codex CLI，不再受理其他智能体 Harness 的新增、扩展或专属修复。若其他应用暴露了系统缺陷或缺失功能，请将议题改为描述具体的系统行为，附上最小复现步骤、预期与实际结果，并单独提交系统修复和通用回归测试。维护范围见 [#3408](https://github.com/rcore-os/tgoskits/issues/3408)。
 
@@ -27,7 +27,7 @@ cargo xtask starry app <subcommand> [options]
 
 ## 2. 应用发现
 
-`discover_apps(workspace_root)` 扫描 `apps/starry/` 目录，递归收集所有应用 case；`benchmarks/starry/` 存在时也会一并发现，以继续支持单端 smoke、长跑或协议诊断，其中每个 case 的名字带 `benchmark/` 前缀（例如 `benchmark/sysbench`）。常规性能测量由 `cargo xtask bench` 负责选择和 Linux 配对调度，`app` 的发现结果不参与 `--all`。每个应用目录通过文件特征自动推断类型（`infer_app_kind`）：
+`discover_apps(workspace_root)` 扫描 `apps/starry/` 目录，递归收集所有应用 case；`benchmarks/starry/` 存在时也会一并发现，以继续支持单端 smoke、长跑或协议诊断，其中每个 case 的名字带 `benchmark/` 前缀（例如 `benchmark/sysbench`）。常规性能测量由 `cargo xtask bench` 选择系统和测例，CI 负责配对，`app` 的发现结果不参与 `--all`。每个应用目录通过文件特征自动推断类型（`infer_app_kind`）：
 
 | 类型 | 触发条件 | 配置文件 |
 |------|----------|----------|

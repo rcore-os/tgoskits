@@ -140,7 +140,14 @@ akars_tennis/
 ```bash
 benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh
 benchmarks/starry/aka00-tennis-yolo/build-validator.sh
-cargo xtask bench --os starry --test aka00-tennis-yolo
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  cargo xtask bench --os linux --test aka00-tennis-yolo
+  cargo xtask bench --os starry --test aka00-tennis-yolo
+)
 ```
 
 ## 板端运行

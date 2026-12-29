@@ -80,6 +80,8 @@ jobs:
         # the runner from injecting GITHUB_TOKEN when both credentials are absent;
         # an omitted password makes ContainerRegistryLogin skip docker login.
         username: anonymous
+    env:
+      STARRY_COMPARISON: ${{ matrix.performance_report && matrix.group == 'Starry Apps' }}
     defaults:
       run:
         shell: bash
@@ -211,7 +213,29 @@ jobs:
           fi
 
           PREPARE
-          printf '%s\n' "${REUSABLE_COMMAND}" >> "${command_file}"
+          if [[ "$STARRY_COMPARISON" == true ]]; then
+            # ci_plan validates exactly two commands for the same workload.
+            cat >> "${command_file}" <<'COMPARE'
+          TG_BENCH_BOARD_ID_FILE="$(mktemp "${RUNNER_TEMP}/bench-board.XXXXXXXX")"
+          export TG_BENCH_BOARD_ID_FILE
+          trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+          run_benchmark() {
+            local status=0
+            echo "::group::$*"
+            "$@" || status=$?
+            printf '\n::endgroup::\n'
+            if (( status != 0 )); then
+              echo "::error::$* failed (exit $status)"
+              return "$status"
+            fi
+          }
+          COMPARE
+            while IFS= read -r command; do
+              printf 'run_benchmark %s\n' "$command" >> "${command_file}"
+            done <<< "$REUSABLE_COMMAND"
+          else
+            printf '%s\n' "${REUSABLE_COMMAND}" >> "${command_file}"
+          fi
           if [[ "$STARRY_QEMU" == true ]]; then
             # Let Cargo fetch on demand without silently updating the lockfile.
             echo 'git diff --exit-code HEAD -- Cargo.lock' >> "${command_file}"
@@ -258,7 +282,12 @@ jobs:
             --log "${RUNNER_TEMP}/reusable-command.log" \
             --output "${RUNNER_TEMP}/performance-report/${CHECK_ID}.md" \
             --json-output "${RUNNER_TEMP}/performance-report/${CHECK_ID}.json"
-          cat "${RUNNER_TEMP}/performance-report/${CHECK_ID}.md" >> "${GITHUB_STEP_SUMMARY}"
+          report="${RUNNER_TEMP}/performance-report/${CHECK_ID}.md"
+          if [[ "${STARRY_COMPARISON:-}" == true ]]; then
+            tee -a "${GITHUB_STEP_SUMMARY}" < "$report"
+          else
+            cat "$report" >> "${GITHUB_STEP_SUMMARY}"
+          fi
 
       - name: Upload performance report
         if: success() && matrix.performance_report

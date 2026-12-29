@@ -265,11 +265,18 @@ command = "cargo xtask clippy --all"
         self.assertEqual(len(rows), len(expected_ids))
         self.assertEqual({row["id"] for row in rows}, expected_ids)
         for row in rows:
-            command = shlex.split(row["command"])
-            self.assertEqual(command[:3], ["cargo", "xtask", "bench"], row["id"])
-            self.assertEqual(len(command), 7, row["id"])
-            self.assertEqual(command[3], "--os", row["id"])
-            self.assertEqual(command[5], "--test", row["id"])
+            commands = row["command"].splitlines()
+            systems = (
+                ["linux", "starry"]
+                if row["group"] == ci_plan.STARRY_APPS_BENCHMARK_GROUP
+                else [row["group"].lower()]
+            )
+            test = commands[0].split()[-1]
+            self.assertEqual(
+                commands,
+                [f"cargo xtask bench --os {os_name} --test {test}" for os_name in systems],
+                row["id"],
+            )
         self.assertTrue(all(row["performance_report"] for row in rows))
         for row in arceos_rows:
             self.assertEqual(row["group"], "ArceOS")
@@ -328,7 +335,7 @@ command = "cargo xtask clippy --all"
                 ci_plan.replace(context, event_name="pull_request")
             )
 
-    def test_benchmark_commands_require_the_single_bench_entry(self) -> None:
+    def test_benchmark_commands_require_canonical_invocations_for_each_group(self) -> None:
         for command in (
             "bash benchmarks/arceos/runtime-memory/benchmark.sh",
             "cargo xtask bench --os axvisor --test runtime-memory",
@@ -340,6 +347,21 @@ command = "cargo xtask clippy --all"
             ):
                 ci_plan._validate_benchmark_command(
                     {"group": "ArceOS", "command": command},
+                    "benchmarks.toml:1",
+                )
+
+        linux = "cargo xtask bench --os linux --test uvc"
+        starry = "cargo xtask bench --os starry --test uvc"
+        for command in (
+            starry,
+            linux,
+            f"{starry}\n{linux}",
+            f"{linux}\n{starry}-rknn",
+            f"{linux}\n{starry} || true",
+        ):
+            with self.subTest(command=command), self.assertRaises(ci_plan.PlanError):
+                ci_plan._validate_benchmark_command(
+                    {"group": ci_plan.STARRY_APPS_BENCHMARK_GROUP, "command": command},
                     "benchmarks.toml:1",
                 )
 

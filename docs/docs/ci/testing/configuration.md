@@ -65,7 +65,7 @@ arch = "x86_64"
 
 ArceOS 的 QEMU 性能基准使用 `arceos-benchmark-qemu` 注册。`cases` 填写相对 `benchmarks/arceos` 的用例目录，`arch` 必须与目录内 `arceos-build.toml` 的 `target` 匹配。例如 `runtime-memory` 的清单命令是 `cargo xtask bench --os arceos --test runtime-memory`，不会加入普通 PR 的运行矩阵。
 
-Starry 的性能清单命令统一为 `cargo xtask bench --os starry --test <name>`，仍使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。`cases` 填写相对 `benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；每个 check 默认先在同配置和同一硬件输入上运行真实 Linux，再运行 StarryOS，不拆出新的 Linux 矩阵或 CI job。这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。
+Starry 性能清单的 `command` 按行列出 `cargo xtask bench --os linux --test <name>` 和 `cargo xtask bench --os starry --test <name>`，两行测试名必须相同。两类环境仍使用单独的 `starry-app-qemu` 和 `starry-app-board` 注册。`cases` 填写相对 `benchmarks/starry` 的用例目录（例如 `block-rw-bench`、`qemu/ltp-hackbench`），命中该目录的 PR 改动会路由到注册它的性能 check；每个 check 默认先在同配置和同一硬件输入上运行真实 Linux，再运行 StarryOS，不拆出新的 Linux 矩阵或 CI job。这些 check 只由基准工作流的定时或手动入口运行，PR 上解析为仅静态检查。
 
 手工调度基准在 `benchmarks/arceos/scheduler-latency-bench/ci.toml` 中声明 `mode = "manual"`，变更仍触发宿主检查。AxVisor 的 `ktest-board` 可通过 `cases` 补充配置所在的用例根目录，路径相对仓库根目录。这样即使 PMU 配置在子目录内，修改同一基准下的宿主或客户机源码也能定位到所属检查。
 

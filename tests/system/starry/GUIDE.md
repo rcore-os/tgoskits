@@ -743,8 +743,8 @@ OrangePi 运行 4 秒、预热 1 秒；AKA Wi-Fi
 结果与测试 ID 同时输出，便于按服务端记录排查。专用端口默认最多允许 64 个
 活动测试；容量满时创建请求返回 429，smoke 会失败而不是误报通过。
 
-完整吞吐矩阵位于 `benchmarks/starry/network-throughput`，通过上面的
-`cargo xtask bench --os starry --test network-throughput` 启动配对测量。
+完整吞吐矩阵位于 `benchmarks/starry/network-throughput`。上面的命令仅测量 StarryOS，
+与 Linux 对比时按[网络基准说明](../../../benchmarks/starry/network-throughput/README.md)分别运行两端。
 它覆盖单流上传、单流下载、单流双向、2/4/8 流上传和 4 流下载，每场景三轮并取中位数。上传使用同一
 `upload-source`，下载由服务端流式生成。板端用 `curl` 与服务端的状态字节计数
 计算 Mbps；这是 HTTP 流式吞吐指标，不能和旧 iperf3 报告直接比较。

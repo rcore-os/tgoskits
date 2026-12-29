@@ -8,7 +8,8 @@ Cases are intentionally separate from `tests/system/starry`: apps are
 operator-facing workflows, while the test suit remains CI-oriented coverage.
 
 Nightly performance applications live under `benchmarks/starry` and are
-selected with `cargo xtask bench --os starry --test <name>`. They stay out of
+selected with `cargo xtask bench --os starry --test <name>` or
+`cargo xtask bench --os linux --test <name>`. They stay out of
 `cargo xtask starry app qemu --all`; the equally named QEMU smoke cases that
 remain in this directory keep their original names.
 
@@ -244,18 +245,4 @@ as a performance benchmark. Its helper is cross-compiled and uploaded with the
 current board session, then `init.sh` downloads that session asset before
 starting. The case does not require `/usr/bin/uvc-fps` or reuse a persistent
 rootfs copy.
-Run the paired benchmark with:
-
-```bash
-cargo xtask bench --os starry --test uvc --board-type OrangePi-5-Plus
-```
-
-The Linux side must auto-login as an ordinary user and provide libuvc access to
-the USB interface. Being able to read `/dev/video0` is not enough; missing USB
-interface permission makes `uvc_open` fail, and a V4L2 smoke is not a substitute
-for this measurement. Both sides use the same camera and current-session helper,
-need network access plus `sha256sum` and `mktemp`, and must not reuse an old
-persistent program when offline. The original `cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc`
-remains for single-side diagnostics. See
-`../../benchmarks/starry/orangepi-5-plus-uvc/README.md` for the full prerequisites
-and markers.
+使用 `cargo xtask bench --os linux --test uvc` 和 `cargo xtask bench --os starry --test uvc` 分别测量两个系统。Linux 通过 `uvcvideo` 采集，需要自动登录用户能读写 `/dev/video0`。StarryOS 通过 libuvc 采集。两端绑定同一块板和同一摄像头的步骤见 [UVC 基准](../../benchmarks/starry/orangepi-5-plus-uvc/README.md)。

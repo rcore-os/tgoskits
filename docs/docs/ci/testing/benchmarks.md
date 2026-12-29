@@ -7,7 +7,7 @@ sidebar_label: "基准验证"
 
 TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 nightly 和性能基准。`.github/workflows/starry-apps.yml` 只负责 Starry 应用 smoke、NixOS 与可选 Clippy，`.github/workflows/axvisor-nightly.yml` 只负责非性能 AxVisor nightly，`.github/workflows/benchmarks.yml` 负责所有来自 `.github/ci/checks/benchmarks.toml` 的性能 check。这样，某个性能组的板卡失败不会阻断另一个日常入口，也不会把性能检查混入应用或功能 nightly 的矩阵。
 
-所有性能测量统一使用 `cargo xtask bench --os <os> --test <name>`。`tg-xtask` 负责从清单选择用例并调度，`axbuild` 提供显式的 QEMU、板卡和配对执行能力。入口只接受清单中的单个用例，不接受其他应用路径或任意命令。
+所有性能测量统一使用 `cargo xtask bench --os <os> --test <name>`。`tg-xtask` 负责从清单选择用例并调度，`axbuild` 提供显式的 QEMU 和板卡执行能力。入口只接受清单中的单个用例，不接受其他应用路径或任意命令。
 
 ## 1. 所有者与调度
 
@@ -24,18 +24,18 @@ TGOSKits 的三条日常验证入口分别承担应用 smoke、AxVisor 功能 ni
 
 ### 1.1 统一性能入口
 
-`cargo xtask bench` 用一个入口覆盖 ArceOS、AxVisor、StarryOS 以及 StarryOS/Linux 对照。`--list` 列出可运行项和仓库内的源码目录，`--plan` 打印选中项实际使用的配置、执行器和配对顺序，这两个参数都不启动被测系统。常规运行必须显式给出 `--os` 与 `--test`，默认架构、QEMU 配置、板卡配置和板卡类型直接沿用原性能清单。
+`cargo xtask bench` 用一个入口覆盖 ArceOS、AxVisor、StarryOS 以及 StarryOS/Linux 对照。`--list` 列出可运行项和仓库内的源码目录，`--plan` 打印选中项实际使用的配置、执行器和实际运行的系统，这两个参数都不启动被测系统。常规运行必须显式给出 `--os` 与 `--test`，默认架构、QEMU 配置、板卡配置和板卡类型直接沿用原性能清单。
 
 | `--os` | `--test` | 默认执行边界 |
 | --- | --- | --- |
 | `arceos` | `task`、`component-load`、`component-call`、`runtime-memory` | `task` 是 x86_64 单核 QEMU 手工基准；`component-load`/`component-call` 是 Orange Pi 5 Plus 单核板测微基准；`runtime-memory` 在 AArch64 QEMU 内自行比较 Linux 与 ArceOS |
 | `axvisor` | `ivshmem`、`vcpu-perf`、`task-switch` | Orange Pi 5 Plus 实体板运行；`ivshmem` 比较 Linux 与 Zephyr 客户机，`vcpu-perf` 与 `task-switch` 继续由 `axvm` 内核 axtest 执行器驱动，`task-switch` 使用虚拟化 PMU 配置 |
-| `starry` | QEMU：`block-io`、`compile-sim`、`ltp-hackbench`、`ltp-netstress`、`wakeup-latency`、`sysbench`；板卡：`block-rw`、`network-throughput`、`uvc`、`uvc-rknn`；手工：`aka00-tennis-yolo`、`sysbench-board` | QEMU 与板卡项默认先运行真实 Linux，再运行 StarryOS，并分别使用 `benchmark_qemu()` 与 `benchmark_board()` 管理生命周期 |
-| `linux` | 上述 Starry 配对项 | 只运行 Linux 端，用于准备检查或排查 Linux 基线；不生成正式的双端对比结果 |
+| `starry` | QEMU：`block-io`、`compile-sim`、`ltp-hackbench`、`ltp-netstress`、`wakeup-latency`、`sysbench`；板卡：`block-rw`、`network-throughput`、`uvc`、`uvc-rknn`；手工：`aka00-tennis-yolo`、`sysbench-board` | 只运行 StarryOS |
+| `linux` | 上述 Starry 配对项 | 只运行 Linux，提供相同负载的对照数据 |
 
-`LinuxBaseline` 在 `tools/axbuild/src/app/starry/mod.rs` 中定义 `Compare` 与 `Only`，`--os starry` 选择 `Compare`，按 Linux 后 Starry 的顺序执行，`--os linux` 选择 `Only`。两条路径都把准备、身份核对、运行和清理失败原样向外传播。QEMU 配对复用同一份 rootfs，只改变启动镜像并丢弃写入。板卡配对使用同一块板卡和同一设备，Linux 端通过默认系统自动登录普通用户 shell。任一端都不得模拟、上传后跳过、引用历史结果或改用宿主替身。
+每条命令只运行所选系统。CI 的 `_validate_benchmark_command()` 要求 Starry 对比任务恰好包含两条命令，先 Linux 后 StarryOS，且 `--test` 相同。准备、身份核对、运行或清理失败都会使任务失败。
 
-QEMU 项支持 `--arch` 与 `--qemu-config` 覆盖，ArceOS `runtime-memory` 仅允许 `--linux-kernel` 这一项覆盖；`--linux-kernel` 也可用于 Starry QEMU 配对。`--qemu-config` 与 `--board-config` 必须指向当前用例已有的性能配置；例如 `compile-sim` 只接受 `qemu-x86_64-benchmark.toml`，同目录的 LTP 配置仅作诊断。`sysbench` QEMU 只接受默认的 `qemu-aarch64-matrix.toml`，`qemu-aarch64.toml` 只是 smoke 诊断，`uvc-rknn` 只接受 `configs/board-orangepi-5-plus-bench.toml`，smoke 与长跑配置仅用于单端诊断。`--board-config` 与 `--board-type` 仅适用于 Starry/Linux 板卡项，ArceOS 与 AxVisor 板卡项固定使用清单默认配置，不能通过 `bench` 覆盖；统一入口也不支持 `--server`、`--port`。ArceOS `component-load` 与 `component-call` 保留原板卡执行流程；AxVisor `vcpu-perf` 与 `task-switch` 保留 `axvm` 内核执行器及 `ktest-board` 登记，公开入口统一为 `bench`。
+QEMU 项支持 `--arch` 与 `--qemu-config` 覆盖，ArceOS `runtime-memory` 仅允许 `--linux-kernel` 这一项覆盖；Starry/Linux 对比中只有 `--os linux` 的 QEMU 命令接受 `--linux-kernel`。`--qemu-config` 与 `--board-config` 必须指向当前用例已有的性能配置；例如 `compile-sim` 只接受 `qemu-x86_64-benchmark.toml`，同目录的 LTP 配置仅作诊断。`sysbench` QEMU 只接受默认的 `qemu-aarch64-matrix.toml`，`qemu-aarch64.toml` 只是 smoke 诊断，`uvc-rknn` 只接受 `configs/board-orangepi-5-plus-bench.toml`，smoke 与长跑配置仅用于单端诊断。`--board-config` 与 `--board-type` 仅适用于 Starry/Linux 板卡项，ArceOS 与 AxVisor 板卡项固定使用清单默认配置，不能通过 `bench` 覆盖；统一入口也不支持 `--server`、`--port`。ArceOS `component-load` 与 `component-call` 保留原板卡执行流程；AxVisor `vcpu-perf` 与 `task-switch` 保留 `axvm` 内核执行器及 `ktest-board` 登记，公开入口统一为 `bench`。
 
 ### 1.2 三条入口
 
@@ -80,16 +80,16 @@ QEMU 项支持 `--arch` 与 `--qemu-config` 覆盖，ArceOS `runtime-memory` 仅
 | `axvisor_performance_matrix` | `test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark` | `cargo xtask bench --os axvisor --test ivshmem` |
 | `axvisor_performance_matrix` | `test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf` | `cargo xtask bench --os axvisor --test vcpu-perf` |
 | `axvisor_performance_matrix` | `test-axvisor-self-hosted-board-orangepi-5-plus-task-switch` | `cargo xtask bench --os axvisor --test task-switch` |
-| `starry_performance_matrix` | `starry-performance-block-io-x86-64` | `cargo xtask bench --os starry --test block-io` |
-| `starry_performance_matrix` | `starry-performance-compile-sim` | `cargo xtask bench --os starry --test compile-sim` |
-| `starry_performance_matrix` | `starry-performance-ltp-hackbench` | `cargo xtask bench --os starry --test ltp-hackbench` |
-| `starry_performance_matrix` | `starry-performance-ltp-netstress` | `cargo xtask bench --os starry --test ltp-netstress` |
-| `starry_performance_matrix` | `starry-performance-wakeup-latency` | `cargo xtask bench --os starry --test wakeup-latency` |
-| `starry_performance_matrix` | `starry-performance-sysbench` | `cargo xtask bench --os starry --test sysbench` |
-| `starry_board_performance_matrix` | `starry-performance-block-rw-orangepi-5-plus` | `cargo xtask bench --os starry --test block-rw` |
-| `starry_board_performance_matrix` | `starry-performance-network-throughput-orangepi-5-plus` | `cargo xtask bench --os starry --test network-throughput` |
-| `starry_board_performance_matrix` | `starry-performance-uvc-orangepi-5-plus` | `cargo xtask bench --os starry --test uvc` |
-| `starry_board_performance_matrix` | `starry-performance-uvc-rknn-orangepi-5-plus` | `cargo xtask bench --os starry --test uvc-rknn` |
+| `starry_performance_matrix` | `starry-performance-block-io-x86-64` | `cargo xtask bench --os linux --test block-io`<br/>`cargo xtask bench --os starry --test block-io` |
+| `starry_performance_matrix` | `starry-performance-compile-sim` | `cargo xtask bench --os linux --test compile-sim`<br/>`cargo xtask bench --os starry --test compile-sim` |
+| `starry_performance_matrix` | `starry-performance-ltp-hackbench` | `cargo xtask bench --os linux --test ltp-hackbench`<br/>`cargo xtask bench --os starry --test ltp-hackbench` |
+| `starry_performance_matrix` | `starry-performance-ltp-netstress` | `cargo xtask bench --os linux --test ltp-netstress`<br/>`cargo xtask bench --os starry --test ltp-netstress` |
+| `starry_performance_matrix` | `starry-performance-wakeup-latency` | `cargo xtask bench --os linux --test wakeup-latency`<br/>`cargo xtask bench --os starry --test wakeup-latency` |
+| `starry_performance_matrix` | `starry-performance-sysbench` | `cargo xtask bench --os linux --test sysbench`<br/>`cargo xtask bench --os starry --test sysbench` |
+| `starry_board_performance_matrix` | `starry-performance-block-rw-orangepi-5-plus` | `cargo xtask bench --os linux --test block-rw`<br/>`cargo xtask bench --os starry --test block-rw` |
+| `starry_board_performance_matrix` | `starry-performance-network-throughput-orangepi-5-plus` | `cargo xtask bench --os linux --test network-throughput`<br/>`cargo xtask bench --os starry --test network-throughput` |
+| `starry_board_performance_matrix` | `starry-performance-uvc-orangepi-5-plus` | `cargo xtask bench --os linux --test uvc`<br/>`cargo xtask bench --os starry --test uvc` |
+| `starry_board_performance_matrix` | `starry-performance-uvc-rknn-orangepi-5-plus` | `cargo xtask bench --os linux --test uvc-rknn`<br/>`cargo xtask bench --os starry --test uvc-rknn` |
 
 ArceOS 矩阵中的两个组件板卡 check 各自构建并运行一次 OrangePi 5 Plus 单核基准（`--smp 1`）。两者都使用 `board` profile、`resource_group = "orangepi-5-plus"` 和 `arceos-nightly-performance` 报告前缀，统一入口保留原始板端协议供 `ci_perf_report.py` 解析。两条 check 仍以 `arceos-app-board` 注册各自的 `cases`；套件路由按最深路径匹配，各配置只对应所属 check，共享的 `run.sh` 对应两者。命中 `benchmarks/arceos/component-bench` 的 PR 改动会保留在 CI 影响面统计中并进入套件路由；这些 check 只在基准工作流的定时或手动入口运行。`call` 启用 `call-only` feature，不构建动态模块。它对同一 `u64` 操作比较内联、直接调用和组件接口调用，预热后执行 31 轮，每条路径每轮 100,000 次；对每轮批耗时配对求差、折算到单次调用，再取中位数。
 
@@ -113,9 +113,11 @@ OrangePi 网络吞吐检查默认沿用 `benchmarks.toml` 中的 `board-orangepi
 
 ### 2.2 Starry 与 Linux 配对
 
-Starry QEMU 与板卡基准都通过同一入口执行真实 Linux 对照。`--os starry` 选择 `LinuxBaseline::Compare`，先运行 Linux 再运行 StarryOS；`--os linux` 选择 `LinuxBaseline::Only`，只验证 Linux 端。该模式不产生正式双端对比。两端必须保持同一负载、同一组配置和同一档硬件输入，任何准备、身份、运行或清理失败都会使本次命令失败。
+`Run command` 把两条完整命令分别作为 GitHub Actions 折叠区的标题。每条命令独立运行，任一端失败就终止任务。`Render performance report` 从本次日志中校验两段结果，直接打印指标、单位、Starry、Linux 及 Starry / Linux 比值，并将同一份表格写入任务摘要。网站展示已发布的数据。
 
-QEMU 配对由 `benchmark_qemu()` 复用同一份 rootfs，只改变启动镜像并丢弃写入。板卡配对由 `benchmark_board()` 先在默认 Linux 上运行，再启动 StarryOS，两端使用同一块板卡、同一设备与同一组工作负载参数。Linux 端自动登录普通用户 shell 后核对 `uname` 与 `/proc/version`，命令不会自动提权；运行前必须具备目标设备访问权限和工作目录写权限。普通 Linux 进程按 Starry 最终 CPU 容量限制亲和性，必要时使用 `taskset`；逻辑 CPU 编号相同不代表两端硬件同构。两端会话脚本需要网络下载本次资产，并依赖 `sha256sum` 与 `mktemp`；离线板原 `cargo xtask starry app board --linux-stage` 仅用于手工诊断，不能用无网络的旧持久化程序参与统一配对。上传阶段只使用本次生成的新程序，不得复用旧程序；`block-rw` 还要求 `HOME` 与 `/` 位于同一根设备。两端原始输出保持分开，互不覆盖。
+QEMU 的两次 `benchmark_qemu()` 使用相同配置和同源 rootfs 的独立副本，运行结束后丢弃写入。板卡任务通过 `TG_BENCH_BOARD_ID_FILE` 指定本次任务独享的临时文件。Linux 成功释放板卡后，`xtask` 将其编号写入文件，随后 `benchmark_starry_board()` 申请该板卡。文件缺失或为空时，Starry 命令会失败。单独运行时不设置该变量即可按板型申请。
+
+Linux 端自动登录普通用户 shell 后核对 `uname` 与 `/proc/version`，命令不会自动提权；运行前必须具备目标设备访问权限和工作目录写权限。普通 Linux 进程按 Starry 最终 CPU 容量限制亲和性，必要时使用 `taskset`；逻辑 CPU 编号相同不代表两端硬件同构。两端会话脚本需要网络下载本次资产，并依赖 `sha256sum` 与 `mktemp`；离线板原 `cargo xtask starry app board --linux-stage` 仅用于手工诊断，不能用无网络的旧持久化程序参与统一配对。上传阶段只使用本次生成的新程序，不得复用旧程序；`block-rw` 还要求 `HOME` 与 `/` 位于同一根设备。两端原始输出保持分开，互不覆盖。
 
 两个 UVC 用例的 Linux 端通过内核 `uvcvideo` 驱动采集，自动登录用户需要对 `/dev/video0` 有读写权限（通常由 `video` 组提供）。程序检查驱动名和实际协商的 MJPEG 160×120、10 fps 模式，使用 V4L2 流式缓冲区接收真实帧。Starry 继续通过 libuvc 访问 USB 接口。对比结果包含两种系统采集栈的开销。Linux 无需写入原始 USB 节点，脚本不会修改设备权限或请求管理员密码。
 

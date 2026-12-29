@@ -21,11 +21,13 @@ pub(crate) use selection::{missing_caps, print_apps, selected_apps};
 pub use types::StarryAppKind;
 pub(crate) use types::{StarryAppBoardCase, StarryAppCase, StarryAppQemuCase};
 
-/// Selects a Linux-only benchmark or a paired Linux and StarryOS comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinuxBaseline {
-    Compare,
-    Only,
+/// The single kernel to boot for a QEMU benchmark.
+#[derive(Debug, PartialEq, Eq)]
+pub enum QemuBenchmark {
+    /// Build and boot StarryOS.
+    Starry,
+    /// Boot the specified Linux image or resolve the default for this architecture.
+    Linux { kernel: Option<std::path::PathBuf> },
 }
 
 #[cfg(test)]

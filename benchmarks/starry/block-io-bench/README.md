@@ -13,9 +13,9 @@ cargo xtask bench --os starry --test block-io --arch riscv64
 cargo xtask bench --os starry --test block-io --arch loongarch64
 ```
 
-The default `--os starry` mode boots Linux first and StarryOS second from the same
-rootfs, changing only the boot image and discarding writes. Use `--os linux` to
-run only the Linux side during bring-up; it is not a formal pair result.
+以上命令只启动 StarryOS。对比时先用相同参数运行 Linux，例如
+`cargo xtask bench --os linux --test block-io --arch x86_64`，再运行对应的 StarryOS 命令。
+两次运行分别使用同源 rootfs 的独立副本，结束后丢弃写入。
 
 The x86_64 SMP matrix uses the same image, NVMe topology, and workload:
 

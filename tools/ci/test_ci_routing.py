@@ -268,6 +268,62 @@ class RunnerTrustTests(unittest.TestCase):
                 ],
             )
 
+    def test_comparison_groups_commands_and_propagates_failures(self) -> None:
+        workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
+        script = workflow_step_script_in(workflow, "Run command")
+        commands = [
+            f"cargo xtask bench --os {os_name} --test uvc" for os_name in ("linux", "starry")
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cargo = root / "cargo"
+            cargo.write_text(
+                """#!/bin/bash
+set -eu
+if [[ "$4" == linux ]]; then
+  test ! -s "$TG_BENCH_BOARD_ID_FILE"
+  echo board-1 > "$TG_BENCH_BOARD_ID_FILE"
+else
+  test "$(cat "$TG_BENCH_BOARD_ID_FILE")" = board-1
+fi
+printf 'output=%s' "$4"
+if [[ "$4" == "$FAIL_OS" ]]; then exit 42; fi
+""",
+                encoding="utf-8",
+            )
+            cargo.chmod(0o755)
+            for failure in ("linux", "starry", ""):
+                with self.subTest(failure=failure):
+                    result = subprocess.run(
+                        ["bash", "-c", script],
+                        env=dict(
+                            os.environ,
+                            PATH=f"{root}{os.pathsep}{os.environ['PATH']}",
+                            RUNNER_TEMP=temporary,
+                            STARRY_COMPARISON="true",
+                            PERFORMANCE_REPORT="true",
+                            REUSABLE_COMMAND="\n".join(commands),
+                            FAIL_OS=failure,
+                            USE_XTASK_BIN="false",
+                            STARRY_QEMU="false",
+                            PREPARED_IMAGE="",
+                        ),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 42 if failure else 0, result)
+                    log = (root / "reusable-command.log").read_text(encoding="utf-8")
+                    expected = commands[:1] if failure == "linux" else commands
+                    self.assertEqual(
+                        [line for line in log.splitlines() if line.startswith("::group::")],
+                        [f"::group::{command}" for command in expected],
+                    )
+                    for command in expected:
+                        self.assertIn(
+                            f"::group::{command}\noutput={command.split()[4]}\n::endgroup::", log
+                        )
+                    self.assertFalse(list(root.glob("bench-board.*")))
+
 
 class NightlyResultPropagationTests(unittest.TestCase):
     def _result_scripts(self) -> dict[str, str]:

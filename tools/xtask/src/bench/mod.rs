@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use axbuild::starry::{
     Starry,
-    app::{ArgsAppBoard, ArgsAppQemu, LinuxBaseline},
+    app::{ArgsAppBoard, ArgsAppQemu, QemuBenchmark},
 };
 use clap::{
     ArgMatches, Command, CommandFactory, FromArgMatches, Parser, ValueEnum, error::ErrorKind,
@@ -62,19 +62,19 @@ struct BenchCli {
     #[arg(long)]
     plan: bool,
 
-    /// Override the StarryOS QEMU architecture
+    /// Override the StarryOS or Linux QEMU architecture
     #[arg(long, value_name = "ARCH")]
     arch: Option<String>,
 
-    /// Override the StarryOS QEMU config, relative to the case or workspace
+    /// Override the StarryOS or Linux QEMU config, relative to the case or workspace
     #[arg(long = "qemu-config", value_name = "PATH")]
     qemu_config: Option<PathBuf>,
 
-    /// Override the StarryOS board config, relative to the case or workspace
+    /// Override the StarryOS or Linux board config, relative to the case or workspace
     #[arg(long = "board-config", value_name = "PATH")]
     board_config: Option<PathBuf>,
 
-    /// Override the StarryOS board type
+    /// Override the StarryOS or Linux board type
     #[arg(long = "board-type", value_name = "TYPE")]
     board_type: Option<String>,
 
@@ -112,13 +112,9 @@ enum BenchmarkBackend {
     },
     StarryQemu {
         args: ArgsAppQemu,
-        mode: LinuxBaseline,
-        linux_kernel: Option<PathBuf>,
+        target: QemuBenchmark,
     },
-    StarryBoard {
-        args: ArgsAppBoard,
-        mode: LinuxBaseline,
-    },
+    StarryBoard(ArgsAppBoard),
 }
 
 #[derive(Debug, Default)]
@@ -359,7 +355,7 @@ fn resolve_plan(
         } => resolve_starry_qemu(
             workspace_root,
             entry,
-            baseline_for(os)?,
+            os,
             default_arch,
             default_qemu_config,
             only_default_qemu_config,
@@ -372,7 +368,6 @@ fn resolve_plan(
         } => resolve_starry_board(
             workspace_root,
             entry,
-            baseline_for(os)?,
             default_board_config,
             default_board_type,
             only_default_board_config,
@@ -382,18 +377,10 @@ fn resolve_plan(
     Ok(BenchmarkPlan { os, entry, backend })
 }
 
-fn baseline_for(os: BenchOs) -> anyhow::Result<LinuxBaseline> {
-    match os {
-        BenchOs::Starry => Ok(LinuxBaseline::Compare),
-        BenchOs::Linux => Ok(LinuxBaseline::Only),
-        _ => bail!("benchmark case does not support a Linux baseline"),
-    }
-}
-
 fn resolve_starry_qemu(
     workspace_root: &Path,
     entry: &BenchmarkEntry,
-    mode: LinuxBaseline,
+    os: BenchOs,
     default_arch: &str,
     default_qemu_config: Option<&str>,
     only_default_qemu_config: bool,
@@ -405,6 +392,19 @@ fn resolve_starry_qemu(
         linux_kernel,
         ..
     } = overrides;
+    let target = match os {
+        BenchOs::Linux => QemuBenchmark::Linux {
+            kernel: linux_kernel,
+        },
+        BenchOs::Starry => {
+            ensure!(
+                linux_kernel.is_none(),
+                "`--linux-kernel` requires `--os linux` for this benchmark"
+            );
+            QemuBenchmark::Starry
+        }
+        _ => bail!("unsupported OS for StarryOS/Linux QEMU benchmark"),
+    };
     validate_config_choice(
         workspace_root,
         entry,
@@ -423,8 +423,7 @@ fn resolve_starry_qemu(
             qemu_config,
             ..ArgsAppQemu::default()
         },
-        mode,
-        linux_kernel,
+        target,
     })
 }
 
@@ -472,7 +471,6 @@ fn resolve_qemu_variant(
 fn resolve_starry_board(
     workspace_root: &Path,
     entry: &BenchmarkEntry,
-    mode: LinuxBaseline,
     default_board_config: Option<&str>,
     default_board_type: Option<&str>,
     only_default_board_config: bool,
@@ -505,18 +503,15 @@ fn resolve_starry_board(
     {
         board_config = default_board_config.map(PathBuf::from);
     }
-    Ok(BenchmarkBackend::StarryBoard {
-        args: ArgsAppBoard {
-            test_case: starry_selector(entry)?,
-            board_config,
-            board_type,
-            server: None,
-            port: None,
-            debug: false,
-            linux_stage: false,
-        },
-        mode,
-    })
+    Ok(BenchmarkBackend::StarryBoard(ArgsAppBoard {
+        test_case: starry_selector(entry)?,
+        board_config,
+        board_type,
+        server: None,
+        port: None,
+        debug: false,
+        linux_stage: false,
+    }))
 }
 
 fn validate_config_choice(
@@ -748,47 +743,36 @@ fn render_plan(plan: &BenchmarkPlan) -> String {
                 render_script_args(args)
             )
         }
-        BenchmarkBackend::StarryQemu {
-            args,
-            mode,
-            linux_kernel,
-        } => {
+        BenchmarkBackend::StarryQemu { args, target } => {
             let config = args
                 .qemu_config
                 .as_deref()
                 .map(|path| path.display().to_string())
                 .or_else(|| args.arch.as_ref().map(|arch| format!("qemu-{arch}.toml")))
                 .unwrap_or_else(|| "case-default".to_owned());
-            format!(
-                "backend=starry-qemu arch={} qemu_config={config} mode={} linux_kernel={}",
-                args.arch.as_deref().unwrap_or("auto"),
-                baseline_name(*mode),
-                path_text(linux_kernel.as_deref(), "default")
-            )
+            let arch = args.arch.as_deref().unwrap_or("auto");
+            let mut description = format!("backend=starry-qemu arch={arch} qemu_config={config}");
+            if let QemuBenchmark::Linux { kernel } = target {
+                description.push_str(&format!(
+                    " linux_kernel={}",
+                    path_text(kernel.as_deref(), "default")
+                ));
+            }
+            description
         }
-        BenchmarkBackend::StarryBoard { args, mode } => format!(
-            "backend=starry-board board_config={} board_type={} mode={}",
+        BenchmarkBackend::StarryBoard(args) => format!(
+            "backend=starry-board board_config={} board_type={}",
             path_text(args.board_config.as_deref(), "case-default"),
             args.board_type.as_deref().unwrap_or("case-default"),
-            baseline_name(*mode)
         ),
     };
     let runs = match plan.os {
-        BenchOs::Starry => "linux,starry",
-        BenchOs::Linux => "linux",
         BenchOs::Arceos if matches!(plan.entry.spec, BenchmarkSpec::ArceosRuntimeMemory) => {
             "linux,arceos"
         }
         other => other.as_str(),
     };
     format!("{summary}\n{backend}\nruns={runs}")
-}
-
-fn baseline_name(mode: LinuxBaseline) -> &'static str {
-    match mode {
-        LinuxBaseline::Compare => "compare",
-        LinuxBaseline::Only => "only",
-    }
 }
 
 async fn execute(workspace_root: &Path, plan: BenchmarkPlan) -> anyhow::Result<i32> {
@@ -800,12 +784,8 @@ async fn execute(workspace_root: &Path, plan: BenchmarkPlan) -> anyhow::Result<i
         BenchmarkBackend::Script { program, args } => {
             run_script(workspace_root, program, &args).await
         }
-        BenchmarkBackend::StarryQemu {
-            args,
-            mode,
-            linux_kernel,
-        } => {
-            if let Some(path) = &linux_kernel {
+        BenchmarkBackend::StarryQemu { args, target } => {
+            if let QemuBenchmark::Linux { kernel: Some(path) } = &target {
                 ensure!(
                     path.is_file(),
                     "`--linux-kernel` `{}` is not an existing file",
@@ -813,12 +793,40 @@ async fn execute(workspace_root: &Path, plan: BenchmarkPlan) -> anyhow::Result<i
                 );
             }
             let mut starry = Starry::new()?;
-            starry.benchmark_qemu(args, mode, linux_kernel).await?;
+            starry.benchmark_qemu(args, target).await?;
             Ok(0)
         }
-        BenchmarkBackend::StarryBoard { args, mode } => {
+        BenchmarkBackend::StarryBoard(args) => {
             let mut starry = Starry::new()?;
-            starry.benchmark_board(args, mode).await?;
+            // A comparison job shares one fresh file across the two independent commands.
+            let binding = std::env::var_os("TG_BENCH_BOARD_ID_FILE").map(PathBuf::from);
+            match plan.os {
+                BenchOs::Linux => {
+                    let id = starry.benchmark_linux_board(args).await?;
+                    if let Some(path) = binding {
+                        fs::write(&path, id).with_context(|| {
+                            format!("cannot save board ID to {}", path.display())
+                        })?;
+                    }
+                }
+                BenchOs::Starry => {
+                    let id = if let Some(path) = binding {
+                        let id = fs::read_to_string(&path).with_context(|| {
+                            format!("cannot read Linux board ID from {}", path.display())
+                        })?;
+                        ensure!(
+                            !id.trim().is_empty(),
+                            "missing Linux board ID in {}",
+                            path.display()
+                        );
+                        Some(id)
+                    } else {
+                        None
+                    };
+                    starry.benchmark_starry_board(args, id).await?;
+                }
+                _ => bail!("unsupported OS for StarryOS/Linux board benchmark"),
+            }
             Ok(0)
         }
     }
