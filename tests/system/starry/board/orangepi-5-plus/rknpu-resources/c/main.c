@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -12,6 +13,10 @@
 /* Starry's resource policy, exercised with at most 16 MiB of live small GEMs.
  * Large aggregate byte limits are covered by the driver's component tests. */
 enum { PAGE_BYTES = 4096, OWNER_OBJECTS = 1024, DEVICE_OWNERS = 4 };
+
+struct action {
+    uint32_t flags, value;
+};
 
 struct mem_create {
     uint32_t handle, flags;
@@ -35,6 +40,8 @@ struct prime_handle {
     int32_t fd;
 };
 
+#define ACTION _IOWR('d', 0x40, struct action)
+#define GET_IOMMU_EN 18
 #define MEM_CREATE _IOWR('d', 0x42, struct mem_create)
 #define MEM_MAP _IOWR('d', 0x43, struct mem_map)
 #define MEM_DESTROY _IOWR('d', 0x44, struct mem_destroy)
@@ -42,6 +49,77 @@ struct prime_handle {
 #define PRIME_IMPORT _IOWR('d', 0x2e, struct prime_handle)
 
 static const char *phase;
+
+static void check_device_mapping(const char *expected);
+static void owner_lifetime(void);
+static void device_lifetime(void);
+static void require(int condition, const char *operation);
+static int open_card(void);
+static void close_fd(int fd);
+static void destroy(int fd, uint32_t handle);
+
+int main(int argc, char **argv)
+{
+    phase = "DMA mode";
+    require(argc == 2, "expected DMA mode");
+    check_device_mapping(argv[1]);
+    owner_lifetime();
+    device_lifetime();
+    /* Publish the whole line in one write so kernel logs cannot separate the
+     * success token from its newline. The leading newline also isolates it
+     * from preceding console output. */
+    static const char success[] = "\nSTARRY_RKNPU_RESOURCES_OK\n";
+    return syscall(SYS_write, STDOUT_FILENO, success, sizeof(success) - 1)
+        == (long)(sizeof(success) - 1) ? 0 : 1;
+}
+
+static void check_device_mapping(const char *expected)
+{
+    uint32_t translated = strcmp(expected, "translated") == 0;
+    require(translated || strcmp(expected, "direct") == 0, "invalid DMA mode");
+    int fd = open_card();
+    struct action state = {.flags = GET_IOMMU_EN, .value = UINT32_MAX};
+    require(syscall(SYS_ioctl, fd, ACTION, &state) == 0, "GET_IOMMU_EN");
+    require(state.value == translated, "unexpected DMA mode");
+
+    /* Drivers must publish the final device address before userspace builds
+     * the command stream. Creating a second GEM must not relocate the first. */
+    struct mem_create first = {.size = PAGE_BYTES};
+    struct mem_create second = {.size = PAGE_BYTES};
+    require(syscall(SYS_ioctl, fd, MEM_CREATE, &first) == 0, "first DMA buffer");
+    require(syscall(SYS_ioctl, fd, MEM_CREATE, &second) == 0, "second DMA buffer");
+    require(first.dma_addr && second.dma_addr && first.dma_addr != second.dma_addr &&
+            first.dma_addr <= UINT32_MAX - (PAGE_BYTES - 1) &&
+            second.dma_addr <= UINT32_MAX - (PAGE_BYTES - 1) &&
+            ((first.dma_addr | second.dma_addr) & (PAGE_BYTES - 1)) == 0,
+            "distinct DMA pages within NPU address width");
+    struct mem_create query = {.handle = first.handle};
+    require(syscall(SYS_ioctl, fd, MEM_CREATE, &query) == 0, "query live DMA buffer");
+    require(query.dma_addr == first.dma_addr && query.obj_addr == first.obj_addr,
+            "stable DMA and CPU object addresses");
+    struct prime_handle exported = {.handle = first.handle, .flags = O_CLOEXEC};
+    require(syscall(SYS_ioctl, fd, PRIME_EXPORT, &exported) == 0, "export live buffer");
+    struct prime_handle alias = {.fd = exported.fd};
+    require(syscall(SYS_ioctl, fd, PRIME_IMPORT, &alias) == 0 &&
+            alias.handle == first.handle, "same-file import reuses handle");
+    int peer = open_card();
+    struct prime_handle imported = {.fd = exported.fd};
+    require(syscall(SYS_ioctl, peer, PRIME_IMPORT, &imported) == 0, "import live buffer");
+    struct mem_create shared = {.handle = imported.handle};
+    require(syscall(SYS_ioctl, peer, MEM_CREATE, &shared) == 0 &&
+            shared.dma_addr == first.dma_addr && shared.obj_addr == first.obj_addr,
+            "overlapping imports share one mapping");
+    close_fd(exported.fd);
+    destroy(fd, first.handle);
+    require(syscall(SYS_ioctl, peer, MEM_CREATE, &shared) == 0 &&
+            shared.dma_addr == first.dma_addr, "mapping survives exporter destruction");
+    destroy(peer, imported.handle);
+    close_fd(peer);
+    destroy(fd, second.handle);
+    close_fd(fd);
+    printf("RKNPU DMA mode=%s stable addresses verified\n", expected);
+    fflush(stdout);
+}
 
 static void require(int condition, const char *operation)
 {
@@ -169,16 +247,4 @@ static void device_lifetime(void)
     close_fd(next);
     for (unsigned i = 1; i < DEVICE_OWNERS; ++i)
         close_fd(owners[i]);
-}
-
-int main(void)
-{
-    owner_lifetime();
-    device_lifetime();
-    /* Publish the whole line in one write so kernel logs cannot separate the
-     * success token from its newline. The leading newline also isolates it
-     * from preceding console output. */
-    static const char success[] = "\nSTARRY_RKNPU_RESOURCES_OK\n";
-    return syscall(SYS_write, STDOUT_FILENO, success, sizeof(success) - 1)
-        == (long)(sizeof(success) - 1) ? 0 : 1;
 }

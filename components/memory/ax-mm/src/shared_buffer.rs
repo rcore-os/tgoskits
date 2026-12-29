@@ -30,8 +30,8 @@ use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ax_plat::mem::{DCacheOp, dcache_range};
 use ax_sync::RawSpinLock;
 use dma_api::{
-    CpuAccessModel, CpuMemoryType, DeviceDma, DmaAccessError, DmaCoherency, DmaDirection, DmaError,
-    DmaMapping, DmaMappingBacking, DmaMemoryAccess, DmaPhysAddr, DmaSegment,
+    CpuAccessModel, CpuMemoryType, DeviceDma, DmaAccessError, DmaCoherency, DmaDirection,
+    DmaDomainId, DmaError, DmaMapping, DmaMappingBacking, DmaMemoryAccess, DmaPhysAddr, DmaSegment,
 };
 
 use crate::{MmError, MmResult, NonCacheableAllocation};
@@ -495,6 +495,33 @@ impl SharedBuffer {
         unsafe { DmaMapping::from_backing(dma, backing) }
     }
 
+    /// Creates one device view of the published bytes for a translated `dma`
+    /// capability using segments already mapped in that capability's domain.
+    ///
+    /// # Safety
+    ///
+    /// `segments` must be the live, immutable device-visible mapping of this
+    /// buffer's logical pages in `dma`'s exact capability scope, covering
+    /// [`Self::len`] bytes with no holes, aliases, or bounce copies, and
+    /// carrying memory attributes compatible with [`Self::cpu_memory_type`]
+    /// (Normal non-cacheable for [`CpuMemoryType::NonCacheable`]). `exporter`
+    /// must retain the translation and backing until this mapping and every
+    /// access lease on it have dropped, and release them only after confirmed
+    /// device stop and IOTLB invalidation (quarantining on failure).
+    pub unsafe fn attach_translated_with_owner<T: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        dma: &DeviceDma,
+        direction: DmaDirection,
+        segments: Box<[DmaSegment]>,
+        exporter: T,
+    ) -> Result<DmaMapping, DmaAccessError> {
+        let backing = self.make_translated_attachment(dma, direction, segments, exporter)?;
+        // SAFETY: the caller guarantees `segments` are the live translated
+        // mapping of this buffer in `dma`'s exact capability scope and that
+        // `exporter` retains both translation and backing until retirement.
+        unsafe { DmaMapping::from_backing(dma, backing) }
+    }
+
     fn make_attachment<T: Send + Sync + 'static>(
         self: &Arc<Self>,
         dma: &DeviceDma,
@@ -519,7 +546,42 @@ impl SharedBuffer {
                 max: max.get(),
             });
         }
-        let attachment: Box<dyn DmaMappingBacking> = Box::try_new(DirectAttachment {
+        let attachment: Box<dyn DmaMappingBacking> = Box::try_new(BufferAttachment {
+            owner: Arc::clone(self),
+            _exporter: exporter,
+            device: dma.clone(),
+            segments,
+            direction,
+        })
+        .map_err(|_| DmaAccessError::from(DmaError::NoMemory))?;
+        Ok(attachment)
+    }
+
+    fn make_translated_attachment<T: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        dma: &DeviceDma,
+        direction: DmaDirection,
+        segments: Box<[DmaSegment]>,
+        exporter: T,
+    ) -> Result<Box<dyn DmaMappingBacking>, DmaAccessError> {
+        let info = dma.info();
+        if !matches!(info.domain(), DmaDomainId::Translated(_)) {
+            return Err(DmaError::DomainMismatch {
+                requested: info.domain(),
+                backend: DmaDomainId::Direct,
+            }
+            .into());
+        }
+        if self.needs_maintenance()
+            && info.coherency() == DmaCoherency::NonCoherent
+            && !ax_plat::mem::has_dma_cache_maintenance()
+        {
+            return Err(DmaAccessError::Unsupported(
+                "write-back DMA cache maintenance is unavailable",
+            ));
+        }
+        validate_translated_segments(&segments, self.len.get(), info.constraints().max_segments)?;
+        let attachment: Box<dyn DmaMappingBacking> = Box::try_new(BufferAttachment {
             owner: Arc::clone(self),
             _exporter: exporter,
             device: dma.clone(),
@@ -583,6 +645,36 @@ impl SharedBuffer {
     fn covered_pages(&self) -> impl Iterator<Item = (PageSegment, usize)> + '_ {
         covered_runs(self.segments(), self.len.get())
     }
+}
+
+/// Validates pre-mapped translated segments against the buffer's logical byte
+/// length and optional device segment limit.
+fn validate_translated_segments(
+    segments: &[DmaSegment],
+    expected_len: usize,
+    max_segments: Option<NonZeroUsize>,
+) -> Result<(), DmaAccessError> {
+    if segments.is_empty() {
+        return Err(DmaError::ZeroSizedBuffer.into());
+    }
+    if let Some(max) = max_segments
+        && segments.len() > max.get()
+    {
+        return Err(DmaAccessError::TooManySegments {
+            actual: segments.len(),
+            max: max.get(),
+        });
+    }
+    let mut covered = 0usize;
+    for segment in segments {
+        covered = covered
+            .checked_add(segment.len.get())
+            .ok_or(DmaAccessError::LengthOverflow)?;
+    }
+    if covered != expected_len {
+        return Err(DmaAccessError::LengthOverflow);
+    }
+    Ok(())
 }
 
 /// Iterates the page runs carrying the published bytes with the number of logical
@@ -732,7 +824,7 @@ pub enum CpuSyncPhase {
 /// It owns nothing of its own: the pages stay with the owner it retains, the
 /// capability keeps the translation valid, and the immutable descriptor list
 /// records what the device may reach.
-struct DirectAttachment<T> {
+struct BufferAttachment<T> {
     // Field order matters. The last exporter may retire the shared buffer.
     owner: Arc<SharedBuffer>,
     _exporter: T,
@@ -806,7 +898,7 @@ impl SharedBuffer {
 // ordering to the caller; a barrier never stands in for maintenance and no second
 // alias is created to fake one. The gate is the single one the owner publishes,
 // and no Rust reference or slice over the bytes is created here.
-unsafe impl<T: Send + Sync + 'static> DmaMappingBacking for DirectAttachment<T> {
+unsafe impl<T: Send + Sync + 'static> DmaMappingBacking for BufferAttachment<T> {
     fn device(&self) -> &DeviceDma {
         &self.device
     }
@@ -999,5 +1091,33 @@ mod tests {
         // several CPUs while no exclusive borrow exists.
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<SharedBuffer>();
+    }
+
+    #[test]
+    fn translated_segments_require_exact_coverage_and_limit() {
+        let iova = dma_api::DmaAddr::from;
+        let seg = |addr, len| DmaSegment::new(iova(addr), nz(len));
+
+        assert!(matches!(
+            validate_translated_segments(&[], 0x2000, None),
+            Err(DmaAccessError::Dma(DmaError::ZeroSizedBuffer))
+        ));
+        assert!(matches!(
+            validate_translated_segments(
+                &[seg(0x1000, 0x1000), seg(0x3000, 0x1000)],
+                0x2000,
+                Some(nz(1)),
+            ),
+            Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
+        ));
+        assert!(matches!(
+            validate_translated_segments(&[seg(0x1000, 0x1000)], 0x2000, None),
+            Err(DmaAccessError::LengthOverflow)
+        ));
+        assert!(matches!(
+            validate_translated_segments(&[seg(0x1000, usize::MAX), seg(0x2000, 1)], 0x2000, None),
+            Err(DmaAccessError::LengthOverflow)
+        ));
+        assert!(validate_translated_segments(&[seg(0x1000, 0x2000)], 0x2000, Some(nz(1))).is_ok());
     }
 }

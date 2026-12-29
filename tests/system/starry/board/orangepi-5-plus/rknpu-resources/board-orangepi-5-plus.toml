@@ -19,7 +19,7 @@ while [ "$attempt" -le 30 ]; do
   attempt=$((attempt + 1))
 done
 if [ "$ready" = 1 ] && chmod +x /tmp/starry-rknpu-resources; then
-  /tmp/starry-rknpu-resources || echo "${marker}_FAILED"
+  /tmp/starry-rknpu-resources translated || echo "${marker}_FAILED"
 else
   echo "${marker}_FAILED"
 fi

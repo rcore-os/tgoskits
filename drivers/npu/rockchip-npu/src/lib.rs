@@ -13,6 +13,7 @@ extern crate alloc;
 #[macro_use]
 extern crate log;
 
+use alloc::sync::Arc;
 use core::{
     ops::{Deref, DerefMut},
     ptr::NonNull,
@@ -121,7 +122,6 @@ pub struct Rknpu {
     config: RknpuConfig,
     data: RknpuData,
     dma: DeviceDma,
-    iommu_enabled: bool,
     pub(crate) gem: GemPool,
     pub(crate) auto_core_cursor: usize,
 }
@@ -138,23 +138,15 @@ impl Rknpu {
     ///
     /// # Errors
     ///
-    /// Returns [`RknpuError::IommuError`] when the DMA device uses a translated
-    /// domain. GEM mmap currently needs a physical address, which this driver
-    /// cannot derive from an IOVA.
-    ///
-    /// A direct DMA domain is accepted for GEM allocation and mapping, but it
-    /// does not enable user-controlled task submission.
+    /// Returns [`RknpuError::InvalidParameter`] when `base_addrs` is empty or
+    /// contains an unaligned register window. Both direct and translated DMA
+    /// domains are accepted; neither enables untrusted user submission because
+    /// a single device domain does not isolate processes.
     pub unsafe fn new(
         base_addrs: &[NonNull<u8>],
         config: RknpuConfig,
         dma: DeviceDma,
     ) -> Result<Self, RknpuError> {
-        // GEM mmap currently exports a physical range, while a translated DMA
-        // address is an IOVA. Reject that domain until GEM keeps and exposes a
-        // separate physical address for CPU mappings.
-        if matches!(dma.info().domain(), dma_api::DmaDomainId::Translated(_)) {
-            return Err(RknpuError::IommuError);
-        }
         if base_addrs.is_empty()
             || base_addrs
                 .iter()
@@ -175,7 +167,6 @@ impl Rknpu {
             data,
             config,
             dma: dma.clone(),
-            iommu_enabled: false,
             gem: GemPool::new(dma),
             auto_core_cursor: 0,
         })
@@ -191,7 +182,27 @@ impl Rknpu {
     /// Delegates to [`GemPool::sync`] using the address, offset, size, and
     /// direction flags in `args`.
     pub fn mem_sync(&mut self, args: &mut ioctrl::RknpuMemSync) -> Result<(), RknpuError> {
+        self.reap_submission()?;
         self.gem.sync(args)
+    }
+
+    /// Imports a GEM buffer after confirming no unretired submission remains.
+    pub fn import_gem<M: 'static>(
+        &mut self,
+        owner: Arc<dyn GemImport<M>>,
+        mapper: Option<&M>,
+    ) -> Result<(u32, GemBufferInfo), RknpuError> {
+        self.reap_submission()?;
+        self.gem.import(owner, mapper)
+    }
+
+    /// Destroys a GEM handle after confirming no unretired submission remains.
+    ///
+    /// Returns the final shared mapping when this call removed the last handle
+    /// so platform glue may drop/unmap it outside the device lock.
+    pub fn destroy_gem(&mut self, handle: u32) -> Result<Option<Arc<dyn GemMapped>>, RknpuError> {
+        self.reap_submission()?;
+        Ok(self.gem.destroy_taking_mapping(handle))
     }
 
     /// Initializes per-open device state; currently a no-op returning `Ok(())`.
@@ -343,7 +354,7 @@ impl Rknpu {
             }
             RknpuAction::GetIommuEn => {
                 // 获取IOMMU启用状态
-                Ok(if self.iommu_enabled { 1 } else { 0 })
+                Ok(if self.is_iommu_enabled() { 1 } else { 0 })
             }
             RknpuAction::SetProcNice => {
                 // 设置进程优先级 - 在内核空间不适用
@@ -378,34 +389,27 @@ impl Rknpu {
         }
     }
 
-    /// Convenience method to check IOMMU status using action interface
+    /// Returns whether the bound `DeviceDma` uses a translated IOMMU domain.
     pub fn is_iommu_enabled(&self) -> bool {
-        self.iommu_enabled
+        matches!(
+            self.dma.info().domain(),
+            dma_api::DmaDomainId::Translated(_)
+        )
     }
 
-    /// Returns whether user-controlled task submission has a translated DMA
-    /// domain and an enabled IOMMU to contain command-stream addresses.
-    pub fn user_submit_supported(&self) -> bool {
-        self.iommu_enabled
-            && matches!(
-                self.dma.info().domain(),
-                dma_api::DmaDomainId::Translated(_)
-            )
-    }
-
-    /// Enable or disable IOMMU-backed submissions.
+    /// Returns whether untrusted user-controlled task submission is supported.
     ///
-    /// Enabling the flag cannot make a direct DMA domain safe, so it is only
-    /// recorded when the device DMA capability is translated.
-    pub fn set_iommu_enabled(&mut self, enabled: bool) {
-        self.iommu_enabled = enabled
-            && matches!(
-                self.dma.info().domain(),
-                dma_api::DmaDomainId::Translated(_)
-            );
+    /// A single shared device domain does not isolate processes or confine
+    /// raw command streams to the submitting open file's handles, so callers
+    /// must continue enforcing `CAP_SYS_RAWIO` and submitting through
+    /// [`Self::submit_rawio`].
+    pub fn user_submit_supported(&self) -> bool {
+        false
     }
 
-    // /// Commit a prepared job descriptor to the hardware command parser.
+    /// Compatibility no-op. Only the domain bound at probe controls translation.
+    pub fn set_iommu_enabled(&mut self, _enabled: bool) {}
+
     // pub fn commit_job(&mut self, job: &mut RknpuJob) -> Result<(), RknpuError> {
     //     self.job_commit(job)
     // }

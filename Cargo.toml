@@ -307,6 +307,7 @@ rdif-msi = { version = "0.3", path = "drivers/interface/rdif-msi" }
 rdif-iommu = { version = "0.1", path = "drivers/interface/rdif-iommu" }
 rdif-pcie = { version = "0.3", path = "drivers/interface/rdif-pcie" }
 arm-smmu-v3 = { version = "0.1", path = "drivers/iommu/arm-smmu-v3" }
+rockchip-iommu = { version = "0.1", path = "drivers/iommu/rockchip-iommu" }
 rdif-pinctrl = { version = "0.2", path = "drivers/interface/rdif-pinctrl" }
 rdif-pwm = { version = "0.2", path = "drivers/interface/rdif-pwm" }
 rdif-power = { version = "0.9", path = "drivers/interface/rdif-power" }

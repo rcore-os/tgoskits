@@ -3,6 +3,8 @@
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 #[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
 use core::ffi::c_int;
+#[cfg(feature = "rknpu")]
+use core::num::NonZeroU64;
 use core::{borrow::Borrow, ffi::c_void, mem::ManuallyDrop, num::NonZeroUsize, ptr};
 
 #[cfg(feature = "rknpu")]
@@ -12,6 +14,8 @@ use ax_memory_addr::PAGE_SIZE_4K;
 use ax_mm::{CpuSyncPhase, MmError, SharedBuffer};
 use axpoll::{IoEvents, Pollable};
 use dma_api::{CpuMemoryType, DeviceDma, DmaDirection, DmaMapping};
+#[cfg(feature = "rknpu")]
+use dma_api::{DmaAddr, DmaDomainId, DmaPhysAddr, DmaSegment};
 use linux_raw_sys::general::DMA_BUF_MAGIC;
 
 use super::{FileLike, Kstat, StatfsIdentity, dma_buf_seek};
@@ -120,12 +124,18 @@ impl DmaBufFile {
     pub(crate) fn for_npu(
         quota: ax_driver::rknpu::GemReservation,
         memory_type: CpuMemoryType,
+        translated: bool,
     ) -> StarryResult<Self> {
         use ax_memory_addr::{PhysAddr, PhysAddrRange};
-        let placement = Placement::Within(PhysAddrRange::new(
-            PhysAddr::from_usize(0),
-            PhysAddr::from_usize(1usize << 32),
-        ));
+        let placement = if translated {
+            // Translated IOMMU v2 maps 32-bit IOVAs onto 40-bit physical RAM.
+            Placement::Anywhere
+        } else {
+            Placement::Within(PhysAddrRange::new(
+                PhysAddr::from_usize(0),
+                PhysAddr::from_usize(1usize << 32),
+            ))
+        };
         let mut file = Self::alloc(
             quota.bytes(),
             placement,
@@ -141,6 +151,12 @@ impl DmaBufFile {
     #[cfg(feature = "rknpu")]
     pub(crate) fn gem_mapping(&self) -> SharedMapping {
         SharedMapping::shared_buffer(self.alloc.clone(), crate::mm::OffsetMode::Resolved)
+    }
+
+    /// Stable identity of the underlying backing allocation across repeated imports.
+    #[cfg(feature = "rknpu")]
+    pub(crate) fn owner_key(&self) -> usize {
+        Arc::as_ptr(&self.alloc) as usize
     }
 
     /// Transfer a new reference to the descriptor lookup caller.
@@ -211,10 +227,10 @@ impl DmaBufFile {
     }
 }
 
-#[cfg(any(feature = "jpeg", feature = "rknpu"))]
+#[cfg(feature = "jpeg")]
 pub(crate) use access::DmaBufAccess;
 
-#[cfg(any(feature = "jpeg", feature = "rknpu"))]
+#[cfg(feature = "jpeg")]
 mod access {
     use alloc::vec::Vec;
 
@@ -358,42 +374,254 @@ unsafe extern "C" fn starry_dmabuf_release(dma_buf: *mut DmaBuf) {
 }
 
 #[cfg(feature = "rknpu")]
-// SAFETY: both addresses and the mapping policy come from the retained
-// shared owner. Access revalidates the actual NPU scope and bypass address.
-unsafe impl ax_driver::rknpu::GemImport for DmaBufFile {
-    fn info(&self) -> ax_driver::rknpu::GemBufferInfo {
-        ax_driver::rknpu::GemBufferInfo {
-            obj_addr: self.alloc.segment.virtual_start.as_usize(),
-            dma_addr: self.phys_base() as u64,
-            size: self.size(),
+mod rknpu_gem {
+    use ax_driver::rknpu::{self, GemBufferInfo, GemImport, GemMapped, RknpuError};
+    use dma_api::{DmaAccessError, DmaAccessId, DmaAccessPool};
+
+    use super::*;
+
+    /// Per-submission lease keeping the pre-mapped `DmaMapping` alive and
+    /// synchronized until hardware completion or confirmed pre-submit rollback.
+    struct DmaBufJobGuard {
+        pool: ManuallyDrop<DmaAccessPool>,
+        id: DmaAccessId,
+        // Held until `retire_after_stop` confirms retirement so a failed retire
+        // keeps the mapping and its exporter pin quarantined.
+        _mapping: ManuallyDrop<DmaMapping>,
+    }
+
+    impl Drop for DmaBufJobGuard {
+        fn drop(&mut self) {
+            // SAFETY: the NPU driver drops this guard only after confirming
+            // completion or rolling back before publication. On error both the
+            // pool and mapping stay quarantined inside `ManuallyDrop`.
+            match unsafe { self.pool.retire_after_stop(&self.id) } {
+                Ok(()) => unsafe {
+                    ManuallyDrop::drop(&mut self._mapping);
+                    ManuallyDrop::drop(&mut self.pool);
+                },
+                Err(error) => {
+                    error!(
+                        "rknpu: dma-buf access retirement failed; quarantining mapping: {error}"
+                    );
+                }
+            }
         }
     }
 
-    fn begin_access(
-        &self,
-        dma: &dma_api::DeviceDma,
-    ) -> Result<Box<dyn Send + Sync>, ax_driver::rknpu::RknpuError> {
-        use ax_driver::rknpu::RknpuError;
-        let mut access = DmaBufAccess::new(dma, 1).map_err(|_| RknpuError::OutOfMemory)?;
-        let address = access.attach(self).map_err(|error| match error {
-            StarryError::ResourceBusy => RknpuError::DeviceBusy,
-            _ => RknpuError::DmaError,
-        })?;
-        if address != self.phys_base() as u64 {
-            return Err(RknpuError::IommuError);
-        }
-        Ok(Box::try_new(access).map_err(|_| RknpuError::OutOfMemory)?)
+    struct DmaBufGemMapping {
+        alloc: Arc<DmaBufAlloc>,
+        dma: DeviceDma,
+        mapping: DmaMapping,
+        info: GemBufferInfo,
+        owner_key: usize,
+        is_translated: bool,
     }
 
-    fn sync_cpu(&self, end: bool) {
-        self.alloc.buffer.sync_cpu_mapping(
+    // SAFETY: `info` is immutable and produced by mapping `alloc`'s live pages
+    // into `dma` before construction. `owner_key` uniquely identifies `alloc`.
+    // `begin_access` leases the same `mapping` without reallocating its device
+    // address, and `DmaBufJobGuard` quarantines it if retirement fails.
+    unsafe impl GemMapped for DmaBufGemMapping {
+        fn info(&self) -> GemBufferInfo {
+            self.info
+        }
+
+        fn owner_key(&self) -> usize {
+            self.owner_key
+        }
+
+        fn begin_access(&self) -> Result<Box<dyn Send + Sync>, RknpuError> {
+            let mut pool = DmaAccessPool::new(self.dma.clone(), NonZeroUsize::MIN)
+                .map_err(|_| RknpuError::OutOfMemory)?;
+            let id = pool
+                .begin_access(&self.mapping, DmaDirection::Bidirectional)
+                .map_err(|error| match error {
+                    DmaAccessError::Busy | DmaAccessError::Full => RknpuError::DeviceBusy,
+                    DmaAccessError::Dma(dma_api::DmaError::NoMemory) => RknpuError::OutOfMemory,
+                    _ => RknpuError::DmaError,
+                })?;
+            // Construct the guard immediately so every subsequent error retires
+            // the lease instead of leaking the reservation.
+            let guard = DmaBufJobGuard {
+                pool: ManuallyDrop::new(pool),
+                id,
+                _mapping: ManuallyDrop::new(self.mapping.clone()),
+            };
+            let segments = guard
+                .pool
+                .segments(&guard.id)
+                .map_err(|_| RknpuError::DmaError)?;
+            let [segment] = segments else {
+                return Err(RknpuError::DmaError);
+            };
+            if segment.addr.as_u64() != self.info.dma_addr || segment.len.get() != self.info.size {
+                return Err(if self.is_translated {
+                    RknpuError::IommuError
+                } else {
+                    RknpuError::DmaError
+                });
+            }
+            Ok(Box::try_new(guard).map_err(|_| RknpuError::OutOfMemory)?)
+        }
+
+        fn sync_cpu(&self, end: bool) -> Result<(), RknpuError> {
+            let _access = self
+                .alloc
+                .buffer
+                .access_gate()
+                .try_cpu_access()
+                .map_err(map_attach_error)?;
             if end {
-                CpuSyncPhase::End
+                // RKNPU_MEM_SYNC_TO_DEVICE: CPU finished writing; clean dirty
+                // lines to memory so the device observes them.
+                self.alloc
+                    .buffer
+                    .sync_cpu_mapping(CpuSyncPhase::Start, DmaDirection::ToDevice);
             } else {
-                CpuSyncPhase::Start
-            },
-            dma_api::DmaDirection::Bidirectional,
-        );
+                // RKNPU_MEM_SYNC_FROM_DEVICE: device finished writing;
+                // invalidate stale CPU cache lines so the CPU observes them.
+                self.alloc
+                    .buffer
+                    .sync_cpu_mapping(CpuSyncPhase::End, DmaDirection::FromDevice);
+            }
+            Ok(())
+        }
+    }
+
+    // SAFETY: `owner_key` identifies the backing `Arc<DmaBufAlloc>`.
+    // `map_for_device` establishes a stable device address before returning:
+    // Direct translates through `dma.translate_direct_range` (never assuming
+    // phys == dma), and Translated maps backing pages into the NPU's bound
+    // IOMMU domain while keeping `alloc` retained until confirmed unmap.
+    unsafe impl GemImport<rknpu::GemMapper> for DmaBufFile {
+        fn owner_key(&self) -> usize {
+            self.owner_key()
+        }
+
+        fn map_for_device(
+            &self,
+            dma: &DeviceDma,
+            mapper: Option<&rknpu::GemMapper>,
+        ) -> Result<Arc<dyn GemMapped>, RknpuError> {
+            let size = self.size();
+            let obj_addr = self.alloc.segment.virtual_start.as_usize();
+            let pa = self.phys_base() as u64;
+            let (mapping, dma_addr, is_translated) = match dma.info().domain() {
+                DmaDomainId::Direct => self.map_direct(dma, pa, size)?,
+                DmaDomainId::Translated(_) => {
+                    self.map_translated(dma, mapper.ok_or(RknpuError::IommuError)?, pa, size)?
+                }
+            };
+            let mapped = Arc::try_new(DmaBufGemMapping {
+                alloc: self.alloc.clone(),
+                dma: dma.clone(),
+                mapping,
+                info: GemBufferInfo {
+                    obj_addr,
+                    dma_addr,
+                    size,
+                },
+                owner_key: self.owner_key(),
+                is_translated,
+            })
+            .map_err(|_| RknpuError::OutOfMemory)?;
+            Ok(mapped)
+        }
+    }
+
+    impl DmaBufFile {
+        fn map_direct(
+            &self,
+            dma: &DeviceDma,
+            pa: u64,
+            size: usize,
+        ) -> Result<(DmaMapping, u64, bool), RknpuError> {
+            let len_u64 = NonZeroU64::new(size as u64).ok_or(RknpuError::InvalidParameter)?;
+            let dma_addr = dma
+                .translate_direct_range(DmaPhysAddr::new(pa), len_u64)
+                .map_err(|_| RknpuError::DmaError)?
+                .as_u64();
+            if !device_addr_fits_u32(dma_addr, size) {
+                return Err(RknpuError::DmaError);
+            }
+            let mapping = self
+                .alloc
+                .buffer
+                .attach_with_owner(dma, DmaDirection::Bidirectional, self.alloc.clone())
+                .map_err(map_attach_error)?;
+            Ok((mapping, dma_addr, false))
+        }
+
+        fn map_translated(
+            &self,
+            dma: &DeviceDma,
+            mapper: &rknpu::GemMapper,
+            pa: u64,
+            size: usize,
+        ) -> Result<(DmaMapping, u64, bool), RknpuError> {
+            // SAFETY: the exporter pins this initialized contiguous allocation.
+            // The lease is owned by the shared attachment, whose access pool
+            // retains it until the last confirmed stop, including on timeout.
+            let owner = unsafe { mapper.map(pa, size, self.alloc.clone()) }?;
+            let iova = owner.dma_addr();
+            if !device_addr_fits_u32(iova, size) || iova == pa {
+                return Err(RknpuError::IommuError);
+            }
+            let len = NonZeroUsize::new(size).ok_or(RknpuError::InvalidParameter)?;
+            let segments = Box::try_new([DmaSegment::new(DmaAddr::from(iova), len)])
+                .map_err(|_| RknpuError::OutOfMemory)?;
+            // SAFETY: `owner` maps `self.alloc`'s live physical pages into
+            // `dma`'s bound IOMMU domain with compatible cache attributes.
+            // `owner` keeps `self.alloc` alive until unmap + IOTLB invalidation
+            // succeed, and quarantines it if unmap fails.
+            let mapping = unsafe {
+                self.alloc.buffer.attach_translated_with_owner(
+                    dma,
+                    DmaDirection::Bidirectional,
+                    segments,
+                    owner,
+                )
+            }
+            .map_err(map_attach_error)?;
+            Ok((mapping, iova, true))
+        }
+    }
+
+    pub(super) fn device_addr_fits_u32(addr: u64, size: usize) -> bool {
+        if addr == 0 || size == 0 {
+            return false;
+        }
+        addr.checked_add(size as u64)
+            .is_some_and(|end| end - 1 <= u32::MAX as u64)
+    }
+
+    fn map_attach_error(error: DmaAccessError) -> RknpuError {
+        match error {
+            DmaAccessError::Busy | DmaAccessError::Full => RknpuError::DeviceBusy,
+            DmaAccessError::Dma(dma_api::DmaError::NoMemory) => RknpuError::OutOfMemory,
+            DmaAccessError::Dma(dma_api::DmaError::DomainMismatch { .. }) => RknpuError::IommuError,
+            _ => RknpuError::DmaError,
+        }
+    }
+}
+
+fn sync_phase_for_dmabuf_ioctl(end: bool, direction: DmaDirection) -> Option<CpuSyncPhase> {
+    // In SharedBuffer::sync_cpu_mapping:
+    // - Start cleans CPU dirty lines before device access (DMA_BUF_SYNC_END + write).
+    // - End invalidates stale CPU lines after device writes (DMA_BUF_SYNC_START + read).
+    if end {
+        matches!(
+            direction,
+            DmaDirection::ToDevice | DmaDirection::Bidirectional
+        )
+        .then_some(CpuSyncPhase::Start)
+    } else {
+        matches!(
+            direction,
+            DmaDirection::FromDevice | DmaDirection::Bidirectional
+        )
+        .then_some(CpuSyncPhase::End)
     }
 }
 
@@ -455,13 +683,26 @@ impl FileLike for DmaBufFile {
         use crate::compat::drm::buffer::dma_buf::{
             dma_buf_begin_cpu_access, dma_buf_end_cpu_access,
         };
+        // The NPU uses synchronous submissions rather than implicit PRIME
+        // fences. A late job may still own these pages after a timeout.
+        // Exclude device access for the cache operation, not the fence wait.
+        let synchronize = |phase| -> StarryResult<()> {
+            let _access = self
+                .alloc
+                .buffer
+                .access_gate()
+                .try_cpu_access()
+                .map_err(|_| StarryError::ResourceBusy)?;
+            self.alloc.buffer.sync_cpu_mapping(phase, dma_direction);
+            Ok(())
+        };
         // SAFETY: This reference retains the same export used by PRIME
         // throughout the wait, with the cache mutex already released.
         let result = unsafe {
             if end {
-                self.alloc
-                    .buffer
-                    .sync_cpu_mapping(CpuSyncPhase::End, dma_direction);
+                if let Some(phase) = sync_phase_for_dmabuf_ioctl(true, dma_direction) {
+                    synchronize(phase)?;
+                }
                 dma_buf_end_cpu_access(owner.buffer().as_ptr(), direction)
             } else {
                 dma_buf_begin_cpu_access(owner.buffer().as_ptr(), direction)
@@ -473,10 +714,8 @@ impl FileLike for DmaBufFile {
         if result < 0 {
             return Err(crate::Errno::new(result.saturating_neg()).into());
         }
-        if !end {
-            self.alloc
-                .buffer
-                .sync_cpu_mapping(CpuSyncPhase::Start, dma_direction);
+        if !end && let Some(phase) = sync_phase_for_dmabuf_ioctl(false, dma_direction) {
+            synchronize(phase)?;
         }
         Ok(0)
     }
@@ -518,5 +757,49 @@ impl FileLike for DmaBufFile {
             self.alloc.clone(),
             crate::mm::OffsetMode::Bytes,
         )))
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dmabuf_ioctl_sync_maps_start_and_end_to_matching_cache_phases() {
+        assert_eq!(
+            sync_phase_for_dmabuf_ioctl(true, DmaDirection::ToDevice),
+            Some(CpuSyncPhase::Start)
+        );
+        assert_eq!(
+            sync_phase_for_dmabuf_ioctl(true, DmaDirection::Bidirectional),
+            Some(CpuSyncPhase::Start)
+        );
+        assert_eq!(
+            sync_phase_for_dmabuf_ioctl(true, DmaDirection::FromDevice),
+            None
+        );
+        assert_eq!(
+            sync_phase_for_dmabuf_ioctl(false, DmaDirection::FromDevice),
+            Some(CpuSyncPhase::End)
+        );
+        assert_eq!(
+            sync_phase_for_dmabuf_ioctl(false, DmaDirection::Bidirectional),
+            Some(CpuSyncPhase::End)
+        );
+        assert_eq!(
+            sync_phase_for_dmabuf_ioctl(false, DmaDirection::ToDevice),
+            None
+        );
+    }
+
+    #[cfg(feature = "rknpu")]
+    #[test]
+    fn npu_device_addr_validation_enforces_nonzero_u32_range() {
+        assert!(rknpu_gem::device_addr_fits_u32(0x1000, 0x1000));
+        assert!(rknpu_gem::device_addr_fits_u32(0xFFFF_F000, 0x1000));
+        assert!(!rknpu_gem::device_addr_fits_u32(0, 0x1000));
+        assert!(!rknpu_gem::device_addr_fits_u32(0x1000, 0));
+        assert!(!rknpu_gem::device_addr_fits_u32(0xFFFF_F000, 0x1001));
+        assert!(!rknpu_gem::device_addr_fits_u32(0x1_0000_0000, 0x1000));
     }
 }

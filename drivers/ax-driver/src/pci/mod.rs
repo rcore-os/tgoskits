@@ -80,8 +80,6 @@ mod acpi;
 ))]
 mod endpoint_dma;
 mod fdt;
-#[cfg(feature = "arm-smmu-v3")]
-mod iommu_dma;
 #[cfg(feature = "ivshmem-pci")]
 pub mod ivshmem;
 /// PCI MSI and MSI-X target discovery and vector allocation leases.
@@ -92,9 +90,10 @@ mod smmu;
 mod testdev;
 pub(crate) use acpi::acpi_irq_for_endpoint;
 pub(crate) use fdt::fdt_irq_for_endpoint;
-#[cfg(feature = "iommu-dma-test")]
-pub use iommu_dma::verify_failure_paths as verify_iommu_dma_failure_paths;
 pub use msi::{PciIrqLease, PciMsiTarget, PciMsixAllocation};
+
+#[cfg(feature = "iommu-dma-test")]
+pub use crate::iommu_dma::verify_failure_paths as verify_iommu_dma_failure_paths;
 
 const MAX_PCIE_LEGACY_IRQS: usize = 8;
 #[cfg(virtio_dev)]
@@ -155,7 +154,7 @@ struct PciRequesterDma {
     /// Domain instance that owns this requester's translations.
     domain: Arc<dyn rdif_iommu::IommuDomain>,
     /// IOVA allocator and mapping backend shared inside the requester.
-    backend: Arc<iommu_dma::IommuDma>,
+    backend: Arc<crate::iommu_dma::IommuDma>,
     /// First published capability; every later request derives from it.
     capability: DeviceDma,
 }
@@ -249,7 +248,7 @@ fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
         binding.verify(info, &domain)?;
         return Ok(binding.clone());
     }
-    let backend = Arc::new(iommu_dma::IommuDma::new(
+    let backend = Arc::new(crate::iommu_dma::IommuDma::new(
         domain.clone(),
         dma_coherency(info),
     ));
@@ -272,7 +271,9 @@ fn requester_dma(info: PciInfo) -> Result<Arc<PciRequesterDma>, OnProbeError> {
 
 /// Shares the IOVA backend of `info` with its MSI-X doorbell mappings.
 #[cfg(feature = "arm-smmu-v3")]
-pub(crate) fn iommu_backend(info: PciInfo) -> Result<Arc<iommu_dma::IommuDma>, OnProbeError> {
+pub(crate) fn iommu_backend(
+    info: PciInfo,
+) -> Result<Arc<crate::iommu_dma::IommuDma>, OnProbeError> {
     Ok(requester_dma(info)?.backend.clone())
 }
 

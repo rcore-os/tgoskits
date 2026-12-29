@@ -20,7 +20,7 @@ cargo test --test test -- tests --show-output uboot
 
 - **OSAL抽象层**: 操作系统抽象层，支持不同平台的移植
 - **硬件抽象层**: 直接的硬件操作接口，支持任务提交、中断处理
-- **内存管理**: 统一的内存分配和管理接口，支持SRAM、NBUF、IOMMU
+- **内存管理**: 通过 `DeviceDma` 使用直连或 IOMMU 转换后的设备地址。
 - **设备接口**: 高层设备接口，兼容原有驱动的IOCTL语义
 - **中断处理**: 通过irq_handle接口处理中断，不包含中断注册
 
@@ -110,36 +110,15 @@ device.initialize()?;
 
 ### 3. 内存管理
 
-```rust
-// 分配内存
-let flags = NpuMemoryFlags {
-    base_flags: MemoryFlags {
-        cacheable: true,
-        contiguous: true,
-        zeroing: true,
-        dma32: false,
-    },
-    iommu: true,
-    sram: false,
-    nbuf: false,
-    secure: false,
-    kernel_mapping: true,
-    iova_alignment: false,
-};
+在 RK3588 上，`ax-driver` 探测 NPU 时解析 `iommus`。Orange Pi 5 Plus
+默认启用 `iommu@fdab9000`；在启动用的设备树副本中将该节点的 `status`
+改为 `disabled` 并重启，才能在硬件确认旁路后使用直连。不能用分配标志、
+域编号或用户态 ioctl 在线切换。配置错误不会退回直连。
 
-let mem_handle = device.memory_create(1024 * 1024, flags)?; // 1MB
-
-// 获取内存地址
-let virt_addr = device.get_memory_vaddr(mem_handle)?;
-let dma_addr = device.get_memory_dma_addr(mem_handle)?;
-
-// 同步内存
-device.memory_sync(mem_handle, DmaSyncDirection::ToDevice)?;
-
-// 释放内存
-device.memory_destroy(mem_handle)?;
-
-```
+Starry 通过 `RknpuAction::GetIommuEn` 报告实际模式。创建或导入 GEM 后，
+将 `dma_addr` 用于设备命令，不能作为 CPU 映射的物理地址。两种模式下
+提交都需要 `CAP_SYS_RAWIO`。设备树示例、所有权和板测步骤见
+[RK3588 NPU 的设备地址转换](../../../docs/design/rk3588-npu-iommu.md)。
 
 ### 4. 任务提交
 

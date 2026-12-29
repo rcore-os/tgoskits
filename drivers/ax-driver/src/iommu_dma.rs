@@ -1,7 +1,7 @@
-//! Device-scoped DMA address allocation for a bound PCI IOMMU domain.
+//! Device-scoped DMA address allocation for a bound IOMMU domain.
 //!
-//! One [`IommuDma`] owns the IOVA reservations of a PCI function together with
-//! the physical storage behind every translation it publishes. Storage never
+//! One [`IommuDma`] owns the IOVA reservations of a translated device together
+//! with the physical storage behind every translation it publishes. Storage never
 //! comes from a device-address allocator: a [`PageRequest`] states the page
 //! count, the layout alignment and the DMA usage, and the page allocator returns
 //! the run whose physical start this backend programs and whose CPU mapping it
@@ -9,7 +9,7 @@
 //! platform's [`NonCacheableDmaOwner`], so the release protocol of a backing is
 //! decided by its type and never by an address.
 //!
-//! Exactly one [`Backing`] lives in the [`Record`] of a translation, and it is
+//! One [`Backing`] lives in the [`Record`] of a RAM translation, and it is
 //! released only after the domain confirmed the IOTLB invalidation. A failed
 //! invalidation keeps both the IOVA and the pages quarantined, because the device
 //! may still reach them, and a backing never releases its pages from a
@@ -61,6 +61,9 @@ enum RecordKind {
     Contiguous,
     Coherent,
     Streaming,
+    #[cfg(feature = "rknpu")]
+    Imported,
+    #[cfg(feature = "arm-smmu-v3")]
     Mmio,
     Quarantined,
 }
@@ -78,6 +81,9 @@ enum RecordKind {
 /// backend destroyed with a retained record therefore quarantines its pages
 /// instead of recycling them under a live translation.
 enum Backing {
+    /// Keeps exporter pages and CPU attributes live even if invalidation fails.
+    #[cfg(feature = "rknpu")]
+    Imported(ManuallyDrop<Arc<dyn Send + Sync>>),
     /// Cacheable pages owned by the page allocator.
     WriteBack(ManuallyDrop<OwnedPages>),
     /// Non-cacheable pages owned by the platform mapping.
@@ -103,6 +109,13 @@ impl Backing {
     /// release path; dropping a backing keeps the pages quarantined.
     unsafe fn release(self) -> Result<(), DmaError> {
         match self {
+            #[cfg(feature = "rknpu")]
+            Self::Imported(mut owner) => {
+                // SAFETY: the completed invalidation retires only this device's
+                // pin. Other mappings retain their independent references.
+                unsafe { ManuallyDrop::drop(&mut owner) };
+                Ok(())
+            }
             Self::WriteBack(mut pages) => {
                 // SAFETY: the caller proved the run is unreachable and this is its
                 // single owner, so the pages are returned exactly once.
@@ -215,9 +228,10 @@ struct Record {
     backing: Option<Backing>,
 }
 
-/// One allocator is shared by every DMA capability and MSI lease of a PCI
-/// function. `records` reserves both active and quarantined IOVA ranges, and it
-/// holds the only release path of the backing of each of them.
+/// One allocator is shared by every DMA capability (and PCI MSI lease, when
+/// enabled) of a translated device. `records` reserves both active and
+/// quarantined IOVA ranges, and it holds the only release path of the backing of
+/// each of them.
 pub(crate) struct IommuDma {
     domain: Arc<dyn IommuDomain>,
     /// Coherency reported for the requester this backend was bound to.
@@ -262,6 +276,7 @@ impl IommuDma {
 
     /// Maps one MSI target page. The returned lease keeps the translation and
     /// its IOVA reservation alive until the PCI interrupt lease is dropped.
+    #[cfg(feature = "arm-smmu-v3")]
     pub(crate) fn map_mmio_page(self: &Arc<Self>, physical: u64) -> Result<MsiMapping, DmaError> {
         let page = physical & !(PAGE_SIZE as u64 - 1);
         let iova = self.reserve(
@@ -289,6 +304,56 @@ impl IommuDma {
         Ok(MsiMapping {
             backend: self.clone(),
             physical_page: page,
+            iova,
+        })
+    }
+
+    /// Imports an existing, initialized run without zeroing it or bouncing.
+    ///
+    /// # Safety
+    ///
+    /// The domain must implement atomic multi-page publication on error.
+    /// `owner` must pin the complete run and its CPU attributes. The caller
+    /// synchronizes cache ownership and retains the lease until DMA stops.
+    #[cfg(feature = "rknpu")]
+    pub(crate) unsafe fn import_ram(
+        self: &Arc<Self>,
+        physical: u64,
+        len: usize,
+        owner: Arc<dyn Send + Sync>,
+    ) -> Result<ImportedRam, DmaError> {
+        if len == 0
+            || !len.is_multiple_of(PAGE_SIZE)
+            || !physical.is_multiple_of(PAGE_SIZE as u64)
+            || physical.checked_add(len as u64).is_none()
+        {
+            return Err(DmaError::MappingFailed);
+        }
+        self.require_cache_maintenance()?;
+        let constraints = DmaConstraints::new(u32::MAX as u64);
+        let iova = self.reserve(len, constraints, PAGE_SIZE, Some(physical))?;
+        // Rockchip v2 has no cacheability override. This describes the master's
+        // access rights, not a coherent allocation or a CPU memory type.
+        if self
+            .domain
+            .map_pages(
+                iova,
+                physical,
+                len,
+                MapPermissions::READ | MapPermissions::WRITE,
+            )
+            .is_err()
+        {
+            self.records.lock_irqsave().remove(&iova);
+            return Err(DmaError::MappingFailed);
+        }
+        self.finish_reservation(
+            iova,
+            RecordKind::Imported,
+            Some(Backing::Imported(ManuallyDrop::new(owner))),
+        );
+        Ok(ImportedRam {
+            backend: self.clone(),
             iova,
         })
     }
@@ -767,13 +832,43 @@ impl Drop for IommuDma {
     }
 }
 
+/// Pins an exporter until the last access and synchronous invalidation.
+#[cfg(feature = "rknpu")]
+pub struct ImportedRam {
+    backend: Arc<IommuDma>,
+    iova: u64,
+}
+
+#[cfg(feature = "rknpu")]
+impl ImportedRam {
+    /// First device-visible byte of the imported run.
+    pub fn dma_addr(&self) -> u64 {
+        self.iova
+    }
+}
+
+#[cfg(feature = "rknpu")]
+impl Drop for ImportedRam {
+    fn drop(&mut self) {
+        if self
+            .backend
+            .release_mapping(self.iova, RecordKind::Imported)
+            .is_err()
+        {
+            log::error!("IOMMU imported RAM invalidation failed; retaining owner and IOVA");
+        }
+    }
+}
+
 /// The MSI message address is only valid while this lease exists.
+#[cfg(feature = "arm-smmu-v3")]
 pub(crate) struct MsiMapping {
     backend: Arc<IommuDma>,
     physical_page: u64,
     iova: u64,
 }
 
+#[cfg(feature = "arm-smmu-v3")]
 impl MsiMapping {
     pub(crate) fn dma_address(&self, physical_address: u64) -> u64 {
         assert_eq!(
@@ -785,6 +880,7 @@ impl MsiMapping {
     }
 }
 
+#[cfg(feature = "arm-smmu-v3")]
 impl Drop for MsiMapping {
     fn drop(&mut self) {
         if let Err(error) = self.backend.release_mapping(self.iova, RecordKind::Mmio) {

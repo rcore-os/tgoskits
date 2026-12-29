@@ -2,8 +2,9 @@ use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
 use core::{convert::TryFrom, mem};
 
 use ax_driver::rknpu::{
-    self, GemImport, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RknpuAction,
-    RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit, RknpuTask,
+    self, GemBufferInfo, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK,
+    RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit,
+    RknpuTask,
 };
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
@@ -276,6 +277,26 @@ impl Card1File {
             .map_err(|_| StarryError::BadState)
     }
 
+    fn find_local_handle_for_owner(&self, owner_key: usize) -> Option<u32> {
+        // Snapshot handles before calling into `rknpu` to preserve lock order
+        // (`operation` -> `handles` released -> `RknpuDevice`).
+        let existing: Vec<(u32, u32)> = self
+            .handles
+            .lock()
+            .iter()
+            .map(|(&local, &global)| (local, global))
+            .collect();
+        for (local, global) in existing {
+            if let Ok(retainer) = rknpu::buffer_retainer(global)
+                && let Ok(buffer) = retainer.downcast::<DmaBufFile>()
+                && buffer.owner_key() == owner_key
+            {
+                return Some(local);
+            }
+        }
+        None
+    }
+
     fn find_cpu_range(&self, address: u64, offset: u64, length: u64) -> bool {
         let handles: Vec<u32> = self.handles.lock().values().copied().collect();
         handles.into_iter().any(|global_handle| {
@@ -477,6 +498,7 @@ impl Card1File {
         // per-open operation mutex pins all owned GEM handles across validation,
         // submission and synchronous completion/recovery; tasks is a snapshot.
         unsafe { rknpu::submit_rawio(&mut driver_args, &mut tasks) }.map_err(map_rknpu_err)?;
+        self.log_first_completed_command(&tasks);
         args.task_counter = driver_args.task_counter;
         args.hw_elapse_time = driver_args.hw_elapse_time;
 
@@ -502,6 +524,37 @@ impl Card1File {
             }
         }
         Ok(())
+    }
+
+    fn log_first_completed_command(&self, tasks: &[RknpuTask]) {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if LOGGED.load(Ordering::Relaxed) || tasks.is_empty() {
+            return;
+        }
+        let command = tasks[0].regcmd_addr;
+        let handles: Vec<u32> = self.handles.lock().values().copied().collect();
+        for handle in handles {
+            let Ok(info) = rknpu::buffer_info(handle) else {
+                continue;
+            };
+            if !range_contains(info.dma_addr, info.size, command, 1) {
+                continue;
+            }
+            let Some(buffer) = rknpu::buffer_retainer(handle)
+                .ok()
+                .and_then(|file| file.downcast::<DmaBufFile>().ok())
+            else {
+                continue;
+            };
+            // Compare the command byte in both address spaces, without
+            // disclosing either address to the log.
+            let physical = buffer.phys_base() as u64 + (command - info.dma_addr);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                info!("rknpu: completed command dma_ne_pa={}", command != physical);
+            }
+            break;
+        }
     }
 }
 
@@ -577,13 +630,14 @@ impl FileLike for Card1File {
             // This platform device has no bus ID. Only unique_len is output.
             DRM_IOCTL_GET_UNIQUE_NR => stack_data.0[..size_of::<usize>()].fill(0),
             DRM_IOCTL_GEM_FLINK_NR => {
-                drm_gem_flink_ioctl(&mut stack_data.0)?;
+                drm_gem_flink_ioctl(&mut stack_data.0[..in_size])?;
             }
             DRM_IOCTL_PRIME_HANDLE_TO_FD_NR => {
-                prime_rollback = Some(self.drm_prime_handle_to_fd_ioctl(&mut stack_data.0)?);
+                prime_rollback =
+                    Some(self.drm_prime_handle_to_fd_ioctl(&mut stack_data.0[..in_size])?);
             }
             DRM_IOCTL_PRIME_FD_TO_HANDLE_NR => {
-                prime_rollback = Some(self.drm_prime_fd_to_handle_ioctl(&mut stack_data.0)?);
+                prime_rollback = self.drm_prime_fd_to_handle_ioctl(&mut stack_data.0[..in_size])?;
             }
             _ => return Err(VfsError::NotATty.into()),
         }
@@ -698,10 +752,12 @@ impl Card1File {
             };
             let size = usize::try_from(request.size).map_err(|_| VfsError::InvalidInput)?;
             let quota = rknpu::reserve_gem(&self.owner, size).map_err(map_rknpu_err)?;
-            let buffer = Arc::try_new(DmaBufFile::for_npu(quota, memory_type)?)
+            let translated = rknpu::action(RknpuAction::GetIommuEn).map_err(map_rknpu_err)? != 0;
+            let buffer = Arc::try_new(DmaBufFile::for_npu(quota, memory_type, translated)?)
                 .map_err(|_| VfsError::NoMemory)?;
-            let info = buffer.info();
-            let rollback = self.install_gem(buffer, &mut request.handle)?;
+            // Always return the mapped device address (IOVA on translated domains)
+            // produced during GEM import rather than reading a pre-import address.
+            let (info, rollback) = self.install_gem(buffer, &mut request.handle)?;
             (info, Some(rollback))
         } else {
             let handle = self.global_handle(request.handle)?;
@@ -720,6 +776,9 @@ impl Card1File {
     }
 
     fn drm_prime_handle_to_fd_ioctl(&self, data: &mut [u8]) -> VfsResult<GemRollback<'_>> {
+        if data.len() < mem::size_of::<DrmPrimeHande>() {
+            return Err(VfsError::InvalidInput);
+        }
         let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let exported: Arc<dyn FileLike> = self
             .exported_gem_buffer(data.handle)
@@ -729,14 +788,29 @@ impl Card1File {
         Ok(GemRollback::new_fd(data.fd, exported))
     }
 
-    fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<GemRollback<'_>> {
+    fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<Option<GemRollback<'_>>> {
+        if data.len() < mem::size_of::<DrmPrimeHande>() {
+            return Err(VfsError::InvalidInput);
+        }
         let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let buf = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
-        self.install_gem(buf, &mut req.handle)
+        // Match Linux `drm_gem_prime_fd_to_handle`: re-importing the same
+        // dma-buf on one open file returns its existing local handle without
+        // arming a rollback guard that could destroy it on copy-out failure.
+        if let Some(existing) = self.find_local_handle_for_owner(buf.owner_key()) {
+            req.handle = existing;
+            return Ok(None);
+        }
+        let (_info, rollback) = self.install_gem(buf, &mut req.handle)?;
+        Ok(Some(rollback))
     }
 
-    fn install_gem(&self, buffer: Arc<DmaBufFile>, handle: &mut u32) -> VfsResult<GemRollback<'_>> {
-        let global_handle = rknpu::mem_import(buffer).map_err(map_rknpu_err)?;
+    fn install_gem(
+        &self,
+        buffer: Arc<DmaBufFile>,
+        handle: &mut u32,
+    ) -> VfsResult<(GemBufferInfo, GemRollback<'_>)> {
+        let (global_handle, info) = rknpu::mem_import(buffer).map_err(map_rknpu_err)?;
         *handle = match self.add_handle(global_handle) {
             Ok(local) => local,
             Err(error) => {
@@ -744,7 +818,7 @@ impl Card1File {
                 return Err(error);
             }
         };
-        Ok(GemRollback::new_handle(self, *handle, global_handle))
+        Ok((info, GemRollback::new_handle(self, *handle, global_handle)))
     }
 }
 
@@ -958,6 +1032,9 @@ struct DrmGemFlink {
 
 /// Handles DRM GEM flink ioctl command
 fn drm_gem_flink_ioctl(data: &mut [u8]) -> VfsResult<usize> {
+    if data.len() < mem::size_of::<DrmGemFlink>() {
+        return Err(VfsError::InvalidInput);
+    }
     let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmGemFlink) };
     info!("drm_gem_flink_ioctl called: {:#?}", data);
     Err(VfsError::NotFound)

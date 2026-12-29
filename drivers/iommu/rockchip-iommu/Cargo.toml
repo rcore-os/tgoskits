@@ -1,0 +1,13 @@
+[package]
+name = "rockchip-iommu"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+categories = ["embedded", "no-std"]
+keywords = ["rockchip", "rk3588", "iommu", "dma"]
+description = "Rockchip IOMMU v2 4 KiB two-level translation driver."
+
+[dependencies]
+rdif-iommu.workspace = true

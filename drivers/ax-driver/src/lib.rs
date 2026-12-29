@@ -76,6 +76,10 @@ mod cv181x;
 mod dma_windows;
 /// Host driver discovery and binding error types.
 pub mod error;
+#[cfg(any(test, feature = "rknpu"))]
+mod fdt_iommu;
+#[cfg(any(feature = "arm-smmu-v3", feature = "rknpu"))]
+mod iommu_dma;
 mod irq_binding;
 /// Physical MMIO mapping helpers used by host drivers.
 pub mod mmio;
@@ -89,6 +93,8 @@ pub mod mmio;
     feature = "vsock"
 ))]
 mod registration;
+#[cfg(feature = "rknpu")]
+mod rockchip_iommu;
 #[cfg(any(
     feature = "aic8800-wifi",
     feature = "cv181x-sdhci",

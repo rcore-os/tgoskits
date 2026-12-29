@@ -73,7 +73,16 @@ sg2002-dwc2 = ["usb", "dep:sg200x-bsp"]
 xhci-mmio = ["usb"]
 xhci-pci = ["usb", "pci"]
 serial = ["dep:rdif-serial", "dep:some-serial"]
-rknpu = ["rockchip-pm", "rockchip-soc", "dep:rockchip-npu"]
+rknpu = [
+    "dep:ax-sync",
+    "rockchip-pm",
+    "rockchip-soc",
+    "dep:rockchip-npu",
+    "dep:rockchip-iommu",
+    "dep:rdif-iommu",
+    "dep:ax-alloc",
+    "dep:ax-memory-addr",
+]
 rga = ["rockchip-pm", "rockchip-soc", "dep:rockchip-rga"]
 jpeg = ["rockchip-pm", "rockchip-soc", "dep:rockchip-jpeg"]
 rockchip-sdhci = [
@@ -220,6 +229,7 @@ rdif-msi = { workspace = true, optional = true }
 rdif-pcie = { workspace = true, optional = true }
 rdif-iommu = { workspace = true, optional = true }
 arm-smmu-v3 = { workspace = true, optional = true }
+rockchip-iommu = { workspace = true, optional = true }
 ax-memory-addr = { workspace = true, optional = true }
 rdif-pinctrl = { workspace = true, optional = true }
 rdif-power = { workspace = true, optional = true }

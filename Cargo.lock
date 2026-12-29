@@ -1177,6 +1177,7 @@ dependencies = [
  "realtek-rtl8125",
  "riscv_goldfish",
  "rk3588-pci",
+ "rockchip-iommu",
  "rockchip-jpeg",
  "rockchip-npu",
  "rockchip-pm",
@@ -7912,6 +7913,13 @@ dependencies = [
  "mmio-api",
  "rdif-pcie",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rockchip-iommu"
+version = "0.1.0"
+dependencies = [
+ "rdif-iommu",
 ]
 
 [[package]]

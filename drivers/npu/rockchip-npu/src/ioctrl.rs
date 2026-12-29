@@ -537,17 +537,21 @@ impl Rknpu {
             .get_mut(state.task_iter..state.task_iter + task_number)
             .ok_or(RknpuError::InvalidParameter)?;
 
+        let task_base_addr =
+            u32::try_from(args.task_base_addr).map_err(|_| RknpuError::InvalidParameter)?;
+        let regcmd_base_addr =
+            u32::try_from(submit_tasks[0].regcmd_addr).map_err(|_| RknpuError::InvalidParameter)?;
         let job = SubmitRef {
             base: SubmitBase {
                 flags: JobMode::from_bits_retain(args.flags),
-                task_base_addr: args.task_base_addr as _,
+                task_base_addr,
                 core_idx: state.core_idx,
                 int_mask: submit_tasks.last().unwrap().int_mask,
                 int_clear: submit_tasks[0].int_mask,
                 regcfg_amount: submit_tasks[0].regcfg_amount,
             },
             task_number,
-            regcmd_base_addr: submit_tasks[0].regcmd_addr as _,
+            regcmd_base_addr,
         };
         debug!(
             "Submit {task_number} jobs on core {}: {job:#x?}",
@@ -592,7 +596,11 @@ impl Rknpu {
 
 #[cfg(test)]
 mod tests {
-    use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
+    use core::{
+        alloc::Layout,
+        num::{NonZeroU64, NonZeroUsize},
+        ptr::NonNull,
+    };
 
     use dma_api::{
         DeviceDma, DmaAllocHandle, DmaConstraints, DmaDeviceInfo, DmaDirection, DmaError,
@@ -645,6 +653,52 @@ mod tests {
 
     static NOOP_DMA_OP: NoopDmaOp = NoopDmaOp;
 
+    struct NoopTranslatedDmaOp;
+
+    impl DmaOp for NoopTranslatedDmaOp {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        fn domain_id(&self) -> dma_api::DmaDomainId {
+            dma_api::DmaDomainId::Translated(NonZeroU64::new(1).expect("nonzero domain id"))
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _constraints: DmaConstraints,
+            _layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            None
+        }
+
+        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) {}
+
+        unsafe fn alloc_coherent(
+            &self,
+            _constraints: DmaConstraints,
+            _layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            None
+        }
+
+        unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+
+        unsafe fn map_streaming(
+            &self,
+            _constraints: DmaConstraints,
+            _addr: NonNull<u8>,
+            _size: NonZeroUsize,
+            _direction: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            Err(DmaError::NoMemory)
+        }
+
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+    }
+
     fn direct_dma() -> DeviceDma {
         DeviceDma::new(
             DmaDeviceInfo::new(
@@ -654,6 +708,18 @@ mod tests {
             ),
             &NOOP_DMA_OP,
         )
+    }
+
+    fn translated_dma() -> DeviceDma {
+        DeviceDma::new_shared(
+            DmaDeviceInfo::new(
+                dma_api::DmaDomainId::Translated(NonZeroU64::new(1).expect("nonzero domain id")),
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u32::MAX as u64),
+            ),
+            alloc::sync::Arc::new(NoopTranslatedDmaOp),
+        )
+        .expect("translated DMA capability")
     }
 
     #[test]
@@ -672,6 +738,8 @@ mod tests {
         }
         .expect("direct DMA is valid for non-submit GEM operations");
         npu.set_iommu_enabled(true);
+        assert!(!npu.is_iommu_enabled());
+        assert_eq!(npu.action(crate::RknpuAction::GetIommuEn), Ok(0));
         assert!(!npu.user_submit_supported());
 
         let mut args = RknpuSubmit::default();
@@ -679,6 +747,36 @@ mod tests {
         let result = npu.submit_ioctrl(&mut args, &mut tasks, &mut || 0);
 
         assert_eq!(result, Err(RknpuError::IommuError));
+    }
+
+    #[test]
+    fn translated_dma_reports_iommu_en_and_keeps_untrusted_submit_closed() {
+        let mut registers = [0u32; 0x10000 / size_of::<u32>()];
+        // SAFETY: aligned test register bank outlives the device; submit_ioctrl
+        // rejects before touching hardware registers.
+        let mut npu = unsafe {
+            Rknpu::new(
+                &[NonNull::from(&mut registers).cast()],
+                crate::RknpuConfig {
+                    rknpu_type: crate::RknpuType::Rk3588,
+                },
+                translated_dma(),
+            )
+        }
+        .expect("translated DMA must be accepted");
+        assert!(npu.is_iommu_enabled());
+        assert_eq!(npu.action(crate::RknpuAction::GetIommuEn), Ok(1));
+        npu.set_iommu_enabled(false);
+        assert!(npu.is_iommu_enabled());
+        assert_eq!(npu.action(crate::RknpuAction::GetIommuEn), Ok(1));
+        assert!(!npu.user_submit_supported());
+
+        let mut args = RknpuSubmit::default();
+        let mut tasks = [];
+        assert_eq!(
+            npu.submit_ioctrl(&mut args, &mut tasks, &mut || 0),
+            Err(RknpuError::IommuError)
+        );
     }
 
     #[test]

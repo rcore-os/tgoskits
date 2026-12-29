@@ -37,7 +37,7 @@ pub struct PciIrqLease {
     table: MsixTableRegion,
     _table_mmio: mmio_api::Mmio,
     #[cfg(feature = "arm-smmu-v3")]
-    msi_mappings: Vec<super::iommu_dma::MsiMapping>,
+    msi_mappings: Vec<crate::iommu_dma::MsiMapping>,
 }
 
 /// Compatibility name for a PCI MSI-X vector allocation lease.
