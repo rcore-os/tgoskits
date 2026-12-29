@@ -82,7 +82,7 @@ cargo run --bin <目标名>
 运行过程如下：
 
 1. `VfsDomain::new()` 创建一个独立的 VFS 实例。
-2. `SimpleFs::new_with()` 通过 `DirSchema` 注册根目录和 `hello.txt`，文件内容由闭包提上供。
+2. `SimpleFs::new_with()` 通过 `DirSchema` 注册根目录和 `hello.txt`，文件内容由闭包提供。
 3. 从根目录依次调用 `lookup("hello.txt")` 和 `as_file()`，再通过 `read_at()` 从偏移量 `0` 开始读取文件。
 4. 将实际读取的字节转换为 UTF-8 字符串并打印。
 
