@@ -13,7 +13,7 @@ sidebar_label: "测试与限制"
 
 ### 1.1 协议核
 
-对已提交的改动执行 `cargo xtask test --since origin/dev`，确认输出选中 `ax-net`。`components/net/ax-net/tests/stack.rs` 覆盖单槽请求所有权、乱序分片重组、UDP 路径 MTU 与错误投递、TCP 丢包重传与半关闭、双栈端口归属和 IPv6 重复地址检测。
+对已提交的改动执行 `cargo xtask test --since origin/dev`，确认输出选中 `ax-net` 的默认配置和仅启用 `ipv4,udp` 的精简配置。两者运行同一个单槽事件循环，检查挂起、取消、完成和队列满时的行为。默认配置还验证乱序分片重组、UDP 路径 MTU 与错误投递、TCP 丢包重传与半关闭、双栈端口归属和 IPv6 重复地址检测。
 
 ### 1.2 Starry 系统测试
 

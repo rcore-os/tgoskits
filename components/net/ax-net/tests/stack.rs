@@ -18,6 +18,8 @@ fn single_slot_event_loop_preserves_datagrams_and_request_ownership() {
         queue: 1,
         ..Default::default()
     });
+    #[cfg(not(feature = "tcp"))]
+    assert_eq!(stack.open(Kind::Tcp, false), Err(Error::Unsupported));
     let id = stack.open(Kind::Udp, false).unwrap();
     let local = stack.bind(id, SocketAddr::new(LOCAL, 9000)).unwrap();
     assert_eq!(stack.open(Kind::Udp, false), Err(Error::NoBuffer));
