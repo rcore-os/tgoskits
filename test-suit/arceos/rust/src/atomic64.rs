@@ -29,6 +29,7 @@ fn test_u64_operations() {
         value.compare_exchange(11, 13, Ordering::AcqRel, Ordering::Acquire),
         Err(12)
     );
+    assert_eq!(value.load(Ordering::Acquire), 12);
     assert_eq!(
         value.compare_exchange_weak(12, 14, Ordering::AcqRel, Ordering::Acquire),
         Ok(12)
@@ -61,6 +62,29 @@ fn test_u64_operations() {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |_| None)
             .is_err()
     );
+    assert_eq!(value.load(Ordering::Acquire), 0x22);
+}
+
+fn test_u64_carry_across_low_word() {
+    let value = AtomicU64::new(u32::MAX as u64);
+    assert_eq!(
+        value.fetch_add(1, Ordering::AcqRel),
+        u32::MAX as u64,
+        "fetch_add must return the value before the low-word carry"
+    );
+    assert_eq!(value.load(Ordering::Acquire), 1u64 << 32);
+    assert_eq!(value.fetch_sub(1, Ordering::AcqRel), 1u64 << 32);
+    assert_eq!(value.load(Ordering::Acquire), u32::MAX as u64);
+    assert_eq!(
+        value.compare_exchange(
+            u32::MAX as u64,
+            1u64 << 32,
+            Ordering::AcqRel,
+            Ordering::Acquire
+        ),
+        Ok(u32::MAX as u64)
+    );
+    assert_eq!(value.load(Ordering::Acquire), 1u64 << 32);
 }
 
 fn test_i64_operations() {
@@ -70,11 +94,22 @@ fn test_i64_operations() {
     assert_eq!(value.fetch_max(-4, Ordering::AcqRel), -10);
     assert_eq!(value.fetch_min(-9, Ordering::AcqRel), -4);
     assert_eq!(
+        value.compare_exchange(-8, 7, Ordering::AcqRel, Ordering::Acquire),
+        Err(-9)
+    );
+    assert_eq!(value.load(Ordering::Acquire), -9);
+    assert_eq!(
         value.compare_exchange(-9, 7, Ordering::AcqRel, Ordering::Acquire),
         Ok(-9)
     );
     assert_eq!(value.swap(-1, Ordering::SeqCst), 7);
     assert_eq!(value.load(Ordering::SeqCst), -1);
+
+    let boundary = AtomicI64::new(i64::MIN + 1);
+    assert_eq!(boundary.fetch_sub(2, Ordering::AcqRel), i64::MIN + 1);
+    assert_eq!(boundary.load(Ordering::Acquire), i64::MAX);
+    assert_eq!(boundary.fetch_add(2, Ordering::AcqRel), i64::MAX);
+    assert_eq!(boundary.load(Ordering::Acquire), i64::MIN + 1);
 }
 
 fn test_contention_under_timer_ticks() {
@@ -109,9 +144,52 @@ fn test_contention_under_timer_ticks() {
     );
 }
 
+#[cfg(target_arch = "riscv32")]
+fn test_sie_restore() {
+    use ax_cpu::interrupt::{disable_irqs, enable_irqs, irqs_enabled};
+
+    fn exercise(value: &AtomicU64, negative: &AtomicI64) {
+        let _ = value.load(Ordering::Acquire);
+        value.store(1, Ordering::Release);
+        let _ = value.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+        let _ = value.fetch_add(1u64 << 32, Ordering::AcqRel);
+        let _ = AtomicExt::try_update(value, Ordering::AcqRel, Ordering::Acquire, |old| {
+            Some(old.wrapping_add(1))
+        });
+        let _ = negative.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    let value = AtomicU64::new(0);
+    let negative = AtomicI64::new(-1);
+    let restore = irqs_enabled();
+
+    enable_irqs();
+    assert!(irqs_enabled(), "SIE probe must start enabled");
+    exercise(&value, &negative);
+    assert!(
+        irqs_enabled(),
+        "64-bit atomics must restore an initially enabled SIE"
+    );
+
+    disable_irqs();
+    assert!(!irqs_enabled(), "SIE probe must start disabled");
+    exercise(&value, &negative);
+    assert!(
+        !irqs_enabled(),
+        "64-bit atomics must keep an initially disabled SIE disabled"
+    );
+
+    if restore {
+        enable_irqs();
+    }
+}
+
 pub fn run() -> crate::TestResult {
     test_u64_operations();
+    test_u64_carry_across_low_word();
     test_i64_operations();
+    #[cfg(target_arch = "riscv32")]
+    test_sie_restore();
     test_contention_under_timer_ticks();
     println!("atomic64: 64-bit atomic operations OK");
     Ok(())

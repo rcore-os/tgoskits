@@ -20,6 +20,7 @@ fn test_spin_lock_contention() {
     // The raw-lock holder disables preemption and IRQs; on one CPU the
     // releaser cannot be scheduled.
     if ax_std::os::arceos::task::sched::cpu_topology_len().unwrap_or(1) <= 1 {
+        println!("task-yield spin-lock contention skipped: requires SMP >= 2");
         return;
     }
     let lock = Arc::new(RawSpinLock::new(()));
