@@ -16,7 +16,7 @@ const RISCV64_TARGET: &str = "riscv64gc-unknown-none-elf";
 const RISCV32_TARGET: &str = "riscv32imac-unknown-none-elf";
 const AARCH64_IMAGE_MAGIC: &str = "0x644d5241";
 const IMAGE_SIZE_OFFSET: &str = "0000000000000010:";
-const RISCV64_PRIMARY_ENTRY: &str = "someboot::arch::entry::primary_head_entry";
+const RISCV_PRIMARY_ENTRY: &str = "someboot::arch::entry::primary_head_entry";
 
 /// Linux arm64 kexec places the initrd at `kernel + image_size`. `_head` must
 /// size the image to `__kernel_code_end - _head` (covering BSS and the CPU0
@@ -118,7 +118,7 @@ fn riscv64_image_header_sizes_bss_and_boot_stack() {
 #[test]
 fn riscv_direct_boot_enables_fp_before_entering_rust() {
     let riscv32_spec = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/targets/bare/riscv32imac-unknown-none-elf.json");
+        .join("../../tools/targets/bare/riscv32imac-unknown-none-elf.json");
     let archives = [
         (
             "RISC-V64",

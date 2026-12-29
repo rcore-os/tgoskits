@@ -864,7 +864,7 @@ class Riscv32SuitePathTests(unittest.TestCase):
                 "tests/system/arceos/qemu/rust/build-riscv32imac-unknown-none-elf.toml",
                 {"riscv32"},
             ),
-            ("scripts/targets/std/pie/riscv32gc-unknown-linux-musl.json", {"riscv32"}),
+            ("tools/targets/std/pie/riscv32gc-unknown-linux-musl.json", {"riscv32"}),
         ):
             with self.subTest(path=path):
                 self.assertEqual(ci_suite._arches_for_path(Path(path)), expected)
