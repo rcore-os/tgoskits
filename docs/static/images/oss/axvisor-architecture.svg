@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 920" role="img">
-<title>AxVisor 客户机与虚拟化运行架构</title><desc>客户机由 AxvmManager 和 AxvmRuntime 管理；配置、虚拟设备、地址空间和 ax-cpu 的架构虚拟化后端组合在 ArceOS 宿主运行时之上。</desc>
+<title>AxVisor 客户机与虚拟化运行架构</title><desc>客户机由 AxvmManager 和 AxvmRuntime 管理；配置、虚拟设备、地址空间和 ax-cpu 的架构虚拟化后端组合在 共享运行时之上。</desc>
 <rect x="1" y="1" width="1098" height="918" rx="24" fill="var(--os-diagram-bg, #f7f9fb)" stroke="var(--os-diagram-border, #d7e2e9)"/>
 <g font-family="system-ui, sans-serif" fill="var(--os-diagram-text, #263d4a)">
 <text x="40" y="42" font-size="26" font-weight="650" text-anchor="start">AxVisor · 组件化 Type-I Hypervisor</text>
@@ -58,8 +58,8 @@
 </g>
 <path d="M550 698V716m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>
 <g><rect x="40.0" y="727" width="1020.0" height="80" rx="12" fill="var(--os-diagram-accent-bg, #e6f4ee)" stroke="var(--os-accent, #0f766e)" stroke-width="1.5"/>
-<text x="550.0" y="757" font-size="22" font-weight="650" text-anchor="middle">ArceOS 宿主运行能力</text>
-<text x="550.0" y="786" font-size="17" font-weight="400" text-anchor="middle">ax-std · ax-runtime · ax-task · ax-sync · ax-hal</text>
+<text x="550.0" y="757" font-size="22" font-weight="650" text-anchor="middle">共享宿主运行能力</text>
+<text x="550.0" y="786" font-size="17" font-weight="400" text-anchor="middle">ax-std · ax-runtime · ax-task · ax-sync · ax-plat</text>
 </g>
 <path d="M550 808V826m-6-8 6 8 6-8" fill="none" stroke="var(--os-diagram-arrow, #779bab)" stroke-width="2"/>
 <g><rect x="40.0" y="837" width="1020.0" height="66" rx="12" fill="var(--os-diagram-cell, #fff)" stroke="var(--os-diagram-border, #d7e2e9)" stroke-width="1.5"/>

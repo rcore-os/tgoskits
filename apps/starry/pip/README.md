@@ -1,6 +1,6 @@
 # pip 测试.
 
-在 StarryOS (Alpine rootfs) 上验证 Python pip 的常用操作。
+在 Starry (Alpine rootfs) 上验证 Python pip 的常用操作。
 
 ## 测试内容
 

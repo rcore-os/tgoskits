@@ -49,7 +49,7 @@ Handlers never drain queues, allocate, query `rdrive`, or complete callers.
 
 ## QEMU Smoke Test
 
-The StarryOS NVMe rootfs test boots with an NVMe disk and installs curl inside the guest:
+The Starry NVMe rootfs test boots with an NVMe disk and installs curl inside the guest:
 
 ```shell
 cargo xtask starry test qemu --arch x86_64 -c nvme-rootfs-apk-curl

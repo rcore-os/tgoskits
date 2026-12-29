@@ -28,7 +28,7 @@ TGOSKits 的内核和驱动使用项目原生锁。需要为第三方库实现 `
 | 字段 | 作用 |
 |---|---|
 | `lock-adapters` | 从工作区相对 Rust 文件路径映射到允许实现 `RawMutex` 的具体类型名列表。空列表只允许该文件使用 `ax_sync::lock_api` 接入第三方库，不能直接使用 `lock_api` 或实现适配器。空表表示没有例外。 |
-| `lock-api-reexports` | 按工作区相对文件路径登记可重导出的第三方 trait。仅 `components/ax-sync/src/lock_api.rs` 可直接重导出 `RawMutex` 和 `RawRwLock`；此项不授权实现后端。 |
+| `lock-api-reexports` | 按工作区相对文件路径登记可重导出的第三方 trait。仅 `components/sync/ax-sync/src/lock_api.rs` 可直接重导出 `RawMutex` 和 `RawRwLock`；此项不授权实现后端。 |
 | `private-lock-types` | 禁止通过 `pub use` 或可见类型别名直接导出的后端类型名列表。 |
 
 `locks::Policy::load` 每次核对所有成员包的普通依赖，包括仅更改清单的增量检查。`spinning_top::Spinlock` 本身是 `lock_api::Mutex` 的别名，普通依赖中也禁止引入 `spinning_top`。未登记适配器的包直接依赖 `lock_api` 会失败。`LockCheck` 使用 Cargo 解析后的依赖名和别名检查选中的源文件，拒绝在适配文件以外直接访问 `lock_api`，拒绝未登记的 `RawMutex` 实现、`RawRwLock` 实现及外部 `spin::Mutex` 和 `spin::RwLock`。开发依赖和构建依赖不参与普通依赖匹配。使用项目的 `crate::spin` 模块不会触发第三方锁检查。
@@ -76,13 +76,13 @@ flowchart LR
 
 | 代码位置 | 作用 |
 |----------|------|
-| `scripts/axbuild/src/cli/mod.rs` | `SyncLintArgs` 参数定义与命令分派 |
-| `scripts/axbuild/src/checks/sync_lint/mod.rs` | 检查入口、结果打印与退出码 |
-| `scripts/axbuild/src/checks/sync_lint/git.rs` | 通过 cargo metadata 枚举 workspace 包和 Rust 源文件；`--since` 增量选择 |
-| `scripts/axbuild/src/checks/sync_lint/locks.rs` | 读取工作区锁适配策略，检查依赖、源码路径、实现与导出 |
-| `scripts/axbuild/src/checks/sync_lint/parser.rs` | `syn` 语法分析与 `Analyzer` 访问者，产生 `Finding` |
-| `scripts/axbuild/src/checks/sync_lint/rules.rs` | 规则枚举、`AtomicAccess` / `AccessSummary` / `AnalysisResult` 数据模型 |
-| `scripts/axbuild/src/checks/sync_lint/tests.rs` | 每条规则的回归用例 |
+| `tools/axbuild/src/cli/mod.rs` | `SyncLintArgs` 参数定义与命令分派 |
+| `tools/axbuild/src/checks/sync_lint/mod.rs` | 检查入口、结果打印与退出码 |
+| `tools/axbuild/src/checks/sync_lint/git.rs` | 通过 cargo metadata 枚举 workspace 包和 Rust 源文件；`--since` 增量选择 |
+| `tools/axbuild/src/checks/sync_lint/locks.rs` | 读取工作区锁适配策略，检查依赖、源码路径、实现与导出 |
+| `tools/axbuild/src/checks/sync_lint/parser.rs` | `syn` 语法分析与 `Analyzer` 访问者，产生 `Finding` |
+| `tools/axbuild/src/checks/sync_lint/rules.rs` | 规则枚举、`AtomicAccess` / `AccessSummary` / `AnalysisResult` 数据模型 |
+| `tools/axbuild/src/checks/sync_lint/tests.rs` | 每条规则的回归用例 |
 
 ## 语法分析架构
 

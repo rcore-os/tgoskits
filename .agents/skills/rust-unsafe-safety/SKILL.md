@@ -5,6 +5,8 @@ description: 编写、修改、封装或审查 TGOSKits 中的 unsafe 块、unsa
 
 # Rust 非安全代码健全性
 
+审查时直接按下文的不变量检查代码。遇到术语不清、无法举证或项目特有规则时，选读对应参考资料。下文要求完整阅读、联读其他技能和本地运行的步骤适用于非审查任务。审查按审查入口的权限执行。
+
 ## 1. 适用方式
 
 本技能关注 Rust 编译器不能证明、必须由实现者维护的内存安全前置条件。任何新增或改变 `unsafe` 边界的改动都要完整阅读 [契约与证明](references/contracts-and-proofs.md)。涉及硬件、外部函数接口、用户地址空间或直接内存访问时，还要完整阅读 [硬件与外部边界](references/hardware-and-foreign-boundaries.md)。

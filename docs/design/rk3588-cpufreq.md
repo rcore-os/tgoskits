@@ -3,10 +3,10 @@
 Orange Pi 5 Plus 有三个独立 CPU 调频域：A55 cpu0-3、A76 cpu4-5、A76 cpu6-7，
 对应 SCMI 时钟号 0、2、3。每个域共用一个时钟和一条 CPU/mem 电源轨。
 `rdif-cpufreq` 描述通用调频域、OPP、限制和硬件错误；
-`ax-runtime::cpufreq` 为 ArceOS、StarryOS 和 Axvisor 提供唯一的 governor 工作线程。
+`ax-runtime::cpufreq` 为 ArceOS、Starry 和 Axvisor 提供唯一的 governor 工作线程。
 RK3588 的 OPP 表筛选、温度规则、DSU 约束和转换顺序位于 `rockchip-soc::rk3588`，
 `ax-driver::soc::rockchip` 负责 FDT 探测以及 SCMI、PMIC、OTP、TSADC、GRF 的资源适配。
-原 `ax-driver::cpufreq` 公共门面和 StarryOS 校准入口已移除；内核调用方通过
+原 `ax-driver::cpufreq` 公共门面和 Starry 校准入口已移除；内核调用方通过
 `ax-runtime::cpufreq` 发起串行请求。
 
 调频策略属于通用运行时能力，`ax-runtime` 和 `ax-std` 只依赖
@@ -118,13 +118,13 @@ SCMI rate 请求，随后恢复普通 rate；除下述旧固件兼容路径外�
 使用 BSP 同样的旧固件路径；其他拒绝或读回失败仍关闭该域高档。旧固件不会报告
 length 是否生效，因而该例外必须由对应板卡的绑核 PMU 频率测量和领域审查共同约束。
 
-高档当前只对实体板验证过的标准 SKU 分档开放：A55 PVTM 档 0、1、3，
+高档当前只对实体板验证过的标准 SKU 分档开放：A55 PVTM 档 0、1、2、3，
 两组大核 PVTM 档 0、3、4。J/M SKU 的 CPUFreq 选择当前关闭；其他未认证分档
 也不会进入可用列表；
 大核未完成 PVTM/GRF 确认时回到 816 MHz。即使 DT
 列出更高频率，也不因静态表存在就开放。
 板卡适配层的 `board::verified_maximum_hz` 还限制已验证分档的频率：A55 档
-0/1/3 不超过 1.8 GHz，大核档 0/4 不超过 2.256 GHz，档 3 不超过 2.352 GHz。
+0/1/2/3 不超过 1.8 GHz，大核档 0/4 不超过 2.256 GHz，档 3 不超过 2.352 GHz。
 `select_domain_opps` 在公布 OPP 前过滤超出本分档实测上限的 DT 行，
 使 `performance` 和固定请求不能选择尚未测量的高档。新增分档或提高上限
 需补齐对应实体板的轨电压读回和绑核频率测量，再更新这道门控。
@@ -269,7 +269,7 @@ A55 约 1.827 GHz，大核约 2.241-2.252 GHz，三域最低档约 396 MHz。
 同一型号的板卡在受控温度用例中完成三域热限制降档与恢复，并确认低温下
 750 mV 轨电压读回和约 396 MHz 的实际频率。此项是合成温度的电源、时钟和
 软件策略闭环测试，不是实体芯片在 9 °C 或 86 °C 环境下的热稳定性证明。
-StarryOS 的 `native-hardware-smoke` 在 `OrangePi-5-Plus-3` 通过，宿主启动
+Starry 的 `native-hardware-smoke` 在 `OrangePi-5-Plus-3` 通过，宿主启动
 `Ondemand`，筛得 1.8/2.256/2.256 GHz；Axvisor 的
 `--board orangepi-5-plus --test-case linux` 冒烟用例在 `OrangePi-5-Plus-2` 通过，宿主启动
 `Ondemand`，筛得 1.8/2.352/2.352 GHz，Linux 客户机进入 shell。
@@ -285,6 +285,18 @@ Host bootarg `cpufreq.fixed_frequency_hz=1800000000,2256000000,2256000000`
 PMIC 轨电压、GRF read margin、SCMI 时钟读回和 Host 固定策略闭环；没有绑核
 PMU 周期计数测量，因此只按 Host fixed 交付 OPP 和 LMBench 实际对照结果报告，
 不把该板新增档位报告为已完成 PMU 绑核实测或 native 交接验证。
+
+2026-12-25 的 `BallPick-Robot` 运行补齐了标准 SKU A55 PVTM 档 2 的板级
+实测门控：OTP 标准 bin=0，PVTM 为 A55 档 2、A76b0/b1 档 3，三域最大 OPP
+为 1.8/2.352/2.352 GHz。执行 ArceOS `cpufreq` 板卡用例时，绑核 PMU 周期计数
+与 CNTVCT 实测 A55 四核最高档约 1.828-1.829 GHz（偏差 1%），两个 A76 域
+分别约 2.250-2.251 GHz 与 2.259 GHz（对 2.352 GHz 目标偏差 4%/3%），
+三域最低 408 MHz 档实测约 396 MHz；三域最高/最低切换、并发请求和合成
+高低温限制均通过，输出 `CPU_CPUFREQ_THERMAL_OK` 与 `CPU_CPUFREQ_OK`。
+同一用例在 `BallPick-Robot-Real` 上复测通过：A55 档 3 最高档实测
+约 1.829-1.830 GHz，A76b0/b1 档 4 最高档实测约 2.283-2.284 GHz 和
+2.299-2.301 GHz，最低档约 396 MHz。本轮据此把 A55 档 2 纳入已验证标准 SKU
+档位；A76 档 3/4 的现有门控在 A55 筛选成功后自动生效。
 
 ### 4.3 合入门禁
 

@@ -11,7 +11,7 @@
   <rect x="70" y="112" width="200" height="54" class="box boot"/><text x="170" y="135" text-anchor="middle" class="label">UEFI / U-Boot</text><text x="170" y="155" text-anchor="middle" class="small">DTB 与固件内存表</text>
   <rect x="340" y="112" width="200" height="54" class="box boot"/><text x="440" y="135" text-anchor="middle" class="label">someboot</text><text x="440" y="155" text-anchor="middle" class="small">固定容量内存图</text>
   <rect x="610" y="112" width="220" height="54" class="box boot"/><text x="720" y="135" text-anchor="middle" class="label">启动页表与对象</text><text x="720" y="155" text-anchor="middle" class="small">early bump 所有权</text>
-  <rect x="900" y="112" width="220" height="54" class="box boot"/><text x="1010" y="135" text-anchor="middle" class="label">axplat-dyn / ax-hal</text><text x="1010" y="155" text-anchor="middle" class="small">规范化 Free / Reserved / MMIO</text>
+  <rect x="900" y="112" width="220" height="54" class="box boot"/><text x="1010" y="135" text-anchor="middle" class="label">axplat-dyn / ax-plat</text><text x="1010" y="155" text-anchor="middle" class="small">规范化 Free / Reserved / MMIO</text>
   <path d="M270 139H340M540 139H610M830 139H900" class="line"/>
   <rect x="35" y="220" width="1130" height="230" rx="18" class="group core"/>
   <text x="60" y="251" class="label">公共运行时机制</text>
@@ -19,7 +19,7 @@
   <rect x="75" y="365" width="220" height="60" class="box core"/><text x="185" y="389" text-anchor="middle" class="label">buddy-slab-allocator</text><text x="185" y="411" text-anchor="middle" class="small">多 section Buddy + 每 CPU Slab</text>
   <rect x="360" y="280" width="220" height="60" class="box core"/><text x="470" y="304" text-anchor="middle" class="label">page-table-generic</text><text x="470" y="326" text-anchor="middle" class="small">无架构递归遍历</text>
   <rect x="360" y="365" width="220" height="60" class="box core"/><text x="470" y="389" text-anchor="middle" class="label">ax-memory-addr</text><text x="470" y="411" text-anchor="middle" class="small">地址与半开范围</text>
-  <rect x="645" y="280" width="220" height="60" class="box core"/><text x="755" y="304" text-anchor="middle" class="label">Host Stage-1</text><text x="755" y="326" text-anchor="middle" class="small">axcpu + ax-hal</text>
+  <rect x="645" y="280" width="220" height="60" class="box core"/><text x="755" y="304" text-anchor="middle" class="label">Host Stage-1</text><text x="755" y="326" text-anchor="middle" class="small">ax-mm + axplat-arch</text>
   <rect x="645" y="365" width="220" height="60" class="box core"/><text x="755" y="389" text-anchor="middle" class="label">Guest Stage-2</text><text x="755" y="411" text-anchor="middle" class="small">axvm 架构适配</text>
   <rect x="930" y="322" width="190" height="60" class="box core"/><text x="1025" y="346" text-anchor="middle" class="label">ax-memory-set</text><text x="1025" y="368" text-anchor="middle" class="small">区域与 backend</text>
   <path d="M185 340V365M470 340V365M580 310H645M580 395H645M865 352H930" class="line"/>

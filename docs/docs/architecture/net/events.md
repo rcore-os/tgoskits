@@ -5,18 +5,18 @@ sidebar_label: "网络事件"
 
 # 网络事件
 
-网络事件把网络运行时的状态转移报成 `net:*` tracepoint，供 tracefs 与 eBPF 消费。事实由网络栈自己的状态所有者产生，`ax-net` 拥有事实与窄观察端口，StarryOS 拥有事件名称、记录格式与启用状态；事件可被关闭或丢弃，因此不能代替 `NetQueueStats`、`net_queue_snapshots()` 或 `/proc/net/dev` 的累计。
+网络事件把网络运行时的状态转移报成 `net:*` tracepoint，供 tracefs 与 eBPF 消费。事实由网络栈自己的状态所有者产生，`ax-net` 拥有事实与窄观察端口，Starry 拥有事件名称、记录格式与启用状态；事件可被关闭或丢弃，因此不能代替 `NetQueueStats`、`net_queue_snapshots()` 或 `/proc/net/dev` 的累计。
 
 事件清单当前包含五个队列边界事件（`net:queue_poll_round`、`net:queue_rearm`、`net:queue_backpressure`、`net:tx_submit`、`net:rx_publish`）与一个协议执行器的事件 `net:proto_yield`。其余候选（IRQ、最终丢弃、协议侧交接边界）按各自准入条件逐项加入，未加入前不对外承诺字段。
 
 ## 1. 观察端口
 
-`ax-net` 不依赖 StarryOS 或 `ax-tracepoint`，事件事实经一个窄观察端口交给操作系统适配层：
+`ax-net` 不依赖 Starry 或 `ax-tracepoint`，事件事实经一个窄观察端口交给操作系统适配层：
 
 ```mermaid
 flowchart LR
     A[队列执行器与协议执行器] -->|一次状态转移| B[ax-net 观察端口]
-    B -->|已发布 gate| C[StarryOS tracepoint 适配]
+    B -->|已发布 gate| C[Starry tracepoint 适配]
     C -->|启用时| D[tracefs 与 eBPF 消费者]
     A -->|已有累计| E[NetQueueStats 与 net_queue 快照]
 ```
@@ -28,7 +28,7 @@ flowchart LR
 - 未安装端口等价于没有消费者：状态转换与结果不变。
 - 安装发生在网络运行时已经运行之后，因此安装前完成的轮次不会被报告；这一段丢事件窗口是端口语义的一部分，不由缓存补偿。
 
-`publish_<event>_gate()` 由 StarryOS 写入：启用事实仍由 `ax-tracepoint` 的门控拥有，运行时不维护第二份真相。查询 gate 与真正触发之间允许启停竞争，生成的事件函数仍会做最终门控检查。报告点在进入端口之前会组装报告值（一个 `Copy` 结构），这一步不受门控保护。
+`publish_<event>_gate()` 由 Starry 写入：启用事实仍由 `ax-tracepoint` 的门控拥有，运行时不维护第二份真相。查询 gate 与真正触发之间允许启停竞争，生成的事件函数仍会做最终门控检查。报告点在进入端口之前会组装报告值（一个 `Copy` 结构），这一步不受门控保护。
 
 ## 2. 事件清单
 
@@ -132,7 +132,7 @@ Linux 对照：Linux 没有同一个协议执行器对象；`napi:napi_poll` 的
 
 ## 3. 启停与成本
 
-- 事件由 `ax-tracepoint` 的每事件门控拥有。`tracefs` 的 `enable` 与 `perf`/BPF 附着都会改变回调集合，StarryOS 在回调集合变化的同一处把结果镜像到运行时的已发布标志。
+- 事件由 `ax-tracepoint` 的每事件门控拥有。`tracefs` 的 `enable` 与 `perf`/BPF 附着都会改变回调集合，Starry 在回调集合变化的同一处把结果镜像到运行时的已发布标志。
 - 镜像只在回调集合变化时更新，因此存在三种状态。**无回调**：队列执行器进入端口只付一次已发布标志读取与分支，不构造记录、不读时钟、不做格式化。**有回调且采集已启用**：完整付出记录构造与 `trace_pipe` 管线的成本。**有回调但采集未启用**（perf 附着后未 `enable`，或 `DISABLE` 之后）：镜像仍为真，事件函数照常被调用并遍历回调，最终由每个回调自己的启用位拦下——这一态按“无回调”以外处理，其开销与启用态同量级地走到分发入口。
 - 事实所有者侧在进入端口前会组装报告值（本例是拷贝一个 `Copy` 结构），这一步发生在门控检查之前，编译器可以把它下沉到标志检查之后但不作保证；因此关闭态的准确口径是「一次已发布标志读取加分支，外加一次栈上报告值填充」。
 - 逐帧事件（2.4、2.5）是成本上的主要观察对象：关闭态每帧付一次已发布标志读取与分支，外加一次栈上报告值填充，启用态每帧一条记录；记录进入固定容量的 ingress 环，高频负载下会丢弃（丢弃由 trace 侧计数，事件不承诺不丢）。现有测试没有量化这一成本，也从未宣称可忽略。
@@ -146,7 +146,7 @@ Linux 对照：Linux 没有同一个协议执行器对象；`napi:napi_poll` 的
 ## 5. 验收
 
 - `ax-net` 单元测试覆盖：每次 poll 恰一条报告、提前返回不重复报告、失败轮次报告真实工作量、端口开关与有无消费者都不改变 `GroupPollOutcome`；rearm 的四种结局各自恰一条、背压只在可重试拒绝时出现且被拒帧不报为已提交、`tx_submit`/`rx_publish` 每次接纳/发布恰一条（含发布被拒时不报告）；协议执行的预算判定在次数上限、时间上限与两者同时三种情况下分类正确。
-- StarryOS 系统用例 `qemu/system/net-events` 覆盖：六个事件都可发现且 `format` 声明了文档字段、关闭后同样流量不再产生记录；流量驱动的四个事件（`queue_poll_round`、`tx_submit`、`rx_publish`、`proto_yield`）还要证明启用时真实出现记录，并校验记录内部自洽（结果码在取值范围内、工作量不超过预算、帧长非零、owner CPU 落在在线集合内）。
+- Starry 系统用例 `qemu/system/net-events` 覆盖：六个事件都可发现且 `format` 声明了文档字段、关闭后同样流量不再产生记录；流量驱动的四个事件（`queue_poll_round`、`tx_submit`、`rx_publish`、`proto_yield`）还要证明启用时真实出现记录，并校验记录内部自洽（结果码在取值范围内、工作量不超过预算、帧长非零、owner CPU 落在在线集合内）。
 - 覆盖边界：`queue_rearm` 的非空闲结局与 `queue_backpressure` 需要设备真的竞态或真的忙，QEMU 环境不保证触发；这两者的语义由 `ax-net` 单元测试覆盖——rearm 的四种结局、背压的 TX 提交重试、TX 提交链路不可用、RX 补投重试，以及「永久拒绝既不报接纳也不报背压」各有用例，系统用例只保证装配与格式。
 - 覆盖边界：`proto_yield` 的触发边界在协议执行器线程的调度循环内，环路粘合无法在 host 单测里到达；单测覆盖的是预算分类，端口机制由其余五个事件共用的 `ObservationPort` 用例覆盖（`proto_yield` 自身没有直接的端口用例），真实触发由系统用例负责证明——系统用例对全部流量驱动事件统一等待，因此该事件在流量窗口内通常出现，机制上不保证每个唤醒周期都产生记录。
 - eBPF 冒烟只证明 `load → attach → enable → read` 附着链路，不定义事件语义。

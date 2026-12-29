@@ -3,20 +3,20 @@ sidebar_position: 1
 sidebar_label: "概述"
 ---
 
-# StarryOS
+# Starry
 
-StarryOS 始终构建 workspace package `starryos`，不提供 ArceOS 式的 `--package` 选择。它在共享构建/运行/测试命令之上增加 rootfs、应用用例、性能剖析和内核模块工作流。
+Starry 始终构建 workspace package `starry`，不提供 ArceOS 式的 `--package` 选择。它在共享构建/运行/测试命令之上增加 rootfs、应用用例、性能剖析和内核模块工作流。
 
 ## 1. 命令边界
 
-StarryOS 的固定内核构建单元使其命令围绕运行资产和扩展工作流展开。下表将顶层入口与其负责的工程对象对应，避免把 app、perf 或 kmod 当作普通内核构建的参数。
+Starry 的固定内核构建单元使其命令围绕运行资产和扩展工作流展开。下表将顶层入口与其负责的工程对象对应，避免把 app、perf 或 kmod 当作普通内核构建的参数。
 
 | 命令 | 职责 |
 | --- | --- |
 | `build` / `qemu` / `uboot` / `board` | 构建内核并在相应运行目标启动 |
 | `test qemu` / `test board` | 运行 Starry 测试套件 |
 | `rootfs` | 拉取并准备默认 managed rootfs |
-| `app list/qemu/board` | 发现并运行 `apps/starry/` 的声明式应用用例，以及 `benchmarks/starry/` 的 nightly 性能用例 |
+| `app list/qemu/board` | 发现并运行 `apps/starry/` 的声明式应用用例，以及 `tests/benchmarks/starry/` 的 nightly 性能用例 |
 | `perf` | qperf 性能采集和报告 |
 | `kmod build` | 构建 Rust 或 C 可加载模块，并可注入 rootfs |
 | `defconfig <preset>` / `config ls/show` | 导出、列出或展示内置 Rust 配方 |
@@ -31,9 +31,9 @@ StarryOS 的固定内核构建单元使其命令围绕运行资产和扩展工�
 Starry 的 Rust 预设为 build/qemu/kmod 提供 target 与能力基线，用户 TOML 可以稀疏覆盖或完全自定义；QEMU 文件单独描述启动。`StarryConfig` 保存最终公共字段和显式 ITS 关联，资源不参与 Cargo 身份。
 
 ```text
-scripts/axbuild/src/starry/config/presets/  # Rust 构建配方
-os/StarryOS/configs/board/                 # 保留 ITS/DTB 和板卡运行 TOML
-os/StarryOS/configs/qemu/                  # QEMU 启动 TOML
+tools/axbuild/src/starry/config/presets/  # Rust 构建配方
+platforms/axplat-dyn/boards/<board>/{boot,hardware,starry}/   # 启动配方、设备树和运行 TOML
+platforms/axplat-dyn/boards/qemu-<arch>/starry/                  # QEMU 启动 TOML
 ```
 
 ### 2.2 默认配置
@@ -41,7 +41,7 @@ os/StarryOS/configs/qemu/                  # QEMU 启动 TOML
 `prepare_starry_request()` 在无文件来源时按 target 的明确映射展开标准 QEMU 预设，不复制或生成配置文件。只有显式 `defconfig <preset>` 原子导出到：
 
 ```text
-tmp/axbuild/config/starryos/build-<target>.toml
+tmp/axbuild/config/starry/build-<target>.toml
 ```
 
 三个 SG2002 预设显式关联 ITS，导出保存 `fit_its` 路径而不复制资源。`defconfig` 写出成功后更新文件选择，失败不改快照；`config ls/show` 不持久化选择。旧快照指向已删除编译模板时会给出迁移提示。

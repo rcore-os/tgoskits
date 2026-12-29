@@ -1,7 +1,7 @@
-# StarryOS GDB Smoke
+# Starry GDB Smoke
 
 This app prepares an Alpine rootfs overlay with guest `gdb`, `gdbserver`, and
-tiny target programs for StarryOS user-space debugger smoke testing. The native
+tiny target programs for Starry user-space debugger smoke testing. The native
 GDB smoke and the single-process gdbserver smoke are available on riscv64,
 aarch64, loongarch64, and x86_64.
 
@@ -53,7 +53,7 @@ Success requires all `GDB_NATIVE_*` markers from
 
 ## Manual Native GDB Demo
 
-Use this entry when you want an interactive StarryOS shell:
+Use this entry when you want an interactive Starry shell:
 
 ```bash
 cargo xtask starry app qemu -t gdb-smoke --arch x86_64 \
@@ -73,7 +73,7 @@ docker exec -it tgoskits-dev cargo xtask starry app qemu -t gdb-smoke --arch ris
 This keeps QEMU's serial console interactive inside Docker. Use `Ctrl+A`, then
 `x`, to leave the QEMU console after the manual demo.
 
-Inside StarryOS:
+Inside Starry:
 
 ```bash
 gdb /usr/bin/gdb-native-smoke-target
@@ -111,7 +111,7 @@ docker exec -it tgoskits-dev cargo xtask starry app qemu -t gdb-smoke --arch ris
   --qemu-config qemu-riscv64-manual.toml
 ```
 
-Inside StarryOS:
+Inside Starry:
 
 ```bash
 gdb-native-tui.sh
@@ -149,7 +149,7 @@ continue
 quit
 ```
 
-For the current StarryOS TTY implementation, prefer disabling TUI before
+For the current Starry TTY implementation, prefer disabling TUI before
 continuing the target to process exit. `layout regs` is useful while the process
 is stopped, but after the inferior exits GDB may still try to refresh the
 register window and leave stale full-screen drawing on the serial console.
@@ -310,7 +310,7 @@ docker exec -it tgoskits-dev cargo xtask starry app qemu -t gdb-smoke --arch ris
 This manual config keeps the guest shell open and forwards host TCP port 1234 to
 guest TCP port 1234.
 
-Inside StarryOS, start `gdbserver` and leave it waiting for the host GDB:
+Inside Starry, start `gdbserver` and leave it waiting for the host GDB:
 
 ```bash
 gdbserver 0.0.0.0:1234 /usr/bin/gdbserver-smoke-target

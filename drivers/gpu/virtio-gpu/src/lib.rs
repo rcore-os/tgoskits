@@ -33,7 +33,7 @@
 //! and serializes on it.
 //!
 //! The crate is `#![no_std]` and only needs `alloc`. It has no dependency on
-//! `rdrive`, StarryOS, ArceOS or the Linux DRM UAPI. The optional `render`
+//! `rdrive`, Starry, ArceOS or the Linux DRM UAPI. The optional `render`
 //! feature provides managed VirtIO resources and contexts, plus the native display
 //! transaction implementation over the same protocol object.
 //!

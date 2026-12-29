@@ -39,7 +39,7 @@ esac
 CMUX_TUI_URL="https://registry.npmjs.org/${CMUX_TUI_PKG}/-/${CMUX_TUI_PKG}-${CMUX_TUI_VERSION}.tgz"
 
 # Reuse the exact Claude Code and Codex CLI asset pins and cache paths from
-# apps/starry/claude-code and apps/starry/codex-cli on x86_64 (both StarryOS
+# apps/starry/claude-code and apps/starry/codex-cli on x86_64 (both Starry
 # harnesses currently ship x86_64 binaries only).
 CLAUDE_VERSION="2.1.331"
 CLAUDE_URL="https://downloads.claude.ai/claude-code-releases/${CLAUDE_VERSION}/linux-x64-musl/claude"

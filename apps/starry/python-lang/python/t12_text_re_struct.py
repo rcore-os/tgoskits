@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Text processing + regular expressions + binary struct — carpet coverage for StarryOS python-lang (#764)."""
+"""Text processing + regular expressions + binary struct — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):
@@ -15,7 +15,7 @@ def chk(name, cond, info=""):
 # objects, group machinery, and every regex construct. How: drive each
 # documented function/method with inputs whose result is fully known;
 # expected per the CPython "re" docs; why: re backs nearly all text
-# parsing and the bytecode VM (sre) must behave identically on StarryOS.
+# parsing and the bytecode VM (sre) must behave identically on Starry.
 # ======================================================================
 
 import re
@@ -329,7 +329,7 @@ chk("seqmatcher_find_longest",
 # Cover name/lookup/category/numeric/decimal/digit + the four
 # normalization forms NFC/NFD/NFKC/NFKD + combining/bidirectional.
 # How: query known code points; expected per the UCD; why: correct
-# Unicode handling is required for any non-ASCII text on StarryOS.
+# Unicode handling is required for any non-ASCII text on Starry.
 # ======================================================================
 
 import unicodedata
