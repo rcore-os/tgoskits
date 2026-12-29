@@ -343,7 +343,7 @@ fn render_proc_net_dev_from_stats(stats: &[ax_net::NetDevStats]) -> String {
     buf
 }
 
-pub(super) fn render_proc_net_snmp() -> String {
+pub(super) fn render_proc_net_snmp(_network: &NetNamespaceView) -> String {
     // Smoltcp 0.13.1 does not expose per-protocol cumulative counters
     // (retransmits, out-of-order, etc.) through its public socket API.
     // This file exists for Linux compatibility and reports zero counters;

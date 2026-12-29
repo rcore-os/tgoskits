@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include "test_framework.h"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
@@ -177,7 +178,7 @@ struct route_dump_case {
     int expect_default;
 };
 
-static void check_getroute_dump(int fd, const struct route_dump_case *test) {
+static in_addr_t check_getroute_dump(int fd, const struct route_dump_case *test) {
     static unsigned int sequence = 0x4100;
     struct {
         struct nlmsghdr_inl nh;
@@ -205,7 +206,7 @@ static void check_getroute_dump(int fd, const struct route_dump_case *test) {
         : syscall(SYS_sendto, fd, &req, supplied_length, 0, NULL, 0);
     CHECK(sent == (ssize_t)supplied_length, "send(RTM_GETROUTE) accepts the request");
     if (sent != (ssize_t)supplied_length) {
-        return;
+        return INADDR_ANY;
     }
 
     union {
@@ -213,7 +214,7 @@ static void check_getroute_dump(int fd, const struct route_dump_case *test) {
         unsigned char bytes[8192];
     } buf;
     int saw_default = 0;
-    int saw_gateway = 0;
+    in_addr_t gateway = INADDR_ANY;
     int saw_oif = 0;
     int saw_priority = 0;
     int saw_done = 0;
@@ -270,7 +271,7 @@ static void check_getroute_dump(int fd, const struct route_dump_case *test) {
                     memcpy(&value, RTA_DATA(attr), sizeof(value));
                 }
                 if (attr->rta_type == RTA_GATEWAY && value != 0) {
-                    saw_gateway = 1;
+                    gateway = value;
                 } else if (attr->rta_type == RTA_OIF && value != 0) {
                     saw_oif = 1;
                 } else if (attr->rta_type == RTA_PRIORITY) {
@@ -283,11 +284,12 @@ static void check_getroute_dump(int fd, const struct route_dump_case *test) {
     CHECK(saw_default == test->expect_default,
           "route dump applies legacy default-route selection");
     if (test->expect_default) {
-        CHECK(saw_gateway, "default route includes RTA_GATEWAY");
+        CHECK(gateway != INADDR_ANY, "default route includes RTA_GATEWAY");
         CHECK(saw_oif, "default route includes RTA_OIF");
         CHECK(saw_priority, "default route includes RTA_PRIORITY");
     }
     CHECK(saw_done, "RTM_GETROUTE dump ends with NLMSG_DONE");
+    return gateway;
 }
 
 static void check_ancillary_copy_fault(int body_fault) {
@@ -546,7 +548,46 @@ static void check_proc_dev(int fd, const char *name, int visible, const char *de
     CHECK_RET(fclose(file), 0, "close proc net dev");
 }
 
-static void check_proc_net(int old_dev, const char *name) {
+static int arp_has_gateway(const char *path, const char *gateway) {
+    FILE *arp = fopen(path, "r");
+    if (!arp)
+        return -1;
+    char line[512], ip[INET_ADDRSTRLEN];
+    unsigned int flags;
+    int found = 0;
+    while (fgets(line, sizeof(line), arp)) {
+        if (sscanf(line, "%15s %*s %x", ip, &flags) == 2 &&
+            !strcmp(ip, gateway) && (flags & 0x2)) {
+            found = 1;
+            break;
+        }
+    }
+    if (ferror(arp))
+        found = -1;
+    fclose(arp);
+    return found;
+}
+
+/* Resolve the route's next hop even when the test starts with a cold cache. */
+static int resolve_gateway(int ip, int route, char *gateway) {
+    const struct route_dump_case request = {"ARP gateway", sizeof(struct rtmsg_inl), AF_INET, 0, 0, 1};
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(9)};
+    addr.sin_addr.s_addr = check_getroute_dump(route, &request);
+    if (addr.sin_addr.s_addr == INADDR_ANY ||
+        !inet_ntop(AF_INET, &addr.sin_addr, gateway, INET_ADDRSTRLEN))
+        return 0;
+    if (sendto(ip, "x", 1, 0, (struct sockaddr *)&addr, sizeof(addr)) != 1)
+        return 0;
+    for (int i = 0; i < 100; i++) {
+        int found = arp_has_gateway("/proc/net/arp", gateway);
+        if (found != 0)
+            return found > 0;
+        usleep(10000);
+    }
+    return 0;
+}
+
+static void check_proc_net(int old_dev, const char *name, const char *gateway) {
     char link[32] = {0};
     CHECK(syscall(SYS_readlinkat, AT_FDCWD, "/proc/net", link, sizeof(link)) == 8 &&
           !memcmp(link, "self/net", 8), "/proc/net links to self/net");
@@ -557,6 +598,8 @@ static void check_proc_net(int old_dev, const char *name) {
     snprintf(parent, sizeof(parent), "/proc/%d/net/dev", getppid());
     check_proc_dev(syscall(SYS_openat, AT_FDCWD, parent, O_RDONLY, 0),
                    name, 1, "parent dev shows the target network");
+    snprintf(parent, sizeof(parent), "/proc/%d/net/arp", getppid());
+    CHECK_RET(arp_has_gateway(parent, gateway), 1, "parent ARP retains the resolved gateway");
     FILE *arp = fopen("/proc/net/arp", "r");
     char line[512];
     CHECK(arp && fgets(line, sizeof(line), arp) && strstr(line, "IP address") &&
@@ -588,11 +631,15 @@ static void check_socket_namespace(int channel) {
         }
     }
     CHECK(ifr.ifr_name[0], "original namespace has a non-loopback IPv4 interface");
+    char gateway[INET_ADDRSTRLEN];
+    CHECK(resolve_gateway(old_ip, old_route, gateway), "original ARP contains the resolved gateway");
+    if (__fail)
+        return;
     int old_dev = syscall(SYS_openat, AT_FDCWD, "/proc/net/dev", O_RDONLY, 0);
     CHECK_RET(syscall(SYS_unshare, CLONE_NEWNET), 0, "enter a new network namespace");
     if (__fail)
         return;
-    check_proc_net(old_dev, ifr.ifr_name);
+    check_proc_net(old_dev, ifr.ifr_name, gateway);
     int new_ip = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK_RET(ioctl(old_ip, SIOCGIFINDEX, &ifr), 0, "old IP socket retains interface");
     int index = ifr.ifr_ifindex;

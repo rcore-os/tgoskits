@@ -395,7 +395,7 @@ impl ProcDirOps for NetDir {
             Ok(match report {
                 NetEntry::Arp => render_proc_net_arp(&network),
                 NetEntry::Dev => render_proc_net_dev(&network),
-                NetEntry::Snmp => render_proc_net_snmp(),
+                NetEntry::Snmp => render_proc_net_snmp(&network),
             })
         });
         let entry = make_entry(node.file(file), reference);
