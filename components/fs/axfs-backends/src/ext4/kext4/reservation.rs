@@ -82,13 +82,13 @@ impl Drop for Backing {
         }
         let blocks = self.blocks.split_off(used);
         let holds = self.holds.take();
-        let writing = self.identity.writes.enter();
+        let writing = self.identity.writes.queue_exclusive();
         let identity = self.identity.clone();
         self.identity.fs.engine.reaper.enqueue(Box::new(move || {
             let _holds = holds;
             let result = wait(async {
                 let writing = writing?;
-                writing.wait_turn().await;
+                writing.drain_earlier().await;
                 for batch in blocks.chunks(128) {
                     let op = Operation::ReleaseWrite {
                         ino: identity.ino,

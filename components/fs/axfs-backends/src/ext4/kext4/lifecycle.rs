@@ -36,12 +36,16 @@ impl Lifecycle {
         Ok(ticket)
     }
 
-    // Publish the exclusion and its sequence atomically. Earlier readers can
-    // finish, while later requests cannot observe a partially settled shrink.
     pub(super) async fn exclusive(self: &Arc<Self>) -> VfsResult<Admission> {
-        let ticket = self.register(true)?;
+        let ticket = self.queue_exclusive()?;
         ticket.drain_earlier().await;
         Ok(ticket)
+    }
+
+    // Drop cannot wait. Reserve a position before handing the operation to
+    // a worker, which must drain earlier layout users before freeing blocks.
+    pub(super) fn queue_exclusive(self: &Arc<Self>) -> VfsResult<Admission> {
+        self.register(true)
     }
 
     fn register(self: &Arc<Self>, exclusive: bool) -> VfsResult<Admission> {
