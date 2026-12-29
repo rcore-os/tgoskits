@@ -52,13 +52,13 @@ TGOSKits 已经同时存在正面和反面锚点。当前代码会持续演进�
 
 ### 3.1 AxVM 分层
 
-[AxVM 分层能力接口设计](../../../../docs/design/axvm-capability-layering.md) 是虚拟化领域的权威基线。`virtualization/axvm/src/architecture/mod.rs` 中的 `Architecture` 组合 `ArchOps`、`MachinePlatform`、`GuestBootPlatform` 与 `BootImagePlatform`，而不是重新声明所有方法。`virtualization/axvm/src/arch/current.rs` 把 `CurrentArch` 与关联类型绑定到当前目标，通用运行期不需要运行时架构分派。
+[AxVM 分层能力接口设计](../../../../docs/design/axvm-capability-layering.md) 是虚拟化领域的权威基线。`components/virtualization/axvm/src/architecture/mod.rs` 中的 `Architecture` 组合 `ArchOps`、`MachinePlatform`、`GuestBootPlatform` 与 `BootImagePlatform`，而不是重新声明所有方法。`components/virtualization/axvm/src/arch/current.rs` 把 `CurrentArch` 与关联类型绑定到当前目标，通用运行期不需要运行时架构分派。
 
-`virtualization/axvm/src/architecture/cpu_up.rs` 中的 `CpuUpOps` 表达只有部分架构拥有的能力，共同处理器启动流程放在通用 `handle()` 中，默认成功返回操作可被寄存器约定不同的架构覆盖。这是“部分能力、共同机制、特异策略”的直接实例。
+`components/virtualization/axvm/src/architecture/cpu_up.rs` 中的 `CpuUpOps` 表达只有部分架构拥有的能力，共同处理器启动流程放在通用 `handle()` 中，默认成功返回操作可被寄存器约定不同的架构覆盖。这是“部分能力、共同机制、特异策略”的直接实例。
 
 ### 3.2 平台能力边界
 
-`platforms/someboot/src/lib.rs` 中的 `SystimerArch` 只由硬件上拥有独立系统定时器的架构实现；x86_64 由本地高级可编程中断控制器拥有定时器，因此不提供伪 `SystimerArch` 实现。该 trait 的默认方法承载通用中断线和时间转换算法，LoongArch 可为多中断线 ECFG 语义覆盖必要方法。
+`boot/someboot/src/lib.rs` 中的 `SystimerArch` 只由硬件上拥有独立系统定时器的架构实现；x86_64 由本地高级可编程中断控制器拥有定时器，因此不提供伪 `SystimerArch` 实现。该 trait 的默认方法承载通用中断线和时间转换算法，LoongArch 可为多中断线 ECFG 语义覆盖必要方法。
 
 同一文件的 `ArchTrait` 则同时包含地址转换、页表、陷阱、对称多处理启动、定时器、中断、缓存、直接内存访问一致性和固件入口。它是检查过宽 trait 和缺失能力伪默认值的现实候选，但不能只根据方法数量机械拆分；拆分仍需要完整追踪调用者、初始化顺序和状态所有权。
 

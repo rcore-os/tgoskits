@@ -15,9 +15,9 @@ direct loader 已有 QEMU 消费者，本次首先复用这些实现。QEMU 用�
 与 Linux 客户机的 direct boot 属于不同启动边界。
 
 相关实现入口是
-[`arch/loongarch64`](../../virtualization/axvm/src/arch/loongarch64/mod.rs)、
-[`boot/linux.rs`](../../virtualization/axvm/src/arch/loongarch64/boot/linux.rs) 和
-[`virtualization`](../../components/axcpu/src/arch/loongarch64/virtualization/mod.rs)。
+[`arch/loongarch64`](../../components/virtualization/axvm/src/arch/loongarch64/mod.rs)、
+[`boot/linux.rs`](../../components/virtualization/axvm/src/arch/loongarch64/boot/linux.rs) 和
+[`virtualization`](../../components/arch/ax-cpu/src/arch/loongarch64/virtualization/mod.rs)。
 这些代码的存在不表示已经通过本机 LVZ 或客户机验证。
 
 ### 1.2 首轮范围
@@ -85,7 +85,7 @@ builtin bundle 按内容打包；CI 不依赖本地 Linux 源码或额外内核�
 
 两版 rustc 的 `--print target-spec-json` 对照显示，LoongArch 裸机目标没有变化；
 普通 musl 目标新增的 `-Wl,--no-rosegment` 位于 CC 驱动链接参数中。内核的
-`scripts/targets/std/pie/loongarch64-unknown-linux-musl.json` 使用 `gnu-lld`，
+`tools/targets/std/pie/loongarch64-unknown-linux-musl.json` 使用 `gnu-lld`，
 由 `someboot/src/arch/loongarch64/link.ld` 显式定义 `PT_LOAD` 和 TLS 段，继续保持
 LP64S、禁用 F/D/非对齐指令与 `initial-exec` TLS，不能直接替换成普通用户态目标。
 

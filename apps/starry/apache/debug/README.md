@@ -1,7 +1,7 @@
 # Apache Debug Probes
 
 Each debug script targets one Apache-observed issue. Keep probes small and run
-the same probe in Linux Alpine before comparing with StarryOS.
+the same probe in Linux Alpine before comparing with Starry.
 
 Probe names:
 

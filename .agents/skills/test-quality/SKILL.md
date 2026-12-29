@@ -14,8 +14,8 @@ description: 设计、编写、重构或审查本 TGOSKits 仓库中的自动化
 下列语义出现时还要读取对应技能：
 
 - ArceOS Rust QEMU 用例、`qemu-*.toml` 与输出匹配：`arceos-test-adapter`；
-- StarryOS QEMU、板卡、分组系统用例与文件注入：`starry-test-suit`；
-- StarryOS 系统调用与 Linux 用户态可见语义：`starry-syscall-compatibility`；
+- Starry QEMU、板卡、分组系统用例与文件注入：`starry-test-suit`；
+- Starry 系统调用与 Linux 用户态可见语义：`starry-syscall-compatibility`；
 - 并发、原子操作、中断、调度和共享状态：`rust-concurrency-safety`；
 - `unsafe`、用户内存、内存映射输入输出、直接内存访问和外部函数接口：`rust-unsafe-safety`。
 
@@ -133,6 +133,8 @@ description: 设计、编写、重构或审查本 TGOSKits 仓库中的自动化
 ### 3.7 CI 归属与资源生命周期
 
 先查现有 CI manifest、suite、测试技能和同类契约。纯组件行为使用现有 std/host unit 或 integration；必须在内核内部验证的运行时契约使用 ktest 或 native suite；用户态 ABI 使用 Starry system/LTP；真实板级特性才使用实体板卡。应用专属 smoke/host 回归和性能采样归应用或基准的定时、手动入口，不能作为主 CI 独立行；用应用作为系统契约的夹具与测试应用本身是两件事。默认只增加现有 suite 的成员，不新增矩阵行，除非现有 runner、配置或独占资源不能提供同等证据。
+
+std 测试只保留快速的功能与正确性验证。同步测试先观察等待方已到达阻塞点，再检查结果并放行，不能用一段时间内没收到消息证明阻塞。性能测量移到 `benches/`。真实文件系统镜像兼容性只通过 `cargo xtask test-fs-images` 手动运行，默认测试用内存夹具覆盖相应的功能边界。
 
 对每个具有副作用的 case，在实现前列出资源及 owner：
 

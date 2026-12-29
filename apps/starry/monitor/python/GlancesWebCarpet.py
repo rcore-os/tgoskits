@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # GlancesWebCarpet.py -- glances WEB server mode (`glances -w`): a FastAPI app served by uvicorn on
 # loopback. Drives the REAL HTTP REST API (Starlette/uvicorn ASGI + the Go-free python net stack on
-# StarryOS loopback) and asserts JSON round-trips: /api/4/status, /api/4/all (full snapshot),
+# Starry loopback) and asserts JSON round-trips: /api/4/status, /api/4/all (full snapshot),
 # /api/4/mem/total (a plausible RAM size), /api/4/cpu (canonical fields).
 #
 # Emits `GWEB_RESULT ok=<N> fail=<F>` and, only when F==0, `GWEB_DONE`.

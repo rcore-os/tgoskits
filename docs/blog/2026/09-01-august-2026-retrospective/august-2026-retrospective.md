@@ -3,10 +3,10 @@ slug: august-2026-retrospective
 title: 2026 年 8 月开发月报
 date: 2026-09-01T23:00:00+08:00
 authors: [tgoskits-team]
-tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
+tags: [monthly-report, arceos, starry, axvisor, axbuild, testing]
 ---
 
-2026 年 8 月，TGOSKits 把 7 月划定的模块边界进一步落实到工作区布局、运行时语义和 CI 证据链上。全月 `dev` 分支共产生 **262 次非合并提交**，GitHub 仓库合并 **264 个 PR**，其中 **262 个直接进入 `dev`**，涉及 **27 个唯一提交作者邮箱**。本月的主要工作包括：按分层把文件系统、内存和驱动软件包迁入独立目录并统一依赖与锁原语；删除 `irq`/`multitask` 可选 feature，让中断与多任务成为固定能力；以解析后的设备图重建 Axvisor 虚拟设备路径，并把 AxVM 迁移到真实 Rust `std`；为 StarryOS 引入 NixOS Stage-2 用户态，并集中校准系统调用 ABI 的参数宽度与输入边界；把网络栈切换到队列级 NAPI 运行时；CI 则改为按改动影响选择检查项。
+2026 年 8 月，TGOSKits 把 7 月划定的模块边界进一步落实到工作区布局、运行时语义和 CI 证据链上。全月 `dev` 分支共产生 **262 次非合并提交**，GitHub 仓库合并 **264 个 PR**，其中 **262 个直接进入 `dev`**，涉及 **27 个唯一提交作者邮箱**。本月的主要工作包括：按分层把文件系统、内存和驱动软件包迁入独立目录并统一依赖与锁原语；删除 `irq`/`multitask` 可选 feature，让中断与多任务成为固定能力；以解析后的设备图重建 Axvisor 虚拟设备路径，并把 AxVM 迁移到真实 Rust `std`；为 Starry 引入 NixOS Stage-2 用户态，并集中校准系统调用 ABI 的参数宽度与输入边界；把网络栈切换到队列级 NAPI 运行时；CI 则改为按改动影响选择检查项。
 
 <!-- truncate -->
 
@@ -28,8 +28,8 @@ GitHub 的 264 个合并 PR 中，除 262 个 `dev` PR 外，还有 [PR #2208](h
 
 | 一级目录 | 涉及提交数 | 主要内容 |
 |----------|------------|----------|
-| `os/` | 145 | StarryOS、ArceOS 内核与运行时、调度前置重构 |
-| `test-suit/` | 113 | Starry/ArceOS 测试套件整合与新增 carpet |
+| `os/` | 145 | Starry、ArceOS 内核与运行时、调度前置重构 |
+| `tests/system/` | 113 | Starry/ArceOS 测试套件整合与新增 carpet |
 | `scripts/` | 80 | axbuild/xtask、CI 脚本与镜像存储 |
 | `docs/` | 72 | 架构文档重构与站点整理 |
 | `virtualization/` | 61 | AxVM、vCPU、vPCI 与虚拟设备 |
@@ -48,7 +48,7 @@ GitHub 的 264 个合并 PR 中，除 262 个 `dev` PR 外，还有 [PR #2208](h
 |--------|--------|----------|
 | 周睿 (ZR233) | 99 | AxVM/Axvisor 设备图与 vCPU、运行时与调度前置重构、CI 影响矩阵与项目技能 |
 | ZCShou | 30 | 工作区目录重组、文档重构、页表泛化与镜像存储 |
-| Jingming Liang (eprogressing) | 30 | StarryOS 系统调用 ABI 参数宽度与边界校验系列 |
+| Jingming Liang (eprogressing) | 30 | Starry 系统调用 ABI 参数宽度与边界校验系列 |
 | Mr. why (silicalet) | 18 | NixOS Stage-2 用户态、挂载上下文、signalfd/pidfd 与 Unix socket |
 | szy (bullhh) | 11 | Axvisor 浏览器控制台、guest UART 直通、Orange Pi 5 Plus 机器人流测试与 RK3588 guest |
 | Joseph Joshua Anggita | 10 | futex 分片与快路径、COW 修复、调度器内省与系统调用性能 |
@@ -65,13 +65,13 @@ GitHub 的 264 个合并 PR 中，除 262 个 `dev` PR 外，还有 [PR #2208](h
 
 ### 工作区按分层重组
 
-8 月上半月完成了一轮工作区目录重组，使 crate 位置与 TGOSKits 分层约定一致：可复用的文件系统、内存和驱动软件包分别迁入 `fs/`、`memory/` 与 `drivers/`，StarryOS 专属的 `starry-process`、`starry-signal` 和 `starry-vm` 回到 `os/StarryOS`；两个旧分配器被整体删除，页表实现统一收敛到 `page-table-generic` 并改用通用命名。工作区依赖与锁原语同步统一：所有 crate 共享同一份依赖表，锁实现收敛进 `ax-sync` 并由 `ax-task` 复用，跨模块错误改为各领域自有的类型边界。
+8 月上半月完成了一轮工作区目录重组，使 crate 位置与 TGOSKits 分层约定一致：可复用的文件系统、内存和驱动软件包分别迁入 `fs/`、`memory/` 与 `drivers/`，Starry 专属的 `starry-process`、`starry::signal` 和 `starry::user_abi` 回到 `kernels/starry`；两个旧分配器被整体删除，页表实现统一收敛到 `page-table-generic` 并改用通用命名。工作区依赖与锁原语同步统一：所有 crate 共享同一份依赖表，锁实现收敛进 `ax-sync` 并由 `ax-task` 复用，跨模块错误改为各领域自有的类型边界。
 
 - [PR #1867](https://github.com/rcore-os/tgoskits/pull/1867) — 文件系统 crate 迁入 `fs/`
-- [PR #1868](https://github.com/rcore-os/tgoskits/pull/1868)、[PR #1878](https://github.com/rcore-os/tgoskits/pull/1878) — `axalloc` 迁入 `memory/ax-alloc`，删除 `ax-allocator` 与 `bitmap-allocator`
+- [PR #1868](https://github.com/rcore-os/tgoskits/pull/1868)、[PR #1878](https://github.com/rcore-os/tgoskits/pull/1878) — `axalloc` 迁入 `components/memory/ax-alloc`，删除 `ax-allocator` 与 `bitmap-allocator`
 - [PR #1911](https://github.com/rcore-os/tgoskits/pull/1911)、[PR #1937](https://github.com/rcore-os/tgoskits/pull/1937) — 页表执行统一到 `page-table-generic` 并改为通用命名
 - [PR #1951](https://github.com/rcore-os/tgoskits/pull/1951) — 块设备与网络驱动 crate 迁入 `drivers/`
-- [PR #1974](https://github.com/rcore-os/tgoskits/pull/1974) — `starry-process`、`starry-signal`、`starry-vm` 迁入 `os/StarryOS`
+- [PR #1974](https://github.com/rcore-os/tgoskits/pull/1974) — `starry-process`、`starry::signal`、`starry::user_abi` 迁入 `kernels/starry`
 - [PR #1860](https://github.com/rcore-os/tgoskits/pull/1860)、[PR #1956](https://github.com/rcore-os/tgoskits/pull/1956)、[PR #1962](https://github.com/rcore-os/tgoskits/pull/1962) — 统一工作区依赖，锁原语收敛到 `ax-sync` 并移入 `ax-task`
 - [PR #2024](https://github.com/rcore-os/tgoskits/pull/2024) — 引入领域自有的错误边界
 
@@ -96,7 +96,7 @@ release-plz 在 8 月完成 6 轮自动 release 维护，发布流程与上述�
 
 ### 测试套件整合与项目技能
 
-StarryOS 与 ArceOS 的测试套件合并为统一布局，axtest 标准化 Cargo 与 QEMU 测试流程，宿主层与 QEMU 层测试分离。仓库指南同步迁移为按任务语义组织的项目技能：开发规范、feature 评审、syscall 兼容与 humanizer 等技能取代原先分散的指南文档，本地验证入口统一为 `cargo xtask` 命令族；PR 审查流程改为以当前提交的 CI 结果为第一证据。
+Starry 与 ArceOS 的测试套件合并为统一布局，axtest 标准化 Cargo 与 QEMU 测试流程，宿主层与 QEMU 层测试分离。仓库指南同步迁移为按任务语义组织的项目技能：开发规范、feature 评审、syscall 兼容与 humanizer 等技能取代原先分散的指南文档，本地验证入口统一为 `cargo xtask` 命令族；PR 审查流程改为以当前提交的 CI 结果为第一证据。
 
 - [PR #2173](https://github.com/rcore-os/tgoskits/pull/2173) — 合并 Starry 与 ArceOS 测试套件
 - [PR #2088](https://github.com/rcore-os/tgoskits/pull/2088)、[PR #2240](https://github.com/rcore-os/tgoskits/pull/2240) — 标准化 axtest 的 Cargo/QEMU 流程，分离宿主与 QEMU 测试层
@@ -219,11 +219,11 @@ someboot 把次级 CPU 启动改为可查询的接口，让上层可以知道每
 
 ---
 
-## 四、StarryOS
+## 四、Starry
 
 ### 系统调用 ABI 参数校准系列
 
-Jingming Liang 在 8 月贡献了一组系统性的 ABI 修复：逐个核对系统调用参数的位宽、符号性和长度边界，使 StarryOS 对这些参数的解释与 Linux 保持一致。这组修复覆盖 `clone3` 参数大小、`getcwd` 无符号长度、`PR_SET_NAME` 用户读取边界、`unshare`/`mremap`/`unlinkat` 标志全宽校验、`tgkill` PID 参数、ptrace 请求宽度、`personality` 无符号整数、`getgroups`/`setgroups` 有符号大小、UTS setter 与 `syslog` 有符号长度、`getdents` 缓冲与计数 ABI、`openat2` how 结构大小以及超大模块镜像处理。
+Jingming Liang 在 8 月贡献了一组系统性的 ABI 修复：逐个核对系统调用参数的位宽、符号性和长度边界，使 Starry 对这些参数的解释与 Linux 保持一致。这组修复覆盖 `clone3` 参数大小、`getcwd` 无符号长度、`PR_SET_NAME` 用户读取边界、`unshare`/`mremap`/`unlinkat` 标志全宽校验、`tgkill` PID 参数、ptrace 请求宽度、`personality` 无符号整数、`getgroups`/`setgroups` 有符号大小、UTS setter 与 `syslog` 有符号长度、`getdents` 缓冲与计数 ABI、`openat2` how 结构大小以及超大模块镜像处理。
 
 - [PR #2047](https://github.com/rcore-os/tgoskits/pull/2047)、[PR #2048](https://github.com/rcore-os/tgoskits/pull/2048)、[PR #2049](https://github.com/rcore-os/tgoskits/pull/2049) — `clone3` 参数大小、`getcwd` 无符号长度与 `PR_SET_NAME` 读取边界
 - [PR #2050](https://github.com/rcore-os/tgoskits/pull/2050)、[PR #2051](https://github.com/rcore-os/tgoskits/pull/2051)、[PR #2053](https://github.com/rcore-os/tgoskits/pull/2053) — `unshare`、`unlinkat`、`mremap` 标志宽度校验
@@ -245,7 +245,7 @@ Jingming Liang 在 8 月贡献了一组系统性的 ABI 修复：逐个核对系
 
 ### NixOS Stage-2 用户态
 
-7 月在 Alpine 用户态运行 Nix 的基础上，8 月把目标推进到完整的 NixOS Stage-2：使用锁定的 NixOS flake 在主机构建并校验独立的 ext4 rootfs，StarryOS 增加仅 NixOS 应用选择的 PID-1 启动路径，运行生成的 Stage-2 `/init`，由 systemd 作为 PID 1 管理声明式系统状态；axbuild 相应增加 `AppOwned` rootfs 契约，只接受应用构建器发布且已验证的工件。配套的挂载上下文与通知也同时完善。
+7 月在 Alpine 用户态运行 Nix 的基础上，8 月把目标推进到完整的 NixOS Stage-2：使用锁定的 NixOS flake 在主机构建并校验独立的 ext4 rootfs，Starry 增加仅 NixOS 应用选择的 PID-1 启动路径，运行生成的 Stage-2 `/init`，由 systemd 作为 PID 1 管理声明式系统状态；axbuild 相应增加 `AppOwned` rootfs 契约，只接受应用构建器发布且已验证的工件。配套的挂载上下文与通知也同时完善。
 
 - [PR #1923](https://github.com/rcore-os/tgoskits/pull/1923) — NixOS Stage-2 用户态基线与 systemd PID 1
 - [PR #1902](https://github.com/rcore-os/tgoskits/pull/1902) — 完整挂载上下文与通知
@@ -300,7 +300,7 @@ ax-net 以 Linux v7.1 NAPI 和 IRQ-only 块设备 hctx 运行时为基线，破�
 
 ### 中断控制器抽取为可复用驱动
 
-x86 的 APIC 与 LoongArch 的中断控制器分别抽取为 OS 无关的驱动 crate，并接入 `rdif-intc` 接口，使 ArceOS、StarryOS 与 Axvisor 复用同一条中断控制器路径。GIC 侧补上 GICv3 NMI 属性，修正 GICv2 CPU target 掩码并兼容单处理器目标，消除了 ArceOS 启动挂起与 StarryOS 启动 panic；FDT IRQ 绑定也增加校验。
+x86 的 APIC 与 LoongArch 的中断控制器分别抽取为 OS 无关的驱动 crate，并接入 `rdif-intc` 接口，使 ArceOS、Starry 与 Axvisor 复用同一条中断控制器路径。GIC 侧补上 GICv3 NMI 属性，修正 GICv2 CPU target 掩码并兼容单处理器目标，消除了 ArceOS 启动挂起与 Starry 启动 panic；FDT IRQ 绑定也增加校验。
 
 - [PR #2118](https://github.com/rcore-os/tgoskits/pull/2118) — x86 中断控制器抽取并支持 `rdif-intc`
 - [PR #2174](https://github.com/rcore-os/tgoskits/pull/2174) — LoongArch OS 无关中断控制器
@@ -331,10 +331,10 @@ rdrive 的探测路径更加宽容和高效：FDT assigned-clocks 改为尽力�
 
 8 月的工作主要围绕以下几个方向展开：
 
-1. **工作区布局与分层对齐**：文件系统、内存、驱动和 StarryOS 专属 crate 迁入与复用层级一致的目录，工作区依赖、锁原语与错误边界统一，新增组件的落点和复用边界更加明确。
+1. **工作区布局与分层对齐**：文件系统、内存、驱动和 Starry 专属 crate 迁入与复用层级一致的目录，工作区依赖、锁原语与错误边界统一，新增组件的落点和复用边界更加明确。
 2. **运行时能力固定化**：`irq` 与 `multitask` feature 退出主线，中断框架、定时器与多任务调度成为所有平台的固定能力，删除了大量不可用的降级路径。
 3. **Axvisor 以设备图为中心**：虚拟设备声明、资源规划与注册统一到解析后的设备图，AxVM 迁移到真实 Rust `std`，vPCI、浏览器控制台和 axum 管理面补齐了外部接口。
-4. **StarryOS 走向完整发行版**：NixOS Stage-2 用户态让 systemd 作为 PID 1 运行声明的系统状态；系统调用 ABI 校准系列让参数位宽、符号性和长度边界与 Linux 保持一致。
+4. **Starry 走向完整发行版**：NixOS Stage-2 用户态让 systemd 作为 PID 1 运行声明的系统状态；系统调用 ABI 校准系列让参数位宽、符号性和长度边界与 Linux 保持一致。
 5. **存储与网络按 Linux 语义重建**：块设备与文件系统层共享缓存，`rsext4` 对齐 Linux v7.1，ax-net 切换到队列级 NAPI 运行时并消除全局唤醒路径。
 6. **调度器重构前置落地**：`cpu-local`/`percpu`/调度栈帧/IPI/串口等底层边界先行整理，主 PR #1775 与工作分支继续推进事务化地址空间切换。
 7. **CI 证据链收紧**：按影响选择测试、清单化路由、事件去重与受保护分支队列，加上指南技能化和以当前提交 CI 为准的审查流程，让合并决策更依赖可复核的运行证据。

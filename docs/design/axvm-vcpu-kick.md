@@ -27,7 +27,9 @@
 
 ## 2. 进入握手
 
-`VcpuSignals::mode` 为 `OUTSIDE`、`IN_GUEST(cpu)` 或 `EXITING(cpu)`，`exit_requested` 是跨 outside 窗口保留的请求。`VcpuGuestEntry` 在所有正常、重试和失败路径恢复 outside。
+`VcpuSignals::mode` 使用 `axvm_execution::GuestMode` 记录 `OUTSIDE`、`IN_GUEST(cpu)` 或 `EXITING(cpu)` 三种状态。`exit_requested` 会保留在 `OUTSIDE` 期间到达的退出请求。
+
+无论客机正常返回、进入失败，还是在最后检查时取消或重试，`axvm_execution::GuestEntry` 都会在销毁时将状态恢复为 `OUTSIDE`。此时原 CPU 可能仍在卸载后端，其他 CPU 还不能接手。
 
 ### 2.1 最后检查
 
@@ -44,11 +46,11 @@ sequenceDiagram
     P->>V: claim mode and conditional remote IPI
     V->>V: final request / admission / pending check
     alt request visible
-        V->>V: unload and return Interrupted
+        V->>V: OUTSIDE / unload / return Interrupted
     else guest admitted
         V->>H: enter guest
         H->>V: hardware exit
-        V->>V: capture / unload / restore
+        V->>V: OUTSIDE / capture / unload / restore
     end
 ```
 
@@ -60,13 +62,19 @@ sequenceDiagram
 
 相同 guest mode 的多个发布者只认领一次远端退出。进入窗口结束后 mode 恢复，后续请求可以对新一次进入重新认领。CPU 迁移只能发生在后端已卸载时。
 
+### 2.3 硬件解绑
+
+`Bindings::try_begin` 在加载前取得该 vCPU 的独占权。加载成功后，即使进入客机失败，`axvm_execution::with_bound` 也要在原 CPU 上依次完成地址转换失效（`Invalidate`）、解绑（`Unbind`）和恢复 CPU 本地状态（`Disable`），才能释放独占权。如果 `enable` 成功而 `load` 失败，只需执行 `Disable`。
+
+只有后端确认操作可安全重试，且 `Backend::retry_cpu` 返回原绑定 CPU 时，才允许在该 CPU 上重试失败的步骤一次。已完成的步骤不会重复执行。若不能重试或重试仍失败，该 vCPU 永久禁止重入。当前 AxVM 的 `PinnedBackend` 不支持重试或隔离，解绑失败时直接由 `retirement_failed` 停止宿主。
+
 ## 3. 硬中断与回收
 
 hard IRQ 路径在 canonical pending 发布后调用 `RunSignals::kick_from_irq`，该对象只有原子、短 raw 状态和预绑定目标。睡眠锁、owner mailbox、设备回调和动态注册表均不可达。
 
 ### 3.1 IRQ kick
 
-`kick_from_irq` 立即发布 sticky 请求并执行 `request_exit` 的配对屏障。远端 guest 通过宿主 `ax-ipi::notify_cpu` 接收不阻塞、可合并的 doorbell；其发送中状态允许 IRQ 重入，不等待另一个发送者。任务 wake 由 `RunSignalWorker` 消费预分配 bitmap 后执行。
+`kick_from_irq` 立即发布 sticky 请求并执行 `request_exit` 的配对屏障。远端 guest 通过[宿主适配层](../../components/virtualization/axvm/src/host/arceos.rs)的 `ax_std::os::arceos::irq::notify_cpu` 接收不阻塞、可合并的 doorbell；其发送中状态允许 IRQ 重入，不等待另一个发送者。任务 wake 由 `RunSignalWorker` 消费预分配 bitmap 后执行。
 
 不能只向 worker 排队而省略进入请求：native pending 可能在 `before_guest` 与最后入场检查之间到达，控制器快照还未同步，延后的 wake 也尚未执行。立即请求与 doorbell 封闭这条窗口。
 

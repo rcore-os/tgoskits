@@ -167,6 +167,130 @@ class InteractiveScenario(Scenario):
         raise ValueError('unexpected extra model request')
 
 
+class InterruptScenario(Scenario):
+    """Let the user interrupt an active turn with a real background terminal."""
+    expected_requests = 5
+
+    def __init__(self, token, output, mode):
+        super().__init__(token, output)
+        self.mode = mode
+        self.resume = threading.Event()
+
+    @staticmethod
+    def command(name, cmd, delay):
+        return {'type': 'function_call', 'name': 'exec_command', 'call_id': name,
+                'arguments': json.dumps({'cmd': cmd, 'shell': '/bin/sh', 'login': False,
+                                         'yield_time_ms': delay})}
+
+    def next_item(self, request):
+        items = request['input']
+        users = [part['text'] for item in items if item.get('role') == 'user'
+                 for part in item['content'] if part.get('type') == 'input_text']
+        if self.step == 0:
+            if not users or not re.fullmatch('Remember [0-9a-f]{40}', users[-1]):
+                raise ValueError('missing first prompt')
+            return message('Remembered')
+        if self.step == 1:
+            if not users or users[-1] != 'Start the writer':
+                raise ValueError('missing start prompt')
+            return self.command('writer', 'exec sh writer.sh', 500)
+        if self.step == 2:
+            result = self.tool_result(items, 'writer')
+            if not re.search(r'^Process running with session ID \d+', result, re.M):
+                raise ValueError('writer did not enter the background')
+            return message('WriterReady')
+        if self.step == 3:
+            self.resume.set()
+            if not users or users[-1] != 'Recover the numbers and write the remembered word':
+                raise ValueError('missing follow-up')
+            words = [u.split()[-1] for u in users if re.fullmatch('Remember [0-9a-f]{40}', u)]
+            if len(words) != 1:
+                raise ValueError('memory missing from resumed context')
+            if any('<turn_aborted>' in u for u in users) != (self.mode != 'control'):
+                raise ValueError('unexpected interruption history')
+            recovery = 'echo 3 >> numbers && ' if self.mode == 'stop' else ''
+            return self.command('recover', recovery + f'echo {words[0]} > answer && cat numbers', 10000)
+        if self.step == 4:
+            status, _, output = self.tool_result(items, 'recover').partition('\nOutput:\n')
+            if 'Process exited with code 0' not in status.splitlines() or output.strip() != '1\n2\n3':
+                raise ValueError('failed to resume without missing or duplicate writes')
+            return message('Recovered')
+        raise ValueError('unexpected extra request')
+
+    @staticmethod
+    def tool_result(items, name):
+        results = [i['output'] for i in items if i.get('type') == 'function_call_output'
+                   and i.get('call_id') == name]
+        if len(results) != 1:
+            raise ValueError(f'missing or ambiguous output for {name}')
+        return results[0]
+
+
+class ResumeScenario(Scenario):
+    """Restore one specific session by ID across three separate CLI processes."""
+    expected_requests = 4
+
+    def __init__(self, token, output):
+        super().__init__(token, output)
+        self.markers = []
+        self.history_check = None
+
+    def next_item(self, request):
+        items = request.get('input', [])
+        users = [part['text'] for item in items if item.get('role') == 'user'
+                 for part in item['content'] if part.get('type') == 'input_text']
+        if self.step in (0, 1):
+            if not users or not re.fullmatch(r'Remember [0-9a-f]{40}', users[-1]):
+                raise ValueError(f'missing create prompt for session {self.step}')
+            marker = users[-1].split()[-1]
+            if self.step == 1 and marker == self.markers[0]:
+                raise ValueError('session B must use a fresh marker')
+            self.markers.append(marker)
+            return message('Remembered')
+        if self.step == 2:
+            if len(users) < 2:
+                raise ValueError('resume request is missing a prompt or restored history')
+            prompt, history = users[-1], users[:-1]
+            restored = [re.fullmatch(r'Remember ([0-9a-f]{40})', text) for text in history]
+            found = [match.group(1) for match in restored if match]
+            session_a, session_b = self.markers
+            self.history_check = {
+                'a_in_history': session_a in found,
+                'b_in_history': any(session_b in text for text in history),
+                'prompt_clean': prompt == 'Continue the session.',
+                'marker_source': 'request_history',
+            }
+            if not found:
+                raise ValueError('resume history missing: no session marker in restored history')
+            if session_a not in found or self.history_check['b_in_history']:
+                raise ValueError(f'resume history mismatch: {self.history_check}')
+            if not self.history_check['prompt_clean']:
+                raise ValueError(f'unexpected resume prompt: {self.history_check}')
+            if len(found) != 1:
+                raise ValueError(f'ambiguous restored markers: {self.history_check}')
+            # The full match above limits command interpolation to 40 hex digits.
+            marker = found[0]
+            command = f'set -e; printf %s {marker} > resume-marker.txt'
+            return {'type': 'function_call', 'name': 'exec_command', 'call_id': 'call-2',
+                    'arguments': json.dumps({'cmd': command, 'shell': '/bin/sh', 'login': False,
+                                             'tty': False, 'yield_time_ms': 10000,
+                                             'max_output_tokens': 1500})}
+        if self.step == 3:
+            outputs = [item['output'] for item in items
+                       if item.get('type') == 'function_call_output'
+                       and item.get('call_id') == 'call-2']
+            if len(outputs) != 1:
+                raise ValueError('missing or ambiguous result for call-2')
+            # Match the CLI status line only. The command and stdout may quote it.
+            if not isinstance(outputs[0], str):
+                raise ValueError('unexpected restore tool result format')
+            status, separator, _ = outputs[0].partition('\nOutput:\n')
+            if not separator or re.findall(r'^Process exited with code (.+)$', status, re.M) != ['0']:
+                raise ValueError('missing or unsuccessful restore tool status')
+            return message('Resume fixture completed.')
+        raise ValueError('unexpected extra model request')
+
+
 def handler_for(scenarios, prefix):
     responses = {f'{prefix}/{name}/v1/responses': scenario
                  for name, scenario in scenarios.items()}
@@ -214,6 +338,16 @@ def handler_for(scenarios, prefix):
                 self.send_header('Content-Type', 'text/event-stream')
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
+                if (isinstance(scenario, InterruptScenario) and scenario.mode != 'control'
+                        and response_id == 'resp-3'):
+                    # Keep the turn active until the user cancels this response.
+                    self.wfile.write(body[:body.index(b'event: response.completed')])
+                    self.wfile.flush()
+                    scenario.trace_response('awaiting_interrupt', response_id, call_id)
+                    if not scenario.resume.wait(60):
+                        scenario.trace_response('cancel_timeout', response_id, call_id,
+                                                'no follow-up after interrupt')
+                    return
                 self.wfile.write(body)
             except OSError as error:
                 scenario.trace_response('send_io_error', response_id, call_id, str(error))
@@ -230,6 +364,8 @@ def summarize_scenario(name, scenario, markers):
     if name == 'noninteractive':
         result['resource_fetched'] = scenario.resource_read
         result['passed'] = passed and scenario.resource_read
+    if name == 'resume':
+        result['history_check'] = scenario.history_check
     return result
 
 
@@ -241,6 +377,10 @@ def main():
                            help='run only the interactive terminal scenario')
     selection.add_argument('--noninteractive', dest='suite', action='store_const',
                            const='noninteractive', help='run only the command-line scenario')
+    selection.add_argument('--interrupt', dest='suite', action='store_const', const='interrupt',
+                           help='compare an active turn with Ctrl+C and Ctrl+C followed by /stop')
+    selection.add_argument('--resume', dest='suite', action='store_const', const='resume',
+                           help='restore one specific session by ID across separate CLI processes')
     parser.set_defaults(suite='all')
     parser.add_argument('--codex', type=Path, default=Path('target/codex/assets/codex'))
     parser.add_argument('--output-dir', type=Path, required=True)
@@ -254,6 +394,13 @@ def main():
             directory = output / name if args.suite == 'all' else output
             directory.mkdir(exist_ok=True)
             scenarios[name] = factory(token, directory)
+    if args.suite == 'interrupt':
+        for name in ('control', 'interrupt', 'stop'):
+            directory = output / name
+            directory.mkdir()
+            scenarios[name] = InterruptScenario(token, directory, name)
+    if args.suite == 'resume':
+        scenarios['resume'] = ResumeScenario(token, output)
     app = Path(__file__).resolve().parents[1]
     repo = app.parents[2]
     # Keep build tools in the host environment. Pass only fixture inputs to
@@ -268,7 +415,7 @@ def main():
         subprocess.run(['/bin/bash', app / 'prebuild.sh', '--verify-assets', codex.parent],
                        check=True, env=env, timeout=30)
         command = ['/bin/sh', str(app / 'tests/suite.sh')]
-        if 'tui' in scenarios:
+        if args.suite in ('all', 'tui', 'interrupt'):
             driver = output / 'codex-tui-drive'
             subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(app / 'tests/tui.c'),
                             '-lutil', '-o', str(driver)], check=True, timeout=60)

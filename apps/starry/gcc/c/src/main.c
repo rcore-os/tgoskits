@@ -1,5 +1,5 @@
 /*
- * test-gcc.c -- GCC compilation validation for StarryOS
+ * test-gcc.c -- GCC compilation validation for Starry
  *
  * Key dependencies: fork, execve, pipe, waitpid, mmap, file locking
  * Acceptance criteria:

@@ -30,9 +30,9 @@ Demos:
   demo1  ArceOS target-side backtrace with an AXBT map.
   demo2  Compatibility alias for the ArceOS target-side map demo.
   demo3  Compatibility alias for the ArceOS target-side map demo.
-  demo4  StarryOS /dev/memtrack target-side backtrace.
-  starry-rootfs  Prepare the StarryOS rootfs used by demo4.
-  all    Prepare StarryOS rootfs, then run demo1 through demo4 for one arch.
+  demo4  Starry /dev/memtrack target-side backtrace.
+  starry-rootfs  Prepare the Starry rootfs used by demo4.
+  all    Prepare Starry rootfs, then run demo1 through demo4 for one arch.
   all-arch  Run the full workflow for all supported arch values.
 USAGE
 }

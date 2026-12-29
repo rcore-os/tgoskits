@@ -1,6 +1,6 @@
 # Starry MariaDB 应用
 
-这个用例通过 StarryOS 的 app runner 运行 MariaDB 冒烟测试。
+这个用例通过 Starry 的 app runner 运行 MariaDB 冒烟测试。
 
 ```bash
 cargo xtask starry app qemu -t mariadb --arch x86_64

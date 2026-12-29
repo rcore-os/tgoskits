@@ -7,7 +7,7 @@ sidebar_label: "矩阵执行"
 
 `ci_plan.py` 输出的是执行计划，不是测试结果。实际覆盖需要顺着 `ci.yml` 的分组依赖、`reusable-check-matrix.yml` 的步骤日志和 `cargo xtask` 的用例汇总逐层确认。
 
-计划和结果的公共 shell/Python 逻辑由 `.github/actions/ci-plan`、`.github/actions/ci-result` 及 `scripts/test/ci_result.py` 复用。调用者仍保留各自的 `needs`、secrets、资源队列和矩阵失败策略，因此复用不会合并不同能力边界。
+计划和结果的公共 shell/Python 逻辑由 `.github/actions/ci-plan`、`.github/actions/ci-result` 及 `tools/ci/ci_result.py` 复用。调用者仍保留各自的 `needs`、secrets、资源队列和矩阵失败策略，因此复用不会合并不同能力边界。
 
 ## 1. 分组门禁
 
@@ -20,7 +20,7 @@ sidebar_label: "矩阵执行"
 | 检查 | 当前命令 | 作用 |
 | --- | --- | --- |
 | Formatting + publish dry-run | `cargo fmt --all -- --check`，随后 `cargo publish --workspace --dry-run --no-verify` | 验证格式和打包预检，不实际发布软件包 |
-| Axvisor control plane layering | `python3 scripts/test/check_axvisor_control_layers.py` | 验证 Axvisor 控制面分层，拒绝反向依赖与散落的请求路径 |
+| Axvisor control plane layering | `python3 tools/ci/check_axvisor_control_layers.py` | 验证 Axvisor 控制面分层，拒绝反向依赖与散落的请求路径 |
 | Synchronization lint | `cargo xtask sync-lint --since "$SINCE_REF"` | 验证共享实现同步约束，并构建后续可复用的任务工具 |
 
 `static_checks` 必须满足规划成功、`should_run=true` 且 `static_required=true`。exclusive 套件模式有意不执行此阶段，不能把这种 skipped 当成格式已经通过。
@@ -33,14 +33,14 @@ sidebar_label: "矩阵执行"
 | --- | --- |
 | Workspace | 增量 Clippy；std 白名单测试；同一行追加 Linux perf 下载契约、task-switch 换算和 qperf 描述符/入口回归 |
 | ArceOS | 各架构 `arceos test qemu`；部分行先验证启动、SMP 或追加 task-ipi 场景 |
-| Starry | 四个架构行都在 `starry test qemu` 后追加 `ktest qemu -p starry-kernel`；AArch64 的 ktest 显式复用含 RGA 与 kernel-TLS 的普通 QEMU build 配置；独立板卡行运行 `starry test board` |
+| Starry | 四个架构行都在 `starry test qemu` 后追加 `ktest qemu -p starry`；AArch64 的 ktest 显式复用含 RGA 与 kernel-TLS 的普通 QEMU build 配置；独立板卡行运行 `starry test board` |
 | AxVisor | 按清单运行 QEMU、Intel VMX、AMD SVM 和具体板卡场景；一行可包含多个启动变体 |
 
 完整命令以 `.github/ci/checks/*.toml` 的 `command` 为准。ArceOS、Starry 和 AxVisor 的集成测试不能用一次宿主 `cargo test` 替代，Workspace 的 std 测试也不证明内核启动或硬件行为。
 
 AArch64 的普通 Starry QEMU wrapper 复用包含 `rga` 和 `ax-runtime/tls` 的 kernel build
-identity。该行随后使用同一份 `test-suit/starryos/qemu/standard/build-aarch64-unknown-none-softfloat.toml`
-运行独立的 `starry-kernel` `axtest_kernel`，因此保留约 228 个内核 axtest 注册项的失败
+identity。该行随后使用同一份 `tests/system/starry/qemu/standard/build-aarch64-unknown-none-softfloat.toml`
+运行独立的 `starry` `axtest_kernel`，因此保留约 228 个内核 axtest 注册项的失败
 信号，同时不会重新引入默认无 RGA 的 kernel 构建。普通 QEMU 的 native C/LTP 结果与
 内核 axtest 各自承担不同运行时断言。
 
@@ -56,8 +56,8 @@ identity。该行随后使用同一份 `test-suit/starryos/qemu/standard/build-a
 AxVisor 在下一窗口开始前完成当前 owner 的收尾，即使失败的是 prerequisite；检查或收尾
 任一失败都会停止本次启动的后续成员。
 
-AxVisor 功能夜测关闭矩阵 fail-fast，GICv2、GICv3 压力测试以及原生 StarryOS、
-AxVisor+StarryOS、AxVisor+Linux 真机器人场景各使用独立矩阵行。每行有自己的
+AxVisor 功能夜测关闭矩阵 fail-fast，GICv2、GICv3 压力测试以及原生 Starry、
+AxVisor+Starry、AxVisor+Linux 真机器人场景各使用独立矩阵行。每行有自己的
 超时、日志和结果；一个场景失败或超时不会取消其他场景。板卡服务按租约分配实体板，
 资源不足时等待可用资源，不代表必须并行操作同一块板。最终 Nightly Result 仍要求
 全部检查成功，失败不会被转为通过。
@@ -85,7 +85,7 @@ flowchart TD
     command -->|失败| failure[打印实际命令并返回原退出码]
 ```
 
-KVM 行检查 `/dev/kvm` 的读写权限；容器行确认 `TGOSKITS_PREBUILT_CONTAINER=1` 并持久化 `safe.directory`（镜像内静态工具链在镜像构建阶段由 `container/check-env.sh` 统一校验）。
+KVM 行检查 `/dev/kvm` 的读写权限；容器行确认 `TGOSKITS_PREBUILT_CONTAINER=1` 并持久化 `safe.directory`（镜像内静态工具链在镜像构建阶段由 `tools/containers/check-env.sh` 统一校验）。
 
 `fetch_depth` 来自矩阵。配置中的 `full` 在 GitHub 托管环境使用完整历史，在自托管环境使用两层历史。Std 和 Clippy 使用 `incremental`，由 planner 按主工作流的 `CI_INCREMENTAL_FETCH_DEPTH` 展开为 50 层。
 
@@ -109,9 +109,9 @@ exclusive 套件行禁用 artifact 依赖并直接调用 `cargo xtask`。自托�
 
 ### 3.1 发现与构建
 
-`scripts/axbuild/src/execution/qemu/discovery.rs` 的 `discover_qemu_cases()` 发现配置并查找最近的构建包装文件，`group_cases_by_build_config()` 按构建配置归组，`prepare_case_build_groups()` 为各组准备构建。共享框架尽量复用相同构建，但不同配置和独立矩阵 job 并不自动共用一次编译。
+`tools/axbuild/src/execution/qemu/discovery.rs` 的 `discover_qemu_cases()` 发现配置并查找最近的构建包装文件，`group_cases_by_build_config()` 按构建配置归组，`prepare_case_build_groups()` 为各组准备构建。共享框架尽量复用相同构建，但不同配置和独立矩阵 job 并不自动共用一次编译。
 
-Starry、AxVisor 的资产层还会选择 `CasePipeline` 并准备 rootfs、overlay 和测试程序；ArceOS 使用自己的 feature-based runner。完整实现与系统差异见[测试基础设施](../../build/test_infra.md)、[ArceOS 测试](../../build/arceos/test.md)、[StarryOS 测试](../../build/starry/test.md)及[AxVisor 测试](../../build/axvisor/test.md)。
+Starry、AxVisor 的资产层还会选择 `CasePipeline` 并准备 rootfs、overlay 和测试程序；ArceOS 使用自己的 feature-based runner。完整实现与系统差异见[测试基础设施](../../build/test_infra.md)、[ArceOS 测试](../../build/arceos/test.md)、[Starry 测试](../../build/starry/test.md)及[AxVisor 测试](../../build/axvisor/test.md)。
 
 当前 Starry `qemu` 和 `qemu-e1000` wrapper 的 kernel build identity 都包含
 `ax-runtime/tls`，因此普通 QEMU runtime 证据只覆盖 kernel-TLS profile；旧的无 kernel-TLS

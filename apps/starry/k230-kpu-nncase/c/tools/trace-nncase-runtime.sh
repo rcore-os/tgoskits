@@ -14,8 +14,8 @@ RUN_WAIT=${STARRY_TRACE_RUN_WAIT:-120}
 TIMEOUT_SEC=${STARRY_TRACE_TIMEOUT:-180}
 GUEST_CMD=${STARRY_TRACE_GUEST_CMD:-/usr/bin/k230-nncase-runtime-demo}
 
-KERNEL="$WORKTREE_ROOT/target/riscv64gc-unknown-none-elf/release/starryos.bin"
-DTB="$WORKTREE_ROOT/os/StarryOS/configs/board/k230-canmv.dtb"
+KERNEL="$WORKTREE_ROOT/target/riscv64gc-unknown-none-elf/release/starry.bin"
+DTB="$WORKTREE_ROOT/platforms/axplat-dyn/boards/k230-canmv/hardware/k230-canmv.dtb"
 PCBIOS="$WORKTREE_ROOT/target/qemu-k230-docker-build/pc-bios"
 CASE_QEMU_DIR="$WORKTREE_ROOT/target/riscv64gc-unknown-none-elf/qemu-cases/qemu-k230/kpu-nncase-runtime"
 ROOTFS=${STARRY_TRACE_ROOTFS:-}

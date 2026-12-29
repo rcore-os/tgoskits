@@ -54,9 +54,9 @@ compile classpath / `--processor-path` only and is not needed — nor staged —
 | programs/jse-suite/LombokCarpet.java | org.starry.dod.LombokCarpet | lombok | (JDK only) |
 | programs/jse-suite/{AlgoTest,ConcurrencyTest,ConcurrencyDeep,CryptoTest,ExtraTest,FileTest,JvmTest,LangUtilTest,NetTest,NioChannelTest,ProcessTest,StdlibTest,SyntaxTest,TimeTest,XmlTest}.java | default-package test classes | JDK only | JDK only |
 
-## OpenJDK 17 (per-arch; StarryOS runs both musl and glibc)
+## OpenJDK 17 (per-arch; Starry runs both musl and glibc)
 
-StarryOS is libc-agnostic, so any prebuilt JDK17 of the matching major version works regardless
+Starry is libc-agnostic, so any prebuilt JDK17 of the matching major version works regardless
 of the libc it was built against. Every arch is provisioned by a download on a clean checkout.
 
 - **x86_64 / aarch64**: Alpine v3.22/community `openjdk17-*` apks (musl; rolling patch level —
@@ -97,7 +97,7 @@ of the libc it was built against. Every arch is provisioned by a download on a c
   JDK17 (Alpine-musl) needs a musl loongarch64 JNI that is **cross-compiled in-prebuild from
   official source** — `prebuild.sh`'s `build_loong_sqlite_jni` reproduces xerial/sqlite-jdbc's own
   native build. It is **reproducible** (the two source inputs are sha256-pinned) and **not
-  committed**; it needs the `loongarch64-linux-musl-gcc` cross-toolchain (StarryOS `.starry-env.sh`
+  committed**; it needs the `loongarch64-linux-musl-gcc` cross-toolchain (Starry `.starry-env.sh`
   PATH). Steps, exactly as xerial's `Makefile`:
 
   | source input | URL | sha256 |
