@@ -1,4 +1,6 @@
-use rdif_eth::{TxChecksumOffload, TxNetworkProtocol, TxTransportProtocol};
+use rdif_eth::{
+    RxChecksum, RxHash, RxMetadata, TxChecksumOffload, TxNetworkProtocol, TxTransportProtocol,
+};
 
 pub const DESC_OWN: u32 = 1 << 31;
 pub const RING_END: u32 = 1 << 30;
@@ -195,6 +197,43 @@ pub(crate) struct RxDescV3 {
     opts1: u32,
 }
 
+const _: () = {
+    assert!(size_of::<RxDescV3>() == 32);
+    assert!(core::mem::offset_of!(RxDescV3, hash) == 8);
+    assert!(core::mem::offset_of!(RxDescV3, header_info) == 14);
+    assert!(core::mem::offset_of!(RxDescV3, opts2) == 24);
+    assert!(core::mem::offset_of!(RxDescV3, opts1) == 28);
+};
+
+impl RxDescV3 {
+    // r8125 rtl8125_rx_v3_csum uses DDWord4.opts2, whereas
+    // rtl8125_rx_hash_v3 uses DDWord2.HeaderInfo and RSSResult.
+    fn metadata(self) -> RxMetadata {
+        const TCP: u32 = 1 << 28;
+        const UDP: u32 = 1 << 29;
+        let failure_bit = match self.opts2 & (TCP | UDP) {
+            TCP => 1 << 24,
+            UDP => 1 << 25,
+            _ => 0,
+        };
+        let checksum = if failure_bit == 0 {
+            RxChecksum::Unknown
+        } else if self.opts2 & failure_bit != 0 {
+            RxChecksum::Failed
+        } else {
+            RxChecksum::Passed
+        };
+        let hash = if self.header_info & ((1 << 10) | (1 << 12)) == 0 {
+            None
+        } else if self.header_info & ((1 << 9) | (1 << 13)) != 0 {
+            Some(RxHash::Transport(self.hash))
+        } else {
+            Some(RxHash::Network(self.hash))
+        };
+        RxMetadata { checksum, hash }
+    }
+}
+
 pub(crate) enum RxRing {
     Legacy(dma_api::CoherentArray<RxDesc>),
     Rss(dma_api::CoherentArray<RxDescV3>),
@@ -247,6 +286,10 @@ impl RxRing {
     }
 
     pub fn read_cpu(&self, index: usize) -> Option<RxDesc> {
+        self.read_completion(index).map(|(desc, _)| desc)
+    }
+
+    pub fn read_completion(&self, index: usize) -> Option<(RxDesc, RxMetadata)> {
         match self {
             Self::Legacy(ring) => {
                 if index >= ring.len() {
@@ -254,7 +297,8 @@ impl RxRing {
                 }
                 // SAFETY: this coherent descriptor is in bounds. The queue
                 // rechecks it after the acquire barrier before use.
-                Some(unsafe { ring.as_ptr().as_ptr().add(index).read_volatile() })
+                let desc = unsafe { ring.as_ptr().as_ptr().add(index).read_volatile() };
+                Some((desc, RxMetadata::default()))
             }
             Self::Rss(ring) => {
                 if index >= ring.len() {
@@ -268,11 +312,12 @@ impl RxRing {
                 if raw.opts1 & ((1 << 20) | (1 << 19) | (1 << 17)) != 0 {
                     opts1 |= RX_RES;
                 }
-                Some(RxDesc {
+                let desc = RxDesc {
                     opts1,
                     opts2: raw.opts2,
                     addr: raw.addr,
-                })
+                };
+                Some((desc, raw.metadata()))
             }
         }
     }

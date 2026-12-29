@@ -70,11 +70,14 @@ pub struct NetworkNamespace {
     taps: Taps,
 }
 
-fn stack(seed: u64) -> Stack {
+fn stack(random: &mut ChaCha20Rng) -> Stack {
     let mut s = Stack::new(Config {
-        seed,
+        seed: random.next_u64(),
         ..Default::default()
     });
+    let mut entropy = [0; 32];
+    random.fill_bytes(&mut entropy);
+    s.seed_tcp(entropy);
     s.advance(service::now(), 0);
     s
 }
@@ -225,14 +228,18 @@ impl NetworkNamespace {
     }
     pub(super) fn from_parts(control: Arc<NetControl>, service: Service) -> Arc<Self> {
         let count = 1 + WORKERS.get().map_or(0, Vec::len);
-        let seed = SEQUENCE
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(0x9e3779b97f4a7c15)
-            ^ ax_time::monotonic_time_nanos();
+        // Each namespace consumes a distinct stream, separate from the
+        // Wi-Fi stream (zero). Some bare platforms have no boot entropy.
+        let stream = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut random = ax_plat::boot::boot_entropy().map_or_else(
+            || ChaCha20Rng::seed_from_u64(ax_time::monotonic_time_nanos()),
+            ChaCha20Rng::from_seed,
+        );
+        random.set_stream(stream);
         let shards = (0..count)
-            .map(|i| {
+            .map(|_| {
                 Mutex::new_initialized(Engine {
-                    stack: stack(seed.wrapping_add(i as u64)),
+                    stack: stack(&mut random),
                     interests: BTreeMap::new(),
                     ingress: VecDeque::new(),
                 })
@@ -243,8 +250,8 @@ impl NetworkNamespace {
             control,
             service: Mutex::new_initialized(service),
             shards,
-            fragments: Mutex::new_initialized(stack(seed)),
-            ephemeral: AtomicU16::new(seed as u16),
+            fragments: Mutex::new_initialized(stack(&mut random)),
+            ephemeral: AtomicU16::new(random.next_u32() as u16),
             taps,
         });
         SPACES.lock().push(Arc::downgrade(&ns));

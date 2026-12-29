@@ -168,6 +168,10 @@ pub struct QueueBackpressureReport {
 pub struct TxSubmitReport {
     /// Identity of the queue group that accepted the frame.
     pub identity: NetQueueIdentity,
+    /// Checksum operation accepted by the queue, if requested.
+    pub checksum: Option<rd_net::TxChecksumOffload>,
+    /// Segment size of an accepted TCP segmentation request.
+    pub tso_mss: Option<u16>,
     /// Frame length in bytes, as handed to the driver.
     pub len: usize,
 }
@@ -178,6 +182,8 @@ pub struct TxSubmitReport {
 /// push keeps the frame on the executor side and is not reported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RxPublishReport {
+    /// Advisory descriptor status for this publication.
+    pub metadata: rd_net::RxMetadata,
     /// Identity of the queue group that published the frame.
     pub identity: NetQueueIdentity,
     /// Frame length in bytes.

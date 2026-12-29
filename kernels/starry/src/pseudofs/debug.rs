@@ -90,7 +90,7 @@ fn render_serial_irq() -> alloc::string::String {
 }
 
 /// Column order shared by the `net_queue` header and every record.
-const NET_QUEUE_COLUMNS: [&str; 16] = [
+const NET_QUEUE_COLUMNS: [&str; 22] = [
     "discovery_order",
     "group",
     "interface",
@@ -107,6 +107,12 @@ const NET_QUEUE_COLUMNS: [&str; 16] = [
     "last_poll_cpu",
     "irq_to_poll_remote_wake",
     "rx_drops",
+    "rx_rss",
+    "rx_checksum_passed",
+    "rx_checksum_failed",
+    "rx_checksum_unknown",
+    "tx_checksum",
+    "tx_tso",
 ];
 
 /// Renders `/sys/kernel/debug/net_queue`: one header line and one line per poll
@@ -119,7 +125,7 @@ const NET_QUEUE_COLUMNS: [&str; 16] = [
 /// diagnostic view, not a stable ABI.
 fn render_net_queue() -> alloc::string::String {
     render_queue_snapshots(&ax_net_runtime::net_queue_snapshots(), |interface| {
-        ax_net_runtime::interface_by_id(interface).map(|info| info.name)
+        ax_net_runtime::NetworkNamespace::root().interface_by_id(interface).map(|info| info.name)
     })
 }
 
@@ -165,8 +171,15 @@ fn render_queue_snapshots(
         render_optional_cpu(&mut output, stats.last_poll_cpu);
         writeln!(
             output,
-            " {} {}",
-            stats.irq_to_poll_remote_wake, stats.rx_drops
+            " {} {} {} {} {} {} {} {}",
+            stats.irq_to_poll_remote_wake,
+            stats.rx_drops,
+            stats.rx_rss,
+            stats.rx_checksum_passed,
+            stats.rx_checksum_failed,
+            stats.rx_checksum_unknown,
+            stats.tx_checksum,
+            stats.tx_tso,
         )
         .expect("write to String cannot fail");
     }
@@ -1379,6 +1392,12 @@ mod net_queue_tests {
             last_poll_cpu: Some(10),
             irq_to_poll_remote_wake: 11,
             rx_drops: 12,
+            rx_rss: 13,
+            rx_checksum_passed: 14,
+            rx_checksum_failed: 15,
+            rx_checksum_unknown: 16,
+            tx_checksum: 17,
+            tx_tso: 18,
         }
     }
 
@@ -1427,6 +1446,12 @@ mod net_queue_tests {
                 "last_poll_cpu",
                 "irq_to_poll_remote_wake",
                 "rx_drops",
+                "rx_rss",
+                "rx_checksum_passed",
+                "rx_checksum_failed",
+                "rx_checksum_unknown",
+                "tx_checksum",
+                "tx_tso",
             ]
         );
 
@@ -1438,7 +1463,7 @@ mod net_queue_tests {
             record.split_whitespace().collect::<Vec<_>>(),
             [
                 "100", "101", "eth0", "102", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
-                "11", "12",
+                "11", "12", "13", "14", "15", "16", "17", "18",
             ]
         );
     }

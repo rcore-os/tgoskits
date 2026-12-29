@@ -984,9 +984,11 @@ fn prepare_tx_header(
         return Err(NetError::NotSupported);
     }
     let fold = |bytes: &[u8], initial: u32| {
-        let mut sum = bytes.chunks_exact(2).fold(initial, |sum, b| {
-            sum + u32::from(u16::from_be_bytes([b[0], b[1]]))
-        });
+        let mut sum = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .fold(initial, |sum, &word| sum + u32::from(u16::from_be_bytes(word)));
         while sum > 0xffff {
             sum = (sum & 0xffff) + (sum >> 16);
         }

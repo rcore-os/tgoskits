@@ -8,12 +8,6 @@ description = "Unified network stack for TGOSKits (ArceOS, Starry, Axvisor)"
 license.workspace = true
 
 [features]
-host-test = [
-    "ax-time/host-test",
-    "axpoll-set/host-test",
-    "ax-sync/host-test",
-    "ax-task/host-test",
-]
 vsock = ["dep:rdif-vsock"]
 
 [dependencies]

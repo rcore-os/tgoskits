@@ -220,6 +220,8 @@ pub struct Metrics {
 }
 
 pub struct Stack {
+    #[cfg(feature = "tcp")]
+    sequences: rand_chacha::ChaCha20Rng,
     #[cfg(feature = "metrics")]
     metrics: Metrics,
     config: Config,
@@ -245,6 +247,8 @@ impl Stack {
     pub fn new(mut config: Config) -> Self {
         config.mtu = config.mtu.clamp(128, 65535);
         Self {
+            #[cfg(feature = "tcp")]
+            sequences: rand_core::SeedableRng::seed_from_u64(config.seed),
             #[cfg(feature = "metrics")]
             metrics: Metrics::default(),
             next: 0,
@@ -265,6 +269,13 @@ impl Stack {
             timers: BTreeSet::new(),
             prefer_requests: false,
         }
+    }
+
+    /// Supply independent entropy for initial TCP sequence numbers before
+    /// opening connections. Deterministic simulations can keep the config seed.
+    #[cfg(feature = "tcp")]
+    pub fn seed_tcp(&mut self, entropy: [u8; 32]) {
+        self.sequences = rand_core::SeedableRng::from_seed(entropy);
     }
 
     fn get(&self, id: SocketId) -> R<&Socket> {

@@ -376,32 +376,38 @@ impl EthernetDevice {
         }
     }
 
-    fn ingress(&mut self, frame: &[u8], now: u64, deliver: &mut dyn FnMut(&[u8])) {
+    fn ingress(
+        &mut self,
+        frame: &[u8],
+        checksum: rd_net::RxChecksum,
+        now: u64,
+        deliver: &mut dyn FnMut(&[u8]),
+    ) {
         self.taps.deliver(self.interface_id, frame);
         if let Some(uplink) =
             crate::uplink::runtime().filter(|u| u.matches_interface(self.interface_id))
         {
             uplink.deliver_ingress(frame);
         }
-        if frame.len() < 14 {
+        let Ok(parsed) = ax_net::ethernet::Frame::parse(frame) else {
+            self.rx_drops += 1;
+            return;
+        };
+        if parsed.destination[0] & 1 == 0 && parsed.destination != self.inner.mac_address() {
+            return;
+        }
+        // Taps and the uplink see the original wire image. Reject an
+        // explicit transport failure locally. Unknown and positive reports
+        // both retain normal software IP and transport verification.
+        if checksum == rd_net::RxChecksum::Failed && matches!(parsed.protocol, IPV4 | IPV6) {
             self.rx_drops += 1;
             return;
         }
-        if frame[0] & 1 == 0 && frame[..6] != self.inner.mac_address() {
-            return;
-        }
-        let src: Mac = frame[6..12].try_into().unwrap();
-        let mut offset = 12;
-        while matches!(word(&frame[offset..]), 0x8100 | 0x88a8) {
-            if offset >= 20 || frame.len() < offset + 6 {
-                self.rx_drops += 1;
-                return;
-            }
-            offset += 4;
-        }
-        let tags = &frame[12..offset];
-        let p = &frame[offset + 2..];
-        match word(&frame[offset..]) {
+        let src = parsed.source;
+        let p = parsed.payload;
+        // Preserve the validated tag bytes, including PCP and DEI, in replies.
+        let tags = &frame[12..frame.len() - p.len() - 2];
+        match parsed.protocol {
             ARP => self.arp(src, tags, p, now),
             IPV4 if p.len() >= 20 && p[0] >> 4 == 4 => {
                 let n = usize::from(word(&p[2..]));
@@ -584,12 +590,12 @@ impl Device for EthernetDevice {
         }
         match self.inner.receive_owned() {
             Ok(Some(frame)) => frame.read_with(|p| {
-                self.ingress(p, now, deliver);
+                self.ingress(p, frame.metadata().checksum, now, deliver);
                 p.len()
             }),
             Ok(None) => match self.inner.receive() {
                 Ok(frame) => {
-                    self.ingress(frame.packet(), now, deliver);
+                    self.ingress(frame.packet(), rd_net::RxChecksum::Unknown, now, deliver);
                     frame.packet_len()
                 }
                 Err(NetDeviceError::Again) => 0,

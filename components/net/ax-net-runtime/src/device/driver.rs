@@ -106,6 +106,14 @@ impl ProtocolRxFrame {
         }
     }
 
+    /// Returns advisory descriptor reports without consuming the DMA token.
+    pub fn metadata(&self) -> rd_net::RxMetadata {
+        self.completion
+            .as_ref()
+            .expect("owned RX frame lost its DMA token")
+            .metadata
+    }
+
     /// Returns the received L2 frame length excluding FCS.
     pub fn packet_len(&self) -> usize {
         self.completion

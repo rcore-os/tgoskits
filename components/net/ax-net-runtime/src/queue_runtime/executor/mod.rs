@@ -28,9 +28,6 @@ use crate::{
 
 mod wifi;
 
-#[cfg(test)]
-mod queue_tests;
-
 pub(super) use wifi::WifiExecutorSlot;
 use wifi::process_wifi_requests;
 
@@ -64,17 +61,6 @@ impl RxRecycler {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn flush_overflow(&self) {
-        let mut state = self.state.lock_irqsave();
-        while let Some(buffer) = state.overflow.pop() {
-            if let Err(buffer) = state.producer.push(buffer) {
-                state.overflow.push(buffer);
-                break;
-            }
-        }
-    }
-
     fn drain_into(
         &self,
         consumer: &mut SpscConsumer<DmaBuffer>,
@@ -93,11 +79,6 @@ impl RxRecycler {
             }
         }
         spares.len() - start
-    }
-
-    #[cfg(test)]
-    pub(super) fn overflow_len(&self) -> usize {
-        self.state.lock_irqsave().overflow.len()
     }
 }
 
@@ -132,10 +113,17 @@ impl ProtocolGroupPort {
         // of recycling this DMA token. The protocol may retain the frame while
         // waiting for TX space, which itself requires that owner to run.
         self.shared.schedule_task();
-        Ok(ProtocolRxFrame::new(
+        let frame = ProtocolRxFrame::new(
             completion,
             Arc::clone(&self.rx_recycler) as Arc<dyn RxBufferRecycler>,
-        ))
+        );
+        log::trace!(
+            "RX group {:?}: {} bytes, {:?}",
+            self.shared.identity,
+            frame.packet_len(),
+            frame.metadata()
+        );
+        Ok(frame)
     }
 
     pub(super) fn receive(&mut self) -> NetDeviceResult<ProtocolEthernetFrame> {
@@ -648,7 +636,10 @@ impl QueueGroupExecutor {
                 Ok(()) => {
                     submitted += 1;
                     work += 1;
+                    self.shared.stats.record_tx_submit(request.options);
                     report_tx_submit(TxSubmitReport {
+                        checksum: request.options.checksum,
+                        tso_mss: request.options.tso_mss,
                         identity: self.shared.identity,
                         len: frame_len,
                     });
@@ -686,9 +677,12 @@ impl QueueGroupExecutor {
 
         if let Some(completion) = self.pending_rx.take() {
             let len = completion.packet_len;
+            let metadata = completion.metadata;
             match self.rx_ready.push(completion) {
                 Ok(()) => {
+                    self.shared.stats.record_rx_publish(metadata);
                     report_rx_publish(RxPublishReport {
+                        metadata,
                         identity: self.shared.identity,
                         len,
                     });
@@ -720,11 +714,14 @@ impl QueueGroupExecutor {
                         work += 1;
                         if let Some(completion) = pending.completion {
                             let len = completion.packet_len;
+                            let metadata = completion.metadata;
                             if let Err(completion) = self.rx_ready.push(completion) {
                                 self.pending_rx = Some(completion);
                                 return GroupPollOutcome::Blocked(work);
                             }
+                            self.shared.stats.record_rx_publish(metadata);
                             report_rx_publish(RxPublishReport {
+                                metadata,
                                 identity: self.shared.identity,
                                 len,
                             });

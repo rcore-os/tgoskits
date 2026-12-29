@@ -108,7 +108,6 @@ impl Socket {
     {
         let mut staging = allocate_socket_staging(src.remaining())?;
         src.read_exact(&mut staging)?;
-        let mut staging = Cursor::new(staging.as_slice());
         let policy = self
             .inner
             .send_wait_policy(options.flags.contains(SendFlags::DONTWAIT))?;
@@ -118,7 +117,9 @@ impl Socket {
             IoEvents::OUT,
             policy,
             StarryError::WouldBlock,
-            || self.inner.try_send(&mut staging, &mut options),
+            // A backpressured transport may already have read the staging
+            // buffer. Every retry must see the original, unconsumed payload.
+            || self.inner.try_send(Cursor::new(staging.as_slice()), &mut options),
         )
     }
 

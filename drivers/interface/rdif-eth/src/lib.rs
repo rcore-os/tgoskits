@@ -1093,6 +1093,37 @@ pub trait IRxQueue: Send + 'static {
     fn reclaim(&mut self) -> Option<RxCompletion>;
 }
 
+/// Transport checksum report supplied by hardware, independent of IP validation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RxChecksum {
+    /// The descriptor did not identify a checked transport.
+    #[default]
+    Unknown,
+    /// Hardware reported no checksum failure for the identified transport.
+    Passed,
+    /// Hardware reported a transport checksum failure.
+    Failed,
+}
+
+/// Receive-side scaling result. Zero is a valid hash in either case.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RxHash {
+    /// Hash over the network addresses.
+    Network(u32),
+    /// Hash including the transport ports.
+    Transport(u32),
+}
+
+/// Advisory device reports carried alongside a complete frame.
+/// These fields never authorize bypassing protocol validation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RxMetadata {
+    /// Hardware transport checksum report.
+    pub checksum: RxChecksum,
+    /// Hardware RSS classification, if available.
+    pub hash: Option<RxHash>,
+}
+
 /// A completed receive buffer whose bytes are already owned by the CPU.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1101,6 +1132,8 @@ pub struct RxCompletion {
     pub buffer: DmaBuffer,
     /// Number of received bytes at the beginning of `buffer`.
     pub packet_len: usize,
+    /// Device reports for this packet only.
+    pub metadata: RxMetadata,
 }
 
 impl RxCompletion {
@@ -1108,13 +1141,21 @@ impl RxCompletion {
     /// reported length so the protocol owner can reject malformed frames.
     pub fn from_dma(buffer: DmaBuffer, packet_len: usize) -> Self {
         buffer.complete_for_cpu(packet_len.min(buffer.len()));
-        Self { buffer, packet_len }
+        Self {
+            buffer,
+            packet_len,
+            metadata: RxMetadata::default(),
+        }
     }
 
     /// The queue already owns CPU-visible data, including any edits it made.
     /// Invalidating this range again could discard dirty cache lines.
     pub fn from_cpu(buffer: DmaBuffer, packet_len: usize) -> Self {
-        Self { buffer, packet_len }
+        Self {
+            buffer,
+            packet_len,
+            metadata: RxMetadata::default(),
+        }
     }
 }
 

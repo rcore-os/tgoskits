@@ -42,7 +42,7 @@ Use `cargo xtask arceos --help` for the current command and option set.
 * [x] Multi-thread
 * [x] FIFO/RR/CFS scheduler
 * [x] VirtIO net/blk/gpu drivers
-* [x] TCP/UDP net stack using [smoltcp](https://github.com/smoltcp-rs/smoltcp)
+* [x] TCP/UDP net stack using [ax-net](../../components/net/ax-net)
 * [x] Synchronization/Mutex
 * [x] SMP scheduling with [per-cpu run queue](https://github.com/arceos-org/arceos/discussions/181)
 * [x] File system

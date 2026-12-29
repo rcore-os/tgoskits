@@ -66,6 +66,18 @@ pub struct NetQueueStats {
     /// into the interface `rx_dropped` counter; the two count the same events
     /// and must not be added together.
     pub rx_drops: u64,
+    /// Published frames with a hardware RSS hash, including zero hashes.
+    pub rx_rss: u64,
+    /// Published frames with a successful hardware transport checksum report.
+    pub rx_checksum_passed: u64,
+    /// Published frames with a hardware transport checksum failure.
+    pub rx_checksum_failed: u64,
+    /// Published frames without a hardware transport checksum verdict.
+    pub rx_checksum_unknown: u64,
+    /// Accepted TX descriptors requesting checksums, including segmentation.
+    pub tx_checksum: u64,
+    /// Accepted TCP segmentation submissions, not resulting wire packets.
+    pub tx_tso: u64,
 }
 
 pub(super) struct QueueStatsAtomic {
@@ -81,6 +93,12 @@ pub(super) struct QueueStatsAtomic {
     pub(super) last_poll_cpu: AtomicUsize,
     pub(super) irq_to_poll_remote_wake: AtomicU64,
     pub(super) rx_drops: AtomicU64,
+    pub(super) rx_rss: AtomicU64,
+    pub(super) rx_checksum_passed: AtomicU64,
+    pub(super) rx_checksum_failed: AtomicU64,
+    pub(super) rx_checksum_unknown: AtomicU64,
+    pub(super) tx_checksum: AtomicU64,
+    pub(super) tx_tso: AtomicU64,
 }
 
 impl QueueStatsAtomic {
@@ -98,6 +116,33 @@ impl QueueStatsAtomic {
             last_poll_cpu: AtomicUsize::new(usize::MAX),
             irq_to_poll_remote_wake: AtomicU64::new(0),
             rx_drops: AtomicU64::new(0),
+            rx_rss: AtomicU64::new(0),
+            rx_checksum_passed: AtomicU64::new(0),
+            rx_checksum_failed: AtomicU64::new(0),
+            rx_checksum_unknown: AtomicU64::new(0),
+            tx_checksum: AtomicU64::new(0),
+            tx_tso: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn record_rx_publish(&self, metadata: rd_net::RxMetadata) {
+        if metadata.hash.is_some() {
+            self.rx_rss.fetch_add(1, Ordering::Relaxed);
+        }
+        let counter = match metadata.checksum {
+            rd_net::RxChecksum::Passed => &self.rx_checksum_passed,
+            rd_net::RxChecksum::Failed => &self.rx_checksum_failed,
+            rd_net::RxChecksum::Unknown => &self.rx_checksum_unknown,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_tx_submit(&self, options: rd_net::TxSubmitOptions) {
+        if options.checksum.is_some() {
+            self.tx_checksum.fetch_add(1, Ordering::Relaxed);
+        }
+        if options.tso_mss.is_some() {
+            self.tx_tso.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -116,6 +161,12 @@ impl QueueStatsAtomic {
             last_poll_cpu: optional_cpu(self.last_poll_cpu.load(Ordering::Acquire)),
             irq_to_poll_remote_wake: self.irq_to_poll_remote_wake.load(Ordering::Relaxed),
             rx_drops: self.rx_drops.load(Ordering::Relaxed),
+            rx_rss: self.rx_rss.load(Ordering::Relaxed),
+            rx_checksum_passed: self.rx_checksum_passed.load(Ordering::Relaxed),
+            rx_checksum_failed: self.rx_checksum_failed.load(Ordering::Relaxed),
+            rx_checksum_unknown: self.rx_checksum_unknown.load(Ordering::Relaxed),
+            tx_checksum: self.tx_checksum.load(Ordering::Relaxed),
+            tx_tso: self.tx_tso.load(Ordering::Relaxed),
         }
     }
 }

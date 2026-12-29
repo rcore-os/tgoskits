@@ -631,16 +631,6 @@ fn drain_deferred_poll_wakes() {
     }
 }
 
-/// Returns ARP/neighbor entries collected from all devices.
-pub fn arp_entries() -> Vec<ArpEntry> {
-    get_service().arp_entries()
-}
-
-/// Returns per-interface RX/TX byte and packet counters for `/proc/net/dev`.
-pub fn net_dev_stats() -> Vec<NetDevStats> {
-    get_service().net_dev_stats()
-}
-
 /// Returns one snapshot per surviving poll group.
 ///
 /// Each snapshot carries the group's immutable identity, the interface its
@@ -660,21 +650,6 @@ pub fn net_queue_snapshots() -> Vec<NetQueueSnapshot> {
     })
 }
 
-/// Returns a snapshot of all configured network interfaces.
-pub fn interfaces() -> Vec<InterfaceInfo> {
-    get_control().interfaces()
-}
-
-/// Looks up an interface snapshot by name.
-pub fn interface_by_name(name: &str) -> Option<InterfaceInfo> {
-    get_control().interface_by_name(name)
-}
-
-/// Looks up an interface snapshot by stable interface id.
-pub fn interface_by_id(id: InterfaceId) -> Option<InterfaceInfo> {
-    get_control().interface_by_id(id)
-}
-
 /// Applies a receive filtering mode to the interface `id`.
 ///
 /// The request is routed to the published device's own control endpoint, so
@@ -692,102 +667,6 @@ pub fn set_interface_rx_mode(id: InterfaceId, mode: NetRxMode) -> NetResult {
         .map_err(map_driver_net_error)
 }
 
-/// Returns the IPv4 configuration for an interface by name.
-pub fn ipv4_config(name: &str) -> Option<Ipv4InterfaceConfig> {
-    get_control().ipv4_config(name)
-}
-
-/// Assigns a static IPv4 address to an interface at runtime.
-pub fn set_interface_ipv4(interface_id: InterfaceId, ip: Ipv4Addr, prefix_len: u8) -> NetResult {
-    {
-        let mut service = get_service();
-        service.configure_static_ipv4(interface_id, Ipv4Address::from(ip.octets()), prefix_len)?;
-    }
-    request_poll();
-    Ok(())
-}
-
-/// Removes a configured IPv4 address from an interface at runtime.
-pub fn remove_interface_ipv4(interface_id: InterfaceId, ip: Ipv4Addr, prefix_len: u8) -> NetResult {
-    {
-        let mut service = get_service();
-        service.remove_static_ipv4(interface_id, Ipv4Address::from(ip.octets()), prefix_len)?;
-    }
-    request_poll();
-    Ok(())
-}
-
-/// Creates a TUN or TAP interface driven by a `/dev/net/tun` file.
-pub fn create_tun(name: &str, kind: InterfaceKind) -> NetResult<Arc<TunShared>> {
-    get_service().create_tun(name, kind)
-}
-
-/// Finds the queue of a registered TUN or TAP interface by its stable index.
-pub fn tun_shared_by_id(id: InterfaceId) -> Option<Arc<TunShared>> {
-    get_control().tun_by_id(id)
-}
-
-/// Returns the current registration of a held TUN or TAP queue.
-pub fn tun_interface(shared: &Arc<TunShared>) -> Option<InterfaceInfo> {
-    get_control().tun_interface(shared)
-}
-
-/// Renames a TUN or TAP interface without changing its index or queues.
-pub fn rename_tun(id: InterfaceId, name: &str) -> NetResult {
-    get_service().rename_tun(id, name)
-}
-
-/// Removes only the interface still owning this non-persistent queue.
-pub fn destroy_tun(shared: &Arc<TunShared>) {
-    let mut service = get_service();
-    if let Some(interface) = tun_interface(shared) {
-        service.remove_tun_interface(interface.id);
-        drop(service);
-        request_poll();
-    }
-}
-
-/// Brings a TUN or TAP interface up or down (`SIOCSIFFLAGS`).
-pub fn set_interface_up(interface_id: InterfaceId, up: bool) -> NetResult {
-    get_control().set_up(interface_id, up)?;
-    request_poll();
-    Ok(())
-}
-
-/// Sets the MTU of a TUN or TAP interface (`SIOCSIFMTU`).
-pub fn set_interface_mtu(interface_id: InterfaceId, mtu: usize) -> NetResult {
-    get_control().set_tun_mtu(interface_id, mtu)?.set_mtu(mtu);
-    Ok(())
-}
-
-/// Adds an IPv4 route through an interface (`SIOCADDRT`).
-pub fn add_route(
-    interface_id: InterfaceId,
-    destination: Ipv4Addr,
-    prefix_len: u8,
-    gateway: Option<Ipv4Addr>,
-) -> NetResult {
-    let destination = route_destination(destination, prefix_len)?;
-    let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
-    get_service().add_route(interface_id, destination, gateway)?;
-    request_poll();
-    Ok(())
-}
-
-/// Removes an IPv4 route from an interface (`SIOCDELRT`).
-pub fn del_route(
-    interface_id: InterfaceId,
-    destination: Ipv4Addr,
-    prefix_len: u8,
-    gateway: Option<Ipv4Addr>,
-) -> NetResult {
-    let destination = route_destination(destination, prefix_len)?;
-    let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
-    get_service().del_route(interface_id, destination, gateway)?;
-    request_poll();
-    Ok(())
-}
-
 /// `rtentry_to_fib_config` rejects a destination with host bits set.
 fn route_destination(destination: Ipv4Addr, prefix_len: u8) -> NetResult<Ipv4Cidr> {
     if prefix_len > 32 {
@@ -798,11 +677,6 @@ fn route_destination(destination: Ipv4Addr, prefix_len: u8) -> NetResult<Ipv4Cid
         return Err(NetError::InvalidInput);
     }
     Ok(cidr)
-}
-
-/// Returns public snapshots of configured IPv4 default routes.
-pub fn default_routes() -> Vec<RouteInfo> {
-    get_control().default_routes()
 }
 
 fn next_poll_delay() -> Option<Duration> {

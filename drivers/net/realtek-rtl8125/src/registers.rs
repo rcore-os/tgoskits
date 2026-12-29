@@ -621,6 +621,7 @@ impl Regs {
     }
 
     pub fn configure_rss_pair(&self, tx: u64, rx: u64) {
+        self.regs().cplus_cmd.modify(CPLUS_CMD::RX_CHKSUM::SET);
         self.write32_at(0x2104, (tx >> 32) as u32);
         self.write32_at(0x2100, tx as u32);
         self.write32_at(0x4004, (rx >> 32) as u32);

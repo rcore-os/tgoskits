@@ -290,11 +290,10 @@ impl Stack {
     }
 
     fn isn(&mut self) -> u32 {
-        let mut x = self.config.seed.wrapping_add(0x9e3779b97f4a7c15);
-        self.config.seed = x;
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-        (x ^ (x >> 31)) as u32
+        #[cfg(feature = "tcp")]
+        return rand_core::RngCore::next_u32(&mut self.sequences);
+        #[cfg(not(feature = "tcp"))]
+        unreachable!("TCP sockets are disabled")
     }
 
     pub fn connect(&mut self, id: SocketId, src: IpAddr, peer: SocketAddr) -> R<()> {

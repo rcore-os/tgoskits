@@ -17,7 +17,6 @@ use core::{
 use crate::{
     NetError, NetResult,
     config::{DeviceBinding, InterfaceId},
-    interface_by_id,
     options::{Configurable, GetSocketOption, SetSocketOption},
 };
 
@@ -299,7 +298,7 @@ impl Configurable for GeneralOptions {
             }
             O::BindToDevice(interface_id) => {
                 if let Some(id) = *interface_id
-                    && interface_by_id(id).is_none()
+                    && crate::root().interface_by_id(id).is_none()
                 {
                     return Err(NetError::NoSuchDevice);
                 }

@@ -12,7 +12,7 @@ full = ["ipv4", "ipv6", "ethernet", "tcp", "udp", "raw", "icmp", "multicast", "f
 ipv4 = []
 ipv6 = []
 ethernet = []
-tcp = []
+tcp = ["dep:rand_chacha", "dep:rand_core"]
 udp = []
 raw = []
 icmp = []
@@ -24,6 +24,8 @@ vlan = ["ethernet"]
 metrics = []
 
 [dependencies]
+rand_chacha = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true }
 etherparse.workspace = true
 ax-operation.workspace = true
 ax-net-buffer.workspace = true

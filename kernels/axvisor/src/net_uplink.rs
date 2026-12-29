@@ -113,7 +113,7 @@ pub(crate) fn start() {
 
 /// Reserves every host interface MAC so no guest port can claim it.
 fn reserve_host_macs() {
-    for interface in ax_net_runtime::interfaces() {
+    for interface in ax_net_runtime::NetworkNamespace::root().interfaces() {
         if let Some(mac) = interface.mac {
             axvm::reserve_host_mac(mac.0);
         }
@@ -130,7 +130,7 @@ fn reserve_host_macs() {
 /// filter is active on the selected NIC before the uplink becomes reachable
 /// and no unrelated port is left with the filter enabled.
 fn physical_interface() -> Option<InterfaceInfo> {
-    for interface in ax_net_runtime::interfaces() {
+    for interface in ax_net_runtime::NetworkNamespace::root().interfaces() {
         if interface.kind != InterfaceKind::Ethernet || interface.mac.is_none() {
             continue;
         }
@@ -153,7 +153,7 @@ fn physical_interface() -> Option<InterfaceInfo> {
 }
 
 fn host_mac_count() -> usize {
-    ax_net_runtime::interfaces()
+    ax_net_runtime::NetworkNamespace::root().interfaces()
         .into_iter()
         .filter(|interface| interface.mac.is_some())
         .count()

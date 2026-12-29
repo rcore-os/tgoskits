@@ -368,7 +368,7 @@ impl IRxQueue for Rtl8125RxQueue {
             return None;
         }
         acquire_dma_descriptor();
-        let desc = self.desc.read_cpu(idx)?;
+        let (desc, metadata) = self.desc.read_completion(idx)?;
         self.idle_polls = 0;
         self.last_rx_rearm_idle = 0;
 
@@ -393,13 +393,15 @@ impl IRxQueue for Rtl8125RxQueue {
         if let Some(level) = packet_progress_log_level(self.reclaimed, RX_RECLAIM_LOG_INTERVAL) {
             log::log!(
                 level,
-                "RTL8125 rx packet: idx={idx}, len={len}, submitted={}, reclaimed={}, status={:?}",
+                "RTL8125 rx packet: idx={idx}, len={len}, metadata={metadata:?}, submitted={}, reclaimed={}, status={:?}",
                 self.submitted,
                 self.reclaimed,
                 read_status(self.regs),
             );
         }
-        Some(RxCompletion::from_dma(buffer, len))
+        let mut completion = RxCompletion::from_dma(buffer, len);
+        completion.metadata = metadata;
+        Some(completion)
     }
 }
 
