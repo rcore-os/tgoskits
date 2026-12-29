@@ -84,6 +84,13 @@ impl InodeResize {
 /// clears the previous EOF tail when growing or releases unreachable mappings
 /// when shrinking. Device, geometry, journal, and corruption failures are
 /// returned.
+///
+/// A truncate to the current size keeps the contents and frees every block
+/// the file maps past its end, such as blocks preallocated there without
+/// extending it. Like any other truncate, one that frees a block updates the
+/// modification and change times and clears the set-user-ID and set-group-ID
+/// bits. One that finds no block past the end changes nothing on disk, those
+/// included, and starts no transaction.
 pub fn truncate_inode<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
@@ -188,7 +195,7 @@ fn truncate_inode_mapping<B: BlockIo>(
 
     let old_size = inode.size();
     if truncate_size == old_size && !purpose.force_mapping_cleanup() {
-        return Ok(());
+        return remove_blocks_past_end(device, fs, inode_num, &mut inode);
     }
 
     let block_bytes = fs.block_size() as u64;
@@ -232,7 +239,7 @@ fn truncate_inode_mapping<B: BlockIo>(
                 inode_num,
                 &inode,
                 new_blocks,
-                u64::from(u32::MAX) + 1,
+                MAPPING_END,
             )?;
             let restart_limit = extent_removal_restart_limit(
                 device,
@@ -240,7 +247,7 @@ fn truncate_inode_mapping<B: BlockIo>(
                 inode_num,
                 &inode,
                 new_blocks,
-                u64::from(u32::MAX) + 1,
+                MAPPING_END,
                 &removal,
             )?;
             let published = publish_truncate_before_zeroing(
@@ -260,7 +267,7 @@ fn truncate_inode_mapping<B: BlockIo>(
                     inode_num,
                     &mut inode,
                     new_blocks,
-                    u64::from(u32::MAX) + 1,
+                    MAPPING_END,
                     credit_limit,
                 )?;
                 if !published {
@@ -313,7 +320,7 @@ fn truncate_inode_mapping<B: BlockIo>(
         inode_num,
         &inode,
         new_blocks,
-        u64::from(u32::MAX) + 1,
+        MAPPING_END,
         &transaction,
     )?;
     // Linux zeros the retained partial EOF block before detaching later
@@ -336,7 +343,7 @@ fn truncate_inode_mapping<B: BlockIo>(
             inode_num,
             &mut inode,
             new_blocks,
-            u64::from(u32::MAX) + 1,
+            MAPPING_END,
             credit_limit,
         )?;
         if !published {
@@ -368,6 +375,130 @@ fn truncate_inode_mapping<B: BlockIo>(
         }
     }
     finish_orphaned_truncate(device, fs, inode_num)
+}
+
+/// One past the last logical block number, so a removal up to it reaches
+/// every block a file can map.
+const MAPPING_END: u64 = 0x1_0000_0000;
+
+/// Frees the blocks a file maps past its end, keeping its size and contents.
+///
+/// Nothing is zeroed or published first: no byte of the file changes, and the
+/// last block that stays mapped keeps the tail it had. When the removal takes
+/// several transactions, a power loss or a failure between them leaves the
+/// remaining blocks mapped, and the file as it was.
+fn remove_blocks_past_end<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    inode: &mut Ext4Inode,
+) -> Ext4Result<()> {
+    let first_past_end = inode.size().div_ceil(fs.block_size() as u64);
+    // No mapping can lie past the last logical block number.
+    let Ok(first_logical) = u32::try_from(first_past_end) else {
+        return Ok(());
+    };
+    if fs.superblock.has_extents() && inode.uses_extents() {
+        remove_extents_past_end(device, fs, inode_num, inode, first_logical)
+    } else {
+        remove_legacy_blocks_past_end(device, fs, inode_num, inode, first_past_end)
+    }
+}
+
+fn remove_extents_past_end<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    inode: &mut Ext4Inode,
+    first_logical: u32,
+) -> Ext4Result<()> {
+    // One path of the tree answers the usual case.
+    if ExtentTree::with_filesystem(inode, fs, inode_num)
+        .find_extent_at_or_after(device, first_logical)?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let start = u64::from(first_logical);
+    let removal = prepare_extent_mapping_removal(device, fs, inode_num, inode, start, MAPPING_END)?;
+    let restart_limit =
+        extent_removal_restart_limit(device, fs, inode_num, inode, start, MAPPING_END, &removal)?;
+    if let Some(limit) = restart_limit {
+        remove_extent_mapping_with_restarts(
+            device,
+            fs,
+            inode_num,
+            inode,
+            start,
+            MAPPING_END,
+            limit,
+        )?;
+        return finalize_restarted_inode_update(
+            device,
+            fs,
+            inode_num,
+            inode,
+            Ext4InodeMetadataUpdate::truncate_access(),
+        );
+    }
+    commit_extent_mapping_removal(
+        device,
+        fs,
+        inode_num,
+        inode,
+        Ext4InodeMetadataUpdate::truncate_access(),
+        None,
+        MetadataTransactionStep {
+            start: MetadataTransactionStart::Join,
+            payload: removal,
+        },
+    )
+}
+
+fn remove_legacy_blocks_past_end<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    inode: &mut Ext4Inode,
+    start: u64,
+) -> Ext4Result<()> {
+    if !crate::indirect::legacy_inode_maps_past(fs, device, inode_num, inode, start)? {
+        return Ok(());
+    }
+    let plan = crate::indirect::plan_legacy_inode_truncate(fs, device, inode_num, inode, start)?;
+    let removal = build_legacy_mapping_transaction(fs, plan)?;
+    let restart_limit =
+        legacy_mapping_restart_limit(device, fs, inode_num, inode, start, MAPPING_END, &removal)?;
+    if let Some(limit) = restart_limit {
+        remove_legacy_mapping_with_restarts(
+            device,
+            fs,
+            inode_num,
+            inode,
+            start,
+            MAPPING_END,
+            limit,
+        )?;
+        return finalize_restarted_inode_update(
+            device,
+            fs,
+            inode_num,
+            inode,
+            Ext4InodeMetadataUpdate::truncate_access(),
+        );
+    }
+    commit_legacy_mapping_removal(
+        device,
+        fs,
+        inode_num,
+        inode,
+        Ext4InodeMetadataUpdate::truncate_access(),
+        None,
+        MetadataTransactionStep {
+            start: MetadataTransactionStart::Join,
+            payload: removal,
+        },
+    )
 }
 
 /// Resizes the file resolved from `path` to exactly `truncate_size` bytes.
@@ -489,3 +620,6 @@ fn finish_orphaned_truncate<B: BlockIo>(
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod tests;

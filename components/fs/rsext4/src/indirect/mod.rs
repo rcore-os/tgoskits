@@ -25,8 +25,8 @@ const TRIPLE_INDIRECT_SLOT: usize = 14;
 mod truncate;
 
 pub(crate) use truncate::{
-    LegacyTransactionFootprint, LegacyTruncatePlan, plan_legacy_inode_range_removal,
-    plan_legacy_inode_truncate,
+    LegacyTransactionFootprint, LegacyTruncatePlan, legacy_inode_maps_past,
+    plan_legacy_inode_range_removal, plan_legacy_inode_truncate,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
