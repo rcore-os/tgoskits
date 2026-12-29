@@ -160,12 +160,14 @@ fn usb_echo_partial_progress_suffix_does_not_leak_to_reopened_g2() {
     shutdown_rx_worker(&session2, &spawner);
 }
 
-/// Echo case 3 (taken chunk before backend enqueue): `EchoQueue::drain_available`
-/// copies G1's head chunk and releases the queue lock, then hits a deterministic
-/// barrier BEFORE calling `writer.try_write_echo`. While paused, G1 disconnects,
-/// G2 opens, and G2's own echo segment is queued behind G1's segment. Releasing
-/// the barrier must reject G1's chunk, drop ONLY G1's segment without blocking
-/// or deleting G2's segment, and send G2's echo and user write once.
+/// Echo case 3 (taken chunk before backend enqueue, multi-segment isolation,
+/// and flush): `EchoQueue::drain_available` copies G1's head chunk into its
+/// stack buffer and hits a deterministic barrier BEFORE calling
+/// `writer.try_write_echo`. While paused, another thread disconnects G1 and
+/// opens G2; releasing the barrier must reject G1's chunk under the backend
+/// lock without leaking a single byte to G2. Subsequent G1+G2 segmented
+/// draining, live G2 RX/user output, and `discard_pending_echo` flush are
+/// verified through the real serial `InputReader` path.
 #[test]
 fn usb_echo_taken_chunk_barrier_across_reconnect_drops_only_g1_and_keeps_g2() {
     let session1 = FakeBlockingSession::new(true, []);
@@ -191,25 +193,19 @@ fn usb_echo_taken_chunk_barrier_across_reconnect_drops_only_g1_and_keeps_g2() {
     assert!(ldisc.drain_input_only());
     assert_eq!(ldisc.echo_queue_len(), b"g1_inflight\r\n".len());
 
-    // Pause the echo drain thread AFTER taking the G1 chunk out of EchoQueue
-    // and releasing the queue lock, right BEFORE `try_write_echo`.
-    let echo = ldisc.echo_handle();
-    let gen2_holder = Arc::new(std::sync::Mutex::new(0u64));
+    // Pause `drain_echo_only` right BEFORE `writer.try_write_echo` while a
+    // coordinator thread disconnects G1 and establishes G2.
     let tty_bg = tty.clone();
     let backend_bg = backend.clone();
     let spawner_bg = spawner.clone();
     let s1_bg = session1.clone();
     let s2_bg = session2.clone();
-    let gen2_bg = gen2_holder.clone();
-
-    let (tx_g2_ready, rx_g2_ready) = std::sync::mpsc::channel();
-    let (tx_enqueued, rx_enqueued) = std::sync::mpsc::channel();
 
     let hook_gate_enter = TestGate::new();
     let hook_gate_exit = TestGate::new();
     let hook_enter = hook_gate_enter.clone();
     let hook_exit = hook_gate_exit.clone();
-    echo.set_before_echo_submit_hook(Some(Box::new(move |session, chunk| {
+    ldisc.set_before_echo_submit_hook(Some(Box::new(move |session, chunk| {
         assert_eq!(session, TxWriteSession::pinned(gen1));
         assert_eq!(chunk, b"g1_inflight\r\n");
         hook_enter.signal_arrived();
@@ -219,22 +215,20 @@ fn usb_echo_taken_chunk_barrier_across_reconnect_drops_only_g1_and_keeps_g2() {
     let coord = thread::spawn(move || {
         hook_gate_enter.wait_arrived("echo drain must reach pre-submit barrier with G1 chunk");
         let gen2 = disconnect_g1_and_reopen_g2(&tty_bg, &backend_bg, &spawner_bg, &s1_bg, &s2_bg);
-        *gen2_bg.lock().unwrap() = gen2;
-        tx_g2_ready.send(gen2).unwrap();
-        rx_enqueued.recv().unwrap();
         hook_gate_exit.release();
+        gen2
     });
 
-    // Run `drain_echo_only` on a background thread while the main thread
-    // enqueues G2's echo segment right behind the paused G1 segment.
-    let echo_drain = echo.clone();
-    let drain_thr = thread::spawn(move || assert!(echo_drain.drain_echo_only()));
-    let gen2 = rx_g2_ready.recv().unwrap();
-    echo.enqueue_echo(TxWriteSession::pinned(gen2), b"g2_queued\r\n");
-    tx_enqueued.send(()).unwrap();
-    drain_thr.join().unwrap();
-    coord.join().unwrap();
+    assert!(ldisc.drain_echo_only());
+    let gen2 = coord.join().unwrap();
+    assert_eq!(ldisc.echo_queue_len(), 0);
+    assert!(session2.sent().is_empty());
 
+    // Through the real serial reader path, queue a stale G1 segment ahead of
+    // a G2 segment: draining discards only G1 and delivers G2 intact.
+    ldisc.enqueue_echo(TxWriteSession::pinned(gen1), b"g1_stale_head\r\n");
+    ldisc.enqueue_echo(TxWriteSession::pinned(gen2), b"g2_queued\r\n");
+    assert!(ldisc.drain_echo_only());
     assert_eq!(ldisc.echo_queue_len(), 0);
 
     // Also verify real G2 RX echo + G2 user write both succeed once.
@@ -248,27 +242,16 @@ fn usb_echo_taken_chunk_barrier_across_reconnect_drops_only_g1_and_keeps_g2() {
     writer.drain().unwrap();
     assert_eq!(session2.sent(), expected);
 
-    // Verify concurrent discard_pending() while a chunk is in flight never
-    // deletes a newer segment enqueued after the discard.
-    let gen2 = *gen2_holder.lock().unwrap();
-    echo.enqueue_echo(TxWriteSession::pinned(gen2), b"OLD_SEG");
-    let d_enter = TestGate::new();
-    let d_exit = TestGate::new();
-    let d_enter_h = d_enter.clone();
-    let d_exit_h = d_exit.clone();
-    echo.set_before_echo_submit_hook(Some(Box::new(move |_, _| {
-        d_enter_h.signal_arrived();
-        d_exit_h.wait_released();
-    })));
-    let echo_drain2 = echo.clone();
-    let drain_thr2 = thread::spawn(move || assert!(echo_drain2.drain_echo_only()));
-    d_enter.wait_arrived("second pre-submit barrier");
-    echo.discard_pending_echo();
-    echo.enqueue_echo(TxWriteSession::pinned(gen2), b"NEW_AFTER_DISCARD");
-    d_exit.release();
-    drain_thr2.join().unwrap();
+    // Verify `discard_pending_echo` (flush) drops buffered echo cleanly and
+    // subsequent G2 echo queued afterwards is delivered normally.
+    ldisc.enqueue_echo(TxWriteSession::pinned(gen2), b"FLUSH_ME");
+    assert_eq!(ldisc.echo_queue_len(), b"FLUSH_ME".len());
+    ldisc.discard_pending_echo();
     assert_eq!(ldisc.echo_queue_len(), 0);
-    let expected_all = b"g2_queued\r\ng2_rx\r\nG2_UOLD_SEGNEW_AFTER_DISCARD";
+    ldisc.enqueue_echo(TxWriteSession::pinned(gen2), b"AFTER_FLUSH");
+    assert!(ldisc.drain_echo_only());
+    assert_eq!(ldisc.echo_queue_len(), 0);
+    let expected_all = b"g2_queued\r\ng2_rx\r\nG2_UAFTER_FLUSH";
     session2.wait_until_sent_len(expected_all.len());
     writer.drain().unwrap();
     assert_eq!(session2.sent(), expected_all);

@@ -623,3 +623,28 @@ mod tests {
         ));
     }
 }
+
+#[cfg(all(test, not(axtest)))]
+pub(crate) struct FlagWaker(pub(crate) core::sync::atomic::AtomicBool);
+
+#[cfg(all(test, not(axtest)))]
+impl FlagWaker {
+    pub(crate) fn new() -> alloc::sync::Arc<Self> {
+        alloc::sync::Arc::new(Self(core::sync::atomic::AtomicBool::new(false)))
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+impl alloc::task::Wake for FlagWaker {
+    fn wake(self: alloc::sync::Arc<Self>) {
+        self.0.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+        self.0.store(true, core::sync::atomic::Ordering::Release);
+    }
+}

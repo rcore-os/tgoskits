@@ -1,6 +1,6 @@
-//! Shared TTY output-path contract suite driving the real `PtyWriter`,
-//! `SerialWriter`, and `UsbSerialWriter` commit adapters against fake hardware
-//! boundaries.
+//! Shared TTY output-path contract suite driving the real `PtyWriter` and
+//! `UsbSerialWriter` commit adapters through the shared `TtyWrite`/`TxWindow`
+//! contract. UART window/contention tests live directly in `ax-runtime`.
 //!
 //! Endpoint-level `Tty::write_lock` serialization across concurrent multi-chunk
 //! writers, non-blocking contention (`EAGAIN` without consuming `src`), signal
@@ -10,11 +10,9 @@
 
 #[cfg(feature = "usb")]
 use alloc::boxed::Box;
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::{sync::Arc, vec::Vec};
 use std::sync::Mutex as StdMutex;
 
-use ax_runtime::serial::Config;
 #[cfg(feature = "usb")]
 use axfs_ng_vfs::VfsError;
 use axpoll::{IoEvents, PollRegistrar, SharedObserver};
@@ -27,25 +25,12 @@ use super::usb_serial::{
 };
 use super::{
     pty::{self, PtyReader, PtyWriter},
-    serial::{self, SerialPortIo, SerialWriter},
     terminal::{
-        ldisc::{TtyRead, TtyWrite, TxWindow, TxWriteSession, write_tty_output},
+        ldisc::{TtyRead, TtyWrite, TxWriteSession, write_tty_output},
         termios::Termios2,
     },
 };
-use crate::{StarryError, StarryResult};
-
-struct FlagWaker(AtomicBool);
-
-impl alloc::task::Wake for FlagWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-}
+use crate::{StarryError, StarryResult, task::future::FlagWaker};
 
 fn onlcr_termios() -> Termios2 {
     Termios2::default().with_onlcr(true)
@@ -179,193 +164,6 @@ impl ContractHarness for PtyContractHarness {
 
     fn expects_pollout_after_fault(&self) -> bool {
         true
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 2. Real SerialWriter harness (fake hardware boundary)
-// ---------------------------------------------------------------------------
-
-struct FakeSerialPort {
-    cap: usize,
-    window_limit: usize,
-    queue: StdMutex<VecDeque<u8>>,
-    faulted: AtomicBool,
-    poll_source: Arc<PollSet>,
-}
-
-struct FakeSerialWindow<'a> {
-    queue: &'a mut VecDeque<u8>,
-    room: usize,
-}
-
-impl TxWindow for FakeSerialWindow<'_> {
-    fn room(&self) -> usize {
-        self.room
-    }
-
-    fn append_exact(&mut self, bytes: &[u8]) {
-        assert!(bytes.len() <= self.room);
-        self.queue.extend(bytes.iter().copied());
-        self.room -= bytes.len();
-    }
-}
-
-impl SerialPortIo for FakeSerialPort {
-    fn start(&self) -> StarryResult<()> {
-        Ok(())
-    }
-
-    fn with_tx_window(&self, f: &mut dyn FnMut(&mut dyn TxWindow)) -> StarryResult<()> {
-        if self.faulted.load(Ordering::Acquire) {
-            return Err(StarryError::Io);
-        }
-        let mut q = self.queue.lock().unwrap();
-        let room = self.cap.saturating_sub(q.len()).min(self.window_limit);
-        let mut win = FakeSerialWindow {
-            queue: &mut q,
-            room,
-        };
-        f(&mut win);
-        Ok(())
-    }
-
-    fn write_room(&self) -> usize {
-        if self.faulted.load(Ordering::Acquire) {
-            return 0;
-        }
-        self.cap.saturating_sub(self.queue.lock().unwrap().len())
-    }
-
-    fn is_faulted(&self) -> bool {
-        self.faulted.load(Ordering::Acquire)
-    }
-
-    fn poll_source(&self) -> Arc<PollSet> {
-        Arc::clone(&self.poll_source)
-    }
-
-    fn wait_idle(&self) -> StarryResult<()> {
-        if self.faulted.load(Ordering::Acquire) {
-            return Err(StarryError::Io);
-        }
-        Ok(())
-    }
-
-    fn discard_pending(&self) -> StarryResult<()> {
-        self.queue.lock().unwrap().clear();
-        unsafe { self.poll_source.wake(IoEvents::OUT) };
-        Ok(())
-    }
-
-    fn reconfigure(
-        &self,
-        _config: Option<Config>,
-        _drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> StarryResult<()> {
-        if self.faulted.load(Ordering::Acquire) {
-            return Err(StarryError::Io);
-        }
-        publish();
-        unsafe { self.poll_source.wake(IoEvents::OUT) };
-        Ok(())
-    }
-}
-
-struct SerialContractHarness {
-    port: Arc<FakeSerialPort>,
-    writer: SerialWriter,
-}
-
-impl SerialContractHarness {
-    fn new() -> Self {
-        let port = Arc::new(FakeSerialPort {
-            cap: 64,
-            window_limit: 16,
-            queue: StdMutex::new(VecDeque::new()),
-            faulted: AtomicBool::new(false),
-            poll_source: Arc::new(PollSet::new()),
-        });
-        let writer = serial::new_test_serial_writer(port.clone(), true);
-        Self { port, writer }
-    }
-}
-
-impl ContractHarness for SerialContractHarness {
-    fn name(&self) -> &'static str {
-        "serial"
-    }
-
-    fn write_user(&self, term: Option<&Termios2>, buf: &[u8]) -> StarryResult<usize> {
-        write_tty_output(&self.writer, term, buf)
-    }
-
-    fn echo_write(&self, buf: &[u8]) -> usize {
-        let session = self.writer.capture_write_session();
-        self.writer.try_write_echo(session, buf).unwrap_or(0)
-    }
-
-    fn poll_write(&self) -> bool {
-        self.writer.poll_write()
-    }
-
-    fn tx_faulted(&self) -> bool {
-        self.writer.tx_faulted()
-    }
-
-    fn peer_closed(&self) -> bool {
-        self.writer.peer_closed()
-    }
-
-    fn tx_poll_source(&self) -> Arc<PollSet> {
-        self.writer.tx_poll_source().unwrap()
-    }
-
-    fn fill_to_full(&self) {
-        let filler = [b'F'; 16];
-        let session = self.writer.capture_write_session();
-        while self
-            .writer
-            .try_write_echo(session, &filler)
-            .unwrap_or(0)
-            > 0
-        {}
-    }
-
-    fn release_bytes(&self, n: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(n);
-        {
-            let mut q = self.port.queue.lock().unwrap();
-            for _ in 0..n {
-                if let Some(b) = q.pop_front() {
-                    out.push(b);
-                }
-            }
-        }
-        if !out.is_empty() {
-            unsafe { self.port.poll_source.wake(IoEvents::OUT) };
-        }
-        out
-    }
-
-    fn drain_remaining(&self) -> Vec<u8> {
-        let mut q = self.port.queue.lock().unwrap();
-        q.drain(..).collect()
-    }
-
-    fn inject_fault(&self) {
-        self.port.faulted.store(true, Ordering::Release);
-        self.port.queue.lock().unwrap().clear();
-        unsafe {
-            self.port
-                .poll_source
-                .wake_all(IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
-        }
-    }
-
-    fn expects_pollout_after_fault(&self) -> bool {
-        false
     }
 }
 
@@ -516,14 +314,14 @@ fn assert_shared_contract_on(h: &dyn ContractHarness) {
     // 2. Release 1 byte (0 -> 1): wakes TX observer, POLLOUT becomes true,
     //    ordinary char succeeds while OPOST|ONLCR '\n' still returns WouldBlock
     //    without emitting partial '\r'.
-    let w_one = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let w_one = FlagWaker::new();
     let waker1 = core::task::Waker::from(w_one.clone());
     let mut reg1 = PollRegistrar::<SharedObserver>::new(&waker1);
     unsafe { reg1.register(tx_source.as_ref(), IoEvents::OUT) };
 
     assert_eq!(h.release_bytes(1).len(), 1);
     assert!(
-        w_one.0.load(Ordering::Acquire),
+        w_one.is_set(),
         "{name}: 0 -> 1 space release must wake TX observer"
     );
     assert!(h.poll_write(), "{name}: room == 1 must report POLLOUT");
@@ -542,14 +340,14 @@ fn assert_shared_contract_on(h: &dyn ContractHarness) {
     //    Verify the 1 -> 2 transition ALSO wakes TX observers (crucial for
     //    blocked ONLCR newline writers!), and '\n' commits 1 input byte -> "\r\n".
     assert_eq!(h.release_bytes(1).len(), 1);
-    let w_two = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let w_two = FlagWaker::new();
     let waker2 = core::task::Waker::from(w_two.clone());
     let mut reg2 = PollRegistrar::<SharedObserver>::new(&waker2);
     unsafe { reg2.register(tx_source.as_ref(), IoEvents::OUT) };
 
     assert_eq!(h.release_bytes(1).len(), 1);
     assert!(
-        w_two.0.load(Ordering::Acquire),
+        w_two.is_set(),
         "{name}: 1 -> 2 space release must wake TX observer for ONLCR newline writers"
     );
     assert_eq!(
@@ -606,8 +404,8 @@ fn assert_shared_contract_on(h: &dyn ContractHarness) {
 
     // 6. Fault / peer close broadcasts to ALL registered observers, updates
     //    readiness flags, and rejects both empty and non-empty writes with EIO.
-    let obs_a = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let obs_b = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let obs_a = FlagWaker::new();
+    let obs_b = FlagWaker::new();
     let wa = core::task::Waker::from(obs_a.clone());
     let wb = core::task::Waker::from(obs_b.clone());
     let mut ra = PollRegistrar::<SharedObserver>::new(&wa);
@@ -619,7 +417,7 @@ fn assert_shared_contract_on(h: &dyn ContractHarness) {
 
     h.inject_fault();
     assert!(
-        obs_a.0.load(Ordering::Acquire) && obs_b.0.load(Ordering::Acquire),
+        obs_a.is_set() && obs_b.is_set(),
         "{name}: permanent fault/close must broadcast to all observers"
     );
     assert_eq!(
@@ -642,9 +440,8 @@ fn assert_shared_contract_on(h: &dyn ContractHarness) {
 }
 
 #[test]
-fn shared_tty_write_contract_holds_for_pty_serial_and_usb() {
+fn shared_tty_write_contract_holds_for_pty_and_usb() {
     assert_shared_contract_on(&PtyContractHarness::new());
-    assert_shared_contract_on(&SerialContractHarness::new());
     #[cfg(feature = "usb")]
     assert_shared_contract_on(&UsbContractHarness::new());
 }

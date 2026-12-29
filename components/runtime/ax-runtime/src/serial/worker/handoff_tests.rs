@@ -515,3 +515,93 @@ fn task_output_fault_broadcasts_all_waiters_and_rejects_empty_probe() {
         Err(RuntimeError::ConsoleFailedClosed)
     );
 }
+
+#[test]
+fn task_output_tx_window_unstarted_and_racing_ingress_exhaustion() {
+    let (handle, mut worker, wire) = fixture();
+    let output = handle.task_output();
+    let shared = &handle.shared;
+
+    // Unstarted port rejects window access with SerialNotStarted.
+    shared.set_started(false);
+    assert_eq!(output.write_room(), 0);
+    assert_eq!(
+        output.try_with_tx_window(|w| w.room()),
+        Err(RuntimeError::SerialNotStarted)
+    );
+
+    // Started port exposes a bounded window and commits appended bytes atomically
+    // onto the real worker/wire path.
+    shared.set_started(true);
+    assert!(output.write_room() >= SERIAL_TX_WINDOW_BYTES);
+    let committed = output
+        .try_with_tx_window(|win| {
+            assert_eq!(win.room(), SERIAL_TX_WINDOW_BYTES);
+            win.append_exact(b"uart-window");
+            assert_eq!(win.room(), SERIAL_TX_WINDOW_BYTES - 11);
+            11usize
+        })
+        .unwrap();
+    assert_eq!(committed, 11);
+    assert!(shared.bridge.worker_signal.is_pending());
+    wire.room.store(64, Ordering::Relaxed);
+    worker.service_tx();
+    assert_eq!(*wire.bytes.lock().unwrap(), b"uart-window");
+    wire.bytes.lock().unwrap().clear();
+
+    // If concurrent submissions exhaust the ingress ring while the window is
+    // open, committing the buffered window returns WouldBlock with no partial
+    // frames published onto the wire.
+    let mut filler_bytes = 0usize;
+    let err = output
+        .try_with_tx_window(|win| {
+            win.append_exact(b"racing");
+            while shared.ingress.try_write(b"x", || {}) > 0 {
+                filler_bytes += 1;
+            }
+        })
+        .unwrap_err();
+    assert_eq!(err, RuntimeError::WouldBlock);
+    assert!(filler_bytes > 0);
+    wire.room.store(filler_bytes + 64, Ordering::Relaxed);
+    while wire.bytes.lock().unwrap().len() < filler_bytes {
+        worker.service_tx();
+    }
+    worker.service_tx();
+    let drained = wire.bytes.lock().unwrap();
+    assert_eq!(drained.len(), filler_bytes);
+    assert!(drained.iter().all(|&b| b == b'x'));
+}
+
+#[test]
+fn task_output_try_lock_contention_arms_wakeup_on_release() {
+    use axpoll::{IoEvents, PollRegistrar, SharedObserver};
+
+    let (handle, _worker, _wire) = fixture();
+    let output = handle.task_output();
+    let source = output.poll_source();
+
+    // Contending against `try_lock_tty_output` (where `always_wake = false`)
+    // sets `tty_output_contended`, reports zero room, and wakes OUT on drop.
+    let try_guard = output.try_lock_tty_output().expect("unlocked initially");
+    assert_eq!(output.write_room(), 0);
+    let obs = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = core::task::Waker::from(obs.clone());
+    let mut reg = PollRegistrar::<SharedObserver>::new(&waker);
+    unsafe { reg.register(source.as_ref(), IoEvents::OUT) };
+
+    let room_while_contended = output.try_with_tx_window(|win| win.room()).unwrap();
+    assert_eq!(room_while_contended, 0);
+    assert_eq!(output.try_write(b"x"), Err(RuntimeError::WouldBlock));
+    assert!(
+        !obs.0.load(Ordering::Acquire),
+        "waker must not fire before output lock drops"
+    );
+
+    drop(try_guard);
+    assert!(
+        obs.0.load(Ordering::Acquire),
+        "releasing contended tty_output_lock must wake OUT observers"
+    );
+    assert!(output.write_room() > 0);
+}

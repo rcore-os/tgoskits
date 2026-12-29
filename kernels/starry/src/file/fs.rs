@@ -960,17 +960,7 @@ mod tests {
         }
     }
 
-    struct FlagWaker(AtomicBool);
-
-    impl alloc::task::Wake for FlagWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
+    use crate::task::future::FlagWaker;
 
     type OnRegisterHook = alloc::boxed::Box<dyn FnMut(&PollSet) + Send>;
 

@@ -32,13 +32,13 @@ fn usb_nonblocking_submit_never_waits_on_bulk_out_and_full_fifo_returns_wouldblo
     let session = FakeBlockingSession::new(true, []);
     let provider = SequenceProvider::new([session.clone()]);
     let spawner = StdThreadSpawner::new();
-    let (writer, backend) = new_test_usb_serial_writer(512, provider, spawner);
+    let (writer, _backend) = new_test_usb_serial_writer(512, provider, spawner);
     writer.open().unwrap();
 
     let chunk0 = alloc::vec![b'0'; 256];
     assert_eq!(write_tty_output(&writer, None, &chunk0).unwrap(), 256);
     session.wait_until_entered_bulk_out(1);
-    assert!(backend.has_in_flight_for_test());
+    assert_eq!(session.in_bulk_out(), 1);
 
     let chunk1 = alloc::vec![b'1'; 256];
     let chunk2 = alloc::vec![b'2'; 256];
@@ -208,7 +208,7 @@ fn usb_drain_waits_for_in_flight_chunk_on_success_and_error() {
     assert_eq!(write_tty_output(&writer_ok, None, b"INFLIGHT").unwrap(), 8);
     session_ok.wait_until_entered_bulk_out(1);
     assert_eq!(backend_ok.tx_queue_len_for_test(), 0);
-    assert!(backend_ok.has_in_flight_for_test());
+    assert_eq!(session_ok.in_bulk_out(), 1);
 
     let drain_done = Arc::new(AtomicBool::new(false));
     let drain_done_bg = drain_done.clone();

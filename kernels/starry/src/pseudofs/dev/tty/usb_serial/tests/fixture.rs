@@ -2,7 +2,7 @@
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use std::{
@@ -30,27 +30,7 @@ use crate::{
     },
 };
 
-pub(super) struct FlagWaker(pub(super) AtomicBool);
-
-impl FlagWaker {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self(AtomicBool::new(false)))
-    }
-
-    pub(super) fn is_set(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-impl alloc::task::Wake for FlagWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-}
+pub(super) use crate::task::future::FlagWaker;
 
 /// Deterministic two-phase rendezvous gate (`arrive` / `wait_arrived` / `release`)
 /// that fixes concurrent thread ordering without sleeping.
@@ -258,6 +238,10 @@ impl FakeBlockingSession {
 
     pub(super) fn bulk_out_calls(&self) -> usize {
         self.state.lock().unwrap().bulk_out_calls
+    }
+
+    pub(super) fn in_bulk_out(&self) -> usize {
+        self.state.lock().unwrap().in_bulk_out
     }
 
     pub(super) fn wait_until_entered_bulk_out(&self, expected_calls: usize) {

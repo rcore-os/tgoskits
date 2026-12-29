@@ -54,92 +54,21 @@ struct SerialRegistry {
     console_index: Option<usize>,
 }
 
-/// Hardware-boundary abstraction owned by [`SerialBackend`].
-///
-/// Production instances delegate directly to [`SerialRuntimeHandle`] and
-/// [`SerialTaskOutput`] without introducing any extra UART FIFO in Starry.
-/// Host tests plug in a fake UART boundary to verify the shared [`TtyWrite`]
-/// contract and readiness transitions deterministically.
-pub(super) trait SerialPortIo: Send + Sync {
-    fn start(&self) -> StarryResult<()>;
-    fn with_tx_window(&self, f: &mut dyn FnMut(&mut dyn TxWindow)) -> StarryResult<()>;
-    fn write_room(&self) -> usize;
-    fn is_faulted(&self) -> bool;
-    fn poll_source(&self) -> Arc<PollSet>;
-    fn wait_idle(&self) -> StarryResult<()>;
-    fn discard_pending(&self) -> StarryResult<()>;
-    fn reconfigure(
-        &self,
-        config: Option<Config>,
-        drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> StarryResult<()>;
-}
-
-struct RuntimeSerialWindow<'a>(&'a mut SerialTxWindow);
-
-impl TxWindow for RuntimeSerialWindow<'_> {
+impl TxWindow for SerialTxWindow {
     fn room(&self) -> usize {
-        self.0.room()
+        SerialTxWindow::room(self)
     }
 
     fn append_exact(&mut self, bytes: &[u8]) {
-        self.0.append_exact(bytes);
+        SerialTxWindow::append_exact(self, bytes);
     }
 }
 
-struct RuntimeSerialPort {
-    runtime: SerialRuntimeHandle,
-    output: SerialTaskOutput,
-}
-
-impl SerialPortIo for RuntimeSerialPort {
-    fn start(&self) -> StarryResult<()> {
-        let baud = startup_baudrate(self.runtime.info().initial_baudrate);
-        self.runtime.start(Config::new().baudrate(baud))?;
-        Ok(())
-    }
-
-    fn with_tx_window(&self, f: &mut dyn FnMut(&mut dyn TxWindow)) -> StarryResult<()> {
-        self.output
-            .try_with_tx_window(|win| {
-                let mut adapter = RuntimeSerialWindow(win);
-                f(&mut adapter);
-            })
-            .map_err(|err| match err {
-                RuntimeError::WouldBlock => StarryError::WouldBlock,
-                RuntimeError::ConsoleFailedClosed => StarryError::Io,
-                other => other.into(),
-            })
-    }
-
-    fn write_room(&self) -> usize {
-        self.output.write_room()
-    }
-
-    fn is_faulted(&self) -> bool {
-        self.output.is_faulted()
-    }
-
-    fn poll_source(&self) -> Arc<PollSet> {
-        self.output.poll_source()
-    }
-
-    fn wait_idle(&self) -> StarryResult<()> {
-        Ok(self.output.wait_idle()?)
-    }
-
-    fn discard_pending(&self) -> StarryResult<()> {
-        Ok(self.output.discard_pending()?)
-    }
-
-    fn reconfigure(
-        &self,
-        config: Option<Config>,
-        drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> StarryResult<()> {
-        Ok(self.output.reconfigure(config, drain, publish)?)
+fn map_serial_tx_window_error(err: RuntimeError) -> StarryError {
+    match err {
+        RuntimeError::WouldBlock => StarryError::WouldBlock,
+        RuntimeError::ConsoleFailedClosed => StarryError::Io,
+        other => other.into(),
     }
 }
 
@@ -147,7 +76,8 @@ struct SerialBackend {
     name: String,
     tty_name: String,
     number: usize,
-    port: Arc<dyn SerialPortIo>,
+    runtime: SerialRuntimeHandle,
+    output: SerialTaskOutput,
     input: SerialInput,
     is_console: bool,
     lifecycle_lock: Mutex<()>,
@@ -157,8 +87,6 @@ struct SerialBackend {
 enum SerialInput {
     Console(TaskConsoleInput),
     Port(SerialRxSubscription),
-    #[cfg(all(test, not(axtest)))]
-    Empty,
 }
 
 impl SerialInput {
@@ -166,8 +94,6 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.try_read(out),
             Self::Port(input) => input.drain(out),
-            #[cfg(all(test, not(axtest)))]
-            Self::Empty => 0,
         }
     }
 
@@ -175,8 +101,6 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.discard_pending(),
             Self::Port(input) => input.discard_pending(),
-            #[cfg(all(test, not(axtest)))]
-            Self::Empty => Ok(()),
         }
     }
 
@@ -184,8 +108,6 @@ impl SerialInput {
         match self {
             Self::Console(input) => input.poll_source(),
             Self::Port(input) => input.poll_source(),
-            #[cfg(all(test, not(axtest)))]
-            Self::Empty => Arc::new(PollSet::new()),
         }
     }
 }
@@ -313,12 +235,12 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
     } else {
         startup_baudrate(info.initial_baudrate)
     };
-    let port: Arc<dyn SerialPortIo> = Arc::new(RuntimeSerialPort { runtime, output });
     let backend = Arc::new(SerialBackend {
         name,
         tty_name: tty_name.clone(),
         number,
-        port,
+        runtime,
+        output,
         input,
         is_console,
         lifecycle_lock: Mutex::new_initialized(()),
@@ -365,13 +287,13 @@ impl SerialBackend {
         if self.started.load(Ordering::Acquire) {
             return Ok(());
         }
-        let result = self.port.start();
-        if let Err(err) = result {
+        let baud = startup_baudrate(self.runtime.info().initial_baudrate);
+        if let Err(err) = self.runtime.start(Config::new().baudrate(baud)) {
             warn!(
                 "{} failed to start serial port {}: {:?}",
                 self.tty_name, self.name, err
             );
-            return Err(err);
+            return Err(err.into());
         }
         self.started.store(true, Ordering::Release);
         Ok(())
@@ -379,30 +301,12 @@ impl SerialBackend {
 
     fn drain_tx(&self) -> StarryResult<()> {
         self.ensure_started()?;
-        self.port.wait_idle()
+        Ok(self.output.wait_idle()?)
     }
 
     fn drain_rx(&self, out: &mut [RxItem]) -> usize {
         self.input.drain(out)
     }
-}
-
-#[cfg(all(test, not(axtest)))]
-pub(super) fn new_test_serial_writer(
-    port: Arc<dyn SerialPortIo>,
-    started: bool,
-) -> SerialWriter {
-    let backend = Arc::new(SerialBackend {
-        name: String::from("test-uart"),
-        tty_name: String::from("ttyS0"),
-        number: 0,
-        port,
-        input: SerialInput::Empty,
-        is_console: false,
-        lifecycle_lock: Mutex::new_initialized(()),
-        started: AtomicBool::new(started),
-    });
-    SerialWriter { backend }
 }
 
 fn startup_baudrate(current: u32) -> u32 {
@@ -491,14 +395,10 @@ impl TtyWrite for SerialWriter {
         f: impl FnOnce(&mut dyn TxWindow) -> R,
     ) -> StarryResult<R> {
         self.backend.ensure_started()?;
-        let mut f = Some(f);
-        let mut result = None;
-        self.backend.port.with_tx_window(&mut |window| {
-            if let Some(func) = f.take() {
-                result = Some(func(window));
-            }
-        })?;
-        Ok(result.expect("SerialPortIo::with_tx_window must invoke callback on Ok"))
+        self.backend
+            .output
+            .try_with_tx_window(|win| f(win))
+            .map_err(map_serial_tx_window_error)
     }
 
     fn try_write_echo(&self, session: TxWriteSession, buf: &[u8]) -> StarryResult<usize> {
@@ -509,15 +409,15 @@ impl TtyWrite for SerialWriter {
     }
 
     fn poll_write(&self) -> bool {
-        self.backend.started.load(Ordering::Acquire) && self.backend.port.write_room() > 0
+        self.backend.started.load(Ordering::Acquire) && self.backend.output.write_room() > 0
     }
 
     fn tx_poll_source(&self) -> Option<Arc<PollSet>> {
-        Some(self.backend.port.poll_source())
+        Some(self.backend.output.poll_source())
     }
 
     fn tx_faulted(&self) -> bool {
-        self.backend.port.is_faulted()
+        self.backend.output.is_faulted()
     }
 
     fn flush_echo_before_input(&self) -> bool {
@@ -534,7 +434,7 @@ impl TtyWrite for SerialWriter {
 
     fn discard_output(&self) -> StarryResult<()> {
         self.backend.ensure_started()?;
-        self.backend.port.discard_pending()
+        Ok(self.backend.output.discard_pending()?)
     }
 
     fn termios_changed(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
@@ -542,9 +442,11 @@ impl TtyWrite for SerialWriter {
             return Ok(());
         }
         self.backend.ensure_started()?;
-        self.backend
-            .port
-            .reconfigure(Some(serial_config_from_termios(new)), false, &mut || {})
+        Ok(self.backend.output.reconfigure(
+            Some(serial_config_from_termios(new)),
+            false,
+            || {},
+        )?)
     }
 
     fn update_termios(
@@ -557,15 +459,35 @@ impl TtyWrite for SerialWriter {
         self.backend.ensure_started()?;
         let config =
             termios_requires_reconfigure(old, new).then(|| serial_config_from_termios(new));
-        self.backend.port.reconfigure(config, drain, publish)
+        Ok(self.backend.output.reconfigure(config, drain, publish)?)
     }
 }
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
+    use ax_runtime::RuntimeError;
+
+    use crate::StarryError;
+
     #[test]
     fn zero_hardware_baudrate_uses_runtime_default() {
         assert_eq!(super::startup_baudrate(0), super::SERIAL_DEFAULT_BAUDRATE);
         assert_eq!(super::startup_baudrate(1_500_000), 1_500_000);
+    }
+
+    #[test]
+    fn serial_tx_window_error_mapping_preserves_starry_contract() {
+        assert!(matches!(
+            super::map_serial_tx_window_error(RuntimeError::WouldBlock),
+            StarryError::WouldBlock
+        ));
+        assert!(matches!(
+            super::map_serial_tx_window_error(RuntimeError::ConsoleFailedClosed),
+            StarryError::Io
+        ));
+        assert_eq!(
+            super::map_serial_tx_window_error(RuntimeError::SerialNotStarted).linux_errno(),
+            StarryError::from(RuntimeError::SerialNotStarted).linux_errno()
+        );
     }
 }

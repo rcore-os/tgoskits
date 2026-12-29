@@ -2,7 +2,7 @@ use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     future::poll_fn,
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     task::Poll,
 };
 
@@ -20,7 +20,7 @@ use super::{Terminal, packet::PacketModeControl, termios::Termios2};
 use crate::{
     StarryError, StarryResult,
     signal::SignalInfo,
-    sync::{Mutex, RawSpinLock},
+    sync::Mutex,
     task::{future::block_on, send_signal_to_process_group},
 };
 
@@ -454,7 +454,7 @@ struct InputReader<R, W> {
     terminal: Arc<Terminal>,
 
     reader: R,
-    echo: Arc<EchoQueue<W>>,
+    echo: EchoQueue<W>,
 
     buf_tx: CachingProd<ReadBuf>,
     read_buf: [u8; BUF_SIZE],
@@ -638,24 +638,30 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
 type EchoSubmitHook = Box<dyn Fn(TxWriteSession, &[u8]) + Send + Sync>;
 
 struct EchoSegment {
-    id: u64,
     session: TxWriteSession,
-    head_offset: usize,
     bytes: VecDeque<u8>,
 }
 
-struct EchoQueueInner {
+struct EchoQueue<W> {
+    writer: W,
     segments: VecDeque<EchoSegment>,
     total_bytes: usize,
-    next_segment_id: u64,
+    wake_source: Arc<PollSet>,
+    dropped: usize,
+    #[cfg(all(test, not(axtest), feature = "usb"))]
+    before_submit: Option<EchoSubmitHook>,
 }
 
-impl EchoQueueInner {
-    fn new() -> Self {
+impl<W: TtyWrite> EchoQueue<W> {
+    fn new(writer: W, wake_source: Arc<PollSet>) -> Self {
         Self {
+            writer,
             segments: VecDeque::new(),
             total_bytes: 0,
-            next_segment_id: 1,
+            wake_source,
+            dropped: 0,
+            #[cfg(all(test, not(axtest), feature = "usb"))]
+            before_submit: None,
         }
     }
 
@@ -668,63 +674,32 @@ impl EchoQueueInner {
     fn is_empty(&self) -> bool {
         self.total_bytes == 0
     }
-}
 
-struct EchoQueue<W> {
-    writer: W,
-    queue: RawSpinLock<EchoQueueInner>,
-    wake_source: Arc<PollSet>,
-    dropped: AtomicUsize,
-    #[cfg(all(test, not(axtest), feature = "usb"))]
-    before_submit: std::sync::Mutex<Option<EchoSubmitHook>>,
-}
-
-impl<W: TtyWrite> EchoQueue<W> {
-    fn new(writer: W, wake_source: Arc<PollSet>) -> Arc<Self> {
-        Arc::new(Self {
-            writer,
-            queue: RawSpinLock::new(EchoQueueInner::new()),
-            wake_source,
-            dropped: AtomicUsize::new(0),
-            #[cfg(all(test, not(axtest), feature = "usb"))]
-            before_submit: std::sync::Mutex::new(None),
-        })
-    }
-
-    fn enqueue(&self, session: TxWriteSession, bytes: &[u8]) {
+    fn enqueue(&mut self, session: TxWriteSession, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
 
-        let queued = {
-            let mut inner = self.queue.lock_irqsave();
-            let space = ECHO_QUEUE_CAP.saturating_sub(inner.total_bytes);
-            let queued = bytes.len().min(space);
-            if queued > 0 {
-                if let Some(back) = inner.segments.back_mut()
-                    && back.session == session
-                {
-                    back.bytes.extend(bytes[..queued].iter().copied());
-                } else {
-                    let id = inner.next_segment_id;
-                    inner.next_segment_id = inner.next_segment_id.wrapping_add(1).max(1);
-                    let mut seg_bytes = VecDeque::with_capacity(queued);
-                    seg_bytes.extend(bytes[..queued].iter().copied());
-                    inner.segments.push_back(EchoSegment {
-                        id,
-                        session,
-                        head_offset: 0,
-                        bytes: seg_bytes,
-                    });
-                }
-                inner.total_bytes += queued;
+        let space = ECHO_QUEUE_CAP.saturating_sub(self.total_bytes);
+        let queued = bytes.len().min(space);
+        if queued > 0 {
+            if let Some(back) = self.segments.back_mut()
+                && back.session == session
+            {
+                back.bytes.extend(bytes[..queued].iter().copied());
+            } else {
+                let mut seg_bytes = VecDeque::with_capacity(queued);
+                seg_bytes.extend(bytes[..queued].iter().copied());
+                self.segments.push_back(EchoSegment {
+                    session,
+                    bytes: seg_bytes,
+                });
             }
-            queued
-        };
+            self.total_bytes += queued;
+        }
 
         if queued < bytes.len() {
-            self.dropped
-                .fetch_add(bytes.len() - queued, Ordering::AcqRel);
+            self.dropped += bytes.len() - queued;
         }
         unsafe { self.wake_source.wake(IoEvents::OUT) };
     }
@@ -733,7 +708,7 @@ impl<W: TtyWrite> EchoQueue<W> {
         self.writer.max_sync_echo_bytes()
     }
 
-    fn write_now(&self, session: TxWriteSession, bytes: &[u8]) {
+    fn write_now(&mut self, session: TxWriteSession, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
@@ -753,92 +728,69 @@ impl<W: TtyWrite> EchoQueue<W> {
         }
     }
 
-    fn discard_pending(&self) {
-        let mut inner = self.queue.lock_irqsave();
-        inner.segments.clear();
-        inner.total_bytes = 0;
-        drop(inner);
-        self.dropped.store(0, Ordering::Release);
+    fn discard_pending(&mut self) {
+        self.segments.clear();
+        self.total_bytes = 0;
+        self.dropped = 0;
     }
 
     #[cfg(all(test, not(axtest), feature = "usb"))]
-    fn set_before_submit_hook(&self, hook: Option<EchoSubmitHook>) {
-        *self.before_submit.lock().unwrap() = hook;
+    fn set_before_submit_hook(&mut self, hook: Option<EchoSubmitHook>) {
+        self.before_submit = hook;
     }
 
-    #[cfg(all(test, not(axtest), feature = "usb"))]
-    fn invoke_before_submit_hook(&self, session: TxWriteSession, chunk: &[u8]) {
-        let hook = self.before_submit.lock().unwrap().take();
-        if let Some(f) = hook {
-            f(session, chunk);
-        }
-    }
-
-    fn drain_available(&self) -> bool {
+    fn drain_available(&mut self) -> bool {
         let mut progressed = false;
-        while let Some((seg_id, seg_offset, session, chunk)) = {
-            let inner = self.queue.lock_irqsave();
-            inner.segments.front().map(|front| {
-                let len = front.bytes.len().min(ECHO_WRITE_CHUNK);
-                let mut chunk = Vec::with_capacity(len);
-                for byte in front.bytes.iter().take(len) {
-                    chunk.push(*byte);
-                }
-                (front.id, front.head_offset, front.session, chunk)
-            })
-        } {
+        let mut chunk = [0u8; ECHO_WRITE_CHUNK];
+        while let Some((session, len)) = self.segments.front().map(|front| {
+            let len = front.bytes.len().min(ECHO_WRITE_CHUNK);
+            let (head, tail) = front.bytes.as_slices();
+            let head_len = head.len().min(len);
+            chunk[..head_len].copy_from_slice(&head[..head_len]);
+            if head_len < len {
+                chunk[head_len..len].copy_from_slice(&tail[..len - head_len]);
+            }
+            (front.session, len)
+        }) {
             #[cfg(all(test, not(axtest), feature = "usb"))]
-            self.invoke_before_submit_hook(session, &chunk);
+            if let Some(hook) = self.before_submit.take() {
+                hook(session, &chunk[..len]);
+            }
 
-            match self.writer.try_write_echo(session, &chunk) {
+            match self.writer.try_write_echo(session, &chunk[..len]) {
                 Ok(0) | Err(StarryError::WouldBlock) => {
                     // Temporary backpressure: keep the uncommitted suffix
                     // queued until an OUT wakeup frees backend room.
                     break;
                 }
                 Ok(written) => {
-                    {
-                        let mut inner = self.queue.lock_irqsave();
-                        if let Some(front) = inner.segments.front_mut()
-                            && front.id == seg_id
-                            && front.head_offset == seg_offset
-                        {
-                            let remove = written.min(front.bytes.len());
-                            for _ in 0..remove {
-                                front.bytes.pop_front();
-                            }
-                            front.head_offset += remove;
-                            let front_empty = front.bytes.is_empty();
-                            inner.total_bytes -= remove;
-                            if front_empty {
-                                inner.segments.pop_front();
-                            }
+                    let remove = written.min(len);
+                    if let Some(front) = self.segments.front_mut() {
+                        front.bytes.drain(..remove);
+                        self.total_bytes -= remove;
+                        if front.bytes.is_empty() {
+                            self.segments.pop_front();
                         }
                     }
                     progressed = true;
-                    if written < chunk.len() {
+                    if written < len {
                         break;
                     }
                 }
                 Err(_) => {
                     // Session invalidated or backend faulted: discard only this
-                    // exact invalidated head segment and continue draining any
+                    // invalidated head segment and continue draining any
                     // newer-generation segments queued behind it.
-                    {
-                        let mut inner = self.queue.lock_irqsave();
-                        if let Some(dropped_seg) =
-                            inner.segments.pop_front_if(|front| front.id == seg_id)
-                        {
-                            inner.total_bytes -= dropped_seg.bytes.len();
-                        }
+                    if let Some(dropped_seg) = self.segments.pop_front() {
+                        self.total_bytes -= dropped_seg.bytes.len();
                     }
                     progressed = true;
                 }
             }
         }
 
-        let dropped = self.dropped.swap(0, Ordering::AcqRel);
-        if dropped > 0 {
+        if self.dropped > 0 {
+            let dropped = core::mem::take(&mut self.dropped);
             warn!("Dropped {dropped} tty echo byte(s)");
             progressed = true;
         }
@@ -947,7 +899,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             terminal: terminal.clone(),
 
             reader: config.reader,
-            echo: echo.clone(),
+            echo,
 
             buf_tx,
             read_buf: [0; BUF_SIZE],
@@ -1167,44 +1119,21 @@ pub(crate) struct TestInterruptLdisc<R: TtyRead, W: TtyWrite> {
 }
 
 #[cfg(all(test, not(axtest), feature = "usb"))]
-pub(crate) struct TestEchoHandle<W: TtyWrite> {
-    echo: Arc<EchoQueue<W>>,
-}
-
-#[cfg(all(test, not(axtest), feature = "usb"))]
-impl<W: TtyWrite> Clone for TestEchoHandle<W> {
-    fn clone(&self) -> Self {
-        Self {
-            echo: Arc::clone(&self.echo),
-        }
-    }
-}
-
-#[cfg(all(test, not(axtest), feature = "usb"))]
-impl<W: TtyWrite> TestEchoHandle<W> {
-    pub(crate) fn drain_echo_only(&self) -> bool {
-        self.echo.drain_available()
-    }
-
-    pub(crate) fn enqueue_echo(&self, session: TxWriteSession, bytes: &[u8]) {
-        self.echo.enqueue(session, bytes);
-    }
-
-    pub(crate) fn discard_pending_echo(&self) {
-        self.echo.discard_pending();
-    }
-
-    pub(crate) fn set_before_echo_submit_hook(&self, hook: Option<EchoSubmitHook>) {
-        self.echo.set_before_submit_hook(hook);
-    }
-}
-
-#[cfg(all(test, not(axtest), feature = "usb"))]
 impl<R: TtyRead, W: TtyWrite> TestInterruptLdisc<R, W> {
-    pub(crate) fn echo_handle(&self) -> TestEchoHandle<W> {
-        TestEchoHandle {
-            echo: Arc::clone(&self.reader.echo),
-        }
+    pub(crate) fn drain_echo_only(&mut self) -> bool {
+        self.reader.echo.drain_available()
+    }
+
+    pub(crate) fn enqueue_echo(&mut self, session: TxWriteSession, bytes: &[u8]) {
+        self.reader.echo.enqueue(session, bytes);
+    }
+
+    pub(crate) fn discard_pending_echo(&mut self) {
+        self.reader.echo.discard_pending();
+    }
+
+    pub(crate) fn set_before_echo_submit_hook(&mut self, hook: Option<EchoSubmitHook>) {
+        self.reader.echo.set_before_submit_hook(hook);
     }
 
     pub(crate) fn new(terminal: Arc<Terminal>, reader: R, writer: W) -> Self {
@@ -1241,7 +1170,7 @@ impl<R: TtyRead, W: TtyWrite> TestInterruptLdisc<R, W> {
     }
 
     pub(crate) fn echo_queue_len(&self) -> usize {
-        self.reader.echo.queue.lock_irqsave().len()
+        self.reader.echo.len()
     }
 
     pub(crate) fn staged_rx_len(&self) -> usize {
@@ -1691,7 +1620,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let bytes = Arc::new(AtomicUsize::new(0));
         let budget = Arc::new(AtomicUsize::new(2));
-        let echo = EchoQueue::new(
+        let mut echo = EchoQueue::new(
             BackpressuredWriter {
                 calls: calls.clone(),
                 bytes: bytes.clone(),
@@ -1703,12 +1632,12 @@ mod tests {
         echo.write_now(TxWriteSession::ANY, b"abcdef");
 
         assert_eq!(bytes.load(Ordering::Relaxed), 2);
-        assert_eq!(echo.queue.lock_irqsave().len(), 4);
+        assert_eq!(echo.len(), 4);
 
         budget.store(4, Ordering::Release);
         assert!(echo.drain_available());
         assert_eq!(bytes.load(Ordering::Relaxed), 6);
-        assert!(echo.queue.lock_irqsave().is_empty());
+        assert!(echo.is_empty());
         assert!(calls.load(Ordering::Relaxed) >= 2);
     }
 
@@ -1885,17 +1814,7 @@ mod tests {
         assert_eq!(&scratch[..n], b"ix-data");
     }
 
-    struct FlagWaker(AtomicBool);
-
-    impl alloc::task::Wake for FlagWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
+    use crate::task::future::FlagWaker;
 
     #[test]
     fn on_termios_updated_flushes_line_buf_and_wakes_vmin_zero() {

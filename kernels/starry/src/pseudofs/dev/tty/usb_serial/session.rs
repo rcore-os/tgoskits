@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 use axfs_ng_vfs::VfsError;
 use axpoll::IoEvents;
 
-use super::{UsbSerialBackendState, UsbSerialSessionOps};
+use super::{UsbSerialBackendState, UsbSerialSessionOps, tx::TxState};
 use crate::{StarryError, StarryResult};
 
 pub(super) struct UsbSerialSession {
@@ -132,10 +132,7 @@ impl UsbSerialBackendState {
         {
             let mut st = self.tx_queue.lock_irqsave();
             st.session_gen = generation;
-            st.accepting = true;
-            st.faulted = false;
-            st.fault_err = None;
-            st.in_flight = false;
+            st.state = TxState::Ready;
             st.queue.clear();
         }
         drop(state);
@@ -179,15 +176,10 @@ impl UsbSerialBackendState {
     pub(super) fn fail_session_tx(&self, failed_session: &Arc<UsbSerialSession>, fault: TxFault) {
         #[cfg(all(test, not(axtest)))]
         self.invoke_before_fail_tx_hook(failed_session.generation);
-        self.begin_session_teardown(failed_session, fault, true);
+        self.begin_session_teardown(failed_session, fault);
     }
 
-    fn begin_session_teardown(
-        &self,
-        target: &Arc<UsbSerialSession>,
-        fault: TxFault,
-        clear_in_flight: bool,
-    ) {
+    fn begin_session_teardown(&self, target: &Arc<UsbSerialSession>, fault: TxFault) {
         let target_gen = target.generation;
         enum TeardownAction {
             Stale,
@@ -200,7 +192,7 @@ impl UsbSerialBackendState {
             match &state.slot {
                 SessionSlot::Active(cur) if Arc::ptr_eq(cur, target) => {
                     self.started.store(false, Ordering::Release);
-                    self.fault_tx_queue_for_gen(target_gen, fault, clear_in_flight);
+                    self.fault_tx_queue_for_gen(target_gen, fault);
                     if state.rx_worker_gen == Some(target_gen) {
                         // Do not cancel an in-flight synchronous bulk IN from
                         // here; keep `Closing(target_gen)` until that
@@ -228,12 +220,7 @@ impl UsbSerialBackendState {
                         TeardownAction::FinishNow(old)
                     }
                 }
-                _ => {
-                    if clear_in_flight {
-                        self.clear_in_flight_if_generation(target_gen);
-                    }
-                    TeardownAction::Stale
-                }
+                _ => TeardownAction::Stale,
             }
         };
 
@@ -288,7 +275,7 @@ impl UsbSerialBackendState {
             } else {
                 self.started.store(false, Ordering::Release);
                 self.rx_queue.lock_irqsave().queue.clear();
-                self.fault_tx_queue_for_gen(target_gen, fault_err, false);
+                self.fault_tx_queue_for_gen(target_gen, fault_err);
                 let prev = core::mem::replace(
                     &mut state.slot,
                     SessionSlot::Closing {

@@ -20,16 +20,21 @@ use crate::{
     },
 };
 
+/// Unified TX availability and fault state for the current session generation.
+#[derive(Clone, Copy)]
+pub(super) enum TxState {
+    Detached,
+    Ready,
+    Faulted(TxFault),
+}
+
 /// Producer-domain TX queue and session-scoped status protected by `tx_queue`.
 pub(super) struct TxQueueState {
     pub(super) queue: VecDeque<u8>,
     pub(super) queue_cap: usize,
     pub(super) session_gen: u64,
-    pub(super) accepting: bool,
-    pub(super) faulted: bool,
-    pub(super) fault_err: Option<TxFault>,
+    pub(super) state: TxState,
     pub(super) pause_count: usize,
-    pub(super) in_flight: bool,
 }
 
 impl TxQueueState {
@@ -40,24 +45,39 @@ impl TxQueueState {
             queue: VecDeque::with_capacity(queue_cap),
             queue_cap,
             session_gen: 0,
-            accepting: false,
-            faulted: false,
-            fault_err: None,
+            state: TxState::Detached,
             pause_count: 0,
-            in_flight: false,
         }
     }
 
-    pub(super) fn fault_error(&self) -> StarryError {
-        self.fault_err
-            .map_or(StarryError::Io, TxFault::into_starry)
+    pub(super) fn is_faulted(&self) -> bool {
+        matches!(self.state, TxState::Faulted(_))
+    }
+
+    pub(super) fn fault_error(&self) -> Option<StarryError> {
+        match self.state {
+            TxState::Faulted(fault) => Some(fault.into_starry()),
+            TxState::Detached | TxState::Ready => None,
+        }
+    }
+
+    pub(super) fn check_submit_state(&self) -> StarryResult<()> {
+        match self.state {
+            TxState::Ready => Ok(()),
+            TxState::Detached => Err(StarryError::NoSuchDevice),
+            TxState::Faulted(fault) => Err(fault.into_starry()),
+        }
     }
 
     pub(super) fn free_room(&self) -> usize {
-        if !self.accepting || self.faulted || self.pause_count > 0 {
+        if !matches!(self.state, TxState::Ready) || self.pause_count > 0 {
             return 0;
         }
         self.queue_cap.saturating_sub(self.queue.len())
+    }
+
+    pub(super) fn has_worker_work(&self) -> bool {
+        matches!(self.state, TxState::Ready) && !self.queue.is_empty()
     }
 }
 
@@ -128,9 +148,8 @@ enum PopTxOutcome {
 
 impl UsbSerialBackendState {
     pub(super) fn check_not_faulted(&self) -> StarryResult<()> {
-        let st = self.tx_queue.lock_irqsave();
-        if st.faulted {
-            return Err(st.fault_error());
+        if let Some(err) = self.tx_queue.lock_irqsave().fault_error() {
+            return Err(err);
         }
         Ok(())
     }
@@ -157,12 +176,7 @@ impl UsbSerialBackendState {
             if st.session_gen != expected_gen {
                 return Err(StarryError::Io);
             }
-            if st.faulted {
-                return Err(st.fault_error());
-            }
-            if !st.accepting {
-                return Err(StarryError::NoSuchDevice);
-            }
+            st.check_submit_state()?;
             let room = st.free_room().min(USB_SERIAL_TX_CHUNK);
             let mut window = UsbTxWindow {
                 queue: &mut st.queue,
@@ -183,30 +197,15 @@ impl UsbSerialBackendState {
     }
 
     pub(super) fn tx_faulted(&self) -> bool {
-        self.tx_queue.lock_irqsave().faulted
+        self.tx_queue.lock_irqsave().is_faulted()
     }
 
-    pub(super) fn clear_in_flight_if_generation(&self, generation: u64) {
-        let mut st = self.tx_queue.lock_irqsave();
-        if st.session_gen == generation {
-            st.in_flight = false;
-        }
-    }
-
-    pub(super) fn fault_tx_queue_for_gen(
-        &self,
-        target_gen: u64,
-        fault: TxFault,
-        clear_in_flight: bool,
-    ) {
+    pub(super) fn fault_tx_queue_for_gen(&self, target_gen: u64, fault: TxFault) {
         let mut st = self.tx_queue.lock_irqsave();
         if st.session_gen == target_gen {
-            if clear_in_flight {
-                st.in_flight = false;
+            if !matches!(st.state, TxState::Faulted(_)) {
+                st.state = TxState::Faulted(fault);
             }
-            st.accepting = false;
-            st.faulted = true;
-            st.fault_err.get_or_insert(fault);
             st.queue.clear();
         }
     }
@@ -221,21 +220,17 @@ impl UsbSerialBackendState {
             SessionSlot::Detached | SessionSlot::Closing { .. } => None,
         };
         let mut st = self.tx_queue.lock_irqsave();
-        if st.faulted {
-            st.in_flight = false;
-            return PopTxOutcome::Faulted(st.fault_error());
+        if let Some(err) = st.fault_error() {
+            return PopTxOutcome::Faulted(err);
         }
         let Some(session) = current_session else {
-            st.in_flight = false;
             return PopTxOutcome::Empty;
         };
-        if st.session_gen != session.generation || !st.accepting {
-            st.in_flight = false;
+        if st.session_gen != session.generation || !matches!(st.state, TxState::Ready) {
             return PopTxOutcome::Empty;
         }
         let len = st.queue.len().min(USB_SERIAL_TX_CHUNK);
         if len == 0 {
-            st.in_flight = false;
             return PopTxOutcome::Empty;
         }
         for slot in buf.iter_mut().take(len) {
@@ -244,7 +239,6 @@ impl UsbSerialBackendState {
                 .pop_front()
                 .expect("usb serial tx queue length changed while locked");
         }
-        st.in_flight = true;
         PopTxOutcome::Chunk { session, len }
     }
 
@@ -294,7 +288,6 @@ impl UsbSerialBackendState {
 
                 offset += actual;
             }
-            self.clear_in_flight_if_generation(session.generation);
         }
     }
 
@@ -372,10 +365,7 @@ impl UsbSerialBackendState {
                 // producer (or a newly attached session after an old session
                 // failed) queued bytes before we cleared `tx_worker_started`,
                 // reclaim the worker flag and keep draining.
-                let has_work = {
-                    let st = backend.tx_queue.lock_irqsave();
-                    st.accepting && !st.faulted && !st.queue.is_empty()
-                };
+                let has_work = backend.tx_queue.lock_irqsave().has_worker_work();
                 if !has_work
                     || backend
                         .tx_worker_started
@@ -396,11 +386,6 @@ impl UsbSerialBackendState {
     #[cfg(all(test, not(axtest)))]
     pub(super) fn tx_queue_len_for_test(&self) -> usize {
         self.tx_queue.lock_irqsave().queue.len()
-    }
-
-    #[cfg(all(test, not(axtest)))]
-    pub(super) fn has_in_flight_for_test(&self) -> bool {
-        self.tx_queue.lock_irqsave().in_flight
     }
 
     #[cfg(all(test, not(axtest)))]

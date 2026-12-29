@@ -73,10 +73,6 @@ impl MpscFrameRing {
         self.reserve_inner(requested, false)
     }
 
-    fn reserve_exact(&self, requested: usize) -> Option<ReservedFrames<'_>> {
-        self.reserve_inner(requested, true)
-    }
-
     fn reserve_inner(&self, requested: usize, exact: bool) -> Option<ReservedFrames<'_>> {
         debug_assert!(requested != 0);
         let mut tail = self.enqueue.load(Ordering::Relaxed);
@@ -195,34 +191,7 @@ impl TxIngress {
         }
     }
 
-    pub(super) fn try_write_exact(&self, bytes: &[u8], notify: impl FnOnce()) -> bool {
-        if bytes.is_empty() {
-            return true;
-        }
-        if !self.accepting.load(Ordering::Acquire) {
-            return false;
-        }
-        let epoch = self.epoch.load(Ordering::Acquire);
-        if !self.accepting.load(Ordering::Acquire) {
-            return false;
-        }
-
-        let requested = bytes.len().div_ceil(TX_FRAME_BYTES);
-        let Some(reservation) = self.ring.reserve_exact(requested) else {
-            return false;
-        };
-        let mut accepted = 0;
-        for offset in 0..reservation.count() {
-            let end = (accepted + TX_FRAME_BYTES).min(bytes.len());
-            reservation.publish(offset, TxFrame::new(epoch, &bytes[accepted..end]));
-            accepted = end;
-        }
-        debug_assert_eq!(accepted, bytes.len());
-        notify();
-        true
-    }
-
-    pub(super) fn try_write(&self, bytes: &[u8], notify: impl FnOnce()) -> usize {
+    fn try_write_inner(&self, bytes: &[u8], exact: bool, notify: impl FnOnce()) -> usize {
         if bytes.is_empty() || !self.accepting.load(Ordering::Acquire) {
             return 0;
         }
@@ -232,7 +201,7 @@ impl TxIngress {
         }
 
         let requested = bytes.len().div_ceil(TX_FRAME_BYTES);
-        let Some(reservation) = self.ring.reserve(requested) else {
+        let Some(reservation) = self.ring.reserve_inner(requested, exact) else {
             return 0;
         };
         let mut accepted = 0;
@@ -241,8 +210,19 @@ impl TxIngress {
             reservation.publish(offset, TxFrame::new(epoch, &bytes[accepted..end]));
             accepted = end;
         }
+        if exact {
+            debug_assert_eq!(accepted, bytes.len());
+        }
         notify();
         accepted
+    }
+
+    pub(super) fn try_write_exact(&self, bytes: &[u8], notify: impl FnOnce()) -> bool {
+        bytes.is_empty() || self.try_write_inner(bytes, true, notify) == bytes.len()
+    }
+
+    pub(super) fn try_write(&self, bytes: &[u8], notify: impl FnOnce()) -> usize {
+        self.try_write_inner(bytes, false, notify)
     }
 
     pub(super) fn try_write_text(&self, bytes: &[u8], notify: impl FnOnce()) -> usize {
@@ -564,5 +544,58 @@ mod tests {
         ingress.advance_epoch();
 
         assert_eq!(ingress.epoch.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn try_write_and_try_write_exact_contrast_under_same_capacity() {
+        let ingress = started_ingress();
+
+        // Empty input succeeds in exact mode and commits 0 bytes in prefix
+        // mode, without notifying in either case.
+        let mut empty_notifies = 0usize;
+        assert!(ingress.try_write_exact(b"", || empty_notifies += 1));
+        assert_eq!(ingress.try_write(b"", || empty_notifies += 1), 0);
+        assert_eq!(empty_notifies, 0);
+        assert!(!ingress.has_pending());
+
+        // Fill TX_FRAME_CAPACITY - 1 frames, leaving room for exactly one frame.
+        for _ in 0..(TX_FRAME_CAPACITY - 1) {
+            assert_eq!(ingress.try_write(b"f", || {}), 1);
+        }
+        assert_eq!(ingress.write_room(), TX_FRAME_BYTES);
+
+        // A two-frame payload must fail atomically in exact mode with zero
+        // published frames and zero notifications.
+        let two_frame = [b'x'; TX_FRAME_BYTES + 1];
+        let mut exact_notifies = 0usize;
+        assert!(!ingress.try_write_exact(&two_frame, || exact_notifies += 1));
+        assert_eq!(exact_notifies, 0);
+        assert_eq!(ingress.write_room(), TX_FRAME_BYTES);
+
+        // Under the exact same capacity, prefix mode commits the single
+        // available frame and notifies exactly once.
+        let mut prefix_notifies = 0usize;
+        assert_eq!(
+            ingress.try_write(&two_frame, || prefix_notifies += 1),
+            TX_FRAME_BYTES
+        );
+        assert_eq!(prefix_notifies, 1);
+        assert_eq!(ingress.write_room(), 0);
+
+        // Drain the filler frames and verify the committed prefix frame.
+        for _ in 0..(TX_FRAME_CAPACITY - 1) {
+            assert_eq!(ingress.pop().unwrap().bytes(), b"f");
+        }
+        assert_eq!(ingress.pop().unwrap().bytes(), &[b'x'; TX_FRAME_BYTES]);
+        assert!(ingress.pop().is_none());
+
+        // With full room restored, exact mode commits the full two-frame
+        // payload and notifies exactly once.
+        let mut full_notifies = 0usize;
+        assert!(ingress.try_write_exact(&two_frame, || full_notifies += 1));
+        assert_eq!(full_notifies, 1);
+        assert_eq!(ingress.pop().unwrap().bytes(), &[b'x'; TX_FRAME_BYTES]);
+        assert_eq!(ingress.pop().unwrap().bytes(), b"x");
+        assert!(ingress.pop().is_none());
     }
 }

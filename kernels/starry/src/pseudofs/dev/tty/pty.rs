@@ -714,17 +714,7 @@ mod tests {
 
     use super::{PtyLink, PtyLinkState, SlotAction, TxWriteSession};
 
-    struct FlagWaker(AtomicBool);
-
-    impl alloc::task::Wake for FlagWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
+    use crate::task::future::FlagWaker;
 
     #[test]
     fn pty_preserves_mouse_escape_reports() {
