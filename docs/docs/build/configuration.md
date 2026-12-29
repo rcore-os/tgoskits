@@ -119,6 +119,8 @@ scheduler_tick_ms = 10
 nohz_full = "4-7"
 ```
 
+AArch64 多核环境可以显式启用 `ax-runtime/boot-cpu-partition`（Starry 通过 `starry/boot-cpu-partition` 转发）。在内核命令行的 `--` 前添加 `ax.exclusive_cpu=2`，可仅为此次启动保留逻辑处理器 2。该参数可以重复，`boot_exclusive_pool` 将各编号加入构建时的独占池，不能解除已有保留。编号无效、超出启动拓扑、占用启动处理器或与指定的管理处理器冲突都会导致初始化失败。默认构建不解析此参数。
+
 `runtime.exclusive_cpu_pool` 使用同样的逻辑 CPU 列表语法，保留给持有 `ExclusiveCpuLease` 的任务。AArch64 SMP 宿主支持该配置。省略 `runtime.housekeeping_cpus` 时，所有共享 CPU 可处理宿主管理工作。显式指定时必须选择非空共享子集，并包含启动 CPU。启用独占池不会改变按需停 tick 的配置。
 
 ```toml

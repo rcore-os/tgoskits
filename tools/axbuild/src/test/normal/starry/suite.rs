@@ -52,12 +52,9 @@ pub(crate) fn discover_all_qemu_cases_with_archs(
     if let Some(selected) = selected_case {
         qemu_test::validate_selected_case_name(selected, "Starry", "qemu")?;
     }
-    let gicv2_alias = selected_case.is_some_and(super::layout::is_gicv2_boot_alias);
-    let selected_case = if gicv2_alias {
-        Some("qemu/openrc")
-    } else {
-        selected_case
-    };
+    let original = selected_case;
+    let composite = selected_case.and_then(super::layout::aarch64_composite);
+    let selected_case = composite.or(selected_case);
     let selection = parse_starry_qemu_case_selection(selected_case);
     let selected_case = if selection.grouped_subcase_filter.is_some() {
         match selection.prefer_direct_case.as_deref() {
@@ -74,7 +71,7 @@ pub(crate) fn discover_all_qemu_cases_with_archs(
     cases.retain(|case| {
         selected_case.is_none_or(|selected| super::layout::matches_case(&case.name, selected))
     });
-    if gicv2_alias {
+    if composite.is_some() {
         for case in &mut cases {
             case.archs.retain(|arch| arch == "aarch64");
         }
@@ -83,8 +80,8 @@ pub(crate) fn discover_all_qemu_cases_with_archs(
     if cases.is_empty() {
         return qemu_test::discover_all_qemu_cases_with_archs(
             &test_suite_dir,
-            if gicv2_alias {
-                Some("qemu/gicv2-boot")
+            if composite.is_some() {
+                original
             } else {
                 selected_case
             },

@@ -116,6 +116,8 @@ def _relocated_starry_path(root: Path, path: Path) -> Path:
         return path
     relative = path.relative_to(root)
     parts = relative.parts
+    if parts[:2] == ("qemu", "exclusive-affinity"):
+        return root / "qemu/standard/pid1/qemu-aarch64.toml"
     # Removed ARM boot configurations are now owned by the OpenRC composite.
     for prefix in (("qemu", "gicv2-boot"), ("qemu", "standard", "gicv2-boot")):
         if parts[:len(prefix)] == prefix:
