@@ -119,7 +119,19 @@ async fn check_cancelled_backing(inode: &Arc<Inode>) -> VfsResult<()> {
     let held = inode.reserve_cached_write_async(4096, 12288).await?;
     assert!(held.is_some());
     assert_ne!(inode.fs().run_async(Operation::Space).await?, initial);
+    // A legacy zero-filled claim can already be mapped by a reader.
+    // Queue the rollback synchronously and fence later readers until the
+    // previous reader has finished and the blocks have been retired.
+    let reader = inode.identity.writes.shared().await?;
     drop(held);
+    let mut later = Box::pin(inode.identity.writes.shared());
+    poll_fn(|cx| {
+        assert!(later.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(reader);
+    drop(later.await?);
     let retry = inode.reserve_cached_write_async(4096, 12288).await?;
     assert!(retry.is_some());
     drop(retry);
