@@ -1102,6 +1102,11 @@ pub trait ITxQueue: Send + 'static {
 ///
 /// A driver moves at most one RX queue into each [`NetPollGroupParts`].
 pub trait IRxQueue: Send + 'static {
+    /// Whether this queue is configured to report hardware transport checksum status.
+    fn checksum_enabled(&self) -> bool {
+        false
+    }
+
     /// Queue identifier (unique within the device).
     fn id(&self) -> NetQueueId;
 

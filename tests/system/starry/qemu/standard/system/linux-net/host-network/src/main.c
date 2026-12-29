@@ -5,7 +5,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
-#include <linux/errqueue.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
@@ -19,6 +18,21 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#if __has_include(<linux/errqueue.h>)
+#include <linux/errqueue.h>
+#else
+// Linux v7.4 UAPI, include/uapi/linux/errqueue.h. Some musl sysroots omit this header.
+struct sock_extended_err {
+    uint32_t ee_errno;
+    uint8_t ee_origin, ee_type, ee_code, ee_pad;
+    uint32_t ee_info, ee_data;
+};
+#define SO_EE_ORIGIN_ICMP 2
+#define SO_EE_ORIGIN_ICMP6 3
+#define SO_EE_OFFENDER(err) ((struct sockaddr *)((err) + 1))
+#endif
+_Static_assert(sizeof(struct sock_extended_err) == 16, "unexpected IP_RECVERR layout");
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "%s:%d: %s (%s)\n", __FILE__, __LINE__, #expr, strerror(errno)); \
@@ -397,6 +411,58 @@ static uint64_t net_cookie(int fd)
     return id;
 }
 
+static void shutdown_and_drain(void)
+{
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof(addr);
+    const int types[] = { SOCK_STREAM, SOCK_DGRAM };
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        for (int bound = 0; bound < 2; bound++) {
+            int fd = socket(AF_INET, types[i], 0);
+            CHECK(fd >= 0);
+            if (bound)
+                CHECK(bind(fd, (void *)&addr, len) == 0);
+            for (int how = SHUT_RD; how <= SHUT_RDWR; how++)
+                CHECK(shutdown(fd, how) == -1 && errno == ENOTCONN);
+            CHECK(shutdown(fd, -1) == -1 && errno == EINVAL);
+            CHECK(shutdown(fd, 3) == -1 && errno == EINVAL);
+            close_fd(fd);
+        }
+        int local = socket(AF_UNIX, types[i], 0);
+        CHECK(local >= 0 && shutdown(local, SHUT_RDWR) == 0);
+        close_fd(local);
+    }
+
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    CHECK(send(pair[1], "end", 3, 0) == 3);
+    close_fd(pair[1]);
+    char buf[8];
+    CHECK(recv(pair[0], buf, sizeof(buf), MSG_DONTWAIT) == 3 && !memcmp(buf, "end", 3));
+    CHECK(recv(pair[0], buf, sizeof(buf), MSG_DONTWAIT) == 0);
+    close_fd(pair[0]);
+
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(rx >= 0 && tx >= 0 && bind(rx, (void *)&addr, len) == 0);
+    CHECK(getsockname(rx, (void *)&addr, &len) == 0);
+    CHECK(connect(tx, (void *)&addr, len) == 0);
+    int mode;
+    socklen_t size = sizeof(mode);
+    CHECK(getsockopt(tx, IPPROTO_IP, IP_MTU_DISCOVER, &mode, &size) == 0 && mode == 1);
+    for (int i = 0; i <= 5; i++) {
+        CHECK(setsockopt(tx, IPPROTO_IP, IP_MTU_DISCOVER, &i, sizeof(i)) == 0);
+        CHECK(getsockopt(tx, IPPROTO_IP, IP_MTU_DISCOVER, &mode, &size) == 0 && mode == i);
+    }
+    mode = 6;
+    CHECK(setsockopt(tx, IPPROTO_IP, IP_MTU_DISCOVER, &mode, size) == -1 && errno == EINVAL);
+    CHECK(send(tx, "last", 4, 0) == 4);
+    close_fd(tx);
+    ready(rx);
+    CHECK(recv(rx, buf, sizeof(buf), MSG_DONTWAIT) == 4 && !memcmp(buf, "last", 4));
+    close_fd(rx);
+}
+
 int main(void)
 {
     alarm(20);
@@ -442,6 +508,7 @@ int main(void)
     stream(AF_INET);
     stream(AF_INET6);
     concurrent_streams();
+    shutdown_and_drain();
     connected_datagrams();
     datagram_errors(AF_INET);
     datagram_errors(AF_INET6);

@@ -271,6 +271,61 @@ static int pass_route(int channel, int outgoing)
     return received;
 }
 
+// A layer-3 queue must survive dup and persistent detach, and egress must
+// respect the configured MTU without inserting an Ethernet or PI header.
+static void tun_lifecycle(int control)
+{
+    int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
+    struct ifreq req = {.ifr_name = "tn%d"};
+    CHECK(fd >= 0);
+    CHECK(ioctl(fd, TUNGETIFF, &req) == -1 && (errno == EBADFD || errno == EBADF));
+    req.ifr_flags = IFF_TUN | IFF_NO_PI;
+    CHECK(ioctl(fd, TUNSETIFF, &req) == 0 && !strcmp(req.ifr_name, "tn0"));
+    int copy = dup(fd);
+    CHECK(copy >= 0 && close(fd) == 0);
+    CHECK(ioctl(copy, TUNGETIFF, &req) == 0 && !strcmp(req.ifr_name, "tn0"));
+    CHECK(ioctl(copy, TUNSETPERSIST, 1L) == 0);
+    req.ifr_mtu = 1280;
+    CHECK(ioctl(control, SIOCSIFMTU, &req) == 0);
+    req.ifr_mtu = 67;
+    CHECK(ioctl(control, SIOCSIFMTU, &req) == -1 && errno == EINVAL);
+    CHECK(close(copy) == 0);
+    CHECK(ioctl(control, SIOCGIFMTU, &req) == 0 && req.ifr_mtu == 1280);
+
+    fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
+    req.ifr_flags = IFF_TUN | IFF_NO_PI;
+    CHECK(fd >= 0 && ioctl(fd, TUNSETIFF, &req) == 0);
+    CHECK(ioctl(fd, TUNSETPERSIST, 0L) == 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0xc6336401)};
+    memcpy(&req.ifr_addr, &addr, sizeof(addr));
+    CHECK(ioctl(control, SIOCSIFADDR, &req) == 0);
+    addr.sin_addr.s_addr = htonl(0xffffff00u);
+    memcpy(&req.ifr_netmask, &addr, sizeof(addr));
+    CHECK(ioctl(control, SIOCSIFNETMASK, &req) == 0);
+    CHECK(ioctl(control, SIOCGIFFLAGS, &req) == 0);
+    req.ifr_flags |= IFF_UP;
+    CHECK(ioctl(control, SIOCSIFFLAGS, &req) == 0);
+    addr.sin_addr.s_addr = htonl(0xc6336402);
+    addr.sin_port = htons(9000);
+    unsigned char payload[1252], packet[1500];
+    memset(payload, 0x6a, sizeof(payload));
+    int tx = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(tx >= 0 && sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
+    for (;;) {
+        readable(fd);
+        ssize_t n = read(fd, packet, sizeof(packet));
+        CHECK(n > 0);
+        if ((packet[0] >> 4) == 6)
+            continue;
+        CHECK(n == 1280 && packet[0] == 0x45 && packet[9] == IPPROTO_UDP);
+        CHECK(!memcmp(packet + 16, &addr.sin_addr, 4));
+        CHECK(!memcmp(packet + 28, payload, sizeof(payload)));
+        break;
+    }
+    CHECK(close(tx) == 0 && close(fd) == 0);
+    CHECK(ioctl(control, SIOCGIFINDEX, &req) == -1 && errno == ENODEV);
+}
+
 int main(void)
 {
     alarm(30);
@@ -283,6 +338,7 @@ int main(void)
     int control = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(control >= 0);
     check_ping(control);
+    tun_lifecycle(control);
     int tap = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
     struct ifreq ifr = {.ifr_name = "tapprobe0"};
     ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
@@ -308,6 +364,13 @@ int main(void)
     CHECK(ioctl(control, SIOCSIFFLAGS, &ifr) == 0);
     dump(nl, RTM_GETLINK, 1, 1);
     dump(nl, RTM_GETADDR, 1, 1);
+    // A reused interface index in this netns must not expose root NIC queues.
+    uint32_t query[9] = {0x3c};
+    ifr.ifr_data = (void *)query;
+    CHECK(ioctl(control, 0x8946, &ifr) == 0 && query[4] == 1 && query[8] == 1);
+    CHECK(!query[5] && !query[6] && !query[7]);
+    query[0] = 0x0a;
+    CHECK(ioctl(control, 0x8946, &ifr) == 0 && query[1] == 1);
     check_packet_permission();
     check_arp(0);
     arp_exchange(nl, tap);

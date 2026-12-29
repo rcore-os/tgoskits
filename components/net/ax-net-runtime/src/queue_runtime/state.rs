@@ -174,6 +174,8 @@ impl QueueStatsAtomic {
 /// Shared atomic state for one poll group.
 pub(super) struct PollGroupState {
     pub(super) identity: NetQueueIdentity,
+    pub(super) rx_checksum: Option<bool>,
+    pub(super) tx_features: Option<rd_net::TxChecksumCapabilities>,
     pub(super) state: AtomicU8,
     startup_absent: AtomicBool,
     notify: Arc<QueueNotification>,
@@ -184,11 +186,18 @@ pub(super) struct PollGroupState {
 }
 
 impl PollGroupState {
-    pub(super) fn new(identity: NetQueueIdentity, notify: Arc<QueueNotification>) -> Self {
+    pub(super) fn new(
+        identity: NetQueueIdentity,
+        notify: Arc<QueueNotification>,
+        rx_checksum: Option<bool>,
+        tx_features: Option<rd_net::TxChecksumCapabilities>,
+    ) -> Self {
         Self {
             state: AtomicU8::new(STATE_DISABLED),
             startup_absent: AtomicBool::new(false),
             identity,
+            rx_checksum,
+            tx_features,
             notify,
             stats: QueueStatsAtomic::new(),
             rx_drops_pending: AtomicU64::new(0),

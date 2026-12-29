@@ -129,6 +129,11 @@ impl RxQueue {
         self.config.ring_size.saturating_sub(1)
     }
 
+    /// Returns the configured receive checksum reporting policy.
+    pub fn checksum_enabled(&self) -> bool {
+        self.queue.checksum_enabled()
+    }
+
     /// Allocates one queue-compatible token for replacement-before-delivery.
     pub fn allocate_replacement(&self) -> Result<DmaBuffer, NetError> {
         self.pool.allocate(self.config.buf_size)

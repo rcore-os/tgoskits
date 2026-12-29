@@ -9,7 +9,7 @@ sidebar_label: "队列级 NAPI 运行时"
 
 ## 1. 队列所有权
 
-`PreparedNetPollGroup` 将硬件队列工作交给所属执行者。队列的 CPU 归属由中断亲和性决定，协议分片则按本地端口选择。
+`PreparedNetPollGroup` 将硬件队列工作交给所属执行者。队列的 CPU 归属由中断亲和性决定，协议分片按连接四元组或 UDP 端口索引选择。
 
 ### 1.1 中断与轮询
 

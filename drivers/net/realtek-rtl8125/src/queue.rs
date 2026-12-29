@@ -270,6 +270,10 @@ pub(crate) struct Rtl8125RxQueue {
 }
 
 impl IRxQueue for Rtl8125RxQueue {
+    fn checksum_enabled(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> NetQueueId {
         NetQueueId::new(self.index as u16)
     }

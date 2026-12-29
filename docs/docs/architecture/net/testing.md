@@ -13,11 +13,15 @@ sidebar_label: "测试与限制"
 
 ### 1.1 协议核
 
-对已提交的改动执行 `cargo xtask test --since origin/dev`，确认输出选中 `ax-net` 的默认配置和仅启用 `ipv4,udp` 的精简配置。两者运行同一个单槽事件循环，检查挂起、取消、完成和队列满时的行为。默认配置还验证乱序分片重组、UDP 路径 MTU 与错误投递、TCP 丢包重传与半关闭、双栈端口归属和 IPv6 重复地址检测。
+对已提交的改动执行 `cargo xtask test --since origin/dev`，确认输出选中 `ax-net` 的默认配置和仅启用 `ipv4,udp` 的精简配置。两者运行同一个单槽事件循环，检查挂起、取消、完成和队列满时的行为。默认配置还验证乱序分片重组、UDP 路径 MTU 与错误投递、TCP 丢包重传与半关闭、双栈端口归属和 IPv6 重复地址检测。共享监听队列的上限同时约束各分片的半连接和待接收子连接。请求超时、TCP 定时器和邻居过期使用调用者提供的时间。
+
+`components/net/ax-net/tests/packetdrill` 保留 Linux v7.4 的七份原始脚本。相邻的 `packetdrill.rs` 用虚拟时钟回放主动连接、阻塞连接、两种关闭顺序、连接中关闭、避免多余复位及乱序 FIN。回放器将系统调用映射到协议核，检查发出报文的顺序、序号、标志和选项。它只实现选定脚本的语法，未启动 Google Packetdrill，也不测量真实线程调度延迟。新增脚本时要验证语法和时间约束确实由回放器检查。
+
+裸机最小配置可用 `cargo check -p ax-net --target thumbv7em-none-eabi --no-default-features --features ipv4,udp` 检查。目标程序仍需提供分配器。编译通过不能证明峰值堆占用或真实中断时延。
 
 ### 1.2 Starry 系统测试
 
-执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下八个程序各自的执行结果。
+执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下十一个程序各自的执行结果。
 
 | 程序 | 观察内容 |
 | --- | --- |
@@ -26,23 +30,46 @@ sidebar_label: "测试与限制"
 | `linux-reuseaddr-conflict` | Linux v7.4 的地址复用冲突判定 |
 | `linux-netns-cookie` | Linux v7.4 的网络空间标识非零且彼此不同 |
 | `linux-udp-splice` | Linux v7.4 新增的 UDP 分段校验测试，检查 IPv4、IPv6 与 IPv4 映射地址下的 54 种组合 |
-| `host-network` | 独立网络空间、流连接与本地凭据 |
-| `link-control` | TAP 生命周期、RTM_GETLINK 和 RTM_GETADDR 多段响应、AF_PACKET 权限与 ARP 回包 |
-| `uring-network` | 提供缓冲区及注册缓冲区环的接收行为 |
+| `linux-bind-timewait` | Linux v7.4 本地地址进入 TIME_WAIT 后的再次绑定 |
+| `linux-bind-wildcard` | Linux v7.4 双栈通配地址和具体地址的绑定冲突 |
+| `liburing-buf-ring-put` | liburing 2.15 的内核分配缓冲区环，注销后旧映射仍可访问 |
+| `host-network` | 独立网络空间、并发流连接、关闭、凭据、描述符传递、扩展错误及 IPv6 控制消息 |
+| `link-control` | TUN/TAP、路由、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限及 ARP 回包 |
+| `uring-network` | 多次接收与接受连接、缓冲区选择、超时、取消、映射和完成队列溢出 |
 
 这些用例只覆盖各自的断言。RTL8125B 的中断分布、真实 DMA 回收和物理链路上的卸载效果仍需在对应设备上验证。
 
 ## 2. 上游来源与适配范围
 
-五个上游程序取自 [Linux v7.4 的网络自测目录](https://github.com/torvalds/linux/tree/87b69755cfd30f028f8f8822a7f1ea88036f7d88/tools/testing/selftests/net)。保留 `socket.c`、`sk_connect_zero_addr.c`、`reuseaddr_conflict.c`、`so_netns_cookie.c` 和 `udp_splice_checksum.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供其中两份程序用到的 GNU 错误报告接口。`socket.c` 只依赖测试框架的 `ARRAY_SIZE`，其本地头还适配 musl 的 `strerror_r`，并按 v7.4 的 `include/linux/socket.h` 把旧交叉工具链里的 `AF_MAX` 从 45 更新为 46。45 已分配给 MCTP，不能用来验证未定义协议族。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。另三个程序是仓库内的端到端测试。
+七个上游程序取自 [Linux v7.4 的网络自测目录](https://github.com/torvalds/linux/tree/87b69755cfd30f028f8f8822a7f1ea88036f7d88/tools/testing/selftests/net)。保留 `socket.c`、`sk_connect_zero_addr.c`、`reuseaddr_conflict.c`、`so_netns_cookie.c`、`bind_timewait.c`、`bind_wildcard.c` 和 `udp_splice_checksum.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供其中两份程序用到的 GNU 错误报告接口。`socket.c` 只依赖测试框架的 `ARRAY_SIZE`，其本地头还适配 musl 的 `strerror_r`，并按 v7.4 的 `include/linux/socket.h` 把旧交叉工具链里的 `AF_MAX` 从 45 更新为 46。45 已分配给 MCTP，不能用来验证未定义协议族。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。两项绑定测试直接使用上游 `kselftest_harness.h` 和 `kselftest.h`。检查 TAP 输出时，核对计划数、实际执行数和跳过数。
+
+[liburing 2.15 的 buf-ring-put.c](https://github.com/axboe/liburing/blob/d41bf9220ec39277ff235379e9089d9e0fd6c2a5/test/buf-ring-put.c) 保留原始测试主体。交叉工具链没有 liburing，测试目录里的两个头文件将所需的四个接口映射到真实系统调用。此程序只检查注销与映射的生命周期。其余三个程序由仓库维护，覆盖需要联合验证的主机、链路和异步 I/O 行为。缺少 `linux/errqueue.h` 的 sysroot 使用与 Linux v7.4 布局一致的 16 字节错误头。
 
 `linux-udp-splice` 直接包含上游的 `tools/testing/selftests/kselftest.h`，检查管道拼接、奇偶长度的载荷和跨页输入。每种地址族都检查连接和未连接的 UDP 套接字。前缀即使为空也通过 `MSG_MORE` 保留目的地址，随后用 `SPLICE_F_MORE` 追加数据，最后一次零长度发送产生一份完整数据报。验收时核对 TAP 汇总中的通过数及跳过数。
 
 要单独诊断一个程序，可以运行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/uring-network`，将最后一段替换为表中程序名即可。系统调用的常见错误路径还由现有 `ltp-syscalls` 批次验证。Linux 网络自测中需要 veth、转发、BPF 或特定网卡的脚本具有额外前提，不能把这一小组程序的结果推广到整个上游套件。
 
+### 2.1 旧测试的覆盖去向
+
+基线为 `1d225ed3aa` 中的 `standard/system/network`。下表按原目录列出需要保留的行为。新套件使用独立网络空间和真实虚拟对端，避免依赖宿主网关或全局地址。
+
+| 原目录 | 当前入口和验证边界 |
+| --- | --- |
+| `socket-creation` | `linux-socket` 检查协议族、类型与错误优先级 |
+| `shutdown-unconnected`、`riscv64-regression-test-unix-stream-eof` | `host-network` 检查未连接关闭、错误参数和本地流的尾数据与 EOF。特定架构仍需在该架构启动验证 |
+| `udp`、`udp-connected-peer-filter`、`ip-mtu-discover-udp-flush` | `host-network` 检查来源过滤、空数据报、MTU 策略和发完即关，`linux-udp-splice` 另查拼接与校验 |
+| `test-unix-scm-credentials`、`test-unix-scm-rights` | `host-network` 和 `link-control` 检查本地凭据及跨网络空间传递套接字 |
+| `tun-tap-abi` | `link-control` 检查模板命名、重复描述符、持久化重连、MTU 和三层发包，另用 TAP 收发二层帧。并发附加竞争和全部权限组合尚未逐项复现 |
+| `netlink-getaddr`、`netlink-getlink`、`netlink-ack-padding` | `link-control` 检查多段枚举、对齐、原请求长度、设备和地址变更 |
+| `bugfix-recvmmsg-netlink-packet` | `link-control` 检查坏向量、跨页复制、批次次序、非阻塞及首条等待 |
+| `c-regression-test-netlink-genl`、`c-regression-test-netlink-rtnetlink`、`c-regression-test-netlink-uevent` | `link-control` 检查控制族枚举、端口与订阅、凭据、路由操作及网络空间归属 |
+| `c-regression-test-icmp-ping-socket`、`packet-arping`、`proc-net-arp` | `link-control` 检查 Ping 数据报、ARP 对端地址、报文及邻居表的出现与清理 |
+| `net-queue` | 调试文件单元测试检查列布局。下述板测按接口对照 ethtool 通道数、接收环数、队列及最近中断和轮询的 CPU |
+| `net-events` | Starry 跟踪事件需要独立控制全局开关。上游网络自测不覆盖这些事件，队列计数也不能证明启停语义 |
+
 ## 3. 实际设备
 
-`cargo xtask starry test board --board orangepi-5-plus --test-case native-network-smoke` 运行双向传输与路由控制检查。测试脚本在调试文件可读时输出传输前后的 `/sys/kernel/debug/net_queue`。按设备和组对齐记录，比较差值。
+`cargo xtask starry test board --board orangepi-5-plus --test-case native-network-smoke` 运行双向传输与路由控制检查。测试脚本在调试文件可读时输出传输前后的 `/sys/kernel/debug/net_queue`。按设备和组对齐记录，比较差值。`net-hardware` 在板上执行只读的 `SIOCETHTOOL` 查询，检查两块网卡的收发校验和、TSO、通道布局和接收环数，再核对每组的归属。通过 `ax-driver/rtl8125-single-tx` 可单独验证两个接收队列共用一个发送队列的配置。
 
 | 观察项 | 能证明什么 |
 | --- | --- |

@@ -189,7 +189,9 @@ impl Request {
 
     pub fn events(&self) -> IoEvents {
         let direction = match self.sqe.opcode {
-            RECV | RECVMSG if self.sqe.rw_flags & linux_raw_sys::net::MSG_ERRQUEUE != 0 => IoEvents::empty(),
+            RECV | RECVMSG if self.sqe.rw_flags & linux_raw_sys::net::MSG_ERRQUEUE != 0 => {
+                IoEvents::empty()
+            }
             ACCEPT | RECV | RECVMSG => IoEvents::IN,
             _ => IoEvents::OUT,
         };

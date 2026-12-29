@@ -13,6 +13,7 @@ fi
 network-smoke.sh "$1" || ok=0
 if [ -r "$queues" ]; then
   echo STARRY_QUEUES_AFTER
+  net-hardware || ok=0
   cat "$queues" || ok=0
 fi
 printf '\n%s_BEGIN\n' "$rtnl_marker"

@@ -363,6 +363,23 @@ pub struct NetQueueSnapshot {
     pub stats: NetQueueStats,
 }
 
+/// Active channel layout. Each queue moves to exactly one poll group at startup.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NetChannelInfo {
+    /// Groups providing reception only.
+    pub rx: u32,
+    /// Groups providing transmission only.
+    pub tx: u32,
+    /// Groups servicing both directions.
+    pub combined: u32,
+    /// All receive queues report hardware checksum status.
+    pub rx_checksum: bool,
+    /// All transmit queues support transport checksum generation.
+    pub tx_checksum: bool,
+    /// All transmit queues support TCP segmentation for at least one shared IP version.
+    pub tso: bool,
+}
+
 /// Live queue runtime.  Dropping it masks IRQs before stopping executors.
 pub struct NetworkQueueRuntime {
     shutdown_started: bool,
@@ -390,6 +407,38 @@ impl NetworkQueueRuntime {
     /// Returns the CPU pinned to the single protocol executor.
     pub fn protocol_owner_cpu(&self) -> usize {
         self.protocol_owner_cpu
+    }
+
+    pub(crate) fn channel_info(&self, interface: InterfaceId) -> Option<NetChannelInfo> {
+        use rd_net::TxChecksumCapabilities as Caps;
+        let mut info = NetChannelInfo::default();
+        let mut rx_valid = true;
+        let mut tx_caps = None;
+        for state in &self.group_states {
+            if self.interface_of(state.identity.discovery_order) != Some(interface) {
+                continue;
+            }
+            match (state.rx_checksum, state.tx_features) {
+                (Some(_), Some(_)) => info.combined += 1,
+                (Some(_), None) => info.rx += 1,
+                (None, Some(_)) => info.tx += 1,
+                (None, None) => continue,
+            }
+            if let Some(enabled) = state.rx_checksum {
+                rx_valid &= enabled;
+            }
+            if let Some(caps) = state.tx_features {
+                tx_caps = Some(tx_caps.map_or(caps, |old: Caps| old.intersection(caps)));
+            }
+        }
+        if info.rx + info.tx + info.combined == 0 {
+            return None;
+        }
+        info.rx_checksum = rx_valid && info.rx + info.combined > 0;
+        let caps = tx_caps.unwrap_or(Caps::NONE);
+        info.tx_checksum = caps.intersection(Caps::TCP_UDP) != Caps::NONE;
+        info.tso = caps.intersection(Caps::TSO_IPV4.union(Caps::TSO_IPV6)) != Caps::NONE;
+        Some(info)
     }
 
     /// Returns one snapshot per surviving poll group, currently in the order
@@ -637,6 +686,8 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                         owner_cpu,
                     },
                     Arc::clone(&cpu_notifies[owner_cpu]),
+                    group.rx.as_ref().map(rd_net::RxQueue::checksum_enabled),
+                    group.tx.as_ref().map(|(tx, _)| tx.checksum_capabilities()),
                 ));
                 let rx_capacity = group.rx.as_ref().map_or(0, rd_net::RxQueue::capacity);
                 let (rx_ready_tx, rx_ready_rx) = spsc_ring(rx_capacity);

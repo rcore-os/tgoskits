@@ -13,7 +13,7 @@ sidebar_label: "配置参考"
 
 ### 1.1 功能选择
 
-`ax-net/Cargo.toml` 默认选择 `full`。其中 `dhcpv4` 引入 IPv4、UDP 和 `edge-dhcp`，`dns` 引入 UDP 和 `domain`。编入解析逻辑并不能证明某个接口已经取得租约。
+`ax-net/Cargo.toml` 默认选择 `full`。其中 `dhcpv4` 引入 IPv4、UDP 和 `edge-dhcp`，`dns` 引入 UDP 和 `domain`。`smp` 为多个监听副本提供共享容量，关闭后单栈直接检查自己的子连接数。`offload` 控制接收批次中的 TCP 聚合。两者都会启用 TCP。只用 IPv4 和 UDP 的事件循环不需要这两个特性。
 
 <a id="23-接口匹配"></a>
 

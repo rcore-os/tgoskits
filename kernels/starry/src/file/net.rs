@@ -414,6 +414,88 @@ fn read_ifreq_interface(
         .ok_or(StarryError::NoSuchDevice)
 }
 
+// Read-only Linux v7.4 ethtool queries. Queue capabilities come from the
+// configured driver queues, never from a device name or a traffic sample.
+fn ethtool_get(network: &NetNamespaceView, current: &UserTaskRef, arg: usize) -> StarryResult<()> {
+    const GLINK: u32 = 0x0a;
+    const GRXCSUM: u32 = 0x14;
+    const GTXCSUM: u32 = 0x16;
+    const GTSO: u32 = 0x1e;
+    const GRXRINGS: u32 = 0x2d;
+    const GCHANNELS: u32 = 0x3c;
+    let interface = read_ifreq_interface(network, current, arg)?;
+    let data = usize::from_ne_bytes(read_user_bytes(
+        current,
+        (arg + IFREQ_DATA_OFFSET) as *const u8,
+    )?) as *mut u8;
+    let cmd = u32::from_ne_bytes(read_user_bytes(current, data)?);
+    let channels = || {
+        // Ifindices are namespace-local. A new netns can reuse a root ifindex
+        // for a TAP without acquiring access to the underlying NIC.
+        if network.is_root() && interface.kind == InterfaceKind::Ethernet {
+            ax_net_runtime::net_channel_info(interface.id)
+        } else {
+            None
+        }
+        .ok_or(StarryError::OperationNotSupported)
+    };
+    let attached = || {
+        network
+            .runtime()
+            .tun_shared_by_id(interface.id)
+            .map(|tun| tun.is_attached())
+            .ok_or(StarryError::NoSuchDevice)
+    };
+    let flag = match cmd {
+        GLINK => {
+            interface
+                .flags
+                .contains(InterfaceFlags::UP | InterfaceFlags::RUNNING)
+                && (!interface.kind.is_tun_tap() || attached()?)
+        }
+        GRXCSUM => channels()?.rx_checksum,
+        GTXCSUM => channels()?.tx_checksum,
+        GTSO => channels()?.tso,
+        GCHANNELS => {
+            let (maximum, active) = if interface.kind.is_tun_tap() {
+                // A persistent device can be detached while retaining its one queue slot.
+                ([0, 0, 0, 1], [0, 0, 0, u32::from(attached()?)])
+            } else {
+                let info = channels()?;
+                // Hardware channels are fixed when ownership moves to the runtime.
+                let counts = [info.rx, info.tx, 0, info.combined];
+                (counts, counts)
+            };
+            let mut out = [0u8; 36];
+            for (dst, word) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(core::iter::once(cmd).chain(maximum).chain(active))
+            {
+                dst.copy_from_slice(&word.to_ne_bytes());
+            }
+            return Ok(vm_write_slice(current, data, &out)?);
+        }
+        GRXRINGS => {
+            let info = channels()?;
+            // ethtool_rxnfc on the supported LP64 targets. All fields except
+            // the u64 data member are copied back to the caller unchanged.
+            let mut out = read_user_bytes::<192>(current, data)?;
+            if out[..4] != cmd.to_ne_bytes() {
+                return Err(StarryError::InvalidInput);
+            }
+            out[8..16].copy_from_slice(&u64::from(info.rx + info.combined).to_ne_bytes());
+            return Ok(vm_write_slice(current, data, &out)?);
+        }
+        _ => return Err(StarryError::OperationNotSupported),
+    };
+    let mut out = [0; 8];
+    out[..4].copy_from_slice(&cmd.to_ne_bytes());
+    out[4..].copy_from_slice(&u32::from(flag).to_ne_bytes());
+    Ok(vm_write_slice(current, data, &out)?)
+}
+
 fn write_ifreq_data(
     current: &crate::task::UserTaskRef,
     arg: usize,
@@ -597,21 +679,7 @@ pub(super) fn device_ioctl(
                 let idx = read_ifreq_interface(network, current, arg)?.id.get() as i32;
                 write_ifreq_data(current, arg, &idx.to_ne_bytes())?;
             }
-            // Link speed/duplex query. No PHY is emulated, so report "not supported" the way a
-            // virtual NIC (loopback, tun/tap) does. Tools like psutil's net_if_stats() treat
-            // EOPNOTSUPP as "no ethtool" and degrade gracefully; any other errno makes them abort
-            // the whole interface-status probe. Resolve the interface first so an unknown name
-            // yields ENODEV, then fault on a bad ifr_data pointer, keeping Linux's error priority
-            // (ENODEV, then EFAULT, then EOPNOTSUPP) and parity with the sibling SIOC*IF* arms.
-            SIOCETHTOOL => {
-                read_ifreq_interface(network, current, arg)?;
-                let data_ptr = usize::from_ne_bytes(read_user_bytes::<8>(
-                    current,
-                    (arg + IFREQ_DATA_OFFSET) as *const u8,
-                )?);
-                read_user_bytes::<4>(current, data_ptr as *const u8)?;
-                return Err(StarryError::OperationNotSupported);
-            }
+            SIOCETHTOOL => ethtool_get(network, current, arg)?,
             _ => return Err(StarryError::NotATty),
         }
         Ok(0)

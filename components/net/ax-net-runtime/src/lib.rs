@@ -92,9 +92,9 @@ pub use self::{
         publish_proto_yield_gate,
     },
     queue_runtime::{
-        NetQueueIdentity, NetQueueSnapshot, NetQueueStats, NetworkDeviceInput, NetworkQueueRuntime,
-        NetworkRuntimeBuilder, NetworkRuntimeError, PinnedNetIrqAction, PinnedNetIrqError,
-        PinnedNetIrqOutcome, PinnedNetIrqRegistrar, PinnedNetIrqRegistration,
+        NetChannelInfo, NetQueueIdentity, NetQueueSnapshot, NetQueueStats, NetworkDeviceInput,
+        NetworkQueueRuntime, NetworkRuntimeBuilder, NetworkRuntimeError, PinnedNetIrqAction,
+        PinnedNetIrqError, PinnedNetIrqOutcome, PinnedNetIrqRegistrar, PinnedNetIrqRegistration,
         QueueBackpressureObserver, QueueBackpressureReason, QueueBackpressureReport,
         QueueBackpressureStage, QueuePollObserver, QueuePollOutcome, QueuePollReport,
         QueueRearmObserver, QueueRearmOutcome, QueueRearmReport, ResolvedNetIrqSource,
@@ -629,6 +629,16 @@ fn drain_deferred_poll_wakes() {
             unsafe { poll.wake(ready) };
         }
     }
+}
+
+/// Reports the physical queues bound to a root-namespace interface.
+/// Virtual interfaces and unpublished devices have no physical channels.
+pub fn net_channel_info(interface: InterfaceId) -> Option<NetChannelInfo> {
+    QUEUE_RUNTIME
+        .get()?
+        .lock()
+        .as_ref()?
+        .channel_info(interface)
 }
 
 /// Returns one snapshot per surviving poll group.
