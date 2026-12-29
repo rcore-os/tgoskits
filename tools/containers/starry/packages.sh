@@ -9,8 +9,8 @@ mirror=https://dl-cdn.alpinelinux.org/alpine/v3.23/main/$apk_arch
 mkdir -p "$repo"
 echo "$PWD/apk" > repositories
 curl -fsSL --connect-timeout 12 --max-time 240 --retry 4 "$mirror/APKINDEX.tar.gz" -o "$repo/APKINDEX.tar.gz"
-packages=(curl e2fsprogs)
-if [[ $arch == x86_64 ]]; then packages+=(linux-headers); fi
+# The Linux networking selftests use UAPI headers on every guest architecture.
+packages=(curl e2fsprogs linux-headers)
 apk=("qemu-$arch" -L "$root" "$root/sbin/apk" --root "$root"
     --repositories-file "$PWD/repositories" --keys-dir "$root/etc/apk/keys" --no-network)
 "${apk[@]}" fetch --recursive --url --simulate "${packages[@]}" > packages.txt
