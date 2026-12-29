@@ -197,6 +197,13 @@ pub(super) async fn qemu_with_explicit_rootfs(
         .await?
         .unwrap_or_default();
     patch_qemu_rootfs(&mut qemu, &rootfs)?;
+    crate::build::validate_qemu_atomic_smp(
+        &request.target,
+        &request.config.common,
+        arceos.app.workspace_context().metadata(),
+        request.smp,
+        qemu_test::smp_from_qemu_arg(&qemu),
+    )?;
     qemu_test::apply_smp_qemu_arg(&mut qemu, request.smp);
     arceos
         .app

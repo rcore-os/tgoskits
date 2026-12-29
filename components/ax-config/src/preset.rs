@@ -1,4 +1,4 @@
-use crate::{CommonConfig, LogLevel, RuntimeOptions};
+use crate::{CommonConfig, LogLevel, RiscvPrivilege, RuntimeOptions};
 
 /// Cross-OS board identity, without OS-specific driver or resource policy.
 #[derive(Debug)]
@@ -48,6 +48,8 @@ pub struct CommonPreset {
     pub rustflags: &'static [&'static str],
     /// Environment entries applied in order, with later duplicate keys winning.
     pub env: &'static [(&'static str, &'static str)],
+    /// Explicit RISC-V privilege level for the selected kernel image.
+    pub riscv_privilege: Option<RiscvPrivilege>,
 }
 
 impl CommonPreset {
@@ -59,7 +61,14 @@ impl CommonPreset {
             feature_sets: &[],
             rustflags: &[],
             env: &[],
+            riscv_privilege: None,
         }
+    }
+
+    /// Select the explicit RISC-V privilege level for this recipe.
+    pub const fn with_riscv_privilege(mut self, privilege: Option<RiscvPrivilege>) -> Self {
+        self.riscv_privilege = privilege;
+        self
     }
 
     /// Select borrowed feature fragments in expansion order.
@@ -106,6 +115,7 @@ impl CommonPreset {
             log: self.defaults.log,
             max_cpu_num: self.defaults.max_cpu_num,
             runtime: self.defaults.runtime,
+            riscv_privilege: self.riscv_privilege,
         }
     }
 }

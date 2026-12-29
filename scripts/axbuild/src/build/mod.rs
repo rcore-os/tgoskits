@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use ax_config::RuntimeValues;
-pub use ax_config::{CommonConfig, LogLevel};
+pub use ax_config::{CommonConfig, LogLevel, RiscvPrivilege};
 use cargo_metadata::{Metadata, Package};
 use ostool::build::config::Cargo;
 use serde::{Serialize, de::DeserializeOwned};
@@ -49,7 +49,7 @@ pub(crate) use info::{
     into_prepared_no_std_cargo_config_with_metadata_and_defaults,
     into_prepared_std_cargo_config_with_metadata, package_enables_mmu, resolve_c_app_features,
     resolve_std_cargo_config, resolved_std_build_features, toolchain_rustflags, validate_feature,
-    validate_features,
+    validate_features, validate_qemu_atomic_smp,
 };
 use info::{PIE_TARGET_DIR, STD_TARGET_DIR, TARGET_JSON_ROOT};
 #[cfg(test)]

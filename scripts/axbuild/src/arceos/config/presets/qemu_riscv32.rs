@@ -1,4 +1,4 @@
-use ax_config::{CommonDefaults, CommonPreset, LogLevel, boards};
+use ax_config::{CommonDefaults, CommonPreset, LogLevel, RiscvPrivilege, boards};
 
 use super::ArceosPreset;
 
@@ -11,7 +11,8 @@ pub(super) static QEMU_RISCV32: ArceosPreset = ArceosPreset {
             max_cpu_num: Some(1),
             ..CommonDefaults::DEFAULT
         },
-    ),
+    )
+    .with_riscv_privilege(Some(RiscvPrivilege::Supervisor)),
     package: "arceos-helloworld",
     to_bin: false,
     freestanding: true,

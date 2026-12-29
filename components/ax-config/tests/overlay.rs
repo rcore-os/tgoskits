@@ -6,8 +6,8 @@ use std::{
 };
 
 use ax_config::{
-    Board, CommonConfig, CommonDefaults, CommonPreset, ConfigError, LogLevel, RuntimeOptions,
-    apply_overlay, parse_overlay,
+    Board, CommonConfig, CommonDefaults, CommonPreset, ConfigError, LogLevel, RiscvPrivilege,
+    RuntimeOptions, apply_overlay, parse_overlay,
 };
 use serde::{Deserialize, Serialize};
 
@@ -286,6 +286,30 @@ fn parsing_and_final_validation_reject_wrong_types_unknown_keys_and_invalid_valu
     assert!(apply_overlay(&base(), &reserved, &[]).is_err());
 }
 
+#[test]
+fn riscv_privilege_round_trips_and_rejects_non_riscv_targets() {
+    let config: CommonConfig =
+        toml::from_str("target = 'riscv32imac-unknown-none-elf'\nriscv_privilege = 's'").unwrap();
+    assert_eq!(config.riscv_privilege, Some(RiscvPrivilege::Supervisor));
+    config.validate().unwrap();
+    let exported = toml::to_string(&config).unwrap();
+    assert!(exported.contains("riscv_privilege = \"s\""));
+
+    let machine: CommonConfig = toml::from_str("riscv_privilege = 'm'").unwrap();
+    assert_eq!(machine.riscv_privilege, Some(RiscvPrivilege::Machine));
+    assert!(toml::from_str::<CommonConfig>("riscv_privilege = 'x'").is_err());
+
+    let wrong: CommonConfig =
+        toml::from_str("target = 'x86_64-unknown-none'\nriscv_privilege = 's'").unwrap();
+    assert!(
+        wrong
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("riscv_privilege")
+    );
+}
+
 #[cfg(feature = "schema")]
 #[test]
 fn input_schema_uses_deserialization_and_shares_control_definitions_without_collisions() {
@@ -297,6 +321,7 @@ fn input_schema_uses_deserialization_and_shares_control_definitions_without_coll
         "features_remove",
         "unset",
         "target",
+        "riscv_privilege",
         "app-c",
         "input_only",
     ] {

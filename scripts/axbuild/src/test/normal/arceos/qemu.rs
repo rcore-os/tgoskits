@@ -87,6 +87,13 @@ pub(crate) async fn prepare_resolved_qemu_cases(
                     case.case.display_name
                 )
             })?;
+        crate::build::validate_qemu_atomic_smp(
+            &request.target,
+            &request.config.common,
+            arceos.app.workspace_context().metadata(),
+            request.smp,
+            qemu_test::smp_from_qemu_arg(&qemu),
+        )?;
         qemu_test::apply_smp_qemu_arg(
             &mut qemu,
             request
