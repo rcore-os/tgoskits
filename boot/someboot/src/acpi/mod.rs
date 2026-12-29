@@ -425,5 +425,42 @@ mod tests {
         xsdt[9] = 0;
         xsdt[9] = checksum(&xsdt);
         assert!(check_warm_acpi(&rsdp, &xsdt, &apic).is_none());
+
+        // Check a second XSDT child and ensure denied headers are never dereferenced.
+        let mut second = [0u8; 44];
+        second[..4].copy_from_slice(b"MCFG");
+        second[4..8].copy_from_slice(&44u32.to_le_bytes());
+        second[9] = checksum(&second);
+        let mut xsdt2 = [0u8; 52];
+        xsdt2[..4].copy_from_slice(b"XSDT");
+        xsdt2[4..8].copy_from_slice(&52u32.to_le_bytes());
+        xsdt2[36..44].copy_from_slice(&(apic.as_ptr() as u64).to_le_bytes());
+        xsdt2[44..52].copy_from_slice(&(second.as_ptr() as u64).to_le_bytes());
+        xsdt2[9] = checksum(&xsdt2);
+        let mut rsdp2 = rsdp;
+        rsdp2[24..32].copy_from_slice(&(xsdt2.as_ptr() as u64).to_le_bytes());
+        rsdp2[32] = 0;
+        rsdp2[32] = checksum(&rsdp2);
+        let check_two = |second_view: &[u8]| {
+            let touched = core::cell::Cell::new(false);
+            let reserved = |start: usize, len: usize| {
+                [&rsdp2[..], &xsdt2[..], &apic[..], second_view]
+                    .iter()
+                    .any(|table| start == table.as_ptr() as usize && len <= table.len())
+            };
+            // SAFETY: stack fixtures back all tables; denied headers abort before reading.
+            let ok = unsafe {
+                validate_warm_acpi_with(rsdp2.as_ptr() as usize, reserved, |addr| {
+                    if addr == second.as_ptr() as usize {
+                        touched.set(true);
+                    }
+                    addr as *mut u8
+                })
+            };
+            (ok.is_some(), touched.get())
+        };
+        assert_eq!(check_two(&second[..35]), (false, false));
+        assert_eq!(check_two(&second[..43]), (false, true));
+        assert_eq!(check_two(&second), (true, true));
     }
 }

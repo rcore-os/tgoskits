@@ -2,6 +2,7 @@
 
 use super::{
     HandoffError, X86WarmHandoff,
+    memory::BootMap,
     protocol::{HandoffRecord, MemoryRegion, memory_kind},
 };
 use crate::{
@@ -91,21 +92,36 @@ fn append_previous(
     Ok(())
 }
 
+fn has_early_boot_free_space(map: &BootMap) -> bool {
+    let descriptors = map.regions[..map.len]
+        .iter()
+        .filter(|region| region.kind == memory_kind::FREE)
+        .filter_map(|region| {
+            let start = usize::try_from(region.range.start).ok()?;
+            let end = usize::try_from(region.range.end()?).ok()?;
+            (start < end).then(|| MemoryDescriptor::new_with_range(start..end, MemoryType::Free))
+        });
+    crate::mem::ram::select_boot_allocations(
+        descriptors,
+        &crate::mem::NoMapRegions::default(),
+        None,
+        crate::smp::BootCpuLayout::minimum_single_cpu(),
+        Ok,
+    )
+    .is_ok()
+}
+
 impl X86WarmHandoff {
-    /// Builds a post-EBS Q35 plan with 2 MiB reserved for transition storage.
-    ///
-    /// # Safety
-    /// Keep firmware tables readable and immutable, and own the mapped bank with
-    /// the record at offset 64 KiB and both payloads in their declared ranges.
-    pub unsafe fn prepare_q35(
+    fn prepare_q35_map(
         record: &mut HandoffRecord,
         bank: PhysicalRange,
         image: PhysicalRange,
         archive: PhysicalRange,
         cmdline: &str,
         entry: u64,
-    ) -> Result<Self, HandoffError> {
-        use memory_kind::{BOOT_DATA, FREE, RECLAIMABLE, RESERVED};
+        (caller, rsdp, descriptors): (PhysicalRange, u64, &[MemoryDescriptor]),
+    ) -> Result<(Self, BootMap), HandoffError> {
+        use memory_kind::{BOOT_DATA, FREE, RECLAIMABLE};
         let end = bank.end().ok_or(INVALID)?;
         if end > 1 << 31
             || !bank.contains(image)
@@ -114,10 +130,8 @@ impl X86WarmHandoff {
         {
             return Err(INVALID);
         }
-        let rsdp = crate::rsdp_addr_phys().ok_or(INVALID)?;
-        let caller = crate::mem::kimage_range();
         *record = HandoffRecord::empty();
-        record.caller_image = PhysicalRange::new(caller.start as u64, caller.len() as u64);
+        record.caller_image = caller;
         if record.caller_image.overlaps(bank) {
             return Err(INVALID);
         }
@@ -151,13 +165,51 @@ impl X86WarmHandoff {
             add(record, archive.start, stop, BOOT_DATA)?;
         }
         add(record, stop, end, FREE)?;
-        append_previous(record, bank, crate::mem::memory_map())?;
+        append_previous(record, bank, descriptors)?;
         let (plan, map) = Self::prepare_with_map(
             record,
             bank.start + 65536,
-            rsdp as u64,
+            rsdp,
             PhysicalRange::new(bank.start + (1 << 20), 1 << 20),
             entry,
+        )?;
+        if !has_early_boot_free_space(&map) {
+            return Err(INVALID);
+        }
+        Ok((plan, map))
+    }
+
+    /// Builds a post-EBS Q35 plan with 2 MiB reserved for transition storage.
+    ///
+    /// Only unallocated pages inside `bank` are `FREE` before takeover. This
+    /// check rejects layouts without one contiguous `FREE` gap for the minimum
+    /// single-CPU per-CPU storage, primary stack, and root page-table frame;
+    /// callers must size `bank` so one contiguous gap fits the target kernel's
+    /// actual per-CPU template, boot stack, and early page-table frames.
+    ///
+    /// # Safety
+    /// Keep firmware tables readable and immutable, and own the mapped bank with
+    /// the record at offset 64 KiB and both payloads in their declared ranges.
+    pub unsafe fn prepare_q35(
+        record: &mut HandoffRecord,
+        bank: PhysicalRange,
+        image: PhysicalRange,
+        archive: PhysicalRange,
+        cmdline: &str,
+        entry: u64,
+    ) -> Result<Self, HandoffError> {
+        use memory_kind::RESERVED;
+        let rsdp = crate::rsdp_addr_phys().ok_or(INVALID)?;
+        let caller = crate::mem::kimage_range();
+        let caller = PhysicalRange::new(caller.start as u64, caller.len() as u64);
+        let (plan, map) = Self::prepare_q35_map(
+            record,
+            bank,
+            image,
+            archive,
+            cmdline,
+            entry,
+            (caller, rsdp as u64, crate::mem::memory_map()),
         )?;
         let retained = |addr: usize, bytes: usize| {
             let range = PhysicalRange::new(addr as u64, bytes as u64);
@@ -229,6 +281,87 @@ mod tests {
             let mut record = HandoffRecord::empty();
             let result = append_previous(&mut record, bank, &entries);
             assert_eq!(result.map(|_| record.memory_map[3].kind), expected);
+        }
+    }
+
+    #[test]
+    fn q35_requires_one_contiguous_early_free_gap_inside_bank() {
+        use memory_kind::FREE;
+        let bank = PhysicalRange::new(0x80_0000, 0x21_0000);
+        let caller = PhysicalRange::new(0x20_0000, 0x10_0000);
+        let entries = [
+            MemoryDescriptor::new_with_range(0..0x10_0000, MemoryType::Reserved),
+            MemoryDescriptor::new_with_range(0x10_0000..0x40_0000, MemoryType::KImage),
+            MemoryDescriptor::new_with_range(0x40_0000..0x200_0000, MemoryType::Free),
+            MemoryDescriptor::new_with_range(0xfec0_0000..0xfec0_1000, MemoryType::Mmio),
+        ];
+        let plan = |image_len, archive| {
+            let mut record = HandoffRecord::empty();
+            X86WarmHandoff::prepare_q35_map(
+                &mut record,
+                bank,
+                PhysicalRange::new(0xa0_0000, image_len),
+                archive,
+                "console=ttyS0",
+                0xa0_0100,
+                (caller, 0x9000, &entries),
+            )
+        };
+        for (image_len, archive) in [
+            (0x1_0000, PhysicalRange::default()),
+            (0xe000, PhysicalRange::new(0xa0_e000, 0x1001)),
+            (0xa000, PhysicalRange::new(0xa0_c000, 0x1001)),
+        ] {
+            assert_eq!(plan(image_len, archive).err(), Some(INVALID));
+        }
+
+        let split = BootMap::from_regions(&[
+            MemoryRegion::new(0x40_0000, 0x2000, FREE),
+            MemoryRegion::new(0x40_3000, 0x2000, FREE),
+        ])
+        .unwrap();
+        assert!(!has_early_boot_free_space(&split));
+
+        let (_, map) = plan(0xb000, PhysicalRange::new(0xa0_e000, 0x1001)).unwrap();
+        assert!(has_early_boot_free_space(&map));
+        let mut free = map.regions[..map.len]
+            .iter()
+            .filter(|r| r.kind == FREE)
+            .map(|r| r.range);
+        assert_eq!(free.next(), Some(PhysicalRange::new(0xa0_b000, 0x3000)));
+        assert_eq!(free.next(), None);
+        assert!(map.contains_kind(0x40_0000, 0x40_0000, RECLAIMABLE));
+        assert!(map.contains_kind(0x80_0000, 0x20_0000, RECLAIMABLE));
+        assert!(map.contains_kind(0xa1_0000, 0x15f_0000, RECLAIMABLE));
+
+        // Tail free space works with no archive or after an undersized gap.
+        for (image_len, archive, expected) in [
+            (
+                0xd000,
+                PhysicalRange::default(),
+                &[PhysicalRange::new(0xa0_d000, 0x3000)][..],
+            ),
+            (
+                0xa000,
+                PhysicalRange::new(0xa0_c000, 0x1000),
+                &[
+                    PhysicalRange::new(0xa0_a000, 0x2000),
+                    PhysicalRange::new(0xa0_d000, 0x3000),
+                ][..],
+            ),
+        ] {
+            let (_, map) = plan(image_len, archive).unwrap();
+            let mut free = map.regions[..map.len]
+                .iter()
+                .filter(|r| r.kind == FREE)
+                .map(|r| r.range);
+            for want in expected {
+                assert_eq!(free.next(), Some(*want));
+            }
+            assert_eq!(free.next(), None);
+            assert!(map.contains_kind(0x40_0000, 0x40_0000, RECLAIMABLE));
+            assert!(map.contains_kind(0x80_0000, 0x20_0000, RECLAIMABLE));
+            assert!(map.contains_kind(0xa1_0000, 0x15f_0000, RECLAIMABLE));
         }
     }
 }

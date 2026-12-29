@@ -56,6 +56,32 @@ impl BootCpuLayout {
         }
     }
 
+    #[cfg(all(
+        feature = "x86_64-elf",
+        target_arch = "x86_64",
+        not(target_os = "uefi"),
+        any(test, target_os = "none")
+    ))]
+    pub(crate) fn minimum_single_cpu() -> Self {
+        let page = crate::consts::PAGE_SIZE;
+        let info = calculate_layout(
+            1,
+            LayoutRequirements {
+                data_size: 1,
+                metadata_size: size_of::<PerCpuMeta>(),
+                metadata_alignment: meta_align(),
+                stack_size: size_of::<usize>(),
+                page_alignment: page,
+                region_alignment: page.max(meta_align()),
+            },
+        )
+        .expect("minimum single-CPU layout must be valid");
+        Self {
+            layout: info.allocation_layout,
+            count: 1,
+        }
+    }
+
     fn from_count(count: usize) -> Result<Self, PerCpuLayoutError> {
         Ok(Self {
             layout: layout_info(count)?.allocation_layout,

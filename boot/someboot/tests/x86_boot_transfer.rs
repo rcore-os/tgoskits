@@ -45,8 +45,9 @@ extern "sysv64" fn observe(
 fn x86_transfer_enters_once_on_the_supplied_stack() {
     const CHILD: &str = "SOMEBOOT_X86_STACK_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let stack = vec![0xa5_u128; 65536].leak();
+        let stack = vec![u128::MAX; 65536].leak();
         let top = stack.as_mut_ptr_range().end as usize;
+        assert_ne!(stack[stack.len() - 1] >> 64, 0);
         EXPECTED_TOP.store(top, Ordering::Relaxed);
         // SAFETY: this process exits in the receiver. The exclusive 1 MiB
         // stack is 16-byte aligned, and both arguments are opaque integers.
