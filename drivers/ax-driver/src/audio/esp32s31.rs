@@ -1,4 +1,4 @@
-//! Static ESP32-S31 CoreBoard-1 audio resource binding.
+//! ESP32-S31 CoreBoard audio binding.
 
 #![cfg(target_arch = "riscv32")]
 
@@ -8,48 +8,46 @@ use core::{
 };
 
 use esp32s31_audio::{
-    EngineHardware,
+    AudioLayout, EngineHardware, Esp32s31AudioResources, MmioResource,
     engine::{self, Bus},
 };
-use rdrive::{
-    probe::OnProbeError,
-    register::{ProbeKind, ProbeLevel, ProbePriority},
-};
+use rdrive::probe::OnProbeError;
 
 use super::{PlatformDeviceAudio, locking::PlatformAudioLocks};
 use crate::{BindingInfo, PlatformDevice};
 
-const MUX: usize = 0x2058_2000;
-const GPIO: usize = 0x2058_3000;
-const CLOCK: usize = 0x2058_7000;
-const PAD: usize = 0x2058_9000;
-const I2S: usize = 0x2038_7000;
-const GDMA: usize = 0x2034_3000;
-const SRAM: usize = 0x2f04_0000;
-const SRAM_BYTES: usize = 0xe000;
-
 /// Platform-owned mapped resources used by the finite first-stage engine.
 pub struct MappedBus {
     pages: [usize; 7],
+    dma_base: u32,
+    layout: AudioLayout,
 }
 
 impl MappedBus {
-    fn new() -> Result<Self, OnProbeError> {
+    fn new(resources: Esp32s31AudioResources) -> Result<Self, OnProbeError> {
+        resources.validate().map_err(OnProbeError::other)?;
         let mut pages = [0usize; 7];
-        for (slot, (address, size)) in pages.iter_mut().zip([
-            (MUX, 0x1000),
-            (GPIO, 0x1000),
-            (CLOCK, 0x1000),
-            (PAD, 0x1000),
-            (I2S, 0x1000),
-            (GDMA, 0x1000),
-            (SRAM, SRAM_BYTES),
+        for (slot, window) in pages.iter_mut().zip([
+            resources.mux,
+            resources.gpio,
+            resources.clock,
+            resources.pad,
+            resources.i2s,
+            resources.gdma,
+            MmioResource {
+                address: resources.dma.cpu_address,
+                bytes: resources.dma.bytes,
+            },
         ]) {
-            *slot = crate::mmio::iomap(address, size)
+            *slot = crate::mmio::iomap(window.address, window.bytes)
                 .map_err(|_| OnProbeError::other("ESP32-S31 audio MMIO mapping failed"))?
                 .as_ptr() as usize;
         }
-        Ok(Self { pages })
+        Ok(Self {
+            pages,
+            dma_base: resources.dma.device_address,
+            layout: resources.layout,
+        })
     }
 
     fn page(reg: engine::Reg) -> usize {
@@ -66,7 +64,7 @@ impl MappedBus {
 
     fn ptr(&self, reg: engine::Reg, offset: usize) -> *mut u32 {
         let limit = if matches!(reg, engine::Reg::Sram) {
-            SRAM_BYTES
+            engine::SRAM_BYTES
         } else {
             0x1000
         };
@@ -77,13 +75,13 @@ impl MappedBus {
 
 impl Bus for MappedBus {
     fn rd(&self, reg: engine::Reg, offset: usize) -> u32 {
-        // SAFETY: `new` maps each fixed board window, `ptr` checks alignment
+        // SAFETY: `new` maps each board-provided window, `ptr` checks alignment
         // and bounds, and the engine only reads device-owned register words.
         unsafe { self.ptr(reg, offset).read_volatile() }
     }
 
     fn wr(&self, reg: engine::Reg, offset: usize, value: u32) {
-        // SAFETY: `new` maps each fixed board window, `ptr` checks alignment
+        // SAFETY: `new` maps each board-provided window, `ptr` checks alignment
         // and bounds, and the engine writes only documented device registers.
         unsafe { self.ptr(reg, offset).write_volatile(value) }
     }
@@ -95,7 +93,11 @@ impl Bus for MappedBus {
     }
 
     fn dma_base(&self) -> u32 {
-        SRAM as u32
+        self.dma_base
+    }
+
+    fn layout(&self) -> AudioLayout {
+        self.layout
     }
 
     fn now_us(&self) -> u32 {
@@ -111,18 +113,23 @@ impl Bus for MappedBus {
     }
 }
 
-fn probe(platform_device: PlatformDevice) -> Result<(), OnProbeError> {
-    let bus = MappedBus::new()?;
+/// Registers one audio device using the resources selected by CoreBoard.
+///
+/// # Ownership
+///
+/// The caller must have acquired an exclusive CoreBoard resource set before
+/// calling this function. The resource provider remains the authority for
+/// pin-matrix, clock, GDMA-channel and DMA-SRAM ownership. This function only
+/// maps the supplied windows and publishes the audio capability.
+pub fn register_esp32s31_audio(
+    platform_device: PlatformDevice,
+    resources: Esp32s31AudioResources,
+    binding: BindingInfo,
+) -> Result<(), OnProbeError> {
+    let bus = MappedBus::new(resources)?;
     let hardware = EngineHardware::new(bus);
     let audio = esp32s31_audio::rdif::S31AudioDevice::<PlatformAudioLocks, _>::new(hardware);
-    platform_device.register_audio(audio, BindingInfo::empty());
+    platform_device.register_audio(audio, binding);
     log::info!("registered ESP32-S31 ES8311 audio through rdif-audio");
     Ok(())
 }
-
-crate::model_register!(
-    name: "ESP32-S31 ES8311 audio",
-    level: ProbeLevel::PostKernel,
-    priority: ProbePriority::DEFAULT,
-    probe_kinds: &[ProbeKind::Static { on_probe: probe }],
-);

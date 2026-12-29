@@ -1,8 +1,10 @@
-//! ESP32-S31 CoreBoard-1, ES8311, Philips I2S0, AHB GDMA pair 0.
+//! ESP32-S31 ES8311 register engine with platform-selected I2S and GDMA resources.
 //! Fixed format: signed 16-bit LE, 16 kHz, mono. Both wire slots are 16 bits.
 //! The caller serializes entire transactions, including shutdown.
 
 use Reg::*;
+
+use crate::AudioLayout;
 
 pub const FRAMES: usize = 400;
 pub const SRAM_BYTES: usize = 16 * 1024;
@@ -35,6 +37,7 @@ pub trait Bus {
     fn wr(&self, reg: Reg, byte: usize, val: u32);
     fn fence(&self);
     fn dma_base(&self) -> u32;
+    fn layout(&self) -> AudioLayout;
     fn now_us(&self) -> u32;
     fn delay(&self, us: u32);
     fn pcm(&mut self, playback: bool, block: usize, data: &mut [i16; FRAMES]) -> bool;
@@ -49,10 +52,7 @@ pub enum Mode {
     Wire,
 }
 
-struct Port<'a, B>(&'a mut B);
-const SCL: u32 = 1 << (50 - 32);
-const SDA: u32 = 1 << (51 - 32);
-const PA: u32 = 1 << (57 - 32);
+struct Port<'a, B>(&'a mut B, AudioLayout);
 
 impl<B: Bus> Port<'_, B> {
     fn set(&self, reg: Reg, addr: usize, mask: u32, value: u32) {
@@ -60,7 +60,8 @@ impl<B: Bus> Port<'_, B> {
             .wr(reg, addr, (self.0.rd(reg, addr) & !mask) | (value & mask));
     }
 
-    fn pin(&self, pin: usize, signal: u32, output: bool, od: bool) {
+    fn pin(&self, pin: u8, signal: u32, output: bool, od: bool) {
+        let pin = pin as usize;
         let bit = 1 << (pin - 32);
         self.0.wr(Gpio, 0x48, bit);
         self.set(Mux, pin * 4, 0x7f80, 0x1a00 | if od { 0x100 } else { 0 });
@@ -80,10 +81,14 @@ impl<B: Bus> Port<'_, B> {
         self.0.rd(Gpio, 0x68)
     }
 
+    fn mask(pin: u8) -> u32 {
+        1 << (pin - 32)
+    }
+
     fn high(&self) -> Result<(), u32> {
-        self.line(SCL, true);
+        self.line(Self::mask(self.1.pins.i2c_scl), true);
         let start = self.0.now_us();
-        while self.lines() & SCL == 0 {
+        while self.lines() & Self::mask(self.1.pins.i2c_scl) == 0 {
             if self.0.now_us().wrapping_sub(start) > 1000 {
                 return Err(2);
             }
@@ -92,26 +97,26 @@ impl<B: Bus> Port<'_, B> {
     }
 
     fn begin(&self) -> Result<(), u32> {
-        self.line(SDA, true);
+        self.line(Self::mask(self.1.pins.i2c_sda), true);
         self.high()?;
-        if self.lines() & SDA == 0 {
+        if self.lines() & Self::mask(self.1.pins.i2c_sda) == 0 {
             return Err(3);
         }
-        self.line(SDA, false);
-        self.line(SCL, false);
+        self.line(Self::mask(self.1.pins.i2c_sda), false);
+        self.line(Self::mask(self.1.pins.i2c_scl), false);
         Ok(())
     }
 
     fn byte(&self, val: u8) -> Result<(), u32> {
         for shift in (0..8).rev() {
-            self.line(SDA, val & (1 << shift) != 0);
+            self.line(Self::mask(self.1.pins.i2c_sda), val & (1 << shift) != 0);
             self.high()?;
-            self.line(SCL, false);
+            self.line(Self::mask(self.1.pins.i2c_scl), false);
         }
-        self.line(SDA, true);
+        self.line(Self::mask(self.1.pins.i2c_sda), true);
         self.high()?;
-        let nack = self.lines() & SDA != 0;
-        self.line(SCL, false);
+        let nack = self.lines() & Self::mask(self.1.pins.i2c_sda) != 0;
+        self.line(Self::mask(self.1.pins.i2c_scl), false);
         if nack { Err(4) } else { Ok(()) }
     }
 
@@ -129,29 +134,34 @@ impl<B: Bus> Port<'_, B> {
             let mut value = 0u8;
             for _ in 0..8 {
                 self.high()?;
-                value = (value << 1) | u8::from(self.lines() & SDA != 0);
-                self.line(SCL, false);
+                value =
+                    (value << 1) | u8::from(self.lines() & Self::mask(self.1.pins.i2c_sda) != 0);
+                self.line(Self::mask(self.1.pins.i2c_scl), false);
             }
             self.high()?; // NACK the last byte.
-            self.line(SCL, false);
+            self.line(Self::mask(self.1.pins.i2c_scl), false);
             Ok(value)
         })();
-        self.line(SDA, false);
-        self.line(SCL, true);
-        self.line(SDA, true);
+        self.line(Self::mask(self.1.pins.i2c_sda), false);
+        self.line(Self::mask(self.1.pins.i2c_scl), true);
+        self.line(Self::mask(self.1.pins.i2c_sda), true);
         result.map_err(|code: u32| code | (u32::from(address) << 8))
     }
 
     fn init_pins(&self) {
-        self.line(PA, false);
-        self.pin(57, 256, true, false);
-        self.line(SCL | SDA, true);
-        self.pin(50, 256, true, true);
-        self.pin(51, 256, true, true);
+        let pins = self.1.pins;
+        let scl = Self::mask(pins.i2c_scl);
+        let sda = Self::mask(pins.i2c_sda);
+        self.line(Self::mask(pins.codec_pa), false);
+        self.pin(pins.codec_pa, 256, true, false);
+        self.line(scl | sda, true);
+        self.pin(pins.i2c_scl, 256, true, true);
+        self.pin(pins.i2c_sda, 256, true, true);
     }
 
     fn clocks(&self, mode: Mode) {
         let tx = mode != Mode::Capture;
+        let pins = self.1.pins;
         let bus = &*self.0;
         self.set(Clock, 0xe4, 3, 3);
         self.set(Clock, 0xe4, 3, 1);
@@ -165,17 +175,24 @@ impl<B: Bus> Port<'_, B> {
             bus.wr(Clock, offset, (9 << 3) | 1);
         }
         self.set(Clock, 0xe8, 1 << 11, u32::from(tx) << 11);
-        self.pin(52, 26, true, false);
-        self.pin(53, if tx { 25 } else { 29 }, true, false);
-        self.pin(55, if tx { 27 } else { 30 }, true, false);
-        self.pin(54, 256, false, false);
-        self.pin(56, 28, true, false);
+        self.pin(pins.i2s_mclk, 26, true, false);
+        self.pin(pins.i2s_bclk, if tx { 25 } else { 29 }, true, false);
+        self.pin(pins.i2s_ws, if tx { 27 } else { 30 }, true, false);
+        self.pin(pins.i2s_din, 256, false, false);
+        self.pin(pins.i2s_dout, 28, true, false);
         for (signal, pin) in [
-            (29, 53),
-            (30, 55),
-            (28, if mode == Mode::Wire { 56 } else { 54 }),
+            (29, pins.i2s_bclk),
+            (30, pins.i2s_ws),
+            (
+                28,
+                if mode == Mode::Wire {
+                    pins.i2s_dout
+                } else {
+                    pins.i2s_din
+                },
+            ),
         ] {
-            bus.wr(Gpio, 0x2f4 + 4 * signal, 0x200 | pin);
+            bus.wr(Gpio, 0x2f4 + 4 * signal, 0x200 | u32::from(pin));
         }
         bus.delay(500);
     }
@@ -229,23 +246,33 @@ impl<B: Bus> Port<'_, B> {
     }
 
     fn prepare(&self, mode: Mode) -> Result<(), u32> {
+        let layout = self.1;
         let b = &*self.0;
         self.set(Clock, 0x74, 1, 1);
         self.set(Clock, 0x7c, 3, 1);
-        self.set(Dma, 0xa4, 8, 8);
-        // Only channel pair zero, shared clock and SRAM arbiter. Preserve
-        // all other channel clocks. The MAC has its own DMA controller.
-        let clk = 0x18108421;
-        self.set(Dma, 0x618, clk, clk);
-        b.wr(Dma, 0x600, 0x2f000000);
-        b.wr(Dma, 0x604, 0x53ffffff);
+        self.set(
+            Dma,
+            0xa4,
+            layout.gdma_arbiter_mask,
+            layout.gdma_arbiter_mask,
+        );
+        self.set(Dma, 0x618, layout.gdma_clock_mask, layout.gdma_clock_value);
+        let dma_end = b
+            .dma_base()
+            .checked_add((SRAM_BYTES - 1) as u32)
+            .ok_or(7u32)?;
+        b.wr(Dma, 0x600, b.dma_base());
+        b.wr(Dma, 0x604, dma_end);
         self.stop();
+        for slot in 0..DEPTH * 2 {
+            b.wr(Sram, slot * 16, 0);
+        }
         b.wr(I2s, 0xf4, 0);
-        for (tx, base, conf) in [(false, 0x100, 0x20), (true, 0x180, 0x24)] {
-            b.wr(Dma, base, if tx { 0x1c } else { 4 });
-            b.wr(Dma, base + 4, 1 << 12);
-            b.wr(Dma, base + 0x38, 1);
-            b.wr(Dma, if tx { 0x5c } else { 12 }, 0xff);
+        for (tx, channel, conf) in [(false, layout.rx, 0x20), (true, layout.tx, 0x24)] {
+            b.wr(Dma, channel.control, if tx { 0x1c } else { 4 });
+            b.wr(Dma, channel.control + 4, 1 << 12);
+            b.wr(Dma, channel.control + 0x38, 1);
+            b.wr(Dma, channel.irq_mask, 0xff);
             let format = (7 << 21)
                 | (1 << 19)
                 | (1 << 13)
@@ -277,17 +304,18 @@ impl<B: Bus> Port<'_, B> {
     }
 
     fn stop(&self) {
+        let layout = self.1;
         let b = &*self.0;
-        self.line(PA, false);
+        self.line(Self::mask(layout.pins.codec_pa), false);
         self.set(I2s, 0x24, 4, 0);
         self.set(I2s, 0x20, 4, 0);
-        for (base, stop, int) in [(0x100, 2, 0), (0x180, 1, 0x50)] {
-            b.wr(Dma, int + 8, 0);
-            b.wr(Dma, base + 0x10, stop);
+        for (channel, stop) in [(layout.rx, 2), (layout.tx, 1)] {
+            b.wr(Dma, channel.irq_clear, 0);
+            b.wr(Dma, channel.control + 0x10, stop);
             b.fence();
-            b.wr(Dma, base, 1);
+            b.wr(Dma, channel.control, 1);
             b.fence();
-            b.wr(Dma, base, 0);
+            b.wr(Dma, channel.control, 0);
         }
         b.fence();
     }
@@ -359,6 +387,7 @@ impl<B: Bus> Port<'_, B> {
     }
 
     fn stream(&mut self, mode: Mode, n: usize, out: &mut [u32; 16]) -> Result<(), u32> {
+        let layout = self.1;
         self.prepare(mode)?;
         let wire = mode == Mode::Wire;
         let skip = if mode == Mode::Capture { 8 } else { 0 };
@@ -377,13 +406,16 @@ impl<B: Bus> Port<'_, B> {
             }
         }
         if nr != 0 {
-            self.0.wr(Dma, 0x114, self.0.dma_base());
-            self.0.wr(Dma, 0x110, 4);
+            self.0.wr(Dma, layout.rx.descriptor_base, self.0.dma_base());
+            self.0.wr(Dma, layout.rx.descriptor, 4);
         }
         if nt != 0 {
-            self.0
-                .wr(Dma, 0x194, self.0.dma_base() + (16 * DEPTH) as u32);
-            self.0.wr(Dma, 0x190, 2);
+            self.0.wr(
+                Dma,
+                layout.tx.descriptor_base,
+                self.0.dma_base() + (16 * DEPTH) as u32,
+            );
+            self.0.wr(Dma, layout.tx.descriptor, 2);
         }
         let start = self.0.now_us();
         if nr != 0 {
@@ -392,7 +424,7 @@ impl<B: Bus> Port<'_, B> {
         if nt != 0 {
             self.set(I2s, 0x24, 4, 4);
             if !wire {
-                self.line(PA, true);
+                self.line(Self::mask(self.1.pins.codec_pa), true);
             }
         }
         let (mut rx, mut tx) = (0, 0);
@@ -403,10 +435,10 @@ impl<B: Bus> Port<'_, B> {
             if now.wrapping_sub(last) > 300000 {
                 return Err(10);
             }
-            if nr != 0 && self.0.rd(Dma, 0) & 0xfc != 0 {
+            if nr != 0 && self.0.rd(Dma, layout.rx.status) & 0xfc != 0 {
                 return Err(11);
             }
-            if nt != 0 && self.0.rd(Dma, 0x50) & 0x74 != 0 {
+            if nt != 0 && self.0.rd(Dma, layout.tx.status) & 0x74 != 0 {
                 return Err(12);
             }
             let mut progressed = false;
@@ -422,7 +454,7 @@ impl<B: Bus> Port<'_, B> {
                 out[5] = rx.saturating_sub(skip) as u32;
                 if rx == nr {
                     self.set(I2s, 0x20, 4, 0);
-                    self.0.wr(Dma, 0x110, 2);
+                    self.0.wr(Dma, layout.rx.descriptor, 2);
                 }
                 progressed = true;
             }
@@ -437,7 +469,8 @@ impl<B: Bus> Port<'_, B> {
             }
             if rx == nr
                 && tx == nt
-                && (nt == 0 || (self.0.rd(Dma, 0x50) & 8 != 0 && self.0.rd(I2s, 0x6c) & 1 != 0))
+                && (nt == 0
+                    || (self.0.rd(Dma, layout.tx.status) & 8 != 0 && self.0.rd(I2s, 0x6c) & 1 != 0))
             {
                 break;
             }
@@ -451,11 +484,35 @@ impl<B: Bus> Port<'_, B> {
     }
 }
 
+/// Stop both GDMA channels and wait until every descriptor is CPU-owned.
+///
+/// The caller invokes this after a synchronous transfer or before releasing a
+/// platform resource set. A timeout leaves the device quarantined by returning
+/// `false`; the caller must not hand the DMA SRAM back to another device.
+pub fn quiesce(bus: &mut impl Bus) -> bool {
+    let layout = bus.layout();
+    let p = Port(bus, layout);
+    p.stop();
+    p.0.fence();
+    let start = p.0.now_us();
+    loop {
+        let all_cpu_owned = (0..DEPTH * 2).all(|slot| p.0.rd(Sram, slot * 16) & OWNER == 0);
+        if all_cpu_owned {
+            return true;
+        }
+        if p.0.now_us().wrapping_sub(start) > 5_000 {
+            return false;
+        }
+        p.0.delay(50);
+    }
+}
+
 /// Run a finite transfer. The two leading request fields are handled by
 /// the host. The remaining fields include counts and raw fault snapshots.
 pub fn run(bus: &mut impl Bus, mode: Mode, blocks: usize, out: &mut [u32; 16]) {
     out[3..].fill(0);
-    let mut p = Port(bus);
+    let layout = bus.layout();
+    let mut p = Port(bus, layout);
     p.init_pins();
     p.clocks(mode);
     let result = (|| {
@@ -467,8 +524,8 @@ pub fn run(bus: &mut impl Bus, mode: Mode, blocks: usize, out: &mut [u32; 16]) {
         p.codec(mode == Mode::Playback)?;
         if mode != Mode::Probe {
             let transfer = p.stream(mode, blocks, out);
-            out[8] = p.0.rd(Dma, 0);
-            out[9] = p.0.rd(Dma, 0x50);
+            out[8] = p.0.rd(Dma, layout.rx.status);
+            out[9] = p.0.rd(Dma, layout.tx.status);
             out[10] = p.0.rd(I2s, 12);
             out[11] = p.0.rd(Sram, 0);
             out[12] = p.0.rd(Sram, DEPTH * 16);
@@ -478,11 +535,108 @@ pub fn run(bus: &mut impl Bus, mode: Mode, blocks: usize, out: &mut [u32; 16]) {
         }
         Ok(())
     })();
-    p.line(PA, false);
+    p.line(1u32 << (layout.pins.codec_pa - 32), false);
     let mute = p.register(0x31, Some(0x60));
     let standby = p.register(0x0e, Some(0xff));
     p.set(Clock, 0xe8, 1, 0);
     p.set(Clock, 0xf0, 1, 0);
     p.set(Pad, 8, 1 << 31, 0);
     out[3] = result.and(mute).and(standby).err().unwrap_or(0);
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::cell::Cell;
+
+    use super::*;
+
+    struct FakeBus {
+        descriptors: [u32; 10],
+        now: Cell<u32>,
+    }
+
+    impl FakeBus {
+        fn new(owner: bool) -> Self {
+            Self {
+                descriptors: [if owner { OWNER } else { 0 }; 10],
+                now: Cell::new(0),
+            }
+        }
+    }
+
+    impl Bus for FakeBus {
+        fn rd(&self, reg: Reg, byte: usize) -> u32 {
+            if matches!(reg, Reg::Sram) {
+                self.descriptors[byte / 16]
+            } else {
+                0
+            }
+        }
+
+        fn wr(&self, _reg: Reg, _byte: usize, _value: u32) {}
+
+        fn fence(&self) {}
+
+        fn dma_base(&self) -> u32 {
+            0x1000_0000
+        }
+
+        fn layout(&self) -> AudioLayout {
+            AudioLayout {
+                pins: crate::GpioPins {
+                    i2c_scl: 50,
+                    i2c_sda: 51,
+                    codec_pa: 57,
+                    i2s_mclk: 52,
+                    i2s_bclk: 53,
+                    i2s_ws: 55,
+                    i2s_din: 54,
+                    i2s_dout: 56,
+                },
+                rx: crate::GdmaChannelResource {
+                    control: 0x100,
+                    descriptor_base: 0x114,
+                    descriptor: 0x110,
+                    status: 0,
+                    irq_clear: 8,
+                    irq_mask: 0xc,
+                },
+                tx: crate::GdmaChannelResource {
+                    control: 0x180,
+                    descriptor_base: 0x194,
+                    descriptor: 0x190,
+                    status: 0x50,
+                    irq_clear: 0x58,
+                    irq_mask: 0x5c,
+                },
+                gdma_arbiter_mask: 8,
+                gdma_clock_mask: 0x1810_8421,
+                gdma_clock_value: 0x1810_8421,
+            }
+        }
+
+        fn now_us(&self) -> u32 {
+            self.now.get()
+        }
+
+        fn delay(&self, us: u32) {
+            self.now.set(self.now.get().saturating_add(us));
+        }
+
+        fn pcm(&mut self, _playback: bool, _block: usize, _data: &mut [i16; FRAMES]) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn quiesce_accepts_cpu_owned_descriptors() {
+        assert!(quiesce(&mut FakeBus::new(false)));
+    }
+
+    #[test]
+    fn quiesce_times_out_when_dma_keeps_ownership() {
+        assert!(!quiesce(&mut FakeBus::new(true)));
+    }
 }

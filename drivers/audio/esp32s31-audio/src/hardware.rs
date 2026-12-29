@@ -14,6 +14,7 @@ pub struct EngineHardware<B> {
     configured: bool,
     playback_frames: u64,
     capture_frames: u64,
+    dma_armed: bool,
 }
 
 impl<B> EngineHardware<B> {
@@ -24,6 +25,7 @@ impl<B> EngineHardware<B> {
             configured: false,
             playback_frames: 0,
             capture_frames: 0,
+            dma_armed: false,
         }
     }
 
@@ -77,6 +79,9 @@ impl<B: engine::Bus, P: engine::Pcm> engine::Bus for CallbackBus<'_, B, P> {
     fn dma_base(&self) -> u32 {
         self.bus.dma_base()
     }
+    fn layout(&self) -> crate::AudioLayout {
+        self.bus.layout()
+    }
     fn now_us(&self) -> u32 {
         self.bus.now_us()
     }
@@ -115,6 +120,7 @@ impl<B: engine::Bus + Send + 'static> Hardware for EngineHardware<B> {
     }
 
     fn finish(&mut self, _direction: Direction, _run: Run, _how: Finish) -> Result<(), AudioError> {
+        self.finish_dma()?;
         self.configured = false;
         Ok(())
     }
@@ -131,8 +137,10 @@ impl<B: engine::Bus + Send + 'static> Hardware for EngineHardware<B> {
             pcm: &mut callback,
         };
         let mut out = [0u32; 16];
+        self.dma_armed = true;
         engine::run(&mut callback_bus, engine::Mode::Playback, blocks, &mut out);
-        if out[3] != 0 {
+        let quiesced = self.finish_dma();
+        if out[3] != 0 || quiesced.is_err() {
             return Err(AudioError::Device);
         }
         self.playback_frames = self
@@ -152,8 +160,10 @@ impl<B: engine::Bus + Send + 'static> Hardware for EngineHardware<B> {
             pcm: &mut callback,
         };
         let mut out = [0u32; 16];
+        self.dma_armed = true;
         engine::run(&mut callback_bus, engine::Mode::Capture, blocks, &mut out);
-        if out[3] != 0 {
+        let quiesced = self.finish_dma();
+        if out[3] != 0 || quiesced.is_err() {
             return Err(AudioError::Device);
         }
         self.capture_frames = self
@@ -179,11 +189,26 @@ impl<B: engine::Bus + Send + 'static> Hardware for EngineHardware<B> {
     }
 
     fn quiesce_irqs(&mut self) -> Result<(), AudioError> {
-        Ok(())
+        self.finish_dma()
     }
 
     fn shutdown(&mut self) -> Result<(), AudioError> {
+        self.finish_dma()?;
         self.configured = false;
         Ok(())
+    }
+}
+
+impl<B: engine::Bus> EngineHardware<B> {
+    fn finish_dma(&mut self) -> Result<(), AudioError> {
+        if !self.dma_armed {
+            return Ok(());
+        }
+        if engine::quiesce(&mut self.bus) {
+            self.dma_armed = false;
+            Ok(())
+        } else {
+            Err(AudioError::Device)
+        }
     }
 }
