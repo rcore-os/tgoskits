@@ -19,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "../../include/cmsg_next.h"
 
 _Static_assert(sizeof(struct sock_extended_err) == 16, "unexpected IP_RECVERR layout");
 
@@ -289,7 +290,7 @@ static void ipv6_control(void)
     pkt->cmsg_type = IPV6_PKTINFO;
     pkt->cmsg_len = CMSG_LEN(sizeof(info));
     memcpy(CMSG_DATA(pkt), &info, sizeof(info));
-    struct cmsghdr *hop = CMSG_NXTHDR(&msg, pkt);
+    struct cmsghdr *hop = next_control(&msg, pkt);
     CHECK(hop);
     hop->cmsg_level = IPPROTO_IPV6;
     hop->cmsg_type = IPV6_HOPLIMIT;
@@ -314,7 +315,7 @@ static void ipv6_control(void)
     CHECK(recvmsg(rx, &msg, MSG_PEEK) == 2 && msg.msg_flags == MSG_CTRUNC);
     pkt = CMSG_FIRSTHDR(&msg);
     CHECK(pkt && pkt->cmsg_len == CMSG_LEN(sizeof(info)));
-    hop = CMSG_NXTHDR(&msg, pkt);
+    hop = next_control(&msg, pkt);
     CHECK(hop && hop->cmsg_type == IPV6_HOPLIMIT && hop->cmsg_len == CMSG_LEN(1));
     memset(&ctl, 0, sizeof(ctl));
     msg.msg_controllen = CAP;
@@ -322,7 +323,7 @@ static void ipv6_control(void)
     pkt = CMSG_FIRSTHDR(&msg);
     CHECK(pkt && pkt->cmsg_level == IPPROTO_IPV6 && pkt->cmsg_type == IPV6_PKTINFO);
     CHECK(pkt->cmsg_len == CMSG_LEN(sizeof(info)) && !memcmp(CMSG_DATA(pkt), &info, sizeof(info)));
-    hop = CMSG_NXTHDR(&msg, pkt);
+    hop = next_control(&msg, pkt);
     CHECK(hop && hop->cmsg_level == IPPROTO_IPV6 && hop->cmsg_type == IPV6_HOPLIMIT);
     CHECK(hop->cmsg_len == CMSG_LEN(sizeof(limit)) && !memcmp(CMSG_DATA(hop), &limit, sizeof(limit)));
 

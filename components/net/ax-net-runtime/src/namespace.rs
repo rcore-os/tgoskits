@@ -7,6 +7,7 @@
 //! already queued datagrams. Lock order is socket state, UDP bucket, engine.
 //! Worker ingress queues never need the engine lock to publish a packet.
 use alloc::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     sync::Weak,
 };
@@ -85,6 +86,9 @@ struct Ingress {
 
 pub(crate) struct Engine {
     pub stack: Stack,
+    // Account loopback on the producing worker without touching the device service.
+    local_bytes: u64,
+    local_packets: u64,
     // Connect is the only owned operation submitted by this runtime.
     // Drain completed opens even if a nonblocking caller only uses epoll.
     // Each live socket retains at most one result, consumed by status or close.
@@ -235,7 +239,10 @@ pub(crate) fn schedule(shard: usize) {
 pub(super) fn poll_devices() -> bool {
     let mut more = false;
     for ns in spaces() {
-        more |= ns.service.lock().poll(|id, bytes| ns.receive(id, bytes));
+        more |= ns
+            .service
+            .lock()
+            .poll(|id, bytes| ns.receive(id, Cow::Borrowed(bytes)));
         ns.fragments.lock().advance(service::now(), 0);
         ns.drive(0);
     }
@@ -315,6 +322,8 @@ impl NetworkNamespace {
             .map(|_| {
                 Mutex::new_initialized(Engine {
                     stack: stack(&mut random),
+                    local_bytes: 0,
+                    local_packets: 0,
                     interests: BTreeMap::new(),
                     connects: BTreeMap::new(),
                 })
@@ -369,7 +378,14 @@ impl NetworkNamespace {
     }
 
     pub(crate) fn tcp_owner(&self, local: SocketAddr, peer: SocketAddr) -> usize {
-        self.flow_hash(local, peer) % self.shards.len()
+        // Keep both halves of a loopback connection on one owner. Independent
+        // connections to the same listener still hash by the complete tuple.
+        let hash = if local > peer {
+            self.flow_hash(peer, local)
+        } else {
+            self.flow_hash(local, peer)
+        };
+        hash % self.shards.len()
     }
 
     fn udp_owner(&self, local: SocketAddr, peer: SocketAddr) -> usize {
@@ -393,7 +409,8 @@ impl NetworkNamespace {
         matches.nth(index).map_or(0, |r| r.shard)
     }
 
-    fn receive(&self, id: InterfaceId, p: &[u8]) {
+    fn receive(&self, id: InterfaceId, packet: Cow<'_, [u8]>) {
+        let p = packet.as_ref();
         let Some((src, dst, offset, proto, fragment)) = endpoints(p) else {
             return;
         };
@@ -404,7 +421,7 @@ impl NetworkNamespace {
         if fragment {
             let packet = self.fragments.lock().reassemble(p, id.get());
             if let Ok(Some(packet)) = packet {
-                self.receive(id, &packet);
+                self.receive(id, Cow::Owned(packet));
             }
             return;
         }
@@ -428,7 +445,7 @@ impl NetworkNamespace {
                             self.enqueue(
                                 owner,
                                 id,
-                                p,
+                                Cow::Borrowed(p),
                                 if broadcast {
                                     Delivery::Broadcast
                                 } else {
@@ -450,12 +467,12 @@ impl NetworkNamespace {
             _ => 0,
         };
         if owner != 0 && self.raw_listeners[usize::from(proto)].load(Ordering::Acquire) != 0 {
-            self.enqueue(0, id, p, Delivery::RawOnly);
+            self.enqueue(0, id, Cow::Borrowed(p), Delivery::RawOnly);
         }
         self.enqueue(
             owner,
             id,
-            p,
+            packet,
             if broadcast {
                 Delivery::Broadcast
             } else {
@@ -464,7 +481,7 @@ impl NetworkNamespace {
         );
     }
 
-    fn enqueue(&self, owner: usize, id: InterfaceId, p: &[u8], delivery: Delivery) {
+    fn enqueue(&self, owner: usize, id: InterfaceId, p: Cow<'_, [u8]>, delivery: Delivery) {
         let mut queue = self.ingress[owner].lock();
         if queue.packets.len() >= INGRESS_LIMIT {
             let count = queue.drops.entry(id).or_default();
@@ -473,7 +490,7 @@ impl NetworkNamespace {
         }
         queue.packets.push_back(Input {
             id,
-            packet: p.to_vec(),
+            packet: p.into_owned(),
             delivery,
         });
         drop(queue);
@@ -514,12 +531,42 @@ impl NetworkNamespace {
                 }
             }
         }
-        let mut packets = Vec::new();
-        while packets.len() < POLL_BATCH {
+        // Direct delivery can itself generate ACKs or resets. Charge each
+        // emitted packet, including those replies, against the same budget.
+        let mut local = Vec::new();
+        let mut outbound = Vec::new();
+        let mut emitted = 0;
+        while emitted < POLL_BATCH {
             let Some(packet) = e.stack.pop_packet() else {
                 break;
             };
-            packets.push(packet);
+            emitted += 1;
+            let Some((src, dst, offset, proto, fragment)) = endpoints(&packet) else {
+                continue;
+            };
+            if !self.control.owns(dst) {
+                outbound.push((src, dst, packet));
+                continue;
+            }
+            e.local_bytes = e.local_bytes.saturating_add(packet.len() as u64);
+            e.local_packets = e.local_packets.saturating_add(1);
+            // UDP needs its bind bucket, which precedes the shard lock. Raw
+            // observers and fragments must also pass through normal fan-out.
+            if proto == 6
+                && !fragment
+                && src.is_loopback()
+                && dst.is_loopback()
+                && self.raw_listeners[6].load(Ordering::Acquire) == 0
+                && let Some(ports) = packet.get(offset..offset + 4)
+                && self.tcp_owner(
+                    SocketAddr::new(dst, u16::from_be_bytes([ports[2], ports[3]])),
+                    SocketAddr::new(src, u16::from_be_bytes([ports[0], ports[1]])),
+                ) == index
+            {
+                let _ = e.stack.ingress_on(InterfaceId::LOOPBACK.get(), &packet);
+            } else {
+                local.push(packet);
+            }
         }
         while let Some((token, completion)) = e.stack.pop_completion() {
             let result = completion
@@ -536,30 +583,29 @@ impl NetworkNamespace {
             }
         }
         let next = e.stack.next_deadline();
-        let more = pending || packets.len() == POLL_BATCH;
+        let more = pending || emitted == POLL_BATCH;
         drop(e);
         if more {
             schedule(index);
         }
-        if !packets.is_empty() {
+        for packet in local {
+            self.receive(InterfaceId::LOOPBACK, Cow::Owned(packet));
+        }
+        if !outbound.is_empty() {
             let mut svc = self.service.lock();
-            for p in packets {
-                let Some((src, dst, ..)) = endpoints(&p) else {
-                    continue;
-                };
-                if self.control.owns(dst) {
-                    svc.router.account_local(p.len());
-                    self.receive(InterfaceId::LOOPBACK, &p);
-                } else if let Some(route) = self
+            for (src, dst, packet) in outbound {
+                if let Some(route) = self
                     .control
                     .routes
                     .read()
                     .select_route_for_source(&dst, &src)
                 {
-                    svc.router.enqueue_on_device(route.dev, route.next_hop, p);
+                    svc.router
+                        .enqueue_on_device(route.dev, route.next_hop, packet);
                 }
             }
             svc.router.flush(now);
+            drop(svc);
             if index != 0 {
                 request_poll();
             }
@@ -579,6 +625,18 @@ impl NetworkNamespace {
     /// Returns per-interface RX/TX byte and packet counters for `/proc/net/dev`.
     pub fn net_dev_stats(&self) -> Vec<NetDevStats> {
         let mut stats = self.service.lock().net_dev_stats();
+        if let Some(lo) = stats
+            .iter_mut()
+            .find(|dev| dev.interface_id == InterfaceId::LOOPBACK)
+        {
+            for shard in &self.shards {
+                let engine = shard.lock();
+                lo.tx_bytes = lo.tx_bytes.saturating_add(engine.local_bytes);
+                lo.rx_bytes = lo.rx_bytes.saturating_add(engine.local_bytes);
+                lo.tx_packets = lo.tx_packets.saturating_add(engine.local_packets);
+                lo.rx_packets = lo.rx_packets.saturating_add(engine.local_packets);
+            }
+        }
         for ingress in &self.ingress {
             let queue = ingress.lock();
             for dev in &mut stats {

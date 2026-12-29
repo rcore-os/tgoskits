@@ -313,14 +313,6 @@ impl Router {
         }
         true
     }
-    pub fn account_local(&mut self, len: usize) {
-        if let Some(Some(d)) = self.devices.first_mut() {
-            d.stats.tx_bytes += len as u64;
-            d.stats.rx_bytes += len as u64;
-            d.stats.tx_packets += 1;
-            d.stats.rx_packets += 1;
-        }
-    }
     pub fn deadline(&self) -> Option<u64> {
         self.devices
             .iter()

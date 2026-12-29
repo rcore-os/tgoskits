@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "control.h"
+#include "../../include/cmsg_next.h"
 
 struct response {
     struct nlmsghdr h;
@@ -52,7 +53,7 @@ static void metadata(int fd, char *boundary)
     validate(&r, n, 70);
     CHECK(sender.nl_family == AF_NETLINK && !sender.nl_pid && !sender.nl_groups);
     int seen = 0;
-    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = next_control(&m, c)) {
         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS) {
             struct ucred cred;
             CHECK(c->cmsg_len == CMSG_LEN(sizeof(cred)));
