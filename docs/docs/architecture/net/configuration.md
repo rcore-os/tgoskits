@@ -9,7 +9,9 @@ sidebar_label: "配置参考"
 
 ## 1. 配置边界
 
-`ax-net/src/lib.rs` 的 `Config::default` 设定 MTU 为 1500、套接字数为 4096、队列容量为 1024、重组项数为 32。运行时的 `namespace::stack` 另传种子并初始化时间。
+`ax-net/src/lib.rs` 的 `Config::default` 设定 MTU 为 1500、套接字数为 4096、队列容量为 1024、重组项数为 32。独立运行时，回环路径初始沿用配置的 MTU。TGOSKits 的 `namespace::stack` 另传种子、初始化时间，并按照 [Linux 回环设备的默认值](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/loopback.c#L205) 将每个网络空间的 `lo` 设为 65536 字节。
+
+通过 `SIOCSIFMTU` 或路由 Netlink 修改回环 MTU 时，运行时会更新本空间各分片，清掉旧的回环路径缓存，在上限降低时重新划分 TCP 在途数据的分段。已连接的 UDP 套接字通过 `IP_MTU` 读取当前上限。回环设备支持 68 至 65536 字节，TUN 和 TAP 的队列仍受 1500 字节帧缓冲区限制。IPv4 报文还受 16 位总长度字段限制。
 
 ### 1.1 功能选择
 
