@@ -519,7 +519,10 @@ impl Stack {
                         if !s.opts.nodelay && left < t.mss && used != 0 && !s.write_closed {
                             return;
                         }
-                        (PSH | ACK, left.min(t.mss).min(room))
+                        // PSH marks the end of queued data. A push on every
+                        // MSS would prevent the NIC from segmenting a burst.
+                        let len = left.min(t.mss).min(room);
+                        (if len == left { PSH | ACK } else { ACK }, len)
                     }
                 }
                 _ => return,
