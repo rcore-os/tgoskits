@@ -83,11 +83,11 @@ impl PicChip {
         }
     }
 
-    fn read_command(&self) -> u8 {
+    fn read_command(&self, cascade_request: u8) -> u8 {
         if self.read_isr {
             self.in_service
         } else {
-            self.request
+            self.request | cascade_request
         }
     }
 
@@ -95,8 +95,8 @@ impl PicChip {
         self.request |= 1 << irq;
     }
 
-    fn pending_irq(&self) -> Option<u8> {
-        let irq = highest_priority(self.request & !self.mask)?;
+    fn pending_irq(&self, cascade_request: u8) -> Option<u8> {
+        let irq = highest_priority((self.request | cascade_request) & !self.mask)?;
         let Some(in_service) = highest_priority(self.in_service) else {
             return Some(irq);
         };
@@ -105,10 +105,14 @@ impl PicChip {
 
     fn acknowledge(&mut self, irq: u8) -> u8 {
         self.request &= !(1 << irq);
+        self.begin_service(irq);
+        self.vector_base.wrapping_add(irq)
+    }
+
+    fn begin_service(&mut self, irq: u8) {
         if !self.auto_eoi {
             self.in_service |= 1 << irq;
         }
-        self.vector_base.wrapping_add(irq)
     }
 }
 
@@ -121,7 +125,8 @@ fn highest_priority(bits: u8) -> Option<u8> {
 ///
 /// This type deliberately has no synchronization primitive.  A single owner
 /// must apply a guest register write, source pulse, claim and EOI as one
-/// transaction through `&mut self`.
+/// transaction through `&mut self`. The master reads and arbitrates the
+/// cascade as a live input from the slave, alongside its own latched edges.
 pub struct PicCore {
     master: PicChip,
     slave: PicChip,
@@ -135,12 +140,15 @@ impl PicCore {
         }
     }
 
+    fn cascade_request(slave_irq: Option<u8>) -> u8 {
+        u8::from(slave_irq.is_some()) << CASCADE_IRQ
+    }
+
     fn claim_irq(&mut self, irq: u8) -> Option<PicInterruptClaim> {
         if irq < 8 {
             self.master.pulse(irq);
         } else if irq < 16 {
             self.slave.pulse(irq - 8);
-            self.master.pulse(CASCADE_IRQ);
         } else {
             return None;
         }
@@ -148,34 +156,26 @@ impl PicCore {
     }
 
     fn claim_pending_interrupt(&mut self) -> Option<PicInterruptClaim> {
-        let master_irq = self.master.pending_irq()?;
-        if master_irq != CASCADE_IRQ {
-            let master_in_service = !self.master.auto_eoi;
+        let slave_irq = self.slave.pending_irq(0);
+        let master_irq = self.master.pending_irq(Self::cascade_request(slave_irq))?;
+        let master_in_service = !self.master.auto_eoi;
+        if let (CASCADE_IRQ, Some(slave_irq)) = (master_irq, slave_irq) {
+            let slave_in_service = !self.slave.auto_eoi;
+            // Acknowledging the cascade leaves any direct master IRQ2 edge latched.
+            self.master.begin_service(CASCADE_IRQ);
             return Some(PicInterruptClaim {
-                vector: self.master.acknowledge(master_irq),
-                irq: master_irq,
+                vector: self.slave.acknowledge(slave_irq),
+                irq: slave_irq + 8,
                 master_in_service,
-                slave_in_service: false,
+                slave_in_service,
             });
         }
 
-        let Some(slave_irq) = self.slave.pending_irq() else {
-            let master_in_service = !self.master.auto_eoi;
-            return Some(PicInterruptClaim {
-                vector: self.master.acknowledge(master_irq),
-                irq: master_irq,
-                master_in_service,
-                slave_in_service: false,
-            });
-        };
-        let master_in_service = !self.master.auto_eoi;
-        let slave_in_service = !self.slave.auto_eoi;
-        self.master.acknowledge(master_irq);
         Some(PicInterruptClaim {
-            vector: self.slave.acknowledge(slave_irq),
-            irq: slave_irq + 8,
+            vector: self.master.acknowledge(master_irq),
+            irq: master_irq,
             master_in_service,
-            slave_in_service,
+            slave_in_service: false,
         })
     }
 
@@ -190,7 +190,6 @@ impl PicCore {
 
         let slave_irq = claim.irq - 8;
         self.slave.pulse(slave_irq);
-        self.master.pulse(CASCADE_IRQ);
         if claim.slave_in_service {
             self.slave.in_service &= !(1 << slave_irq);
         }
@@ -276,9 +275,11 @@ impl EmulatedPic {
         }
         let state = self.state.lock_irqsave();
         let value = match port.number() {
-            MASTER_COMMAND => state.master.read_command(),
+            MASTER_COMMAND => state
+                .master
+                .read_command(PicCore::cascade_request(state.slave.pending_irq(0))),
             MASTER_DATA => state.master.mask,
-            SLAVE_COMMAND => state.slave.read_command(),
+            SLAVE_COMMAND => state.slave.read_command(0),
             SLAVE_DATA => state.slave.mask,
             _ => return Err(X86VlapicError::Unsupported),
         };
@@ -320,6 +321,87 @@ mod tests {
     fn write(pic: &EmulatedPic, port: u16, value: u8) {
         pic.handle_write(X86Port::new(port), X86AccessWidth::Byte, value as usize)
             .unwrap();
+    }
+
+    fn read(pic: &EmulatedPic, port: u16) -> u8 {
+        pic.handle_read(X86Port::new(port), X86AccessWidth::Byte)
+            .unwrap() as u8
+    }
+
+    #[test]
+    fn masked_slave_edge_waits_for_unmask_without_claiming_master_irq2() {
+        let pic = EmulatedPic::new();
+        write(&pic, MASTER_DATA, 0xfb);
+
+        assert_eq!(pic.pulse_irq(10), None);
+        assert_eq!(read(&pic, MASTER_COMMAND), 0);
+        assert_eq!(read(&pic, SLAVE_COMMAND), 1 << 2);
+        write(&pic, MASTER_COMMAND, 0x0b);
+        assert_eq!(read(&pic, MASTER_COMMAND), 0);
+
+        write(&pic, SLAVE_DATA, 0xfb);
+        assert_eq!(pic.next_interrupt(), Some(0x72));
+        assert_eq!(read(&pic, MASTER_COMMAND), 1 << CASCADE_IRQ);
+        assert_eq!(pic.next_interrupt(), None);
+
+        write(&pic, SLAVE_COMMAND, 0x20);
+        write(&pic, MASTER_COMMAND, 0x20);
+        assert_eq!(pic.next_interrupt(), None);
+        assert_eq!(read(&pic, MASTER_COMMAND), 0);
+        assert_eq!(read(&pic, SLAVE_COMMAND), 0);
+    }
+
+    #[test]
+    fn slave_cascade_rechecks_pending_edges_after_mask_changes_and_eois() {
+        let pic = EmulatedPic::new();
+        write(&pic, SLAVE_DATA, 0xf7);
+
+        assert_eq!(pic.pulse_irq(10), None);
+        assert_eq!(pic.pulse_irq(11), None);
+        assert_eq!(read(&pic, SLAVE_COMMAND), (1 << 2) | (1 << 3));
+        assert_eq!(read(&pic, MASTER_COMMAND), 1 << CASCADE_IRQ);
+        write(&pic, SLAVE_DATA, 0xff);
+        assert_eq!(read(&pic, MASTER_COMMAND), 0);
+        write(&pic, MASTER_DATA, 0xfb);
+        assert_eq!(pic.next_interrupt(), None);
+        write(&pic, SLAVE_DATA, 0xf7);
+        assert_eq!(pic.next_interrupt(), Some(0x73));
+
+        assert_eq!(pic.pulse_irq(12), None);
+        write(&pic, SLAVE_DATA, 0xe7);
+        write(&pic, MASTER_COMMAND, 0x20);
+        assert_eq!(pic.next_interrupt(), None);
+        assert_eq!(read(&pic, SLAVE_COMMAND), (1 << 2) | (1 << 4));
+        write(&pic, SLAVE_COMMAND, 0x20);
+        assert_eq!(pic.next_interrupt(), Some(0x74));
+        write(&pic, SLAVE_COMMAND, 0x20);
+        write(&pic, MASTER_COMMAND, 0x20);
+        assert_eq!(pic.next_interrupt(), None);
+
+        write(&pic, SLAVE_DATA, 0xe3);
+        assert_eq!(pic.next_interrupt(), Some(0x72));
+        write(&pic, SLAVE_COMMAND, 0x20);
+        write(&pic, MASTER_COMMAND, 0x20);
+        assert_eq!(pic.next_interrupt(), None);
+    }
+
+    #[test]
+    fn restoring_a_slave_claim_preserves_a_direct_irq2_edge() {
+        let pic = EmulatedPic::new();
+        write(&pic, SLAVE_DATA, 0xfb);
+        assert_eq!(pic.pulse_irq(10), None);
+        assert_eq!(pic.pulse_irq(2), None);
+        write(&pic, MASTER_DATA, 0xfb);
+
+        let claim = pic.claim_pending_interrupt().unwrap();
+        assert_eq!(claim.vector(), 0x72);
+        pic.restore_interrupt(claim);
+        assert_eq!(pic.next_interrupt(), Some(0x72));
+        write(&pic, SLAVE_COMMAND, 0x20);
+        write(&pic, MASTER_COMMAND, 0x20);
+        assert_eq!(pic.next_interrupt(), Some(0x0a));
+        write(&pic, MASTER_COMMAND, 0x20);
+        assert_eq!(pic.next_interrupt(), None);
     }
 
     #[test]
