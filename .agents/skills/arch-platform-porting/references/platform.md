@@ -1,5 +1,19 @@
 当前 Axvisor LoongArch QEMU 使用动态统一可扩展固件接口平台路径。宿主 Axvisor 通过 LoongArch 开放虚拟机固件启动；Linux 客户机通过客户机统一可扩展固件接口启动，内核与根文件系统来自 Axvisor 运行时根文件系统，构建时保存本地开放虚拟机固件。
 
+## 平台工程与内核边界
+
+迁移前先确定最终二进制的所有者。三个官方动态入口位于 `platforms/axplat-dyn/bin/{arceos,starry,axvisor}`，依赖内核库和 `axplat-dyn`。新增板卡可直接使用内核重新导出的平台契约。先阅读[平台契约](../../../../docs/docs/architecture/platform/contract.md)，检查 `PrimaryBoot`、`SecondaryBoot` 的唯一交接条件，以及每个 `trait-ffi` 符号只有一个提供者。
+
+先核对最终程序 `#[platform::export] impl platform::Platform for Machine` 选择的各项实现，再核对 `Kernel::<Machine>` 消费的启动凭证。实现板级接口的普通 `impl` 不能同时再导出同一份 `trait-ffi` 符号。`platforms/axplat-dyn/src/boot/mod.rs` 绑定处理器入口并向内核交接，`boot/resources.rs` 实现 `BootIf`，负责发布启动参数、设备树和初始内存文件系统资源。最终程序从各自的 `bin` 目录构建，板卡运行配置在 `platforms/axplat-dyn/boards/`，ArceOS 的 C 静态库适配在 `platforms/axplat-dyn/adapters/arceos-c/`。
+
+`platforms/axplat-dyn/bin/arceos` 仅装配 Hello World，不在这里添加其他应用的选择逻辑。其他内置 Rust 应用共用 `apps/arceos/runner`。排查构建或独立导出时，核对 `--package` 指定的应用、实际链接的入口和按应用名保存的镜像，不能用 Hello World 的输出证明其他应用已启动。
+
+仓库外的 Axvisor 后端通过 `axvisor` 的 `runtime` 功能使用 `axvisor::Kernel::<Machine>::new(boot).run(application)`，并在运行时入口初始化 `GuestBackend` 后调用 `backend::boot_guests`。客户机目录和启动筛选由 Axvisor 负责，设备和虚拟处理器由后端负责。多核平台启用 `smp` 并调用 `Kernel::<Machine>::start_secondary(boot)`。目标支持仓库的标准库兼容层时，可启用 `std-compat` 并调用 `Kernel::<Machine>::new(boot).run_rust_main()`。内置后端由官方平台选择 `axvm` 功能。
+
+- 处理器指令放在 `ax-cpu` 或外部后端。官方 `axplat-arch` 实现公共硬件契约。固定板卡不得被迫链接设备树、ACPI、驱动发现或虚拟化后端。
+- 公共中断与处理器间调用归 `ax-irq`，时间换算归 `ax-time`，地址转换缓存同步归 `ax-mm`。平台提供底层操作，内核选择启动策略，公共运行时在调度器建立后才开始设备发现。
+- 验证应先看最终镜像的功能和实际链接，再核对早期控制台、任务切换、定时器唤醒和从核上线。外部接口的编译验证不能替代用户进程或客户机启动。独立导出方法见[验证与调试](../../../../docs/docs/architecture/platform/testing.md)。
+
 ## 初步检查
 
 Starry 四架构 PID 1 测试由 `host-initramfs.toml` 的 `init_project` 安装静态 `/init`，AArch64、RISC-V 使用直接启动，x86_64、LoongArch64 使用 UEFI。RISC-V 的标准和串口配置共享带 VirtIO 块驱动的内核，启动阶段保留 Info 级设备注册日志。Starry 进入用户态前处理 `--` 之前的 `quiet`，将后续日志上限降至 Warn，不能以该选项替代串口注册和中断断言。
@@ -12,7 +26,7 @@ Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 
 1. 确定变化层：目标规格、axbuild、测试套件配置、someboot、axcpu、axplat-dyn 或 somehal、设备驱动或操作系统配置。
 2. 先检查最接近且已工作的体系结构。动态统一可扩展固件接口路径优先与 x86_64 比较，不要直接创造新行为。
 3. 从 QEMU 参数一直追踪到内核入口的完整启动契约。固件、目标二进制接口、加载器和运行时平台不一致时，只改 QEMU 配置不能解决问题。
-4. ArceOS、StarryOS 和 Axvisor 优先使用 `cargo xtask`。特殊 QEMU 或容器环境必须用原生命令时，先检查 `xtask` 路径并保持参数一致。
+4. ArceOS、Starry 和 Axvisor 优先使用 `cargo xtask`。特殊 QEMU 或容器环境必须用原生命令时，先检查 `xtask` 路径并保持参数一致。
 5. 最终补丁不得留下临时调试标记，除非用户明确要求保留。
 6. 修改 axloader UEFI 网络发现、HTTP 启动或 QEMU smoke 时，按 `references/boot-debugging.md` 的“axloader UEFI 网络启动”检查唯一 v7 门禁、设备本地 `TargetSpec` 的 EFI 入口、同网卡协议束、串口边界、公告注入和交接前资源释放。主机不选择架构或入口，传输 ELF 必须保留符号表；`202` 不能代替目标内核输出。
 
@@ -24,7 +38,7 @@ AArch64 客户机请求固件服务时，PSCI 生命周期由虚拟机处理。�
 
 `/reserved-memory` 只描述客户机内存，不能据 DTB 自动追加宿主身份映射。预检只检查格式，最终输出时以实际分配的 GPA 区间并集为准。静态节点的任意一段未被完整覆盖就移除整个节点，仍有启用设备引用时拒绝启动。动态保留区由客户机自行分配。格式错误和地址溢出继续报错。引用导入、依赖发现和禁用检查共用 `references::reference_offsets()`；specifier 参数不参与设备匹配，有 MMIO 的依赖需要显式选择。`devices.disabled` 同时约束提供与派生 DTB、物理资源和最终输出，启用消费者引用显式禁用 provider 或设备模型重建禁用路径时应失败。固件已有的 inactive graph endpoint 可保留身份，但不分配其 MMIO/IRQ。 机器中断 provider 由 `interrupt::is_machine_interrupt_provider()` 按受支持的完整 compatible 判断，不能按节点名前缀或子串扩大机器豁免。依赖闭包按绑定保留 regulator 状态和 OPP 条目，并解析 `required-opps`；不能盲目保留所有后代，描述性子节点涉及 MMIO/IRQ 时仍需显式授权。
 
-RISC-V 直通由 `GuestFdtPolicy` 要求宿主设备树确认物理资源。`resolve_passthrough()` 使用相同的设备选择结果核对中断源、寄存器和 PCI 窗口，拒绝部分重叠的总线翻译。APLIC 的触发方式来自宿主，客户机 PLIC 只声明来源号。先用 `cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough` 核对磁盘读写、中断计数和关机后的资源保留，再按 [K3 板测说明](../../../../test-suit/axvisor/board/bananapi-k3/README.md) 核对 GMAC、UFS 和跨 VM 占用冲突。客户机停止不能证明设备 DMA 已停稳，缺少回收证明时必须保留内存和设备租约。
+RISC-V 直通由 `GuestFdtPolicy` 要求宿主设备树确认物理资源。`resolve_passthrough()` 使用相同的设备选择结果核对中断源、寄存器和 PCI 窗口，拒绝部分重叠的总线翻译。APLIC 的触发方式来自宿主，客户机 PLIC 只声明来源号。先用 `cargo xtask axvisor test qemu --arch riscv64 --test-case qemu/riscv64/aplic-passthrough,qemu/riscv64/plic-passthrough` 核对磁盘读写、中断计数和关机后的资源保留，再按 [K3 板测说明](../../../../tests/system/axvisor/board/bananapi-k3/README.md) 核对 GMAC、UFS 和跨 VM 占用冲突。客户机停止不能证明设备 DMA 已停稳，缺少回收证明时必须保留内存和设备租约。
 
 ## 对称多处理前的运行时控制台
 
@@ -39,7 +53,7 @@ AArch64 的宿主驱动可能在应用入口前申请非缓存描述符。核对
 - 中断处理和多任务调度是强制运行时能力。先初始化调度器与中断框架，探测串口，创建按所有者处理器亲和的串口工作任务，尝试完成公共运行时控制台移交，再释放任何次处理器。不得增加独立 `serial` 或 `runtime-console` 功能。探测后全部运行时保持休眠；可以注册禁用的控制器中断，但选中或显式打开串口前不得屏蔽、复位或重新配置硬件。
 - 没有匹配的运行时串口时，底层硬件抽象层控制台继续独占，并通过同一任务控制台能力输出。只有底层控制台具备中断时才能提供任务输入：公共层在硬中断中把接收数据排入有界队列并唤醒 `WaitQueue`。没有控制台中断时，`take_input` 返回不支持，消费者关闭交互入口；禁止通过 `yield_now` 轮询伪造可休眠能力，也禁止用亲和性保留一个处理器。底层任务写入先取得可休眠任务锁，再取得中断安全硬件锁；早期次处理器和硬中断日志没有有效当前任务，只能非阻塞尝试硬件锁。一旦选中运行时进入 `Preparing`，任何失败都进入封闭状态；成功提交后，对称多处理代码不得退回早期串口。
 - 固件选中的硬件 `DeviceId` 必须精确匹配。只有 `NotSpecified` 可以退回通用 Linux `ttyS0` 编号。`Preparing` 前找不到匹配项时保留底层所有者，不得猜测其他运行时串口；移交已经开始后才采用失败封闭。
-- `begin -> adopt -> commit` 和失败封闭策略归 `ax-runtime::console` 所有。固件选中的控制台已经运行，应接管线路、波特率、先进先出缓冲区和启用状态，不调用普通串口 `startup()`。只屏蔽设备本地来源，启用预注册中断动作，再发布路由。这样可避免以循环次数计数的忙等待在 QEMU 与高速实体处理器上产生不同实际时长。非控制台串口仍按显式打开生命周期正常启动和配置。ArceOS、StarryOS 与 Axvisor 适配层不得保存第二套控制台选择或移交状态。
+- `begin -> adopt -> commit` 和失败封闭策略归 `ax-runtime::console` 所有。固件选中的控制台已经运行，应接管线路、波特率、先进先出缓冲区和启用状态，不调用普通串口 `startup()`。只屏蔽设备本地来源，启用预注册中断动作，再发布路由。这样可避免以循环次数计数的忙等待在 QEMU 与高速实体处理器上产生不同实际时长。非控制台串口仍按显式打开生命周期正常启动和配置。ArceOS、Starry 与 Axvisor 适配层不得保存第二套控制台选择或移交状态。
 - x86 固定 COM1 回退属于 `ax-driver` 的 NS16550 ACPI 探测：先匹配 `PNP0500` 或 `PNP0501` 命名空间设备，成功后由 rdrive 的同模型去重阻止后续根回调；没有 AML 命名空间设备时，再由空标识列表的 ACPI 根回调注册固定 PIO `0x3f8`、时钟 `1_843_200 Hz` 和实例 0，并把该资源关联到生成的 `DeviceId`，使 SPCR 仍能精确选择。`ax-driver` 不得依赖 someboot，`axplat-dyn` 不登记串口模型。不得通过 IIR 等带设备语义的寄存器重新猜测硬件是否存在；ISA IRQ4 无 MADT Interrupt Source Override 时使用 GSI4、高电平、边沿触发，存在 override 时采用其完整路由，并要求最终 GSI 由 IOAPIC 覆盖。
 - 次处理器安装逐处理器区域后、发布当前任务前，可以发布完整启动日志记录。此时只入队，不唤醒所有者工作任务；只有该处理器的调度器、中断和处理器间中断路径就绪后，才发布明确日志唤醒就绪状态。后续调度器就绪记录发送合并门铃通知，把早期记录作为同一流排空。
 - 每个串口驱动的有界中断处理自行决定接收端是否需要延后重新使能。批次未完成、溢出、耗尽中断预算或运行时环溢出时保留明确重新使能；来源已完全排空时保持接收中断使能，不能在任务上下文运行前无条件屏蔽小型先进先出缓冲区。延后重新使能立即发现硬件可读而中断样本为空时，通过直接端口路径排空。

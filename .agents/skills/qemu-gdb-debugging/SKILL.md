@@ -1,6 +1,6 @@
 ---
 name: qemu-gdb-debugging
-description: 使用 QEMU gdbstub 和 GDB/codelldb 调试 TGOSKits、ArceOS、StarryOS 与 Axvisor 内核，定位动态装载地址、映射源码、设置断点和单步执行，并用 Python 自动化采样调用链与慢路径。
+description: 使用 QEMU gdbstub 和 GDB/codelldb 调试 TGOSKits、ArceOS、Starry 与 Axvisor 内核，定位动态装载地址、映射源码、设置断点和单步执行，并用 Python 自动化采样调用链与慢路径。
 ---
 
 # QEMU/GDB 内核调试
@@ -33,7 +33,7 @@ description: 使用 QEMU gdbstub 和 GDB/codelldb 调试 TGOSKits、ArceOS、Sta
 
 ```bash
 python3 .agents/skills/qemu-gdb-debugging/scripts/locate_kernel.py \
-  --elf target/x86_64-unknown-none/release/starryos \
+  --elf target/x86_64-unknown-none/release/starry \
   --symbol 'starry_kernel::syscall::time::sys_clock_gettime' \
   --runtime-pc "$RUNTIME_PC"
 ```

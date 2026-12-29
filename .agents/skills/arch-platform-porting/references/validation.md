@@ -12,7 +12,7 @@ cargo xtask axvisor test qemu --list --arch <arch>
 cargo xtask axvisor test qemu --arch loongarch64 --test-case qemu/loongarch64/smoke
 ```
 
-`ktest qemu --arch <arch>` 的目标声明由 [discovery.rs](../../../../scripts/axbuild/src/test/ktest/discovery.rs) 中的 `axtest_metadata()` 解析：优先使用 `[package.metadata.axtest].target_triples`，仅缺省时回退到 `[package.metadata.docs.rs].targets`。两者都缺省时默认 x86_64；有待执行测试的软件包，其已声明集合由 [plan.rs](../../../../scripts/axbuild/src/test/ktest/plan.rs) 中的 `supported_targets()` 筛选、排序和去重，空集合或过滤后没有受支持裸机目标会报错，不回退到默认架构。
+`ktest qemu --arch <arch>` 的目标声明由 [discovery.rs](../../../../tools/axbuild/src/test/ktest/discovery.rs) 中的 `axtest_metadata()` 解析：优先使用 `[package.metadata.axtest].target_triples`，仅缺省时回退到 `[package.metadata.docs.rs].targets`。两者都缺省时默认 x86_64；有待执行测试的软件包，其已声明集合由 [plan.rs](../../../../tools/axbuild/src/test/ktest/plan.rs) 中的 `supported_targets()` 筛选、排序和去重，空集合或过滤后没有受支持裸机目标会报错，不回退到默认架构。
 
 `[package.metadata.axtest] runtime = "board"` 的软件包不加入隐式 QEMU 计划，显式选中该软件包时会要求使用 `ktest board`。`[package.metadata.axtest.targets.<test>].board_only` 按 Cargo 测试名标记仅板卡目标，不是架构支持列表；默认 QEMU 不选中它，显式选中该测试时会给出同样提示。同一体系结构中选中的 ArceOS 内核测试软件包可放在一次串行 `ktest` 调用中；它不能替代受影响的 ArceOS Rust 与 C 测试套件用例。
 
@@ -40,7 +40,7 @@ Axvisor 的虚拟 Q35 根桥只注册一个 ECAM 窗口。核对 OVMF 的 `PcdPc
 
 Axvisor x86 固件即使没有 TPM 也会探测 TIS 寄存器。核对 `plan_devices` 只为固件 TPM 窗口 `0xfed40000..0xfed50000` 和独立的 AMD FCH 窗口注册 `X86UnassignedMmioDevice`，读取返回全一，写入忽略。不得把探测地址直通给客户机或在 ACPI 中声明实际不存在的 TPM。分别用 VMX 和 SVM 的 `ovmf-acpi` 验证固件进入客户机。
 
-Axvisor x86 默认 Linux 客户机由 `os/axvisor/configs/vms/qemu/x86_64/linux-smp1.toml` 和 Web API 的 `FORM_CMDLINE_DEFAULT` 提供启动参数。不要预设 `tsc=unstable`：Linux v7.1 的 `arch/x86/kernel/tsc.c::tsc_setup()` 会因此主动停用 TSC，退到 `drivers/clocksource/acpi_pm.c::read_pmtmr()` 的 PIO 读时钟；嵌套虚拟化中每次读取都会进入设备模拟，可能导致启动阶段超时。保留 Linux 自身的校准和不稳定检测，不用 `tsc=reliable` 强行跳过检测。修改两处默认值时，复用 `web-ui-vmx` 的真实 Linux 时钟源、命令交互、删除与重建检查，并在可用的 AMD 运行器上核验共享客户机基线；不能通过增加 `GUEST_BOOT_DEADLINE` 掩盖时钟开销。
+Axvisor x86 默认 Linux 客户机由 `platforms/axplat-dyn/boards/qemu-x86_64/axvisor/guests/linux-smp1.toml` 和 Web API 的 `FORM_CMDLINE_DEFAULT` 提供启动参数。不要预设 `tsc=unstable`：Linux v7.1 的 `arch/x86/kernel/tsc.c::tsc_setup()` 会因此主动停用 TSC，退到 `drivers/clocksource/acpi_pm.c::read_pmtmr()` 的 PIO 读时钟；嵌套虚拟化中每次读取都会进入设备模拟，可能导致启动阶段超时。保留 Linux 自身的校准和不稳定检测，不用 `tsc=reliable` 强行跳过检测。修改两处默认值时，复用 `web-ui-vmx` 的真实 Linux 时钟源、命令交互、删除与重建检查，并在可用的 AMD 运行器上核验共享客户机基线；不能通过增加 `GUEST_BOOT_DEADLINE` 掩盖时钟开销。
 
 Build Config 需要在 axbuild 默认参数上追加 CPU 或代码生成选项时，使用根级 `CommonConfig.rustflags` 数组，不通过 `[env] RUSTFLAGS` 整体替换来源；后者会遮蔽自动栈保护及 `DWARF`/`BACKTRACE` 参数。核对真实 rustc argv 与 ELF，而不只检查导出的 TOML。提取 ELF section 时为 `llvm-objcopy --dump-section` 显式指定独立输出 ELF，并核对输入摘要不变，避免取证过程重写原产物。
 
@@ -54,7 +54,7 @@ Build Config 需要在 axbuild 默认参数上追加 CPU 或代码生成选项�
 7. RISC-V 平台级中断控制器平台在启用 `sie.SEXT` 前取得全部监管者上下文所有权：清除固件或启动加载器遗留来源启用位、初始化阈值，并维护软件“来源已启用”状态，不从非零优先级推断。中断框架可以在动作禁用时设置亲和性，但亲和性变化不得提前启用来源。
 8. 可行时把根因转化为回归测试或定向 QEMU 用例。
 
-当前 `.vscode` 的 AArch64 调试路径按 axbuild 后端区分：ArceOS 与 Axvisor 的 `std` PIE ELF 位于 `target/aarch64-unknown-linux-musl/debug/`，StarryOS 的 bare ELF 位于 `target/aarch64-unknown-none-softfloat/debug/starryos`。Axvisor 调试固定使用 `--preset qemu-aarch64`（`vm_configs = []`）和 `os/axvisor/configs/qemu/qemu-aarch64.toml`，不依赖可变的默认文件或旧快照。
+当前 `.vscode` 的 AArch64 调试路径按 axbuild 后端区分：ArceOS 与 Axvisor 的 `std` PIE ELF 位于 `target/aarch64-unknown-linux-musl/debug/`，Starry 的 bare ELF 位于 `target/aarch64-unknown-none-softfloat/debug/starry`。Axvisor 调试固定使用 `--preset qemu-aarch64`（`vm_configs = []`）和 `platforms/axplat-dyn/boards/qemu-aarch64/axvisor/qemu-aarch64.toml`，不依赖可变的默认文件或旧快照。
 
 ## 常见失败信号
 

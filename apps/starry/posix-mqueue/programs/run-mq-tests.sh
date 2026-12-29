@@ -10,7 +10,7 @@
 # PTS_UNSUPPORTED=4, PTS_UNTESTED=5.
 #
 # Completeness gate (no-skip bar): the overlay ships exactly EXPECTED_OPENPOSIX
-# conformance cases and StarryOS is expected to run every one of them to a PASS.
+# conformance cases and Starry is expected to run every one of them to a PASS.
 # The suite is green ONLY when all EXPECTED_OPENPOSIX cases are present and pass,
 # with zero failures AND zero skips. PTS_FAIL/PTS_UNRESOLVED are failures (wrong
 # result / errored before a verdict). PTS_UNSUPPORTED/PTS_UNTESTED are counted as

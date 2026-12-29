@@ -1,17 +1,17 @@
 ---
 name: arch-platform-porting
-description: 为 ArceOS、StarryOS、Axvisor、someboot、动态统一可扩展固件接口平台启动、对称多处理启动、QEMU 启动配置、目标 JSON 文件、axbuild 体系结构映射、axcpu 陷阱与上下文代码、axplat-dyn、somehal，以及 LoongArch、x86、AArch64 或 RISC-V 平台调通工作新增、适配、调试或审查支持。
+description: 为 ArceOS、Starry、Axvisor、someboot、动态统一可扩展固件接口平台启动、对称多处理启动、QEMU 启动配置、目标 JSON 文件、axbuild 体系结构映射、axcpu 陷阱与上下文代码、axplat-dyn、somehal，以及 LoongArch、x86、AArch64 或 RISC-V 平台调通工作新增、适配、调试或审查支持。
 ---
 
 # 体系结构与平台移植
 
-新增或修复体系结构、把 QEMU 用例切换到动态统一可扩展固件接口平台启动、为 someboot 启用对称多处理、调试早期启动挂起，或在新体系结构与平台路径上验证 ArceOS、StarryOS 或 Axvisor 时使用本技能。
+新增或修复体系结构、把 QEMU 用例切换到动态统一可扩展固件接口平台启动、为 someboot 启用对称多处理、调试早期启动挂起，或在新体系结构与平台路径上验证 ArceOS、Starry 或 Axvisor 时使用本技能。
 
 ## 审查时按问题查阅
 
 从构建产物追到固件交接、启动核和次级核。区分静态声明与固件实际提供的数据，检查地址、结构长度、版本、拓扑、资源归属及失败后的状态。能用代码证据解释时直接判断。遇到不熟悉的概念、项目特有约束或不能排除的反例，只读相关章节。审查权限和验证方式由审查入口决定。
 
-- [初步检查、设备树身份与早期控制台](references/platform.md)
+- [平台装配与内核边界、设备树身份与早期控制台](references/platform.md)
 - [移植检查清单](references/porting.md)
 - [someboot、容量和多核启动](references/startup.md)
 - [验证层级与调试](references/validation.md)

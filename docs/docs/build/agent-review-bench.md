@@ -55,7 +55,7 @@ for revision in "$baseline" "$candidate"; do
 done
 ```
 
-`--skills-rev` 从指定提交同时取 `AGENTS.md`、`CLAUDE.md` 和 `.agents/skills/`，省略时使用当前工作树。两侧使用同一套指令，Claude Code 使用等价的 `.claude/skills/`。合成提交只保留中性说明，排除 `scripts/agent-review-bench/` 的题目、历史分析及答案。评审者通过 Codex 的 `$review-single-pr offline-benchmark` 或 Claude Code 的 `/review-single-pr offline-benchmark` 进入。
+`--skills-rev` 从指定提交同时取 `AGENTS.md`、`CLAUDE.md` 和 `.agents/skills/`，省略时使用当前工作树。两侧使用同一套指令，Claude Code 使用等价的 `.claude/skills/`。合成提交只保留中性说明，同时排除现行 `tools/agent-review-bench/` 和历史 `scripts/agent-review-bench/` 下的题目、历史分析及答案。评审者通过 Codex 的 `$review-single-pr offline-benchmark` 或 Claude Code 的 `/review-single-pr offline-benchmark` 进入。
 
 `AgentRunner` 每次启动评审都单独传入静态限制。Codex 在技能调用前收到这段要求，Claude Code 通过 `--append-system-prompt` 接收，斜杠命令仍是完整的单独参数。这条提示与仓库内的离线约定同时生效，包含分阶段、最终复核和修复对照。评审应读入口、配置和断言，明确哪些运行结果没有验证。提示词用于约束模型行为，不能代替进程隔离。需要强制限制可执行程序时，仍应在受限环境中运行客户端。
 
@@ -169,7 +169,7 @@ export AGENT_REVIEW_REV_CRATES="$(git -C "$AGENT_REVIEW_REF_CRATES" rev-parse HE
 
 ## 2. 新增题目
 
-每个用例放在 `scripts/agent-review-bench/cases/*.toml`，例如下列结构。
+每个用例放在 `tools/agent-review-bench/cases/*.toml`。`expected.path` 和行号对应历史 `head` 的实际变更，仓库后续迁移目录时不要改写它们。示例如下。
 
 ```toml
 id = "example-pr"
@@ -204,4 +204,4 @@ description = "Expected review finding"
 
 `telemetry` 记录客户端报告的输入、其中的缓存命中以及输出令牌。Codex 从成功的只读命令中提取显式路径，未观察到读取补丁时本题不计分并返回错误。命令中出现路径不能证明模型理解了内容，自动注入和间接读取也可能未被记录。Claude 的结构化结果没有逐条读取记录，缺失指标为 null。原始命令流只保留在临时目录。
 
-新增应用受理和中文总评分别按仓库内的 `scripts/agent-review-bench/app-admission.md` 与 `review-writing.md` 独立模拟。五天样本、去重理由及验收计划见同目录的 `review-study.md`，逐题结果见 `review-results.md`。
+新增应用受理和中文总评分别按仓库内的 `tools/agent-review-bench/app-admission.md` 与 `review-writing.md` 独立模拟。五天样本、去重理由及验收计划见同目录的 `review-study.md`，逐题结果见 `review-results.md` 和 `review-staged.md`。

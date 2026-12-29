@@ -1,4 +1,4 @@
-# GNU Make language feature carpet (self-contained, deterministic) for StarryOS.
+# GNU Make language feature carpet (self-contained, deterministic) for Starry.
 include config.mk
 NAMES   := gamma alpha beta delta
 SORTED  := $(sort $(NAMES))

@@ -7,7 +7,7 @@ TGOSKits 过去把 `ax-errno` 的 `AxError/AxResult` 同时当作组件错误、
 
 - 可复用库在错误发生时就丢失领域类型和 source，调用方只能重新猜测语义；
 - 组件反向依赖 OS 错误码，VFS、内存、任务、驱动等边界无法独立演进；
-- StarryOS 各调用链重复维护 `map_err`/mapper，容易让同一错误得到不同 errno。
+- Starry 各调用链重复维护 `map_err`/mapper，容易让同一错误得到不同 errno。
 
 本设计把错误所有权放回产生失败的领域，只在 ABI 或外部 trait 边界做转换。
 它是行为保持型架构重构：不得改变 syscall 的 errno 数值、检查顺序或错误优先级。
@@ -46,7 +46,7 @@ flowchart LR
     Kernel -->|"linux_errno()"| Abi
 ```
 
-依赖必须单向向上：领域库不知道 `StarryError` 和 Linux errno；StarryOS 可以依赖
+依赖必须单向向上：领域库不知道 `StarryError` 和 Linux errno；Starry 可以依赖
 领域库并决定 ABI 映射。外部 trait 要求另一种错误类型时，适配器位于 trait 实现侧，
 不能为了适配而让领域 crate 反向依赖上层。
 
@@ -61,7 +61,7 @@ flowchart LR
 | task / runtime | `TaskError`、`RuntimeError` |
 | ArceOS facade | `ApiError`、`PosixError`、`StdError` |
 | drivers | 各驱动自身 `Error`，例如 RGA、KPU、JPEG、JPU、TPU、ION、RKNPU |
-| StarryOS kernel | `StarryError` |
+| Starry kernel | `StarryError` |
 
 仓库不再包含 `components/axerrno`，workspace manifest 也不声明 `ax-errno`。无法在本次
 修改的 crates.io `kbpf-basic`、`kmod-loader` 和 `kapi` 仍可传递解析 crates.io 上的
