@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -36,15 +37,22 @@ struct io_event {
 
 enum {
     ROUNDS = 8,
+    WAITERS = 8,
     WAITER_EVENTS = 8,
     CTX_EVENTS = 32,
+    PROBE_BYTES = 4096,
 };
 
-static atomic_int waiter_entered;
-static atomic_int waiter_tid;
+struct waiter {
+    pthread_t thread;
+    atomic_int entered;
+    atomic_int tid;
+    long ret;
+    int err;
+};
+
+static struct waiter waiters[WAITERS];
 static aio_context_t waiter_ctx;
-static long waiter_ret;
-static int waiter_errno;
 
 static int task_is_blocked(int tid)
 {
@@ -82,14 +90,14 @@ static int wait_until_blocked(int tid)
 
 static void *waiter_thread(void *arg)
 {
-    (void)arg;
+    struct waiter *waiter = arg;
     struct io_event events[WAITER_EVENTS];
 
-    atomic_store(&waiter_tid, (int)syscall(SYS_gettid));
-    atomic_store(&waiter_entered, 1);
+    atomic_store(&waiter->tid, (int)syscall(SYS_gettid));
+    atomic_store(&waiter->entered, 1);
     errno = 0;
-    waiter_ret = syscall(SYS_io_getevents, waiter_ctx, 1, WAITER_EVENTS, events, NULL);
-    waiter_errno = errno;
+    waiter->ret = syscall(SYS_io_getevents, waiter_ctx, 1, WAITER_EVENTS, events, NULL);
+    waiter->err = errno;
     return NULL;
 }
 
@@ -103,34 +111,74 @@ int main(void)
         long ret = syscall(SYS_io_setup, CTX_EVENTS, &ctx);
         CHECK(ret == 0 && ctx != 0, "io_setup creates a context");
 
-        atomic_store(&waiter_entered, 0);
-        atomic_store(&waiter_tid, 0);
         waiter_ctx = ctx;
-        waiter_ret = -999;
-        waiter_errno = 0;
-
-        pthread_t thread;
-        int pr = pthread_create(&thread, NULL, waiter_thread, NULL);
-        CHECK(pr == 0, "create io_getevents waiter thread");
-
-        while (atomic_load(&waiter_entered) == 0) {
-            usleep(1000);
+        int created = 0;
+        for (int i = 0; i < WAITERS; i++) {
+            atomic_store(&waiters[i].entered, 0);
+            atomic_store(&waiters[i].tid, 0);
+            waiters[i].ret = -999;
+            waiters[i].err = 0;
+            if (pthread_create(&waiters[i].thread, NULL, waiter_thread, &waiters[i]) != 0)
+                break;
+            created++;
         }
-        /* Wait until the empty context has actually blocked the waiter.  It
-         * must already hold the context reference when io_destroy starts. */
-        CHECK(wait_until_blocked(atomic_load(&waiter_tid)),
-              "waiter is blocked in io_getevents before io_destroy");
+        CHECK(created == WAITERS, "create io_getevents waiter threads");
+
+        int all_blocked = created == WAITERS;
+        for (int i = 0; i < created; i++) {
+            while (atomic_load(&waiters[i].entered) == 0) {
+                usleep(1000);
+            }
+            /* Every waiter must already hold a context reference and be
+             * blocked in the kernel when io_destroy starts. Multiple waiters
+             * keep the old Arc-delayed mapping alive while we probe it. */
+            if (!wait_until_blocked(atomic_load(&waiters[i].tid)))
+                all_blocked = 0;
+        }
+        CHECK(all_blocked, "all waiters are blocked in io_getevents before io_destroy");
 
         errno = 0;
         long destroy_ret = syscall(SYS_io_destroy, ctx);
-        CHECK(destroy_ret == 0, "io_destroy succeeds while a waiter is blocked");
+        CHECK(destroy_ret == 0, "io_destroy succeeds while waiters are blocked");
 
-        pr = pthread_join(thread, NULL);
-        CHECK(pr == 0, "waiter thread completes after io_destroy");
+        /* The ring must already be gone when io_destroy returns. A mapping
+         * merely deferred to the last waiter's Arc would still be resident. */
+        unsigned char residency = 0;
+        errno = 0;
+        long map_probe = mincore((void *)ctx, PROBE_BYTES, &residency);
+        CHECK(map_probe == -1 && errno == ENOMEM,
+              "io_destroy returns only after unmapping the AIO ring");
 
-        errno = waiter_errno;
-        CHECK(waiter_ret == -1 && waiter_errno == EINVAL,
-              "blocked io_getevents returns EINVAL after io_destroy");
+        /* Reuse the old ring address while waiters still hold their Arc.
+         * No later kernel teardown may unmap this unrelated replacement. */
+        errno = 0;
+        volatile unsigned char *replacement = mmap((void *)ctx, PROBE_BYTES,
+                                                   PROT_READ | PROT_WRITE,
+                                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        int have_replacement = replacement == (void *)ctx;
+        CHECK(have_replacement, "reuse destroyed ring address for a new mapping");
+        const unsigned char pattern = 0xa5;
+        if (have_replacement)
+            *replacement = pattern;
+
+        int all_joined = 1;
+        int all_einval = 1;
+        for (int i = 0; i < created; i++) {
+            if (pthread_join(waiters[i].thread, NULL) != 0)
+                all_joined = 0;
+            if (waiters[i].ret != -1 || waiters[i].err != EINVAL)
+                all_einval = 0;
+        }
+        CHECK(all_joined, "all waiter threads complete after io_destroy");
+        CHECK(all_einval, "blocked io_getevents calls return EINVAL after io_destroy");
+
+        unsigned char replacement_residency = 0;
+        int replacement_alive = have_replacement
+            && mincore((void *)replacement, PROBE_BYTES, &replacement_residency) == 0;
+        CHECK(replacement_alive && *replacement == pattern,
+              "new mapping at the reused ring address survives waiter exit");
+        if (have_replacement)
+            munmap((void *)replacement, PROBE_BYTES);
 
         struct io_event events[WAITER_EVENTS];
         errno = 0;
