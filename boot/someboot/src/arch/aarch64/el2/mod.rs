@@ -3,15 +3,27 @@ use page_table_generic::VirtAddr;
 
 use crate::{arch::entry::el_entry, mem::PageTableInfo, timer::ArchTimerMode};
 
+fn halt_invalid_el() -> ! {
+    // SAFETY: masking local exception delivery before halting prevents
+    // taking faults with an uninitialized vector or wrong exception level.
+    unsafe { core::arch::asm!("msr daifset, #0xf", options(nostack)) };
+    loop {
+        aarch64_cpu::asm::wfi();
+    }
+}
+
 pub fn switch_to_elx() -> ! {
     unsafe extern "C" {
         fn __cpu0_stack_top();
     }
+    let current_el = ax_cpu::registers::current_exception_level();
+    if current_el < 2 {
+        halt_invalid_el();
+    }
     // SAFETY: assembly startup installed the dedicated boot stack; SP_EL0 has no owner.
     unsafe { ax_cpu::boot::select_privileged_stack() };
-    let current_el = ax_cpu::registers::current_exception_level();
     let timer_mode = ArchTimerMode::El2HypPhys;
-    if current_el >= 3 {
+    if current_el == 3 {
         // SAFETY: boot owns the destination stack and entry before translation
         // handoff, and transfers only the selected timer mode as an integer.
         unsafe {
@@ -26,10 +38,13 @@ pub fn switch_to_elx() -> ! {
 }
 
 pub fn switch_to_elx_secondary(cpu_meta_paddr: usize) -> ! {
+    let current_el = ax_cpu::registers::current_exception_level();
+    if current_el < 2 {
+        halt_invalid_el();
+    }
     // SAFETY: the secondary assembly entry selected its private boot stack.
     unsafe { ax_cpu::boot::select_privileged_stack() };
-    let current_el = ax_cpu::registers::current_exception_level();
-    if current_el >= 3 {
+    if current_el == 3 {
         // SAFETY: the primary published this live metadata before firmware
         // started the CPU; its first word is the exclusive secondary stack top.
         let stack_top = unsafe { (cpu_meta_paddr as *const usize).read_volatile() };
@@ -57,6 +72,11 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
 
 #[inline(always)]
 pub fn setup_table_regs() {
+    assert_eq!(
+        ax_cpu::registers::current_exception_level(),
+        2,
+        "EL2 stage-one setup requires CurrentEL == 2"
+    );
     // Set EL1 to 64bit.
     // Enable `IMO` and `FMO` to make sure that:
     // * Physical IRQ interrupts are taken to EL2;

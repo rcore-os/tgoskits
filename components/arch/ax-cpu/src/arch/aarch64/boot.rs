@@ -182,26 +182,10 @@ impl super::mmu::El2 {
 }
 
 core::arch::global_asm!(
-    ".pushsection .text.ax_cpu_el1_trampoline, \"ax\"",
-    ".balign 16",
-    ".global __ax_cpu_el1_trampoline_start",
-    ".hidden __ax_cpu_el1_trampoline_start",
-    ".global __ax_cpu_el1_trampoline_end",
-    ".hidden __ax_cpu_el1_trampoline_end",
-    "__ax_cpu_el1_trampoline_start:",
-    // Entry ABI at VA == PA inside an identity-mapped EL1 page:
-    //   x0 = opaque argument forwarded unchanged to the target entry (DTB PA)
-    //   x1 = target kernel physical entry address
-    "    msr daifset, #0xf",
-    "    mrs x2, sctlr_el1",
-    "    movz x3, #0x1005", // M (bit 0) | C (bit 2) | I (bit 12)
-    "    bic x2, x2, x3",
-    "    msr sctlr_el1, x2",
-    "    isb",
-    "    dsb sy",
     // Clean and invalidate all data/unified cache levels up to CLIDR_EL1.LoC
     // by set/way using registers only (no stack, no loads/stores, no calls).
-    // Preserves x0 (DTB PA) and x1 (target kernel physical entry).
+    // Preserves x0 (DTB PA) and x1 (target kernel physical entry); clobbers x2..x14.
+    ".macro ax_cpu_cisw_dcache_to_loc",
     "    mrs x2, clidr_el1",
     "    ubfx x3, x2, #24, #3", // x3 = LoC (levels 0..x3)
     "    cbz x3, 5f",
@@ -251,6 +235,30 @@ core::arch::global_asm!(
     "    cmp x4, x3",
     "    b.lt 1b",
     "5:",
+    ".endm",
+    ".pushsection .text.ax_cpu_el1_trampoline, \"ax\"",
+    ".balign 16",
+    ".global __ax_cpu_el1_trampoline_start",
+    ".hidden __ax_cpu_el1_trampoline_start",
+    ".global __ax_cpu_el1_trampoline_end",
+    ".hidden __ax_cpu_el1_trampoline_end",
+    "__ax_cpu_el1_trampoline_start:",
+    // Entry ABI at VA == PA inside an identity-mapped EL1 page:
+    //   x0 = opaque argument forwarded unchanged to the target entry (DTB PA)
+    //   x1 = target kernel physical entry address
+    "    msr daifset, #0xf",
+    // Do not let a stale comparator assert an interrupt in the next kernel.
+    "    mov x2, #2",
+    "    msr cntp_ctl_el0, x2",
+    "    msr cntv_ctl_el0, x2",
+    "    isb",
+    "    mrs x2, sctlr_el1",
+    "    movz x3, #0x1005", // M (bit 0) | C (bit 2) | I (bit 12)
+    "    bic x2, x2, x3",
+    "    msr sctlr_el1, x2",
+    "    isb",
+    "    dsb sy",
+    "    ax_cpu_cisw_dcache_to_loc",
     "    msr csselr_el1, xzr",
     "    dsb sy",
     "    ic iallu",
@@ -265,11 +273,98 @@ core::arch::global_asm!(
     "    br x4",
     "__ax_cpu_el1_trampoline_end:",
     ".popsection",
+    ".pushsection .text.ax_cpu_el2_switch, \"ax\"",
+    ".balign 16",
+    ".global __ax_cpu_el2_switch_start",
+    ".hidden __ax_cpu_el2_switch_start",
+    ".global __ax_cpu_el2_switch_end",
+    ".hidden __ax_cpu_el2_switch_end",
+    "__ax_cpu_el2_switch_start:",
+    // Entry ABI at live EL2 VA (mapped VA -> PA in both the active TTBR0_EL2
+    // and the PoC-cleaned transition root in x3):
+    //   x0 = opaque argument forwarded unchanged to the target entry (DTB PA)
+    //   x1 = target kernel physical entry address
+    //   x2 = identity-mapped trampoline physical address
+    //   x3 = transition TTBR0_EL2 root physical address
+    "    msr daifset, #0xf",
+    "    dsb nshst",
+    "    msr ttbr0_el2, x3",
+    "    isb",
+    "    tlbi alle2",
+    "    dsb sy",
+    "    isb",
+    "    br x2",
+    "__ax_cpu_el2_switch_end:",
+    ".popsection",
+    ".pushsection .text.ax_cpu_el2_trampoline, \"ax\"",
+    ".balign 16",
+    ".global __ax_cpu_el2_trampoline_start",
+    ".hidden __ax_cpu_el2_trampoline_start",
+    ".global __ax_cpu_el2_trampoline_end",
+    ".hidden __ax_cpu_el2_trampoline_end",
+    "__ax_cpu_el2_trampoline_start:",
+    // Entry ABI at VA == PA inside an identity-mapped non-VHE EL2 page:
+    //   x0 = opaque argument forwarded unchanged to the target entry (DTB PA)
+    //   x1 = target kernel physical entry address
+    "    msr daifset, #0xf",
+    // Disable stage-2 translation and EL2 hypervisor traps while keeping
+    // EL1 AArch64 (RW=1) and non-VHE EL2 (E2H=0).
+    "    movz x2, #0x8000, lsl #16",
+    "    msr hcr_el2, x2",
+    "    msr vttbr_el2, xzr",
+    "    msr hstr_el2, xzr",
+    // Non-VHE CPTR_EL2 RES1 bits [7:0], [9], [13:12]; clear all trap bits.
+    "    movz x2, #0x33ff",
+    "    msr cptr_el2, x2",
+    // Preserve MDCR_EL2.HPMN ([4:0]) while clearing debug/PMU/trace traps.
+    "    mrs x2, mdcr_el2",
+    "    and x2, x2, #0x1f",
+    "    msr mdcr_el2, x2",
+    // Disable and mask the EL2 hypervisor physical timer; enable EL1 timer
+    // and counter access and clear the virtual counter offset.
+    "    movz x2, #0x2",
+    "    msr cnthp_ctl_el2, x2",
+    "    movz x2, #0x3",
+    "    msr cnthctl_el2, x2",
+    "    msr cntvoff_el2, xzr",
+    "    isb",
+    "    mov x2, #2",
+    "    msr cntp_ctl_el0, x2",
+    "    msr cntv_ctl_el0, x2",
+    "    isb",
+    // Disable EL2 MMU (M), data cache (C), and instruction cache (I).
+    "    mrs x2, sctlr_el2",
+    "    movz x3, #0x1005", // M (bit 0) | C (bit 2) | I (bit 12)
+    "    bic x2, x2, x3",
+    "    msr sctlr_el2, x2",
+    "    isb",
+    "    dsb sy",
+    "    ax_cpu_cisw_dcache_to_loc",
+    "    msr csselr_el1, xzr",
+    "    dsb sy",
+    "    ic iallu",
+    "    dsb sy",
+    "    tlbi alle2",
+    "    tlbi alle1",
+    "    dsb sy",
+    "    isb",
+    "    mov x4, x1",
+    "    mov x1, xzr",
+    "    mov x2, xzr",
+    "    mov x3, xzr",
+    "    br x4",
+    "__ax_cpu_el2_trampoline_end:",
+    ".popsection",
+    ".purgem ax_cpu_cisw_dcache_to_loc",
 );
 
 unsafe extern "C" {
     static __ax_cpu_el1_trampoline_start: u8;
     static __ax_cpu_el1_trampoline_end: u8;
+    static __ax_cpu_el2_switch_start: u8;
+    static __ax_cpu_el2_switch_end: u8;
+    static __ax_cpu_el2_trampoline_start: u8;
+    static __ax_cpu_el2_trampoline_end: u8;
 }
 
 /// Active EL1 stage-one translation parameters governing a `TTBR0_EL1` identity walk.
@@ -377,6 +472,157 @@ impl super::mmu::El1 {
                 trampoline = in(reg) trampoline_pa.as_usize(),
                 in("x0") arg0,
                 in("x1") entry_pa.as_usize(),
+                options(noreturn, nostack),
+            );
+        }
+    }
+}
+
+/// Active non-VHE EL2 stage-one translation parameters governing a
+/// `TTBR0_EL2` transition table walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct El2IdentityGeometry {
+    /// Virtual-address width decoded from `TCR_EL2.T0SZ`.
+    pub va_bits: u32,
+    /// Effective physical-address width, bounded by `ID_AA64MMFR0_EL1.PARange`,
+    /// `TCR_EL2.PS`, and 48 bits for four-level 4 KiB translation.
+    pub pa_bits: u32,
+    /// Whether `TCR_EL2.TG0` selects the 4 KiB translation granule.
+    pub tg0_is_4k: bool,
+    /// Whether `HCR_EL2.E2H` is set (Virtualization Host Extensions enabled).
+    pub vhe_enabled: bool,
+    /// Raw `MAIR_EL2` attribute-indirection register value.
+    pub mair: u64,
+}
+
+impl super::mmu::El2 {
+    /// Reads the active non-VHE EL2 stage-one parameters needed to place and
+    /// encode a `TTBR0_EL2` transition table.
+    ///
+    /// Returns `None` if called outside EL2 or if `ID_AA64MMFR0_EL1.PARange` or
+    /// `TCR_EL2.PS` carries a reserved encoding.
+    pub fn identity_geometry() -> Option<El2IdentityGeometry> {
+        if crate::registers::current_exception_level() != 2 {
+            return None;
+        }
+        let va_bits = 64u32.checked_sub(TCR_EL2.read(TCR_EL2::T0SZ) as u32)?;
+        let mmfr0_pa_bits = decode_pa_range_bits(ID_AA64MMFR0_EL1.read(ID_AA64MMFR0_EL1::PARange))?;
+        let tcr_ps_bits = decode_pa_range_bits(TCR_EL2.read(TCR_EL2::PS))?;
+        // HCR_EL2.E2H (bit 34) selects VHE register layouts.
+        let vhe_enabled = (HCR_EL2.get() & (1 << 34)) != 0;
+        Some(El2IdentityGeometry {
+            va_bits,
+            pa_bits: mmfr0_pa_bits.min(tcr_ps_bits),
+            tg0_is_4k: TCR_EL2.matches_all(TCR_EL2::TG0::KiB_4),
+            vhe_enabled,
+            mair: MAIR_EL2.get(),
+        })
+    }
+
+    /// Translates `va` through the active non-VHE EL2 stage-1 tables via
+    /// `AT S1E2R`, returning the page-aligned physical address on success.
+    ///
+    /// Returns `None` if called outside EL2 or if the translation faults.
+    pub fn translate_va(va: usize) -> Option<crate::PhysAddr> {
+        if crate::registers::current_exception_level() != 2 {
+            return None;
+        }
+        let par: u64;
+        // SAFETY: `CurrentEL == 2` is verified above. Masking DAIF prevents an
+        // exception handler from clobbering `PAR_EL1` between `at s1e2r` and
+        // `mrs par_el1`; the previous DAIF state is restored immediately.
+        unsafe {
+            core::arch::asm!(
+                "mrs {daif}, daif",
+                "msr daifset, #0xf",
+                "at s1e2r, {va}",
+                "isb",
+                "mrs {par}, par_el1",
+                "msr daif, {daif}",
+                daif = out(reg) _,
+                va = in(reg) va,
+                par = out(reg) par,
+                options(nostack),
+            );
+        }
+        if par & 1 != 0 {
+            return None;
+        }
+        let pa = (par & 0x000f_ffff_ffff_f000) as usize;
+        Some(crate::PhysAddr::from_usize(pa))
+    }
+
+    /// Returns the virtual address span `(start, end)` of the EL2 table-switch
+    /// stub that must remain mapped at its live virtual address while
+    /// `TTBR0_EL2` is replaced during terminal handoff.
+    pub fn switch_stub_range() -> (usize, usize) {
+        let start = (&raw const __ax_cpu_el2_switch_start).addr();
+        let end = (&raw const __ax_cpu_el2_switch_end).addr();
+        assert!(end > start, "EL2 switch stub range must be non-empty");
+        (start, end)
+    }
+
+    /// Returns the position-independent non-VHE EL2 terminal trampoline stub.
+    ///
+    /// Entry ABI (at `VA == PA` in an identity-mapped 4 KiB EL2 page):
+    /// - `x0`: opaque argument forwarded unchanged to the target entry (DTB PA).
+    /// - `x1`: target kernel physical entry address.
+    /// - Masks DAIF, clears stage-2 translation and EL2 traps (`HCR_EL2 = RW`,
+    ///   `VTTBR_EL2 = 0`, `HSTR_EL2 = 0`, `CPTR_EL2 = 0x33ff`,
+    ///   `MDCR_EL2 &= 0x1f`), disables and masks `CNTHP_CTL_EL2`, enables EL1
+    ///   physical timer/counter access with zero `CNTVOFF_EL2`, disables
+    ///   `SCTLR_EL2.{M, C, I}`, reuses the shared set/way cache maintenance to
+    ///   LoC, invalidates I-cache plus EL2 and EL1&0 TLBs, clears `x1..=x3`,
+    ///   and branches to `x1` while remaining at EL2.
+    pub fn kernel_trampoline_bytes() -> &'static [u8] {
+        let start = (&raw const __ax_cpu_el2_trampoline_start).addr();
+        let end = (&raw const __ax_cpu_el2_trampoline_end).addr();
+        let len = end
+            .checked_sub(start)
+            .expect("EL2 trampoline end precedes start");
+        // SAFETY: `__ax_cpu_el2_trampoline_start..end` bounds the immutable,
+        // position-independent machine-code stub emitted in this module.
+        unsafe { core::slice::from_raw_parts(start as *const u8, len) }
+    }
+
+    /// Installs an owned `TTBR0_EL2` transition table and transfers execution
+    /// through the live switch stub and copied trampoline to `entry_pa` at EL2
+    /// with stage-2, HV traps, MMU, and caches disabled, `x0 = arg0`, and
+    /// `x1..=x3 = 0`.
+    ///
+    /// # Safety
+    /// - Execute at non-VHE EL2 (`HCR_EL2.E2H == 0`) as a bare-metal single-CPU
+    ///   loader with exclusive ownership of the cache hierarchy and all
+    ///   competing CPUs, interrupts, and DMA producers quiesced; this function
+    ///   never returns.
+    /// - `transition_root` must be a valid 4 KiB-aligned EL2 stage-1 root whose
+    ///   tables remain live, cleaned to PoC, and map both every page covering
+    ///   [`Self::switch_stub_range`] (at its live `VA -> PA`) and
+    ///   `trampoline_pa` (at `VA == PA`) with read-only executable Normal
+    ///   attributes matching `MAIR_EL2` and `TCR_EL2`.
+    /// - `trampoline_pa` must hold a PoC-cleaned copy of
+    ///   [`Self::kernel_trampoline_bytes`].
+    /// - `entry_pa` and any data referenced via `arg0` must already be cleaned
+    ///   and invalidated to PoC.
+    pub unsafe fn enter_kernel_via_trampoline(
+        transition_root: crate::PhysAddr,
+        trampoline_pa: crate::PhysAddr,
+        entry_pa: crate::PhysAddr,
+        arg0: usize,
+    ) -> ! {
+        let (switch_va, _) = Self::switch_stub_range();
+        // SAFETY: the caller quiesced competing CPUs, IRQs, and DMA, and
+        // retains the PoC-cleaned transition tables (mapping both `switch_va`
+        // and `trampoline_pa`), trampoline, and payload.
+        unsafe {
+            core::arch::asm!("msr daifset, #0xf", options(nostack));
+            core::arch::asm!(
+                "br {switch}",
+                switch = in(reg) switch_va,
+                in("x0") arg0,
+                in("x1") entry_pa.as_usize(),
+                in("x2") trampoline_pa.as_usize(),
+                in("x3") transition_root.as_usize(),
                 options(noreturn, nostack),
             );
         }

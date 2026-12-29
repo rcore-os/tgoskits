@@ -3,7 +3,7 @@
 use alloc::{string::String, vec::Vec};
 
 use httpboot_protocol::{
-    DEVICE_PROTOCOL_VERSION, DeviceBootImage, DeviceBootJob, DeviceBootStatus,
+    BootCapabilities, DEVICE_PROTOCOL_VERSION, DeviceBootImage, DeviceBootJob, DeviceBootStatus,
     DeviceOperationError, LoaderDeviceStatus, LoaderHardwareInfo, LoaderSerialStatus, MacAddress,
 };
 
@@ -42,6 +42,7 @@ pub struct BootController {
     hardware: LoaderHardwareInfo,
     max_kernel_bytes: usize,
     max_initramfs_bytes: usize,
+    boot_capabilities: BootCapabilities,
     jobs: BootJobStore,
     serial: LoaderSerialStatus,
 }
@@ -49,6 +50,7 @@ pub struct BootController {
 impl BootController {
     /// Creates a new controller with an empty boot job slot.
     pub fn new(config: ControllerConfig) -> Self {
+        let boot_capabilities = default_boot_capabilities(config.max_kernel_bytes);
         Self {
             epoch: config.epoch,
             mac_address: config.mac_address,
@@ -58,6 +60,7 @@ impl BootController {
             hardware: config.hardware,
             max_kernel_bytes: config.max_kernel_bytes,
             max_initramfs_bytes: config.max_initramfs_bytes,
+            boot_capabilities,
             jobs: BootJobStore::default(),
             serial: config.serial,
         }
@@ -120,6 +123,12 @@ impl BootController {
 
     /// Creates a new boot job or accepts an idempotent retry.
     pub fn create(&mut self, manifest: DeviceBootJob) -> Result<bool, DeviceOperationError> {
+        if manifest.dtb.is_some() && !self.boot_capabilities.dtb {
+            return Err(operation_error(
+                "dtb_unsupported",
+                "this loader target does not support custom DTB handoff",
+            ));
+        }
         self.jobs
             .create(manifest, self.max_kernel_bytes, self.max_initramfs_bytes)
     }
@@ -183,6 +192,12 @@ impl BootController {
                 "initramfs upload is not complete",
             ));
         }
+        if job.manifest().dtb.is_some() && job.dtb().is_none() {
+            return Err(operation_error(
+                "dtb_not_uploaded",
+                "DTB upload is not complete",
+            ));
+        }
         let prepared = backend.prepare(job);
         if let Err(error) = &prepared {
             self.jobs.fail(id, error.clone())?;
@@ -192,6 +207,11 @@ impl BootController {
 
     pub(super) fn max_initramfs_bytes(&self) -> usize {
         self.max_initramfs_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_boot_capabilities(&mut self, capabilities: BootCapabilities) {
+        self.boot_capabilities = capabilities;
     }
 
     pub(super) fn device_status(&self, ota: Option<&dyn OtaBackend>) -> LoaderDeviceStatus {
@@ -206,6 +226,19 @@ impl BootController {
             boot: self.jobs.status(),
             ota: ota.map(OtaBackend::protocol_state),
             serial: Some(self.serial.clone()),
+            boot_capabilities: Some(self.boot_capabilities.clone()),
         }
+    }
+}
+
+fn default_boot_capabilities(max_kernel_bytes: usize) -> BootCapabilities {
+    BootCapabilities {
+        dtb: cfg!(any(axloader_arceos_direct, target_os = "uefi")),
+        max_kernel_bytes: max_kernel_bytes as u64,
+        entry_el: if cfg!(axloader_arceos_direct) {
+            Some(if cfg!(feature = "direct-el2") { 2 } else { 1 })
+        } else {
+            None
+        },
     }
 }

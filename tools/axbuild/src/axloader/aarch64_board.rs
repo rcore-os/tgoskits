@@ -2,8 +2,8 @@
 
 use std::{
     fs,
-    path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -16,20 +16,28 @@ use ostool::{
 use regex::Regex;
 use tempfile::TempDir;
 
+use self::payload::{PayloadMode, PreparedPayload};
 use super::{
     ArgsTestBoard, BoardTransport, aarch64_direct as direct, serial,
-    v7_client::{V7Client, sha256_hex},
+    v7_client::{
+        BootJobManifest, BootJobPayload, V7Client, check_boot_capabilities, image_descriptor,
+        sha256_hex,
+    },
 };
 use crate::{
     context::{AppContext, WorkspaceContext, board_run_request, new_board_run_request},
     support::qemu_output_capture::QemuOutputCaptureGuard,
 };
 
+mod payload;
+
 const DEFAULT_TIMEOUT_SECS: u64 = 100;
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 const V7_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const V7_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const SESSION_KERNEL_FILE: &str = "kernel.bin";
+const SESSION_DTB_FILE: &str = "target.dtb";
+const SESSION_INITRAMFS_FILE: &str = "initramfs.bin";
 const SESSION_FETCH_PREFIX: &str = "axloader_fetch_ready";
 const SESSION_FETCH_ERROR_MARKER: &str = "axloader_fetch_error";
 const FILE_ERROR_PATTERN: &str = r"axloader_file_error:";
@@ -42,6 +50,11 @@ const SESSION_FAIL_PATTERNS: &[&str] = &[
     r"(?i)\b(?:runtime_handoff_failed|arm64_handoff_aborted|handoff_aborted)\b",
     r"(?i)\b(?:ram_probe_failed|no usable ram|memory probe failed)\b",
 ];
+
+static READY_TO_HANDOFF_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(READY_TO_HANDOFF_PATTERN).expect("static regex"));
+static DEVICES_STOPPED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(DEVICES_STOPPED_PATTERN).expect("static regex"));
 
 #[derive(Default)]
 struct CaptureBuffer {
@@ -57,7 +70,7 @@ struct PreparedBoardRun {
     base_cmd: String,
     expected_file: String,
     loader_elf: PathBuf,
-    kernel: Vec<u8>,
+    payload: PreparedPayload,
     seed: String,
     run_id: String,
     timeout_secs: u64,
@@ -136,12 +149,29 @@ async fn prepare_board_run(
             direct::build_bootargs(&check.join(" "), &seed)?;
         }
     }
+    let custom_payload = if args.kernel.is_some() {
+        Some(payload::prepare_custom_payload(&args)?)
+    } else {
+        payload::validate_board_payload_args(&args)?;
+        None
+    };
     let expected_file = configured_boot_file(&base_cmd).to_owned();
 
     let loader = direct::build_preset(workspace, preset, false).await?;
-    let payload = direct::build_helloworld_payload(workspace, false).await?;
-    let kernel = fs::read(&payload.bin_path)
-        .with_context(|| format!("failed to read payload {}", payload.bin_path.display()))?;
+    let payload = match custom_payload {
+        Some(payload) => payload,
+        None => {
+            let hello = direct::build_helloworld_payload(workspace, false).await?;
+            let kernel = fs::read(&hello.bin_path)
+                .with_context(|| format!("failed to read payload {}", hello.bin_path.display()))?;
+            PreparedPayload {
+                kernel,
+                dtb: None,
+                initramfs: None,
+                mode: PayloadMode::BuiltinHello,
+            }
+        }
+    };
     let opts = RunBoardOptions {
         board_type: None,
         server: args.server,
@@ -155,7 +185,7 @@ async fn prepare_board_run(
         base_cmd,
         expected_file,
         loader_elf: loader.elf_path,
-        kernel,
+        payload,
         seed,
         run_id,
         timeout_secs,
@@ -169,7 +199,15 @@ async fn run_session(
     workspace: &WorkspaceContext,
     mut prepared: PreparedBoardRun,
 ) -> anyhow::Result<()> {
-    let manifest = build_session_manifest(&prepared.run_id, &prepared.kernel, &prepared.base_cmd)?;
+    let cmdline =
+        resolve_payload_cmdline(&prepared.payload.mode, &prepared.run_id, &prepared.base_cmd);
+    let manifest = build_session_manifest(
+        &prepared.run_id,
+        &prepared.payload.kernel,
+        prepared.payload.dtb.as_deref(),
+        prepared.payload.initramfs.as_deref(),
+        cmdline,
+    )?;
     prepared.cfg.boot.cmdline = Some(build_session_bootargs(
         &prepared.base_cmd,
         &prepared.seed,
@@ -177,20 +215,26 @@ async fn run_session(
     )?);
     let fail = merge_session_fail_regex(&prepared.cfg.fail_regex);
     prepared.cfg.fail_regex = fail.clone();
-    prepared.cfg.shell_check_steps = build_session_steps(
+    let steps = build_session_steps(
         &prepared.expected_file,
         &prepared.seed,
         &prepared.run_id,
         &manifest,
+        &prepared.payload.mode,
         Some(fail),
     )?;
 
+    install_boot_steps(&mut prepared.cfg, &prepared.payload.mode, steps);
     let temp = TempDir::new().context("failed to create temporary session file directory")?;
-    fs::write(temp.path().join(SESSION_KERNEL_FILE), &prepared.kernel)
-        .with_context(|| format!("failed to stage {SESSION_KERNEL_FILE} in session directory"))?;
+    let staged_files = stage_session_files(
+        temp.path(),
+        &prepared.payload.kernel,
+        prepared.payload.dtb.as_deref(),
+        prepared.payload.initramfs.as_deref(),
+    )?;
     let request = new_board_run_request(prepared.cfg, prepared.opts)
         .with_allocation(prepared.board_id, prepared.wait)
-        .with_session_files(temp.path(), &[PathBuf::from(SESSION_KERNEL_FILE)])?;
+        .with_session_files(temp.path(), &staged_files)?;
 
     let mut app = AppContext::from_workspace_root(workspace.root(), Some(workspace.target_dir()))?;
     // Reuse the console tee observer so `axloader_file_error:` can continue through
@@ -212,16 +256,16 @@ async fn run_session(
     ))
     .context("failed to compile expected fetch proof regex")?;
     let serial_ok = serial::verify_matching_beacon(&raw_bytes, &prepared.seed).is_ok();
+    let outcome = format_outcome_summary(&ev, &log, &prepared.payload.mode);
     let summary = format!(
         "transport=session file={} file_ok={} file_err={:?} serial_ok={serial_ok} fetch_ok={} \
-         ready={} stopped={} hello={} ovf={overflowed}",
+         ready={} stopped={} {outcome} ovf={overflowed}",
         prepared.expected_file,
         ev.file_proof.is_some(),
         ev.file_error,
         fetch_ok_re.is_match(&log),
         ev.ready_to_handoff,
         ev.devices_stopped,
-        ev.hello_world,
     );
     if let Err(be) = board_res {
         bail!("board error: {be:#}; {summary}");
@@ -237,6 +281,7 @@ async fn run_session(
         &prepared.seed,
         &prepared.run_id,
         &manifest,
+        &prepared.payload.mode,
     )
     .with_context(|| summary.clone())?;
     println!(
@@ -254,19 +299,19 @@ async fn run_direct(
 ) -> anyhow::Result<()> {
     prepared.cfg.boot.cmdline = Some(direct::build_bootargs(&prepared.base_cmd, &prepared.seed)?);
     let fail = (!prepared.cfg.fail_regex.is_empty()).then(|| prepared.cfg.fail_regex.clone());
-    prepared.cfg.shell_check_steps = [
-        host_cmdline_pattern(&prepared.run_id),
-        HELLO_WORLD_PATTERN.to_owned(),
-    ]
-    .into_iter()
-    .map(|re| ShellCheckStep {
-        shell_prefix: None,
-        shell_cmd: None,
-        success_regex: Some(vec![re]),
-        fail_regex: fail.clone(),
-        timeout: None,
-    })
-    .collect();
+    let mode = prepared.payload.mode.clone();
+    let step_patterns = direct_step_patterns(&mode, &prepared.run_id);
+    let steps = step_patterns
+        .into_iter()
+        .map(|re| ShellCheckStep {
+            shell_prefix: None,
+            shell_cmd: None,
+            success_regex: Some(vec![re]),
+            fail_regex: fail.clone(),
+            timeout: None,
+        })
+        .collect();
+    install_boot_steps(&mut prepared.cfg, &mode, steps);
     let request = board_run_request(&prepared.cfg_path, prepared.cfg, prepared.opts)?
         .with_allocation(prepared.board_id, prepared.wait);
 
@@ -280,7 +325,7 @@ async fn run_direct(
         );
         let v7_fut = run_v7_flow(
             &capture,
-            prepared.kernel,
+            prepared.payload,
             &prepared.run_id,
             &prepared.base_cmd,
             device_host,
@@ -311,10 +356,12 @@ async fn run_direct(
 
     drop(guard); // Drain the tee thread before parsing final console evidence.
     let (raw_bytes, overflowed) = read_capture_bytes(&capture);
-    let ev = direct::ConsoleEvidence::parse(&String::from_utf8_lossy(&raw_bytes));
+    let log = String::from_utf8_lossy(&raw_bytes);
+    let ev = direct::ConsoleEvidence::parse(&log);
+    let outcome = format_outcome_summary(&ev, &log, &mode);
     let summary = format!(
         "transport=direct file={} ip={:?} epoch={:?} file_ok={} file_err={:?} ready={} stopped={} \
-         hello={} ovf={overflowed}",
+         {outcome} ovf={overflowed}",
         prepared.expected_file,
         ev.board_ip,
         ev.boot_epoch,
@@ -322,7 +369,6 @@ async fn run_direct(
         ev.file_error,
         ev.ready_to_handoff,
         ev.devices_stopped,
-        ev.hello_world,
     );
     let (epoch, serial_id) = match (board_res, v7_res) {
         (Err(be), Some(Err(ve))) => bail!("board error: {be:#}; v7 error: {ve:#}; {summary}"),
@@ -343,13 +389,7 @@ async fn run_direct(
         ev.boot_epoch
     );
     serial::verify_matching_beacon(&raw_bytes, &serial_id).with_context(|| summary.clone())?;
-    ensure!(
-        ev.ready_to_handoff && ev.devices_stopped,
-        "missing stop markers (ready={}, stopped={}); {summary}",
-        ev.ready_to_handoff,
-        ev.devices_stopped
-    );
-    ev.verify_complete(&prepared.expected_file, None, &prepared.run_id)
+    verify_direct_evidence(&ev, &log, &prepared.expected_file, &prepared.run_id, &mode)
         .with_context(|| summary.clone())?;
     println!(
         "axloader board {}: passed and lease released ({summary})",
@@ -406,28 +446,103 @@ fn payload_cmdline(run_id: &str, base: &str) -> String {
     args.join(" ")
 }
 
+fn resolve_payload_cmdline(mode: &PayloadMode, run_id: &str, base: &str) -> Option<String> {
+    match mode {
+        PayloadMode::BuiltinHello => Some(payload_cmdline(run_id, base)),
+        PayloadMode::Custom { cmdline, .. } => cmdline.clone(),
+    }
+}
+
+// Custom kernel checks run only after both the handoff and the caller's
+// success marker. The built-in probe never forwards commands to its payload.
+fn install_boot_steps(
+    cfg: &mut BoardRunConfig,
+    mode: &PayloadMode,
+    mut steps: Vec<ShellCheckStep>,
+) {
+    if matches!(mode, PayloadMode::Custom { .. }) {
+        steps.append(&mut cfg.shell_check_steps);
+    }
+    cfg.shell_check_steps = steps;
+}
+
+fn direct_step_patterns(mode: &PayloadMode, run_id: &str) -> Vec<String> {
+    match mode {
+        PayloadMode::BuiltinHello => {
+            vec![host_cmdline_pattern(run_id), HELLO_WORLD_PATTERN.to_owned()]
+        }
+        PayloadMode::Custom { success_regex, .. } => vec![
+            READY_TO_HANDOFF_PATTERN.to_owned(),
+            DEVICES_STOPPED_PATTERN.to_owned(),
+            success_regex.clone(),
+        ],
+    }
+}
+
+fn format_outcome_summary(ev: &direct::ConsoleEvidence, log: &str, mode: &PayloadMode) -> String {
+    match mode {
+        PayloadMode::BuiltinHello => format!("hello={}", ev.hello_world),
+        PayloadMode::Custom { success_regex, .. } => {
+            format!(
+                "success_ok={}",
+                verify_post_handoff_regex(log, success_regex).is_ok()
+            )
+        }
+    }
+}
+
+fn stage_session_files(
+    dir: &Path,
+    kernel: &[u8],
+    dtb: Option<&[u8]>,
+    initramfs: Option<&[u8]>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let mut staged = Vec::with_capacity(3);
+    fs::write(dir.join(SESSION_KERNEL_FILE), kernel)
+        .with_context(|| format!("failed to stage {SESSION_KERNEL_FILE} in session directory"))?;
+    staged.push(PathBuf::from(SESSION_KERNEL_FILE));
+    if let Some(dtb_bytes) = dtb {
+        fs::write(dir.join(SESSION_DTB_FILE), dtb_bytes)
+            .with_context(|| format!("failed to stage {SESSION_DTB_FILE} in session directory"))?;
+        staged.push(PathBuf::from(SESSION_DTB_FILE));
+    }
+    if let Some(initramfs_bytes) = initramfs {
+        fs::write(dir.join(SESSION_INITRAMFS_FILE), initramfs_bytes).with_context(|| {
+            format!("failed to stage {SESSION_INITRAMFS_FILE} in session directory")
+        })?;
+        staged.push(PathBuf::from(SESSION_INITRAMFS_FILE));
+    }
+    Ok(staged)
+}
+
 fn build_session_manifest(
     run_id: &str,
     kernel: &[u8],
-    base: &str,
+    dtb: Option<&[u8]>,
+    initramfs: Option<&[u8]>,
+    cmdline: Option<String>,
 ) -> anyhow::Result<SessionManifest> {
-    let kernel_size = u64::try_from(kernel.len()).context("kernel payload size overflows u64")?;
-    let kernel_sha256 = sha256_hex(kernel);
-    let job = DeviceBootJob {
-        boot_id: run_id.to_owned(),
-        kernel: DeviceBootImage {
-            size: kernel_size,
-            sha256: kernel_sha256.clone(),
+    let kernel_desc = image_descriptor(kernel)?;
+    let dtb_desc = dtb.map(image_descriptor).transpose()?;
+    let initramfs_desc = initramfs.map(image_descriptor).transpose()?;
+    let job = BootJobManifest {
+        job: DeviceBootJob {
+            boot_id: run_id.to_owned(),
+            kernel: DeviceBootImage {
+                size: kernel_desc.size,
+                sha256: kernel_desc.sha256.clone(),
+            },
+            initramfs: initramfs_desc,
+            cmdline,
         },
-        initramfs: None,
-        cmdline: Some(payload_cmdline(run_id, base)),
+        dtb: dtb_desc,
     };
     let json =
         serde_json::to_string(&job).context("failed to serialize session boot job manifest")?;
     let sha256 = sha256_hex(json.as_bytes());
     Ok(SessionManifest {
-        kernel_size,
-        kernel_sha256,
+        kernel_size: kernel_desc.size,
+        kernel_sha256: kernel_desc.sha256,
         json,
         sha256,
     })
@@ -468,6 +583,7 @@ fn build_session_steps(
     expected_serial_id: &str,
     run_id: &str,
     manifest: &SessionManifest,
+    mode: &PayloadMode,
     fail: Option<Vec<String>>,
 ) -> anyhow::Result<Vec<ShellCheckStep>> {
     let beacon_pattern = serial::exact_beacon_line_regex(expected_serial_id)?;
@@ -478,7 +594,7 @@ fn build_session_steps(
         fail_regex: fail.clone(),
         timeout: None,
     };
-    Ok(vec![
+    let mut steps = vec![
         // Accept `axloader_file_error:` here so network fetch diagnostics still run;
         // post-run verification enforces a valid `axloader_file_ok:` proof for pass.
         passive(vec![
@@ -506,9 +622,17 @@ fn build_session_steps(
         // matching directly in `WaitingForResult` without re-waiting for a prefix.
         passive(vec![READY_TO_HANDOFF_PATTERN.to_owned()]),
         passive(vec![DEVICES_STOPPED_PATTERN.to_owned()]),
-        passive(vec![host_cmdline_pattern(run_id)]),
-        passive(vec![HELLO_WORLD_PATTERN.to_owned()]),
-    ])
+    ];
+    match mode {
+        PayloadMode::BuiltinHello => {
+            steps.push(passive(vec![host_cmdline_pattern(run_id)]));
+            steps.push(passive(vec![HELLO_WORLD_PATTERN.to_owned()]));
+        }
+        PayloadMode::Custom { success_regex, .. } => {
+            steps.push(passive(vec![success_regex.clone()]));
+        }
+    }
+    Ok(steps)
 }
 
 fn file_ok_pattern(expected_file: &str) -> String {
@@ -532,6 +656,49 @@ fn host_cmdline_pattern(run_id: &str) -> String {
     )
 }
 
+fn post_handoff_output(log: &str) -> anyhow::Result<&str> {
+    let ready = READY_TO_HANDOFF_RE
+        .find(log)
+        .context("missing `ready_to_handoff` console marker")?;
+    let after_ready = &log[ready.end()..];
+    let stopped = DEVICES_STOPPED_RE.find(after_ready).context(
+        "missing `runtime_handoff_devices_stopped` console marker after `ready_to_handoff`",
+    )?;
+    Ok(strip_one_line_ending(&after_ready[stopped.end()..]))
+}
+
+fn verify_post_handoff_regex(log: &str, pattern: &str) -> anyhow::Result<()> {
+    let re = Regex::new(pattern).with_context(|| format!("invalid --success-regex `{pattern}`"))?;
+    let tail = post_handoff_output(log)?;
+    ensure!(
+        re.is_match(tail),
+        "console output after `runtime_handoff_devices_stopped` did not match `--success-regex`"
+    );
+    Ok(())
+}
+
+fn strip_one_line_ending(text: &str) -> &str {
+    text.strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix('\n'))
+        .unwrap_or(text)
+}
+
+fn verify_direct_evidence(
+    ev: &direct::ConsoleEvidence,
+    log: &str,
+    expected_file: &str,
+    run_id: &str,
+    mode: &PayloadMode,
+) -> anyhow::Result<()> {
+    match mode {
+        PayloadMode::BuiltinHello => ev.verify_complete(expected_file, None, run_id),
+        PayloadMode::Custom { success_regex, .. } => {
+            ev.verify_loader_handoff(expected_file, None)?;
+            verify_post_handoff_regex(log, success_regex)
+        }
+    }
+}
+
 fn verify_session_evidence(
     raw_bytes: &[u8],
     ev: &direct::ConsoleEvidence,
@@ -539,6 +706,7 @@ fn verify_session_evidence(
     expected_serial_id: &str,
     run_id: &str,
     manifest: &SessionManifest,
+    mode: &PayloadMode,
 ) -> anyhow::Result<()> {
     let log = String::from_utf8_lossy(raw_bytes);
     ev.ensure_no_failure()?;
@@ -548,44 +716,55 @@ fn verify_session_evidence(
     );
     let file_ok_re = Regex::new(&file_ok_pattern(expected_file))
         .context("failed to compile expected file proof regex")?;
-    if !file_ok_re.is_match(&log) {
+    let fetch_ready_offset =
+        serial::find_standalone_line_offset(raw_bytes, SESSION_FETCH_PREFIX.as_bytes());
+    let before_fetch_ready = fetch_ready_offset
+        .map(|offset| String::from_utf8_lossy(&raw_bytes[..offset]))
+        .unwrap_or_else(|| log.clone());
+    if !file_ok_re.is_match(&before_fetch_ready) {
         match ev.file_error.as_deref() {
             Some(detail) => bail!(
                 "missing valid `axloader_file_ok:` proof for `{expected_file}` \
                  (axloader_file_error: {detail})"
             ),
-            None => bail!("missing valid `axloader_file_ok:` proof for `{expected_file}`"),
+            None => bail!(
+                "missing valid `axloader_file_ok:` proof for `{expected_file}` before \
+                 `axloader_fetch_ready`"
+            ),
         }
     }
     let fetch_ready_offset =
-        serial::find_standalone_line_offset(raw_bytes, SESSION_FETCH_PREFIX.as_bytes())
-            .context("missing standalone `axloader_fetch_ready` console line")?;
+        fetch_ready_offset.context("missing standalone `axloader_fetch_ready` console line")?;
     serial::verify_matching_beacon_before(raw_bytes, expected_serial_id, fetch_ready_offset)?;
     let fetch_ok_re = Regex::new(&fetch_ok_pattern(
         manifest.kernel_size,
         &manifest.kernel_sha256,
     ))
     .context("failed to compile expected fetch proof regex")?;
-    ensure!(
-        fetch_ok_re.is_match(&log),
-        "missing matching `axloader_fetch_ok:` console proof"
-    );
-    ensure!(
-        ev.ready_to_handoff && ev.devices_stopped,
-        "missing stop markers (ready={}, stopped={})",
-        ev.ready_to_handoff,
-        ev.devices_stopped
-    );
-    ensure!(
-        ev.second_kernel_verified(run_id),
-        "second kernel did not verify HOST_CMDLINE containing `{run_id}` and `Hello, world!`"
-    );
+    let after_fetch_ready = String::from_utf8_lossy(&raw_bytes[fetch_ready_offset..]);
+    let fetch_ok = fetch_ok_re.find(&after_fetch_ready).context(
+        "missing matching `axloader_fetch_ok:` console proof after `axloader_fetch_ready`",
+    )?;
+    let after_fetch_ok = &after_fetch_ready[fetch_ok.end()..];
+    match mode {
+        PayloadMode::BuiltinHello => {
+            let _ = post_handoff_output(after_fetch_ok)?;
+            ensure!(
+                ev.second_kernel_verified(run_id),
+                "second kernel did not verify HOST_CMDLINE containing `{run_id}` and `Hello, \
+                 world!`"
+            );
+        }
+        PayloadMode::Custom { success_regex, .. } => {
+            verify_post_handoff_regex(after_fetch_ok, success_regex)?;
+        }
+    }
     Ok(())
 }
 
 async fn run_v7_flow(
     capture: &Mutex<CaptureBuffer>,
-    kernel: Vec<u8>,
+    payload: PreparedPayload,
     run_id: &str,
     base: &str,
     explicit_host: Option<&str>,
@@ -612,6 +791,7 @@ async fn run_v7_flow(
     let client = V7Client::new(endpoint)?;
     let left = deadline.saturating_duration_since(Instant::now());
     let status = client.wait_ready("aarch64", left).await?;
+    check_boot_capabilities(&status, payload.kernel.len(), payload.dtb.is_some())?;
     ensure!(
         status.boot_epoch.eq_ignore_ascii_case(&epoch),
         "HTTP v7 boot_epoch `{}` != console epoch `{epoch}`",
@@ -636,11 +816,17 @@ async fn run_v7_flow(
     .await
     .context("timed out during HTTP v7 negative checks")??;
 
-    let cmdline = payload_cmdline(run_id, base);
+    let cmdline = resolve_payload_cmdline(&payload.mode, run_id, base);
+    let job_payload = BootJobPayload {
+        kernel: payload.kernel,
+        dtb: payload.dtb,
+        initramfs: payload.initramfs,
+        cmdline: cmdline.as_deref(),
+    };
     let left = deadline.saturating_duration_since(Instant::now());
     tokio::time::timeout(
         left,
-        client.upload_and_start(&epoch, &serial_id, &binding, run_id, kernel, &cmdline),
+        client.upload_and_start_payload(&epoch, &serial_id, &binding, run_id, job_payload),
     )
     .await
     .context("timed out during HTTP v7 upload_and_start")??;

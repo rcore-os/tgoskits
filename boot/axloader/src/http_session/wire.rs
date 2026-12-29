@@ -181,5 +181,6 @@ pub(super) fn file_label(kind: FileKind) -> &'static str {
     match kind {
         FileKind::Kernel => "kernel",
         FileKind::Initramfs => "initramfs",
+        FileKind::Dtb => "dtb",
     }
 }

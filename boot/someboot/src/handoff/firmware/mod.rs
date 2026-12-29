@@ -1,15 +1,19 @@
-//! Standard firmware LoadOptions and Linux LoadFile2 publication.
+//! Standard firmware LoadOptions, Linux LoadFile2, and optional DTB publication.
 use core::mem;
 
-use efi_boot::publish::{
-    ConfigTablePublication, ExitWatch, InitrdPublication, InstalledLoadOptions,
+use efi_boot::{
+    publish::{ConfigTablePublication, ExitWatch, InitrdPublication, InstalledLoadOptions},
+    tables::FDT_TABLE_GUID,
 };
-use uefi::{Status, boot};
+use uefi::{
+    Status,
+    boot::{self, MemoryType},
+};
 
 use crate::{
     boot_resources::{PhysicalRange, boot_services_active},
     handoff::{
-        HandoffError, HandoffGuard, HandoffSpec,
+        HandoffError, HandoffGuard, HandoffSpec, dtb,
         load_options::PreparedLoadOptions,
         protocol::{HANDOFF_GUID, HandoffRecord},
         rollback,
@@ -21,6 +25,7 @@ pub struct PreparedHandoff<G> {
     image: PhysicalRange,
     options: Option<InstalledLoadOptions>,
     payload: Option<InitrdPublication>,
+    dtb: Option<ConfigTablePublication>,
     metadata: Option<ConfigTablePublication>,
     exit_watch: Option<ExitWatch>,
     guard: Option<HandoffGuard<G>>,
@@ -29,7 +34,22 @@ pub struct PreparedHandoff<G> {
 impl<G> PreparedHandoff<G> {
     /// Installs the requested handoff under the caller's exclusive guard.
     pub fn prepare(spec: HandoffSpec<'_>, guard: HandoffGuard<G>) -> Result<Self, HandoffError> {
+        Self::prepare_with_dtb(spec, None, guard)
+    }
+
+    /// Installs the requested handoff and optional device tree blob under the
+    /// caller's exclusive guard.
+    ///
+    /// When `dtb` is `Some`, the validated whole tree is copied into dedicated
+    /// `EfiACPIReclaimMemory` pages and published under [`FDT_TABLE_GUID`],
+    /// restoring any previous entry on failure, cancellation, or return.
+    pub fn prepare_with_dtb(
+        spec: HandoffSpec<'_>,
+        dtb: Option<&[u8]>,
+        guard: HandoffGuard<G>,
+    ) -> Result<Self, HandoffError> {
         spec.validate()?;
+        let tree = dtb.map(dtb::validate).transpose()?;
         if !boot_services_active() {
             return Err(HandoffError::Unavailable);
         }
@@ -37,18 +57,19 @@ impl<G> PreparedHandoff<G> {
             image: spec.image,
             options: None,
             payload: None,
+            dtb: None,
             metadata: None,
             exit_watch: None,
             guard: Some(guard),
         };
-        if let Err(error) = handoff.install(spec) {
+        if let Err(error) = handoff.install(spec, tree) {
             handoff.rollback()?;
             return Err(error);
         }
         Ok(handoff)
     }
 
-    fn install(&mut self, spec: HandoffSpec<'_>) -> Result<(), HandoffError> {
+    fn install(&mut self, spec: HandoffSpec<'_>, dtb: Option<&[u8]>) -> Result<(), HandoffError> {
         let options = PreparedLoadOptions::new(spec.cmdline)?;
         // SAFETY: this transaction closes the watch before dropping it, or
         // retains it when the child exits Boot Services.
@@ -66,6 +87,22 @@ impl<G> PreparedHandoff<G> {
                 "linux_initrd_provider_ready: archive_bytes={}",
                 spec.initramfs.map_or(0, <[u8]>::len),
             );
+        }
+        if let Some(tree) = dtb {
+            // SAFETY: `tree` is a validated bounded FDT copied into dedicated
+            // page-aligned EfiACPIReclaimMemory pages, and this exclusive
+            // handoff owns FDT_TABLE_GUID until rollback or ExitBootServices.
+            self.dtb = Some(
+                unsafe {
+                    ConfigTablePublication::install_bytes(
+                        &FDT_TABLE_GUID,
+                        MemoryType::ACPI_RECLAIM,
+                        tree,
+                    )
+                }
+                .map_err(firmware_error)?,
+            );
+            log::info!("uefi_dtb_published: bytes={}", tree.len());
         }
         if spec.metadata.is_some() {
             let record = HandoffRecord::for_firmware(spec)?;
@@ -128,10 +165,11 @@ impl<G> PreparedHandoff<G> {
             // calls or EFI allocator drops are valid after the transition.
             mem::forget((
                 self.options.take(),
+                self.metadata.take(),
+                self.dtb.take(),
                 self.payload.take(),
                 self.exit_watch.take(),
             ));
-            let _ = self.metadata.take();
             return rollback::finish(
                 guard,
                 [Err(HandoffError::RollbackFailed(Status::ABORTED.0))],
@@ -144,6 +182,9 @@ impl<G> PreparedHandoff<G> {
                     .take()
                     .map_or(Ok(()), |options| options.restore().map_err(rollback_error)),
                 self.metadata
+                    .take()
+                    .map_or(Ok(()), |table| table.revoke().map_err(rollback_error)),
+                self.dtb
                     .take()
                     .map_or(Ok(()), |table| table.revoke().map_err(rollback_error)),
                 self.payload

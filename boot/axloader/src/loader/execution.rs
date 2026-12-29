@@ -14,10 +14,12 @@ pub struct BootExecution {
 }
 
 impl BootExecution {
+    #[cfg(target_arch = "riscv64")]
     pub(super) fn prepare(
         elf: elf_loader::LoadedElf,
         cmdline: Option<&str>,
         initramfs: Option<&[u8]>,
+        dtb: Option<&[u8]>,
     ) -> Result<Self, HandoffError> {
         let image = PhysicalRange::new(elf.load_addr, elf.load_end - elf.load_addr);
         let entry = elf.entry_point;
@@ -29,7 +31,7 @@ impl BootExecution {
             metadata: None,
             preserve: &[],
         };
-        let handoff = PreparedHandoff::prepare(spec, lease).inspect_err(|error| {
+        let handoff = PreparedHandoff::prepare_with_dtb(spec, dtb, lease).inspect_err(|error| {
             if let HandoffError::RollbackFailed(status) = error {
                 super::reset_failed_handoff(*status);
             }

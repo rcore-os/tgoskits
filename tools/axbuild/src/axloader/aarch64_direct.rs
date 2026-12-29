@@ -379,11 +379,10 @@ impl ConsoleEvidence {
                 .is_some_and(|cmdline| cmdline.split_whitespace().any(|tok| tok == expected_arg))
     }
 
-    pub(crate) fn verify_complete(
+    pub(crate) fn verify_loader_handoff(
         &self,
         expected_file_path: &str,
         expected_file_content: Option<(u64, &str)>,
-        run_id: &str,
     ) -> anyhow::Result<()> {
         self.ensure_no_failure()?;
         let proof = match self.file_proof.as_ref() {
@@ -429,6 +428,16 @@ impl ConsoleEvidence {
             self.devices_stopped,
             "missing `runtime_handoff_devices_stopped` console marker"
         );
+        Ok(())
+    }
+
+    pub(crate) fn verify_complete(
+        &self,
+        expected_file_path: &str,
+        expected_file_content: Option<(u64, &str)>,
+        run_id: &str,
+    ) -> anyhow::Result<()> {
+        self.verify_loader_handoff(expected_file_path, expected_file_content)?;
         ensure!(
             self.second_kernel_verified(run_id),
             "second kernel did not verify HOST_CMDLINE containing `{run_id}` and `Hello, world!`"

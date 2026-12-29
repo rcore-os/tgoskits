@@ -48,9 +48,15 @@ arceos-direct = [
     "ax-std/ext4fs",
     "ax-std/net",
 ]
+direct-el2 = [
+    "arceos-direct",
+    "ax-std/hv",
+    "axplat-dyn/hv",
+]
 
 [dependencies]
-httpboot-protocol = { workspace = true }
+# v7 includes optional DTB and capability fields in the next protocol crate.
+httpboot-protocol = { git = "https://github.com/drivercraft/ostool", rev = "390ec615c544fde9362724849fc6199603d0b882", default-features = false, features = ["alloc", "json"] }
 serde = { workspace = true, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 sha2.workspace = true
@@ -116,3 +122,9 @@ features = ["arceos-efi"]
 name = "arceos-direct-aarch64"
 target = "aarch64-unknown-linux-musl"
 features = ["arceos-direct"]
+
+
+[[package.metadata.clippy.configurations]]
+name = "arceos-direct-el2-aarch64"
+target = "aarch64-unknown-linux-musl"
+features = ["direct-el2"]

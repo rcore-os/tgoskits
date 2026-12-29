@@ -210,6 +210,159 @@ fn validates_cmdline_and_chosen_filter() {
     assert!(is_loader_chosen_property("linux,uefi-system-table"));
     assert!(is_loader_chosen_property("axloader,token"));
     assert!(!is_loader_chosen_property("stdout-path"));
+    assert!(is_phandle_property("phandle"));
+    assert!(is_phandle_property("linux,phandle"));
+    assert!(!is_phandle_property("compatible"));
+}
+
+#[test]
+fn enforces_linux_initrd_kernel_32gib_aligned_window() {
+    let one_gib = INITRD_WINDOW_ALIGN;
+    let thirty_two_gib = INITRD_WINDOW_SIZE;
+    let win = 1u64 << 40;
+
+    // Exact 32 GiB span anchored at a 1 GiB boundary passes in both orders.
+    assert_eq!(
+        check_kernel_initrd_window(
+            one_gib,
+            0x10_0000,
+            one_gib + thirty_two_gib - 0x1000,
+            0x1000
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_kernel_initrd_window(
+            one_gib + thirty_two_gib - 0x10_0000,
+            0x10_0000,
+            one_gib,
+            0x1000
+        ),
+        Ok(())
+    );
+
+    // Even when total span < 32 GiB, crossing out of the 1 GiB-aligned 32 GiB
+    // window must fail closed.
+    let k_start = 2 * one_gib - IMAGE_ALIGNMENT;
+    let bad_initrd = one_gib + thirty_two_gib;
+    assert_eq!(
+        check_kernel_initrd_window(k_start, 0x10_0000, bad_initrd, 0x1000),
+        Err(Arm64ImageError::OutsideAddressWindow)
+    );
+    assert_eq!(
+        check_common_window(
+            k_start,
+            0x10_0000,
+            0,
+            Some((bad_initrd, 0x1000)),
+            0x4050_0000,
+            0x1000,
+            win,
+        ),
+        Err(Arm64ImageError::OutsideAddressWindow)
+    );
+
+    // Allocation windows cover the kernel and honor the 32 GiB aligned rule.
+    let (primary, fallback) =
+        kernel_initrd_allocation_windows(40 * one_gib, 0x20_0000, 80 * one_gib)
+            .expect("valid allocation windows");
+    assert_eq!(primary, (40 * one_gib, 72 * one_gib));
+    assert_eq!(fallback, Some((9 * one_gib, 41 * one_gib)));
+    assert_eq!(
+        check_kernel_initrd_window(40 * one_gib, 0x20_0000, 9 * one_gib, 0x1000),
+        Ok(())
+    );
+    assert_eq!(
+        check_kernel_initrd_window(40 * one_gib, 0x20_0000, 72 * one_gib - 0x1000, 0x1000),
+        Ok(())
+    );
+}
+
+#[test]
+fn validates_dtb_cells_compatibility_and_reservations() {
+    assert_eq!(validate_cell_count(1), Ok(1));
+    assert_eq!(validate_cell_count(2), Ok(2));
+    assert_eq!(validate_cell_count(0), Err(Arm64ImageError::InvalidDtb));
+    assert_eq!(validate_cell_count(3), Err(Arm64ImageError::InvalidDtb));
+
+    // Encoding respects cell width and rejects narrowing above 4 GiB.
+    assert_eq!(
+        encode_cells_be(0x4020_0000, 1),
+        Ok(0x4020_0000u32.to_be_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_cells_be(0x1_0000_0000, 1),
+        Err(Arm64ImageError::AddressOverflow)
+    );
+    assert_eq!(
+        encode_cells_be(0x1_0000_0000, 2),
+        Ok(0x1_0000_0000u64.to_be_bytes().to_vec())
+    );
+
+    // Transcode /memory reg tuples from (2, 2) to (1, 1) and reject >4 GiB.
+    let reg_2_2 = encode_reg_tuples(&[(0x4000_0000, 0x2000_0000)], 2, 2).expect("2,2 reg");
+    let decoded = decode_reg_tuples(&reg_2_2, 2, 2).expect("decode 2,2");
+    assert_eq!(decoded, vec![(0x4000_0000, 0x2000_0000)]);
+    let reg_1_1 = encode_reg_tuples(&decoded, 1, 1).expect("1,1 reg");
+    assert_eq!(reg_1_1.len(), 8);
+    assert_eq!(decode_reg_tuples(&reg_1_1, 1, 1), Ok(decoded));
+    assert_eq!(
+        encode_reg_tuples(&[(0x1_0000_0000, 0x1000)], 1, 1),
+        Err(Arm64ImageError::AddressOverflow)
+    );
+    assert_eq!(
+        decode_reg_tuples(&[0u8; 6], 1, 1),
+        Err(Arm64ImageError::InvalidDtb)
+    );
+
+    // Board compatibility requires the most-specific entry to match, so
+    // different boards sharing the same SoC compatible are rejected.
+    assert_eq!(
+        check_board_compatible(
+            &["xunlong,orangepi-5-plus", "rockchip,rk3588"],
+            &["xunlong,orangepi-5-plus", "rockchip,rk3588"],
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_board_compatible(
+            &["xunlong,orangepi-5-plus", "rockchip,rk3588"],
+            &["xunlong,orangepi-5-plus"],
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_board_compatible(
+            &["xunlong,orangepi-5-plus", "rockchip,rk3588"],
+            &["radxa,rock-5b", "rockchip,rk3588"],
+        ),
+        Err(Arm64ImageError::InvalidDtb)
+    );
+    assert_eq!(
+        check_board_compatible(&["linux,dummy-virt"], &[]),
+        Err(Arm64ImageError::InvalidDtb)
+    );
+
+    // Reservations reject no-map mismatches and merge memreserve entries.
+    assert_eq!(
+        check_reserved_memory_conflict(&[(0x10_0000, 0x2000)], true, &[(0x10_1000, 0x2000)], false),
+        Err(Arm64ImageError::OverlappingRanges)
+    );
+    assert_eq!(
+        check_reserved_memory_conflict(&[(0x10_0000, 0x2000)], true, &[(0x10_1000, 0x2000)], true),
+        Ok(())
+    );
+    assert_eq!(
+        merge_memreserve_entries(
+            &[(0x2000, 0x1000), (0, 0)],
+            &[(0x2000, 0x1000), (0x8000, 0x4000)],
+        ),
+        Ok(vec![(0x2000, 0x1000), (0x8000, 0x4000)])
+    );
+    assert_eq!(
+        check_no_overlap_with_ranges(&[(0x4000, 0x1000)], &[(0x4800, 0x1000)]),
+        Err(Arm64ImageError::OverlappingRanges)
+    );
 }
 
 #[test]

@@ -12,9 +12,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "arceos-direct")]
+use axloader::http_control::MAX_ARM64_KERNEL_BYTES;
+#[cfg(feature = "arceos-efi")]
+use axloader::http_control::MAX_IMAGE_BYTES;
 use axloader::{
     boot_job::BootJob,
-    http_control::MAX_IMAGE_BYTES,
     http_session::{
         BodyReadError, BootBackend, BootController, ControllerConfig, OtaBackend, RequestIo,
         SessionAction, format_http_response, format_serial_beacon_frame, hex_encode,
@@ -128,6 +131,7 @@ impl BootBackend for Arm64Backend {
             kernel,
             job.manifest().cmdline.as_deref(),
             job.initramfs(),
+            job.dtb(),
         )
     }
 }
@@ -325,6 +329,10 @@ struct Interface {
 
 fn new_controller(epoch: String, serial_id: String, interface: Interface) -> BootController {
     let parameters = active_serial_parameters();
+    #[cfg(feature = "arceos-direct")]
+    let max_kernel_bytes = MAX_ARM64_KERNEL_BYTES;
+    #[cfg(feature = "arceos-efi")]
+    let max_kernel_bytes = MAX_IMAGE_BYTES;
     BootController::new(ControllerConfig {
         epoch,
         mac_address: interface.mac,
@@ -332,7 +340,7 @@ fn new_controller(epoch: String, serial_id: String, interface: Interface) -> Boo
         arch_name: ARCH_NAME,
         loader_version: env!("CARGO_PKG_VERSION"),
         hardware: LoaderHardwareInfo::default(),
-        max_kernel_bytes: MAX_IMAGE_BYTES,
+        max_kernel_bytes,
         max_initramfs_bytes: MAX_HTTP_BOOT_INITRAMFS_BYTES,
         serial: LoaderSerialStatus {
             serial_id,

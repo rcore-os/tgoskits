@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod elf_image;
 
 pub mod arm64_image;
+pub mod boot_fetch;
 pub mod boot_job;
 pub mod efi_image;
 pub mod elf;

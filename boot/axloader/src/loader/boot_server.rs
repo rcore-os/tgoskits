@@ -25,14 +25,18 @@ impl BootBackend for UefiBackend {
     fn prepare(&mut self, job: &BootJob) -> Result<Self::Execution, DeviceOperationError> {
         let bytes = job.kernel().expect("prepare checked kernel presence");
         let elf = elf_loader::load_elf(bytes).map_err(|error| error.device_error())?;
-        BootExecution::prepare(elf, job.manifest().cmdline.as_deref(), job.initramfs()).map_err(
-            |error| {
-                operation_error(
-                    "handoff_prepare_failed",
-                    format!("EFI handoff preparation failed: {error}"),
-                )
-            },
+        BootExecution::prepare(
+            elf,
+            job.manifest().cmdline.as_deref(),
+            job.initramfs(),
+            job.dtb(),
         )
+        .map_err(|error| {
+            operation_error(
+                "handoff_prepare_failed",
+                format!("EFI handoff preparation failed: {error}"),
+            )
+        })
     }
 
     fn cancel_execution(execution: Self::Execution) {

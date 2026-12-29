@@ -122,6 +122,30 @@ pub struct ArgsTestBoard {
     /// Override device HTTP v7 port
     #[arg(long, default_value_t = 2999)]
     pub device_port: u16,
+
+    /// Raw uncompressed standard AArch64 Linux Image to boot instead of built-in Hello
+    #[arg(long, value_name = "PATH", requires = "success_regex")]
+    pub kernel: Option<PathBuf>,
+
+    /// Target device tree blob (DTB) passed with --kernel
+    #[arg(long = "target-dtb", value_name = "PATH", requires = "kernel")]
+    pub target_dtb: Option<PathBuf>,
+
+    /// Device tree overlay (.dtbo) applied onto --target-dtb in order before sending
+    #[arg(long = "overlay", value_name = "PATH", requires = "target_dtb")]
+    pub overlays: Vec<PathBuf>,
+
+    /// Initramfs image passed with --kernel
+    #[arg(long, value_name = "PATH", requires = "kernel")]
+    pub initramfs: Option<PathBuf>,
+
+    /// Exact command line passed with --kernel (no run marker or console args are injected)
+    #[arg(long, value_name = "STRING", requires = "kernel")]
+    pub cmdline: Option<String>,
+
+    /// Regex required after `runtime_handoff_devices_stopped` for --kernel
+    #[arg(long = "success-regex", value_name = "REGEX", requires = "kernel")]
+    pub success_regex: Option<String>,
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]

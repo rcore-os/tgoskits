@@ -1,5 +1,5 @@
 board_type = "OrangePi-5-Plus"
-cmdline = "root=PARTLABEL=bootfs ro rootfstype=vfat console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 axloader.file=/orangepiEnv.txt"
+cmdline = "root=PARTLABEL=bootfs ro rootfstype=vfat console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 irqchip.gicv3_nolpi=1 axloader.file=/orangepiEnv.txt"
 uboot_cmd = [
   "pci enum",
   "bootdev hunt ethernet",

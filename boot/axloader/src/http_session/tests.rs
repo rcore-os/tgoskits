@@ -2,9 +2,9 @@ use alloc::{collections::VecDeque, format, rc::Rc, string::String, vec, vec::Vec
 use core::cell::Cell;
 
 use httpboot_protocol::{
-    DEVICE_PROTOCOL_VERSION, DEVICE_PROTOCOL_VERSION_HEADER, DeviceBootImage, DeviceBootJob,
-    DeviceOperationError, LoaderDeviceStatus, LoaderHardwareInfo, LoaderOtaState,
-    LoaderSerialStatus, MacAddress, OtaSource, SerialBinding, SerialBindingMode,
+    BootCapabilities, DEVICE_PROTOCOL_VERSION, DEVICE_PROTOCOL_VERSION_HEADER, DeviceBootImage,
+    DeviceBootJob, DeviceBootStatus, DeviceOperationError, LoaderDeviceStatus, LoaderHardwareInfo,
+    LoaderOtaState, LoaderSerialStatus, MacAddress, OtaSource, SerialBinding, SerialBindingMode,
     SerialFrameDecoder, SerialParameters, SerialProtocolError,
 };
 use sha2::{Digest, Sha256};
@@ -44,6 +44,7 @@ impl Drop for MockExecution {
 
 struct MockBoot {
     fail_prepare: Option<DeviceOperationError>,
+    last_dtb: Option<Vec<u8>>,
     cancelled: Rc<Cell<usize>>,
     dropped: Rc<Cell<usize>>,
 }
@@ -52,6 +53,7 @@ impl Default for MockBoot {
     fn default() -> Self {
         Self {
             fail_prepare: None,
+            last_dtb: None,
             cancelled: Rc::new(Cell::new(0)),
             dropped: Rc::new(Cell::new(0)),
         }
@@ -61,10 +63,11 @@ impl Default for MockBoot {
 impl BootBackend for MockBoot {
     type Execution = MockExecution;
 
-    fn prepare(&mut self, _job: &BootJob) -> Result<Self::Execution, DeviceOperationError> {
+    fn prepare(&mut self, job: &BootJob) -> Result<Self::Execution, DeviceOperationError> {
         if let Some(error) = self.fail_prepare.take() {
             return Err(error);
         }
+        self.last_dtb = job.dtb().map(<[u8]>::to_vec);
         Ok(MockExecution {
             cancelled: self.cancelled.clone(),
             dropped: self.dropped.clone(),
@@ -285,6 +288,7 @@ fn create_and_upload_ready_job(
         boot_id: id.into(),
         kernel: image_desc(kernel),
         initramfs: initramfs.map(image_desc),
+        dtb: None,
         cmdline: Some("console=ttyS0".into()),
     };
     let manifest_body = serde_json::to_vec(&manifest).unwrap();
@@ -387,6 +391,8 @@ fn no_ota_reports_null_and_rejects_ota_endpoints() {
     let status: LoaderDeviceStatus = serde_json::from_slice(&io.response_body).unwrap();
     assert!(status.ota.is_none());
     assert_eq!(status.arch, "aarch64");
+    let caps = status.boot_capabilities.expect("boot_capabilities");
+    assert_eq!(caps.max_kernel_bytes, MAX_IMAGE_BYTES as u64);
 
     for req in [
         "GET /api/v1/ota/status HTTP/1.1\r\n\r\n".into(),
@@ -419,6 +425,7 @@ fn upload_preflight_and_failed_job_replay_skip_body_reads() {
         boot_id: "job-1".into(),
         kernel: image_desc(kernel),
         initramfs: None,
+        dtb: None,
         cmdline: None,
     })
     .unwrap();
@@ -653,4 +660,92 @@ fn serial_beacon_policy_handles_bound_unready_and_invalid_states() {
     assert_eq!(ctrl.serial_beacon_id(), None);
     assert_eq!(beacon_serial_id(ctrl.serial(), true), None);
     assert!(is_serial_bound(ctrl.serial()));
+}
+
+#[test]
+fn dtb_upload_flow_and_unsupported_capability_are_enforced() {
+    let kernel = b"kern";
+    let initramfs = b"init";
+    let dtb = b"fdt-bytes";
+    let manifest_body = serde_json::to_vec(&DeviceBootJob {
+        boot_id: "job-dtb".into(),
+        kernel: image_desc(kernel),
+        initramfs: Some(image_desc(initramfs)),
+        dtb: Some(image_desc(dtb)),
+        cmdline: Some("console=ttyAMA0".into()),
+    })
+    .unwrap();
+    let create = format!(
+        "POST /api/v1/boot/jobs HTTP/1.1\r\n{DEVICE_PROTOCOL_VERSION_HEADER}: \
+         {DEVICE_PROTOCOL_VERSION}\r\nX-Boot-Epoch: {TEST_EPOCH}\r\nContent-Length: {}\r\n\r\n",
+        manifest_body.len()
+    );
+
+    let mut unsupported = controller();
+    unsupported.set_boot_capabilities(BootCapabilities {
+        dtb: false,
+        max_kernel_bytes: MAX_IMAGE_BYTES as u64,
+        entry_el: None,
+    });
+    let mut boot = MockBoot::default();
+    let (_, io) = send(&mut unsupported, &mut boot, None, &create, &manifest_body);
+    assert_eq!(io.response_status.as_deref(), Some("409 Conflict"));
+    let err: DeviceOperationError = serde_json::from_slice(&io.response_body).unwrap();
+    assert_eq!(err.code, "dtb_unsupported");
+    assert!(!unsupported.busy());
+
+    let mut ctrl = controller();
+    ctrl.set_boot_capabilities(BootCapabilities {
+        dtb: true,
+        max_kernel_bytes: MAX_IMAGE_BYTES as u64,
+        entry_el: Some(1),
+    });
+    grant_serial(&mut ctrl, &mut boot);
+    let (_, io) = send(&mut ctrl, &mut boot, None, &create, &manifest_body);
+    assert_eq!(io.response_status.as_deref(), Some("201 Created"));
+    let status: DeviceBootStatus = serde_json::from_slice(&io.response_body).unwrap();
+    assert!(!status.dtb_received);
+
+    for (name, bytes) in [
+        ("kernel", kernel.as_slice()),
+        ("initramfs", initramfs.as_slice()),
+    ] {
+        let req = format!(
+            "PUT /api/v1/boot/jobs/job-dtb/{name} HTTP/1.1\r\n{DEVICE_PROTOCOL_VERSION_HEADER}: \
+             {DEVICE_PROTOCOL_VERSION}\r\nX-Boot-Epoch: {TEST_EPOCH}\r\nX-Image-Sha256: \
+             {}\r\nContent-Length: {}\r\n\r\n",
+            hex_encode(&Sha256::digest(bytes)),
+            bytes.len()
+        );
+        let (_, io) = send(&mut ctrl, &mut boot, None, &req, bytes);
+        assert_eq!(io.response_status.as_deref(), Some("200 OK"));
+    }
+
+    let start = format!(
+        "POST /api/v1/boot/jobs/job-dtb/start HTTP/1.1\r\n{DEVICE_PROTOCOL_VERSION_HEADER}: \
+         {DEVICE_PROTOCOL_VERSION}\r\nX-Boot-Epoch: {TEST_EPOCH}\r\nX-Serial-Binding: \
+         {TEST_BINDING}\r\n\r\n"
+    );
+    let (_, io) = send(&mut ctrl, &mut boot, None, &start, b"");
+    assert_eq!(io.response_status.as_deref(), Some("409 Conflict"));
+    let err: DeviceOperationError = serde_json::from_slice(&io.response_body).unwrap();
+    assert_eq!(err.code, "dtb_not_uploaded");
+
+    let dtb_req = format!(
+        "PUT /api/v1/boot/jobs/job-dtb/dtb HTTP/1.1\r\n{DEVICE_PROTOCOL_VERSION_HEADER}: \
+         {DEVICE_PROTOCOL_VERSION}\r\nX-Boot-Epoch: {TEST_EPOCH}\r\nX-Image-Sha256: \
+         {}\r\nContent-Length: {}\r\n\r\n",
+        hex_encode(&Sha256::digest(dtb)),
+        dtb.len()
+    );
+    let (_, io) = send(&mut ctrl, &mut boot, None, &dtb_req, dtb);
+    assert_eq!(io.response_status.as_deref(), Some("200 OK"));
+    let status: DeviceBootStatus = serde_json::from_slice(&io.response_body).unwrap();
+    assert!(status.dtb_received);
+    assert_eq!(status.phase, "ready");
+
+    let (result, io) = send(&mut ctrl, &mut boot, None, &start, b"");
+    assert!(matches!(result, Ok(SessionAction::Boot { .. })));
+    assert_eq!(io.response_status.as_deref(), Some("202 Accepted"));
+    assert_eq!(boot.last_dtb.as_deref(), Some(dtb.as_slice()));
 }

@@ -1661,7 +1661,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
- "httpboot-protocol",
+ "httpboot-protocol 0.6.1",
  "image 0.25.10",
  "indicatif",
  "jkconfig",
@@ -1823,7 +1823,7 @@ dependencies = [
  "efi-boot",
  "fdt-edit",
  "fdt-raw",
- "httpboot-protocol",
+ "httpboot-protocol 0.7.0",
  "object 0.40.0",
  "serde",
  "serde_json",
@@ -4588,6 +4588,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "httpboot-protocol"
+version = "0.7.0"
+source = "git+https://github.com/drivercraft/ostool?rev=390ec615c544fde9362724849fc6199603d0b882#390ec615c544fde9362724849fc6199603d0b882"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "httpdate"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6363,7 +6372,7 @@ dependencies = [
  "fdt-edit",
  "fitimage",
  "futures",
- "httpboot-protocol",
+ "httpboot-protocol 0.6.1",
  "indicatif",
  "jkconfig",
  "log",
@@ -6397,7 +6406,7 @@ checksum = "249c261f050fd3d242f18cba3b25cd5dbdd5dd251f4ed7b00af84014f05f63d1"
 dependencies = [
  "anyhow",
  "chrono",
- "httpboot-protocol",
+ "httpboot-protocol 0.6.1",
  "log",
  "nix 0.30.1",
  "nusb",
@@ -6424,7 +6433,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8971d34e1fb1e8dbf4d64a48a1933fc5decf7eafa4e34f954f53f2f91147030"
 dependencies = [
  "futures-util",
- "httpboot-protocol",
+ "httpboot-protocol 0.6.1",
  "libc",
  "log",
  "nix 0.30.1",
@@ -6449,7 +6458,7 @@ dependencies = [
  "fs4",
  "futures",
  "futures-util",
- "httpboot-protocol",
+ "httpboot-protocol 0.6.1",
  "keyring",
  "log",
  "mime_guess",

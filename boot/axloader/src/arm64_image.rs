@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+use alloc::vec::Vec;
+
 /// Byte length of the architectural AArch64 Linux `Image` header.
 pub const IMAGE_HEADER_SIZE: usize = 64;
 /// Little-endian magic (`"ARM\x64"`) stored at header offset `0x38`.
@@ -14,6 +16,14 @@ pub const IMAGE_MAGIC: u32 = 0x644d_5241;
 pub const IMAGE_ALIGNMENT: u64 = 2 * 1024 * 1024;
 /// Base translation granule supported by this handoff implementation.
 pub const PAGE_SIZE: u64 = 4096;
+/// Required alignment of the 32 GiB window shared by Linux kernel and initrd.
+pub const INITRD_WINDOW_ALIGN: u64 = 1024 * 1024 * 1024;
+/// Maximum size of the 1 GiB-aligned window shared by Linux kernel and initrd.
+pub const INITRD_WINDOW_SIZE: u64 = 32 * INITRD_WINDOW_ALIGN;
+/// Devicetree specification default `#address-cells` for the root node.
+pub const DEFAULT_ROOT_ADDRESS_CELLS: u8 = 2;
+/// Devicetree specification default `#size-cells` for the root node.
+pub const DEFAULT_ROOT_SIZE_CELLS: u8 = 1;
 /// Maximum byte length allowed for the prepared output DTB.
 pub const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
 /// Maximum byte length accepted when reading the live firmware source DTB.
@@ -203,6 +213,241 @@ pub fn is_loader_chosen_property(name: &str) -> bool {
         || name.starts_with("linux,uefi-")
 }
 
+/// Returns whether a property carries a node phandle that must not be blindly
+/// copied across independent device trees.
+pub fn is_phandle_property(name: &str) -> bool {
+    matches!(name, "phandle" | "linux,phandle")
+}
+
+/// Validates a devicetree `#address-cells` or `#size-cells` count supported by
+/// this loader (`1` or `2`).
+pub fn validate_cell_count(cells: u32) -> Result<u8, Arm64ImageError> {
+    match cells {
+        1 => Ok(1),
+        2 => Ok(2),
+        _ => Err(Arm64ImageError::InvalidDtb),
+    }
+}
+
+/// Encodes an integer into big-endian devicetree cell bytes without truncation.
+pub fn encode_cells_be(value: u64, cells: u8) -> Result<Vec<u8>, Arm64ImageError> {
+    match cells {
+        1 => {
+            let narrowed = u32::try_from(value).map_err(|_| Arm64ImageError::AddressOverflow)?;
+            Ok(narrowed.to_be_bytes().to_vec())
+        }
+        2 => Ok(value.to_be_bytes().to_vec()),
+        _ => Err(Arm64ImageError::InvalidDtb),
+    }
+}
+
+/// Decodes a single big-endian devicetree value occupying `cells` 32-bit cells.
+pub fn decode_cells_be(bytes: &[u8], cells: u8) -> Result<u64, Arm64ImageError> {
+    match (cells, bytes.len()) {
+        (1, 4) => {
+            let raw: [u8; 4] = bytes.try_into().map_err(|_| Arm64ImageError::InvalidDtb)?;
+            Ok(u64::from(u32::from_be_bytes(raw)))
+        }
+        (2, 8) => {
+            let raw: [u8; 8] = bytes.try_into().map_err(|_| Arm64ImageError::InvalidDtb)?;
+            Ok(u64::from_be_bytes(raw))
+        }
+        _ => Err(Arm64ImageError::InvalidDtb),
+    }
+}
+
+/// Decodes `(address, size)` pairs from a devicetree `reg` property and checks
+/// every tuple against `u64` overflow.
+pub fn decode_reg_tuples(
+    bytes: &[u8],
+    address_cells: u8,
+    size_cells: u8,
+) -> Result<Vec<(u64, u64)>, Arm64ImageError> {
+    let addr_len = cell_bytes(address_cells)?;
+    let size_len = cell_bytes(size_cells)?;
+    let tuple_len = addr_len
+        .checked_add(size_len)
+        .ok_or(Arm64ImageError::AddressOverflow)?;
+    if bytes.is_empty() || !bytes.len().is_multiple_of(tuple_len) {
+        return Err(Arm64ImageError::InvalidDtb);
+    }
+
+    let mut tuples = Vec::with_capacity(bytes.len() / tuple_len);
+    for chunk in bytes.chunks_exact(tuple_len) {
+        let (addr_bytes, size_bytes) = chunk.split_at(addr_len);
+        let address = decode_cells_be(addr_bytes, address_cells)?;
+        let size = decode_cells_be(size_bytes, size_cells)?;
+        address
+            .checked_add(size)
+            .ok_or(Arm64ImageError::AddressOverflow)?;
+        tuples.push((address, size));
+    }
+    Ok(tuples)
+}
+
+/// Encodes `(address, size)` pairs into a devicetree `reg` property using the
+/// target node's cell widths, rejecting overflow or narrowing.
+pub fn encode_reg_tuples(
+    tuples: &[(u64, u64)],
+    address_cells: u8,
+    size_cells: u8,
+) -> Result<Vec<u8>, Arm64ImageError> {
+    let addr_len = cell_bytes(address_cells)?;
+    let size_len = cell_bytes(size_cells)?;
+    if tuples.is_empty() {
+        return Err(Arm64ImageError::InvalidDtb);
+    }
+
+    let mut out = Vec::with_capacity(tuples.len() * (addr_len + size_len));
+    for &(address, size) in tuples {
+        address
+            .checked_add(size)
+            .ok_or(Arm64ImageError::AddressOverflow)?;
+        out.extend_from_slice(&encode_cells_be(address, address_cells)?);
+        out.extend_from_slice(&encode_cells_be(size, size_cells)?);
+    }
+    Ok(out)
+}
+
+/// Verifies that an explicit target DTB describes the same board as the live
+/// firmware DTB by comparing their most-specific root `compatible` entries.
+pub fn check_board_compatible(live: &[&str], target: &[&str]) -> Result<(), Arm64ImageError> {
+    let (Some(&live_board), Some(&target_board)) = (live.first(), target.first()) else {
+        return Err(Arm64ImageError::InvalidDtb);
+    };
+    if live.iter().any(|entry| entry.is_empty()) || target.iter().any(|entry| entry.is_empty()) {
+        return Err(Arm64ImageError::InvalidDtb);
+    }
+    if live_board != target_board {
+        return Err(Arm64ImageError::InvalidDtb);
+    }
+    Ok(())
+}
+
+/// Rejects overlapping `/reserved-memory` ranges that disagree on `no-map`.
+pub fn check_reserved_memory_conflict(
+    live_ranges: &[(u64, u64)],
+    live_no_map: bool,
+    target_ranges: &[(u64, u64)],
+    target_no_map: bool,
+) -> Result<(), Arm64ImageError> {
+    if live_no_map == target_no_map {
+        return Ok(());
+    }
+    for &(live_start, live_len) in live_ranges {
+        for &(target_start, target_len) in target_ranges {
+            if ranges_overlap(live_start, live_len, target_start, target_len)? {
+                return Err(Arm64ImageError::OverlappingRanges);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merges header `memreserve` entries from the target and live DTBs, dropping
+/// zero-sized placeholders and duplicates while checking for overflow.
+pub fn merge_memreserve_entries(
+    target: &[(u64, u64)],
+    live: &[(u64, u64)],
+) -> Result<Vec<(u64, u64)>, Arm64ImageError> {
+    let mut merged = Vec::with_capacity(target.len() + live.len());
+    for &(address, size) in target.iter().chain(live.iter()) {
+        if size == 0 {
+            continue;
+        }
+        address
+            .checked_add(size)
+            .ok_or(Arm64ImageError::AddressOverflow)?;
+        if !merged.contains(&(address, size)) {
+            merged.push((address, size));
+        }
+    }
+    Ok(merged)
+}
+
+/// Verifies that no owned range overlaps any range in `reserved`.
+pub fn check_no_overlap_with_ranges(
+    owned: &[(u64, u64)],
+    reserved: &[(u64, u64)],
+) -> Result<(), Arm64ImageError> {
+    for &(owned_start, owned_len) in owned {
+        for &(rsv_start, rsv_len) in reserved {
+            if ranges_overlap(owned_start, owned_len, rsv_start, rsv_len)? {
+                return Err(Arm64ImageError::OverlappingRanges);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that both the kernel and initrd fit inside a single 1 GiB-aligned
+/// window of at most 32 GiB, as required by the Linux AArch64 boot protocol.
+pub fn check_kernel_initrd_window(
+    kernel_start: u64,
+    kernel_len: u64,
+    initrd_start: u64,
+    initrd_len: u64,
+) -> Result<(), Arm64ImageError> {
+    if kernel_len == 0 {
+        return Err(Arm64ImageError::ZeroImageSize);
+    }
+    let kernel_end = effective_load_end(kernel_start, kernel_len)?;
+    let initrd_end = effective_load_end(initrd_start, initrd_len)?;
+    let (min_start, max_end) = if initrd_len == 0 {
+        (kernel_start, kernel_end)
+    } else {
+        (kernel_start.min(initrd_start), kernel_end.max(initrd_end))
+    };
+    let window_base = min_start & !(INITRD_WINDOW_ALIGN - 1);
+    let window_limit = window_base
+        .checked_add(INITRD_WINDOW_SIZE)
+        .ok_or(Arm64ImageError::AddressOverflow)?;
+    if max_end > window_limit {
+        return Err(Arm64ImageError::OutsideAddressWindow);
+    }
+    Ok(())
+}
+
+/// Returns up to two candidate `[start, end)` allocation windows for an initrd
+/// such that any non-empty initrd allocated within either window shares a
+/// 1 GiB-aligned 32 GiB window with the loaded kernel and stays below
+/// `window_end`.
+pub fn kernel_initrd_allocation_windows(
+    kernel_start: u64,
+    kernel_len: u64,
+    window_end: u64,
+) -> Result<((u64, u64), Option<(u64, u64)>), Arm64ImageError> {
+    if kernel_len == 0 {
+        return Err(Arm64ImageError::ZeroImageSize);
+    }
+    let kernel_end = effective_load_end(kernel_start, kernel_len)?;
+    if kernel_end > window_end {
+        return Err(Arm64ImageError::OutsideAddressWindow);
+    }
+    let primary_base = kernel_start & !(INITRD_WINDOW_ALIGN - 1);
+    let primary_limit = primary_base
+        .checked_add(INITRD_WINDOW_SIZE)
+        .ok_or(Arm64ImageError::AddressOverflow)?;
+    if kernel_end > primary_limit {
+        return Err(Arm64ImageError::OutsideAddressWindow);
+    }
+    let primary = (primary_base, primary_limit.min(window_end));
+
+    let aligned_end = kernel_end
+        .checked_next_multiple_of(INITRD_WINDOW_ALIGN)
+        .ok_or(Arm64ImageError::AddressOverflow)?;
+    let min_base = aligned_end.saturating_sub(INITRD_WINDOW_SIZE);
+    let fallback = if min_base < primary_base {
+        let fallback_limit = min_base
+            .checked_add(INITRD_WINDOW_SIZE)
+            .ok_or(Arm64ImageError::AddressOverflow)?;
+        Some((min_base, fallback_limit.min(window_end)))
+    } else {
+        None
+    };
+    Ok((primary, fallback))
+}
+
 /// Checks whether two half-open physical ranges `[start, start + len)` overlap.
 ///
 /// Zero-length ranges never overlap. Overflowing ranges return
@@ -272,6 +517,7 @@ pub fn check_common_window(
 
     if let Some((initrd_start, initrd_len)) = initrd {
         check_in_window(initrd_start, initrd_len, window_end)?;
+        check_kernel_initrd_window(kernel_start, kernel_len, initrd_start, initrd_len)?;
         check_disjoint_ranges(&[
             (kernel_start, kernel_len),
             (initrd_start, initrd_len),
@@ -375,6 +621,14 @@ fn validate_layout(
         file_len,
         allocation_bytes,
     })
+}
+
+fn cell_bytes(cells: u8) -> Result<usize, Arm64ImageError> {
+    match cells {
+        1 => Ok(4),
+        2 => Ok(8),
+        _ => Err(Arm64ImageError::InvalidDtb),
+    }
 }
 
 fn check_in_window(start: u64, len: u64, window_end: u64) -> Result<(), Arm64ImageError> {

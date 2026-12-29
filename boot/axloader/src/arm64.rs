@@ -1,4 +1,4 @@
-//! Direct AArch64 EL1 handoff for validated uncompressed Linux `Image` payloads.
+//! Direct AArch64 handoff at the active exception level for validated uncompressed Linux `Image` payloads.
 //!
 //! All validation, page allocation, FDT cloning, trampoline copying, and
 //! dedicated identity-table construction happen in [`BootExecution::prepare`]
@@ -12,8 +12,11 @@ use alloc::{
 use core::{num::NonZeroUsize, ptr};
 
 use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
+#[cfg(not(feature = "direct-el2"))]
+use ax_cpu::boot::El1 as ActiveEl;
+#[cfg(feature = "direct-el2")]
+use ax_cpu::boot::El2 as ActiveEl;
 use ax_cpu::{
-    boot::El1,
     cache::{CacheRange, DataCacheOperation, flush_icache_all, maintain_dcache_to_poc},
     registers::current_exception_level,
 };
@@ -25,21 +28,29 @@ use ax_plat::{
 use ax_runtime::{emergency_console, handoff};
 use axloader::{
     arm64_image::{
-        self, Arm64ImageError, IMAGE_ALIGNMENT, MAX_DTB_SIZE, MAX_SOURCE_DTB_SIZE,
-        NORMAL_WB_RW_ALLOC_MAIR_ATTR, ValidatedArm64Image,
+        self, Arm64ImageError, IMAGE_ALIGNMENT, NORMAL_WB_RW_ALLOC_MAIR_ATTR, ValidatedArm64Image,
     },
     boot_job::operation_error,
 };
-use fdt_edit::{Fdt as EditableFdt, Node, Property};
-use fdt_raw::Fdt as RawFdt;
 use httpboot_protocol::DeviceOperationError;
-use someboot::mem::NoMapRegions;
+
+mod dtb;
+
+use self::dtb::{
+    SourceFdt, ValidatedTargetFdt, build_target_dtb, collect_forbidden_ranges, read_live_fdt,
+    read_target_fdt,
+};
 
 /// MAIR attribute slot assigned to Normal Write-Back memory by the shared
 /// AArch64 stage-one descriptor encoder.
 const STAGE_ONE_NORMAL_MAIR_SLOT: u8 = 1;
 
-/// Owned physical buffers prepared for an irreversible AArch64 EL1 handoff.
+#[cfg(not(feature = "direct-el2"))]
+const EXPECTED_EXCEPTION_LEVEL: usize = 1;
+#[cfg(feature = "direct-el2")]
+const EXPECTED_EXCEPTION_LEVEL: usize = 2;
+
+/// Owned physical buffers prepared for an irreversible AArch64 handoff.
 pub(crate) struct BootExecution {
     kernel: OwnedRegion,
     initrd: Option<InitrdRegion>,
@@ -63,7 +74,15 @@ struct InitrdRegion {
 }
 
 struct IdentityPageTable {
-    levels: [OwnedRegion; 4],
+    tables: Vec<OwnedRegion>,
+    #[cfg(feature = "direct-el2")]
+    switch_mappings: Vec<PageMapping>,
+}
+
+#[derive(Clone, Copy)]
+struct PageMapping {
+    va: u64,
+    pa: u64,
 }
 
 struct TranslationGeometry {
@@ -72,55 +91,80 @@ struct TranslationGeometry {
     stage_one: StageOneGeometry,
 }
 
-struct SourceFdt<'a> {
-    bytes: &'a [u8],
-    phys: u64,
-    reservations: Vec<(u64, u64)>,
-}
-
 impl BootExecution {
-    /// Validates the uploaded kernel, command line, and optional initramfs,
-    /// allocates all target physical buffers, rewrites a private DTB copy, and
-    /// prepares an identity-mapped trampoline without mutating active state.
+    /// Validates the uploaded kernel, command line, optional initramfs, and
+    /// optional target DTB, allocates all target physical buffers, prepares a
+    /// private DTB copy, and prepares an identity-mapped trampoline without
+    /// mutating active state.
     pub(crate) fn prepare(
         kernel: &[u8],
         cmdline: Option<&str>,
         initramfs: Option<&[u8]>,
+        target_dtb: Option<&[u8]>,
     ) -> Result<Self, DeviceOperationError> {
         if !handoff::supported() {
             return Err(prepare_error(
                 "runtime handoff is unsupported in this configuration",
             ));
         }
-        if current_exception_level() != 1 {
-            return Err(prepare_error("AArch64 direct handoff requires current EL1"));
+        if current_exception_level() != EXPECTED_EXCEPTION_LEVEL {
+            return Err(prepare_error(alloc::format!(
+                "AArch64 direct handoff requires current EL{EXPECTED_EXCEPTION_LEVEL}"
+            )));
         }
-        if !El1::is_mmu_enabled() {
-            return Err(prepare_error(
-                "AArch64 EL1 MMU must be enabled before preparing identity trampoline",
-            ));
+        if !ActiveEl::is_mmu_enabled() {
+            return Err(prepare_error(alloc::format!(
+                "AArch64 EL{EXPECTED_EXCEPTION_LEVEL} MMU must be enabled before preparing \
+                 transition trampoline"
+            )));
         }
         if let Some(value) = cmdline {
             arm64_image::validate_cmdline(value)
                 .map_err(|error| operation_error("invalid_boot_manifest", error.to_string()))?;
         }
 
+        // The counter frequency is a firmware property shared by all CPUs.
+        // Never guess it, or change it on just the primary CPU.
+        let counter_hz = ax_cpu::timer::counter_frequency();
+        if counter_hz == 0 {
+            return Err(prepare_error("firmware did not initialize CNTFRQ_EL0"));
+        }
         let validated = arm64_image::parse_and_validate(kernel).map_err(image_error)?;
         let geometry = probe_translation_geometry()?;
         let source_fdt = read_live_fdt()?;
+        let target_fdt = target_dtb
+            .map(|bytes| read_target_fdt(bytes, &source_fdt))
+            .transpose()?;
+        let output_root_addr_cells = target_fdt
+            .as_ref()
+            .map_or(source_fdt.root_address_cells(), |item| {
+                item.root_address_cells()
+            });
+        let forbidden_ranges = collect_forbidden_ranges(&source_fdt, target_fdt.as_ref())?;
         let window = placement_window(geometry.window_end)?;
 
-        let kernel_region = allocate_and_copy_kernel(&validated, kernel, window)?;
+        let kernel_region =
+            allocate_and_copy_kernel(&validated, kernel, window, &forbidden_ranges)?;
+        let initrd_window_end = if output_root_addr_cells == 1 {
+            geometry.window_end.min(1u64 << 32)
+        } else {
+            geometry.window_end
+        };
         let initrd_region = match initramfs.filter(|bytes| !bytes.is_empty()) {
-            Some(bytes) => Some(allocate_and_copy_initrd(bytes, window)?),
+            Some(bytes) => Some(allocate_and_copy_initrd(
+                bytes,
+                &kernel_region,
+                initrd_window_end,
+                &forbidden_ranges,
+            )?),
             None => None,
         };
         let initrd_span = initrd_region
             .as_ref()
             .map(|item| (item.region.phys, item.payload_bytes as u64));
 
-        let dtb_bytes = build_target_dtb(source_fdt.bytes, cmdline, initrd_span)?;
-        let dtb_region = allocate_and_copy_bytes(&dtb_bytes, window, "DTB")?;
+        let dtb_bytes = build_target_dtb(&source_fdt, target_fdt.as_ref(), cmdline, initrd_span)?;
+        let dtb_region = allocate_and_copy_bytes(&dtb_bytes, window, &forbidden_ranges, "DTB")?;
         let trampoline = allocate_and_copy_trampoline(window)?;
         let identity_tables = IdentityPageTable::build(
             trampoline.phys,
@@ -138,10 +182,11 @@ impl BootExecution {
             text_offset: validated.header.text_offset,
             image_size: validated.header.image_size,
         };
-        execution.verify_layout(&source_fdt, geometry.window_end)?;
+        execution.verify_layout(&source_fdt, target_fdt.as_ref(), geometry.window_end)?;
         execution.sync_trampoline_and_tables()?;
         std::println!(
-            "arm64_prepared: entry={:#x} dtb={:#x} trampoline={:#x}",
+            "arm64_prepared: el={EXPECTED_EXCEPTION_LEVEL} cntfrq={counter_hz} entry={:#x} \
+             dtb={:#x} trampoline={:#x}",
             execution.kernel.phys,
             execution.dtb.phys,
             execution.trampoline.phys
@@ -150,7 +195,7 @@ impl BootExecution {
     }
 
     /// Shuts down runtime devices and transfers execution to the prepared
-    /// AArch64 `Image` at EL1 with MMU and caches disabled, `x0 = dtb_pa`, and
+    /// AArch64 `Image` at the current EL with the MMU and caches disabled, `x0 = dtb_pa`, and
     /// `x1..x3 = 0`.
     ///
     /// # Safety
@@ -164,7 +209,7 @@ impl BootExecution {
                 emergency_console::write_fmt(format_args!("arm64_handoff_aborted: {reason}\n"));
                 return;
             }
-            if current_exception_level() != 1 {
+            if current_exception_level() != EXPECTED_EXCEPTION_LEVEL {
                 emergency_console::write_fmt(format_args!(
                     "arm64_handoff_aborted: unexpected exception level\n"
                 ));
@@ -182,15 +227,14 @@ impl BootExecution {
             let kernel_pa = PhysAddr::from_usize(prepared.kernel.phys as usize);
             let trampoline_pa = PhysAddr::from_usize(prepared.trampoline.phys as usize);
 
-            // SAFETY: the bare-metal loader is the sole running CPU. Its
-            // firmware permits EL1 set/way operations, and no other CPU or
-            // DMA producer can access the hierarchy during the transition.
-            // All devices and IRQs are quiesced on the single CPU, every
-            // target buffer has been cleaned and invalidated to PoC, and the
-            // owned identity table maps `trampoline_pa` 1:1 with global RO+X
-            // Normal attributes matching active `MAIR_EL1`/`TCR_EL1`.
+            // SAFETY: the bare-metal loader is the sole running CPU with
+            // exclusive ownership of the cache hierarchy. All devices and IRQs
+            // are quiesced, every target buffer has been cleaned and
+            // invalidated to PoC, and the owned transition table maps the
+            // trampoline 1:1 (plus the live switch stub at EL2) with RO+X
+            // Normal attributes matching the active MAIR/TCR registers.
             unsafe {
-                El1::enter_kernel_via_trampoline(l0_pa, trampoline_pa, kernel_pa, dtb_pa);
+                ActiveEl::enter_kernel_via_trampoline(l0_pa, trampoline_pa, kernel_pa, dtb_pa);
             }
         };
 
@@ -203,12 +247,13 @@ impl BootExecution {
     fn verify_layout(
         &self,
         source_fdt: &SourceFdt<'_>,
+        target_fdt: Option<&ValidatedTargetFdt<'_>>,
         window_end: u64,
     ) -> Result<(), DeviceOperationError> {
         let initrd_span = self
             .initrd
             .as_ref()
-            .map(|item| (item.region.phys, item.payload_bytes as u64));
+            .map(|item| (item.region.phys, item.region.alloc_bytes as u64));
         arm64_image::check_common_window(
             self.kernel.phys,
             self.kernel.alloc_bytes as u64,
@@ -234,45 +279,39 @@ impl BootExecution {
         }
         arm64_image::check_disjoint_ranges(&owned_ranges).map_err(prepare_image_error)?;
 
-        let source_fdt_range = (source_fdt.phys, source_fdt.bytes.len() as u64);
-        for &(start, len) in &owned_ranges {
-            if arm64_image::ranges_overlap(start, len, source_fdt_range.0, source_fdt_range.1)
-                .map_err(prepare_image_error)?
-            {
-                return Err(prepare_error(
-                    "prepared buffer overlaps the live source DTB",
-                ));
-            }
-            for &(rsv_start, rsv_len) in &source_fdt.reservations {
-                if arm64_image::ranges_overlap(start, len, rsv_start, rsv_len)
-                    .map_err(prepare_image_error)?
-                {
-                    return Err(prepare_error(
-                        "prepared buffer overlaps a device-tree reserved region",
-                    ));
-                }
-            }
-        }
+        let forbidden_ranges = collect_forbidden_ranges(source_fdt, target_fdt)?;
+        arm64_image::check_no_overlap_with_ranges(&owned_ranges, &forbidden_ranges).map_err(
+            |error| match error {
+                Arm64ImageError::OverlappingRanges => prepare_error(
+                    "prepared buffer overlaps the live source DTB or a reserved region",
+                ),
+                other => prepare_image_error(other),
+            },
+        )?;
         check_no_overlap_with_platform_reserved(&owned_ranges)?;
         Ok(())
     }
 
     fn verify_against_snapshot(&self, execution: &ExecutionSnapshot) -> Result<(), &'static str> {
-        let mut owned = [(0u64, 0u64); 8];
+        self.identity_tables.verify_live_mappings()?;
+        let mut owned = [(0u64, 0u64); 16];
         let mut count = 0;
-        owned[count] = (self.kernel.phys, self.kernel.alloc_bytes as u64);
-        count += 1;
+        let mut push = |range: (u64, u64)| -> Result<(), &'static str> {
+            if count >= owned.len() {
+                return Err("too many prepared ranges for snapshot check");
+            }
+            owned[count] = range;
+            count += 1;
+            Ok(())
+        };
+        push((self.kernel.phys, self.kernel.alloc_bytes as u64))?;
         if let Some(initrd) = &self.initrd {
-            owned[count] = (initrd.region.phys, initrd.region.alloc_bytes as u64);
-            count += 1;
+            push((initrd.region.phys, initrd.region.alloc_bytes as u64))?;
         }
-        owned[count] = (self.dtb.phys, self.dtb.alloc_bytes as u64);
-        count += 1;
-        owned[count] = (self.trampoline.phys, self.trampoline.alloc_bytes as u64);
-        count += 1;
+        push((self.dtb.phys, self.dtb.alloc_bytes as u64))?;
+        push((self.trampoline.phys, self.trampoline.alloc_bytes as u64))?;
         for table in self.identity_tables.all_regions() {
-            owned[count] = (table.phys, table.alloc_bytes as u64);
-            count += 1;
+            push((table.phys, table.alloc_bytes as u64))?;
         }
 
         for &(start, len) in &owned[..count] {
@@ -331,21 +370,93 @@ impl IdentityPageTable {
         stage_one: StageOneGeometry,
         window: PhysAddrRange,
     ) -> Result<Self, DeviceOperationError> {
-        let indices = arm64_image::identity_pt_indices_for_levels(
-            trampoline_pa,
+        let window_end = window.end.as_usize() as u64;
+        let mut tables = Vec::with_capacity(7);
+        tables.push(allocate_zeroed_pages(
+            1,
+            None,
+            window,
+            UsageKind::PageTable,
+            "transition L0 table",
+        )?);
+        map_4k_page(
+            &mut tables,
+            PageMapping {
+                va: trampoline_pa,
+                pa: trampoline_pa,
+            },
             va_bits,
-            stage_one.level_bits,
-        )
-        .map_err(prepare_image_error)?;
-        let levels = [
-            allocate_zeroed_pages(1, None, window, UsageKind::PageTable, "identity L0 table")?,
-            allocate_zeroed_pages(1, None, window, UsageKind::PageTable, "identity L1 table")?,
-            allocate_zeroed_pages(1, None, window, UsageKind::PageTable, "identity L2 table")?,
-            allocate_zeroed_pages(1, None, window, UsageKind::PageTable, "identity L3 table")?,
-        ];
+            stage_one,
+            window,
+        )?;
 
-        for level in 0..3 {
-            let child_pa = levels[level + 1].phys;
+        #[cfg(feature = "direct-el2")]
+        let switch_mappings = {
+            let mappings = resolve_el2_switch_mappings(window_end)?;
+            for &mapping in &mappings {
+                map_4k_page(&mut tables, mapping, va_bits, stage_one, window)?;
+            }
+            mappings
+        };
+        #[cfg(not(feature = "direct-el2"))]
+        let _ = window_end;
+
+        Ok(Self {
+            tables,
+            #[cfg(feature = "direct-el2")]
+            switch_mappings,
+        })
+    }
+
+    fn root(&self) -> &OwnedRegion {
+        &self.tables[0]
+    }
+
+    fn all_regions(&self) -> &[OwnedRegion] {
+        &self.tables
+    }
+
+    fn verify_live_mappings(&self) -> Result<(), &'static str> {
+        #[cfg(feature = "direct-el2")]
+        {
+            if !ActiveEl::identity_geometry().is_some_and(|hw| !hw.vhe_enabled) {
+                return Err("EL2 VHE mode or invalid translation geometry at handoff");
+            }
+            for &mapping in &self.switch_mappings {
+                let live_pa = ActiveEl::translate_va(mapping.va as usize)
+                    .ok_or("failed to translate EL2 switch stub at handoff")?;
+                if live_pa.as_usize() as u64 != mapping.pa {
+                    return Err("EL2 switch stub physical mapping changed before handoff");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn map_4k_page(
+    tables: &mut Vec<OwnedRegion>,
+    mapping: PageMapping,
+    va_bits: u32,
+    stage_one: StageOneGeometry,
+    window: PhysAddrRange,
+) -> Result<(), DeviceOperationError> {
+    let indices =
+        arm64_image::identity_pt_indices_for_levels(mapping.va, va_bits, stage_one.level_bits)
+            .map_err(prepare_image_error)?;
+
+    let mut current = 0usize;
+    for &index in &indices[..3] {
+        let existing = read_pte(&tables[current], index);
+        if !stage_one_descriptors::present(existing) {
+            let child = allocate_zeroed_pages(
+                1,
+                None,
+                window,
+                UsageKind::PageTable,
+                "transition page table",
+            )?;
+            let child_pa = child.phys;
             let table_raw =
                 stage_one_descriptors::new_table(PhysAddr::from_usize(child_pa as usize));
             if !stage_one_descriptors::present(table_raw)
@@ -355,30 +466,92 @@ impl IdentityPageTable {
                     "stage-one descriptor encoder produced an invalid table entry",
                 ));
             }
-            write_pte(&levels[level], indices[level], table_raw);
+            write_pte(&tables[current], index, table_raw);
+            let child_index = tables.len();
+            tables.push(child);
+            current = child_index;
+        } else {
+            if stage_one_descriptors::huge(existing, true) {
+                return Err(prepare_error(
+                    "transition page table unexpectedly encountered a block descriptor",
+                ));
+            }
+            let child_pa = stage_one_descriptors::paddr(existing, true).as_usize() as u64;
+            current = tables
+                .iter()
+                .position(|table| table.phys == child_pa)
+                .ok_or_else(|| {
+                    prepare_error("transition page table references an unowned child table")
+                })?;
         }
-
-        // Request global read-only executable Normal memory: `!USER` keeps nG=0
-        // so `TCR_EL1.A1` cannot cause an ASID mismatch, and `!WRITE` remains
-        // executable even when `SCTLR_EL1.WXN` is set.
-        let leaf_raw = stage_one_descriptors::new_page(
-            PhysAddr::from_usize(trampoline_pa as usize),
-            MappingFlags::READ | MappingFlags::EXECUTE,
-            false,
-        );
-        verify_trampoline_leaf(leaf_raw, trampoline_pa)?;
-        write_pte(&levels[3], indices[3], leaf_raw);
-
-        Ok(Self { levels })
     }
 
-    fn root(&self) -> &OwnedRegion {
-        &self.levels[0]
+    // Request global read-only executable Normal memory: at EL1 `!USER` keeps
+    // nG=0 so `TCR_EL1.A1` cannot cause an ASID mismatch, and at both EL1 and
+    // EL2 `!WRITE` remains executable even when `SCTLR.WXN` is set.
+    let leaf_raw = stage_one_descriptors::new_page(
+        PhysAddr::from_usize(mapping.pa as usize),
+        MappingFlags::READ | MappingFlags::EXECUTE,
+        false,
+    );
+    verify_trampoline_leaf(leaf_raw, mapping.pa)?;
+    let existing = read_pte(&tables[current], indices[3]);
+    if stage_one_descriptors::present(existing) {
+        if existing != leaf_raw {
+            return Err(prepare_error(
+                "transition page table mappings conflict at the same virtual page",
+            ));
+        }
+        return Ok(());
     }
+    write_pte(&tables[current], indices[3], leaf_raw);
+    Ok(())
+}
 
-    fn all_regions(&self) -> &[OwnedRegion] {
-        &self.levels
+#[cfg(feature = "direct-el2")]
+fn resolve_el2_switch_mappings(window_end: u64) -> Result<Vec<PageMapping>, DeviceOperationError> {
+    let (start, end) = ActiveEl::switch_stub_range();
+    if start >= end {
+        return Err(prepare_error("EL2 switch stub range is invalid"));
     }
+    let page_size = PAGE_SIZE_4K;
+    let first_page = start & !(page_size - 1);
+    let last_page = (end - 1) & !(page_size - 1);
+    let mut mappings = Vec::new();
+    let mut page_va = first_page;
+    loop {
+        let pa = ActiveEl::translate_va(page_va)
+            .ok_or_else(|| prepare_error("failed to translate executing EL2 switch stub page"))?;
+        let pa_u64 = pa.as_usize() as u64;
+        if !pa_u64.is_multiple_of(PAGE_SIZE_4K as u64)
+            || pa_u64
+                .checked_add(PAGE_SIZE_4K as u64)
+                .is_none_or(|end_pa| end_pa > window_end)
+        {
+            return Err(prepare_error(
+                "EL2 switch stub physical page is unaligned or outside window",
+            ));
+        }
+        mappings.push(PageMapping {
+            va: page_va as u64,
+            pa: pa_u64,
+        });
+        if page_va == last_page {
+            break;
+        }
+        page_va = page_va
+            .checked_add(page_size)
+            .ok_or_else(|| prepare_error("EL2 switch stub virtual address overflowed"))?;
+    }
+    Ok(mappings)
+}
+
+fn read_pte(table: &OwnedRegion, index: usize) -> usize {
+    debug_assert!(index < PAGE_SIZE_4K / core::mem::size_of::<usize>());
+    let entries = table.virt.as_ptr().cast::<usize>();
+    // SAFETY: `table` owns one initialized 4 KiB page and `index` is bounded by
+    // the validated stage-one level width.
+    unsafe { entries.add(index).read_volatile() }
 }
 
 fn verify_trampoline_leaf(raw: usize, expected_pa: u64) -> Result<(), DeviceOperationError> {
@@ -424,40 +597,32 @@ fn maintain_region(
 
 fn probe_translation_geometry() -> Result<TranslationGeometry, DeviceOperationError> {
     let stage_one = stage_one_descriptors::geometry();
-    if stage_one.level_bits.len() != 4 {
-        return Err(prepare_error(
-            "platform stage-one geometry is not a four-level table",
-        ));
+    let hw = ActiveEl::identity_geometry()
+        .ok_or_else(|| prepare_error("invalid active stage-one translation geometry"))?;
+    #[cfg(feature = "direct-el2")]
+    if hw.vhe_enabled {
+        return Err(prepare_error("direct handoff requires non-VHE EL2"));
     }
-    let hw = El1::identity_geometry().ok_or_else(|| {
-        prepare_error("unsupported ID_AA64MMFR0_EL1.PARange or TCR_EL1.IPS value")
-    })?;
+    #[cfg(not(feature = "direct-el2"))]
     if hw.ttbr0_disabled {
         return Err(prepare_error("TCR_EL1.EPD0 disables TTBR0 walks"));
     }
-    if !hw.tg0_is_4k {
-        return Err(prepare_error("TCR_EL1.TG0 is not 4 KiB"));
-    }
-    if !(40..=48).contains(&hw.va_bits) {
+    // All transition mappings are global, including when TCR_EL1.A1 is set.
+    if !hw.tg0_is_4k || stage_one.level_bits.len() != 4 || !(40..=48).contains(&hw.va_bits) {
         return Err(prepare_error(
-            "unsupported TCR_EL1.T0SZ for 4-level identity table",
+            "handoff requires four-level 4 KiB translation",
         ));
     }
     if arm64_image::mair_attr_at(hw.mair, STAGE_ONE_NORMAL_MAIR_SLOT)
         != Some(NORMAL_WB_RW_ALLOC_MAIR_ATTR)
     {
         return Err(prepare_error(
-            "MAIR_EL1 slot 1 is not Normal Write-Back RW-alloc memory",
+            "MAIR slot 1 is not Normal Write-Back RW-alloc memory",
         ));
     }
-    // `a1_uses_ttbr1_asid` is tolerated only because `IdentityPageTable::build`
-    // emits and verifies a global (`!USER`) leaf and `enter_kernel_via_trampoline`
-    // issues a full local `tlbi vmalle1`.
-    let effective_bits = hw.va_bits.min(hw.pa_bits);
-    let window_end = 1u64 << effective_bits;
     Ok(TranslationGeometry {
         va_bits: hw.va_bits,
-        window_end,
+        window_end: 1u64 << hw.va_bits.min(hw.pa_bits),
         stage_one,
     })
 }
@@ -467,64 +632,6 @@ fn placement_window(window_end: u64) -> Result<PhysAddrRange, DeviceOperationErr
         .map_err(|_| prepare_error("physical address window exceeds usize"))?;
     PhysAddrRange::try_new(PhysAddr::from_usize(0), PhysAddr::from_usize(end))
         .ok_or_else(|| prepare_error("invalid physical address window"))
-}
-
-fn read_live_fdt() -> Result<SourceFdt<'static>, DeviceOperationError> {
-    let phys = someboot::fdt_addr_phys()
-        .ok_or_else(|| prepare_error("platform FDT physical address is unavailable"))?
-        as u64;
-    let bytes = someboot::fdt_bytes()
-        .ok_or_else(|| prepare_error("platform FDT is unavailable or invalid"))?;
-    if bytes.len() > MAX_SOURCE_DTB_SIZE {
-        return Err(prepare_error("platform FDT size is out of bounds"));
-    }
-    // Reuse someboot's full framing, block-overlap, memreserve, token, string,
-    // and `/reserved-memory` validation rather than parsing raw bytes here.
-    NoMapRegions::from_fdt(bytes)
-        .map_err(|_| prepare_error("platform FDT failed structural validation"))?;
-    let raw = RawFdt::from_bytes(bytes)
-        .map_err(|_| prepare_error("platform FDT failed structural parsing"))?;
-    let reservations = collect_reservations(&raw)?;
-    Ok(SourceFdt {
-        bytes,
-        phys,
-        reservations,
-    })
-}
-
-fn collect_reservations(raw: &RawFdt<'_>) -> Result<Vec<(u64, u64)>, DeviceOperationError> {
-    let mut reservations = Vec::new();
-    for entry in raw.memory_reservations() {
-        if entry.size != 0 {
-            entry
-                .address
-                .checked_add(entry.size)
-                .ok_or_else(|| prepare_error("FDT memreserve range overflows"))?;
-            reservations.push((entry.address, entry.size));
-        }
-    }
-    for node in raw.reserved_memory() {
-        if node.level() != 2 {
-            continue;
-        }
-        if matches!(node.find_property_str("status"), Some(status) if status != "ok" && status != "okay")
-        {
-            continue;
-        }
-        if let Some(regs) = node.reg() {
-            for reg in regs {
-                if let Some(size) = reg.size
-                    && size != 0
-                {
-                    reg.address
-                        .checked_add(size)
-                        .ok_or_else(|| prepare_error("FDT reserved-memory range overflows"))?;
-                    reservations.push((reg.address, size));
-                }
-            }
-        }
-    }
-    Ok(reservations)
 }
 
 fn check_no_overlap_with_platform_reserved(
@@ -551,80 +658,11 @@ fn check_no_overlap_with_platform_reserved(
     Ok(())
 }
 
-fn build_target_dtb(
-    source_dtb: &[u8],
-    cmdline: Option<&str>,
-    initrd: Option<(u64, u64)>,
-) -> Result<Vec<u8>, DeviceOperationError> {
-    let mut tree = EditableFdt::from_bytes(source_dtb)
-        .map_err(|_| prepare_error("failed to clone live FDT"))?;
-    let chosen_id = tree
-        .get_by_path_id("/chosen")
-        .unwrap_or_else(|| tree.add_node(tree.root_id(), Node::new("chosen")));
-
-    let chosen = tree
-        .node_mut(chosen_id)
-        .ok_or_else(|| prepare_error("cloned FDT /chosen node is missing"))?;
-    let to_remove: Vec<String> = chosen
-        .properties()
-        .iter()
-        .filter(|prop| arm64_image::is_loader_chosen_property(prop.name()))
-        .map(|prop| String::from(prop.name()))
-        .collect();
-    for name in to_remove {
-        chosen.remove_property(&name);
-    }
-
-    if let Some(value) = cmdline.filter(|value| !value.is_empty()) {
-        let mut data = Vec::with_capacity(value.len() + 1);
-        data.extend_from_slice(value.as_bytes());
-        data.push(0);
-        chosen.set_property(Property::new("bootargs", data));
-    }
-
-    if let Some((start, len)) = initrd {
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| prepare_error("initrd end address overflows"))?;
-        chosen.set_property(Property::new(
-            "linux,initrd-start",
-            start.to_be_bytes().to_vec(),
-        ));
-        chosen.set_property(Property::new(
-            "linux,initrd-end",
-            end.to_be_bytes().to_vec(),
-        ));
-    }
-
-    let encoded = tree.encode();
-    let bytes = encoded.as_ref();
-    if bytes.len() > MAX_DTB_SIZE {
-        return Err(prepare_error("encoded target DTB exceeds size limit"));
-    }
-    NoMapRegions::from_fdt(bytes)
-        .map_err(|_| prepare_error("encoded target DTB failed structural validation"))?;
-    let parsed = RawFdt::from_bytes(bytes)
-        .map_err(|_| prepare_error("encoded target DTB failed validation"))?;
-    let source_parsed = RawFdt::from_bytes(source_dtb)
-        .map_err(|_| prepare_error("source DTB failed re-validation"))?;
-    let preserved = parsed
-        .memory_reservations()
-        .map(|entry| (entry.address, entry.size))
-        .eq(source_parsed
-            .memory_reservations()
-            .map(|entry| (entry.address, entry.size)));
-    if !preserved {
-        return Err(prepare_error(
-            "encoded target DTB did not preserve all memory reservations",
-        ));
-    }
-    Ok(bytes.to_vec())
-}
-
 fn allocate_and_copy_kernel(
     validated: &ValidatedArm64Image,
     image: &[u8],
     window: PhysAddrRange,
+    forbidden_ranges: &[(u64, u64)],
 ) -> Result<OwnedRegion, DeviceOperationError> {
     let page_count =
         arm64_image::allocation_pages(validated.allocation_bytes).map_err(image_error)?;
@@ -633,11 +671,12 @@ fn allocate_and_copy_kernel(
     let offset = usize::try_from(validated.header.text_offset)
         .map_err(|_| prepare_error("text_offset overflows usize"))?;
 
-    let region = allocate_zeroed_pages(
+    let region = allocate_zeroed_pages_checked(
         page_count,
         Some((alignment, offset)),
         window,
         UsageKind::Global,
+        forbidden_ranges,
         "target AArch64 Image",
     )?;
     if region.phys % IMAGE_ALIGNMENT != validated.header.text_offset {
@@ -652,35 +691,70 @@ fn allocate_and_copy_kernel(
 
 fn allocate_and_copy_initrd(
     bytes: &[u8],
-    window: PhysAddrRange,
+    kernel: &OwnedRegion,
+    window_end: u64,
+    forbidden_ranges: &[(u64, u64)],
 ) -> Result<InitrdRegion, DeviceOperationError> {
-    let region = allocate_and_copy_bytes(bytes, window, "initramfs")?;
+    let (primary, fallback) = arm64_image::kernel_initrd_allocation_windows(
+        kernel.phys,
+        kernel.alloc_bytes as u64,
+        window_end,
+    )
+    .map_err(prepare_image_error)?;
+    let primary_range = phys_window_from_bounds(primary.0, primary.1)?;
+    let region = match allocate_and_copy_bytes(bytes, primary_range, forbidden_ranges, "initramfs")
+    {
+        Ok(region) => region,
+        Err(first_error) => match fallback {
+            Some((start, end)) => {
+                let fallback_range = phys_window_from_bounds(start, end)?;
+                allocate_and_copy_bytes(bytes, fallback_range, forbidden_ranges, "initramfs")?
+            }
+            None => return Err(first_error),
+        },
+    };
     Ok(InitrdRegion {
         region,
         payload_bytes: bytes.len(),
     })
 }
 
+fn phys_window_from_bounds(start: u64, end: u64) -> Result<PhysAddrRange, DeviceOperationError> {
+    let start =
+        usize::try_from(start).map_err(|_| prepare_error("initrd window start exceeds usize"))?;
+    let end = usize::try_from(end).map_err(|_| prepare_error("initrd window end exceeds usize"))?;
+    PhysAddrRange::try_new(PhysAddr::from_usize(start), PhysAddr::from_usize(end))
+        .ok_or_else(|| prepare_error("invalid initrd physical address window"))
+}
+
 fn allocate_and_copy_trampoline(
     window: PhysAddrRange,
 ) -> Result<OwnedRegion, DeviceOperationError> {
-    let code = El1::kernel_trampoline_bytes();
+    let code = ActiveEl::kernel_trampoline_bytes();
     if code.is_empty() || code.len() > PAGE_SIZE_4K {
         return Err(prepare_error("AArch64 handoff trampoline size is invalid"));
     }
-    allocate_and_copy_bytes(code, window, "trampoline")
+    allocate_and_copy_bytes(code, window, &[], "trampoline")
 }
 
 fn allocate_and_copy_bytes(
     bytes: &[u8],
     window: PhysAddrRange,
+    forbidden_ranges: &[(u64, u64)],
     label: &'static str,
 ) -> Result<OwnedRegion, DeviceOperationError> {
     if bytes.is_empty() {
         return Err(prepare_error(alloc::format!("{label} buffer is empty")));
     }
     let page_count = bytes.len().div_ceil(PAGE_SIZE_4K);
-    let region = allocate_zeroed_pages(page_count, None, window, UsageKind::Global, label)?;
+    let region = allocate_zeroed_pages_checked(
+        page_count,
+        None,
+        window,
+        UsageKind::Global,
+        forbidden_ranges,
+        label,
+    )?;
     copy_into_region(&region, bytes)?;
     Ok(region)
 }
@@ -690,6 +764,17 @@ fn allocate_zeroed_pages(
     align_offset: Option<(usize, usize)>,
     window: PhysAddrRange,
     usage: UsageKind,
+    label: &'static str,
+) -> Result<OwnedRegion, DeviceOperationError> {
+    allocate_zeroed_pages_checked(page_count, align_offset, window, usage, &[], label)
+}
+
+fn allocate_zeroed_pages_checked(
+    page_count: usize,
+    align_offset: Option<(usize, usize)>,
+    window: PhysAddrRange,
+    usage: UsageKind,
+    forbidden_ranges: &[(u64, u64)],
     label: &'static str,
 ) -> Result<OwnedRegion, DeviceOperationError> {
     let count = NonZeroUsize::new(page_count)
@@ -708,7 +793,6 @@ fn allocate_zeroed_pages(
                 ),
             )
         })?;
-    pages.zero();
     let segment = pages.contiguous_segment().ok_or_else(|| {
         operation_error(
             "image_load_failed",
@@ -724,9 +808,23 @@ fn allocate_zeroed_pages(
     let alloc_bytes = page_count
         .checked_mul(PAGE_SIZE_4K)
         .ok_or_else(|| prepare_error(alloc::format!("{label} byte length overflows")))?;
+    let phys = segment.physical_start.as_usize() as u64;
+    if !forbidden_ranges.is_empty() {
+        let range = [(phys, alloc_bytes as u64)];
+        arm64_image::check_no_overlap_with_ranges(&range, forbidden_ranges).map_err(|error| {
+            match error {
+                Arm64ImageError::OverlappingRanges => prepare_error(alloc::format!(
+                    "{label} allocation overlaps the live source DTB or a reserved region"
+                )),
+                other => prepare_image_error(other),
+            }
+        })?;
+        check_no_overlap_with_platform_reserved(&range)?;
+    }
+    pages.zero();
     Ok(OwnedRegion {
         _pages: pages,
-        phys: segment.physical_start.as_usize() as u64,
+        phys,
         virt: segment.virtual_start,
         alloc_bytes,
     })
