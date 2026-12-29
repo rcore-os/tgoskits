@@ -233,6 +233,14 @@ impl Request {
     }
 }
 
+/// A short WAITALL transfer consumes bytes without producing a CQE. It must
+/// run again before sleeping, since the same wake can carry both data and EOF.
+pub(super) enum Attempt {
+    Blocked,
+    Progress,
+    Complete(IoUringCqe),
+}
+
 #[derive(Default)]
 pub(super) struct Network {
     timers: VecDeque<Timer>,
@@ -703,10 +711,14 @@ impl Network {
             transferred: 0,
             timer,
         };
-        Ok(self.attempt(current, request))
+        // Submission always arms and drains the pending list before returning.
+        Ok(match self.attempt(current, request) {
+            Attempt::Complete(cqe) => Some(cqe),
+            Attempt::Blocked | Attempt::Progress => None,
+        })
     }
 
-    pub fn attempt(&mut self, current: &UserTaskRef, mut req: Request) -> Option<IoUringCqe> {
+    pub fn attempt(&mut self, current: &UserTaskRef, mut req: Request) -> Attempt {
         let s = req.sqe;
         // Only the submitting thread may install descriptors or copy data.
         // Cancellation by another thread remains possible through the ring.
@@ -715,10 +727,10 @@ impl Network {
                 if let Some(timer) = &req.timer {
                     self.deferred.push_back(timer.completion(Errno::ECANCELED));
                 }
-                return Some(req.cancelled());
+                return Attempt::Complete(req.cancelled());
             }
             self.pending.push_back(req);
-            return None;
+            return Attempt::Blocked;
         }
         let mut flags = 0;
         let mut group = self.groups.get_mut(&s.buf_index);
@@ -748,7 +760,7 @@ impl Network {
                     }) =>
             {
                 self.pending.push_back(req);
-                return None;
+                return Attempt::Blocked;
             }
             Err(_) if req.transferred > 0 => req.transferred,
             Err(err) => -err.linux_errno().into_raw(),
@@ -771,13 +783,13 @@ impl Network {
                         req.sqe.len -= n as u32;
                     }
                     self.pending.push_back(req);
-                    return None;
+                    return Attempt::Progress;
                 }
                 let total = req.transferred + n as i32;
                 if req.multi() && (s.opcode == ACCEPT || n > 0 || !req.socket.is_stream_socket()) {
                     flags |= MORE;
                     self.pending.push_back(req);
-                    return Some(IoUringCqe {
+                    return Attempt::Complete(IoUringCqe {
                         user_data: s.user_data,
                         res: total,
                         flags,
@@ -789,7 +801,7 @@ impl Network {
         if let Some(t) = req.timer {
             self.deferred.push_back(t.completion(Errno::ECANCELED));
         }
-        Some(IoUringCqe {
+        Attempt::Complete(IoUringCqe {
             user_data: s.user_data,
             res,
             flags,

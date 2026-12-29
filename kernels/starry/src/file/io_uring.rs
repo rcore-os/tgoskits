@@ -392,10 +392,16 @@ impl IoUring {
                 let Some(req) = state.pending.pop_front() else {
                     return;
                 };
-                if let Some(cqe) = state.attempt(current, req) {
-                    self.post(state, cqe);
-                    budget -= 1;
-                    progress = true;
+                match state.attempt(current, req) {
+                    network::Attempt::Blocked => {}
+                    // Each pass strictly reduces the remaining byte count.
+                    // Give other queued requests a turn before retrying.
+                    network::Attempt::Progress => progress = true,
+                    network::Attempt::Complete(cqe) => {
+                        self.post(state, cqe);
+                        budget -= 1;
+                        progress = true;
+                    }
                 }
             }
             if !progress {

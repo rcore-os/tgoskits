@@ -352,6 +352,32 @@ static void remap_group(void)
     CHECK(close(fd[0]) == 0 && close(fd[1]) == 0);
 }
 
+// Keep the CQ full until both the short read and EOF are ready. No second
+// notification will arrive after the receiver consumes the data.
+static void waitall_eof(void)
+{
+    char data[4] = {0};
+    int fd[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    submit((struct sqe){ .op = RECV, .fd = fd[0], .addr = (uintptr_t)data,
+                         .len = sizeof(data), .op_flags = MSG_WAITALL, .tag = 60 });
+    for (unsigned i = 0; i < params.cq_entries; i++)
+        submit((struct sqe){ .tag = 200 + i });
+    CHECK(send(fd[1], "XY", 2, 0) == 2 && shutdown(fd[1], SHUT_WR) == 0);
+    uint32_t *head = WORD(cq, params.cq.head);
+    uint32_t pos = LOAD(head);
+    CHECK(LOAD(WORD(cq, params.cq.tail)) - pos == params.cq_entries);
+    struct cqe *events = (struct cqe *)(cq + params.cq.cqes);
+    for (unsigned i = 0; i < params.cq_entries; i++) {
+        struct cqe event = events[(pos + i) & *WORD(cq, params.cq.mask)];
+        CHECK(event.tag == 200 + i && event.res == 0);
+    }
+    STORE(head, pos + params.cq_entries);
+    struct cqe event = completion();
+    CHECK(event.tag == 60 && event.res == 2 && !memcmp(data, "XY", 2));
+    CHECK(close(fd[0]) == 0 && close(fd[1]) == 0);
+}
+
 static void overflow(void)
 {
     int64_t ts[2] = {60, 0};
@@ -384,6 +410,7 @@ int main(void)
     cq = mmap(NULL, cq_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x08000000);
     sqes = mmap(NULL, entries_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
     CHECK(sq != MAP_FAILED && cq != MAP_FAILED && sqes != MAP_FAILED);
+    waitall_eof();
     provided_buffers();
     registered_ring();
     timeouts();
