@@ -4,7 +4,7 @@ Axvisor 决定配置、管理入口、控制台前台和宿主资源交接策略
 
 ## 1. 应用所有权
 
-应用通过实例化 manager 管理 VM，不能从线程附件或 VM ID 全局查询取得可变后端。`os/axvisor/src/manager.rs` 的 `AxvmManager` 拥有 `axvm::VmManager`；应用自己的 `OnceLock<Arc<AxvmManager>>` 只保存这个应用实例。
+应用通过实例化 manager 管理 VM，不能从线程附件或 VM ID 全局查询取得可变后端。`kernels/axvisor/src/manager.rs` 的 `AxvmManager` 拥有 `axvm::VmManager`；应用自己的 `OnceLock<Arc<AxvmManager>>` 只保存这个应用实例。
 
 ### 1.1 生命周期调用
 
@@ -74,4 +74,4 @@ CPU-local `ExecutionContext` 只保存执行身份、预绑定 `VcpuSignals` 和
 
 ### 4.2 目标证明
 
-四架构 Axvisor 构建验证实际后端装配；可用 QEMU 或板卡运行验证 CPU_ON、生命周期、timer、IRQ、块设备、IVC、HTTP 与控制台。VMX 和 SVM 分别记录，缺少硬件的目标明确列为未验证。详细协议与完成条件见 [AxVM 所有权与锁边界](./axvm-ownership-lock-boundary.md)。
+四架构 Axvisor 构建验证实际后端装配；可用 QEMU 或板卡运行验证 CPU_ON、生命周期、timer、IRQ、块设备、HTTP 与控制台。VMX 和 SVM 分别记录，缺少硬件的目标明确列为未验证。详细协议与完成条件见 [AxVM 所有权与锁边界](./axvm-ownership-lock-boundary.md)。

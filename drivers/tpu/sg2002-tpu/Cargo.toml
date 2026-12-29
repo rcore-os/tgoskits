@@ -10,13 +10,13 @@ categories = ["embedded", "hardware-support", "no-std"]
 keywords = ["sg2002", "cvitek", "tpu", "ion"]
 
 [dependencies]
-ax-sync.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-memory-addr = { workspace = true }
 axklib.workspace = true
 dma-api.workspace = true
-bytemuck = { version = "1.24", default-features = false, features = [
+bytemuck = { workspace = true, features = [
     "derive",
     "min_const_generics",
 ] }
-log = "0.4"
+log.workspace = true
 thiserror.workspace = true

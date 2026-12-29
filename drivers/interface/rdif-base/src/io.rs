@@ -3,12 +3,17 @@ use core::{fmt::Display, future, task::Poll};
 
 pub use async_trait::async_trait;
 
+/// Asynchronous and blocking byte-stream reads from a device.
 #[async_trait]
 pub trait Read {
     /// Read data from the device.
     fn read(&mut self, buf: &mut [u8]) -> Result;
 
-    /// Read data from the device, blocking until all bytes are read
+    /// Reads exactly `buf.len()` bytes, blocking and retrying interrupted
+    /// operations until the buffer is filled or a non-interrupted error occurs.
+    ///
+    /// On error, [`Error::success_pos`] reports how many bytes were read before
+    /// the failure.
     fn read_all_blocking(&mut self, buf: &mut [u8]) -> Result {
         let mut n = 0;
         while n < buf.len() {
@@ -29,6 +34,11 @@ pub trait Read {
         Ok(())
     }
 
+    /// Asynchronously reads until `buf` is completely filled, retrying
+    /// interrupted operations across polls.
+    ///
+    /// On error, [`Error::success_pos`] reports how many bytes were read before
+    /// the failure.
     async fn read_all(&mut self, buf: &mut [u8]) -> Result {
         let mut n = 0;
         future::poll_fn(move |cx| {
@@ -53,11 +63,17 @@ pub trait Read {
     }
 }
 
+/// Asynchronous and blocking byte-stream writes to a device.
 #[async_trait]
 pub trait Write {
     /// Write data to the device.
     fn write(&mut self, buf: &[u8]) -> Result;
 
+    /// Writes all bytes in `buf`, blocking and retrying interrupted operations
+    /// until every byte is written or a non-interrupted error occurs.
+    ///
+    /// On error, [`Error::success_pos`] reports how many bytes were written
+    /// before the failure.
     fn write_all_blocking(&mut self, buf: &[u8]) -> Result {
         let mut n = 0;
         while n < buf.len() {
@@ -77,6 +93,11 @@ pub trait Write {
         Ok(())
     }
 
+    /// Asynchronously writes all bytes in `buf`, retrying interrupted
+    /// operations across polls.
+    ///
+    /// On error, [`Error::success_pos`] reports how many bytes were written
+    /// before the failure.
     async fn write_all(&mut self, buf: &[u8]) -> Result {
         let mut n = 0;
         future::poll_fn(move |cx| {
@@ -101,6 +122,7 @@ pub trait Write {
     }
 }
 
+/// Result type returned by RDIF stream I/O operations.
 pub type Result<T = ()> = core::result::Result<T, Error>;
 
 /// Io error
@@ -123,16 +145,25 @@ impl core::error::Error for Error {}
 /// Io error kind
 #[derive(thiserror::Error, Debug)]
 pub enum ErrorKind {
+    /// A driver-specific error not represented by a more specific variant.
     #[error("Other error: {0}")]
-    Other(Box<dyn core::error::Error>),
+    Other(#[doc = "The underlying source error."] Box<dyn core::error::Error>),
+    /// The device is currently unavailable for I/O.
     #[error("Hardware not available")]
     NotAvailable,
+    /// The peer closed the stream or the device rejected further writes.
     #[error("Broken pipe")]
     BrokenPipe,
+    /// A required parameter was invalid.
     #[error("Invalid parameter: {name}")]
-    InvalidParameter { name: &'static str },
+    InvalidParameter {
+        /// Name of the invalid parameter, used for diagnostics.
+        name: &'static str,
+    },
+    /// The input or device data was malformed or inconsistent.
     #[error("Invalid data")]
     InvalidData,
+    /// The operation exceeded its allowed completion time.
     #[error("Timed out")]
     TimedOut,
     /// This operation was interrupted.

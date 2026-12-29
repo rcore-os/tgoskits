@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # prebuild.sh - provision a CPython 3 environment for the py-sci2 carpet (SciPy / SymPy, with an
-# opt-in Numba source build) and stage the exact-assertion suite for StarryOS.
+# opt-in Numba source build) and stage the exact-assertion suite for Starry.
 #
 # Portable, reproducible model (identical to the merged python-lang / python-net / py-sci apps):
 # extract the base Alpine rootfs to a staging tree, point its apk repositories at Alpine v3.23
@@ -232,7 +232,7 @@ populate_overlay() {
 }
 
 # --- conda (glibc, x86_64/aarch64) bring-up: miniconda + conda-forge sci stack ---
-# Guarded by PYSCI2_CONDA=1. StarryOS runs glibc user-space (gcompat + libc6 closure), so a
+# Guarded by PYSCI2_CONDA=1. Starry runs glibc user-space (gcompat + libc6 closure), so a
 # relocatable Miniforge Python + conda-forge pre-built numba/llvmlite(static LLVM20)/numpy/scipy
 # deliver the full CPU sci stack (and break the numba wall) on the two arches conda ships:
 # x86_64 and aarch64. riscv64/loongarch64 have no conda distribution (upstream missing arch).
@@ -290,36 +290,42 @@ provision_conda() {
         echo "prebuild: running Miniforge installer (host x86_64) into $prefix ..."
         bash "$cache" -b -p "$prefix" >/dev/null
         echo "prebuild: conda install -c conda-forge full CPU sci+ML stack ..."
-        "$prefix/bin/conda" install -y -q -c conda-forge \
+        # Invoke the generated entry script through its prefix interpreter. A long staging
+        # prefix makes conda rewrite the install-time shebang to "#!/usr/bin/env python",
+        # which may resolve to an unrelated host interpreter before the guest rewrite below.
+        "$prefix/bin/python" "$prefix/bin/conda" install -y -q -c conda-forge \
             numpy numba llvmlite scipy sympy pandas scikit-learn matplotlib \
-            networkx statsmodels numexpr lxml >/dev/null 2>&1
+            networkx statsmodels numexpr lxml >/dev/null
     elif [[ "$arch" == aarch64 ]]; then
         # aarch64 conda: solve/build the prefix on the x86_64 build host with a throwaway host conda
         # (CONDA_SUBDIR=linux-aarch64 + conda create --platform), so no aarch64 emulation is needed -
         # the packages are conda-forge's pre-built linux-aarch64 binaries, which run on Starry, not
-        # the host. StarryOS's staged aarch64 glibc closure (stage_conda_glibc) then runs them.
+        # the host. Starry's staged aarch64 glibc closure (stage_conda_glibc) then runs them.
         local hostc="$CONDA_DL/hostconda-x86_64" xinst="Miniforge3-26.3.2-3-Linux-x86_64.sh"
         miniforge_fetch "$xinst" "$mf_x86_sha" || return 1
         local xcache="$CONDA_DL/$xinst"
         [[ -x "$hostc/bin/conda" ]] || bash "$xcache" -b -p "$hostc" >/dev/null
         echo "prebuild: conda create --platform linux-aarch64 (native x86_64 solve) into $prefix ..."
-        CONDA_SUBDIR=linux-aarch64 "$hostc/bin/conda" create -y -q -p "$prefix" --platform linux-aarch64 \
+        # Use the throwaway prefix interpreter explicitly as well, so this path remains valid
+        # if CONDA_DL is moved to a prefix long enough to be replaced with /usr/bin/env.
+        CONDA_SUBDIR=linux-aarch64 "$hostc/bin/python" "$hostc/bin/conda" \
+            create -y -q -p "$prefix" --platform linux-aarch64 \
             -c conda-forge python=3.13 conda numpy numba llvmlite scipy sympy pandas scikit-learn \
-            matplotlib networkx statsmodels numexpr lxml >/dev/null 2>&1
+            matplotlib networkx statsmodels numexpr lxml >/dev/null
         printf 'subdir: linux-aarch64\n' > "$prefix/.condarc"
     else
         echo "prebuild: conda unavailable on $arch (upstream ships no installer); skipping" ; return 0
     fi
-    # Both provisioning paths bake the build-time prefix into every console-script shebang - the
-    # x86_64 installer bakes "$staging/opt/miniconda/bin/python", the aarch64 `conda create --platform`
-    # bakes the cache prefix path. Rewrite any "#!<prefix>/bin/pythonX.Y" shebang to the on-target
-    # /opt/miniconda so conda + entry-point scripts run on Starry regardless of how the prefix was made.
+    # Both provisioning paths bake the build-time prefix into console-script shebangs. Prefixes over
+    # conda.core.portability's 127-byte threshold are shortened to "#!/usr/bin/env python", which would
+    # select Alpine's interpreter because the guest runner pins PATH. Replace only the interpreter prefix
+    # and its boundary, preserving any trailing options, while leaving sh/perl wrappers alone.
     for d in bin condabin; do
         [[ -d "$prefix/$d" ]] || continue
         for f in "$prefix/$d"/*; do
             [[ -f "$f" && -w "$f" ]] || continue
             [[ "$(head -c2 "$f" 2>/dev/null)" == '#!' ]] || continue
-            sed -i "1s|^#![^ ]*/bin/\(python[0-9.]*\)$|#!$CONDA_ROOT/bin/\1|" "$f"
+            sed -i -E "1s~^#!([[:space:]]*/usr/bin/env[[:space:]]+|[[:space:]]*/[^[:space:]]*/bin/)(python([0-9]+(\.[0-9]+)?)?)([[:space:]]|\$)~#!$CONDA_ROOT/bin/\2\5~" "$f"
         done
     done
     stage_conda_glibc
@@ -330,7 +336,7 @@ provision_conda() {
     echo "prebuild: conda overlay staged for $arch (probe)"
 }
 
-# Stage the Debian trixie libc6 closure so StarryOS can run the glibc Miniforge Python.
+# Stage the Debian trixie libc6 closure so Starry can run the glibc Miniforge Python.
 stage_conda_glibc() {
     local a ma deb deb_sha deb_id binbdeb binbdeb_sha binbdeb_id
     case "$arch" in
@@ -404,7 +410,7 @@ stage_conda_glibc() {
         [[ -n "$real" ]] && install -Dm0755 "$real" "$overlay_dir/lib/$so"
     done
     rm -rf "$t"
-    # ldconfig (from libc-bin) is needed by ctypes.util.find_library inside StarryOS.
+    # ldconfig (from libc-bin) is needed by ctypes.util.find_library inside Starry.
     # libc-bin runs in the guest, so its SHA256 must be verified just like libc6.
     deb_fetch "$binbdeb" "$binbdeb_sha" "$binbdeb_id" || { echo "prebuild: failed to fetch/verify $binbdeb" >&2; return 1; }
     local t2; t2="$(mktemp -d)"

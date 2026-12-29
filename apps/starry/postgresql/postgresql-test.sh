@@ -119,12 +119,14 @@ apk add postgresql17 >/dev/null 2>&1 || fail "apk add postgresql17 failed"
 
 prep_step "setting up postgres user"
 ensure_postgres_user
+: > "$LOG"
+chown postgres:postgres "$LOG"
 
 prep_step "preparing data directory"
 rm -rf "$PGDATA" "$PGRUN"
-mkdir -p "$PGRUN"
-chmod 0700 "$PGDATA" "$PGRUN" 2>/dev/null || true
-chown postgres:postgres "$PGDATA" "$PGRUN" 2>/dev/null || true
+mkdir -p "$PGDATA" "$PGRUN"
+chown postgres:postgres "$PGDATA" "$PGRUN"
+chmod 0700 "$PGDATA" "$PGRUN"
 
 # Stage 1 — initdb
 stage_begin "initdb"

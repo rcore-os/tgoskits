@@ -17,7 +17,10 @@ use dma_api::{
     DmaDomainId, DmaError, DmaMapHandle, DmaOp,
 };
 use mmio_api::{MapError, Mmio, MmioAddr, MmioOp, MmioRaw};
-use rdif_audio::{AudioDevice, ControlStep, Error, Finish, IrqAck, IrqSourceId, Parts, Run};
+use rdif_audio::{
+    AudioDevice, ControlStep, Error, Finish, IrqAck, IrqSourceId, Parts, Run,
+    locking::HostAudioLocks,
+};
 
 use crate::{DmaRoute, Resources, Sg200xAudio};
 
@@ -58,7 +61,7 @@ fn fault_sources_ack_only_owned_status_and_runs_are_device_local() {
     first.i2s.write(0x24, 0x3u32);
     let dma_ack = first.parts.irqs[0].handler.ack();
     assert!(dma_ack.handled && dma_ack.groups.contains(first.parts.groups[0].id()));
-    assert_eq!(first.controls.state.lock().dma_clear, 0x20);
+    assert_eq!(first.controls.state.lock().unwrap().dma_clear, 0x20);
     assert_eq!(first.controls.read_dma_status(), CH_DISABLED | 1);
     assert_eq!(first.i2s.read::<u32>(0x24), 3);
     let i2s_ack = first.parts.irqs[1].handler.ack();
@@ -90,24 +93,24 @@ fn fault_sources_ack_only_owned_status_and_runs_are_device_local() {
 fn abort_waits_for_hardware_to_drain_before_releasing_dma() {
     let mut fixture = Fixture::new(3);
     let run = fixture.start();
-    fixture.controls.state.lock().hold_dma_active = true;
+    fixture.controls.state.lock().unwrap().hold_dma_active = true;
     assert!(matches!(
         fixture.parts.control.finish(run, Finish::Abort),
         Ok(ControlStep::RetryAfter(_))
     ));
-    assert_eq!(fixture.controls.state.lock().dma_command, 1 << 8);
+    assert_eq!(fixture.controls.state.lock().unwrap().dma_command, 1 << 8);
     assert_eq!(fixture.controls.read_dma_enable(), 1);
     assert_eq!(fixture.allocator.released.load(Ordering::Relaxed), 0);
 
     // CH_EN can independently read as zero while hardware is still active.
-    fixture.controls.state.lock().false_zero_dma_enable = true;
+    fixture.controls.state.lock().unwrap().false_zero_dma_enable = true;
     assert_eq!(fixture.controls.read_dma_enable(), 0);
     assert_eq!(fixture.controls.read_dma_status() & CH_DISABLED, 0);
     assert!(matches!(
         fixture.parts.control.finish(run, Finish::Abort),
         Ok(ControlStep::RetryAfter(_))
     ));
-    assert!(fixture.controls.state.lock().dma_active);
+    assert!(fixture.controls.state.lock().unwrap().dma_active);
     assert_eq!(fixture.allocator.released.load(Ordering::Relaxed), 0);
 
     fixture.complete_dma_disable();
@@ -124,7 +127,7 @@ fn invalid_stop_readback_keeps_both_dma_allocations_quarantined() {
             (|fixture: &Fixture| fixture.dma.write(0x10, 0u64)) as fn(&Fixture),
         ),
         (5, |fixture| {
-            fixture.controls.state.lock().echo_dma_command = true
+            fixture.controls.state.lock().unwrap().echo_dma_command = true
         }),
         (6, |fixture| fixture.controls.set_dma_status(CH_ABORTED)),
     ] {
@@ -155,7 +158,7 @@ fn failed_i2s_start_can_be_aborted_then_reconfigured() {
     let mut fixture = Fixture::new(7);
     let failed_run = fixture.prepare();
     {
-        let mut state = fixture.controls.state.lock();
+        let mut state = fixture.controls.state.lock().unwrap();
         state.refuse_i2s_start = true;
         state.hold_dma_active = true;
     }
@@ -163,7 +166,7 @@ fn failed_i2s_start_can_be_aborted_then_reconfigured() {
         fixture.parts.control.start(failed_run),
         Ok(ControlStep::RetryAfter(_))
     ));
-    assert_eq!(fixture.controls.state.lock().dma_command, 1 << 8);
+    assert_eq!(fixture.controls.state.lock().unwrap().dma_command, 1 << 8);
     assert_eq!(fixture.allocator.released.load(Ordering::Relaxed), 0);
     fixture.complete_dma_disable();
     assert_eq!(fixture.parts.control.start(failed_run), Err(Error::Device));
@@ -176,7 +179,7 @@ fn failed_i2s_start_can_be_aborted_then_reconfigured() {
     );
     assert_eq!(fixture.allocator.released.load(Ordering::Relaxed), 2);
 
-    fixture.controls.state.lock().refuse_i2s_start = false;
+    fixture.controls.state.lock().unwrap().refuse_i2s_start = false;
     let new_run = fixture.start();
     assert_eq!(fixture.parts.control.start(failed_run), Err(Error::Invalid));
     assert_eq!(
@@ -210,7 +213,7 @@ fn prepare_timeout_releases_the_unpublished_run() {
             .configure(stream.id, stream.configs[0]),
         Err(Error::TimedOut)
     );
-    assert_eq!(fixture.controls.state.lock().dma_command, 0);
+    assert_eq!(fixture.controls.state.lock().unwrap().dma_command, 0);
     assert_eq!(fixture.allocator.released.load(Ordering::Relaxed), 2);
 
     fixture.i2s.write(0x40, 1u32 << 23);
@@ -224,10 +227,10 @@ fn stale_disabled_evidence_prevents_enabling_the_channel() {
     let mut fixture = Fixture::new(8);
     let run = fixture.prepare();
     fixture.controls.set_dma_status(CH_DISABLED);
-    fixture.controls.state.lock().refuse_disabled_clear = true;
+    fixture.controls.state.lock().unwrap().refuse_disabled_clear = true;
     assert_eq!(fixture.parts.control.start(run), Err(Error::Device));
     {
-        let state = fixture.controls.state.lock();
+        let state = fixture.controls.state.lock().unwrap();
         assert_eq!(state.dma_command, 0);
         assert_eq!(state.dma_clear & (CH_DISABLED | CH_ABORTED), CH_DISABLED);
     }
@@ -237,12 +240,43 @@ fn stale_disabled_evidence_prevents_enabling_the_channel() {
 }
 
 #[test]
+fn dropping_a_busy_data_endpoint_defers_dma_close_until_control_unlocks() {
+    // The clock is read with the capture gate held. Interleave one data
+    // operation and teardown at precisely this point, without scheduler races.
+    std::thread_local! {
+        static DURING_START: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const {
+            std::cell::Cell::new(None)
+        };
+    }
+    let mut fixture = Fixture::with_clock(12, || {
+        if let Some(action) = DURING_START.take() {
+            action();
+        }
+        0
+    });
+    let run = fixture.prepare();
+    let mut groups = fixture.parts.groups;
+    DURING_START.set(Some(Box::new(move || {
+        assert_eq!(groups[0].progress(run), Err(Error::Again));
+        assert_eq!(groups[0].service(), Ok(false));
+        drop(groups);
+    })));
+
+    ready(fixture.parts.control.start(run).unwrap());
+    // The last guard must complete the deferred close before any further
+    // control call or the drop of the remaining endpoint.
+    assert!(!fixture.controls.state.lock().unwrap().dma_active);
+    assert_eq!(fixture.allocator.released.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.parts.control.start(run), Err(Error::Gone));
+}
+
+#[test]
 fn dropping_either_task_endpoint_quarantines_unconfirmed_dma() {
     for (id, control_first) in [(9, true), (10, false)] {
         let mut fixture = Fixture::new(id);
         let run = fixture.start();
         {
-            let mut state = fixture.controls.state.lock();
+            let mut state = fixture.controls.state.lock().unwrap();
             state.hold_dma_active = true;
             state.false_zero_dma_enable = true;
         }
@@ -260,7 +294,7 @@ fn dropping_either_task_endpoint_quarantines_unconfirmed_dma() {
             assert_eq!(control.shutdown(), Err(Error::ShutdownUnconfirmed));
             drop(control);
         }
-        assert!(fixture.controls.state.lock().dma_active);
+        assert!(fixture.controls.state.lock().unwrap().dma_active);
         assert_eq!(fixture.allocator.released.load(Ordering::Relaxed), 0);
     }
 }
@@ -332,7 +366,9 @@ impl Fixture {
         };
         // SAFETY: The fixture exclusively owns the emulated I2S and DMA regions
         // and keeps both address spaces and the clock stable for its lifetime.
-        let mut device = unsafe { Sg200xAudio::new(resources, route, capability, now_ns) }.unwrap();
+        let mut device =
+            unsafe { Sg200xAudio::<HostAudioLocks>::new(resources, route, capability, now_ns) }
+                .unwrap();
         let controls = Arc::new(RegisterModel::default());
         let registers = Arc::get_mut(&mut device.capture.registers).unwrap();
         registers.controls = Some(controls.clone());
@@ -374,7 +410,7 @@ impl Fixture {
 // Other registers use the aligned MMIO backing store.
 #[derive(Default)]
 pub(super) struct RegisterModel {
-    state: spin::Mutex<EnableRegisters>,
+    state: std::sync::Mutex<EnableRegisters>,
 }
 
 #[derive(Default)]
@@ -393,7 +429,7 @@ struct EnableRegisters {
 
 impl RegisterModel {
     pub(super) fn read_dma_enable(&self) -> u64 {
-        let state = self.state.lock();
+        let state = self.state.lock().unwrap();
         if state.echo_dma_command {
             return state.dma_command;
         }
@@ -401,7 +437,7 @@ impl RegisterModel {
     }
 
     pub(super) fn write_dma_enable(&self, command: u64, status_enable: u64) {
-        let mut state = self.state.lock();
+        let mut state = self.state.lock().unwrap();
         state.dma_command = command;
         // A forced abort drops CH_EN immediately while graceful disable may
         // leave the hardware status active until the AXI tail has completed.
@@ -419,21 +455,21 @@ impl RegisterModel {
     }
 
     fn complete_dma_disable(&self, status_enable: u64) {
-        let mut state = self.state.lock();
+        let mut state = self.state.lock().unwrap();
         state.dma_status |= status_enable & CH_DISABLED;
         state.dma_active = false;
     }
 
     fn set_dma_status(&self, status: u64) {
-        self.state.lock().dma_status = status;
+        self.state.lock().unwrap().dma_status = status;
     }
 
     pub(super) fn read_dma_status(&self) -> u64 {
-        self.state.lock().dma_status
+        self.state.lock().unwrap().dma_status
     }
 
     pub(super) fn clear_dma_status(&self, mask: u64) {
-        let mut state = self.state.lock();
+        let mut state = self.state.lock().unwrap();
         state.dma_clear = mask;
         let preserved = CH_ABORTED
             | if state.refuse_disabled_clear {
@@ -445,12 +481,12 @@ impl RegisterModel {
     }
 
     pub(super) fn write_i2s_enable(&self, enabled: bool) {
-        let mut state = self.state.lock();
+        let mut state = self.state.lock().unwrap();
         state.i2s_enabled = enabled && !state.refuse_i2s_start;
     }
 
     pub(super) fn read_i2s_enable(&self) -> u32 {
-        u32::from(self.state.lock().i2s_enabled)
+        u32::from(self.state.lock().unwrap().i2s_enabled)
     }
 }
 

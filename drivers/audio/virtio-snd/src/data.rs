@@ -3,7 +3,10 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{cmp::min, ops::Range};
 
-use rdif_audio::{DataGroup, Direction, Error, GroupId, Progress, Run};
+use rdif_audio::{
+    DataGroup, Direction, Error, GroupId, Progress, Run,
+    locking::{AudioLocks, TaskMutex},
+};
 
 use crate::{
     Hal, Phase, Session, Stream, group_for,
@@ -31,20 +34,20 @@ enum Slot {
     },
 }
 
-pub(crate) struct SoundGroup<H: Hal> {
-    shared: Arc<Shared>,
-    queue: Queue<H>,
+pub(crate) struct SoundGroup<H: Hal, L: AudioLocks> {
+    shared: Arc<Shared<L>>,
+    queue: Queue<H, L>,
     direction: Direction,
-    streams: Vec<Arc<Stream>>,
+    streams: Vec<Arc<Stream<L>>>,
     slots: [Slot; MAX_SLOTS],
 }
 
-impl<H: Hal> SoundGroup<H> {
+impl<H: Hal, L: AudioLocks> SoundGroup<H, L> {
     pub(crate) fn new(
-        shared: &Arc<Shared>,
-        queue: Queue<H>,
+        shared: &Arc<Shared<L>>,
+        queue: Queue<H, L>,
         direction: Direction,
-        streams: Vec<Arc<Stream>>,
+        streams: Vec<Arc<Stream<L>>>,
     ) -> Result<Self, Error> {
         if streams.len() * PERIODS > MAX_SLOTS {
             return Err(Error::Unsupported);
@@ -255,7 +258,7 @@ impl<H: Hal> SoundGroup<H> {
     }
 }
 
-impl<H: Hal + 'static> DataGroup for SoundGroup<H> {
+impl<H: Hal + 'static, L: AudioLocks> DataGroup for SoundGroup<H, L> {
     fn id(&self) -> GroupId {
         group_for(self.direction)
     }

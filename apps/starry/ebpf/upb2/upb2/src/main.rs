@@ -13,7 +13,7 @@ struct Opt {
 
 fn uprobe_test(a: u32, b: Option<u32>) -> u32 {
     unsafe {
-        mkdir(b"/tmp/uprobe_test\0".as_ptr() as *const i8 as _, 0o755);
+        mkdir(c"/tmp/uprobe_test".as_ptr(), 0o755);
     }
     a + b.unwrap_or(0)
 }
@@ -47,32 +47,6 @@ async fn main() -> anyhow::Result<()> {
         "/upb"
     )))?;
 
-    tokio::task::spawn(async move {
-        loop {
-            // call the uprobe_test function to trigger the uprobe
-            uprobe_test(42, Some(58));
-            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        }
-    });
-
-    match aya_log::EbpfLogger::init(&mut ebpf) {
-        Err(e) => {
-            // This can happen if you remove all log statements from your eBPF program.
-            warn!("failed to initialize eBPF logger: {e}");
-        }
-        Ok(logger) => {
-            let mut logger =
-                tokio::io::unix::AsyncFd::with_interest(logger, tokio::io::Interest::READABLE)?;
-            tokio::task::spawn(async move {
-                loop {
-                    let mut guard = logger.readable_mut().await.unwrap();
-                    guard.get_inner_mut().flush();
-                    guard.clear_ready();
-                }
-            });
-        }
-    }
-    // let Opt { pid } = opt;
     let program: &mut UProbe = ebpf.program_mut("upb").unwrap().try_into()?;
     program.load()?;
 
@@ -90,8 +64,34 @@ async fn main() -> anyhow::Result<()> {
         panic!("Unsupported architecture");
     }; // why we must set target absolute path?
 
+    // Aya scans /proc/<pid>/maps during attach. Do this before the logger
+    // adds anon_inode:bpf-map entries, which Aya's parser cannot handle.
     program.attach("mkdir", lib, pid, None)?;
     println!("Attaching to library: {}", lib);
+
+    match aya_log::EbpfLogger::init(&mut ebpf) {
+        Err(e) => {
+            warn!("failed to initialize eBPF logger: {e}");
+        }
+        Ok(logger) => {
+            let mut logger =
+                tokio::io::unix::AsyncFd::with_interest(logger, tokio::io::Interest::READABLE)?;
+            tokio::task::spawn(async move {
+                loop {
+                    let mut guard = logger.readable_mut().await.unwrap();
+                    guard.get_inner_mut().flush();
+                    guard.clear_ready();
+                }
+            });
+        }
+    }
+
+    tokio::task::spawn(async move {
+        loop {
+            uprobe_test(42, Some(58));
+            tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+        }
+    });
 
     let ctrl_c = signal::ctrl_c();
     println!("Waiting for Ctrl-C...");

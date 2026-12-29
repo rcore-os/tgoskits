@@ -1,4 +1,4 @@
-//! StarryOS 的 V4L2 核心框架（合并 videobuffer）。
+//! Starry 的 V4L2 核心框架（合并 videobuffer）。
 
 #![no_std]
 #[cfg(test)]
@@ -11,6 +11,7 @@ mod device;
 mod driver;
 mod error;
 mod filehandler;
+/// V4L2 userspace ABI structures, flags, and helper types.
 pub mod interface;
 mod ioctl;
 pub mod videobuffer;

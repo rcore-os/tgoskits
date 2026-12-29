@@ -5,7 +5,7 @@ sidebar_label: "命令索引"
 
 # 命令索引
 
-所有命令由 `scripts/axbuild` 实现，通过 `cargo xtask` 统一入口调用。本文是**完整的命令参考**：列出每个 `cargo xtask` 顶层命令及其全部子命令、参数和用法示例，并提供到详细原理文档的链接。
+所有命令由 `tools/axbuild` 实现，通过 `cargo xtask` 统一入口调用。本文是常用命令和核心参数的索引，帮助读者定位入口、了解常用选项并跳转到详细文档。完整参数、默认值、冲突规则和最新子命令以 `cargo xtask <命令> --help` 和对应系统的文档为准。
 
 ## 1. 调用方式
 
@@ -42,7 +42,8 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 | `cargo xtask cross-test` | 通过 qemu-user 运行静态链接的 workspace crate 测试 | 本节 |
 | `cargo xtask ktest` | 在 QEMU 或板卡运行 harness=false 内核 axtest | [内核测试](./ktest) |
 | `cargo xtask clippy` | workspace clippy（feature × target 矩阵） | [Clippy 检查](./clippy) |
-| `cargo xtask sync-lint` | 可疑 `Relaxed` 原子序检查 | [Sync Lint](./sync_lint) |
+| `cargo xtask sync-lint` | 可疑 `Relaxed` 原子序和第三方锁适配检查 | [Sync Lint](./sync_lint) |
+| `cargo xtask ci test` | 本地执行 `.github/ci/checks` 清单中的 CI 检查 | 本节 |
 | **辅助工具** | | |
 | `cargo xtask board` | 远程板卡管理（ls/connect/config） | [板卡管理](./board) |
 | `cargo xtask image` | TGOS rootfs/guest 镜像管理 | [镜像管理](./image) |
@@ -52,7 +53,7 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 | `cargo xtask agent-review-bench` | 历史拉取请求快照的离线评审基准 | [评审基准](./agent-review-bench) |
 | **OS 子系统** | | |
 | `cargo xtask arceos` | ArceOS 构建/运行/测试 | [ArceOS](./arceos/overview) |
-| `cargo xtask starry` | StarryOS 构建/运行/测试/app/perf/kmod | [StarryOS](./starry/overview) |
+| `cargo xtask starry` | Starry 构建/运行/测试/app/perf/kmod | [Starry](./starry/overview) |
 | `cargo xtask axvisor` | Axvisor 构建/运行/测试（含 `test uboot`） | [Axvisor](./axvisor/overview) |
 
 通用的参数解析、Snapshot、Build Info、feature 校验和 QEMU `to_bin` 契约见 [参数与配置](./configuration)；三套系统共享的 QEMU/板卡测试编排（用例发现、build wrapper、pipeline 类型、rootfs 缓存、grouped runner）见 [测试基础设施](./test_infra)；CI 自动化见 [自动 CI 测试](./ci)。
@@ -63,7 +64,7 @@ cargo arceos qemu --package arceos-httpserver   # 同上
 
 ### 3.1 标准测试
 
-对 `scripts/test/std_crates.csv` 白名单中的每个 crate 执行 `cargo test -p <package>`。无参数时运行完整白名单；`--since <REF>` 只选择相对该 git 引用已提交差异影响的包。
+对 `tools/ci/std_crates.csv` 白名单中的每个 crate 执行 `cargo test -p <package>`。无参数时运行完整白名单；`--since <REF>` 只选择相对该 git 引用已提交差异影响的包。
 
 ```bash
 cargo xtask test
@@ -77,7 +78,7 @@ cargo xtask test
 
 ```bash
 cargo xtask ktest qemu --workspace --arch x86_64
-cargo xtask ktest qemu -p starry-kernel --test axtest_kernel --arch x86_64
+cargo xtask ktest qemu -p starry --test axtest_kernel --arch x86_64
 # 程序已归入apps/arceos/sg2002-usb-msc，保留板卡测试目标
 cargo xtask ktest board -p arceos-axtest-sg2002-usb-msc --test axtest -b aka-00-sg2002
 ```
@@ -140,6 +141,33 @@ cargo xtask cross-test --arch riscv64 --package axvm --features host-test --lib
 
 该入口不替代 QEMU 系统启动或板卡测试。组件测试证明目标用户态下的库逻辑，真实运行路径仍需由对应系统测试覆盖。
 
+### 3.6 本地 CI 检查
+
+`cargo xtask ci test` 读取 `.github/ci/checks/*.toml`，按清单文件名排序，再按清单内的声明顺序，在仓库根目录用 `bash -e -o pipefail` 逐项执行 `command`。首个检查失败后，命令立即停止并返回非零。
+
+省略筛选参数等价于 `--group all`，只运行 `phase` 为 `static`、`test` 或 `starry_apps` 的常规清单。基准检查需要显式指定 `--group benchmarks` 或 `--manifest benchmarks.toml`；夜间检查只能通过 `--manifest` 指定。
+
+| 参数 | 说明 |
+|------|------|
+| `--group <GROUP>` | 按常规清单名（不含扩展名）、清单分组或检查项分组筛选；也可用 `benchmarks` 单独选择基准清单 |
+| `--manifest <FILE>`（可重复） | 指定 `.github/ci/checks` 下的清单文件名，可省略 `.toml`；与 `--group` 互斥 |
+| `--include-board` | 显式包含 runner profile 中需要实体板卡的检查 |
+
+`--group` 匹配时忽略大小写和分隔符。`Starry Apps` 与 `starry-apps` 等价，都不会选中基准清单里的同名分组。即使显式指定清单，命令仍会根据 `.github/ci/runner-profiles.toml` 跳过 `runs_on` 包含 `board` 的检查，并在执行前列出跳过项；运行这些检查需要加上 `--include-board`。
+
+```bash
+cargo xtask ci test --group arceos      # 运行 ArceOS 分组检查
+cargo xtask ci test --group benchmarks  # 运行 benchmarks.toml 检查
+cargo xtask ci test --group all         # 运行常规检查，仍跳过实体板卡检查
+cargo xtask ci test --manifest axvisor-nightly.toml  # 运行 AxVisor 夜间检查
+cargo xtask ci test --manifest arceos.toml --manifest benchmarks.toml   # 指定清单
+cargo xtask ci test --group arceos --include-board                      # 包含板卡测试
+```
+
+本地始终执行 `command`，不切换到 `pull_request_command`，也不自动设置 `SINCE_REF`。如果当前环境没有设置 `SINCE_REF`，`sync-lint` 和 `axbuild` 独立构建检查会按全量执行，可能比 CI 的增量检查耗时更长。
+
+本地只校验选择和执行所需的字段，完整的清单与 runner 配置校验由 `tools/ci/ci_plan.py` 和 `tools/ci/ci_runner_profiles.py` 负责。本地不模拟 GitHub CI 的事件调度、容器环境、密钥注入、产物传输、runner 预检或性能报告聚合；依赖这些能力的检查仍需在对应工作流中验证。
+
 ## 4. 工程工具
 
 ### 4.1 板卡管理
@@ -173,10 +201,18 @@ TGOS rootfs/guest 镜像管理。**全局选项**（所有子命令可用）：`
 |--------|------|------|
 | `ls` | `image ls [-v] [PATTERN]` | 列出注册表镜像（`-v` 详情，`PATTERN` 正则过滤） |
 | `pull` | `image pull [<IMAGE>] [--arch <ARCH>] [--no-extract]` | 拉取镜像并校验 SHA-256 |
-| `resize` | `image resize <IMAGE> --size-mib <MIB> [-o <OUT>]` | 扩容 ext rootfs（不支持缩容） |
+| `resize` | `image resize <IMAGE> --size-mib <MIB> [-o <OUT>]` | 扩容 ext rootfs；不指定 `-o/--output` 时原地修改 `IMAGE`，建议先复制备份或显式指定独立的输出文件；不支持缩容 |
 | `check` | `image check <IMAGE> [--sha256 <HASH>]` | 输出并可选校验本地镜像 SHA-256 |
 
 `pull` 的 `<IMAGE>` 可选带 `:version`（如 `rootfs-riscv64-alpine.img:0.0.11`）；省略时配合 `--arch` 拉取该架构默认 rootfs。
+
+`resize` 不指定 `-o/--output` 时会直接修改输入镜像。如果这个 rootfs 还要继续使用，建议先备份，或者用 `-o` 把扩容结果写到新文件：
+
+```bash
+cargo xtask image resize rootfs-riscv64-alpine.img \
+  --size-mib 4096 \
+  -o rootfs-expanded.img
+```
 
 详见 [镜像管理](./image)。
 
@@ -206,7 +242,7 @@ UEFI bootloader（axloader）构建与 HTTP smoke 测试。
 
 ### 4.6 评审基准
 
-离线回放 `scripts/agent-review-bench/cases/*.toml` 中登记的历史拉取请求快照，并对评审问题评分。该命令用于维护评审基准，不参与日常构建：
+离线回放 `tools/agent-review-bench/cases/*.toml` 中登记的历史拉取请求快照，并对评审问题评分。该命令用于维护评审基准，不参与日常构建：
 
 ```bash
 cargo xtask agent-review-bench list
@@ -257,9 +293,22 @@ cargo xtask agent-review-bench run --case <id> --agent codex --min-recall 100
 
 | 子命令 | 用法 |
 |--------|------|
+| `test qemu` | 详见下面的参数表 |
 | `test board` | `[-c/--test-case <C>] [--board <B>] [-b/--board-type <T>] [--server <H>] [--port <P>] [--list]` |
 
-ArceOS Build Config 通过 `CommonConfig` 的 features、log、max_cpu_num、env、runtime 与 rustflags 描述构建输入；`validate_features()` 验证能力。`--preset` 直接展开静态配方，`--config` 可选择稀疏覆盖或完整自定义文件。构建命令输出 ELF，QEMU TOML 的 `to_bin` 决定运行阶段是否准备 BIN。
+`test qemu` 的常用参数：
+
+| 参数 | 说明 |
+|------|------|
+| `--arch <ARCH>` | 选择目标架构，如 `riscv64`、`aarch64`；正常运行时至少需要 `--arch` 或 `--target`，`--list` 除外 |
+| `-t/--target <TARGET>` | 指定完整 target triple |
+| `-g/--test-group <GROUP>` | 选择测试组，如 `rust`、`c`、`cpu`、`drivers` 或其它目录型测试组 |
+| `-c/--test-case <CASE>` | 只运行一个测试批次或测试用例 |
+| `-l/--list` | 列出发现的测试用例，不构建、不启动 QEMU |
+| `--plan` | 只打印测试启动计划，不构建、不启动 QEMU |
+| `--host-cpu-affinity <CPU_LIST>` | 在 Linux 宿主上把 QEMU 测试绑定到指定 CPU，如 `0` 或 `0,1` |
+
+ArceOS Build Config 通过 `CommonConfig` 的 features、log、max_cpu_num、env、runtime 与 rustflags 描述构建输入；`validate_features()` 验证能力。`--preset` 直接展开静态配方，`--config` 可选择稀疏覆盖或完整自定义文件。Cargo 基础配置默认 `to_bin = false`，所以普通 `build` 默认产出 ELF。ArceOS 的 Build Config 也可以在根级显式写 `to_bin = true`，让构建阶段同时保留 ELF 和 raw BIN。执行 `qemu`、`uboot` 或 `board` 等运行命令时，是否再准备 BIN 由所选运行配置决定，例如 QEMU TOML 的 `to_bin`；部分 UEFI 路径还要求同时显式设置 `uefi = true` 和 `to_bin = true`。
 
 ```bash
 cargo xtask arceos build --package arceos-helloworld --arch aarch64
@@ -269,9 +318,9 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 
 ---
 
-## 6. StarryOS 命令
+## 6. Starry 命令
 
-`cargo xtask starry` 的全部子命令，命令面最广。详细原理见 [StarryOS 概述](./starry/overview)、[构建](./starry/build)、[运行](./starry/runtime)、[测试](./starry/test)、[应用运行](./starry/app)、[性能剖析](./starry/perf)、[内核模块](./starry/kmod)、[rootfs 准备](./starry/rootfs)。
+`cargo xtask starry` 的全部子命令，命令面最广。详细原理见 [Starry 概述](./starry/overview)、[构建](./starry/build)、[运行](./starry/runtime)、[测试](./starry/test)、[应用运行](./starry/app)、[性能剖析](./starry/perf)、[内核模块](./starry/kmod)、[rootfs 准备](./starry/rootfs)。
 
 **通用参数**（`build` / `qemu` / `uboot` / `board`）：
 
@@ -285,7 +334,7 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 
 | 子命令 | 说明 |
 |--------|------|
-| `build` | 编译整个 StarryOS 内核 |
+| `build` | 编译整个 Starry 内核 |
 | `qemu` | 编译并在 QEMU 中运行（含 rootfs 准备） |
 | `uboot` | 编译并通过 U-Boot 运行 |
 | `board` | 编译并在远程板卡运行 |
@@ -294,7 +343,8 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 | `perf` | qperf 性能剖析 |
 | `kmod build` | 编译内核模块 |
 | `rootfs` | 准备默认 managed rootfs |
-| `defconfig <BOARD>` / `config ls` | 板卡配置 |
+| `defconfig <PRESET>` | 导出指定预设，并更新默认选择 |
+| `config ls` / `config show` | 列出可用预设、板卡 ID 和目标，或展示解析结果而不写快照 |
 | `quick-start ...` | 兼容便捷入口 |
 
 **各运行目标的额外参数**：
@@ -320,49 +370,6 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 | `app qemu` | `app qemu [--all] [-t <CASE>] [--cap <CAP>...] [--arch <A>] [--qemu-config <P>] [--debug]` | `--all` 跑全部；`--cap` 声明能力 |
 | `app board` | `app board -t <CASE> [--board-config <P>] [-b <T>] [--server <H>] [--port <P>] [--debug] [--linux-stage]` | `-t` 必需 |
 
-**性能剖析**（`perf`）：
-
-```bash
-cargo xtask starry perf [options]
-```
-
-| 参数 | 默认 | 说明 |
-|------|------|------|
-| `-c/--case <NAME>` | `boot` | 性能测试用例名 |
-| `--arch <ARCH>` | `riscv64` | 目标架构 |
-| `--freq <HZ>` | `99` | 采样频率 |
-| `--format` | `all` | `folded`/`svg`/`pprof`/`all` |
-| `--mode` | `tb` | `tb`（trace buffer）/ `insn`（指令级） |
-| `--max-depth <N>` | `128` | 最大调用栈深度 |
-| `--timeout <SEC>` | `20` | 采集超时 |
-| `--output-dir <DIR>` | — | 输出根目录，报告位于 `<DIR>/perf/<arch>/latest` |
-| `--shell-init-cmd <CMD>` | — | Guest shell 就绪后发送的命令（别名 `--workload`） |
-| `--shell-prefix <STR>` | — | 发送 `--shell-init-cmd` 前匹配的提示子串 |
-| `--start-marker` / `--stop-marker` | — | 采样窗口起止标记 |
-| `--workload-timeout <SEC>` | — | 采样窗口超时 |
-| `--host-time` / `--no-host-time` | 开 | 收集/禁用 QEMU 进程 host CPU 时间 |
-| `--host-perf` | — | 用 host `perf stat` 采集 QEMU 进程指标 |
-| `--host-perf-events <LIST>` | 默认集 | host perf stat 事件（逗号分隔） |
-| `--qperf-metrics` | — | 启用 in-guest qperf 指标计数 |
-| `--flamegraph` | — | 即使 `--format` 非 SVG 也生成火焰图 |
-| `--flamegraph-kind` | `svg` | `svg`/`html`/`folded` |
-| `--full-stack` | — | 保留最深栈 |
-| `--perf-callchain`（别名 `--callchain`） | — | `leaf`/`fp`/`logical` |
-| `--perf-debuginfo` | — | 添加 DWARF 调试信息 |
-| `--perf-force-frame-pointers` | — | 强制帧指针 |
-| `--demangle` | — | 强制 Rust demangle |
-| `--no-truncate` | — | 火焰图保留极小帧 |
-| `--include-kernel-symbols` | 开 | 包含内核符号 |
-| `--include-user-symbols` | — | 包含用户符号 |
-| `--symbol-style` | `full` | `full`/`short`/`module` |
-| `--focus <REGEX>` | — | 为匹配帧生成聚焦火焰图 |
-| `--kernel-filter` | — | 仅保留内核态帧 |
-| `--qemu-arg <ARG>`（可重复） | — | 追加原始 QEMU 参数 |
-| `--smp <CPUS>` | — | CPU 核数 |
-| `--debug` | — | debug 构建 |
-
-详见 [StarryOS 性能剖析](./starry/perf)。
-
 **内核模块**（`kmod build`）：
 
 ```bash
@@ -372,7 +379,7 @@ cargo xtask starry kmod build [--arch <A>] [--target <T>] [--config <P>] [--smp 
 | 参数 | 说明 |
 |------|------|
 | `-m/--module <PATH>`（可重复） | 模块 crate 路径（自动查找深度 ≤ 10） |
-| `--all` | 构建 `os/StarryOS/lkm/` 下所有模块（与 `--module` 互斥） |
+| `--all` | 构建 `kernels/starry/lkm/` 下所有模块（与 `--module` 互斥） |
 | `--rootfs <IMAGE>` | 把产物注入到此 rootfs 的 `/modules/` |
 
 **其他命令**：
@@ -380,8 +387,9 @@ cargo xtask starry kmod build [--arch <A>] [--target <T>] [--config <P>] [--smp 
 | 子命令 | 用法 |
 |--------|------|
 | `rootfs` | `rootfs [--arch <ARCH>]`（准备默认 managed rootfs） |
-| `defconfig` | `defconfig <BOARD>` |
-| `config ls` | `config ls` |
+| `defconfig` | `defconfig <PRESET>` |
+| `config ls` | 列出可用预设、板卡 ID 和目标 |
+| `config show` | `config show --preset <NAME>`，展示解析结果，不修改快照 |
 | `quick-start` | `quick-start <platform> {build\|run}`（支持 `qemu-{aarch64,riscv64,loongarch64,x86_64}`/`orangepi-5-plus`/`licheerv-nano-sg2002`） |
 
 ```bash
@@ -389,13 +397,13 @@ cargo xtask starry build
 cargo xtask starry qemu
 cargo xtask starry test qemu --arch riscv64
 cargo xtask starry app qemu --all
-cargo xtask starry perf --format Svg
+cargo xtask starry perf --format svg
 cargo xtask starry kmod build --all
 ```
 
 ### 6.1 性能剖析
 
-`cargo xtask starry perf` 构建 StarryOS 并通过 qperf 进行性能剖析，输出火焰图或 callchain 数据：
+`cargo xtask starry perf` 构建 Starry 并通过 qperf 进行性能剖析，输出火焰图或 callchain 数据：
 
 ```text
 cargo xtask starry perf [options]
@@ -404,11 +412,14 @@ cargo xtask starry perf [options]
 | 参数 | 说明 |
 |------|------|
 | `-c/--case` | 性能测试用例名（默认 `boot`） |
+| `--test-case <CASE>` | 复用 Starry QEMU 系统测试用例的构建、设备和 rootfs 资产 |
 | `--arch` | 目标架构 |
 | `--freq` | 采样频率（Hz，默认 99） |
-| `--format` | 输出格式：`Folded`/`Svg`/`Pprof`/`All`（默认 `All`） |
-| `--mode` | 采样模式：`Tb`（trace buffer，默认）/ `Insn`（指令级） |
+| `--format` | 输出格式：`folded`、`svg` 或 `all`，默认 `all`。`pprof` 取值虽然保留，但当前会报 `not supported yet` |
+| `--mode` | 采样模式：`tb`（translation block，默认）/ `insn`（指令级） |
 | `--max-depth` | 最大调用栈深度（默认 128） |
+| `--top <N>` | 输出热点函数排名的数量（默认 80） |
+| `--min-percent <PERCENT>` | 火焰图最小帧宽度百分比（默认 0.3，必须非负） |
 | `--timeout` | 采集超时（秒，默认 20） |
 | `--output-dir`/`--out` | 输出根目录，最终报告位于 `<DIR>/perf/<arch>/latest` |
 | `--host-time`/`--no-host-time` | 收集/禁用 QEMU 进程的 host wall/user/system CPU 时间 |
@@ -418,18 +429,19 @@ cargo xtask starry perf [options]
 | `--shell-prefix` | 发送 `--shell-init-cmd` 前匹配的提示子串 |
 | `--start-marker`/`--stop-marker` | Guest stdout 标记，控制采样窗口起止 |
 | `--workload-timeout` | 采样窗口超时（秒），超时则停止 QEMU |
+| `--qemu-arg <ARG>` | 追加一个原始 QEMU 参数，可重复；选项和值分别传入 |
 | `--qperf-metrics` | 启用 feature-gated 的 in-guest qperf 指标计数 |
 | `--flamegraph` | 即使 `--format` 非 SVG 也生成火焰图 |
-| `--flamegraph-kind` | 火焰图格式：`Svg`（默认）/`Html`/`Folded` |
+| `--flamegraph-kind` | 火焰图格式：`svg`（默认）/`html`/`folded` |
 | `--full-stack` | 保留本构建可采集的最深栈 |
-| `--perf-callchain`（别名 `--callchain`） | qperf callchain 模式：`Leaf`（最快）/`Fp`（需帧指针）/`Logical` |
-| `--perf-debuginfo` | 添加 DWARF 调试信息并保留符号 |
+| `--perf-callchain`（别名 `--callchain`） | 调用栈采集模式：支持 `leaf`、`fp`，当前不支持 `logical`。不指定时默认 `leaf`；指定 `--full-stack` 时有效模式为 `fp` |
+| `--perf-debuginfo` | 从保留函数完整路径的 `limited` 切换到完整 DWARF。`--full-stack` 也会启用完整 DWARF |
 | `--perf-force-frame-pointers` | 强制帧指针以支持 FP 解栈 |
 | `--demangle` | 在 qperf-analyzer 中强制 Rust demangle |
 | `--no-truncate` | 火焰图中保留极小帧（min width 设为 0） |
-| `--include-kernel-symbols` | 包含内核符号（StarryOS 默认开启） |
+| `--include-kernel-symbols` | 包含内核符号（Starry 默认开启） |
 | `--include-user-symbols` | 包含用户符号（当前 qperf 仅解析内核 ELF） |
-| `--symbol-style` | 折叠栈符号风格：`Full`（默认）/`Short`/`Module` |
+| `--symbol-style` | 折叠栈符号风格：`full`（默认）/`short`/`module` |
 | `--focus` | 为匹配正则的帧生成额外的聚焦折叠栈/火焰图 |
 | `--kernel-filter` | 仅保留内核态帧 |
 | `--smp` | CPU 核数 |
@@ -437,16 +449,16 @@ cargo xtask starry perf [options]
 
 ### 6.2 内核模块
 
-`cargo xtask starry kmod build` 编译 StarryOS 可加载内核模块（`.ko`）：
+`cargo xtask starry kmod build` 编译 Starry 可加载内核模块（`.ko`）：
 
 ```text
 cargo xtask starry kmod build [--arch <ARCH>] [--target <TARGET>] [--config <PATH>] [--smp <N>] [--debug] \
                               [-m/--module <PATH>... | --all] [--rootfs <IMAGE>]
 ```
 
-模块从 `os/StarryOS/lkm/` 目录或 `--module` 显式指定的路径发现（支持目录深度 ≤ 10 的自动查找）。Rust 模块复用 StarryOS 内核构建配置的 Cargo 环境，使用独立链接脚本 `os/StarryOS/scripts/kmod-linker.ld` 把 rlib 部分链接为 ET_REL `.ko`；Linux Kbuild C 模块仅在所选架构与 host 架构相同时调用模块目录自带的 Makefile。`--rootfs` 指定时，所有产物会通过 `debugfs` 注入到镜像的 `/modules/` 目录下。
+模块从 `kernels/starry/lkm/` 目录或 `--module` 显式指定的路径发现（支持目录深度 ≤ 10 的自动查找）。Rust 模块复用 Starry 内核构建配置的 Cargo 环境，使用独立链接脚本 `kernels/starry/scripts/kmod-linker.ld` 把 rlib 部分链接为 ET_REL `.ko`；Linux Kbuild C 模块仅在所选架构与 host 架构相同时调用模块目录自带的 Makefile。`--rootfs` 指定时，所有产物会通过 `debugfs` 注入到镜像的 `/modules/` 目录下。
 
-`--all` 与 `--module` 互斥；两者都未提供时默认扫描 `os/StarryOS/lkm/`。
+`--all` 与 `--module` 互斥；两者都未提供时默认扫描 `kernels/starry/lkm/`。
 
 ---
 
@@ -463,7 +475,7 @@ cargo xtask starry kmod build [--arch <ARCH>] [--target <TARGET>] [--config <PAT
 | `-t/--target <TARGET>` | target triple |
 | `--smp <CPUS>` | CPU 核数 |
 | `--debug` | debug 构建 |
-| `--vmconfigs <VMCONFIGS>`（可重复） | Guest VM 配置文件列表 |
+| `--vmconfig <VMCONFIGS>`（可重复） | Guest VM 配置文件列表 |
 
 | 子命令 | 说明 |
 |--------|------|
@@ -474,8 +486,9 @@ cargo xtask starry kmod build [--arch <ARCH>] [--target <TARGET>] [--config <PAT
 | `test qemu` | QEMU 测试 |
 | `test uboot` | U-Boot 测试（Axvisor 独有） |
 | `test board` | 板级测试 |
-| `defconfig <BOARD>` | 生成默认板卡配置 |
-| `config ls` | 列出可用板卡名称 |
+| `defconfig <PRESET>` | 导出指定预设的构建配置 |
+| `config ls` | 列出可用预设、板卡 ID 和目标 |
+| `config show` | `config show --preset <NAME>`，展示解析结果，不修改快照 |
 
 **各运行目标的额外参数**：
 
@@ -493,10 +506,10 @@ cargo xtask starry kmod build [--arch <ARCH>] [--target <TARGET>] [--config <PAT
 | `test uboot` | `-b/--board <BOARD> [--guest <GUEST>] [--uboot-config <P>]` | `--guest` 默认 `linux` |
 | `test board` | `[-g/--test-group <G>] [-c/--test-case <C>] [--board <B>] [-b/--board-type <T>] [--server <H>] [--port <P>] [--list]` | — |
 
-Axvisor 的平台与 x86 虚拟化后端由 Build Config 的 feature 声明，QEMU CPU、UEFI 和设备参数由所选 TOML 定义。`vmx` 与 `svm` 分别对应 Intel 和 AMD 的虚拟化构建能力。
+Axvisor 的平台支持由 Build Config 的 features 选择，QEMU CPU、UEFI 和设备参数由所选 TOML 定义。x86 虚拟化后端不在 Build Config 的 features 中选择：`vmx` 和 `svm` 不是合法的构建 feature，axbuild 会拒绝；运行时 Axvisor 根据 CPUID 探测当前环境支持的 Intel VMX 或 AMD SVM 能力，并选用对应后端。QEMU CPU 参数或真实硬件负责向 Axvisor 暴露这些能力。
 
 ```bash
 cargo xtask axvisor build
-cargo xtask axvisor qemu --vmconfigs os/axvisor/configs/vms/qemu/aarch64/linux-smp1.toml
+cargo xtask axvisor qemu --vmconfig platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/linux-smp1.toml
 cargo xtask axvisor test uboot --board OrangePi-5-Plus
 ```

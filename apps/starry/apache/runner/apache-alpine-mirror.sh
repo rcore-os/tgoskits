@@ -3,9 +3,7 @@
 set -eu
 
 APACHE_APK_MIRROR_TIMEOUT_SEC="${APACHE_APK_MIRROR_TIMEOUT_SEC:-120}"
-APACHE_APK_MIRROR_RETRIES="${APACHE_APK_MIRROR_RETRIES:-2}"
 APACHE_APK_REPO_FILE="/tmp/apache-apk-repositories"
-APACHE_APK_ATTEMPT_LOG="/tmp/apache-apk-attempt.log"
 
 # Resolve the Alpine release branch that matches the running rootfs, e.g. "v3.23".
 # Pulling packages from a fixed branch keeps the musl/ABI in sync with the
@@ -38,45 +36,29 @@ $mirror/$branch/community
 EOF
 }
 
-apache_run_apk_add() {
-    mirror="$1"
-    shift
-    packages="$*"
-
-    branch=$(apache_apk_branch)
-    attempt=1
-    while [ "$attempt" -le "$APACHE_APK_MIRROR_RETRIES" ]; do
-        echo "APACHE_APK_MIRROR_TRY: $mirror/$branch attempt=$attempt"
-        apache_write_repo_file "$mirror" "$branch"
-
-        if timeout "$APACHE_APK_MIRROR_TIMEOUT_SEC" apk --no-progress --update-cache --repositories-file "$APACHE_APK_REPO_FILE" add $packages >"$APACHE_APK_ATTEMPT_LOG" 2>&1; then
-            echo "APACHE_APK_MIRROR_OK: $mirror/$branch"
-            return 0
-        else
-            rc=$?
-        fi
-
-        if [ "$rc" -eq 124 ] || [ "$rc" -eq 143 ]; then
-            echo "APACHE_APK_MIRROR_FAIL: $mirror/$branch (timeout ${APACHE_APK_MIRROR_TIMEOUT_SEC}s, rc=$rc)"
-        else
-            echo "APACHE_APK_MIRROR_FAIL: $mirror/$branch (apk rc=$rc)"
-        fi
-        sed -n '1,120p' "$APACHE_APK_ATTEMPT_LOG" || true
-        attempt=$((attempt + 1))
-    done
-    return 1
+apache_run_apk() {
+    timeout "$APACHE_APK_MIRROR_TIMEOUT_SEC" apk --no-progress \
+        --repositories-file "$APACHE_APK_REPO_FILE" "$@"
 }
 
 apache_apk_add_with_fallback() {
     mirror_cn="https://mirrors.tuna.tsinghua.edu.cn/alpine"
     mirror_global="https://dl-cdn.alpinelinux.org/alpine"
+    branch=$(apache_apk_branch) || return 1
 
-    if apache_run_apk_add "$mirror_cn" "$@"; then
-        return 0
-    fi
-    if apache_run_apk_add "$mirror_global" "$@"; then
-        return 0
-    fi
+    # Only switch mirrors before the transaction. A failed package script can
+    # leave a broken installed package, which another apk add will not repair.
+    for mirror in "$mirror_cn" "$mirror_global"; do
+        echo "APACHE_APK_MIRROR_TRY: $mirror/$branch"
+        apache_write_repo_file "$mirror" "$branch" || return 1
+        if apache_run_apk update; then
+            echo "APACHE_APK_MIRROR_OK: $mirror/$branch"
+            apache_run_apk add "$@" || return $?
+            return 0
+        else
+            echo "APACHE_APK_MIRROR_FAIL: $mirror/$branch (apk update rc=$?)"
+        fi
+    done
 
     echo "APACHE_APK_ALL_MIRRORS_FAILED"
     return 1

@@ -87,10 +87,8 @@ vCPU0 设备轮询
   引用这些生成文件）：
 
   ```bash
-  apps/arceos/virtio-net-peer/run.sh
+  cargo xtask axvisor test qemu --arch aarch64 -c qemu/aarch64/virtio-net-peer-vcpus
   ```
-
-  工具链安装在固定 Rust sysroot 之外时，需要设置 `LLVM_OBJCOPY`。
 
   QEMU runner 必须同时看到 `VM1_VIRTIO_NET_PASS` 和 `VM2_VIRTIO_NET_PASS`；
   任一 `*_FAIL` 标记或 panic 都表示失败。

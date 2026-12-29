@@ -1,0 +1,13 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The benchmark reuses the shared AxVisor guest profile and overrides its
+ * PCI memory window for the 64 MiB BAR2 plus the smaller BAR0 and BAR1.
+ */
+
+#include "../../common/boards/orangepi_5_plus_rk3588_axvisor.dtsi"
+
+&axvisor_pci_ecam {
+	ranges = <0x02000000 0x0 0x10000000
+		  0x10000000 0x0 0x08000000>;
+};

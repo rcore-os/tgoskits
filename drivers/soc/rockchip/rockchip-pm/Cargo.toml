@@ -16,10 +16,10 @@ exclude = [
 ]
 
 [dependencies]
-log = "0.4"
+log.workspace = true
 mbarrier = "0.1"
 rdif-base.workspace = true
-tock-registers = "0.10"
+tock-registers.workspace = true
 
 # bare-test integration test is temporarily disabled.
 # [[test]]

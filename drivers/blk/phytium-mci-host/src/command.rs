@@ -251,6 +251,12 @@ impl PhytiumMci {
         Ok(CommandProgress::Pending)
     }
 
+    /// Consumes a completed command response or stored command error.
+    ///
+    /// The command state returns to idle. For standalone commands this also
+    /// releases the IRQ request state; commands with pending data retain it
+    /// until the data phase completes. Returns [`Error::InvalidArgument`] while
+    /// the command is idle or still in progress.
     pub fn take_command_response(&mut self) -> Result<Response, Error> {
         match self.command_state {
             CommandState::Complete { response } => {

@@ -114,8 +114,7 @@ PKGS=(musl ffmpeg)
 apk_provision() {
     normalize_symlinks
     [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "$staging_root/etc/resolv.conf" || true
-    local edge="https://dl-cdn.alpinelinux.org/alpine"
-    printf '%s/edge/main\n%s/edge/community\n' "$edge" "$edge" > "$staging_root/etc/apk/repositories"
+    # Keep the rootfs's stable main/community branch and the mirror selected by xtask.
     local apk_common=(--root "$staging_root" --repositories-file "$staging_root/etc/apk/repositories"
                       --keys-dir "$staging_root/etc/apk/keys" --no-progress --no-scripts)
     echo "prebuild: apk add video runtime (${PKGS[*]}) via $qemu_runner..."

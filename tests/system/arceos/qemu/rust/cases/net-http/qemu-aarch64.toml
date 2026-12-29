@@ -1,0 +1,44 @@
+args = [
+    "-machine",
+    "virt,gic-version=2",
+    "-global",
+    "virtio-mmio.force-legacy=off",
+    "-m",
+    "256M",
+    "-cpu",
+    "cortex-a72",
+    "-smp",
+    "4",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/tmp/axbuild/runtime-assets/arceos/rust/disk.img",
+    "-device",
+    "virtio-net-device,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+    "-device",
+    "virtio-gpu-pci",
+    "-display",
+    "none",
+    "-serial",
+    "mon:stdio",
+]
+
+timeout = 120
+uefi = false
+to_bin = true
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ARCEOS_TEST_FAIL"]
+
+[host_http_server]
+bind = "127.0.0.1"
+port = 18181
+body = "ArceOS rust test suite host fixture\n"
+
+[[shell_check_steps]]
+success_regex = ["ArceOS test suite run OK!"]
+
+# TCP HTTP and UDP echo intentionally share a port number, not a transport.
+[host_udp_echo]
+bind = "127.0.0.1"
+port = 18181

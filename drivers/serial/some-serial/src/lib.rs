@@ -57,6 +57,8 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(target_arch = "x86_64")]
+pub mod debugcon;
 pub mod ns16550;
 pub mod pl011;
 
@@ -64,65 +66,94 @@ use bitflags::bitflags;
 
 /// Allocation-free polling interface used by early consoles.
 pub trait PollingUart {
+    /// Samples the UART status registers without blocking.
     fn poll_status(&mut self) -> PollingEvent;
 
+    /// Writes one byte to the transmit register without checking readiness.
     fn write_byte(&mut self, byte: u8);
 
+    /// Consumes one receive byte or line error indicated by `status`.
+    ///
+    /// Returns `None` when the status carries neither received data nor a
+    /// latched receive error.
     fn read_byte(&mut self, status: PollingEvent) -> Option<Result<u8, TransferError>>;
 }
 
 bitflags! {
+    /// Snapshot of polling UART readiness and receive error conditions.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct PollingEvent: u32 {
+        /// At least one received byte is available.
         const RX_READY = 0x01;
+        /// The transmitter can accept at least one byte.
         const TX_READY = 0x02;
+        /// A framing, parity, break, or overrun receive error is pending.
         const RX_ERROR = 0x04;
+        /// A transmit-side error is pending.
         const TX_ERROR = 0x08;
+        /// The receive FIFO overran before the next byte was read.
         const OVERRUN = 0x10;
+        /// A modem-status change is pending.
         const MODEM_STATUS = 0x20;
     }
 }
 
 impl PollingEvent {
+    /// Returns true when received data is available.
     pub const fn rx_ready(self) -> bool {
         self.contains(Self::RX_READY)
     }
 
+    /// Returns true when the transmitter can accept data.
     pub const fn tx_ready(self) -> bool {
         self.contains(Self::TX_READY)
     }
 
+    /// Returns true when a receive error or FIFO overrun is pending.
     pub const fn rx_error(self) -> bool {
         self.intersects(Self::RX_ERROR.union(Self::OVERRUN))
     }
 }
 
+/// Backwards-compatible alias for [`PollingEvent`].
 pub type SerialEvent = PollingEvent;
 
+/// Direction of a UART polling check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SerialDirection {
+    /// Receive path (`RBR`/RX FIFO).
     Input,
+    /// Transmit path (`THR`/TX FIFO).
     Output,
 }
 
+/// Byte-level UART transfer failures.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferError {
+    /// The receive FIFO overran, carrying the byte read from the data register.
     #[error("data overrun by `{0:#x}`")]
-    Overrun(u8),
+    Overrun(#[doc = "Byte read from the receive register when overrun was detected."] u8),
+    /// The received frame failed parity checking.
     #[error("parity error")]
     Parity,
+    /// The received frame had an invalid stop bit.
     #[error("framing error")]
     Framing,
+    /// The receive line was held in the break condition.
     #[error("break condition")]
     Break,
+    /// The serial endpoint is closed.
     #[error("serial closed")]
     Closed,
 }
 
+/// Transfer failure together with the number of bytes already transferred.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[error("transfer error after transferring {bytes_transferred} bytes: {kind}")]
 pub struct TransBytesError {
+    /// Number of bytes placed in the caller's buffer before the operation stopped.
     pub bytes_transferred: usize,
+    /// Underlying byte-level failure.
     #[source]
     pub kind: TransferError,
 }

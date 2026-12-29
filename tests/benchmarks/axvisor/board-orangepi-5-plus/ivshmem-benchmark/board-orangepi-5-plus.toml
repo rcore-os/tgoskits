@@ -1,0 +1,87 @@
+board_type = "OrangePi-5-Plus"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1 axvisor.vm_prepare=2"
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)kernel panic",
+  "Failed to initialize guest VM",
+  "Failed to start VM",
+  "FAR_ELn:",
+  "VFS: Cannot open root device",
+  "(?i)segmentation fault",
+  "(?m)^(?:\\[VM \\d+\\] )?ERROR: CONFIG_MAX_XLAT_TABLES is too small\\s*$",
+  "(?m)^(?:\\[VM 1\\] )?IVSHMEM_LINUX_PREPARE_FAIL reason=[^\\r\\n ]+\\s*$",
+  "(?m)^(?:\\[VM \\d+\\] )?IVSHMEM_LINUX_INIT FAIL reason=[^\\r\\n ]+(?:[ \\t]+status=[0-9]+)?[ \\t]*\\r?$",
+  "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVSHMEM_BENCH_FAIL .*$",
+  "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVSHMEM_BENCH_RESULT=FAIL .*$",
+]
+timeout = 850
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ["Attached VM\\[1\\] console"]
+timeout = 45
+
+[[shell_check_steps]]
+shell_prefix = "orangepi@orangepi5plus:~"
+shell_cmd = "prepare_check() {\n    module=/guest/ivshmem/benchmark/linux/ivshmem.ko\n    benchmark=/guest/ivshmem/benchmark/linux/ivshmem-linux-bench\n    fail() {\n        printf '\\n%s_%s_FAIL reason=%s\\n' 'IVSHMEM' 'LINUX_PREPARE' \"$1\"\n        return 1\n    }\n    release=$(uname -r) || { fail uname; return 1; }\n    [ \"$release\" = 6.1.99 ] || { fail release-mismatch; return 1; }\n    [ -r \"$module\" ] || { fail module-missing; return 1; }\n    [ -x \"$benchmark\" ] || { fail program-missing; return 1; }\n    if [ ! -d /sys/module/ivshmem ]; then\n        sudo -n /usr/sbin/insmod \"$module\" || { fail insmod; return 1; }\n    fi\n    device=\n    for candidate in /dev/tgos-ivshmem-*; do\n        if [ -c \"$candidate\" ]; then\n            device=$candidate\n            break\n        fi\n    done\n    [ -n \"$device\" ] || { fail device-missing; return 1; }\n    printf '\\n%s_%s_READY release=%s device=%s\\n' 'IVSHMEM' 'LINUX_PREPARE' \"$release\" \"$device\"\n}\nprepare_check"
+success_regex = ["(?m)^(?:\\[VM 1\\] )?IVSHMEM_LINUX_PREPARE_READY release=6\\.1\\.99 device=/dev/tgos-ivshmem-[^\\s]+\\s*$"]
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "orangepi@orangepi5plus:~"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[1\\] console"]
+timeout = 20
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 2"
+success_regex = ["(?m)^✓ VM\\[2\\] started successfully\\s*$"]
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+timeout = 35
+
+[[shell_check_steps]]
+shell_prefix = "Attached VM[1] console"
+shell_cmd = "benchmark=/guest/ivshmem/benchmark/linux/ivshmem-linux-bench\nif [ ! -x \"$benchmark\" ]; then\n    printf '\\n%s %s reason=%s\\n' 'IVSHMEM_LINUX_INIT' 'FAIL' 'program-missing'\nelif printf '\\n' && sudo -n \"$benchmark\"; then\n    printf '\\n%s %s=%s stable=%s\\n' 'IVSHMEM_LINUX_INIT' 'BENCHMARK_EXIT' 0 idle\nelse\n    status=$?\n    printf '\\n%s %s reason=%s status=%s\\n' 'IVSHMEM_LINUX_INIT' 'FAIL' 'benchmark-exit' \"$status\"\nfi"
+success_regex = ['(?m)^(?:\[VM 1\] )?AXVISOR_IVSHMEM_BENCH_MODE=roundtrip\r?\n']
+timeout = 120
+
+# Require each line in order. A step's regex list matches any entry, and
+# passive steps use the board configuration's overall timeout.
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?\[test_output\] average sendBandwidth = \d+\.\d+ MB/s, average receiveBandwidth = \d+\.\d+ MB/s, testTime = 100, datasize = 262144\r?\n']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?\[test_output\] average sendBandwidth = \d+\.\d+ MB/s, average receiveBandwidth = \d+\.\d+ MB/s, testTime = 100, datasize = 524288\r?\n']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?\[test_output\] average sendBandwidth = \d+\.\d+ MB/s, average receiveBandwidth = \d+\.\d+ MB/s, testTime = 100, datasize = 1048576\r?\n']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?\[test_output\] average sendBandwidth = \d+\.\d+ MB/s, average receiveBandwidth = \d+\.\d+ MB/s, testTime = 100, datasize = 10485760\r?\n']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?AXVISOR_IVSHMEM_BENCH_RESULT=PASS mode=roundtrip cases=4 testTime=100 sent_bytes=1232076800 received_bytes=1232076800 verified_chunks=400\r?\n']
+
+[[shell_check_steps]]
+shell_prefix = "IVSHMEM_LINUX_INIT BENCHMARK_EXIT=0 stable=idle"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[1\\] console"]
+timeout = 20
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 2"
+success_regex = ["Attached VM\\[2\\] console"]
+timeout = 35
+
+[[shell_check_steps]]
+shell_prefix = "IVSHMEM Zephyr benchmark echo pass bytes=1232076800 chunks=400 mode=roundtrip"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[2\\] console"]
+timeout = 800

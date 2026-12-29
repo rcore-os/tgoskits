@@ -1,0 +1,13 @@
+[package]
+name = "axivshmem"
+version = "0.1.1"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["hypervisor", "ivshmem", "shared-memory", "no-std"]
+categories = ["virtualization", "no-std"]
+description = "Message V1 channels and shared payloads over ivshmem"
+
+[dependencies]
+thiserror.workspace = true

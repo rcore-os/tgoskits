@@ -1,5 +1,6 @@
 use core::{
     marker::PhantomData,
+    num::NonZeroU32,
     sync::atomic::{AtomicU8, Ordering},
 };
 
@@ -130,11 +131,33 @@ impl<E: UartEmergencyTx + ?Sized> UartEmergencyAccess<'_, E> {
     }
 }
 
+/// Physical address of the UART's first register in its hardware address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialAddress {
+    /// Physical MMIO register base, including any offset within the resource.
+    Mmio(usize),
+    /// First register in the port I/O address space.
+    Port(u16),
+}
+
+impl SerialAddress {
+    /// Returns the numeric register base in this address's own address space.
+    pub const fn base(self) -> usize {
+        match self {
+            Self::Mmio(base) => base,
+            Self::Port(base) => base as usize,
+        }
+    }
+}
+
 /// Immutable information reported by a concrete UART before it is split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UartInfo {
+    /// Human-readable driver or device name.
     pub name: &'static str,
+    /// Physical base address of the UART register block.
     pub register_base: usize,
+    /// Initial baud rate supplied by firmware description or configuration, or zero if unknown.
     pub initial_baudrate: u32,
 }
 
@@ -161,12 +184,17 @@ impl<C, I, E> SerialParts<C, I, E> {
 
 /// Converts a concrete UART into disjoint runtime endpoints.
 pub trait SplitUart: Sized {
+    /// Task-context control endpoint produced by [`Self::split`].
     type Control: UartPort;
+    /// Hard-IRQ endpoint produced by [`Self::split`].
     type Irq: UartIrq;
+    /// Emergency transmitter produced by [`Self::split`].
     type EmergencyTx: UartEmergencyTx;
 
+    /// Returns static and construction-time metadata without accessing registers.
     fn runtime_info(&self) -> UartInfo;
 
+    /// Creates endpoints without accessing the UART's registers.
     fn split(self) -> SerialParts<Self::Control, Self::Irq, Self::EmergencyTx>;
 }
 
@@ -176,6 +204,22 @@ pub trait SplitUart: Sized {
 /// device IRQ delivery excluded. This is a device-serialization contract, not
 /// a memory-safety precondition.
 pub trait UartPort: Send + 'static {
+    /// Prepares runtime control of a UART already configured by firmware.
+    ///
+    /// Call on the owner CPU with local IRQ delivery excluded and the UART
+    /// register gate held, after the previous console owner has released access.
+    /// Implementations must preserve the line configuration and buffered data.
+    /// The default needs no additional hardware access before device IRQ masking.
+    fn adopt_firmware_console(&mut self) -> Result<(), ConfigError> {
+        Ok(())
+    }
+
+    /// Samples the baud rate under the same register ownership as adoption.
+    /// Returns `None` when the clock or the programmed divisor is unknown.
+    fn read_baudrate(&mut self) -> Result<Option<NonZeroU32>, ConfigError> {
+        Ok(None)
+    }
+
     /// Initializes the UART while leaving every device interrupt source masked.
     ///
     /// On error, implementations must restore the configuration registers they
@@ -184,8 +228,10 @@ pub trait UartPort: Send + 'static {
     /// state cannot be proven restored and the caller must fail closed.
     fn startup(&mut self, config: &Config) -> Result<(), ConfigError>;
 
+    /// Stops active UART operation and prepares the block for shutdown.
     fn shutdown(&mut self);
 
+    /// Applies the fields present in `config`, leaving `None` fields unchanged.
     fn set_config(&mut self, config: &Config) -> Result<(), ConfigError>;
 
     /// Reads one normalized hardware sample without consulting IRQ state.
@@ -208,6 +254,7 @@ pub trait UartPort: Send + 'static {
     /// Masks only the requested device-local interrupt sources.
     fn mask(&mut self, sources: SerialEventSet);
 
+    /// Masks every device-local interrupt source managed by this UART.
     fn mask_all(&mut self);
 
     /// Rearms `sources` and closes the enable/readiness race.

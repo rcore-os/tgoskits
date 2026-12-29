@@ -35,7 +35,7 @@ robot-linux-perf30/
 - `guest.toml` 保留完整 `virtual-cpufreq` 设备声明：`domain=1`、`vcpu_count=1`、`performance_table=[256,512,768,1024]`。客户机 vCPU 固定 CPU4（MPIDR `0x400`、亲和性 `0x10`）；domain 1 对应当前 RK3588 big0 调频域，迁移板型时必须重新核对。
 - 必须预先准备 `/guest/linux/orangepi-5-plus-6.1.99-virtcpufreq`，内核包含匹配的虚拟调频驱动、`CONFIG_CPUFREQ_VIRT`、`CONFIG_CPU_FREQ_GOV_PERFORMANCE`。仅修改 TOML 不会生成该内核；缺失内核或驱动直接失败，不回退到 stock Linux。
 - 保留原 initramfs、eMMC rootfs、`/home/orangepi/robot-ci/aka-rk3588-virtual` 部署包、摄像头和 FT232 回环条件。
-- `/rknn_yolov8_image` 必须包含可执行 `rknn_yolov8_bench`、`lib/librknnrt.so`、`lib/librga.so`、`model/yolov8.rknn` 与 `model/coco_80_labels_list.txt`。构建来源仍是 `benchmarks/starry/orangepi-5-plus-uvc-rknn/build-image-runner.sh`。
+- `/rknn_yolov8_image` 必须包含可执行 `rknn_yolov8_bench`、`lib/librknnrt.so`、`lib/librga.so`、`model/yolov8.rknn` 与 `model/coco_80_labels_list.txt`。构建来源仍是 `tests/benchmarks/starry/orangepi-5-plus-uvc-rknn/build-image-runner.sh`。
 - 宿主原 `cpufreq.default_governor=performance` 保留；实际 OPP 选择和温度限制由宿主负责。客户机检查证明前端识别、请求入口及读回可用，不能仅据此断言物理频率发生切换或热控正确。
 
 ## 使用

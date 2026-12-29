@@ -41,7 +41,7 @@ sidebar_label: "锁与并发"
 | `Mutex<AddrSpace>` | Starry `kernel/src/mm/aspace` | 单个 MM 的短期 mutation serialization | 生命周期由 `MmHandle`/`MmPin`/`ActivationLease` 表达；锁不代表 CPU root 已失活 |
 | VM 控制任务拥有值，发布与访问状态使用 `std::sync::Mutex` | `axvm/src/control/mod.rs`、`guest_memory.rs` | 生命周期资源、翻译根更新和访问租约 | 在任务上下文准备新根；全部 owner 静默、访问结束和翻译失效确认后才退休旧资源 |
 | `PageObject::mapping_graph` | Starry `kernel/src/mm/aspace/objects.rs` | `MappingSlot`、rmap 与 mapping reference 的同一次变更 | 不在 graph lock 内发布 VMA、发 TLB IPI 或执行文件 I/O |
-| `ResidentWatermark` | `os/StarryOS/kernel/src/mm/aspace/accounting.rs` | 已发布 `MappingSlot` 派生出的历史 RSS 峰值 | 不保存当前 RSS 或按 VA charge map |
+| `ResidentWatermark` | `kernels/starry/src/mm/aspace/accounting.rs` | 已发布 `MappingSlot` 派生出的历史 RSS 峰值 | 不保存当前 RSS 或按 VA charge map |
 | `AtomicU64/AtomicI64` | Starry kernel mm stat/accounting | VSS、commit 与历史统计 | 当前 RSS 从 slot graph 派生；当前 `/proc/meminfo` 的 `Committed_AS` 固定展示 0 |
 
 表中的同步对象保护不同层级状态，不能组成一个长期持有的全局锁链。尤其是 allocator、地址空间和文件 backend 之间需要在资源准备与状态提交阶段缩短临界区。
@@ -52,7 +52,7 @@ early bump allocator 没有锁：`ram.rs` 用三个 `static mut`（`RAM_START`�
 
 ### 2.1 单写者流程
 
-启动内存的所有更新都发生在引导处理器单一调用链上。`alloc()` 完成对齐和边界检查后推进 `RAM_CURRENT`；失败不修改状态。`memory_map_setup()` 把尚未发布的已用区间以 `Reserved` 合入内存图，此后 early bump 不再使用（当前没有冻结机制，靠调用顺序保证）。
+启动内存由引导主核独占更新。`MappingPlan` 在建表或丢弃后释放静态工作区。`ram::alloc()` 仅在预算内推进 `RAM_CURRENT`，失败时保持游标不变。建表结束后，`finish_table_allocation()` 登记已用前缀并排序，在启动其他处理器前完成清单发布。
 
 ```mermaid
 sequenceDiagram
@@ -84,10 +84,10 @@ sequenceDiagram
 `GlobalAllocator::buddy` 是 `ax_sync::RawSpinLock<BuddyAllocator>`，通过 `lock_irqsave()` 访问（取锁同时关闭本地中断）。section 链、free list、`PageMeta`、拆分和合并都只在该锁内修改。region 初始化也持有同一锁，因此初始化期间不能并发分配。
 
 ```text
-alloc_pages
+allocate_pages(PageRequest)
   -> disable local IRQ + acquire Buddy lock
-  -> scan sections
-  -> find aligned block
+  -> filter PA sections and nonempty orders
+  -> find a block satisfying range and alignment
   -> split and mark PageMeta::Allocated
   -> release lock + restore IRQ state
 ```
@@ -100,7 +100,7 @@ alloc_pages
 
 ### 3.2 每 CPU Slab 与禁止抢占
 
-字节分配在 `ax-alloc/src/buddy_slab.rs` 中通过 `ax_percpu::with_cpu_pin` 获取当前 CPU 的 Slab 指针，并由 per-CPU Slab 内部 `RawSpinLock` 串行化本 CPU cache。具体 allocation 代码只在[运行时页与堆分配器](./runtime-allocator.md#33-页所有权)展示；本章只定义并发条件：CPU-local 指针的获取和使用必须处在有效 pinning/IRQ-safe allocator 调用边界内，避免任务持有 CPU-local 指针时迁移。
+字节分配在 `ax-alloc/src/buddy_slab.rs` 中通过 `ax_percpu::with_cpu_pin` 获取当前 CPU 的 Slab 指针，并由 per-CPU Slab 内部 `RawSpinLock` 串行化本 CPU cache。具体 allocation 代码只在[运行时页与堆分配器](./runtime-allocator.md#21-小对象热路径)展示；本章只定义并发条件：CPU-local 指针的获取和使用必须处在有效 pinning/IRQ-safe allocator 调用边界内，避免任务持有 CPU-local 指针时迁移。
 
 锁顺序是“固定当前 CPU → 本 CPU Slab → 必要时短时 Buddy”。Buddy 实现不反向获取某个 CPU 的 Slab 锁；这样避免 `Buddy → Slab` 与 `Slab → Buddy` 形成环。
 
@@ -130,7 +130,7 @@ sequenceDiagram
 
 ## 4. 页表与地址空间
 
-页表对象不内置全局锁，`MemorySet` 也假定调用者独占 `&mut self`。这一设计使嵌入式单地址空间不支付动态锁成本，同时允许 StarryOS 使用可睡眠 Mutex、ArceOS 使用禁止中断自旋锁。
+页表对象不内置全局锁，`MemorySet` 也假定调用者独占 `&mut self`。这一设计使嵌入式单地址空间不支付动态锁成本，同时允许 Starry 使用可睡眠 Mutex、ArceOS 使用禁止中断自旋锁。
 
 ### 4.1 外层所有权
 
@@ -140,7 +140,7 @@ sequenceDiagram
 | --- | --- | --- |
 | ArceOS kernel | `RawSpinLock<AddrSpace>`（ax_sync，`lock_irqsave()`） | 不睡眠、不调用文件系统，完成 map/unmap/protect 后释放 |
 | ArceOS user address space | 由进程/调用链持有可变访问 | 不允许另一个线程并发修改同一实例 |
-| StarryOS process | `MmHandle`、`MmPin`、`ActivationLease` 与内部 `Mutex<AddrSpace>` | user owner、kernel pin、CPU root 存活分别计数；修改经 receipt 提交 |
+| Starry process | `MmHandle`、`MmPin`、`ActivationLease` 与内部 `Mutex<AddrSpace>` | user owner、kernel pin、CPU root 存活分别计数；修改经 receipt 提交 |
 | Axvisor guest | 控制 owner、`MappingLease`、`GuestMemoryPort` | 内存事务串行化；复制与 DMA 固定 revision，停止前关闭准入并收齐静默确认 |
 
 `ax-memory-set` 不提供通用 undo 日志。单个 backend 必须清理本次 map 新建的资源；需要专用恢复的写时复制 clone、页连续填充或页表移动由 Starry 策略层维护局部记录。Axvisor 的翻译退休和访问租约见[Axvisor 客户机地址空间设计与实现](./axaddrspace.md#7-锁并发与安全边界)。
@@ -159,11 +159,11 @@ sequenceDiagram
 7. 全部确认后退休 receipt，才允许释放旧 owner 或复用 frame。
 ```
 
-四架构的 `TableMeta::flush()` 都只处理本 CPU。多 CPU consumer 解除共享内核映射时必须使用 `ax_hal::cache::flush_tlb_range_all_cpus()` 一类的软件 shootdown（基于 `axipi` 的 ready 状态机）。AArch64 发起 CPU 在发送任何 IPI 前执行 `dsb ishst` 发布 PTE 写入，目标 CPU 再执行 `dsb nshst → TLBI → dsb nsh → isb`；仅在远端 CPU 上补屏障不能排序发起 CPU 的写入。缺少有效 shootdown 或写入发布边时，确认返回也不能作为 frame/VA 回收依据。
+四架构的 `TableMeta::flush()` 都只处理本 CPU。多 CPU consumer 解除共享内核映射时必须使用 `ax_mm::cache::flush_tlb_range_all_cpus()` 一类的软件 shootdown（基于 `axipi` 的 ready 状态机）。AArch64 发起 CPU 在发送任何 IPI 前执行 `dsb ishst` 发布 PTE 写入，目标 CPU 再执行 `dsb nshst → TLBI → dsb nsh → isb`；仅在远端 CPU 上补屏障不能排序发起 CPU 的写入。缺少有效 shootdown 或写入发布边时，确认返回也不能作为 frame/VA 回收依据。
 
-## 5. StarryOS 并发
+## 5. Starry 并发
 
-StarryOS 的缺页、映射和进程克隆涉及可睡眠对象。进程 owner、临时 kernel pin 与 CPU root activation 分别由 `MmHandle`、`MmPin` 和 `ActivationLease` 表达；内部 `Mutex<AddrSpace>` 只串行化一次 mutation 的组合过程。最后一个 `MmHandle` 只把 MM 转为 `Retiring`，只有 pin、activation 和 active CPU mask 都清零后，`RetirePermit` 才允许可睡眠 reclaimer 清理页表与后端。
+Starry 的缺页、映射和进程克隆涉及可睡眠对象。进程 owner、临时 kernel pin 与 CPU root activation 分别由 `MmHandle`、`MmPin` 和 `ActivationLease` 表达；内部 `Mutex<AddrSpace>` 只串行化一次 mutation 的组合过程。最后一个 `MmHandle` 只把 MM 转为 `Retiring`，只有 pin、activation 和 active CPU mask 都清零后，`RetirePermit` 才允许可睡眠 reclaimer 清理页表与后端。
 
 ### 5.1 地址空间与文件后端
 
@@ -183,7 +183,7 @@ fork 让父子 slot 指向同一 `PageObject`；私有写 fault 用一次事务�
 
 `MutationGate` 线性化 epoch 和 receipt 状态，不承担长时间的 PTE walk 或文件操作。publish 后的 TLB timeout 是 `PublishedPendingTlb`，相关 owner 留在 quarantine；无法证明 inverse 或 retirement 完整时进入 `NeedsRepair`，不能返回普通 rollback 成功。
 
-当前 StarryOS 没有独立的全局 commit admission 对象；`RLIMIT_AS`、overcommit 展示和 mmap/brk 准入由 Starry kernel syscall/resource 代码处理，`/proc/meminfo` 的 `Committed_AS` 仍固定为 0。
+当前 Starry 没有独立的全局 commit admission 对象；`RLIMIT_AS`、overcommit 展示和 mmap/brk 准入由 Starry kernel syscall/resource 代码处理，`/proc/meminfo` 的 `Committed_AS` 仍固定为 0。
 
 ## 6. DMA 与内存映射输入输出
 

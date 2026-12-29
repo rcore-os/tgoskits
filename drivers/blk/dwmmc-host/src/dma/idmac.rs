@@ -29,7 +29,9 @@ pub(crate) const IDMAC_INT_CLR: u32 = IDMAC_INT_AI
 pub(super) const IDMAC_INT_ENABLE: u32 =
     IDMAC_INT_NI | IDMAC_INT_RI | IDMAC_INT_TI | IDMAC_INT_ERROR;
 
+/// Required alignment in bytes for the IDMAC descriptor ring.
 pub const IDMAC_DESC_ALIGN: usize = 16;
+/// Size in bytes of one DW MMC IDMAC hardware descriptor.
 pub const IDMAC_DESC_SIZE: usize = core::mem::size_of::<IdmacDesc>();
 
 /// Maximum payload addressable by one DW IDMAC descriptor.
@@ -47,6 +49,7 @@ pub const IDMAC_RING_DESC_COUNT: usize = IDMAC_RING_BYTES / IDMAC_DESC_SIZE;
 /// boundary. Aligned buffers can still use the final descriptor, but the
 /// advertised queue limit must be valid for every accepted DMA address.
 pub const IDMAC_MAX_TRANSFER_SIZE: usize = (IDMAC_RING_DESC_COUNT - 1) * IDMAC_DESC_MAX_BYTES;
+/// Maximum number of 512-byte blocks guaranteed in one IDMAC transfer.
 pub const IDMAC_MAX_BLOCKS: u32 = (IDMAC_MAX_TRANSFER_SIZE / BLOCK_SIZE) as u32;
 
 #[repr(C, align(16))]

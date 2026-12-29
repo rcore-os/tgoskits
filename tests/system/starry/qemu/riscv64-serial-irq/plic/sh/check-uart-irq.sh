@@ -1,0 +1,1 @@
+../../aia/sh/check-uart-irq.sh

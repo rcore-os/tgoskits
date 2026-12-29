@@ -57,7 +57,7 @@ FS/GS 不写 MSR；单字段变化只写对应 MSR；generation 回绕时跳过 
 flowchart LR
     Futex["Starry futex 事务"] -->|"锁内 nofault"| UserAccess["ax-cpu user access"]
     Futex -->|"解锁后 Fault"| FaultIn["Starry fault-in + retry"]
-    PageFault["ArceOS / Starry page fault"] -->|"PTE 安装成功"| Cache["ax-hal update_mmu_cache"]
+    PageFault["ArceOS / Starry page fault"] -->|"PTE 安装成功"| Cache["ax-mm KernelMmu::update_mmu_cache"]
     Cache -->|"仅本 CPU"| ArchMmu["ax-cpu arch MMU primitive"]
     UserContext["x86 UserContext FS/GS"] -->|"IRQ-off owner transition"| CpuTls["CPU-local TLS mirror"]
     CpuTls -->|"仅变化字段"| Msr["FS_BASE / KERNEL_GS_BASE MSR"]
@@ -76,8 +76,7 @@ Starry 的 fault-in 包装只负责让映射可访问，不替代锁内的条件
 
 ### 本地 MMU 同步
 
-`ax_cpu::asm::update_mmu_cache` 是架构原语，`ax_hal::cache::update_mmu_cache` 负责
-统一按 4 KiB 页对齐。行为矩阵如下：
+[`ax-mm`](../../components/memory/ax-mm/src/aspace.rs) 安装映射后调用 `KernelMmu::update_mmu_cache`。官方[平台实现](../../platforms/common/axplat-arch/src/stage_one/hardware.rs)将操作交给 `ax_cpu::mmu::update_mmu_cache`。行为矩阵如下：
 
 | 架构 | 本地行为 | 原因 |
 | --- | --- | --- |

@@ -5,10 +5,12 @@
 /// expressed in byte offsets within `raw[0..64]` for clarity.
 #[derive(Debug, Clone, Copy)]
 pub struct SwitchStatus {
+    /// 64-byte switch-function status block returned by SD CMD6.
     pub raw: [u8; 64],
 }
 
 impl SwitchStatus {
+    /// Wraps a 64-byte CMD6 status block without additional validation.
     pub fn from_raw(raw: [u8; 64]) -> Self {
         Self { raw }
     }
@@ -48,10 +50,12 @@ impl SwitchStatus {
 /// SDIO OCR (R4/CMD5 response)
 #[derive(Debug, Clone, Copy)]
 pub struct SdioOcrResponse {
+    /// Raw 32-bit R4 SDIO OCR response word.
     pub raw: u32,
 }
 
 impl SdioOcrResponse {
+    /// Wraps a raw R4 response word without additional validation.
     pub fn from_raw(raw: u32) -> Self {
         Self { raw }
     }
@@ -80,10 +84,12 @@ impl SdioOcrResponse {
 /// SDIO R5 response
 #[derive(Debug, Clone, Copy)]
 pub struct SdioRwResponse {
+    /// Raw 32-bit R5 SDIO read/write response word.
     pub raw: u32,
 }
 
 impl SdioRwResponse {
+    /// Wraps a raw R5 response word without additional validation.
     pub fn from_raw(raw: u32) -> Self {
         Self { raw }
     }

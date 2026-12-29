@@ -5,6 +5,7 @@ use core::{hint::spin_loop, time::Duration};
 
 use rdif_audio::{
     Config, Control, ControlStep, Direction, Error, Finish, Run, StreamId, StreamInfo,
+    locking::{AudioLocks, TaskMutex},
 };
 
 use crate::{
@@ -28,18 +29,18 @@ struct Pending {
     result: Option<Result<(), Error>>,
 }
 
-pub(crate) struct SoundControl<H: Hal> {
-    shared: Arc<Shared>,
-    commands: Queue<H>,
-    events: Queue<H>,
-    streams: [Option<(Arc<Stream>, Direction)>; MAX_STREAMS],
+pub(crate) struct SoundControl<H: Hal, L: AudioLocks> {
+    shared: Arc<Shared<L>>,
+    commands: Queue<H, L>,
+    events: Queue<H, L>,
+    streams: [Option<(Arc<Stream<L>>, Direction)>; MAX_STREAMS],
     pending: Option<Pending>,
     now_ns: fn() -> u64,
     terminal_error: Option<Error>,
 }
 
-impl<H: Hal> SoundControl<H> {
-    pub(crate) fn new(shared: &Arc<Shared>, now_ns: fn() -> u64) -> Result<Self, Error> {
+impl<H: Hal, L: AudioLocks> SoundControl<H, L> {
+    pub(crate) fn new(shared: &Arc<Shared<L>>, now_ns: fn() -> u64) -> Result<Self, Error> {
         let commands = Queue::new(shared, QueueIndex::Control, 1)?;
         let events = Queue::new(shared, QueueIndex::Event, MAX_SLOTS)?;
         Ok(Self {
@@ -74,12 +75,12 @@ impl<H: Hal> SoundControl<H> {
         Err(Error::TimedOut)
     }
 
-    pub(crate) fn register(&mut self, stream: Arc<Stream>, direction: Direction) {
+    pub(crate) fn register(&mut self, stream: Arc<Stream<L>>, direction: Direction) {
         let index = usize::from(stream.id.0);
         self.streams[index] = Some((stream, direction));
     }
 
-    fn get(&mut self, id: StreamId) -> Result<(Arc<Stream>, Direction), Error> {
+    fn get(&mut self, id: StreamId) -> Result<(Arc<Stream<L>>, Direction), Error> {
         self.check_command_deadline()?;
         let (stream, direction) = self
             .streams
@@ -191,7 +192,7 @@ impl<H: Hal> SoundControl<H> {
     }
 }
 
-impl<H: Hal + 'static> Control for SoundControl<H> {
+impl<H: Hal + 'static, L: AudioLocks> Control for SoundControl<H, L> {
     fn configure(&mut self, id: StreamId, config: Config) -> Result<ControlStep<Run>, Error> {
         let (stream, _) = self.get(id)?;
         if config != CONFIG {

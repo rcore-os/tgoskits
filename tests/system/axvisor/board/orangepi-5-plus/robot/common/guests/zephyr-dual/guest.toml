@@ -1,0 +1,32 @@
+[base]
+id = 2
+name = "zephyr"
+guest_type = "virtualized"
+cpu_num = 1
+# Guest-visible MPIDR 0x200 is host A55 CPU2; the FDT-backed resolver derives
+# this vCPU's single-host-CPU affinity from that identity.
+phys_cpu_ids = [0x200]
+
+[kernel]
+entry_point = 0x4000_100c
+kernel_load_addr = 0x4000_0000
+kernel_path = "/guest/robot-ci/0.2.0/zephyr/orangepi-robot-control-sdk.bin"
+dtb_path = "/guest/robot-ci/0.2.0/zephyr/orangepi-robot-control-sdk.dtb"
+# Keep the input DTB in the last 2 MiB of guest RAM, above the Zephyr image.
+dtb_load_addr = 0x47e0_0000
+
+memory_regions = [
+  { gpa = 0x4000_0000, size = 0x0800_0000 },
+]
+
+[devices]
+passthrough = [{ path = "/serial@feb90000" }]
+disabled = []
+
+[[devices.virtual]]
+id = "robot-ivshmem"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 1
+max_peers = 3
+output_size = 0x18000

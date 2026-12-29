@@ -35,7 +35,7 @@ impl IsoStop {
         Self {
             cancel: AtomicBool::new(false),
             quiesced: AtomicBool::new(false),
-            submit_gate: Mutex::new(()),
+            submit_gate: Mutex::new_initialized(()),
         }
     }
 }
@@ -48,6 +48,10 @@ pub struct IsoPending {
 }
 
 impl IsoPending {
+    /// Creates a pending handle for `request_id` on USB `endpoint`.
+    ///
+    /// OS USB adapters construct this after successfully submitting an
+    /// isochronous transfer.
     pub fn new(endpoint: EndpointHandle, request_id: RequestId) -> Self {
         Self {
             endpoint,

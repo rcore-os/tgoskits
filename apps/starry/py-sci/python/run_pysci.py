@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# run_pysci.py — on-target gate for the StarryOS python scientific-computing carpet.
+# run_pysci.py — on-target gate for the Starry python scientific-computing carpet.
 #
 # Runs each library carpet (NumPy / OpenCV / pyarrow / SciPy / SymPy) as a subprocess; each
 # carpet self-checks (XXX_RESULT ok=N fail=0 then XXX_DONE only when its fail count is zero).

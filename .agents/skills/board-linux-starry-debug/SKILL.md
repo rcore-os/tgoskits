@@ -1,6 +1,6 @@
 ---
 name: board-linux-starry-debug
-description: 调试需要先通过本地板卡服务向会话传送文件，或先从 Linux 侧检查实体板卡，再运行 StarryOS 或 ArceOS 的流程。目标系统具备可用网络驱动时优先使用会话文件；只有需要持久状态或目标系统无法取得会话文件时，才写入 Linux 根文件系统。
+description: 调试需要先通过本地板卡服务向会话传送文件，或先从 Linux 侧检查实体板卡，再运行 Starry 或 ArceOS 的流程。目标系统具备可用网络驱动时优先使用会话文件；只有需要持久状态或目标系统无法取得会话文件时，才写入 Linux 根文件系统。
 ---
 
 # 板卡 Linux 与 Starry 调试
@@ -14,9 +14,9 @@ description: 调试需要先通过本地板卡服务向会话传送文件，或�
 3. 通过安全外壳协议或 `rsync` 把文件写入 Linux 根文件系统。
 4. 把文件系统修改同步到存储设备。
 5. 释放板卡租约。
-6. 再次取得板卡并运行 StarryOS 或 ArceOS。
+6. 再次取得板卡并运行 Starry 或 ArceOS。
 
-本流程用于避免一种常见错误：文件在 Linux 中刚复制完成，尚未可靠写入存储设备就重启到 StarryOS，导致下一次启动看不到新文件。
+本流程用于避免一种常见错误：文件在 Linux 中刚复制完成，尚未可靠写入存储设备就重启到 Starry，导致下一次启动看不到新文件。
 
 ## 文件传送方式
 
@@ -88,7 +88,7 @@ ssh orangepi@<ip> '
 
 ## 释放租约
 
-启动 StarryOS 或 ArceOS 板卡运行前，结束 `board connect` 进程：
+启动 Starry 或 ArceOS 板卡运行前，结束 `board connect` 进程：
 
 ```bash
 ps -ef | rg 'target/debug/tg-xtask board connect|cargo xtask board connect'
@@ -99,7 +99,7 @@ cargo xtask board ls
 
 只有板卡重新显示为可用时才继续。
 
-## StarryOS 板卡运行
+## Starry 板卡运行
 
 通过 `cargo xtask` 运行板卡工作负载。除非必须使用远程服务地址，否则使用本地板卡类型：
 
@@ -107,11 +107,11 @@ cargo xtask board ls
 cargo xtask starry app board -t <case> --board-config <config> -b OrangePi-5-Plus
 ```
 
-如果应用板卡配置定义了自己的 `shell_init_cmd`，核验运行器确实使用该字段。如果实际命令来自应用的 `init.sh`，先检查 `scripts/axbuild/src/starry/mod.rs` 和应用运行路径，不要直接认定配置错误。
+如果应用板卡配置定义了自己的 `shell_init_cmd`，核验运行器确实使用该字段。如果实际命令来自应用的 `init.sh`，先检查 `tools/axbuild/src/starry/mod.rs` 和应用运行路径，不要直接认定配置错误。
 
-## 诊断 StarryOS 的 `not found`
+## 诊断 Starry 的 `not found`
 
-Linux 中存在某路径，但 StarryOS 报告 `<binary>: not found` 时，不要直接认定程序构建失败。先检查 StarryOS 可见的根文件系统。
+Linux 中存在某路径，但 Starry 报告 `<binary>: not found` 时，不要直接认定程序构建失败。先检查 Starry 可见的根文件系统。
 
 诊断配置优先放在仓库外；若临时放入仓库，提交前删除：
 
@@ -147,7 +147,7 @@ timeout = 120
 - 板卡类型，以及使用本地服务还是共享服务；
 - Linux 网络地址和部署目的路径；
 - Linux 冒烟测试结果行或成功标记；
-- StarryOS 最终结果行或成功标记；
+- Starry 最终结果行或成功标记；
 - 已定位的根因，尤其是陈旧的根文件系统内容、缺失的动态加载器或运行器命令覆盖。
 
 除非诊断配置将成为长期维护的项目测试项，否则提交前删除临时配置。

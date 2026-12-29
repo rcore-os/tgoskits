@@ -1,0 +1,13 @@
+{
+  "id": "fake",
+  "display_name": "Fake Agent",
+  "version": "0.1.0",
+  "protocol": "anthropic",
+  "launch": { "mode": "exec", "cmd": ["{suite_bin_dir}/fake-agent", "--prompt", "{prompt}", "--base-url", "{mock_url}"], "env": {} },
+  "config_files": [],
+  "tools": { "write": "write_file", "read": "read_file", "edit": "edit_file", "shell": "run_shell", "search": null, "git": null, "fetch": null },
+  "ui": { "kind": "none", "cmd": [], "exit": "" },
+  "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"],
+  "markers": { "success": [], "exit_code": 0 },
+  "timeouts": { "default_ms": 60000, "d6_ms": 120000 }
+}

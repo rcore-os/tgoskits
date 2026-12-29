@@ -12,7 +12,7 @@ hard IRQ、日志生产者和 TTY 之间传递数据。但寄存器能力仍只�
 - `TCSETSW`/`TCSETSF` 等待输出、配置硬件和发布软件 termios 时，普通 writer 是否会
   插入，配置失败是否会留下软件/硬件状态不一致。
 
-本设计服务 ArceOS/StarryOS/Axvisor 的 interrupt-driven UART runtime，以及仍需在启动
+本设计服务 ArceOS/Starry/Axvisor 的 interrupt-driven UART runtime，以及仍需在启动
 和 panic 阶段输出诊断的调用方。成功标准是：每个寄存器访问都能归属于一个明确
 endpoint，hard IRQ 工作有固定上限，runtime 接管失败进入确定的关闭状态，TTY 配置失败对用户态返回
 稳定 errno，并由确定性测试覆盖关键并发窗口。
@@ -24,7 +24,7 @@ TX ingress，并使日志背压不再占用 TTY 容量。扩大调度器或通�
 寄存器所有权问题。
 
 `ax-runtime` 对外只提供两类控制台语义：`emergency_console` 是同步、不可睡眠的阻塞直达
-输出，`console` 是普通任务上下文的可睡眠输入输出。后者供 ArceOS、StarryOS 和 Axvisor
+输出，`console` 是普通任务上下文的可睡眠输入输出。后者供 ArceOS、Starry 和 Axvisor
 复用，不引入第二个 active-console 状态，也不承载 TTY ABI：原始 RX 错误、字节输出和完整
 日志记录仍由既有 owner worker 传输；CR/LF、canonical、echo、termios、前台进程组和
 guest 虚拟 UART 语义留在各自 OS。
@@ -87,12 +87,21 @@ Early -> Preparing -> Runtime
                    -> FailedClosed
 ```
 
-`Preparing` 首先阻止新的 early RX、TX 和 IRQ 寄存器访问，再等待已经进入的 early 访问
-退出。probe 只建立 dormant runtime、注册保持 disabled 的 controller IRQ，不写任何 UART
-寄存器。精确匹配的 firmware console 已经完成线路、FIFO 和波特率配置，handoff 因而直接
-adopt 该状态：只 mask device-local source、启用已注册的 IRQ action 并发布 runtime 输出路由，
-不调用普通串口的 `startup()`，也不清 `UARTEN` 或等待正在按线速排空的 TX FIFO。只有这些
-步骤全部成功后才提交 `Runtime`；其他非 console UART 仍在显式 open 时执行 startup/config。
+probe 只读取固件资源和波特率提示，创建 dormant runtime，并注册保持 disabled 的
+controller IRQ。`SplitUart::runtime_info()` 和 `split()` 不访问 UART 寄存器。
+
+runtime 从 HAL 取得早期 UART 的实际物理寄存器基址或 I/O 端口，与所选设备核对。
+FDT 的 `reg-offset` 计入寄存器基址。候选与早期 UART 不同时，在进入 `Preparing`
+前保留 HAL 所有权，并拒绝通过普通 tty 打开仍由 HAL 持有的硬件。
+
+`Preparing` 阻止新的 early RX、TX 和 IRQ 寄存器访问，并等待在途访问退出。同一台
+UART 由 owner CPU 上的 worker 在独占寄存器事务内执行 `adopt_firmware_console()`。
+缺少波特率提示且输入时钟已知时，worker 在同一事务采样波特率，启动成功后供 axloader 的串口绑定查询。
+NS16550 在此时采样 FIFO 状态，保留线路、分频和排队数据。worker 屏蔽设备来源，
+启用已注册的 IRQ action 后提交 `Runtime`。SBI、EFI 或启动 UART 不可用时，独立的
+runtime UART 在同一事务中按固件提示或默认 115200、8-N-1 进行 `startup()`。
+启动成功后发布配置采用的波特率，axloader 可据此提供串口绑定参数。其他 UART 由显式
+open 启动和配置。
 保留固件线路状态不等于继承其轮询中断配置。设备来源的 `UartPort::rearm()` 必须完成
 该驱动所需的中断输出使能；NS16550 在请求启用非空 IER 来源时，以读改写设置
 `MCR.OUT2`，保留其他 MCR 位，不改 LCR、除数、FIFO 或 RX 内容。没有设备来源的
@@ -278,7 +287,7 @@ subscription 只是 runtime 输出仲裁的附属 lease，不是第三条物理�
   输出。panic/emergency 不进入该队列，继续尝试 emergency endpoint。
 
 没有探测到匹配 UART driver 时，同一 `TaskConsoleInput`/`TaskConsoleOutput` 类型内部选择
-raw HAL 后端，而不是让 ArceOS、StarryOS 或 Axvisor 再维护 fallback 状态。若 HAL 提供
+raw HAL 后端，而不是让 ArceOS、Starry 或 Axvisor 再维护 fallback 状态。若 HAL 提供
 console IRQ，公共层注册唯一 handler，在 hard IRQ 中把 FIFO 排空到固定容量 SPSC queue，
 再通过 IRQ-safe `WaitQueue` 和 poll source 唤醒唯一 `TaskConsoleInput` reader；软件 queue
 满时保留 overrun 状态。任务态绝不直接轮询硬件，也不靠 `yield_now` 或 CPU affinity
@@ -338,13 +347,13 @@ emergency 永久接管与超过 1 KiB 的 fatal record 流式输出，以及 ter
 递归发布、UTF-8 截断、日志 flood 与 TTY 容量隔离。
 
 mailbox 状态机的 host 确定性测试位于
-`os/arceos/modules/axruntime/src/serial/log_mailbox.rs`，日志与 TTY 容量隔离的旧实现失败
+`components/runtime/ax-runtime/src/serial/log_mailbox.rs`，日志与 TTY 容量隔离的旧实现失败
 回归位于同目录的 `ingress.rs`。真实 SMP 探针由 Starry `axtest_kernel` 调用，只在
 `cfg(axtest)` 下编译：四个固定 CPU 的 producer 同时发布包含 CPU、本核 sequence 和
 checksum 的 record，测试 reader 验证 round-robin、核内 FIFO、完整性、零 gap 与零丢失，
 并确认日志 ring 已占用时独立 TTY ingress 仍可接受完整容量。`axtest_kernel` 的 Cargo
 test target 通过 `required-features` 启用 `smp`，四架构都由 package 目录中的
-`os/StarryOS/kernel/qemu-<arch>.toml` 默认配置明确使用 SMP=4，例如：
+`kernels/starry/qemu-<arch>.toml` 默认配置明确使用 SMP=4，例如：
 
 ```bash
 cargo xtask ktest qemu -p starry-kernel --test axtest_kernel \

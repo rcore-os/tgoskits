@@ -13,7 +13,7 @@ sidebar_label: "应用验证"
 
 ### 1.1 定时运行
 
-cron 表达式为 `0 18 * * *`，按 UTC 每日 18:00 调度，对应北京时间次日 02:00。`build_starry_apps_plan()` 选择四架构应用 smoke、NixOS 场景和完整 Clippy；实际启动时间仍受 GitHub 调度及执行资源影响。
+cron 表达式为 `0 18 * * *`，按 UTC 每日 18:00 调度，对应北京时间次日 02:00。`build_starry_apps_plan()` 选择四架构应用 smoke、NixOS 场景、linux-perf 下载恢复 host 检查和完整 Clippy；实际启动时间仍受 GitHub 调度及执行资源影响。
 
 定时运行检出 `dev`，规划时固定其提交 SHA；后续矩阵和结果汇总使用同一版本。
 
@@ -33,7 +33,7 @@ gh workflow run starry-apps.yml --ref <branch> -f run_clippy_all=true
 
 ## 2. 检查内容
 
-`starry-apps.toml` 使用 `phase=starry_apps`，只提供 smoke、NixOS 和 Clippy 行，没有主 CI 的 `static` 和 `test` 阶段划分。共享的 `benchmarks.toml` 使用 `phase=benchmark`，由基准工作流通过 `build_benchmarks_plan()` 读取。
+`starry-apps.toml` 使用 `phase=starry_apps`，提供 smoke、NixOS、Clippy 和 linux-perf 下载恢复行（仅 schedule），没有主 CI 的 `static` 和 `test` 阶段划分。共享的 `benchmarks.toml` 使用 `phase=benchmark`，由基准工作流通过 `build_benchmarks_plan()` 读取。
 
 ### 2.1 应用 smoke
 
@@ -46,7 +46,7 @@ gh workflow run starry-apps.yml --ref <branch> -f run_clippy_all=true
 | RISC-V | `cargo xtask starry app qemu --all --arch riscv64` | `ubuntu-base` |
 | LoongArch | `cargo xtask starry app qemu --all --arch loongarch64` | `ubuntu-base` |
 
-这些行设置 `apk_region=us` 和 `container_preflight=qemu-user`。应用检查的结果不能替代主 CI 的系统套件、板卡测试或软件包发布结果。
+这些行通过清单 `[defaults]` 继承 `apk_region=us`。应用检查的结果不能替代主 CI 的系统套件、板卡测试或软件包发布结果。
 
 `--all` 按顺序运行当前架构下的应用。某个应用构建、准备或运行失败时，记录应用名和完整错误链，继续运行后续应用，最后汇总成功、失败以及能力不足而跳过的数量；任何实际失败都会使该架构命令非零退出。全部应用均因能力不足而跳过时也不会报告成功。显式指定 `-t <应用>` 时直接返回该应用的结果。
 

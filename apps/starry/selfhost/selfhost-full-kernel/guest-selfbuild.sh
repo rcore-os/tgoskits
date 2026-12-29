@@ -10,7 +10,7 @@ SOURCE_TAR="${SELFHOST_SOURCE_TAR:-/opt/tgoskits-src.tar}"
 SOURCE_META="${SELFHOST_SOURCE_META:-/opt/tgoskits-src.meta}"
 SOURCE_DIR="${SELFHOST_SOURCE_DIR:-/tmp/tgoskits-src}"
 TARGET_DIR="${SELFHOST_TARGET_DIR:-/opt/starry-selfhost-target}"
-ARTIFACT="${SELFHOST_ARTIFACT:-/opt/starryos-selfbuilt}"
+ARTIFACT="${SELFHOST_ARTIFACT:-/opt/starry-selfbuilt}"
 STATE_FILE="${SELFHOST_STATE_FILE:-/opt/starry-selfhost.state}"
 RUN_ID_FILE="${SELFHOST_RUN_ID_FILE:-/opt/starry-selfhost.run-id}"
 FAILURE_REASON="guest command failed"
@@ -52,6 +52,7 @@ handle_exit() {
 
 fail() {
     FAILURE_REASON="$1"
+    printf '%s\n' "$FAILURE_REASON" >&2
     exit 1
 }
 
@@ -85,7 +86,7 @@ install_build_packages() {
     # new .so files are written to disk and all 53 packages install
     # successfully, but apk's atexit / libc _fini cleanup may SIGSEGV
     # when the dynamic linker touches the just-upgraded libraries during
-    # process exit.  This is a known StarryOS ELF-loader limitation,
+    # process exit.  This is a known Starry ELF-loader limitation,
     # not an rsext4 data corruption — apk reports "OK: … in 97 packages"
     # before the crash.  Absorb the non-fatal exit signal and validate
     # the installed tools below.
@@ -234,44 +235,62 @@ build_host_xtask() {
 
 build_kernel() {
     cd "$SOURCE_DIR"
+    configure_host_build
     "$XTASK" starry build \
         -c apps/starry/selfhost/build-x86_64-unknown-none.toml \
         --arch x86_64
 }
 
 publish_artifact() {
-    built_artifact="$SOURCE_DIR/target/x86_64-unknown-linux-musl/release/starryos"
-    [ -s "$built_artifact" ] || fail "x86_64 kernel artifact is missing: $built_artifact"
+    built_artifact="$SOURCE_DIR/target/x86_64-unknown-none/release/starry"
+    [ -f "$built_artifact" ] && [ -s "$built_artifact" ] || fail "x86_64 kernel artifact is missing: $built_artifact"
 
     cp "$built_artifact" "$ARTIFACT"
     chmod 0755 "$ARTIFACT"
     [ -s "$ARTIFACT" ] || fail "failed to persist self-built kernel"
-    wc -c <"$ARTIFACT"
+    artifact_size=$(wc -c <"$ARTIFACT")
 }
 
-trap handle_exit EXIT
+main() {
+    trap handle_exit EXIT
 
-echo "SELF_COMPILE_START"
-load_run_id
-export CARGO_BUILD_JOBS="${SELFHOST_CARGO_BUILD_JOBS:-2}"
-unset CARGO_BUILD_TARGET
+    echo "SELF_COMPILE_START"
+    load_run_id
+    script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+    [ -r "$script_dir/host-build-env.sh" ] || fail "host-build-env.sh is missing or unreadable"
+    . "$script_dir/host-build-env.sh"
+    export CARGO_BUILD_JOBS="${SELFHOST_CARGO_BUILD_JOBS:-2}"
+    unset CARGO_BUILD_TARGET
 
-mark_phase packages
-install_build_packages
-mark_phase network
-verify_network
-mark_phase rust
-configure_musl_toolchain_aliases
-install_rust
-mark_phase tools
-mark_phase source
-prepare_source_tree
-report_build_storage
-detect_rust_host
-mark_phase xtask-host
-build_host_xtask
-mark_phase kernel
-build_kernel
-mark_phase publish
-artifact_size="$(publish_artifact)"
-finish_success "$artifact_size"
+    mark_phase packages
+    install_build_packages
+    mark_phase network
+    verify_network
+    mark_phase rust
+    configure_musl_toolchain_aliases
+    install_rust
+    mark_phase tools
+    mark_phase source
+    prepare_source_tree
+    report_build_storage
+    detect_rust_host
+    mark_phase xtask-host
+    build_host_xtask
+    mark_phase kernel
+    build_kernel
+    mark_phase publish
+    publish_artifact
+    finish_success "$artifact_size"
+}
+
+if [ "$#" -eq 0 ]; then
+    main
+elif [ "$#" -eq 3 ] && [ "$1" = --publish-only ] && [ -n "$2" ] && [ -n "$3" ]; then
+    SOURCE_DIR="$2"
+    ARTIFACT="$3"
+    publish_artifact
+    printf '%s\n' "$artifact_size"
+else
+    printf 'Usage: %s [--publish-only SOURCE_DIR ARTIFACT]\n' "$0" >&2
+    exit 2
+fi

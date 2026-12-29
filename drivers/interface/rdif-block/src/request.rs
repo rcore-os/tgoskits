@@ -1,6 +1,6 @@
 use alloc::{boxed::Box, collections::VecDeque};
 
-use dma_api::{CompletedDma, PreparedDma};
+use dma_api::{CompletedDma, DeviceDma, PreparedDma};
 
 use crate::{BlkError, DeviceInfo, QueueInfo, QueueLimits};
 
@@ -13,6 +13,7 @@ use crate::{BlkError, DeviceInfo, QueueInfo, QueueLimits};
 pub struct RequestId(usize);
 
 impl RequestId {
+    /// Creates a queue-local request identifier from its raw value.
     pub const fn new(id: usize) -> Self {
         Self(id)
     }
@@ -24,49 +25,66 @@ impl From<RequestId> for usize {
     }
 }
 
+/// Operation performed by a block request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestOp {
+    /// Reads logical blocks from the device into the request's DMA buffer.
     Read,
+    /// Writes the request's DMA buffer to logical blocks on the device.
     Write,
     /// Initializes an addressed range to zero without a DMA payload.
     /// Successful completion guarantees that subsequent reads return zeroes.
     /// This operation does not imply a cache flush or FUA durability.
     WriteZeroes,
+    /// Flushes previously issued writes from volatile cache to stable media.
+    /// The request carries no block range or DMA payload.
     Flush,
 }
 
+/// Bit flags controlling ordering, durability, and runtime admission of a
+/// block request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestFlags(u32);
 
 impl RequestFlags {
+    /// No request flags.
     pub const NONE: Self = Self(0);
+    /// Force unit access: data must reach stable media before completion.
     pub const FUA: Self = Self(1 << 0);
+    /// Flush previously issued writes before executing this request.
     pub const PREFLUSH: Self = Self(1 << 1);
     /// Runtime channel admission hint; never forwarded as a hardware bit.
     pub const NOWAIT: Self = Self(1 << 2);
+    /// Bitmask of every flag defined by this interface.
     pub const ALL_KNOWN: Self =
         Self(Self::FUA.bits() | Self::PREFLUSH.bits() | Self::NOWAIT.bits());
 
+    /// Returns the raw flag bits.
     pub const fn bits(self) -> u32 {
         self.0
     }
 
+    /// Returns `true` when no flag is set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
+    /// Returns `true` when every flag in `other` is set in `self`.
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
 
+    /// Returns `true` when any flag in `other` is also set in `self`.
     pub const fn intersects(self, other: Self) -> bool {
         (self.0 & other.0) != 0
     }
 
+    /// Returns the flags in `self` that are absent from `supported`.
     pub const fn unsupported_by(self, supported: Self) -> Self {
         Self(self.0 & !supported.0)
     }
 
+    /// Returns a copy of `self` with every flag in `removed` cleared.
     pub const fn without(self, removed: Self) -> Self {
         Self(self.0 & !removed.0)
     }
@@ -94,14 +112,22 @@ impl Default for RequestFlags {
 
 /// Block request whose operation and optional DMA backing move to one queue.
 pub struct OwnedRequest {
+    /// Operation to perform.
     pub op: RequestOp,
+    /// Starting logical block address.
     pub lba: u64,
+    /// Number of logical blocks addressed by the operation; zero for flush.
     pub block_count: u32,
+    /// Prepared DMA buffer for data transfers, absent for payload-free
+    /// operations.
     pub data: Option<PreparedDma>,
+    /// Request flags and runtime admission hints.
     pub flags: RequestFlags,
 }
 
 impl OwnedRequest {
+    /// Returns the prepared DMA buffer length in bytes, or zero when no buffer
+    /// is attached.
     pub fn data_len(&self) -> usize {
         self.data.as_ref().map_or(0, |data| data.len().get())
     }
@@ -206,11 +232,14 @@ impl IntoIterator for OwnedRequestBatch {
 
 /// Submit-side failure that returns request and DMA ownership.
 pub struct SubmitError {
+    /// Error returned while accepting the request.
     pub error: BlkError,
     request: Box<OwnedRequest>,
 }
 
 impl SubmitError {
+    /// Creates a submission error while preserving `request` and its DMA
+    /// ownership.
     pub fn new(error: BlkError, request: OwnedRequest) -> Self {
         Self {
             error,
@@ -218,10 +247,12 @@ impl SubmitError {
         }
     }
 
+    /// Consumes the error and returns the unaccepted request.
     pub fn into_request(self) -> OwnedRequest {
         *self.request
     }
 
+    /// Borrows the unaccepted request.
     pub fn request(&self) -> &OwnedRequest {
         &self.request
     }
@@ -229,6 +260,7 @@ impl SubmitError {
 
 /// Batch admission failure that returns every unsubmitted request.
 pub struct BatchSubmitError {
+    /// Error returned while admitting the batch.
     pub error: BlkError,
     batch: OwnedRequestBatch,
 }
@@ -252,12 +284,17 @@ impl BatchSubmitError {
 
 /// One terminal result after hardware has relinquished DMA ownership.
 pub struct CompletedRequest {
+    /// Queue-local identifier of the completed request.
     pub id: RequestId,
+    /// Terminal completion status of the request.
     pub result: Result<(), BlkError>,
+    /// Returned DMA ownership for data operations, absent for payload-free
+    /// operations.
     pub data: Option<CompletedDma>,
 }
 
 impl CompletedRequest {
+    /// Creates a completed request from its identifier, result, and returned DMA.
     pub const fn new(
         id: RequestId,
         result: Result<(), BlkError>,
@@ -267,11 +304,44 @@ impl CompletedRequest {
     }
 }
 
-pub fn validate_owned_request(info: QueueInfo, request: &OwnedRequest) -> Result<(), BlkError> {
+/// Validates one request against the queue that would accept it.
+///
+/// `dma` is the capability returned by
+/// [`HardwareQueue::dma`](crate::HardwareQueue::dma). Besides the flag,
+/// capacity and shape checks, a request carrying backing from a different DMA
+/// capability is rejected with [`BlkError::InvalidRequest`] even when its
+/// `DeviceInfo` and constraints are identical. Rejection never transfers
+/// ownership: the request and its backing stay with the caller.
+///
+/// # Errors
+///
+/// Returns [`BlkError::InvalidRequest`] for malformed or unknown flags or for
+/// backing from another DMA capability, [`BlkError::NotSupported`] for
+/// unsupported flags or operations, and [`BlkError::InvalidBlockIndex`] for
+/// invalid block ranges.
+pub fn validate_owned_request(
+    info: QueueInfo,
+    dma: &DeviceDma,
+    request: &OwnedRequest,
+) -> Result<(), BlkError> {
     validate_request_flags(info, request.flags)?;
-    validate_owned_request_shape(info.device, info.limits, request)
+    validate_owned_request_shape(info.device, info.limits, request)?;
+    if request
+        .data
+        .as_ref()
+        .is_some_and(|data| !data.belongs_to(dma))
+    {
+        return Err(BlkError::InvalidRequest);
+    }
+    Ok(())
 }
 
+/// Validates the request range, capacity and payload shape.
+///
+/// This is the pure geometry check used for diagnostics and unit tests. It
+/// cannot see which capability produced the request backing, so it must not be
+/// the final admission test before a queue takes ownership; use
+/// [`validate_owned_request`] for that.
 pub fn validate_owned_request_shape(
     info: DeviceInfo,
     limits: QueueLimits,
@@ -524,6 +594,18 @@ mod tests {
         }
     }
 
+    /// Creates one queue-side capability for metadata-only admission tests.
+    fn test_capability() -> dma_api::DeviceDma {
+        static OP: TestDma = TestDma { addr: 0x1000 };
+        dma_api::DeviceDma::new(
+            dma_info(
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            &OP,
+        )
+    }
+
     #[test]
     fn request_shape_rejects_dma_address_outside_mask() {
         let limits = queue_limits_with(
@@ -724,8 +806,88 @@ mod tests {
         };
 
         assert_eq!(
-            validate_owned_request(info_with(limits), &request),
+            validate_owned_request(info_with(limits), &test_capability(), &request),
             Err(BlkError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn request_validation_rejects_backing_from_another_capability() {
+        static BACKEND: TestDma = TestDma { addr: 0x1000 };
+        let limits = queue_limits(dma_api::DmaCoherency::NonCoherent);
+        let queue_info = info_with(limits);
+        let device = dma_api::DeviceDma::new(
+            dma_info(
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            &BACKEND,
+        );
+        let request = OwnedRequest {
+            op: RequestOp::Write,
+            lba: 0,
+            block_count: 1,
+            data: Some(
+                dma_api::CpuDmaBuffer::new_zero(
+                    &device,
+                    NonZeroUsize::new(512).unwrap(),
+                    1,
+                    DmaDirection::ToDevice,
+                )
+                .unwrap()
+                .prepare_for_device(),
+            ),
+            flags: RequestFlags::NONE,
+        };
+
+        assert_eq!(
+            validate_owned_request(queue_info, &device, &request),
+            Ok(())
+        );
+        assert_eq!(
+            validate_owned_request(queue_info, &device.clone(), &request),
+            Ok(()),
+            "a clone of the owning capability keeps the device scope"
+        );
+        assert_eq!(
+            validate_owned_request(
+                queue_info,
+                &device.with_constraints(DmaConstraints::new(u64::MAX).with_align(512)),
+                &request,
+            ),
+            Ok(()),
+            "a narrowed capability keeps the device scope"
+        );
+
+        // Identical metadata and the same backend, but a freshly minted scope.
+        let other_device = dma_api::DeviceDma::new(device.info(), &BACKEND);
+        assert_eq!(
+            validate_owned_request(queue_info, &other_device, &request),
+            Err(BlkError::InvalidRequest)
+        );
+        assert!(
+            request.data.is_some(),
+            "rejection leaves the request and its backing with the caller"
+        );
+
+        let flush = OwnedRequest {
+            op: RequestOp::Flush,
+            lba: 0,
+            block_count: 0,
+            data: None,
+            flags: RequestFlags::NONE,
+        };
+        assert_eq!(
+            validate_owned_request(
+                info_with(QueueLimits {
+                    supports_flush: true,
+                    ..limits
+                }),
+                &other_device,
+                &flush,
+            ),
+            Ok(()),
+            "operations without a DMA payload keep their original semantics"
         );
     }
 }

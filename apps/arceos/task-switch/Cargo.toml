@@ -49,5 +49,5 @@ log = { workspace = true, optional = true }
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 # Board-only: selected by the `arceos` capability set, so a pure conversion
 # test build without the board program does not pull it in.
-aarch64-cpu = { version = "9.4", optional = true }
+aarch64-cpu = { workspace = true, optional = true }
 rockchip-soc = { path = "../../../drivers/soc/rockchip/rockchip-soc", optional = true }

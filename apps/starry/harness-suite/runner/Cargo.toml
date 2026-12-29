@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "harness-suite"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "harness_suite"
+path = "src/lib.rs"
+
+[[bin]]
+name = "harness-suite"
+path = "src/main.rs"
+
+[[bin]]
+name = "fake-agent"
+path = "src/bin/fake-agent.rs"
+
+[dependencies]

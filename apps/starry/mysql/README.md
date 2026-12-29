@@ -1,6 +1,6 @@
 # Starry MySQL App
 
-This app prepares an x86_64 Debian rootfs with Oracle MySQL 8.4.6 generic glibc binaries, then runs a StarryOS guest-side SQL workload.
+This app prepares an x86_64 Debian rootfs with Oracle MySQL 8.4.6 generic glibc binaries, then runs a Starry guest-side SQL workload.
 
 Only x86_64 Debian/glibc rootfs images are supported. The Oracle generic package is not suitable for aarch64 or Alpine/musl rootfs images.
 
@@ -23,6 +23,8 @@ and downloads are cached under `target/mysql`, but the current prebuild still
 needs root privileges when it verifies, resizes, mounts, and refreshes the image.
 
 ## Rootfs Preparation
+
+The Debian rootfs defaults to `tgosimages v0.0.18`; the old `v0.0.5` download returns HTTP 404. Set `MYSQL_ROOTFS_RELEASE` to select another published release.
 
 `prebuild.sh` runs on the host/container before QEMU starts:
 
@@ -52,9 +54,11 @@ cargo xtask starry app qemu -t mysql --arch x86_64 \
 
 该配置通过 `shell_check_steps` 执行 `/usr/bin/mysql-test.sh`，匹配 `MYSQL_TEST_PASSED` 后退出；遇到 `MYSQL_TEST_FAILED` 或内核错误则失败，整体超时为 2400 秒。
 
+Both QEMU configurations wait for the Debian shell prompt `# ` before running `/usr/bin/mysql-test.sh`.
+
 ## Guest Test Flow
 
-`mysql-test.sh` runs automatically inside StarryOS:
+`mysql-test.sh` runs automatically inside Starry:
 
 1. Initializes `/opt/mysql/data` in the background.
 2. Sleeps 30 seconds, then checks `/tmp/mysql-init.log` until `Bootstrapping complete` appears.
@@ -86,7 +90,7 @@ The 15 SQL stages cover:
 ## Configuration
 
 - Guest memory: `2G`
-- StarryOS physical memory: `0x8000_0000`
+- Starry physical memory: `0x8000_0000`
 - Rootfs target size: `5G`
 - MySQL package cache: `target/mysql`
 - Success marker: `MYSQL_TEST_PASSED`

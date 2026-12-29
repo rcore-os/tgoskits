@@ -37,7 +37,7 @@
     }
   ];
 
-  # The container profile's defaults tune limits that StarryOS can expose but
+  # The container profile's defaults tune limits that Starry can expose but
   # cannot yet enforce in PID allocation or VMA admission. Omit only these
   # writes so systemd-sysctl does not claim a limit that the kernel ignores.
   boot.kernel.sysctl = {
@@ -45,7 +45,7 @@
     "vm.max_map_count" = lib.mkForce null;
   };
 
-  # StarryOS provides the mounted device tree and does not expose Linux uevents.
+  # Starry provides the mounted device tree and does not expose Linux uevents.
   # Running udevd cannot discover additional devices and leaves sysinit waiting
   # for a readiness notification from an unsupported device-management path.
   services.udev.enable = false;
@@ -58,7 +58,7 @@
 
   # The image already contains the immutable Nix store and generated system
   # profile. These host-container maintenance units require Linux-only
-  # locking and mount-namespace behavior that StarryOS does not provide, and
+  # locking and mount-namespace behavior that Starry does not provide, and
   # must not hold multi-user.target indefinitely.
   systemd.services.register-nix-paths.enable = false;
   systemd.services.systemd-tmpfiles-setup.enable = false;

@@ -15,12 +15,12 @@ sidebar_label: "设备运行时与中断"
 
 | 位置 | owner 与职责 | 主要阶段 |
 | --- | --- | --- |
-| `virtualization/axdevice_base` | 通用 `Device`、`DeviceAccess`、`DeviceContext` 契约，grant token、`IrqLine`、`WiredIrqInput` 和中断控制器能力 | build、访问热路径、中断电平变化 |
-| `virtualization/axdevice` | `DeviceRuntime`、bundle 注册、MMIO/PIO/SysReg 索引、串口寄存器核心、pollable/lifecycle/typed services | build、seal、VM-exit、vCPU0 poll |
-| `virtualization/axvm/src/vm/prepare` | 消费 `AxVMResources` 中的 resolved graph，构建设备和 vCPU，并把 sealed runtime 放回 Machine resources | VM prepare |
-| `virtualization/axvm/src/runtime`、`architecture`、`arch/*` | DMA/定时器/唤醒/停止接线，vCPU 轮询，四架构 exit 解码，架构 service 消费和设备 activate/deactivate | VM start、run、pause/reset/stop |
-| `virtualization/arm_vgic` | AArch64 虚拟 GIC 的 distributor/redistributor/ITS 状态，以及物理 SPI backing 的规范状态 | build、vCPU attach、IRQ、EOI、teardown |
-| `os/axvisor/src/guest_console` | 唯一宿主控制台 reader、VM 选择、输入队列、输出仲裁，以及 backend active generation/stable identity 的创建和显式失效 | configured device 实例化、应用层 `mark_stopped()`/`remove()` |
+| `components/virtualization/axdevice_base` | 通用 `Device`、`DeviceAccess`、`DeviceContext` 契约，grant token、`IrqLine`、`WiredIrqInput` 和中断控制器能力 | build、访问热路径、中断电平变化 |
+| `components/virtualization/axdevice` | `DeviceRuntime`、bundle 注册、MMIO/PIO/SysReg 索引、串口寄存器核心、pollable/lifecycle/typed services | build、seal、VM-exit、vCPU0 poll |
+| `components/virtualization/axvm/src/vm/prepare` | 消费 `AxVMResources` 中的 resolved graph，构建设备和 vCPU，并把 sealed runtime 放回 Machine resources | VM prepare |
+| `components/virtualization/axvm/src/runtime`、`architecture`、`arch/*` | DMA/定时器/唤醒/停止接线，vCPU 轮询，四架构 exit 解码，架构 service 消费和设备 activate/deactivate | VM start、run、pause/reset/stop |
+| `components/virtualization/arm_vgic` | AArch64 虚拟 GIC 的 distributor/redistributor/ITS 状态，以及物理 SPI backing 的规范状态 | build、vCPU attach、IRQ、EOI、teardown |
+| `kernels/axvisor/src/guest_console` | 唯一宿主控制台 reader、VM 选择、输入队列、输出仲裁，以及 backend active generation/stable identity 的创建和显式失效 | configured device 实例化、应用层 `mark_stopped()`/`remove()` |
 
 依赖方向仍是 `axvm -> axdevice -> axdevice_base`。`arm_vgic` 实现通用中断控制器边界；`guest_console` 实现 `SerialBackendFactory`，但不进入 UART 寄存器状态机，也不拥有虚拟 IRQ。
 
@@ -85,7 +85,6 @@ VirtIO PCI block 的 queue notify 只有在 `queue_enable && DRIVER_OK && BME &&
 | RISC-V | `RiscvPlicRuntimeKey` | start/last-vCPU-exit 激活或停用物理 IRQ backing；guest run 前同步 vPLIC 的可投递状态到 `VSEIP`，MMIO 访问后的同步由 vPLIC `Device` 自身完成 |
 | x86_64 | PIC、PIT、IOAPIC/interrupt-domain services | legacy PIC 查询、PIT 到期注入、IOAPIC 路由与 EOI 后重投递；设备图仍提供默认 `VirtualInterruptController` |
 | LoongArch64 | `PchPicOutputPortKey` | 外部 IRQ 路径操作 PCH-PIC 输入；PCH-PIC `Device` 通过构建时注入的 typed output sink 发布寄存器访问产生的 controller event |
-| IVC | `IvcApertureAllocatorKey`、`IvcNotifyEndpointKey` | runtime IVC API 分配 guest aperture、建立/撤销共享绑定并通知 subscriber；IVC service 不要求存在一个可直接访问的 `Device` |
 
 AArch64 的默认 controller 从 vGIC service 的 core 取得；其他三种架构从 sealed runtime 中按 controller ID 取得。Machine resources 单独保存这个 trait object，供通用 `pulse_interrupt()` 等 VM API 使用，而架构专属路径仍从 typed service 读取更丰富的能力。
 
@@ -95,7 +94,7 @@ vCPU0 是唯一的设备 poll owner，在主运行循环每轮调用 `poll_vm_de
 
 lifecycle capability 的调用顺序由通用 runtime 固定：
 
-1. reset 按注册顺序；重建前先撤销 IVC binding，再 reset 旧 runtime，随后清空并重建 transient resources；
+1. reset 按注册顺序；重建前先 reset 旧 runtime，随后清空并重建 transient resources；
 2. suspend 按注册逆序，并且先完成设备 suspend，Machine 才进入 `Paused`；
 3. resume 按注册顺序，并且先恢复设备，Machine 才从 `Paused` 返回 `Running`；
 4. destroy 清理仍会 reset 尚存 runtime，防止设备后端状态越过 VM 生命周期。
@@ -104,7 +103,7 @@ lifecycle capability 的调用顺序由通用 runtime 固定：
 
 ## 4. 四架构 VM-exit 分派
 
-公共 MMIO handler 位于 `virtualization/axvm/src/architecture/exit.rs`。它根据当前 vCPU、总线、地址和宽度构造 `DeviceAccess`，读路径调用 runtime 的 `try_read()`，写路径经 `AxVM::try_write_device()` 调用 `try_write()`。strict 入口 `handle_mmio_read/write()` 若地址未命中，会构造：
+公共 MMIO handler 位于 `components/virtualization/axvm/src/architecture/exit.rs`。它根据当前 vCPU、总线、地址和宽度构造 `DeviceAccess`，读路径调用 runtime 的 `try_read()`，写路径经 `AxVM::try_write_device()` 调用 `try_write()`。strict 入口 `handle_mmio_read/write()` 若地址未命中，会构造：
 
 ```text
 DeviceManagerError::Access {
@@ -235,7 +234,7 @@ generation 数值的分配、active admission 与 stable identity 的校验都�
 - 显式 `assert()`/`deassert()` 中的 sink 更新失败会回滚 aggregate 计数，line 本地状态不提交；edge input 则只允许 `pulse()`；
 - asserted connection 的最后一个 handle 被 drop 时，`disconnect_asserted_source()` 先提交 source 移除。若它恰好移除最后一个 source，`set_level(false)` 只是 best-effort，错误被忽略，无法向 drop 调用方报告，也不会把 source 计数加回去。
 
-这就是共享 level IRQ 的 wired-OR。UART、IVC 等设备不拥有 pending、active、priority、target 或 routing；这些规范状态属于 vGIC、vPLIC、IOAPIC/PIC 或 PCH-PIC。只要设备仍保持电平，控制器在 guest EOI/complete 后可以按本架构规则重新投递。
+这就是共享 level IRQ 的 wired-OR。UART 等使用电平中断的设备不拥有 pending、active、priority、target 或 routing；这些规范状态属于 vGIC、vPLIC、IOAPIC/PIC 或 PCH-PIC。只要设备仍保持电平，控制器在 guest EOI/complete 后可以按本架构规则重新投递。
 
 ### 6.2 AArch64 assigned physical SPI 生命周期
 

@@ -1,3 +1,5 @@
+//! ARM PrimeCell PL011 UART driver and split-endpoint support.
+
 use core::ptr::NonNull;
 
 use rdif_serial::{

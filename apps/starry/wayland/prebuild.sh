@@ -75,15 +75,22 @@ import urllib.request
 
 apk_arch, branch, cache_dir, guest_cache_dir = sys.argv[1:]
 mirrors = [
-    "https://mirrors.huaweicloud.com/alpine",
-    "https://mirrors.aliyun.com/alpine",
-    "https://mirrors.tuna.tsinghua.edu.cn/alpine",
-    "https://mirrors.cernet.edu.cn/alpine",
     "https://dl-cdn.alpinelinux.org/alpine",
+    "https://mirrors.tuna.tsinghua.edu.cn/alpine",
+    "https://mirrors.aliyun.com/alpine",
+    "https://mirrors.cernet.edu.cn/alpine",
+    "https://mirrors.huaweicloud.com/alpine",
 ]
 repos = ["main", "community"]
 extra_roots = os.environ.get("STARRY_WAYLAND_EXTRA_APKS", "").split()
-roots = ["weston", "weston-backend-drm", "weston-shell-desktop", *extra_roots]
+roots = [
+    "weston",
+    "weston-backend-drm",
+    "weston-shell-desktop",
+    "weston-clients",
+    "wayland-utils",
+    *extra_roots,
+]
 installed_names = set(os.environ.get("STARRY_WAYLAND_INSTALLED_PACKAGES", "").split())
 write_install_list = os.environ.get("STARRY_WAYLAND_WRITE_INSTALL_LIST") == "1"
 

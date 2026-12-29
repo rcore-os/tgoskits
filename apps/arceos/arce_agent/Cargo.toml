@@ -15,8 +15,8 @@ ax-std = { workspace = true, optional = true, features = ["default"] }
 minreq = { version = "2", default-features = false }
 
 # serde + serde_json: JSON serialization for OpenAI API request/response types
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true, features = ["derive"], default-features = true }
 serde_json = "1"
 
-log = "0.4"
+log.workspace = true
 env_logger = "0.11"

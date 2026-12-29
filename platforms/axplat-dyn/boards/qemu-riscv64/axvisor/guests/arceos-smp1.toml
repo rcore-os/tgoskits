@@ -1,0 +1,48 @@
+# Vm base info configs
+#
+[base]
+# Guest vm id.
+id = 1
+# Guest vm name.
+name = "arceos-qemu"
+# Virtualization type.
+guest_type = "passthrough"
+# The number of virtual CPUs.
+cpu_num = 1
+# Guest vm physical cpu ids.
+phys_cpu_ids = [0]
+
+#
+# Vm kernel configs
+#
+[kernel]
+# The entry point of the kernel image.
+entry_point = 0x8020_0000
+# load from memory.
+# The file path of the kernel image.
+kernel_path = "/path/tmp/images/qemu-riscv64"
+# The load address of the kernel image.
+kernel_load_addr = 0x8020_0000
+# The file path of the device tree blob (DTB).
+#dtb_path = "path/aarch64-qemu-gicv3.dtb"
+# The load address of the device tree blob (DTB).
+dtb_load_addr = 0x8220_0000
+
+## The file path of the ramdisk image.
+# ramdisk_path = ""
+## The load address of the ramdisk image.
+# ramdisk_load_addr = 0
+## The path of the disk image.
+
+memory_regions = [
+  { gpa = 0x8000_0000, size = 0x400_0000 },
+]
+
+#
+# Device specifications
+#
+
+# Physical-device selection. Virtual platform devices are machine-owned.
+[devices]
+passthrough = []
+disabled = []

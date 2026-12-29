@@ -15,9 +15,14 @@ pub const CID_BASE: u32 = CLASS_ID | 0x900;
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageProcClassCtrl {
+    /// Video-link frequency in hertz.
     LinkFreq          = CID_BASE + 1,
+    /// Pixel processing rate in pixels per second.
     PixelRate         = CID_BASE + 2,
+    /// Selects the generated test pattern.
     TestPattern       = CID_BASE + 3,
+    /// Selects the deinterlacing algorithm or mode.
     DeinterlacingMode = CID_BASE + 4,
+    /// Digital gain applied by the image-processing pipeline.
     DigitalGain       = CID_BASE + 5,
 }

@@ -5,7 +5,7 @@ sidebar_label: "ROCK 4D"
 
 # ROCK 4D Linux Guest
 
-ROCK 4D 的客户机 kernel 和 DTB 由构建机准备，`prepare_guest_payload()` 将其放入宿主 initramfs，Axvisor 统一按文件路径加载。VM 配置 `os/axvisor/configs/vms/rock-4d/linux-smp1.toml` 使用 `${env:AXVISOR_GUEST_ASSETS}` 指定本地目录。
+ROCK 4D 的客户机 kernel 和 DTB 由构建机准备，`prepare_guest_payload()` 将其放入宿主 initramfs，Axvisor 统一按文件路径加载。VM 配置 `platforms/axplat-dyn/boards/rock-4d/axvisor/guests/linux-smp1.toml` 使用 `${env:AXVISOR_GUEST_ASSETS}` 指定本地目录。
 
 ## 1. 客户机资源
 
@@ -34,7 +34,7 @@ test -s "${AXVISOR_GUEST_ASSETS}/linux/rock-4d"
 cd "${TGOSKITS_ROOT}"
 dtc -I dts -O dtb \
   -o "${AXVISOR_GUEST_ASSETS}/linux/rock-4d-linux-smp1.dtb" \
-  os/axvisor/configs/vms/rock-4d/linux-smp1.dts
+  platforms/axplat-dyn/boards/rock-4d/axvisor/guests/linux-smp1.dts
 test -s "${AXVISOR_GUEST_ASSETS}/linux/rock-4d-linux-smp1.dtb"
 ```
 
@@ -46,11 +46,11 @@ test -s "${AXVISOR_GUEST_ASSETS}/linux/rock-4d-linux-smp1.dtb"
 
 本地资源准备完成后，通过现有板卡服务运行完整 U-Boot、Axvisor、Linux 客户机链路。
 
-用例 `smoke/board-rock-4d-linux.toml` 在宿主 `cmdline` 中设置 `axvisor.vm_start=1`，因此启动时创建并启动打包的 builtin VM。手工运行时若省略该参数，Axvisor 只索引配置，需在 shell 执行 `vm start 1`；guest `[kernel].cmdline` 只传给 Linux，不承担宿主选择。
+用例 `linux/board-rock-4d.toml` 在宿主 `cmdline` 中设置 `axvisor.vm_start=1`，因此启动时创建并启动打包的 builtin VM。手工运行时若省略该参数，Axvisor 只索引配置，需在 shell 执行 `vm start 1`；guest `[kernel].cmdline` 只传给 Linux，不承担宿主选择。
 
 ```bash
 cd "${TGOSKITS_ROOT}"
-cargo xtask axvisor test board --board rock-4d-linux
+cargo xtask axvisor test board --board rock-4d --test-case linux
 ```
 
 ### 2.2 根文件系统选择

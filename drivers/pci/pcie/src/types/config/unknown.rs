@@ -2,6 +2,7 @@ use core::ops::Deref;
 
 use super::PciHeaderBase;
 
+/// Configuration-space view of an unrecognized PCI header type.
 #[derive(Debug)]
 pub struct Unknown {
     base: PciHeaderBase,

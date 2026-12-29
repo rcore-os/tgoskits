@@ -206,7 +206,7 @@ impl NvmeReg {
     }
 
     pub fn is_disabled(&self) -> bool {
-        !self.controller_status.is_set(CSTS::RDY)
+        !self.controller_configuration.is_set(CC::Enable) && !self.is_ready()
     }
 
     pub fn is_ready(&self) -> bool {

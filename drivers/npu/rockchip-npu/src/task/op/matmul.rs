@@ -1,3 +1,5 @@
+//! Matrix-multiplication operation with DMA-backed input, weight, and output.
+
 use dma_api::{ContiguousArray, DeviceDma, DmaDirection};
 
 use super::super::def::*;
@@ -7,6 +9,7 @@ use crate::{
     op::{Operation, OperationTrait, Precision},
 };
 
+/// DMA-backed matrix multiplication of an `m x k` input by a `k x n` weight.
 pub struct MatMul<T: Sized + Copy, O: Sized + Copy> {
     m: u16,
     k: u16,
@@ -17,6 +20,10 @@ pub struct MatMul<T: Sized + Copy, O: Sized + Copy> {
 }
 
 impl<T: Sized + Copy, O: Sized + Copy> MatMul<T, O> {
+    /// Allocates zeroed DMA buffers for an `m x k` by `k x n` multiplication.
+    ///
+    /// Each dimension must fit in `u16`. Panics if a contiguous DMA allocation
+    /// fails.
     pub fn new(dma: &DeviceDma, m: usize, k: usize, n: usize) -> Self {
         Self {
             m: m as _,
@@ -46,6 +53,14 @@ impl<T: Sized + Copy, O: Sized + Copy> MatMul<T, O> {
         }
     }
 
+    /// Loads a row-major `m x k` input matrix into the device tensor layout.
+    ///
+    /// The input is repacked into the feature layout expected by the NPU command
+    /// and flushed for device access.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `a.len()` is not exactly `m * k`.
     pub fn set_a(&mut self, a: &[T]) {
         assert_eq!(a.len(), self.m as usize * self.k as usize);
 
@@ -401,10 +416,19 @@ impl OperationTrait for MatMul<i8, i32> {
 }
 
 impl MatMul<i8, i32> {
+    /// Creates a signed 8-bit matrix multiplication with signed 32-bit output.
     pub fn new_i8(dma: &DeviceDma, m: usize, k: usize, n: usize) -> Operation {
         Operation::MatMulu8(MatMul::<i8, i32>::new(dma, m, k, n))
     }
 
+    /// Loads a row-major `k x n` signed 8-bit weight matrix into device layout.
+    ///
+    /// The weights are repacked into the layout expected by the NPU command and
+    /// flushed for device access.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `b.len()` is not exactly `k * n`.
     pub fn set_b(&mut self, b: &[i8]) {
         assert_eq!(b.len(), self.k as usize * self.n as usize);
 
@@ -420,12 +444,16 @@ impl MatMul<i8, i32> {
         self.weight.prepare_for_device(0..self.weight.bytes_len());
     }
 
+    /// Reads one signed 32-bit output at one-based row `m` and column `n`.
+    ///
+    /// Callers must keep `m` within `1..=M` and `n` within `1..=N`.
     pub fn get_output(&self, m: usize, n: usize) -> i32 {
         self.output.read_from_device(self.output.len(), |output| {
             output[feature_data(self.n as _, self.m as _, 1, 4, n as _, m as _, 1) as usize]
         })
     }
 
+    /// Completes DMA synchronization and returns the full CPU-visible output.
     pub fn output_buffer(&self) -> &[i32] {
         self.output.complete_for_cpu(0..self.output.bytes_len());
         self.output.as_slice_cpu()

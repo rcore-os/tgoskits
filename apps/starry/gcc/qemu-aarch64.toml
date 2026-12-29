@@ -15,7 +15,7 @@ args = [
 ]
 uefi = false
 to_bin = true
-fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^\s*FAIL \|']
+fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^\s*FAIL \|', '(?m)^GCC_TEST_FAILED\s*$']
 timeout = 300
 
 [[shell_check_steps]]

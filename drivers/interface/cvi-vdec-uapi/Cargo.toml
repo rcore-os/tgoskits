@@ -10,4 +10,4 @@ keywords = ["cvi", "video", "decoder", "uapi", "no-std"]
 categories = ["embedded", "no-std"]
 
 [dependencies]
-bytemuck = { version = "1.23", default-features = false, features = ["derive"] }
+bytemuck = { workspace = true, features = ["derive"] }

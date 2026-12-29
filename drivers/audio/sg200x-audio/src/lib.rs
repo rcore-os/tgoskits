@@ -14,12 +14,14 @@ use core::{
 
 pub use dma_api::DeviceDma;
 pub use mmio_api::Mmio;
-pub use rdif_audio::Error;
 use rdif_audio::{
     AudioDevice, Config, Control, ControlStep, DataGroup, Direction, DriverGeneric, Finish, Format,
     GroupId, Parts, Progress, Run, StreamId, StreamInfo,
 };
-use spin::{Mutex, MutexGuard};
+pub use rdif_audio::{
+    Error,
+    locking::{AudioLocks, TaskMutex},
+};
 
 mod dma;
 mod frontend;
@@ -51,36 +53,54 @@ fn io_fence() {
 
 /// Owned mappings of the SG2002 audio and system DMA registers.
 pub struct Resources {
+    /// ADC analog frontend mapping, at least 0x20 bytes and 4-byte aligned.
     pub adc: Mmio,
+    /// DAC analog control mapping, at least 0x24 bytes and 4-byte aligned.
     pub dac: Mmio,
+    /// I2S0 capture controller mapping, at least 0x84 bytes and 4-byte aligned.
     pub i2s: Mmio,
+    /// I2S0 MCLK/clock generator mapping, at least 0x68 bytes and 4-byte aligned.
     pub mclk: Mmio,
+    /// AIAO subsystem control mapping, at least 0x64 bytes and 4-byte aligned.
     pub aiao: Mmio,
+    /// Clock and reset generator mapping, at least 0x858 bytes and 4-byte aligned.
     pub crg: Mmio,
+    /// Reset-controller mapping, at least 0x0c bytes and 4-byte aligned.
     pub reset: Mmio,
+    /// System DMAC mapping, at least 0x900 bytes and 8-byte aligned.
     pub dma: Mmio,
+    /// Board reference oscillator frequency in hertz; must be nonzero.
     pub oscillator_hz: u32,
 }
 
 /// Platform-reserved system DMAC channel and receive handshake route.
 #[derive(Clone, Copy, Debug)]
 pub struct DmaRoute {
+    /// DMAC channel index in the range `0..8`.
     pub channel: u8,
+    /// DMAC receive handshake/request selector in the range `0..16`.
     pub request: u8,
+    /// DMAC master port used for memory accesses; must be `0` or `1`.
     pub memory_master: u8,
+    /// DMAC master port used for peripheral accesses; must be `0` or `1`.
     pub peripheral_master: u8,
 }
 
 /// Capture device with one control endpoint, one task-serviced data group and
 /// two fault IRQ endpoints (source 0: DMAC, source 1: I2S).
-pub struct Sg200xAudio {
+///
+/// The supplied [`AudioLocks`] provider serializes task-side capture access.
+/// Both task endpoints use nonblocking acquisition even during shutdown. The
+/// IRQ endpoints acknowledge faults independently of this gate.
+pub struct Sg200xAudio<L: AudioLocks> {
+    locks: core::marker::PhantomData<fn() -> L>,
     capture: Capture,
     allocator: DeviceDma,
     route: DmaRoute,
     fifo: u64,
 }
 
-impl Sg200xAudio {
+impl<L: AudioLocks> Sg200xAudio<L> {
     /// Reads the clock registers without changing firmware configuration.
     ///
     /// Use this before transferring the device to its endpoint owners.
@@ -163,6 +183,7 @@ impl Sg200xAudio {
         constraints.addr_mask &= u64::from(u32::MAX);
         let allocator = allocator.with_constraints(constraints);
         Ok(Self {
+            locks: core::marker::PhantomData,
             capture: Capture {
                 frontend,
                 registers,
@@ -177,19 +198,20 @@ impl Sg200xAudio {
     }
 }
 
-impl DriverGeneric for Sg200xAudio {
+impl<L: AudioLocks> DriverGeneric for Sg200xAudio<L> {
     fn name(&self) -> &str {
         "SG2002 microphone"
     }
 }
 
-impl AudioDevice for Sg200xAudio {
+impl<L: AudioLocks> AudioDevice for Sg200xAudio<L> {
     fn into_parts(self: Box<Self>) -> Result<Parts, Error> {
         let Self {
             capture,
             allocator,
             route,
             fifo,
+            ..
         } = *self;
         let clocks = capture.frontend.clock_registers();
         let configs: Box<[_]> = configurations()
@@ -200,8 +222,8 @@ impl AudioDevice for Sg200xAudio {
         }
         let registers = capture.registers.clone();
         let irqs = registers.endpoints();
-        let capture = Arc::new(SharedCapture {
-            state: Mutex::new(capture),
+        let capture = Arc::new(SharedCapture::<L> {
+            state: L::Mutex::new(capture),
             closing: AtomicBool::new(false),
         });
         Ok(Parts {
@@ -248,13 +270,13 @@ fn configurations() -> impl Iterator<Item = Config> {
 
 // Only task owners access session state, using a non-blocking gate. The IRQ
 // callbacks use only their source-local ack gates and the atomic fault latch.
-struct SharedCapture {
-    state: Mutex<Capture>,
+struct SharedCapture<L: AudioLocks> {
+    state: L::Mutex<Capture>,
     closing: AtomicBool,
 }
 
-impl SharedCapture {
-    fn try_access(&self) -> Option<CaptureAccess<'_>> {
+impl<L: AudioLocks> SharedCapture<L> {
+    fn try_access(&self) -> Option<CaptureAccess<'_, L>> {
         let mut state = self.state.try_lock()?;
         if self.closing.load(Ordering::Acquire) {
             state.close_on_drop();
@@ -282,12 +304,12 @@ impl SharedCapture {
     }
 }
 
-struct CaptureAccess<'a> {
-    shared: &'a SharedCapture,
-    state: Option<MutexGuard<'a, Capture>>,
+struct CaptureAccess<'a, L: AudioLocks> {
+    shared: &'a SharedCapture<L>,
+    state: Option<<L::Mutex<Capture> as TaskMutex<Capture>>::Guard<'a>>,
 }
 
-impl Deref for CaptureAccess<'_> {
+impl<L: AudioLocks> Deref for CaptureAccess<'_, L> {
     type Target = Capture;
 
     fn deref(&self) -> &Capture {
@@ -297,7 +319,7 @@ impl Deref for CaptureAccess<'_> {
     }
 }
 
-impl DerefMut for CaptureAccess<'_> {
+impl<L: AudioLocks> DerefMut for CaptureAccess<'_, L> {
     fn deref_mut(&mut self) -> &mut Capture {
         self.state
             .as_deref_mut()
@@ -305,7 +327,7 @@ impl DerefMut for CaptureAccess<'_> {
     }
 }
 
-impl Drop for CaptureAccess<'_> {
+impl<L: AudioLocks> Drop for CaptureAccess<'_, L> {
     fn drop(&mut self) {
         drop(self.state.take());
         fence(Ordering::SeqCst);
@@ -313,8 +335,8 @@ impl Drop for CaptureAccess<'_> {
     }
 }
 
-struct ControlPort {
-    capture: Arc<SharedCapture>,
+struct ControlPort<L: AudioLocks> {
+    capture: Arc<SharedCapture<L>>,
     allocator: DeviceDma,
     route: DmaRoute,
     fifo: u64,
@@ -322,7 +344,7 @@ struct ControlPort {
     irqs_quiesced: bool,
 }
 
-impl Control for ControlPort {
+impl<L: AudioLocks> Control for ControlPort<L> {
     fn configure(&mut self, stream: StreamId, config: Config) -> Result<ControlStep<Run>, Error> {
         if stream != STREAM {
             return Err(Error::Invalid);
@@ -411,15 +433,15 @@ impl Control for ControlPort {
     }
 }
 
-impl Drop for ControlPort {
+impl<L: AudioLocks> Drop for ControlPort<L> {
     fn drop(&mut self) {
         self.capture.request_close();
     }
 }
 
-struct CaptureGroup(Arc<SharedCapture>);
+struct CaptureGroup<L: AudioLocks>(Arc<SharedCapture<L>>);
 
-impl DataGroup for CaptureGroup {
+impl<L: AudioLocks> DataGroup for CaptureGroup<L> {
     fn id(&self) -> GroupId {
         GROUP
     }
@@ -454,7 +476,7 @@ impl DataGroup for CaptureGroup {
     }
 }
 
-impl Drop for CaptureGroup {
+impl<L: AudioLocks> Drop for CaptureGroup<L> {
     fn drop(&mut self) {
         self.0.request_close();
     }

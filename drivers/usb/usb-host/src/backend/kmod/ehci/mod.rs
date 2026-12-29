@@ -349,10 +349,14 @@ impl EhciRegisters {
     }
 }
 
+/// Construction parameters for an EHCI host controller.
 #[derive(Clone)]
 pub struct EhciNewParams {
+    /// Memory-mapped EHCI capability and operational register window.
     pub mmio: Mmio,
+    /// DMA device used for queue heads, transfer descriptors, and data buffers.
     pub dma: DeviceDma,
+    /// Operating-system hooks used for timing and waiting during controller setup.
     pub kernel: &'static dyn KernelOp,
 }
 
@@ -399,7 +403,7 @@ impl AsyncSchedule {
             .map_err(HostError::from)?;
         frame_list.write_with_cpu(1024, |entries| entries.fill(EHCI_LINK_TERMINATE));
         Ok(Self {
-            inner: Arc::new(RawSpinLock::new(AsyncScheduleInner {
+            inner: Arc::new(RawSpinLock::new_initialized(AsyncScheduleInner {
                 head,
                 active_qhs: BTreeMap::new(),
             })),
@@ -409,7 +413,7 @@ impl AsyncSchedule {
                 in_progress: AtomicBool::new(false),
                 waker: AtomicWaker::new(),
             }),
-            periodic: Arc::new(RawSpinLock::new(PeriodicScheduleInner {
+            periodic: Arc::new(RawSpinLock::new_initialized(PeriodicScheduleInner {
                 frame_list,
                 active_qhs: BTreeMap::new(),
             })),

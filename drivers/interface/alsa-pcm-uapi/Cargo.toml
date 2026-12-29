@@ -14,4 +14,4 @@ name = "riscv64"
 target = "riscv64gc-unknown-none-elf"
 
 [dependencies]
-bytemuck = { version = "1.23", default-features = false, features = ["derive", "min_const_generics"] }
+bytemuck = { workspace = true, features = ["derive", "min_const_generics"] }

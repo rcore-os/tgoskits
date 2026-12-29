@@ -10,10 +10,9 @@ repository.workspace = true
 version = "0.3.0"
 
 [dependencies]
-bytemuck = { version = "1.24", default-features = false, features = [
-    "derive",
-    "min_const_generics",
-] }
 dma-api.workspace = true
+log.workspace = true
 rdif-base.workspace = true
+rdif-blit.workspace = true
+rdif-image.workspace = true
 thiserror.workspace = true

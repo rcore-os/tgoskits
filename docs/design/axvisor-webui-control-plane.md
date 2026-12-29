@@ -16,9 +16,9 @@ Axvisor 的客户机管理目前只能通过物理串口上的管理 shell 完�
 
 ## 现有代码与未采用的复用方案
 
-历史实验实现（当时位于 `os/axvisor/src/http/browser_console/`）提供了浏览器终端的可用基础，它的问题在于把通道表、页面模板、静态资产与客户端操作放在同一组模块里。通道表与终端网关这部分能力予以保留并重构为运行期注册表；页面模板与静态资源服务被前端构建产物取代；鉴权模块整体删除，理由见安全边界一节。
+历史实验实现（当时位于 `kernels/axvisor/src/http/browser_console/`）提供了浏览器终端的可用基础，它的问题在于把通道表、页面模板、静态资产与客户端操作放在同一组模块里。通道表与终端网关这部分能力予以保留并重构为运行期注册表；页面模板与静态资源服务被前端构建产物取代；鉴权模块整体删除，理由见安全边界一节。
 
-`os/axvisor/src/control/network_console/` 的通道与前端行编辑逻辑继续复用，控制面只替换它的端点声明方式：从静态端点表改为运行期注册表，使通道按客户机登记动态分配。
+`kernels/axvisor/src/control/network_console/` 的通道与前端行编辑逻辑继续复用，控制面只替换它的端点声明方式：从静态端点表改为运行期注册表，使通道按客户机登记动态分配。
 
 参照工程 `webui_demo` 提供了本设计采用的界面架构约束：导航项全部来自后端声明、面板之间互不引用、共享逻辑只能下沉到纯函数库。**只采用这些约束，不复制其代码** —— 它与 Axvisor 的接口形态、构建方式和信任模型都不同，直接移植会把两套假设混在一起。
 
@@ -98,7 +98,7 @@ flowchart TB
 
 ## 迁移与兼容性
 
-本改动删除旧的网页实现整层。删除范围是 `os/axvisor/src/http/` 下的全部文件，包括鉴权模块、页面模板、服务器装配、客户端操作模块，以及被内嵌的第三方终端资产（`xterm-6.0.0` 的脚本、样式与许可证文本）。
+本改动删除旧的网页实现整层。删除范围是 `kernels/axvisor/src/http/` 下的全部文件，包括鉴权模块、页面模板、服务器装配、客户端操作模块，以及被内嵌的第三方终端资产（`xterm-6.0.0` 的脚本、样式与许可证文本）。
 
 第三方资产的处置需要单独说明。旧实现把终端脚本与样式连同其许可证一起放进仓库并在旁边写明来源；新实现改为声明包依赖，由构建流程从包管理器取得。这让仓库不再保留该许可证文本，而产物目录又不纳入版本控制。**发布物中仍包含第三方代码，因此需要在终端依赖旁边恢复一份来源与许可证说明**，这一项在本文档之外单独处理。
 
@@ -134,9 +134,9 @@ flowchart TB
 
 验证按「接口契约、前端产物、自动化用例」三层组织。前两层可以在开发机上完成，第三层需要 QEMU 或板卡。
 
-接口契约的静态检查由 `scripts/test/check_axvisor_control_layers.py` 承担，它拒绝声明层之外出现路径字面量、拒绝传输层与资源层引用声明层、拒绝领域层引用上层，并比对前端引导路径与内核侧常量是否成对一致。
+接口契约的静态检查由 `tools/ci/check_axvisor_control_layers.py` 承担，它拒绝声明层之外出现路径字面量、拒绝传输层与资源层引用声明层、拒绝领域层引用上层，并比对前端引导路径与内核侧常量是否成对一致。
 
-内核侧测试位于 `os/axvisor/tests/axtest.rs`，覆盖登记表投影、通道分配与释放、通道满载、事件差量与传输会话校验等不需要创建客户机的路径，由 `cargo xtask ktest qemu -p axvisor --test axtest` 在目标内执行。
+内核侧测试位于 `kernels/axvisor/tests/axtest.rs`，覆盖登记表投影、通道分配与释放、通道满载、事件差量与传输会话校验等不需要创建客户机的路径，由 `cargo xtask ktest qemu -p axvisor --test axtest` 在目标内执行。
 
 端到端验证使用仓库统一入口，逐用例运行：
 
@@ -151,7 +151,7 @@ cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/general/po
 
 前端质量门禁由独立的 web UI 检查执行（`npm ci`、`npm test`、`npm run build`，需要 Node 24）；仪表盘产物本身由 axbuild 在启用 `web-ui` 特性的构建里自动生成并打进 initramfs，因此 QEMU 用例不再依赖任何手工产物步骤。
 
-CI 采用的用例集合登记在 `.github/ci/checks/axvisor.toml`：AArch64 的 `qemu/aarch64/http-control-plane` 组运行 `browser-console` 与 `control-plane`；`qemu/aarch64/general` 组运行 `shell-and-block`、`pool`、`ivc`、`pool-http` 与 `dashboard`。两条 pool 用例分别通过 shell 和 HTTP 验证零启动、动态候选发现、按 ID 创建及删除后重建，补齐按需创建路径的运行时证据；它们也登记在 `check.suite` 中，修改用例时可由增量 CI 路由到对应检查。Web UI 的磁盘根检查为 `qemu/aarch64/general/dashboard`，内存根检查为 `qemu/aarch64/memory-web/dashboard`；x86 VMX 使用 `qemu/x86_64/vmx/web-ui`：e1000 管理网络、空初始登记表、defaults 接口零上传创建、真实 Alpine shell 输入与重连、停止删除及自动 ID 重用。客户机 shell 验收仍为 90 秒。三客户机终端用例仍是手工诊断入口，未计入 CI 绿灯。
+CI 采用的用例集合登记在 `.github/ci/checks/axvisor.toml`：AArch64 的 `qemu/aarch64/http-control-plane` 组运行 `browser-console` 与 `control-plane`；`qemu/aarch64/general` 组运行 `shell-and-block`、`pool`、`pool-http` 与 `dashboard`。两条 pool 用例分别通过 shell 和 HTTP 验证零启动、动态候选发现、按 ID 创建及删除后重建，补齐按需创建路径的运行时证据；它们也登记在 `check.suite` 中，修改用例时可由增量 CI 路由到对应检查。Web UI 的磁盘根检查为 `qemu/aarch64/general/dashboard`，内存根检查为 `qemu/aarch64/memory-web/dashboard`；x86 VMX 使用 `qemu/x86_64/vmx/web-ui`：e1000 管理网络、空初始登记表、defaults 接口零上传创建、真实 Alpine shell 输入与重连、停止删除及自动 ID 重用。客户机 shell 验收仍为 90 秒。三客户机终端用例仍是手工诊断入口，未计入 CI 绿灯。
 
 覆盖的缺口需要如实记录：文件传输的存储不足与完整分片上限仍没有在仓库用例资产中断言；当前已覆盖范围不可表示和声明总长超限，以及 400、404、409、200 与 204 这些路径。另外，`axvmconfig` 新增的必填参数改变了命令行行为，未在本文档的验证范围内提供独立用例。
 

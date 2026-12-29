@@ -25,7 +25,7 @@ sidebar_label: "控制面"
 
 ### 1.1 无线控制事务
 
-`WIFI_INTERFACES` 只保存接口名、设备序号、MAC 和 `WifiRuntimeHandle`。真正的 owned `WifiControl` 被固定 CPU 的 queue executor 独占。StarryOS wireless-extensions ioctl 调用 `reconfigure_wifi()` 时只提交一个有界 `WifiTransaction` 并等待结果；executor quiesce 所属 group、等待 `POLLING` 退出、在 owner CPU 执行 SDIO/MMIO 控制操作、重建 queue 状态并 rearm。任意调用 CPU 都不能直接取得控制 endpoint。
+`WIFI_INTERFACES` 只保存接口名、设备序号、MAC 和 `WifiRuntimeHandle`。真正的 owned `WifiControl` 被固定 CPU 的 queue executor 独占。Starry wireless-extensions ioctl 调用 `reconfigure_wifi()` 时只提交一个有界 `WifiTransaction` 并等待结果；executor quiesce 所属 group、等待 `POLLING` 退出、在 owner CPU 执行 SDIO/MMIO 控制操作、重建 queue 状态并 rearm。任意调用 CPU 都不能直接取得控制 endpoint。
 
 ### 1.2 状态来源与消费者
 
@@ -103,7 +103,7 @@ sequenceDiagram
 
 ### 3.1 接口标识
 
-`InterfaceId(u32)` 是 `ax-net` 内部和对外统一的接口标识，也是 StarryOS Linux ABI 的 ifindex 来源。
+`InterfaceId(u32)` 是 `ax-net` 内部和对外统一的接口标识，也是 Starry Linux ABI 的 ifindex 来源。
 
 ```rust
 // config.rs
@@ -140,7 +140,7 @@ impl InterfaceId {
 - `InterfaceId::LOOPBACK == 1`，固定对应 `lo`。
 - Ethernet 接口从 `2` 开始分配，默认命名为 `eth0`、`eth1`。
 - `InterfaceId(0)` 是内部 TX 占位符，不对外暴露。
-- StarryOS 的 `SIOCGIFINDEX`、AF_PACKET `sockaddr_ll.sll_ifindex` 都应通过 `InterfaceId` 映射。
+- Starry 的 `SIOCGIFINDEX`、AF_PACKET `sockaddr_ll.sll_ifindex` 都应通过 `InterfaceId` 映射。
 
 接口标识列表说明内部 ID 与 Linux ifindex 使用同一稳定数值，并提供显式转换函数。接口快照在这个身份基础上附加名称、地址和 flags，而不暴露 registry 内部引用。
 
@@ -666,7 +666,7 @@ fn commit_interface_update(
 
 ### 5.3 运行期 IPv4 地址更新
 
-`set_interface_ipv4()` 和 `remove_interface_ipv4()` 在 `SERVICE` 锁内分别调用 `configure_static_ipv4()` / `remove_static_ipv4()`，复用同一条 `commit_network_state()` 提交链。这个入口面向 StarryOS `RTM_NEWADDR` / `RTM_DELADDR`，边界比启动配置窄：只接受 Ethernet、每接口只有一个 IPv4、没有 gateway 参数。
+`set_interface_ipv4()` 和 `remove_interface_ipv4()` 在 `SERVICE` 锁内分别调用 `configure_static_ipv4()` / `remove_static_ipv4()`，复用同一条 `commit_network_state()` 提交链。这个入口面向 Starry `RTM_NEWADDR` / `RTM_DELADDR`，边界比启动配置窄：只接受 Ethernet、每接口只有一个 IPv4、没有 gateway 参数。
 
 ```mermaid
 stateDiagram-v2

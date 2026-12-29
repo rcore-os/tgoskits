@@ -1,0 +1,3 @@
+[[arceos_builds]]
+config = "apps/arceos/build-aarch64-virtio-blk-test.toml"
+package = "arceos-virtio-blk-test"

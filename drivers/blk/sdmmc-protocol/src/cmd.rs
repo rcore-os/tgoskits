@@ -1,3 +1,5 @@
+//! SD/MMC/SDIO command constructors and EXT_CSD byte offsets.
+
 pub use sdmmc_host::{Command, legacy::DataDirection};
 
 use crate::response::ResponseType;
@@ -237,6 +239,7 @@ pub mod ext_csd {
     /// Command queue capability bitmap.
     pub const CMDQ_SUPPORT: usize = 308;
 
+    /// Device-type capability bits from `EXT_CSD[196]`.
     pub mod device_type {
         /// Supports HS @ 26 MHz.
         pub const HS_26: u8 = 1 << 0;

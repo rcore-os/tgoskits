@@ -94,14 +94,14 @@ exec、任务退出、normal schedule 和 CPU offline 使用同一 active-mm 状
 ### 3.1 AArch64 lazy 进入与保留 ASID 恢复
 
 AArch64 在用户线程暂时切到内核线程时走 `enter_lazy_kernel_address_space()`（
-[address_space.rs](../../os/arceos/modules/axruntime/src/thread/address_space.rs)）。
+[address_space.rs](../../components/runtime/ax-runtime/src/thread/address_space.rs)）。
 当本 CPU 仍有 active mm 且当前安装的是非零 tag 时，它把整个 `TTBR0_EL1` 写成 0，也就是低半 root 归零并
 同时把 ASID 切换到预留 ASID 0，并且**不做 TLBI**；`write_user_page_table()`（
-[asm.rs](../../components/axcpu/src/arch/aarch64/asm.rs)）的文档也明确它不失效 TLB。
+[asm.rs](../../components/arch/ax-cpu/src/arch/aarch64/asm.rs)）的文档也明确它不失效 TLB。
 这一状态同时保留 active-mm lease 和 active CPU bit，并要求调用者处于 IRQ 排除区间，三者共同构成它安全的
 前提。若当前已是 root 0、tag 0，函数直接返回；对于 FullFlush（tag 0）或没有 active mm 的 CPU，函数改走
 `install_hardware_root(0, DifferentAddressSpace)`，由
-[address_space.rs](../../os/arceos/modules/axruntime/src/thread/address_space.rs)
+[address_space.rs](../../components/runtime/ax-runtime/src/thread/address_space.rs)
 在非 x86 后端执行全量 `flush_tlb(None)`。
 
 下表对照 lazy 进入的两条路径，说明它们在硬件动作与失效范围上的差别，同 mm 恢复的省略前提见本节下段。
@@ -112,7 +112,7 @@ AArch64 在用户线程暂时切到内核线程时走 `enter_lazy_kernel_address
 | user → kernel，tag 为 0 或无 active mm | 安装 replacement root 0 | 全量 `flush_tlb(None)` |
 
 同 mm 从保留根恢复由 `install_mm_identity()`（
-[address_space.rs](../../os/arceos/modules/axruntime/src/thread/address_space.rs)）
+[address_space.rs](../../components/runtime/ax-runtime/src/thread/address_space.rs)）
 判定：仅当 `transition == SameAddressSpace`、`current_root == 0`、`installed.hardware_tag() != 0` 且该 tag
 小于 `address_space_tag_capacity()` 时才允许省略 TLBI。命中后顺序固定为
 `synchronize_page_table_writes()`（`dsb ishst`）→ `El1::write_user_address_space()`（写回 `TTBR0_EL1`）
@@ -121,7 +121,7 @@ AArch64 在用户线程暂时切到内核线程时走 `enter_lazy_kernel_address
 且 active 目标位持续发布以接收同步 shootdown。lease 只固定逻辑 mm 身份，不预留数值
 ASID，因此“持有 lease”本身不能让跨 mm 安装跳过失效。
 
-退休回收可显式结束这种借用。StarryOS 的 `MmInner::request_lazy_cpu_reclaim()` 在
+退休回收可显式结束这种借用。Starry 的 `MmInner::request_lazy_cpu_reclaim()` 在
 `Retiring` 且 `kernel_pins == 0` 时，于生命周期锁外置位永久的 `lazy_reclaim_requested` 并通知
 仍持引用的 CPU。已经处于 lazy 的 CPU 在 IPI 入口由 `reclaim_current_lazy_address_space()`
 处理；通知先于 lazy 进入时，`PreparedAddressSpaceSwitch::commit()` 的 `KernelLazy` 分支
@@ -161,22 +161,22 @@ mailbox 满或没有 runtime console 时仍可丢弃，并沿既有丢弃统计�
 ### 3.2 跨 mm 失效、FullFlush 与混合模式 ASID 0 卫生
 
 安装新用户身份统一进入 `install_user_address_space()`（
-[asm.rs](../../components/axcpu/src/arch/aarch64/asm.rs)）：tag 非零且小于
+[asm.rs](../../components/arch/ax-cpu/src/arch/aarch64/asm.rs)）：tag 非零且小于
 `address_space_tag_capacity()` 时先 `flush_tlb_asid(tag)`（`tlbi aside1is`）再写带 tag 的 `TTBR0_EL1`，
 否则写裸 root 后执行全量 `flush_tlb(None)`。在前句那条合法 tagged 安装（tag 非零且小于
 `address_space_tag_capacity()`）上，且为不同逻辑 mm 的切换时，安装前总是先失效 incoming ASID，因此不同
 逻辑 mm 即使复用同一个数值 tag 也会互相隔离——这正是
-[reuse.rs](../../test-suit/arceos/cpu/user-entry/src/aarch64/reuse.rs) 覆盖的场景（两个 mm 都用 tag 1）。
+[reuse.rs](../../tests/system/arceos/common/cpu/src/user_entry/aarch64/reuse.rs) 覆盖的场景（两个 mm 都用 tag 1）。
 
 `hardware_root_install_required()`（
-[address_space.rs](../../os/arceos/modules/axruntime/src/thread/address_space.rs)）
+[address_space.rs](../../components/runtime/ax-runtime/src/thread/address_space.rs)）
 在 root 不同或 transition 为 `DifferentAddressSpace` 时要求安装，而同文件的
 `same_logical_address_space()` 只比较共享 tracker 的对象身份；因此“不同 mm、root 数值相同”仍按不同身份安装并失效 incoming tag。
 tag 非零但达到或超过 ASID 容量时，`install_user_address_space()` 落入与 FullFlush 相同的全量失效分支，
 未 tagged 的安装同样全量失效，这两条回退不依赖调用点记忆。
 
 混合模式分支位于 `install_mm_identity()` 的 else 路径（
-[address_space.rs](../../os/arceos/modules/axruntime/src/thread/address_space.rs)）：
+[address_space.rs](../../components/runtime/ax-runtime/src/thread/address_space.rs)）：
 当 `current_root != 0`、当前读取到的 `TTBR0_EL1` tag 为 0、而将安装的 tag 非零时，在安装前补一次
 `flush_tlb(None)`。原因是一次直接的 FullFlush→tagged 切换会把旧的非全局 ASID 0 翻译留在本 CPU，只失效
 incoming tag 不足以清除它们；之后本 CPU 进入“保留 root + ASID 0”的 lazy 状态时，这些旧翻译会与保留
@@ -186,9 +186,9 @@ ASID 0 共用同一缓存域。
 而在于该 mm 离开本 CPU 时是否已被正确清理，使之后以保留 ASID 0 运行的根不再命中它的旧翻译；执行 AT/EL1
 探测本身也不破坏不变量，只有当保留根允许访问未清理的旧翻译，或无有效身份就进入用户态时才会出问题。
 AArch64 用户叶子在 `leaf_attr()`（
-[stage1.rs](../../components/axcpu/src/arch/aarch64/paging/stage1.rs)）中带 `NON_GLOBAL`，
+[stage1.rs](../../components/arch/ax-cpu/src/arch/aarch64/paging/stage1.rs)）中带 `NON_GLOBAL`，
 因此 tagged 翻译不会与保留 ASID 0 混用；跨 CPU 页表写入仍由 `synchronize_page_table_writes()`（`dsb ishst`，
-[asm.rs](../../components/axcpu/src/arch/aarch64/asm.rs)）先发布，再进入同步 shootdown，
+[asm.rs](../../components/arch/ax-cpu/src/arch/aarch64/asm.rs)）先发布，再进入同步 shootdown，
 这条顺序不因省去本地 TLBI 而改变。
 
 上述省略 TLBI 的静态前提一旦被破坏，就不能再套用省 TLBI 的论证，必须重新验证映射生命周期、IRQ 排除和
@@ -247,7 +247,7 @@ PTE 的 frame 必须进入 gather。
 `DeferredPageTableFrames`，不执行 shootdown；ax-mm/Starry gather 接管 token，确认后才调用
 `reclaim()`。token 未确认即 Drop 时只记录诊断并泄漏，禁止把超时降级为 table-page UAF。
 普通 `unmap_page()` 只完成调用域内的 leaf flush，并保留空中间表供后续复用或 root 安全销毁，
-不会在远端 walker 仍可能访问时立即释放子表。`virtualization/axvm/src/npt.rs` 的
+不会在远端 walker 仍可能访问时立即释放子表。`components/virtualization/axvm/src/npt.rs` 的
 `LeveledPageTable::unmap()` 当前调用此单页入口，因此同一个 VM 在不同 2 MiB 区域反复映射、
 解映射 4 KiB 页时，每个曾使用的区域最多可保留一个空的末级表，祖先表也会保留到 root 销毁；
 这不是脱离 root 的泄漏，但页表帧占用可能随曾访问的稀疏地址范围增长。需要通过 Axvisor 的
@@ -348,7 +348,7 @@ faulting load 还原为损坏的 `ThreadCore.state` 引用，而不是 IRQ wait 
 ### 5.2 ax-mm kernel stage-1
 
 ax-mm 的 gather 面向所有可能使用全局 kernel root 的在线 CPU，跨 CPU 失效由 ax-hal/runtime
-完成。kmod、kprobe、eBPF、perf/JIT、kernel text patch、DMA alias 和 kernel page fault 不再取得
+完成。kmod、kprobe、eBPF、perf/JIT、kernel text patch 和 kernel page fault 不再取得
 `kernel_aspace` 的裸 mutable 入口，而是通过 `ax_runtime::kernel_mapping` 的
 `map/protect/unmap/query` 门面。
 
@@ -364,6 +364,10 @@ mutation、kernel mm teardown 和 CPU offline 的 active-mm 撤销之前；只�
 offline commit 才安装安全 root、撤 active handle/CPU bit 并停止本地 clock event。overwrite mapping
 在 unmap 与同 VA 安装之间还会显式重试一次，确认前 VA 和 frame
 都不能复用。
+
+动态 DMA 内存属性转换是独立的规范直映事务，不经通用 `protect()` 修改
+带活跃邻页的大映射。其整叶所有权、cache maintenance、BBM、全作用域失效和
+失败隔离约束见[共享 DMA 设计](dma-coherent-remap.md#属性转换事务)。
 
 ### 5.3 Starry user stage-1
 
@@ -473,7 +477,7 @@ TGOSKits 不照搬 Linux 的散布式 C 宏和隐式约定，而是保留其语�
 确定性低层回归包括：
 
 - ax-mm：shootdown 失败时 frame 不 reclaim，重试确认后才 reclaim；partial populate rollback 中
-  已发布 frame 同样 deferred；DMA alias 的 confirmed unmap 失败必须阻止原物理页回到 allocator；
+  已发布 frame 同样 deferred；动态属性转换无法确认恢复时必须阻止原物理页回到 allocator；
   page-table-generic 的 red/green 回归证明普通 range unmap 和未发布 map rollback 不积累空表，
   普通单页 unmap 保留空子表供后续复用或 root 销毁，deferred leaf 删除在确认前也不释放
   变空的中间页表；AArch64 源级合同固定发起 CPU 的
@@ -505,21 +509,21 @@ TGOSKits 不照搬 Linux 的散布式 C 宏和隐式约定，而是保留其语�
   writable TLB 则不会 fault，测试确定性失败。随后再执行 unmap 并立即复用同一 VA，分别写入
   stale/replacement sentinel，确定性证明远端看到 replacement translation。低层单测独立证明
   shootdown 确认先于旧 frame reclaim。
-- AArch64 tagged lazy 与 ASID 0：[reuse.rs](../../test-suit/arceos/cpu/user-entry/src/aarch64/reuse.rs)
+- AArch64 tagged lazy 与 ASID 0：[reuse.rs](../../tests/system/arceos/common/cpu/src/user_entry/aarch64/reuse.rs)
   用两个同用 tag 1 的存活 mm 固定 tagged→tagged 的 incoming ASID 失效；
-  [aarch64.rs](../../test-suit/arceos/cpu/user-entry/src/aarch64.rs) 通过 tag 0/1 固定 tag 0 安装与恢复、
+  [aarch64.rs](../../tests/system/arceos/common/cpu/src/user_entry/aarch64.rs) 通过 tag 0/1 固定 tag 0 安装与恢复、
   lazy 恢复和远端重映射。直接 FullFlush（tag 0）→ tagged 的混合模式防护没有 QEMU 红绿回归，按 9.1 登记。
 
 交付门禁不是“跑过一次”。每次 parent rebase 或 child SHA 变化都重置为 `0/3`。最终 child SHA
 必须以 `since_sha=23a075fe88b1bebac5fc345ef2a7fb4602b2c943` 连续完成三次独立 CI
 workflow_dispatch；每次 required static/workspace job 和
-ArceOS、StarryOS、Axvisor × x86_64、aarch64、riscv64、loongarch64 全部成功，且每个 QEMU
+ArceOS、Starry、Axvisor × x86_64、aarch64、riscv64、loongarch64 全部成功，且每个 QEMU
 子任务存在 success marker。cancelled、skipped、timeout、缺 marker 或仅 rerun failed job 均不计绿。
 
 ### 9.1 FullFlush 到 tagged 混合模式的静态登记
 
 当前实现的 `install_mm_identity()` 在混合分支（
-[address_space.rs](../../os/arceos/modules/axruntime/src/thread/address_space.rs)）
+[address_space.rs](../../components/runtime/ax-runtime/src/thread/address_space.rs)）
 安装非零 tag 前补一次 `flush_tlb(None)`，**该 ASID 0 防护仅有静态分析支撑**：现有 QEMU 套件没有能让
 “删除该行”确定性失败的用例。预期触发序列是：(1) 以 FullFlush 身份（tag 0）安装 mm A，并让 EL0 访问其
 `DATA`，在 ASID 0 下留下翻译；(2) 不经过中间清理，直接切到 tagged mm B；(3) 让 B 阻塞，使本 CPU 进入

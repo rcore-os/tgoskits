@@ -6,11 +6,13 @@ const routes = {
   architecture: '/docs/architecture/overview',
   build: '/docs/build/overview',
   arceos: '/docs/quickstart/arceos',
-  starryos: '/docs/quickstart/starryos',
+  starry: '/docs/quickstart/starry',
   axvisor: '/docs/quickstart/axvisor',
   oss: '/oss',
   components: '/components',
   apps: '/apps',
+  agent: '/agent',
+  benchmark: '/benchmark',
   blog: '/blog',
   community: '/community/introduction',
   github: 'https://github.com/rcore-os/tgoskits',
@@ -19,7 +21,7 @@ const routes = {
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'TGOSKits',
-  tagline: '面向操作系统与虚拟化开发的统一集成工作区 —— ArceOS · StarryOS · Axvisor',
+  tagline: '面向操作系统与虚拟化开发的统一集成工作区 —— ArceOS · Starry · Axvisor',
   favicon: 'images/site/favicon.ico',
   url: 'https://rcore-os.cn',
   baseUrl: '/tgoskits/',
@@ -36,7 +38,9 @@ const config = {
   },
   themes: ['@docusaurus/theme-mermaid'],
   plugins: [
+    './plugins/clean-html',
     './plugins/catalog',
+    './plugins/benchmark',
     [
       '@docusaurus/plugin-content-docs',
       {
@@ -120,6 +124,7 @@ const config = {
         src: 'images/site/logo.svg',
       },
       items: [
+        {to: routes.agent, activeBasePath: 'agent', label: 'Studio', position: 'left'},
         {to: routes.components, activeBasePath: 'components', label: 'Components', position: 'left'},
         {to: routes.oss, activeBasePath: 'oss', label: 'OSs', position: 'left'},
         {to: routes.apps, activeBasePath: 'apps', label: 'Showcase', position: 'left'},
@@ -141,6 +146,7 @@ const config = {
           label: 'Community',
           position: 'left',
         },
+        {to: routes.benchmark, activeBasePath: 'benchmark', label: 'Benchmarks', position: 'left'},
         {
           href: routes.github,
           position: 'right',
@@ -156,6 +162,7 @@ const config = {
           items: [
             {label: '项目概览', to: routes.docsOverview},
             {label: '快速开始', to: routes.quickstart},
+            {label: 'Studio 快速开始', to: routes.agent},
             {label: '架构设计', to: routes.architecture},
             {label: '构建与运行', to: routes.build},
           ],
@@ -165,7 +172,7 @@ const config = {
           items: [
             {label: 'OSs 总览', to: routes.oss},
             {label: 'ArceOS', to: routes.arceos},
-            {label: 'StarryOS', to: routes.starryos},
+            {label: 'Starry', to: routes.starry},
             {label: 'Axvisor', to: routes.axvisor},
           ],
         },

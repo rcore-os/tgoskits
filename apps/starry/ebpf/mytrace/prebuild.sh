@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the `mytrace` eBPF demo (aya loader + embedded bytecode) as a static
-# musl binary and install it into the StarryOS rootfs overlay.
+# musl binary and install it into the Starry rootfs overlay.
 set -euo pipefail
 
 app_dir="${STARRY_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
@@ -88,6 +88,8 @@ bin="$app_dir/target/$musl_target/release/mytrace"
 
 install -Dm0755 "$bin" "$overlay_dir/usr/bin/mytrace"
 echo "mytrace prebuild: installed $(basename "$bin") -> /usr/bin/mytrace"
+
+install -Dm0755 "$app_dir/check-event.sh" "$overlay_dir/usr/bin/mytrace-check-event"
 
 if [[ "$arch" == "loongarch64" ]]; then
     install_loongarch_loader_link

@@ -127,25 +127,13 @@ REPO
 }
 
 populate_overlay() {
-    echo "[qalc prebuild] copying usr/ tree from staging to overlay..."
-    (cd "$staging_root" && find usr \( -type f -o -type l \) | while read -r rel; do
-        local src="$staging_root/$rel"
-        local target="$overlay_dir/$rel"
-        mkdir -p "$(dirname "$target")"
-        rm -f "$target" 2>/dev/null || true
-        cp -d "$src" "$target" 2>/dev/null || true
-    done)
+    # Preserve library symlinks without spawning several processes per file.
+    cp -a "$staging_root/usr" "$staging_root/lib" "$overlay_dir/"
+    install -Dm0644 "$app_dir/Input.qml" "$overlay_dir/usr/share/qt-calc/Input.qml"
 
-    if [[ -d "$staging_root/lib" ]]; then
-        echo "[qalc prebuild] copying lib/ tree from staging to overlay..."
-        (cd "$staging_root" && find lib \( -type f -o -type l \) | while read -r rel; do
-            local src="$staging_root/$rel"
-            local target="$overlay_dir/$rel"
-            mkdir -p "$(dirname "$target")"
-            rm -f "$target" 2>/dev/null || true
-            cp -d "$src" "$target" 2>/dev/null || true
-        done)
-    fi
+    # Preserve Fontconfig rules and their links to /usr/share/fontconfig.
+    mkdir -p "$overlay_dir/etc"
+    cp -a "$staging_root/etc/fonts" "$overlay_dir/etc/"
 
     # Test script
     install -Dm0755 "$app_dir/test_qcalc.sh" "$overlay_dir/usr/bin/test-qcalc.sh"

@@ -2,7 +2,7 @@ extern crate alloc;
 
 use alloc::{format, vec::Vec};
 
-use fdt_edit::{Fdt, NodeType, Phandle};
+use fdt_edit::{Fdt, Phandle};
 use log::warn;
 use pcie::{Endpoint, MsixError, MsixTableRegion};
 use rdif_msi::{Msi, MsiAllocation, MsiDeviceId, MsiMessage, MsiRequest};
@@ -17,11 +17,20 @@ use rdrive::{
 use crate::{BindingInfo, BindingIrq, BindingIrqBinding};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Resolved MSI provider and device identifier for a PCI endpoint.
 pub struct PciMsiTarget {
+    /// Device ID of the registered `rdif_msi::Msi` provider.
     pub provider: DeviceId,
+    /// Provider-specific MSI device identifier, such as the PCI requester ID.
     pub device: MsiDeviceId,
 }
 
+/// Owned allocation of PCI MSI-X vectors backed by an MSI provider.
+///
+/// The lease programs the endpoint's MSI-X table with masked entries during
+/// allocation. Vectors are enabled explicitly through [`Self::enable`] or
+/// [`Self::enable_source`], and are disabled and freed when the lease is
+/// dropped.
 pub struct PciIrqLease {
     provider: DeviceId,
     allocation: Option<MsiAllocation>,
@@ -31,9 +40,24 @@ pub struct PciIrqLease {
     msi_mappings: Vec<super::iommu_dma::MsiMapping>,
 }
 
+/// Compatibility name for a PCI MSI-X vector allocation lease.
 pub type PciMsixAllocation = PciIrqLease;
 
 impl PciIrqLease {
+    /// Allocates and programs `vector_count` MSI-X vectors for a PCI endpoint.
+    ///
+    /// The provider and device ID come from the endpoint's firmware MSI
+    /// routing. The MSI-X function is masked while table entries are programmed
+    /// and disabled in the provider; the function-wide mask is then cleared
+    /// while every individual vector remains masked. Any setup failure rolls
+    /// back the allocation and masks the function.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OnProbeError`] if the endpoint has no usable MSI routing, the
+    /// MSI-X table cannot be read or mapped, `vector_count` is zero or exceeds
+    /// the table size, the provider is unavailable or busy, or programming a
+    /// vector fails.
     pub fn allocate(
         endpoint: &mut Endpoint,
         info: PciInfo,
@@ -90,7 +114,7 @@ impl PciIrqLease {
                     })?;
                     #[cfg(feature = "arm-smmu-v3")]
                     let message = if info.iommu.is_some() {
-                        let mapping = super::iommu_backend(info.address)?
+                        let mapping = super::iommu_backend(info)?
                             .map_mmio_page(message.address)
                             .map_err(|err| {
                                 OnProbeError::other(format!(
@@ -164,18 +188,28 @@ impl PciIrqLease {
         setup
     }
 
+    /// Returns the interrupt bindings for all allocated vectors.
+    ///
+    /// Each binding maps the vector-table index as its source ID to the
+    /// vector's resolved [`rdif_msi::IrqId`].
     pub fn binding_info(&self) -> BindingInfo {
         binding_info_from_msi_vectors(self.vectors())
     }
 
+    /// Returns all allocated vector bindings in vector order.
     pub fn irq_bindings(&self) -> Vec<BindingIrqBinding> {
         self.binding_info().irq_sources().to_vec()
     }
 
+    /// Returns the MSI-X table indices of all allocated vectors.
     pub fn vector_indices(&self) -> Vec<u16> {
         self.vectors().iter().map(|vector| vector.index.0).collect()
     }
 
+    /// Programs, enables, and unmasks every allocated vector.
+    ///
+    /// Failures for individual vectors are logged and remaining vectors are
+    /// still processed. A vector whose unmask fails is disabled again.
     pub fn enable(&self) {
         if let Some(allocation) = &self.allocation
             && let Ok(provider) = rdrive::get::<Msi>(self.provider)
@@ -218,6 +252,11 @@ impl PciIrqLease {
         }
     }
 
+    /// Programs, enables, and unmasks one allocated vector.
+    ///
+    /// `source_id` is the MSI-X table index of the vector, matching the source
+    /// IDs in [`Self::binding_info`]. Unknown or invalid source IDs and provider
+    /// or table failures are logged and ignored.
     pub fn enable_source(&self, source_id: usize) {
         let Ok(source_id) = u16::try_from(source_id) else {
             warn!("MSI-X source id {source_id} is outside the vector index range");
@@ -268,6 +307,10 @@ impl PciIrqLease {
         }
     }
 
+    /// Masks every allocated MSI-X table entry and disables its provider vector.
+    ///
+    /// This is best-effort: failures do not prevent attempts to disable the
+    /// remaining vectors, and the result is ignored.
     pub fn disable(&self) {
         let _ = self.disable_checked();
     }
@@ -378,6 +421,16 @@ fn binding_info_from_msi_vectors(vectors: &[rdif_msi::MsiVector]) -> BindingInfo
     BindingInfo::with_irq_sources(irqs)
 }
 
+/// Resolves the MSI provider and device ID for a PCI endpoint.
+///
+/// ACPI routing is preferred when available, otherwise FDT `msi-map` or
+/// `msi-parent` routing is used.
+///
+/// # Errors
+///
+/// Returns [`OnProbeError::Unsupported`] when no MSI routing is available or
+/// supported by the platform. Returns an error if the firmware mapping is
+/// malformed or names an unregistered MSI provider.
 pub fn msi_target_for_endpoint(info: PciInfo) -> Result<PciMsiTarget, OnProbeError> {
     match dynamic_msi_source() {
         Some(DynamicMsiSource::Fdt) => fdt_msi_target_for_endpoint(info),
@@ -429,7 +482,7 @@ fn fdt_msi_target_for_endpoint(info: PciInfo) -> Result<PciMsiTarget, OnProbeErr
 }
 
 fn resolve_fdt_msi_target(fdt: &Fdt, info: PciInfo) -> Result<PciMsiTarget, OnProbeError> {
-    let host = fdt_pci_host_for_endpoint(fdt, info)?;
+    let host = super::fdt::pci_host_for_endpoint(fdt, info)?;
     let rid = pci_requester_id(info.address);
 
     let host_node = fdt
@@ -444,50 +497,6 @@ fn resolve_fdt_msi_target(fdt: &Fdt, info: PciInfo) -> Result<PciMsiTarget, OnPr
     }
 
     Err(OnProbeError::Unsupported("PCI host has no FDT MSI routing"))
-}
-
-fn fdt_pci_host_for_endpoint(
-    fdt: &Fdt,
-    info: PciInfo,
-) -> Result<fdt_edit::PciNodeView<'_>, OnProbeError> {
-    let bus = info.address.bus();
-    let mut candidates = Vec::new();
-    let mut exact_range_matches = Vec::new();
-
-    for node in fdt.all_nodes() {
-        let NodeType::Pci(pci) = node else {
-            continue;
-        };
-        match pci.bus_range() {
-            Some(range) if range.contains(&(bus as u32)) => {
-                exact_range_matches.push(pci);
-                candidates.push(pci);
-            }
-            Some(_) => {}
-            None => candidates.push(pci),
-        }
-    }
-
-    if exact_range_matches.len() == 1 {
-        Ok(exact_range_matches[0])
-    } else if exact_range_matches.len() > 1 {
-        Err(OnProbeError::other(format!(
-            "multiple PCI host nodes in FDT match endpoint {} with the same bus-range",
-            info.address
-        )))
-    } else if candidates.len() == 1 {
-        Ok(candidates[0])
-    } else if candidates.is_empty() {
-        Err(OnProbeError::other(format!(
-            "no PCI host node in FDT matches endpoint {}",
-            info.address
-        )))
-    } else {
-        Err(OnProbeError::other(format!(
-            "multiple PCI host nodes in FDT match endpoint {} without a unique bus-range match",
-            info.address
-        )))
-    }
 }
 
 fn resolve_msi_parent(

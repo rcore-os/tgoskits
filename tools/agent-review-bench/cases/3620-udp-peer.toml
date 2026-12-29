@@ -1,0 +1,14 @@
+id = "3620-udp-peer"
+pr = 3620
+title = "连接态 UDP 接收队列"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "79fe50912188a2067acfe85d2a0b1c706cb39c96"
+head = "03aa1eb2fb3581235b886b8846cf34810337dec0"
+source = "https://github.com/rcore-os/tgoskits/pull/3620#pullrequestreview-6513092953"
+
+[[expected]]
+id = "udp-stale-peer"
+path = "net/ax-net/src/udp/receive.rs"
+line = 221
+severity = "major"
+description = "对端与队列分开加锁，旧查询可按 A 的快照删除当前对端 B 的合法数据。未连接时先入队 A、B，连接 A 后因队首匹配而保留两包。查询取到 A 后，重连 B 将 A 从队首移除，旧查询恢复后误删 B。此交错不需要在查询持有外层锁期间接收新包。"

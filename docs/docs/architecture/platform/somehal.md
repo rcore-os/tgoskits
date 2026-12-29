@@ -5,13 +5,13 @@ sidebar_label: "somehal 运行时 HAL"
 
 # somehal 运行时 HAL
 
-`platforms/somehal` 是位于 `someboot` 与 `axplat-dyn` 之间的多架构运行时 HAL。其设计目标是提供统一的 `PlatOp` 契约，覆盖 AArch64 / LoongArch64 / RISC-V / x86_64，并支持 GICv2/v3 运行时识别、rdrive 设备发现和 ACPI/FDT 双路径。
+`platforms/common/somehal` 是位于 `someboot` 与 `axplat-dyn` 之间的多架构运行时 HAL。其设计目标是提供统一的 `PlatOp` 契约，覆盖 AArch64 / LoongArch64 / RISC-V / x86_64，并支持 GICv2/v3 运行时识别、rdrive 设备发现和 ACPI/FDT 双路径。
 
 ## crate 概览
 
 `#![no_std]` + `#![cfg_attr(not(test), no_main)]` + `#![feature(used_with_arg)]`。`no_main` 是因为 `somehal` 本身不导出 Rust 入口，而是通过 `someboot::entry` 宏注入。
 
-`platforms/somehal/src/lib.rs` 的模块组织：
+`platforms/common/somehal/src/lib.rs` 的部分模块和导出如下。
 
 ```rust
 mod boot_console;
@@ -27,40 +27,46 @@ pub mod setup;
 #[cfg(target_arch = "...")]
 pub mod arch; // 按目标架构条件编译
 
-pub use boot_console::{ConsoleDeviceIdError, device_id as console_device_id};
+pub use boot_console::{ConsoleDeviceIdError, ConsoleSelection, device_id as console_device_id};
 pub use page_table_generic::{PagingError, PagingResult};
 pub use platform::platform_name;
 pub use setup::KernelOp;
-pub use someboot::{
-    bootargs, console, entry, fdt_addr, fdt_addr_phys, mem, power,
-    rsdp_addr_phys, smp, timer,
-};
+pub use someboot::{bootargs, entry, fdt_addr, fdt_addr_phys, mem, rsdp_addr_phys, smp};
 pub use somehal_macros::somehal_secondary_entry as secondary_entry;
 
 pub fn init(kernel: &'static dyn KernelOp) {
     setup::set_kernel_op(kernel);
 }
-
-pub fn post_paging() {
-    someboot::post_allocator();
-    driver::rdrive_setup();
-}
 ```
 
-默认 secondary entry 是个 spin loop：
+主核入口宏先构造逐核数据、接收早期控制台并安装 `KernelOp`。平台绑定主核后，
+在本地 IRQ 屏蔽时调用 `initialize_boot_resources()` 接收资源池和 initramfs，
+再进行内存接管。主核安装运行时页表后，`post_paging()` 核对
+`current_cpu_idx() == Some(0)` 和 IRQ 屏蔽状态，补齐次核启动记录并初始化
+`rdrive`。[平台初始化接口](https://github.com/rcore-os/tgoskits/blob/dev/platforms/somehal/src/lib.rs) ·
+[动态平台入口](https://github.com/rcore-os/tgoskits/blob/dev/platforms/axplat-dyn/src/boot.rs)
+
+默认次核回调接收 `PerCpuMeta`，使用 C ABI，进入后停驻当前 CPU。
 
 ```rust
 #[unsafe(no_mangle)]
-pub fn __somehal_secondary_default() -> ! { loop { core::hint::spin_loop(); } }
+pub extern "C" fn __somehal_secondary_default(_meta: &smp::PerCpuMeta) {
+    loop {
+        core::hint::spin_loop();
+    }
+}
 ```
 
-真正的 secondary 入口在 `someboot::secondary_entry` 装饰的函数里完成页表切换、`arch::Plat::secondary_init{,_intc,_systick}`，再跳到内核侧 `__somehal_secondary`。
+`someboot::secondary_entry` 声明平台回调。somehal 等待主核放行后绑定逐核区域、
+切换运行时页表并初始化本核中断，再调用内核侧 `__somehal_secondary`。
+两个导出的回调都使用 `unsafe extern "C" fn(&smp::PerCpuMeta)`，回调返回后由 someboot 停驻次核。
 
 ## 公共 re-export 与入口函数
 
 | 来源 | 导出 |
 | --- | --- |
-| `someboot` | `bootargs`、`console`、`entry`、`fdt_addr(_phys)`、`mem`、`power`、`rsdp_addr_phys`、`smp`、`timer` |
+| `someboot` | `bootargs`、`entry`、`fdt_addr(_phys)`、`mem`、`rsdp_addr_phys`、`smp` |
+| `somehal` | `console`、`power`、`timer`、`boot_resources` |
 | `somehal-macros` | `somehal_secondary_entry` → 别名 `secondary_entry` |
 | `page-table-generic` | `PagingError`、`PagingResult` |
 | `setup` | `KernelOp` trait，以及 `MmioOp`/`MmioAddr`/`MmioRaw`/`MapError`（re-export 自 `mmio-api`） |
@@ -71,12 +77,17 @@ pub fn __somehal_secondary_default() -> ! { loop { core::hint::spin_loop(); } }
 
 ## setup.rs — `KernelOp` 契约
 
-`platforms/somehal/src/setup.rs`：
+`platforms/common/somehal/src/setup.rs`：
 
 ```rust
 pub use mmio_api::{MapError, MmioAddr, MmioOp, MmioRaw};
 
 pub trait KernelOp: MmioOp {
+    fn bind_current_cpu(&self, cpu_index: CpuIndex) -> Result<(), CpuBindError> {
+        let _ = cpu_index;
+        Err(CpuBindError::Unsupported)
+    }
+
     fn current_cpu_idx(&self) -> Option<usize> { None }
 }
 ```
@@ -88,7 +99,7 @@ pub trait KernelOp: MmioOp {
 `rdrive_setup()` 是 somehal 的**唯一设备发现入口**，根据 `someboot` 暴露的事实选择 FDT 或 ACPI：
 
 ```rust
-// platforms/somehal/src/driver.rs（简化）
+// platforms/common/somehal/src/driver.rs（简化）
 pub fn rdrive_setup() {
     if let Some(addr) = someboot::fdt_addr() {
         rdrive::init(rdrive::Platform::Fdt {
@@ -106,13 +117,13 @@ pub fn rdrive_setup() {
 
 随后各架构模块用 `module_driver!`（来自 `rdrive`）注册 probe-time driver：
 
-- ARMv8 通用 timer：`compatible = "arm,armv8-timer"`，见 `platforms/somehal/src/arch/aarch64/systick.rs`。
-- x86 ACPI IOAPIC：`AcpiId { hid: "ACPIIOAP", ... }`，见 `platforms/somehal/src/arch/x86_64/mod.rs`。
+- ARMv8 通用 timer：`compatible = "arm,armv8-timer"`，见 `platforms/common/somehal/src/arch/aarch64/systick.rs`。
+- x86 ACPI IOAPIC：`AcpiId { hid: "ACPIIOAP", ... }`，见 `platforms/common/somehal/src/arch/x86_64/mod.rs`。
 - AArch64 GIC：通过 `arm_gic_driver` crate 注册，见下文。
 
 ## irq.rs — IRQ domain 注册表
 
-`platforms/somehal/src/irq.rs` 维护运行时 IRQ domain 表：
+`platforms/common/somehal/src/irq.rs` 维护运行时 IRQ domain 表：
 
 ```rust
 static IRQ_DOMAINS: Mutex<Vec<IrqDomain>> = Mutex::new(Vec::new());
@@ -143,7 +154,7 @@ pub struct IrqDomain {
 
 ### `PlatOp` 契约
 
-`platforms/somehal/src/common.rs` 是每个架构后端必须实现的契约：
+`platforms/common/somehal/src/common.rs` 是每个架构后端必须实现的契约：
 
 ```rust
 pub trait PlatOp {
@@ -174,24 +185,24 @@ pub trait PlatOp {
 
 ## irq_routing.rs — 架构无关 IRQ 工具
 
-`platforms/somehal/src/irq_routing.rs` 是与运行 arch 解耦的辅助逻辑（用 `cfg(any(test, target_arch = ...))` 控制），便于单元测试：
+`platforms/common/somehal/src/irq_routing.rs` 是与运行 arch 解耦的辅助逻辑（用 `cfg(any(test, target_arch = ...))` 控制），便于单元测试：
 
 - **LoongArch**：`classify_cpu_irq`、`cpu_local_hwirq_is_runtime_irq`、`AcpiControllerRoutes`（记录 `AcpiGsiRoute` ↔ `IrqId`，供 `controller_input` 反向查找）。
 - **RISC-V**：`RISCV_S_*_CAUSE` 常量、`classify_riscv_trap`、`riscv_cpu_local_hwirq_is_runtime_irq`、`riscv_cpu_local_irq_from_raw`、`riscv_local_irq_raw`、`riscv_plic_hwirq_from_source`、`riscv_resolve_controller_line`。
 
 ## boot_console.rs — 控制台解析
 
-`platforms/somehal/src/boot_console.rs` 的 `device_id()` 按以下顺序解析硬件 console：
+`platforms/common/somehal/src/boot_console.rs` 的 `device_id()` 按以下顺序解析硬件 console：
 
-1. **bootargs**：解析 `console=ttyS<n>`、`console=ttyAMA<n>`、`console=tty<n>`、`console=ttynull`。最后一个**硬件** serial 胜出；纯 tty 配置返回 `NoHardwareDevice`。
-2. **ACPI SPCR**：通过 `rdrive::acpi_spcr_console_device_id()`，仅 serial index 0。
+1. **bootargs**：解析 `console=ttyS<n>`、`console=ttyAMA<n>`、`console=tty<n>`、`console=ttynull`。只读取独立 `--` 之前的参数，最后一个硬件选择生效。`ttyS<n>` 保留编号，由运行时按注册表精确匹配；纯 tty 配置返回 `NoHardwareDevice`。
+2. **ACPI SPCR**：通过 `rdrive::acpi_spcr_console_device_id()`，未指定控制台时优先使用，显式 `ttyAMA0` 无别名时也可使用。
 3. **FDT stdout-path**：读 `/chosen/stdout-path` 或 `linux,stdout-path`，并解析 alias。
 
 该模块的测试用于验证控制台解析与选择规则；质量取决于能否识别选择错误，不以输入组合或用例数量衡量。
 
 ## 架构后端
 
-每个后端在 `platforms/somehal/src/arch/<arch>/mod.rs`（见 `platforms/somehal/src/arch`）定义 `pub struct Plat;` 并 `impl PlatOp for Plat`。
+每个后端在 `platforms/common/somehal/src/arch/<arch>/mod.rs`（见 `platforms/common/somehal/src/arch`）定义 `pub struct Plat;` 并 `impl PlatOp for Plat`。
 
 ### AArch64 (`arch/aarch64/mod.rs`)
 
@@ -228,7 +239,7 @@ pub trait PlatOp {
 
 ## build.rs
 
-`platforms/somehal/build.rs` 把 `link.ld` 拷贝到 `${OUT_DIR}/link.x`。`link.ld` 内 `INCLUDE "someboot.x"` 并提供 `__someboot_secondary` / `__somehal_secondary` 的默认回退实现。
+`platforms/common/somehal/build.rs` 把 `link.ld` 拷贝到 `${OUT_DIR}/link.x`。`link.ld` 内 `INCLUDE "someboot.x"` 并提供 `__someboot_secondary` / `__somehal_secondary` 的默认回退实现。
 
 ## 与上下游的契约
 

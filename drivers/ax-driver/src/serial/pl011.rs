@@ -1,6 +1,7 @@
 use alloc::format;
 
 use log::info;
+use rdif_serial::SerialAddress;
 use rdrive::{probe::OnProbeError, register::ProbeFdt};
 use some_serial::pl011;
 
@@ -31,16 +32,17 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let mmio_base = crate::mmio::iomap(base_reg.address as usize, mmio_size as usize)?;
     let clock_freq = prop_u32(info.node.as_node(), "clock-frequency").unwrap_or(24_000_000);
     let raw = pl011::Pl011::new(mmio_base, clock_freq);
-    let serial = erase_uart(raw);
+    let mut serial = erase_uart(raw);
+    serial.hardware.initial_baudrate = prop_u32(info.node.as_node(), "current-speed").unwrap_or(0);
     let base = serial.hardware.register_base;
-    let device_info = serial_device_info(&info, &base_reg);
+    let device_info = serial_device_info(&info);
 
     info!("PL011 serial@{base:#x} registered successfully");
     plat_dev.register(PlatformSerialDevice::new(
         serial,
         device_info.path,
         device_info.alias_index,
-        device_info.paddr,
+        SerialAddress::Mmio(base_reg.address as usize),
         device_info.irq,
     ));
     Ok(())

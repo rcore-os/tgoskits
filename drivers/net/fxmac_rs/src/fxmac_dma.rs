@@ -16,30 +16,49 @@ use dma_api::{CoherentArray, DeviceDma, DmaError};
 use crate::{fxmac::*, fxmac_const::*, fxmac_phy::*, utils::*};
 
 // fxmac_lwip_port.h
+/// Size in bytes of the DMA allocation holding receive buffer descriptors,
+/// using 64 bytes per receive slot.
 pub const FXMAX_RX_BDSPACE_LENGTH: usize = FXMAX_RX_PBUFS_LENGTH * 64; // 0x20000, default set 128KB
+/// Size in bytes of the DMA allocation holding transmit buffer descriptors,
+/// using 64 bytes per transmit slot.
 pub const FXMAX_TX_BDSPACE_LENGTH: usize = FXMAX_RX_PBUFS_LENGTH * 64; // 0x20000, default set 128KB
 
+/// Number of packet buffers and descriptors in the receive ring.
 pub const FXMAX_RX_PBUFS_LENGTH: usize = 128; // 128
+/// Number of packet buffers and descriptors in the transmit ring.
 pub const FXMAX_TX_PBUFS_LENGTH: usize = 128;
 
+/// Length of an Ethernet hardware MAC address in bytes.
 pub const FXMAX_MAX_HARDWARE_ADDRESS_LENGTH: usize = 6;
 
 // configuration
+/// Feature bit enabling jumbo-frame sizing and jumbo receive-length decoding.
 pub const FXMAC_LWIP_PORT_CONFIG_JUMBO: u32 = BIT(0);
+/// Feature bit enabling multicast destination-address hash filtering.
 pub const FXMAC_LWIP_PORT_CONFIG_MULTICAST_ADDRESS_FILITER: u32 = BIT(1); /* Allow multicast address filtering  */
+/// Feature bit enabling promiscuous reception of all frames.
 pub const FXMAC_LWIP_PORT_CONFIG_COPY_ALL_FRAMES: u32 = BIT(2); /* enable copy all frames */
+/// Feature bit enabling FCS stripping on received frames.
 pub const FXMAC_LWIP_PORT_CONFIG_CLOSE_FCS_CHECK: u32 = BIT(3); /* close fcs check */
+/// Feature bit enabling unicast destination-address hash filtering.
 pub const FXMAC_LWIP_PORT_CONFIG_UNICAST_ADDRESS_FILITER: u32 = BIT(5); /* Allow unicast address filtering  */
 
 // Phy
+/// PHY link speed of 10 megabits per second.
 pub const FXMAC_PHY_SPEED_10M: u32 = 10;
+/// PHY link speed of 100 megabits per second.
 pub const FXMAC_PHY_SPEED_100M: u32 = 100;
+/// PHY link speed of 1000 megabits per second.
 pub const FXMAC_PHY_SPEED_1000M: u32 = 1000;
+/// PHY link speed of 10 gigabits per second (10000 megabits per second).
 pub const FXMAC_PHY_SPEED_10G: u32 = 10000;
 
+/// Encoded PHY duplex mode for half-duplex operation.
 pub const FXMAC_PHY_HALF_DUPLEX: u32 = 0;
+/// Encoded PHY duplex mode for full-duplex operation.
 pub const FXMAC_PHY_FULL_DUPLEX: u32 = 1;
 
+/// Maximum receive-frame count retained from the vendor driver.
 pub const FXMAC_RECV_MAX_COUNT: u32 = 10;
 
 fn fxmac_rx_frame_len(feature: u32, status: u32) -> Option<usize> {
@@ -56,6 +75,7 @@ fn fxmac_rx_frame_len(feature: u32, status: u32) -> Option<usize> {
 }
 
 // frame queue
+/// Capacity of the legacy deferred packet queue, in entries.
 pub const PQ_QUEUE_SIZE: u32 = 4096;
 
 /// Transmit buffer descriptor status words offset
@@ -84,7 +104,9 @@ use crate::fxmac::{ULONG64_HI_MASK, ULONG64_LO_MASK};
 
 /// Byte alignment of BDs
 pub const BD_ALIGNMENT: u64 = FXMAC_DMABD_MINIMUM_ALIGNMENT * 2; // 128
+/// Minimum byte alignment required for buffer descriptors on the local bus.
 pub const FXMAC_DMABD_MINIMUM_ALIGNMENT: u64 = 64;
+/// Number of 32-bit words in one buffer descriptor.
 pub const FXMAC_BD_NUM_WORDS: usize = 4;
 
 /// DMA address width 64 bits:
@@ -95,15 +117,21 @@ pub const FXMAC_BD_NUM_WORDS: usize = 4;
 #[derive(Debug, Copy, Clone)]
 #[repr(C)]
 pub struct macb_dma_desc {
+    /// Low 32 bits of the DMA address for the packet buffer.
     pub addr: u32,
+    /// Control and status bits, including length, ownership, and wrap flags.
     pub ctrl: u32,
+    /// High 32 bits of the DMA address for the packet buffer.
     pub addrh: u32,
+    /// Reserved descriptor word; keep zero.
     pub resvd: u32,
 }
 
+/// One 64-bit-address buffer descriptor represented as four 32-bit words.
 pub type FXmacBd = [u32; FXMAC_BD_NUM_WORDS];
 
 // sizeof(uintptr)=8
+/// 64-bit integer representation of CPU and DMA addresses used by descriptor rings.
 pub type uintptr = u64;
 
 // Enable tail Register
@@ -114,25 +142,47 @@ pub const FXMAC_SEND: u32 = 1;
 /// receive direction
 pub const FXMAC_RECV: u32 = 2;
 
+/// Software ownership state of one coherent DMA buffer-descriptor ring.
+///
+/// Each descriptor belongs to exactly one stage: free, reserved (`pre`),
+/// hardware-owned (`hw`), or completed (`post`). The cursor pointers and
+/// counters advance together as descriptors move through those stages.
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct FXmacBdRing {
+    /// Device-visible DMA base address of the descriptor ring.
     pub phys_base_addr: uintptr,
+    /// CPU-visible address of the first descriptor in the ring.
     pub base_bd_addr: uintptr,
+    /// CPU-visible address of the last descriptor in the ring.
     pub high_bd_addr: uintptr,
+    /// Total byte span from `base_bd_addr` through the end of the last descriptor.
     pub length: u32,
+    /// DMA ring run state, initialized to the stopped state.
     pub run_state: u32,
+    /// Byte distance between consecutive descriptors.
     pub separation: u32,
+    /// Pointer to the first descriptor available for allocation.
     pub free_head: *mut FXmacBd,
+    /// Pointer to the first descriptor reserved but not yet published to hardware.
     pub pre_head: *mut FXmacBd,
+    /// Pointer to the oldest descriptor owned by hardware.
     pub hw_head: *mut FXmacBd,
+    /// Pointer one descriptor past the newest descriptor published to hardware.
     pub hw_tail: *mut FXmacBd,
+    /// Pointer to the oldest completed descriptor not yet freed by software.
     pub post_head: *mut FXmacBd,
+    /// Device-visible base address used to restart transmit descriptor processing.
     pub bda_restart: *mut FXmacBd,
+    /// Number of descriptors currently owned by hardware.
     pub hw_cnt: u32,
+    /// Number of descriptors reserved by software but not yet published.
     pub pre_cnt: u32,
+    /// Number of descriptors available for new allocations.
     pub free_cnt: u32,
+    /// Number of completed descriptors waiting to be freed.
     pub post_cnt: u32,
+    /// Total number of descriptors in the ring.
     pub all_cnt: u32,
 }
 
@@ -160,6 +210,10 @@ impl Default for FXmacBdRing {
     }
 }
 
+/// Coherent DMA storage owned by one FXMAC interface.
+///
+/// The allocation contains separate receive and transmit descriptor spaces
+/// plus one packet buffer for each descriptor in both rings.
 pub struct FXmacNetifBuffer {
     rx_bdspace: CoherentArray<u8>,
     tx_bdspace: CoherentArray<u8>,
@@ -168,6 +222,15 @@ pub struct FXmacNetifBuffer {
 }
 
 impl FXmacNetifBuffer {
+    /// Allocates all descriptor and packet-buffer storage for one interface.
+    ///
+    /// `frame_size` is the capacity in bytes of every receive and transmit
+    /// packet buffer. Descriptor arrays use the controller's 128-byte
+    /// alignment, while packet buffers use the receive-buffer alignment.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`DmaError`] if any coherent allocation fails.
     pub fn new(dma: &DeviceDma, frame_size: usize) -> Result<Self, DmaError> {
         let rx_bdspace =
             dma.coherent_array_zero_with_align(FXMAX_RX_BDSPACE_LENGTH, BD_ALIGNMENT as usize)?;
@@ -209,19 +272,45 @@ impl FXmacNetifBuffer {
     }
 }
 
+/// lwIP-style per-interface state bound to one FXMAC controller.
 pub struct FXmacLwipPort {
+    /// Coherent descriptor and packet-buffer storage for this interface.
     pub buffer: FXmacNetifBuffer,
     // configuration
+    /// Bitmask of `FXMAC_LWIP_PORT_CONFIG_*` feature flags.
     pub feature: u32,
+    /// Six-byte MAC address programmed into the controller.
     pub hwaddr: [u8; FXMAX_MAX_HARDWARE_ADDRESS_LENGTH],
     // Indicating how many receive interrupts have been triggered
+    /// Count of receive interrupts observed by the RX ISR.
     pub recv_flg: u32,
 }
 
+/// Reads one 32-bit descriptor word through a volatile memory access.
+///
+/// `offset` is a byte offset within the descriptor; `bd_ptr + offset` must be
+/// 4-byte aligned.
+///
+/// # Safety
+///
+/// The caller must ensure that `bd_ptr + offset` is a valid, mapped,
+/// 4-byte-aligned address for the duration of the read and that hardware is
+/// not concurrently modifying a word owned by software.
 pub fn fxmac_bd_read(bd_ptr: u64, offset: u32) -> u32 {
     trace!("fxmac_bd_read at {:#x}", bd_ptr + offset as u64);
     unsafe { ((bd_ptr + offset as u64) as *const u32).read_volatile() }
 }
+
+/// Writes one 32-bit descriptor word through a volatile memory access.
+///
+/// `offset` is a byte offset within the descriptor; `bd_ptr + offset` must be
+/// 4-byte aligned.
+///
+/// # Safety
+///
+/// The caller must ensure that `bd_ptr + offset` is a valid, mapped,
+/// 4-byte-aligned address for the duration of the write and that hardware
+/// does not concurrently access a word owned by software.
 pub fn fxmac_bd_write(bd_ptr: u64, offset: u32, data: u32) {
     debug!(
         "fxmac_bd_write {:#x} to {:#x}",
@@ -645,6 +734,18 @@ pub fn FXmacBdRingToHw(ring_ptr: &mut FXmacBdRing, num_bd: u32, bd_set_ptr: *mut
     0
 }
 
+/// Reclaims completed receive descriptors from the hardware ring.
+///
+/// Scans at most `bd_limit` descriptors starting at `ring_ptr.hw_head` until
+/// it encounters a descriptor whose NEW bit is clear. Only packets with an
+/// EOF-marked final descriptor are reclaimed; trailing partial packet
+/// descriptors remain owned by hardware. On success, writes the first
+/// reclaimed descriptor to `bd_set_ptr`, updates the ring counters, and
+/// returns the number of reclaimed descriptors. Returns zero and writes a null
+/// pointer when no complete packet is available.
+///
+/// The caller must inspect the reclaimed descriptors and return them with
+/// [`FXmacBdRingFree`] in the same order.
 pub fn FXmacBdRingFromHwRx(
     ring_ptr: &mut FXmacBdRing,
     bd_limit: usize,
@@ -1073,6 +1174,14 @@ pub fn FXmacRecvHandler(instance_p: &mut FXmac) -> Option<Vec<Vec<u8>>> {
     }
 }
 
+/// Replenishes the receive ring with every descriptor currently owned by
+/// software.
+///
+/// Each free descriptor is allocated, has its control word cleared, has its
+/// existing buffer DMA address restored with low status bits masked, and is
+/// published back to hardware. The final descriptor in the ring retains the
+/// wrap bit, and a data-sync barrier separates descriptor updates from
+/// hardware publication.
 pub fn SetupRxBds(instance_p: &mut FXmac) {
     let rxring: &mut FXmacBdRing = &mut instance_p.rx_bd_queue.bdring;
 
@@ -1166,6 +1275,11 @@ pub fn FXmacHandleDmaTxError(instance_p: &mut FXmac) {
     // FXmacStart(&instance_p->instance);
 }
 
+/// Recovers the transmit DMA path after a recoverable transmit error.
+///
+/// Disables the MAC transmitter, rebuilds the transmit descriptor ring with
+/// the used-bit template, and re-enables the transmitter. Receive queues and
+/// other controller state are left unchanged.
 pub fn FXmacHandleTxErrors(instance_p: &mut FXmac) {
     let mut netctrlreg: u32 =
         read_reg((instance_p.config.base_address + FXMAC_NWCTRL_OFFSET) as *const u32);
@@ -1256,6 +1370,11 @@ pub fn FXmacProcessSentBds(instance_p: &mut FXmac) {
     }
 }
 
+/// Clears pending transmit status bits and reclaims completed descriptors.
+///
+/// Reads the transmit status register, writes the captured value back to
+/// acknowledge it, and then releases every completed transmit descriptor
+/// through [`FXmacProcessSentBds`].
 pub fn FXmacSendHandler(instance: &mut FXmac) {
     debug!("-> FXmacSendHandler");
     // let txringptr: FXmacBdRing = instance.tx_bd_queue.bdring;
@@ -1272,6 +1391,12 @@ pub fn FXmacSendHandler(instance: &mut FXmac) {
     FXmacProcessSentBds(instance);
 }
 
+/// Refreshes cached link state for an SGMII controller.
+///
+/// Reads the PCS link-partner status register. A down indication sets the
+/// cached state to `FXMAC_LINKDOWN`; an up indication moves any state other
+/// than `FXMAC_LINKUP` to `FXMAC_NEGOTIATING`. Other PHY interface modes are
+/// left unchanged.
 pub fn FXmacLinkChange(instance: &mut FXmac) {
     debug!("-> FXmacLinkChange");
 
@@ -1330,6 +1455,10 @@ pub fn phy_link_detect(xmac_p: &mut FXmac, phy_addr: u32) -> u32 {
     0
 }
 
+/// Returns whether the PHY at `phy_addr` has completed auto-negotiation.
+///
+/// Reads the PHY status register and returns `1` when the auto-negotiation
+/// complete bit is set, or `0` otherwise.
 pub fn phy_autoneg_status(xmac_p: &mut FXmac, phy_addr: u32) -> u32 {
     let mut status: u16 = 0;
 
@@ -1391,6 +1520,11 @@ pub fn FXmacLwipPortTx(instance: &mut FXmac, pbuf: Vec<Vec<u8>>) -> i32 {
     }
 }
 
+/// Acknowledges one queued receive notification and re-enables interrupts.
+///
+/// When `recv_flg` is non-zero, decrements it and writes the controller's
+/// interrupt mask back to the interrupt-enable register. Performs no work
+/// when no receive notification is pending.
 pub fn ethernetif_input_to_recv_packets(instance_p: &mut FXmac) {
     if (instance_p.lwipport.recv_flg > 0) {
         info!(

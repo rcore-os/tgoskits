@@ -137,14 +137,17 @@ pub struct Cv181xMmio {
 }
 
 impl Cv181xMmio {
+    /// Creates a resource bundle from the SDHCI core and TOP/syscon mappings.
     pub const fn new(core: NonNull<u8>, syscon: NonNull<u8>) -> Self {
         Self { core, syscon }
     }
 
+    /// Returns the SDHCI core register mapping.
     pub const fn core(self) -> NonNull<u8> {
         self.core
     }
 
+    /// Returns the TOP/syscon mapping covering pinmux and power controls.
     pub const fn syscon(self) -> NonNull<u8> {
         self.syscon
     }
@@ -165,12 +168,19 @@ impl Cv181xMmio {
 /// Board/device policy for the CV181x SD-card controller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cv181xConfig {
+    /// SDHCI input clock frequency in hertz.
     pub src_frequency_hz: u32,
+    /// Minimum card clock frequency in hertz enforced by the controller.
     pub min_frequency_hz: u32,
+    /// Maximum card clock frequency in hertz enforced by the controller.
     pub max_frequency_hz: u32,
+    /// Widest data bus width supported by the board wiring.
     pub max_bus_width: BusWidth,
+    /// Disables 1.8 V signaling when the board supplies only 3.3 V.
     pub no_1v8: bool,
+    /// Routes the card-detect pin to a GPIO instead of the SDIO0 function.
     pub has_card_detect_gpio: bool,
+    /// Assigns the shared power-enable pin to the SDIO0 function.
     pub touch_power_enable_pin: bool,
 }
 
@@ -189,6 +199,7 @@ impl Default for Cv181xConfig {
 }
 
 impl Cv181xConfig {
+    /// Fills zero clock limits with defaults and ensures `max >= min`.
     pub fn normalized(mut self) -> Self {
         if self.src_frequency_hz == 0 {
             self.src_frequency_hz = DEFAULT_SRC_FREQUENCY_HZ;
