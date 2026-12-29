@@ -42,6 +42,11 @@ on:
       STARRY_WIFI_PASSWORD:
         required: false
 
+env:
+  # Upstream OpenSBI firmware shipped with QEMU v8.2.2 for the riscv32 virt
+  # machine. Keep in sync with the download URL below.
+  OPENSBI_RISCV32_SHA256: 997c7e351c9b3b361f4cfb0b8fa4bef2011005f3a30b8eb9b3cca91da8a2625a
+
 jobs:
   run:
     name: ${{ matrix.name }}
@@ -152,21 +157,36 @@ jobs:
           node-version: ${{ matrix.node_version }}
 
       - name: Bootstrap riscv32 QEMU
-        if: matrix.require_qemu_riscv32 && matrix.container_image != '' && !steps.image.outputs.ref
+        # Runs in the job container only; same-run images bootstrap inside docker run.
+        if: matrix.require_qemu_riscv32 && matrix.container_image != '' && fromJSON(inputs.images).refs[matrix.container_image]
         run: |
           set -euo pipefail
           if ! command -v qemu-system-riscv32 >/dev/null 2>&1; then
             apt-get update
             apt-get install -y --no-install-recommends qemu-system-misc
-            command -v qemu-system-riscv32
           fi
+          command -v qemu-system-riscv32 >/dev/null 2>&1 || {
+            echo "::error::qemu-system-riscv32 is missing after package bootstrap" >&2
+            exit 1
+          }
           firmware_dir="${QEMU_BIOS_DIR:-/usr/share/qemu}"
           firmware="${firmware_dir}/opensbi-riscv32-generic-fw_dynamic.bin"
           if [ ! -f "${firmware}" ]; then
             mkdir -p "${firmware_dir}"
+            download="${firmware}.download"
             curl --proto '=https' --tlsv1.2 -fsSL \
               https://raw.githubusercontent.com/qemu/qemu/v8.2.2/pc-bios/opensbi-riscv32-generic-fw_dynamic.bin \
-              -o "${firmware}"
+              -o "${download}"
+            if ! printf '%s  %s\n' "${OPENSBI_RISCV32_SHA256:?}" "${download}" | sha256sum --strict --check -; then
+              echo "::error::riscv32 OpenSBI firmware checksum mismatch" >&2
+              rm -f "${download}"
+              exit 1
+            fi
+            mv "${download}" "${firmware}"
+          fi
+          if [ ! -s "${firmware}" ]; then
+            echo "::error::riscv32 OpenSBI firmware is missing or empty: ${firmware}" >&2
+            exit 1
           fi
 
       - name: Run command
@@ -242,7 +262,7 @@ jobs:
               -v "$command_file:/run-check.sh:ro"
               -e GITHUB_WORKSPACE=/workspace -e RUNNER_TEMP=/tmp
               -e CI=true -e CARGO_TERM_COLOR -e SINCE_REF -e USE_XTASK_BIN -e STARRY_QEMU
-              -e MATRIX_REQUIRE_QEMU_RISCV32
+              -e MATRIX_REQUIRE_QEMU_RISCV32 -e OPENSBI_RISCV32_SHA256
               -e STARRY_APK_REGION -e STARRY_APK_MIRROR
               "$PREPARED_IMAGE" bash -e -o pipefail -c '
                 test "$TGOSKITS_PREBUILT_CONTAINER" = 1
@@ -251,13 +271,29 @@ jobs:
                   if ! command -v qemu-system-riscv32 >/dev/null 2>&1; then
                     apt-get update
                     apt-get install -y --no-install-recommends qemu-system-misc
-                    command -v qemu-system-riscv32
                   fi
+                  command -v qemu-system-riscv32 >/dev/null 2>&1 || {
+                    echo "::error::qemu-system-riscv32 is missing after package bootstrap" >&2
+                    exit 1
+                  }
                   firmware_dir="${QEMU_BIOS_DIR:-/usr/share/qemu}"
                   firmware="${firmware_dir}/opensbi-riscv32-generic-fw_dynamic.bin"
                   if [ ! -f "${firmware}" ]; then
                     mkdir -p "${firmware_dir}"
-                    curl --proto "=https" --tlsv1.2 -fsSL                       https://raw.githubusercontent.com/qemu/qemu/v8.2.2/pc-bios/opensbi-riscv32-generic-fw_dynamic.bin                       -o "${firmware}"
+                    download="${firmware}.download"
+                    curl --proto "=https" --tlsv1.2 -fsSL \
+                      https://raw.githubusercontent.com/qemu/qemu/v8.2.2/pc-bios/opensbi-riscv32-generic-fw_dynamic.bin \
+                      -o "${download}"
+                    if ! printf "%s  %s\n" "${OPENSBI_RISCV32_SHA256:?}" "${download}" | sha256sum --strict --check -; then
+                      echo "::error::riscv32 OpenSBI firmware checksum mismatch" >&2
+                      rm -f "${download}"
+                      exit 1
+                    fi
+                    mv "${download}" "${firmware}"
+                  fi
+                  if [ ! -s "${firmware}" ]; then
+                    echo "::error::riscv32 OpenSBI firmware is missing or empty: ${firmware}" >&2
+                    exit 1
                   fi
                 fi
                 source /run-check.sh')

@@ -478,6 +478,30 @@ command = "cargo xtask clippy --all"
         self.assertEqual(riscv32[0]["container_image"], "base")
         self.assertTrue(plan["arceos_required"])
 
+    def test_riscv32_helloworld_change_selects_riscv32_qemu_check(self) -> None:
+        path = "apps/arceos/helloworld/qemu-riscv32.toml"
+        context = ci_plan.replace(
+            self.upstream,
+            impact=ci_plan.CiImpact(
+                full=False,
+                reason="fixture",
+                changed_paths=(path,),
+                changed_packages=("arceos-helloworld",),
+                affected_packages=("arceos-helloworld",),
+            ),
+        )
+        plan = ci_plan.build_main_plan(context)
+        rows = self.assert_unique_ids(main_test_rows(plan))
+        row = rows["test-arceos-riscv32-qemu"]
+        self.assertEqual(
+            row["command"],
+            "cargo xtask arceos test qemu --arch riscv32 --test-group rust\n"
+            "cargo xtask arceos qemu --preset qemu-riscv32 --arch riscv32 "
+            "--qemu-config apps/arceos/helloworld/qemu-riscv32.toml",
+        )
+        self.assertTrue(row["require_qemu_riscv32"])
+        self.assertEqual(row["container_image"], "base")
+
     def test_pull_request_crate_impact_selects_every_check_for_matching_os(
         self,
     ) -> None:
