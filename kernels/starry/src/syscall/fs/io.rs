@@ -789,7 +789,6 @@ impl SendFileSource<'_> {
         &mut self,
         current: &UserTaskRef,
         dst: &mut SendFileDestination,
-        mode: &TransferMode,
         buf: &mut [u8],
     ) -> StarryResult<(usize, usize)> {
         let read = match self {
@@ -826,11 +825,7 @@ impl SendFileSource<'_> {
             }
             Self::Offset { file, position, .. } => {
                 file.wait_device_readable(current)?;
-                if matches!(mode, TransferMode::Sendfile) {
-                    file.inner().read_for_io(&mut *buf, **position)?
-                } else {
-                    file.inner().read_at(&mut *buf, **position)?
-                }
+                file.inner().read_for_io(&mut *buf, **position)?
             }
         };
         if read == 0 {
@@ -901,7 +896,7 @@ fn do_send(
         }
         let to_read = buf.len().min(remaining);
         let (bytes_read, bytes_written) =
-            match src.transfer_chunk(current, &mut dst, &mode, &mut buf[..to_read]) {
+            match src.transfer_chunk(current, &mut dst, &mut buf[..to_read]) {
                 Ok((0, _)) => break,
                 Ok(progress) => progress,
                 // sendfile reports the accepted prefix even if a later chunk fails.
@@ -1053,7 +1048,10 @@ pub fn sys_copy_file_range(
         return Err(StarryError::InvalidInput);
     }
 
-    if file_out.inner().access(FileFlags::APPEND).is_ok() {
+    if file_in.inner().access(FileFlags::READ).is_err()
+        || file_out.inner().access(FileFlags::WRITE).is_err()
+        || file_out.inner().access(FileFlags::APPEND).is_ok()
+    {
         return Err(StarryError::BadFileDescriptor);
     }
 
@@ -1086,6 +1084,9 @@ pub fn sys_copy_file_range(
             return Err(StarryError::InvalidInput);
         }
     }
+
+    let size_in = file_in.inner().backend()?.len()?;
+    let len = len.min(size_in.saturating_sub(pos_in).min(usize::MAX as u64) as usize);
 
     let src: SendFileSource = if !off_in.is_null() {
         SendFileSource::Offset {

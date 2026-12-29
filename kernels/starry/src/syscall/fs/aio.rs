@@ -761,7 +761,7 @@ fn execute_read(
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
     let mut data = vec![0; dst.len];
-    let read = file.inner().read_at(&mut data[..], offset)?;
+    let read = file.inner().read_for_io(&mut data[..], offset)?;
     write_user_segments(&context.aspace, dst, &data[..read])?;
     Ok(read as isize)
 }

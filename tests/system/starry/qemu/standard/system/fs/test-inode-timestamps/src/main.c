@@ -670,6 +670,42 @@ static void check_final_close(const char *path, int sync_file, int duplicate)
 	CHECK_CLEANUP(unlink(path) == 0, "unlink close target");
 }
 
+enum { AIO_CMD_PREAD = 0, AIO_CMD_PREADV = 7 };
+struct aio_event_abi { uint64_t data, obj; int64_t res, res2; };
+struct aio_iocb_abi {
+	uint64_t aio_data, aio_key_flags;
+	uint16_t aio_lio_opcode;
+	int16_t aio_reqprio;
+	uint32_t aio_fildes;
+	uint64_t aio_buf, aio_nbytes;
+	int64_t aio_offset;
+	uint64_t aio_reserved2;
+	uint32_t aio_flags, aio_resfd;
+};
+_Static_assert(sizeof(off_t) == 8, "off_t size");
+_Static_assert(sizeof(struct aio_event_abi) == 32, "io_event size");
+_Static_assert(sizeof(struct aio_iocb_abi) == 64, "iocb size");
+
+static void check_aio_read_atime(unsigned long ctx, int fd, const char *path,
+				 uint16_t op, uint64_t buf, uint64_t nbytes,
+				 int expect_advance, const char *msg)
+{
+	struct aio_iocb_abi cb = { .aio_lio_opcode = op, .aio_fildes = (uint32_t)fd,
+				   .aio_buf = buf, .aio_nbytes = nbytes };
+	struct aio_iocb_abi *cbs[1] = { &cb };
+	struct aio_event_abi ev = { 0 };
+	struct timespec timeout = { .tv_sec = 5, .tv_nsec = 0 };
+	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before aio read");
+	long sub = syscall(SYS_io_submit, ctx, 1L, cbs);
+	CHECK_RET(sub, 1, "io_submit read");
+	if (sub == 1) {
+		CHECK_RET(syscall(SYS_io_getevents, ctx, 1L, 1L, &ev, &timeout), 1, "io_getevents read");
+		CHECK_RET(ev.res, (long)nbytes, "aio read result");
+	}
+	struct timespec got = fd_status(fd).st_atim;
+	CHECK(expect_advance ? timespec_gt(got, fixed[0]) : timespec_eq(got, fixed[0]), msg);
+}
+
 static void check_write_mode(int fd, mode_t mode, gid_t gid, mode_t expected)
 {
 	CHECK_RET(fchmod(fd, mode), 0, "set write mode");
@@ -720,6 +756,61 @@ static void test_write_metadata(const char *name, const char *dir)
 	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before preadv");
 	CHECK_RET(syscall(SYS_preadv, fd, &iov, 1, 0, 0), 1, "preadv after write");
 	CHECK(timespec_gt(fd_status(fd).st_atim, fixed[0]), "preadv did not publish atime");
+	int pfd[2] = { -1, -1 };
+	CHECK_RET(pipe(pfd), 0, "pipe for splice");
+	if (pfd[0] >= 0) {
+		off_t off_in = 0;
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before splice");
+		long sr = splice(fd, &off_in, pfd[1], NULL, 1, 0);
+		CHECK_RET(sr, 1, "splice from offset");
+		if (sr == 1)
+			CHECK_RET(read(pfd[0], &byte, 1), 1, "drain spliced byte");
+		CHECK(timespec_gt(fd_status(fd).st_atim, fixed[0]), "splice did not publish atime");
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before zero splice");
+		CHECK_RET(splice(fd, &off_in, pfd[1], NULL, 0, 0), 0, "zero splice from offset");
+		CHECK(timespec_eq(fd_status(fd).st_atim, fixed[0]), "zero splice changed atime");
+		int c0 = close(pfd[0]), c1 = close(pfd[1]);
+		CHECK_CLEANUP(c0 == 0 && c1 == 0, "close splice pipe");
+	}
+	char dst_path[272];
+	int cn = snprintf(dst_path, sizeof(dst_path), "%s.copy", path);
+	CHECK(cn > 0 && (size_t)cn < sizeof(dst_path), "format copy target");
+	sys_unlink_ignore(dst_path);
+	int dst_fd = (int)syscall(SYS_openat, AT_FDCWD, dst_path, O_CREAT | O_EXCL | O_RDWR, 0644);
+	CHECK(dst_fd >= 0, "open copy target");
+	if (dst_fd >= 0) {
+		off_t off_in = 0, off_out = 0;
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before copy_file_range");
+		CHECK_RET(syscall(SYS_copy_file_range, fd, &off_in, dst_fd, &off_out, 1UL, 0U), 1, "copy_file_range");
+		CHECK(timespec_gt(fd_status(fd).st_atim, fixed[0]), "copy_file_range did not publish atime");
+		CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before eof copy_file_range");
+		CHECK_RET(syscall(SYS_copy_file_range, fd, &off_in, dst_fd, &off_out, 1UL, 0U), 0, "eof copy_file_range");
+		CHECK(timespec_eq(fd_status(fd).st_atim, fixed[0]), "eof copy_file_range changed atime");
+		int ro_fd = (int)syscall(SYS_openat, AT_FDCWD, dst_path, O_RDONLY, 0);
+		CHECK(ro_fd >= 0, "open readonly copy target");
+		if (ro_fd >= 0) {
+			off_in = 0;
+			CHECK_ERR(syscall(SYS_copy_file_range, fd, &off_in, ro_fd, &off_out, 1UL, 0U),
+				  EBADF, "readonly target copy_file_range");
+			CHECK(timespec_eq(fd_status(fd).st_atim, fixed[0]), "failed copy_file_range changed atime");
+			CHECK_CLEANUP(close(ro_fd) == 0, "close readonly copy target");
+		}
+		int cd = close(dst_fd), ud = unlink(dst_path);
+		CHECK_CLEANUP(cd == 0 && ud == 0, "cleanup copy target");
+	}
+	unsigned long aio_ctx = 0;
+	CHECK_RET(syscall(SYS_io_setup, 1, &aio_ctx), 0, "io_setup");
+	if (aio_ctx != 0) {
+		struct statfs sfs = { 0 };
+		check_aio_read_atime(aio_ctx, fd, path, AIO_CMD_PREAD, (uintptr_t)&byte, 1, 1,
+				     "aio pread did not publish atime");
+		if (fstatfs(fd, &sfs) == 0 && (unsigned long)sfs.f_type == EXT4_SUPER_MAGIC_VAL)
+			check_aio_read_atime(aio_ctx, fd, path, AIO_CMD_PREAD, (uintptr_t)&byte, 0, 0,
+					     "zero aio pread changed atime");
+		check_aio_read_atime(aio_ctx, fd, path, AIO_CMD_PREADV, (uintptr_t)&iov, 1, 1,
+				     "aio preadv did not publish atime");
+		CHECK_CLEANUP(syscall(SYS_io_destroy, aio_ctx) == 0, "io_destroy");
+	}
 
 	CHECK_RET(fchmod(fd, 0644), 0, "ordinary mode");
 	CHECK_RET(utimensat(AT_FDCWD, path, fixed, 0), 0, "reset before pwrite");
@@ -756,7 +847,8 @@ static void test_write_metadata(const char *name, const char *dir)
 	struct stat after = { 0 };
 	CHECK_RET(stat(path, &after), 0, "stat after msync and close");
 	CHECK((after.st_mode & 07777) == 06755, "shared store changed mode");
-	CHECK(timespec_eq(after.st_mtim, written.st_mtim) &&
+	CHECK(timespec_eq(after.st_atim, fixed[0]) &&
+		      timespec_eq(after.st_mtim, written.st_mtim) &&
 		      timespec_eq(after.st_ctim, written.st_ctim), "shared times replayed");
 	CHECK_CLEANUP(unlink(path) == 0, "unlink write target");
 	TEST_DONE();
