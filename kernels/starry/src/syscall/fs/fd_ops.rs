@@ -11,12 +11,12 @@ use bitflags::bitflags;
 use linux_raw_sys::general::*;
 
 use crate::{
-    StarryError, StarryResult,
+    Errno, StarryError, StarryResult,
     device::{DeviceOpen, DeviceOpenAction, driver_at},
     file::{
         AnonymousPipePath, Directory, File, FileDescriptor, FileLike, Kstat, MountTableFile,
         MountTableSource, NsFd, Pipe, add_file_like, close_file_like, close_installed_range,
-        current_fd_table, dup_at, get_file_like, insert_in_range, memfd::Memfd,
+        current_fd_table, dup_at, event::EventFd, get_file_like, insert_in_range, memfd::Memfd,
         prepare_private_file_table, replace_current_file_table, retire_file_table_scope,
         set_cloexec_range, with_fs_snapshot,
     },
@@ -165,7 +165,11 @@ fn install_open_file(file: Arc<dyn FileLike>, flags: u32) -> StarryResult<i32> {
 enum OpaquePath {
     Pipe(AnonymousPipePath),
     Namespace(Arc<NsFd>),
-    Metadata { path: String, stat: Kstat },
+    Metadata {
+        path: String,
+        stat: Kstat,
+        reopen_error: Errno,
+    },
 }
 
 impl OpaquePath {
@@ -185,9 +189,11 @@ impl OpaquePath {
                         } else {
                             // Do not keep the source open description alive, for
                             // example a socket whose peer expects EOF on close.
+                            let stat = file.stat()?;
                             Self::Metadata {
                                 path: file.path().into_owned(),
-                                stat: file.stat()?,
+                                reopen_error: opaque_reopen_error(file.as_ref(), &stat),
+                                stat,
                             }
                         }
                     }
@@ -201,7 +207,7 @@ impl OpaquePath {
         match self {
             Self::Pipe(pipe) => reopen_proc_pipe(current, pipe, flags),
             Self::Namespace(ns) => open_namespace(ns.clone(), flags),
-            Self::Metadata { stat, .. } => unsupported_opaque_open(*stat),
+            Self::Metadata { reopen_error, .. } => Err((*reopen_error).into()),
         }
     }
 }
@@ -273,19 +279,20 @@ fn open_proc_target(
                 } else if let Some(path) = file.downcast_ref::<OpaquePath>() {
                     path.reopen(current, flags)
                 } else {
-                    unsupported_opaque_open(file.stat()?)
+                    Err(opaque_reopen_error(file.as_ref(), &file.stat()?).into())
                 }
             }
         },
     }
 }
 
-fn unsupported_opaque_open(stat: Kstat) -> StarryResult<i32> {
-    Err(if stat.mode & S_IFMT == S_IFSOCK {
-        StarryError::NoSuchDeviceOrAddress
+// An eventfd uses an anonymous inode without a file open operation.
+fn opaque_reopen_error(file: &dyn FileLike, stat: &Kstat) -> Errno {
+    if stat.mode & S_IFMT == S_IFSOCK || file.downcast_ref::<EventFd>().is_some() {
+        Errno::ENXIO
     } else {
-        StarryError::OperationNotSupported
-    })
+        Errno::EOPNOTSUPP
+    }
 }
 
 fn open_namespace(ns: Arc<NsFd>, flags: u32) -> StarryResult<i32> {
