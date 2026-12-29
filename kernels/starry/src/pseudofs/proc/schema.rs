@@ -45,6 +45,7 @@ pub(super) enum ThreadEntry {
     Cgroup,
     Ns,
     Syscall,
+    Net,
 }
 
 impl ThreadEntry {
@@ -55,6 +56,7 @@ impl ThreadEntry {
             Self::Comm | Self::OomScoreAdj | Self::UidMap | Self::GidMap | Self::Setgroups => 0o644,
             Self::Fd | Self::Fdinfo => 0o500,
             Self::Ns => 0o511,
+            Self::Net => 0o555,
             Self::Exe | Self::Root | Self::Cwd => 0o777,
             Self::Stat
             | Self::Statm
@@ -90,4 +92,23 @@ pub(super) enum NamespaceEntry {
     Net,
     User,
     Cgroup,
+}
+
+/// Network reports available under each task directory.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    strum::EnumIter,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum NetEntry {
+    Arp,
+    Dev,
+    Snmp,
 }

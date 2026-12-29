@@ -170,7 +170,7 @@ impl<H: X86HostOps, M: ControlMemory> SvmVcpu<H, M> {
             injecting_event: None,
             reinjection_event: None,
             guest_gif: true,
-            vlapic: EmulatedLocalApic::<H>::new(config.runtime, vm_id, vcpu_id),
+            vlapic: EmulatedLocalApic::<H>::try_new(config.runtime, vm_id, vcpu_id)?,
         };
         info!(
             "[HV] created SvmVcpu(vmcb: {:#x})",

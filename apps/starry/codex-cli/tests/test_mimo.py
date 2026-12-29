@@ -69,7 +69,13 @@ class GuestTest(unittest.TestCase):
 
 class RelayTest(unittest.TestCase):
     def setUp(self):
-        self.session = Session('fixture', MODELS[0], ['exec'], prompt=b"single ' quote\n$HOME")
+        self.session = None
+        stub = patch('http.client.HTTPSConnection')
+        self.upstream = stub.start()
+        self.addCleanup(stub.stop)
+
+    def start_relay(self, modes, **options):
+        self.session = Session('fixture', MODELS[0], modes, **options)
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), self.session.handler())
         self.port = server.server_port
         self.addCleanup(server.server_close)
@@ -77,11 +83,10 @@ class RelayTest(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
-        stub = patch('http.client.HTTPSConnection')
-        self.upstream = stub.start()
-        self.addCleanup(stub.stop)
 
     def request(self, path='/exec/responses', body=None, method='POST'):
+        if self.session is None:
+            self.start_relay(['exec'], prompt=b"single ' quote\n$HOME")
         client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
         try:
             if body is None and method == 'POST':
@@ -118,14 +123,42 @@ class RelayTest(unittest.TestCase):
         self.assertIn('response.completed', self.session.error)
         self.assertEqual(self.session.stats['completed'], 0)
 
+    def test_chat_rate_limit_recovery(self):
+        def respond(status, event=None):
+            data = b'data: ' + json.dumps({'type': event, 'response': {}}).encode() + b'\n\n'
+            response = io.BytesIO(data)
+            response.status = status
+            self.upstream.return_value.getresponse.return_value = response
+            self.assertEqual(self.request('/chat/responses')[0], status)
+
+        self.start_relay(['chat'])
+        respond(429)
+        self.assertIn('429', self.session.error)
+        respond(200, 'response.completed')
+        self.assertIsNone(self.session.error)
+        respond(429)
+        self.assertIn('429', self.session.error)
+        respond(200, 'response.created')
+        self.assertIn('response.completed', self.session.error)
+
+        respond(429)
+        respond(200, 'response.completed')
+        self.assertIn('response.completed', self.session.error)
+
+        # The metered regression must account for every failed request.
+        self.start_relay(['task', 'chat'], limit=24)
+        respond(429)
+        respond(200, 'response.completed')
+        self.assertIn('429', self.session.error)
+
     def test_provider_errors(self):
-        for status in (302, 401, 403, 429):
+        for status, expected in ((302, 502), (401, 502), (403, 502), (429, 429)):
             with self.subTest(status=status):
                 response = io.BytesIO(b'private provider details')
                 response.status = status
                 self.upstream.return_value.getresponse.return_value = response
                 code, data = self.request()
-                self.assertEqual(code, 502)
+                self.assertEqual(code, expected)
                 self.assertNotIn(b'private provider details', data)
                 self.assertIn(str(status), self.session.error)
         self.upstream.return_value.getresponse.side_effect = TimeoutError()

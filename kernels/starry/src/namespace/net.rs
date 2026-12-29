@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::AtomicU64;
 
 use axfs_ng_vfs::WeakFilesystem;
@@ -15,28 +15,37 @@ pub static ROOT_NET_NS: ax_lazyinit::LazyLock<Arc<RawSpinLock<NetNamespace>>> =
 
 /// Network namespace identity shared through `NsProxy`.
 ///
-/// Sockets and sysfs retain a view of their creating namespace.
+/// Sockets, sysfs and proc network files retain a view of the selected namespace.
 /// Interface and routing control state remains owned by the global `ax_net`
 /// service and control objects.
 pub struct NetNamespace {
     pub ns_id: u64,
     user_namespace: UserNamespaceRef,
+    proc_owner: (u32, u32),
+    proc_identity: Arc<()>,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
 }
 
 impl NetNamespace {
     pub fn new_root() -> Self {
-        Self {
-            ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            user_namespace: ROOT_USER_NS.clone(),
-            sysfs: Arc::new(Mutex::new(None)),
-        }
+        Self::new(ROOT_USER_NS.clone())
     }
 
-    pub(crate) fn clone_ns(&self, user_namespace: UserNamespaceRef) -> Self {
+    pub(super) fn new(user_namespace: UserNamespaceRef) -> Self {
+        // Linux proc_net_ns_init fixes each ID when the network is created.
+        // A map installed later must not change even the first lookup.
+        let proc_owner = {
+            let user = user_namespace.lock_irqsave();
+            (
+                user.to_kernel_uid(0).unwrap_or(0),
+                user.to_kernel_gid(0).unwrap_or(0),
+            )
+        };
         Self {
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             user_namespace,
+            proc_owner,
+            proc_identity: Arc::new(()),
             sysfs: Arc::new(Mutex::new(None)),
         }
     }
@@ -66,6 +75,12 @@ impl NetNamespaceView {
         Self::new(namespaces.net_ns.clone())
     }
 
+    /// Keep a task's old open reports distinct from a later network's inodes.
+    pub(crate) fn proc_metadata(&self) -> (Arc<()>, (u32, u32)) {
+        let network = self.0.lock_irqsave();
+        (network.proc_identity.clone(), network.proc_owner)
+    }
+
     pub(crate) fn same_namespace(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -86,6 +101,21 @@ impl NetNamespaceView {
         ax_net::interfaces()
             .into_iter()
             .filter(|info| self.visible(info.id))
+    }
+
+    pub(crate) fn net_dev_stats(&self) -> Vec<ax_net::NetDevStats> {
+        let mut stats = ax_net::net_dev_stats();
+        stats.retain(|stat| self.visible(stat.interface_id));
+        stats
+    }
+
+    pub(crate) fn arp_entries(&self) -> Vec<ax_net::ArpEntry> {
+        // Non-root namespaces currently expose only loopback, which has no ARP.
+        if self.is_root() {
+            ax_net::arp_entries()
+        } else {
+            Vec::new()
+        }
     }
 
     pub(crate) fn interface_by_id(&self, id: ax_net::InterfaceId) -> Option<ax_net::InterfaceInfo> {

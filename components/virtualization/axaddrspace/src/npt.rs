@@ -105,3 +105,26 @@ impl ptg::TableMeta for NptPageTableMetadata {
     // guest exit. A host INVLPG cannot flush either EPT or NPT translations.
     fn flush(_vaddr: Option<ptg::VirtAddr>) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{DescriptorFlags, HostPhysAddr, MappingFlags, NptEntry, PageTableEntry};
+    use crate::guest_ram_flags;
+
+    #[test]
+    fn nested_guest_access_requires_user_even_for_read_only_ram() {
+        let frame = HostPhysAddr::from_usize(0x1000);
+        for writable in [false, true] {
+            let entry = NptEntry::new_page(frame, guest_ram_flags(writable), false);
+            let raw = entry.0.flags();
+            assert!(raw.contains(DescriptorFlags::PRESENT | DescriptorFlags::USER));
+            assert!(!raw.contains(DescriptorFlags::NO_EXECUTE));
+            assert_eq!(raw.contains(DescriptorFlags::WRITABLE), writable);
+            let access = entry.config(false);
+            assert!(
+                access.contains(MappingFlags::READ | MappingFlags::EXECUTE | MappingFlags::USER)
+            );
+            assert_eq!(access.contains(MappingFlags::WRITE), writable);
+        }
+    }
+}

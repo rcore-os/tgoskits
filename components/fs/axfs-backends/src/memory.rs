@@ -563,6 +563,25 @@ mod tests {
             assert_eq!(file.metadata().unwrap().nlink, 1);
             assert_eq!(file.metadata().unwrap().ctime, FileTime::from_secs(300));
 
+            // Keep handles to both directories so the displaced inode remains observable.
+            let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
+            let victim = root.create("target", CreateSpec::Directory, attr).unwrap();
+            let before = victim.metadata().unwrap();
+            TEST_CLOCK_SECS.store(350, Ordering::Release);
+            root.rename("alpha", &root, "beta").unwrap();
+            let renamed = file.metadata().unwrap();
+            assert_eq!(renamed.ctime, FileTime::from_secs(350));
+            assert_eq!(renamed.atime, after_raw.atime);
+            assert_eq!(renamed.mtime, after_raw.mtime);
+
+            root.rename("dir", &root, "target").unwrap();
+            for handle in [dir, victim] {
+                let after = handle.metadata().unwrap();
+                assert_eq!(after.ctime, FileTime::from_secs(350));
+                assert_eq!(after.mtime, before.mtime);
+                assert_eq!(after.atime, before.atime);
+            }
+
             let (fs, _) = MemoryFs::create(&VfsDomain::new(), MemoryKind::Ramfs, resident_file);
             let root = Mountpoint::new_root(&fs).root_location();
             let initial = root.metadata().unwrap();
