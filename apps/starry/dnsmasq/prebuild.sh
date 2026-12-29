@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prebuild.sh - stage dnsmasq and the tftp-hpa client into the StarryOS overlay.
+# prebuild.sh - stage dnsmasq and the tftp-hpa client into the Starry overlay.
 #
 # The packages are the exact files recorded in apk.lock. Each one is fetched from an Alpine
 # mirror and accepted only if its sha256 matches the lock, so a commit always tests the same
@@ -25,7 +25,7 @@ lock="$app_dir/apk.lock"
 DL="${DNSMASQ_DL_ROOT:-${STARRY_STAGING_ROOT:-$app_dir}/.cache/dnsmasq-dl}"
 ROOTFS_SIZE="${DNSMASQ_ROOTFS_SIZE:-1536M}"
 MIRRORS="${DNSMASQ_APK_MIRROR:-https://dl-cdn.alpinelinux.org/alpine} https://mirrors.tuna.tsinghua.edu.cn/alpine"
-# Alpine arch dir names match StarryOS arch names 1:1.
+# Alpine arch dir names match Starry arch names 1:1.
 case "$arch" in
     x86_64|aarch64|riscv64|loongarch64) ALPINE_ARCH="$arch" ;;
     *) echo "prebuild: unsupported arch: $arch" >&2; exit 1 ;;

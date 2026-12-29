@@ -117,10 +117,10 @@ extract_guest_artifacts() {
         /usr/local/opt/e2fsprogs/sbin/debugfs)"
 
     target="aarch64-unknown-none-softfloat"
-    stem="starryos-${target}"
+    stem="starry-${target}"
     elf="$artifact_out_dir/$stem"
     bin="$artifact_out_dir/$stem.bin"
-    guest_dir="/opt/starryos-selfbuild-artifacts"
+    guest_dir="/opt/starry-selfbuild-artifacts"
 
     mkdir -p "$artifact_out_dir"
     fsck_rootfs "$rootfs"
@@ -133,7 +133,7 @@ check_extracted_artifacts() {
 
     [[ "${ARTIFACT_EXTRACT:-1}" = "1" ]] || return 0
     target="aarch64-unknown-none-softfloat"
-    stem="starryos-${target}"
+    stem="starry-${target}"
     elf="$artifact_out_dir/$stem"
     bin="$artifact_out_dir/$stem.bin"
 

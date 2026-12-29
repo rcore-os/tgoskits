@@ -187,7 +187,7 @@ Rust 改动运行格式化、受影响包 Clippy 和提交后的增量标准库�
 AxVM 的既有 `axtest` feature 增加可选普通依赖 `axtest`，使作为普通依赖编译
 的库也能解析注册宏；未启用该 feature 的产品构建不引入测试运行器。
 
-独立的非发布测试包 `virtualization/test_crates/axvm-kernel-tests` 只负责真实
+独立的非发布测试包 `components/virtualization/test_crates/axvm-kernel-tests` 只负责真实
 内核的链接与执行。它通过普通 Cargo 依赖使用 AxVM，不包含生产源码，不公开
 私有测试入口，不添加启动符号桩。其 `harness=false` 的 `loongarch_iocsr`
 目标链接 `ax-runtime`、`ax-std`、AxVM，由一个 `#[axtest::tests]` 内联模块

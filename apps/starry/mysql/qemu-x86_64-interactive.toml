@@ -1,5 +1,5 @@
 timeout = 2400
-# StarryOS PIE images require the UEFI handoff; direct ELF loading requires a PVH note.
+# Starry PIE images require the UEFI handoff; direct ELF loading requires a PVH note.
 uefi = true
 to_bin = true
 fail_regex = [

@@ -71,7 +71,7 @@ __pycache__/
 .image.toml
 coverage/
 third_party/
-os/StarryOS-REF
+os/Starry-REF
 .DS_Store
 *.tmp
 *.swp

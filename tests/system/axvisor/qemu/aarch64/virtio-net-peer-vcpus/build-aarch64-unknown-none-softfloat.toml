@@ -1,0 +1,9 @@
+features = []
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = [
+    "platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/vcpus/arceos-multi-vcpu-vm1.toml",
+    "platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/vcpus/arceos-multi-vcpu-vm2.toml",
+    "platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/vcpus/arceos-multi-vcpu-vm3.toml",
+    "platforms/axplat-dyn/boards/qemu-aarch64/axvisor/guests/vcpus/arceos-multi-vcpu-vm4.toml",
+]

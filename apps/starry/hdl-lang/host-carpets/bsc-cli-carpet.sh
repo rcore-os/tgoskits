@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # bsc-cli-carpet.sh -- COMPREHENSIVE, doc-grounded carpet for the bsc (Bluespec
-# compiler) command-line interface, for the StarryOS #764 "bluesv" (Bluespec)
+# compiler) command-line interface, for the Starry #764 "bluesv" (Bluespec)
 # language delivery (industrial / production use).
 #
 # GROUND TRUTH: every flag enumerated by `bsc -help` (77 flags on the host

@@ -156,7 +156,7 @@ pub(super) fn execute(
     fs::create_dir_all(ws.runs())?;
     fs::create_dir(&dir)?;
     let elf = dir.join("kernel.elf");
-    fs::copy(target.join("x86_64-unknown-none/release/starryos"), &elf)?;
+    fs::copy(target.join("x86_64-unknown-none/release/starry"), &elf)?;
     let config = if terminal {
         let mut cfg = parse(&read(&snapshot.join("qemu.toml"))?)?;
         let args = cfg["args"].as_array_mut().context("缺少 QEMU 参数")?;

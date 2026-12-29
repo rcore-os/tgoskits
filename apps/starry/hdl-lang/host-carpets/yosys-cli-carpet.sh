@@ -1,7 +1,7 @@
 #!/bin/sh
 # =============================================================================
 # yosys-cli-carpet.sh -- INDUSTRIAL-GRADE doc-grounded CLI / REPL / subcommand
-# carpet for Yosys (Open SYnthesis Suite) for StarryOS #764 HDL delivery
+# carpet for Yosys (Open SYnthesis Suite) for Starry #764 HDL delivery
 # (list item:  yosys  <!-- + yosys-sta -->).
 #
 # Ground truth (item-by-item, verified on THIS host, NOT from memory):
@@ -96,7 +96,7 @@
 # Portable: tools overridable via $YOSYS / $IVERILOG / $VVP / $CXX ; all fixtures
 # live in a temp workdir; the yosys data dir / cells.lib / cxxrtl include dir are
 # auto-discovered via `yosys-config` (with fallbacks) so no host abs paths are
-# baked into the test logic -- it ports to on-target StarryOS.
+# baked into the test logic -- it ports to on-target Starry.
 # =============================================================================
 
 YOSYS="${YOSYS:-yosys}"

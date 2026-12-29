@@ -82,12 +82,12 @@ Terminated
 
 ## Code Pointers
 
-- `os/StarryOS/kernel/src/syscall/task/clone.rs`: `CloneArgs::do_clone`, vfork setup and parent wait.
-- `os/StarryOS/kernel/src/syscall/task/execve.rs`: `do_execve`, per-exec address-space creation, ELF load, and page-table switch.
-- `os/StarryOS/kernel/src/task/mod.rs`: `ProcessData::wait_vfork_done` / `notify_vfork_done`.
-- `components/axcpu/src/x86_64/uspace.rs`: x86 user context entry/exit and per-run FS/GS MSR handling.
-- `components/axcpu/src/x86_64/trap.S`: `enter_user` syscall/iret return path.
-- `components/axcpu/src/x86_64/context.rs`: task context switch and user page-table switch.
+- `kernels/starry/src/syscall/task/clone.rs`: `CloneArgs::do_clone`, vfork setup and parent wait.
+- `kernels/starry/src/syscall/task/execve.rs`: `do_execve`, per-exec address-space creation, ELF load, and page-table switch.
+- `kernels/starry/src/task/mod.rs`: `ProcessData::wait_vfork_done` / `notify_vfork_done`.
+- `components/arch/ax-cpu/src/x86_64/uspace.rs`: x86 user context entry/exit and per-run FS/GS MSR handling.
+- `components/arch/ax-cpu/src/x86_64/trap.S`: `enter_user` syscall/iret return path.
+- `components/arch/ax-cpu/src/x86_64/context.rs`: task context switch and user page-table switch.
 
 ## Suspicious Implementation Details
 
@@ -114,6 +114,6 @@ cargo xtask starry app qemu -t nginx --arch riscv64 --qemu-config apps/starry/ng
 ## Next Follow-up
 
 - The bottleneck appears before networking: inspect x86 short-lived process execution first.
-- Compare `execve` page-table switching costs on x86, especially CR3/TLB work in `components/axcpu/src/x86_64/context.rs` and address-space replacement in `do_execve`.
-- Inspect x86 user/kernel round-trip overhead in `components/axcpu/src/x86_64/uspace.rs` and `components/axcpu/src/x86_64/trap.S`.
+- Compare `execve` page-table switching costs on x86, especially CR3/TLB work in `components/arch/ax-cpu/src/x86_64/context.rs` and address-space replacement in `do_execve`.
+- Inspect x86 user/kernel round-trip overhead in `components/arch/ax-cpu/src/x86_64/uspace.rs` and `components/arch/ax-cpu/src/x86_64/trap.S`.
 - Inspect vfork/exec/wait wakeup latency in `CloneArgs::do_clone`, `ProcessData::wait_vfork_done`, `notify_vfork_done`, and `sys_waitpid`.

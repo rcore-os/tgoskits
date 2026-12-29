@@ -6,5 +6,5 @@ features = [
     "ax-driver/virtio-net",
     "ax-driver/virtio-gpu",
     "ax-driver/virtio-input",
-    "ax-runtime/display",
+    "graphics",
 ]
