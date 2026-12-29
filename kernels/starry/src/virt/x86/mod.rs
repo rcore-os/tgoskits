@@ -19,12 +19,14 @@ pub(crate) use self::{
 use super::{HostVm, Runner, UserRegion};
 use crate::{Errno, StarryResult, mm::MmPin, sync::Mutex};
 
+#[derive(Debug)]
 pub(crate) enum X86Exit {
     Window,
-    Unknown(u32),
+    Unknown(u64),
 }
 
 /// Capture the executing host CPU before the common layer releases the pin.
+#[derive(Debug)]
 pub(crate) struct EntryFailure {
     pub reason: u64,
     pub cpu: u32,
@@ -36,8 +38,16 @@ pub(crate) struct State {
     pub regs: KvmRegs,
     pub sregs: KvmSregs,
     pub model: Model,
-    pub ready: bool,
+    // Hardware interrupt shadow and pending exceptions only. Userspace can
+    // change IF between exits without executing another guest instruction.
+    unblocked: bool,
     delivered: bool,
+}
+
+impl State {
+    pub(crate) fn interrupts_enabled(&self) -> bool {
+        self.regs.rflags & 0x200 != 0
+    }
 }
 
 pub(crate) enum Vcpu {
@@ -114,7 +124,7 @@ impl Machine {
     }
 
     pub(crate) fn ready(&self, state: &State) -> bool {
-        state.ready && self.pending.lock().is_none()
+        state.interrupts_enabled() && state.unblocked && self.pending.lock().is_none()
     }
 
     pub(crate) fn begin<'a>(&'a self, pin: &'a MmPin) -> StarryResult<Session<'a>> {

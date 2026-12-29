@@ -185,7 +185,7 @@ impl Cpu {
                     area.payload(
                         abi::KVM_EXIT_UNKNOWN,
                         &abi::KvmExitHw {
-                            hardware_exit_reason: code.into(),
+                            hardware_exit_reason: code,
                         },
                     );
                     return Ok(());

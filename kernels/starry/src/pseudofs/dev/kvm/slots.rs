@@ -26,7 +26,7 @@ pub(super) struct Slots {
 impl Slots {
     pub(super) fn reserve_tss(&mut self, address: usize) -> StarryResult {
         let start = address as u64;
-        if start > u64::from(u32::MAX) - TSS_BYTES || !address.is_multiple_of(PAGE) {
+        if start > (1u64 << 32) - TSS_BYTES || !address.is_multiple_of(PAGE) {
             return Err(Errno::EINVAL.into());
         }
         if self

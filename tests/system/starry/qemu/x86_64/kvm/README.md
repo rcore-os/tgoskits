@@ -1,13 +1,24 @@
 # StarryOS x86_64 KVM 接口回归
 
-这里验证[设备入口与执行顺序](../../../../../../docs/design/starry-kvm-entry.md)。先检查没有 VMX 时的行为，再用同一份 C 程序对照 Linux 和 StarryOS。要启动完整内核，见 [nested-qemu](../../../../../../apps/starry/nested-qemu/README.md)。
+这里验证[设备入口与执行顺序](../../../../../../docs/design/starry-kvm-entry.md)。先检查没有硬件虚拟化支持时的行为，再用同一份 C 程序对照 Linux 和 StarryOS。要启动完整内核，见 [nested-qemu](../../../../../../apps/starry/nested-qemu/README.md)。
 
 ## 1. 普通开发环境
 
-默认构建关闭 `starry/kvm`。下面第一条命令专门启用此功能，同时让[外层 QEMU](qemu-x86_64.toml) 通过 TCG 隐藏 VMX。[探测程序](c/src/main.c) 必须在打开 `/dev/kvm` 时得到 `ENOENT` 才会输出 `KVM_NO_VMX_PASSED`。后面三条分别验证默认内存路径、仅启用宿主适配时的授权和执行生命周期、以及设备和 VMX 状态处理。三种配置均可在没有嵌套 VMX 的主机上运行。
+默认构建关闭 `starry/kvm`。普通开发机可以用 TCG 分别检查设备是否可见，以及不同功能组合下的内核行为。
+
+### 1.1 隐藏硬件能力
+
+这条命令启用 `starry/kvm`，同时让[外层 QEMU](qemu-x86_64.toml) 隐藏 VMX 和 SVM，避免 TCG 的 CPU 模型提供另一种虚拟化扩展。[探测程序](c/src/main.c) 必须在打开 `/dev/kvm` 时得到 `ENOENT`，才会输出原有的成功标记 `KVM_NO_VMX_PASSED`。
 
 ```sh
 cargo xtask starry test qemu --arch x86_64 -c qemu/x86_64/kvm
+```
+
+### 1.2 内核功能组合
+
+三条命令依次验证默认内存路径、启用宿主适配后的授权与执行生命周期，以及设备和 VMX 状态处理。它们都不要求宿主机开启嵌套虚拟化。
+
+```sh
 cargo xtask ktest qemu -p starry --arch x86_64
 cargo xtask ktest qemu -p starry --arch x86_64 --features virt
 cargo xtask ktest qemu -p starry --arch x86_64 --features kvm
@@ -26,7 +37,10 @@ bash tests/system/starry/qemu/x86_64/kvm-vmx/run.sh
 | 场景 | 观察点 |
 | --- | --- |
 | 设备和权限 | 检查版本、能力、描述符标志和 MSR 列表。降权或进入子用户命名空间后，继承系统 fd 也不能创建 VM |
-| 退出与恢复 | 端口输入只完成一次，中断在恢复后投递，非法 MSR 引发客户机异常。信号打断关闭中断的循环后还能继续执行 |
+| TSS 地址上界 | `check_guest` 确认三页预留区恰好止于 4 GiB 时可用，越界一页返回 `EINVAL` |
+| 退出与恢复 | 端口输入只完成一次，中断在恢复后投递。信号打断关闭中断的循环后还能继续执行 |
+| 异常投递 | `check_resume` 核对非法 MSR 触发的 `#GP` 和 `UD2` 触发的 `#UD`。后者必须从栈中读出故障地址 `0x120d`，在处理程序停机后得到 `RIP=0x1302` |
+| 中断状态 | `check_mmio` 在首次进入前通过共享页置位 IF 并立即退出。`check_mmio_fragments` 在两次写分片之间通过 `KVM_SET_REGS` 清除 IF。两次都核对 `if_flag` 和 `ready_for_interrupt_injection` |
 | 内存 | 两个 GPA 访问同一页，移动 slot 冲突保留原映射。再检查写时复制、运行中撤权、重映射和恢复 |
 | 并发与释放 | 同一 vCPU 上第二个运行者得到 `EBUSY`。两台 VM 各自输出 K、V，撤销第一台的访问权后第二台还能停机。关闭 fd 后仍能读已映射的运行页 |
 | 跨页 MMIO | 核对通用寄存器同步。错误掩码提前返回 `EINVAL`。跨页读取优先报告第二段，补全后才返回 `EINTR`，再次调用不重复写回 |

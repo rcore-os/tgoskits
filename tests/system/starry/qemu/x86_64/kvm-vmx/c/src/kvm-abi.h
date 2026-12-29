@@ -68,6 +68,7 @@ struct kvm_run {
 #define KVM_GET_VCPU_MMAP_SIZE _IO(0xae, 4)
 #define KVM_CREATE_VCPU _IO(0xae, 0x41)
 #define KVM_SET_USER_MEMORY_REGION _IOW(0xae, 0x46, struct kvm_userspace_memory_region)
+#define KVM_SET_TSS_ADDR _IO(0xae, 0x47)
 #define KVM_RUN _IO(0xae, 0x80)
 #define KVM_GET_REGS _IOR(0xae, 0x81, struct kvm_regs)
 #define KVM_SET_REGS _IOW(0xae, 0x82, struct kvm_regs)

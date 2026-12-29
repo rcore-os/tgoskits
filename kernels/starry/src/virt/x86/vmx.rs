@@ -169,7 +169,7 @@ impl Cpu {
             state: State {
                 model: super::model::Model::reset(),
                 delivered: false,
-                ready: false,
+                unblocked: true,
                 regs: Regs {
                     rip: 0xfff0,
                     rflags: 2,
@@ -210,13 +210,16 @@ impl Cpu {
         // Do not bind separately behind the shared session for GET_SREGS.
         // Make the stopped state self-contained before releasing the lease.
         if !matches!(result, Exit::FailEntry(_)) {
-            self.read_sregs()?;
+            self.read_stopped_state()?;
         }
         Ok(result)
     }
 
-    fn read_sregs(&mut self) -> StarryResult {
+    fn read_stopped_state(&mut self) -> StarryResult {
         let c = self.cpu.vmx_controls_mut().ok_or(StarryError::BadState)?;
+        // Exit handling may have queued a fault (e.g. a rejected RDMSR).
+        self.state.unblocked =
+            !self.pending_gp && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
         sync_segments(c, &mut self.state.sregs, false)?;
         self.state.sregs.gdt.base = c.read(N::GDTR_BASE).map_err(device_error)? as u64;
         self.state.sregs.gdt.limit = c.read(D::GDTR_LIMIT).map_err(device_error)? as u16;
@@ -259,7 +262,7 @@ impl Cpu {
             .map_err(device_error)?;
         const VALID: u32 = 1 << 31;
         const WINDOW: u32 = 1 << 2;
-        let ready = self.state.regs.rflags & 0x200 != 0
+        let ready = self.state.interrupts_enabled()
             && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
         // A fault belongs to the instruction at RIP and takes priority over a
         // queued IRQ. Do not consume the IRQ while delivering the exception.
@@ -353,8 +356,6 @@ impl Cpu {
                 != 0;
         self.state.delivered = inject.is_some() && !interrupted;
         self.pending_gp &= interrupted;
-        self.state.ready = r.rflags & 0x200 != 0
-            && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
         let next = r.rip.wrapping_add(u64::from(exit.exit_instruction_length));
         Ok(match exit.exit_reason {
             Ok(VmxExitReason::Cpuid) => {
@@ -427,8 +428,8 @@ impl Cpu {
                 Exit::Interrupt
             }
             Ok(VmxExitReason::TripleFault) => Exit::Shutdown,
-            Ok(other) => Exit::Arch(X86Exit::Unknown(other as u32)),
-            Err(other) => Exit::Arch(X86Exit::Unknown(other)),
+            Ok(other) => Exit::Arch(X86Exit::Unknown(other as u64)),
+            Err(other) => Exit::Arch(X86Exit::Unknown(u64::from(other))),
         })
     }
 }
@@ -474,7 +475,10 @@ fn configure(c: &mut VmxControls<Pages>, s: &mut Sregs) -> StarryResult {
             Errno::EOPNOTSUPP
         })?;
     }
-    c.write(VmcsControl32::EXCEPTION_BITMAP, u32::MAX)
+    // Deliver synchronous faults through the guest IVT/IDT. Keep machine
+    // checks intercepted, independent of the NMI and external IRQ controls.
+    const MACHINE_CHECK: u32 = 1 << 18;
+    c.write(VmcsControl32::EXCEPTION_BITMAP, MACHINE_CHECK)
         .map_err(device_error)?;
     sync_segments(c, s, true)?;
     // SAFETY: the caller holds a live VMX binding on this CPU. Both fixed

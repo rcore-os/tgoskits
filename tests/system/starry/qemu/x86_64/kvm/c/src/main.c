@@ -9,7 +9,7 @@ int main(void)
     int fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
     if (fd >= 0) {
         close(fd);
-        fputs("/dev/kvm unexpectedly present without VMX\n", stderr);
+        fputs("/dev/kvm unexpectedly present without VMX or SVM\n", stderr);
         return 1;
     }
     if (errno != ENOENT) {

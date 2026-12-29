@@ -5,6 +5,15 @@ if [[ $# != 4 ]]; then
     echo "usage: $0 DRIVER_C QEMU_BUNDLE FREERTOS_TAR_GZ BUSYBOX_IMG_TAR_XZ" >&2
     exit 2
 fi
+# Require the host's nested virtualization extension on the outer QEMU.
+if grep -qw vmx /proc/cpuinfo; then
+    export NESTED_KVM_EXT=vmx
+elif grep -qw svm /proc/cpuinfo; then
+    export NESTED_KVM_EXT=svm
+else
+    echo "Nested KVM requires Intel VMX or AMD SVM on the host" >&2
+    exit 1
+fi
 driver=$(realpath "$1")
 shift
 bundle=$(realpath "$1")

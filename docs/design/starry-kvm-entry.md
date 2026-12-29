@@ -1,4 +1,4 @@
-# StarryOS 唯一的 /dev/kvm 入口与 VMX 首版 · 交付项 E
+# StarryOS 的 KVM 设备与 VMX 执行机制
 
 同一份用户程序在 Intel 和 AMD 上应能打开同一个设备，创建一台 VM，登记内存，再创建 vCPU。两份旧实现分别注册了字符设备 10:232，直接合并会让设备号、运行页和退出处理都有两个所有者。E 从 [#3463 的 ba129a18](https://github.com/gytgyt0213/tgoskits/tree/ba129a18/os/StarryOS/kernel/src) 迁移已验证的调用方，按 [#3543 分工](https://github.com/rcore-os/tgoskits/issues/3543#issuecomment-8031188960) 收敛成一个入口，先验证 x86_64 上的单 vCPU。
 
@@ -24,6 +24,8 @@ flowchart TD
   X -->|卸载后交回 VmExit| R
 ```
 
+图中的两条路径在 `Runner` 汇合。它在授权有效期间让 vCPU 进入硬件。返回用户态以后，硬件已经解绑，尚未完成的读写留在设备层。各层按这个边界分工。
+
 - [A #3596](https://github.com/rcore-os/tgoskits/pull/3596) 提供唯一的 Linux 编号和布局。用类型和字段偏移访问共享页，去掉原来内核里的 abi.rs。A 不依赖 Starry。
 - [C #3627](https://github.com/rcore-os/tgoskits/pull/3627) 持有独占会话、每核租约、退出和卸载顺序。[D #3668](https://github.com/rcore-os/tgoskits/pull/3668) 处理地址空间、授权、固定 CPU 和撤销。沿用 D 的整表撤销，首版以回收可证明为先。
 - E 管文件、slot、运行页、用户参数、errno 和设备策略。VM 创建时确定后端，vCPU 只能由该 VM 创建。F 加入 SVM 时沿用同一份设备、待完成记录和测试，只补底层控制状态、NPT、选择分支和能力差异。
@@ -46,7 +48,7 @@ flowchart TD
 | 系统 GET_SUPPORTED_CPUID、vCPU GET/SET_CPUID2 | KvmCpuid2Header、KvmCpuidEntry2 | configure_cpuid 配置后由客户机读取 |
 | 系统 GET_MSR_INDEX_LIST、vCPU GET/SET_MSRS | KvmMsrListHeader、KvmMsrsHeader、KvmMsrEntry | main 探测长度，check_msr_state 检查部分成功和非法 PAT |
 | VM SET_USER_MEMORY_REGION | KvmUserspaceMemoryRegion | check_memory、check_live_access、check_pair 核对撤权和回滚 |
-| VM SET_TSS_ADDR | 三页预留区的起始地址 | 原版 QEMU 初始化路径，预留区不能覆盖 RAM |
+| VM SET_TSS_ADDR | 三页预留区的起始地址 | `check_guest` 验证最高合法起点 `0xffffd000`，再高一页返回 `EINVAL` |
 | VM SET_GSI_ROUTING、IRQ_LINE | KvmIrqRoutingHeader、KvmIrqRoutingEntry、KvmIrqLevel | check_guest 验证固定 MSI 路由和更新失败回滚 |
 | VM 和 vCPU ENABLE_CAP | KvmEnableCap | check_guest 检查空指针和未实现的能力 |
 | vCPU INTERRUPT | KvmInterrupt | check_irq_range 验证向量 0、8、15、255 和越界值 256，check_guest 验证实际投递 |
@@ -58,9 +60,9 @@ flowchart TD
 
 首版仅用于可信实验环境。每台 VM 支持一个 vCPU、32 个 slot、合计 256 MiB 的页对齐 RAM。只开放用户态中断控制器，支持直注和投给 CPU 0 的固定 MSI，同一时间只保留一个待投递向量。只同步通用寄存器。MMIO 解码限实模式下绝对偏移与 AL、AX、EAX 之间的 MOV。没有通用设备指令模拟、实时 FPU 状态迁移或任意 64 位操作系统兼容性保证。
 
-## 2. 一次 KVM_RUN
+## 2. 虚拟处理器的运行与退出
 
-如果上一轮已经发出了端口输入请求，用户填入 0x5a 并同时设置 immediate_exit，下一次调用应把 0x5a 放进目标寄存器，再返回 EINTR。再次调用时即使共享页变了也不能重放这次读。
+一次端口读可能跨过两次 `KVM_RUN`。如果上一轮发出了输入请求，用户填入 `0x5a` 并设置 `immediate_exit`，下一次调用应把 `0x5a` 放进目标寄存器，再返回 `EINTR`。此后即使改写共享页也不能重放这次读。
 
 ### 2.1 等待和补全
 
@@ -80,7 +82,15 @@ C 的 RunSession 存活于一次 ioctl 内。跨两次调用的待补全信息�
 
 对 [SVM 接入方的问题](https://github.com/rcore-os/tgoskits/pull/3668#issuecomment-8126902646)，E 把 `Option<Pending>` 放在设备层的 vCPU 里。D 的 `Runner` 保持一次调用的借用范围。F 只需返回带端口、宽度和下一条指令地址的退出，或带 GPA 和访问类型的二阶段缺页。公共层从已卸载的状态解码，统一完成写回。后端不能在上报读取时提前推进 RIP。
 
-### 2.2 变更内存与异常退出
+### 2.2 客户机异常与中断
+
+客户机执行 `UD2` 时，应由自己的无效指令异常处理程序接管。[VMX 配置](../../kernels/starry/src/virt/x86/vmx.rs)只在 `EXCEPTION_BITMAP` 中保留机器检查异常。这样普通异常会查找客户机的中断向量表或中断描述符表。读取不支持的 MSR 走另一条路径，`run_bound` 保留出错的指令地址，在下一次进入时注入 `#GP`。两种路径都由 `check_resume` 核对客户机从栈中取出的故障地址。
+
+用户态更改 `RFLAGS.IF` 后，立即退出和跨页 MMIO 的后续分片都可能在再次进入硬件前返回。因此 [`State::unblocked`](../../kernels/starry/src/virt/x86/mod.rs) 只保存硬件是否仍处于中断抑制期、是否还有异常等候投递的综合结果。每次写回运行页时，`Machine::ready` 读取最新的 IF，再检查这项状态和待投递中断队列。`RunArea::finish` 用同一份寄存器计算 `if_flag`。
+
+硬件退出原因也从同一入口传给用户态。`X86Exit::Unknown` 保留 64 位原始值，写入 `KvmExitHw::hardware_exit_reason` 时可以容纳 SVM 的完整退出码。
+
+### 2.3 变更内存与异常退出
 
 slot 更新先检查对齐、上限、冲突和权限，再经 D 准备新的映射。失败时不发布新布局。宿主撤权后旧根作废，重入前重新向 MM 申请授权。属于 RAM 的权限错误不能作为 MMIO 交给用户模拟。关闭 VM 或进程退出时按照 D 的顺序先等硬件卸载，再释放页。
 

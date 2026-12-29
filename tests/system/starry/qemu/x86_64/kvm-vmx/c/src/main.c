@@ -99,6 +99,10 @@ static void check_resume(int cpu, struct kvm_run *run, uint64_t fault_ip)
     CHECK(ioctl(cpu, KVM_SET_REGS, &regs) == 0);
     run_vcpu(cpu);
     CHECK(run->exit_reason == KVM_EXIT_HLT);
+    run_vcpu(cpu);
+    CHECK(run->exit_reason == KVM_EXIT_HLT);
+    CHECK(ioctl(cpu, KVM_GET_REGS, &regs) == 0);
+    CHECK(regs.rip == 0x1302 && regs.rsi == 0x120d);
 }
 
 /* Compare the configured model with both ioctl readback and guest CPUID. */
@@ -129,6 +133,9 @@ static void check_guest(int kvm, size_t run_size, unsigned char input, int msi)
     int vm = ioctl(kvm, KVM_CREATE_VM, 0);
     CHECK(vm >= 0);
     CHECK(fcntl(vm, F_GETFD) == FD_CLOEXEC);
+    /* The last three pages fit exactly below 4 GiB. */
+    CHECK(ioctl(vm, KVM_SET_TSS_ADDR, 0xffffe000UL) == -1 && errno == EINVAL);
+    CHECK(ioctl(vm, KVM_SET_TSS_ADDR, 0xffffd000UL) == 0);
     uint8_t *mem = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(mem != MAP_FAILED);
@@ -214,9 +221,15 @@ static void check_guest(int kvm, size_t run_size, unsigned char input, int msi)
         0x5f, 0xf4,                            /* pop di (faulting IP); hlt */
         0xfa, 0x66, 0xb9, 0xff, 0xff, 0xff, 0xff, /* cli; mov ecx, -1 */
         0x67, 0xe2, 0xfd, 0xf4,                /* addr32 loop $; hlt */
+        0x0f, 0x0b,                            /* ud2 at 0x120d */
     };
     memcpy(mem + 0x400 + 13 * 4, gp_vector, sizeof(gp_vector));
     memcpy(mem + 0x200, gp_handler, sizeof(gp_handler));
+    /* Unlike the emulated RDMSR fault, UD2 is delivered by the CPU itself. */
+    const uint8_t ud_vector[] = {0, 0x13, 0, 0};
+    const uint8_t ud_handler[] = {0x5e, 0xf4}; /* pop si (faulting IP); hlt */
+    memcpy(mem + 0x400 + 6 * 4, ud_vector, sizeof(ud_vector));
+    memcpy(mem + 0x300, ud_handler, sizeof(ud_handler));
     run->immediate_exit = 1;
     CHECK(ioctl(cpu, KVM_RUN, 0) == -1 && errno == EINTR);
     run->immediate_exit = 0;
@@ -634,10 +647,12 @@ static void check_mmio(int kvm, size_t size)
     struct kvm_regs start;
     CHECK(ioctl(g.cpu, KVM_GET_REGS, &start) == 0);
     start.rbx = 0x3141;
+    start.rflags |= 0x200; /* Set IF before the first hardware entry. */
     r->s.regs.regs = start;
     r->kvm_valid_regs = r->kvm_dirty_regs = KVM_SYNC_X86_REGS;
     r->immediate_exit = 1;
     CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EINTR);
+    CHECK(r->if_flag && r->ready_for_interrupt_injection);
     CHECK(!r->kvm_dirty_regs && r->kvm_valid_regs == KVM_SYNC_X86_REGS);
     CHECK(ioctl(g.cpu, KVM_GET_REGS, &start) == 0);
     CHECK(start.rbx == 0x3141 && start.rip == 0x1000);
@@ -691,8 +706,12 @@ static void check_mmio(int kvm, size_t size)
  * directions with distinct bytes so a repeated or skipped fragment is visible. */
 static void check_mmio_fragments(int kvm, size_t size)
 {
-    /* mov eax,[6ffd]; mov [7ffd],eax; hlt */
-    const uint8_t code[] = {0x66, 0xa1, 0xfd, 0x6f, 0x66, 0xa3, 0xfd, 0x7f, 0xf4};
+    const uint8_t code[] = {
+        0x66, 0xa1, 0xfd, 0x6f, /* mov eax,[6ffd] */
+        0xfb, 0x90,             /* sti; nop */
+        0x66, 0xa3, 0xfd, 0x7f, /* mov [7ffd],eax */
+        0xf4,                   /* hlt */
+    };
     const uint8_t value[] = {0x11, 0x22, 0x33, 0x44};
     struct guest g = guest_at(kvm, size, code, sizeof(code));
     struct kvm_run *r = g.run;
@@ -706,6 +725,16 @@ static void check_mmio_fragments(int kvm, size_t size)
             CHECK(r->mmio.len == len);
             if (write) {
                 CHECK(!memcmp(r->mmio.data, value + offset, len));
+                if (offset == 0) {
+                    /* The next fragment returns without re-entering the CPU. */
+                    CHECK(r->if_flag && r->ready_for_interrupt_injection);
+                    struct kvm_regs regs;
+                    CHECK(ioctl(g.cpu, KVM_GET_REGS, &regs) == 0);
+                    regs.rflags &= ~0x200ULL;
+                    CHECK(ioctl(g.cpu, KVM_SET_REGS, &regs) == 0);
+                } else {
+                    CHECK(!r->if_flag && !r->ready_for_interrupt_injection);
+                }
             } else {
                 memset(r->mmio.data, 0xee, sizeof(r->mmio.data));
                 memcpy(r->mmio.data, value + offset, len);
@@ -717,7 +746,7 @@ static void check_mmio_fragments(int kvm, size_t size)
     CHECK(r->exit_reason == KVM_EXIT_HLT);
     struct kvm_regs regs;
     CHECK(ioctl(g.cpu, KVM_GET_REGS, &regs) == 0);
-    CHECK(regs.rax == 0x44332211 && regs.rip == 0x1009);
+    CHECK(regs.rax == 0x44332211 && regs.rip == 0x1000 + sizeof(code));
     release_guest(g, size);
     puts("KVM MMIO: 3+1 byte read and write passed");
 }

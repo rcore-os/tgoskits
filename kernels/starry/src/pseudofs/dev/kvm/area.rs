@@ -101,7 +101,7 @@ impl RunArea {
         );
         self.put(
             offset_of!(KvmRun, if_flag),
-            &[((state.regs.rflags >> 9) & 1) as u8],
+            &[u8::from(state.interrupts_enabled())],
         );
         self.put(offset_of!(KvmRun, flags), &0u16.to_ne_bytes());
         self.put(offset_of!(KvmRun, cr8), bytes_of(&state.sregs.cr8));
