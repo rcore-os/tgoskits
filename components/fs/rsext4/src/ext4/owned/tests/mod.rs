@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::{DeviceCapabilities, DeviceGeometry, ForkBlockIo, NoopObserver, SectorId};
 
+mod data_before_extent;
 mod directory_read;
 mod inode_load;
 #[cfg(feature = "USE_MULTILEVEL_CACHE")]
@@ -14,6 +15,7 @@ mod inode_writeback;
 mod metadata;
 mod namespace;
 mod pending_shrink;
+mod power_cut;
 mod read;
 mod split_power_loss;
 mod write;
@@ -23,15 +25,23 @@ type TestMount = Ext4<MemoryDevice, MountedServices<(), NoopObserver>>;
 const DEVICE_BYTES: usize = 24 * 1024 * 1024;
 
 fn formatted_device() -> MemoryDevice {
+    formatted_device_of(DEVICE_BYTES)
+}
+
+fn formatted_device_of(bytes: usize) -> MemoryDevice {
     let device = MemoryDevice {
-        bytes: Arc::new(Mutex::new(alloc::vec![0; DEVICE_BYTES])),
+        bytes: Arc::new(Mutex::new(alloc::vec![0; bytes])),
     };
     format(device, TestClock, MkfsOptions::default()).unwrap()
 }
 
 fn mounted_filesystem() -> TestMount {
+    mounted_filesystem_of(DEVICE_BYTES)
+}
+
+fn mounted_filesystem_of(bytes: usize) -> TestMount {
     Ext4::mount(
-        formatted_device(),
+        formatted_device_of(bytes),
         MountServices::new(TestClock, (), NoopObserver),
         MountOptions::read_write(),
     )
@@ -97,11 +107,12 @@ impl BlockIo for MemoryDevice {
             .get_mut(range)
             .ok_or_else(Ext4Error::invalid_input)?
             .copy_from_slice(buffer);
+        power_cut::record_write(sector, buffer);
         namespace::observe_write(true)
     }
 
     fn geometry(&self) -> DeviceGeometry {
-        DeviceGeometry::new(512, (DEVICE_BYTES / 512) as u64)
+        DeviceGeometry::new(512, self.bytes.lock().unwrap().len() as u64 / 512)
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -113,7 +124,9 @@ impl BlockIo for MemoryDevice {
     }
 
     fn flush(&mut self) -> Ext4Result<()> {
-        namespace::observe_flush()
+        namespace::observe_flush()?;
+        power_cut::record_flush();
+        Ok(())
     }
 
     fn barrier(&mut self) -> Ext4Result<()> {

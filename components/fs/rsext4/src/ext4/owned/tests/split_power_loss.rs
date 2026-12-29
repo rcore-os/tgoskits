@@ -290,7 +290,7 @@ fn block_bitmap(mount: &mut TestMount, group: BGIndex) -> Vec<u8> {
         .to_vec()
 }
 
-fn block_is_used(mount: &mut TestMount, block: AbsoluteBN) -> bool {
+pub(super) fn block_is_used(mount: &mut TestMount, block: AbsoluteBN) -> bool {
     let (group, bit) = mount
         .filesystem
         .block_allocator
