@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1039,6 +1040,174 @@ static void test_retire_without_delete_self_still_emits_ignored(const char *dir)
     require(close(fd) == 0, "close IN_MODIFY-only retirement inotify fd");
 }
 
+static int query_fionread(int fd)
+{
+    int avail = -1;
+    require(ioctl(fd, FIONREAD, &avail) == 0, "ioctl(FIONREAD) succeeds");
+    return avail;
+}
+
+static void assert_all_zero(const char *buf, size_t len, const char *label)
+{
+    for (size_t i = 0; i < len; i++) {
+        require(buf[i] == 0, label);
+    }
+}
+
+static void test_event_record_alignment_and_short_buffer(const char *dir)
+{
+    char align_dir[256];
+    char path_1[280];
+    char path_15[280];
+    char path_16[280];
+    char path_prefix_a[280];
+    char path_prefix_b[280];
+    snprintf(align_dir, sizeof(align_dir), "%s/align_dir", dir);
+    snprintf(path_1, sizeof(path_1), "%s/align_dir/a", dir);
+    snprintf(path_15, sizeof(path_15), "%s/align_dir/123456789012345", dir);
+    snprintf(path_16, sizeof(path_16), "%s/align_dir/1234567890123456", dir);
+    snprintf(path_prefix_a, sizeof(path_prefix_a), "%s/align_dir/b", dir);
+    snprintf(path_prefix_b, sizeof(path_prefix_b), "%s/align_dir/abcdefghijklmnop", dir);
+
+    require(mkdir(align_dir, 0755) == 0, "mkdir align_dir");
+
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    require(fd >= 0, "inotify_init1 for record alignment and short-buffer test");
+    long wd = raw_inotify_add_watch(fd, align_dir, IN_CREATE);
+    require(wd >= 0, "watch align_dir for IN_CREATE only");
+
+    /* 1. Empty queue: short 8-byte read returns EAGAIN (not EINVAL), FIONREAD is 0. */
+    alignas(struct inotify_event) char buf[128];
+    require(query_fionread(fd) == 0, "empty queue FIONREAD is 0");
+    errno = 0;
+    require(read(fd, buf, 8) == -1 && errno == EAGAIN,
+            "empty nonblocking queue read(8) returns EAGAIN");
+
+    /* 2. Single-char name "a": Linux rounds (1 + 1) up to 16 -> 32-byte record. */
+    int f = open(path_1, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    require(f >= 0, "create single-char file a");
+    require(close(f) == 0, "close single-char file a");
+
+    require(query_fionread(fd) == 32, "single-char file a has FIONREAD == 32");
+    errno = 0;
+    require(read(fd, buf, 24) == -1 && errno == EINVAL,
+            "read(24) on 32-byte record returns EINVAL");
+    require(query_fionread(fd) == 32,
+            "failed short read(24) leaves FIONREAD unchanged at 32");
+
+    memset(buf, 0xaa, sizeof(buf));
+    ssize_t n = read(fd, buf, 32);
+    require(n == 32, "read(32) consumes 32-byte record for a");
+    struct inotify_event *ev = (struct inotify_event *)buf;
+    require(ev->wd == (int)wd, "event a wd matches");
+    require(ev->mask == IN_CREATE, "event a mask is IN_CREATE");
+    require(ev->len == 16, "event a len is 16");
+    require(ev->name[0] == 'a', "event a first byte is 'a'");
+    assert_all_zero(ev->name + 1, 15, "event a trailing name padding is all zeros");
+    require(query_fionread(fd) == 0, "FIONREAD is 0 after reading event a");
+
+    /* 3. 15-byte name: (15 + 1) == 16 -> 32-byte record. */
+    f = open(path_15, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    require(f >= 0, "create 15-byte file");
+    require(close(f) == 0, "close 15-byte file");
+
+    require(query_fionread(fd) == 32, "15-byte name has FIONREAD == 32");
+    errno = 0;
+    require(read(fd, buf, 31) == -1 && errno == EINVAL,
+            "read(31) on 15-byte name record returns EINVAL");
+    require(query_fionread(fd) == 32, "failed read(31) leaves FIONREAD == 32");
+
+    memset(buf, 0xaa, sizeof(buf));
+    n = read(fd, buf, 32);
+    require(n == 32, "read(32) consumes 15-byte name record");
+    ev = (struct inotify_event *)buf;
+    require(ev->wd == (int)wd && ev->mask == IN_CREATE && ev->len == 16,
+            "15-byte name event header and len == 16");
+    require(memcmp(ev->name, "123456789012345", 15) == 0, "15-byte name bytes match");
+    require(ev->name[15] == '\0', "15-byte name has trailing NUL at index 15");
+    require(query_fionread(fd) == 0, "FIONREAD is 0 after reading 15-byte name");
+
+    /* 4. 16-byte name: (16 + 1) rounds up to 32 -> 48-byte record. */
+    f = open(path_16, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    require(f >= 0, "create 16-byte file");
+    require(close(f) == 0, "close 16-byte file");
+
+    require(query_fionread(fd) == 48, "16-byte name has FIONREAD == 48");
+    errno = 0;
+    require(read(fd, buf, 32) == -1 && errno == EINVAL,
+            "read(32) on 16-byte name record returns EINVAL");
+    errno = 0;
+    require(read(fd, buf, 47) == -1 && errno == EINVAL,
+            "read(47) on 16-byte name record returns EINVAL");
+    require(query_fionread(fd) == 48, "failed short reads leave FIONREAD == 48");
+
+    memset(buf, 0xaa, sizeof(buf));
+    n = read(fd, buf, 48);
+    require(n == 48, "read(48) consumes 16-byte name record");
+    ev = (struct inotify_event *)buf;
+    require(ev->wd == (int)wd && ev->mask == IN_CREATE && ev->len == 32,
+            "16-byte name event header and len == 32");
+    require(memcmp(ev->name, "1234567890123456", 16) == 0, "16-byte name bytes match");
+    assert_all_zero(ev->name + 16, 16, "16-byte name trailing padding is all zeros");
+    require(query_fionread(fd) == 0, "FIONREAD is 0 after reading 16-byte name");
+
+    /* 5. Prefix read when two events are queued: returns full first record only. */
+    f = open(path_prefix_a, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    require(f >= 0, "create prefix file b");
+    require(close(f) == 0, "close prefix file b");
+    f = open(path_prefix_b, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    require(f >= 0, "create prefix 16-byte file");
+    require(close(f) == 0, "close prefix 16-byte file");
+
+    require(query_fionread(fd) == 80, "two queued records total FIONREAD == 80");
+    memset(buf, 0xaa, sizeof(buf));
+    n = read(fd, buf, 48);
+    require(n == 32, "read(48) returns complete 32-byte prefix without truncating second event");
+    ev = (struct inotify_event *)buf;
+    require(ev->wd == (int)wd && ev->mask == IN_CREATE && ev->len == 16 &&
+                ev->name[0] == 'b',
+            "prefix read returns first event b");
+    assert_all_zero(ev->name + 1, 15, "prefix event b trailing padding is all zeros");
+    require(query_fionread(fd) == 48, "second 48-byte event remains queued after prefix read");
+
+    memset(buf, 0xaa, sizeof(buf));
+    n = read(fd, buf, 48);
+    require(n == 48, "read(48) consumes remaining 48-byte event");
+    ev = (struct inotify_event *)buf;
+    require(ev->wd == (int)wd && ev->mask == IN_CREATE && ev->len == 32 &&
+                memcmp(ev->name, "abcdefghijklmnop", 16) == 0,
+            "remaining event matches 16-byte filename");
+    assert_all_zero(ev->name + 16, 16, "remaining 16-byte event trailing padding is all zeros");
+    require(query_fionread(fd) == 0, "FIONREAD is 0 after draining prefix pair");
+
+    /* 6. Unnamed IN_IGNORED keeps len == 0 (16-byte record). */
+    require(inotify_rm_watch(fd, (int)wd) == 0, "rm_watch emits unnamed IN_IGNORED");
+    require(query_fionread(fd) == 16, "unnamed IN_IGNORED has FIONREAD == 16");
+    errno = 0;
+    require(read(fd, buf, 15) == -1 && errno == EINVAL,
+            "read(15) on unnamed IN_IGNORED returns EINVAL");
+    require(query_fionread(fd) == 16, "failed read(15) leaves IN_IGNORED FIONREAD == 16");
+
+    memset(buf, 0xaa, sizeof(buf));
+    n = read(fd, buf, 16);
+    require(n == 16, "read(16) consumes unnamed IN_IGNORED");
+    ev = (struct inotify_event *)buf;
+    require(ev->wd == (int)wd && ev->mask == IN_IGNORED && ev->len == 0,
+            "unnamed IN_IGNORED has len == 0");
+    require(query_fionread(fd) == 0, "FIONREAD is 0 after reading IN_IGNORED");
+    errno = 0;
+    require(read(fd, buf, 8) == -1 && errno == EAGAIN,
+            "read(8) returns EAGAIN again once queue is empty");
+
+    require(close(fd) == 0, "close alignment test inotify fd");
+    require(unlink(path_1) == 0, "unlink a");
+    require(unlink(path_15) == 0, "unlink 15-byte file");
+    require(unlink(path_16) == 0, "unlink 16-byte file");
+    require(unlink(path_prefix_a) == 0, "unlink b");
+    require(unlink(path_prefix_b) == 0, "unlink prefix 16-byte file");
+    require(rmdir(align_dir) == 0, "rmdir align_dir");
+}
+
 int main(void)
 {
     const char *dir = "/tmp/starry_bugfix_inotify_add_watch";
@@ -1057,6 +1226,7 @@ int main(void)
     test_single_fd_unlink_event_order(dir);
     test_read_insufficient_buffer_and_copy_fault(dir);
     test_retire_without_delete_self_still_emits_ignored(dir);
+    test_event_record_alignment_and_short_buffer(dir);
 
     require(rmdir(dir) == 0, "rmdir /tmp/starry_bugfix_inotify_add_watch");
     printf("PASS: bugfix-inotify-add-watch\n");

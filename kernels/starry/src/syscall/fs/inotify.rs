@@ -21,7 +21,7 @@ pub fn sys_inotify_init1(flags: u32) -> StarryResult<isize> {
         return Err(StarryError::InvalidInput);
     }
 
-    let inotify = Inotify::new();
+    let inotify = Inotify::new()?;
     inotify.set_nonblocking(flags & IN_NONBLOCK != 0)?;
     add_file_like(inotify as _, flags & IN_CLOEXEC != 0).map(|fd| fd as _)
 }

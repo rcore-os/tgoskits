@@ -28,10 +28,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    mem::size_of,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ax_lazyinit::LazyLock;
 use axfs_ng_vfs::{
@@ -53,7 +50,7 @@ use crate::{
     StarryError, StarryResult,
     file::{FileLike, InodeKey, IoDst, IoSrc, StatfsIdentity},
     mm::VmMutPtr,
-    sync::RawSpinLock,
+    sync::{RawSpinLock, try_push_irq_vec},
     task::{
         current_user_task,
         future::{block_on_user, poll_io},
@@ -190,12 +187,51 @@ enum WatchDispatch {
     },
 }
 
+struct CommitOutcome<const N: usize> {
+    woke: bool,
+    retired: [Option<Watch>; N],
+    evicted: [[Option<QueuedEvent>; 2]; N],
+}
+
+/// Lightweight queued event sharing the filename `Arc<str>` until `read()`
+/// encodes the Linux wire record outside the IRQ-save spinlock.
+struct QueuedEvent {
+    wd: i32,
+    mask: u32,
+    name: Option<Arc<str>>,
+}
+
+impl QueuedEvent {
+    fn name_len(&self) -> usize {
+        event_name_len(self.name.as_deref())
+    }
+
+    fn record_len(&self) -> usize {
+        INOTIFY_EVENT_SIZE + self.name_len()
+    }
+
+    fn write_encoded(&self, out: &mut [u8]) {
+        let name_len = self.name_len();
+        let total_len = INOTIFY_EVENT_SIZE + name_len;
+        debug_assert_eq!(out.len(), total_len);
+        out[0..4].copy_from_slice(&self.wd.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.mask.to_ne_bytes());
+        out[8..12].copy_from_slice(&0u32.to_ne_bytes());
+        out[12..16].copy_from_slice(&(name_len as u32).to_ne_bytes());
+        if let Some(name) = self.name.as_deref().filter(|s| !s.is_empty()) {
+            let bytes = name.as_bytes();
+            out[INOTIFY_EVENT_SIZE..INOTIFY_EVENT_SIZE + bytes.len()].copy_from_slice(bytes);
+            out[INOTIFY_EVENT_SIZE + bytes.len()..total_len].fill(0);
+        }
+    }
+}
+
 #[derive(Default)]
 struct InotifyState {
     next_wd: i32,
     watches: BTreeMap<i32, Watch>,
     by_inode: BTreeMap<InodeKey, i32>,
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<QueuedEvent>,
 }
 
 impl InotifyState {
@@ -255,7 +291,7 @@ static LIFECYCLE_OBSERVER: LazyLock<Arc<InotifyLifecycleObserver>> = LazyLock::n
 });
 
 impl Inotify {
-    pub fn new() -> Arc<Self> {
+    pub fn new() -> StarryResult<Arc<Self>> {
         let _ = &*LIFECYCLE_OBSERVER;
         let inotify = Arc::new(Self {
             non_blocking: AtomicBool::new(false),
@@ -265,10 +301,9 @@ impl Inotify {
             }),
             poll_rx: PollSet::new(),
         });
-        INOTIFY_INSTANCES
-            .lock_irqsave()
-            .push(Arc::downgrade(&inotify));
-        inotify
+        try_push_irq_vec(&INOTIFY_INSTANCES, Arc::downgrade(&inotify))
+            .map_err(|_| StarryError::NoMemory)?;
+        Ok(inotify)
     }
 
     pub(crate) fn add_watch(
@@ -323,52 +358,140 @@ impl Inotify {
     }
 
     pub fn rm_watch(&self, wd: i32) -> StarryResult {
-        let (woke, retired) = {
-            let mut state = self.state.lock_irqsave();
-            if !state.watches.contains_key(&wd) {
-                return Err(StarryError::InvalidInput);
-            }
-            Self::commit_dispatches(
-                &mut state,
-                [WatchDispatch::Retire {
+        let removed = self.dispatch_and_wake(|state| {
+            [state
+                .watches
+                .contains_key(&wd)
+                .then_some(WatchDispatch::Retire {
                     wd,
                     emit_delete_self: false,
-                }],
-            )
-        };
-        // Drop retired watches (and backend identity tokens) outside the spinlock.
-        drop(retired);
-        if woke {
-            // Inotify event is queued before waking readers.
-            unsafe { self.poll_rx.wake(IoEvents::IN) };
+                })]
+        });
+        if removed {
+            Ok(())
+        } else {
+            Err(StarryError::InvalidInput)
         }
-        Ok(())
+    }
+
+    fn ensure_queue_capacity(&self, min_capacity: usize) {
+        let target = min_capacity.min(MAX_QUEUED_EVENTS);
+        if target == 0 {
+            return;
+        }
+        loop {
+            let grow_to = {
+                let state = self.state.lock_irqsave();
+                if state.queue.capacity() >= target {
+                    return;
+                }
+                target
+                    .max(state.queue.capacity().saturating_mul(2))
+                    .clamp(16, MAX_QUEUED_EVENTS)
+            };
+
+            let mut replacement = VecDeque::with_capacity(grow_to);
+            let mut state = self.state.lock_irqsave();
+            if state.queue.capacity() >= target {
+                drop(state);
+                drop(replacement);
+                return;
+            }
+            if replacement.capacity() < target {
+                drop(state);
+                drop(replacement);
+                continue;
+            }
+            replacement.append(&mut state.queue);
+            core::mem::swap(&mut state.queue, &mut replacement);
+            drop(state);
+            // Old backing storage drops outside the IRQ-save spinlock.
+            drop(replacement);
+            return;
+        }
+    }
+
+    fn planned_event_count<const N: usize>(dispatches: &[Option<WatchDispatch>; N]) -> usize {
+        let mut count = 0;
+        for dispatch in dispatches.iter().flatten() {
+            count += match dispatch {
+                WatchDispatch::Event {
+                    retire_oneshot: true,
+                    ..
+                }
+                | WatchDispatch::Retire {
+                    emit_delete_self: true,
+                    ..
+                } => 2,
+                WatchDispatch::Event {
+                    retire_oneshot: false,
+                    ..
+                }
+                | WatchDispatch::Retire {
+                    emit_delete_self: false,
+                    ..
+                } => 1,
+            };
+        }
+        count
     }
 
     fn dispatch_and_wake<const N: usize>(
         &self,
-        collect: impl FnOnce(&InotifyState) -> [Option<WatchDispatch>; N],
-    ) {
-        let (woke, retired) = {
-            let mut state = self.state.lock_irqsave();
-            let dispatches = collect(&state);
-            Self::commit_dispatches(&mut state, dispatches.into_iter().flatten())
-        };
-        // Drop retired watches (and backend identity tokens) outside the spinlock.
-        drop(retired);
-        if woke {
-            // Inotify events are queued before waking readers.
-            unsafe { self.poll_rx.wake(IoEvents::IN) };
+        mut collect: impl FnMut(&InotifyState) -> [Option<WatchDispatch>; N],
+    ) -> bool {
+        loop {
+            let grow_target = {
+                let mut state = self.state.lock_irqsave();
+                let dispatches = collect(&state);
+                let needed = Self::planned_event_count(&dispatches);
+                if needed == 0 {
+                    drop(state);
+                    drop(dispatches);
+                    return false;
+                }
+                let target_capacity = state
+                    .queue
+                    .len()
+                    .saturating_add(needed)
+                    .min(MAX_QUEUED_EVENTS);
+                if state.queue.capacity() >= target_capacity {
+                    let CommitOutcome {
+                        woke,
+                        retired,
+                        evicted,
+                    } = Self::commit_dispatches(&mut state, dispatches);
+                    drop(state);
+                    // Drop retired watches (and backend identity tokens) and any evicted
+                    // queued events outside the IRQ-save spinlock before waking waiters.
+                    drop(retired);
+                    drop(evicted);
+                    if woke {
+                        // Inotify events are queued before waking readers.
+                        unsafe { self.poll_rx.wake(IoEvents::IN) };
+                    }
+                    return woke;
+                }
+                drop(state);
+                // Drop temporary Arc<str> clones outside the spinlock before growing queue.
+                drop(dispatches);
+                target_capacity
+            };
+            self.ensure_queue_capacity(grow_target);
         }
     }
 
-    fn commit_dispatches(
+    fn commit_dispatches<const N: usize>(
         state: &mut InotifyState,
-        dispatches: impl IntoIterator<Item = WatchDispatch>,
-    ) -> (bool, Vec<Watch>) {
-        let mut queued = false;
-        let mut retired = Vec::new();
-        for dispatch in dispatches {
+        dispatches: [Option<WatchDispatch>; N],
+    ) -> CommitOutcome<N> {
+        let mut woke = false;
+        let mut retired: [Option<Watch>; N] = core::array::from_fn(|_| None);
+        let mut evicted: [[Option<QueuedEvent>; 2]; N] = core::array::from_fn(|_| [None, None]);
+        for (idx, dispatch) in dispatches.into_iter().enumerate() {
+            let Some(dispatch) = dispatch else {
+                continue;
+            };
             match dispatch {
                 WatchDispatch::Event {
                     wd,
@@ -376,11 +499,11 @@ impl Inotify {
                     name,
                     retire_oneshot,
                 } => {
-                    Self::push_event(&mut state.queue, wd, mask, name.as_deref());
-                    queued = true;
+                    evicted[idx][0] = Self::push_event(&mut state.queue, wd, mask, name);
+                    woke = true;
                     if retire_oneshot && let Some(watch) = state.remove_watch(wd) {
-                        Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
-                        retired.push(watch);
+                        evicted[idx][1] = Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                        retired[idx] = Some(watch);
                     }
                 }
                 WatchDispatch::Retire {
@@ -392,16 +515,21 @@ impl Inotify {
                     if let Some(watch) = state.remove_watch(wd) {
                         if emit_delete_self {
                             // Linux inotify_handle_inode_event() clears IN_ISDIR on IN_DELETE_SELF.
-                            Self::push_event(&mut state.queue, wd, IN_DELETE_SELF, None);
+                            evicted[idx][0] =
+                                Self::push_event(&mut state.queue, wd, IN_DELETE_SELF, None);
                         }
-                        Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
-                        retired.push(watch);
-                        queued = true;
+                        evicted[idx][1] = Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                        retired[idx] = Some(watch);
+                        woke = true;
                     }
                 }
             }
         }
-        (queued, retired)
+        CommitOutcome {
+            woke,
+            retired,
+            evicted,
+        }
     }
 
     fn match_watch_event(
@@ -487,52 +615,74 @@ impl Inotify {
         });
     }
 
-    fn push_event(queue: &mut VecDeque<Vec<u8>>, wd: i32, mask: u32, name: Option<&str>) {
-        if queue.len() >= MAX_QUEUED_EVENTS {
-            queue.pop_front();
-        }
-
-        let name = name.map(str::as_bytes);
-        let name_len = name
-            .map(|name| align_event_name_len(name.len() + 1))
-            .unwrap_or_default();
-
-        let mut event = Vec::with_capacity(INOTIFY_EVENT_SIZE + name_len);
-        event.extend_from_slice(&wd.to_ne_bytes());
-        event.extend_from_slice(&mask.to_ne_bytes());
-        event.extend_from_slice(&0u32.to_ne_bytes());
-        event.extend_from_slice(&(name_len as u32).to_ne_bytes());
-        if let Some(name) = name {
-            event.extend_from_slice(name);
-            event.resize(INOTIFY_EVENT_SIZE + name_len, 0);
-        }
-        queue.push_back(event);
+    fn push_event(
+        queue: &mut VecDeque<QueuedEvent>,
+        wd: i32,
+        mask: u32,
+        name: Option<Arc<str>>,
+    ) -> Option<QueuedEvent> {
+        let evicted = if queue.len() >= MAX_QUEUED_EVENTS {
+            queue.pop_front()
+        } else {
+            None
+        };
+        debug_assert!(queue.len() < queue.capacity());
+        queue.push_back(QueuedEvent { wd, mask, name });
+        evicted
     }
+
     fn drain_events_into(&self, dst: &mut IoDst) -> StarryResult<usize> {
+        const INLINE_RECORD_CAP: usize = INOTIFY_EVENT_SIZE + 256;
+        let mut stack_buf = [0u8; INLINE_RECORD_CAP];
+        let mut heap_buf = Vec::new();
         let mut written = 0;
+
         loop {
             let event = {
                 let mut state = self.state.lock_irqsave();
                 let Some(front) = state.queue.front() else {
                     break;
                 };
-                if dst.remaining_mut() < front.len() {
+                let record_len = front.record_len();
+                if dst.remaining_mut() < record_len {
                     if written == 0 {
                         return Err(StarryError::InvalidInput);
                     }
                     break;
+                }
+                if record_len > INLINE_RECORD_CAP && heap_buf.capacity() < record_len {
+                    drop(state);
+                    heap_buf.clear();
+                    if heap_buf.try_reserve_exact(record_len).is_err() {
+                        if written > 0 {
+                            return Ok(written);
+                        }
+                        return Err(StarryError::NoMemory);
+                    }
+                    continue;
                 }
                 state.queue.pop_front()
             };
             let Some(event) = event else {
                 break;
             };
+            let record_len = event.record_len();
+            let encoded = if record_len <= INLINE_RECORD_CAP {
+                let buf = &mut stack_buf[..record_len];
+                event.write_encoded(buf);
+                &*buf
+            } else {
+                heap_buf.resize(record_len, 0);
+                event.write_encoded(&mut heap_buf);
+                &heap_buf[..record_len]
+            };
             // Match Linux v6.12 inotify_read(): once an event fits the caller's
             // remaining buffer, remove it under the queue lock, copy the full
-            // record outside the lock, and discard it even on copy fault;
-            // -EFAULT takes precedence over any earlier copied events.
-            dst.write_all(&event)?;
-            written += event.len();
+            // record outside the lock in one contiguous write, and discard it
+            // even on copy fault; -EFAULT takes precedence over any earlier
+            // copied events.
+            dst.write_all(encoded)?;
+            written += record_len;
         }
         if written == 0 {
             Err(crate::StarryError::WouldBlock)
@@ -554,10 +704,6 @@ impl FileLike for Inotify {
     }
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
-        if dst.remaining_mut() < INOTIFY_EVENT_SIZE {
-            return Err(StarryError::InvalidInput);
-        }
-
         let task = current_user_task();
         block_on_user(
             &task,
@@ -598,7 +744,7 @@ impl FileLike for Inotify {
                     .lock_irqsave()
                     .queue
                     .iter()
-                    .map(Vec::len)
+                    .map(QueuedEvent::record_len)
                     .sum::<usize>()
                     .min(u32::MAX as usize) as u32;
                 (arg as *mut u32).vm_write(current, pending)?;
@@ -637,30 +783,67 @@ impl Pollable for Inotify {
     }
 }
 
-fn align_event_name_len(len: usize) -> usize {
-    let align = size_of::<usize>();
-    (len + align - 1) & !(align - 1)
+fn event_name_len(name: Option<&str>) -> usize {
+    match name {
+        // Match Linux round_event_name_len(): include trailing NUL and round up
+        // to sizeof(struct inotify_event) (16 bytes).
+        Some(name) if !name.is_empty() => (name.len() + 1).next_multiple_of(INOTIFY_EVENT_SIZE),
+        _ => 0,
+    }
 }
 
-fn snapshot_live_instances<T>(instances: &mut Vec<Weak<T>>) -> Vec<Arc<T>> {
-    let mut live = Vec::with_capacity(instances.len());
-    instances.retain(|instance| {
-        if let Some(instance) = instance.upgrade() {
-            live.push(instance);
-            true
-        } else {
-            false
+fn snapshot_live_weak<T: ?Sized>(registry_lock: &RawSpinLock<Vec<Weak<T>>>) -> Vec<Arc<T>> {
+    let mut live = Vec::new();
+    let mut stale = Vec::new();
+    loop {
+        let needed = {
+            let registry = registry_lock.lock_irqsave();
+            if registry.is_empty() {
+                drop(registry);
+                drop(stale);
+                return live;
+            }
+            registry.len()
+        };
+
+        live.reserve(needed.saturating_sub(live.len()));
+        stale.reserve(needed.saturating_sub(stale.len()));
+
+        let mut registry = registry_lock.lock_irqsave();
+        if registry.is_empty() {
+            drop(registry);
+            drop(stale);
+            return live;
         }
-    });
-    live
+        if live.capacity() < registry.len() || stale.capacity() < registry.len() {
+            continue;
+        }
+
+        let mut write = 0;
+        for read in 0..registry.len() {
+            if let Some(strong) = registry[read].upgrade() {
+                live.push(strong);
+                if write != read {
+                    registry.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        while registry.len() > write {
+            if let Some(dead) = registry.pop() {
+                stale.push(dead);
+            }
+        }
+        drop(registry);
+        // Drop pruned Weak handles outside the IRQ-save spinlock so any final
+        // ArcInner deallocation runs with IRQs enabled.
+        drop(stale);
+        return live;
+    }
 }
 
 fn live_inotify_instances() -> Vec<Arc<Inotify>> {
-    let mut registry = INOTIFY_INSTANCES.lock_irqsave();
-    if registry.is_empty() {
-        return Vec::new();
-    }
-    snapshot_live_instances(&mut registry)
+    snapshot_live_weak(&INOTIFY_INSTANCES)
 }
 
 fn notify_location(loc: &Location, event: u32) {
@@ -745,15 +928,20 @@ mod tests {
         state
             .queue
             .drain(..)
-            .map(|raw| {
+            .map(|event| {
+                let record_len = event.record_len();
+                let mut raw = vec![0xaa_u8; record_len];
+                event.write_encoded(&mut raw);
                 let wd = i32::from_ne_bytes(raw[0..4].try_into().unwrap());
                 let mask = u32::from_ne_bytes(raw[4..8].try_into().unwrap());
                 let len = u32::from_ne_bytes(raw[12..16].try_into().unwrap()) as usize;
+                assert_eq!(INOTIFY_EVENT_SIZE + len, record_len);
                 let name = if len == 0 {
                     None
                 } else {
                     let bytes = &raw[16..16 + len];
-                    let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                    let nul = bytes.iter().position(|&b| b == 0).unwrap();
+                    assert!(bytes[nul..].iter().all(|&b| b == 0));
                     Some(alloc::string::String::from_utf8(bytes[..nul].to_vec()).unwrap())
                 };
                 (wd, mask, name)
@@ -761,20 +949,30 @@ mod tests {
             .collect()
     }
 
+    fn pending_bytes(inotify: &Inotify) -> usize {
+        inotify
+            .state
+            .lock_irqsave()
+            .queue
+            .iter()
+            .map(QueuedEvent::record_len)
+            .sum()
+    }
+
     #[cfg_attr(axtest, axtest::axtest)]
     #[cfg_attr(not(axtest), test)]
     fn live_instance_snapshot_is_owned_and_prunes_stale_entries() {
         let live = Arc::new(7_u8);
         let stale = Arc::new(9_u8);
-        let mut instances = vec![Arc::downgrade(&live), Arc::downgrade(&stale)];
+        let instances = RawSpinLock::new(vec![Arc::downgrade(&live), Arc::downgrade(&stale)]);
         drop(stale);
 
-        let snapshot = snapshot_live_instances(&mut instances);
-        instances.push(Arc::downgrade(&live));
+        let snapshot = snapshot_live_weak(&instances);
+        try_push_irq_vec(&instances, Arc::downgrade(&live)).unwrap();
 
         assert_eq!(snapshot.len(), 1);
         assert_eq!(*snapshot[0], 7);
-        assert_eq!(instances.len(), 2);
+        assert_eq!(instances.lock_irqsave().len(), 2);
     }
 
     #[cfg_attr(axtest, axtest::axtest)]
@@ -839,7 +1037,7 @@ mod tests {
         let inode_b = InodeKey::new(fs_id, 101);
         let inode_b_recreated = InodeKey::new(fs_id, 102);
 
-        let inotify = Inotify::new();
+        let inotify = Inotify::new().unwrap();
         assert_index_bijection(&inotify);
 
         let wd_a = inotify
@@ -926,7 +1124,7 @@ mod tests {
         let child = InodeKey::new(fs_id, 201);
 
         for parent_first in [true, false] {
-            let inotify = Inotify::new();
+            let inotify = Inotify::new().unwrap();
             let opts = parse_opts(IN_MODIFY | IN_CLOSE_WRITE);
             let (wd_parent, wd_child) = if parent_first {
                 let wd_parent = inotify.add_watch(parent, None, opts).unwrap();
@@ -987,7 +1185,7 @@ mod tests {
         let parent = InodeKey::new(fs_id, 10);
         let child = InodeKey::new(fs_id, 11);
 
-        let inotify = Inotify::new();
+        let inotify = Inotify::new().unwrap();
         let parent_opts = parse_opts(IN_MODIFY);
         let child_opts = parse_opts(IN_MODIFY);
         let wd_parent = inotify.add_watch(parent, None, parent_opts).unwrap();
@@ -1013,8 +1211,8 @@ mod tests {
         let parent = InodeKey::new(fs_id, 20);
         let child = InodeKey::new(fs_id, 21);
 
-        let inotify_excl = Inotify::new();
-        let inotify_incl = Inotify::new();
+        let inotify_excl = Inotify::new().unwrap();
+        let inotify_incl = Inotify::new().unwrap();
         let excl_opts = ValidatedWatchMask::parse_bits(
             IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_EXCL_UNLINK,
         )
@@ -1070,7 +1268,7 @@ mod tests {
         let fs_id = FilesystemId::allocate(&domain);
         let target = InodeKey::new(fs_id, 42);
 
-        let inotify = Inotify::new();
+        let inotify = Inotify::new().unwrap();
         let opts = ValidatedWatchMask::parse_bits(IN_DELETE_SELF)
             .unwrap()
             .into_request()
@@ -1143,7 +1341,7 @@ mod tests {
         let parent = InodeKey::new(fs_id, 50);
         let child = InodeKey::new(fs_id, 51);
 
-        let inotify = Inotify::new();
+        let inotify = Inotify::new().unwrap();
         let opts = ValidatedWatchMask::parse_bits(IN_MODIFY | IN_CLOSE_WRITE)
             .unwrap()
             .into_request()
@@ -1183,6 +1381,319 @@ mod tests {
                 wd,
                 IN_MODIFY,
                 Some(alloc::string::String::from("event.txt"))
+            )]
+        );
+    }
+
+    #[cfg_attr(axtest, axtest::axtest)]
+    #[cfg_attr(not(axtest), test)]
+    fn event_record_alignment_and_short_buffer_semantics() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let parent = InodeKey::new(fs_id, 60);
+
+        let inotify = Inotify::new().unwrap();
+        let wd = inotify
+            .add_watch(parent, None, parse_opts(IN_CREATE))
+            .unwrap();
+
+        // Empty queue with short 8-byte buffer returns WouldBlock (EAGAIN), not InvalidInput.
+        let mut empty_short = FaultingBuf::new(8, None);
+        assert!(matches!(
+            inotify.drain_events_into(&mut empty_short),
+            Err(StarryError::WouldBlock)
+        ));
+        assert_eq!(pending_bytes(&inotify), 0);
+
+        // Single-char name "a": (1 + 1).next_multiple_of(16) == 16, total record == 32.
+        let name_a: Arc<str> = Arc::from("a");
+        inotify.notify_parent_event(parent, IN_CREATE, &name_a);
+        assert_eq!(pending_bytes(&inotify), 32);
+
+        let mut short_24 = FaultingBuf::new(24, None);
+        assert!(matches!(
+            inotify.drain_events_into(&mut short_24),
+            Err(StarryError::InvalidInput)
+        ));
+        assert_eq!(pending_bytes(&inotify), 32);
+
+        let mut exact_32 = FaultingBuf::new(32, None);
+        assert_eq!(inotify.drain_events_into(&mut exact_32).unwrap(), 32);
+        assert_eq!(exact_32.out.len(), 32);
+        assert_eq!(
+            i32::from_ne_bytes(exact_32.out[0..4].try_into().unwrap()),
+            wd
+        );
+        assert_eq!(
+            u32::from_ne_bytes(exact_32.out[4..8].try_into().unwrap()),
+            IN_CREATE
+        );
+        assert_eq!(
+            u32::from_ne_bytes(exact_32.out[12..16].try_into().unwrap()),
+            16
+        );
+        assert_eq!(exact_32.out[16], b'a');
+        assert!(exact_32.out[17..32].iter().all(|&b| b == 0));
+        assert_eq!(pending_bytes(&inotify), 0);
+
+        // 15-byte vs 16-byte names cross the 16-byte alignment boundary (32 vs 48 bytes).
+        let name_15: Arc<str> = Arc::from("123456789012345");
+        let name_16: Arc<str> = Arc::from("1234567890123456");
+        inotify.notify_parent_event(parent, IN_CREATE, &name_15);
+        inotify.notify_parent_event(parent, IN_CREATE, &name_16);
+        assert_eq!(pending_bytes(&inotify), 32 + 48);
+
+        // 48-byte buffer reads only the complete 32-byte first event, leaving the 48-byte second.
+        let mut prefix_48 = FaultingBuf::new(48, None);
+        assert_eq!(inotify.drain_events_into(&mut prefix_48).unwrap(), 32);
+        assert_eq!(
+            u32::from_ne_bytes(prefix_48.out[12..16].try_into().unwrap()),
+            16
+        );
+        assert_eq!(&prefix_48.out[16..31], b"123456789012345");
+        assert_eq!(prefix_48.out[31], 0);
+        assert_eq!(pending_bytes(&inotify), 48);
+
+        // 47-byte buffer rejects the 48-byte record without consuming it.
+        let mut short_47 = FaultingBuf::new(47, None);
+        assert!(matches!(
+            inotify.drain_events_into(&mut short_47),
+            Err(StarryError::InvalidInput)
+        ));
+        assert_eq!(pending_bytes(&inotify), 48);
+
+        let mut exact_48 = FaultingBuf::new(48, None);
+        assert_eq!(inotify.drain_events_into(&mut exact_48).unwrap(), 48);
+        assert_eq!(
+            u32::from_ne_bytes(exact_48.out[12..16].try_into().unwrap()),
+            32
+        );
+        assert_eq!(&exact_48.out[16..32], b"1234567890123456");
+        assert!(exact_48.out[32..48].iter().all(|&b| b == 0));
+        assert_eq!(pending_bytes(&inotify), 0);
+
+        // Unnamed IN_IGNORED keeps len=0 (16 bytes total).
+        inotify.rm_watch(wd).unwrap();
+        assert_eq!(pending_bytes(&inotify), INOTIFY_EVENT_SIZE);
+        let mut short_15 = FaultingBuf::new(15, None);
+        assert!(matches!(
+            inotify.drain_events_into(&mut short_15),
+            Err(StarryError::InvalidInput)
+        ));
+        let mut exact_16 = FaultingBuf::new(16, None);
+        assert_eq!(inotify.drain_events_into(&mut exact_16).unwrap(), 16);
+        assert_eq!(
+            u32::from_ne_bytes(exact_16.out[4..8].try_into().unwrap()),
+            IN_IGNORED
+        );
+        assert_eq!(
+            u32::from_ne_bytes(exact_16.out[12..16].try_into().unwrap()),
+            0
+        );
+        assert_eq!(pending_bytes(&inotify), 0);
+    }
+
+    #[cfg(not(axtest))]
+    struct TestWakeCounter(core::sync::atomic::AtomicUsize);
+
+    #[cfg(not(axtest))]
+    impl TestWakeCounter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(core::sync::atomic::AtomicUsize::new(0)))
+        }
+
+        fn count(&self) -> usize {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    #[cfg(not(axtest))]
+    impl alloc::task::Wake for TestWakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(not(axtest))]
+    #[test]
+    fn concurrent_instance_registration_and_snapshot_pruning_preserves_live_entries() {
+        let registry: Arc<RawSpinLock<Vec<Weak<usize>>>> = Arc::new(RawSpinLock::new(Vec::new()));
+        let pinned = Arc::new(0x5a5a_usize);
+        try_push_irq_vec(&registry, Arc::downgrade(&pinned)).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+
+        for tid in 0..3 {
+            let registry = registry.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..64 {
+                    let ephemeral = Arc::new(tid * 1000 + iter);
+                    try_push_irq_vec(&registry, Arc::downgrade(&ephemeral)).unwrap();
+                    if (tid + iter) % 2 == 0 {
+                        drop(ephemeral);
+                    }
+                }
+            }));
+        }
+
+        for _ in 0..3 {
+            let registry = registry.clone();
+            let pinned = pinned.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..64 {
+                    let live = snapshot_live_weak(&registry);
+                    assert!(
+                        live.iter().any(|entry| Arc::ptr_eq(entry, &pinned)),
+                        "pinned live entry must never be lost during concurrent snapshot/pruning"
+                    );
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let final_live = snapshot_live_weak(&registry);
+        assert_eq!(final_live.len(), 1);
+        assert!(Arc::ptr_eq(&final_live[0], &pinned));
+        assert_eq!(registry.lock_irqsave().len(), 1);
+    }
+
+    #[cfg(not(axtest))]
+    #[test]
+    fn concurrent_oneshot_rm_watch_and_retirement_emit_single_ignored_without_missed_wakeup() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+
+        for round in 0..64 {
+            let inode = InodeKey::new(fs_id, 10_000 + round as u64);
+            let inotify = Inotify::new().unwrap();
+            let wd = inotify
+                .add_watch(
+                    inode,
+                    None,
+                    parse_opts(IN_MODIFY | IN_DELETE_SELF | IN_ONESHOT),
+                )
+                .unwrap();
+
+            let wake_counter = TestWakeCounter::new();
+            let waker = core::task::Waker::from(wake_counter.clone());
+            let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
+            unsafe {
+                inotify.register_shared(&mut registrar, IoEvents::IN);
+            }
+
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let t1_inotify = inotify.clone();
+            let t1_barrier = barrier.clone();
+            let t1 = std::thread::spawn(move || {
+                let snap = LocationSnapshot {
+                    inode,
+                    parent: None,
+                    binding: LocationBinding::Linked,
+                };
+                t1_barrier.wait();
+                t1_inotify.notify_snapshot(&snap, IN_MODIFY, 0);
+            });
+
+            let t2_inotify = inotify.clone();
+            let t2_barrier = barrier.clone();
+            let t2 = std::thread::spawn(move || {
+                t2_barrier.wait();
+                t2_inotify.rm_watch(wd)
+            });
+
+            let t3_inotify = inotify.clone();
+            let t3_barrier = barrier.clone();
+            let t3 = std::thread::spawn(move || {
+                t3_barrier.wait();
+                t3_inotify.retire_inode_watches(inode);
+            });
+
+            t1.join().unwrap();
+            let rm_res = t2.join().unwrap();
+            t3.join().unwrap();
+
+            assert_index_bijection(&inotify);
+            assert!(inotify.state.lock_irqsave().watches.is_empty());
+            assert!(
+                wake_counter.count() >= 1,
+                "waiter must be woken when watch terminates (round {round})"
+            );
+
+            let events = decode_events(&inotify);
+            let ignored_count = events.iter().filter(|e| e.1 == IN_IGNORED).count();
+            assert_eq!(
+                ignored_count, 1,
+                "expected exactly one IN_IGNORED: {events:?}"
+            );
+            match rm_res {
+                Ok(()) => assert_eq!(events, vec![(wd, IN_IGNORED, None)]),
+                Err(StarryError::InvalidInput) => {
+                    assert!(
+                        events == vec![(wd, IN_MODIFY, None), (wd, IN_IGNORED, None)]
+                            || events == vec![(wd, IN_DELETE_SELF, None), (wd, IN_IGNORED, None)],
+                        "unexpected event sequence when rm_watch lost race: {events:?}"
+                    );
+                }
+                Err(other) => panic!("unexpected rm_watch error: {other:?}"),
+            }
+            drop(registrar);
+        }
+    }
+
+    #[cfg(not(axtest))]
+    #[test]
+    fn steady_state_notification_performs_zero_heap_allocations() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let parent = InodeKey::new(fs_id, 70);
+        let child = InodeKey::new(fs_id, 71);
+
+        let inotify = Inotify::new().unwrap();
+        let wd = inotify
+            .add_watch(parent, None, parse_opts(IN_MODIFY))
+            .unwrap();
+        let snap = LocationSnapshot {
+            inode: child,
+            parent: Some((parent, Arc::from("steady.txt"))),
+            binding: LocationBinding::Linked,
+        };
+
+        // Warm up queue capacity outside the allocation audit.
+        inotify.notify_snapshot(&snap, 0, IN_MODIFY);
+        assert_eq!(
+            decode_events(&inotify),
+            vec![(
+                wd,
+                IN_MODIFY,
+                Some(alloc::string::String::from("steady.txt"))
+            )]
+        );
+
+        let allocs = crate::host_alloc::audit_allocations(|| {
+            inotify.notify_snapshot(&snap, 0, IN_MODIFY);
+        });
+        assert_eq!(
+            allocs, 0,
+            "steady-state notify_snapshot must not allocate under IRQ-save lock"
+        );
+        assert_eq!(
+            decode_events(&inotify),
+            vec![(
+                wd,
+                IN_MODIFY,
+                Some(alloc::string::String::from("steady.txt"))
             )]
         );
     }

@@ -158,9 +158,60 @@ impl VfsDomain {
 
     /// Registers a non-owning observer for domain-wide inode retirement events.
     pub fn register_inode_lifecycle_observer(&self, observer: Weak<dyn InodeLifecycleObserver>) {
-        let mut observers = self.inode_observers.lock_irqsave();
-        observers.retain(|existing| existing.strong_count() != 0);
-        observers.push(observer);
+        let mut replacement: Vec<Weak<dyn InodeLifecycleObserver>> = Vec::new();
+        let mut stale: Vec<Weak<dyn InodeLifecycleObserver>> = Vec::new();
+        let mut observer = Some(observer);
+        loop {
+            let (reserve_target, stale_target) = {
+                let mut observers = self.inode_observers.lock_irqsave();
+                if observers.len() < observers.capacity() {
+                    observers.push(observer.take().expect("observer available"));
+                    return;
+                }
+                let required = observers
+                    .len()
+                    .checked_add(1)
+                    .expect("VFS inode observer table overflow");
+                (
+                    required.max(observers.capacity().saturating_mul(2)).max(4),
+                    observers.len(),
+                )
+            };
+
+            replacement.reserve(reserve_target.saturating_sub(replacement.len()));
+            stale.reserve(stale_target.saturating_sub(stale.len()));
+
+            let mut observers = self.inode_observers.lock_irqsave();
+            if observers.len() < observers.capacity() {
+                observers.push(observer.take().expect("observer available"));
+                drop(observers);
+                drop(replacement);
+                drop(stale);
+                return;
+            }
+            let required = observers
+                .len()
+                .checked_add(1)
+                .expect("VFS inode observer table overflow");
+            if replacement.capacity() < required || stale.capacity() < observers.len() {
+                continue;
+            }
+            for existing in observers.drain(..) {
+                if existing.strong_count() != 0 {
+                    replacement.push(existing);
+                } else {
+                    stale.push(existing);
+                }
+            }
+            replacement.push(observer.take().expect("observer available"));
+            core::mem::swap(&mut *observers, &mut replacement);
+            drop(observers);
+            // Drop displaced backing storage and pruned Weak handles outside the
+            // IRQ-save spinlock so deallocation runs with IRQs enabled.
+            drop(replacement);
+            drop(stale);
+            return;
+        }
     }
 
     /// Notifies registered observers that an unlinked inode has reached zero
@@ -168,22 +219,7 @@ impl VfsDomain {
     ///
     /// Callers must invoke this outside backend and VFS namespace locks.
     pub fn notify_inode_retired(&self, filesystem: FilesystemId, inode: InodeId) {
-        let live: Vec<Arc<dyn InodeLifecycleObserver>> = {
-            let mut observers = self.inode_observers.lock_irqsave();
-            if observers.is_empty() {
-                return;
-            }
-            let mut live = Vec::with_capacity(observers.len());
-            observers.retain(|observer| {
-                if let Some(observer) = observer.upgrade() {
-                    live.push(observer);
-                    true
-                } else {
-                    false
-                }
-            });
-            live
-        };
+        let live = snapshot_live_weak(&self.inode_observers);
         for observer in live {
             observer.on_inode_retired(filesystem, inode);
         }
@@ -204,5 +240,128 @@ impl fmt::Debug for VfsDomain {
             .debug_struct("VfsDomain")
             .field("topology_version", &self.topology_version())
             .finish_non_exhaustive()
+    }
+}
+
+fn snapshot_live_weak<T: ?Sized>(registry_lock: &RawSpinLock<Vec<Weak<T>>>) -> Vec<Arc<T>> {
+    let mut live = Vec::new();
+    let mut stale = Vec::new();
+    loop {
+        let needed = {
+            let registry = registry_lock.lock_irqsave();
+            if registry.is_empty() {
+                drop(registry);
+                drop(stale);
+                return live;
+            }
+            registry.len()
+        };
+
+        live.reserve(needed.saturating_sub(live.len()));
+        stale.reserve(needed.saturating_sub(stale.len()));
+
+        let mut registry = registry_lock.lock_irqsave();
+        if registry.is_empty() {
+            drop(registry);
+            drop(stale);
+            return live;
+        }
+        if live.capacity() < registry.len() || stale.capacity() < registry.len() {
+            continue;
+        }
+
+        let mut write = 0;
+        for read in 0..registry.len() {
+            if let Some(strong) = registry[read].upgrade() {
+                live.push(strong);
+                if write != read {
+                    registry.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        while registry.len() > write {
+            if let Some(dead) = registry.pop() {
+                stale.push(dead);
+            }
+        }
+        drop(registry);
+        // Drop pruned Weak handles outside the IRQ-save spinlock so any final
+        // ArcInner deallocation runs with IRQs enabled.
+        drop(stale);
+        return live;
+    }
+}
+
+#[cfg(all(test, feature = "host-test"))]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+
+    use super::*;
+
+    struct CountingObserver(AtomicUsize);
+
+    impl InodeLifecycleObserver for CountingObserver {
+        fn on_inode_retired(&self, _filesystem: FilesystemId, _inode: InodeId) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn concurrent_observer_registration_and_snapshot_pruning_never_misses_live_observer() {
+        let domain = VfsDomain::new();
+        let fs_id = FilesystemId::allocate(&domain);
+        let pinned = Arc::new(CountingObserver(AtomicUsize::new(0)));
+        domain.register_inode_lifecycle_observer(
+            Arc::downgrade(&pinned) as Weak<dyn InodeLifecycleObserver>
+        );
+
+        let barrier = Arc::new(Barrier::new(5));
+        let mut handles = Vec::new();
+        for tid in 0..3 {
+            let domain = domain.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..64 {
+                    let ephemeral = Arc::new(CountingObserver(AtomicUsize::new(0)));
+                    domain.register_inode_lifecycle_observer(
+                        Arc::downgrade(&ephemeral) as Weak<dyn InodeLifecycleObserver>
+                    );
+                    if (tid + iter) % 2 == 0 {
+                        drop(ephemeral);
+                    }
+                }
+            }));
+        }
+
+        const NOTIFY_ROUNDS: usize = 64;
+        for tid in 0..2 {
+            let domain = domain.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..NOTIFY_ROUNDS {
+                    domain
+                        .notify_inode_retired(fs_id, InodeId::new((tid * 1000 + iter + 1) as u64));
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(pinned.0.load(Ordering::Acquire), NOTIFY_ROUNDS * 2);
+
+        // One final notification prunes all dropped ephemeral observers while
+        // keeping the pinned live observer registered.
+        domain.notify_inode_retired(fs_id, InodeId::new(99_999));
+        assert_eq!(pinned.0.load(Ordering::Acquire), NOTIFY_ROUNDS * 2 + 1);
+        assert_eq!(domain.inode_observers.lock_irqsave().len(), 1);
     }
 }
