@@ -53,7 +53,7 @@ struct registration {
 _Static_assert(sizeof(struct params) == 120 && sizeof(struct sqe) == 64 &&
                sizeof(struct cqe) == 16 && sizeof(struct registration) == 40, "ring ABI");
 
-enum { RECVMSG = 10, CANCEL = 14, SEND = 26, RECV = 27, PROVIDE = 31,
+enum { SENDMSG = 9, RECVMSG = 10, CANCEL = 14, CONNECT = 16, SEND = 26, RECV = 27, PROVIDE = 31,
        SELECT_BUFFER = 32, MULTISHOT = 2, BUFFER = 1, MORE = 2 };
 
 static struct params params;
@@ -266,8 +266,19 @@ static void multishot_accept(void)
     submit((struct sqe){ .op = 13, .fd = listener, .priority = 1, .tag = 20 });
     for (int i = 0; i < 2; ++i) {
         int client = socket(AF_INET, SOCK_STREAM, 0);
-        CHECK(client >= 0 && connect(client, (struct sockaddr *)&addr, len) == 0);
-        struct cqe accepted = completion();
+        CHECK(client >= 0);
+        struct cqe accepted;
+        if (i == 0) {
+            CHECK(connect(client, (struct sockaddr *)&addr, len) == 0);
+            accepted = completion();
+        } else {
+            submit((struct sqe){ .op = CONNECT, .fd = client, .addr = (uintptr_t)&addr,
+                                 .off = len, .tag = 24 });
+            struct cqe a = completion(), b = completion();
+            struct cqe connected = a.tag == 24 ? a : b;
+            accepted = a.tag == 24 ? b : a;
+            CHECK(connected.tag == 24 && connected.res == 0 && connected.flags == 0);
+        }
         CHECK(accepted.tag == 20 && accepted.res >= 0 && (accepted.flags & MORE));
         char first[2] = {0}, second[3] = {0};
         struct iovec vectors[] = {{first, sizeof(first)}, {NULL, 0}, {second, sizeof(second)}};
@@ -280,7 +291,12 @@ static void multishot_accept(void)
         struct cqe full = completion();
         CHECK(full.tag == 23 && full.res == 5);
         CHECK(!memcmp(first, "AB", 2) && !memcmp(second, "CDE", 3));
-        CHECK(send(client, "XY", 2, 0) == 2);
+        struct iovec out[] = {{"X", 1}, {"Y", 1}};
+        struct msghdr outgoing = { .msg_iov = out, .msg_iovlen = 2 };
+        submit((struct sqe){ .op = SENDMSG, .fd = client, .addr = (uintptr_t)&outgoing,
+                             .len = 1, .tag = 25 });
+        struct cqe sent = completion();
+        CHECK(sent.tag == 25 && sent.res == 2 && sent.flags == 0);
         char data[4] = {0};
         submit((struct sqe){ .op = RECV, .fd = accepted.res, .addr = (uintptr_t)data,
                              .len = 4, .op_flags = MSG_WAITALL, .tag = 21 });
