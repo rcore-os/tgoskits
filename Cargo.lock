@@ -1623,6 +1623,7 @@ name = "axaddrspace"
 version = "0.6.0"
 dependencies = [
  "assert_matches",
+ "ax-cpu",
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-memory-set",
@@ -2159,6 +2160,9 @@ dependencies = [
 [[package]]
 name = "axvm-execution"
 version = "0.1.0"
+dependencies = [
+ "axvm-types",
+]
 
 [[package]]
 name = "axvm-kernel-tests"

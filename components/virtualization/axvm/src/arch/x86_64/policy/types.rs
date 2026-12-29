@@ -17,6 +17,7 @@ use core::{
     ops::{Add, AddAssign},
 };
 
+use ax_cpu::virtualization::{SvmExitCode, VmxExitInfo, VmxExitReason};
 use bitflags::bitflags;
 
 use crate::arch::x86_64::policy::decode::X86ByteRegister;
@@ -374,6 +375,44 @@ impl X86NestedPagingConfig {
 /// Placeholder retirement `RIP` for a device-serviced exit still inside the decoder.
 pub(crate) const UNRESOLVED_NEXT_RIP: u64 = 0;
 
+/// Guest entry failed before the first guest instruction could execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum X86EntryFailure {
+    /// The decoded VMX basic exit reason, or its unrecognized raw code.
+    Vmx(Result<VmxExitReason, u32>),
+    /// SVM rejected an invalid guest state.
+    SvmInvalid,
+    /// SVM could not accept the entry and no recovery action was taken.
+    SvmBusy,
+}
+
+impl X86EntryFailure {
+    /// VMX exposes the basic exit reason even for unrecognized failures.
+    pub(crate) fn vmx(exit: &VmxExitInfo) -> Option<Self> {
+        exit.entry_failure.then_some(Self::Vmx(exit.exit_reason))
+    }
+
+    /// Neither rejection is recoverable without changing the guest state.
+    pub(crate) fn svm(code: Result<SvmExitCode, u64>) -> Option<Self> {
+        match code {
+            Ok(SvmExitCode::Invalid) => Some(Self::SvmInvalid),
+            Ok(SvmExitCode::Busy) => Some(Self::SvmBusy),
+            _ => None,
+        }
+    }
+}
+
+impl core::fmt::Display for X86EntryFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Vmx(Ok(reason)) => write!(f, "VMX {reason:?} ({:#x})", *reason as u32),
+            Self::Vmx(Err(raw)) => write!(f, "VMX unknown reason ({raw:#x})"),
+            Self::SvmInvalid => f.write_str("SVM Invalid"),
+            Self::SvmBusy => f.write_str("SVM Busy"),
+        }
+    }
+}
+
 /// VM-exit reason returned by the x86 vCPU core.
 ///
 /// Device-serviced port-I/O, MMIO and MSR exits carry the guest `RIP` they must
@@ -475,10 +514,7 @@ pub enum X86VmExit {
     /// The guest requested system power-off.
     SystemDown,
     /// VM entry failed in hardware.
-    FailEntry {
-        /// Hardware entry-failure reason.
-        hardware_entry_failure_reason: usize,
-    },
+    FailEntry(X86EntryFailure),
     /// The exit was handled inside the x86 core.
     Nothing,
 }

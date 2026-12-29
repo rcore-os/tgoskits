@@ -184,7 +184,7 @@ impl Owner {
             // Activation may have reached only some vCPU owners.
             run.pending_memory
                 .as_ref()
-                .map(|pending| &pending.candidate),
+                .map(|pending| pending.staged.owner()),
         );
         if owners.unknown.is_none() {
             owners.unknown = match &self.vm.resources.host_access {

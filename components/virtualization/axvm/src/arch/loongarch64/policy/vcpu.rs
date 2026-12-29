@@ -63,9 +63,9 @@ pub(crate) struct LoongArchVcpu<H: LoongArchHostOps> {
 // field is `ax_cpu::virtualization::Vcpu`, whose `PhantomData<*mut ()>` marker
 // guards against moving an active LVZ binding between CPUs. AxVM transfers
 // this value only while unbound. Crate code must never move or replace the
-// bound backend. `AxVCpu::with_backend_bound_current_cpu` uses
-// `with_exclusive_scope` to hold a `PreemptGuard` and CPU pin across
-// `Bindings::try_begin` and `axvm_execution::with_bound`.
+// bound backend. `AxVCpu::with_engine_scope` calls `RunSession::run_once`.
+// Its call to `PinnedBackend::with_pin` holds a `PreemptGuard` and CPU pin
+// across `Bindings::try_begin` and `axvm_execution::with_bound`.
 // `PinnedBackend` forwards load and unload through `VmArchVcpuOps` to
 // `LoongArchVcpu::bind` and `LoongArchVcpu::unbind`. After a successful bind,
 // cleanup runs on the same CPU even on error or unwind. If unloading fails,

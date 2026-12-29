@@ -1,12 +1,6 @@
 //! Lifecycle responsibilities of the unique lifecycle owner.
 
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{Confirmation, Owner, RunState};
 use crate::{
@@ -117,7 +111,7 @@ impl Owner {
             ports,
             services,
             architecture,
-            admission: Arc::new(AtomicBool::new(false)),
+            admission: Arc::new(axvm_execution::Vm::new()),
             committed,
             decode,
             participants: BTreeMap::new(),
@@ -205,7 +199,7 @@ impl Owner {
             let run = self.run.as_mut().expect("started run");
             run.signals
                 .set_poll_owner(instances.first().map(|instance| instance.vcpu_id))?;
-            run.admission.store(true, Ordering::Release);
+            run.admission.open();
             for member in run.participants.values() {
                 run.signals
                     .kick(member.instance.vcpu_id)
@@ -381,7 +375,7 @@ impl Owner {
 
     pub(super) fn open_run(&self) -> AxVmResult {
         let run = self.run.as_ref().expect("open prepared run");
-        run.admission.store(true, Ordering::Release);
+        run.admission.open();
         for member in run.participants.values().filter(|member| !member.returned) {
             run.signals.kick(member.instance.vcpu_id)?;
         }
@@ -551,7 +545,7 @@ impl Owner {
         self.state = VmStatus::Stopping;
         self.publish();
         let run = self.run.as_mut().expect("stopping run");
-        run.admission.store(false, Ordering::Release);
+        run.admission.close();
         run.signals.close_interrupts();
         for (_, reply) in std::mem::take(&mut run.startup_replies) {
             reply

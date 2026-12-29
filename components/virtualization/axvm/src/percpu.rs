@@ -11,9 +11,9 @@ use crate::{
 };
 
 #[ax_percpu::def_percpu]
-static mut AXVM_PER_CPU: AxVMPerCpu = AxVMPerCpu::new_uninit();
+static mut AXVM_PER_CPU: AxVMPerCpu = AxVMPerCpu::empty();
 
-static ENABLED_CPU_MASK: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static CPUS: axvm_execution::CpuSet = axvm_execution::CpuSet::new();
 const MAX_TRACKED_CPUS: usize = usize::BITS as usize;
 static CPU_MAX_GPT_LEVELS: [AtomicUsize; MAX_TRACKED_CPUS] =
     [const { AtomicUsize::new(0) }; MAX_TRACKED_CPUS];
@@ -34,19 +34,11 @@ pub(crate) fn cpu_vector_register_bytes(cpu_id: usize) -> Option<usize> {
 }
 
 pub(crate) fn reset_enabled_cpu_mask() {
-    ENABLED_CPU_MASK.store(0, Ordering::Release);
-}
-
-pub(crate) fn mark_cpu_enabled(cpu_id: usize) {
-    let Some(cpu_bit) = 1usize.checked_shl(cpu_id as u32) else {
-        warn!("host CPU ID {cpu_id} exceeds AxVM enabled CPU mask width");
-        return;
-    };
-    ENABLED_CPU_MASK.fetch_or(cpu_bit, Ordering::AcqRel);
+    CPUS.reset();
 }
 
 pub(crate) fn enabled_cpu_mask() -> usize {
-    ENABLED_CPU_MASK.load(Ordering::Acquire)
+    CPUS.mask()
 }
 
 /// Selects one value from the immutable capability snapshot published by a
@@ -75,45 +67,45 @@ pub(crate) fn select_cpu_virtualization_capability<R>(
     ))
 }
 
-pub(crate) fn init_current_cpu() -> AxVmResult {
-    with_current_percpu_mut(|percpu| percpu.init(default_host().this_cpu_id()))
-}
-
+// AxVisor keeps the static slot enabled until machine shutdown. Construction,
+// enable and capability publication must observe one pinned physical CPU.
 pub(crate) fn enable_current_cpu() -> AxVmResult {
     with_current_percpu_mut(|percpu| {
-        percpu.hardware_enable()?;
         let cpu_id = default_host().this_cpu_id();
-        #[cfg(target_arch = "riscv64")]
-        if let Some(bytes) = CPU_VECTOR_REGISTER_BYTES.get(cpu_id) {
-            bytes.store(
-                ax_cpu::capability::vector_register_bytes().unwrap_or(0),
-                Ordering::Release,
-            );
-        }
-        if let Some(levels) = CPU_MAX_GPT_LEVELS.get(cpu_id) {
-            levels.store(
-                percpu.arch_checked().max_guest_page_table_levels(),
-                Ordering::Release,
-            );
-        }
-        if let Some(bits) = CPU_GPA_BITS.get(cpu_id) {
-            bits.store(
-                percpu.arch_checked().guest_phys_addr_bits(),
-                Ordering::Release,
-            );
-        }
-        if let Some(frequency) = percpu.arch_checked().timer_frequency_hz()
-            && let Some(recorded) = CPU_TIMER_FREQUENCY_HZ.get(cpu_id)
-        {
-            recorded.store(frequency, Ordering::Release);
-        }
-        Ok(())
+        percpu.init(cpu_id).map_err(|error| {
+            crate::vcpu::map_vcpu_backend_error("initialize per-CPU virtualization", error)
+        })?;
+        percpu
+            .enable(cpu_id, &CPUS, |arch| record_capabilities(cpu_id, arch))
+            .map_err(|error| {
+                crate::vcpu::map_vcpu_backend_error("enable hardware virtualization", error)
+            })
     })
 }
 
+fn record_capabilities(cpu_id: usize, arch: &impl VmArchPerCpuOps) {
+    #[cfg(target_arch = "riscv64")]
+    if let Some(bytes) = CPU_VECTOR_REGISTER_BYTES.get(cpu_id) {
+        bytes.store(
+            ax_cpu::capability::vector_register_bytes().unwrap_or(0),
+            Ordering::Release,
+        );
+    }
+    if let Some(levels) = CPU_MAX_GPT_LEVELS.get(cpu_id) {
+        levels.store(arch.max_guest_page_table_levels(), Ordering::Release);
+    }
+    if let Some(bits) = CPU_GPA_BITS.get(cpu_id) {
+        bits.store(arch.guest_phys_addr_bits(), Ordering::Release);
+    }
+    if let Some(frequency) = arch.timer_frequency_hz()
+        && let Some(recorded) = CPU_TIMER_FREQUENCY_HZ.get(cpu_id)
+    {
+        recorded.store(frequency, Ordering::Release);
+    }
+}
+
 fn cpu_enabled(cpu_id: usize) -> Option<()> {
-    let cpu_bit = 1usize.checked_shl(cpu_id as u32)?;
-    (enabled_cpu_mask() & cpu_bit != 0).then_some(())
+    CPUS.enabled(cpu_id).then_some(())
 }
 
 fn with_current_percpu_mut<R>(operation: impl FnOnce(&mut AxVMPerCpu) -> R) -> R {

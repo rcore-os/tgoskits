@@ -395,3 +395,70 @@ fn test_translate_and_get_limit() {
     let out_of_range = GuestPhysAddr::from_usize(0x30000);
     assert!(addr_space.translate_and_get_limit(out_of_range).is_none());
 }
+
+#[test]
+fn staging_a_bad_second_range_preserves_the_live_root_and_retires_backing_in_order() {
+    use std::sync::Arc;
+
+    use axaddrspace::{LinearMapping, MappingOwner, Stage2Root};
+
+    struct Grants {
+        _pin: Arc<()>,
+        mappings: Vec<LinearMapping>,
+    }
+
+    // SAFETY: the mock HAL owns the whole test region under mock_hal_test.
+    // These entries never reach hardware, and only the mock table consumes them.
+    unsafe impl MappingOwner for Grants {
+        fn mappings(&self) -> impl Iterator<Item = LinearMapping> {
+            self.mappings.iter().copied()
+        }
+    }
+
+    let _guard = mock_hal_test();
+    let (mut space, base, size) = setup_test_addr_space();
+    let original = LinearMapping {
+        guest: base,
+        host: PhysAddr::from(BASE_PADDR),
+        size: 4096,
+        flags: MappingFlags::READ,
+    };
+    let mut live = Grants {
+        _pin: Arc::new(()),
+        mappings: vec![original],
+    };
+    let old = Arc::downgrade(&live._pin);
+    Stage2Root::populate_inactive(&mut space, &live).unwrap();
+    let first_root = space.page_table_root();
+    let replacement = LinearMapping {
+        host: original.host + 4096,
+        ..original
+    };
+    let invalid = LinearMapping {
+        guest: base + size,
+        ..replacement
+    };
+    let bad = Grants {
+        _pin: Arc::new(()),
+        mappings: vec![replacement, invalid],
+    };
+    let rejected = Arc::downgrade(&bad._pin);
+    assert!(matches!(
+        Stage2Root::prepare(MockNestedPageTable::new(), base, size, bad),
+        Err(AddrSpaceError::OutOfRange { .. })
+    ));
+    assert!(rejected.upgrade().is_none());
+    assert_eq!(space.page_table_root(), first_root);
+    assert_eq!(space.linear_mappings().unwrap(), [original]);
+    let good = Grants {
+        _pin: Arc::new(()),
+        mappings: vec![replacement],
+    };
+    let staged = Stage2Root::prepare(MockNestedPageTable::new(), base, size, good).unwrap();
+    let previous = staged.replace(&mut space, &mut live);
+    assert_ne!(space.page_table_root(), first_root);
+    assert_eq!(space.linear_mappings().unwrap(), [replacement]);
+    assert!(old.upgrade().is_some());
+    drop(previous);
+    assert!(old.upgrade().is_none());
+}

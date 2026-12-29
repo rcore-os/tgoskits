@@ -3,7 +3,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod cpu;
+mod exit;
+mod session;
+
 use core::sync::atomic::{AtomicUsize, Ordering, fence};
+
+pub use cpu::{CpuSet, CpuState};
+pub use exit::*;
+pub use session::{HostOps, Loaded, RunError, RunSession, Vcpu, Vm};
 
 const OUTSIDE: usize = 0;
 const EXITING: usize = 1;
@@ -40,7 +48,10 @@ impl GuestMode {
     }
 
     /// Requests one exit after the caller has published its pending work.
-    /// Only the first remote claimant needs to send a CPU notification.
+    /// The first remote claimant owns notification. It must keep the returned
+    /// target until transport accepts the notification or entry ends. A later
+    /// `None` (including an already exiting guest) acknowledges neither delivery
+    /// nor hardware unload. A failed send must not silently strand the owner.
     pub fn request_exit(&self, current_cpu: usize) -> Option<usize> {
         fence(Ordering::SeqCst);
         let old = self
@@ -51,6 +62,15 @@ impl GuestMode {
             .ok()?;
         let target = (old >> 1) - 1;
         (target != current_cpu).then_some(target)
+    }
+
+    /// Whether an exit request is currently pending on this target CPU.
+    /// Only use this snapshot to retry a harmless, coalescible notification.
+    /// The same CPU can be reused by a later entry. This is neither a generation
+    /// check nor an acknowledgement of notification, exit, or unload.
+    pub fn exit_pending_on(&self, cpu: usize) -> bool {
+        let word = self.0.load(Ordering::Acquire);
+        word & EXITING != 0 && (word >> 1) - 1 == cpu
     }
 
     /// Snapshot only. This does not prove hardware retirement or block reentry.

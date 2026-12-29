@@ -20,12 +20,22 @@ extern crate log;
 extern crate alloc;
 
 mod address_space;
+#[cfg(target_arch = "x86_64")]
+mod ept;
 mod error;
 mod memory_accessor;
+#[cfg(target_arch = "x86_64")]
+mod npt;
 mod paging;
+mod stage2;
 
 pub use address_space::{AddrSpace, Backend, LinearMapping};
 pub use axvm_types::MappingFlags;
+#[cfg(target_arch = "x86_64")]
+pub use ept::EptPageTableMetadata;
 pub use error::{AddrSpaceError, AddrSpaceResult};
 pub use memory_accessor::GuestMemoryAccessor;
+#[cfg(target_arch = "x86_64")]
+pub use npt::NptPageTableMetadata;
 pub use paging::{NestedPageTableOps, PageSize};
+pub use stage2::{MappingOwner, Stage2Root};

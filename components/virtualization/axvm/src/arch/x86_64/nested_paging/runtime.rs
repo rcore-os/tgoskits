@@ -1,11 +1,10 @@
 //! Runtime dispatch and shared entry translation for x86 nested page tables.
 
 use ax_memory_addr::{PhysAddr, VirtAddr};
-use axaddrspace::{AddrSpaceResult, NestedPageTableOps, PageSize};
+use axaddrspace::{
+    AddrSpaceResult, EptPageTableMetadata, NestedPageTableOps, NptPageTableMetadata, PageSize,
+};
 use axvm_types::{GuestPhysAddr, MappingFlags};
-use page_table_generic as ptg;
-
-use super::{ept::EptPageTableMetadata, npt::NptPageTableMetadata};
 
 // EPT and NPT share the page-table walk geometry, but their entry encodings and
 // permission semantics differ. Keeping distinct aliases prevents selecting an
@@ -159,12 +158,6 @@ impl<H: crate::host::PagingHandler + 'static> NestedPageTableOps for NestedPageT
         }?)
     }
 }
-
-/// The VM owner closes guest admission and waits for hardware exit before
-/// mutating these tables. Every subsequent Vcpu::run invalidates its local
-/// EPT/NPT context; host INVLPG/CR3 cannot invalidate either nested format.
-/// Initial construction and destruction occur while this VM cannot run.
-pub(super) fn flush_nested_page_table(_vaddr: Option<ptg::VirtAddr>) {}
 
 /// Retires cached translations for a retired nested-paging root on this CPU.
 ///

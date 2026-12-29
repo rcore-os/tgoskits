@@ -4,8 +4,6 @@ use ax_cpu::paging::{EptEntry as Descriptor, EptFlags, EptMemoryType, PageTableE
 use axvm_types::{HostPhysAddr, MappingFlags};
 use page_table_generic as ptg;
 
-use super::runtime::flush_nested_page_table;
-
 /// Translates VM policy into hardware flags without duplicating bit encoding.
 fn descriptor_flags(flags: MappingFlags) -> EptFlags {
     let mut result = EptFlags::empty();
@@ -36,7 +34,7 @@ fn mapping_flags(flags: EptFlags) -> MappingFlags {
 /// Binds the VM's mapping policy to the CPU-owned descriptor encoding.
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
-pub(super) struct EptEntry(Descriptor);
+pub struct EptEntry(Descriptor);
 
 impl PageTableEntry for EptEntry {
     type PteConfig = MappingFlags;
@@ -85,7 +83,7 @@ impl PageTableEntry for EptEntry {
 
 #[derive(Clone, Copy)]
 /// EPT geometry and invalidation callback supplied to the generic walker.
-pub(super) struct EptPageTableMetadata;
+pub struct EptPageTableMetadata;
 
 impl ptg::TableMeta for EptPageTableMetadata {
     type P = EptEntry;
@@ -95,7 +93,7 @@ impl ptg::TableMeta for EptPageTableMetadata {
     const MAX_BLOCK_LEVEL: usize = 3;
     const STRICT_ADDRESS_WIDTH: bool = true;
 
-    fn flush(vaddr: Option<ptg::VirtAddr>) {
-        flush_nested_page_table(vaddr);
-    }
+    // The VM owner retires this nested context on every relevant CPU after
+    // guest exit. A host INVLPG cannot flush either EPT or NPT translations.
+    fn flush(_vaddr: Option<ptg::VirtAddr>) {}
 }
