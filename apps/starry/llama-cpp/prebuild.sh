@@ -55,7 +55,8 @@ verify_sha256() {
     local file="$1"
     local expected="$2"
     if [[ -z "$expected" ]]; then
-        return 0
+        echo "error: missing expected sha256 checksum for $file" >&2
+        return 1
     fi
     local actual
     actual="$(sha256sum "$file" | awk '{print $1}')"
@@ -112,11 +113,20 @@ find_musl_toolchain() {
         fi
     done
 
+    local tc_sha="${LLAMA_MUSL_TOOLCHAIN_SHA256:-}"
+    if [[ -z "$tc_sha" ]]; then
+        case "$target_arch" in
+            x86_64)  tc_sha="c5d410d9f82a4f24c549fe5d24f988f85b2679b452413a9f7e5f7b956f2fe7ea" ;;
+            aarch64) tc_sha="c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38" ;;
+            riscv64) tc_sha="db0bc413bd4a93f2012cc74b9ba0c4af29d8bc18b88e9c61998738ccb918604b" ;;
+        esac
+    fi
+
     local tc_dir="$cache_dir/toolchains"
     local tc_tgz="$tc_dir/${prefix}-cross.tgz"
     local tc_url="https://github.com/arceos-org/setup-musl/releases/download/prebuilt/${prefix}-cross.tgz"
     mkdir -p "$tc_dir"
-    download_cached "$tc_url" "$tc_tgz" ""
+    download_cached "$tc_url" "$tc_tgz" "$tc_sha"
 
     local tc_stage="$work_tmp/tc-${prefix}"
     mkdir -p "$tc_stage"
@@ -145,11 +155,11 @@ build_binaries() {
     local build_dir="$cache_dir/build-${arch}-${llama_version}"
     local build_stage="$work_tmp/build-${arch}-${llama_version}"
 
-    local sha_check="$llama_src_sha256"
     if [[ "$llama_version" != "b5092" && -z "${LLAMA_SRC_SHA256:-}" ]]; then
-        sha_check=""
+        echo "error: LLAMA_SRC_SHA256 is required when overriding LLAMA_VERSION ($llama_version)" >&2
+        exit 1
     fi
-    download_cached "$llama_src_url" "$src_tgz" "$sha_check"
+    download_cached "$llama_src_url" "$src_tgz" "$llama_src_sha256"
 
     if [[ ! -f "$src_dir/CMakeLists.txt" ]]; then
         local src_stage="$work_tmp/src-${llama_version}"
@@ -239,17 +249,15 @@ else
     download_cached "$llama_tiny_model_url" "$tiny_model" "$llama_tiny_model_sha256"
 fi
 
-[[ -x "$bin_dir/llama-cli" ]] || { echo "error: missing $bin_dir/llama-cli" >&2; exit 1; }
+for bin_name in llama-cli llama-server llama-embedding; do
+    [[ -x "$bin_dir/$bin_name" ]] || { echo "error: missing required binary $bin_dir/$bin_name" >&2; exit 1; }
+done
 [[ -f "$main_model" ]] || { echo "error: missing main model $main_model" >&2; exit 1; }
 [[ -f "$tiny_model" ]] || { echo "error: missing tiny model $tiny_model" >&2; exit 1; }
 
-install -Dm0755 "$bin_dir/llama-cli" "$overlay_dir/opt/llama/llama-cli"
-if [[ -x "$bin_dir/llama-server" ]]; then
-    install -Dm0755 "$bin_dir/llama-server" "$overlay_dir/opt/llama/llama-server"
-fi
-if [[ -x "$bin_dir/llama-embedding" ]]; then
-    install -Dm0755 "$bin_dir/llama-embedding" "$overlay_dir/opt/llama/llama-embedding"
-fi
+for bin_name in llama-cli llama-server llama-embedding; do
+    install -Dm0755 "$bin_dir/$bin_name" "$overlay_dir/opt/llama/$bin_name"
+done
 install -Dm0644 "$main_model" "$overlay_dir/opt/llama/tiny-llm-q4_0.gguf"
 install -Dm0644 "$tiny_model" "$overlay_dir/opt/llama/stories260K.gguf"
 install -Dm0755 "$app_dir/llama-cpp-test.sh" "$overlay_dir/usr/bin/llama-cpp-test.sh"

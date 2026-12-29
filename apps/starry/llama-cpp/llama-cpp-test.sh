@@ -34,6 +34,10 @@ pass_stage() {
 mkdir -p "$TMP_DIR" || fail "mkdir-tmp"
 test -x "$LLAMA_CLI" || chmod +x "$LLAMA_CLI" 2>/dev/null || fail "missing-llama-cli"
 test -x "$LLAMA_CLI" || fail "missing-llama-cli"
+test -x "$LLAMA_EMBED" || chmod +x "$LLAMA_EMBED" 2>/dev/null || fail "missing-llama-embedding"
+test -x "$LLAMA_EMBED" || fail "missing-llama-embedding"
+test -x "$LLAMA_SERVER" || chmod +x "$LLAMA_SERVER" 2>/dev/null || fail "missing-llama-server"
+test -x "$LLAMA_SERVER" || fail "missing-llama-server"
 test -f "$MAIN_MODEL" || fail "missing-main-model"
 test -f "$TINY_MODEL" || fail "missing-tiny-model"
 
@@ -125,17 +129,16 @@ if [ "$RC" -ne 0 ] || [ ! -s "$TMP_DIR/l5.out" ]; then
 fi
 pass_stage "L5-prompt-file-sampling"
 
-# L6: embedding generation (if binary present); b5092 requires n_batch >= n_ctx
-if [ -x "$LLAMA_EMBED" ]; then
-    "$LLAMA_EMBED" -m "$TINY_MODEL" --pooling mean --embd-output-format json -c 128 -b 128 -ub 128 -p "hello world" -t 1 < /dev/null > "$TMP_DIR/l6.out" 2> "$TMP_DIR/l6.err"
-    RC=$?
-    if [ "$RC" -ne 0 ] || ! grep -qE '"embedding"|[-]?[0-9]+\.[0-9]+' "$TMP_DIR/l6.out"; then
-        tail -n 30 "$TMP_DIR/l6.err"
-        cat "$TMP_DIR/l6.out"
-        fail "L6-embedding rc=$RC"
-    fi
-    pass_stage "L6-embedding"
+# L6: embedding generation; b5092 requires n_batch >= n_ctx
+"$LLAMA_EMBED" -m "$TINY_MODEL" --pooling mean --embd-output-format json -c 128 -b 128 -ub 128 -p "hello world" -t 1 < /dev/null > "$TMP_DIR/l6.out" 2> "$TMP_DIR/l6.err"
+RC=$?
+tr -d '\r\n' < "$TMP_DIR/l6.out" > "$TMP_DIR/l6.flat"
+if [ "$RC" -ne 0 ]     || ! grep -qE '"object"[[:space:]]*:[[:space:]]*"embedding"' "$TMP_DIR/l6.flat"     || ! grep -qE '"embedding"[[:space:]]*:[[:space:]]*\[[[:space:]]*-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?([[:space:]]*,[[:space:]]*-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?)*[[:space:]]*\]' "$TMP_DIR/l6.flat"; then
+    tail -n 30 "$TMP_DIR/l6.err"
+    cat "$TMP_DIR/l6.out"
+    fail "L6-embedding rc=$RC"
 fi
+pass_stage "L6-embedding"
 
 # L7: llama-server loopback HTTP API (/health, /v1/models, /completion, SIGTERM)
 http_get() {
@@ -168,57 +171,55 @@ http_post_json() {
     fi
 }
 
-if [ -x "$LLAMA_SERVER" ]; then
-    "$LLAMA_SERVER" -m "$TINY_MODEL" --host 127.0.0.1 --port "$SERVER_PORT" -t 2 -c 128 < /dev/null > "$TMP_DIR/server.log" 2>&1 &
-    SERVER_PID=$!
+"$LLAMA_SERVER" -m "$TINY_MODEL" --host 127.0.0.1 --port "$SERVER_PORT" -t 2 -c 128 < /dev/null > "$TMP_DIR/server.log" 2>&1 &
+SERVER_PID=$!
 
-    READY=0
-    i=0
-    while [ "$i" -lt 60 ]; do
-        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-            tail -n 30 "$TMP_DIR/server.log"
-            fail "L7-server-exited-early"
-        fi
-        HEALTH="$(http_get /health 2>/dev/null || true)"
-        if echo "$HEALTH" | grep -q '"ok"'; then
-            READY=1
-            break
-        fi
-        i=$((i + 1))
-        sleep 1
-    done
-    if [ "$READY" -ne 1 ]; then
-        echo "LAST_HEALTH=$HEALTH"
+READY=0
+i=0
+while [ "$i" -lt 60 ]; do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
         tail -n 30 "$TMP_DIR/server.log"
-        fail "L7-server-health-timeout"
+        fail "L7-server-exited-early"
     fi
-
-    MODELS="$(http_get /v1/models 2>&1)"
-    RC=$?
-    if [ "$RC" -ne 0 ] || ! echo "$MODELS" | grep -q '"data"'; then
-        echo "MODELS=$MODELS"
-        tail -n 30 "$TMP_DIR/server.log"
-        fail "L7-server-models rc=$RC"
+    HEALTH="$(http_get /health 2>/dev/null || true)"
+    if echo "$HEALTH" | grep -q '"ok"'; then
+        READY=1
+        break
     fi
-
-    REQ_BODY='{"prompt":"Once upon a time","n_predict":8,"temperature":0,"seed":42}'
-    COMP="$(http_post_json /completion "$REQ_BODY" 2>&1)"
-    RC=$?
-    if [ "$RC" -ne 0 ] || ! echo "$COMP" | grep -q '"content"'; then
-        echo "COMP=$COMP"
-        tail -n 30 "$TMP_DIR/server.log"
-        fail "L7-server-completion rc=$RC"
-    fi
-
-    kill -TERM "$SERVER_PID" 2>/dev/null || fail "L7-server-kill"
-    wait "$SERVER_PID"
-    STOP_RC=$?
-    SERVER_PID=""
-    if [ "$STOP_RC" -ne 0 ] && [ "$STOP_RC" -ne 143 ]; then
-        tail -n 30 "$TMP_DIR/server.log"
-        fail "L7-server-sigterm rc=$STOP_RC"
-    fi
-    pass_stage "L7-server-http"
+    i=$((i + 1))
+    sleep 1
+done
+if [ "$READY" -ne 1 ]; then
+    echo "LAST_HEALTH=$HEALTH"
+    tail -n 30 "$TMP_DIR/server.log"
+    fail "L7-server-health-timeout"
 fi
+
+MODELS="$(http_get /v1/models 2>&1)"
+RC=$?
+if [ "$RC" -ne 0 ] || ! echo "$MODELS" | grep -q '"data"'; then
+    echo "MODELS=$MODELS"
+    tail -n 30 "$TMP_DIR/server.log"
+    fail "L7-server-models rc=$RC"
+fi
+
+REQ_BODY='{"prompt":"Once upon a time","n_predict":8,"temperature":0,"seed":42}'
+COMP="$(http_post_json /completion "$REQ_BODY" 2>&1)"
+RC=$?
+if [ "$RC" -ne 0 ] || ! echo "$COMP" | grep -q '"content"'; then
+    echo "COMP=$COMP"
+    tail -n 30 "$TMP_DIR/server.log"
+    fail "L7-server-completion rc=$RC"
+fi
+
+kill -TERM "$SERVER_PID" 2>/dev/null || fail "L7-server-kill"
+wait "$SERVER_PID"
+STOP_RC=$?
+SERVER_PID=""
+if [ "$STOP_RC" -ne 0 ] && [ "$STOP_RC" -ne 143 ]; then
+    tail -n 30 "$TMP_DIR/server.log"
+    fail "L7-server-sigterm rc=$STOP_RC"
+fi
+pass_stage "L7-server-http"
 
 echo "LLAMA_TEST_PASSED"

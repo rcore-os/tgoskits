@@ -16,8 +16,11 @@
 | 源码 | `ggml-org/llama.cpp` `b5092` | `d5a49636319a5399a53b2429f06cd6e28032da8af3531a52b8088e4f72dabbf9` |
 | 主模型（注入为 `tiny-llm-q4_0.gguf`） | `SmolLM2-135M-Instruct-Q4_0.gguf`（88 MiB） | `bcc3af2849ad6095af57e9b5cd43775256efdc66e306acb529172f92d0c04b03` |
 | 轻量模型（`stories260K.gguf`） | `ggml-org/tiny-llamas` `stories260K.gguf`（1.2 MiB） | `047bf46455a544931cff6fef14d7910154c56afbc23ab1c5e56a72e69912c04b` |
+| 工具链（按需下载） | `setup-musl` `x86_64-linux-musl-cross.tgz` | `c5d410d9f82a4f24c549fe5d24f988f85b2679b452413a9f7e5f7b956f2fe7ea` |
+| 工具链（按需下载） | `setup-musl` `aarch64-linux-musl-cross.tgz` | `c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38` |
+| 工具链（按需下载） | `setup-musl` `riscv64-linux-musl-cross.tgz` | `db0bc413bd4a93f2012cc74b9ba0c4af29d8bc18b88e9c61998738ccb918604b` |
 
-常用环境变量覆盖：`LLAMA_BIN_DIR`、`LLAMA_MODEL_PATH`、`LLAMA_TINY_MODEL_PATH`、`LLAMA_CACHE_DIR`、`LLAMA_VERSION`、`LLAMA_SRC_URL`、`LLAMA_MODEL_URL`、`LLAMA_TINY_MODEL_URL`。
+常用环境变量覆盖：`LLAMA_BIN_DIR`（须同时包含 `llama-cli`、`llama-server`、`llama-embedding`）、`LLAMA_MODEL_PATH`、`LLAMA_TINY_MODEL_PATH`、`LLAMA_CACHE_DIR`、`LLAMA_VERSION`、`LLAMA_SRC_URL`、`LLAMA_SRC_SHA256`（覆盖 `LLAMA_VERSION` 时必填）、`LLAMA_MODEL_URL`、`LLAMA_MODEL_SHA256`、`LLAMA_TINY_MODEL_URL`、`LLAMA_TINY_MODEL_SHA256`、`LLAMA_MUSL_TOOLCHAIN_SHA256`。
 
 ## 运行方式
 
@@ -47,8 +50,8 @@ LLAMA_DIR=/path/to/stage/opt/llama /bin/sh apps/starry/llama-cpp/llama-cpp-test.
 | L3 | `mmap-smollm` | 使用默认 `mmap` 与相同贪心参数加载同一 88 MiB 模型，并断言输出与 L2 逐字节一致 |
 | L4 | `multi-thread` | `stories260K.gguf` 在 `-t 1`、`-t 2`、`-t 4` 下均正常退出并生成非空输出 |
 | L5 | `prompt-file-sampling` | 通过 `-f` 读取 prompt 文件，并启用 `top-k`、`top-p`、`repeat-penalty` 等采样参数完成生成 |
-| L6 | `embedding` | 若存在 `llama-embedding`，使用 `-c 128 -b 128 -ub 128`（`b5092` 要求 `n_batch >= n_ctx`）生成 JSON 格式向量 |
-| L7 | `server-http` | 启动 `llama-server` 监听 `127.0.0.1:18080`，依次验证 `GET /health`、`GET /v1/models`、`POST /completion`，最后发送 `SIGTERM` 并确认进程干净退出 |
+| L6 | `embedding` | 强制执行 `llama-embedding`（`-c 128 -b 128 -ub 128`，`b5092` 要求 `n_batch >= n_ctx`），校验 JSON 输出包含 `"object": "embedding"` 与非空数值向量 `"embedding": [...]` |
+| L7 | `server-http` | 强制执行 `llama-server` 监听 `127.0.0.1:18080`，依次验证 `GET /health`、`GET /v1/models`、`POST /completion`，最后发送 `SIGTERM` 并确认进程干净退出 |
 
 注：`b5092` 对带 Instruct 模板的模型默认启用交互模式（`-cnv`），非交互脚本统一传入 `-no-cnv` 并重定向 `< /dev/null`。`L7` 在没有 `curl` 的 Alpine 环境下自动回退到 `wget` / `nc`。
 
