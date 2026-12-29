@@ -28,6 +28,7 @@
 - **热入口排错**：检查最终目标 ELF 中从 `_kexec_entry` 到重定位完成前的反汇编，不能通过尚未修正的全局偏移表取址。预检失败时不进入 `kexec_primary()`。在 `wfi` 循环查看 AArch64 的 `x0` 或 RISC-V64 的 `a0`：`1` 表示重定位执行失败，`2` 表示记录无效，`3` 表示镜像起点不符，`4` 表示 RELA 边界不符。
 - **热启动内存规划**：`direct_plan()` 从交接记录取得内存图和 initramfs，不再追加设备树 RAM 或读取旧的 `/chosen/linux,initrd-*`。仍按设备树排除 `no-map` 页，只有 `execute_primary()` 能发布内存规划接受的归档。
 - **旧页回收**：在 `ax_mm::init_memory_management()` 完成后、启动调度器和次核前，经 `ax_plat::boot::complete_kexec_boot_takeover` 将旧页交给分配器。仅成功接纳的区间可在下一轮准备时恢复为可分配内存。双架构 `warm-handoff` 应在非零接纳后再次准备内存图。
+- **归档页回执**：普通启动数据和可回收的 initramfs 页都编码为 `BOOT_DATA`。`prepare_memory_map()` 与 LoongArch EFI 的 `export_map()` 都通过 `BootMap::reclaim_initramfs()` 核对回执。只有分配器已接纳、且完全落在当前内核 `reclaimable_archive_pages()` 范围内的整页才能转为 `FREE`。下一内核的 `initrd` 不能证明旧页归属，旧执行上下文仍单独通过 `reclaim_kexec()` 处理。
 
 ## CPU 启动容量
 

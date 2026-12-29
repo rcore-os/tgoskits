@@ -2,7 +2,7 @@
 
 use super::{
     KexecBootInfo, KexecError, MAX_MAP_ENTRIES, MAX_RECLAIM_RANGES, MapEntry, WINDOW_SIZE,
-    map_kind::{BOOT_DATA, FREE, KIMAGE, PER_CPU, RECLAIMABLE, RESERVED},
+    map_kind::{self, BOOT_DATA, FREE, KIMAGE, PER_CPU, RECLAIMABLE, RESERVED},
 };
 use crate::{
     boot_cell::BootCell,
@@ -19,6 +19,11 @@ const _: () = assert!(MAX_RECLAIM_RANGES <= u32::BITS as usize);
 
 type Map = BootMap<MAX_MAP_ENTRIES>;
 
+struct InitrdReceipt {
+    archive_pages: Option<PhysicalRange>,
+    returned: PhysicalRange,
+}
+
 impl KexecBootInfo {
     /// Reserves the target allocations in the current boot map. The caller
     /// must hold the image, window, trampoline and optional initrd allocations
@@ -33,14 +38,13 @@ impl KexecBootInfo {
         if let (Some(record), Some(transferred)) = (super::record(), *TRANSFERRED) {
             record.replay_transfers(&mut map, transferred)?;
         }
-        if let Some(range) = reclaimed_initrd {
-            // The wire keeps archive pages pinned until the allocator receipt
-            // proves the transfer, including pages marked ReclaimableInitramfs.
-            assign(&mut map, range, FREE, |kind| {
-                matches!(kind, BOOT_DATA | RESERVED)
-            })?;
-        }
-        self.reserve_allocations(map, window, trampoline)
+        // Only the running kernel's archive can authorize a return. `self.initrd`
+        // belongs to the next image and may reuse the very same pages.
+        let receipt = reclaimed_initrd.map(|returned| InitrdReceipt {
+            archive_pages: crate::boot_payload::reclaimable_archive_pages(),
+            returned,
+        });
+        self.reserve_allocations(map, window, trampoline, receipt)
     }
 
     fn replay_transfers(&self, map: &mut Map, transferred: u32) -> Result<(), KexecError> {
@@ -58,9 +62,14 @@ impl KexecBootInfo {
         mut map: Map,
         window: PhysicalRange,
         trampoline: PhysicalRange,
+        receipt: Option<InitrdReceipt>,
     ) -> Result<(), KexecError> {
         if window.len != WINDOW_SIZE as u64 {
             return Err(KexecError::InvalidField);
+        }
+        if let Some(receipt) = receipt {
+            map.reclaim_initramfs(receipt.archive_pages, receipt.returned)
+                .map_err(|_| KexecError::InvalidField)?;
         }
         assign(&mut map, self.image, KIMAGE, |kind| kind == FREE)?;
         assign(&mut map, window, RECLAIMABLE, |kind| kind == FREE)?;
@@ -143,9 +152,7 @@ impl KexecBootInfo {
     pub(super) fn validate_memory_map(&self) -> Result<(), KexecError> {
         let entries = self.entries();
         if entries.iter().any(|entry| {
-            !entry.range().valid()
-                || super::memory_type(entry.kind).is_none()
-                || entry.reserved != 0
+            !entry.range().valid() || map_kind::decode(entry.kind).is_none() || entry.reserved != 0
         }) || entries
             .windows(2)
             .any(|pair| pair[0].range().end().unwrap() > pair[1].start)
@@ -252,7 +259,7 @@ fn has_boot_allocation_free(map: &Map) -> bool {
 fn boot_map(descriptors: &[MemoryDescriptor]) -> Result<Map, KexecError> {
     Map::from_iter(descriptors.iter().map(|entry| MemoryRegion {
         range: PhysicalRange::new(entry.physical_start as u64, entry.size_in_bytes as u64),
-        kind: super::memory_kind(entry.memory_type),
+        kind: map_kind::encode(entry.memory_type),
         reserved: 0,
     }))
     .map_err(|_| KexecError::Capacity)
@@ -326,6 +333,56 @@ mod tests {
     }
 
     #[test]
+    fn next_handoff_only_releases_receipted_pages_of_the_boot_archive() {
+        let map = boot_map(&[
+            MemoryDescriptor::new_with_range(0x2000..0x3000, MemoryType::BootData),
+            MemoryDescriptor::new_with_range(0x3000..0x5000, MemoryType::ReclaimableInitramfs),
+            MemoryDescriptor::new_with_range(0x5000..0x7000, MemoryType::BootData),
+            MemoryDescriptor::new_with_range(0x7000..0xc00000, MemoryType::Free),
+        ])
+        .unwrap();
+        let archive = PhysicalRange::new(0x3000, 0x2000);
+        let returned = PhysicalRange::new(0x4000, 0x1000);
+        let mut next = KexecBootInfo::empty();
+        next.fdt = PhysicalRange::new(0x6000, 0x80);
+        next.image = PhysicalRange::new(0x7000, 0x1000);
+        next.initrd = PhysicalRange::new(0xb000, 0x800);
+        let prepare = |record: &mut KexecBootInfo, map: &Map, archive_pages, returned| {
+            record.reserve_allocations(
+                map.clone(),
+                PhysicalRange::new(0x8000, WINDOW_SIZE as u64),
+                PhysicalRange::new(0xa000, 0x1000),
+                Some(InitrdReceipt {
+                    archive_pages,
+                    returned,
+                }),
+            )
+        };
+        prepare(&mut next, &map, Some(archive), returned).unwrap();
+        assert!(next.covers(PhysicalRange::new(0x2000, 0x2000), BOOT_DATA));
+        assert!(next.covers(returned, FREE));
+        assert!(next.covers(PhysicalRange::new(0x5000, 0x1000), BOOT_DATA));
+        assert!(next.covers(PhysicalRange::new(0xb000, 0x1000), BOOT_DATA));
+
+        let before = next.clone();
+        let mut replayed = map.clone();
+        replayed.reclaim_initramfs(Some(archive), returned).unwrap();
+        for (source, pages, receipt) in [
+            (&map, None, returned),
+            (&map, Some(archive), PhysicalRange::new(0x2000, 0x1000)),
+            (&map, Some(archive), PhysicalRange::new(0x2000, 0x2000)),
+            (&replayed, Some(archive), returned),
+            (&replayed, Some(archive), archive),
+        ] {
+            assert_eq!(
+                prepare(&mut next, source, pages, receipt),
+                Err(KexecError::InvalidField)
+            );
+            assert_eq!(next, before);
+        }
+    }
+
+    #[test]
     fn seal_rechecks_boot_allocation_after_reclaim_overlay() {
         let mut record = KexecBootInfo::empty();
         record.image = PhysicalRange::new(0x2000, 0x1000);
@@ -340,7 +397,7 @@ mod tests {
         let window = PhysicalRange::new(0x3000, 0x2000);
         let trampoline = PhysicalRange::new(0x6000, 0x1000);
         record
-            .reserve_allocations(boot_map(&descriptors).unwrap(), window, trampoline)
+            .reserve_allocations(boot_map(&descriptors).unwrap(), window, trampoline, None)
             .unwrap();
         let ready = record.clone();
         // The protected range consumes 4 MiB of the 11 MiB Free region and
@@ -404,7 +461,8 @@ mod tests {
                 record.reserve_allocations(
                     boot_map(&descriptors).unwrap(),
                     PhysicalRange::new(start, 0x2000),
-                    trampoline
+                    trampoline,
+                    None,
                 ),
                 Err(KexecError::InvalidField)
             );
@@ -412,7 +470,7 @@ mod tests {
         }
         let window = PhysicalRange::new(0x3000, 0x2000);
         record
-            .reserve_allocations(boot_map(&descriptors).unwrap(), window, trampoline)
+            .reserve_allocations(boot_map(&descriptors).unwrap(), window, trampoline, None)
             .unwrap();
         assert_eq!(
             record.seal_memory_map(&[PhysicalRange::new(0x4000, 0x2000)]),

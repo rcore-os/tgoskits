@@ -9,6 +9,9 @@ use crate::boot_resources::{PAGE_SIZE, PhysicalRange};
 
 /// Stable ownership codes used by both EFI and kexec boot maps.
 pub mod memory_kind {
+    #[cfg(not(target_os = "uefi"))]
+    use crate::mem::MemoryType;
+
     /// Unused or free physical memory.
     pub const FREE: u32 = 0;
     /// General-purpose RAM.
@@ -25,6 +28,37 @@ pub mod memory_kind {
     pub const BOOT_DATA: u32 = 6;
     /// Boot memory that can be reclaimed after handoff.
     pub const RECLAIMABLE: u32 = 7;
+
+    /// Encode ownership after the architecture has checked the mapping policy.
+    /// Archive pages stay pinned like ordinary boot data until a verified receipt.
+    #[cfg(not(target_os = "uefi"))]
+    pub(crate) fn encode(kind: MemoryType) -> u32 {
+        match kind {
+            MemoryType::Free => FREE,
+            MemoryType::Ram => RAM,
+            MemoryType::KImage => KIMAGE,
+            MemoryType::Reserved | MemoryType::FirmwareRuntime => RESERVED,
+            MemoryType::Mmio => MMIO,
+            MemoryType::PerCpuData => PER_CPU,
+            MemoryType::BootData | MemoryType::ReclaimableInitramfs => BOOT_DATA,
+            MemoryType::BootReclaimable => RECLAIMABLE,
+        }
+    }
+
+    #[cfg(not(target_os = "uefi"))]
+    pub(crate) fn decode(kind: u32) -> Option<MemoryType> {
+        Some(match kind {
+            FREE => MemoryType::Free,
+            RAM => MemoryType::Ram,
+            KIMAGE => MemoryType::KImage,
+            RESERVED => MemoryType::Reserved,
+            MMIO => MemoryType::Mmio,
+            PER_CPU => MemoryType::PerCpuData,
+            BOOT_DATA => MemoryType::BootData,
+            RECLAIMABLE => MemoryType::BootReclaimable,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -177,15 +211,9 @@ impl<const N: usize> BootMap<N> {
         *self = next;
         Ok(())
     }
-    #[cfg(any(
-        test,
-        all(
-            feature = "efi-handoff",
-            efi,
-            target_arch = "loongarch64",
-            not(target_os = "uefi")
-        )
-    ))]
+
+    /// Only pages owned by the published archive may leave the pinned boot data.
+    #[cfg(any(test, not(target_os = "uefi")))]
     pub(crate) fn reclaim_initramfs(
         &mut self,
         archive: Option<PhysicalRange>,

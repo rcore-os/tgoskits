@@ -97,7 +97,6 @@ pub(crate) fn archive_pages(range: InitramfsRange) -> Option<PhysicalRange> {
     complete_archive_pages(range, *OWNED)
 }
 
-#[cfg(all(feature = "efi-handoff", target_arch = "loongarch64"))]
 pub(crate) fn reclaimable_archive_pages() -> Option<PhysicalRange> {
     archive_pages(boot_range()?)
 }

@@ -37,13 +37,10 @@ use core::mem::size_of;
 /// Completes the handoff by retiring validated ranges into the allocator.
 pub use memory::complete_boot_takeover;
 
-/// Memory descriptor kinds shared with the firmware handoff map.
-pub use crate::handoff::memory::memory_kind as map_kind;
+pub use crate::handoff::{MAX_CMDLINE, memory::memory_kind as map_kind};
 use crate::{
-    boot_cell::BootCell,
-    boot_resources::PhysicalRange,
-    kernel_image::RECORD_ABI,
-    mem::{MemoryDescriptor, MemoryType},
+    boot_cell::BootCell, boot_resources::PhysicalRange, handoff::validate_cmdline,
+    kernel_image::RECORD_ABI, mem::MemoryDescriptor,
 };
 
 /// Size of the validated handoff window.
@@ -64,9 +61,6 @@ const RECLAIM_ENTRY_SIZE: usize = 16;
 pub const MAX_MAP_ENTRIES: usize = 128;
 /// Maximum number of ranges inherited from the outgoing execution context.
 pub const MAX_RECLAIM_RANGES: usize = 32;
-/// Maximum command-line length, excluding the terminating NUL accepted by the
-/// syscall.
-pub const MAX_CMDLINE: usize = 4095;
 
 /// Reasons a hot record is rejected before any state is published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -169,13 +163,14 @@ impl KexecBootInfo {
 
     /// Replaces the record's command line after validating printable bytes.
     pub fn set_cmdline(&mut self, cmdline: &[u8]) -> Result<(), KexecError> {
-        if cmdline.len() > MAX_CMDLINE || cmdline.iter().any(|byte| !valid_cmdline_byte(*byte)) {
-            return Err(KexecError::InvalidCommandLine);
-        }
-        self.cmdline[..cmdline.len()].copy_from_slice(cmdline);
-        for byte in &mut self.cmdline[cmdline.len()..] {
-            *byte = 0;
-        }
+        let dst = self
+            .cmdline
+            .get_mut(..cmdline.len())
+            .ok_or(KexecError::InvalidCommandLine)?;
+        let text = core::str::from_utf8(cmdline).map_err(|_| KexecError::InvalidCommandLine)?;
+        validate_cmdline(text).map_err(|_| KexecError::InvalidCommandLine)?;
+        dst.copy_from_slice(cmdline);
+        self.cmdline[cmdline.len()..].fill(0);
         self.cmdline_len = cmdline.len() as u32;
         Ok(())
     }
@@ -185,7 +180,7 @@ impl KexecBootInfo {
         let bytes = self
             .cmdline
             .get(..self.cmdline_len as usize)
-            .ok_or(KexecError::InvalidField)?;
+            .ok_or(KexecError::InvalidCommandLine)?;
         core::str::from_utf8(bytes).map_err(|_| KexecError::InvalidCommandLine)
     }
 
@@ -379,23 +374,12 @@ impl KexecBootInfo {
             return Err(KexecError::InvalidField);
         }
         self.validate_memory_map()?;
-        if !self.cmdline[..self.cmdline_len as usize]
-            .iter()
-            .all(|byte| valid_cmdline_byte(*byte))
-        {
-            return Err(KexecError::InvalidCommandLine);
-        }
-        self.cmdline().map_err(|_| KexecError::InvalidCommandLine)?;
-        Ok(())
+        validate_cmdline(self.cmdline()?).map_err(|_| KexecError::InvalidCommandLine)
     }
 }
 
 fn range_valid(start: u64, len: u64) -> bool {
     len == 0 || start.checked_add(len).is_some()
-}
-
-fn valid_cmdline_byte(byte: u8) -> bool {
-    byte == b' ' || (0x21..=0x7e).contains(&byte)
 }
 
 fn put_u32(window: &mut [u8], offset: usize, value: u32) {
@@ -588,33 +572,6 @@ pub fn current_fdt_range() -> Option<PhysicalRange> {
     Some(PhysicalRange::new(start, len))
 }
 
-fn memory_type(kind: u32) -> Option<MemoryType> {
-    Some(match kind {
-        map_kind::FREE => MemoryType::Free,
-        map_kind::RAM => MemoryType::Ram,
-        map_kind::KIMAGE => MemoryType::KImage,
-        map_kind::RESERVED => MemoryType::Reserved,
-        map_kind::MMIO => MemoryType::Mmio,
-        map_kind::PER_CPU => MemoryType::PerCpuData,
-        map_kind::BOOT_DATA => MemoryType::BootData,
-        map_kind::RECLAIMABLE => MemoryType::BootReclaimable,
-        _ => return None,
-    })
-}
-
-fn memory_kind(memory_type: MemoryType) -> u32 {
-    match memory_type {
-        MemoryType::Free => map_kind::FREE,
-        MemoryType::Ram => map_kind::RAM,
-        MemoryType::KImage => map_kind::KIMAGE,
-        MemoryType::Reserved | MemoryType::FirmwareRuntime => map_kind::RESERVED,
-        MemoryType::Mmio => map_kind::MMIO,
-        MemoryType::PerCpuData => map_kind::PER_CPU,
-        MemoryType::BootData | MemoryType::ReclaimableInitramfs => map_kind::BOOT_DATA,
-        MemoryType::BootReclaimable => map_kind::RECLAIMABLE,
-    }
-}
-
 /// Seeds the receiver's boot memory map from the validated hot record.
 ///
 /// Runs once on the boot CPU before the boot allocator starts. A malformed map
@@ -623,7 +580,7 @@ pub(crate) fn init_memory_map(record: &KexecBootInfo) {
     for entry in record.entries() {
         crate::mem::add_memory_descriptor(MemoryDescriptor::new_with_range(
             entry.start as usize..(entry.start + entry.len) as usize,
-            memory_type(entry.kind).expect("validated kexec memory kind"),
+            map_kind::decode(entry.kind).expect("validated kexec memory kind"),
         ))
         .unwrap_or_else(|error| {
             crate::entry::abort_boot(format_args!(
@@ -792,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_out_of_bounds_fields_without_reading_payload() {
+    fn rejects_invalid_counts_and_unknown_memory_kinds() {
         let record = sample();
         let mut window = [0u8; WINDOW_SIZE];
         record.encode(&mut window).unwrap();
@@ -808,6 +765,14 @@ mod tests {
                 KexecError::InvalidField
             );
         }
+
+        // An unknown kind must not be interpreted as a reclaimable range.
+        let last = HEADER_SIZE + (record.entries().len() - 1) * MAP_ENTRY_SIZE;
+        put_u32(&mut window, last + 16, u32::MAX);
+        assert_eq!(
+            KexecBootInfo::decode(&window),
+            Err(KexecError::InvalidField)
+        );
     }
 
     #[test]
@@ -858,16 +823,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_printable_cmdline() {
-        let mut record = KexecBootInfo::empty();
-        assert_eq!(
-            record.set_cmdline(b"bad\nline"),
-            Err(KexecError::InvalidCommandLine)
-        );
+    fn rejects_invalid_cmdline_before_writing_or_accepting_a_record() {
+        let mut record = sample();
+        let before = record.clone();
+        let mut window = [0u8; WINDOW_SIZE];
+        let size = record.encode(&mut window).unwrap();
+        for invalid in [b"\n ", b"\xff ", b"\xc3\xa9"] {
+            assert_eq!(
+                record.set_cmdline(invalid),
+                Err(KexecError::InvalidCommandLine)
+            );
+            assert_eq!(record, before);
+            window[size - invalid.len()..size].copy_from_slice(invalid);
+            assert_eq!(
+                KexecBootInfo::decode(&window),
+                Err(KexecError::InvalidCommandLine)
+            );
+        }
         assert_eq!(
             record.set_cmdline(&[b'x'; MAX_CMDLINE + 1]),
             Err(KexecError::InvalidCommandLine)
         );
-        assert!(record.set_cmdline(&[b'x'; MAX_CMDLINE]).is_ok());
+        assert_eq!(record, before);
     }
 }
