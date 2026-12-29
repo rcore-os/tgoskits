@@ -50,52 +50,52 @@ pub(crate) enum EarlyUartInitError {
     #[error("DTB stdout path does not resolve to a supported UART window")]
     InvalidDtbStdout,
     #[cfg(all(
-        feature = "acpi",
+        target_has_atomic = "64",
         not(any(target_arch = "riscv32", target_arch = "riscv64"))
     ))]
     #[error("invalid ACPI SPCR table length or address")]
     InvalidSpcrTable,
     #[cfg(all(
-        feature = "acpi",
+        target_has_atomic = "64",
         not(any(target_arch = "riscv32", target_arch = "riscv64"))
     ))]
     #[error("truncated ACPI SPCR address")]
     TruncatedSpcrAddress,
     #[cfg(all(
-        feature = "acpi",
+        target_has_atomic = "64",
         not(any(target_arch = "riscv32", target_arch = "riscv64"))
     ))]
     #[error("invalid ACPI SPCR register address")]
     InvalidSpcrRegister,
     #[cfg(all(
-        feature = "acpi",
+        target_has_atomic = "64",
         not(any(target_arch = "riscv32", target_arch = "riscv64"))
     ))]
     #[error("truncated ACPI SPCR clock")]
     TruncatedSpcrClock,
     #[cfg(all(
-        feature = "acpi",
+        target_has_atomic = "64",
         not(any(target_arch = "riscv32", target_arch = "riscv64"))
     ))]
     #[error("unsupported ACPI SPCR MMIO access size")]
     UnsupportedSpcrAccessSize,
     #[cfg(all(
-        feature = "acpi",
+        target_has_atomic = "64",
         not(any(target_arch = "riscv32", target_arch = "riscv64"))
     ))]
     #[error("invalid ACPI SPCR UART layout")]
     InvalidSpcrUartLayout,
-    #[cfg(all(target_arch = "x86_64", feature = "acpi"))]
+    #[cfg(all(target_arch = "x86_64", target_has_atomic = "64"))]
     #[error("invalid ACPI SPCR I/O port range")]
     InvalidSpcrIoPort,
     #[cfg(all(
-        feature = "acpi",
+        target_has_atomic = "64",
         not(any(target_arch = "riscv32", target_arch = "riscv64"))
     ))]
     #[error("unsupported ACPI SPCR UART or register access")]
     UnsupportedSpcrUart,
     #[cfg(all(
-        feature = "acpi",
+        target_has_atomic = "64",
         not(any(target_arch = "riscv32", target_arch = "riscv64"))
     ))]
     #[error("invalid ACPI SPCR MMIO address")]

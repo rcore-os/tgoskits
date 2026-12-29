@@ -53,6 +53,6 @@ crate = "axplat_dyn"
 dynamic = true
 
 [target.'cfg(target_has_atomic = "64")'.dependencies]
-ax-driver = { workspace = true, default-features = false, features = ["acpi"] }
-rdrive = { workspace = true, default-features = false, features = ["acpi"] }
-someboot = { workspace = true, default-features = false, features = ["acpi"] }
+ax-driver = { workspace = true, default-features = false }
+rdrive = { workspace = true, default-features = false }
+someboot = { workspace = true, default-features = false }
