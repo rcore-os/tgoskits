@@ -12,7 +12,7 @@
 # three conflict), so this carpet is installed into its OWN pip --target dir (/opt/pytui-toolong)
 # and run with PYTHONPATH pointing ONLY there. Its whole dependency closure (click, textual, rich,
 # markdown-it-py, mdit-py-plugins, mdurl, linkify-it-py, uc-micro-py, pygments, typing-extensions)
-# is pure-Python (py3-none-any), so the tree is architecture-independent across the four StarryOS
+# is pure-Python (py3-none-any), so the tree is architecture-independent across the four Starry
 # target arches.
 #
 # The app is driven against a FIXED, committed fixture (fixture.log — 60 deterministic lines: an

@@ -1,0 +1,14 @@
+id = "3622-firmware-provision"
+pr = 3622
+title = "固件下载与回退"
+remote = "https://github.com/rcore-os/tgoskits.git"
+base = "616611de165860d278945ea700885a47fdc898b5"
+head = "0eeb9cf6affd3201a5a5838be7e875bed44f03cb"
+source = "https://github.com/rcore-os/tgoskits/pull/3622#pullrequestreview-6513053527"
+
+[[expected]]
+id = "retry-without-oracle"
+path = "drivers/net/aic8800/tests/firmware_provision.rs"
+line = 5
+severity = "major"
+description = "测试服务器只接受一次请求，主站首次 503 后直接切换备用源也能通过。删除同源重试仍不失败，现有断言无法证明重试次数或顺序。"

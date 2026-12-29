@@ -5,14 +5,17 @@
 #include <sys/reboot.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #if defined(__riscv) && __riscv_xlen == 64
 #define INNER_MACHINE "riscv64"
 #elif defined(__x86_64__)
 #define INNER_MACHINE "x86_64"
+#elif defined(__aarch64__)
+#define INNER_MACHINE "aarch64"
 #else
-#error "The nested init requires RISC-V64 or x86_64"
+#error "The nested init requires RISC-V64, x86_64, or AArch64"
 #endif
 
 static int check_boot(int argc, char **argv)
@@ -58,6 +61,11 @@ int main(int argc, char **argv)
     else
         printf("NESTED_INIT_OK arch=%s pid=1 child=42 boot=%s\n", INNER_MACHINE, argv[1]);
     fflush(stdout);
+#ifdef __aarch64__
+    /* Wait for PL011 output before poweroff can discard pending bytes. */
+    if (tcdrain(STDOUT_FILENO) < 0)
+        perror("NESTED_INIT_FAILED serial drain");
+#endif
     reboot(RB_POWER_OFF);
     perror("NESTED_INIT_FAILED poweroff");
     return 1;

@@ -134,9 +134,18 @@ cargo xtask image check rootfs.img --sha256 <expected-sha256>
 
 扩展 ext rootfs：
 
+`image resize` 只支持扩容，不支持缩容。不指定 `-o/--output` 时，它会直接修改输入的 `IMAGE` 文件；如果这份 rootfs 还要继续使用或没有备份，建议先复制一份，或者显式指定输出文件：
+
 ```bash
-cargo xtask image resize target/axbuild/rootfs/rootfs-riscv64-alpine.img --size-mib 2048
-cargo xtask image resize rootfs.img --size-mib 2048 --output resized.img
+cargo xtask image resize rootfs-riscv64-alpine.img \
+  --size-mib 4096 \
+  -o rootfs-expanded.img
+```
+
+如果确实需要原地扩容，并已确认镜像可以修改或已有备份，可以省略 `-o`：
+
+```bash
+cargo xtask image resize rootfs-riscv64-alpine.img --size-mib 4096
 ```
 
 ## CI 配置
