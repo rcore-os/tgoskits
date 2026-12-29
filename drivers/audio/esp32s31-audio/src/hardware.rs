@@ -95,6 +95,9 @@ impl<B: engine::Bus, P: engine::Pcm> engine::Bus for CallbackBus<'_, B, P> {
 
 impl<B: engine::Bus + Send + 'static> Hardware for EngineHardware<B> {
     fn configure(&mut self, _direction: Direction, config: Config) -> Result<(), AudioError> {
+        if self.configured {
+            return Err(AudioError::Busy);
+        }
         if config.format != rdif_audio::Format::S16Le
             || config.rate_hz != 16_000
             || config.channels != 1
@@ -140,9 +143,11 @@ impl<B: engine::Bus + Send + 'static> Hardware for EngineHardware<B> {
         self.dma_armed = true;
         engine::run(&mut callback_bus, engine::Mode::Playback, blocks, &mut out);
         let quiesced = self.finish_dma();
-        if out[3] != 0 || quiesced.is_err() {
+        if out[3] != 0 {
+            let _ = quiesced;
             return Err(AudioError::Device);
         }
+        quiesced?;
         self.playback_frames = self
             .playback_frames
             .saturating_add((blocks * engine::FRAMES) as u64);
@@ -163,9 +168,11 @@ impl<B: engine::Bus + Send + 'static> Hardware for EngineHardware<B> {
         self.dma_armed = true;
         engine::run(&mut callback_bus, engine::Mode::Capture, blocks, &mut out);
         let quiesced = self.finish_dma();
-        if out[3] != 0 || quiesced.is_err() {
+        if out[3] != 0 {
+            let _ = quiesced;
             return Err(AudioError::Device);
         }
+        quiesced?;
         self.capture_frames = self
             .capture_frames
             .saturating_add((blocks * engine::FRAMES) as u64);
@@ -208,7 +215,108 @@ impl<B: engine::Bus> EngineHardware<B> {
             self.dma_armed = false;
             Ok(())
         } else {
-            Err(AudioError::Device)
+            self.bus.quarantine();
+            Err(AudioError::ShutdownUnconfirmed)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use core::cell::Cell;
+
+    use super::*;
+    use crate::{AudioLayout, GdmaChannelResource, GpioPins};
+
+    struct QuiesceBus {
+        now: Cell<u32>,
+        descriptors: [u32; 10],
+        quarantined: bool,
+    }
+
+    impl QuiesceBus {
+        fn new() -> Self {
+            Self {
+                now: Cell::new(0),
+                descriptors: [1 << 31; 10],
+                quarantined: false,
+            }
+        }
+    }
+
+    impl engine::Bus for QuiesceBus {
+        fn rd(&self, reg: engine::Reg, byte: usize) -> u32 {
+            if matches!(reg, engine::Reg::Sram) {
+                self.descriptors[byte / 16]
+            } else {
+                0
+            }
+        }
+
+        fn wr(&self, _reg: engine::Reg, _byte: usize, _value: u32) {}
+        fn fence(&self) {}
+        fn dma_base(&self) -> u32 {
+            0x1000_0000
+        }
+        fn layout(&self) -> AudioLayout {
+            AudioLayout {
+                pins: GpioPins {
+                    i2c_scl: 50,
+                    i2c_sda: 51,
+                    codec_pa: 57,
+                    i2s_mclk: 52,
+                    i2s_bclk: 53,
+                    i2s_ws: 55,
+                    i2s_din: 54,
+                    i2s_dout: 56,
+                },
+                rx: GdmaChannelResource {
+                    control: 0x100,
+                    descriptor_base: 0x114,
+                    descriptor: 0x110,
+                    status: 0,
+                    irq_clear: 8,
+                    irq_mask: 0xc,
+                },
+                tx: GdmaChannelResource {
+                    control: 0x180,
+                    descriptor_base: 0x194,
+                    descriptor: 0x190,
+                    status: 0x50,
+                    irq_clear: 0x58,
+                    irq_mask: 0x5c,
+                },
+                gdma_arbiter_mask: 8,
+                gdma_clock_mask: 0x1810_8421,
+                gdma_clock_value: 0x1810_8421,
+            }
+        }
+        fn quarantine(&mut self) {
+            self.quarantined = true;
+        }
+        fn now_us(&self) -> u32 {
+            self.now.get()
+        }
+        fn delay(&self, us: u32) {
+            self.now.set(self.now.get().saturating_add(us));
+        }
+        fn pcm(
+            &mut self,
+            _playback: bool,
+            _block: usize,
+            _data: &mut [i16; engine::FRAMES],
+        ) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn dma_quiesce_failure_is_reported_as_unconfirmed_shutdown() {
+        let mut hardware = EngineHardware::new(QuiesceBus::new());
+        hardware.dma_armed = true;
+        assert_eq!(hardware.finish_dma(), Err(AudioError::ShutdownUnconfirmed));
+        assert!(hardware.bus.quarantined);
     }
 }

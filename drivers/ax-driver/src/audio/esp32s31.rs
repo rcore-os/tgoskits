@@ -8,7 +8,7 @@ use core::{
 };
 
 use esp32s31_audio::{
-    AudioLayout, EngineHardware, Esp32s31AudioResources, MmioResource,
+    AudioLayout, EngineHardware, Esp32s31AudioLease, MmioResource,
     engine::{self, Bus},
 };
 use rdrive::probe::OnProbeError;
@@ -21,11 +21,12 @@ pub struct MappedBus {
     pages: [usize; 7],
     dma_base: u32,
     layout: AudioLayout,
+    lease: Esp32s31AudioLease,
 }
 
 impl MappedBus {
-    fn new(resources: Esp32s31AudioResources) -> Result<Self, OnProbeError> {
-        resources.validate().map_err(OnProbeError::other)?;
+    fn new(mut lease: Esp32s31AudioLease) -> Result<Self, OnProbeError> {
+        let resources = lease.take_resources().map_err(OnProbeError::other)?;
         let mut pages = [0usize; 7];
         for (slot, window) in pages.iter_mut().zip([
             resources.mux,
@@ -47,6 +48,7 @@ impl MappedBus {
             pages,
             dma_base: resources.dma.device_address,
             layout: resources.layout,
+            lease,
         })
     }
 
@@ -100,6 +102,10 @@ impl Bus for MappedBus {
         self.layout
     }
 
+    fn quarantine(&mut self) {
+        self.lease.quarantine();
+    }
+
     fn now_us(&self) -> u32 {
         (axklib::time::monotonic_nanos() / 1_000) as u32
     }
@@ -113,20 +119,20 @@ impl Bus for MappedBus {
     }
 }
 
-/// Registers one audio device using the resources selected by CoreBoard.
+/// Registers one audio device using a one-shot lease selected by CoreBoard.
 ///
 /// # Ownership
 ///
-/// The caller must have acquired an exclusive CoreBoard resource set before
-/// calling this function. The resource provider remains the authority for
-/// pin-matrix, clock, GDMA-channel and DMA-SRAM ownership. This function only
-/// maps the supplied windows and publishes the audio capability.
+/// The CoreBoard provider creates the lease after exclusive resource admission
+/// and moves it into this function. The lease cannot be copied or consumed
+/// twice. If DMA quiescence fails later, the mapped device quarantines the lease
+/// and reports `ShutdownUnconfirmed`.
 pub fn register_esp32s31_audio(
     platform_device: PlatformDevice,
-    resources: Esp32s31AudioResources,
+    lease: Esp32s31AudioLease,
     binding: BindingInfo,
 ) -> Result<(), OnProbeError> {
-    let bus = MappedBus::new(resources)?;
+    let bus = MappedBus::new(lease)?;
     let hardware = EngineHardware::new(bus);
     let audio = esp32s31_audio::rdif::S31AudioDevice::<PlatformAudioLocks, _>::new(hardware);
     platform_device.register_audio(audio, binding);

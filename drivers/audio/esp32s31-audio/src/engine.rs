@@ -38,6 +38,8 @@ pub trait Bus {
     fn fence(&self);
     fn dma_base(&self) -> u32;
     fn layout(&self) -> AudioLayout;
+    /// Quarantine platform resources when DMA ownership cannot be confirmed.
+    fn quarantine(&mut self) {}
     fn now_us(&self) -> u32;
     fn delay(&self, us: u32);
     fn pcm(&mut self, playback: bool, block: usize, data: &mut [i16; FRAMES]) -> bool;

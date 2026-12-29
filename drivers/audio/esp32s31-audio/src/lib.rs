@@ -125,7 +125,7 @@ impl AudioLayout {
 }
 
 /// Complete resource set for one ESP32-S31 CoreBoard audio instance.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Esp32s31AudioResources {
     pub mux: MmioResource,
     pub gpio: MmioResource,
@@ -139,7 +139,7 @@ pub struct Esp32s31AudioResources {
 
 impl Esp32s31AudioResources {
     /// Validates the resource contract before any MMIO mapping occurs.
-    pub fn validate(self) -> Result<(), &'static str> {
+    pub fn validate(&self) -> Result<(), &'static str> {
         self.layout.validate()?;
         let windows = [
             self.mux, self.gpio, self.clock, self.pad, self.i2s, self.gdma,
@@ -166,6 +166,58 @@ impl Esp32s31AudioResources {
             return Err("ESP32-S31 audio DMA resource overflows its address space");
         }
         Ok(())
+    }
+}
+
+/// Lifecycle state of a CoreBoard audio resource lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioLeaseState {
+    /// The lease may be consumed exactly once by the audio binding.
+    Active,
+    /// DMA quiescence was not confirmed. Resources must not be reused.
+    Quarantined,
+}
+
+/// One-shot CoreBoard resource lease consumed by the platform audio binding.
+///
+/// The lease is intentionally non-`Clone` and non-`Copy`. A CoreBoard provider
+/// creates one lease for one device claimant and moves it into registration.
+/// If DMA shutdown cannot be confirmed, the lease becomes quarantined and no
+/// resource descriptor can be taken from it again.
+pub struct Esp32s31AudioLease {
+    resources: Option<Esp32s31AudioResources>,
+    state: AudioLeaseState,
+}
+
+impl Esp32s31AudioLease {
+    /// Validates and creates an active one-shot lease.
+    pub fn new(resources: Esp32s31AudioResources) -> Result<Self, &'static str> {
+        resources.validate()?;
+        Ok(Self {
+            resources: Some(resources),
+            state: AudioLeaseState::Active,
+        })
+    }
+
+    /// Returns the current lease state.
+    pub const fn state(&self) -> AudioLeaseState {
+        self.state
+    }
+
+    /// Consumes the descriptor exactly once for platform mapping.
+    pub fn take_resources(&mut self) -> Result<Esp32s31AudioResources, &'static str> {
+        if self.state != AudioLeaseState::Active {
+            return Err("ESP32-S31 audio resource lease is quarantined");
+        }
+        self.resources
+            .take()
+            .ok_or("ESP32-S31 audio resource lease was already consumed")
+    }
+
+    /// Permanently quarantines this lease after an unconfirmed DMA stop.
+    pub fn quarantine(&mut self) {
+        self.resources = None;
+        self.state = AudioLeaseState::Quarantined;
     }
 }
 
@@ -592,6 +644,17 @@ mod tests {
         let mut oversized = test_resources();
         oversized.dma.bytes = engine::SRAM_BYTES + 1;
         assert!(oversized.validate().is_err());
+    }
+
+    #[test]
+    fn audio_resource_lease_is_one_shot_and_quarantinable() {
+        let mut lease = Esp32s31AudioLease::new(test_resources()).unwrap();
+        assert_eq!(lease.state(), AudioLeaseState::Active);
+        let _resources = lease.take_resources().unwrap();
+        assert!(lease.take_resources().is_err());
+        lease.quarantine();
+        assert_eq!(lease.state(), AudioLeaseState::Quarantined);
+        assert!(lease.take_resources().is_err());
     }
 
     #[test]

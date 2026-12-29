@@ -183,10 +183,7 @@ where
         }
         let direction = direction_for(stream)?;
         let mut state = self.state.lock();
-        let in_use = match direction {
-            Direction::Playback => state.playback.is_some(),
-            Direction::Capture => state.capture.is_some(),
-        };
+        let in_use = state.playback.is_some() || state.capture.is_some();
         if in_use {
             return Err(AudioError::Busy);
         }
@@ -231,7 +228,10 @@ where
     }
 
     fn shutdown(&mut self) -> Result<ControlStep<()>, AudioError> {
-        self.state.lock().hardware.shutdown()?;
+        let mut state = self.state.lock();
+        state.hardware.shutdown()?;
+        state.playback = None;
+        state.capture = None;
         Ok(ControlStep::Ready(()))
     }
 }
@@ -368,6 +368,22 @@ mod tests {
         assert_eq!(parts.groups[0].write(run, &pcm).unwrap(), 400);
         assert_eq!(parts.groups[0].progress(run).unwrap().available_frames, 3);
         parts.control.finish(run, Finish::Abort).unwrap();
+    }
+
+    #[test]
+    fn rejects_opposite_direction_while_half_duplex_device_is_busy() {
+        let device = S31AudioDevice::<HostAudioLocks, _>::new(FakeHardware::default());
+        let mut parts = Box::new(device).into_parts().unwrap();
+        let config = fixed_config();
+        let playback = match parts.control.configure(PLAYBACK, config).unwrap() {
+            ControlStep::Ready(run) => run,
+            _ => panic!("unexpected wait"),
+        };
+        assert_eq!(
+            parts.control.configure(CAPTURE, config),
+            Err(AudioError::Busy)
+        );
+        parts.control.finish(playback, Finish::Abort).unwrap();
     }
 
     #[test]

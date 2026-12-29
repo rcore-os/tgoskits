@@ -2,7 +2,7 @@
 
 这是阶段四板级音频集成的第一切片。软件包只负责可复用的硬件边界逻辑，包含 ES8311 所需的 I2C 位级事务抽象、固定 16 kHz 单声道 S16_LE 的 I2S 时钟约束，以及 AHB GDMA 环形描述符的所有权和地址规则。
 
-软件包不直接映射 MMIO、不分配平台 DMA、不注册中断，也不创建私有设备节点。`Esp32s31AudioResources` 描述由 CoreBoard 资源拥有者选定的六个寄存器窗口、GPIO/pin-matrix 引脚、RX/TX GDMA 通道寄存器、共享 GDMA 配置，以及独立的 CPU/DMA 地址对和严格 16 KiB DMA 窗口。平台适配层把已校验的资源和 IRQ binding 交给 `ax_driver::audio::register_esp32s31_audio`，再由现有 StarryOS `/dev/snd` 路径暴露 PCM 流。
+软件包不直接映射 MMIO、不分配平台 DMA、不注册中断，也不创建私有设备节点。`Esp32s31AudioResources` 描述由 CoreBoard 资源拥有者选定的六个寄存器窗口、GPIO/pin-matrix 引脚、RX/TX GDMA 通道寄存器、共享 GDMA 配置，以及独立的 CPU/DMA 地址对和严格 16 KiB DMA 窗口。CoreBoard 先把它包装成不可复制的一次性 lease，再连同 IRQ binding 交给 `ax_driver::audio::register_esp32s31_audio`。DMA 停止无法确认时 lease 会进入 quarantine，现有 StarryOS `/dev/snd` 路径不会重新使用该资源。
 
 当前验证是宿主确定性测试。真实 I2C 电气时序、I2S 引脚复用、GDMA 中断和板上录放音需要在平台资源绑定完成后单独验收。
 
