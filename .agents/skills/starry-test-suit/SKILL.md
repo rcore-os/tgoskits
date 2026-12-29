@@ -79,7 +79,7 @@ ArceOS Rust QEMU 的发现与 runner 契约见 `arceos-test-adapter`。
 - `c`：用例目录含 `c/CMakeLists.txt`，通过 CMake 构建并把产物安装到根文件系统叠加层。
 - `sh`：用例目录含 `sh/`，把脚本复制到客户机叠加层。
 - `python`：用例目录含 `python/`，运行器在准备目录安装 `python3`，并把 `.py` 文件复制到 `/usr/bin/`。
-- `grouped`：`qemu-<arch>.toml` 定义 `test_commands`；构建 `<subcase>/c/` 等子目录，并注入 `/usr/bin/starry-run-case-tests` 运行器。`qemu/system` 使用 `system/CMakeLists.txt` 作为一个根 CMake 项目，子用例的 `CMakeLists.txt` 和 `src/` 位于 `system/<功能分类>/<subcase>`，扫描 `/usr/bin/starry-test-suit/*`，并以 `STARRY_GROUPED_TESTS_PASSED` 为成功标记。`starry-run-system-tests` 为每个程序创建新的进程标识命名空间和挂载命名空间，从命名空间中的进程 1 重新挂载局部 procfs，派生普通测试进程，并依靠命名空间初始化进程退出清理所有后代，包括通过 `setsid()` 脱离的进程。单个分组子用例通过 `-c qemu/<subcase>` 或 `-c qemu/system/<subcase>` 运行。
+- `grouped`：`qemu-<arch>.toml` 定义 `test_commands`；构建 `<subcase>/c/` 等子目录，并注入 `/usr/bin/starry-run-case-tests` 运行器。`qemu/system` 使用 `system/CMakeLists.txt` 作为一个根 CMake 项目，子用例的 `CMakeLists.txt` 和 `src/` 位于 `system/<功能分类>/<subcase>`，扫描 `/usr/bin/starry-test-suit/*`，并以 `STARRY_GROUPED_TESTS_PASSED` 为成功标记。`starry-run-system-tests` 为每个程序创建新的进程标识命名空间和挂载命名空间，从命名空间中的进程 1 重新挂载局部 procfs，派生普通测试进程，并依靠命名空间初始化进程退出清理所有后代，包括通过 `setsid()` 脱离的进程。单个分组子用例通过 `-c qemu/<subcase>` 或 `-c qemu/system/<subcase>` 运行。按分类目录运行可用 `-c qemu/system/linux-net` 等入口。只选该目录的直接子项目，同名项目或二进制别名优先。
 
 需要注入文件的用例使用逐用例根文件系统副本，并在 `target/<target>/qemu-cases/.../cache/rootfs/` 缓存。`plain` 用例不复制根文件系统。复制与缓存流水线只负责注入文件；QEMU 写入隔离始终由根文件系统修补器负责。测试配置可省略 `rootfs_write_policy` 或设为 `"discard"`，禁止 `"persist"`。不要使用全局 `-snapshot`，因为它还会改变 VVFAT 固件系统分区、附加磁盘和闪存语义。
 

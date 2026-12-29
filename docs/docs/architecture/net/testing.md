@@ -21,7 +21,7 @@ sidebar_label: "测试与限制"
 
 ### 1.2 Starry 系统测试
 
-执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下十一个程序各自的执行结果。
+执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/linux-net`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下十一个程序各自的执行结果。
 
 | 程序 | 观察内容 |
 | --- | --- |

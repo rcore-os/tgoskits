@@ -455,6 +455,22 @@ fn classified_projects_keep_their_ids_and_reject_ambiguous_selection() {
         )
         .is_err()
     );
+    for project in ["memory/second", "network/third"] {
+        let dir = suite.join(project);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("CMakeLists.txt"), "project(example C)\n").unwrap();
+    }
+    let category = discover_qemu_cases(
+        root.path(),
+        "x86_64",
+        "x86_64-unknown-none",
+        Some("qemu/system/memory"),
+    )
+    .unwrap();
+    assert_eq!(
+        category[0].case.grouped_subcase_filter,
+        Some(BTreeSet::from(["buffer-check".into(), "second".into()]))
+    );
     fs::create_dir_all(suite.join("network/buffer-check/src")).unwrap();
     fs::write(
         suite.join("network/buffer-check/CMakeLists.txt"),

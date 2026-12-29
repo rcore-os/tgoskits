@@ -402,7 +402,23 @@ fn resolve_grouped_subcase_filter(
                 case.display_name,
                 matches.iter().cloned().collect::<Vec<_>>().join(", ")
             ),
-            None => missing.push(requested.as_str()),
+            None => {
+                // Resolve only known category paths. An exact project or binary alias
+                // always wins, and a miss must never broaden the run to the suite.
+                let mut found = false;
+                for subcase in &case.subcases {
+                    let Ok(relative) = subcase.case_dir.strip_prefix(&case.case_dir) else {
+                        continue;
+                    };
+                    if relative.parent() == Some(Path::new(requested)) && !requested.is_empty() {
+                        resolved.insert(subcase.name.clone());
+                        found = true;
+                    }
+                }
+                if !found {
+                    missing.push(requested.as_str());
+                }
+            }
         }
     }
 

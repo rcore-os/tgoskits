@@ -81,10 +81,15 @@ static void submit(struct sqe entry)
 }
 
 /* Poll without another enter. A parked socket operation must wake its ring. */
-static struct cqe completion(void)
+#define completion() completion_at(__LINE__)
+static struct cqe completion_at(unsigned line)
 {
     struct pollfd pfd = { .fd = ring, .events = POLLIN };
-    CHECK(poll(&pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
+    int polled = poll(&pfd, 1, 5000);
+    if (polled != 1 || !(pfd.revents & POLLIN))
+        fprintf(stderr, "CQ wait at line %u returned %d, revents=%#x, head=%u tail=%u\n",
+                line, polled, pfd.revents, LOAD(WORD(cq, params.cq.head)), LOAD(WORD(cq, params.cq.tail)));
+    CHECK(polled == 1 && (pfd.revents & POLLIN));
     uint32_t *head = WORD(cq, params.cq.head);
     uint32_t pos = LOAD(head);
     CHECK(pos != LOAD(WORD(cq, params.cq.tail)));
