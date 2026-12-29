@@ -112,6 +112,7 @@ impl BootExecution {
                 "AArch64 direct handoff requires current EL{EXPECTED_EXCEPTION_LEVEL}"
             )));
         }
+        axplat_dyn::InterruptController::check_handoff().map_err(prepare_error)?;
         if !ActiveEl::is_mmu_enabled() {
             return Err(prepare_error(alloc::format!(
                 "AArch64 EL{EXPECTED_EXCEPTION_LEVEL} MMU must be enabled before preparing \

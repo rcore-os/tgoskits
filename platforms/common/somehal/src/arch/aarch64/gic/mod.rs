@@ -33,6 +33,26 @@ fn backend() -> GicBackend {
     }
 }
 
+/// Checks whether a new kernel can take over the interrupt controller without
+/// inheriting a live reference to the old kernel's memory. Call after probe on
+/// the only running CPU, with no further ITS initialization allowed.
+pub fn check_handoff() -> Result<(), &'static str> {
+    match backend() {
+        GicBackend::None => Err("missing GIC at handoff"),
+        GicBackend::V2 => Ok(()),
+        GicBackend::V3 => with_primary_gic::<arm_gic_driver::v3::Gic, _>(|gic| {
+            if !gic.system_register_access_enabled() {
+                return Err("GICv3 system register access is disabled");
+            }
+            if gic.lpis_enabled() {
+                return Err("GICv3 LPIs still active; boot the loader with irqchip.gicv3_nolpi=1");
+            }
+            Ok(())
+        })
+        .map_err(|_| "cannot inspect primary GICv3 before handoff")?,
+    }
+}
+
 /// Initializes the GIC interface for the calling logical CPU.
 ///
 /// Panics if the current logical CPU index is unavailable.

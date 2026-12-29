@@ -14,7 +14,6 @@ pub struct BootExecution {
 }
 
 impl BootExecution {
-    #[cfg(target_arch = "riscv64")]
     pub(super) fn prepare(
         elf: elf_loader::LoadedElf,
         cmdline: Option<&str>,

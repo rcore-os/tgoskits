@@ -72,7 +72,7 @@ pub enum TestCommand {
     /// Run host checks and the target's QEMU boot scenarios
     Qemu(ArgsTestQemu),
     /// Run AArch64 direct-boot axloader on a remote board via ostool-server
-    Board(ArgsTestBoard),
+    Board(Box<ArgsTestBoard>),
 }
 
 /// Transport used to deliver the second-stage kernel to a remote board.
@@ -275,7 +275,7 @@ async fn test_with_context(
     args: ArgsTest,
 ) -> anyhow::Result<()> {
     match args.command {
-        TestCommand::Board(board_args) => aarch64_board::test(workspace, board_args).await,
+        TestCommand::Board(board_args) => aarch64_board::test(workspace, *board_args).await,
         TestCommand::Qemu(args) => test_qemu_with_context(workspace, args).await,
     }
 }
