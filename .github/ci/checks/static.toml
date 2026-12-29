@@ -13,7 +13,7 @@ if [[ "${GITHUB_REF:-}" == "refs/heads/refactor/kext4-async" ]]; then
 else
     cargo publish --workspace --dry-run --no-verify
 fi
-python3 scripts/test/check_axvisor_control_layers.py
+python3 tools/ci/check_axvisor_control_layers.py
 '''
 
 [[check]]

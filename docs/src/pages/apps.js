@@ -8,20 +8,20 @@ import styles from './apps.module.css';
 
 const products = [
   {name: 'postgresql', title: 'PostgreSQL', category: '数据库', type: 'database',
-    description: '在 StarryOS 上运行关系数据库，覆盖数据定义、查询、事务与数据完整性验证。',
+    description: '在 Starry 上运行关系数据库，覆盖数据定义、查询、事务与数据完整性验证。',
     features: ['SQL 查询与关联', '事务提交与回滚', '批量写入与数据校验'], preparation: '通过应用运行器准备 PostgreSQL 环境，初始化数据库并执行结构化 SQL 工作负载。'},
   {name: 'nginx', title: 'Nginx', category: 'Web 服务', type: 'web',
-    description: '将 Web 服务带到 StarryOS。通过统一应用入口启动 Nginx，按需执行基础检查、分阶段验证与调试。',
+    description: '将 Web 服务带到 Starry。通过统一应用入口启动 Nginx，按需执行基础检查、分阶段验证与调试。',
     features: ['独立应用运行入口', '多架构 QEMU 配置', '分阶段验证与调试'], preparation: '默认 QEMU 配置执行基础功能检查，分阶段与调试模式使用各自的运行配置。'},
   {name: 'llama-cpp', title: 'llama.cpp', category: '模型推理', type: 'inference',
-    description: '从模型加载到文本生成，在 StarryOS 上运行 llama.cpp，验证 Alpine / musl 环境中的本地推理流程。',
+    description: '从模型加载到文本生成，在 Starry 上运行 llama.cpp，验证 Alpine / musl 环境中的本地推理流程。',
     features: ['量化模型加载', 'CPU 文本生成', 'Alpine / musl 兼容验证'], preparation: '运行前需将 llama-cli 和 SmolLM2-135M Q4_0 模型注入 Alpine rootfs。案例覆盖模型加载和 token 生成。'},
   {name: 'redis', title: 'Redis', category: '缓存与存储', type: 'cache',
-    description: '在 StarryOS 中运行 Redis 数据服务，验证键值操作及持久化相关行为，连接网络服务、文件 I/O 与用户态运行环境。',
+    description: '在 Starry 中运行 Redis 数据服务，验证键值操作及持久化相关行为，连接网络服务、文件 I/O 与用户态运行环境。',
     features: ['Redis 功能检查', '独立 AOF 追加写验证', '显式压力测试配置'],
     preparation: '预构建步骤将 Redis、运行库和测试脚本装入应用 overlay。AOF 与压力场景通过独立配置启动。'},
   {name: 'ffmpeg', title: 'FFmpeg', category: '音视频处理', type: 'media',
-    description: '将音视频处理工具运行在 StarryOS 上，以 FFmpeg 应用镜像和测试脚本验证多媒体程序所需的文件、内存与线程能力。',
+    description: '将音视频处理工具运行在 Starry 上，以 FFmpeg 应用镜像和测试脚本验证多媒体程序所需的文件、内存与线程能力。',
     features: ['独立 FFmpeg 应用镜像', '音视频处理工具链', 'QEMU 应用脚本验证'],
     preparation: '使用 FFmpeg 专用 rootfs 和应用配置，通过 /usr/bin/test_ffmpeg.sh 执行案例验证。具体媒体格式与检查项以脚本为准。'},
 ];
@@ -112,18 +112,18 @@ export default function AppsPage() {
     <main className={styles.page} ref={pageRef}>
       <header className={styles.hero}><div className={`container ${styles.heroInner}`} data-visual-pair>
         <div className={styles.copy} data-visual-copy><p className={styles.eyebrow}>Showcase</p><h1 className={layout.heroTitle}>从系统能力，到应用实践。</h1>
-          <p className={styles.description}>来自源码 apps/ 的大型应用案例，展示 StarryOS 在数据库、Web 服务、模型推理与音视频处理中的应用实践。</p>
+          <p className={styles.description}>来自源码 apps/ 的大型应用案例，展示 Starry 在数据库、Web 服务、模型推理与音视频处理中的应用实践。</p>
           <dl className={layout.featureList}>
-            <div><dt><span aria-hidden="true">01</span>数据与在线服务</dt><dd>PostgreSQL、Redis 与 Nginx 展示数据库、缓存和 Web 服务在 StarryOS 上的运行方式，覆盖文件、网络与进程协作。</dd></div>
+            <div><dt><span aria-hidden="true">01</span>数据与在线服务</dt><dd>PostgreSQL、Redis 与 Nginx 展示数据库、缓存和 Web 服务在 Starry 上的运行方式，覆盖文件、网络与进程协作。</dd></div>
             <div><dt><span aria-hidden="true">02</span>推理与多媒体</dt><dd>llama.cpp 从量化模型加载走到文本生成，FFmpeg 连接媒体输入与处理流程，体现用户态程序对内存、线程和 I/O 的综合需求。</dd></div>
             <div><dt><span aria-hidden="true">03</span>可追溯的运行案例</dt><dd>每个案例对应 apps/ 中的源码、准备步骤和运行配置，保留独立验证入口；具体功能范围与运行条件以对应案例为准。</dd></div>
           </dl>
           <a className={styles.primaryButton} href="#applications">浏览应用案例</a>
-          <p className={styles.count}><strong>{featured.length}</strong> 个应用案例 · StarryOS</p>
+          <p className={styles.count}><strong>{featured.length}</strong> 个应用案例 · Starry</p>
         </div>
         <div className={styles.heroVisual} aria-hidden="true">
           <div className={styles.halo} />
-          <div className={styles.platform}>TGOSKits<span>ArceOS · StarryOS</span></div>
+          <div className={styles.platform}>TGOSKits<span>ArceOS · Starry</span></div>
           <div className={styles.tile} data-tile="database"><span>SQL</span>数据库</div>
           <div className={styles.tile} data-tile="web"><span>HTTP</span>Web 服务</div>
           <div className={styles.tile} data-tile="inference"><span>LLM</span>模型推理</div>

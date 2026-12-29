@@ -1,6 +1,6 @@
 # py-tui — Python TUI 框架地毯式测试
 
-`py-tui` 在 StarryOS 的 x86_64、AArch64、RISC-V 64 和 LoongArch64 上使用 musl 原生 CPython 运行八组无头测试。
+`py-tui` 在 Starry 的 x86_64、AArch64、RISC-V 64 和 LoongArch64 上使用 musl 原生 CPython 运行八组无头测试。
 两组框架测试验证 Textual 和 Casca 的控件与事件处理，六组应用测试验证用户操作产生的界面变化、文件内容和网络请求。
 
 | 模块 | 框架 | 维度 | 标记 |
@@ -161,7 +161,7 @@ PYTHONPATH="$work/lib" python3 -S "$app/python/ScienceCalcCarpet.py"
 PYTHONPATH="$work/lib" python3 -S "$app/python/SparkTuduCarpet.py"
 ```
 
-StarryOS 通过应用入口运行全部八组测试。检查输出中的 `PY_TUI_OK=8/8`、`TEST PASSED` 和命令退出码。
+Starry 通过应用入口运行全部八组测试。检查输出中的 `PY_TUI_OK=8/8`、`TEST PASSED` 和命令退出码。
 
 ```
 cargo xtask starry app qemu -t py-tui --arch x86_64
@@ -206,7 +206,7 @@ cargo xtask starry app qemu -t py-tui --arch loongarch64
 - loongarch64 使用 `-machine virt -cpu la464` 和动态平台的 `ax-driver/serial`。
   即使 Alpine 根文件系统位于 NVMe 磁盘上，运行器仍会通过 `initramfs` 传递内核回溯符号。
   因此该应用的 [QEMU 配置](qemu-loongarch64.toml) 使用 `uefi = true` 和 `to_bin = true`。
-  交接过程及故障排查见[平台移植指南](../../../.agents/skills/arch-platform-porting/references/boot-debugging.md#starryos-loongarch64-应用启动)。
+  交接过程及故障排查见[平台移植指南](../../../.agents/skills/arch-platform-porting/references/boot-debugging.md#starry-loongarch64-应用启动)。
 
 四个 `qemu-<arch>.toml` 都用 `-m 2048M`。八组测试复用一次客户机启动，依次在独立进程中运行，最后执行 Posting。
 

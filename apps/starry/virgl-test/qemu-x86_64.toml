@@ -1,4 +1,4 @@
-# StarryOS VirGL 人工验收 - QEMU 配置
+# Starry VirGL 人工验收 - QEMU 配置
 #
 # 这不是一个自动判定用例:guest 出现 root 交互登录 shell 后,由
 # /etc/profile.d/virgl-autostart.sh 幂等后台启动 /usr/local/bin/virgl-runner.sh

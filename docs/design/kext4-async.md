@@ -121,11 +121,11 @@ sequenceDiagram
 
 ### 3.2 验收入口
 
-`scripts/axbuild/src/test/std.rs` 为共享后端保留独立配置。宿主镜像用例在非零分区偏移上混合同步与异步操作，覆盖硬链接共享、文件同步等待范围、删除打开文件后继续读写、最后关闭及取消同步等待。卸载后确认设备已释放，再重新挂载并用 `e2fsck` 检查。内核用例使用真实根盘，单独启动以便验证关机前的排空。
+`tools/axbuild/src/test/std.rs` 为共享后端保留独立配置。宿主镜像用例在非零分区偏移上混合同步与异步操作，覆盖硬链接共享、文件同步等待范围、删除打开文件后继续读写、最后关闭及取消同步等待。卸载后确认设备已释放，再重新挂载并用 `e2fsck` 检查。内核用例使用真实根盘，单独启动以便验证关机前的排空。
 
 ```sh
-cargo xtask ktest qemu -p starry-kernel --test axtest_kext4 --arch riscv64 \
-  --config test-suit/starryos/qemu/standard/build-riscv64gc-unknown-none-elf.toml
+cargo xtask ktest qemu -p starry --test axtest_kext4 --arch riscv64 \
+  --config tests/system/starry/qemu/standard/build-riscv64gc-unknown-none-elf.toml
 ```
 
 X-Kernel 的 `fs/filesystems/kext4/tests/` 验证真实镜像和断电边界。`kext4-kvfs/ut-tests/engine/` 验证内核 BIO、页缓存、挂载隔离及失败处置。

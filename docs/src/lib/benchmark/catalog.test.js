@@ -183,7 +183,7 @@ test('describeProvenance resolves checks, physical environments, and source dire
   assert.deepEqual(blockIo.environments, [
     {id: 'qemu:x86_64', kind: 'qemu', arch: 'x86_64', board: null, label: 'QEMU · x86_64'},
   ]);
-  assert.equal(blockIo.source, 'benchmarks/starry/block-io-bench');
+  assert.equal(blockIo.source, 'tests/benchmarks/starry/block-io-bench');
 
   // Board-specific suite names map to the canonical physical board environment.
   assert.deepEqual(

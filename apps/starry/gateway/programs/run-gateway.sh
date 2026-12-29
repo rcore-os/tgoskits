@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-gateway.sh -- on-target gate for the StarryOS `gateway` app: angie 1.11.5 exercised as a
+# run-gateway.sh -- on-target gate for the Starry `gateway` app: angie 1.11.5 exercised as a
 # carpet-grade API gateway across the full HTTP/TLS/cache/gzip/stream directive surface. Every
 # carpet is a REAL assertion against an EXPECTED constant. The topology is self-contained: one
 # foreground angie hosts the gateway front-end (127.0.0.1:18080) AND every back-end it proxies to

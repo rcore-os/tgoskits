@@ -202,7 +202,7 @@ echo "STARRY_CODEX_STAGE_G_LOGIN_STATUS_OK"
 mkdir -p /tmp/codex-smoke/workspace
 cd /tmp/codex-smoke/workspace
 git init
-git config user.name "StarryOS Codex Smoke"
+git config user.name "Starry Codex Smoke"
 git config user.email "codex-smoke@example.invalid"
 printf "# Codex Smoke Workspace\n" > README.md
 git add README.md

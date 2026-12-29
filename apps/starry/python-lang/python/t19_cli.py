@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interpreter command-line interface (every python3 option/env var) — carpet coverage for StarryOS python-lang (#764)."""
+"""Interpreter command-line interface (every python3 option/env var) — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):
@@ -17,7 +17,7 @@ def chk(name, cond, info=""):
 # launcher described in `python --help` and the "1. Command line and environment"
 # chapter of the docs (docs.python.org/3/using/cmdline.html).
 #
-# StarryOS risk: each check forks/execs a brand-new interpreter. If the kernel's
+# Starry risk: each check forks/execs a brand-new interpreter. If the kernel's
 # fork()/execve()/wait4() surface is partial, the *whole* file cannot run; we do
 # NOT mask that (a hard infra failure should be visible). But where a SINGLE flag
 # probes a feature that may legitimately be unavailable in-guest (e.g. -X

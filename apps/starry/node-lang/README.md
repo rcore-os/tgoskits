@@ -1,7 +1,7 @@
 # Starry node-lang App — Node.js 24 language + stdlib carpet suite
 
 This app runs an industrial, carpet-coverage **Node.js 24 (V8)** language + core
-API test suite inside StarryOS QEMU, across `x86_64 / aarch64 / riscv64 /
+API test suite inside Starry QEMU, across `x86_64 / aarch64 / riscv64 /
 loongarch64`. It validates the *language/runtime layer* (V8, the ES2023+ language
 surface and the `node:*` core modules). The `node` CLI option surface is
 separately validated as host-side auxiliary evidence. This app does NOT cover
@@ -31,6 +31,13 @@ v3.22) and run the very same carpet against it — useful for cross-major
 compatibility evidence: the same carpet is expected to stay green on both Node 22
 and Node 24. The default remains Node 24.
 
+To include Bash when running this app, set `NODE_LANG_WITH_BASH=1`. The
+[shared Node provisioning script](../node-provision-common/node-provision.sh)
+copies `/bin/bash` and its shared libraries into the rootfs overlay. The default
+(`0`) leaves Bash out. For offline builds with Bash enabled, the target
+architecture's APK cache must also contain `ncurses-terminfo-base`, `ncurses-libs`, `readline`,
+and `bash`.
+
 > **`icu-data-full` is required.** Alpine's `icu-libs` ships only a data-less stub
 > `libicudata`; the real 31.8 MB `icudt76l.dat` is in the separate
 > `icu-data-full` package. Without it `Intl.NumberFormat` / `Intl.DateTimeFormat`
@@ -42,8 +49,8 @@ and Node 24. The default remains Node 24.
 
 ```text
 apps/starry/node-lang/
-  prebuild.sh                  # install Node 24 + ICU data + stage carpets (overlay)
-  build-<target>.toml          # StarryOS build config (4 targets)
+  prebuild.sh                  # stage Node 24, ICU data, optional Bash, and carpets in the overlay
+  build-<target>.toml          # Starry build config (4 targets)
   qemu-<arch>.toml             # QEMU run config (4 arches)
   node/
     run_node_carpet.sh         # on-target gate: runs node-carpet.js, prints TEST PASSED iff it printed NODE_CARPET_OK
@@ -62,7 +69,7 @@ both logged. It prints `NODE_CARPET_OK` on its final line iff zero failures.
 `NODE_*` env var (`node --help` / cli.html), each with an observable assertion or
 an explicit, reasoned skip; version-specific flags are gated against the running
 major. It is **host-validated** on the build machine and staged into the rootfs
-for inspection, and is NOT part of the StarryOS on-target gate. Specifically, the
+for inspection, and is NOT part of the Starry on-target gate. Specifically, the
 three test surfaces in this app have distinct scopes:
 
 - **Full CLI option check (`node-cli-carpet.sh`)**: validates the complete 184-check
@@ -75,7 +82,7 @@ three test surfaces in this app have distinct scopes:
   `qemu-x86_64-watch-service.toml`.
 - **Opt-in x86_64 persistent-service `--watch` restart test
   (`qemu-x86_64-watch-service.toml` + `node/node-watch-service-restart.sh` +
-  `node/watch-service-target.cjs`)**: an independent, opt-in StarryOS x86_64 QEMU
+  `node/watch-service-target.cjs`)**: an independent, opt-in Starry x86_64 QEMU
   scenario (select Node.js 22 via `NODE_LANG_NODE_MAJOR=22`) that verifies a
   listening HTTP service restarts under `node --watch` and serves the new version
   on the same port; it is neither part of the default on-target gate nor part of
@@ -127,7 +134,7 @@ NODE="$(command -v node)" TARGET_SOURCE="$PWD/$app/node/watch-service-target.cjs
   sh "$app/node/node-watch-service-restart.sh"
 ```
 
-- **StarryOS x86_64 QEMU**（在项目开发容器的仓库根目录执行，需联网准备 Alpine v3.22
+- **Starry x86_64 QEMU**（在项目开发容器的仓库根目录执行，需联网准备 Alpine v3.22
   Node 22 闭包，或用 `NODE_APK_CACHE` 指向离线包缓存；无 KVM 场景下专用 toml 将
   `START_TIMEOUT=240`、`RESTART_TIMEOUT=240`，整体 `timeout = 1800`）：
 
@@ -158,15 +165,15 @@ NODE_LANG_NODE_MAJOR=22 cargo xtask starry app qemu -t node-lang --arch x86_64 \
 > run skipped `http/loopback-roundtrip` at the 4 s native default while a rerun
 > passed 367/367, so the target budget is widened while staying bounded.
 
-> **Known risk — StarryOS V8 mmap pressure (#242).** Node/V8 reserves a large
+> **Known risk — Starry V8 mmap pressure (#242).** Node/V8 reserves a large
 > virtual-memory "cage" at startup and is sensitive to the kernel `mmap` policy;
-> StarryOS issue #242 tracks V8 mmap pressure that has blocked heavier Node
+> Starry issue #242 tracks V8 mmap pressure that has blocked heavier Node
 > workloads (npm/vite/astro). This carpet uses **no native addons and no heavy JS
 > graph**, so it is the lightest possible Node workload — but the on-target boot
-> is still the real test of whether plain `node` starts and runs under StarryOS.
+> is still the real test of whether plain `node` starts and runs under Starry.
 > The host stage (below) validates that the staged binary + closure are correct
 > and the carpet is green under qemu-user; whether V8 initializes under the
-> StarryOS kernel mmap path is verified by the on-target run.
+> Starry kernel mmap path is verified by the on-target run.
 
 > x86_64 and loongarch64 boot through UEFI (the app runner fetches the OVMF
 > firmware automatically); riscv64/aarch64 use the direct `-kernel` path.
@@ -303,7 +310,7 @@ PY
 
 以下环境变量以秒为单位。各阶段使用单调时钟，单次等待受剩余预算约束。
 
-| 变量 | Linux | StarryOS x86_64 专用配置 | 范围 |
+| 变量 | Linux | Starry x86_64 专用配置 | 范围 |
 | --- | ---: | ---: | --- |
 | `NODE_VER_TIMEOUT` | 10 | 30 | 入口的 Node 版本查询 |
 | `START_TIMEOUT` | 90 | 240 | 启动 watcher 前至首次确认 V1 |
@@ -325,7 +332,7 @@ TEST PASSED
 
 最终驱动已在 Linux x86_64 的 Node.js 22.24.0 与 24.15.0 上通过正常 A→B、晚生
 子进程拒绝、组状态未知、非法 PGID、watcher 归属未验证、从未启动 watcher 和已登记
-子进程清理场景。StarryOS x86_64（QEMU UEFI，无 KVM）使用 Node.js 22.24.0 在同一次
+子进程清理场景。Starry x86_64（QEMU UEFI，无 KVM）使用 Node.js 22.24.0 在同一次
 启动中先通过正常 A→B，再让晚生子进程场景以 `CLEANUP_FAIL` 返回 1；B 未启动，独立
-观察确认子进程存活且属于原 PGID/SID，组探测返回 `true`。尚未验证 StarryOS 的 Node.js
+观察确认子进程存活且属于原 PGID/SID，组探测返回 `true`。尚未验证 Starry 的 Node.js
 24、其他架构、实体板卡或默认 367 项套件。

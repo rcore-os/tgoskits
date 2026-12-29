@@ -3,9 +3,9 @@ sidebar_position: 6
 sidebar_label: "性能剖析"
 ---
 
-# StarryOS 性能剖析
+# Starry 性能剖析
 
-`cargo xtask starry perf` 构建 StarryOS 并通过 qperf 进行性能剖析，输出火焰图（SVG/HTML/Folded）、折叠栈或 callchain 数据。这是 StarryOS 独有的命令，[ArceOS](../arceos/overview) 和 [Axvisor](../axvisor/overview) 没有。qperf 是运行在宿主 QEMU 中的 TCG translation-block profiler，不是 guest 的 Linux `perf_event_open(2)` 或 PMUv3；AArch64 guest perf 的 ABI、计数器、采样 ring 和 upstream `perf` 验证由 Starry system tests 与 `apps/starry/linux-perf` 承担。
+`cargo xtask starry perf` 构建 Starry 并通过 qperf 进行性能剖析，输出火焰图（SVG/HTML/Folded）、折叠栈或 callchain 数据。这是 Starry 独有的命令，[ArceOS](../arceos/overview) 和 [Axvisor](../axvisor/overview) 没有。qperf 是运行在宿主 QEMU 中的 TCG translation-block profiler，不是 guest 的 Linux `perf_event_open(2)` 或 PMUv3；AArch64 guest perf 的 ABI、计数器、采样 ring 和 upstream `perf` 验证由 Starry system tests 与 `apps/starry/linux-perf` 承担。
 
 目前支持 `riscv64`、`loongarch64` 和 `x86_64`，要求 QEMU 11.1.1（Plugin API v7）。
 x86_64 和 LoongArch 按用例的 UEFI 配置启动，并通过 Ostool 的固定版本和 SHA-256
@@ -24,12 +24,12 @@ x86_64 和 LoongArch 按用例的 UEFI 配置启动，并通过 Ostool 的固定
 
 ## 1. 剖析流程
 
-剖析流程先构建 qperf 工具链和 StarryOS 内核，再运行 QEMU 采样并生成报告。
+剖析流程先构建 qperf 工具链和 Starry 内核，再运行 QEMU 采样并生成报告。
 
 ```mermaid
 flowchart TD
     A["cargo xtask starry perf"] --> B["构建 qperf 工具链<br/>qperf + qperf-analyzer + flamegraph"]
-    B --> C["构建 StarryOS<br/>注入 qperf feature"]
+    B --> C["构建 Starry<br/>注入 qperf feature"]
     C --> D["准备 rootfs + QEMU 配置"]
     D --> E["运行 QEMU<br/>翻译块 / 指令采样"]
     E --> F{"QEMU 是否产出样本?"}
@@ -67,18 +67,18 @@ flowchart TD
 | `--flamegraph-kind <KIND>` | 火焰图格式：`svg`（默认）/`html`/`folded` |
 | `--full-stack` | 保留本构建可采集的最深栈 |
 | `--perf-callchain`（别名 `--callchain`） | qperf callchain 模式：支持 `leaf`、`fp`；不指定时有效模式为 `leaf`；指定 `--full-stack` 时有效模式为 `fp`。`logical` 当前不支持 |
-| `--perf-debuginfo` | 添加 DWARF 调试信息并保留符号 |
+| `--perf-debuginfo` | 从保留函数完整路径的 `limited` 切换到完整 DWARF。`--full-stack` 也会启用完整 DWARF |
 | `--perf-force-frame-pointers` | 强制帧指针以支持 FP 解栈 |
 | `--demangle` | 在 qperf-analyzer 中强制 Rust demangle |
 | `--no-truncate` | 火焰图中保留极小帧（min width 设为 0） |
-| `--include-kernel-symbols` | 包含内核符号（StarryOS 默认开启） |
+| `--include-kernel-symbols` | 包含内核符号（Starry 默认开启） |
 | `--include-user-symbols` | 包含用户符号 |
 | `--symbol-style <STYLE>` | 折叠栈符号风格：`full`（默认）/`short`/`module` |
 | `--focus <REGEX>` | 为匹配正则的帧生成额外的聚焦折叠栈/火焰图 |
 | `--kernel-filter` | 仅保留内核态帧 |
 | `--smp <N>` | CPU 核数 |
 | `--debug` | debug 构建 |
-| `--test-case <CASE>` | 复用 Starry QEMU test-suit 用例的构建、设备和 rootfs 资产 |
+| `--test-case <CASE>` | 复用 Starry QEMU 系统测试用例的构建、设备和 rootfs 资产 |
 | `--top <N>` | 输出热点函数排名的数量（默认 80；0 表示不输出） |
 | `--min-percent <PERCENT>` | 火焰图最小帧宽度，单位为百分比（默认 0.3，不能为负） |
 | `--qemu-arg <ARG>` | 追加一个原始 QEMU 参数，可重复使用；选项及其值分别传入 |

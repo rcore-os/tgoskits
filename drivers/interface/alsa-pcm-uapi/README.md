@@ -1,6 +1,6 @@
 # ALSA PCM 二进制接口
 
-本包定义 Linux 64 位小端 PCM 参数、交错帧传输、状态查询与 ALSA control 消息的结构布局，供 StarryOS 音频适配与接口验证使用。
+本包定义 Linux 64 位小端 PCM 参数、交错帧传输、状态查询与 ALSA control 消息的结构布局，供 Starry 音频适配与接口验证使用。
 
 ## 1. 协议边界
 
