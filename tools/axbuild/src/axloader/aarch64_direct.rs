@@ -93,9 +93,20 @@ pub(crate) async fn build_preset(
         "missing axloader build config at {}",
         config_path.display()
     );
-    let artifacts =
-        build_arceos_package(workspace, super::AXLOADER_PACKAGE, &config_path, debug).await?;
-    Ok(artifacts)
+    // EL1 QEMU and both EL2 boards produce files named axloader{,.bin}.
+    // A concurrent build must not replace an image between build and use.
+    let target = workspace
+        .target_dir()
+        .join("axbuild/axloader/presets")
+        .join(preset.name());
+    build_arceos_package(
+        workspace.root(),
+        &target,
+        super::AXLOADER_PACKAGE,
+        &config_path,
+        debug,
+    )
+    .await
 }
 
 /// Build the second-stage `arceos-helloworld` payload with `cmdline-smoke`.
@@ -109,16 +120,24 @@ pub(crate) async fn build_helloworld_payload(
         "missing helloworld build config at {}",
         config_path.display()
     );
-    build_arceos_package(workspace, HELLOWORLD_PACKAGE, &config_path, debug).await
+    build_arceos_package(
+        workspace.root(),
+        workspace.target_dir(),
+        HELLOWORLD_PACKAGE,
+        &config_path,
+        debug,
+    )
+    .await
 }
 
 async fn build_arceos_package(
-    workspace: &WorkspaceContext,
+    root: &Path,
+    target_dir: &Path,
     package: &str,
     config_path: &Path,
     debug: bool,
 ) -> anyhow::Result<PreparedDirectArtifacts> {
-    let mut app = AppContext::from_workspace_root(workspace.root(), Some(workspace.target_dir()))?;
+    let mut app = AppContext::from_workspace_root(root, Some(target_dir))?;
     app.set_debug_mode(debug)?;
     let cli_args = BuildCliArgs {
         preset: None,

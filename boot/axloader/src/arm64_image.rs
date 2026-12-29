@@ -408,6 +408,9 @@ pub fn check_kernel_initrd_window(
     Ok(())
 }
 
+/// Inclusive physical start and exclusive limit of an allocation window.
+pub type AllocationWindow = (u64, u64);
+
 /// Returns up to two candidate `[start, end)` allocation windows for an initrd
 /// such that any non-empty initrd allocated within either window shares a
 /// 1 GiB-aligned 32 GiB window with the loaded kernel and stays below
@@ -416,7 +419,7 @@ pub fn kernel_initrd_allocation_windows(
     kernel_start: u64,
     kernel_len: u64,
     window_end: u64,
-) -> Result<((u64, u64), Option<(u64, u64)>), Arm64ImageError> {
+) -> Result<(AllocationWindow, Option<AllocationWindow>), Arm64ImageError> {
     if kernel_len == 0 {
         return Err(Arm64ImageError::ZeroImageSize);
     }
