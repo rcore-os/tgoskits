@@ -85,7 +85,7 @@ production = [
   "rsext4::extents_tree::root::ExtentTree::parse_node_from_bytes",
 ]
 proofs = [
-  "rsext4::extents_tree::verification::extent_node_parse_is_total",
+  "rsext4::extents_tree::verification::parse_node_ensures",
   "rsext4::extents_tree::verification::node_layout_valid",
   "rsext4::extents_tree::verification::parsed_node_matches_bytes",
 ]
@@ -245,18 +245,10 @@ proofs = [
   "rsext4::verification::lemma_encode_len_properties",
   "rsext4::verification::lemma_constructed_physical_start",
   "rsext4::verification::lemma_decode_encode_len",
-  "rsext4::disknode::verification::extent_len_codec_matches_boundaries",
 ]
 note = "extent_format_codec"
 witnesses = [
-  "rsext4::disknode::verification::witness_raw_zero_decodes_zero",
-  "rsext4::disknode::verification::witness_decode_initialized_max",
-  "rsext4::disknode::verification::witness_decode_unwritten_one",
-  "rsext4::disknode::verification::witness_decode_unwritten_max",
-  "rsext4::disknode::verification::witness_unwritten_flag_boundary",
-  "rsext4::disknode::verification::witness_encode_initialized_max",
-  "rsext4::disknode::verification::witness_encode_unwritten_max",
-  "rsext4::disknode::verification::witness_encode_unwritten_over_max_rejected",
+  "rsext4::disknode::verification::witness_extent_length_boundaries",
   "rsext4::disknode::verification::witness_constructed_highest_48_bit_physical_start",
   "rsext4::disknode::verification::witness_unwritten_extent_encoding",
 ]

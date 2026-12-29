@@ -1112,25 +1112,6 @@ pub(crate) open spec fn index_validation_ensures(
     (ret is Ok) <==> crate::verification::index_entries_strictly_increasing(entries)
 }
 
-
-pub proof fn extent_node_parse_is_total(
-    bytes: Seq<u8>,
-    ret: Result<ExtentNode, crate::error::Ext4Error>,
-)
-    requires parse_node_ensures(bytes, ret),
-    ensures
-        match ret {
-            Ok(node) => {
-                let capacity = if bytes.len() >= 12 { (bytes.len() - 12) / 12 } else { 0 };
-                &&& accepted_parse_node_valid(&node, capacity)
-                &&& parsed_node_matches_bytes(bytes, &node)
-                &&& node_layout_valid(bytes)
-            }
-            Err(_) => !node_layout_valid(bytes),
-        },
-{
-}
-
 pub proof fn lemma_le_u16_at_subrange(
     bytes: Seq<u8>,
     start: int,

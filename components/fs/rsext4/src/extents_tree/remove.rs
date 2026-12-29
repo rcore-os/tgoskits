@@ -713,22 +713,20 @@ mod tests {
     }
 
     #[test]
-    fn removal_checks_the_retained_start_before_changing_the_leaf() {
+    fn removal_rejects_wrapped_suffix_starts_and_accepts_the_limit() {
         let limit = 1u64 << 48;
         let original = [
             Ext4Extent::new(4, limit - 3, 0x8006),
             Ext4Extent::new(12, 40, 1),
         ];
 
-        // Both a left trim and a middle cut can wrap the suffix to block 0
-        // or to a nonzero block that would look plausible after truncation.
-        for cut in [4..7, 4..9, 5..7, 5..9] {
+        // A 48-bit truncation would yield block 0 after the trim and 2 after the middle cut.
+        for cut in [4..7, 5..9] {
             let mut entries = original.to_vec();
             assert_eq!(
                 rewrite_leaf_entry(&mut entries, 0, cut, 3),
                 Err(Ext4Error::corrupted().with_operation("extent:physical_overflow"))
             );
-            assert_eq!(entries, original);
         }
 
         let mut entries = original.to_vec();

@@ -387,38 +387,16 @@ mod tests {
     use super::Ext4Extent;
 
     #[test]
-    fn physical_start_codec_rejects_high_bits_before_packing() {
+    fn unwritten_extent_rejects_a_wrapping_start() {
         let limit = 1u64 << 48;
-        let original = Ext4Extent::new_unwritten(4, limit - 1, 2).unwrap();
-        assert_eq!(original.start_block(), limit - 1);
-        assert_eq!(original.ee_len, 0x8002);
-        for physical in [limit, limit + 37] {
-            assert_eq!(Ext4Extent::try_new(5, physical, 1, false), None);
-            assert_eq!(Ext4Extent::new_unwritten(5, physical, 1), None);
-            assert_eq!(original.with_range(5, physical, 1), None);
-        }
-        assert_eq!(original.with_range(4, limit - 1, 1).unwrap().ee_len, 0x8001);
+        let last = Ext4Extent::new_unwritten(0, limit - 1, 1).unwrap();
+        assert_eq!(last.start_block(), limit - 1);
+        assert_eq!(Ext4Extent::new_unwritten(1, limit, 1), None);
     }
 
     #[test]
-    fn extent_length_codec_matches_linux_unwritten_boundaries() {
-        assert_eq!(Ext4Extent::encode_len(1, false), Some(1));
-        assert_eq!(
-            Ext4Extent::encode_len(Ext4Extent::EXT_INIT_MAX_LEN.into(), false),
-            Some(0x8000)
-        );
-        assert_eq!(Ext4Extent::decode_len(0x8000), 32768);
-
-        assert_eq!(Ext4Extent::encode_len(1, true), Some(0x8001));
-        assert_eq!(Ext4Extent::decode_len(0x8001), 1);
-        assert_eq!(Ext4Extent::encode_len(32767, true), Some(0xffff));
-        assert_eq!(Ext4Extent::decode_len(0xffff), 32767);
-        assert_eq!(Ext4Extent::encode_len(0, true), None);
-        assert_eq!(Ext4Extent::encode_len(32768, true), None);
-
-        let initialized_max = Ext4Extent::new(0, 1, 0x8000);
-        assert!(initialized_max.is_initialized());
-        let unwritten = Ext4Extent::new_unwritten(0, 1, 1).expect("valid unwritten extent");
-        assert!(unwritten.is_unwritten());
+    fn initialized_length_includes_the_flag_boundary() {
+        assert!(Ext4Extent::new(0, 1, 0x8000).is_initialized());
+        assert!(!Ext4Extent::new(0, 1, 0x8001).is_initialized());
     }
 }

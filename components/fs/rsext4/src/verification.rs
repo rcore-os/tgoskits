@@ -840,27 +840,17 @@ pub(crate) open spec fn merged_leaf_result(
         Err(_) => false,
     }
 }
+
 pub(crate) proof fn lemma_extent_len_bound(ext: Ext4Extent)
     ensures
         extent_len(ext) <= 32768u32,
 {
-    if ext.ee_len == 0x8000u16 {
-        assert(extent_len(ext) == 32768u32);
-    } else if ext.ee_len > 0x8000u16 {
-        assert(extent_len(ext) == (ext.ee_len - 0x8000u16) as u32);
-        assert(ext.ee_len - 0x8000u16 <= 0x7fffu16);
-    } else {
-        assert(extent_len(ext) == ext.ee_len as u32);
-        assert(ext.ee_len as u32 <= 32768u32);
-    }
 }
 
 pub(crate) proof fn lemma_extent_physical_start_bound(ext: Ext4Extent)
     ensures
         extent_physical_start(ext) <= Ext4Extent::MAX_PHYSICAL_START,
 {
-    assert(ext.ee_start_hi as nat <= 0xffff);
-    assert(ext.ee_start_lo as nat <= 0xffff_ffff);
 }
 
 /// Decoding and re-encoding preserves every nonzero on-disk length, including

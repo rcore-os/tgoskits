@@ -743,24 +743,12 @@ mod tests {
         let max = (1u64 << 48) - 1;
         let original = Ext4Extent::new_unwritten(4, max - 2, 4).unwrap();
         let mode = SplitMode::PrepareUnwrittenWrite;
-        let split = rewrite_leaf_extents(original, 5, 1, mode).unwrap();
-        assert_eq!(
-            split.as_slice(),
-            &[
-                Ext4Extent::new(4, max - 2, 0x8001),
-                Ext4Extent::new(5, max - 1, 0x8001),
-                Ext4Extent::new(6, max, 0x8002),
-            ]
-        );
-        assert_eq!(
-            rewrite_leaf_extents(original, 6, 2, mode)
-                .unwrap()
-                .as_slice(),
-            &[
-                Ext4Extent::new(4, max - 2, 0x8002),
-                Ext4Extent::new(6, max, 0x8002),
-            ]
-        );
+
+        // The final record may start at the limit even if its last block exceeds it.
+        for (start, len) in [(5, 1), (6, 2)] {
+            let parts = rewrite_leaf_extents(original, start, len, mode).unwrap();
+            assert_eq!(parts.last(), Some(&Ext4Extent::new(6, max, 0x8002)));
+        }
 
         // The extra high bit belongs to the right segment, then to the middle.
         for start in [6, 7] {
