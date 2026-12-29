@@ -145,6 +145,21 @@ pub fn notify_cpu(cpu: CpuId) -> Result<IpiNotification, IrqError> {
     endpoint(cpu)?.edge.notify(|| send_ipi_to_cpu(cpu, |_| {}))
 }
 
+/// Publish a doorbell without relying on another sender's unfinished IPI.
+///
+/// As for [`notify_cpu`], first publish logical work with Release ordering.
+/// Only an already armed edge can coalesce. While a send is in progress,
+/// submit one independent IPI to the same CPU and propagate its result.
+/// A successful return does not imply the target has handled the work.
+pub fn notify_cpu_armed(cpu: CpuId) -> Result<IpiNotification, IrqError> {
+    validate_target_cpu(cpu)?;
+    // As in notify_cpu, a local synchronous caller must not preempt the sender.
+    let _irq = ax_sync::IrqSaveGuard::new();
+    endpoint(cpu)?
+        .edge
+        .notify_armed(|| send_ipi_to_cpu(cpu, |_| {}))
+}
+
 /// Sends a physical IPI with a task-context probe after destination selection.
 ///
 /// This exercises the physical-send primitive used by [`notify_cpu`] without
