@@ -248,16 +248,13 @@ static inline void tgos_ivshmem_ack_init(struct tgos_ivshmem_frame *ack,
 }
 
 /*
- * Latency frames stay available in every build: the probe path never carries a
- * payload and must not depend on the prepared-payload switch. A probe keeps the
- * sequence number in both `iteration` and `value`, and its checksum repeats the
- * sequence so a stale echo cannot satisfy a later probe.
- */
-/*
- * Latency frames have their own validator and ACK matcher. The throughput
- * validators above stay byte-for-byte as they were so no existing caller
- * changes behaviour: they still reject the latency flag, and only these
- * functions accept a frame whose flags equal TGOS_IVSHMEM_FRAME_FLAG_LATENCY.
+ * Latency frames stay available in every build because the probe path never
+ * carries a payload and must not depend on the prepared-payload switch. A
+ * probe carries its sequence in both `iteration` and `value` and derives its
+ * checksum from that sequence so a stale echo cannot satisfy a later probe.
+ * These functions have their own validator and ACK matcher; the throughput
+ * validators above must continue rejecting the latency flag for existing
+ * callers.
  */
 static inline int
 tgos_ivshmem_latency_frame_is_valid(const struct tgos_ivshmem_frame *frame) {
