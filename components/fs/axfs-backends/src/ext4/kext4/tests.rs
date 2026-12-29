@@ -40,6 +40,17 @@ fn journaled_mount_open_unlink_and_reopen() {
                 )
                 .await?;
             fs.flush_async().await?;
+            // mke2fs preallocates several directory blocks here. The last
+            // cookie of the first block belongs to the next block.
+            let lost = context.resolve_async("/lost+found").await?;
+            let directory = lost.entry().downcast::<Inode>()?;
+            let (page, _) = directory.identity.directory_page(0).await?;
+            let boundary = page.entries.last().unwrap().1;
+            assert_eq!(boundary, page.next);
+            assert!(boundary < page.end);
+            let (next, _) = directory.identity.directory_page(boundary).await?;
+            assert!(next.next > boundary, "directory cursor did not advance");
+            drop((lost, directory));
             let dir = context.resolve_async("/work").await?;
             let parent = dir.entry().downcast::<Inode>()?;
             check_file_fence(&parent).await?;
