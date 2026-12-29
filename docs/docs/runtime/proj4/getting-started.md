@@ -203,17 +203,30 @@ git clone https://github.com/BattiestStone4/akars
 cd akars
 git checkout --detach fc15c583849a84126a24660e97e983fbf327ff69  # 复现本文示例时使用
 scripts/setup.sh    # 装 Rust target、初始化 TPU SDK 子模块、下载并校验玄铁 V3.4.0 musl 工具链
-scripts/build.sh
+AKARS_LINK_SG2002=1 scripts/build.sh
 ```
 
 同名的 C++ 版本在 `pengzechen/aka-sg2002`，Rust 版的推理、电机、机械臂和状态机都是照着它移植的，对照调试时有用。
 
-这里有一个必须注意的地方：akars 的 `.cargo/config.toml` 默认指定的动态加载器是 `ld-musl-riscv64v0p7_xthead.so.1`，而板子的 rootfs 里只有标准的加载器。如果直接用它默认的配置编译，程序在板子上会因为找不到加载器而起不来。解决办法是把加载器改成标准路径后重新编译：
+实景推理需要在**编译时**设置 `AKARS_LINK_SG2002=1`。该版本的 [build.rs](https://github.com/BattiestStone4/akars/blob/fc15c583849a84126a24660e97e983fbf327ff69/build.rs#L19-L23) 默认关闭 TPU 支持。漏掉开关时，程序仍能显示帮助，但无法打开模型，补装运行库也无法启用推理。
+
+默认加载器是 `/lib/ld-musl-riscv64v0p7_xthead.so.1`。检查目标根文件系统的 `/lib` 目录（已启动时可在板端执行 `ls -l /lib/ld-musl-*.so.1`）。如果只有 `/lib/ld-musl-riscv64.so.1`，在开发机的 akars 仓库根目录用下面的命令重编。显式设置 `RUSTFLAGS` 会覆盖仓库的编译参数，因此要保留 `-crt-static` 以使用动态链接。
 
 ```bash
-RUSTFLAGS="-C link-arg=-Wl,--dynamic-linker=/lib/ld-musl-riscv64.so.1" \
-  cargo build --release --target riscv64gc-unknown-linux-musl
+AKARS_LINK_SG2002=1 \
+RUSTFLAGS="-C target-feature=-crt-static -C link-arg=-Wl,--dynamic-linker=/lib/ld-musl-riscv64.so.1" \
+scripts/build.sh
 ```
+
+两种构建方式都要在开发机检查准备上传的文件。Linux 上的 `readelf` 由 GNU binutils 提供。
+
+```bash
+BIN=target/riscv64gc-unknown-linux-musl/release/akars
+LC_ALL=C readelf -lW "$BIN" | grep 'Requesting program interpreter'
+LC_ALL=C readelf -dW "$BIN" | grep NEEDED | grep 'libcviruntime\.so'
+```
+
+第一条查询输出的解释器路径必须在目标系统中存在，第二条应列出 `libcviruntime.so` 依赖。任一检查不符时先不要上传，核对加载器、TPU 开关和产物路径后重新构建。
 
 akars 在板子上运行还需要运行时库：`libcviruntime.so`、`libcvikernel.so`、`libstdc++.so.6`，以及 musl 程序基本都会用到的 `libgcc_s.so.1`，通过 `LD_LIBRARY_PATH` 能找到即可。`aka00-tennis-yolo` 的构建脚本已经把这些库一起收进产物目录的 `lib/`，可以直接照抄它的做法。
 
@@ -616,6 +629,8 @@ ssh -T -p "$PORT" "root@$BOARD_IP" \
   < "$BIN"
 ```
 
+上传命令会拒绝覆盖已有的 `/usr/local/bin/akars`。更新时先备份并移走旧文件，再重新上传，确认上传成功后再继续。
+
 在板端设置应用路径。新开终端后需要重新设置：
 
 ```sh
@@ -710,7 +725,23 @@ test -e /dev/cvi-tpu0 && cd /akars_tennis && ./run.sh
 | `akars capture` | 抓取单帧存图，会先丢弃前若干帧等曝光和白平衡稳定 |
 | `akars serve` | 浏览器遥控，见 6.4 |
 
-先按 5.3 设置搜索路径，在板端单独验证相机和推理。示例用 `--warmup 6` 丢弃前 6 帧，再保存一张原图。若曝光尚未稳定，可去掉该参数，使用此版本默认的 30 帧。
+**先验证刚上传的 akars 能打开模型。** 第一步调用的是独立校验程序，5.3 的帮助命令也不加载模型。按 5.3 设置搜索路径后，在板端用校验包中的一张图片测试，无需连接摄像头或给底盘、机械臂上电。
+
+```sh
+(
+  cd /akars_tennis || exit 1
+  OUT="/tmp/akars-detect-$$.jpg"
+  test ! -e "$OUT" || { echo "文件已存在，请另选输出路径"; exit 1; }
+  /usr/local/bin/akars detect model/yolov8n_tennis_v2.cvimodel validation/tennis-ball-close.jpg --out "$OUT"
+  rc=$?
+  echo "detect exit=$rc"
+  test "$rc" -eq 0 && test -s "$OUT" && echo "AKARS_DETECT_OK $OUT"
+)
+```
+
+确认输出 `detect exit=0` 和 `AKARS_DETECT_OK`，再打开提示路径下的新图检查网球标注。后一个标志由上面的检查脚本打印。若文件已存在，修改 `OUT` 后重试，避免把旧图当成本次结果。若报错，先查 8.3。
+
+**再验证相机和实景推理。** 示例用 `--warmup 6` 丢弃前 6 帧，再保存一张原图。若曝光尚未稳定，可去掉该参数，使用此版本默认的 30 帧。
 
 ```sh
 cd /akars_tennis && akars capture --camera /dev/cvi-usb-camera0 --warmup 6 --out /tmp/aka-check.jpg &&
@@ -868,6 +899,7 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 | RK3588 底盘或机械臂没反应 | 串口设备名和实际接线不一致 | 按 1.3 用 `ls /dev/ttyS* /dev/ttyUSB*` 核对节点，再用 `test-motor` / `test-arm` 单独试哪一路不通 |
 | RK3588 摄像头出不了帧 | 摄像头没被识别，或者编号不是 `0` | 先用 `./build/tennis test-uvc <编号>` 逐个试，确认枚举出了 UVC 设备，再用 `./run_vision_once.sh` 确认采集这一层 |
 | SG2002 底盘或机械臂没反应 | 串口设备名和实际接线不一致 | 按 1.3 核对，用 `--motor` / `--arm` 覆盖默认值，避开控制台 `ttyS0` |
+| `akars was built without SG2002 TPU runtime support` | 构建时未启用 TPU，或仍在运行旧文件 | 按 3.2 带 `AKARS_LINK_SG2002=1` 重编并检查 ELF 依赖，按 5.3 更新程序，再按 6.3 重试单图检测 |
 | SG2002 报找不到共享库 | 应用运行库不全或搜索路径丢失 | 按 5.3 检查 `/akars_tennis/lib` 和 `LD_LIBRARY_PATH` |
 | SG2002 大臂无法回升 | 关节受阻、供电不足或负载过大 | 停止发令，支撑负载后断开执行器电源。检查连杆干涉与供电，先通过空载回升再抓球 |
 | SG2002 推理程序报错 | rootfs 里的模型或库缺失 | 检查 `libcviruntime.so`、`libcvikernel.so`、`libstdc++.so.6` |
