@@ -185,8 +185,8 @@ pub(crate) fn events(ready: ax_net::R<Ready>) -> IoEvents {
     let mut result = IoEvents::empty();
     result.set(IoEvents::IN, ready.readable);
     result.set(IoEvents::OUT, ready.writable);
-    result.set(IoEvents::RDHUP, ready.closed);
-    result.set(IoEvents::HUP, ready.closed && !ready.writable);
+    result.set(IoEvents::RDHUP, ready.read_closed);
+    result.set(IoEvents::HUP, ready.closed);
     result.set(IoEvents::ERR, ready.error.is_some() || ready.error_queue);
     result
 }

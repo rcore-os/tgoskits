@@ -185,7 +185,11 @@ fn tcp_retransmits_lost_handshake_and_tail_then_completes_half_close() {
     assert_eq!(bytes.as_slice(), &*chunk);
     s.consume(child, 2048).unwrap();
     s.shutdown(client, false, true).unwrap();
+    let writer = s.readiness(client).unwrap();
+    assert!(writer.writable && !writer.read_closed && !writer.closed);
     loopback(&mut s);
+    let reader = s.readiness(child).unwrap();
+    assert!(reader.read_closed && reader.readable && reader.writable && !reader.closed);
     assert_eq!(s.peek(child, &mut bytes).unwrap().len, 0);
     assert_eq!(s.send(child, b"done", LOCAL, None).unwrap(), 4);
     s.close(child);
@@ -194,6 +198,7 @@ fn tcp_retransmits_lost_handshake_and_tail_then_completes_half_close() {
     assert_eq!(&bytes[..4], b"done");
     s.consume(client, 4).unwrap();
     assert_eq!(s.peek(client, &mut bytes).unwrap().len, 0);
+    assert!(s.readiness(client).unwrap().closed);
     assert_eq!(s.tcp_info(client).unwrap().state, 6);
     s.close(client);
     s.advance(deadline + 60000, 32);

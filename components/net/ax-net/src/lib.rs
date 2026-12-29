@@ -181,6 +181,9 @@ pub struct Ready {
     pub readable: bool,
     pub writable: bool,
     pub connected: bool,
+    /// The local receive side was shut down or has seen the peer's FIN.
+    pub read_closed: bool,
+    /// Both directions have shut down, or the transport has terminated.
     pub closed: bool,
     pub error: Option<Error>,
     pub error_queue: bool,
@@ -646,26 +649,31 @@ impl Stack {
         let s = self.get(id)?;
         let ready = Ready {
             readable: s.read_closed || s.error.is_some() || !s.packets.is_empty(),
-            writable: s.error.is_some() || (!s.write_closed && self.out.len() < self.config.queue),
+            writable: s.error.is_some() || s.write_closed || self.out.len() < self.config.queue,
             connected: s.peer.is_some(),
+            read_closed: s.read_closed,
             closed: s.read_closed && s.write_closed,
             error: s.error,
             error_queue: !s.errors.is_empty(),
         };
         #[cfg(feature = "tcp")]
         if s.kind == Kind::Tcp {
+            let dead = s.tcp.state == State::Dead;
+            let read_closed = s.read_closed || s.tcp.eof || dead;
             return Ok(Ready {
-                readable: ready.readable
-                    || !s.tcp.rx.is_empty()
-                    || !s.tcp.accepted.is_empty()
-                    || s.tcp.eof,
-                writable: s.error.is_some()
-                    || (!s.write_closed && s.tcp.active() && s.tcp.tx.len() < s.opts.send_buf),
-                connected: ready.connected && s.tcp.active(),
-                closed: ready.closed
+                readable: read_closed
                     || s.error.is_some()
-                    || s.tcp.eof
-                    || s.tcp.state == State::Dead,
+                    || !s.tcp.rx.is_empty()
+                    || !s.tcp.accepted.is_empty(),
+                // A write after SHUT_WR returns immediately with an error.
+                // Conversely, a full send buffer is not a hangup.
+                writable: dead
+                    || s.error.is_some()
+                    || s.write_closed
+                    || (s.tcp.active() && s.tcp.tx.len() < s.opts.send_buf),
+                connected: ready.connected && s.tcp.active(),
+                read_closed,
+                closed: dead || (read_closed && s.write_closed),
                 error: s.error,
                 error_queue: !s.errors.is_empty(),
             });
