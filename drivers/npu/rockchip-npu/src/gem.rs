@@ -413,11 +413,20 @@ fn sync_buffer_range(
     if offset > info.size as u64 || args.size > info.size as u64 - offset {
         return Err(RknpuError::InvalidParameter);
     }
+    let offset = offset as usize;
+    let len = if args.size == 0 {
+        info.size - offset
+    } else {
+        args.size as usize
+    };
+    if len == 0 {
+        return Ok(());
+    }
     if args.flags & RKNPU_MEM_SYNC_TO_DEVICE != 0 {
-        mapping.sync_cpu(true, 0, info.size)?;
+        mapping.sync_cpu(true, offset, len)?;
     }
     if args.flags & RKNPU_MEM_SYNC_FROM_DEVICE != 0 {
-        mapping.sync_cpu(false, 0, info.size)?;
+        mapping.sync_cpu(false, offset, len)?;
     }
     Ok(())
 }

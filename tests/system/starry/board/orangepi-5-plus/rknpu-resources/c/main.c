@@ -30,6 +30,11 @@ struct mem_destroy {
     uint64_t obj_addr;
 };
 
+struct mem_sync {
+    uint32_t flags, reserved;
+    uint64_t obj_addr, offset, size;
+};
+
 struct mem_map {
     uint32_t handle, reserved;
     uint64_t offset;
@@ -45,12 +50,14 @@ struct prime_handle {
 #define MEM_CREATE _IOWR('d', 0x42, struct mem_create)
 #define MEM_MAP _IOWR('d', 0x43, struct mem_map)
 #define MEM_DESTROY _IOWR('d', 0x44, struct mem_destroy)
+#define MEM_SYNC _IOWR('d', 0x45, struct mem_sync)
 #define PRIME_EXPORT _IOWR('d', 0x2d, struct prime_handle)
 #define PRIME_IMPORT _IOWR('d', 0x2e, struct prime_handle)
 
 static const char *phase;
 
 static void check_device_mapping(const char *expected);
+static void check_cache_range(void);
 static void owner_lifetime(void);
 static void device_lifetime(void);
 static void require(int condition, const char *operation);
@@ -63,6 +70,7 @@ int main(int argc, char **argv)
     phase = "DMA mode";
     require(argc == 2, "expected DMA mode");
     check_device_mapping(argv[1]);
+    check_cache_range();
     owner_lifetime();
     device_lifetime();
     /* Publish the whole line in one write so kernel logs cannot separate the
@@ -119,6 +127,33 @@ static void check_device_mapping(const char *expected)
     close_fd(fd);
     printf("RKNPU DMA mode=%s stable addresses verified\n", expected);
     fflush(stdout);
+}
+
+static void check_cache_range(void)
+{
+    phase = "cache subrange";
+    int fd = open_card();
+    struct mem_create gem = {.flags = 1u << 1, .size = PAGE_BYTES};
+    require(syscall(SYS_ioctl, fd, MEM_CREATE, &gem) == 0, "cacheable GEM");
+    struct mem_map map = {.handle = gem.handle};
+    require(syscall(SYS_ioctl, fd, MEM_MAP, &map) == 0, "cacheable map offset");
+    volatile uint8_t *bytes = (void *)syscall(SYS_mmap, NULL, PAGE_BYTES,
+        PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset);
+    require(bytes != MAP_FAILED, "cacheable mmap");
+    struct mem_sync sync = {.flags = 1, .obj_addr = gem.obj_addr, .offset = 129, .size = 128};
+    require(syscall(SYS_ioctl, fd, MEM_SYNC, &sync) == 0, "clean subrange");
+    bytes[128] = 0x73;
+    bytes[257] = 0xa9;
+    bytes[1024] = 0x2c;
+    sync.flags = 2;
+    require(syscall(SYS_ioctl, fd, MEM_SYNC, &sync) == 0, "invalidate subrange");
+    require(bytes[128] == 0x73 && bytes[257] == 0xa9 && bytes[1024] == 0x2c,
+            "preserve bytes outside subrange");
+    sync.size = PAGE_BYTES;
+    require(syscall(SYS_ioctl, fd, MEM_SYNC, &sync) < 0, "reject excessive sync");
+    require(syscall(SYS_munmap, bytes, PAGE_BYTES) == 0, "cacheable munmap");
+    destroy(fd, gem.handle);
+    close_fd(fd);
 }
 
 static void require(int condition, const char *operation)

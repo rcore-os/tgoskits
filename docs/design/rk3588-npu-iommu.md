@@ -46,9 +46,13 @@ flowchart LR
 
 `task_obj_addr` 用于查找 CPU 侧对象，不当作任意用户指针；命令和数据地址按设备侧范围检查。对同一分配的多次导入按所有者和设备域维护映射。映射存活与一次作业的访问权分开，仍须按方向完成非一致缓存同步；不把 NPU 的 IOVA 发给其他设备。保留 `CAP_SYS_RAWIO`、提交快照和每次打开的范围检查。单个设备域不隔离进程，也不能保证指令流只访问当前句柄的内存。
 
+Rockchip v2 的页表不改变 CPU 缓存属性。NPU 的共享内存以读写权限映射，不把这个能力当作通用 `NORMAL_NC` 页表属性，也不用会改变设备地址的临时拷贝。CPU 非缓存映射由原所有者维护，写回映射通过同一个访问门交接。`MEM_SYNC` 以对象内偏移加请求偏移确定范围，长度为零时取剩余部分；AArch64 对未对齐的失效边界做清理和失效，保留相邻脏字节。同一缓存行不能由 CPU 与设备并发写入。`DMA_BUF_IOCTL_SYNC` 负责整缓冲区的缓存交接，不是跨进程互斥锁。沿用同步提交，不新增异步 fence 协议。
+
 ### 2.2 映射与失效
 
 可移植驱动只处理 Rockchip v2 的 4 KiB 两级页表、寄存器和协议。IOVA 为 32 位，物理页按 v2 的 40 位格式编码，不能截断。映射前检查权限、对齐、溢出和冲突，先使页表写入对设备可见，再让各组失效旧翻译。每个二级表覆盖 4 MiB；除根表外，每个使用的目录项需要 4 KiB 表空间，映射与失效增加缓存维护和寄存器访问。
+
+新映射在写入页表前完成所有可能出错的步骤。已撤销的地址在复用前做过完整失效，所以新映射只需按[厂商实现](https://github.com/rockchip-linux/kernel/blob/77168c8d5ab82399f65a80e9f807b50ba37cf483/drivers/iommu/rockchip-iommu.c#L985-L994)刷新可能与相邻映射共享缓存行的首尾地址。撤销时清空页表项，暂停所有组，再逐页或整组失效，读回状态，解除暂停。导入页的所有者和 IOVA 存在同一个记录中，失效失败时一起保留，不能仅凭软件句柄消失释放。已分配的二级表留到设备域结束，不在仍可能被遍历时拆除。
 
 任务路径按打开文件的操作锁、设备状态、DMA 映射、转换域的顺序更新，底层不能回调上层获取反向锁。提交完成或确认停机后才能结束访问，撤销映射并同步全部组后才可复用 IOVA 和物理页。部分初始化或映射失败须回滚；无法证明硬件已停止或失效完成时，隔离仍可达的资源并拒绝后续不安全使用。超时不是停机证明。首版不支持热拔插、动态换域或用户选择任意域。
 
@@ -59,6 +63,8 @@ flowchart LR
 ### 3.1 板级验证
 
 使用 `cargo xtask starry test board --board orangepi-5-plus` 的 `rknpu-resources` 和 `native-hardware-smoke` 入口。普通板同一内核分别使用原 DTB 和关闭提供者的副本。核对四组分页状态、`GetIommuEn`、实际缓冲区的设备地址与物理地址关系、重复释放和真实 RKNN 三图推理结果。只有注册成功或 `GetIommuEn` 为真都不充分。
+
+复现时使用 `cargo xtask starry test board --board orangepi-5-plus --test-case native-hardware-smoke,rknpu-resources`。要查看诊断，两次启动的构建配置都用 `log = "Info"`。在隔离的测试配置副本中，为两项板测指定相同的 `dtb_file`，关闭转换时把资源程序的预期参数从 `translated` 改为 `direct`。参数只设置预期值，不控制驱动。对照 ELF 与 Image 的 SHA-256，并核对 FIT 实际读取的 DTB。检查启动行 `mmu_bank=0..3`、`paging`、`rawstat` 以及第一次成功命令的 `dma_ne_pa`。完整成功标记为 `UVC_RKNN_IMAGE_PASS images=3`、`STARRY_NATIVE_HARDWARE_OK` 和 `STARRY_RKNPU_RESOURCES_OK`。
 
 ### 3.2 故障定位
 

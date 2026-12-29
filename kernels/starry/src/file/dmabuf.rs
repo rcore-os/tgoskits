@@ -465,28 +465,53 @@ mod rknpu_gem {
             Ok(Box::try_new(guard).map_err(|_| RknpuError::OutOfMemory)?)
         }
 
-        fn sync_cpu(&self, end: bool, _offset: usize, _len: usize) -> Result<(), RknpuError> {
+        fn sync_cpu(&self, end: bool, offset: usize, len: usize) -> Result<(), RknpuError> {
             let _access = self
                 .alloc
                 .buffer
                 .access_gate()
                 .try_cpu_access()
                 .map_err(map_attach_error)?;
-            if end {
-                // RKNPU_MEM_SYNC_TO_DEVICE: CPU finished writing; clean dirty
-                // lines to memory so the device observes them.
-                self.alloc
-                    .buffer
-                    .sync_cpu_mapping(CpuSyncPhase::Start, DmaDirection::ToDevice);
-            } else {
-                // RKNPU_MEM_SYNC_FROM_DEVICE: device finished writing;
-                // invalidate stale CPU cache lines so the CPU observes them.
-                self.alloc
-                    .buffer
-                    .sync_cpu_mapping(CpuSyncPhase::End, DmaDirection::FromDevice);
+            if self.alloc.buffer.cpu_memory_type() == CpuMemoryType::WriteBack && len != 0 {
+                // This import has one contiguous, page-aligned backing. GEM
+                // checked offset and length against that allocation, not IOVA.
+                let start = self.info.obj_addr + offset;
+                sync_cache_range(start, len, end);
             }
             Ok(())
         }
+    }
+
+    fn sync_cache_range(start: usize, len: usize, to_device: bool) {
+        use ax_plat::mem::{DCacheOp, dcache_range};
+        if to_device {
+            dcache_range(DCacheOp::Clean, start.into(), len);
+            return;
+        }
+        // Preserve dirty neighbours at unaligned edges. As with Linux DMA,
+        // simultaneous writers must never share a cache line with a device.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let line = ax_cpu::cache::dcache_line_size_from_ctr();
+            let end = start + len;
+            let first = start.next_multiple_of(line);
+            let last = end & !(line - 1);
+            if first > start {
+                dcache_range(
+                    DCacheOp::CleanInvalidate,
+                    start.into(),
+                    first.min(end) - start,
+                );
+            }
+            if last > first {
+                dcache_range(DCacheOp::Invalidate, first.into(), last - first);
+            }
+            if end > last && last >= first {
+                dcache_range(DCacheOp::CleanInvalidate, last.into(), end - last);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        dcache_range(DCacheOp::Invalidate, start.into(), len);
     }
 
     // SAFETY: `owner_key` identifies the backing `Arc<DmaBufAlloc>`.
