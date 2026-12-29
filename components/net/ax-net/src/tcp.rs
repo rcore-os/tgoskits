@@ -5,6 +5,10 @@ use alloc::sync::Arc;
 
 use super::*;
 
+// Keep the estimator and exponential backoff within the same Linux bounds.
+const RTO_MIN_MS: u64 = 200;
+const RTO_MAX_MS: u64 = 120_000;
+
 const FIN: u8 = 1;
 const SYN: u8 = 2;
 const RST: u8 = 4;
@@ -317,7 +321,7 @@ impl Tcp {
         self.duplicates = 0;
         self.probe = false;
         self.retries = 0;
-        self.rto = (self.srtt + 4 * self.variation).clamp(200, 60000);
+        self.rto = (self.srtt + 4 * self.variation).clamp(RTO_MIN_MS, RTO_MAX_MS);
         if self.recovery.is_some_and(|end| !before(ack, end)) {
             self.recovery = None
         }
@@ -465,6 +469,10 @@ impl Stack {
         s.tcp = t;
         s.tcp.timeout(s.opts.user_timeout_ms);
         self.flows.insert((local, peer), id);
+        #[cfg(feature = "metrics")]
+        {
+            self.snmp.tcp_active_opens += 1;
+        }
         self.pump(id);
         self.schedule(id);
         Ok(())
@@ -476,6 +484,10 @@ impl Stack {
         {
             if let (Some(local), Some(peer)) = (s.local, s.peer.take()) {
                 self.flows.remove(&(local, peer));
+            }
+            #[cfg(feature = "metrics")]
+            {
+                self.snmp.tcp_attempt_fails += 1;
             }
             s.tcp = Tcp::default();
             self.schedule(id);
@@ -501,6 +513,8 @@ impl Stack {
 
     pub(super) fn unlink_tcp(&mut self, id: SocketId, s: &Socket) {
         if s.kind == Kind::Tcp {
+            #[cfg(feature = "metrics")]
+            self.snmp.closed(s.tcp.state);
             if let Some(local) = s.local
                 && let Some(ids) = self.listeners.get_mut(&local.port())
             {
@@ -547,6 +561,8 @@ impl Stack {
                 return;
             }
             s.error = Some(error);
+            #[cfg(feature = "metrics")]
+            self.snmp.closed(s.tcp.state);
             s.tcp.state = Dead;
             self.schedule(id);
             self.requests.notify(id);
@@ -618,7 +634,14 @@ impl Stack {
         }
         let check = sum(l.ip(), p.ip(), 6, &b);
         b[16..18].copy_from_slice(&check.to_be_bytes());
-        self.emit(l.ip(), p.ip(), 6, s.opts, &b)
+        #[cfg(feature = "metrics")]
+        let new_segment = seq == t.next || (len == 0 && flags & (FIN | SYN) == 0);
+        self.emit(l.ip(), p.ip(), 6, s.opts, &b)?;
+        #[cfg(feature = "metrics")]
+        if new_segment {
+            self.snmp.tcp_out_segs += 1;
+        }
+        Ok(())
     }
 
     pub(super) fn ack(&mut self, id: SocketId) {
@@ -824,7 +847,7 @@ impl Stack {
                     t.loss(s.opts.congestion);
                     t.cwnd = t.mss;
                 }
-                t.rto = (t.rto * 2).min(60000);
+                t.rto = (t.rto * 2).min(RTO_MAX_MS);
                 t.probe = true;
                 self.retransmit(id, 0);
             } else {
@@ -871,12 +894,22 @@ impl Stack {
         }
         let check = sum(l.ip(), p.ip(), 6, &b);
         b[16..18].copy_from_slice(&check.to_be_bytes());
-        self.emit(l.ip(), p.ip(), 6, Options::default(), &b)
+        self.emit(l.ip(), p.ip(), 6, Options::default(), &b)?;
+        #[cfg(feature = "metrics")]
+        {
+            self.snmp.tcp_out_segs += 1;
+            self.snmp.tcp_out_rsts += 1;
+        }
+        Ok(())
     }
 
     pub(super) fn input_tcp(&mut self, interface: u32, f: Frame<'_>) -> R<()> {
         let h = etherparse::TcpHeaderSlice::from_slice(f.body).map_err(|_| Error::Invalid)?;
-        if sum(f.src, f.dst, 6, f.body) != 0 || f.dst == Ipv4Addr::BROADCAST {
+        if sum(f.src, f.dst, 6, f.body) != 0 {
+            #[cfg(feature = "metrics")]
+            {
+                self.snmp.tcp_in_csum_errors += 1;
+            }
             return Err(Error::Invalid);
         }
         let opts = PeerOptions::parse(&h.slice()[20..])?;
@@ -1081,6 +1114,10 @@ impl Stack {
             );
         }
         if let Some(parent) = accepted {
+            #[cfg(feature = "metrics")]
+            {
+                self.snmp.tcp_passive_opens += 1;
+            }
             self.get_mut(parent)?.tcp.accepted.push_back(id);
             self.requests.notify(parent);
             self.events.insert(parent);

@@ -430,6 +430,17 @@ impl NetworkNamespace {
         let tuple = match proto {
             6 | 17 => {
                 let Some(ports) = p.get(offset..offset + 4) else {
+                    // Let the transport parser account for a truncated header once.
+                    self.enqueue(
+                        0,
+                        id,
+                        packet,
+                        if broadcast {
+                            Delivery::Broadcast
+                        } else {
+                            Delivery::Normal
+                        },
+                    );
                     return;
                 };
                 let peer = SocketAddr::new(src, u16::from_be_bytes([ports[0], ports[1]]));
@@ -438,22 +449,23 @@ impl NetworkNamespace {
                     // Every member receives one copy. Only shard zero has raw sockets.
                     let bucket = self.udp_bucket(local.port()).lock();
                     let routes = bucket.get(&local.port()).map_or(&[][..], Vec::as_slice);
+                    let delivery = if broadcast {
+                        Delivery::Broadcast
+                    } else {
+                        Delivery::Normal
+                    };
+                    let unmatched = !routes.iter().any(|r| r.rank(local, peer).is_some());
                     for owner in 0..self.shards.len() {
-                        if owner == 0
+                        if (owner == 0 && unmatched)
                             || routes
                                 .iter()
                                 .any(|r| r.shard == owner && r.rank(local, peer).is_some())
                         {
-                            self.enqueue(
-                                owner,
-                                id,
-                                Cow::Borrowed(p),
-                                if broadcast {
-                                    Delivery::Broadcast
-                                } else {
-                                    Delivery::Normal
-                                },
-                            );
+                            self.enqueue(owner, id, Cow::Borrowed(p), delivery);
+                        } else if owner == 0 && self.raw_listeners[17].load(Ordering::Acquire) != 0
+                        {
+                            // A raw observer must not count as a second UDP receiver.
+                            self.enqueue(0, id, Cow::Borrowed(p), Delivery::RawOnly);
                         }
                     }
                     return;
@@ -620,6 +632,15 @@ impl NetworkNamespace {
 }
 
 impl NetworkNamespace {
+    /// Sum transport counters, sampling one engine at a time.
+    pub fn snmp_stats(&self) -> ax_net::SnmpStats {
+        let mut stats = ax_net::SnmpStats::default();
+        for shard in &self.shards {
+            stats += shard.lock().stack.snmp_stats();
+        }
+        stats
+    }
+
     /// Returns ARP/neighbor entries collected from all devices.
     pub fn arp_entries(&self) -> Vec<ArpEntry> {
         self.service.lock().arp_entries()

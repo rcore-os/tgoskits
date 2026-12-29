@@ -157,6 +157,13 @@ fn tcp_retransmits_lost_handshake_and_tail_then_completes_half_close() {
     assert_eq!(s.addresses(child).unwrap(), (Some(listen), Some(local)));
     assert!(s.readiness(client).unwrap().connected);
     assert!(s.tcp_info(child).unwrap().sack);
+    #[cfg(feature = "metrics")]
+    {
+        let stats = s.snmp_stats();
+        assert_eq!((stats.tcp_active_opens, stats.tcp_passive_opens), (1, 1));
+        assert_eq!(stats.tcp_curr_estab, 2);
+        assert_eq!(stats.tcp_retrans_segs, 1);
+    }
     s.close(server);
 
     let mut opts = *s.options(client).unwrap();
@@ -200,6 +207,12 @@ fn tcp_retransmits_lost_handshake_and_tail_then_completes_half_close() {
     assert_eq!(s.peek(client, &mut bytes).unwrap().len, 0);
     assert!(s.readiness(client).unwrap().closed);
     assert_eq!(s.tcp_info(client).unwrap().state, 6);
+    #[cfg(feature = "metrics")]
+    {
+        let stats = s.snmp_stats();
+        assert_eq!(stats.tcp_curr_estab, 0);
+        assert_eq!(stats.tcp_retrans_segs, 2);
+    }
     s.close(client);
     s.advance(deadline + 60000, 32);
     assert_eq!(s.addresses(client), Err(Error::Closed));

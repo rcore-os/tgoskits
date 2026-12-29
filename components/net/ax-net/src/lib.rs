@@ -32,6 +32,10 @@ mod backlog;
 pub use backlog::Backlog;
 mod icmp_error;
 mod request;
+#[cfg(feature = "metrics")]
+mod snmp;
+#[cfg(feature = "metrics")]
+pub use snmp::SnmpStats;
 #[cfg(feature = "tcp")]
 mod send;
 #[cfg(feature = "tcp")]
@@ -302,6 +306,8 @@ pub struct Metrics {
 }
 
 pub struct Stack {
+    #[cfg(feature = "metrics")]
+    snmp: SnmpStats,
     #[cfg(feature = "tcp")]
     sequences: rand_chacha::ChaCha20Rng,
     #[cfg(feature = "metrics")]
@@ -344,6 +350,8 @@ impl Stack {
             sequences: rand_core::SeedableRng::seed_from_u64(config.seed),
             #[cfg(feature = "metrics")]
             metrics: Metrics::default(),
+            #[cfg(feature = "metrics")]
+            snmp: SnmpStats::default(),
             next: 0,
             now: 0,
             ip_id: config.seed as u32,
@@ -732,6 +740,10 @@ impl Stack {
             return Err(Error::MessageTooLong);
         }
         if data.len() > opts.send_buf {
+            #[cfg(feature = "metrics")]
+            if kind == Kind::Udp && dst.is_ipv4() {
+                self.snmp.udp_sndbuf_errors += 1;
+            }
             return Err(Error::NoBuffer);
         }
         let mut local = self.source(id, src)?;
@@ -764,6 +776,14 @@ impl Stack {
             b[6..8].copy_from_slice(&if check == 0 { 65535 } else { check }.to_be_bytes());
             self.emit(local.ip(), dst.ip(), 17, opts, &b)
         };
+        #[cfg(feature = "metrics")]
+        if kind == Kind::Udp && dst.is_ipv4() {
+            match result {
+                Ok(()) => self.snmp.udp_out_datagrams += 1,
+                Err(Error::NoBuffer | Error::WouldBlock) => self.snmp.udp_sndbuf_errors += 1,
+                _ => {}
+            }
+        }
         if result == Err(Error::WouldBlock) {
             self.blocked_writers.insert(id);
         } else if result == Err(Error::MessageTooLong)
@@ -900,8 +920,14 @@ impl Stack {
             }
             return Ok(());
         }
-        if let Some((_, b)) = s.packets.pop_front() {
+        if let Some((meta, b)) = s.packets.pop_front() {
             s.bytes -= b.len();
+            #[cfg(feature = "metrics")]
+            if s.kind == Kind::Udp && meta.dst.is_ipv4() {
+                self.snmp.udp_in_datagrams += 1;
+            }
+            #[cfg(not(feature = "metrics"))]
+            let _ = meta;
         } else {
             return Err(Error::WouldBlock);
         }
@@ -976,6 +1002,13 @@ impl Stack {
             #[cfg(feature = "tcp")]
             6 if !broadcast && !f.dst.is_multicast() => {
                 let result = self.input_tcp(interface, f);
+                #[cfg(feature = "metrics")]
+                {
+                    self.snmp.tcp_in_segs += 1;
+                    if result == Err(Error::Invalid) {
+                        self.snmp.tcp_in_errs += 1;
+                    }
+                }
                 if f.body.len() >= 4 {
                     let local = SocketAddr::new(f.dst, word(&f.body[2..]));
                     let remote = SocketAddr::new(f.src, word(f.body));
@@ -986,19 +1019,37 @@ impl Stack {
                 result
             }
             17 if cfg!(feature = "udp") => {
-                let h = etherparse::UdpHeaderSlice::from_slice(b).map_err(|_| Error::Invalid)?;
+                let Ok(h) = etherparse::UdpHeaderSlice::from_slice(b) else {
+                    #[cfg(feature = "metrics")]
+                    if f.src.is_ipv4() {
+                        self.snmp.udp_in_errors += 1;
+                    }
+                    return Err(Error::Invalid);
+                };
                 let n = h.length() as usize;
-                if n < 8
-                    || n > b.len()
-                    || (h.checksum() == 0 && f.src.is_ipv6())
+                if n < 8 || n > b.len() {
+                    #[cfg(feature = "metrics")]
+                    if f.src.is_ipv4() {
+                        self.snmp.udp_in_errors += 1;
+                    }
+                    return Err(Error::Invalid);
+                }
+                if (h.checksum() == 0 && f.src.is_ipv6())
                     || (h.checksum() != 0 && sum(f.src, f.dst, 17, &b[..n]) != 0)
                 {
+                    #[cfg(feature = "metrics")]
+                    if f.src.is_ipv4() {
+                        self.snmp.udp_in_errors += 1;
+                        self.snmp.udp_in_csum_errors += 1;
+                    }
                     return Err(Error::Invalid);
                 }
                 let src = SocketAddr::new(f.src, h.source_port());
                 let dst = SocketAddr::new(f.dst, h.destination_port());
                 let members = self.groups.get(&(interface, f.dst));
                 let all = f.dst.is_multicast() || broadcast;
+                #[cfg(feature = "metrics")]
+                let mut matched = false;
                 let mut best = None;
                 for &id in self
                     .ports
@@ -1014,9 +1065,18 @@ impl Stack {
                         continue;
                     }
                     if all {
+                        #[cfg(feature = "metrics")]
+                        {
+                            matched = true;
+                        }
                         if s.enqueue(interface, f, src, dst, &b[8..n]) {
                             self.requests.notify(id);
                             self.events.insert(id);
+                        } else {
+                            #[cfg(feature = "metrics")]
+                            if f.dst.is_ipv4() {
+                                self.snmp.udp_drop();
+                            }
                         }
                     } else {
                         let rank = (
@@ -1036,14 +1096,27 @@ impl Stack {
                     if self.get_mut(id)?.enqueue(interface, f, src, dst, &b[8..n]) {
                         self.requests.notify(id);
                         self.events.insert(id);
+                    } else {
+                        #[cfg(feature = "metrics")]
+                        if f.dst.is_ipv4() {
+                            self.snmp.udp_drop();
+                        }
                     }
                 } else if !all {
+                    #[cfg(feature = "metrics")]
+                    if f.dst.is_ipv4() {
+                        self.snmp.udp_no_ports += 1;
+                    }
                     if cfg!(feature = "icmp") {
                         self.port_unreachable(f)?;
                     }
                     if !raw {
                         return Err(Error::Refused);
                     }
+                }
+                #[cfg(feature = "metrics")]
+                if all && !matched && f.dst.is_ipv4() {
+                    self.snmp.udp_ignored_multi += 1;
                 }
                 Ok(())
             }
