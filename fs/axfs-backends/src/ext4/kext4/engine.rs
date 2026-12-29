@@ -236,7 +236,7 @@ impl Engine {
     ) -> ::kext4::Result<Output> {
         let mut observed = Observations::default();
         let mut grant = None;
-        let mut step = request.advance(Input::Run, BATCH)?;
+        let mut step = self.advance(&mut request, Input::Run, &mut observed)?;
         loop {
             step = match step {
                 Step::SubmitIo(batch) => self.transfer(&mut request, &mut observed, batch).await?,
@@ -297,12 +297,45 @@ impl Engine {
                         }
                     })
                     .await;
-                    request.advance(Input::Run, BATCH)?
+                    self.advance(&mut request, Input::Run, &mut observed)?
                 }
                 Step::Wait => return Err(Error::Invalid),
             };
         }
     }
+
+    fn advance(
+        &self,
+        request: &mut Request<'_>,
+        input: Input,
+        observed: &mut Observations,
+    ) -> ::kext4::Result<Step> {
+        request.advance_cached(input, ::kext4::Budget::new(BATCH), &mut |block| {
+            // Pin before checking the overlay. A concurrent publication
+            // invalidates this read at Access, even on a cache hit.
+            observed.observe(self.versions.pin(block)).ok()?;
+            self.cached_block(observed, block, true)
+        })
+    }
+
+    fn cached_block(
+        &self,
+        observed: &Observations,
+        block: u64,
+        metadata: bool,
+    ) -> Option<Arc<Vec<u8>>> {
+        if self.journal.dirty.load(Ordering::Acquire) {
+            let staged = self.journal.state.lock().wb.lookup(block);
+            if staged.is_some() {
+                return staged;
+            }
+        }
+        if metadata {
+            return self.versions.shard(block).lock().cached(observed, block);
+        }
+        None
+    }
+
     async fn transfer(
         &self,
         request: &mut Request<'_>,
@@ -312,36 +345,19 @@ impl Engine {
         let mut next = Step::Wait;
         let mut misses = Vec::with_capacity(batch.len());
         for io in batch {
-            if let ::kext4::io::IoOperation::Read { block, .. } = &io.operation
-                && let Err(conflict) = observed.observe(self.versions.pin(*block))
-            {
-                self.versions.wait_changed(conflict).await;
-                return Err(Error::Busy);
-            }
-            if let ::kext4::io::IoOperation::Read { block, .. } = &io.operation {
-                // A concurrent join invalidates the pinned generation.
-                let staged = if self.journal.dirty.load(Ordering::Acquire) {
-                    self.journal.state.lock().wb.lookup(*block)
-                } else {
-                    None
-                };
-                if let Some(bytes) = staged {
-                    let done = ::kext4::io::IoCompletion {
-                        id: io.id,
-                        result: Ok(bytes.to_vec()),
-                    };
-                    next = request.advance(Input::Completion(done), BATCH)?;
-                    continue;
+            if let ::kext4::io::IoOperation::Read { block, .. } = io.operation {
+                if let Err(conflict) = observed.observe(self.versions.pin(block)) {
+                    self.versions.wait_changed(conflict).await;
+                    return Err(Error::Busy);
                 }
-            }
-            if let Some(block) = request.metadata_read(io.id) {
-                let bytes = self.versions.shard(block).lock().cached(observed, block);
-                if let Some(bytes) = bytes {
+                if let Some(bytes) =
+                    self.cached_block(observed, block, request.metadata_read(io.id).is_some())
+                {
                     let done = ::kext4::io::IoCompletion {
                         id: io.id,
                         result: Ok(bytes.to_vec()),
                     };
-                    next = request.advance(Input::Completion(done), BATCH)?;
+                    next = self.advance(request, Input::Completion(done), observed)?;
                     continue;
                 }
             }
@@ -356,7 +372,7 @@ impl Engine {
     async fn device_batch(
         &self,
         request: &mut Request<'_>,
-        observed: Option<&Observations>,
+        mut observed: Option<&mut Observations>,
         misses: Vec<::kext4::io::IoRequest>,
     ) -> ::kext4::Result<Step> {
         let mut next = Step::Wait;
@@ -383,12 +399,14 @@ impl Engine {
                 })
                 .await;
                 for done in completed {
-                    if let Some(observed) = observed
-                        && let Some((block, image)) = request.metadata_image(observed, &done)
-                    {
-                        self.versions.shard(block).lock().remember(image, 8);
-                    }
-                    next = request.advance(Input::Completion(done), BATCH)?;
+                    next = if let Some(observed) = observed.as_deref_mut() {
+                        if let Some((block, image)) = request.metadata_image(observed, &done) {
+                            self.versions.shard(block).lock().remember(image, 8);
+                        }
+                        self.advance(request, Input::Completion(done), observed)?
+                    } else {
+                        request.advance(Input::Completion(done), BATCH)?
+                    };
                 }
             }
         }
