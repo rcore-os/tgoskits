@@ -9,6 +9,10 @@
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
+#include <linux/sched.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -89,6 +93,9 @@ static void concurrent_streams(void)
     CHECK(bind(listener, (void *)&addr, len) == 0);
     CHECK(getsockname(listener, (void *)&addr, &len) == 0);
     CHECK(listen(listener, 1) == 0 && listen(listener, FLOWS) == 0);
+    struct sockaddr_in remote;
+    socklen_t remote_len = sizeof(remote);
+    CHECK(getpeername(listener, (void *)&remote, &remote_len) == -1 && errno == ENOTCONN);
     CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, listener, &ev) == 0);
     for (int i = 0; i < FLOWS; i++) {
         struct sockaddr_in local;
@@ -106,8 +113,17 @@ static void concurrent_streams(void)
         socklen_t size = sizeof(peer);
         CHECK(epoll_wait(ep, &ev, 1, 2000) == 1);
         CHECK(ev.data.fd == listener && (ev.events & EPOLLIN));
-        int fd = accept(listener, (void *)&peer, &size);
-        CHECK(fd >= 0);
+        // Invalid flags must not dequeue the connection.
+        if (i == 0)
+            CHECK(accept4(listener, NULL, NULL, SOCK_DGRAM) == -1 && errno == EINVAL);
+        int fd = accept4(listener, (void *)&peer, &size, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        CHECK(fd >= 0 && size == sizeof(peer));
+        int flags = fcntl(fd, F_GETFL);
+        CHECK(flags >= 0 && (flags & O_NONBLOCK) && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        remote_len = sizeof(remote);
+        CHECK(getpeername(fd, (void *)&remote, &remote_len) == 0);
+        CHECK(remote_len == size && remote.sin_family == AF_INET && remote.sin_port == peer.sin_port);
+        CHECK(remote.sin_addr.s_addr == peer.sin_addr.s_addr);
         int index = 0;
         while (index < FLOWS && ports[index] != peer.sin_port)
             index++;
@@ -169,7 +185,16 @@ static void connected_datagrams(void)
     int other = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(other >= 0);
     CHECK(bind(other, (void *)&addr, len) == -1 && errno == EADDRINUSE);
-    CHECK(write(senders[0], "a", 1) == 1 && write(senders[1], "b", 1) == 1);
+    // A later invalid vector reports the completed prefix and preserves
+    // the failed slot's output field.
+    struct iovec data[] = {{"a", 1}, {NULL, 1}};
+    struct mmsghdr batch[] = {
+        {.msg_hdr = {.msg_iov = &data[0], .msg_iovlen = 1}},
+        {.msg_hdr = {.msg_iov = &data[1], .msg_iovlen = 1}, .msg_len = 42},
+    };
+    CHECK(sendmmsg(senders[0], batch, 2, 0) == 1);
+    CHECK(batch[0].msg_len == 1 && batch[1].msg_len == 42);
+    CHECK(write(senders[1], "b", 1) == 1);
     char byte;
     for (int i = 0; i < 2; i++) {
         ready(receivers[i]);
@@ -400,6 +425,51 @@ static uint64_t net_cookie(int fd)
     return id;
 }
 
+// Keep the child alive until the parent has joined its namespace by pidfd.
+// The socketpair itself must remain usable across both namespace changes.
+static void child_namespace(int use_clone3, int orig, int inherited, uint64_t original)
+{
+    int channel[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, channel) == 0);
+    struct clone_args args = {.flags = CLONE_NEWNET, .exit_signal = SIGCHLD};
+    pid_t pid = use_clone3 ? syscall(SYS_clone3, &args, sizeof(args))
+                           : syscall(SYS_clone, CLONE_NEWNET | SIGCHLD, 0, 0, 0, 0);
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close_fd(channel[0]);
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        CHECK(fd >= 0 && net_cookie(inherited) == original);
+        uint64_t id = net_cookie(fd);
+        CHECK(id != original);
+        CHECK(write(channel[1], &id, sizeof(id)) == sizeof(id));
+        char ack;
+        CHECK(read(channel[1], &ack, 1) == 1 && ack == 'x');
+        _exit(0);
+    }
+
+    close_fd(channel[1]);
+    uint64_t id;
+    CHECK(recv(channel[0], &id, sizeof(id), MSG_WAITALL) == sizeof(id));
+    int pidfd = syscall(SYS_pidfd_open, pid, 0);
+    CHECK(pidfd >= 0 && id != original);
+    CHECK(setns(pidfd, 0) == -1 && errno == EINVAL);
+    int before = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(before >= 0 && net_cookie(before) == original);
+    CHECK(setns(pidfd, CLONE_NEWNET) == 0);
+    int joined = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(joined >= 0 && net_cookie(joined) == id && net_cookie(before) == original);
+    CHECK(write(channel[0], "x", 1) == 1);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close_fd(pidfd);
+    close_fd(channel[0]);
+    CHECK(setns(orig, CLONE_NEWNET) == 0);
+    struct sockaddr_in any = {.sin_family = AF_INET};
+    CHECK(net_cookie(joined) == id && bind(joined, (void *)&any, sizeof(any)) == 0);
+    close_fd(joined);
+    close_fd(before);
+}
+
 static void shutdown_and_drain(void)
 {
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -464,6 +534,8 @@ int main(void)
     CHECK(old >= 0 && bind(old, (void *)&addr, len) == 0);
     CHECK(getsockname(old, (void *)&addr, &len) == 0);
     uint64_t original = net_cookie(old);
+    child_namespace(0, orig, old, original);
+    child_namespace(1, orig, old, original);
     struct sockaddr_un name = {.sun_family = AF_UNIX};
     int n = snprintf(name.sun_path + 1, sizeof(name.sun_path) - 1, "net-%d", getpid());
     CHECK(n > 0 && (size_t)n < sizeof(name.sun_path) - 1);

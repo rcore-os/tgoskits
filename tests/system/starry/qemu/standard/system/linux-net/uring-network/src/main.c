@@ -53,7 +53,7 @@ struct registration {
 _Static_assert(sizeof(struct params) == 120 && sizeof(struct sqe) == 64 &&
                sizeof(struct cqe) == 16 && sizeof(struct registration) == 40, "ring ABI");
 
-enum { SENDMSG = 9, RECVMSG = 10, CANCEL = 14, CONNECT = 16, SEND = 26, RECV = 27, PROVIDE = 31,
+enum { SENDMSG = 9, RECVMSG = 10, CANCEL = 14, CONNECT = 16, SEND = 26, RECV = 27, PROVIDE = 31, REMOVE = 32,
        SELECT_BUFFER = 32, MULTISHOT = 2, BUFFER = 1, MORE = 2 };
 
 static struct params params;
@@ -118,6 +118,18 @@ static void provided_buffers(void)
     int fd[2];
     pair(fd);
     char buffers[2][16] = {{0}};
+    submit((struct sqe){ .op = REMOVE, .fd = 1, .group = 7, .tag = 40 });
+    struct cqe removed = completion();
+    CHECK(removed.tag == 40 && removed.res == -ENOENT);
+    submit((struct sqe){ .op = PROVIDE, .fd = 2, .addr = (uintptr_t)buffers,
+                         .off = 10, .len = 16, .group = 7, .tag = 41 });
+    removed = completion();
+    CHECK(removed.tag == 41 && removed.res == 0);
+    for (int i = 0; i < 2; i++) {
+        submit((struct sqe){ .op = REMOVE, .fd = 3, .group = 7, .tag = 42 });
+        removed = completion();
+        CHECK(removed.tag == 42 && removed.res == (i == 0 ? 2 : 0));
+    }
     submit((struct sqe){ .op = PROVIDE, .fd = 2, .addr = (uintptr_t)buffers,
                          .off = 41, .len = 16, .group = 7, .tag = 1 });
     struct cqe event = completion();

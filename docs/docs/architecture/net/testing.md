@@ -33,9 +33,9 @@ sidebar_label: "测试与限制"
 | `linux-bind-timewait` | Linux v7.4 本地地址进入 TIME_WAIT 后的再次绑定 |
 | `linux-bind-wildcard` | Linux v7.4 双栈通配地址和具体地址的绑定冲突 |
 | `liburing-buf-ring-put` | liburing 2.15 的内核分配缓冲区环，注销后旧映射仍可访问 |
-| `host-network` | 独立网络空间、并发流连接、关闭、凭据、描述符传递、扩展错误及 IPv6 控制消息 |
+| `host-network` | 用 clone、clone3 和 unshare 创建网络空间，按 pidfd 或空间描述符加入。另查 accept4 标志、对端地址、批量发送部分完成、并发流连接、关闭、凭据、描述符传递、扩展错误及 IPv6 控制消息 |
 | `link-control` | TUN/TAP、路由、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限及 ARP 回包 |
-| `uring-network` | 多次接收与接受连接、缓冲区选择、超时、取消、映射和完成队列溢出 |
+| `uring-network` | 多次接收与接受连接、缓冲区选择、移除及耗尽、超时、取消、映射和完成队列溢出 |
 
 这些用例只覆盖各自的断言。RTL8125B 的中断分布、真实 DMA 回收和物理链路上的卸载效果仍需在对应设备上验证。
 
