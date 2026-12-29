@@ -1,0 +1,15 @@
+args = [
+    "-machine", "q35,accel=kvm", "-cpu", "host,+vmx,-la57,enforce",
+    "-nographic", "-m", "2G", "-smp", "1",
+    "-device", "nvme,serial=starry,drive=nvm,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+]
+uefi = true
+to_bin = true
+fail_regex = ['(?i)panicked at', '(?m)^NESTED_RUN_FAILED', '(?i)segmentation fault']
+timeout = 200
+
+[[shell_check_steps]]
+shell_prefix = "~ #"
+shell_cmd = "cd /q && ./boot guest.bin && QEMU_MODULE_DIR=/q ./run-qemu && printf 'QEMU_NESTED_%s\\n' KVM_PASSED || printf 'NESTED_RUN_%s\\n' FAILED"
+success_regex = ['(?m)^QEMU_NESTED_KVM_PASSED\s*$']

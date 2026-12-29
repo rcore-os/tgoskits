@@ -5,7 +5,14 @@ cd "$app/../../.."
 
 usage() {
     echo "usage: $0 [--inner-arch riscv64|x86_64|aarch64|loongarch64] [--codex]"
+    echo "       $0 --kvm QEMU_BUNDLE FREERTOS_TAR_GZ BUSYBOX_IMG_TAR_XZ"
 }
+
+if [[ ${1:-} == --kvm ]]; then
+    [[ $# == 4 ]] || { usage >&2; exit 2; }
+    shift
+    exec bash "$app/kvm/run.sh" "$app/kvm/check.c" "$@"
+fi
 
 inner_arch=riscv64
 unset NESTED_CODEX

@@ -132,6 +132,7 @@ audio = ["linux", "ax-driver/audio", "dep:alsa-pcm-uapi", "dep:rdif-audio"]
 sg2002-audio = ["audio", "sg2002", "ax-driver/sg200x-audio"]
 rga = ["linux", "graphics", "ax-driver/rga", "dep:rockchip-rga", "dep:rdif-blit", "dep:rdif-image"]
 ivshmem = ["linux", "ax-driver/ivshmem-pci", "dep:axivshmem"]
+kvm = ["virt", "ax-cpu/virtualization", "dep:kvm-uapi", "dep:page-table-generic"]
 virt = ["linux", "dep:axaddrspace", "dep:axvm-execution", "dep:axvm-types"]
 k230-kpu = ["linux", "ax-cpu/riscv-thead-mae", "dep:k230-kpu"]
 dynamic_debug = ["linux"]
@@ -310,6 +311,8 @@ sha2 = { optional = true, workspace = true, features = ["force-soft"] }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 num_enum = { optional = true, version = "0.7", default-features = false }
 x86 = { version = "0.52", optional = true }
+kvm-uapi = { workspace = true, optional = true }
+page-table-generic = { workspace = true, optional = true }
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
 riscv = { workspace = true, optional = true }
