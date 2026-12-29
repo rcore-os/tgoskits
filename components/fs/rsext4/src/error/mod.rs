@@ -328,13 +328,13 @@ impl Ext4Error {
 
     /// Corrupted out-of-bounds range: `site` named the field, `start..end`
     /// exceeded the `len`-byte object being parsed.
-    pub const fn bad_range(
-        site: &'static str,
-        start: usize,
-        end: usize,
-        len: usize,
-    ) -> Self {
-        Self::corrupted().with_context(ErrorContext::BadRange { site, start, end, len })
+    pub const fn bad_range(site: &'static str, start: usize, end: usize, len: usize) -> Self {
+        Self::corrupted().with_context(ErrorContext::BadRange {
+            site,
+            start,
+            end,
+            len,
+        })
     }
 
     pub const fn file_too_large() -> Self {
