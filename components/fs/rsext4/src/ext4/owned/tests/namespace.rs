@@ -59,7 +59,7 @@ pub(super) fn observe_flush() -> Ext4Result<()> {
     }
 }
 
-struct FaultGuard;
+pub(super) struct FaultGuard;
 
 impl FaultGuard {
     fn arm(clock_calls_before_failure: u32, fail_rollback: bool) -> Self {
@@ -85,7 +85,7 @@ impl FaultGuard {
         Self
     }
 
-    fn arm_flush() -> Self {
+    pub(super) fn arm_flush() -> Self {
         FAULT.with(|state| {
             state.set(Fault {
                 fail_flush: true,

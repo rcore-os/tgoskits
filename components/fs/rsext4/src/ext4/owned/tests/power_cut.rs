@@ -45,6 +45,14 @@ pub(super) fn record_write(sector: SectorId, buffer: &[u8]) {
     });
 }
 
+/// Runs `operation` and returns the first sector of each device write it made.
+pub(super) fn written_sectors(operation: impl FnOnce()) -> Vec<u64> {
+    WRITES.set(Some(Vec::new()));
+    operation();
+    let writes = WRITES.take().unwrap();
+    writes.iter().map(|write| write.sector).collect()
+}
+
 /// Runs `operation` and mounts what a power loss at each of its device writes
 /// can leave: every write so far, as on a disk that writes through, and those
 /// writes without any one that no flush covers yet, as on a disk with a

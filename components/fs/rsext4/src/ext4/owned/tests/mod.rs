@@ -17,6 +17,7 @@ mod namespace;
 mod pending_shrink;
 mod power_cut;
 mod read;
+mod split_faults;
 mod split_power_loss;
 mod write;
 

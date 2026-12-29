@@ -11,7 +11,6 @@ use crate::{
     blockgroup_description::Ext4GroupDesc,
     bmalloc::{AbsoluteBN, BGIndex},
     cache::bitmap::{BitmapCache, CacheKey},
-    extents_tree::{ExtentNode, ExtentTree},
 };
 
 const BLOCK: u64 = 4096;
@@ -19,7 +18,7 @@ const BLOCK: u64 = 4096;
 /// holds four.
 const FILE_BLOCKS: u64 = 16;
 const FIRST_SPLIT: u64 = 2;
-const SECOND_SPLIT: u64 = 6;
+pub(super) const SECOND_SPLIT: u64 = 6;
 
 #[test]
 fn a_committed_split_by_a_write_keeps_its_tree_blocks_allocated() {
@@ -172,14 +171,17 @@ fn a_committed_write_past_the_end_keeps_the_size_with_the_written_extent() {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Extent {
+pub(super) enum Extent {
     Written,
     Unwritten,
 }
 
 /// A synced file of one extent that one block has split into three.
 fn file_with_one_split(extent: Extent) -> (TestMount, InodeNumber) {
-    let mut mount = mounted_filesystem();
+    split_once(mounted_filesystem(), extent)
+}
+
+pub(super) fn split_once(mut mount: TestMount, extent: Extent) -> (TestMount, InodeNumber) {
     let number = mount
         .create_regular_file(
             MutationContext::new(0, 0, 0, 0),
@@ -211,14 +213,14 @@ fn file_with_one_split(extent: Extent) -> (TestMount, InodeNumber) {
 }
 
 /// Splits the extent in the inode root for a second time.
-fn write_second_block(mount: &mut TestMount, number: InodeNumber) {
+pub(super) fn write_second_block(mount: &mut TestMount, number: InodeNumber) {
     let data = alloc::vec![7; BLOCK as usize];
     mount
         .write_inode(number, SECOND_SPLIT * BLOCK, &data)
         .unwrap();
 }
 
-fn zero_block(mount: &mut TestMount, number: InodeNumber, block: u64) {
+pub(super) fn zero_block(mount: &mut TestMount, number: InodeNumber, block: u64) {
     mount
         .operate_inode_range(
             number,
@@ -230,8 +232,12 @@ fn zero_block(mount: &mut TestMount, number: InodeNumber, block: u64) {
 }
 
 fn leave_one_free_block(mount: &mut TestMount) {
-    while free_blocks(mount) > 1 {
-        let mut count = (free_blocks(mount) - 1).min(1024) as u32;
+    leave_free_blocks(mount, 1);
+}
+
+pub(super) fn leave_free_blocks(mount: &mut TestMount, left: u64) {
+    while free_blocks(mount) > left {
+        let mut count = (free_blocks(mount) - left).min(1024) as u32;
         while mount
             .filesystem
             .alloc_blocks(&mut mount.device, count)
@@ -243,7 +249,7 @@ fn leave_one_free_block(mount: &mut TestMount) {
     mount.sync().unwrap();
 }
 
-fn free_blocks(mount: &TestMount) -> u64 {
+pub(super) fn free_blocks(mount: &TestMount) -> u64 {
     mount
         .filesystem
         .group_descs
@@ -252,27 +258,50 @@ fn free_blocks(mount: &TestMount) -> u64 {
         .sum()
 }
 
-/// The blocks that hold the extent tree of a file below its inode.
-fn tree_blocks(mount: &mut TestMount, number: InodeNumber) -> Vec<AbsoluteBN> {
-    let mut inode = mount
+/// The extent tree of a file below its inode.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Tree {
+    pub(super) depth: u16,
+    pub(super) blocks: Vec<AbsoluteBN>,
+    /// The entries of each leaf, as the disk holds them.
+    pub(super) leaves: Vec<Vec<u8>>,
+}
+
+pub(super) fn tree(mount: &mut TestMount, number: InodeNumber) -> Tree {
+    const HEADER: usize = 12;
+    const ENTRY: usize = 12;
+    let inode = mount
         .filesystem
         .get_inode_by_num(&mut mount.device, number)
         .unwrap();
-    let root = ExtentTree::with_filesystem(&mut inode, &mount.filesystem, number)
-        .load_root_from_inode()
-        .unwrap();
-    match root {
-        ExtentNode::Leaf { .. } => Vec::new(),
-        ExtentNode::Index { header, entries } => {
-            assert_eq!(header.eh_depth, 1);
-            entries
-                .iter()
-                .map(|entry| {
-                    AbsoluteBN::new(u64::from(entry.ei_leaf_hi) << 32 | u64::from(entry.ei_leaf_lo))
-                })
-                .collect()
+    let root: Vec<u8> = inode.i_block.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let half = |node: &[u8], at: usize| u16::from_le_bytes([node[at], node[at + 1]]);
+    let mut tree = Tree {
+        depth: half(&root, 6),
+        ..Tree::default()
+    };
+    let mut pending = alloc::vec![(root, tree.depth)];
+    while let Some((node, depth)) = pending.pop() {
+        assert_eq!((half(&node, 0), half(&node, 6)), (0xf30a, depth));
+        let entries = &node[HEADER..][..usize::from(half(&node, 2)) * ENTRY];
+        if depth == 0 {
+            tree.leaves.push(entries.to_vec());
+            continue;
+        }
+        for entry in entries.chunks(ENTRY) {
+            let low = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+            let block = AbsoluteBN::new(u64::from(half(entry, 8)) << 32 | u64::from(low));
+            let mut child = alloc::vec![0; BLOCK as usize];
+            mount.device.read_blocks(&mut child, block, 1).unwrap();
+            tree.blocks.push(block);
+            pending.push((child, depth - 1));
         }
     }
+    tree
+}
+
+fn tree_blocks(mount: &mut TestMount, number: InodeNumber) -> Vec<AbsoluteBN> {
+    tree(mount, number).blocks
 }
 
 fn block_bitmap(mount: &mut TestMount, group: BGIndex) -> Vec<u8> {
@@ -302,7 +331,7 @@ pub(super) fn block_is_used(mount: &mut TestMount, block: AbsoluteBN) -> bool {
 
 /// The bitmaps, the descriptors and the superblock agree, and the tree blocks
 /// of the file count as used.
-fn assert_allocation_agrees(mount: &mut TestMount, number: InodeNumber) {
+pub(super) fn assert_allocation_agrees(mount: &mut TestMount, number: InodeNumber) {
     for index in 0..mount.filesystem.group_count {
         let bitmap = block_bitmap(mount, BGIndex::new(index));
         let descriptor: Ext4GroupDesc = mount.filesystem.group_descs[index as usize];
