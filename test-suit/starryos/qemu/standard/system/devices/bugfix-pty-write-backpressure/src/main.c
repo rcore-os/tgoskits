@@ -39,6 +39,20 @@ static unsigned char pattern_byte(size_t i) {
     return (unsigned char)(0x21 + (i % 94));
 }
 
+static int set_raw_termios(int fd) {
+    struct termios t;
+    if (tcgetattr(fd, &t) != 0) return -1;
+    cfmakeraw(&t);
+    return tcsetattr(fd, TCSANOW, &t);
+}
+
+static int set_onlcr_termios(int fd) {
+    struct termios t;
+    if (tcgetattr(fd, &t) != 0) return -1;
+    t.c_oflag |= (OPOST | ONLCR);
+    return tcsetattr(fd, TCSANOW, &t);
+}
+
 static int open_raw_pty(int *master_out, int *slave_out) {
     int m = posix_openpt(O_RDWR | O_NOCTTY);
     if (m < 0) return -1;
@@ -56,14 +70,7 @@ static int open_raw_pty(int *master_out, int *slave_out) {
         close(m);
         return -1;
     }
-    struct termios t;
-    if (tcgetattr(s, &t) != 0) {
-        close(s);
-        close(m);
-        return -1;
-    }
-    cfmakeraw(&t);
-    if (tcsetattr(s, TCSANOW, &t) != 0) {
+    if (set_raw_termios(s) != 0) {
         close(s);
         close(m);
         return -1;
@@ -71,6 +78,221 @@ static int open_raw_pty(int *master_out, int *slave_out) {
     *master_out = m;
     *slave_out = s;
     return 0;
+}
+
+static int open_slave_nonblock(int master_fd) {
+    const char *sname = ptsname(master_fd);
+    return sname ? open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK) : -1;
+}
+
+static int poll_fd_events(int fd, short events, int timeout_ms, short *revents_out) {
+    struct pollfd pfd = {.fd = fd, .events = events, .revents = 0};
+    int rc = poll(&pfd, 1, timeout_ms);
+    if (revents_out) {
+        *revents_out = pfd.revents;
+    }
+    return rc;
+}
+
+static size_t drain_fd_nonblock(int fd, unsigned char *buf, size_t max_len) {
+    int old_flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, old_flags | O_NONBLOCK);
+    size_t got = 0;
+    while (got < max_len) {
+        ssize_t r = read(fd, buf + got, max_len - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    fcntl(fd, F_SETFL, old_flags);
+    return got;
+}
+
+static int read_exact_timeout(int fd, unsigned char *buf, size_t want, size_t max_chunk,
+                              int timeout_ms, size_t *got_out) {
+    size_t got = 0;
+    while (got < want) {
+        short rev = 0;
+        if (poll_fd_events(fd, POLLIN, timeout_ms, &rev) != 1 || !(rev & POLLIN)) {
+            if (got_out) *got_out = got;
+            return 0;
+        }
+        size_t req = want - got;
+        if (max_chunk > 0 && req > max_chunk) req = max_chunk;
+        ssize_t r = read(fd, buf + got, req);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            if (got_out) *got_out = got;
+            return 0;
+        }
+        got += (size_t)r;
+    }
+    if (got_out) *got_out = got;
+    return 1;
+}
+
+static int discard_exact_timeout(int fd, size_t count, int timeout_ms) {
+    unsigned char tmp[1024];
+    size_t left = count;
+    while (left > 0) {
+        short rev = 0;
+        if (poll_fd_events(fd, POLLIN, timeout_ms, &rev) != 1 || !(rev & POLLIN)) {
+            return 0;
+        }
+        size_t req = left < sizeof(tmp) ? left : sizeof(tmp);
+        ssize_t r = read(fd, tmp, req);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return 0;
+        }
+        left -= (size_t)r;
+    }
+    return 1;
+}
+
+static int proc_pid_is_sleeping(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    char line[256];
+    int sleeping = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "State:", 6) == 0) {
+            char *p = line + 6;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == 'S') sleeping = 1;
+            break;
+        }
+    }
+    fclose(fp);
+    return sleeping;
+}
+
+static int wait_child_sleeping(pid_t child, int timeout_ms) {
+    for (int elapsed = 0; elapsed < timeout_ms; elapsed++) {
+        int st = 0;
+        if (waitpid(child, &st, WNOHANG) == child) {
+            return -1; /* exited early */
+        }
+        if (proc_pid_is_sleeping(child)) {
+            return 0;
+        }
+        sleep_ms(1);
+    }
+    return -2; /* timed out */
+}
+
+static int wait_child_exit_timeout(pid_t child, int timeout_ms, int *status_out) {
+    int st = 0;
+    for (int elapsed = 0; elapsed < timeout_ms; elapsed++) {
+        if (waitpid(child, &st, WNOHANG) == child) {
+            if (status_out) *status_out = st;
+            return 1;
+        }
+        sleep_ms(1);
+    }
+    kill(child, SIGKILL);
+    waitpid(child, &st, 0);
+    if (status_out) *status_out = st;
+    return 0;
+}
+
+static int read_child_report_timeout(int pipe_fd, pid_t child, void *out, size_t len,
+                                     int timeout_ms, int *status_out) {
+    short rev = 0;
+    int woke = (poll_fd_events(pipe_fd, POLLIN, timeout_ms, &rev) == 1 && (rev & POLLIN) != 0);
+    int ok = 0;
+    if (woke) {
+        ok = (read(pipe_fd, out, len) == (ssize_t)len);
+    } else {
+        kill(child, SIGKILL);
+    }
+    int st = 0;
+    waitpid(child, &st, 0);
+    if (status_out) *status_out = st;
+    return ok;
+}
+
+static size_t fill_fd_nonblock(int fd) {
+    int old_flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, old_flags | O_NONBLOCK);
+    unsigned char fill[512];
+    memset(fill, 'Z', sizeof(fill));
+    size_t total = 0;
+    for (int i = 0; i < 256; i++) {
+        ssize_t r = write(fd, fill, sizeof(fill));
+        if (r > 0) {
+            total += (size_t)r;
+            continue;
+        }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* Top up any last few bytes individually. */
+            for (int j = 0; j < 64; j++) {
+                ssize_t b = write(fd, "Z", 1);
+                if (b > 0) {
+                    total += (size_t)b;
+                } else {
+                    break;
+                }
+            }
+            if (poll_fd_events(fd, POLLOUT, 20, NULL) == 0) {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    fcntl(fd, F_SETFL, old_flags);
+    return total;
+}
+
+static size_t fill_fd_exact_bytes(int fd, size_t count, unsigned char byte) {
+    int old_flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, old_flags | O_NONBLOCK);
+    size_t filled = 0;
+    while (filled < count) {
+        ssize_t w = write(fd, &byte, 1);
+        if (w != 1) break;
+        filled++;
+    }
+    fcntl(fd, F_SETFL, old_flags);
+    return filled;
+}
+
+/* Fill both master's upper Passive line-discipline buffer and the underlying
+ * slave->master PTY ring with patterned bytes until both levels are full and
+ * slave writes hit steady EAGAIN. */
+static size_t fill_both_levels_pattern(int m, int s_nb, unsigned char *buf, size_t max_len) {
+    size_t filled = 0;
+    while (filled < max_len) {
+        size_t chunk = max_len - filled;
+        if (chunk > 512) chunk = 512;
+        ssize_t w = write(s_nb, buf + filled, chunk);
+        if (w > 0) {
+            filled += (size_t)w;
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            while (filled < max_len) {
+                ssize_t b = write(s_nb, buf + filled, 1);
+                if (b > 0) {
+                    filled += (size_t)b;
+                } else {
+                    break;
+                }
+            }
+            /* Let master's Passive line discipline pull from the lower ring
+             * into its upper read buffer via poll(). */
+            (void)poll_fd_events(m, POLLIN, 0, NULL);
+            short rev = 0;
+            if (poll_fd_events(s_nb, POLLOUT, 20, &rev) > 0 && (rev & POLLOUT)) {
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    return filled;
 }
 
 struct reader_ctx {
@@ -216,20 +438,13 @@ static void test_nonblock_eagain_and_pollout(void) {
         break;
     }
 
-    pfd.revents = 0;
-    int pr_full = poll(&pfd, 1, 20);
-    short rev_full = pfd.revents;
+    short rev_full = 0;
+    int pr_full = poll_fd_events(s, POLLOUT, 20, &rev_full);
 
-    size_t drained = 0;
-    while (drained < filled) {
-        ssize_t r = read(m, got + drained, filled - drained);
-        if (r <= 0) break;
-        drained += (size_t)r;
-    }
+    size_t drained = drain_fd_nonblock(m, got, filled);
 
-    pfd.revents = 0;
-    int pr_after = poll(&pfd, 1, 20);
-    short rev_after = pfd.revents;
+    short rev_after = 0;
+    int pr_after = poll_fd_events(s, POLLOUT, 20, &rev_after);
 
     int ok = saw_eagain && filled > 0 && pr_full == 0 && rev_full == 0 &&
              drained == filled && memcmp(sent, got, filled) == 0 &&
@@ -255,10 +470,7 @@ static void test_opost_onlcr_across_boundary(void) {
         check(0, "case4_opost_onlcr_across_boundary", "open_raw_pty failed");
         return;
     }
-    struct termios t;
-    tcgetattr(s, &t);
-    t.c_oflag |= (OPOST | ONLCR);
-    tcsetattr(s, TCSANOW, &t);
+    set_onlcr_termios(s);
 
     /* Build 8000 bytes with '\n' every 8 bytes -> 1000 newlines -> 9000 output bytes. */
     const size_t in_len = 8000;
@@ -310,25 +522,6 @@ struct close_ctx {
     atomic_int saw_sleeping;
 };
 
-static int proc_pid_is_sleeping(pid_t pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
-    FILE *fp = fopen(path, "r");
-    if (!fp) return 0;
-    char line[256];
-    int sleeping = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        if (strncmp(line, "State:", 6) == 0) {
-            char *p = line + 6;
-            while (*p == ' ' || *p == '\t') p++;
-            if (*p == 'S') sleeping = 1;
-            break;
-        }
-    }
-    fclose(fp);
-    return sleeping;
-}
-
 static void *close_when_writer_blocked_fn(void *arg) {
     struct close_ctx *ctx = (struct close_ctx *)arg;
     while (!atomic_load_explicit(&ctx->writer_ready, memory_order_acquire) &&
@@ -373,17 +566,7 @@ static void test_slave_write_eio_after_master_close(void) {
     /* Part B: fill slave until truly full, start blocking write, wait until
      * /proc/<pid>/status confirms the writer is sleeping inside write(), then
      * close master -> blocked writer must wake with EIO. */
-    fcntl(s, F_SETFL, O_NONBLOCK);
-    unsigned char fill[512];
-    memset(fill, 'Z', sizeof(fill));
-    struct pollfd pfd = {.fd = s, .events = POLLOUT, .revents = 0};
-    for (int i = 0; i < 256; i++) {
-        ssize_t r = write(s, fill, sizeof(fill));
-        if (r > 0) continue;
-        pfd.revents = 0;
-        if (poll(&pfd, 1, 20) == 0) break;
-    }
-    fcntl(s, F_SETFL, 0); /* back to blocking */
+    (void)fill_fd_nonblock(s);
 
     struct close_ctx cctx = {
         .master_fd = m,
@@ -410,55 +593,6 @@ static void test_slave_write_eio_after_master_close(void) {
     snprintf(msg, sizeof(msg), "closed=(%zd,errno=%d) woke=(%zd,errno=%d) saw_sleeping=%d",
              r_closed, err_closed, r_woke, err_woke, saw_sleeping);
     check(ok, "case5_slave_write_eio_after_master_close", msg);
-}
-
-static int wait_child_sleeping(pid_t child, int timeout_ms) {
-    for (int elapsed = 0; elapsed < timeout_ms; elapsed++) {
-        int st = 0;
-        if (waitpid(child, &st, WNOHANG) == child) {
-            return -1; /* exited early */
-        }
-        if (proc_pid_is_sleeping(child)) {
-            return 0;
-        }
-        sleep_ms(1);
-    }
-    return -2; /* timed out */
-}
-
-static size_t fill_fd_nonblock(int fd) {
-    int old_flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, old_flags | O_NONBLOCK);
-    unsigned char fill[512];
-    memset(fill, 'Z', sizeof(fill));
-    size_t total = 0;
-    struct pollfd pfd = {.fd = fd, .events = POLLOUT, .revents = 0};
-    for (int i = 0; i < 256; i++) {
-        ssize_t r = write(fd, fill, sizeof(fill));
-        if (r > 0) {
-            total += (size_t)r;
-            continue;
-        }
-        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            /* Top up any last few bytes individually. */
-            for (int j = 0; j < 64; j++) {
-                ssize_t b = write(fd, "Z", 1);
-                if (b > 0) {
-                    total += (size_t)b;
-                } else {
-                    break;
-                }
-            }
-            pfd.revents = 0;
-            if (poll(&pfd, 1, 20) == 0) {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    fcntl(fd, F_SETFL, old_flags);
-    return total;
 }
 
 /* -------------------------------------------------------------------------
@@ -517,22 +651,12 @@ static void test_multi_blocked_writers_wake_on_master_close(void) {
     int timed_out = 0;
     for (int i = 0; i < NWRITERS; i++) {
         int st = 0;
-        int reaped = 0;
-        for (int t = 0; t < 3000; t++) {
-            pid_t w = waitpid(kids[i], &st, WNOHANG);
-            if (w == kids[i]) {
-                reaped = 1;
-                if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-                    ok_count++;
-                }
-                break;
+        if (wait_child_exit_timeout(kids[i], 3000, &st)) {
+            if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+                ok_count++;
             }
-            sleep_ms(1);
-        }
-        if (!reaped) {
+        } else {
             timed_out++;
-            kill(kids[i], SIGKILL);
-            waitpid(kids[i], NULL, 0);
         }
     }
 
@@ -621,17 +745,12 @@ static void test_termios_onlcr_toggle_tx_readiness(void) {
     /* Phase 7A: fill to exact room == 1 (cap - 1 bytes) with OPOST | ONLCR on.
      * Assert poll(POLLOUT) and epoll(EPOLLOUT) are ready, '\n' gets EAGAIN
      * (never splits \r\n), and an ordinary byte 'Z' succeeds and fills the ring. */
+    size_t filled_a = fill_fd_exact_bytes(s, cap - 1, 'A');
     fcntl(s, F_SETFL, O_NONBLOCK);
-    size_t filled_a = 0;
-    while (filled_a < cap - 1) {
-        ssize_t w = write(s, "A", 1);
-        if (w != 1) break;
-        filled_a++;
-    }
 
-    struct pollfd pfd = {.fd = s, .events = POLLOUT, .revents = 0};
-    int pr_1free = poll(&pfd, 1, 0);
-    int pollout_1free = (pr_1free == 1 && (pfd.revents & POLLOUT) != 0);
+    short rev_1free = 0;
+    int pr_1free = poll_fd_events(s, POLLOUT, 0, &rev_1free);
+    int pollout_1free = (pr_1free == 1 && (rev_1free & POLLOUT) != 0);
 
     int epfd = epoll_create1(0);
     int ep_1free = 0;
@@ -654,21 +773,15 @@ static void test_termios_onlcr_toggle_tx_readiness(void) {
     int nl_nb_eagain = (nl_nb == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
 
     ssize_t ord_w = write(s, "Z", 1);
-    pfd.revents = 0;
-    int pollout_0free = (poll(&pfd, 1, 0) == 0 && pfd.revents == 0);
+    short rev_0free = 0;
+    int pollout_0free = (poll_fd_events(s, POLLOUT, 0, &rev_0free) == 0 && rev_0free == 0);
     errno = 0;
     ssize_t full_w = write(s, "Z", 1);
     int full_eagain = (full_w == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
 
     /* Verify master receives (cap - 1) 'A' bytes followed by 'Z' (no partial '\r'). */
     unsigned char *drain_a = malloc(cap + 16);
-    size_t got_a = 0;
-    fcntl(m, F_SETFL, O_NONBLOCK);
-    while (got_a < cap + 16) {
-        ssize_t r = read(m, drain_a + got_a, (cap + 16) - got_a);
-        if (r <= 0) break;
-        got_a += (size_t)r;
-    }
+    size_t got_a = drain_fd_nonblock(m, drain_a, cap + 16);
     int phase_a_data = (got_a == cap && drain_a[cap - 1] == 'Z' && drain_a[cap - 2] == 'A');
     free(drain_a);
     close(s);
@@ -682,14 +795,7 @@ static void test_termios_onlcr_toggle_tx_readiness(void) {
         return;
     }
     tcsetattr(s, TCSANOW, &onlcr_t);
-    fcntl(s, F_SETFL, O_NONBLOCK);
-    size_t filled_b = 0;
-    while (filled_b < cap - 1) {
-        ssize_t w = write(s, "A", 1);
-        if (w != 1) break;
-        filled_b++;
-    }
-    fcntl(s, F_SETFL, 0);
+    size_t filled_b = fill_fd_exact_bytes(s, cap - 1, 'A');
 
     pid_t wr_kid = fork();
     if (wr_kid == 0) {
@@ -706,13 +812,7 @@ static void test_termios_onlcr_toggle_tx_readiness(void) {
     int wr_ok = (wr_slept && WIFEXITED(st_wr) && WEXITSTATUS(st_wr) == 0);
 
     unsigned char *drain_b = malloc(cap + 16);
-    size_t got_b = 0;
-    fcntl(m, F_SETFL, O_NONBLOCK);
-    while (got_b < cap + 16) {
-        ssize_t r = read(m, drain_b + got_b, (cap + 16) - got_b);
-        if (r <= 0) break;
-        got_b += (size_t)r;
-    }
+    size_t got_b = drain_fd_nonblock(m, drain_b, cap + 16);
     int tail_ok = (got_b == cap && drain_b[cap - 1] == '\n' && drain_b[cap - 2] == 'A');
     free(drain_b);
     close(s);
@@ -820,12 +920,7 @@ static void test_partial_write_eintr_preserves_progress(void) {
     size_t got = 0;
     unsigned char *recv_buf = calloc(1, total);
     if (rep.written > 0 && (size_t)rep.written <= total) {
-        fcntl(m, F_SETFL, O_NONBLOCK);
-        while (got < (size_t)rep.written) {
-            ssize_t n = read(m, recv_buf + got, (size_t)rep.written - got);
-            if (n <= 0) break;
-            got += (size_t)n;
-        }
+        got = drain_fd_nonblock(m, recv_buf, (size_t)rep.written);
     }
 
     int data_ok = (rep.written > 0 && (size_t)rep.written < total &&
@@ -925,23 +1020,7 @@ static void test_concurrent_large_writes_serialized(void) {
     /* Drain master in small 512-byte chunks to trigger many TX wakeups while
      * both writers are active. */
     size_t got = 0;
-    int read_ok = 1;
-    while (got < total) {
-        struct pollfd pfd = {.fd = m, .events = POLLIN, .revents = 0};
-        int pr = poll(&pfd, 1, 5000);
-        if (pr <= 0) {
-            read_ok = 0;
-            break;
-        }
-        size_t want = total - got;
-        if (want > 512) want = 512;
-        ssize_t n = read(m, recv_buf + got, want);
-        if (n <= 0) {
-            read_ok = 0;
-            break;
-        }
-        got += (size_t)n;
-    }
+    int read_ok = read_exact_timeout(m, recv_buf, total, 512, 5000, &got);
 
     ssize_t wa = -1, wb = -1;
     ssize_t rra = read(rep_a[0], &wa, sizeof(wa));
@@ -989,24 +1068,11 @@ static void test_tcoflush_wakes_blocked_writer(void) {
     }
 
     /* Fill slave -> master buffer completely using non-blocking writes. */
+    size_t filled = fill_fd_nonblock(s);
     int sflags = fcntl(s, F_GETFL);
     fcntl(s, F_SETFL, sflags | O_NONBLOCK);
-    unsigned char fill[1024];
-    memset(fill, 'F', sizeof(fill));
-    size_t filled = 0;
-    for (int i = 0; i < 256; i++) {
-        ssize_t n = write(s, fill, sizeof(fill));
-        if (n > 0) {
-            filled += (size_t)n;
-        } else if (errno == EAGAIN) {
-            break;
-        } else {
-            break;
-        }
-    }
 
-    struct pollfd spfd = {.fd = s, .events = POLLOUT, .revents = 0};
-    int full_before = (poll(&spfd, 1, 0) == 0);
+    int full_before = (poll_fd_events(s, POLLOUT, 0, NULL) == 0);
 
     int rep_pipe[2];
     if (pipe(rep_pipe) < 0) {
@@ -1022,9 +1088,9 @@ static void test_tcoflush_wakes_blocked_writer(void) {
     if (child == 0) {
         close(m);
         close(rep_pipe[0]);
-        struct pollfd cpfd = {.fd = s, .events = POLLOUT, .revents = 0};
-        int pr = poll(&cpfd, 1, 400);
-        int res = (pr == 1 && (cpfd.revents & POLLOUT) != 0) ? 1 : 0;
+        short rev = 0;
+        int pr = poll_fd_events(s, POLLOUT, 400, &rev);
+        int res = (pr == 1 && (rev & POLLOUT) != 0) ? 1 : 0;
         if (write(rep_pipe[1], &res, sizeof(res)) != (ssize_t)sizeof(res)) _exit(2);
         close(rep_pipe[1]);
         close(s);
@@ -1039,22 +1105,12 @@ static void test_tcoflush_wakes_blocked_writer(void) {
     int fl_m = ioctl(m, TCFLSH, TCIOFLUSH);
 
     int child_poll_ok = 0;
-    struct pollfd rpfd = {.fd = rep_pipe[0], .events = POLLIN, .revents = 0};
-    int woke = (poll(&rpfd, 1, 3000) == 1 && (rpfd.revents & POLLIN) != 0);
-    if (woke) {
-        if (read(rep_pipe[0], &child_poll_ok, sizeof(child_poll_ok)) !=
-            (ssize_t)sizeof(child_poll_ok)) {
-            child_poll_ok = 0;
-        }
-    } else {
-        kill(child, SIGKILL);
-    }
+    int woke = read_child_report_timeout(rep_pipe[0], child, &child_poll_ok,
+                                         sizeof(child_poll_ok), 3000, NULL);
     close(rep_pipe[0]);
-    int st = 0;
-    waitpid(child, &st, 0);
 
-    spfd.revents = 0;
-    int ready_after = (poll(&spfd, 1, 0) == 1 && (spfd.revents & POLLOUT) != 0);
+    short rev_after = 0;
+    int ready_after = (poll_fd_events(s, POLLOUT, 0, &rev_after) == 1 && (rev_after & POLLOUT) != 0);
 
     const char *marker = "FLUSH_OK";
     const size_t marker_len = 8;
@@ -1166,18 +1222,9 @@ static void test_master_close_reports_pollhup(void) {
     m = -1;
 
     int child_res[2] = {-1, 0};
-    struct pollfd rpfd = {.fd = rep_pipe[0], .events = POLLIN, .revents = 0};
-    int child_woke = (poll(&rpfd, 1, 3000) == 1 && (rpfd.revents & POLLIN) != 0);
-    if (child_woke) {
-        if (read(rep_pipe[0], child_res, sizeof(child_res)) != (ssize_t)sizeof(child_res)) {
-            child_res[0] = -2;
-        }
-    } else {
-        kill(child, SIGKILL);
-    }
+    int child_woke = read_child_report_timeout(rep_pipe[0], child, child_res,
+                                               sizeof(child_res), 3000, NULL);
     close(rep_pipe[0]);
-    int st = 0;
-    waitpid(child, &st, 0);
 
     /* Re-query poll(POLLIN|POLLOUT) and epoll_wait after master close. */
     struct pollfd post_pfd = {.fd = s, .events = POLLIN | POLLOUT, .revents = 0};
@@ -1299,18 +1346,9 @@ static void test_write_lock_signal_cancel_next_waiter_proceeds(void) {
     kill(w2, SIGUSR1);
 
     int w2_res[2] = {-99, 0};
-    struct pollfd p2 = {.fd = w2_pipe[0], .events = POLLIN, .revents = 0};
-    int w2_woke = (poll(&p2, 1, 3000) == 1 && (p2.revents & POLLIN) != 0);
-    if (w2_woke) {
-        if (read(w2_pipe[0], w2_res, sizeof(w2_res)) != (ssize_t)sizeof(w2_res)) {
-            w2_res[0] = -98;
-        }
-    } else {
-        kill(w2, SIGKILL);
-    }
+    int w2_woke = read_child_report_timeout(w2_pipe[0], w2, w2_res,
+                                            sizeof(w2_res), 3000, NULL);
     close(w2_pipe[0]);
-    int st2 = 0;
-    waitpid(w2, &st2, 0);
 
     /* Now drain master so Writer 1 completes and hands off the mutex to Writer 3. */
     const size_t expected_total = filled + holder_len + next_len;
@@ -1402,25 +1440,16 @@ static void test_pollout_suppressed_while_write_locked(void) {
         return;
     }
 
-    struct termios tio;
-    if (tcgetattr(s, &tio) != 0) {
+    if (set_onlcr_termios(s) != 0) {
         close(s);
         close(m);
-        check(0, "case13_pollout_suppressed_while_write_locked", "tcgetattr failed");
-        return;
-    }
-    tio.c_oflag |= (OPOST | ONLCR);
-    if (tcsetattr(s, TCSANOW, &tio) != 0) {
-        close(s);
-        close(m);
-        check(0, "case13_pollout_suppressed_while_write_locked", "tcsetattr failed");
+        check(0, "case13_pollout_suppressed_while_write_locked", "set_onlcr_termios failed");
         return;
     }
 
     /* Fill slave->master buffer completely using an independent O_NONBLOCK fd
      * so `s` stays blocking for the holder child, then drain 1 byte (room == 1). */
-    const char *sname = ptsname(m);
-    int s_nb = sname ? open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK) : -1;
+    int s_nb = open_slave_nonblock(m);
     if (s_nb < 0) {
         close(s);
         close(m);
@@ -1562,8 +1591,7 @@ static void test_echo_backpressure_wakes_on_master_drain(void) {
     }
 
     /* Fill slave->master output buffer completely using an independent O_NONBLOCK fd. */
-    const char *sname = ptsname(m);
-    int s_nb = sname ? open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK) : -1;
+    int s_nb = open_slave_nonblock(m);
     if (s_nb < 0) {
         close(s);
         close(m);
@@ -1580,45 +1608,21 @@ static void test_echo_backpressure_wakes_on_master_drain(void) {
     /* Wait for slave to report POLLIN, confirming the ldisc processed the input
      * and queued its echo while slave->master had zero room. Do NOT read slave,
      * send more input, or touch termios after this point. */
-    struct pollfd spfd = {.fd = s, .events = POLLIN, .revents = 0};
-    int slave_ready = poll(&spfd, 1, 3000);
-    int slave_has_in = (slave_ready == 1 && (spfd.revents & POLLIN) != 0);
+    short srev = 0;
+    int slave_has_in = (poll_fd_events(s, POLLIN, 3000, &srev) == 1 && (srev & POLLIN) != 0);
 
     /* Drain the exact filler from master, then read the pending echo marker. */
-    size_t filler_left = filled;
-    unsigned char tmp[1024];
-    int drain_ok = 1;
-    while (filler_left > 0) {
-        struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
-        if (poll(&mpfd, 1, 3000) != 1 || !(mpfd.revents & POLLIN)) {
-            drain_ok = 0;
-            break;
-        }
-        size_t want = filler_left < sizeof(tmp) ? filler_left : sizeof(tmp);
-        ssize_t r = read(m, tmp, want);
-        if (r <= 0) {
-            drain_ok = 0;
-            break;
-        }
-        filler_left -= (size_t)r;
-    }
+    int drain_ok = discard_exact_timeout(m, filled, 3000);
 
-    char echoed[128];
+    unsigned char echoed[128];
     size_t echo_got = 0;
-    while (drain_ok && echo_got < marker_len) {
-        struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
-        if (poll(&mpfd, 1, 3000) != 1 || !(mpfd.revents & POLLIN)) {
-            break;
-        }
-        ssize_t r = read(m, echoed + echo_got, sizeof(echoed) - 1 - echo_got);
-        if (r <= 0) break;
-        echo_got += (size_t)r;
+    if (drain_ok) {
+        (void)read_exact_timeout(m, echoed, marker_len, sizeof(echoed) - 1, 3000, &echo_got);
     }
     echoed[echo_got] = '\0';
 
     /* Ensure no duplicate echo bytes arrive afterward. */
-    struct pollfd extra_pfd = {.fd = m, .events = POLLIN, .revents = 0};
-    int extra_poll = poll(&extra_pfd, 1, 50);
+    int extra_poll = poll_fd_events(m, POLLIN, 50, NULL);
 
     int ok = (filled > 0 && sent == (ssize_t)marker_len && slave_has_in &&
               drain_ok && echo_got == marker_len &&
@@ -1634,46 +1638,6 @@ static void test_echo_backpressure_wakes_on_master_drain(void) {
     close(m);
 }
 
-/* Fill both master's upper Passive line-discipline buffer and the underlying
- * slave->master PTY ring with patterned bytes until both levels are full and
- * slave writes hit steady EAGAIN. */
-static size_t fill_both_levels_pattern(int m, int s_nb, unsigned char *buf, size_t max_len) {
-    size_t filled = 0;
-    struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
-    struct pollfd spfd = {.fd = s_nb, .events = POLLOUT, .revents = 0};
-
-    while (filled < max_len) {
-        size_t chunk = max_len - filled;
-        if (chunk > 512) chunk = 512;
-        ssize_t w = write(s_nb, buf + filled, chunk);
-        if (w > 0) {
-            filled += (size_t)w;
-            continue;
-        }
-        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            while (filled < max_len) {
-                ssize_t b = write(s_nb, buf + filled, 1);
-                if (b > 0) {
-                    filled += (size_t)b;
-                } else {
-                    break;
-                }
-            }
-            /* Let master's Passive line discipline pull from the lower ring
-             * into its upper read buffer via poll(). */
-            mpfd.revents = 0;
-            (void)poll(&mpfd, 1, 0);
-            spfd.revents = 0;
-            if (poll(&spfd, 1, 20) > 0 && (spfd.revents & POLLOUT)) {
-                continue;
-            }
-            break;
-        }
-        break;
-    }
-    return filled;
-}
-
 /* Case 15: When both master's Passive upper buffer and the lower slave->master
  * PTY ring are full, a single short raw master read (with no subsequent read
  * or poll) must immediately refill from the lower ring and wake a blocked
@@ -1686,8 +1650,7 @@ static void test_passive_master_short_read_refills_and_wakes_writer(void) {
         return;
     }
 
-    const char *sname = ptsname(m);
-    int s_nb = sname ? open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK) : -1;
+    int s_nb = open_slave_nonblock(m);
     if (s_nb < 0) {
         close(s);
         close(m);
@@ -1742,39 +1705,16 @@ static void test_passive_master_short_read_refills_and_wakes_writer(void) {
     ssize_t first_read = read(m, drained, short_len);
 
     int st = 0;
-    int writer_done = 0;
-    for (int elapsed = 0; elapsed < 2000; elapsed++) {
-        pid_t r = waitpid(writer, &st, WNOHANG);
-        if (r == writer) {
-            writer_done = 1;
-            break;
-        }
-        sleep_ms(1);
-    }
-    if (!writer_done) {
-        kill(writer, SIGKILL);
-        waitpid(writer, &st, 0);
-    }
+    int writer_done = wait_child_exit_timeout(writer, 2000, &st);
 
     /* Drain remaining bytes and verify exact FIFO byte order and total count. */
     size_t expected_total = filled + (writer_done ? 1 : 0);
     size_t got = (first_read > 0) ? (size_t)first_read : 0;
-    int drain_ok = (first_read == (ssize_t)short_len);
-    while (drain_ok && got < expected_total) {
-        struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
-        if (poll(&mpfd, 1, 3000) != 1 || !(mpfd.revents & POLLIN)) {
-            drain_ok = 0;
-            break;
-        }
-        ssize_t r = read(m, drained + got, expected_total - got);
-        if (r <= 0) {
-            drain_ok = 0;
-            break;
-        }
-        got += (size_t)r;
-    }
-    struct pollfd extra_pfd = {.fd = m, .events = POLLIN, .revents = 0};
-    int extra_poll = poll(&extra_pfd, 1, 50);
+    size_t rest_got = 0;
+    int drain_ok = (first_read == (ssize_t)short_len) &&
+                   read_exact_timeout(m, drained + got, expected_total - got, 0, 3000, &rest_got);
+    got += rest_got;
+    int extra_poll = poll_fd_events(m, POLLIN, 50, NULL);
 
     int data_ok = (drain_ok && got == filled + 1 &&
                    memcmp(drained, expected, filled + 1) == 0 && extra_poll == 0);
@@ -1814,8 +1754,7 @@ static void test_tiocpkt_single_header_across_passive_refill(void) {
         return;
     }
 
-    const char *sname = ptsname(m);
-    int s_nb = sname ? open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK) : -1;
+    int s_nb = open_slave_nonblock(m);
     if (s_nb < 0) {
         close(s);
         close(m);
@@ -1922,23 +1861,15 @@ static void test_lock_holder_progresses_on_single_space_release_while_pollout_su
         return;
     }
 
-    struct termios tio;
-    if (tcgetattr(s, &tio) != 0) {
+    if (set_onlcr_termios(s) != 0) {
         close(s);
         close(m);
-        check(0, "case17_lock_holder_progresses_while_pollout_suppressed", "tcgetattr failed");
-        return;
-    }
-    tio.c_oflag |= (OPOST | ONLCR);
-    if (tcsetattr(s, TCSANOW, &tio) != 0) {
-        close(s);
-        close(m);
-        check(0, "case17_lock_holder_progresses_while_pollout_suppressed", "tcsetattr failed");
+        check(0, "case17_lock_holder_progresses_while_pollout_suppressed",
+              "set_onlcr_termios failed");
         return;
     }
 
-    const char *sname = ptsname(m);
-    int s_nb = sname ? open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK) : -1;
+    int s_nb = open_slave_nonblock(m);
     if (s_nb < 0) {
         close(s);
         close(m);
@@ -2005,36 +1936,15 @@ static void test_lock_holder_progresses_on_single_space_release_while_pollout_su
     ssize_t second_read = read(m, drained + 1, 1);
 
     int st = 0;
-    int holder_done = 0;
-    for (int elapsed = 0; elapsed < 2000; elapsed++) {
-        if (waitpid(holder, &st, WNOHANG) == holder) {
-            holder_done = 1;
-            break;
-        }
-        sleep_ms(1);
-    }
-    if (!holder_done) {
-        kill(holder, SIGKILL);
-        waitpid(holder, &st, 0);
-    }
+    int holder_done = wait_child_exit_timeout(holder, 2000, &st);
 
     /* Drain the rest and verify exact filler + "\r\n" tail. */
     size_t expected_total = filled + 2;
     size_t got = (first_read == 1 ? 1 : 0) + (second_read == 1 ? 1 : 0);
-    int drain_ok = (first_read == 1 && second_read == 1);
-    while (drain_ok && got < expected_total) {
-        struct pollfd mpfd = {.fd = m, .events = POLLIN, .revents = 0};
-        if (poll(&mpfd, 1, 3000) != 1 || !(mpfd.revents & POLLIN)) {
-            drain_ok = 0;
-            break;
-        }
-        ssize_t r = read(m, drained + got, expected_total - got);
-        if (r <= 0) {
-            drain_ok = 0;
-            break;
-        }
-        got += (size_t)r;
-    }
+    size_t rest_got = 0;
+    int drain_ok = (first_read == 1 && second_read == 1) &&
+                   read_exact_timeout(m, drained + got, expected_total - got, 0, 3000, &rest_got);
+    got += rest_got;
 
     pfd.revents = 0;
     int poll_unlocked = poll(&pfd, 1, 500);
@@ -2111,16 +2021,12 @@ static void test_slave_close_and_reopen_preserves_master_write_and_pollhup(void)
     char hi_buf[8] = {0};
     ssize_t hi_read = -1;
     if (s2 >= 0) {
-        struct termios t;
-        if (tcgetattr(s2, &t) == 0) {
-            cfmakeraw(&t);
-            tcsetattr(s2, TCSANOW, &t);
-        }
+        (void)set_raw_termios(s2);
         pfd.revents = 0;
         poll_reopen_rc = poll(&pfd, 1, 0);
         poll_reopen_rev = pfd.revents;
-        struct pollfd spfd = {.fd = s2, .events = POLLIN, .revents = 0};
-        if (poll(&spfd, 1, 2000) == 1 && (spfd.revents & POLLIN)) {
+        short srev = 0;
+        if (poll_fd_events(s2, POLLIN, 2000, &srev) == 1 && (srev & POLLIN)) {
             hi_read = read(s2, hi_buf, 2);
         }
     }
@@ -2188,11 +2094,7 @@ static void test_slave_close_and_reopen_preserves_master_write_and_pollhup(void)
     int child_done = 0;
     int st = 0;
     if (s3 >= 0) {
-        struct termios t;
-        if (tcgetattr(s3, &t) == 0) {
-            cfmakeraw(&t);
-            tcsetattr(s3, TCSANOW, &t);
-        }
+        (void)set_raw_termios(s3);
         unsigned char sink[1024];
         for (int i = 0; i < 600; i++) {
             for (;;) {

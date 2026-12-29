@@ -21,7 +21,7 @@ use super::{
     pty::{self, PtyReader, PtyWriter},
     serial::{self, SerialPortIo, SerialWriter},
     terminal::{
-        ldisc::{TtyRead, TtyWrite, TxWindow, write_tty_output},
+        ldisc::{TtyRead, TtyWrite, TxWindow, TxWriteSession, write_tty_output},
         termios::Termios2,
     },
     usb_serial::{
@@ -108,7 +108,9 @@ impl ContractHarness for PtyContractHarness {
     }
 
     fn echo_write(&self, buf: &[u8]) -> usize {
-        self.slave_writer.try_write(buf)
+        self.slave_writer
+            .try_write_echo(TxWriteSession::ANY, buf)
+            .unwrap_or(0)
     }
 
     fn poll_write(&self) -> bool {
@@ -129,7 +131,12 @@ impl ContractHarness for PtyContractHarness {
 
     fn fill_to_full(&self) {
         let filler = [b'F'; 256];
-        while self.slave_writer.try_write(&filler) > 0 {}
+        while self
+            .slave_writer
+            .try_write_echo(TxWriteSession::ANY, &filler)
+            .unwrap_or(0)
+            > 0
+        {}
     }
 
     fn release_bytes(&self, n: usize) -> Vec<u8> {
@@ -291,7 +298,8 @@ impl ContractHarness for SerialContractHarness {
     }
 
     fn echo_write(&self, buf: &[u8]) -> usize {
-        self.writer.try_write(buf)
+        let session = self.writer.capture_write_session();
+        self.writer.try_write_echo(session, buf).unwrap_or(0)
     }
 
     fn poll_write(&self) -> bool {
@@ -312,7 +320,13 @@ impl ContractHarness for SerialContractHarness {
 
     fn fill_to_full(&self) {
         let filler = [b'F'; 16];
-        while self.writer.try_write(&filler) > 0 {}
+        let session = self.writer.capture_write_session();
+        while self
+            .writer
+            .try_write_echo(session, &filler)
+            .unwrap_or(0)
+            > 0
+        {}
     }
 
     fn release_bytes(&self, n: usize) -> Vec<u8> {
@@ -415,7 +429,8 @@ impl ContractHarness for UsbContractHarness {
     }
 
     fn echo_write(&self, buf: &[u8]) -> usize {
-        self.writer.try_write(buf)
+        let session = self.writer.capture_write_session();
+        self.writer.try_write_echo(session, buf).unwrap_or(0)
     }
 
     fn poll_write(&self) -> bool {
@@ -436,7 +451,13 @@ impl ContractHarness for UsbContractHarness {
 
     fn fill_to_full(&self) {
         let filler = [b'F'; 16];
-        while self.writer.try_write(&filler) > 0 {}
+        let session = self.writer.capture_write_session();
+        while self
+            .writer
+            .try_write_echo(session, &filler)
+            .unwrap_or(0)
+            > 0
+        {}
     }
 
     fn release_bytes(&self, n: usize) -> Vec<u8> {

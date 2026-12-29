@@ -853,6 +853,7 @@ mod tests {
     impl TtyWrite for TermiosOrderWriter {
         fn with_tx<R>(
             &self,
+            _session: super::terminal::ldisc::TxWriteSession,
             f: impl FnOnce(&mut dyn super::terminal::ldisc::TxWindow) -> R,
         ) -> StarryResult<R> {
             struct SinkWindow;

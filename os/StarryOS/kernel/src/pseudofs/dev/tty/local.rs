@@ -5,7 +5,10 @@ use ax_lazyinit::OnceLock;
 use ax_runtime::local_terminal::{Key, Seat};
 use axpoll_set::PollSet;
 
-use super::{*, terminal::ldisc::TxWindow};
+use super::{
+    *,
+    terminal::ldisc::{TxWindow, TxWriteSession},
+};
 use crate::{
     sync::Mutex as TaskMutex,
     task::{ProcessData, UserTaskRef, future::block_on_user},
@@ -269,7 +272,11 @@ impl TxWindow for LocalTxWindow {
 }
 
 impl TtyWrite for Writer {
-    fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R>
+    fn with_tx<R>(
+        &self,
+        _session: TxWriteSession,
+        f: impl FnOnce(&mut dyn TxWindow) -> R,
+    ) -> StarryResult<R>
     where
         Self: Sized,
     {

@@ -54,6 +54,18 @@ pub struct TtyConfig<R, W> {
 pub trait TtyRead: Send + Sync + 'static {
     fn read(&mut self, buf: &mut [u8]) -> usize;
 
+    /// Reads incoming bytes together with the backend session identity that
+    /// produced them.
+    ///
+    /// Backends whose physical transport can disconnect and reconnect (such as
+    /// USB serial) override this to capture the source generation atomically
+    /// with the read batch so echo inherits that exact generation. PTY, UART
+    /// serial, and local terminal keep the default unpinned
+    /// [`TxWriteSession::ANY`].
+    fn read_with_session(&mut self, buf: &mut [u8]) -> (usize, TxWriteSession) {
+        (self.read(buf), TxWriteSession::ANY)
+    }
+
     /// Discards bytes already queued by the underlying input source.
     ///
     /// Once this returns, a later [`Self::read`] must not expose bytes that
@@ -98,7 +110,7 @@ pub struct TxWriteSession(Option<u64>);
 
 impl TxWriteSession {
     /// Unpinned session used by backends without reconnectable generations
-    /// (PTY, UART serial) and by kernel-internal echo.
+    /// (PTY, UART serial, local terminal).
     pub const ANY: Self = Self(None);
 
     /// Pins the write session to a specific backend generation.
@@ -169,58 +181,45 @@ pub trait TtyWrite: Send + Sync + 'static {
     /// peer reader can be woken for POLLHUP/EOF. Default: no-op.
     fn close(&self) {}
 
-    /// Captures the backend's current write-session identity when an
-    /// endpoint-level [`crate::device::StreamWrite`] session starts (under
-    /// `Tty::write_lock`).
+    /// Captures the backend's current write-session identity before waiting on
+    /// `Tty::write_lock`; the captured snapshot is published only after
+    /// acquiring `Tty::write_lock` so a reconnect while waiting on the lock
+    /// rejects the stale write before its first commit.
     fn capture_write_session(&self) -> TxWriteSession {
         TxWriteSession::ANY
     }
 
     /// Enters the backend's non-blocking producer critical section with a
-    /// bounded [`TxWindow`].
+    /// bounded [`TxWindow`], validating under the same producer lock that the
+    /// commit still belongs to `session`.
     ///
     /// Implementations must:
-    /// - Validate terminal / faulted state before exposing room (even if `f`
-    ///   appends zero bytes, so empty writes observe `EIO` / hardware faults).
+    /// - Validate session identity and terminal / faulted state before exposing
+    ///   room (even if `f` appends zero bytes, so empty writes observe `EIO` /
+    ///   hardware faults).
     /// - Never allocate, block on hardware I/O or `Tty::write_lock`, or invoke
     ///   re-entrant wakes while holding producer locks.
     /// - Commit appended bytes atomically in FIFO order and notify consumers
     ///   only after releasing producer locks.
-    fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R>
-    where
-        Self: Sized;
-
-    /// Like [`Self::with_tx`], but additionally validates under the same
-    /// backend producer lock that the commit still belongs to `session`.
-    fn with_tx_in_session<R>(
+    fn with_tx<R>(
         &self,
-        _session: TxWriteSession,
+        session: TxWriteSession,
         f: impl FnOnce(&mut dyn TxWindow) -> R,
     ) -> StarryResult<R>
     where
-        Self: Sized,
-    {
-        self.with_tx(f)
-    }
+        Self: Sized;
 
-    /// Best-effort, non-blocking kernel-internal output (used by line
-    /// discipline echo). Thin adapter over [`Self::with_tx`] that submits
-    /// already-encoded echo bytes without re-running output translation.
-    fn try_write(&self, buf: &[u8]) -> usize
+    /// Best-effort, non-blocking kernel-internal raw output (used by line
+    /// discipline echo) bound to `session`, without re-running output
+    /// translation and without acquiring `Tty::write_lock`.
+    ///
+    /// Returns `Ok(n)` (`0` for temporary backpressure) or `Err(_)` when
+    /// `session` is invalidated or the backend has faulted/closed.
+    fn try_write_echo(&self, session: TxWriteSession, buf: &[u8]) -> StarryResult<usize>
     where
         Self: Sized,
     {
-        if buf.is_empty() {
-            return 0;
-        }
-        self.with_tx(|window| {
-            let take = buf.len().min(window.room());
-            if take > 0 {
-                window.append_exact(&buf[..take]);
-            }
-            take
-        })
-        .unwrap_or(0)
+        try_write_raw_in_session(self, session, buf)
     }
 
     /// Returns whether the output path can accept at least one ordinary byte
@@ -381,6 +380,30 @@ pub(crate) fn translate_output_prefix(
     consumed
 }
 
+/// Appends as many raw (already-translated) bytes from `buf` as fit in
+/// `window`, returning the number of committed bytes.
+pub(crate) fn append_raw_bytes_to_window(window: &mut dyn TxWindow, buf: &[u8]) -> usize {
+    let take = buf.len().min(window.room());
+    if take > 0 {
+        window.append_exact(&buf[..take]);
+    }
+    take
+}
+
+/// Submits raw (already-translated) bytes to `writer` under `session`,
+/// returning `Ok(0)` on temporary backpressure and `Err(_)` when `session` is
+/// invalidated or the backend is faulted/closed.
+pub(crate) fn try_write_raw_in_session<W: TtyWrite>(
+    writer: &W,
+    session: TxWriteSession,
+    buf: &[u8],
+) -> StarryResult<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    writer.with_tx(session, |window| append_raw_bytes_to_window(window, buf))
+}
+
 /// Translates and commits the longest prefix of `buf` accepted by `writer`'s
 /// bounded non-blocking [`TxWindow`], applying `OPOST | ONLCR` when `term` is
 /// `Some`.
@@ -397,7 +420,7 @@ pub(crate) fn write_tty_output<W: TtyWrite>(
     term: Option<&Termios2>,
     buf: &[u8],
 ) -> StarryResult<usize> {
-    write_tty_output_in_session(writer, TxWriteSession::ANY, term, buf)
+    write_tty_output_in_session(writer, writer.capture_write_session(), term, buf)
 }
 
 /// Writes a prefix of `buf` into the backend's bounded non-blocking [`TxWindow`]
@@ -410,10 +433,10 @@ pub(crate) fn write_tty_output_in_session<W: TtyWrite>(
     buf: &[u8],
 ) -> StarryResult<usize> {
     if buf.is_empty() {
-        writer.with_tx_in_session(session, |_| ())?;
+        writer.with_tx(session, |_| ())?;
         return Ok(0);
     }
-    let consumed = writer.with_tx_in_session(session, |window| {
+    let consumed = writer.with_tx(session, |window| {
         let room = window.room();
         translate_output_prefix(term, buf, room, |chunk| {
             window.append_exact(chunk);
@@ -434,6 +457,7 @@ struct InputReader<R, W> {
     buf_tx: CachingProd<ReadBuf>,
     read_buf: [u8; BUF_SIZE],
     read_range: Range<usize>,
+    read_session: TxWriteSession,
 
     line_buf: Vec<u8>,
     line_read: Option<usize>,
@@ -443,6 +467,7 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
     fn discard_input(&mut self) -> StarryResult<()> {
         self.reader.discard_input()?;
         self.read_range = 0..0;
+        self.read_session = TxWriteSession::ANY;
         self.line_buf.clear();
         self.line_read = None;
         Ok(())
@@ -451,10 +476,16 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
     pub fn drain_source_into_line_buffer(&mut self) -> bool {
         let mut progressed = false;
         if self.read_range.is_empty() {
-            let read = self.reader.read(&mut self.read_buf);
+            let (read, session) = self.reader.read_with_session(&mut self.read_buf);
             self.read_range = 0..read;
+            self.read_session = if read > 0 {
+                session
+            } else {
+                TxWriteSession::ANY
+            };
             progressed |= read > 0;
         }
+        let echo_session = self.read_session;
         let term = self.terminal.load_termios();
         let mut sent = 0;
         let mut echo = Vec::new();
@@ -544,11 +575,15 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
             }
         }
 
+        if self.read_range.is_empty() {
+            self.read_session = TxWriteSession::ANY;
+        }
+
         if !echo.is_empty() {
             if echo.len() <= self.echo.max_sync_bytes() {
-                self.echo.write_now(&echo);
+                self.echo.write_now(echo_session, &echo);
             } else {
-                self.echo.enqueue(&echo);
+                self.echo.enqueue(echo_session, &echo);
             }
         }
 
@@ -597,33 +632,91 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
     }
 }
 
+#[cfg(all(test, not(axtest)))]
+type EchoSubmitHook = Box<dyn Fn(TxWriteSession, &[u8]) + Send + Sync>;
+
+struct EchoSegment {
+    id: u64,
+    session: TxWriteSession,
+    head_offset: usize,
+    bytes: VecDeque<u8>,
+}
+
+struct EchoQueueInner {
+    segments: VecDeque<EchoSegment>,
+    total_bytes: usize,
+    next_segment_id: u64,
+}
+
+impl EchoQueueInner {
+    fn new() -> Self {
+        Self {
+            segments: VecDeque::new(),
+            total_bytes: 0,
+            next_segment_id: 1,
+        }
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    fn len(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    fn is_empty(&self) -> bool {
+        self.total_bytes == 0
+    }
+}
+
 struct EchoQueue<W> {
     writer: W,
-    queue: RawSpinLock<VecDeque<u8>>,
+    queue: RawSpinLock<EchoQueueInner>,
     wake_source: Arc<PollSet>,
     dropped: AtomicUsize,
+    #[cfg(all(test, not(axtest)))]
+    before_submit: std::sync::Mutex<Option<EchoSubmitHook>>,
 }
 
 impl<W: TtyWrite> EchoQueue<W> {
     fn new(writer: W, wake_source: Arc<PollSet>) -> Arc<Self> {
         Arc::new(Self {
             writer,
-            queue: RawSpinLock::new(VecDeque::new()),
+            queue: RawSpinLock::new(EchoQueueInner::new()),
             wake_source,
             dropped: AtomicUsize::new(0),
+            #[cfg(all(test, not(axtest)))]
+            before_submit: std::sync::Mutex::new(None),
         })
     }
 
-    fn enqueue(&self, bytes: &[u8]) {
+    fn enqueue(&self, session: TxWriteSession, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
 
         let queued = {
-            let mut queue = self.queue.lock_irqsave();
-            let space = ECHO_QUEUE_CAP.saturating_sub(queue.len());
+            let mut inner = self.queue.lock_irqsave();
+            let space = ECHO_QUEUE_CAP.saturating_sub(inner.total_bytes);
             let queued = bytes.len().min(space);
-            queue.extend(bytes[..queued].iter().copied());
+            if queued > 0 {
+                if let Some(back) = inner.segments.back_mut()
+                    && back.session == session
+                {
+                    back.bytes.extend(bytes[..queued].iter().copied());
+                } else {
+                    let id = inner.next_segment_id;
+                    inner.next_segment_id = inner.next_segment_id.wrapping_add(1).max(1);
+                    let mut seg_bytes = VecDeque::with_capacity(queued);
+                    seg_bytes.extend(bytes[..queued].iter().copied());
+                    inner.segments.push_back(EchoSegment {
+                        id,
+                        session,
+                        head_offset: 0,
+                        bytes: seg_bytes,
+                    });
+                }
+                inner.total_bytes += queued;
+            }
             queued
         };
 
@@ -638,46 +731,108 @@ impl<W: TtyWrite> EchoQueue<W> {
         self.writer.max_sync_echo_bytes()
     }
 
-    fn write_now(&self, bytes: &[u8]) {
-        let written = self.writer.try_write(bytes);
-        if written < bytes.len() {
-            self.enqueue(&bytes[written..]);
+    fn write_now(&self, session: TxWriteSession, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        match self.writer.try_write_echo(session, bytes) {
+            Ok(written) => {
+                if written < bytes.len() {
+                    self.enqueue(session, &bytes[written..]);
+                }
+            }
+            Err(StarryError::WouldBlock) => {
+                self.enqueue(session, bytes);
+            }
+            Err(_) => {
+                // Session invalidated or backend faulted: drop stale echo
+                // without queuing it behind newer sessions.
+            }
         }
     }
 
     fn discard_pending(&self) {
-        self.queue.lock_irqsave().clear();
+        let mut inner = self.queue.lock_irqsave();
+        inner.segments.clear();
+        inner.total_bytes = 0;
+        drop(inner);
         self.dropped.store(0, Ordering::Release);
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    fn set_before_submit_hook(&self, hook: Option<EchoSubmitHook>) {
+        *self.before_submit.lock().unwrap() = hook;
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    fn invoke_before_submit_hook(&self, session: TxWriteSession, chunk: &[u8]) {
+        let hook = self.before_submit.lock().unwrap().take();
+        if let Some(f) = hook {
+            f(session, chunk);
+        }
     }
 
     fn drain_available(&self) -> bool {
         let mut progressed = false;
-        loop {
-            let chunk = {
-                let queue = self.queue.lock_irqsave();
-                if queue.is_empty() {
-                    break;
-                }
-                let len = queue.len().min(ECHO_WRITE_CHUNK);
+        while let Some((seg_id, seg_offset, session, chunk)) = {
+            let inner = self.queue.lock_irqsave();
+            inner.segments.front().map(|front| {
+                let len = front.bytes.len().min(ECHO_WRITE_CHUNK);
                 let mut chunk = Vec::with_capacity(len);
-                for byte in queue.iter().take(len) {
+                for byte in front.bytes.iter().take(len) {
                     chunk.push(*byte);
                 }
-                chunk
-            };
-            let written = self.writer.try_write(&chunk);
-            if written == 0 {
-                break;
-            }
-            {
-                let mut queue = self.queue.lock_irqsave();
-                for _ in 0..written {
-                    if queue.pop_front().is_none() {
+                (front.id, front.head_offset, front.session, chunk)
+            })
+        } {
+            #[cfg(all(test, not(axtest)))]
+            self.invoke_before_submit_hook(session, &chunk);
+
+            match self.writer.try_write_echo(session, &chunk) {
+                Ok(0) | Err(StarryError::WouldBlock) => {
+                    // Temporary backpressure: keep the uncommitted suffix
+                    // queued until an OUT wakeup frees backend room.
+                    break;
+                }
+                Ok(written) => {
+                    {
+                        let mut inner = self.queue.lock_irqsave();
+                        if let Some(front) = inner.segments.front_mut()
+                            && front.id == seg_id
+                            && front.head_offset == seg_offset
+                        {
+                            let remove = written.min(front.bytes.len());
+                            for _ in 0..remove {
+                                front.bytes.pop_front();
+                            }
+                            front.head_offset += remove;
+                            let front_empty = front.bytes.is_empty();
+                            inner.total_bytes -= remove;
+                            if front_empty {
+                                inner.segments.pop_front();
+                            }
+                        }
+                    }
+                    progressed = true;
+                    if written < chunk.len() {
                         break;
                     }
                 }
+                Err(_) => {
+                    // Session invalidated or backend faulted: discard only this
+                    // exact invalidated head segment and continue draining any
+                    // newer-generation segments queued behind it.
+                    {
+                        let mut inner = self.queue.lock_irqsave();
+                        if let Some(dropped_seg) =
+                            inner.segments.pop_front_if(|front| front.id == seg_id)
+                        {
+                            inner.total_bytes -= dropped_seg.bytes.len();
+                        }
+                    }
+                    progressed = true;
+                }
             }
-            progressed = true;
         }
 
         let dropped = self.dropped.swap(0, Ordering::AcqRel);
@@ -795,6 +950,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
 
             line_buf: Vec::new(),
             line_read: None,
@@ -997,6 +1153,122 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     }
 }
 
+/// Host-test driver exercising the real `InputReader`, `EchoQueue`, and
+/// `LineDiscipline::drive_input_locked` path without requiring the bare-metal
+/// `ax-task` scheduler.
+#[cfg(all(test, not(axtest)))]
+pub(crate) struct TestInterruptLdisc<R: TtyRead, W: TtyWrite> {
+    reader: InputReader<R, W>,
+    buf_rx: CachingCons<ReadBuf>,
+    input_ready: Arc<PollSet>,
+    worker_source: Arc<PollSet>,
+}
+
+#[cfg(all(test, not(axtest)))]
+pub(crate) struct TestEchoHandle<W: TtyWrite> {
+    echo: Arc<EchoQueue<W>>,
+}
+
+#[cfg(all(test, not(axtest)))]
+impl<W: TtyWrite> Clone for TestEchoHandle<W> {
+    fn clone(&self) -> Self {
+        Self {
+            echo: Arc::clone(&self.echo),
+        }
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+impl<W: TtyWrite> TestEchoHandle<W> {
+    pub(crate) fn drain_echo_only(&self) -> bool {
+        self.echo.drain_available()
+    }
+
+    pub(crate) fn enqueue_echo(&self, session: TxWriteSession, bytes: &[u8]) {
+        self.echo.enqueue(session, bytes);
+    }
+
+    pub(crate) fn discard_pending_echo(&self) {
+        self.echo.discard_pending();
+    }
+
+    pub(crate) fn set_before_echo_submit_hook(&self, hook: Option<EchoSubmitHook>) {
+        self.echo.set_before_submit_hook(hook);
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+impl<R: TtyRead, W: TtyWrite> TestInterruptLdisc<R, W> {
+    pub(crate) fn echo_handle(&self) -> TestEchoHandle<W> {
+        TestEchoHandle {
+            echo: Arc::clone(&self.reader.echo),
+        }
+    }
+
+    pub(crate) fn new(terminal: Arc<Terminal>, reader: R, writer: W) -> Self {
+        let (buf_tx, buf_rx) = ReadBuf::default().split();
+        let input_ready = Arc::new(PollSet::new());
+        let worker_source = Arc::new(PollSet::new());
+        let echo = EchoQueue::new(writer, worker_source.clone());
+        let reader = InputReader {
+            terminal,
+            reader,
+            echo,
+            buf_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            read_session: TxWriteSession::ANY,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: Arc::new(AtomicBool::new(false)),
+        };
+        Self {
+            reader,
+            buf_rx,
+            input_ready,
+            worker_source,
+        }
+    }
+
+    pub(crate) fn drive_once(&mut self) -> bool {
+        LineDiscipline::drive_input_locked(&mut self.reader, self.input_ready.as_ref())
+    }
+
+    pub(crate) fn drain_input_only(&mut self) -> bool {
+        self.reader.drain_source_into_line_buffer()
+    }
+
+    pub(crate) fn echo_queue_len(&self) -> usize {
+        self.reader.echo.queue.lock_irqsave().len()
+    }
+
+    pub(crate) fn staged_rx_len(&self) -> usize {
+        self.reader.read_range.len()
+    }
+
+    pub(crate) fn fill_rx_ring_leaving(&mut self, leave_free: usize) {
+        let to_fill = self.reader.buf_tx.vacant_len().saturating_sub(leave_free);
+        if to_fill > 0 {
+            let filler = alloc::vec![b'Z'; to_fill];
+            assert_eq!(self.reader.buf_tx.push_slice(&filler), to_fill);
+        }
+    }
+
+    pub(crate) fn drain_rx_ring(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 256];
+        loop {
+            let n = self.buf_rx.pop_slice(&mut tmp);
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&tmp[..n]);
+        }
+        unsafe { self.worker_source.wake(IoEvents::OUT) };
+        out
+    }
+}
+
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use alloc::{sync::Arc, vec, vec::Vec};
@@ -1007,7 +1279,7 @@ mod tests {
 
     use super::{
         BUF_SIZE, EchoQueue, InputReader, LineDiscipline, ProcessMode, ReadBuf, Termios2,
-        TtyConfig, TtyRead, TtyWrite, TxWindow,
+        TtyConfig, TtyRead, TtyWrite, TxWindow, TxWriteSession,
     };
     use crate::{StarryResult, pseudofs::dev::tty::terminal::Terminal};
 
@@ -1086,7 +1358,11 @@ mod tests {
 
     struct MockWriter;
     impl TtyWrite for MockWriter {
-        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
+        fn with_tx<R>(
+            &self,
+            _session: TxWriteSession,
+            f: impl FnOnce(&mut dyn TxWindow) -> R,
+        ) -> StarryResult<R> {
             let mut win = UnlimitedTxWindow { written: 0 };
             Ok(f(&mut win))
         }
@@ -1098,7 +1374,11 @@ mod tests {
     }
 
     impl TtyWrite for CountingWriter {
-        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
+        fn with_tx<R>(
+            &self,
+            _session: TxWriteSession,
+            f: impl FnOnce(&mut dyn TxWindow) -> R,
+        ) -> StarryResult<R> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let mut win = UnlimitedTxWindow { written: 0 };
             let out = f(&mut win);
@@ -1113,7 +1393,11 @@ mod tests {
     }
 
     impl TtyWrite for OrderedEchoWriter {
-        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
+        fn with_tx<R>(
+            &self,
+            _session: TxWriteSession,
+            f: impl FnOnce(&mut dyn TxWindow) -> R,
+        ) -> StarryResult<R> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let mut win = UnlimitedTxWindow { written: 0 };
             let out = f(&mut win);
@@ -1133,7 +1417,11 @@ mod tests {
     }
 
     impl TtyWrite for LimitedEchoWriter {
-        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
+        fn with_tx<R>(
+            &self,
+            _session: TxWriteSession,
+            f: impl FnOnce(&mut dyn TxWindow) -> R,
+        ) -> StarryResult<R> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let mut win = UnlimitedTxWindow { written: 0 };
             let out = f(&mut win);
@@ -1153,7 +1441,11 @@ mod tests {
     }
 
     impl TtyWrite for BackpressuredWriter {
-        fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
+        fn with_tx<R>(
+            &self,
+            _session: TxWriteSession,
+            f: impl FnOnce(&mut dyn TxWindow) -> R,
+        ) -> StarryResult<R> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let avail = self.budget.load(Ordering::Acquire);
             let mut win = BudgetTxWindow {
@@ -1173,7 +1465,11 @@ mod tests {
 
     struct PanicWriter;
     impl TtyWrite for PanicWriter {
-        fn with_tx<R>(&self, _f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
+        fn with_tx<R>(
+            &self,
+            _session: TxWriteSession,
+            _f: impl FnOnce(&mut dyn TxWindow) -> R,
+        ) -> StarryResult<R> {
             panic!("canonical input drain must not synchronously write echo bytes");
         }
     }
@@ -1192,6 +1488,7 @@ mod tests {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: Arc::new(AtomicBool::new(false)),
@@ -1253,6 +1550,7 @@ mod tests {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: Arc::new(AtomicBool::new(false)),
@@ -1286,6 +1584,7 @@ mod tests {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: Arc::new(AtomicBool::new(false)),
@@ -1316,6 +1615,7 @@ mod tests {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: Arc::new(AtomicBool::new(false)),
@@ -1348,6 +1648,7 @@ mod tests {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: Arc::new(AtomicBool::new(false)),
@@ -1373,6 +1674,7 @@ mod tests {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: Arc::new(AtomicBool::new(false)),
@@ -1396,7 +1698,7 @@ mod tests {
             Arc::new(PollSet::new()),
         );
 
-        echo.write_now(b"abcdef");
+        echo.write_now(TxWriteSession::ANY, b"abcdef");
 
         assert_eq!(bytes.load(Ordering::Relaxed), 2);
         assert_eq!(echo.queue.lock_irqsave().len(), 4);
@@ -1505,6 +1807,7 @@ mod tests {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: Arc::new(AtomicBool::new(false)),
@@ -1542,6 +1845,7 @@ mod tests {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: Arc::new(AtomicBool::new(false)),
@@ -1605,6 +1909,7 @@ mod tests {
             buf_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: eof_ready.clone(),
@@ -1620,6 +1925,7 @@ mod tests {
             buf_tx: dummy_tx,
             read_buf: [0; BUF_SIZE],
             read_range: 0..0,
+            read_session: TxWriteSession::ANY,
             line_buf: Vec::new(),
             line_read: None,
             eof_ready: eof_ready.clone(),

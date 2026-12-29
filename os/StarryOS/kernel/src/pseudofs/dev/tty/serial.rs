@@ -18,7 +18,10 @@ use super::{
     Tty,
     terminal::{
         Terminal,
-        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWindow},
+        ldisc::{
+            ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWindow, TxWriteSession,
+            try_write_raw_in_session,
+        },
         termios::{Termios2, TermiosParity},
     },
 };
@@ -482,7 +485,11 @@ impl TtyWrite for SerialWriter {
         self.backend.ensure_started()
     }
 
-    fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> StarryResult<R> {
+    fn with_tx<R>(
+        &self,
+        _session: TxWriteSession,
+        f: impl FnOnce(&mut dyn TxWindow) -> R,
+    ) -> StarryResult<R> {
         self.backend.ensure_started()?;
         let mut f = Some(f);
         let mut result = None;
@@ -494,18 +501,11 @@ impl TtyWrite for SerialWriter {
         Ok(result.expect("SerialPortIo::with_tx_window must invoke callback on Ok"))
     }
 
-    fn try_write(&self, buf: &[u8]) -> usize {
-        if buf.is_empty() || !self.backend.started.load(Ordering::Acquire) {
-            return 0;
+    fn try_write_echo(&self, session: TxWriteSession, buf: &[u8]) -> StarryResult<usize> {
+        if !self.backend.started.load(Ordering::Acquire) {
+            return Ok(0);
         }
-        self.with_tx(|window| {
-            let take = buf.len().min(window.room());
-            if take > 0 {
-                window.append_exact(&buf[..take]);
-            }
-            take
-        })
-        .unwrap_or(0)
+        try_write_raw_in_session(self, session, buf)
     }
 
     fn poll_write(&self) -> bool {

@@ -16,7 +16,7 @@ use super::{
     PtsInstance, Tty,
     terminal::{
         Terminal,
-        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWindow},
+        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite, TxWindow, TxWriteSession},
         packet::PacketModeControl,
         termios::Termios2,
     },
@@ -438,7 +438,11 @@ impl TtyWrite for PtyWriter {
         self.endpoint.link.closing(self.endpoint.master());
     }
 
-    fn with_tx<R>(&self, f: impl FnOnce(&mut dyn TxWindow) -> R) -> crate::StarryResult<R> {
+    fn with_tx<R>(
+        &self,
+        _session: TxWriteSession,
+        f: impl FnOnce(&mut dyn TxWindow) -> R,
+    ) -> crate::StarryResult<R> {
         if self.endpoint.slave_peer_gone() {
             return Err(crate::StarryError::Io);
         }
@@ -708,7 +712,19 @@ mod tests {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{PtyLink, PtyLinkState, SlotAction};
+    use super::{PtyLink, PtyLinkState, SlotAction, TxWriteSession};
+
+    struct FlagWaker(AtomicBool);
+
+    impl alloc::task::Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
     #[test]
     fn pty_preserves_mouse_escape_reports() {
@@ -719,16 +735,6 @@ mod tests {
     fn slave_interrupt_mode_shares_tx_poll_source_and_wakes_on_master_drain() {
         use axpoll::{ExclusiveConsumer, IoEvents, PollRegistrar, SharedObserver};
         use crate::pseudofs::dev::tty::{ProcessMode, TtyRead, TtyWrite};
-
-        struct FlagWaker(AtomicBool);
-        impl alloc::task::Wake for FlagWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, Ordering::Release);
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
 
         let (mut master_cfg, slave_cfg, _link) = super::build_pty_pair_configs();
         let slave_tx = slave_cfg
@@ -748,8 +754,20 @@ mod tests {
 
         // Fill slave->master completely so subsequent echo writes experience backpressure.
         let filler = alloc::vec![b'F'; super::PTY_BUF_SIZE];
-        assert_eq!(slave_cfg.writer.try_write(&filler), super::PTY_BUF_SIZE);
-        assert_eq!(slave_cfg.writer.try_write(b"ECHO"), 0);
+        assert_eq!(
+            slave_cfg
+                .writer
+                .try_write_echo(TxWriteSession::ANY, &filler)
+                .unwrap(),
+            super::PTY_BUF_SIZE
+        );
+        assert_eq!(
+            slave_cfg
+                .writer
+                .try_write_echo(TxWriteSession::ANY, b"ECHO")
+                .unwrap(),
+            0
+        );
 
         // Register both an exclusive consumer (like the ldisc worker) and a shared
         // observer (like poll/epoll or a blocked user writer) on the shared TX source.
@@ -771,7 +789,13 @@ mod tests {
         assert_eq!(master_cfg.reader.read(&mut sink), sink.len());
         assert!(worker_flag.0.load(Ordering::Acquire));
         assert!(user_flag.0.load(Ordering::Acquire));
-        assert_eq!(slave_cfg.writer.try_write(b"ECHO"), 4);
+        assert_eq!(
+            slave_cfg
+                .writer
+                .try_write_echo(TxWriteSession::ANY, b"ECHO")
+                .unwrap(),
+            4
+        );
     }
 
     /// The orders that matter are the ones an open and the master's close can
@@ -911,16 +935,6 @@ mod tests {
             PTY_BUF_SIZE, build_pty_pair_configs,
             super::terminal::ldisc::{TtyRead, TtyWrite, write_tty_output},
         };
-
-        struct FlagWaker(AtomicBool);
-        impl alloc::task::Wake for FlagWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, Ordering::Release);
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
 
         let (master_cfg, mut slave_cfg, link) = build_pty_pair_configs();
         master_cfg.writer.opened().unwrap();
