@@ -10,7 +10,7 @@ use ax_std::os::arceos::{
 };
 use ax_time::monotonic_time;
 
-use super::super::WAIT_IDLE;
+use super::super::{WAIT_IDLE, WaiterCancellation};
 use crate::{
     sync::RawSpinLock,
     task::{
@@ -246,7 +246,7 @@ pub(super) fn wait_state_is_clean_and_reusable(task: &UserTaskRef) -> bool {
     let Ok(generation) = state.begin(None) else {
         return false;
     };
-    if !state.mark_cancelled(generation) {
+    if state.mark_cancelled(generation) != WaiterCancellation::Cancelled {
         return false;
     }
     state.finish(generation);

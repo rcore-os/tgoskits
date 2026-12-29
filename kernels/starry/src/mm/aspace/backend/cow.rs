@@ -72,7 +72,11 @@ impl CowRollbackOwner {
             let mut pages = self.pages.lock_irqsave();
             pages.discard_pending(&self.page)?
         };
-        pages_bury(&self.pages, retired);
+        // Teardown releases its holder at once (still outside the IRQ-saving
+        // index guard): the rollback contract checks the holder is gone right
+        // after confirm_restored_mapping_owners, so it must not wait for a
+        // later safe-point drain.
+        drop(retired);
         Ok(())
     }
 }
@@ -615,7 +619,11 @@ impl CowBackend {
             let mut pages = self.pages.lock_irqsave();
             pages.discard_pending(page)?
         };
-        pages_bury(&self.pages, retired);
+        // Teardown releases its holder at once (still outside the IRQ-saving
+        // index guard): the rollback contract checks the holder is gone right
+        // after confirm_restored_mapping_owners, so it must not wait for a
+        // later safe-point drain.
+        drop(retired);
         Ok(())
     }
 
@@ -1230,9 +1238,16 @@ impl CowBackend {
         let page = self
             .page_object_for_frame(paddr)
             .ok_or(StarryError::BadAddress)?;
-        // A PTE can outlive a transient/rebuilding reverse-mapping graph during
-        // THP split publication.  In that case do not reject the fault; the
-        // copy path below restores a valid independent page.
+        // A live zero-fill PTE always keeps one mapping reference on its zero
+        // page; zero with none left is an obsolete plan's stale identity, and
+        // the copy path below would replace the current mapping with a fresh
+        // zero frame. Reject it so the caller retries against live state.
+        if ZeroPage::owns(&page) && page.mapping_refs() == 0 {
+            return Err(StarryError::BadState);
+        }
+        // A non-zero PTE can outlive a transient/rebuilding reverse-mapping
+        // graph during THP split publication.  In that case do not reject the
+        // fault; the copy path below restores a valid independent page.
         if leaf_size < PAGE_SIZE_4K || !leaf_size.is_power_of_two() {
             return Err(StarryError::BadState);
         }

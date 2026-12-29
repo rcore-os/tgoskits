@@ -643,6 +643,7 @@ impl WaitQueue {
                         let outcome = Self::cancel_waiter(self, &task, generation);
                         park_result?;
                         if outcome.woken_by_waker() {
+                            task.as_thread().wait_state().finish(generation);
                             return Ok(true);
                         }
                         let _ = task.take_interrupt();

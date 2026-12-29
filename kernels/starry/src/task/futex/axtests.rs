@@ -194,6 +194,7 @@ fn park_prepare_error_cleans_waiter() {
         || Err(scheduler::thread::TaskError::RuntimeFailure(0x4655_5458)),
         || {
             linked.store(0, AtomicOrdering::Release);
+            WaiterCancellation::Cancelled
         },
     );
     assert!(result.is_err());

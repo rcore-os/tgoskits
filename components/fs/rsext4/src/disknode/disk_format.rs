@@ -302,9 +302,11 @@ mod output_len_tests {
 
     #[test]
     fn inode_roundtrip_preserves_core_fields() {
-        let mut inode = Ext4Inode::default();
-        inode.i_mode = 0o100644;
-        inode.i_size_lo = 4242;
+        let inode = Ext4Inode {
+            i_mode: 0o100644,
+            i_size_lo: 4242,
+            ..Default::default()
+        };
         let mut buf = vec![0u8; Ext4Inode::GOOD_OLD_INODE_SIZE as usize];
         inode.to_disk_bytes_checked(&mut buf).unwrap();
         let back = Ext4Inode::from_disk_bytes(&buf);

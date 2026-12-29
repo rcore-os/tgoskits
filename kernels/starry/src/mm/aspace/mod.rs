@@ -2123,6 +2123,16 @@ impl AddrSpace {
         for range in ranges {
             crate::mm::flush_tlb_range_sync(range.start, range.size())?;
         }
+        // Restoring the preimage completes one mutation cycle, so confirmation
+        // is its safe-point drain: destroy the deferred COW index retirement
+        // before releasing the retired batches, or a buried displaced owner
+        // still holds the restored page alive.
+        for range in ranges {
+            self.vma_root.for_each_overlapping_entry(*range, |entry| {
+                entry.operation().drain_deferred_retirement();
+                true
+            });
+        }
         self.release_retired_mapping_owners(epoch);
         Ok(())
     }
