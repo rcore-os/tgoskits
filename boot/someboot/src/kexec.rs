@@ -37,9 +37,12 @@ use core::mem::size_of;
 /// Completes the handoff by retiring validated ranges into the allocator.
 pub use memory::complete_boot_takeover;
 
+/// Memory descriptor kinds shared with the firmware handoff map.
+pub use crate::handoff::memory::memory_kind as map_kind;
 use crate::{
     boot_cell::BootCell,
     boot_resources::PhysicalRange,
+    kernel_image::RECORD_ABI,
     mem::{MemoryDescriptor, MemoryType},
 };
 
@@ -52,11 +55,6 @@ pub const WINDOW_ALIGN: usize = 4096;
 pub const RECORD_MAGIC: u64 = 0x5342_4B45_5845_4331; // "SBKEXEC1"
 /// Version of the handoff record wire format.
 pub const RECORD_VERSION: u32 = 1;
-/// Note and record ABI constants owned by the kernel-image contract.
-pub use crate::kernel_image::{
-    MACHINE_AARCH64, MACHINE_RISCV64, NOTE_DESC_SIZE, NOTE_FLAG_HOT_ENTRY, NOTE_MAGIC, NOTE_NAME,
-    NOTE_NAME_LEN, NOTE_TYPE, NOTE_VERSION, RECORD_ABI,
-};
 
 const HEADER_SIZE: usize = 104;
 const MAP_ENTRY_SIZE: usize = 24;
@@ -70,29 +68,6 @@ pub const MAX_RECLAIM_RANGES: usize = 32;
 /// syscall.
 pub const MAX_CMDLINE: usize = 4095;
 
-/// The link-time load base; hot relocations convert `r_offset` with it.
-pub const VM_LOAD_ADDRESS: usize = crate::consts::VM_LOAD_ADDRESS;
-
-/// Memory descriptor kinds in [`KexecBootInfo::map`].
-pub mod map_kind {
-    /// Unused or free physical memory.
-    pub const FREE: u32 = 0;
-    /// General-purpose RAM.
-    pub const RAM: u32 = 1;
-    /// Range covered by the running kernel image.
-    pub const KIMAGE: u32 = 2;
-    /// Firmware-reserved or unavailable memory.
-    pub const RESERVED: u32 = 3;
-    /// Memory-mapped device registers.
-    pub const MMIO: u32 = 4;
-    /// Per-CPU runtime data.
-    pub const PER_CPU: u32 = 5;
-    /// Boot data that must stay pinned until handoff completes.
-    pub const BOOT_DATA: u32 = 6;
-    /// Boot memory that can be reclaimed after handoff.
-    pub const RECLAIMABLE: u32 = 7;
-}
-
 /// Reasons a hot record is rejected before any state is published.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum KexecError {
@@ -105,7 +80,7 @@ pub enum KexecError {
     /// The record wire version does not match [`RECORD_VERSION`].
     #[error("kexec handoff record version is unsupported")]
     UnsupportedVersion,
-    /// The record ABI version does not match [`RECORD_ABI`].
+    /// The record ABI version does not match [`crate::kernel_image::RECORD_ABI`].
     #[error("kexec handoff ABI is unsupported")]
     UnsupportedAbi,
     /// The record is shorter than its header.
@@ -151,21 +126,10 @@ impl MapEntry {
     };
 }
 
-/// A physical range owned by the outgoing kernel that the receiver may retire.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReclaimRange {
-    /// Physical start address of the range.
-    pub start: u64,
-    /// Length of the range in bytes.
-    pub len: u64,
-}
-
-impl ReclaimRange {
-    const EMPTY: Self = Self { start: 0, len: 0 };
-}
-
-/// Decoded, validated hot-handoff record.
+/// A hot-handoff record. Construction keeps each payload within its fixed
+/// capacity; encoding and decoding validate the complete ownership map.
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct KexecBootInfo {
     /// Physical range of the loaded target image.
     pub image: PhysicalRange,
@@ -177,18 +141,12 @@ pub struct KexecBootInfo {
     pub fdt: PhysicalRange,
     /// Physical range of the optional initramfs archive.
     pub initrd: PhysicalRange,
-    /// Number of valid command-line bytes in [`Self::cmdline`].
-    pub cmdline_len: u32,
-    /// Number of valid entries in [`Self::map`].
-    pub map_len: u32,
-    /// Number of valid entries in [`Self::reclaim`].
-    pub reclaim_len: u32,
-    /// NUL-padded command-line bytes.
-    pub cmdline: [u8; MAX_CMDLINE],
-    /// Memory map entries that describe the receiver's boot memory.
-    pub map: [MapEntry; MAX_MAP_ENTRIES],
-    /// Ranges the outgoing kernel is retiring for later reclamation.
-    pub reclaim: [ReclaimRange; MAX_RECLAIM_RANGES],
+    cmdline_len: u32,
+    map_len: u32,
+    reclaim_len: u32,
+    cmdline: [u8; MAX_CMDLINE],
+    map: [MapEntry; MAX_MAP_ENTRIES],
+    reclaim: [PhysicalRange; MAX_RECLAIM_RANGES],
 }
 
 impl KexecBootInfo {
@@ -205,7 +163,7 @@ impl KexecBootInfo {
             reclaim_len: 0,
             cmdline: [0; MAX_CMDLINE],
             map: [MapEntry::EMPTY; MAX_MAP_ENTRIES],
-            reclaim: [ReclaimRange::EMPTY; MAX_RECLAIM_RANGES],
+            reclaim: [PhysicalRange::new(0, 0); MAX_RECLAIM_RANGES],
         }
     }
 
@@ -231,15 +189,26 @@ impl KexecBootInfo {
         core::str::from_utf8(bytes).map_err(|_| KexecError::InvalidCommandLine)
     }
 
+    fn entries(&self) -> &[MapEntry] {
+        &self.map[..self.map_len as usize]
+    }
+
+    /// Ranges retired by the outgoing kernel, including those the allocator
+    /// may decline to take over. Their order determines the receipt bits.
+    pub fn reclaim_ranges(&self) -> &[PhysicalRange] {
+        &self.reclaim[..self.reclaim_len as usize]
+    }
+
     /// Appends a memory-map entry if the record has capacity.
     pub fn push_map(&mut self, entry: MapEntry) -> Result<(), KexecError> {
         if entry.len == 0 || entry.start.checked_add(entry.len).is_none() {
             return Err(KexecError::InvalidField);
         }
-        if self.map_len as usize == MAX_MAP_ENTRIES {
-            return Err(KexecError::Capacity);
-        }
-        self.map[self.map_len as usize] = entry;
+        let slot = self
+            .map
+            .get_mut(self.map_len as usize)
+            .ok_or(KexecError::Capacity)?;
+        *slot = entry;
         self.map_len += 1;
         Ok(())
     }
@@ -249,13 +218,11 @@ impl KexecBootInfo {
         if range.len == 0 || range.start.checked_add(range.len).is_none() {
             return Err(KexecError::InvalidField);
         }
-        if self.reclaim_len as usize == MAX_RECLAIM_RANGES {
-            return Err(KexecError::Capacity);
-        }
-        self.reclaim[self.reclaim_len as usize] = ReclaimRange {
-            start: range.start,
-            len: range.len,
-        };
+        let slot = self
+            .reclaim
+            .get_mut(self.reclaim_len as usize)
+            .ok_or(KexecError::Capacity)?;
+        *slot = range;
         self.reclaim_len += 1;
         Ok(())
     }
@@ -305,14 +272,14 @@ impl KexecBootInfo {
         put_u32(window, 100, self.reclaim_len);
 
         let mut offset = HEADER_SIZE;
-        for entry in &self.map[..self.map_len as usize] {
+        for entry in self.entries() {
             put_u64(window, offset, entry.start);
             put_u64(window, offset + 8, entry.len);
             put_u32(window, offset + 16, entry.kind);
             put_u32(window, offset + 20, entry.reserved);
             offset += MAP_ENTRY_SIZE;
         }
-        for range in &self.reclaim[..self.reclaim_len as usize] {
+        for range in self.reclaim_ranges() {
             put_u64(window, offset, range.start);
             put_u64(window, offset + 8, range.len);
             offset += RECLAIM_ENTRY_SIZE;
@@ -378,10 +345,7 @@ impl KexecBootInfo {
             offset += MAP_ENTRY_SIZE;
         }
         for slot in &mut record.reclaim[..reclaim_len] {
-            *slot = ReclaimRange {
-                start: get_u64(window, offset),
-                len: get_u64(window, offset + 8),
-            };
+            *slot = PhysicalRange::new(get_u64(window, offset), get_u64(window, offset + 8));
             offset += RECLAIM_ENTRY_SIZE;
         }
         record.cmdline[..cmdline_len].copy_from_slice(&window[offset..offset + cmdline_len]);
@@ -463,7 +427,7 @@ const _: () = assert!(
         <= WINDOW_SIZE
 );
 const _: () = assert!(size_of::<MapEntry>() == MAP_ENTRY_SIZE);
-const _: () = assert!(size_of::<ReclaimRange>() == RECLAIM_ENTRY_SIZE);
+const _: () = assert!(size_of::<PhysicalRange>() == RECLAIM_ENTRY_SIZE);
 
 static HOT_RECORD: BootCell<Option<KexecBootInfo>> = BootCell::new(None);
 
@@ -624,8 +588,8 @@ pub fn current_fdt_range() -> Option<PhysicalRange> {
     Some(PhysicalRange::new(start, len))
 }
 
-fn memory_type(kind: u32) -> MemoryType {
-    match kind {
+fn memory_type(kind: u32) -> Option<MemoryType> {
+    Some(match kind {
         map_kind::FREE => MemoryType::Free,
         map_kind::RAM => MemoryType::Ram,
         map_kind::KIMAGE => MemoryType::KImage,
@@ -633,8 +597,9 @@ fn memory_type(kind: u32) -> MemoryType {
         map_kind::MMIO => MemoryType::Mmio,
         map_kind::PER_CPU => MemoryType::PerCpuData,
         map_kind::BOOT_DATA => MemoryType::BootData,
-        _ => MemoryType::BootReclaimable,
-    }
+        map_kind::RECLAIMABLE => MemoryType::BootReclaimable,
+        _ => return None,
+    })
 }
 
 fn memory_kind(memory_type: MemoryType) -> u32 {
@@ -658,7 +623,7 @@ pub(crate) fn init_memory_map(record: &KexecBootInfo) {
     for entry in record.entries() {
         crate::mem::add_memory_descriptor(MemoryDescriptor::new_with_range(
             entry.start as usize..(entry.start + entry.len) as usize,
-            memory_type(entry.kind),
+            memory_type(entry.kind).expect("validated kexec memory kind"),
         ))
         .unwrap_or_else(|error| {
             crate::entry::abort_boot(format_args!(
@@ -795,14 +760,7 @@ mod tests {
         assert!(window[size..].iter().all(|byte| *byte == 0));
 
         let decoded = KexecBootInfo::decode(&window).unwrap();
-        assert_eq!(decoded.image, record.image);
-        assert_eq!(decoded.entry, record.entry);
-        assert_eq!(decoded.rela, record.rela);
-        assert_eq!(decoded.fdt, record.fdt);
-        assert_eq!(decoded.initrd, record.initrd);
-        assert_eq!(decoded.cmdline().unwrap(), record.cmdline().unwrap());
-        assert_eq!(decoded.map[..1], record.map[..1]);
-        assert_eq!(decoded.reclaim[..1], record.reclaim[..1]);
+        assert_eq!(decoded, record);
     }
 
     #[test]
@@ -838,23 +796,22 @@ mod tests {
         let record = sample();
         let mut window = [0u8; WINDOW_SIZE];
         record.encode(&mut window).unwrap();
-        put_u32(&mut window, 96, MAX_MAP_ENTRIES as u32 + 1);
-        assert_eq!(
-            KexecBootInfo::decode(&window).unwrap_err(),
-            KexecError::InvalidField
-        );
-
-        let mut window = [0u8; WINDOW_SIZE];
-        record.encode(&mut window).unwrap();
-        put_u32(&mut window, 20, MAX_CMDLINE as u32 + 1);
-        assert_eq!(
-            KexecBootInfo::decode(&window).unwrap_err(),
-            KexecError::InvalidField
-        );
+        for (offset, limit) in [
+            (96, MAX_MAP_ENTRIES),
+            (100, MAX_RECLAIM_RANGES),
+            (20, MAX_CMDLINE),
+        ] {
+            let mut damaged = window;
+            put_u32(&mut damaged, offset, limit as u32 + 1);
+            assert_eq!(
+                KexecBootInfo::decode(&damaged).unwrap_err(),
+                KexecError::InvalidField
+            );
+        }
     }
 
     #[test]
-    fn accepts_full_capacity_within_the_fixed_window() {
+    fn full_record_round_trips_and_rejects_further_appends() {
         let mut record = KexecBootInfo::empty();
         record.image = PhysicalRange::new(0x4000_0000, 0x1000);
         record.entry = 0x4000_0000;
@@ -885,8 +842,19 @@ mod tests {
                 .unwrap();
         }
         let mut window = [0u8; WINDOW_SIZE];
-        assert!(record.encode(&mut window).is_ok());
-        assert!(KexecBootInfo::decode(&window).is_ok());
+        record.encode(&mut window).unwrap();
+        assert_eq!(KexecBootInfo::decode(&window).unwrap(), record);
+
+        let mut overfull = record.clone();
+        overfull.map_len += 1;
+        overfull.reclaim_len += 1;
+        for mut record in [record, overfull] {
+            let before = record.clone();
+            assert_eq!(record.push_map(before.map[0]), Err(KexecError::Capacity));
+            assert_eq!(record, before);
+            assert_eq!(record.push_reclaim(before.image), Err(KexecError::Capacity));
+            assert_eq!(record, before);
+        }
     }
 
     #[test]

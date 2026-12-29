@@ -38,7 +38,8 @@ fn prepare_next_handoff() {
 fn main() {
     let record = kexec::record().expect("expected a hot entry");
     assert_eq!(record.cmdline().unwrap(), "warm=arceos");
-    assert!(record.reclaim_len > 0);
+    let ranges = record.reclaim_ranges();
+    assert!(!ranges.is_empty());
     let pc = ax_plat::mem::virt_to_phys((main as *const () as usize).into());
     assert!(
         record
@@ -48,7 +49,7 @@ fn main() {
     let args = ax_plat::boot::bootargs().unwrap();
     assert_eq!(args, "warm=arceos");
     prepare_next_handoff();
-    std::println!("WARM_TARGET_OK ranges={}", record.reclaim_len);
+    std::println!("WARM_TARGET_OK ranges={}", ranges.len());
     std::println!("HOST_CMDLINE: {args}");
     std::println!("Hello, world!");
     std::process::exit(0);

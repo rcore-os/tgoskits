@@ -44,7 +44,7 @@ impl KexecBootInfo {
     }
 
     fn replay_transfers(&self, map: &mut Map, transferred: u32) -> Result<(), KexecError> {
-        for (index, range) in self.reclaim_ranges().enumerate() {
+        for (index, &range) in self.reclaim_ranges().iter().enumerate() {
             if transferred & (1 << index) != 0 {
                 map.reclaim_kexec(range)
                     .map_err(|_| KexecError::InvalidField)?;
@@ -90,8 +90,10 @@ impl KexecBootInfo {
 
     /// Seals the final disjoint snapshot of pages the old executor still uses.
     /// The snapshot includes the reserved window and trampoline. No heap
-    /// allocation is performed; on failure the caller must not enter the target.
+    /// allocation is performed. On failure the record remains unchanged and
+    /// the caller must not enter the target.
     pub fn seal_memory_map(&mut self, ranges: &[PhysicalRange]) -> Result<(), KexecError> {
+        self.encoded_len()?;
         if ranges.len() > MAX_RECLAIM_RANGES {
             return Err(KexecError::Capacity);
         }
@@ -118,16 +120,15 @@ impl KexecBootInfo {
         if !has_boot_allocation_free(&map) {
             return Err(KexecError::Capacity);
         }
-        self.reclaim_len = 0;
-        for &range in ranges {
-            self.push_reclaim(range)?;
-        }
+        // Capacity and every range have been checked. Commit both lists
+        // without a fallible step or a second copy of the entire record.
+        self.reclaim[..ranges.len()].copy_from_slice(ranges);
+        self.reclaim_len = ranges.len() as u32;
         self.store_map(&map);
         Ok(())
     }
 
     fn store_map(&mut self, map: &Map) {
-        self.map_len = map.len as u32;
         for (entry, region) in self.map.iter_mut().zip(&map.regions[..map.len]) {
             *entry = MapEntry {
                 start: region.range.start,
@@ -136,26 +137,18 @@ impl KexecBootInfo {
                 reserved: 0,
             };
         }
-    }
-
-    pub(super) fn entries(&self) -> &[MapEntry] {
-        &self.map[..self.map_len as usize]
-    }
-
-    fn reclaim_ranges(&self) -> impl Iterator<Item = PhysicalRange> + '_ {
-        self.reclaim[..self.reclaim_len as usize]
-            .iter()
-            .map(|range| PhysicalRange::new(range.start, range.len))
+        self.map_len = map.len as u32;
     }
 
     pub(super) fn validate_memory_map(&self) -> Result<(), KexecError> {
         let entries = self.entries();
-        if entries
-            .iter()
-            .any(|entry| !entry.range().valid() || entry.kind > RECLAIMABLE || entry.reserved != 0)
-            || entries
-                .windows(2)
-                .any(|pair| pair[0].range().end().unwrap() > pair[1].start)
+        if entries.iter().any(|entry| {
+            !entry.range().valid()
+                || super::memory_type(entry.kind).is_none()
+                || entry.reserved != 0
+        }) || entries
+            .windows(2)
+            .any(|pair| pair[0].range().end().unwrap() > pair[1].start)
             || !self.covers(self.image, KIMAGE)
             || !page_aligned(self.image)
             || !page_cover(self.fdt).is_some_and(|range| self.covers(range, RESERVED))
@@ -165,12 +158,11 @@ impl KexecBootInfo {
         {
             return Err(KexecError::InvalidField);
         }
-        for (index, range) in self.reclaim_ranges().enumerate() {
+        for (index, &range) in self.reclaim_ranges().iter().enumerate() {
             if !page_aligned(range)
                 || !self.covers(range, RECLAIMABLE)
-                || self
-                    .reclaim_ranges()
-                    .take(index)
+                || self.reclaim_ranges()[..index]
+                    .iter()
                     .any(|previous| previous.overlaps(range))
             {
                 return Err(KexecError::InvalidField);
@@ -181,7 +173,10 @@ impl KexecBootInfo {
 
     pub(super) fn validate_window(&self, window: PhysicalRange) -> Result<(), KexecError> {
         if self.covers(window, RECLAIMABLE)
-            && self.reclaim_ranges().any(|range| range.contains(window))
+            && self
+                .reclaim_ranges()
+                .iter()
+                .any(|range| range.contains(window))
         {
             Ok(())
         } else {
@@ -227,7 +222,7 @@ pub unsafe fn complete_boot_takeover(mut transfer: impl FnMut(PhysicalRange) -> 
         return;
     }
     let mut transferred = 0u32;
-    for (index, range) in record.reclaim_ranges().enumerate() {
+    for (index, &range) in record.reclaim_ranges().iter().enumerate() {
         let pages = range.start as usize..range.end().unwrap() as usize;
         if !crate::mem::covers_range(
             crate::mem::memory_map(),
@@ -354,12 +349,39 @@ mod tests {
             record.seal_memory_map(&[PhysicalRange::new(0x180000, 0x400000)]),
             Err(KexecError::Capacity)
         );
-        assert_eq!(record.entries(), ready.entries());
-        assert_eq!(record.reclaim_len, 0);
+        assert_eq!(record, ready);
+        let retired = PhysicalRange::new(0x180000, 0x100000);
+        record.seal_memory_map(&[retired]).unwrap();
+        assert_eq!(record.reclaim_ranges(), &[retired]);
+    }
+
+    #[test]
+    fn seal_rejects_corrupt_counts_without_replacing_the_record() {
+        let mut record = KexecBootInfo::empty();
         record
-            .seal_memory_map(&[PhysicalRange::new(0x180000, 0x100000)])
+            .push_map(MapEntry {
+                start: 0x1000,
+                len: 0x100_0000,
+                kind: FREE,
+                reserved: 0,
+            })
             .unwrap();
-        assert_eq!(record.reclaim_len, 1);
+        record
+            .push_reclaim(PhysicalRange::new(0x1000, 0x1000))
+            .unwrap();
+        let mut bad_map = record.clone();
+        bad_map.map_len = MAX_MAP_ENTRIES as u32 + 1;
+        let mut bad_reclaim = record.clone();
+        bad_reclaim.reclaim_len = MAX_RECLAIM_RANGES as u32 + 1;
+        record.cmdline_len = MAX_CMDLINE as u32 + 1;
+        for mut invalid in [bad_map, bad_reclaim, record] {
+            let before = invalid.clone();
+            assert_eq!(
+                invalid.seal_memory_map(&[PhysicalRange::new(0x2000, 0x1000)]),
+                Err(KexecError::InvalidSize)
+            );
+            assert_eq!(invalid, before);
+        }
     }
 
     #[test]
@@ -405,12 +427,11 @@ mod tests {
         ranges[1] = trampoline;
         let ready = record.clone();
         assert_eq!(record.seal_memory_map(&ranges), Err(KexecError::Capacity));
-        assert_eq!(record.entries(), ready.entries());
-        assert_eq!(record.reclaim_len, 0);
+        assert_eq!(record, ready);
         record
             .seal_memory_map(&ranges[..MAX_RECLAIM_RANGES])
             .unwrap();
-        assert_eq!(record.reclaim_len as usize, MAX_RECLAIM_RANGES);
+        assert_eq!(record.reclaim_ranges(), &ranges[..MAX_RECLAIM_RANGES]);
         assert!(record.validate_window(window).is_ok());
         assert!(record.covers(PhysicalRange::new(0x5000, 0x1000), RESERVED));
     }

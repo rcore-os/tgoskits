@@ -3,9 +3,29 @@ use memory_kind::{FREE, MMIO, RAM, RESERVED};
 
 use super::{
     HandoffError,
-    protocol::{MAX_REGIONS, MemoryRegion, memory_kind},
+    protocol::{MAX_REGIONS, MemoryRegion},
 };
 use crate::boot_resources::{PAGE_SIZE, PhysicalRange};
+
+/// Stable ownership codes used by both EFI and kexec boot maps.
+pub mod memory_kind {
+    /// Unused or free physical memory.
+    pub const FREE: u32 = 0;
+    /// General-purpose RAM.
+    pub const RAM: u32 = 1;
+    /// Range covered by the running kernel image.
+    pub const KIMAGE: u32 = 2;
+    /// Firmware-reserved or unavailable memory.
+    pub const RESERVED: u32 = 3;
+    /// Memory-mapped device registers.
+    pub const MMIO: u32 = 4;
+    /// Per-CPU runtime data.
+    pub const PER_CPU: u32 = 5;
+    /// Boot data that must stay pinned until handoff completes.
+    pub const BOOT_DATA: u32 = 6;
+    /// Boot memory that can be reclaimed after handoff.
+    pub const RECLAIMABLE: u32 = 7;
+}
 
 #[derive(Clone)]
 pub(crate) struct BootMap<const N: usize = MAX_REGIONS> {
