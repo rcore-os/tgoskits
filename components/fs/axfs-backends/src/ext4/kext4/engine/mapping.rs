@@ -55,8 +55,10 @@ impl DirectoryPage {
         if offset == self.offset {
             return Some(0);
         }
-        if offset == self.end && self.next == self.end {
-            return Some(self.entries.len());
+        // The final cookie can name the next block. Retrying that offset
+        // on this page would keep returning the same empty suffix forever.
+        if offset >= self.next {
+            return (offset == self.end && self.next == self.end).then_some(self.entries.len());
         }
         self.entries
             .binary_search_by_key(&offset, |(_, cookie)| *cookie)
