@@ -28,16 +28,19 @@ def ok(cond, name):
 def check_fd_flags():
     r, w = os.pipe()
     try:
-        # pipe() may or may not set FD_CLOEXEC depending on the libc; the
-        # contract under test is that the flag is readable and writable.
-        flags = fcntl.fcntl(r, fcntl.F_GETFD)
-        fcntl.fcntl(r, fcntl.F_SETFD, flags | fcntl.FD_CLOEXEC)
-        ok(fcntl.fcntl(r, fcntl.F_GETFD) & fcntl.FD_CLOEXEC,
-           "FD_CLOEXEC can be set")
-        fcntl.fcntl(r, fcntl.F_SETFD, flags & ~fcntl.FD_CLOEXEC)
+        # Round-trip FD_CLOEXEC through three observable states. Every
+        # transition is read back, so a kernel that silently ignores one of
+        # the F_SETFD writes cannot pass by leaving a lucky bit behind.
+        original = fcntl.fcntl(r, fcntl.F_GETFD)
+        fcntl.fcntl(r, fcntl.F_SETFD, original & ~fcntl.FD_CLOEXEC)
         ok(not (fcntl.fcntl(r, fcntl.F_GETFD) & fcntl.FD_CLOEXEC),
            "FD_CLOEXEC can be cleared")
-        fcntl.fcntl(r, fcntl.F_SETFD, flags)
+        fcntl.fcntl(r, fcntl.F_SETFD, original | fcntl.FD_CLOEXEC)
+        ok(fcntl.fcntl(r, fcntl.F_GETFD) & fcntl.FD_CLOEXEC,
+           "FD_CLOEXEC can be set")
+        fcntl.fcntl(r, fcntl.F_SETFD, original)
+        ok(fcntl.fcntl(r, fcntl.F_GETFD) == original,
+           "FD_CLOEXEC restored to the original value")
     finally:
         os.close(r)
         os.close(w)
