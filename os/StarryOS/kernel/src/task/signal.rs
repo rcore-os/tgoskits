@@ -234,15 +234,72 @@ pub(crate) fn ptrace_syscall_stop_current(
     )
 }
 
-pub fn wait_existing_ptrace_stop_current(thr: &Thread, uctx: &mut UserContext) {
-    let tid = thr.tid();
-    let Some((relation_id, signo, tracer)) =
-        thr.proc_data.active_ptrace_stop_for(&thr.pid_identity())
-    else {
-        return;
-    };
-    notify_ptrace_waiter(thr, &tracer, signo);
-    let _ = wait_ptrace_resume(thr, tid, relation_id, uctx, false);
+/// Handles an inherited initial ptrace stop once when a newly created user
+/// thread starts, distinguishing no stop, still stopped, and already resumed
+/// before first run.
+pub fn handle_initial_ptrace_stop_current(thr: &Thread, uctx: &mut UserContext) -> bool {
+    handle_initial_ptrace_stop_with(
+        &thr.proc_data,
+        &thr.pid_identity(),
+        uctx,
+        |relation_id, signo, tracer, wait_uctx| {
+            notify_ptrace_waiter(thr, &tracer, signo);
+            let _ = wait_ptrace_resume(thr, thr.tid(), relation_id, wait_uctx, false);
+        },
+        |resumed_uctx, fp_data| {
+            publish_resumed_ptrace_context(thr, resumed_uctx, fp_data, false);
+        },
+    )
+}
+
+pub(crate) fn handle_initial_ptrace_stop_with(
+    proc_data: &ProcessData,
+    target: &Arc<PidIdentity>,
+    uctx: &mut UserContext,
+    wait_stopped: impl FnOnce(
+        super::PtraceRelationToken,
+        Signo,
+        Arc<PidIdentity>,
+        &mut UserContext,
+    ),
+    on_resumed: impl FnOnce(&mut UserContext, Option<super::PtraceStopFpData>),
+) -> bool {
+    match proc_data.inspect_initial_ptrace_stop_for(target) {
+        super::InitialPtraceStop::None => false,
+        super::InitialPtraceStop::Stopped {
+            relation_id,
+            signo,
+            tracer,
+        } => {
+            wait_stopped(relation_id, signo, tracer, uctx);
+            true
+        }
+        super::InitialPtraceStop::Resumed { relation_id } => {
+            let tid = TidNumber::from(target.root_number());
+            if let Some((resume_uctx, fp_data, _resume_signo)) =
+                proc_data.take_ptrace_stop_resume_state_for(tid, relation_id)
+            {
+                *uctx = resume_uctx;
+                on_resumed(uctx, fp_data);
+            }
+            true
+        }
+    }
+}
+
+fn publish_resumed_ptrace_context(
+    thr: &Thread,
+    uctx: &mut UserContext,
+    fp_data: Option<super::PtraceStopFpData>,
+    is_syscall_entry: bool,
+) {
+    if let Some(fp) = fp_data {
+        super::restore_ptrace_fp_data(fp, uctx);
+    }
+    // Publish the resumed user context as soon as the stop record is
+    // consumed so any subsequent ordinary blocked snapshot reflects
+    // tracer register edits rather than the pre-stop trap.
+    thr.publish_user_trap(uctx, is_syscall_entry);
 }
 
 fn wait_ptrace_resume(
@@ -292,13 +349,7 @@ fn wait_ptrace_resume(
         .proc_data
         .take_ptrace_stop_resume_state_for(tid, relation_id)?;
     *uctx = resume_uctx;
-    if let Some(fp) = fp_data {
-        super::restore_ptrace_fp_data(fp, uctx);
-    }
-    // Publish the resumed user context as soon as the stop record is
-    // consumed so any subsequent ordinary blocked snapshot reflects
-    // tracer register edits rather than the pre-stop trap.
-    thr.publish_user_trap(uctx, is_syscall_entry);
+    publish_resumed_ptrace_context(thr, uctx, fp_data, is_syscall_entry);
     resume_signo
 }
 

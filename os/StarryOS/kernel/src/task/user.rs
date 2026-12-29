@@ -13,8 +13,9 @@ use syscalls::Sysno;
 use super::unaligned::{UnalignedEmulationResult, emulate_user_unaligned};
 use super::{
     FutexContext, SignalCheckOutcome, SyscallRestartInfo, SyscallTraceState, Thread, TidNumber,
-    check_signals, check_signals_with_outcome, current_user_task, ptrace_stop_current,
-    ptrace_syscall_stop_current, raise_signal_fatal, wait_existing_ptrace_stop_current,
+    check_signals, check_signals_with_outcome, current_user_task,
+    handle_initial_ptrace_stop_current, ptrace_stop_current, ptrace_syscall_stop_current,
+    raise_signal_fatal,
 };
 use crate::{
     mm::{FaultResult, VmMutPtr, VmPtr},
@@ -84,17 +85,7 @@ pub fn new_user_task(
 
         info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-        let resumed_from_initial_ptrace_stop = if thr
-            .proc_data
-            .active_ptrace_stop_for(&thr.pid_identity())
-            .is_some()
-        {
-            wait_existing_ptrace_stop_current(thr, &mut uctx);
-            true
-        } else {
-            false
-        };
-        if resumed_from_initial_ptrace_stop {
+        if handle_initial_ptrace_stop_current(thr, &mut uctx) {
             // `block_on_user` consumes the interruption that aborted the stop.
             // Re-scan pending signals before the first user instruction so an
             // un-interceptable SIGKILL cannot be replaced by a racing `_exit(0)`.
