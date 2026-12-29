@@ -154,7 +154,7 @@ runs:
           export RUSTUP_TOOLCHAIN
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
         fi
-        python3 scripts/test/ci_plan.py "${args[@]}"
+        python3 tools/ci/ci_plan.py "${args[@]}"
 
     - name: Resolve images for planned checks
       id: images
@@ -162,7 +162,8 @@ runs:
       env:
         MATRIX_IMAGES: ${{ steps.plan.outputs.container_images }}
         TARGET: ${{ inputs.mode == 'main' && 'auto' || 'nightly' }}
-      run: python3 scripts/test/ci_images.py --target "$TARGET" >> "$GITHUB_OUTPUT"
+        GH_TOKEN: ${{ inputs.mode == 'main' && github.event_name == 'push' && github.token || '' }}
+      run: python3 tools/ci/ci_images.py --target "$TARGET" >> "$GITHUB_OUTPUT"
 
     - name: Prepare missing base for a manual branch run
       if: inputs.mode != 'main' && contains(fromJSON(steps.images.outputs.images).missing, 'base')

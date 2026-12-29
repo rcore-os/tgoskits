@@ -1,0 +1,9 @@
+# Starry kernel input for the managed image bundle. Its producer stages the
+# common C workload as /init after this kernel build completes.
+target = "aarch64-unknown-none-softfloat"
+features = [
+    "starry/ivshmem",
+    "ax-driver/serial",
+]
+log = "Info"
+max_cpu_num = 1

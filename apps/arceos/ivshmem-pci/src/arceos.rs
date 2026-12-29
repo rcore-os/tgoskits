@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{self, AtomicU64, Ordering},
 };
 
-use ax_std::os::arceos::modules::ax_hal::{self, mem::PhysAddr};
+use ax_plat::mem::PhysAddr;
 use axivshmem::{IVSHMEM_LANE_MAX_PEERS, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvshmemLaneLayout};
 
 const ECAM_SIZE: usize = 0x10_0000;
@@ -1005,7 +1005,7 @@ impl Mapping {
     }
 
     fn from_virt(
-        mapping: Result<ax_hal::mem::VirtAddr, ax_mm::MmError>,
+        mapping: Result<ax_plat::mem::VirtAddr, ax_mm::MmError>,
         size: usize,
         region: &'static str,
     ) -> Result<Self, IvshmemPciError> {
@@ -1385,7 +1385,7 @@ fn msix_field_range(field: u32, len: u64, bar1_size: u64) -> Result<Range<u64>, 
 }
 
 fn configured_pci_host() -> Result<PciHost, IvshmemPciError> {
-    let fdt = ax_hal::dtb::get_fdt().ok_or(IvshmemPciError::NoBootFdt)?;
+    let fdt = ax_plat::boot::get_fdt().ok_or(IvshmemPciError::NoBootFdt)?;
     let mut hosts = fdt.find_compatible(&["pci-host-ecam-generic"]);
     let node = hosts.next().ok_or(IvshmemPciError::InvalidPciHost)?;
     if hosts.next().is_some() {

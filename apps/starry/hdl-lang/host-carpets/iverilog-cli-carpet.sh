@@ -1,7 +1,7 @@
 #!/bin/sh
 # =============================================================================
 # iverilog-cli-carpet.sh  --  INDUSTRIAL-GRADE doc-grounded CLI/feature carpet
-# for Icarus Verilog (iverilog compiler + vvp runtime) for StarryOS #764 HDL.
+# for Icarus Verilog (iverilog compiler + vvp runtime) for Starry #764 HDL.
 #
 # Ground truth:
 #   * host `iverilog -h` (usage string) + `iverilog -V`
@@ -21,7 +21,7 @@
 # OK token printed on success with zero failures: IVERILOG_CLI_OK
 #
 # Portable: tool paths overridable via $IVERILOG / $VVP ; all fixtures live in a
-# temp workdir; no host abs paths in test logic (runs later on-target StarryOS).
+# temp workdir; no host abs paths in test logic (runs later on-target Starry).
 # =============================================================================
 
 IVERILOG="${IVERILOG:-iverilog}"

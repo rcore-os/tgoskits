@@ -1,7 +1,7 @@
 # Starry python-lang App — CPython 3.14 language-level carpet suite
 
 This app runs an industrial, carpet-coverage **CPython 3.14** language + standard
-library test suite inside StarryOS QEMU, across `x86_64 / aarch64 / riscv64 /
+library test suite inside Starry QEMU, across `x86_64 / aarch64 / riscv64 /
 loongarch64`. It validates the *language layer* (interpreter, syntax, data model,
 stdlib APIs, concurrency, the `python3` CLI) — not third-party/native packages
 (numpy/pyarrow/… are separate cases).
@@ -23,7 +23,7 @@ skip the managed-image ensure, so the overlay-provisioned 3.14 is what boots.
 ```text
 apps/starry/python-lang/
   prebuild.sh                  # install CPython 3.14 + stage modules (overlay)
-  build-<target>.toml          # StarryOS build config (4 targets)
+  build-<target>.toml          # Starry build config (4 targets)
   qemu-<arch>.toml             # QEMU run config (4 arches)
   python/
     run_all.py                 # aggregator: runs each module, prints TEST PASSED iff all pass
@@ -70,7 +70,7 @@ Success criterion: `run_all.py` prints `TEST PASSED` on its final line iff every
 module exits 0 (`success_regex = (?m)^TEST PASSED\s*$`); any module failure prints
 `TEST FAILED` (a `fail_regex`, so the run fails fast).
 
-> x86_64 boots only via OVMF/UEFI, which the StarryOS app-qemu path validates in
+> x86_64 boots only via OVMF/UEFI, which the Starry app-qemu path validates in
 > CI; the local app-qemu path (`-kernel`, no PVH note) cannot boot it, so x86_64
 > is validated through CI like the other prebuild apps. aarch64/riscv64/loongarch64
 > boot locally.

@@ -1,5 +1,5 @@
 #!/bin/sh
-# run-dnsmasq.sh - on-target gate for the StarryOS dnsmasq DNS/DHCP/TFTP carpet.
+# run-dnsmasq.sh - on-target gate for the Starry dnsmasq DNS/DHCP/TFTP carpet.
 #
 # Staged into the rootfs by prebuild.sh and run as the shell_check_steps command
 # (`/usr/bin/run-dnsmasq.sh`). The gate lives in a staged script, not inline in the
@@ -35,7 +35,7 @@
 #
 # Live DHCP address assignment is intentionally NOT attempted: dnsmasq's Linux DHCP server
 # opens an AF_PACKET/SOCK_RAW frame socket at init and a DHCP client (busybox udhcpc) sends
-# its DHCPDISCOVER the same way, and the StarryOS packet-socket path is an ARP-only stub - so
+# its DHCPDISCOVER the same way, and the Starry packet-socket path is an ARP-only stub - so
 # a real lease cannot round-trip on this kernel. The DHCP surface is therefore driven through
 # the real config parser (Section D); the boundary is documented in the README.
 set -u
@@ -309,7 +309,7 @@ kill "$FPID" "$UPID" 2>/dev/null; kill -9 "$FPID" "$UPID" 2>/dev/null; sleep 1
 ######################## SECTION D: DHCP CONFIG SURFACE ########################
 # Live address assignment needs a DHCP client (busybox udhcpc) that sends its DHCPDISCOVER
 # over an AF_PACKET frame socket, and dnsmasq's Linux DHCP server opens the same kind of
-# socket at init; the StarryOS packet-socket path is an ARP-only stub, so a real lease cannot
+# socket at init; the Starry packet-socket path is an ARP-only stub, so a real lease cannot
 # round-trip on this kernel (documented in the README). The DHCP server surface is instead
 # driven through dnsmasq's real config parser: every server-side spec is accepted and the
 # malformed ones rejected - the exact parse path dnsmasq runs before it ever binds a socket.

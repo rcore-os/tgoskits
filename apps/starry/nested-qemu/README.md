@@ -1,6 +1,6 @@
-# 在 x86_64 StarryOS 里启动 RISC-V、x86_64 或 AArch64 StarryOS
+# 在 x86_64 Starry 里启动 RISC-V、x86_64 或 AArch64 Starry
 
-外层 StarryOS 运行 QEMU。内层默认启动 RISC-V StarryOS，也可以选择 x86_64 或 AArch64 StarryOS。内层内核启动后，PID 1 做进程和文件读写测例，随后关机。外层检查串口输出和 QEMU 退出状态，确认本次测例确实执行完毕。RISC-V 场景可以直接运行，也可以让外层的 Codex CLI 执行命令并读回结果。
+外层 Starry 运行 QEMU。内层默认启动 RISC-V Starry，也可以选择 x86_64 或 AArch64 Starry。内层内核启动后，PID 1 做进程和文件读写测例，随后关机。外层检查串口输出和 QEMU 退出状态，确认本次测例确实执行完毕。RISC-V 场景可以直接运行，也可以让外层的 Codex CLI 执行命令并读回结果。
 
 ## 1. 启动方式
 
@@ -8,7 +8,7 @@
 
 ### 1.1 启动 RISC-V 内层客机
 
-默认场景需要 `riscv64-linux-musl-gcc` 和 `qemu-system-riscv64`。脚本通过 `cargo xtask starry build --arch riscv64 --preset qemu-riscv64 --smp 1` 编译内层内核，打包带有本次启动标识的 initramfs，再用 `cargo xtask starry app qemu` 启动外层。已有内层镜像时，可将 `NESTED_KERNEL` 设为 `starryos.bin` 的路径。
+默认场景需要 `riscv64-linux-musl-gcc` 和 `qemu-system-riscv64`。脚本通过 `cargo xtask starry build --arch riscv64 --preset qemu-riscv64 --smp 1` 编译内层内核，打包带有本次启动标识的 initramfs，再用 `cargo xtask starry app qemu` 启动外层。已有内层镜像时，可将 `NESTED_KERNEL` 设为 `starry.bin` 的路径。
 
 ```bash
 bash apps/starry/nested-qemu/run.sh --inner-arch riscv64
@@ -39,7 +39,7 @@ bash apps/starry/nested-qemu/run.sh --inner-arch x86_64
 bash apps/starry/nested-qemu/run.sh --inner-arch aarch64
 ```
 
-脚本使用 `qemu-aarch64` preset 构建单核 `starryos.bin`。已有镜像时，可用
+脚本使用 `qemu-aarch64` preset 构建单核 `starry.bin`。已有镜像时，可用
 `NESTED_KERNEL` 指定同一 preset 生成的 `.bin`。内层使用 `virt`、`cortex-a53`、
 单核 TCG 和 512 MiB 内存，直接加载内核和 initramfs。虚拟时钟按指令计数推进，
 以便在双层软件模拟下运行。内核通过 PL011

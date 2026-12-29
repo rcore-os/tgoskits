@@ -569,7 +569,7 @@ chk("kurtosis_fisher", abs(float(stats.kurtosis(np.array([1.0, 2.0, 3.0, 4.0, 5.
 chk("entropy_uniform", abs(float(stats.entropy([0.5, 0.5])) - math.log(2.0)) < 1e-12)  # == ln 2
 
 # HONEST-SKIP: scipy.datasets (ascent/face/electrocardiogram) requires a network fetch via
-# pooch to download the sample data; StarryOS has no network, so it is documented, not asserted.
+# pooch to download the sample data; Starry has no network, so it is documented, not asserted.
 
 print("SCIPY_RESULT ok=%d fail=%d" % (ok, fail))
 if fail == 0:

@@ -683,7 +683,7 @@ The first migration does not implement elevators, request merging, plugging,
 I/O priorities, hotplug, multipath, multiple NVMe namespaces, discard, write
 zeroes, or cross-hctx ordering other than the flush barrier.
 
-QEMU root disks directly attached to ArceOS, StarryOS, or the Axvisor host use
+QEMU root disks directly attached to ArceOS, Starry, or the Axvisor host use
 NVMe. Guest-device ABIs that do not use this host block runtime are separate.
 
 ## Validation Matrix
@@ -705,7 +705,7 @@ The required QEMU validation matrix covers:
 - x86_64 with 1, 2, 4, and 8 CPUs in MSI-X mode;
 - x86_64 with one advertised MSI-X vector to exercise INTx;
 - NVMe root filesystem read/write on aarch64, riscv64, and loongarch64;
-- ArceOS, StarryOS, and Axvisor-host root filesystem boot paths.
+- ArceOS, Starry, and Axvisor-host root filesystem boot paths.
 
 The x86 Axvisor VMX/SVM smoke cases keep `vm_configs` empty and perform file
 write, read-back, and removal through the Axvisor host shell. Guest block-device
@@ -830,7 +830,7 @@ Explicit, reusable x86_64 configurations exercise the full MSI-X SMP matrix:
 | 4 / 4 | 9,891,941 us / 0.40 MiB/s | 395,377 us / 10.11 MiB/s | checksum `2673868800`, passed |
 | 8 / 8 | 9,913,460 us / 0.40 MiB/s | 374,743 us / 10.67 MiB/s | checksum `2673868800`, passed |
 
-The post-rebase non-x86 StarryOS NVMe runs use the same five-round workload
+The post-rebase non-x86 Starry NVMe runs use the same five-round workload
 and checksum:
 
 | Architecture | Online CPUs / hctxs | IRQ mode | Write median | Read median | Result |
@@ -843,7 +843,7 @@ The RISC-V run booted on physical hart 3 and verified that the rebased CPU
 topology maps that boot hart to logical CPU 0 before the block runtime brings
 the remaining CPUs and submission channels online.
 
-The StarryOS x86_64 grouped mountinfo system case passed 42 checks and observed
+The Starry x86_64 grouped mountinfo system case passed 42 checks and observed
 `/dev/nvme0n1` as the root mount source. The ArceOS x86_64 `io_test` completed
 create, write, read-back, append, seek, metadata, directory, and cleanup
 operations on the axbuild-injected NVMe root filesystem. Axvisor host smoke
@@ -895,7 +895,7 @@ serialization through its single hctx.
 ### 2026-07-29 VisionFive2 execution record
 
 The VisionFive2 SD root filesystem was repaired from the board's default Linux
-environment before destructive testing. StarryOS then booted four CPUs from the
+environment before destructive testing. Starry then booted four CPUs from the
 same FDT, read `fifo-depth = 32` for both JH7110 controllers, selected the SD
 controller's one depth-one IDMAC hctx, mounted ext4 read/write, and completed
 the serial-inline matrix:

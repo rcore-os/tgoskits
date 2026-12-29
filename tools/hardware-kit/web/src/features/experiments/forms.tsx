@@ -14,7 +14,7 @@ export function useData(action: string, params: Data = {}) {
 }
 export const systems: Record<string, string> = {
   arceos: "ArceOS",
-  starry: "StarryOS",
+  starry: "Starry",
   axvisor: "Axvisor",
 };
 export function Line({ children }: { children: React.ReactNode }) {

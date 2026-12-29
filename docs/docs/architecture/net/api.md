@@ -231,13 +231,13 @@ pub fn remove_interface_ipv4(
 ) -> NetResult<()>;
 ```
 
-`set_interface_ipv4()` / `remove_interface_ipv4()` 是 StarryOS rtnetlink 使用的运行期控制入口。当前每个 Ethernet 接口最多保存一个 IPv4 地址：设置第二个地址返回 `AlreadyExists`，删除必须与现有地址和 prefix 完全一致。设置操作会移除该接口的 DHCP 状态、安装 connected route，但不会创建 default route 或 gateway；删除也会关闭该接口 DHCP 并移除它贡献的路由和 DHCP DNS。
+`set_interface_ipv4()` / `remove_interface_ipv4()` 是 Starry rtnetlink 使用的运行期控制入口。当前每个 Ethernet 接口最多保存一个 IPv4 地址：设置第二个地址返回 `AlreadyExists`，删除必须与现有地址和 prefix 完全一致。设置操作会移除该接口的 DHCP 状态、安装 connected route，但不会创建 default route 或 gateway；删除也会关闭该接口 DHCP 并移除它贡献的路由和 DHCP DNS。
 
-`NetDevStats` 按接口返回累计的 `rx/tx bytes`、`packets`、`errors` 和 `dropped`。Ethernet 的字节口径是“不含 FCS 的 L2 frame”，loopback 则按 IP packet 长度；统计快照由 `net/ax-net/src/router.rs` 的 `Router::net_dev_stats()` 汇总。
+`NetDevStats` 按接口返回累计的 `rx/tx bytes`、`packets`、`errors` 和 `dropped`。Ethernet 的字节口径是“不含 FCS 的 L2 frame”，loopback 则按 IP packet 长度；统计快照由 `components/net/ax-net/src/router.rs` 的 `Router::net_dev_stats()` 汇总。
 
 `NetQueueSnapshot` 按 poll group 返回队列运行状态，是 `NetQueueStats` 的对外视图；列表顺序当前是 group 建立顺序，不构成契约，定位 group 用身份而不是位置。每项由三部分组成：不可变身份 `NetQueueIdentity`（设备发现序索引、驱动分配的 `NetPollGroupId`、owner CPU）、该设备发布成的接口 `InterfaceId`，以及计数 `NetQueueStats`。发现序索引是 group 建立时设备在运行时输入列表中的位置，启动跳过设备后与接口发布序不同，仅用于定位运行时内部设备；接口归属看 `InterfaceId`，同一设备的所有 group 共享它；`group_id` 只在设备内唯一，识别一个 group 需要 `(discovery_order, group_id)` 并用。身份在 build 时固定，接口在 `init_network` 发布接口时绑定，且绑定先于运行时对外可达，因此公开入口只会看到空列表或已经绑定好接口的 group；运行时尚未发布（未配置网络或初始化未完成）时返回空列表。计数按各自原子量逐字段读出，**不保证是同一时刻的一致视图**，只用于诊断定位，不能据此推导跨字段不变量（例如 `irq_to_poll_remote_wake ≤ irq`）；`rx_drops` 是只增不减的累计值；同一批丢弃随后也由设备层折入接口 `rx_dropped`，两处统计的是同一批事件，不可相加。`/sys/kernel/debug/net_queue` 渲染同一份快照，是诊断视图而非 ABI。
 
-`InterfaceId` 是稳定接口 ID，同时作为 StarryOS/Linux ifindex 来源：
+`InterfaceId` 是稳定接口 ID，同时作为 Starry/Linux ifindex 来源：
 
 ```rust
 pub struct InterfaceId(u32);
@@ -305,7 +305,7 @@ pub fn publish_queue_poll_gate(enabled: bool);
 
 ### 3.3 路由快照
 
-路由查询将内部 `RouteTable` 的规则转换为稳定的 `RouteInfo`，其中 default route 与普通前缀路由共享 metric 和接口标识语义。该快照服务于 StarryOS route dump 和诊断展示，实际发包仍由 `Router::dispatch()` 在最新共享路由表上重新决策。
+路由查询将内部 `RouteTable` 的规则转换为稳定的 `RouteInfo`，其中 default route 与普通前缀路由共享 metric 和接口标识语义。该快照服务于 Starry route dump 和诊断展示，实际发包仍由 `Router::dispatch()` 在最新共享路由表上重新决策。
 
 ```rust
 pub fn default_routes() -> Vec<RouteInfo>;
@@ -411,7 +411,7 @@ bitflags! {
 }
 ```
 
-`CMsgPayload` 要求 `Clone` 能力，因而 Unix datagram/seqpacket 的 `MSG_PEEK` 可以复制辅助数据而不消费原消息。接收侧的内建 payload 包括 `IpCmsg::{Ipv4Ttl, Ipv4Tos, Ipv6TrafficClass}` 和 `SocketCmsg::{Credentials, Timestamp}`。`sender_credentials` 由 StarryOS 在实际发送点写入，避免 transport 伪造 pid/uid/gid。
+`CMsgPayload` 要求 `Clone` 能力，因而 Unix datagram/seqpacket 的 `MSG_PEEK` 可以复制辅助数据而不消费原消息。接收侧的内建 payload 包括 `IpCmsg::{Ipv4Ttl, Ipv4Tos, Ipv6TrafficClass}` 和 `SocketCmsg::{Credentials, Timestamp}`。`sender_credentials` 由 Starry 在实际发送点写入，避免 transport 伪造 pid/uid/gid。
 
 `Shutdown::{Read, Write, Both}` 表达 `shutdown(2)` 的半关闭方向。
 
@@ -587,10 +587,10 @@ pub struct TcpInfo {
 | `SendBuffer` / `ReceiveBuffer` | TCP/UDP/raw/Unix stream 等具体 backend | IP socket 返回固定 buffer 预算；`GeneralOptions` 只接受 set buffer TODO，不实际调整已分配缓冲区 |
 | `SendBufferForce` | 当前未实现 | 返回 `ENOPROTOOPT` |
 | `KeepAlive` | TCP | TCP backend 同步到 smoltcp keep-alive 配置；非 TCP backend 返回不支持 |
-| `SendTimeout` / `ReceiveTimeout` | `GeneralOptions` | 形成 `SocketWaitPolicy`；由 ArceOS/StarryOS 驱动 `poll_socket_io()` 时执行，`ax-net` 不解释用户信号或自行 park task |
+| `SendTimeout` / `ReceiveTimeout` | `GeneralOptions` | 形成 `SocketWaitPolicy`；由 ArceOS/Starry 驱动 `poll_socket_io()` 时执行，`ax-net` 不解释用户信号或自行 park task |
 | `PassCredentials` | Unix stream/datagram/seqpacket | 接收端启用时传递发送任务的真实 credentials |
 | `ReceiveTimestamp` | Unix datagram/seqpacket | 在消息入队时记录 wall-clock timestamp，并作为 `SocketCmsg::Timestamp` 返回 |
-| `PeerCredentials` | Unix stream/datagram/seqpacket | 返回 transport 保存的 `UnixCredentials`；StarryOS 还投影稳定进程身份到调用者 PID namespace |
+| `PeerCredentials` | Unix stream/datagram/seqpacket | 返回 transport 保存的 `UnixCredentials`；Starry 还投影稳定进程身份到调用者 PID namespace |
 | `SocketType` / `SocketProtocol` / `SocketDomain` | `GeneralOptions` | 由 socket 创建时写入，用于 `getsockopt()` 返回 Linux ABI 可见值 |
 | `BindToDevice` | `GeneralOptions` | 保存 `DeviceBinding`，影响 route lookup 和设备 waker 注册 |
 | `Priority` | `GeneralOptions` | 保存 `SO_PRIORITY`，只允许 `0..=6`；当前不影响 Router 或设备队列调度 |

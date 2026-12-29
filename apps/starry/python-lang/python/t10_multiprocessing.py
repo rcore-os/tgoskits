@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""multiprocessing + ProcessPoolExecutor — carpet coverage for StarryOS python-lang (#764)."""
+"""multiprocessing + ProcessPoolExecutor — carpet coverage for Starry python-lang (#764)."""
 import sys
 _ok = True
 def chk(name, cond, info=""):
@@ -10,7 +10,7 @@ def chk(name, cond, info=""):
 
 # ---------------------------------------------------------------------------
 # Why this file degrades gracefully instead of asserting hard:
-# StarryOS is a macro-kernel still growing its process surface. fork()/exec()
+# Starry is a macro-kernel still growing its process surface. fork()/exec()
 # of a fresh interpreter, anonymous shared memory (mmap MAP_SHARED), and POSIX
 # semaphores (sem_open) are exactly the syscalls multiprocessing leans on, and
 # any of them may be partial. The doc-driven CONTRACT is asserted on the HOST

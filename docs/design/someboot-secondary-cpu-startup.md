@@ -37,7 +37,7 @@ TGOSKits 不复制 Linux hotplug 状态机，也不照搬 Linux 的公开同步�
 
 ## 所有权与存储
 
-someboot 预留并映射逐处理器区域。主核进入平台后，somehal 调用 `ax_percpu::initialize_layout()`，在逐处理器区域中构造 `CpuBootSync`，然后发布区域数量和启动记录。内核主级页表就绪后，`somehal::post_paging()` 补齐次核页表根并清理记录缓存。`start_secondary_cpu()` 通过 `POST_PAGING` 确认启动记录已经完成发布。[平台初始化](../../platforms/somehal/src/lib.rs) · [次核启动接口](../../platforms/somehal/src/power.rs)
+someboot 预留并映射逐处理器区域。主核进入平台后，somehal 调用 `ax_percpu::initialize_layout()`，在逐处理器区域中构造 `CpuBootSync`，然后发布区域数量和启动记录。内核主级页表就绪后，`somehal::post_paging()` 补齐次核页表根并清理记录缓存。`start_secondary_cpu()` 通过 `POST_PAGING` 确认启动记录已经完成发布。[平台初始化](../../platforms/common/somehal/src/lib.rs) · [次核启动接口](../../platforms/common/somehal/src/power.rs)
 
 `CpuBootSync` 不放进 `PerCpuMeta`。后者由 trampoline 和架构入口按值读取，发布后只包含 stack、hardware ID、logical index、entry 和 page-table 地址。将原子状态塞进该结构会把不可变启动 ABI 与运行时可变同步混在一起。
 

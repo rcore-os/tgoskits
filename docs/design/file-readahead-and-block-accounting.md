@@ -36,7 +36,7 @@
 
 ### 2.2 用户态呈现
 
-StarryOS 的 `render_diskstats()` 将根块设备快照按 Linux 字段顺序输出，时间转换为毫秒，合并与 discard 字段保持零，因为当前路径没有相应操作计数。时间覆盖本内核准入到终结的延迟，不能称为纯介质服务时间。忙碌时间按单调时钟统计区间并集，Linux 使用 jiffies 更新 `io_ticks`；两者不承诺逐位相同。统计边界参照 [Linux v7.1 blk-mq.c](https://github.com/torvalds/linux/blob/v7.1/block/blk-mq.c)、[blk-flush.c](https://github.com/torvalds/linux/blob/v7.1/block/blk-flush.c) 和 [genhd.c](https://github.com/torvalds/linux/blob/v7.1/block/genhd.c)。
+Starry 的 `render_diskstats()` 将根块设备快照按 Linux 字段顺序输出，时间转换为毫秒，合并与 discard 字段保持零，因为当前路径没有相应操作计数。时间覆盖本内核准入到终结的延迟，不能称为纯介质服务时间。忙碌时间按单调时钟统计区间并集，Linux 使用 jiffies 更新 `io_ticks`；两者不承诺逐位相同。统计边界参照 [Linux v7.1 blk-mq.c](https://github.com/torvalds/linux/blob/v7.1/block/blk-mq.c)、[blk-flush.c](https://github.com/torvalds/linux/blob/v7.1/block/blk-flush.c) 和 [genhd.c](https://github.com/torvalds/linux/blob/v7.1/block/genhd.c)。
 
 `root_block_stats()` 在根不是块设备（如内存根）、根设备记录尚不可用或其 `Weak<DeviceRef>` 无法升级时返回 `None`；`render_diskstats()` 随之返回空字符串，因此成功读取 `/proc/diskstats` 会得到零行。空结果表示当前没有可导出的根块设备快照，不能据此推断 I/O 活动为零、系统没有磁盘或读取失败；读取失败仍由打开和读取操作的错误返回判断。该接口不枚举其他磁盘，也不补造全零的 `blk0` 行。
 

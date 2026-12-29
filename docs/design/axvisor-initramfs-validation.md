@@ -35,7 +35,7 @@
 
 Clippy 命令同时请求过 `--package axvisor`，现有通用入口明确跳过该软件包，因为需要专用目标及构建配置；没有把这项跳过写成通过。Axvisor 本身由实际目标构建、AArch64 内核测试及 SVM/HTTP 系统测试验证。
 
-CI 规划器检查使用 `uv run --python 3.13 --no-project python3 -m unittest discover -s scripts/test -p 'test_ci_*.py'`。`.github/ci/checks/axvisor.toml` 中仅保留一个 SVM `kvm-amd` 作业，`cache_key = ""`、`timeout_minutes = 120`，用一条命令选择六个用例；规划出的 self-hosted AMD/KVM 作业与该登记一致。
+CI 规划器检查使用 `uv run --python 3.13 --no-project python3 -m unittest discover -s tools/ci -p 'test_ci_*.py'`。`.github/ci/checks/axvisor.toml` 中仅保留一个 SVM `kvm-amd` 作业，`cache_key = ""`、`timeout_minutes = 120`，用一条命令选择六个用例；规划出的 self-hosted AMD/KVM 作业与该登记一致。
 
 ### 2.2 确定性回归
 
@@ -50,9 +50,9 @@ CI 规划器检查使用 `uv run --python 3.13 --no-project python3 -m unittest 
 | 没有块驱动时继承 root 参数不切根 | `/tmp/axvisor-no-driver-red.log` | `/tmp/axvisor-dev2-no-driver.log`：85 通过、0 失败，`AXTEST_SUITE_OK` |
 | 不存在的显式根返回错误，保持当前根 | `/tmp/axvisor-root-prepare-red.log` | `missing_requested_root_returns_an_error_without_publishing`，最终标准库结果 |
 
-`pivot_detaches_old_root_and_defers_pages_until_last_open_reference` 在关闭文件后确认 MemoryFs owner 已释放，只有映射页 pin 继续持有一页；关闭最后 pin 后分配与释放计数完全相等。测试名称及实现位于 `fs/ax-fs-ng/src/fs/memory.rs`。
+`pivot_detaches_old_root_and_defers_pages_until_last_open_reference` 在关闭文件后确认 MemoryFs owner 已释放，只有映射页 pin 继续持有一页；关闭最后 pin 后分配与释放计数完全相等。测试名称及实现位于 `components/fs/ax-fs-ng/src/fs/memory.rs`。
 
-资源替换通过 `directory_install_replaces_recovers_and_preserves_on_validation_failure` 和 `failed_publication_flush_restores_the_installed_directory` 验证旧独有文件删除、缺失源保留、空包清理、遗留备份恢复、容量不足、只读拒绝及发布刷盘失败回滚。`fs/ax-fs-ng/src/fs/ext4/rsext4/fs.rs` 使用真实 Ext4 后端和 64 MiB 内存块设备验证 `EXCHANGE`，并确认已打开旧文件仍可读取。备份算法故障注入使用真实 MemoryFs 后端；没有模拟物理 FAT 断电。
+资源替换通过 `directory_install_replaces_recovers_and_preserves_on_validation_failure` 和 `failed_publication_flush_restores_the_installed_directory` 验证旧独有文件删除、缺失源保留、空包清理、遗留备份恢复、容量不足、只读拒绝及发布刷盘失败回滚。`components/fs/ax-fs-ng/src/fs/ext4/rsext4/fs.rs` 使用真实 Ext4 后端和 64 MiB 内存块设备验证 `EXCHANGE`，并确认已打开旧文件仍可读取。备份算法故障注入使用真实 MemoryFs 后端；没有模拟物理 FAT 断电。
 
 ## 3. 运行时验收
 
@@ -78,15 +78,15 @@ CI 规划器检查使用 `uv run --python 3.13 --no-project python3 -m unittest 
 
 ```bash
 cargo xtask ktest qemu -p axvisor --test axtest --arch aarch64 \
-  --config os/axvisor/tests/build-memory-root-aarch64.toml \
-  --qemu-config os/axvisor/tests/qemu-memory-root-aarch64.toml
+  --config kernels/axvisor/tests/build-memory-root-aarch64.toml \
+  --qemu-config kernels/axvisor/tests/qemu-memory-root-aarch64.toml
 ```
 
 Axvisor HTTP 日志分别记录切根后 `releasing decoded ramfs filesystem (53532221 file bytes)`；客户机重建使用已经安装的配置与镜像。SVM Smoke 同时检查宿主 NVMe 读写和双 VM 可写磁盘隔离。内核测试工具会自动接测试盘，因此无驱动用例证明驱动不可用的分支；SVM direct ACPI 使用编入 NVMe 驱动但未接宿主盘、继承 `root=/dev/nvme0n1 rw` 的配置，证明无宿主设备分支。
 
 ### 3.2 SVM 单次构建
 
-以下是合批前六项独立启动的历史验收；原direct-acpi构建路径已撤销，当前布局为`test-suit/axvisor/qemu/x86_64/svm/{smoke,functional}`。历史六项共用一个构建配置，每项独立准备宿主归档，以下旧选择命令仅记录当时执行，当前入口见[test-suit说明](../../test-suit/axvisor/qemu/README.md)。日志 `/tmp/axvisor-dev2-svm.log` 中只有一次 Axvisor 构建开始和一次 `Compiling axvisor`，六次启动的内核 SHA-256 全部为 `c30ab4772de7db35a10cd09811ef22ede88391331a08f635c0e7cf3688e46fb8`。
+以下是合批前六项独立启动的历史验收；原direct-acpi构建路径已撤销，当前布局为`tests/system/axvisor/qemu/x86_64/svm/{smoke,functional}`。历史六项共用一个构建配置，每项独立准备宿主归档，以下旧选择命令仅记录当时执行，当前入口见[test-suit说明](../../tests/system/axvisor/qemu/README.md)。日志 `/tmp/axvisor-dev2-svm.log` 中只有一次 Axvisor 构建开始和一次 `Compiling axvisor`，六次启动的内核 SHA-256 全部为 `c30ab4772de7db35a10cd09811ef22ede88391331a08f635c0e7cf3688e46fb8`。
 
 ```bash
 cargo xtask axvisor test qemu --arch x86_64 \
@@ -115,7 +115,7 @@ cargo xtask axvisor test qemu --arch x86_64 \
 
 对照只评价本次根切换、命名空间及旧文件生命周期涉及的行为。编号顺序为 AArch64 / RISC-V 64 / LoongArch 64 / x86_64；实际 Starry 系统回归在 AArch64 执行，其他架构运行兼容性无法确认。表中“正确”限定于测试列明确的场景，未宣称完整参数、权限与所有错误顺序兼容。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | mount(物理 Ext4) / 40/40/40/165 | [v7.1 `8cd9520d35a6`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L4363) | 管理员挂载块设备后，目标路径访问该文件系统 | sys_mount → mount_ext4 → new_filesystem_from_handle → Location::mount_with_source；任务 namespace | 正确 | host-initramfs-switch-root：NVMe Ext4 实际挂载并读取磁盘文件 |
 | mount(物理 Ext4, MS_RDONLY) / 40/40/40/165 | [v7.1 `8cd9520d35a6`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L4363) | 只读设备或挂载限制禁止写入 | sys_mount → mount_ext4 → Mountpoint::set_readonly；native filesystem | 无法确认 | 未运行 Starry 物理只读挂载回归 |
@@ -174,7 +174,7 @@ ROC 固件的 `CONFIG_FIT_IMAGE_POST_PROCESS` 要求 ramdisk 带 `load` 属性�
 
 磁盘根使用 Linux 设备号后，`From<Kstat> for statx` 转换先正确解码设备号，末尾又覆盖主次号。LoongArch musl 用 `statx` 实现 `stat()`，因此根目录 `st_dev` 与块节点 `st_rdev` 不一致。删除重复赋值，并增强现有 `syscall-test-rdev-nvme`，直接调用系统调用比较主次号。LoongArch 同一用例修复前失败、修复后 1/1 通过；x86_64 同一用例也 1/1 通过。原始设备 read 的 `EIO` 判定继续通过。变基后的 `cargo xtask clippy --package starry-kernel --jobs 4` 共 80 项检查全部通过。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | statx(设备号) / LoongArch 291、x86_64 332 | [v7.1 `8cd9520d35a6`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/stat.c#L729) | 根文件系统设备号拆成主次号，与对应块节点的 rdev 一致 | sys_statx → resolve_at → ResolveAtResult::stat → Location::metadata → metadata_to_kstat → From<Kstat> for statx → write_statx；任务 FsContext 与挂载元数据 | 正确 | 两架构 `qemu/system/syscall-test-rdev-nvme` 均 1/1，通过原始 statx 与 libc stat 验证根设备关系；LoongArch 同一用例修复前失败 |
 | statx(设备号) / AArch64 291、RISC-V 291 | [v7.1 `8cd9520d35a6`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/stat.c#L729) | 根文件系统设备号拆成主次号，与对应块节点的 rdev 一致 | sys_statx → resolve_at → ResolveAtResult::stat → Location::metadata → metadata_to_kstat → From<Kstat> for statx → write_statx；任务 FsContext 与挂载元数据 | 正确 | `e24f520188` CI 的两架构 `test-rdev-nvme` 均实际执行，原始 statx 与 libc stat 的设备号断言通过；各 10 通过、0 失败 |
@@ -201,7 +201,7 @@ ASUS 原作业在加载器串口尚未完成身份绑定时由服务端于 60 �
 
 该提交的 SVM 六用例 6/6，日志只有一次 `Compiling axvisor`，六次内核 SHA-256 均为 `403e08351837f90683e98e148258f5880037be369bb512ef36974ee19a4c1008`，各归档哈希不同。Starry 四架构的 NVMe 设备号、普通 pivot_root 与命名空间隔离均实际执行；AArch64 的纯内存根、内核磁盘回退和用户态切根均通过。HTTP 控制面在切根及旧 ramfs 释放后删除、重建并启动 VM。
 
-最终核对时 `dev` 合并了性能目录迁移 #2504，本分支再次变基到 `134cb196e25603097d373659062d9449d81f70a2`。原 `ivc-benchmark`、`task-switch-overhead` 与 `vcpu-perf` 改动迁移到 `benchmarks/axvisor`，保持归档输入、文件加载和文件系统 shell 语义；性能资源说明移到对应基准文档。变基后 CI 规划、路由与报告测试共 139 项全部通过，axbuild 定向 Clippy 1/1。`cargo xtask test --since aac162847b` 选中的 16 个软件包全部通过，axbuild 437 项测试；日志分别为 `/tmp/pr2567-ci-tests-rebase-134c-before.log`、`/tmp/pr2567-axbuild-clippy-rebase-134c.log` 和 `/tmp/pr2567-std-rebase-134c.log`。
+最终核对时 `dev` 合并了性能目录迁移 #2504，本分支再次变基到 `134cb196e25603097d373659062d9449d81f70a2`。原 `ivc-benchmark`、`task-switch-overhead` 与 `vcpu-perf` 改动迁移到 `tests/benchmarks/axvisor`，保持归档输入、文件加载和文件系统 shell 语义；性能资源说明移到对应基准文档。变基后 CI 规划、路由与报告测试共 139 项全部通过，axbuild 定向 Clippy 1/1。`cargo xtask test --since aac162847b` 选中的 16 个软件包全部通过，axbuild 437 项测试；日志分别为 `/tmp/pr2567-ci-tests-rebase-134c-before.log`、`/tmp/pr2567-axbuild-clippy-rebase-134c.log` 和 `/tmp/pr2567-std-rebase-134c.log`。
 
 同一 SVM 命令再次通过六个用例，同时覆盖重复参数与逗号列表。日志 `/tmp/pr2567-svm-rebase-134c.log` 只有一次 `Compiling axvisor`，六次启动的内核 SHA-256 均为 `61e011981a89c4f961badc4ff3f19b37c0b3dad79da93f172f407d94ca254325`，宿主归档分别对应各用例。以上本地结果覆盖性能目录迁移后的源码；随后纳入 `dev` 文档更新 `67268da829fa2c5b36eb5ef7795f84103d24b55e`，没有改变构建或运行代码。上述完整 CI 结果属于 `e05d31a7cd`，后续提交的 CI 需分别核对。
 
@@ -236,9 +236,9 @@ ASUS 原作业在加载器串口尚未完成身份绑定时由服务端于 60 �
 
 `cargo xtask clippy --package starry-kernel` 四架构共 80 项检查全部通过。格式化及差异检查通过。
 
-本轮没有修改 StarryOS 系统调用或 procfs 的生产行为，下表记录新增系统回归直接证明的读取语义；其他读取入口不能由该测试推定兼容。
+本轮没有修改 Starry 系统调用或 procfs 的生产行为，下表记录新增系统回归直接证明的读取语义；其他读取入口不能由该测试推定兼容。
 
-| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | StarryOS 入口与调用链 | 实现结论 | 测试与证据 |
+| 系统调用/编号 | Linux 基准与稳定链接 | Linux 可观察语义 | Starry 入口与调用链 | 实现结论 | 测试与证据 |
 | --- | --- | --- | --- | --- | --- |
 | read/AArch64:63 | [Linux v6.12](https://github.com/torvalds/linux/blob/v6.12/fs/proc_namespace.c#L94-L179)、[`seq_path_root`](https://github.com/torvalds/linux/blob/v6.12/fs/seq_file.c#L480-L504) | 读取 mounts、mountinfo 时隐藏进程根之外的挂载；可达挂载只按根内路径显示 | sys_read → get_file_like → MountTableFile::read → File::read → VFS File::read → SimpleFile::read_at → procfs 生成器 → render_mountinfo/render_mounts → FsContext::root_dir；根和挂载命名空间由任务的 FS_CONTEXT 引用 | 正确 | 增强 test-mount-bind；错误回退时 14 个根条目并失败，恢复后 AArch64 同一 QEMU 入口 1/1 通过 |
 | read/x86_64:0、RISC-V:63、LoongArch:63 | 同上固定 Linux 源码 | 同上根内可见性要求 | 同一共享实现与 FS_CONTEXT 所有权 | 无法确认 | 本轮未在这些架构执行新增判定，需当前提交的对应 system 持续集成结果 |

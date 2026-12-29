@@ -1,6 +1,6 @@
 <h1 align="center">TGOSKits</h1>
 
-<p align="center">A Rust workspace for ArceOS, StarryOS and Axvisor</p>
+<p align="center">A Rust workspace for ArceOS, Starry and Axvisor</p>
 
 <div align="center">
 
@@ -15,7 +15,7 @@ English | [中文](README_CN.md) · [Website](https://rcore-os.cn/tgoskits/) · 
 
 ## 1. Quick start
 
-Boot StarryOS in QEMU and explore its interactive shell. No board is required. Clone the repository on a Linux development machine, or open the root of an existing checkout.
+Boot Starry in QEMU and explore its interactive shell. No board is required. Clone the repository on a Linux development machine, or open the root of an existing checkout.
 
 ```bash
 git clone https://github.com/rcore-os/tgoskits.git
@@ -27,16 +27,16 @@ cd tgoskits
 Open the repository in a coding assistant that supports project skills. The [Studio skill](.agents/skills/studio/SKILL.md) is included. **Send this line in chat.**
 
 ```text
-$studio Run StarryOS
+$studio Run Starry
 ```
 
-The assistant prepares an experiment and boots StarryOS. If asked, specify your browser’s operating system, shell and SSH destination. Paste the returned command into **a terminal on the computer running your browser**. Open the active experiment on the Studio overview. When you see `root@starry:~#`, select **Take control** (接管输入). Refreshing or closing the page leaves the guest running. Select **Stop** (停止) to end the session.
+The assistant prepares an experiment and boots Starry. If asked, specify your browser’s operating system, shell and SSH destination. Paste the returned command into **a terminal on the computer running your browser**. Open the active experiment on the Studio overview. When you see `root@starry:~#`, select **Take control** (接管输入). Refreshing or closing the page leaves the guest running. Select **Stop** (停止) to end the session.
 
-To prepare an experiment without starting QEMU, ask `$studio Configure StarryOS`. Select **Run** in Experiments when ready. You can also request a development task such as `$studio Develop an RK3588 Ethernet driver`. See the [Studio quick start](https://rcore-os.cn/tgoskits/agent) and [connection guide](tools/hardware-kit/README.md).
+To prepare an experiment without starting QEMU, ask `$studio Configure Starry`. Select **Run** in Experiments when ready. You can also request a development task such as `$studio Develop an RK3588 Ethernet driver`. See the [Studio quick start](https://rcore-os.cn/tgoskits/agent) and [connection guide](tools/hardware-kit/README.md).
 
 ### 1.2 Run in a terminal
 
-With the [toolchain and x86_64 QEMU](https://rcore-os.cn/tgoskits/docs/quickstart/overview) installed, run these commands from the repository root. The first updates the workspace’s default build configuration. The second boots StarryOS into its shell.
+With the [toolchain and x86_64 QEMU](https://rcore-os.cn/tgoskits/docs/quickstart/overview) installed, run these commands from the repository root. The first updates the workspace’s default build configuration. The second boots Starry into its shell.
 
 ```bash
 cargo xtask starry defconfig qemu-x86_64
@@ -47,7 +47,7 @@ To run the automated Rust Hello World test, use `cargo xtask starry app qemu -t 
 
 ## 2. Development environment
 
-ArceOS, StarryOS and Axvisor share the `cargo xtask` commands for builds, QEMU runs and tests. The first Studio installation also requires Python 3, Node.js (24 recommended) and npm.
+ArceOS, Starry and Axvisor share the `cargo xtask` commands for builds, QEMU runs and tests. The first Studio installation also requires Python 3, Node.js (24 recommended) and npm.
 
 ### 2.1 Environment Setup
 
@@ -90,7 +90,7 @@ Run the following commands from the repository root to boot each system on AArch
 # ArceOS: run the default Hello World
 cargo xtask arceos qemu --arch aarch64
 
-# StarryOS: prepare rootfs before the first run
+# Starry: prepare rootfs before the first run
 cargo xtask starry rootfs --arch aarch64
 cargo xtask starry qemu --arch aarch64
 
@@ -102,33 +102,29 @@ For an interactive ArceOS shell, pass `--package arceos-shell`. For more systems
 
 ## 3. Repository
 
-TGOSKits brings multiple standalone subprojects into the root repository through Git Subtree and provides unified entry points for building, running, testing, and documentation. The directories group code by system, component and tool.
+TGOSKits is a monorepo organized by responsibility. Start with the [dynamic platform](platforms/axplat-dyn/) to port a board. Each binary selects a kernel library and provides its hardware capabilities. Follow the [Starry entry point](platforms/axplat-dyn/bin/starry/src/main.rs) into the [kernel library](kernels/starry/src/lib.rs).
 
 ```text
 tgoskits/
-├── apps/                      # ArceOS and StarryOS application packages
-├── benchmarks/                # benchmark suites and reports
-├── bootloader/                # UEFI and platform bootloaders
-├── components/                # reusable component crates
-├── container/                 # CI and development container images
-├── drivers/                   # reusable drivers and driver subsystems
-├── fs/                        # filesystem crates
-├── memory/                    # memory-management crates
-├── net/                       # networking crates
-├── os/
-│   ├── arceos/                # ArceOS modular kernel
-│   ├── StarryOS/              # StarryOS Linux-compatible OS
-│   └── axvisor/               # Axvisor Type-I Hypervisor
-├── platforms/                 # platform and board support crates
-├── test-suit/                 # system-level test cases
-├── tools/                     # repository and development tools
-├── virtualization/            # virtualization support crates
-├── xtask/                     # unified root command entry
-├── scripts/                   # repository maintenance, test, and sync scripts
-└── docs/                      # Docusaurus documentation site
+├── platforms/
+│   ├── axplat-dyn/
+│   │   ├── src/
+│   │   ├── bin/{arceos,starry,axvisor}/src/main.rs
+│   │   ├── boards/
+│   │   └── adapters/arceos-c/
+│   ├── static-virt/
+│   └── common/
+├── kernels/{arceos,starry,axvisor}/src/lib.rs
+├── components/{platform,arch,runtime,memory,fs,net,virtualization,...}/
+├── drivers/
+├── boot/
+├── apps/
+├── tests/{system,contracts,benchmarks,fixtures}/
+├── tools/{xtask,axbuild,targets,ci,hardware-kit,...}/
+└── docs/
 ```
 
-For subtree synchronization, component layering, and development conventions, see [repository structure and collaboration](https://rcore-os.cn/tgoskits/docs/contributing/repo) and the [architecture overview](https://rcore-os.cn/tgoskits/docs/architecture/overview).
+See [repository structure](docs/docs/contributing/repo.md) and [component origins](docs/design/component-origins.md).
 
 ## 4. Contributing
 
@@ -143,4 +139,4 @@ See the [contribution guide](./docs/community/contributing.md) for reporting iss
 
 ## 5. License
 
-TGOSKits as a whole is licensed under [Apache-2.0](./LICENSE). Some subtree components may include their own license files; if there is any difference, use the license file in the component directory as the source of truth.
+TGOSKits as a whole is licensed under [Apache-2.0](./LICENSE). Some components may include their own license files; if there is any difference, use the license file in the component directory as the source of truth.

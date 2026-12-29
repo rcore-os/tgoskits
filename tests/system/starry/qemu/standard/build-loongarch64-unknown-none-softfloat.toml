@@ -1,0 +1,12 @@
+target = "loongarch64-unknown-none-softfloat"
+log = "Warn"
+features = [
+  "graphics",
+  "ax-driver/nvme",
+  "ax-driver/virtio-net",
+  "ax-driver/virtio-gpu",
+  "ax-driver/virtio-input",
+  "ax-driver/virtio-socket",
+  "tls",
+]
+max_cpu_num = 4
