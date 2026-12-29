@@ -470,6 +470,26 @@ static void child_namespace(int use_clone3, int orig, int inherited, uint64_t or
     close_fd(before);
 }
 
+static void check_snmp(unsigned received, unsigned sent, unsigned opens)
+{
+    FILE *f = fopen("/proc/net/snmp", "r");
+    CHECK(f);
+    char line[512];
+    unsigned long long in, out, active, passive;
+    int tcp = 0, udp = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "Udp: %llu %*u %*u %llu", &in, &out) == 2) {
+            CHECK(in == received && out == sent);
+            udp++;
+        }
+        if (sscanf(line, "Tcp: %*u %*u %*u %*d %llu %llu", &active, &passive) == 2) {
+            CHECK(active == opens && passive == opens);
+            tcp++;
+        }
+    }
+    CHECK(!ferror(f) && tcp == 1 && udp == 1 && fclose(f) == 0);
+}
+
 static void shutdown_and_drain(void)
 {
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -572,13 +592,20 @@ int main(void)
     CHECK(setsockopt(client, IPPROTO_IP, IP_MTU_DISCOVER, &discover, sizeof(discover)) == 0);
     char too_large[1400 - 20 - 8 + 1] = {0};
     CHECK(send(client, too_large, sizeof(too_large), 0) == -1 && errno == EMSGSIZE);
+    check_snmp(0, 0, 0);
     CHECK(send(client, "abcd", 4, 0) == 4);
     ready(server);
     char buf[8] = {0};
     CHECK(recv(server, buf, 2, MSG_PEEK | MSG_TRUNC) == 4 && !memcmp(buf, "ab", 2));
     CHECK(recv(old, buf, sizeof(buf), 0) == -1 && errno == EAGAIN);
+    check_snmp(0, 1, 0);
     stream(AF_INET);
     stream(AF_INET6);
+    check_snmp(0, 1, 2);
+    CHECK(recv(server, buf, sizeof(buf), 0) == 4 && !memcmp(buf, "abcd", 4));
+    check_snmp(1, 1, 2);
+    CHECK(send(client, "tail", 4, 0) == 4);
+    ready(server);
     concurrent_streams();
     shutdown_and_drain();
     connected_datagrams();
@@ -587,7 +614,7 @@ int main(void)
     ipv6_control();
     CHECK(setns(orig, CLONE_NEWNET) == 0);
     CHECK(net_cookie(old) == original && net_cookie(server) != original);
-    CHECK(recv(server, buf, sizeof(buf), 0) == 4 && !memcmp(buf, "abcd", 4));
+    CHECK(recv(server, buf, sizeof(buf), 0) == 4 && !memcmp(buf, "tail", 4));
     CHECK(send(client, "", 0, 0) == 0);
     ready(server);
     CHECK(recv(server, buf, sizeof(buf), 0) == 0);

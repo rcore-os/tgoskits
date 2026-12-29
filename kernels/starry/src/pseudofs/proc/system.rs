@@ -343,9 +343,8 @@ fn render_proc_net_dev_from_stats(stats: &[ax_net_runtime::NetDevStats]) -> Stri
     buf
 }
 
-pub(super) fn render_proc_net_snmp(_network: &NetNamespaceView) -> String {
-    // The runtime has no per-protocol cumulative counters yet.
-    // The fields below preserve the existing proc ABI.
+pub(super) fn render_proc_net_snmp(network: &NetNamespaceView) -> String {
+    let stats = network.runtime().snmp_stats();
     // TCP header/data layout matches Linux snmp4_tcp_list (net/ipv4/proc.c).
     // UDP header/data layout matches Linux snmp4_udp_list including the
     // MemErrors field added in Linux 4.2.
@@ -356,15 +355,42 @@ pub(super) fn render_proc_net_snmp(_network: &NetNamespaceView) -> String {
          EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors"
     )
     .expect("write to String cannot fail");
-    writeln!(buf, "Tcp: 1 200 120000 -1 0 0 0 0 0 0 0 0 0 0 0")
-        .expect("write to String cannot fail");
+    writeln!(
+        buf,
+        "Tcp: 1 200 120000 -1 {} {} {} {} {} {} {} {} {} {} {}",
+        stats.tcp_active_opens,
+        stats.tcp_passive_opens,
+        stats.tcp_attempt_fails,
+        stats.tcp_estab_resets,
+        stats.tcp_curr_estab,
+        stats.tcp_in_segs,
+        stats.tcp_out_segs,
+        stats.tcp_retrans_segs,
+        stats.tcp_in_errs,
+        stats.tcp_out_rsts,
+        stats.tcp_in_csum_errors,
+    )
+    .expect("write to String cannot fail");
     writeln!(
         buf,
         "Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors \
          IgnoredMulti MemErrors"
     )
     .expect("write to String cannot fail");
-    writeln!(buf, "Udp: 0 0 0 0 0 0 0 0 0").expect("write to String cannot fail");
+    writeln!(
+        buf,
+        "Udp: {} {} {} {} {} {} {} {} {}",
+        stats.udp_in_datagrams,
+        stats.udp_no_ports,
+        stats.udp_in_errors,
+        stats.udp_out_datagrams,
+        stats.udp_rcvbuf_errors,
+        stats.udp_sndbuf_errors,
+        stats.udp_in_csum_errors,
+        stats.udp_ignored_multi,
+        stats.udp_mem_errors,
+    )
+    .expect("write to String cannot fail");
     buf
 }
 

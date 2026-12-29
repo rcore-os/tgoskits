@@ -33,9 +33,9 @@ sidebar_label: "测试与限制"
 | `linux-bind-timewait` | Linux v7.4 本地地址进入 TIME_WAIT 后的再次绑定 |
 | `linux-bind-wildcard` | Linux v7.4 双栈通配地址和具体地址的绑定冲突 |
 | `liburing-buf-ring-put` | liburing 2.15 的内核分配缓冲区环，注销后旧映射仍可访问 |
-| `host-network` | 用 clone、clone3 和 unshare 创建网络空间，按 pidfd 或空间描述符加入。另查 accept4 标志、对端地址、批量发送部分完成、并发流连接、关闭、凭据、描述符传递、扩展错误及 IPv6 控制消息 |
-| `link-control` | TUN/TAP、路由、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限及 ARP 回包 |
-| `uring-network` | 多次接收与接受连接、缓冲区选择、移除及耗尽、超时、取消、映射和完成队列溢出 |
+| `host-network` | 用 clone、clone3 和 unshare 创建网络空间，按 pidfd 或空间描述符加入。另查 accept4 标志、对端地址、批量发送部分完成、分片收发计数、并发流连接、关闭、凭据、描述符传递、扩展错误及 IPv6 控制消息 |
+| `link-control` | TUN/TAP、路由、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限、ARP 回包、父子进程的设备和邻居视图 |
+| `uring-network` | 多次接收与接受连接、缓冲区选择、移除及耗尽、超时、取消、映射、完成队列溢出和队列满时同时到达的尾数据与 EOF |
 
 这些用例只覆盖各自的断言。RTL8125B 的中断分布、真实 DMA 回收和物理链路上的卸载效果仍需在对应设备上验证。
 
@@ -62,7 +62,7 @@ sidebar_label: "测试与限制"
 | `tun-tap-abi` | `link-control` 检查模板命名、重复描述符、持久化重连、MTU 和三层发包，另用 TAP 收发二层帧。并发附加竞争和全部权限组合尚未逐项复现 |
 | `netlink-getaddr`、`netlink-getlink`、`netlink-ack-padding` | `link-control` 检查多段枚举、对齐、原请求长度、设备和地址变更 |
 | `bugfix-recvmmsg-netlink-packet` | `link-control` 检查坏向量、跨页复制、批次次序、非阻塞及首条等待 |
-| `c-regression-test-netlink-genl`、`c-regression-test-netlink-rtnetlink`、`c-regression-test-netlink-uevent` | `link-control` 检查控制族枚举、端口与订阅、凭据、路由操作及网络空间归属 |
+| `c-regression-test-netlink-genl`、`c-regression-test-netlink-rtnetlink`、`c-regression-test-netlink-uevent` | `link-control` 检查控制族枚举、端口与订阅、凭据、路由操作、网络空间归属和跨 unshare 的 proc 文件引用 |
 | `c-regression-test-icmp-ping-socket`、`packet-arping`、`proc-net-arp` | `link-control` 检查 Ping 数据报、ARP 对端地址、报文及邻居表的出现与清理 |
 | `net-queue` | 调试文件单元测试检查列布局。下述板测按接口对照 ethtool 通道数、接收环数、队列及最近中断和轮询的 CPU |
 | `net-events` | Starry 跟踪事件需要独立控制全局开关。上游网络自测不覆盖这些事件，队列计数也不能证明启停语义 |
