@@ -388,11 +388,11 @@ pub fn open_readonly_volume(
 }
 
 #[cfg(all(feature = "vfs", feature = "native-block"))]
-fn resolve_selected_volume<'a>(
-    selected: &'a DiscoveredDisk,
+fn resolve_selected_volume(
+    selected: &DiscoveredDisk,
     selected_partition: Option<usize>,
 ) -> axfs_ng_vfs::VfsResult<(
-    Option<&'a DetectedPartition>,
+    Option<&DetectedPartition>,
     BlockFilesystemType,
     ax_block::VolumeDescriptor,
 )> {

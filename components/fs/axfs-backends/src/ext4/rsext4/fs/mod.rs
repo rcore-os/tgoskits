@@ -345,7 +345,9 @@ impl Ext4Filesystem {
                 .map_err(ax_fs_ng::block_error_to_vfs_error)?;
         }
         let (disk, services) = Self::prepare_mount_inputs(dev, region)?;
-        let ext4 = rsext4::Ext4::mount_strict_read_only(disk, services).map_err(into_vfs_err)?;
+        let ext4 = rsext4::Ext4::mount_strict_read_only(disk, services)
+            .inspect_err(|error| log::warn!("Strict read-only ext4 mount rejected: {error}"))
+            .map_err(into_vfs_err)?;
         Self::from_mounted(ext4, permissions, domain, cache)
     }
 

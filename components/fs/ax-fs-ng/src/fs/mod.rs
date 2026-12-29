@@ -73,12 +73,12 @@ pub fn new_from_file(
     Ok(filesystem)
 }
 
-#[cfg(feature = "native-block")]
+#[cfg(all(feature = "vfs", feature = "native-block"))]
 fn regions_overlap(left: BlockRegion, right: BlockRegion) -> bool {
     left.start_lba < right.end_lba && right.start_lba < left.end_lba
 }
 
-#[cfg(feature = "native-block")]
+#[cfg(all(feature = "vfs", feature = "native-block"))]
 fn has_overlapping_entry(
     registry: &[NativeFilesystem],
     device: &alloc::sync::Weak<DeviceRef>,
