@@ -387,3 +387,128 @@ fn root_preparation_grows_and_persists_the_available_extent() {
     assert_eq!(reopened.statfs().total_blocks, stats.blocks);
     reopened.publish().unwrap().unmount().unwrap();
 }
+
+#[derive(Clone)]
+struct WriteCountingFsDevice {
+    inner: SharedMemoryDevice,
+    writes: Arc<AtomicUsize>,
+    fua_writes: Arc<AtomicUsize>,
+    flushes: Arc<AtomicUsize>,
+}
+
+impl WriteCountingFsDevice {
+    fn new(inner: SharedMemoryDevice) -> Self {
+        Self {
+            inner,
+            writes: Arc::new(AtomicUsize::new(0)),
+            fua_writes: Arc::new(AtomicUsize::new(0)),
+            flushes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.writes.load(Ordering::Relaxed),
+            self.fua_writes.load(Ordering::Relaxed),
+            self.flushes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl FsBlockDevice for WriteCountingFsDevice {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn num_blocks(&self) -> u64 {
+        self.inner.num_blocks()
+    }
+
+    fn block_size(&self) -> usize {
+        self.inner.block_size()
+    }
+
+    fn physical_block_size(&self) -> usize {
+        self.inner.physical_block_size()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+
+    fn supports_flush(&self) -> bool {
+        self.inner.supports_flush()
+    }
+
+    fn supports_fua(&self) -> bool {
+        self.inner.supports_fua()
+    }
+
+    fn read_block(&mut self, block_id: u64, buf: &mut [u8]) -> BlockResult {
+        self.inner.read_block(block_id, buf)
+    }
+
+    fn write_block(&mut self, _block_id: u64, _buf: &[u8]) -> BlockResult {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Err(BlockError::Io)
+    }
+
+    fn write_block_fua(&mut self, _block_id: u64, _buf: &[u8]) -> BlockResult {
+        self.fua_writes.fetch_add(1, Ordering::Relaxed);
+        Err(BlockError::Io)
+    }
+
+    fn flush(&mut self) -> BlockResult {
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn strict_read_only_mount_issues_no_writes_or_flushes_including_on_drop() {
+    let (storage, flushes) = formatted_test_storage();
+    let blocks = (TEST_DEVICE_BYTES / TEST_SECTOR_BYTES) as u64;
+    let region = BlockRegion::from_num_blocks(blocks);
+    let device = WriteCountingFsDevice::new(SharedMemoryDevice {
+        storage: Arc::clone(&storage),
+        read_only: false,
+        flushes: Arc::clone(&flushes),
+    });
+    let filesystem = Ext4Filesystem::new_strict_read_only(
+        Box::new(device.clone()),
+        region,
+        None,
+        ax_fs_ng::filesystem_domain(),
+        ax_fs_ng::block_filesystem::page_cache_host(),
+    )
+    .expect("clean volume must mount strictly read-only");
+    assert!(filesystem.is_readonly());
+    assert!(filesystem.root_dir().metadata().is_ok());
+    drop(filesystem);
+    assert_eq!(device.counts(), (0, 0, 0));
+
+    {
+        let mut storage = storage.lock().unwrap();
+        let offset = usize::try_from(SUPERBLOCK_OFFSET).unwrap();
+        let slice = &mut storage[offset..offset + SUPERBLOCK_SIZE];
+        let mut sb = Ext4Superblock::from_disk_bytes(slice);
+        sb.s_state |= Ext4Superblock::EXT4_ERROR_FS;
+        sb.update_checksum();
+        sb.to_disk_bytes(slice);
+    }
+    let dirty_device = WriteCountingFsDevice::new(SharedMemoryDevice {
+        storage,
+        read_only: false,
+        flushes,
+    });
+    let error = Ext4Filesystem::new_strict_read_only(
+        Box::new(dirty_device.clone()),
+        region,
+        None,
+        ax_fs_ng::filesystem_domain(),
+        ax_fs_ng::block_filesystem::page_cache_host(),
+    )
+    .expect_err("error-state volume must fail strict read-only mount");
+    assert_eq!(error, VfsError::FilesystemCorrupted);
+    assert_eq!(dirty_device.counts(), (0, 0, 0));
+}
