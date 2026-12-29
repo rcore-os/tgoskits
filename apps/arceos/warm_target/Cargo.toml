@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+ax-alloc.workspace = true
 ax-hal.workspace = true
 ax-runtime = { workspace = true, features = ["uspace", "smp"] }
 ax-std = { workspace = true, features = ["alloc", "uspace"] }

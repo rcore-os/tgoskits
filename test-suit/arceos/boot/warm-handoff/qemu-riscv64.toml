@@ -22,6 +22,9 @@ success_regex = ["WARM_LOADER_READY"]
 success_regex = ["runtime_handoff_devices_stopped"]
 
 [[shell_check_steps]]
+success_regex = ["kexec admitted [1-9][0-9]* of"]
+
+[[shell_check_steps]]
 success_regex = ["WARM_TARGET_OK ranges=[1-9][0-9]*"]
 
 [[shell_check_steps]]

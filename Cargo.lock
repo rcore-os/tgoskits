@@ -593,6 +593,7 @@ dependencies = [
 name = "arceos-warm-target"
 version = "0.1.0"
 dependencies = [
+ "ax-alloc",
  "ax-hal",
  "ax-runtime",
  "ax-std",

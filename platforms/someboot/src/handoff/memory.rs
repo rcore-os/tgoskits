@@ -72,13 +72,29 @@ impl<const N: usize> BootMap<N> {
     /// adds at most two boundaries, even when it spans many existing regions.
     /// Build a candidate first: overflow or a protected overlap leaves self intact.
     pub fn assign(&mut self, range: PhysicalRange, kind: u32) -> Result<(), HandoffError> {
-        self.assign_if(range, kind, |source| {
-            !matches!(source, RESERVED | MMIO | RAM)
-        })
+        self.assign_if(range, kind, |_| true)
     }
 
     /// Transactionally reclassifies a fully covered range with explicit ownership.
     pub(crate) fn assign_if(
+        &mut self,
+        range: PhysicalRange,
+        kind: u32,
+        owned: impl Fn(u32) -> bool,
+    ) -> Result<(), HandoffError> {
+        // Ordinary handoffs may only release BootData with a late receipt.
+        self.reclassify(range, kind, |source| {
+            owned(source) && (kind != FREE || source == memory_kind::BOOT_DATA)
+        })
+    }
+
+    /// Replay one acknowledged allocator transfer from the previous hot boot.
+    #[cfg(not(target_os = "uefi"))]
+    pub(crate) fn reclaim_kexec(&mut self, range: PhysicalRange) -> Result<(), HandoffError> {
+        self.reclassify(range, FREE, |source| source == memory_kind::RECLAIMABLE)
+    }
+
+    fn reclassify(
         &mut self,
         range: PhysicalRange,
         kind: u32,
@@ -102,15 +118,9 @@ impl<const N: usize> BootMap<N> {
             }
             let lo = a.max(range.start);
             let hi = b.min(end);
-            if !owned(region.kind)
-                || lo != cursor
-                || matches!(region.kind, RESERVED | MMIO | RAM)
-                || (kind == FREE && region.kind != memory_kind::BOOT_DATA)
-            {
+            if !owned(region.kind) || lo != cursor || matches!(region.kind, RESERVED | MMIO | RAM) {
                 return Err(HandoffError::InvalidProtocol);
             }
-            // Only a late BootData receipt may directly publish Free pages.
-            // Pending stage memory instead passes through complete_takeover.
             cursor = hi;
             next.push(MemoryRegion {
                 range: PhysicalRange::new(a, lo - a),

@@ -31,11 +31,7 @@ impl KexecBootInfo {
     ) -> Result<(), KexecError> {
         let mut map = boot_map(crate::mem::memory_map())?;
         if let (Some(record), Some(transferred)) = (super::record(), *TRANSFERRED) {
-            for (index, range) in record.reclaim_ranges().enumerate() {
-                if transferred & (1 << index) != 0 {
-                    assign(&mut map, range, FREE, |kind| kind == RECLAIMABLE)?;
-                }
-            }
+            record.replay_transfers(&mut map, transferred)?;
         }
         if let Some(range) = reclaimed_initrd {
             // The wire keeps archive pages pinned until the allocator receipt
@@ -45,6 +41,16 @@ impl KexecBootInfo {
             })?;
         }
         self.reserve_allocations(map, window, trampoline)
+    }
+
+    fn replay_transfers(&self, map: &mut Map, transferred: u32) -> Result<(), KexecError> {
+        for (index, range) in self.reclaim_ranges().enumerate() {
+            if transferred & (1 << index) != 0 {
+                map.reclaim_kexec(range)
+                    .map_err(|_| KexecError::InvalidField)?;
+            }
+        }
+        Ok(())
     }
 
     fn reserve_allocations(
@@ -287,6 +293,42 @@ pub(super) fn page_cover(range: PhysicalRange) -> Option<PhysicalRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_handoff_reuses_only_acknowledged_ranges() {
+        let mut previous = KexecBootInfo::empty();
+        let rejected = PhysicalRange::new(0x1000, 0x1000);
+        let accepted = PhysicalRange::new(0x2000, 0x2000);
+        previous.push_reclaim(rejected).unwrap();
+        previous.push_reclaim(accepted).unwrap();
+        let mut map = boot_map(&[MemoryDescriptor::new_with_range(
+            0x1000..0x4000,
+            MemoryType::BootReclaimable,
+        )])
+        .unwrap();
+        assert!(map.assign(accepted, FREE).is_err());
+        previous.replay_transfers(&mut map, 0b10).unwrap();
+        let mut next = KexecBootInfo::empty();
+        next.store_map(&map);
+        assert!(next.covers(accepted, FREE));
+        assert!(next.covers(rejected, RECLAIMABLE));
+
+        for start in [0x3000, 0x4000] {
+            let mut map = boot_map(&[
+                MemoryDescriptor::new_with_range(0x1000..0x3000, MemoryType::BootReclaimable),
+                MemoryDescriptor::new_with_range(start..0x5000, MemoryType::BootData),
+            ])
+            .unwrap();
+            let mut before = KexecBootInfo::empty();
+            before.store_map(&map);
+            assert_eq!(
+                previous.replay_transfers(&mut map, 0b10),
+                Err(KexecError::InvalidField)
+            );
+            next.store_map(&map);
+            assert_eq!(next.entries(), before.entries());
+        }
+    }
 
     #[test]
     fn seal_rechecks_boot_allocation_after_reclaim_overlay() {
