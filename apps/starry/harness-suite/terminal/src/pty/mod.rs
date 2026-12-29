@@ -321,14 +321,19 @@ pub mod ui {
 
     /// RAII raw-mode switch: disables ICANON/ECHO/ISIG on `tty` and restores
     /// the previous terminal mode when dropped.
-    pub struct RawModeGuard {
+    ///
+    /// The guard borrows the `File` it was created from, so the descriptor
+    /// cannot be closed before the restore runs; the stored `fd` is therefore
+    /// always still open while `Drop` uses it.
+    pub struct RawModeGuard<'tty> {
         fd: i32,
         saved: sys::Termios,
+        _tty: std::marker::PhantomData<&'tty File>,
     }
 
     /// Puts `tty` into raw mode so every keystroke (including `Ctrl-C`) is
     /// delivered to the application as plain input.
-    pub fn set_raw_mode(tty: &File) -> io::Result<RawModeGuard> {
+    pub fn set_raw_mode(tty: &File) -> io::Result<RawModeGuard<'_>> {
         let saved = sys::get_termios(tty)?;
         let mut raw = saved;
         sys::make_raw(&mut raw);
@@ -336,10 +341,11 @@ pub mod ui {
         Ok(RawModeGuard {
             fd: sys::raw_fd(tty),
             saved,
+            _tty: std::marker::PhantomData,
         })
     }
 
-    impl Drop for RawModeGuard {
+    impl Drop for RawModeGuard<'_> {
         fn drop(&mut self) {
             // Restoring is best-effort: the process is usually exiting anyway.
             let _ = sys::set_termios_fd(self.fd, &self.saved);

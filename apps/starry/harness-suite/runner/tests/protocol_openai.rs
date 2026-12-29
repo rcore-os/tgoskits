@@ -1,6 +1,6 @@
 //! OpenAI Responses protocol plugin: validation, neutral parsing, and reply
-//! encoding (JSON + SSE). Request shapes mirror the Codex 0.115 capture in
-//! `docs/2026-12-26-codex-spike.md` (`POST /v1/responses`, bearer auth,
+//! encoding (JSON + SSE). Request shapes were captured against
+//! Codex CLI 0.115.0 (`POST /v1/responses`, bearer auth,
 //! `stream: true`, `input[]` transcript, nameless server-side tools).
 
 use std::collections::BTreeMap;

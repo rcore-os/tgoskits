@@ -1,6 +1,6 @@
 //! OpenAI Responses protocol plugin (Codex 0.115's only wire mode).
 //!
-//! Mirrors the capture in `docs/2026-12-26-codex-spike.md`: `POST /v1/responses`
+//! Request shapes were captured against Codex CLI 0.115.0: `POST /v1/responses`
 //! with bearer auth, `stream: true` (SSE is mandatory for codex — a non-stream
 //! body is rejected like the anthropic plugin does), an `input[]` transcript
 //! carrying `function_call_output` items, function tools plus nameless
