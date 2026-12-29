@@ -47,12 +47,13 @@ pub(super) enum ProcInodeKind {
     FdInfoSlot(ThreadDirectoryKind, usize),
     /// `ns/<kind>` inside a TGID- or TID-view directory.
     NsEntry(ThreadDirectoryKind, NamespaceEntry),
-    /// A network report under a TGID or TID directory.
+    /// A network report bound to one network namespace under a TGID or TID.
     NetEntry(ThreadDirectoryKind, NetEntry),
 }
 
 struct LiveProcInode {
     pid: Weak<PidIdentity>,
+    // Optional identity of an fd installation or a network namespace.
     slot: Option<Weak<()>>,
     /// Shared metadata/inode object for this logical node. Dentries are
     /// rebuilt on every lookup, but every lookup of one live node reports the
@@ -126,8 +127,8 @@ impl ProcInodes {
     /// caller revalidates owner and mode on the returned node per lookup,
     /// matching the Linux procfs revalidation contract.
     ///
-    /// The registry holds only weak task and fd-slot identities, so it never
-    /// extends a task's or descriptor's lifetime. `PidIdentityId` is
+    /// Weak references keep the registry from extending task, fd installation
+    /// or network namespace lifetimes. `PidIdentityId` is
     /// monotonic, but weak addresses are recyclable; a key hit is therefore
     /// accepted only when the stored weak handles still upgrade to the
     /// caller's exact incarnations, and any stale entry is replaced with a
@@ -140,8 +141,7 @@ impl ProcInodes {
         bits: u16,
         slot: Option<&Arc<()>>,
     ) -> VfsResult<ProcNode> {
-        // Keep old and new installations distinct, even if a lookup that
-        // sampled the old slot completes after a lookup of the replacement.
+        // A lookup of the old fd or network might finish after its replacement.
         let key = ProcInodeKey {
             pid: pid.id(),
             kind,

@@ -384,12 +384,13 @@ impl ProcDirOps for NetDir {
         let namespaces = thread.proc_data.namespace_snapshot();
         let network = NetNamespaceView::new(namespaces.net_ns.clone());
         access.defer_drop(namespaces);
+        let (identity, owner) = network.proc_metadata();
         let node = self.inodes.node(
             &pid,
             ProcInodeKind::NetEntry(self.kind, report),
             NodeType::RegularFile,
             0o444,
-            None,
+            Some(&identity),
         )?;
         let file = SimpleFile::new_regular(self.inodes.fs.clone(), move || {
             Ok(match report {
@@ -399,7 +400,7 @@ impl ProcDirOps for NetDir {
             })
         });
         let entry = make_entry(node.file(file), reference);
-        set_mode(&entry, 0o444, (0, 0))?;
+        set_mode(&entry, 0o444, owner)?;
         Ok(entry)
     }
 }

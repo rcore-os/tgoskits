@@ -15,7 +15,8 @@ use linux_raw_sys::general::{
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        ResolveAtResult, StatfsIdentity, get_file_like, resolve_at, resolve_at_metadata, resolve_fd,
+        Kstat, ResolveAtResult, StatfsIdentity, get_file_like, resolve_at, resolve_at_metadata,
+        resolve_fd,
     },
     mm::{UserPtr, VmMutPtr, VmPtr, vm_load_path_string},
 };
@@ -50,6 +51,15 @@ pub struct FileHandleHeader {
     handle_type: i32,
 }
 
+// Only the caller-facing result uses namespace IDs. Inode metadata and
+// permission checks must keep using the original kernel IDs.
+fn project_stat_owner(cred: &crate::task::Cred, mut status: Kstat) -> Kstat {
+    let namespace = cred.user_namespace().lock_irqsave();
+    status.uid = namespace.project_kernel_uid(status.uid).unwrap_or(65534);
+    status.gid = namespace.project_kernel_gid(status.gid).unwrap_or(65534);
+    status
+}
+
 /// Get the file metadata by `path` and write into `statbuf`.
 ///
 /// Return 0 if success.
@@ -72,7 +82,9 @@ pub fn sys_fstat(
     fd: i32,
     statbuf: *mut stat,
 ) -> crate::StarryResult<isize> {
-    write_stat(current, statbuf, resolve_fd(fd)?.stat()?.into())?;
+    let status = resolve_fd(fd)?.stat()?;
+    let cred = current.as_thread().cred();
+    write_stat(current, statbuf, project_stat_owner(&cred, status).into())?;
     Ok(0)
 }
 
@@ -113,7 +125,11 @@ pub fn sys_fstatat(
 
     let cred = current.as_thread().cred();
     let loc = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
-    write_stat(current, statbuf, loc.stat()?.into())?;
+    write_stat(
+        current,
+        statbuf,
+        project_stat_owner(&cred, loc.stat()?).into(),
+    )?;
 
     Ok(0)
 }
@@ -175,7 +191,7 @@ pub fn sys_statx(
 
     let cred = current.as_thread().cred();
     let resolved = resolve_at_metadata(dirfd, path.as_deref(), flags, &cred)?;
-    let mut status: statx = resolved.stat()?.into();
+    let mut status: statx = project_stat_owner(&cred, resolved.stat()?).into();
     if let ResolveAtResult::File(location) = &resolved {
         status.stx_mask |= linux_raw_sys::general::STATX_MNT_ID;
         status.stx_mnt_id = location.mountpoint().mount_id();

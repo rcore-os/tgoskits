@@ -21,22 +21,31 @@ pub static ROOT_NET_NS: ax_lazyinit::LazyLock<Arc<RawSpinLock<NetNamespace>>> =
 pub struct NetNamespace {
     pub ns_id: u64,
     user_namespace: UserNamespaceRef,
+    proc_owner: (u32, u32),
+    proc_identity: Arc<()>,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
 }
 
 impl NetNamespace {
     pub fn new_root() -> Self {
-        Self {
-            ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-            user_namespace: ROOT_USER_NS.clone(),
-            sysfs: Arc::new(Mutex::new(None)),
-        }
+        Self::new(ROOT_USER_NS.clone())
     }
 
-    pub(crate) fn clone_ns(&self, user_namespace: UserNamespaceRef) -> Self {
+    pub(super) fn new(user_namespace: UserNamespaceRef) -> Self {
+        // Linux proc_net_ns_init fixes each ID when the network is created.
+        // A map installed later must not change even the first lookup.
+        let proc_owner = {
+            let user = user_namespace.lock_irqsave();
+            (
+                user.to_kernel_uid(0).unwrap_or(0),
+                user.to_kernel_gid(0).unwrap_or(0),
+            )
+        };
         Self {
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             user_namespace,
+            proc_owner,
+            proc_identity: Arc::new(()),
             sysfs: Arc::new(Mutex::new(None)),
         }
     }
@@ -64,6 +73,12 @@ impl NetNamespaceView {
         let task = crate::task::current_user_task();
         let namespaces = task.as_thread().proc_data.namespace_snapshot();
         Self::new(namespaces.net_ns.clone())
+    }
+
+    /// Keep a task's old open reports distinct from a later network's inodes.
+    pub(crate) fn proc_metadata(&self) -> (Arc<()>, (u32, u32)) {
+        let network = self.0.lock_irqsave();
+        (network.proc_identity.clone(), network.proc_owner)
     }
 
     pub(crate) fn same_namespace(&self, other: &Self) -> bool {
