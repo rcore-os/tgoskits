@@ -26,7 +26,7 @@ case "$inner_arch" in
             set -- "$@" -L ./qemu-data -machine q35 -cpu IvyBridge
         else
             # Leave room for UEFI and the guest under double TCG.
-            time_limit=420
+            time_limit=780
             set -- "$@" -machine virt -cpu la464
         fi
         set -- "$@" -m 512M \

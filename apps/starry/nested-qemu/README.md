@@ -61,7 +61,8 @@ bash apps/starry/nested-qemu/run.sh --inner-arch loongarch64
 脚本用 `llvm-objcopy --strip-all -O binary` 导出 `EFI/BOOT/BOOTLOONGARCH64.EFI`，
 并在同一 ESP 目录放置 `cmdline.txt` 与 `initramfs.cpio`。内层用 `virt`、
 `la464`、单核 TCG 和 512 MiB 内存启动。OVMF CODE 只读，VARS 和可写
-FAT ESP 使用逐轮副本。内层超时为 420 秒，为双层 TCG 下的 UEFI 启动和测例
+FAT ESP 使用逐轮副本。内层超时为 780 秒，外层超时为 960 秒（见
+[qemu-x86_64.toml](qemu-x86_64.toml)），为较慢宿主上的双层 TCG 启动和测例
 留出时间。PID 1 经 `console=ttyS0` 输出测例结果。此目标使用直接运行模式。
 
 ### 1.5 通过 Codex 运行 RISC-V 内层客机
@@ -76,7 +77,7 @@ bash apps/starry/nested-qemu/run.sh --codex
 
 ## 2. 结果判定
 
-每次运行生成一个由 32 个十六进制字符组成的启动标识。内核参数、归档、用户态测例和外层返回值都要与本次运行一致。内层超时为 300 秒。即使 QEMU 返回 0，成功标记缺失、重复或标识不匹配也会让宿主命令失败。
+每次运行生成一个由 32 个十六进制字符组成的启动标识。内核参数、归档、用户态测例和外层返回值都要与本次运行一致。RISC-V、x86_64 和 AArch64 的内层超时为 300 秒，LoongArch64 为 780 秒。外层直接运行的超时预算见 [qemu-x86_64.toml](qemu-x86_64.toml)。即使 QEMU 返回 0，成功标记缺失、重复或标识不匹配也会让宿主命令失败。
 
 直接模式下，宿主从外层配置模板生成本轮临时配置，用宿主生成的架构与启动标识匹配整行完成记录。外层在测例通过后读取实际部署的架构与标识，输出 `NESTED_BOOT_PASSED arch=<arch> boot=<id>`。即使一套旧资产的参数和归档相互匹配，宿主也会因为标识不同而拒绝验收。Codex 模式沿用独立的结果检查和固定完成行。
 
