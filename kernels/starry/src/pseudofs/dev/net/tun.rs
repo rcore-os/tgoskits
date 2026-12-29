@@ -135,7 +135,11 @@ impl TunFile {
             return Err(VfsError::AlreadyExists);
         }
         let attachment = attach(current, &self.network, ifreq_name(&ifr)?, ifreq_flags(&ifr))?;
-        let interface = self.network.runtime().tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
+        let interface = self
+            .network
+            .runtime()
+            .tun_interface(&attachment.shared)
+            .ok_or(VfsError::NoSuchDevice)?;
         set_ifreq_name(&mut ifr, &interface.name);
         *self.attachment.lock_irqsave() = Some(attachment);
         // As in Linux, a fault while copying the name back keeps the attachment.
@@ -143,9 +147,18 @@ impl TunFile {
         Ok(0)
     }
 
-    fn get_iff(&self, current: &UserTaskRef, arg: usize, attachment: &Attachment) -> VfsResult<usize> {
+    fn get_iff(
+        &self,
+        current: &UserTaskRef,
+        arg: usize,
+        attachment: &Attachment,
+    ) -> VfsResult<usize> {
         let mut ifr = Ifreq::zeroed();
-        let interface = self.network.runtime().tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
+        let interface = self
+            .network
+            .runtime()
+            .tun_interface(&attachment.shared)
+            .ok_or(VfsError::NoSuchDevice)?;
         set_ifreq_name(&mut ifr, &interface.name);
         let kind = match attachment.kind {
             InterfaceKind::Tap => IFF_TAP,
@@ -188,7 +201,10 @@ fn attach(
             if flags & UNSUPPORTED_FEATURES != 0 {
                 return Err(VfsError::InvalidInput);
             }
-            let shared = network.runtime().tun_shared_by_id(interface.id).ok_or(VfsError::InvalidInput)?;
+            let shared = network
+                .runtime()
+                .tun_shared_by_id(interface.id)
+                .ok_or(VfsError::InvalidInput)?;
             if !shared.try_attach() {
                 return Err(VfsError::ResourceBusy);
             }
@@ -212,7 +228,10 @@ fn attach(
             if flags & UNSUPPORTED_FEATURES != 0 {
                 return Err(VfsError::InvalidInput);
             }
-            let shared = network.runtime().create_tun(name, kind).map_err(StarryError::from)?;
+            let shared = network
+                .runtime()
+                .create_tun(name, kind)
+                .map_err(StarryError::from)?;
             if !shared.try_attach() {
                 unreachable!("a new TUN interface has a free queue");
             }

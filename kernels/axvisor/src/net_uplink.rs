@@ -153,7 +153,8 @@ fn physical_interface() -> Option<InterfaceInfo> {
 }
 
 fn host_mac_count() -> usize {
-    ax_net_runtime::NetworkNamespace::root().interfaces()
+    ax_net_runtime::NetworkNamespace::root()
+        .interfaces()
         .into_iter()
         .filter(|interface| interface.mac.is_some())
         .count()

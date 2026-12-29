@@ -144,8 +144,8 @@ impl PreparedUnshare {
             }
         }
 
-        let network = (flags & CLONE_NEWNET != 0)
-            .then(|| NetNamespace::create(resource_owner.clone()));
+        let network =
+            (flags & CLONE_NEWNET != 0).then(|| NetNamespace::create(resource_owner.clone()));
         let want_mount_namespace = flags & CLONE_NEWNS != 0;
         let fs_context = if want_mount_namespace || flags & CLONE_FS != 0 {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
@@ -178,7 +178,9 @@ impl PreparedUnshare {
         if let Some(credentials) = credentials {
             thread.set_cred_single(credentials);
         }
-        if let Some(network) = network { thread.set_network_namespace(network); }
+        if let Some(network) = network {
+            thread.set_network_namespace(network);
+        }
         let retired_files = file_table
             .map(|replacement| crate::file::replace_current_file_table(thread, replacement));
         let retired_fs = fs_context.map(|replacement| {
@@ -221,8 +223,8 @@ pub fn sys_unshare(current: &crate::task::UserTaskRef, flags: usize) -> crate::S
 
     // Serialize process-wide writers while allocation and namespace cloning occur
     // outside the short raw publication lock.
-    let namespace_update =
-        (flags & (UNSHARE_NAMESPACE_FLAGS & !CLONE_NEWNET) != 0).then(|| thread.proc_data.namespace_update());
+    let namespace_update = (flags & (UNSHARE_NAMESPACE_FLAGS & !CLONE_NEWNET) != 0)
+        .then(|| thread.proc_data.namespace_update());
     let prepared = PreparedUnshare::prepare(flags, thread, namespace_update.as_ref())?;
     prepared.commit(thread, namespace_update);
 
@@ -395,7 +397,10 @@ fn setns_via_pidfd(
     let thread = curr.as_thread();
     let proc_data = &thread.proc_data;
     let target_network = if nstype & CLONE_NEWNET != 0 {
-        let task = pidfd.process_identity().live_task().ok_or(StarryError::NoSuchProcess)?;
+        let task = pidfd
+            .process_identity()
+            .live_task()
+            .ok_or(StarryError::NoSuchProcess)?;
         let target = task.as_thread().network_namespace();
         check_network_join(thread, &target)?;
         if nstype == CLONE_NEWNET {
@@ -403,7 +408,9 @@ fn setns_via_pidfd(
             return Ok(0);
         }
         Some(target)
-    } else { None };
+    } else {
+        None
+    };
     if !may_join(thread) {
         return Err(StarryError::OperationNotPermitted);
     }

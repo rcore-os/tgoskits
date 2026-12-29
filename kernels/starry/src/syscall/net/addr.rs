@@ -26,7 +26,10 @@ pub fn normalize_socket_addr_ex_for_ip_stack(
     if let SocketAddrEx::Ip(SocketAddr::V6(v6)) = &addr
         && let Some(ip) = v6.ip().to_ipv4_mapped()
     {
-        return Ok(SocketAddrEx::Ip(SocketAddr::V4(SocketAddrV4::new(ip, v6.port()))));
+        return Ok(SocketAddrEx::Ip(SocketAddr::V4(SocketAddrV4::new(
+            ip,
+            v6.port(),
+        ))));
     }
     Ok(addr)
 }

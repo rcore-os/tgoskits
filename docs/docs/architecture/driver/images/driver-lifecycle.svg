@@ -76,5 +76,5 @@
   <text x="55" y="790" class="heading">隔离仍可能被访问的资源</text>
   <text x="55" y="827" class="label">同步失败：保留 IRQ lease 与执行器资源；停止失败：保留队列 backing</text>
   <text x="55" y="859" class="small">隔离会保留内存，不是成功卸载；尚无所有者的早期准备失败也可能保留部件</text>
-  <text x="35" y="923" class="small">释放条件：irq_synchronized &amp;&amp; dma_stopped。源码：ax-net/src/queue_runtime/mod.rs、executor/mod.rs</text>
+  <text x="35" y="923" class="small">释放条件：irq_synchronized &amp;&amp; dma_stopped。源码：ax-net-runtime/src/queue_runtime/mod.rs、executor/mod.rs</text>
 </svg>

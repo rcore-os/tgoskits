@@ -51,7 +51,7 @@
   <text x="790" y="332" class="small">独立固定 CPU 选择 · 不要求与队列同核</text>
   <rect x="790" y="352" width="360" height="77" rx="8" fill="#ffffff" stroke="#6b83ba"/>
   <text x="805" y="380" class="label">唯一协议执行器</text>
-  <text x="805" y="406" class="small">smoltcp Interface / SocketSet</text>
+  <text x="805" y="406" class="small">ax-net protocol shards</text>
   <path class="edge" d="M 970 472 V 429"/>
   <rect x="790" y="472" width="360" height="135" rx="8" fill="#ffffff" stroke="#6b83ba"/>
   <text x="805" y="501" class="label">EthernetFramePort / Router</text>
@@ -71,5 +71,5 @@
   <text x="50" y="690" class="heading">rdif-eth 能力契约</text>
   <text x="50" y="721" class="label">NetDevice::into_parts → 控制端点 + 轮询组 + 硬中断端点</text>
   <text x="50" y="751" class="small">DmaBuffer / SubmitError 只能移动；DMA backing 释放要求 IRQ 已同步且 DMA 停止已确认。</text>
-  <text x="50" y="775" class="small">源码：rdif-eth/src/lib.rs · rd-net/src/lib.rs · ax-net/src/queue_runtime · axruntime/src/irq.rs</text>
+  <text x="50" y="775" class="small">源码：rdif-eth/src/lib.rs · rd-net/src/lib.rs · ax-net-runtime/src/queue_runtime · axruntime/src/irq.rs</text>
 </svg>

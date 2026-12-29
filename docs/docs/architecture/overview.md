@@ -74,7 +74,7 @@ flowchart TD
 
 ## 网络栈架构
 
-网络栈能力收敛在 `components/net/ax-net`，对上提供 TCP、UDP、raw socket、DNS、DHCP、ARP、poll/waker 等统一 API，对下通过 `rd-net` 设备适配真实网卡。多网口方案保持单 `smoltcp::iface::Interface + SocketSet` 协议栈模型，通过接口 registry、路由表、设备队列和 net-poll worker 管理多个接口。
+协议核 `components/net/ax-net` 处理 IPv4、IPv6、TCP 和 UDP。内核运行时 `ax-net-runtime` 管理网络命名空间、设备队列和按本地端口分配的协议分片。每个分片由独立的 `Stack` 保存连接和定时器。不同命名空间可独立配置地址和路由。
 
 → 详细设计见 [网络栈架构](./net/overview)
 

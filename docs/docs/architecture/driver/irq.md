@@ -137,7 +137,7 @@ xHCI `drivers/usb/usb-host/src/backend/kmod/xhci/host.rs` 的 `EventHandler` 使
 
 `NetHardIrqHandler::handle_irq()` 执行有界 mask、ack 和快照，返回 `Spurious`、`Schedule(snapshot)` 或 `ProbeDeferred`。当前 builder 对 Schedule 使用 group 级调度，不按 RX/TX 位进入不同协议路径；ProbeDeferred 交给 owner 后续检查。
 
-callback 不排空网络 DMA 队列、不复制包、不执行 smoltcp，也不查全局注册表。`RuntimeNetIrqRegistrar` 将 `Unhandled/Handled/Wake` 转换为 HAL `IrqReturn`，队列预算和 rearm 位于[运行时与完成](runtime.md)。
+callback 不排空网络 DMA 队列、不复制包、不执行传输层协议，也不查全局注册表。`RuntimeNetIrqRegistrar` 将 `Unhandled/Handled/Wake` 转换为 HAL `IrqReturn`，队列预算和 rearm 位于[运行时与完成](runtime.md)。
 
 ## 4. 注册与共享
 

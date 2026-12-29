@@ -393,7 +393,8 @@ impl IRxQueue for Rtl8125RxQueue {
         if let Some(level) = packet_progress_log_level(self.reclaimed, RX_RECLAIM_LOG_INTERVAL) {
             log::log!(
                 level,
-                "RTL8125 rx packet: idx={idx}, len={len}, metadata={metadata:?}, submitted={}, reclaimed={}, status={:?}",
+                "RTL8125 rx packet: idx={idx}, len={len}, metadata={metadata:?}, submitted={}, \
+                 reclaimed={}, status={:?}",
                 self.submitted,
                 self.reclaimed,
                 read_status(self.regs),

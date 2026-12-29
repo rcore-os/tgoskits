@@ -126,6 +126,6 @@ FDT 子节点发布维护固件与注册关联，PCI endpoint 枚举维护地址
 
 ### 6.2 回归位置
 
-块生命周期测试位于 `components/fs/ax-block/src/block/runtime/lifecycle/tests/`，网络执行器及拓扑测试位于 `components/net/ax-net/src/queue_runtime/`，USB 端点和串口 gate 也有对应测试。测试源码说明被断言的条件，不代表当前硬件已经执行该场景。
+块生命周期测试位于 `components/fs/ax-block/src/block/runtime/lifecycle/tests/`，网络队列的运行时观测入口见[网络验收](../net/testing.md)，USB 端点和串口 gate 也有对应测试。测试源码说明被断言的条件，不代表当前硬件已经执行该场景。
 
 接管、启动失败、部分提交、取消、共享 IRQ 和无法确认停止都需要独立证据。文档与源码对应不替代具体目标的运行验证。

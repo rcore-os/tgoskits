@@ -99,7 +99,10 @@ impl NetNamespaceView {
         self.runtime().interfaces().into_iter()
     }
 
-    pub(crate) fn interface_by_id(&self, id: ax_net_runtime::InterfaceId) -> Option<ax_net_runtime::InterfaceInfo> {
+    pub(crate) fn interface_by_id(
+        &self,
+        id: ax_net_runtime::InterfaceId,
+    ) -> Option<ax_net_runtime::InterfaceInfo> {
         self.runtime().interface_by_id(id)
     }
 

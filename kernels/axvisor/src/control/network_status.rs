@@ -56,7 +56,8 @@ fn ready_interface() -> Option<InterfaceAddress> {
     if !crate::control::is_listening() {
         return None;
     }
-    ax_net_runtime::NetworkNamespace::root().interfaces()
+    ax_net_runtime::NetworkNamespace::root()
+        .interfaces()
         .into_iter()
         .find_map(|interface| {
             (interface.kind != InterfaceKind::Loopback)

@@ -1,16 +1,24 @@
 pub(crate) mod network;
 
-use alloc::{borrow::Cow, sync::{Arc, Weak}, task::Wake, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::{mem::size_of, num::NonZeroUsize};
+use alloc::{
+    borrow::Cow,
+    sync::{Arc, Weak},
+    task::Wake,
+    vec::Vec,
+};
+use core::{
+    mem::size_of,
+    num::NonZeroUsize,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange, VirtAddr, align_up_4k};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::io_uring::{
-    IORING_FEAT_RW_CUR_POS, IORING_OFF_CQ_RING, IORING_OFF_SQ_RING,
-    IORING_OFF_SQES, io_uring_params,
+    IORING_FEAT_RW_CUR_POS, IORING_OFF_CQ_RING, IORING_OFF_SQ_RING, IORING_OFF_SQES,
+    io_uring_params,
 };
 
 use super::{FileLike, StatfsIdentity};
@@ -200,13 +208,19 @@ pub(crate) struct RingWork {
 
 impl RingWork {
     pub(crate) fn new() -> Self {
-        Self { ready: Arc::new(AtomicBool::new(false)), rings: Mutex::new(Vec::new()) }
+        Self {
+            ready: Arc::new(AtomicBool::new(false)),
+            rings: Mutex::new(Vec::new()),
+        }
     }
 
     fn track(&self, ring: &Arc<IoUring>) {
         let mut rings = self.rings.lock();
         rings.retain(|r| r.strong_count() != 0);
-        if !rings.iter().any(|r| core::ptr::eq(r.as_ptr(), Arc::as_ptr(ring))) {
+        if !rings
+            .iter()
+            .any(|r| core::ptr::eq(r.as_ptr(), Arc::as_ptr(ring)))
+        {
             rings.push(Arc::downgrade(ring));
         }
     }
@@ -223,13 +237,19 @@ impl RingWork {
     }
 
     pub(crate) fn run(&self, current: &crate::task::UserTaskRef) {
-        if !self.ready.swap(false, Ordering::AcqRel) { return; }
+        if !self.ready.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let rings = self.rings.lock().clone();
         for weak in rings {
             let Some(ring) = weak.upgrade() else { continue };
-            if ring.check_owner(current).is_err() { continue; }
+            if ring.check_owner(current).is_err() {
+                continue;
+            }
             if let Some(mut state) = ring.submit_lock.try_lock() {
-                if state.pending.is_empty() && state.deferred.is_empty() { continue; }
+                if state.pending.is_empty() && state.deferred.is_empty() {
+                    continue;
+                }
                 ring.arm_and_drain(current, &mut state);
             } else {
                 self.ready.store(true, Ordering::Release);
@@ -302,14 +322,21 @@ impl IoUring {
         Ok(())
     }
 
-    pub(crate) fn register_buffers(&self, current: &crate::task::UserTaskRef, op: u32, arg: usize, count: usize) -> StarryResult<isize> {
+    pub(crate) fn register_buffers(
+        &self,
+        current: &crate::task::UserTaskRef,
+        op: u32,
+        arg: usize,
+        count: usize,
+    ) -> StarryResult<isize> {
         self.check_owner(current)?;
         self.submit_lock.lock().register(current, op, arg, count)
     }
 
     fn flush_deferred(&self, state: &mut network::Network) {
         while self.completion_count() < self.rings.cq_entries
-            && let Some(cqe) = state.deferred.pop_front() {
+            && let Some(cqe) = state.deferred.pop_front()
+        {
             self.push_cqe(cqe);
         }
     }
@@ -320,65 +347,102 @@ impl IoUring {
         while budget > 0 && !state.pending.is_empty() {
             let mut progress = false;
             for _ in 0..state.pending.len() {
-                if self.completion_count() >= self.rings.cq_entries || budget == 0 { return; }
-                let Some(req) = state.pending.pop_front() else { return };
+                if self.completion_count() >= self.rings.cq_entries || budget == 0 {
+                    return;
+                }
+                let Some(req) = state.pending.pop_front() else {
+                    return;
+                };
                 if let Some(cqe) = state.attempt(current, req) {
                     self.push_cqe(cqe);
                     budget -= 1;
                     progress = true;
                 }
             }
-            if !progress { break; }
+            if !progress {
+                break;
+            }
         }
     }
 
-    fn arm_and_drain(self: &Arc<Self>, current: &crate::task::UserTaskRef, state: &mut network::Network) {
-        if state.pending.is_empty() && state.deferred.is_empty() { return; }
+    fn arm_and_drain(
+        self: &Arc<Self>,
+        current: &crate::task::UserTaskRef,
+        state: &mut network::Network,
+    ) {
+        if state.pending.is_empty() && state.deferred.is_empty() {
+            return;
+        }
         let work = &current.as_thread().ring_work;
         work.track(self);
         let waker = core::task::Waker::from(Arc::new(SocketReady {
-            ready: work.ready.clone(), cq: self.poll_cq.clone(),
+            ready: work.ready.clone(),
+            cq: self.poll_cq.clone(),
         }));
         for request in &mut state.pending {
-            if request.owner != current.downgrade() { continue; }
+            if request.owner != current.downgrade() {
+                continue;
+            }
             let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
             // SAFETY: each owned registration is cancelled on drop. The
             // callback retains only a readiness bit and the wake source.
-            unsafe { request.socket.register_shared(&mut registrar, request.events()) };
+            unsafe {
+                request
+                    .socket
+                    .register_shared(&mut registrar, request.events())
+            };
             request.registrar = Some(registrar);
         }
         // Check after registration to close the observe/subscribe race.
         self.drain(current, state);
         if self.completion_count() == self.rings.cq_entries
-            && (!state.pending.is_empty() || !state.deferred.is_empty()) {
+            && (!state.pending.is_empty() || !state.deferred.is_empty())
+        {
             work.ready.store(true, Ordering::Release);
         }
     }
 
-    pub(crate) fn wait(self: &Arc<Self>, current: &crate::task::UserTaskRef, min: usize) -> StarryResult<()> {
-        use crate::task::future::{UserWaitOutcome, block_on_user_until, poll_shared};
+    pub(crate) fn wait(
+        self: &Arc<Self>,
+        current: &crate::task::UserTaskRef,
+        min: usize,
+    ) -> StarryResult<()> {
         use core::task::Poll;
+
+        use crate::task::future::{UserWaitOutcome, block_on_user_until, poll_shared};
         let min = min.min(self.rings.cq_entries as usize) as u32;
-        let wait = poll_shared(|| {
-            self.arm_and_drain(current, &mut self.submit_lock.lock());
-            if self.completion_count() >= min { Poll::Ready(()) } else { Poll::Pending }
-        }, |registrar| {
-            let state = self.submit_lock.lock();
-            // SAFETY: the registrar owns registrations until the wait ends.
-            unsafe {
-                registrar.register(&self.poll_cq, IoEvents::IN);
-                for request in &state.pending {
-                    request.socket.register_shared(registrar, request.events());
+        let wait = poll_shared(
+            || {
+                self.arm_and_drain(current, &mut self.submit_lock.lock());
+                if self.completion_count() >= min {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
                 }
-            }
-        });
+            },
+            |registrar| {
+                let state = self.submit_lock.lock();
+                // SAFETY: the registrar owns registrations until the wait ends.
+                unsafe {
+                    registrar.register(&self.poll_cq, IoEvents::IN);
+                    for request in &state.pending {
+                        request.socket.register_shared(registrar, request.events());
+                    }
+                }
+            },
+        );
         match block_on_user_until(current, None, wait) {
             UserWaitOutcome::Ready(()) => Ok(()),
             _ => Err(StarryError::Interrupted),
         }
     }
 
-    pub fn submit<F>(self: &Arc<Self>, current: &crate::task::UserTaskRef, to_submit: u32, mut execute: F) -> StarryResult<u32>
+    pub fn submit<F>(
+        self: &Arc<Self>,
+        current: &crate::task::UserTaskRef,
+        to_submit: u32,
+        mut execute: F,
+    ) -> StarryResult<u32>
     where
         F: FnMut(&IoUringSqe) -> i32,
     {
@@ -407,12 +471,25 @@ impl IoUring {
 
             let sqe = self.rings.sqes.read_sqe(sqe_index);
             let completion = if network::OPS.contains(&sqe.opcode) {
-                state.submit(current, sqe, self.rings.entries as usize)
-                    .unwrap_or_else(|err| Some(IoUringCqe { user_data: sqe.user_data, res: -err.linux_errno().into_raw(), flags: 0 }))
+                state
+                    .submit(current, sqe, self.rings.entries as usize)
+                    .unwrap_or_else(|err| {
+                        Some(IoUringCqe {
+                            user_data: sqe.user_data,
+                            res: -err.linux_errno().into_raw(),
+                            flags: 0,
+                        })
+                    })
             } else {
-                Some(IoUringCqe { user_data: sqe.user_data, res: execute(&sqe), flags: 0 })
+                Some(IoUringCqe {
+                    user_data: sqe.user_data,
+                    res: execute(&sqe),
+                    flags: 0,
+                })
             };
-            if let Some(cqe) = completion { self.push_cqe(cqe); }
+            if let Some(cqe) = completion {
+                self.push_cqe(cqe);
+            }
             self.flush_deferred(&mut state);
             submitted += 1;
         }

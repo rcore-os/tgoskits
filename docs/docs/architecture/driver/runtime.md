@@ -108,7 +108,7 @@ xHCI `EventHandler` 消费 Event Ring 并更新 ERDP，命令结果进入完成�
 
 ## 5. 固定 CPU 队列域
 
-网络 `components/net/ax-net/src/queue_runtime/` 使用固定 CPU owner 推进 poll group。该模型是网络当前实现，不是所有设备的统一运行时。
+网络 `components/net/ax-net-runtime/src/queue_runtime/` 使用固定 CPU owner 推进 poll group。该模型是网络当前实现，不是所有设备的统一运行时。
 
 ### 5.1 分组与执行器
 

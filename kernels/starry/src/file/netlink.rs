@@ -662,9 +662,10 @@ impl NetlinkSocket {
                     // Linux reports EADDRNOTAVAIL when the requested address
                     // is not assigned; ax-net uses NotFound for that internal
                     // state so translate it explicitly for iproute2.
-                    Err(StarryError::NotFound | StarryError::Net(ax_net_runtime::NetError::NotFound)) if header.ty == RTM_DELADDR => {
-                        -Errno::EADDRNOTAVAIL.into_raw()
-                    }
+                    Err(
+                        StarryError::NotFound
+                        | StarryError::Net(ax_net_runtime::NetError::NotFound),
+                    ) if header.ty == RTM_DELADDR => -Errno::EADDRNOTAVAIL.into_raw(),
                     Err(err) => -err.linux_errno().into_raw(),
                 };
                 push_nlmsg_error(&mut response, request, pid, error);
@@ -1067,7 +1068,12 @@ fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, addr: &AddrInfo) {
     push_nl_message(out, RTM_NEWADDR, NLM_F_MULTI, seq, pid, &body);
 }
 
-fn push_default_route_message(out: &mut Vec<u8>, seq: u32, pid: u32, route: &ax_net_runtime::RouteInfo) {
+fn push_default_route_message(
+    out: &mut Vec<u8>,
+    seq: u32,
+    pid: u32,
+    route: &ax_net_runtime::RouteInfo,
+) {
     let Some(gateway) = route.via else {
         return;
     };
@@ -1151,7 +1157,8 @@ fn push_nlmsg_error_from_ax(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, e
 
 fn update_link(network: &NetNamespaceView, payload: &[u8]) -> StarryResult {
     net::require_net_admin(network, &current_user_task())?;
-    let (header, attrs) = payload.split_at_checked(size_of::<IfInfoMsg>())
+    let (header, attrs) = payload
+        .split_at_checked(size_of::<IfInfoMsg>())
         .ok_or(StarryError::InvalidInput)?;
     // SAFETY: the checked header consists only of integer fields.
     let link = unsafe { header.as_ptr().cast::<IfInfoMsg>().read_unaligned() };
@@ -1159,8 +1166,10 @@ fn update_link(network: &NetNamespaceView, payload: &[u8]) -> StarryResult {
     let info = if link.index > 0 {
         network.interface_by_id(InterfaceId::new(link.index as u32))
     } else {
-        name.as_deref().and_then(|name| network.interface_by_name(name))
-    }.ok_or(StarryError::NoSuchDevice)?;
+        name.as_deref()
+            .and_then(|name| network.interface_by_name(name))
+    }
+    .ok_or(StarryError::NoSuchDevice)?;
     let runtime = network.runtime();
     let mtu = parse_ipv4_attr(attrs, IFLA_MTU).map(u32::from_ne_bytes);
     if link.change & !1 != 0 {
@@ -1182,13 +1191,19 @@ fn update_link(network: &NetNamespaceView, payload: &[u8]) -> StarryResult {
 
 fn update_route(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
     net::require_net_admin(network, &current_user_task())?;
-    let (header, attrs) = payload.split_at_checked(size_of::<RtMsg>())
+    let (header, attrs) = payload
+        .split_at_checked(size_of::<RtMsg>())
         .ok_or(StarryError::InvalidInput)?;
     // SAFETY: the checked header consists only of integer fields.
     let route = unsafe { header.as_ptr().cast::<RtMsg>().read_unaligned() };
-    if route.family != AF_INET { return Err(Errno::EAFNOSUPPORT.into()); }
-    if !matches!(route.table, 0 | RT_TABLE_MAIN) || !matches!(route.ty, 0 | RTN_UNICAST)
-        || route.src_len != 0 || route.tos != 0 {
+    if route.family != AF_INET {
+        return Err(Errno::EAFNOSUPPORT.into());
+    }
+    if !matches!(route.table, 0 | RT_TABLE_MAIN)
+        || !matches!(route.ty, 0 | RTN_UNICAST)
+        || route.src_len != 0
+        || route.tos != 0
+    {
         return Err(StarryError::OperationNotSupported);
     }
     let dst = match parse_ipv4_attr(attrs, RTA_DST) {
@@ -1196,20 +1211,26 @@ fn update_route(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryRe
         None if route.dst_len == 0 => Ipv4Addr::UNSPECIFIED,
         None => return Err(StarryError::InvalidInput),
     };
-    if route.dst_len > 32 || dst.to_bits() & u32::MAX.checked_shr(route.dst_len as u32).unwrap_or(0) != 0 {
+    if route.dst_len > 32
+        || dst.to_bits() & u32::MAX.checked_shr(route.dst_len as u32).unwrap_or(0) != 0
+    {
         return Err(StarryError::InvalidInput);
     }
     let gateway = parse_ipv4_attr(attrs, RTA_GATEWAY).map(Ipv4Addr::from);
-    let id = parse_ipv4_attr(attrs, RTA_OIF).map(u32::from_ne_bytes).map(InterfaceId::new)
+    let id = parse_ipv4_attr(attrs, RTA_OIF)
+        .map(u32::from_ne_bytes)
+        .map(InterfaceId::new)
         .ok_or(StarryError::NoSuchDevice)?;
     let runtime = network.runtime();
     if ty == RTM_NEWROUTE {
         runtime.add_route(id, dst, route.dst_len, gateway)?;
     } else {
-        runtime.del_route(id, dst, route.dst_len, gateway).map_err(|err| match err {
-            ax_net_runtime::NetError::NotFound => StarryError::from(Errno::ESRCH),
-            err => err.into(),
-        })?;
+        runtime
+            .del_route(id, dst, route.dst_len, gateway)
+            .map_err(|err| match err {
+                ax_net_runtime::NetError::NotFound => StarryError::from(Errno::ESRCH),
+                err => err.into(),
+            })?;
     }
     Ok(())
 }

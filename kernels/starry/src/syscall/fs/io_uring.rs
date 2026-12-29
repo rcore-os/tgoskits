@@ -230,7 +230,11 @@ pub fn sys_io_uring_setup(
     let mut params_value = unsafe { params.vm_read_uninit(current)?.assume_init() };
     let (sq_entries, cq_entries) = setup_entries(entries, &params_value)?;
 
-    let ring = IoUring::new(sq_entries, cq_entries, current.as_thread().proc_data.pin_aspace()?.id().get())?;
+    let ring = IoUring::new(
+        sq_entries,
+        cq_entries,
+        current.as_thread().proc_data.pin_aspace()?.id().get(),
+    )?;
     ring.fill_params(&mut params_value);
     params
         .cast::<InitializedIoUringParams>()
@@ -254,9 +258,12 @@ pub fn sys_io_uring_enter(
     let to_submit = u32::try_from(to_submit).map_err(|_| StarryError::InvalidInput)?;
     let ring = IoUring::from_fd(fd)?;
     let submitted = ring.submit(current, to_submit, |sqe| execute_sqe(current, sqe))?;
-    if flags & IORING_ENTER_GETEVENTS != 0 && min_complete > 0
+    if flags & IORING_ENTER_GETEVENTS != 0
+        && min_complete > 0
         && let Err(err) = ring.wait(current, min_complete)
-        && submitted == 0 && ring.completion_count() == 0 {
+        && submitted == 0
+        && ring.completion_count() == 0
+    {
         return Err(err);
     }
     Ok(submitted as isize)

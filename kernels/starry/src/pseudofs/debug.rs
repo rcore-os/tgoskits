@@ -125,7 +125,9 @@ const NET_QUEUE_COLUMNS: [&str; 22] = [
 /// diagnostic view, not a stable ABI.
 fn render_net_queue() -> alloc::string::String {
     render_queue_snapshots(&ax_net_runtime::net_queue_snapshots(), |interface| {
-        ax_net_runtime::NetworkNamespace::root().interface_by_id(interface).map(|info| info.name)
+        ax_net_runtime::NetworkNamespace::root()
+            .interface_by_id(interface)
+            .map(|info| info.name)
     })
 }
 
@@ -1374,7 +1376,9 @@ mod tests {
 mod net_queue_tests {
     use alloc::{string::String, vec::Vec};
 
-    use ax_net_runtime::{InterfaceId, NetPollGroupId, NetQueueIdentity, NetQueueSnapshot, NetQueueStats};
+    use ax_net_runtime::{
+        InterfaceId, NetPollGroupId, NetQueueIdentity, NetQueueSnapshot, NetQueueStats,
+    };
 
     use super::render_queue_snapshots;
 

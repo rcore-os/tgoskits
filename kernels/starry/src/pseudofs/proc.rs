@@ -392,7 +392,10 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
 
     root.add("sys", sysctl::root(&fs));
 
-    root.add("net", proc_link(fs.clone(), || Ok(String::from("self/net"))));
+    root.add(
+        "net",
+        proc_link(fs.clone(), || Ok(String::from("self/net"))),
+    );
 
     #[cfg(feature = "usb")]
     root.add("bus", {

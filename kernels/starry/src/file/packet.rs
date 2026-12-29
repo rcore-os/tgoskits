@@ -122,8 +122,13 @@ impl PacketSocket {
     pub fn new(network: NetNamespaceView, protocol: u16, raw: bool) -> StarryResult<Self> {
         let state = Arc::new(RawSpinLock::new(PacketSocketState {
             bound: SockAddrLl {
-                sll_family: AF_PACKET as u16, sll_protocol: protocol, sll_ifindex: 0,
-                sll_hatype: 0, sll_pkttype: 0, sll_halen: 0, sll_addr: [0; 8],
+                sll_family: AF_PACKET as u16,
+                sll_protocol: protocol,
+                sll_ifindex: 0,
+                sll_hatype: 0,
+                sll_pkttype: 0,
+                sll_halen: 0,
+                sll_addr: [0; 8],
             },
             pending: VecDeque::with_capacity(MAX_QUEUED),
             broadcast: false,
@@ -131,38 +136,59 @@ impl PacketSocket {
         let poll_rx = Arc::new(PollSet::new());
         let queue = state.clone();
         let readers = poll_rx.clone();
-        let subscription = network.runtime().subscribe_frames(Arc::new(move |id, frame| {
-            if !(ETH_HEADER..=MAX_FRAME).contains(&frame.len()) { return; }
-            let protocol = u16::from_ne_bytes([frame[12], frame[13]]);
-            let mut state = queue.lock_irqsave();
-            let mut from = state.bound;
-            if (from.sll_ifindex != 0 && from.sll_ifindex != id.to_linux_ifindex())
-                || (from.sll_protocol != ETH_P_ALL.to_be() && from.sll_protocol != protocol)
-                || from.sll_protocol == 0 || state.pending.len() == MAX_QUEUED { return; }
-            from.sll_ifindex = id.to_linux_ifindex();
-            from.sll_protocol = protocol;
-            from.sll_hatype = ARPHRD_ETHER;
-            from.sll_halen = 6;
-            from.sll_addr[..6].copy_from_slice(&frame[6..12]);
-            let payload = if raw { frame } else { &frame[ETH_HEADER..] };
-            let mut bytes = Vec::new();
-            if bytes.try_reserve_exact(payload.len()).is_err() { return; }
-            bytes.extend_from_slice(payload);
-            state.pending.push_back((bytes, from));
-            drop(state);
-            ax_net_runtime::defer_poll_wake(readers.clone(), IoEvents::IN);
-        }));
+        let subscription = network
+            .runtime()
+            .subscribe_frames(Arc::new(move |id, frame| {
+                if !(ETH_HEADER..=MAX_FRAME).contains(&frame.len()) {
+                    return;
+                }
+                let protocol = u16::from_ne_bytes([frame[12], frame[13]]);
+                let mut state = queue.lock_irqsave();
+                let mut from = state.bound;
+                if (from.sll_ifindex != 0 && from.sll_ifindex != id.to_linux_ifindex())
+                    || (from.sll_protocol != ETH_P_ALL.to_be() && from.sll_protocol != protocol)
+                    || from.sll_protocol == 0
+                    || state.pending.len() == MAX_QUEUED
+                {
+                    return;
+                }
+                from.sll_ifindex = id.to_linux_ifindex();
+                from.sll_protocol = protocol;
+                from.sll_hatype = ARPHRD_ETHER;
+                from.sll_halen = 6;
+                from.sll_addr[..6].copy_from_slice(&frame[6..12]);
+                let payload = if raw { frame } else { &frame[ETH_HEADER..] };
+                let mut bytes = Vec::new();
+                if bytes.try_reserve_exact(payload.len()).is_err() {
+                    return;
+                }
+                bytes.extend_from_slice(payload);
+                state.pending.push_back((bytes, from));
+                drop(state);
+                ax_net_runtime::defer_poll_wake(readers.clone(), IoEvents::IN);
+            }));
         Ok(Self {
-            network, raw, state, poll_rx, _subscription: subscription,
+            network,
+            raw,
+            state,
+            poll_rx,
+            _subscription: subscription,
             inode: allocate_socket_inode(),
             non_blocking: AtomicBool::new(false),
         })
     }
 
     pub fn bind_ll(&self, addr: SockAddrLl) -> StarryResult<()> {
-        let protocol = if addr.sll_protocol == 0 { self.local_addr().sll_protocol } else { addr.sll_protocol };
+        let protocol = if addr.sll_protocol == 0 {
+            self.local_addr().sll_protocol
+        } else {
+            addr.sll_protocol
+        };
         if addr.sll_ifindex == 0 {
-            self.state.lock_irqsave().bound = SockAddrLl { sll_protocol: protocol, ..addr };
+            self.state.lock_irqsave().bound = SockAddrLl {
+                sll_protocol: protocol,
+                ..addr
+            };
             return Ok(());
         }
         let info = {
@@ -179,7 +205,11 @@ impl PacketSocket {
     }
 
     pub fn socket_type(&self) -> u32 {
-        if self.raw { linux_raw_sys::net::SOCK_RAW } else { linux_raw_sys::net::SOCK_DGRAM }
+        if self.raw {
+            linux_raw_sys::net::SOCK_RAW
+        } else {
+            linux_raw_sys::net::SOCK_DGRAM
+        }
     }
 
     pub fn local_addr(&self) -> SockAddrLl {
@@ -196,16 +226,25 @@ impl PacketSocket {
         self.state.lock_irqsave().broadcast = enabled;
     }
 
-    pub fn send_packet(&self, src: &mut IoSrc, destination: Option<SockAddrLl>) -> StarryResult<usize> {
+    pub fn send_packet(
+        &self,
+        src: &mut IoSrc,
+        destination: Option<SockAddrLl>,
+    ) -> StarryResult<usize> {
         let len = src.remaining();
         let dest = destination.unwrap_or_else(|| self.local_addr());
         let id = InterfaceId::from_linux_ifindex(dest.sll_ifindex).ok_or(Errno::ENXIO)?;
-        let info = self.network.interface_by_id(id).ok_or(StarryError::NoSuchDevice)?;
+        let info = self
+            .network
+            .interface_by_id(id)
+            .ok_or(StarryError::NoSuchDevice)?;
         let prefix = if self.raw { 0 } else { ETH_HEADER };
         if len > info.mtu.saturating_add(ETH_HEADER - prefix) || len > MAX_FRAME - prefix {
             return Err(Errno::EMSGSIZE.into());
         }
-        if self.raw && len < ETH_HEADER { return Err(StarryError::InvalidInput); }
+        if self.raw && len < ETH_HEADER {
+            return Err(StarryError::InvalidInput);
+        }
         let mut frame = vec![0; prefix + len];
         if !self.raw {
             let mac = info.mac.ok_or(StarryError::NoSuchDevice)?;
@@ -230,7 +269,7 @@ impl PacketSocket {
         dst: &mut IoDst,
         flags: u32,
     ) -> crate::StarryResult<(usize, SockAddrLl, bool)> {
-        use linux_raw_sys::net::{MSG_PEEK, MSG_DONTWAIT, MSG_TRUNC};
+        use linux_raw_sys::net::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC};
         let call_nonblocking = flags & MSG_DONTWAIT != 0;
         let task = current_user_task();
         block_on_user(
@@ -246,10 +285,15 @@ impl PacketSocket {
                             state.pending.front().cloned()
                         } else {
                             state.pending.pop_front()
-                        }.ok_or(crate::StarryError::WouldBlock)?
+                        }
+                        .ok_or(crate::StarryError::WouldBlock)?
                     };
                     let written = dst.write(&data)?;
-                    let result = if flags & MSG_TRUNC != 0 { data.len() } else { written };
+                    let result = if flags & MSG_TRUNC != 0 {
+                        data.len()
+                    } else {
+                        written
+                    };
                     Ok((result, from, written < data.len()))
                 },
             ),
@@ -278,10 +322,12 @@ impl FileLike for PacketSocket {
         Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
     }
 
-    fn validate_write_access(&self) -> StarryResult { Ok(()) }
+    fn validate_write_access(&self) -> StarryResult {
+        Ok(())
+    }
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
-        self.recv_packet(dst, 0).map(|(n, _, _)| n)
+        self.recv_packet(dst, 0).map(|(n, ..)| n)
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {

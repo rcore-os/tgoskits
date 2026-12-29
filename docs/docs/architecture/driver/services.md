@@ -69,9 +69,9 @@ take 成功后注册包装可能为空，原 `Device<T>` 不再代表可以取�
 
 ### 3.2 帧与连接
 
-`components/net/ax-net/src/device/driver.rs` 的 `EthernetFramePort` 对协议层隐藏寄存器与描述符。`NetworkRuntimeBuilder` 成功后交付运行时和端口，`init_network()` 再建立逻辑接口与协议状态；缺少物理网卡时允许空端口协议初始化。
+`components/net/ax-net-runtime/src/device/driver.rs` 的 `EthernetFramePort` 对协议层隐藏寄存器与描述符。`NetworkRuntimeBuilder` 成功后交付运行时和端口，`init_network()` 再建立逻辑接口与协议状态；缺少物理网卡时允许空端口协议初始化。
 
-`Service` 持有单个 smoltcp `Interface`，`Router` 汇聚逻辑设备，`NetControl` 提供状态快照。系统接口不另建一套竞争的地址、路由或网卡表。Unix socket 与 vsock 使用独立传输，vsock 的 CID 和连接事件不依赖物理 Ethernet 队列。
+每个网络命名空间内的 `Service` 驱动设备收发，`Router` 汇聚逻辑设备，`NetControl` 提供状态快照。系统接口不另建一套竞争的地址、路由或网卡表。Unix socket 与 vsock 使用独立传输，vsock 的 CID 和连接事件不依赖物理 Ethernet 队列。
 
 ## 4. 显示、输入与设备树
 

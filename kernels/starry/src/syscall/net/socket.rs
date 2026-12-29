@@ -135,7 +135,11 @@ pub fn sys_socket(
             if !current.as_thread().cred().has_cap_net_raw(&network.owner()) {
                 return Err(crate::StarryError::from(crate::Errno::EPERM));
             }
-            SocketInner::Raw(Box::new(RawSocket::new_in(network.runtime(), IpVersion::Ipv4, IpProtocol::Icmp)))
+            SocketInner::Raw(Box::new(RawSocket::new_in(
+                network.runtime(),
+                IpVersion::Ipv4,
+                IpProtocol::Icmp,
+            )))
         }
         (AF_INET | AF_INET6, _) | (AF_UNIX, _) | (AF_NETLINK, _) | (AF_VSOCK, _) => {
             warn!("Unsupported socket type: domain: {domain}, ty: {ty}");
@@ -378,9 +382,18 @@ pub(crate) fn uring_accept(
     if sqe.rw_flags & !(O_CLOEXEC | O_NONBLOCK) != 0 || sqe.splice_fd_in != 0 {
         return Err(StarryError::InvalidInput);
     }
-    let socket = Socket::in_network(listener.try_accept()?, listener.ip_domain(), listener.network().clone());
-    install_accepted(current, socket, UserPtr::from(sqe.addr as *mut sockaddr),
-        UserPtr::from(sqe.off as *mut socklen_t), sqe.rw_flags)
+    let socket = Socket::in_network(
+        listener.try_accept()?,
+        listener.ip_domain(),
+        listener.network().clone(),
+    );
+    install_accepted(
+        current,
+        socket,
+        UserPtr::from(sqe.addr as *mut sockaddr),
+        UserPtr::from(sqe.off as *mut socklen_t),
+        sqe.rw_flags,
+    )
 }
 
 pub(crate) fn uring_connect(
@@ -392,9 +405,11 @@ pub(crate) fn uring_connect(
     let status = if *started {
         socket.connect_status()?
     } else {
-        let mut addr = SocketAddrEx::read_from_user(current,
+        let mut addr = SocketAddrEx::read_from_user(
+            current,
             UserConstPtr::from(sqe.addr as *const sockaddr),
-            sqe.off.try_into().map_err(|_| StarryError::InvalidInput)?)?;
+            sqe.off.try_into().map_err(|_| StarryError::InvalidInput)?,
+        )?;
         if socket.ip_domain() == AF_INET6 {
             addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
         }
