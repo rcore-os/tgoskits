@@ -41,7 +41,7 @@ task-stack-guard-page = ["task-runtime", "ax-std/paging"]
 task-mutex = ["task-runtime", "ax-std/alloc", "dep:libc"]
 net-http = ["ax-std", "ax-driver/virtio-net", "ax-std/net", "dep:libc"]
 # Owns the Unix namespace provider; run separately from the filesystem suite.
-net-unix-path = ["dep:ax-net", "task-runtime", "ax-driver/virtio-net", "ax-std/net"]
+net-unix-path = ["dep:ax-net-runtime", "task-runtime", "ax-driver/virtio-net", "ax-std/net"]
 # Owns raw block controllers; must run outside the filesystem-enabled general kernel.
 virtio-block-lifecycle = [
     "dep:ax-runtime",
@@ -118,7 +118,7 @@ lockdep-detect = [
 ]
 
 [dependencies]
-ax-net = {workspace = true, optional = true}
+ax-net-runtime = {workspace = true, optional = true}
 arceos = { workspace = true, optional = true, features = ["std-compat", "smp"] }
 axplat-dyn = { workspace = true, optional = true, features = ["tls", "smp", "fp-simd"] }
 ax-percpu = { workspace = true, optional = true }

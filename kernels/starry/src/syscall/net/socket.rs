@@ -1,8 +1,8 @@
 use alloc::boxed::Box;
 
 #[cfg(feature = "net")]
-use ax_net::vsock::VsockSocket;
-use ax_net::{
+use ax_net_runtime::vsock::VsockSocket;
+use ax_net_runtime::{
     Shutdown, Socket as SocketInner, SocketAddrEx, SocketOps,
     raw::{IpProtocol, IpVersion, RawSocket},
     tcp::TcpSocket,
@@ -52,14 +52,15 @@ pub fn sys_socket(
     }
 
     if domain == AF_PACKET {
-        if ty != SOCK_DGRAM {
+        if !matches!(ty, SOCK_DGRAM | SOCK_RAW) {
             warn!("Unsupported packet socket type: {ty}");
             return Err(StarryError::from(Errno::ESOCKTNOSUPPORT));
         }
-        if !current.as_thread().cred().has_cap_net_raw() {
+        let network = crate::namespace::NetNamespaceView::current();
+        if !current.as_thread().cred().has_cap_net_raw(&network.owner()) {
             return Err(crate::StarryError::from(crate::Errno::EPERM));
         }
-        let socket = PacketSocket::new(proto as u16)?;
+        let socket = PacketSocket::new(network, proto as u16, ty == SOCK_RAW)?;
         if raw_ty & O_NONBLOCK != 0 {
             socket.set_nonblocking(true)?;
         }
@@ -71,6 +72,7 @@ pub fn sys_socket(
         validate_unix_protocol(proto)?;
     }
 
+    let network = crate::namespace::NetNamespaceView::current();
     let unix_credentials = Socket::current_unix_credentials();
     let ip_domain = if domain == AF_INET || domain == AF_INET6 {
         domain
@@ -83,22 +85,26 @@ pub fn sys_socket(
             if proto != 0 && proto != IPPROTO_TCP as _ {
                 return Err(StarryError::from(Errno::EPROTONOSUPPORT));
             }
-            TcpSocket::new()?.into()
+            let socket = TcpSocket::new_in(network.runtime())?;
+            socket.set_ipv6(domain == AF_INET6);
+            socket.into()
         }
         (AF_INET, SOCK_DGRAM) if proto == IPPROTO_ICMP as u32 => {
             // Starry does not expose Linux's per-network-namespace
             // `ping_group_range` policy yet, so keep ping sockets behind the
             // existing CAP_NET_RAW capability boundary.
-            if !current.as_thread().cred().has_cap_net_raw() {
+            if !current.as_thread().cred().has_cap_net_raw(&network.owner()) {
                 return Err(crate::StarryError::from(crate::Errno::EPERM));
             }
-            SocketInner::Raw(Box::new(RawSocket::new_ipv4_ping()))
+            SocketInner::Raw(Box::new(RawSocket::new_ipv4_ping_in(network.runtime())))
         }
         (AF_INET | AF_INET6, SOCK_DGRAM) => {
             if proto != 0 && proto != IPPROTO_UDP as _ {
                 return Err(StarryError::from(Errno::EPROTONOSUPPORT));
             }
-            UdpSocket::new().into()
+            let socket = UdpSocket::new_in(network.runtime());
+            socket.set_ipv6(domain == AF_INET6);
+            socket.into()
         }
         (AF_UNIX, SOCK_STREAM) => UnixSocket::new(StreamTransport::new(unix_credentials)).into(),
         (AF_UNIX, SOCK_DGRAM) => UnixSocket::new(DgramTransport::new(unix_credentials)).into(),
@@ -126,10 +132,10 @@ pub fn sys_socket(
             if proto != IPPROTO_ICMP as u32 {
                 return Err(StarryError::from(Errno::EPROTONOSUPPORT));
             }
-            if !current.as_thread().cred().has_cap_net_raw() {
+            if !current.as_thread().cred().has_cap_net_raw(&network.owner()) {
                 return Err(crate::StarryError::from(crate::Errno::EPERM));
             }
-            SocketInner::Raw(Box::new(RawSocket::new(IpVersion::Ipv4, IpProtocol::Icmp)))
+            SocketInner::Raw(Box::new(RawSocket::new_in(network.runtime(), IpVersion::Ipv4, IpProtocol::Icmp)))
         }
         (AF_INET | AF_INET6, _) | (AF_UNIX, _) | (AF_NETLINK, _) | (AF_VSOCK, _) => {
             warn!("Unsupported socket type: domain: {domain}, ty: {ty}");
@@ -139,7 +145,7 @@ pub fn sys_socket(
             return Err(StarryError::from(Errno::EAFNOSUPPORT));
         }
     };
-    let socket = Socket::new(socket, ip_domain);
+    let socket = Socket::in_network(socket, ip_domain, network);
 
     if raw_ty & O_NONBLOCK != 0 {
         socket.set_nonblocking(true)?;
@@ -235,9 +241,19 @@ pub fn sys_accept4(
         return Err(StarryError::InvalidInput);
     }
 
-    let cloexec = flags & O_CLOEXEC != 0;
     let listener = Socket::from_fd(fd)?;
     let socket = listener.accept_user(current)?;
+    install_accepted(current, socket, addr, addrlen, flags)
+}
+
+fn install_accepted(
+    current: &crate::task::UserTaskRef,
+    socket: Socket,
+    addr: UserPtr<sockaddr>,
+    addrlen: UserPtr<socklen_t>,
+    flags: u32,
+) -> StarryResult<isize> {
+    let cloexec = flags & O_CLOEXEC != 0;
     if flags & O_NONBLOCK != 0 {
         socket.set_nonblocking(true)?;
     }
@@ -352,4 +368,42 @@ fn validate_unix_protocol(protocol: u32) -> StarryResult<()> {
         return Err(StarryError::from(Errno::EPROTONOSUPPORT));
     }
     Ok(())
+}
+
+pub(crate) fn uring_accept(
+    current: &crate::task::UserTaskRef,
+    listener: &Socket,
+    sqe: &crate::file::io_uring::IoUringSqe,
+) -> StarryResult<isize> {
+    if sqe.rw_flags & !(O_CLOEXEC | O_NONBLOCK) != 0 || sqe.splice_fd_in != 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let socket = Socket::in_network(listener.try_accept()?, listener.ip_domain(), listener.network().clone());
+    install_accepted(current, socket, UserPtr::from(sqe.addr as *mut sockaddr),
+        UserPtr::from(sqe.off as *mut socklen_t), sqe.rw_flags)
+}
+
+pub(crate) fn uring_connect(
+    current: &crate::task::UserTaskRef,
+    socket: &Socket,
+    sqe: &crate::file::io_uring::IoUringSqe,
+    started: &mut bool,
+) -> StarryResult<isize> {
+    let status = if *started {
+        socket.connect_status()?
+    } else {
+        let mut addr = SocketAddrEx::read_from_user(current,
+            UserConstPtr::from(sqe.addr as *const sockaddr),
+            sqe.off.try_into().map_err(|_| StarryError::InvalidInput)?)?;
+        if socket.ip_domain() == AF_INET6 {
+            addr = normalize_socket_addr_ex_for_ip_stack(addr, false)?;
+        }
+        let status = socket.start_connect(addr)?;
+        *started = true;
+        status
+    };
+    match status {
+        ax_net_runtime::ConnectStatus::Connected => Ok(0),
+        ax_net_runtime::ConnectStatus::InProgress => Err(StarryError::WouldBlock),
+    }
 }

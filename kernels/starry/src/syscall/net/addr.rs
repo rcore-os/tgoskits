@@ -8,8 +8,8 @@ use core::{
 };
 
 #[cfg(feature = "net")]
-use ax_net::vsock::VsockAddr;
-use ax_net::{SocketAddrEx, unix::UnixSocketAddr};
+use ax_net_runtime::vsock::VsockAddr;
+use ax_net_runtime::{SocketAddrEx, unix::UnixSocketAddr};
 #[cfg(feature = "net")]
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::{net::*, netlink::sockaddr_nl};
@@ -21,35 +21,14 @@ use crate::{
 
 pub fn normalize_socket_addr_ex_for_ip_stack(
     addr: SocketAddrEx,
-    is_bind: bool,
+    _is_bind: bool,
 ) -> StarryResult<SocketAddrEx> {
-    match addr {
-        SocketAddrEx::Ip(SocketAddr::V4(_)) => Ok(addr),
-        SocketAddrEx::Ip(SocketAddr::V6(v6)) => {
-            let ip = *v6.ip();
-            let v4 = if let Some(v4) = ip.to_ipv4_mapped() {
-                v4
-            } else if ip.is_unspecified() {
-                if !is_bind {
-                    return Err(StarryError::from(Errno::EINVAL));
-                }
-                Ipv4Addr::UNSPECIFIED
-            } else if ip == Ipv6Addr::LOCALHOST {
-                Ipv4Addr::LOCALHOST
-            } else if is_bind {
-                return Err(StarryError::from(Errno::EADDRNOTAVAIL));
-            } else {
-                return Err(StarryError::from(Errno::ENETUNREACH));
-            };
-            Ok(SocketAddrEx::Ip(SocketAddr::V4(SocketAddrV4::new(
-                v4,
-                v6.port(),
-            ))))
-        }
-        SocketAddrEx::Unix(_) => Ok(addr),
-        #[cfg(feature = "net")]
-        SocketAddrEx::Vsock(_) => Ok(addr),
+    if let SocketAddrEx::Ip(SocketAddr::V6(v6)) = &addr
+        && let Some(ip) = v6.ip().to_ipv4_mapped()
+    {
+        return Ok(SocketAddrEx::Ip(SocketAddr::V4(SocketAddrV4::new(ip, v6.port()))));
     }
+    Ok(addr)
 }
 
 pub fn socket_addr_ex_for_user_name(domain: u32, addr: SocketAddrEx) -> SocketAddrEx {

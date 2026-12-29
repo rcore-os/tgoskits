@@ -20,7 +20,7 @@ fp-simd = ["ax-runtime/fp-simd", "axplat-arch?/fp-simd"]
 fs = ["drivers", "paging", "ax-runtime/fs", "dep:ax-fs-ng"]
 ext4fs = ["fs", "ax-runtime/ext4fs"]
 fatfs = ["fs", "ax-runtime/fatfs"]
-net = ["drivers", "paging", "ax-runtime/net", "dep:ax-net"]
+net = ["drivers", "paging", "ax-runtime/net", "dep:ax-net-runtime"]
 display = ["drivers", "paging", "ax-runtime/display", "dep:ax-graphics"]
 input = ["drivers", "paging", "ax-runtime/input", "dep:ax-input"]
 rtc = ["drivers", "ax-runtime/rtc"]
@@ -35,7 +35,7 @@ ax-input = { workspace = true, optional = true }
 ax-irq.workspace = true
 ax-log.workspace = true
 ax-mm = { workspace = true, optional = true }
-ax-net = { workspace = true, optional = true }
+ax-net-runtime = { workspace = true, optional = true }
 ax-percpu.workspace = true
 ax-plat.workspace = true
 ax-runtime.workspace = true

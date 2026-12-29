@@ -1,0 +1,256 @@
+//! No host networking or sleeps. Every packet and timer is driven explicitly.
+#![cfg(feature = "ipv4")]
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use ax_net::{Config, Error, Kind, Stack};
+
+const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+#[cfg(feature = "udp")]
+#[test]
+fn single_slot_event_loop_preserves_datagrams_and_request_ownership() {
+    use ax_net::{Outcome, Request};
+    use ax_operation::Submission;
+    use etherparse::{IpNumber, Ipv4Header, UdpHeader};
+
+    let mut stack = Stack::new(Config {
+        sockets: 1,
+        queue: 1,
+        ..Default::default()
+    });
+    let id = stack.open(Kind::Udp, false).unwrap();
+    let local = stack.bind(id, SocketAddr::new(LOCAL, 9000)).unwrap();
+    assert_eq!(stack.open(Kind::Udp, false), Err(Error::NoBuffer));
+    let receive = || Request::Receive {
+        id,
+        buffer: vec![9; 3],
+        peek: false,
+    };
+    let Submission::Pending(token) = stack.submit(receive()).unwrap() else {
+        panic!("empty socket")
+    };
+    let Some(Request::Receive { buffer, .. }) = stack.cancel(token) else {
+        panic!("lost receive buffer")
+    };
+    assert_eq!(buffer, [9; 3]);
+    assert!(stack.cancel(token).is_none());
+
+    let mut ip = Ipv4Header::new(13, 42, IpNumber::UDP, [192, 0, 2, 1], [127, 0, 0, 1]).unwrap();
+    ip.header_checksum = ip.calc_header_checksum();
+    let udp = UdpHeader::with_ipv4_checksum(2300, 9000, &ip, b"hello").unwrap();
+    let mut wire = ip.to_bytes().to_vec();
+    wire.extend(udp.to_bytes());
+    wire.extend(b"hello");
+    wire[32] ^= 1;
+    assert_eq!(stack.ingress(&wire), Err(Error::Invalid));
+    wire[32] ^= 1;
+    let Submission::Pending(second) = stack.submit(receive()).unwrap() else {
+        panic!("bad packet delivered")
+    };
+    stack.ingress_on(7, &wire).unwrap();
+    assert_eq!(stack.peek(id, &mut []).unwrap().total, 5);
+    stack.advance(0, 1);
+    assert!(stack.take_completion(token).is_none());
+    let Outcome::Received(meta, data) = stack.take_completion(second).unwrap().unwrap() else {
+        panic!("unexpected result")
+    };
+    assert_eq!(data, b"hel");
+    assert_eq!(
+        (meta.interface, meta.ttl, meta.total, meta.len),
+        (7, 42, 5, 3)
+    );
+    assert_eq!(meta.dst, local);
+    assert_eq!(meta.src, "192.0.2.1:2300".parse::<SocketAddr>().unwrap());
+    assert_eq!(stack.pop_event(), Some(id));
+    assert!(stack.pop_event().is_none());
+    assert!(!stack.readiness(id).unwrap().readable);
+    assert!(stack.take_completion(second).is_none());
+
+    stack.send(id, b"1", LOCAL, Some(local)).unwrap();
+    assert_eq!(
+        stack.send(id, b"2", LOCAL, Some(local)),
+        Err(Error::WouldBlock)
+    );
+    let first = stack.pop_packet().unwrap();
+    assert_eq!(stack.pop_event(), Some(id));
+    stack.ingress(&first).unwrap();
+    stack.close(id);
+    assert!(stack.pop_event().is_none());
+    let replacement = stack.open(Kind::Udp, false).unwrap();
+    assert_ne!(replacement, id);
+    stack.bind(replacement, local).unwrap();
+    assert_eq!(
+        stack.peek(replacement, &mut [0]).unwrap_err(),
+        Error::WouldBlock
+    );
+}
+
+#[cfg(all(feature = "udp", feature = "ipv6", feature = "fragmentation"))]
+#[test]
+fn reverse_fragment_delivery_is_interface_scoped_and_lossless() {
+    for ip in [LOCAL, IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)] {
+        let mut s = Stack::new(Config {
+            mtu: 1280,
+            ..Default::default()
+        });
+        let id = s.open(Kind::Udp, ip.is_ipv6()).unwrap();
+        let addr = s.bind(id, SocketAddr::new(ip, 12345)).unwrap();
+        let data: Vec<u8> = (0..3101).map(|n| n as u8).collect();
+        s.send(id, &data, ip, Some(addr)).unwrap();
+        let packets: Vec<_> = std::iter::from_fn(|| s.pop_packet()).collect();
+        assert_eq!(packets.len(), 3);
+        s.ingress_on(1, &packets[0]).unwrap();
+        for p in packets[1..].iter().rev() {
+            s.ingress_on(2, p).unwrap()
+        }
+        assert!(!s.readiness(id).unwrap().readable);
+        s.ingress_on(2, &packets[0]).unwrap();
+        let mut output = vec![0; data.len()];
+        assert_eq!(s.peek(id, &mut output).unwrap().interface, 2);
+        assert_eq!(output, data);
+        s.consume(id, output.len()).unwrap();
+        s.advance(30000, 1);
+        assert_eq!(s.next_deadline(), None);
+    }
+}
+
+#[cfg(feature = "tcp")]
+fn loopback(stack: &mut Stack) {
+    use etherparse::{Ipv4HeaderSlice, TcpHeaderSlice};
+    for _ in 0..128 {
+        let Some(packet) = stack.pop_packet() else {
+            return;
+        };
+        let ip = Ipv4HeaderSlice::from_slice(&packet).unwrap();
+        let tcp = TcpHeaderSlice::from_slice(&packet[ip.slice().len()..]).unwrap();
+        let data = &packet[ip.slice().len() + tcp.slice().len()..];
+        assert_eq!(tcp.checksum(), tcp.calc_checksum_ipv4(&ip, data).unwrap());
+        stack.ingress(&packet).unwrap();
+    }
+    panic!("loopback never quiesced")
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn tcp_retransmits_lost_handshake_and_tail_then_completes_half_close() {
+    use std::sync::Arc;
+
+    use ax_net_buffer::Packet;
+
+    let mut s = Stack::new(Config::default());
+    let server = s.open(Kind::Tcp, false).unwrap();
+    let listen = s.bind(server, SocketAddr::new(LOCAL, 8080)).unwrap();
+    s.listen(server, 2).unwrap();
+    let client = s.open(Kind::Tcp, false).unwrap();
+    s.connect(client, LOCAL, listen).unwrap();
+    let syn = s.pop_packet().unwrap();
+    assert_eq!(syn[33], 2);
+    let due = s.next_deadline().unwrap();
+    s.advance(due - 1, 8);
+    assert!(s.pop_packet().is_none());
+    s.advance(due, 8);
+    loopback(&mut s);
+    let child = s.accept(server).unwrap();
+    let local = s.addresses(client).unwrap().0.unwrap();
+    assert_eq!(s.addresses(child).unwrap(), (Some(listen), Some(local)));
+    assert!(s.readiness(client).unwrap().connected);
+    assert!(s.tcp_info(child).unwrap().sack);
+    s.close(server);
+
+    let mut opts = *s.options(client).unwrap();
+    opts.nodelay = true;
+    s.set_options(client, opts).unwrap();
+    let chunk: Arc<[u8]> = vec![27; 2048].into();
+    let mut packet = Packet::default();
+    packet.append(chunk.clone(), 0..1024).unwrap();
+    packet.append(chunk.clone(), 1024..2048).unwrap();
+    assert_eq!(s.send_packet(client, &packet, LOCAL, None).unwrap(), 2048);
+    drop(packet);
+    let first = s.pop_packet().unwrap();
+    let _lost = s.pop_packet().unwrap();
+    s.ingress(&first).unwrap();
+    loopback(&mut s);
+    assert!(Arc::strong_count(&chunk) > 1);
+    let deadline = s.next_deadline().unwrap();
+    s.advance(deadline, 8);
+    loopback(&mut s);
+    assert_eq!(Arc::strong_count(&chunk), 1);
+    let mut bytes = [0; 2048];
+    assert_eq!(s.peek(child, &mut bytes).unwrap().len, 2048);
+    assert_eq!(bytes.as_slice(), &*chunk);
+    s.consume(child, 2048).unwrap();
+    s.shutdown(client, false, true).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.peek(child, &mut bytes).unwrap().len, 0);
+    assert_eq!(s.send(child, b"done", LOCAL, None).unwrap(), 4);
+    s.close(child);
+    loopback(&mut s);
+    assert_eq!(s.peek(client, &mut bytes).unwrap().len, 4);
+    assert_eq!(&bytes[..4], b"done");
+    s.consume(client, 4).unwrap();
+    assert_eq!(s.peek(client, &mut bytes).unwrap().len, 0);
+    assert_eq!(s.tcp_info(client).unwrap().state, 6);
+    s.close(client);
+    s.advance(deadline + 60000, 32);
+    assert_eq!(s.addresses(client), Err(Error::Closed));
+}
+
+#[cfg(all(feature = "ipv6", feature = "udp"))]
+#[test]
+fn dual_stack_port_ownership_and_receive_address_follow_v6_only() {
+    let mut s = Stack::new(Config::default());
+    let v6 = s.open(Kind::Udp, true).unwrap();
+    let v4 = s.open(Kind::Udp, false).unwrap();
+    let any = "[::]:7900".parse().unwrap();
+    let addr = SocketAddr::new(LOCAL, 7900);
+    s.bind(v6, any).unwrap();
+    assert_eq!(s.bind(v4, addr), Err(Error::InUse));
+    let peer = s.bind(v4, SocketAddr::new(LOCAL, 0)).unwrap();
+    s.send(v4, b"hi", LOCAL, Some(addr)).unwrap();
+    let packet = s.pop_packet().unwrap();
+    s.ingress(&packet).unwrap();
+    let meta = s.peek(v6, &mut [0; 2]).unwrap();
+    assert_eq!(
+        meta.src.ip(),
+        IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped())
+    );
+    assert_eq!(meta.src.port(), peer.port());
+    assert_eq!(meta.dst.ip(), meta.src.ip());
+    let mut opts = *s.options(v6).unwrap();
+    opts.v6_only = true;
+    assert_eq!(s.set_options(v6, opts), Err(Error::Invalid));
+    s.close(v6);
+    let only = s.open(Kind::Udp, true).unwrap();
+    s.set_options(only, opts).unwrap();
+    s.bind(only, any).unwrap();
+    assert_eq!(s.ingress(&packet), Err(Error::Refused));
+    assert_eq!(
+        s.send(only, b"hi", LOCAL, Some(meta.src)),
+        Err(Error::Invalid)
+    );
+    let native = s.open(Kind::Udp, false).unwrap();
+    s.bind(native, addr).unwrap();
+    s.ingress(&packet).unwrap();
+    assert!(s.readiness(native).unwrap().readable);
+    assert!(!s.readiness(only).unwrap().readable);
+}
+
+#[cfg(feature = "ipv6")]
+#[test]
+fn duplicate_address_detection_precedes_router_solicitation() {
+    use ax_net::Slaac;
+    let mut link = Slaac::new([2, 1, 2, 3, 4, 5]);
+    let probe = link.poll(0).unwrap();
+    assert_eq!(probe[40], 135);
+    assert_eq!(&probe[48..], &link.link_local().octets());
+    assert!(!link.link_local_ready());
+    assert!(link.poll(999).is_none());
+    let rs = link.poll(1000).unwrap();
+    assert_eq!(rs[40], 133);
+    assert!(link.link_local_ready());
+    let mut duplicate = Slaac::new([2, 1, 2, 3, 4, 5]);
+    duplicate.poll(0).unwrap();
+    duplicate.ingress(10, &probe).unwrap();
+    assert!(duplicate.poll(2000).is_none());
+    assert!(!duplicate.link_local_ready());
+}

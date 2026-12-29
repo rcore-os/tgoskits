@@ -1,6 +1,6 @@
 //! Linux link attributes shared by ioctl, routing netlink and sysfs.
 
-use ax_net::{InterfaceFlags, InterfaceKind};
+use ax_net_runtime::{InterfaceFlags, InterfaceKind};
 use linux_raw_sys::net::net_device_flags as LinuxInterfaceFlags;
 
 pub(super) const ARPHRD_ETHER: u16 = 1;

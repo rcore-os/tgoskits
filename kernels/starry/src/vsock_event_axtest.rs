@@ -6,7 +6,7 @@ use core::{
     time::Duration,
 };
 
-use ax_net::{
+use ax_net_runtime::{
     VsockEventWorker,
     vsock::{
         VsockAddr, VsockConnId, VsockEvent, axtest_connection_pending, axtest_listen,

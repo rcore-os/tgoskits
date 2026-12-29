@@ -129,16 +129,16 @@ struct RuntimeNetIrqRegistration {
 }
 
 #[cfg(feature = "net")]
-impl ax_net::PinnedNetIrqRegistration for RuntimeNetIrqRegistration {
+impl ax_net_runtime::PinnedNetIrqRegistration for RuntimeNetIrqRegistration {
     fn owner_cpu(&self) -> usize {
         self.owner_cpu
     }
 
-    fn enable(&self) -> Result<(), ax_net::PinnedNetIrqError> {
+    fn enable(&self) -> Result<(), ax_net_runtime::PinnedNetIrqError> {
         ax_irq::enable_irq(self.handle).map_err(map_net_irq_error)
     }
 
-    fn disable_and_synchronize(&self) -> Result<(), ax_net::PinnedNetIrqError> {
+    fn disable_and_synchronize(&self) -> Result<(), ax_net_runtime::PinnedNetIrqError> {
         match ax_irq::disable_irq(self.handle) {
             Ok(()) | Err(IrqError::NotFound) => {}
             Err(error) => return Err(map_net_irq_error(error)),
@@ -163,34 +163,38 @@ impl Drop for RuntimeNetIrqRegistration {
 }
 
 #[cfg(feature = "net")]
-fn map_net_irq_error(err: IrqError) -> ax_net::PinnedNetIrqError {
+fn map_net_irq_error(err: IrqError) -> ax_net_runtime::PinnedNetIrqError {
     match err {
-        IrqError::InvalidIrq | IrqError::InvalidCpu => ax_net::PinnedNetIrqError::Invalid,
-        IrqError::Busy => ax_net::PinnedNetIrqError::AffinityConflict,
-        IrqError::Unsupported | IrqError::CpuOffline => ax_net::PinnedNetIrqError::Unsupported,
+        IrqError::InvalidIrq | IrqError::InvalidCpu => ax_net_runtime::PinnedNetIrqError::Invalid,
+        IrqError::Busy => ax_net_runtime::PinnedNetIrqError::AffinityConflict,
+        IrqError::Unsupported | IrqError::CpuOffline => {
+            ax_net_runtime::PinnedNetIrqError::Unsupported
+        }
         IrqError::NoMemory
         | IrqError::NotFound
         | IrqError::Timeout
         | IrqError::Controller
-        | IrqError::InIrqContext => ax_net::PinnedNetIrqError::Other,
+        | IrqError::InIrqContext => ax_net_runtime::PinnedNetIrqError::Other,
     }
 }
 
 #[cfg(feature = "net")]
-impl ax_net::PinnedNetIrqRegistrar for RuntimeNetIrqRegistrar {
+impl ax_net_runtime::PinnedNetIrqRegistrar for RuntimeNetIrqRegistrar {
     fn register(
         &self,
         name: String,
         irq: IrqId,
         owner_cpu: usize,
-        action: ax_net::PinnedNetIrqAction,
-    ) -> Result<alloc::boxed::Box<dyn ax_net::PinnedNetIrqRegistration>, ax_net::PinnedNetIrqError>
-    {
+        action: ax_net_runtime::PinnedNetIrqAction,
+    ) -> Result<
+        alloc::boxed::Box<dyn ax_net_runtime::PinnedNetIrqRegistration>,
+        ax_net_runtime::PinnedNetIrqError,
+    > {
         let mut action = action;
         let request = ax_irq::IrqRequest::new(move |_context| match action.run() {
-            ax_net::PinnedNetIrqOutcome::Unhandled => ax_irq::IrqReturn::Unhandled,
-            ax_net::PinnedNetIrqOutcome::Handled => ax_irq::IrqReturn::Handled,
-            ax_net::PinnedNetIrqOutcome::Wake => ax_irq::IrqReturn::Wake,
+            ax_net_runtime::PinnedNetIrqOutcome::Unhandled => ax_irq::IrqReturn::Unhandled,
+            ax_net_runtime::PinnedNetIrqOutcome::Handled => ax_irq::IrqReturn::Handled,
+            ax_net_runtime::PinnedNetIrqOutcome::Wake => ax_irq::IrqReturn::Wake,
         })
         .execution(ax_irq::IrqExecution::NonReentrant)
         .share_mode(ax_irq::ShareMode::Shared)

@@ -21,7 +21,7 @@ pub use ax_log::{ax_print, ax_println};
 #[cfg(feature = "paging")]
 pub use ax_mm as mm;
 #[cfg(feature = "net")]
-pub use ax_net as net;
+pub use ax_net_runtime as net;
 pub use ax_percpu as percpu;
 pub use ax_plat as platform;
 pub use ax_plat::boot::{PrimaryBoot, SecondaryBoot};

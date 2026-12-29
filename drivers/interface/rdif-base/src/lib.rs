@@ -12,7 +12,6 @@ pub use paste::paste;
 pub use rdif_def::{CpuId, KError, custom_type, irq};
 /// Byte-stream read and write interfaces and their error types.
 pub mod io;
-pub mod operation;
 
 /// Common imports for RDIF driver implementations and adapters.
 pub mod _rdif_prelude {

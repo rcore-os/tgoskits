@@ -284,7 +284,7 @@ impl ProcMagicLink {
                         NsFd::Mnt(mount)
                     }
                     NamespaceEntry::Pid => NsFd::Pid(thread.active_pid_namespace()),
-                    NamespaceEntry::Net => NsFd::Net(ns.net_ns.clone()),
+                    NamespaceEntry::Net => NsFd::Net(thread.network_namespace()),
                     NamespaceEntry::User => NsFd::User(thread.cred().user_namespace().clone()),
                     NamespaceEntry::Cgroup => NsFd::Cgroup(ns.cgroup_ns.clone()),
                 };

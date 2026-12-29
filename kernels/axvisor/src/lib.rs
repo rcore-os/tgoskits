@@ -6,7 +6,7 @@ extern crate alloc;
 use core::marker::PhantomData;
 
 #[cfg(all(target_env = "musl", feature = "net"))]
-pub use ax_net as net;
+pub use ax_net_runtime as net;
 /// Hardware interfaces used by the kernel runtime.
 #[cfg(target_env = "musl")]
 pub use ax_plat as platform;

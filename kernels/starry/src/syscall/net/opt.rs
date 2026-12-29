@@ -1,7 +1,7 @@
 use alloc::{sync::Arc, vec};
 use core::num::NonZeroU8;
 
-use ax_net::{
+use ax_net_runtime::{
     InterfaceId, SocketOps,
     options::{
         Configurable, DEFAULT_IP_TTL, GetSocketOption, SetSocketOption, TcpCongestionControl,
@@ -367,7 +367,8 @@ fn write_tcp_info(
 
 fn tcp_congestion_name(congestion_control: TcpCongestionControl) -> &'static [u8] {
     match congestion_control {
-        TcpCongestionControl::None => b"none",
+        TcpCongestionControl::Reno => b"reno",
+        TcpCongestionControl::Cubic => b"cubic",
     }
 }
 
@@ -413,10 +414,10 @@ fn read_tcp_congestion(
 
     let mut active = TcpCongestionControl::default();
     socket.get_option(GetSocketOption::TcpCongestionControl(&mut active))?;
-    if requested_name == tcp_congestion_name(active) {
-        Ok(active)
-    } else {
-        Err(StarryError::from(Errno::ENOENT))
+    match requested_name {
+        b"reno" => Ok(TcpCongestionControl::Reno),
+        b"cubic" => Ok(TcpCongestionControl::Cubic),
+        _ => Err(StarryError::from(Errno::ENOENT)),
     }
 }
 
@@ -431,7 +432,7 @@ fn ensure_ipv6_socket(socket: &Socket) -> StarryResult<()> {
 mod conv {
     use core::mem::{align_of, size_of};
 
-    use ax_net::options::UnixCredentials;
+    use ax_net_runtime::options::UnixCredentials;
     use linux_raw_sys::{general::timeval, net::ucred};
 
     use crate::{StarryError, StarryResult, time::TimeValueLike};
@@ -528,8 +529,8 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_REUSEPORT) => ReusePort as IntBool,
             (SOL_SOCKET, SO_ERROR) => Error,
             (SOL_SOCKET, SO_DONTROUTE) => DontRoute as IntBool,   // stored but routing logic ignores it
-            (SOL_SOCKET, SO_SNDBUF) => SendBuffer as Int<usize>,  // TODO: set is no-op, smoltcp uses fixed buffer
-            (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as Int<usize>,// TODO: set is no-op, smoltcp uses fixed buffer
+            (SOL_SOCKET, SO_SNDBUF) => SendBuffer as Int<usize>,
+            (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as Int<usize>,
             (SOL_SOCKET, SO_KEEPALIVE) => KeepAlive as IntBool,
             (SOL_SOCKET, SO_RCVTIMEO) => ReceiveTimeout as Duration,
             (SOL_SOCKET, SO_SNDTIMEO) => SendTimeout as Duration,
@@ -552,19 +553,16 @@ macro_rules! call_dispatch {
             (PROTO_IP, IP_RECVERR) => RecvErr as IntBool,  // TODO: hardcoded false, no errqueue support
             // Path-MTU discovery mode is stored for ABI compatibility (dnsmasq TFTP sets
             // IP_PMTUDISC_DONT on its transfer socket and aborts the transfer if the call fails);
-            // smoltcp does not model path-MTU discovery, so it has no wire effect.
             (PROTO_IP, linux_raw_sys::net::IP_MTU_DISCOVER) => IpMtuDiscover as Int<u8>,
             // ---- Not yet implemented (add as needed) ----
             // (SOL_SOCKET, SO_LINGER) => ...,         // TODO: needs close() linger semantics
             // (SOL_SOCKET, SO_RCVLOWAT) => ...,       // TODO: needs kernel support
             // (SOL_SOCKET, SO_SNDLOWAT) => ...,       // TODO: needs kernel support
-            // (PROTO_TCP, TCP_CORK) => ...,           // TODO: needs smoltcp support
             // (PROTO_TCP, TCP_DEFER_ACCEPT) => ...,   // TODO: needs kernel support
             // (PROTO_TCP, TCP_QUICKACK) => ...,       // TODO: needs kernel support
             // (PROTO_TCP, TCP_SYNCNT) => ...,         // TODO: needs kernel support
             // (PROTO_TCP, TCP_WINDOW_CLAMP) => ...,   // TODO: needs kernel support
             // (PROTO_IP, IP_OPTIONS) => ...,          // TODO: needs kernel support
-            // (IPPROTO_IPV6, IPV6_V6ONLY) => ...,     // TODO: currently hardcoded inline
         }
     }};
     ($dispatch:ident, $in:expr, $($pat:pat => $which:ident $(as $conv:ty)?),* $(,)?) => {
@@ -640,6 +638,16 @@ pub fn sys_getsockopt(
         return Ok(0);
     }
 
+    if let SockOptSocket::Packet(ref socket) = socket_file {
+        use linux_raw_sys::net::{AF_PACKET, SO_DOMAIN, SO_TYPE, SOL_SOCKET};
+        let value = match (level, optname) {
+            (SOL_SOCKET, SO_DOMAIN) => AF_PACKET as i32,
+            (SOL_SOCKET, SO_TYPE) => socket.socket_type() as i32,
+            _ => return Err(Errno::ENOPROTOOPT.into()),
+        };
+        write_fixed(current, optval, optlen_ptr, optlen, value)?;
+        return Ok(0);
+    }
     if let SockOptSocket::Netlink(ref socket) = socket_file {
         use linux_raw_sys::{
             net::{
@@ -697,7 +705,7 @@ pub fn sys_getsockopt(
     // transports have multiple Linux-visible socket types, so query their
     // per-socket options instead.
     {
-        use ax_net::Socket as SocketInner;
+        use ax_net_runtime::Socket as SocketInner;
         use linux_raw_sys::net::{
             SO_ACCEPTCONN, SO_BINDTODEVICE, SO_TYPE, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET,
         };
@@ -738,8 +746,13 @@ pub fn sys_getsockopt(
     }
 
     if level == IPPROTO_IPV6 as u32 && optname == IPV6_V6ONLY {
-        // TODO: Store and enforce IPV6_V6ONLY once native IPv6 sockets exist.
-        write_fixed(current, optval, optlen_ptr, optlen, 0_i32)?;
+        ensure_ipv6_socket(&socket)?;
+        let enabled = match &**socket {
+            ax_net_runtime::Socket::Tcp(tcp) => tcp.ipv6_only(),
+            ax_net_runtime::Socket::Udp(udp) => udp.ipv6_only(),
+            _ => return Err(Errno::ENOPROTOOPT.into()),
+        };
+        write_fixed(current, optval, optlen_ptr, optlen, i32::from(enabled))?;
         return Ok(0);
     }
 
@@ -795,7 +808,7 @@ pub fn sys_getsockopt(
     }
 
     {
-        use ax_net::Socket as SocketInner;
+        use ax_net_runtime::Socket as SocketInner;
         if level == PROTO_TCP && optname == TCP_INFO {
             if socket.ip_domain() == AF_INET && matches!(&**socket, SocketInner::Udp(_)) {
                 return Err(StarryError::from(Errno::EOPNOTSUPP));
@@ -980,8 +993,13 @@ pub fn sys_setsockopt(
     }
 
     if level == IPPROTO_IPV6 as u32 && optname == IPV6_V6ONLY {
-        // TODO: Store and enforce IPV6_V6ONLY once native IPv6 sockets exist.
-        let _ = get::<i32>(current, optval, optlen)?;
+        ensure_ipv6_socket(&socket)?;
+        let enabled = get::<i32>(current, optval, optlen)? != 0;
+        match &**socket {
+            ax_net_runtime::Socket::Tcp(tcp) => tcp.set_ipv6_only(enabled)?,
+            ax_net_runtime::Socket::Udp(udp) => udp.set_ipv6_only(enabled)?,
+            _ => return Err(Errno::ENOPROTOOPT.into()),
+        }
         return Ok(0);
     }
 

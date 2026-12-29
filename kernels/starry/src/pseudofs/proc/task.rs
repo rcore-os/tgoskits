@@ -689,6 +689,15 @@ impl ProcDirOps for ThreadDir {
             ThreadEntry::GidMap => id_map_node(fs, task_ref, IdMapKind::Gid, mode(bits)),
             ThreadEntry::Setgroups => id_map_node(fs, task_ref, IdMapKind::Setgroups, mode(bits)),
             ThreadEntry::Cgroup => cgroup_file(fs, task.as_thread().proc_data.identity()).into(),
+            ThreadEntry::Net => {
+                let view = crate::namespace::NetNamespaceView::new(task.as_thread().network_namespace());
+                let arp = view.clone();
+                let mut net = super::DirSchema::new();
+                net.add("arp", SimpleFile::new_regular(fs.clone(), move || Ok(super::render_proc_net_arp(&arp))));
+                net.add("dev", SimpleFile::new_regular(fs.clone(), move || Ok(super::render_proc_net_dev(&view))));
+                net.add("snmp", SimpleFile::new_regular(fs.clone(), || Ok(super::render_proc_net_snmp())));
+                NodeOpsMux::Dir(super::SimpleDir::new_maker(fs, Arc::new(net)))
+            }
             ThreadEntry::Ns => {
                 let identity = self.inodes.node(
                     &pid,

@@ -141,6 +141,7 @@ fn do_poll(
     with_blocked_signals(sigmask, || {
         let wait = poll_shared(
             || {
+                current.as_thread().ring_work.run(current);
                 let res = collect_ready_poll_events(&fds, &revent_indices, poll_fds);
                 if res > 0 {
                     return Poll::Ready(Ok(res as _));

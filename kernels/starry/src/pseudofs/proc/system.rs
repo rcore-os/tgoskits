@@ -268,8 +268,8 @@ pub(super) fn render_stat() -> VfsResult<String> {
     Ok(buf)
 }
 
-pub(super) fn render_proc_net_arp() -> String {
-    let mut entries = ax_net::arp_entries();
+pub(super) fn render_proc_net_arp(network: &crate::namespace::NetNamespaceView) -> String {
+    let mut entries = network.runtime().arp_entries();
     entries.sort_by(|a, b| {
         a.device
             .cmp(&b.device)
@@ -301,12 +301,12 @@ pub(super) fn render_proc_net_arp() -> String {
     buf
 }
 
-pub(super) fn render_proc_net_dev() -> String {
-    let stats = ax_net::net_dev_stats();
+pub(super) fn render_proc_net_dev(network: &crate::namespace::NetNamespaceView) -> String {
+    let stats = network.runtime().net_dev_stats();
     render_proc_net_dev_from_stats(&stats)
 }
 
-fn render_proc_net_dev_from_stats(stats: &[ax_net::NetDevStats]) -> String {
+fn render_proc_net_dev_from_stats(stats: &[ax_net_runtime::NetDevStats]) -> String {
     // Header matches Linux dev_seq_show() in net/core/net-procfs.c exactly.
     let mut buf = "Inter-|   Receive                                                |  Transmit\n \
                    face |bytes    packets errs drop fifo frame compressed multicast|bytes    \
@@ -344,12 +344,8 @@ fn render_proc_net_dev_from_stats(stats: &[ax_net::NetDevStats]) -> String {
 }
 
 pub(super) fn render_proc_net_snmp() -> String {
-    // Smoltcp 0.13.1 does not expose per-protocol cumulative counters
-    // (retransmits, out-of-order, etc.) through its public socket API.
-    // This file exists for Linux compatibility and reports zero counters;
-    // real values will be populated when the necessary infrastructure is
-    // added to the network stack.
-    //
+    // The runtime has no per-protocol cumulative counters yet.
+    // The fields below preserve the existing proc ABI.
     // TCP header/data layout matches Linux snmp4_tcp_list (net/ipv4/proc.c).
     // UDP header/data layout matches Linux snmp4_udp_list including the
     // MemErrors field added in Linux 4.2.

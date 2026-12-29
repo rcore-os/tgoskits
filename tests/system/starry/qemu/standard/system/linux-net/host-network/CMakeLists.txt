@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(host-network C)
+add_executable(host-network src/main.c)
+target_compile_options(host-network PRIVATE -Wall -Wextra -Werror)
+install(TARGETS host-network RUNTIME DESTINATION usr/bin/starry-test-suit)

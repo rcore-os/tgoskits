@@ -132,7 +132,7 @@ pub fn run() {}
 #[cfg(feature = "arceos")]
 fn execute() -> std::io::Result<()> {
     let rounds = check_rounds()?;
-    let interface = ax_net::interface_by_name("eth0")
+    let interface = ax_net_runtime::interface_by_name("eth0")
         .ok_or_else(|| std::io::Error::other("eth0 was not discovered"))?;
     let identity = Arc::new(PeerIdentity::for_mac(interface.mac.map(|mac| mac.0))?);
     let vm_tag = &identity.tag;
@@ -143,15 +143,15 @@ fn execute() -> std::io::Result<()> {
     let peer_ip = peer_ip_of(local_ip)?;
     // A physical uplink can finish DHCP before the app starts. Replace that
     // lease with the test address instead of treating it as a duplicate.
-    if let Some(current) = ax_net::ipv4_config("eth0") {
-        ax_net::remove_interface_ipv4(
+    if let Some(current) = ax_net_runtime::ipv4_config("eth0") {
+        ax_net_runtime::remove_interface_ipv4(
             interface.id,
             Ipv4Addr::from(current.address.address().octets()),
             current.address.prefix_len(),
         )
         .map_err(|error| std::io::Error::other(format!("clear eth0 address: {error}")))?;
     }
-    ax_net::set_interface_ipv4(interface.id, local_ip, IPV4_PREFIX_LEN)
+    ax_net_runtime::set_interface_ipv4(interface.id, local_ip, IPV4_PREFIX_LEN)
         .map_err(|error| std::io::Error::other(format!("configure eth0: {error}")))?;
     let guest_cpus = thread::available_parallelism()
         .map_err(|error| std::io::Error::other(format!("guest CPU count: {error}")))?;
@@ -556,7 +556,7 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// IPv4 configuration and the MAC address.
 #[cfg(feature = "arceos")]
 fn interface_report() -> String {
-    let interfaces = ax_net::interfaces();
+    let interfaces = ax_net_runtime::interfaces();
     let mut report = format!("count={}", interfaces.len());
     for interface in interfaces {
         let mac = interface

@@ -9,7 +9,7 @@ use linux_raw_sys::general::{
 use crate::{
     StarryError,
     file::{NsFd, PidFd, PreparedFileTable, get_file_like, prepare_private_file_table},
-    namespace::NsProxy,
+    namespace::{NetNamespace, NetNamespaceRef, NsProxy},
     task::{Cred, ProcessNamespaceUpdate, Thread},
 };
 
@@ -29,6 +29,16 @@ const SUPPORTED_SETNS_FLAGS: u32 = SUPPORTED_NS_FLAGS & !CLONE_FILES;
 /// Joining a user namespace additionally prepares its own credential snapshot.
 fn may_join(thread: &Thread) -> bool {
     thread.cred().has_cap_sys_admin()
+}
+
+fn check_network_join(thread: &Thread, target: &NetNamespaceRef) -> crate::StarryResult<()> {
+    let owner = target.lock_irqsave().user_namespace().clone();
+    let cred = thread.cred();
+    let cap = linux_raw_sys::general::CAP_SYS_ADMIN;
+    if !cred.has_local_cap(cap) || !cred.has_cap_in(&owner, cap) {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    Ok(())
 }
 
 fn prepare_user_namespace_join(
@@ -67,6 +77,7 @@ struct PreparedUnshare {
     file_table: Option<PreparedFileTable>,
     fs_context: Option<FsContextScope>,
     nsproxy: Option<Arc<NsProxy>>,
+    network: Option<NetNamespaceRef>,
     credentials: Option<Arc<Cred>>,
 }
 
@@ -94,7 +105,7 @@ impl PreparedUnshare {
         } else {
             None
         };
-        if flags & (CLONE_NEWNS | CLONE_NEWCGROUP) != 0
+        if flags & (CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWNET) != 0
             && !credentials.as_ref().map_or_else(
                 || {
                     thread
@@ -125,9 +136,6 @@ impl PreparedUnshare {
                     resource_owner.clone(),
                 );
             }
-            if flags & CLONE_NEWNET != 0 {
-                nsproxy.unshare_net(resource_owner.clone());
-            }
             if flags & CLONE_NEWIPC != 0 {
                 nsproxy.unshare_ipc();
             }
@@ -136,6 +144,8 @@ impl PreparedUnshare {
             }
         }
 
+        let network = (flags & CLONE_NEWNET != 0)
+            .then(|| NetNamespace::create(resource_owner.clone()));
         let want_mount_namespace = flags & CLONE_NEWNS != 0;
         let fs_context = if want_mount_namespace || flags & CLONE_FS != 0 {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
@@ -151,6 +161,7 @@ impl PreparedUnshare {
             file_table,
             fs_context,
             nsproxy: nsproxy.map(Arc::new),
+            network,
             credentials,
         })
     }
@@ -160,12 +171,14 @@ impl PreparedUnshare {
             file_table,
             fs_context,
             nsproxy,
+            network,
             credentials,
         } = self;
 
         if let Some(credentials) = credentials {
             thread.set_cred_single(credentials);
         }
+        if let Some(network) = network { thread.set_network_namespace(network); }
         let retired_files = file_table
             .map(|replacement| crate::file::replace_current_file_table(thread, replacement));
         let retired_fs = fs_context.map(|replacement| {
@@ -206,11 +219,10 @@ pub fn sys_unshare(current: &crate::task::UserTaskRef, flags: usize) -> crate::S
         flags |= CLONE_FS;
     }
 
-    // Starry currently stores namespaces per process rather than per Linux
-    // task. Serialize writers while all allocation and namespace cloning occur
+    // Serialize process-wide writers while allocation and namespace cloning occur
     // outside the short raw publication lock.
     let namespace_update =
-        (flags & UNSHARE_NAMESPACE_FLAGS != 0).then(|| thread.proc_data.namespace_update());
+        (flags & (UNSHARE_NAMESPACE_FLAGS & !CLONE_NEWNET) != 0).then(|| thread.proc_data.namespace_update());
     let prepared = PreparedUnshare::prepare(flags, thread, namespace_update.as_ref())?;
     prepared.commit(thread, namespace_update);
 
@@ -279,6 +291,11 @@ fn setns_via_nsfd(
     let curr = current;
     let thread = curr.as_thread();
     let proc_data = &thread.proc_data;
+    if let NsFd::Net(network) = nsfd {
+        check_network_join(thread, network)?;
+        thread.set_network_namespace(network.clone());
+        return Ok(0);
+    }
     if !may_join(thread) {
         return Err(StarryError::OperationNotPermitted);
     }
@@ -323,7 +340,7 @@ fn setns_via_nsfd(
             return Ok(0);
         }
         NsFd::Pid(ns) => nsproxy.set_ns_pid(ns.clone()),
-        NsFd::Net(ns) => nsproxy.set_ns_net(ns.clone()),
+        NsFd::Net(_) => unreachable!("network membership handled above"),
         NsFd::Cgroup(ns) => nsproxy.set_ns_cgroup(ns.clone()),
         NsFd::User(_) => {}
     }
@@ -377,6 +394,16 @@ fn setns_via_pidfd(
     let curr = current;
     let thread = curr.as_thread();
     let proc_data = &thread.proc_data;
+    let target_network = if nstype & CLONE_NEWNET != 0 {
+        let task = pidfd.process_identity().live_task().ok_or(StarryError::NoSuchProcess)?;
+        let target = task.as_thread().network_namespace();
+        check_network_join(thread, &target)?;
+        if nstype == CLONE_NEWNET {
+            thread.set_network_namespace(target);
+            return Ok(0);
+        }
+        Some(target)
+    } else { None };
     if !may_join(thread) {
         return Err(StarryError::OperationNotPermitted);
     }
@@ -425,8 +452,8 @@ fn setns_via_pidfd(
     if nstype & CLONE_NEWPID != 0 {
         nsproxy.set_ns_pid(target_proc.identity().active_namespace());
     }
-    if nstype & CLONE_NEWNET != 0 {
-        nsproxy.set_ns_net(target_nsproxy.net_ns.clone());
+    if let Some(network) = target_network {
+        thread.set_network_namespace(network);
     }
     if nstype & CLONE_NEWCGROUP != 0 {
         nsproxy.set_ns_cgroup(target_nsproxy.cgroup_ns.clone());

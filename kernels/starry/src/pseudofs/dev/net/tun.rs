@@ -7,7 +7,7 @@
 
 use alloc::sync::Arc;
 
-use ax_net::{InterfaceKind, TunShared};
+use ax_net_runtime::{InterfaceKind, TunShared};
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use bytemuck::{Pod, Zeroable};
@@ -134,11 +134,8 @@ impl TunFile {
         if self.attachment.lock_irqsave().is_some() {
             return Err(VfsError::AlreadyExists);
         }
-        if !self.network.is_root() {
-            return Err(VfsError::OperationNotSupported);
-        }
         let attachment = attach(current, &self.network, ifreq_name(&ifr)?, ifreq_flags(&ifr))?;
-        let interface = ax_net::tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
+        let interface = self.network.runtime().tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
         set_ifreq_name(&mut ifr, &interface.name);
         *self.attachment.lock_irqsave() = Some(attachment);
         // As in Linux, a fault while copying the name back keeps the attachment.
@@ -146,9 +143,9 @@ impl TunFile {
         Ok(0)
     }
 
-    fn get_iff(current: &UserTaskRef, arg: usize, attachment: &Attachment) -> VfsResult<usize> {
+    fn get_iff(&self, current: &UserTaskRef, arg: usize, attachment: &Attachment) -> VfsResult<usize> {
         let mut ifr = Ifreq::zeroed();
-        let interface = ax_net::tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
+        let interface = self.network.runtime().tun_interface(&attachment.shared).ok_or(VfsError::NoSuchDevice)?;
         set_ifreq_name(&mut ifr, &interface.name);
         let kind = match attachment.kind {
             InterfaceKind::Tap => IFF_TAP,
@@ -191,7 +188,7 @@ fn attach(
             if flags & UNSUPPORTED_FEATURES != 0 {
                 return Err(VfsError::InvalidInput);
             }
-            let shared = ax_net::tun_shared_by_id(interface.id).ok_or(VfsError::InvalidInput)?;
+            let shared = network.runtime().tun_shared_by_id(interface.id).ok_or(VfsError::InvalidInput)?;
             if !shared.try_attach() {
                 return Err(VfsError::ResourceBusy);
             }
@@ -215,7 +212,7 @@ fn attach(
             if flags & UNSUPPORTED_FEATURES != 0 {
                 return Err(VfsError::InvalidInput);
             }
-            let shared = ax_net::create_tun(name, kind).map_err(StarryError::from)?;
+            let shared = network.runtime().create_tun(name, kind).map_err(StarryError::from)?;
             if !shared.try_attach() {
                 unreachable!("a new TUN interface has a free queue");
             }
@@ -320,7 +317,7 @@ impl DeviceDriver for TunFile {
             _ => {
                 let attachment = self.attached()?;
                 match cmd {
-                    TUNGETIFF => Self::get_iff(current, arg, &attachment),
+                    TUNGETIFF => self.get_iff(current, arg, &attachment),
                     TUNSETPERSIST => {
                         let _control = TUN_CONTROL.lock();
                         attachment.shared.set_persist(arg != 0);
@@ -349,7 +346,7 @@ impl DeviceDriver for TunFile {
         shared.detach();
         if !shared.is_persistent() {
             shared.mark_dying();
-            ax_net::destroy_tun(&shared);
+            self.network.runtime().destroy_tun(&shared);
         }
     }
 }

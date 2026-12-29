@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use ax_net::{self, InterfaceKind, Ipv4InterfaceConfig};
+use ax_net_runtime::{self, InterfaceKind, Ipv4InterfaceConfig};
 
 use crate::guest_console;
 
@@ -56,15 +56,17 @@ fn ready_interface() -> Option<InterfaceAddress> {
     if !crate::control::is_listening() {
         return None;
     }
-    ax_net::interfaces().into_iter().find_map(|interface| {
-        (interface.kind != InterfaceKind::Loopback)
-            .then_some(interface.ipv4)
-            .flatten()
-            .map(|ipv4| InterfaceAddress {
-                name: interface.name,
-                ipv4,
-            })
-    })
+    ax_net_runtime::interfaces()
+        .into_iter()
+        .find_map(|interface| {
+            (interface.kind != InterfaceKind::Loopback)
+                .then_some(interface.ipv4)
+                .flatten()
+                .map(|ipv4| InterfaceAddress {
+                    name: interface.name,
+                    ipv4,
+                })
+        })
 }
 
 fn submit_access_banner(interface: &InterfaceAddress) {

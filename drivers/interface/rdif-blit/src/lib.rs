@@ -5,10 +5,8 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 
-pub use rdif_base::{
-    DriverGeneric,
-    operation::{Completion, OperationId, Submission, SubmitError},
-};
+pub use ax_operation::{Completion, OperationId, Submission, SubmitError};
+pub use rdif_base::DriverGeneric;
 pub use rdif_image::{ImageMapping, LayoutError, Point, Rect, Size};
 
 /// One image and the window used by an operation.

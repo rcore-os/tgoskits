@@ -12,7 +12,7 @@ use core::{
 };
 
 use ax_io::{Cursor, IoBuf, IoBufMut, Read, Write};
-use ax_net::{
+use ax_net_runtime::{
     ConnectStatus, InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind, NetError, RecvFlags,
     RecvOptions, SendCredentials, SendFlags, SendOptions, Socket as SocketInner, SocketAddrEx,
     SocketOps, SocketWaitPolicy,
@@ -78,7 +78,7 @@ impl Socket {
         Self::in_network(inner, ip_domain, NetNamespaceView::current())
     }
 
-    fn in_network(inner: SocketInner, ip_domain: u32, network: NetNamespaceView) -> Self {
+    pub(crate) fn in_network(inner: SocketInner, ip_domain: u32, network: NetNamespaceView) -> Self {
         Self {
             network,
             inner,
@@ -202,6 +202,20 @@ impl Socket {
         self.ip_domain
     }
 
+    pub(crate) fn is_stream_socket(&self) -> bool {
+        match &self.inner {
+            SocketInner::Tcp(_) => true,
+            SocketInner::Unix(_) => {
+                let mut ty = 0;
+                self.inner.get_option(GetSocketOption::SocketType(&mut ty)).is_ok()
+                    && ty == linux_raw_sys::net::SOCK_STREAM as i32
+            }
+            #[cfg(feature = "net")]
+            SocketInner::Vsock(_) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_inet(&self) -> bool {
         matches!(
             &self.inner,
@@ -263,12 +277,15 @@ fn wait_socket_io<P, F, T>(
     events: IoEvents,
     policy: SocketWaitPolicy,
     timeout_error: StarryError,
-    operation: F,
+    mut operation: F,
 ) -> StarryResult<T>
 where
     P: Pollable + ?Sized,
-    F: FnMut() -> ax_net::NetResult<T>,
+    F: FnMut() -> ax_net_runtime::NetResult<T>,
 {
+    if policy.nonblocking {
+        return Ok(operation()?);
+    }
     match block_on_user_timeout(
         current,
         policy.timeout,
@@ -395,18 +412,17 @@ pub(super) fn device_ioctl(
                 let flags = read_ifreq_flags(current, arg)?;
                 require_net_admin(network, current)?;
                 let info = read_ifreq_interface(network, current, arg)?;
-                if info.kind.is_tun_tap() {
-                    ax_net::set_interface_up(info.id, flags & IFF_UP as i16 != 0)?;
+                if info.kind.is_tun_tap() || info.id == ax_net_runtime::InterfaceId::LOOPBACK {
+                    network.runtime().set_interface_up(info.id, flags & IFF_UP as i16 != 0)?;
                 } else if flags != link::ifreq_flags(info.flags) {
                     return Err(StarryError::OperationNotSupported);
                 }
             }
             SIOCSIFNAME => {
                 require_net_admin(network, current)?;
-                require_initial_network_control(network)?;
                 let info = read_ifreq_interface(network, current, arg)?;
                 let name = read_ifreq_name(current, arg + IFREQ_DATA_OFFSET)?;
-                ax_net::rename_tun(info.id, &name)?;
+                network.runtime().rename_tun(info.id, &name)?;
             }
             SIOCSIFMTU => {
                 let mtu = i32::from_ne_bytes(read_user_bytes::<4>(
@@ -416,24 +432,21 @@ pub(super) fn device_ioctl(
                 require_net_admin(network, current)?;
                 let info = read_ifreq_interface(network, current, arg)?;
                 let mtu = usize::try_from(mtu).map_err(|_| StarryError::InvalidInput)?;
-                require_initial_network_control(network)?;
-                ax_net::set_interface_mtu(info.id, mtu)?;
+                network.runtime().set_interface_mtu(info.id, mtu)?;
             }
             SIOCSIFADDR => {
                 let sockaddr = read_ifreq_sockaddr(current, arg)?;
                 require_net_admin(network, current)?;
                 let ip = sockaddr_in_address(&sockaddr)?;
                 let info = read_ifreq_interface(network, current, arg)?;
-                require_initial_network_control(network)?;
-                set_interface_address(&info, ip)?;
+                set_interface_address(network, &info, ip)?;
             }
             SIOCSIFNETMASK => {
                 let sockaddr = read_ifreq_sockaddr(current, arg)?;
                 require_net_admin(network, current)?;
                 let mask = sockaddr_in_address(&sockaddr)?;
                 let info = read_ifreq_interface(network, current, arg)?;
-                require_initial_network_control(network)?;
-                set_interface_netmask(&info, mask)?;
+                set_interface_netmask(network, &info, mask)?;
             }
             SIOCADDRT | SIOCDELRT => write_route(network, current, cmd, arg)?,
             SIOCGIFADDR => {
@@ -549,17 +562,6 @@ pub(super) fn require_net_admin(
     }
 }
 
-/// Mutable interface and route state still belongs to the initial namespace.
-/// A child namespace may observe loopback and repeat its existing flags, but
-/// must not use its local capabilities to change the shared network service.
-pub(super) fn require_initial_network_control(network: &NetNamespaceView) -> StarryResult<()> {
-    if network.is_root() {
-        Ok(())
-    } else {
-        Err(StarryError::OperationNotSupported)
-    }
-}
-
 fn read_ifreq_sockaddr(current: &crate::task::UserTaskRef, arg: usize) -> StarryResult<[u8; 16]> {
     read_user_bytes::<16>(current, (arg + IFREQ_DATA_OFFSET) as *const u8)
 }
@@ -600,7 +602,7 @@ fn mask_prefix(mask: [u8; 4], address: [u8; 4]) -> Option<u8> {
 
 /// `SIOCSIFADDR` in `devinet_ioctl`: replaces the address, taking a classful
 /// prefix, or /32 on a point-to-point link.
-fn set_interface_address(info: &InterfaceInfo, ip: [u8; 4]) -> StarryResult<()> {
+fn set_interface_address(network: &NetNamespaceView, info: &InterfaceInfo, ip: [u8; 4]) -> StarryResult<()> {
     let classful = classful_prefix(ip).ok_or(StarryError::InvalidInput)?;
     if let Some(current) = info.ipv4 {
         let current = current.address;
@@ -608,7 +610,7 @@ fn set_interface_address(info: &InterfaceInfo, ip: [u8; 4]) -> StarryResult<()> 
             return Ok(());
         }
         let address = core::net::Ipv4Addr::from(current.address().octets());
-        ax_net::remove_interface_ipv4(info.id, address, current.prefix_len())?;
+        network.runtime().remove_interface_ipv4(info.id, address, current.prefix_len())?;
     }
     let address = core::net::Ipv4Addr::from(ip);
     // `inet_insert_ifa` discards an all-zero local address.
@@ -620,11 +622,11 @@ fn set_interface_address(info: &InterfaceInfo, ip: [u8; 4]) -> StarryResult<()> 
     } else {
         classful
     };
-    Ok(ax_net::set_interface_ipv4(info.id, address, prefix)?)
+    Ok(network.runtime().set_interface_ipv4(info.id, address, prefix)?)
 }
 
 /// `SIOCSIFNETMASK` in `devinet_ioctl`.
-fn set_interface_netmask(info: &InterfaceInfo, mask: [u8; 4]) -> StarryResult<()> {
+fn set_interface_netmask(network: &NetNamespaceView, info: &InterfaceInfo, mask: [u8; 4]) -> StarryResult<()> {
     let current = info
         .ipv4
         .ok_or(StarryError::from(Errno::EADDRNOTAVAIL))?
@@ -634,8 +636,8 @@ fn set_interface_netmask(info: &InterfaceInfo, mask: [u8; 4]) -> StarryResult<()
         return Ok(());
     }
     let address = core::net::Ipv4Addr::from(current.address().octets());
-    ax_net::remove_interface_ipv4(info.id, address, current.prefix_len())?;
-    Ok(ax_net::set_interface_ipv4(info.id, address, prefix)?)
+    network.runtime().remove_interface_ipv4(info.id, address, current.prefix_len())?;
+    Ok(network.runtime().set_interface_ipv4(info.id, address, prefix)?)
 }
 
 /// `SIOCADDRT` and `SIOCDELRT`: `ip_rt_ioctl` over `rtentry_to_fib_config`.
@@ -689,12 +691,11 @@ fn write_route(
         .and_then(|name| network.interface_by_name(name))
         .ok_or(StarryError::NoSuchDevice)?;
 
-    require_initial_network_control(network)?;
     let gateway = (family(RT_GATEWAY) == AF_INET as u16 && address(RT_GATEWAY) != [0; 4])
         .then(|| core::net::Ipv4Addr::from(address(RT_GATEWAY)));
     let destination = core::net::Ipv4Addr::from(destination);
     if cmd == SIOCDELRT {
-        return ax_net::del_route(info.id, destination, prefix, gateway).map_err(
+        return network.runtime().del_route(info.id, destination, prefix, gateway).map_err(
             |error| match error {
                 NetError::NotFound => Errno::ESRCH.into(),
                 error => error.into(),
@@ -708,7 +709,7 @@ fn write_route(
     if !info.flags.contains(InterfaceFlags::UP) {
         return Err(Errno::ENETDOWN.into());
     }
-    Ok(ax_net::add_route(info.id, destination, prefix, gateway)?)
+    Ok(network.runtime().add_route(info.id, destination, prefix, gateway)?)
 }
 
 fn sockaddr_in_bytes(ip: [u8; 4]) -> [u8; 16] {
@@ -753,7 +754,7 @@ fn write_ifconf_entry(
     Ok(vm_write_slice(current, (buf + offset) as *mut u8, &ifreq)?)
 }
 
-fn interface_ipv4(info: &InterfaceInfo) -> StarryResult<ax_net::Ipv4InterfaceConfig> {
+fn interface_ipv4(info: &InterfaceInfo) -> StarryResult<ax_net_runtime::Ipv4InterfaceConfig> {
     // `devinet_ioctl` answers a device without an IPv4 address this way.
     info.ipv4.ok_or(StarryError::from(Errno::EADDRNOTAVAIL))
 }
@@ -765,7 +766,7 @@ fn ipv4_netmask(prefix_len: u8) -> [u8; 4] {
     (!0u32 << (32 - prefix_len)).to_be_bytes()
 }
 
-pub(super) fn ipv4_broadcast(config: ax_net::Ipv4InterfaceConfig) -> [u8; 4] {
+pub(super) fn ipv4_broadcast(config: ax_net_runtime::Ipv4InterfaceConfig) -> [u8; 4] {
     let ip = u32::from_be_bytes(config.address.address().octets());
     let mask = u32::from_be_bytes(ipv4_netmask(config.address.prefix_len()));
     (ip | !mask).to_be_bytes()

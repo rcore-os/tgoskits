@@ -132,6 +132,14 @@ impl TxChecksumCapabilities {
     /// The queue calculates TCP and UDP checksums for IPv4 and IPv6 packets.
     pub const TCP_UDP: Self = Self(0b1111);
 
+    /// TCP segmentation and checksum generation for IPv4.
+    pub const TSO_IPV4: Self = Self(1 << 4);
+
+    /// Returns whether this queue can segment TCP for this IP version.
+    pub const fn supports_tso(self, network: TxNetworkProtocol) -> bool {
+        matches!(network, TxNetworkProtocol::Ipv4) && self.0 & Self::TSO_IPV4.0 != 0
+    }
+
     /// Combines independent checksum capabilities.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -972,6 +980,12 @@ pub enum TxNotify {
 pub struct TxSubmitOptions {
     /// None preserves transport checksum bytes supplied by the caller.
     pub checksum: Option<TxChecksumOffload>,
+    /// TCP payload bytes per segment. Requires a matching TCP checksum
+    /// request and a queue advertising segmentation for that IP version.
+    pub tso_mss: Option<u16>,
+    /// Stable flow hash for choosing one TX queue. A busy selected queue
+    /// must apply backpressure so packets of a flow cannot overtake it.
+    pub flow_hash: Option<u32>,
     /// Device-notification policy for this submission.
     pub notify: TxNotify,
 }
@@ -981,6 +995,8 @@ impl TxSubmitOptions {
     pub const fn immediate(checksum: Option<TxChecksumOffload>) -> Self {
         Self {
             checksum,
+            tso_mss: None,
+            flow_hash: None,
             notify: TxNotify::Immediate,
         }
     }
@@ -990,6 +1006,8 @@ impl TxSubmitOptions {
     pub const fn deferred(checksum: Option<TxChecksumOffload>) -> Self {
         Self {
             checksum,
+            tso_mss: None,
+            flow_hash: None,
             notify: TxNotify::Deferred,
         }
     }
@@ -1028,7 +1046,7 @@ pub trait ITxQueue: Send + 'static {
         buffer: DmaBuffer,
         options: TxSubmitOptions,
     ) -> Result<(), SubmitError> {
-        if options.checksum.is_some() {
+        if options.checksum.is_some() || options.tso_mss.is_some() {
             Err(SubmitError::new(buffer, NetError::NotSupported))
         } else {
             self.submit(buffer)

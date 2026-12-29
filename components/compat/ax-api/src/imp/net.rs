@@ -1,6 +1,6 @@
 use core::net::{IpAddr, SocketAddr};
 
-use ax_net::{
+use ax_net_runtime::{
     ConnectStatus, NetError, RecvFlags, RecvOptions, SendOptions, Shutdown, Socket, SocketAddrEx,
     SocketOps, SocketWaitPolicy,
     options::{Configurable, SetSocketOption},
@@ -252,7 +252,7 @@ pub fn ax_udp_poll(socket: &AxUdpSocketHandle) -> ApiResult<AxPollState> {
 ////////////////////////////////////////////////////////////////////////////////
 
 pub fn ax_dns_query(domain_name: &str) -> ApiResult<alloc::vec::Vec<IpAddr>> {
-    Ok(ax_net::dns_query(domain_name)?)
+    Ok(ax_net_runtime::dns_query(domain_name)?)
 }
 
 fn into_ip_addr(addr: SocketAddrEx) -> ApiResult<SocketAddr> {
@@ -268,7 +268,7 @@ fn wait_socket_io<P, F, T>(
 ) -> ApiResult<T>
 where
     P: Pollable + ?Sized,
-    F: FnMut() -> ax_net::NetResult<T>,
+    F: FnMut() -> ax_net_runtime::NetResult<T>,
 {
     if policy.nonblocking {
         return Ok(ax_runtime::task::executor::block_on(poll_socket_io(

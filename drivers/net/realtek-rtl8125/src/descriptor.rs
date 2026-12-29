@@ -28,6 +28,35 @@ pub struct TxDesc {
 }
 
 impl TxDesc {
+    // RTL8125 Giant Send v4 uses opts1 for the TCP offset and reuses
+    // the checksum fields in opts2 for an eleven-bit MSS.
+    pub fn tso_ipv4(
+        addr: u64,
+        len: usize,
+        ring_end: bool,
+        checksum: TxChecksumOffload,
+        mss: u16,
+    ) -> Option<Self> {
+        let offset = checksum.transport_offset;
+        if checksum.network != TxNetworkProtocol::Ipv4
+            || checksum.transport != TxTransportProtocol::Tcp
+            || !(34..=0x70).contains(&offset)
+            || offset % 2 != 0
+            || !(1..=0x7ff).contains(&mss)
+            || len > 8192
+        {
+            return None;
+        }
+        let payload_bound = len.checked_sub(usize::from(offset) + 20)?;
+        if payload_bound == 0 || payload_bound.div_ceil(usize::from(mss)) > 64 {
+            return None;
+        }
+        let mut desc = Self::new_cpu_owned(addr, len, ring_end, None)?;
+        desc.opts1 |= (1 << 26) | (u32::from(offset) << 18);
+        desc.opts2 = u32::from(mss) << 18;
+        Some(desc)
+    }
+
     pub fn new_cpu_owned(
         addr: u64,
         len: usize,
@@ -61,10 +90,6 @@ impl TxDesc {
     pub fn release_to_hw(mut self) -> Self {
         self.opts1 |= DESC_OWN;
         self
-    }
-
-    pub fn is_owned_by_hw(&self) -> bool {
-        self.opts1 & DESC_OWN != 0
     }
 
     pub fn len(&self) -> usize {
@@ -154,5 +179,101 @@ mod tests {
             )
             .is_none()
         );
+    }
+}
+
+/// RTL8125B extended receive descriptor. Ownership is the last dword.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RxDescV3 {
+    reserved: u64,
+    hash: u32,
+    header_len: u16,
+    header_info: u16,
+    addr: u64,
+    opts2: u32,
+    opts1: u32,
+}
+
+pub(crate) enum RxRing {
+    Legacy(dma_api::CoherentArray<RxDesc>),
+    Rss(dma_api::CoherentArray<RxDescV3>),
+}
+
+impl RxRing {
+    pub fn base(&self) -> u64 {
+        match self {
+            Self::Legacy(ring) => ring.dma_addr().as_u64(),
+            Self::Rss(ring) => ring.dma_addr().as_u64(),
+        }
+    }
+
+    pub fn set_cpu(&mut self, index: usize, desc: RxDesc) {
+        match self {
+            Self::Legacy(ring) => {
+                ring.set_cpu(index, desc);
+            }
+            Self::Rss(ring) => {
+                ring.set_cpu(
+                    index,
+                    RxDescV3 {
+                        addr: desc.addr,
+                        opts1: desc.opts1,
+                        ..RxDescV3::default()
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn publish(&mut self, index: usize, status: u32) {
+        // SAFETY: check the slot before deriving a pointer, then update
+        // only the aligned OWN/status word. All other fields are immutable
+        // from the release barrier until the device relinquishes ownership.
+        unsafe {
+            match self {
+                Self::Legacy(ring) => {
+                    assert!(index < ring.len());
+                    core::ptr::addr_of_mut!((*ring.as_ptr().as_ptr().add(index)).opts1)
+                        .write_volatile(status);
+                }
+                Self::Rss(ring) => {
+                    assert!(index < ring.len());
+                    core::ptr::addr_of_mut!((*ring.as_ptr().as_ptr().add(index)).opts1)
+                        .write_volatile(status);
+                }
+            }
+        }
+    }
+
+    pub fn read_cpu(&self, index: usize) -> Option<RxDesc> {
+        match self {
+            Self::Legacy(ring) => {
+                if index >= ring.len() {
+                    return None;
+                }
+                // SAFETY: this coherent descriptor is in bounds. The queue
+                // rechecks it after the acquire barrier before use.
+                Some(unsafe { ring.as_ptr().as_ptr().add(index).read_volatile() })
+            }
+            Self::Rss(ring) => {
+                if index >= ring.len() {
+                    return None;
+                }
+                // SAFETY: same bounded coherent read as the legacy ring.
+                let raw = unsafe { ring.as_ptr().as_ptr().add(index).read_volatile() };
+                // Normalize V3 summary, runt and CRC errors to legacy format.
+                let mut opts1 =
+                    raw.opts1 & (DESC_OWN | RING_END | FIRST_FRAG | LAST_FRAG | RX_PACKET_LEN_MASK);
+                if raw.opts1 & ((1 << 20) | (1 << 19) | (1 << 17)) != 0 {
+                    opts1 |= RX_RES;
+                }
+                Some(RxDesc {
+                    opts1,
+                    opts2: raw.opts2,
+                    addr: raw.addr,
+                })
+            }
+        }
     }
 }

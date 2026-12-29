@@ -13,12 +13,14 @@ static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(0);
 pub static ROOT_NET_NS: ax_lazyinit::LazyLock<Arc<RawSpinLock<NetNamespace>>> =
     ax_lazyinit::LazyLock::new(|| Arc::new(RawSpinLock::new(NetNamespace::new_root())));
 
-/// Network namespace identity shared through `NsProxy`.
+pub(crate) type NetNamespaceRef = Arc<RawSpinLock<NetNamespace>>;
+
+/// Network namespace identity shared through task and socket references.
 ///
 /// Sockets and sysfs retain a view of their creating namespace.
-/// Interface and routing control state remains owned by the global `ax_net`
-/// service and control objects.
+/// The runtime owns independent device, route and transport tables.
 pub struct NetNamespace {
+    runtime: Option<Arc<ax_net_runtime::NetworkNamespace>>,
     pub ns_id: u64,
     user_namespace: UserNamespaceRef,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
@@ -28,17 +30,19 @@ impl NetNamespace {
     pub fn new_root() -> Self {
         Self {
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            runtime: None,
             user_namespace: ROOT_USER_NS.clone(),
             sysfs: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub(crate) fn clone_ns(&self, user_namespace: UserNamespaceRef) -> Self {
-        Self {
+    pub(crate) fn create(user_namespace: UserNamespaceRef) -> NetNamespaceRef {
+        Arc::new(RawSpinLock::new(Self {
             ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            runtime: Some(ax_net_runtime::NetworkNamespace::new()),
             user_namespace,
             sysfs: Arc::new(Mutex::new(None)),
-        }
+        }))
     }
 
     /// The immutable user namespace governing this network namespace.
@@ -62,8 +66,7 @@ impl NetNamespaceView {
 
     pub(crate) fn current() -> Self {
         let task = crate::task::current_user_task();
-        let namespaces = task.as_thread().proc_data.namespace_snapshot();
-        Self::new(namespaces.net_ns.clone())
+        Self::new(task.as_thread().network_namespace())
     }
 
     pub(crate) fn same_namespace(&self, other: &Self) -> bool {
@@ -78,29 +81,33 @@ impl NetNamespaceView {
         self.0.lock_irqsave().user_namespace().clone()
     }
 
-    fn visible(&self, id: ax_net::InterfaceId) -> bool {
-        self.is_root() || id == ax_net::InterfaceId::LOOPBACK
+    pub(crate) fn runtime(&self) -> Arc<ax_net_runtime::NetworkNamespace> {
+        let runtime = self.0.lock_irqsave().runtime.clone();
+        // Thread construction also runs before hardware initialization.
+        // Resolve the boot namespace only on first network access.
+        #[cfg(feature = "net")]
+        return runtime.unwrap_or_else(ax_net_runtime::NetworkNamespace::root);
+        #[cfg(not(feature = "net"))]
+        {
+            static LOCAL: ax_lazyinit::LazyLock<Arc<ax_net_runtime::NetworkNamespace>> =
+                ax_lazyinit::LazyLock::new(ax_net_runtime::NetworkNamespace::new);
+            runtime.unwrap_or_else(|| LOCAL.clone())
+        }
     }
 
-    pub(crate) fn interfaces(&self) -> impl Iterator<Item = ax_net::InterfaceInfo> + '_ {
-        ax_net::interfaces()
-            .into_iter()
-            .filter(|info| self.visible(info.id))
+    pub(crate) fn interfaces(&self) -> impl Iterator<Item = ax_net_runtime::InterfaceInfo> {
+        self.runtime().interfaces().into_iter()
     }
 
-    pub(crate) fn interface_by_id(&self, id: ax_net::InterfaceId) -> Option<ax_net::InterfaceInfo> {
-        self.visible(id)
-            .then(|| ax_net::interface_by_id(id))
-            .flatten()
+    pub(crate) fn interface_by_id(&self, id: ax_net_runtime::InterfaceId) -> Option<ax_net_runtime::InterfaceInfo> {
+        self.runtime().interface_by_id(id)
     }
 
-    pub(crate) fn interface_by_name(&self, name: &str) -> Option<ax_net::InterfaceInfo> {
-        ax_net::interface_by_name(name).filter(|info| self.visible(info.id))
+    pub(crate) fn interface_by_name(&self, name: &str) -> Option<ax_net_runtime::InterfaceInfo> {
+        self.runtime().interface_by_name(name)
     }
 
-    pub(crate) fn default_routes(&self) -> impl Iterator<Item = ax_net::RouteInfo> + '_ {
-        ax_net::default_routes()
-            .into_iter()
-            .filter(|route| self.visible(route.interface_id))
+    pub(crate) fn default_routes(&self) -> impl Iterator<Item = ax_net_runtime::RouteInfo> {
+        self.runtime().default_routes().into_iter()
     }
 }

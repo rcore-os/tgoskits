@@ -6,7 +6,7 @@ use core::{
 };
 
 use ax_io::PollState;
-use ax_net::{
+use ax_net_runtime::{
     ConnectStatus, NetError, RecvOptions, SendOptions, Shutdown, SocketAddrEx, SocketOps,
     SocketWaitPolicy,
     options::{Configurable, SetSocketOption},
@@ -228,7 +228,7 @@ impl Socket {
                     NetError::WouldBlock,
                     || listener.try_accept(),
                 )?;
-                let ax_net::Socket::Tcp(socket) = accepted else {
+                let ax_net_runtime::Socket::Tcp(socket) = accepted else {
                     unreachable!("TCP listener accepted a non-TCP socket");
                 };
                 Ok(*socket)
@@ -249,6 +249,13 @@ impl Socket {
                 socket.shutdown(Shutdown::Both)?;
                 Ok(())
             }
+        }
+    }
+
+    fn set_option(&self, option: SetSocketOption<'_>) -> PosixResult {
+        match self {
+            Self::Udp(socket) => Ok(socket.set_option(option)?),
+            Self::Tcp(socket) => Ok(socket.set_option(option)?),
         }
     }
 
@@ -337,7 +344,7 @@ fn wait_socket_io<P, F, T>(
 ) -> PosixResult<T>
 where
     P: Pollable + ?Sized,
-    F: FnMut() -> ax_net::NetResult<T>,
+    F: FnMut() -> ax_net_runtime::NetResult<T>,
 {
     if policy.nonblocking {
         return Ok(ax_runtime::task::executor::block_on(poll_socket_io(
@@ -645,7 +652,7 @@ pub unsafe fn sys_getaddrinfo(
             if let Ok(a) = domain.parse::<IpAddr>() {
                 vec![a]
             } else {
-                ax_net::dns_query(domain)?
+                ax_net_runtime::dns_query(domain)?
             }
         } else {
             vec![Ipv4Addr::LOCALHOST.into()]
@@ -781,27 +788,30 @@ pub unsafe fn sys_setsockopt(
                     _socket.set_reuseaddr(flag != 0)?;
                     Ok(0)
                 }
-                // Accept and silently ignore timeouts — ArceOS's smoltcp
-                // stack does not track per-socket read/write timeouts, but
-                // std calls setsockopt for these during
-                // set_read_timeout / set_write_timeout.
                 ctypes::SO_RCVTIMEO | ctypes::SO_SNDTIMEO => {
-                    debug!(
-                        "sys_setsockopt: ignoring SO_{}TIMEO for fd {}",
-                        if optname == ctypes::SO_RCVTIMEO as _ {
-                            "RCV"
-                        } else {
-                            "SND"
-                        },
-                        socket_fd
-                    );
+                    if optlen < size_of::<ctypes::timeval>() as u32 {
+                        return Err(PosixError::EINVAL);
+                    }
+                    // SAFETY: the caller supplied a readable timeval-sized value.
+                    let tv = unsafe { optval.cast::<ctypes::timeval>().read_unaligned() };
+                    if tv.tv_sec < 0 || !(0..1_000_000).contains(&tv.tv_usec) {
+                        return Err(PosixError::EINVAL);
+                    }
+                    let timeout = core::time::Duration::from(tv);
+                    _socket.set_option(if optname == ctypes::SO_RCVTIMEO as _ {
+                        SetSocketOption::ReceiveTimeout(&timeout)
+                    } else {
+                        SetSocketOption::SendTimeout(&timeout)
+                    })?;
                     Ok(0)
                 }
-                ctypes::SO_LINGER | ctypes::SO_KEEPALIVE => {
-                    debug!(
-                        "sys_setsockopt: ignoring option {:#x} for fd {}",
-                        optname, socket_fd
-                    );
+                ctypes::SO_KEEPALIVE => {
+                    if optlen < size_of::<c_int>() as u32 {
+                        return Err(PosixError::EINVAL);
+                    }
+                    // SAFETY: optlen covers the integer read from the caller.
+                    let flag = unsafe { optval.cast::<c_int>().read_unaligned() };
+                    _socket.set_option(SetSocketOption::KeepAlive(&(flag != 0)))?;
                     Ok(0)
                 }
                 _ => {
@@ -815,10 +825,12 @@ pub unsafe fn sys_setsockopt(
         } else if level == ctypes::IPPROTO_TCP as _ {
             match optname as _ {
                 ctypes::TCP_NODELAY => {
-                    // Accept silently — smoltcp's Nagle is controlled
-                    // through TcpSocket::set_nagle_enabled, but we don't
-                    // expose it through setsockopt yet.
-                    debug!("sys_setsockopt: ignoring TCP_NODELAY for fd {}", socket_fd);
+                    if optlen < size_of::<c_int>() as u32 {
+                        return Err(PosixError::EINVAL);
+                    }
+                    // SAFETY: optlen covers the integer read from the caller.
+                    let flag = unsafe { optval.cast::<c_int>().read_unaligned() };
+                    _socket.set_option(SetSocketOption::NoDelay(&(flag != 0)))?;
                     Ok(0)
                 }
                 _ => {

@@ -1,6 +1,6 @@
 //! VirtIO network queues shared by PCI and MMIO transports.
 //!
-//! Rings, the immutable transmit header and all packets use one device DMA
+//! Rings, per-chain transmit headers and all packets use one device DMA
 //! capability. Each transmit chain points at the header and the packet. Each
 //! receive buffer holds one header and one frame, without merge or offload.
 //! Queue memory stays with the owner until reset is confirmed.
@@ -15,13 +15,13 @@ use core::{
 
 use ax_sync::RawSpinLock;
 use ax_virtio_queue::{Buffer, SplitRing};
-use dma_api::{ContiguousBox, DeviceDma, DmaAddr, DmaDirection};
+use dma_api::{CoherentArray, DeviceDma, DmaAddr};
 use rd_net::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
     NetError, NetHardIrqEndpoint, NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot,
     NetIrqSourceId, NetOwnerStartup, NetOwnerStartupProgress, NetPollGroupId, NetPollGroupParts,
     NetPollIrqControl, NetQueueId, NetQueuePairParts, NetRearmResult, QueueConfig, RxCompletion,
-    SubmitError,
+    SubmitError, TxChecksumCapabilities, TxNetworkProtocol, TxSubmitOptions, TxTransportProtocol,
 };
 use rdrive::{DriverGeneric, PlatformDevice, probe::OnProbeError};
 use virtio_drivers::{
@@ -81,7 +81,10 @@ const FEATURE_VERSION_1: u64 = 1 << 32;
 
 /// Use the platform DMA domain when required by the transport.
 const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
-const SUPPORTED_FEATURES: u64 = FEATURE_MAC | FEATURE_VERSION_1 | FEATURE_ACCESS_PLATFORM;
+const FEATURE_CSUM: u64 = 1;
+const FEATURE_HOST_TSO4: u64 = 1 << 11;
+const SUPPORTED_FEATURES: u64 =
+    FEATURE_MAC | FEATURE_VERSION_1 | FEATURE_ACCESS_PLATFORM | FEATURE_CSUM | FEATURE_HOST_TSO4;
 
 /// Guest page size the legacy MMIO layout expresses queue addresses in.
 const GUEST_PAGE_SIZE: usize = 0x1000;
@@ -215,7 +218,10 @@ fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> {
 fn begin_init_after_confirmed_reset(transport: &mut impl Transport) -> Result<u64, VirtIoError> {
     transport.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER);
     let device_features = transport.read_device_features();
-    let negotiated = device_features & SUPPORTED_FEATURES;
+    let mut negotiated = device_features & SUPPORTED_FEATURES;
+    if negotiated & FEATURE_CSUM == 0 {
+        negotiated &= !FEATURE_HOST_TSO4;
+    }
     transport.write_driver_features(negotiated);
     transport
         .set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FEATURES_OK);
@@ -297,13 +303,10 @@ impl<T: Transport> VirtioNet<T> {
         }
         let mac: [u8; 6] = transport.read_consistent(|| transport.read_config_space(0))?;
         let header_len = negotiated_header_len(features);
-        // The transmit header is one constant zero header: no offload is
-        // negotiated, so every field a transmit header carries is zero, and the
-        // device only ever reads it. Sharing it keeps a packet submission free of
-        // extra allocation, and several chains may name it because nothing writes
-        // it while they are in flight.
+        // Each submitted chain retains a distinct coherent header until
+        // completion, even when devices return tokens out of order.
         let tx_header = dma
-            .contiguous_box_zero::<[u8; HEADER_LEN_MAX]>(DmaDirection::ToDevice)
+            .coherent_array_zero::<[u8; HEADER_LEN_MAX]>(RING_SIZE)
             .map_err(|_| VirtIoError::DmaError)?;
         // Both queues are allocated and validated before the first queue register is
         // written, and the in-flight tables are allocated before it as well. Nothing
@@ -336,6 +339,9 @@ impl<T: Transport> VirtioNet<T> {
                     rx,
                     tx,
                     tx_header,
+                    free_headers: u64::MAX,
+                    header_slots: [0; QUEUE_SIZE],
+                    features,
                     tx_inflight,
                     rx_inflight,
                 },
@@ -524,15 +530,17 @@ impl Inflight {
 
 /// Everything the device can still reach until a reset is confirmed.
 ///
-/// The rings, the constant header and every in-flight packet buffer are released
+/// The rings, the header pool and every in-flight packet buffer are released
 /// together: a device that keeps writing into a ring or a packet after the driver
 /// returned that memory to its allocator is exactly the failure this grouping
 /// prevents.
 struct NetBacking {
     rx: SplitRing<QUEUE_SIZE>,
     tx: SplitRing<QUEUE_SIZE>,
-    /// Constant driver-to-device header every transmit chain starts with.
-    tx_header: ContiguousBox<[u8; HEADER_LEN_MAX]>,
+    tx_header: CoherentArray<[u8; HEADER_LEN_MAX]>,
+    free_headers: u64,
+    header_slots: [u8; QUEUE_SIZE],
+    features: u64,
     tx_inflight: Inflight,
     rx_inflight: Inflight,
 }
@@ -616,7 +624,22 @@ impl<T: Transport> NetInner<T> {
         Ok(NetOwnerStartupProgress::Ready)
     }
 
-    fn submit_tx(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
+    fn tx_capabilities(&self) -> TxChecksumCapabilities {
+        let features = self.backing.as_ref().map_or(0, |b| b.features);
+        if features & FEATURE_CSUM == 0 {
+            TxChecksumCapabilities::NONE
+        } else if features & FEATURE_HOST_TSO4 != 0 {
+            TxChecksumCapabilities::TCP_UDP.union(TxChecksumCapabilities::TSO_IPV4)
+        } else {
+            TxChecksumCapabilities::TCP_UDP
+        }
+    }
+
+    fn submit_tx(
+        &mut self,
+        mut buffer: DmaBuffer,
+        options: TxSubmitOptions,
+    ) -> Result<(), SubmitError> {
         if !self.running() {
             return Err(SubmitError::new(buffer, NetError::Stopped));
         }
@@ -636,7 +659,18 @@ impl<T: Transport> NetInner<T> {
             // device type never transmits an empty frame.
             return Err(SubmitError::new(buffer, NetError::InvalidParts));
         }
-        let header = match Buffer::new(backing.tx_header.dma_addr(), header_len, false) {
+        if backing.free_headers == 0 || backing.tx.available_desc() < 2 {
+            return Err(SubmitError::new(buffer, NetError::Retry));
+        }
+        let slot = backing.free_headers.trailing_zeros() as usize;
+        let Some(address) = backing
+            .tx_header
+            .dma_addr()
+            .checked_add((slot * HEADER_LEN_MAX) as u64)
+        else {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        };
+        let header = match Buffer::new(address, header_len, false) {
             Ok(header) => header,
             Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
         };
@@ -644,7 +678,19 @@ impl<T: Transport> NetInner<T> {
             Ok(packet) => packet,
             Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
         };
-        // SAFETY: the header is a read-only constant the device never writes, and
+        let mut fields = [0; HEADER_LEN_MAX];
+        if options.checksum.is_some() || options.tso_mss.is_some() {
+            buffer.complete_for_cpu(len);
+            let result = buffer.write_with_cpu(|bytes| {
+                prepare_tx_header(backing.features, options, bytes, &mut fields)
+            });
+            if let Err(err) = result {
+                return Err(SubmitError::new(buffer, err));
+            }
+            buffer.prepare_for_device();
+        }
+        backing.tx_header.set_cpu(slot, fields);
+        // SAFETY: the header slot remains exclusively assigned to this chain and
         // the packet buffer stays owned by `tx_inflight` until the token this
         // chain publishes is reclaimed. Both name device ranges of the capability
         // that created the ring and the packet pool.
@@ -652,6 +698,8 @@ impl<T: Transport> NetInner<T> {
             Ok(token) => token,
             Err(error) => return Err(SubmitError::new(buffer, map_net_error(error))),
         };
+        backing.free_headers &= !(1u64 << slot);
+        backing.header_slots[usize::from(token)] = slot as u8;
         backing.tx_inflight.insert(token, buffer);
         self.notify_tx();
         Ok(())
@@ -678,6 +726,7 @@ impl<T: Transport> NetInner<T> {
                 return None;
             }
         };
+        backing.free_headers |= 1u64 << backing.header_slots[usize::from(token)];
         backing.tx_inflight.take(token)
     }
 
@@ -888,6 +937,92 @@ impl<T: Transport> Drop for NetInner<T> {
     }
 }
 
+// VirtIO NEEDS_CSUM consumes a partial pseudo-header checksum. The
+// portable contract instead supplies a zero checksum field. Reconstruct
+// the seed from the packet before handing ownership back to the device.
+fn prepare_tx_header(
+    features: u64,
+    options: TxSubmitOptions,
+    frame: &mut [u8],
+    fields: &mut [u8; HEADER_LEN_MAX],
+) -> Result<(), NetError> {
+    let c = options.checksum.ok_or(NetError::NotSupported)?;
+    if features & FEATURE_CSUM == 0 {
+        return Err(NetError::NotSupported);
+    }
+    let start = usize::from(c.transport_offset);
+    let (field, protocol, min_len) = match c.transport {
+        TxTransportProtocol::Tcp => (16u16, 6u32, 20),
+        TxTransportProtocol::Udp => (6u16, 17u32, 8),
+    };
+    if start + min_len > frame.len() {
+        return Err(NetError::InvalidParts);
+    }
+    let ip_len = match c.network {
+        TxNetworkProtocol::Ipv4 => 20,
+        TxNetworkProtocol::Ipv6 => 40,
+    };
+    let ip = start
+        .checked_sub(ip_len)
+        .filter(|&i| i >= 14)
+        .ok_or(NetError::InvalidParts)?;
+    let (addresses, length) = match c.network {
+        TxNetworkProtocol::Ipv4 if frame[ip] == 0x45 && u32::from(frame[ip + 9]) == protocol => (
+            &frame[ip + 12..start],
+            usize::from(u16::from_be_bytes([frame[ip + 2], frame[ip + 3]]))
+                .checked_sub(20)
+                .ok_or(NetError::InvalidParts)?,
+        ),
+        TxNetworkProtocol::Ipv6 if frame[ip] >> 4 == 6 && u32::from(frame[ip + 6]) == protocol => (
+            &frame[ip + 8..start],
+            usize::from(u16::from_be_bytes([frame[ip + 4], frame[ip + 5]])),
+        ),
+        _ => return Err(NetError::NotSupported),
+    };
+    // VirtIO checksums to the end of the descriptor, including any padding.
+    if start + length != frame.len() {
+        return Err(NetError::NotSupported);
+    }
+    let fold = |bytes: &[u8], initial: u32| {
+        let mut sum = bytes.chunks_exact(2).fold(initial, |sum, b| {
+            sum + u32::from(u16::from_be_bytes([b[0], b[1]]))
+        });
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    };
+    let seed = fold(addresses, protocol + length as u32);
+    if let Some(mss) = options.tso_mss {
+        if c.transport != TxTransportProtocol::Tcp {
+            return Err(NetError::NotSupported);
+        }
+        let hdr_len = start + usize::from(frame[start + 12] >> 4) * 4;
+        if features & FEATURE_HOST_TSO4 == 0
+            || c.network != TxNetworkProtocol::Ipv4
+            || mss == 0
+            || hdr_len < start + 20
+            || hdr_len >= frame.len()
+        {
+            return Err(NetError::NotSupported);
+        }
+        fields[1] = 1;
+        fields[2..4].copy_from_slice(&(hdr_len as u16).to_le_bytes());
+        fields[4..6].copy_from_slice(&mss.to_le_bytes());
+    }
+    fields[0] = 1;
+    fields[6..8].copy_from_slice(&c.transport_offset.to_le_bytes());
+    fields[8..10].copy_from_slice(&field.to_le_bytes());
+    let index = start + usize::from(field);
+    frame[index..index + 2].copy_from_slice(&seed.to_be_bytes());
+    if c.network == TxNetworkProtocol::Ipv4 {
+        frame[ip + 10..ip + 12].fill(0);
+        let sum = !fold(&frame[ip..start], 0);
+        frame[ip + 10..ip + 12].copy_from_slice(&sum.to_be_bytes());
+    }
+    Ok(())
+}
+
 struct TxQueue<T: Transport> {
     cell: Arc<NetCell<T>>,
 }
@@ -898,11 +1033,31 @@ impl<T: Transport + Send + 'static> ITxQueue for TxQueue<T> {
     }
 
     fn config(&self) -> QueueConfig {
-        NetInner::<T>::queue_config()
+        let mut config = NetInner::<T>::queue_config();
+        if self
+            .checksum_capabilities()
+            .supports_tso(TxNetworkProtocol::Ipv4)
+        {
+            config.buf_size = 8192;
+        }
+        config
+    }
+
+    fn checksum_capabilities(&self) -> TxChecksumCapabilities {
+        self.cell.with_task(|inner| inner.tx_capabilities())
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> Result<(), SubmitError> {
-        self.cell.with_task(|inner| inner.submit_tx(buffer))
+        self.submit_with_options(buffer, TxSubmitOptions::default())
+    }
+
+    fn submit_with_options(
+        &mut self,
+        buffer: DmaBuffer,
+        options: TxSubmitOptions,
+    ) -> Result<(), SubmitError> {
+        self.cell
+            .with_task(|inner| inner.submit_tx(buffer, options))
     }
 
     fn reclaim(&mut self) -> Option<DmaBuffer> {

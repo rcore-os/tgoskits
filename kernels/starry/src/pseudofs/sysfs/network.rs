@@ -3,7 +3,7 @@
 use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc};
 
 use ax_memory_addr::PAGE_SIZE_4K;
-use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind};
+use ax_net_runtime::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind};
 use axfs_ng_vfs::{
     DirEntry, FileTime, NamespaceAccess, NodePermission, VfsError, VfsResult,
     tree::{RwFile, SimpleFileOperation},

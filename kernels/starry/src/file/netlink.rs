@@ -6,8 +6,7 @@
 //! - `NETLINK_KOBJECT_UEVENT` (15): subscribe to kernel uevent broadcasts;
 //!   listener side only — kernel emitters call [`broadcast`].
 //! - `NETLINK_ROUTE` (0): rtnetlink socket; `bind` + `read`/`recv` work,
-//!   supports RTM_GETLINK / RTM_GETADDR plus IPv4 default-route dumps through
-//!   RTM_GETROUTE.
+//!   exposes link, address and IPv4 route control in the creating namespace.
 //! - `NETLINK_GENERIC` (16): same shape as NETLINK_ROUTE — a queued byte
 //!   transport that genl userspace can drive.
 //!
@@ -32,7 +31,7 @@ use core::{
 };
 
 use ax_lazyinit::LazyLock;
-use ax_net::{InterfaceFlags, InterfaceId, InterfaceKind, options::UnixCredentials};
+use ax_net_runtime::{InterfaceFlags, InterfaceId, InterfaceKind, options::UnixCredentials};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
@@ -86,10 +85,12 @@ const CTRL_MAX_ATTR: u32 = 11;
 
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWLINK: u16 = 16;
+const RTM_SETLINK: u16 = 19;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 const RTM_F_PREFIX: u32 = 0x800;
 
@@ -109,6 +110,7 @@ const IFA_LOCAL: u16 = 2;
 const IFA_LABEL: u16 = 3;
 const IFA_BROADCAST: u16 = 4;
 
+const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
@@ -642,6 +644,17 @@ impl NetlinkSocket {
                     }
                 }
             }
+            RTM_NEWLINK | RTM_SETLINK | RTM_NEWROUTE | RTM_DELROUTE => {
+                let payload = &request[size_of::<NlMsgHdr>()..message_len];
+                let result = if matches!(header.ty, RTM_NEWLINK | RTM_SETLINK) {
+                    update_link(&self.network, payload)
+                } else {
+                    update_route(&self.network, header.ty, payload)
+                };
+                let error = result.err().map_or(0, |e| -e.linux_errno().into_raw());
+                push_nlmsg_error(&mut response, request, pid, error);
+                return Some(response);
+            }
             RTM_NEWADDR | RTM_DELADDR => {
                 let payload = &request[size_of::<NlMsgHdr>()..message_len];
                 let error = match update_address(&self.network, header.ty, payload) {
@@ -649,7 +662,7 @@ impl NetlinkSocket {
                     // Linux reports EADDRNOTAVAIL when the requested address
                     // is not assigned; ax-net uses NotFound for that internal
                     // state so translate it explicitly for iproute2.
-                    Err(StarryError::NotFound) if header.ty == RTM_DELADDR => {
+                    Err(StarryError::NotFound | StarryError::Net(ax_net_runtime::NetError::NotFound)) if header.ty == RTM_DELADDR => {
                         -Errno::EADDRNOTAVAIL.into_raw()
                     }
                     Err(err) => -err.linux_errno().into_raw(),
@@ -657,7 +670,10 @@ impl NetlinkSocket {
                 push_nlmsg_error(&mut response, request, pid, error);
                 return Some(response);
             }
-            _ => {}
+            _ => {
+                push_nlmsg_error(&mut response, request, pid, -libc_EOPNOTSUPP);
+                return Some(response);
+            }
         }
         push_done_message(&mut response, header.seq, pid);
         Some(response)
@@ -1051,14 +1067,14 @@ fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, addr: &AddrInfo) {
     push_nl_message(out, RTM_NEWADDR, NLM_F_MULTI, seq, pid, &body);
 }
 
-fn push_default_route_message(out: &mut Vec<u8>, seq: u32, pid: u32, route: &ax_net::RouteInfo) {
+fn push_default_route_message(out: &mut Vec<u8>, seq: u32, pid: u32, route: &ax_net_runtime::RouteInfo) {
     let Some(gateway) = route.via else {
         return;
     };
-    let core::net::IpAddr::V4(gateway) = gateway.into() else {
+    let core::net::IpAddr::V4(gateway) = gateway else {
         return;
     };
-    let core::net::IpAddr::V4(source) = route.source.into() else {
+    let core::net::IpAddr::V4(source) = route.source else {
         return;
     };
 
@@ -1133,9 +1149,73 @@ fn push_nlmsg_error_from_ax(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, e
     push_nlmsg_error(out, request_bytes, pid, -err.linux_errno().into_raw());
 }
 
+fn update_link(network: &NetNamespaceView, payload: &[u8]) -> StarryResult {
+    net::require_net_admin(network, &current_user_task())?;
+    let (header, attrs) = payload.split_at_checked(size_of::<IfInfoMsg>())
+        .ok_or(StarryError::InvalidInput)?;
+    // SAFETY: the checked header consists only of integer fields.
+    let link = unsafe { header.as_ptr().cast::<IfInfoMsg>().read_unaligned() };
+    let name = parse_string_attr(attrs, IFLA_IFNAME);
+    let info = if link.index > 0 {
+        network.interface_by_id(InterfaceId::new(link.index as u32))
+    } else {
+        name.as_deref().and_then(|name| network.interface_by_name(name))
+    }.ok_or(StarryError::NoSuchDevice)?;
+    let runtime = network.runtime();
+    let mtu = parse_ipv4_attr(attrs, IFLA_MTU).map(u32::from_ne_bytes);
+    if link.change & !1 != 0 {
+        return Err(StarryError::OperationNotSupported);
+    }
+    if let Some(name) = name.filter(|name| *name != info.name) {
+        runtime.rename_tun(info.id, &name)?;
+    } else if mtu.is_none() && link.change == 0 && link.flags == 0 {
+        return Err(StarryError::OperationNotSupported);
+    }
+    if let Some(mtu) = mtu {
+        runtime.set_interface_mtu(info.id, mtu as usize)?;
+    }
+    if link.change & 1 != 0 || link.flags != 0 {
+        runtime.set_interface_up(info.id, link.flags & 1 != 0)?;
+    }
+    Ok(())
+}
+
+fn update_route(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
+    net::require_net_admin(network, &current_user_task())?;
+    let (header, attrs) = payload.split_at_checked(size_of::<RtMsg>())
+        .ok_or(StarryError::InvalidInput)?;
+    // SAFETY: the checked header consists only of integer fields.
+    let route = unsafe { header.as_ptr().cast::<RtMsg>().read_unaligned() };
+    if route.family != AF_INET { return Err(Errno::EAFNOSUPPORT.into()); }
+    if !matches!(route.table, 0 | RT_TABLE_MAIN) || !matches!(route.ty, 0 | RTN_UNICAST)
+        || route.src_len != 0 || route.tos != 0 {
+        return Err(StarryError::OperationNotSupported);
+    }
+    let dst = match parse_ipv4_attr(attrs, RTA_DST) {
+        Some(bytes) => Ipv4Addr::from(bytes),
+        None if route.dst_len == 0 => Ipv4Addr::UNSPECIFIED,
+        None => return Err(StarryError::InvalidInput),
+    };
+    if route.dst_len > 32 || dst.to_bits() & u32::MAX.checked_shr(route.dst_len as u32).unwrap_or(0) != 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let gateway = parse_ipv4_attr(attrs, RTA_GATEWAY).map(Ipv4Addr::from);
+    let id = parse_ipv4_attr(attrs, RTA_OIF).map(u32::from_ne_bytes).map(InterfaceId::new)
+        .ok_or(StarryError::NoSuchDevice)?;
+    let runtime = network.runtime();
+    if ty == RTM_NEWROUTE {
+        runtime.add_route(id, dst, route.dst_len, gateway)?;
+    } else {
+        runtime.del_route(id, dst, route.dst_len, gateway).map_err(|err| match err {
+            ax_net_runtime::NetError::NotFound => StarryError::from(Errno::ESRCH),
+            err => err.into(),
+        })?;
+    }
+    Ok(())
+}
+
 fn update_address(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
     net::require_net_admin(network, &current_user_task())?;
-    net::require_initial_network_control(network)?;
     let (addr, attrs) = parse_address(payload).ok_or(StarryError::InvalidInput)?;
     if addr.family != AF_INET {
         return Err(StarryError::from(Errno::EAFNOSUPPORT));
@@ -1144,16 +1224,14 @@ fn update_address(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> Starry
     let local = parse_ipv4_attr(attrs, IFA_LOCAL)
         .or_else(|| parse_ipv4_attr(attrs, IFA_ADDRESS))
         .ok_or(StarryError::InvalidInput)?;
-    let update = if ty == RTM_NEWADDR {
-        ax_net::set_interface_ipv4
+    let id = InterfaceId::new(addr.index);
+    let runtime = network.runtime();
+    if ty == RTM_NEWADDR {
+        runtime.set_interface_ipv4(id, Ipv4Addr::from(local), addr.prefix_len)?;
     } else {
-        ax_net::remove_interface_ipv4
-    };
-    Ok(update(
-        InterfaceId::new(addr.index),
-        Ipv4Addr::from(local),
-        addr.prefix_len,
-    )?)
+        runtime.remove_interface_ipv4(id, Ipv4Addr::from(local), addr.prefix_len)?;
+    }
+    Ok(())
 }
 
 fn parse_ipv4_attr(mut buf: &[u8], ty: u16) -> Option<[u8; 4]> {

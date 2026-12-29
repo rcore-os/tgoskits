@@ -329,8 +329,8 @@ impl Cred {
 
     /// Check whether this credential may create raw network sockets
     /// (equivalent to `CAP_NET_RAW`).
-    pub fn has_cap_net_raw(&self) -> bool {
-        self.has_cap(CAP_NET_RAW)
+    pub(crate) fn has_cap_net_raw(&self, owner: &UserNamespaceRef) -> bool {
+        self.has_cap_in(owner, CAP_NET_RAW)
     }
 
     /// Check whether this credential may raise scheduling priority
@@ -530,7 +530,7 @@ fn credential_capability_rules_hold_for_test() -> bool {
     let root_rawio = true;
     let root_capability_helpers = root.has_local_cap_setuid()
         && root.has_local_cap_setgid()
-        && root.has_cap_net_raw()
+        && root.has_cap_net_raw(root.user_namespace())
         && root.has_cap_sys_nice()
         && root.has_cap_sys_resource()
         && root.has_cap_sys_time()
@@ -556,7 +556,7 @@ fn credential_capability_rules_hold_for_test() -> bool {
     let net_raw_lacks_rawio = !net_raw_only.has_cap_sys_rawio();
     #[cfg(not(any(feature = "rga", feature = "rknpu")))]
     let net_raw_lacks_rawio = true;
-    let selective_capability_helpers = net_raw_only.has_cap_net_raw()
+    let selective_capability_helpers = net_raw_only.has_cap_net_raw(net_raw_only.user_namespace())
         && !net_raw_only.has_local_cap_setuid()
         && !net_raw_only.has_local_cap_setgid()
         && !net_raw_only.has_cap_sys_admin()

@@ -43,6 +43,7 @@ pub(super) enum ThreadEntry {
     GidMap,
     Setgroups,
     Cgroup,
+    Net,
     Ns,
 }
 
@@ -53,6 +54,7 @@ impl ThreadEntry {
             Self::Mem => 0o600,
             Self::Comm | Self::OomScoreAdj | Self::UidMap | Self::GidMap | Self::Setgroups => 0o644,
             Self::Fd | Self::Fdinfo => 0o500,
+            Self::Net => 0o555,
             Self::Ns => 0o511,
             Self::Exe | Self::Root | Self::Cwd => 0o777,
             Self::Stat

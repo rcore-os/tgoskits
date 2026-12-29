@@ -200,7 +200,7 @@ fn report_memory_image() {
 }
 
 fn select_interface() -> Result<Interface, &'static str> {
-    ax_net::interfaces()
+    ax_net_runtime::interfaces()
         .into_iter()
         .filter_map(|info| info.mac.map(|mac| (info, mac)))
         .find_map(|(_, mac)| {

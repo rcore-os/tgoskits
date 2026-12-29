@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use ax_net::{self, InterfaceInfo, InterfaceKind, NetRxMode, uplink as net_uplink};
+use ax_net_runtime::{self, InterfaceInfo, InterfaceKind, NetRxMode, uplink as net_uplink};
 
 /// Physical ingress adapter feeding host-received frames into the switch.
 struct SwitchIngress;
@@ -83,7 +83,7 @@ pub(crate) fn start() {
     if !axvm::install_physical_uplink(egress) {
         // Do not leave a candidate NIC in all-unicast mode when another
         // initializer won the fabric registration race.
-        let _ = ax_net::set_interface_rx_mode(physical.id, NetRxMode::normal());
+        let _ = ax_net_runtime::set_interface_rx_mode(physical.id, NetRxMode::normal());
         warn!("AxVisor physical uplink egress adapter was already installed");
         return;
     }
@@ -91,7 +91,7 @@ pub(crate) fn start() {
         // A successful AxVM registration without a matching ax-net runtime is
         // an initialization invariant violation. Keep the candidate NIC in
         // host mode and leave guest creation to the caller's fail-closed path.
-        let _ = ax_net::set_interface_rx_mode(physical.id, NetRxMode::normal());
+        let _ = ax_net_runtime::set_interface_rx_mode(physical.id, NetRxMode::normal());
         warn!("AxVisor physical uplink runtime was already published");
         return;
     }
@@ -113,7 +113,7 @@ pub(crate) fn start() {
 
 /// Reserves every host interface MAC so no guest port can claim it.
 fn reserve_host_macs() {
-    for interface in ax_net::interfaces() {
+    for interface in ax_net_runtime::interfaces() {
         if let Some(mac) = interface.mac {
             axvm::reserve_host_mac(mac.0);
         }
@@ -130,11 +130,11 @@ fn reserve_host_macs() {
 /// filter is active on the selected NIC before the uplink becomes reachable
 /// and no unrelated port is left with the filter enabled.
 fn physical_interface() -> Option<InterfaceInfo> {
-    for interface in ax_net::interfaces() {
+    for interface in ax_net_runtime::interfaces() {
         if interface.kind != InterfaceKind::Ethernet || interface.mac.is_none() {
             continue;
         }
-        match ax_net::set_interface_rx_mode(interface.id, NetRxMode::all_unicast()) {
+        match ax_net_runtime::set_interface_rx_mode(interface.id, NetRxMode::all_unicast()) {
             Ok(()) => {
                 info!(
                     "AxVisor physical uplink enabling guest-MAC RX filter on {}",
@@ -153,7 +153,7 @@ fn physical_interface() -> Option<InterfaceInfo> {
 }
 
 fn host_mac_count() -> usize {
-    ax_net::interfaces()
+    ax_net_runtime::interfaces()
         .into_iter()
         .filter(|interface| interface.mac.is_some())
         .count()

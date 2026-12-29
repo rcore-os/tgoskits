@@ -72,11 +72,11 @@ fatfs = ["fs", "dep:axfs-backends", "axfs-backends/fat"]
 input = ["drivers", "paging", "dep:ax-input", "ax-driver/input"]
 net = [
   "paging",
-  "dep:ax-net",
+  "dep:ax-net-runtime",
   "dep:rd-net",
   "drivers", "ax-driver/net",
 ]
-vsock = ["net", "ax-net/vsock", "ax-driver/vsock"]
+vsock = ["net", "ax-net-runtime/vsock", "ax-driver/vsock"]
 
 [dependencies]
 ax-terminal = { workspace = true, optional = true }
@@ -100,7 +100,7 @@ ax-lazyinit = {workspace = true}
 ax-log = {workspace = true}
 ax-memory-addr = {workspace = true}
 ax-mm = {workspace = true, optional = true}
-ax-net = {workspace = true, optional = true}
+ax-net-runtime = {workspace = true, optional = true}
 ax-percpu.workspace = true
 ax-plat = {workspace = true}
 ax-sync = { workspace = true, features = ["context", "mutex", "rwlock", "spin"] }

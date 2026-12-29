@@ -12,7 +12,7 @@ use alloc::{boxed::Box, sync::Arc, vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use ax_sync::RawSpinLock;
-use descriptor::{RING_END, RxDesc, TxDesc};
+use descriptor::{RING_END, RxDesc, RxDescV3, RxRing, TxDesc};
 use dma_api::DeviceDma;
 use log::info;
 use mmio_api::{Mmio, MmioAddr, MmioOp};
@@ -20,7 +20,7 @@ use queue::{QueueStart, QueueStartState, Rtl8125RxQueue, Rtl8125TxQueue};
 use rdif_eth::{
     NetControlEndpoint, NetDevice, NetDeviceInfo, NetDeviceParts, NetError, NetHardIrqEndpoint,
     NetHardIrqHandler, NetHardIrqResult, NetIrqSnapshot, NetIrqSourceId, NetPollGroupId,
-    NetPollGroupParts, NetPollIrqControl, NetQueueId, NetQueuePairParts, NetRearmResult, NetRxMode,
+    NetPollGroupParts, NetPollIrqControl, NetQueuePairParts, NetRearmResult, NetRxMode,
 };
 use registers::*;
 
@@ -30,9 +30,6 @@ mod queue;
 mod registers;
 
 const DRIVER_NAME: &str = "realtek-rtl8125";
-const QUEUE_ID0: NetQueueId = NetQueueId::new(0);
-const GROUP_ID0: NetPollGroupId = NetPollGroupId::new(0);
-const IRQ_SOURCE0: NetIrqSourceId = NetIrqSourceId::new(0);
 const QUEUE_SIZE: usize = 256;
 const RX_QUEUE_CONFIG_SIZE: usize = QUEUE_SIZE + 1;
 const RX_START_THRESHOLD: usize = QUEUE_SIZE;
@@ -190,6 +187,9 @@ pub enum Error {
         #[from]
         mmio_api::MapError,
     ),
+    /// The PCI BAR does not cover the MAC register window.
+    #[error("RTL8125 register aperture is too small")]
+    ShortBar,
     /// A DMA allocation or constraint request failed.
     #[error("DMA allocation failed")]
     Dma(
@@ -231,6 +231,7 @@ pub struct Rtl8125 {
     dma: DeviceDma,
     mac: [u8; 6],
     chip: ChipVersion,
+    rss: bool,
     phy_ocp_base: u32,
     queue_start: QueueStart,
     link_up: Arc<AtomicBool>,
@@ -248,8 +249,7 @@ impl Rtl8125 {
     /// Maps, identifies, and initializes an RTL8125 controller.
     ///
     /// `bar_addr` and `bar_size` describe the MMIO aperture; at least the
-    /// complete RTL8125 register window is mapped regardless of smaller
-    /// caller-supplied sizes. Initialization masks interrupts, resets the
+    /// complete RTL8125 register window must be present. Initialization masks interrupts, resets the
     /// controller, loads a valid MAC address, programs receive/transmit
     /// defaults, configures the PHY, and caches the initial link state.
     ///
@@ -263,11 +263,11 @@ impl Rtl8125 {
         dma: DeviceDma,
         mmio_op: &'static dyn MmioOp,
     ) -> Result<Self> {
+        if bar_size < RTL8125_REGS_SIZE {
+            return Err(Error::ShortBar);
+        }
         mmio_api::init(mmio_op);
-        let mmio = Arc::new(mmio_api::ioremap(
-            bar_addr.into(),
-            bar_size.max(RTL8125_REGS_SIZE),
-        )?);
+        let mmio = Arc::new(mmio_api::ioremap(bar_addr.into(), RTL8125_REGS_SIZE)?);
         let regs = Regs::new(mmio.as_nonnull_ptr());
         let xid = rtl8125_xid(regs);
         let chip = chip_version(xid);
@@ -279,6 +279,7 @@ impl Rtl8125 {
             dma,
             mac: [0; 6],
             chip,
+            rss: false,
             phy_ocp_base: OCP_STD_PHY_BASE,
             queue_start: Arc::new(RawSpinLock::new(QueueStartState::default())),
             link_up: Arc::new(AtomicBool::new(false)),
@@ -299,6 +300,20 @@ impl Rtl8125 {
             dev.status(),
         );
         Ok(dev)
+    }
+
+    /// Enables two queue pairs after the platform has reserved MSI-X
+    /// vectors 0, 1, 16, 18 and 21 for this device.
+    pub fn enable_rss_pair(&mut self) -> core::result::Result<(), NetError> {
+        if self.chip != ChipVersion::Rtl8125B {
+            return Err(NetError::NotSupported);
+        }
+        self.regs.disable_tx_rx();
+        self.mac_ocp_modify(0xe63e, 3 << 10, 1 << 10)
+            .map_err(|_| NetError::InvalidParts)?;
+        self.regs.configure_msix();
+        self.rss = true;
+        Ok(())
     }
 
     /// Resets and programs the controller into a running state.
@@ -399,72 +414,117 @@ impl NetDevice for Rtl8125 {
             _mmio,
             dma,
             mac,
-            chip: _,
+            chip,
+            rss,
             phy_ocp_base: _,
             queue_start,
             link_up,
             rx_filter,
         } = *self;
 
-        let mut tx_desc = dma
-            .coherent_array_zero_with_align::<TxDesc>(QUEUE_SIZE, DMA_ALIGN)
-            .map_err(NetError::from)?;
-        tx_desc.set_cpu(
-            QUEUE_SIZE - 1,
-            TxDesc {
-                opts1: RING_END,
-                opts2: 0,
-                addr: 0,
-            },
-        );
+        let mut poll_groups = vec![];
+        for index in 0..if rss { 2 } else { 1 } {
+            let mut tx_desc = dma
+                .coherent_array_zero_with_align::<TxDesc>(QUEUE_SIZE, DMA_ALIGN)
+                .map_err(NetError::from)?;
+            tx_desc.set_cpu(
+                QUEUE_SIZE - 1,
+                TxDesc {
+                    opts1: RING_END,
+                    opts2: 0,
+                    addr: 0,
+                },
+            );
 
-        {
-            // SAFETY: queue servicing excludes local re-entry and this raw
-            // lock serializes concurrent queue state across CPUs.
-            let mut start = unsafe { queue_start.lock_raw() };
-            start.tx_base = Some(tx_desc.dma_addr().as_u64());
+            let tx = Rtl8125TxQueue {
+                tso: chip == ChipVersion::Rtl8125B,
+                dma: dma.clone(),
+                _mmio: _mmio.clone(),
+                index,
+                regs,
+                desc: tx_desc,
+                dma_mask: dma.info().constraints().addr_mask,
+                buffers: core::array::from_fn(|_| None),
+                next_submit: 0,
+                next_reclaim: 0,
+                link_up: Arc::clone(&link_up),
+                link_down_drops: 0,
+                submitted: 0,
+                reclaimed: 0,
+                notification: queue::TxNotificationState::default(),
+            };
+
+            let rx_desc = if rss {
+                RxRing::Rss(dma.coherent_array_zero_with_align::<RxDescV3>(QUEUE_SIZE, DMA_ALIGN)?)
+            } else {
+                RxRing::Legacy(dma.coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, DMA_ALIGN)?)
+            };
+            {
+                // SAFETY: setup is exclusive until all queue parts are returned.
+                let mut start = unsafe { queue_start.lock_raw() };
+                start.bases[index] = (tx.desc.dma_addr().as_u64(), rx_desc.base());
+                start.rss = rss;
+            }
+            let rx = Rtl8125RxQueue {
+                dma: dma.clone(),
+                index,
+                regs,
+                desc: rx_desc,
+                dma_mask: dma.info().constraints().addr_mask,
+                start: queue_start.clone(),
+                filter: Arc::clone(&rx_filter),
+                buffers: core::array::from_fn(|_| None),
+                next_submit: 0,
+                next_reclaim: 0,
+                idle_polls: 0,
+                last_rx_rearm_idle: 0,
+                submitted: 0,
+                reclaimed: 0,
+                rx_errors: 0,
+            };
+
+            let sources: &[u16] = match (rss, index) {
+                (false, _) => &[0],
+                (true, 0) => &[0, 16, 21],
+                (true, _) => &[1, 18],
+            };
+            let mask = if rss {
+                sources.iter().fold(0u32, |mask, &id| mask | (1 << id))
+            } else {
+                0
+            };
+            let irq_endpoints = sources
+                .iter()
+                .map(|&id| {
+                    NetHardIrqEndpoint::new(
+                        NetIrqSourceId::new(id),
+                        Box::new(Rtl8125IrqHandler {
+                            regs,
+                            link_up: link_up.clone(),
+                            mask,
+                            source: 1 << id,
+                            _mmio: _mmio.clone(),
+                        }),
+                    )
+                })
+                .collect();
+            poll_groups.push(NetPollGroupParts {
+                id: NetPollGroupId::new(index as u16),
+                queues: NetQueuePairParts {
+                    tx: queue::boxed_tx(tx),
+                    rx: queue::boxed_rx(rx),
+                },
+                irq_control: Box::new(Rtl8125IrqControl {
+                    regs,
+                    _mmio: _mmio.clone(),
+                    queue_start: queue_start.clone(),
+                    link_up: link_up.clone(),
+                    mask,
+                }),
+                owner_startup: None,
+                irq_endpoints,
+            });
         }
-
-        let tx = Rtl8125TxQueue {
-            regs,
-            desc: tx_desc,
-            dma_mask: dma.info().constraints().addr_mask,
-            buffers: core::array::from_fn(|_| None),
-            next_submit: 0,
-            next_reclaim: 0,
-            link_up: Arc::clone(&link_up),
-            link_down_drops: 0,
-            submitted: 0,
-            reclaimed: 0,
-            notification: queue::TxNotificationState::default(),
-        };
-
-        let rx_desc = dma
-            .coherent_array_zero_with_align::<RxDesc>(QUEUE_SIZE, DMA_ALIGN)
-            .map_err(NetError::from)?;
-
-        {
-            // SAFETY: see the matching queue-start acquisition above.
-            let mut start = unsafe { queue_start.lock_raw() };
-            start.rx_base = Some(rx_desc.dma_addr().as_u64());
-        }
-
-        let rx = Rtl8125RxQueue {
-            regs,
-            desc: rx_desc,
-            dma_mask: dma.info().constraints().addr_mask,
-            start: queue_start.clone(),
-            filter: Arc::clone(&rx_filter),
-            buffers: core::array::from_fn(|_| None),
-            next_submit: 0,
-            next_reclaim: 0,
-            idle_polls: 0,
-            last_rx_rearm_idle: 0,
-            submitted: 0,
-            reclaimed: 0,
-            rx_errors: 0,
-        };
-
         Ok(NetDeviceParts {
             info: NetDeviceInfo::new(DRIVER_NAME, mac),
             control: Box::new(Rtl8125NetControl {
@@ -472,24 +532,7 @@ impl NetDevice for Rtl8125 {
                 filter: rx_filter,
             }),
             wifi_control: None,
-            poll_groups: vec![NetPollGroupParts {
-                id: GROUP_ID0,
-                queues: NetQueuePairParts {
-                    tx: queue::boxed_tx(tx),
-                    rx: queue::boxed_rx(rx),
-                },
-                irq_control: Box::new(Rtl8125IrqControl {
-                    regs,
-                    _mmio,
-                    queue_start,
-                    link_up: Arc::clone(&link_up),
-                }),
-                owner_startup: None,
-                irq_endpoints: vec![NetHardIrqEndpoint::new(
-                    IRQ_SOURCE0,
-                    Box::new(Rtl8125IrqHandler { regs, link_up }),
-                )],
-            }],
+            poll_groups,
         })
     }
 }
@@ -516,6 +559,7 @@ impl NetControlEndpoint for Rtl8125NetControl {
 }
 
 struct Rtl8125IrqControl {
+    mask: u32,
     regs: Regs,
     _mmio: Arc<Mmio>,
     queue_start: QueueStart,
@@ -524,18 +568,37 @@ struct Rtl8125IrqControl {
 
 impl NetPollIrqControl for Rtl8125IrqControl {
     fn quiesce(&mut self) -> core::result::Result<(), NetError> {
-        self.regs.write_interrupt_mask(0);
+        if self.mask != 0 {
+            self.regs.mask_vectors(self.mask);
+        } else {
+            self.regs.write_interrupt_mask(0);
+        }
         self.regs.commit();
         Ok(())
     }
 
     fn shutdown(&mut self) -> core::result::Result<(), NetError> {
+        // SAFETY: all owners serialize the one device-wide reset. A failed
+        // reset must quarantine both rings, even if a later owner retries.
+        let mut start = unsafe { self.queue_start.lock_raw() };
+        if let Some(stopped) = start.shutdown {
+            return if stopped {
+                Ok(())
+            } else {
+                Err(NetError::DmaShutdownUnconfirmed)
+            };
+        }
+        start.shutdown = Some(false);
+        if self.mask != 0 {
+            self.regs.mask_vectors(u32::MAX);
+        }
         self.regs.write_interrupt_mask(0);
         self.regs.disable_tx_rx();
         self.regs.commit();
         self.regs.request_reset();
         for _ in 0..100_000 {
             if !self.regs.reset_pending() {
+                start.shutdown = Some(true);
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -547,6 +610,26 @@ impl NetPollIrqControl for Rtl8125IrqControl {
         &mut self,
         _now_nanos: u64,
     ) -> core::result::Result<NetRearmResult, NetError> {
+        if self.mask != 0 {
+            // The first owner may arm before its peer has filled RX. The
+            // last refill starts DMA without modifying the V2 interrupt mask.
+            let before = self.regs.pending_vectors(self.mask);
+            self.regs.ack_vectors(before);
+            self.regs.arm_vectors(self.mask);
+            self.regs.commit();
+            let after = self.regs.pending_vectors(self.mask);
+            if before | after == 0 {
+                return Ok(NetRearmResult::Idle);
+            }
+            self.regs.mask_vectors(self.mask);
+            self.regs.ack_vectors(after);
+            self.regs.commit();
+            return Ok(NetRearmResult::WorkPending(vector_snapshot(
+                self.regs,
+                &self.link_up,
+                before | after,
+            )));
+        }
         let started = {
             // SAFETY: the owner CPU is the only task-context mutator after
             // publication; this read only checks initialization completion.
@@ -558,7 +641,7 @@ impl NetPollIrqControl for Rtl8125IrqControl {
 
         let before_status = self.regs.read_interrupt_status();
         let before = rtl8125_irq_snapshot(before_status);
-        self.regs.write_interrupt_status(u32::MAX);
+        self.regs.write_interrupt_status(before_status);
         self.regs.write_interrupt_mask(DEFAULT_IRQ_MASK);
         self.regs.commit();
         let after_status = self.regs.read_interrupt_status();
@@ -578,12 +661,25 @@ impl NetPollIrqControl for Rtl8125IrqControl {
 }
 
 struct Rtl8125IrqHandler {
+    _mmio: Arc<Mmio>,
+    mask: u32,
+    source: u32,
     regs: Regs,
     link_up: Arc<AtomicBool>,
 }
 
 impl NetHardIrqHandler for Rtl8125IrqHandler {
     fn handle_irq(&mut self) -> NetHardIrqResult {
+        if self.mask != 0 {
+            self.regs.mask_vectors(self.mask);
+            self.regs.ack_vectors(self.source);
+            self.regs.commit();
+            return NetHardIrqResult::Schedule(vector_snapshot(
+                self.regs,
+                &self.link_up,
+                self.source,
+            ));
+        }
         let status = self.regs.read_interrupt_status();
         let snapshot = rtl8125_irq_snapshot(status);
         if snapshot == NetIrqSnapshot::empty() {
@@ -599,6 +695,20 @@ impl NetHardIrqHandler for Rtl8125IrqHandler {
         self.regs.commit();
         NetHardIrqResult::Schedule(snapshot)
     }
+}
+
+fn vector_snapshot(regs: Regs, link_up: &AtomicBool, bits: u32) -> NetIrqSnapshot {
+    let mut snapshot = NetIrqSnapshot::empty();
+    if bits & 3 != 0 {
+        snapshot = NetIrqSnapshot::RX;
+    }
+    if bits & (1 << 21) != 0 {
+        link_up.store(regs.link_up(), Ordering::Release);
+    }
+    if bits & ((1 << 16) | (1 << 18) | (1 << 21)) != 0 {
+        snapshot = snapshot.union(NetIrqSnapshot::TX);
+    }
+    snapshot
 }
 
 fn rtl8125_irq_snapshot(status: u32) -> NetIrqSnapshot {

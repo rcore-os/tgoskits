@@ -199,7 +199,7 @@ impl Rtl8125 {
         Ok(self.regs.read_mac_ocp_data())
     }
 
-    fn mac_ocp_modify(&self, reg: u32, mask: u16, set: u16) -> Result<()> {
+    pub(crate) fn mac_ocp_modify(&self, reg: u32, mask: u16, set: u16) -> Result<()> {
         let data = self.mac_ocp_read(reg)?;
         self.mac_ocp_write(reg, (data & !mask) | set)
     }

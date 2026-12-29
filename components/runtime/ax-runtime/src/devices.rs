@@ -151,16 +151,19 @@ pub(crate) fn init_net() {
     let devices = collect_net_devices();
     let active_cpus = crate::task::sched::active_cpu_set()
         .expect("network initialization requires an online scheduler CPU");
-    let (runtime, ports) =
-        ax_net::NetworkRuntimeBuilder::new(devices, &crate::irq::NET_IRQ_REGISTRAR, active_cpus)
-            .build()
-            .unwrap_or_else(|error| panic!("failed to initialize network queue runtime: {error}"));
-    ax_net::init_network(runtime, ports, config);
+    let (runtime, ports) = ax_net_runtime::NetworkRuntimeBuilder::new(
+        devices,
+        &crate::irq::NET_IRQ_REGISTRAR,
+        active_cpus,
+    )
+    .build()
+    .unwrap_or_else(|error| panic!("failed to initialize network queue runtime: {error}"));
+    ax_net_runtime::init_network(runtime, ports, config);
 }
 
 #[cfg(all(feature = "net", feature = "fs"))]
 fn register_unix_namespace() {
-    ax_net::unix::register_unix_namespace(crate::unix_ns::AxFsUnixNamespace);
+    ax_net_runtime::unix::register_unix_namespace(crate::unix_ns::AxFsUnixNamespace);
 }
 
 #[cfg(all(feature = "net", not(feature = "fs")))]
@@ -169,12 +172,12 @@ fn register_unix_namespace() {
 }
 
 #[cfg(feature = "net")]
-fn parse_network_config() -> ax_net::NetworkConfig {
-    ax_net::NetworkConfig::default()
+fn parse_network_config() -> ax_net_runtime::NetworkConfig {
+    ax_net_runtime::NetworkConfig::default()
 }
 
 #[cfg(feature = "net")]
-fn collect_net_devices() -> alloc::vec::Vec<ax_net::NetworkDeviceInput> {
+fn collect_net_devices() -> alloc::vec::Vec<ax_net_runtime::NetworkDeviceInput> {
     let mut devices = alloc::vec::Vec::new();
     for device in rdrive::get_list::<ax_driver::net::PlatformNetDevice>() {
         let taken = ax_driver::net::take_net_device(device)
@@ -193,16 +196,16 @@ fn collect_net_devices() -> alloc::vec::Vec<ax_net::NetworkDeviceInput> {
             let irq = crate::irq::resolve_binding_irq(source.irq).unwrap_or_else(|error| {
                 panic!("failed to resolve network device {name} IRQ source {source_id}: {error:?}")
             });
-            irq_sources.push(ax_net::ResolvedNetIrqSource {
+            irq_sources.push(ax_net_runtime::ResolvedNetIrqSource {
                 source_id: rd_net::NetIrqSourceId::new(source_id),
                 irq,
             });
         }
-        devices.push(ax_net::NetworkDeviceInput {
+        devices.push(ax_net_runtime::NetworkDeviceInput {
             name,
             device: prepared,
             irq_sources,
-            tx_queue_discipline: ax_net::TxQueueDiscipline::Fifo {
+            tx_queue_discipline: ax_net_runtime::TxQueueDiscipline::Fifo {
                 max_frames: core::num::NonZeroUsize::new(64).unwrap(),
             },
         });
@@ -228,7 +231,7 @@ pub(crate) fn init_vsock() {
                 device.name
             )
         });
-        inputs.push(ax_net::VsockDeviceInput {
+        inputs.push(ax_net_runtime::VsockDeviceInput {
             name: device.name,
             device: device.device,
             irq,
@@ -237,7 +240,7 @@ pub(crate) fn init_vsock() {
     }
     let active_cpus = crate::task::sched::active_cpu_set()
         .expect("vsock initialization requires an online scheduler CPU");
-    ax_net::init_vsock(inputs, &crate::irq::NET_IRQ_REGISTRAR, active_cpus)
+    ax_net_runtime::init_vsock(inputs, &crate::irq::NET_IRQ_REGISTRAR, active_cpus)
         .unwrap_or_else(|error| panic!("failed to initialize vsock IRQ runtime: {error}"));
 }
 

@@ -4,7 +4,7 @@ use ax_cgroup::CgroupError;
 use ax_io::IoError;
 use ax_memory_set::MappingError;
 use ax_mm::{MmError, cache::TlbShootdownError, paging::PagingError};
-use ax_net::NetError;
+use ax_net_runtime::NetError;
 use ax_runtime::{RuntimeError, serial::ConfigError, task::thread::TaskError};
 use axfs_ng_vfs::VfsError;
 use dma_api::DmaError;

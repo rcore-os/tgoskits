@@ -258,9 +258,13 @@ impl PciIrqLease {
     /// IDs in [`Self::binding_info`]. Unknown or invalid source IDs and provider
     /// or table failures are logged and ignored.
     pub fn enable_source(&self, source_id: usize) {
+        self.try_enable_source(source_id);
+    }
+
+    pub(crate) fn try_enable_source(&self, source_id: usize) -> bool {
         let Ok(source_id) = u16::try_from(source_id) else {
             warn!("MSI-X source id {source_id} is outside the vector index range");
-            return;
+            return false;
         };
         let Some((position, vector)) = self
             .vectors()
@@ -269,34 +273,34 @@ impl PciIrqLease {
             .find(|(_, vector)| vector.index.0 == source_id)
         else {
             warn!("MSI-X source id {source_id} is not owned by this allocation");
-            return;
+            return false;
         };
         let Ok(provider) = rdrive::get::<Msi>(self.provider) else {
             warn!("failed to find MSI provider while enabling vector {source_id}");
-            return;
+            return false;
         };
         let Ok(mut provider) = provider.lock() else {
             warn!("failed to lock MSI provider while enabling vector {source_id}");
-            return;
+            return false;
         };
         let Ok(message) = provider.compose_message(vector) else {
             warn!("failed to compose MSI-X message while enabling vector {source_id}");
-            return;
+            return false;
         };
         let Ok(message) = self.translate_message(position, message) else {
             warn!("failed to translate MSI-X message while enabling vector {source_id}");
-            return;
+            return false;
         };
         if let Err(err) = self.table.program_masked(vector.index.0, message) {
             warn!(
                 "failed to program MSI-X table entry {:?}: {err}",
                 vector.index
             );
-            return;
+            return false;
         }
         if let Err(err) = provider.set_vector_enabled(vector, true) {
             warn!("failed to enable MSI vector {:?}: {err:?}", vector.index);
-            return;
+            return false;
         }
         if let Err(err) = self.table.unmask(vector.index.0) {
             let _ = provider.set_vector_enabled(vector, false);
@@ -304,7 +308,9 @@ impl PciIrqLease {
                 "failed to unmask MSI-X table entry {:?}: {err}",
                 vector.index
             );
+            return false;
         }
+        true
     }
 
     /// Masks every allocated MSI-X table entry and disables its provider vector.

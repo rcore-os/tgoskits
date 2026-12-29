@@ -118,14 +118,14 @@ const NET_QUEUE_COLUMNS: [&str; 16] = [
 /// nothing but the header means the runtime has not been published.  This is a
 /// diagnostic view, not a stable ABI.
 fn render_net_queue() -> alloc::string::String {
-    render_queue_snapshots(&ax_net::net_queue_snapshots(), |interface| {
-        ax_net::interface_by_id(interface).map(|info| info.name)
+    render_queue_snapshots(&ax_net_runtime::net_queue_snapshots(), |interface| {
+        ax_net_runtime::interface_by_id(interface).map(|info| info.name)
     })
 }
 
 fn render_queue_snapshots(
-    snapshots: &[ax_net::NetQueueSnapshot],
-    resolve_interface: impl Fn(ax_net::InterfaceId) -> Option<alloc::string::String>,
+    snapshots: &[ax_net_runtime::NetQueueSnapshot],
+    resolve_interface: impl Fn(ax_net_runtime::InterfaceId) -> Option<alloc::string::String>,
 ) -> alloc::string::String {
     use core::fmt::Write;
 
@@ -1361,7 +1361,7 @@ mod tests {
 mod net_queue_tests {
     use alloc::{string::String, vec::Vec};
 
-    use ax_net::{InterfaceId, NetPollGroupId, NetQueueIdentity, NetQueueSnapshot, NetQueueStats};
+    use ax_net_runtime::{InterfaceId, NetPollGroupId, NetQueueIdentity, NetQueueSnapshot, NetQueueStats};
 
     use super::render_queue_snapshots;
 

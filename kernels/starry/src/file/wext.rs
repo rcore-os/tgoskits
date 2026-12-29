@@ -9,7 +9,7 @@
 //! - `SIOCSIWENCODEEXT` — stage a Linux `IW_ENCODE_ALG_PMK` key (STA).
 //! - `SIOCSIWFREQ`    — stage the channel (AP only).
 //! - `SIOCSIWCOMMIT`  — atomically apply the staged config via
-//!   [`ax_net::reconfigure_wifi`] (link-layer teardown + switch + IP/DHCP role).
+//!   [`ax_net_runtime::reconfigure_wifi`] (link-layer teardown + switch + IP/DHCP role).
 //!
 //! The `SIOCSIW*` setters never touch hardware; they only stage into a
 //! per-interface pending config. `SIOCSIWCOMMIT` performs the whole transition
@@ -75,7 +75,7 @@ struct Pending {
     ifname: String,
     mode: Option<StagedMode>,
     ssid: Option<Vec<u8>>,
-    pmk: Option<ax_net::Wpa2Pmk>,
+    pmk: Option<ax_net_runtime::Wpa2Pmk>,
     channel: Option<u8>,
 }
 
@@ -286,11 +286,11 @@ fn commit(ifname: &str) -> StarryResult<usize> {
             let ssid = pending.ssid.ok_or(StarryError::InvalidInput)?;
             let ssid = String::from_utf8(ssid).map_err(|_| StarryError::InvalidInput)?;
             let transaction = match pending.pmk {
-                Some(pmk) => ax_net::WifiTransaction::connect_wpa2_pmk(ssid, pmk),
-                None => ax_net::WifiTransaction::connect_open(ssid),
+                Some(pmk) => ax_net_runtime::WifiTransaction::connect_wpa2_pmk(ssid, pmk),
+                None => ax_net_runtime::WifiTransaction::connect_open(ssid),
             };
             info!("[wifi] {ifname}: applying staged station configuration");
-            if let Err(error) = ax_net::reconfigure_wifi(ifname, transaction) {
+            if let Err(error) = ax_net_runtime::reconfigure_wifi(ifname, transaction) {
                 error!("[wifi] {ifname}: station configuration failed: {error:?}");
                 return Err(error.into());
             }
@@ -298,12 +298,12 @@ fn commit(ifname: &str) -> StarryResult<usize> {
         StagedMode::AccessPoint => {
             let ssid = pending.ssid.ok_or(StarryError::InvalidInput)?;
             let channel = pending.channel.unwrap_or(AP_CHANNEL_DEFAULT);
-            ax_net::reconfigure_wifi(
+            ax_net_runtime::reconfigure_wifi(
                 ifname,
-                ax_net::WifiTransaction::open_access_point(
+                ax_net_runtime::WifiTransaction::open_access_point(
                     ssid,
                     channel,
-                    ax_net::WifiLinkPolicy {
+                    ax_net_runtime::WifiLinkPolicy {
                         ip: AP_SERVER_IP,
                         prefix_len: AP_PREFIX_LEN,
                         dhcp_server_client_ip: Some(AP_CLIENT_IP),
@@ -318,7 +318,7 @@ fn commit(ifname: &str) -> StarryResult<usize> {
 
 /// Parses the native-endian Linux UAPI layout:
 /// `iw_point.pointer -> struct iw_encode_ext { ...; u16 alg; u16 key_len; u8 key[]; }`.
-fn parse_pmk_encode_ext(encoded: &[u8]) -> StarryResult<ax_net::Wpa2Pmk> {
+fn parse_pmk_encode_ext(encoded: &[u8]) -> StarryResult<ax_net_runtime::Wpa2Pmk> {
     if encoded.len() < IW_ENCODE_EXT_HEADER_SIZE {
         return Err(StarryError::InvalidInput);
     }
@@ -333,7 +333,7 @@ fn parse_pmk_encode_ext(encoded: &[u8]) -> StarryResult<ax_net::Wpa2Pmk> {
     let key: [u8; WPA2_PMK_SIZE] = encoded[IW_ENCODE_EXT_HEADER_SIZE..]
         .try_into()
         .map_err(|_| StarryError::InvalidInput)?;
-    Ok(ax_net::Wpa2Pmk::new(key))
+    Ok(ax_net_runtime::Wpa2Pmk::new(key))
 }
 
 /// Silences unused-write-helper warnings if a setter that echoes data back is

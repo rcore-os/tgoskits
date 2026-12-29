@@ -483,6 +483,7 @@ pub(crate) fn do_execve(
     // the thread-exit path don't dereference freed user pages.
     thr.set_clear_child_tid(0);
     thr.clear_rseq_state();
+    thr.ring_work.cancel(current);
 
     // Close every close-on-exec descriptor on the final private table through
     // the shared range operation. It walks installed bits with a cursor from

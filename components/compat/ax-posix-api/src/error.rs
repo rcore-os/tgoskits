@@ -2,7 +2,7 @@
 use ax_fs_ng::VfsError;
 use ax_io::IoError;
 #[cfg(feature = "net")]
-use ax_net::NetError;
+use ax_net_runtime::NetError;
 use syscalls::Errno;
 
 /// Errors owned by the ArceOS POSIX compatibility layer.

@@ -140,6 +140,7 @@ fn do_select(
             task,
             timeout,
             poll_io(&fds, IoEvents::empty(), false, || {
+                current.as_thread().ring_work.run(current);
                 let mut res = 0usize;
                 let mut selected_readfds = FdSet(Bitmap::new());
                 let mut selected_writefds = FdSet(Bitmap::new());

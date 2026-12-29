@@ -77,7 +77,10 @@ members = [
     "components/graphics/linux-drm-uapi",
     "components/input/ax-input",
     "components/memory/*",
+    "components/base/ax-operation",
     "components/net/ax-net",
+    "components/net/ax-net-runtime",
+    "components/net/ax-net-buffer",
     "components/platform/ax-plat",
     "components/platform/ax-plat-macros",
     "components/runtime/ax-cgroup",
@@ -225,7 +228,10 @@ ax-memory-set = { version = "0.8", path = "components/memory/memory_set" }
 axpanic = { version = "0.1", path = "components/diagnostics/axpanic" }
 axpoll-set = { version = "0.1", path = "components/base/axpoll-set" }
 ax-mm = { version = "0.8", path = "components/memory/ax-mm" }
-ax-net = { version = "0.13", path = "components/net/ax-net" }
+ax-net = { version = "0.14", path = "components/net/ax-net" }
+ax-net-buffer = { version = "0.1", path = "components/net/ax-net-buffer" }
+ax-net-runtime = { version = "0.14", path = "components/net/ax-net-runtime" }
+ax-operation = { version = "0.1", path = "components/base/ax-operation" }
 ax-percpu = { version = "0.4", path = "components/sync/percpu/percpu" }
 ax-percpu-macros = { version = "0.4", path = "components/sync/percpu/percpu_macros" }
 ax-plat = { version = "0.16", path = "components/platform/ax-plat" }
@@ -338,7 +344,9 @@ cv181x-sdhci = { version = "0.1", path = "drivers/blk/cv181x-sdhci", default-fea
 sdhci-host = { version = "0.5", path = "drivers/blk/sdhci-host", default-features = false }
 sdmmc-protocol = { version = "0.5", path = "drivers/blk/sdmmc-protocol", default-features = false }
 starfive-jh7110-dwmmc = { version = "0.1", path = "drivers/blk/starfive-jh7110-dwmmc", default-features = false }
-smoltcp = { version = "0.13.1", default-features = false }
+etherparse = { version = "0.21.2", default-features = false }
+domain = { version = "0.13.1", default-features = false, features = ["alloc"] }
+edge-dhcp = { version = "0.8.1", default-features = false }
 starry = { version = "0.12", path = "kernels/starry", default-features = false }
 axvisor = { version = "0.8.2", path = "kernels/axvisor", default-features = false }
 arceos = { version = "0.1", path = "kernels/arceos", default-features = false }

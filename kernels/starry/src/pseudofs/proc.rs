@@ -392,23 +392,7 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
 
     root.add("sys", sysctl::root(&fs));
 
-    root.add("net", {
-        let mut net = DirSchema::new();
-
-        net.add(
-            "arp",
-            SimpleFile::new_regular(fs.clone(), || Ok(render_proc_net_arp())),
-        );
-        net.add(
-            "dev",
-            SimpleFile::new_regular(fs.clone(), || Ok(render_proc_net_dev())),
-        );
-        net.add(
-            "snmp",
-            SimpleFile::new_regular(fs.clone(), || Ok(render_proc_net_snmp())),
-        );
-        SimpleDir::new_maker(fs.clone(), Arc::new(net))
-    });
+    root.add("net", proc_link(fs.clone(), || Ok(String::from("self/net"))));
 
     #[cfg(feature = "usb")]
     root.add("bus", {

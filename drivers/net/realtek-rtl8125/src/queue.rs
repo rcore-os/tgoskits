@@ -11,7 +11,7 @@ use rdif_eth::{
 };
 
 use crate::{
-    DMA_ALIGN, LINK_DOWN_DROP_LOG_INTERVAL, MAX_PACKET, QUEUE_ID0, QUEUE_SIZE, RX_BUF_SIZE,
+    DMA_ALIGN, LINK_DOWN_DROP_LOG_INTERVAL, MAX_PACKET, QUEUE_SIZE, RX_BUF_SIZE,
     RX_IDLE_LOG_INTERVAL, RX_OVERFLOW_REARM_IDLE_POLLS, RX_QUEUE_CONFIG_SIZE,
     RX_RECLAIM_LOG_INTERVAL, RX_START_THRESHOLD, RxFilter, TX_RECLAIM_LOG_INTERVAL,
     TX_SUBMIT_LOG_INTERVAL,
@@ -48,13 +48,18 @@ impl TxNotificationState {
 
 #[derive(Default)]
 pub(crate) struct QueueStartState {
-    pub(crate) tx_base: Option<u64>,
-    pub(crate) rx_base: Option<u64>,
-    pub(crate) rx_ready: bool,
+    pub(crate) bases: [(u64, u64); 2],
+    pub(crate) rss: bool,
+    pub(crate) rx_ready: u8,
+    pub(crate) shutdown: Option<bool>,
     pub(crate) started: bool,
 }
 
 pub(crate) struct Rtl8125TxQueue {
+    pub(crate) tso: bool,
+    pub(crate) _mmio: Arc<mmio_api::Mmio>,
+    pub(crate) dma: dma_api::DeviceDma,
+    pub(crate) index: usize,
     pub(crate) regs: Regs,
     pub(crate) desc: CoherentArray<TxDesc>,
     pub(crate) dma_mask: u64,
@@ -70,20 +75,24 @@ pub(crate) struct Rtl8125TxQueue {
 
 impl ITxQueue for Rtl8125TxQueue {
     fn id(&self) -> NetQueueId {
-        QUEUE_ID0
+        NetQueueId::new(self.index as u16)
     }
 
     fn config(&self) -> QueueConfig {
         QueueConfig {
             dma_mask: self.dma_mask,
             align: DMA_ALIGN,
-            buf_size: MAX_PACKET,
+            buf_size: if self.tso { 8192 } else { MAX_PACKET },
             ring_size: QUEUE_SIZE,
         }
     }
 
     fn checksum_capabilities(&self) -> TxChecksumCapabilities {
-        TxChecksumCapabilities::TCP_UDP
+        if self.tso {
+            TxChecksumCapabilities::TCP_UDP.union(TxChecksumCapabilities::TSO_IPV4)
+        } else {
+            TxChecksumCapabilities::TCP_UDP
+        }
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> core::result::Result<(), SubmitError> {
@@ -107,10 +116,16 @@ impl ITxQueue for Rtl8125TxQueue {
     fn reclaim(&mut self) -> Option<DmaBuffer> {
         let idx = self.next_reclaim;
         self.buffers[idx].as_ref()?;
-        let desc = self.desc.read_cpu(idx)?;
-        if desc.is_owned_by_hw() {
+        // SAFETY: idx is a live slot, and its aligned status word is the
+        // only device-updated field read until the ownership bit clears.
+        let opts1 = unsafe {
+            core::ptr::addr_of!((*self.desc.as_ptr().as_ptr().add(idx)).opts1).read_volatile()
+        };
+        if opts1 & crate::descriptor::DESC_OWN != 0 {
             return None;
         }
+        acquire_dma_descriptor();
+        let desc = self.desc.read_cpu(idx)?;
 
         self.next_reclaim = (idx + 1) % QUEUE_SIZE;
         let buffer = self.buffers[idx].take()?;
@@ -135,13 +150,23 @@ impl Rtl8125TxQueue {
         buffer: DmaBuffer,
         options: TxSubmitOptions,
     ) -> core::result::Result<(), SubmitError> {
-        if buffer.len() > MAX_PACKET {
+        if !buffer.belongs_to(&self.dma) || buffer.is_empty() {
+            return Err(SubmitError::new(buffer, NetError::InvalidParts));
+        }
+        if options.tso_mss.is_none() && buffer.len() > MAX_PACKET {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         }
 
         if !self.observe_link_before_tx(buffer.len()) {
             self.link_down_drops = self.link_down_drops.saturating_add(1);
-            return Err(SubmitError::new(buffer, NetError::LinkDown));
+            // Only the first group receives the link-change vector. A
+            // second group cannot retain a retry waiting for that IRQ.
+            let reason = if self.index == 0 {
+                NetError::LinkDown
+            } else {
+                NetError::IrqUnavailable
+            };
+            return Err(SubmitError::new(buffer, reason));
         }
 
         let idx = self.next_submit;
@@ -152,13 +177,24 @@ impl Rtl8125TxQueue {
 
         let ring_end = idx == QUEUE_SIZE - 1;
         let len = buffer.len();
-        let Some(desc) = TxDesc::new_cpu_owned(buffer.bus_addr(), len, ring_end, options.checksum)
-        else {
+        let descriptor = match (options.tso_mss, options.checksum) {
+            (Some(mss), Some(checksum)) if self.tso => {
+                TxDesc::tso_ipv4(buffer.bus_addr(), len, ring_end, checksum, mss)
+            }
+            (Some(_), _) => None,
+            (None, checksum) => TxDesc::new_cpu_owned(buffer.bus_addr(), len, ring_end, checksum),
+        };
+        let Some(desc) = descriptor else {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         };
         self.desc.set_cpu(idx, desc);
         release_dma_descriptor();
-        self.desc.set_cpu(idx, desc.release_to_hw());
+        // SAFETY: this CPU still owns the slot. Publish only its aligned
+        // first word after the address and offload fields have reached DMA.
+        unsafe {
+            core::ptr::addr_of_mut!((*self.desc.as_ptr().as_ptr().add(idx)).opts1)
+                .write_volatile(desc.release_to_hw().opts1);
+        }
         self.buffers[idx] = Some(buffer);
         self.next_submit = next;
         self.submitted = self.submitted.saturating_add(1);
@@ -182,7 +218,7 @@ impl Rtl8125TxQueue {
         // Coherent DMA removes cache-maintenance requirements, but descriptor
         // ownership still has to reach the device before the MMIO doorbell.
         wmb();
-        self.regs.poll_tx();
+        self.regs.poll_tx(self.index);
     }
 
     fn observe_link_before_tx(&mut self, len: usize) -> bool {
@@ -216,8 +252,10 @@ impl Rtl8125TxQueue {
 }
 
 pub(crate) struct Rtl8125RxQueue {
+    pub(crate) dma: dma_api::DeviceDma,
+    pub(crate) index: usize,
     pub(crate) regs: Regs,
-    pub(crate) desc: CoherentArray<RxDesc>,
+    pub(crate) desc: crate::descriptor::RxRing,
     pub(crate) dma_mask: u64,
     pub(crate) start: QueueStart,
     pub(crate) filter: Arc<RxFilter>,
@@ -233,7 +271,7 @@ pub(crate) struct Rtl8125RxQueue {
 
 impl IRxQueue for Rtl8125RxQueue {
     fn id(&self) -> NetQueueId {
-        QUEUE_ID0
+        NetQueueId::new(self.index as u16)
     }
 
     fn config(&self) -> QueueConfig {
@@ -246,7 +284,7 @@ impl IRxQueue for Rtl8125RxQueue {
     }
 
     fn submit(&mut self, buffer: DmaBuffer) -> core::result::Result<(), SubmitError> {
-        if buffer.len() < RX_BUF_SIZE {
+        if !buffer.belongs_to(&self.dma) || buffer.len() < RX_BUF_SIZE {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         }
 
@@ -264,7 +302,7 @@ impl IRxQueue for Rtl8125RxQueue {
         let desc = RxDesc::new_cpu_owned(buffer.bus_addr(), RX_BUF_SIZE, ring_end);
         self.desc.set_cpu(idx, desc);
         release_dma_descriptor();
-        self.desc.set_cpu(idx, desc.release_to_hw());
+        self.desc.publish(idx, desc.release_to_hw().opts1);
         self.buffers[idx] = Some(buffer);
         self.next_submit = next;
         self.submitted = self.submitted.saturating_add(1);
@@ -273,8 +311,8 @@ impl IRxQueue for Rtl8125RxQueue {
                 // SAFETY: queue completion runs with local re-entry excluded;
                 // the raw lock serializes concurrent queue state.
                 let mut start = unsafe { self.start.lock_raw() };
-                let was_ready = start.rx_ready;
-                start.rx_ready = true;
+                let was_ready = start.rx_ready & (1 << self.index) != 0;
+                start.rx_ready |= 1 << self.index;
                 was_ready
             };
             if !was_ready {
@@ -300,6 +338,7 @@ impl IRxQueue for Rtl8125RxQueue {
             self.idle_polls = self.idle_polls.saturating_add(1);
             if self.idle_polls.saturating_sub(self.last_rx_rearm_idle)
                 >= RX_OVERFLOW_REARM_IDLE_POLLS
+                && matches!(self.desc, crate::descriptor::RxRing::Legacy(_))
                 && irq_has_rx_overflow(self.regs.read_interrupt_status())
             {
                 self.last_rx_rearm_idle = self.idle_polls;
@@ -384,7 +423,7 @@ impl Rtl8125RxQueue {
         let desc = RxDesc::new_cpu_owned(buffer.bus_addr(), RX_BUF_SIZE, ring_end);
         self.desc.set_cpu(idx, desc);
         release_dma_descriptor();
-        self.desc.set_cpu(idx, desc.release_to_hw());
+        self.desc.publish(idx, desc.release_to_hw().opts1);
         self.buffers[idx] = Some(buffer);
         self.next_submit = next;
         self.submitted = self.submitted.saturating_add(1);
@@ -394,39 +433,43 @@ impl Rtl8125RxQueue {
 
 pub(crate) fn release_dma_descriptor() {
     fence(AtomicOrdering::Release);
+    wmb();
 }
 
 fn acquire_dma_descriptor() {
+    mbarrier::rmb();
     fence(AtomicOrdering::Acquire);
 }
 
 pub(crate) fn try_start_queues(regs: Regs, dma_mask: u64, start: &QueueStart, filter: &RxFilter) {
-    let (tx_base, rx_base) = {
-        // SAFETY: queue initialization is serialized before publication.
-        let mut start = unsafe { start.lock_raw() };
-        if start.started || !start.rx_ready {
-            return;
-        }
-        let (Some(tx_base), Some(rx_base)) = (start.tx_base, start.rx_base) else {
-            return;
-        };
-        start.started = true;
-        (tx_base, rx_base)
-    };
-
+    // SAFETY: serialize the final ring owner with shutdown and rearm.
+    let mut start = unsafe { start.lock_raw() };
+    let required = if start.rss { 3 } else { 1 };
+    if start.started || start.shutdown.is_some() || start.rx_ready != required {
+        return;
+    }
+    let (tx_base, rx_base) = start.bases[0];
+    wmb();
     regs.unlock_config();
     regs.write_tx_desc_base(tx_base);
     regs.write_rx_desc_base(rx_base);
+    filter.program_start();
+    if start.rss {
+        let (tx, rx) = start.bases[1];
+        regs.configure_rss_pair(tx, rx);
+    }
     regs.lock_config();
 
     info!("RTL8125 queue DMA bases: tx={tx_base:#x}, rx={rx_base:#x}, mask={dma_mask:#x}");
     regs.write_rx_max_size(RX_BUF_SIZE as u16 + 1);
     regs.enable_tx_rx();
     regs.write_default_tx_config();
-    regs.write_interrupt_status(u32::MAX);
-    filter.program_start();
-    regs.write_interrupt_mask(0);
+    if !start.rss {
+        regs.write_interrupt_status(u32::MAX);
+        regs.write_interrupt_mask(0);
+    }
     regs.commit();
+    start.started = true;
     info!("RTL8125 queues started: status={:?}", read_status(regs));
 }
 
