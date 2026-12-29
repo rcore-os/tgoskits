@@ -1,1 +1,1 @@
-../../../../benchmarks/starry/qemu/compile-sim-bench/linux-ltp-hackbench-init.sh
+../../../../tests/benchmarks/starry/qemu/compile-sim-bench/linux-ltp-hackbench-init.sh

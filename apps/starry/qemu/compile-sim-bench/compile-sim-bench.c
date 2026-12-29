@@ -1,1 +1,1 @@
-../../../../benchmarks/starry/qemu/compile-sim-bench/compile-sim-bench.c
+../../../../tests/benchmarks/starry/qemu/compile-sim-bench/compile-sim-bench.c

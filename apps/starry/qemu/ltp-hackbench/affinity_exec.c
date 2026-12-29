@@ -1,1 +1,1 @@
-../../../../benchmarks/starry/qemu/ltp-hackbench/affinity_exec.c
+../../../../tests/benchmarks/starry/qemu/ltp-hackbench/affinity_exec.c

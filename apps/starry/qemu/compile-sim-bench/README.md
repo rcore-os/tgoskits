@@ -3,7 +3,7 @@
 `compile-sim-bench` 用固定进程依赖图近似 `cargo build -jN` 的调度形态，并让同一个静态 ELF 在
 Starry 当前分支、Starry `dev` 与 Linux v7.1 PREEMPT_RT 中运行。它不下载源码或工具链，也不把
 真实编译器版本、网络状态和增量缓存混入调度结果；LTP `hackbench` 仍作为高频 IPC 下界单独运行。
-2026-09-01 的三系统正式对比见[实测记录](../../../../benchmarks/starry/qemu/compile-sim-bench/RESULTS-2026-09-01.md)。
+2026-09-01 的三系统正式对比见[实测记录](../../../../tests/benchmarks/starry/qemu/compile-sim-bench/RESULTS-2026-09-01.md)。
 
 ## 1. 负载模型
 
@@ -56,11 +56,11 @@ cargo xtask starry app qemu \
 正式编译模拟必须显式选择 benchmark 配置，并保存完整串口输出。不要与其他 QEMU、编译或高 CPU
 任务并发运行；不同分支也应在同一主机状态下交错采样。
 
-源码和预构建脚本由 [compile-sim-bench](../../../../benchmarks/starry/qemu/compile-sim-bench/) 维护，smoke 入口通过相对链接复用同一份文件。
+源码和预构建脚本由 [compile-sim-bench](../../../../tests/benchmarks/starry/qemu/compile-sim-bench/) 维护，smoke 入口通过相对链接复用同一份文件。
 
 ```bash
 set -o pipefail
-cargo xtask bench --os starry --test compile-sim 2>&1 | tee target/compile-sim-bench.log
+cargo xtask benchmark --os starry --test compile-sim 2>&1 | tee target/compile-sim-bench.log
 ```
 
 LTP 对照使用同一 app 生成的 rootfs，但把 guest 命令切换为现有 `ltp-hackbench-run benchmark`：

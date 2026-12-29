@@ -1,1 +1,1 @@
-../../../../benchmarks/starry/qemu/compile-sim-bench/prebuild.sh
+../../../../tests/benchmarks/starry/qemu/compile-sim-bench/prebuild.sh

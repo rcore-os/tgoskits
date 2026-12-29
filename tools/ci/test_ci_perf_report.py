@@ -1908,8 +1908,8 @@ class ComponentBenchRunScriptTests(unittest.TestCase):
         }[mode]
         return [
             "xtask", "arceos", "board",
-            "--config", f"benchmarks/arceos/component-bench/{build}",
-            "--board-config", f"benchmarks/arceos/component-bench/{board}",
+            "--config", f"tests/benchmarks/arceos/component-bench/{build}",
+            "--board-config", f"tests/benchmarks/arceos/component-bench/{board}",
             "--smp", "1",
         ]
 
@@ -1917,10 +1917,10 @@ class ComponentBenchRunScriptTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.workdir = Path(temporary.name)
-        app_dir = self.workdir / "benchmarks" / "arceos" / "component-bench"
+        app_dir = self.workdir / "tests/benchmarks" / "arceos" / "component-bench"
         app_dir.mkdir(parents=True)
         self.script = app_dir / "run.sh"
-        shutil.copy2(self.root / "benchmarks/arceos/component-bench/run.sh", self.script)
+        shutil.copy2(self.root / "tests/benchmarks/arceos/component-bench/run.sh", self.script)
         scripts = self.workdir / "tools" / "ci"
         scripts.mkdir(parents=True)
         shutil.copy2(self.root / "tools/ci/ci_perf_report.py", scripts / "ci_perf_report.py")

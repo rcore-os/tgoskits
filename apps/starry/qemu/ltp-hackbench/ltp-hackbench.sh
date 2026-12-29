@@ -1,1 +1,1 @@
-../../../../benchmarks/starry/qemu/ltp-hackbench/ltp-hackbench.sh
+../../../../tests/benchmarks/starry/qemu/ltp-hackbench/ltp-hackbench.sh

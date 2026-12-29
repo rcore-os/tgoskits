@@ -79,7 +79,7 @@ BENCHMARK_GROUP_OS = {
 # CI matrix from treating every `axvisor.toml` check as nightly coverage.
 AXVISOR_NIGHTLY_MANIFEST = CHECKS_ROOT / "axvisor-nightly.toml"
 BENCHMARK_MANIFEST_NAME = "benchmarks.toml"
-# The main plan must resolve `benchmarks/**` and AxVisor nightly
+# The main plan must resolve `tests/benchmarks/**` and AxVisor nightly
 # changes to the checks that own those suite paths. Their `benchmark`/`nightly`
 # phases and automatic nightly-only semantics keep them out of the default
 # static/test matrices, so including the manifests only adds suite routing.
@@ -651,18 +651,18 @@ def _validate_benchmark_command(check: dict[str, Any], location: str) -> None:
     test_name = r"[a-z0-9]+(?:-[a-z0-9]+)*"
     if expected_os == "starry":
         if not re.fullmatch(
-            rf"cargo xtask bench --os linux --test ({test_name})\n"
-            r"cargo xtask bench --os starry --test \1",
+            rf"cargo xtask benchmark --os linux --test ({test_name})\n"
+            r"cargo xtask benchmark --os starry --test \1",
             command,
         ):
             raise PlanError(
-                f"{location} requires two canonical bench commands, "
+                f"{location} requires two canonical benchmark commands, "
                 "Linux then StarryOS with the same --test name"
             )
-    elif not re.fullmatch(rf"cargo xtask bench --os {expected_os} --test {test_name}", command):
+    elif not re.fullmatch(rf"cargo xtask benchmark --os {expected_os} --test {test_name}", command):
         raise PlanError(
             f"{location} command must be a single canonical "
-            f"`cargo xtask bench --os {expected_os} --test <name>` invocation"
+            f"`cargo xtask benchmark --os {expected_os} --test <name>` invocation"
         )
 
 
@@ -765,7 +765,7 @@ def _validate_impact_contract(
                 assert workspace_packages is not None
                 scope.extend(workspace_packages[package] for package in impact_packages)
             if scope and all(
-                path.is_relative_to("apps") or path.is_relative_to("benchmarks")
+                path.is_relative_to("apps") or path.is_relative_to("tests/benchmarks")
                 for path in scope
             ):
                 raise PlanError(

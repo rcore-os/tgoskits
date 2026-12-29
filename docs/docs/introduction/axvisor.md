@@ -45,7 +45,7 @@ LoongArch64 可使用 `tools/containers/Dockerfile.axvisor-lvz` 构建的专用�
 
 ### 2.2 实体板卡
 
-`cargo xtask axvisor test board --list` 列出板测用例。常规板测位于 `tests/system/axvisor/board/<板型>/`，例如龙芯 3A6000 LL 的启动用例在 `board/loongson-3a6000-ll/smoke/`。默认板测还会查找 `benchmarks/axvisor/` 下的入口。应用场景位于 `apps/axvisor/`，可用 `cargo xtask axvisor app board --list` 查看，实际运行时通过 `--app` 选中应用。
+`cargo xtask axvisor test board --list` 列出板测用例。常规板测位于 `tests/system/axvisor/board/<板型>/`，例如龙芯 3A6000 LL 的启动用例在 `board/loongson-3a6000-ll/smoke/`。默认板测还会查找 `tests/benchmarks/axvisor/` 下的入口。应用场景位于 `apps/axvisor/`，可用 `cargo xtask axvisor app board --list` 查看，实际运行时通过 `--app` 选中应用。
 
 | 开发板 | 架构或 SoC | 代表性用例或预设 | 自托管 CI |
 | --- | --- | --- | --- |

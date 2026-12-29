@@ -50,7 +50,7 @@ Use `app list` to list board and QEMU applications.
 
 Application and test discovery are separate. `axvisor test` scans
 `tests/system/axvisor`; board discovery for the default `.` group also retains
-`benchmarks/axvisor` compatibility. Both commands share the build and execution
+`tests/benchmarks/axvisor` compatibility. Both commands share the build and execution
 runners. Applications that build guests or generate resources declare their
 preparation steps in `guest-builds.toml` alongside the run configuration.
 Preparation completes before the host build configuration is loaded.

@@ -20,7 +20,7 @@ fi
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 # Preserve the benchmark's relative includes in the private patch tree.
-benchmark=benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark
+benchmark=tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark
 staged="$stage/$benchmark"
 mkdir -p "$staged" "$stage/apps/zephyr/ivshmem/samples"
 cp -a -- "$module/samples/common" "$stage/apps/zephyr/ivshmem/samples/"

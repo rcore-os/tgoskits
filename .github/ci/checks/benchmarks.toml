@@ -16,7 +16,7 @@ name = "Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
-command = "cargo xtask bench --os axvisor --test ivshmem"
+command = "cargo xtask benchmark --os axvisor --test ivshmem"
 
 [[check.suite]]
 kind = "axvisor-board"
@@ -31,7 +31,7 @@ name = "Board OrangePi 5 Plus · Single ArceOS guest performance"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 15
-command = "cargo xtask bench --os axvisor --test vcpu-perf"
+command = "cargo xtask benchmark --os axvisor --test vcpu-perf"
 
 [[check.suite]]
 # This system-level ktest assembles a real VM and ArceOS guest, then validates
@@ -40,8 +40,8 @@ kind = "ktest-board"
 package = "axvm"
 test = "vcpu_perf"
 board = "orangepi-5-plus"
-config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
-board_config = "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml"
+config = "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/build-aarch64-unknown-none-softfloat.toml"
+board_config = "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus.toml"
 
 # Formal task-switch benchmark: virtualized PMU-only path without GPIO
 # passthrough. The original GPIO passthrough diagnostic remains manual.
@@ -53,7 +53,7 @@ name = "Board OrangePi 5 Plus · FIFO task switch (PMU, no GPIO passthrough)"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
-command = "cargo xtask bench --os axvisor --test task-switch"
+command = "cargo xtask benchmark --os axvisor --test task-switch"
 
 [[check.suite]]
 # This system-level ktest assembles a real VM and ArceOS guest, then validates
@@ -62,10 +62,10 @@ kind = "ktest-board"
 package = "axvm"
 test = "task_switch"
 # The PMU profile shares the host and guest sources with manual diagnostics.
-cases = ["benchmarks/axvisor/board-orangepi-5-plus/task-switch"]
+cases = ["tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch"]
 board = "orangepi-5-plus"
-config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/host.toml"
-board_config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/run.toml"
+config = "tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/host.toml"
+board_config = "tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/pmu/run.toml"
 
 # ---------------------------------------------------------------------------
 # ArceOS performance checks (group = "ArceOS")
@@ -79,7 +79,7 @@ name = "Board OrangePi 5 Plus · ArceOS component dynamic loading"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 30
-command = "cargo xtask bench --os arceos --test component-load"
+command = "cargo xtask benchmark --os arceos --test component-load"
 
 [[check.suite]]
 # Real on-board ArceOS component microbenchmark, not a system ktest.
@@ -105,7 +105,7 @@ name = "Board OrangePi 5 Plus · ArceOS component call overhead"
 runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 30
-command = "cargo xtask bench --os arceos --test component-call"
+command = "cargo xtask benchmark --os arceos --test component-call"
 
 [[check.suite]]
 # Real on-board ArceOS component microbenchmark, not a system ktest.
@@ -123,7 +123,7 @@ id = "arceos-performance-runtime-memory-aarch64"
 group = "ArceOS"
 name = "AArch64 QEMU · ArceOS vs Linux runtime memory"
 timeout_minutes = 90
-command = "cargo xtask bench --os arceos --test runtime-memory"
+command = "cargo xtask benchmark --os arceos --test runtime-memory"
 
 [[check.suite]]
 kind = "arceos-benchmark-qemu"
@@ -143,8 +143,8 @@ group = "Starry Apps"
 name = "StarryOS vs Linux performance · block I/O"
 timeout_minutes = 70
 command = """
-cargo xtask bench --os linux --test block-io
-cargo xtask bench --os starry --test block-io
+cargo xtask benchmark --os linux --test block-io
+cargo xtask benchmark --os starry --test block-io
 """
 
 [[check.suite]]
@@ -158,8 +158,8 @@ group = "Starry Apps"
 name = "StarryOS vs Linux performance · compile simulation"
 timeout_minutes = 70
 command = """
-cargo xtask bench --os linux --test compile-sim
-cargo xtask bench --os starry --test compile-sim
+cargo xtask benchmark --os linux --test compile-sim
+cargo xtask benchmark --os starry --test compile-sim
 """
 
 [[check.suite]]
@@ -173,8 +173,8 @@ group = "Starry Apps"
 name = "StarryOS vs Linux performance · LTP hackbench"
 timeout_minutes = 120
 command = """
-cargo xtask bench --os linux --test ltp-hackbench
-cargo xtask bench --os starry --test ltp-hackbench
+cargo xtask benchmark --os linux --test ltp-hackbench
+cargo xtask benchmark --os starry --test ltp-hackbench
 """
 
 [[check.suite]]
@@ -188,8 +188,8 @@ group = "Starry Apps"
 name = "StarryOS vs Linux performance · LTP netstress"
 timeout_minutes = 90
 command = """
-cargo xtask bench --os linux --test ltp-netstress
-cargo xtask bench --os starry --test ltp-netstress
+cargo xtask benchmark --os linux --test ltp-netstress
+cargo xtask benchmark --os starry --test ltp-netstress
 """
 
 [[check.suite]]
@@ -203,8 +203,8 @@ group = "Starry Apps"
 name = "StarryOS vs Linux performance · wakeup latency"
 timeout_minutes = 70
 command = """
-cargo xtask bench --os linux --test wakeup-latency
-cargo xtask bench --os starry --test wakeup-latency
+cargo xtask benchmark --os linux --test wakeup-latency
+cargo xtask benchmark --os starry --test wakeup-latency
 """
 
 [[check.suite]]
@@ -218,8 +218,8 @@ group = "Starry Apps"
 name = "StarryOS vs Linux performance · sysbench matrix"
 timeout_minutes = 50
 command = """
-cargo xtask bench --os linux --test sysbench
-cargo xtask bench --os starry --test sysbench
+cargo xtask benchmark --os linux --test sysbench
+cargo xtask benchmark --os starry --test sysbench
 """
 
 [[check.suite]]
@@ -235,8 +235,8 @@ runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
 command = """
-cargo xtask bench --os linux --test block-rw
-cargo xtask bench --os starry --test block-rw
+cargo xtask benchmark --os linux --test block-rw
+cargo xtask benchmark --os starry --test block-rw
 """
 
 [[check.suite]]
@@ -252,8 +252,8 @@ runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 120
 command = """
-cargo xtask bench --os linux --test network-throughput
-cargo xtask bench --os starry --test network-throughput
+cargo xtask benchmark --os linux --test network-throughput
+cargo xtask benchmark --os starry --test network-throughput
 """
 
 [[check.suite]]
@@ -269,8 +269,8 @@ runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 60
 command = """
-cargo xtask bench --os linux --test uvc
-cargo xtask bench --os starry --test uvc
+cargo xtask benchmark --os linux --test uvc
+cargo xtask benchmark --os starry --test uvc
 """
 
 [[check.suite]]
@@ -286,8 +286,8 @@ runner = "board"
 resource_group = "orangepi-5-plus"
 timeout_minutes = 180
 command = """
-cargo xtask bench --os linux --test uvc-rknn
-cargo xtask bench --os starry --test uvc-rknn
+cargo xtask benchmark --os linux --test uvc-rknn
+cargo xtask benchmark --os starry --test uvc-rknn
 """
 
 [[check.suite]]
@@ -295,5 +295,5 @@ kind = "starry-app-board"
 board = "orangepi-5-plus"
 cases = ["orangepi-5-plus-uvc-rknn"]
 
-# 暂时停用该 check：benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh 下载
+# 暂时停用该 check：tests/benchmarks/starry/aka00-tennis-yolo/scripts/setup.sh 下载
 # Xuantie 工具链时连接易中断导致 SHA256 校验失败，待下载源与重试策略修复后恢复。

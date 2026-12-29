@@ -9,7 +9,7 @@ mod host_tests;
 mod record;
 
 #[cfg(any(windows, unix))]
-mod bench;
+mod benchmark;
 
 /// Finds the TGOSKits workspace root by walking up from the invoking directory.
 ///
@@ -25,13 +25,13 @@ fn workspace_root_from(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
 /// Build the user-facing CLI from axbuild's real tree plus xtask-only commands.
 #[cfg(any(windows, unix))]
 fn composed_command() -> clap::Command {
-    axbuild::command().subcommand(bench::command_tree())
+    axbuild::command().subcommand(benchmark::command_tree())
 }
 
 #[cfg(any(windows, unix))]
-fn parse_bench() -> Result<bench::BenchCommand, clap::Error> {
+fn parse_benchmark() -> Result<benchmark::BenchCommand, clap::Error> {
     let matches = composed_command().try_get_matches_from(std::env::args_os())?;
-    bench::from_root_matches(&matches)
+    benchmark::from_root_matches(&matches)
 }
 
 #[cfg(any(windows, unix))]
@@ -62,9 +62,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (wants_help, is_bench) = match raw_args.first().and_then(|arg| arg.to_str()) {
+    let (wants_help, is_benchmark) = match raw_args.first().and_then(|arg| arg.to_str()) {
         Some("--help" | "-h" | "help") => (true, false),
-        Some("bench") => (false, true),
+        Some("benchmark") => (false, true),
         _ => (false, false),
     };
     #[cfg(target_os = "linux")]
@@ -73,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        if !is_bench && argv.iter().any(|v| v == "qemu") && foreground::private_service() {
+        if !is_benchmark && argv.iter().any(|v| v == "qemu") && foreground::private_service() {
             return foreground::run(axbuild::run()).await;
         }
         let cwd = std::env::current_dir()?;
@@ -93,8 +93,8 @@ async fn main() -> anyhow::Result<()> {
     if wants_help {
         return print_composed_help();
     }
-    if is_bench {
-        let command = match parse_bench() {
+    if is_benchmark {
+        let command = match parse_benchmark() {
             Ok(command) => command,
             Err(error) => error.exit(),
         };
@@ -102,13 +102,13 @@ async fn main() -> anyhow::Result<()> {
         let root = workspace_root_from(&cwd).unwrap_or(cwd);
         #[cfg(target_os = "linux")]
         if command.needs_private_qemu_service() && foreground::private_service() {
-            let code = foreground::run(bench::run(&root, command)).await?;
+            let code = foreground::run(benchmark::run(&root, command)).await?;
             if code != 0 {
                 std::process::exit(code);
             }
             return Ok(());
         }
-        let code = bench::run(&root, command).await?;
+        let code = benchmark::run(&root, command).await?;
         if code != 0 {
             std::process::exit(code);
         }

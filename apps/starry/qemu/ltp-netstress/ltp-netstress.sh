@@ -1,1 +1,1 @@
-../../../../benchmarks/starry/qemu/ltp-netstress/ltp-netstress.sh
+../../../../tests/benchmarks/starry/qemu/ltp-netstress/ltp-netstress.sh

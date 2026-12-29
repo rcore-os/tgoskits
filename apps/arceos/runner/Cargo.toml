@@ -42,17 +42,17 @@ ax-std = { workspace = true, features = ["default", "arceos"] }
 ax-driver.workspace = true
 ax-runtime.workspace = true
 arceos-arce-agent = { path = "../arce_agent", optional = true, default-features = false }
-arceos-component-bench = { path = "../../../benchmarks/arceos/component-bench", optional = true, default-features = false }
+arceos-component-bench = { path = "../../../tests/benchmarks/arceos/component-bench", optional = true, default-features = false }
 arceos-httpclient = { path = "../httpclient", optional = true, default-features = false }
 arceos-httpserver = { path = "../httpserver", optional = true, default-features = false }
 arceos-io-test = { path = "../io_test", optional = true, default-features = false }
 arceos-ivshmem-publisher = { path = "../ivshmem_publisher", optional = true, default-features = false }
 arceos-ivshmem-subscriber = { path = "../ivshmem_subscriber", optional = true, default-features = false }
 arceos-pci-memory-test = { path = "../pci-memory-test", optional = true, default-features = false }
-arceos-scheduler-latency-bench = { path = "../../../benchmarks/arceos/scheduler-latency-bench", optional = true, default-features = false }
+arceos-scheduler-latency-bench = { path = "../../../tests/benchmarks/arceos/scheduler-latency-bench", optional = true, default-features = false }
 arceos-axtest-sg2002-usb-msc = { path = "../sg2002-usb-msc", optional = true, default-features = false }
 arceos-shell = { path = "../shell", optional = true, default-features = false }
-task-switch = { path = "../../../benchmarks/axvisor/board-orangepi-5-plus/task-switch/guest", optional = true, default-features = false }
+task-switch = { path = "../../../tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/guest", optional = true, default-features = false }
 arceos-thread-test = { path = "../thread_test", optional = true, default-features = false }
 arceos-tokio-test = { path = "../tokio_test", optional = true, default-features = false }
 arceos-virtio-blk-test = { path = "../virtio-blk-test", optional = true, default-features = false }

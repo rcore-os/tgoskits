@@ -30,7 +30,7 @@ import {
 const DIRECTION_LABELS = {higher: '越高越好', lower: '越低越好', neutral: '无方向'};
 const WORST_FIRST = ['regressed', 'watch', 'improved', 'stable', 'new', 'absent'];
 const WORKFLOW_URL = 'https://github.com/rcore-os/tgoskits/actions/workflows/benchmarks.yml';
-const SOURCE_URL = 'https://github.com/rcore-os/tgoskits/tree/main/benchmarks';
+const SOURCE_URL = 'https://github.com/rcore-os/tgoskits/tree/main/tests/benchmarks';
 const NAV_ID = 'benchmark-side-nav';
 const DOCS_URL = '/docs/ci/testing/benchmarks';
 
@@ -77,7 +77,7 @@ export default function BenchmarkPage() {
       {label: '原始数据 history.json', href: url, external: true},
       {label: '基准工作流', href: WORKFLOW_URL, external: true},
       {label: '基准验证说明', href: DOCS_URL},
-      {label: 'benchmarks 目录', href: SOURCE_URL, external: true},
+      {label: 'tests/benchmarks 目录', href: SOURCE_URL, external: true},
     ],
     [url],
   );

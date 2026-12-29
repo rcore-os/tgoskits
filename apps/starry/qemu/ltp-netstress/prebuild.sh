@@ -1,1 +1,1 @@
-../../../../benchmarks/starry/qemu/ltp-netstress/prebuild.sh
+../../../../tests/benchmarks/starry/qemu/ltp-netstress/prebuild.sh

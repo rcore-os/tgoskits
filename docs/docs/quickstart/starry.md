@@ -280,9 +280,9 @@ cargo xtask starry test board --board jl-lsgd2k10
   TG_BENCH_BOARD_ID_FILE="$(mktemp)"
   export TG_BENCH_BOARD_ID_FILE
   trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
-  cargo xtask bench --os linux --test block-rw \
+  cargo xtask benchmark --os linux --test block-rw \
     --board-config board-jl-lsgd2k10.toml --board-type JL-LSGD2K10
-  cargo xtask bench --os starry --test block-rw \
+  cargo xtask benchmark --os starry --test block-rw \
     --board-config board-jl-lsgd2k10.toml --board-type JL-LSGD2K10
 )
 ```

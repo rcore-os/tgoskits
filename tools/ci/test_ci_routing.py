@@ -29,7 +29,7 @@ class MirroredPayloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             smoke = root / "apps/starry/generated-case"
-            benchmark = root / "benchmarks/starry/generated-case"
+            benchmark = root / "tests/benchmarks/starry/generated-case"
             smoke.mkdir(parents=True)
             benchmark.mkdir(parents=True)
             (smoke / "payload.sh").write_text("same\n", encoding="utf-8")
@@ -54,7 +54,7 @@ class MirroredPayloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             smoke = root / "apps/starry/generated-case"
-            benchmark = root / "benchmarks/starry/generated-case"
+            benchmark = root / "tests/benchmarks/starry/generated-case"
             smoke.mkdir(parents=True)
             benchmark.mkdir(parents=True)
             build = "build-x86_64-unknown-none.toml"
@@ -272,7 +272,7 @@ class RunnerTrustTests(unittest.TestCase):
         workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
         script = workflow_step_script_in(workflow, "Run command")
         commands = [
-            f"cargo xtask bench --os {os_name} --test uvc" for os_name in ("linux", "starry")
+            f"cargo xtask benchmark --os {os_name} --test uvc" for os_name in ("linux", "starry")
         ]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

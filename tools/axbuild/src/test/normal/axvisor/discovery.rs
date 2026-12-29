@@ -484,7 +484,7 @@ fn unsupported_group<T>(
 }
 
 fn benchmark_suite_root(workspace_root: &Path) -> PathBuf {
-    workspace_root.join("benchmarks/axvisor")
+    workspace_root.join("tests/benchmarks/axvisor")
 }
 
 fn collect_board_test_groups(

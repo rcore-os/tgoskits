@@ -1,1 +1,1 @@
-../../../../benchmarks/starry/qemu/compile-sim-bench/linux-compile-sim-init.sh
+../../../../tests/benchmarks/starry/qemu/compile-sim-bench/linux-compile-sim-init.sh

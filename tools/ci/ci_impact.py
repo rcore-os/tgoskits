@@ -49,14 +49,14 @@ TEST_SUITE_PATHS = (
     (Path("apps/axvisor"), "axvisor"),
     # Script-driven ArceOS benchmarks are owned by the nightly suite, not
     # ordinary CI packages or `cargo xtask arceos test` cases.
-    (Path("benchmarks/arceos"), "arceos"),
+    (Path("tests/benchmarks/arceos"), "arceos"),
     # Real board performance cases live outside `tests/system`, but their paths are
     # still a registered AxVisor suite: PR routing must select the same checks
     # instead of silently ignoring them as ordinary `apps/**` files.
-    (Path("benchmarks/axvisor"), "axvisor"),
-    # Starry nightly performance apps live under `benchmarks/starry`; their
+    (Path("tests/benchmarks/axvisor"), "axvisor"),
+    # Starry nightly performance apps live under `tests/benchmarks/starry`; their
     # paths must route to the same nightly checks instead of being ignored.
-    (Path("benchmarks/starry"), "starry"),
+    (Path("tests/benchmarks/starry"), "starry"),
 )
 BOARD_ROOT = Path("platforms/axplat-dyn/boards")
 CI_OWNED_APP_INPUTS = (

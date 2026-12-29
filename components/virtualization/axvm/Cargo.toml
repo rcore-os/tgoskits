@@ -34,13 +34,13 @@ required-features = ["axtest", "tls", "fault-injection"]
 
 [[test]]
 name = "vcpu_perf"
-path = "../../../benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/vcpu_perf.rs"
+path = "../../../tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/vcpu_perf.rs"
 harness = false
 required-features = ["axtest", "tls"]
 
 [[test]]
 name = "task_switch"
-path = "../../../benchmarks/axvisor/board-orangepi-5-plus/task-switch/task_switch.rs"
+path = "../../../tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/task_switch.rs"
 harness = false
 required-features = ["axtest", "tls"]
 

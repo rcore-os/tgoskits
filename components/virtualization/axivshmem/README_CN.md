@@ -149,7 +149,7 @@ cargo xtask axvisor test qemu --arch aarch64 \
 配套 artifact。由于所需 tgosimages 产物和 runner 输入尚未进入当前 CI 矩阵，
 该用例保持手工执行：
 
-artifact 布局和校验要求见[原生 benchmark 输入契约](../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)。
+artifact 布局和校验要求见[原生 benchmark 输入契约](../../../tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)。
 
 # 许可证
 

@@ -260,7 +260,7 @@ tools/ci/ltp-syscalls/generate-common.sh \
 这次接管的边界有意收缩：PR #1775 新增或修改过可执行 C 源码的 Starry cases 从发现
 流程中整项移除，由最终共同集中的官方 LTP 结果承担回归；原 C cases 中 LTP 没有表达的
 自定义断言不再保留，也不再宣称仍被覆盖。ArceOS C 测试仍由 ArceOS 自己的测试入口维护。
-性能基准 `benchmarks/starry/wakeup-latency-bench` 作为独立 Starry app 保留，供后续调优使用。
+性能基准 `tests/benchmarks/starry/wakeup-latency-bench` 作为独立 Starry app 保留，供后续调优使用。
 
 逐项 syscall 迁移以 `tools/ci/ltp-syscalls/migration.csv` 为账本。按当前工作约定，
 候选 LTP 出错时保留原测试，记录候选、失败架构、错误输出和证据路径后暂缓，先处理
@@ -706,7 +706,7 @@ Starry 的同名 Rust 静态预设作为内核配置；只有 app 目录存在
 ```bash
 cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
-cargo xtask bench --os starry --test network-throughput \
+cargo xtask benchmark --os starry --test network-throughput \
   --board-type OrangePi-5-Plus \
   --board-config board-orangepi-5-plus.toml
 ```
@@ -718,8 +718,8 @@ cargo xtask bench --os starry --test network-throughput \
 `wget` 时，测试会从本次 session 下载包含 `curl` 及其 musl 依赖的归档，再运行
 `upload-source` 和双向传输；无需预装 iperf 或 curl。
 
-nightly 性能用例在 `benchmarks/starry/network-throughput` 提供完整 HTTP 吞吐测试，
-通过上面的 `cargo xtask bench --os starry --test network-throughput` 命令启动板测。
+nightly 性能用例在 `tests/benchmarks/starry/network-throughput` 提供完整 HTTP 吞吐测试，
+通过上面的 `cargo xtask benchmark --os starry --test network-throughput` 命令启动板测。
 应用同时提供 OrangePi 与 AKA 配置；上面的示例显式选择 OrangePi，其他板卡通过
 `--board-config` 覆盖。board 配置步骤内的 `shell_cmd`
 通过活动 session 的 `${boardServerIp}` 和 `${sessionFile:bootstrap.sh}` 提供地址；
@@ -743,8 +743,8 @@ OrangePi 运行 4 秒、预热 1 秒；AKA Wi-Fi
 结果与测试 ID 同时输出，便于按服务端记录排查。专用端口默认最多允许 64 个
 活动测试；容量满时创建请求返回 429，smoke 会失败而不是误报通过。
 
-完整吞吐矩阵位于 `benchmarks/starry/network-throughput`。上面的命令仅测量 StarryOS，
-与 Linux 对比时按[网络基准说明](../../../benchmarks/starry/network-throughput/README.md)分别运行两端。
+完整吞吐矩阵位于 `tests/benchmarks/starry/network-throughput`。上面的命令仅测量 StarryOS，
+与 Linux 对比时按[网络基准说明](../../../tests/benchmarks/starry/network-throughput/README.md)分别运行两端。
 它覆盖单流上传、单流下载、单流双向、2/4/8 流上传和 4 流下载，每场景三轮并取中位数。上传使用同一
 `upload-source`，下载由服务端流式生成。板端用 `curl` 与服务端的状态字节计数
 计算 Mbps；这是 HTTP 流式吞吐指标，不能和旧 iperf3 报告直接比较。

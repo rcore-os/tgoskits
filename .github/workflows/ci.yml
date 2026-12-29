@@ -31,7 +31,6 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "apps/**"
-      - "benchmarks/**"
       - "boot/**"
       - "components/**"
       - "drivers/**"

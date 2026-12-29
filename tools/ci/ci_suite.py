@@ -24,9 +24,9 @@ KTEST_QEMU_KIND = "ktest-qemu"
 KTEST_BOARD_KIND = "ktest-board"
 KTEST_SUITE_KINDS = frozenset({KTEST_QEMU_KIND, KTEST_BOARD_KIND})
 # Script-driven ArceOS QEMU benchmarks name their owning directory and use the
-# canonical bench entry instead of running through runtime test discovery.
+# canonical benchmark entry instead of running through runtime test discovery.
 ARCEOS_BENCHMARK_KIND = "arceos-benchmark-qemu"
-ARCEOS_BENCHMARK_ROOT = Path("benchmarks/arceos")
+ARCEOS_BENCHMARK_ROOT = Path("tests/benchmarks/arceos")
 BENCHMARK_CASE_ROOTS = {ARCEOS_BENCHMARK_KIND: ARCEOS_BENCHMARK_ROOT}
 # Manifest directories that never declare a workspace package.
 IGNORED_MANIFEST_DIRS = frozenset({".git", "node_modules", "target"})
@@ -68,14 +68,14 @@ EXTRA_SUITE_ROOTS = {
     # AxVisor nightly cases were migrated out of `tests/system/axvisor` into
     # `apps/axvisor`; both trees (plus the benchmark tree) are registered
     # AxVisor suites and must be discovered together.
-    "axvisor": (Path("benchmarks/axvisor"), AXVISOR_APP_SUITE_ROOT),
+    "axvisor": (Path("tests/benchmarks/axvisor"), AXVISOR_APP_SUITE_ROOT),
 }
-# Starry board/QEMU nightly measurements live under `benchmarks/starry` and are
-# selected through `cargo xtask bench ...`, so they need their own suite
+# Starry board/QEMU nightly measurements live under `tests/benchmarks/starry` and are
+# selected through `cargo xtask benchmark ...`, so they need their own suite
 # kind instead of the `starry test` runtime discovery.
-STARRY_APP_SUITE_ROOT = Path("benchmarks/starry")
+STARRY_APP_SUITE_ROOT = Path("tests/benchmarks/starry")
 STARRY_APP_SUITE_KINDS = frozenset({"starry-app-qemu", "starry-app-board"})
-# ArceOS board benchmarks are applications under `benchmarks/arceos` that run through
+# ArceOS board benchmarks are applications under `tests/benchmarks/arceos` that run through
 # their own script together with the board and build configurations they load.
 # They are not `tests/system/arceos` runtime cases, so they need an app suite kind
 # of their own. Unlike a Starry benchmark case, which is one directory, an
@@ -663,10 +663,10 @@ def _starry_app_selections(
     registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
     path: Path,
 ) -> list[SuiteSelection]:
-    """Route a `benchmarks/starry` change to its registered nightly check.
+    """Route a `tests/benchmarks/starry` change to its registered nightly check.
 
-    Starry benchmark cases run through `cargo xtask bench`, so the registration
-    names the case directory relative to `benchmarks/starry` and the owning
+    Starry benchmark cases run through `cargo xtask benchmark`, so the registration
+    names the case directory relative to `tests/benchmarks/starry` and the owning
     check contributes its own command unchanged.
     """
     selections = []
@@ -692,10 +692,10 @@ def _arceos_app_selections(
     registrations: Sequence[tuple[dict[str, Any], dict[str, Any]]],
     path: Path,
 ) -> list[SuiteSelection]:
-    """Route a `benchmarks/arceos` change to the benchmark check owning its deepest case.
+    """Route a `tests/benchmarks/arceos` change to the benchmark check owning its deepest case.
 
     An ArceOS app benchmark declares the application paths it runs from
-    relative to `benchmarks/arceos`. The deepest declared case wins, so a
+    relative to `tests/benchmarks/arceos`. The deepest declared case wins, so a
     mode-specific board or build configuration selects only the check that
     loads it while the shared application directory selects every mode. The
     owning check contributes its own command unchanged, and every file of one
@@ -1517,10 +1517,10 @@ def _validate_benchmark_case_registration(
             script = directory / "benchmark.sh"
             if not (workspace_root / script).is_file():
                 raise SuiteRouteError(f"check '{check['id']}' requires `{script}`")
-            expected = f"cargo xtask bench --os arceos --test {case}"
+            expected = f"cargo xtask benchmark --os arceos --test {case}"
             if check["command"].strip() != expected:
                 raise SuiteRouteError(
-                    f"check '{check['id']}' must run the canonical bench command `{expected}`"
+                    f"check '{check['id']}' must run the canonical benchmark command `{expected}`"
                 )
             _validate_qemu_target(
                 workspace_root, check, registration, directory / "arceos-build.toml"
@@ -1534,7 +1534,7 @@ def _validate_arceos_app_registrations(
     """Validate the application paths an ArceOS board benchmark declares.
 
     Every declared case must be a normalized relative path that already exists
-    under `benchmarks/arceos`: the registration names the paths the check runs from,
+    under `tests/benchmarks/arceos`: the registration names the paths the check runs from,
     it does not promise a layout the repository does not have. An ArceOS app
     benchmark owns its case directory together with the board and build
     configurations it loads, so a case may be a directory or a single file.

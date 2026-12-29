@@ -1,1 +1,1 @@
-../../../../benchmarks/starry/qemu/ltp-hackbench/prebuild.sh
+../../../../tests/benchmarks/starry/qemu/ltp-hackbench/prebuild.sh

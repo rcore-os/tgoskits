@@ -7,9 +7,9 @@ some x86_64 QEMU demos provide their own `cargo xtask starry qemu` commands.
 Cases are intentionally separate from `tests/system/starry`: apps are
 operator-facing workflows, while the test suit remains CI-oriented coverage.
 
-Nightly performance applications live under `benchmarks/starry` and are
-selected with `cargo xtask bench --os starry --test <name>` or
-`cargo xtask bench --os linux --test <name>`. They stay out of
+Nightly performance applications live under `tests/benchmarks/starry` and are
+selected with `cargo xtask benchmark --os starry --test <name>` or
+`cargo xtask benchmark --os linux --test <name>`. They stay out of
 `cargo xtask starry app qemu --all`; the equally named QEMU smoke cases that
 remain in this directory keep their original names.
 
@@ -44,22 +44,22 @@ apps/starry/<case>/
 Performance benchmark example:
 
 ```bash
-cargo xtask bench --os starry --test uvc --board-type OrangePi-5-Plus
+cargo xtask benchmark --os starry --test uvc --board-type OrangePi-5-Plus
 ```
 
 ## Network throughput
 
-网络吞吐基准位于 `benchmarks/starry/network-throughput`，通过 ostool-server 的
+网络吞吐基准位于 `tests/benchmarks/starry/network-throughput`，通过 ostool-server 的
 网络测试端口 3000 测量 HTTP 流式吞吐。它覆盖单流、双向和多流，每场景打印三轮样本和中位数：
 
 ```bash
-cargo xtask bench --os starry --test network-throughput \
+cargo xtask benchmark --os starry --test network-throughput \
   --board-type OrangePi-5-Plus \
   --board-config board-orangepi-5-plus.toml
 ```
 
 固定 T01--T07 档位及板卡配置见
-[`network-throughput/README.md`](../../benchmarks/starry/network-throughput/README.md)。
+[`network-throughput/README.md`](../../tests/benchmarks/starry/network-throughput/README.md)。
 
 ## AArch64 Linux perf
 
@@ -240,9 +240,9 @@ nginx test entry in tgoskits workflows.
 
 ## Orange Pi 5 Plus UVC
 
-The `orangepi-5-plus-uvc` case lives under `benchmarks/starry/orangepi-5-plus-uvc`
+The `orangepi-5-plus-uvc` case lives under `tests/benchmarks/starry/orangepi-5-plus-uvc`
 as a performance benchmark. Its helper is cross-compiled and uploaded with the
 current board session, then `init.sh` downloads that session asset before
 starting. The case does not require `/usr/bin/uvc-fps` or reuse a persistent
 rootfs copy.
-使用 `cargo xtask bench --os linux --test uvc` 和 `cargo xtask bench --os starry --test uvc` 分别测量两个系统。Linux 通过 `uvcvideo` 采集，需要自动登录用户能读写 `/dev/video0`。StarryOS 通过 libuvc 采集。两端绑定同一块板和同一摄像头的步骤见 [UVC 基准](../../benchmarks/starry/orangepi-5-plus-uvc/README.md)。
+使用 `cargo xtask benchmark --os linux --test uvc` 和 `cargo xtask benchmark --os starry --test uvc` 分别测量两个系统。Linux 通过 `uvcvideo` 采集，需要自动登录用户能读写 `/dev/video0`。StarryOS 通过 libuvc 采集。两端绑定同一块板和同一摄像头的步骤见 [UVC 基准](../../tests/benchmarks/starry/orangepi-5-plus-uvc/README.md)。

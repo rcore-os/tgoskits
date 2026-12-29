@@ -166,7 +166,7 @@ The native board benchmark requires a physical Orange Pi 5 Plus and prepared,
 checksummed Starry/Zephyr artifacts. It remains manual because the required
 tgosimages bundle and runner inputs are not part of the current CI matrix:
 
-See the [native benchmark input contract](../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
+See the [native benchmark input contract](../../../tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
 for the required artifact layout and checksums.
 
 # License

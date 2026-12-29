@@ -110,7 +110,7 @@ def workspace_source_roots() -> set[str]:
 def check_mirrored_payload_consistency(workspace_root: Path) -> list[str]:
     """Check every shared Starry smoke/benchmark payload without a case list."""
     smoke_root = workspace_root / "apps/starry"
-    benchmark_root = workspace_root / "benchmarks/starry"
+    benchmark_root = workspace_root / "tests/benchmarks/starry"
     errors: list[str] = []
     if not smoke_root.is_dir():
         errors.append(
