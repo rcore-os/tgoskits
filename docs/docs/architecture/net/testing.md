@@ -13,14 +13,15 @@ sidebar_label: "测试与限制"
 
 ### 1.1 协议核
 
-对已提交的改动执行 `cargo xtask test --since origin/dev`，确认输出选中 `ax-net`。`components/net/ax-net/tests/stack.rs` 覆盖单槽请求所有权、乱序分片重组、TCP 丢包重传与半关闭、双栈端口归属和 IPv6 重复地址检测。
+对已提交的改动执行 `cargo xtask test --since origin/dev`，确认输出选中 `ax-net`。`components/net/ax-net/tests/stack.rs` 覆盖单槽请求所有权、乱序分片重组、UDP 路径 MTU 与错误投递、TCP 丢包重传与半关闭、双栈端口归属和 IPv6 重复地址检测。
 
 ### 1.2 Starry 系统测试
 
-执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下五个程序各自的执行结果。
+执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下六个程序各自的执行结果。
 
 | 程序 | 观察内容 |
 | --- | --- |
+| `linux-socket` | Linux v7.1 的协议族、套接字类型与协议号组合 |
 | `linux-connect-zero` | Linux v7.1 的零地址连接行为 |
 | `linux-reuseaddr-conflict` | Linux v7.1 的地址复用冲突判定 |
 | `host-network` | 独立网络空间、流连接与本地凭据 |
@@ -31,7 +32,7 @@ sidebar_label: "测试与限制"
 
 ## 2. 上游来源与适配范围
 
-两个上游程序取自 [Linux v7.1 的网络自测目录](https://github.com/torvalds/linux/tree/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/tools/testing/selftests/net)。保留 `sk_connect_zero_addr.c` 和 `reuseaddr_conflict.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供这两个程序用到的 GNU 错误报告接口。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。另三个程序是仓库内的端到端测试。
+三个上游程序取自 [Linux v7.1 的网络自测目录](https://github.com/torvalds/linux/tree/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/tools/testing/selftests/net)。保留 `socket.c`、`sk_connect_zero_addr.c` 和 `reuseaddr_conflict.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供其中两份程序用到的 GNU 错误报告接口。`socket.c` 只依赖测试框架的 `ARRAY_SIZE`，其本地头还适配 musl 的 `strerror_r`，并按 v7.1 的 `include/linux/socket.h` 把旧交叉工具链里的 `AF_MAX` 从 45 更新为 46。45 已分配给 MCTP，不能用来验证未定义协议族。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。另三个程序是仓库内的端到端测试。
 
 要单独诊断一个程序，可以运行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/uring-network`，将最后一段替换为表中程序名即可。系统调用的常见错误路径还由现有 `ltp-syscalls` 批次验证。Linux 网络自测中需要 veth、转发、BPF 或特定网卡的脚本具有额外前提，不能把这一小组程序的结果推广到整个上游套件。
 
