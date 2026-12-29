@@ -9,6 +9,7 @@ use crate::{DeviceCapabilities, DeviceGeometry, ForkBlockIo, NoopObserver, Secto
 
 mod data_before_extent;
 mod directory_read;
+mod index_split;
 mod inode_load;
 #[cfg(feature = "USE_MULTILEVEL_CACHE")]
 mod inode_writeback;

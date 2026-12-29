@@ -22,19 +22,19 @@ const FILE_BLOCKS: u64 = 1000;
 /// Bytes of a volume with one full block group and a small second one.
 const TWO_GROUPS: usize = (32768 + 2048) * BLOCK as usize;
 
-/// A file whose next write splits a full leaf under a full inode root.
-struct Cascade {
-    image: Vec<u8>,
-    number: InodeNumber,
-    block: u64,
+/// A file whose next write splits every full node from a leaf to the inode root.
+pub(super) struct Cascade {
+    pub(super) image: Vec<u8>,
+    pub(super) number: InodeNumber,
+    pub(super) block: u64,
     /// The tree blocks the write allocates.
-    needed: u64,
-    before: Tree,
-    after: Tree,
+    pub(super) needed: u64,
+    pub(super) before: Tree,
+    pub(super) after: Tree,
 }
 
 impl Cascade {
-    fn write(&self, mount: &mut TestMount) -> Ext4Result<()> {
+    pub(super) fn write(&self, mount: &mut TestMount) -> Ext4Result<()> {
         mount.write_inode(
             self.number,
             self.block * BLOCK,
@@ -42,7 +42,7 @@ impl Cascade {
         )
     }
 
-    fn assert_old_or_new(&self, mount: &mut TestMount) {
+    pub(super) fn assert_old_or_new(&self, mount: &mut TestMount) {
         assert_allocation_agrees(mount, self.number);
         let tree = tree(mount, self.number);
         let mut bytes = alloc::vec![0; BLOCK as usize];
@@ -54,6 +54,53 @@ impl Cascade {
         } else {
             assert_eq!(tree, self.after);
             assert!(bytes.iter().all(|byte| *byte == 7));
+        }
+    }
+
+    /// Cuts the power at every device write of the split, its commit and its
+    /// checkpoint. `check` also gets whether the cut left the new tree.
+    pub(super) fn assert_every_cut_leaves_old_or_new(
+        &self,
+        mut check: impl FnMut(&mut TestMount, bool),
+    ) {
+        let mut mount = mount_image(self.image.clone());
+        let (mut old, mut new) = (0, 0);
+        cut_at_every_write(
+            &mut mount,
+            |mount| {
+                self.write(mount).unwrap();
+                mount.device.commit().unwrap();
+                mount.device.umount_commit().unwrap();
+            },
+            |cut| {
+                self.assert_old_or_new(cut);
+                let split = tree(cut, self.number) != self.before;
+                check(cut, split);
+                if split {
+                    new += 1;
+                } else {
+                    old += 1;
+                }
+            },
+        );
+        assert!(old > 0 && new > 0);
+    }
+
+    /// Runs out of space at each allocation of the split.
+    pub(super) fn assert_no_room_changes_nothing(&self) {
+        let assert_unchanged = |mount: &mut TestMount, left| {
+            assert_eq!(free_blocks(mount), left);
+            assert_eq!(tree(mount, self.number), self.before);
+            assert_allocation_agrees(mount, self.number);
+        };
+        for left in 0..self.needed {
+            let mut mount = mount_image(self.image.clone());
+            leave_free_blocks(&mut mount, left);
+            let error = self.write(&mut mount).unwrap_err();
+            assert_eq!(error.kind(), Ext4ErrorKind::NoSpace, "{left} blocks left");
+            assert_unchanged(&mut mount, left);
+            mount.device.commit().unwrap();
+            assert_unchanged(&mut power_loss(&mut mount), left);
         }
     }
 }
@@ -99,43 +146,12 @@ static CASCADE: LazyLock<Cascade> = LazyLock::new(|| {
 #[test]
 fn a_cascading_split_survives_power_loss_at_every_write() {
     assert!(CASCADE.needed > 1);
-    let mut mount = mount_image(CASCADE.image.clone());
-    let (mut old, mut new) = (0, 0);
-    cut_at_every_write(
-        &mut mount,
-        |mount| {
-            CASCADE.write(mount).unwrap();
-            mount.device.commit().unwrap();
-            mount.device.umount_commit().unwrap();
-        },
-        |cut| {
-            CASCADE.assert_old_or_new(cut);
-            if tree(cut, CASCADE.number).depth == 1 {
-                old += 1;
-            } else {
-                new += 1;
-            }
-        },
-    );
-    assert!(old > 0 && new > 0);
+    CASCADE.assert_every_cut_leaves_old_or_new(|_, _| {});
 }
 
 #[test]
 fn a_cascading_split_without_room_for_every_block_changes_nothing() {
-    let assert_unchanged = |mount: &mut TestMount, left| {
-        assert_eq!(free_blocks(mount), left);
-        assert_eq!(tree(mount, CASCADE.number), CASCADE.before);
-        assert_allocation_agrees(mount, CASCADE.number);
-    };
-    for left in 0..CASCADE.needed {
-        let mut mount = mount_image(CASCADE.image.clone());
-        leave_free_blocks(&mut mount, left);
-        let error = CASCADE.write(&mut mount).unwrap_err();
-        assert_eq!(error.kind(), Ext4ErrorKind::NoSpace, "{left} blocks left");
-        assert_unchanged(&mut mount, left);
-        mount.device.commit().unwrap();
-        assert_unchanged(&mut power_loss(&mut mount), left);
-    }
+    CASCADE.assert_no_room_changes_nothing();
 }
 
 #[test]
