@@ -1,61 +1,147 @@
-//! LoongArch ArceOS EFI transport, control loop and resource plan.
-//! Image loading lives in `image`, handoff ownership in `handoff` and
-//! persistent slot state in `ota`. The control loop closes sockets before entry.
+//! Shared ArceOS runtime transport and frontend entrypoint for `axloader`.
+//!
+//! LoongArch `arceos-efi` attaches persistent A/B OTA and ELF/EFI handoff;
+//! AArch64 `arceos-direct` runs the same v7 HTTP core without OTA and hands
+//! off through `crate::arm64::BootExecution`.
 
 use std::{
-    format,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     println,
-    string::{String, ToString},
-    vec::Vec,
+    string::String,
 };
 
 use axloader::{
-    boot_job::{BootJob, BootJobStore, FileKind, operation_error},
-    http_control::{
-        MAX_HEADER_BYTES, MAX_IMAGE_BYTES, RequestHead, Route, commit_after_successful_write,
-        error_status, operation_error_json, parse_head, parse_update_id, qemu_202_write_failure,
-        route as control_route, validate_body_length, validate_request_protocol,
+    boot_job::BootJob,
+    http_control::MAX_IMAGE_BYTES,
+    http_session::{
+        BodyReadError, BootBackend, BootController, ControllerConfig, OtaBackend, RequestIo,
+        SessionAction, format_http_response, hex_encode, read_and_handle_request,
     },
-    integrity,
-    ota::Outcome,
-    target::LOONGARCH64_EFI,
 };
 use httpboot_protocol::{
-    DEVICE_PROTOCOL_VERSION, DeviceBootJob, DeviceBootStatus, DeviceOperationError,
-    LoaderAnnouncement, LoaderDeviceStatus, LoaderHardwareInfo, MAX_HTTP_BOOT_INITRAMFS_BYTES,
-    MacAddress, OtaSource, SerialParameters,
+    DEVICE_PROTOCOL_VERSION, DeviceOperationError, LoaderAnnouncement, LoaderHardwareInfo,
+    LoaderSerialStatus, MAX_HTTP_BOOT_INITRAMFS_BYTES, MacAddress, SerialParameters,
 };
 use sha2::{Digest, Sha256};
-use someboot::boot_resources::{Placement, ResourceId, ResourceRequest};
-
-const IMAGE_RESOURCE: ResourceId = ResourceId(1);
-const ARCHIVE_RESOURCE: ResourceId = ResourceId(2);
-const FIRMWARE_RESOURCE: ResourceId = ResourceId(4);
-const SLOT_RESOURCE: ResourceId = ResourceId(3);
-someboot::declare_boot_resources! {
-    ResourceRequest::new(IMAGE_RESOURCE, 32 * 1024 * 1024, 4096, Placement::At(0x20_0000)),
-    ResourceRequest::new(ARCHIVE_RESOURCE, 256 * 1024 * 1024, 4096, Placement::Anywhere),
-    ResourceRequest::new(SLOT_RESOURCE, 32 * 1024 * 1024, 4096, Placement::Anywhere),
-    ResourceRequest::new(FIRMWARE_RESOURCE, MAX_IMAGE_BYTES as u64, 4096, Placement::Anywhere)
-        .with_initial_contents(someboot::boot_resources::InitialContents::FirmwareBootImage),
-}
 
 const HTTP_PORT: u16 = 2999;
 const DISCOVERY_PORT: u16 = 2998;
 const MAX_UDP_ANNOUNCEMENT_BYTES: usize = 1400;
+
+#[cfg(feature = "arceos-efi")]
+const IMAGE_RESOURCE: someboot::boot_resources::ResourceId =
+    someboot::boot_resources::ResourceId(1);
+#[cfg(feature = "arceos-efi")]
+const ARCHIVE_RESOURCE: someboot::boot_resources::ResourceId =
+    someboot::boot_resources::ResourceId(2);
+#[cfg(feature = "arceos-efi")]
+const SLOT_RESOURCE: someboot::boot_resources::ResourceId = someboot::boot_resources::ResourceId(3);
+#[cfg(feature = "arceos-efi")]
+const FIRMWARE_RESOURCE: someboot::boot_resources::ResourceId =
+    someboot::boot_resources::ResourceId(4);
+
+#[cfg(feature = "arceos-efi")]
+someboot::declare_boot_resources! {
+    someboot::boot_resources::ResourceRequest::new(
+        IMAGE_RESOURCE,
+        32 * 1024 * 1024,
+        4096,
+        someboot::boot_resources::Placement::At(0x20_0000),
+    ),
+    someboot::boot_resources::ResourceRequest::new(
+        ARCHIVE_RESOURCE,
+        256 * 1024 * 1024,
+        4096,
+        someboot::boot_resources::Placement::Anywhere,
+    ),
+    someboot::boot_resources::ResourceRequest::new(
+        SLOT_RESOURCE,
+        32 * 1024 * 1024,
+        4096,
+        someboot::boot_resources::Placement::Anywhere,
+    ),
+    someboot::boot_resources::ResourceRequest::new(
+        FIRMWARE_RESOURCE,
+        MAX_IMAGE_BYTES as u64,
+        4096,
+        someboot::boot_resources::Placement::Anywhere,
+    )
+    .with_initial_contents(someboot::boot_resources::InitialContents::FirmwareBootImage),
+}
+
+#[cfg(feature = "arceos-efi")]
 mod handoff;
+#[cfg(feature = "arceos-efi")]
 mod image;
+#[cfg(feature = "arceos-efi")]
 mod ota;
 
-use handoff::PreparedHandoff;
-use image::{BootExecution, LoadedElf};
-use ota::{LaOta, OtaStageError, firmware_boot_image, inherited_ota_slot};
+#[cfg(feature = "arceos-direct")]
+mod fetch;
 
+#[cfg(feature = "arceos-efi")]
+const ARCH_NAME: &str = axloader::target::LOONGARCH64_EFI.arch_name;
+#[cfg(feature = "arceos-direct")]
+const ARCH_NAME: &str = "aarch64";
+
+#[cfg(feature = "arceos-direct")]
+const INTERFACE_WAIT_ATTEMPTS: usize = 120;
+#[cfg(feature = "arceos-direct")]
+const INTERFACE_WAIT_INTERVAL: core::time::Duration = core::time::Duration::from_millis(250);
+
+#[cfg(feature = "arceos-efi")]
+struct LoongBackend;
+
+#[cfg(feature = "arceos-efi")]
+impl BootBackend for LoongBackend {
+    type Execution = image::BootExecution;
+
+    fn prepare(&mut self, job: &BootJob) -> Result<Self::Execution, DeviceOperationError> {
+        let kernel = job.kernel().expect("prepare checked kernel presence");
+        let elf = image::LoadedElf::load(kernel, axloader::target::LOONGARCH64_EFI)
+            .map_err(|error| error.device_error())?;
+        let payload = handoff::PreparedHandoff::new(
+            job.initramfs(),
+            job.manifest().cmdline.as_deref(),
+            Some((elf.load_addr as usize, elf.load_end as usize)),
+        )?;
+        Ok(image::BootExecution { elf, payload })
+    }
+}
+
+#[cfg(feature = "arceos-direct")]
+struct Arm64Backend;
+
+#[cfg(feature = "arceos-direct")]
+impl BootBackend for Arm64Backend {
+    type Execution = crate::arm64::BootExecution;
+
+    fn prepare(&mut self, job: &BootJob) -> Result<Self::Execution, DeviceOperationError> {
+        let kernel = job.kernel().expect("prepare checked kernel presence");
+        crate::arm64::BootExecution::prepare(
+            kernel,
+            job.manifest().cmdline.as_deref(),
+            job.initramfs(),
+        )
+    }
+}
+
+#[cfg(feature = "arceos-efi")]
 pub fn run() {
     println!("axloader: LoongArch ArceOS EFI frontend");
     report_memory_image();
+    let exit = {
+        let (interface, controller, mut ota) = bootstrap_loong();
+        serve(&interface, controller, LoongBackend, Some(&mut ota))
+    };
+    finish_loong(exit);
+}
+
+#[cfg(feature = "arceos-efi")]
+fn bootstrap_loong() -> (Interface, BootController, ota::LaOta) {
+    use ota::{LaOta, firmware_boot_image, inherited_ota_slot};
+
     let current_image = firmware_boot_image()
         .unwrap_or_else(|| panic!("ota_bootstrap: current loader image unavailable"));
     let mut current_digest: [u8; 32] = Sha256::digest(&current_image).into();
@@ -83,7 +169,7 @@ pub fn run() {
             Ok(()) => panic!("ota_slot_returned"),
             Err(error) => {
                 println!("ota_slot_failed: {error}");
-                let _ = ota.rollback(Outcome::LoadFailed);
+                let _ = ota.rollback(axloader::ota::Outcome::LoadFailed);
             }
         }
     }
@@ -94,60 +180,101 @@ pub fn run() {
         ota.advance_boot()
             .unwrap_or_else(|error| panic!("ota_bootstrap: {error}"));
     }
-    let interface = select_interface().unwrap_or_else(|error| panic!("network_ready: {error}"));
-    let epoch = boot_epoch(interface.mac_address(), ota.boot_identity(current_digest));
-    let mut server = BootServer::new(
-        epoch,
-        interface.mac_address(),
-        interface.current_mac_address(),
-    );
-    server.serial_beacon();
-    interface.announce(server.epoch.as_str(), server.serial_ready());
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HTTP_PORT))
-        .unwrap_or_else(|error| panic!("loader_server: {error}"));
-    println!(
-        "network_ready: arch=loongarch64 mac={} port={HTTP_PORT}",
-        format_mac(interface.mac_address())
-    );
-    println!("loader_server: port={HTTP_PORT}");
 
+    let interface = select_interface().unwrap_or_else(|error| panic!("network_ready: {error}"));
+    let epoch = efi_boot_epoch(interface.mac, ota.boot_identity(current_digest));
+    let controller = new_controller(epoch, interface);
+    (interface, controller, ota)
+}
+
+#[cfg(feature = "arceos-efi")]
+fn finish_loong(exit: ServerExit<image::BootExecution>) -> ! {
+    match exit {
+        ServerExit::Reset => {
+            println!("ota_staged_reboot");
+            ax_plat::power::system_reset();
+        }
+        ServerExit::Boot(execution) => {
+            println!(
+                "elf_loaded: load={:#x} end={:#x} entry={:#x} pages={}",
+                execution.elf.load_addr,
+                execution.elf.load_end,
+                execution.elf.entry_point,
+                (execution.elf.load_end - execution.elf.load_addr) / 4096
+            );
+            println!("ready_to_handoff");
+            // SAFETY: `serve` dropped the request stream, listener, backend,
+            // and boot controller, and the OTA state exited scope above with no
+            // outstanding persistent writes.
+            unsafe { execution.handoff() };
+        }
+    }
+}
+
+#[cfg(feature = "arceos-direct")]
+pub fn run() {
+    println!("axloader: AArch64 ArceOS direct frontend");
+    let fetch_digest = fetch::parse_fetch_bootarg(ax_plat::boot::bootargs())
+        .unwrap_or_else(|error| fetch::fail_closed(error));
+    let interface = select_interface().unwrap_or_else(|error| panic!("network_ready: {error}"));
+    let execution = match fetch_digest {
+        Some(expected_sha256) => fetch::run_pull(&expected_sha256, &mut Arm64Backend)
+            .unwrap_or_else(|error| fetch::fail_closed(&error)),
+        None => {
+            let epoch = direct_boot_epoch(interface.mac);
+            let controller = new_controller(epoch, interface);
+            match serve(&interface, controller, Arm64Backend, None) {
+                ServerExit::Reset => panic!("ota_reset_unavailable"),
+                ServerExit::Boot(execution) => execution,
+            }
+        }
+    };
+    println!("ready_to_handoff");
+    // SAFETY: Both `serve` and `fetch::run_pull` close all transport handles
+    // (sockets, listener, and any serial input lease) and drop controller or
+    // job state before returning this execution handle.
+    unsafe { execution.handoff() };
+}
+
+enum ServerExit<E> {
+    Reset,
+    Boot(E),
+}
+
+fn serve<B: BootBackend>(
+    interface: &Interface,
+    mut controller: BootController,
+    mut backend: B,
+    mut ota: Option<&mut dyn OtaBackend>,
+) -> ServerExit<B::Execution> {
+    let listener = bind_listener(interface, &controller);
     loop {
-        server.serial_beacon();
-        interface.announce(server.epoch.as_str(), server.serial_ready());
+        emit_beacon_and_announce(interface, &controller);
         let (mut stream, _) = listener
             .accept()
             .unwrap_or_else(|error| panic!("loader_accept: {error}"));
-        match handle_connection(&mut stream, &mut ota, &mut server) {
-            Ok(Action::None) => {}
-            Ok(Action::Reset) => {
-                println!("ota_staged_reboot");
-                // axstd's sockets are synchronous RAII handles; close the
-                // listener before firmware takes over the machine reset.
+        match handle_connection(
+            &mut stream,
+            &mut backend,
+            ota.as_mut()
+                .map(|backend| &mut **backend as &mut dyn OtaBackend),
+            &mut controller,
+        ) {
+            Ok(SessionAction::None) => {}
+            Ok(SessionAction::Reset) => {
+                // Close application sockets and controller state before reset.
                 drop(stream);
                 drop(listener);
-                drop(server);
-                ax_plat::power::system_reset();
+                drop(controller);
+                return ServerExit::Reset;
             }
-            Ok(Action::Boot {
-                execution,
-                inject_write_failure: _,
-            }) => {
-                println!(
-                    "elf_loaded: load={:#x} end={:#x} entry={:#x} pages={}",
-                    execution.elf.load_addr,
-                    execution.elf.load_end,
-                    execution.elf.entry_point,
-                    (execution.elf.load_end - execution.elf.load_addr) / 4096
-                );
-                println!("ready_to_handoff");
+            Ok(SessionAction::Boot { execution }) => {
                 // Close application sockets before the runtime joins network
                 // workers and confirms that device DMA has stopped.
                 drop(stream);
                 drop(listener);
-                drop(server);
-                // SAFETY: the only control task closed the request, listener
-                // and boot jobs. It has no outstanding persistent writes.
-                unsafe { execution.handoff() };
+                drop(controller);
+                return ServerExit::Boot(execution);
             }
             Err(error) => {
                 println!("loader_http_error: {error}");
@@ -159,28 +286,266 @@ pub fn run() {
 #[derive(Clone, Copy)]
 struct Interface {
     mac: MacAddress,
-    current_mac: MacAddress,
+    ip: Option<Ipv4Addr>,
+    broadcast: Ipv4Addr,
 }
 
-impl Interface {
-    fn mac_address(&self) -> MacAddress {
-        self.mac
+fn new_controller(epoch: String, interface: Interface) -> BootController {
+    let serial_id = epoch.clone();
+    let parameters = active_serial_parameters();
+    BootController::new(ControllerConfig {
+        epoch,
+        mac_address: interface.mac,
+        current_mac_address: interface.mac,
+        arch_name: ARCH_NAME,
+        loader_version: env!("CARGO_PKG_VERSION"),
+        hardware: LoaderHardwareInfo::default(),
+        max_kernel_bytes: MAX_IMAGE_BYTES,
+        max_initramfs_bytes: MAX_HTTP_BOOT_INITRAMFS_BYTES,
+        serial: LoaderSerialStatus {
+            serial_id,
+            ready: parameters.is_some(),
+            parameters,
+            binding: None,
+            error: parameters
+                .is_none()
+                .then(|| "axstd runtime console has no active UART binding".into()),
+        },
+    })
+}
+
+fn bind_listener(interface: &Interface, controller: &BootController) -> TcpListener {
+    #[cfg(feature = "arceos-direct")]
+    let bind_ip = interface.ip.unwrap_or_else(|| {
+        panic!("loader_server: selected Ethernet interface has no IPv4 address")
+    });
+    #[cfg(feature = "arceos-efi")]
+    let bind_ip = Ipv4Addr::UNSPECIFIED;
+    let listener = TcpListener::bind((bind_ip, HTTP_PORT))
+        .unwrap_or_else(|error| panic!("loader_server: {error}"));
+    #[cfg(feature = "arceos-direct")]
+    {
+        let local = listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("loader_server: {error}"));
+        assert_eq!(
+            local,
+            std::net::SocketAddr::V4(SocketAddrV4::new(bind_ip, HTTP_PORT)),
+            "loader_server: listener bound to unexpected address"
+        );
+    }
+    match interface.ip {
+        Some(ip) => {
+            println!(
+                "network_ready: arch={ARCH_NAME} mac={} ip={ip} port={HTTP_PORT} epoch={}",
+                interface.mac,
+                controller.epoch()
+            );
+        }
+        None => {
+            println!(
+                "network_ready: arch={ARCH_NAME} mac={} port={HTTP_PORT}",
+                interface.mac
+            );
+        }
+    }
+    println!("loader_server: port={HTTP_PORT}");
+    #[cfg(feature = "arceos-efi")]
+    if let Some(ip) = interface.ip {
+        println!("loader_local_ip: {ip}");
+    }
+    listener
+}
+
+fn emit_beacon_and_announce(interface: &Interface, controller: &BootController) {
+    if let Some(serial_id) = controller.serial_beacon_id() {
+        println!("AXLOADER-SERIAL/1 {serial_id}");
+    }
+    announce(interface, controller.epoch(), controller.serial_ready());
+}
+
+#[cfg(feature = "arceos-efi")]
+fn select_interface() -> Result<Interface, &'static str> {
+    ax_net::interfaces()
+        .into_iter()
+        .find_map(|info| {
+            let mac = mac_from_interface(&info)?;
+            let (ip, broadcast) = ipv4_from_interface(&info);
+            Some(Interface { mac, ip, broadcast })
+        })
+        .ok_or("no usable Ethernet interface")
+}
+
+#[cfg(feature = "arceos-direct")]
+fn select_interface() -> Result<Interface, &'static str> {
+    for attempt in 0..INTERFACE_WAIT_ATTEMPTS {
+        for info in ax_net::interfaces() {
+            if info.kind != ax_net::InterfaceKind::Ethernet
+                || !info
+                    .flags
+                    .contains(ax_net::InterfaceFlags::UP | ax_net::InterfaceFlags::RUNNING)
+            {
+                continue;
+            }
+            let Some(mac) = mac_from_interface(&info) else {
+                continue;
+            };
+            let (Some(ip), broadcast) = ipv4_from_interface(&info) else {
+                continue;
+            };
+            if ip.is_unspecified() || ip.is_loopback() {
+                continue;
+            }
+            return Ok(Interface {
+                mac,
+                ip: Some(ip),
+                broadcast,
+            });
+        }
+        if attempt + 1 < INTERFACE_WAIT_ATTEMPTS {
+            std::thread::sleep(INTERFACE_WAIT_INTERVAL);
+        }
+    }
+    Err("no active Ethernet interface with an IPv4 address")
+}
+
+fn mac_from_interface(info: &ax_net::InterfaceInfo) -> Option<MacAddress> {
+    let mac = info.mac?;
+    let mut octets = [0_u8; 6];
+    octets.copy_from_slice(mac.as_bytes());
+    let address = MacAddress::new(octets);
+    (!address.is_zero()).then_some(address)
+}
+
+fn ipv4_from_interface(info: &ax_net::InterfaceInfo) -> (Option<Ipv4Addr>, Ipv4Addr) {
+    let Some(cfg) = info.ipv4 else {
+        return (None, Ipv4Addr::BROADCAST);
+    };
+    let ip = Ipv4Addr::from(cfg.address.address().octets());
+    let broadcast = cfg
+        .address
+        .broadcast()
+        .map_or(Ipv4Addr::BROADCAST, |addr| Ipv4Addr::from(addr.octets()));
+    (Some(ip), broadcast)
+}
+
+fn announce(interface: &Interface, epoch: &str, serial_ready: bool) {
+    #[cfg(feature = "arceos-direct")]
+    let Some(bind_ip) = interface.ip else {
+        return;
+    };
+    #[cfg(feature = "arceos-efi")]
+    let bind_ip = Ipv4Addr::UNSPECIFIED;
+    let Ok(socket) = UdpSocket::bind((bind_ip, 0)) else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_vec(&LoaderAnnouncement {
+        protocol_version: DEVICE_PROTOCOL_VERSION,
+        mac_address: interface.mac,
+        current_mac_address: interface.mac,
+        arch: ARCH_NAME.into(),
+        loader_version: env!("CARGO_PKG_VERSION").into(),
+        boot_epoch: epoch.into(),
+        http_port: HTTP_PORT,
+        serial_id: Some(epoch.into()),
+        serial_ready,
+    }) else {
+        return;
+    };
+    if payload.len() > MAX_UDP_ANNOUNCEMENT_BYTES {
+        return;
+    }
+    let _ = socket.send_to(
+        &payload,
+        SocketAddrV4::new(interface.broadcast, DISCOVERY_PORT),
+    );
+}
+
+#[cfg(feature = "arceos-efi")]
+fn efi_boot_epoch(mac: MacAddress, fallback_identity: [u8; 32]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(mac.octets());
+    if let Some(seed) = someboot::boot_entropy() {
+        hash.update(seed);
+    } else {
+        // Firmware without a trusted entropy source cannot provide a
+        // cryptographic identity. The durable OTA generation is committed
+        // before this value is published, so a reboot cannot replay it.
+        hash.update(fallback_identity);
+    }
+    hex_encode(&hash.finalize()[..16])
+}
+
+#[cfg(feature = "arceos-direct")]
+fn direct_boot_epoch(mac: MacAddress) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"axloader-direct-boot-v1");
+    hash.update(mac.octets());
+    if let Some(entropy) = ax_plat::boot::boot_entropy() {
+        hash.update(entropy);
+    } else {
+        let seed = ax_plat::boot::bootargs()
+            .and_then(axloader::http_session::parse_axloader_seed)
+            .unwrap_or_else(|| {
+                panic!("boot_epoch: missing boot entropy and valid axloader.seed=<32 hex chars>")
+            });
+        hash.update(seed);
+    }
+    hex_encode(&hash.finalize()[..16])
+}
+
+struct AxstdIo<'a>(&'a mut TcpStream);
+
+impl RequestIo for AxstdIo<'_> {
+    fn read_chunk(
+        &mut self,
+        buf: &mut [u8],
+        _serial: &mut LoaderSerialStatus,
+    ) -> Result<usize, BodyReadError> {
+        self.0
+            .read(buf)
+            .map_err(|_| BodyReadError::Io("request body read failed"))
     }
 
-    fn current_mac_address(&self) -> MacAddress {
-        self.current_mac
+    fn write_response(&mut self, status: &str, body: &[u8]) -> Result<(), &'static str> {
+        let bytes = format_http_response(status, body);
+        self.0
+            .write_all(&bytes)
+            .map_err(|_| "response write failed")
     }
 }
 
-impl Interface {
-    fn announce(&self, epoch: &str, serial_ready: bool) {
-        announce(self.mac_address(), epoch, serial_ready);
-    }
+fn handle_connection<B: BootBackend>(
+    stream: &mut TcpStream,
+    backend: &mut B,
+    ota: Option<&mut dyn OtaBackend>,
+    controller: &mut BootController,
+) -> Result<SessionAction<B::Execution>, &'static str> {
+    let mut io = AxstdIo(stream);
+    read_and_handle_request(controller, backend, ota, &mut io)
+}
+
+fn active_serial_parameters() -> Option<SerialParameters> {
+    let runtime = ax_runtime::serial::runtimes()
+        .iter()
+        .find(|runtime| ax_runtime::console::is_active(runtime))?;
+    let baud_rate = runtime
+        .startup_baudrate()
+        .map_or(runtime.info().initial_baudrate, core::num::NonZeroU32::get);
+    // The remaining fields use the protocol's 8N1/no-flow-control default.
+    let baud_rate = u64::from(baud_rate);
+    (baud_rate != 0).then(|| SerialParameters {
+        baud_rate,
+        ..SerialParameters::default()
+    })
 }
 
 /// Report after the runtime console is active: firmware/early-map diagnostics
 /// can be absent from CI serial capture. A cold record starts a new lifetime.
+#[cfg(feature = "arceos-efi")]
 fn report_memory_image() {
+    use std::format;
+
     let image = someboot::handoff::current_image().expect("EFI loader image context");
     let inherited = someboot::handoff::previous_image().is_some();
     let record = format!(
@@ -197,746 +562,4 @@ fn report_memory_image() {
     output
         .drain()
         .unwrap_or_else(|error| panic!("loader memory report drain failed: {error}"));
-}
-
-fn select_interface() -> Result<Interface, &'static str> {
-    ax_net::interfaces()
-        .into_iter()
-        .filter_map(|info| info.mac.map(|mac| (info, mac)))
-        .find_map(|(_, mac)| {
-            let mut octets = [0; 6];
-            octets.copy_from_slice(mac.as_bytes());
-            let current = MacAddress::new(octets);
-            (!current.is_zero()).then_some(Interface {
-                mac: current,
-                current_mac: current,
-            })
-        })
-        .ok_or("no usable Ethernet interface")
-}
-
-fn announce(mac: MacAddress, epoch: &str, serial_ready: bool) {
-    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-        return;
-    };
-    let Ok(payload) = serde_json::to_vec(&LoaderAnnouncement {
-        protocol_version: DEVICE_PROTOCOL_VERSION,
-        mac_address: mac,
-        current_mac_address: mac,
-        arch: LOONGARCH64_EFI.arch_name.into(),
-        loader_version: env!("CARGO_PKG_VERSION").into(),
-        boot_epoch: epoch.into(),
-        http_port: HTTP_PORT,
-        serial_id: Some(epoch.into()),
-        serial_ready,
-    }) else {
-        return;
-    };
-    if payload.len() > MAX_UDP_ANNOUNCEMENT_BYTES {
-        return;
-    }
-    let _ = socket.send_to(
-        &payload,
-        SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT),
-    );
-}
-
-fn boot_epoch(mac: MacAddress, fallback_identity: [u8; 32]) -> String {
-    let mut hash = Sha256::new();
-    hash.update(mac.octets());
-    if let Some(seed) = someboot::boot_entropy() {
-        hash.update(seed);
-    } else {
-        // Firmware without a trusted entropy source cannot provide a
-        // cryptographic identity. The durable OTA generation is committed
-        // before this value is published, so a reboot cannot replay it.
-        hash.update(fallback_identity);
-    }
-    hex(&hash.finalize()[..16])
-}
-
-fn format_mac(mac: MacAddress) -> String {
-    mac.octets()
-        .iter()
-        .enumerate()
-        .fold(String::new(), |mut output, (index, byte)| {
-            if index != 0 {
-                output.push(':');
-            }
-            use core::fmt::Write;
-            let _ = write!(output, "{byte:02x}");
-            output
-        })
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    use core::fmt::Write;
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
-}
-
-enum Action {
-    None,
-    Reset,
-    Boot {
-        execution: BootExecution,
-        inject_write_failure: bool,
-    },
-}
-
-#[derive(Debug)]
-struct HttpRequest {
-    head: RequestHead,
-    body: Vec<u8>,
-}
-
-impl HttpRequest {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.head.header(name)
-    }
-}
-
-fn handle_connection(
-    stream: &mut TcpStream,
-    ota: &mut LaOta,
-    server: &mut BootServer,
-) -> Result<Action, String> {
-    let request = match read_request(stream, ota, server) {
-        Ok(request) => request,
-        Err(error) => {
-            let error = error.into_operation_error();
-            let response =
-                Response::json(error_status(&error.code), error_json(&error), Action::None);
-            stream
-                .write_all(response.bytes())
-                .map_err(|_| "response write failed".to_string())?;
-            return Ok(Action::None);
-        }
-    };
-    let response = match route(request, ota, server) {
-        Ok(response) => response,
-        Err(error) => Response::json(error_status(&error.code), error_json(&error), Action::None),
-    };
-    let Response { bytes, action } = response;
-    let injected_error: Option<fn() -> String> = match &action {
-        Action::Boot {
-            inject_write_failure: true,
-            ..
-        } => Some(|| String::from("injected 202 response write failure")),
-        _ => None,
-    };
-    commit_after_successful_write(
-        || {
-            stream
-                .write_all(&bytes)
-                .map_err(|_| "response write failed".to_string())
-        },
-        action,
-        injected_error,
-    )
-}
-
-fn error_json(error: &DeviceOperationError) -> Vec<u8> {
-    operation_error_json(error).unwrap_or_else(|_| {
-        br#"{"code":"internal_error","message":"failed to encode device error"}"#.to_vec()
-    })
-}
-
-enum ReadRequestError {
-    Device(DeviceOperationError),
-    Io(String),
-}
-
-impl ReadRequestError {
-    fn into_operation_error(self) -> DeviceOperationError {
-        match self {
-            Self::Device(error) => error,
-            Self::Io(message) => operation_error("invalid_request", message),
-        }
-    }
-}
-
-fn read_request(
-    stream: &mut TcpStream,
-    ota: &LaOta,
-    server: &mut BootServer,
-) -> Result<HttpRequest, ReadRequestError> {
-    let mut bytes = Vec::new();
-    let mut chunk = [0_u8; 2048];
-    let header_end = loop {
-        if bytes.len() >= MAX_HEADER_BYTES {
-            return Err(ReadRequestError::Device(operation_error(
-                "request_header_too_large",
-                "HTTP request header exceeds the control-plane limit",
-            )));
-        }
-        let count = stream
-            .read(&mut chunk)
-            .map_err(|_| ReadRequestError::Io("request read failed".into()))?;
-        if count == 0 {
-            return Err(ReadRequestError::Io("request ended".into()));
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-        if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-            let header_end = index + 4;
-            if header_end > MAX_HEADER_BYTES {
-                return Err(ReadRequestError::Device(operation_error(
-                    "request_header_too_large",
-                    "HTTP request header exceeds the control-plane limit",
-                )));
-            }
-            break header_end;
-        }
-    };
-    let (head, parsed_header_end) = parse_head(&bytes)
-        .map_err(|error| ReadRequestError::Device(operation_error("invalid_request", error)))?;
-    debug_assert_eq!(parsed_header_end, header_end);
-    validate_request_protocol(&head).map_err(ReadRequestError::Device)?;
-    let method = head.method.as_str();
-    let path = head.path.as_str();
-    let length = head.content_length;
-    let initial = &bytes[header_end..];
-    let selected_route = control_route(method, path);
-    selected_route
-        .check_admission(head.header("x-boot-epoch"), &server.epoch, ota.trial())
-        .map_err(|error| ReadRequestError::Device(error.device_error()))?;
-    if let Route::BootJobUpload { id, .. } | Route::BootJobStart { id } = selected_route {
-        match server.failure(id) {
-            Ok(Some(error)) => {
-                return Err(ReadRequestError::Device(error.clone()));
-            }
-            Err(error) => return Err(ReadRequestError::Device(error)),
-            Ok(None) => {}
-        }
-    }
-    let upload = match selected_route {
-        Route::BootJobUpload { id, kind } => Some((id, kind)),
-        _ => None,
-    };
-    if let Some((id, kind)) = upload {
-        let descriptor = server
-            .descriptor(id, kind)
-            .map_err(ReadRequestError::Device)?;
-        let expected_size = descriptor.size;
-        let expected_digest = integrity::decode_sha256(&descriptor.sha256);
-        if expected_size as usize != length {
-            let error = operation_error(
-                "image_size_mismatch",
-                format!(
-                    "upload length {length} does not match declared length {}",
-                    expected_size
-                ),
-            );
-            let _ = server.fail(id, error.clone());
-            return Err(ReadRequestError::Device(error));
-        }
-        if head.ota_image_sha256() != expected_digest {
-            let error = operation_error(
-                "image_digest_mismatch",
-                "X-Image-Sha256 does not match the boot manifest",
-            );
-            let _ = server.fail(id, error.clone());
-            return Err(ReadRequestError::Device(error));
-        }
-    }
-    if let Some((id, _)) = upload
-        && initial.len() > length
-    {
-        let error = operation_error(
-            "image_size_mismatch",
-            format!(
-                "upload exceeded declared length {length}: received at least {}",
-                initial.len()
-            ),
-        );
-        let _ = server.fail(id, error.clone());
-        return Err(ReadRequestError::Device(error));
-    }
-    validate_body_length(
-        method,
-        path,
-        length,
-        initial.len(),
-        MAX_HTTP_BOOT_INITRAMFS_BYTES,
-    )
-    .map_err(|error| ReadRequestError::Device(operation_error(error, error)))?;
-    let mut body = initial.to_vec();
-    body.try_reserve(length.saturating_sub(body.len()))
-        .map_err(|_| {
-            let error = operation_error("image_load_failed", "request body allocation failed");
-            if let Some((id, _)) = upload {
-                let _ = server.fail(id, error.clone());
-            }
-            ReadRequestError::Device(error)
-        })?;
-    while body.len() < length {
-        let count = stream.read(&mut chunk).map_err(|_| {
-            let error = operation_error("image_receive_failed", "request body read failed");
-            if let Some((id, _)) = upload {
-                let _ = server.fail(id, error.clone());
-            }
-            ReadRequestError::Device(error)
-        })?;
-        if count == 0 {
-            let error = operation_error(
-                "image_size_mismatch",
-                "request ended before Content-Length bytes",
-            );
-            if let Some((id, _)) = upload {
-                let _ = server.fail(id, error.clone());
-            }
-            return Err(ReadRequestError::Device(error));
-        }
-        let remaining = length - body.len();
-        if count > remaining {
-            let code = if upload.is_some() {
-                "image_size_mismatch"
-            } else {
-                "invalid_request"
-            };
-            let error = operation_error(code, "request body exceeds Content-Length");
-            if let Some((id, _)) = upload {
-                let _ = server.fail(id, error.clone());
-            }
-            return Err(ReadRequestError::Device(error));
-        }
-        body.extend_from_slice(&chunk[..count]);
-    }
-    Ok(HttpRequest { head, body })
-}
-
-struct Response {
-    bytes: Vec<u8>,
-    action: Action,
-}
-
-impl Response {
-    fn json(status: &str, body: impl AsRef<[u8]>, action: Action) -> Self {
-        let body = body.as_ref();
-        let mut bytes = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: \
-             {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        bytes.extend_from_slice(body);
-        Self { bytes, action }
-    }
-
-    fn empty(status: &str) -> Self {
-        Self::json(status, [], Action::None)
-    }
-
-    fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-fn route(
-    request: HttpRequest,
-    ota: &mut LaOta,
-    server: &mut BootServer,
-) -> Result<Response, DeviceOperationError> {
-    let selected_route = control_route(&request.head.method, &request.head.path);
-    if selected_route == Route::DeviceStatus {
-        let body = serde_json::to_vec(&LoaderDeviceStatus {
-            protocol_version: DEVICE_PROTOCOL_VERSION,
-            boot_epoch: server.epoch.clone(),
-            mac_address: server.mac,
-            current_mac_address: server.current_mac,
-            arch: LOONGARCH64_EFI.arch_name.into(),
-            loader_version: env!("CARGO_PKG_VERSION").into(),
-            hardware: LoaderHardwareInfo::default(),
-            boot: server.status(),
-            ota: Some(ota.protocol_state()),
-            serial: Some(server.serial.clone()),
-        })
-        .map_err(|error| {
-            operation_error(
-                "internal_error",
-                format!("failed to encode device status: {error}"),
-            )
-        })?;
-        return Ok(Response::json("200 OK", body, Action::None));
-    }
-    if selected_route == Route::SerialContinue {
-        let binding: httpboot_protocol::SerialBinding = serde_json::from_slice(&request.body)
-            .map_err(|_| {
-                operation_error("invalid_serial_binding", "serial binding JSON is invalid")
-            })?;
-        let result = server.serial.grant(binding);
-        if result.is_ok() {
-            return Ok(Response::json(
-                "200 OK",
-                serde_json::to_vec(&server.serial).map_err(|error| {
-                    operation_error(
-                        "internal_error",
-                        format!("failed to encode serial status: {error}"),
-                    )
-                })?,
-                Action::None,
-            ));
-        }
-        return Err(operation_error(
-            "serial_binding_conflict",
-            "serial binding is already owned by another request",
-        ));
-    }
-    if let Route::SerialBindingRevoke { id: binding_id } = selected_route {
-        let result = server.serial.revoke(binding_id);
-        return if result.is_ok() {
-            Ok(Response::empty("200 OK"))
-        } else {
-            Err(operation_error(
-                "serial_binding_conflict",
-                "serial binding does not match the active owner",
-            ))
-        };
-    }
-    if selected_route == Route::OtaStatus {
-        return Ok(Response::json(
-            "200 OK",
-            serde_json::to_vec(&ota.status_json()).map_err(|error| {
-                operation_error(
-                    "internal_error",
-                    format!("failed to encode OTA status: {error}"),
-                )
-            })?,
-            Action::None,
-        ));
-    }
-    if selected_route == Route::OtaConfirm {
-        let value: serde_json::Value = serde_json::from_slice(&request.body).map_err(|_| {
-            operation_error(
-                "invalid_ota_confirmation",
-                "OTA confirmation JSON is invalid",
-            )
-        })?;
-        let update_id = value
-            .get("update_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                operation_error(
-                    "invalid_ota_confirmation",
-                    "OTA confirmation requires update_id",
-                )
-            })?;
-        if parse_update_id(update_id).is_none() {
-            return Err(operation_error(
-                "invalid_ota_confirmation",
-                "OTA update_id is not a UUID",
-            ));
-        }
-        let source = request
-            .head
-            .ota_source()
-            .map_err(|message| operation_error("invalid_ota_source", message))?;
-        if ota.confirm(update_id, source).is_err() {
-            return Err(operation_error(
-                "ota_confirmation_conflict",
-                "OTA update ID or source does not match the pending trial",
-            ));
-        }
-        return Ok(Response::json(
-            "200 OK",
-            serde_json::to_vec(&ota.status_json()).map_err(|error| {
-                operation_error(
-                    "internal_error",
-                    format!("failed to encode OTA status: {error}"),
-                )
-            })?,
-            Action::None,
-        ));
-    }
-    if selected_route == Route::OtaImage {
-        if ota.state.pending.is_some() {
-            return Err(operation_error(
-                "ota_trial_requires_confirmation",
-                "OTA trial requires confirmation before another update",
-            ));
-        }
-        if server.busy() {
-            return Err(operation_error(
-                "boot_job_busy",
-                "a boot job is active during OTA upload",
-            ));
-        }
-        let Some(expected) = request.head.ota_image_sha256() else {
-            return Err(operation_error(
-                "invalid_ota_image",
-                "X-Image-Sha256 is missing or invalid",
-            ));
-        };
-        if request.body.is_empty() || request.body.len() > MAX_IMAGE_BYTES {
-            return Err(operation_error(
-                "image_too_large",
-                "OTA image is empty or exceeds the device limit",
-            ));
-        }
-        let source = request
-            .head
-            .ota_source()
-            .map_err(|message| operation_error("invalid_ota_source", message))?;
-        let version = request
-            .head
-            .ota_image_version()
-            .map_err(|message| operation_error("invalid_ota_image_version", message))?;
-        let update_id = match source {
-            OtaSource::Server => request.head.ota_update_id().ok_or_else(|| {
-                operation_error(
-                    "invalid_ota_update_id",
-                    "server OTA upload requires a valid X-Update-ID",
-                )
-            })?,
-            OtaSource::Direct => ota.next_direct_id(&expected),
-        };
-        if let Err(error) = ota.stage_image(&request.body, expected, update_id, version, source) {
-            let (status, body): (_, &[u8]) = match error {
-                OtaStageError::InvalidImage => (
-                    "422 Unprocessable Content",
-                    br#"{"code":"invalid_ota_image","message":"OTA image digest or EFI structure is invalid"}"#,
-                ),
-                OtaStageError::Conflict => (
-                    "409 Conflict",
-                    br#"{"code":"ota_state_conflict","message":"OTA state cannot accept this image"}"#,
-                ),
-                OtaStageError::Storage(reason) => {
-                    println!("ota_stage_storage_failed: {reason}");
-                    (
-                        "409 Conflict",
-                        br#"{"code":"ota_storage_failed","message":"OTA image storage failed"}"#,
-                    )
-                }
-            };
-            return Ok(Response::json(status, body, Action::None));
-        }
-        let body = serde_json::to_vec(&serde_json::json!({
-            "update_id": core::str::from_utf8(&update_id).unwrap_or("")
-        }))
-        .map_err(|error| {
-            operation_error(
-                "internal_error",
-                format!("failed to encode OTA response: {error}"),
-            )
-        })?;
-        return Ok(Response::json("202 Accepted", body, Action::Reset));
-    }
-    if selected_route == Route::BootJobCreate {
-        let manifest: DeviceBootJob = serde_json::from_slice(&request.body).map_err(|_| {
-            operation_error(
-                "invalid_boot_manifest",
-                "boot manifest JSON does not match the v7 schema",
-            )
-        })?;
-        let boot_id = manifest.boot_id.clone();
-        let created = server.create(manifest)?;
-        let status = server.status_for(&boot_id)?;
-        return Ok(Response::json(
-            if created { "201 Created" } else { "200 OK" },
-            serde_json::to_vec(&status).map_err(|error| {
-                operation_error(
-                    "internal_error",
-                    format!("failed to encode boot status: {error}"),
-                )
-            })?,
-            Action::None,
-        ));
-    }
-    if let Route::BootJobStatus { id } = selected_route {
-        let status = server.status_for(id)?;
-        return Ok(Response::json(
-            "200 OK",
-            serde_json::to_vec(&status).map_err(|error| {
-                operation_error(
-                    "internal_error",
-                    format!("failed to encode boot status: {error}"),
-                )
-            })?,
-            Action::None,
-        ));
-    }
-    if let Route::BootJobCancel { id } = selected_route {
-        server.cancel(id)?;
-        return Ok(Response::empty("204 No Content"));
-    }
-    if let Route::BootJobUpload { id, kind } = selected_route {
-        server.upload(id, kind, request.body)?;
-        let status = server.status_for(id)?;
-        return Ok(Response::json(
-            "200 OK",
-            serde_json::to_vec(&status).map_err(|error| {
-                operation_error(
-                    "internal_error",
-                    format!("failed to encode boot status: {error}"),
-                )
-            })?,
-            Action::None,
-        ));
-    }
-    if let Route::BootJobStart { id } = selected_route {
-        return match server.prepare(id, request.header("x-serial-binding")) {
-            Ok(execution) => {
-                let inject_write_failure = qemu_202_write_failure(id);
-                Ok(Response::json(
-                    "202 Accepted",
-                    br#"{"phase":"ready_to_handoff"}"#,
-                    Action::Boot {
-                        execution,
-                        inject_write_failure,
-                    },
-                ))
-            }
-            Err(error) => Err(error),
-        };
-    }
-    Err(operation_error(
-        "not_found",
-        "control endpoint does not exist",
-    ))
-}
-
-struct BootServer {
-    epoch: String,
-    mac: MacAddress,
-    current_mac: MacAddress,
-    jobs: BootJobStore,
-    serial: httpboot_protocol::LoaderSerialStatus,
-}
-
-impl BootServer {
-    fn new(epoch: String, mac: MacAddress, current_mac: MacAddress) -> Self {
-        let serial_id = epoch.clone();
-        let parameters = active_serial_parameters();
-        Self {
-            epoch,
-            mac,
-            current_mac,
-            jobs: BootJobStore::default(),
-            serial: httpboot_protocol::LoaderSerialStatus {
-                serial_id,
-                ready: parameters.is_some(),
-                parameters,
-                binding: None,
-                error: parameters
-                    .is_none()
-                    .then(|| "axstd runtime console has no active UART binding".into()),
-            },
-        }
-    }
-
-    fn serial_ready(&self) -> bool {
-        self.serial.ready
-    }
-
-    fn serial_beacon(&self) {
-        if self.serial.ready && self.serial.binding.is_none() {
-            println!("AXLOADER-SERIAL/1 {}", self.serial.serial_id);
-        }
-    }
-
-    fn busy(&self) -> bool {
-        self.jobs.busy()
-    }
-
-    fn status(&self) -> Option<httpboot_protocol::DeviceBootStatus> {
-        self.jobs.status()
-    }
-
-    fn status_for(&self, id: &str) -> Result<DeviceBootStatus, DeviceOperationError> {
-        self.jobs.status_for(id)
-    }
-
-    fn failure(&self, id: &str) -> Result<Option<&DeviceOperationError>, DeviceOperationError> {
-        self.jobs.failure(id)
-    }
-
-    fn create(&mut self, manifest: DeviceBootJob) -> Result<bool, DeviceOperationError> {
-        self.jobs
-            .create(manifest, MAX_IMAGE_BYTES, MAX_HTTP_BOOT_INITRAMFS_BYTES)
-    }
-
-    fn descriptor(
-        &self,
-        id: &str,
-        kind: FileKind,
-    ) -> Result<&httpboot_protocol::DeviceBootImage, DeviceOperationError> {
-        self.jobs.descriptor(id, kind)
-    }
-
-    fn upload(
-        &mut self,
-        id: &str,
-        kind: FileKind,
-        data: Vec<u8>,
-    ) -> Result<(), DeviceOperationError> {
-        self.jobs.upload(id, kind, data)
-    }
-
-    fn cancel(&mut self, id: &str) -> Result<(), DeviceOperationError> {
-        self.jobs.cancel(id)
-    }
-
-    fn fail(&mut self, id: &str, error: DeviceOperationError) -> Result<(), DeviceOperationError> {
-        self.jobs.fail(id, error)
-    }
-
-    fn prepare(
-        &mut self,
-        id: &str,
-        binding_id: Option<&str>,
-    ) -> Result<BootExecution, DeviceOperationError> {
-        let job = self.jobs.job(id)?;
-        if !binding_id.is_some_and(|binding| self.serial.permits_start(binding)) {
-            return Err(operation_error(
-                "serial_binding_required",
-                "a valid X-Serial-Binding header is required before start",
-            ));
-        }
-        if job.kernel().is_none() {
-            return Err(operation_error(
-                "kernel_not_uploaded",
-                "kernel upload is not complete",
-            ));
-        }
-        if job.manifest().initramfs.is_some() && job.initramfs().is_none() {
-            return Err(operation_error(
-                "initramfs_not_uploaded",
-                "initramfs upload is not complete",
-            ));
-        }
-        let prepared = load_loong_execution(job);
-        if let Err(error) = &prepared {
-            self.jobs.fail(id, error.clone())?;
-        }
-        prepared
-    }
-}
-
-fn load_loong_execution(job: &BootJob) -> Result<BootExecution, DeviceOperationError> {
-    let kernel = job.kernel().expect("prepare checked kernel presence");
-    let elf = LoadedElf::load(kernel, LOONGARCH64_EFI).map_err(|error| error.device_error())?;
-    let payload = PreparedHandoff::new(
-        job.initramfs(),
-        job.manifest().cmdline.as_deref(),
-        Some((elf.load_addr as usize, elf.load_end as usize)),
-    )?;
-    Ok(BootExecution { elf, payload })
-}
-
-fn active_serial_parameters() -> Option<SerialParameters> {
-    let runtime = ax_runtime::serial::runtimes()
-        .iter()
-        .find(|runtime| ax_runtime::console::is_active(runtime))?;
-    let baud_rate = runtime
-        .startup_baudrate()
-        .map_or(runtime.info().initial_baudrate, core::num::NonZeroU32::get);
-    // The remaining fields use the protocol's 8N1/no-flow-control default.
-    let baud_rate = u64::from(baud_rate);
-    (baud_rate != 0).then(|| SerialParameters {
-        baud_rate,
-        ..SerialParameters::default()
-    })
 }

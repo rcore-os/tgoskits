@@ -32,6 +32,22 @@ arceos-efi = [
     "ax-std/nvme",
     "dep:someboot",
 ]
+arceos-direct = [
+    "arceos",
+    "dep:ax-plat",
+    "dep:ax-runtime",
+    "dep:ax-alloc",
+    "dep:ax-cpu",
+    "dep:axplat-dyn",
+    "dep:someboot",
+    "dep:fdt-edit",
+    "dep:fdt-raw",
+    "dep:ax-driver",
+    "dep:ax-fs-ng",
+    "ax-std/fs",
+    "ax-std/ext4fs",
+    "ax-std/net",
+]
 
 [dependencies]
 httpboot-protocol = { workspace = true }
@@ -64,6 +80,20 @@ axplat-dyn = { workspace = true, optional = true, features = ["efi-handoff", "sm
 someboot = { workspace = true, optional = true, features = ["efi-handoff"] }
 uefi = { workspace = true, features = ["alloc"] }
 
+[target.'cfg(all(target_arch = "aarch64", not(target_os = "uefi")))'.dependencies]
+ax-std = { workspace = true, optional = true, features = ["default"] }
+ax-net = { workspace = true, optional = true }
+ax-plat = { workspace = true, optional = true }
+ax-runtime = { workspace = true, optional = true }
+ax-alloc = { workspace = true, optional = true }
+ax-cpu = { workspace = true, optional = true }
+axplat-dyn = { workspace = true, optional = true, features = ["smp", "tls"] }
+someboot = { workspace = true, optional = true }
+fdt-edit = { workspace = true, optional = true }
+fdt-raw = { workspace = true, optional = true }
+ax-driver = { workspace = true, optional = true }
+ax-fs-ng = { workspace = true, optional = true }
+
 [[package.metadata.clippy.configurations]]
 name = "uefi"
 target = "x86_64-unknown-uefi"
@@ -81,3 +111,8 @@ features = ["uefi-launcher"]
 name = "arceos-efi-loongarch64"
 target = "loongarch64-unknown-linux-musl"
 features = ["arceos-efi"]
+
+[[package.metadata.clippy.configurations]]
+name = "arceos-direct-aarch64"
+target = "aarch64-unknown-linux-musl"
+features = ["arceos-direct"]

@@ -1,6 +1,5 @@
 //! Firmware UART identity output. No protocol borrow crosses network polling.
-use alloc::{format, rc::Rc, string::String, vec::Vec};
-use core::cell::RefCell;
+use alloc::{format, string::String, vec::Vec};
 
 use axloader::serial_path::console_matches;
 use httpboot_protocol::{
@@ -30,10 +29,9 @@ pub struct SerialBeacon {
     offset: usize,
     write_failed: bool,
     startup_error: Option<String>,
-    pub state: Rc<RefCell<LoaderSerialStatus>>,
 }
 impl SerialBeacon {
-    pub fn new(serial_id: alloc::string::String) -> Self {
+    pub fn new(serial_id: alloc::string::String) -> (Self, LoaderSerialStatus) {
         let selection = select_console();
         crate::logln!(
             "loader_serial_probe: handles={} conout_matches={} selected={}",
@@ -82,29 +80,31 @@ impl SerialBeacon {
             );
         }
         let frame = format!("\r\nAXLOADER-SERIAL/1 {serial_id}\r\n").into_bytes();
-        Self {
-            handle,
-            timer,
-            force_parameters,
-            on_console: selection.conout_matches == 1,
-            frame,
-            offset: 0,
-            write_failed: false,
-            startup_error,
-            state: Rc::new(RefCell::new(LoaderSerialStatus {
-                serial_id,
-                ready,
-                parameters,
-                binding: None,
-                error: error.or_else(|| (!ready).then(|| "UART timer unavailable".into())),
-            })),
-        }
+        let state = LoaderSerialStatus {
+            serial_id,
+            ready,
+            parameters,
+            binding: None,
+            error: error.or_else(|| (!ready).then(|| "UART timer unavailable".into())),
+        };
+        (
+            Self {
+                handle,
+                timer,
+                force_parameters,
+                on_console: selection.conout_matches == 1,
+                frame,
+                offset: 0,
+                write_failed: false,
+                startup_error,
+            },
+            state,
+        )
     }
     /// Mirror diagnostics to the bound UART only when ConOut does not cover it.
     /// A missing or slow terminal must not fail an otherwise valid upload.
-    pub fn report(&self, message: &str) {
+    pub fn report(&self, state: &LoaderSerialStatus, message: &str) {
         crate::logln!("axloader: {message}");
-        let state = self.state.borrow();
         if self.on_console
             || !matches!(
                 state.binding.as_ref().map(|b| b.mode),
@@ -124,8 +124,8 @@ impl SerialBeacon {
         }
     }
 
-    pub fn progress(&mut self) {
-        if self.state.borrow().binding.is_some() || self.state.borrow().parameters.is_none() {
+    pub fn progress(&mut self, state: &mut LoaderSerialStatus) {
+        if state.binding.is_some() || state.parameters.is_none() {
             self.offset = 0;
             return;
         }
@@ -146,7 +146,7 @@ impl SerialBeacon {
         };
         let end = (self.offset + 4).min(self.frame.len());
         let parameters = if self.force_parameters {
-            self.state.borrow().parameters
+            state.parameters
         } else {
             None
         };
@@ -160,14 +160,12 @@ impl SerialBeacon {
                     self.offset = 0;
                 }
                 if self.write_failed {
-                    let mut state = self.state.borrow_mut();
                     state.ready = true;
                     state.error = self.startup_error.clone();
                     self.write_failed = false;
                 }
             }
             Err(error) => {
-                let mut state = self.state.borrow_mut();
                 state.ready = false;
                 state.error = Some(format!("UART write failed: {error:?}"));
                 self.write_failed = true;

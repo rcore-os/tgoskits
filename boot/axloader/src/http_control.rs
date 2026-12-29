@@ -193,6 +193,37 @@ pub fn operation_error_json(error: &DeviceOperationError) -> serde_json::Result<
 
 /// Commit an already-prepared action only after its response is fully written.
 ///
+/// On failure `on_cancel` receives ownership of the action so backends that
+/// require explicit rollback (such as UEFI) can release firmware state before
+/// returning, while the original boot job remains reusable.
+pub fn commit_after_successful_write_with<T, E, F>(
+    write: impl FnOnce() -> Result<(), E>,
+    action: T,
+    on_cancel: impl FnOnce(T),
+    injected_error: Option<F>,
+) -> Result<T, E>
+where
+    F: FnOnce() -> E,
+{
+    #[cfg(feature = "qemu-fail-202-write")]
+    if let Some(injected_error) = injected_error {
+        on_cancel(action);
+        return Err(injected_error());
+    }
+    #[cfg(not(feature = "qemu-fail-202-write"))]
+    let _ = injected_error;
+
+    match write() {
+        Ok(()) => Ok(action),
+        Err(error) => {
+            on_cancel(action);
+            Err(error)
+        }
+    }
+}
+
+/// Commit an already-prepared action only after its response is fully written.
+///
 /// On failure the action is dropped inside this function, so owned boot
 /// execution resources are released while the original job remains reusable.
 pub fn commit_after_successful_write<T, E, F>(
@@ -203,15 +234,7 @@ pub fn commit_after_successful_write<T, E, F>(
 where
     F: FnOnce() -> E,
 {
-    #[cfg(feature = "qemu-fail-202-write")]
-    if let Some(injected_error) = injected_error {
-        return Err(injected_error());
-    }
-    #[cfg(not(feature = "qemu-fail-202-write"))]
-    let _ = injected_error;
-
-    write()?;
-    Ok(action)
+    commit_after_successful_write_with(write, action, drop, injected_error)
 }
 
 /// Classify a request into the control-plane operation its backend must run.
