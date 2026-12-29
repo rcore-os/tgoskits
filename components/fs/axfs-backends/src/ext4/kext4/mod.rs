@@ -8,7 +8,7 @@ use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ::kext4::{Error, Ext4Error, Operation, Output};
 use ax_block::{BlockDevice, BlockRegion, VolumePermissions, os::sync::Mutex};
@@ -173,6 +173,7 @@ impl Ext4Filesystem {
     ) -> VfsResult<DirEntry> {
         let reference = Reference::new(Some(parent), name.into());
         let identity = self.retain(metadata.ino);
+        identity.size_hint.store(metadata.size, Ordering::Relaxed);
         let inode = |this| {
             Arc::new(Inode {
                 identity: identity.clone(),
@@ -205,6 +206,7 @@ impl Ext4Filesystem {
             ino,
             lock: InodeLock::new(),
             snapshots: engine::Snapshots::new(),
+            size_hint: AtomicU64::new(0),
             writes: lifecycle::Lifecycle::new(),
             reservations: lifecycle::Lifecycle::new(),
             file: Mutex::new_initialized(Weak::new()),
@@ -370,6 +372,9 @@ struct Identity {
     ino: u32,
     lock: InodeLock,
     snapshots: engine::Snapshots,
+    // Chooses a lookup only. Every physical address and size change must
+    // still be validated by the engine under the inode layout admission.
+    size_hint: AtomicU64,
     writes: Arc<lifecycle::Lifecycle>,
     reservations: Arc<lifecycle::Lifecycle>,
     file: Mutex<Weak<Inode>>,

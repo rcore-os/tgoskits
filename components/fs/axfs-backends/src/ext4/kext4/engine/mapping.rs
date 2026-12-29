@@ -1,18 +1,28 @@
-//! One inode identity, shared by every alias, retains the last stat and
-//! extent lookup. The engine pins all metadata generations used by a query.
+//! All aliases share the most recent stat, directory page and extent
+//! lookup for this inode. The engine pins all metadata generations used by a query.
 //! The inode layout admission separately protects the lifetime of data blocks.
 
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use ::kext4::{Metadata, Operation, Output, access::Observations};
-use ax_block::os::sync::Mutex;
+use ax_block::os::sync::RawSpinLock;
 use axfs_ng_vfs::{VfsError, VfsResult};
 
 use super::{Engine, Identity};
 
 pub(in super::super) struct Snapshots {
-    stat: Mutex<Option<Verified<Metadata>>>,
-    extent: Mutex<Option<Verified<Extent>>>,
+    stat: RawSpinLock<Option<Arc<Verified<Metadata>>>>,
+    directory: RawSpinLock<Option<Arc<DirectoryPage>>>,
+    extent: RawSpinLock<Option<Verified<Extent>>>,
+}
+
+pub(in super::super) struct DirectoryPage {
+    observed: Observations,
+    offset: u64,
+    pub(in super::super) entries: Vec<(::kext4::DirEntry, u64)>,
+    pub(in super::super) next: u64,
+    pub(in super::super) end: u64,
 }
 
 struct Verified<T> {
@@ -31,8 +41,9 @@ struct Extent {
 impl Snapshots {
     pub(in super::super) fn new() -> Self {
         Self {
-            stat: Mutex::new_initialized(None),
-            extent: Mutex::new_initialized(None),
+            stat: RawSpinLock::new_initialized(None),
+            directory: RawSpinLock::new_initialized(None),
+            extent: RawSpinLock::new_initialized(None),
         }
     }
 }
@@ -43,7 +54,7 @@ impl Identity {
         let _mount = engine.admit()?;
         let _file = self.writes.shared().await?;
         engine.check_live()?;
-        if let Some(snapshot) = self.snapshots.stat.lock().as_ref()
+        if let Some(snapshot) = self.snapshots.stat.lock_irqsave().as_ref()
             && snapshot.observed.is_current()
         {
             return Ok(snapshot.value.clone());
@@ -52,12 +63,54 @@ impl Identity {
         let Output::Metadata(value) = out else {
             return Err(VfsError::Io);
         };
-        let old = self.snapshots.stat.lock().replace(Verified {
+        self.size_hint.store(value.size, Ordering::Relaxed);
+        let snapshot = Arc::new(Verified {
             value: value.clone(),
             observed,
         });
+        let old = self.snapshots.stat.lock_irqsave().replace(snapshot);
         drop(old);
         Ok(value)
+    }
+
+    // A decoded directory block is valid only for the exact resume cookie
+    // and the original metadata generations. Never hold the cache lock
+    // while calling a directory sink or allocating names.
+    pub(in super::super) async fn directory_page(
+        &self,
+        offset: u64,
+    ) -> VfsResult<Arc<DirectoryPage>> {
+        let engine = &self.fs.engine;
+        let _mount = engine.admit()?;
+        engine.check_live()?;
+        let cache = &self.snapshots.directory;
+        let saved = cache.lock_irqsave().clone();
+        if let Some(page) = saved
+            && page.offset == offset
+            && page.observed.is_current()
+        {
+            return Ok(page);
+        }
+        let op = Operation::ReadDirPage {
+            ino: self.ino,
+            offset,
+        };
+        let (out, observed) = engine.query(&op).await?;
+        let Output::DirectoryPage { entries, next, end } = out else {
+            return Err(VfsError::Io);
+        };
+        let page = Arc::new(DirectoryPage {
+            observed,
+            offset,
+            entries,
+            next,
+            end,
+        });
+        if !page.entries.is_empty() {
+            let old = cache.lock_irqsave().replace(page.clone());
+            drop(old);
+        }
+        Ok(page)
     }
 
     pub(in super::super) async fn read(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
@@ -118,10 +171,7 @@ impl Identity {
         if end <= start || !start.is_multiple_of(bs) || !end.is_multiple_of(bs) {
             return Ok(None);
         }
-        if let Some(stat) = self.snapshots.stat.lock().as_ref()
-            && end > stat.value.size
-            && stat.observed.is_current()
-        {
+        if end > self.size_hint.load(Ordering::Relaxed) {
             return Ok(None);
         }
         let first = start / bs;
@@ -134,7 +184,7 @@ impl Identity {
 
     async fn extent(&self, first: u64) -> VfsResult<Extent> {
         let cache = &self.snapshots.extent;
-        if let Some(snapshot) = cache.lock().as_ref()
+        if let Some(snapshot) = cache.lock_irqsave().as_ref()
             && (snapshot.value.start..snapshot.value.end).contains(&first)
             && snapshot.observed.is_current()
         {
@@ -155,6 +205,10 @@ impl Identity {
             return Err(VfsError::Io);
         };
         let start = u64::from(logical);
+        if len > 0 {
+            let bytes = (start + u64::from(len)) * self.fs.engine.core.block_size() as u64;
+            self.size_hint.fetch_max(bytes, Ordering::Relaxed);
+        }
         let value = Extent {
             start,
             end: start + u64::from(len),
@@ -162,7 +216,7 @@ impl Identity {
             overwrite,
         };
         if len != 0 {
-            let old = cache.lock().replace(Verified { value, observed });
+            let old = cache.lock_irqsave().replace(Verified { value, observed });
             drop(old);
         }
         Ok(value)
@@ -176,7 +230,7 @@ impl Extent {
 }
 
 impl Engine {
-    fn check_live(&self) -> VfsResult<()> {
+    pub(super) fn check_live(&self) -> VfsResult<()> {
         if self.aborted.load(Ordering::Acquire) {
             return Err(VfsError::Io);
         }

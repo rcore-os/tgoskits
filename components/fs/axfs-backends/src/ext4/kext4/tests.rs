@@ -41,8 +41,16 @@ fn journaled_mount_open_unlink_and_reopen() {
                 .await?;
             fs.flush_async().await?;
             let dir = context.resolve_async("/work").await?;
-            check_file_fence(&dir.entry().downcast::<Inode>()?).await?;
+            let parent = dir.entry().downcast::<Inode>()?;
+            check_file_fence(&parent).await?;
+            let before = parent.identity.directory_page(0).await?;
             image.check_mapped_writeback(&fs, &context).await?;
+            let after = parent.identity.directory_page(0).await?;
+            let contains_runs = |entries: &[(::kext4::DirEntry, u64)]| {
+                entries.iter().any(|(entry, _)| entry.name == b"runs")
+            };
+            assert!(!contains_runs(&before.entries));
+            assert!(contains_runs(&after.entries));
             context.write_async("/work/value", b"old").await?;
             let open = OpenOptions::new()
                 .read(true)
@@ -164,6 +172,7 @@ async fn check_file_fence(inode: &Arc<Inode>) -> VfsResult<()> {
 struct Image(PathBuf, Arc<WriteGate>);
 
 struct WriteGate {
+    fail_next: AtomicBool,
     armed: AtomicBool,
     blocked: AtomicBool,
     ready: AtomicWaker,
@@ -186,6 +195,7 @@ impl Image {
         let path = std::env::temp_dir().join(std::format!("axfs-kext4-{}.img", std::process::id()));
         let file = File::create_new(&path).unwrap();
         let gate = WriteGate {
+            fail_next: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
             ready: AtomicWaker::new(),
@@ -223,7 +233,21 @@ impl Image {
         let entry = context.resolve_async(path).await?;
         let inode = entry.entry().downcast::<Inode>()?;
         let page = [0x23; 4096];
-        assert_eq!(inode.write_at_async(&page.repeat(3), 0).await?, 12288);
+        let mut backing = inode.reserve_cached_write_async(0, 12288).await?.unwrap();
+        backing.publish_through(12288);
+        drop(backing);
+        fs.flush_async().await?;
+        // A failed transfer cannot expose an unwritten extent or change EOF.
+        let mut extending = inode.begin_writeback().unwrap();
+        self.1.fail_next.store(true, Ordering::Release);
+        assert_eq!(
+            extending.write_async(0, page.repeat(3)).await,
+            Err(VfsError::Io)
+        );
+        assert_eq!(inode.len_async().await?, 0);
+        extending.write_async(0, page.repeat(3)).await?;
+        drop(extending);
+        assert_eq!(inode.len_async().await?, 12288);
         fs.flush_async().await?;
         let mut out = [0; 4096];
         assert_eq!(inode.read_at_async(&mut out, 8192).await?, 4096);
@@ -343,6 +367,9 @@ impl BlockDevice for Partition {
             .map_err(|_| BlockError::Io)
     }
     fn write_block(&mut self, lba: u64, data: &[u8]) -> BlockResult {
+        if self.1.fail_next.swap(false, Ordering::AcqRel) {
+            return Err(BlockError::Io);
+        }
         self.1.before_write();
         self.0
             .write_all_at(data, (lba - 8) * 512)

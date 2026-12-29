@@ -121,6 +121,43 @@ impl Volume {
         Ok(())
     }
 
+    // An extent can span multiple transport requests. The layout owner
+    // retains the snapshot until all chunks complete, including on cancellation.
+    pub(super) async fn write_blocks(
+        &self,
+        size: usize,
+        block: u64,
+        data: Vec<u8>,
+    ) -> VfsResult<()> {
+        use super::inode::MAX_TRANSFER;
+        self.check_lease()?;
+        self.lba(size, block, data.len())?;
+        if data.len() <= MAX_TRANSFER {
+            return self
+                .transfer(size, IoOperation::Write { block, data })
+                .await
+                .map(|_| ());
+        }
+        let mut next = block;
+        for bytes in data.chunks(MAX_TRANSFER) {
+            self.check_lease()?;
+            if let Endpoint::Async { io, .. } = &self.endpoint {
+                let lba = self.lba(size, next, bytes.len())?;
+                io.write(lba, bytes)
+                    .await
+                    .map_err(block_error_to_vfs_error)?;
+            } else {
+                let op = IoOperation::Write {
+                    block: next,
+                    data: bytes.to_vec(),
+                };
+                self.transfer(size, op).await?;
+            }
+            next += (bytes.len() / size) as u64;
+        }
+        Ok(())
+    }
+
     fn lba(&self, block_size: usize, block: u64, len: usize) -> VfsResult<u64> {
         let offset = block
             .checked_mul(block_size as u64)

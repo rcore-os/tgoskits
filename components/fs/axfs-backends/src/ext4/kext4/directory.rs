@@ -13,7 +13,7 @@ use axfs_ng_vfs::{
 
 use super::{Inode, wait};
 
-fn emit(entries: alloc::vec::Vec<(::kext4::DirEntry, u64)>, sink: &mut dyn DirEntrySink) -> usize {
+fn emit(entries: &[(::kext4::DirEntry, u64)], sink: &mut dyn DirEntrySink) -> usize {
     let mut count = 0;
     for (record, next) in entries {
         let kind = match record.file_type {
@@ -30,7 +30,7 @@ fn emit(entries: alloc::vec::Vec<(::kext4::DirEntry, u64)>, sink: &mut dyn DirEn
             &record.name,
             u64::from(record.ino),
             kind,
-            DirectoryCursor::new(next),
+            DirectoryCursor::new(*next),
         ) {
             break;
         }
@@ -85,20 +85,11 @@ impl Inode {
     ) -> VfsResult<usize> {
         let mut offset = cursor.offset();
         loop {
-            let Output::DirectoryPage { entries, next, end } = self
-                .fs()
-                .run_async(Operation::ReadDirPage {
-                    ino: self.number(),
-                    offset,
-                })
-                .await?
-            else {
-                return Err(VfsError::Io);
-            };
-            if !entries.is_empty() || next >= end {
-                return Ok(emit(entries, sink));
+            let page = self.identity.directory_page(offset).await?;
+            if !page.entries.is_empty() || page.next >= page.end {
+                return Ok(emit(&page.entries, sink));
             }
-            offset = next;
+            offset = page.next;
         }
     }
 

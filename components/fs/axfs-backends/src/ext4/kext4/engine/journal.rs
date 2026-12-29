@@ -64,23 +64,32 @@ impl Engine {
         checkpoint: bool,
     ) -> Result<()> {
         while let Some(commit) = self.elect(target, checkpoint).await? {
-            // Transfer ownership before the next await. A cancelled waiter
-            // cannot strand the log or block the detached-ticket queue.
-            let engine = self.clone();
-            self.publisher.enqueue(Box::new(move || {
-                let result = super::super::wait(async {
-                    engine
-                        .commit(&commit)
-                        .await
-                        .map_err(super::super::vfs_error)
-                });
-                if let Err(error) = result {
-                    engine.abort_journal();
-                    log::error!("kext4 journal publication failed: {error}");
-                }
-            }));
+            self.publish(commit).await?;
         }
         Ok(())
+    }
+
+    // Once elected, the owner must either finish or hand the entire
+    // publication to a worker before yielding to the caller. A ready device
+    // needs neither a context switch nor a second completion notification.
+    async fn publish(self: &Arc<Self>, commit: Commit) -> Result<()> {
+        let engine = self.clone();
+        let mut work = Box::pin(async move { engine.commit(&commit).await });
+        match poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await {
+            Poll::Ready(result) => result.inspect_err(|_| self.abort_journal()),
+            Poll::Pending => {
+                let engine = self.clone();
+                self.publisher.enqueue(Box::new(move || {
+                    let result =
+                        super::super::wait(async { work.await.map_err(super::super::vfs_error) });
+                    if let Err(error) = result {
+                        engine.abort_journal();
+                        log::error!("kext4 journal publication failed: {error}");
+                    }
+                }));
+                Ok(())
+            }
+        }
     }
 
     async fn elect(&self, target: u64, checkpoint: bool) -> Result<Option<Commit>> {

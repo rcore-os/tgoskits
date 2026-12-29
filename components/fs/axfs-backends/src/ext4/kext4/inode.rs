@@ -244,8 +244,11 @@ impl RegularFileOps for Inode {
                 ino: self.number(),
                 size,
             })
-            .await
-            .map(|_| ())
+            .await?;
+            self.identity
+                .size_hint
+                .store(size, core::sync::atomic::Ordering::Relaxed);
+            Ok(())
         })
     }
 }

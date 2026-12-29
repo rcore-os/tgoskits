@@ -1,11 +1,11 @@
-//! Owned page-cache snapshots. The first write in a round accounts for
+//! Owned page-cache snapshots. The first transaction in a round accounts for
 //! inode times. Subsequent initialized runs can bypass a metadata transaction
 //! while the inode layout and the journal both permit a home write.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ::kext4::{Operation, Output, io::IoOperation};
+use ::kext4::{Operation, Output, UnwrittenRun, io::IoOperation};
 use axfs_ng_vfs::{FileWriteback, VfsError, VfsFuture, VfsResult};
 
 use super::{
@@ -16,6 +16,12 @@ use super::{
 pub(in super::super) struct Writeback {
     file: Arc<Identity>,
     started: bool,
+}
+
+enum Destination {
+    Overwrite(u64),
+    Extend(UnwrittenRun, u32),
+    Transaction,
 }
 
 // Barriers apply to the volume. Count *completed* writes at mount scope
@@ -32,19 +38,7 @@ impl FileWriteback for Writeback {
     }
 
     fn write_async(&mut self, offset: u64, bytes: Vec<u8>) -> VfsFuture<'_, ()> {
-        Box::pin(async move {
-            if bytes.len() <= MAX_TRANSFER {
-                return self.submit(offset, bytes).await;
-            }
-            let mut position = offset;
-            for chunk in bytes.chunks(MAX_TRANSFER) {
-                self.submit(position, chunk.to_vec()).await?;
-                position = position
-                    .checked_add(chunk.len() as u64)
-                    .ok_or(VfsError::ValueOverflow)?;
-            }
-            Ok(())
-        })
+        Box::pin(self.submit(offset, bytes))
     }
 }
 
@@ -58,59 +52,133 @@ impl Writeback {
 
     async fn submit(&mut self, offset: u64, data: Vec<u8>) -> VfsResult<()> {
         let file = self.file.clone();
-        let engine = &file.fs.engine;
+        let engine = &self.file.fs.engine;
         let mount = engine.admit()?;
         let layout = file.writes.exclusive().await?;
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(VfsError::ValueOverflow)?;
-        if self.started
-            && engine.core.superblock().features().has_journal()
-            && let Some(block) = file.initialized_blocks(offset, end).await?
-            && engine.can_overwrite(block, data.len())
-        {
-            // Once a device can see the bytes, cancellation must not release
-            // the layout to a truncate, a hole punch or a newer writeback.
-            return Ticket::new(&self.file.fs.engine.cleanup, move |publishing| {
-                Box::pin(async move {
-                    let _holds = (mount, layout);
-                    let engine = &file.fs.engine;
-                    engine.volume.check_lease()?;
-                    publishing.store(true, Ordering::Release);
-                    let op = IoOperation::Write { block, data };
-                    engine.volume.transfer(engine.core.block_size(), op).await?;
-                    engine.data.completed.fetch_add(1, Ordering::Release);
-                    Ok(())
-                })
+        let destination = self.destination(offset, end).await?;
+        // A single ticket owns all device chunks and the final metadata
+        // transition. Cancellation cannot recycle submitted blocks early.
+        Ticket::new(&engine.cleanup, move |publishing| {
+            Box::pin(async move {
+                let _holds = (mount, layout);
+                let engine = &file.fs.engine;
+                engine.check_live()?;
+                match destination {
+                    Destination::Transaction => {
+                        engine
+                            .write_transaction(file.ino, offset, data, &publishing)
+                            .await?;
+                    }
+                    Destination::Overwrite(block) => {
+                        publishing.store(true, Ordering::Release);
+                        engine
+                            .volume
+                            .write_blocks(engine.core.block_size(), block, data)
+                            .await?;
+                        engine.data.completed.fetch_add(1, Ordering::Release);
+                    }
+                    Destination::Extend(run, blocks) => {
+                        publishing.store(true, Ordering::Release);
+                        let size = engine.core.block_size();
+                        engine
+                            .volume
+                            .write_blocks(size, run.physical(), data)
+                            .await?;
+                        let op = Operation::CompleteExtension { run, blocks };
+                        engine
+                            .write_exact(op, &publishing, blocks as usize * size)
+                            .await?;
+                    }
+                }
+                file.size_hint.fetch_max(end, Ordering::Relaxed);
+                Ok(())
             })
-            .await;
-        }
-
-        let len = data.len();
-        let op = Operation::Write {
-            ino: file.ino,
-            offset,
-            data,
-        };
-        let output = self
-            .file
-            .fs
-            .engine
-            .start(Some(op), Some(mount), None, Some((file, layout, false)))
-            .await?;
-        if output != Output::Written(len) {
-            return Err(VfsError::Io);
-        }
+        })
+        .await?;
         self.started = true;
         Ok(())
+    }
+
+    async fn destination(&self, offset: u64, end: u64) -> VfsResult<Destination> {
+        let engine = &self.file.fs.engine;
+        engine.check_live()?;
+        let bs = engine.core.block_size() as u64;
+        if self.file.fs.readonly
+            || !engine.core.superblock().features().has_journal()
+            || end == offset
+            || !offset.is_multiple_of(bs)
+            || !end.is_multiple_of(bs)
+        {
+            return Ok(Destination::Transaction);
+        }
+        let hint = self.file.size_hint.load(Ordering::Relaxed);
+        let blocks = (end - offset) / bs;
+        if offset == hint {
+            let op = Operation::PrepareExtension {
+                ino: self.file.ino,
+                offset,
+            };
+            if let (Output::Extension(Some(run)), _) = engine.query(&op).await?
+                && let Ok(count) = u32::try_from(blocks)
+                && engine.journal.state.lock().wb.can_initialize(&run, count)
+            {
+                return Ok(Destination::Extend(run, count));
+            }
+        } else if self.started
+            && end <= hint
+            && let Some(block) = self.file.initialized_blocks(offset, end).await?
+            && engine.journal.state.lock().wb.can_overwrite(block, blocks)
+        {
+            return Ok(Destination::Overwrite(block));
+        }
+        Ok(Destination::Transaction)
     }
 }
 
 impl Engine {
-    fn can_overwrite(&self, block: u64, bytes: usize) -> bool {
-        let blocks = bytes / self.core.block_size();
-        let state = self.journal.state.lock();
-        !self.aborted.load(Ordering::Acquire) && state.wb.can_overwrite(block, blocks as u64)
+    async fn write_transaction(
+        self: &Arc<Self>,
+        ino: u32,
+        mut offset: u64,
+        data: Vec<u8>,
+        publishing: &AtomicBool,
+    ) -> VfsResult<()> {
+        if data.len() <= MAX_TRANSFER {
+            let len = data.len();
+            return self
+                .write_exact(Operation::Write { ino, offset, data }, publishing, len)
+                .await;
+        }
+        for bytes in data.chunks(MAX_TRANSFER) {
+            let op = Operation::Write {
+                ino,
+                offset,
+                data: bytes.to_vec(),
+            };
+            self.write_exact(op, publishing, bytes.len()).await?;
+            offset += bytes.len() as u64;
+        }
+        Ok(())
+    }
+
+    async fn write_exact(
+        self: &Arc<Self>,
+        op: Operation,
+        publishing: &AtomicBool,
+        len: usize,
+    ) -> VfsResult<()> {
+        let (out, _) = self
+            .run_request(Some(&op), publishing, None)
+            .await
+            .map_err(vfs_error)?;
+        if out == Output::Written(len) {
+            Ok(())
+        } else {
+            Err(VfsError::Io)
+        }
     }
 }
 
