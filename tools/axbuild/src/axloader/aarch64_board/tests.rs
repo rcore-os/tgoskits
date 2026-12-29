@@ -31,12 +31,13 @@ fn session_manifest_is_compact_and_pinned_in_bootargs() {
          axloader.seed=secret -- console=other",
     )
     .unwrap();
-    assert!(!manifest.json.bytes().any(|b| b.is_ascii_whitespace()));
+    assert!(!manifest.json.contains(['\r', '\n']));
     assert_eq!(manifest.sha256, sha256_hex(manifest.json.as_bytes()));
     assert_eq!(manifest.kernel_size, kernel.len() as u64);
     assert_eq!(manifest.kernel_sha256, sha256_hex(kernel));
 
     let decoded: DeviceBootJob = serde_json::from_str(&manifest.json).unwrap();
+    assert_eq!(manifest.json, serde_json::to_string(&decoded).unwrap());
     assert_eq!(decoded.boot_id, run_id);
     assert_eq!(decoded.kernel.size, manifest.kernel_size);
     assert_eq!(decoded.kernel.sha256, manifest.kernel_sha256);

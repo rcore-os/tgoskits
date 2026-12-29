@@ -396,6 +396,8 @@ args = [
 cmdline = "root=/dev/vda ro rootfstype=ext4 axloader.file=/etc/hostname"
 uefi = false
 to_bin = true
+fail_regex = ["panic"]
+timeout = 180
 "#,
         )
         .unwrap();
