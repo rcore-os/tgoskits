@@ -569,6 +569,9 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             }
         };
         let group_owners = assign_affinity_domains(&group_irq_sets, &active_cpus);
+        info!(
+            "network queue assignment: active CPUs {active_cpus:?}, group owners {group_owners:?}"
+        );
         let mut groups_by_cpu = (0..topology_len)
             .map(|_| Vec::new())
             .collect::<Vec<Vec<QueueGroupExecutor>>>();

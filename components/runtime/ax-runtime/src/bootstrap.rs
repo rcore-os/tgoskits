@@ -336,12 +336,6 @@ fn initialize_services(root: crate::RootPolicy, archive: Option<ax_plat::boot::I
 
     #[cfg(feature = "input")]
     crate::devices::init_input();
-
-    #[cfg(feature = "net")]
-    crate::devices::init_net();
-
-    #[cfg(feature = "vsock")]
-    crate::devices::init_vsock();
 }
 
 #[cfg(feature = "drivers")]
@@ -383,6 +377,14 @@ fn complete_boot(cpu_id: usize) {
 
     #[cfg(any(feature = "ipi", feature = "wake-ipi"))]
     ax_irq::ipi::wait_for_all_cpus_ready();
+
+    // Queue affinity and protocol sharding use the online scheduler set.
+    // All secondary CPUs must be able to handle IRQs and remote wakes first.
+    #[cfg(feature = "net")]
+    crate::devices::init_net();
+
+    #[cfg(feature = "vsock")]
+    crate::devices::init_vsock();
 
     #[cfg(all(feature = "smp", feature = "ipi"))]
     crate::fs::online_smp();
