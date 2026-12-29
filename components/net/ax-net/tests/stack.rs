@@ -167,7 +167,10 @@ fn tcp_retransmits_lost_handshake_and_tail_then_completes_half_close() {
     assert_eq!(s.send_packet(client, &packet, LOCAL, None).unwrap(), 2048);
     drop(packet);
     let first = s.pop_packet().unwrap();
-    let _lost = s.pop_packet().unwrap();
+    let lost = s.pop_packet().unwrap();
+    // The push boundary belongs to the tail of the write, even when lost.
+    assert_eq!(first[33], 0x10);
+    assert_eq!(lost[33], 0x18);
     s.ingress(&first).unwrap();
     loopback(&mut s);
     assert!(Arc::strong_count(&chunk) > 1);
