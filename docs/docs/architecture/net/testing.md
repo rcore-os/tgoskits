@@ -17,13 +17,14 @@ sidebar_label: "测试与限制"
 
 ### 1.2 Starry 系统测试
 
-执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下六个程序各自的执行结果。
+执行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system`，核对 `tests/system/starry/qemu/standard/system/linux-net` 下七个程序各自的执行结果。
 
 | 程序 | 观察内容 |
 | --- | --- |
 | `linux-socket` | Linux v7.1 的协议族、套接字类型与协议号组合 |
 | `linux-connect-zero` | Linux v7.1 的零地址连接行为 |
 | `linux-reuseaddr-conflict` | Linux v7.1 的地址复用冲突判定 |
+| `linux-netns-cookie` | Linux v7.1 的网络空间标识非零且彼此不同 |
 | `host-network` | 独立网络空间、流连接与本地凭据 |
 | `link-control` | TAP 生命周期、RTM_GETLINK 和 RTM_GETADDR 多段响应、AF_PACKET 权限与 ARP 回包 |
 | `uring-network` | 提供缓冲区及注册缓冲区环的接收行为 |
@@ -32,7 +33,7 @@ sidebar_label: "测试与限制"
 
 ## 2. 上游来源与适配范围
 
-三个上游程序取自 [Linux v7.1 的网络自测目录](https://github.com/torvalds/linux/tree/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/tools/testing/selftests/net)。保留 `socket.c`、`sk_connect_zero_addr.c` 和 `reuseaddr_conflict.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供其中两份程序用到的 GNU 错误报告接口。`socket.c` 只依赖测试框架的 `ARRAY_SIZE`，其本地头还适配 musl 的 `strerror_r`，并按 v7.1 的 `include/linux/socket.h` 把旧交叉工具链里的 `AF_MAX` 从 45 更新为 46。45 已分配给 MCTP，不能用来验证未定义协议族。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。另三个程序是仓库内的端到端测试。
+四个上游程序取自 [Linux v7.1 的网络自测目录](https://github.com/torvalds/linux/tree/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/tools/testing/selftests/net)。保留 `socket.c`、`sk_connect_zero_addr.c`、`reuseaddr_conflict.c` 和 `so_netns_cookie.c` 原文，构建时通过本地 `include/error.h` 为 musl 提供其中两份程序用到的 GNU 错误报告接口。`socket.c` 只依赖测试框架的 `ARRAY_SIZE`，其本地头还适配 musl 的 `strerror_r`，并按 v7.1 的 `include/linux/socket.h` 把旧交叉工具链里的 `AF_MAX` 从 45 更新为 46。45 已分配给 MCTP，不能用来验证未定义协议族。更新版本时应同时更新 CMake 中的来源和本页，并逐文件比对。另三个程序是仓库内的端到端测试。
 
 要单独诊断一个程序，可以运行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/uring-network`，将最后一段替换为表中程序名即可。系统调用的常见错误路径还由现有 `ltp-syscalls` 批次验证。Linux 网络自测中需要 veth、转发、BPF 或特定网卡的脚本具有额外前提，不能把这一小组程序的结果推广到整个上游套件。
 
@@ -47,4 +48,6 @@ sidebar_label: "测试与限制"
 | `rx_checksum_passed` 和 `rx_checksum_failed` | 描述符报告的校验状态，未知状态另计 |
 | `tx_checksum` 和 `tx_tso` | 驱动接受的卸载请求数量，线上分段仍需接收端确认 |
 
-默认共享启动只使用一核。验证跨核分布时使用多核构建并记录实际启动核数。Wi-Fi 验收使用 `cargo xtask starry test board --board aka-00-sg2002 --test-case wifi-network-smoke`，由运行环境注入所需凭据。缺少凭据时记录跳过。
+默认共享启动只使用一核。单独验证跨核分布时，把 `tests/system/starry/board/orangepi-5-plus/build-aarch64-unknown-none-softfloat.toml` 复制到同级的 `native-network-smoke/` 子目录，设置 `max_cpu_num = 8` 和 `log = "Info"`。避免覆盖已有的本地配置。只跑这项板测，并核对启动日志的 `network queue assignment` 和调试文件中的实际 CPU 编号。跑完移除本次创建的副本，恢复共享启动。
+
+Wi-Fi 验收使用 `cargo xtask starry test board --board aka-00-sg2002 --test-case wifi-network-smoke`，由运行环境注入所需凭据。缺少凭据时记录跳过。

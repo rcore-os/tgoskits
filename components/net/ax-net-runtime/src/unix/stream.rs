@@ -322,6 +322,7 @@ impl Bind {
         local_addr: UnixSocketAddr,
         credentials: UnixCredentials,
         client_receive_credentials: Arc<AtomicBool>,
+        network: super::NetworkScope,
     ) -> NetResult<(Endpoint, Arc<PollSet>)> {
         if !self.listening.load(Ordering::Acquire) {
             return Err(NetError::ConnectionRefused);
@@ -338,6 +339,7 @@ impl Bind {
         server_chan.peer_credentials = credentials.clone();
         self.conn_tx
             .try_send(ConnRequest {
+                network,
                 endpoint: server_chan,
                 addr: local_addr,
                 credentials,
@@ -351,6 +353,7 @@ impl Bind {
 }
 
 struct ConnRequest {
+    network: super::NetworkScope,
     /// Server-side channel half created for accept().
     endpoint: Endpoint,
     /// Client address reported to accept().
@@ -363,6 +366,7 @@ struct ConnRequest {
 
 /// Stream transport for Unix domain sockets.
 pub struct StreamTransport {
+    pub(super) network: super::NetworkScope,
     /// Connected endpoint, if this endpoint is connected or accepted.
     endpoint: RawSpinLock<Option<Endpoint>>,
     /// Listener receive queue installed by bind/listen.
@@ -390,6 +394,7 @@ impl StreamTransport {
         receive_credentials: Arc<AtomicBool>,
     ) -> Self {
         StreamTransport {
+            network: super::NetworkScope::default(),
             endpoint: RawSpinLock::new_initialized(endpoint),
             conn_rx: RawSpinLock::new_initialized(None),
             listening: Arc::new(AtomicBool::new(false)),
@@ -519,6 +524,7 @@ impl TransportOps for StreamTransport {
                 local_addr.clone(),
                 self.credentials.clone(),
                 self.receive_credentials.clone(),
+                self.network.clone(),
             )?
         };
         *guard = Some(endpoint);
@@ -535,19 +541,15 @@ impl TransportOps for StreamTransport {
             return Err(NetError::InvalidInput);
         };
         match rx.try_recv() {
-            Ok(ConnRequest {
-                endpoint,
-                addr: peer_addr,
-                credentials,
-                receive_credentials,
-            }) => Ok((
-                Transport::Stream(StreamTransport::new_endpoint(
-                    Some(endpoint),
-                    credentials,
-                    receive_credentials,
-                )),
-                peer_addr,
-            )),
+            Ok(req) => {
+                let mut transport = StreamTransport::new_endpoint(
+                    Some(req.endpoint),
+                    req.credentials,
+                    req.receive_credentials,
+                );
+                transport.network = req.network;
+                Ok((Transport::Stream(transport), req.addr))
+            }
             Err(async_channel::TryRecvError::Empty) => Err(NetError::WouldBlock),
             Err(async_channel::TryRecvError::Closed) => Err(NetError::ConnectionReset),
         }

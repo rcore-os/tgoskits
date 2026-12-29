@@ -189,7 +189,21 @@ impl AbstractSocketKind {
     const COUNT: usize = Self::SeqPacket as usize + 1;
 }
 
-type AbstractBindMap = HashMap<Arc<[u8]>, BindSlot>;
+/// An opaque reference to the host network namespace. A queued connection
+/// keeps the connecting namespace alive until accept or request teardown.
+#[derive(Clone, Default)]
+struct NetworkScope(Option<Arc<dyn core::any::Any + Send + Sync>>);
+
+impl NetworkScope {
+    fn key(&self, name: &Arc<[u8]>) -> (usize, Arc<[u8]>) {
+        // The bound socket retains this allocation until after removing its
+        // entry, so its address cannot be reused while a name is published.
+        let id = self.0.as_ref().map_or(0, |owner| Arc::as_ptr(owner).addr());
+        (id, name.clone())
+    }
+}
+
+type AbstractBindMap = HashMap<(usize, Arc<[u8]>), BindSlot>;
 
 // Unlike filesystem paths, each abstract name can be bound once per socket kind.
 static ABSTRACT_BINDS: LazyLock<RawSpinLock<[AbstractBindMap; AbstractSocketKind::COUNT]>> =
@@ -197,6 +211,7 @@ static ABSTRACT_BINDS: LazyLock<RawSpinLock<[AbstractBindMap; AbstractSocketKind
 
 /// Resolves an existing bind slot and runs `f` with it.
 fn with_slot<R>(
+    network: &NetworkScope,
     addr: &UnixSocketAddr,
     kind: AbstractSocketKind,
     f: impl FnOnce(&BindSlot) -> NetResult<R>,
@@ -206,7 +221,7 @@ fn with_slot<R>(
         UnixSocketAddr::Abstract(name) => {
             let binds = ABSTRACT_BINDS.lock();
             let slot = binds[kind as usize]
-                .get(name)
+                .get(&network.key(name))
                 .ok_or(NetError::ConnectionRefused)?;
             f(slot)
         }
@@ -219,6 +234,7 @@ fn with_slot<R>(
 
 /// Publishes the abstract slot only after the transport has bound successfully.
 fn bind_with_slot(
+    network: &NetworkScope,
     addr: &UnixSocketAddr,
     kind: AbstractSocketKind,
     f: impl FnOnce(&BindSlot) -> NetResult,
@@ -227,7 +243,7 @@ fn bind_with_slot(
         UnixSocketAddr::Unnamed => Err(NetError::InvalidInput),
         UnixSocketAddr::Abstract(name) => {
             let mut binds = ABSTRACT_BINDS.lock();
-            let Entry::Vacant(entry) = binds[kind as usize].entry(name.clone()) else {
+            let Entry::Vacant(entry) = binds[kind as usize].entry(network.key(name)) else {
                 return Err(NetError::AddrInUse);
             };
             let slot = BindSlot::default();
@@ -258,6 +274,38 @@ pub struct UnixSocket {
     owns_bind: AtomicBool,
 }
 impl UnixSocket {
+    /// Attaches an OS network namespace before the socket is published.
+    /// Accepted sockets already carry the connecting endpoint's scope.
+    /// Returns an error for a mismatched host type or an already published
+    /// binding. Changing the key of a live abstract binding would leak it.
+    pub fn network_or_init<T: core::any::Any + Send + Sync>(
+        &mut self,
+        owner: Arc<T>,
+    ) -> NetResult<Arc<T>> {
+        if *self.owns_bind.get_mut() {
+            return Err(NetError::InvalidInput);
+        }
+        let scope = match &mut self.transport {
+            Transport::Stream(stream) => &mut stream.network,
+            Transport::Dgram(dgram) => &mut dgram.network,
+        };
+        if let Some(existing) = &scope.0 {
+            return existing
+                .clone()
+                .downcast::<T>()
+                .map_err(|_| NetError::InvalidInput);
+        }
+        scope.0 = Some(owner.clone());
+        Ok(owner)
+    }
+
+    fn network(&self) -> &NetworkScope {
+        match &self.transport {
+            Transport::Stream(stream) => &stream.network,
+            Transport::Dgram(dgram) => &dgram.network,
+        }
+    }
+
     /// Create a new Unix socket with the given transport.
     pub fn new(transport: impl Into<Transport>) -> Self {
         Self {
@@ -300,9 +348,12 @@ impl SocketOps for UnixSocket {
         let local_addr = local_addr.into_unix()?;
         let mut guard = self.local_addr.lock();
         if matches!(&*guard, UnixSocketAddr::Unnamed) {
-            bind_with_slot(&local_addr, self.transport.abstract_socket_kind(), |slot| {
-                self.transport.bind(slot, &local_addr)
-            })?;
+            bind_with_slot(
+                self.network(),
+                &local_addr,
+                self.transport.abstract_socket_kind(),
+                |slot| self.transport.bind(slot, &local_addr),
+            )?;
             *guard = local_addr;
             self.owns_bind.store(true, Ordering::Release);
         } else {
@@ -320,6 +371,7 @@ impl SocketOps for UnixSocket {
                 return Err(NetError::InvalidInput);
             }
             let accept_poll = with_slot(
+                self.network(),
                 &remote_addr,
                 self.transport.abstract_socket_kind(),
                 |slot| self.transport.connect(slot, &local_addr),
@@ -411,13 +463,14 @@ impl Drop for UnixSocket {
         if !self.owns_bind.load(Ordering::Acquire) {
             return;
         }
-        let UnixSocketAddr::Abstract(name) = self.local_addr.get_mut() else {
+        let UnixSocketAddr::Abstract(name) = self.local_addr.get_mut().clone() else {
             // Pathname socket nodes persist after close and are removed only by
             // an explicit filesystem unlink, matching Linux.
             return;
         };
         let kind = self.transport.abstract_socket_kind();
-        let removed = ABSTRACT_BINDS.lock()[kind as usize].remove(name);
+        let key = self.network().key(&name);
+        let removed = ABSTRACT_BINDS.lock()[kind as usize].remove(&key);
         drop(removed);
     }
 }

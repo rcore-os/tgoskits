@@ -308,6 +308,10 @@ static NETLINK_SOCKETS: LazyLock<Mutex<Vec<Weak<NetlinkSocket>>>> =
 static NEXT_AUTOBIND_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
 
 impl NetlinkSocket {
+    pub(crate) fn network(&self) -> &NetNamespaceView {
+        &self.network
+    }
+
     pub fn new(protocol: u32, socket_type: u32) -> Arc<Self> {
         Arc::new(Self {
             inode: allocate_socket_inode(),

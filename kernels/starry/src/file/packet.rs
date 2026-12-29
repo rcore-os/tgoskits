@@ -119,6 +119,10 @@ pub struct PacketSocket {
 }
 
 impl PacketSocket {
+    pub(crate) fn network(&self) -> &NetNamespaceView {
+        &self.network
+    }
+
     pub fn new(network: NetNamespaceView, protocol: u16, raw: bool) -> StarryResult<Self> {
         let state = Arc::new(RawSpinLock::new(PacketSocketState {
             bound: SockAddrLl {

@@ -79,10 +79,20 @@ impl Socket {
     }
 
     pub(crate) fn in_network(
-        inner: SocketInner,
+        mut inner: SocketInner,
         ip_domain: u32,
         network: NetNamespaceView,
     ) -> Self {
+        // A pathname Unix connection may cross network namespaces. The
+        // connecting socket created both endpoints before accept ran.
+        let network = match &mut inner {
+            SocketInner::Unix(socket) => NetNamespaceView::new(
+                socket
+                    .network_or_init(network.into_ref())
+                    .expect("unpublished Unix socket must use the Starry network owner"),
+            ),
+            _ => network,
+        };
         Self {
             network,
             inner,

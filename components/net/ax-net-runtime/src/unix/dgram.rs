@@ -88,6 +88,7 @@ impl Bind {
 
 /// Server-side halves handed to a seqpacket listener's `accept`.
 struct SeqConnRequest {
+    network: super::NetworkScope,
     /// Receiver + poll set the accepted socket reads incoming packets from.
     data_rx: PacketRx,
     /// Channel the accepted socket sends packets to the client through.
@@ -124,6 +125,7 @@ impl SeqBind {
         credentials: UnixCredentials,
         client_receive_timestamp: Arc<AtomicBool>,
         client_receive_credentials: Arc<AtomicBool>,
+        network: super::NetworkScope,
     ) -> NetResult<(PacketRx, Channel, Arc<PollSet>)> {
         if !self.listening.load(Ordering::Acquire) {
             return Err(NetError::ConnectionRefused);
@@ -138,6 +140,7 @@ impl SeqBind {
         ));
         self.conn_tx
             .try_send(SeqConnRequest {
+                network,
                 data_rx: (rx2, poll2.clone()),
                 connected: Channel {
                     data_tx: tx1,
@@ -168,6 +171,7 @@ impl SeqBind {
 
 /// Datagram transport for Unix domain sockets.
 pub struct DgramTransport {
+    pub(super) network: super::NetworkScope,
     /// Receiver installed when the socket is bound or paired.
     data_rx: RawSpinLock<Option<(async_channel::Receiver<Packet>, Arc<PollSet>)>>,
     /// Direct peer channel for connected datagram sockets.
@@ -226,6 +230,7 @@ impl DgramTransport {
 
     fn new_typed(credentials: UnixCredentials, socket_type: i32) -> Self {
         DgramTransport {
+            network: super::NetworkScope::default(),
             data_rx: RawSpinLock::new_initialized(None),
             connected: RawSpinRwLock::new_initialized(None),
             local_addr: RawSpinRwLock::new_initialized(UnixSocketAddr::Unnamed),
@@ -250,6 +255,7 @@ impl DgramTransport {
         receive_credentials: Arc<AtomicBool>,
     ) -> Self {
         DgramTransport {
+            network: super::NetworkScope::default(),
             data_rx: RawSpinLock::new_initialized(Some(data_rx)),
             connected: RawSpinRwLock::new_initialized(Some(connected)),
             local_addr: RawSpinRwLock::new_initialized(UnixSocketAddr::Unnamed),
@@ -445,6 +451,7 @@ impl TransportOps for DgramTransport {
                     self.credentials.clone(),
                     self.receive_timestamp.clone(),
                     self.receive_credentials.clone(),
+                    self.network.clone(),
                 )?
             };
             *self.data_rx.lock() = Some(client_rx);
@@ -486,7 +493,7 @@ impl TransportOps for DgramTransport {
         };
         match rx.try_recv() {
             Ok(req) => {
-                let transport = DgramTransport::new_connected(
+                let mut transport = DgramTransport::new_connected(
                     req.data_rx,
                     req.connected,
                     req.credentials,
@@ -494,6 +501,7 @@ impl TransportOps for DgramTransport {
                     req.receive_timestamp,
                     req.receive_credentials,
                 );
+                transport.network = req.network;
                 Ok((Transport::Dgram(transport), req.addr))
             }
             Err(TryRecvError::Empty) => Err(NetError::WouldBlock),
@@ -531,7 +539,7 @@ impl TransportOps for DgramTransport {
         let target = options.to.as_ref().filter(|_| !self.is_seqpacket);
         let wake_poll = if let Some(addr) = target {
             let addr = addr.clone().into_unix()?;
-            with_slot(&addr, AbstractSocketKind::Datagram, |slot| {
+            with_slot(&self.network, &addr, AbstractSocketKind::Datagram, |slot| {
                 if let Some(bind) = slot.dgram.lock().as_ref() {
                     if let Some(credentials) = sender_credentials.and_then(|sender| {
                         sender.for_peer(bind.receive_credentials.load(Ordering::Acquire))

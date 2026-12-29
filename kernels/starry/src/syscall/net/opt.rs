@@ -623,6 +623,25 @@ pub fn sys_getsockopt(
     if (level, optname)
         == (
             linux_raw_sys::net::SOL_SOCKET,
+            linux_raw_sys::net::SO_NETNS_COOKIE,
+        )
+    {
+        if optlen as usize != size_of::<u64>() {
+            return Err(StarryError::InvalidInput);
+        }
+        let network = match &socket_file {
+            SockOptSocket::Network(socket) => socket.network(),
+            SockOptSocket::Netlink(socket) => socket.network(),
+            SockOptSocket::Packet(socket) => socket.network(),
+        };
+        optval.write_slice(current, &network.cookie().to_ne_bytes())?;
+        optlen_ptr.write(current, optlen)?;
+        return Ok(0);
+    }
+
+    if (level, optname)
+        == (
+            linux_raw_sys::net::SOL_SOCKET,
             linux_raw_sys::net::SO_BROADCAST,
         )
     {

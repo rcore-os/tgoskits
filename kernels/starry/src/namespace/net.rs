@@ -69,6 +69,16 @@ impl NetNamespaceView {
         Self::new(task.as_thread().network_namespace())
     }
 
+    /// Linux reserves zero for an absent network cookie. Keep namespace
+    /// inode numbering independent from that ABI convention.
+    pub(crate) fn cookie(&self) -> u64 {
+        self.0.lock_irqsave().ns_id + 1
+    }
+
+    pub(crate) fn into_ref(self) -> NetNamespaceRef {
+        self.0
+    }
+
     pub(crate) fn same_namespace(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
