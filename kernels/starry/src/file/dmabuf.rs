@@ -465,7 +465,7 @@ mod rknpu_gem {
             Ok(Box::try_new(guard).map_err(|_| RknpuError::OutOfMemory)?)
         }
 
-        fn sync_cpu(&self, end: bool) -> Result<(), RknpuError> {
+        fn sync_cpu(&self, end: bool, _offset: usize, _len: usize) -> Result<(), RknpuError> {
             let _access = self
                 .alloc
                 .buffer

@@ -153,11 +153,11 @@ pub unsafe trait GemMapped: Any + Send + Sync {
     /// Reserves this already-mapped buffer for one device execution and returns
     /// a guard that retains the mapping and reservation until drop after stop.
     fn begin_access(&self) -> Result<Box<dyn Send + Sync>, RknpuError>;
-    /// Runs cache maintenance for whole-buffer CPU access. `end` is `true`
+    /// Runs cache maintenance for a checked byte range. `end` is `true`
     /// when CPU ownership ends and dirty CPU lines must be cleaned for the
     /// device, and `false` when CPU access resumes and the CPU must observe
     /// what the device wrote.
-    fn sync_cpu(&self, end: bool) -> Result<(), RknpuError>;
+    fn sync_cpu(&self, end: bool, offset: usize, len: usize) -> Result<(), RknpuError>;
 }
 
 /// Storage exported by a dma-buf owner. The same object describes its mmap
@@ -414,10 +414,10 @@ fn sync_buffer_range(
         return Err(RknpuError::InvalidParameter);
     }
     if args.flags & RKNPU_MEM_SYNC_TO_DEVICE != 0 {
-        mapping.sync_cpu(true)?;
+        mapping.sync_cpu(true, 0, info.size)?;
     }
     if args.flags & RKNPU_MEM_SYNC_FROM_DEVICE != 0 {
-        mapping.sync_cpu(false)?;
+        mapping.sync_cpu(false, 0, info.size)?;
     }
     Ok(())
 }
@@ -517,6 +517,8 @@ mod tests {
         unmaps: AtomicUsize,
         active_guards: AtomicUsize,
         begin_calls: AtomicUsize,
+        sync_offset: AtomicUsize,
+        sync_len: AtomicUsize,
         sync_to_device: AtomicUsize,
         sync_from_device: AtomicUsize,
         fail_begin: bool,
@@ -560,7 +562,9 @@ mod tests {
             Ok(Box::new(MockGuard(self.state.clone())))
         }
 
-        fn sync_cpu(&self, end: bool) -> Result<(), RknpuError> {
+        fn sync_cpu(&self, end: bool, offset: usize, len: usize) -> Result<(), RknpuError> {
+            self.state.sync_offset.store(offset, Ordering::Relaxed);
+            self.state.sync_len.store(len, Ordering::Relaxed);
             if end {
                 self.state.sync_to_device.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -602,6 +606,8 @@ mod tests {
             unmaps: AtomicUsize::new(0),
             active_guards: AtomicUsize::new(0),
             begin_calls: AtomicUsize::new(0),
+            sync_offset: AtomicUsize::new(0),
+            sync_len: AtomicUsize::new(0),
             sync_to_device: AtomicUsize::new(0),
             sync_from_device: AtomicUsize::new(0),
             fail_begin,
@@ -842,10 +848,18 @@ mod tests {
         assert_eq!(ok_state.sync_to_device.load(Ordering::Relaxed), 1);
         assert_eq!(ok_state.sync_from_device.load(Ordering::Relaxed), 0);
 
+        // A subrange may start at an interior object address plus an offset.
+        sync_args.obj_addr += 0x40;
+        sync_args.offset = 0x80;
         sync_args.flags = 1 << 1;
         assert_eq!(pool.sync(&mut sync_args), Ok(()));
         assert_eq!(ok_state.sync_from_device.load(Ordering::Relaxed), 1);
 
+        assert_eq!(ok_state.sync_offset.load(Ordering::Relaxed), 0xc0);
+        assert_eq!(ok_state.sync_len.load(Ordering::Relaxed), 0x1000);
+        sync_args.size = 0;
+        assert_eq!(pool.sync(&mut sync_args), Ok(()));
+        assert_eq!(ok_state.sync_len.load(Ordering::Relaxed), 0x2000 - 0xc0);
         sync_args.offset = 0x2000;
         assert_eq!(pool.sync(&mut sync_args), Err(RknpuError::InvalidParameter));
         sync_args.obj_addr = 0x9000_0000;
