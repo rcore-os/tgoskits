@@ -36,7 +36,7 @@ const ADVERTISE_1000FULL: u16 = 1 << 9;
 const LPA_1000HALF: u16 = 1 << 10;
 const LPA_1000FULL: u16 = 1 << 11;
 
-const LINK_POLL_ATTEMPTS: usize = 60;
+const LINK_POLL_ATTEMPTS: usize = 120;
 const LINK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Negotiated Ethernet link speed.
@@ -130,6 +130,16 @@ pub(crate) fn probe_and_resolve_link(
     }
 
     let snapshot = read_c22_regs(regs, phy_addr, csr_code, delay)?;
+    if !up {
+        log::info!(
+            "PHY {phy_addr} has no negotiated link: BMCR={:#06x} BMSR={:#06x} LPA={:#06x} \
+             STAT1000={:#06x}",
+            snapshot.bmcr,
+            snapshot.bmsr,
+            snapshot.lpa,
+            snapshot.stat1000
+        );
+    }
     let (speed, full_duplex) = resolve_c22_link(snapshot);
     Ok(LinkStatus {
         phy_addr,

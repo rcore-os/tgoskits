@@ -63,14 +63,36 @@ const EMMC_RESETS: [RstId; 5] = [
 const CLKGATE_CON09: u32 = 9;
 const CLKGATE_CON10: u32 = 10;
 const CLKGATE_CON13: u32 = 13;
+const CLKGATE_CON14: u32 = 14;
 const CLKGATE_CON15: u32 = 15;
+const CLKGATE_CON16: u32 = 16;
 const CLKGATE_CON17: u32 = 17;
+const CLKGATE_CON31: u32 = 31;
+const CLKGATE_CON32: u32 = 32;
 const CLKSEL_CON31: u32 = 31;
 const CLKSEL_CON33: u32 = 33;
 const CLKSEL_CON30: u32 = 30;
 const CLKSEL_CON32: u32 = 32;
+const GMAC_RX_TX_SHIFT: u32 = 0;
+const GMAC_RX_TX_MASK: u32 = 0x3 << GMAC_RX_TX_SHIFT;
+const GMAC_RX_TX_RGMII: u32 = 0 << GMAC_RX_TX_SHIFT;
+const GMAC_RX_TX_RMII: u32 = 1 << GMAC_RX_TX_SHIFT;
+const GMAC_CLK_SEL_SHIFT: u32 = 2;
+const GMAC_CLK_SEL_MASK: u32 = 0x1 << GMAC_CLK_SEL_SHIFT;
+const GMAC_CLK_SEL_2TOP: u32 = 0 << GMAC_CLK_SEL_SHIFT;
+const GMAC_CLK_SEL_CLKIN: u32 = 1 << GMAC_CLK_SEL_SHIFT;
 const GMAC_RGMII_SPEED_SHIFT: u32 = 4;
 const GMAC_RGMII_SPEED_MASK: u32 = 0x3 << GMAC_RGMII_SPEED_SHIFT;
+
+const DBCLK_GPIO: ClkId = ClkId::new(354);
+const PCLK_GPIO1: ClkId = ClkId::new(355);
+const DBCLK_GPIO1: ClkId = ClkId::new(356);
+const PCLK_GPIO2: ClkId = ClkId::new(357);
+const DBCLK_GPIO2: ClkId = ClkId::new(358);
+const PCLK_GPIO3: ClkId = ClkId::new(359);
+const DBCLK_GPIO3: ClkId = ClkId::new(360);
+const PCLK_GPIO4: ClkId = ClkId::new(361);
+const DBCLK_GPIO4: ClkId = ClkId::new(362);
 const GATE_ACLK_EMMC: u32 = bit(5);
 const GATE_HCLK_EMMC: u32 = bit(6);
 const GATE_BCLK_EMMC: u32 = bit(7);
@@ -280,7 +302,51 @@ impl Cru {
             return Ok(());
         }
         let gate = clock_gate(id).ok_or_else(|| ClockError::unsupported(id))?;
+        if let Some(parent) = parent_clock_gate(id) {
+            // Ensure shared parent bus/source gates are open without tracking
+            // disablement so sibling peripherals keep their clock running.
+            self.clrreg(clkgate_con(parent.register), parent.mask);
+        }
         self.clrreg(clkgate_con(gate.register), gate.mask);
+        Ok(())
+    }
+
+    /// Selects the parent mux for supported RK3568 GMAC clocks.
+    pub fn clk_set_parent(&mut self, id: ClkId, parent: ClkId) -> ClockResult<()> {
+        let (reg, mask, value) = match (id, parent) {
+            (SCLK_GMAC0, CLK_MAC0_2TOP) => (CLKSEL_CON31, GMAC_CLK_SEL_MASK, GMAC_CLK_SEL_2TOP),
+            (SCLK_GMAC1, CLK_MAC1_2TOP) => (CLKSEL_CON33, GMAC_CLK_SEL_MASK, GMAC_CLK_SEL_2TOP),
+            (SCLK_GMAC0_RX_TX, SCLK_GMAC0_RGMII_SPEED) => {
+                (CLKSEL_CON31, GMAC_RX_TX_MASK, GMAC_RX_TX_RGMII)
+            }
+            (SCLK_GMAC0_RX_TX, SCLK_GMAC0_RMII_SPEED) => {
+                (CLKSEL_CON31, GMAC_RX_TX_MASK, GMAC_RX_TX_RMII)
+            }
+            (SCLK_GMAC1_RX_TX, SCLK_GMAC1_RGMII_SPEED) => {
+                (CLKSEL_CON33, GMAC_RX_TX_MASK, GMAC_RX_TX_RGMII)
+            }
+            (SCLK_GMAC1_RX_TX, SCLK_GMAC1_RMII_SPEED) => {
+                (CLKSEL_CON33, GMAC_RX_TX_MASK, GMAC_RX_TX_RMII)
+            }
+            _ => return Err(ClockError::unsupported(id)),
+        };
+        self.update_bits(clksel_con(reg), mask, value);
+        Ok(())
+    }
+
+    /// Routes `SCLK_GMAC{0,1}` to the external `gmac{0,1}_clkin` pin or internal `clk_mac{0,1}_2top`.
+    pub fn set_gmac_external_clkin(&mut self, gmac_id: usize, external: bool) -> ClockResult<()> {
+        let reg = match gmac_id {
+            0 => CLKSEL_CON31,
+            1 => CLKSEL_CON33,
+            _ => return Err(ClockError::unsupported(ClkId::new(gmac_id as u64))),
+        };
+        let value = if external {
+            GMAC_CLK_SEL_CLKIN
+        } else {
+            GMAC_CLK_SEL_2TOP
+        };
+        self.update_bits(clksel_con(reg), GMAC_CLK_SEL_MASK, value);
         Ok(())
     }
 
@@ -457,7 +523,7 @@ impl Cru {
 
     fn update_bits(&mut self, offset: u32, mask: u32, value: u32) {
         let current = self.read(offset);
-        self.write(offset, (current & !mask) | (mask << 16) | value);
+        self.write(offset, (current & !mask) | (mask << 16) | (value & mask));
     }
 
     fn clrsetreg(&mut self, offset: u32, clr: u32, set: u32) {
@@ -502,6 +568,40 @@ impl ClockOp for Cru {
 
     fn clk_set_rate(&mut self, id: ClkId, rate_hz: u64) -> ClockResult<u64> {
         self.clk_set_rate(id, rate_hz)
+    }
+}
+
+const fn parent_clock_gate(id: ClkId) -> Option<ClockGate> {
+    match id {
+        ACLK_GMAC0 => Some(ClockGate {
+            register: CLKGATE_CON14,
+            mask: bit(8),
+        }),
+        PCLK_GMAC0 => Some(ClockGate {
+            register: CLKGATE_CON14,
+            mask: bit(10),
+        }),
+        CLK_MAC0_REFOUT => Some(ClockGate {
+            register: CLKGATE_CON15,
+            mask: bit(7),
+        }),
+        ACLK_GMAC1 => Some(ClockGate {
+            register: CLKGATE_CON16,
+            mask: bit(0),
+        }),
+        PCLK_GMAC1 => Some(ClockGate {
+            register: CLKGATE_CON16,
+            mask: bit(2),
+        }),
+        CLK_MAC1_REFOUT => Some(ClockGate {
+            register: CLKGATE_CON17,
+            mask: bit(5),
+        }),
+        DBCLK_GPIO1 | DBCLK_GPIO2 | DBCLK_GPIO3 | DBCLK_GPIO4 => Some(ClockGate {
+            register: CLKGATE_CON32,
+            mask: bit(11),
+        }),
+        _ => None,
     }
 }
 
@@ -606,6 +706,42 @@ const fn clock_gate(id: ClkId) -> Option<ClockGate> {
         CLK_MAC1_REFOUT => Some(ClockGate {
             register: CLKGATE_CON17,
             mask: bit(10),
+        }),
+        DBCLK_GPIO => Some(ClockGate {
+            register: CLKGATE_CON32,
+            mask: bit(11),
+        }),
+        PCLK_GPIO1 => Some(ClockGate {
+            register: CLKGATE_CON31,
+            mask: bit(2),
+        }),
+        DBCLK_GPIO1 => Some(ClockGate {
+            register: CLKGATE_CON31,
+            mask: bit(3),
+        }),
+        PCLK_GPIO2 => Some(ClockGate {
+            register: CLKGATE_CON31,
+            mask: bit(4),
+        }),
+        DBCLK_GPIO2 => Some(ClockGate {
+            register: CLKGATE_CON31,
+            mask: bit(5),
+        }),
+        PCLK_GPIO3 => Some(ClockGate {
+            register: CLKGATE_CON31,
+            mask: bit(6),
+        }),
+        DBCLK_GPIO3 => Some(ClockGate {
+            register: CLKGATE_CON31,
+            mask: bit(7),
+        }),
+        PCLK_GPIO4 => Some(ClockGate {
+            register: CLKGATE_CON31,
+            mask: bit(8),
+        }),
+        DBCLK_GPIO4 => Some(ClockGate {
+            register: CLKGATE_CON31,
+            mask: bit(9),
         }),
         _ => None,
     }
@@ -769,5 +905,50 @@ mod tests {
         cru.write(clksel_con(CLKSEL_CON32), (1 << 4) | 1);
         assert_eq!(cru.clk_get_rate(ACLK_GMAC1).unwrap(), 200 * MHZ);
         assert_eq!(cru.clk_get_rate(PCLK_GMAC1).unwrap(), 100 * MHZ);
+    }
+
+    #[test]
+    fn gmac_parent_routing_and_shared_parent_gates_work() {
+        let mut regs = [0xffff_u32; 0x600 / core::mem::size_of::<u32>()];
+        let base = regs.as_mut_ptr() as usize;
+        let mut cru = Cru {
+            base,
+            reset: ResetRockchip::new(base + SOFTRST_CON_OFFSET as usize, 512),
+        };
+
+        cru.clk_enable(ACLK_GMAC0).unwrap();
+        cru.clk_enable(PCLK_GMAC0).unwrap();
+        cru.clk_enable(CLK_MAC0_REFOUT).unwrap();
+        assert_eq!(cru.read(clkgate_con(CLKGATE_CON14)) & (bit(8) | bit(10)), 0);
+        assert_eq!(cru.read(clkgate_con(CLKGATE_CON15)) & bit(7), 0);
+
+        cru.clk_enable(ACLK_GMAC1).unwrap();
+        cru.clk_enable(PCLK_GMAC1).unwrap();
+        cru.clk_enable(DBCLK_GPIO2).unwrap();
+        cru.clk_enable(PCLK_GPIO2).unwrap();
+        assert_eq!(cru.read(clkgate_con(CLKGATE_CON16)) & (bit(0) | bit(2)), 0);
+        assert_eq!(cru.read(clkgate_con(CLKGATE_CON31)) & (bit(4) | bit(5)), 0);
+        assert_eq!(cru.read(clkgate_con(CLKGATE_CON32)) & bit(11), 0);
+
+        cru.clk_set_parent(SCLK_GMAC0_RX_TX, SCLK_GMAC0_RGMII_SPEED)
+            .unwrap();
+        cru.set_gmac_external_clkin(0, true).unwrap();
+        assert_eq!(cru.read(clksel_con(CLKSEL_CON31)) & GMAC_RX_TX_MASK, 0);
+        assert_eq!(
+            cru.read(clksel_con(CLKSEL_CON31)) & GMAC_CLK_SEL_MASK,
+            GMAC_CLK_SEL_CLKIN
+        );
+
+        cru.clk_set_parent(SCLK_GMAC1_RX_TX, SCLK_GMAC1_RMII_SPEED)
+            .unwrap();
+        cru.clk_set_parent(SCLK_GMAC1, CLK_MAC1_2TOP).unwrap();
+        assert_eq!(
+            cru.read(clksel_con(CLKSEL_CON33)) & GMAC_RX_TX_MASK,
+            GMAC_RX_TX_RMII
+        );
+        assert_eq!(cru.read(clksel_con(CLKSEL_CON33)) & GMAC_CLK_SEL_MASK, 0);
+
+        cru.clk_disable(PCLK_GMAC0).unwrap();
+        assert_eq!(cru.read(clkgate_con(CLKGATE_CON14)) & bit(10), 0);
     }
 }

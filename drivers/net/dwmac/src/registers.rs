@@ -394,16 +394,39 @@ impl Registers {
 
     pub(crate) fn soft_reset(&self, delay: fn(Duration)) -> Result<(), Error> {
         self.stop_dma_and_mask();
-        self.write(DMA_BUS_MODE, DMA_BUS_MODE_SFT_RESET);
+        let before = self.read(DMA_BUS_MODE);
+        self.write(DMA_BUS_MODE, before | DMA_BUS_MODE_SFT_RESET);
         self.commit();
-        self.wait_clear(
+        // Fast-poll briefly for normal resets, then allow Linux's full 1s bound.
+        let fast = self.wait_clear(
             DMA_BUS_MODE,
             DMA_BUS_MODE_SFT_RESET,
             delay,
-            10_000,
+            100,
             Duration::from_micros(10),
             "DMA software reset",
-        )
+        );
+        if fast.is_ok() {
+            return Ok(());
+        }
+        let result = self.wait_clear(
+            DMA_BUS_MODE,
+            DMA_BUS_MODE_SFT_RESET,
+            delay,
+            1_000,
+            Duration::from_millis(1),
+            "DMA software reset",
+        );
+        if result.is_err() {
+            log::warn!(
+                "DWMAC DMA software reset timeout: dma_bus_mode before={before:#010x}, \
+                 after={:#010x}, status={:#010x}, version={:#010x}",
+                self.read(DMA_BUS_MODE),
+                self.read(DMA_CHAN0_STATUS),
+                self.read(GMAC_VERSION),
+            );
+        }
+        result
     }
 }
 
