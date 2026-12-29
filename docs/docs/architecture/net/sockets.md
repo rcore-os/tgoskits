@@ -17,6 +17,8 @@ sidebar_label: "Socket 系统"
 
 读写和接受连接通过 `Stack::try_submit` 尝试一次，和排队提交共用 `Request::execute`。暂不可用时调用方保留操作和缓冲区。阻塞调用与 Future 通过 `poll_socket_io` 在登记之后重新检查，io_uring 则由环保存仍需推进的操作。
 
+读端关闭与连接终止有独立的就绪位。调用 `shutdown(SHUT_RD)` 或按序收到 TCP FIN 后，`Ready::read_closed` 使等待者收到 `EPOLLRDHUP` 和可读通知。读写两个方向都已关闭或传输终止时，`Ready::closed` 才触发 `EPOLLHUP`。发送缓冲区暂时满了只影响可写性。写端关闭后，写操作可以立即返回错误，因此仍报告可写。对应的 Linux 实现在 [tcp_poll](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp.c#L581) 和 [datagram_poll](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/datagram.c#L957)。可在已有的 LTP 批次中单独运行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/epoll_wait05` 验证本地关闭读端的行为。
+
 ### 1.2 接收提交
 
 `try_recv` 先用 `peek: true` 预读。写入用户缓冲区报错时直接返回，未调用 `consume`。成功后，普通 TCP 读取按实际写入长度消费，数据报按报文语义移除，`PEEK` 保留队首。带 `OOB` 的接收返回 `OperationNotSupported`。
