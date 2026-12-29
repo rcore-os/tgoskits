@@ -76,6 +76,62 @@ static int sys_openat_path(const char *path, int flags)
     return (int)syscall(SYS_openat, AT_FDCWD, path, flags, 0);
 }
 
+static int read_all_dynamic(int fd, size_t chunk, char **out_buf, size_t *out_len)
+{
+    size_t cap = chunk > 4096 ? chunk : 4096;
+    size_t len = 0;
+    char *buf = malloc(cap + 1);
+    if (!buf) {
+        *out_buf = NULL;
+        *out_len = 0;
+        return -1;
+    }
+
+    for (;;) {
+        if (cap - len < chunk) {
+            size_t new_cap = cap;
+            while (new_cap - len < chunk) {
+                if (new_cap > SIZE_MAX / 2 - 1) {
+                    free(buf);
+                    errno = ENOMEM;
+                    *out_buf = NULL;
+                    *out_len = 0;
+                    return -1;
+                }
+                new_cap *= 2;
+            }
+            char *next = realloc(buf, new_cap + 1);
+            if (!next) {
+                free(buf);
+                *out_buf = NULL;
+                *out_len = 0;
+                return -1;
+            }
+            buf = next;
+            cap = new_cap;
+        }
+
+        ssize_t n = (ssize_t)syscall(SYS_read, fd, buf + len, chunk);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            free(buf);
+            *out_buf = NULL;
+            *out_len = 0;
+            return -1;
+        }
+        if (n == 0) {
+            buf[len] = '\0';
+            *out_buf = buf;
+            *out_len = len;
+            return 0;
+        }
+        len += (size_t)n;
+    }
+}
+
+#if !defined(__x86_64__)
 static ssize_t read_all_chunked(int fd, uint8_t *buf, size_t cap, size_t chunk)
 {
     size_t total = 0;
@@ -103,7 +159,6 @@ static ssize_t read_all_chunked(int fd, uint8_t *buf, size_t cap, size_t chunk)
     return (ssize_t)total;
 }
 
-#if !defined(__x86_64__)
 static uint32_t read_be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) |
@@ -362,19 +417,13 @@ static void check_proc_iomem(void)
     int priv_fd = sys_openat_path("/proc/iomem", O_RDONLY);
     CHECK(priv_fd >= 0, "root opens /proc/iomem O_RDONLY");
 
-    char priv_buf[32768];
-    ssize_t priv_len = priv_fd >= 0
-        ? read_all_chunked(priv_fd, (uint8_t *)priv_buf, sizeof(priv_buf) - 1, 64)
-        : -1;
-    CHECK(priv_len > 0, "chunked read of /proc/iomem returns non-empty output");
-    if (priv_len > 0) {
-        priv_buf[priv_len] = '\0';
-    } else {
-        priv_buf[0] = '\0';
-        priv_len = 0;
-    }
+    char *priv_buf = NULL;
+    size_t priv_len = 0;
+    int priv_read_rc = priv_fd >= 0 ? read_all_dynamic(priv_fd, 64, &priv_buf, &priv_len) : -1;
+    CHECK(priv_read_rc == 0 && priv_len > 0, "chunked read of /proc/iomem returns non-empty output");
 
-    struct iomem_summary priv_sum = parse_iomem(priv_buf, (size_t)priv_len);
+    const char *priv_text = priv_buf ? priv_buf : "";
+    struct iomem_summary priv_sum = parse_iomem(priv_text, priv_len);
     CHECK(priv_sum.format_ok && priv_sum.line_count > 0,
           "all /proc/iomem lines match '%08llx-%08llx : <name>'");
     CHECK(priv_sum.sorted_disjoint_ok,
@@ -384,14 +433,16 @@ static void check_proc_iomem(void)
     CHECK(!priv_sum.all_masked, "privileged /proc/iomem does not mask addresses");
 
     /* lseek(0) + re-read returns identical content. */
-    char reread_buf[32768];
+    char *reread_buf = NULL;
+    size_t reread_len = 0;
     CHECK(priv_fd >= 0 && syscall(SYS_lseek, priv_fd, 0, SEEK_SET) == 0,
           "lseek(/proc/iomem, 0, SEEK_SET) succeeds");
-    ssize_t reread_len = priv_fd >= 0
-        ? read_all_chunked(priv_fd, (uint8_t *)reread_buf, sizeof(reread_buf) - 1, 4096)
-        : -1;
-    CHECK(reread_len == priv_len && memcmp(priv_buf, reread_buf, (size_t)priv_len) == 0,
+    int reread_rc = priv_fd >= 0 ? read_all_dynamic(priv_fd, 4096, &reread_buf, &reread_len) : -1;
+    CHECK(reread_rc == 0 && reread_len == priv_len &&
+          priv_buf != NULL && reread_buf != NULL &&
+          memcmp(priv_buf, reread_buf, priv_len) == 0,
           "re-reading /proc/iomem from offset 0 matches first read");
+    free(reread_buf);
 
     /* Root O_WRONLY passes DAC via CAP_DAC_OVERRIDE, then write returns EIO. */
     int wfd = sys_openat_path("/proc/iomem", O_WRONLY);
@@ -413,32 +464,39 @@ static void check_proc_iomem(void)
         }
 
         /* Inherited priv_fd retains opener's CAP_SYS_ADMIN (file_ns_capable). */
-        char inh_buf[32768];
+        char *inh_buf = NULL;
+        size_t inh_len = 0;
         if (syscall(SYS_lseek, priv_fd, 0, SEEK_SET) != 0) {
             _exit(11);
         }
-        ssize_t inh_len = read_all_chunked(priv_fd, (uint8_t *)inh_buf, sizeof(inh_buf) - 1, 256);
-        if (inh_len != priv_len || memcmp(inh_buf, priv_buf, (size_t)priv_len) != 0) {
+        if (read_all_dynamic(priv_fd, 256, &inh_buf, &inh_len) != 0 ||
+            inh_len != priv_len || !priv_buf || memcmp(inh_buf, priv_buf, priv_len) != 0) {
+            free(inh_buf);
             _exit(12);
         }
+        free(inh_buf);
 
         /* Fresh open by UID 65534 must mask all addresses to 00000000-00000000. */
         int ufd = sys_openat_path("/proc/iomem", O_RDONLY);
         if (ufd < 0) {
             _exit(13);
         }
-        char ubuf[32768];
-        ssize_t ulen = read_all_chunked(ufd, (uint8_t *)ubuf, sizeof(ubuf) - 1, 128);
+        char *ubuf = NULL;
+        size_t ulen = 0;
+        int u_rc = read_all_dynamic(ufd, 128, &ubuf, &ulen);
         syscall(SYS_close, ufd);
-        if (ulen <= 0) {
+        if (u_rc != 0 || ulen == 0) {
+            free(ubuf);
             _exit(14);
         }
-        struct iomem_summary usum = parse_iomem(ubuf, (size_t)ulen);
+        struct iomem_summary usum = parse_iomem(ubuf, ulen);
         if (!usum.format_ok || !usum.all_masked || usum.line_count != priv_sum.line_count ||
             usum.ram_count != priv_sum.ram_count || usum.nonzero_ram_count != 0 ||
-            !labels_match(priv_buf, (size_t)priv_len, ubuf, (size_t)ulen)) {
+            !labels_match(priv_text, priv_len, ubuf, ulen)) {
+            free(ubuf);
             _exit(15);
         }
+        free(ubuf);
 
         /* Unprivileged O_WRONLY must fail with EACCES. */
         errno = 0;
@@ -475,17 +533,21 @@ static void check_proc_iomem(void)
         if (nsfd < 0) {
             _exit(23);
         }
-        char nsbuf[32768];
-        ssize_t nslen = read_all_chunked(nsfd, (uint8_t *)nsbuf, sizeof(nsbuf) - 1, 256);
+        char *nsbuf = NULL;
+        size_t nslen = 0;
+        int ns_rc = read_all_dynamic(nsfd, 256, &nsbuf, &nslen);
         syscall(SYS_close, nsfd);
-        if (nslen <= 0) {
+        if (ns_rc != 0 || nslen == 0) {
+            free(nsbuf);
             _exit(24);
         }
-        struct iomem_summary nssum = parse_iomem(nsbuf, (size_t)nslen);
+        struct iomem_summary nssum = parse_iomem(nsbuf, nslen);
         if (!nssum.format_ok || !nssum.all_masked || nssum.line_count != priv_sum.line_count ||
-            !labels_match(priv_buf, (size_t)priv_len, nsbuf, (size_t)nslen)) {
+            !labels_match(priv_text, priv_len, nsbuf, nslen)) {
+            free(nsbuf);
             _exit(25);
         }
+        free(nsbuf);
         _exit(0);
     }
     if (userns_child > 0) {
@@ -495,6 +557,7 @@ static void check_proc_iomem(void)
               "child user namespace with local CAP_SYS_ADMIN still sees masked /proc/iomem");
     }
 
+    free(priv_buf);
     if (priv_fd >= 0) {
         CHECK_CLEANUP(syscall(SYS_close, priv_fd) == 0, "close privileged /proc/iomem fd");
     }
