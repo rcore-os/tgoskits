@@ -712,10 +712,11 @@ wc -c "$FIT" "$DTB"
 
 确认挂载目录非空、确实指向目标卡，剩余空间大于两个文件的总大小。空间不足时改用串口传输或已有第二分区镜像，不要删除厂商启动文件。
 
-将已有的同名文件备份到电脑后，在同一终端执行：
+先把卡上同名的文件备份到电脑。回到刚才的终端，整段复制下面的命令。只有两个文件都与原件一致时，才会显示 `BOOT_FILES_OK`。如果没有看到这行输出，先检查挂载目录、`fip.bin` 和上一步列出的两个源文件，不要继续引导。
 
 ```bash
-test -n "$FAT" && test -f "$FAT/fip.bin" &&\n  cp "$FIT" "$DTB" "$FAT/" && sync &&
+test -n "$FAT" && test -f "$FAT/fip.bin" &&
+  cp "$FIT" "$DTB" "$FAT/" && sync &&
   cmp "$FIT" "$FAT/starry.uimg" &&
   cmp "$DTB" "$FAT/aka-00-sg2002.dtb" &&
   echo BOOT_FILES_OK
