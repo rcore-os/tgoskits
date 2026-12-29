@@ -1,4 +1,5 @@
 //! A loaded kernel and the firmware state it borrows until takeover or return.
+use efi_boot::tables::{find_acpi_address, find_fdt_address};
 use someboot::{
     boot_resources::PhysicalRange,
     handoff::{HandoffError, HandoffSpec, PreparedHandoff},
@@ -35,6 +36,23 @@ impl BootExecution {
                 super::reset_failed_handoff(*status);
             }
         })?;
+        if let Some(tree) = dtb {
+            // Query the live tables after installation, before acknowledging
+            // the job. Firmware diagnostics use ConOut, not a Rust log sink.
+            let (published, acpi) = uefi::system::with_config_table(|tables| {
+                (
+                    find_fdt_address(tables).is_some_and(|ptr| !ptr.is_null()),
+                    find_acpi_address(tables).is_some(),
+                )
+            });
+            if !published {
+                if let Err(HandoffError::RollbackFailed(status)) = handoff.finish() {
+                    super::reset_failed_handoff(status);
+                }
+                return Err(HandoffError::Unavailable);
+            }
+            crate::logln!("uefi_dtb_published: bytes={} acpi={acpi}", tree.len());
+        }
         Ok(Self {
             handoff,
             image,

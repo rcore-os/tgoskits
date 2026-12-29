@@ -1964,7 +1964,7 @@ async fn boot_smoke(
             .all(|expected| lines.clone().any(|line| line == *expected))
         {
             if let Some(tree) = scenario.dtb {
-                let marker = format!("uefi_dtb_published: bytes={}", tree.len());
+                let marker = format!("uefi_dtb_published: bytes={} acpi=true", tree.len());
                 ensure!(
                     log.matches(&marker).count() >= 2,
                     "EFI DTB was not published on both attempts"

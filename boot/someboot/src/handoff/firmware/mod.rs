@@ -102,7 +102,6 @@ impl<G> PreparedHandoff<G> {
                 }
                 .map_err(firmware_error)?,
             );
-            log::info!("uefi_dtb_published: bytes={}", tree.len());
         }
         if spec.metadata.is_some() {
             let record = HandoffRecord::for_firmware(spec)?;
