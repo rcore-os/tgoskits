@@ -1,39 +1,67 @@
-use core::{ffi::c_void, mem::offset_of, ops::Range, ptr::NonNull};
+#[cfg(efi)]
+use core::ffi::c_void;
+use core::ops::Range;
+#[cfg(feature = "acpi")]
+use core::{mem::offset_of, ptr::NonNull};
 
+#[cfg(feature = "acpi")]
 use acpi::{
     AcpiError, AcpiTables,
     rsdp::Rsdp,
     sdt::{SdtHeader, Signature, fadt::Fadt},
 };
 
+#[cfg(feature = "acpi")]
 pub mod cpu;
-#[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+#[cfg(all(
+    feature = "acpi",
+    not(any(target_arch = "riscv32", target_arch = "riscv64"))
+))]
 pub(crate) mod earlycon;
+#[cfg(feature = "acpi")]
 mod handle;
+#[cfg(feature = "acpi")]
 pub mod power;
 // pub mod ram;
 
+#[cfg(feature = "acpi")]
 pub(crate) use handle::AcpiHandle;
 
+#[cfg(feature = "acpi")]
 use crate::mem::phys_to_virt;
 
 /// RSDP存储
+#[cfg(feature = "acpi")]
 static mut RSDP: usize = 0;
 
 /// 设置RSDP地址
-#[allow(unused)]
+#[cfg(efi)]
 pub(crate) fn set_rsdp(addr: *const c_void) {
+    #[cfg(feature = "acpi")]
+    // SAFETY: boot firmware and the EFI handoff are the only writers.
     unsafe {
         RSDP = addr as usize;
     }
+    #[cfg(not(feature = "acpi"))]
+    let _ = addr;
 }
 
 /// Returns the physical address of the firmware RSDP, if one was recorded.
 pub fn rsdp_addr_phys() -> Option<usize> {
-    let rsdp = unsafe { RSDP };
-    (rsdp != 0).then_some(rsdp)
+    #[cfg(feature = "acpi")]
+    {
+        // SAFETY: the RSDP is published before ACPI discovery and never mutated
+        // after boot.
+        let rsdp = unsafe { RSDP };
+        (rsdp != 0).then_some(rsdp)
+    }
+    #[cfg(not(feature = "acpi"))]
+    {
+        None
+    }
 }
 
+#[cfg(feature = "acpi")]
 pub fn tables() -> Result<AcpiTables<AcpiHandle>, AcpiError> {
     let address = rsdp_addr_phys().ok_or(AcpiError::NoValidRsdp)?;
     let pointer = NonNull::new(phys_to_virt(address)).ok_or(AcpiError::NoValidRsdp)?;
@@ -47,9 +75,18 @@ pub fn tables() -> Result<AcpiTables<AcpiHandle>, AcpiError> {
 
 /// Rejects UART pages that can overlap live ACPI storage.
 pub(crate) fn console_shares_table_page(pages: &Range<usize>) -> bool {
-    rsdp_addr_phys().is_some_and(|address| check_console_tables(address, pages).is_none())
+    #[cfg(feature = "acpi")]
+    {
+        rsdp_addr_phys().is_some_and(|address| check_console_tables(address, pages).is_none())
+    }
+    #[cfg(not(feature = "acpi"))]
+    {
+        let _ = pages;
+        false
+    }
 }
 
+#[cfg(feature = "acpi")]
 fn check_console_tables(address: usize, pages: &Range<usize>) -> Option<()> {
     let pointer = NonNull::new(phys_to_virt(address))?;
     // SAFETY: the firmware supplies the retained RSDP. The reader excludes
@@ -89,6 +126,7 @@ fn check_console_tables(address: usize, pages: &Range<usize>) -> Option<()> {
 /// # Safety
 /// `pointer` must map the firmware RSDP at `address` for the extent required
 /// by its revision, except for any overlap with the excluded `pages`.
+#[cfg(feature = "acpi")]
 unsafe fn read_rsdp(pointer: NonNull<u8>, address: usize, pages: &Range<usize>) -> Option<Rsdp> {
     // ACPI 1.0 stops immediately before the extended Length field.
     const LEGACY_LEN: usize = offset_of!(Rsdp, length);
@@ -113,6 +151,7 @@ unsafe fn read_rsdp(pointer: NonNull<u8>, address: usize, pages: &Range<usize>) 
     Some(unsafe { bytes.as_ptr().cast::<Rsdp>().read_unaligned() })
 }
 
+#[cfg(feature = "acpi")]
 fn console_table_ptr<T>(pages: &Range<usize>, address: usize, len: usize) -> Option<NonNull<T>> {
     let end = address.checked_add(len)?;
     if address == 0 || crate::mem::overlaps(pages, &(address..end)) {
@@ -121,6 +160,7 @@ fn console_table_ptr<T>(pages: &Range<usize>, address: usize, len: usize) -> Opt
     NonNull::new(phys_to_virt(address).cast())
 }
 
+#[cfg(feature = "acpi")]
 fn read_sdt(pages: &Range<usize>, address: usize) -> Option<SdtHeader> {
     let pointer = console_table_ptr::<SdtHeader>(pages, address, size_of::<SdtHeader>())?;
     // SAFETY: the validated ACPI root names this firmware-owned header, and
@@ -134,6 +174,7 @@ fn read_sdt(pages: &Range<usize>, address: usize) -> Option<SdtHeader> {
     Some(header)
 }
 
+#[cfg(feature = "acpi")]
 fn check_console_fadt(pages: &Range<usize>, address: usize, len: usize) -> Option<()> {
     // SAFETY: read_sdt checked this firmware-owned FADT's whole extent.
     let bytes = unsafe { core::slice::from_raw_parts(phys_to_virt(address).cast_const(), len) };
@@ -176,6 +217,7 @@ fn check_console_fadt(pages: &Range<usize>, address: usize, len: usize) -> Optio
     Some(())
 }
 
+#[cfg(feature = "acpi")]
 fn rsdp_root(rsdp: &Rsdp) -> Result<(usize, usize), AcpiError> {
     // Match the library's firmware compatibility without invoking its logger
     // before the kernel has installed the runtime logging context.
@@ -202,11 +244,17 @@ fn rsdp_root(rsdp: &Rsdp) -> Result<(usize, usize), AcpiError> {
 /// # Returns
 /// - `Some(iterator)`: an iterator over enabled CPU identifiers.
 /// - `None`: the MADT is unavailable or contains no enabled CPU.
+#[cfg(feature = "acpi")]
 pub fn cpu_id_list() -> Option<impl Iterator<Item = usize>> {
     cpu::cpu_id_list()
 }
 
-#[cfg(test)]
+#[cfg(not(feature = "acpi"))]
+pub fn cpu_id_list() -> Option<impl Iterator<Item = usize>> {
+    None::<core::iter::Empty<usize>>
+}
+
+#[cfg(all(test, feature = "acpi"))]
 mod tests {
     use super::*;
 

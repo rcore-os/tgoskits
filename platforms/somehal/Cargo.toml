@@ -56,8 +56,8 @@ page-table-generic = {workspace = true}
 rdif-intc.workspace = true
 rdif-serial.workspace = true
 rdif-msi.workspace = true
-rdrive = {workspace = true}
-someboot = {workspace = true}
+rdrive = { workspace = true, default-features = false }
+someboot = { workspace = true, default-features = false }
 somehal-macros = {workspace = true}
 thiserror = {workspace = true}
 log = {workspace = true}
@@ -65,6 +65,10 @@ kernutil = {workspace = true}
 mmio-api = {workspace = true}
 tock-registers.workspace = true
 
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+rdrive = { workspace = true, default-features = false, features = ["acpi"] }
+someboot = { workspace = true, default-features = false, features = ["acpi"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 aarch64-cpu.workspace = true

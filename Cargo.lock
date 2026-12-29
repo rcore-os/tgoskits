@@ -8530,7 +8530,6 @@ dependencies = [
  "anyhow",
  "arrayvec",
  "ax-cpu",
- "bit_field",
  "byte-unit",
  "byteorder",
  "efi-boot",

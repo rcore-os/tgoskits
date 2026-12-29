@@ -3,9 +3,9 @@ use alloc::format;
 use fdt_edit::Node;
 use log::info;
 use rdif_serial::SerialAddress;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "acpi"))]
 use rdrive::probe::acpi::AcpiResourceAddress;
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(feature = "acpi")]
 use rdrive::probe::acpi::AcpiSerialAddressSpace;
 use rdrive::{
     probe::{
@@ -20,7 +20,7 @@ use some_serial::ns16550::{
     dw_apb::{DwApb, RK3588_UART_CLOCK, SG2002_UART_CLOCK},
 };
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "acpi"))]
 use super::BindingIrq;
 use super::{
     PlatformSerialDevice, ProbedUart, acpi_serial_device_info, erase_uart, serial_device_info,
@@ -31,9 +31,9 @@ const XSCALE_COMPATIBLES: &[&str] = &["spacemit,k1-uart", "spacemit,k3-uart", "i
 
 const ACPI_NS16550_CLOCK: u32 = 1_843_200;
 const ACPI_NS16550_REG_WIDTH: usize = 1;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "acpi"))]
 const LEGACY_COM1_PORT: u16 = 0x3f8;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "acpi"))]
 const LEGACY_COM1_ISA_IRQ: u8 = 4;
 
 model_register!(
@@ -58,7 +58,7 @@ model_register!(
             ],
             on_probe: probe_acpi
         },
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", feature = "acpi"))]
         ProbeKind::Acpi {
             ids: &[],
             on_probe: probe_legacy_com1
@@ -77,7 +77,7 @@ model_register!(
     }],
 );
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "acpi"))]
 fn probe_legacy_com1(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let route = probe
         .info()
@@ -404,7 +404,7 @@ fn acpi_mmio_serial(info: &AcpiInfo<'_>) -> Result<AcpiSerialResource, OnProbeEr
     })
 }
 
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(feature = "acpi")]
 fn spcr_baudrate(info: &AcpiInfo<'_>, address: SerialAddress) -> u32 {
     let (space, base) = match address {
         SerialAddress::Mmio(base) => (AcpiSerialAddressSpace::Memory, base as u64),
@@ -419,8 +419,8 @@ fn spcr_baudrate(info: &AcpiInfo<'_>, address: SerialAddress) -> u32 {
         .unwrap_or(0)
 }
 
-/// RV32 builds use the ACPI stub, which carries no SPCR table.
-#[cfg(target_arch = "riscv32")]
+/// Builds without ACPI discovery carry no SPCR table.
+#[cfg(not(feature = "acpi"))]
 fn spcr_baudrate(_info: &AcpiInfo<'_>, _address: SerialAddress) -> u32 {
     0
 }

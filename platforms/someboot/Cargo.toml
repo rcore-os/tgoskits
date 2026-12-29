@@ -48,6 +48,9 @@ target = "x86_64-unknown-uefi"
 features = ["boot-resources"]
 
 [features]
+# ACPI parsing requires 64-bit atomics; firmware-only targets disable this default.
+default = ["acpi"]
+acpi = ["dep:acpi"]
 efi = ["dep:efi-boot", "dep:uefi", "dep:uefi-raw"]
 boot-resources = []
 test-fixtures = []
@@ -74,6 +77,7 @@ thiserror.workspace = true
 log.workspace = true
 
 [target.'cfg(not(target_os = "uefi"))'.dependencies]
+acpi = { workspace = true, optional = true }
 ax-cpu.workspace = true
 trait-ffi.workspace = true
 anyhow = { workspace = true, default-features = false }
@@ -143,7 +147,3 @@ syn = { workspace = true }
 [dev-dependencies]
 fdt-edit.workspace = true
 libc.workspace = true
-
-[target.'cfg(all(not(target_os = "uefi"), not(target_arch = "riscv32")))'.dependencies]
-acpi.workspace = true
-bit_field.workspace = true

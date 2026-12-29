@@ -25,9 +25,11 @@ const-str = "1.0"
 ax-plat-macros = { workspace = true }
 ax-sync = { workspace = true, default-features = false, features = ["context", "spin"] }
 ax-percpu.workspace = true
-rdrive.workspace = true
+rdrive = { workspace = true, default-features = false }
 thiserror.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
 
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+rdrive = { workspace = true, default-features = false, features = ["acpi"] }

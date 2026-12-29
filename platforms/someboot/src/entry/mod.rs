@@ -301,7 +301,11 @@ fn console_candidate() -> Option<ConsoleCandidate> {
     });
     #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
     let cmdline = cmdline.or_else(|| {
-        discover_firmware_console(crate::fdt::fdt_base(), crate::acpi::earlycon::discover)
+        #[cfg(feature = "acpi")]
+        let read_spcr = crate::acpi::earlycon::discover;
+        #[cfg(not(feature = "acpi"))]
+        let read_spcr = || None;
+        discover_firmware_console(crate::fdt::fdt_base(), read_spcr)
     });
     cmdline
 }

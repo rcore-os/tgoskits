@@ -125,7 +125,7 @@ ax-alloc = { workspace = true, optional = true }
 axklib = { workspace = true, optional = true }
 dma-api = { workspace = true, optional = true }
 rdif-block = { workspace = true, optional = true }
-rdrive = { workspace = true, optional = true }
+rdrive = { workspace = true, optional = true, default-features = false }
 virtio-drivers = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }
@@ -133,7 +133,7 @@ ax-runtime = { workspace = true, optional = true }
 ax-sync = { workspace = true, default-features = false, features = ["context", "lock-api", "lockdep", "mutex", "rwlock", "spin"], optional = true }
 ax-task = { workspace = true, optional = true }
 ax-cpu = { workspace = true, optional = true }
-ax-driver = { workspace = true, optional = true }
+ax-driver = { workspace = true, optional = true, default-features = false }
 ax-graphics = { workspace = true, optional = true }
 ax-fs-ng = { workspace = true, optional = true }
 ax-block = { workspace = true, optional = true, features = ["cache"] }

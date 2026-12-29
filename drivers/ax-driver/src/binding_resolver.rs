@@ -480,7 +480,7 @@ pub(crate) fn dma_coherency_from_acpi(info: &AcpiInfo<'_>) -> Result<DmaCoherenc
     dma_coherency_from_acpi_cca(info.dma_coherent())
 }
 
-#[cfg(any(test, feature = "net", feature = "pci"))]
+#[cfg(any(test, feature = "net", all(feature = "pci", feature = "acpi")))]
 pub(crate) fn dma_coherency_from_acpi_cca(
     firmware_value: Option<bool>,
 ) -> Result<DmaCoherency, OnProbeError> {

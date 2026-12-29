@@ -34,17 +34,20 @@ rdrive-macros.workspace = true
 rdif-pcie = { workspace = true }
 rdif-iommu = { workspace = true }
 
+acpi = { workspace = true, optional = true }
+
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-x86.workspace = true
+x86 = { workspace = true, optional = true }
 
 [features]
+# ACPI discovery requires the acpi crate's 64-bit atomics; firmware-only
+# targets disable this default feature in their dependency assembly.
+default = ["acpi"]
+acpi = ["dep:acpi", "dep:x86"]
 # Pull ax-sync's host-test interface for the crate's host-test composition.
 host-test = ["ax-sync/host-test"]
 
 [dev-dependencies]
 ax-crate-interface.workspace = true
 ax-sync = { path = "../../components/ax-sync", default-features = false, features = ["context", "rwlock", "spin", "host-test"] }
-
-[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
-acpi.workspace = true
 

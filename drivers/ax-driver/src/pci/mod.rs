@@ -67,7 +67,7 @@ use crate::BindingIrq;
 #[cfg(virtio_dev)]
 use crate::virtio::VirtIoHalImpl;
 
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(feature = "acpi")]
 mod acpi;
 #[cfg(any(
     feature = "arm-smmu-v3",
@@ -91,9 +91,9 @@ pub mod msi;
 mod smmu;
 #[cfg(feature = "arm-smmu-v3")]
 mod testdev;
-#[cfg(not(target_arch = "riscv32"))]
+#[cfg(feature = "acpi")]
 pub(crate) use acpi::acpi_irq_for_endpoint;
-#[cfg(target_arch = "riscv32")]
+#[cfg(not(feature = "acpi"))]
 pub(crate) fn acpi_irq_for_endpoint(_info: PciInfo) -> Result<Option<BindingIrq>, OnProbeError> {
     Ok(None)
 }

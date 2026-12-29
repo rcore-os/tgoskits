@@ -34,7 +34,10 @@ fn acpi_source_is_unsupported() {
     let err = rdrive::init(Platform::Acpi(AcpiRoot::identity(0)))
         .expect_err("invalid acpi should be rejected");
 
-    assert!(matches!(err, rdrive::error::DriverError::Unknown(_)));
+    assert!(matches!(
+        err,
+        rdrive::error::DriverError::Unknown(_) | rdrive::error::DriverError::Unsupported(_)
+    ));
 }
 
 #[test]
@@ -51,7 +54,10 @@ fn unsupported_source_does_not_leave_static_backend_initialized() {
         PlatformSource::Acpi(AcpiRoot::identity(0)),
     ])
     .expect_err("invalid acpi should reject the source set before committing static state");
-    assert!(matches!(err, rdrive::error::DriverError::Unknown(_)));
+    assert!(matches!(
+        err,
+        rdrive::error::DriverError::Unknown(_) | rdrive::error::DriverError::Unsupported(_)
+    ));
 
     rdrive::init(Platform::Static).expect("static platform should init");
     rdrive::register_add(STATIC_REGISTER.clone());

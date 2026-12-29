@@ -128,7 +128,7 @@ ax-atomic.workspace = true
 ax-api.workspace = true
 ax-alloc.workspace = true
 axbacktrace.workspace = true
-ax-driver.workspace = true
+ax-driver = { workspace = true, default-features = false }
 ax-hal.workspace = true
 ax-io.workspace = true
 ax-lazyinit.workspace = true

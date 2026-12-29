@@ -11,7 +11,9 @@ description = "ArceOS rdrive driver registration and rdif binding collection"
 name = "ax_driver"
 
 [features]
-default = []
+# Firmware-only targets disable this default in their dependency edge.
+default = ["acpi"]
+acpi = ["rdrive/acpi"]
 host-test = ["ax-sync?/host-test", "dep:ax-crate-interface"]
 
 pci = ["dep:ax-sync", "dep:pcie", "dep:rdif-msi", "dep:rdif-pcie"]
@@ -225,7 +227,7 @@ rdif-reset = { workspace = true, optional = true }
 rdif-vsock = { workspace = true, optional = true }
 realtek-rtl8125 = { workspace = true, optional = true }
 motorcomm-yt6801 = { workspace = true, optional = true }
-rdrive.workspace = true
+rdrive = { workspace = true, default-features = false }
 rdrive-macros.workspace = true
 rk3588-pci = { workspace = true, optional = true }
 rockchip-npu = { workspace = true, optional = true }

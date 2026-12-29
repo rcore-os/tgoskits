@@ -6,74 +6,9 @@ use acpi::{
 };
 
 use super::{
-    AcpiGsiController, AcpiGsiRoute, AcpiGsiSource, AcpiHandler, AcpiId, AcpiIrqPolarity,
-    AcpiIrqTrigger, AcpiRouting, DriverError, acpi_error,
+    AcpiHandler, AcpiId, AcpiIoApic, AcpiIrqPolarity, AcpiIrqTrigger, AcpiIsaIrqOverride,
+    AcpiRouting, DriverError, acpi_error,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// I/O APIC discovered from the ACPI MADT.
-pub struct AcpiIoApic {
-    /// Hardware I/O APIC identifier.
-    pub id: u8,
-    /// Physical MMIO base address of the I/O APIC registers.
-    pub address: u32,
-    /// First Global System Interrupt routed by this I/O APIC.
-    pub gsi_base: u32,
-    /// Number of redirection entries supported by the I/O APIC.
-    pub redirection_entries: u8,
-}
-
-impl AcpiIoApic {
-    pub(super) fn gsi_source(self) -> AcpiGsiSource {
-        AcpiGsiSource {
-            controller: AcpiGsiController::IoApic,
-            controller_id: u16::from(self.id),
-            controller_address: u64::from(self.address),
-            gsi_base: self.gsi_base,
-            gsi_count: u16::from(self.redirection_entries),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// MADT Interrupt Source Override for a legacy ISA IRQ.
-pub struct AcpiIsaIrqOverride {
-    /// Legacy ISA IRQ number being overridden.
-    pub source: u8,
-    /// Global System Interrupt that replaces the legacy IRQ number.
-    pub gsi: u32,
-    /// Interrupt trigger mode required by the override.
-    pub trigger: AcpiIrqTrigger,
-    /// Interrupt polarity required by the override.
-    pub polarity: AcpiIrqPolarity,
-}
-
-impl AcpiRouting {
-    /// Adds an I/O APIC to the GSI routing model.
-    pub fn add_io_apic(&mut self, io_apic: AcpiIoApic) {
-        self.io_apics.push(io_apic);
-    }
-
-    /// Returns all registered I/O APICs in MADT order.
-    pub fn io_apics(&self) -> &[AcpiIoApic] {
-        &self.io_apics
-    }
-
-    /// Adds an ISA interrupt source override to the routing model.
-    pub fn add_isa_irq_override(&mut self, irq_override: AcpiIsaIrqOverride) {
-        self.isa_overrides.push(irq_override);
-    }
-
-    /// Resolves a legacy ISA IRQ through any MADT Interrupt Source Override.
-    pub fn resolve_isa_irq(&self, irq: u8) -> Option<AcpiGsiRoute> {
-        let gsi = self
-            .isa_overrides
-            .iter()
-            .find(|irq_override| irq_override.source == irq)
-            .map_or(u32::from(irq), |irq_override| irq_override.gsi);
-        self.resolve_gsi(gsi)
-    }
-}
 
 pub(super) fn read_apic_routing(
     tables: &AcpiTables<AcpiHandler>,
@@ -230,6 +165,7 @@ pub(super) fn write_io_u32(_port: u16, _value: u32) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe::acpi::AcpiGsiController;
 
     #[test]
     fn ioapic_routes_map_gsi_to_stable_vector() {
