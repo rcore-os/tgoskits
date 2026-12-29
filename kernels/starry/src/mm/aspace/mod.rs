@@ -2981,6 +2981,89 @@ impl AddrSpace {
         })
     }
 
+    fn defer_busy_fork_leaf(
+        &mut self,
+        operation: &MappingOperation,
+        owner: &PreparedPteOwner,
+    ) -> StarryResult<bool> {
+        let key = MappingSlotKey {
+            space_id: self.id,
+            va: owner.va,
+        };
+        if owner.transition != PteOwnerTransition::Installed
+            || owner.provider_publication != ProviderPublication::Complete
+            || self.mapping_slots.contains_key(&key)
+        {
+            return Ok(false);
+        }
+        let (pte, level) = self
+            .pt
+            .query_occupied(owner.va)
+            .map_err(|_| StarryError::BadState)?;
+        let is_block = level > 1;
+        if self.pt.mapping_size_for_level(level) != Some(owner.page_size)
+            || pte.paddr(is_block) != owner.paddr
+        {
+            return Err(StarryError::BadState);
+        }
+        if !operation.can_defer_busy_cached_leaf(
+            owner.va,
+            owner.page_size,
+            pte.config(is_block),
+            &owner.page,
+        ) {
+            return Ok(false);
+        }
+        let (paddr, _, size) = self
+            .pt
+            .unmap_page(owner.va)
+            .map_err(|_| StarryError::BadState)?;
+        if paddr != owner.paddr || size != owner.page_size {
+            return Err(StarryError::BadState);
+        }
+        Ok(true)
+    }
+
+    fn publish_fork_pte_owners(
+        &mut self,
+        operation: &MappingOperation,
+        range: VirtAddrRange,
+        materialization: &PteMaterialization,
+    ) -> StarryResult {
+        let owners = materialization.owners();
+        let mut publications = Vec::new();
+        publications
+            .try_reserve(owners.len())
+            .map_err(|_| StarryError::NoMemory)?;
+        let mut seen = Vec::new();
+        seen.try_reserve(owners.len())
+            .map_err(|_| StarryError::NoMemory)?;
+
+        for owner in owners {
+            let key = MappingSlotKey {
+                space_id: self.id,
+                va: owner.va,
+            };
+            if seen.contains(&key) {
+                return Err(StarryError::BadState);
+            }
+            seen.push(key);
+            match self.prepare_slot_publication(operation, range, owner) {
+                Ok(publication) => publications.push((owner, publication)),
+                Err(StarryError::ResourceBusy) if self.defer_busy_fork_leaf(operation, owner)? => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for (owner, publication) in publications {
+            match self.apply_slot_publication(operation, publication) {
+                Ok(()) => {}
+                Err(StarryError::ResourceBusy) if self.defer_busy_fork_leaf(operation, owner)? => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Completes single-page fault slot publication after `with_fault_pte_graph`
     /// has already installed the hardware PTE and (for `Installed` / `Replaced`)
     /// published the replacement slot into `rmap`.
@@ -7151,7 +7234,12 @@ impl AddrSpace {
                     }
                 }
             })
-            .and_then(|result| result.ok_or(PagingError::stale_map_deposit(owner_va)));
+            .and_then(|result| {
+                result.ok_or_else(|| {
+                    transient_retry = true;
+                    PagingError::stale_map_deposit(owner_va)
+                })
+            });
         // Release any displaced rmap storage only after all IRQ-saving locks
         // (backing, PTE domain, and `mapping_graph`) have been dropped.
         drop(rmap_reservation);
@@ -7576,7 +7664,7 @@ impl AddrSpace {
                     .with_mapping_entry(child_entry, false)
                     .ok_or(StarryError::BadState)?;
                 guard.vma_root = Arc::new(child_root);
-                guard.publish_prepared_pte_owners(&new_backend, entry.range(), &materialization)?;
+                guard.publish_fork_pte_owners(&new_backend, entry.range(), &materialization)?;
                 child_vss_pages = child_vss_pages
                     .checked_add((entry.size() / PAGE_SIZE_4K) as u64)
                     .ok_or(StarryError::BadState)?;
@@ -8117,6 +8205,208 @@ mod tests {
         assert!(!aspace.mutation_gate.needs_repair());
 
         aspace.reset_uninstalled_for_loader().unwrap();
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
+    fn private_cache_fork_defers_busy_leaves_and_retries_backing_updates() {
+        use alloc::sync::Arc;
+
+        use ax_fs_ng::vfs::FileBackend;
+        use ax_io::{IoBuf, Read};
+        use ax_plat::arch::trap::PageFaultFlags;
+
+        use super::{
+            AddrSpace, FaultResult, MappingFlags, MappingOperation, MappingSlotKey,
+            PageFaultApplyOutcome, PagingError, RssKind, StarryError, lifecycle::MmHandle,
+        };
+        use crate::sync::Mutex;
+
+        struct ApplyDuringWrite<F> {
+            byte: u8,
+            left: usize,
+            on_read: Option<F>,
+        }
+        impl<F: FnOnce()> IoBuf for ApplyDuringWrite<F> {
+            fn remaining(&self) -> usize {
+                self.left
+            }
+        }
+        impl<F: FnOnce()> Read for ApplyDuringWrite<F> {
+            fn read(&mut self, buf: &mut [u8]) -> ax_io::Result<usize> {
+                if let Some(run) = self.on_read.take() {
+                    run();
+                }
+                let n = buf.len().min(self.left);
+                buf[..n].fill(self.byte);
+                self.left -= n;
+                Ok(n)
+            }
+        }
+
+        let cache = create_test_cached_file("private-cache-fork-busy", 0x5a, 4);
+        let start = VirtAddr::from_usize(0x7490_0000);
+        let size = PAGE_SIZE_4K * 4;
+        let rw_flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let ro_flags = MappingFlags::READ | MappingFlags::USER;
+        let read_fault = PageFaultFlags::READ | PageFaultFlags::USER;
+        let write_fault = PageFaultFlags::WRITE | PageFaultFlags::USER;
+        let parent = Arc::new(Mutex::new(
+            AddrSpace::new_empty(start, PAGE_SIZE_4K * 8).unwrap(),
+        ));
+        let parent_handle = MmHandle::from_arc(parent.clone()).unwrap();
+        let parent_pin = parent_handle.pin().unwrap();
+        let op = MappingOperation::new_cow(
+            start,
+            PAGE_SIZE_4K,
+            FileBackend::Cached(cache.clone()),
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        parent.lock().map(start, size, rw_flags, false, op).unwrap();
+
+        let plan = parent
+            .lock()
+            .plan_page_fault(start, read_fault, Default::default())
+            .unwrap();
+        let prepared = AddrSpace::prepare_page_fault(plan).unwrap();
+        assert_eq!(
+            prepared.materialization.owner().unwrap().resident_kind,
+            Some(RssKind::File)
+        );
+        let mut attempt = Some(prepared.into_apply_attempt());
+        cache
+            .write_at(
+                ApplyDuringWrite {
+                    byte: 0x11,
+                    left: PAGE_SIZE_4K,
+                    on_read: Some(|| {
+                        let mut active = attempt.take().unwrap();
+                        assert!(matches!(
+                            parent.lock().apply_prepared_page_fault(&mut active),
+                            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+                        ));
+                        assert!(parent.lock().mapping_slots.is_empty());
+                        assert!(!parent.lock().mutation_gate.needs_repair());
+                        active.cancel().unwrap();
+                    }),
+                },
+                0,
+            )
+            .unwrap();
+
+        for (idx, fill) in [0x22u8, 0x33, 0x44].into_iter().enumerate() {
+            let buf = alloc::vec![fill; PAGE_SIZE_4K];
+            cache
+                .write_at(buf.as_slice(), ((idx + 1) * PAGE_SIZE_4K) as u64)
+                .unwrap();
+        }
+        let [va0, va1, va2, va3] = [0, 1, 2, 3].map(|i| start + PAGE_SIZE_4K * i);
+        for va in [va0, va1, va2, va3] {
+            assert_eq!(
+                parent_pin.handle_page_fault_result(va, read_fault),
+                FaultResult::Handled
+            );
+        }
+        assert_eq!(
+            parent_pin.handle_page_fault_result(va3, write_fault),
+            FaultResult::Handled
+        );
+        parent.lock().write(va3, &[0x99]).unwrap();
+        parent.lock().protect(va0, PAGE_SIZE_4K, ro_flags).unwrap();
+        parent
+            .lock()
+            .protect(va2, PAGE_SIZE_4K, MappingFlags::empty())
+            .unwrap();
+
+        let [page0, page1, page2, page3] = {
+            let guard = parent.lock();
+            assert_eq!(
+                (guard.resident_page_counts().file, guard.resident_page_counts().anon),
+                (3, 1)
+            );
+            [va0, va1, va2, va3].map(|va| {
+                guard
+                    .mapping_slots
+                    .get(&MappingSlotKey {
+                        space_id: guard.id,
+                        va,
+                    })
+                    .unwrap()
+                    .page
+                    .clone()
+            })
+        };
+        let wb_anon = page3.writeback_lease().unwrap();
+        assert!(matches!(
+            parent.lock().try_clone(),
+            Err(StarryError::ResourceBusy)
+        ));
+        assert!(wb_anon.cancel());
+
+        let wb0 = page0.writeback_lease().unwrap();
+        let ev1 = page1.eviction_lease().unwrap();
+        let wb2 = page2.writeback_lease().unwrap();
+        let child = parent.lock().try_clone().unwrap();
+        let child_handle = MmHandle::from_arc(child.clone()).unwrap();
+        let child_pin = child_handle.pin().unwrap();
+
+        for va in [va0, va1, va2] {
+            assert!(matches!(
+                child.lock().pt.query_occupied(va),
+                Err(PagingError::NotMapped)
+            ));
+        }
+        let counts = child.lock().resident_page_counts();
+        assert_eq!((counts.file, counts.anon), (0, 1));
+        assert!(!matches!(
+            child_pin.handle_page_fault_result(va2, read_fault),
+            FaultResult::Handled
+        ));
+
+        assert!(wb0.complete().is_ok());
+        assert!(ev1.cancel());
+        assert!(wb2.complete().is_ok());
+
+        assert_eq!(
+            child_pin.handle_page_fault_result(va0, read_fault),
+            FaultResult::Handled
+        );
+        assert_eq!(
+            child_pin.handle_page_fault_result(va1, write_fault),
+            FaultResult::Handled
+        );
+        child.lock().write(va1, &[0x77]).unwrap();
+        child.lock().protect(va2, PAGE_SIZE_4K, ro_flags).unwrap();
+        assert_eq!(
+            child_pin.handle_page_fault_result(va2, read_fault),
+            FaultResult::Handled
+        );
+
+        let read_byte = |mm: &Arc<Mutex<AddrSpace>>, va| {
+            let mut b = [0u8];
+            mm.lock().read(va, &mut b).unwrap();
+            b[0]
+        };
+        assert_eq!(
+            [
+                read_byte(&child, va0),
+                read_byte(&child, va1),
+                read_byte(&parent, va1),
+                read_byte(&child, va2),
+                read_byte(&child, va3),
+            ],
+            [0x11, 0x77, 0x22, 0x33, 0x99]
+        );
+        let counts = child.lock().resident_page_counts();
+        assert_eq!((counts.file, counts.anon), (2, 2));
+
+        child.lock().unmap(start, size).unwrap();
+        parent.lock().unmap(start, size).unwrap();
+        cache.set_len(0).unwrap();
+        drop((child_pin, child_handle, parent_pin, parent_handle));
     }
 
     #[cfg(axtest)]

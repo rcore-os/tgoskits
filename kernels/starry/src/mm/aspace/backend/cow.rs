@@ -310,6 +310,10 @@ impl CowBackend {
             return publish().map(Some);
         };
         let Some((FileBackend::Cached(cache), ..)) = &self.file else {
+            warn!(
+                "cached file page {} lost cached backend on mapping {:?}",
+                source.page_number, self.mapping_id
+            );
             return Ok(None);
         };
         cache.with_current_read_backing(
@@ -318,6 +322,38 @@ impl CowBackend {
             &source.backing,
             publish,
         )
+    }
+
+    pub(super) fn can_defer_busy_cached_leaf(
+        &self,
+        vaddr: VirtAddr,
+        page_size: usize,
+        leaf_flags: MappingFlags,
+        page: &PageObject,
+    ) -> bool {
+        if self.shared || page_size != PAGE_SIZE_4K || leaf_flags.contains(MappingFlags::WRITE) {
+            return false;
+        }
+        let Some((FileBackend::Cached(_), base, start, end)) = &self.file else {
+            return false;
+        };
+        let Some(source) = page.frame().provider::<CachedFilePage>() else {
+            return false;
+        };
+        let Some(offset) = vaddr
+            .as_usize()
+            .checked_sub(base.as_usize())
+            .and_then(|rel| start.checked_add(rel as u64))
+        else {
+            return false;
+        };
+        let Some(limit) = offset.checked_add(PAGE_SIZE_4K as u64) else {
+            return false;
+        };
+        if !offset.is_multiple_of(PAGE_SIZE_4K as u64) || end.is_some_and(|end| limit > end) {
+            return false;
+        }
+        u32::try_from(offset / PAGE_SIZE_4K as u64).is_ok_and(|num| num == source.page_number)
     }
 
     pub(crate) const fn mapping_id(&self) -> MappingId {
@@ -1741,7 +1777,9 @@ impl MappingExecution for CowBackend {
         let mut materialization = PteMaterialization::with_capacity(capacity)?;
         for (vaddr, page_size, paddr) in leaves {
             // PROT_NONE disables translation while retaining the physical
-            // owner. Fork must preserve that owner and its inaccessible PTE.
+            // owner. Fork preserves private owners and their inaccessible PTEs;
+            // busy cache-backed leaves that remain rebuildable from the file
+            // cache are deferred during child slot publication.
             let page = self
                 .page_object_for_frame(paddr)
                 .ok_or(StarryError::BadState)?;
