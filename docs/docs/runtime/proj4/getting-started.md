@@ -632,7 +632,7 @@ SG2002 上则要关注摄像头采集帧率和每帧的分段耗时，`akars` �
 
 ### 9.2 RK3588 实机注意事项
 
-**底盘和机械臂那两路串口在 Starry 下没有设备节点。** 这块板的内核设备树（`platforms/axplat-dyn/boards/orangepi-5-plus/hardware/orangepi-5-plus.dtb`）里九条 uart 只有 `uart9` 是 `okay`，其余全是 `disabled`，连控制台走的那一条也是——控制台是内核按 bootargs 里的 `console=` 单独初始化的，不经过设备树枚举。驱动枚举会跳过 `disabled` 的节点（`drivers/rdrive/tests/fdt_probe.rs` 里有测试钉住这个行为），所以按 1.3 记下的那两路串口在 Starry 里打不开。想在 Starry 下真正驱动车轮和机械臂，要先把这两个节点在设备树里打开，那涉及 pinctrl 和时钟，属于仓库改动；在那之前，动作部分在 Linux 侧验证，Starry 侧先跑推理那一段。
+**底盘和机械臂那两路串口在 Starry 下没有设备节点。** 这块板的内核设备树（`platforms/axplat-dyn/boards/orangepi-5-plus/hardware/orangepi-5-plus.dtb`）里共有 10 个串口节点，只有 `uart9` 是 `okay`，其余全是 `disabled`，连控制台走的那一条也是——控制台是内核按 bootargs 里的 `console=` 单独初始化的，不经过设备树枚举。驱动枚举会跳过 `disabled` 的节点（`drivers/rdrive/tests/fdt_probe.rs` 里有测试钉住这个行为），所以按 1.3 记下的那两路串口在 Starry 里打不开。想在 Starry 下真正驱动车轮和机械臂，要先把这两个节点在设备树里打开，那涉及 pinctrl 和时钟，属于仓库改动；在那之前，动作部分在 Linux 侧验证，Starry 侧先跑推理那一段。
 
 **Starry 下板载网卡不稳。** 运行中会打印 `realtek-rtl8125: transmit failed: Again`，SSH 会话会断。跑耗时较长的命令时把结果从串口读，不要指望 SSH 撑到结束。
 
