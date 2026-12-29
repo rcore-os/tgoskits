@@ -6,9 +6,11 @@
 
 ### 1.1 本次验收
 
-首批板型为 ROC-RK3568-PC 和 OrangePi-5-Plus。两板保持板载 U-Boot 不变，仅在内存中设置临时 U-Boot 变量并把 FIT 装入 RAM，不持久化环境变量，也不执行 fsck。每块板须在同一租约中依次留下文件、网络传输和第二内核三段证据：先由 axloader 通过 `open_readonly_volume()` 以严格只读方式打开板卡 TOML 指定的普通文件（遇到脏 ext4 卷直接中止，不回放日志、不写盘），输出分区、路径、长度与摘要；再按显式传输模式（`--transport session` 默认，或 `--transport direct` 走 v7）完成内核取得与校验；最后由第二内核输出带本轮 `axloader.run_id=` 的 `HOST_CMDLINE:` 与 `Hello, world!`。仅设备枚举、获得 IP、返回 HTTP 202 或打印跳转地址都不能判定通过。
+首批板型为 ROC-RK3568-PC 和 OrangePi-5-Plus。两板保持板载 U-Boot 不变，仅由原 U-Boot 选择装载器 FIT 与初始板级 DTB 装入 RAM 并设置临时变量；不刷写存储、不持久化环境变量、不引入 U-Boot 菜单、不修改目标 OS 代码、不新增 CI 工作流，也不执行 fsck。两板构建预设均启用 `direct-el2`，在非 VHE EL2 上运行并直接向目标交接 EL2；`qemu-aarch64` 预设继续运行在 EL1。
 
-本次以网络传送目标内核、文件系统独立读通为最小闭环。板上不预装内核文件，不落盘缓存上传内容，不改 U-Boot 环境或启动顺序，不写 A/B 槽。安装、升级、断电恢复和持久启动策略单独设计。保留已有 UEFI 与 LoongArch 路径，首批目标采用项目构建的 ArceOS AArch64 Image。需要 EL2 的 Axvisor 和任意外部二进制的兼容性另行验证。
+每块板须在同一租约中依次留下文件、网络传输和第二内核三段证据：先由 axloader 通过 `open_readonly_volume()` 以严格只读方式打开板卡 TOML 指定的普通文件（遇到脏 ext4 卷直接中止，不回放日志、不写盘），输出分区、路径、长度与摘要；再按显式传输模式（默认 `--transport session` 复用现有 `ostool-server` 会话文件与串口 `AXFETCH`，或 `--transport direct` 走可路由 HTTP v7）完成载荷取得与校验；最后由第二内核完成验收输出。默认内置 `arceos-helloworld` 载荷须输出带本轮 `axloader.run_id=` 的 `HOST_CMDLINE:` 与 `Hello, world!`；通过 `--kernel` 传入自定义未压缩可重定位 AArch64 `Image` 时，须在 `runtime_handoff_devices_stopped` 之后匹配 `--success-regex`。仅设备枚举、获得 IP、返回 HTTP 202 或打印跳转地址都不能判定通过。
+
+本次以网络传送载荷、文件系统独立读通为最小闭环。板上不预装内核文件，不落盘缓存上传内容，不改 U-Boot 环境或启动顺序，不写 A/B 槽。安装、升级、断电恢复和持久启动策略单独设计。UEFI 原生路径保留 ACPI，并仅在 `ExitBootServices` 前接受可选 FDT；LoongArch `arceos-efi` 在 post-EBS 阶段不接受 DTB。任意外部非标准镜像或压缩载荷不在此兼容范围内，未验证目标不在本文宣称通过。
 
 ### 1.2 方案选择
 
@@ -29,10 +31,11 @@
 
 | 当前调用方 | 运行环境 | 镜像来源 | 目标契约 |
 | --- | --- | --- | --- |
-| x86_64、LoongArch 原生装载器 | UEFI | HTTP | ELF，固件服务仍可用 |
+| x86_64、LoongArch 原生装载器 | UEFI | HTTP v7 | ELF；保留 ACPI，仅在 EBS 前接受可选 FDT |
 | RISC-V 本地装载器 | UEFI | ESP | ELF，内核从同一介质读可选参数和归档 |
-| LoongArch ArceOS 装载器 | ArceOS | HTTP | 固定位置 ELF，继承 EFI 状态 |
-| RK3568、RK3588 内存装载器 | ArceOS | HTTP | ARM64 Image，直接传递 DTB |
+| LoongArch ArceOS 装载器 | ArceOS (`arceos-efi`) | HTTP v7 | 固定位置 ELF，post-EBS 继承 EFI 状态，不接受 DTB |
+| QEMU AArch64 内存装载器 | ArceOS (`arceos-direct`) | HTTP v7 | EL1，未压缩可重定位 ARM64 `Image`，可选 DTB 与 `initramfs` |
+| RK3568、RK3588 内存装载器 | ArceOS (`direct-el2`) | 会话拉取或 HTTP v7 | 非 VHE EL2，未压缩可重定位 ARM64 `Image`，可选 DTB 与 `initramfs` |
 
 公共库使用 `no_std` 和 `alloc`，只处理协议、镜像结构与状态转换。环境适配器依赖公共库。平台装配选择实际目标，公共业务无须按架构或板名分支。按 Stepdown Rule 从入口往下展开，每一步只表达一个阶段。
 
@@ -63,7 +66,9 @@ UEFI 和 ArceOS 的网络启动共用一次请求的处理顺序。公共层先�
 
 UEFI TCP4 在等待期间推进公告和串口，确认固件不再使用异步请求后才能释放缓冲。ArceOS 使用套接字和运行时控制台。两端在准备镜像时只借用经过校验的字节，返回的交接对象独占目标资源。发送失败时 UEFI 还要撤销已安装的固件状态，撤销失败进入复位路径。ArceOS 释放临时分配。一次提交成功之后，调用方才能消费交接对象。RISC-V 的本地装载路径不实例化 HTTP 服务。
 
-AArch64 板卡测试在未设置 `axloader.fetch=` 时始终运行上述 v7 服务端路径；启用 `session` 拉取模式时，`fetch::run_pull()` 先按 `axloader.fetch=` 校验清单摘要，再通过 HTTP GET 取得内核并校验长度与 SHA-256，最后复用同一个 `BootJobStore` 与 `Arm64Backend` 完成准备，不接受 `initramfs`，也不宣称执行了 v7 入站事务或 v7 上传。
+AArch64 板卡在未设置 `axloader.fetch=` 时始终运行上述 v7 服务端路径；启用 `session` 拉取模式时，`fetch::run_pull()` 先按 `axloader.fetch=` 校验紧凑清单摘要，再通过 HTTP GET 取得 `kernel.bin` 以及清单声明的同级 `target.dtb`、`initramfs.bin`，逐项核对长度与 SHA-256，最后复用同一个 `BootJobStore` 与 `Arm64Backend` 完成准备。`session` 模式不构成 v7 入站事务，也不宣称执行了 v7 上传。
+
+v7 控制面使用类型化能力声明：`GET /api/v1/status` 返回 `boot_capabilities`（包含 `dtb`、`max_kernel_bytes`、`entry_el`），`DeviceBootJob` 可声明可选 `dtb` 描述符，`DeviceBootStatus` 通过 `dtb_received` 反映接收进度，上传端点为 `PUT /api/v1/boot/jobs/{id}/dtb`（上限 `MAX_HTTP_BOOT_DTB_BYTES` = 2 MiB）。`default_boot_capabilities()` 仅在 `arceos-direct` 与原生 UEFI 上置 `dtb = true`，LoongArch `arceos-efi`（post-EBS）保持 `dtb = false` 并以 `409 dtb_unsupported` 拒绝携带 DTB 的清单。原生 UEFI 仅在 `ExitBootServices` 前通过 `PreparedHandoff::prepare_with_dtb()` 将校验后的 FDT 装入 `EfiACPIReclaimMemory` 下的 `FDT_TABLE_GUID`，保留既有 ACPI 表且在取消或返回时恢复原表项。
 
 OTA 使用已有槽状态机。介质操作继续由对应环境执行，保留 UEFI 逐段写入非活动槽的方式和 LoongArch 的持久身份。AArch64 上 `ota` 为空并拒绝更新请求，无需模拟稳定槽。
 
@@ -93,21 +98,44 @@ axloader 启动后，UEFI 和 ArceOS 使用相同的 `AXLOADER-SERIAL/1` 帧格�
 
 复用 `ax-block`、`ax-fs-ng` 和已有分区选择，通过 `open_readonly_volume()`（`VolumeAccess::ReadOnly`）以严格只读方式访问指定文件并限长分段读取。挂载前确认不会触发介质写入或日志回放，脏 ext4 卷直接中止并报错，不做 fsck。指定文件缺失、空文件、越界或 I/O 错误单独输出 `axloader_file_error:`，不改读内存根或其他分区；诊断允许继续执行后续网络步骤，但缺少匹配的 `axloader_file_ok:` 仍判定最终失败。关闭句柄后继续网络流程，磁盘与网络结果分开记录。
 
-`cargo xtask axloader test board` 通过 `--transport session|direct` 显式选择内核传输方式，默认使用面向 `ostool` 私有子网的 `session` 模式。在 `session` 模式下，宿主将实际内核暂存为 `ostool` 临时会话文件 `kernel.bin`，把紧凑 `DeviceBootJob` 清单 JSON（`initramfs` 固定为 `None`）的 SHA-256 通过 RAM 中临时 U-Boot `bootargs` 的 `axloader.fetch=<64位小写十六进制>` 传入；板端在取得串口输入权后输出身份帧和 `axloader_fetch_ready`，宿主匹配本轮身份后通过受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`fetch::run_pull()` 先核对清单 SHA-256 与 `axloader.fetch=` 一致，再仅允许明文 `http://` IPv4:port/path 执行 HTTP GET（拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`），核对 `Content-Length` 与 SHA-256，最后交由同一 `BootJobStore` 与 `Arm64Backend` 准备交接并输出 `axloader_fetch_ok: bytes=... sha256=...`（失败输出 `axloader_fetch_error: ...` 并中止）。`session` 不是 v7 入站任务，也不声称完成了 v7 上传。
+`cargo xtask axloader test board` 通过 `--transport session|direct` 显式选择载荷传输方式，默认使用复用现有 `ostool-server` U-Boot 板卡租约的 `session` 模式（无需升级服务端）。宿主端支持 `--board`、`--server`、`--port`、`--board-id`、`--wait-secs`（默认 `300`）、`--board-config`、`--device-host`（仅配合 `--transport direct`）、`--device-port`（默认 `2999`），并支持自定义载荷参数 `--kernel`、`--target-dtb`、`--overlay`、`--initramfs`、`--cmdline` 与 `--success-regex`。不传 `--kernel` 时默认构建内置 `arceos-helloworld`；传入 `--kernel` 时必须同时提供 `--success-regex`，`--target-dtb`、`--overlay`、`--initramfs`、`--cmdline` 均依赖 `--kernel`，可重复的 `--overlay` 依赖 `--target-dtb` 并按给定顺序经宿主 `fdtoverlay` 合并后再发送。
 
-未传入 `axloader.fetch=` 的设备始终进入 v7 服务端模式；显式传入 `--transport direct` 时要求宿主网络可达实验板 IP，并支持可选 `initramfs`（`--device-host` 仅允许配合 `direct` 使用）。v7 使用 `ax-net` 与实际可达的 IPv4 接口，MAC、广播源与监听地址来自同一接口；每次运行生成新代次，缺少可靠启动熵时由宿主通过本轮临时 `axloader.seed=` 注入一次性随机值，不持久化。沿用 UDP 2998 公告、TCP 2999、实际串口身份和显式 `direct` 或 `bound` 授权，并输出 `network_ready: arch=aarch64 mac=... ip=... port=2999 epoch=...`。
+在 `session` 模式下，宿主将 `kernel.bin` 以及按需声明的同级 `target.dtb`、`initramfs.bin` 暂存为 `ostool` 临时会话文件，把紧凑 `DeviceBootJob` 清单 JSON（含可选 `dtb` 与 `initramfs` 描述符）的 SHA-256 写入 RAM 中临时 U-Boot `bootargs` 的 `axloader.fetch=<64位小写十六进制>`；板端取得串口输入权后输出身份帧和 `axloader_fetch_ready`，宿主匹配本轮 `axloader.seed` 后经受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`fetch::run_pull()` 校验清单 SHA-256 后，仅允许明文 `http://` IPv4:port/path 执行 HTTP/1.1 GET（拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`）；存在 `dtb` 或 `initramfs` 时，通过 `sibling_url()` 严格将末尾 `/kernel.bin` 替换为 `/target.dtb` 或 `/initramfs.bin`。逐项核对 `Content-Length` 与 SHA-256 后交由同一 `BootJobStore` 与 `Arm64Backend` 准备交接，输出 `axloader_fetch_ok: bytes=... sha256=...`（失败输出 `axloader_fetch_error: ...` 并中止）。
 
-沿用 v7 的版本、epoch、绑定、长度、摘要、取消和首错检查。只在可信实验网使用，摘要只能证明传输一致。主机不指定地址、入口或架构。板端固定接收未压缩 AArch64 Image、v7 模式下可选 `initramfs` 与命令行，拒绝错误格式。传递给第二内核的命令行由 `payload_cmdline()` 按白名单仅保留 `console=`、`earlycon=` 与本轮 `axloader.run_id=`，不传递装载器的 `root=`、`axloader.seed=` 或 `axloader.fetch=`。
+未传入 `axloader.fetch=` 的设备始终进入 v7 服务端模式；显式传入 `--transport direct` 时要求宿主可路由到实验板 IP（可配合 `--device-host` 覆盖），经 HTTP v7 上传内核与可选 `target.dtb`、`initramfs`。v7 使用 `ax-net` 与实际可达的 IPv4 接口，MAC、广播源与监听地址来自同一接口；缺少可靠启动熵时由宿主通过本轮临时 `axloader.seed=` 注入一次性随机值，不持久化。沿用 UDP 2998 公告、TCP 2999、实际串口身份和显式 `bound` 授权，并输出 `network_ready: arch=aarch64 mac=... ip=... port=2999 epoch=...`。
+
+沿用 v7 的版本、epoch、绑定、长度、摘要、取消和首错检查，只在可信实验网使用，摘要仅证明传输一致。主机不指定装载地址、入口或架构。内置 `arceos-helloworld` 载荷的命令行由 `payload_cmdline()` 按白名单仅保留 `console=`、`earlycon=` 与本轮 `axloader.run_id=`，不会透传装载器的 `root=`、`axloader.seed=`、`axloader.fetch=` 或 `irqchip.gicv3_nolpi=1`。自定义 `--kernel` 传入 `--cmdline` 时原样透传（不注入 `console=` 或 `axloader.run_id=`）。
 
 ### 3.2 内存与处理器
 
-按 [someboot 的 Image 头](../../boot/someboot/src/arch/aarch64/head.rs) 解析小端字段，检查魔数、标志、文件长度、非零 `image_size`、`text_offset` 和每次地址运算。装载范围覆盖 BSS 和启动栈。用 `ax-alloc` 的 `PageRequest` 与 `OwnedPages` 申请连续物理页，满足 2 MiB 基址与偏移关系，禁止写固定空闲地址。单独持有归档、设备树和交接代码页，核对边界、保留区与不重叠条件。分配失败显式拒绝，事务取消释放所有临时页。
+AArch64 直接交接按 [Linux AArch64 启动规范第 2、4 节](https://docs.kernel.org/arch/arm64/booting.html) 和 [someboot Image 头](../../boot/someboot/src/arch/aarch64/head.rs) 执行，仅接受未压缩、小端、4 KiB 或未指定页大小、置位 `FLAG_PHYS_PLACEMENT_ANY`（bit 3）且可重定位的标准 `Image`。`boot/axloader/src/arm64_image.rs` 与宿主 `payload.rs` 检查魔数 `ARM\x64`、非零入口指令（`code0`/`code1`）、非零 `image_size >= file_len`、4 KiB 对齐且小于 2 MiB 的 `text_offset` 以及所有地址运算溢出；拒绝 ELF 与 gzip 压缩载荷，内核上限为 `MAX_ARM64_KERNEL_BYTES`（128 MiB）。不满足上述约束的外部镜像在准备阶段直接拒绝。
 
-用项目 FDT 组件复制当前硬件树，保留内存保留表、设备关系和 CPU 拓扑。重建 `/chosen/bootargs`，清理旧 initrd 和装载器专用参数，有归档才写新起止物理地址。新 DTB 按 8 字节对齐、大小不超过 2 MiB。检查 initrd 和内核位于架构允许的共同窗口。旧树保持原样，准备失败可以重试。
+`boot/axloader/src/arm64.rs` 使用 `ax-alloc` 的 `PageRequest` 与 `OwnedPages` 申请连续物理页，按 2 MiB 对齐基址加 `text_offset` 放置内核并覆盖 BSS 与启动栈，禁止写入固定空闲地址。可选 `initramfs` 与内核须共享同一 1 GiB 对齐、至多 32 GiB 的窗口（`kernel_initrd_allocation_windows()`）；输出根 `#address-cells == 1` 时进一步限制在 4 GiB 以下。输出 DTB 按 8 字节对齐且不超过 `MAX_DTB_SIZE`（2 MiB），实时源 DTB 不超过 `MAX_SOURCE_DTB_SIZE`（16 MiB）。内核、归档、DTB、跳板与过渡页表必须两两不重叠，且避开实时源 DTB、`memreserve`、`/reserved-memory`、平台非空闲区以及运行时执行快照范围。
 
-在 `ax_runtime::handoff::supported()` 与所有装载检查通过后才回复 202。回复写失败丢弃本次准备，保留 ready 事务。成功后关闭流、监听器和所有生产者，由 [运行时终止流程](../../components/runtime/ax-runtime/src/handoff.rs) 完成文件系统、块设备、网络、串口及 IRQ 收尾。停稳失败走现有终止错误路径，禁止跳内核。最后在受控的恒等映射中完成缓存同步、屏蔽中断、关闭对应异常级的 MMU，使用物理地址跳转，`x0` 指向 DTB，`x1..x3` 清零。此阶段不分配、不访问旧栈、不再回到运行时。目标由自己的 [kernel_entry](../../boot/someboot/src/arch/aarch64/entry.rs) 建立栈与新页表。
+`boot/axloader/src/arm64/dtb.rs` 与 `dtb/parse.rs` 负责源/目标 DTB 校验与合并。未传自定义 `--target-dtb` 时直接克隆实时固件树；传入显式目标 DTB 时，先要求 `totalsize` 与缓冲长度一致、显式根 `#address-cells`/`#size-cells`（1 或 2）、无重复关键节点/属性，且根 `compatible` 首项与实时板卡完全一致（`check_board_compatible()`）。随后合入 `memreserve`、按目标根单元宽度重编码实时 `/memory` 节点、合并 `/reserved-memory` 与 `/psci`，最后重建 `/chosen`（清除旧 `bootargs`、`linux,initrd-*`、`rng-seed`、`kaslr-seed`、`axloader,*`、`linux,uefi-*`，在目标缺少 `stdout-path` 且实时路径有效时继承，仅在有归档时写入起止物理地址）并重新执行结构与保留区校验。
 
-第二个内核在打开缓存前就会复用第一阶段的早期内存，包括页表、启动栈和每 CPU 数据区。仅清理目标镜像和 DTB 无法排除旧脏行回写。最后的 [EL1 跳板](../../components/arch/ax-cpu/src/arch/aarch64/boot.rs) 在禁止缓存填充后，按层、组和路清理并失效数据缓存，再同步指令缓存与 TLB。此时只使用寄存器。入口限定为单核独占缓存层次、设备已停稳且更高异常级允许 EL1 执行该维护指令的环境。
+对 `/reserved-memory` 中的零长度固件占位符，`parse.rs` 会剔除长度为 0 的 `reg` 元组，使其解析为 `reg_ranges: None`：实时树中的空占位符（既无非零 `reg` 也无 `size`）不会被误导入或误保留；静态目标树中全部 `reg` 为零长度且 `no-map`/`reusable` 属性一致的占位符节点会保留其目标 phandle，仅在存在对应实时保留区时填入实时 `reg` 地址，绝不覆盖目标树中的真实分配。若实时与目标保留区在 `no-map` 上冲突，或目标树禁用了实时 `/reserved-memory` 或 `/psci` 节点，准备阶段直接中止。
+
+两块 Rockchip 板的装载器配置 `board-orangepi-5-plus.toml` 与 `board-roc-rk3568-pc.toml` 均仅在装载器阶段传入 `irqchip.gicv3_nolpi=1`。该参数确保 GICv3 LPI 在装载器运行期保持未初始化，避免其引用的内存表在交接后成为悬空引用，干扰目标内核初始化中断控制器；该参数不会由 `payload_cmdline()` 透传给第二内核。平台固件与 EL3 须满足基本前提：初始化 `CNTFRQ_EL0`（`arm64.rs` 拒绝 `0`），维持与合并后 `/psci` 节点一致的 PSCI 方法与兼容性；运行在 EL1 时，高异常级还须允许 EL1 按组和路执行缓存维护（例如保持 `HCR_EL2.TSW` 清零）。
+
+只有在 `ax_runtime::handoff::supported()` 与全部装载检查通过后才回复 `202`（v7 模式）或继续交接（`session` 模式）。`202` 写失败会丢弃本次准备并保留 ready 事务；成功后关闭连接、监听器和所有生产者，由 [运行时终止流程](../../components/runtime/ax-runtime/src/handoff.rs) 完成设备与 IRQ 收尾。停稳后，`arm64.rs` 将内核、归档、DTB 和跳板清理并失效到 PoC，将过渡页表清理到 PoC，再调用 [EL1/EL2 跳板](../../components/arch/ax-cpu/src/arch/aarch64/boot.rs)。两个异常级均要求 4 级 4 KiB 分页（`va_bits` 在 `40..=48`）、`MAIR` 槽 1 为 `0xff`（Normal Write-Back RW-alloc）及全局 RO+X Normal 叶表项；EL1（`qemu-aarch64`）要求 `TCR_EL1.EPD0 == 0` 并安装恒等 `TTBR0_EL1` 跳板，非 VHE EL2（两块 Rockchip 板 `direct-el2`）要求 `HCR_EL2.E2H == 0` 并同时映射当前虚拟地址上的切换存根与物理恒等跳板。
+
+跳板在屏蔽 DAIF 后关闭定时器比较器（`CNTP_CTL_EL0`、`CNTV_CTL_EL0`；EL2 同时关闭 `CNTHP_CTL_EL2`、打开 `CNTHCTL_EL2.{EL1PCEN,EL1PCTEN}`、清零 `CNTVOFF_EL2` 并清除二阶段与虚拟化陷入：`HCR_EL2 = RW`、`VTTBR_EL2 = 0`、`HSTR_EL2 = 0`、`CPTR_EL2 = 0x33ff`、`MDCR_EL2 &= 0x1f`），清除 `SCTLR_EL{1,2}.{M,C,I}`，仅使用寄存器按层、组和路清理并失效直到 `CLIDR_EL1.LoC` 的所有数据与统一缓存（支持标准与 `FEAT_CCIDX` `CCSIDR_EL1`），重置 `CSSELR_EL1`，执行 `ic iallu` 与 TLB 失效（EL1 为 `vmalle1`，EL2 为 `alle2` + `alle1`），以 `x0 = dtb_pa`、`x1..x3 = 0` 跳转至内核物理入口。该路径限定为单核独占缓存层次、所有设备与 DMA 已停稳的环境；目标随后由自身入口建立栈与页表。
+
+### 3.3 启动寄存器与固件边界
+
+以 [Linux AArch64 启动协议](https://docs.kernel.org/arch/arm64/booting.html) 为交接契约。装载器只配置当前异常级有权访问的寄存器。它不通过临时降级来选择操作系统。两块真板由 U-Boot 交给非安全 EL2，QEMU 的 EL1 预设不用于验证虚拟化内核。
+
+| 检查位置 | 责任与失败行为 |
+| --- | --- |
+| 镜像准备 | 检查当前 EL、翻译几何、非零计数器频率和 GIC。GICv3 在 EL2 要求 `ICC_SRE_EL2.{SRE,Enable}` 已置位。读取所有重分发器的 `GICR_CTLR.EnableLPIs`，若有活动 LPI，拒绝交接。 |
+| 设备停稳后 | 清理目标缓冲和过渡页表，在恒等映射上关闭地址转换与缓存，完成缓存和 TLB 维护。使用同一 EL 的直接分支，保留目标自己初始化的权利。 |
+| 内核物理入口 | 可用裸 Image 在建栈前读取 `CurrentEL`、`DAIF`、`SCTLR_ELx`、`CNTFRQ_EL0` 和启动参数。EL2 下还可读回 `HCR_EL2.VM`、`CNTVOFF_EL2`、`CNTHCTL_EL2` 与 `ICC_SRE_EL2`。检查 `x0` 的对齐和 FDT 魔数，并验证 `x1 | x2 | x3 == 0`。 |
+| 固件与次级核 | EL3 负责安全状态、`SCR_EL3.HCE`、跨核一致的 FIQ 路由、GIC 系统寄存器访问和平台扩展配置。固件还需保证计数器、缓存一致性域及 PSCI 启动条件。EL2 无法证明所有 EL3 寄存器的值，需另查固件及目标内核各核上线记录。 |
+
+### 3.4 服务端与依赖
+
+[ostool 的扩展](https://github.com/drivercraft/ostool/pull/244) 保持线上协议 v7，Rust 类型升级到 0.7。装载器在 `Cargo.toml` 固定协议提交 `390ec615`。可独立发布的 `axbuild` 保留已发布的 0.6 依赖，用私有序列化结构承载可选字段。待扩展版正式发布后，可以统一依赖并移除这层兼容代码。现有板池的 `session` 测试不依赖新版服务部署。
 
 ## 4. 验证与回退
 
@@ -119,4 +147,4 @@ axloader 启动后，UEFI 和 ArceOS 使用相同的 `AXLOADER-SERIAL/1` 帧格�
 
 ### 4.2 实板证据
 
-两板分别保留构建配置、产物摘要、租约运行记录、只读文件证明（`axloader_file_ok:`）、传输证明（`session` 为 `axloader_fetch_ok:`，`direct` 为与 HTTP v7 一致的 `network_ready:` 与 `epoch`）、有序交接标记（`ready_to_handoff`、`runtime_handoff_devices_stopped`）以及第二内核输出（含本轮 `axloader.run_id=` 的 `HOST_CMDLINE:` 与 `Hello, world!`）。实际验证结果归入对应拉取请求，本文不宣称未验证目标已通过。清理只释放本次作业和租约，板上无待回滚文件或环境变量，板载 U-Boot 与启动顺序保持原样。
+两板分别保留构建配置、产物摘要、租约运行记录、只读文件证明（`axloader_file_ok:`）、传输证明（`session` 为 `axloader_fetch_ok:`，`direct` 为与 HTTP v7 一致的 `network_ready:` 与 `epoch`）、有序交接标记（`ready_to_handoff`、`runtime_handoff_devices_stopped`）以及第二内核结果（默认载荷为含本轮 `axloader.run_id=` 的 `HOST_CMDLINE:` 与 `Hello, world!`，自定义 `--kernel` 为在 `runtime_handoff_devices_stopped` 之后匹配的 `--success-regex`）。实际验证结果归入对应拉取请求，本文不宣称未验证目标已通过。清理只释放本次作业和租约，板上无待回滚文件或环境变量，板载 U-Boot 与启动顺序保持原样。
