@@ -48,6 +48,23 @@ impl Snapshots {
     }
 }
 
+impl DirectoryPage {
+    // Only cookies that the engine actually returned can resume a page.
+    // A seek into a record must go through the native directory parser.
+    fn resume(&self, offset: u64) -> Option<usize> {
+        if offset == self.offset {
+            return Some(0);
+        }
+        if offset == self.end && self.next == self.end {
+            return Some(self.entries.len());
+        }
+        self.entries
+            .binary_search_by_key(&offset, |(_, cookie)| *cookie)
+            .ok()
+            .map(|index| index + 1)
+    }
+}
+
 impl Identity {
     pub(in super::super) async fn stat(&self) -> VfsResult<Metadata> {
         let engine = &self.fs.engine;
@@ -73,23 +90,22 @@ impl Identity {
         Ok(value)
     }
 
-    // A decoded directory block is valid only for the exact resume cookie
-    // and the original metadata generations. Never hold the cache lock
-    // while calling a directory sink or allocating names.
+    // Readers hold the immutable page across delivery to the sink. A
+    // writer invalidates all its resume positions through the same pins.
     pub(in super::super) async fn directory_page(
         &self,
         offset: u64,
-    ) -> VfsResult<Arc<DirectoryPage>> {
+    ) -> VfsResult<(Arc<DirectoryPage>, usize)> {
         let engine = &self.fs.engine;
         let _mount = engine.admit()?;
         engine.check_live()?;
         let cache = &self.snapshots.directory;
         let saved = cache.lock_irqsave().clone();
         if let Some(page) = saved
-            && page.offset == offset
+            && let Some(index) = page.resume(offset)
             && page.observed.is_current()
         {
-            return Ok(page);
+            return Ok((page, index));
         }
         let op = Operation::ReadDirPage {
             ino: self.ino,
@@ -110,7 +126,7 @@ impl Identity {
             let old = cache.lock_irqsave().replace(page.clone());
             drop(old);
         }
-        Ok(page)
+        Ok((page, 0))
     }
 
     pub(in super::super) async fn read(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {

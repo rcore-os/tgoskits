@@ -43,9 +43,13 @@ fn journaled_mount_open_unlink_and_reopen() {
             let dir = context.resolve_async("/work").await?;
             let parent = dir.entry().downcast::<Inode>()?;
             check_file_fence(&parent).await?;
-            let before = parent.identity.directory_page(0).await?;
+            let (before, _) = parent.identity.directory_page(0).await?;
+            let cookie = before.entries[0].1;
+            let (resumed, first) = parent.identity.directory_page(cookie).await?;
+            assert!(Arc::ptr_eq(&before, &resumed));
+            assert_eq!(resumed.entries[first].0.name, b"..");
             image.check_mapped_writeback(&fs, &context).await?;
-            let after = parent.identity.directory_page(0).await?;
+            let (after, _) = parent.identity.directory_page(0).await?;
             let contains_runs = |entries: &[(::kext4::DirEntry, u64)]| {
                 entries.iter().any(|(entry, _)| entry.name == b"runs")
             };

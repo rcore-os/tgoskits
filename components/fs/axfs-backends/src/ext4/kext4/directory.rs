@@ -85,9 +85,10 @@ impl Inode {
     ) -> VfsResult<usize> {
         let mut offset = cursor.offset();
         loop {
-            let page = self.identity.directory_page(offset).await?;
-            if !page.entries.is_empty() || page.next >= page.end {
-                return Ok(emit(&page.entries, sink));
+            let (page, first) = self.identity.directory_page(offset).await?;
+            let entries = &page.entries[first..];
+            if !entries.is_empty() || page.next >= page.end {
+                return Ok(emit(entries, sink));
             }
             offset = page.next;
         }

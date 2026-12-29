@@ -19,10 +19,19 @@ pub(crate) fn wait<T>(future: impl Future<Output = VfsResult<T>>) -> VfsResult<T
     if !runtime.can_block() {
         return Err(VfsError::WouldBlock);
     }
+    // Only a pending operation needs a parking primitive. Poll again
+    // with the real waker before sleeping, including when completion
+    // raced with the first poll.
+    let mut future = pin!(future);
+    if let Poll::Ready(result) = future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        return result;
+    }
     let notice = runtime.notification();
     let waker = Waker::from(Arc::new(Notifier(notice.clone())));
     let mut context = Context::from_waker(&waker);
-    let mut future = pin!(future);
     loop {
         match future.as_mut().poll(&mut context) {
             Poll::Ready(result) => return result,
