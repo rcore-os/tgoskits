@@ -92,7 +92,7 @@ impl GuestBinding {
             host_vs,
             host_hs,
             host_henvcfg,
-            host_hstateen0: super::super::capability::read_hstateen0(),
+            host_hstateen0: crate::arch::current::capability::read_hstateen0(),
             _not_send_sync: PhantomData,
         };
         if let Some(saved) = binding.host_hstateen0 {

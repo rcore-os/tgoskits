@@ -1,4 +1,57 @@
-#[cfg(target_arch = "riscv32")]
+/// Privilege-owned assembly control mappings.
+///
+/// The shared trap and boot assembly uses these names; the selected privilege
+/// implementation supplies the definitions for its CSRs and trap-return form.
+macro_rules! __privilege_asm_macros {
+    () => {
+        r#"
+        .ifndef PRIV_ASM_MACROS_FLAG
+        .equ PRIV_ASM_MACROS_FLAG, 1
+
+        .macro PRIV_SWAP_SCRATCH reg
+            csrrw \reg, sscratch, \reg
+        .endm
+        .macro PRIV_CSRR_SCRATCH rd
+            csrr \rd, sscratch
+        .endm
+        .macro PRIV_CSRW_SCRATCH rs
+            csrw sscratch, \rs
+        .endm
+        .macro PRIV_CSRR_STATUS rd
+            csrr \rd, sstatus
+        .endm
+        .macro PRIV_CSRW_STATUS rs
+            csrw sstatus, \rs
+        .endm
+        .macro PRIV_CSRR_EPC rd
+            csrr \rd, sepc
+        .endm
+        .macro PRIV_CSRW_EPC rs
+            csrw sepc, \rs
+        .endm
+        .macro PRIV_CSRR_CAUSE rd
+            csrr \rd, scause
+        .endm
+        .macro PRIV_CSRR_TVAL rd
+            csrr \rd, stval
+        .endm
+        .macro PRIV_BRANCH_IF_USER status, tmp, label
+            andi \tmp, \status, 1 << 8
+            beqz \tmp, \label
+        .endm
+        .macro PRIV_BRANCH_IF_KERNEL status, tmp, label
+            andi \tmp, \status, 1 << 8
+            bnez \tmp, \label
+        .endm
+        .macro PRIV_RETURN_FROM_TRAP
+            sret
+        .endm
+
+        .endif"#
+    };
+}
+
+#[cfg(target_pointer_width = "32")]
 macro_rules! __asm_macros {
     () => {
         r#"
@@ -10,6 +63,17 @@ macro_rules! __asm_macros {
         .endm
         .macro STR rs2, rs1, off
             sw \rs2, \off*XLENB(\rs1)
+        .endm
+        .macro LW rd, mem
+            lw \rd, \mem
+        .endm
+        .macro SW rs, mem
+            sw \rs, \mem
+        .endm
+        // RV32 trap frames carry two tail words for 16-byte alignment.
+        .macro ZERO_TRAPFRAME_TAIL
+            STR zero, sp, 34
+            STR zero, sp, 35
         .endm
 
         .macro _asm_extable, from, to
@@ -25,11 +89,12 @@ macro_rules! __asm_macros {
 }
 
 #[cfg(feature = "fp-simd")]
-#[cfg(target_arch = "riscv32")]
+#[cfg(target_pointer_width = "32")]
 macro_rules! include_fp_asm_macros {
     () => {
         concat!(
             __asm_macros!(),
+            __privilege_asm_macros!(),
             r#"
             .ifndef FP_MACROS_FLAG
             .equ FP_MACROS_FLAG, 1
@@ -114,15 +179,21 @@ macro_rules! include_fp_asm_macros {
                 fmv.w.x f31, x0
             .endm
 
+            .macro CLEAR_FP_STATE
+                CLEAR_FLOAT_REGS
+                fscsr x0, x0
+            .endm
+
             .endif"#
         )
     };
 }
-#[cfg(target_arch = "riscv32")]
+#[cfg(target_pointer_width = "32")]
 macro_rules! include_asm_macros {
     () => {
         concat!(
             __asm_macros!(),
+            __privilege_asm_macros!(),
             r#"
             .ifndef REGS_MACROS_FLAG
             .equ REGS_MACROS_FLAG, 1
@@ -175,7 +246,7 @@ macro_rules! include_asm_macros {
     };
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(target_pointer_width = "64")]
 macro_rules! __asm_macros {
     () => {
         r#"
@@ -187,6 +258,15 @@ macro_rules! __asm_macros {
         .endm
         .macro STR rs2, rs1, off
             sd \rs2, \off*XLENB(\rs1)
+        .endm
+        .macro LW rd, mem
+            ld \rd, \mem
+        .endm
+        .macro SW rs, mem
+            sd \rs, \mem
+        .endm
+        // RV64 trap frames need no alignment tail words.
+        .macro ZERO_TRAPFRAME_TAIL
         .endm
 
         .macro _asm_extable, from, to
@@ -202,11 +282,12 @@ macro_rules! __asm_macros {
 }
 
 #[cfg(feature = "fp-simd")]
-#[cfg(target_arch = "riscv64")]
+#[cfg(target_pointer_width = "64")]
 macro_rules! include_fp_asm_macros {
     () => {
         concat!(
             __asm_macros!(),
+            __privilege_asm_macros!(),
             r#"
             .ifndef FP_MACROS_FLAG
             .equ FP_MACROS_FLAG, 1
@@ -291,16 +372,21 @@ macro_rules! include_fp_asm_macros {
                 fmv.d.x f31, x0
             .endm
 
+            .macro CLEAR_FP_STATE
+                CLEAR_FLOAT_REGS
+            .endm
+
             .endif"#
         )
     };
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(target_pointer_width = "64")]
 macro_rules! include_asm_macros {
     () => {
         concat!(
             __asm_macros!(),
+            __privilege_asm_macros!(),
             r#"
             .ifndef REGS_MACROS_FLAG
             .equ REGS_MACROS_FLAG, 1

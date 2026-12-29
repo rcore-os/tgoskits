@@ -4,7 +4,7 @@ pub use riscv::register::satp::{Mode as SatpMode, Satp};
 
 /// Reads the current supervisor translation register, including mode and ASID.
 pub fn read_satp() -> Satp {
-    riscv::register::satp::read()
+    super::privilege::read_satp()
 }
 
 /// Installs a mode, aligned physical root and hardware ASID, then invalidates
@@ -16,8 +16,10 @@ pub fn read_satp() -> Satp {
 /// CPU anchor and handoff data. The table owner manages remote retirement.
 pub unsafe fn install_page_table(mode: SatpMode, space: crate::mmu::HardwareAddressSpace) {
     let root = space.root().as_usize();
-    assert!(root & 4095 == 0 && root >> 56 == 0, "invalid SATP root");
+    assert!(root & 4095 == 0, "invalid SATP root");
+    #[cfg(target_pointer_width = "64")]
+    assert!(root >> 56 == 0, "invalid SATP root");
     // SAFETY: the owner retained the selected mode and table lifetime.
-    unsafe { riscv::register::satp::set(mode, space.hardware_tag() as usize, root >> 12) };
-    super::asm::flush_tlb(None);
+    unsafe { super::privilege::write_satp(mode, space.hardware_tag() as usize, root >> 12) };
+    super::privilege::flush_tlb_all();
 }

@@ -14,16 +14,25 @@
 
 //! RISC-V hardware capability probes that preserve the caller's trap binding.
 
+#[cfg(target_pointer_width = "64")]
 use core::{
     arch::{asm, naked_asm},
     mem::offset_of,
 };
 
+#[cfg(target_pointer_width = "64")]
 use riscv::register::{
     sstatus,
     stvec::{self, Stvec, TrapMode},
 };
 
+/// RV32 targets supported here do not implement the H extension.
+#[cfg(target_pointer_width = "32")]
+pub fn has_hypervisor_extension() -> bool {
+    false
+}
+
+#[cfg(target_pointer_width = "64")]
 /// Probes whether the current supervisor can access the H-extension CSRs.
 ///
 /// The probe temporarily installs a local vector with interrupts disabled.
@@ -36,7 +45,7 @@ pub fn has_hypervisor_extension() -> bool {
 
 /// Returns this hart's standard vector register length in bytes, if available.
 /// The probe preserves the vector bank and the original supervisor status.
-#[cfg(feature = "virtualization")]
+#[cfg(all(target_pointer_width = "64", feature = "virtualization"))]
 pub fn vector_register_bytes() -> Option<usize> {
     riscv::interrupt::supervisor::free(|| {
         let saved = sstatus::read().bits();
@@ -55,7 +64,7 @@ pub fn vector_register_bytes() -> Option<usize> {
 }
 
 /// Reads the optional H state-enable CSR without assuming Smstateen exists.
-#[cfg(feature = "virtualization")]
+#[cfg(all(target_pointer_width = "64", feature = "virtualization"))]
 pub(crate) fn read_hstateen0() -> Option<usize> {
     let (cause, value) = with_detect_trap::<0x60c>();
     (cause == 0).then_some(value)
@@ -67,15 +76,17 @@ pub(crate) fn read_hstateen0() -> Option<usize> {
 /// it at stack-owned state only for
 /// the three-instruction assembly window that can trap; both the success path
 /// and the trap vector restore the exact entry value before Rust runs again.
+#[cfg(target_pointer_width = "64")]
 #[inline]
 fn with_detect_trap<const CSR: usize>() -> (usize, usize) {
     let (sie, stvec) = init_detect_trap();
-    let mut state = DetectState::new(super::registers::read_sscratch());
+    let mut state = DetectState::new(crate::registers::read_sscratch());
     let value = run_csr_probe::<CSR>(&mut state);
     restore_detect_trap(sie, stvec);
     (state.result, value)
 }
 
+#[cfg(target_pointer_width = "64")]
 #[inline]
 fn run_csr_probe<const CSR: usize>(state: &mut DetectState) -> usize {
     let saved_sscratch = state.saved_sscratch;
@@ -99,6 +110,7 @@ fn run_csr_probe<const CSR: usize>(state: &mut DetectState) -> usize {
 }
 
 // Initialize environment for trap detection and filter in exception only
+#[cfg(target_pointer_width = "64")]
 #[inline]
 fn init_detect_trap() -> (bool, Stvec) {
     // clear SIE to handle exception only
@@ -127,6 +139,7 @@ fn init_detect_trap() -> (bool, Stvec) {
 }
 
 // Restore previous hardware states before trap detection
+#[cfg(target_pointer_width = "64")]
 #[inline]
 fn restore_detect_trap(sie: bool, stvec: Stvec) {
     // SAFETY: this is the inverse of init_detect_trap. The probe assembly has
@@ -140,6 +153,7 @@ fn restore_detect_trap(sie: bool, stvec: Stvec) {
 }
 
 /// Stack-owned state shared with the temporary probe trap vector.
+#[cfg(target_pointer_width = "64")]
 #[repr(C)]
 struct DetectState {
     saved_sscratch: usize,
@@ -148,6 +162,7 @@ struct DetectState {
     saved_t1: usize,
 }
 
+#[cfg(target_pointer_width = "64")]
 impl DetectState {
     const fn new(saved_sscratch: usize) -> Self {
         Self {
@@ -159,6 +174,7 @@ impl DetectState {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 /// Trap vector used only by the fixed-width CSR probe.
 ///
 /// Local interrupts are disabled while this vector is installed. It records

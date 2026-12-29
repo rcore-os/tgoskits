@@ -1,10 +1,6 @@
 //! Wrapper functions for assembly instructions.
 
 use ax_memory_addr::{PhysAddr, VirtAddr};
-use riscv::{
-    asm,
-    register::{satp, sstatus, stvec},
-};
 
 #[cfg(kernel_tls)]
 use crate::KernelTlsBase;
@@ -20,18 +16,18 @@ use crate::mmu::HardwareAddressSpace;
 pub fn address_space_tag_capacity() -> u32 {
     let irq = crate::interrupt::irqs_enabled();
     crate::interrupt::disable_irqs();
-    let original = satp::read();
-    #[cfg(target_arch = "riscv32")]
+    let original = super::privilege::read_satp();
+    #[cfg(target_pointer_width = "32")]
     const ASID_PROBE: usize = 0x1ff;
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(target_pointer_width = "64")]
     const ASID_PROBE: usize = u16::MAX as usize;
     // SAFETY: the original root and mode remain installed; only the ASID field
     // is probed and the complete register is restored below.
-    unsafe { satp::set(original.mode(), ASID_PROBE, original.ppn()) };
-    let mask = satp::read().asid();
+    unsafe { super::privilege::write_satp(original.mode(), ASID_PROBE, original.ppn()) };
+    let mask = super::privilege::read_satp().asid();
     // SAFETY: restore the exact architectural mode, ASID, and root preimage.
-    unsafe { satp::set(original.mode(), original.asid(), original.ppn()) };
-    asm::sfence_vma_all();
+    unsafe { super::privilege::write_satp(original.mode(), original.asid(), original.ppn()) };
+    super::privilege::flush_tlb_all();
 
     if irq {
         crate::interrupt::enable_irqs();
@@ -39,20 +35,6 @@ pub fn address_space_tag_capacity() -> u32 {
     mask.checked_add(1)
         .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(1)
-}
-
-#[cfg(feature = "uspace")]
-fn flush_tlb_asid(asid: u16) {
-    // A literal x0 in rs1 means every address; the register in rs2 selects one
-    // ASID. Passing numeric zero through the generic wrapper would select ASID
-    // zero instead of the architectural all-ASID encoding.
-    unsafe {
-        core::arch::asm!(
-            "sfence.vma x0, {asid}",
-            asid = in(reg) usize::from(asid),
-            options(nostack),
-        )
-    }
 }
 
 /// Installs one complete userspace identity into SATP.
@@ -79,32 +61,32 @@ pub unsafe fn install_user_address_space(address_space: HardwareAddressSpace) {
     // Preserve the boot-selected translation mode. Linux likewise replaces
     // only ASID and PPN when switching an MM; assuming Sv39 would corrupt an
     // Sv48/Sv57 kernel context.
-    let mode = satp::read().mode();
+    let mode = super::privilege::read_satp().mode();
     // SAFETY: the root is page-aligned and the typed tag fits SATP.ASID.
-    unsafe { satp::set(mode, asid, address_space.root().as_usize() >> 12) };
+    unsafe { super::privilege::write_satp(mode, asid, address_space.root().as_usize() >> 12) };
     if tagged {
-        flush_tlb_asid(address_space.hardware_tag());
+        super::privilege::flush_tlb_asid(address_space.hardware_tag());
     } else {
-        asm::sfence_vma_all();
+        super::privilege::flush_tlb_all();
     }
 }
 
 /// Allows the current CPU to respond to interrupts.
 #[inline]
 pub fn enable_irqs() {
-    unsafe { sstatus::set_sie() }
+    super::privilege::enable_irqs();
 }
 
-/// Makes the current CPU to ignore interrupts.
+/// Makes the current CPU ignore interrupts.
 #[inline]
 pub fn disable_irqs() {
-    unsafe { sstatus::clear_sie() }
+    super::privilege::disable_irqs();
 }
 
 /// Returns whether the current CPU is allowed to respond to interrupts.
 #[inline]
 pub fn irqs_enabled() -> bool {
-    sstatus::read().sie()
+    super::privilege::irqs_enabled()
 }
 
 /// Relaxes the current CPU and waits for interrupts.
@@ -112,26 +94,24 @@ pub fn irqs_enabled() -> bool {
 /// It must be called with interrupts enabled, otherwise it will never return.
 #[inline]
 pub fn wait_for_irqs() {
-    riscv::asm::wfi()
+    super::privilege::wait_for_irqs();
 }
 
 /// Waits for an interrupt after the caller masks local IRQ delivery.
 ///
 /// RISC-V `WFI` may resume for a locally enabled pending interrupt regardless
-/// of global `SIE`. Keeping `SIE` clear through `WFI` closes the scheduler
-/// wake-loss window. The function returns with local IRQs enabled.
+/// of global interrupt enable. Keeping global delivery clear through `WFI`
+/// closes the scheduler wake-loss window. The function returns with local IRQs
+/// enabled.
 #[inline]
 pub fn wait_for_irqs_disabled() {
-    debug_assert!(!irqs_enabled());
-    riscv::asm::wfi();
-    enable_irqs();
+    super::privilege::wait_for_irqs_disabled();
 }
 
 /// Halt the current CPU.
 #[inline]
 pub fn halt() {
-    disable_irqs();
-    riscv::asm::wfi() // should never return
+    super::privilege::halt();
 }
 
 /// Reads the current page table root register for user space (`satp`).
@@ -142,7 +122,7 @@ pub fn halt() {
 /// Returns the physical address of the page table root.
 #[inline]
 pub fn read_user_page_table() -> PhysAddr {
-    pa!(satp::read().ppn() << 12)
+    pa!(super::privilege::read_satp().ppn() << 12)
 }
 
 /// Reads the current page table root register for kernel space (`satp`).
@@ -169,8 +149,9 @@ pub fn read_kernel_page_table() -> PhysAddr {
 /// This function is unsafe as it changes the virtual memory address space.
 #[inline]
 pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
-    let mode = satp::read().mode();
-    unsafe { satp::set(mode, 0, root_paddr.as_usize() >> 12) };
+    let mode = super::privilege::read_satp().mode();
+    // SAFETY: the caller owns the address-space transition.
+    unsafe { super::privilege::write_satp(mode, 0, root_paddr.as_usize() >> 12) };
 }
 
 /// Writes the register to update the current page table root for user space
@@ -202,16 +183,9 @@ pub fn flush_icache_all() {
 #[inline]
 pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     if let Some(vaddr) = vaddr {
-        // A literal x0 in rs2 invalidates this address for every ASID.
-        unsafe {
-            core::arch::asm!(
-                "sfence.vma {addr}, x0",
-                addr = in(reg) vaddr.as_usize(),
-                options(nostack),
-            )
-        }
+        super::privilege::flush_tlb_address(vaddr.as_usize());
     } else {
-        asm::sfence_vma_all();
+        super::privilege::flush_tlb_all();
     }
 }
 
@@ -223,20 +197,6 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
 #[inline]
 pub fn update_mmu_cache(vaddr: VirtAddr) {
     flush_tlb(Some(vaddr));
-}
-
-/// Writes the Supervisor Trap Vector Base Address register (`stvec`).
-///
-/// # Safety
-///
-/// This function is unsafe as it changes the exception handling behavior of the
-/// current CPU.
-#[inline]
-pub unsafe fn write_trap_vector_base(stvec: usize) {
-    let mut reg = stvec::read();
-    reg.set_address(stvec);
-    reg.set_trap_mode(stvec::TrapMode::Direct);
-    unsafe { stvec::write(reg) }
 }
 
 /// Reads the current task's kernel thread pointer (`tp`).

@@ -19,7 +19,7 @@ pub use riscv::register::sstatus::{self, FS, Sstatus};
 #[cfg(kernel_tls)]
 pub use super::asm::{read_thread_pointer, write_thread_pointer};
 pub use super::{
-    current::context::FpState,
+    context::FpState,
     local_state::{CpuEntryState, TaskEntryState},
 };
 
@@ -351,10 +351,7 @@ pub unsafe fn write_tp(value: usize) {
 /// Reads supervisor scratch without interpreting its software-owned contents.
 #[inline]
 pub fn read_sscratch() -> usize {
-    let value;
-    // SAFETY: privileged code may read this CSR; no pointer is followed.
-    unsafe { core::arch::asm!("csrr {}, sscratch", out(reg) value, options(nostack)) };
-    value
+    super::privilege::read_scratch()
 }
 
 /// Installs supervisor scratch.
@@ -366,5 +363,5 @@ pub fn read_sscratch() -> usize {
 #[inline]
 pub unsafe fn write_sscratch(value: usize) {
     // SAFETY: the caller excludes entry and owns the new scratch binding.
-    unsafe { core::arch::asm!("csrw sscratch, {}", in(reg) value, options(nostack)) };
+    unsafe { super::privilege::write_scratch(value) };
 }

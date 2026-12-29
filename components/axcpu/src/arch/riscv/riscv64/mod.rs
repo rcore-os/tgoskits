@@ -1,27 +1,10 @@
-pub(crate) mod context;
-pub(crate) mod trap;
+//! RV64-only RISC-V extensions.
 
-pub(crate) mod paging;
-
-pub(crate) use super::{asm, barrier, boot, cache, interrupt, local_state, registers};
-
-#[cfg(feature = "uspace")]
-pub mod uspace;
-
-pub(crate) mod timer;
-
-// Preserve the native local-invalidation cost threshold.
-pub(crate) const TLB_RANGE_PAGE_LIMIT: usize = 64;
-
-pub(crate) mod capability;
+#[cfg(feature = "virtualization")]
+#[path = "entry/guest.rs"]
+mod guest;
+#[cfg(feature = "virtualization")]
+pub use guest::enter_guest;
 
 #[cfg(feature = "virtualization")]
 pub(crate) mod virtualization;
-
-pub(crate) mod entry;
-
-// Legacy RISC-V fixups use a section base; the other formats use each field.
-#[cfg(feature = "exception-table")]
-pub(crate) const EX_TABLE_RELATIVE_TO_START: bool = true;
-
-pub(crate) mod mmu;

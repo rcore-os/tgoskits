@@ -7,7 +7,7 @@ pub use context::{
     guest_page_fault_addr,
 };
 
-pub use super::entry::enter_guest;
+pub use super::super::entry::enter_guest;
 
 mod percpu;
 pub use percpu::PerCpu;

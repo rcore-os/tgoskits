@@ -7,16 +7,14 @@ pub fn init_trap() {
     unsafe extern "C" {
         fn trap_vector_base();
     }
-    unsafe {
-        #[cfg(feature = "uspace")]
-        riscv::register::sstatus::set_sum();
-        crate::asm::write_trap_vector_base(trap_vector_base as *const () as usize);
-    }
+    #[cfg(feature = "uspace")]
+    super::privilege::enable_user_memory_access();
+    super::privilege::install_trap_vector(trap_vector_base as *const () as usize);
 }
 
 /// Returns the current running address of the supervisor boot vector.
 pub fn boot_vector() -> usize {
-    super::current::entry::boot::vector()
+    super::entry::boot::vector()
 }
 
 /// Installs the supervisor boot vector in direct mode.
@@ -27,9 +25,7 @@ pub fn boot_vector() -> usize {
 /// mapped until the owner installs runtime vectors.
 pub unsafe fn install_boot_vector() {
     // SAFETY: the owner retains the CPU vector and the supervisor stack contract.
-    unsafe {
-        core::arch::asm!("csrw stvec, {}", in(reg) boot_vector(), options(nostack));
-    }
+    super::privilege::install_trap_vector(boot_vector());
 }
 
 /// Transfers to a boot entry on a fresh stack with one argument in a0.

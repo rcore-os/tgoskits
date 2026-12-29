@@ -3,29 +3,28 @@
 .global trap_vector_base
 trap_vector_base:
     // LinuxCurrent owns tp as the pinned execution-context header. In kernel
-    // mode sscratch is zero; immediately before sret to user it carries the
-    // kernel tp while user tp is live. This swap identifies the trap origin
+    // mode sscratch is zero; immediately before trap return to user it carries
+    // the kernel tp while user tp is live. This swap identifies the trap origin
     // without ever treating a userspace value as a CPU-area pointer.
-    csrrw   tp, sscratch, tp
+    PRIV_SWAP_SCRATCH tp
     bnez    tp, .Ltrap_from_user
 
     // Kernel trap: recover the interrupted current header and return
     // sscratch to its canonical zero state before any Rust can execute.
-    csrr    tp, sscratch
-    csrw    sscratch, zero
-    sw      t0, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
-    sw      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
-    lw      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
+    PRIV_CSRR_SCRATCH tp
+    PRIV_CSRW_SCRATCH zero
+    SW      t0, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
+    SW      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
+    LW      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
     addi    sp, sp, -{trapframe_size}
     // PUSH_GENERAL_REGS deliberately skips architectural x0. Initialize that
     // storage before Rust borrows RawTrapFrame as a complete typed value.
     STR     zero, sp, 0
-    STR     zero, sp, 34
-    STR     zero, sp, 35
+    ZERO_TRAPFRAME_TAIL
     PUSH_GENERAL_REGS
-    lw      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
+    LW      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
     STR     t1, sp, 5           // tf.regs.t0
-    lw      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
+    LW      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
     STR     t1, sp, 6           // tf.regs.t1
     addi    t1, sp, {trapframe_size}
     STR     t1, sp, 2           // tf.regs.sp
@@ -34,37 +33,36 @@ trap_vector_base:
 .Ltrap_from_user:
     // User trap: tp is now the trusted kernel current header and sscratch
     // retains the untrusted user tp until it is copied into UserContext.
-    sw      t0, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
-    sw      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
-    lw      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
-    lw      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
+    SW      t0, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
+    SW      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
+    LW      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
+    LW      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
     STR     sp, t1, 2           // tf.regs.sp
     mv      sp, t1
     PUSH_GENERAL_REGS
-    csrr    t1, sscratch
+    PRIV_CSRR_SCRATCH t1
     STR     t1, sp, 4           // tf.regs.tp
-    csrw    sscratch, zero
-    lw      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
+    PRIV_CSRW_SCRATCH zero
+    LW      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch0_offset})(tp)
     STR     t1, sp, 5           // tf.regs.t0
-    lw      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
+    LW      t1, %lo(__AX_CPU_TASK_ARCH_STATE_OFFSET + {thread_scratch1_offset})(tp)
     STR     t1, sp, 6           // tf.regs.t1
 
 .Ltrap_saved:
-    csrr    t1, sepc
-    csrr    t2, sstatus
+    PRIV_CSRR_EPC t1
+    PRIV_CSRR_STATUS t2
     STR     t1, sp, 32          // tf.sepc
     STR     t2, sp, 33          // tf.sstatus
 
     // Kernel Rust always sees the psABI global pointer, trusted kernel tp, and
     // canonical sscratch=0.
-    csrw    sscratch, zero
+    PRIV_CSRW_SCRATCH zero
     .option push
     .option norelax
     lla     gp, __global_pointer$
     .option pop
 
-    andi    t2, t2, 1 << 8      // sstatus.SPP == 1
-    beqz    t2, .Lexit_user
+    PRIV_BRANCH_IF_USER t2, t2, .Lexit_user
 
     mv      a0, sp
     la      ra, .Ltrap_return
@@ -73,8 +71,8 @@ trap_vector_base:
 .Lexit_user:
     // Return from UserContext::run on the saved kernel continuation. Access
     // CPU state only through the trusted current header recovered into tp.
-    lw      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
-    lw      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
+    LW      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
+    LW      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
     LDR     s0, sp, 0
     LDR     s1, sp, 1
     LDR     s2, sp, 2
@@ -114,27 +112,26 @@ enter_user:
 
     // Publish both sides of the handoff through the CPU area bound to the
     // trusted kernel current header.
-    lw      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
-    sw      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
-    sw      a0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
+    LW      t0, %lo(__AX_CPU_TASK_CPU_BASE_OFFSET)(tp)
+    SW      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
+    SW      a0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
     mv      sp, a0
 
 .Ltrap_return:
     LDR     t0, sp, 32
     LDR     t1, sp, 33
-    csrw    sepc, t0
-    csrw    sstatus, t1
+    PRIV_CSRW_EPC t0
+    PRIV_CSRW_STATUS t1
 
-    andi    t2, t1, 1 << 8
-    beqz    t2, .Lrestore_user_context
+    PRIV_BRANCH_IF_USER t1, t2, .Lrestore_user_context
     // Kernel return retains canonical sscratch=0 and restores kernel gp/tp.
-    csrw    sscratch, zero
+    PRIV_CSRW_SCRATCH zero
     RESTORE_KERNEL_CONTEXT
     j       .Lrestore_context_done
 .Lrestore_user_context:
     // Publish trusted kernel tp to sscratch before user tp is restored.
-    csrw    sscratch, tp
+    PRIV_CSRW_SCRATCH tp
     RESTORE_USER_CONTEXT
 .Lrestore_context_done:
     LDR     sp, sp, 2
-    sret
+    PRIV_RETURN_FROM_TRAP

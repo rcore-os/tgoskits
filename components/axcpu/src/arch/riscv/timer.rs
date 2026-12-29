@@ -1,5 +1,6 @@
 //! CPU view of the platform time counter.
 
+/// Reads the 64-bit time CSR. Its frequency is supplied by the platform.
 #[cfg(target_pointer_width = "64")]
 #[inline]
 pub fn read_counter() -> u64 {
@@ -12,7 +13,8 @@ pub fn read_counter() -> u64 {
     ticks
 }
 
-/// Reads the 64-bit time CSR. Its frequency is supplied by the platform.
+/// Reads the 64-bit time CSR without tearing on RV32. Its frequency is
+/// supplied by the platform.
 #[cfg(target_pointer_width = "32")]
 #[inline]
 pub fn read_counter() -> u64 {
@@ -32,6 +34,7 @@ pub fn read_counter() -> u64 {
     }
 }
 
+/// Reads the architectural fixed cycle counter granted by the execution environment.
 #[cfg(target_pointer_width = "64")]
 #[inline]
 pub fn read_cycle_counter() -> u64 {
@@ -63,6 +66,7 @@ pub fn read_cycle_counter() -> u64 {
     }
 }
 
+/// Reads the architectural fixed retired-instruction counter granted by the execution environment.
 #[cfg(target_pointer_width = "64")]
 #[inline]
 pub fn read_instruction_counter() -> u64 {
@@ -94,28 +98,17 @@ pub fn read_instruction_counter() -> u64 {
     }
 }
 
-/// Returns whether supervisor timer interrupt delivery is locally enabled.
+/// Returns whether the platform timer interrupt source is locally enabled.
 pub fn irq_enabled() -> bool {
-    let sie: usize;
-    // SAFETY: supervisor code may read its local interrupt enable bank.
-    unsafe {
-        core::arch::asm!("csrr {}, sie", out(reg) sie, options(nostack));
-    }
-    sie & (1 << 5) != 0
+    super::privilege::timer_irq_enabled()
 }
 
-/// Changes supervisor timer interrupt delivery without changing global SIE.
+/// Changes platform timer interrupt delivery without changing global SIE.
 ///
 /// # Safety
 /// Before enabling, the platform must install a matching handler and retain
 /// the timer source owner until delivery is disabled and acknowledged.
 pub unsafe fn set_irq_enabled(enabled: bool) {
-    // SAFETY: only the caller-owned supervisor timer source is modified.
-    unsafe {
-        if enabled {
-            core::arch::asm!("csrs sie, {}", in(reg) 1usize << 5, options(nostack));
-        } else {
-            core::arch::asm!("csrc sie, {}", in(reg) 1usize << 5, options(nostack));
-        }
-    }
+    // SAFETY: only the caller-owned timer source is modified.
+    unsafe { super::privilege::set_timer_irq_enabled(enabled) };
 }

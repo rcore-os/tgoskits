@@ -4,60 +4,57 @@
 trap_vector_base:
     // UnikernelTls keeps the CPU-area prefix in sscratch and task TLS in tp.
     // Preserve interrupted temporaries in the CPU-owned runtime anchor before
-    // selecting a stack from sstatus.SPP.
-    csrrw   t0, sscratch, t0
-    sw      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})(t0)
-    csrr    t1, sscratch
-    sw      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})(t0)
-    csrw    sscratch, t0
+    // selecting a stack from the saved privileged status.
+    PRIV_SWAP_SCRATCH t0
+    SW      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})(t0)
+    PRIV_CSRR_SCRATCH t1
+    SW      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})(t0)
+    PRIV_CSRW_SCRATCH t0
 
-    csrr    t1, sstatus
-    andi    t1, t1, 1 << 8
-    beqz    t1, .Ltrap_from_user
+    PRIV_CSRR_STATUS t1
+    PRIV_BRANCH_IF_USER t1, t1, .Ltrap_from_user
 
     addi    sp, sp, -{trapframe_size}
     STR     zero, sp, 0
-    STR     zero, sp, 34
-    STR     zero, sp, 35
+    ZERO_TRAPFRAME_TAIL
     PUSH_GENERAL_REGS
-    lw      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})(t0)
+    LW      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})(t0)
     STR     t1, sp, 5
-    lw      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})(t0)
+    LW      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})(t0)
     STR     t1, sp, 6
     addi    t1, sp, {trapframe_size}
     STR     t1, sp, 2
     j       .Ltrap_saved
 
 .Ltrap_from_user:
-    lw      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
+    LW      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
     STR     sp, t1, 2
     mv      sp, t1
     PUSH_GENERAL_REGS
-    lw      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})(t0)
+    LW      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch0_offset})(t0)
     STR     t1, sp, 5
-    lw      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})(t0)
+    LW      t1, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {entry_scratch1_offset})(t0)
     STR     t1, sp, 6
 
 .Ltrap_saved:
-    csrr    t1, sepc
-    csrr    t2, sstatus
+    PRIV_CSRR_EPC t1
+    PRIV_CSRR_STATUS t2
     STR     t1, sp, 32
     STR     t2, sp, 33
-    csrw    sscratch, t0
+    PRIV_CSRW_SCRATCH t0
     .option push
     .option norelax
     lla     gp, __global_pointer$
     .option pop
 
-    andi    t2, t2, 1 << 8
-    beqz    t2, .Lexit_user
+    PRIV_BRANCH_IF_USER t2, t2, .Lexit_user
     mv      a0, sp
     la      ra, .Ltrap_return
     j       riscv_trap_handler
 
 .Lexit_user:
-    csrr    t0, sscratch
-    lw      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
+    PRIV_CSRR_SCRATCH t0
+    LW      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
     LDR     s0, sp, 0
     LDR     s1, sp, 1
     LDR     s2, sp, 2
@@ -94,22 +91,21 @@ enter_user:
     STR     ra, sp, 12
     STR     gp, sp, 13
     STR     tp, sp, 14
-    csrr    t0, sscratch
-    sw      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
-    sw      a0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
+    PRIV_CSRR_SCRATCH t0
+    SW      sp, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {kernel_stack_pointer_offset})(t0)
+    SW      a0, %lo(__AX_CPU_AREA_ARCH_STATE_OFFSET + {user_trap_frame_offset})(t0)
     mv      sp, a0
 
 .Ltrap_return:
     LDR     t0, sp, 32
     LDR     t1, sp, 33
-    csrw    sepc, t0
-    csrw    sstatus, t1
-    andi    t2, t1, 1 << 8
-    beqz    t2, .Lrestore_user_context
+    PRIV_CSRW_EPC t0
+    PRIV_CSRW_STATUS t1
+    PRIV_BRANCH_IF_USER t1, t2, .Lrestore_user_context
     RESTORE_KERNEL_CONTEXT
     j       .Lrestore_context_done
 .Lrestore_user_context:
     RESTORE_USER_CONTEXT
 .Lrestore_context_done:
     LDR     sp, sp, 2
-    sret
+    PRIV_RETURN_FROM_TRAP

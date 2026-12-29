@@ -1,20 +1,13 @@
 use core::mem::size_of;
 
-#[cfg(feature = "fp-simd")]
-use riscv::register::sstatus;
-use riscv::{
-    interrupt::{
-        Trap,
-        supervisor::{Exception as E, Interrupt as I},
-    },
-    register::{scause, stval},
-};
-
 #[cfg(kernel_tls)]
 use super::local_state::{CPU_ENTRY_SCRATCH0_OFFSET, CPU_ENTRY_SCRATCH1_OFFSET};
-use super::local_state::{CPU_KERNEL_STACK_POINTER_OFFSET, CPU_USER_TRAP_FRAME_OFFSET};
 #[cfg(not(kernel_tls))]
 use super::local_state::{THREAD_SCRATCH0_OFFSET, THREAD_SCRATCH1_OFFSET};
+use super::{
+    local_state::{CPU_KERNEL_STACK_POINTER_OFFSET, CPU_USER_TRAP_FRAME_OFFSET},
+    privilege::{self, Exception as E, Trap},
+};
 use crate::{TrapOrigin, arch::current::context::TrapFrame, trap::PageFaultFlags};
 
 /// Untrusted register image produced and consumed by trap assembly.
@@ -121,7 +114,7 @@ fn handle_breakpoint(tf: &mut KernelTrapFrame<'_>) {
 }
 
 fn handle_page_fault(tf: &mut KernelTrapFrame<'_>, access_flags: PageFaultFlags) {
-    let vaddr = va!(stval::read());
+    let vaddr = va!(privilege::read_trap_value());
     #[cfg(feature = "exception-table")]
     if tf.raw.0.fixup_nofault_exception() {
         return;
@@ -162,7 +155,7 @@ unsafe extern "C" fn riscv_trap_handler(raw_tf: *mut RawTrapFrame) {
 }
 
 fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
-    let scause = scause::read();
+    let scause = privilege::read_trap_cause();
     // HLV/HSV/HLVX can fault on access, alignment or either translation stage.
     // Only explicitly registered nofault PCs may bypass normal trap policy;
     // an IRQ or an unrelated kernel fault is never consumed by this path.
@@ -174,7 +167,7 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
     #[cfg(not(feature = "exception-table"))]
     let fixed = false;
     if !fixed {
-        if let Ok(cause) = scause.cause().try_into::<I, E>() {
+        if let Some(cause) = scause.decoded() {
             match cause {
                 Trap::Exception(E::LoadPageFault) => handle_page_fault(tf, PageFaultFlags::READ),
                 Trap::Exception(E::StorePageFault) => handle_page_fault(tf, PageFaultFlags::WRITE),
@@ -197,7 +190,7 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
                         "Unhandled trap {:?} @ {:#x}, stval={:#x}:\n{:#x?}\n{}",
                         cause,
                         tf.raw.0.sepc,
-                        stval::read(),
+                        privilege::read_trap_value(),
                         snapshot,
                         bt
                     );
@@ -219,5 +212,5 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
     // Update tf.sstatus to preserve current hardware FS state
     // This replaces the assembly-level FS handling workaround
     #[cfg(feature = "fp-simd")]
-    tf.raw.0.sstatus.set_fs(sstatus::read().fs());
+    tf.raw.0.sstatus.set_fs(privilege::read_status().fs());
 }

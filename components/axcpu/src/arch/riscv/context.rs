@@ -5,20 +5,37 @@ use core::mem::{align_of, offset_of, size_of};
 
 #[cfg(feature = "context")]
 use ax_memory_addr::VirtAddr;
-use riscv::register::sstatus::{self, FS};
 
-use super::registers::GeneralRegisters;
+#[cfg(feature = "fp-simd")]
+use super::privilege;
+use super::{
+    privilege::{FS, sstatus},
+    registers::GeneralRegisters,
+};
 #[cfg(feature = "context")]
 use crate::{KernelTlsBase, TaskLocalState, context::TaskAnchor};
+
+/// Floating-point register storage word for the active XLEN.
+#[cfg(target_pointer_width = "32")]
+pub type FpRegister = u32;
+/// Floating-point register storage word for the active XLEN.
+#[cfg(target_pointer_width = "64")]
+pub type FpRegister = u64;
+/// Floating-point control and status register word for the active XLEN.
+#[cfg(target_pointer_width = "32")]
+pub type FpControl = u32;
+/// Floating-point control and status register word for the active XLEN.
+#[cfg(target_pointer_width = "64")]
+pub type FpControl = usize;
 
 /// Floating-point registers of RISC-V.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FpState {
     /// the state of the RISC-V Floating-Point Unit (FPU)
-    pub fp: [u64; 32],
+    pub fp: [FpRegister; 32],
     /// the floating-point control and status register
-    pub fcsr: usize,
+    pub fcsr: FpControl,
     /// the floating-point status (dirty, clean, off)
     pub fs: FS,
 }
@@ -47,7 +64,7 @@ impl FpState {
         unsafe { save_fp_registers(self) }
     }
 
-    /// Clears all floating-point registers to zero
+    /// Clears all floating-point register state to its reset value.
     #[inline]
     pub fn clear() {
         unsafe { clear_fp_registers() }
@@ -58,7 +75,7 @@ impl FpState {
     /// Saves the current task's FP state (if needed) and restores the next task's FP state
     pub fn switch_to(&mut self, next_fp_state: &FpState) {
         // get the real FP state of the current task
-        let current_fs = sstatus::read().fs();
+        let current_fs = privilege::read_fs();
         // save the current task's FP state
         if current_fs == FS::Dirty {
             // we need to save the current task's FP state
@@ -73,8 +90,8 @@ impl FpState {
         // state is published only after the register image is complete.
         if matches!(next_fp_state.fs, FS::Clean | FS::Initial) {
             // SAFETY: the scheduler calls this handoff with IRQs disabled and
-            // preemption pinned; sstatus changes only the current hart.
-            unsafe { sstatus::set_fs(FS::Dirty) };
+            // preemption pinned; the status change only affects the current hart.
+            unsafe { privilege::set_fs(FS::Dirty) };
         }
         // restore the next task's FP state
         match next_fp_state.fs {
@@ -85,12 +102,13 @@ impl FpState {
         }
         // SAFETY: the same IRQ-disabled, CPU-pinned handoff still owns this
         // hart, and every FS variant is a valid architectural encoding.
-        unsafe { sstatus::set_fs(next_fp_state.fs) };
+        unsafe { privilege::set_fs(next_fp_state.fs) };
     }
 }
 
 /// Saved registers when a trap (interrupt or exception) occurs.
-#[repr(C)]
+#[cfg_attr(target_pointer_width = "32", repr(C, align(16)))]
+#[cfg_attr(target_pointer_width = "64", repr(C))]
 #[derive(Debug, Clone, Copy)]
 pub struct TrapFrame {
     /// All general registers.
@@ -99,14 +117,29 @@ pub struct TrapFrame {
     pub sepc: usize,
     /// Supervisor Status Register.
     pub sstatus: sstatus::Sstatus,
+    /// Tail words keeping the frame 16-byte aligned without implicit padding.
+    #[cfg(target_pointer_width = "32")]
+    pub reserved: [usize; 2],
 }
 
 impl Default for TrapFrame {
     fn default() -> Self {
-        Self {
-            regs: GeneralRegisters::default(),
-            sepc: 0,
-            sstatus: sstatus::Sstatus::from_bits(0),
+        #[cfg(target_pointer_width = "32")]
+        {
+            Self {
+                regs: GeneralRegisters::default(),
+                sepc: 0,
+                sstatus: sstatus::Sstatus::from_bits(0),
+                reserved: [0; 2],
+            }
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            Self {
+                regs: GeneralRegisters::default(),
+                sepc: 0,
+                sstatus: sstatus::Sstatus::from_bits(0),
+            }
         }
     }
 }
@@ -400,7 +433,7 @@ unsafe extern "C" fn clear_fp_registers() {
     naked_asm!(
         include_fp_asm_macros!(),
         "
-        CLEAR_FLOAT_REGS
+        CLEAR_FP_STATE
         ret"
     )
 }

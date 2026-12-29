@@ -11,11 +11,11 @@ core::cfg_select! {
     }
     target_arch = "riscv64" => {
         pub(crate) mod riscv;
-        pub(crate) use riscv::riscv64 as current;
+        pub(crate) use riscv as current;
     }
     target_arch = "riscv32" => {
         pub(crate) mod riscv;
-        pub(crate) use riscv::riscv32 as current;
+        pub(crate) use riscv as current;
     }
     target_arch = "loongarch64" => {
         pub(crate) mod loongarch64;

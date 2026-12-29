@@ -7,18 +7,14 @@ use core::{
 
 use ax_memory_addr::VirtAddr;
 pub use riscv::interrupt::supervisor::Exception;
-#[cfg(feature = "fp-simd")]
-use riscv::register::sstatus::FS;
-use riscv::{
-    interrupt::{
-        Trap,
-        supervisor::{Exception as E, Interrupt as I},
-    },
-    register::{scause, sstatus::Sstatus, stval},
-};
 
+#[cfg(feature = "fp-simd")]
+use super::privilege::FS;
+#[cfg(target_pointer_width = "64")]
+use super::privilege::XLEN;
+use super::privilege::{self, Exception as E, SPP, Sstatus, Trap};
 pub use crate::uspace_common::{ExceptionKind, ExceptionSyndrome, ReturnReason};
-use crate::{arch::current::context::TrapFrame, registers::GeneralRegisters, trap::PageFaultFlags};
+use crate::{arch::current::context::TrapFrame, trap::PageFaultFlags};
 
 /// Context to enter user space.
 #[derive(Debug, Clone, Copy)]
@@ -30,7 +26,10 @@ pub struct UserContext(TrapFrame);
 unsafe impl bytemuck::NoUninit for UserContext {}
 
 const _: () = {
+    #[cfg(target_pointer_width = "32")]
     assert!(size_of::<TrapFrame>() == 36 * size_of::<usize>());
+    #[cfg(target_pointer_width = "64")]
+    assert!(size_of::<TrapFrame>() == 34 * size_of::<usize>());
     assert!(size_of::<UserContext>() == size_of::<TrapFrame>());
 };
 
@@ -39,6 +38,9 @@ impl UserContext {
     /// and the argument.
     pub fn new(entry: usize, ustack_top: VirtAddr, arg0: usize) -> Self {
         let mut sstatus = Sstatus::from_bits(0);
+        // RV64 user code must not depend on a hart's WARL choice for UXL=0.
+        #[cfg(target_pointer_width = "64")]
+        sstatus.set_uxl(XLEN::XLEN64);
         sstatus.set_spie(true); // enable interrupts
         sstatus.set_sum(true); // enable user memory access in supervisor mode
         #[cfg(feature = "fp-simd")]
@@ -57,20 +59,18 @@ impl UserContext {
             );
         }
 
-        Self(TrapFrame {
-            regs: GeneralRegisters {
-                a0: arg0,
-                sp: ustack_top.as_usize(),
-                ..Default::default()
-            },
-            sepc: entry,
-            sstatus,
-            reserved: [0; 2],
-        })
+        let mut frame = TrapFrame::default();
+        frame.regs.a0 = arg0;
+        frame.regs.sp = ustack_top.as_usize();
+        frame.sepc = entry;
+        frame.sstatus = sstatus;
+        Self(frame)
     }
 
     /// Normalizes a cloned user context so it can safely return to user mode.
     pub fn prepare_clone_child_return_state(&mut self) {
+        #[cfg(target_pointer_width = "64")]
+        self.0.sstatus.set_uxl(XLEN::XLEN64);
         self.0.sstatus.set_sie(false);
         self.0.sstatus.set_spie(true);
         self.0.sstatus.set_sum(true);
@@ -96,8 +96,12 @@ impl UserContext {
     /// Returns whether this register image can be restored as an interruptible
     /// user-mode context.
     pub fn has_interruptible_user_return_mode(&self) -> bool {
-        matches!(self.0.sstatus.spp(), riscv::register::sstatus::SPP::User)
-            // SIE must stay clear while trap.S restores the remaining registers.
+        #[cfg(target_pointer_width = "64")]
+        if !matches!(self.0.sstatus.try_uxl(), Ok(XLEN::XLEN64)) {
+            return false;
+        }
+        matches!(self.0.sstatus.spp(), SPP::User)
+            // SIE must stay clear while the trap vector restores registers.
             && !self.0.sstatus.sie()
             && self.0.sstatus.spie()
     }
@@ -125,7 +129,7 @@ impl UserContext {
         }
 
         // Refresh all instruction caches before entering the user program space to resolve user program errors
-        riscv::asm::fence_i();
+        super::asm::flush_icache_all();
 
         assert!(
             !crate::asm::irqs_enabled(),
@@ -137,9 +141,9 @@ impl UserContext {
         );
         unsafe { enter_user(self) };
 
-        let scause = scause::read();
-        let ret = if let Ok(cause) = scause.cause().try_into::<I, E>() {
-            let stval = stval::read();
+        let scause = privilege::read_trap_cause();
+        let ret = if let Some(cause) = scause.decoded() {
+            let stval = privilege::read_trap_value();
             match cause {
                 Trap::Interrupt(_) => {
                     crate::trap::dispatch_irq(
@@ -218,6 +222,34 @@ pub struct ExceptionInfo {
     pub stval: usize,
 }
 
+impl ExceptionInfo {
+    /// Returns the faulting virtual address when the CPU records one.
+    pub const fn fault_addr(&self) -> Option<usize> {
+        Some(self.stval)
+    }
+
+    /// Returns architecture-neutral syndrome information for this exception.
+    pub const fn syndrome(&self) -> ExceptionSyndrome {
+        ExceptionSyndrome {
+            raw: 0,
+            class: self.e as u64,
+            iss: 0,
+        }
+    }
+
+    /// Returns a generalized kind of this exception.
+    pub fn kind(&self) -> ExceptionKind {
+        match self.e {
+            E::Breakpoint => ExceptionKind::Breakpoint,
+            E::IllegalInstruction => ExceptionKind::IllegalInstruction,
+            E::InstructionMisaligned | E::LoadMisaligned | E::StoreMisaligned => {
+                ExceptionKind::Misaligned
+            }
+            _ => ExceptionKind::Other,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,32 +277,5 @@ mod tests {
         assert!(context.sstatus.spie());
         assert!(context.sstatus.sum());
         assert!(context.has_interruptible_user_return_mode());
-    }
-}
-impl ExceptionInfo {
-    /// Returns the faulting virtual address when the CPU records one.
-    pub const fn fault_addr(&self) -> Option<usize> {
-        Some(self.stval)
-    }
-
-    /// Returns architecture-neutral syndrome information for this exception.
-    pub const fn syndrome(&self) -> ExceptionSyndrome {
-        ExceptionSyndrome {
-            raw: 0,
-            class: self.e as u64,
-            iss: 0,
-        }
-    }
-
-    /// Returns a generalized kind of this exception.
-    pub fn kind(&self) -> ExceptionKind {
-        match self.e {
-            E::Breakpoint => ExceptionKind::Breakpoint,
-            E::IllegalInstruction => ExceptionKind::IllegalInstruction,
-            E::InstructionMisaligned | E::LoadMisaligned | E::StoreMisaligned => {
-                ExceptionKind::Misaligned
-            }
-            _ => ExceptionKind::Other,
-        }
     }
 }
