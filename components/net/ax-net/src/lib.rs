@@ -24,10 +24,12 @@ pub use slaac::Slaac;
 mod request;
 mod send;
 mod tcp;
+mod udp_error;
 mod wire;
 pub use request::*;
 pub use tcp::TcpInfo;
 use tcp::{State, Tcp};
+pub use udp_error::quoted_udp_port;
 pub use wire::fragmented;
 use wire::{Frame, sum, word};
 
@@ -37,6 +39,7 @@ pub type R<T> = Result<T, Error>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Invalid,
+    MessageTooLong,
     WouldBlock,
     InUse,
     NotConnected,
@@ -433,7 +436,7 @@ impl Stack {
                         self.out.len() < self.config.queue
                     }),
             connected: s.peer.is_some() && (!tcp || s.tcp.active()),
-            closed: s.error.is_some()
+            closed: (tcp && s.error.is_some())
                 || (s.read_closed && s.write_closed)
                 || s.tcp.eof
                 || s.tcp.state == State::Dead,
@@ -448,8 +451,11 @@ impl Stack {
         src: IpAddr,
         dst: Option<SocketAddr>,
     ) -> R<usize> {
-        let s = self.get(id)?;
+        let s = self.get_mut(id)?;
         if let Some(e) = s.error {
+            if s.kind == Kind::Udp {
+                s.error = None;
+            }
             return Err(e);
         }
         if s.write_closed {
@@ -462,10 +468,15 @@ impl Stack {
         }
         let dst = s.canonical(dst.or(s.peer).ok_or(Error::NotConnected)?)?;
         let src = src.to_canonical();
-        if dst.is_ipv6() != src.is_ipv6() || data.len() > 65535 {
+        if dst.is_ipv6() != src.is_ipv6() {
             return Err(Error::Invalid);
         }
         let (kind, opts) = (s.kind, s.opts);
+        let max_payload = if src.is_ipv4() { 65515 } else { 65535 };
+        let transport = if kind == Kind::Udp { 8 } else { 0 };
+        if data.len() > max_payload - transport {
+            return Err(Error::MessageTooLong);
+        }
         if data.len() > opts.send_buf {
             return Err(Error::NoBuffer);
         }
@@ -487,8 +498,21 @@ impl Stack {
         Ok(data.len())
     }
 
-    pub fn peek(&self, id: SocketId, out: &mut [u8]) -> R<Received> {
+    pub fn available(&self, id: SocketId) -> R<usize> {
         let s = self.get(id)?;
+        Ok(s.packets
+            .front()
+            .map_or(s.tcp.rx.len(), |(meta, _)| meta.total))
+    }
+
+    /// Peeking keeps data queued. A pending UDP error is consumed even with MSG_PEEK.
+    pub fn peek(&mut self, id: SocketId, out: &mut [u8]) -> R<Received> {
+        let s = self.get_mut(id)?;
+        if s.kind == Kind::Udp
+            && let Some(e) = s.error.take()
+        {
+            return Err(e);
+        }
         if let Some((meta, b)) = s.packets.front() {
             let len = out.len().min(b.len());
             out[..len].copy_from_slice(&b[..len]);
@@ -556,7 +580,18 @@ impl Stack {
         Ok(())
     }
 
-    fn deliver(&mut self, interface: u32, f: Frame<'_>) -> R<()> {
+    pub fn has_raw(&self, proto: u8) -> bool {
+        self.raw.get(&proto).is_some_and(|ids| !ids.is_empty())
+    }
+
+    /// Mirror an already reassembled packet to raw observers only.
+    pub fn ingress_raw(&mut self, interface: u32, packet: &[u8]) -> R<()> {
+        let f = wire::parse(packet)?;
+        self.notify_raw(interface, f);
+        Ok(())
+    }
+
+    fn notify_raw(&mut self, interface: u32, f: Frame<'_>) -> bool {
         let mut raw = false;
         for &id in self.raw.get(&f.proto).into_iter().flatten() {
             let s = self.sockets.get_mut(&id).unwrap();
@@ -579,6 +614,12 @@ impl Stack {
                 }
             }
         }
+        raw
+    }
+
+    fn deliver(&mut self, interface: u32, f: Frame<'_>, broadcast: bool) -> R<()> {
+        let raw = self.notify_raw(interface, f);
+        let broadcast = broadcast || f.dst == Ipv4Addr::BROADCAST;
         if cfg!(feature = "multicast")
             && (f.proto == 2 || (f.proto == 58 && matches!(f.body.first(), Some(130..=132))))
         {
@@ -586,7 +627,7 @@ impl Stack {
         }
         let b = f.body;
         match f.proto {
-            6 if cfg!(feature = "tcp") && !f.dst.is_multicast() => {
+            6 if cfg!(feature = "tcp") && !broadcast && !f.dst.is_multicast() => {
                 let result = self.input_tcp(interface, f);
                 if f.body.len() >= 4 {
                     let local = SocketAddr::new(f.dst, word(&f.body[2..]));
@@ -610,7 +651,7 @@ impl Stack {
                 let src = SocketAddr::new(f.src, h.source_port());
                 let dst = SocketAddr::new(f.dst, h.destination_port());
                 let members = self.groups.get(&(interface, f.dst));
-                let all = f.dst.is_multicast() || f.dst == Ipv4Addr::BROADCAST;
+                let all = f.dst.is_multicast() || broadcast;
                 let mut best = None;
                 for &id in self
                     .ports
@@ -641,8 +682,13 @@ impl Stack {
                     if self.get_mut(id)?.enqueue(interface, f, src, dst, &b[8..n]) {
                         self.events.insert(id);
                     }
-                } else if !all && !raw {
-                    return Err(Error::Refused);
+                } else if !all {
+                    if cfg!(feature = "icmp") {
+                        self.port_unreachable(f)?;
+                    }
+                    if !raw {
+                        return Err(Error::Refused);
+                    }
                 }
                 Ok(())
             }
@@ -650,10 +696,13 @@ impl Stack {
                 if b.len() < 8 || sum(f.src, f.dst, f.proto, b) != 0 {
                     return Err(Error::Invalid);
                 }
+                if !broadcast && cfg!(feature = "udp") {
+                    self.udp_error(f);
+                }
                 if b[0] == if f.proto == 1 { 8 } else { 128 }
                     && b[1] == 0
                     && !f.dst.is_multicast()
-                    && f.dst != Ipv4Addr::BROADCAST
+                    && !broadcast
                 {
                     let mut reply = b.to_vec();
                     reply[0] = if f.proto == 1 { 0 } else { 129 };

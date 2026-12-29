@@ -149,6 +149,7 @@ impl From<Error> for NetError {
             Error::InUse => Self::AddrInUse,
             Error::NotConnected => Self::NotConnected,
             Error::Refused => Self::ConnectionRefused,
+            Error::MessageTooLong => Self::MessageTooLong,
             Error::Reset => Self::ConnectionReset,
             Error::TimedOut => Self::TimedOut,
             Error::NoBuffer => Self::NoMemory,
@@ -300,6 +301,9 @@ impl<const P: u8> Inet<P> {
             }
             let binding = Binding { shard, id };
             engine.interests.insert(id, Arc::downgrade(&self.interest));
+            if let Kind::Raw(proto) = self.kind {
+                self.ns.raw_listeners[usize::from(proto)].fetch_add(1, Ordering::Release);
+            }
             state.binding = Some(binding);
             return Ok(binding);
         }
@@ -470,17 +474,25 @@ impl<const P: u8> SocketOps for Inet<P> {
         };
         let ip = self.source(peer, options.ipv4_packet_info)?;
         let b = self.bound()?;
+        // The IPv6 payload length excludes its fixed header. An IPv4-mapped
+        // peer still uses the IPv4 total length limit.
+        let ip_header = if peer.ip().to_canonical().is_ipv4() {
+            20
+        } else {
+            0
+        };
+        let max_payload = 65535 - ip_header - if P == 17 { 8 } else { 0 };
         let mut len = src.remaining();
         if P == 6 {
             len = len.min(64 * 1024)
-        } else if len > 65535 - if P == 17 { 28 } else { 20 } {
+        } else if len > max_payload {
             return Err(NetError::MessageTooLong);
         }
         let mut data = buffer(len)?;
         let n = src.read(&mut data)?;
         data.truncate(n);
         let mut state = self.state.lock();
-        if P == 17 && state.cork.len() + n > 65507 {
+        if P == 17 && state.cork.len() + n > max_payload {
             state.cork.clear();
             return Err(NetError::MessageTooLong);
         }
@@ -612,8 +624,8 @@ impl<const P: u8> SocketOps for Inet<P> {
         let Some(b) = self.state.lock().binding else {
             return Ok(0);
         };
-        match self.ns.shards[b.shard].lock().stack.peek(b.id, &mut []) {
-            Ok(m) => Ok(m.total),
+        match self.ns.shards[b.shard].lock().stack.available(b.id) {
+            Ok(len) => Ok(len),
             Err(Error::WouldBlock) => Ok(0),
             Err(e) => Err(e.into()),
         }
@@ -660,6 +672,7 @@ impl<const P: u8> Configurable for Inet<P> {
                 **v = match e {
                     None => 0,
                     Some(Error::Refused) => 111,
+                    Some(Error::MessageTooLong) => 90,
                     Some(Error::TimedOut) => 110,
                     Some(Error::Reset) => 104,
                     Some(Error::Closed) => 32,
@@ -783,6 +796,9 @@ impl<const P: u8> Drop for Inet<P> {
     fn drop(&mut self) {
         if let Some(b) = self.state.lock().binding.take() {
             let mut e = self.ns.shards[b.shard].lock();
+            if let Kind::Raw(proto) = self.kind {
+                self.ns.raw_listeners[usize::from(proto)].fetch_sub(1, Ordering::Release);
+            }
             e.interests.remove(&b.id);
             e.stack.close(b.id);
             drop(e);

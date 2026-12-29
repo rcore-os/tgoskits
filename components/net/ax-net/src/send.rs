@@ -107,7 +107,7 @@ impl Stack {
         let s = self.get_mut(id)?;
         if s.kind != Kind::Tcp {
             if packet.len() > 65535 {
-                return Err(Error::Invalid);
+                return Err(Error::MessageTooLong);
             }
             if let Some(data) = packet.chunks().next().filter(|b| b.len() == packet.len()) {
                 return self.send(id, data, src, dst);

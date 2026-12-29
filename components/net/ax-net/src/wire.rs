@@ -41,6 +41,10 @@ pub fn fragmented(packet: &[u8]) -> R<bool> {
 }
 
 impl Frame<'_> {
+    pub(super) fn initial_fragment(&self) -> bool {
+        self.fragment.is_none_or(|(_, start, ..)| start == 0)
+    }
+
     pub fn ttl(&self) -> u8 {
         self.packet[if self.src.is_ipv4() { 8 } else { 7 }]
     }
@@ -55,6 +59,14 @@ impl Frame<'_> {
 }
 
 pub(super) fn parse(p: &[u8]) -> R<Frame<'_>> {
+    parse_ip(p, false)
+}
+
+pub(super) fn parse_quote(p: &[u8]) -> R<Frame<'_>> {
+    parse_ip(p, true)
+}
+
+fn parse_ip(p: &[u8], quoted: bool) -> R<Frame<'_>> {
     match p.first().ok_or(Error::Invalid)? >> 4 {
         4 if cfg!(feature = "ipv4") => {
             let h = etherparse::Ipv4HeaderSlice::from_slice(p).map_err(|_| Error::Invalid)?;
@@ -62,6 +74,7 @@ pub(super) fn parse(p: &[u8]) -> R<Frame<'_>> {
             let dst = IpAddr::from(h.destination());
             let n = h.slice().len();
             let end = h.total_len() as usize;
+            let end = if quoted { end.min(p.len()) } else { end };
             if h.ttl() == 0 || sum(src, dst, 0, h.slice()) != 0 || end < n || end > p.len() {
                 return Err(Error::Invalid);
             }
@@ -82,8 +95,9 @@ pub(super) fn parse(p: &[u8]) -> R<Frame<'_>> {
         }
         6 if cfg!(feature = "ipv6") => {
             let h = etherparse::Ipv6HeaderSlice::from_slice(p).map_err(|_| Error::Invalid)?;
+            let end = 40 + h.payload_length() as usize;
             let packet = p
-                .get(..40 + h.payload_length() as usize)
+                .get(..if quoted { end.min(p.len()) } else { end })
                 .ok_or(Error::Invalid)?;
             if h.hop_limit() == 0 {
                 return Err(Error::Invalid);
@@ -141,7 +155,16 @@ impl Stack {
     }
 
     pub fn ingress_on(&mut self, interface: u32, packet: &[u8]) -> R<()> {
-        let result = self.process_ip(interface, packet);
+        self.ingress_classified(interface, packet, false)
+    }
+
+    /// Deliver a directed IPv4 broadcast identified using the interface mask.
+    pub fn ingress_broadcast(&mut self, interface: u32, packet: &[u8]) -> R<()> {
+        self.ingress_classified(interface, packet, true)
+    }
+
+    fn ingress_classified(&mut self, interface: u32, packet: &[u8], broadcast: bool) -> R<()> {
+        let result = self.process_ip(interface, packet, broadcast);
         #[cfg(feature = "metrics")]
         {
             self.metrics.rx_packets = self.metrics.rx_packets.saturating_add(1);
@@ -153,16 +176,16 @@ impl Stack {
         result
     }
 
-    fn process_ip(&mut self, interface: u32, packet: &[u8]) -> R<()> {
+    fn process_ip(&mut self, interface: u32, packet: &[u8], broadcast: bool) -> R<()> {
         let f = parse(packet)?;
         if f.src.is_multicast() || f.dst.is_unspecified() {
             return Err(Error::Invalid);
         }
         if f.fragment.is_none() {
-            return self.deliver(interface, f);
+            return self.deliver(interface, f, broadcast);
         }
         if let Some(p) = self.assemble(f, interface)? {
-            self.deliver(interface, parse(&p)?)?;
+            self.deliver(interface, parse(&p)?, broadcast)?;
         }
         Ok(())
     }
@@ -251,12 +274,15 @@ impl Stack {
     ) -> R<()> {
         let v4 = src.is_ipv4();
         let header = if v4 { 20 } else { 40 };
-        if v4 != dst.is_ipv4() || b.len() > if v4 { 65515 } else { 65535 } {
+        if v4 != dst.is_ipv4() {
             return Err(Error::Invalid);
+        }
+        if b.len() > if v4 { 65515 } else { 65535 } {
+            return Err(Error::MessageTooLong);
         }
         let frag = b.len() + header > self.config.mtu;
         if frag && opts.pmtudisc == 2 {
-            return Err(Error::Invalid);
+            return Err(Error::MessageTooLong);
         }
         if frag && !cfg!(feature = "fragmentation") {
             return Err(Error::Unsupported);

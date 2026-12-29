@@ -177,8 +177,20 @@ impl NetControl {
             }
         })
     }
-    pub fn admits(&self, id: InterfaceId, dst: IpAddress) -> bool {
-        self.owns(dst) || dst.is_multicast() || self.interface_by_id(id).and_then(|i|i.ipv4).is_some_and(|c|matches!(dst,IpAddress::V4(ip) if ip.is_broadcast() || c.address.broadcast()==Some(ip)))
+    pub(crate) fn is_input_broadcast(&self, id: InterfaceId, dst: IpAddress) -> bool {
+        let IpAddress::V4(address) = dst else {
+            return false;
+        };
+        if address.is_broadcast() {
+            return true;
+        }
+        self.state
+            .read()
+            .interfaces
+            .iter()
+            .find(|i| i.id == id && i.flags.contains(InterfaceFlags::UP))
+            .and_then(|i| i.ipv4)
+            .is_some_and(|cidr| cidr.broadcast() == Some(address))
     }
     pub(crate) fn set_up(&self, id: InterfaceId, up: bool) -> NetResult {
         if id == InterfaceId::LOOPBACK {

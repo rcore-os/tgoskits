@@ -7,7 +7,7 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::Weak,
 };
-use core::sync::atomic::{AtomicU16, AtomicU64};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize};
 
 use ax_net::{Config, SocketId, Stack};
 
@@ -54,10 +54,23 @@ impl Interest {
         }
     }
 }
+#[derive(Clone, Copy)]
+enum Delivery {
+    Normal,
+    Broadcast,
+    RawOnly,
+}
+
+struct Input {
+    id: InterfaceId,
+    packet: Vec<u8>,
+    delivery: Delivery,
+}
+
 pub(crate) struct Engine {
     pub stack: Stack,
     pub interests: BTreeMap<SocketId, Weak<Interest>>,
-    ingress: VecDeque<(InterfaceId, Vec<u8>)>,
+    ingress: VecDeque<Input>,
 }
 
 /// A network namespace is kept alive by each of its open sockets.
@@ -67,6 +80,8 @@ pub struct NetworkNamespace {
     pub(crate) shards: Vec<Mutex<Engine>>,
     fragments: Mutex<Stack>,
     ephemeral: AtomicU16,
+    // Only a subscribed raw protocol needs a copy on the control shard.
+    pub(crate) raw_listeners: [AtomicUsize; 256],
     taps: Taps,
 }
 
@@ -251,6 +266,7 @@ impl NetworkNamespace {
             service: Mutex::new_initialized(service),
             shards,
             fragments: Mutex::new_initialized(stack(&mut random)),
+            raw_listeners: [const { AtomicUsize::new(0) }; 256],
             ephemeral: AtomicU16::new(random.next_u32() as u16),
             taps,
         });
@@ -284,7 +300,8 @@ impl NetworkNamespace {
         let Some((_, dst, offset, proto, fragment)) = endpoints(p) else {
             return;
         };
-        if !self.control.admits(id, dst) {
+        let broadcast = self.control.is_input_broadcast(id, dst);
+        if !broadcast && !dst.is_multicast() && !self.control.owns(dst) {
             return;
         }
         if fragment {
@@ -294,18 +311,41 @@ impl NetworkNamespace {
             }
             return;
         }
-        let port = if matches!(proto, 6 | 17) {
-            let Some(bytes) = p.get(offset + 2..offset + 4) else {
-                return;
-            };
-            u16::from_be_bytes([bytes[0], bytes[1]])
-        } else {
-            0
+        let port = match proto {
+            6 | 17 => {
+                let Some(bytes) = p.get(offset + 2..offset + 4) else {
+                    return;
+                };
+                u16::from_be_bytes([bytes[0], bytes[1]])
+            }
+            // An ICMP error belongs to the sender of the quoted datagram.
+            1 | 58 => ax_net::quoted_udp_port(p).unwrap_or_default(),
+            _ => 0,
         };
         let owner = self.owner(port);
+        if owner != 0 && self.raw_listeners[usize::from(proto)].load(Ordering::Acquire) != 0 {
+            self.enqueue(0, id, p, Delivery::RawOnly);
+        }
+        self.enqueue(
+            owner,
+            id,
+            p,
+            if broadcast {
+                Delivery::Broadcast
+            } else {
+                Delivery::Normal
+            },
+        );
+    }
+
+    fn enqueue(&self, owner: usize, id: InterfaceId, p: &[u8], delivery: Delivery) {
         let mut engine = self.shards[owner].lock();
         if engine.ingress.len() < 512 {
-            engine.ingress.push_back((id, p.to_vec()));
+            engine.ingress.push_back(Input {
+                id,
+                packet: p.to_vec(),
+                delivery,
+            });
             drop(engine);
             schedule(owner);
         }
@@ -315,10 +355,19 @@ impl NetworkNamespace {
         let mut e = self.shards[index].lock();
         e.stack.advance(now, 64);
         for _ in 0..64 {
-            let Some((id, p)) = e.ingress.pop_front() else {
+            let Some(Input {
+                id,
+                packet,
+                delivery,
+            }) = e.ingress.pop_front()
+            else {
                 break;
             };
-            let _ = e.stack.ingress_on(id.get(), &p);
+            let _ = match delivery {
+                Delivery::Normal => e.stack.ingress_on(id.get(), &packet),
+                Delivery::Broadcast => e.stack.ingress_broadcast(id.get(), &packet),
+                Delivery::RawOnly => e.stack.ingress_raw(id.get(), &packet),
+            };
         }
         let mut packets = Vec::new();
         while packets.len() < 64 {

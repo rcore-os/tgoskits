@@ -272,7 +272,7 @@ fn udp_size_limits_follow_wire_family_and_path_mtu() {
         send(&mut stack, 1500 - header).unwrap();
         assert_eq!(stack.pop_packet().unwrap().len(), 1500);
         let error = send(&mut stack, 1501 - header).unwrap_err();
-        assert_eq!(format!("{error:?}"), "MessageTooLong");
+        assert_eq!(error, Error::MessageTooLong);
         assert!(stack.pop_packet().is_none());
         opts.pmtudisc = 0;
         stack.set_options(id, opts).unwrap();
@@ -301,6 +301,8 @@ fn udp_port_unreachable_is_quoted_matched_and_consumed_once() {
         assert_eq!(stack.ingress(&packet), Err(Error::Refused));
         assert_eq!(stack.take_error(id), Ok(None));
         let error = stack.pop_packet().expect("missing ICMP error");
+        let port = stack.addresses(id).unwrap().0.unwrap().port();
+        assert_eq!(ax_net::quoted_udp_port(&error), Some(port));
         assert_eq!(&error[header..header + 2], &code);
         let quote = &error[header + 8..];
         assert!(quote.len() >= header + 8 && packet.starts_with(quote));
