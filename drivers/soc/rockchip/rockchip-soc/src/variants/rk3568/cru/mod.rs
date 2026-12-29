@@ -24,6 +24,28 @@ const HCLK_SDMMC1: ClkId = ClkId::new(0xb2);
 const CLK_SDMMC1: ClkId = ClkId::new(0xb3);
 const HCLK_SDMMC2: ClkId = ClkId::new(0xc1);
 const CLK_SDMMC2: ClkId = ClkId::new(0xc2);
+const CLK_XPCS_EEE: ClkId = ClkId::new(171);
+const PCLK_XPCS: ClkId = ClkId::new(172);
+const ACLK_GMAC0: ClkId = ClkId::new(180);
+const PCLK_GMAC0: ClkId = ClkId::new(181);
+const CLK_MAC0_2TOP: ClkId = ClkId::new(182);
+const CLK_MAC0_OUT: ClkId = ClkId::new(183);
+const CLK_MAC0_REFOUT: ClkId = ClkId::new(184);
+const CLK_GMAC0_PTP_REF: ClkId = ClkId::new(185);
+const ACLK_GMAC1: ClkId = ClkId::new(195);
+const PCLK_GMAC1: ClkId = ClkId::new(196);
+const CLK_MAC1_2TOP: ClkId = ClkId::new(197);
+const CLK_MAC1_OUT: ClkId = ClkId::new(198);
+const CLK_MAC1_REFOUT: ClkId = ClkId::new(199);
+const CLK_GMAC1_PTP_REF: ClkId = ClkId::new(200);
+const SCLK_GMAC0: ClkId = ClkId::new(386);
+const SCLK_GMAC0_RGMII_SPEED: ClkId = ClkId::new(387);
+const SCLK_GMAC0_RMII_SPEED: ClkId = ClkId::new(388);
+const SCLK_GMAC0_RX_TX: ClkId = ClkId::new(389);
+const SCLK_GMAC1: ClkId = ClkId::new(390);
+const SCLK_GMAC1_RGMII_SPEED: ClkId = ClkId::new(391);
+const SCLK_GMAC1_RMII_SPEED: ClkId = ClkId::new(392);
+const SCLK_GMAC1_RX_TX: ClkId = ClkId::new(393);
 const SCLK_SDMMC0_DRV: ClkId = ClkId::new(0x18a);
 const SCLK_SDMMC0_SAMPLE: ClkId = ClkId::new(0x18b);
 const SCLK_SDMMC1_DRV: ClkId = ClkId::new(0x18c);
@@ -39,8 +61,16 @@ const EMMC_RESETS: [RstId; 5] = [
 ];
 
 const CLKGATE_CON09: u32 = 9;
+const CLKGATE_CON10: u32 = 10;
+const CLKGATE_CON13: u32 = 13;
 const CLKGATE_CON15: u32 = 15;
 const CLKGATE_CON17: u32 = 17;
+const CLKSEL_CON31: u32 = 31;
+const CLKSEL_CON33: u32 = 33;
+const CLKSEL_CON30: u32 = 30;
+const CLKSEL_CON32: u32 = 32;
+const GMAC_RGMII_SPEED_SHIFT: u32 = 4;
+const GMAC_RGMII_SPEED_MASK: u32 = 0x3 << GMAC_RGMII_SPEED_SHIFT;
 const GATE_ACLK_EMMC: u32 = bit(5);
 const GATE_HCLK_EMMC: u32 = bit(6);
 const GATE_BCLK_EMMC: u32 = bit(7);
@@ -146,6 +176,54 @@ const fn sdmmc_clock(id: ClkId) -> Option<SdMmcClock> {
     }
 }
 
+const fn gmac_speed_clksel_reg(id: ClkId) -> Option<u32> {
+    match id {
+        SCLK_GMAC0_RGMII_SPEED | SCLK_GMAC0_RX_TX => Some(CLKSEL_CON31),
+        SCLK_GMAC1_RGMII_SPEED | SCLK_GMAC1_RX_TX => Some(CLKSEL_CON33),
+        _ => None,
+    }
+}
+
+const fn is_gateless_gmac_mux(id: ClkId) -> bool {
+    matches!(
+        id,
+        SCLK_GMAC0
+            | SCLK_GMAC0_RGMII_SPEED
+            | SCLK_GMAC0_RMII_SPEED
+            | SCLK_GMAC0_RX_TX
+            | SCLK_GMAC1
+            | SCLK_GMAC1_RGMII_SPEED
+            | SCLK_GMAC1_RMII_SPEED
+            | SCLK_GMAC1_RX_TX
+    )
+}
+
+const fn gmac_rgmii_speed_selector(rate_hz: u64) -> Option<(u32, u64)> {
+    match rate_hz {
+        2_500_000 => Some((2, 2_500_000)),
+        25_000_000 => Some((3, 25 * MHZ)),
+        125_000_000 => Some((0, 125 * MHZ)),
+        _ => None,
+    }
+}
+
+const fn gmac_rgmii_speed_rate(selector: u32) -> u64 {
+    match selector {
+        2 => 2_500_000,
+        3 => 25 * MHZ,
+        _ => 125 * MHZ,
+    }
+}
+
+const fn bus_300_200_100_24_rate(selector: u32) -> u64 {
+    match selector & 0x3 {
+        0 => 300 * MHZ,
+        1 => 200 * MHZ,
+        2 => 100 * MHZ,
+        _ => OSC_HZ,
+    }
+}
+
 const fn sdmmc_phase_parent(id: ClkId) -> Option<ClkId> {
     match id {
         SCLK_SDMMC0_DRV | SCLK_SDMMC0_SAMPLE => Some(CLK_SDMMC0),
@@ -197,9 +275,8 @@ impl Cru {
     }
 
     pub fn clk_enable(&mut self, id: ClkId) -> ClockResult<()> {
-        if sdmmc_phase_parent(id).is_some() {
-            // The Linux MMC phase clocks have no independent gate. Their
-            // parent card clock is enabled through its own FDT clock line.
+        if sdmmc_phase_parent(id).is_some() || is_gateless_gmac_mux(id) {
+            // These clocks are phase taps or muxes without an independent gate bit.
             return Ok(());
         }
         let gate = clock_gate(id).ok_or_else(|| ClockError::unsupported(id))?;
@@ -208,7 +285,7 @@ impl Cru {
     }
 
     pub fn clk_disable(&mut self, id: ClkId) -> ClockResult<()> {
-        if sdmmc_phase_parent(id).is_some() {
+        if sdmmc_phase_parent(id).is_some() || is_gateless_gmac_mux(id) {
             return Ok(());
         }
         let gate = clock_gate(id).ok_or_else(|| ClockError::unsupported(id))?;
@@ -217,6 +294,9 @@ impl Cru {
     }
 
     pub fn clk_is_enabled(&self, id: ClkId) -> ClockResult<bool> {
+        if is_gateless_gmac_mux(id) {
+            return Ok(true);
+        }
         let id = sdmmc_phase_parent(id).unwrap_or(id);
         let gate = clock_gate(id).ok_or_else(|| ClockError::unsupported(id))?;
         Ok(self.read(clkgate_con(gate.register)) & gate.mask == 0)
@@ -224,11 +304,21 @@ impl Cru {
 
     pub fn clk_get_rate(&self, id: ClkId) -> ClockResult<u64> {
         let id = sdmmc_phase_parent(id).unwrap_or(id);
+        if let Some(reg) = gmac_speed_clksel_reg(id) {
+            let sel =
+                (self.read(clksel_con(reg)) & GMAC_RGMII_SPEED_MASK) >> GMAC_RGMII_SPEED_SHIFT;
+            return Ok(gmac_rgmii_speed_rate(sel));
+        }
         match id {
             CCLK_EMMC => self.cclk_emmc_rate(),
             BCLK_EMMC => Ok(200 * MHZ),
             ACLK_EMMC | HCLK_EMMC => Ok(200 * MHZ),
             TCLK_EMMC => Ok(OSC_HZ),
+            ACLK_GMAC0 => Ok(bus_300_200_100_24_rate(self.read(clksel_con(CLKSEL_CON30)))),
+            PCLK_GMAC0 => Ok(self.pclk_from_con(CLKSEL_CON30)),
+            ACLK_GMAC1 => Ok(bus_300_200_100_24_rate(self.read(clksel_con(CLKSEL_CON32)))),
+            PCLK_GMAC1 => Ok(self.pclk_from_con(CLKSEL_CON32)),
+            SCLK_GMAC0 | SCLK_GMAC1 => Ok(125 * MHZ),
             _ => {
                 let clock = sdmmc_clock(id).ok_or_else(|| ClockError::unsupported(id))?;
                 self.sdmmc_rate(id, clock)
@@ -243,6 +333,18 @@ impl Cru {
                 return Err(ClockError::invalid_rate(id, rate_hz));
             };
             self.write_clksel(CCLK_EMMC_SEL_MASK, selector);
+            return Ok(actual_hz);
+        }
+
+        if let Some(reg) = gmac_speed_clksel_reg(id) {
+            let Some((selector, actual_hz)) = gmac_rgmii_speed_selector(rate_hz) else {
+                return Err(ClockError::invalid_rate(id, rate_hz));
+            };
+            self.update_bits(
+                clksel_con(reg),
+                GMAC_RGMII_SPEED_MASK,
+                selector << GMAC_RGMII_SPEED_SHIFT,
+            );
             return Ok(actual_hz);
         }
 
@@ -311,6 +413,13 @@ impl Cru {
                 "invalid RK3568 eMMC selector",
             )),
         }
+    }
+
+    fn pclk_from_con(&self, reg: u32) -> u64 {
+        let value = self.read(clksel_con(reg));
+        let aclk = bus_300_200_100_24_rate(value);
+        let div = ((value >> 4) & 0xf) as u64 + 1;
+        aclk / div
     }
 
     fn sdmmc_rate(&self, id: ClkId, clock: SdMmcClock) -> ClockResult<u64> {
@@ -442,6 +551,62 @@ const fn clock_gate(id: ClkId) -> Option<ClockGate> {
             register: CLKGATE_CON17,
             mask: bit(1),
         }),
+        CLK_XPCS_EEE => Some(ClockGate {
+            register: CLKGATE_CON10,
+            mask: bit(4),
+        }),
+        PCLK_XPCS => Some(ClockGate {
+            register: CLKGATE_CON13,
+            mask: bit(6),
+        }),
+        CLK_GMAC0_PTP_REF => Some(ClockGate {
+            register: CLKGATE_CON15,
+            mask: bit(4),
+        }),
+        ACLK_GMAC0 => Some(ClockGate {
+            register: CLKGATE_CON15,
+            mask: bit(5),
+        }),
+        PCLK_GMAC0 => Some(ClockGate {
+            register: CLKGATE_CON15,
+            mask: bit(6),
+        }),
+        CLK_MAC0_2TOP => Some(ClockGate {
+            register: CLKGATE_CON15,
+            mask: bit(7),
+        }),
+        CLK_MAC0_OUT => Some(ClockGate {
+            register: CLKGATE_CON15,
+            mask: bit(8),
+        }),
+        CLK_MAC0_REFOUT => Some(ClockGate {
+            register: CLKGATE_CON15,
+            mask: bit(12),
+        }),
+        CLK_GMAC1_PTP_REF => Some(ClockGate {
+            register: CLKGATE_CON17,
+            mask: bit(2),
+        }),
+        ACLK_GMAC1 => Some(ClockGate {
+            register: CLKGATE_CON17,
+            mask: bit(3),
+        }),
+        PCLK_GMAC1 => Some(ClockGate {
+            register: CLKGATE_CON17,
+            mask: bit(4),
+        }),
+        CLK_MAC1_2TOP => Some(ClockGate {
+            register: CLKGATE_CON17,
+            mask: bit(5),
+        }),
+        CLK_MAC1_OUT => Some(ClockGate {
+            register: CLKGATE_CON17,
+            mask: bit(6),
+        }),
+        CLK_MAC1_REFOUT => Some(ClockGate {
+            register: CLKGATE_CON17,
+            mask: bit(10),
+        }),
         _ => None,
     }
 }
@@ -551,5 +716,58 @@ mod tests {
         assert_eq!(cru.clk_get_rate(sdmmc0).unwrap(), 50 * MHZ);
         assert_eq!(cru.clk_set_rate(sdmmc2, 800_000).unwrap(), 750_000);
         assert_eq!(cru.clk_get_rate(sdmmc2).unwrap(), 750_000);
+    }
+
+    #[test]
+    fn gmac_clocks_enable_and_select_rgmii_speeds() {
+        let mut regs = [0_u32; 0x600 / core::mem::size_of::<u32>()];
+        let base = regs.as_mut_ptr() as usize;
+        let mut cru = Cru {
+            base,
+            reset: ResetRockchip::new(base + SOFTRST_CON_OFFSET as usize, 512),
+        };
+
+        for clk in [
+            ACLK_GMAC0,
+            PCLK_GMAC0,
+            CLK_MAC0_REFOUT,
+            CLK_GMAC0_PTP_REF,
+            SCLK_GMAC0,
+            SCLK_GMAC0_RX_TX,
+            ACLK_GMAC1,
+            PCLK_GMAC1,
+            CLK_MAC1_REFOUT,
+            CLK_GMAC1_PTP_REF,
+            SCLK_GMAC1,
+            SCLK_GMAC1_RX_TX,
+            PCLK_XPCS,
+            CLK_XPCS_EEE,
+        ] {
+            cru.clk_enable(clk).unwrap();
+            assert!(cru.clk_is_enabled(clk).unwrap());
+        }
+
+        assert_eq!(
+            cru.clk_set_rate(SCLK_GMAC0_RX_TX, 125 * MHZ).unwrap(),
+            125 * MHZ
+        );
+        assert_eq!(cru.clk_get_rate(SCLK_GMAC0_RX_TX).unwrap(), 125 * MHZ);
+        assert_eq!(
+            cru.clk_set_rate(SCLK_GMAC1_RX_TX, 25 * MHZ).unwrap(),
+            25 * MHZ
+        );
+        assert_eq!(cru.clk_get_rate(SCLK_GMAC1_RX_TX).unwrap(), 25 * MHZ);
+        assert_eq!(
+            cru.clk_set_rate(SCLK_GMAC1_RX_TX, 2_500_000).unwrap(),
+            2_500_000
+        );
+        assert_eq!(cru.clk_get_rate(SCLK_GMAC1_RX_TX).unwrap(), 2_500_000);
+
+        cru.write(clksel_con(CLKSEL_CON30), 1 << 4);
+        assert_eq!(cru.clk_get_rate(ACLK_GMAC0).unwrap(), 300 * MHZ);
+        assert_eq!(cru.clk_get_rate(PCLK_GMAC0).unwrap(), 150 * MHZ);
+        cru.write(clksel_con(CLKSEL_CON32), (1 << 4) | 1);
+        assert_eq!(cru.clk_get_rate(ACLK_GMAC1).unwrap(), 200 * MHZ);
+        assert_eq!(cru.clk_get_rate(PCLK_GMAC1).unwrap(), 100 * MHZ);
     }
 }
