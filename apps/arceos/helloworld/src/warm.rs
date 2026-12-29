@@ -82,10 +82,11 @@ pub(super) fn run() {
     let (image, placement) = probe_layout(&elf, arch)
         .unwrap()
         .prepare(|span, align| {
-            let pages = allocate(
+            let mut pages = allocate(
                 span.div_ceil(PAGE_SIZE as u64) as usize,
                 align.max(2 << 20) as usize,
             );
+            pages.zero();
             let segment = segment(&pages);
             Ok((
                 segment.physical_start.as_usize() as u64,
