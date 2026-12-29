@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Validate the minimal Axvisor browser console through QEMU hostfwd."""
 
-import base64
 import json
 import os
-import socket
-import struct
+from pathlib import Path
+import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "common"))
+from http_client import HttpClient
+import websocket_client
+import web_contract
 
 BASE = os.environ.get("AXVISOR_HTTP_BASE", "http://127.0.0.1:8080").rstrip("/")
 CONNECT_TIMEOUT = float(os.environ.get("AXVISOR_HTTP_CONNECT_TIMEOUT", "120"))
@@ -21,14 +21,11 @@ BURST_CHARACTER_INTERVAL = 0.001
 BURST_FRAME_LIMIT = 24
 
 
+HTTP = HttpClient(BASE, REQUEST_TIMEOUT)
+
 def get(path):
-    """Return one HTTP GET status and body without treating errors as fatal."""
-    request = urllib.request.Request(BASE + path, method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as error:
-        return error.code, error.read()
+    status, _, body = HTTP.raw("GET", path)
+    return status, body
 
 
 def expect_status(label, actual, expected):
@@ -38,111 +35,19 @@ def expect_status(label, actual, expected):
 
 
 def poll_ready():
-    """Wait for guest HTTP, not merely QEMU's already-open hostfwd socket."""
-    deadline = time.monotonic() + CONNECT_TIMEOUT
-    last_error = None
-    while time.monotonic() < deadline:
-        try:
-            status, _ = get("/api/consoles")
-            if status == 200:
-                print("  browser console probe: guest HTTP server reachable")
-                return
-            last_error = "HTTP %d" % status
-        except (OSError, urllib.error.URLError) as error:
-            last_error = str(error)
-        time.sleep(POLL_INTERVAL)
-    raise AssertionError("guest HTTP server did not become ready: %s" % last_error)
+    HTTP.poll_ready("/api/consoles", CONNECT_TIMEOUT, POLL_INTERVAL)
+    print("  browser console probe: guest HTTP server reachable")
 
 
-class WebSocket:
-    """Small RFC 6455 client sufficient for the in-guest console checks."""
 
-    def __init__(self, stream, buffered):
-        self.stream = stream
-        self.buffered = buffered
-
-    def recv_exact(self, length):
-        while len(self.buffered) < length:
-            chunk = self.stream.recv(length - len(self.buffered))
-            if not chunk:
-                raise AssertionError("WebSocket closed while receiving a frame")
-            self.buffered += chunk
-        output = self.buffered[:length]
-        self.buffered = self.buffered[length:]
-        return output
-
-    def recv_frame(self):
-        first, second = self.recv_exact(2)
-        opcode = first & 0x0F
-        length = second & 0x7F
-        if length == 126:
-            length = struct.unpack("!H", self.recv_exact(2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", self.recv_exact(8))[0]
-        if second & 0x80:
-            mask = self.recv_exact(4)
-            payload = bytes(
-                byte ^ mask[index % 4]
-                for index, byte in enumerate(self.recv_exact(length))
-            )
-        else:
-            payload = self.recv_exact(length)
-        return opcode, payload
-
-    def send_binary(self, payload):
-        mask = os.urandom(4)
-        length = len(payload)
-        if length < 126:
-            header = bytes([0x82, 0x80 | length])
-        elif length <= 0xFFFF:
-            header = bytes([0x82, 0x80 | 126]) + struct.pack("!H", length)
-        else:
-            header = bytes([0x82, 0x80 | 127]) + struct.pack("!Q", length)
-        masked = bytes(
-            byte ^ mask[index % 4] for index, byte in enumerate(payload)
-        )
-        self.stream.sendall(header + mask + masked)
-
-    def close(self):
-        self.stream.close()
 
 
 def open_websocket(path, origin=None):
-    parsed = urllib.parse.urlsplit(BASE)
-    host = parsed.hostname
-    port = parsed.port or 80
-    authority = "%s:%d" % (host, port)
-    origin = origin or BASE
-    key = base64.b64encode(os.urandom(16)).decode("ascii")
-    stream = socket.create_connection((host, port), timeout=REQUEST_TIMEOUT)
-    stream.settimeout(REQUEST_TIMEOUT)
-    request = (
-        "GET %s HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "Origin: %s\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Version: 13\r\n"
-        "Sec-WebSocket-Key: %s\r\n\r\n"
-    ) % (path, authority, origin, key)
-    stream.sendall(request.encode("ascii"))
-    response = b""
-    while b"\r\n\r\n" not in response:
-        chunk = stream.recv(4096)
-        if not chunk:
-            raise AssertionError("HTTP server closed during WebSocket upgrade")
-        response += chunk
-    response_head, buffered = response.split(b"\r\n\r\n", 1)
-    return WebSocket(stream, buffered), response_head + b"\r\n\r\n"
+    return websocket_client.open_websocket(BASE, path, REQUEST_TIMEOUT, origin)
 
 
 def expect_upgrade(path, expected, origin=None):
-    websocket, response = open_websocket(path, origin)
-    prefix = ("HTTP/1.1 %d" % expected).encode("ascii")
-    if not response.startswith(prefix):
-        websocket.close()
-        raise AssertionError("%s upgrade returned %r" % (path, response))
-    return websocket
+    return websocket_client.expect_upgrade(BASE, path, expected, REQUEST_TIMEOUT, origin)
 
 
 def receive_until(websocket, marker):
@@ -151,7 +56,7 @@ def receive_until(websocket, marker):
     while marker not in output:
         if time.monotonic() >= deadline:
             raise AssertionError("WebSocket output did not contain %r" % marker)
-        opcode, payload = websocket.recv_frame()
+        opcode, payload = websocket.recv_frame(deadline)
         if opcode in (1, 2):
             output += payload
         elif opcode == 8:
@@ -166,7 +71,7 @@ def receive_until_counting_frames(websocket, marker):
     while marker not in output:
         if time.monotonic() >= deadline:
             raise AssertionError("WebSocket output did not contain %r" % marker)
-        opcode, payload = websocket.recv_frame()
+        opcode, payload = websocket.recv_frame(deadline)
         if opcode in (1, 2):
             output += payload
             frames += 1
@@ -230,53 +135,11 @@ def check_gateway():
     print("  browser console probe: GET /api/manifest -> unified web panels")
 
 
-def request_status(method, path):
-    """One request, returning only the status.
 
-    The link check asks whether a route answers the method it declares, so the
-    body is not parsed: an empty `POST` body is refused by the JSON extractor
-    with a plain-text 4xx, which is still a registered route answering. Transport
-    errors are retried while the guest server is busy.
-    """
-    deadline = time.monotonic() + CONNECT_TIMEOUT
-    while True:
-        request = urllib.request.Request(BASE + path, method=method)
-        try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                return response.status
-        except urllib.error.HTTPError as error:
-            return error.code
-        except (OSError, urllib.error.URLError) as error:
-            if time.monotonic() > deadline:
-                raise AssertionError("%s %s never answered: %s" % (method, path, error))
-            time.sleep(POLL_INTERVAL)
 
 
 def check_manifest_links(panels):
-    """Assert every declared link is served, not merely declared.
-
-    A link whose method its route does not implement answers 405, so calling
-    each declared link is what makes the declaration falsifiable: a table entry
-    whose method and route disagree cannot pass. `{endpoint}` is filled with the
-    management lane, so every call stays side-effect free.
-    """
-    calls = 0
-    for panel in panels:
-        links = panel.get("links")
-        if not isinstance(links, list) or not links:
-            raise AssertionError("manifest panel %r declared no links" % (panel,))
-        for link in links:
-            if not link.get("name") or not link.get("verb"):
-                raise AssertionError("manifest link had no name/verb: %r" % (link,))
-            path = link["href"].replace("{endpoint}", "axvisor")
-            status = request_status(link["method"], path)
-            if status == 405:
-                raise AssertionError(
-                    "%s link %s %s is declared but not served"
-                    % (panel.get("kind"), link["method"], path)
-                )
-            calls += 1
-    print("  browser console probe: manifest links all served (%d)" % calls)
+    web_contract.check_manifest_links(HTTP, panels, 'browser console probe', CONNECT_TIMEOUT, POLL_INTERVAL)
 
 
 def check_websocket():

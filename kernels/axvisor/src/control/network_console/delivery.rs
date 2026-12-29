@@ -106,38 +106,51 @@ mod tests {
         use core::sync::atomic::{AtomicBool, Ordering};
         use std::{sync::Arc, thread, time::Duration};
 
+        use ax_runtime::thread::builder;
         use ax_task::{
-            sync::irq::{IrqWaitCell, IrqWorkerWaiter},
-            thread::current::current_thread_handle,
+            sync::irq::{IrqNotifyResult, IrqWaitCell, IrqWorkerWaiter},
+            thread::{ThreadState, current::current_thread_handle},
         };
+        use ax_time::monotonic_time;
+
+        // The waiter registers before it parks, so an observed `Blocked` state
+        // proves the cell owns the registration and the notification cannot be
+        // lost. Reading that state never blocks, so it is not itself a handshake.
+        const PARK_TIMEOUT: Duration = Duration::from_secs(2);
 
         let signal = Arc::new(IrqWaitCell::new());
-        let waiting = Arc::new(AtomicBool::new(false));
         let woke = Arc::new(AtomicBool::new(false));
         let worker_signal = Arc::clone(&signal);
-        let worker_waiting = Arc::clone(&waiting);
         let worker_woke = Arc::clone(&woke);
-        let worker = thread::spawn(move || {
-            let current =
-                current_thread_handle().expect("delivery waiter must bind to its runtime worker");
-            let waiter = IrqWorkerWaiter::new(current.wake_handle());
-            worker_waiting.store(true, Ordering::Release);
-            waiter
-                .wait(&worker_signal)
-                .expect("delivery waiter must accept one notification cell");
-            worker_woke.store(true, Ordering::Release);
-        });
+        let worker = builder("delivery-notification-waiter".into())
+            .spawn(move || {
+                let current = current_thread_handle()
+                    .expect("delivery waiter must bind to its runtime worker");
+                let waiter = IrqWorkerWaiter::new(current.wake_handle());
+                waiter
+                    .wait(&worker_signal)
+                    .expect("delivery waiter must accept one notification cell");
+                worker_woke.store(true, Ordering::Release);
+            })
+            .expect("delivery waiter must spawn");
 
-        while !waiting.load(Ordering::Acquire) {
+        let start = monotonic_time();
+        while worker.state() != ThreadState::Blocked && monotonic_time() - start < PARK_TIMEOUT {
             thread::yield_now();
         }
-        thread::sleep(Duration::from_millis(30));
-        assert!(!woke.load(Ordering::Acquire));
+        let parked = worker.state() == ThreadState::Blocked;
+        let woke_before_notify = woke.load(Ordering::Acquire);
 
-        let _result = signal.notify();
+        // Notify before asserting: a missed park must still release the worker,
+        // and the cell keeps an early notification pending for its registration.
+        let notified = signal.notify();
         worker
             .join()
             .expect("delivery waiter must exit after notify");
+
+        assert!(parked);
+        assert!(!woke_before_notify);
+        assert_eq!(notified, IrqNotifyResult::Notified);
         assert!(woke.load(Ordering::Acquire));
     }
 }

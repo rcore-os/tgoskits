@@ -70,11 +70,6 @@ mod pool {
 }
 #[path = "../src/sync.rs"]
 mod sync;
-// The pool suites clean their fixtures through the production filesystem
-// helpers, so the harness compiles that module for its in-file suite too.
-#[allow(dead_code)]
-#[path = "../src/shell_fs.rs"]
-mod shell_fs;
 
 // These cases exercise the mux-to-network boundary through the stub above and
 // therefore must live beside the harness assembly instead of `mux/tests.rs`
@@ -418,8 +413,7 @@ kernel_path='/guest/builtin/images/kernel'
     }
 
     use ax_std::fs;
-
-    use crate::shell_fs::{RemoveOptions, remove_path};
+    use axvisor::shell_fs::{RemoveOptions, remove_path};
 
     fn remove_guest_console(vm_id: usize) {
         use crate::guest_console_harness::mux;
@@ -521,109 +515,6 @@ kernel_path='/guest/builtin/images/kernel'
 
         ax_assert_eq!(network_console::take_guest_output(2), b"zephyr log line\n");
         remove_guest_console(2);
-    }
-
-    #[test]
-    fn browser_delivery_coalesces_ordered_dispatcher_batches() {
-        use crate::browser_console_delivery::DeliveryFrame;
-
-        let mut delivery = DeliveryFrame::with_capacity(16);
-
-        delivery.append(b"starry ", 0);
-        delivery.append(b"continues", 0);
-
-        ax_assert_eq!(delivery.into_bytes(), b"starry continues");
-    }
-
-    #[test]
-    fn browser_delivery_reports_source_queue_overflow_before_preserved_bytes() {
-        use crate::browser_console_delivery::DeliveryFrame;
-
-        let mut delivery = DeliveryFrame::with_capacity(96);
-
-        delivery.append(b"preserved", 11);
-
-        let output = delivery.into_bytes();
-        ax_assert!(
-            output.starts_with(b"\r\n[Axvisor browser console dropped 11 queued bytes]\r\n")
-        );
-        ax_assert!(output.ends_with(b"preserved"));
-    }
-
-    #[test]
-    fn browser_delivery_queue_preserves_old_output_and_reports_new_overflow() {
-        use crate::browser_console_delivery::DeliveryQueue;
-
-        let mut delivery = DeliveryQueue::<8>::new();
-        delivery.enqueue(b"old");
-        delivery.enqueue(b"overflow");
-
-        let mut output = [0; 8];
-        let (len, dropped_bytes) = delivery.dequeue(&mut output);
-        ax_assert_eq!(&output[..len], b"old");
-        ax_assert_eq!(dropped_bytes, 8);
-    }
-
-    #[test]
-    fn browser_delivery_waits_for_notification_without_timer_polling() {
-        use core::sync::atomic::{AtomicBool, Ordering};
-        use std::{sync::Arc, thread, time::Duration};
-
-        use ax_task::{
-            sync::irq::{IrqWaitCell, IrqWorkerWaiter},
-            thread::current::current_thread_handle,
-        };
-
-        let signal = Arc::new(IrqWaitCell::new());
-        let waiting = Arc::new(AtomicBool::new(false));
-        let woke = Arc::new(AtomicBool::new(false));
-        let worker_signal = Arc::clone(&signal);
-        let worker_waiting = Arc::clone(&waiting);
-        let worker_woke = Arc::clone(&woke);
-        let worker = thread::spawn(move || {
-            let current =
-                current_thread_handle().expect("delivery waiter must bind to its runtime worker");
-            let waiter = IrqWorkerWaiter::new(current.wake_handle());
-            worker_waiting.store(true, Ordering::Release);
-            waiter
-                .wait(&worker_signal)
-                .expect("delivery waiter must accept one notification cell");
-            worker_woke.store(true, Ordering::Release);
-        });
-
-        while !waiting.load(Ordering::Acquire) {
-            thread::yield_now();
-        }
-        thread::sleep(Duration::from_millis(30));
-        ax_assert!(!woke.load(Ordering::Acquire));
-
-        let _result = signal.notify();
-        worker
-            .join()
-            .expect("delivery waiter must exit after notify");
-        ax_assert!(woke.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn host_terminal_converts_only_bare_lf_across_batches() {
-        use crate::host_terminal::TerminalNewlineNormalizer;
-
-        let mut normalizer = TerminalNewlineNormalizer::new();
-        let mut output = Vec::new();
-        normalizer
-            .write(b"banner\nline\r", |bytes| {
-                output.extend_from_slice(bytes);
-                Ok::<_, ()>(())
-            })
-            .unwrap();
-        normalizer
-            .write(b"\nnext\n", |bytes| {
-                output.extend_from_slice(bytes);
-                Ok::<_, ()>(())
-            })
-            .unwrap();
-
-        ax_assert_eq!(output, b"banner\r\nline\r\nnext\r\n");
     }
 
     #[test]
