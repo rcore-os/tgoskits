@@ -761,7 +761,8 @@ impl SharedBuffer {
             return Ok(());
         }
         let _access = self.access.try_cpu_access()?;
-        self.sync_range_checked(action, range)
+        self.sync_range_checked(action, range);
+        Ok(())
     }
 
     /// Performs cache maintenance under an already-held [`DmaCpuAccess`] guard.
@@ -785,24 +786,22 @@ impl SharedBuffer {
         if range.is_empty() {
             return Ok(());
         }
-        self.sync_range_checked(action, range)
+        self.sync_range_checked(action, range);
+        Ok(())
     }
 
-    fn sync_range_checked(&self, action: CpuSync, range: ByteRange) -> Result<(), DmaAccessError> {
-        if !self.needs_maintenance() {
-            return Ok(());
-        }
-        if !ax_plat::mem::has_dma_cache_maintenance() {
-            return Err(DmaAccessError::Unsupported(
-                "write-back DMA cache maintenance is unavailable",
-            ));
+    fn sync_range_checked(&self, action: CpuSync, range: ByteRange) {
+        // make_attachment rejects non-coherent write-back mappings on
+        // platforms without cache maintenance. CPU-only and coherent users
+        // still need the access checks above, but no cache operation.
+        if !self.needs_maintenance() || !ax_plat::mem::has_dma_cache_maintenance() {
+            return;
         }
         let op = match action {
             CpuSync::PublishCpuWrites => DCacheOp::Clean,
             CpuSync::AcquireDeviceWrites => DCacheOp::Invalidate,
         };
         self.maintain_range(op, range);
-        Ok(())
     }
 
     /// Maintains only the byte intersections of `range` with owned page runs.

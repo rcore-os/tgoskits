@@ -505,6 +505,13 @@ int main(void) {
                  "DMA_HEAP_IOCTL_ALLOC for PRIME import");
     dma_fd = (int)heap.fd;
     REQUIRE(dma_fd >= 0, "allocation returns an owned dma-heap descriptor");
+    /* CPU synchronization must also work before any device attachment. */
+    uint64_t sync = DMA_BUF_SYNC_RW;
+    REQUIRE_ZERO(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync),
+                 "begin CPU access to unattached dma-heap buffer");
+    sync |= DMA_BUF_SYNC_END;
+    REQUIRE_ZERO(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync),
+                 "end CPU access to unattached dma-heap buffer");
     struct drm_prime_handle heap_import = { .fd = dma_fd };
     REQUIRE_ZERO(ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &heap_import),
                  "PRIME_FD_TO_HANDLE dma-heap buffer");
@@ -514,7 +521,7 @@ int main(void) {
     REQUIRE(heap_handle != 0, "dma-heap import has its own GEM handle");
     heap_map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, dma_fd, 0);
     REQUIRE(heap_map != MAP_FAILED, "mmap external dma-heap fd");
-    uint64_t sync = DMA_BUF_SYNC_RW;
+    sync = DMA_BUF_SYNC_RW;
     REQUIRE_ZERO(ioctl(dma_fd, DMA_BUF_IOCTL_SYNC, &sync),
                  "begin CPU access to PRIME-imported dma-buf");
     heap_map[0] = 0x5a;
