@@ -569,6 +569,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-startup-shell"
+version = "0.1.0"
+dependencies = [
+ "arceos",
+ "ax-std",
+ "axplat-dyn",
+]
+
+[[package]]
 name = "arceos-test-build"
 version = "0.1.0"
 dependencies = [

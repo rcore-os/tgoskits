@@ -1,0 +1,4 @@
+features = ["ax-driver/rk3588-cpufreq"]
+log = "Error"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = ["apps/axvisor/normal/componentized-kernel/vm-startup-time-test/arceos.toml"]
