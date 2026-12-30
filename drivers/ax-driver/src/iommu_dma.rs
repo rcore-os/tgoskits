@@ -1722,3 +1722,8 @@ mod panic_tests {
         assert_eq!(backend.records.lock_irqsave().len(), 1);
     }
 }
+
+#[cfg(feature = "iommu-dma-test")]
+mod fault_test;
+#[cfg(feature = "iommu-dma-test")]
+pub use fault_test::verify_failure_paths;
