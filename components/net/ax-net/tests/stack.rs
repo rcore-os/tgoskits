@@ -618,3 +618,124 @@ fn multicast_accounting_follows_the_datagram_across_port_shards() {
         (2, 1, 1, 0)
     );
 }
+
+#[cfg(feature = "tcp")]
+#[test]
+fn tcp_output_waits_for_capacity_only_when_the_segment_fits() {
+    let dst = SocketAddr::new(LOCAL, 8080);
+    let mut s = Stack::new(Config {
+        output_bytes: 39,
+        ..Config::default()
+    });
+    let client = s.open(Kind::Tcp, false).unwrap();
+    assert_eq!(s.connect(client, LOCAL, dst), Err(Error::NoBuffer));
+    assert_eq!(s.next_deadline(), None);
+
+    // The handshake fits, but a shared data packet cannot fit even alone.
+    let mut s = Stack::new(Config {
+        output_bytes: 80,
+        ..Config::default()
+    });
+    let server = s.open(Kind::Tcp, false).unwrap();
+    s.bind(server, dst).unwrap();
+    s.listen(server, 1).unwrap();
+    let client = s.open(Kind::Tcp, false).unwrap();
+    s.connect(client, LOCAL, dst).unwrap();
+    loopback(&mut s);
+    let ax_operation::Submission::Pending(token) = s
+        .submit(ax_net::Request::Receive {
+            id: client,
+            buffer: vec![0],
+            peek: false,
+        })
+        .unwrap()
+    else {
+        panic!("read should wait")
+    };
+    let bytes: std::sync::Arc<[u8]> = vec![1; 64].into();
+    let mut packet = ax_net_buffer::Packet::default();
+    packet.append(bytes.clone(), 0..64).unwrap();
+    assert_eq!(
+        s.send_packet(client, &packet, LOCAL, None),
+        Err(Error::NoBuffer)
+    );
+    drop(packet);
+    assert_eq!(std::sync::Arc::strong_count(&bytes), 1);
+    s.advance(0, 8);
+    assert!(matches!(
+        s.take_completion(token),
+        Some(Err((_, Error::NoBuffer)))
+    ));
+    assert_eq!(s.next_deadline(), None);
+
+    let mut s = Stack::new(Config {
+        queue: 1,
+        ..Config::default()
+    });
+    let first = s.open(Kind::Tcp, false).unwrap();
+    let second = s.open(Kind::Tcp, false).unwrap();
+    s.connect(first, LOCAL, dst).unwrap();
+    s.connect(second, LOCAL, dst).unwrap();
+    assert_eq!(s.next_deadline(), Some(1000));
+    assert_eq!(s.tcp_info(second).unwrap().unacked, 0);
+    let syn = s.pop_packet().unwrap();
+    assert_eq!(s.next_deadline(), Some(0));
+    s.advance(0, 1);
+    // Leave the resumed SYN in the queue while the first RTO fires.
+    s.advance(1000, 1);
+    assert_eq!(s.tcp_info(first).unwrap().retransmits, 0);
+    let resumed = s.pop_packet().unwrap();
+    s.advance(1000, 1);
+    assert_eq!(s.tcp_info(first).unwrap().retransmits, 1);
+    assert_eq!(s.tcp_info(first).unwrap().rto_ms, 2000);
+    assert_ne!(&syn[20..22], &resumed[20..22]);
+    assert_eq!(s.tcp_info(second).unwrap().unacked, 1);
+}
+
+#[cfg(feature = "tcp")]
+#[test]
+fn tcp_ack_clock_pairs_stream_segments_and_cancels_on_reply() {
+    let mut s = Stack::new(Config::default());
+    let server = s.open(Kind::Tcp, false).unwrap();
+    let addr = s.bind(server, SocketAddr::new(LOCAL, 8080)).unwrap();
+    s.listen(server, 1).unwrap();
+    let client = s.open(Kind::Tcp, false).unwrap();
+    s.connect(client, LOCAL, addr).unwrap();
+    // Give the receiver an RTT sample above the delayed ACK minimum.
+    let syn = s.pop_packet().unwrap();
+    s.ingress(&syn).unwrap();
+    s.advance(100, 0);
+    loopback(&mut s);
+    let child = s.accept(server).unwrap();
+    let full = vec![1; s.tcp_info(client).unwrap().mss];
+    // A large receive window reaches the Linux cap of 16 quick ACKs.
+    for expected in [0; 16].into_iter().chain([1, 0, 1]) {
+        s.send(client, &full, LOCAL, None).unwrap();
+        loopback(&mut s);
+        assert_eq!(s.tcp_info(client).unwrap().unacked, expected);
+    }
+    assert_eq!(s.next_deadline(), Some(140));
+    s.advance(139, 8);
+    assert!(s.pop_packet().is_none());
+    s.advance(140, 8);
+    loopback(&mut s);
+    assert_eq!(s.tcp_info(client).unwrap().unacked, 0);
+
+    s.send(client, &full, LOCAL, None).unwrap();
+    loopback(&mut s);
+    // Timer expiry doubled the ATO. The measured 100 ms RTT permits it.
+    assert_eq!(s.next_deadline(), Some(220));
+    s.consume(child, full.len() * 20).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.next_deadline(), None);
+
+    // Two repeated smaller segments establish a new receive MSS.
+    for expected in [0, 1] {
+        s.send(client, &full[..1000], LOCAL, None).unwrap();
+        loopback(&mut s);
+        assert_eq!(s.tcp_info(client).unwrap().unacked, expected);
+    }
+    s.send(child, b"reply", LOCAL, None).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.next_deadline(), None);
+}

@@ -9,6 +9,11 @@ use super::*;
 const RTO_MIN_MS: u64 = 200;
 const RTO_MAX_MS: u64 = 120_000;
 
+const DELACK_MIN_MS: u64 = 40;
+const DELACK_MAX_MS: u64 = 200;
+const DEFAULT_MSS: usize = 536;
+const MIN_RCV_MSS: usize = 88;
+
 const FIN: u8 = 1;
 const SYN: u8 = 2;
 const RST: u8 = 4;
@@ -46,6 +51,101 @@ impl Flight {
     fn end(&self) -> u32 {
         self.seq
             .wrapping_add(self.len as u32 + u32::from(self.flags & (SYN | FIN) != 0))
+    }
+}
+
+// A pending ACK with no deadline needs immediate output. If output is
+// blocked, the device dequeue will resume it without inflating the ATO.
+#[derive(Default)]
+struct AckClock {
+    deadline: Option<u64>,
+    last_recv: u64,
+    ato: u64,
+    mss: usize,
+    smaller: usize,
+    window: usize,
+    quick: u8,
+    pending: bool,
+    pushed: bool,
+    interactive: bool,
+}
+
+impl AckClock {
+    fn quickack(&mut self) {
+        let count = self.window / (2 * self.mss);
+        self.quick = self
+            .quick
+            .max(if count == 0 { 2 } else { count.min(16) as u8 });
+    }
+
+    // The peer's advertised MSS limits our writes. Estimate its actual
+    // segment size separately, requiring two samples before lowering it.
+    fn measure(&mut self, len: usize, push: bool) {
+        let previous = core::mem::take(&mut self.smaller);
+        if len >= self.mss {
+            self.mss = len;
+        } else if len >= DEFAULT_MSS || (len >= MIN_RCV_MSS && !push) {
+            self.smaller = len;
+            if len == previous {
+                self.mss = len;
+            }
+        }
+    }
+
+    fn data(&mut self, now: u64, len: usize, push: bool, rto: u64, srtt: u64) -> bool {
+        self.measure(len, push);
+        let gap = now - self.last_recv;
+        self.last_recv = now;
+        if self.ato == 0 {
+            self.quickack();
+            self.ato = DELACK_MIN_MS;
+        } else if gap <= DELACK_MIN_MS / 2 {
+            self.ato = self.ato / 2 + DELACK_MIN_MS / 2;
+        } else if gap < self.ato {
+            self.ato = (self.ato / 2 + gap).min(rto).min(DELACK_MAX_MS);
+        } else if gap > rto {
+            self.quickack();
+        }
+
+        // Short writes must not wait behind Nagle. A pending full segment
+        // already owns the ACK clock, so its successor confirms both.
+        let immediate = self.pending || len < self.mss || (self.quick != 0 && !self.interactive);
+        self.pending = true;
+        self.pushed = push;
+        if !immediate {
+            let delay = if srtt == 0 {
+                self.ato
+            } else {
+                self.ato.min(srtt.max(DELACK_MIN_MS))
+            };
+            self.deadline = Some(now + delay);
+        }
+        immediate
+    }
+
+    fn sent(&mut self, now: u64, data: bool) {
+        if data && now - self.last_recv < self.ato {
+            self.interactive = true;
+        }
+        if self.pending && self.quick != 0 {
+            self.quick -= 1;
+            if self.quick == 0 {
+                self.ato = DELACK_MIN_MS;
+            }
+        }
+        self.pending = false;
+        self.pushed = false;
+        self.deadline = None;
+    }
+
+    fn expired(&mut self, rto: u64) {
+        self.deadline = None;
+        if self.interactive {
+            self.interactive = false;
+            self.ato = DELACK_MIN_MS;
+        } else {
+            self.ato = (self.ato * 2).min(rto).min(DELACK_MAX_MS);
+        }
     }
 }
 
@@ -92,7 +192,8 @@ pub(super) struct Tcp {
     probe: bool,
     expires: Option<u64>,
     retry: Option<u64>,
-    ack_pending: bool,
+    ack: AckClock,
+    retry_seq: Option<u32>,
     keep_count: u8,
     // RACK compares transmit time first, and sequence order for equal ticks.
     latest: Option<(u64, u32)>,
@@ -126,19 +227,35 @@ impl Tcp {
         matches!(self.state, Established | CloseWait)
     }
 
+    pub(super) fn ack_on_read(&self, capacity: usize, copied: usize) -> bool {
+        let free = capacity.saturating_sub(self.rx.len());
+        // Compare with the last advertised right edge, so small reads
+        // accumulate and reopening a scaled zero window wakes the peer.
+        let units = (free >> self.local_scale).min(u16::MAX as usize);
+        let reopened = units != 0 && (units << self.local_scale) >= 2 * self.ack.window;
+        copied != 0
+            && (reopened || (self.rx.is_empty() && self.ack.pushed && !self.ack.interactive))
+    }
+
     fn user_deadline(&self) -> Option<u64> {
         self.stalled_since
             .filter(|_| self.user_timeout != 0)
             .map(|start| start + u64::from(self.user_timeout))
     }
 
-    pub fn deadline(&self) -> Option<u64> {
+    pub fn deadline(&self, blocked: bool) -> Option<u64> {
         if matches!(self.state, Idle | Listen | Dead) {
             return None;
+        }
+        // WouldBlock always implies a nonempty output queue. Its next
+        // dequeue is the wakeup, while connection lifetime limits still run.
+        if blocked {
+            return self.expires.into_iter().chain(self.user_deadline()).min();
         }
         let mut due = self
             .retry
             .into_iter()
+            .chain(self.ack.deadline)
             .chain(self.expires)
             .chain(self.reorder_at)
             .chain(self.user_deadline())
@@ -146,7 +263,13 @@ impl Tcp {
         if let Some(f) = self.flight.front() {
             due = due.into_iter().chain(Some(f.sent + self.rto)).min();
             if !self.probe && self.srtt > 0 && self.active() {
-                let tlp = self.flight.back().unwrap().sent + (2 * self.srtt).max(20);
+                // A lone full segment can still be waiting for a delayed ACK.
+                let delay = if self.flight.len() == 1 && f.len == self.mss {
+                    RTO_MIN_MS
+                } else {
+                    0
+                };
+                let tlp = self.flight.back().unwrap().sent + (2 * self.srtt).max(20) + delay;
                 due = due.into_iter().chain(Some(tlp)).min();
             }
         } else if self.active() {
@@ -170,13 +293,17 @@ impl Tcp {
             cwnd: (10 * mss).min(14600).max(2 * mss),
             threshold: 1 << 30,
             rto: 1000,
+            ack: AckClock {
+                mss: mss.min(recv_buf / 2).clamp(MIN_RCV_MSS, DEFAULT_MSS),
+                ..Default::default()
+            },
             window: 65535,
             ..Self::default()
         }
     }
 
     fn negotiate(&mut self, opts: &PeerOptions) {
-        self.mss = self.mss.min(opts.mss.unwrap_or(536).max(64));
+        self.mss = self.mss.min(opts.mss.unwrap_or(DEFAULT_MSS).max(64));
         self.scale = opts.scale;
         if self.scale.is_none() {
             self.local_scale = 0
@@ -186,6 +313,7 @@ impl Tcp {
         if self.timestamp.is_some() {
             self.mss = self.mss.saturating_sub(12).max(1);
         }
+        self.ack.mss = self.ack.mss.min(self.mss).max(MIN_RCV_MSS);
         self.cwnd = self.cwnd.min(10 * self.mss);
     }
 
@@ -475,7 +603,7 @@ impl Stack {
         }
         self.pump(id);
         self.schedule(id);
-        Ok(())
+        self.get(id)?.error.map_or(Ok(()), Err)
     }
 
     pub(super) fn abort_open(&mut self, id: SocketId) {
@@ -489,6 +617,7 @@ impl Stack {
             {
                 self.snmp.tcp_attempt_fails += 1;
             }
+            self.blocked_tcp.remove(&id);
             s.tcp = Tcp::default();
             self.schedule(id);
             self.events.insert(id);
@@ -508,7 +637,7 @@ impl Stack {
         }
         s.tcp.tx.append(&data[..len]);
         self.pump(id);
-        Ok(len)
+        self.get(id)?.error.map_or(Ok(len), Err)
     }
 
     pub(super) fn unlink_tcp(&mut self, id: SocketId, s: &Socket) {
@@ -586,10 +715,16 @@ impl Stack {
                 self.remove(id);
                 return;
             }
+            self.blocked_tcp.remove(&id);
             s.error = Some(error);
             #[cfg(feature = "metrics")]
             self.snmp.closed(s.tcp.state);
             s.tcp.state = Dead;
+            // Keep readable in-order bytes, but release all references to
+            // shared writes and out-of-order data before waking waiters.
+            s.tcp.tx = Default::default();
+            s.tcp.flight = VecDeque::new();
+            s.tcp.gaps.clear();
             self.schedule(id);
             self.requests.notify(id);
             self.events.insert(id);
@@ -598,8 +733,13 @@ impl Stack {
 }
 
 impl Stack {
-    fn segment(&mut self, id: SocketId, seq: u32, flags: u8, len: usize) -> R<()> {
-        let s = self.get(id)?;
+    pub(super) fn resume_tcp(&mut self, id: SocketId) {
+        self.sockets.get_mut(&id).unwrap().tcp.retry = Some(self.now);
+        self.schedule(id);
+    }
+
+    fn segment(&mut self, id: SocketId, seq: u32, flags: u8, len: usize) -> bool {
+        let s = &self.sockets[&id];
         let t = &s.tcp;
         let (l, p) = (s.local.unwrap(), s.peer.unwrap());
         let mut b = vec![0; 20];
@@ -652,22 +792,40 @@ impl Stack {
         }
         b[12] = (b.len() as u8) << 2;
         b[13] = flags;
-        let win = s.opts.recv_buf.saturating_sub(t.rx.len()) >> if syn { 0 } else { t.local_scale };
-        b[14..16].copy_from_slice(&(win.min(65535) as u16).to_be_bytes());
+        let scale = if syn { 0 } else { t.local_scale };
+        let win = (s.opts.recv_buf.saturating_sub(t.rx.len()) >> scale).min(u16::MAX as usize);
+        b[14..16].copy_from_slice(&(win as u16).to_be_bytes());
         if len != 0 {
             let off = seq.wrapping_sub(t.una) as usize;
             t.tx.copy_to(off, len, &mut b);
         }
         let check = sum(l.ip(), p.ip(), 6, &b);
         b[16..18].copy_from_slice(&check.to_be_bytes());
-        #[cfg(feature = "metrics")]
         let new_segment = seq == t.next || (len == 0 && flags & (FIN | SYN) == 0);
-        self.emit(l.ip(), p.ip(), 6, s.opts, &b)?;
+        match self.emit(l.ip(), p.ip(), 6, s.opts, &b) {
+            Ok(()) => {
+                if flags & ACK != 0 {
+                    let ack = &mut self.sockets.get_mut(&id).unwrap().tcp.ack;
+                    ack.window = win << scale;
+                    ack.sent(self.now, len != 0 && new_segment);
+                }
+            }
+            Err(Error::WouldBlock) => {
+                self.blocked_tcp.insert(id);
+                return false;
+            }
+            // NoBuffer means the whole packet exceeds the configured queue
+            // even when empty. Draining the device cannot fix that.
+            Err(error) => {
+                self.fail_tcp(id, error);
+                return false;
+            }
+        }
         #[cfg(feature = "metrics")]
         if new_segment {
             self.snmp.tcp_out_segs += 1;
         }
-        Ok(())
+        true
     }
 
     pub(super) fn ack(&mut self, id: SocketId) {
@@ -675,12 +833,11 @@ impl Stack {
         if matches!(s.tcp.state, Idle | Dead | Listen | SynSent) {
             return;
         }
-        let pending = self.segment(id, s.tcp.next, ACK, 0).is_err();
-        let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
-        t.ack_pending = pending;
-        if pending {
-            t.retry = Some(self.now + 1)
-        }
+        let seq = s.tcp.next;
+        let ack = &mut self.sockets.get_mut(&id).unwrap().tcp.ack;
+        ack.pending = true;
+        ack.deadline = None;
+        self.segment(id, seq, ACK, 0);
     }
 
     pub(super) fn pump(&mut self, id: SocketId) {
@@ -721,12 +878,18 @@ impl Stack {
                 }
                 _ => return,
             };
-            let result = self.segment(id, seq, flags, len);
-            let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
-            if result.is_err() {
-                t.retry = Some(self.now + 1);
+            if self.blocked_tcp.contains(&id) || !self.segment(id, seq, flags, len) {
+                if self.blocked_tcp.contains(&id) {
+                    self.sockets
+                        .get_mut(&id)
+                        .unwrap()
+                        .tcp
+                        .stalled_since
+                        .get_or_insert(self.now);
+                }
                 return;
             }
+            let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
             let f = Flight {
                 seq,
                 len,
@@ -746,7 +909,7 @@ impl Stack {
                 };
             }
         }
-        self.sockets.get_mut(&id).unwrap().tcp.retry = Some(self.now + 1);
+        self.sockets.get_mut(&id).unwrap().tcp.retry = Some(self.now);
     }
 
     pub(super) fn outstanding(&self, id: SocketId, seq: u32) -> bool {
@@ -792,21 +955,26 @@ impl Stack {
         self.schedule(id);
     }
 
-    fn retransmit(&mut self, id: SocketId, index: usize) {
+    fn retransmit(&mut self, id: SocketId, index: usize) -> bool {
         let t = &self.sockets[&id].tcp;
         let f = &t.flight[index];
-        let result = self.segment(id, f.seq, f.flags, f.len);
+        let seq = f.seq;
+        if !self.segment(id, seq, f.flags, f.len) {
+            if self.blocked_tcp.contains(&id) {
+                self.sockets.get_mut(&id).unwrap().tcp.retry_seq = Some(seq);
+            }
+            return false;
+        }
         #[cfg(feature = "metrics")]
-        if result.is_ok() {
+        {
             self.metrics.retransmits = self.metrics.retransmits.saturating_add(1)
         }
         let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
         let f = &mut t.flight[index];
         f.sent = self.now;
         f.retransmitted = true;
-        if result.is_err() {
-            t.probe = true;
-        }
+        t.retry_seq = None;
+        true
     }
 
     pub(super) fn tick(&mut self, id: SocketId) {
@@ -817,22 +985,6 @@ impl Stack {
         let t = &mut s.tcp;
         if t.user_deadline().is_some_and(|at| at <= now) {
             self.fail(id, Error::TimedOut);
-            return;
-        }
-        if t.reorder_at.is_some_and(|at| at <= now) {
-            let index = t
-                .flight
-                .iter()
-                .position(|f| t.rack_deadline(f).is_some_and(|at| at <= now));
-            t.reorder_at = None;
-            if let Some(index) = index {
-                if t.recovery.is_none() {
-                    t.loss(s.opts.congestion);
-                }
-                self.retransmit(id, index);
-                let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
-                t.reorder_at = t.flight.iter().filter_map(|f| t.rack_deadline(f)).min();
-            }
             return;
         }
         if t.expires.is_some_and(|x| x <= now) {
@@ -849,48 +1001,85 @@ impl Stack {
             }
             return;
         }
+        if t.ack.deadline.is_some_and(|at| at <= now) {
+            t.ack.expired(t.rto);
+        }
+        if t.ack.pending && t.ack.deadline.is_none() {
+            self.ack(id);
+            return;
+        }
+        if t.reorder_at.is_some_and(|at| at <= now) {
+            let index = t
+                .flight
+                .iter()
+                .position(|f| t.rack_deadline(f).is_some_and(|at| at <= now));
+            t.reorder_at = None;
+            if let Some(index) = index {
+                if t.recovery.is_none() {
+                    t.loss(s.opts.congestion);
+                }
+                if !self.retransmit(id, index) {
+                    return;
+                }
+                let t = &mut self.sockets.get_mut(&id).unwrap().tcp;
+                t.reorder_at = t.flight.iter().filter_map(|f| t.rack_deadline(f)).min();
+            }
+            return;
+        }
+        // An RTO that ran into a full queue is still due. Commit its
+        // backoff exactly once, when the retransmission actually leaves.
+        if t.flight.front().is_some_and(|f| f.sent + t.rto <= now) {
+            if t.retries >= 8 {
+                self.fail(id, Error::TimedOut);
+                return;
+            }
+            if !self.retransmit(id, 0) {
+                return;
+            }
+            let s = self.sockets.get_mut(&id).unwrap();
+            let t = &mut s.tcp;
+            t.retries += 1;
+            // Linux tcp_init_transfer keeps the initial data window after
+            // a single SYN retransmit. Only subsequent losses reduce it.
+            if !matches!(t.state, SynSent | SynReceived) || t.retries > 1 {
+                t.loss(s.opts.congestion);
+                t.cwnd = t.mss;
+            }
+            t.rto = (t.rto * 2).min(RTO_MAX_MS);
+            t.probe = true;
+            return;
+        }
         if t.retry.is_some_and(|x| x <= now) {
             t.retry = None;
-            if t.window == 0 && t.active() && t.flight.is_empty() {
+            if let Some(seq) = t.retry_seq.take()
+                && let Some(index) = t.flight.iter().position(|f| f.seq == seq && !f.sacked)
+            {
+                self.retransmit(id, index);
+            } else if t.window == 0 && t.active() && t.flight.is_empty() {
                 let seq = t.next.wrapping_sub(1);
-                let _ = self.segment(id, seq, ACK, 0);
-            } else if t.ack_pending {
-                self.ack(id)
+                self.segment(id, seq, ACK, 0);
             }
             self.pump(id);
             return;
         }
-        if let Some(f) = t.flight.front() {
-            if f.sent + t.rto <= now {
-                if t.retries >= 8 {
-                    self.fail(id, Error::TimedOut);
-                    return;
-                }
-                t.retries += 1;
-                // Linux tcp_init_transfer keeps the initial data window after
-                // a single SYN retransmit. Only subsequent losses reduce it.
-                if !matches!(t.state, SynSent | SynReceived) || t.retries > 1 {
-                    t.loss(s.opts.congestion);
-                    t.cwnd = t.mss;
-                }
-                t.rto = (t.rto * 2).min(RTO_MAX_MS);
-                t.probe = true;
-                self.retransmit(id, 0);
-            } else {
-                t.probe = true;
-                let last = t.flight.len() - 1;
-                self.retransmit(id, last);
-            }
+        if !t.flight.is_empty() {
+            t.probe = true;
+            let last = t.flight.len() - 1;
+            self.retransmit(id, last);
         } else if t.active() && t.keep.is_some_and(|x| x <= now) {
             if t.keep_count >= s.opts.keep_probes {
                 self.fail(id, Error::TimedOut);
                 return;
             }
             t.stalled_since.get_or_insert(now);
+            let seq = t.next.wrapping_sub(1);
+            if !self.segment(id, seq, ACK, 0) {
+                return;
+            }
+            let s = self.sockets.get_mut(&id).unwrap();
+            let t = &mut s.tcp;
             t.keep_count += 1;
             t.keep = Some(now.saturating_add(s.opts.keep_interval_ms));
-            let seq = t.next.wrapping_sub(1);
-            let _ = self.segment(id, seq, ACK, 0);
         }
     }
 
@@ -1029,7 +1218,7 @@ impl Stack {
         }
         if t.state == SynReceived && flags & SYN != 0 && seq.wrapping_add(1) == t.rcv {
             if !t.flight.is_empty() {
-                self.retransmit(id, 0)
+                self.retransmit(id, 0);
             }
             return Ok(());
         }
@@ -1126,7 +1315,10 @@ impl Stack {
         if fast.is_some() && t.recovery.is_none() {
             t.loss(s.opts.congestion)
         }
+        let mut ack_now = active_open || !data.is_empty() || flags & FIN != 0;
         if !t.eof && (!data.is_empty() || flags & FIN != 0) {
+            let previous_rcv = t.rcv;
+            let in_order = seq == t.rcv && t.gaps.is_empty();
             t.tos = f.tos();
             t.interface = interface;
             t.ttl = f.ttl();
@@ -1138,6 +1330,23 @@ impl Stack {
                 s.read_closed,
                 now,
             );
+            let free = s.opts.recv_buf.saturating_sub(t.rx.len());
+            if !in_order {
+                t.ack.quickack();
+                t.ack.interactive = false;
+                t.ack.ato = DELACK_MIN_MS;
+            } else if !active_open
+                && flags & FIN == 0
+                && !data.is_empty()
+                && t.rcv == seq.wrapping_add(data.len() as u32)
+            {
+                ack_now = t.ack.data(now, data.len(), flags & PSH != 0, t.rto, t.srtt)
+                    || free < t.ack.mss.max(1 << t.local_scale);
+            }
+            t.ack.window = t
+                .ack
+                .window
+                .saturating_sub(t.rcv.wrapping_sub(previous_rcv) as usize);
         }
         if let Some(parent) = accepted {
             #[cfg(feature = "metrics")]
@@ -1149,9 +1358,9 @@ impl Stack {
             self.events.insert(parent);
         }
         if let Some(index) = fast {
-            self.retransmit(id, index)
+            self.retransmit(id, index);
         }
-        if active_open || !data.is_empty() || flags & FIN != 0 {
+        if ack_now {
             self.ack(id)
         }
         self.requests.notify(id);

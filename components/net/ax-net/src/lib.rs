@@ -338,6 +338,8 @@ pub struct Stack {
     requests: request::Queue,
     #[cfg(feature = "tcp")]
     timers: BTreeSet<(u64, SocketId)>,
+    #[cfg(feature = "tcp")]
+    blocked_tcp: BTreeSet<SocketId>,
     prefer_requests: bool,
 }
 
@@ -376,6 +378,8 @@ impl Stack {
             requests: Default::default(),
             #[cfg(feature = "tcp")]
             timers: BTreeSet::new(),
+            #[cfg(feature = "tcp")]
+            blocked_tcp: BTreeSet::new(),
             prefer_requests: false,
         }
     }
@@ -584,6 +588,8 @@ impl Stack {
         self.requests.notify(id);
         self.events.remove(&id);
         self.blocked_writers.remove(&id);
+        #[cfg(feature = "tcp")]
+        self.blocked_tcp.remove(&id);
     }
 
     pub fn close(&mut self, id: SocketId) {
@@ -951,10 +957,7 @@ impl Stack {
                 return Err(Error::Invalid);
             }
             s.tcp.rx.drain(..len);
-            // A small read need not generate a second ACK for every segment.
-            // Advertise promptly when reopening a zero/small window.
-            if len > 0 && s.opts.recv_buf.saturating_sub(s.tcp.rx.len() + len) < s.opts.recv_buf / 2
-            {
+            if s.tcp.ack_on_read(s.opts.recv_buf, len) {
                 self.ack(id);
                 self.schedule(id)
             }
@@ -1279,6 +1282,11 @@ impl Stack {
             self.requests.notify(id);
             self.events.insert(id);
         }
+        // Resume TCP under the advance budget, never recursively in the driver.
+        #[cfg(feature = "tcp")]
+        for id in core::mem::take(&mut self.blocked_tcp) {
+            self.resume_tcp(id);
+        }
         Some(p)
     }
 
@@ -1291,7 +1299,7 @@ impl Stack {
         let Some(s) = self.sockets.get_mut(&id) else {
             return;
         };
-        let deadline = s.tcp.deadline();
+        let deadline = s.tcp.deadline(self.blocked_tcp.contains(&id));
         if s.scheduled == deadline {
             return;
         }

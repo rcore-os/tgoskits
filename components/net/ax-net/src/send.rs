@@ -133,6 +133,6 @@ impl Stack {
         }
         self.pump(id);
         self.schedule(id);
-        Ok(n)
+        self.get(id)?.error.map_or(Ok(n), Err)
     }
 }
