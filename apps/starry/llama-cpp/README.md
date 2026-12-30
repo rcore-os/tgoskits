@@ -6,7 +6,7 @@
 
 `prebuild.sh` 会自动完成交叉构建、模型下载、SHA-256 校验与 overlay 注入，无需手动往 Alpine rootfs 预置文件。宿主机需要提供：
 
-- `bash`、`cmake`、`sha256sum`、`tar`、`install`，以及 `curl` 或 `wget`（可选 `ninja` 加速构建）。
+- `bash`、`cmake`、`sha256sum`、`tar`、`install`、`awk`、`mktemp`，以及 `curl` 或 `wget`（可选 `ninja` 加速构建）。
 - 若 `PATH`、`/opt/<arch>-linux-musl-cross/bin` 或 `/usr/local/<arch>-linux-musl-cross/bin` 中没有 `<arch>-linux-musl-gcc/g++`，脚本会自动下载并缓存 `setup-musl` 预编译工具链。
 
 默认固定资源与缓存位置（`${LLAMA_CACHE_DIR:-$workspace/target/llama-cpp-cache}`，源码与构建缓存按源码 SHA-256、目标架构、工具链和 CMake 配置共同键控；任一下载、校验、解压或构建失败都会非零退出且不覆盖已有可用缓存）：
@@ -59,9 +59,9 @@ LLAMA_DIR=/path/to/stage/opt/llama /bin/sh apps/starry/llama-cpp/llama-cpp-test.
 
 | Arch | CPU flag | `uefi` | `to_bin` | 备注 |
 | --- | --- | --- | --- | --- |
-| `x86_64` | `max` | `true` | `true` | cmake 开启 `GGML_SSE42=ON`（需 `-cpu max`），静态链接 `static-pie` |
-| `aarch64` | `cortex-a53` | 见 `qemu-aarch64.toml` | `true` | 本次改动未在本地重跑 |
-| `riscv64` | `rv64` | 见 `qemu-riscv64.toml` | `true` | `GGML_RVV=OFF`，`-no-pie`；见 `riscv64-static-pie.md` 历史说明，本次改动未在本地重跑 |
+| `x86_64` | `max` | `true` | `true` | 显式传入 `-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64` 与 `-DGGML_NATIVE=OFF`，开启 `GGML_SSE42=ON`（需 `-cpu max`），关闭 AVX/AVX2/FMA/F16C/BMI2，静态链接 |
+| `aarch64` | `cortex-a53` | 见 `qemu-aarch64.toml` | `true` | 显式传入 `-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64` 与 `-DGGML_NATIVE=OFF`，关闭 x86 指令集开关，静态链接 `static-pie` |
+| `riscv64` | `rv64` | 见 `qemu-riscv64.toml` | `true` | 显式传入 `-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=riscv64` 与 `-DGGML_NATIVE=OFF`，关闭 x86 指令集开关及 `GGML_RVV=OFF`，`-no-pie`；见 `riscv64-static-pie.md` 历史说明 |
 
 ## 构建依赖
 

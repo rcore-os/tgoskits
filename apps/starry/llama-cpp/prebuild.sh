@@ -19,7 +19,7 @@ case "$arch" in
         ;;
 esac
 
-for tool in cmake sha256sum tar install; do
+for tool in cmake sha256sum tar install awk mktemp; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "error: missing required host tool: $tool" >&2
         exit 1
@@ -233,16 +233,19 @@ find_musl_toolchain() {
 }
 
 compute_build_key() {
+    local cc="$1"
+    local cxx="$2"
+    shift 2
     local cc_sha cxx_sha
-    cc_sha="$(sha256sum "$resolved_musl_cc" | awk '{print $1}')" || return 1
-    cxx_sha="$(sha256sum "$resolved_musl_cxx" | awk '{print $1}')" || return 1
+    cc_sha="$(sha256sum "$cc" | awk '{print $1}')" || return 1
+    cxx_sha="$(sha256sum "$cxx" | awk '{print $1}')" || return 1
     {
         printf 'version=%s\n' "$llama_version"
         printf 'src_sha256=%s\n' "$llama_src_sha256"
         printf 'arch=%s\n' "$arch"
-        printf 'cc=%s:%s\n' "$resolved_musl_cc" "$cc_sha"
-        printf 'cxx=%s:%s\n' "$resolved_musl_cxx" "$cxx_sha"
-        printf 'flag=%s\n' "${cmake_common_flags[@]}" "${cmake_arch_flags[@]}"
+        printf 'cc=%s:%s\n' "$cc" "$cc_sha"
+        printf 'cxx=%s:%s\n' "$cxx" "$cxx_sha"
+        printf 'flag=%s\n' "$@"
     } | sha256sum | awk '{print $1}'
 }
 
@@ -252,6 +255,8 @@ build_binaries() {
     find_musl_toolchain "$arch" || return 1
 
     local -a cmake_common_flags=(
+        -DCMAKE_SYSTEM_NAME=Linux
+        -DCMAKE_SYSTEM_PROCESSOR="$arch"
         -DCMAKE_BUILD_TYPE=Release
         -DBUILD_SHARED_LIBS=OFF
         -DLLAMA_CURL=OFF
@@ -270,16 +275,29 @@ build_binaries() {
                 -DGGML_AVX2=OFF
                 -DGGML_FMA=OFF
                 -DGGML_F16C=OFF
+                -DGGML_BMI2=OFF
                 -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++"
             )
             ;;
         aarch64)
             cmake_arch_flags=(
+                -DGGML_SSE42=OFF
+                -DGGML_AVX=OFF
+                -DGGML_AVX2=OFF
+                -DGGML_FMA=OFF
+                -DGGML_F16C=OFF
+                -DGGML_BMI2=OFF
                 -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++"
             )
             ;;
         riscv64)
             cmake_arch_flags=(
+                -DGGML_SSE42=OFF
+                -DGGML_AVX=OFF
+                -DGGML_AVX2=OFF
+                -DGGML_FMA=OFF
+                -DGGML_F16C=OFF
+                -DGGML_BMI2=OFF
                 -DGGML_RVV=OFF
                 -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++ -no-pie"
             )
@@ -287,7 +305,7 @@ build_binaries() {
     esac
 
     local build_key
-    build_key="$(compute_build_key)" || return 1
+    build_key="$(compute_build_key "$resolved_musl_cc" "$resolved_musl_cxx" "${cmake_common_flags[@]}" "${cmake_arch_flags[@]}")" || return 1
     if [[ ! "$build_key" =~ ^[0-9a-f]{64}$ ]]; then
         echo "error: failed to compute build cache key" >&2
         return 1
