@@ -58,7 +58,7 @@ fn queued_irq_input_precedes_direct_port_input_across_backpressure() {
     for mask in [IoEvents::empty(), IoEvents::IN] {
         assert!(runtime.poll_input(&mut Query::probe(mask)).is_empty());
     }
-    let input = runtime.take_rx_subscription().unwrap();
+    let mut input = runtime.take_rx_subscription().unwrap();
     assert!(runtime.take_rx_subscription().is_none());
     let (producer, consumer) = spsc::channel(4);
     worker.irq_rx = consumer;
@@ -92,7 +92,9 @@ fn queued_irq_input_precedes_direct_port_input_across_backpressure() {
         );
         assert_eq!(input.readiness(), IoEvents::IN);
         let mut chunk = [RxItem::default(); 4];
-        let count = input.drain(&mut chunk);
+        // This fixture drives both sides synchronously without a task runtime.
+        // Exclusive ownership lets us drain the real ring without a task lock.
+        let count = input.consumer.get_mut().as_mut().unwrap().drain(&mut chunk);
         for item in &chunk[..count] {
             match item {
                 RxItem::Byte { byte, .. } => received.push(*byte),
