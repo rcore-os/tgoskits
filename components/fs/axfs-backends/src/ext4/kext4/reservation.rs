@@ -18,7 +18,7 @@ pub(super) async fn reserve(
     let engine = identity.fs.engine.clone();
     let holds = (admission, engine.admit()?);
     let writing = identity.writes.shared().await?;
-    if identity.initialized_blocks(start, end).await?.is_some() {
+    if identity.has_backing(start, end).await? {
         return Ok(None);
     }
     let mut token = Backing {

@@ -56,6 +56,17 @@ impl Lifecycle {
         self.register(false)
     }
 
+    // A version-pinned value can be copied without issuing a ticket. A
+    // queued layout change must still precede this reader. This check grants
+    // no access to backing blocks or permission to start an operation.
+    pub(super) fn can_sample(&self) -> VfsResult<bool> {
+        let state = self.0.lock();
+        if state.closing {
+            return Err(VfsError::BadState);
+        }
+        Ok(state.exclusive.first.is_none())
+    }
+
     pub(super) async fn shared(self: &Arc<Self>) -> VfsResult<Admission> {
         let ticket = self.enter()?;
         if ticket.earlier_writer {

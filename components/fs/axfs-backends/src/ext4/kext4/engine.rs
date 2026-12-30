@@ -379,7 +379,7 @@ impl Engine {
         observed: &Observations,
         block: u64,
         metadata: bool,
-    ) -> Option<Arc<Vec<u8>>> {
+    ) -> Option<Arc<::kext4::BlockImage>> {
         if self.journal.dirty.load(Ordering::Acquire) {
             let staged = self.journal.state.lock().wb.lookup(block);
             if staged.is_some() {

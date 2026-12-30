@@ -123,8 +123,9 @@ impl Writeback {
         }
         let hint = self.file.size_hint.load(Ordering::Relaxed);
         let blocks = (end - offset) / bs;
+        let first = offset / bs;
         if end <= hint
-            && let Some(block) = self.file.initialized_blocks(offset, end).await?
+            && let Some(block) = self.file.extent(first).await?.overwrite_at(first, blocks)
         {
             return if engine.journal.state.lock().wb.can_overwrite(block, blocks) {
                 Ok(Destination::Overwrite(block))

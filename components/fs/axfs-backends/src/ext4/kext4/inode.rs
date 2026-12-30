@@ -24,7 +24,10 @@ impl NodeOps for Inode {
         &**self.fs()
     }
     fn metadata(&self) -> VfsResult<Metadata> {
-        wait(self.metadata_async())
+        wait(self.metadata_view())
+    }
+    fn len(&self) -> VfsResult<u64> {
+        Ok(wait(self.identity.stat())?.size)
     }
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         wait(self.update_metadata_async(update))
@@ -49,29 +52,11 @@ impl NodeOps for Inode {
     }
 
     fn metadata_async(&self) -> VfsFuture<'_, Metadata> {
-        Box::pin(async move {
-            let inode = self.identity.stat().await?;
-            Ok(Metadata {
-                inode: inode.ino.into(),
-                device: 0,
-                nlink: inode.links.into(),
-                mode: NodePermission::from_bits_truncate(inode.mode),
-                node_type: NodeType::from((inode.mode >> 12) as u8),
-                uid: inode.uid,
-                gid: inode.gid,
-                size: inode.size,
-                block_size: self.fs().engine.core.superblock().block_size().into(),
-                blocks: inode.blocks,
-                rdev: axfs_ng_vfs::DeviceId(u64::from(inode.device)),
-                atime: FileTime::new(inode.atime.0, inode.atime.1).ok_or(VfsError::Io)?,
-                mtime: FileTime::new(inode.mtime.0, inode.mtime.1).ok_or(VfsError::Io)?,
-                ctime: FileTime::new(inode.ctime.0, inode.ctime.1).ok_or(VfsError::Io)?,
-            })
-        })
+        Box::pin(self.metadata_view())
     }
 
     fn len_async(&self) -> VfsFuture<'_, u64> {
-        Box::pin(async move { Ok(self.metadata_async().await?.size) })
+        Box::pin(async move { Ok(self.identity.stat().await?.size) })
     }
 
     fn update_metadata_async(&self, update: MetadataUpdate) -> VfsFuture<'_, ()> {
@@ -110,7 +95,8 @@ impl RegularFileOps for Inode {
         Ok(FileNode::new(self))
     }
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        wait(self.read_at_async(buf, offset))
+        let len = buf.len().min(MAX_TRANSFER);
+        wait(self.identity.read(&mut buf[..len], offset))
     }
     fn begin_writeback(&self) -> Option<Box<dyn axfs_ng_vfs::FileWriteback + '_>> {
         Some(Box::new(super::engine::Writeback::new(
@@ -125,7 +111,11 @@ impl RegularFileOps for Inode {
         start: u64,
         end: u64,
     ) -> VfsResult<axfs_ng_vfs::CachedWriteBacking> {
-        wait(self.reserve_cached_write_async(start, end))
+        wait(super::reservation::reserve(
+            self.identity.clone(),
+            start,
+            end,
+        ))
     }
     fn reserve_cached_write_async(
         &self,
@@ -150,7 +140,7 @@ impl RegularFileOps for Inode {
     fn settle_resize_async(&self) -> VfsFuture<'_, u64> {
         Box::pin(async move {
             self.identity.writes.enter()?.drain_earlier().await;
-            Ok(self.metadata_async().await?.size)
+            Ok(self.identity.stat().await?.size)
         })
     }
     fn operate_range(
@@ -275,6 +265,26 @@ impl SymlinkOps for Inode {
 }
 
 impl Inode {
+    async fn metadata_view(&self) -> VfsResult<Metadata> {
+        let inode = self.identity.stat().await?;
+        Ok(Metadata {
+            inode: inode.ino.into(),
+            device: 0,
+            nlink: inode.links.into(),
+            mode: NodePermission::from_bits_truncate(inode.mode),
+            node_type: NodeType::from((inode.mode >> 12) as u8),
+            uid: inode.uid,
+            gid: inode.gid,
+            size: inode.size,
+            block_size: self.fs().engine.core.superblock().block_size().into(),
+            blocks: inode.blocks,
+            rdev: axfs_ng_vfs::DeviceId(u64::from(inode.device)),
+            atime: FileTime::new(inode.atime.0, inode.atime.1).ok_or(VfsError::Io)?,
+            mtime: FileTime::new(inode.mtime.0, inode.mtime.1).ok_or(VfsError::Io)?,
+            ctime: FileTime::new(inode.ctime.0, inode.ctime.1).ok_or(VfsError::Io)?,
+        })
+    }
+
     fn extents(
         &self,
         offset: u64,

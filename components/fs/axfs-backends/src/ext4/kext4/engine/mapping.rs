@@ -62,14 +62,21 @@ impl DirectoryPage {
 impl Identity {
     pub(in super::super) async fn stat(&self) -> VfsResult<Metadata> {
         let engine = &self.fs.engine;
+        // No I/O, publication or block lifetime depends on a copied stat.
+        // Snapshot the Arc before checking the fences, then validate every
+        // pin after the checks so a completed truncation cannot go unnoticed.
+        let cached = self.snapshots.stat.lock_irqsave().clone();
+        if let Some(snapshot) = cached
+            && engine.lifecycle.can_sample()?
+            && self.writes.can_sample()?
+            && snapshot.observed.is_current()
+        {
+            engine.check_live()?;
+            return Ok(snapshot.value.clone());
+        }
         let _mount = engine.admit()?;
         let _file = self.writes.shared().await?;
         engine.check_live()?;
-        if let Some(snapshot) = self.snapshots.stat.lock_irqsave().as_ref()
-            && snapshot.observed.is_current()
-        {
-            return Ok(snapshot.value.clone());
-        }
         let (out, observed) = engine.query(&Operation::Stat { ino: self.ino }).await?;
         let Output::Metadata(value) = out else {
             return Err(VfsError::Io);
@@ -164,39 +171,50 @@ impl Identity {
         Ok(data.len())
     }
 
-    // The caller owns a layout admission. An initialized extent needs no
-    // allocation or new quota claim. Home I/O additionally requires exclusive
-    // writeback and a fresh journal check, even on a cache hit.
-    pub(in super::super) async fn initialized_blocks(
-        &self,
-        start: u64,
-        end: u64,
-    ) -> VfsResult<Option<u64>> {
+    // A page needs space and quota, but its neighbours need not share a
+    // device run. The caller owns reservation and shared layout admissions.
+    pub(in super::super) async fn has_backing(&self, start: u64, end: u64) -> VfsResult<bool> {
         if self.fs.readonly {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let engine = &self.fs.engine;
         engine.check_live()?;
         let bs = engine.core.block_size() as u64;
-        if end <= start || !start.is_multiple_of(bs) || !end.is_multiple_of(bs) {
-            return Ok(None);
-        }
-        if end > self.size_hint.load(Ordering::Relaxed) {
-            return Ok(None);
+        if end <= start
+            || !start.is_multiple_of(bs)
+            || !end.is_multiple_of(bs)
+            || end > self.size_hint.load(Ordering::Relaxed)
+        {
+            return Ok(false);
         }
         let first = start / bs;
-        let extent = self.extent(first).await?;
-        Ok(extent.overwrite_at(first, (end - start) / bs))
+        let covered = |run: FileRun| {
+            run.buffered_blocks()
+                .is_some_and(|range| range.start <= first && end / bs <= range.end)
+        };
+        if self.cached_run(covered).is_some() {
+            return Ok(true);
+        }
+        Ok(covered(self.load_run(first).await?))
     }
 
-    async fn extent(&self, first: u64) -> VfsResult<FileRun> {
-        let cache = &self.snapshots.extent;
-        if let Some(snapshot) = cache.lock_irqsave().as_ref()
-            && snapshot.value.available(first) != 0
-            && snapshot.observed.is_current()
-        {
-            return Ok(snapshot.value);
+    // Only the physical interval can authorize a device transfer. The
+    // caller keeps the layout stable and checks the journal before I/O.
+    pub(super) async fn extent(&self, first: u64) -> VfsResult<FileRun> {
+        if let Some(run) = self.cached_run(|run| run.available(first) != 0) {
+            return Ok(run);
         }
+        self.load_run(first).await
+    }
+
+    fn cached_run(&self, covers: impl FnOnce(FileRun) -> bool) -> Option<FileRun> {
+        let cache = self.snapshots.extent.lock_irqsave();
+        let saved = cache.as_ref()?;
+        (covers(saved.value) && saved.observed.is_current()).then_some(saved.value)
+    }
+
+    async fn load_run(&self, first: u64) -> VfsResult<FileRun> {
+        let cache = &self.snapshots.extent;
         let op = Operation::ReadRun {
             ino: self.ino,
             logical: u32::try_from(first).map_err(|_| VfsError::FileTooLarge)?,

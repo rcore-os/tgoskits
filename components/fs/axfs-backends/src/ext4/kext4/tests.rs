@@ -466,8 +466,10 @@ fn shrink_fence_orders_aliases_and_cancelled_waiters_leave() {
     let writes = lifecycle::Lifecycle::new();
     let mut cx = Context::from_waker(Waker::noop());
     let first = writes.enter().unwrap();
+    assert!(writes.can_sample().unwrap());
     let mut shrink = Box::pin(writes.exclusive());
     assert!(shrink.as_mut().poll(&mut cx).is_pending());
+    assert!(!writes.can_sample().unwrap());
     let mut alias = Box::pin(writes.shared());
     assert!(alias.as_mut().poll(&mut cx).is_pending());
     drop(first);
@@ -475,14 +477,24 @@ fn shrink_fence_orders_aliases_and_cancelled_waiters_leave() {
         panic!("shrink blocked");
     };
     assert!(alias.as_mut().poll(&mut cx).is_pending());
+    assert!(!writes.can_sample().unwrap());
     drop(held);
+    assert!(writes.can_sample().unwrap());
     assert!(alias.as_mut().poll(&mut cx).is_ready());
     let reader = writes.enter().unwrap();
     let mut cancelled = Box::pin(writes.exclusive());
     assert!(cancelled.as_mut().poll(&mut cx).is_pending());
     drop(cancelled);
     assert!(Box::pin(writes.shared()).as_mut().poll(&mut cx).is_ready());
+    assert!(writes.can_sample().unwrap());
     drop(reader);
+    assert!(
+        Box::pin(writes.drain(true))
+            .as_mut()
+            .poll(&mut cx)
+            .is_ready()
+    );
+    assert_eq!(writes.can_sample(), Err(VfsError::BadState));
 }
 
 #[test]
