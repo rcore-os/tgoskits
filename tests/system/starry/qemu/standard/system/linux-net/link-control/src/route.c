@@ -530,8 +530,43 @@ static void check_ipv6(int fd, int index)
     ipv6_change(fd, index, RTM_DELADDR, &local, EADDRNOTAVAIL);
 }
 
+static void netlink_buffers(void)
+{
+    int tx = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+    int rx = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+    struct sockaddr_nl dest = {.nl_family = AF_NETLINK};
+    socklen_t len = sizeof(dest);
+    CHECK(tx >= 0 && rx >= 0 && bind(rx, (void *)&dest, len) == 0);
+    CHECK(getsockname(rx, (void *)&dest, &len) == 0 && dest.nl_pid != 0);
+
+    int send_size = 8192, recv_size = 4096, value;
+    socklen_t size = sizeof(value);
+    CHECK(setsockopt(tx, SOL_SOCKET, SO_SNDBUF, &send_size, size) == 0);
+    CHECK(setsockopt(rx, SOL_SOCKET, SO_RCVBUF, &recv_size, size) == 0);
+    CHECK(getsockopt(tx, SOL_SOCKET, SO_SNDBUF, &value, &size) == 0);
+    CHECK(size == sizeof(value) && value == 2 * send_size);
+    size_t limit = value - 32;
+    CHECK(getsockopt(rx, SOL_SOCKET, SO_RCVBUF, &value, &size) == 0);
+    CHECK(size == sizeof(value) && value == 2 * recv_size);
+
+    // An empty queue admits one oversized packet. Peeking holds its full
+    // charge, while a short consuming read releases the entire datagram.
+    char *data = calloc(limit + 1, 1), byte;
+    CHECK(data);
+    CHECK(sendto(tx, data, limit + 1, MSG_DONTWAIT, (void *)&dest, len) == -1 && errno == EMSGSIZE);
+    CHECK(sendto(tx, data, limit, MSG_DONTWAIT, (void *)&dest, len) == (ssize_t)limit);
+    CHECK(recv(rx, &byte, 1, MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC) == (ssize_t)limit);
+    CHECK(sendto(tx, "x", 1, MSG_DONTWAIT, (void *)&dest, len) == -1 && errno == EAGAIN);
+    CHECK(recv(rx, &byte, 1, MSG_DONTWAIT) == 1 && byte == 0);
+    CHECK(sendto(tx, "y", 1, MSG_DONTWAIT, (void *)&dest, len) == 1);
+    CHECK(recv(rx, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'y');
+    free(data);
+    CHECK(close(rx) == 0 && close(tx) == 0);
+}
+
 void check_routes(int fd, int tap, int index, const uint8_t *gateway)
 {
+    netlink_buffers();
     struct nlmsghdr short_frame = {.nlmsg_type = RTM_GETROUTE, .nlmsg_len = NLMSG_LENGTH(1),
                                     .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP};
     CHECK(write(fd, &short_frame, sizeof(short_frame)) == sizeof(short_frame));

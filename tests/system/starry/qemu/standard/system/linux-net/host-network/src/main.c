@@ -497,6 +497,69 @@ static void check_snmp(unsigned received, unsigned sent, unsigned opens)
     CHECK(!ferror(f) && tcp == 1 && udp == 1 && fclose(f) == 0);
 }
 
+static int socket_option(int fd, int option)
+{
+    int value = -1;
+    socklen_t len = sizeof(value);
+    CHECK(getsockopt(fd, SOL_SOCKET, option, &value, &len) == 0 && len == sizeof(value));
+    return value;
+}
+
+static int check_buffers(int fd)
+{
+    int send_size = 8192, recv_size = 12288;
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_size, sizeof(send_size)) == 0);
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &recv_size, sizeof(recv_size)) == 0);
+    CHECK(socket_option(fd, SO_SNDBUF) == 2 * send_size);
+    CHECK(socket_option(fd, SO_RCVBUF) == 2 * recv_size);
+    return 2 * send_size;
+}
+
+static void local_record_buffers(void)
+{
+    // Both datagrams and sequenced packets use Linux unix_dgram_sendmsg.
+    const int types[] = { SOCK_DGRAM, SOCK_SEQPACKET };
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        int pair[2];
+        CHECK(socketpair(AF_UNIX, types[i], 0, pair) == 0);
+        size_t limit = check_buffers(pair[0]) - 32;
+        char *data = malloc(limit + 1), *received = malloc(limit + 1);
+        CHECK(data && received);
+        memset(data, 0x5a, limit + 1);
+        CHECK(send(pair[0], data, limit + 1, MSG_DONTWAIT) == -1 && errno == EMSGSIZE);
+        CHECK(socket_option(pair[0], SO_ERROR) == 0);
+        CHECK(recv(pair[1], received, limit + 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        CHECK(send(pair[0], data, limit, MSG_DONTWAIT) == (ssize_t)limit);
+        CHECK(recv(pair[1], received, 1, MSG_DONTWAIT | MSG_PEEK) == 1);
+        struct pollfd out = {.fd = pair[0], .events = POLLOUT};
+        CHECK(poll(&out, 1, 0) == 0);
+        CHECK(send(pair[0], "x", 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+        CHECK(recv(pair[1], received, limit + 1, MSG_DONTWAIT) == (ssize_t)limit);
+        CHECK(!memcmp(data, received, limit));
+        CHECK(poll(&out, 1, 0) == 1 && out.revents == POLLOUT);
+        free(received);
+        free(data);
+        close_fd(pair[1]);
+        close_fd(pair[0]);
+    }
+}
+
+static void stream_error(void)
+{
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    CHECK(send(pair[0], "x", 1, 0) == 1);
+    close_fd(pair[1]);
+    struct pollfd p = {.fd = pair[0]};
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLERR));
+    CHECK(socket_option(pair[0], SO_ERROR) == ECONNRESET);
+    CHECK(socket_option(pair[0], SO_ERROR) == 0);
+    CHECK(poll(&p, 1, 0) == 1 && !(p.revents & POLLERR) && (p.revents & POLLHUP));
+    char c;
+    CHECK(recv(pair[0], &c, 1, MSG_DONTWAIT) == 0);
+    close_fd(pair[0]);
+}
+
 static void shutdown_and_drain(void)
 {
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -508,6 +571,8 @@ static void shutdown_and_drain(void)
             CHECK(fd >= 0);
             if (bound)
                 CHECK(bind(fd, (void *)&addr, len) == 0);
+            else
+                check_buffers(fd);
             for (int how = SHUT_RD; how <= SHUT_RDWR; how++)
                 CHECK(shutdown(fd, how) == -1 && errno == ENOTCONN);
             CHECK(shutdown(fd, -1) == -1 && errno == EINVAL);
@@ -521,6 +586,7 @@ static void shutdown_and_drain(void)
 
     int pair[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    check_buffers(pair[1]);
     CHECK(send(pair[1], "end", 3, 0) == 3);
     close_fd(pair[1]);
     char buf[8];
@@ -554,6 +620,8 @@ int main(void)
     alarm(20);
     check_net_tracing();
     local_credentials();
+    local_record_buffers();
+    stream_error();
     int orig = open("/proc/self/ns/net", O_RDONLY);
     CHECK(orig >= 0);
     int old = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
