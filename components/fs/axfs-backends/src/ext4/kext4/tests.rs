@@ -345,12 +345,13 @@ impl Image {
         assert_eq!(inode.read_at_async(&mut out, 4096).await?, 4096);
         assert_eq!(out, page);
         inode.operate_range(4096, 4096, FileRangeOperation::PunchHole)?;
-        assert_eq!(inode.read_at_async(&mut out, 4096).await?, 4096);
-        assert_eq!(out, [0; 4096]);
+        // Try the pre-punch mapping before any read can replace it.
         let missing = inode.reserve_cached_write_async(4096, 8192).await?;
         assert!(missing.is_some());
         drop(missing);
         inode.identity.reservations.drain(false).await;
+        assert_eq!(inode.read_at_async(&mut out, 4096).await?, 4096);
+        assert_eq!(out, [0; 4096]);
         fs.flush_async().await?;
         self.check_fragmented_writeback(fs, &inode).await
     }
