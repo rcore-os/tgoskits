@@ -49,7 +49,7 @@ sidebar_label: "测试与限制"
 | `link-control/src/main.c` 的 `tun_lifecycle` | 持久化后零活动队列，双队列独立收发、重复切换报错、关闭后剩余队列接管，查询最大和活动通道数 | 使用两条实际队列，未创建 256 个文件 |
 | `tun_shared_open`、`tun_delete_lifecycle` 和 `tun_waiting_reader` | 父子共用一个打开文件，只有一次挂接成功，另一次返回 `EEXIST`。删除接口时唤醒已阻塞的 `readv`，检查旧文件错误、重新挂接与同名设备身份 | 管道保证双方准备完毕，不保证两次系统调用在内核中重叠。阻塞读取通过 `/proc/<pid>/stat` 确认等待状态 |
 | `link-control/src/protocols.c` 的 `ports`、`automatic_ports`、`memberships` 和 `events` | 端口占用与复用、首次发送碰撞、高位组保留、零端口排除、组播与单播目标重合时只交付一次 | 组播载荷使用设备事件 |
-| `link-control/src/route.c` 的 `netlink_buffers` 与 `blocked_unicast` | 超长发送、空队列第一条、窥读和截断。父进程确认发送者睡眠后分别消费报文和关闭接收端，检查发送成功或 `ECONNREFUSED` | `blocked_unicast_tracks_port_reuse_and_receive_wakeups` 另在内核中精确控制旧端口关闭、重绑、填满与发送者再次运行的先后顺序 |
+| `link-control/src/route.c` 的 `netlink_buffers` 与 `blocked_unicast` | 超长发送、空队列第一条、窥读和截断。父进程确认发送者睡眠后分别消费报文、扩容并窥读、关闭接收端。检查发送结果和报文顺序 | `blocked_unicast_tracks_port_reuse_and_receive_wakeups` 另在内核中精确控制旧端口关闭、重绑、填满与发送者再次运行的先后顺序 |
 | `link-control/src/route.c` 的 `acknowledgements` | 一次发送三条对齐的消息，检查跳过非请求、成功确认和错误回显，再切换 `NETLINK_CAP_ACK` 检查原始长度和实际返回字节数 | 只检查路由套接字，不覆盖扩展诊断属性 |
 | `uring-network/src/main.c` 的 `registered_ring` 和 `remap_group` | 父进程在子进程保留映射时写入描述符，再替换原地址。另查内核分配环注销后旧映射与新环相互独立 | 未注入大页分裂或文件截断 |
 | `empty_recvmsg` 和 `overflow_shot` | 分别检查零长度数据报与流 EOF 的缓冲区编号、消息头长度和结束标志。完成队列已满时，成功的接收或接受连接仍需交付一次结果，且清除 `MORE` | 检查积压结果的可见顺序，未注入溢出记录分配失败 |

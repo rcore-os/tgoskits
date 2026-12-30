@@ -531,9 +531,11 @@ static void check_ipv6(int fd, int index)
     ipv6_change(fd, index, RTM_DELADDR, &local, EADDRNOTAVAIL);
 }
 
+enum receive_action { DEQUEUE, GROW_AND_PEEK, CLOSE_RECEIVER };
+
 // The first datagram already exceeds the receive budget. A blocked sender
-// must recheck the destination after a dequeue or the last receiver close.
-static void blocked_unicast(int tx, int rx, struct sockaddr_nl *dest, int release)
+// must recheck both capacity and destination after a receive or close.
+static void blocked_unicast(int tx, int rx, struct sockaddr_nl *dest, enum receive_action action)
 {
     int ready[2];
     CHECK(pipe(ready) == 0);
@@ -544,7 +546,7 @@ static void blocked_unicast(int tx, int rx, struct sockaddr_nl *dest, int releas
         CHECK(close(rx) == 0 && close(ready[0]) == 0);
         CHECK(write(ready[1], "r", 1) == 1);
         ssize_t n = sendto(tx, "y", 1, 0, (void *)dest, sizeof(*dest));
-        if (release)
+        if (action == CLOSE_RECEIVER)
             CHECK(n == -1 && errno == ECONNREFUSED);
         else
             CHECK(n == 1);
@@ -553,10 +555,15 @@ static void blocked_unicast(int tx, int rx, struct sockaddr_nl *dest, int releas
     CHECK(close(ready[1]) == 0 && read(ready[0], &byte, 1) == 1);
     CHECK(close(ready[0]) == 0);
     wait_until_sleeping(sender);
-    if (release)
+    if (action == CLOSE_RECEIVER) {
         CHECK(close(rx) == 0);
-    else
+    } else if (action == GROW_AND_PEEK) {
+        int capacity = 65536;
+        CHECK(setsockopt(rx, SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity)) == 0);
+        CHECK(recv(rx, &byte, 1, MSG_DONTWAIT | MSG_PEEK) == 1 && byte == 0);
+    } else {
         CHECK(recv(rx, &byte, 1, MSG_DONTWAIT) == 1 && byte == 0);
+    }
     int status;
     CHECK(waitpid(sender, &status, 0) == sender && WIFEXITED(status) && !WEXITSTATUS(status));
 }
@@ -588,10 +595,20 @@ static void netlink_buffers(void)
     CHECK(sendto(tx, data, limit, MSG_DONTWAIT, (void *)&dest, len) == (ssize_t)limit);
     CHECK(recv(rx, &byte, 1, MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC) == (ssize_t)limit);
     CHECK(sendto(tx, "x", 1, MSG_DONTWAIT, (void *)&dest, len) == -1 && errno == EAGAIN);
-    blocked_unicast(tx, rx, &dest, 0);
+    blocked_unicast(tx, rx, &dest, DEQUEUE);
     CHECK(recv(rx, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'y');
+
+    // PEEK lets a sender observe a larger budget without consuming the
+    // original datagram. Wait for that send before draining either record.
     CHECK(sendto(tx, data, limit, MSG_DONTWAIT, (void *)&dest, len) == (ssize_t)limit);
-    blocked_unicast(tx, rx, &dest, 1);
+    blocked_unicast(tx, rx, &dest, GROW_AND_PEEK);
+    CHECK(recv(rx, &byte, 1, MSG_DONTWAIT | MSG_TRUNC) == (ssize_t)limit && byte == 0);
+    CHECK(recv(rx, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'y');
+    CHECK(recv(rx, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+
+    CHECK(setsockopt(rx, SOL_SOCKET, SO_RCVBUF, &recv_size, sizeof(recv_size)) == 0);
+    CHECK(sendto(tx, data, limit, MSG_DONTWAIT, (void *)&dest, len) == (ssize_t)limit);
+    blocked_unicast(tx, rx, &dest, CLOSE_RECEIVER);
     free(data);
     CHECK(close(tx) == 0);
 }
