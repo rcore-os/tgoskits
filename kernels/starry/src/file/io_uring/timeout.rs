@@ -1,6 +1,6 @@
 //! Timer callbacks only wake the submitting task. Expiry, cancellation and
 //! socket completion compete under the ring lock, never in timer context.
-use alloc::boxed::Box;
+use alloc::{boxed::Box, collections::VecDeque};
 use core::{task::Waker, time::Duration};
 
 use ax_task::time::{
@@ -124,34 +124,51 @@ impl Timer {
         Ok(())
     }
 
-    pub fn update<'a>(
+    /// Removal returns the cancelled timer's completion. A successful update
+    /// only completes the modifying request and keeps the original timer live.
+    pub fn remove_or_update<'a>(
         current: &UserTaskRef,
         s: IoUringSqe,
-        timers: impl Iterator<Item = &'a mut Self>,
-    ) -> StarryResult<()> {
+        timers: &mut VecDeque<Self>,
+        mut linked: impl Iterator<Item = &'a mut Self>,
+    ) -> StarryResult<Option<IoUringCqe>> {
         const UPDATE: u32 = 2;
         const UPDATE_LINK: u32 = 16;
+        const UPDATE_MASK: u32 = UPDATE | UPDATE_LINK;
         if s.flags != 0
             || s.buf_index != 0
             || s.len != 0
             || s.splice_fd_in != 0
             || s.addr3 != 0
             || s.pad2 != 0
-            || s.rw_flags & !(UPDATE | UPDATE_LINK | ABS | IMMEDIATE | CLOCKS) != 0
-            || s.rw_flags & CLOCKS == CLOCKS
+            || s.rw_flags & !(UPDATE_MASK | ABS | IMMEDIATE) != 0
         {
             return Err(StarryError::InvalidInput);
         }
-        let opcode = if s.rw_flags & UPDATE_LINK != 0 {
-            LINK_TIMEOUT
+        // Linux validates addr2 with either update bit, but selects the
+        // update operation only with UPDATE. A bare link selector still
+        // removes from the standalone timer list.
+        let duration = if s.rw_flags & UPDATE_MASK != 0 {
+            Self::duration(current, s.off, s.rw_flags)?
+        } else if s.rw_flags != 0 {
+            return Err(StarryError::InvalidInput);
         } else {
-            TIMEOUT
+            Duration::ZERO
         };
-        let duration = Self::duration(current, s.off, s.rw_flags)?;
-        let mut timers = timers;
-        let old = timers
-            .find(|t| t.tag == s.addr && t.opcode == opcode)
-            .ok_or(Errno::ENOENT)?;
+        if s.rw_flags & UPDATE == 0 {
+            let timer = timers
+                .iter()
+                .position(|t| t.tag == s.addr)
+                .and_then(|pos| timers.remove(pos))
+                .ok_or(Errno::ENOENT)?;
+            return Ok(Some(timer.completion(Errno::ECANCELED)));
+        }
+        let old = if s.rw_flags & UPDATE_LINK != 0 {
+            linked.find(|t| t.tag == s.addr)
+        } else {
+            timers.iter_mut().find(|t| t.tag == s.addr)
+        }
+        .ok_or(Errno::ENOENT)?;
         if old.repeat.is_some() && s.rw_flags & ABS != 0 {
             return Err(StarryError::InvalidInput);
         }
@@ -166,7 +183,7 @@ impl Timer {
         if let Some((interval, _)) = &mut old.repeat {
             *interval = duration;
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn expiry(&mut self, room: bool) -> Option<IoUringCqe> {

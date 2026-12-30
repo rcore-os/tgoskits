@@ -64,7 +64,9 @@ _Static_assert(sizeof(struct params) == 120 && sizeof(struct sqe) == 64 &&
                sizeof(struct cqe) == 16 && sizeof(struct registration) == 40, "ring ABI");
 
 enum { SENDMSG = 9, RECVMSG = 10, CANCEL = 14, CONNECT = 16, SEND = 26, RECV = 27, PROVIDE = 31, REMOVE = 32,
-       SELECT_BUFFER = 32, MULTISHOT = 2, BUFFER = 1, MORE = 2 };
+       SELECT_BUFFER = 32, MULTISHOT = 2, BUFFER = 1, MORE = 2,
+       TIMEOUT_UPDATE = 2, TIMEOUT_BOOTTIME = 4, LINK_TIMEOUT_UPDATE = 16,
+       CQ_OVERFLOW = 2, GETEVENTS = 1 };
 
 static struct params params;
 static int ring;
@@ -90,19 +92,37 @@ static void submit(struct sqe entry)
     CHECK(syscall(SYS_io_uring_enter, ring, 1, 0, 0, NULL, 0) == 1);
 }
 
-/* Poll without another enter. A parked socket operation must wake its ring. */
+static int64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Poll before entering the ring again. A parked operation must wake its ring. */
 #define completion() completion_at(__LINE__)
 static struct cqe completion_at(unsigned line)
 {
     struct pollfd pfd = { .fd = ring, .events = POLLIN };
-    int polled = poll(&pfd, 1, 5000);
+    int64_t deadline = monotonic_ms() + 5000;
+    int polled;
+    do {
+        int ms = (int)(deadline - monotonic_ms());
+        CHECK(ms > 0);
+        polled = poll(&pfd, 1, ms);
+    } while (polled < 0 && errno == EINTR);
     if (polled != 1 || !(pfd.revents & POLLIN))
         fprintf(stderr, "CQ wait at line %u returned %d, revents=%#x, head=%u tail=%u\n",
                 line, polled, pfd.revents, LOAD(WORD(cq, params.cq.head)), LOAD(WORD(cq, params.cq.tail)));
     CHECK(polled == 1 && (pfd.revents & POLLIN));
     uint32_t *head = WORD(cq, params.cq.head);
     uint32_t pos = LOAD(head);
-    CHECK(pos != LOAD(WORD(cq, params.cq.tail)));
+    /* Linux may report an overflow ready before copying deferred CQEs. */
+    if (pos == LOAD(WORD(cq, params.cq.tail))) {
+        CHECK(LOAD(WORD(sq, params.sq.word4)) & CQ_OVERFLOW);
+        CHECK(syscall(SYS_io_uring_enter, ring, 0, 0, GETEVENTS, NULL, 0) == 0);
+        CHECK(pos != LOAD(WORD(cq, params.cq.tail)));
+    }
     struct cqe *events = (struct cqe *)(cq + params.cq.cqes);
     struct cqe event = events[pos & *WORD(cq, params.cq.mask)];
     STORE(head, pos + 1);
@@ -261,8 +281,15 @@ static void timeouts(void)
 
     int64_t soon[2] = {0, 1000000};
     submit(timer);
-    submit((struct sqe){ .op = 12, .fd = -1, .addr = 10, .tag = 14,
-                         .op_flags = 2, .off = (uintptr_t)soon });
+    struct sqe update = { .op = 12, .fd = -1, .addr = 10, .tag = 14,
+                          .op_flags = TIMEOUT_UPDATE | TIMEOUT_BOOTTIME,
+                          .off = (uintptr_t)soon };
+    // A timeout update must keep the clock selected by the original request.
+    submit(update);
+    event = completion();
+    CHECK(event.tag == 14 && event.res == -EINVAL);
+    update.op_flags = TIMEOUT_UPDATE;
+    submit(update);
     CHECK(syscall(SYS_io_uring_enter, ring, 0, 2, 1, NULL, 0) == 0);
     expect_pair(10, -ETIME, 14, 0);
     int fd[2];
@@ -280,8 +307,14 @@ static void timeouts(void)
     enqueue(recv);
     enqueue(timer);
     CHECK(syscall(SYS_io_uring_enter, ring, 2, 0, 0, NULL, 0) == 2);
-    submit((struct sqe){ .op = 12, .fd = -1, .addr = 10, .tag = 15,
-                         .op_flags = 16, .off = (uintptr_t)soon });
+    // The link selector alone still removes only a standalone timeout.
+    update.tag = 15;
+    update.op_flags = LINK_TIMEOUT_UPDATE;
+    submit(update);
+    event = completion();
+    CHECK(event.tag == 15 && event.res == -ENOENT);
+    update.op_flags = TIMEOUT_UPDATE | LINK_TIMEOUT_UPDATE;
+    submit(update);
     struct cqe updated = completion();
     CHECK(updated.tag == 15 && updated.res == 0);
     expect_pair(13, -ECANCELED, 10, -ETIME);
@@ -526,6 +559,78 @@ static void send_when_sleeping(pid_t waiter, int sender, int ack)
     _exit(0);
 }
 
+/* Linux may interrupt a wait to run io_uring task work before returning to
+ * userspace. Rebuild all in/out arguments, but never restart the timeout. */
+static void wait_ready(long nr, int ep)
+{
+    int64_t deadline = monotonic_ms() + 5000;
+    CHECK(ring < FD_SETSIZE);
+    for (;;) {
+        int ms = (int)(deadline - monotonic_ms());
+        CHECK(ms > 0);
+        struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000 };
+        struct epoll_event ev = {0};
+        struct pollfd pfd = { .fd = ring, .events = POLLIN };
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(ring, &set);
+        long ready;
+        switch (nr) {
+#ifdef SYS_poll
+        case SYS_poll:
+            ready = syscall(SYS_poll, &pfd, 1, ms);
+            break;
+#endif
+        case SYS_ppoll:
+            ready = syscall(SYS_ppoll, &pfd, 1, &ts, NULL, 8);
+            break;
+#ifdef SYS_select
+        case SYS_select: {
+            struct timeval tv = { .tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000 };
+            ready = syscall(SYS_select, ring + 1, &set, NULL, NULL, &tv);
+            break;
+        }
+#endif
+        case SYS_pselect6:
+            ready = syscall(SYS_pselect6, ring + 1, &set, NULL, NULL, &ts, NULL);
+            break;
+#ifdef SYS_epoll_wait
+        case SYS_epoll_wait:
+            ready = syscall(SYS_epoll_wait, ep, &ev, 1, ms);
+            break;
+#endif
+        case SYS_epoll_pwait:
+            ready = syscall(SYS_epoll_pwait, ep, &ev, 1, ms, NULL, 8);
+            break;
+        case SYS_epoll_pwait2:
+            ready = syscall(SYS_epoll_pwait2, ep, &ev, 1, &ts, NULL, 8);
+            break;
+        default:
+            CHECK(0);
+        }
+        if (ready < 0 && errno == EINTR)
+            continue;
+        CHECK(ready == 1);
+        switch (nr) {
+#ifdef SYS_poll
+        case SYS_poll:
+#endif
+        case SYS_ppoll:
+            CHECK(pfd.revents & POLLIN);
+            return;
+#ifdef SYS_select
+        case SYS_select:
+#endif
+        case SYS_pselect6:
+            CHECK(FD_ISSET(ring, &set));
+            return;
+        default:
+            CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
+            return;
+        }
+    }
+}
+
 /* Use the raw ABI: libc may implement several of these via one syscall. */
 static void wait_network_cq(long nr)
 {
@@ -548,50 +653,7 @@ static void wait_network_cq(long nr)
         send_when_sleeping(waiter, fd[1], ack[0]);
     }
     CHECK(close(ack[0]) == 0);
-    struct timespec ts = { .tv_sec = 5 };
-    struct pollfd pfd = { .fd = ring, .events = POLLIN };
-    fd_set set;
-    CHECK(ring < FD_SETSIZE);
-    FD_ZERO(&set);
-    FD_SET(ring, &set);
-    memset(&ev, 0, sizeof(ev));
-    switch (nr) {
-#ifdef SYS_poll
-    case SYS_poll:
-        CHECK(syscall(SYS_poll, &pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
-        break;
-#endif
-    case SYS_ppoll:
-        CHECK(syscall(SYS_ppoll, &pfd, 1, &ts, NULL, 8) == 1 && (pfd.revents & POLLIN));
-        break;
-#ifdef SYS_select
-    case SYS_select: {
-        struct timeval tv = { .tv_sec = 5 };
-        CHECK(syscall(SYS_select, ring + 1, &set, NULL, NULL, &tv) == 1 && FD_ISSET(ring, &set));
-        break;
-    }
-#endif
-    case SYS_pselect6:
-        CHECK(syscall(SYS_pselect6, ring + 1, &set, NULL, NULL, &ts, NULL) == 1 &&
-              FD_ISSET(ring, &set));
-        break;
-#ifdef SYS_epoll_wait
-    case SYS_epoll_wait:
-        CHECK(syscall(SYS_epoll_wait, ep, &ev, 1, 5000) == 1);
-        CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
-        break;
-#endif
-    case SYS_epoll_pwait:
-        CHECK(syscall(SYS_epoll_pwait, ep, &ev, 1, 5000, NULL, 8) == 1);
-        CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
-        break;
-    case SYS_epoll_pwait2:
-        CHECK(syscall(SYS_epoll_pwait2, ep, &ev, 1, &ts, NULL, 8) == 1);
-        CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
-        break;
-    default:
-        CHECK(0);
-    }
+    wait_ready(nr, ep);
     CHECK(LOAD(WORD(cq, params.cq.head)) != LOAD(WORD(cq, params.cq.tail)));
     struct cqe event = completion();
     CHECK(event.tag == (uint64_t)(400 + nr) && event.res == 1 && byte == 'Q');

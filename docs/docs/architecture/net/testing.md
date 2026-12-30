@@ -49,7 +49,9 @@ sidebar_label: "测试与限制"
 | `uring-network/src/main.c` 的 `registered_ring` 和 `remap_group` | 父进程在子进程保留映射时写入描述符，再替换原地址。另查内核分配环注销后旧映射与新环相互独立 | 未注入大页分裂或文件截断 |
 | `uring-network/src/main.c` 的 `fixed_cancel`、`clock_timeouts` 和 `waitall_rights` | 关闭原描述符后按固定槽取消、空槽错误、绝对实时时钟、三次重复超时的标志、控制消息短读 | 不修改系统墙钟，未验证运行中校时 |
 
-`wait_network_cq` 提交接收请求后，由子进程确认等待者进入睡眠，再经对端发送。程序直接调用目标架构提供的 `poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait` 和 `epoll_pwait2`，同时检查完成项和收到的数据。`link-control` 在存在 `SYS_readlink` 时直接检查 `/proc/net` 的链接内容。缺少对应系统调用宏的架构不会执行该分支。
+`timeouts` 按 [Linux 7.4 的超时移除和更新逻辑](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/io_uring/timeout.c#L526-L602) 区分两个标志。`IORING_TIMEOUT_UPDATE` 选择更新操作，`IORING_LINK_TIMEOUT_UPDATE` 指定关联超时。只传后者时仍从普通超时中查找待移除项。测试还检查更新时指定新时钟会返回 `EINVAL`。完成队列溢出时，读就绪可能先于完成项进入共享环。此时用例要求溢出标志已经设置，再使用 `IORING_ENTER_GETEVENTS` 交付积压的完成项。
+
+`wait_network_cq` 提交接收请求后，由子进程确认等待者进入睡眠，再经对端发送。程序直接调用目标架构提供的 `poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait` 和 `epoll_pwait2`，同时检查完成项和收到的数据。Linux 可能中断等待以处理 io_uring 的延后工作。用例遇到 `EINTR` 时按原有的 5 秒截止时间重新等待，超时、错误事件或载荷不符均判失败。`link-control` 在存在 `SYS_readlink` 时直接检查 `/proc/net` 的链接内容。缺少对应系统调用宏的架构不会执行该分支。
 
 这些用例只覆盖各自的断言。RTL8125B 的中断分布、真实 DMA 回收和物理链路上的卸载效果仍需在对应设备上验证。
 

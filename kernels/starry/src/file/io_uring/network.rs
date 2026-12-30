@@ -426,14 +426,11 @@ impl Network {
         let by_op = flags & 32 != 0;
         let by_tag = flags & 16 != 0 || !(by_fd || by_op);
         if s.flags & !1 != 0
-            || (s.opcode == TIMEOUT_REMOVE && s.flags != 0)
             || flags & !63 != 0
             || s.splice_fd_in != 0
-            || (s.opcode == CANCEL && s.off != 0)
+            || s.off != 0
             || (by_op && s.len >= 65)
             || (any && (by_fd || by_op))
-            || (s.opcode == TIMEOUT_REMOVE
-                && (flags != 0 || s.addr3 != 0 || s.pad2 != 0 || s.buf_index != 0 || s.len != 0))
         {
             return Err(StarryError::InvalidInput);
         }
@@ -444,15 +441,14 @@ impl Network {
         };
         let count = self.cancel_matching(
             |req| {
-                s.opcode == CANCEL
-                    && (any
+                any
                         || ((!by_tag || s.addr == req.sqe.user_data)
                             && (!by_op || s.len == u32::from(req.sqe.opcode))
                             && fd.as_ref().is_none_or(|socket| {
                                 socket
                                     .downcast_ref::<Socket>()
                                     .is_some_and(|sock| core::ptr::eq(sock, req.socket.as_ref()))
-                            })))
+                            }))
             },
             |t| {
                 !by_fd
@@ -708,17 +704,18 @@ impl Network {
         if matches!(s.opcode, PROVIDE | REMOVE) {
             return Ok(complete(self.buffers(&s)?));
         }
-        if s.opcode == TIMEOUT_REMOVE && s.rw_flags & (2 | 16) != 0 {
-            Timer::update(
+        if s.opcode == TIMEOUT_REMOVE {
+            if let Some(cancelled) = Timer::remove_or_update(
                 current,
                 s,
-                self.timers
-                    .iter_mut()
-                    .chain(self.pending.iter_mut().filter_map(|r| r.timer.as_mut())),
-            )?;
+                &mut self.timers,
+                self.pending.iter_mut().filter_map(|req| req.timer.as_mut()),
+            )? {
+                self.deferred.push_back(cancelled);
+            }
             return Ok(complete(0));
         }
-        if matches!(s.opcode, CANCEL | TIMEOUT_REMOVE) {
+        if s.opcode == CANCEL {
             return Ok(complete(self.cancel(&s)?));
         }
         if self.pending.len() + self.timers.len() >= limit {
