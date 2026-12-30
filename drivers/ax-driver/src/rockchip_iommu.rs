@@ -26,6 +26,7 @@ use crate::iommu_dma::IommuDma;
 
 const COMPATIBLE_V2: &str = "rockchip,iommu-v2";
 const MIN_BANK_BYTES: u64 = 0x28;
+const MAX_BANKS: usize = 4;
 
 struct RockchipTableMemory;
 
@@ -104,9 +105,18 @@ pub(crate) struct RockchipIommuDomain {
 }
 
 impl RockchipIommuDomain {
+    /// Enables paging on all MMU banks and returns readback snapshots without
+    /// allocating while holding the non-sleepable hardware lock.
+    pub(crate) fn enable(&self) -> Result<[Option<BankStatus>; MAX_BANKS], IommuError> {
+        let mut statuses = [None; MAX_BANKS];
+        let written = self.hardware.lock().enable_into(&mut statuses)?;
+        debug_assert!(written <= statuses.len());
+        Ok(statuses)
+    }
+
     /// Returns a non-destructive snapshot of up to four MMU banks without allocating.
-    pub(crate) fn bank_statuses(&self) -> [Option<BankStatus>; 4] {
-        let mut statuses = [None; 4];
+    pub(crate) fn bank_statuses(&self) -> [Option<BankStatus>; MAX_BANKS] {
+        let mut statuses = [None; MAX_BANKS];
         let written = self.hardware.lock().fill_bank_statuses(&mut statuses);
         debug_assert!(written <= statuses.len());
         statuses
@@ -211,20 +221,30 @@ pub(crate) fn verify_parent_banks_bypassed(
 }
 
 /// Validates `provider` against the parent controller's already-mapped windows,
-/// initializes all MMU banks under one shared page table, verifies readback on
-/// every bank, and publishes one `DeviceDma` capability.
+/// allocates the shared root page table, and publishes one `DeviceDma`
+/// capability without enabling paging yet.
+///
+/// Callers must invoke [`RockchipIommuDomain::enable`] only after all other
+/// fallible probe preparation succeeds.
 pub(crate) fn bind_shared_iommu(
     provider: NodeType<'_>,
     parent_windows: &[(u64, u64)],
     parent_bases: &[NonNull<u8>],
     expected_banks: &[(u64, u64)],
     domain_id: u64,
-) -> Result<(DeviceDma, Arc<RockchipIommuDomain>, Vec<BankStatus>), OnProbeError> {
+) -> Result<(DeviceDma, Arc<RockchipIommuDomain>), OnProbeError> {
     if !axklib::klib::dma_has_cache_maintenance() {
         return Err(OnProbeError::Unsupported(
             "Rockchip IOMMU v2 requires real data-cache maintenance for non-coherent page-table \
              walks",
         ));
+    }
+    if expected_banks.len() > MAX_BANKS {
+        return Err(OnProbeError::other(format!(
+            "IOMMU provider `{}` declares {} register bank(s), exceeding limit {MAX_BANKS}",
+            provider.path(),
+            expected_banks.len()
+        )));
     }
     validate_provider_windows(provider, expected_banks)?;
     let bank_ptrs = locate_banks_in_windows(parent_windows, parent_bases, expected_banks)?;
@@ -232,7 +252,7 @@ pub(crate) fn bind_shared_iommu(
     // residing inside the parent controller's exclusively mapped windows, which
     // stay mapped for the lifetime of the bound device. Shared NPU IRQs are not
     // claimed; the driver leaves `INT_MASK = 0` and checks faults in task context.
-    let mut hardware = unsafe {
+    let hardware = unsafe {
         RockchipIommu::new(
             &bank_ptrs,
             DmaDomainId(domain_id),
@@ -241,9 +261,6 @@ pub(crate) fn bind_shared_iommu(
         )
     }
     .map_err(|error| OnProbeError::other(format!("Rockchip IOMMU allocation failed: {error}")))?;
-    let statuses = hardware.enable().map_err(|error| {
-        OnProbeError::other(format!("Rockchip IOMMU bank enable failed: {error}"))
-    })?;
 
     let domain = Arc::new(RockchipIommuDomain {
         id: DmaDomainId(domain_id),
@@ -258,7 +275,7 @@ pub(crate) fn bind_shared_iommu(
     let dma = backend.device(info).map_err(|error| {
         OnProbeError::other(format!("Rockchip IOMMU DMA setup failed: {error}"))
     })?;
-    Ok((dma, domain, statuses))
+    Ok((dma, domain))
 }
 
 pub(crate) fn validate_provider_windows(

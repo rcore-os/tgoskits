@@ -285,6 +285,34 @@ impl RockchipIommu {
     /// and reset. If rollback cannot prove paging stopped, the controller is
     /// quarantined so page tables are never freed under live hardware.
     pub fn enable(&mut self) -> Result<Vec<BankStatus>, IommuError> {
+        let mut statuses = Vec::new();
+        statuses
+            .try_reserve_exact(self.banks.len())
+            .map_err(|_| IommuError::OutOfMemory)?;
+        self.enable_with(|status| statuses.push(status))?;
+        Ok(statuses)
+    }
+
+    /// Enables every bank and writes readback snapshots into `out` without
+    /// allocating.
+    ///
+    /// Returns the number of snapshots written (at most `out.len()`). On error,
+    /// clears every slot written by this call and rolls back touched banks.
+    pub fn enable_into(&mut self, out: &mut [Option<BankStatus>]) -> Result<usize, IommuError> {
+        let mut written = 0usize;
+        if let Err(error) = self.enable_with(|status| {
+            if let Some(slot) = out.get_mut(written) {
+                *slot = Some(status);
+                written += 1;
+            }
+        }) {
+            out[..written].fill(None);
+            return Err(error);
+        }
+        Ok(written)
+    }
+
+    fn enable_with(&mut self, mut record: impl FnMut(BankStatus)) -> Result<(), IommuError> {
         if self.quarantined {
             return Err(IommuError::Busy);
         }
@@ -302,19 +330,25 @@ impl RockchipIommu {
             }
         }
 
-        let statuses = self.bank_statuses();
-        if statuses.iter().any(|status| {
-            !status.paging_enabled()
+        let mut invalid = false;
+        for (index, bank) in self.banks.iter().enumerate() {
+            let status = read_bank_status(bank, index);
+            if !status.paging_enabled()
                 || status.stall_active()
                 || status.has_fault()
                 || (status.dte_addr_reg & DTE_PT_ADDR_MASK_V2) != expected_dte_addr
-        }) {
+            {
+                invalid = true;
+            }
+            record(status);
+        }
+        if invalid {
             self.rollback_banks(self.banks.len());
             return Err(IommuError::CommandError(u32::MAX));
         }
 
         self.enabled = true;
-        Ok(statuses)
+        Ok(())
     }
 
     /// Maps a physically contiguous, page-aligned range into the 32-bit IOVA

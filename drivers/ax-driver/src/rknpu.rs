@@ -210,7 +210,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         base_regs.push(iomap(addr as usize, size as usize)?);
     }
 
-    let (dma, iommu) = match iommu_route {
+    let (dma, iommu, translated) = match iommu_route {
         IommuRoute::Absent | IommuRoute::Disabled { .. } => {
             if let IommuRoute::Disabled { provider, phandle } = iommu_route {
                 validate_provider_windows(provider, &RK3588_NPU_MMU_BANKS)?;
@@ -230,23 +230,17 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
                 return Err(OnProbeError::other("expected RK3588 direct DMA capability"));
             }
             log_bank_readback("Direct", &statuses);
-            (dma, None)
+            (dma, None, None)
         }
         IommuRoute::EnabledZeroCell { provider, phandle } => {
-            let (dma, domain, statuses) = bind_shared_iommu(
+            let (dma, domain) = bind_shared_iommu(
                 provider,
                 &RK3588_NPU_WINDOWS,
                 &base_regs,
                 &RK3588_NPU_MMU_BANKS,
                 RK3588_NPU_IOMMU_DOMAIN_ID,
             )?;
-            info!(
-                "RK3588 NPU bound translated IOMMU `{}` (phandle {phandle:#x}, domain {:?})",
-                provider.path(),
-                dma.info().domain()
-            );
-            log_bank_readback("Translated", &statuses);
-            (dma, Some(domain))
+            (dma, Some(domain), Some((provider.path(), phandle)))
         }
     };
 
@@ -256,22 +250,57 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             .with_align(16)
             .with_max_segments(NonZeroUsize::MIN),
     );
-    // SAFETY: the checked windows are powered, exclusively mapped and
-    // retained for this binding. The session serializes all PC accesses.
-    let core = unsafe { Rknpu::new(&base_regs, config) }.map_err(|error| {
-        OnProbeError::other(format!("failed to initialize RK3588 NPU: {error}"))
-    })?;
-    let session = Session::new(core, dma, iommu).map_err(|error| {
-        OnProbeError::other(format!("failed to create RK3588 NPU session: {error}"))
-    })?;
-    plat_dev.register(RknpuDevice {
-        session: Arc::new(Mutex::new_initialized(session)),
-    });
+    let dma_domain = dma.info().domain();
+    let (session, statuses) = build_and_enable_session(
+        || {
+            // SAFETY: the checked windows are powered, exclusively mapped and
+            // retained for this binding. The session serializes all PC accesses.
+            let core = unsafe { Rknpu::new(&base_regs, config) }.map_err(|error| {
+                OnProbeError::other(format!("failed to initialize RK3588 NPU: {error}"))
+            })?;
+            let session = Session::new(core, dma, iommu.clone()).map_err(|error| {
+                OnProbeError::other(format!("failed to create RK3588 NPU session: {error}"))
+            })?;
+            Arc::try_new(Mutex::new_initialized(session))
+                .map_err(|_| OnProbeError::other("failed to allocate RK3588 NPU session"))
+        },
+        || {
+            let Some(domain) = &iommu else {
+                return Ok(None);
+            };
+            domain.enable().map(Some).map_err(|error| {
+                OnProbeError::other(format!("Rockchip IOMMU bank enable failed: {error}"))
+            })
+        },
+    )?;
+    if let (Some(statuses), Some((provider_path, phandle))) = (statuses, translated) {
+        info!(
+            "RK3588 NPU bound translated IOMMU `{provider_path}` (phandle {phandle:#x}, domain              {dma_domain:?})"
+        );
+        log_bank_readback("Translated", statuses.iter().flatten());
+    }
+    plat_dev.register(RknpuDevice { session });
     info!("NPU registered successfully");
     Ok(())
 }
 
-fn log_bank_readback(mode: &str, statuses: &[BankStatus]) {
+/// Builds the session and completes all fallible preparation before enabling
+/// IOMMU paging.
+///
+/// If preparation fails, paging is never enabled and dropping the un-enabled
+/// domain frees its root table without touching hardware. If enabling fails,
+/// the controller rolls back touched banks and retains tables only if stop
+/// could not be confirmed.
+fn build_and_enable_session<S, B>(
+    build_session: impl FnOnce() -> Result<S, OnProbeError>,
+    enable_iommu: impl FnOnce() -> Result<B, OnProbeError>,
+) -> Result<(S, B), OnProbeError> {
+    let session = build_session()?;
+    let enabled = enable_iommu()?;
+    Ok((session, enabled))
+}
+
+fn log_bank_readback<'a>(mode: &str, statuses: impl IntoIterator<Item = &'a BankStatus>) {
     for status in statuses {
         info!(
             "RK3588 NPU DMA mode={mode} mmu_bank={} paging={} status={:#010x} rawstat={:#x}",
@@ -321,4 +350,40 @@ fn configure_fixed_clock(info: &FdtInfo<'_>) -> Result<(), OnProbeError> {
     }
     info!("RK3588 NPU fixed clock rate: {actual_rate} Hz");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_resource_failure_never_enables_paging() {
+        let events = core::cell::RefCell::new(Vec::new());
+        let err = build_and_enable_session(
+            || {
+                events.borrow_mut().push("prepare");
+                Err::<(), _>(OnProbeError::other("injected resource failure"))
+            },
+            || {
+                events.borrow_mut().push("enable");
+                Ok::<(), _>(())
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(&*events.borrow(), &["prepare"]);
+
+        let events = core::cell::RefCell::new(Vec::new());
+        let ok = build_and_enable_session(
+            || {
+                events.borrow_mut().push("prepare");
+                Ok::<_, OnProbeError>(42usize)
+            },
+            || {
+                events.borrow_mut().push("enable");
+                Ok::<_, OnProbeError>(true)
+            },
+        );
+        assert_eq!(ok.unwrap(), (42, true));
+        assert_eq!(&*events.borrow(), &["prepare", "enable"]);
+    }
 }

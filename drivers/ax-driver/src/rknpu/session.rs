@@ -113,7 +113,9 @@ impl Drop for RegisteredBuffer {
             } else {
                 REG_RELEASED
             };
-            self.state.store(next, Ordering::Release);
+            let _ =
+                self.state
+                    .compare_exchange(REG_LIVE, next, Ordering::AcqRel, Ordering::Acquire);
         }
     }
 }
@@ -409,13 +411,18 @@ impl SessionStats {
 
 fn quarantine_registrations(registrations: &[Registration]) {
     for registration in registrations {
-        registration.gate.quarantine();
-        let _ = registration.state.compare_exchange(
-            REG_LIVE,
-            REG_QUARANTINED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if registration
+            .state
+            .compare_exchange(
+                REG_LIVE,
+                REG_QUARANTINED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            registration.gate.quarantine();
+        }
     }
 }
 
@@ -530,22 +537,47 @@ mod tests {
 
     #[test]
     fn quarantined_registration_and_domain_fault_reject_snapshot() {
-        let state = Arc::new(AtomicU8::new(REG_LIVE));
+        let live_state = Arc::new(AtomicU8::new(REG_LIVE));
+        let released_state = Arc::new(AtomicU8::new(REG_RELEASED));
+        let live_gate = Arc::new(dma_api::DmaMemoryAccess::default());
+        let released_gate = Arc::new(dma_api::DmaMemoryAccess::default());
         let mut registry = Vec::new();
         registry.push(Registration {
             view: Weak::new(),
-            state: state.clone(),
-            gate: test_quarantine_handle(&Arc::new(dma_api::DmaMemoryAccess::default())),
+            state: live_state.clone(),
+            gate: test_quarantine_handle(&live_gate),
+        });
+        registry.push(Registration {
+            view: Weak::new(),
+            state: released_state.clone(),
+            gate: test_quarantine_handle(&released_gate),
         });
         let mut snapshot = Vec::new();
 
         quarantine_registrations(&registry);
-        assert_eq!(state.load(Ordering::Acquire), REG_QUARANTINED);
+        assert_eq!(live_state.load(Ordering::Acquire), REG_QUARANTINED);
+        assert_eq!(released_state.load(Ordering::Acquire), REG_RELEASED);
+        assert!(live_gate.is_quarantined());
+        assert!(matches!(
+            live_gate.try_cpu_access(),
+            Err(DmaAccessError::Quarantined)
+        ));
+        assert!(!released_gate.is_quarantined());
+        assert!(released_gate.try_cpu_access().is_ok());
+
+        // Repeated quarantine calls must remain idempotent and never touch released gates.
+        quarantine_registrations(&registry);
+        assert_eq!(live_state.load(Ordering::Acquire), REG_QUARANTINED);
+        assert_eq!(released_state.load(Ordering::Acquire), REG_RELEASED);
+        assert!(live_gate.is_quarantined());
+        assert!(released_gate.try_cpu_access().is_ok());
+
         assert!(matches!(
             snapshot_registrations(&mut registry, &mut snapshot),
             Err(Error::Quarantined)
         ));
         assert_eq!(registry.len(), 1);
+        assert!(released_gate.try_cpu_access().is_ok());
     }
 
     fn test_quarantine_handle(gate: &Arc<dma_api::DmaMemoryAccess>) -> BackingQuarantine {
