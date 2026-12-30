@@ -36,3 +36,7 @@ sidebar_label: "运行时流程"
 ### 2.2 丢包和乱序
 
 `Tcp::insert_gap` 以当前接收序号为参照合并相邻区间，已有数据优先。`update_sack` 记录最新确认的发送时刻和结束序号。更早的未确认范围经过重排序等待后会触发重传。尾包探测和超时重传有各自的时限，探测不重置 `TCP_USER_TIMEOUT` 的起点。
+
+接收端用实际报文长度估计接收 MSS，按到达间隔、往返时长和快速确认额度决定确认时间。发送应答数据时可以捎带确认，已经发出的确认会撤销延迟确认定时器。参考 Linux v7.4 的 [接收测量](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp_input.c#L1051-L1101)、[确认判定](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp_input.c#L6217-L6252) 和 [定时器处理](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp_timer.c#L308-L351)。
+
+协议出口已满时，TCP 保留未提交的数据，取走出口报文会重新唤醒等待发送的连接。只有成功交给出口的序号范围才进入在途统计和重传计时。无法编码或无法分配缓冲区时直接返回相应错误。

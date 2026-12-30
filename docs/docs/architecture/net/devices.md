@@ -21,9 +21,9 @@ sidebar_label: "多设备实现"
 
 现代设备同时提供 `VIRTIO_NET_F_MQ` 与 `VIRTIO_NET_F_CTRL_VQ` 时，驱动读取 `max_virtqueue_pairs`，在设备上限和 CPU 数量中取较小值。第 `i` 对的收发队列编号分别是 `2i` 和 `2i + 1`。控制队列编号固定为设备上限的两倍。只协商一对时无需发送切换命令，传统 MMIO 也走单队列路径。
 
-多队列设备启动时提交一次 [VirtIO 1.3 的队列对设置命令](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)。完成项必须返回一个值为零的状态字节。设备拒绝、长度错误或一秒内没有应答均使启动失败。超时本身没有撤销设备对 DMA 的访问权，释放前仍需确认复位。
+启动时只提交一次 [VirtIO 1.3 队列对设置命令](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)。驱动保留命令、响应缓冲区和描述符，未完成时返回 `Pending`，执行者让出 CPU。收到长度为一字节且值为零的应答后才开放数据面。设备拒绝、错误长度或设备故障使启动失败。参考 Linux v7.4 [控制队列的提交与完成](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/virtio_net.c#L3607-L3660)。
 
-`ax-driver` 为每对队列分别建立轮询组。PCI 探测先为每对队列保留一个 MSI-X 向量，在启用队列前写入并读回映射，完成中断注册后解除屏蔽。无法分配时保留多对队列，共享 INTx 中断。PCI 通知地址在探测时解析，提交描述符后无需再次选择队列。
+`ax-driver` 为每对队列建立一个轮询组。PCI 先按队列对分配独立 MSI-X 向量，向量不足时尝试共享 MSI-X，再尝试 INTx。三种路由保留相同的队列数。驱动在启用队列前写入并读回向量映射，注册中断后才打开设备中断门。队列通知地址在探测时解析。参见 Linux v7.4 [PCI 中断路由选择](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/virtio/virtio_pci_common.c#L526-L551)。
 
 仅在协商到 `VIRTIO_NET_F_CSUM` 时保留 `VIRTIO_NET_F_HOST_TSO4` 和 `VIRTIO_NET_F_HOST_TSO6`。每条在途发送链占用独立的一致性 DMA 头部槽位，`header_slots` 记录映射，允许乱序完成。能力声明本身无法证明某次传输使用了卸载。
 
@@ -33,7 +33,7 @@ sidebar_label: "多设备实现"
 
 ### 1.2 RTL8125 中断
 
-`net/realtek.rs` 对 RTL8125B 修订号 `0x05` 尝试分配 22 个 MSI-X 表项，只发布 RX 0/1、TX 16/18 和链路 21，启用两对 RSS 队列。`PciIrqLease` 分配失败时退回单队列 INTx。分配成功后缺少中断源或 RSS 配置失败则返回探测错误。
+`net/realtek.rs` 为 RTL8125B 修订号 `0x05` 申请 22 个 MSI-X 表项，启用 RX 0/1、TX 16/18 和链路 21，配置两条 RSS 接收队列。向量分配失败时使用单队列 INTx，已分配却缺少中断源或设置 RSS 失败时返回错误。中断注册完成后再打开 PCI 总线主控。停机时先关闭接收入口，等待 FIFO 排空并复位。时序参照 Linux v7.4 [r8169 的停机与清理](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/ethernet/realtek/r8169_main.c#L4775-L4806)。本项目的 RTL8125B 多队列映射另经 Orange Pi 5 Plus 验证。
 
 RTL8125B 发送普通 IPv6 TCP 和 UDP 报文时，驱动先填入包含传输层长度的伪首部和。硬件从这个值继续计算，漏掉它会让对端丢弃连接请求和数据报。TCP 握手包也经过这条路径。
 

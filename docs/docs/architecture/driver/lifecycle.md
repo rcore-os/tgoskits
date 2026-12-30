@@ -88,11 +88,11 @@ flowchart TD
 
 ### 4.2 网络停止实例
 
-`NetworkQueueRuntime::shutdown` 先关闭无线命令入口，要求队列线程暂停并等待确认，再逆序停用中断回调、同步和释放注册。各队列线程随后调用 `NetPollIrqControl::shutdown` 确认硬件停止访问描述符和缓冲区。回调仍有可能执行时，相关资源必须保留。
+`NetworkQueueRuntime::shutdown` 关闭无线命令入口并排空待处理请求，等待所有队列执行者暂停，屏蔽设备级中断门，再停用、同步并释放中断注册。只有中断同步成功，执行者才取消在途无线请求，调用 `NetPollControl::poll_shutdown` 检查设备是否停止访问队列。
 
 ![网络对关闭与失败隔离的具体实现](images/driver-lifecycle.svg)
 
-`release_registrations()` 在同步失败时保留 lease，`release_executor_resources()` 隔离仍可能被访问的组和无线状态。`backing_can_be_released()` 要求 `irq_synchronized && dma_stopped`；隔离保留内存，不是成功卸载。
+`release_registrations()` 在同步失败时保留中断租约，`release_executor_resources()` 隔离仍可能被访问的队列和无线状态。驱动依据硬件规定的状态确认 DMA 停止。中断无法同步或 DMA 停止无法证明时，运行时向调用方返回失败，禁止继续移交内存。
 
 ### 4.3 串口与借用对象
 

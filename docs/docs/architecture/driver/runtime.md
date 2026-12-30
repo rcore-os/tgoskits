@@ -146,7 +146,7 @@ flowchart TD
 
 AIC 的 SDIO host 拆出 bus、card_irq 和硬 IRQ 端点；任务侧 `AicOwner` 保存总线与队列，`AicHardIrq` 发布 latch，不在硬 IRQ 中排空 FIFO 或执行固件命令。
 
-`NetOwnerStartup` 在固定 CPU 和 IRQ 就绪后推进启动，返回 `Ready` 后才启用正常队列。`WifiControlQueue` 将 `WifiTransaction` 交给 `WifiExecutorSlot`，由 `start()`、`advance()`、`cancel()` 推进；等待中断、带期限等待及 `RetryAt` 具有不同唤醒条件。
+CPU 亲和性与中断注册就绪后，队列执行者通过 `NetPollControl::poll_start` 推进启动，收到 `Ready` 后才准备收发缓冲区。无线调用者通过有界并发队列提交 `WifiTransaction`，每个请求有独立的回复通道。`WifiExecutorSlot` 使用 `start()`、`advance()` 和 `cancel()` 串行操作硬件，按返回状态等待中断或指定的绝对时刻。
 
 ## 6. 帧通道与背压
 

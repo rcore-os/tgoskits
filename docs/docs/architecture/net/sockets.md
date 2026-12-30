@@ -23,6 +23,8 @@ ArceOS 的 POSIX 与原生 Rust 调用共用 `ax_net_runtime::blocking`。同步
 
 读端关闭与连接终止有独立的就绪位。调用 `shutdown(SHUT_RD)` 或按序收到 TCP FIN 后，`Ready::read_closed` 使等待者收到 `EPOLLRDHUP` 和可读通知。读写两个方向都已关闭或传输终止时，`Ready::closed` 才触发 `EPOLLHUP`。发送缓冲区暂时满了只影响可写性。写端关闭后，写操作可以立即返回错误，因此仍报告可写。对应的 Linux 实现在 [tcp_poll](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp.c#L581) 和 [datagram_poll](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/datagram.c#L957)。可在已有的 LTP 批次中单独运行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/epoll_wait05` 验证本地关闭读端的行为。
 
+多次接收要区分有效载荷与写入结果。`IORING_OP_RECV` 收到零长度数据报或流的 EOF 时结束请求，结果为零，所选缓冲区留给下一个请求。`IORING_OP_RECVMSG` 还会把 `io_uring_recvmsg_out` 写入选定的缓冲区，因此即使载荷为空，完成项也包含缓冲区编号和结果头的长度。接收或接受连接已经成功而完成队列已满时，把实际结果交给溢出队列，清除 `IORING_CQE_F_MORE`，避免重复消费。参见 Linux v7.4 的 [多次接收完成](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/io_uring/net.c#L921-L959) 和 [接收缓冲区回收](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/io_uring/net.c#L1307-L1325)。
+
 ### 1.2 接收提交
 
 `Inet::try_recv` 先用 `Stack::peek` 预读，再释放分片锁并写入调用方提供的缓冲区。写入失败时不调用 `consume`。成功后，普通 TCP 读取按实际写入长度消费，数据报按报文移除，`MSG_PEEK` 保留队首。带 `MSG_OOB` 的接收返回 `OperationNotSupported`。
