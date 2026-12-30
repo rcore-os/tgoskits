@@ -4,7 +4,10 @@ use core::sync::atomic::AtomicU64;
 use axfs_ng_vfs::WeakFilesystem;
 
 use super::{ROOT_USER_NS, UserNamespaceRef};
-use crate::sync::{Mutex, RawSpinLock};
+use crate::{
+    file::netlink::NetlinkTable,
+    sync::{Mutex, RawSpinLock},
+};
 
 static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -28,6 +31,7 @@ pub struct NetNamespace {
     proc_identity: Arc<()>,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
     tun_control: Arc<Mutex<()>>,
+    netlink: Arc<Mutex<NetlinkTable>>,
 }
 
 impl NetNamespace {
@@ -63,6 +67,7 @@ impl NetNamespace {
             proc_identity: Arc::new(()),
             sysfs: Arc::new(Mutex::new(None)),
             tun_control: Arc::new(Mutex::new(())),
+            netlink: Arc::new(Mutex::new(NetlinkTable::default())),
         }
     }
 
@@ -114,10 +119,6 @@ impl NetNamespaceView {
         (network.proc_identity.clone(), network.proc_owner)
     }
 
-    pub(crate) fn same_namespace(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
     pub(crate) fn is_root(&self) -> bool {
         Arc::ptr_eq(&self.0, &ROOT_NET_NS)
     }
@@ -130,6 +131,10 @@ impl NetNamespaceView {
     /// Callers must drop the guard before touching userspace.
     pub(crate) fn tun_control(&self) -> Arc<Mutex<()>> {
         self.0.lock_irqsave().tun_control.clone()
+    }
+
+    pub(crate) fn netlink(&self) -> Arc<Mutex<NetlinkTable>> {
+        self.0.lock_irqsave().netlink.clone()
     }
 
     pub(crate) fn runtime(&self) -> Arc<ax_net_runtime::NetworkNamespace> {

@@ -19,7 +19,7 @@ mod ipv6;
 
 use alloc::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     format,
     string::String,
     sync::{Arc, Weak},
@@ -27,14 +27,14 @@ use alloc::{
 };
 use core::{
     mem::size_of,
-    task::Poll,
     net::{IpAddr, Ipv4Addr},
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
+    task::Poll,
 };
 
-use ax_lazyinit::LazyLock;
 use ax_net_runtime::{
-    InterfaceFlags, InterfaceId, InterfaceKind, IpCidr, RouteInfo, options::{DEFAULT_SOCKET_BUFFER, UnixCredentials},
+    InterfaceFlags, InterfaceId, InterfaceKind, IpCidr, RouteInfo,
+    options::{DEFAULT_SOCKET_BUFFER, UnixCredentials},
 };
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -50,7 +50,7 @@ use super::{InodeKey, allocate_socket_inode, link, net};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{FileLike, IoDst, IoSrc, Socket, StatfsIdentity},
-    namespace::NetNamespaceView,
+    namespace::{NetNamespaceView, ROOT_NET_NS},
     sync::Mutex,
     task::{
         current_user_task,
@@ -265,9 +265,8 @@ impl AddrFilter {
 
 #[derive(Default)]
 struct NetlinkState {
-    addr: Option<sockaddr_nl>,
+    port: Option<u32>,
     memberships: Option<u64>,
-    registered: bool,
     send_buffer_size: usize,
     receive_buffer_size: usize,
     queued_bytes: usize,
@@ -279,7 +278,58 @@ struct NetlinkState {
     broadcast: bool,
 }
 
+/// Domain of a Netlink port ID and multicast membership. The table lock
+/// precedes a socket state lock. Never enqueue or wake under the table lock.
+#[derive(Default)]
+pub(crate) struct NetlinkTable {
+    ports: BTreeMap<(u32, u32), Weak<NetlinkSocket>>,
+    listeners: BTreeMap<u64, Weak<NetlinkSocket>>,
+}
+
+impl NetlinkTable {
+    fn port_in_use(&self, protocol: u32, port: u32) -> bool {
+        self.ports
+            .get(&(protocol, port))
+            .is_some_and(|s| s.strong_count() != 0)
+    }
+
+    fn autobind(&self, protocol: u32) -> u32 {
+        let pid = Socket::current_unix_credentials().pid;
+        if pid != 0 && !self.port_in_use(protocol, pid) {
+            return pid;
+        }
+        // Like netlink_autobind, start at a random negative ID outside
+        // [-4096, -1] and walk down only on further collisions.
+        let mut port = loop {
+            let mut bytes = [0; 4];
+            crate::random::get_random_bytes(&mut bytes);
+            let id = i32::from_ne_bytes(bytes) | i32::MIN;
+            if id < -4096 {
+                break id;
+            }
+        };
+        while self.port_in_use(protocol, port as u32) {
+            port = port.checked_sub(1).unwrap_or(-4097);
+        }
+        port as u32
+    }
+
+    fn subscribe(&mut self, socket: &NetlinkSocket, groups: u64) {
+        if groups == 0 {
+            self.listeners.remove(&socket.inode);
+        } else {
+            self.listeners.insert(socket.inode, socket.owner.clone());
+        }
+    }
+
+    fn subscribers(&self) -> Vec<Arc<NetlinkSocket>> {
+        self.listeners.values().filter_map(Weak::upgrade).collect()
+    }
+}
+
 pub struct NetlinkSocket {
+    // Registration on the first write also runs through FileLike's &self.
+    owner: Weak<Self>,
     inode: u64,
     protocol: u32,
     network: NetNamespaceView,
@@ -308,8 +358,20 @@ impl NetlinkDatagram {
 
 impl Drop for NetlinkSocket {
     fn drop(&mut self) {
-        // SAFETY: senders only keep weak references while waiting. At this
-        // point they can no longer upgrade and must recheck for peer loss.
+        {
+            let table = self.network.netlink();
+            let mut table = table.lock();
+            table.listeners.remove(&self.inode);
+            if let Some(port) = self.state.lock().port {
+                let key = (self.protocol, port);
+                // The last strong reference can disappear before we take
+                // the lock. A fresh bind may already own the same port.
+                if table.ports.get(&key).is_some_and(|s| s.ptr_eq(&self.owner)) {
+                    table.ports.remove(&key);
+                }
+            }
+        }
+        // SAFETY: the port is unpublished before senders repeat lookup.
         unsafe { self.space_available.wake_all(IoEvents::OUT) };
     }
 }
@@ -321,21 +383,14 @@ pub struct NetlinkRead {
     pub credentials: Option<UnixCredentials>,
 }
 
-/// Global registry of bound or subscribed netlink sockets, used by [`broadcast`] to dispatch
-/// kernel-side messages. Holds weak refs so socket close drops naturally; dead
-/// entries are pruned on each broadcast.
-static NETLINK_SOCKETS: LazyLock<Mutex<Vec<Weak<NetlinkSocket>>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
-
-static NEXT_AUTOBIND_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
-
 impl NetlinkSocket {
     pub(crate) fn network(&self) -> &NetNamespaceView {
         &self.network
     }
 
     pub fn new(protocol: u32, socket_type: u32) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|owner| Self {
+            owner: owner.clone(),
             inode: allocate_socket_inode(),
             protocol,
             network: NetNamespaceView::current(),
@@ -351,72 +406,52 @@ impl NetlinkSocket {
         })
     }
 
-    pub fn bind(self: &Arc<Self>, addr: sockaddr_nl) -> StarryResult {
+    pub fn bind(&self, addr: sockaddr_nl) -> StarryResult {
         if addr.nl_family as u32 != AF_NETLINK {
             return Err(StarryError::InvalidInput);
         }
-        self.bind_address(addr, false)
+        self.bind_address(Some(addr)).map(|_| ())
     }
 
-    fn bind_address(self: &Arc<Self>, mut addr: sockaddr_nl, autobind: bool) -> StarryResult {
-        let mut sockets = NETLINK_SOCKETS.lock();
-        let mut state = self.state.lock();
-        if let Some(bound) = state.addr {
-            return if autobind
-                || (addr.nl_pid != 0
-                    && bound.nl_pid == addr.nl_pid
-                    && state.memberships.unwrap_or_default() as u32 == addr.nl_groups)
-            {
-                Ok(())
-            } else {
-                Err(StarryError::InvalidInput)
-            };
-        }
+    /// An explicit bind may update groups on the same port. An automatic
+    /// bind from sendmsg never changes existing subscriptions.
+    fn bind_address(&self, address: Option<sockaddr_nl>) -> StarryResult<u32> {
+        if address.is_none()
+            && let Some(port) = self.state.lock().port
         {
-            sockets.retain(|weak| weak.strong_count() != 0);
-            let port_used = |port| {
-                sockets.iter().filter_map(Weak::upgrade).any(|socket| {
-                    !Arc::ptr_eq(&socket, self)
-                        && socket.protocol == self.protocol
-                        && socket.network.same_namespace(&self.network)
-                        && socket
-                            .state
-                            .lock()
-                            .addr
-                            .is_some_and(|bound| bound.nl_pid == port)
-                })
-            };
-            if addr.nl_pid == 0 {
-                let preferred = Socket::current_unix_credentials().pid;
-                addr.nl_pid = if preferred != 0 && !port_used(preferred) {
-                    preferred
-                } else {
-                    loop {
-                        let port = NEXT_AUTOBIND_PORT.fetch_sub(1, Ordering::Relaxed);
-                        if port != 0 && !port_used(port) {
-                            break port;
-                        }
-                    }
-                };
-            } else if port_used(addr.nl_pid) {
-                return Err(Errno::EADDRINUSE.into());
-            }
+            return Ok(port);
         }
-        if !autobind && (state.memberships.is_some() || addr.nl_groups != 0) {
+        let table = self.network.netlink();
+        let mut table = table.lock();
+        let mut state = self.state.lock();
+        let requested = address.as_ref().map(|a| a.nl_pid);
+        let port = if let Some(port) = state.port {
+            if requested.is_some_and(|id| id != port) {
+                return Err(StarryError::InvalidInput);
+            }
+            port
+        } else {
+            let port = match requested {
+                None | Some(0) => table.autobind(self.protocol),
+                Some(id) if table.port_in_use(self.protocol, id) => {
+                    return Err(Errno::EADDRINUSE.into());
+                }
+                Some(id) => id,
+            };
+            table
+                .ports
+                .insert((self.protocol, port), self.owner.clone());
+            state.port = Some(port);
+            port
+        };
+        if let Some(addr) = address
+            && (state.memberships.is_some() || addr.nl_groups != 0)
+        {
             let groups = state.memberships.get_or_insert(0);
             *groups = (*groups & !(u32::MAX as u64)) | u64::from(addr.nl_groups);
+            table.subscribe(self, *groups);
         }
-        state.addr = Some(addr);
-        self.register(&mut sockets, &mut state);
-        Ok(())
-    }
-
-    fn register(self: &Arc<Self>, sockets: &mut Vec<Weak<Self>>, state: &mut NetlinkState) {
-        if !state.registered {
-            sockets.retain(|socket| socket.strong_count() != 0);
-            sockets.push(Arc::downgrade(self));
-            state.registered = true;
-        }
+        Ok(port)
     }
 
     fn group_count(&self) -> u32 {
@@ -426,20 +461,21 @@ impl NetlinkSocket {
         }
     }
 
-    pub fn set_membership(self: &Arc<Self>, group: u32, join: bool) -> StarryResult {
-        let mut sockets = NETLINK_SOCKETS.lock();
-        let mut state = self.state.lock();
-        let groups = state.memberships.get_or_insert(0);
+    pub fn set_membership(&self, group: u32, join: bool) -> StarryResult {
         if !(1..=self.group_count()).contains(&group) {
             return Err(StarryError::InvalidInput);
         }
+        let table = self.network.netlink();
+        let mut table = table.lock();
+        let mut state = self.state.lock();
+        let groups = state.memberships.get_or_insert(0);
         let mask = 1_u64 << (group - 1);
         if join {
             *groups |= mask;
-            self.register(&mut sockets, &mut state);
         } else {
             *groups &= !mask;
         }
+        table.subscribe(self, *groups);
         Ok(())
     }
 
@@ -458,7 +494,7 @@ impl NetlinkSocket {
         sockaddr_nl {
             nl_family: AF_NETLINK as _,
             nl_pad: 0,
-            nl_pid: state.addr.map_or(0, |address| address.nl_pid),
+            nl_pid: state.port.unwrap_or_default(),
             nl_groups: state.memberships.unwrap_or_default() as u32,
         }
     }
@@ -530,12 +566,15 @@ impl NetlinkSocket {
     }
 
     fn deliver_response(&self, payload: Vec<u8>, dump: bool) {
-        self.enqueue(&NetlinkDatagram {
-            payload: payload.into(),
-            groups: 0,
-            port: 0,
-            credentials: None,
-        }, dump);
+        self.enqueue(
+            &NetlinkDatagram {
+                payload: payload.into(),
+                groups: 0,
+                port: 0,
+                credentials: None,
+            },
+            dump,
+        );
     }
 
     fn enqueue(&self, datagram: &NetlinkDatagram, dump: bool) -> bool {
@@ -544,7 +583,8 @@ impl NetlinkSocket {
         // netlink_attachskb allows an oversized first packet. A dump can
         // cross the limit if its allocation starts below the watermark.
         if state.queued_bytes >= state.receive_buffer_size
-            || (!dump && !state.queue.is_empty()
+            || (!dump
+                && state.queued_bytes != 0
                 && charge > state.receive_buffer_size - state.queued_bytes)
         {
             return false;
@@ -566,39 +606,18 @@ impl NetlinkSocket {
             return Err(Errno::EMSGSIZE.into());
         }
         let mut request = Vec::new();
-        request.try_reserve_exact(size).map_err(|_| Errno::ENOBUFS)?;
+        request
+            .try_reserve_exact(size)
+            .map_err(|_| Errno::ENOBUFS)?;
         request.resize(size, 0);
         let copied = src.read(&mut request)?;
         request.truncate(copied);
         Ok(request)
     }
 
-    fn local_pid(&self) -> u32 {
-        let mut state = self.state.lock();
-        match state.addr {
-            Some(addr) if addr.nl_pid != 0 => addr.nl_pid,
-            _ => {
-                let task = crate::task::current_user_task();
-                let thread = task.as_thread();
-                let pid = crate::task::current_pid_view()
-                    .visible_number(&thread.proc_data.identity())
-                    .expect("current process is visible in its active PID namespace")
-                    .get();
-                state.addr = Some(sockaddr_nl {
-                    nl_family: AF_NETLINK as _,
-                    nl_pad: 0,
-                    nl_pid: pid,
-                    nl_groups: 0,
-                });
-                pid
-            }
-        }
-    }
-
     /// Walk the aligned messages of a single send. As in netlink_rcv_skb,
     /// invalid framing ends the walk without undoing earlier messages.
-    fn process_messages(&self, mut bytes: &[u8]) {
-        let pid = self.local_pid();
+    fn process_messages(&self, mut bytes: &[u8], pid: u32) {
         while bytes.len() >= size_of::<NlMsgHdr>() {
             let header: NlMsgHdr = bytemuck::pod_read_unaligned(&bytes[..size_of::<NlMsgHdr>()]);
             let len = header.len as usize;
@@ -615,7 +634,12 @@ impl NetlinkSocket {
                 };
                 match result {
                     Err(err) => {
-                        self.acknowledge(&header, pid, &bytes[..len], -err.linux_errno().into_raw());
+                        self.acknowledge(
+                            &header,
+                            pid,
+                            &bytes[..len],
+                            -err.linux_errno().into_raw(),
+                        );
                         ack = false;
                     }
                     Ok(()) if !response.is_empty() => {
@@ -640,11 +664,21 @@ impl NetlinkSocket {
     /// payload unless the sender requested NETLINK_CAP_ACK.
     fn acknowledge(&self, header: &NlMsgHdr, pid: u32, request: &[u8], error: i32) {
         let capped = error == 0 || self.cap_ack();
-        let echo = if capped { &request[..size_of::<NlMsgHdr>()] } else { request };
+        let echo = if capped {
+            &request[..size_of::<NlMsgHdr>()]
+        } else {
+            request
+        };
         let len = size_of::<i32>() + echo.len();
         let mut message = Vec::with_capacity(size_of::<NlMsgHdr>() + len.next_multiple_of(4));
-        push_nl_header(&mut message, NLMSG_ERROR, if capped { NLM_F_CAPPED } else { 0 },
-                       header.seq, pid, len);
+        push_nl_header(
+            &mut message,
+            NLMSG_ERROR,
+            if capped { NLM_F_CAPPED } else { 0 },
+            header.seq,
+            pid,
+            len,
+        );
         message.extend_from_slice(&error.to_ne_bytes());
         message.extend_from_slice(echo);
         message.resize(message.len().next_multiple_of(4), 0);
@@ -689,11 +723,17 @@ impl NetlinkSocket {
             }
             RTM_NEWROUTE | RTM_DELROUTE => return update_route(&self.network, header.ty, payload),
             RTM_NEWADDR | RTM_DELADDR => {
-                return update_address(&self.network, header.ty, payload).map_err(|err| match err {
-                    StarryError::NotFound | StarryError::Net(ax_net_runtime::NetError::NotFound)
-                        if header.ty == RTM_DELADDR => Errno::EADDRNOTAVAIL.into(),
-                    other => other,
-                });
+                return update_address(&self.network, header.ty, payload).map_err(
+                    |err| match err {
+                        StarryError::NotFound
+                        | StarryError::Net(ax_net_runtime::NetError::NotFound)
+                            if header.ty == RTM_DELADDR =>
+                        {
+                            Errno::EADDRNOTAVAIL.into()
+                        }
+                        other => other,
+                    },
+                );
             }
             _ => return Err(StarryError::OperationNotSupported),
         }
@@ -721,19 +761,26 @@ impl NetlinkSocket {
         let msg = {
             let mut state = self.state.lock();
             if peek {
-                state.queue.front().cloned().ok_or(StarryError::WouldBlock)?
+                state
+                    .queue
+                    .front()
+                    .cloned()
+                    .ok_or(StarryError::WouldBlock)?
             } else {
-                let msg = state.queue.pop_front().ok_or(StarryError::WouldBlock)?;
-                state.queued_bytes -= msg.charge();
-                drop(state);
-                // SAFETY: all waiting sizes can recheck the published free space.
-                unsafe { self.space_available.wake(IoEvents::OUT) };
-                msg
+                state.queue.pop_front().ok_or(StarryError::WouldBlock)?
             }
         };
-        // Cap at the message length; netlink datagrams are not coalesced.
+        // Keep the budget charged across a potentially faulting copy, just
+        // like skb_free_datagram after skb_copy_datagram_msg. A failed copy
+        // still consumes a dequeued record. PEEK never returns credit.
         let full = msg.payload.len();
-        let copied = dst.write(&msg.payload)?;
+        let copied = dst.write(&msg.payload);
+        if !peek {
+            self.state.lock().queued_bytes -= msg.charge();
+            // SAFETY: the budget change is visible to all waiting senders.
+            unsafe { self.space_available.wake(IoEvents::OUT) };
+        }
+        let copied = copied?;
         Ok(NetlinkRead {
             len: if truncate { full } else { copied },
             truncated: full > copied,
@@ -748,15 +795,7 @@ impl NetlinkSocket {
     }
 }
 
-/// Push `payload` onto every netlink socket that matches
-/// `protocol` and has any of the bits in `group_mask` set in its
-/// subscribed-groups bitmask.  Kernel-side broadcast entry point — call
-/// this from uevent emission / rtnetlink event generators.
-///
-/// Silently drops the payload for any socket whose queue is full (same
-/// as Linux: the kernel buffer is bounded and consumers that don't drain
-/// fast enough lose events, not the producer).
-#[allow(dead_code)]
+/// Publishes the platform's device events in the initial network namespace.
 pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
     let datagram = NetlinkDatagram {
         payload: Arc::from(payload),
@@ -764,17 +803,14 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
         port: 0,
         credentials: None,
     };
-    let mut sockets = NETLINK_SOCKETS.lock();
-    sockets.retain(|weak| weak.strong_count() > 0);
-    for weak in sockets.iter() {
-        let Some(sock) = weak.upgrade() else { continue };
-        if sock.protocol != protocol
-            || (protocol == NETLINK_KOBJECT_UEVENT && !sock.network.is_root())
-        {
+    let table = NetNamespaceView::new(ROOT_NET_NS.clone()).netlink();
+    let recipients = table.lock().subscribers();
+    for sock in recipients {
+        if sock.protocol != protocol {
             continue;
         }
         let state = sock.state.lock();
-        if state.addr.is_none() {
+        if state.port.is_none() {
             continue;
         }
         let subscribed = state.memberships.unwrap_or_default();
@@ -789,7 +825,7 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
 impl NetlinkSocket {
     /// Sends an explicitly addressed uevent datagram to peers in this socket's network namespace.
     pub fn send_to(
-        self: &Arc<Self>,
+        &self,
         src: &mut IoSrc,
         destination: sockaddr_nl,
         dontwait: bool,
@@ -811,16 +847,7 @@ impl NetlinkSocket {
         {
             return Err(StarryError::OperationNotPermitted);
         }
-        self.bind_address(
-            sockaddr_nl {
-                nl_family: AF_NETLINK as _,
-                nl_pad: 0,
-                nl_pid: 0,
-                nl_groups: 0,
-            },
-            true,
-        )?;
-        let port = self.local_addr().nl_pid;
+        let port = self.bind_address(None)?;
         let payload = self.read_request(src)?;
         let copied = payload.len();
         let groups = if destination.nl_groups == 0 {
@@ -834,25 +861,38 @@ impl NetlinkSocket {
             port,
             credentials: Some(Socket::current_unix_credentials()),
         };
-        let mut peer = None;
-        let sockets: Vec<_> = NETLINK_SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
-        for socket in sockets {
-            if socket.protocol != self.protocol || !socket.network.same_namespace(&self.network) {
-                continue;
-            }
-            let address = socket.local_addr();
-            if destination.nl_pid != 0 && address.nl_pid == destination.nl_pid {
-                peer = Some(Arc::downgrade(&socket));
-            } else if address.nl_pid != port && address.nl_groups & groups != 0 {
-                socket.enqueue(&datagram, false);
+        let table = self.network.netlink();
+        if groups != 0 {
+            let recipients = table.lock().subscribers();
+            for socket in recipients {
+                if socket.protocol != self.protocol {
+                    continue;
+                }
+                let address = socket.local_addr();
+                // do_one_broadcast excludes the unicast destination even
+                // when that port is zero (a subscribed but unbound socket).
+                if address.nl_pid != destination.nl_pid
+                    && address.nl_pid != port
+                    && address.nl_groups & groups != 0
+                {
+                    socket.enqueue(&datagram, false);
+                }
             }
         }
         if destination.nl_pid != 0 {
-            let peer = peer.ok_or(Errno::ECONNREFUSED)?;
+            // netlink_unicast repeats port lookup after a blocked enqueue.
+            // A waiter must neither keep the receiver alive nor target a stale binding.
+            let find_peer = || {
+                table
+                    .lock()
+                    .ports
+                    .get(&(self.protocol, destination.nl_pid))
+                    .and_then(Weak::upgrade)
+            };
             let nonblocking = dontwait || self.nonblocking();
             let wait = poll_shared(
                 || {
-                    let Some(receiver) = peer.upgrade() else {
+                    let Some(receiver) = find_peer() else {
                         return Poll::Ready(Err(StarryError::from(Errno::ECONNREFUSED)));
                     };
                     if receiver.enqueue(&datagram, false) {
@@ -864,7 +904,7 @@ impl NetlinkSocket {
                     }
                 },
                 |registrar| {
-                    if let Some(receiver) = peer.upgrade() {
+                    if let Some(receiver) = find_peer() {
                         // SAFETY: the registrar owns the registration until
                         // completion or interruption. poll_shared rechecks after registration.
                         unsafe { registrar.register(&receiver.space_available, IoEvents::OUT) };
@@ -934,9 +974,10 @@ impl FileLike for NetlinkSocket {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
+        let port = self.bind_address(None)?;
         let request = self.read_request(src)?;
         if matches!(self.protocol, NETLINK_ROUTE | NETLINK_GENERIC) {
-            self.process_messages(&request);
+            self.process_messages(&request, port);
         }
         Ok(request.len())
     }
@@ -1281,7 +1322,9 @@ fn genl_request(
     if header.ty != GENL_ID_CTRL {
         return Err(Errno::ENOENT.into());
     }
-    let (fixed, attrs) = payload.split_at_checked(size_of::<GenlMsgHdr>()).ok_or(StarryError::InvalidInput)?;
+    let (fixed, attrs) = payload
+        .split_at_checked(size_of::<GenlMsgHdr>())
+        .ok_or(StarryError::InvalidInput)?;
     let genl: GenlMsgHdr = bytemuck::pod_read_unaligned(fixed);
     if genl.cmd != CTRL_CMD_GETFAMILY {
         return Err(StarryError::OperationNotSupported);
