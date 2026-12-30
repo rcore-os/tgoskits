@@ -10,7 +10,10 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -18,6 +21,67 @@
 #ifndef IPV6_V6ONLY
 #define IPV6_V6ONLY 26
 #endif
+
+static void set_nonblocking(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    CHECK(flags >= 0, "read socket flags");
+    if (flags >= 0)
+        CHECK_RET(fcntl(fd, F_SETFL, flags | O_NONBLOCK), 0, "set O_NONBLOCK");
+}
+
+static void build_mapped_loopback(struct sockaddr_in6 *addr, unsigned short port)
+{
+    memset(addr, 0, sizeof(*addr));
+    addr->sin6_family = AF_INET6;
+    addr->sin6_port = htons(port);
+    CHECK(inet_pton(AF_INET6, "::ffff:127.0.0.1", &addr->sin6_addr) == 1,
+          "build IPv4-mapped loopback address");
+}
+
+struct shared_set_result {
+    int fd;
+    int rc;
+    int err;
+};
+
+static void *set_v6only_thread(void *arg)
+{
+    struct shared_set_result *result = arg;
+    int enabled = 1;
+    result->rc = setsockopt(result->fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled));
+    result->err = errno;
+    return NULL;
+}
+
+struct bind_race_args {
+    int fd;
+    atomic_int *start;
+    struct sockaddr_in6 addr;
+    int rc;
+    int err;
+};
+
+static void *bind_race_thread(void *arg)
+{
+    struct bind_race_args *args = arg;
+    while (!atomic_load(args->start))
+        ;
+    args->rc = bind(args->fd, (struct sockaddr *)&args->addr, sizeof(args->addr));
+    args->err = errno;
+    return NULL;
+}
+
+static void *set_race_thread(void *arg)
+{
+    struct bind_race_args *args = arg;
+    int enabled = 1;
+    while (!atomic_load(args->start))
+        ;
+    args->rc = setsockopt(args->fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled));
+    args->err = errno;
+    return NULL;
+}
 
 static void test_v6only_bound_socket(int type, const char *name)
 {
@@ -226,6 +290,135 @@ static void test_v6only_listen_implicit_bind_locks(void)
     close(fd);
 }
 
+static void test_v6only_connect_in_progress_locks_shared_fd(void)
+{
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "open TCP socket for in-progress connect");
+    if (fd < 0)
+        return;
+
+    int disabled = 0;
+    CHECK_RET(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &disabled, sizeof(disabled)), 0,
+              "keep IPV6_V6ONLY disabled before nonblocking connect");
+    set_nonblocking(fd);
+
+    struct sockaddr_in6 addr;
+    build_mapped_loopback(&addr, 9);
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    CHECK(rc == -1 && errno == EINPROGRESS, "nonblocking connect starts in progress");
+
+    struct shared_set_result result = {.fd = fd, .rc = -1, .err = 0};
+    pthread_t thread;
+    CHECK_RET(pthread_create(&thread, NULL, set_v6only_thread, &result), 0,
+              "start thread to change IPV6_V6ONLY");
+    CHECK_RET(pthread_join(thread, NULL), 0, "join IPV6_V6ONLY thread");
+    CHECK(result.rc == -1 && result.err == EINVAL,
+          "in-progress connect freezes IPV6_V6ONLY for another thread");
+
+    int got = -1;
+    socklen_t got_len = sizeof(got);
+    CHECK_RET(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &got, &got_len), 0,
+              "read IPV6_V6ONLY after rejected concurrent update");
+    CHECK(got == 0, "failed concurrent update preserves IPV6_V6ONLY");
+
+    close(fd);
+}
+
+static void test_v6only_failed_connect_does_not_bind(void)
+{
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "open TCP socket for rejected mapped connect");
+    if (fd < 0)
+        return;
+
+    int enabled = 1;
+    CHECK_RET(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)), 0,
+              "enable IPV6_V6ONLY before rejected mapped connect");
+    struct sockaddr_in6 addr;
+    build_mapped_loopback(&addr, 9);
+    CHECK_ERR(connect(fd, (struct sockaddr *)&addr, sizeof(addr)), ENETUNREACH,
+              "V6ONLY socket rejects mapped connect before start");
+
+    int disabled = 0;
+    CHECK_RET(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &disabled, sizeof(disabled)), 0,
+              "rejected connect leaves socket unbound for option updates");
+    close(fd);
+}
+
+struct blocking_connect_args {
+    int fd;
+    struct sockaddr_in6 addr;
+    int rc;
+    int err;
+};
+
+static void *blocking_connect_thread(void *arg)
+{
+    struct blocking_connect_args *args = arg;
+    args->rc = connect(args->fd, (struct sockaddr *)&args->addr, sizeof(args->addr));
+    args->err = errno;
+    return NULL;
+}
+
+static void test_v6only_blocking_connect_locks_after_wait(void)
+{
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "open TCP socket for blocking connect");
+    if (fd < 0)
+        return;
+
+    int disabled = 0;
+    CHECK_RET(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &disabled, sizeof(disabled)), 0,
+              "keep IPV6_V6ONLY disabled before blocking connect");
+    struct blocking_connect_args args = {.fd = fd, .rc = 0, .err = 0};
+    build_mapped_loopback(&args.addr, 9);
+
+    pthread_t thread;
+    CHECK_RET(pthread_create(&thread, NULL, blocking_connect_thread, &args), 0,
+              "start blocking connect thread");
+    CHECK_RET(pthread_join(thread, NULL), 0, "join blocking connect thread");
+    CHECK(args.rc == -1, "blocking connect to closed loopback port fails");
+
+    int enabled = 1;
+    CHECK_ERR(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)), EINVAL,
+              "blocking connect leaves the socket bound after its wait");
+    close(fd);
+}
+
+static void test_v6only_mapped_bind_vs_set_race(void)
+{
+    for (int i = 0; i < 32; i++)
+    {
+        int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+        CHECK(fd >= 0, "open UDP socket for bind/set race");
+        if (fd < 0)
+            return;
+
+        atomic_int start = 0;
+        struct bind_race_args bind_args = {.fd = fd, .start = &start, .rc = 0, .err = 0};
+        struct bind_race_args set_args = {.fd = fd, .start = &start, .rc = 0, .err = 0};
+        build_mapped_loopback(&bind_args.addr, 0);
+        pthread_t bind_thread;
+        pthread_t set_thread;
+        CHECK_RET(pthread_create(&bind_thread, NULL, bind_race_thread, &bind_args), 0,
+                  "start mapped bind thread");
+        CHECK_RET(pthread_create(&set_thread, NULL, set_race_thread, &set_args), 0,
+                  "start IPV6_V6ONLY thread");
+        atomic_store(&start, 1);
+        CHECK_RET(pthread_join(bind_thread, NULL), 0, "join mapped bind thread");
+        CHECK_RET(pthread_join(set_thread, NULL), 0, "join IPV6_V6ONLY thread");
+
+        int bind_ok = bind_args.rc == 0;
+        int set_ok = set_args.rc == 0;
+        CHECK(bind_ok != set_ok, "mapped bind and V6ONLY=1 both succeed");
+        if (!bind_ok)
+            CHECK(bind_args.err == EINVAL, "losing mapped bind reports EINVAL");
+        if (!set_ok)
+            CHECK(set_args.err == EINVAL, "losing V6ONLY update reports EINVAL");
+        close(fd);
+    }
+}
+
 static void test_v6only_sendto_implicit_bind_locks(void)
 {
     int fd = socket(AF_INET6, SOCK_DGRAM, 0);
@@ -297,6 +490,10 @@ int main(void)
     test_v6only_accept_inherits();
     test_v6only_listen_implicit_bind_locks();
     test_v6only_sendto_implicit_bind_locks();
+    test_v6only_connect_in_progress_locks_shared_fd();
+    test_v6only_failed_connect_does_not_bind();
+    test_v6only_blocking_connect_locks_after_wait();
+    test_v6only_mapped_bind_vs_set_race();
 
     TEST_DONE();
 }
