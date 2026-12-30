@@ -7,8 +7,8 @@ use ax_driver as _;
 use ax_runtime as _;
 use ax_std as _;
 
-#[path = "support/load.rs"]
 mod load;
+#[path = "../../../../../components/virtualization/axvm/tests/support/mod.rs"]
 mod support;
 
 #[axtest::tests]

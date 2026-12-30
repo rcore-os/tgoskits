@@ -7,7 +7,7 @@ args = [
     "-drive",
     "id=nvm,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
     "-device",
-    "nvme,serial=starry-block-io-bench,drive=nvm,max_ioqpairs=64,msix_qsize=1",
+    "nvme,serial=starry-block-io,drive=nvm,max_ioqpairs=64,msix_qsize=1",
 ]
 # Starry is linked as a PIE image and needs the x86_64 UEFI handoff.
 uefi = true

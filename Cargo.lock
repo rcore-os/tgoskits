@@ -10526,6 +10526,7 @@ dependencies = [
 name = "uvc-fps"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "norm-uvc-sys",
 ]
 

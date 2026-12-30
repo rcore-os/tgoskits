@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-workspace="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+workspace="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 cd -- "$workspace"
 
-app_dir="apps/arceos/component-bench"
+app_dir="tests/benchmarks/arceos/component-bench"
 report_script="tools/ci/ci_perf_report.py"
 log_dir="target/arceos-component-bench"
 tail_lines=10

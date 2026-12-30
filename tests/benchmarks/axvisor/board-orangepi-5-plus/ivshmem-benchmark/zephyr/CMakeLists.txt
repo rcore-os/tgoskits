@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20.0)
 
-set(KCONFIG_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../common/Kconfig)
+set(KCONFIG_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../apps/zephyr/ivshmem/samples/common/Kconfig)
 
 if(NOT "$ENV{IVSHMEM_BENCH_PREPARED}" MATCHES "^(|1)$")
   message(FATAL_ERROR "The roundtrip benchmark requires IVSHMEM_BENCH_PREPARED=1")

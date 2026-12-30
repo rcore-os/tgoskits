@@ -2,8 +2,10 @@
 //!
 //! The application only supports the AArch64 RK3588 board guest. Its tasks run
 //! at EL1: they read the PMU cycle counter and the System Counter, and drive the
-//! physical GPIO3_C6 pin through direct memory-mapped I/O. The build inputs live
-//! in `tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/`.
+//! physical GPIO3_C6 pin through direct memory-mapped I/O. The virtualized PMU
+//! profile compiles out the GPIO path and uses the same PMU/task-switch workload
+//! without any physical-device passthrough. The build inputs live in
+//! `tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/`.
 //!
 //! Only the pure counter/time conversions in [`convert`] build on their own;
 //! they are what `cargo xtask cross-test --no-default-features` exercises. The
@@ -31,7 +33,11 @@ use ax_std as _;
 #[cfg(all(feature = "arceos", target_arch = "aarch64"))]
 mod cycle;
 
-#[cfg(all(feature = "arceos", target_arch = "aarch64"))]
+#[cfg(all(
+    feature = "arceos",
+    target_arch = "aarch64",
+    not(feature = "task-switch-pmu")
+))]
 mod gpio;
 
 #[cfg(all(feature = "arceos", target_arch = "aarch64"))]
@@ -155,14 +161,15 @@ fn bench_switch(iter: u64) -> (u64, u64, u64, u64, u64) {
         peer_ready.store(true, Ordering::Release);
 
         for _i in 0..iter / 2 {
-            // The peer only toggles the pin and hands the turn back once the
-            // main thread has published this task's turn.
+            // Wait until the main thread publishes this peer's turn.
             #[cfg(feature = "bench-fifo-policy")]
             while peer_turn.load(Ordering::Acquire) != SWITCH_TURN_PEER {
                 thread::yield_now();
             }
 
-            // GPIO output: low level.
+            // In the GPIO profile, drive the instrumented pin low while the
+            // main thread's switch interval is active.
+            #[cfg(not(feature = "task-switch-pmu"))]
             gpio::gpio3_output_low();
 
             #[cfg(feature = "bench-fifo-policy")]
@@ -180,11 +187,14 @@ fn bench_switch(iter: u64) -> (u64, u64, u64, u64, u64) {
     let mut sum_cpu_cycle = 0;
     let mut sum_tsc = 0;
 
-    println!("2 THREADS switching GPIO3_C6 output between low and high");
-    gpio::gpio3_output_low();
-    gpio::gpio3_output_high();
-    gpio::gpio3_output_low();
-    gpio::gpio3_output_high();
+    #[cfg(not(feature = "task-switch-pmu"))]
+    {
+        println!("2 THREADS switching GPIO3_C6 output between low and high");
+        gpio::gpio3_output_low();
+        gpio::gpio3_output_high();
+        gpio::gpio3_output_low();
+        gpio::gpio3_output_high();
+    }
 
     // Spawn the FIFO peer only after the board preamble, so it cannot spin-wait
     // for its turn while potentially blocking console output runs. The peer is
@@ -226,7 +236,7 @@ fn bench_switch(iter: u64) -> (u64, u64, u64, u64, u64) {
             let cpu_cycle_end = cycle::cpu_cycle();
             let tsc_end = now_tsc();
 
-            // GPIO output: high level.
+            #[cfg(not(feature = "task-switch-pmu"))]
             gpio::gpio3_output_high();
 
             let cpu_cycle = cpu_cycle_end - cpu_cycle_start;
@@ -271,14 +281,17 @@ fn bench_switch(iter: u64) -> (u64, u64, u64, u64, u64) {
 
 #[cfg(all(feature = "arceos", target_arch = "aarch64"))]
 pub fn run() {
-    // The benchmark drives a GPIO3_C6 pulse inside every timed switch interval.
-    // Stop before measuring anything when that pin cannot be set up, so the
-    // board case cannot pass without the physical signal.
-    if let Err(reason) = gpio::init() {
-        println!("BENCHER_GPIO_FAILED reason={reason}");
-        return;
+    // In the GPIO profile, the benchmark drives a GPIO3_C6 pulse inside every
+    // timed switch interval. Stop before measuring anything when that pin
+    // cannot be set up, so the board case cannot pass without the signal.
+    #[cfg(not(feature = "task-switch-pmu"))]
+    {
+        if let Err(reason) = gpio::init() {
+            println!("BENCHER_GPIO_FAILED reason={reason}");
+            return;
+        }
+        gpio::gpio3_led_red_on();
     }
-    gpio::gpio3_led_red_on();
 
     println!("Bencher start ...\n");
 
@@ -288,6 +301,9 @@ pub fn run() {
     cycle::reset_pmu_all();
     cycle::enable_pmu_all();
     cycle::isb();
+
+    #[cfg(feature = "task-switch-pmu")]
+    println!("TASK_SWITCH_PROFILE=pmu");
 
     let timer_start = cycle::timer_cnt();
     let cpu_cycle_start = cycle::cpu_cycle();
@@ -346,12 +362,14 @@ pub fn run() {
         cycle::armv8_pmcr()
     );
 
-    gpio::gpio3_clear_all();
-    gpio::gpio3_led_green_on();
-    gpio::gpio3_ver_id_get();
-    gpio::gpio3_ext_port_signals_get();
-
-    println!("After every 10 million task switches, a GPIO UART signal will be output");
+    #[cfg(not(feature = "task-switch-pmu"))]
+    {
+        gpio::gpio3_clear_all();
+        gpio::gpio3_led_green_on();
+        gpio::gpio3_ver_id_get();
+        gpio::gpio3_ext_port_signals_get();
+        println!("After every 10 million task switches, a GPIO UART signal will be output");
+    }
 
     // Scope FIFO to the task-switch workload: the runtime initialized, booted,
     // and ran `rdtsc`/`spawn` under its ordinary Fair default policy.
@@ -440,8 +458,11 @@ pub fn run() {
         return;
     }
 
-    gpio::gpio3_clear_all();
-    gpio::gpio3_led_red_on();
+    #[cfg(not(feature = "task-switch-pmu"))]
+    {
+        gpio::gpio3_clear_all();
+        gpio::gpio3_led_red_on();
+    }
 
     println!(
         "TASK_SWITCH_SUMMARY rounds={} samples_per_round={} avg_ns={} avg_cycles={}",

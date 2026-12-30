@@ -722,7 +722,8 @@ mod tests {
     ));
     /// Benchmark sample overlay: it widens the shared profile's memory window.
     const ZEPHYR_BENCHMARK_OVERLAY: &str = include_str!(concat!(
-        "../../../../../../apps/zephyr/ivshmem/samples/benchmark/boards/",
+        "../../../../../../tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/\
+         zephyr/boards/",
         "orangepi_5_plus_rk3588.overlay"
     ));
 

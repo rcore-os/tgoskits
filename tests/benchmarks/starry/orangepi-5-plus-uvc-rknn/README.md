@@ -219,7 +219,30 @@ cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc-rknn \
   -b OrangePi-5-Plus
 ```
 
-Run the Starry benchmark example on the local board service:
+Run the paired StarryOS/Linux benchmark through the unified entry:
+
+```bash
+(
+  set -e
+  TG_BENCH_BOARD_ID_FILE="$(mktemp)"
+  export TG_BENCH_BOARD_ID_FILE
+  trap 'rm -f -- "$TG_BENCH_BOARD_ID_FILE"' EXIT
+  cargo xtask benchmark --os linux --test uvc-rknn \
+    --board-config configs/board-orangepi-5-plus-bench.toml \
+    --board-type OrangePi-5-Plus
+  cargo xtask benchmark --os starry --test uvc-rknn \
+    --board-config configs/board-orangepi-5-plus-bench.toml \
+    --board-type OrangePi-5-Plus
+)
+```
+
+两条命令通过临时文件传递板卡编号，在同一块板上依次运行 Linux 和 StarryOS。两端使用当前会话部署包、同一摄像头和 NPU，完成固定图片校验，再执行 60 秒的 160×120、10 fps 采集与推理。Linux 普通用户需要可读写 `/dev/video0` 和访问 NPU。Linux 通过 [uvcvideo 采集实现](../orangepi-5-plus-uvc/linux_uvc.c) 获取 MJPEG 帧，Starry 使用 libuvc，两端共用帧处理、解码、推理和统计逻辑。结果包含系统采集栈和图像预处理路径的差异。
+
+Linux 的 NPU 与 RGA 可能使用不同的 IOMMU 地址空间。Linux 端通过 DMA-BUF 暂存 RGA 输出，再复制到 RKNN 输入映射，避免跨设备传递 NPU 地址。RGA 不可用时沿用原有的 CPU 图像转换，推理仍由 NPU 执行。Starry 配对端保留原有的直接写入路径。
+
+配对运行需要网络和可写的临时目录，不使用旧的持久化部署包。统一入口只接受 `configs/board-orangepi-5-plus-bench.toml`，默认 smoke 和长跑配置用于单端诊断。
+
+For single-side protocol diagnostics, the underlying app command remains:
 
 ```bash
 cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc-rknn \
@@ -227,8 +250,8 @@ cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc-rknn \
   -b OrangePi-5-Plus
 ```
 
-If the board is leased through a non-default shared service, add the matching
-`--server` and `--port` values to either command.
+If the underlying app is leased through a non-default shared service, add the
+matching `--server` and `--port` values to that diagnostic command.
 
 The benchmark board config first runs fixed-image validation, then starts the
 realtime UVC benchmark. The UVC benchmark does not start the HTTP stream. It

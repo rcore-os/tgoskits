@@ -13,14 +13,14 @@ fn main() {
         "module/src",
         "module/Cargo.toml",
         "module/Cargo.lock",
-        "../../../Cargo.toml",
-        "../../../components/runtime/axsched",
-        "../../../components/base/linked_list_r4l",
-        "../../../components/runtime/timer_list",
-        "../../../components/memory/memory_set",
-        "../../../components/memory/memory_addr",
-        "../../../components/base/axio",
-        "../../../components/arch/cpumask",
+        "../../../../Cargo.toml",
+        "../../../../components/runtime/axsched",
+        "../../../../components/base/linked_list_r4l",
+        "../../../../components/runtime/timer_list",
+        "../../../../components/memory/memory_set",
+        "../../../../components/memory/memory_addr",
+        "../../../../components/base/axio",
+        "../../../../components/arch/cpumask",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }
