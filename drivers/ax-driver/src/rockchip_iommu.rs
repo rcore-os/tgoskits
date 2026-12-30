@@ -18,8 +18,8 @@ use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermission
 use rdrive::probe::OnProbeError;
 pub use rockchip_iommu::BankStatus;
 use rockchip_iommu::{
-    MapPagesOutcome, PhysicalMemory, PhysicalRegion, RockchipIommu, allocate_page_table,
-    verify_banks_bypassed,
+    MapPagesOutcome, PageTableCandidate, PhysicalMemory, PhysicalRegion, RockchipIommu,
+    allocate_page_table, verify_banks_bypassed,
 };
 
 use crate::iommu_dma::IommuDma;
@@ -155,7 +155,7 @@ impl IommuDomain for RockchipIommuDomain {
         // `RockchipIommuDomain` uses a non-sleepable lock because the late-completion
         // timer callback can call `check_active`/`unmap_and_sync`. Allocate missing L2
         // page tables outside the lock and re-validate on every retry.
-        let mut candidates: Vec<(usize, PhysicalRegion)> = Vec::new();
+        let mut candidates: Vec<(usize, PageTableCandidate)> = Vec::new();
         loop {
             let (outcome, memory) = {
                 let mut hardware = self.hardware.lock();

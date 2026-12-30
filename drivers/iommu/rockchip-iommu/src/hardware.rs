@@ -93,10 +93,16 @@ pub enum MapPagesOutcome {
     NeedsPageTable { dte_idx: usize },
 }
 
+/// Validated, page-aligned, 40-bit-encodable L2 page table candidate.
+///
+/// Can only be constructed through [`allocate_page_table`], so callers cannot
+/// pass arbitrary or undersized [`PhysicalRegion`] values into two-phase mapping.
+pub struct PageTableCandidate(PhysicalRegion);
+
 /// Allocates and validates one zeroed L2 page table page outside any lock.
 pub fn allocate_page_table(
     memory: &'static dyn PhysicalMemory,
-) -> Result<PhysicalRegion, IommuError> {
+) -> Result<PageTableCandidate, IommuError> {
     let table_layout =
         Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| IommuError::InvalidLength)?;
     let pt = memory.allocate(table_layout)?;
@@ -105,7 +111,7 @@ pub fn allocate_page_table(
         drop(pt);
         return Err(error);
     }
-    Ok(pt)
+    Ok(PageTableCandidate(pt))
 }
 
 /// Snapshot of one Rockchip IOMMU bank's status and fault registers.
@@ -194,7 +200,6 @@ pub struct RockchipIommu {
     domain_id: DmaDomainId,
     dt: Option<ManuallyDrop<PhysicalRegion>>,
     pts: Vec<Option<ManuallyDrop<PhysicalRegion>>>,
-    pt_mapped_counts: Vec<u16>,
     enabled: bool,
     quarantined: bool,
     now_ns: fn() -> u64,
@@ -364,7 +369,7 @@ impl RockchipIommu {
         physical: u64,
         len: usize,
         permissions: MapPermissions,
-        candidates: &mut Vec<(usize, PhysicalRegion)>,
+        candidates: &mut Vec<(usize, PageTableCandidate)>,
     ) -> Result<MapPagesOutcome, IommuError> {
         self.check_active()?;
         let page_count = validate_range(iova, len)?;
@@ -510,14 +515,12 @@ impl RockchipIommu {
         }
         let mut pts = Vec::with_capacity(ENTRIES_PER_TABLE);
         pts.resize_with(ENTRIES_PER_TABLE, || None);
-        let pt_mapped_counts = alloc::vec![0u16; ENTRIES_PER_TABLE];
         Ok(Self {
             banks,
             memory,
             domain_id,
             dt: Some(ManuallyDrop::new(dt)),
             pts,
-            pt_mapped_counts,
             enabled: false,
             quarantined: false,
             now_ns,
@@ -627,7 +630,8 @@ impl RockchipIommu {
         Ok(())
     }
 
-    fn install_single_pt(&mut self, dte_idx: usize, pt: PhysicalRegion) {
+    fn install_single_pt(&mut self, dte_idx: usize, pt: PageTableCandidate) {
+        let pt = pt.0;
         let dt = self
             .dt
             .as_ref()
@@ -651,7 +655,6 @@ impl RockchipIommu {
                 let page_phys = chunk_phys + (i * PAGE_SIZE) as u64;
                 encode_pte_v2_unchecked(page_phys, pte_flags)
             });
-            self.pt_mapped_counts[dte_idx] += chunk as u16;
             offset += chunk;
         }
     }
@@ -666,7 +669,6 @@ impl RockchipIommu {
                 .as_ref()
                 .expect("L2 page table must exist before clearing PTEs");
             pt.write_u32_range_and_sync(pte_idx, chunk, |_| 0);
-            self.pt_mapped_counts[dte_idx] -= chunk as u16;
             offset += chunk;
         }
     }
@@ -1302,6 +1304,9 @@ mod tests {
         assert!(!iommu.is_quarantined());
         assert!(iommu.pts[0].is_none());
         assert!(iommu.pts[1].is_none());
+        let dt = iommu.dt.as_ref().unwrap();
+        assert_eq!(dt.read_u32(0), 0);
+        assert_eq!(dt.read_u32(1), 0);
     }
 
     #[test]
@@ -1464,6 +1469,13 @@ mod tests {
             Ok(MapPagesOutcome::Mapped)
         );
         assert!(candidates.is_empty());
+
+        // An unencodable (>40-bit) L2 PT address fails allocation without linking
+        // any DTE or leaking the already-allocated earlier candidate.
+        let bad_mem = MockMemory::new(0x0000_0100_0000_0000, usize::MAX);
+        assert!(allocate_page_table(bad_mem).is_err());
+        assert_eq!(bad_mem.alloc_count.load(Ordering::SeqCst), 1);
+        assert_eq!(bad_mem.free_count.load(Ordering::SeqCst), 1);
 
         let mut snapshots = [None; 4];
         assert_eq!(iommu.fill_bank_statuses(&mut snapshots), 4);

@@ -12,7 +12,7 @@ mod hardware;
 mod memory;
 
 pub use hardware::{
-    BankStatus, IOVA_WINDOW, MapPagesOutcome, PAGE_SIZE, RockchipIommu, allocate_page_table,
-    verify_banks_bypassed,
+    BankStatus, IOVA_WINDOW, MapPagesOutcome, PAGE_SIZE, PageTableCandidate, RockchipIommu,
+    allocate_page_table, verify_banks_bypassed,
 };
 pub use memory::{PhysicalMemory, PhysicalRegion};
