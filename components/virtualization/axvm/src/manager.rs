@@ -466,6 +466,14 @@ impl VmHandle {
         Ok((port, revision))
     }
 
+    /// Samples one run's guest wait. An odd epoch identifies a single open
+    /// wait interval and changes on every return, including a rapid re-entry.
+    #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+    #[doc(hidden)]
+    pub fn wait_epoch_for_test(&self, run: RunId, vcpu: usize) -> AxVmResult<Option<usize>> {
+        Ok(self.bound_services(run)?.signals().wait_epoch(vcpu))
+    }
+
     /// Binds a virtual edge source without publishing a mutable vCPU backend.
     pub fn interrupt_port(
         &self,

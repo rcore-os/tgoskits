@@ -131,7 +131,7 @@ pub(crate) fn dmw_maps_range(
     physical: core::ops::Range<usize>,
     policy: crate::mem::MemoryMapping,
 ) -> bool {
-    use super::addrspace::{CSR_DMW0_INIT, CSR_DMW1_INIT, PABITS};
+    use super::addrspace::{CSR_DMW0_INIT, CSR_DMW1_INIT, TO_PHYS_MASK, dmw_contains};
     use crate::mem::MemoryCache;
     // The entry code installs DMW0 for strongly ordered IO and DMW1 for
     // coherent RAM. Only these two windows are used by runtime_address.
@@ -142,26 +142,12 @@ pub(crate) fn dmw_maps_range(
     };
     window & 0xf == 1
         && (window >> 4) & 3 == mat
-        && physical.end <= 1 << PABITS
-        && va == (window & !((1 << PABITS) - 1)) | physical.start
+        && dmw_contains(&physical)
+        && va == (window & !TO_PHYS_MASK) | physical.start
 }
 
 pub(crate) fn physical_alias(address: usize) -> Option<usize> {
-    const PHYSICAL_ADDRESS_LIMIT: usize = 1 << super::addrspace::PABITS;
-    const PHYSICAL_MASK: usize = PHYSICAL_ADDRESS_LIMIT - 1;
-    const ALIAS_BASES: [usize; 4] = [
-        0x2000_0000_0000_0000,
-        0x8000_0000_0000_0000,
-        0x9000_0000_0000_0000,
-        0xa000_0000_0000_0000,
-    ];
-    if address < PHYSICAL_ADDRESS_LIMIT {
-        Some(address)
-    } else if ALIAS_BASES.contains(&(address & !PHYSICAL_MASK)) {
-        Some(address & PHYSICAL_MASK)
-    } else {
-        None
-    }
+    super::addrspace::physical_alias(address, 1)
 }
 
 pub(crate) fn inherited_handoff() -> bool {
@@ -433,4 +419,29 @@ pub(super) unsafe fn finish_native(runtime: usize) -> crate::entry::PrimaryBootP
         .take()
         .expect("missing native EFI runtime context");
     finish_firmware_handoff(runtime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arch, ArchTrait, dmw_maps_range, physical_alias};
+    use crate::mem::MemoryType;
+
+    #[test]
+    fn dmw_runtime_requires_a_matching_window_for_the_whole_range() {
+        let palen = loongArch64::cpu::get_palen();
+        let limit = 1usize << palen.min(48);
+        let last = limit - 1;
+        let ram = MemoryType::FirmwareRuntime.default_mapping();
+        let device = MemoryType::Mmio.default_mapping();
+        let cached = Arch::_va(last) as usize;
+        let io = Arch::_io(last) as usize;
+        assert_eq!(physical_alias(cached), Some(last));
+        let outside = Arch::_va(limit) as usize;
+        assert_eq!(physical_alias(outside), None, "PALEN={palen}");
+        assert!(dmw_maps_range(cached, last..limit, ram));
+        assert!(dmw_maps_range(io, last..limit, device));
+        assert!(!dmw_maps_range(cached, last..limit, device));
+        assert!(!dmw_maps_range(io, last..limit + 1, device));
+        assert!(!dmw_maps_range(cached, last..last, ram));
+    }
 }

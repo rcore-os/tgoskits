@@ -280,20 +280,14 @@ impl BlockIrqRegistration for RuntimeBlockIrqRegistration {
             Ok(()) | Err(ax_irq::IrqError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        match ax_irq::synchronize_irq(self.handle) {
+        // This is the terminal operation. The block teardown transaction
+        // keeps the registrations on failure and retries the unfinished ones.
+        match ax_irq::free_irq(self.handle) {
             Ok(()) | Err(ax_irq::IrqError::NotFound) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-}
-
-impl Drop for RuntimeBlockIrqRegistration {
-    fn drop(&mut self) {
-        if let Err(error) = ax_irq::free_irq(self.handle) {
-            warn!(
-                "failed to free block IRQ registration {}: {error:?}",
-                self.name
-            );
+            Err(error) => {
+                warn!("failed to unregister block IRQ {}: {error:?}", self.name);
+                Err(error.into())
+            }
         }
     }
 }
@@ -303,7 +297,6 @@ impl BlockIrqRegistrar for RuntimeBlockIrqRegistrar {
         &self,
         name: String,
         irq: irq_framework::IrqId,
-        cpu: usize,
         mut action: BlockIrqAction,
     ) -> BlockResult<Box<dyn BlockIrqRegistration>> {
         let request = ax_irq::IrqRequest::new(move |_context| match action.run() {
@@ -314,7 +307,7 @@ impl BlockIrqRegistrar for RuntimeBlockIrqRegistrar {
         .execution(ax_irq::IrqExecution::NonReentrant)
         .share_mode(ax_irq::ShareMode::Shared)
         .auto_enable(ax_irq::AutoEnable::No)
-        .affinity(ax_irq::IrqAffinity::Fixed(ax_irq::CpuId(cpu)));
+        .placement(ax_irq::IrqPlacement::Default);
         let handle = ax_irq::request_irq(irq, request)?;
         Ok(Box::new(RuntimeBlockIrqRegistration { name, handle }))
     }

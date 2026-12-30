@@ -741,7 +741,7 @@ pub fn ensure_pmu_irq_registered() -> Result<(), ax_irq::IrqError> {
 /// This is bounded and allocation-free, so a scheduler hook may call it before
 /// publishing the local sampling slot.
 pub fn enable_local_pmu_irq() -> Result<(), ax_irq::IrqError> {
-    ax_irq::set_enable(pmu_irq()?, true)
+    ax_irq::set_local_irq_enabled(pmu_irq()?, true)
 }
 
 fn service_overflowed_slots(

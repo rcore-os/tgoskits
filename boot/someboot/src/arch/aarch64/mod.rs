@@ -34,9 +34,7 @@ pub(crate) use paging::visit_boot_mappings;
 use crate::{
     ArchTrait, SystimerArch,
     arch::{addrspace::PAGE_OFFSET, trap::trap_addr},
-    consts::VM_LOAD_ADDRESS,
-    mem::{__kimage_va_to_pa, PageTableInfo},
-    smp::cpu_area_virtual_region,
+    mem::PageTableInfo,
     timer::{self, ArchTimerMode},
 };
 
@@ -50,11 +48,15 @@ impl ArchTrait for Arch {
     type Console = console::Console;
 
     fn _va(paddr: usize) -> *mut u8 {
-        (paddr + PAGE_OFFSET) as *mut u8
+        paddr
+            .checked_add(PAGE_OFFSET)
+            .expect("AArch64 direct-map address overflow") as *mut u8
     }
 
     fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
-        (paddr + PAGE_OFFSET + 0xFF00_0000_0000) as *mut u8
+        (Self::_va(paddr) as usize)
+            .checked_add(0xFF00_0000_0000)
+            .expect("AArch64 CPU-area alias overflow") as *mut u8
     }
 
     fn per_cpu_trap_init(_is_primary: bool) {
@@ -118,20 +120,6 @@ impl ArchTrait for Arch {
         false
     }
 
-    fn virt_to_phys(vaddr: *const u8) -> usize {
-        if crate::mem::mmu::is_kernel_relocated() {
-            if cpu_area_virtual_region().contains(&(vaddr as usize)) {
-                vaddr as usize - 0xFF00_0000_0000 - PAGE_OFFSET
-            } else if vaddr as usize >= VM_LOAD_ADDRESS {
-                __kimage_va_to_pa(vaddr)
-            } else {
-                vaddr as usize & 0xffff_ffff_ffff
-            }
-        } else {
-            vaddr as usize
-        }
-    }
-
     fn trap_addr() -> usize {
         trap_addr()
     }
@@ -155,9 +143,16 @@ impl ArchTrait for Arch {
 
     fn virtual_address_space()
     -> Result<crate::mem::VirtualAddressSpaceLayout, crate::mem::VirtualAddressSpaceError> {
+        // Non-VHE EL2 uses TTBR0 for the kernel, including addresses with bit 47 set.
+        let ttbr0_end = 1usize << 48;
+        let kernel_end = if cfg!(feature = "hv") {
+            ttbr0_end
+        } else {
+            usize::MAX
+        };
         crate::mem::VirtualAddressSpaceLayout::try_new(
-            crate::mem::configured_user_space(1usize << 48),
-            PAGE_OFFSET..usize::MAX,
+            crate::mem::configured_user_space(ttbr0_end),
+            PAGE_OFFSET..kernel_end,
         )
     }
 

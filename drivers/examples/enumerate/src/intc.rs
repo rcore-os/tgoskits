@@ -26,6 +26,10 @@ impl rdrive::DriverGeneric for IrqTest {
 }
 
 impl Interface for IrqTest {
+    fn validate_irq(&self, _hwirq: HwIrq) -> Result<(), IrqError> {
+        Ok(())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         debug!("IrqTest translate_fdt: {:?}", irq_prop);
         Ok(ControllerIrqTranslation::new(HwIrq(42)))

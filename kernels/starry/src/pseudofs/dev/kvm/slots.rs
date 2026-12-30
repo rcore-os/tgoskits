@@ -1,0 +1,135 @@
+//! A slot is a policy for a range of GPAs. The MM, not the slot, owns the
+//! translation and decides when a user frame may be accessed again.
+#![forbid(unsafe_code)]
+
+use alloc::vec::Vec;
+
+use ax_memory_addr::{PAGE_SIZE_4K as PAGE, VirtAddr};
+use kvm_uapi::{KVM_MEM_READONLY, KvmUserspaceMemoryRegion as Region};
+
+use crate::{
+    Errno, StarryResult,
+    mm::{MmPin, check_access},
+    virt::{GuestPhysAddr, UserRegion, x86::Machine},
+};
+
+pub(super) const SLOTS: usize = 32;
+const MAX_RAM: u64 = 256 << 20;
+const TSS_BYTES: u64 = 3 * PAGE as u64;
+
+#[derive(Default)]
+pub(super) struct Slots {
+    entries: [Option<Region>; SLOTS],
+    tss: Option<u64>,
+}
+
+impl Slots {
+    pub(super) fn reserve_tss(&mut self, address: usize) -> StarryResult {
+        let start = address as u64;
+        if start > (1u64 << 32) - TSS_BYTES || !address.is_multiple_of(PAGE) {
+            return Err(Errno::EINVAL.into());
+        }
+        if self
+            .entries
+            .iter()
+            .flatten()
+            .any(|r| overlaps(r, start, TSS_BYTES))
+        {
+            return Err(Errno::EEXIST.into());
+        }
+        self.tss = Some(start);
+        Ok(())
+    }
+
+    pub(super) fn update(
+        &mut self,
+        machine: &Machine,
+        pin: &MmPin,
+        region: Region,
+    ) -> StarryResult {
+        let mut next = self.entries;
+        let slot = next.get_mut(region.slot as usize).ok_or(Errno::EINVAL)?;
+        if region.flags & !KVM_MEM_READONLY != 0
+            || !(region.guest_phys_addr | region.memory_size | region.userspace_addr)
+                .is_multiple_of(PAGE as u64)
+            || (region.userspace_addr != 0 || region.memory_size != 0)
+                && check_access(region.userspace_addr as usize, region.memory_size as usize)
+                    .is_err()
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        if region.memory_size == 0 {
+            slot.take().ok_or(Errno::EINVAL)?;
+        } else {
+            let guest = region.guest_phys_addr;
+            let size = region.memory_size;
+            if guest.checked_add(size).is_none_or(|end| end > 1 << 48)
+                || slot.is_some_and(|old| {
+                    old.userspace_addr != region.userspace_addr
+                        || old.memory_size != size
+                        || old.flags != region.flags
+                })
+            {
+                return Err(Errno::EINVAL.into());
+            }
+            if self
+                .tss
+                .is_some_and(|addr| overlaps(&region, addr, TSS_BYTES))
+            {
+                return Err(Errno::EEXIST.into());
+            }
+            *slot = Some(region);
+        }
+        // No writer or fault resolver can see the new slot before the
+        // corresponding root has been accepted. The MM never takes this lock.
+        Self::publish(&next, machine, pin)?;
+        self.entries = next;
+        Ok(())
+    }
+
+    fn publish(entries: &[Option<Region>; SLOTS], machine: &Machine, pin: &MmPin) -> StarryResult {
+        let mut budget = MAX_RAM;
+        let mut regions = Vec::new();
+        regions
+            .try_reserve_exact(SLOTS)
+            .map_err(|_| Errno::ENOMEM)?;
+        for region in entries.iter().flatten() {
+            budget = budget
+                .checked_sub(region.memory_size)
+                .ok_or(Errno::ENOMEM)?;
+            regions.push(UserRegion {
+                guest: GuestPhysAddr::from(region.guest_phys_addr as usize),
+                user: VirtAddr::from_usize(region.userspace_addr as usize),
+                len: region.memory_size as usize,
+                writable: region.flags & KVM_MEM_READONLY == 0,
+            });
+        }
+        machine.update(pin, &regions)
+    }
+
+    pub(super) fn restore(&self, machine: &Machine, pin: &MmPin) -> StarryResult {
+        if self.entries.iter().all(Option::is_none) {
+            return Err(Errno::EFAULT.into());
+        }
+        Self::publish(&self.entries, machine, pin)
+    }
+
+    pub(super) fn lookup(&self, gpa: u64) -> Option<(usize, bool)> {
+        let region = self
+            .entries
+            .iter()
+            .flatten()
+            .find(|r| overlaps(r, gpa, 1))?;
+        Some((
+            (region.userspace_addr + (gpa - region.guest_phys_addr)) as usize,
+            region.flags & KVM_MEM_READONLY == 0,
+        ))
+    }
+}
+
+// Both ranges were checked before publication. Avoid computing the end of
+// the queried byte so that even a malformed hardware address cannot wrap.
+fn overlaps(region: &Region, start: u64, len: u64) -> bool {
+    start < region.guest_phys_addr + region.memory_size
+        && region.guest_phys_addr.saturating_sub(start) < len
+}

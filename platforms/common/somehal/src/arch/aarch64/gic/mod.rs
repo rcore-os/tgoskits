@@ -1,16 +1,25 @@
 //! Arm Generic Interrupt Controller management for AArch64.
 
-use arm_gic_driver::fdt_parse_irq_config;
-use irq_framework::{IrqDomainId, IrqId};
-use rdif_intc::{Intc, Interface};
-use rdrive::Device;
+use irq_framework::{CpuId, CpuMask, IrqDomainId, IrqError, IrqId};
+use rdif_intc::Interface;
 
 mod its;
+
+pub(super) fn resolve_active_irq(physical: IrqId) -> Option<crate::irq::route::ResolvedIrq> {
+    if physical.hwirq.0 >= its::LPI_INTID_BASE
+        && let Some(routes) = its::LPI_ROUTES.get()
+    {
+        return routes.resolve(physical);
+    }
+    Some(crate::irq::route::ResolvedIrq::direct(physical))
+}
 mod trigger;
 mod v2;
 mod v3;
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+
+const UNPUBLISHED_DOMAIN: u16 = u16::MAX;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum GicBackend {
@@ -20,6 +29,9 @@ enum GicBackend {
 }
 
 static GIC_BACKEND: AtomicU8 = AtomicU8::new(GicBackend::None as u8);
+// The single boot GIC identity, published once the controller is registered.
+// Hard-IRQ dispatch reads this endpoint identity instead of the domain registry.
+static GIC_DOMAIN: AtomicU16 = AtomicU16::new(UNPUBLISHED_DOMAIN);
 
 fn set_backend(backend: GicBackend) {
     GIC_BACKEND.store(backend as u8, Ordering::Release);
@@ -56,31 +68,46 @@ pub fn check_handoff() -> Result<(), &'static str> {
 /// Initializes the GIC interface for the calling logical CPU.
 ///
 /// Panics if the current logical CPU index is unavailable.
-pub fn init_current_cpu() {
+pub fn init_current_cpu() -> Result<(), crate::irq::IrqError> {
     let cpu_idx = crate::cpu::current_cpu_idx()
         .unwrap_or_else(|| panic!("current logical CPU index is not available for GIC init"));
-    init_cpu(cpu_idx);
+    init_cpu(cpu_idx)
 }
 
 /// Initializes per-CPU GIC state for the given logical CPU.
-pub fn init_cpu(cpu_idx: usize) {
+pub fn init_cpu(cpu_idx: usize) -> Result<(), crate::irq::IrqError> {
     match backend() {
-        GicBackend::V2 => v2::init_cpu(cpu_idx),
-        GicBackend::V3 => v3::init_cpu(cpu_idx),
-        GicBackend::None => {
-            if v3::is_support_icc() {
-                v3::init_cpu(cpu_idx);
-            } else {
-                v2::init_cpu(cpu_idx);
-            }
+        GicBackend::V2 => {
+            v2::init_cpu(cpu_idx);
+            Ok(())
         }
+        GicBackend::V3 => v3::init_cpu(cpu_idx),
+        GicBackend::None => Err(crate::irq::IrqError::Controller),
     }
 }
 
-fn get_primary_gicd() -> Result<Device<Intc>, crate::irq::IrqError> {
-    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::AArch64Gic)
-        .ok_or(crate::irq::IrqError::Unsupported)?;
-    crate::irq::intc_by_domain(domain)
+pub(super) fn publish_domain(domain: IrqDomainId) -> Result<(), IrqDomainId> {
+    match GIC_DOMAIN.compare_exchange(
+        UNPUBLISHED_DOMAIN,
+        domain.0,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => Ok(()),
+        Err(existing) if existing == domain.0 => Ok(()),
+        Err(existing) => Err(IrqDomainId(existing)),
+    }
+}
+
+pub(crate) fn published_domain() -> Option<IrqDomainId> {
+    match GIC_DOMAIN.load(Ordering::Acquire) {
+        UNPUBLISHED_DOMAIN => None,
+        id => Some(IrqDomainId(id)),
+    }
+}
+
+pub(crate) fn owns_domain(domain: IrqDomainId) -> bool {
+    published_domain() == Some(domain)
 }
 
 /// Runs `f` with the typed GIC controller for `domain`.
@@ -92,30 +119,47 @@ pub fn with_gic_domain<T: Interface, R>(
     domain: IrqDomainId,
     f: impl FnOnce(&mut T) -> R,
 ) -> Result<R, crate::irq::IrqError> {
-    let mut intc = crate::irq::intc_by_domain(domain)?
-        .try_lock()
-        .map_err(|_| crate::irq::IrqError::Busy)?;
-    let gic = intc
-        .typed_mut::<T>()
-        .ok_or(crate::irq::IrqError::Unsupported)?;
-    Ok(f(gic))
+    crate::irq::with_intc_by_domain(domain, |intc| {
+        let gic = intc
+            .typed_mut::<T>()
+            .ok_or(crate::irq::IrqError::Unsupported)?;
+        Ok(f(gic))
+    })
 }
 
 /// Runs `f` with the primary GIC controller.
 pub fn with_primary_gic<T: Interface, R>(
     f: impl FnOnce(&mut T) -> R,
 ) -> Result<R, crate::irq::IrqError> {
-    let mut intc = get_primary_gicd()?
-        .try_lock()
-        .map_err(|_| crate::irq::IrqError::Busy)?;
-    let gic = intc
-        .typed_mut::<T>()
-        .ok_or(crate::irq::IrqError::Unsupported)?;
-    Ok(f(gic))
+    let domain = published_domain().ok_or(crate::irq::IrqError::Unsupported)?;
+    with_gic_domain(domain, f)
+}
+
+pub(super) fn validate_line(irq: IrqId) -> Result<(), crate::irq::IrqError> {
+    if irq.hwirq.0 >= its::LPI_INTID_BASE {
+        return its::validate_lpi(irq);
+    }
+    crate::irq::validate_controller_irq(irq)
+}
+
+fn with_gic_line<T: Interface, R>(
+    irq: IrqId,
+    operation: impl FnOnce(&mut T) -> Result<R, crate::irq::IrqError>,
+) -> Result<R, crate::irq::IrqError> {
+    crate::irq::with_intc_by_domain(irq.domain, |intc| {
+        intc.validate_irq(irq)?;
+        operation(
+            intc.typed_mut::<T>()
+                .ok_or(crate::irq::IrqError::Unsupported)?,
+        )
+    })
 }
 
 /// Enables or disables `irq` in the active GIC backend.
 pub fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), crate::irq::IrqError> {
+    if !owns_domain(irq.domain) {
+        return Err(crate::irq::IrqError::InvalidIrq);
+    }
     let result = match backend() {
         GicBackend::V2 => v2::irq_set_enable(irq, enable),
         GicBackend::V3 => v3::irq_set_enable(irq, enable),
@@ -132,6 +176,9 @@ pub fn irq_set_trigger(
     irq: IrqId,
     trigger: crate::irq::IrqTrigger,
 ) -> Result<(), crate::irq::IrqError> {
+    if !owns_domain(irq.domain) {
+        return Err(crate::irq::IrqError::InvalidIrq);
+    }
     let trigger = match trigger {
         crate::irq::IrqTrigger::Edge => arm_gic_driver::v3::Trigger::Edge,
         crate::irq::IrqTrigger::Level => arm_gic_driver::v3::Trigger::Level,
@@ -147,11 +194,53 @@ pub fn irq_set_trigger(
     result
 }
 
+pub(super) fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+    if !owns_domain(irq.domain) {
+        return Err(IrqError::InvalidIrq);
+    }
+    match irq.hwirq.0 {
+        0..32 => Err(IrqError::Unsupported),
+        32..1020 => match backend() {
+            GicBackend::V2 => {
+                crate::irq::validate_controller_irq(irq)?;
+                CpuMask::try_from_cpus(
+                    (0..someboot::smp::cpu_count())
+                        .filter(|&cpu| v2::cpu_target(cpu).is_some())
+                        .map(CpuId),
+                )
+            }
+            GicBackend::V3 => v3::spi_targets(irq),
+            GicBackend::None => Err(IrqError::Unsupported),
+        },
+        its::LPI_INTID_BASE.. => its::lpi_targets(irq),
+        _ => Err(IrqError::InvalidIrq),
+    }
+}
+
+pub(super) fn global_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+    if !owns_domain(irq.domain) {
+        return Err(IrqError::InvalidIrq);
+    }
+    match irq.hwirq.0 {
+        0..32 => Err(IrqError::Unsupported),
+        32..1020 => match backend() {
+            GicBackend::V2 => v2::spi_state(irq),
+            GicBackend::V3 => v3::spi_state(irq),
+            GicBackend::None => Err(IrqError::Unsupported),
+        },
+        its::LPI_INTID_BASE.. => its::lpi_state(irq),
+        _ => Err(IrqError::InvalidIrq),
+    }
+}
+
 /// Sets the CPU affinity of `irq` in the active GIC backend.
 pub fn irq_set_affinity(
     irq: IrqId,
     affinity: crate::irq::IrqAffinity,
 ) -> Result<(), crate::irq::IrqError> {
+    if !owns_domain(irq.domain) {
+        return Err(crate::irq::IrqError::InvalidIrq);
+    }
     match backend() {
         GicBackend::V2 => v2::irq_set_affinity(irq, affinity),
         GicBackend::V3 => v3::irq_set_affinity(irq, affinity),
@@ -168,14 +257,12 @@ pub fn irq_set_affinity(
 /// Translates and configures an IRQ described by FDT interrupt-specifier
 /// cells through the primary GIC.
 pub fn setup_irq_by_fdt(cells: &[u32]) -> Result<rdif_intc::IrqTranslation, crate::irq::IrqError> {
-    fdt_parse_irq_config(cells).map_err(|_| crate::irq::IrqError::InvalidIrq)?;
-    let mut gic = rdrive::get_one::<Intc>()
-        .ok_or(crate::irq::IrqError::Unsupported)?
-        .lock()
-        .map_err(|_| crate::irq::IrqError::Controller)?;
-    let translation = gic.translate_fdt(cells)?;
-    gic.configure(&translation)?;
-    Ok(translation)
+    let domain = published_domain().ok_or(crate::irq::IrqError::Unsupported)?;
+    crate::irq::with_intc_by_domain(domain, |intc| {
+        let translation = intc.translate_fdt(cells)?;
+        intc.configure(&translation)?;
+        Ok(translation)
+    })
 }
 
 /// Sends an inter-processor interrupt through the active GIC backend.

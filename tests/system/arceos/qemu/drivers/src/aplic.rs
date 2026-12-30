@@ -2,8 +2,16 @@ extern crate ax_std as std;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use ax_irq::{self as host, AutoEnable, HwIrq, IrqError, IrqId, IrqRequest, IrqReturn, ShareMode};
-use ax_plat::irq::{ControllerIrqTrigger, riscv64_hv as hv};
+use ax_irq::{
+    self as host, AutoEnable, HwIrq, IrqError, IrqId, IrqRequest, IrqReturn, ShareMode,
+    riscv64_hv as hv,
+};
+use ax_plat::irq::ControllerIrqTrigger;
+use somehal::irq::{self, ActiveIrq, RiscvExternalIrqClaim};
+
+use crate::guest;
+
+const EXTERNAL: usize = (1usize << 63) | 9;
 
 // QEMU virt leaves source 42 unwired; this test exclusively owns it.
 const SOURCE: u32 = 42;
@@ -11,18 +19,55 @@ const SOURCE: u32 = 42;
 static RECEIVED: AtomicUsize = AtomicUsize::new(0);
 static REJECTED: AtomicUsize = AtomicUsize::new(0);
 static IRQ_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
-pub(super) fn publish_physical_external_claim(source: u32) -> bool {
+pub(super) fn publish_physical_external_claim(
+    token: hv::ExternalClaimToken,
+) -> Result<(), hv::ExternalClaimToken> {
+    let source = token.irq().hwirq.0;
     if source == 44 {
         REJECTED.fetch_add(1, Ordering::Relaxed);
-        return false;
+        return Err(token);
     }
     if source != SOURCE {
-        return false;
+        return Err(token);
     }
+    guest::accept(token)?;
     IRQ_CPU.store(arceos::percpu::this_cpu_id(), Ordering::Relaxed);
     RECEIVED.fetch_add(1, Ordering::Release);
-    true
+    Ok(())
 }
+
+fn receive(source: u32, mut dispatch: impl FnMut(&mut ActiveIrq)) {
+    let began = std::time::Instant::now();
+    loop {
+        if irq::handle_irq(EXTERNAL, |active| {
+            assert_eq!(active.id().hwirq.0, source);
+            dispatch(active);
+        })
+        .is_some()
+        {
+            return;
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(3),
+            "MSI claim timeout"
+        );
+        core::hint::spin_loop();
+    }
+}
+
+fn detach(source: u32, mut before_mask: impl FnMut()) -> RiscvExternalIrqClaim {
+    let mut owner = None;
+    receive(source, |active| {
+        before_mask();
+        assert!(active.forward_external(|claim| {
+            assert_eq!(claim.id().hwirq.0, source);
+            owner = Some(claim);
+            Ok(())
+        }));
+    });
+    owner.unwrap()
+}
+
 fn wait(expected: usize) {
     let began = std::time::Instant::now();
     while RECEIVED.load(Ordering::Acquire) < expected {
@@ -40,11 +85,7 @@ fn wait(expected: usize) {
 }
 pub fn run() {
     assert_eq!(arceos::percpu::cpu_num(), 2);
-    use std::os::arceos::api::task::{AxCpuMask, ax_set_current_affinity};
-    ax_set_current_affinity(AxCpuMask::one_shot(0)).unwrap();
-    while arceos::percpu::this_cpu_id() != 0 {
-        std::thread::yield_now();
-    }
+    guest::pin_to_boot_cpu();
     let (address, controller, other_controller) = rdrive::with_fdt(|tree| {
         let mut controllers = tree.find_compatible(&["riscv,aplic"]);
         let index = controllers
@@ -95,10 +136,12 @@ pub fn run() {
         // the retained APLIC map. This observation does not change ownership.
         unsafe { ((base.as_usize() + 0x3000 + source as usize * 4) as *const u32).read_volatile() }
     };
-    let domain =
-        somehal::irq::domain_by_kind_fast(somehal::irq::IrqDomainKind::RiscvAplic).unwrap();
+    let domain = irq::unique_domain(irq::IrqDomainKind::RiscvAplic)
+        .unwrap()
+        .unwrap()
+        .id;
     let host_irq = IrqId::new(domain, HwIrq(45));
-    let affinity = |cpu_id| somehal::irq::IrqAffinity::Fixed { cpu_id };
+    let affinity = |cpu_id| irq::IrqAffinity::Fixed(host::CpuId(cpu_id));
     let edge = Some(ControllerIrqTrigger::EdgeRising);
     assert_eq!(
         hv::resolve_guest_external_irq(controller, SOURCE),
@@ -111,12 +154,11 @@ pub fn run() {
         "the same source number on a different firmware controller must be rejected"
     );
     assert_eq!(
-        hv::activate_guest_external_sources(host::RISCV_PLIC_DOMAIN, &[(SOURCE, edge)], 0),
-        Err(IrqError::Unsupported)
+        guest::activate(host::CPU_LOCAL_IRQ_DOMAIN, &[(SOURCE, edge)], 0).err(),
+        Some(IrqError::Unsupported)
     );
     assert!(!enabled(SOURCE));
-    let activate =
-        |source, cpu| hv::activate_guest_external_sources(domain, &[(source, edge)], cpu);
+    let activate = |source, cpu| guest::activate(domain, &[(source, edge)], cpu);
     somehal::irq::intc_by_domain(domain)
         .unwrap()
         .lock()
@@ -127,8 +169,8 @@ pub fn run() {
         ))
         .unwrap();
     assert_eq!(
-        activate(45, 0),
-        Err(IrqError::Busy),
+        activate(45, 0).err(),
+        Some(IrqError::Busy),
         "a guest took over a configured host source before its first enable"
     );
     // Initial placement is free until delivery first opens.
@@ -149,22 +191,13 @@ pub fn run() {
         assert_eq!(target(45), original_target);
         somehal::irq::irq_set_affinity(host_irq, somehal::irq::IrqAffinity::Any).unwrap();
         assert_eq!(
-            activate(45, 0),
-            Err(IrqError::Busy),
+            activate(45, 0).err(),
+            Some(IrqError::Busy),
             "a guest took ownership of a masked host source on the same CPU"
         );
         assert!(!enabled(45));
         somehal::irq::irq_set_enable(host_irq, true).unwrap();
-        let began = std::time::Instant::now();
-        loop {
-            if let Some(active) = somehal::irq::begin_irq((1usize << 63) | 9) {
-                assert_eq!(active.id(), host_irq);
-                drop(active);
-                break;
-            }
-            assert!(began.elapsed() < std::time::Duration::from_secs(3));
-            core::hint::spin_loop();
-        }
+        receive(45, |active| assert_eq!(active.id(), host_irq));
         somehal::irq::irq_set_enable(host_irq, false).unwrap();
         assert_eq!(
             somehal::irq::irq_set_affinity(host_irq, affinity(1)),
@@ -172,8 +205,8 @@ pub fn run() {
             "completing one MSI does not establish migration quiescence"
         );
         assert_eq!(
-            activate(45, 1),
-            Err(IrqError::Busy),
+            activate(45, 1).err(),
+            Some(IrqError::Busy),
             "guest activation migrated a previously opened host source"
         );
         assert_eq!(target(45), original_target);
@@ -191,83 +224,77 @@ pub fn run() {
         Err(IrqError::Busy)
     );
     host::free_irq(first).unwrap();
-    assert_eq!(activate(43, 0), Err(IrqError::Busy));
+    assert_eq!(activate(43, 0).err(), Some(IrqError::Busy));
     host::free_irq(last).unwrap();
     assert_eq!(
-        hv::activate_guest_external_sources(domain, &[(43, edge), (45, edge)], 0),
-        Err(IrqError::Busy)
+        guest::activate(domain, &[(43, edge), (45, edge)], 0).err(),
+        Some(IrqError::Busy)
     );
     assert!(!enabled(43), "a rejected batch opened a free source");
-    hv::activate_guest_external_sources(domain, &[(43, edge), (44, edge)], 0)
+    let mut pair = guest::activate(domain, &[(43, edge), (44, edge)], 0)
         .expect("a rejected batch must leave its free sources available");
     // Exercise ownership through real supervisor MSI claims. IRQ exclusion
     // prevents the runtime dispatcher from taking these CPU0-targeted sources.
     {
         let _irq = ax_sync::IrqSaveGuard::new();
-        let slot = somehal::irq::RiscvExternalIrqClaimSlot::new();
-        let receive = |source| {
-            let began = std::time::Instant::now();
-            loop {
-                if let Some(active) = somehal::irq::begin_irq((1usize << 63) | 9) {
-                    assert_eq!(active.id().hwirq.0, source);
-                    return active;
-                }
-                assert!(
-                    began.elapsed() < std::time::Duration::from_secs(3),
-                    "MSI claim timeout"
-                );
-                core::hint::spin_loop();
-            }
-        };
         let claim = |source| {
             inject(source);
-            let token = receive(source).defer_riscv_external_completion().unwrap();
-            assert_eq!(token.source(), source);
-            token
+            detach(source, || {})
         };
-        // Queue another MSI after the first IMSIC claim but before masking.
+        // Queue a second MSI between the destructive IMSIC read and masking.
         inject(43);
-        let mut first = receive(43);
-        inject(43);
-        let top: usize;
-        // SAFETY: CPU0 owns its initialized supervisor file with IRQs disabled.
-        // Reading stopei without a write observes the MSI without claiming it.
-        unsafe { core::arch::asm!("csrr {}, 0x15c", out(reg) top, options(nostack)) };
-        assert_eq!((top >> 16) & 0x7ff, 43);
-        let mut token = first.defer_riscv_external_completion().unwrap();
-        drop(first);
+        let first = detach(43, || {
+            inject(43);
+            let top: usize;
+            // SAFETY: CPU0 owns its initialized supervisor file with IRQs
+            // disabled. Reading stopei without a write observes the MSI.
+            unsafe { core::arch::asm!("csrr {}, 0x15c", out(reg) top, options(nostack)) };
+            assert_eq!((top >> 16) & 0x7ff, 43);
+        });
         assert!(!enabled(43));
-        assert!(somehal::irq::begin_irq((1usize << 63) | 9).is_none());
-        token.complete().unwrap();
-        assert_eq!(token.source(), 43);
-        assert_eq!(token.complete(), Err(IrqError::NotFound));
-        assert!(slot.try_store(token).is_err());
+        assert!(irq::handle_irq(EXTERNAL, |_| panic!("masked MSI escaped")).is_none());
+        assert!(first.complete().is_ok());
         // No third injection: the second edge must survive the first EOI.
-        receive(43)
-            .defer_riscv_external_completion()
-            .unwrap()
-            .complete()
-            .unwrap();
-        assert!(somehal::irq::begin_irq((1usize << 63) | 9).is_none());
+        assert!(detach(43, || {}).complete().is_ok());
+        assert!(irq::handle_irq(EXTERNAL, |_| panic!("duplicate MSI")).is_none());
         drop(claim(43));
         assert!(enabled(43), "dropping a claim did not complete rollback");
-        slot.try_store(claim(43)).unwrap();
+
+        let slot = hv::HostClaimSlot::new();
+        let id = IrqId::new(domain, HwIrq(43));
+        let mut binding = slot.acquire(id, host::CpuId(0)).unwrap();
+        let held = slot.issue_claim(id, claim(43)).ok().unwrap();
         assert!(!enabled(43));
-        let rejected = slot.try_store(claim(44)).unwrap_err();
-        assert_eq!(rejected.source(), 44);
+        let other = claim(44);
+        let hv::ClaimRejection::Unclaimed(rejected) =
+            slot.issue_claim(other.id(), other).unwrap_err()
+        else {
+            panic!("a different source cannot quarantine this slot");
+        };
+        assert_eq!(rejected.id(), IrqId::new(domain, HwIrq(44)));
         assert!(!enabled(44));
         drop(rejected);
         assert!(enabled(44), "rejected claim lost its completion owner");
         assert!(!enabled(43), "slot collision completed the stored claim");
-        slot.complete().unwrap();
-        assert_eq!(slot.complete(), Err(IrqError::NotFound));
-        assert!(enabled(43));
-        // A fresh claim of the same source still has an independent owner.
-        slot.try_store(claim(43)).unwrap();
+        // A real device claim in a different issuing slot still cannot
+        // authorize completion through the platform's unique slot array.
+        assert!(!hv::valid_guest_external_claim(&held));
+        let (held, error) =
+            hv::complete_guest_external_claim(held, &mut || panic!("foreign completion"))
+                .unwrap_err()
+                .into_parts();
+        assert_eq!(error, IrqError::InvalidIrq);
         assert!(!enabled(43));
-        slot.complete().unwrap();
+        slot.complete_claim(held, RiscvExternalIrqClaim::complete)
+            .unwrap();
         assert!(enabled(43));
-        hv::deactivate_guest_external_source(domain, 43).unwrap();
+        let fresh = slot.issue_claim(id, claim(43)).ok().unwrap();
+        assert!(!enabled(43));
+        slot.complete_claim(fresh, RiscvExternalIrqClaim::complete)
+            .unwrap();
+        assert!(enabled(43));
+        slot.release(&mut binding).unwrap();
+        pair[0].mask().unwrap();
         // The sink rejects 44. Dispatch must finish it locally and leave no
         // completion for a guest that did not accept the claim.
         inject(44);
@@ -280,24 +307,20 @@ pub fn run() {
         );
         assert_eq!(REJECTED.load(Ordering::Relaxed), 1);
         assert!(enabled(44));
-        assert_eq!(
-            hv::complete_guest_external_source(44),
-            Err(IrqError::NotFound)
-        );
-        // Stop can retire a source after IMSIC claim but before ingress
-        // detaches it. It must not be reclassified as a host interrupt.
+        assert!(guest::is_empty(), "rejected claim remained with the sink");
+        // Stop can retire after the IMSIC claim and before ingress detaches it.
         inject(44);
-        let mut late = receive(44);
-        hv::deactivate_guest_external_source(domain, 44).unwrap();
-        late.defer_riscv_external_completion()
-            .expect("retirement lost guest ownership of an in-flight MSI")
-            .complete()
-            .unwrap();
+        let late = detach(44, || pair[1].mask().unwrap());
+        pair[1].synchronize().unwrap();
+        assert_eq!(pair[1].release(), Err(IrqError::Busy));
+        assert!(late.complete().is_ok());
         assert!(!enabled(44));
     }
+    guest::close(pair);
     let irq = IrqId::new(domain, HwIrq(SOURCE));
     somehal::irq::irq_set_enable(irq, false).unwrap();
-    activate(SOURCE, 1).expect("masking an unclaimed APLIC line must leave it available");
+    let mut assigned =
+        activate(SOURCE, 1).expect("masking an unclaimed APLIC line must leave it available");
     assert_eq!(
         somehal::irq::irq_set_enable(irq, false),
         Err(IrqError::Busy)
@@ -311,22 +334,21 @@ pub fn run() {
     assert!(!enabled(SOURCE), "enable bypassed a deferred completion");
     // An edge latched while masked must be delivered immediately on unmask.
     inject(SOURCE);
-    hv::complete_guest_external_source(SOURCE).unwrap();
+    guest::complete(&assigned[0]);
     wait(2);
     assert!(!enabled(SOURCE));
-    hv::complete_guest_external_source(SOURCE).unwrap();
-    assert!(
-        hv::complete_guest_external_source(SOURCE) == Err(IrqError::NotFound),
-        "completion consumed twice"
-    );
+    guest::complete(&assigned[0]);
+    assert!(guest::is_empty(), "completion consumed twice");
     assert!(enabled(SOURCE));
     // A late EOI consumes its claim but cannot revive a retired source.
     inject(SOURCE);
     wait(3);
-    hv::deactivate_guest_external_source(domain, SOURCE).unwrap();
-    hv::complete_guest_external_source(SOURCE).unwrap();
+    assigned[0].mask().unwrap();
+    guest::complete(&assigned[0]);
     assert!(!enabled(SOURCE), "old EOI undid source retirement");
     assert_eq!(somehal::irq::irq_set_enable(irq, true), Err(IrqError::Busy));
-    assert_eq!(activate(SOURCE, 1), Err(IrqError::Busy));
+    guest::close(assigned);
+    assert_eq!(host::request_irq(irq, request()), Err(IrqError::Busy));
+    assert_eq!(activate(SOURCE, 1).err(), Some(IrqError::Busy));
     std::println!("APLIC_DEFERRED_STATE_OK");
 }

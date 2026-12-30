@@ -1,13 +1,14 @@
 //! Host synchronization for the IRQ registry and cross-CPU transport tests.
 
-#[cfg(feature = "ipi")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use ax_sync::context::{
-    CONTEXT_IRQSAVE, CONTEXT_PREEMPT_IRQSAVE, ContextOps, ContextState, HardIrqOps, IrqReturnOps,
+use ax_sync::{
+    context::{
+        CONTEXT_IRQSAVE, CONTEXT_PREEMPT_IRQSAVE, ContextOps, ContextState, HardIrqOps,
+        IrqReturnOps,
+    },
+    spin::{SpinOps, SpinRequest, SpinState, SpinStorage},
 };
-#[cfg(feature = "ipi")]
-use ax_sync::spin::{SpinOps, SpinRequest, SpinState, SpinStorage};
 
 std::thread_local! {
     pub(crate) static IRQS_ENABLED: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
@@ -55,7 +56,6 @@ unsafe impl HardIrqOps for TestSyncOps {
 // SAFETY: the atomic grants exclusive access with Acquire/Release ordering.
 // There is no kernel scheduling state. The IRQ-save wrapper owns IRQ masking
 // and outlives the lock acquisition. No token retains the address of storage.
-#[cfg(feature = "ipi")]
 #[ax_sync::impl_extern_trait]
 unsafe impl SpinOps for TestSyncOps {
     fn init(_storage: &mut SpinStorage) {}
@@ -91,7 +91,6 @@ unsafe impl SpinOps for TestSyncOps {
     fn destroy(_storage: &mut SpinStorage) {}
 }
 
-#[cfg(feature = "ipi")]
 fn spin_word(storage: &SpinStorage) -> &AtomicBool {
     // SAFETY: the binding always uses the const-ready atomic representation.
     unsafe { storage.native() }

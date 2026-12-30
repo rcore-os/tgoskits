@@ -25,7 +25,7 @@ impl Riscv64Arch {
         _fw_cfg_payload: std::sync::Arc<axdevice::FwCfgPayloadSlot>,
         vcpu_mappings: &[(usize, Option<usize>, usize)],
     ) -> AxVmResult<AxVMResources> {
-        let device_plan = plan_devices(config)?;
+        let device_plan = plan_devices(config, vcpu_mappings)?;
         let levels = guest_page_table_levels(vcpu_mappings)?;
         let page_table = npt::NestedPageTable::new(levels)?;
         AxVMResources::from_page_table(page_table, device_plan, |root_paddr| {
@@ -112,26 +112,33 @@ fn guest_vector_profile(
     )
 }
 
-fn plan_devices(config: &AxVMConfig) -> AxVmResult<RiscvVmPlan> {
+fn plan_devices(
+    config: &AxVMConfig,
+    placements: &[(usize, Option<usize>, usize)],
+) -> AxVmResult<RiscvVmPlan> {
     let profile = config
         .plic_profile()
         .ok_or_else(|| AxVmError::invalid_config("RISC-V machine profile has no PLIC"))?;
-    let placements = config.phys_cpu_ls.get_vcpu_affinities_pcpu_ids();
-    let (_, affinity, _) = placements
+    // The boot vCPU's resolved affinity already intersects the enabled host
+    // CPU set. Its guest-visible hart ID need not name a host CPU.
+    let physical_target_cpu = placements
         .first()
-        .ok_or_else(|| AxVmError::invalid_config("a RISC-V VM must contain at least one vCPU"))?;
-    let physical_target_cpu = if config.pass_through_irqs().is_empty() {
-        0
+        .and_then(|(_, affinity, _)| *affinity)
+        .filter(|mask| *mask != 0)
+        .map(|mask| mask.trailing_zeros() as usize)
+        .ok_or_else(|| AxVmError::invalid_config("missing RISC-V boot vCPU placement"))?;
+    use ax_irq::riscv64_hv::GuestIrqUse;
+
+    // Only an interrupt input with no guest access to physical I/O may
+    // be borrowed again. Shutdown alone cannot establish DMA retirement.
+    let usage = if config.pass_through_devices().is_empty()
+        && config.pass_through_addresses().is_empty()
+        && config.pass_through_ports().is_empty()
+        && !config.uses_passthrough_address_space()
+    {
+        GuestIrqUse::InterruptOnly
     } else {
-        // The hart ID is guest-visible. Use the same host mask as vCPU startup.
-        let available = crate::percpu::enabled_cpu_mask();
-        let targets = affinity.unwrap_or(available) & available;
-        if targets == 0 {
-            return Err(AxVmError::invalid_config(
-                "RISC-V physical IRQ affinity has no enabled virtualization CPU",
-            ));
-        }
-        targets.trailing_zeros() as usize
+        GuestIrqUse::AssignedDevice
     };
     let controller_id = DeviceNodeId::new("plic")?;
     let controller = DeviceNodeSpec::host_replacement(
@@ -143,6 +150,7 @@ fn plan_devices(config: &AxVMConfig) -> AxVmResult<RiscvVmPlan> {
             profile.length,
             config.pass_through_irqs(),
             physical_target_cpu,
+            usage,
         )?,
     )
     .with_firmware_binding(DeviceFirmwareBinding::FdtNode(profile.node_path.clone()));

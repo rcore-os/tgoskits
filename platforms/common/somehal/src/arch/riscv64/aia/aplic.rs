@@ -1,6 +1,5 @@
 use alloc::format;
 use core::{
-    num::NonZeroU32,
     ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -17,7 +16,7 @@ use riscv_aia_driver::{Aplic, AplicSource};
 
 use super::imsic;
 use crate::{
-    arch::irq::{ExternalIrqBackend, external_backend, install_backend},
+    arch::irq::{ExternalIrqBackend, install_backend},
     common::ioremap,
     irq::{HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId},
     riscv_aia::{AplicMsiRoutes, AplicState},
@@ -34,18 +33,6 @@ module_driver!(
         on_probe: probe_aplic
     }],
 );
-
-pub(in crate::arch) fn irq_set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
-    let intc = crate::irq::intc_by_domain(irq.domain)?;
-    let mut intc = intc.lock().map_err(|_| IrqError::Controller)?;
-    let aplic = intc.typed_mut::<RiscvAplic>().ok_or(IrqError::Controller)?;
-    let controller = aplic.0;
-    let source = controller.routes.checked_source(irq.hwirq)?;
-    controller
-        .state
-        .lock_irqsave()
-        .set_host_affinity(&controller.routes, source, affinity)
-}
 
 fn probe_aplic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let (info, dev) = probe.into_parts();
@@ -100,9 +87,10 @@ fn probe_aplic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         registers.reset_msi().map_err(|err| {
             OnProbeError::other(format!("failed to select APLIC MSI mode: {err}"))
         })?;
-        let domain = crate::irq::alloc_irq_domain(
+        let domain = crate::irq::register_root(
             dev.descriptor.device_id(),
             crate::irq::IrqDomainKind::RiscvAplic,
+            None,
         )
         .map_err(|err| OnProbeError::other(format!("failed to register APLIC domain: {err:?}")))?;
         let routes = AplicMsiRoutes::new(domain, sources, &imsic.topology);
@@ -150,9 +138,15 @@ pub(in crate::arch) struct AplicController {
     warned_unrouted_identity: AtomicBool,
 }
 
-pub(in crate::arch) struct AplicClaim {
+pub(crate) struct AplicClaim {
     controller: &'static AplicController,
     source: AplicSource,
+    completion: Option<Completion>,
+}
+
+enum Completion {
+    Host,
+    Deferred,
 }
 
 impl AplicClaim {
@@ -160,16 +154,46 @@ impl AplicClaim {
         self.controller.routes.irq_id(self.source)
     }
 
-    pub(in crate::arch) fn defer(&self) -> Option<NonZeroU32> {
-        self.controller
+    pub(in crate::arch) fn defer(&mut self) -> bool {
+        if matches!(self.completion, Some(Completion::Deferred)) {
+            return true;
+        }
+        if !self
+            .controller
             .state
             .lock_irqsave()
             .defer_guest(self.source)
-            .then(|| NonZeroU32::new(self.source.get()).expect("nonzero APLIC source"))
+        {
+            return false;
+        }
+        self.completion = Some(Completion::Deferred);
+        true
     }
 
-    pub(in crate::arch) fn complete(self) {
-        self.controller.state.lock_irqsave().complete(self.source);
+    pub(in crate::arch) fn try_complete(mut self) -> Result<(), Self> {
+        if self.finish() { Ok(()) } else { Err(self) }
+    }
+
+    fn finish(&mut self) -> bool {
+        let Some(kind) = self.completion.as_ref() else {
+            return true;
+        };
+        let mut state = self.controller.state.lock_irqsave();
+        match kind {
+            Completion::Host => state.complete(self.source),
+            Completion::Deferred if !state.finish_guest(self.source) => return false,
+            Completion::Deferred => {}
+        }
+        self.completion = None;
+        true
+    }
+}
+
+impl Drop for AplicClaim {
+    fn drop(&mut self) {
+        if !self.finish() {
+            error!("failed to finish rejected APLIC claim {:?}", self.id());
+        }
     }
 }
 
@@ -178,16 +202,16 @@ impl AplicController {
         self.routes.domain
     }
 
-    pub(in crate::arch) fn validate_hwirq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
-        self.routes.checked_source(hwirq).map(|_| ())
-    }
-
-    pub(in crate::arch) fn init_current_imsic(&self, cpu_idx: usize) -> bool {
+    pub(in crate::arch) fn init_current_imsic(
+        &self,
+        cpu_idx: usize,
+        role: crate::irq::CpuBootRole,
+    ) -> bool {
         if self.routes.topology.target_by_cpu.get(cpu_idx).is_none() {
             return false;
         }
         imsic::init_current(self.routes.topology.num_ids, self.routes.usable_sources);
-        if cpu_idx == 0 {
+        if role == crate::irq::CpuBootRole::Primary {
             // S-level domains do not implement SMSICFGADDR/H. Firmware owns
             // the MSI address setup, and the selected boot hart opens delivery.
             self.state.lock_irqsave().open_delivery();
@@ -204,6 +228,7 @@ impl AplicController {
             return Some(AplicClaim {
                 controller: self,
                 source,
+                completion: Some(Completion::Host),
             });
         }
         if !self.warned_unrouted_identity.swap(true, Ordering::Relaxed) {
@@ -216,69 +241,51 @@ impl AplicController {
     }
 }
 
-fn guest_controller() -> Result<&'static AplicController, IrqError> {
-    match external_backend() {
-        Some(ExternalIrqBackend::AplicImsic(controller)) => Ok(*controller),
-        _ => Err(IrqError::Unsupported),
+pub(in crate::arch) struct RiscvAplic(&'static AplicController);
+
+impl RiscvAplic {
+    pub(in crate::arch) fn check_guest(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        let source = self.0.routes.checked_source(hwirq)?;
+        self.0.state.lock_irqsave().check_guest(source)
+    }
+
+    pub(in crate::arch) fn reserve_guest<T>(
+        &mut self,
+        hwirq: HwIrq,
+        bind: impl FnOnce() -> Result<T, IrqError>,
+    ) -> Result<T, IrqError> {
+        let source = self.0.routes.checked_source(hwirq)?;
+        self.0.state.lock_irqsave().reserve_guest(source, bind)
+    }
+
+    pub(in crate::arch) fn release_guest(
+        &mut self,
+        hwirq: HwIrq,
+        unbind: impl FnOnce() -> Result<(), IrqError>,
+    ) -> Result<(), IrqError> {
+        let source = self.0.routes.checked_source(hwirq)?;
+        self.0.state.lock_irqsave().release_guest(source, unbind)
+    }
+
+    pub(in crate::arch) fn mask_guest(&mut self, hwirq: HwIrq) -> Result<(), IrqError> {
+        let source = self.0.routes.checked_source(hwirq)?;
+        self.0.state.lock_irqsave().retire_guest(source)
+    }
+
+    pub(in crate::arch) fn activate_guest(
+        &mut self,
+        routes: &[rdif_intc::IrqTranslation],
+        cpu: crate::irq::CpuId,
+        usage: rdif_intc::GuestIrqUse,
+    ) -> Result<(), IrqError> {
+        if usage != rdif_intc::GuestIrqUse::AssignedDevice {
+            // Software cannot withdraw an outstanding IMSIC message for reuse.
+            return Err(IrqError::Unsupported);
+        }
+        let plan = self.0.routes.plan_guest(routes, cpu.0)?;
+        self.0.state.lock_irqsave().activate_guest(&plan)
     }
 }
-
-pub(in crate::arch) fn claim_host_line(hwirq: HwIrq) -> Result<(), IrqError> {
-    let controller = guest_controller()?;
-    let source = controller.routes.checked_source(hwirq)?;
-    controller.state.lock_irqsave().claim_host(source)
-}
-
-pub(in crate::arch) fn release_host_line(hwirq: HwIrq) {
-    let controller = guest_controller().expect("host APLIC reservation has a controller");
-    let source = controller
-        .routes
-        .checked_source(hwirq)
-        .expect("reserved host APLIC source");
-    controller.state.lock_irqsave().release_host(source);
-}
-
-pub(in crate::arch) fn activate_guest_sources(
-    sources: &[(u32, Option<Trigger>)],
-    target_cpu: usize,
-) -> Result<(), IrqError> {
-    let controller = guest_controller()?;
-    if controller
-        .routes
-        .topology
-        .target_by_cpu
-        .get(target_cpu)
-        .is_none()
-    {
-        return Err(IrqError::InvalidCpu);
-    }
-    let local_boot_cpu_ready = target_cpu == 0
-        && crate::cpu::current_cpu_idx() == Some(0)
-        && riscv::register::sie::read().sext();
-    if !local_boot_cpu_ready && !crate::setup::kernel().irq_cpu_online(target_cpu) {
-        return Err(IrqError::CpuOffline);
-    }
-    let plan = controller.routes.plan_guest(sources, target_cpu)?;
-    controller.state.lock_irqsave().activate_guest(&plan)
-}
-
-pub(in crate::arch) fn finish_deferred(source: NonZeroU32) -> bool {
-    let Ok(controller) = guest_controller() else {
-        return false;
-    };
-    let Ok(source) = controller.routes.checked_source(HwIrq(source.get())) else {
-        return false;
-    };
-    controller.state.lock_irqsave().finish_guest(source)
-}
-
-pub(in crate::arch) fn retire_guest_source(source: NonZeroU32) -> Result<(), IrqError> {
-    let controller = guest_controller()?;
-    let source = controller.routes.checked_source(HwIrq(source.get()))?;
-    controller.state.lock_irqsave().retire_guest(source)
-}
-
-struct RiscvAplic(&'static AplicController);
 
 impl DriverGeneric for RiscvAplic {
     fn name(&self) -> &str {
@@ -287,6 +294,33 @@ impl DriverGeneric for RiscvAplic {
 }
 
 impl Interface for RiscvAplic {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        self.0.routes.checked_source(hwirq).map(|_| ())
+    }
+
+    fn reachable_cpus(&self, hwirq: HwIrq) -> Result<rdif_intc::CpuMask, IrqError> {
+        self.0
+            .state
+            .lock_irqsave()
+            .reachable_cpus(&self.0.routes, hwirq)
+    }
+
+    fn global_state(&self, hwirq: HwIrq) -> Result<rdif_intc::IrqLineState, IrqError> {
+        let source = self.0.routes.checked_source(hwirq)?;
+        let state = self.0.state.lock_irqsave();
+        state.check_host(source)?;
+        Ok(state.snapshot(source))
+    }
+
+    fn set_affinity(&mut self, hwirq: HwIrq, affinity: IrqAffinity) -> Result<(), IrqError> {
+        let controller = self.0;
+        let source = controller.routes.checked_source(hwirq)?;
+        controller
+            .state
+            .lock_irqsave()
+            .set_affinity(&controller.routes, source, affinity)
+    }
+
     fn translate_fdt(
         &self,
         irq_prop: &[u32],
@@ -295,7 +329,7 @@ impl Interface for RiscvAplic {
             return Err(IrqError::InvalidIrq);
         };
         let hwirq = HwIrq(*source);
-        self.0.validate_hwirq(hwirq)?;
+        self.validate_irq(hwirq)?;
         let trigger = match flags {
             1 => Trigger::EdgeRising,
             2 => Trigger::EdgeFailling,
@@ -314,7 +348,7 @@ impl Interface for RiscvAplic {
         self.0
             .state
             .lock_irqsave()
-            .configure_host(&self.0.routes, source, translation.trigger)
+            .configure(&self.0.routes, source, translation.trigger)
     }
 
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
@@ -325,11 +359,11 @@ impl Interface for RiscvAplic {
         }
         // Intc serializes control operations across both lock acquisitions.
         // Completion cannot change the configuration or source lifecycle.
-        let Some(cpu) = controller
-            .state
-            .lock_irqsave()
-            .enable_host_target_cpu(source)?
-        else {
+        let Some(cpu) = ({
+            let state = controller.state.lock_irqsave();
+            state.check_host(source)?;
+            state.enable_target_cpu(source)
+        }) else {
             return Ok(());
         };
         let local_boot_cpu_ready = cpu == 0
@@ -341,6 +375,6 @@ impl Interface for RiscvAplic {
         controller
             .state
             .lock_irqsave()
-            .enable_host(&controller.routes, source)
+            .enable(&controller.routes, source)
     }
 }
