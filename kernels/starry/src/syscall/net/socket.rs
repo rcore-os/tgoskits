@@ -112,7 +112,7 @@ pub fn sys_socket(
             if proto == NETLINK_KOBJECT_UEVENT && ty != SOCK_RAW {
                 return Err(StarryError::from(Errno::ESOCKTNOSUPPORT));
             }
-            let socket = NetlinkSocket::new(proto, ty);
+            let socket = NetlinkSocket::new(network, proto, ty);
             if raw_ty & O_NONBLOCK != 0 {
                 socket.set_nonblocking(true)?;
             }

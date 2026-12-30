@@ -29,7 +29,6 @@ use core::{
     mem::size_of,
     net::{IpAddr, Ipv4Addr},
     sync::atomic::{AtomicBool, Ordering},
-    task::Poll,
 };
 
 use ax_net_runtime::{
@@ -38,6 +37,7 @@ use ax_net_runtime::{
 };
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
+use event_listener::Event;
 use linux_raw_sys::{
     general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     net::AF_NETLINK,
@@ -54,7 +54,7 @@ use crate::{
     sync::Mutex,
     task::{
         current_user_task,
-        future::{block_on_user, poll_io, poll_shared},
+        future::{block_on_user, poll_io},
     },
 };
 
@@ -337,7 +337,7 @@ pub struct NetlinkSocket {
     non_blocking: AtomicBool,
     poll_rx: PollSet,
     state: Mutex<NetlinkState>,
-    space_available: PollSet,
+    space_available: Event,
 }
 
 #[derive(Clone)]
@@ -371,8 +371,8 @@ impl Drop for NetlinkSocket {
                 }
             }
         }
-        // SAFETY: the port is unpublished before senders repeat lookup.
-        unsafe { self.space_available.wake_all(IoEvents::OUT) };
+        // Unpublish the port before blocked senders repeat lookup.
+        self.space_available.notify(usize::MAX);
     }
 }
 
@@ -388,12 +388,12 @@ impl NetlinkSocket {
         &self.network
     }
 
-    pub fn new(protocol: u32, socket_type: u32) -> Arc<Self> {
+    pub(crate) fn new(network: NetNamespaceView, protocol: u32, socket_type: u32) -> Arc<Self> {
         Arc::new_cyclic(|owner| Self {
             owner: owner.clone(),
             inode: allocate_socket_inode(),
             protocol,
-            network: NetNamespaceView::current(),
+            network,
             socket_type,
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
@@ -402,7 +402,7 @@ impl NetlinkSocket {
                 receive_buffer_size: DEFAULT_SOCKET_BUFFER,
                 ..Default::default()
             }),
-            space_available: PollSet::new(),
+            space_available: Event::new(),
         })
     }
 
@@ -513,8 +513,6 @@ impl NetlinkSocket {
 
     pub fn set_receive_buffer_size(&self, bytes: usize) {
         self.state.lock().receive_buffer_size = bytes;
-        // SAFETY: the new limit is visible and no queue lock is held.
-        unsafe { self.space_available.wake(IoEvents::OUT) };
     }
 
     pub fn passcred(&self) -> bool {
@@ -777,9 +775,10 @@ impl NetlinkSocket {
         let copied = dst.write(&msg.payload);
         if !peek {
             self.state.lock().queued_bytes -= msg.charge();
-            // SAFETY: the budget change is visible to all waiting senders.
-            unsafe { self.space_available.wake(IoEvents::OUT) };
         }
+        // netlink_rcv_wake runs on receive, including PEEK. A changed
+        // SO_RCVBUF can let senders proceed even when no record was consumed.
+        self.space_available.notify(usize::MAX);
         let copied = copied?;
         Ok(NetlinkRead {
             len: if truncate { full } else { copied },
@@ -861,9 +860,8 @@ impl NetlinkSocket {
             port,
             credentials: Some(Socket::current_unix_credentials()),
         };
-        let table = self.network.netlink();
         if groups != 0 {
-            let recipients = table.lock().subscribers();
+            let recipients = self.network.netlink().lock().subscribers();
             for socket in recipients {
                 if socket.protocol != self.protocol {
                     continue;
@@ -880,40 +878,47 @@ impl NetlinkSocket {
             }
         }
         if destination.nl_pid != 0 {
-            // netlink_unicast repeats port lookup after a blocked enqueue.
-            // A waiter must neither keep the receiver alive nor target a stale binding.
-            let find_peer = || {
-                table
-                    .lock()
-                    .ports
-                    .get(&(self.protocol, destination.nl_pid))
-                    .and_then(Weak::upgrade)
-            };
-            let nonblocking = dontwait || self.nonblocking();
-            let wait = poll_shared(
-                || {
-                    let Some(receiver) = find_peer() else {
-                        return Poll::Ready(Err(StarryError::from(Errno::ECONNREFUSED)));
-                    };
-                    if receiver.enqueue(&datagram, false) {
-                        Poll::Ready(Ok(()))
-                    } else if nonblocking {
-                        Poll::Ready(Err(StarryError::WouldBlock))
-                    } else {
-                        Poll::Pending
-                    }
-                },
-                |registrar| {
-                    if let Some(receiver) = find_peer() {
-                        // SAFETY: the registrar owns the registration until
-                        // completion or interruption. poll_shared rechecks after registration.
-                        unsafe { registrar.register(&receiver.space_available, IoEvents::OUT) };
-                    }
-                },
+            let send = self.unicast(
+                destination.nl_pid,
+                &datagram,
+                dontwait || self.nonblocking(),
             );
-            block_on_user(&task, wait).into_result()??;
+            block_on_user(&task, send).into_result()??;
         }
         Ok(copied)
+    }
+
+    async fn unicast(
+        &self,
+        port: u32,
+        datagram: &NetlinkDatagram,
+        nonblocking: bool,
+    ) -> StarryResult<()> {
+        let table = self.network.netlink();
+        loop {
+            let receiver = table
+                .lock()
+                .ports
+                .get(&(self.protocol, port))
+                .and_then(Weak::upgrade)
+                .ok_or(Errno::ECONNREFUSED)?;
+            if receiver.enqueue(datagram, false) {
+                return Ok(());
+            }
+            if nonblocking {
+                return Err(StarryError::WouldBlock);
+            }
+
+            // As in netlink_attachskb, register and recheck on the same
+            // receiver. An owned listener survives close without keeping
+            // the socket alive. After wakeup the port may have a new owner.
+            let space = receiver.space_available.listen();
+            if receiver.enqueue(datagram, false) {
+                return Ok(());
+            }
+            drop(receiver);
+            space.await;
+        }
     }
 
     /// Flag-aware receive used by `recvmsg`/`recvfrom`. Honors MSG_PEEK (do not
@@ -1684,4 +1689,90 @@ unsafe fn as_bytes<T>(value: &T) -> &[u8] {
 fn pad_to_align4(out: &mut Vec<u8>) {
     let aligned = (out.len() + 3) & !3;
     out.resize(aligned, 0);
+}
+
+#[cfg(all(test, axtest))]
+mod tests {
+    use alloc::{sync::Arc, task::Wake};
+    use core::{
+        pin::pin,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll, Waker},
+    };
+
+    use linux_raw_sys::{
+        net::{AF_NETLINK, SOCK_RAW},
+        netlink::{NETLINK_KOBJECT_UEVENT, sockaddr_nl},
+    };
+
+    use super::{NetlinkDatagram, NetlinkSocket};
+    use crate::{
+        namespace::{NetNamespace, NetNamespaceView},
+        sync::RawSpinLock,
+    };
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[axtest::axtest]
+    fn blocked_unicast_tracks_port_reuse_and_receive_wakeups() {
+        let network = NetNamespaceView::new(Arc::new(RawSpinLock::new(NetNamespace::new_root())));
+        let socket = || NetlinkSocket::new(network.clone(), NETLINK_KOBJECT_UEVENT, SOCK_RAW);
+        let sender = socket();
+        let record = |value| NetlinkDatagram {
+            payload: Arc::from([value]),
+            port: 7,
+            groups: 0,
+            credentials: None,
+        };
+        let full_receiver = |value| {
+            let rx = socket();
+            rx.bind(sockaddr_nl {
+                nl_family: AF_NETLINK as _,
+                nl_pad: 0,
+                nl_pid: 42,
+                nl_groups: 0,
+            })
+            .unwrap();
+            rx.set_receive_buffer_size(1);
+            assert!(rx.enqueue(&record(value), false));
+            rx
+        };
+
+        let original = full_receiver(1);
+        let wake = Arc::new(WakeFlag::default());
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        let message = record(3);
+        let mut send = pin!(sender.unicast(42, &message, false));
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        drop(original);
+        assert!(wake.0.swap(false, Ordering::AcqRel));
+
+        // Choose the precise ordering that user tasks cannot guarantee:
+        // replace the port and fill it before the sender runs again.
+        let replacement = full_receiver(2);
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        replacement.set_receive_buffer_size(4096);
+        assert!(!wake.0.load(Ordering::Acquire));
+        let mut data = [0; 1];
+        replacement
+            .read_one(&mut &mut data[..], true, false)
+            .unwrap();
+        assert_eq!(data, [2]);
+        assert!(wake.0.load(Ordering::Acquire));
+        assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        for expected in [2, 3] {
+            replacement
+                .read_one(&mut &mut data[..], false, false)
+                .unwrap();
+            assert_eq!(data, [expected]);
+        }
+    }
 }

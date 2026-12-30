@@ -35,7 +35,7 @@ Starry 按 Linux v7.4 的 [rtnl_dellink](https://github.com/torvalds/linux/blob/
 
 每个网络命名空间按协议和端口号登记套接字。显式绑定和首次发送共用这张表。自动绑定先尝试进程号，冲突时按 [netlink_autobind](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L798-L842) 在小于 −4096 的负数区间选取起点。只加入组不会分配端口。组播排除发送者和单播目标，目标为零时也排除尚未绑定的订阅者。可对照 [do_one_broadcast](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L1440-L1462)。
 
-用户向用户发送设备事件时，接收队列按报文长度和队列项占用计费。空队列可接收一条超过接收额度的报文。后续空间不足时，非阻塞发送返回 `EAGAIN`，阻塞发送等待可用空间。按 [netlink_unicast](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L1351-L1393) 的流程，发送者每次唤醒后都重新查询目的端口。接收者已关闭且端口未重新绑定时返回 `ECONNREFUSED`。这里只对齐可观察的队列行为，Starry 的报文开销与 Linux 的 `skb->truesize` 不同。组播和内核回复使用尽力投递，未实现拥塞通知和分段续传。
+用户向用户发送设备事件时，接收队列按报文长度和队列项占用计费。空队列可接收一条超过接收额度的报文。后续空间不足时，非阻塞发送返回 `EAGAIN`，阻塞发送等待可用空间。按 [netlink_unicast](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L1351-L1393) 的流程，发送者每次唤醒后都重新查询目的端口。接收者已关闭且端口未重新绑定时返回 `ECONNREFUSED`。单独上调 `SO_RCVBUF` 不通知等待者。[接收操作](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L2005-L2019)会通知等待者，`MSG_PEEK` 触发复查但保留原报文和额度。这里只对齐可观察的队列行为，Starry 的报文开销与 Linux 的 `skb->truesize` 不同。组播和内核回复使用尽力投递，未实现拥塞通知和分段续传。
 
 ## 2. 独立运行的主机
 
