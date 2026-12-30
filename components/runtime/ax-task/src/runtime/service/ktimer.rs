@@ -143,7 +143,7 @@ fn service_current_ktimer_pass(owner: CpuId) -> Result<KtimerServicePass, TaskEr
                 event.thread().map_or(0, ThreadId::as_u64) as usize,
             ),
         };
-        let (wake, update) = {
+        let wake = {
             let mut irq = RuntimeIrqGuard::enter();
             // Once an expiration leaves the deadline base, this worker owns
             // its only completion token. Losing the pinned CPU or returning a
@@ -154,15 +154,16 @@ fn service_current_ktimer_pass(owner: CpuId) -> Result<KtimerServicePass, TaskEr
             if cpu.owner() != owner {
                 task_runtime::fatal_invariant(0x4b54_0033, cpu.owner().as_u32() as usize);
             }
-            system
+            let (wake, update) = system
                 .complete_task_timer_execution(cpu.as_mut(), event, handle.as_ref())
                 .unwrap_or_else(|_| {
                     task_runtime::fatal_invariant(0x4b54_0034, owner.as_u32() as usize)
-                })
+                });
+            if let Some(update) = update {
+                task_runtime::publish_scheduler_deadline(update);
+            }
+            wake
         };
-        if let Some(update) = update {
-            task_runtime::publish_scheduler_deadline(update);
-        }
         if let Some(wake) = wake {
             #[cfg(feature = "fault-injection")]
             let paused = crate::diagnostics::park_wake_race::before_soft_deadline_publish(
@@ -188,15 +189,16 @@ fn service_current_ktimer_pass(owner: CpuId) -> Result<KtimerServicePass, TaskEr
             if cpu.owner() != owner {
                 task_runtime::fatal_invariant(0x4b54_0036, cpu.owner().as_u32() as usize);
             }
-            system
+            let completion = system
                 .complete_kernel_timer_execution(cpu.as_mut(), timer, action)
                 .unwrap_or_else(|_| {
                     task_runtime::fatal_invariant(0x4b54_0037, owner.as_u32() as usize)
-                })
+                });
+            if let Some(update) = completion.update() {
+                task_runtime::publish_scheduler_deadline(update);
+            }
+            completion
         };
-        if let Some(update) = completion.update() {
-            task_runtime::publish_scheduler_deadline(update);
-        }
         drop(completion.take_completed());
     }
     Ok(KtimerServicePass {

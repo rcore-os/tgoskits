@@ -20,14 +20,14 @@ use crate::{
     },
 };
 
-enum KernelTimerRegistrationResult {
-    Registered(KernelTimerHandle, Option<SchedulerDeadlineUpdate>),
-    Rejected(TaskError, KernelTimerEntry),
-}
-
-struct KernelTimerCancellationResult {
-    outcome: Result<KernelTimerCancelOutcome, TaskError>,
-    removed: Option<KernelTimerEntry>,
+// A deadline generation belongs to one CPU. Keep the exact guard that
+// selected the owner until its comparator has consumed the update. Releasing
+// the base lock alone is fine; restoring IRQs here would allow migration.
+fn commit_timer_update(irq: RuntimeIrqGuard, update: Option<SchedulerDeadlineUpdate>) {
+    if let Some(update) = update {
+        task_runtime::publish_scheduler_deadline(update);
+    }
+    drop(irq);
 }
 
 /// Registers a task-context callback on the calling CPU's monotonic clock base.
@@ -97,8 +97,8 @@ pub fn arm_hard_kernel_timer(
     deadline: MonotonicDeadline,
 ) -> Result<(), TaskError> {
     validate_task_context()?;
+    let mut irq = RuntimeIrqGuard::enter();
     let update = {
-        let mut irq = RuntimeIrqGuard::enter();
         let cpu = runtime_current_cpu_mut(&mut irq)?;
         if cpu.owner() != handle.owner() {
             return Err(TaskError::CpuOwnerMismatch {
@@ -131,9 +131,7 @@ pub fn arm_hard_kernel_timer(
             }
         }
     };
-    if let Some(update) = update {
-        task_runtime::publish_scheduler_deadline(update);
-    }
+    commit_timer_update(irq, update);
     Ok(())
 }
 
@@ -144,8 +142,8 @@ pub fn arm_hard_kernel_timer(
 /// transaction; this operation never writes another CPU's comparator.
 pub fn disarm_hard_kernel_timer(handle: HardKernelTimerHandle) -> Result<(), TaskError> {
     validate_task_context()?;
+    let mut irq = RuntimeIrqGuard::enter();
     let update = {
-        let mut irq = RuntimeIrqGuard::enter();
         let current = runtime_current_cpu_mut(&mut irq)?;
         let system = runtime_task_system()?;
         let remote = system
@@ -178,43 +176,50 @@ pub fn disarm_hard_kernel_timer(handle: HardKernelTimerHandle) -> Result<(), Tas
             }
         }
     };
-    if let Some(update) = update {
-        task_runtime::publish_scheduler_deadline(update);
-    }
+    commit_timer_update(irq, update);
     Ok(())
 }
 
 fn register_kernel_timer_entry(entry: KernelTimerEntry) -> Result<KernelTimerHandle, TaskError> {
+    let mut irq = RuntimeIrqGuard::enter();
     let result = {
-        let mut irq = RuntimeIrqGuard::enter();
         let cpu = runtime_current_cpu_mut(&mut irq)?;
         let owner = cpu.owner();
-        let mut deadline_base = cpu
+        let mut base = cpu
             .remote()
             .lock_deadline_activity(DeadlineBaseGuardSource::Registration);
-        let non_timer = deadline_base.non_timer;
-        let inserted = deadline_base.kernel_timers.insert(owner, entry);
-        match inserted {
+        let non_timer = base.non_timer;
+        match base.kernel_timers.insert(owner, entry) {
             Ok(handle) => {
                 match CpuLocal::update_scheduler_deadline_registration_publication_if_changed(
-                    &mut deadline_base,
-                    non_timer,
+                    &mut base, non_timer,
                 ) {
-                    Ok(update) => KernelTimerRegistrationResult::Registered(handle, update),
+                    Ok(update) => Ok((handle, update)),
                     Err(error) => {
-                        let removed = deadline_base
+                        let removed = base
                             .kernel_timers
                             .cancel(handle)
                             .1
                             .expect("failed timer publication must roll back its new entry");
-                        KernelTimerRegistrationResult::Rejected(error, removed)
+                        Err((error, removed))
                     }
                 }
             }
-            Err(entry) => KernelTimerRegistrationResult::Rejected(TaskError::TimerCapacity, entry),
+            Err(entry) => Err((TaskError::TimerCapacity, entry)),
         }
     };
-    finish_kernel_timer_registration(result)
+    match result {
+        Ok((handle, update)) => {
+            commit_timer_update(irq, update);
+            Ok(handle)
+        }
+        Err((error, entry)) => {
+            // A rejected callback may own arbitrary task-context destructors.
+            drop(irq);
+            drop(entry);
+            Err(error)
+        }
+    }
 }
 
 /// Cancels a registration without waiting for a callback already claimed.
@@ -230,7 +235,7 @@ pub fn cancel_kernel_timer(
 ) -> Result<KernelTimerCancelOutcome, TaskError> {
     validate_task_context()?;
     let system = runtime_task_system()?;
-    let result = {
+    let (outcome, removed) = {
         let mut irq = RuntimeIrqGuard::enter();
         let current = runtime_current_cpu_mut(&mut irq)?;
         let remote = system
@@ -268,27 +273,10 @@ pub fn cancel_kernel_timer(
         } else {
             Ok(cancel_outcome)
         };
-        KernelTimerCancellationResult { outcome, removed }
+        (outcome, removed)
     };
-    drop(result.removed);
-    result.outcome
-}
-
-fn finish_kernel_timer_registration(
-    result: KernelTimerRegistrationResult,
-) -> Result<KernelTimerHandle, TaskError> {
-    match result {
-        KernelTimerRegistrationResult::Registered(handle, update) => {
-            if let Some(update) = update {
-                task_runtime::publish_scheduler_deadline(update);
-            }
-            Ok(handle)
-        }
-        KernelTimerRegistrationResult::Rejected(error, entry) => {
-            drop(entry);
-            Err(error)
-        }
-    }
+    drop(removed);
+    outcome
 }
 
 fn kernel_timer_error(error: TaskDeadlineError) -> TaskError {
