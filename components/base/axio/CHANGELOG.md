@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3](https://github.com/rcore-os/tgoskits/compare/ax-io-v0.7.2...ax-io-v0.7.3) - 2026-12-30
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.7.2](https://github.com/rcore-os/tgoskits/compare/ax-io-v0.7.1...ax-io-v0.7.2) - 2026-09-18
 
 ### Other

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/rcore-os/tgoskits/compare/page-table-generic-v0.9.1...page-table-generic-v0.10.0) - 2026-12-30
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.9.1](https://github.com/rcore-os/tgoskits/compare/page-table-generic-v0.9.0...page-table-generic-v0.9.1) - 2026-09-21
 
 ### Fixed

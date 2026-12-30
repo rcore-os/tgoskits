@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/rcore-os/tgoskits/compare/somehal-macros-v0.1.7...somehal-macros-v0.1.8) - 2026-12-30
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.1.7](https://github.com/rcore-os/tgoskits/compare/somehal-macros-v0.1.6...somehal-macros-v0.1.7) - 2026-08-09
 
 ### Other

@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/rcore-os/tgoskits/compare/ax-cpu-v0.10.3...ax-cpu-v0.11.0) - 2026-12-30
+
+### Added
+
+- *(axloader)* serve boot resources and chainload Arm64 kernels on Rockchip ([#3701](https://github.com/rcore-os/tgoskits/pull/3701))
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.10.3](https://github.com/rcore-os/tgoskits/compare/ax-cpu-v0.10.2...ax-cpu-v0.10.3) - 2026-09-22
 
 ### Other

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/rcore-os/tgoskits/compare/axvm-v0.8.5...axvm-v0.9.0) - 2026-12-30
+
+### Added
+
+- *(bench)* unify system benchmarks and add StarryOS vs Linux performance comparisons ([#3711](https://github.com/rcore-os/tgoskits/pull/3711))
+- *(starry-kernel)* bind vCPU execution to revocable user memory ([#3668](https://github.com/rcore-os/tgoskits/pull/3668))
+
+### Fixed
+
+- *(x86_vlapic)* return NoMemory on register page allocation failure ([#3674](https://github.com/rcore-os/tgoskits/pull/3674))
+
+### Other
+
+- *(arm_vgic)* [**breaking**] reduce CPU interface copies on guest entry and exit ([#3703](https://github.com/rcore-os/tgoskits/pull/3703))
+- *(axvm)* share vCPU run sessions and stage-2 mappings across backends ([#3627](https://github.com/rcore-os/tgoskits/pull/3627))
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.8.5](https://github.com/rcore-os/tgoskits/compare/axvm-v0.8.4...axvm-v0.8.5) - 2026-09-22
 
 ### Other

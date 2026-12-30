@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0](https://github.com/rcore-os/tgoskits/compare/ax-plat-v0.15.0...ax-plat-v0.16.0) - 2026-12-30
+
+### Added
+
+- *(someboot)* receive versioned warm boots on AArch64 and RISC-V64 ([#3373](https://github.com/rcore-os/tgoskits/pull/3373))
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.15.0](https://github.com/rcore-os/tgoskits/compare/ax-plat-v0.14.0...ax-plat-v0.15.0) - 2026-09-13
 
 ### Other

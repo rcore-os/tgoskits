@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.8](https://github.com/rcore-os/tgoskits/compare/ax-arm-pl031-v0.4.7...ax-arm-pl031-v0.4.8) - 2026-12-30
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+
 ## [0.4.7](https://github.com/rcore-os/tgoskits/compare/ax-arm-pl031-v0.4.6...ax-arm-pl031-v0.4.7) - 2026-05-19
 
 ### Other

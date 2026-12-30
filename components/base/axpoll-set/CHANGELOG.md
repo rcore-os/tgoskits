@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.2](https://github.com/rcore-os/tgoskits/compare/axpoll-set-v0.1.1...axpoll-set-v0.1.2) - 2026-12-30
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.1.1](https://github.com/rcore-os/tgoskits/compare/axpoll-set-v0.1.0...axpoll-set-v0.1.1) - 2026-09-09
 
 ### Fixed

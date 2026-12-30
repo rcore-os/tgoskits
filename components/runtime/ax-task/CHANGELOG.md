@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/rcore-os/tgoskits/compare/ax-task-v0.8.4...ax-task-v0.9.0) - 2026-12-30
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ### Fixed
 
 - 将时钟事件新产生的即时调度请求发布至IRQ返回抢占字，恢复非主动yield的RR量子轮转。

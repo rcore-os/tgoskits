@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/rcore-os/tgoskits/compare/someboot-v0.7.2...someboot-v0.8.0) - 2026-12-30
+
+### Added
+
+- *(axloader)* serve boot resources and chainload Arm64 kernels on Rockchip ([#3701](https://github.com/rcore-os/tgoskits/pull/3701))
+- *(someboot)* receive versioned warm boots on AArch64 and RISC-V64 ([#3373](https://github.com/rcore-os/tgoskits/pull/3373))
+
+### Fixed
+
+- *(someboot)* reject warm kernel ELF images with DT_REL ([#3684](https://github.com/rcore-os/tgoskits/pull/3684))
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.7.2](https://github.com/rcore-os/tgoskits/compare/someboot-v0.7.1...someboot-v0.7.2) - 2026-09-22
 
 ### Other

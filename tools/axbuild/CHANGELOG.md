@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/rcore-os/tgoskits/compare/axbuild-v0.9.1...axbuild-v0.10.0) - 2026-12-30
+
+### Added
+
+- *(bench)* unify system benchmarks and add StarryOS vs Linux performance comparisons ([#3711](https://github.com/rcore-os/tgoskits/pull/3711))
+- *(axloader)* serve boot resources and chainload Arm64 kernels on Rockchip ([#3701](https://github.com/rcore-os/tgoskits/pull/3701))
+- *(someboot)* receive versioned warm boots on AArch64 and RISC-V64 ([#3373](https://github.com/rcore-os/tgoskits/pull/3373))
+- *(repo)* add staged offline review benchmarks and progressive review guidance ([#3693](https://github.com/rcore-os/tgoskits/pull/3693))
+
+### Other
+
+- *(starry)* reuse the ARM64 test kernel and reduce QEMU setup time ([#3723](https://github.com/rcore-os/tgoskits/pull/3723))
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ### Changed
 
 - 按CLI、共用执行、测试机制、应用、性能分析及工具职责组织模块，保留原公开入口和命令语义。

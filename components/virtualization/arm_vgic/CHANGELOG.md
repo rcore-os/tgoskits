@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/rcore-os/tgoskits/compare/arm_vgic-v0.6.2...arm_vgic-v0.7.0) - 2026-12-30
+
+### Other
+
+- *(arm_vgic)* [**breaking**] reduce CPU interface copies on guest entry and exit ([#3703](https://github.com/rcore-os/tgoskits/pull/3703))
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.6.2](https://github.com/rcore-os/tgoskits/compare/arm_vgic-v0.6.1...arm_vgic-v0.6.2) - 2026-09-09
 
 ### Other

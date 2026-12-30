@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/rcore-os/tgoskits/compare/rsext4-v0.9.2...rsext4-v0.10.0) - 2026-12-30
+
+### Added
+
+- *(axloader)* serve boot resources and chainload Arm64 kernels on Rockchip ([#3701](https://github.com/rcore-os/tgoskits/pull/3701))
+- *(rsext4)* migrate extent mapping verification to Verus xtask ([#3557](https://github.com/rcore-os/tgoskits/pull/3557))
+
+### Fixed
+
+- *(rsext4)* flush replayed blocks before the journal superblock ([#3707](https://github.com/rcore-os/tgoskits/pull/3707))
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.9.2](https://github.com/rcore-os/tgoskits/compare/rsext4-v0.9.1...rsext4-v0.9.2) - 2026-09-21
 
 ### Other
