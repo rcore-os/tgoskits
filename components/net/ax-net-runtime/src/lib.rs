@@ -6,6 +6,7 @@
 extern crate log;
 extern crate alloc;
 pub mod blocking;
+mod command;
 mod config;
 mod consts;
 mod device;
@@ -691,13 +692,17 @@ pub fn shutdown_network() -> Result<(), NetworkRuntimeError> {
     if SHUTDOWN_STARTED.swap(true, Ordering::AcqRel) {
         return Err(NetworkRuntimeError::ShutdownAlreadyStarted);
     }
+    #[cfg(feature = "vsock")]
+    let vsock_result = device::shutdown_vsock();
+    #[cfg(not(feature = "vsock"))]
+    let vsock_result = Ok(());
     let Some(ShutdownResources {
         primary,
         workers,
         mut queues,
     }) = SHUTDOWN.get().and_then(atomic_take::AtomicTake::take)
     else {
-        return Ok(());
+        return vsock_result;
     };
     // Stop the flow producers, then let the primary finish deferred wakes.
     // A failed join leaves the device owner unknown and precludes DMA reset.
@@ -712,7 +717,7 @@ pub fn shutdown_network() -> Result<(), NetworkRuntimeError> {
         core::mem::forget(queues);
         return Err(NetworkRuntimeError::WorkerJoin(error));
     }
-    queues.shutdown()
+    queues.shutdown().and(vsock_result)
 }
 
 /// Returns the list of configured DNS servers.

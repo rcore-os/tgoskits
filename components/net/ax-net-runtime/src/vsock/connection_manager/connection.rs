@@ -55,6 +55,7 @@ pub(crate) struct ConnectionData {
     rx_closed: bool,
     /// Whether the transmit half is closed.
     tx_closed: bool,
+    send_capacity: usize,
 
     /// Received byte count.
     rx_bytes: usize,
@@ -81,6 +82,7 @@ impl Connection {
                 rx_consumer,
                 rx_closed: false,
                 tx_closed: false,
+                send_capacity: 0,
                 rx_bytes: 0,
                 tx_bytes: 0,
                 dropped_bytes: 0,
@@ -228,7 +230,23 @@ impl ConnectionData {
 
     #[inline]
     pub fn set_state(&mut self, state: ConnectionState) {
+        if state == ConnectionState::Closed {
+            self.send_capacity = 0;
+        }
         self.state = state;
+    }
+
+    pub fn send_capacity(&self) -> usize {
+        self.send_capacity
+    }
+
+    /// Returns true on a transition from blocked to writable.
+    pub fn set_send_capacity(&mut self, capacity: usize) -> bool {
+        let was_blocked = self.send_capacity == 0;
+        if self.state == ConnectionState::Connected && !self.tx_closed {
+            self.send_capacity = capacity;
+        }
+        was_blocked && self.send_capacity != 0
     }
 
     #[inline]

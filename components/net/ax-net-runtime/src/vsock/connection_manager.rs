@@ -48,7 +48,8 @@ impl IncomingConnection {
             self.rollback();
             return;
         }
-        self.queue.lock().wake();
+        let wakers = self.queue.lock().wakers.clone();
+        ListenQueue::wake(&wakers);
     }
 
     fn rollback(&self) {
@@ -223,6 +224,7 @@ impl VsockConnectionManager {
     pub fn on_connection_request(
         &mut self,
         conn_id: VsockConnId,
+        capacity: usize,
     ) -> NetResult<Option<IncomingConnection>> {
         let queue = self
             .listen_queues
@@ -245,6 +247,8 @@ impl VsockConnectionManager {
             Some(conn_id.peer_addr),
             ConnectionState::Connected,
         )?;
+
+        connection.lock().set_send_capacity(capacity);
 
         // enqueue connection to accept queue
         let mut queue_guard = queue.lock();

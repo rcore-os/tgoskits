@@ -7,8 +7,7 @@
 use concurrent_queue::ConcurrentQueue;
 
 use super::*;
-
-type Command = Box<dyn FnOnce(&mut Service) + Send>;
+use crate::command::Commands;
 
 struct Egress {
     dev: usize,
@@ -18,7 +17,7 @@ struct Egress {
 
 pub(super) struct Port {
     index: usize,
-    commands: ConcurrentQueue<Command>,
+    commands: Commands<Service>,
     // Loopback-only namespaces never need a physical egress FIFO.
     egress: OnceLock<ConcurrentQueue<Egress>>,
 }
@@ -27,7 +26,7 @@ impl Port {
     pub(super) fn new(index: usize) -> Self {
         Self {
             index,
-            commands: ConcurrentQueue::unbounded(),
+            commands: Commands::new(),
             egress: OnceLock::new(),
         }
     }
@@ -39,16 +38,7 @@ impl Port {
         if SHUTDOWN_STARTED.load(Ordering::Acquire) {
             return Err(NetError::BadState);
         }
-        // The caller owns its reply slot. Dropping a queued command closes
-        // the sender and releases a waiter even if the worker has stopped.
-        let (reply, result) = async_channel::bounded(1);
-        self.commands
-            .push(Box::new(move |service| {
-                let _ = reply.try_send(operation(service));
-            }))
-            .map_err(|_| NetError::BadState)?;
-        schedule(self.index);
-        ax_task::executor::block_on(result.recv()).map_err(|_| NetError::BadState)?
+        self.commands.submit(operation, || schedule(self.index))
     }
 
     pub(super) fn transmit(&self, dev: usize, hop: IpAddr, packet: Vec<u8>) -> bool {
@@ -61,13 +51,7 @@ impl Port {
     }
 
     fn dispatch(&self, service: &mut Service) -> bool {
-        for _ in 0..POLL_BATCH {
-            let Ok(command) = self.commands.pop() else {
-                break;
-            };
-            command(service);
-        }
-        let more = !self.commands.is_empty();
+        let more = self.commands.dispatch(service, POLL_BATCH);
         let Some(queue) = self.egress.get() else {
             return more;
         };
@@ -82,7 +66,6 @@ impl Port {
 
     fn close(&self) {
         self.commands.close();
-        while self.commands.pop().is_ok() {}
     }
 }
 

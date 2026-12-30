@@ -75,8 +75,8 @@ impl ListenQueue {
         }
     }
 
-    pub fn wake(&mut self) {
+    pub fn wake(wakers: &PollSet) {
         // Accept queue state is published before waking listeners.
-        unsafe { self.wakers.wake(IoEvents::IN) };
+        unsafe { wakers.wake(IoEvents::IN) };
     }
 }

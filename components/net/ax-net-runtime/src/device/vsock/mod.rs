@@ -11,14 +11,16 @@
 //! drains a bounded event batch, publishes socket readiness, and closes the
 //! IRQ-versus-sleep race before parking. There is no periodic fallback.
 
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 
 use ax_lazyinit::OnceLock;
-use ax_sync::MutexGuard;
 use irq_framework::IrqId;
 use rdif_vsock::{Interface, VsockAddr, VsockConnId, VsockError, VsockIrqEndpoints};
 
-use crate::{NetError, NetResult, PinnedNetIrqRegistrar};
+use crate::{
+    NetError, NetResult, PinnedNetIrqRegistrar,
+    vsock::connection_manager::{Connection, ConnectionState},
+};
 
 mod irq_runtime;
 
@@ -59,9 +61,14 @@ pub fn init_vsock_device(
     Ok(())
 }
 
-fn device() -> NetResult<MutexGuard<'static, VsockDevice>> {
-    let runtime = VSOCK_RUNTIME.get().ok_or(NetError::NotFound)?;
-    Ok(runtime.device().lock())
+fn runtime() -> NetResult<&'static VsockIrqRuntime> {
+    VSOCK_RUNTIME.get().ok_or(NetError::NotFound)
+}
+
+pub(crate) fn shutdown_vsock() -> Result<(), crate::NetworkRuntimeError> {
+    VSOCK_RUNTIME
+        .get()
+        .map_or(Ok(()), VsockIrqRuntime::shutdown)
 }
 
 pub(crate) fn request_vsock_work() {
@@ -71,7 +78,7 @@ pub(crate) fn request_vsock_work() {
 }
 
 pub fn vsock_listen(addr: VsockAddr) -> NetResult<()> {
-    device()?.listen(addr.port).map_err(map_vsock_error)
+    runtime()?.submit(move |device| device.listen(addr.port).map_err(map_vsock_error))
 }
 
 fn map_vsock_error(e: VsockError) -> NetError {
@@ -86,21 +93,36 @@ fn map_vsock_error(e: VsockError) -> NetError {
 }
 
 pub fn vsock_connect(conn_id: VsockConnId) -> NetResult<()> {
-    device()?.connect(conn_id).map_err(map_vsock_error)
+    runtime()?.submit(move |device| device.connect(conn_id).map_err(map_vsock_error))
 }
 
-pub fn vsock_send(conn_id: VsockConnId, buf: &[u8]) -> NetResult<usize> {
-    device()?.send(conn_id, buf).map_err(map_vsock_error)
-}
-
-pub fn vsock_send_capacity(conn_id: VsockConnId) -> NetResult<usize> {
-    device()?.send_capacity(conn_id).map_err(map_vsock_error)
+pub(crate) fn vsock_send(
+    conn_id: VsockConnId,
+    connection: &Arc<Connection>,
+    buf: &[u8],
+) -> NetResult<usize> {
+    // Limit each in-flight stream write to one owned chunk. The device
+    // rechecks peer credit because other writers may have consumed it.
+    const MAX_CHUNK: usize = 32 * 1024;
+    let connection = connection.clone();
+    let data = buf[..buf.len().min(MAX_CHUNK)].to_vec();
+    runtime()?.submit(move |device| {
+        {
+            let state = connection.lock();
+            if state.state() != ConnectionState::Connected || state.tx_closed() {
+                return Err(NetError::NotConnected);
+            }
+        }
+        let result = device.send(conn_id, &data).map_err(map_vsock_error);
+        irq_runtime::refresh_credit(device, conn_id, &connection);
+        result
+    })
 }
 
 pub fn vsock_disconnect(conn_id: VsockConnId) -> NetResult<()> {
-    device()?.disconnect(conn_id).map_err(map_vsock_error)
+    runtime()?.submit(move |device| device.disconnect(conn_id).map_err(map_vsock_error))
 }
 
 pub fn vsock_guest_cid() -> NetResult<u64> {
-    Ok(device()?.guest_cid())
+    runtime()?.submit(|device| Ok(device.guest_cid()))
 }

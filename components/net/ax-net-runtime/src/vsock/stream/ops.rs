@@ -76,7 +76,15 @@ impl VsockStreamTransport {
 
         let conn = self.get_connection()?;
         let local_port = conn.lock().local_addr().port;
+        Self::accept_from(local_port)
+    }
 
+    #[cfg(axtest)]
+    pub fn accept_for_test(local_port: u32) -> NetResult<Self> {
+        Self::accept_from(local_port).map(|(transport, _)| transport)
+    }
+
+    fn accept_from(local_port: u32) -> NetResult<(Self, VsockAddr)> {
         let mut manager = VSOCK_CONN_MANAGER.lock();
 
         if !manager.can_accept(local_port) {
@@ -183,20 +191,20 @@ impl VsockStreamTransport {
         if state.state() != ConnectionState::Connected || state.tx_closed() {
             return Err(NetError::NotConnected);
         }
+        let capacity = state.send_capacity();
         drop(state);
         if src.remaining() == 0 {
             return Ok(0);
         }
 
         let conn_id = self.conn_id.lock().ok_or(NetError::NotConnected)?;
-        let capacity = vsock_send_capacity(conn_id)?;
         if capacity == 0 {
             return Err(NetError::WouldBlock);
         }
 
         let result = src.write_to(&mut ax_io::write_fn(|buffer| {
             let send_length = buffer.len().min(capacity);
-            vsock_send(conn_id, &buffer[..send_length]).map_err(ax_io::IoError::from)
+            vsock_send(conn_id, &conn, &buffer[..send_length]).map_err(ax_io::IoError::from)
         }));
         conn.lock()
             .add_tx_bytes(result.as_ref().copied().unwrap_or(0));

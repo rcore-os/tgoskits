@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, format, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use ax_sync::Mutex;
+use atomic_take::AtomicTake;
 use ax_task::{
     sched::{CpuId, CpuSet},
     sync::irq::{IrqWaitCell, IrqWorkerWaiter},
@@ -14,8 +14,9 @@ use rdif_vsock::{
 
 use super::{VsockDevice, VsockDeviceInput};
 use crate::{
-    PinnedNetIrqAction, PinnedNetIrqError, PinnedNetIrqOutcome, PinnedNetIrqRegistrar,
-    PinnedNetIrqRegistration,
+    NetError, NetResult, NetworkRuntimeError, PinnedNetIrqAction, PinnedNetIrqError,
+    PinnedNetIrqOutcome, PinnedNetIrqRegistrar, PinnedNetIrqRegistration,
+    command::Commands,
     vsock::connection_manager::{
         Connection, ConnectionState, VSOCK_CONN_MANAGER, VSOCK_RX_BUFFER_SIZE,
     },
@@ -56,10 +57,14 @@ pub enum VsockRuntimeError {
 
 /// Live device, IRQ registration, and fixed worker ownership.
 pub(super) struct VsockIrqRuntime {
-    registration: Option<Box<dyn PinnedNetIrqRegistration>>,
-    worker: Option<ax_task::thread::ThreadHandle>,
+    resources: AtomicTake<WorkerResources>,
+    owner: ax_task::thread::ThreadId,
     control: Arc<VsockWorkerControl>,
-    device: Arc<Mutex<VsockDevice>>,
+}
+
+struct WorkerResources {
+    registration: Box<dyn PinnedNetIrqRegistration>,
+    worker: ax_task::thread::ThreadHandle,
 }
 
 impl VsockIrqRuntime {
@@ -80,7 +85,6 @@ impl VsockIrqRuntime {
             endpoints,
         } = input;
         let (mut hard_irq, irq_control) = endpoints.into_parts();
-        let device = Arc::new(Mutex::new_initialized(device));
         let control = Arc::new(VsockWorkerControl::new(owner_cpu));
 
         let mut affinity = CpuSet::empty(topology_len);
@@ -88,10 +92,9 @@ impl VsockIrqRuntime {
             return Err(VsockRuntimeError::InvalidTopology);
         }
         let worker_control = Arc::clone(&control);
-        let worker_device = Arc::clone(&device);
         let worker = ax_task::thread::ThreadBuilder::new(format!("vsock-irq-cpu{owner_cpu}"))
             .affinity(affinity)
-            .spawn(move || vsock_worker_main(worker_device, irq_control, worker_control))
+            .spawn(move || vsock_worker_main(device, irq_control, worker_control))
             .map_err(|source| VsockRuntimeError::WorkerSpawn {
                 cpu: owner_cpu,
                 source,
@@ -99,7 +102,7 @@ impl VsockIrqRuntime {
 
         wait_status(&control.affinity_status);
         if control.affinity_status.load(Ordering::Acquire) != STATUS_READY {
-            stop_worker(&control, worker, true);
+            let _ = stop_worker(&control, worker, true);
             return Err(VsockRuntimeError::WorkerAffinity(owner_cpu));
         }
 
@@ -108,7 +111,7 @@ impl VsockIrqRuntime {
             VsockHardIrqResult::Spurious => PinnedNetIrqOutcome::Unhandled,
             VsockHardIrqResult::Handled => PinnedNetIrqOutcome::Handled,
             VsockHardIrqResult::Schedule | VsockHardIrqResult::ProbeDeferred => {
-                irq_control.schedule_irq();
+                irq_control.schedule();
                 PinnedNetIrqOutcome::Wake
             }
         });
@@ -117,11 +120,11 @@ impl VsockIrqRuntime {
             Ok(registration) if registration.owner_cpu() == owner_cpu => registration,
             Ok(registration) => {
                 let synchronized = release_registration(registration);
-                stop_worker(&control, worker, synchronized);
+                let _ = stop_worker(&control, worker, synchronized);
                 return Err(VsockRuntimeError::InvalidTopology);
             }
             Err(error) => {
-                stop_worker(&control, worker, true);
+                let _ = stop_worker(&control, worker, true);
                 return Err(error.into());
             }
         };
@@ -131,46 +134,63 @@ impl VsockIrqRuntime {
         wait_status(&control.startup_status);
         if control.startup_status.load(Ordering::Acquire) != STATUS_READY {
             let synchronized = release_registration(registration);
-            stop_worker(&control, worker, synchronized);
+            let _ = stop_worker(&control, worker, synchronized);
             return Err(VsockRuntimeError::WorkerStartup);
         }
 
         if let Err(error) = registration.enable() {
             let synchronized = release_registration(registration);
-            stop_worker(&control, worker, synchronized);
+            let _ = stop_worker(&control, worker, synchronized);
             return Err(error.into());
         }
 
         Ok(Self {
-            registration: Some(registration),
-            worker: Some(worker),
+            owner: worker.id(),
+            resources: AtomicTake::new(WorkerResources {
+                registration,
+                worker,
+            }),
             control,
-            device,
         })
     }
 
-    pub(super) fn device(&self) -> &Mutex<VsockDevice> {
-        &self.device
+    pub(super) fn submit<R: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut VsockDevice) -> NetResult<R> + Send + 'static,
+    ) -> NetResult<R> {
+        // A readiness callback may run inline on this worker.
+        if ax_task::thread::current::current_thread_id().map_err(|_| NetError::BadState)?
+            == self.owner
+        {
+            return Err(NetError::BadState);
+        }
+        self.control
+            .requests
+            .submit(operation, || self.request_task_work())
+    }
+
+    pub(super) fn shutdown(&self) -> Result<(), NetworkRuntimeError> {
+        if let Some(WorkerResources {
+            registration,
+            worker,
+        }) = self.resources.take()
+        {
+            self.control.requests.close();
+            let synchronized = release_registration(registration);
+            stop_worker(&self.control, worker, synchronized)?;
+        }
+        Ok(())
     }
 
     pub(super) fn request_task_work(&self) {
-        self.control.schedule_task();
+        self.control.schedule();
     }
 }
 
 impl Drop for VsockIrqRuntime {
     fn drop(&mut self) {
-        let synchronized = self
-            .registration
-            .take()
-            .map(release_registration)
-            .unwrap_or(true);
-        if let Some(worker) = self.worker.take() {
-            stop_worker(&self.control, worker, synchronized);
-        }
-        if !synchronized {
-            let device = Arc::clone(&self.device);
-            core::mem::forget(device);
+        if let Err(error) = self.shutdown() {
+            warn!("failed to stop vsock worker: {error}");
         }
     }
 }
@@ -202,29 +222,27 @@ struct VsockWorkerControl {
     command: AtomicU8,
     affinity_status: AtomicU8,
     startup_status: AtomicU8,
+    requests: Commands<VsockDevice>,
+    shutdown_failed: AtomicBool,
     scheduled: AtomicBool,
     notify: VsockWorkerNotification,
 }
 
 impl VsockWorkerControl {
-    const fn new(owner_cpu: usize) -> Self {
+    fn new(owner_cpu: usize) -> Self {
         Self {
             owner_cpu,
             command: AtomicU8::new(COMMAND_WAIT),
             affinity_status: AtomicU8::new(STATUS_PENDING),
             startup_status: AtomicU8::new(STATUS_PENDING),
+            requests: Commands::new(),
+            shutdown_failed: AtomicBool::new(false),
             scheduled: AtomicBool::new(false),
             notify: VsockWorkerNotification::new(),
         }
     }
 
-    fn schedule_irq(&self) {
-        if !self.scheduled.swap(true, Ordering::AcqRel) {
-            self.notify.notify();
-        }
-    }
-
-    fn schedule_task(&self) {
+    fn schedule(&self) {
         if !self.scheduled.swap(true, Ordering::AcqRel) {
             self.notify.notify();
         }
@@ -236,10 +254,11 @@ impl VsockWorkerControl {
 }
 
 fn vsock_worker_main(
-    device: Arc<Mutex<VsockDevice>>,
+    device: VsockDevice,
     mut irq_control: Box<dyn VsockPollIrqControl>,
     control: Arc<VsockWorkerControl>,
 ) {
+    let mut worker = VsockEventWorker::new(device);
     let current = ax_task::thread::current::current_thread_handle()
         .unwrap_or_else(|error| panic!("vsock IRQ worker has no scheduler thread: {error}"));
     let waiter = IrqWorkerWaiter::new(current.wake_handle());
@@ -248,6 +267,7 @@ fn vsock_worker_main(
             .affinity_status
             .store(STATUS_FAILED, Ordering::Release);
         control.notify.notify();
+        release_worker_resources(worker, irq_control, &control);
         return;
     }
     control
@@ -259,14 +279,13 @@ fn vsock_worker_main(
         control.notify.wait(&waiter);
     }
     if stop_requested(&control) {
-        if control.command.load(Ordering::Acquire) == COMMAND_QUARANTINE {
-            core::mem::forget((device, irq_control));
-        }
+        release_worker_resources(worker, irq_control, &control);
         return;
     }
 
-    let mut worker = VsockEventWorker::new(device);
-    let initialized = worker.process_irq_cycle(&mut *irq_control).is_ok();
+    let initialized = worker
+        .process_irq_cycle(&mut *irq_control, &control)
+        .is_ok();
     control.startup_status.store(
         if initialized {
             STATUS_READY
@@ -291,8 +310,11 @@ fn vsock_worker_main(
             control.notify.wait(&waiter);
             continue;
         }
-        if let Err(error) = worker.process_irq_cycle(&mut *irq_control) {
+        if let Err(error) = worker.process_irq_cycle(&mut *irq_control, &control) {
             warn!("vsock IRQ worker cycle failed: {error}");
+        }
+        if control.scheduled.load(Ordering::Acquire) {
+            crate::yield_network_thread();
         }
     }
 }
@@ -320,6 +342,7 @@ fn release_worker_resources(
         return;
     }
     if let Err(error) = irq_control.shutdown() {
+        control.shutdown_failed.store(true, Ordering::Release);
         warn!("vsock IRQ control shutdown failed: {error}");
         core::mem::forget((worker, irq_control));
     }
@@ -346,7 +369,7 @@ fn stop_worker(
     control: &VsockWorkerControl,
     worker: ax_task::thread::ThreadHandle,
     irq_synchronized: bool,
-) {
+) -> Result<(), NetworkRuntimeError> {
     control.command.store(
         if irq_synchronized {
             COMMAND_STOP
@@ -356,20 +379,28 @@ fn stop_worker(
         Ordering::Release,
     );
     control.notify.notify();
-    if let Err(error) = worker.join() {
+    worker.join().map_err(|error| {
         warn!("failed to join vsock IRQ worker: {error}");
+        NetworkRuntimeError::WorkerJoin(error)
+    })?;
+    if !irq_synchronized {
+        return Err(NetworkRuntimeError::IrqShutdownUnconfirmed);
     }
+    if control.shutdown_failed.load(Ordering::Acquire) {
+        return Err(NetworkRuntimeError::DmaShutdownUnconfirmed);
+    }
+    Ok(())
 }
 
 /// Event worker that drains device events into the connection manager.
 pub struct VsockEventWorker {
-    device: Arc<Mutex<VsockDevice>>,
+    device: VsockDevice,
     pending_events: heapless::Deque<VsockEvent, VSOCK_PENDING_EVENT_CAPACITY>,
     rx_buffer: Vec<u8>,
 }
 
 impl VsockEventWorker {
-    fn new(device: Arc<Mutex<VsockDevice>>) -> Self {
+    fn new(device: VsockDevice) -> Self {
         Self {
             device,
             pending_events: heapless::Deque::new(),
@@ -380,16 +411,30 @@ impl VsockEventWorker {
     fn process_irq_cycle(
         &mut self,
         irq_control: &mut dyn VsockPollIrqControl,
+        control: &VsockWorkerControl,
     ) -> Result<(), VsockError> {
+        // Service both sources once per round, even if the device never
+        // becomes idle. Schedule the next batch before fallible IRQ work.
+        self.dispatch_commands(control);
         irq_control.quiesce()?;
-        loop {
-            match self.drain_events()? {
-                DrainOutcome::More => crate::yield_network_thread(),
-                DrainOutcome::Idle => match irq_control.rearm_and_check()? {
-                    VsockRearmResult::Idle => return Ok(()),
-                    VsockRearmResult::WorkPending => {}
-                },
+        while !stop_requested(control) {
+            if self.drain_events()? == DrainOutcome::Idle
+                && irq_control.rearm_and_check()? == VsockRearmResult::Idle
+            {
+                break;
             }
+            crate::yield_network_thread();
+            self.dispatch_commands(control);
+        }
+        Ok(())
+    }
+
+    fn dispatch_commands(&mut self, control: &VsockWorkerControl) {
+        if control
+            .requests
+            .dispatch(&mut self.device, VSOCK_EVENT_BUDGET)
+        {
+            control.schedule();
         }
     }
 
@@ -414,7 +459,7 @@ impl VsockEventWorker {
         while retry_count + polled_events < VSOCK_EVENT_BUDGET
             && self.pending_events.len() < VSOCK_PENDING_EVENT_CAPACITY
         {
-            let event = match self.device.lock().poll_event() {
+            let event = match self.device.poll_event() {
                 Ok(event) => event,
                 Err(error) => {
                     info!("failed to poll vsock event: {error:?}");
@@ -450,13 +495,16 @@ impl VsockEventWorker {
                 // Bind the request first: a match scrutinee guard lives until
                 // the end of the statement, and `publish` (and its rollback)
                 // re-acquire the same manager lock.
-                let request = VSOCK_CONN_MANAGER.lock().on_connection_request(conn_id);
+                let capacity = self.device.send_capacity(conn_id).unwrap_or_default();
+                let request = VSOCK_CONN_MANAGER
+                    .lock()
+                    .on_connection_request(conn_id, capacity);
                 match request {
                     Ok(Some(incoming)) => incoming.publish(),
                     Ok(None) => {}
                     Err(error) => {
                         info!("rejecting vsock connection request {conn_id:?}: {error}");
-                        let _ = self.device.lock().abort(conn_id);
+                        let _ = self.device.abort(conn_id);
                     }
                 }
             }
@@ -465,6 +513,7 @@ impl VsockEventWorker {
                     info!("received data for unknown vsock connection: {conn_id:?}");
                     return EventDisposition::Consumed;
                 };
+                refresh_credit(&mut self.device, conn_id, &connection);
                 let free_space = connection.lock().rx_buffer_free();
                 if free_space == 0 {
                     return EventDisposition::Retry;
@@ -473,11 +522,7 @@ impl VsockEventWorker {
                 if max_read == 0 {
                     return EventDisposition::Consumed;
                 }
-                let read_len = match self
-                    .device
-                    .lock()
-                    .recv(conn_id, &mut self.rx_buffer[..max_read])
-                {
+                let read_len = match self.device.recv(conn_id, &mut self.rx_buffer[..max_read]) {
                     Ok(read_len) => read_len,
                     Err(VsockError::Retry) => return EventDisposition::Retry,
                     Err(error) => {
@@ -497,7 +542,6 @@ impl VsockEventWorker {
                     "received {read_len} vsock bytes for {conn_id:?} (written={written}, \
                      buffer_used={buffer_used}/{VSOCK_RX_BUFFER_SIZE})"
                 );
-                wake_tx_if_ready(conn_id, &connection);
             }
             VsockEvent::Disconnected(conn_id) => {
                 if let Some(connection) = lookup_connection(conn_id) {
@@ -514,14 +558,24 @@ impl VsockEventWorker {
             }
             VsockEvent::Connected(conn_id) => {
                 if let Some(connection) = lookup_connection(conn_id) {
-                    connection.lock().set_state(ConnectionState::Connected);
+                    let capacity = self.device.send_capacity(conn_id).unwrap_or_default();
+                    {
+                        let mut state = connection.lock();
+                        if state.state() == ConnectionState::Closed {
+                            return EventDisposition::Consumed;
+                        }
+                        state.set_state(ConnectionState::Connected);
+                        state.set_send_capacity(capacity);
+                    }
                     connection.wake_connect();
-                    wake_tx_if_ready(conn_id, &connection);
+                    if capacity != 0 {
+                        connection.wake_tx();
+                    }
                 }
             }
             VsockEvent::CreditUpdate(conn_id) => {
                 if let Some(connection) = lookup_connection(conn_id) {
-                    wake_tx_if_ready(conn_id, &connection);
+                    refresh_credit(&mut self.device, conn_id, &connection);
                 }
             }
             VsockEvent::Unknown => warn!("received unknown vsock event"),
@@ -535,8 +589,8 @@ impl VsockEventWorker {
 #[cfg(axtest)]
 impl VsockEventWorker {
     /// Creates a worker over [`InertVsockDevice`].
-    pub fn with_inert_device_for_test() -> Self {
-        Self::new(Arc::new(Mutex::new_initialized(Box::new(InertVsockDevice))))
+    pub fn with_inert_device_for_test(credit: Arc<core::sync::atomic::AtomicUsize>) -> Self {
+        Self::new(Box::new(InertVsockDevice(credit)))
     }
 
     /// Dispatches one device event through the real event path.
@@ -545,10 +599,9 @@ impl VsockEventWorker {
     }
 }
 
-/// Device stub whose every operation is inert, for kernel tests that drive
-/// the event paths only.
+/// Event-only test device with a controllable peer window.
 #[cfg(axtest)]
-struct InertVsockDevice;
+struct InertVsockDevice(Arc<core::sync::atomic::AtomicUsize>);
 
 #[cfg(axtest)]
 impl rdif_vsock::DriverGeneric for InertVsockDevice {
@@ -572,7 +625,7 @@ impl rdif_vsock::Interface for InertVsockDevice {
     }
 
     fn send_capacity(&mut self, _id: VsockConnId) -> Result<usize, VsockError> {
-        Ok(0)
+        Ok(self.0.load(Ordering::Acquire))
     }
 
     fn send(&mut self, _id: VsockConnId, _buf: &[u8]) -> Result<usize, VsockError> {
@@ -620,8 +673,10 @@ fn lookup_connection(connection_id: VsockConnId) -> Option<Arc<Connection>> {
     VSOCK_CONN_MANAGER.lock().get_connection(connection_id)
 }
 
-fn wake_tx_if_ready(connection_id: VsockConnId, connection: &Connection) {
-    if super::vsock_send_capacity(connection_id).is_ok_and(|capacity| capacity != 0) {
+pub(super) fn refresh_credit(device: &mut VsockDevice, id: VsockConnId, connection: &Connection) {
+    let capacity = device.send_capacity(id).unwrap_or_default();
+    let became_writable = connection.lock().set_send_capacity(capacity);
+    if became_writable {
         connection.wake_tx();
     }
 }
