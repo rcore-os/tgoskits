@@ -544,10 +544,10 @@ static void local_record_buffers(void)
     }
 }
 
-static void stream_error(void)
+static void peer_reset(int type)
 {
     int pair[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    CHECK(socketpair(AF_UNIX, type, 0, pair) == 0);
     CHECK(send(pair[0], "x", 1, 0) == 1);
     close_fd(pair[1]);
     struct pollfd p = {.fd = pair[0]};
@@ -621,7 +621,8 @@ int main(void)
     check_net_tracing();
     local_credentials();
     local_record_buffers();
-    stream_error();
+    peer_reset(SOCK_STREAM);
+    peer_reset(SOCK_SEQPACKET);
     int orig = open("/proc/self/ns/net", O_RDONLY);
     CHECK(orig >= 0);
     int old = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);

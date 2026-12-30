@@ -344,7 +344,7 @@ static void tun_queue(int fd, short change)
           !!(req.ifr_flags & IFF_DETACH_QUEUE) == (change == IFF_DETACH_QUEUE));
 }
 
-static void tun_reply(int queue, int tx, unsigned char *packet, size_t n)
+static void tun_reply(int queue, int tx, unsigned char *packet, size_t n, int positioned)
 {
     // Swap both endpoints. The IPv4 and UDP checksum sums are unchanged.
     unsigned char tmp[4], body[1500];
@@ -354,7 +354,11 @@ static void tun_reply(int queue, int tx, unsigned char *packet, size_t n)
     memcpy(tmp, packet + 20, 2);
     memcpy(packet + 20, packet + 22, 2);
     memcpy(packet + 22, tmp, 2);
-    CHECK(write(queue, packet, n) == (ssize_t)n);
+    // The first range ends inside the IP header. No range is a valid frame by itself.
+    struct iovec parts[] = {{packet, 3}, {packet + 3, 25}, {packet + 28, n - 28}};
+    ssize_t written = positioned ? syscall(SYS_pwritev2, queue, parts, 3, -1L, -1L, 0)
+                                 : writev(queue, parts, 3);
+    CHECK(written == (ssize_t)n);
     readable(tx);
     CHECK(recv(tx, body, sizeof(body), 0) == (ssize_t)n - 28);
     CHECK(!memcmp(body, packet + 28, n - 28));
@@ -447,6 +451,8 @@ static void check_deleted_queue(int fd)
     char byte = 0;
     CHECK(read(fd, &byte, 1) == -1 && errno == EBADFD);
     CHECK(write(fd, &byte, 1) == -1 && errno == EBADFD);
+    struct iovec parts[] = {{&byte, 1}, {&byte, 1}};
+    CHECK(writev(fd, parts, 2) == -1 && errno == EBADFD);
     req.ifr_flags = IFF_DETACH_QUEUE;
     CHECK(ioctl(fd, TUNSETQUEUE, &req) == -1 && errno == EINVAL);
     req.ifr_flags = IFF_ATTACH_QUEUE;
@@ -572,7 +578,7 @@ static void tun_lifecycle(int control)
     tun_read(fd, packet, payload);
     tun_queue(other, IFF_ATTACH_QUEUE);
     tun_channels(control, 2);
-    tun_reply(fd, tx, packet, 1280);
+    tun_reply(fd, tx, packet, 1280, 0);
     // A second, distinct flow enters on the other queue. Both queues
     // remain active when their respective replies are routed.
     tun_queue(fd, IFF_DETACH_QUEUE);
@@ -580,7 +586,7 @@ static void tun_lifecycle(int control)
     CHECK(sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
     tun_read(other, packet, payload);
     tun_queue(fd, IFF_ATTACH_QUEUE);
-    tun_reply(other, tx, packet, 1280);
+    tun_reply(other, tx, packet, 1280, 1);
     CHECK(sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
     tun_read(other, packet, payload);
     CHECK(close(other) == 0);
