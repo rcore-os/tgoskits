@@ -16,8 +16,6 @@ use virtio_drivers::transport::Transport;
 use super::RegisterGate;
 use crate::{binding_info_from_fdt, net::register_net};
 
-const IRQ_SOURCE0: NetIrqSourceId = NetIrqSourceId::new(0);
-
 crate::model_register!(
     name: "VirtIO Net",
     level: ProbeLevel::PostKernel,
@@ -46,33 +44,20 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
             }
             super::bind_guest_dma("virtio-net")
         },
-        |transport, pairs| {
-            let dedicated = interrupts.configure(transport, pairs)?;
-            let notifiers = (0..pairs)
-                .map(|id| {
-                    interrupts
-                        .notifier(id)
-                        .map(|notify| Box::new(notify) as QueueNotifier)
-                })
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| OnProbeError::other("missing VirtIO network queue notifier"))?;
-            let isr = if dedicated {
-                None
-            } else {
-                Some(
-                    transport
-                        .take_isr()
-                        .ok_or_else(|| OnProbeError::other("missing VirtIO INTx ISR"))?,
-                )
-            };
-            Ok(Routing {
-                dedicated,
-                isr,
-                notifiers,
-            })
-        },
+        |transport, pairs| interrupts.configure(transport, pairs),
     )?;
     let (gate, binding) = interrupts.bind()?;
+    let mode = match net.routing {
+        Routing::PerPair => "msix",
+        Routing::Shared => "shared",
+        Routing::Intx(_) => "intx",
+        Routing::Mmio => "mmio",
+    };
+    log::info!(
+        "virtio-net PCI mode={mode} pairs={} sources={}",
+        net.pairs.len(),
+        binding.irq_sources().len()
+    );
     register_net(
         probe.into_platform_device(),
         "virtio-net",
@@ -114,7 +99,7 @@ pub(super) fn register_fdt_transport<T: Transport + Send + 'static>(
             };
             bind_virtio_mmio_dma(info, addressing)
         },
-        |_, _| Ok(Routing::default()),
+        |_, _| Ok((Routing::Mmio, Vec::new())),
     )?;
     register_net(plat_dev, "virtio-net", net, dma, binding, None)
 }
@@ -136,26 +121,25 @@ mod host_context_ops {
     }
 }
 
-#[derive(Default)]
-struct Routing {
-    dedicated: bool,
-    isr: Option<PciIsr>,
-    notifiers: Vec<QueueNotifier>,
+pub(crate) enum Routing {
+    PerPair,
+    Shared,
+    Intx(PciIsr),
+    Mmio,
 }
 
 /// One registered network device.
 struct VirtioNet<T: Transport> {
     mac: [u8; 6],
     pairs: Vec<QueuePair<T, RegisterGate<Registers<T>>>>,
-    dedicated: bool,
-    isr: Option<PciIsr>,
+    routing: Routing,
 }
 
 impl<T: Transport> VirtioNet<T> {
     fn new(
         transport: T,
         bind: impl FnOnce(bool) -> Result<DeviceDma, OnProbeError>,
-        configure: impl FnOnce(&mut T, u16) -> Result<Routing, OnProbeError>,
+        configure: impl FnOnce(&mut T, u16) -> Result<(Routing, Vec<QueueNotifier>), OnProbeError>,
     ) -> Result<(Self, DeviceDma), OnProbeError> {
         let init_error =
             |error| OnProbeError::other(format!("virtio-net initialization: {error:?}"));
@@ -165,15 +149,10 @@ impl<T: Transport> VirtioNet<T> {
             .ok_or_else(|| OnProbeError::other("no CPU available for VirtIO network"))?;
         let mut negotiated = Negotiated::new(transport, limit).map_err(init_error)?;
         let dma = bind(negotiated.access_platform())?;
-        let routing = negotiated.configure(configure)?;
+        let (routing, notifiers) = negotiated.configure(configure)?;
         let prepared = negotiated
             .prepare::<RegisterGate<Registers<T>>>(&dma)
             .map_err(init_error)?;
-        let Routing {
-            dedicated,
-            isr,
-            notifiers,
-        } = routing;
         let mut pairs = prepared.pairs;
         for (pair, notify) in pairs.iter_mut().zip(notifiers) {
             pair.set_notifier(notify);
@@ -182,8 +161,7 @@ impl<T: Transport> VirtioNet<T> {
             Self {
                 mac: prepared.mac,
                 pairs,
-                dedicated,
-                isr,
+                routing,
             },
             dma,
         ))
@@ -200,9 +178,20 @@ impl<T: Transport + Send + 'static> NetDevice for VirtioNet<T> {
         let Self {
             mac,
             pairs,
-            dedicated,
-            mut isr,
+            routing,
         } = *self;
+        let per_pair = matches!(routing, Routing::PerPair);
+        let mut ack = match routing {
+            Routing::Intx(isr) => Source::Intx(isr),
+            Routing::Mmio => Source::Mmio(
+                pairs
+                    .first()
+                    .ok_or(NetError::InvalidParts)?
+                    .device()
+                    .clone(),
+            ),
+            Routing::PerPair | Routing::Shared => Source::Queue,
+        };
         // For a shared wired source, install pair zero first so
         // the ISR is acknowledged before any group checks its own used ring.
         let poll_groups = pairs
@@ -213,19 +202,9 @@ impl<T: Transport + Send + 'static> NetDevice for VirtioNet<T> {
                 Ok(NetPollGroupParts {
                     id: NetPollGroupId::new(id),
                     irq_endpoints: vec![NetHardIrqEndpoint::new(
-                        if dedicated {
-                            NetIrqSourceId::new(id)
-                        } else {
-                            IRQ_SOURCE0
-                        },
+                        NetIrqSourceId::new(if per_pair { id } else { 0 }),
                         Box::new(IrqHandler {
-                            source: if dedicated || id != 0 {
-                                Source::Queue
-                            } else if let Some(isr) = isr.take() {
-                                Source::Intx(isr)
-                            } else {
-                                Source::Mmio(pair.device().clone())
-                            },
+                            source: core::mem::replace(&mut ack, Source::Queue),
                             interrupt,
                         }),
                     )],

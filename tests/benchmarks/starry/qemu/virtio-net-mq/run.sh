@@ -5,7 +5,7 @@ case_dir=$(CDPATH="" cd -- "$(dirname "$0")" && pwd)
 cd "$case_dir/../../../../.."
 : "${TGOS_PREBUILT_ASSETS_DIR:?Point to a verified local Alpine image set for the offline guest}"
 if [ "$#" -eq 0 ]; then
-    set -- msix intx
+    set -- msix shared intx
 fi
 for mode in "$@"; do
     unshare --user --map-root-user --net --fork --kill-child=TERM sh -ec '

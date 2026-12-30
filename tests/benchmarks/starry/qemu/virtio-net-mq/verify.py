@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
@@ -12,6 +13,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+
+VECTORS = {"msix": 10, "shared": 2, "intx": 0}
 
 
 def capture(command, echo, listener):
@@ -116,6 +120,11 @@ def snapshot(lines, marker):
 
 
 def verify(lines, mode):
+    routes = re.findall(
+        r"virtio-net PCI mode=(\w+) pairs=(\d+) sources=(\d+)", "\n".join(lines)
+    )
+    if routes != [(mode, "4", "4" if mode == "msix" else "1")]:
+        raise ValueError(f"expected {mode} routing, observed {routes}")
     before = snapshot(lines, "NET_MQ_BEFORE")
     udp = snapshot(lines, "NET_MQ_UDP")
     tcp4 = snapshot(lines, "NET_MQ_TCP4")
@@ -157,7 +166,7 @@ def verify(lines, mode):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("mode", choices=["msix", "intx"])
+    cli.add_argument("mode", choices=VECTORS)
     args = cli.parse_args()
     source = Path(__file__).with_name("qemu-x86_64-msix.toml").read_text()
     with (
@@ -166,8 +175,7 @@ def main():
         socket.create_server(("::", 55000), family=socket.AF_INET6, dualstack_ipv6=True) as listener,
     ):
         config = Path(tmp) / f"qemu-x86_64-{args.mode}.toml"
-        # Two table entries cannot supply a dedicated vector for each pair.
-        config.write_text(source if args.mode == "msix" else source.replace("vectors=10", "vectors=2"))
+        config.write_text(source.replace("vectors=10", f"vectors={VECTORS[args.mode]}"))
         echo.bind(("10.0.2.2", 55000))
         command = [
             "cargo", "xtask", "starry", "app", "qemu", "-t", "benchmark/qemu/virtio-net-mq",
