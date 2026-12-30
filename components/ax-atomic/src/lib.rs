@@ -74,6 +74,12 @@ pub use riscv32_smode::*;
 ))]
 compile_error!("`ax_atomic_mode` must not be set on targets with native 64-bit atomics");
 
+#[cfg(all(ax_atomic_mode = "bare_m_single", ax_atomic_mode = "bare_s_single"))]
+compile_error!(
+    "`ax_atomic_mode` must select exactly one bare single-hart mode: `bare_m_single` and \
+     `bare_s_single` are mutually exclusive"
+);
+
 #[cfg(all(
     not(target_has_atomic = "64"),
     any(ax_atomic_mode = "bare_m_smp", ax_atomic_mode = "bare_s_smp")
