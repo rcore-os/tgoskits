@@ -167,6 +167,26 @@ async fn check_cancelled_backing(inode: &Arc<Inode>) -> VfsResult<()> {
 // but can finish while unrelated mount admissions are still outstanding.
 async fn check_file_fence(inode: &Arc<Inode>) -> VfsResult<()> {
     use axfs_ng_vfs::NodeOps;
+    // A hot metadata snapshot still queues behind a layout writer. The
+    // first release must not reopen sampling while a second writer waits.
+    let expected = inode.metadata()?.inode;
+    let first = inode.identity.writes.exclusive().await?;
+    let second = inode.identity.writes.queue_exclusive()?;
+    let mut stat = inode.metadata_async();
+    poll_fn(|cx| {
+        assert!(stat.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(first);
+    poll_fn(|cx| {
+        assert!(stat.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(second);
+    assert_eq!(stat.await?.inode, expected);
+
     let _other = inode.fs().engine.admit()?;
     let writer = inode.identity.writes.enter()?;
     let mut sync = inode.sync_async(true);

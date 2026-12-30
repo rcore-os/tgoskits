@@ -5,14 +5,14 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use ::kext4::{FileRun, Metadata, Operation, Output, access::Observations};
+use ::kext4::{FileRun, Operation, Output, access::Observations};
 use ax_block::os::sync::RawSpinLock;
-use axfs_ng_vfs::{VfsError, VfsResult};
+use axfs_ng_vfs::{FileTime, Metadata, NodePermission, NodeType, VfsError, VfsResult};
 
 use super::{Engine, Identity};
 
 pub(in super::super) struct Snapshots {
-    stat: RawSpinLock<Option<Arc<Verified<Metadata>>>>,
+    stat: RawSpinLock<Option<Verified<Metadata>>>,
     directory: RawSpinLock<Option<Arc<DirectoryPage>>>,
     extent: RawSpinLock<Option<Verified<FileRun>>>,
 }
@@ -76,19 +76,23 @@ impl Identity {
 
     fn try_stat(&self) -> VfsResult<Option<Metadata>> {
         let engine = &self.fs.engine;
-        // No I/O, publication or block lifetime depends on a copied stat.
-        // Snapshot the Arc before checking the fences, then validate every
-        // pin after the checks so a completed truncation cannot go unnoticed.
-        let cached = self.snapshots.stat.lock_irqsave().clone();
-        if let Some(snapshot) = cached
-            && engine.lifecycle.can_sample()?
-            && self.writes.can_sample()?
-            && snapshot.observed.is_current()
-        {
-            engine.check_live()?;
-            return Ok(Some(snapshot.value.clone()));
-        }
-        Ok(None)
+        // Copy only the VFS view. All three freshness tests are atomic
+        // loads, so this slot never nests ticket locks or device access.
+        let sampled = {
+            let cache = self.snapshots.stat.lock_irqsave();
+            let Some(saved) = cache.as_ref() else {
+                return Ok(None);
+            };
+            if !engine.lifecycle.can_sample()?
+                || !self.writes.can_sample()?
+                || !saved.observed.is_current()
+            {
+                return Ok(None);
+            }
+            saved.value.clone()
+        };
+        engine.check_live()?;
+        Ok(Some(sampled))
     }
 
     async fn load_stat(&self) -> VfsResult<Metadata> {
@@ -100,14 +104,34 @@ impl Identity {
         let Output::Metadata(value) = out else {
             return Err(VfsError::Io);
         };
+        let value = self.metadata_view(value)?;
         self.size_hint.store(value.size, Ordering::Relaxed);
-        let snapshot = Arc::new(Verified {
+        let snapshot = Verified {
             value: value.clone(),
             observed,
-        });
+        };
         let old = self.snapshots.stat.lock_irqsave().replace(snapshot);
         drop(old);
         Ok(value)
+    }
+
+    fn metadata_view(&self, inode: ::kext4::Metadata) -> VfsResult<Metadata> {
+        Ok(Metadata {
+            inode: inode.ino.into(),
+            device: 0,
+            nlink: inode.links.into(),
+            mode: NodePermission::from_bits_truncate(inode.mode),
+            node_type: NodeType::from((inode.mode >> 12) as u8),
+            uid: inode.uid,
+            gid: inode.gid,
+            size: inode.size,
+            block_size: self.fs.engine.core.superblock().block_size().into(),
+            blocks: inode.blocks,
+            rdev: axfs_ng_vfs::DeviceId(u64::from(inode.device)),
+            atime: FileTime::new(inode.atime.0, inode.atime.1).ok_or(VfsError::Io)?,
+            mtime: FileTime::new(inode.mtime.0, inode.mtime.1).ok_or(VfsError::Io)?,
+            ctime: FileTime::new(inode.ctime.0, inode.ctime.1).ok_or(VfsError::Io)?,
+        })
     }
 
     // Readers hold the immutable page across delivery to the sink. A

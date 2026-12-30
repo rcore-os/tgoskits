@@ -73,7 +73,7 @@ impl DirNodeOps for Inode {
     }
 
     fn directory_end_cursor(&self) -> VfsResult<DirectoryCursor> {
-        Ok(DirectoryCursor::new(wait(self.identity.stat())?.size))
+        Ok(DirectoryCursor::new(self.identity.stat_sync()?.size))
     }
 }
 

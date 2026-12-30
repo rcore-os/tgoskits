@@ -6,8 +6,7 @@ use core::any::Any;
 use ::kext4::{Operation, Output};
 use axfs_ng_vfs::{
     FileNode, FileTime, FilesystemOps, InodeLock, Metadata, MetadataUpdate, NodeFlags, NodeOps,
-    NodePermission, NodeType, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError,
-    VfsFuture, VfsResult,
+    RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsFuture, VfsResult,
 };
 
 use super::{Inode, wait};
@@ -24,7 +23,7 @@ impl NodeOps for Inode {
         &**self.fs()
     }
     fn metadata(&self) -> VfsResult<Metadata> {
-        self.metadata_view(self.identity.stat_sync()?)
+        self.identity.stat_sync()
     }
     fn len(&self) -> VfsResult<u64> {
         Ok(self.identity.stat_sync()?.size)
@@ -52,7 +51,7 @@ impl NodeOps for Inode {
     }
 
     fn metadata_async(&self) -> VfsFuture<'_, Metadata> {
-        Box::pin(async move { self.metadata_view(self.identity.stat().await?) })
+        Box::pin(self.identity.stat())
     }
 
     fn len_async(&self) -> VfsFuture<'_, u64> {
@@ -265,25 +264,6 @@ impl SymlinkOps for Inode {
 }
 
 impl Inode {
-    fn metadata_view(&self, inode: ::kext4::Metadata) -> VfsResult<Metadata> {
-        Ok(Metadata {
-            inode: inode.ino.into(),
-            device: 0,
-            nlink: inode.links.into(),
-            mode: NodePermission::from_bits_truncate(inode.mode),
-            node_type: NodeType::from((inode.mode >> 12) as u8),
-            uid: inode.uid,
-            gid: inode.gid,
-            size: inode.size,
-            block_size: self.fs().engine.core.superblock().block_size().into(),
-            blocks: inode.blocks,
-            rdev: axfs_ng_vfs::DeviceId(u64::from(inode.device)),
-            atime: FileTime::new(inode.atime.0, inode.atime.1).ok_or(VfsError::Io)?,
-            mtime: FileTime::new(inode.mtime.0, inode.mtime.1).ok_or(VfsError::Io)?,
-            ctime: FileTime::new(inode.ctime.0, inode.ctime.1).ok_or(VfsError::Io)?,
-        })
-    }
-
     fn extents(
         &self,
         offset: u64,

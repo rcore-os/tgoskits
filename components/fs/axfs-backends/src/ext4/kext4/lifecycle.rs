@@ -4,7 +4,11 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{future::poll_fn, task::Poll};
+use core::{
+    future::poll_fn,
+    sync::atomic::{AtomicU8, Ordering},
+    task::Poll,
+};
 
 use atomic_waker::AtomicWaker;
 use ax_block::os::sync::Mutex;
@@ -12,7 +16,6 @@ use axfs_ng_vfs::{VfsError, VfsResult};
 
 #[derive(Default)]
 struct State {
-    closing: bool,
     next: u64,
     live: Tickets,
     exclusive: Tickets,
@@ -45,11 +48,23 @@ impl Tickets {
     }
 }
 
-pub(super) struct Lifecycle(Mutex<State>);
+// State transitions are serialized by the ticket lock. These values only
+// authorize sampling immutable snapshots, never block access or publication.
+const OPEN: u8 = 0;
+const FENCED: u8 = 1;
+const CLOSED: u8 = 2;
+
+pub(super) struct Lifecycle {
+    state: Mutex<State>,
+    sampling: AtomicU8,
+}
 
 impl Lifecycle {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new_initialized(State::default())))
+        Arc::new(Self {
+            state: Mutex::new_initialized(State::default()),
+            sampling: AtomicU8::new(OPEN),
+        })
     }
 
     pub(super) fn enter(self: &Arc<Self>) -> VfsResult<Admission> {
@@ -60,11 +75,11 @@ impl Lifecycle {
     // queued layout change must still precede this reader. This check grants
     // no access to backing blocks or permission to start an operation.
     pub(super) fn can_sample(&self) -> VfsResult<bool> {
-        let state = self.0.lock();
-        if state.closing {
-            return Err(VfsError::BadState);
+        match self.sampling.load(Ordering::Acquire) {
+            OPEN => Ok(true),
+            CLOSED => Err(VfsError::BadState),
+            _ => Ok(false),
         }
-        Ok(state.exclusive.first.is_none())
     }
 
     pub(super) async fn shared(self: &Arc<Self>) -> VfsResult<Admission> {
@@ -88,8 +103,8 @@ impl Lifecycle {
     }
 
     fn register(self: &Arc<Self>, exclusive: bool) -> VfsResult<Admission> {
-        let mut state = self.0.lock();
-        if state.closing {
+        let mut state = self.state.lock();
+        if self.sampling.load(Ordering::Relaxed) == CLOSED {
             return Err(VfsError::BadState);
         }
         let id = state.next;
@@ -101,6 +116,7 @@ impl Lifecycle {
         state.live.insert(id);
         if exclusive {
             state.exclusive.insert(id);
+            self.sampling.store(FENCED, Ordering::Release);
         }
         Ok(Admission {
             owner: self.clone(),
@@ -112,8 +128,10 @@ impl Lifecycle {
 
     pub(super) async fn drain(&self, shutdown: bool) {
         let limit = {
-            let mut state = self.0.lock();
-            state.closing |= shutdown;
+            let state = self.state.lock();
+            if shutdown {
+                self.sampling.store(CLOSED, Ordering::Release);
+            }
             if state.live.first.is_none() {
                 return;
             }
@@ -134,7 +152,7 @@ impl Lifecycle {
         let signal = Arc::new(AtomicWaker::new());
         poll_fn(|cx| {
             signal.register(cx.waker());
-            let mut state = self.0.lock();
+            let mut state = self.state.lock();
             if ready(&state) {
                 return Poll::Ready(());
             }
@@ -170,9 +188,16 @@ impl Admission {
 impl Drop for Admission {
     fn drop(&mut self) {
         let waiters = {
-            let mut state = self.owner.0.lock();
+            let mut state = self.owner.state.lock();
             state.live.remove(self.id);
-            state.exclusive.remove(self.id);
+            if state.exclusive.first.is_some() {
+                state.exclusive.remove(self.id);
+                if state.exclusive.first.is_none()
+                    && self.owner.sampling.load(Ordering::Relaxed) != CLOSED
+                {
+                    self.owner.sampling.store(OPEN, Ordering::Release);
+                }
+            }
             core::mem::take(&mut state.waiters)
         };
         for wake in waiters.into_iter().filter_map(|weak| weak.upgrade()) {
@@ -193,7 +218,6 @@ impl CachedWrites {
     const CLOSED: usize = 1 << (usize::BITS - 1);
 
     pub(super) fn acquire(&self) -> VfsResult<()> {
-        use core::sync::atomic::Ordering;
         self.count
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < Self::CLOSED - 1).then(|| count + 1)
@@ -203,14 +227,12 @@ impl CachedWrites {
     }
 
     pub(super) fn release(&self) {
-        use core::sync::atomic::Ordering;
         if self.count.fetch_sub(1, Ordering::AcqRel) == Self::CLOSED + 1 {
             self.drained.wake();
         }
     }
 
     pub(super) async fn close(&self) -> VfsResult<()> {
-        use core::sync::atomic::Ordering;
         if self.count.fetch_or(Self::CLOSED, Ordering::AcqRel) & Self::CLOSED != 0 {
             return Err(VfsError::ResourceBusy);
         }
