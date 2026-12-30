@@ -41,7 +41,7 @@ flowchart TD
 | Actions 分组  | 主要输入                      | 验证内容                                   |
 | ------------- | ----------------------------- | ------------------------------------------ |
 | `Plan CI`   | 工作流事件、Git 历史、CI 配置 | 来源限制、push/PR 去重、配置契约、影响分析 |
-| `Preflight` | `static.toml`               | 格式、软件包发布预检、AxVisor 控制面分层、同步检查、文档与安全代码比例 |
+| `Preflight` | `static.toml`               | 格式、AxVisor 控制面分层、同步检查 |
 | `Workspace` | `workspace.toml`、`boot.toml` | Clippy、std 白名单、工具/组件验证、跨 OS AxLoader 启动 |
 | `ArceOS`    | `arceos.toml`、独立测试声明 | QEMU 套件、启动与 SMP 场景、相关内核测试   |
 | `Starry`    | `starry.toml`               | QEMU 套件、内核测试、已注册板卡测试        |
@@ -73,7 +73,7 @@ flowchart TD
 
 ### 2.3 软件包发布
 
-`release-plz.yml` 在 `dev` 分支 push 或手动触发，使用 stable 工具链按根目录 `release-plz.toml` 运行 Release-plz：`release-plz-release` 执行实际发布，`release-plz-pr` 创建或更新版本发布 PR。两个 job 没有 `needs` 依赖，且仅允许主仓运行，详见[软件包发布](publishing/releases.md)。
+日常开发和版本 PR 都合入 `dev`。维护者手动运行 `release-pr.yml` 更新版本 PR。向 `main` 提 PR 时，`release-plz.yml` 独立检查发布依赖、Release-plz 计划和整批打包。合入 `main` 后对实际提交再次预检，通过后自动发布，详见[软件包发布](publishing/releases.md)。
 
 ## 3. 实现分层
 
@@ -107,6 +107,7 @@ Python 文件均位于 `tools/ci/`。任务工具和各 OS 的适配层决定具
 | `axvisor-nightly.yml`   | AxVisor 非性能 nightly：运行 `axvisor-nightly.toml` 的功能场景              | 只复用矩阵执行器，不等待主 CI 成功             |
 | `benchmarks.yml`        | [基准验证](testing/benchmarks.md)：运行统一性能清单并桥接本次历史增量          | 只复用矩阵执行器，不等待主 CI 成功             |
 | `docs.yml`              | [文档发布](publishing/documentation.md)：构建 Docusaurus 并部署 Pages          | 构建成功后才部署，独立于 Rust、QEMU 和板卡检查 |
-| `release-plz.yml`       | [软件包发布](publishing/releases.md)：发布软件包、创建或更新发布 PR            | 主仓专用，没有等待主 CI 成功的工作流依赖       |
+| `release-pr.yml` | 手动创建或刷新面向 `dev` 的版本 PR | 只允许主仓在 `dev` 手动运行 |
+| `release-plz.yml` | [软件包发布](publishing/releases.md) | 独立检查面向 `main` 的 PR，主仓 `main` 推送通过预检后发布 |
 
 工作流的具体命令和权限是自动化行为的事实来源；仓库保护规则、runner group 授权和外部 registry 状态不由这些 YAML 完整表达。测试框架的内部构建与用例协议由[测试基础设施](../build/test_infra.md)维护。

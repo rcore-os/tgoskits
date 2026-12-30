@@ -76,9 +76,9 @@ Axvisor special contexts --------> ax_std::os::arceos::sync
 - `lockdep`：lock class、依赖图、task held-lock stack、trace 与诊断；
 - `bridge`：只供 `ax-runtime` 调用的非泛型 external-layout 事务。
 
-`bridge` 不是第二套实现。native 锁和 external `ax-sync` wrapper 必须调用同一组内部算法。
-native 路径直接使用本 crate 拥有的布局；bridge 路径把 `ax-sync` 的固定原子字段借用为
-external layout view。禁止 bridge 复制 owner、waiter、grant、donation 或 wake 状态。
+原生锁和经 `ax-sync` 绑定的锁调用同一组内部算法。两种互斥锁都使用 `ax-task` 定义的
+`MutexStorage`，其中的 `PiMutexCore` 和等待序号始终一起借用。自旋锁和读写锁仍借用各自的原子锁字。
+禁止 bridge 复制 owner、waiter、grant、donation 或 wake 状态。
 
 `ax-task` 不直接访问 `ax-irq`。IRQ、preempt、current-thread、scheduler entry、硬中断状态
 以及 lockdep 紧急诊断输出继续通过 `TaskRuntime` 能力边界取得。这样 native 锁属于调度层，
@@ -95,7 +95,7 @@ context capability 必须区分两种 IRQ 所有权：raw local-IRQ save/restore
 `ax-sync` 只拥有 OS 无关 wrapper 所必需的表示与 Rust API：
 
 - 泛型数据 `T`；
-- 固定布局的原子锁状态与 lock metadata；
+- 各锁族的内联存储与锁类元数据；
 - `Deref`/`DerefMut`、RAII guard 和 guard 的 `Drop`；
 - provider 返回的固定布局 `ContextState`；其中 preempt token 与 raw local-IRQ state
   分占两个机器字，不能合并、复用或互相充当无效值；
@@ -156,7 +156,7 @@ Cargo 合并 feature 只扩展可用 API，不改变锁布局、方法表、链�
 
 ### 4.2 锁对象与每次获取的状态
 
-各族的内联存储分别按原生 PI 状态、独占锁字和读写状态字确定容量，不给自旋锁附加等待树。
+互斥锁为后端预留一段不透明的内联空间。自旋锁和读写锁分别只预留独占锁字和读写状态字。
 原生 `const new` 可直接使用。0.5 后端的动态对象用 `new_initialized`，静态对象在发布前
 独占调用 `init_backend`，写入真实的 `INIT` 后才标记就绪。重复预热不得覆盖活对象；
 未预热时 try 失败、查询返回 false、阻塞获取报告错误。销毁时只析构已初始化对象一次。
@@ -235,8 +235,18 @@ try 失败、lockdep 诊断 panic 或部分获取 unwind 时，pending RAII 状�
 7. release、claim、cancel、waiter 注册和 drop 不分配；
 8. drop 只在 waiter tree 为空且没有可达 lock reference 时销毁 external storage。
 
-native mutex 与 `ax-sync` wrapper 的字段可以位于不同对象，但算法、状态转换和顺序必须
-共享同一实现。`ax-sync` 只能承载 external 固定布局，不能重新实现 PI fast path 或 claim。
+使用 `ax_sync::Mutex` 时，锁本身拥有存储的生命周期，`ax-task` 拥有 PI 表示和算法。
+`ax-sync` 保留 8 字节对齐的空间，32 位目标为 48 字节，64 位目标为 72 字节。
+`ax-runtime` 在编译期检查整个 `ax_task::runtime::sync::MutexStorage` 的大小和对齐，
+每次操作都按同一类型借用这段空间。元数据继续使用 `core` 的指针和 32 位原子类型。
+需要宽原子兼容实现的目标只在实际持有 PI 状态的 `ax-task` 选择实现。
+
+全零是这个后端的有效初态。持有者、代次和等待序号均为零，等待树尚未初始化。
+更改字段或原子实现时必须重新核实这一点，容量检查无法证明初值有效。
+静态锁在发布前就满足初态，无需首次加锁时分配或等待初始化。原有的等待树仍在竞争时
+按需构造，由就绪标记的 Release 写入和 Acquire 读取发布。最后一次独占析构通过
+`PiMutexCore::drop` 回收已初始化的等待树。宿主测试绑定只使用一个独立的机器字作为线程标识，
+分配耗尽时拒绝复用。以上绑定都不能与需要显式预热的后端混用。
 
 POSIX pthread 因 C ABI 无法保存 Rust guard，只能经专用 wrapper 泄漏 guard，并调用隐藏
 的 `unsafe force_unlock`；该路径仍须验证当前 task 是 owner。

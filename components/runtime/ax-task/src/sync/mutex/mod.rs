@@ -23,10 +23,20 @@ pub use self::pi_core::*;
 /// wake happen after that metadata guard has been released.
 pub(super) struct MutexBackend {
     rt_lock: bool,
-    core: PiMutexCore,
-    next_waiter_sequence: AtomicU64,
+    storage: MutexStorage,
     #[cfg(feature = "lockdep")]
     pub(crate) lockdep: super::lockdep::LockdepMap,
+}
+
+/// Complete lock-local PI state shared by task locks and the runtime binding.
+///
+/// The runtime constructs this value in zero-filled inline storage. Every
+/// field must admit that representation as its initial state: the core has
+/// no owner, generation or published waiter tree, and the sequence starts at
+/// zero. Keep this invariant in sync with `new` and [`PiMutexCore::new`].
+pub struct MutexStorage {
+    core: PiMutexCore,
+    next_waiter_sequence: AtomicU64,
 }
 
 /// Borrowed execution state for the unique native PI-mutex algorithm.
@@ -62,8 +72,7 @@ impl MutexBackend {
     pub const fn new() -> Self {
         Self {
             rt_lock: false,
-            core: PiMutexCore::new(),
-            next_waiter_sequence: AtomicU64::new(0),
+            storage: MutexStorage::new(),
             #[cfg(feature = "lockdep")]
             lockdep: super::lockdep::LockdepMap::new(),
         }
@@ -77,7 +86,7 @@ impl MutexBackend {
     }
 
     const fn algorithm(&self) -> PiMutexAlgorithm<'_> {
-        let mut algorithm = PiMutexAlgorithm::new(self.core.view(), &self.next_waiter_sequence);
+        let mut algorithm = self.storage.algorithm();
         algorithm.rt_lock = self.rt_lock;
         algorithm
     }
@@ -88,24 +97,26 @@ impl MutexBackend {
     }
 }
 
-impl<'lock> PiMutexAlgorithm<'lock> {
-    pub(in crate::sync) const fn new(
-        core: PiMutexCoreView<'lock>,
-        next_waiter_sequence: &'lock AtomicU64,
-    ) -> Self {
+impl MutexStorage {
+    const fn new() -> Self {
         Self {
-            rt_lock: false,
-            core,
-            next_waiter_sequence,
+            core: PiMutexCore::new(),
+            next_waiter_sequence: AtomicU64::new(0),
         }
     }
 
-    pub(in crate::sync) fn is_owned_by_current(&self) -> bool {
-        Self::core_is_owned_by_current(self.core)
+    pub(in crate::sync) const fn algorithm(&self) -> PiMutexAlgorithm<'_> {
+        PiMutexAlgorithm {
+            rt_lock: false,
+            core: self.core.view(),
+            next_waiter_sequence: &self.next_waiter_sequence,
+        }
     }
+}
 
-    pub(in crate::sync) fn core_is_owned_by_current(core: PiMutexCoreView<'_>) -> bool {
-        core.is_owned_by(Self::current_task_id())
+impl PiMutexAlgorithm<'_> {
+    pub(in crate::sync) fn is_owned_by_current(&self) -> bool {
+        self.core.is_owned_by(Self::current_task_id())
     }
 
     #[inline(always)]
@@ -372,11 +383,7 @@ impl<'lock> PiMutexAlgorithm<'lock> {
     }
 
     pub(in crate::sync) unsafe fn unlock_pi(&self) {
-        // SAFETY: forwarded from this method's raw-mutex ownership contract.
-        unsafe { Self::unlock_core(self.core) };
-    }
-
-    pub(in crate::sync) unsafe fn unlock_core(core: PiMutexCoreView<'_>) {
+        let core = self.core;
         let current = Self::current_task_id();
         // SAFETY: the caller is the PI mutex owner and retains that
         // exclusive authority through this complete release transaction;
@@ -410,11 +417,7 @@ impl<'lock> PiMutexAlgorithm<'lock> {
     }
 
     pub(in crate::sync) fn is_locked(&self) -> bool {
-        Self::core_is_locked(self.core)
-    }
-
-    pub(in crate::sync) fn core_is_locked(core: PiMutexCoreView<'_>) -> bool {
-        core.is_locked()
+        self.core.is_locked()
     }
 }
 
