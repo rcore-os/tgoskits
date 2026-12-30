@@ -19,10 +19,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "starry_test_rounds.h"
 
 #define CONTROL "/proc/dynamic_debug/control"
 #define CONCURRENT_WRITERS 2
-#define TOGGLES_PER_WRITER 128
+#define TOGGLES_PER_WRITER STARRY_TEST_ROUNDS(16, 128)
 
 static char site[512];
 static char enable_cmd[600];
@@ -243,6 +244,7 @@ int main(void) {
     if (failures != 0) {
         return 1;
     }
+    printf("dynamic debug: %d writers completed %d toggles each\n", CONCURRENT_WRITERS, TOGGLES_PER_WRITER);
     printf("STARRY_DYNAMIC_DEBUG_CONTROL_OK\n");
     return 0;
 }

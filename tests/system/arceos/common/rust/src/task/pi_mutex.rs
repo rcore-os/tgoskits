@@ -42,7 +42,8 @@ fn wait_until(mut condition: impl FnMut() -> bool, message: &'static str) {
 }
 
 fn ownerless_lock_rekey_wakes_new_top() {
-    let lock_l = Arc::new(Mutex::new(()));
+    // Donation through native M must rekey the waiter on runtime-bound L.
+    let lock_l = Arc::new(ax_sync::Mutex::new(()));
     let lock_m = Arc::new(Mutex::new(()));
     let owner_gate = Arc::new(AxWaitQueueHandle::new());
     let selected_gate = Arc::new(AxWaitQueueHandle::new());
@@ -171,6 +172,7 @@ fn ownerless_lock_rekey_wakes_new_top() {
         || lock_l_ready.load(Ordering::Acquire),
         "the owner must hold L",
     );
+    assert!(lock_l.try_lock().is_none());
     wait_until(
         || lock_m_ready.load(Ordering::Acquire),
         "the boosted waiter must hold M",
@@ -238,6 +240,13 @@ fn ownerless_lock_rekey_wakes_new_top() {
     selected.join().expect("the selected PI waiter must exit");
     owner.join().expect("the PI owner must exit");
     probe.join().expect("the PI probe must exit");
+
+    // Move the quiescent lock with its initialized waiter tree before reuse.
+    let lock = Arc::into_inner(lock_l).expect("all users of L must have exited");
+    let guard = lock.try_lock().expect("L must be free after both handoffs");
+    assert!(lock.is_owned_by_current());
+    drop(guard);
+    assert!(!lock.is_locked());
 }
 
 pub fn run() -> crate::TestResult {

@@ -1,21 +1,15 @@
 # compile-sim-bench nightly benchmark
 
-这个目录只保存 Compile Simulation 的 nightly benchmark 变体：`qemu-x86_64-benchmark.toml`
-选择 `--benchmark` 模式，`prebuild.sh` 与源码随 benchmark 一起自包含，不依赖
-`apps/starry` 下的 smoke 用例。功能 smoke 仍位于
-`apps/starry/qemu/compile-sim-bench`，负载模型和结果格式见该目录的 README。
+编译模拟的源码、构建脚本、Linux 初始化脚本和性能配置均在本目录维护。
+`qemu-x86_64-benchmark.toml` 选择 `--benchmark` 模式。
+[功能测试](../../../../../apps/starry/qemu/compile-sim-bench/README.md) 使用独立的 smoke 配置，通过相对链接复用这些文件。
+`qemu-x86_64-ltp-hackbench.toml` 仅用于手动诊断同一根文件系统上的 LTP 负载。
 
-`compile-sim-bench.c`、`compile-sim-bench-run.sh`、`prebuild.sh`、
-`linux-compile-sim-init.sh` 和 `build-x86_64-unknown-none.toml` 与
-`apps/starry/qemu/compile-sim-bench` 中的同名文件是刻意镜像的共享载荷，必须逐字节一致。
-`tools/ci/check_ci_routing.py` 会在 Plan CI 中检查这五个文件，任一缺失或内容分叉都会让 CI
-失败；修改共享载荷时必须同步更新两个目录。
-
-通过 xtask 显式选择 nightly 用例：
+通过统一性能入口运行当前 nightly 用例：
 
 ```bash
-cargo xtask starry app qemu \
-  -t benchmark/qemu/compile-sim-bench \
-  --arch x86_64 \
-  --qemu-config qemu-x86_64-benchmark.toml
+cargo xtask benchmark --os linux --test compile-sim
+cargo xtask benchmark --os starry --test compile-sim
 ```
+
+默认参数沿用基准清单中的 x86_64 架构与 `qemu-x86_64-benchmark.toml`；正式采样仅允许这组架构和配置。两条命令各启动一个系统，使用相同配置和同源 rootfs 的独立副本，运行结束后丢弃写入。底层 `cargo xtask starry app qemu -t benchmark/qemu/compile-sim-bench` 仍保留为单端协议诊断入口。

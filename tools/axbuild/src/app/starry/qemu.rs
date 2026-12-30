@@ -25,6 +25,8 @@ use crate::{
     },
 };
 
+pub(crate) mod linux_qemu;
+
 #[derive(Debug)]
 struct LoadedQemuAppCaseFields {
     test_case: TestQemuCase,

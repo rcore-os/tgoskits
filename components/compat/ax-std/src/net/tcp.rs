@@ -98,6 +98,13 @@ impl TcpListener {
         Ok(api::ax_tcp_socket_addr(&self.0)?)
     }
 
+    /// Make `accept` return immediately with `WouldBlock` when the queue is empty.
+    /// Accepted streams keep their default blocking mode.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> StdResult {
+        api::ax_tcp_set_nonblocking(&self.0, nonblocking)?;
+        Ok(())
+    }
+
     /// Accept a new incoming connection from this listener.
     ///
     /// This function will block the calling thread until a new TCP connection

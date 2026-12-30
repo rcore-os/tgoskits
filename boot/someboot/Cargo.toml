@@ -74,6 +74,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 [dependencies]
 ax-newc.workspace = true
+fdt-raw.workspace = true
 rdif-image-core.workspace = true
 thiserror.workspace = true
 log.workspace = true
@@ -85,7 +86,6 @@ anyhow = { workspace = true, default-features = false }
 arrayvec = { version = "0.7", default-features = false }
 byte-unit = { workspace = true }
 byteorder = { version = "1", default-features = false }
-fdt-raw.workspace = true
 heapless = "0.9"
 kernutil = { workspace = true }
 num-align.workspace = true

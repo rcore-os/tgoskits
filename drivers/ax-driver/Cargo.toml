@@ -48,6 +48,7 @@ virtio-input = ["input", "virtio", "pci"]
 virtio-socket = ["vsock", "virtio", "pci", "dep:bitflags", "dep:zerocopy"]
 
 ls2k1000-gmac = ["net", "dep:ax-sync"]
+rk3568-gmac = ["net", "rockchip-soc", "dep:dwmac", "dep:rdif-clk"]
 ahci = ["block", "pci", "dep:ahci-driver"]
 ahci-fdt = ["block", "dep:ahci-driver"]
 ls2k1000-ahci = ["ahci-fdt"]
@@ -194,6 +195,7 @@ crab-usb = { workspace = true, optional = true }
 cqhci-host = { workspace = true, optional = true }
 cv181x-sdhci = { workspace = true, optional = true }
 dma-api.workspace = true
+dwmac = { workspace = true, optional = true }
 dwmmc-host = { workspace = true, optional = true }
 eth-intel = { workspace = true, optional = true }
 fdt-edit = { workspace = true }

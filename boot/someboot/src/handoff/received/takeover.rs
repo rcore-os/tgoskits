@@ -28,24 +28,10 @@ pub(super) fn restore_regions(
             if lo < hi {
                 push(MemoryDescriptor::new_with_range(
                     lo..hi,
-                    decode_kind(region.kind),
+                    memory_kind::decode(region.kind).expect("validated boot memory kind"),
                 ));
             }
         }
-    }
-}
-
-fn decode_kind(kind: u32) -> MemoryType {
-    match kind {
-        memory_kind::FREE => MemoryType::Free,
-        memory_kind::RAM => MemoryType::Ram,
-        memory_kind::KIMAGE => MemoryType::KImage,
-        memory_kind::RESERVED => MemoryType::Reserved,
-        memory_kind::MMIO => MemoryType::Mmio,
-        memory_kind::PER_CPU => MemoryType::PerCpuData,
-        memory_kind::BOOT_DATA => MemoryType::BootData,
-        memory_kind::RECLAIMABLE => MemoryType::BootReclaimable,
-        _ => unreachable!("validated boot memory kind"),
     }
 }
 

@@ -1,6 +1,6 @@
 use ax_cpu::cache::flush_icache_all;
 
-use crate::{arch::head::_head, consts::VM_LOAD_ADDRESS};
+use crate::{arch::head::_head, consts::VM_LOAD_ADDRESS, elf::hot};
 
 // AArch64 重定位类型常量
 const R_AARCH64_RELATIVE: u32 = 1027;
@@ -29,11 +29,35 @@ pub(crate) extern "C" fn try_apply() -> bool {
     }
 }
 
+/// Returns zero on success or a diagnostic code for the physical stop loop.
+///
+/// # Safety
+/// `window_paddr` must be the readable, aligned, immutable two-page handoff
+/// window and the caller must run at the physical entry with translation off.
+pub unsafe extern "C" fn apply_hot(window_paddr: usize) -> usize {
+    let image = sym_addr!(_head);
+    let rela = ext_sym_addr!(__rela_dyn_begin)..ext_sym_addr!(__rela_dyn_end);
+    // SAFETY: the physical entry owns the image and immutable window. The
+    // linker addresses here and in try_apply are all PC-relative.
+    unsafe { hot::apply(window_paddr, image, rela) }
+}
+
 pub fn reset() {
     unsafe {
-        crate::elf::reset(R_AARCH64_RELATIVE);
+        crate::elf::reset(
+            ext_sym_addr!(__rela_dyn_begin) as _,
+            ext_sym_addr!(__rela_dyn_end) as _,
+            R_AARCH64_RELATIVE,
+        );
         flush_icache_all();
     }
+}
+
+/// Restores linked addresses before jumping to the high mapping.
+pub fn reset_hot() {
+    // SAFETY: only the boot CPU is running, both mappings are live, and the
+    // physical pass validated the same AArch64 relative relocations.
+    unsafe { hot::reset(R_AARCH64_RELATIVE, flush_icache_all) };
 }
 
 // pub(crate) fn print_reloc_info() {

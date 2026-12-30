@@ -1,5 +1,5 @@
 use anyhow::Context;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::{
     arceos,
@@ -101,6 +101,11 @@ enum Commands {
         #[command(subcommand)]
         command: starry::Command,
     },
+}
+
+/// Return the root command tree for host tools that compose or display this CLI.
+pub fn command() -> clap::Command {
+    Cli::command()
 }
 
 pub async fn run() -> anyhow::Result<()> {

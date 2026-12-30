@@ -66,6 +66,14 @@ pub(crate) fn initialize_primary(cpu_id: usize) -> Result<(), TaskError> {
     let cpu_count = ax_percpu::cpu_num();
     let nohz_full = crate::build_info::NOHZ_FULL_MASK;
     let exclusive_pool = crate::build_info::EXCLUSIVE_CPU_POOL;
+    #[cfg(feature = "boot-cpu-partition")]
+    let exclusive_pool = {
+        let args = ax_fs_ng::bootargs::tokens(ax_plat::boot::bootargs().unwrap_or_default());
+        boot_exclusive_pool(
+            exclusive_pool,
+            args.iter().map(alloc::string::String::as_str),
+        )?
+    };
     let housekeeping = crate::build_info::HOUSEKEEPING_CPUS;
     configure_irq_housekeeping(cpu_id, cpu_count, exclusive_pool, housekeeping)?;
     if nohz_full != 0 {
@@ -99,6 +107,26 @@ pub(crate) fn initialize_primary(cpu_id: usize) -> Result<(), TaskError> {
     let bootstrap = initialize_current_cpu(cpu_id)?;
     PRIMARY_BOOTSTRAP_THREAD.init_once(PrimaryBootstrapThread(bootstrap));
     Ok(())
+}
+
+// Boot arguments may add reservations, never remove statically isolated CPUs.
+// The same topology check below guards both IRQ routing and task placement.
+#[cfg(any(feature = "boot-cpu-partition", all(test, feature = "host-test")))]
+fn boot_exclusive_pool<'a>(
+    mut pool: u128,
+    args: impl Iterator<Item = &'a str>,
+) -> Result<u128, TaskError> {
+    for arg in args.take_while(|arg| *arg != "--") {
+        let Some(value) = arg.strip_prefix("ax.exclusive_cpu=") else {
+            continue;
+        };
+        let Some(bit) = value.parse().ok().and_then(|cpu| 1_u128.checked_shl(cpu)) else {
+            error!("invalid ax.exclusive_cpu logical CPU: {value}");
+            return Err(TaskError::InvalidConfiguration);
+        };
+        pool |= bit;
+    }
+    Ok(pool)
 }
 
 fn configure_irq_housekeeping(
@@ -430,6 +458,27 @@ pub(super) unsafe fn scheduler_current_cpu_remote_handle() -> CpuRemoteHandle {
 #[cfg(all(test, feature = "host-test"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_reservations_preserve_static_isolation_and_stop_before_init_arguments() {
+        let args = [
+            "ax.exclusive_cpu=2",
+            "ax.exclusive_cpu=3",
+            "--",
+            "ax.exclusive_cpu=0",
+        ];
+        assert_eq!(boot_exclusive_pool(2, args.into_iter()).unwrap(), 0b1110);
+        for arg in [
+            "ax.exclusive_cpu=",
+            "ax.exclusive_cpu=128",
+            "ax.exclusive_cpu=-1",
+        ] {
+            assert!(matches!(
+                boot_exclusive_pool(0, core::iter::once(arg)),
+                Err(TaskError::InvalidConfiguration)
+            ));
+        }
+    }
 
     #[test]
     fn scheduler_remote_handle_uses_pre_pin_current_cpu_area() {

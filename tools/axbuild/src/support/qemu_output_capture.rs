@@ -1,7 +1,7 @@
-//! Cross-platform stdout/stderr tee used only for QEMU success contracts.
+//! Cross-platform stdout/stderr tee for QEMU success contracts and scoped console observers.
 //!
-//! The target's backtrace text is forwarded unchanged.  This module does not
-//! retain blocks, write diagnostic logs, or resolve symbols on the host.
+//! The target's output is forwarded unchanged.  This module does not retain
+//! blocks, write diagnostic logs, or resolve symbols on the host.
 
 use std::io;
 
@@ -14,7 +14,7 @@ mod platform {
         thread::JoinHandle,
     };
 
-    use crate::support::qemu_success::QemuSuccessOutput;
+    use super::OutputChunkCallback;
 
     struct PipeEnds {
         read_fd: i32,
@@ -125,7 +125,7 @@ mod platform {
         reader: Option<JoinHandle<io::Result<()>>>,
     }
 
-    pub(super) fn install(success_output: Option<QemuSuccessOutput>) -> io::Result<PlatformGuard> {
+    pub(super) fn install(mut on_chunk: Option<OutputChunkCallback>) -> io::Result<PlatformGuard> {
         let mut rollback = InstallRollback::new()?;
         let mut pipe = PipeEnds::new()?;
         if unsafe { libc::dup2(pipe.write_fd, libc::STDOUT_FILENO) } < 0
@@ -148,8 +148,8 @@ mod platform {
                     Ok(0) => break,
                     Ok(count) => {
                         let chunk = &buffer[..count];
-                        if let Some(output) = &success_output {
-                            output.append(chunk);
+                        if let Some(callback) = on_chunk.as_mut() {
+                            callback(chunk);
                         }
                         terminal.write_all(chunk)?;
                     }
@@ -201,7 +201,7 @@ mod platform {
         },
     };
 
-    use crate::support::qemu_success::QemuSuccessOutput;
+    use super::OutputChunkCallback;
 
     pub(super) struct PlatformGuard {
         orig_stdout: HANDLE,
@@ -210,7 +210,7 @@ mod platform {
         reader: Option<JoinHandle<io::Result<()>>>,
     }
 
-    pub(super) fn install(success_output: Option<QemuSuccessOutput>) -> io::Result<PlatformGuard> {
+    pub(super) fn install(mut on_chunk: Option<OutputChunkCallback>) -> io::Result<PlatformGuard> {
         let mut read_handle = INVALID_HANDLE_VALUE;
         let mut write_handle = INVALID_HANDLE_VALUE;
         if unsafe { CreatePipe(&mut read_handle, &mut write_handle, std::ptr::null_mut(), 0) } == 0
@@ -244,8 +244,8 @@ mod platform {
                     Ok(0) => break,
                     Ok(count) => {
                         let chunk = &buffer[..count];
-                        if let Some(output) = &success_output {
-                            output.append(chunk);
+                        if let Some(callback) = on_chunk.as_mut() {
+                            callback(chunk);
                         }
                         terminal.write_all(chunk)?;
                     }
@@ -279,6 +279,8 @@ mod platform {
     }
 }
 
+pub(crate) type OutputChunkCallback = Box<dyn FnMut(&[u8]) + Send + 'static>;
+
 pub(crate) struct QemuOutputCaptureGuard {
     #[allow(dead_code)]
     inner: platform::PlatformGuard,
@@ -288,8 +290,20 @@ impl QemuOutputCaptureGuard {
     pub(crate) fn install(
         success_output: Option<crate::support::qemu_success::QemuSuccessOutput>,
     ) -> io::Result<Self> {
+        let on_chunk = success_output.map(|output| {
+            Box::new(move |chunk: &[u8]| output.append(chunk)) as OutputChunkCallback
+        });
         Ok(Self {
-            inner: platform::install(success_output)?,
+            inner: platform::install(on_chunk)?,
+        })
+    }
+
+    pub(crate) fn install_with_callback<F>(mut on_chunk: F) -> io::Result<Self>
+    where
+        F: FnMut(&[u8]) + Send + 'static,
+    {
+        Ok(Self {
+            inner: platform::install(Some(Box::new(move |chunk| on_chunk(chunk))))?,
         })
     }
 }

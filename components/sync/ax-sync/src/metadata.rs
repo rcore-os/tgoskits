@@ -1,6 +1,7 @@
-use core::panic::Location;
-
-use ax_atomic::{AtomicPtr, AtomicU32};
+use core::{
+    panic::Location,
+    sync::atomic::{AtomicPtr, AtomicU32},
+};
 
 /// Lock-class storage whose layout is shared with the native provider.
 #[repr(C)]

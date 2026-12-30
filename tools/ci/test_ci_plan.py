@@ -248,7 +248,7 @@ command = "cargo xtask clippy --all"
             },
             {
                 f"arceos-performance-component-{mode}-orangepi-5-plus": (
-                    f"apps/arceos/component-bench/run.sh board {mode} --raw",
+                    f"cargo xtask benchmark --os arceos --test component-{mode}",
                     "orangepi-5-plus",
                 )
                 for mode in ("load", "call")
@@ -264,6 +264,19 @@ command = "cargo xtask clippy --all"
         rows = arceos_rows + axvisor_rows + starry_qemu_rows + starry_board_rows
         self.assertEqual(len(rows), len(expected_ids))
         self.assertEqual({row["id"] for row in rows}, expected_ids)
+        for row in rows:
+            commands = row["command"].splitlines()
+            systems = (
+                ["linux", "starry"]
+                if row["group"] == ci_plan.STARRY_APPS_BENCHMARK_GROUP
+                else [row["group"].lower()]
+            )
+            test = commands[0].split()[-1]
+            self.assertEqual(
+                commands,
+                [f"cargo xtask benchmark --os {os_name} --test {test}" for os_name in systems],
+                row["id"],
+            )
         self.assertTrue(all(row["performance_report"] for row in rows))
         for row in arceos_rows:
             self.assertEqual(row["group"], "ArceOS")
@@ -294,6 +307,7 @@ command = "cargo xtask clippy --all"
         self.assertTrue(
             all("board" in row["runs_on"] for row in starry_board_rows)
         )
+        self.assertTrue(all("Linux" in row["name"] for row in starry_rows))
         for row in rows:
             self.assertFalse(row["download_xtask_bin_artifact"], row["id"])
             self.assertFalse(row["upload_xtask_bin_artifact"], row["id"])
@@ -321,6 +335,36 @@ command = "cargo xtask clippy --all"
                 ci_plan.replace(context, event_name="pull_request")
             )
 
+    def test_benchmark_commands_require_canonical_invocations_for_each_group(self) -> None:
+        for command in (
+            "bash tests/benchmarks/arceos/runtime-memory/benchmark.sh",
+            "cargo xtask benchmark --os axvisor --test runtime-memory",
+            "echo start\ncargo xtask benchmark --os arceos --test runtime-memory",
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(
+                ci_plan.PlanError,
+                "single canonical `cargo xtask benchmark",
+            ):
+                ci_plan._validate_benchmark_command(
+                    {"group": "ArceOS", "command": command},
+                    "benchmarks.toml:1",
+                )
+
+        linux = "cargo xtask benchmark --os linux --test uvc"
+        starry = "cargo xtask benchmark --os starry --test uvc"
+        for command in (
+            starry,
+            linux,
+            f"{starry}\n{linux}",
+            f"{linux}\n{starry}-rknn",
+            f"{linux}\n{starry} || true",
+        ):
+            with self.subTest(command=command), self.assertRaises(ci_plan.PlanError):
+                ci_plan._validate_benchmark_command(
+                    {"group": ci_plan.STARRY_APPS_BENCHMARK_GROUP, "command": command},
+                    "benchmarks.toml:1",
+                )
+
     def test_axvisor_nightly_rejects_incremental_pr_mode(self):
         with self.assertRaises(ci_plan.PlanError):
             ci_plan.build_axvisor_nightly_plan(self.upstream)
@@ -342,7 +386,7 @@ command = "cargo xtask clippy --all"
                     selections = ci_plan.resolve_suite_selections(
                         ci_plan.WORKSPACE_ROOT,
                         checks,
-                        [f"apps/arceos/{case}"],
+                        [f"tests/benchmarks/arceos/{case}"],
                     )
                     self.assertIn(
                         check["id"],
@@ -362,7 +406,7 @@ command = "cargo xtask clippy --all"
             ("call-build.toml", ("call",)),
             ("src/call.rs", ("call",)),
         ):
-            path = "apps/arceos/component-bench" + (
+            path = "tests/benchmarks/arceos/component-bench" + (
                 f"/{filename}" if filename else ""
             )
             with self.subTest(path=path):
@@ -380,7 +424,7 @@ command = "cargo xtask clippy --all"
                 )
 
     def test_component_benchmark_path_reaches_main_plan_impact(self) -> None:
-        path = "apps/arceos/component-bench/src/dynamic.rs"
+        path = "tests/benchmarks/arceos/component-bench/src/dynamic.rs"
         impact = analyze_changed_paths(
             ci_plan.WORKSPACE_ROOT,
             [Path(path)],
@@ -1022,9 +1066,10 @@ upload_xtask_bin_artifact = true
     def test_benchmark_changes_run_host_checks_without_measurements_on_pr(self) -> None:
         for path, suite_only in (
             ("tests/benchmarks/arceos/runtime-memory/benchmark.sh", True),
+            ("tests/benchmarks/arceos/scheduler-latency-bench/src/lib.rs", True),
             ("tests/benchmarks/starry/block-rw-bench/rust/tests/board_profiles.rs", True),
-            ("apps/arceos/component-bench/module/src/rr.rs", True),
-            ("apps/arceos/task-switch/src/convert.rs", False),
+            ("tests/benchmarks/arceos/component-bench/module/src/rr.rs", True),
+            ("tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/guest/src/convert.rs", True),
             ("tools/axbuild/src/execution/board.rs", False),
         ):
             with self.subTest(path=path):

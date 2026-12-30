@@ -1,35 +1,42 @@
 # block-io-bench
 
-`block-io-bench` is an operator-facing Starry QEMU app for collecting simple
+`block-io-bench` is an operator-facing StarryOS QEMU benchmark for collecting simple
 filesystem read/write throughput numbers from the current root block device.
 
-Run the same NVMe-backed workload on every supported QEMU architecture with:
+Use the unified benchmark entry to run the same NVMe-backed workload with a real
+Linux baseline followed by StarryOS on every supported QEMU architecture:
 
 ```bash
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch x86_64
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch aarch64
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch riscv64
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch loongarch64
+cargo xtask benchmark --os starry --test block-io --arch x86_64
+cargo xtask benchmark --os starry --test block-io --arch aarch64
+cargo xtask benchmark --os starry --test block-io --arch riscv64
+cargo xtask benchmark --os starry --test block-io --arch loongarch64
 ```
+
+以上命令只启动 StarryOS。对比时先用相同参数运行 Linux，例如
+`cargo xtask benchmark --os linux --test block-io --arch x86_64`，再运行对应的 StarryOS 命令。
+两次运行分别使用同源 rootfs 的独立副本，结束后丢弃写入。
 
 The x86_64 SMP matrix uses the same image, NVMe topology, and workload:
 
 ```bash
 for cpus in 1 2 4; do
-  cargo xtask starry app qemu \
-    -t benchmark/block-io-bench \
+  cargo xtask benchmark \
+    --os starry \
+    --test block-io \
     --arch x86_64 \
     --qemu-config "qemu-x86_64-smp${cpus}.toml"
 done
-cargo xtask starry app qemu -t benchmark/block-io-bench --arch x86_64
+cargo xtask benchmark --os starry --test block-io --arch x86_64
 ```
 
 To exercise the explicit single-queue INTx fallback with the same workload,
 run:
 
 ```bash
-cargo xtask starry app qemu \
-  -t benchmark/block-io-bench \
+cargo xtask benchmark \
+  --os starry \
+  --test block-io \
   --arch x86_64 \
   --qemu-config qemu-x86_64-nvme.toml
 ```

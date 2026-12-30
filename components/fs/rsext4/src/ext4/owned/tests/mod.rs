@@ -155,3 +155,221 @@ fn failed_growth_preflight_prevents_publication() {
     );
     assert!(session.publish().is_err());
 }
+
+#[derive(Clone)]
+struct WriteCountingDevice {
+    inner: MemoryDevice,
+    writes: Arc<core::sync::atomic::AtomicUsize>,
+    flushes: Arc<core::sync::atomic::AtomicUsize>,
+}
+
+impl WriteCountingDevice {
+    fn new(inner: MemoryDevice) -> Self {
+        Self {
+            inner,
+            writes: Arc::new(core::sync::atomic::AtomicUsize::new(0)),
+            flushes: Arc::new(core::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        use core::sync::atomic::Ordering;
+        (
+            self.writes.load(Ordering::Relaxed),
+            self.flushes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl BlockIo for WriteCountingDevice {
+    fn read(&mut self, buffer: &mut [u8], sector: SectorId, count: u32) -> Ext4Result<()> {
+        self.inner.read(buffer, sector, count)
+    }
+
+    fn write(&mut self, _buffer: &[u8], _sector: SectorId, _count: u32) -> Ext4Result<()> {
+        use core::sync::atomic::Ordering;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Err(Ext4Error::read_only())
+    }
+
+    fn geometry(&self) -> DeviceGeometry {
+        self.inner.geometry()
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn flush(&mut self) -> Ext4Result<()> {
+        use core::sync::atomic::Ordering;
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn barrier(&mut self) -> Ext4Result<()> {
+        use core::sync::atomic::Ordering;
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn rewrite_superblock(
+    device: &MemoryDevice,
+    mutate: impl FnOnce(&mut crate::superblock::Ext4Superblock),
+) {
+    use crate::{
+        config::{SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE},
+        endian::DiskFormat,
+        superblock::Ext4Superblock,
+    };
+
+    let mut bytes = device.bytes.lock().unwrap();
+    let offset = SUPERBLOCK_OFFSET as usize;
+    let slice = &mut bytes[offset..offset + SUPERBLOCK_SIZE];
+    let mut sb = Ext4Superblock::from_disk_bytes(slice);
+    mutate(&mut sb);
+    sb.update_checksum();
+    sb.to_disk_bytes(slice);
+}
+
+fn rewrite_journal_superblock(
+    device: &MemoryDevice,
+    journal_block: u64,
+    mutate: impl FnOnce(&mut crate::jbd2::jbdstruct::JournalSuperBlock),
+) {
+    use crate::{
+        checksum::jbd2_update_superblock_checksum, config::BLOCK_SIZE, endian::DiskFormat,
+        jbd2::jbdstruct::JournalSuperBlock,
+    };
+
+    let mut bytes = device.bytes.lock().unwrap();
+    let offset = journal_block as usize * BLOCK_SIZE;
+    let slice = &mut bytes[offset..offset + BLOCK_SIZE];
+    let mut jsb = JournalSuperBlock::from_disk_bytes(slice);
+    mutate(&mut jsb);
+    jbd2_update_superblock_checksum(&mut jsb);
+    jsb.to_disk_bytes(slice);
+}
+
+#[test]
+fn strict_read_only_rejects_dirty_volumes_without_writes_and_preserves_forensic_mount() {
+    use crate::{error::ErrorContext, superblock::Ext4Superblock};
+
+    let clean = formatted_device();
+    let mut probe_mount = Ext4::mount(
+        clean.clone(),
+        MountServices::new(TestClock, (), NoopObserver),
+        MountOptions::read_write(),
+    )
+    .unwrap();
+    let journal_block = probe_mount
+        .filesystem
+        .journal_sb_block_start
+        .expect("formatted test image has a journal")
+        .raw();
+    probe_mount.unmount().unwrap();
+
+    // Clean volume mounts, reads, unmounts, and drops with zero writes/flushes.
+    let counted = WriteCountingDevice::new(clean.clone());
+    let mut fs = Ext4::mount_strict_read_only(
+        counted.clone(),
+        MountServices::new(TestClock, (), NoopObserver),
+    )
+    .expect("clean volume must mount strictly read-only");
+    assert!(fs.inode(fs.root_inode()).unwrap().is_directory());
+    fs.unmount().unwrap();
+    drop(fs);
+    assert_eq!(counted.counts(), (0, 0));
+
+    let counted = WriteCountingDevice::new(clean.clone());
+    let fs = Ext4::mount_strict_read_only(
+        counted.clone(),
+        MountServices::new(TestClock, (), NoopObserver),
+    )
+    .expect("clean volume must mount strictly read-only");
+    drop(fs);
+    assert_eq!(counted.counts(), (0, 0));
+
+    // Each unsafe state must fail strict read-only before any write or flush,
+    // while MountOptions::read_only_no_journal_replay retains forensic access.
+    enum DirtyCase {
+        ErrorState,
+        UncleanState,
+        RecoverFlag,
+        LiveOrphan,
+        JournalError,
+        JournalStart,
+    }
+    let cases = [
+        (DirtyCase::ErrorState, "mount:error_state"),
+        (DirtyCase::UncleanState, "mount:unclean_state"),
+        (DirtyCase::RecoverFlag, "mount:journal_recovery_required"),
+        (DirtyCase::LiveOrphan, "mount:live_orphans"),
+        (DirtyCase::JournalError, "mount:journal_error"),
+        (DirtyCase::JournalStart, "mount:journal_recovery_required"),
+    ];
+    for (case, expected_op) in cases {
+        let dirty = MemoryDevice {
+            bytes: Arc::new(Mutex::new(clean.bytes.lock().unwrap().clone())),
+        };
+        match case {
+            DirtyCase::ErrorState => rewrite_superblock(&dirty, |sb| {
+                sb.s_state |= Ext4Superblock::EXT4_ERROR_FS;
+            }),
+            DirtyCase::UncleanState => rewrite_superblock(&dirty, |sb| {
+                sb.s_state &= !Ext4Superblock::EXT4_VALID_FS;
+            }),
+            DirtyCase::RecoverFlag => rewrite_superblock(&dirty, |sb| {
+                sb.s_feature_incompat |= Ext4Superblock::EXT4_FEATURE_INCOMPAT_RECOVER;
+            }),
+            DirtyCase::LiveOrphan => rewrite_superblock(&dirty, |sb| {
+                sb.s_last_orphan = 12;
+            }),
+            DirtyCase::JournalError => rewrite_journal_superblock(&dirty, journal_block, |jsb| {
+                jsb.s_errno = 0xffff_fffb;
+            }),
+            DirtyCase::JournalStart => rewrite_journal_superblock(&dirty, journal_block, |jsb| {
+                jsb.s_start = jsb.s_first;
+            }),
+        }
+
+        let strict_dev = WriteCountingDevice::new(dirty.clone());
+        let error = match Ext4::mount_strict_read_only(
+            strict_dev.clone(),
+            MountServices::new(TestClock, (), NoopObserver),
+        ) {
+            Ok(_) => panic!("strict read-only must reject {expected_op}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), Ext4ErrorKind::Corrupted);
+        assert_eq!(
+            error.context(),
+            Some(ErrorContext::Operation { op: expected_op })
+        );
+        assert_eq!(strict_dev.counts(), (0, 0));
+
+        let forensic_dev = WriteCountingDevice::new(dirty);
+        let forensic = Ext4::mount(
+            forensic_dev.clone(),
+            MountServices::new(TestClock, (), NoopObserver),
+            MountOptions::read_only_no_journal_replay(),
+        );
+        if matches!(case, DirtyCase::LiveOrphan) {
+            // Inode 12 is unallocated in a fresh image, so forensic mode proceeds past
+            // strict header rejection and fails later during orphan-chain validation.
+            let error = match forensic {
+                Ok(_) => panic!("unallocated orphan inode should fail chain validation"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.context(),
+                Some(ErrorContext::Operation {
+                    op: "orphan:empty_inode"
+                })
+            );
+        } else {
+            drop(forensic.expect("read_only_no_journal_replay must preserve forensic inspection"));
+        }
+        assert_eq!(forensic_dev.counts(), (0, 0));
+    }
+}

@@ -14,8 +14,10 @@
 #define INNER_MACHINE "x86_64"
 #elif defined(__aarch64__)
 #define INNER_MACHINE "aarch64"
+#elif defined(__loongarch64)
+#define INNER_MACHINE "loongarch64"
 #else
-#error "The nested init requires RISC-V64, x86_64, or AArch64"
+#error "The nested init requires RISC-V64, x86_64, AArch64, or LoongArch64"
 #endif
 
 static int check_boot(int argc, char **argv)

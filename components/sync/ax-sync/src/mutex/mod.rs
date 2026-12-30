@@ -8,7 +8,6 @@ use core::{
     panic::Location,
 };
 
-use ax_atomic::{AtomicU8, AtomicU64};
 use trait_ffi::def_extern_trait;
 
 use crate::inline_backend::{InlineState, lock_request, lock_storage};
@@ -126,11 +125,22 @@ pub unsafe trait MutexOwnerOps {
     unsafe fn force_unlock(storage: &MutexStorage, lock_addr: usize);
 }
 
+// Preserve the existing inline capacity on both pointer widths. The provider
+// checks its concrete type against this budget, including alignment.
+const MUTEX_BYTES: usize = if usize::BITS == 64 { 72 } else { 48 };
+
+#[repr(C, align(8))]
+struct MutexBytes {
+    bytes: MaybeUninit<[u8; MUTEX_BYTES]>,
+}
+
 lock_storage!(
-    /// Fixed inline storage sized and aligned for the native PI backend.
+    /// Opaque inline storage owned by the bound mutex provider.
     MutexStorage,
-    NativeMutexStorage,
-    NativeMutexStorage::new()
+    MutexBytes,
+    MutexBytes {
+        bytes: MaybeUninit::zeroed()
+    }
 );
 lock_request!(MutexRequest, MutexStorage);
 /// The exact, owned token from one successful mutex acquisition.
@@ -339,53 +349,31 @@ impl<T: ?Sized> Drop for MutexGuard<'_, T> {
     }
 }
 
-/// Number of pointer-sized words reserved for the native PI waiter tree.
-#[doc(hidden)]
-pub const PI_MUTEX_WAIT_STORAGE_WORDS: usize = 5;
-
-/// Storage interpreted only by a const-ready native mutex provider.
-#[repr(C)]
-#[doc(hidden)]
-pub struct NativeMutexStorage {
-    pub owner_word: AtomicU64,
-    pub generation: AtomicU64,
-    pub wait_state: AtomicU8,
-    pub wait_storage: UnsafeCell<[MaybeUninit<usize>; PI_MUTEX_WAIT_STORAGE_WORDS]>,
-    pub next_waiter_sequence: AtomicU64,
-}
-
-impl NativeMutexStorage {
-    const fn new() -> Self {
-        Self {
-            owner_word: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
-            wait_state: AtomicU8::new(0),
-            wait_storage: UnsafeCell::new([MaybeUninit::uninit(); PI_MUTEX_WAIT_STORAGE_WORDS]),
-            next_waiter_sequence: AtomicU64::new(0),
-        }
-    }
-}
-
 impl MutexStorage {
-    /// Borrows the native, const-initialized backing fields.
+    /// Borrows a const-ready backend whose initial representation is all zero.
     ///
     /// # Safety
-    /// The active provider must use the native representation and must never
-    /// install an erased backend in this object.
+    /// The unique provider must use the same `R` for the entire lifetime of
+    /// this mutex, including destruction. All-zero bytes must be a valid,
+    /// unlocked `R`. Never mix this with `init_backend` or access after drop.
     #[doc(hidden)]
-    pub unsafe fn native(&self) -> &NativeMutexStorage {
-        // SAFETY: this provider never reinterprets the native bytes.
-        unsafe { self.0.native() }
+    pub unsafe fn zeroed_backend<R: Send + Sync + 'static>(&self) -> &R {
+        // SAFETY: the checked inline region starts zeroed. The binding keeps
+        // it a live R, and this borrow prevents movement and destruction.
+        unsafe { &*self.0.zeroed_backend_ptr::<R>() }
     }
 
-    /// Exclusively borrows the native fields for destruction.
+    /// Drops a const-ready backend in place, including an unused mutex.
     ///
     /// # Safety
-    /// The active provider must use the native representation.
+    /// The binding must satisfy [`Self::zeroed_backend`] for `R`. Call once
+    /// at final destruction, even if a guard was forgotten. The destructor
+    /// must support that case and no subsequent access is permitted.
     #[doc(hidden)]
-    pub unsafe fn native_mut(&mut self) -> &mut NativeMutexStorage {
-        // SAFETY: the native representation remains initialized.
-        unsafe { self.0.native_mut() }
+    pub unsafe fn destroy_zeroed_backend<R: Send + Sync + 'static>(&mut self) {
+        // SAFETY: the binding identifies the live R. This unique final borrow
+        // excludes all users and the enclosing union has no automatic drop.
+        unsafe { self.0.zeroed_backend_ptr::<R>().drop_in_place() };
     }
 }
 

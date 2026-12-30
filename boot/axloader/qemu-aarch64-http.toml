@@ -1,0 +1,19 @@
+args = [
+  "-machine", "virt",
+  "-global", "virtio-mmio.force-legacy=off",
+  "-cpu", "cortex-a72",
+  "-m", "1G",
+  "-smp", "1",
+  "-nographic",
+  "-drive", "id=disk0,if=none,format=raw,readonly=on,file=${workspace}/target/axbuild/axloader/aarch64-ext4.img",
+  "-device", "virtio-blk-device,drive=disk0",
+  "-device", "virtio-net-device,netdev=net0",
+  "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:3999-:2999",
+  "-serial", "mon:stdio",
+]
+# No firmware sets a baud divisor for the virt PL011 with -kernel.
+cmdline = "axloader.baud=115200 root=/dev/vda ro rootfstype=ext4 axloader.file=/etc/hostname"
+uefi = false
+to_bin = true
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b"]
+timeout = 180

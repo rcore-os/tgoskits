@@ -224,9 +224,8 @@ pub struct PiMutexCore {
 
 /// Borrowed storage of one native PI-mutex state machine.
 ///
-/// The view keeps the algorithm independent from the physical wrapper. Native
-/// [`PiMutexCore`] values and OS-independent fixed-layout storage therefore
-/// execute the same owner, generation, and waiter-lifecycle transitions.
+/// Task locks and runtime-bound locks borrow the same [`PiMutexCore`] type.
+/// The scheduler can also recover this view from a live waiter's raw token.
 #[derive(Clone, Copy, Debug)]
 pub struct PiMutexCoreView<'lock> {
     owner: &'lock AtomicU64,
@@ -237,7 +236,7 @@ pub struct PiMutexCoreView<'lock> {
 impl<'lock> PiMutexCoreView<'lock> {
     /// Creates a PI core view over one physical lock's complete storage.
     #[doc(hidden)]
-    pub(in crate::sync) const fn from_parts(
+    const fn from_parts(
         owner: &'lock AtomicU64,
         generation: &'lock AtomicU64,
         wait_state: &'lock AtomicU8,
@@ -477,30 +476,16 @@ impl Default for PiMutexCore {
 
 impl Drop for PiMutexCore {
     fn drop(&mut self) {
-        destroy_pi_mutex_storage(
-            &mut self.owner,
-            &mut self.generation,
-            &mut self.wait_storage.state,
-            &mut self.wait_storage.words,
-        );
-    }
-}
-
-pub(in crate::sync) fn destroy_pi_mutex_storage(
-    owner: &mut AtomicU64,
-    generation: &mut AtomicU64,
-    wait_state: &mut AtomicU8,
-    wait_words: &mut UnsafeCell<[MaybeUninit<usize>; PI_MUTEX_WAIT_STORAGE_WORDS]>,
-) {
-    *owner.get_mut() = 0;
-    *generation.get_mut() = 0;
-    if let Some(wait_handle) =
-        take_initialized_wait_storage(wait_state.get_mut(), wait_words.get_mut())
-    {
-        // SAFETY: mutable destruction makes every safe reference to this core
-        // unreachable, and the waiter handle verifies its tree is empty before
-        // releasing the inline object.
-        unsafe { crate::thread::drop_pi_mutex_wait_handle(wait_handle) };
+        *self.owner.get_mut() = 0;
+        *self.generation.get_mut() = 0;
+        if let Some(wait_handle) = take_initialized_wait_storage(
+            self.wait_storage.state.get_mut(),
+            self.wait_storage.words.get_mut(),
+        ) {
+            // SAFETY: the core is exclusively borrowed, and the waiter handle
+            // verifies its tree is empty before releasing the inline object.
+            unsafe { crate::thread::drop_pi_mutex_wait_handle(wait_handle) };
+        }
     }
 }
 

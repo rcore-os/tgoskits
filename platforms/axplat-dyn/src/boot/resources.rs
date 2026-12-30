@@ -67,6 +67,16 @@ impl BootIf for BootResources {
         somehal::reclaimed_initramfs().map(|range| PhysicalRange::new(range.start, range.len))
     }
 
+    unsafe fn complete_kexec_boot_takeover(transfer: fn(PhysicalRange) -> bool) {
+        // SAFETY: BootIf requires the new CPU state and exclusive boot phase.
+        // Someboot verifies each retired range before offering it once.
+        unsafe {
+            someboot::kexec::complete_boot_takeover(|range| {
+                transfer(PhysicalRange::new(range.start, range.len))
+            })
+        }
+    }
+
     unsafe fn draw_early_display(draw: &mut EarlyDisplayDraw<'_>) -> bool {
         // SAFETY: BootIf requires exclusive access on the original boot mapping.
         unsafe { somehal::draw_early_display(draw) }

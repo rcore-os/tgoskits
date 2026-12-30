@@ -18,7 +18,5 @@ lock-api = ["dep:lock_api"]
 host-test = []
 
 [dependencies]
-ax-atomic.workspace = true
 trait-ffi.workspace = true
 lock_api = { workspace = true, optional = true }
-
