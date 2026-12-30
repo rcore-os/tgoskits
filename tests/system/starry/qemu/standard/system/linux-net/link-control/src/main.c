@@ -433,6 +433,8 @@ static void delete_tun(int nl, int index)
     readable(nl);
     CHECK(read(nl, &ack, sizeof(ack)) == sizeof(ack));
     CHECK(ack.h.nlmsg_type == NLMSG_ERROR && ack.h.nlmsg_seq == msg.h.nlmsg_seq && ack.error.error == 0);
+    CHECK(ack.h.nlmsg_flags == NLM_F_CAPPED && ack.h.nlmsg_len == sizeof(ack));
+    CHECK(!memcmp(&ack.error.msg, &msg.h, sizeof(msg.h)));
 }
 
 static void check_deleted_queue(int fd)

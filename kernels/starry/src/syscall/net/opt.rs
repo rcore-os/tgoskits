@@ -672,7 +672,7 @@ pub fn sys_getsockopt(
                 AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE,
                 SOL_NETLINK, SOL_SOCKET,
             },
-            netlink::{NETLINK_LIST_MEMBERSHIPS, NETLINK_PKTINFO},
+            netlink::{NETLINK_CAP_ACK, NETLINK_LIST_MEMBERSHIPS, NETLINK_PKTINFO},
         };
 
         if (level, optname) == (SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS) {
@@ -691,6 +691,7 @@ pub fn sys_getsockopt(
 
         let value = match (level, optname) {
             (SOL_NETLINK, NETLINK_PKTINFO) => Some(i32::from(socket.pktinfo())),
+            (SOL_NETLINK, NETLINK_CAP_ACK) => Some(i32::from(socket.cap_ack())),
             (SOL_SOCKET, SO_REUSEADDR) => Some(i32::from(socket.reuse_address())),
             (SOL_SOCKET, SO_PASSCRED) => Some(i32::from(socket.passcred())),
             (SOL_SOCKET, SO_TYPE) => Some(socket.socket_type() as i32),
@@ -956,14 +957,18 @@ pub fn sys_setsockopt(
                 SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE,
                 SO_REUSEADDR, SO_SNDBUF, SO_SNDBUFFORCE, SOL_NETLINK, SOL_SOCKET,
             },
-            netlink::{NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP, NETLINK_PKTINFO},
+            netlink::{NETLINK_ADD_MEMBERSHIP, NETLINK_CAP_ACK, NETLINK_DROP_MEMBERSHIP, NETLINK_PKTINFO},
         };
 
         match (level, optname) {
-            (SOL_NETLINK, NETLINK_PKTINFO) => {
+            (SOL_NETLINK, NETLINK_PKTINFO | NETLINK_CAP_ACK) => {
                 let enabled = optlen as usize >= size_of::<i32>()
                     && read_int_sockopt(current, optval, optlen)? != 0;
-                socket.set_pktinfo(enabled);
+                if optname == NETLINK_CAP_ACK {
+                    socket.set_cap_ack(enabled);
+                } else {
+                    socket.set_pktinfo(enabled);
+                }
                 return Ok(0);
             }
             (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) => {

@@ -61,11 +61,13 @@ use crate::{
 /// Maximum number of queued receive messages per socket.  Matches
 /// libudev's default monitor buffer expectation (~32 messages × 4 KiB).
 const MAX_QUEUED: usize = 128;
+const NLMSG_MIN_TYPE: u16 = 0x10;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_ACK: u16 = 4;
+const NLM_F_CAPPED: u16 = 0x100;
 const NLM_F_ROOT: u16 = 0x100;
 const NLM_F_MATCH: u16 = 0x200;
 const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
@@ -145,7 +147,7 @@ const RTPROT_BOOT: u8 = 3;
 const RTN_UNICAST: u8 = 1;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct NlMsgHdr {
     len: u32,
     ty: u16,
@@ -155,21 +157,12 @@ struct NlMsgHdr {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GenlMsgHdr {
     cmd: u8,
     version: u8,
     reserved: u16,
 }
-
-/// Linux errno values used in `NLMSG_ERROR` payloads. Spelled out
-/// here so the genl controller doesn't depend on a target-specific
-/// errno table.
-#[allow(non_upper_case_globals)]
-const libc_ENOENT: i32 = 2;
-
-#[allow(non_upper_case_globals)]
-const libc_EOPNOTSUPP: i32 = 95;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -179,7 +172,7 @@ struct RtAttr {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct IfInfoMsg {
     family: u8,
     pad: u8,
@@ -271,10 +264,6 @@ impl AddrFilter {
             && self.index.is_none_or(|index| addr.index == index)
             && self.label.as_ref().is_none_or(|label| addr.label == *label)
     }
-
-    fn has_selector(&self) -> bool {
-        self.index.is_some() || self.label.is_some()
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -285,6 +274,7 @@ struct NetlinkState {
     receive_buffer_size: usize,
     passcred: bool,
     pktinfo: bool,
+    cap_ack: bool,
     reuse_address: bool,
     broadcast: bool,
 }
@@ -468,6 +458,14 @@ impl NetlinkSocket {
     pub fn set_pktinfo(&self, enabled: bool) {
         self.state.lock().pktinfo = enabled;
     }
+    /// Whether errors echo only the request header (NETLINK_CAP_ACK).
+    pub fn cap_ack(&self) -> bool {
+        self.state.lock().cap_ack
+    }
+    /// Controls the length of the echoed request, independently of ACK delivery.
+    pub fn set_cap_ack(&self, enabled: bool) {
+        self.state.lock().cap_ack = enabled;
+    }
     pub fn reuse_address(&self) -> bool {
         self.state.lock().reuse_address
     }
@@ -532,185 +530,114 @@ impl NetlinkSocket {
         }
     }
 
-    /// Minimal NETLINK_GENERIC controller responder. Recognizes
-    /// `CTRL_CMD_GETFAMILY` on the controller family (`GENL_ID_CTRL`)
-    /// and either reports the controller itself (for a `nlctrl` name
-    /// query or a `NLM_F_DUMP`) or returns `NLMSG_ERROR(-ENOENT)`
-    /// for any other family name. Any request whose `nlmsg_type` is
-    /// not `GENL_ID_CTRL` — i.e. addressed to an unregistered family
-    /// — also returns `-ENOENT`. This matches what libnl-genl and
-    /// `genl-ctrl-list` need to enumerate the controller and report
-    /// "no other families" cleanly.
-    fn build_genl_response(&self, request: &[u8]) -> StarryResult<Vec<u8>> {
-        if request.len() < size_of::<NlMsgHdr>() + size_of::<GenlMsgHdr>() {
-            return Err(StarryError::InvalidInput);
-        }
-        let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-        let genl = unsafe {
-            request
-                .as_ptr()
-                .add(size_of::<NlMsgHdr>())
-                .cast::<GenlMsgHdr>()
-                .read_unaligned()
-        };
+    /// Walk the aligned messages of a single send. As in netlink_rcv_skb,
+    /// invalid framing ends the walk without undoing earlier messages.
+    fn process_messages(&self, mut bytes: &[u8]) {
         let pid = self.local_pid();
-        let mut response = Vec::new();
-
-        // Unknown family (anything not the controller) → ENOENT.
-        if header.ty != GENL_ID_CTRL {
-            push_nlmsg_error(&mut response, request, pid, -libc_ENOENT);
-            return Ok(response);
+        while bytes.len() >= size_of::<NlMsgHdr>() {
+            let header: NlMsgHdr = bytemuck::pod_read_unaligned(&bytes[..size_of::<NlMsgHdr>()]);
+            let len = header.len as usize;
+            let Some(payload) = bytes.get(size_of::<NlMsgHdr>()..len) else {
+                break;
+            };
+            let mut response = Vec::new();
+            let mut ack = header.flags & NLM_F_ACK != 0;
+            if header.flags & NLM_F_REQUEST != 0 && header.ty >= NLMSG_MIN_TYPE {
+                let result = match self.protocol {
+                    NETLINK_ROUTE => self.route_request(&header, payload, pid, &mut response),
+                    NETLINK_GENERIC => genl_request(&header, payload, pid, &mut response),
+                    _ => return,
+                };
+                match result {
+                    Err(err) => {
+                        self.acknowledge(&header, pid, &bytes[..len], -err.linux_errno().into_raw());
+                        ack = false;
+                    }
+                    Ok(()) if !response.is_empty() => {
+                        // A successful dump finishes with NLMSG_DONE. Dump
+                        // flags overlap CREATE/EXCL for mutation requests.
+                        if is_dump_request(header.flags) {
+                            ack = false;
+                        }
+                        self.deliver_datagram(response);
+                    }
+                    Ok(()) => {}
+                }
+            }
+            if ack {
+                self.acknowledge(&header, pid, &bytes[..len], 0);
+            }
+            bytes = bytes.get(len.next_multiple_of(4)..).unwrap_or_default();
         }
-
-        if genl.cmd != CTRL_CMD_GETFAMILY {
-            // Other controller commands are unimplemented.
-            push_nlmsg_error(&mut response, request, pid, -libc_EOPNOTSUPP);
-            return Ok(response);
-        }
-
-        // Parse attributes to see whether the caller asked for a
-        // specific family by name. NLM_F_DUMP omits the name and
-        // expects all families back — we only have the controller.
-        let attrs_start = size_of::<NlMsgHdr>() + size_of::<GenlMsgHdr>();
-        let want_name = parse_genl_family_name(&request[attrs_start..]);
-
-        let target_is_ctrl = match want_name.as_deref() {
-            None => true, // dump
-            Some(name) => name == "nlctrl",
-        };
-
-        if !target_is_ctrl {
-            push_nlmsg_error(&mut response, request, pid, -libc_ENOENT);
-            return Ok(response);
-        }
-        let is_dump = want_name.is_none();
-        push_ctrl_family(&mut response, header.seq, pid, is_dump);
-        if is_dump {
-            push_done_message(&mut response, header.seq, pid);
-        }
-        Ok(response)
     }
 
-    fn build_route_response(&self, request: &[u8]) -> Option<Vec<u8>> {
-        let pid = self.local_pid();
-        if request.len() < size_of::<NlMsgHdr>() {
-            return None;
-        }
+    /// Success always echoes just the header. An error includes the original
+    /// payload unless the sender requested NETLINK_CAP_ACK.
+    fn acknowledge(&self, header: &NlMsgHdr, pid: u32, request: &[u8], error: i32) {
+        let capped = error == 0 || self.cap_ack();
+        let echo = if capped { &request[..size_of::<NlMsgHdr>()] } else { request };
+        let len = size_of::<i32>() + echo.len();
+        let mut message = Vec::with_capacity(size_of::<NlMsgHdr>() + len.next_multiple_of(4));
+        push_nl_header(&mut message, NLMSG_ERROR, if capped { NLM_F_CAPPED } else { 0 },
+                       header.seq, pid, len);
+        message.extend_from_slice(&error.to_ne_bytes());
+        message.extend_from_slice(echo);
+        message.resize(message.len().next_multiple_of(4), 0);
+        self.deliver_datagram(message);
+    }
 
-        // SAFETY: The fixed-width integer header is inside the checked slice;
-        // read_unaligned permits the request buffer's byte alignment.
-        let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-        let message_len = header.len as usize;
-        if message_len < size_of::<NlMsgHdr>() || message_len > request.len() {
-            return None;
-        }
-        let mut response = Vec::new();
+    fn route_request(
+        &self,
+        header: &NlMsgHdr,
+        payload: &[u8],
+        pid: u32,
+        response: &mut Vec<u8>,
+    ) -> StarryResult {
+        let dump = is_dump_request(header.flags);
+        let multi = if dump { NLM_F_MULTI } else { 0 };
         match header.ty {
             RTM_GETLINK => {
-                let filter = parse_link_filter(request);
-                let mut matched = false;
-                for link in link_infos(&self.network) {
-                    if !filter.matches(&link) {
-                        continue;
-                    }
-                    matched = true;
-                    push_link_message(&mut response, header.seq, pid, &link);
+                let filter = parse_link_filter(payload);
+                if !dump && !filter.has_selector() {
+                    return Err(StarryError::InvalidInput);
                 }
-                if !matched && !is_dump_request(header.flags) && filter.has_selector() {
-                    push_nlmsg_error_from_ax(
-                        &mut response,
-                        request,
-                        pid,
-                        StarryError::NoSuchDevice,
-                    );
-                    return Some(response);
+                for link in link_infos(&self.network) {
+                    if filter.matches(&link) {
+                        push_link_message(response, header.seq, pid, multi, &link);
+                    }
                 }
             }
             RTM_GETADDR => {
-                let payload = &request[size_of::<NlMsgHdr>()..message_len];
                 let filter = parse_addr_filter(payload);
                 for addr in addr_infos(&self.network) {
-                    if !filter.matches(&addr) {
-                        continue;
+                    if filter.matches(&addr) {
+                        push_addr_message(response, header.seq, pid, multi, &addr);
                     }
-                    push_addr_message(&mut response, header.seq, pid, &addr);
                 }
                 if matches!(filter.family, AF_UNSPEC | AF_INET6) && filter.label.is_none() {
-                    if let Err(err) = ipv6::addresses(
-                        &self.network,
-                        &header,
-                        payload,
-                        filter.index,
-                        pid,
-                        &mut response,
-                    ) {
-                        push_nlmsg_error_from_ax(&mut response, request, pid, err);
-                        return Some(response);
-                    }
-                    if filter.family == AF_INET6 && !is_dump_request(header.flags) {
-                        return Some(response);
-                    }
-                }
-                if response.is_empty() && !is_dump_request(header.flags) && filter.has_selector() {
-                    push_nlmsg_error_from_ax(
-                        &mut response,
-                        request,
-                        pid,
-                        StarryError::NoSuchDevice,
-                    );
-                    return Some(response);
+                    ipv6::addresses(&self.network, header, payload, filter.index, pid, response)?;
                 }
             }
-            RTM_GETROUTE => {
-                let payload = &request[size_of::<NlMsgHdr>()..message_len];
-                if let Err(err) = get_routes(&self.network, &header, payload, pid, &mut response) {
-                    push_nlmsg_error_from_ax(&mut response, request, pid, err);
-                    return Some(response);
-                }
-                if !is_dump_request(header.flags) {
-                    return Some(response);
-                }
+            RTM_GETROUTE => get_routes(&self.network, header, payload, pid, response)?,
+            RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK => {
+                return update_link(&self.network, header.ty, payload);
             }
-            RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWROUTE | RTM_DELROUTE => {
-                let payload = &request[size_of::<NlMsgHdr>()..message_len];
-                let result = if header.ty == RTM_DELLINK && header.flags & NLM_F_REQUEST == 0 {
-                    // A notification can request an ACK but cannot delete a link.
-                    Ok(())
-                } else if matches!(header.ty, RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK) {
-                    update_link(&self.network, header.ty, payload)
-                } else {
-                    update_route(&self.network, header.ty, payload)
-                };
-                if header.ty == RTM_DELLINK && result.is_ok() && header.flags & NLM_F_ACK == 0 {
-                    return None;
-                }
-                let error = result.err().map_or(0, |e| -e.linux_errno().into_raw());
-                push_nlmsg_error(&mut response, request, pid, error);
-                return Some(response);
-            }
+            RTM_NEWROUTE | RTM_DELROUTE => return update_route(&self.network, header.ty, payload),
             RTM_NEWADDR | RTM_DELADDR => {
-                let payload = &request[size_of::<NlMsgHdr>()..message_len];
-                let error = match update_address(&self.network, header.ty, payload) {
-                    Ok(()) => 0,
-                    // Linux reports EADDRNOTAVAIL when the requested address
-                    // is not assigned; ax-net uses NotFound for that internal
-                    // state so translate it explicitly for iproute2.
-                    Err(
-                        StarryError::NotFound
-                        | StarryError::Net(ax_net_runtime::NetError::NotFound),
-                    ) if header.ty == RTM_DELADDR => -Errno::EADDRNOTAVAIL.into_raw(),
-                    Err(err) => -err.linux_errno().into_raw(),
-                };
-                push_nlmsg_error(&mut response, request, pid, error);
-                return Some(response);
+                return update_address(&self.network, header.ty, payload).map_err(|err| match err {
+                    StarryError::NotFound | StarryError::Net(ax_net_runtime::NetError::NotFound)
+                        if header.ty == RTM_DELADDR => Errno::EADDRNOTAVAIL.into(),
+                    other => other,
+                });
             }
-            _ => {
-                push_nlmsg_error(&mut response, request, pid, -libc_EOPNOTSUPP);
-                return Some(response);
-            }
+            _ => return Err(StarryError::OperationNotSupported),
         }
-        push_done_message(&mut response, header.seq, pid);
-        Some(response)
+        if dump {
+            push_done_message(response, header.seq, pid);
+        } else if response.is_empty() {
+            return Err(StarryError::NoSuchDevice);
+        }
+        Ok(())
     }
 
     /// Drain at most one queued message into `dst`.  Returns `WouldBlock`
@@ -932,13 +859,8 @@ impl FileLike for NetlinkSocket {
         let total = src.read(&mut request)?;
         request.truncate(total);
 
-        let response = match self.protocol {
-            NETLINK_ROUTE => self.build_route_response(&request),
-            NETLINK_GENERIC => Some(self.build_genl_response(&request)?),
-            _ => None,
-        };
-        if let Some(response) = response {
-            self.deliver_datagram(response);
+        if matches!(self.protocol, NETLINK_ROUTE | NETLINK_GENERIC) {
+            self.process_messages(&request);
         }
         Ok(total)
     }
@@ -1053,7 +975,7 @@ fn addr_infos(network: &NetNamespaceView) -> impl Iterator<Item = AddrInfo> + '_
     })
 }
 
-fn push_link_message(out: &mut Vec<u8>, seq: u32, pid: u32, link: &LinkInfo) {
+fn push_link_message(out: &mut Vec<u8>, seq: u32, pid: u32, flags: u16, link: &LinkInfo) {
     let mut body = Vec::new();
     push_struct(
         &mut body,
@@ -1076,10 +998,10 @@ fn push_link_message(out: &mut Vec<u8>, seq: u32, pid: u32, link: &LinkInfo) {
     push_attr(&mut body, IFLA_TXQLEN, &link.qlen.to_ne_bytes());
     push_attr(&mut body, IFLA_OPERSTATE, &[link.operstate]);
 
-    push_nl_message(out, RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body);
+    push_nl_message(out, RTM_NEWLINK, flags, seq, pid, &body);
 }
 
-fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, addr: &AddrInfo) {
+fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, flags: u16, addr: &AddrInfo) {
     let mut body = Vec::new();
     push_struct(
         &mut body,
@@ -1098,7 +1020,7 @@ fn push_addr_message(out: &mut Vec<u8>, seq: u32, pid: u32, addr: &AddrInfo) {
         push_attr(&mut body, IFA_BROADCAST, &broadcast);
     }
 
-    push_nl_message(out, RTM_NEWADDR, NLM_F_MULTI, seq, pid, &body);
+    push_nl_message(out, RTM_NEWADDR, flags, seq, pid, &body);
 }
 
 fn push_ip_attr(body: &mut Vec<u8>, ty: u16, address: IpAddr) {
@@ -1273,24 +1195,34 @@ fn push_ctrl_family(out: &mut Vec<u8>, seq: u32, pid: u32, multi: bool) {
     push_nl_message(out, GENL_ID_CTRL, flags, seq, pid, &payload);
 }
 
-/// Emit a `NLMSG_ERROR` whose payload echoes the entire original
-/// request — `i32 error` followed by the request bytes. Linux's
-/// `struct nlmsgerr { int error; struct nlmsghdr msg; }` is followed
-/// by the request payload, and libnl `nl_recvmsgs` walks the inner
-/// nlmsghdr's `nlmsg_len` to find the end of the error frame. Echoing
-/// only the header would leave the inner `nlmsg_len` pointing past
-/// the bytes actually written and trip libnl's parser.
-fn push_nlmsg_error(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, error: i32) {
-    let header = unsafe { request_bytes.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-    let req_len = (header.len as usize).min(request_bytes.len());
-    let mut payload = Vec::with_capacity(size_of::<i32>() + req_len);
-    payload.extend_from_slice(&error.to_ne_bytes());
-    payload.extend_from_slice(&request_bytes[..req_len]);
-    push_nl_message(out, NLMSG_ERROR, 0, header.seq, pid, &payload);
-}
-
-fn push_nlmsg_error_from_ax(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, err: StarryError) {
-    push_nlmsg_error(out, request_bytes, pid, -err.linux_errno().into_raw());
+/// Resolve the generic netlink controller or enumerate the published families.
+fn genl_request(
+    header: &NlMsgHdr,
+    payload: &[u8],
+    pid: u32,
+    response: &mut Vec<u8>,
+) -> StarryResult {
+    if header.ty != GENL_ID_CTRL {
+        return Err(Errno::ENOENT.into());
+    }
+    let (fixed, attrs) = payload.split_at_checked(size_of::<GenlMsgHdr>()).ok_or(StarryError::InvalidInput)?;
+    let genl: GenlMsgHdr = bytemuck::pod_read_unaligned(fixed);
+    if genl.cmd != CTRL_CMD_GETFAMILY {
+        return Err(StarryError::OperationNotSupported);
+    }
+    let dump = is_dump_request(header.flags);
+    if !dump {
+        match parse_genl_family_name(attrs).as_deref() {
+            Some("nlctrl") => {}
+            Some(_) => return Err(Errno::ENOENT.into()),
+            None => return Err(StarryError::InvalidInput),
+        }
+    }
+    push_ctrl_family(response, header.seq, pid, dump);
+    if dump {
+        push_done_message(response, header.seq, pid);
+    }
+    Ok(())
 }
 
 fn update_link(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
@@ -1298,8 +1230,7 @@ fn update_link(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryRes
     let (header, attrs) = payload
         .split_at_checked(size_of::<IfInfoMsg>())
         .ok_or(StarryError::InvalidInput)?;
-    // SAFETY: the checked header consists only of integer fields.
-    let link = unsafe { header.as_ptr().cast::<IfInfoMsg>().read_unaligned() };
+    let link: IfInfoMsg = bytemuck::pod_read_unaligned(header);
     let name = if ty == RTM_DELLINK {
         let mut name = None;
         attributes(attrs, |attr, data| {
@@ -1501,23 +1432,11 @@ fn value<const N: usize>(bytes: &[u8]) -> StarryResult<[u8; N]> {
     bytes.try_into().map_err(|_| StarryError::InvalidInput)
 }
 
-fn parse_link_filter(request: &[u8]) -> LinkFilter {
-    if request.len() < size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>() {
+fn parse_link_filter(payload: &[u8]) -> LinkFilter {
+    let Some((fixed, attrs)) = payload.split_at_checked(size_of::<IfInfoMsg>()) else {
         return LinkFilter::default();
-    }
-    let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-    let msg_len = (header.len as usize).min(request.len());
-    if msg_len < size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>() {
-        return LinkFilter::default();
-    }
-    let info = unsafe {
-        request
-            .as_ptr()
-            .add(size_of::<NlMsgHdr>())
-            .cast::<IfInfoMsg>()
-            .read_unaligned()
     };
-    let attrs = &request[size_of::<NlMsgHdr>() + size_of::<IfInfoMsg>()..msg_len];
+    let info: IfInfoMsg = bytemuck::pod_read_unaligned(fixed);
     LinkFilter {
         index: (info.index > 0).then_some(info.index),
         name: parse_string_attr(attrs, IFLA_IFNAME),

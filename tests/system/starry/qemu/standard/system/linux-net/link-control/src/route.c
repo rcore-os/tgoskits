@@ -86,8 +86,53 @@ static void metadata(int fd, char *boundary)
     }
 }
 
+// netlink_rcv_skb walks all messages, skips non-requests, and acknowledges
+// control messages without dispatching their payload to rtnetlink.
+static void acknowledgements(int fd)
+{
+    struct {
+        struct nlmsghdr h;
+        uint8_t family;
+    } batch[3] = {0};
+    for (unsigned i = 0; i < 3; ++i) {
+        batch[i].h.nlmsg_len = NLMSG_LENGTH(1);
+        batch[i].h.nlmsg_type = RTM_GETROUTE;
+        batch[i].h.nlmsg_seq = 90 + i;
+    }
+    batch[1].h.nlmsg_flags = NLM_F_ACK | NLM_F_REQUEST;
+    batch[1].h.nlmsg_type = NLMSG_NOOP;
+    batch[2].h.nlmsg_flags = NLM_F_REQUEST;
+    CHECK(write(fd, batch, sizeof(batch)) == sizeof(batch));
+    struct response reply;
+    readable(fd);
+    CHECK(read(fd, &reply, sizeof(reply)) == NLMSG_LENGTH(sizeof(struct nlmsgerr)));
+    CHECK(reply.h.nlmsg_type == NLMSG_ERROR && reply.h.nlmsg_flags == NLM_F_CAPPED);
+    CHECK(reply.h.nlmsg_seq == 91 && reply.error.error == 0);
+    CHECK(!memcmp(&reply.error.msg, &batch[1].h, sizeof(reply.error.msg)));
+    readable(fd);
+    ssize_t n = read(fd, &reply, sizeof(reply));
+    CHECK(n > 0 && !(reply.h.nlmsg_flags & NLM_F_CAPPED));
+    validate(&reply, n, 92);
+    int cap = 1;
+    CHECK(setsockopt(fd, SOL_NETLINK, NETLINK_CAP_ACK, &cap, sizeof(cap)) == 0);
+    socklen_t length = sizeof(cap);
+    cap = 0;
+    CHECK(getsockopt(fd, SOL_NETLINK, NETLINK_CAP_ACK, &cap, &length) == 0);
+    CHECK(cap == 1 && length == sizeof(cap));
+    request_error(fd, 93);
+    readable(fd);
+    CHECK(read(fd, &reply, sizeof(reply)) == NLMSG_LENGTH(sizeof(struct nlmsgerr)));
+    CHECK(reply.h.nlmsg_type == NLMSG_ERROR && reply.h.nlmsg_flags == NLM_F_CAPPED);
+    CHECK(reply.h.nlmsg_seq == 93 && reply.error.error < 0);
+    CHECK(reply.error.msg.nlmsg_seq == 93 && reply.error.msg.nlmsg_len == NLMSG_LENGTH(1));
+    cap = 0;
+    CHECK(setsockopt(fd, SOL_NETLINK, NETLINK_CAP_ACK, &cap, sizeof(cap)) == 0);
+    CHECK(recv(fd, &reply, sizeof(reply), MSG_DONTWAIT) == -1 && errno == EAGAIN);
+}
+
 void check_message_faults(int fd, int packet)
 {
+    acknowledgements(fd);
     long page = sysconf(_SC_PAGESIZE);
     CHECK(page > 0);
     char *mem = mmap(NULL, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
