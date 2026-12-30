@@ -114,6 +114,7 @@ pub mod nvme_direct_dma;
         feature = "task-ipi",
         feature = "task-irq",
         feature = "task-kernel-timer",
+        feature = "task-message-queue",
         feature = "task-executor",
         feature = "task-mutex",
         feature = "task-nohz-full",
