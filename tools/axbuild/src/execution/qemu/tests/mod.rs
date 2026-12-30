@@ -54,13 +54,11 @@ fn resolve_smp_qemu_arg_handles_overrides_topologies_fallbacks_and_errors() {
     );
     assert_eq!(fallback_default.args, vec!["-m", "256M", "-smp", "1"]);
 
-    // Unparseable, duplicate, or valueless `-smp` fails explicitly without overwriting args.
+    // Unparseable or zero TOML `-smp` values fail explicitly without overwriting args.
     for invalid_args in [
         vec!["-smp", "sockets=2,cores=2"],
         vec!["-smp", "invalid"],
         vec!["-smp", "0"],
-        vec!["-smp"],
-        vec!["-smp", "2", "-smp", "5"],
     ] {
         let mut invalid = qemu_with_args(&invalid_args);
         let original = invalid.args.clone();
@@ -69,6 +67,26 @@ fn resolve_smp_qemu_arg_handles_overrides_topologies_fallbacks_and_errors() {
             "expected invalid `-smp` {invalid_args:?} to fail"
         );
         assert_eq!(invalid.args, original);
+    }
+
+    // Structurally malformed `-smp` options (duplicate, trailing missing value, or
+    // missing value before another option) fail before mutation even when CLI
+    // `--smp` is specified.
+    for malformed_args in [
+        vec!["-smp", "2", "-smp", "5"],
+        vec!["-smp"],
+        vec!["-smp", "-m", "256M"],
+    ] {
+        for explicit_smp in [None, Some(3)] {
+            let mut malformed = qemu_with_args(&malformed_args);
+            let original = malformed.args.clone();
+            assert!(
+                resolve_smp_qemu_arg(&mut malformed, explicit_smp, Some(4)).is_err(),
+                "expected malformed `-smp` {malformed_args:?} with explicit_smp={explicit_smp:?} \
+                 to fail"
+            );
+            assert_eq!(malformed.args, original);
+        }
     }
 }
 

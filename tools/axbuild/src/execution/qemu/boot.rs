@@ -68,6 +68,11 @@ pub(crate) fn smp_from_qemu_arg(qemu: &QemuConfig) -> Option<usize> {
 
 /// Resolves and normalizes QEMU `-smp` arguments shared by planning and execution.
 ///
+/// Structural validation runs before any mutation: duplicate `-smp` options or a
+/// `-smp` option without a value (at the end of `qemu.args` or immediately
+/// followed by another option starting with `-`) fail explicitly without
+/// modifying `qemu.args`, even when `explicit_smp` is set.
+///
 /// Priority:
 /// 1. Explicit CLI override (`explicit_smp`), replacing or appending `-smp`.
 /// 2. Explicit `-smp` already present in `qemu.args`, preserved verbatim while
@@ -79,27 +84,37 @@ pub(crate) fn resolve_smp_qemu_arg(
     explicit_smp: Option<usize>,
     max_cpu_num: Option<usize>,
 ) -> anyhow::Result<usize> {
+    {
+        let args = QemuArgs::new(&qemu.args);
+        let smp_count = args.option_count("-smp");
+        if smp_count > 1 {
+            bail!("QEMU config contains duplicate `-smp` options");
+        }
+        if smp_count == 1 {
+            match args.option_value("-smp") {
+                None => bail!("QEMU config `-smp` option is missing a value"),
+                Some(raw) if raw.starts_with('-') => {
+                    bail!("QEMU config `-smp` option is missing a value before `{raw}`");
+                }
+                Some(raw) if explicit_smp.is_none() => {
+                    let Some(cpu_num) = parse_smp_qemu_value(raw) else {
+                        bail!(
+                            "invalid QEMU `-smp` argument `{raw}`: unable to parse guest CPU count"
+                        );
+                    };
+                    return Ok(cpu_num);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
     if let Some(cpu_num) = explicit_smp {
         anyhow::ensure!(
             cpu_num > 0,
             "explicit QEMU `-smp` CPU count must be greater than zero"
         );
         apply_smp_qemu_arg(qemu, Some(cpu_num));
-        return Ok(cpu_num);
-    }
-
-    let args = QemuArgs::new(&qemu.args);
-    let smp_count = args.option_count("-smp");
-    if smp_count > 1 {
-        bail!("QEMU config contains duplicate `-smp` options");
-    }
-    if smp_count == 1 {
-        let Some(raw) = args.option_value("-smp") else {
-            bail!("QEMU config `-smp` option is missing a value");
-        };
-        let Some(cpu_num) = smp_from_qemu_arg(qemu) else {
-            bail!("invalid QEMU `-smp` argument `{raw}`: unable to parse guest CPU count");
-        };
         return Ok(cpu_num);
     }
 
