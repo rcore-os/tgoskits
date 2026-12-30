@@ -4,7 +4,7 @@
 //! libudev / iproute2 / genl-ctrl-list interop:
 //!
 //! - `NETLINK_KOBJECT_UEVENT` (15): subscribe to kernel uevent broadcasts;
-//!   listener side only — kernel emitters call [`broadcast`].
+//!   and exchange explicitly addressed user datagrams.
 //! - `NETLINK_ROUTE` (0): rtnetlink socket; `bind` + `read`/`recv` work,
 //!   exposes link, address and IPv4/IPv6 route control in the creating namespace.
 //! - `NETLINK_GENERIC` (16): same shape as NETLINK_ROUTE — a queued byte
@@ -13,7 +13,7 @@
 //! The kernel calls [`broadcast`] with a protocol id, a group bit, and a
 //! byte payload; every socket subscribed to that protocol + group
 //! gets the payload pushed into its receive queue and its pollers woken.
-//! Queue full → drop (matches Linux `sock_queue_rcv_skb_reason()`).
+//! Kernel events are best-effort. User unicast waits for receive space unless nonblocking.
 
 mod ipv6;
 
@@ -23,18 +23,18 @@ use alloc::{
     format,
     string::String,
     sync::{Arc, Weak},
-    vec,
     vec::Vec,
 };
 use core::{
     mem::size_of,
+    task::Poll,
     net::{IpAddr, Ipv4Addr},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use ax_lazyinit::LazyLock;
 use ax_net_runtime::{
-    InterfaceFlags, InterfaceId, InterfaceKind, IpCidr, RouteInfo, options::UnixCredentials,
+    InterfaceFlags, InterfaceId, InterfaceKind, IpCidr, RouteInfo, options::{DEFAULT_SOCKET_BUFFER, UnixCredentials},
 };
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -54,13 +54,10 @@ use crate::{
     sync::Mutex,
     task::{
         current_user_task,
-        future::{block_on_user, poll_io},
+        future::{block_on_user, poll_io, poll_shared},
     },
 };
 
-/// Maximum number of queued receive messages per socket.  Matches
-/// libudev's default monitor buffer expectation (~32 messages × 4 KiB).
-const MAX_QUEUED: usize = 128;
 const NLMSG_MIN_TYPE: u16 = 0x10;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -266,12 +263,15 @@ impl AddrFilter {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct NetlinkState {
     addr: Option<sockaddr_nl>,
     memberships: Option<u64>,
     registered: bool,
+    send_buffer_size: usize,
     receive_buffer_size: usize,
+    queued_bytes: usize,
+    queue: VecDeque<NetlinkDatagram>,
     passcred: bool,
     pktinfo: bool,
     cap_ack: bool,
@@ -287,7 +287,7 @@ pub struct NetlinkSocket {
     non_blocking: AtomicBool,
     poll_rx: PollSet,
     state: Mutex<NetlinkState>,
-    queue: Mutex<VecDeque<NetlinkDatagram>>,
+    space_available: PollSet,
 }
 
 #[derive(Clone)]
@@ -296,6 +296,22 @@ struct NetlinkDatagram {
     groups: u32,
     port: u32,
     credentials: Option<UnixCredentials>,
+}
+
+impl NetlinkDatagram {
+    // Charge each recipient for its queue entry and payload, including
+    // multicast data shared with other recipients.
+    fn charge(&self) -> usize {
+        size_of::<Self>() + self.payload.len()
+    }
+}
+
+impl Drop for NetlinkSocket {
+    fn drop(&mut self) {
+        // SAFETY: senders only keep weak references while waiting. At this
+        // point they can no longer upgrade and must recheck for peer loss.
+        unsafe { self.space_available.wake_all(IoEvents::OUT) };
+    }
 }
 
 pub struct NetlinkRead {
@@ -326,8 +342,12 @@ impl NetlinkSocket {
             socket_type,
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
-            state: Mutex::new(NetlinkState::default()),
-            queue: Mutex::new(VecDeque::with_capacity(MAX_QUEUED)),
+            state: Mutex::new(NetlinkState {
+                send_buffer_size: DEFAULT_SOCKET_BUFFER,
+                receive_buffer_size: DEFAULT_SOCKET_BUFFER,
+                ..Default::default()
+            }),
+            space_available: PollSet::new(),
         })
     }
 
@@ -443,9 +463,24 @@ impl NetlinkSocket {
         }
     }
 
-    pub fn set_receive_buffer_size(&self, size: usize) {
-        self.state.lock().receive_buffer_size = size;
+    pub fn send_buffer_size(&self) -> usize {
+        self.state.lock().send_buffer_size
     }
+
+    pub fn set_send_buffer_size(&self, bytes: usize) {
+        self.state.lock().send_buffer_size = bytes;
+    }
+
+    pub fn receive_buffer_size(&self) -> usize {
+        self.state.lock().receive_buffer_size
+    }
+
+    pub fn set_receive_buffer_size(&self, bytes: usize) {
+        self.state.lock().receive_buffer_size = bytes;
+        // SAFETY: the new limit is visible and no queue lock is held.
+        unsafe { self.space_available.wake(IoEvents::OUT) };
+    }
+
     pub fn passcred(&self) -> bool {
         self.state.lock().passcred
     }
@@ -491,21 +526,51 @@ impl NetlinkSocket {
 
     /// Enqueue a kernel-originated datagram and wake readers.
     pub fn deliver_datagram(&self, payload: Vec<u8>) {
-        self.enqueue(NetlinkDatagram {
+        self.deliver_response(payload, false);
+    }
+
+    fn deliver_response(&self, payload: Vec<u8>, dump: bool) {
+        self.enqueue(&NetlinkDatagram {
             payload: payload.into(),
             groups: 0,
             port: 0,
             credentials: None,
-        });
+        }, dump);
     }
 
-    fn enqueue(&self, datagram: NetlinkDatagram) {
-        let mut queue = self.queue.lock();
-        if queue.len() < MAX_QUEUED {
-            queue.push_back(datagram);
-            drop(queue);
-            unsafe { self.poll_rx.wake(IoEvents::IN) };
+    fn enqueue(&self, datagram: &NetlinkDatagram, dump: bool) -> bool {
+        let mut state = self.state.lock();
+        let charge = datagram.charge();
+        // netlink_attachskb allows an oversized first packet. A dump can
+        // cross the limit if its allocation starts below the watermark.
+        if state.queued_bytes >= state.receive_buffer_size
+            || (!dump && !state.queue.is_empty()
+                && charge > state.receive_buffer_size - state.queued_bytes)
+        {
+            return false;
         }
+        state.queue.push_back(datagram.clone());
+        state.queued_bytes += charge;
+        drop(state);
+        // SAFETY: the complete datagram and its charge are visible together.
+        unsafe { self.poll_rx.wake(IoEvents::IN) };
+        true
+    }
+
+    fn read_request(&self, src: &mut IoSrc) -> StarryResult<Vec<u8>> {
+        let size = src.remaining();
+        if size == 0 {
+            return Err(Errno::ENODATA.into());
+        }
+        if size > self.send_buffer_size().saturating_sub(32) {
+            return Err(Errno::EMSGSIZE.into());
+        }
+        let mut request = Vec::new();
+        request.try_reserve_exact(size).map_err(|_| Errno::ENOBUFS)?;
+        request.resize(size, 0);
+        let copied = src.read(&mut request)?;
+        request.truncate(copied);
+        Ok(request)
     }
 
     fn local_pid(&self) -> u32 {
@@ -559,7 +624,7 @@ impl NetlinkSocket {
                         if is_dump_request(header.flags) {
                             ack = false;
                         }
-                        self.deliver_datagram(response);
+                        self.deliver_response(response, is_dump_request(header.flags));
                     }
                     Ok(()) => {}
                 }
@@ -654,16 +719,15 @@ impl NetlinkSocket {
     /// copied length) so the caller can resize and retry.
     fn read_one(&self, dst: &mut IoDst, peek: bool, truncate: bool) -> StarryResult<NetlinkRead> {
         let msg = {
-            let mut queue = self.queue.lock();
+            let mut state = self.state.lock();
             if peek {
-                let Some(msg) = queue.front() else {
-                    return Err(StarryError::WouldBlock);
-                };
-                msg.clone()
+                state.queue.front().cloned().ok_or(StarryError::WouldBlock)?
             } else {
-                let Some(msg) = queue.pop_front() else {
-                    return Err(StarryError::WouldBlock);
-                };
+                let msg = state.queue.pop_front().ok_or(StarryError::WouldBlock)?;
+                state.queued_bytes -= msg.charge();
+                drop(state);
+                // SAFETY: all waiting sizes can recheck the published free space.
+                unsafe { self.space_available.wake(IoEvents::OUT) };
                 msg
             }
         };
@@ -718,7 +782,7 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
         if group_mask != 0 && subscribed & u64::from(group_mask) == 0 {
             continue;
         }
-        sock.enqueue(datagram.clone());
+        sock.enqueue(&datagram, false);
     }
 }
 
@@ -728,9 +792,13 @@ impl NetlinkSocket {
         self: &Arc<Self>,
         src: &mut IoSrc,
         destination: sockaddr_nl,
+        dontwait: bool,
     ) -> StarryResult<usize> {
         if self.protocol != NETLINK_KOBJECT_UEVENT {
             return self.write(src);
+        }
+        if src.remaining() == 0 {
+            return Err(Errno::ENODATA.into());
         }
         let task = current_user_task();
         let thread = task.as_thread();
@@ -743,13 +811,6 @@ impl NetlinkSocket {
         {
             return Err(StarryError::OperationNotPermitted);
         }
-        let size = src.remaining();
-        if size == 0 {
-            return Err(Errno::ENODATA.into());
-        }
-        if size > 64 * 1024 {
-            return Err(Errno::EMSGSIZE.into());
-        }
         self.bind_address(
             sockaddr_nl {
                 nl_family: AF_NETLINK as _,
@@ -760,9 +821,8 @@ impl NetlinkSocket {
             true,
         )?;
         let port = self.local_addr().nl_pid;
-        let mut payload = vec![0; size];
-        let copied = src.read(&mut payload)?;
-        payload.truncate(copied);
+        let payload = self.read_request(src)?;
+        let copied = payload.len();
         let groups = if destination.nl_groups == 0 {
             0
         } else {
@@ -774,24 +834,44 @@ impl NetlinkSocket {
             port,
             credentials: Some(Socket::current_unix_credentials()),
         };
-        let sockets = NETLINK_SOCKETS.lock();
-        let mut found_unicast = false;
-        for socket in sockets.iter().filter_map(Weak::upgrade) {
+        let mut peer = None;
+        let sockets: Vec<_> = NETLINK_SOCKETS.lock().iter().filter_map(Weak::upgrade).collect();
+        for socket in sockets {
             if socket.protocol != self.protocol || !socket.network.same_namespace(&self.network) {
                 continue;
             }
             let address = socket.local_addr();
-            let unicast = destination.nl_pid != 0 && address.nl_pid == destination.nl_pid;
-            let multicast = address.nl_pid != port
-                && address.nl_pid != destination.nl_pid
-                && address.nl_groups & groups != 0;
-            if unicast || multicast {
-                socket.enqueue(datagram.clone());
+            if destination.nl_pid != 0 && address.nl_pid == destination.nl_pid {
+                peer = Some(Arc::downgrade(&socket));
+            } else if address.nl_pid != port && address.nl_groups & groups != 0 {
+                socket.enqueue(&datagram, false);
             }
-            found_unicast |= unicast;
         }
-        if destination.nl_pid != 0 && !found_unicast {
-            return Err(Errno::ECONNREFUSED.into());
+        if destination.nl_pid != 0 {
+            let peer = peer.ok_or(Errno::ECONNREFUSED)?;
+            let nonblocking = dontwait || self.nonblocking();
+            let wait = poll_shared(
+                || {
+                    let Some(receiver) = peer.upgrade() else {
+                        return Poll::Ready(Err(StarryError::from(Errno::ECONNREFUSED)));
+                    };
+                    if receiver.enqueue(&datagram, false) {
+                        Poll::Ready(Ok(()))
+                    } else if nonblocking {
+                        Poll::Ready(Err(StarryError::WouldBlock))
+                    } else {
+                        Poll::Pending
+                    }
+                },
+                |registrar| {
+                    if let Some(receiver) = peer.upgrade() {
+                        // SAFETY: the registrar owns the registration until
+                        // completion or interruption. poll_shared rechecks after registration.
+                        unsafe { registrar.register(&receiver.space_available, IoEvents::OUT) };
+                    }
+                },
+            );
+            block_on_user(&task, wait).into_result()??;
         }
         Ok(copied)
     }
@@ -854,15 +934,11 @@ impl FileLike for NetlinkSocket {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        let size = src.remaining().min(64 * 1024);
-        let mut request = vec![0; size];
-        let total = src.read(&mut request)?;
-        request.truncate(total);
-
+        let request = self.read_request(src)?;
         if matches!(self.protocol, NETLINK_ROUTE | NETLINK_GENERIC) {
             self.process_messages(&request);
         }
-        Ok(total)
+        Ok(request.len())
     }
 
     fn stat(&self) -> StarryResult<crate::file::Kstat> {
@@ -899,7 +975,7 @@ impl FileLike for NetlinkSocket {
 impl Pollable for NetlinkSocket {
     fn poll(&self) -> IoEvents {
         let mut events = IoEvents::empty();
-        events.set(IoEvents::IN, !self.queue.lock().is_empty());
+        events.set(IoEvents::IN, !self.state.lock().queue.is_empty());
         events.insert(IoEvents::OUT);
         events
     }

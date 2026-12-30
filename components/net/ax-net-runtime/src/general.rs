@@ -17,7 +17,10 @@ use core::{
 use crate::{
     NetError, NetResult,
     config::{DeviceBinding, InterfaceId},
-    options::{Configurable, GetSocketOption, SetSocketOption},
+    options::{
+        Configurable, DEFAULT_SOCKET_BUFFER, GetSocketOption, SetSocketOption, receive_buffer_size,
+        send_buffer_size,
+    },
 };
 
 const SO_PRIORITY_UNPRIVILEGED_MAX: i32 = 6;
@@ -39,6 +42,11 @@ pub(crate) struct GeneralOptions {
     reuse_port: AtomicBool,
     /// Independent socket policy; does not publish other memory or resources.
     broadcast: AtomicBool,
+
+    /// Local and virtual transports publish byte limits independently of
+    /// their data queues. IP sockets keep their limits in the protocol state.
+    send_buffer: AtomicU32,
+    receive_buffer: AtomicU32,
 
     /// Per-socket send timeout in nanoseconds; zero means no timeout.
     send_timeout_nanos: AtomicU64,
@@ -82,6 +90,8 @@ impl GeneralOptions {
             reuse_port: AtomicBool::new(false),
             broadcast: AtomicBool::new(false),
 
+            send_buffer: AtomicU32::new(DEFAULT_SOCKET_BUFFER as u32),
+            receive_buffer: AtomicU32::new(DEFAULT_SOCKET_BUFFER as u32),
             send_timeout_nanos: AtomicU64::new(0),
             recv_timeout_nanos: AtomicU64::new(0),
 
@@ -191,6 +201,10 @@ impl GeneralOptions {
         self.recv_traffic_class.store(enabled, Ordering::Relaxed);
     }
 
+    pub(crate) fn send_buffer(&self) -> usize {
+        self.send_buffer.load(Ordering::Relaxed) as usize
+    }
+
     /// Returns the Linux SO_PRIORITY value configured on this socket.
     pub fn priority(&self) -> i32 {
         self.priority.load(Ordering::Relaxed)
@@ -209,10 +223,8 @@ impl Configurable for GeneralOptions {
     fn get_option_inner(&self, option: &mut GetSocketOption) -> NetResult<bool> {
         use GetSocketOption as O;
         match option {
-            O::Error(error) => {
-                // TODO(mivik): actual logic
-                **error = 0;
-            }
+            O::SendBuffer(size) => **size = self.send_buffer(),
+            O::ReceiveBuffer(size) => **size = self.receive_buffer.load(Ordering::Relaxed) as usize,
             O::NonBlocking(nonblock) => {
                 **nonblock = self.nonblocking();
             }
@@ -290,8 +302,13 @@ impl Configurable for GeneralOptions {
                 self.recv_timeout_nanos
                     .store(timeout.as_nanos() as u64, Ordering::Relaxed);
             }
-            O::SendBuffer(_) | O::ReceiveBuffer(_) => {
-                // TODO(mivik): implement buffer size options
+            O::SendBuffer(size) | O::SendBufferForce(size) => {
+                let bytes = send_buffer_size(*size, matches!(option, O::SendBufferForce(_)));
+                self.send_buffer.store(bytes as u32, Ordering::Relaxed);
+            }
+            O::ReceiveBuffer(size) | O::ReceiveBufferForce(size) => {
+                let bytes = receive_buffer_size(*size, matches!(option, O::ReceiveBufferForce(_)));
+                self.receive_buffer.store(bytes as u32, Ordering::Relaxed);
             }
             O::BindToDevice(interface_id) => {
                 if let Some(id) = *interface_id

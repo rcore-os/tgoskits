@@ -24,7 +24,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+    io::BorrowedBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ax_io::{IoBuf, Read, Write};
 use ax_sync::RawSpinLock;
@@ -185,9 +188,18 @@ impl Endpoint {
         }
     }
 
+    // The endpoint guard serializes recv and SO_ERROR. Both consume the
+    // same reset bit, even if the peer has already dropped the byte rings.
+    fn take_reset(&self, mask: u8) -> bool {
+        if !self.side.reset_pending(mask) {
+            return false;
+        }
+        self.state.publish(self.side.reset() << 2);
+        true
+    }
+
     fn recv_empty(&self, mask: u8) -> NetResult<usize> {
-        if self.side.reset_pending(mask) {
-            self.state.publish(self.side.reset() << 2);
+        if self.take_reset(mask) {
             Err(NetError::ConnectionReset)
         } else if self.side.directions(mask).rx {
             Ok(0)
@@ -436,8 +448,13 @@ impl Configurable for StreamTransport {
         }
 
         match opt {
-            O::SendBuffer(size) => {
-                **size = BUF_SIZE;
+            O::Error(error) => {
+                let reset = self
+                    .endpoint
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|ep| ep.take_reset(ep.state.load()));
+                **error = if reset { 104 } else { 0 }; // ECONNRESET
             }
             O::PassCredentials(enabled) => {
                 **enabled = self.receive_credentials.load(Ordering::Acquire);
@@ -458,6 +475,10 @@ impl Configurable for StreamTransport {
         use SetSocketOption as O;
 
         if self.general.set_option_inner(opt)? {
+            if matches!(opt, O::SendBuffer(_) | O::SendBufferForce(_)) {
+                // SAFETY: the limit is visible before senders retry.
+                unsafe { self.poll_state.wake(IoEvents::OUT) };
+            }
             return Ok(true);
         }
 
@@ -574,10 +595,24 @@ impl TransportOps for StreamTransport {
             let chan = ep.channel.as_mut().ok_or(NetError::BrokenPipe)?;
 
             let count = {
+                let limit = size.min(
+                    self.general
+                        .send_buffer()
+                        .saturating_sub(chan.tx.occupied_len()),
+                );
                 let (left, right) = chan.tx.vacant_slices_mut();
-                let mut count = src.read(unsafe { left.assume_init_mut() })?;
-                if count >= left.len() {
-                    count += src.read(unsafe { right.assume_init_mut() })?;
+                let mut count = 0;
+                for slice in [left, right] {
+                    let len = slice.len().min(limit - count);
+                    if len == 0 {
+                        break;
+                    }
+                    let mut dst = BorrowedBuf::from(&mut slice[..len]);
+                    src.read_buf(dst.unfilled())?;
+                    count += dst.len();
+                    if dst.len() < len {
+                        break;
+                    }
                 }
                 count
             };
@@ -600,7 +635,8 @@ impl TransportOps for StreamTransport {
                     });
                 }
                 chan.tx_bytes_total = chan.tx_bytes_total.saturating_add(count as u64);
-                // Publish bytes only after their ancillary records are visible.
+                // SAFETY: read_buf initialized these consecutive vacant bytes.
+                // Publish only after their ancillary records are visible.
                 unsafe { chan.tx.advance_write_index(count) };
                 wake_poll = Some(ep.peer_poll_update.clone());
                 Ok(count)
@@ -716,10 +752,10 @@ impl Pollable for StreamTransport {
             events.set(IoEvents::HUP, closed.rx && closed.tx);
             events.set(IoEvents::ERR, ep.side.reset_pending(mask));
             // A detached sender can still have outstanding data at the peer.
-            let writable = ep
-                .tx_ring
-                .upgrade()
-                .is_none_or(|tx| !tx.read_is_held() || !tx.is_full());
+            let writable = ep.tx_ring.upgrade().is_none_or(|tx| {
+                !tx.read_is_held()
+                    || (!tx.is_full() && tx.occupied_len() <= self.general.send_buffer() / 4)
+            });
             events.set(IoEvents::OUT, writable);
         } else if let Some((rx, _)) = self.conn_rx.lock().as_ref() {
             events.set(IoEvents::IN, !rx.is_empty());

@@ -19,12 +19,12 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
 use async_channel::TryRecvError;
-use ax_io::{Read, Write};
+use ax_io::{IoBuf, Read, Write};
 use ax_sync::{RawSpinLock, RawSpinRwLock};
 use ax_time::wall_time;
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
@@ -37,7 +37,49 @@ use crate::{
     unix::{AbstractSocketKind, Transport, TransportOps, UnixSocketAddr, with_slot},
 };
 
+/// Both directions share notification and socket policy, never a peer queue.
+/// This object stays alive while a record is held by MSG_PEEK or in transit.
+#[derive(Default)]
+struct SocketState {
+    poll: PollSet,
+    sending: AtomicUsize,
+    receive_timestamp: AtomicBool,
+    receive_credentials: AtomicBool,
+    reset: AtomicBool,
+}
+
+impl SocketState {
+    fn charge(self: &Arc<Self>, len: usize, limit: usize) -> NetResult<SendCharge> {
+        // Like sock_alloc_send_pskb, admit a complete record while the
+        // previous allocation is below sndbuf. Empty records cost space too.
+        let bytes = len + size_of::<Packet>();
+        self.sending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                (used < limit).then_some(used + bytes)
+            })
+            .map_err(|_| NetError::WouldBlock)?;
+        Ok(SendCharge {
+            sender: self.clone(),
+            bytes,
+        })
+    }
+}
+
+struct SendCharge {
+    sender: Arc<SocketState>,
+    bytes: usize,
+}
+
+impl Drop for SendCharge {
+    fn drop(&mut self) {
+        self.sender.sending.fetch_sub(self.bytes, Ordering::AcqRel);
+        // SAFETY: the credit has been returned and no endpoint lock is held.
+        unsafe { self.sender.poll.wake(IoEvents::OUT) };
+    }
+}
+
 struct Packet {
+    _charge: SendCharge,
     /// Datagram payload.
     data: Vec<u8>,
     /// Ancillary messages carried with this datagram.
@@ -49,130 +91,71 @@ struct Packet {
     received_at: Option<Duration>,
 }
 
-/// Receiver plus its poll set: the half a socket reads incoming packets from.
-type PacketRx = (async_channel::Receiver<Packet>, Arc<PollSet>);
-
-struct Channel {
-    /// Sender side of the peer's datagram queue.
+/// A connected socket and a bound address publish the same destination.
+#[derive(Clone)]
+pub(super) struct Channel {
     data_tx: async_channel::Sender<Packet>,
-    /// Poll set woken when data is queued.
-    poll_update: Arc<PollSet>,
-    /// Target receiver's `SO_TIMESTAMP` state.
-    receive_timestamp: Arc<AtomicBool>,
-    /// Target receiver's `SO_PASSCRED` state.
-    receive_credentials: Arc<AtomicBool>,
+    peer: Arc<SocketState>,
 }
 
-pub struct Bind {
-    /// Sender published in the Unix namespace for this bound address.
-    data_tx: async_channel::Sender<Packet>,
-    /// Poll set associated with the receiver bound at this address.
-    poll_update: Arc<PollSet>,
-    /// Bound receiver's `SO_TIMESTAMP` state.
-    receive_timestamp: Arc<AtomicBool>,
-    /// Bound receiver's `SO_PASSCRED` state.
-    receive_credentials: Arc<AtomicBool>,
-}
-impl Bind {
-    fn connect(&self) -> Channel {
-        let tx = self.data_tx.clone();
-        Channel {
-            data_tx: tx,
-            poll_update: self.poll_update.clone(),
-            receive_timestamp: self.receive_timestamp.clone(),
-            receive_credentials: self.receive_credentials.clone(),
-        }
+impl Channel {
+    fn new(receiver: &Arc<SocketState>) -> (Self, async_channel::Receiver<Packet>) {
+        let (data_tx, rx) = async_channel::unbounded();
+        (
+            Self {
+                data_tx,
+                peer: receiver.clone(),
+            },
+            rx,
+        )
     }
 }
 
-/// Server-side halves handed to a seqpacket listener's `accept`.
 struct SeqConnRequest {
-    network: super::NetworkScope,
-    /// Receiver + poll set the accepted socket reads incoming packets from.
-    data_rx: PacketRx,
-    /// Channel the accepted socket sends packets to the client through.
-    connected: Channel,
-    /// Client address reported to `accept`.
+    transport: DgramTransport,
     addr: UnixSocketAddr,
-    /// Client identity used for peer credentials.
-    credentials: UnixCredentials,
-    /// Timestamp state owned by the accepted server socket.
-    receive_timestamp: Arc<AtomicBool>,
-    /// Passcred state owned by the accepted server socket.
-    receive_credentials: Arc<AtomicBool>,
 }
 
-/// Seqpacket listener published in the Unix namespace.
-///
-/// Seqpacket is connection-oriented like stream but preserves message
-/// boundaries like dgram, so `connect`/`accept` exchange packet channels
-/// through this queue (mirroring `stream::Bind`), matching Linux where
-/// `unix_seqpacket_ops` reuses `unix_stream_connect` / `unix_accept`.
 pub struct SeqBind {
     conn_tx: async_channel::Sender<SeqConnRequest>,
     poll_new_conn: Arc<PollSet>,
     listening: Arc<AtomicBool>,
-    /// Passcred state inherited by accepted transports.
-    receive_credentials: Arc<AtomicBool>,
+    receiver: Arc<SocketState>,
 }
+
 impl SeqBind {
-    /// Establish a connection: build a packet channel pair, hand the
-    /// server side to the listener, and return the client side.
     fn connect(
         &self,
-        addr: UnixSocketAddr,
-        credentials: UnixCredentials,
-        client_receive_timestamp: Arc<AtomicBool>,
-        client_receive_credentials: Arc<AtomicBool>,
-        network: super::NetworkScope,
-    ) -> NetResult<(PacketRx, Channel, Arc<PollSet>)> {
+        client: &DgramTransport,
+    ) -> NetResult<(async_channel::Receiver<Packet>, Channel, Arc<PollSet>)> {
         if !self.listening.load(Ordering::Acquire) {
             return Err(NetError::ConnectionRefused);
         }
-        let (tx1, rx1) = async_channel::unbounded();
-        let (tx2, rx2) = async_channel::unbounded();
-        let poll1 = Arc::new(PollSet::new());
-        let poll2 = Arc::new(PollSet::new());
-        let server_receive_timestamp = Arc::new(AtomicBool::new(false));
-        let server_receive_credentials = Arc::new(AtomicBool::new(
-            self.receive_credentials.load(Ordering::Acquire),
-        ));
+        let mut server = DgramTransport::new_seqpacket(client.credentials.clone());
+        server.network = client.network.clone();
+        server.state.receive_credentials.store(
+            self.receiver.receive_credentials.load(Ordering::Acquire),
+            Ordering::Relaxed,
+        );
+        let (to_client, client_rx) = Channel::new(&client.state);
+        let (to_server, server_rx) = Channel::new(&server.state);
+        *server.data_rx.lock() = Some(server_rx);
+        *server.connected.write() = Some(to_client);
+        let addr = client.local_addr.read().clone();
         self.conn_tx
             .try_send(SeqConnRequest {
-                network,
-                data_rx: (rx2, poll2.clone()),
-                connected: Channel {
-                    data_tx: tx1,
-                    poll_update: poll1.clone(),
-                    receive_timestamp: client_receive_timestamp,
-                    receive_credentials: client_receive_credentials,
-                },
+                transport: server,
                 addr,
-                credentials,
-                receive_timestamp: server_receive_timestamp.clone(),
-                receive_credentials: server_receive_credentials.clone(),
             })
             .map_err(|_| NetError::ConnectionRefused)?;
-        // The caller wakes accept waiters after publishing the client endpoint
-        // and releasing namespace, bind-slot, and transport locks.
-        Ok((
-            (rx1, poll1),
-            Channel {
-                data_tx: tx2,
-                poll_update: poll2,
-                receive_timestamp: server_receive_timestamp,
-                receive_credentials: server_receive_credentials,
-            },
-            self.poll_new_conn.clone(),
-        ))
+        Ok((client_rx, to_server, self.poll_new_conn.clone()))
     }
 }
 
-/// Datagram transport for Unix domain sockets.
 pub struct DgramTransport {
     pub(super) network: super::NetworkScope,
     /// Receiver installed when the socket is bound or paired.
-    data_rx: RawSpinLock<Option<(async_channel::Receiver<Packet>, Arc<PollSet>)>>,
+    data_rx: RawSpinLock<Option<async_channel::Receiver<Packet>>>,
     /// Direct peer channel for connected datagram sockets.
     connected: RawSpinRwLock<Option<Channel>>,
     /// Address reported as sender on outgoing datagrams.
@@ -190,16 +173,8 @@ pub struct DgramTransport {
     conn_rx: RawSpinLock<Option<(async_channel::Receiver<SeqConnRequest>, Arc<PollSet>)>>,
     /// True after a bound seqpacket socket enters listening state.
     listening: Arc<AtomicBool>,
-    /// Poll set for local state changes.
-    poll_state: Arc<PollSet>,
-    /// Shared socket options.
+    state: Arc<SocketState>,
     general: GeneralOptions,
-    /// Per-receiver `SO_TIMESTAMP` state shared with channels targeting this
-    /// socket.
-    receive_timestamp: Arc<AtomicBool>,
-    /// Per-receiver `SO_PASSCRED` state shared with channels targeting this
-    /// socket.
-    receive_credentials: Arc<AtomicBool>,
     /// Creator identity used for SO_PEERCRED-style reporting.
     credentials: UnixCredentials,
 }
@@ -215,7 +190,7 @@ impl DgramTransport {
 
     pub(super) fn wake_connected(&self) {
         // Connected peer state is published before waking local pollers.
-        unsafe { self.poll_state.wake(IoEvents::IN | IoEvents::OUT) };
+        unsafe { self.state.poll.wake(IoEvents::IN | IoEvents::OUT) };
     }
 
     /// Create a new unconnected `SOCK_SEQPACKET` transport.
@@ -237,35 +212,8 @@ impl DgramTransport {
             is_seqpacket: socket_type == 5,
             conn_rx: RawSpinLock::new_initialized(None),
             listening: Arc::new(AtomicBool::new(false)),
-            poll_state: Arc::default(),
+            state: Arc::default(),
             general: GeneralOptions::new(socket_type, 1, 0),
-            receive_timestamp: Arc::new(AtomicBool::new(false)),
-            receive_credentials: Arc::new(AtomicBool::new(false)),
-            credentials,
-        }
-    }
-
-    fn new_connected(
-        data_rx: (async_channel::Receiver<Packet>, Arc<PollSet>),
-        connected: Channel,
-        credentials: UnixCredentials,
-        socket_type: i32,
-        receive_timestamp: Arc<AtomicBool>,
-        receive_credentials: Arc<AtomicBool>,
-    ) -> Self {
-        DgramTransport {
-            network: super::NetworkScope::default(),
-            data_rx: RawSpinLock::new_initialized(Some(data_rx)),
-            connected: RawSpinRwLock::new_initialized(Some(connected)),
-            local_addr: RawSpinRwLock::new_initialized(UnixSocketAddr::Unnamed),
-            peeked: RawSpinLock::new_initialized(None),
-            is_seqpacket: socket_type == 5,
-            conn_rx: RawSpinLock::new_initialized(None),
-            listening: Arc::new(AtomicBool::new(false)),
-            poll_state: Arc::default(),
-            general: GeneralOptions::new(socket_type, 1, 0),
-            receive_timestamp,
-            receive_credentials,
             credentials,
         }
     }
@@ -281,41 +229,15 @@ impl DgramTransport {
     }
 
     fn new_pair_typed(credentials: UnixCredentials, socket_type: i32) -> (Self, Self) {
-        let (tx1, rx1) = async_channel::unbounded();
-        let (tx2, rx2) = async_channel::unbounded();
-        let poll1 = Arc::new(PollSet::new());
-        let poll2 = Arc::new(PollSet::new());
-        let timestamp1 = Arc::new(AtomicBool::new(false));
-        let timestamp2 = Arc::new(AtomicBool::new(false));
-        let credentials1 = Arc::new(AtomicBool::new(false));
-        let credentials2 = Arc::new(AtomicBool::new(false));
-        let transport1 = DgramTransport::new_connected(
-            (rx1, poll1.clone()),
-            Channel {
-                data_tx: tx2,
-                poll_update: poll2.clone(),
-                receive_timestamp: timestamp2.clone(),
-                receive_credentials: credentials2.clone(),
-            },
-            credentials.clone(),
-            socket_type,
-            timestamp1.clone(),
-            credentials1.clone(),
-        );
-        let transport2 = DgramTransport::new_connected(
-            (rx2, poll2.clone()),
-            Channel {
-                data_tx: tx1,
-                poll_update: poll1.clone(),
-                receive_timestamp: timestamp1,
-                receive_credentials: credentials1,
-            },
-            credentials,
-            socket_type,
-            timestamp2,
-            credentials2,
-        );
-        (transport1, transport2)
+        let a = Self::new_typed(credentials.clone(), socket_type);
+        let b = Self::new_typed(credentials, socket_type);
+        let (to_a, rx_a) = Channel::new(&a.state);
+        let (to_b, rx_b) = Channel::new(&b.state);
+        *a.data_rx.lock() = Some(rx_a);
+        *b.data_rx.lock() = Some(rx_b);
+        *a.connected.write() = Some(to_b);
+        *b.connected.write() = Some(to_a);
+        (a, b)
     }
 }
 
@@ -328,11 +250,18 @@ impl Configurable for DgramTransport {
         }
 
         match opt {
+            O::Error(error) => {
+                **error = if self.state.reset.swap(false, Ordering::AcqRel) {
+                    104
+                } else {
+                    0
+                };
+            }
             O::PassCredentials(enabled) => {
-                **enabled = self.receive_credentials.load(Ordering::Acquire);
+                **enabled = self.state.receive_credentials.load(Ordering::Acquire);
             }
             O::ReceiveTimestamp(enabled) => {
-                **enabled = self.receive_timestamp.load(Ordering::Acquire);
+                **enabled = self.state.receive_timestamp.load(Ordering::Acquire);
             }
             O::PeerCredentials(cred) => {
                 // Datagram sockets are stateless and do not have a peer, so we
@@ -349,15 +278,23 @@ impl Configurable for DgramTransport {
         use SetSocketOption as O;
 
         if self.general.set_option_inner(opt)? {
+            if matches!(opt, O::SendBuffer(_) | O::SendBufferForce(_)) {
+                // SAFETY: senders will observe the updated socket budget.
+                unsafe { self.state.poll.wake(IoEvents::OUT) };
+            }
             return Ok(true);
         }
 
         match opt {
             O::PassCredentials(enabled) => {
-                self.receive_credentials.store(*enabled, Ordering::Release);
+                self.state
+                    .receive_credentials
+                    .store(*enabled, Ordering::Release);
             }
             O::ReceiveTimestamp(enabled) => {
-                self.receive_timestamp.store(*enabled, Ordering::Release);
+                self.state
+                    .receive_timestamp
+                    .store(*enabled, Ordering::Release);
             }
             _ => return Ok(false),
         }
@@ -382,13 +319,13 @@ impl TransportOps for DgramTransport {
                 conn_tx: tx,
                 poll_new_conn: poll.clone(),
                 listening: self.listening.clone(),
-                receive_credentials: self.receive_credentials.clone(),
+                receiver: self.state.clone(),
             });
             *guard = Some((rx, poll));
             self.local_addr.write().clone_from(local_addr);
             drop(guard);
             drop(slot);
-            unsafe { self.poll_state.wake(IoEvents::IN | IoEvents::OUT) };
+            unsafe { self.state.poll.wake(IoEvents::IN | IoEvents::OUT) };
             return Ok(());
         }
         let mut slot = slot.dgram.lock();
@@ -399,20 +336,14 @@ impl TransportOps for DgramTransport {
         if guard.is_some() {
             return Err(NetError::InvalidInput);
         }
-        let (tx, rx) = async_channel::unbounded();
-        let poll_update = Arc::new(PollSet::new());
-        *slot = Some(Bind {
-            data_tx: tx,
-            poll_update: poll_update.clone(),
-            receive_timestamp: self.receive_timestamp.clone(),
-            receive_credentials: self.receive_credentials.clone(),
-        });
-        *guard = Some((rx, poll_update));
+        let (channel, rx) = Channel::new(&self.state);
+        *slot = Some(channel);
+        *guard = Some(rx);
         self.local_addr.write().clone_from(local_addr);
         drop(guard);
         drop(slot);
         // Datagram bind state is published before waking pollers.
-        unsafe { self.poll_state.wake(IoEvents::IN | IoEvents::OUT) };
+        unsafe { self.state.poll.wake(IoEvents::IN | IoEvents::OUT) };
         Ok(())
     }
 
@@ -442,16 +373,11 @@ impl TransportOps for DgramTransport {
             if self.connected.read().is_some() {
                 return Err(NetError::AlreadyConnected);
             }
-            let client_addr = self.local_addr.read().clone();
             let (client_rx, client_chan, accept_poll) = {
                 let slot = slot.seqpacket.lock();
-                slot.as_ref().ok_or(NetError::ConnectionRefused)?.connect(
-                    client_addr,
-                    self.credentials.clone(),
-                    self.receive_timestamp.clone(),
-                    self.receive_credentials.clone(),
-                    self.network.clone(),
-                )?
+                slot.as_ref()
+                    .ok_or(NetError::ConnectionRefused)?
+                    .connect(self)?
             };
             *self.data_rx.lock() = Some(client_rx);
             *self.connected.write() = Some(client_chan);
@@ -465,7 +391,7 @@ impl TransportOps for DgramTransport {
                 .lock()
                 .as_ref()
                 .ok_or(NetError::NotConnected)?
-                .connect()
+                .clone()
         };
         let mut guard = self.connected.write();
         if guard.is_some() {
@@ -491,103 +417,69 @@ impl TransportOps for DgramTransport {
             return Err(NetError::InvalidInput);
         };
         match rx.try_recv() {
-            Ok(req) => {
-                let mut transport = DgramTransport::new_connected(
-                    req.data_rx,
-                    req.connected,
-                    req.credentials,
-                    5,
-                    req.receive_timestamp,
-                    req.receive_credentials,
-                );
-                transport.network = req.network;
-                Ok((Transport::Dgram(transport), req.addr))
-            }
+            Ok(req) => Ok((Transport::Dgram(req.transport), req.addr)),
             Err(TryRecvError::Empty) => Err(NetError::WouldBlock),
             Err(TryRecvError::Closed) => Err(NetError::ConnectionReset),
         }
     }
 
-    fn try_send(&self, mut src: impl Read, options: &mut SendOptions) -> NetResult<usize> {
-        // Unix datagram/seqpacket sockets do not carry out-of-band data.
-        // Linux `unix_dgram_sendmsg` rejects MSG_OOB with EOPNOTSUPP.
+    fn try_send(&self, mut src: impl Read + IoBuf, options: &mut SendOptions) -> NetResult<usize> {
         if options.flags.contains(crate::SendFlags::OOB) {
             return Err(NetError::OperationNotSupported);
         }
-        let mut message = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match src.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => message.extend_from_slice(&buf[..n]),
-                Err(error) => return Err(error.into()),
-            }
+        if self.is_seqpacket && self.state.reset.swap(false, Ordering::AcqRel) {
+            return Err(NetError::ConnectionReset);
         }
-        let len = message.len();
-        let sender = self.local_addr.read().clone();
-        let mut cmsg = core::mem::take(&mut options.cmsg);
-        let sender_credentials = options.sender_credentials.as_ref();
-        // Declared before any socket guard: a packet rejected by a full or
-        // closed queue is parked here and dropped after the guards are
-        // released, because its control messages may hold the last references
-        // to files passed with SCM_RIGHTS, and releasing those files can block.
-        let mut rejected = Vec::new();
-
-        // Only SOCK_DGRAM can select a destination per message. Linux
-        // SOCK_SEQPACKET ignores it and sends through the connected channel.
-        let target = options.to.as_ref().filter(|_| !self.is_seqpacket);
-        let wake_poll = if let Some(addr) = target {
+        let len = src.remaining();
+        let limit = self.general.send_buffer();
+        // Linux unix_dgram_sendmsg reserves 32 bytes in each send buffer.
+        if len > limit - 32 {
+            return Err(NetError::MessageTooLong);
+        }
+        // Clone only the channel handle while locked. User copies, wakeups
+        // and any final SCM_RIGHTS drops must run outside namespace locks.
+        let channel = if let Some(addr) = options.to.as_ref().filter(|_| !self.is_seqpacket) {
             let addr = addr.clone().into_unix()?;
             with_slot(&self.network, &addr, AbstractSocketKind::Datagram, |slot| {
-                if let Some(bind) = slot.dgram.lock().as_ref() {
-                    if let Some(credentials) = sender_credentials.and_then(|sender| {
-                        sender.for_peer(bind.receive_credentials.load(Ordering::Acquire))
-                    }) {
-                        cmsg.push(Box::new(SocketCmsg::Credentials(credentials.clone())));
-                    }
-                    let packet = Packet {
-                        data: message,
-                        cmsg: core::mem::take(&mut cmsg),
-                        sender,
-                        received_at: bind
-                            .receive_timestamp
-                            .load(Ordering::Acquire)
-                            .then(wall_time),
-                    };
-                    if let Err(error) = bind.data_tx.try_send(packet) {
-                        rejected.push(error.into_inner());
-                        return Err(NetError::BrokenPipe);
-                    }
-                    Ok(bind.poll_update.clone())
-                } else {
-                    Err(NetError::NotConnected)
-                }
+                slot.dgram.lock().clone().ok_or(NetError::NotConnected)
             })?
-        } else if let Some(chan) = self.connected.read().as_ref() {
-            if let Some(credentials) = sender_credentials.and_then(|sender| {
-                sender.for_peer(chan.receive_credentials.load(Ordering::Acquire))
-            }) {
-                cmsg.push(Box::new(SocketCmsg::Credentials(credentials.clone())));
-            }
-            let packet = Packet {
-                data: message,
-                cmsg: core::mem::take(&mut cmsg),
-                sender,
-                received_at: chan
-                    .receive_timestamp
-                    .load(Ordering::Acquire)
-                    .then(wall_time),
-            };
-            if let Err(error) = chan.data_tx.try_send(packet) {
-                rejected.push(error.into_inner());
-                return Err(NetError::BrokenPipe);
-            }
-            chan.poll_update.clone()
         } else {
-            return Err(NetError::NotConnected);
+            self.connected
+                .read()
+                .clone()
+                .ok_or(NetError::NotConnected)?
         };
-        // Datagram packet is queued before waking the receiver.
-        unsafe { wake_poll.wake(IoEvents::IN) };
+        let charge = self.state.charge(len, limit)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| NetError::NoMemory)?;
+        data.resize(len, 0);
+        src.read_exact(&mut data)?;
+        let peer = &channel.peer;
+        let mut cmsg = core::mem::take(&mut options.cmsg);
+        if let Some(credentials) = options
+            .sender_credentials
+            .as_ref()
+            .and_then(|sender| sender.for_peer(peer.receive_credentials.load(Ordering::Acquire)))
+        {
+            cmsg.push(Box::new(SocketCmsg::Credentials(credentials.clone())));
+        }
+        let packet = Packet {
+            _charge: charge,
+            data,
+            cmsg,
+            sender: self.local_addr.read().clone(),
+            received_at: peer
+                .receive_timestamp
+                .load(Ordering::Acquire)
+                .then(wall_time),
+        };
+        channel
+            .data_tx
+            .try_send(packet)
+            .map_err(|_| NetError::BrokenPipe)?;
+        // SAFETY: the record has been published, and the queue lock is free.
+        unsafe { peer.poll.wake(IoEvents::IN) };
         Ok(len)
     }
 
@@ -602,7 +494,7 @@ impl TransportOps for DgramTransport {
         }
         let mut peeked = self.peeked.lock();
         if peeked.is_none()
-            && let Some((receiver, _)) = self.data_rx.lock().as_ref()
+            && let Some(receiver) = self.data_rx.lock().as_ref()
         {
             match receiver.try_recv() {
                 Ok(packet) => *peeked = Some(packet),
@@ -618,6 +510,9 @@ impl TransportOps for DgramTransport {
         if options.flags.contains(RecvFlags::OOB) {
             return Err(NetError::OperationNotSupported);
         }
+        if self.state.reset.swap(false, Ordering::AcqRel) {
+            return Err(NetError::ConnectionReset);
+        }
         let peek = options.flags.contains(RecvFlags::PEEK);
         // Drain a packet retained by an earlier observation before the channel,
         // preserving record order.
@@ -626,7 +521,7 @@ impl TransportOps for DgramTransport {
             p
         } else {
             let mut guard = self.data_rx.lock();
-            let Some((rx, _)) = guard.as_mut() else {
+            let Some(rx) = guard.as_mut() else {
                 return Err(NetError::NotConnected);
             };
             match rx.try_recv() {
@@ -657,7 +552,7 @@ impl TransportOps for DgramTransport {
         if let Some(from) = options.from.as_mut() {
             **from = SocketAddrEx::Unix(packet.sender.clone());
         }
-        let receive_timestamp = self.receive_timestamp.load(Ordering::Acquire);
+        let receive_timestamp = self.state.receive_timestamp.load(Ordering::Acquire);
         if receive_timestamp && packet.received_at.is_none() {
             // Linux fills the current time when SO_TIMESTAMP was enabled
             // after this datagram entered the receive queue. Persist the
@@ -701,8 +596,15 @@ impl TransportOps for DgramTransport {
 
 impl Pollable for DgramTransport {
     fn poll(&self) -> IoEvents {
-        let mut events = IoEvents::OUT;
-        if let Some((rx, _)) = self.data_rx.lock().as_ref() {
+        let mut events = IoEvents::empty();
+        // unix_writable uses one quarter of the send budget as its low mark.
+        events.set(
+            IoEvents::OUT,
+            !self.is_listening()
+                && self.state.sending.load(Ordering::Acquire) <= self.general.send_buffer() / 4,
+        );
+        events.set(IoEvents::ERR, self.state.reset.load(Ordering::Acquire));
+        if let Some(rx) = self.data_rx.lock().as_ref() {
             events.set(IoEvents::IN, !rx.is_empty());
             if self.is_seqpacket && rx.is_closed() {
                 events.insert(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP);
@@ -744,18 +646,7 @@ impl DgramTransport {
         events: IoEvents,
         mut register: impl FnMut(&PollSet, IoEvents),
     ) {
-        let receive_events = if self.is_seqpacket {
-            IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP
-        } else {
-            IoEvents::IN
-        };
-        let interests = events & receive_events;
-        if interests.is_empty() {
-            return;
-        }
-        if let Some((_, poll)) = self.data_rx.lock().as_ref() {
-            register(poll, interests);
-        }
+        register(&self.state.poll, events);
         // Seqpacket listener waits for incoming connections.
         if events.contains(IoEvents::IN)
             && let Some((_, poll)) = self.conn_rx.lock().as_ref()
@@ -767,24 +658,24 @@ impl DgramTransport {
 
 impl Drop for DgramTransport {
     fn drop(&mut self) {
-        // The write lock is released before `chan` is dropped below: dropping
-        // the channel releases any queued datagrams, which may hold the last
-        // references to files passed with SCM_RIGHTS, and releasing those files
-        // can block.
-        let chan = self.connected.write().take();
-        if let Some(chan) = chan {
-            let peer_poll = chan.poll_update.clone();
-
-            // Publish channel closure before a woken reader can retry. On SMP,
-            // waking first lets the reader observe `Empty`, park again, and
-            // miss the sender's subsequent terminal drop forever.
-            drop(chan);
-            if self.is_seqpacket {
-                // Only connection-oriented sockets publish peer shutdown.
-                unsafe {
-                    peer_poll.wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP)
-                };
-            }
+        let Some(channel) = self.connected.write().take() else {
+            return;
+        };
+        if !self.is_seqpacket {
+            return;
         }
+        let unread = self.data_rx.lock().as_ref().is_some_and(|rx| {
+            rx.close();
+            !rx.is_empty()
+        }) || self.peeked.lock().is_some();
+        let peer = channel.peer;
+        let mut events = IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP;
+        if unread {
+            peer.reset.store(true, Ordering::Release);
+            events.insert(IoEvents::ERR);
+        }
+        drop(channel.data_tx);
+        // SAFETY: receivers observe a closed channel and the pending reset.
+        unsafe { peer.poll.wake(events) };
     }
 }

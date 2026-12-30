@@ -23,6 +23,32 @@ use crate::{InterfaceId, NetError, NetResult};
 /// policy. An unset option remains unset until packet construction.
 pub const DEFAULT_IP_TTL: u8 = 64;
 
+/// Initial byte budget for a non-IP socket until an application overrides it.
+pub const DEFAULT_SOCKET_BUFFER: usize = 212_992;
+
+// wmem_max and rmem_max limit the user value before Linux doubles it to
+// allow room for accounting. Keep the existing 16 MiB ordinary socket limit.
+fn buffer_size(request: usize, force: bool, minimum: usize) -> usize {
+    let max = if force {
+        i32::MAX as usize / 2
+    } else {
+        8 * 1024 * 1024
+    };
+    (request.min(max) * 2).max(minimum)
+}
+
+/// Converts an SO_SNDBUF request to the byte budget returned by getsockopt.
+/// The OS must check CAP_NET_ADMIN before passing a forced request.
+pub fn send_buffer_size(request: usize, force: bool) -> usize {
+    buffer_size(request, force, 4608)
+}
+
+/// Converts an SO_RCVBUF request to the receive budget, including overhead.
+/// The OS must check CAP_NET_ADMIN before passing a forced request.
+pub fn receive_buffer_size(request: usize, force: bool) -> usize {
+    buffer_size(request, force, 2304)
+}
+
 /// IPv6 packet address and interface, as selected by a sender or captured
 /// from the destination and ingress device on receive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +308,8 @@ define_options! {
     ReceiveTimeout(Duration),
     /// Requests a send-buffer capacity in bytes without policy clamping.
     SendBufferForce(usize),
+    /// Requests receive capacity above the ordinary limit after a privilege check.
+    ReceiveBufferForce(usize),
     /// Enables passing sender credentials with Unix-domain socket traffic.
     PassCredentials(bool),
     /// Enables receive timestamps on Unix-domain datagram messages.

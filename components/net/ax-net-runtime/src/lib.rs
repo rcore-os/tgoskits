@@ -1,6 +1,7 @@
 //! TGOSKits network runtime. The IP engine has no scheduler or driver dependencies.
 //! A namespace owns the interfaces and flow shards used by its open sockets.
 #![no_std]
+#![feature(core_io, core_io_borrowed_buf)]
 
 #[macro_use]
 extern crate log;

@@ -201,7 +201,7 @@ fn send_impl(
         } else {
             let destination =
                 super::addr::read_netlink_addr(current, UserConstPtr::from(addr), addrlen)?;
-            netlink.send_to(&mut src, destination)?
+            netlink.send_to(&mut src, destination, flags & MSG_DONTWAIT != 0)?
         };
         return Ok(sent as isize);
     }

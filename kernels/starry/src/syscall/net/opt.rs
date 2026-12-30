@@ -91,7 +91,7 @@ fn read_int_sockopt(
     optval: UserConstPtr<u8>,
     optlen: socklen_t,
 ) -> crate::StarryResult<i32> {
-    if (optlen as usize) < size_of::<i32>() {
+    if (optlen as i32) < size_of::<i32>() as i32 {
         return Err(StarryError::InvalidInput);
     }
     optval.cast::<i32>().read(current)
@@ -669,7 +669,7 @@ pub fn sys_getsockopt(
     if let SockOptSocket::Netlink(ref socket) = socket_file {
         use linux_raw_sys::{
             net::{
-                AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE,
+                AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SO_TYPE,
                 SOL_NETLINK, SOL_SOCKET,
             },
             netlink::{NETLINK_CAP_ACK, NETLINK_LIST_MEMBERSHIPS, NETLINK_PKTINFO},
@@ -690,6 +690,8 @@ pub fn sys_getsockopt(
         }
 
         let value = match (level, optname) {
+            (SOL_SOCKET, SO_SNDBUF) => Some(socket.send_buffer_size() as i32),
+            (SOL_SOCKET, SO_RCVBUF) => Some(socket.receive_buffer_size() as i32),
             (SOL_NETLINK, NETLINK_PKTINFO) => Some(i32::from(socket.pktinfo())),
             (SOL_NETLINK, NETLINK_CAP_ACK) => Some(i32::from(socket.cap_ack())),
             (SOL_SOCKET, SO_REUSEADDR) => Some(i32::from(socket.reuse_address())),
@@ -951,11 +953,42 @@ pub fn sys_setsockopt(
         return Ok(0);
     }
 
+    {
+        use ax_net_runtime::options::{receive_buffer_size, send_buffer_size};
+        use linux_raw_sys::net::{SOL_SOCKET, SO_SNDBUF, SO_RCVBUF, SO_SNDBUFFORCE, SO_RCVBUFFORCE};
+
+        if level == SOL_SOCKET && matches!(optname, SO_SNDBUF | SO_RCVBUF | SO_SNDBUFFORCE | SO_RCVBUFFORCE) {
+            let raw = read_int_sockopt(current, optval, optlen)?;
+            let force = matches!(optname, SO_SNDBUFFORCE | SO_RCVBUFFORCE);
+            if force && !current.as_thread().cred().has_cap(linux_raw_sys::general::CAP_NET_ADMIN) {
+                return Err(Errno::EPERM.into());
+            }
+            // sk_setsockopt caps ordinary requests as unsigned values. Forced
+            // requests bypass the policy cap but negative inputs become zero.
+            let size = if force { raw.max(0) as usize } else { raw as u32 as usize };
+            if let SockOptSocket::Netlink(socket) = &socket_file {
+                if matches!(optname, SO_SNDBUF | SO_SNDBUFFORCE) {
+                    socket.set_send_buffer_size(send_buffer_size(size, force));
+                } else {
+                    socket.set_receive_buffer_size(receive_buffer_size(size, force));
+                }
+            } else {
+                let socket = socket_file.into_network()?;
+                socket.set_option(match optname {
+                    SO_SNDBUF => SetSocketOption::SendBuffer(&size),
+                    SO_RCVBUF => SetSocketOption::ReceiveBuffer(&size),
+                    SO_SNDBUFFORCE => SetSocketOption::SendBufferForce(&size),
+                    _ => SetSocketOption::ReceiveBufferForce(&size),
+                })?;
+            }
+            return Ok(0);
+        }
+    }
+
     if let SockOptSocket::Netlink(ref socket) = socket_file {
         use linux_raw_sys::{
             net::{
-                SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE,
-                SO_REUSEADDR, SO_SNDBUF, SO_SNDBUFFORCE, SOL_NETLINK, SOL_SOCKET,
+                SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_REUSEADDR, SOL_NETLINK, SOL_SOCKET,
             },
             netlink::{NETLINK_ADD_MEMBERSHIP, NETLINK_CAP_ACK, NETLINK_DROP_MEMBERSHIP, NETLINK_PKTINFO},
         };
@@ -977,19 +1010,6 @@ pub fn sys_setsockopt(
                 return Ok(0);
             }
             (SOL_SOCKET, SO_ATTACH_FILTER | SO_LOCK_FILTER) => {
-                return Ok(0);
-            }
-            (SOL_SOCKET, SO_RCVBUF | SO_RCVBUFFORCE) => {
-                let value = read_int_sockopt(current, optval, optlen)?;
-                socket.set_receive_buffer_size(value.max(0) as usize);
-                return Ok(0);
-            }
-            (SOL_SOCKET, SO_SNDBUF | SO_SNDBUFFORCE) => {
-                // Starry netlink handles send requests synchronously and does
-                // not have a byte-counted send queue yet. Accept the option so
-                // iproute2 can finish socket setup; the receive side is also
-                // only partially modeled and still uses a fixed message limit.
-                let _ = read_int_sockopt(current, optval, optlen)?;
                 return Ok(0);
             }
             (SOL_SOCKET, SO_PASSCRED) => {

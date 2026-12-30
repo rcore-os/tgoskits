@@ -171,7 +171,7 @@ pub struct BindSlot {
     /// Stream listener bound at this address.
     stream: RawSpinLock<Option<stream::Bind>>,
     /// Datagram endpoint bound at this address.
-    dgram: RawSpinLock<Option<dgram::Bind>>,
+    dgram: RawSpinLock<Option<dgram::Channel>>,
     /// Seqpacket listener bound at this address. Seqpacket is connection
     /// oriented (like stream) but preserves message boundaries (like dgram),
     /// so it carries its own connection-request queue.

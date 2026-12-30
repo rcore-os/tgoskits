@@ -1289,10 +1289,14 @@ impl<const P: u8> Configurable for Inet<P> {
                 }
             }
             O::SendBuffer(v) | O::SendBufferForce(v) => {
-                s.opts.send_buf = v.saturating_mul(2).clamp(4608, 16 * 1024 * 1024)
+                s.opts.send_buf =
+                    crate::options::send_buffer_size(*v, matches!(option, O::SendBufferForce(_)));
             }
-            O::ReceiveBuffer(v) => {
-                s.opts.recv_buf = v.saturating_mul(2).clamp(2304, 16 * 1024 * 1024)
+            O::ReceiveBuffer(v) | O::ReceiveBufferForce(v) => {
+                s.opts.recv_buf = crate::options::receive_buffer_size(
+                    *v,
+                    matches!(option, O::ReceiveBufferForce(_)),
+                );
             }
             O::Ttl(v) => s.opts.ttl = v.map_or(DEFAULT_IP_TTL, NonZeroU8::get),
             O::RecvErr(v) => s.opts.recv_errors = *v,
