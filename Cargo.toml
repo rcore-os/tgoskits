@@ -215,6 +215,7 @@ virtio-spec = { version = "0.5", default-features = false }
 ax-virtio-pci = { version = "0.1", path = "drivers/virtio-pci" }
 ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
 ax-virtio-net = { version = "0.1", path = "drivers/net/virtio-net" }
+ax-virtio-vsock = { version = "0.1", path = "drivers/net/virtio-vsock" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "components/fs/ax-block" }
 ax-newc = { version = "0.1", path = "components/fs/ax-newc" }

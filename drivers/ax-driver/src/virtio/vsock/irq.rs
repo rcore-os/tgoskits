@@ -3,15 +3,12 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::{
     cell::UnsafeCell,
-    fmt::Debug,
     hint::spin_loop,
-    ops::BitAnd,
     sync::atomic::{AtomicBool, Ordering},
 };
 
 use ax_sync::PreemptIrqSaveGuard;
 use ax_virtio_queue::confirm_reset;
-use bitflags::Flags;
 use rdif_vsock::{
     VsockError, VsockHardIrqEndpoint, VsockHardIrqHandler, VsockHardIrqResult, VsockIrqEndpoints,
     VsockPollIrqControl, VsockRearmResult,
@@ -22,32 +19,31 @@ use virtio_drivers::{
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-pub(super) struct SharedVsockTransport<T: Transport + 'static> {
+pub(super) struct SharedVsockTransport<T: Transport + Send + 'static> {
     inner: Arc<VsockTransportCell<T>>,
 }
 
-impl<T: Transport + 'static> SharedVsockTransport<T> {
-    pub(super) fn new(transport: T) -> (Self, VsockIrqEndpoints, Arc<VsockTransportCell<T>>) {
+impl<T: Transport + Send + 'static> SharedVsockTransport<T> {
+    pub(super) fn new(
+        transport: T,
+        intx: Option<crate::pci::VirtioPciIntxControl>,
+    ) -> (Self, VsockIrqEndpoints) {
         let inner = Arc::new(VsockTransportCell::new(transport));
         let endpoints = VsockIrqEndpoints::new(
             VsockHardIrqEndpoint::new(Box::new(VirtIoVsockHardIrq {
                 transport: Arc::clone(&inner),
             })),
             Box::new(VirtIoVsockIrqControl {
+                intx,
+                enabled: false,
                 transport: Arc::clone(&inner),
             }),
         );
-        (
-            Self {
-                inner: Arc::clone(&inner),
-            },
-            endpoints,
-            inner,
-        )
+        (Self { inner }, endpoints)
     }
 }
 
-impl<T: Transport + 'static> Transport for SharedVsockTransport<T> {
+impl<T: Transport + Send + 'static> Transport for SharedVsockTransport<T> {
     fn device_type(&self) -> DeviceType {
         self.inner.with_task(|transport| transport.device_type())
     }
@@ -135,21 +131,9 @@ impl<T: Transport + 'static> Transport for SharedVsockTransport<T> {
         self.inner
             .with_task(|transport| transport.write_config_space(offset, value))
     }
-
-    fn begin_init<F: Flags<Bits = u64> + BitAnd<Output = F> + Debug>(
-        &mut self,
-        supported_features: F,
-    ) -> F {
-        self.inner
-            .with_task(|transport| transport.begin_init(supported_features))
-    }
-
-    fn finish_init(&mut self) {
-        self.inner.with_task(Transport::finish_init);
-    }
 }
 
-pub(super) struct VsockTransportCell<T: Transport + 'static> {
+pub(super) struct VsockTransportCell<T: Transport + Send + 'static> {
     transport: UnsafeCell<T>,
     access_active: AtomicBool,
     irq_ack_pending: AtomicBool,
@@ -160,11 +144,9 @@ pub(super) struct VsockTransportCell<T: Transport + 'static> {
 
 // SAFETY: every transport access is serialized by `access_active`; task-side
 // access also disables local IRQs/preemption and IRQ context never waits.
-unsafe impl<T: Transport + 'static> Send for VsockTransportCell<T> {}
-// SAFETY: shared references only reach the transport through the same gate.
-unsafe impl<T: Transport + 'static> Sync for VsockTransportCell<T> {}
+unsafe impl<T: Transport + Send + 'static> Sync for VsockTransportCell<T> {}
 
-impl<T: Transport + 'static> VsockTransportCell<T> {
+impl<T: Transport + Send + 'static> VsockTransportCell<T> {
     fn new(transport: T) -> Self {
         Self {
             transport: UnsafeCell::new(transport),
@@ -294,31 +276,59 @@ impl Drop for VsockTransportAccessGuard<'_> {
     }
 }
 
-struct VirtIoVsockHardIrq<T: Transport + 'static> {
+struct VirtIoVsockHardIrq<T: Transport + Send + 'static> {
     transport: Arc<VsockTransportCell<T>>,
 }
 
-impl<T: Transport + 'static> VsockHardIrqHandler for VirtIoVsockHardIrq<T> {
+impl<T: Transport + Send + 'static> VsockHardIrqHandler for VirtIoVsockHardIrq<T> {
     fn handle_irq(&mut self) -> VsockHardIrqResult {
         self.transport.handle_irq()
     }
 }
 
-struct VirtIoVsockIrqControl<T: Transport + 'static> {
+struct VirtIoVsockIrqControl<T: Transport + Send + 'static> {
+    intx: Option<crate::pci::VirtioPciIntxControl>,
+    enabled: bool,
     transport: Arc<VsockTransportCell<T>>,
 }
 
-impl<T: Transport + 'static> VsockPollIrqControl for VirtIoVsockIrqControl<T> {
+impl<T: Transport + Send + 'static> VirtIoVsockIrqControl<T> {
+    fn mask(&mut self) {
+        if self.enabled
+            && let Some(intx) = &mut self.intx
+        {
+            intx.disable();
+            self.enabled = false;
+        }
+    }
+}
+
+impl<T: Transport + Send + 'static> Drop for VirtIoVsockIrqControl<T> {
+    fn drop(&mut self) {
+        self.mask();
+    }
+}
+
+impl<T: Transport + Send + 'static> VsockPollIrqControl for VirtIoVsockIrqControl<T> {
     fn quiesce(&mut self) -> Result<(), VsockError> {
         self.transport.quiesce();
         Ok(())
     }
 
     fn rearm_and_check(&mut self) -> Result<VsockRearmResult, VsockError> {
+        // The worker reaches the first rearm after installing the handler.
+        // Unmask before the final ISR read so no completion falls in a gap.
+        if !self.enabled
+            && let Some(intx) = &mut self.intx
+        {
+            intx.enable();
+            self.enabled = true;
+        }
         Ok(self.transport.rearm_and_check())
     }
 
     fn shutdown(&mut self) -> Result<(), VsockError> {
+        self.mask();
         self.transport.shutdown()
     }
 }

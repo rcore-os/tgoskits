@@ -10,6 +10,9 @@ pub trait Interface: DriverGeneric {
     /// Returns an error if the port cannot be listened on.
     fn listen(&mut self, port: u32) -> Result<(), VsockError>;
 
+    /// Stops accepting new requests without affecting established streams.
+    fn unlisten(&mut self, port: u32);
+
     /// Starts an outbound connection from `id.local_port` to `id.peer_addr`.
     fn connect(&mut self, id: VsockConnId) -> Result<(), VsockError>;
 
@@ -33,7 +36,19 @@ pub trait Interface: DriverGeneric {
     fn recv(&mut self, id: VsockConnId, buf: &mut [u8]) -> Result<usize, VsockError>;
 
     /// Returns the number of bytes currently available to receive for `id`.
+    /// A peer close preserves unread bytes. After the last byte is consumed,
+    /// a disconnected stream may return zero or [`VsockError::NotConnected`].
     fn recv_avail(&mut self, id: VsockConnId) -> Result<usize, VsockError>;
+
+    /// Shuts down the specified local directions of an open stream.
+    fn shutdown(
+        &mut self,
+        _id: VsockConnId,
+        _receive: bool,
+        _send: bool,
+    ) -> Result<(), VsockError> {
+        Err(VsockError::NotSupported)
+    }
 
     /// Begins a graceful close of connection `id`.
     fn disconnect(&mut self, id: VsockConnId) -> Result<(), VsockError>;

@@ -1131,6 +1131,7 @@ dependencies = [
  "ax-virtio-net",
  "ax-virtio-pci",
  "ax-virtio-queue",
+ "ax-virtio-vsock",
  "axklib",
  "bitflags 2.13.2",
  "cqhci-host",
@@ -1694,6 +1695,19 @@ dependencies = [
  "mbarrier",
  "virtio-drivers",
  "virtio-spec",
+]
+
+[[package]]
+name = "ax-virtio-vsock"
+version = "0.1.0"
+dependencies = [
+ "ax-virtio-queue",
+ "dma-api",
+ "log",
+ "rdif-vsock",
+ "virtio-drivers",
+ "virtio-spec",
+ "zerocopy",
 ]
 
 [[package]]

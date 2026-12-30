@@ -41,6 +41,8 @@ pub struct Connection {
 pub(crate) struct ConnectionData {
     /// Manager-level connection state.
     state: ConnectionState,
+    /// A close immediately after the handshake must not turn success into refusal.
+    established: bool,
     /// Local vsock address.
     local_addr: VsockAddr,
     /// Peer address, if known.
@@ -76,6 +78,7 @@ impl Connection {
         Arc::new(Self {
             state: Mutex::new_initialized(ConnectionData {
                 state,
+                established: state == ConnectionState::Connected,
                 local_addr,
                 peer_addr,
                 rx_producer,
@@ -98,11 +101,21 @@ impl Connection {
     }
 
     pub unsafe fn register_rx_shared(&self, sink: &mut dyn SharedRegistrationSink) {
-        unsafe { sink.register_shared(&self.rx_wakers, IoEvents::IN) };
+        unsafe {
+            sink.register_shared(
+                &self.rx_wakers,
+                IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP,
+            )
+        };
     }
 
     pub unsafe fn register_rx_exclusive(&self, sink: &mut dyn ExclusiveRegistrationSink) {
-        unsafe { sink.register_exclusive(&self.rx_wakers, IoEvents::IN) };
+        unsafe {
+            sink.register_exclusive(
+                &self.rx_wakers,
+                IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP,
+            )
+        };
     }
 
     pub unsafe fn register_tx_shared(&self, sink: &mut dyn SharedRegistrationSink) {
@@ -122,23 +135,35 @@ impl Connection {
     }
 
     pub fn wake_rx(&self) {
-        // SAFETY: the state transition or RX publication is complete before
-        // this task-context wake.
+        let terminal = self.lock().rx_closed();
+        // SAFETY: state was published and unlocked before notifying. Only
+        // permanent receive shutdown releases all exclusive readers.
         unsafe {
-            self.rx_wakers
-                .wake(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP)
-        };
+            if terminal {
+                self.rx_wakers
+                    .wake_all(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP);
+            } else {
+                self.rx_wakers.wake(IoEvents::IN);
+            }
+        }
     }
 
     pub fn wake_tx(&self) {
-        // SAFETY: peer-credit or terminal connection state is published before
-        // this task-context wake.
-        unsafe { self.tx_wakers.wake(IoEvents::OUT | IoEvents::ERR) };
+        let terminal = self.lock().tx_closed();
+        // SAFETY: the published write shutdown is permanent. Credit changes
+        // only wake one exclusive writer; callbacks run outside the lock.
+        unsafe {
+            if terminal {
+                self.tx_wakers.wake_all(IoEvents::OUT | IoEvents::ERR);
+            } else {
+                self.tx_wakers.wake(IoEvents::OUT);
+            }
+        }
     }
 
     pub fn wake_connect(&self) {
-        // SAFETY: connected/closed state is published before this wake.
-        unsafe { self.connect_wakers.wake(IoEvents::OUT | IoEvents::ERR) };
+        // SAFETY: the handshake result is final and visible before this wake.
+        unsafe { self.connect_wakers.wake_all(IoEvents::OUT | IoEvents::ERR) };
     }
 
     pub(crate) fn stats(&self) -> ConnectionStats {
@@ -233,7 +258,12 @@ impl ConnectionData {
         if state == ConnectionState::Closed {
             self.send_capacity = 0;
         }
+        self.established |= state == ConnectionState::Connected;
         self.state = state;
+    }
+
+    pub fn established(&self) -> bool {
+        self.established
     }
 
     pub fn send_capacity(&self) -> usize {
@@ -272,5 +302,8 @@ impl ConnectionData {
     #[inline]
     pub fn set_tx_closed(&mut self, closed: bool) {
         self.tx_closed = closed;
+        if closed {
+            self.send_capacity = 0;
+        }
     }
 }

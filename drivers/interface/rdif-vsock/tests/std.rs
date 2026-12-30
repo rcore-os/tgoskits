@@ -58,6 +58,8 @@ impl Interface for TestVsock {
         Ok(())
     }
 
+    fn unlisten(&mut self, _port: u32) {}
+
     fn connect(&mut self, _id: VsockConnId) -> Result<(), VsockError> {
         Ok(())
     }

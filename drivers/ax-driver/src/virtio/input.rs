@@ -29,7 +29,10 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     // Linux installs the PCI IRQ action before querying input capabilities and
     // setting DRIVER_OK. VirtIOInput::new completes device initialization here,
     // so keep INTx masked until the OS has installed and enabled its action.
-    let (transport, intx) = crate::pci::take_virtio_input_transport(probe.endpoint_mut())?;
+    let (transport, intx) = crate::pci::take_virtio_intx_transport(
+        probe.endpoint_mut(),
+        virtio_drivers::transport::DeviceType::Input,
+    )?;
     let info = binding_info_from_pci(probe.info(), PciIrqRequirement::Optional)?;
     let mut dev = VirtIoInputDevice::new(transport).map_err(|err| {
         OnProbeError::other(format!("failed to initialize virtio-input: {err:?}"))

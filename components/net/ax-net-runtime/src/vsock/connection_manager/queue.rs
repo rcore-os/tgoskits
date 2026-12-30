@@ -75,8 +75,15 @@ impl ListenQueue {
         }
     }
 
-    pub fn wake(wakers: &PollSet) {
-        // Accept queue state is published before waking listeners.
-        unsafe { wakers.wake(IoEvents::IN) };
+    pub fn wake(wakers: &PollSet, retired: bool) {
+        // SAFETY: the manager and queue guards were released after publication.
+        // Only permanent queue removal wakes every exclusive accept waiter.
+        unsafe {
+            if retired {
+                wakers.wake_all(IoEvents::IN);
+            } else {
+                wakers.wake(IoEvents::IN);
+            }
+        }
     }
 }

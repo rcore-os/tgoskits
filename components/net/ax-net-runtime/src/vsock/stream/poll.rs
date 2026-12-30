@@ -16,6 +16,8 @@ impl Pollable for VsockStreamTransport {
         let rx_closed = state.rx_closed();
         let rx_ready = state.rx_buffer_used() > 0 || rx_closed;
         let tx_ready = state.send_capacity() != 0;
+        let hung_up = state.tx_closed() && rx_closed;
+        let refused = connection_state == ConnectionState::Closed && !state.established();
         drop(state);
         let mut events = IoEvents::empty();
 
@@ -39,6 +41,8 @@ impl Pollable for VsockStreamTransport {
             _ => {}
         }
         events.set(IoEvents::RDHUP, rx_closed);
+        events.set(IoEvents::HUP, hung_up);
+        events.set(IoEvents::ERR, refused);
         events
     }
 
@@ -56,8 +60,8 @@ impl Pollable for VsockStreamTransport {
                         unsafe { sink.register_shared(&wakers, IoEvents::IN) };
                     }
                 }
-                ConnectionState::Connected => {
-                    if events.contains(IoEvents::IN) {
+                ConnectionState::Connected | ConnectionState::Closed => {
+                    if events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) {
                         unsafe { conn.register_rx_shared(sink) };
                     }
                     if events.contains(IoEvents::OUT) {
@@ -90,8 +94,8 @@ impl Pollable for VsockStreamTransport {
                         unsafe { sink.register_exclusive(&wakers, IoEvents::IN) };
                     }
                 }
-                ConnectionState::Connected => {
-                    if events.contains(IoEvents::IN) {
+                ConnectionState::Connected | ConnectionState::Closed => {
+                    if events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) {
                         unsafe { conn.register_rx_exclusive(sink) };
                     }
                     if events.contains(IoEvents::OUT) {

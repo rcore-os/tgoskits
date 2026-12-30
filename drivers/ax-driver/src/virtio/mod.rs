@@ -341,7 +341,11 @@ pub fn map_virtio_error(err: VirtIoError) -> &'static str {
 
 /// Binds a coherent VirtIO device after it has declined ACCESS_PLATFORM.
 /// Callers must reject conflicting firmware routes and noncoherent devices.
-#[cfg(any(feature = "virtio-net", feature = "virtio-gpu-base"))]
+#[cfg(any(
+    feature = "virtio-net",
+    feature = "virtio-socket",
+    feature = "virtio-gpu-base"
+))]
 fn bind_guest_dma(name: &str) -> Result<dma_api::DeviceDma, rdrive::probe::OnProbeError> {
     let windows = crate::platform_dma::guest_ram_windows(name)?;
     let constraints = crate::binding_resolver::window_constraint_ceiling(&windows);

@@ -99,23 +99,49 @@ pub fn vsock_connect(conn_id: VsockConnId) -> NetResult<()> {
 pub(crate) fn vsock_send(
     conn_id: VsockConnId,
     connection: &Arc<Connection>,
-    buf: &[u8],
+    data: Vec<u8>,
 ) -> NetResult<usize> {
-    // Limit each in-flight stream write to one owned chunk. The device
-    // rechecks peer credit because other writers may have consumed it.
-    const MAX_CHUNK: usize = 32 * 1024;
     let connection = connection.clone();
-    let data = buf[..buf.len().min(MAX_CHUNK)].to_vec();
     runtime()?.submit(move |device| {
         {
             let state = connection.lock();
-            if state.state() != ConnectionState::Connected || state.tx_closed() {
+            if state.tx_closed() {
+                return Err(NetError::BrokenPipe);
+            }
+            if state.state() != ConnectionState::Connected {
                 return Err(NetError::NotConnected);
             }
         }
         let result = device.send(conn_id, &data).map_err(map_vsock_error);
-        irq_runtime::refresh_credit(device, conn_id, &connection);
-        result
+        let credit = device.send_capacity(conn_id).unwrap_or_default();
+        connection.lock().set_send_capacity(credit);
+        // Hand remaining space to the next exclusive writer.
+        if credit != 0 {
+            connection.wake_tx();
+        }
+        match result {
+            Ok(0) => Err(NetError::WouldBlock),
+            result => result,
+        }
+    })
+}
+
+pub fn vsock_unlisten(port: u32) -> NetResult<()> {
+    runtime()?.submit(move |device| {
+        device.unlisten(port);
+        Ok(())
+    })
+}
+
+pub fn vsock_abort(id: VsockConnId) -> NetResult<()> {
+    runtime()?.submit(move |device| device.abort(id).map_err(map_vsock_error))
+}
+
+pub fn vsock_shutdown(id: VsockConnId, how: crate::Shutdown) -> NetResult<()> {
+    runtime()?.submit(move |device| {
+        device
+            .shutdown(id, how.has_read(), how.has_write())
+            .map_err(map_vsock_error)
     })
 }
 

@@ -43,4 +43,22 @@ fn main() {
         enable_cfg_flag("virtio_dev");
     }
     println!("cargo::rustc-check-cfg=cfg(virtio_dev)");
+    println!("cargo::rustc-check-cfg=cfg(pci_device_dma)");
+    if has_any_feature(&[
+        "arm-smmu-v3",
+        "ahci",
+        "intel-net",
+        "nvme",
+        "intel-hda",
+        "realtek-rtl8125",
+        "xhci-pci",
+        "virtio-socket",
+    ]) || (has_feature("net") && has_feature("pci"))
+    {
+        enable_cfg_flag("pci_device_dma");
+    }
+    println!("cargo::rustc-check-cfg=cfg(virtio_mmio_dma)");
+    if has_any_feature(&["virtio-blk", "virtio-net", "virtio-socket"]) {
+        enable_cfg_flag("virtio_mmio_dma");
+    }
 }

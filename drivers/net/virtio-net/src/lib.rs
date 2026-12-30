@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::num::NonZeroU16;
 
-use ax_virtio_queue::{Buffer, LEGACY_PAGE_SIZE, RingInterrupt, SplitRing, confirm_reset};
+use ax_virtio_queue::{Buffer, RingInterrupt, SplitRing, negotiate_split};
 use dma_api::{CoherentArray, DeviceDma, DmaAddr};
 use rd_net::{
     DmaBuffer, NetError, NetIrqSnapshot, QueueConfig, RxCompletion, SubmitError,
@@ -69,40 +69,6 @@ fn select_features(offered: Features, legacy: bool) -> Features {
     (offered & supported) | multiqueue::features(offered, legacy)
 }
 
-/// Negotiate only after reset confirmation. Legacy MMIO has a page-size
-/// register and no FEATURES_OK handshake.
-fn begin_init_after_confirmed_reset(
-    transport: &mut impl Transport,
-    multi: bool,
-) -> Result<Features, VirtIoError> {
-    let driver = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
-    transport.set_status(DeviceStatus::ACKNOWLEDGE);
-    transport.set_status(driver);
-    let legacy = transport.requires_legacy_layout();
-    let offered = u128::from(transport.read_device_features());
-    let mut negotiated = select_features(Features::from_bits_retain(offered.into()), legacy);
-    if !multi {
-        negotiated.remove(Features::CTRL_VQ | Features::MQ);
-    }
-    // The transport offers only the low 64 bits, bounding the intersection.
-    transport.write_driver_features(negotiated.bits().to_ne() as u64);
-    if legacy {
-        transport.set_guest_page_size(LEGACY_PAGE_SIZE as u32);
-    } else {
-        let accepted = driver | DeviceStatus::FEATURES_OK;
-        transport.set_status(accepted);
-        let status = transport.get_status();
-        if !negotiated.contains(Features::VERSION_1)
-            || !status.contains(accepted)
-            || status.intersects(DeviceStatus::FAILED | DeviceStatus::DEVICE_NEEDS_RESET)
-        {
-            transport.set_status(status | DeviceStatus::FAILED);
-            return Err(VirtIoError::Unsupported);
-        }
-    }
-    Ok(negotiated)
-}
-
 /// A device after reset and feature negotiation. Queue programming follows DMA binding.
 pub struct Negotiated<T>(T, Features, Layout);
 impl<T: Transport> Negotiated<T> {
@@ -110,8 +76,17 @@ impl<T: Transport> Negotiated<T> {
     /// The caller bounds the number of active pairs by its execution and
     /// memory budget. The device determines the control queue index.
     pub fn new(mut transport: T, pair_limit: NonZeroU16) -> Result<Self, VirtIoError> {
-        confirm_reset(&mut transport)?;
-        let features = begin_init_after_confirmed_reset(&mut transport, pair_limit.get() > 1)?;
+        let bits = negotiate_split(&mut transport, |offered, legacy| {
+            let mut features = select_features(
+                Features::from_bits_retain(u128::from(offered).into()),
+                legacy,
+            );
+            if pair_limit.get() == 1 {
+                features.remove(Features::CTRL_VQ | Features::MQ);
+            }
+            features.bits().to_ne() as u64
+        })?;
+        let features = Features::from_bits_retain(u128::from(bits).into());
         let layout = Layout::read(&transport, features, pair_limit)?;
         Ok(Self(transport, features, layout))
     }

@@ -1,0 +1,16 @@
+[package]
+name = "ax-virtio-vsock"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Device-scoped VirtIO stream sockets with asynchronous split queues"
+
+[dependencies]
+ax-virtio-queue.workspace = true
+dma-api.workspace = true
+log.workspace = true
+rdif-vsock.workspace = true
+virtio-drivers.workspace = true
+virtio-spec = { workspace = true, features = ["zerocopy"] }
+zerocopy.workspace = true

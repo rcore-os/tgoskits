@@ -7,7 +7,7 @@ use core::{
 };
 
 use ax_net_runtime::{
-    VsockEventWorker,
+    RecvFlags, RecvOptions, SocketOps, VsockEventWorker,
     vsock::{
         VsockAddr, VsockConnId, VsockEvent, VsockStreamTransport, axtest_connection_pending,
         axtest_listen, axtest_unlisten,
@@ -58,7 +58,9 @@ fn connection_request_publishes_without_reentering_the_manager_lock() {
             let dispatched = dispatched.clone();
             move || {
                 let credit = Arc::new(AtomicUsize::new(128));
-                let mut worker = VsockEventWorker::with_inert_device_for_test(credit.clone());
+                let payload: alloc::vec::Vec<_> = (0..65553).map(|i| (i % 251) as u8).collect();
+                let mut worker =
+                    VsockEventWorker::with_device_for_test(credit.clone(), payload.clone());
                 worker.handle_event_for_test(VsockEvent::ConnectionRequest(conn_id));
                 assert!(axtest_connection_pending(TEST_LISTEN_PORT));
                 let stream = VsockStreamTransport::accept_for_test(TEST_LISTEN_PORT).unwrap();
@@ -71,9 +73,29 @@ fn connection_request_publishes_without_reentering_the_manager_lock() {
                 worker.handle_event_for_test(VsockEvent::CreditUpdate(conn_id));
                 assert!(stream.poll().contains(IoEvents::OUT));
 
+                // One event covers more than a full socket ring. Disconnect
+                // while the unread tail is still held by the transport.
+                worker.handle_event_for_test(VsockEvent::Received(conn_id, payload.len()));
                 worker.handle_event_for_test(VsockEvent::Disconnected(conn_id));
-                assert!(!stream.poll().contains(IoEvents::OUT));
+                assert!(stream.poll().contains(IoEvents::IN));
+                assert!(!stream.poll().intersects(IoEvents::OUT | IoEvents::RDHUP));
+                let mut options = RecvOptions::default();
+                let mut prefix = [0u8; 9];
+                options.flags = RecvFlags::PEEK;
+                assert_eq!(stream.try_recv(&mut prefix[..], &mut options).unwrap(), 9);
+                assert_eq!(&prefix[..], &payload[..9]);
+                options.flags = RecvFlags::empty();
+                let mut received = alloc::vec![0u8; payload.len()];
+                for range in [0..9, 9..17, 17..payload.len()] {
+                    let n = stream
+                        .try_recv(&mut received[range.clone()], &mut options)
+                        .unwrap();
+                    assert_eq!(n, range.len());
+                    worker.resume_for_test();
+                }
+                assert_eq!(received, payload);
                 assert!(stream.poll().contains(IoEvents::RDHUP));
+                assert_eq!(stream.try_recv(&mut prefix[..], &mut options).unwrap(), 0);
                 drop(stream);
                 dispatched.store(true, Ordering::Release);
             }

@@ -5,27 +5,9 @@ use alloc::sync::Arc;
 use alloc::{collections::BTreeMap, vec::Vec};
 
 use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_device_dma)]
 use dma_api::DeviceDma;
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_device_dma)]
 use dma_api::DmaCoherency;
 #[cfg(feature = "arm-smmu-v3")]
 use dma_api::DmaOp;
@@ -33,16 +15,7 @@ use heapless::Vec as ArrayVec;
 use mmio_api::MmioOp;
 #[cfg(any(test, virtio_dev))]
 use pcie::CommandRegister;
-#[cfg(any(
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(pci_device_dma)]
 use rdrive::probe::pci::ProbePci;
 #[cfg(virtio_dev)]
 use rdrive::probe::pci::{Endpoint, EndpointRc};
@@ -68,16 +41,7 @@ use crate::BindingIrq;
 use crate::virtio::VirtIoHalImpl;
 
 mod acpi;
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_device_dma)]
 mod endpoint_dma;
 mod fdt;
 #[cfg(feature = "arm-smmu-v3")]
@@ -113,16 +77,7 @@ fn raw_lock<T>(lock: &RawSpinLock<T>) -> RawSpinLockUnpinnedGuard<'_, T> {
 }
 const PCI_INTX_LINES: usize = 4;
 
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_device_dma)]
 pub(crate) fn device_dma(probe: &ProbePci<'_>, dma_mask: u64) -> Result<DeviceDma, OnProbeError> {
     let info = probe.info();
     #[cfg(feature = "arm-smmu-v3")]
@@ -327,16 +282,7 @@ pub struct DirectBindingFacts {
 
 /// Lists the immutable facts of the PCI requesters bound from their own tagged
 /// root `dma-ranges`.
-#[cfg(any(
-    all(feature = "net", feature = "pci"),
-    feature = "ahci",
-    feature = "arm-smmu-v3",
-    feature = "intel-hda",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-))]
+#[cfg(pci_device_dma)]
 pub fn bound_direct_endpoints() -> alloc::vec::Vec<DirectBindingFacts> {
     endpoint_dma::published_bindings()
 }
@@ -411,16 +357,7 @@ pub fn iommu_drain_faults(address: PciAddress) -> Result<Vec<PciIommuFault>, OnP
 #[cfg(feature = "arm-smmu-v3")]
 pub use testdev::iommu_testdev_endpoint;
 
-#[cfg(any(
-    feature = "arm-smmu-v3",
-    feature = "ahci",
-    feature = "intel-net",
-    feature = "nvme",
-    feature = "intel-hda",
-    feature = "realtek-rtl8125",
-    feature = "xhci-pci",
-    all(feature = "net", feature = "pci")
-))]
+#[cfg(pci_device_dma)]
 pub(crate) const fn dma_coherency(info: PciInfo) -> DmaCoherency {
     if info.dma_coherent {
         DmaCoherency::Coherent
@@ -1559,19 +1496,20 @@ pub fn take_virtio_transport_masked(
     take_virtio_transport_with_intx_policy(endpoint, expected, true).map(|(transport, _)| transport)
 }
 
-/// Transfers the masked input function together with its INTx ownership.
-#[cfg(feature = "virtio-input")]
-pub(crate) fn take_virtio_input_transport(
+/// Transfers one masked PCI function together with its INTx ownership.
+#[cfg(any(feature = "virtio-input", feature = "virtio-socket"))]
+pub(crate) fn take_virtio_intx_transport(
     endpoint: &mut EndpointRc,
-) -> Result<(impl Transport + 'static, VirtioPciIntxControl), OnProbeError> {
-    let (transport, access) =
-        take_virtio_transport_with_intx_policy(endpoint, DeviceType::Input, true)?;
+    expected: DeviceType,
+) -> Result<(impl Transport + Send + 'static, VirtioPciIntxControl), OnProbeError> {
+    let (transport, access) = take_virtio_transport_with_intx_policy(endpoint, expected, true)?;
     Ok((transport, VirtioPciIntxControl(access)))
 }
 
 /// Keeps PCI interrupts masked until the consumer installs its action.
 #[cfg(any(
     feature = "virtio-input",
+    feature = "virtio-socket",
     feature = "virtio-gpu-base",
     feature = "virtio-net"
 ))]
@@ -1579,6 +1517,7 @@ pub(crate) struct VirtioPciIntxControl(EndpointConfigAccess);
 
 #[cfg(any(
     feature = "virtio-input",
+    feature = "virtio-socket",
     feature = "virtio-gpu-base",
     feature = "virtio-net"
 ))]
@@ -1600,6 +1539,7 @@ impl VirtioPciIntxControl {
 
 #[cfg(any(
     feature = "virtio-input",
+    feature = "virtio-socket",
     feature = "virtio-gpu-base",
     feature = "virtio-net"
 ))]

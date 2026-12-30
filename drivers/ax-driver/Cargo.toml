@@ -43,7 +43,7 @@ virtio-gpu = ["virtio-gpu-cursor"]
 virtio-gpu-cursor = ["virtio-gpu-base"]
 virtio-gpu-base = ["gpu", "virtio", "pci", "dep:ax-sync", "dep:zerocopy"]
 virtio-input = ["input", "virtio", "pci"]
-virtio-socket = ["vsock", "virtio", "pci", "dep:bitflags", "dep:zerocopy", "dep:ax-virtio-queue"]
+virtio-socket = ["vsock", "virtio", "pci", "dep:zerocopy", "dep:ax-virtio-queue", "dep:ax-virtio-vsock"]
 
 ls2k1000-gmac = ["net", "dep:ax-sync"]
 rk3568-gmac = ["net", "rockchip-soc", "dep:dwmac", "dep:rdif-clk"]
@@ -206,6 +206,7 @@ log.workspace = true
 ax-percpu = { workspace = true, optional = true }
 ax-virtio-queue = { workspace = true, optional = true }
 ax-virtio-net = { workspace = true, optional = true }
+ax-virtio-vsock = { workspace = true, optional = true }
 ax-virtio-pci = { workspace = true, optional = true }
 mmio-api.workspace = true
 nvme-driver = { workspace = true, optional = true }

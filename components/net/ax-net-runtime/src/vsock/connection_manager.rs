@@ -49,7 +49,7 @@ impl IncomingConnection {
             return;
         }
         let wakers = self.queue.lock().wakers.clone();
-        ListenQueue::wake(&wakers);
+        ListenQueue::wake(&wakers, false);
     }
 
     fn rollback(&self) {
@@ -61,6 +61,19 @@ impl IncomingConnection {
             retire_connection(self.conn_id, connection);
         }
     }
+}
+
+pub(crate) fn retire_accept_queue(port: u32) -> RetiredConnections {
+    let (retired, queue) = {
+        let mut manager = VSOCK_CONN_MANAGER.lock();
+        let queue = manager.get_listen_queue(port);
+        (manager.unlisten(port), queue)
+    };
+    if let Some(queue) = queue {
+        let wakers = queue.lock().wakers.clone();
+        ListenQueue::wake(&wakers, true);
+    }
+    retired
 }
 
 pub(crate) fn retire_connection(conn_id: VsockConnId, connection: Arc<Connection>) {

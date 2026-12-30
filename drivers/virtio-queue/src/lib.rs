@@ -61,6 +61,40 @@ pub fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> 
     Err(VirtIoError::NotReady)
 }
 
+/// Resets a device and completes split-ring feature negotiation before DMA binding.
+///
+/// The selector receives the device bits and a legacy-layout flag. It may only
+/// drop offered bits. Modern transports must accept VERSION_1 and FEATURES_OK.
+/// Queue owners program every ring before setting DRIVER_OK.
+pub fn negotiate_split(
+    transport: &mut impl Transport,
+    select: impl FnOnce(u64, bool) -> u64,
+) -> Result<u64, VirtIoError> {
+    confirm_reset(transport)?;
+    let driver = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
+    transport.set_status(DeviceStatus::ACKNOWLEDGE);
+    transport.set_status(driver);
+    let legacy = transport.requires_legacy_layout();
+    let offered = transport.read_device_features();
+    let negotiated = offered & select(offered, legacy);
+    transport.write_driver_features(negotiated);
+    if legacy {
+        transport.set_guest_page_size(LEGACY_PAGE_SIZE as u32);
+    } else {
+        let accepted = driver | DeviceStatus::FEATURES_OK;
+        transport.set_status(accepted);
+        let status = transport.get_status();
+        if u128::from(negotiated) & virtio_spec::F::VERSION_1.bits().to_ne() == 0
+            || !status.contains(accepted)
+            || status.intersects(DeviceStatus::FAILED | DeviceStatus::DEVICE_NEEDS_RESET)
+        {
+            transport.set_status(status | DeviceStatus::FAILED);
+            return Err(VirtIoError::Unsupported);
+        }
+    }
+    Ok(negotiated)
+}
+
 /// Fixed size of one split-virtqueue descriptor.
 pub const DESCRIPTOR_SIZE: usize = size_of::<Desc>();
 

@@ -1,5 +1,7 @@
 //! Vsock stream lifecycle and I/O operations.
 
+use alloc::vec::Vec;
+
 use ax_io::prelude::*;
 use ax_sync::Mutex;
 
@@ -15,8 +17,9 @@ use crate::{
 };
 
 fn retire_listener(port: u32) {
-    let retired = VSOCK_CONN_MANAGER.lock().unlisten(port);
+    let retired = retire_accept_queue(port);
     for (conn_id, connection) in retired {
+        let _ = vsock_abort(conn_id);
         retire_connection(conn_id, connection);
     }
 }
@@ -80,8 +83,9 @@ impl VsockStreamTransport {
     }
 
     #[cfg(axtest)]
-    pub fn accept_for_test(local_port: u32) -> NetResult<Self> {
-        Self::accept_from(local_port).map(|(transport, _)| transport)
+    pub fn accept_for_test(local_port: u32) -> NetResult<crate::vsock::VsockSocket> {
+        Self::accept_from(local_port)
+            .map(|(transport, _)| crate::vsock::VsockSocket::from_transport(transport))
     }
 
     fn accept_from(local_port: u32) -> NetResult<(Self, VsockAddr)> {
@@ -167,9 +171,9 @@ impl VsockStreamTransport {
 
     pub(in crate::vsock) fn connect_status(&self) -> NetResult<ConnectStatus> {
         let conn = self.get_connection()?;
-        let state = conn.lock().state();
-        match state {
-            ConnectionState::Connected => {
+        let state = conn.lock();
+        match state.state() {
+            _ if state.established() => {
                 self.state.set(State::Connected);
                 Ok(ConnectStatus::Connected)
             }
@@ -188,7 +192,10 @@ impl VsockStreamTransport {
     ) -> NetResult<usize> {
         let conn = self.get_connection()?;
         let state = conn.lock();
-        if state.state() != ConnectionState::Connected || state.tx_closed() {
+        if state.tx_closed() {
+            return Err(NetError::BrokenPipe);
+        }
+        if state.state() != ConnectionState::Connected {
             return Err(NetError::NotConnected);
         }
         let capacity = state.send_capacity();
@@ -202,24 +209,33 @@ impl VsockStreamTransport {
             return Err(NetError::WouldBlock);
         }
 
-        let result = src.write_to(&mut ax_io::write_fn(|buffer| {
-            let send_length = buffer.len().min(capacity);
-            vsock_send(conn_id, &conn, &buffer[..send_length]).map_err(ax_io::IoError::from)
-        }));
-        conn.lock()
-            .add_tx_bytes(result.as_ref().copied().unwrap_or(0));
-        Ok(result?)
+        // Preserve transport WouldBlock across the socket retry boundary.
+        // The worker owns the bytes and never borrows a caller's I/O buffer.
+        let limit = src.remaining().min(capacity).min(32 * 1024);
+        let mut data = Vec::new();
+        data.try_reserve_exact(limit)
+            .map_err(|_| NetError::NoMemory)?;
+        data.resize(limit, 0);
+        let n = src.read(&mut data)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        data.truncate(n);
+        let sent = vsock_send(conn_id, &conn, data)?;
+        conn.lock().add_tx_bytes(sent);
+        Ok(sent)
     }
 
     pub(in crate::vsock) fn try_recv(
         &self,
-        mut dst: impl Write,
+        mut dst: impl Write + IoBufMut,
         options: &mut RecvOptions,
     ) -> NetResult<usize> {
         let conn = self.get_connection()?;
         let mut conn_guard = conn.lock();
 
-        if conn_guard.rx_closed() && conn_guard.rx_buffer_used() == 0 {
+        if dst.remaining_mut() == 0 || (conn_guard.rx_closed() && conn_guard.rx_buffer_used() == 0)
+        {
             return Ok(0); // EOF
         }
 
@@ -239,7 +255,7 @@ impl VsockStreamTransport {
         let mut count = dst.write(left)?;
 
         if count >= left.len() && !right.is_empty() {
-            count += dst.write(right)?;
+            count += dst.write(right).unwrap_or(0);
         }
         let consumed = !options.flags.contains(RecvFlags::PEEK);
         if consumed {
@@ -253,7 +269,11 @@ impl VsockStreamTransport {
                 conn_guard.rx_buffer_used(),
                 VSOCK_RX_BUFFER_SIZE
             );
+            let readable = conn_guard.rx_buffer_used() != 0;
             drop(conn_guard);
+            if readable {
+                conn.wake_rx();
+            }
             if consumed {
                 request_vsock_work();
             }
@@ -265,29 +285,45 @@ impl VsockStreamTransport {
 
     pub(in crate::vsock) fn shutdown(&self, how: Shutdown) -> NetResult<()> {
         let conn = self.get_connection()?;
-        let previous_state = {
+        let id = self.conn_id.lock().ok_or(NetError::NotConnected)?;
+        let (previous, discard_pending) = {
             let mut state = conn.lock();
+            let previous = state.state();
+            let discard_pending =
+                previous == ConnectionState::Closed && !state.rx_closed() && how.has_read();
             if how.has_read() {
                 state.set_rx_closed(true);
             }
             if how.has_write() {
                 state.set_tx_closed(true);
             }
-            let previous = state.state();
-            state.set_state(ConnectionState::Closed);
-            previous
-        };
-        let conn_id = *self.conn_id.lock();
-        if let Some(conn_id) = conn_id {
-            match previous_state {
-                ConnectionState::Connected => vsock_disconnect(conn_id)?,
-                ConnectionState::Listening => {
-                    retire_listener(conn_id.local_port);
-                }
-                _ => {}
+            if matches!(how, Shutdown::Both) || previous != ConnectionState::Connected {
+                state.set_state(ConnectionState::Closed);
             }
+            (previous, discard_pending)
+        };
+        if how.has_read() {
+            conn.wake_rx();
         }
-        Ok(())
+        if how.has_write() {
+            conn.wake_tx();
+        }
+        match previous {
+            ConnectionState::Connected if matches!(how, Shutdown::Both) => vsock_disconnect(id),
+            ConnectionState::Connected => vsock_shutdown(id, how),
+            ConnectionState::Closed if discard_pending => vsock_abort(id),
+            ConnectionState::Connecting => {
+                conn.wake_connect();
+                vsock_abort(id)
+            }
+            ConnectionState::Listening => {
+                self.state.set(State::Closed);
+                let result = vsock_unlisten(id.local_port);
+                retire_listener(id.local_port);
+                result
+            }
+            _ => Ok(()),
+        }
     }
 
     pub(in crate::vsock) fn local_addr(&self) -> NetResult<Option<VsockAddr>> {

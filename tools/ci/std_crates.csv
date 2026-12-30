@@ -41,6 +41,7 @@ axpanic
 axklib
 virtio-gpu
 ax-virtio-net
+ax-virtio-vsock
 ax-virtio-pci
 ax-log
 axfs-backends
