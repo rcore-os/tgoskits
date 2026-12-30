@@ -12,7 +12,8 @@ pub(super) static QEMU_RISCV32: ArceosPreset = ArceosPreset {
             ..CommonDefaults::DEFAULT
         },
     )
-    .with_riscv_privilege(Some(RiscvPrivilege::Supervisor)),
+    .with_riscv_privilege(Some(RiscvPrivilege::Supervisor))
+    .with_no_default_features(),
     package: "arceos-helloworld",
     to_bin: false,
     freestanding: false,

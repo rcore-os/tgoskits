@@ -247,6 +247,7 @@ mod tests {
         assert!(written.contains("package = \"arceos-helloworld\""));
         assert!(written.contains("target = \"riscv32imac-unknown-none-elf\""));
         assert!(written.contains("max_cpu_num = 1"));
+        assert!(written.contains("no_default_features = true"));
         assert!(written.contains("freestanding = false"));
 
         let snapshot = ArceosCommandSnapshot::load(root.path()).unwrap();
