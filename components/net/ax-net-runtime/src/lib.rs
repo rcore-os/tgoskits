@@ -39,7 +39,7 @@ pub mod vsock;
 use alloc::{borrow::ToOwned, boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -109,7 +109,6 @@ static WIFI_INTERFACES: OnceLock<Vec<WifiInterfaceControl>> = OnceLock::new();
 static WIFI_ENTROPY: OnceLock<Mutex<WifiEntropy>> = OnceLock::new();
 static PROTOCOL_POLL: ProtocolPollRuntime = ProtocolPollRuntime::new();
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
-static PROTOCOL_AFFINITY_STATUS: AtomicU8 = AtomicU8::new(0);
 type DeferredPollEntry = (Arc<PollSet>, IoEvents);
 static DEFERRED_POLL_WAKES: LazyLock<concurrent_queue::ConcurrentQueue<DeferredPollEntry>> =
     LazyLock::new(concurrent_queue::ConcurrentQueue::unbounded);
@@ -405,7 +404,7 @@ pub fn init_network(
     ROOT.call_once(|| NetworkNamespace::from_parts(control, service));
     WIFI_INTERFACES.call_once(|| wifi_interfaces);
     QUEUE_DIRECTORY.call_once(|| directory);
-    let primary = start_protocol_executor(protocol_owner_cpu);
+    let primary = namespace::worker::spawn(0, protocol_owner_cpu, &PROTOCOL_POLL);
     SHUTDOWN.call_once(|| {
         atomic_take::AtomicTake::new(ShutdownResources {
             primary,
@@ -557,13 +556,13 @@ fn find_interface_config(
 ///
 /// This is the lightweight entry used by socket and device paths.
 pub fn request_poll() {
-    let _ = PROTOCOL_POLL.request();
+    PROTOCOL_POLL.request();
 }
 
 /// Defers a readiness notification until all device and protocol locks are released.
 pub fn defer_poll_wake(poll: Arc<PollSet>, ready: IoEvents) {
-    // This unbounded queue is never closed. The generation handshake also
-    // covers a producer racing the worker's final pop before it sleeps.
+    // Publish before requesting work. The owner clears the notification
+    // before draining this unbounded queue, never after the final pop.
     let _ = DEFERRED_POLL_WAKES.push((poll, ready));
     request_poll();
 }
@@ -627,35 +626,6 @@ fn route_destination(destination: Ipv4Addr, prefix_len: u8) -> NetResult<Ipv4Cid
         return Err(NetError::InvalidInput);
     }
     Ok(cidr)
-}
-
-fn start_protocol_executor(owner_cpu: usize) -> ax_task::thread::ThreadHandle {
-    PROTOCOL_AFFINITY_STATUS.store(0, Ordering::Release);
-    let mut affinity = ax_task::sched::CpuSet::empty(ax_percpu::cpu_num());
-    assert!(
-        affinity.insert(ax_task::sched::CpuId::new(owner_cpu as u32)),
-        "network protocol owner CPU {owner_cpu} is outside the runtime topology"
-    );
-    let worker = ax_task::thread::ThreadBuilder::new("net-protocol".to_owned())
-        .affinity(affinity)
-        .spawn(move || {
-            if ax_percpu::this_cpu_id() != owner_cpu {
-                PROTOCOL_AFFINITY_STATUS.store(2, Ordering::Release);
-                return;
-            }
-            PROTOCOL_AFFINITY_STATUS.store(1, Ordering::Release);
-            namespace::worker::run(0, &PROTOCOL_POLL);
-        })
-        .unwrap_or_else(|error| panic!("failed to spawn network protocol executor: {error}"));
-    while PROTOCOL_AFFINITY_STATUS.load(Ordering::Acquire) == 0 {
-        yield_network_thread();
-    }
-    assert_eq!(
-        PROTOCOL_AFFINITY_STATUS.load(Ordering::Acquire),
-        1,
-        "failed to pin the primary network protocol executor to CPU {owner_cpu}"
-    );
-    worker
 }
 
 /// Permanently stops the protocol and device executors for a kernel handoff.

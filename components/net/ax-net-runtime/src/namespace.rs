@@ -215,17 +215,7 @@ pub(super) fn prepare_workers(owner: usize) -> Vec<ax_task::thread::ThreadHandle
     worker::prepare(workers.len() + 1);
     let mut handles = Vec::with_capacity(workers.len());
     for (i, cpu) in cpus.into_iter().enumerate() {
-        let mut set = ax_task::sched::CpuSet::empty(ax_percpu::cpu_num());
-        assert!(set.insert(ax_task::sched::CpuId::new(cpu as u32)));
-        let worker = &workers[i];
-        let thread = ax_task::thread::ThreadBuilder::new(format!("net-flow-{cpu}"))
-            .affinity(set)
-            .spawn(move || {
-                assert_eq!(ax_percpu::this_cpu_id(), cpu);
-                worker::run(i + 1, worker);
-            })
-            .expect("pin network flow worker");
-        handles.push(thread);
+        handles.push(worker::spawn(i + 1, cpu, &workers[i]));
     }
     handles
 }

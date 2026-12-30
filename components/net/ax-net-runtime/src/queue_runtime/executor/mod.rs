@@ -1,7 +1,6 @@
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use ax_sync::RawSpinLock;
 use rd_net::{
     DmaBuffer, NetError, NetOwnerStartupProgress, NetRearmResult, PreparedNetPollGroup,
     RxCompletion, TxChecksumCapabilities, TxSubmitOptions,
@@ -13,8 +12,8 @@ use ringbuf::{
 
 use super::{
     ACK_EMPTY, ACK_FAILED, ACK_PARK_FAILED, COMMAND_PARK, COMMAND_PRUNE, COMMAND_QUARANTINE,
-    COMMAND_RUN, COMMAND_START, COMMAND_STOP, COMMAND_WAIT, CPU_ROUND_BUDGET, PollGroupState,
-    QUEUE_BUDGET, QueueNotification, STATE_MASK, STATE_MISSED, STATE_POLLING, STATE_SCHEDULED,
+    COMMAND_RUN, COMMAND_START, COMMAND_STOP, COMMAND_WAIT, CPU_ROUND_BUDGET, IrqWaitCell,
+    PollGroupState, QUEUE_BUDGET, STATE_MASK, STATE_MISSED, STATE_POLLING, STATE_SCHEDULED,
     TxQueueDiscipline,
 };
 use crate::{
@@ -322,23 +321,6 @@ pub(super) const fn rx_refill_retry_outcome(work: usize, received: usize) -> Gro
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExecutorWait {
-    Notification,
-    Deadline(core::time::Duration),
-    Ready,
-}
-
-const fn executor_wait(now_nanos: u64, deadline_nanos: Option<u64>) -> ExecutorWait {
-    match deadline_nanos {
-        None => ExecutorWait::Notification,
-        Some(deadline_nanos) if deadline_nanos <= now_nanos => ExecutorWait::Ready,
-        Some(deadline_nanos) => {
-            ExecutorWait::Deadline(core::time::Duration::from_nanos(deadline_nanos - now_nanos))
-        }
-    }
-}
-
 pub(super) struct QueueGroupExecutor {
     pub(super) wifi_startup_group: Option<Arc<PollGroupState>>,
     pub(super) group: PreparedNetPollGroup,
@@ -404,24 +386,24 @@ impl QueueGroupExecutor {
     fn initialize(
         &mut self,
         waiter: &ax_task::sync::irq::IrqWorkerWaiter,
-        command: &AtomicU8,
+        executor: &ExecutorControl,
     ) -> Result<(), NetError> {
         let control = self.group.owner.control();
         loop {
-            if command.load(Ordering::Acquire) != COMMAND_START {
+            if executor.command.load(Ordering::Acquire) != COMMAND_START {
                 return Err(NetError::Stopped);
             }
             match control.poll_start(ax_time::monotonic_time_nanos()) {
                 Ok(NetOwnerStartupProgress::Ready) => break,
                 Ok(NetOwnerStartupProgress::Pending) => crate::yield_network_thread(),
                 Ok(NetOwnerStartupProgress::WaitForInterrupt) => {
-                    self.shared.wait_startup_irq(waiter);
+                    executor.wait(waiter, None);
                 }
                 Ok(
                     NetOwnerStartupProgress::WaitForInterruptUntil { deadline_nanos }
                     | NetOwnerStartupProgress::RetryAt { deadline_nanos },
                 ) => {
-                    self.shared.wait_startup_deadline(waiter, deadline_nanos);
+                    executor.wait(waiter, Some(deadline_nanos));
                 }
                 Err(NetError::DeviceNotPresent) => {
                     stop_dma(control)?;
@@ -771,11 +753,20 @@ pub(super) struct ExecutorControl {
     pub(super) command: AtomicU8,
     pub(super) reply: AtomicU8,
     pub(super) coordinator: Arc<ax_task::sync::WaitQueue>,
-    pub(super) startup_error: RawSpinLock<Option<NetError>>,
-    pub(super) notify: Arc<QueueNotification>,
+    pub(super) startup_error: ax_lazyinit::OnceLock<atomic_take::AtomicTake<NetError>>,
+    pub(super) notify: Arc<IrqWaitCell>,
 }
 
 impl ExecutorControl {
+    fn wait(&self, waiter: &ax_task::sync::irq::IrqWorkerWaiter, deadline: Option<u64>) {
+        let deadline = deadline.map(|ns| {
+            ax_task::time::MonotonicDeadline::from_duration(core::time::Duration::from_nanos(ns))
+        });
+        waiter
+            .wait_until(&self.notify, deadline)
+            .expect("network queue owner must be able to park");
+    }
+
     fn acknowledge(&self, reply: u8) {
         self.reply.store(reply, Ordering::Release);
         self.coordinator.notify_all();
@@ -783,7 +774,8 @@ impl ExecutorControl {
 
     fn complete(&self, command: u8, result: Result<(), NetError>) {
         if let Err(error) = result {
-            *self.startup_error.lock_irqsave() = Some(error);
+            self.startup_error
+                .call_once(|| atomic_take::AtomicTake::new(error));
             self.acknowledge(ACK_FAILED);
         } else {
             self.acknowledge(command);
@@ -825,7 +817,7 @@ impl ExecutorLease {
             },
             Ordering::Release,
         );
-        self.control.notify.notify();
+        let _ = self.control.notify.notify();
     }
 }
 
@@ -845,7 +837,7 @@ pub(super) fn queue_executor_main(
     control.acknowledge(COMMAND_WAIT);
 
     while control.command.load(Ordering::Acquire) == COMMAND_WAIT {
-        control.notify.wait(&waiter);
+        control.wait(&waiter, None);
     }
     if let Some(irq_synchronized) =
         requested_irq_synchronization(control.command.load(Ordering::Acquire))
@@ -856,7 +848,7 @@ pub(super) fn queue_executor_main(
 
     let initialization = groups
         .iter_mut()
-        .try_for_each(|group| group.initialize(&waiter, &control.command));
+        .try_for_each(|group| group.initialize(&waiter, &control));
     control.complete(COMMAND_START, initialization);
 
     loop {
@@ -884,7 +876,7 @@ pub(super) fn queue_executor_main(
             control.acknowledge(COMMAND_RUN);
             break;
         }
-        control.notify.wait(&waiter);
+        control.wait(&waiter, None);
     }
 
     loop {
@@ -940,13 +932,7 @@ pub(super) fn queue_executor_main(
                 .filter_map(WifiExecutorSlot::deadline)
                 .chain(groups.iter().filter_map(|group| group.retry_at))
                 .min();
-            match executor_wait(ax_time::monotonic_time_nanos(), deadline_nanos) {
-                ExecutorWait::Notification => control.notify.wait(&waiter),
-                ExecutorWait::Deadline(duration) => {
-                    control.notify.wait_timeout(&waiter, duration);
-                }
-                ExecutorWait::Ready => {}
-            }
+            control.wait(&waiter, deadline_nanos);
         }
     }
 }
@@ -1009,7 +995,7 @@ fn park_and_release(
             release_executor_resources(groups, wifi, synchronized && parked, control);
             return;
         }
-        control.notify.wait(waiter);
+        control.wait(waiter, None);
     }
 }
 

@@ -1,5 +1,6 @@
 //! Network registration must unwind every successfully bound endpoint.
 
+use ax_sync::RawSpinLock;
 use irq_framework::{HwIrq, IrqDomainId};
 use rd_net::NetPollGroupId;
 
@@ -193,12 +194,8 @@ fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
                 owner_cpu: 1,
             };
             let endpoint = NetHardIrqEndpoint::new(source_id, Box::new(Endpoint));
-            let group = PollGroupState::new(
-                identity,
-                Arc::new(QueueNotification::new()),
-                Some(false),
-                None,
-            );
+            let group =
+                PollGroupState::new(identity, Arc::new(IrqWaitCell::new()), Some(false), None);
             IrqSource {
                 irq: IrqId::new(IrqDomainId(1), HwIrq(u32::from(id))),
                 name: format!("queue-{id}"),
@@ -240,7 +237,7 @@ fn first_arm_and_rearm_preserve_concurrent_work() {
             group_id: NetPollGroupId::new(0),
             owner_cpu: ax_percpu::this_cpu_id(),
         },
-        Arc::new(QueueNotification::new()),
+        Arc::new(IrqWaitCell::new()),
         Some(false),
         None,
     );

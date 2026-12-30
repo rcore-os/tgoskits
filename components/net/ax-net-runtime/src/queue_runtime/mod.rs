@@ -7,7 +7,6 @@
 mod executor;
 #[cfg(feature = "irq-test")]
 pub(crate) mod irq_probe;
-mod notify;
 mod state;
 #[cfg(all(axtest, feature = "axtest"))]
 mod tests;
@@ -15,11 +14,14 @@ mod tests;
 use alloc::{boxed::Box, collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     num::NonZeroUsize,
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
-use ax_sync::RawSpinLock;
-use ax_task::{sched::CpuSet, sync::WaitQueue};
+use ax_task::{
+    sched::CpuSet,
+    sync::{WaitQueue, irq::IrqWaitCell},
+};
+use concurrent_queue::{ConcurrentQueue, PushError};
 use irq_framework::{IrqError, IrqId};
 use rd_net::{
     NetError, NetHardIrqEndpoint, NetHardIrqResult, NetIrqSourceId, PreparedNetDevice,
@@ -29,7 +31,7 @@ use ringbuf::{HeapRb, traits::Split};
 
 pub(crate) use self::executor::QueueFramePort;
 pub use self::state::{NetQueueIdentity, NetQueueStats};
-use self::{executor::*, notify::QueueNotification, state::PollGroupState};
+use self::{executor::*, state::PollGroupState};
 use crate::config::InterfaceId;
 const QUEUE_BUDGET: usize = 64;
 const CPU_ROUND_BUDGET: usize = 256;
@@ -58,103 +60,17 @@ const ACK_FAILED: u8 = 8;
 const ACK_EMPTY: u8 = 9;
 const ACK_PARK_FAILED: u8 = 10;
 
-struct WifiCommandCompletion {
-    result: RawSpinLock<Option<Result<(), NetError>>>,
-    wait: WaitQueue,
-}
-
-impl WifiCommandCompletion {
-    fn new() -> Self {
-        Self {
-            result: RawSpinLock::new_initialized(None),
-            wait: WaitQueue::new(),
-        }
-    }
-
-    fn complete(&self, result: Result<(), NetError>) {
-        *self.result.lock_irqsave() = Some(result);
-        self.wait.notify_all();
-    }
-
-    fn wait(&self) -> Result<(), NetError> {
-        self.wait
-            .wait_until(|| self.result.lock_irqsave().is_some());
-        self.result
-            .lock_irqsave()
-            .take()
-            .expect("Wi-Fi completion was published without a result")
-    }
-}
-
 struct WifiControlRequest {
     transaction: WifiTransaction,
-    completion: Arc<WifiCommandCompletion>,
-}
-
-struct WifiControlQueue {
-    requests: RawSpinLock<VecDeque<WifiControlRequest>>,
-    stopped: AtomicBool,
-}
-
-impl WifiControlQueue {
-    fn new() -> Self {
-        Self {
-            requests: RawSpinLock::new_initialized(VecDeque::with_capacity(
-                WIFI_CONTROL_QUEUE_CAPACITY,
-            )),
-            stopped: AtomicBool::new(false),
-        }
-    }
-
-    fn submit(
-        &self,
-        transaction: WifiTransaction,
-        notify: &QueueNotification,
-    ) -> Result<(), NetError> {
-        if self.stopped.load(Ordering::Acquire) {
-            return Err(NetError::Stopped);
-        }
-        let completion = Arc::new(WifiCommandCompletion::new());
-        {
-            let mut requests = self.requests.lock_irqsave();
-            if self.stopped.load(Ordering::Acquire) {
-                return Err(NetError::Stopped);
-            }
-            if requests.len() == WIFI_CONTROL_QUEUE_CAPACITY {
-                return Err(NetError::Retry);
-            }
-            requests.push_back(WifiControlRequest {
-                transaction,
-                completion: Arc::clone(&completion),
-            });
-        }
-        notify.notify();
-        completion.wait()
-    }
-
-    fn try_pop(&self) -> Option<WifiControlRequest> {
-        self.requests.lock_irqsave().pop_front()
-    }
-
-    fn has_pending(&self) -> bool {
-        !self.requests.lock_irqsave().is_empty()
-    }
-
-    fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        let pending = core::mem::take(&mut *self.requests.lock_irqsave());
-        for request in pending {
-            request.completion.complete(Err(NetError::Stopped));
-        }
-    }
+    completion: async_channel::Sender<Result<(), NetError>>,
 }
 
 #[derive(Clone)]
 pub(crate) struct WifiRuntimeHandle {
     device_index: usize,
     owner_cpu: usize,
-    queue: Arc<WifiControlQueue>,
-    notify: Arc<QueueNotification>,
+    queue: Arc<ConcurrentQueue<WifiControlRequest>>,
+    notify: Arc<IrqWaitCell>,
     startup_group: Arc<PollGroupState>,
 }
 
@@ -168,7 +84,18 @@ impl WifiRuntimeHandle {
     }
 
     pub(crate) fn submit(&self, transaction: WifiTransaction) -> Result<(), NetError> {
-        self.queue.submit(transaction, &self.notify)
+        let (completion, result) = async_channel::bounded(1);
+        self.queue
+            .push(WifiControlRequest {
+                transaction,
+                completion,
+            })
+            .map_err(|err| match err {
+                PushError::Full(_) => NetError::Retry,
+                PushError::Closed(_) => NetError::Stopped,
+            })?;
+        let _ = self.notify.notify();
+        ax_task::executor::block_on(result.recv()).map_err(|_| NetError::Stopped)?
     }
 }
 
@@ -535,8 +462,9 @@ impl NetworkQueueRuntime {
             return Err(NetworkRuntimeError::ShutdownAlreadyStarted);
         }
         for handle in self.wifi_handles.iter().rev() {
-            handle.queue.stop();
-            handle.notify.notify();
+            handle.queue.close();
+            // Dropping queued senders completes their waiters with Stopped.
+            while handle.queue.pop().is_ok() {}
         }
         let parked = park_executors(&self.executors);
         let masked = mask_interrupts(&mut self.interrupt_gates);
@@ -621,7 +549,7 @@ impl NetworkQueueRuntime {
             .map(|_| Vec::new())
             .collect::<Vec<Vec<WifiExecutorSlot>>>();
         let cpu_notifies = (0..topology_len)
-            .map(|_| Arc::new(QueueNotification::new()))
+            .map(|_| Arc::new(IrqWaitCell::new()))
             .collect::<Vec<_>>();
         let mut endpoints = Vec::<IrqSource>::new();
         let mut ports = Vec::with_capacity(devices.len());
@@ -747,7 +675,7 @@ impl NetworkQueueRuntime {
                     groups_by_cpu[group_cpu][local_index].wifi_startup_group =
                         Some(Arc::clone(&startup_group));
                 }
-                let queue = Arc::new(WifiControlQueue::new());
+                let queue = Arc::new(ConcurrentQueue::bounded(WIFI_CONTROL_QUEUE_CAPACITY));
                 // Held as the discovery order until the surviving devices are
                 // renumbered into the published order below.
                 let handle = WifiRuntimeHandle {
@@ -794,7 +722,7 @@ impl NetworkQueueRuntime {
                 command: AtomicU8::new(COMMAND_WAIT),
                 reply: AtomicU8::new(ACK_PENDING),
                 coordinator: Arc::clone(&coordinator),
-                startup_error: RawSpinLock::new_initialized(None),
+                startup_error: ax_lazyinit::OnceLock::new(),
                 notify: Arc::clone(&cpu_notifies[owner_cpu]),
             });
             let mut affinity = CpuSet::empty(topology_len);
@@ -856,8 +784,8 @@ impl NetworkQueueRuntime {
                 let error = executor
                     .control
                     .startup_error
-                    .lock_irqsave()
-                    .take()
+                    .get()
+                    .and_then(atomic_take::AtomicTake::take)
                     .expect("failed network phase did not report an error");
                 let parked = park_executors(&executors);
                 let masked = mask_interrupts(&mut interrupt_gates);
@@ -1215,7 +1143,7 @@ fn select_protocol_owner(group_owners: &[usize], active_cpus: &[usize]) -> usize
 fn send_command(executors: &[ExecutorLease], command: u8) {
     for executor in executors {
         executor.control.command.store(command, Ordering::Release);
-        executor.control.notify.notify();
+        let _ = executor.control.notify.notify();
     }
 }
 

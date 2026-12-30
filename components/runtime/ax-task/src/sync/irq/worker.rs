@@ -47,7 +47,14 @@ impl IrqWorkerWaiter {
         )
     }
 
-    fn wait_until(
+    /// Waits for an IRQ or an absolute monotonic deadline. Passing `None`
+    /// waits indefinitely. Returns true if the deadline expired first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the task error if the event already has another owner or
+    /// the scheduler cannot park this worker.
+    pub fn wait_until(
         &self,
         event: &IrqWaitCell,
         deadline: Option<MonotonicDeadline>,

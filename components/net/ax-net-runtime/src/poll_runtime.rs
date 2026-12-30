@@ -1,7 +1,7 @@
-//! Generation-based single ownership for network protocol executors.
+//! Scheduling and time budgets for single-owner protocol executors.
 
 use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -47,12 +47,7 @@ impl ProtocolPollBudget {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PollGeneration(u64);
-
 pub(crate) struct ProtocolPollRuntime {
-    requested: AtomicU64,
-    completed: AtomicU64,
     scheduled: AtomicBool,
     stopped: AtomicBool,
     executor_wake: WaitQueue,
@@ -61,8 +56,6 @@ pub(crate) struct ProtocolPollRuntime {
 impl ProtocolPollRuntime {
     pub(crate) const fn new() -> Self {
         Self {
-            requested: AtomicU64::new(0),
-            completed: AtomicU64::new(0),
             scheduled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             executor_wake: WaitQueue::new(),
@@ -82,55 +75,26 @@ impl ProtocolPollRuntime {
         self.stopped() || self.scheduled.load(Ordering::Acquire)
     }
 
-    pub(crate) fn request(&self) -> PollGeneration {
-        let generation = PollGeneration(
-            self.requested
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1),
-        );
-        self.schedule();
-        generation
-    }
-
-    pub(crate) fn schedule(&self) {
-        if !self.scheduled.swap(true, Ordering::AcqRel) {
+    pub(crate) fn request(&self) {
+        if !self.scheduled.swap(true, Ordering::Release) {
             self.executor_wake.notify_one();
         }
     }
 
-    pub(crate) fn requested_generation(&self) -> PollGeneration {
-        PollGeneration(self.requested.load(Ordering::Acquire))
+    /// Acquire all preceding producer publications before inspecting any
+    /// queue. Requests after this exchange remain visible to the next wait.
+    pub(crate) fn begin_cycle(&self) {
+        self.scheduled.swap(false, Ordering::Acquire);
     }
 
-    pub(crate) fn wait(&self) {
-        self.executor_wake.wait_until(|| self.ready());
-    }
-
-    pub(crate) fn wait_timeout(&self, duration: Duration) -> bool {
-        self.executor_wake
-            .wait_timeout_until(duration, || self.ready())
-    }
-
-    pub(crate) fn complete(&self, generation: PollGeneration) {
-        self.completed.store(generation.0, Ordering::Release);
-    }
-
-    pub(crate) fn finish_cycle(&self, external_pending: impl FnOnce() -> bool) -> bool {
-        // Every producer performs a release RMW on scheduled, including
-        // already-scheduled requests. Acquire that publication before reading
-        // requested/external work; a release store alone can lose the producer
-        // that observed scheduled=true and therefore sent no wakeup.
-        self.scheduled.swap(false, Ordering::AcqRel);
-        if self.requested.load(Ordering::Acquire) != self.completed.load(Ordering::Acquire)
-            || external_pending()
-        {
-            // Keep the RMW chain intact when another producer races this
-            // rearm. Overwriting its release with a plain store would hide its
-            // generation from the following cycle's acquire-clear.
-            self.scheduled.swap(true, Ordering::AcqRel);
-            true
+    pub(crate) fn wait(&self, deadline_ms: Option<u64>) {
+        if let Some(ms) = deadline_ms {
+            let deadline =
+                ax_task::time::MonotonicDeadline::from_duration(Duration::from_millis(ms));
+            self.executor_wake
+                .wait_until_deadline(deadline, || self.ready());
         } else {
-            false
+            self.executor_wake.wait_until(|| self.ready());
         }
     }
 }

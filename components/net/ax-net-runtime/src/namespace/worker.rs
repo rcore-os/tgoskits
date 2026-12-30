@@ -114,12 +114,42 @@ pub(super) fn register(ns: &Arc<NetworkNamespace>, service: Service) {
     }
 }
 
-pub(crate) fn run(index: usize, worker: &ProtocolPollRuntime) {
+pub(crate) fn spawn(
+    index: usize,
+    cpu: usize,
+    worker: &'static ProtocolPollRuntime,
+) -> ax_task::thread::ThreadHandle {
+    let mut set = ax_task::sched::CpuSet::empty(ax_percpu::cpu_num());
+    assert!(set.insert(ax_task::sched::CpuId::new(cpu as u32)));
+    let name = if index == 0 {
+        "net-protocol".to_owned()
+    } else {
+        format!("net-flow-{cpu}")
+    };
+    let (ready, affinity) = async_channel::bounded(1);
+    let thread = ax_task::thread::ThreadBuilder::new(name)
+        .affinity(set)
+        .spawn(move || {
+            let actual = ax_percpu::this_cpu_id();
+            if ready.try_send(actual).is_ok() && actual == cpu {
+                run(index, worker);
+            }
+        })
+        .expect("spawn network protocol owner");
+    assert_eq!(
+        ax_task::executor::block_on(affinity.recv()).expect("protocol owner exited"),
+        cpu,
+        "network protocol owner ran on the wrong CPU"
+    );
+    thread
+}
+
+fn run(index: usize, worker: &ProtocolPollRuntime) {
     let incoming = &INCOMING.get().expect("network workers initialized")[index];
     let mut spaces = Vec::new();
     let mut budget = ProtocolPollBudget::new(ax_time::monotonic_time_nanos());
     loop {
-        let generation = worker.requested_generation();
+        worker.begin_cycle();
         while let Ok(space) = incoming.pop() {
             spaces.push(space);
         }
@@ -151,7 +181,6 @@ pub(crate) fn run(index: usize, worker: &ProtocolPollRuntime) {
         if index == 0 {
             drain_deferred_poll_wakes();
         }
-        worker.complete(generation);
         if worker.stopped() {
             // Close before draining so concurrent registrations are either
             // observed here or rejected by the queue. Both paths drop them.
@@ -168,15 +197,8 @@ pub(crate) fn run(index: usize, worker: &ProtocolPollRuntime) {
             yield_network_thread();
             budget.reset(ax_time::monotonic_time_nanos());
         }
-        if worker.finish_cycle(|| more) {
-            continue;
-        }
-        if let Some(deadline) = next {
-            worker.wait_timeout(Duration::from_millis(
-                deadline.saturating_sub(service::now()),
-            ));
-        } else {
-            worker.wait();
+        if !more {
+            worker.wait(next);
         }
     }
 }

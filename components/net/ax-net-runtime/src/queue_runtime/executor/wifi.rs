@@ -3,15 +3,12 @@ use core::sync::atomic::Ordering;
 
 use rd_net::{NetError, NetRearmResult, WifiControlProgress};
 
-use super::{
-    super::{WifiControlQueue, WifiControlRequest},
-    QueueGroupExecutor,
-};
+use super::{super::WifiControlRequest, QueueGroupExecutor};
 
 pub(in crate::queue_runtime) struct WifiExecutorSlot {
     pub(in crate::queue_runtime) group_index: usize,
     pub(in crate::queue_runtime) control: Box<dyn rd_net::WifiControl>,
-    pub(in crate::queue_runtime) queue: Arc<WifiControlQueue>,
+    pub(in crate::queue_runtime) queue: Arc<concurrent_queue::ConcurrentQueue<WifiControlRequest>>,
     pub(in crate::queue_runtime) active: Option<ActiveWifiRequest>,
 }
 
@@ -55,7 +52,7 @@ pub(super) fn process_wifi_requests(
                 active.request,
                 now_nanos,
             );
-        } else if let Some(request) = slot.queue.try_pop() {
+        } else if let Ok(request) = slot.queue.pop() {
             handled = true;
             start_wifi_request(slot, &mut groups[slot.group_index], request, now_nanos);
         }
@@ -126,7 +123,7 @@ fn finish_wifi_step(
             if work_pending {
                 group.shared.schedule_task();
             }
-            request.completion.complete(Ok(()));
+            let _ = request.completion.try_send(Ok(()));
         }
         Ok((progress, work_pending)) => {
             let wait = if work_pending {
@@ -139,7 +136,7 @@ fn finish_wifi_step(
         Err(error) => {
             log::error!("Wi-Fi owner transaction failed: {error:?}");
             let _ = slot.control.cancel();
-            request.completion.complete(Err(error));
+            let _ = request.completion.try_send(Err(error));
         }
     }
 }
@@ -211,11 +208,10 @@ const fn owner_progress_ready(
 
 impl WifiExecutorSlot {
     pub(super) fn has_runnable_work(&self, groups: &[QueueGroupExecutor], now_nanos: u64) -> bool {
-        self.queue.has_pending()
-            || self
-                .active
-                .as_ref()
-                .is_some_and(|active| active.wait.is_ready(&groups[self.group_index], now_nanos))
+        match &self.active {
+            Some(active) => active.wait.is_ready(&groups[self.group_index], now_nanos),
+            None => !self.queue.is_empty(),
+        }
     }
 
     pub(super) fn deadline(&self) -> Option<u64> {
@@ -227,15 +223,17 @@ impl WifiExecutorSlot {
     pub(super) fn cancel_active(&mut self) {
         if let Some(active) = self.active.take() {
             let _ = self.control.cancel();
-            active.request.completion.complete(Err(NetError::Stopped));
+            let _ = active.request.completion.try_send(Err(NetError::Stopped));
         }
-        self.queue.stop();
+        self.queue.close();
+        while self.queue.pop().is_ok() {}
     }
 
     pub(super) fn abandon_active(&self) {
         if let Some(active) = &self.active {
-            active.request.completion.complete(Err(NetError::Stopped));
+            let _ = active.request.completion.try_send(Err(NetError::Stopped));
         }
-        self.queue.stop();
+        self.queue.close();
+        while self.queue.pop().is_ok() {}
     }
 }

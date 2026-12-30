@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 use rd_net::NetPollGroupId;
 
 use super::{
-    QueueNotification, STATE_DISABLED, STATE_IDLE, STATE_MASK, STATE_MISSED, STATE_POLLING,
+    IrqWaitCell, STATE_DISABLED, STATE_IDLE, STATE_MASK, STATE_MISSED, STATE_POLLING,
     STATE_SCHEDULED, STATE_STARTING,
 };
 use crate::observe::{QUEUE_REARM, QueueRearmOutcome, QueueRearmReport};
@@ -187,7 +187,7 @@ pub(super) struct PollGroupState {
     pub(super) probe: super::irq_probe::Observation,
     startup_absent: AtomicBool,
     protocol_owner: AtomicUsize,
-    notify: Arc<QueueNotification>,
+    notify: Arc<IrqWaitCell>,
     pub(super) stats: QueueStatsAtomic,
     /// RX drops not yet folded into the interface counter.  The device layer
     /// drains this increment while `stats.rx_drops` keeps the cumulative value.
@@ -197,7 +197,7 @@ pub(super) struct PollGroupState {
 impl PollGroupState {
     pub(super) fn new(
         identity: NetQueueIdentity,
-        notify: Arc<QueueNotification>,
+        notify: Arc<IrqWaitCell>,
         rx_checksum: Option<bool>,
         tx_features: Option<rd_net::TxChecksumCapabilities>,
     ) -> Self {
@@ -284,29 +284,13 @@ impl PollGroupState {
         }
         if self.state.load(Ordering::Acquire) == STATE_STARTING {
             // The startup state machine owns the source until activation.
-            self.notify.notify();
+            let _ = self.notify.notify();
         } else if self.publish_schedule() {
             #[cfg(feature = "irq-test")]
             if snapshot.is_some_and(|work| work.contains(rd_net::NetIrqSnapshot::RX)) {
                 self.probe.scheduled_rx();
             }
-            self.notify.notify();
-        }
-    }
-
-    pub(super) fn wait_startup_irq(&self, waiter: &ax_task::sync::irq::IrqWorkerWaiter) {
-        self.notify.wait(waiter);
-    }
-
-    pub(super) fn wait_startup_deadline(
-        &self,
-        waiter: &ax_task::sync::irq::IrqWorkerWaiter,
-        deadline_nanos: u64,
-    ) {
-        let now = ax_time::monotonic_time_nanos();
-        if deadline_nanos > now {
-            let duration = core::time::Duration::from_nanos(deadline_nanos - now);
-            self.notify.wait_timeout(waiter, duration);
+            let _ = self.notify.notify();
         }
     }
 
@@ -317,7 +301,7 @@ impl PollGroupState {
         // POLLING|MISSED rather than a fresh IDLE->SCHEDULED transition, but
         // the sleeping owner still needs a precise wakeup.
         if !self.is_disabled() {
-            self.notify.notify();
+            let _ = self.notify.notify();
         }
     }
 
@@ -441,7 +425,7 @@ impl PollGroupState {
 
     pub(super) fn disable(&self) {
         self.state.store(STATE_DISABLED, Ordering::Release);
-        self.notify.notify();
+        let _ = self.notify.notify();
     }
 
     pub(super) fn is_disabled(&self) -> bool {
