@@ -262,24 +262,12 @@ impl OpenOptions {
             loc.check_is_dir()?;
         }
 
-        // ENXIO on opening a UNIX-domain-socket file. man 2 open §"ENXIO":
-        // "The file is a UNIX domain socket." Two exclusions:
-        //   (1) O_PATH bypass: socket file can still be O_PATH-opened to get a
-        //       location handle.
-        //   (2) Caller intends to create a socket (self.node_type == Socket,
-        //       used by axnet UnixSocket::bind which mounts /dev/log etc.)
-        //       — opening a freshly-created Socket via the create-then-open
-        //       path is internal kernel use, not user open(2).
-        // Fixes bug-open-unix-socket-no-enxio.
-        if !self.path
+        // The pinned node already fixes the file type. Reading full
+        // metadata here would repeat the access check's inode lookup.
+        // O_PATH and the socket creator only need the directory entry.
+        if node_type == NodeType::Socket
+            && !self.path
             && !matches!(self.create_kind, OpenCreateKind::Socket)
-            && (if ASYNC {
-                loc.metadata_async().await?
-            } else {
-                loc.metadata()?
-            })
-            .node_type
-                == NodeType::Socket
         {
             return Err(VfsError::NoSuchDeviceOrAddress);
         }
@@ -302,7 +290,7 @@ impl OpenOptions {
             // Acquire before truncation and retain the lease for writable open
             // descriptions. O_RDONLY|O_TRUNC needs only a temporary lease.
             let write_access = if !self.path
-                && loc.node_type() == NodeType::RegularFile
+                && node_type == NodeType::RegularFile
                 && (flags.contains(FileFlags::WRITE) || self.truncate)
             {
                 Some(WriteAccess::acquire(loc.clone())?)

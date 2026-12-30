@@ -1043,6 +1043,37 @@ static int check_live_proc_inodes(void)
     return failed;
 }
 
+/* Binding publishes a socket inode. Ordinary open must reject it, while
+ * O_PATH must return a handle to exactly the bound object. */
+static int check_bound_socket_open(int dir, const struct stat *bound)
+{
+    int fd = -1, failed = 1;
+    struct raw_open_how how = {.flags = O_RDONLY};
+    struct stat st;
+
+    fd = syscall(SYS_openat, dir, "stream", O_RDONLY, 0);
+    FIXTURE_CHECK(fd == -1 && errno == ENXIO);
+    fd = syscall(SYS_openat2, dir, "stream", &how, sizeof(how));
+    FIXTURE_CHECK(fd == -1 && errno == ENXIO);
+#ifdef SYS_open
+    fd = syscall(SYS_open, "stream", O_RDONLY, 0);
+    FIXTURE_CHECK(fd == -1 && errno == ENXIO);
+#endif
+#ifdef SYS_creat
+    fd = syscall(SYS_creat, "stream", 0600);
+    FIXTURE_CHECK(fd == -1 && errno == ENXIO);
+#endif
+
+    how.flags = O_PATH;
+    fd = syscall(SYS_openat2, dir, "stream", &how, sizeof(how));
+    FIXTURE_CHECK(fd >= 0 && fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode));
+    FIXTURE_CHECK(st.st_dev == bound->st_dev && st.st_ino == bound->st_ino);
+    failed = 0;
+cleanup:
+    fixture_release(close_owned(&fd), "close socket path descriptor", &failed);
+    return failed;
+}
+
 static int check_unix_magic_paths(void)
 {
     char tmp[PATH_MAX];
@@ -1067,6 +1098,7 @@ static int check_unix_magic_paths(void)
     struct stat st;
     FIXTURE_CHECK(stat("stream", &st) == 0 && S_ISSOCK(st.st_mode) &&
                 (st.st_mode & 0777) == 0750 && st.st_uid == geteuid() && st.st_gid == getegid());
+    FIXTURE_CHECK(check_bound_socket_open(dir, &st) == 0);
     FIXTURE_CHECK(listen(listener, 1) == 0 && connect(client, (struct sockaddr *)&peer, sizeof(peer)) == 0);
     accepted = accept4(listener, NULL, NULL, SOCK_NONBLOCK);
     char byte;
