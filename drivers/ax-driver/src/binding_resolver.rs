@@ -1,22 +1,6 @@
 use alloc::{format, vec::Vec};
 
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    virtio_mmio_dma,
-    feature = "xhci-mmio"
-))]
+#[cfg(any(test, fdt_dma_coherency, virtio_mmio_dma))]
 use dma_api::DmaCoherency;
 use rdrive::{
     DeviceId,
@@ -26,22 +10,7 @@ use rdrive::{
 
 use crate::{BindingInfo, BindingIrq};
 
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio"
-))]
+#[cfg(any(test, fdt_dma_coherency))]
 pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
     chain_coherency(info.node, &|phandle| info.get_by_phandle(phandle))
 }
@@ -51,23 +20,7 @@ pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
 /// A node that declares a `dma-mem` interconnect resolves it; the structural parent
 /// is the next hop otherwise, which is the Linux fallback for an optional path that
 /// does not parse.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    virtio_mmio_dma,
-    feature = "xhci-mmio",
-))]
+#[cfg(any(test, fdt_dma_coherency, virtio_mmio_dma))]
 pub(crate) fn next_dma_parent<'a>(
     by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
     node: rdrive::probe::fdt::NodeType<'a>,
@@ -94,23 +47,7 @@ pub(crate) fn next_dma_parent<'a>(
 ///
 /// The provider declares how many argument cells its entries carry, so the walk
 /// skips every earlier entry exactly.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    virtio_mmio_dma,
-    feature = "xhci-mmio",
-))]
+#[cfg(any(test, fdt_dma_coherency, virtio_mmio_dma))]
 pub(crate) fn dma_mem_interconnect_phandle<'a>(
     mut names: impl Iterator<Item = &'a str>,
     mut cells: impl Iterator<Item = u32>,
@@ -131,22 +68,7 @@ pub(crate) fn dma_mem_interconnect_phandle<'a>(
 }
 
 /// Reports the cache coherency the architecture assumes for an undeclared path.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio",
-))]
+#[cfg(any(test, fdt_dma_coherency))]
 pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
     if cfg!(target_arch = "aarch64") {
         DmaCoherency::NonCoherent
@@ -161,22 +83,7 @@ pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
 /// path without any declaration falls back to the architecture default. A caller
 /// that needs a proven coherency compares this with the flag the firmware
 /// description published instead of assuming either of them.
-#[cfg(any(
-    test,
-    feature = "ahci-fdt",
-    feature = "cv181x-sdhci",
-    feature = "k230-sdhci",
-    feature = "net",
-    feature = "pci",
-    feature = "phytium-mci",
-    feature = "rockchip-dwc-xhci",
-    feature = "rockchip-ehci",
-    feature = "rockchip-dwmmc",
-    feature = "rockchip-sdhci",
-    feature = "sg2002-dwc2",
-    feature = "starfive-jh7110-dwmmc",
-    feature = "xhci-mmio",
-))]
+#[cfg(any(test, fdt_dma_coherency))]
 pub(crate) fn chain_coherency<'a>(
     start: rdrive::probe::fdt::NodeType<'a>,
     by_phandle: &dyn Fn(rdrive::probe::fdt::Phandle) -> Option<rdrive::probe::fdt::NodeType<'a>>,
@@ -471,12 +378,7 @@ fn strict_dma_parent<'a>(
     Ok(Some(parent))
 }
 
-#[cfg(feature = "net")]
-pub(crate) fn dma_coherency_from_acpi(info: &AcpiInfo<'_>) -> Result<DmaCoherency, OnProbeError> {
-    dma_coherency_from_acpi_cca(info.dma_coherent())
-}
-
-#[cfg(any(test, feature = "net", feature = "pci"))]
+#[cfg(any(test, feature = "pci"))]
 pub(crate) fn dma_coherency_from_acpi_cca(
     firmware_value: Option<bool>,
 ) -> Result<DmaCoherency, OnProbeError> {

@@ -278,7 +278,7 @@ pub fn init_network(
     let mut published_interfaces = Vec::with_capacity(frame_ports.len());
 
     for (order, dev) in frame_ports.into_iter().enumerate() {
-        info!("  use NIC {}: {:?}", order, &dev.name);
+        info!("  use NIC {}: {:?}", order, dev.name);
         let wifi_capable = queue_runtime.wifi_handle(order).is_some();
         let default_name = default_interface_name(order, &dev.name, wifi_capable);
         let mac = EthernetAddress(dev.mac);
