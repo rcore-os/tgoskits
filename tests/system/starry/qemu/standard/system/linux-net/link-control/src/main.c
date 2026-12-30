@@ -375,6 +375,116 @@ static void tun_read(int fd, unsigned char *packet, const unsigned char *payload
 
 // A layer-3 queue must survive dup and persistent detach, and egress must
 // respect the configured MTU without inserting an Ethernet or PI header.
+static int bind_queue(int fd)
+{
+    struct ifreq req = {.ifr_name = "tn0", .ifr_flags = IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE};
+    if (ioctl(fd, TUNSETIFF, &req) == 0)
+        return 1;
+    CHECK(errno == EEXIST);
+    return 0;
+}
+
+static void tun_shared_open(int control)
+{
+    int fd = open("/dev/net/tun", O_RDWR);
+    int ready[2], start[2];
+    CHECK(fd >= 0 && pipe(ready) == 0 && pipe(start) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    char token = 1;
+    if (!child) {
+        CHECK(close(ready[0]) == 0 && close(start[1]) == 0);
+        CHECK(write(ready[1], &token, 1) == 1 && read(start[0], &token, 1) == 1);
+        _exit(bind_queue(fd) ? 2 : 0);
+    }
+    CHECK(close(ready[1]) == 0 && close(start[0]) == 0);
+    CHECK(read(ready[0], &token, 1) == 1 && write(start[1], &token, 1) == 1);
+    int won = bind_queue(fd);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    // Exit 1 is reserved for CHECK failures in the child.
+    CHECK(WEXITSTATUS(status) == (won ? 0 : 2));
+    CHECK(close(ready[0]) == 0 && close(start[1]) == 0);
+    tun_channels(control, 1);
+    struct ifreq req = {0};
+    CHECK(ioctl(fd, TUNGETIFF, &req) == 0 && !strcmp(req.ifr_name, "tn0"));
+    CHECK(close(fd) == 0);
+    CHECK(ioctl(control, SIOCGIFINDEX, &req) == -1 && errno == ENODEV);
+}
+
+static void delete_tun(int nl, int index)
+{
+    struct {
+        struct nlmsghdr h;
+        struct ifinfomsg link;
+        struct rtattr attr;
+        char device[4];
+    } msg = {
+        .h = {.nlmsg_type = RTM_DELLINK, .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK,
+              .nlmsg_seq = 90, .nlmsg_len = index ? NLMSG_LENGTH(sizeof(msg.link)) : sizeof(msg)},
+        .link = {.ifi_index = index},
+        .attr = {.rta_type = IFLA_IFNAME, .rta_len = RTA_LENGTH(sizeof(msg.device))},
+        .device = "tn0",
+    };
+    CHECK(write(nl, &msg, msg.h.nlmsg_len) == msg.h.nlmsg_len);
+    struct { struct nlmsghdr h; struct nlmsgerr error; } ack;
+    readable(nl);
+    CHECK(read(nl, &ack, sizeof(ack)) == sizeof(ack));
+    CHECK(ack.h.nlmsg_type == NLMSG_ERROR && ack.h.nlmsg_seq == msg.h.nlmsg_seq && ack.error.error == 0);
+}
+
+static void check_deleted_queue(int fd)
+{
+    struct pollfd p = {.fd = fd, .events = POLLIN | POLLOUT};
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLERR);
+    struct ifreq req = {0};
+    CHECK(ioctl(fd, TUNGETIFF, &req) == -1 && errno == EBADFD);
+    CHECK(ioctl(fd, TUNSETPERSIST, 1L) == -1 && errno == EBADFD);
+    char byte = 0;
+    CHECK(read(fd, &byte, 1) == -1 && errno == EBADFD);
+    CHECK(write(fd, &byte, 1) == -1 && errno == EBADFD);
+    req.ifr_flags = IFF_DETACH_QUEUE;
+    CHECK(ioctl(fd, TUNSETQUEUE, &req) == -1 && errno == EINVAL);
+    req.ifr_flags = IFF_ATTACH_QUEUE;
+    CHECK(ioctl(fd, TUNSETQUEUE, &req) == -1 && errno == EINVAL);
+}
+
+static void tun_delete_lifecycle(int nl, int control)
+{
+    // Keep one active queue so closing the second cannot delete the link itself.
+    for (int reattach = 0; reattach <= 1; ++reattach) {
+        for (int close_first = 0; close_first <= 1; ++close_first) {
+            int first = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
+            int second = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
+            CHECK(first >= 0 && second >= 0 && bind_queue(first) && bind_queue(second));
+            tun_queue(second, IFF_DETACH_QUEUE);
+            if (reattach)
+                tun_queue(second, IFF_ATTACH_QUEUE);
+            if (close_first)
+                CHECK(close(second) == 0);
+            tun_channels(control, 1 + (reattach && !close_first));
+            struct ifreq req = {.ifr_name = "tn0"};
+            CHECK(ioctl(control, SIOCGIFINDEX, &req) == 0 && req.ifr_ifindex > 0);
+            delete_tun(nl, reattach ? req.ifr_ifindex : 0);
+            CHECK(ioctl(control, SIOCGIFINDEX, &req) == -1 && errno == ENODEV);
+
+            int fresh = open("/dev/net/tun", O_RDWR);
+            CHECK(fresh >= 0 && bind_queue(fresh));
+            check_deleted_queue(first);
+            CHECK(close(first) == 0);
+            if (!close_first) {
+                check_deleted_queue(second);
+                CHECK(bind_queue(second));
+                tun_channels(control, 2);
+                CHECK(close(second) == 0);
+            }
+            tun_channels(control, 1);
+            CHECK(close(fresh) == 0);
+            CHECK(ioctl(control, SIOCGIFINDEX, &req) == -1 && errno == ENODEV);
+        }
+    }
+}
+
 static void tun_lifecycle(int control)
 {
     int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
@@ -472,6 +582,8 @@ int main(void)
     CHECK(control >= 0);
     check_ping(control);
     tun_lifecycle(control);
+    tun_shared_open(control);
+    tun_delete_lifecycle(nl, control);
     int tap = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
     struct ifreq ifr = {.ifr_name = "tapprobe0"};
     ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
@@ -519,7 +631,20 @@ int main(void)
         CHECK(close(channel[0]) == 0);
         FILE *original = fopen("/proc/net/dev", "r");
         CHECK(original);
+        // Both descriptors keep their original netns across unshare.
+        int pending = open("/dev/net/tun", O_RDWR);
+        CHECK(pending >= 0);
         CHECK(unshare(CLONE_NEWNET | CLONE_NEWUSER) == 0);
+        struct ifreq denied = {.ifr_name = "tn0", .ifr_flags = IFF_TUN | IFF_NO_PI};
+        CHECK(ioctl(pending, TUNSETIFF, &denied) == -1 && errno == EPERM);
+        CHECK(ioctl(control, SIOCGIFINDEX, &denied) == -1 && errno == ENODEV);
+        CHECK(close(pending) == 0);
+        ifr.ifr_mtu = 1280;
+        CHECK(ioctl(control, SIOCSIFMTU, &ifr) == -1 && errno == EPERM);
+        CHECK(ioctl(control, SIOCGIFMTU, &ifr) == 0 && ifr.ifr_mtu == 1400);
+        ifr.ifr_flags = 0;
+        CHECK(ioctl(control, SIOCSIFFLAGS, &ifr) == -1 && errno == EPERM);
+        CHECK(ioctl(control, SIOCGIFFLAGS, &ifr) == 0 && (ifr.ifr_flags & IFF_UP));
         check_proc_net(original);
         struct sockaddr_nl destination = {.nl_family = AF_NETLINK, .nl_pid = 1};
         CHECK(sendto(event, "event", 5, 0, (void *)&destination, sizeof(destination)) == -1 && errno == EPERM);
