@@ -76,9 +76,13 @@ impl Dimension for D6Ui {
                     return failure_reply(FAILURE_PREFIX, &reason);
                 }
             };
-            if !request.prompt.contains(expect) {
+            // The user body the harness sends (the per-protocol extraction the
+            // mock parses out of the request) must be strictly the typed line:
+            // a draft polluted by terminal query replies still *contains* it,
+            // so substring matching would bless garbage as a clean turn.
+            if request.prompt != expect {
                 let reason = format!(
-                    "turn {} expected prompt to contain `{expect}`, got {:?}",
+                    "turn {} expected user body `{expect}`, got {:?}",
                     step + 1,
                     request.prompt
                 );
@@ -325,4 +329,60 @@ fn wait_fill_width(
              out at the terminal width)"
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{adapter::manifest::AgentManifest, mock::json::Json};
+
+    fn fake_manifest() -> AgentManifest {
+        AgentManifest::parse(
+            &Json::parse(include_str!("../../../adapters/fake/adapter.json"))
+                .expect("adapter json"),
+        )
+        .expect("fake manifest")
+    }
+
+    fn request_with_prompt(prompt: &str) -> ModelRequest {
+        ModelRequest {
+            prompt: prompt.into(),
+            ..ModelRequest::default()
+        }
+    }
+
+    /// A draft polluted by terminal query replies still contains the typed
+    /// line as a substring; the script must reject it, not bless it. The
+    /// comparison runs on the per-protocol user body (`ModelRequest::prompt`),
+    /// never on the whole request context.
+    #[test]
+    fn script_rejects_polluted_user_bodies_but_accepts_the_exact_line() {
+        let mut script = D6Ui.script(&fake_manifest());
+
+        // First turn clean: strictly the typed line.
+        let clean = script(&request_with_prompt(TURN1_PROMPT));
+        assert!(
+            matches!(&clean, MockReply::Text(text) if text.starts_with(TURN1_ACK)),
+            "{clean:?}"
+        );
+
+        // Second turn with reply bytes leaked into the body: substring of
+        // "d6-turn-two" is present, yet the turn is garbage → abort.
+        let mut script = D6Ui.script(&fake_manifest());
+        let _ = script(&request_with_prompt(TURN1_PROMPT));
+        let polluted = script(&request_with_prompt("d6-tu\x1b[1;1Rrn-two"));
+        assert!(
+            matches!(&polluted, MockReply::Text(text) if text.starts_with(FAILURE_PREFIX)),
+            "{polluted:?}"
+        );
+
+        // Second turn strictly clean: accepted.
+        let mut script = D6Ui.script(&fake_manifest());
+        let _ = script(&request_with_prompt(TURN1_PROMPT));
+        let clean = script(&request_with_prompt(TURN2_PROMPT));
+        assert!(
+            matches!(&clean, MockReply::Text(text) if text.starts_with(TURN2_ACK)),
+            "{clean:?}"
+        );
+    }
 }

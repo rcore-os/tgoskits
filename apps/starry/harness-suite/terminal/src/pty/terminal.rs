@@ -140,6 +140,77 @@ impl QueryResponder {
     }
 }
 
+/// Input-side counterpart of [`QueryResponder`]: strips terminal query replies
+/// (and any other escape sequence) out of a TUI's raw input stream, leaving
+/// only real keystrokes. Reuses the same incremental CSI/OSC boundary rules —
+/// `ESC [` / `ESC ]` lead, the first byte in `0x40..=0x7E` (or BEL / `ESC \` for
+/// OSC) terminates — so lead and terminator bytes are never confused the way a
+/// naive "skip one byte after ESC" filter does. Incomplete sequences are held
+/// back until the rest of the input arrives, so callers may chunk input
+/// arbitrarily.
+#[derive(Default)]
+pub struct KeyFilter {
+    pending: Vec<u8>,
+}
+
+impl KeyFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed raw input bytes and return only the keystrokes to handle: complete
+    /// escape sequences are dropped whole, an incomplete trailing sequence is
+    /// kept for the next call.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        let mut keys = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i] != 0x1b {
+                keys.push(self.pending[i]);
+                i += 1;
+                continue;
+            }
+            let rem = &self.pending[i..];
+            if rem.len() < 2 {
+                break;
+            }
+            match rem[1] {
+                b'[' => match scan_csi(rem) {
+                    CsiScan::Complete(end) => {
+                        i += end + 1;
+                    }
+                    CsiScan::AbortedAt(next_esc) => {
+                        i += next_esc;
+                    }
+                    CsiScan::Incomplete => {
+                        if rem.len() <= MAX_INCOMPLETE_QUERY_LEN {
+                            break;
+                        }
+                        i += 2;
+                    }
+                },
+                b']' => match find_ctrl_str_end(rem, true) {
+                    Some(end) => {
+                        i += end + 1;
+                    }
+                    None => {
+                        if rem.len() <= MAX_INCOMPLETE_QUERY_LEN {
+                            break;
+                        }
+                        i += 2;
+                    }
+                },
+                _ => {
+                    i += 2;
+                }
+            }
+        }
+        self.pending.drain(..i);
+        keys
+    }
+}
+
 fn scan_csi(seq: &[u8]) -> CsiScan {
     for (idx, &b) in seq.iter().enumerate().skip(2) {
         if b == 0x1b {
