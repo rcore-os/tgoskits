@@ -103,7 +103,10 @@ pub struct PciIsr(Region);
 impl PciIsr {
     /// Reads and acknowledges all current causes.
     pub fn ack(&mut self) -> InterruptStatus {
-        InterruptStatus::from_bits_retain(u32::from(self.0.read_u8(0)))
+        let status = self.0.read_u8(0);
+        // Order the read-to-clear before the handler checks used indices.
+        mbarrier::mb();
+        InterruptStatus::from_bits_retain(u32::from(status))
     }
 }
 

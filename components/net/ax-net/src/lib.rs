@@ -1146,13 +1146,10 @@ impl Stack {
         let raw = self.notify_raw(interface, f);
         #[cfg(feature = "metrics")]
         if f.src.is_ipv4() {
-            let known = match f.proto {
-                1 => cfg!(feature = "icmp"),
-                2 => cfg!(feature = "multicast"),
-                6 => cfg!(feature = "tcp"),
-                17 => cfg!(feature = "udp"),
-                _ => false,
-            };
+            let known = (f.proto == 1 && cfg!(feature = "icmp"))
+                || (f.proto == 2 && cfg!(feature = "multicast"))
+                || (f.proto == 6 && cfg!(feature = "tcp"))
+                || (f.proto == 17 && cfg!(feature = "udp"));
             if known || raw {
                 self.snmp.ip_in_delivers += 1;
             } else {

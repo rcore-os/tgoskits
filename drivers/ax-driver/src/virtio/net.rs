@@ -7,6 +7,7 @@ use ax_sync::RawSpinLock;
 use ax_virtio_net::{
     Device, Negotiated, QueueInterrupt, QueueNotifier, QueuePair, RegisterLock, Registers,
 };
+use ax_virtio_pci::PciIsr;
 use dma_api::DeviceDma;
 use rd_net::{
     DmaBuffer, FixedNetControl, IRxQueue, ITxQueue, NetDevice, NetDeviceInfo, NetDeviceParts,
@@ -76,9 +77,20 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
                         .notifier(id)
                         .map(|notify| Box::new(notify) as QueueNotifier)
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| OnProbeError::other("missing VirtIO network queue notifier"))?;
+            let isr = if dedicated {
+                None
+            } else {
+                Some(
+                    transport
+                        .take_isr()
+                        .ok_or_else(|| OnProbeError::other("missing VirtIO INTx ISR"))?,
+                )
+            };
             Ok(Routing {
                 dedicated,
+                isr,
                 notifiers,
             })
         },
@@ -145,13 +157,15 @@ mod host_context_ops {
 #[derive(Default)]
 struct Routing {
     dedicated: bool,
-    notifiers: Vec<Option<QueueNotifier>>,
+    isr: Option<PciIsr>,
+    notifiers: Vec<QueueNotifier>,
 }
 
 /// One registered network device.
 struct VirtioNet<T: Transport> {
     mac: [u8; 6],
     cells: Vec<Arc<NetCell<T>>>,
+    isr: Option<PciIsr>,
 }
 
 impl<T: Transport> VirtioNet<T> {
@@ -174,6 +188,7 @@ impl<T: Transport> VirtioNet<T> {
             .map_err(init_error)?;
         let Routing {
             dedicated,
+            isr,
             notifiers,
         } = routing;
         let mut notifiers = notifiers.into_iter();
@@ -181,7 +196,7 @@ impl<T: Transport> VirtioNet<T> {
             .pairs
             .into_iter()
             .map(|mut inner| {
-                if let Some(Some(notify)) = notifiers.next() {
+                if let Some(notify) = notifiers.next() {
                     inner.set_notifier(notify);
                 }
                 Arc::new(NetCell {
@@ -196,6 +211,7 @@ impl<T: Transport> VirtioNet<T> {
             Self {
                 mac: prepared.mac,
                 cells,
+                isr,
             },
             dma,
         ))
@@ -209,7 +225,11 @@ impl<T: Transport + Send + 'static> DriverGeneric for VirtioNet<T> {
 
 impl<T: Transport + Send + 'static> NetDevice for VirtioNet<T> {
     fn into_parts(self: Box<Self>) -> Result<NetDeviceParts, NetError> {
-        let Self { mac, cells } = *self;
+        let Self {
+            mac,
+            cells,
+            mut isr,
+        } = *self;
         // For a shared wired source, install pair zero first so
         // the ISR is acknowledged before any group checks its own used ring.
         let poll_groups = cells
@@ -233,8 +253,13 @@ impl<T: Transport + Send + 'static> NetDevice for VirtioNet<T> {
                             IRQ_SOURCE0
                         },
                         Box::new(IrqHandler {
-                            device: cell.device.clone(),
-                            acknowledge: !cell.dedicated && cell.id == 0,
+                            source: if cell.dedicated || cell.id != 0 {
+                                Source::Queue
+                            } else if let Some(isr) = isr.take() {
+                                Source::Intx(isr)
+                            } else {
+                                Source::Mmio(cell.device.clone())
+                            },
                             interrupt,
                         }),
                     )],
@@ -370,19 +395,28 @@ impl<T: Transport + Send + 'static> NetOwnerStartup for OwnerStartup<T> {
     }
 }
 
+enum Source<T: Transport> {
+    Queue,
+    Intx(PciIsr),
+    Mmio(Arc<Device<T, RegisterGate<T>>>),
+}
+
 struct IrqHandler<T: Transport> {
-    device: Arc<Device<T, RegisterGate<T>>>,
-    acknowledge: bool,
+    source: Source<T>,
     interrupt: QueueInterrupt,
 }
 
 impl<T: Transport + Send + 'static> NetHardIrqHandler for IrqHandler<T> {
     fn handle_irq(&mut self) -> NetHardIrqResult {
-        // A shared INTx/MMIO source is level-triggered. If another CPU
-        // owns the register window, leave the level asserted for redelivery.
-        // A delayed task-side ack could consume another pair's new interrupt.
-        if self.acknowledge && !self.device.try_ack() {
-            return NetHardIrqResult::ProbeDeferred;
+        match &mut self.source {
+            Source::Queue => {}
+            Source::Intx(isr) => {
+                isr.ack();
+            }
+            // The MMIO status and ack registers belong to the transport.
+            // Leave the level asserted on contention instead of spinning.
+            Source::Mmio(device) if !device.try_ack() => return NetHardIrqResult::ProbeDeferred,
+            Source::Mmio(_) => {}
         }
         if !self.interrupt.claim() {
             return NetHardIrqResult::Spurious;

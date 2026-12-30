@@ -8,6 +8,7 @@ license = "Apache-2.0"
 description = "Modern VirtIO PCI capability mappings, queue doorbells and interrupt routing"
 
 [dependencies]
+mbarrier.workspace = true
 mmio-api.workspace = true
 thiserror.workspace = true
 virtio-drivers.workspace = true
