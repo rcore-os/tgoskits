@@ -10,6 +10,6 @@ args = [
 ]
 uefi = false
 to_bin = true
-shell_check_steps = [{ success_regex = ["Attempted to kill init! exitcode=0x0000008b"] }]
+shell_check_steps = [{ success_regex = ['Attempted to kill init! exitcode=0x0000008b signal=SIGSEGV pc=0x[1-9a-f][0-9a-f]*'] }]
 fail_regex = ["STARRY_PID1_FAULT_FAILED"]
 timeout = 120

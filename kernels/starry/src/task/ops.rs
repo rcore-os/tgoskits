@@ -542,6 +542,10 @@ fn close_process_relations_for_exit(
 }
 
 pub fn do_exit(exit_code: i32, group_exit: bool) {
+    exit_with_context(exit_code, group_exit, None);
+}
+
+pub(super) fn exit_with_context(exit_code: i32, group_exit: bool, fault: Option<(Signo, usize)>) {
     let curr = current_user_task();
     let thr = curr.as_thread();
     // Serialize the group decision, PF_EXITING publication and thread-directed
@@ -641,10 +645,15 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     if let ThreadExit::Last(exit_owner) = thread_exit {
         debug_assert!(Arc::ptr_eq(exit_owner.process(), process));
         if process.pid().get() == 1 {
-            panic!(
-                "Attempted to kill init! exitcode={:#010x}",
-                exit_owner.exit_code()
-            );
+            let status = exit_owner.exit_code();
+            // The emergency console can take over before the queued register
+            // dump drains. Only report this thread's fault for a matching exit.
+            if let Some((signal, pc)) = fault
+                && status & 0x7f == signal as i32
+            {
+                panic!("Attempted to kill init! exitcode={status:#010x} signal={signal:?} pc={pc:#x}");
+            }
+            panic!("Attempted to kill init! exitcode={status:#010x}");
         }
         thr.proc_data.release_cgroup_namespace();
         thr.proc_data

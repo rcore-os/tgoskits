@@ -451,17 +451,13 @@ pub(crate) fn check_signals_with_outcome(
         SignalCheckOutcome::HandledInKernel
     };
     match os_action {
-        SignalOSAction::Terminate => {
-            if dump_on_terminate {
+        SignalOSAction::Terminate | SignalOSAction::CoreDump => {
+            let fault = dump_on_terminate.then(|| {
                 dump_user_crash_context(current, uctx);
-            }
-            do_exit(signo as i32, true);
-        }
-        SignalOSAction::CoreDump => {
-            if dump_on_terminate {
-                dump_user_crash_context(current, uctx);
-            }
-            do_exit(128 + signo as i32, true);
+                (signo, uctx.ip())
+            });
+            let status = signo as i32 | if os_action == SignalOSAction::CoreDump { 0x80 } else { 0 };
+            super::ops::exit_with_context(status, true, fault);
         }
         SignalOSAction::Stop => do_job_stop(thr, signo, uctx),
         SignalOSAction::Continue => {}
@@ -1000,7 +996,7 @@ pub fn raise_signal_fatal(sig: SignalInfo, uctx: &UserContext) -> crate::StarryR
         // userspace cannot lose the register state.
         thread.clear_fault_dump();
         dump_user_crash_context(&curr, uctx);
-        do_exit(signo as i32, true);
+        super::ops::exit_with_context(signo as i32, true, Some((signo, uctx.ip())));
     }
 
     Ok(())
