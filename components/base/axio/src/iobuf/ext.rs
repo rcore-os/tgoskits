@@ -9,6 +9,16 @@ use crate::{BufReader, BufWriter, DEFAULT_BUF_SIZE, IoBuf, IoBufMut, Read, Resul
 
 /// Extension methods for [`IoBuf`].
 pub trait IoBufExt: Read + IoBuf {
+    /// Consumes up to `limit` bytes when they can be borrowed directly.
+    ///
+    /// The returned slice stays valid for this mutable borrow. `None` leaves
+    /// the input untouched, so a streaming source can use [`Read::read`].
+    /// An empty slice means the limit is zero or no bytes remain.
+    #[inline]
+    fn try_take_slice(&mut self, limit: usize) -> Option<&[u8]> {
+        BorrowedInput::take_slice(self, limit)
+    }
+
     /// Reads some bytes from this buffer and writes them into `writer`.
     #[inline]
     fn write_to<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<usize> {
@@ -46,6 +56,24 @@ where
     }
 
     writer.write(buf.filled())
+}
+
+trait BorrowedInput {
+    fn take_slice(&mut self, limit: usize) -> Option<&[u8]>;
+}
+
+impl<R: Read + IoBuf + ?Sized> BorrowedInput for R {
+    default fn take_slice(&mut self, _limit: usize) -> Option<&[u8]> {
+        None
+    }
+}
+
+impl BorrowedInput for &[u8] {
+    fn take_slice(&mut self, limit: usize) -> Option<&[u8]> {
+        let (chunk, rest) = self.split_at(limit.min(self.len()));
+        *self = rest;
+        Some(chunk)
+    }
 }
 
 trait IoBufSpec {

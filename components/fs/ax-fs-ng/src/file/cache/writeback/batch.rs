@@ -93,7 +93,7 @@ impl WritebackPages<'_> {
         while *cursor < end {
             let tracked = &self.pages[*cursor];
             let current = cache
-                .get_mut(&tracked.number)
+                .peek_mut(&tracked.number)
                 .filter(|page| page.paddr() == Ok(tracked.paddr) && page.dirty);
             let Some(mut page) = current else {
                 if batch.bytes.is_empty() {
@@ -122,7 +122,7 @@ impl WritebackPages<'_> {
         let mut cache = self.shared.page_cache.lock();
         for version in versions {
             let tracked = &self.pages[version.selection_index];
-            if let Some(mut page) = cache.get_mut(&tracked.number)
+            if let Some(mut page) = cache.peek_mut(&tracked.number)
                 && page.paddr() == Ok(tracked.paddr)
             {
                 page.complete_writeback(version.generation);

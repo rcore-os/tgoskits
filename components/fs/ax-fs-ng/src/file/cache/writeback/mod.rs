@@ -9,16 +9,33 @@ use axfs_ng_vfs::{VfsError, VfsResult};
 #[cfg(feature = "vfs")]
 use super::DIRTY_PAGE_HARD_WATERMARK;
 use super::{
-    CacheMappingEvent, CacheMappingResult, CachedFileShared, DIRTY_PAGE_BACKGROUND_WATERMARK,
-    DIRTY_PAGE_LOW_WATERMARK, PAGE_SIZE,
+    CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachedFileShared,
+    DIRTY_PAGE_BACKGROUND_WATERMARK, DIRTY_PAGE_LOW_WATERMARK, PAGE_SIZE,
 };
 
 mod batch;
 mod pages;
 
-struct Pressure {
+pub(super) struct Pressure {
     over_capacity: bool,
     dirty_count: usize,
+}
+
+impl Pressure {
+    // Sample only after the mutable page guard has accounted for the new
+    // dirty state. No callbacks or writeback are allowed under this lock.
+    pub(super) fn snapshot(cache: &super::CachedPages) -> Self {
+        Self {
+            over_capacity: cache.len() > cache.cap().get(),
+            dirty_count: cache.dirty_count(),
+        }
+    }
+
+    pub(super) fn needs_balance(&self, growing: bool) -> bool {
+        // Growth extends bounded retention before publishing a page. The
+        // overwrite watermark applies only to writes inside the old length.
+        self.over_capacity || (!growing && self.dirty_count >= DIRTY_PAGE_BACKGROUND_WATERMARK)
+    }
 }
 
 struct WritebackPage {
@@ -27,7 +44,6 @@ struct WritebackPage {
     protected: bool,
 }
 
-#[cfg(any(feature = "vfs", feature = "native-block"))]
 enum WritebackProtection {
     Required,
     Opportunistic,
@@ -52,11 +68,11 @@ impl CachedFileShared {
             return Ok(());
         }
         let mut pages = WritebackPages::begin_locked(self, None, self.io_lock.lock_async().await)?;
-        if periodic {
-            pages.protect_available()?;
+        pages.protect(if periodic {
+            WritebackProtection::Opportunistic
         } else {
-            pages.protect()?;
-        }
+            WritebackProtection::Required
+        })?;
         pages.write_async().await?;
         drop(pages);
         if let Some(data_only) = barrier {
@@ -65,10 +81,7 @@ impl CachedFileShared {
         Ok(())
     }
 
-    pub(super) async fn balance_async(&self, growing: bool) -> VfsResult<()> {
-        let Some(pressure) = self.pressure(growing) else {
-            return Ok(());
-        };
+    pub(super) async fn balance_async(&self, pressure: Pressure) -> VfsResult<()> {
         let Some(selected) = self.balance_target(&pressure)? else {
             return Ok(());
         };
@@ -77,7 +90,7 @@ impl CachedFileShared {
         };
         let mut round =
             WritebackPages::begin_locked(self, Some(&selected), self.io_lock.lock_async().await)?;
-        round.protect()?;
+        round.protect(WritebackProtection::Required)?;
         round.write_async().await?;
         drop(round);
         if pressure.over_capacity {
@@ -90,12 +103,9 @@ impl CachedFileShared {
     /// thresholds a multi-page writer can retain its I/O admission.
     pub(super) fn balance_dirty_pages(
         &self,
-        growing: bool,
+        pressure: Pressure,
         update: &mut super::update::CacheUpdateGuard<'_>,
     ) -> VfsResult<()> {
-        let Some(pressure) = self.pressure(growing) else {
-            return Ok(());
-        };
         update.without_io(|| self.balance_sync(pressure))
     }
 
@@ -109,28 +119,13 @@ impl CachedFileShared {
             return Ok(());
         };
         let mut round = WritebackPages::begin(self, Some(&selected))?;
-        round.protect()?;
+        round.protect(WritebackProtection::Required)?;
         round.write_back()?;
         drop(round);
         if pressure.over_capacity {
             self.trim_capacity();
         }
         Ok(())
-    }
-
-    fn pressure(&self, growing: bool) -> Option<Pressure> {
-        let cache = self.page_cache.lock();
-        let over_capacity = cache.len() > cache.cap().get();
-        let dirty_count = cache.dirty_count();
-        // Growth already extends the bounded retention target before page
-        // publication. Keep those bytes cached instead of applying the fixed
-        // overwrite watermarks; explicit and periodic sync still flush them.
-        (over_capacity || (!growing && dirty_count >= DIRTY_PAGE_BACKGROUND_WATERMARK)).then_some(
-            Pressure {
-                over_capacity,
-                dirty_count,
-            },
-        )
     }
 
     fn balance_target(&self, pressure: &Pressure) -> VfsResult<Option<Vec<u32>>> {
@@ -238,10 +233,7 @@ impl CachedFileShared {
             return Ok(());
         }
         let mut round = WritebackPages::begin(self, requested)?;
-        match protection {
-            WritebackProtection::Required => round.protect()?,
-            WritebackProtection::Opportunistic => round.protect_available()?,
-        }
+        round.protect(protection)?;
         round.write_back()
     }
 
@@ -250,7 +242,7 @@ impl CachedFileShared {
         self.settle_resize_sync()?;
         let mut round = WritebackPages::begin(self, None)?;
         let numbers = round.numbers()?;
-        round.protect()?;
+        round.protect(WritebackProtection::Required)?;
         round.write_back()?;
         drop(round);
         self.backing()?.sync(false)?;
@@ -261,7 +253,7 @@ impl CachedFileShared {
         let _writeback = self.writeback_lock.lock()?;
         self.settle_resize_sync()?;
         let mut round = WritebackPages::begin(self, Some(pns))?;
-        round.protect()?;
+        round.protect(WritebackProtection::Required)?;
         round.write_back()?;
         drop(round);
         self.backing()?.sync(false)
@@ -271,7 +263,7 @@ impl CachedFileShared {
         let _writeback = self.writeback_lock.lock()?;
         self.settle_resize_sync()?;
         let mut round = WritebackPages::begin(self, None)?;
-        round.protect()?;
+        round.protect(WritebackProtection::Required)?;
         round.write_back()?;
         drop(round);
         self.backing()?.sync(data_only)
@@ -294,7 +286,7 @@ impl CachedFileShared {
         }
         let result = (|| {
             let mut round = WritebackPages::begin(self, None)?;
-            round.protect()?;
+            round.protect(WritebackProtection::Required)?;
             round.write_back()
         })();
         if let Err(error) = result {
@@ -312,26 +304,35 @@ impl CachedFileShared {
     }
 
     pub(super) fn protect_dirty_pages_before_writeback(&self, pns: &[u32]) -> VfsResult<()> {
-        for pn in pns {
-            let paddr = {
-                let mut cache = self.page_cache.lock();
-                cache.get_mut(pn).map(|page| page.paddr()).transpose()?
-            };
-            let Some(paddr) = paddr else {
-                continue;
-            };
-            match self.publish_mapping_event(CacheMappingEvent::WritebackProtect(
-                self.cache_page_identity(*pn, paddr),
-            )) {
-                CacheMappingResult::Protected => {}
-                CacheMappingResult::Busy | CacheMappingResult::Quarantined => {
-                    return Err(VfsError::ResourceBusy);
-                }
-                CacheMappingResult::Retired | CacheMappingResult::Failed => {
-                    return Err(VfsError::BadState);
-                }
+        for &pn in pns {
+            let paddr = self
+                .page_cache
+                .lock()
+                .peek_mut(&pn)
+                .map(|page| page.paddr())
+                .transpose()?;
+            if let Some(paddr) = paddr
+                && let Some(endpoint) = self.mapping_endpoint()
+            {
+                self.protect_frame(endpoint.as_ref(), pn, paddr)?;
             }
         }
         Ok(())
+    }
+
+    fn protect_frame(
+        &self,
+        endpoint: &dyn CacheMappingEndpoint,
+        pn: u32,
+        paddr: usize,
+    ) -> VfsResult<()> {
+        let id = self.cache_page_identity(pn, paddr);
+        match endpoint.publish(CacheMappingEvent::WritebackProtect(id)) {
+            CacheMappingResult::Protected => Ok(()),
+            CacheMappingResult::Busy | CacheMappingResult::Quarantined => {
+                Err(VfsError::ResourceBusy)
+            }
+            CacheMappingResult::Retired | CacheMappingResult::Failed => Err(VfsError::BadState),
+        }
     }
 }

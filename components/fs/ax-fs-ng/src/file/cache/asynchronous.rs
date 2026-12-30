@@ -108,31 +108,32 @@ impl CacheIo {
             if partial {
                 self.fill_async(pn, 1).await?;
             }
-            {
+            let pressure = {
                 let _update = self.shared.update_async().await;
-                let copy = |page: &mut super::PageCache| {
-                    page.data()[start..start + count]
-                        .copy_from_slice(&buf[written..written + count]);
-                    if !self.in_memory() {
-                        page.mark_dirty();
-                    }
-                };
+                let bytes = &buf[written..written + count];
                 if partial {
+                    // A concurrent reclaim can remove the asynchronous fill.
+                    // Retry without falling back to synchronous backing I/O.
                     let mut cache = self.shared.page_cache.lock();
                     let Some(mut page) = cache.get_mut(&pn) else {
                         continue;
                     };
-                    copy(&mut page);
+                    page.data()[start..start + count].copy_from_slice(bytes);
+                    if !self.in_memory() {
+                        page.mark_dirty();
+                    }
+                    drop(page);
+                    super::writeback::Pressure::snapshot(&cache)
                 } else {
-                    self.with_page_or_insert(&self.file, pn, false, |page, _| copy(page))?;
+                    self.write_page(pn, start, bytes, false)?
                 }
-            }
+            };
             if let Some(token) = reservation.as_mut() {
                 token.publish_through(((u64::from(pn) + 1) * PAGE_SIZE as u64).min(stop));
             }
             written += count;
-            if !self.in_memory() {
-                self.shared.balance_async(end > old).await?;
+            if !self.in_memory() && pressure.needs_balance(end > old) {
+                self.shared.balance_async(pressure).await?;
             }
         }
         drop(reservation);

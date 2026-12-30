@@ -1019,10 +1019,11 @@ fn partial_cached_write_reads_backing_without_cache_index_lock() {
         let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));
         let cached = reopen_cached_file(backing.clone());
 
-        // Neither the input snapshot nor the candidate frame may survive
-        // a failed backing read. A retry must still populate the original page.
+        // A streaming input snapshot and candidate frame must both be
+        // released on a failed backing read. A slice retry sees the old page.
         backing.fail_next_read.store(true, Ordering::Release);
-        assert_eq!(cached.write_at(&[0xc3][..], 1), Err(VfsError::Io));
+        let stream = ax_io::BufReader::with_capacity(1, &[0xc3][..]);
+        assert_eq!(cached.write_at(stream, 1), Err(VfsError::Io));
         assert!(!cached.is_page_cached(0));
         assert_eq!(provider.alloc_count(), provider.dealloc_count());
 
@@ -1068,12 +1069,19 @@ fn partial_cached_write_reads_backing_without_cache_index_lock() {
 fn writeback_merges_contiguous_pages_with_a_bounded_snapshot() {
     const PAGE_COUNT: usize = 92;
 
-    with_test_page_provider(true, |_| {
+    with_test_page_provider(true, |provider| {
         let backing = Arc::new(CacheTestFile::new(Vec::new()));
         let cached = reopen_cached_file(backing.clone());
         let data = vec![0x5a; PAGE_COUNT * PAGE_SIZE];
 
+        let before = provider.alloc_count();
         assert_eq!(cached.write_at(data.as_slice(), 0).unwrap(), data.len());
+        assert_eq!(provider.alloc_count() - before, PAGE_COUNT);
+        let first = cached.pin_cached_page(0).unwrap();
+        assert_eq!(cached.write_at(&data[..PAGE_SIZE], 0), Ok(PAGE_SIZE));
+        assert_eq!(provider.alloc_count() - before, PAGE_COUNT);
+        assert_eq!(cached.pin_cached_page(0).unwrap().paddr(), first.paddr());
+        drop(first);
         cached.writeback().unwrap();
 
         let state = backing.state.lock().unwrap();

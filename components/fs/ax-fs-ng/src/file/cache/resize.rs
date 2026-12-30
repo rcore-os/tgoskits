@@ -414,7 +414,7 @@ impl CacheIo {
         zero_end: usize,
     ) -> VfsResult<()> {
         self.shared.ensure_writeback_owner_active()?;
-        self.with_page_or_insert(file, page_number, true, |page, _| {
+        self.with_page_or_insert(file, page_number, true, |page| {
             page.data()[zero_start..zero_end].fill(0);
             if !self.in_memory() {
                 page.mark_dirty();
@@ -448,7 +448,7 @@ impl CacheIo {
             .try_reserve_exact(zeroed_len)
             .map_err(|_| VfsError::NoMemory)?;
         let (was_dirty, generation) =
-            self.with_page_or_insert(file, page_number, true, |page, _| {
+            self.with_page_or_insert(file, page_number, true, |page| {
                 let was_dirty = page.dirty;
                 original_data.extend_from_slice(&page.data()[zero_start..zero_end]);
                 page.data()[zero_start..zero_end].fill(0);

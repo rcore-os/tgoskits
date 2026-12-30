@@ -96,26 +96,31 @@ impl<'a> WritebackPages<'a> {
         Ok(())
     }
 
-    pub(super) fn protect(&mut self) -> VfsResult<()> {
-        for page in &mut self.pages {
-            self.shared
-                .protect_dirty_pages_before_writeback(core::slice::from_ref(&page.number))?;
-            page.protected = true;
+    pub(super) fn protect(&mut self, policy: WritebackProtection) -> VfsResult<()> {
+        if self.pages.is_empty() {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    pub(super) fn protect_available(&mut self) -> VfsResult<()> {
+        // The pins already identify stable frames. Keep one mapping owner
+        // alive for the round, without holding its publication lock. A new
+        // writable fault after capture redirties the page before installing
+        // its PTE, so even a later endpoint cannot lose that write.
+        let endpoint = self.shared.mapping_endpoint();
         for page in &mut self.pages {
-            match self
-                .shared
-                .protect_dirty_pages_before_writeback(core::slice::from_ref(&page.number))
-            {
-                Ok(()) => page.protected = true,
-                // Background rounds leave contended pages dirty for the next scan.
-                Err(VfsError::ResourceBusy) => {}
-                Err(error) => return Err(error),
+            if let Some(owner) = &endpoint {
+                match self
+                    .shared
+                    .protect_frame(owner.as_ref(), page.number, page.paddr)
+                {
+                    Ok(()) => {}
+                    Err(VfsError::ResourceBusy)
+                        if matches!(policy, WritebackProtection::Opportunistic) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
+            page.protected = true;
         }
         Ok(())
     }
