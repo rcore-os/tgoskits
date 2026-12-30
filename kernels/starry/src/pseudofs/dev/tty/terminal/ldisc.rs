@@ -670,9 +670,8 @@ impl<W: TtyWrite> EchoQueue<W> {
         self.total_bytes
     }
 
-    #[cfg(all(test, not(axtest)))]
     fn is_empty(&self) -> bool {
-        self.total_bytes == 0
+        self.segments.is_empty()
     }
 
     fn enqueue(&mut self, session: TxWriteSession, bytes: &[u8]) {
@@ -710,6 +709,10 @@ impl<W: TtyWrite> EchoQueue<W> {
 
     fn write_now(&mut self, session: TxWriteSession, bytes: &[u8]) {
         if bytes.is_empty() {
+            return;
+        }
+        if !self.is_empty() {
+            self.enqueue(session, bytes);
             return;
         }
         match self.writer.try_write_echo(session, bytes) {
@@ -1270,12 +1273,13 @@ mod tests {
         }
     }
 
-    struct BudgetTxWindow {
+    struct BudgetTxWindow<'a> {
         remaining: usize,
         written: usize,
+        out: &'a mut Vec<u8>,
     }
 
-    impl TxWindow for BudgetTxWindow {
+    impl TxWindow for BudgetTxWindow<'_> {
         fn room(&self) -> usize {
             self.remaining
         }
@@ -1284,6 +1288,7 @@ mod tests {
             assert!(bytes.len() <= self.remaining);
             self.remaining -= bytes.len();
             self.written += bytes.len();
+            self.out.extend_from_slice(bytes);
         }
     }
 
@@ -1367,8 +1372,9 @@ mod tests {
 
     struct BackpressuredWriter {
         calls: Arc<AtomicUsize>,
-        bytes: Arc<AtomicUsize>,
+        output: Arc<std::sync::Mutex<Vec<u8>>>,
         budget: Arc<AtomicUsize>,
+        would_block: Arc<AtomicBool>,
     }
 
     impl TtyWrite for BackpressuredWriter {
@@ -1378,19 +1384,27 @@ mod tests {
             f: impl FnOnce(&mut dyn TxWindow) -> R,
         ) -> StarryResult<R> {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.would_block.load(Ordering::Acquire) {
+                return Err(crate::StarryError::WouldBlock);
+            }
             let avail = self.budget.load(Ordering::Acquire);
+            let mut output = self.output.lock().unwrap();
             let mut win = BudgetTxWindow {
                 remaining: avail,
                 written: 0,
+                out: &mut output,
             };
             let out = f(&mut win);
             self.budget.fetch_sub(win.written, Ordering::AcqRel);
-            self.bytes.fetch_add(win.written, Ordering::Relaxed);
             Ok(out)
         }
 
         fn flush_echo_before_input(&self) -> bool {
             true
+        }
+
+        fn max_sync_echo_bytes(&self) -> usize {
+            64
         }
     }
 
@@ -1617,28 +1631,67 @@ mod tests {
 
     #[test]
     fn synchronous_echo_backpressure_queues_unsent_suffix() {
+        // 1. Short write leaves "bc" queued; when backend room recovers before
+        //    drain, a new small echo "X" must enqueue behind "bc" rather than
+        //    overtaking it (final order must be "abcX", not "aXbc").
         let calls = Arc::new(AtomicUsize::new(0));
-        let bytes = Arc::new(AtomicUsize::new(0));
-        let budget = Arc::new(AtomicUsize::new(2));
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let budget = Arc::new(AtomicUsize::new(1));
+        let would_block = Arc::new(AtomicBool::new(false));
         let mut echo = EchoQueue::new(
             BackpressuredWriter {
                 calls: calls.clone(),
-                bytes: bytes.clone(),
+                output: output.clone(),
                 budget: budget.clone(),
+                would_block: would_block.clone(),
             },
             Arc::new(PollSet::new()),
         );
 
-        echo.write_now(TxWriteSession::ANY, b"abcdef");
+        echo.write_now(TxWriteSession::ANY, b"abc");
+        assert_eq!(*output.lock().unwrap(), b"a");
+        assert_eq!(echo.len(), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        assert_eq!(bytes.load(Ordering::Relaxed), 2);
-        assert_eq!(echo.len(), 4);
+        budget.store(16, Ordering::Release);
+        echo.write_now(TxWriteSession::ANY, b"X");
+        assert_eq!(*output.lock().unwrap(), b"a");
+        assert_eq!(echo.len(), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        budget.store(4, Ordering::Release);
         assert!(echo.drain_available());
-        assert_eq!(bytes.load(Ordering::Relaxed), 6);
+        assert_eq!(*output.lock().unwrap(), b"abcX");
         assert!(echo.is_empty());
-        assert!(calls.load(Ordering::Relaxed) >= 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // 2. WouldBlock queues all of "abc"; when backend recovers before
+        //    drain, a new small echo "X" must enqueue behind "abc".
+        output.lock().unwrap().clear();
+        calls.store(0, Ordering::Relaxed);
+        budget.store(16, Ordering::Release);
+        would_block.store(true, Ordering::Release);
+
+        echo.write_now(TxWriteSession::ANY, b"abc");
+        assert!(output.lock().unwrap().is_empty());
+        assert_eq!(echo.len(), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        would_block.store(false, Ordering::Release);
+        echo.write_now(TxWriteSession::ANY, b"X");
+        assert!(output.lock().unwrap().is_empty());
+        assert_eq!(echo.len(), 4);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        assert!(echo.drain_available());
+        assert_eq!(*output.lock().unwrap(), b"abcX");
+        assert!(echo.is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // 3. Once the queue is empty again, small echo resumes synchronous fast path.
+        echo.write_now(TxWriteSession::ANY, b"Y");
+        assert_eq!(*output.lock().unwrap(), b"abcXY");
+        assert!(echo.is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     #[test]
