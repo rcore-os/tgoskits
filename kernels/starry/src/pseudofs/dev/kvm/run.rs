@@ -4,7 +4,7 @@
 
 use ax_memory_addr::PAGE_SIZE_4K as PAGE;
 use axvm_execution::NestedPageFaultExit;
-use kvm_uapi::{self as abi, KvmExitMmio, KvmRegs};
+use kvm_uapi::{self as abi, KvmExitMmio};
 
 use super::{
     Cpu, Vm,
@@ -79,7 +79,7 @@ impl Pending {
         }
     }
 
-    fn complete(mut self, area: &RunArea, regs: &mut KvmRegs) -> Option<Self> {
+    fn complete(mut self, area: &RunArea, state: &mut State) -> Option<Self> {
         let end = self.done + self.chunk();
         if !self.write {
             area.reply(
@@ -97,12 +97,12 @@ impl Pending {
             let mut value = if self.width == 4 {
                 [0; 8]
             } else {
-                regs.rax.to_le_bytes()
+                state.regs.rax.to_le_bytes()
             };
             value[..self.width].copy_from_slice(&self.bytes[..self.width]);
-            regs.rax = u64::from_le_bytes(value);
+            state.regs.rax = u64::from_le_bytes(value);
         }
-        regs.rip = self.next_rip;
+        state.complete_instruction(self.next_rip);
         None
     }
 }
@@ -119,7 +119,7 @@ impl Cpu {
         let request = area.sample();
         let result = area.apply(&request, self.vcpu.state()).and_then(|()| {
             if let Some(pending) = self.pending.take() {
-                self.pending = pending.complete(area, &mut self.vcpu.state().regs);
+                self.pending = pending.complete(area, self.vcpu.state());
             }
             if self.pending.is_some() {
                 // A follow-up fragment takes precedence over immediate_exit.

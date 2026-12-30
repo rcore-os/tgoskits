@@ -88,7 +88,11 @@ C 的 RunSession 存活于一次 ioctl 内。跨两次调用的待补全信息�
 
 客户机执行 `UD2` 时，应由自己的无效指令异常处理程序接管。[VMX 配置](../../kernels/starry/src/virt/x86/vmx.rs)只在 `EXCEPTION_BITMAP` 中保留机器检查异常。这样普通异常会查找客户机的中断向量表或中断描述符表。读取不支持的 MSR 走另一条路径，`run_bound` 保留出错的指令地址，在下一次进入时注入 `#GP`。两种路径都由 `check_resume` 核对客户机从栈中取出的故障地址。
 
-用户态更改 `RFLAGS.IF` 后，立即退出和跨页 MMIO 的后续分片都可能在再次进入硬件前返回。因此 [`State::unblocked`](../../kernels/starry/src/virt/x86/mod.rs) 只保存硬件是否仍处于中断抑制期、是否还有异常等候投递的综合结果。每次写回运行页时，`Machine::ready` 读取最新的 IF，再检查这项状态和待投递中断队列。`RunArea::finish` 用同一份寄存器计算 `if_flag`。
+在 IF 为 0 时执行 `STI; HLT`，处理器拦截 HLT 时，STI 对下一条指令的中断屏蔽还在。内核模拟完成 HLT 后，这段屏蔽就应结束。此时若用户态排入中断，客户机恢复时应先处理中断，再执行 HLT 后的第一条普通指令。
+
+[`State::complete_instruction`](../../kernels/starry/src/virt/x86/mod.rs) 在 HLT、CPUID、成功模拟的 MSR 和最后一段 PIO/MMIO 完成时推进 RIP，并解除 STI 或 MOV SS 的临时屏蔽。中间分片、解码失败、等待投递的 `#GP` 和用户态单独改写寄存器都不经过这个入口。
+
+I/O 补全后可能立即退出，此时 VMCS 尚未绑定。写回运行页和 VMX 注入中断都检查最新的 IF、临时屏蔽和待投递的 `#GP`。写回 `ready_for_interrupt_injection` 还要求中断槽为空。下次进入前，VMX 先同步已解除的 STI 和 MOV SS 位，保留其他位，再决定是否注入。
 
 硬件退出原因也从同一入口传给用户态。`X86Exit::Unknown` 保留 64 位原始值，写入 `KvmExitHw::hardware_exit_reason` 时可以容纳 SVM 的完整退出码。
 

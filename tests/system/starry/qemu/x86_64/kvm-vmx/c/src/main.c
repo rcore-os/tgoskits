@@ -662,6 +662,54 @@ static void check_irq_delivery(int kvm, size_t size, int starry)
     release_guest(g, size);
 }
 
+/* The first instruction after HLT records whether the queued IRQ ran first.
+ * IN completes on the next KVM_RUN, even if immediate_exit prevents entry. */
+static void check_interrupt_shadow(int kvm, size_t size, int starry)
+{
+    const uint8_t code[] = {
+        0xfb, 0xf4,             /* sti; hlt */
+        0x88, 0x1e, 0, 0x18,    /* mov [0x1800], bl */
+        0xfa, 0xfb, 0xec,       /* cli; sti; in al, dx */
+        0x8e, 0xd1, 0xf4,       /* mov ss, cx; hlt */
+    };
+    struct guest g = guest_at(kvm, size, code, sizeof(code));
+    struct kvm_run *run = g.run;
+    /* IVT vector 0x40 -> 0000:1504, inc bx; iret. */
+    const uint8_t handler[] = {0x04, 0x15, 0, 0, 0x43, 0xcf};
+    memcpy(g.ram + 0x500, handler, sizeof(handler));
+    struct kvm_sregs s;
+    CHECK(ioctl(g.cpu, KVM_GET_SREGS, &s) == 0);
+    s.idt.base = 0x1400;
+    CHECK(ioctl(g.cpu, KVM_SET_SREGS, &s) == 0);
+    struct kvm_regs regs = {.rip = 0x1000, .rsp = 0x2000, .rflags = 2, .rdx = 0xe9};
+    CHECK(ioctl(g.cpu, KVM_SET_REGS, &regs) == 0);
+    run_vcpu(g.cpu);
+    CHECK(run->exit_reason == KVM_EXIT_HLT && run->if_flag);
+    int hlt_ready = run->ready_for_interrupt_injection;
+
+    struct kvm_interrupt irq = {.irq = 0x40};
+    CHECK(ioctl(g.cpu, KVM_INTERRUPT, &irq) == 0);
+    run_vcpu(g.cpu);
+    CHECK(run->exit_reason == KVM_EXIT_IO && run->io.direction == KVM_EXIT_IO_IN);
+    CHECK(run->io.size == 1 && run->io.count == 1 && run->io.port == 0xe9);
+    CHECK(run->io.data_offset < size);
+    if (starry)
+        CHECK(run->if_flag && !run->ready_for_interrupt_injection);
+    *((uint8_t *)run + run->io.data_offset) = 0x5a;
+    run->immediate_exit = 1;
+    CHECK(ioctl(g.cpu, KVM_RUN, 0) == -1 && errno == EINTR);
+    CHECK(ioctl(g.cpu, KVM_GET_REGS, &regs) == 0);
+    CHECK(regs.rax == 0x5a && regs.rip == 0x1009);
+    printf("KVM shadow: HLT ready=%d IRQ first=%u IN ready=%u\n",
+           hlt_ready, g.ram[0x800], run->ready_for_interrupt_injection);
+    CHECK(hlt_ready && g.ram[0x800] == 1 && regs.rbx == 1);
+    CHECK(run->if_flag && run->ready_for_interrupt_injection);
+    run->immediate_exit = 0;
+    run_vcpu(g.cpu);
+    CHECK(run->exit_reason == KVM_EXIT_HLT && run->if_flag && run->ready_for_interrupt_injection);
+    release_guest(g, size);
+}
+
 /* Leave a read pending and the run area mapped at process exit. The next
  * caller must still be able to create a guest and use the physical CPU. */
 static void check_exit(int kvm, size_t size)
@@ -850,6 +898,7 @@ int main(int argc, char **argv)
     check_memory(kvm, (size_t)size, argc == 2);
     check_irq_range(kvm, (size_t)size);
     check_irq_delivery(kvm, (size_t)size, argc == 2);
+    check_interrupt_shadow(kvm, (size_t)size, argc == 2);
     check_run_mask(kvm, (size_t)size);
     check_exit(kvm, (size_t)size);
     check_pair(kvm, (size_t)size, argc == 2);

@@ -38,15 +38,25 @@ pub(crate) struct State {
     pub regs: KvmRegs,
     pub sregs: KvmSregs,
     pub model: Model,
-    // Hardware interrupt shadow and pending exceptions only. Userspace can
-    // change IF between exits without executing another guest instruction.
-    unblocked: bool,
+    interrupt_shadow: bool,
+    pending_gp: bool,
     delivered: bool,
 }
 
 impl State {
     pub(crate) fn interrupts_enabled(&self) -> bool {
         self.regs.rflags & 0x200 != 0
+    }
+
+    fn can_inject_irq(&self) -> bool {
+        self.interrupts_enabled() && !self.interrupt_shadow && !self.pending_gp
+    }
+
+    /// Only retiring an instruction consumes the STI/MOV SS shadow. A fault,
+    /// an intermediate I/O fragment or a userspace register write does not.
+    pub(crate) fn complete_instruction(&mut self, next_rip: u64) {
+        self.regs.rip = next_rip;
+        self.interrupt_shadow = false;
     }
 }
 
@@ -124,7 +134,7 @@ impl Machine {
     }
 
     pub(crate) fn ready(&self, state: &State) -> bool {
-        state.interrupts_enabled() && state.unblocked && self.pending.lock().is_none()
+        state.can_inject_irq() && self.pending.lock().is_none()
     }
 
     pub(crate) fn begin<'a>(&'a self, pin: &'a MmPin) -> StarryResult<Session<'a>> {

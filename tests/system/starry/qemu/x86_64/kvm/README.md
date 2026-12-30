@@ -41,6 +41,7 @@ bash tests/system/starry/qemu/x86_64/kvm-vmx/run.sh
 | 退出与恢复 | 端口输入只完成一次，中断在恢复后投递。信号打断关闭中断的循环后还能继续执行 |
 | 异常投递 | `check_resume` 核对非法 MSR 触发的 `#GP` 和 `UD2` 触发的 `#UD`。后者必须从栈中读出故障地址 `0x120d`，在处理程序停机后得到 `RIP=0x1302` |
 | 中断状态 | `check_mmio` 在首次进入前通过共享页置位 IF 并立即退出。`check_mmio_fragments` 在两次写分片之间通过 `KVM_SET_REGS` 清除 IF。两次都核对 `if_flag` 和 `ready_for_interrupt_injection` |
+| 临时中断屏蔽 | `check_interrupt_shadow` 核对 `STI; HLT` 和 `MOV SS; HLT` 返回时 IF 和 ready 均为 1。第一次 HLT 后排入的中断应先于下一条普通指令执行。`STI; IN` 补全后立即退出，不再次进入客户机也应看到 ready 为 1 |
 | 内存 | 两个 GPA 访问同一页，移动 slot 冲突保留原映射。再检查写时复制、运行中撤权、重映射和恢复 |
 | 并发与释放 | 同一 vCPU 上第二个运行者得到 `EBUSY`。两台 VM 各自输出 K、V，撤销第一台的访问权后第二台还能停机。关闭 fd 后仍能读已映射的运行页 |
 | 跨页 MMIO | 核对通用寄存器同步。错误掩码提前返回 `EINVAL`。跨页读取优先报告第二段，补全后才返回 `EINTR`，再次调用不重复写回 |

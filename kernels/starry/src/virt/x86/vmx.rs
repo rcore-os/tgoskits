@@ -25,6 +25,7 @@ use super::{EntryFailure, Exit, State, X86Exit, pages::Pages, state};
 use crate::{Errno, StarryError, StarryResult, sync::PreemptIrqSaveGuard};
 
 const INTERRUPTION_VALID: u32 = 1 << 31;
+const INTERRUPT_SHADOW: u32 = (1 << 0) | (1 << 1); // Blocking by STI and MOV SS.
 
 pub(crate) fn available() -> bool {
     let _pin = PreemptIrqSaveGuard::new();
@@ -65,7 +66,6 @@ pub(crate) struct Cpu {
     cpus: Arc<CpuSet>,
     pending_invalidation: Option<EptPointer>,
     configured: bool,
-    pending_gp: bool,
     pub(super) state: State,
 }
 
@@ -167,11 +167,11 @@ impl Cpu {
             cpus,
             pending_invalidation: None,
             configured: false,
-            pending_gp: false,
             state: State {
                 model: super::model::Model::reset(),
                 delivered: false,
-                unblocked: true,
+                interrupt_shadow: false,
+                pending_gp: false,
                 regs: Regs {
                     rip: 0xfff0,
                     rflags: 2,
@@ -267,18 +267,25 @@ impl Cpu {
         c.write(N::IA32_SYSENTER_EIP, self.state.model.sysenter[2] as usize)
             .map_err(device_error)?;
         const WINDOW: u32 = 1 << 2;
-        let ready = self.state.interrupts_enabled()
-            && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
+        // I/O can complete while the VMCS is unbound. Reconcile only the
+        // instruction shadow before deciding whether to inject an IRQ.
+        if !self.state.interrupt_shadow {
+            let bits = c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)?;
+            if bits & INTERRUPT_SHADOW != 0 {
+                c.write(D::INTERRUPTIBILITY_STATE, bits & !INTERRUPT_SHADOW)
+                    .map_err(device_error)?;
+            }
+        }
         // A fault belongs to the instruction at RIP and takes priority over a
         // queued IRQ. Do not consume the IRQ while delivering the exception.
-        let inject = pending.filter(|_| ready && !self.pending_gp);
+        let inject = pending.filter(|_| self.state.can_inject_irq());
         let field = VmcsControl32::PRIMARY_PROCBASED_EXEC_CONTROLS;
         let mut control = c.read(field).map_err(device_error)? & !WINDOW;
-        if !self.pending_gp && inject.is_none() && (pending.is_some() || window) {
+        if !self.state.pending_gp && inject.is_none() && (pending.is_some() || window) {
             control |= WINDOW;
         }
         c.write(field, control).map_err(device_error)?;
-        if self.pending_gp {
+        if self.state.pending_gp {
             // Unrestricted guests in real mode take #GP via the IVT with
             // no error code. CR0.PE may have changed since SET_SREGS.
             let protected = c.read(N::CR0).map_err(device_error)? & 1 != 0;
@@ -334,17 +341,17 @@ impl Cpu {
         r.rip = exit.guest_rip as u64;
         // EPT faults while fetching the IDT or writing the stack leave
         // delivery unfinished. Keep the vector pending until it completes.
-        let interrupted = (injected || self.pending_gp)
+        let interrupted = (injected || self.state.pending_gp)
             && c.read(VmcsReadOnly32::IDT_VECTORING_INFO)
                 .map_err(device_error)?
                 & INTERRUPTION_VALID
                 != 0;
         self.state.delivered = injected && !interrupted;
-        self.pending_gp &= interrupted;
+        self.state.pending_gp &= interrupted;
         r.rsp = c.read(N::RSP).map_err(device_error)? as u64;
         r.rflags = c.read(N::RFLAGS).map_err(device_error)? as u64;
-        self.state.unblocked =
-            !self.pending_gp && c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & 3 == 0;
+        self.state.interrupt_shadow =
+            c.read(D::INTERRUPTIBILITY_STATE).map_err(device_error)? & INTERRUPT_SHADOW != 0;
         sync_segments(c, &mut self.state.sregs, false)?;
         self.state.sregs.gdt.base = c.read(N::GDTR_BASE).map_err(device_error)? as u64;
         self.state.sregs.gdt.limit = c.read(D::GDTR_LIMIT).map_err(device_error)? as u16;
@@ -367,7 +374,7 @@ impl Cpu {
                 r.rbx = b.into();
                 r.rcx = c.into();
                 r.rdx = d.into();
-                r.rip = next;
+                self.state.complete_instruction(next);
                 Exit::Nothing
             }
             Ok(reason @ (VmxExitReason::MsrRead | VmxExitReason::MsrWrite)) => {
@@ -376,15 +383,14 @@ impl Cpu {
                     .model
                     .emulate_msr(r, reason == VmxExitReason::MsrWrite)
                 {
-                    r.rip = next;
+                    self.state.complete_instruction(next);
                 } else {
-                    self.pending_gp = true;
-                    self.state.unblocked = false;
+                    self.state.pending_gp = true;
                 }
                 Exit::Nothing
             }
             Ok(VmxExitReason::Hlt) => {
-                r.rip = next;
+                self.state.complete_instruction(next);
                 Exit::Halt
             }
             Ok(VmxExitReason::IoInstruction) => {
