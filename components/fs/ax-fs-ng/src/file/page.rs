@@ -205,6 +205,12 @@ impl Drop for PageCache {
 }
 
 impl CachedPageBacking {
+    /// Borrows a read-only view of retained storage. Cache membership and
+    /// EOF must be validated after locking, before these bytes can be used.
+    pub(super) fn read_bytes(&self) -> impl Deref<Target = [u8]> + '_ {
+        self.frame.lock_bytes()
+    }
+
     /// Copies one complete page to exclusively borrowed resident storage.
     pub fn copy_to(&self, mut destination: BorrowedCursor<'_, u8>) -> VfsResult<()> {
         if destination.capacity() != PAGE_SIZE {

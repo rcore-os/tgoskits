@@ -250,11 +250,7 @@ impl CacheIo {
     /// page. A live endpoint prevents the insertion path from detaching pages;
     /// its typed callback invalidates any PTE before a frame is freed.
     pub(super) fn trim_clean_pages_after_read(&self) {
-        let over_target = {
-            let cache = self.shared.page_cache.lock();
-            cache.len() > cache.cap().get()
-        };
-        if !over_target || !self.shared.has_mapping_endpoint() {
+        if !self.shared.page_cache.over_target() || !self.shared.has_mapping_endpoint() {
             return;
         }
 

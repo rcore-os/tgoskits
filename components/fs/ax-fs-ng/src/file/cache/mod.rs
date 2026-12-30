@@ -2,6 +2,7 @@ mod admission;
 mod asynchronous;
 mod backing;
 mod fill;
+mod index;
 mod mapping;
 mod pages;
 mod prefetch;
@@ -34,6 +35,7 @@ use axfs_ng_vfs::{
     FileNode, FileRangeOperation, FilesystemCapabilities, FilesystemId, InodeId, Location,
     VfsError, VfsResult,
 };
+use index::PageIndex;
 use pages::CachedPages;
 pub(crate) use prefetch::start_background_readahead;
 use read::ReadStream;
@@ -368,7 +370,7 @@ impl Drop for MappingUpdateGuard<'_> {
 
 struct CachedFileShared {
     identity: CachedFileIdentity,
-    page_cache: Mutex<CachedPages>,
+    page_cache: PageIndex,
     resize_pending: AtomicBool,
     pending_resize: Mutex<Option<resize::PendingResize>>,
     pending_fills: fill::PendingFills,
@@ -418,7 +420,7 @@ impl CachedFileShared {
     ) -> Self {
         Self {
             identity: CachedFileIdentity::allocate(),
-            page_cache: Mutex::new_initialized(CachedPages::new(Self::disk_reclaim_target(len))),
+            page_cache: PageIndex::new(CachedPages::new(Self::disk_reclaim_target(len))),
             resize_pending: AtomicBool::new(false),
             pending_resize: Mutex::new_initialized(None),
             pending_fills: fill::PendingFills::new(),
@@ -454,7 +456,7 @@ impl CachedFileShared {
     pub fn new_unbounded(len: u64) -> Self {
         Self {
             identity: CachedFileIdentity::allocate(),
-            page_cache: Mutex::new_initialized(CachedPages::unbounded()),
+            page_cache: PageIndex::new(CachedPages::unbounded()),
             resize_pending: AtomicBool::new(false),
             pending_resize: Mutex::new_initialized(None),
             pending_fills: fill::PendingFills::new(),

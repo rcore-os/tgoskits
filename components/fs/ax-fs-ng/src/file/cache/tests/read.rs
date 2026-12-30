@@ -94,6 +94,34 @@ fn empty_and_eof_reads_do_not_allocate_or_touch_storage() {
 }
 
 #[test]
+fn retained_read_rechecks_the_frame_after_an_index_edit() {
+    with_test_page_provider(true, |_| {
+        let file = reopen_cached_file(Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE])));
+        let mut warm = [0; 1];
+        assert_eq!(file.read_at(&mut warm[..], 0), Ok(1));
+        let index = &file.shared.page_cache;
+        let old = index.candidate(0).unwrap();
+        let mut replacement = crate::file::page::PageCache::new().unwrap();
+        replacement.data()[0] = 0x91;
+        {
+            let mut editor = index.lock();
+            assert!(index.candidate(0).is_none());
+            let retired = editor.put(0, replacement).unwrap();
+            assert!(retired.matches_backing(&old));
+        }
+        {
+            // The old allocation is still readable, but the page number
+            // now belongs to a different frame.
+            let bytes = old.read_bytes();
+            assert_eq!(bytes[0], 0x5a);
+            assert_eq!(index.confirm_read(0, &old, || Some(1)), None);
+        }
+        assert_eq!(file.read_at(&mut warm[..], 0), Ok(1));
+        assert_eq!(warm, [0x91]);
+    });
+}
+
+#[test]
 fn resident_cache_hit_does_not_take_unrelated_io_owner() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));

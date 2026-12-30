@@ -8,7 +8,7 @@ use core::{
 
 use lru::LruCache;
 
-use super::PageCache;
+use super::{CachedPageBacking, PageCache};
 
 pub(super) struct CachedPages {
     pages: LruCache<u32, PageCache>,
@@ -44,6 +44,10 @@ impl CachedPages {
 
     pub(super) fn contains(&self, page: &u32) -> bool {
         self.pages.contains(page)
+    }
+
+    pub(super) fn candidate(&self, number: u32) -> Option<CachedPageBacking> {
+        self.pages.peek(&number).map(PageCache::backing)
     }
 
     pub(super) fn get(&mut self, page: &u32) -> Option<&PageCache> {
@@ -114,7 +118,7 @@ impl CachedPages {
 // Mutable access never escapes this guard, so all dirty transitions (including
 // rollback and redirty during writeback) are accounted before releasing the
 // cache index. Cell allows disjoint iterator entries to share the counter;
-// the enclosing page-cache mutex still serializes every access.
+// only the exclusive index editor can change dirty state.
 pub(super) struct CachedPageMut<'a> {
     page: &'a mut PageCache,
     dirty_count: &'a Cell<usize>,

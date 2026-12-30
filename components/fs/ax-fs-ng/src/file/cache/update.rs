@@ -51,10 +51,32 @@ impl CachedFileShared {
         source: Range<usize>,
         mut dst: BorrowedCursor<'_, u8>,
     ) -> Option<usize> {
-        // A busy cache index does not imply a missing page. Wait for the index
-        // before deciding whether to take io_lock, which may be held by an
-        // unrelated backing read. Drop this guard before every slow fallback.
+        if let Some(frame) = self.page_cache.candidate(page_number) {
+            let bytes = frame.read_bytes();
+            if let Some(end) = self.page_cache.confirm_read(page_number, &frame, || {
+                self.readable_end(page_number, source.end)
+            }) {
+                if end <= source.start {
+                    return Some(0);
+                }
+                dst.append(&bytes[source.start..end]);
+                return Some(end - source.start);
+            }
+        }
+
+        // Drop the frame lock before waiting for an editor. A changing index
+        // is not a cache miss and must not force a wait on unrelated file I/O.
         let mut cache = self.page_cache.lock();
+        let end = self.readable_end(page_number, source.end)?;
+        if end <= source.start {
+            return Some(0);
+        }
+        let mut page = cache.get_mut(&page_number)?;
+        dst.append(&page.data()[source.start..end]);
+        Some(end - source.start)
+    }
+
+    fn readable_end(&self, page_number: u32, end: usize) -> Option<usize> {
         if self.updating.load(Ordering::Acquire)
             || self.mapping_update_in_progress.load(Ordering::Acquire)
         {
@@ -63,19 +85,7 @@ impl CachedFileShared {
         let remaining = self
             .len()
             .saturating_sub(u64::from(page_number) * super::PAGE_SIZE as u64);
-        let end = source
-            .end
-            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        if end <= source.start {
-            return Some(0);
-        }
-        let mut page = cache.get_mut(&page_number)?;
-        // The cache lock pins the page and serializes content access. If a
-        // writer publishes after our check, it cannot mutate until this copy
-        // ends. Otherwise the update flag hides its tentative changes, even
-        // when the writer drops page_cache while waiting for backing I/O.
-        dst.append(&page.data()[source.start..end]);
-        Some(end - source.start)
+        Some(end.min(usize::try_from(remaining).unwrap_or(usize::MAX)))
     }
 }
 
