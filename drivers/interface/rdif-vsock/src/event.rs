@@ -23,6 +23,9 @@ pub enum VsockEvent {
     Disconnected(VsockConnId),
     /// The peer advertised additional receive credit for the connection.
     CreditUpdate(VsockConnId),
+    /// The transport consumed a packet or reset without producing a socket
+    /// notification. Count it against the poll budget and keep draining.
+    Consumed,
     /// The device reported an event kind the transport does not recognize.
     Unknown,
 }

@@ -90,6 +90,11 @@ fn peer_shutdown_preserves_queued_bytes_and_distinguishes_the_two_directions() {
     assert_eq!(streams.recv(ID, &mut dst[2..]).unwrap(), 3);
     assert_eq!(&dst, b"hello");
     assert!(matches!(streams.available(ID), Err(Error::NotConnected)));
-    assert_eq!(streams.receive(&request), Event::Unknown);
+    assert_eq!(
+        streams.receive(&peer(Op::Rst, 0, 0, 0, &[])),
+        Event::Consumed
+    );
+    assert!(streams.next_control().is_none());
+    assert_eq!(streams.receive(&request), Event::Consumed);
     assert_eq!(control(&mut streams), Op::Rst);
 }

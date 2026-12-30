@@ -295,10 +295,12 @@ impl Streams {
             return Event::ConnectionRequest(id);
         }
         let Some(stream) = self.connections.get_mut(&id).filter(|s| !s.closed) else {
+            // A peer may acknowledge SHUTDOWN after close removed the stream.
+            // Never reply to a reset with another reset.
             if op != Op::Rst {
                 self.queue(id, Op::Rst, 0);
             }
-            return Event::Unknown;
+            return Event::Consumed;
         };
         stream.update(header);
         if op == Op::Rst {

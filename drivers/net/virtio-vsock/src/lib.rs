@@ -223,6 +223,7 @@ impl<L: RegisterLock<State: Transport> + Send + Sync + 'static> Interface for De
                         .with(|t| read_cid(t))
                         .map_err(driver_error)?,
                 );
+                return Ok(Some(Event::Consumed));
             }
             return Ok(Some(Event::Unknown));
         }

@@ -662,6 +662,7 @@ impl VsockEventWorker {
                     refresh_credit(&mut self.device, conn_id, &connection);
                 }
             }
+            VsockEvent::Consumed => {}
             VsockEvent::Unknown => warn!("received unknown vsock event"),
         }
     }
