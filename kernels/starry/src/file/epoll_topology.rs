@@ -3,15 +3,14 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::epoll::EpollInner;
-use crate::{
-    StarryError, StarryResult,
-    sync::{RawSpinLock, RawSpinLockGuard},
-};
+use hashbrown::HashMap;
+
+use super::epoll::{EpollInner, SleepGuard, SleepLock};
+use crate::{StarryError, StarryResult};
 
 const MAX_NESTED_EPOLL_EDGES: usize = 4;
 
-static EPOLL_TOPOLOGY_LOCK: RawSpinLock<()> = RawSpinLock::new(());
+static EPOLL_TOPOLOGY_LOCK: SleepLock<()> = SleepLock::new(());
 static NEXT_EPOLL_EDGE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -23,10 +22,9 @@ pub(super) struct EpollTopologyLink {
     node: alloc::sync::Weak<EpollInner>,
 }
 
-#[derive(Default)]
 pub(super) struct EpollTopology {
-    parents: RawSpinLock<Vec<EpollTopologyLink>>,
-    children: RawSpinLock<Vec<EpollTopologyLink>>,
+    parents: SleepLock<Vec<EpollTopologyLink>>,
+    children: SleepLock<Vec<EpollTopologyLink>>,
 }
 
 #[derive(Clone, Copy)]
@@ -40,18 +38,8 @@ struct TopologyScan {
     reached_target: bool,
 }
 
-pub(super) fn lock_epoll_topology() -> RawSpinLockGuard<'static, ()> {
+pub(super) fn lock_epoll_topology() -> SleepGuard<'static, ()> {
     EPOLL_TOPOLOGY_LOCK.lock()
-}
-
-/// Reports whether the global topology lock is currently held.
-///
-/// This is an axtest-only diagnostic snapshot with no synchronization
-/// guarantees; the nested-child regression test uses it to observe the
-/// execution context of an epoll destructor.
-#[cfg(all(test, axtest))]
-pub(super) fn epoll_topology_lock_is_held_for_test() -> bool {
-    EPOLL_TOPOLOGY_LOCK.is_locked()
 }
 
 /// Validate a prospective link while the caller holds the topology mutex.
@@ -64,7 +52,7 @@ pub(super) fn prepare_nested_link(
     source: &Arc<EpollInner>,
     target: &Arc<EpollInner>,
     scanned: &mut Vec<Arc<EpollInner>>,
-) -> StarryResult<EpollTopologyLink> {
+) -> StarryResult<(EpollTopologyLink, usize)> {
     if Arc::ptr_eq(source, target) {
         return Err(StarryError::InvalidInput);
     }
@@ -74,6 +62,7 @@ pub(super) fn prepare_nested_link(
     if downstream.reached_target {
         return Err(StarryError::FilesystemLoop);
     }
+    let descendants = scanned.len();
     let upstream = scan_epoll_topology(source, TopologyDirection::Parents, None, scanned)?;
     if upstream.max_depth + 1 + downstream.max_depth > MAX_NESTED_EPOLL_EDGES {
         return Err(StarryError::FilesystemLoop);
@@ -83,10 +72,13 @@ pub(super) fn prepare_nested_link(
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map(EpollEdgeId)
         .map_err(|_| StarryError::NoMemory)?;
-    Ok(EpollTopologyLink {
-        id: edge_id,
-        node: Arc::downgrade(target),
-    })
+    Ok((
+        EpollTopologyLink {
+            id: edge_id,
+            node: Arc::downgrade(target),
+        },
+        descendants,
+    ))
 }
 
 /// Reserve both topology vectors before committing a new link.
@@ -97,13 +89,13 @@ pub(super) fn reserve_nested_link(
     source
         .topology
         .children
-        .lock_irqsave()
+        .lock()
         .try_reserve(1)
         .map_err(|_| StarryError::NoMemory)?;
     target
         .topology
         .parents
-        .lock_irqsave()
+        .lock()
         .try_reserve(1)
         .map_err(|_| StarryError::NoMemory)?;
     Ok(())
@@ -115,15 +107,11 @@ pub(super) fn commit_nested_link(
     target: &Arc<EpollInner>,
     link: &EpollTopologyLink,
 ) {
-    source.topology.children.lock_irqsave().push(link.clone());
-    target
-        .topology
-        .parents
-        .lock_irqsave()
-        .push(EpollTopologyLink {
-            id: link.id,
-            node: Arc::downgrade(source),
-        });
+    source.topology.children.lock().push(link.clone());
+    target.topology.parents.lock().push(EpollTopologyLink {
+        id: link.id,
+        node: Arc::downgrade(source),
+    });
 }
 
 /// Remove both directions while the caller holds the topology mutex.
@@ -138,18 +126,13 @@ pub(super) fn detach_nested_link(
     source
         .topology
         .children
-        .lock_irqsave()
+        .lock()
         .retain(|child| child.id != link.id);
     let child = link.node.upgrade()?;
-    // Axtest-only observation point: releasing the parked reference here
-    // makes this upgraded reference the last one, exactly as a concurrent
-    // close of the child epoll fd completing at this point would.
-    #[cfg(all(test, axtest))]
-    super::epoll_axtest::release_nested_child_last_ref_for_test(&child);
     child
         .topology
         .parents
-        .lock_irqsave()
+        .lock()
         .retain(|parent| parent.id != link.id);
     Some(child)
 }
@@ -161,9 +144,12 @@ fn scan_epoll_topology(
     scanned: &mut Vec<Arc<EpollInner>>,
 ) -> StarryResult<TopologyScan> {
     let mut pending = Vec::new();
-    let mut visited_depths = Vec::new();
+    let mut visited_depths = HashMap::new();
     push_topology_item(&mut pending, (Arc::clone(start), 0))?;
-    push_topology_item(&mut visited_depths, (Arc::as_ptr(start), 0))?;
+    visited_depths
+        .try_reserve(1)
+        .map_err(|_| StarryError::NoMemory)?;
+    visited_depths.insert(Arc::as_ptr(start), 0);
 
     let mut max_depth = 0;
     while let Some((node, depth)) = pending.pop() {
@@ -176,12 +162,6 @@ fn scan_epoll_topology(
             let Some(next) = link.node.upgrade() else {
                 continue;
             };
-            // Axtest-only observation point: releasing the parked reference
-            // here makes this upgraded reference the last one, exactly as a
-            // concurrent close of the scanned epoll fd completing at this
-            // point would.
-            #[cfg(all(test, axtest))]
-            super::epoll_axtest::release_nested_child_last_ref_for_test(&next);
             scanned.push(Arc::clone(&next));
             let next_depth = depth + 1;
             if next_depth > MAX_NESTED_EPOLL_EDGES {
@@ -195,16 +175,16 @@ fn scan_epoll_topology(
             }
 
             let next_ptr = Arc::as_ptr(&next);
-            if let Some((_, seen_depth)) = visited_depths
-                .iter_mut()
-                .find(|(node_ptr, _)| *node_ptr == next_ptr)
-            {
+            if let Some(seen_depth) = visited_depths.get_mut(&next_ptr) {
                 if *seen_depth >= next_depth {
                     continue;
                 }
                 *seen_depth = next_depth;
             } else {
-                push_topology_item(&mut visited_depths, (next_ptr, next_depth))?;
+                visited_depths
+                    .try_reserve(1)
+                    .map_err(|_| StarryError::NoMemory)?;
+                visited_depths.insert(next_ptr, next_depth);
             }
             push_topology_item(&mut pending, (next, next_depth))?;
         }
@@ -216,28 +196,73 @@ fn scan_epoll_topology(
     })
 }
 
+impl Default for EpollTopology {
+    fn default() -> Self {
+        Self {
+            parents: SleepLock::new(Vec::new()),
+            children: SleepLock::new(Vec::new()),
+        }
+    }
+}
+
 impl EpollTopology {
+    pub(super) fn has_parents(&self) -> bool {
+        !self.parents.lock().is_empty()
+    }
+
+    /// Count distinct wakeup paths, including duplicate fds. Linux leaves
+    /// direct watches unlimited; longer paths have progressively lower caps.
+    pub(super) fn count_paths(
+        &self,
+        source: &Arc<EpollInner>,
+        target: Option<&Arc<EpollInner>>,
+        pins: &mut Vec<Arc<EpollInner>>,
+        counts: &mut [usize; 5],
+        depth: usize,
+    ) -> StarryResult<()> {
+        const LIMITS: [usize; 5] = [usize::MAX, 500, 100, 50, 10];
+        if depth > MAX_NESTED_EPOLL_EDGES {
+            return Err(StarryError::InvalidInput);
+        }
+        let mut terminal = true;
+        if target.is_some_and(|child| core::ptr::eq(self, &child.topology)) {
+            terminal = false;
+            source
+                .topology
+                .count_paths(source, target, pins, counts, depth + 1)?;
+        }
+        for link in self.snapshot_links(TopologyDirection::Parents)? {
+            pins.try_reserve(1).map_err(|_| StarryError::NoMemory)?;
+            if let Some(parent) = link.node.upgrade() {
+                terminal = false;
+                pins.push(parent.clone());
+                parent
+                    .topology
+                    .count_paths(source, target, pins, counts, depth + 1)?;
+            }
+        }
+        if terminal {
+            counts[depth] += 1;
+            if counts[depth] > LIMITS[depth] {
+                return Err(StarryError::InvalidInput);
+            }
+        }
+        Ok(())
+    }
+
     fn snapshot_links(&self, direction: TopologyDirection) -> StarryResult<Vec<EpollTopologyLink>> {
         let links = match direction {
             TopologyDirection::Parents => &self.parents,
             TopologyDirection::Children => &self.children,
         };
 
-        loop {
-            let len = links.lock_irqsave().len();
-            let mut snapshot = Vec::new();
-            snapshot
-                .try_reserve(len)
-                .map_err(|_| StarryError::NoMemory)?;
-
-            let mut links = links.lock_irqsave();
-            links.retain(|link| link.node.strong_count() != 0);
-            if links.len() > snapshot.capacity() {
-                continue;
-            }
-            snapshot.extend(links.iter().cloned());
-            return Ok(snapshot);
-        }
+        let links = links.lock();
+        let mut snapshot = Vec::new();
+        snapshot
+            .try_reserve(links.len())
+            .map_err(|_| StarryError::NoMemory)?;
+        snapshot.extend(links.iter().cloned());
+        Ok(snapshot)
     }
 }
 

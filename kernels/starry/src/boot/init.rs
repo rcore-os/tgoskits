@@ -75,7 +75,6 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
         })
     });
     pseudofs::mount_all().expect("Failed to mount pseudofs");
-    crate::file::epoll::start_epoll_notify_worker();
     spawn_alarm_task();
     crate::mm::spawn_reclaimer_task();
     #[cfg(feature = "usb")]

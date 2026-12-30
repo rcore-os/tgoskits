@@ -1,18 +1,16 @@
 //! Vsock readiness publication and final connection retirement.
 
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
+use axpoll::{IoEvents, Query, Readiness};
 
 use super::VsockStreamTransport;
 use crate::{Shutdown, vsock::connection_manager::*};
 
-const fn tx_poll_ready(state: ConnectionState, tx_closed: bool, send_capacity: usize) -> bool {
-    matches!(state, ConnectionState::Connected | ConnectionState::Closed)
-        && !tx_closed
-        && send_capacity != 0
-}
-
-impl Pollable for VsockStreamTransport {
-    fn poll(&self) -> IoEvents {
+impl Readiness for VsockStreamTransport {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.source,
+            IoEvents::IN | IoEvents::OUT | IoEvents::ERR | IoEvents::HUP | IoEvents::RDHUP,
+        );
         let Ok(conn) = self.get_connection() else {
             return IoEvents::empty();
         };
@@ -54,72 +52,20 @@ impl Pollable for VsockStreamTransport {
             _ => {}
         }
         events.set(IoEvents::RDHUP, rx_closed);
+        events.set(IoEvents::HUP, rx_closed && tx_closed);
+        if connection_state == ConnectionState::Closed
+            && self.state.get() == crate::state::State::Connecting
+        {
+            events |= IoEvents::ERR | IoEvents::OUT;
+        }
         events
     }
+}
 
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        if let Ok(conn) = self.get_connection() {
-            let (state, local_port) = {
-                let state = conn.lock();
-                (state.state(), state.local_addr().port)
-            };
-            match state {
-                ConnectionState::Listening if events.contains(IoEvents::IN) => {
-                    let queue = VSOCK_CONN_MANAGER.lock().get_listen_queue(local_port);
-                    if let Some(queue) = queue {
-                        let wakers = queue.lock().wakers.clone();
-                        unsafe { sink.register_shared(&wakers, IoEvents::IN) };
-                    }
-                }
-                ConnectionState::Connected => {
-                    if events.contains(IoEvents::IN) {
-                        unsafe { conn.register_rx_shared(sink) };
-                    }
-                    if events.contains(IoEvents::OUT) {
-                        unsafe { conn.register_tx_shared(sink) };
-                    }
-                }
-                ConnectionState::Connecting if events.contains(IoEvents::OUT) => {
-                    unsafe { conn.register_connect_shared(sink) };
-                }
-                _ => {}
-            }
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Ok(conn) = self.get_connection() {
-            let (state, local_port) = {
-                let state = conn.lock();
-                (state.state(), state.local_addr().port)
-            };
-            match state {
-                ConnectionState::Listening if events.contains(IoEvents::IN) => {
-                    let queue = VSOCK_CONN_MANAGER.lock().get_listen_queue(local_port);
-                    if let Some(queue) = queue {
-                        let wakers = queue.lock().wakers.clone();
-                        unsafe { sink.register_exclusive(&wakers, IoEvents::IN) };
-                    }
-                }
-                ConnectionState::Connected => {
-                    if events.contains(IoEvents::IN) {
-                        unsafe { conn.register_rx_exclusive(sink) };
-                    }
-                    if events.contains(IoEvents::OUT) {
-                        unsafe { conn.register_tx_exclusive(sink) };
-                    }
-                }
-                ConnectionState::Connecting if events.contains(IoEvents::OUT) => {
-                    unsafe { conn.register_connect_exclusive(sink) };
-                }
-                _ => {}
-            }
-        }
-    }
+const fn tx_poll_ready(state: ConnectionState, tx_closed: bool, send_capacity: usize) -> bool {
+    matches!(state, ConnectionState::Connected | ConnectionState::Closed)
+        && !tx_closed
+        && send_capacity != 0
 }
 
 impl Drop for VsockStreamTransport {

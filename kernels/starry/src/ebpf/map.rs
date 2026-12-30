@@ -4,13 +4,12 @@
 //! `crate-fork-audit.md §6`.
 
 use alloc::{borrow::Cow, sync::Arc, vec::Vec};
-use core::ops::{Deref, DerefMut};
 
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr};
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 use kbpf_basic::{
-    PollWaker,
+    BpfError, PollWaker,
+    linux_bpf::BpfMapType,
     map::{BpfMapMeta, UnifiedMap, bpf_map_create},
 };
 
@@ -20,14 +19,17 @@ use crate::{
     ebpf::transform::{EbpfKernelAuxiliary, PerCpuImpl},
     file::{FileLike, Kstat, StatfsIdentity},
     mm::SharedMapping,
+    sync::{Mutex, RawSpinLock},
+    task::future::IrqNotify,
 };
 
 /// File-like handle for a BPF map. Holds the `UnifiedMap` (the kbpf-basic
 /// abstraction over array / hash / lru / queue / perf-array maps) and a
-/// `PollSet` so `poll(2)`-based maps (e.g. ringbuf) can wake waiters.
+/// `Source` so `poll(2)`-based maps (e.g. ringbuf) can wake waiters.
 pub struct BpfMap {
+    epoll_links: crate::file::EpollLinks,
     unified_map: Arc<UnifiedMap<BpfMapLock>>,
-    poll_ready: Arc<PollSetWrapper>,
+    poll_ready: Arc<MapReady>,
 }
 
 impl core::fmt::Debug for BpfMap {
@@ -37,22 +39,15 @@ impl core::fmt::Debug for BpfMap {
 }
 
 impl BpfMap {
-    /// Wrap a freshly-created `UnifiedMap` in the kernel file-like layer.
-    pub fn new(unified_map: UnifiedMap<BpfMapLock>, poll_ready: Arc<PollSetWrapper>) -> Self {
-        BpfMap {
-            unified_map: Arc::new(unified_map),
-            poll_ready,
-        }
-    }
-
     /// Lock and access the underlying `UnifiedMap`.
     pub fn unified_map(&self) -> &UnifiedMap<BpfMapLock> {
         self.unified_map.as_ref()
     }
 }
 
-impl Pollable for BpfMap {
-    fn poll(&self) -> axpoll::IoEvents {
+impl Readiness for BpfMap {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
+        q.watch(&self.poll_ready.source, IoEvents::IN | IoEvents::OUT);
         let map = self.unified_map();
         let mut events = axpoll::IoEvents::empty();
         if map.map().readable() {
@@ -63,29 +58,13 @@ impl Pollable for BpfMap {
         }
         events
     }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: axpoll::IoEvents,
-    ) {
-        if !events.is_empty() {
-            unsafe { sink.register_shared(&self.poll_ready.0, events) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: axpoll::IoEvents,
-    ) {
-        if !events.is_empty() {
-            unsafe { sink.register_exclusive(&self.poll_ready.0, events) };
-        }
-    }
 }
 
 impl FileLike for BpfMap {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(
             linux_raw_sys::general::ANON_INODE_FS_MAGIC,
@@ -135,48 +114,84 @@ impl FileLike for BpfMap {
     }
 }
 
-/// A `PollSet` wrapper that satisfies `kbpf_basic::PollWaker`, allowing
-/// the map implementations inside kbpf-basic to wake registered tasks
-/// (ringbuf reservation, queue push, etc.).
-pub struct PollSetWrapper(PollSet);
-
-impl PollSetWrapper {
-    /// Create a fresh, empty poll set.
-    pub fn new() -> Self {
-        Self(PollSet::new())
-    }
+/// One preallocated link per map. A detached batch keeps its links marked
+/// queued until the worker is about to dispatch each individual notification.
+struct MapReady {
+    source: Source,
+    link: RawSpinLock<MapLink>,
 }
 
-impl Default for PollSetWrapper {
-    fn default() -> Self {
-        Self::new()
-    }
+enum MapLink {
+    Idle,
+    Queued(Option<Arc<MapReady>>),
 }
 
-impl Deref for PollSetWrapper {
-    type Target = PollSet;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+struct MapWake(Arc<MapReady>);
 
-impl DerefMut for PollSetWrapper {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
+static PENDING: RawSpinLock<Option<Arc<MapReady>>> = RawSpinLock::new(None);
+static MAP_NOTIFY: IrqNotify = IrqNotify::new();
 
-impl PollWaker for PollSetWrapper {
-    fn wake_up(&self) {
-        // kbpf calls this after publishing map readiness.
-        unsafe { self.0.wake(IoEvents::all()) };
-    }
-}
-
-/// Create a new BPF map (factory) from a metadata descriptor.
+/// Create a new BPF map from a metadata descriptor.
 pub fn create_map(meta: BpfMapMeta) -> kbpf_basic::BpfResult<BpfMap> {
-    let waker = Arc::new(PollSetWrapper::new());
-    let waker_dyn: Arc<dyn PollWaker> = waker.clone();
-    let map = bpf_map_create::<EbpfKernelAuxiliary, PerCpuImpl>(meta, Some(waker_dyn))?;
-    Ok(BpfMap::new(map, waker))
+    let poll_ready = Arc::new(MapReady {
+        source: Source::new(),
+        link: RawSpinLock::new(MapLink::Idle),
+    });
+    // kbpf-basic only retains a PollWaker for ring buffers.
+    let waker = if matches!(meta.map_type, BpfMapType::BPF_MAP_TYPE_RINGBUF) {
+        ensure_map_worker()?;
+        Some(Arc::new(MapWake(Arc::clone(&poll_ready))) as Arc<dyn PollWaker>)
+    } else {
+        None
+    };
+    let map = bpf_map_create::<EbpfKernelAuxiliary, PerCpuImpl>(meta, waker)?;
+    Ok(BpfMap {
+        epoll_links: crate::file::EpollLinks::new(),
+        unified_map: Arc::new(map),
+        poll_ready,
+    })
+}
+
+fn ensure_map_worker() -> kbpf_basic::BpfResult<()> {
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    let mut started = STARTED.lock();
+    if !*started {
+        crate::task::kernel_thread_builder("bpf-map-notify".into())
+            .spawn(dispatch_map_events)
+            .map_err(|_| BpfError::EAGAIN)?;
+        *started = true;
+    }
+    Ok(())
+}
+
+fn dispatch_map_events() {
+    loop {
+        MAP_NOTIFY.wait();
+        let mut batch = PENDING.lock_irqsave().take();
+        while let Some(map) = batch {
+            let link = core::mem::replace(&mut *map.link.lock_irqsave(), MapLink::Idle);
+            let MapLink::Queued(next) = link else {
+                unreachable!("pending map has no queue link");
+            };
+            batch = next;
+            map.source.notify(IoEvents::IN);
+        }
+    }
+}
+
+impl PollWaker for MapWake {
+    fn wake_up(&self) {
+        // Ring submission can run in probe/IRQ context. Transfer a strong
+        // reference to the owner without allocating or dropping a previous one.
+        {
+            let mut link = self.0.link.lock_irqsave();
+            if matches!(*link, MapLink::Queued(_)) {
+                return;
+            }
+            let mut head = PENDING.lock_irqsave();
+            *link = MapLink::Queued(head.take());
+            *head = Some(Arc::clone(&self.0));
+        }
+        MAP_NOTIFY.notify_irq();
+    }
 }

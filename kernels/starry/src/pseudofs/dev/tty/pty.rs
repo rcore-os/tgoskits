@@ -1,8 +1,7 @@
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 use linux_raw_sys::general::{
     EXTPROC, IXON, TIOCPKT_DOSTOP, TIOCPKT_FLUSHREAD, TIOCPKT_FLUSHWRITE, TIOCPKT_IOCTL,
     TIOCPKT_NOSTOP, VSTART, VSTOP,
@@ -146,7 +145,9 @@ pub(crate) struct PtyLink {
     /// EOF/POLLHUP. Only ever written under `state`, together with the count.
     master_closed: Arc<AtomicBool>,
     slave_closed: Arc<AtomicBool>,
-    master_readable: Arc<PollSet>,
+    master_readable: Arc<Source>,
+    packet_pending: AtomicBool,
+    echo_pending: AtomicBool,
 }
 
 impl Drop for PtyLink {
@@ -177,13 +178,15 @@ impl PtyLink {
     fn new(
         master_closed: Arc<AtomicBool>,
         slave_closed: Arc<AtomicBool>,
-        master_readable: Arc<PollSet>,
+        master_readable: Arc<Source>,
     ) -> Self {
         Self {
             state: RawSpinLock::new(PtyLinkState::creating()),
             master_closed,
             slave_closed,
             master_readable,
+            packet_pending: AtomicBool::new(false),
+            echo_pending: AtomicBool::new(false),
         }
     }
 
@@ -292,9 +295,7 @@ impl PtyLink {
             state.packet_status &= !((TIOCPKT_DOSTOP | TIOCPKT_NOSTOP) as u8);
         }
         state.packet_status |= flags as u8;
-        drop(state);
-        // Pending flags are published under the link lock before wakeup.
-        unsafe { self.master_readable.wake(IoEvents::IN | IoEvents::PRI) };
+        self.packet_pending.store(true, Ordering::Release);
     }
 }
 
@@ -308,7 +309,7 @@ enum PtySide {
 struct PtyEndpoint {
     link: Arc<PtyLink>,
     side: PtySide,
-    peer_readable: Arc<PollSet>,
+    peer_readable: Arc<Source>,
 }
 
 impl PtyEndpoint {
@@ -386,7 +387,10 @@ impl TtyWrite for PtyWriter {
     }
 
     fn write(&self, buf: &[u8]) {
-        let read = self.try_write(buf);
+        let read = write_pty_buffer(&mut self.producer.lock(), buf);
+        if read != 0 {
+            self.endpoint.peer_readable.notify(IoEvents::IN);
+        }
         if read < buf.len() {
             warn!("Discarding {} bytes written to pty", buf.len() - read);
         }
@@ -394,9 +398,24 @@ impl TtyWrite for PtyWriter {
 
     fn try_write(&self, buf: &[u8]) -> usize {
         let read = write_pty_buffer(&mut self.producer.lock(), buf);
-        // PTY bytes are committed before waking the peer reader.
-        unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
+        // Only the slave processes echo, under the input reader lock.
+        if read != 0 {
+            self.endpoint
+                .link
+                .echo_pending
+                .store(true, Ordering::Release);
+        }
         read
+    }
+
+    fn publish_pending(&self) {
+        let link = &self.endpoint.link;
+        let echo = link.echo_pending.swap(false, Ordering::AcqRel);
+        if link.packet_pending.swap(false, Ordering::AcqRel) {
+            link.master_readable.notify(IoEvents::IN | IoEvents::PRI);
+        } else if echo {
+            link.master_readable.notify(IoEvents::IN);
+        }
     }
 
     fn discard_output(&self) -> crate::StarryResult<()> {
@@ -445,7 +464,7 @@ impl TtyWrite for PtyWriter {
             // context, after publication released its guard and without a
             // link, buffer or line-discipline lock that the waker can re-enter.
             // Leaving canonical mode must release an already-buffered line.
-            unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
+            self.endpoint.peer_readable.notify(IoEvents::IN);
         }
         let standard_flow = |term: &Termios2| {
             term.has_iflag(IXON)
@@ -469,7 +488,7 @@ impl TtyWrite for PtyWriter {
 
     fn close(&self) {
         // `closing()` published the hangup before the peer can observe it.
-        unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
+        self.endpoint.peer_readable.notify_all(IoEvents::IN);
     }
 }
 
@@ -484,8 +503,8 @@ fn write_pty_buffer(producer: &mut Prod<Buffer>, buf: &[u8]) -> usize {
 pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>) {
     let master_to_slave = Arc::new(HeapRb::new(PTY_BUF_SIZE));
     let slave_to_master = Arc::new(HeapRb::new(PTY_BUF_SIZE));
-    let poll_rx_slave = Arc::new(PollSet::new());
-    let poll_rx_master = Arc::new(PollSet::new());
+    let poll_rx_slave = Arc::new(Source::new());
+    let poll_rx_master = Arc::new(Source::new());
     // Each end's hangup flag is set by `PtyLink` when that end's last
     // descriptor closes; the peer reader observes it as POLLHUP / EOF.
     let master_closed = Arc::new(AtomicBool::new(false));
@@ -627,7 +646,7 @@ mod tests {
         PtyLink::new(
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(axpoll_set::PollSet::new()),
+            Arc::new(axpoll::Source::new()),
         )
     }
 

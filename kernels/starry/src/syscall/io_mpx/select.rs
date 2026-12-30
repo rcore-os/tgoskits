@@ -1,250 +1,17 @@
 use alloc::vec::Vec;
-use core::{fmt, mem::offset_of, time::Duration};
+#[cfg(target_arch = "x86_64")]
+use core::time::Duration;
 
 use axpoll::IoEvents;
-use bitmaps::Bitmap;
-use linux_raw_sys::{
-    general::*,
-    select_macros::{FD_ISSET, FD_SET, FD_ZERO},
-};
+use linux_raw_sys::general::*;
 
-use super::FdPollSet;
+use super::{Timeout, read_mask, wait_for_fds};
 use crate::{
     StarryError, StarryResult,
-    file::current_fd_table,
-    mm::{UserConstPtr, UserPtr},
-    signal::SignalSet,
-    syscall::signal::check_sigset_size,
-    task::{
-        future::{UserWaitOutcome, block_on_user_timeout, poll_io},
-        with_blocked_signals,
-    },
-    time::TimeValueLike,
+    file::{current_fd_table, get_file_like},
+    mm::{UserConstPtr, UserPtr, vm_read_slice, vm_write_slice},
+    task::{UserTaskRef, with_blocked_signals},
 };
-
-struct FdSet(Bitmap<{ __FD_SETSIZE as usize }>);
-
-impl FdSet {
-    fn new(nfds: usize, fds: Option<&__kernel_fd_set>) -> Self {
-        let mut bitmap = Bitmap::new();
-        if let Some(fds) = fds {
-            for i in 0..nfds {
-                if unsafe { FD_ISSET(i as _, fds) } {
-                    bitmap.set(i, true);
-                }
-            }
-        }
-        Self(bitmap)
-    }
-}
-
-fn write_fd_set(user: Option<&mut __kernel_fd_set>, selected: &FdSet, nfds: usize) {
-    if let Some(user) = user {
-        unsafe { FD_ZERO(user) };
-        for index in selected.0.into_iter().take(nfds) {
-            unsafe { FD_SET(index as _, user) };
-        }
-    }
-}
-
-impl fmt::Debug for FdSet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(&self.0).finish()
-    }
-}
-
-fn do_select(
-    current: &crate::task::UserTaskRef,
-    nfds: u32,
-    readfds: UserPtr<__kernel_fd_set>,
-    writefds: UserPtr<__kernel_fd_set>,
-    exceptfds: UserPtr<__kernel_fd_set>,
-    timeout: Option<Duration>,
-    sigmask: UserConstPtr<SignalSetWithSize>,
-) -> StarryResult<isize> {
-    if nfds > __FD_SETSIZE {
-        return Err(StarryError::InvalidInput);
-    }
-    let sigmask = if sigmask.is_null() {
-        None
-    } else {
-        // SAFETY: pselect6's argument record contains only a pointer-sized
-        // address and a byte count, so every bit pattern is a valid record.
-        let sigmask = unsafe { sigmask.read_abi(current)? };
-        check_sigset_size(sigmask.sigsetsize)?;
-        let set = UserConstPtr::<SignalSet>::from(sigmask.set);
-        if set.is_null() {
-            None
-        } else {
-            // SAFETY: SignalSet is a transparent signal-bit mask; all bit
-            // patterns are valid and unsupported bits are validated later.
-            Some(unsafe { set.read_abi(current)? })
-        }
-    };
-
-    // SAFETY: __kernel_fd_set is a C bitset made exclusively of integer
-    // words, so every copied byte pattern is a valid value.
-    let mut readfds_value = if readfds.is_null() {
-        None
-    } else {
-        Some(unsafe { readfds.read_abi(current)? })
-    };
-    let mut writefds_value = if writefds.is_null() {
-        None
-    } else {
-        Some(unsafe { writefds.read_abi(current)? })
-    };
-    let mut exceptfds_value = if exceptfds.is_null() {
-        None
-    } else {
-        Some(unsafe { exceptfds.read_abi(current)? })
-    };
-
-    let read_set = FdSet::new(nfds as _, readfds_value.as_ref());
-    let write_set = FdSet::new(nfds as _, writefds_value.as_ref());
-    let except_set = FdSet::new(nfds as _, exceptfds_value.as_ref());
-
-    debug!(
-        "sys_select <= nfds: {nfds} sets: [read: {read_set:?}, write: {write_set:?}, except: \
-         {except_set:?}] timeout: {timeout:?}"
-    );
-
-    let fd_table_owner = current_fd_table();
-    let fd_table = fd_table_owner.read();
-    let fd_bitmap = read_set.0 | write_set.0 | except_set.0;
-    let fd_count = fd_bitmap.len();
-    let mut fds = Vec::with_capacity(fd_count);
-    let mut fd_indices = Vec::with_capacity(fd_count);
-    for fd in fd_bitmap.into_iter() {
-        let f = fd_table
-            .get(fd)
-            .ok_or(StarryError::BadFileDescriptor)?
-            .inner
-            .clone();
-        let mut events = IoEvents::empty();
-        events.set(IoEvents::IN, read_set.0.get(fd));
-        events.set(IoEvents::OUT, write_set.0.get(fd));
-        events.set(IoEvents::ERR, except_set.0.get(fd));
-        if !events.is_empty() {
-            fds.push((f, events));
-            fd_indices.push(fd);
-        }
-    }
-
-    drop(fd_table);
-    let fds = FdPollSet(fds);
-
-    let task = current;
-    let result = with_blocked_signals(sigmask, || {
-        let result = block_on_user_timeout(
-            task,
-            timeout,
-            poll_io(&fds, IoEvents::empty(), false, || {
-                let mut res = 0usize;
-                let mut selected_readfds = FdSet(Bitmap::new());
-                let mut selected_writefds = FdSet(Bitmap::new());
-                let mut selected_exceptfds = FdSet(Bitmap::new());
-                for ((fd, interested), index) in fds.0.iter().zip(fd_indices.iter().copied()) {
-                    let events = fd.poll();
-                    let always_report = events & IoEvents::ALWAYS_POLL;
-                    // Linux fs/select.c: POLLIN_SET carries HUP|ERR but
-                    // POLLOUT_SET carries only ERR, so a hangup makes a fd
-                    // readable (read returns EOF) yet never writable.
-                    let write_report = events & IoEvents::ERR;
-                    let selected = events & *interested;
-                    let selected_read = selected.contains(IoEvents::IN)
-                        || (read_set.0.get(index) && !always_report.is_empty());
-                    let selected_write = selected.contains(IoEvents::OUT)
-                        || (write_set.0.get(index) && !write_report.is_empty());
-                    let selected_except =
-                        selected.contains(IoEvents::ERR) && except_set.0.get(index);
-
-                    if selected_read {
-                        res += 1;
-                        selected_readfds.0.set(index, true);
-                    }
-                    if selected_write {
-                        res += 1;
-                        selected_writefds.0.set(index, true);
-                    }
-                    if selected_except {
-                        res += 1;
-                        selected_exceptfds.0.set(index, true);
-                    }
-                }
-                if res > 0 {
-                    write_fd_set(readfds_value.as_mut(), &selected_readfds, nfds as _);
-                    write_fd_set(writefds_value.as_mut(), &selected_writefds, nfds as _);
-                    write_fd_set(exceptfds_value.as_mut(), &selected_exceptfds, nfds as _);
-                    return Ok(res as _);
-                }
-
-                Err(StarryError::WouldBlock)
-            }),
-        );
-        match result {
-            UserWaitOutcome::Ready(result) => result,
-            UserWaitOutcome::TimedOut => {
-                let empty = FdSet(Bitmap::new());
-                write_fd_set(readfds_value.as_mut(), &empty, nfds as _);
-                write_fd_set(writefds_value.as_mut(), &empty, nfds as _);
-                write_fd_set(exceptfds_value.as_mut(), &empty, nfds as _);
-                Ok(0)
-            }
-            UserWaitOutcome::Interrupted => Err(crate::StarryError::Interrupted),
-        }
-    });
-    if let Some(value) = readfds_value {
-        readfds.write_field(
-            current,
-            offset_of!(__kernel_fd_set, fds_bits),
-            value.fds_bits,
-        )?;
-    }
-    if let Some(value) = writefds_value {
-        writefds.write_field(
-            current,
-            offset_of!(__kernel_fd_set, fds_bits),
-            value.fds_bits,
-        )?;
-    }
-    if let Some(value) = exceptfds_value {
-        exceptfds.write_field(
-            current,
-            offset_of!(__kernel_fd_set, fds_bits),
-            value.fds_bits,
-        )?;
-    }
-    result
-}
-
-#[cfg(target_arch = "x86_64")]
-pub fn sys_select(
-    current: &crate::task::UserTaskRef,
-    nfds: u32,
-    readfds: UserPtr<__kernel_fd_set>,
-    writefds: UserPtr<__kernel_fd_set>,
-    exceptfds: UserPtr<__kernel_fd_set>,
-    timeout: UserConstPtr<timeval>,
-) -> StarryResult<isize> {
-    do_select(
-        current,
-        nfds,
-        readfds,
-        writefds,
-        exceptfds,
-        (if timeout.is_null() {
-            None
-        } else {
-            // SAFETY: timeval contains only signed integer fields; semantic
-            // range validation is performed by try_into_time_value below.
-            Some(unsafe { timeout.read_abi(current)? })
-        })
-        .map(|it| it.try_into_time_value())
-        .transpose()?,
-        0.into(),
-    )
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::AnyBitPattern)]
@@ -253,30 +20,160 @@ pub struct SignalSetWithSize {
     sigsetsize: usize,
 }
 
-pub fn sys_pselect6(
-    current: &crate::task::UserTaskRef,
+type SetPtr = UserPtr<__kernel_fd_set>;
+const BITS: usize = usize::BITS as usize;
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_select(
+    current: &UserTaskRef,
     nfds: u32,
-    readfds: UserPtr<__kernel_fd_set>,
-    writefds: UserPtr<__kernel_fd_set>,
-    exceptfds: UserPtr<__kernel_fd_set>,
+    readfds: SetPtr,
+    writefds: SetPtr,
+    exceptfds: SetPtr,
+    timeout: UserConstPtr<timeval>,
+) -> StarryResult<isize> {
+    let duration = if timeout.is_null() {
+        None
+    } else {
+        // SAFETY: timeval contains only signed integers.
+        let tv = unsafe { timeout.read_abi(current)? };
+        if tv.tv_sec < 0 || tv.tv_usec < 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        // Linux accepts excess microseconds and carries them into tv_sec.
+        let seconds = tv
+            .tv_sec
+            .checked_add(tv.tv_usec / 1_000_000)
+            .ok_or(StarryError::InvalidInput)?;
+        Some(Duration::new(
+            seconds as u64,
+            (tv.tv_usec % 1_000_000) as u32 * 1000,
+        ))
+    };
+    let wait = Timeout::new(duration);
+    let result = do_select(current, nfds, [readfds, writefds, exceptfds], wait);
+    wait.finish(current, timeout.as_ptr().addr(), true);
+    result
+}
+
+pub fn sys_pselect6(
+    current: &UserTaskRef,
+    nfds: u32,
+    readfds: SetPtr,
+    writefds: SetPtr,
+    exceptfds: SetPtr,
     timeout: UserConstPtr<timespec>,
     sigmask: UserConstPtr<SignalSetWithSize>,
 ) -> StarryResult<isize> {
-    do_select(
-        current,
-        nfds,
-        readfds,
-        writefds,
-        exceptfds,
-        (if timeout.is_null() {
-            None
-        } else {
-            // SAFETY: timespec contains only signed integer fields; semantic
-            // range validation is performed by try_into_time_value below.
-            Some(unsafe { timeout.read_abi(current)? })
+    let args = if sigmask.is_null() {
+        None
+    } else {
+        // SAFETY: the packed syscall arguments are two machine words.
+        Some(unsafe { sigmask.read_abi(current)? })
+    };
+    let wait = Timeout::read(current, timeout)?;
+    let mask = match args {
+        Some(args) => read_mask(current, args.set.into(), args.sigsetsize)?,
+        None => None,
+    };
+    let result = with_blocked_signals(mask, || {
+        do_select(current, nfds, [readfds, writefds, exceptfds], wait)
+    });
+    wait.finish(current, timeout.as_ptr().addr(), false);
+    result
+}
+
+fn do_select(
+    current: &UserTaskRef,
+    nfds: u32,
+    pointers: [SetPtr; 3],
+    timeout: Timeout,
+) -> StarryResult<isize> {
+    if nfds > i32::MAX as u32 {
+        return Err(StarryError::InvalidInput);
+    }
+    let nfds = (nfds as usize).min(current_fd_table().read().capacity());
+    let words = nfds.div_ceil(BITS);
+    let mut sets = Vec::<usize>::new();
+    sets.try_reserve_exact(6 * words)
+        .map_err(|_| StarryError::NoMemory)?;
+    sets.resize(6 * words, 0);
+    let (input, output) = sets.split_at_mut(3 * words);
+    if words != 0 {
+        for (ptr, set) in pointers.iter().zip(input.chunks_exact_mut(words)) {
+            if !ptr.is_null() {
+                // SAFETY: every copied bit pattern is a valid usize.
+                let dst =
+                    unsafe { core::slice::from_raw_parts_mut(set.as_mut_ptr().cast(), words) };
+                vm_read_slice::<usize>(current, ptr.as_ptr().cast(), dst)?;
+                set[words - 1] &= usize::MAX >> (words * BITS - nfds);
+            }
+        }
+    }
+
+    // Validate before polling; never hold the table lock across a file callback.
+    {
+        let owner = current_fd_table();
+        let table = owner.read();
+        if selected_fds(input, words).any(|fd| table.get(fd).is_none()) {
+            return Err(StarryError::BadFileDescriptor);
+        }
+    }
+    let masks = [
+        IoEvents::IN
+            | IoEvents::RDNORM
+            | IoEvents::RDBAND
+            | IoEvents::HUP
+            | IoEvents::ERR
+            | IoEvents::NVAL,
+        IoEvents::OUT | IoEvents::WRNORM | IoEvents::WRBAND | IoEvents::ERR | IoEvents::NVAL,
+        IoEvents::PRI | IoEvents::NVAL,
+    ];
+    let count = wait_for_fds(current, timeout, |q| {
+        output.fill(0);
+        let mut count = 0;
+        for fd in selected_fds(input, words) {
+            let bit = 1usize << (fd % BITS);
+            let offsets = [fd / BITS, words + fd / BITS, 2 * words + fd / BITS];
+            let mut interest = IoEvents::empty();
+            for (offset, mask) in offsets.into_iter().zip(masks) {
+                if input[offset] & bit != 0 {
+                    interest |= mask;
+                }
+            }
+            let ready = match get_file_like(fd as i32) {
+                Ok(file) => q.with_interests(interest, |q| file.poll_ready(q)),
+                Err(_) => IoEvents::NVAL,
+            };
+            for (offset, mask) in offsets.into_iter().zip(masks) {
+                if input[offset] & bit != 0 && ready.intersects(mask) {
+                    output[offset] |= bit;
+                    count += 1;
+                }
+            }
+        }
+        count
+    })?;
+    if words != 0 {
+        for (ptr, set) in pointers.iter().zip(output.chunks_exact(words)) {
+            if !ptr.is_null() {
+                vm_write_slice(current, ptr.as_ptr().cast(), set)?;
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn selected_fds(input: &[usize], words: usize) -> impl Iterator<Item = usize> + '_ {
+    (0..words).flat_map(move |word| {
+        let mut bits = input[word] | input[words + word] | input[2 * words + word];
+        core::iter::from_fn(move || {
+            if bits == 0 {
+                return None;
+            }
+            let fd = word * BITS + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(fd)
         })
-        .map(|ts| ts.try_into_time_value())
-        .transpose()?,
-        sigmask,
-    )
+    })
 }

@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicBool;
 
-use axpoll_set::PollSet;
+use axpoll::Source;
 use kbpf_basic::linux_bpf::{perf_event_attr, perf_hw_id, perf_type_id};
 
 use super::{
@@ -202,7 +202,7 @@ pub(super) fn perf_event_open_hw(
     }
 
     let sampling = validated.is_sampling.then(|| {
-        let poll_ready = Arc::new(PollSet::new());
+        let poll_ready = Arc::new(Source::new());
         let notify = Arc::new(IrqNotify::new());
         let poll_alive = Arc::new(AtomicBool::new(true));
         start_sampling_notify_worker(

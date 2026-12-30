@@ -4,12 +4,12 @@
 //! current counter and reset it to zero, writes add an 8-byte value to it.
 //! Async I/O runtimes use it to wake a blocked `epoll_wait` (e.g. mio's
 //! `Waker` creates one with `EFD_CLOEXEC | EFD_NONBLOCK` and writes `1` to
-//! wake). Blocking reads/writes yield cooperatively like the rest of ArceOS.
+//! wake).
 
 use alloc::sync::Arc;
 use core::ffi::{c_int, c_uint};
 
-use ax_io::PollState;
+use axpoll::{IoEvents, Query, Readiness, Source};
 
 use super::fd_ops::{FileLike, add_file_like};
 use crate::{PosixError, PosixResult, ctypes, sync::Mutex};
@@ -17,6 +17,7 @@ use crate::{PosixError, PosixResult, ctypes, sync::Mutex};
 const EFD_SUPPORTED_FLAGS: u32 = ctypes::EFD_SEMAPHORE | ctypes::EFD_CLOEXEC | ctypes::EFD_NONBLOCK;
 
 pub struct EventFd {
+    source: Source,
     inner: Mutex<EventFdInner>,
 }
 
@@ -24,19 +25,16 @@ struct EventFdInner {
     counter: u64,
     semaphore: bool,
     nonblocking: bool,
-    read_readiness_version: u64,
-    write_readiness_version: u64,
 }
 
 impl EventFd {
     pub fn new(initval: u32, semaphore: bool, nonblocking: bool) -> Self {
         Self {
+            source: Source::new(),
             inner: Mutex::new(EventFdInner {
                 counter: initval as u64,
                 semaphore,
                 nonblocking,
-                read_readiness_version: 0,
-                write_readiness_version: 0,
             }),
         }
     }
@@ -47,42 +45,19 @@ impl FileLike for EventFd {
         if buf.len() < 8 {
             return Err(PosixError::EINVAL);
         }
-        loop {
-            let mut inner = self.inner.lock();
+        self.transfer(IoEvents::IN, |inner| {
             if inner.counter == 0 {
-                if inner.nonblocking {
-                    return Err(PosixError::EAGAIN);
-                }
-                // Busy-wait: there is no wait queue to park on, so a blocking
-                // reader just yields to the cooperative scheduler and re-checks.
-                // TODO: park on a wait queue once the scheduler grows one, so an
-                // isolated waiter does not spin its own core.
-                drop(inner);
-                crate::sys_sched_yield(); // Wait for a writer.
-                continue;
-            }
-            // The counter was `> 0` on entry (guarded above), so the drain makes
-            // it readable→unreadable exactly when it hits zero. Only that
-            // transition must bump the read version.
-            if inner.counter == u64::MAX - 1 {
-                // The pre-read counter sat at the saturation ceiling, so this
-                // drain is the one read that flips writability false -> true.
-                inner.write_readiness_version = inner.write_readiness_version.wrapping_add(1);
+                return false;
             }
             let value = if inner.semaphore {
                 inner.counter -= 1;
                 1
             } else {
-                let v = inner.counter;
-                inner.counter = 0;
-                v
+                core::mem::take(&mut inner.counter)
             };
-            if inner.counter == 0 {
-                inner.read_readiness_version = inner.read_readiness_version.wrapping_add(1);
-            }
             buf[..8].copy_from_slice(&value.to_ne_bytes());
-            return Ok(8);
-        }
+            true
+        })
     }
 
     fn write(&self, buf: &[u8]) -> PosixResult<usize> {
@@ -97,41 +72,13 @@ impl FileLike for EventFd {
         if value == u64::MAX {
             return Err(PosixError::EINVAL);
         }
-        loop {
-            let mut inner = self.inner.lock();
-            // The counter saturates at UINT64_MAX - 1; a write whose addition
-            // would reach or exceed UINT64_MAX blocks, or fails with EAGAIN
-            // if nonblocking. `u64::MAX - value` never underflows because
-            // `value` is at most UINT64_MAX - 1.
+        self.transfer(IoEvents::OUT, |inner| {
             if inner.counter >= u64::MAX - value {
-                if inner.nonblocking {
-                    return Err(PosixError::EAGAIN);
-                }
-                // Busy-wait, same as read(): TODO park on a wait queue.
-                drop(inner);
-                crate::sys_sched_yield(); // Wait for a reader to drain the counter.
-                continue;
+                return false;
             }
             inner.counter += value;
-            // Every accepted write is a read-readiness wakeup event, not only
-            // the one that flips the counter from zero to non-zero: Linux
-            // `eventfd_write` calls `wake_up_locked_poll(&ctx->wqh, EPOLLIN)`
-            // on every write (fs/eventfd.c), unconditionally, so a waiter must
-            // observe one edge per write. Bumping only when readability flips
-            // drops every wake after the first while the counter stays
-            // non-zero -- which is exactly how an async runtime uses its
-            // `mio::Waker` eventfd (it never drains it), hanging the second and
-            // later `spawn_blocking` calls behind an `epoll_wait` that never
-            // returns.
-            inner.read_readiness_version = inner.read_readiness_version.wrapping_add(1);
-            if inner.counter == u64::MAX - 1 {
-                // Reaching the saturation ceiling is the only write that flips
-                // writability (true -> false); a plain write must not spoof a
-                // writable edge for an `EPOLLOUT` watcher.
-                inner.write_readiness_version = inner.write_readiness_version.wrapping_add(1);
-            }
-            return Ok(8);
-        }
+            true
+        })
     }
 
     fn stat(&self) -> PosixResult<ctypes::stat> {
@@ -148,24 +95,54 @@ impl FileLike for EventFd {
         self
     }
 
-    fn poll(&self) -> PosixResult<PollState> {
-        let inner = self.inner.lock();
-        // Matches Linux `eventfd_poll`: writable only while
-        // `count < ULLONG_MAX - 1`, i.e. while a 1-unit write can still
-        // succeed. The `count == ULLONG_MAX` overflow state Linux reports as
-        // `EPOLLERR` is unreachable here: only the kernel signal path can land
-        // the counter there, and ArceOS writes saturate at `ULLONG_MAX - 1`.
-        Ok(PollState {
-            readable: inner.counter > 0,
-            writable: inner.counter < u64::MAX - 1,
-            read_readiness_version: inner.read_readiness_version,
-            write_readiness_version: inner.write_readiness_version,
-        })
-    }
-
     fn set_nonblocking(&self, nonblocking: bool) -> PosixResult {
         self.inner.lock().nonblocking = nonblocking;
         Ok(())
+    }
+}
+
+impl EventFd {
+    fn transfer(
+        &self,
+        interest: IoEvents,
+        mut transfer: impl FnMut(&mut EventFdInner) -> bool,
+    ) -> PosixResult<usize> {
+        super::wait::until(
+            None,
+            interest,
+            |q| q.watch(&self.source, interest),
+            || {
+                let mut inner = self.inner.lock();
+                if !transfer(&mut inner) {
+                    return if inner.nonblocking {
+                        Err(PosixError::EAGAIN)
+                    } else {
+                        Ok(None)
+                    };
+                }
+                drop(inner);
+                // Even a write to a nonempty counter is a new read wake.
+                self.source.notify(if interest == IoEvents::IN {
+                    IoEvents::OUT | IoEvents::WRNORM
+                } else {
+                    IoEvents::IN | IoEvents::RDNORM
+                });
+                Ok(Some(8))
+            },
+        )
+    }
+}
+
+impl Readiness for EventFd {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        let read = IoEvents::IN | IoEvents::RDNORM;
+        let write = IoEvents::OUT | IoEvents::WRNORM;
+        q.watch(&self.source, read | write);
+        let count = self.inner.lock().counter;
+        let mut ready = IoEvents::empty();
+        ready.set(read, count > 0);
+        ready.set(write, count < u64::MAX - 1);
+        ready
     }
 }
 

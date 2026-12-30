@@ -23,8 +23,7 @@ use core::{
 use ax_driver::serial::SerialDevice;
 pub use ax_driver::serial::SerialDeviceInfo;
 use ax_lazyinit::OnceLock;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use rdif_serial::UartRegisterGate;
 pub use rdif_serial::{Config, ConfigError, DataBits, Parity, RxFlag, StopBits};
 
@@ -234,8 +233,8 @@ struct RuntimeShared {
     control: ControlQueue,
     bridge: Arc<RuntimeIrqBridge>,
     stats: Arc<SerialStatsAtomic>,
-    rx_source: Arc<PollSet>,
-    tx_source: Arc<PollSet>,
+    rx_source: Arc<Source>,
+    tx_source: Arc<Source>,
     rx_progress: WaitQueue,
     console_progress: WaitQueue,
     tx_progress: WaitQueue,
@@ -356,9 +355,7 @@ impl RuntimeShared {
 
     fn publish_tx_space(&self) {
         self.tx_progress.notify_all();
-        // SAFETY: the maintenance task publishes queue space before waking
-        // task-context poll waiters.
-        unsafe { self.tx_source.wake(IoEvents::OUT) };
+        self.tx_source.notify(IoEvents::OUT);
     }
 
     fn enable_irq(&self) -> RuntimeResult {
@@ -869,6 +866,22 @@ pub struct SerialTaskOutput {
     shared: Arc<RuntimeShared>,
 }
 
+impl Readiness for SerialTaskOutput {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.shared.tx_source,
+            IoEvents::OUT | IoEvents::ERR | IoEvents::HUP,
+        );
+        if !self.shared.started() {
+            IoEvents::ERR | IoEvents::HUP
+        } else if self.shared.ingress.write_room() > 0 {
+            IoEvents::OUT
+        } else {
+            IoEvents::empty()
+        }
+    }
+}
+
 impl SerialTaskOutput {
     /// Attempts to submit raw bytes without blocking.
     ///
@@ -975,10 +988,27 @@ impl SerialTaskOutput {
         Ok(())
     }
 
-    /// Returns the poll set notified when output space becomes available or
+    /// Returns the readiness source notified when output space becomes available or
     /// the runtime reports hangup or error events.
-    pub fn poll_source(&self) -> Arc<PollSet> {
+    pub fn poll_source(&self) -> Arc<Source> {
         self.shared.tx_source.clone()
+    }
+}
+
+impl Readiness for SerialRxSubscription {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.shared.rx_source,
+            IoEvents::IN | IoEvents::ERR | IoEvents::HUP,
+        );
+        let mut events = IoEvents::empty();
+        if self.has_pending() {
+            events |= IoEvents::IN;
+        }
+        if !self.shared.started() {
+            events |= IoEvents::ERR | IoEvents::HUP;
+        }
+        events
     }
 }
 
@@ -1053,9 +1083,9 @@ impl SerialRxSubscription {
         result
     }
 
-    /// Returns the poll set notified with input readiness and runtime
+    /// Returns the readiness source notified with input readiness and runtime
     /// hangup/error events.
-    pub fn poll_source(&self) -> Arc<PollSet> {
+    pub fn poll_source(&self) -> Arc<Source> {
         self.shared.rx_source.clone()
     }
 
@@ -1182,8 +1212,8 @@ fn build_runtime(
         control: ControlQueue::new(),
         bridge: bridge.clone(),
         stats: stats.clone(),
-        rx_source: Arc::new(PollSet::new()),
-        tx_source: Arc::new(PollSet::new()),
+        rx_source: Arc::new(Source::new()),
+        tx_source: Arc::new(Source::new()),
         rx_progress: WaitQueue::new(),
         console_progress: WaitQueue::new(),
         tx_progress: WaitQueue::new(),

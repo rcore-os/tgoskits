@@ -19,3 +19,12 @@ pub mod net;
 #[cfg(feature = "pipe")]
 pub mod pipe;
 pub mod pthread;
+
+#[cfg(any(
+    feature = "pipe",
+    feature = "eventfd",
+    feature = "poll",
+    feature = "select",
+    feature = "epoll"
+))]
+mod wait;

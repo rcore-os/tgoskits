@@ -19,13 +19,6 @@ cfg_display! {
 mod stdio {
     use core::fmt::{self, Write};
 
-    fn runtime_input() -> ax_runtime::RuntimeResult<&'static ax_runtime::console::TaskConsoleInput>
-    {
-        static INPUT: ax_lazyinit::OnceLock<ax_runtime::console::TaskConsoleInput> =
-            ax_lazyinit::OnceLock::new();
-        INPUT.get_or_try_init(ax_runtime::console::take_input)
-    }
-
     pub fn ax_console_read_bytes(buf: &mut [u8]) -> crate::ApiResult<usize> {
         let input = runtime_input()?;
         let mut read = 0;
@@ -44,6 +37,22 @@ mod stdio {
             }
         }
         Ok(read)
+    }
+
+    pub fn ax_console_poll_ready(q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
+        use axpoll::Readiness;
+
+        match runtime_input() {
+            Ok(input) => input.poll_ready(q),
+            Err(_) => axpoll::IoEvents::ERR,
+        }
+    }
+
+    fn runtime_input() -> ax_runtime::RuntimeResult<&'static ax_runtime::console::TaskConsoleInput>
+    {
+        static INPUT: ax_lazyinit::OnceLock<ax_runtime::console::TaskConsoleInput> =
+            ax_lazyinit::OnceLock::new();
+        INPUT.get_or_try_init(ax_runtime::console::take_input)
     }
 
     pub fn ax_console_write_bytes(buf: &[u8]) -> crate::ApiResult<usize> {

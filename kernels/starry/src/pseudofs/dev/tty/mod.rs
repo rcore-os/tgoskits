@@ -20,7 +20,7 @@ use core::{
 };
 
 use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, Readiness};
 
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
@@ -307,7 +307,15 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     buf[0] = status;
                     Ok(1)
                 }
-                None => ldisc.read(buf).map_err(VfsError::from),
+                None => {
+                    let read = ldisc.read(buf).map_err(VfsError::from)?;
+                    if read != 0 {
+                        let worker = ldisc.worker_source();
+                        drop(ldisc);
+                        worker.notify(IoEvents::OUT);
+                    }
+                    Ok(read)
+                }
             }
         } else {
             Err(VfsError::WouldBlock)
@@ -353,7 +361,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     if cmd == TCSETSF {
                         ldisc.drain_input()?;
                     }
-                    ldisc.on_termios_updated();
+                    let ready = ldisc.on_termios_updated();
+                    drop(ldisc);
+                    drop(_update);
+                    if let Some(source) = ready {
+                        source.notify(IoEvents::IN);
+                    }
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
@@ -368,7 +381,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     if cmd == TCSETSF2 {
                         ldisc.drain_input()?;
                     }
-                    ldisc.on_termios_updated();
+                    let ready = ldisc.on_termios_updated();
+                    drop(ldisc);
+                    drop(_update);
+                    if let Some(source) = ready {
+                        source.notify(IoEvents::IN);
+                    }
                 }
                 TIOCGPGRP => {
                     let foreground = self
@@ -516,10 +534,12 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             }
             Ok(0)
         };
-        operation().map_err(VfsError::from)
+        let result = operation();
+        self.writer.publish_pending();
+        result.map_err(VfsError::from)
     }
 
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
+    fn as_readiness(&self) -> Option<&dyn Readiness> {
         Some(self)
     }
 
@@ -550,10 +570,15 @@ fn apply_termios_update<W: TtyWrite>(
     })
 }
 
-impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
-    fn poll(&self) -> IoEvents {
+impl<R: TtyRead, W: TtyWrite> Readiness for Tty<R, W> {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
         let _ = self.writer.open();
-        let mut events = IoEvents::OUT | self.terminal.job_control.poll();
+        let source = self.ldisc.lock().rx_poll_source();
+        q.watch(&source, IoEvents::IN | IoEvents::PRI);
+        let mut events = IoEvents::OUT;
+        if !self.is_ptm {
+            events |= self.terminal.job_control.poll_ready(q);
+        }
         if self.is_ptm || events.contains(IoEvents::IN) {
             events.set(IoEvents::IN, self.ldisc.lock().poll_read());
         }
@@ -565,44 +590,6 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
             events |= IoEvents::IN | IoEvents::PRI;
         }
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        let _ = self.writer.open();
-        if !self.is_ptm {
-            unsafe { self.terminal.job_control.register_shared(sink, events) };
-        }
-        let read_events = events & (IoEvents::IN | IoEvents::PRI);
-        if !read_events.is_empty() {
-            let source = self.ldisc.lock().rx_poll_source();
-            // The line discipline owns this source for the full registration.
-            unsafe { sink.register_shared(&source, read_events) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        let _ = self.writer.open();
-        if !self.is_ptm {
-            unsafe {
-                self.terminal
-                    .job_control
-                    .register_shared(sink.as_shared(), events)
-            };
-        }
-        let read_events = events & (IoEvents::IN | IoEvents::PRI);
-        if !read_events.is_empty() {
-            let source = self.ldisc.lock().rx_poll_source();
-            // The line discipline owns this source for the full registration.
-            unsafe { sink.register_exclusive(&source, read_events) };
-        }
     }
 }
 

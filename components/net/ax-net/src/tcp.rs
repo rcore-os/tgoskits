@@ -16,7 +16,7 @@
 //!
 //! Socket methods never synchronously drive the full interface poll loop.
 //! Instead they mutate the smoltcp socket, call `request_poll()`, register
-//! wakers through `PollSet`, and let the unique protocol executor advance
+//! wakers through `Source`, and let the unique protocol executor advance
 //! timers, handshakes, retransmission, and close states.
 //!
 //! # Related Side Tables
@@ -32,14 +32,12 @@ use core::{
     net::{Ipv4Addr, SocketAddr},
     num::NonZeroU8,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
-    task::Waker,
 };
 
 use ax_io::prelude::*;
 use ax_lazyinit::LazyLock;
 use ax_sync::RawSpinLock;
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use hashbrown::HashMap;
 use smoltcp::{
     iface::SocketHandle,
@@ -50,8 +48,8 @@ use smoltcp::{
 
 use self::ip_options::TcpIpOptions;
 use crate::{
-    ConnectStatus, LISTEN_TABLE, NetError, NetResult, ReadinessVersion, RecvFlags, RecvOptions,
-    SOCKET_SET, SendOptions, Shutdown, Socket, SocketAddrEx, SocketDeferPollWake, SocketOps,
+    ConnectStatus, LISTEN_TABLE, NetError, NetResult, RecvFlags, RecvOptions, SOCKET_SET,
+    SendOptions, Shutdown, Socket, SocketAddrEx, SocketOps,
     addr::{allocate_ephemeral_port, listen_addrs_conflict},
     config::{DeviceBinding, InterfaceId},
     consts::{TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
@@ -63,7 +61,8 @@ use crate::{
         Configurable, GetSocketOption, SetSocketOption, TcpCongestionControl, TcpInfo,
         TcpInfoOptions, TcpState,
     },
-    receive_starts_next_edge, request_poll,
+    readiness::{Protocol, ProtocolBinding},
+    request_poll,
     state::*,
 };
 
@@ -114,14 +113,9 @@ pub struct TcpSocket {
     user_timeout_millis: AtomicU32,
     /// Whether the read half was shut down from the public API.
     rx_closed: AtomicBool,
-    /// Shared RX readiness poll set.
-    poll_rx: Arc<PollSet>,
-    /// Shared TX readiness poll set.
-    poll_tx: Arc<PollSet>,
-    /// Wakes waiters when the receive side becomes closed.
-    poll_rx_closed: PollSet,
-    /// Generation published for each socket readiness wake.
-    readiness_version: ReadinessVersion,
+    /// Stable across active open and transition to a passive listener.
+    poll_state: Arc<Source>,
+    binding: ProtocolBinding,
 }
 
 unsafe impl Sync for TcpSocket {}
@@ -136,12 +130,14 @@ impl TcpSocket {
         let tx_buffer = allocate_stream_buffer(TCP_TX_BUF_LEN)?;
         let general = Arc::new(GeneralOptions::new(1, 2, 6));
         let ip_options = Arc::new(TcpIpOptions::new(Default::default(), general.clone()));
+        let handle = SOCKET_SET.add(smol::Socket::new(
+            smol::SocketBuffer::new(rx_buffer),
+            smol::SocketBuffer::new(tx_buffer),
+        ));
+        let poll_state = Arc::new(Source::new());
         Ok(Self {
             state: StateLock::new(State::Idle),
-            handle: SOCKET_SET.add(smol::Socket::new(
-                smol::SocketBuffer::new(rx_buffer),
-                smol::SocketBuffer::new(tx_buffer),
-            )),
+            handle,
             bound_endpoint: RawSpinLock::new_initialized(empty_endpoint()),
             peer_endpoint: RawSpinLock::new_initialized(None),
             tos_key: RawSpinLock::new_initialized(None),
@@ -155,10 +151,13 @@ impl TcpSocket {
             keep_count: AtomicU32::new(TCP_KEEPCNT_DEFAULT),
             user_timeout_millis: AtomicU32::new(TCP_USER_TIMEOUT_DEFAULT_MS),
             rx_closed: AtomicBool::new(false),
-            poll_rx: Arc::new(PollSet::new()),
-            poll_tx: Arc::new(PollSet::new()),
-            poll_rx_closed: PollSet::new(),
-            readiness_version: ReadinessVersion::new(),
+            binding: ProtocolBinding::new(
+                &mut SOCKET_SET.inner.lock(),
+                handle,
+                Protocol::Tcp,
+                &poll_state,
+            ),
+            poll_state,
         })
     }
 
@@ -171,49 +170,6 @@ impl TcpSocket {
             bound_if: Some(interface_id),
         });
         Ok(())
-    }
-
-    /// Creates a new TCP socket that is already connected.
-    fn new_connected(accepted: AcceptedTcp) -> Self {
-        let general = Arc::new(GeneralOptions::new(1, 2, 6));
-        let ip_options = Arc::new(TcpIpOptions::new(accepted.ip_options, general.clone()));
-        let result = Self {
-            state: StateLock::new(State::Connected),
-            handle: accepted.handle,
-            bound_endpoint: RawSpinLock::new_initialized(empty_endpoint()),
-            peer_endpoint: RawSpinLock::new_initialized(Some(accepted.remote_endpoint)),
-            tos_key: RawSpinLock::new_initialized(None),
-            registered_bound_endpoint: RawSpinLock::new_initialized(None),
-
-            general,
-            ip_options,
-            pending_error: AtomicI32::new(0),
-            keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
-            keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
-            keep_count: AtomicU32::new(TCP_KEEPCNT_DEFAULT),
-            user_timeout_millis: AtomicU32::new(TCP_USER_TIMEOUT_DEFAULT_MS),
-            rx_closed: AtomicBool::new(false),
-            poll_rx: Arc::new(PollSet::new()),
-            poll_tx: Arc::new(PollSet::new()),
-            poll_rx_closed: PollSet::new(),
-            readiness_version: ReadinessVersion::new(),
-        };
-        let endpoint = IpListenEndpoint {
-            addr: Some(accepted.local_endpoint.addr),
-            port: accepted.local_endpoint.port,
-        };
-        *result.bound_endpoint.lock() = endpoint;
-        result.general.set_device_binding(
-            get_control()
-                .local_binding_for(&endpoint)
-                .unwrap_or_default(),
-        );
-        result
-    }
-
-    /// Returns the latest readiness wake generation for edge-triggered pollers.
-    pub fn readiness_version(&self) -> u64 {
-        self.readiness_version.current()
     }
 }
 
@@ -319,64 +275,6 @@ impl TcpSocket {
             return Err(NetError::InvalidInput);
         }
         Ok(endpoint)
-    }
-
-    fn poll_connect(&self) -> IoEvents {
-        let mut events = IoEvents::empty();
-        self.with_smol_socket(|socket| match socket.state() {
-            smol::State::SynSent | smol::State::SynReceived => {
-                // wait for connection
-            }
-            smol::State::Established => {
-                self.pending_error.store(0, Ordering::Release);
-                self.state.set(State::Connected); // connected
-                *self.peer_endpoint.lock() = socket.remote_endpoint();
-                debug!(
-                    "TCP socket {}: connected to {}",
-                    self.handle,
-                    socket.remote_endpoint().unwrap(),
-                );
-                events.set(IoEvents::OUT, true);
-            }
-            state => {
-                *self.peer_endpoint.lock() = None;
-                self.pending_error
-                    .store(syscalls::Errno::ECONNREFUSED.into_raw(), Ordering::Release);
-                self.state.set(State::Closed); // connection failed
-                debug!(
-                    "TCP socket {}: connect failed in state {:?}",
-                    self.handle, state
-                );
-                events.set(IoEvents::OUT, true);
-                events.set(IoEvents::ERR, true);
-                events.set(IoEvents::HUP, true);
-            }
-        });
-        events
-    }
-
-    fn poll_stream(&self) -> IoEvents {
-        let mut events = IoEvents::empty();
-        self.with_smol_socket(|socket| {
-            events.set(
-                IoEvents::IN,
-                !self.rx_closed.load(Ordering::Acquire)
-                    && (!socket.may_recv() || socket.can_recv()),
-            );
-            events.set(IoEvents::OUT, !socket.may_send() || socket.can_send());
-        });
-        events
-    }
-
-    fn poll_listener(&self) -> IoEvents {
-        let mut events = IoEvents::empty();
-        let endpoint = self.bound_endpoint().unwrap();
-        let sockets = SOCKET_SET.inner.lock();
-        events.set(
-            IoEvents::IN,
-            LISTEN_TABLE.can_accept(endpoint, &sockets).unwrap(),
-        );
-        events
     }
 }
 
@@ -576,6 +474,16 @@ impl SocketOps for TcpSocket {
     fn start_connect(&self, remote_addr: SocketAddrEx) -> NetResult<ConnectStatus> {
         let remote_addr = remote_addr.into_ip()?;
         self.begin_connect(remote_addr)?;
+        // The protocol owner may have advanced while StateLock was Busy.
+        if self.with_smol_socket(|socket| {
+            !matches!(
+                socket.state(),
+                smol::State::SynSent | smol::State::SynReceived
+            )
+        }) {
+            self.poll_state
+                .notify(IoEvents::IN | IoEvents::OUT | IoEvents::ERR | IoEvents::HUP);
+        }
         request_poll();
         Ok(ConnectStatus::InProgress)
     }
@@ -612,6 +520,7 @@ impl SocketOps for TcpSocket {
                         backlog,
                         self.general.reuse_port(),
                         self.ip_options.clone(),
+                        self.poll_state.clone(),
                     )
                 })?;
                 *self.bound_endpoint.lock() = bound_endpoint;
@@ -622,6 +531,10 @@ impl SocketOps for TcpSocket {
                 debug!("listening on {}", bound_endpoint);
                 Ok(())
             })?;
+            // A child could have completed while the public state was Busy.
+            if self.poll_listener().contains(IoEvents::IN) {
+                self.poll_state.notify(IoEvents::IN);
+            }
         } else {
             // ignore simultaneous `listen`s.
         }
@@ -641,16 +554,7 @@ impl SocketOps for TcpSocket {
         request_poll();
         let accepted = {
             let mut sockets = SOCKET_SET.inner.lock();
-            let accepted = LISTEN_TABLE.accept(bound_endpoint, &mut sockets)?;
-            if matches!(LISTEN_TABLE.can_accept(bound_endpoint, &sockets), Ok(false)) {
-                // Preserve the empty interval for EPOLLET even when another
-                // connection arrives before the next poll. Holding SOCKET_SET
-                // prevents protocol progress between draining and publication.
-                // A concurrent unlisten must not turn an already accepted
-                // child's ownership into an error after it left the queue.
-                self.readiness_version.publish();
-            }
-            accepted
+            LISTEN_TABLE.accept(bound_endpoint, &mut sockets)?
         };
         Ok({
             debug!(
@@ -731,13 +635,6 @@ impl SocketOps for TcpSocket {
                         }
                         total += len;
                     }
-                    if receive_starts_next_edge(total, socket.recv_queue()) {
-                        // Linux EPOLLET treats data arriving after the receive
-                        // queue was drained as a new edge even if epoll did not
-                        // sample the empty interval. Preserve that epoch for
-                        // the polling POSIX epoll adapter.
-                        self.readiness_version.publish();
-                    }
                     Ok(total)
                 }
             } else if !socket.may_recv() {
@@ -809,9 +706,6 @@ impl SocketOps for TcpSocket {
         }
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
-            // rx_closed is visible before waking RDHUP/EOF waiters.
-            self.readiness_version.publish();
-            unsafe { self.poll_rx_closed.wake(IoEvents::RDHUP | IoEvents::IN) };
         }
 
         // A half-shutdown keeps the public socket connected. smoltcp's
@@ -850,7 +744,7 @@ impl SocketOps for TcpSocket {
         // listener
         if let Ok(guard) = self.state.lock(State::Listening) {
             guard.transit(State::Closed, || {
-                LISTEN_TABLE.unlisten(self.bound_endpoint()?);
+                LISTEN_TABLE.unlisten(self.bound_endpoint()?, &self.poll_state);
                 self.clear_tracked_egress_ip_tos();
                 self.unregister_bound_endpoint();
                 *self.bound_endpoint.lock() = empty_endpoint();
@@ -859,13 +753,24 @@ impl SocketOps for TcpSocket {
             })?;
         }
 
-        // ignore for other states
+        let mut events = IoEvents::empty();
+        if how.has_read() {
+            events |= IoEvents::IN | IoEvents::RDHUP;
+        }
+        if how.has_write() {
+            events |= IoEvents::OUT;
+        }
+        self.poll_state.notify_all(events);
         Ok(())
     }
 }
 
-impl Pollable for TcpSocket {
-    fn poll(&self) -> IoEvents {
+impl Readiness for TcpSocket {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.poll_state,
+            IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP | IoEvents::ERR,
+        );
         request_poll();
         let mut events = match self.state.get() {
             State::Connecting => self.poll_connect(),
@@ -873,110 +778,131 @@ impl Pollable for TcpSocket {
             State::Listening => self.poll_listener(),
             State::Busy => IoEvents::empty(),
         };
-        events.set(IoEvents::RDHUP, self.rx_closed.load(Ordering::Acquire));
+        if self.rx_closed.load(Ordering::Acquire) {
+            events |= IoEvents::IN | IoEvents::RDHUP;
+        }
+        if self.pending_error.load(Ordering::Acquire) != 0 {
+            events |= IoEvents::ERR | IoEvents::HUP;
+        }
         events
-    }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        self.register_poll_sources(events, |poll, interests| unsafe {
-            sink.register_shared(poll, interests)
-        });
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        self.register_poll_sources(events, |poll, interests| unsafe {
-            sink.register_exclusive(poll, interests)
-        });
     }
 }
 
 impl TcpSocket {
-    fn register_poll_sources(
-        &self,
-        events: IoEvents,
-        mut register: impl FnMut(&PollSet, IoEvents),
-    ) {
-        let mut accept_registration = None;
-        if self.state.get() == State::Listening && events.intersects(IoEvents::IN | IoEvents::RDHUP)
-        {
-            let port = self.bound_endpoint.lock().port;
-            if port != 0 {
-                let endpoint = *self.bound_endpoint.lock();
-                if let Some(accept_poll) = LISTEN_TABLE.accept_poll(endpoint) {
-                    // accept registration runs from task poll context after
-                    // releasing the listen-table lock.
-                    register(&accept_poll, IoEvents::IN);
-                    let accept_waker = LISTEN_TABLE.accept_waker(accept_poll.clone());
-                    accept_registration = Some((endpoint, accept_poll, accept_waker));
-                }
+    fn poll_connect(&self) -> IoEvents {
+        let mut events = IoEvents::empty();
+        self.with_smol_socket(|socket| match socket.state() {
+            smol::State::SynSent | smol::State::SynReceived => {
+                // wait for connection
             }
-        }
-        let recv_waker = if events.intersects(IoEvents::IN | IoEvents::RDHUP) {
-            // Socket registration runs from task poll context before taking the
-            // socket-set lock.
-            register(&self.poll_rx, IoEvents::IN | IoEvents::RDHUP);
-            Some(Waker::from(Arc::new(SocketDeferPollWake::new(
-                self.poll_rx.clone(),
-                IoEvents::IN | IoEvents::RDHUP,
-                self.readiness_version.clone(),
-            ))))
-        } else {
-            None
-        };
-        let send_waker = if events.contains(IoEvents::OUT) {
-            // Socket registration runs from task poll context before taking the
-            // socket-set lock.
-            register(&self.poll_tx, IoEvents::OUT);
-            Some(Waker::from(Arc::new(SocketDeferPollWake::new(
-                self.poll_tx.clone(),
-                IoEvents::OUT,
-                self.readiness_version.clone(),
-            ))))
-        } else {
-            None
-        };
-        if let Some((endpoint, accept_poll, accept_waker)) = accept_registration.as_ref() {
-            let mut sockets = SOCKET_SET.inner.lock();
-            LISTEN_TABLE.register_pending_accept_wakers(
-                *endpoint,
-                &mut sockets,
-                accept_poll,
-                accept_waker,
-            );
-        }
-        self.with_smol_socket(|socket| {
-            if let Some(waker) = recv_waker.as_ref() {
-                socket.register_recv_waker(waker);
+            smol::State::Established => {
+                self.pending_error.store(0, Ordering::Release);
+                self.state.set(State::Connected); // connected
+                *self.peer_endpoint.lock() = socket.remote_endpoint();
+                debug!(
+                    "TCP socket {}: connected to {}",
+                    self.handle,
+                    socket.remote_endpoint().unwrap(),
+                );
+                events.set(IoEvents::IN, socket.can_recv());
+                events.set(IoEvents::OUT, true);
             }
-            if let Some(waker) = send_waker.as_ref() {
-                socket.register_send_waker(waker);
+            state => {
+                *self.peer_endpoint.lock() = None;
+                self.pending_error
+                    .store(syscalls::Errno::ECONNREFUSED.into_raw(), Ordering::Release);
+                self.state.set(State::Closed); // connection failed
+                debug!(
+                    "TCP socket {}: connect failed in state {:?}",
+                    self.handle, state
+                );
+                events.set(IoEvents::OUT, true);
+                events.set(IoEvents::ERR, true);
+                events.set(IoEvents::HUP, true);
             }
         });
-        if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
-            register(&self.poll_rx, events);
-            self.general
-                .register_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
-                    self.poll_rx.clone(),
-                    events,
-                    self.readiness_version.clone(),
-                ))));
-        }
-        if events.contains(IoEvents::RDHUP) {
-            // Registration happens from the OS-owned socket wait context.
-            register(&self.poll_rx_closed, IoEvents::RDHUP | IoEvents::IN);
-        }
+        events
+    }
+
+    fn poll_listener(&self) -> IoEvents {
+        let mut events = IoEvents::empty();
+        let Ok(endpoint) = self.bound_endpoint() else {
+            return events;
+        };
+        let sockets = SOCKET_SET.inner.lock();
+        events.set(
+            IoEvents::IN,
+            LISTEN_TABLE.can_accept(endpoint, &sockets).unwrap_or(false),
+        );
+        events
+    }
+
+    /// Creates a new TCP socket that is already connected.
+    fn new_connected(accepted: AcceptedTcp) -> Self {
+        let general = Arc::new(GeneralOptions::new(1, 2, 6));
+        let ip_options = Arc::new(TcpIpOptions::new(accepted.ip_options, general.clone()));
+        let handle = accepted.handle;
+        let poll_state = Arc::new(Source::new());
+        let result = Self {
+            state: StateLock::new(State::Connected),
+            handle,
+            bound_endpoint: RawSpinLock::new_initialized(empty_endpoint()),
+            peer_endpoint: RawSpinLock::new_initialized(Some(accepted.remote_endpoint)),
+            tos_key: RawSpinLock::new_initialized(None),
+            registered_bound_endpoint: RawSpinLock::new_initialized(None),
+
+            general,
+            ip_options,
+            pending_error: AtomicI32::new(0),
+            keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
+            keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
+            keep_count: AtomicU32::new(TCP_KEEPCNT_DEFAULT),
+            user_timeout_millis: AtomicU32::new(TCP_USER_TIMEOUT_DEFAULT_MS),
+            rx_closed: AtomicBool::new(false),
+            binding: ProtocolBinding::new(
+                &mut SOCKET_SET.inner.lock(),
+                handle,
+                Protocol::Tcp,
+                &poll_state,
+            ),
+            poll_state,
+        };
+        let endpoint = IpListenEndpoint {
+            addr: Some(accepted.local_endpoint.addr),
+            port: accepted.local_endpoint.port,
+        };
+        *result.bound_endpoint.lock() = endpoint;
+        result.general.set_device_binding(
+            get_control()
+                .local_binding_for(&endpoint)
+                .unwrap_or_default(),
+        );
+        result
+    }
+
+    fn poll_stream(&self) -> IoEvents {
+        let mut events = IoEvents::empty();
+        self.with_smol_socket(|socket| {
+            events.set(
+                IoEvents::IN,
+                !self.rx_closed.load(Ordering::Acquire)
+                    && (!socket.may_recv() || socket.can_recv()),
+            );
+            events.set(IoEvents::OUT, !socket.may_send() || socket.can_send());
+            if self.state.get() != State::Idle {
+                events |= crate::readiness::tcp_terminal(socket.state());
+            }
+        });
+        events
     }
 }
 
 impl Drop for TcpSocket {
     fn drop(&mut self) {
+        self.binding.retire();
         let endpoint = *self.bound_endpoint.lock();
         if self.state.get() == State::Listening && endpoint.port != 0 {
-            LISTEN_TABLE.unlisten(endpoint);
+            LISTEN_TABLE.unlisten(endpoint, &self.poll_state);
         }
 
         let should_orphan = self.with_smol_socket(|socket| {

@@ -1,16 +1,22 @@
 //! `epoll` implementation.
 
 use alloc::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::BTreeMap,
     sync::{Arc, Weak},
+    vec::Vec,
 };
-use core::{ffi::c_int, time::Duration};
+use core::{ffi::c_int, mem::MaybeUninit, time::Duration};
 
 use ax_time::monotonic_time;
+use axpoll::{
+    IoEvents, Notify, Query, Readiness, Receipt, Role, Subscription,
+    mux::{ReadyQueue, WatchId},
+};
 
+use super::normal_events;
 use crate::{
     PosixError, PosixResult, ctypes,
-    imp::fd_ops::{FileLike, add_file_like, get_file_like},
+    imp::fd_ops::{FileDescriptor, FileLike, add_file_like, descriptor, get_file_like},
     sync::Mutex,
 };
 
@@ -24,269 +30,39 @@ const EPOLL_SUPPORTED_EVENTS: u32 = EPOLL_RETURN_EVENTS | EPOLL_BEHAVIOR_FLAGS;
 const EPOLL_CREATE1_SUPPORTED_FLAGS: u32 = ctypes::EPOLL_CLOEXEC;
 
 pub struct EpollInstance {
-    events: Mutex<BTreeMap<usize, WatchedEvent>>,
+    ready: Arc<ReadyQueue>,
+    watches: Mutex<Watches>,
+}
+
+// A duplicated descriptor shares the file but not its descriptor number.
+// The weak file reference prevents address reuse while a key exists.
+type Key = (c_int, usize);
+
+#[derive(Default)]
+struct Watches {
+    keys: BTreeMap<Key, WatchId>,
+    entries: BTreeMap<WatchId, WatchedEvent>,
 }
 
 struct WatchedEvent {
+    key: Key,
     file: Weak<dyn FileLike>,
-    event: ctypes::epoll_event,
-    last_readable: bool,
-    last_writable: bool,
-    last_read_version: u64,
-    last_write_version: u64,
-    disabled: bool,
+    event: StoredEvent,
+    _subscriptions: Vec<Subscription>,
+    _close: Subscription,
 }
 
-unsafe impl Send for ctypes::epoll_event {}
-unsafe impl Sync for ctypes::epoll_event {}
-
-impl WatchedEvent {
-    fn new(file: Arc<dyn FileLike>, event: ctypes::epoll_event) -> Self {
-        Self {
-            file: Arc::downgrade(&file),
-            event,
-            last_readable: false,
-            last_writable: false,
-            last_read_version: 0,
-            last_write_version: 0,
-            disabled: false,
-        }
-    }
-
-    fn update(&mut self, file: Arc<dyn FileLike>, event: ctypes::epoll_event) {
-        self.file = Arc::downgrade(&file);
-        self.event = event;
-        self.last_readable = false;
-        self.last_writable = false;
-        self.last_read_version = 0;
-        self.last_write_version = 0;
-        self.disabled = false;
-    }
-
-    fn is_closed(&self) -> bool {
-        self.file.strong_count() == 0
-    }
-
-    fn is_edge_triggered(&self) -> bool {
-        self.event.events & ctypes::EPOLLET != 0
-    }
-
-    fn is_oneshot(&self) -> bool {
-        self.event.events & ctypes::EPOLLONESHOT != 0
-    }
-
-    fn current_ready(&self) -> (u32, ax_io::PollState) {
-        let Some(file) = self.file.upgrade() else {
-            return (0, ax_io::PollState::default());
-        };
-        match file.poll() {
-            Ok(state) => {
-                let mut ready = 0;
-                let interest = self.event.events;
-                if state.readable {
-                    ready |= interest & EPOLL_READ_EVENTS;
-                }
-                if state.writable {
-                    ready |= interest & EPOLL_WRITE_EVENTS;
-                }
-                (ready, state)
-            }
-            Err(_) => (
-                ctypes::EPOLLERR,
-                ax_io::PollState {
-                    readable: false,
-                    writable: false,
-                    ..Default::default()
-                },
-            ),
-        }
-    }
-
-    fn deliverable_events(&self, ready: u32, state: ax_io::PollState) -> u32 {
-        if self.disabled {
-            return 0;
-        }
-        // Edge-triggered delivery tracks each event class independently.
-        //
-        // EPOLLIN is a read-readiness wake: driven by the file's read-readiness
-        // version (bumped on every read wake, e.g. each `eventfd` write, which
-        // the async waker path relies on) OR by a fresh false->true readability
-        // transition.
-        //
-        // EPOLLOUT mirrors it with the file's write-readiness version (bumped
-        // when writability changes, e.g. a pipe ring buffer going Full ->
-        // Normal) OR by a fresh false->true writability transition. The
-        // directions are independent: an `eventfd` write bumps only the read
-        // version, so it never spoofs a writable edge, and a single shared
-        // version gating both classes would re-fire EPOLLOUT on every write
-        // (see the review on the eventfd readiness PR).
-        //
-        // EPOLLERR / EPOLLHUP are always reported.
-        let events = if self.is_edge_triggered() {
-            let epollin_edge = state.readable
-                && (!self.last_readable || state.read_readiness_version != self.last_read_version);
-            let epollout_edge = state.writable
-                && (!self.last_writable
-                    || state.write_readiness_version != self.last_write_version);
-            let mut e = ready & EPOLL_ERROR_EVENTS;
-            if epollin_edge {
-                e |= ready & EPOLL_READ_EVENTS;
-            }
-            if epollout_edge {
-                e |= ready & EPOLL_WRITE_EVENTS;
-            }
-            e
-        } else {
-            ready
-        };
-        events & EPOLL_RETURN_EVENTS
-    }
+struct OnClose {
+    owner: Weak<EpollInstance>,
+    id: WatchId,
 }
 
-impl EpollInstance {
-    pub fn new(flags: usize) -> PosixResult<Self> {
-        validate_create1_flags(flags)?;
-        Ok(Self {
-            events: Mutex::new(BTreeMap::new()),
-        })
-    }
+struct StoredEvent(ctypes::epoll_event);
 
-    fn from_fd(fd: c_int) -> PosixResult<Arc<Self>> {
-        get_file_like(fd)?
-            .into_any()
-            .downcast::<EpollInstance>()
-            .map_err(|_| PosixError::EINVAL)
-    }
-
-    fn control(
-        &self,
-        op: c_int,
-        fd: c_int,
-        event: Option<&ctypes::epoll_event>,
-    ) -> PosixResult<usize> {
-        match op as u32 {
-            ctypes::EPOLL_CTL_ADD => {
-                let event = *event.ok_or(PosixError::EFAULT)?;
-                validate_event_flags(event.events)?;
-                let file = get_file_like(fd)?;
-                if is_epoll_file(&file) {
-                    return Err(PosixError::ELOOP);
-                }
-                let mut events = self.events.lock();
-                events.retain(|_, watch| !watch.is_closed());
-                if let Entry::Vacant(e) = events.entry(fd as usize) {
-                    e.insert(WatchedEvent::new(file, event));
-                } else {
-                    return Err(PosixError::EEXIST);
-                }
-            }
-            ctypes::EPOLL_CTL_MOD => {
-                let event = *event.ok_or(PosixError::EFAULT)?;
-                validate_event_flags(event.events)?;
-                let file = get_file_like(fd)?;
-                if is_epoll_file(&file) {
-                    return Err(PosixError::ELOOP);
-                }
-                let mut events = self.events.lock();
-                events.retain(|_, watch| !watch.is_closed());
-                if let Entry::Occupied(mut ocp) = events.entry(fd as usize) {
-                    ocp.get_mut().update(file, event);
-                } else {
-                    return Err(PosixError::ENOENT);
-                }
-            }
-            ctypes::EPOLL_CTL_DEL => {
-                let mut events = self.events.lock();
-                if let Entry::Occupied(ocp) = events.entry(fd as usize) {
-                    ocp.remove_entry();
-                } else {
-                    return Err(PosixError::ENOENT);
-                }
-            }
-            _ => {
-                return Err(PosixError::EINVAL);
-            }
-        }
-        Ok(0)
-    }
-
-    fn poll_all(&self, events: &mut [ctypes::epoll_event]) -> PosixResult<usize> {
-        let mut ready_list = self.events.lock();
-        ready_list.retain(|_, watch| !watch.is_closed());
-        let mut events_num = 0;
-
-        for watch in ready_list.values_mut() {
-            if events_num == events.len() {
-                break;
-            }
-
-            let (ready, state) = watch.current_ready();
-            let deliverable = watch.deliverable_events(ready, state);
-            watch.last_read_version = state.read_readiness_version;
-            watch.last_write_version = state.write_readiness_version;
-            watch.last_readable = state.readable;
-            watch.last_writable = state.writable;
-            if deliverable == 0 {
-                continue;
-            }
-
-            events[events_num].events = deliverable;
-            events[events_num].data = watch.event.data;
-            events_num += 1;
-
-            if watch.is_oneshot() {
-                watch.disabled = true;
-            }
-        }
-        Ok(events_num)
-    }
-
-    fn has_ready_events(&self) -> bool {
-        let mut ready_list = self.events.lock();
-        ready_list.retain(|_, watch| !watch.is_closed());
-        ready_list.values().any(|watch| {
-            let (ready, state) = watch.current_ready();
-            watch.deliverable_events(ready, state) != 0
-        })
-    }
-}
-
-impl FileLike for EpollInstance {
-    fn read(&self, _buf: &mut [u8]) -> PosixResult<usize> {
-        Err(PosixError::EINVAL)
-    }
-
-    fn write(&self, _buf: &[u8]) -> PosixResult<usize> {
-        Err(PosixError::EINVAL)
-    }
-
-    fn stat(&self) -> PosixResult<ctypes::stat> {
-        let st_mode = 0o600u32; // rw-------
-        Ok(ctypes::stat {
-            st_ino: 1,
-            st_nlink: 1,
-            st_mode,
-            ..Default::default()
-        })
-    }
-
-    fn into_any(self: Arc<Self>) -> alloc::sync::Arc<dyn core::any::Any + Send + Sync> {
-        self
-    }
-
-    fn poll(&self) -> PosixResult<ax_io::PollState> {
-        Ok(ax_io::PollState {
-            readable: self.has_ready_events(),
-            writable: false,
-            read_readiness_version: 0,
-            write_readiness_version: 0,
-        })
-    }
-
-    fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {
-        Ok(())
-    }
-}
+// SAFETY: Only the private watch table transfers the opaque data union. It
+// copies the original union back to the caller without interpreting a pointer
+// or reading uninitialized high bytes of a narrower member.
+unsafe impl Send for StoredEvent {}
 
 /// Creates a new epoll instance with creation flags.
 pub fn sys_epoll_create1(flags: c_int) -> c_int {
@@ -354,41 +130,246 @@ pub unsafe fn sys_epoll_wait(
         if events.is_null() {
             return Err(PosixError::EFAULT);
         }
-        let events = unsafe { core::slice::from_raw_parts_mut(events, maxevents as usize) };
+        // SAFETY: the caller provides writable storage, not initialized events.
+        let events = unsafe {
+            core::slice::from_raw_parts_mut(events.cast::<MaybeUninit<_>>(), maxevents as usize)
+        };
         let deadline = (!timeout.is_negative())
             .then(|| monotonic_time() + Duration::from_millis(timeout as u64));
         let epoll_instance = EpollInstance::from_fd(epfd)?;
-        loop {
-            #[cfg(feature = "net")]
-            ax_net::request_poll();
-            let events_num = epoll_instance.poll_all(events)?;
-            if events_num > 0 {
-                return Ok(events_num as c_int);
-            }
-
-            if deadline.is_some_and(|ddl| monotonic_time() >= ddl) {
-                debug!("    timeout!");
-                return Ok(0);
-            }
-            crate::sys_sched_yield();
-        }
+        crate::imp::wait::candidates(&epoll_instance.ready, deadline, || {
+            epoll_instance.scan(Some(events))
+        })
     })
 }
 
-fn validate_create1_flags(flags: usize) -> PosixResult {
-    if (flags as u32) & !EPOLL_CREATE1_SUPPORTED_FLAGS != 0 {
-        return Err(PosixError::EINVAL);
+impl EpollInstance {
+    fn new(flags: usize) -> PosixResult<Self> {
+        if flags as u32 & !EPOLL_CREATE1_SUPPORTED_FLAGS != 0 {
+            return Err(PosixError::EINVAL);
+        }
+        Ok(Self {
+            ready: ReadyQueue::new(),
+            watches: Mutex::new(Watches::default()),
+        })
     }
-    Ok(())
+
+    fn from_fd(fd: c_int) -> PosixResult<Arc<Self>> {
+        get_file_like(fd)?
+            .into_any()
+            .downcast::<Self>()
+            .map_err(|_| PosixError::EINVAL)
+    }
+
+    fn control(
+        self: &Arc<Self>,
+        op: c_int,
+        fd: c_int,
+        event: Option<&ctypes::epoll_event>,
+    ) -> PosixResult<usize> {
+        let op = op as u32;
+        if !matches!(
+            op,
+            ctypes::EPOLL_CTL_ADD | ctypes::EPOLL_CTL_MOD | ctypes::EPOLL_CTL_DEL
+        ) {
+            return Err(PosixError::EINVAL);
+        }
+        let entry = descriptor(fd)?;
+        let key = (fd, Arc::as_ptr(&entry.file) as *const () as usize);
+        if op == ctypes::EPOLL_CTL_DEL {
+            let mut watches = self.watches.lock();
+            let id = *watches.keys.get(&key).ok_or(PosixError::ENOENT)?;
+            let removed = self.unlink(&mut watches, id);
+            drop(watches);
+            drop(removed);
+            return Ok(0);
+        }
+        let event = *event.ok_or(PosixError::EFAULT)?;
+        if event.events & !EPOLL_SUPPORTED_EVENTS != 0 {
+            return Err(PosixError::EINVAL);
+        }
+        // Nested instances remain unsupported by the ArceOS ABI.
+        if entry.file.clone().into_any().is::<Self>() {
+            return Err(PosixError::ELOOP);
+        }
+
+        let mask = normal_events(event_mask(event.events));
+        let edge = event.events & ctypes::EPOLLET != 0;
+        let oneshot = event.events & ctypes::EPOLLONESHOT != 0;
+        let mut subscriptions = Vec::new();
+        let mut watches = self.watches.lock();
+        let (id, ready) = if op == ctypes::EPOLL_CTL_ADD {
+            if watches.keys.contains_key(&key) {
+                return Err(PosixError::EEXIST);
+            }
+            let id = self
+                .ready
+                .insert(mask, edge, oneshot)
+                .map_err(|_| syscalls::Errno::ENOMEM)?;
+            let armed = self.arm(&entry, id, &mut subscriptions, mask);
+            let Ok((ready, close)) = armed else {
+                self.ready.remove(id);
+                return Err(syscalls::Errno::ENOMEM.into());
+            };
+            watches.keys.insert(key, id);
+            watches.entries.insert(
+                id,
+                WatchedEvent {
+                    key,
+                    file: Arc::downgrade(&entry.file),
+                    event: StoredEvent(event),
+                    _subscriptions: subscriptions,
+                    _close: close,
+                },
+            );
+            (id, ready)
+        } else {
+            let id = *watches.keys.get(&key).ok_or(PosixError::ENOENT)?;
+            let ready = self
+                .ready
+                .modify(id, mask, edge, oneshot, || {
+                    let mut query = Query::probe(mask);
+                    let ready = entry.file.poll_ready(&mut query);
+                    query.finish().map(|()| ready)
+                })
+                .map_err(|_| syscalls::Errno::ENOMEM)?;
+            watches.entries.get_mut(&id).unwrap().event = StoredEvent(event);
+            (id, ready)
+        };
+        // Publish this snapshot under the same control lock as its mask.
+        // A concurrent MOD cannot consume it, and wakeups run after unlock.
+        self.ready.activate_with(id, ready, || drop(watches));
+        Ok(0)
+    }
+
+    fn unlink(&self, watches: &mut Watches, id: WatchId) -> Option<WatchedEvent> {
+        let removed = watches.entries.remove(&id)?;
+        watches.keys.remove(&removed.key);
+        self.ready.remove(id);
+        Some(removed)
+    }
 }
 
-fn validate_event_flags(events: u32) -> PosixResult {
-    if events & !EPOLL_SUPPORTED_EVENTS != 0 {
-        return Err(PosixError::EINVAL);
-    }
-    Ok(())
+fn event_mask(events: u32) -> IoEvents {
+    IoEvents::from_bits_truncate(events & EPOLL_RETURN_EVENTS) | IoEvents::ALWAYS_POLL
 }
 
-fn is_epoll_file(file: &Arc<dyn FileLike>) -> bool {
-    file.clone().into_any().downcast::<EpollInstance>().is_ok()
+impl EpollInstance {
+    fn arm(
+        self: &Arc<Self>,
+        entry: &FileDescriptor,
+        id: WatchId,
+        subscriptions: &mut Vec<Subscription>,
+        mask: IoEvents,
+    ) -> Result<(IoEvents, Subscription), axpoll::ArmError> {
+        let mut q = Query::observe(
+            mask,
+            Role::Shared,
+            true,
+            self.ready.target(id),
+            subscriptions,
+        );
+        let ready = entry.file.poll_ready(&mut q);
+        q.finish()?;
+        let close = entry.close.0.subscribe(
+            IoEvents::HUP,
+            Role::Shared,
+            Arc::new(OnClose {
+                owner: Arc::downgrade(self),
+                id,
+            }),
+        )?;
+        Ok((ready, close))
+    }
+
+    fn scan(&self, mut output: Option<&mut [MaybeUninit<ctypes::epoll_event>]>) -> usize {
+        let mut held = Vec::new();
+        let watches = self.watches.lock();
+        let mut count = 0;
+        for _ in 0..self.ready.len() {
+            let Some(delivery) = self.ready.claim() else {
+                break;
+            };
+            let watch = &watches.entries[&delivery.id()];
+            let Some(file) = watch.file.upgrade() else {
+                delivery.discard();
+                continue;
+            };
+            let mask = event_mask(watch.event.0.events);
+            let ready =
+                normal_events(file.poll_ready(&mut Query::probe(normal_events(mask)))) & mask;
+            // File destruction may signal other endpoints. Defer it until unlock.
+            held.push(file);
+            if ready.is_empty() {
+                delivery.discard();
+                continue;
+            }
+            let Some(events) = output.as_deref_mut() else {
+                // Non-consuming probes restore the guard at the head.
+                count = 1;
+                break;
+            };
+            events[count].write(ctypes::epoll_event {
+                events: ready.bits(),
+                data: watch.event.0.data,
+            });
+            delivery.commit();
+            count += 1;
+            if count == events.len() {
+                break;
+            }
+        }
+        drop(watches);
+        drop(held);
+        count
+    }
+}
+
+impl Notify for OnClose {
+    fn notify(&self, _: IoEvents, _: bool) -> Receipt {
+        if let Some(owner) = self.owner.upgrade() {
+            let removed = owner.unlink(&mut owner.watches.lock(), self.id);
+            drop(removed);
+        }
+        Receipt::Stale
+    }
+}
+
+impl Readiness for EpollInstance {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.ready.watch(q);
+        if self.scan(None) > 0 {
+            IoEvents::IN | IoEvents::RDNORM
+        } else {
+            IoEvents::empty()
+        }
+    }
+}
+
+impl FileLike for EpollInstance {
+    fn read(&self, _buf: &mut [u8]) -> PosixResult<usize> {
+        Err(PosixError::EINVAL)
+    }
+
+    fn write(&self, _buf: &[u8]) -> PosixResult<usize> {
+        Err(PosixError::EINVAL)
+    }
+
+    fn stat(&self) -> PosixResult<ctypes::stat> {
+        let st_mode = 0o600u32; // rw-------
+        Ok(ctypes::stat {
+            st_ino: 1,
+            st_nlink: 1,
+            st_mode,
+            ..Default::default()
+        })
+    }
+
+    fn into_any(self: Arc<Self>) -> alloc::sync::Arc<dyn core::any::Any + Send + Sync> {
+        self
+    }
+
+    fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {
+        Ok(())
+    }
 }

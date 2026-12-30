@@ -4,8 +4,7 @@ use alloc::{collections::VecDeque, string::ToString, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use ax_lazyinit::LazyLock;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 
 use self::backend::{UsbSerialPortInfo, find_usb_serial_port};
 use super::{
@@ -58,8 +57,8 @@ struct UsbSerialBackendState {
     rx_queue: RawSpinLock<VecDeque<u8>>,
     tx_queue: RawSpinLock<VecDeque<u8>>,
     dropped_rx: AtomicUsize,
-    input_source: Arc<PollSet>,
-    output_source: Arc<PollSet>,
+    input_source: Arc<Source>,
+    output_source: Arc<Source>,
     output_lock: Mutex<()>,
 }
 
@@ -95,8 +94,8 @@ fn new_usb_serial_tty(index: usize) -> Arc<UsbSerialTtyDriver> {
         rx_queue: RawSpinLock::new(VecDeque::new()),
         tx_queue: RawSpinLock::new(VecDeque::new()),
         dropped_rx: AtomicUsize::new(0),
-        input_source: Arc::new(PollSet::new()),
-        output_source: Arc::new(PollSet::new()),
+        input_source: Arc::new(Source::new()),
+        output_source: Arc::new(Source::new()),
         output_lock: Mutex::new(()),
     });
 
@@ -190,19 +189,33 @@ impl UsbSerialBackendState {
             return Ok(0);
         }
         self.ensure_started()?;
-        let _guard = self.output_lock.lock();
-        // write() and try_write() share tx_queue so terminal echo bytes and
-        // application output leave through one ordered stream.
-        let mut queued = 0;
-        while queued < buf.len() {
-            let accepted = self.push_tx_bytes(&buf[queued..]);
-            queued += accepted;
-            if queued < buf.len() {
-                self.drain_tx_queue_locked()?;
+        self.with_output(|| {
+            // write() and try_write() share tx_queue so terminal echo bytes and
+            // application output leave through one ordered stream.
+            let mut queued = 0;
+            while queued < buf.len() {
+                let accepted = self.push_tx_bytes(&buf[queued..]);
+                queued += accepted;
+                if queued < buf.len() {
+                    self.drain_tx_queue_locked()?;
+                }
             }
+            self.drain_tx_queue_locked()?;
+            Ok(queued)
+        })
+    }
+
+    fn with_output<T>(&self, operation: impl FnOnce() -> StarryResult<T>) -> StarryResult<T> {
+        let result = {
+            let _guard = self.output_lock.lock();
+            operation()
+        };
+        // The echo worker must be able to acquire output_lock on wakeup.
+        self.output_source.notify(IoEvents::OUT);
+        if result.is_err() {
+            self.input_source.notify(IoEvents::IN);
         }
-        self.drain_tx_queue_locked()?;
-        Ok(queued)
+        result
     }
 
     fn try_queue_bytes(self: &Arc<Self>, buf: &[u8]) -> usize {
@@ -250,14 +263,12 @@ impl UsbSerialBackendState {
 
     fn clear_tx_queue(&self) {
         self.tx_queue.lock_irqsave().clear();
-        unsafe { self.output_source.wake(IoEvents::OUT) };
     }
 
     fn drain_tx_queue_locked(self: &Arc<Self>) -> StarryResult<()> {
         loop {
             let chunk = self.pop_tx_chunk();
             if chunk.is_empty() {
-                unsafe { self.output_source.wake(IoEvents::OUT) };
                 return Ok(());
             }
 
@@ -287,7 +298,6 @@ impl UsbSerialBackendState {
 
                 offset += actual.min(chunk.len() - offset);
             }
-            unsafe { self.output_source.wake(IoEvents::OUT) };
         }
     }
 
@@ -323,7 +333,7 @@ impl UsbSerialBackendState {
                 warn!("usb-serial: ttyUSB{} RX queue full", self.index);
             }
         }
-        unsafe { self.input_source.wake(IoEvents::IN) };
+        self.input_source.notify(IoEvents::IN);
     }
 
     fn request_session_teardown(&self, failed_session: Option<&Arc<UsbSerialSession>>) {
@@ -340,7 +350,6 @@ impl UsbSerialBackendState {
             self.session_closing.store(true, Ordering::Release);
             self.started.store(false, Ordering::Release);
             self.clear_tx_queue();
-            unsafe { self.input_source.wake(IoEvents::IN) };
             // Do not cancel an in-flight RX transfer from here. The kmod xHCI
             // backend does not yet provide a Stop Endpoint based cancellation
             // path, so teardown is deferred until the RX worker observes a real
@@ -367,7 +376,6 @@ impl UsbSerialBackendState {
             self.started.store(false, Ordering::Release);
             self.rx_queue.lock_irqsave().clear();
             self.clear_tx_queue();
-            unsafe { self.input_source.wake(IoEvents::IN) };
         }
         self.rx_worker_started.store(false, Ordering::Release);
         self.session_closing.store(false, Ordering::Release);
@@ -433,6 +441,8 @@ impl UsbSerialBackendState {
                         }
                     }
                 }
+                backend.input_source.notify(IoEvents::IN);
+                backend.output_source.notify(IoEvents::OUT);
             })
             .expect("failed to spawn kernel thread");
     }
@@ -450,10 +460,7 @@ impl UsbSerialBackendState {
         crate::task::kernel_thread_builder("usb-serial-tx".to_string())
             .spawn(move || {
                 loop {
-                    let result = {
-                        let _guard = backend.output_lock.lock();
-                        backend.drain_tx_queue_locked()
-                    };
+                    let result = backend.with_output(|| backend.drain_tx_queue_locked());
                     if let Err(err) = result {
                         warn!(
                             "usb-serial: ttyUSB{} TX worker stopped: {err:?}",
@@ -516,9 +523,10 @@ impl TtyWrite for UsbSerialWriter {
     }
 
     fn discard_output(&self) -> StarryResult<()> {
-        let _guard = self.backend.output_lock.lock();
-        self.backend.clear_tx_queue();
-        Ok(())
+        self.backend.with_output(|| {
+            self.backend.clear_tx_queue();
+            Ok(())
+        })
     }
 
     fn termios_changed(&self, old: &Termios2, new: &Termios2) -> StarryResult<()> {
@@ -539,13 +547,14 @@ impl TtyWrite for UsbSerialWriter {
         publish: &mut dyn FnMut(),
     ) -> StarryResult<()> {
         self.backend.ensure_started()?;
-        let _guard = self.backend.output_lock.lock();
-        if drain {
-            self.backend.drain_tx_queue_locked()?;
-        }
-        self.termios_changed(old, new)?;
-        publish();
-        Ok(())
+        self.backend.with_output(|| {
+            if drain {
+                self.backend.drain_tx_queue_locked()?;
+            }
+            self.termios_changed(old, new)?;
+            publish();
+            Ok(())
+        })
     }
 }
 

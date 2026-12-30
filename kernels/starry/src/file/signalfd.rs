@@ -4,8 +4,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness};
 use zerocopy::{Immutable, IntoBytes};
 
 use crate::{
@@ -83,7 +82,7 @@ pub struct Signalfd {
     // is enough for now. Revisit this when a lockdep-aware project RwLock exists.
     mask: RawSpinLock<SignalSet>,
     non_blocking: AtomicBool,
-    poll_rx: PollSet,
+    epoll_links: crate::file::EpollLinks,
 }
 
 impl Signalfd {
@@ -91,7 +90,7 @@ impl Signalfd {
         Arc::new(Self {
             mask: RawSpinLock::new(mask),
             non_blocking: AtomicBool::new(false),
-            poll_rx: PollSet::new(),
+            epoll_links: crate::file::EpollLinks::new(),
         })
     }
 
@@ -100,7 +99,11 @@ impl Signalfd {
             *self.mask.lock_irqsave() = mask;
         }
         // The signal mask update is visible before waking readers.
-        unsafe { self.poll_rx.wake(IoEvents::IN) };
+        current_user_task()
+            .as_thread()
+            .proc_data
+            .signalfd_event
+            .notify(IoEvents::IN);
     }
 
     fn mask(&self) -> SignalSet {
@@ -126,6 +129,10 @@ impl Signalfd {
 }
 
 impl FileLike for Signalfd {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn open_flags(&self) -> u32 {
         linux_raw_sys::general::O_RDWR
     }
@@ -171,12 +178,6 @@ impl FileLike for Signalfd {
                         sig_info = next_sig_info;
                     }
 
-                    // Wake up other waiters if there are more signals pending
-                    if self.has_pending_signals() {
-                        // Remaining pending signals are visible before re-wake.
-                        unsafe { self.poll_rx.wake(IoEvents::IN) };
-                    }
-
                     Ok(written)
                 } else {
                     Err(crate::StarryError::WouldBlock)
@@ -206,46 +207,16 @@ impl FileLike for Signalfd {
     }
 }
 
-impl Pollable for Signalfd {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Signalfd {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        // ADD observes the caller's sighand. A later probe uses the probing
+        // thread's pending queues without moving the original subscription.
+        if q.is_registering() {
+            let task = current_user_task();
+            q.watch(&task.as_thread().proc_data.signalfd_event, IoEvents::IN);
+        }
         let mut events = IoEvents::empty();
         events.set(IoEvents::IN, self.has_pending_signals());
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            // The private poll set covers mask updates and additional queued
-            // signals. New signal delivery wakes the current thread's shared
-            // signalfd poll set, so an already-blocked epoll waiter must be
-            // registered with both sources.
-            unsafe {
-                sink.register_shared(&self.poll_rx, IoEvents::IN);
-                sink.register_shared(
-                    current_user_task().as_thread().signalfd_poll_source(),
-                    IoEvents::IN,
-                );
-            }
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe {
-                sink.register_exclusive(&self.poll_rx, IoEvents::IN);
-                sink.register_exclusive(
-                    current_user_task().as_thread().signalfd_poll_source(),
-                    IoEvents::IN,
-                );
-            }
-        }
     }
 }

@@ -9,7 +9,7 @@ ax-media = { workspace = true }
 crab-usb = { workspace = true }
 uvc-if = { workspace = true }
 ax-sync = { workspace = true, features = ["mutex"] }
-axpoll-set = { workspace = true }
+axpoll = { workspace = true }
 log = { workspace = true }
 anyhow = { workspace = true }
 bitflags = { workspace = true }

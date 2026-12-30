@@ -9,7 +9,7 @@
 //!
 //! 1. **SERVICE** (`Mutex<Service>`)
 //!    - Outermost, protects entire protocol stack
-//!    - Held during `Service::poll()` and waker registration
+//!    - Held during `Service::poll()`
 //!
 //! 2. **SOCKET_SET.inner** (`Mutex<SocketSet>`)
 //!    - smoltcp socket set (all TCP/UDP/raw/DNS sockets)
@@ -60,7 +60,6 @@ use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     net::Ipv4Addr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
-    task::Waker,
     time::Duration,
 };
 
@@ -1427,10 +1426,6 @@ impl Service {
 
     pub fn net_dev_stats(&self) -> Vec<NetDevStats> {
         self.router.net_dev_stats()
-    }
-
-    pub fn register_waker(&mut self, binding: DeviceBinding, waker: &Waker) {
-        self.router.register_waker(binding, waker);
     }
 }
 

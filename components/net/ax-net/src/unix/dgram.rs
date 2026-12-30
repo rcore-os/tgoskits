@@ -14,7 +14,7 @@
 //!
 //! # Readiness
 //!
-//! Bound sockets and socketpairs both carry a `PollSet`. Senders wake the
+//! Bound sockets and socketpairs both carry a `Source`. Senders wake the
 //! receiver after enqueueing a packet; poll registration never touches the
 //! global smoltcp socket set.
 
@@ -28,8 +28,7 @@ use async_channel::TryRecvError;
 use ax_io::{Read, Write};
 use ax_sync::{RawSpinLock, RawSpinRwLock};
 use ax_time::wall_time;
-use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 
 use crate::{
     CMsgData, NetError, NetResult, RecvFlags, RecvOptions, SendOptions, SocketAddrEx, SocketCmsg,
@@ -51,13 +50,13 @@ struct Packet {
 }
 
 /// Receiver plus its poll set: the half a socket reads incoming packets from.
-type PacketRx = (async_channel::Receiver<Packet>, Arc<PollSet>);
+type PacketRx = (async_channel::Receiver<Packet>, Arc<Source>);
 
 struct Channel {
     /// Sender side of the peer's datagram queue.
     data_tx: async_channel::Sender<Packet>,
     /// Poll set woken when data is queued.
-    poll_update: Arc<PollSet>,
+    poll_update: Arc<Source>,
     /// Target receiver's `SO_TIMESTAMP` state.
     receive_timestamp: Arc<AtomicBool>,
     /// Target receiver's `SO_PASSCRED` state.
@@ -68,7 +67,7 @@ pub struct Bind {
     /// Sender published in the Unix namespace for this bound address.
     data_tx: async_channel::Sender<Packet>,
     /// Poll set associated with the receiver bound at this address.
-    poll_update: Arc<PollSet>,
+    poll_update: Arc<Source>,
     /// Bound receiver's `SO_TIMESTAMP` state.
     receive_timestamp: Arc<AtomicBool>,
     /// Bound receiver's `SO_PASSCRED` state.
@@ -110,66 +109,15 @@ struct SeqConnRequest {
 /// `unix_seqpacket_ops` reuses `unix_stream_connect` / `unix_accept`.
 pub struct SeqBind {
     conn_tx: async_channel::Sender<SeqConnRequest>,
-    poll_new_conn: Arc<PollSet>,
+    poll_new_conn: Arc<Source>,
     listening: Arc<AtomicBool>,
     /// Passcred state inherited by accepted transports.
     receive_credentials: Arc<AtomicBool>,
 }
-impl SeqBind {
-    /// Establish a connection: build a packet channel pair, hand the
-    /// server side to the listener, and return the client side.
-    fn connect(
-        &self,
-        addr: UnixSocketAddr,
-        credentials: UnixCredentials,
-        client_receive_timestamp: Arc<AtomicBool>,
-        client_receive_credentials: Arc<AtomicBool>,
-    ) -> NetResult<(PacketRx, Channel, Arc<PollSet>)> {
-        if !self.listening.load(Ordering::Acquire) {
-            return Err(NetError::ConnectionRefused);
-        }
-        let (tx1, rx1) = async_channel::unbounded();
-        let (tx2, rx2) = async_channel::unbounded();
-        let poll1 = Arc::new(PollSet::new());
-        let poll2 = Arc::new(PollSet::new());
-        let server_receive_timestamp = Arc::new(AtomicBool::new(false));
-        let server_receive_credentials = Arc::new(AtomicBool::new(
-            self.receive_credentials.load(Ordering::Acquire),
-        ));
-        self.conn_tx
-            .try_send(SeqConnRequest {
-                data_rx: (rx2, poll2.clone()),
-                connected: Channel {
-                    data_tx: tx1,
-                    poll_update: poll1.clone(),
-                    receive_timestamp: client_receive_timestamp,
-                    receive_credentials: client_receive_credentials,
-                },
-                addr,
-                credentials,
-                receive_timestamp: server_receive_timestamp.clone(),
-                receive_credentials: server_receive_credentials.clone(),
-            })
-            .map_err(|_| NetError::ConnectionRefused)?;
-        // The caller wakes accept waiters after publishing the client endpoint
-        // and releasing namespace, bind-slot, and transport locks.
-        Ok((
-            (rx1, poll1),
-            Channel {
-                data_tx: tx2,
-                poll_update: poll2,
-                receive_timestamp: server_receive_timestamp,
-                receive_credentials: server_receive_credentials,
-            },
-            self.poll_new_conn.clone(),
-        ))
-    }
-}
-
 /// Datagram transport for Unix domain sockets.
 pub struct DgramTransport {
     /// Receiver installed when the socket is bound or paired.
-    data_rx: RawSpinLock<Option<(async_channel::Receiver<Packet>, Arc<PollSet>)>>,
+    data_rx: RawSpinLock<Option<(async_channel::Receiver<Packet>, Arc<Source>)>>,
     /// Direct peer channel for connected datagram sockets.
     connected: RawSpinRwLock<Option<Channel>>,
     /// Address reported as sender on outgoing datagrams.
@@ -184,11 +132,11 @@ pub struct DgramTransport {
     /// accept/connect) unlike connectionless `SOCK_DGRAM`.
     is_seqpacket: bool,
     /// Connection-request queue installed by a seqpacket listener's bind.
-    conn_rx: RawSpinLock<Option<(async_channel::Receiver<SeqConnRequest>, Arc<PollSet>)>>,
+    conn_rx: RawSpinLock<Option<(async_channel::Receiver<SeqConnRequest>, Arc<Source>)>>,
     /// True after a bound seqpacket socket enters listening state.
     listening: Arc<AtomicBool>,
     /// Poll set for local state changes.
-    poll_state: Arc<PollSet>,
+    poll_state: Arc<Source>,
     /// Shared socket options.
     general: GeneralOptions,
     /// Per-receiver `SO_TIMESTAMP` state shared with channels targeting this
@@ -212,7 +160,7 @@ impl DgramTransport {
 
     pub(super) fn wake_connected(&self) {
         // Connected peer state is published before waking local pollers.
-        unsafe { self.poll_state.wake(IoEvents::IN | IoEvents::OUT) };
+        self.poll_state.notify(IoEvents::IN | IoEvents::OUT);
     }
 
     /// Create a new unconnected `SOCK_SEQPACKET` transport.
@@ -241,30 +189,6 @@ impl DgramTransport {
         }
     }
 
-    fn new_connected(
-        data_rx: (async_channel::Receiver<Packet>, Arc<PollSet>),
-        connected: Channel,
-        credentials: UnixCredentials,
-        socket_type: i32,
-        receive_timestamp: Arc<AtomicBool>,
-        receive_credentials: Arc<AtomicBool>,
-    ) -> Self {
-        DgramTransport {
-            data_rx: RawSpinLock::new_initialized(Some(data_rx)),
-            connected: RawSpinRwLock::new_initialized(Some(connected)),
-            local_addr: RawSpinRwLock::new_initialized(UnixSocketAddr::Unnamed),
-            peeked: RawSpinLock::new_initialized(None),
-            is_seqpacket: socket_type == 5,
-            conn_rx: RawSpinLock::new_initialized(None),
-            listening: Arc::new(AtomicBool::new(false)),
-            poll_state: Arc::default(),
-            general: GeneralOptions::new(socket_type, 1, 0),
-            receive_timestamp,
-            receive_credentials,
-            credentials,
-        }
-    }
-
     /// Create a connected pair of `SOCK_DGRAM` transports.
     pub fn new_pair(credentials: impl Into<UnixCredentials>) -> (Self, Self) {
         Self::new_pair_typed(credentials.into(), 2) // SOCK_DGRAM
@@ -278,8 +202,8 @@ impl DgramTransport {
     fn new_pair_typed(credentials: UnixCredentials, socket_type: i32) -> (Self, Self) {
         let (tx1, rx1) = async_channel::unbounded();
         let (tx2, rx2) = async_channel::unbounded();
-        let poll1 = Arc::new(PollSet::new());
-        let poll2 = Arc::new(PollSet::new());
+        let poll1 = Arc::new(Source::new());
+        let poll2 = Arc::new(Source::new());
         let timestamp1 = Arc::new(AtomicBool::new(false));
         let timestamp2 = Arc::new(AtomicBool::new(false));
         let credentials1 = Arc::new(AtomicBool::new(false));
@@ -311,6 +235,32 @@ impl DgramTransport {
             credentials2,
         );
         (transport1, transport2)
+    }
+}
+
+impl DgramTransport {
+    fn new_connected(
+        data_rx: (async_channel::Receiver<Packet>, Arc<Source>),
+        connected: Channel,
+        credentials: UnixCredentials,
+        socket_type: i32,
+        receive_timestamp: Arc<AtomicBool>,
+        receive_credentials: Arc<AtomicBool>,
+    ) -> Self {
+        DgramTransport {
+            poll_state: data_rx.1.clone(),
+            data_rx: RawSpinLock::new_initialized(Some(data_rx)),
+            connected: RawSpinRwLock::new_initialized(Some(connected)),
+            local_addr: RawSpinRwLock::new_initialized(UnixSocketAddr::Unnamed),
+            peeked: RawSpinLock::new_initialized(None),
+            is_seqpacket: socket_type == 5,
+            conn_rx: RawSpinLock::new_initialized(None),
+            listening: Arc::new(AtomicBool::new(false)),
+            general: GeneralOptions::new(socket_type, 1, 0),
+            receive_timestamp,
+            receive_credentials,
+            credentials,
+        }
     }
 }
 
@@ -372,7 +322,7 @@ impl TransportOps for DgramTransport {
                 return Err(NetError::InvalidInput);
             }
             let (tx, rx) = async_channel::unbounded();
-            let poll = Arc::new(PollSet::new());
+            let poll = self.poll_state.clone();
             *slot = Some(SeqBind {
                 conn_tx: tx,
                 poll_new_conn: poll.clone(),
@@ -383,7 +333,6 @@ impl TransportOps for DgramTransport {
             self.local_addr.write().clone_from(local_addr);
             drop(guard);
             drop(slot);
-            unsafe { self.poll_state.wake(IoEvents::IN | IoEvents::OUT) };
             return Ok(());
         }
         let mut slot = slot.dgram.lock();
@@ -395,7 +344,7 @@ impl TransportOps for DgramTransport {
             return Err(NetError::InvalidInput);
         }
         let (tx, rx) = async_channel::unbounded();
-        let poll_update = Arc::new(PollSet::new());
+        let poll_update = self.poll_state.clone();
         *slot = Some(Bind {
             data_tx: tx,
             poll_update: poll_update.clone(),
@@ -406,8 +355,6 @@ impl TransportOps for DgramTransport {
         self.local_addr.write().clone_from(local_addr);
         drop(guard);
         drop(slot);
-        // Datagram bind state is published before waking pollers.
-        unsafe { self.poll_state.wake(IoEvents::IN | IoEvents::OUT) };
         Ok(())
     }
 
@@ -430,7 +377,7 @@ impl TransportOps for DgramTransport {
         &self,
         slot: &super::BindSlot,
         _local_addr: &UnixSocketAddr,
-    ) -> NetResult<Option<Arc<PollSet>>> {
+    ) -> NetResult<Option<Arc<Source>>> {
         if self.is_seqpacket {
             // Seqpacket connect performs the stream-style handshake: exchange a
             // packet channel pair with the listener, keep the client half.
@@ -445,6 +392,7 @@ impl TransportOps for DgramTransport {
                     self.credentials.clone(),
                     self.receive_timestamp.clone(),
                     self.receive_credentials.clone(),
+                    self.poll_state.clone(),
                 )?
             };
             *self.data_rx.lock() = Some(client_rx);
@@ -580,7 +528,7 @@ impl TransportOps for DgramTransport {
             return Err(NetError::NotConnected);
         };
         // Datagram packet is queued before waking the receiver.
-        unsafe { wake_poll.wake(IoEvents::IN) };
+        wake_poll.notify(IoEvents::IN);
         Ok(len)
     }
 
@@ -692,8 +640,63 @@ impl TransportOps for DgramTransport {
     }
 }
 
-impl Pollable for DgramTransport {
-    fn poll(&self) -> IoEvents {
+impl SeqBind {
+    /// Establish a connection: build a packet channel pair, hand the
+    /// server side to the listener, and return the client side.
+    fn connect(
+        &self,
+        addr: UnixSocketAddr,
+        credentials: UnixCredentials,
+        client_receive_timestamp: Arc<AtomicBool>,
+        client_receive_credentials: Arc<AtomicBool>,
+        poll1: Arc<Source>,
+    ) -> NetResult<(PacketRx, Channel, Arc<Source>)> {
+        if !self.listening.load(Ordering::Acquire) {
+            return Err(NetError::ConnectionRefused);
+        }
+        let (tx1, rx1) = async_channel::unbounded();
+        let (tx2, rx2) = async_channel::unbounded();
+        let poll2 = Arc::new(Source::new());
+        let server_receive_timestamp = Arc::new(AtomicBool::new(false));
+        let server_receive_credentials = Arc::new(AtomicBool::new(
+            self.receive_credentials.load(Ordering::Acquire),
+        ));
+        self.conn_tx
+            .try_send(SeqConnRequest {
+                data_rx: (rx2, poll2.clone()),
+                connected: Channel {
+                    data_tx: tx1,
+                    poll_update: poll1.clone(),
+                    receive_timestamp: client_receive_timestamp,
+                    receive_credentials: client_receive_credentials,
+                },
+                addr,
+                credentials,
+                receive_timestamp: server_receive_timestamp.clone(),
+                receive_credentials: server_receive_credentials.clone(),
+            })
+            .map_err(|_| NetError::ConnectionRefused)?;
+        // The caller wakes accept waiters after publishing the client endpoint
+        // and releasing namespace, bind-slot, and transport locks.
+        Ok((
+            (rx1, poll1),
+            Channel {
+                data_tx: tx2,
+                poll_update: poll2,
+                receive_timestamp: server_receive_timestamp,
+                receive_credentials: server_receive_credentials,
+            },
+            self.poll_new_conn.clone(),
+        ))
+    }
+}
+
+impl Readiness for DgramTransport {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(
+            &self.poll_state,
+            IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP | IoEvents::ERR,
+        );
         let mut events = IoEvents::OUT;
         if let Some((rx, _)) = self.data_rx.lock().as_ref() {
             events.set(IoEvents::IN, !rx.is_empty());
@@ -713,49 +716,6 @@ impl Pollable for DgramTransport {
         }
         events
     }
-
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        self.register_poll_sources(events, |poll, interests| unsafe {
-            sink.register_shared(poll, interests)
-        });
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        self.register_poll_sources(events, |poll, interests| unsafe {
-            sink.register_exclusive(poll, interests)
-        });
-    }
-}
-
-impl DgramTransport {
-    fn register_poll_sources(
-        &self,
-        events: IoEvents,
-        mut register: impl FnMut(&PollSet, IoEvents),
-    ) {
-        let receive_events = if self.is_seqpacket {
-            IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP
-        } else {
-            IoEvents::IN
-        };
-        let interests = events & receive_events;
-        if interests.is_empty() {
-            return;
-        }
-        if let Some((_, poll)) = self.data_rx.lock().as_ref() {
-            register(poll, interests);
-        }
-        // Seqpacket listener waits for incoming connections.
-        if events.contains(IoEvents::IN)
-            && let Some((_, poll)) = self.conn_rx.lock().as_ref()
-        {
-            register(poll, IoEvents::IN);
-        }
-    }
 }
 
 impl Drop for DgramTransport {
@@ -774,9 +734,20 @@ impl Drop for DgramTransport {
             drop(chan);
             if self.is_seqpacket {
                 // Only connection-oriented sockets publish peer shutdown.
-                unsafe {
-                    peer_poll.wake(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP)
-                };
+                peer_poll
+                    .notify_all(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP);
+            }
+        }
+
+        // Pending seqpacket requests have no transport to publish closure.
+        let listener = self.conn_rx.lock().take();
+        if let Some((rx, _)) = listener {
+            self.listening.store(false, Ordering::Release);
+            rx.close();
+            while let Ok(request) = rx.try_recv() {
+                let peer = request.connected.poll_update.clone();
+                drop(request);
+                peer.notify_all(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP | IoEvents::HUP);
             }
         }
     }
@@ -784,97 +755,112 @@ impl Drop for DgramTransport {
 
 #[cfg(test)]
 mod tests {
-    use alloc::task::Wake;
-    use core::{
-        sync::atomic::{AtomicBool, Ordering},
-        task::Waker,
-    };
-
-    use axpoll::{PollRegistrar, SharedObserver};
+    use axpoll::{Notify, Receipt, Role};
 
     use super::*;
-    use crate::unix::BindSlot;
-
-    struct PeerCloseProbe {
-        receiver: async_channel::Receiver<Packet>,
-        saw_closed_channel: AtomicBool,
-    }
-
-    impl Wake for PeerCloseProbe {
-        fn wake(self: Arc<Self>) {
-            self.saw_closed_channel
-                .store(self.receiver.is_closed(), Ordering::Release);
-        }
-    }
+    use crate::{observations::observe, unix::BindSlot};
 
     #[test]
-    fn datagram_connect_does_not_lock_a_mutex_with_preemption_disabled() {
+    fn datagram_subscription_survives_bind_without_stream_eof() {
         let slot = BindSlot::default();
         let server = DgramTransport::new(1);
+        let incoming = observe(&server, IoEvents::IN);
         server.bind(&slot, &UnixSocketAddr::Unnamed).unwrap();
-
         let client = DgramTransport::new(2);
         client.connect(&slot, &UnixSocketAddr::Unnamed).unwrap();
-    }
+        client
+            .try_send(&b"x"[..], &mut SendOptions::default())
+            .unwrap();
+        assert_eq!(incoming.woke(), 1);
+        let mut buf = [0];
+        assert_eq!(
+            server
+                .try_recv(&mut buf[..], &mut RecvOptions::default())
+                .unwrap(),
+            1
+        );
+        assert_eq!(buf, *b"x");
 
-    #[test]
-    fn peer_channel_is_closed_before_reader_is_notified() {
-        let (closing, receiver) = DgramTransport::new_pair_seqpacket(1);
-        let receiver = Arc::new(receiver);
-        let channel_rx = receiver.data_rx.lock().as_ref().unwrap().0.clone();
-        let probe = Arc::new(PeerCloseProbe {
-            receiver: channel_rx,
-            saw_closed_channel: AtomicBool::new(false),
-        });
-        let waker = Waker::from(probe.clone());
-        let mut registrar = PollRegistrar::<SharedObserver>::new(&waker);
-        // SAFETY: this task-context observer remains registered until after
-        // peer close; its owned channel probe does not borrow the transport.
-        unsafe { receiver.register_shared(&mut registrar, IoEvents::IN) };
-        drop(closing);
-
-        assert!(probe.saw_closed_channel.load(Ordering::Acquire));
-        assert!(receiver.poll().contains(IoEvents::IN));
-    }
-
-    #[test]
-    fn datagram_peer_close_is_not_readable_eof() {
         let (closing, receiver) = DgramTransport::new_pair(1);
+        let terminal = observe(&receiver, IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP);
         drop(closing);
-
+        assert_eq!(terminal.woke(), 0);
         assert!(
             !receiver
-                .poll()
+                .readiness()
                 .intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP)
         );
     }
 
     #[test]
-    fn seqpacket_close_wakes_terminal_only_waiters() {
-        for interest in [IoEvents::RDHUP, IoEvents::HUP] {
-            let (closing, receiver) = DgramTransport::new_pair_seqpacket(1);
-            let probe = Arc::new(PeerCloseProbe {
-                receiver: receiver.data_rx.lock().as_ref().unwrap().0.clone(),
-                saw_closed_channel: AtomicBool::new(false),
-            });
-            let waker = Waker::from(probe.clone());
-            let mut registrar = PollRegistrar::<SharedObserver>::new(&waker);
-            // SAFETY: the local registrar owns cancellation and is dropped
-            // before the receiver; notification only inspects the channel.
-            unsafe { receiver.register_shared(&mut registrar, interest) };
-            drop(closing);
+    fn seqpacket_publishes_eof_before_notifying_even_before_accept() {
+        let (closing, receiver) = DgramTransport::new_pair_seqpacket(1);
+        check_close(receiver, || drop(closing));
 
-            assert!(
-                probe.saw_closed_channel.load(Ordering::Acquire),
-                "{interest:?}"
+        let slot = BindSlot::default();
+        let listener = DgramTransport::new_seqpacket(1);
+        listener.bind(&slot, &UnixSocketAddr::Unnamed).unwrap();
+        listener.listen().unwrap();
+        let client = DgramTransport::new_seqpacket(2);
+        client.connect(&slot, &UnixSocketAddr::Unnamed).unwrap();
+        check_close(client, || drop(listener));
+    }
+
+    fn check_close(receiver: DgramTransport, close: impl FnOnce()) {
+        let receiver = Arc::new(receiver);
+        let mut subscriptions = Vec::new();
+        let probes = [IoEvents::IN, IoEvents::RDHUP, IoEvents::HUP].map(|interest| {
+            let probe = Arc::new(PeerCloseProbe {
+                receiver: receiver.clone(),
+                interest,
+                observed: AtomicBool::new(false),
+            });
+            let mut query = Query::observe(
+                interest,
+                Role::Shared,
+                false,
+                probe.clone(),
+                &mut subscriptions,
             );
-            for _ in 0..2 {
-                assert!(
-                    receiver
-                        .poll()
-                        .contains(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP)
-                );
-            }
+            receiver.poll_ready(&mut query);
+            query.finish().unwrap();
+            probe
+        });
+        close();
+        for probe in probes {
+            assert!(
+                probe.observed.load(Ordering::Acquire),
+                "{:?}",
+                probe.interest
+            );
+        }
+        assert!(
+            receiver
+                .readiness()
+                .contains(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP)
+        );
+        let mut buf = [0];
+        assert_eq!(
+            receiver
+                .try_recv(&mut buf[..], &mut RecvOptions::default())
+                .unwrap(),
+            0
+        );
+    }
+
+    struct PeerCloseProbe {
+        receiver: Arc<DgramTransport>,
+        interest: IoEvents,
+        observed: AtomicBool,
+    }
+
+    impl Notify for PeerCloseProbe {
+        fn notify(&self, events: IoEvents, _: bool) -> Receipt {
+            let terminal = IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP;
+            assert!(events.contains(self.interest));
+            assert!(self.receiver.readiness().contains(terminal));
+            self.observed.store(true, Ordering::Release);
+            Receipt::Delivered
         }
     }
 }

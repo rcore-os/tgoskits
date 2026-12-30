@@ -21,8 +21,7 @@ use core::{
 
 use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr};
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Readiness, Source};
 use kbpf_basic::{
     linux_bpf::{perf_event_attr, perf_event_mmap_page, perf_event_sample_format},
     perf::{PerfProbeArgs, bpf::BpfPerfEvent},
@@ -92,36 +91,17 @@ struct OutputOwnershipObservation {
 #[derive(Clone)]
 pub(super) struct BpfPerfPoll {
     state: Arc<RawSpinLock<BpfPerfEventState>>,
-    poll_ready: Arc<PollSet>,
+    poll_ready: Arc<Source>,
 }
 
-impl Pollable for BpfPerfPoll {
-    fn poll(&self) -> IoEvents {
+impl Readiness for BpfPerfPoll {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> IoEvents {
+        q.watch(&self.poll_ready, IoEvents::IN);
         let state = self.state.lock_irqsave();
         if state.is_mapped() && state.inner.readable() {
             IoEvents::IN
         } else {
             IoEvents::empty()
-        }
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_ready, IoEvents::IN) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_exclusive(&self.poll_ready, IoEvents::IN) };
         }
     }
 }
@@ -167,7 +147,7 @@ impl BpfPerfOutput {
 }
 
 /// Wraps `kbpf_basic::perf::bpf::BpfPerfEvent` with separate task-control and
-/// non-sleeping output state plus a poll set so readers can wait for records.
+/// non-sleeping output state plus a readiness source so readers can wait for records.
 ///
 /// Ownership model: the user VMA owns the ringbuf pages via the strong
 /// `Arc<OwnedPages>` threaded into the shared mapping's backing owner;
@@ -205,7 +185,7 @@ pub struct BpfPerfEventWrapper {
 impl BpfPerfEventWrapper {
     /// Construct the wrapper around a freshly-built `BpfPerfEvent`.
     pub fn new(inner: BpfPerfEvent) -> Self {
-        let poll_ready = Arc::new(PollSet::new());
+        let poll_ready = Arc::new(Source::new());
         let poll_notify = Arc::new(IrqNotify::new());
         let poll_alive = Arc::new(AtomicBool::new(true));
         start_bpf_perf_notify_worker(poll_ready.clone(), poll_notify.clone(), poll_alive.clone());
@@ -273,7 +253,7 @@ impl Drop for BpfPerfEventWrapper {
 }
 
 fn start_bpf_perf_notify_worker(
-    poll_ready: Arc<PollSet>,
+    poll_ready: Arc<Source>,
     poll_notify: Arc<IrqNotify>,
     poll_alive: Arc<AtomicBool>,
 ) {
@@ -285,7 +265,7 @@ fn start_bpf_perf_notify_worker(
                     break;
                 }
                 // Ring data is written before the deferred poll wake.
-                unsafe { poll_ready.wake(IoEvents::IN) };
+                poll_ready.notify(IoEvents::IN);
             }
         })
         .expect("failed to spawn kernel thread");
@@ -440,25 +420,9 @@ impl PerfEventOps for BpfPerfEventWrapper {
     }
 }
 
-impl Pollable for BpfPerfEventWrapper {
-    fn poll(&self) -> axpoll::IoEvents {
-        self.poll.poll()
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: axpoll::IoEvents,
-    ) {
-        unsafe { self.poll.register_shared(sink, events) };
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: axpoll::IoEvents,
-    ) {
-        unsafe { self.poll.register_exclusive(sink, events) };
+impl Readiness for BpfPerfEventWrapper {
+    fn poll_ready(&self, q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
+        self.poll.poll_ready(q)
     }
 }
 

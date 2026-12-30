@@ -28,8 +28,7 @@ use ax_percpu::this_cpu_id;
 use ax_time::monotonic_time_nanos;
 use ax_tracepoint::*;
 use axfs_ng_vfs::NodePermission;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 pub use registry::KernelExtTracePoint;
 use registry::TracepointReclaimer;
 
@@ -235,7 +234,7 @@ struct TraceState {
     raw_pipe: Mutex<IdentityTracePipe>,
     raw_epoch: AtomicU64,
     ingress: TraceIngressRing<TRACE_INGRESS_CAPACITY>,
-    pipe_event: PollSet,
+    pipe_event: Source,
     pipe_notify: IrqNotify,
     sched_notify: IrqNotify,
     reclaimer: TracepointReclaimer,
@@ -250,7 +249,7 @@ impl TraceState {
             raw_pipe: Mutex::new(IdentityTracePipe::new(TRACE_RAW_PIPE_CAPACITY)),
             raw_epoch: AtomicU64::new(0),
             ingress: TraceIngressRing::new(),
-            pipe_event: PollSet::new(),
+            pipe_event: Source::new(),
             pipe_notify: IrqNotify::new(),
             sched_notify: IrqNotify::new(),
             reclaimer: TracepointReclaimer::new(),
@@ -556,7 +555,7 @@ fn start_trace_pipe_notify_worker() -> ax_runtime::task::thread::ThreadHandle {
                     let drain = drain_trace_ingress(TRACE_INGRESS_DRAIN_BATCH);
                     if drain.raw_published {
                         // Trace records are queued before the deferred poll wake.
-                        unsafe { TRACE_STATE.pipe_event.wake(IoEvents::IN) };
+                        TRACE_STATE.pipe_event.notify(IoEvents::IN);
                     }
                     if !drain.pending {
                         break;

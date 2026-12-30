@@ -17,8 +17,7 @@ use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange, align_up
 use ax_mm::paging::MappingFlags;
 use ax_std::os::arceos::task::sync::WaitQueue;
 use ax_time::monotonic_time;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Source};
 use linux_raw_sys::general::timespec;
 
 use crate::{
@@ -32,7 +31,7 @@ use crate::{
         PidIdentityId,
         future::{
             UserWaitOutcome, block_on, block_on_user_until, monotonic_deadline_from_time,
-            poll_shared,
+            try_poll_shared,
         },
         with_blocked_signals,
     },
@@ -168,7 +167,6 @@ struct PendingRequest {
 }
 
 struct AioContextInner {
-    inflight: usize,
     queue: VecDeque<Arc<AioRequest>>,
     pending: BTreeMap<AioRequestId, PendingRequest>,
     worker_count: usize,
@@ -188,7 +186,9 @@ struct AioContext {
     destroying: AtomicBool,
     work_wq: WaitQueue,
     inflight_wq: WaitQueue,
-    completion_wakers: PollSet,
+    // Updates are serialized by inner; the drain predicate cannot take a sleeping lock.
+    inflight: AtomicUsize,
+    completion_source: Source,
     inner: Mutex<AioContextInner>,
 }
 
@@ -216,9 +216,9 @@ impl AioContext {
             destroying: AtomicBool::new(false),
             work_wq: WaitQueue::new(),
             inflight_wq: WaitQueue::new(),
-            completion_wakers: PollSet::new(),
+            inflight: AtomicUsize::new(0),
+            completion_source: Source::new(),
             inner: Mutex::new(AioContextInner {
-                inflight: 0,
                 queue: VecDeque::new(),
                 pending: BTreeMap::new(),
                 worker_count: 0,
@@ -635,116 +635,6 @@ fn validate_iocb_common(cb: &Iocb) -> StarryResult<()> {
     Ok(())
 }
 
-// Translate a userspace iocb into an owned request for worker execution.
-fn prepare_request(
-    current: &crate::task::UserTaskRef,
-    context: &Arc<AioContext>,
-    cb: &Iocb,
-    cb_ptr: *const Iocb,
-) -> StarryResult<Arc<AioRequest>> {
-    validate_iocb_common(cb)?;
-    let resfd = resolve_resfd(cb)?;
-    let fd = cb.fildes as c_int;
-    // Snapshot or pin all user data before handing the request to a worker.
-    let op = match cb.lio_opcode {
-        IOCB_CMD_PREAD => {
-            if cb.rw_flags != 0 {
-                return Err(StarryError::OperationNotSupported);
-            }
-            AioOperation::Read {
-                file: read_file_from_fd(fd)?,
-                offset: u64_to_offset(cb.offset)?,
-                dst: user_buffer_from_linear(
-                    &context.aspace,
-                    cb.buf,
-                    u64_to_usize(cb.nbytes)?,
-                    MappingFlags::WRITE,
-                )?,
-            }
-        }
-        IOCB_CMD_PWRITE => {
-            if cb.rw_flags != 0 {
-                return Err(StarryError::OperationNotSupported);
-            }
-            let start =
-                VirtAddr::from(usize::try_from(cb.buf).map_err(|_| StarryError::BadAddress)?);
-            let len = u64_to_usize(cb.nbytes)?;
-            let data = read_user_region(&context.aspace, start, len)?;
-            AioOperation::Write {
-                target: write_target_from_fd(fd)?,
-                offset: u64_to_offset(cb.offset)?,
-                data,
-            }
-        }
-        IOCB_CMD_FSYNC => AioOperation::Fsync {
-            target: sync_target_from_fd(fd)?,
-            data_only: false,
-        },
-        IOCB_CMD_FDSYNC => AioOperation::Fsync {
-            target: sync_target_from_fd(fd)?,
-            data_only: true,
-        },
-        IOCB_CMD_POLL => {
-            if cb.rw_flags != 0 {
-                return Err(StarryError::OperationNotSupported);
-            }
-            let events = IoEvents::from_bits(cb.buf as u32).ok_or(StarryError::InvalidInput)?;
-            AioOperation::Poll {
-                file: get_file_like(fd)?,
-                events: events | IoEvents::ALWAYS_POLL,
-            }
-        }
-        IOCB_CMD_NOOP => AioOperation::Noop,
-        IOCB_CMD_PREADV => {
-            if cb.rw_flags != 0 {
-                return Err(StarryError::OperationNotSupported);
-            }
-            AioOperation::Read {
-                file: read_file_from_fd(fd)?,
-                offset: u64_to_offset(cb.offset)?,
-                dst: user_buffer_from_iov(
-                    current,
-                    &context.aspace,
-                    cb.buf as *const IoVec,
-                    u64_to_usize(cb.nbytes)?,
-                    MappingFlags::WRITE,
-                )?,
-            }
-        }
-        IOCB_CMD_PWRITEV => {
-            if cb.rw_flags != 0 {
-                return Err(StarryError::OperationNotSupported);
-            }
-            let src = user_buffer_from_iov(
-                current,
-                &context.aspace,
-                cb.buf as *const IoVec,
-                u64_to_usize(cb.nbytes)?,
-                MappingFlags::READ,
-            )?;
-            let data = read_user_segments(&context.aspace, &src)?;
-            AioOperation::Write {
-                target: write_target_from_fd(fd)?,
-                offset: u64_to_offset(cb.offset)?,
-                data,
-            }
-        }
-        _ => return Err(StarryError::InvalidInput),
-    };
-
-    let id = NEXT_AIO_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-    if id == 0 {
-        return Err(StarryError::NoMemory);
-    }
-    Ok(Arc::new(AioRequest {
-        id,
-        cb_ptr: cb_ptr as usize,
-        data: cb.data,
-        op,
-        resfd,
-    }))
-}
-
 // Signal an eventfd completion counter when IOCB_FLAG_RESFD is set.
 fn notify_resfd(resfd: &EventFd) -> crate::StarryResult<()> {
     resfd.signal_kernel(1)
@@ -782,89 +672,6 @@ fn execute_fsync(target: &AioSyncTarget, data_only: bool) -> StarryResult<isize>
         AioSyncTarget::Memfd(memfd) => memfd.inner().inner().sync(data_only)?,
     }
     Ok(0)
-}
-
-// Return ready poll events, including Linux always-reported error bits.
-fn ready_poll_events(file: &Arc<dyn FileLike>, interested: IoEvents) -> Option<isize> {
-    let mut ready = file.poll();
-    if ready.contains(IoEvents::IN) {
-        ready |= IoEvents::RDNORM;
-    }
-    if ready.contains(IoEvents::OUT) {
-        ready |= IoEvents::WRNORM;
-    }
-    let always = ready & (IoEvents::ERR | IoEvents::HUP | IoEvents::RDHUP | IoEvents::NVAL);
-    ready &= interested;
-    ready |= always;
-    (!ready.is_empty()).then_some(ready.bits() as isize)
-}
-
-// Wait until a poll request becomes ready or the context is destroyed.
-fn poll_result(
-    context: &AioContext,
-    file: &Arc<dyn FileLike>,
-    interested: IoEvents,
-) -> crate::StarryResult<isize> {
-    block_on(poll_shared(
-        || {
-            if context.destroying.load(Ordering::Acquire) {
-                return core::task::Poll::Ready(Err(StarryError::Interrupted));
-            }
-            ready_poll_events(file, interested).map_or(core::task::Poll::Pending, |ready| {
-                core::task::Poll::Ready(Ok(ready))
-            })
-        },
-        |registrar| unsafe {
-            file.register_shared(registrar, interested);
-            registrar.register(
-                &context.completion_wakers,
-                IoEvents::IN | IoEvents::ERR | IoEvents::HUP,
-            );
-        },
-    ))
-}
-
-// Dispatch one prepared request to the matching operation implementation.
-fn execute_request(context: &AioContext, request: &AioRequest) -> StarryResult<isize> {
-    debug!(
-        "execute_request: request_id={}, cb_ptr={:#x}",
-        request.id, request.cb_ptr
-    );
-    let result = match &request.op {
-        AioOperation::Read { file, offset, dst } => {
-            debug!("execute_request: READ offset={}, len={}", offset, dst.len);
-            execute_read(context, file, *offset, dst)
-        }
-        AioOperation::Write {
-            target,
-            offset,
-            data,
-        } => {
-            debug!(
-                "execute_request: WRITE offset={}, len={}",
-                offset,
-                data.len()
-            );
-            execute_write(target, *offset, data)
-        }
-        AioOperation::Fsync { target, data_only } => {
-            debug!("execute_request: FSYNC data_only={}", data_only);
-            execute_fsync(target, *data_only)
-        }
-        AioOperation::Poll { file, events } => {
-            debug!("execute_request: POLL events={:?}", events);
-            poll_result(context, file, *events)
-        }
-        AioOperation::Noop => {
-            debug!("execute_request: NOOP");
-            Ok(0)
-        }
-    };
-    debug!(
-        "execute_request: request_id={} completed, result={:?}",
-        request.id, result
-    );
-    result
 }
 
 // Build the userspace completion event for a finished request.
@@ -911,219 +718,9 @@ fn refresh_ready_count(context: &AioContext) -> StarryResult<usize> {
     Ok(ready)
 }
 
-// Append one completion into the ring and wake waiters.
-fn enqueue_completion(context: &AioContext, event: IoEvent) -> StarryResult<()> {
-    let _ring = context.ring_lock.lock();
-    let head = checked_ring_head(context)?;
-    let tail = context.ring_tail.load(Ordering::Acquire) as u32 % context.ring_events;
-    let next_tail = if tail + 1 >= context.ring_events {
-        0
-    } else {
-        tail + 1
-    };
-    if next_tail == head {
-        return Err(StarryError::WouldBlock);
-    }
-
-    // Event data must be visible before publishing the new tail.
-    write_event_context(context, tail, &event)?;
-    write_ring_tail_context(context, next_tail)?;
-    context
-        .ring_tail
-        .store(next_tail as usize, Ordering::Release);
-    context.ready_count.store(
-        ring_ready_count(context.ring_events, head, next_tail),
-        Ordering::Release,
-    );
-    // Completion ring tail is published before waking completion waiters.
-    unsafe {
-        context
-            .completion_wakers
-            .wake(IoEvents::IN | IoEvents::ERR | IoEvents::HUP)
-    };
-    Ok(())
-}
-
-// Remove a finished request from accounting and notify blocked paths.
-fn finish_request(context: &AioContext, request: &AioRequest, event: IoEvent) {
-    debug!(
-        "finish_request: request_id={}, res={}",
-        request.id, event.res
-    );
-    match enqueue_completion(context, event) {
-        Ok(()) => {
-            debug!("finish_request: enqueued completion successfully");
-        }
-        Err(e) => {
-            warn!(
-                "finish_request: enqueue_completion failed: {:?}, ring may be full",
-                e
-            );
-        }
-    }
-    {
-        let mut inner = context.inner.lock();
-        inner.pending.remove(&request.id);
-        inner.inflight = inner.inflight.saturating_sub(1);
-        debug!(
-            "finish_request: inflight={}, pending={}",
-            inner.inflight,
-            inner.pending.len()
-        );
-    }
-    context.inflight_wq.notify_all();
-    // Request accounting/completion state is published before waking waiters.
-    unsafe {
-        context
-            .completion_wakers
-            .wake(IoEvents::IN | IoEvents::ERR | IoEvents::HUP)
-    };
-}
-
-// Pop the next queued request and mark it as running.
-fn next_work(context: &Arc<AioContext>) -> Option<Arc<AioRequest>> {
-    let mut inner = context.inner.lock();
-    let request = inner.queue.pop_front()?;
-    context.queued_count.fetch_sub(1, Ordering::AcqRel);
-    if let Some(pending) = inner.pending.get_mut(&request.id) {
-        pending.running = true;
-        Some(request)
-    } else {
-        None
-    }
-}
-
-// Worker loop that executes queued requests for one AIO context.
-fn aio_worker(context: Arc<AioContext>) {
-    debug!("aio_worker: started");
-    loop {
-        let request = loop {
-            // Prefer existing queued work; otherwise block until work or destroy.
-            if let Some(request) = next_work(&context) {
-                debug!("aio_worker: got work, request_id={}", request.id);
-                break request;
-            }
-            if context.destroying.load(Ordering::Acquire) {
-                debug!("aio_worker: destroying flag set, exiting");
-                return;
-            }
-            debug!("aio_worker: waiting for work");
-            context.work_wq.wait_until(|| {
-                context.queued_count.load(Ordering::Acquire) != 0
-                    || context.destroying.load(Ordering::Acquire)
-            });
-        };
-
-        // All completions pass through finish_request for accounting and wakeups.
-        debug!("aio_worker: executing request_id={}", request.id);
-        let result = execute_request(&context, &request);
-        let event = completion_event(&request, result);
-        finish_request(&context, &request, event);
-        debug!("aio_worker: finished request_id={}", request.id);
-    }
-}
-
 // Bound worker fan-out by both ring capacity and a fixed kernel limit.
 fn max_worker_count(context: &AioContext) -> usize {
     context.capacity().clamp(1, AIO_MAX_WORKERS)
-}
-
-// Queue a request and start a worker if this context can use another one.
-fn enqueue_request(context: &Arc<AioContext>, request: Arc<AioRequest>) -> StarryResult<()> {
-    refresh_ready_count(context)?;
-    let spawn_worker = {
-        let mut inner = context.inner.lock();
-        if context.destroying.load(Ordering::Acquire) {
-            return Err(invalid_context());
-        }
-        // Ring capacity covers both ready completions and in-flight work.
-        let used = inner
-            .inflight
-            .checked_add(context.ready_count.load(Ordering::Acquire))
-            .ok_or(StarryError::InvalidInput)?;
-        if used >= context.capacity() {
-            return Err(StarryError::WouldBlock);
-        }
-        inner.inflight += 1;
-        inner.pending.insert(
-            request.id,
-            PendingRequest {
-                cb_ptr: request.cb_ptr,
-                data: request.data,
-                running: false,
-            },
-        );
-        inner.queue.push_back(request);
-        context.queued_count.fetch_add(1, Ordering::AcqRel);
-        if inner.worker_count < max_worker_count(context) {
-            inner.worker_count += 1;
-            true
-        } else {
-            false
-        }
-    };
-
-    if spawn_worker {
-        let worker_context = context.clone();
-        crate::task::kernel_thread_builder(String::from("aio-worker"))
-            .spawn(move || aio_worker(worker_context))
-            .expect("failed to spawn kernel thread");
-    }
-    context.work_wq.notify_one();
-    Ok(())
-}
-
-// Wait for at least one completion or for the optional deadline to expire.
-fn wait_for_completion(
-    current: &crate::task::UserTaskRef,
-    context: &AioContext,
-    deadline: Option<core::time::Duration>,
-) -> StarryResult<bool> {
-    let wait = poll_shared(
-        || {
-            if context.ready_count.load(Ordering::Acquire) != 0
-                || context.destroying.load(Ordering::Acquire)
-            {
-                core::task::Poll::Ready(())
-            } else {
-                core::task::Poll::Pending
-            }
-        },
-        |registrar| unsafe {
-            registrar.register(
-                &context.completion_wakers,
-                IoEvents::IN | IoEvents::ERR | IoEvents::HUP,
-            )
-        },
-    );
-
-    let task = current;
-    match block_on_user_until(task, deadline.map(monotonic_deadline_from_time), wait) {
-        UserWaitOutcome::Ready(()) => Ok(true),
-        UserWaitOutcome::TimedOut => Ok(false),
-        UserWaitOutcome::Interrupted => Err(crate::StarryError::Interrupted),
-    }
-}
-
-// Wait until io_destroy sees every running request finish.
-fn wait_for_inflight_drain(context: &AioContext) {
-    block_on(poll_shared(
-        || {
-            let inflight = context.inner.lock().inflight;
-            if inflight == 0 {
-                core::task::Poll::Ready(())
-            } else {
-                debug!("sys_io_destroy: still waiting, inflight={}", inflight);
-                core::task::Poll::Pending
-            }
-        },
-        |registrar| unsafe {
-            registrar.register(
-                &context.completion_wakers,
-                IoEvents::IN | IoEvents::ERR | IoEvents::HUP,
-            )
-        },
-    ))
 }
 
 // Read an optional relative timeout from userspace.
@@ -1229,6 +826,38 @@ fn do_io_getevents(
     }
 }
 
+// Wait for at least one completion or for the optional deadline to expire.
+fn wait_for_completion(
+    current: &crate::task::UserTaskRef,
+    context: &AioContext,
+    deadline: Option<core::time::Duration>,
+) -> StarryResult<bool> {
+    let wait = try_poll_shared(
+        || {
+            if context.ready_count.load(Ordering::Acquire) != 0
+                || context.destroying.load(Ordering::Acquire)
+            {
+                core::task::Poll::Ready(())
+            } else {
+                core::task::Poll::Pending
+            }
+        },
+        |q| {
+            q.watch(
+                &context.completion_source,
+                IoEvents::IN | IoEvents::ERR | IoEvents::HUP,
+            )
+        },
+    );
+
+    let task = current;
+    match block_on_user_until(task, deadline.map(monotonic_deadline_from_time), wait) {
+        UserWaitOutcome::Ready(result) => result.map(|()| true),
+        UserWaitOutcome::TimedOut => Ok(false),
+        UserWaitOutcome::Interrupted => Err(crate::StarryError::Interrupted),
+    }
+}
+
 // Create an AIO context and expose its ring address to userspace.
 pub fn sys_io_setup(
     current: &crate::task::UserTaskRef,
@@ -1285,44 +914,6 @@ pub fn sys_io_setup(
     Ok(0)
 }
 
-// Destroy an AIO context after cancelling queued work and draining workers.
-fn destroy_context(context: Arc<AioContext>) {
-    context.destroying.store(true, Ordering::Release);
-
-    {
-        // Drop queued requests; running requests are allowed to complete.
-        let mut inner = context.inner.lock();
-        let queued = inner.queue.len();
-        inner.queue.clear();
-        inner.pending.retain(|_, pending| pending.running);
-        inner.inflight = inner.inflight.saturating_sub(queued);
-        context.queued_count.store(0, Ordering::Release);
-        warn!(
-            "sys_io_destroy: cleared queue, inflight={}, pending={}",
-            inner.inflight,
-            inner.pending.len()
-        );
-    }
-    context.work_wq.notify_all();
-    // Destroying state is published before waking waiters.
-    unsafe {
-        context
-            .completion_wakers
-            .wake(IoEvents::IN | IoEvents::ERR | IoEvents::HUP)
-    };
-
-    // Wait outside the inner lock so workers can finish_request.
-    warn!("sys_io_destroy: waiting for inflight to drain");
-    wait_for_inflight_drain(&context);
-    warn!("sys_io_destroy: all inflight drained");
-
-    let mut aspace = context.aspace.lock();
-    if let Err(err) = aspace.unmap(context.ring_vaddr, context.ring_size) {
-        warn!("sys_io_destroy: failed to unmap ring buffer: {:?}", err);
-    }
-    debug!("sys_io_destroy: success");
-}
-
 // Destroy all AIO contexts owned by a process during last-thread exit.
 pub fn cleanup_aio_contexts_for_process(owner: PidIdentityId) {
     let contexts = {
@@ -1354,6 +945,43 @@ pub fn sys_io_destroy(
         .ok_or_else(invalid_context)?;
     destroy_context(context);
     Ok(0)
+}
+
+// Destroy an AIO context after cancelling queued work and draining workers.
+fn destroy_context(context: Arc<AioContext>) {
+    context.destroying.store(true, Ordering::Release);
+
+    let cancelled = {
+        let mut inner = context.inner.lock();
+        let cancelled = core::mem::take(&mut inner.queue);
+        inner.pending.retain(|_, pending| pending.running);
+        context
+            .inflight
+            .fetch_sub(cancelled.len(), Ordering::Release);
+        context.queued_count.store(0, Ordering::Release);
+        warn!(
+            "sys_io_destroy: cleared queue, inflight={}, pending={}",
+            context.inflight.load(Ordering::Relaxed),
+            inner.pending.len()
+        );
+        cancelled
+    };
+    drop(cancelled);
+    context.work_wq.notify_all();
+    context.completion_source.notify_all(IoEvents::HUP);
+
+    // Wait outside the inner lock so workers can finish_request.
+    warn!("sys_io_destroy: waiting for inflight to drain");
+    context
+        .inflight_wq
+        .wait_until(|| context.inflight.load(Ordering::Acquire) == 0);
+    warn!("sys_io_destroy: all inflight drained");
+
+    let mut aspace = context.aspace.lock();
+    if let Err(err) = aspace.unmap(context.ring_vaddr, context.ring_size) {
+        warn!("sys_io_destroy: failed to unmap ring buffer: {:?}", err);
+    }
+    debug!("sys_io_destroy: success");
 }
 
 // Submit a batch of iocbs to the target AIO context.
@@ -1409,6 +1037,335 @@ pub fn sys_io_submit(
     }
     debug!("sys_io_submit => submitted={}", submitted);
     Ok(submitted)
+}
+
+// Translate a userspace iocb into an owned request for worker execution.
+fn prepare_request(
+    current: &crate::task::UserTaskRef,
+    context: &Arc<AioContext>,
+    cb: &Iocb,
+    cb_ptr: *const Iocb,
+) -> StarryResult<Arc<AioRequest>> {
+    validate_iocb_common(cb)?;
+    let resfd = resolve_resfd(cb)?;
+    let fd = cb.fildes as c_int;
+    // Snapshot or pin all user data before handing the request to a worker.
+    let op = match cb.lio_opcode {
+        IOCB_CMD_PREAD => {
+            if cb.rw_flags != 0 {
+                return Err(StarryError::OperationNotSupported);
+            }
+            AioOperation::Read {
+                file: read_file_from_fd(fd)?,
+                offset: u64_to_offset(cb.offset)?,
+                dst: user_buffer_from_linear(
+                    &context.aspace,
+                    cb.buf,
+                    u64_to_usize(cb.nbytes)?,
+                    MappingFlags::WRITE,
+                )?,
+            }
+        }
+        IOCB_CMD_PWRITE => {
+            if cb.rw_flags != 0 {
+                return Err(StarryError::OperationNotSupported);
+            }
+            let start =
+                VirtAddr::from(usize::try_from(cb.buf).map_err(|_| StarryError::BadAddress)?);
+            let len = u64_to_usize(cb.nbytes)?;
+            let data = read_user_region(&context.aspace, start, len)?;
+            AioOperation::Write {
+                target: write_target_from_fd(fd)?,
+                offset: u64_to_offset(cb.offset)?,
+                data,
+            }
+        }
+        IOCB_CMD_FSYNC => AioOperation::Fsync {
+            target: sync_target_from_fd(fd)?,
+            data_only: false,
+        },
+        IOCB_CMD_FDSYNC => AioOperation::Fsync {
+            target: sync_target_from_fd(fd)?,
+            data_only: true,
+        },
+        IOCB_CMD_POLL => {
+            if cb.rw_flags != 0 {
+                return Err(StarryError::OperationNotSupported);
+            }
+            let bits = u16::try_from(cb.buf).map_err(|_| StarryError::InvalidInput)?;
+            let events = IoEvents::from_bits_truncate(u32::from(bits));
+            AioOperation::Poll {
+                file: get_file_like(fd)?,
+                events: events | IoEvents::ALWAYS_POLL,
+            }
+        }
+        IOCB_CMD_NOOP => AioOperation::Noop,
+        IOCB_CMD_PREADV => {
+            if cb.rw_flags != 0 {
+                return Err(StarryError::OperationNotSupported);
+            }
+            AioOperation::Read {
+                file: read_file_from_fd(fd)?,
+                offset: u64_to_offset(cb.offset)?,
+                dst: user_buffer_from_iov(
+                    current,
+                    &context.aspace,
+                    cb.buf as *const IoVec,
+                    u64_to_usize(cb.nbytes)?,
+                    MappingFlags::WRITE,
+                )?,
+            }
+        }
+        IOCB_CMD_PWRITEV => {
+            if cb.rw_flags != 0 {
+                return Err(StarryError::OperationNotSupported);
+            }
+            let src = user_buffer_from_iov(
+                current,
+                &context.aspace,
+                cb.buf as *const IoVec,
+                u64_to_usize(cb.nbytes)?,
+                MappingFlags::READ,
+            )?;
+            let data = read_user_segments(&context.aspace, &src)?;
+            AioOperation::Write {
+                target: write_target_from_fd(fd)?,
+                offset: u64_to_offset(cb.offset)?,
+                data,
+            }
+        }
+        _ => return Err(StarryError::InvalidInput),
+    };
+
+    let id = NEXT_AIO_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        return Err(StarryError::NoMemory);
+    }
+    Ok(Arc::new(AioRequest {
+        id,
+        cb_ptr: cb_ptr as usize,
+        data: cb.data,
+        op,
+        resfd,
+    }))
+}
+
+// Queue a request and start a worker if this context can use another one.
+fn enqueue_request(context: &Arc<AioContext>, request: Arc<AioRequest>) -> StarryResult<()> {
+    refresh_ready_count(context)?;
+    let spawn_worker = {
+        let mut inner = context.inner.lock();
+        if context.destroying.load(Ordering::Acquire) {
+            return Err(invalid_context());
+        }
+        // Ring capacity covers both ready completions and in-flight work.
+        let used = context
+            .inflight
+            .load(Ordering::Relaxed)
+            .checked_add(context.ready_count.load(Ordering::Acquire))
+            .ok_or(StarryError::InvalidInput)?;
+        if used >= context.capacity() {
+            return Err(StarryError::WouldBlock);
+        }
+        context.inflight.fetch_add(1, Ordering::Release);
+        inner.pending.insert(
+            request.id,
+            PendingRequest {
+                cb_ptr: request.cb_ptr,
+                data: request.data,
+                running: false,
+            },
+        );
+        inner.queue.push_back(request);
+        context.queued_count.fetch_add(1, Ordering::AcqRel);
+        if inner.worker_count < max_worker_count(context) {
+            inner.worker_count += 1;
+            true
+        } else {
+            false
+        }
+    };
+
+    if spawn_worker {
+        let worker_context = context.clone();
+        crate::task::kernel_thread_builder(String::from("aio-worker"))
+            .spawn(move || aio_worker(worker_context))
+            .expect("failed to spawn kernel thread");
+    }
+    context.work_wq.notify_one();
+    Ok(())
+}
+
+// Worker loop that executes queued requests for one AIO context.
+fn aio_worker(context: Arc<AioContext>) {
+    debug!("aio_worker: started");
+    loop {
+        let request = loop {
+            // Prefer existing queued work; otherwise block until work or destroy.
+            if let Some(request) = next_work(&context) {
+                debug!("aio_worker: got work, request_id={}", request.id);
+                break request;
+            }
+            if context.destroying.load(Ordering::Acquire) {
+                debug!("aio_worker: destroying flag set, exiting");
+                return;
+            }
+            debug!("aio_worker: waiting for work");
+            context.work_wq.wait_until(|| {
+                context.queued_count.load(Ordering::Acquire) != 0
+                    || context.destroying.load(Ordering::Acquire)
+            });
+        };
+
+        // All completions pass through finish_request for accounting and wakeups.
+        debug!("aio_worker: executing request_id={}", request.id);
+        let result = execute_request(&context, &request);
+        let event = completion_event(&request, result);
+        finish_request(&context, &request, event);
+        debug!("aio_worker: finished request_id={}", request.id);
+    }
+}
+
+// Pop the next queued request and mark it as running.
+fn next_work(context: &Arc<AioContext>) -> Option<Arc<AioRequest>> {
+    let mut inner = context.inner.lock();
+    let request = inner.queue.pop_front()?;
+    context.queued_count.fetch_sub(1, Ordering::AcqRel);
+    if let Some(pending) = inner.pending.get_mut(&request.id) {
+        pending.running = true;
+        Some(request)
+    } else {
+        drop(inner);
+        None
+    }
+}
+
+// Dispatch one prepared request to the matching operation implementation.
+fn execute_request(context: &AioContext, request: &AioRequest) -> StarryResult<isize> {
+    debug!(
+        "execute_request: request_id={}, cb_ptr={:#x}",
+        request.id, request.cb_ptr
+    );
+    let result = match &request.op {
+        AioOperation::Read { file, offset, dst } => {
+            debug!("execute_request: READ offset={}, len={}", offset, dst.len);
+            execute_read(context, file, *offset, dst)
+        }
+        AioOperation::Write {
+            target,
+            offset,
+            data,
+        } => {
+            debug!(
+                "execute_request: WRITE offset={}, len={}",
+                offset,
+                data.len()
+            );
+            execute_write(target, *offset, data)
+        }
+        AioOperation::Fsync { target, data_only } => {
+            debug!("execute_request: FSYNC data_only={}", data_only);
+            execute_fsync(target, *data_only)
+        }
+        AioOperation::Poll { file, events } => {
+            debug!("execute_request: POLL events={:?}", events);
+            poll_result(context, file, *events)
+        }
+        AioOperation::Noop => {
+            debug!("execute_request: NOOP");
+            Ok(0)
+        }
+    };
+    debug!(
+        "execute_request: request_id={} completed, result={:?}",
+        request.id, result
+    );
+    result
+}
+
+// Wait until a poll request becomes ready or the context is destroyed.
+fn poll_result(
+    context: &AioContext,
+    file: &Arc<dyn FileLike>,
+    interested: IoEvents,
+) -> crate::StarryResult<isize> {
+    block_on(try_poll_shared(
+        || {
+            if context.destroying.load(Ordering::Acquire) {
+                return core::task::Poll::Ready(Err(StarryError::Interrupted));
+            }
+            let ready = file.readiness() & interested;
+            if ready.is_empty() {
+                core::task::Poll::Pending
+            } else {
+                core::task::Poll::Ready(Ok(ready.bits() as isize))
+            }
+        },
+        |q| {
+            q.with_interests(interested, |q| file.poll_ready(q));
+            q.watch(&context.completion_source, IoEvents::HUP);
+        },
+    ))?
+}
+
+// Remove a finished request from accounting and notify blocked paths.
+fn finish_request(context: &AioContext, request: &AioRequest, event: IoEvent) {
+    debug!(
+        "finish_request: request_id={}, res={}",
+        request.id, event.res
+    );
+    match enqueue_completion(context, event) {
+        Ok(()) => {
+            debug!("finish_request: enqueued completion successfully");
+        }
+        Err(e) => {
+            warn!(
+                "finish_request: enqueue_completion failed: {:?}, ring may be full",
+                e
+            );
+        }
+    }
+    {
+        let mut inner = context.inner.lock();
+        inner.pending.remove(&request.id);
+        let previous = context.inflight.fetch_sub(1, Ordering::Release);
+        debug!(
+            "finish_request: inflight={}, pending={}",
+            previous - 1,
+            inner.pending.len()
+        );
+    }
+    context.inflight_wq.notify_all();
+}
+
+// Append one completion into the ring and wake waiters.
+fn enqueue_completion(context: &AioContext, event: IoEvent) -> StarryResult<()> {
+    let _ring = context.ring_lock.lock();
+    let head = checked_ring_head(context)?;
+    let tail = context.ring_tail.load(Ordering::Acquire) as u32 % context.ring_events;
+    let next_tail = if tail + 1 >= context.ring_events {
+        0
+    } else {
+        tail + 1
+    };
+    if next_tail == head {
+        return Err(StarryError::WouldBlock);
+    }
+
+    // Event data must be visible before publishing the new tail.
+    write_event_context(context, tail, &event)?;
+    write_ring_tail_context(context, next_tail)?;
+    context
+        .ring_tail
+        .store(next_tail as usize, Ordering::Release);
+    context.ready_count.store(
+        ring_ready_count(context.ring_events, head, next_tail),
+        Ordering::Release,
+    );
+    drop(_ring);
+    // Completion ring tail is published before waking completion waiters.
+    context.completion_source.notify(IoEvents::IN);
+    Ok(())
 }
 
 // Retrieve completed events from an AIO context.
@@ -1470,7 +1427,7 @@ pub fn sys_io_cancel(
     let context = lookup_context(current, ctx)?;
     let cb_ptr = iocb as usize;
 
-    let event = {
+    let (event, cancelled) = {
         let mut inner = context.inner.lock();
         // Linux AIO can only cancel requests still waiting in the queue here.
         let Some((&request_id, pending)) = inner
@@ -1483,33 +1440,30 @@ pub fn sys_io_cancel(
         if pending.running {
             return Err(StarryError::InvalidInput);
         }
+        let position = inner
+            .queue
+            .iter()
+            .position(|request| request.id == request_id)
+            .ok_or(StarryError::InvalidInput)?;
+        let cancelled = inner.queue.remove(position);
         let pending = inner
             .pending
             .remove(&request_id)
-            .ok_or(StarryError::InvalidInput)?;
-        let before = inner.queue.len();
-        inner.queue.retain(|request| request.id != request_id);
-        if inner.queue.len() != before {
-            context.queued_count.fetch_sub(1, Ordering::AcqRel);
-        }
-        inner.inflight = inner.inflight.saturating_sub(1);
-        IoEvent {
+            .expect("pending request was found");
+        context.queued_count.fetch_sub(1, Ordering::AcqRel);
+        context.inflight.fetch_sub(1, Ordering::Release);
+        let event = IoEvent {
             data: pending.data,
             obj: cb_ptr as u64,
             res: -(Errno::ECANCELED.into_raw() as i64),
             res2: 0,
-        }
+        };
+        (event, cancelled)
     };
-
-    result.vm_write(current, event)?;
+    drop(cancelled);
     context.inflight_wq.notify_all();
     context.work_wq.notify_one();
-    // Cancellation/accounting state is published before waking waiters.
-    unsafe {
-        context
-            .completion_wakers
-            .wake(IoEvents::IN | IoEvents::ERR | IoEvents::HUP)
-    };
+    result.vm_write(current, event)?;
     Ok(0)
 }
 

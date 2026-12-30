@@ -7,8 +7,7 @@ use core::{
 };
 
 use ax_lazyinit::OnceLock;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 
 use crate::{
     RuntimeError, RuntimeResult,
@@ -31,7 +30,7 @@ struct RawInputRuntime {
     available: RawSpinLock<Option<SpscConsumer<RxItem>>>,
     overflow: AtomicBool,
     progress: WaitQueue,
-    poll_source: Arc<PollSet>,
+    poll_source: Arc<Source>,
     worker_signal: FixedIrqWorkerSignal,
     irq_handle: OnceLock<ax_irq::IrqHandle>,
 }
@@ -92,7 +91,7 @@ fn init_raw_input() -> RuntimeResult<Arc<RawInputRuntime>> {
         available: RawSpinLock::new(Some(consumer)),
         overflow: AtomicBool::new(false),
         progress: WaitQueue::new(),
-        poll_source: Arc::new(PollSet::new()),
+        poll_source: Arc::new(Source::new()),
         worker_signal: FixedIrqWorkerSignal::new(),
         irq_handle: OnceLock::new(),
     });
@@ -147,10 +146,10 @@ fn run_raw_input_worker(runtime: Arc<RawInputRuntime>) -> ! {
             .wait()
             .unwrap_or_else(|error| panic!("raw console IRQ waiter could not quiesce: {error}"));
         runtime.progress.notify_all();
-        // SAFETY: the IRQ endpoint publishes queue and overflow state before
+        // The IRQ endpoint publishes queue and overflow state before
         // ringing the fixed worker. Readiness fanout runs here in task context
         // without holding a lock that a registered waker can re-enter.
-        unsafe { runtime.poll_source.wake(IoEvents::IN) };
+        runtime.poll_source.notify(IoEvents::IN);
     }
 }
 
@@ -218,6 +217,17 @@ fn publish_rx_item(
     }
 }
 
+impl Readiness for RawConsoleInput {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.runtime.poll_source, IoEvents::IN);
+        if self.has_pending() {
+            IoEvents::IN
+        } else {
+            IoEvents::empty()
+        }
+    }
+}
+
 impl RawConsoleInput {
     pub(crate) fn event_waker(&self) -> Waker {
         Waker::from(Arc::new(InputWake(self.runtime.clone())))
@@ -255,7 +265,7 @@ impl RawConsoleInput {
         }
     }
 
-    pub(crate) fn poll_source(&self) -> Arc<PollSet> {
+    pub(crate) fn poll_source(&self) -> Arc<Source> {
         self.runtime.poll_source.clone()
     }
 
@@ -314,7 +324,7 @@ mod tests {
             available: RawSpinLock::new(None),
             overflow: AtomicBool::new(false),
             progress: WaitQueue::new(),
-            poll_source: Arc::new(PollSet::new()),
+            poll_source: Arc::new(Source::new()),
             worker_signal: FixedIrqWorkerSignal::new(),
             irq_handle: OnceLock::new(),
         });
@@ -348,7 +358,7 @@ mod tests {
             available: RawSpinLock::new(None),
             overflow: AtomicBool::new(false),
             progress: WaitQueue::new(),
-            poll_source: Arc::new(PollSet::new()),
+            poll_source: Arc::new(Source::new()),
             worker_signal: FixedIrqWorkerSignal::new(),
             irq_handle: OnceLock::new(),
         };

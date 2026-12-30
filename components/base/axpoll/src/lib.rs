@@ -1,304 +1,257 @@
-//! Typed readiness capabilities independent of a queue or scheduler implementation.
+//! Readiness snapshots and cancellable, event-keyed notifications.
 
 #![no_std]
+#![feature(allocator_ext)]
 #![deny(missing_docs)]
 
 extern crate alloc;
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{marker::PhantomData, task::Waker};
+use alloc::{sync::Arc, vec::Vec};
+use core::{
+    future::poll_fn,
+    task::{Poll, Waker},
+};
 
 use bitflags::bitflags;
-use linux_raw_sys::general::*;
+
+pub mod mux;
+mod source;
+
+pub use source::{NotifyStats, Source, Subscription};
 
 bitflags! {
-    /// I/O readiness events.
+    /// Readiness bits, with the Linux poll ABI values.
     #[derive(Debug, Clone, Copy, Eq, PartialEq)]
     pub struct IoEvents: u32 {
         /// Available for read.
-        const IN     = POLLIN;
+        const IN     = 0x0001;
         /// Urgent data for read.
-        const PRI    = POLLPRI;
+        const PRI    = 0x0002;
         /// Available for write.
-        const OUT    = POLLOUT;
+        const OUT    = 0x0004;
         /// Error condition.
-        const ERR    = POLLERR;
+        const ERR    = 0x0008;
         /// Hang up.
-        const HUP    = POLLHUP;
+        const HUP    = 0x0010;
         /// Invalid request.
-        const NVAL   = POLLNVAL;
-        /// Equivalent to [`IN`](Self::IN).
-        const RDNORM = POLLRDNORM;
+        const NVAL   = 0x0020;
+        /// Normal data available for read.
+        const RDNORM = 0x0040;
         /// Priority band data can be read.
-        const RDBAND = POLLRDBAND;
-        /// Equivalent to [`OUT`](Self::OUT).
-        const WRNORM = POLLWRNORM;
+        const RDBAND = 0x0080;
+        /// Normal data can be written.
+        const WRNORM = 0x0100;
         /// Priority data can be written.
-        const WRBAND = POLLWRBAND;
+        const WRBAND = 0x0200;
         /// Message.
-        const MSG    = POLLMSG;
+        const MSG    = 0x0400;
         /// Remove.
-        const REMOVE = POLLREMOVE;
-        /// Stream socket peer closed connection, or shut down writing half.
-        const RDHUP  = POLLRDHUP;
-        /// Events reported even when callers did not request them.
+        const REMOVE = 0x1000;
+        /// Stream peer closed or shut down its write half.
+        const RDHUP  = 0x2000;
+        /// Events reported even when not requested.
         const ALWAYS_POLL = Self::ERR.bits() | Self::HUP.bits();
     }
 }
 
-/// Marker for a readiness observer that does not consume an event.
-pub enum SharedObserver {}
+/// An object that can publish subscriptions and return a readiness snapshot.
+pub trait Readiness {
+    /// Watch relevant sources before checking state. Return the full snapshot
+    /// regardless of interests, forwarding the same query through adapters.
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents;
 
-/// Marker for a waiter that competes to consume one readiness event.
-pub enum ExclusiveConsumer {}
-
-/// Selection mode attached to one readiness registration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RegistrationMode {
-    /// Every matching observer is notified.
-    Shared,
-    /// One matching consumer is notified by an ordinary wake transaction.
-    Exclusive,
-}
-
-/// An owned source registration whose drop cancels the exact registered entry.
-pub trait PollRegistration: Send {
-    /// Returns whether the source selected this registration for notification.
-    ///
-    /// Once true, the result remains true until the registration is dropped.
-    /// Sources publish this state before invoking the registered waker.
-    fn was_notified(&self) -> bool;
-}
-
-/// A readiness source capable of creating owned registrations.
-pub trait PollSource: Send + Sync {
-    /// Registers `waker` and returns the exact cancellation lease.
-    ///
-    /// # Safety
-    ///
-    /// Registration is task/deferred-context only. The caller must not invoke
-    /// it from hard IRQ, NMI, or a trap callback. A producer must publish its
-    /// readiness state before waking this registration, and the consumer's
-    /// next readiness check must observe that publication through the same
-    /// lock or a matching Release/Acquire synchronization pair.
-    unsafe fn register(
-        &self,
-        waker: &Waker,
-        interests: IoEvents,
-        mode: RegistrationMode,
-    ) -> Option<Box<dyn PollRegistration>>;
-}
-
-impl<T: PollSource + ?Sized> PollSource for Arc<T> {
-    unsafe fn register(
-        &self,
-        waker: &Waker,
-        interests: IoEvents,
-        mode: RegistrationMode,
-    ) -> Option<Box<dyn PollRegistration>> {
-        unsafe { self.as_ref().register(waker, interests, mode) }
+    /// Probe all channels without subscribing.
+    fn readiness(&self) -> IoEvents {
+        self.poll_ready(&mut Query::probe(IoEvents::all()))
     }
 }
 
-struct OwnedRegistration {
-    lease: Box<dyn PollRegistration>,
-    mode: RegistrationMode,
+/// Selection policy for a matching subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Deliver to every matching observer.
+    Shared,
+    /// Deliver to one observer, independently of consumer selection.
+    ExclusiveObserver,
+    /// Remove one successfully notified waiter for direct consumption.
+    Consumer,
 }
 
-/// Owns every readiness registration made by one polling attempt.
+/// Outcome of one attempt to deliver a notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Receipt {
+    /// Accepted; charge this role's budget.
+    Delivered,
+    /// Permanently invalid; detach without charging the budget.
+    Stale,
+    /// Keep the subscription and try the next candidate.
+    Skipped,
+}
+
+/// Deferred-context notification target. Concurrent producers can enter it
+/// concurrently. Persistent observers must check their current interest mask.
+pub trait Notify: Send + Sync {
+    /// Accept matching event bits, optionally with a synchronous wake hint.
+    /// The endpoint owner must retry transient failures until it obtains a
+    /// definitive outcome. The source does not retry or treat a temporary
+    /// delivery failure as a skipped candidate.
+    fn notify(&self, events: IoEvents, sync: bool) -> Receipt;
+}
+
+impl Notify for Waker {
+    fn notify(&self, _: IoEvents, _: bool) -> Receipt {
+        self.wake_by_ref();
+        Receipt::Delivered
+    }
+}
+
+/// Insufficient storage to arm the requested subscriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArmError;
+
+/// Check an operation, subscribe after the first pending result, and recheck.
 ///
-/// Dropping or resetting a registrar cancels every still-live source lease.
-#[must_use = "dropping the registrar immediately cancels its poll registrations"]
-pub struct PollRegistrar<M> {
-    waker: Waker,
-    registrations: Vec<OwnedRegistration>,
-    mode: PhantomData<fn() -> M>,
+/// Shared subscriptions live until completion, cancellation or waker migration.
+/// Direct epoll waiters use [`mux::Waiter`] to arbitrate selection and timeout.
+pub async fn wait_for<T>(
+    events: IoEvents,
+    mut check: impl FnMut() -> Poll<T>,
+    mut register: impl FnMut(&mut Query<'_>),
+) -> Result<T, ArmError> {
+    let mut subscriptions = Vec::<Subscription>::new();
+    let mut owner = None::<Arc<Waker>>;
+    poll_fn(move |cx| {
+        if let Poll::Ready(value) = check() {
+            return Poll::Ready(Ok(value));
+        }
+        if owner
+            .as_ref()
+            .is_some_and(|waker| waker.will_wake(cx.waker()))
+        {
+            return Poll::Pending;
+        }
+        let target = Arc::try_new(cx.waker().clone()).map_err(|_| ArmError)?;
+        owner = Some(target.clone());
+        subscriptions.clear();
+        let mut q = Query::observe(events, Role::Shared, false, target, &mut subscriptions);
+        register(&mut q);
+        let armed = q.finish();
+        // A published result wins even if a later source failed to arm.
+        match check() {
+            Poll::Ready(value) => Poll::Ready(Ok(value)),
+            Poll::Pending if armed.is_err() => Poll::Ready(Err(ArmError)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 
-impl<M> PollRegistrar<M> {
-    /// Creates an empty registrar for `waker`.
-    pub fn new(waker: &Waker) -> Self {
+/// One traversal of a readiness object and its underlying sources.
+pub struct Query<'a> {
+    interests: IoEvents,
+    role: Role,
+    persistent: bool,
+    observer: Option<(Arc<dyn Notify>, &'a mut Vec<Subscription>)>,
+    result: Result<(), ArmError>,
+}
+
+impl<'a> Query<'a> {
+    /// Build a snapshot-only query.
+    pub fn probe(interests: IoEvents) -> Self {
         Self {
-            waker: waker.clone(),
-            registrations: Vec::new(),
-            mode: PhantomData,
+            interests,
+            role: Role::Shared,
+            persistent: false,
+            observer: None,
+            result: Ok(()),
         }
     }
 
-    /// Cancels the previous polling attempt and starts one with `waker`.
-    pub fn reset(&mut self, waker: &Waker) {
-        self.registrations.clear();
-        self.waker.clone_from(waker);
-    }
-
-    /// Cancels every registration owned by this registrar.
-    pub fn clear(&mut self) {
-        self.registrations.clear();
-    }
-
-    /// Returns whether this registrar currently owns no registration.
-    pub fn is_empty(&self) -> bool {
-        self.registrations.is_empty()
-    }
-
-    /// Returns whether every owned lease is still waiting for a notification.
-    ///
-    /// A source removes the entry it notifies, so once any lease reports
-    /// [`PollRegistration::was_notified`] this attempt no longer covers every
-    /// source and its owner has to register again.
-    pub fn is_armed(&self) -> bool {
-        !self.registrations.is_empty()
-            && self
-                .registrations
-                .iter()
-                .all(|registration| !registration.lease.was_notified())
-    }
-
-    unsafe fn register_mode(
-        &mut self,
-        source: &dyn PollSource,
+    /// Append leases to caller-owned storage. On failure the caller must
+    /// discard the partial attempt after releasing any enclosing locks.
+    pub fn observe(
         interests: IoEvents,
-        mode: RegistrationMode,
-    ) {
-        if interests.is_empty() {
+        role: Role,
+        persistent: bool,
+        target: Arc<dyn Notify>,
+        subscriptions: &'a mut Vec<Subscription>,
+    ) -> Self {
+        Self {
+            interests,
+            role,
+            persistent,
+            observer: Some((target, subscriptions)),
+            result: Ok(()),
+        }
+    }
+
+    /// Current interests, not a filter for the returned snapshot.
+    pub fn interests(&self) -> IoEvents {
+        self.interests
+    }
+
+    /// Whether to subscribe to all potential channels across mask changes.
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    /// Whether this traversal collects subscriptions.
+    pub fn is_registering(&self) -> bool {
+        self.observer.is_some()
+    }
+
+    /// Requested delivery policy.
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// Watch the channels this source can produce.
+    pub fn watch(&mut self, source: &Source, channels: IoEvents) {
+        self.arm(source, channels, self.role);
+    }
+
+    /// Watch an auxiliary source without competing for either exclusive budget.
+    pub fn watch_shared(&mut self, source: &Source, channels: IoEvents) {
+        self.arm(source, channels, Role::Shared);
+    }
+
+    fn arm(&mut self, source: &Source, mut events: IoEvents, role: Role) {
+        let Some((target, subscriptions)) = &mut self.observer else {
+            return;
+        };
+        if !self.persistent {
+            events &= self.interests | IoEvents::ALWAYS_POLL;
+        }
+        if events.is_empty() || self.result.is_err() {
             return;
         }
-        if let Some(lease) = unsafe { source.register(&self.waker, interests, mode) } {
-            self.registrations.push(OwnedRegistration { lease, mode });
-        }
-    }
-}
-
-impl PollRegistrar<SharedObserver> {
-    /// Registers this observer in `source` for `interests`.
-    ///
-    /// # Safety
-    ///
-    /// Registration is task/deferred-context only.
-    pub unsafe fn register(&mut self, source: &dyn PollSource, interests: IoEvents) {
-        unsafe { self.register_mode(source, interests, RegistrationMode::Shared) };
-    }
-}
-
-impl PollRegistrar<ExclusiveConsumer> {
-    /// Returns whether an exclusive source selected this polling attempt.
-    ///
-    /// Consumptive sources use this to transfer still-available readiness to
-    /// the next exclusive waiter without turning ordinary wakeups into a
-    /// broadcast.
-    pub fn was_exclusively_notified(&self) -> bool {
-        self.registrations.iter().any(|registration| {
-            registration.mode == RegistrationMode::Exclusive && registration.lease.was_notified()
-        })
+        self.result = subscriptions
+            .try_reserve(1)
+            .map_err(|_| ArmError)
+            .and_then(|()| source.subscribe(events, role, target.clone()))
+            .map(|lease| subscriptions.push(lease));
     }
 
-    /// Registers this consumer as an exclusive waiter.
-    ///
-    /// # Safety
-    ///
-    /// Registration is task/deferred-context only.
-    pub unsafe fn register_exclusive(&mut self, source: &dyn PollSource, interests: IoEvents) {
-        unsafe { self.register_mode(source, interests, RegistrationMode::Exclusive) };
-    }
-
-    /// Registers this consumer as a shared observer at a composite boundary.
-    ///
-    /// # Safety
-    ///
-    /// Registration is task/deferred-context only.
-    pub unsafe fn register_shared(&mut self, source: &dyn PollSource, interests: IoEvents) {
-        unsafe { self.register_mode(source, interests, RegistrationMode::Shared) };
-    }
-}
-
-/// Capability for adding shared registrations to an owned attempt.
-pub trait SharedRegistrationSink {
-    /// Returns the waker owned by this registration attempt.
-    fn waker(&self) -> &Waker;
-
-    /// Adds a shared registration owned by this sink.
-    ///
-    /// # Safety
-    ///
-    /// Registration is task/deferred-context only.
-    unsafe fn register_shared(&mut self, source: &dyn PollSource, interests: IoEvents);
-}
-
-/// Capability for adding exclusive registrations to an owned attempt.
-pub trait ExclusiveRegistrationSink {
-    /// Returns the waker owned by this registration attempt.
-    fn waker(&self) -> &Waker;
-
-    /// Adds an exclusive registration owned by this sink.
-    ///
-    /// # Safety
-    ///
-    /// Registration is task/deferred-context only.
-    unsafe fn register_exclusive(&mut self, source: &dyn PollSource, interests: IoEvents);
-
-    /// Borrows this sink's shared-registration capability.
-    fn as_shared(&mut self) -> &mut dyn SharedRegistrationSink;
-}
-
-impl SharedRegistrationSink for PollRegistrar<SharedObserver> {
-    fn waker(&self) -> &Waker {
-        &self.waker
-    }
-
-    unsafe fn register_shared(&mut self, source: &dyn PollSource, interests: IoEvents) {
-        unsafe { self.register(source, interests) };
-    }
-}
-
-impl SharedRegistrationSink for PollRegistrar<ExclusiveConsumer> {
-    fn waker(&self) -> &Waker {
-        &self.waker
-    }
-
-    unsafe fn register_shared(&mut self, source: &dyn PollSource, interests: IoEvents) {
-        unsafe { self.register_shared(source, interests) };
-    }
-}
-
-impl ExclusiveRegistrationSink for PollRegistrar<ExclusiveConsumer> {
-    fn waker(&self) -> &Waker {
-        &self.waker
-    }
-
-    unsafe fn register_exclusive(&mut self, source: &dyn PollSource, interests: IoEvents) {
-        unsafe { self.register_exclusive(source, interests) };
-    }
-
-    fn as_shared(&mut self) -> &mut dyn SharedRegistrationSink {
-        self
-    }
-}
-
-/// A value that reports I/O readiness and publishes owned registrations.
-pub trait Pollable {
-    /// Polls for I/O events.
-    fn poll(&self) -> IoEvents;
-
-    /// Registers a shared readiness observer.
-    ///
-    /// # Safety
-    ///
-    /// Registration is task/deferred-context only.
-    unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents);
-
-    /// Registers a consumer that may sleep until readiness changes.
-    ///
-    /// The default preserves shared-observer semantics. Consumptive sources
-    /// override it and use the exclusive capability.
-    ///
-    /// # Safety
-    ///
-    /// Registration is task/deferred-context only.
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
+    /// Translate interests for a nested traversal, preserving any arm error.
+    pub fn with_interests<R>(
+        &mut self,
         events: IoEvents,
-    ) {
-        unsafe { self.register_shared(sink.as_shared(), events) };
+        f: impl FnOnce(&mut Query<'_>) -> R,
+    ) -> R {
+        let saved = core::mem::replace(&mut self.interests, events);
+        let result = f(self);
+        self.interests = saved;
+        result
+    }
+
+    /// Propagate an allocation failure in a nested traversal without
+    /// manufacturing readiness bits for the user.
+    pub fn fail_allocation(&mut self) {
+        self.result = Err(ArmError);
+    }
+
+    /// Check for an allocation failure anywhere in the traversal.
+    pub fn finish(self) -> Result<(), ArmError> {
+        self.result
     }
 }

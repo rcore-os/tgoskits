@@ -2,7 +2,7 @@
 #[cfg(feature = "graphics")]
 pub mod dmabuf;
 pub mod epoll;
-#[cfg(test)]
+#[cfg(all(test, axtest))]
 mod epoll_axtest;
 mod epoll_file;
 mod epoll_topology;
@@ -40,7 +40,7 @@ use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{DeviceId, FileTime, FilesystemId, Location};
-use axpoll::Pollable;
+use axpoll::Readiness;
 use downcast_rs::{DowncastSync, impl_downcast};
 use linux_raw_sys::general::{
     O_ACCMODE, O_PATH, O_RDWR, O_WRONLY, RLIMIT_NOFILE, STATX_ATTR_MOUNT_ROOT, STATX_BASIC_STATS,
@@ -52,6 +52,7 @@ pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot
 #[cfg(all(test, axtest))]
 pub(crate) use self::table::ensure_fd_capacity;
 pub use self::{
+    epoll::EpollLinks,
     fs::{Directory, File, ResolveAtResult, resolve_fd},
     io_uring::IoUring,
     net::Socket,
@@ -252,7 +253,7 @@ pub enum StatfsIdentity<'a> {
 }
 
 #[allow(dead_code)]
-pub trait FileLike: Pollable + DowncastSync {
+pub trait FileLike: Readiness + DowncastSync {
     /// Seek a special file using its own offset rules.
     ///
     /// Files without a seek operation return ESPIPE. Implementations own any
@@ -261,13 +262,10 @@ pub trait FileLike: Pollable + DowncastSync {
         Err(StarryError::from(crate::Errno::ESPIPE))
     }
 
-    /// Whether this file supports epoll interest registration.
-    ///
-    /// A file may provide synchronous poll readiness without supporting epoll
-    /// registration. Such file types must opt out here so epoll_ctl returns
-    /// EPERM before creating or looking up an interest.
-    fn supports_epoll(&self) -> bool {
-        true
+    /// Return the stable reverse links embedded in this open file description.
+    /// Snapshot-only files reject epoll_ctl even when they are always ready.
+    fn epoll_links(&self) -> Option<&EpollLinks> {
+        None
     }
 
     /// Validate write access before importing a user buffer.
@@ -1593,16 +1591,9 @@ mod tests {
         }
     }
 
-    impl axpoll::Pollable for CloseCounter {
-        fn poll(&self) -> axpoll::IoEvents {
+    impl axpoll::Readiness for CloseCounter {
+        fn poll_ready(&self, _: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
             axpoll::IoEvents::empty()
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: axpoll::IoEvents,
-        ) {
         }
     }
 

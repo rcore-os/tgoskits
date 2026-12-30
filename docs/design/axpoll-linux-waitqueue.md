@@ -1,383 +1,137 @@
-# axpoll Linux waitqueue semantics and registration ownership
+# 就绪查询、持久订阅和 epoll 候选交付
 
-## Status
+[议题 #3743](https://github.com/rcore-os/tgoskits/issues/3743) 记录了旧实现、Linux 7.4 PREEMPT_RT 的源码对照和 ABI 差异。
+这里定义迁移后的共同契约。**通知只要求重新检查，不承诺读取成功。**
+例如管道写入一个字节时，监听者需要知道状态可能变化，已经睡眠的读者也需要醒来。
+读者拿走字节以后，监听者完全可能查不到可读数据。这不是丢通知。
 
-This document defines the target architecture for the destructive `axpoll`
-registration redesign. The migration intentionally removes the fire-and-forget
-`Pollable::register` and `PollSet::register` interfaces. There is no compatibility
-adapter and no parallel legacy registration path.
+## 谁拥有状态
 
-## Problem
+| 所有者 | 唯一负责的状态 | 不应保存的副本 |
+| --- | --- | --- |
+| 文件、驱动、协议 | 缓冲区、计数、连接状态、信号 pending 及其发布顺序 | 每个观察者一份状态机 |
+| [`Source`](../../components/base/axpoll/src/source.rs) | 订阅身份、通道、选择策略、在途回执 | 线程可运行状态、文件强引用 |
+| [`ReadyQueue`](../../components/base/axpoll/src/mux.rs) | 本实例的候选、启用位、触发模式、正在交付的代次 | 可直接复制给用户的事件快照 |
+| [`ax-task`](../../components/runtime/ax-task/src/sync/wait_queue.rs) | 线程等待代次、park / 唤醒仲裁、期限 | 文件的可读写条件 |
 
-The existing `PollSet` stores at most 64 anonymous wakers. Registration has no
-owned result, so a caller cannot unregister an abandoned wait. Once the array is
-full, a new registration replaces an unrelated entry and wakes the displaced
-waker. `wake()` drains every matching entry, while individual users select
-between `wake()` and `wake_one()` by convention. The registration itself does
-not record whether the waiter observes readiness or competes to consume it.
+`axpoll` 0.8 是 `no_std + alloc` 组件。它提供查询、登记和候选队列，使用 `ax-sync` 的静态锁接口，不引用操作系统、调度器或 Linux UAPI。
+旧版分离的注册器、两组不安全 sink 和 `axpoll-set` 不再是可选路径。所有内部调用方需要同时迁移，不能只替换内核镜像中的一个包。
 
-Those properties violate three required invariants:
+## 先入链，再读状态
 
-1. cancellation and object teardown must remove the exact registration rather
-   than leave a stale waker until a later event;
-2. capacity pressure must never manufacture a readiness notification;
-3. one readiness transition must wake every non-exclusive observer and at most
-   one exclusive consumer, as a single atomic waitqueue decision.
+[查询接口](../../components/base/axpoll/src/lib.rs) 把“告诉我以后在哪里等”和“现在能做什么”放进同一次 `poll_ready` 调用。
+适配层向下传递同一份 `Query`，不能在中途变成只读快照。
 
-Starry pipe blocking I/O exposes the consequence directly. All blocked readers
-or writers are ordinary poll registrations, and every successful transfer wakes
-all matching tasks. The result is a thundering herd. The current LTP hackbench
-run at commit `8895ecd2e4` timed out at the fixed 1800-second budget; its completed
-process-mode samples had a 69.156 s single-CPU median and a 59.235 s four-CPU
-median. That evidence does not by itself assign all runtime cost to `axpoll`, but
-it establishes the workload and the fixed-budget regression boundary.
+1. 零超时、非阻塞和首轮已就绪可以只探测，不建订阅。实际 I/O 以操作本身是否返回 `WouldBlock` 为准。
+2. 真正需要等待时，临时查询登记本次关注的各通道。持久查询登记以后 MOD 可能启用的全部稳定通道，由候选端点按当前 mask 筛选。`watch_shared` 用于作业控制等辅助条件，不扣直接消费名额。
+3. 在入链后复核。若发布早于入链，复核必须能看到状态；若晚于入链，生产者必须能看到订阅。生产者用同一资源锁或配对的 Release/Acquire 发布状态，**退出资源锁后**派发。不能用一次无锁的“有人在等吗”跳过这一握手。
+4. 多源调用在外层检查 `Query::finish`。中途失败要释放已取得的部分订阅；一个已经能返回的结果不因后续挂链失败而被覆盖。中断、取消、超时及正常返回都结束临时订阅。消费型订阅被选中后若重试仍阻塞，需要重新入链。
+5. 线程是否真的睡下由现有执行器或精确的 `WaitQueueWakeToken` 决定。管道在仍可分配时准备等待端点，登记窗口遇到发布就取消本次入睡并复查。进入 Parking 后不申请可睡锁、不访问用户地址。旧令牌不得指向下一次等待。
 
-## Users and success criteria
+`axpoll::wait_for` 统一共享等待的登记、复核、任务 Waker 迁移与退订。进程生命期内的强制同步不是文件观察：例如 `execve` 已经开始终止其他线程，不能再因无法建立文件订阅而放弃等待。线程退出、命名空间销毁、作业继续、跟踪恢复和 `vfork` 完成直接使用调度器的 `WaitQueue`，不靠周期让出 CPU 取得进展。允许致命信号打断的等待还要复核持久退出原因。
 
-The direct users are reusable `axpoll` sources, ArceOS and Starry blocking I/O,
-Starry `poll`/`select`/`epoll`, ax-net transports, device IRQ readiness, process
-and signal waits, and long-lived readiness routers.
+### 一次发布有两个独立的竞争名额
 
-The redesign succeeds when:
+| 角色 | 普通发布 | 收到通知之后 |
+| --- | --- | --- |
+| `Shared` | 所有匹配者 | 保留至调用退出或注销 |
+| `ExclusiveObserver` | 找到实际唤醒直接等待者的观察端为止 | 保持持久订阅，排候选不等于消耗一个名额 |
+| `Consumer` | 选择一个有效直接等待者 | 成功后摘链；若没有消费且状态仍有效，由资源交接 |
 
-- waiter mode is explicit in the type-directed registration API;
-- every registration has one RAII owner and an exact unregister operation;
-- a readiness wake selects all matching shared observers and at most one
-  matching exclusive consumer;
-- wake callbacks never execute while the poll-state lock is held;
-- hard IRQ handlers publish readiness and use the typed IRQ-to-task bridge;
-  the deferred task then runs the same common wake-selection implementation;
-- a callback that re-registers cannot be consumed by the wake operation already
-  in progress;
-- there is no fixed waiter capacity, replacement wake, raw-pointer lifetime, or
-  legacy registration entry point;
-- all architectures share the same upper-layer implementation. A platform may
-  override a lower-level wake-delivery capability without changing registration
-  or selection semantics;
-- Starry pipe readiness transitions match Linux v7.1, including the deliberate
-  pipe-poll observer exception;
-- deterministic tests cover selection, cancellation, teardown, reentrancy,
-  more than 64 waiters, and IRQ wake behavior before performance comparison.
+`Delivered` 才计数；`Skipped` 保持登记但继续找，`Stale` 精确移除。调度器的 `Retry` 不是最终回执，由等待端点在源锁外负责推进，不能在通用队列里自旋。
+终态广播不受名额限制。区分观察和消费参照 Linux 的
+[等待队列选择](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/kernel/sched/wait.c#L79)
+和 [epoll 回执](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/fs/eventpoll.c#L1544)。
 
-## Crate and runtime layering
+- 管道保留读写两端、原子写、FIFO 打开代次、最后对端关闭以及剩余数据交接语义。`EPOLLEXCLUSIVE` 不能代替直接读者。
+- `eventfd` 等待的是计数条件，采用共享重查。信号量模式一次写 2 必须允许两个已阻塞读者各取 1。读已扣减就要通知写者，不能等用户复制成功。
+- `signalfd` 登记时的信号处理域和读取时的当前线程不同。共享处理域的线程共享通知；普通 fork 不应把父进程原有监听迁移到子进程。
+- 单个后端 Waker 是协议推进的接点，不是每个 epoll 的私有资源。后端变化需在稳定文件端转接并复核，不能靠用户空闲轮询刷新。
 
-`axpoll` is the single, pure `no_std` readiness capability crate. It owns the
-event type, `Pollable`, source/lease contracts, typed shared and exclusive
-registration sinks, and `PollRegistrar`. It does not depend on a scheduler,
-runtime, lock implementation, or concrete wait queue.
+## 哪些操作共用锁
 
-`axpoll-set` implements the common owned registration queue and wake selection
-algorithm using `axpoll` contracts. Its registry uses the repository's ordinary
-preemption-safe non-sleeping lock because registration and wake selection are
-task/deferred-only; it does not claim a hard-IRQ entry point. It does not depend
-on `ax-runtime` or `ax-task`. An
-architecture may replace a lower wake-delivery primitive without changing the
-queue contract or any upper-layer caller.
-
-`PollSet::wake_with()` keeps that separation explicit: selection, registration
-ownership, and cancellation remain in `axpoll-set`, while an OS adapter may
-consume each selected standard `Waker` through a scheduler-aware delivery
-function. Unknown Waker implementations must retain ordinary wake behavior.
-
-Filesystem nodes implement `axpoll::Pollable` directly. `axfs-ng-vfs` and
-`ax-fs-ng` do not define parallel filesystem event bits or a second poll trait,
-and their production dependency graph does not depend on `ax-runtime`. Host
-tests still link `ax-runtime` as the repository's external `ax-sync` provider;
-that test-only linkage does not expose runtime types through the VFS API.
-Making the runtime implement a VFS-owned poll interface would either create the
-reverse dependency
-`ax-runtime -> ax-fs-ng -> axfs-ng-vfs -> ax-runtime` or require a global
-callback adapter. Both forms duplicate ownership and are rejected.
-
-Portable drivers use the same split: readiness contracts come from `axpoll`,
-the common task-context registry comes from `axpoll-set`, and hard IRQ endpoints
-publish only preallocated atomic state. In particular, AIC8800 no longer vendors
-a fixed-capacity poll set; its task workers retain owned registrars while the
-SDIO IRQ path continues to use its single-waiter atomic notification endpoint.
-
-Each OS composes the same source and registrar implementation with its own task
-blocking boundary. `ax-task` only supplies standard task wakers and activation;
-it does not own I/O registrations or Linux poll/epoll policy. A `Future` is used
-only at the top task wait boundary, where Rust's cancellation lifetime is useful;
-the source, VFS, and queue layers remain synchronous capabilities.
-
-The syscall layer must also preserve Linux's synchronous I/O fast path. A direct
-read or write attempts the source operation before constructing a task future or
-allocating registration state. Only a real `WouldBlock` result enters the
-`PollRegistrar` future below. This keeps cancellation ownership on the blocking
-path without charging ready I/O for an executor, and it does not create a second
-waiter-selection algorithm beside `PollSet`.
-
-## Non-goals
-
-- This change does not add scheduler-specific policy to `axpoll`. The scheduler
-  still decides when an activated task runs.
-- It does not invoke arbitrary Rust `Waker`s from hard IRQ. Registration and
-  wake selection are task/deferred-context operations; an IRQ handler publishes
-  state and notifies the owning service through the typed IRQ-to-task bridge.
-- It does not infer exclusivity from event bits, file type, architecture, or the
-  fact that a future blocks. Callers choose a typed capability.
-- It does not make `poll`, `select`, or target-file epoll interest exclusive.
-  They are observers even though the syscall task itself sleeps.
-- It does not widen timeouts to hide wake or scheduling regressions.
-
-## Linux v7.1 PREEMPT_RT reference semantics
-
-Linux stores a waitqueue entry with `WQ_FLAG_EXCLUSIVE`. In
-`kernel/sched/wait.c::__wake_up_common()`, matching non-exclusive entries are
-woken without consuming the exclusive quota, while a callback that successfully
-wakes an exclusive entry consumes one unit. With the ordinary pipe wake helper,
-the quota is one.
-
-`fs/pipe.c` uses `wait_event_interruptible_exclusive()` for blocking pipe reads
-and writes. A read wakes a writer on the full-to-not-full transition. A write
-wakes a reader on the empty-to-nonempty transition. `pipe_poll()` registers
-non-exclusive observers before checking state and sets `poll_usage`; once poll
-has observed the pipe, Linux intentionally preserves broader reader notification
-for epoll compatibility even when a write begins with a non-empty pipe.
-
-Those data/space handoffs use `wake_up_interruptible_sync_poll()`. Its `WF_SYNC`
-hint makes the scheduler discount a waker that promises to sleep soon and keeps
-EEVDF from forcing an early ping-pong preemption inside the migration-cost
-window. Terminal close notifications remain ordinary wake-all transitions.
-
-These are waitqueue semantics, not x86 behavior. Architecture code may optimize
-the final task notification, but it must not select different waiters.
-
-## Type and ownership model
-
-### Waiter modes
-
-`axpoll` exposes two public, uninhabited marker modes:
-
-- `SharedObserver`: readiness observers such as `poll`, `select`, target-file
-  epoll interests, monitoring APIs, and long-lived router registrations;
-- `ExclusiveConsumer`: blocking reads, writes, accepts, sends, receives, and
-  epoll-wait tasks that compete to consume one readiness transition.
-
-`PollRegistrar<M>` is `#[must_use]`, non-cloneable, and owns every registration
-made during one polling attempt. A registrar stores its current waker and a set
-of erased registration leases whose mode was fixed by the capability used to
-create them. Dropping or resetting the registrar unregisters every exact ID.
-Ready, timeout, signal interruption, future cancellation, epoll deletion, and
-object shutdown therefore use the same release mechanism.
-
-The public mode types prevent a shared-only caller from registering an exclusive
-waiter. An exclusive registrar can deliberately accept shared registrations for
-composite observer boundaries. This is required for `poll` and `select`: their
-outer future is one sleeping task, but every target-file registration remains a
-shared observation.
-
-### Object-safe `Pollable`
-
-`Pollable` remains usable behind `dyn FileLike` and socket trait objects. Its two
-registration methods accept sealed object-safe sinks:
-
-```rust,ignore
-pub trait Pollable {
-    fn poll(&self) -> IoEvents;
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn SharedRegistrationSink,
-        events: IoEvents,
-    );
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.register_shared(sink.as_shared(), events) };
-    }
-}
+```mermaid
+flowchart TD
+    G["图事务：仅检查或修改关系"] --> C["实例控制和交付：可睡互斥"]
+    C --> R["本实例候选短锁"]
+    C --> D["嵌套复核：父到子"]
+    P["资源状态：发布后解锁"] -.-> S["每源登记短锁：选取一批"]
+    S -. "解锁后通知" .-> R
+    R -. "解锁后" .-> W["激活线程、通知上层"]
+    F["文件反向链接：摘取后解锁"] -.-> X["按代次注销"]
+    X --> G
 ```
 
-The default is the common, semantically safe observer implementation. Sources
-whose state is consumed by one operation override `register_exclusive()` and
-use the sink's exclusive capability. This is a default implementation, not a
-compatibility path: the old method no longer exists, and the selected mode is
-recorded in the only registry.
+实线是允许的取锁方向，虚线表示前一把锁已释放。普通 MOD、等待扫描和通知不依赖全局图锁。
+图约束、控制和交付是任务态工作；`ax-sync` 的一般契约不承诺优先级继承，
+本项目的 [运行时绑定](../../components/runtime/ax-runtime/src/sync_provider/mutex.rs) 才把互斥请求交给原生 PI 算法。
+宿主锁替身不能证明实时性。
 
-Composite sources propagate the capability required by their abstraction:
+| 临界区 | 只负责 | 必须留在外面 |
+| --- | --- | --- |
+| 每源登记 | 三条角色链、精确摘链、固定批量的游标与引用交接 | 扩容、调用目标、调度、释放最后一个目标 |
+| 每实例候选 | 校验 `WatchId`、筛选事件、改成员关系和扫描状态 | 文件探测、分配、用户复制、通知父实例 |
+| 实例控制与交付 | 键索引、配置和交付事务；同实例可跨复制 | 获取全局图锁、清理可能重入的最后一个文件引用 |
+| 文件反向链接 | 接入、摘取失效关系 | 调用实例注销、持锁进入图事务 |
+| IRQ / 延后执行 | 中断侧确认、屏蔽、写预备状态并激活固定 owner | 中断侧执行任意回调、等待可睡锁或析构文件 |
 
-- direct pipe/socket/file blocking I/O overrides to exclusive;
-- `FdPollSet` always fans out shared registrations to its files;
-- an epoll interest owns a shared registrar for its target file;
-- each concurrent `epoll_wait` future owns a separate exclusive registrar for
-  the epoll ready source;
-- network/device routers own shared registrars until their worker shuts down.
+不把模式、所有者、注册关系和是否排队再拆成多把互相依赖的 watch 锁。
+同实例交付互斥跨复制能阻止 MOD 改写本条数据，代价是缺页会拖慢同实例控制。不能因此把原始自旋锁也带过复制。
+锁序调整必须整体完成：若增删先拿图锁，而扫描持实例锁进入图清理，就会互等。
+扫描发现失效项应退出最外层控制域，再按身份清理。持锁路径及错误返回都要考虑临时强引用恰好是最后一份。
 
-### Registry and lease lifetime
+### 存储、取消与并发通知
 
-`PollSet` lazily creates an `Arc<PollState>`. `PollState` contains one
-preemption-safe task-context lock protecting an ordered dynamic entry vector, a
-monotonically increasing
-registration ID, and a closed flag. A lease holds the same `Arc` and its unique
-ID. Exact unregister searches for that ID and removes only that entry.
+源和候选使用[分段槽](../../components/base/axpoll/src/mux/slots.rs)。段按几何级数增长，在锁外准备容量，锁内重查并安装，不搬动旧槽。
+每个源用入链序号截定本轮边界。每批只检查有限个槽，最后一个游标临时保留位置，取消不能把下一批带到复用后的其他登记。
+批量是临界区的工作上限，不是可登记人数上限。广播成本与检查到的登记数相关，不是常数时间。
 
-The `Arc` is not a second owner of the public `PollSet`; it is a lifetime-safe
-tombstone for outstanding leases. `PollSet::drop()` first marks the state closed
-and drains registered entries. Later lease destruction can safely observe that
-its ID has already been removed. No lease contains a borrow or raw pointer back
-to the `PollSet`, and no self-referential future is required.
+`Subscription` 不可复制，析构使原登记失效并精确摘链。在途批次拥有旧目标的短引用，不获得新占用者的权限。
+因此退订不需要等下一次通知，也不意味着已经开始的回调完全退出。文件侧不能把借用的局部数据交给回调；epoll 端点只保留弱队列引用和带代次的身份。
 
-Every sink call creates its own exact lease. The public `PollSource` contract
-does not accept caller-defined integer identity keys, so two distinct sources
-cannot be accidentally merged. A new polling attempt first drops the previous
-attempt's leases, then performs operation/register/recheck. This keeps the Linux
-prepare-to-wait ordering without accumulating stale entries.
+## epoll 交付事务
 
-## Wake transaction
+```mermaid
+stateDiagram-v2
+    [*] --> Arming: ADD
+    Arming --> Idle: 未就绪且无在途通知
+    Arming --> Queued: 就绪或登记期间收到提示
+    Idle --> Queued: 匹配通知
+    Queued --> Claimed: 取队首
+    Claimed --> Claimed: 再次通知，记录 again
+    Claimed --> Queued: 复制失败回队首，LT 或 again 回队尾
+    Claimed --> Idle: 复核过期或 ET 已交付且无 again
+    Claimed --> Disabled: ONESHOT 复制成功
+    Disabled --> Arming: MOD
+```
 
-At the start of a wake, the registry snapshots the next registration ID. Only
-entries older than that boundary belong to the transaction. The wake loop then:
+1. **ADD**：用 fd 与打开文件身份组成键。检查可监听能力、配额、环、最大四条嵌套边及反向路径。取得不可交付的槽，再挂稳定订阅并复核，最后发布。失败逆序退订，不能留下半个 watch。图限制与配额错误不能混同内存不足。
+2. **通知**：端点只排候选，不执行目标文件的查询。一次真实发布可以再次提示父实例，不能仅用空转非空判断边沿。直接 `epoll_wait` 与观察该实例的 `poll` 或父 epoll 分开登记。
+3. **WAIT**：空时不碰兴趣表。取进入扫描时的候选数为预算，受 `maxevents` 限制。逐项在当前线程复核。`poll(epfd)` 只能检查子项，不能消费它的 ONESHOT；仍有有效子项返回 `IN | RDNORM`。
+4. **提交**：成功复制这一条后才 `commit`。首条复制失败返回 `EFAULT`，后续失败返回已完成数，未交付条目恢复到队首。LT 和扫描中新到的提示回队尾，其余未访问者优先。仍有候选要交接给下个等待者，但 LT 回队本身不是上游的新 ET 边沿。
+5. **MOD / DEL / close**：MOD 保留旧过滤和候选，记录复核期间到达的事件位。复核成功才原位切换数据和过滤，合并新过滤下的提示；失败保留原配置，不虚构可读事件。DEL 先作废代次、摘候选，再锁外撤订，代次用尽则退役。关闭单个 dup 不代表最后释放，fd 复用不是同一个文件。目标最终释放与 DEL 竞争时，只有成功撤销原身份的一方回收。
 
-1. locks the state and removes the next matching shared entry or, if the quota
-   remains, the first matching exclusive entry below the boundary;
-2. unlocks the state;
-3. invokes that entry's waker;
-4. repeats until all matching shared entries and one exclusive entry have been
-   removed.
+### 定时器响了，事件归谁
 
-New registrations made by a reentrant callback receive IDs at or above the
-snapshot boundary and are not consumed by the current wake. Ordered removal
-preserves first-exclusive fairness. No temporary vector or stack capacity is
-needed. Registration and selection are task/deferred-only. Hard IRQ never calls
-an erased `Waker`; it publishes readiness and uses the runtime's typed IRQ-to-task
-notification capability, after which the same `wake()` transaction runs.
-For Linux pipe handoffs, `wake_with()` invokes the ArceOS executor's synchronous
-wake adapter at step 3; it does not change which entries the transaction chose.
+Linux 的 [`ep_poll`](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/fs/eventpoll.c#L2269-L2403) 在定时器返回后还检查等待项是否已经被唤醒方摘走。
+这里用一次性 `Waiter` 和同一个原子状态代替对链表的观察。回调先取得 `SELECTED`，于是即使定时器先返回，本轮也有权复核候选；退订先写入 `RETIRED`，回调就不能再扣这个名额，应继续找下一个等待者。
+已选中不保证事件仍然有效，其他线程可能已经取走数据。复核没有结果才按原绝对期限和信号状态决定返回或用新凭据重新等待。
+普通信号不抢在可交付事件之前；致命退出不再取事件，按 [`ep_send_events`](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/fs/eventpoll.c#L2142-L2156) 交接给下个等待者。普通超时退出本身不再额外发布一次通知。
 
-The registry lock orders registration visibility and wake selection, but it is
-not the readiness data lock. Each source must publish readiness before `wake()`
-and make the next readiness check observe it through the same source lock or a
-matching Release/Acquire pair. This is the Rust equivalent of Linux's
-publish-before-wake ordering; a generic fence inside `axpoll-set` cannot replace
-the source's synchronization because the readiness state is owned elsewhere.
+## 验证与性能比较
 
-Closing uses the same lock-remove-unlock-wake loop with all modes selected. A
-close callback cannot register through a dropped `PollSet`; the closed state also
-rejects any in-flight attempt before it can create a lease.
+功能验证优先复用 [LTP 正式用例](../../tests/system/starry/qemu/standard/system/ltp/ltp-syscalls/cases.txt)。
+内核登记窗口、并发取消、旧代次、最后引用及 ArceOS 行为需要独立的定向证据。
+不能用只验证文件可读的用例替代“两个已睡眠的读者都前进”，也不能用看门狗等待代替入睡屏障。
 
-## Future protocol
+- 管道综合路径采用[现有 LTP hackbench](../../tests/benchmarks/starry/qemu/ltp-hackbench/README.md)。
+  `cargo xtask benchmark --os starry --test ltp-hackbench` 分别运行原基线和候选；
+  Linux 端使用 `--os linux` 和明确的 `--linux-kernel`。固定 QEMU、镜像版本和亲和性，记录进程/线程各 1、4 CPU 的原始五轮及中位数。短 smoke 不作性能证据。
+- `perf bench epoll wait` 的持续写入偏向繁忙吞吐，不能证明空等不扫表。另以同一份用户态负载区分
+  `K=0/1/密集`，分别记录 wait、ADD/MOD/DEL、共享/独立实例竞争与写入到读者返回。
+  规模取共同可达的 `N=1/1000/10000`，条件允许扩至十万；报告实际 fd 限额和有效样本。
+- 未插桩版本用于性能对比，单列诊断构建的访问数、分配和锁等待/持有时间。
+  空等待访问零个目标，平坦单候选不扫表，稳定通知不分配，零超时不登记不 park。
+  结果超过基线波动时复测定位，不能把 QEMU 总启动时间或一次调度往返当成唤醒尾延迟。
 
-After a synchronous syscall attempt reports `WouldBlock`, the central blocking
-helper becomes a concrete future rather than a `poll_fn` whose temporary
-registration has no owner. Each slow-path poll follows this sequence:
-
-1. remove the previous attempt's leases;
-2. attempt the operation;
-3. if it would block, register the current waker with the required mode;
-4. retry the operation to close the state/register race;
-5. return `Pending` only while the registrar owns the live leases.
-
-Returning `Ready` clears the leases before exposing the result. Dropping the
-future on cancellation, timeout, or signal interruption performs the same exact
-cleanup through `PollRegistrar::drop()`.
-
-Non-central `poll_fn` users must become small named futures or explicitly retain
-a registrar in their future state. Fire-and-forget helper methods that only
-accept `&Waker` are removed or changed to register into the caller's sink.
-
-## Epoll ownership
-
-An `EpollInterest` owns the shared registrar that watches one target file. Add
-creates it; rearm replaces it in task context; modify and delete explicitly drop
-the previous registrar outside topology and target locks. Ready-queue callbacks
-hold only weak epoll/interest references and publish epoll-owned state. They do
-not poll, register, unregister, or acquire target locks.
-
-The epoll object contains the readiness source, not a single waiter lease.
-Every concurrent `epoll_wait` future owns its own exclusive registrar. Storing a
-single lease in `EpollInner` would make waiters replace one another and violate
-the one-owner rule.
-
-## Starry pipe transitions
-
-The pipe keeps separate readiness sources for readers and writers, but the wake
-decision is derived from state transitions under the pipe lock:
-
-- commit data after observing empty: publish `IN`, wake all shared reader
-  observers and one exclusive reader;
-- free capacity after observing full: publish `OUT`, wake all shared writer
-  observers and one exclusive writer;
-- a successful read from an already non-full pipe does not wake writers;
-- a successful write to an already non-empty pipe does not wake blocking
-  readers, except that a prior shared poll/epoll registration marks poll usage
-  and preserves Linux's broader observer notification rule.
-
-The state is published before wake, and no pipe buffer lock is held while wakers
-run. EOF/error transitions use the same mode-aware wake transaction.
-
-Pipe `read` and `write` first execute this state transition synchronously with
-an unselected wake token. A completed operation returns directly. Only an empty
-read or full write with a live peer enters the exclusive `PollSet` future and
-retries after registration. Pipe-local scheduler wait queues are deliberately
-absent: adding them would give the same readiness source two independent owners
-for waiter selection and cancellation.
-
-## Rejected alternatives
-
-### Keep `register` and add `register_exclusive`
-
-This leaves fire-and-forget lifetime, stale cancellation entries, ambiguous
-defaults, and two caller conventions. It is a compatibility layer and is
-rejected.
-
-### Keep 64 slots and reserve part for exclusive waiters
-
-Partitioning capacity only changes which correct waiter is discarded. Waking a
-displaced waiter remains a fabricated event. It also makes behavior depend on
-load rather than readiness and is rejected.
-
-### Store raw pointers or borrowed unregister tokens
-
-The future and `PollSet` lifetimes are not naturally nested across trait objects,
-epoll interests, and cancellation. Raw pointers move the lifetime proof into
-unsafe teardown paths. Shared state plus a unique ID expresses the proof in safe
-ownership and is preferred.
-
-### Wake under the registry lock
-
-It would avoid extracting entries but permits waker reentry into the same poll
-source and creates lock-order cycles with files, sockets, epoll, and the runtime.
-Callbacks must remain outside locks.
-
-### Add a second waiter-selection algorithm for IRQ context
-
-Two algorithms invite semantic drift and retain a hard capacity at the most
-sensitive boundary. Hard IRQ therefore performs no waiter selection: it only
-publishes readiness and notifies the typed IRQ-to-task bridge. The deferred
-service runs the single generation-bounded `PollSet::wake()` implementation.
-
-## Validation plan
-
-Lowest-layer deterministic tests must first fail with the old semantics, then
-pass through the same production API:
-
-1. one wake notifies every matching shared registrar and exactly one of several
-   exclusive registrars; a second wake selects the next exclusive registrar;
-2. dropping or resetting a registrar removes the exact entry and it is never
-   woken later;
-3. repeated re-poll and cancellation do not grow the registry;
-4. dropping a `PollSet` wakes and drains each entry once, and later registrar
-   destruction is safe;
-5. a reentrant waker can register again without deadlock and the new entry is
-   not consumed by the in-progress transaction;
-6. more than 64 live registrars remain registered without displacement wake;
-7. QEMU integration tests verify that the runtime IRQ-to-task handoff publishes
-   readiness before the deferred service runs the same shared/exclusive
-   selection transaction.
-
-Starry QEMU regressions then verify pipe reader and writer exclusivity, shared
-poll/epoll fanout alongside one exclusive consumer, transition-only wakeups, and
-the `poll_usage` exception. Network, process, signal, and epoll lifecycle tests
-cover cancellation and deletion. Final validation uses the requested three-OS
-clippy configurations, the four-architecture target matrix, the unchanged LTP
-hackbench workload, and the current-head remote CI.
-
-Linux RT and `dev` fixed benchmark results will be recorded once in the scheduler
-audit document. Temporary rootfs and runner artifacts used to obtain them are
-removed after recording; later work compares against the document instead of
-rerunning those fixed baselines.
+这些是验收条件，不是已取得的测量值或最坏实时上界。基线只用于性能对照。回滚需整体退回相关提交、锁文件和镜像，不在运行中转换登记对象。

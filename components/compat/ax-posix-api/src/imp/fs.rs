@@ -8,7 +8,8 @@ use ax_fs_ng::{
     FileTime, TimeUpdate,
     fops::{DirHandle, OpenEntry, OpenOptions},
 };
-use ax_io::{PollState, SeekFrom};
+use ax_io::SeekFrom;
+use axpoll::{IoEvents, Query, Readiness};
 
 use super::fd_ops::{FileLike, get_file_like};
 use crate::{PosixError, PosixResult, ctypes, sync::Mutex, utils::char_ptr_to_str};
@@ -162,6 +163,12 @@ impl Directory {
     }
 }
 
+impl Readiness for File {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.inner.lock().poll_ready(q)
+    }
+}
+
 impl FileLike for File {
     fn read(&self, buf: &mut [u8]) -> PosixResult<usize> {
         Ok(self.inner.lock().read(buf)?)
@@ -180,17 +187,14 @@ impl FileLike for File {
         self
     }
 
-    fn poll(&self) -> PosixResult<PollState> {
-        Ok(PollState {
-            readable: true,
-            writable: true,
-            read_readiness_version: 0,
-            write_readiness_version: 0,
-        })
-    }
-
     fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {
         Ok(())
+    }
+}
+
+impl Readiness for Directory {
+    fn poll_ready(&self, _q: &mut Query<'_>) -> IoEvents {
+        IoEvents::IN | IoEvents::RDNORM
     }
 }
 
@@ -209,15 +213,6 @@ impl FileLike for Directory {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Send + Sync> {
         self
-    }
-
-    fn poll(&self) -> PosixResult<PollState> {
-        Ok(PollState {
-            readable: true,
-            writable: false,
-            read_readiness_version: 0,
-            write_readiness_version: 0,
-        })
     }
 
     fn set_nonblocking(&self, _nonblocking: bool) -> PosixResult {

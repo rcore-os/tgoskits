@@ -57,7 +57,6 @@ linux = [
     "dep:axklib",
     "dep:axplat-arch",
     "dep:axpoll",
-    "dep:axpoll-set",
     "dep:bitmaps",
     "dep:chacha20",
     "dep:chrono",
@@ -212,7 +211,6 @@ axaddrspace = { workspace = true, optional = true }
 axvm-execution = { workspace = true, optional = true }
 axvm-types = { workspace = true, optional = true }
 axpoll = { optional = true, workspace = true }
-axpoll-set = { workspace = true, optional = true }
 bitflags = { workspace = true }
 bitmaps = { workspace = true, optional = true }
 bytemuck = { workspace = true, features = [

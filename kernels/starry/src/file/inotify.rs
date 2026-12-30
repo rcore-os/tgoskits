@@ -11,8 +11,7 @@ use core::{
 };
 
 use ax_lazyinit::LazyLock;
-use axpoll::{IoEvents, Pollable};
-use axpoll_set::PollSet;
+use axpoll::{IoEvents, Query, Readiness, Source};
 use linux_raw_sys::{
     general::{
         IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR,
@@ -49,9 +48,10 @@ struct InotifyState {
 }
 
 pub struct Inotify {
+    epoll_links: crate::file::EpollLinks,
     non_blocking: AtomicBool,
     state: Mutex<InotifyState>,
-    poll_rx: PollSet,
+    poll_rx: Source,
 }
 
 static INOTIFY_INSTANCES: LazyLock<Mutex<Vec<Weak<Inotify>>>> =
@@ -60,12 +60,13 @@ static INOTIFY_INSTANCES: LazyLock<Mutex<Vec<Weak<Inotify>>>> =
 impl Inotify {
     pub fn new() -> Arc<Self> {
         let inotify = Arc::new(Self {
+            epoll_links: crate::file::EpollLinks::new(),
             non_blocking: AtomicBool::new(false),
             state: Mutex::new(InotifyState {
                 next_wd: 1,
                 ..InotifyState::default()
             }),
-            poll_rx: PollSet::new(),
+            poll_rx: Source::new(),
         });
         INOTIFY_INSTANCES.lock().push(Arc::downgrade(&inotify));
         inotify
@@ -100,7 +101,7 @@ impl Inotify {
         Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
         drop(state);
         // Inotify event is queued before waking readers.
-        unsafe { self.poll_rx.wake(IoEvents::IN) };
+        self.poll_rx.notify(IoEvents::IN);
         Ok(())
     }
 
@@ -136,7 +137,7 @@ impl Inotify {
         }
         drop(state);
         // Inotify events are queued before waking readers.
-        unsafe { self.poll_rx.wake(IoEvents::IN) };
+        self.poll_rx.notify(IoEvents::IN);
     }
 
     fn notify_delete(&self, path: &str, is_dir: bool) {
@@ -166,7 +167,7 @@ impl Inotify {
         state.watches.retain(|_, watch| watch.path != path);
         drop(state);
         // Delete events are queued before waking readers.
-        unsafe { self.poll_rx.wake(IoEvents::IN) };
+        self.poll_rx.notify(IoEvents::IN);
     }
 
     fn push_event(queue: &mut VecDeque<Vec<u8>>, wd: i32, mask: u32, name: Option<&str>) {
@@ -193,6 +194,10 @@ impl Inotify {
 }
 
 impl FileLike for Inotify {
+    fn epoll_links(&self) -> Option<&crate::file::EpollLinks> {
+        Some(&self.epoll_links)
+    }
+
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Pseudo(
             linux_raw_sys::general::ANON_INODE_FS_MAGIC,
@@ -275,31 +280,12 @@ impl FileLike for Inotify {
     }
 }
 
-impl Pollable for Inotify {
-    fn poll(&self) -> IoEvents {
+impl Readiness for Inotify {
+    fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        q.watch(&self.poll_rx, IoEvents::IN);
         let mut events = IoEvents::empty();
         events.set(IoEvents::IN, !self.state.lock().queue.is_empty());
         events
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_rx, IoEvents::IN) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_exclusive(&self.poll_rx, IoEvents::IN) };
-        }
     }
 }
 

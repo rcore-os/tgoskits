@@ -16,8 +16,8 @@ use core::{
 };
 
 use ax_lazyinit::LazyLock;
-use axpoll::IoEvents;
-use axpoll_set::PollSet;
+use ax_std::os::arceos::task::sync::WaitQueue;
+use axpoll::{IoEvents, Source};
 
 use super::{
     Cred, IoPriorityExit, IoPriorityTarget, Process, ProcessCpuTime, ProcessData, ProcessGroup,
@@ -231,7 +231,7 @@ pub struct PidNamespace {
     level: u32,
     parent: Option<PidNamespaceRef>,
     state: RawSpinLock<PidNamespaceState>,
-    task_exit_event: PollSet,
+    task_exit_event: WaitQueue,
 }
 
 pub static ROOT_PID_NS: LazyLock<PidNamespaceRef> =
@@ -266,7 +266,7 @@ impl PidNamespace {
                 by_number: BTreeMap::new(),
                 by_identity: BTreeMap::new(),
             }),
-            task_exit_event: PollSet::new(),
+            task_exit_event: WaitQueue::new(),
         }
     }
 
@@ -524,28 +524,25 @@ pub struct PidNamespaceShutdown<'a> {
 
 impl PidNamespaceShutdown<'_> {
     pub fn wait_for_descendants_exit(&self) {
-        super::future::block_on(super::process_wait::wait_on_pollset(
-            &self.namespace.task_exit_event,
-            || {
-                let has_unexited_descendants = {
-                    self.namespace
-                        .published_members()
-                        .into_iter()
-                        .any(|identity| {
-                            // Linux's zap_pid_ns_processes waits for one retained
-                            // PID when the leader executes teardown and two when a
-                            // non-leader does: the namespace init identity plus
-                            // the current teardown task. The executor has already
-                            // retired its runtime link, but excluding its stable
-                            // identity keeps the count aligned with Linux.
-                            identity.id() != self.init
-                                && identity.id() != self.executor
-                                && identity.has_unexited_task()
-                        })
-                };
-                (!has_unexited_descendants).then_some(())
-            },
-        ));
+        self.namespace.task_exit_event.wait_until(|| {
+            let has_unexited_descendants = {
+                self.namespace
+                    .published_members()
+                    .into_iter()
+                    .any(|identity| {
+                        // Linux's zap_pid_ns_processes waits for one retained
+                        // PID when the leader executes teardown and two when a
+                        // non-leader does: the namespace init identity plus
+                        // the current teardown task. The executor has already
+                        // retired its runtime link, but excluding its stable
+                        // identity keeps the count aligned with Linux.
+                        identity.id() != self.init
+                            && identity.id() != self.executor
+                            && identity.has_unexited_task()
+                    })
+            };
+            !has_unexited_descendants
+        });
         self.namespace.finish_shutdown(self.init);
     }
 }
@@ -635,7 +632,7 @@ impl PidReservation {
         let identity = Arc::new(PidIdentity {
             id: identity_id,
             bindings: identity_bindings,
-            thread_pidfd_event: Arc::new(PollSet::new()),
+            thread_pidfd_event: Arc::new(Source::new()),
             ptrace_tracees_registered: AtomicBool::new(false),
             state: RawSpinLock::new(PidIdentityState {
                 publication: PidIdentityPublication::Reserved,
@@ -742,7 +739,7 @@ struct PidIdentityState {
     process_group: Weak<ProcessGroup>,
     session: Weak<Session>,
     process_lifecycle: ProcessLifecycle,
-    process_exit_event: Option<Arc<PollSet>>,
+    process_exit_event: Option<Arc<Source>>,
 }
 
 impl PidIdentityState {
@@ -783,7 +780,7 @@ pub(crate) struct ZombieSnapshot {
 pub struct PidIdentity {
     id: PidIdentityId,
     bindings: Arc<[PidBinding]>,
-    thread_pidfd_event: Arc<PollSet>,
+    thread_pidfd_event: Arc<Source>,
     /// Sticky publication that this process generation has owned a tracee.
     ///
     /// Linux keeps a per-tracer `ptraced` list. Starry has not yet moved the
@@ -945,24 +942,20 @@ impl PidIdentity {
         events
     }
 
-    pub(crate) fn thread_pidfd_exit_event(&self) -> Arc<PollSet> {
+    pub(crate) fn thread_pidfd_exit_event(&self) -> Arc<Source> {
         self.thread_pidfd_event.clone()
     }
 
     /// Wakes waiters after the attached task published its exit flag.
     pub(crate) fn notify_thread_pidfd_exit(&self) {
-        unsafe {
-            self.thread_pidfd_event
-                .wake(IoEvents::IN | IoEvents::RDNORM)
-        };
+        self.thread_pidfd_event
+            .notify_all(IoEvents::IN | IoEvents::RDNORM);
     }
 
     /// Wakes pidfd waiters after the `PIDTYPE_PID` link is released.
     fn notify_thread_pidfd_release(&self) {
-        unsafe {
-            self.thread_pidfd_event
-                .wake(IoEvents::IN | IoEvents::RDNORM | IoEvents::HUP)
-        };
+        self.thread_pidfd_event
+            .notify_all(IoEvents::IN | IoEvents::RDNORM | IoEvents::HUP);
     }
 
     /// Resolves live/retired I/O observations under the runtime publication lock.
@@ -1056,7 +1049,7 @@ impl PidIdentity {
         }
         if pending {
             for binding in self.bindings.iter().rev() {
-                unsafe { binding.namespace.task_exit_event.wake(IoEvents::IN) };
+                binding.namespace.task_exit_event.notify_all();
             }
         }
     }
@@ -1110,7 +1103,7 @@ impl PidIdentity {
     pub(super) fn bind_process(
         &self,
         process: Arc<Process>,
-        exit_event: Arc<PollSet>,
+        exit_event: Arc<Source>,
         process_data: Weak<ProcessData>,
     ) {
         let mut state = self.state.lock_irqsave();
@@ -1220,7 +1213,7 @@ impl PidIdentity {
         }
     }
 
-    pub(crate) fn process_exit_event(&self) -> Arc<PollSet> {
+    pub(crate) fn process_exit_event(&self) -> Arc<Source> {
         self.state
             .lock_irqsave()
             .process_exit_event
@@ -1301,7 +1294,7 @@ impl PidIdentity {
     pub(super) fn bind_zombie_for_axtest(
         &self,
         process: Arc<Process>,
-        exit_event: Arc<PollSet>,
+        exit_event: Arc<Source>,
         zombie: ZombieSnapshot,
     ) {
         let mut state = self.state.lock_irqsave();
