@@ -275,6 +275,7 @@ cqhci-host = { version = "0.1", path = "drivers/blk/cqhci-host" }
 define-simple-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/define-simple-traits" }
 define-weak-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/define-weak-traits" }
 fatfs = { package = "starry-fatfs", version = "0.5.0", path = "components/fs/fatfs", default-features = false, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
+dwmac = { version = "0.1", path = "drivers/net/dwmac" }
 fxmac_rs = { version = "0.7", path = "drivers/net/fxmac_rs" }
 impl-simple-traits = { version = "0.3", path = "components/base/crate_interface/test_crates/impl-simple-traits" }
 impl-weak-partial = { version = "0.3", path = "components/base/crate_interface/test_crates/impl-weak-partial" }
@@ -354,7 +355,7 @@ edge-dhcp = { version = "0.8.1", default-features = false }
 starry = { version = "0.12", path = "kernels/starry", default-features = false }
 axvisor = { version = "0.8.2", path = "kernels/axvisor", default-features = false }
 arceos = { version = "0.1", path = "kernels/arceos", default-features = false }
-httpboot-protocol = { version = "0.6.0", default-features = false, features = ["alloc", "json"] }
+httpboot-protocol = { version = "0.7.0", default-features = false, features = ["alloc", "json"] }
 x86_vlapic = { version = "0.5", path = "components/virtualization/x86_vlapic" }
 page-table-generic = { version = "0.9", path = "components/memory/page-table-generic" }
 someboot = { version = "0.7.2", path = "boot/someboot" }
@@ -437,8 +438,8 @@ lock_api = { version = "0.5", default-features = false }
 log = "0.4.21"
 loom = "0.7.2"
 # Remote U-Boot sessions use the WebSocket endpoint in ostool-server 0.11.
-ostool = "0.33.3"
-ostool-service = "0.1.2"
+ostool = "0.34.0"
+ostool-service = "0.2.0"
 riscv = { version = "0.16.1", default-features = false }
 sbi-rt = { version = "0.0.4", default-features = false }
 uefi = "0.37.0"

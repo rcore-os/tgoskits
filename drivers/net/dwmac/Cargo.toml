@@ -1,0 +1,18 @@
+[package]
+name = "dwmac"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-kernel Synopsys DesignWare MAC 4.xx Ethernet driver with owned DMA queues"
+categories = ["embedded", "hardware-support", "no-std"]
+keywords = ["dwmac", "eqos", "stmmac", "ethernet", "driver"]
+
+[dependencies]
+dma-api.workspace = true
+log.workspace = true
+mbarrier.workspace = true
+mmio-api.workspace = true
+rdif-eth.workspace = true
+thiserror.workspace = true

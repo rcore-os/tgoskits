@@ -54,10 +54,48 @@ where
         })
     }
 
+    /// Mounts a clean volume strictly read-only without journal replay,
+    /// recovery, MMP ownership claims, or device writes.
+    ///
+    /// Rejects error-state, unclean, recovery-required, live-orphan, and
+    /// journal-error volumes before exposing filesystem capabilities.
+    pub fn mount_strict_read_only<C>(
+        device: D,
+        services: MountServices<C, E, O, W>,
+    ) -> Ext4Result<Self>
+    where
+        C: Clock + Send + 'static,
+    {
+        Self::new_with_policy(
+            device,
+            services,
+            crate::ext4::MountPolicy::StrictReadOnly,
+            |_| Ok(MountOptions::read_only_no_journal_replay()),
+        )
+    }
+
     /// Selects policy before recovery, sharing one device and journal owner.
     pub(super) fn new_selecting_options<C, F>(
         device: D,
         services: MountServices<C, E, O, W>,
+        select_options: F,
+    ) -> Ext4Result<Self>
+    where
+        C: Clock + Send + 'static,
+        F: FnOnce(&mut Jbd2Dev<D>) -> Ext4Result<MountOptions>,
+    {
+        Self::new_with_policy(
+            device,
+            services,
+            crate::ext4::MountPolicy::Standard,
+            select_options,
+        )
+    }
+
+    fn new_with_policy<C, F>(
+        device: D,
+        services: MountServices<C, E, O, W>,
+        policy: crate::ext4::MountPolicy,
         select_options: F,
     ) -> Ext4Result<Self>
     where
@@ -73,14 +111,25 @@ where
         } = services;
         let mut device = Jbd2Dev::with_clock(0, device, clock, true);
         let options = select_options(&mut device)?;
-        let filesystem = Ext4FileSystem::mount_with_services(
-            &mut device,
-            options,
-            &mut observer,
-            &mut entropy,
-            &mut mmp_delay,
-            mmp_identity,
-        )?;
+        let filesystem = match policy {
+            crate::ext4::MountPolicy::Standard => Ext4FileSystem::mount_with_services(
+                &mut device,
+                options,
+                &mut observer,
+                &mut entropy,
+                &mut mmp_delay,
+                mmp_identity,
+            )?,
+            crate::ext4::MountPolicy::StrictReadOnly => {
+                Ext4FileSystem::mount_strict_read_only_with_services(
+                    &mut device,
+                    &mut observer,
+                    &mut entropy,
+                    &mut mmp_delay,
+                    mmp_identity,
+                )?
+            }
+        };
         Ok(Self {
             mount: Ext4 {
                 filesystem,

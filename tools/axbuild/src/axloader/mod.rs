@@ -10,7 +10,12 @@ use clap::{Args, Subcommand};
 
 use crate::support::{ovmf::OvmfFirmware, process::ProcessExt};
 
+mod aarch64_board;
+mod aarch64_direct;
+mod aarch64_qemu;
 mod esp_qemu;
+pub(crate) mod serial;
+mod v7_client;
 
 pub(crate) const AXLOADER_PACKAGE: &str = "axloader";
 pub(crate) const AXLOADER_BIN: &str = "axloader";
@@ -42,6 +47,10 @@ const ELF64_WORD_SIZE: u64 = 8;
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct ArgsBuild {
+    /// AArch64 direct-boot preset: qemu-aarch64, orangepi-5-plus, or roc-rk3568-pc
+    #[arg(long, value_name = "PRESET")]
+    pub preset: Option<String>,
+
     #[arg(long, default_value = DEFAULT_UEFI_TARGET)]
     pub target: String,
 
@@ -62,6 +71,81 @@ pub struct ArgsTest {
 pub enum TestCommand {
     /// Run host checks and the target's QEMU boot scenarios
     Qemu(ArgsTestQemu),
+    /// Run AArch64 direct-boot axloader on a remote board via ostool-server
+    Board(Box<ArgsTestBoard>),
+}
+
+/// Transport used to deliver the second-stage kernel to a remote board.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoardTransport {
+    /// Deliver the kernel via ostool-managed ephemeral session files and serial `AXFETCH`.
+    #[default]
+    Session,
+    /// Connect directly from the host to the board's HTTP v7 endpoint.
+    Direct,
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct ArgsTestBoard {
+    /// Board preset: orangepi-5-plus or roc-rk3568-pc
+    #[arg(long)]
+    pub board: String,
+
+    /// Transport used to deliver the second-stage kernel to the board
+    #[arg(long, value_enum, default_value_t = BoardTransport::Session)]
+    pub transport: BoardTransport,
+
+    /// ostool-server host override
+    #[arg(long)]
+    pub server: Option<String>,
+
+    /// ostool-server port override
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// Override board ID within the ostool-server pool
+    #[arg(long)]
+    pub board_id: Option<String>,
+
+    /// Maximum wait time in seconds for lease acquisition
+    #[arg(long, default_value_t = 300)]
+    pub wait_secs: u64,
+
+    /// Override path to the board run configuration TOML
+    #[arg(long = "board-config")]
+    pub board_config: Option<PathBuf>,
+
+    /// Override discovered device IPv4/host for HTTP v7
+    #[arg(long)]
+    pub device_host: Option<String>,
+
+    /// Override device HTTP v7 port
+    #[arg(long, default_value_t = 2999)]
+    pub device_port: u16,
+
+    /// Raw uncompressed standard AArch64 Linux Image to boot instead of built-in Hello
+    #[arg(long, value_name = "PATH", requires = "success_regex")]
+    pub kernel: Option<PathBuf>,
+
+    /// Target device tree blob (DTB) passed with --kernel
+    #[arg(long = "target-dtb", value_name = "PATH", requires = "kernel")]
+    pub target_dtb: Option<PathBuf>,
+
+    /// Device tree overlay (.dtbo) applied onto --target-dtb in order before sending
+    #[arg(long = "overlay", value_name = "PATH", requires = "target_dtb")]
+    pub overlays: Vec<PathBuf>,
+
+    /// Initramfs image passed with --kernel
+    #[arg(long, value_name = "PATH", requires = "kernel")]
+    pub initramfs: Option<PathBuf>,
+
+    /// Exact command line passed with --kernel (no run marker or console args are injected)
+    #[arg(long, value_name = "STRING", requires = "kernel")]
+    pub cmdline: Option<String>,
+
+    /// Regex required after `runtime_handoff_devices_stopped` for --kernel
+    #[arg(long = "success-regex", value_name = "REGEX", requires = "kernel")]
+    pub success_regex: Option<String>,
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -104,7 +188,7 @@ impl Axloader {
 
     pub async fn execute(&mut self, command: Command) -> anyhow::Result<()> {
         match command {
-            Command::Build(args) => build_with_context(&self.workspace, args),
+            Command::Build(args) => build_with_context(&self.workspace, args).await,
             Command::Test(args) => test_with_context(&self.workspace, args).await,
         }
     }
@@ -112,7 +196,29 @@ impl Axloader {
 
 pub fn build(workspace_root: &Path, args: ArgsBuild) -> anyhow::Result<()> {
     let workspace = crate::context::WorkspaceContext::from_root(workspace_root, None)?;
-    build_with_context(&workspace, args)
+    let Some(preset_name) = args.preset.as_deref() else {
+        return run_loader_build(
+            workspace.root(),
+            workspace.target_dir(),
+            &args.target,
+            args.release || !args.debug,
+            false,
+        )
+        .map(|_| ());
+    };
+    let preset = parse_build_preset(preset_name, &args.target)?;
+    let debug = args.debug;
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let root = workspace.root().to_path_buf();
+        std::thread::spawn(move || {
+            let workspace = crate::context::WorkspaceContext::from_root(&root, None)?;
+            run_preset_build_sync(&workspace, preset, debug)
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("axloader preset build thread panicked"))?
+    } else {
+        run_preset_build_sync(&workspace, preset, debug)
+    }
 }
 
 pub async fn test(workspace_root: &Path, args: ArgsTest) -> anyhow::Result<()> {
@@ -120,10 +226,40 @@ pub async fn test(workspace_root: &Path, args: ArgsTest) -> anyhow::Result<()> {
     test_with_context(&workspace, args).await
 }
 
-fn build_with_context(
+fn parse_build_preset(
+    preset_name: &str,
+    target: &str,
+) -> anyhow::Result<aarch64_direct::DirectPreset> {
+    ensure!(
+        target == DEFAULT_UEFI_TARGET || target == aarch64_direct::AARCH64_ARCEOS_DIRECT_TARGET,
+        "--preset cannot be combined with incompatible --target `{target}`"
+    );
+    aarch64_direct::DirectPreset::parse(preset_name)
+}
+
+fn run_preset_build_sync(
+    workspace: &crate::context::WorkspaceContext,
+    preset: aarch64_direct::DirectPreset,
+    debug: bool,
+) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize Tokio runtime for axloader preset build")?;
+    runtime
+        .block_on(aarch64_direct::build_preset(workspace, preset, debug))
+        .map(|_| ())
+}
+
+async fn build_with_context(
     workspace: &crate::context::WorkspaceContext,
     args: ArgsBuild,
 ) -> anyhow::Result<()> {
+    if let Some(preset_name) = args.preset.as_deref() {
+        let preset = parse_build_preset(preset_name, &args.target)?;
+        aarch64_direct::build_preset(workspace, preset, args.debug).await?;
+        return Ok(());
+    }
     run_loader_build(
         workspace.root(),
         workspace.target_dir(),
@@ -138,7 +274,29 @@ async fn test_with_context(
     workspace: &crate::context::WorkspaceContext,
     args: ArgsTest,
 ) -> anyhow::Result<()> {
-    let TestCommand::Qemu(args) = args.command;
+    match args.command {
+        TestCommand::Board(board_args) => aarch64_board::test(workspace, *board_args).await,
+        TestCommand::Qemu(args) => test_qemu_with_context(workspace, args).await,
+    }
+}
+
+async fn test_qemu_with_context(
+    workspace: &crate::context::WorkspaceContext,
+    args: ArgsTestQemu,
+) -> anyhow::Result<()> {
+    if args.target == aarch64_direct::AARCH64_ARCEOS_DIRECT_TARGET {
+        ensure!(
+            !args.server_only && args.firmware_code.is_none() && args.firmware_vars.is_none(),
+            "--server-only and --firmware-* are not supported for `{}`",
+            aarch64_direct::AARCH64_ARCEOS_DIRECT_TARGET
+        );
+        run_cargo(
+            workspace.root(),
+            workspace.target_dir(),
+            ["test", "-p", AXLOADER_PACKAGE, "--all-targets"],
+        )?;
+        return aarch64_qemu::test(workspace).await;
+    }
     if args.target == LOONGARCH64_ARCEOS_EFI_TARGET {
         ensure!(
             !args.server_only && args.firmware_code.is_none() && args.firmware_vars.is_none(),

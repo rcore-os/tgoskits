@@ -6,7 +6,9 @@ use alloc::{string::String, vec::Vec};
 #[cfg(feature = "qemu-fail-202-write")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use httpboot_protocol::{DEVICE_PROTOCOL_VERSION_HEADER, DeviceOperationError, OtaSource};
+use httpboot_protocol::{
+    DEVICE_PROTOCOL_VERSION_HEADER, DeviceOperationError, MAX_HTTP_BOOT_DTB_BYTES, OtaSource,
+};
 use thiserror::Error;
 
 use crate::{
@@ -22,6 +24,8 @@ pub const MAX_SERIAL_BINDING_BYTES: usize = 1024;
 /// Maximum image payload size in bytes accepted by control routes, loader allocations,
 /// and EFI validation.
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum kernel payload size in bytes accepted by AArch64 direct HTTP boot and pull mode.
+pub const MAX_ARM64_KERNEL_BYTES: usize = 128 * 1024 * 1024;
 #[cfg(feature = "qemu-fail-202-write")]
 pub(crate) const QEMU_202_WRITE_FAILURE_BOOT_ID: &str = "qemu-202-write-failure";
 
@@ -193,6 +197,37 @@ pub fn operation_error_json(error: &DeviceOperationError) -> serde_json::Result<
 
 /// Commit an already-prepared action only after its response is fully written.
 ///
+/// On failure `on_cancel` receives ownership of the action so backends that
+/// require explicit rollback (such as UEFI) can release firmware state before
+/// returning, while the original boot job remains reusable.
+pub fn commit_after_successful_write_with<T, E, F>(
+    write: impl FnOnce() -> Result<(), E>,
+    action: T,
+    on_cancel: impl FnOnce(T),
+    injected_error: Option<F>,
+) -> Result<T, E>
+where
+    F: FnOnce() -> E,
+{
+    #[cfg(feature = "qemu-fail-202-write")]
+    if let Some(injected_error) = injected_error {
+        on_cancel(action);
+        return Err(injected_error());
+    }
+    #[cfg(not(feature = "qemu-fail-202-write"))]
+    let _ = injected_error;
+
+    match write() {
+        Ok(()) => Ok(action),
+        Err(error) => {
+            on_cancel(action);
+            Err(error)
+        }
+    }
+}
+
+/// Commit an already-prepared action only after its response is fully written.
+///
 /// On failure the action is dropped inside this function, so owned boot
 /// execution resources are released while the original job remains reusable.
 pub fn commit_after_successful_write<T, E, F>(
@@ -203,15 +238,7 @@ pub fn commit_after_successful_write<T, E, F>(
 where
     F: FnOnce() -> E,
 {
-    #[cfg(feature = "qemu-fail-202-write")]
-    if let Some(injected_error) = injected_error {
-        return Err(injected_error());
-    }
-    #[cfg(not(feature = "qemu-fail-202-write"))]
-    let _ = injected_error;
-
-    write()?;
-    Ok(action)
+    commit_after_successful_write_with(write, action, drop, injected_error)
 }
 
 /// Classify a request into the control-plane operation its backend must run.
@@ -253,6 +280,7 @@ pub fn route<'a>(method: &str, path: &'a str) -> Route<'a> {
             .and_then(|(id, operation)| match operation {
                 "kernel" => Some((id, FileKind::Kernel)),
                 "initramfs" => Some((id, FileKind::Initramfs)),
+                "dtb" => Some((id, FileKind::Dtb)),
                 _ => None,
             })
             .map_or(Route::Unknown, |(id, kind)| Route::BootJobUpload {
@@ -438,6 +466,20 @@ pub fn body_limit(method: &str, path: &str, initramfs_limit: usize) -> usize {
         Route::SerialContinue | Route::OtaConfirm => MAX_SERIAL_BINDING_BYTES,
         Route::BootJobCreate => MAX_HEADER_BYTES,
         Route::OtaImage => MAX_IMAGE_BYTES,
+        Route::BootJobUpload {
+            kind: FileKind::Dtb,
+            ..
+        } => MAX_HTTP_BOOT_DTB_BYTES,
+        Route::BootJobUpload {
+            kind: FileKind::Kernel,
+            ..
+        } => {
+            if cfg!(axloader_arceos_direct) {
+                MAX_ARM64_KERNEL_BYTES
+            } else {
+                MAX_IMAGE_BYTES.max(initramfs_limit)
+            }
+        }
         _ => MAX_IMAGE_BYTES.max(initramfs_limit),
     }
 }
@@ -477,6 +519,9 @@ pub fn error_status(error: &str) -> &'static str {
         | "kernel_not_uploaded"
         | "initramfs_not_uploaded"
         | "initramfs_not_requested"
+        | "dtb_not_uploaded"
+        | "dtb_not_requested"
+        | "dtb_unsupported"
         | "ota_trial_requires_confirmation"
         | "ota_state_conflict"
         | "ota_storage_failed"
@@ -621,6 +666,13 @@ mod tests {
             }
         );
         assert_eq!(
+            route("PUT", "/api/v1/boot/jobs/job-1/dtb"),
+            Route::BootJobUpload {
+                id: "job-1",
+                kind: FileKind::Dtb
+            }
+        );
+        assert_eq!(
             route("POST", "/api/v1/boot/jobs/job-1/start"),
             Route::BootJobStart { id: "job-1" }
         );
@@ -694,9 +746,32 @@ mod tests {
             Err("invalid_request")
         );
         assert_eq!(
+            body_limit("PUT", "/api/v1/boot/jobs/job-1/dtb", INITRAMFS_LIMIT),
+            MAX_HTTP_BOOT_DTB_BYTES
+        );
+        assert_eq!(
+            validate_body_length(
+                "PUT",
+                "/api/v1/boot/jobs/job-1/dtb",
+                MAX_HTTP_BOOT_DTB_BYTES + 1,
+                0,
+                INITRAMFS_LIMIT,
+            ),
+            Err("image_too_large")
+        );
+        assert_eq!(
+            body_limit("PUT", "/api/v1/ota/image", INITRAMFS_LIMIT),
+            MAX_IMAGE_BYTES
+        );
+        assert_eq!(MAX_IMAGE_BYTES, 32 * 1024 * 1024);
+        assert_eq!(MAX_ARM64_KERNEL_BYTES, 128 * 1024 * 1024);
+        assert_eq!(
             error_status("request_header_too_large"),
             "431 Request Header Fields Too Large"
         );
+        assert_eq!(error_status("dtb_not_uploaded"), "409 Conflict");
+        assert_eq!(error_status("dtb_not_requested"), "409 Conflict");
+        assert_eq!(error_status("dtb_unsupported"), "409 Conflict");
     }
 
     #[test]
@@ -761,6 +836,7 @@ mod tests {
                         .into(),
                 },
                 initramfs: None,
+                dtb: None,
                 cmdline: None,
             };
             let mut jobs = BootJobStore::default();
