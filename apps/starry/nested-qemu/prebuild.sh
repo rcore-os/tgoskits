@@ -13,15 +13,7 @@ qemu_data=$(dirname "$qemu")/../share/qemu
 mkdir -p "$dst/lib"
 install -m755 "$qemu" "$dst/qemu-system-$inner_arch"
 # Keep the host QEMU's loader and libraries private to this application.
-deps=$(ldd "$qemu")
-if grep -q '=> not found' <<<"$deps"; then
-    printf '%s\n' "$deps" >&2
-    exit 1
-fi
-mapfile -t libs < <(awk '$2=="=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' <<<"$deps")
-for lib in "${libs[@]}"; do
-    install -m755 "$lib" "$dst/lib/"
-done
+bash "$app/copy-libs.sh" "$qemu" "$dst/lib"
 test -x "$dst/lib/ld-linux-x86-64.so.2"
 case "$inner_arch" in
     riscv64)
