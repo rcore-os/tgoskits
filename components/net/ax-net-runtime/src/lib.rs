@@ -47,7 +47,7 @@ pub use ax_net_buffer::Packet as SendPacket;
 use ax_sync::Mutex;
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
-pub use dns::{dns_query, dns_query_timeout};
+pub use dns::{dns_query, dns_query_for, dns_query_timeout};
 pub use error::{NetError, NetResult};
 pub use inet::{IpProtocol, IpVersion, RawSocket, TcpSocket, UdpSocket};
 pub use namespace::{FrameSubscription, NetworkNamespace};
@@ -724,7 +724,7 @@ pub fn shutdown_network() -> Result<(), NetworkRuntimeError> {
 ///
 /// Priority: DHCP-provided servers take precedence over statically configured servers.
 /// If DHCP hasn't provided servers, falls back to the servers from `NetworkConfig`.
-pub fn dns_servers() -> Vec<Ipv4Addr> {
+pub fn dns_servers() -> Vec<IpAddr> {
     get_control().dns_servers()
 }
 

@@ -17,7 +17,7 @@
 //! the route table. Socket implementations should not duplicate route logic.
 
 use alloc::{string::String, vec::Vec};
-use core::net::Ipv4Addr;
+use core::net::{IpAddr, Ipv4Addr};
 
 pub use ax_net::route::{InterfaceId, RouteInfo};
 
@@ -101,8 +101,8 @@ pub enum InterfaceMatcher {
 pub struct NetworkConfig {
     /// Per-interface configuration.
     pub interfaces: Vec<InterfaceConfig>,
-    /// DNS servers used when no interface-level DNS server is available.
-    pub default_dns_servers: Vec<Ipv4Addr>,
+    /// IPv4 or IPv6 DNS servers tried after interface-level servers.
+    pub default_dns_servers: Vec<IpAddr>,
 }
 
 /// Per-interface network configuration.
@@ -118,8 +118,8 @@ pub struct InterfaceConfig {
     pub dhcp: bool,
     /// Route metric used for routes installed from this interface.
     pub metric: u32,
-    /// Static DNS servers associated with this interface.
-    pub dns_servers: Vec<Ipv4Addr>,
+    /// Static IPv4 or IPv6 DNS servers associated with this interface.
+    pub dns_servers: Vec<IpAddr>,
 }
 
 /// Static IP configuration.
@@ -157,7 +157,7 @@ pub enum DnsSource {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) struct DnsServerEntry {
     /// DNS server address.
-    pub server: Ipv4Addr,
+    pub server: IpAddr,
     /// Interface that owns or should route to this server.
     pub interface_id: InterfaceId,
     /// Route/DNS priority; lower values are preferred.

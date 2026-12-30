@@ -567,7 +567,7 @@ pub fn sys_shutdown(socket_fd: c_int, flag: c_int) -> c_int {
 }
 
 /// Resolve numeric IPv4/IPv6 addresses (including numeric IPv6 zones) or
-/// IPv4 DNS names. Only numeric service ports are supported.
+/// DNS names. Only numeric service ports are supported.
 fn resolve_addresses(
     name: Option<&str>,
     port: u16,
@@ -607,14 +607,23 @@ fn resolve_addresses(
         Some(host) => {
             if let Ok(ip) = host.parse::<Ipv4Addr>() {
                 vec![SocketAddr::from((ip, port))]
-            } else if flags & ctypes::AI_NUMERICHOST != 0 || family == ctypes::AF_INET6 {
-                // The namespace resolver only issues A queries.
+            } else if flags & ctypes::AI_NUMERICHOST != 0 {
                 return Ok(Vec::new());
             } else {
-                ax_net_runtime::dns_query(host)?
-                    .into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect()
+                let version = match family {
+                    ctypes::AF_INET => Some(IpVersion::Ipv4),
+                    ctypes::AF_INET6 => Some(IpVersion::Ipv6),
+                    ctypes::AF_UNSPEC => None,
+                    _ => return Ok(Vec::new()),
+                };
+                match ax_net_runtime::dns_query_for(host, version) {
+                    Ok(addresses) => addresses
+                        .into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect(),
+                    Err(ax_net_runtime::NetError::NotFound) => return Ok(Vec::new()),
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
     };

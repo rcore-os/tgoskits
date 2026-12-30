@@ -100,15 +100,16 @@ impl NetControl {
         !self.dhcp_bootstrap.wait_timeout(timeout)
     }
 
-    pub fn dns_servers(&self) -> Vec<Ipv4Addr> {
-        let state = self.state.read();
-        let mut entries = state.dns.clone();
+    pub fn dns_servers(&self) -> Vec<IpAddr> {
+        let mut entries = self.state.read().dns.clone();
+        // Preserve administrator order within a source and route priority.
         entries.sort_by_key(|entry| {
-            (
-                entry.metric,
-                entry.interface_id.get(),
-                entry.server.octets(),
-            )
+            let source = match entry.source {
+                DnsSource::Dhcp => 0,
+                DnsSource::Static => 1,
+                DnsSource::Fallback => 2,
+            };
+            (source, entry.metric, entry.interface_id.get())
         });
         let mut servers = Vec::new();
         for entry in entries {
@@ -397,7 +398,7 @@ impl NetControl {
                 .iter()
                 .copied()
                 .map(|server| DnsServerEntry {
-                    server,
+                    server: IpAddr::V4(server),
                     interface_id: update.interface_id,
                     metric: update.metric,
                     source: update.dns_source,
