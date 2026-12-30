@@ -21,7 +21,7 @@ use dma_api::{DeviceDma, DmaAccessPool, DmaDirection, DmaMapping, PublishedBatch
 
 use crate::{
     device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
-    file::dmabuf::resolve_contiguous_dmabuf,
+    file::dmabuf::{map_access_error, resolve_contiguous_dmabuf},
     mm::{UserConstPtr, UserPtr},
     sync::Mutex,
 };
@@ -214,6 +214,13 @@ fn run_decode(
     engine: &Mutex<Option<DeviceEngine>>,
 ) -> VfsResult<()> {
     let dma = jpeg::dma().map_err(map_jpeg_err)?;
+    // Declare `fd_mappings` before taking `engine` so any early return (including
+    // `StopUnconfirmed`) releases the lock before dropping `DmaMapping` handles.
+    let mut fd_mappings: alloc::vec::Vec<(u32, DmaMapping, usize, DmaDirection)> =
+        alloc::vec::Vec::new();
+    fd_mappings
+        .try_reserve_exact(registers::ADDR_REG_INDICES.len())
+        .map_err(|_| VfsError::NoMemory)?;
     let mut engine = engine.lock();
     if engine.is_none() {
         let capacity = core::num::NonZeroUsize::new(registers::ADDR_REG_INDICES.len())
@@ -234,11 +241,6 @@ fn run_decode(
     // Resolve each unique fd once. The dma-buf file caches a persistent mapping
     // per backing, while the batch owns this command's temporary access leases.
     let mut command = state.session.clone();
-    let mut fd_mappings: alloc::vec::Vec<(u32, DmaMapping, usize, DmaDirection)> =
-        alloc::vec::Vec::new();
-    fd_mappings
-        .try_reserve_exact(registers::ADDR_REG_INDICES.len())
-        .map_err(|_| VfsError::NoMemory)?;
     for &index in registers::ADDR_REG_INDICES {
         let fd = command.regs()[index];
         if fd == 0 {
@@ -258,7 +260,7 @@ fn run_decode(
         let file =
             resolve_contiguous_dmabuf(c_int::try_from(fd).map_err(|_| VfsError::InvalidInput)?)
                 .ok_or(VfsError::InvalidInput)?;
-        let mapping = file.jpeg_mapping(&running.dma).map_err(map_dma_err)?;
+        let mapping = file.jpeg_mapping(&running.dma).map_err(map_access_error)?;
         fd_mappings.push((fd, mapping, file.size(), direction));
     }
 
@@ -273,7 +275,7 @@ fn run_decode(
     let prepared = if requests.is_empty() {
         None
     } else {
-        Some(running.pool.prepare_batch(&requests).map_err(map_dma_err)?)
+        Some(running.pool.prepare_batch(&requests).map_err(map_access_error)?)
     };
     drop(requests);
     command
@@ -347,13 +349,6 @@ fn map_jpeg_err(err: jpeg::Error) -> VfsError {
     }
 }
 
-fn map_dma_err(error: dma_api::DmaAccessError) -> VfsError {
-    match error {
-        dma_api::DmaAccessError::Busy | dma_api::DmaAccessError::Full => VfsError::ResourceBusy,
-        dma_api::DmaAccessError::Dma(dma_api::DmaError::NoMemory) => VfsError::NoMemory,
-        _ => VfsError::InvalidInput,
-    }
-}
 
 fn confirm_stop_after_timeout(engine: &DeviceEngine) -> bool {
     for attempt in 1..=STOP_CONFIRM_ATTEMPTS {
@@ -381,7 +376,7 @@ fn retire_pending(engine: &mut DeviceEngine) -> VfsResult<()> {
         engine.pool.quarantine();
         engine.quarantined = true;
         log::error!("mpp: JPEG DMA batch retirement failed: {error}");
-        return Err(map_dma_err(error));
+        return Err(map_access_error(error));
     }
     Ok(())
 }

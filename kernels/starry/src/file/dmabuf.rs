@@ -367,9 +367,7 @@ impl FileLike for DmaBufFile {
             action,
             fence_direction,
         } = decode_cpu_sync(flags)?;
-        if phase == CpuAccessPhase::Begin && self.is_quarantined() {
-            return Err(map_access_error(DmaAccessError::Quarantined).into());
-        }
+        check_begin_sync_allowed(phase, self.is_quarantined()).map_err(map_access_error)?;
         // PRIME importers publish fences on this same reservation object.
         // No file or allocator lock is held across an interruptible wait.
         let owner = self.export_buffer()?;
@@ -406,6 +404,9 @@ impl FileLike for DmaBufFile {
         if result < 0 {
             return Err(crate::Errno::new(result.saturating_neg()).into());
         }
+        // Recheck after the interruptible fence wait so `START|WRITE` cannot
+        // admit CPU access if the backing became quarantined while waiting.
+        check_begin_sync_allowed(phase, self.is_quarantined()).map_err(map_access_error)?;
         if let Some(CpuSync::AcquireDeviceWrites) = action {
             sync(CpuSync::AcquireDeviceWrites)?;
         }
@@ -515,7 +516,17 @@ fn map_alloc_error(error: MmError) -> StarryError {
     }
 }
 
-fn map_access_error(error: DmaAccessError) -> VfsError {
+fn check_begin_sync_allowed(
+    phase: CpuAccessPhase,
+    quarantined: bool,
+) -> Result<(), DmaAccessError> {
+    if phase == CpuAccessPhase::Begin && quarantined {
+        return Err(DmaAccessError::Quarantined);
+    }
+    Ok(())
+}
+
+pub(crate) fn map_access_error(error: DmaAccessError) -> VfsError {
     match error {
         DmaAccessError::Dma(DmaError::NoMemory) => VfsError::NoMemory,
         DmaAccessError::Dma(DmaError::NoIova) => VfsError::StorageFull,
@@ -554,5 +565,15 @@ mod tests {
         assert!(decode_cpu_sync(5).unwrap().action.is_none());
         assert!(decode_cpu_sync(4).is_err());
         assert!(decode_cpu_sync(9).is_err());
+    }
+
+    #[test]
+    fn begin_sync_is_rejected_when_quarantined_without_blocking_end() {
+        assert_eq!(
+            check_begin_sync_allowed(CpuAccessPhase::Begin, true),
+            Err(DmaAccessError::Quarantined)
+        );
+        assert_eq!(check_begin_sync_allowed(CpuAccessPhase::Begin, false), Ok(()));
+        assert_eq!(check_begin_sync_allowed(CpuAccessPhase::End, true), Ok(()));
     }
 }

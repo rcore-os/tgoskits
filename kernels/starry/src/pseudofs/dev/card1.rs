@@ -737,17 +737,18 @@ impl Card1File {
     }
 
     fn sync_gem(&self, request: &RknpuMemSync) -> VfsResult {
-        const TO_DEVICE: u32 = 1 << 0;
-        const FROM_DEVICE: u32 = 1 << 1;
-
+        let (to_device, from_device) = decode_mem_sync_flags(request.flags)?;
         let token = ObjectToken::from_abi(request.obj_addr).ok_or(VfsError::InvalidInput)?;
         let (buffer, relative) = self.resolve_object(token).ok_or(VfsError::InvalidInput)?;
+        if buffer.is_quarantined() {
+            return Err(VfsError::Io);
+        }
         let range = object_range(buffer.size(), relative, request.offset, request.size)
             .ok_or(VfsError::InvalidInput)?;
-        if request.flags & TO_DEVICE != 0 {
+        if to_device {
             buffer.sync_range(CpuSync::PublishCpuWrites, range)?;
         }
-        if request.flags & FROM_DEVICE != 0 {
+        if from_device {
             buffer.sync_range(CpuSync::AcquireDeviceWrites, range)?;
         }
         Ok(())
@@ -960,6 +961,16 @@ struct DrmPrimeHande {
 ///
 /// A zero length selects all remaining bytes from the resolved start to `size`.
 /// Returns `None` on overflow or when the resulting interval exceeds `size`.
+fn decode_mem_sync_flags(flags: u32) -> VfsResult<(bool, bool)> {
+    const TO_DEVICE: u32 = 1 << 0;
+    const FROM_DEVICE: u32 = 1 << 1;
+
+    if flags == 0 || flags & !(TO_DEVICE | FROM_DEVICE) != 0 {
+        return Err(VfsError::InvalidInput);
+    }
+    Ok((flags & TO_DEVICE != 0, flags & FROM_DEVICE != 0))
+}
+
 fn object_range(size: usize, relative: usize, offset: u64, len: u64) -> Option<ByteRange> {
     let offset = usize::try_from(offset).ok()?;
     let start = relative.checked_add(offset)?;
@@ -1091,5 +1102,15 @@ mod tests {
         );
         assert!(ObjectToken::from_abi(0).is_none());
         assert!(ObjectToken::from_abi(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn mem_sync_flags_reject_empty_and_unknown_bits() {
+        assert_eq!(decode_mem_sync_flags(0), Err(VfsError::InvalidInput));
+        assert_eq!(decode_mem_sync_flags(1), Ok((true, false)));
+        assert_eq!(decode_mem_sync_flags(2), Ok((false, true)));
+        assert_eq!(decode_mem_sync_flags(3), Ok((true, true)));
+        assert_eq!(decode_mem_sync_flags(4), Err(VfsError::InvalidInput));
+        assert_eq!(decode_mem_sync_flags(1 | 8), Err(VfsError::InvalidInput));
     }
 }
