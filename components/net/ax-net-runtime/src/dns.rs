@@ -12,8 +12,8 @@ use axpoll::IoEvents;
 use smallvec::SmallVec;
 
 use crate::{
-    IpVersion, NetError, NetResult, RecvOptions, SendOptions, SocketAddrEx, SocketOps, UdpSocket,
-    poll_socket_io,
+    ConnectStatus, IpVersion, NetError, NetResult, RecvOptions, SendOptions, SocketAddrEx,
+    SocketOps, TcpSocket, UdpSocket, poll_socket_io,
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,6 +40,7 @@ pub fn dns_query_timeout(name: &str, timeout: Duration) -> NetResult<Vec<IpAddr>
 struct Question {
     query: Query,
     answer: Option<Vec<IpAddr>>,
+    truncated: bool,
 }
 
 fn resolve(name: &str, family: Option<IpVersion>, timeout: Duration) -> NetResult<Vec<IpAddr>> {
@@ -71,6 +72,7 @@ fn resolve(name: &str, family: Option<IpVersion>, timeout: Duration) -> NetResul
         questions.push(Question {
             query,
             answer: None,
+            truncated: false,
         });
     }
 
@@ -94,13 +96,33 @@ fn resolve(name: &str, family: Option<IpVersion>, timeout: Duration) -> NetResul
             &mut buffer,
             now.saturating_add(budget),
         );
-        match block_on_timeout(budget, attempt) {
-            Ok(Ok(())) => {
-                error = NetError::NotFound;
+        error = match block_on_timeout(budget, attempt) {
+            Ok(Ok(())) => NetError::NotFound,
+            Ok(Err(e)) => e,
+            Err(_) => NetError::TimedOut,
+        };
+        // Finish collecting out-of-order UDP replies before opening a stream.
+        // Only matching TC responses qualify for TCP. Successful sibling
+        // answers remain available even if this server stops responding.
+        for question in &mut questions {
+            if !core::mem::take(&mut question.truncated) {
+                continue;
+            }
+            let remaining = deadline.saturating_sub(monotonic_time());
+            if remaining.is_zero() {
+                error = NetError::TimedOut;
                 break;
             }
-            Ok(Err(e)) => error = e,
-            Err(_) => error = NetError::TimedOut,
+            let fallback = tcp_answer(server, &question.query, &mut buffer);
+            match block_on_timeout(remaining.min(budget), fallback) {
+                Ok(Ok(answer)) => question.answer = Some(answer),
+                Ok(Err(e)) => error = e,
+                Err(_) => error = NetError::TimedOut,
+            }
+        }
+        if questions.iter().all(|q| q.answer.is_some()) {
+            error = NetError::NotFound;
+            break;
         }
     }
     let addresses: Vec<_> = questions
@@ -147,6 +169,7 @@ async fn exchange(
             match question.query.decode(&buffer[..n]) {
                 Ok(answer) => question.answer = Some(answer),
                 Err(ax_net::Error::Invalid) => continue,
+                Err(ax_net::Error::MessageTooLong) => question.truncated = true,
                 Err(e) => error = Some(NetError::from(e)),
             }
             // Retire this ID for this attempt even on a retryable error.
@@ -156,4 +179,60 @@ async fn exchange(
         }
     }
     error.map_or(Ok(()), Err)
+}
+
+// RFC 1035 section 4.2.2 frames each message with a two-byte network-order
+// length. Neither the prefix nor the response has to fit in one TCP segment.
+async fn tcp_answer(server: IpAddr, query: &Query, buffer: &mut Vec<u8>) -> NetResult<Vec<IpAddr>> {
+    let socket = TcpSocket::new(server.into());
+    let peer = SocketAddrEx::Ip(SocketAddr::new(server, 53));
+    if matches!(socket.start_connect(peer)?, ConnectStatus::InProgress) {
+        poll_socket_io(&socket, IoEvents::OUT, false, || {
+            match socket.connect_status()? {
+                ConnectStatus::Connected => Ok(()),
+                ConnectStatus::InProgress => Err(NetError::WouldBlock),
+            }
+        })
+        .await?;
+    }
+    let question = query.as_bytes();
+    let length = u16::try_from(question.len()).map_err(|_| NetError::MessageTooLong)?;
+    buffer[..2].copy_from_slice(&length.to_be_bytes());
+    buffer[2..2 + question.len()].copy_from_slice(question);
+    let mut frame = &buffer[..2 + question.len()];
+    while !frame.is_empty() {
+        let n = poll_socket_io(&socket, IoEvents::OUT, false, || {
+            socket.try_send(frame, &mut SendOptions::default())
+        })
+        .await?;
+        if n == 0 {
+            return Err(NetError::BrokenPipe);
+        }
+        frame = &frame[n..];
+    }
+    let mut size = [0; 2];
+    read_exact(&socket, &mut size).await?;
+    let size = usize::from(u16::from_be_bytes(size));
+    if size > buffer.len() {
+        buffer
+            .try_reserve_exact(size - buffer.len())
+            .map_err(|_| NetError::NoMemory)?;
+        buffer.resize(size, 0);
+    }
+    read_exact(&socket, &mut buffer[..size]).await?;
+    Ok(query.decode(&buffer[..size])?)
+}
+
+async fn read_exact(socket: &TcpSocket, mut data: &mut [u8]) -> NetResult {
+    while !data.is_empty() {
+        let n = poll_socket_io(socket, IoEvents::IN, false, || {
+            socket.try_recv(&mut *data, &mut RecvOptions::default())
+        })
+        .await?;
+        if n == 0 {
+            return Err(NetError::InvalidData);
+        }
+        data = &mut data[n..];
+    }
+    Ok(())
 }
