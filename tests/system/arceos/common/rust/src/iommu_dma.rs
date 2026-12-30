@@ -275,8 +275,16 @@ fn verify_shared_iommu_testdev_transfer(
         unsafe { cpu.write_bytes(DMA_SHARED_MARKER, TESTDEV_BAR_SIZE) };
     }
 
+    // Stage 1 AP cannot enforce a write-only binding. Request both
+    // permissions explicitly, then lease only the operation we will perform.
+    if !matches!(
+        buffer.attach_with_owner(dma, DmaDirection::FromDevice, ()),
+        Err(dma_api::DmaAccessError::Unsupported(_))
+    ) {
+        return Err("SMMUv3 accepted an unrepresentable write-only shared binding");
+    }
     let mapping = buffer
-        .attach_with_owner(dma, DmaDirection::FromDevice, ())
+        .attach_with_owner(dma, DmaDirection::Bidirectional, ())
         .map_err(|_| "could not attach shared buffer to iommu-testdev")?;
     let mut pool = DmaAccessPool::new_growing(dma.clone());
     let prepared = pool
