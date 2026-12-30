@@ -39,6 +39,11 @@ pub enum DmaOperation {
     UnmapStreaming {
         size: usize,
     },
+    MapShared {
+        size: usize,
+        direction: DmaDirection,
+        constraints: DmaConstraints,
+    },
     SyncAllocForDevice {
         addr: usize,
         size: usize,
@@ -64,6 +69,8 @@ pub enum DmaOperation {
 #[derive(Clone)]
 pub struct TrackingDmaOp {
     domain: DmaDomainId,
+    windows: Option<DirectWindows>,
+    shared_view: Option<(Option<u64>, DmaSegment)>,
     operations: Arc<Mutex<Vec<DmaOperation>>>,
     next_dma_addr: Arc<Mutex<u64>>,
     forced_dma_addr: Arc<Mutex<Option<u64>>>,
@@ -81,6 +88,8 @@ impl TrackingDmaOp {
     pub fn new() -> Self {
         Self {
             domain: DmaDomainId::Direct,
+            windows: None,
+            shared_view: None,
             operations: Arc::new(Mutex::new(Vec::new())),
             next_dma_addr: Arc::new(Mutex::new(0x1000)),
             forced_dma_addr: Arc::new(Mutex::new(None)),
@@ -96,6 +105,16 @@ impl TrackingDmaOp {
 
     pub fn with_domain(mut self, domain: DmaDomainId) -> Self {
         self.domain = domain;
+        self
+    }
+
+    pub fn with_direct_windows(mut self, windows: DirectWindows) -> Self {
+        self.windows = Some(windows);
+        self
+    }
+
+    pub fn with_shared_translation(mut self, phys_limit: Option<u64>, segment: DmaSegment) -> Self {
+        self.shared_view = Some((phys_limit, segment));
         self
     }
 
@@ -185,6 +204,43 @@ impl DmaOp for TrackingDmaOp {
 
     fn domain_id(&self) -> DmaDomainId {
         self.domain
+    }
+
+    fn direct_placement(
+        &self,
+        _size: NonZeroUsize,
+        constraints: DmaConstraints,
+    ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
+        Ok((
+            self.windows.as_ref().ok_or(DmaError::MappingFailed)?,
+            constraints,
+        ))
+    }
+
+    fn map_shared(
+        self: Arc<Self>,
+        pages: SharedPages,
+        direction: DmaDirection,
+        constraints: DmaConstraints,
+    ) -> Result<SharedBinding, DmaAccessError> {
+        let (_, segment) = self
+            .shared_view
+            .ok_or(DmaAccessError::Unsupported("shared translation"))?;
+        self.operations
+            .lock()
+            .unwrap()
+            .push(DmaOperation::MapShared {
+                size: pages.len(),
+                direction,
+                constraints,
+            });
+        // SAFETY: The model's device range represents the retained storage.
+        // No hardware observes the translation, so no invalidation is needed.
+        Ok(unsafe { SharedBinding::new(Box::new([segment]), Box::new((self, pages))) })
+    }
+
+    fn shared_phys_limit(&self) -> Option<u64> {
+        self.shared_view.and_then(|(limit, _)| limit)
     }
 
     unsafe fn alloc_contiguous(

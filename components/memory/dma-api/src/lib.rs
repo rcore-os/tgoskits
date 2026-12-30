@@ -30,9 +30,13 @@ mod def;
 mod mapping;
 mod owned;
 mod pool;
+mod shared;
 mod streaming;
 
-pub use access::{DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, DmaAccessState};
+pub use access::{
+    DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, DmaAccessState, PreparedBatch,
+    PublishedBatch,
+};
 pub use address::*;
 pub use array::*;
 pub use dbox::*;
@@ -43,6 +47,7 @@ pub use mapping::{
 pub use op::DmaOp;
 pub use owned::*;
 pub use pool::*;
+pub use shared::{ByteRange, DmaPhysRun, SharedBinding, SharedPages};
 pub use streaming::*;
 
 /// Identity of one [`DeviceDma`] capability instance.
@@ -138,22 +143,17 @@ impl DeviceDma {
         })
     }
 
-    fn op(&self) -> &dyn DmaOp {
-        match &self.backend {
-            DmaBackend::Static(op) => *op,
-            DmaBackend::Shared(op) => op.as_ref(),
-        }
-    }
-
     /// Returns a cloned capability whose allocations and mappings must also
     /// satisfy `constraints`.
     ///
-    /// The backend and address domain are shared with this capability; only
-    /// the device-specific address and segment constraints are replaced.
+    /// The backend and address domain are shared with this capability. Limits
+    /// already present on this capability cannot be relaxed.
     pub fn with_constraints(&self, constraints: DmaConstraints) -> Self {
         Self {
             backend: self.backend.clone(),
-            info: self.info.with_constraints(constraints),
+            info: self
+                .info
+                .with_constraints(narrow_constraints(self.info.constraints(), constraints)),
             scope: self.scope,
         }
     }
@@ -524,6 +524,26 @@ impl DeviceDma {
         ContiguousBufferPool::with_capacity(self.clone(), config, cap)
     }
 
+    fn op(&self) -> &dyn DmaOp {
+        match &self.backend {
+            DmaBackend::Static(op) => *op,
+            DmaBackend::Shared(op) => op.as_ref(),
+        }
+    }
+
+    fn map_shared_translated(
+        &self,
+        pages: SharedPages,
+        direction: DmaDirection,
+    ) -> Result<SharedBinding, DmaAccessError> {
+        match &self.backend {
+            DmaBackend::Shared(op) => {
+                Arc::clone(op).map_shared(pages, direction, self.info.constraints())
+            }
+            DmaBackend::Static(_) => Err(DmaAccessError::Unsupported("shared translation")),
+        }
+    }
+
     fn check_alloc_handle(
         &self,
         handle: &DmaAllocHandle,
@@ -542,6 +562,43 @@ impl DeviceDma {
         check_dma_range(handle.dma_addr(), handle.size(), constraints)?;
         check_dma_align(handle.dma_addr(), handle.align().max(constraints.align))?;
         Ok(())
+    }
+}
+
+fn narrow_constraints(base: DmaConstraints, requested: DmaConstraints) -> DmaConstraints {
+    let align = if !base.align.max(1).is_power_of_two() {
+        base.align
+    } else if !requested.align.max(1).is_power_of_two() {
+        requested.align
+    } else {
+        base.align.max(requested.align).max(1)
+    };
+    let boundary = match (base.boundary, requested.boundary) {
+        (Some(base), Some(requested)) => Some(common_boundary(base.max(1), requested.max(1))),
+        (base, requested) => base.or(requested),
+    };
+    DmaConstraints {
+        addr_mask: base.addr_mask.min(requested.addr_mask),
+        align,
+        boundary,
+        max_segment_size: narrower_limit(base.max_segment_size, requested.max_segment_size),
+        max_segments: narrower_limit(base.max_segments, requested.max_segments),
+    }
+}
+
+fn common_boundary(mut a: usize, mut b: usize) -> usize {
+    // A divisor of both periods cannot allow a segment to cross either
+    // original boundary. For nested periods this is the shorter one.
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn narrower_limit<T: Ord>(base: Option<T>, requested: Option<T>) -> Option<T> {
+    match (base, requested) {
+        (Some(base), Some(requested)) => Some(base.min(requested)),
+        (base, requested) => base.or(requested),
     }
 }
 

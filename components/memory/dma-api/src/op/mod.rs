@@ -1,10 +1,11 @@
+use alloc::sync::Arc;
 use core::{num::NonZeroUsize, ptr::NonNull};
 
 use mbarrier::mb;
 
 use crate::{
-    DirectWindows, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDirection, DmaDomainId,
-    DmaError, DmaMapHandle,
+    DirectWindows, DmaAccessError, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDirection,
+    DmaDomainId, DmaError, DmaMapHandle, SharedBinding, SharedPages,
 };
 
 cfg_if::cfg_if! {
@@ -47,6 +48,32 @@ pub trait DmaOp: Sync + Send + 'static {
         _constraints: DmaConstraints,
     ) -> Result<(&DirectWindows, DmaConstraints), DmaError> {
         Err(DmaError::MappingFailed)
+    }
+
+    /// Installs a persistent translation for pinned pages and `direction`.
+    ///
+    /// Install only the requested device permissions and honor `constraints`.
+    /// Implementations must keep the pages in the backend's release record.
+    /// Failed installation must undo the installed prefix and synchronize its
+    /// invalidation before releasing the pages or IOVA. On failure to undo
+    /// installation or invalidate, the record must remain in quarantine.
+    /// The backend must validate the physical extents it will actually expose,
+    /// including any padding required by its page granule.
+    /// Direct capabilities use verified windows instead of this hook.
+    fn map_shared(
+        self: Arc<Self>,
+        _pages: SharedPages,
+        _direction: DmaDirection,
+        _constraints: DmaConstraints,
+    ) -> Result<SharedBinding, DmaAccessError> {
+        Err(DmaAccessError::Unsupported("shared translation"))
+    }
+
+    /// Reports the inclusive physical-address limit for shared translation.
+    ///
+    /// `None` means the backend supplies no limit for planning allocation.
+    fn shared_phys_limit(&self) -> Option<u64> {
+        None
     }
 
     /// Allocates a device-visible contiguous DMA address range.

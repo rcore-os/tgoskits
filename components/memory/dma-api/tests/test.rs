@@ -4,6 +4,10 @@ mod test_helpers;
 
 #[path = "support/host_sync.rs"]
 mod host_sync;
+#[path = "support/shared_binding.rs"]
+mod shared_binding;
+
+use core::num::NonZeroUsize;
 
 use dma_api::*;
 use test_helpers::{
@@ -745,7 +749,7 @@ fn imported_mapping_respects_the_device_segment_limit() {
             .constraints()
             .with_max_segments(core::num::NonZeroUsize::new(1).unwrap()),
     );
-    let narrow_pool = DmaAccessPool::new(
+    let mut narrow_pool = DmaAccessPool::new(
         one_segment.clone(),
         core::num::NonZeroUsize::new(1).unwrap(),
     )
@@ -789,6 +793,15 @@ fn imported_mapping_respects_the_device_segment_limit() {
         "a mapping within the limit keeps both real device segments"
     );
     unsafe { pool.retire_after_stop(&id) }.unwrap();
+    assert!(matches!(
+        narrow_pool.begin_access(&mapping, DmaDirection::ToDevice),
+        Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
+    ));
+    assert!(matches!(
+        narrow_pool.prepare_batch(&[(&mapping, DmaDirection::ToDevice)]),
+        Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
+    ));
+    assert_eq!(narrow_pool.records().len(), 0);
 
     // A device without a segment bound keeps accepting multi-segment imports.
     let unbounded_pool =
@@ -854,6 +867,196 @@ fn shared_mapping_never_exposes_rust_bytes() {
         mapping.with_cpu_bytes(|bytes| bytes.len()),
         Err(DmaAccessError::CpuAccessUnsupported)
     ));
+}
+
+#[test]
+fn batch_deduplicates_mapping_handles_and_unites_device_directions() {
+    let (dev, _) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let other_storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let mut pool = DmaAccessPool::new(dev.clone(), NonZeroUsize::new(2).unwrap()).unwrap();
+    let mapping = shared_view(&dev, &storage, DmaDirection::Bidirectional);
+    let other = shared_view(&dev, &other_storage, DmaDirection::ToDevice);
+    let clone = mapping.clone();
+    let prepared = pool
+        .prepare_batch(&[
+            (&mapping, DmaDirection::ToDevice),
+            (&other, DmaDirection::ToDevice),
+            (&clone, DmaDirection::FromDevice),
+        ])
+        .unwrap();
+    assert_eq!(prepared.segments(0).unwrap(), &[storage.segment()]);
+    assert_eq!(prepared.segments(1).unwrap(), &[other_storage.segment()]);
+    assert_eq!(prepared.segments(2).unwrap(), prepared.segments(0).unwrap());
+    assert!(matches!(
+        prepared.segments(3),
+        Err(DmaAccessError::InvalidArgument(_))
+    ));
+
+    let published = prepared.publish();
+    assert_eq!(pool.records().len(), 2);
+    assert_eq!(
+        pool.records().next().unwrap().direction(),
+        DmaDirection::Bidirectional
+    );
+    // SAFETY: The test has no DMA hardware and never submits this batch.
+    unsafe { pool.retire_batch_after_stop(published) }.unwrap();
+    assert_eq!(pool.records().len(), 0);
+    assert_eq!(
+        storage.cache_ops(),
+        [
+            SharedCacheOp::ForDevice(DmaDirection::Bidirectional),
+            SharedCacheOp::ForCpu(DmaDirection::Bidirectional)
+        ]
+    );
+    assert_eq!(
+        other_storage.cache_ops(),
+        [SharedCacheOp::ForDevice(DmaDirection::ToDevice)]
+    );
+}
+
+#[test]
+fn batch_rejects_bad_views_and_capacity_before_cache_handover() {
+    let (dev, tracker) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let other_storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let foreign = device(u64::MAX, DmaCoherency::NonCoherent, tracker);
+    let mut pool = DmaAccessPool::new(dev.clone(), NonZeroUsize::new(1).unwrap()).unwrap();
+    let first = shared_view(&dev, &storage, DmaDirection::ToDevice);
+    let same_storage = shared_view(&dev, &storage, DmaDirection::ToDevice);
+    let second = shared_view(&dev, &other_storage, DmaDirection::ToDevice);
+    let wrong_device = shared_view(&foreign, &other_storage, DmaDirection::ToDevice);
+    assert!(first.shares_access_gate(&same_storage));
+    assert!(!first.shares_access_gate(&second));
+    let try_matching_view = |pool: &mut DmaAccessPool, view: &DmaMapping| {
+        pool.prepare_batch(&[
+            (&first, DmaDirection::ToDevice),
+            (view, DmaDirection::ToDevice),
+        ])
+        .map(drop)
+    };
+    assert!(matches!(
+        try_matching_view(&mut pool, &same_storage),
+        Err(DmaAccessError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        try_matching_view(&mut pool, &wrong_device),
+        Err(DmaAccessError::WrongOwner)
+    ));
+    assert!(matches!(
+        try_matching_view(&mut pool, &second),
+        Err(DmaAccessError::Full)
+    ));
+    assert!(matches!(
+        pool.prepare_batch(&[
+            (&first, DmaDirection::ToDevice),
+            (&first, DmaDirection::FromDevice)
+        ]),
+        Err(DmaAccessError::Direction { .. })
+    ));
+    assert_eq!(pool.records().len(), 0);
+    assert!(storage.cache_ops().is_empty());
+    assert!(other_storage.cache_ops().is_empty());
+}
+
+#[test]
+fn batch_rolls_back_prepared_writes_without_invalidating_or_releasing_other_work() {
+    let (dev, _) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let reserved = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let mut pool = shared_pool(&dev);
+    let write = shared_view(&dev, &storage, DmaDirection::FromDevice);
+    let existing = shared_view(&dev, &reserved, DmaDirection::Bidirectional);
+    let id = pool
+        .begin_access(&existing, DmaDirection::ToDevice)
+        .unwrap();
+    assert!(matches!(
+        pool.prepare_batch(&[
+            (&write, DmaDirection::FromDevice),
+            (&existing, DmaDirection::FromDevice)
+        ]),
+        Err(DmaAccessError::Busy)
+    ));
+    assert_eq!(pool.records().len(), 1);
+    assert_eq!(pool.segments(&id).unwrap(), &[reserved.segment()]);
+
+    let prepared = pool
+        .prepare_batch(&[(&write, DmaDirection::FromDevice)])
+        .unwrap();
+    drop(prepared);
+    assert_eq!(pool.records().len(), 1);
+    assert_eq!(
+        storage.cache_ops(),
+        [SharedCacheOp::ForDevice(DmaDirection::FromDevice); 2]
+    );
+    assert_eq!(
+        reserved.cache_ops(),
+        [SharedCacheOp::ForDevice(DmaDirection::ToDevice)]
+    );
+    // SAFETY: The test never submits either access to hardware.
+    unsafe { pool.retire_after_stop(&id) }.unwrap();
+}
+
+#[test]
+fn published_batch_is_scoped_to_its_generation_and_loss_keeps_records_pinned() {
+    let (dev, _) = new_tracking_device();
+    let storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let other_storage = RecordingSharedStorage::new(64, CpuMemoryType::WriteBack);
+    let mapping = shared_view(&dev, &storage, DmaDirection::FromDevice);
+    let other = shared_view(&dev, &other_storage, DmaDirection::FromDevice);
+    let mut pool = shared_pool(&dev);
+    let mut replacement = shared_pool(&dev);
+    let published = pool
+        .prepare_batch(&[(&mapping, DmaDirection::FromDevice)])
+        .unwrap()
+        .publish();
+    let replacement_batch = replacement
+        .prepare_batch(&[(&other, DmaDirection::FromDevice)])
+        .unwrap()
+        .publish();
+    assert_eq!(
+        pool.records().next().unwrap().id().serial(),
+        replacement.records().next().unwrap().id().serial()
+    );
+
+    // SAFETY: No real device can observe this batch, including on failure.
+    assert!(matches!(
+        unsafe { replacement.retire_batch_after_stop(published) },
+        Err(DmaAccessError::WrongOwner)
+    ));
+    assert_eq!(pool.records().len(), 1);
+    assert_eq!(replacement.records().len(), 1);
+    drop(replacement_batch);
+    assert!(matches!(
+        pool.begin_access(&mapping, DmaDirection::FromDevice),
+        Err(DmaAccessError::Busy)
+    ));
+    assert!(matches!(
+        replacement.begin_access(&other, DmaDirection::FromDevice),
+        Err(DmaAccessError::Busy)
+    ));
+    assert_eq!(storage.cache_ops().len(), 1);
+    assert_eq!(other_storage.cache_ops().len(), 1);
+
+    for pool in [&mut pool, &mut replacement] {
+        pool.quarantine();
+        let record = pool.records().next().unwrap();
+        assert_eq!(record.state(), DmaAccessState::Quarantined);
+        let id = record.id().clone();
+        // SAFETY: Simulated device-wide stop: no address was ever submitted.
+        unsafe { pool.retire_after_stop(&id) }.unwrap();
+        assert_eq!(pool.records().len(), 0);
+    }
+}
+
+fn shared_view(
+    dev: &DeviceDma,
+    storage: &std::sync::Arc<RecordingSharedStorage>,
+    direction: DmaDirection,
+) -> DmaMapping {
+    // SAFETY: The helper retains the actual storage and access gate, presents
+    // this device's test view, and no real hardware can reach it.
+    unsafe { DmaMapping::from_backing(dev, shared_backing(dev, storage, direction)) }.unwrap()
 }
 
 #[test]

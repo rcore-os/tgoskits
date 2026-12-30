@@ -1,0 +1,191 @@
+use core::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+
+use dma_api::*;
+
+use crate::{
+    device,
+    test_helpers::{DmaOperation, TrackingDmaOp},
+};
+
+#[test]
+fn byte_ranges_check_bounds_and_allow_empty_at_end() {
+    let range = ByteRange::new(3, 5, 8).unwrap();
+    let offset: usize = range.offset();
+    let len: usize = range.len();
+    assert_eq!((offset, len), (3, 5));
+    assert!(ByteRange::new(8, 0, 8).unwrap().is_empty());
+    for (offset, len, limit) in [(9, 0, 8), (7, 2, 8), (1, usize::MAX, usize::MAX)] {
+        assert!(matches!(
+            ByteRange::new(offset, len, limit),
+            Err(DmaAccessError::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn shared_direct_binding_walks_verified_windows_and_keeps_the_exporter() {
+    let windows = DirectWindows::new(vec![
+        window(0x1_0000_0000, 0x2000),
+        window(0x1_0000_2000, 0x1000),
+    ])
+    .unwrap();
+    let tracker = Box::leak(Box::new(TrackingDmaOp::new().with_direct_windows(windows)));
+    let dev = device(u32::MAX as u64, DmaCoherency::Coherent, tracker);
+    let owner = Arc::new([0u8; 0x2000]);
+    let weak = Arc::downgrade(&owner);
+    let runs = [run(0x1_0000_0000), run(0x1_0000_2000)];
+    let logical = 0x1010;
+    let pages = modeled_pages(&runs, logical, owner.clone());
+    assert_eq!(pages.runs(), &runs);
+    let len: usize = pages.len();
+    assert_eq!(len, logical);
+    assert_eq!(pages.memory_type(), CpuMemoryType::WriteBack);
+    let binding = dev.bind_shared(pages, DmaDirection::ToDevice).unwrap();
+    assert_eq!(
+        binding.segments(),
+        &[segment(0x2000, 0x1000), segment(0x1000, 0x10)]
+    );
+
+    // A descendant of the one-segment view cannot reacquire the base limit.
+    let narrow = dev
+        .with_constraints(DmaConstraints::new(u64::MAX).with_max_segments(nz(1)))
+        .with_constraints(DmaConstraints::new(u64::MAX));
+    assert!(matches!(
+        narrow.bind_shared(
+            modeled_pages(&runs, logical, owner.clone()),
+            DmaDirection::ToDevice
+        ),
+        Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
+    ));
+    let no_windows = Box::leak(Box::new(TrackingDmaOp::new()));
+    let unverified = device(u32::MAX as u64, DmaCoherency::Coherent, no_windows);
+    assert!(matches!(
+        unverified.bind_shared(
+            modeled_pages(&runs, logical, owner.clone()),
+            DmaDirection::ToDevice
+        ),
+        Err(DmaAccessError::Dma(DmaError::MappingFailed))
+    ));
+
+    drop(owner);
+    assert!(weak.upgrade().is_some());
+    drop(binding);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn shared_translation_checks_physical_tail_and_validates_backend_output() {
+    let physical = 0x1_0000_0000;
+    let owner = Arc::new([0u8; 0x1000]);
+    let runs = [run(physical)];
+    let pages = || modeled_pages(&runs, 64, owner.clone());
+    let (dev, tracker) = translated_device(Some(physical + 0xfff), segment(0x2ff0, 64));
+    assert_eq!(dev.shared_phys_limit(), Some(physical + 0xfff));
+    let binding = dev.bind_shared(pages(), DmaDirection::FromDevice).unwrap();
+    assert_eq!(binding.segments(), &[segment(0x2ff0, 64)]);
+    assert_eq!(
+        tracker.operations(),
+        vec![DmaOperation::MapShared {
+            size: 64,
+            direction: DmaDirection::FromDevice,
+            constraints: dev.info().constraints(),
+        }]
+    );
+
+    let (short_limit, short_tracker) =
+        translated_device(Some(physical + 0xffe), segment(0x2ff0, 64));
+    assert!(matches!(
+        short_limit.bind_shared(pages(), DmaDirection::ToDevice),
+        Err(DmaAccessError::InvalidArgument(_))
+    ));
+    assert!(short_tracker.operations().is_empty());
+
+    let bind_narrow = |constraints| {
+        dev.with_constraints(constraints)
+            .bind_shared(pages(), DmaDirection::ToDevice)
+    };
+    let wide = DmaConstraints::new(u64::MAX);
+    assert!(matches!(
+        bind_narrow(DmaConstraints::new(0x3000)),
+        Err(DmaAccessError::Dma(DmaError::DmaMaskNotMatch { .. }))
+    ));
+    assert!(matches!(
+        bind_narrow(wide.with_align(64)),
+        Err(DmaAccessError::Dma(DmaError::AlignMismatch { .. }))
+    ));
+    assert!(matches!(
+        bind_narrow(wide.with_max_segment_size(32)),
+        Err(DmaAccessError::Dma(DmaError::SegmentTooLarge { .. }))
+    ));
+    assert!(matches!(
+        bind_narrow(wide.with_boundary(0x1000)),
+        Err(DmaAccessError::Dma(DmaError::BoundaryCross { .. }))
+    ));
+
+    let (generic, _) = translated_device(None, segment(0x2ff0, 64));
+    assert_eq!(generic.shared_phys_limit(), None);
+    assert!(generic.bind_shared(pages(), DmaDirection::ToDevice).is_ok());
+
+    let (wrong_size, _) = translated_device(Some(physical + 0xfff), segment(0x2ff0, 63));
+    let failed_owner = Arc::new([0u8; 0x1000]);
+    let weak = Arc::downgrade(&failed_owner);
+    assert!(matches!(
+        wrong_size.bind_shared(
+            modeled_pages(&runs, 64, failed_owner),
+            DmaDirection::ToDevice
+        ),
+        Err(DmaAccessError::InvalidArgument(_))
+    ));
+    assert!(
+        weak.upgrade().is_none(),
+        "rejected bindings drop the backend's release token"
+    );
+}
+
+fn window(phys: u64, dma: u64) -> DirectWindow {
+    DirectWindow::new(
+        DmaPhysAddr::new(phys),
+        DmaAddr::from(dma),
+        NonZeroU64::new(0x1000).unwrap(),
+    )
+    .unwrap()
+}
+
+fn run(phys: u64) -> DmaPhysRun {
+    DmaPhysRun {
+        start: DmaPhysAddr::new(phys),
+        len: nz(0x1000),
+    }
+}
+
+fn nz(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).unwrap()
+}
+
+fn modeled_pages(runs: &[DmaPhysRun], len: usize, owner: Arc<dyn Send + Sync>) -> SharedPages {
+    // SAFETY: In this model physical addresses identify spans of initialized,
+    // immutable storage retained by the owner. Each run has distinct backing,
+    // including padding, and no real hardware sees the addresses.
+    unsafe { SharedPages::new(runs.into(), nz(len), CpuMemoryType::WriteBack, owner) }.unwrap()
+}
+
+fn segment(addr: u64, len: usize) -> DmaSegment {
+    DmaSegment::new(DmaAddr::from(addr), nz(len))
+}
+
+fn translated_device(limit: Option<u64>, segment: DmaSegment) -> (DeviceDma, Arc<TrackingDmaOp>) {
+    let domain = DmaDomainId::Translated(NonZeroU64::new(1).unwrap());
+    let tracker = Arc::new(
+        TrackingDmaOp::new()
+            .with_domain(domain)
+            .with_shared_translation(limit, segment),
+    );
+    let info = DmaDeviceInfo::new(
+        domain,
+        DmaCoherency::Coherent,
+        DmaConstraints::new(u32::MAX as u64),
+    );
+    let device = DeviceDma::new_shared(info, tracker.clone()).unwrap();
+    (device, tracker)
+}

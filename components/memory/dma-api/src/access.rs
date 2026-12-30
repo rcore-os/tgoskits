@@ -1,9 +1,13 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::{fmt, mem::ManuallyDrop, num::NonZeroUsize};
+use core::{
+    fmt,
+    mem::{self, ManuallyDrop},
+    num::NonZeroUsize,
+};
 
 use crate::{
     DeviceDma, DmaDeviceInfo, DmaDirection, DmaError, DmaMapping, DmaMappingBacking, DmaSegment,
-    mapping::MemoryReservation,
+    mapping::{MemoryReservation, validate_segments},
 };
 
 /// Failure to establish or manage a persistent DMA access.
@@ -160,6 +164,59 @@ pub struct DmaAccessPool {
     closed: bool,
 }
 
+/// Leases prepared together, with addresses indexed by the input requests.
+#[must_use = "dropping an unpublished batch rolls back its leases"]
+pub struct PreparedBatch<'a> {
+    pool: &'a mut DmaAccessPool,
+    input_slots: Vec<usize>,
+    ids: Vec<DmaAccessId>,
+}
+
+/// The retirement token for one published batch in one pool generation.
+///
+/// Dropping the token does not retire anything. The pool retains the records,
+/// storage and reservations until there is evidence that the device stopped.
+#[must_use = "retain the token to retire the batch once DMA has stopped"]
+pub struct PublishedBatch {
+    scope: Arc<DeviceDma>,
+    ids: Vec<DmaAccessId>,
+}
+
+impl PreparedBatch<'_> {
+    /// Returns the segments corresponding to the original request at `index`.
+    ///
+    /// Do not give hardware access to these addresses before the device
+    /// session holds the published token.
+    pub fn segments(&self, index: usize) -> Result<&[DmaSegment], DmaAccessError> {
+        let slot = *self
+            .input_slots
+            .get(index)
+            .ok_or(DmaAccessError::InvalidArgument("batch request index"))?;
+        self.pool.segments(&self.ids[slot])
+    }
+
+    /// Transfers responsibility for these leases to the device session.
+    ///
+    /// The session must retain the returned token before any action that can
+    /// start DMA. This method does not issue a barrier or start hardware.
+    pub fn publish(mut self) -> PublishedBatch {
+        PublishedBatch {
+            scope: Arc::clone(&self.pool.scope),
+            ids: mem::take(&mut self.ids),
+        }
+    }
+}
+
+impl Drop for PreparedBatch<'_> {
+    fn drop(&mut self) {
+        for id in self.ids.iter().rev() {
+            // SAFETY: Published IDs were moved to the device session's
+            // token, so the IDs remaining here were not published.
+            unsafe { self.pool.cancel_prepared(id) };
+        }
+    }
+}
+
 impl DmaAccessPool {
     /// Preallocates retention slots, so moving active leases to quarantine
     /// never needs more memory or fails because of capacity.
@@ -255,6 +312,7 @@ impl DmaAccessPool {
                 requested: direction,
             });
         }
+        validate_segments(self.scope.info().constraints(), mapping.segments())?;
         Ok(())
     }
 
@@ -299,19 +357,137 @@ impl DmaAccessPool {
         direction: DmaDirection,
     ) -> Result<DmaAccessId, DmaAccessError> {
         self.validate_mapping(mapping, direction)?;
+        self.reserve_slots(1)?;
+        self.begin_validated(mapping, direction)
+    }
+
+    /// Validates and prepares a set of accesses before any can be published.
+    ///
+    /// Repeated handles to the same mapping share one lease with the union of
+    /// their requested directions. Distinct views of the same backing are
+    /// rejected, even when their addresses look equal.
+    pub fn prepare_batch(
+        &mut self,
+        requests: &[(&DmaMapping, DmaDirection)],
+    ) -> Result<PreparedBatch<'_>, DmaAccessError> {
+        self.check_open()?;
+        let plan = self.plan_batch(requests)?;
+        self.reserve_slots(plan.unique.len())?;
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(plan.unique.len())
+            .map_err(|_| DmaError::NoMemory)?;
+        let mut prepared = PreparedBatch {
+            pool: self,
+            input_slots: plan.input_slots,
+            ids,
+        };
+        for (mapping, direction) in plan.unique {
+            let id = prepared.pool.begin_validated(mapping, direction)?;
+            prepared.ids.push(id);
+        }
+        Ok(prepared)
+    }
+
+    /// Returns the live lease's device-visible segments in logical byte order.
+    ///
+    /// A driver must use these segments only for this lease, respect its
+    /// direction, bounds and ordering barriers, and associate any publication
+    /// with real access-specific completion or retirement evidence. A copied
+    /// address cannot be used for new work after the owner closes.
+    pub fn segments(&self, id: &DmaAccessId) -> Result<&[DmaSegment], DmaAccessError> {
+        let entry = &self.entries[self.entry_index(id)?];
+        if entry.state == DmaAccessState::Quarantined {
+            return Err(DmaAccessError::Quarantined);
+        }
+        self.check_open()?;
+        Ok(entry.mapping.segments())
+    }
+
+    /// Retires all accesses in the published batch after confirmed stop.
+    ///
+    /// A token from another generation cannot retire this pool's accesses.
+    /// The issuing pool continues to retain any unretired records, even if
+    /// the token is consumed by an unsuccessful retirement attempt.
+    ///
+    /// # Safety
+    ///
+    /// The caller must prove that every hardware access covered by the exact
+    /// batch has ended and cannot restart, with the device's required ordering
+    /// and in-flight DMA drained. Closing or quarantining the pool, a timeout
+    /// or a pending reset is not stop evidence.
+    pub unsafe fn retire_batch_after_stop(
+        &mut self,
+        batch: PublishedBatch,
+    ) -> Result<(), DmaAccessError> {
+        if !Arc::ptr_eq(&self.scope, &batch.scope) {
+            return Err(DmaAccessError::WrongOwner);
+        }
+        for id in &batch.ids {
+            self.entry_index(id)?;
+        }
+        for id in &batch.ids {
+            // SAFETY: The caller proved stop for every lease in this exact
+            // batch. All the IDs were checked before changing any records.
+            unsafe { self.retire_after_stop(id)? };
+        }
+        Ok(())
+    }
+
+    /// Retires one active or quarantined lease. Any required synchronization
+    /// for CPU ownership happens before releasing the last reservation. No
+    /// byte contents or operation success are implied by recovering a
+    /// quarantined mapping.
+    ///
+    /// # Safety
+    ///
+    /// The caller must prove that every hardware access covered by this exact
+    /// lease has ended and cannot restart, with the device's required
+    /// completion ordering. For example, use validated command completion,
+    /// actual scanout retirement, proof of non-publication, or confirmed
+    /// device stop/bus isolation including draining in-flight DMA.
+    /// In particular, timeout, lost device state, a submitted reset, or
+    /// revocation that has not stopped previously issued DMA is insufficient.
+    pub unsafe fn retire_after_stop(&mut self, id: &DmaAccessId) -> Result<(), DmaAccessError> {
+        let index = self.entry_index(id)?;
+        // SAFETY: The checked ID names the lease this caller proved stopped.
+        unsafe { self.release_record(index, ReleaseKind::Stopped) };
+        Ok(())
+    }
+
+    fn check_open(&self) -> Result<(), DmaAccessError> {
+        if self.closed {
+            Err(DmaAccessError::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reserve_slots(&mut self, count: usize) -> Result<(), DmaAccessError> {
         if self
             .limit
-            .is_some_and(|limit| self.entries.len() == limit.get())
+            .is_some_and(|limit| count > limit.get() - self.entries.len())
         {
             return Err(DmaAccessError::Full);
         }
+        let serials = u64::try_from(count).map_err(|_| DmaAccessError::IdExhausted)?;
+        self.last_serial
+            .checked_add(serials)
+            .ok_or(DmaAccessError::IdExhausted)?;
+        self.entries
+            .try_reserve(count)
+            .map_err(|_| DmaError::NoMemory)?;
+        Ok(())
+    }
+
+    fn begin_validated(
+        &mut self,
+        mapping: &DmaMapping,
+        direction: DmaDirection,
+    ) -> Result<DmaAccessId, DmaAccessError> {
         let serial = self
             .last_serial
             .checked_add(1)
             .ok_or(DmaAccessError::IdExhausted)?;
-        self.entries
-            .try_reserve(1)
-            .map_err(|_| DmaError::NoMemory)?;
         let reservation = if let Some(entry) =
             self.records().find(|e| e.mapping.same_mapping(mapping))
         {
@@ -354,24 +530,56 @@ impl DmaAccessPool {
         Ok(id)
     }
 
-    /// Returns the live lease's device-visible segments in logical byte order.
-    ///
-    /// A driver must use these segments only for this lease, respect its
-    /// direction, bounds and ordering barriers, and associate any publication
-    /// with real access-specific completion or retirement evidence. A copied
-    /// address cannot be used for new work after the owner closes.
-    pub fn segments(&self, id: &DmaAccessId) -> Result<&[DmaSegment], DmaAccessError> {
-        let entry = &self.entries[self.entry_index(id)?];
-        if entry.state == DmaAccessState::Quarantined {
-            return Err(DmaAccessError::Quarantined);
+    fn plan_batch<'a>(
+        &self,
+        requests: &[(&'a DmaMapping, DmaDirection)],
+    ) -> Result<BatchPlan<'a>, DmaAccessError> {
+        let mut plan = BatchPlan {
+            unique: Vec::new(),
+            input_slots: Vec::new(),
+        };
+        plan.unique
+            .try_reserve_exact(requests.len())
+            .map_err(|_| DmaError::NoMemory)?;
+        plan.input_slots
+            .try_reserve_exact(requests.len())
+            .map_err(|_| DmaError::NoMemory)?;
+        for &(mapping, direction) in requests {
+            self.validate_mapping(mapping, direction)?;
+            if let Some(index) = plan
+                .unique
+                .iter()
+                .position(|(other, _)| other.shares_access_gate(mapping))
+            {
+                let (other, merged) = &mut plan.unique[index];
+                if !other.same_mapping(mapping) {
+                    return Err(DmaAccessError::InvalidArgument(
+                        "batch contains distinct views of one backing",
+                    ));
+                }
+                if *merged != direction {
+                    *merged = DmaDirection::Bidirectional;
+                }
+                plan.input_slots.push(index);
+            } else {
+                plan.input_slots.push(plan.unique.len());
+                plan.unique.push((mapping, direction));
+            }
         }
-        self.check_open()?;
-        Ok(entry.mapping.segments())
+        Ok(plan)
     }
 
-    /// Blocks new publication/admission. Does not imply that DMA has stopped.
-    pub fn close(&mut self) {
-        self.closed = true;
+    /// The caller must still own this lease in an unpublished batch.
+    unsafe fn cancel_prepared(&mut self, id: &DmaAccessId) {
+        match self.entry_index(id) {
+            // SAFETY: The caller still holds the work unpublished. There are
+            // no device writes to make visible on behalf of this lease.
+            Ok(index) => unsafe { self.release_record(index, ReleaseKind::Unpublished) },
+            Err(error) => {
+                self.quarantine();
+                log::error!("could not roll back prepared DMA access: {error}");
+            }
+        }
     }
 
     /// Closes this generation and marks all outstanding leases for isolation.
@@ -383,49 +591,9 @@ impl DmaAccessPool {
         }
     }
 
-    /// Retires one active or quarantined lease. Any required synchronization
-    /// for CPU ownership happens before releasing the last reservation. No
-    /// byte contents or operation success are implied by recovering a
-    /// quarantined mapping.
-    ///
-    /// # Safety
-    ///
-    /// The caller must prove that every hardware access covered by this exact
-    /// lease has ended and cannot restart, with the device's required
-    /// completion ordering. For example, use validated command completion,
-    /// actual scanout retirement, proof of non-publication, or confirmed
-    /// device stop/bus isolation including draining in-flight DMA.
-    /// In particular, timeout, lost device state, a submitted reset, or
-    /// revocation that has not stopped previously issued DMA is insufficient.
-    pub unsafe fn retire_after_stop(&mut self, id: &DmaAccessId) -> Result<(), DmaAccessError> {
-        let index = self.entry_index(id)?;
-        let entry = &self.entries[index];
-        let sibling = self.entries.iter().enumerate().find_map(|(i, other)| {
-            (i != index && entry.mapping.same_mapping(&other.mapping)).then_some(i)
-        });
-        if let Some(sibling) = sibling {
-            // Only reader leases may coexist. Keep their reservation in the
-            // pool until the last retires, regardless of retirement order.
-            if let Some(reservation) = self.entries[index].reservation.take() {
-                self.entries[sibling].reservation = Some(reservation);
-            }
-        } else {
-            // Keep the record pinned until cache ownership has transferred,
-            // including if the provider panics during sync.
-            // SAFETY: this is the last record and still holds the
-            // reservation; the caller proved this lease can no longer run.
-            unsafe { entry.mapping.sync_for_cpu(entry.direction) };
-        }
-        drop(ManuallyDrop::into_inner(self.entries.swap_remove(index)));
-        Ok(())
-    }
-
-    fn check_open(&self) -> Result<(), DmaAccessError> {
-        if self.closed {
-            Err(DmaAccessError::Closed)
-        } else {
-            Ok(())
-        }
+    /// Blocks new publication/admission. Does not imply that DMA has stopped.
+    pub fn close(&mut self) {
+        self.closed = true;
     }
 
     fn entry_index(&self, id: &DmaAccessId) -> Result<usize, DmaAccessError> {
@@ -436,6 +604,40 @@ impl DmaAccessPool {
             .position(|entry| entry.id.serial == id.serial)
             .ok_or(DmaAccessError::UnknownLease)
     }
+
+    /// The indexed lease must have stopped, or never have been published.
+    unsafe fn release_record(&mut self, index: usize, kind: ReleaseKind) {
+        let entry = &self.entries[index];
+        let sibling = self.entries.iter().enumerate().find_map(|(i, other)| {
+            (i != index && entry.mapping.same_mapping(&other.mapping)).then_some(i)
+        });
+        if let Some(sibling) = sibling {
+            // Only reader leases may coexist. Keep their reservation in the
+            // pool until the last retires, regardless of retirement order.
+            if let Some(reservation) = self.entries[index].reservation.take() {
+                self.entries[sibling].reservation = Some(reservation);
+            }
+        } else if kind == ReleaseKind::Stopped {
+            // Keep the record pinned until cache ownership has transferred,
+            // including if the provider panics during sync.
+            // SAFETY: this is the last record and still holds the
+            // reservation; the caller proved this lease can no longer run.
+            unsafe { entry.mapping.sync_for_cpu(entry.direction) };
+        }
+        drop(ManuallyDrop::into_inner(self.entries.swap_remove(index)));
+    }
+}
+
+struct BatchPlan<'a> {
+    unique: Vec<(&'a DmaMapping, DmaDirection)>,
+    input_slots: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseKind {
+    /// No device writes need synchronization; invalidation could discard CPU writes.
+    Unpublished,
+    Stopped,
 }
 
 impl Drop for DmaAccessPool {

@@ -6,8 +6,8 @@ use core::{
 };
 
 use crate::{
-    ContiguousArray, DeviceDma, DmaAccessError, DmaCoherency, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaSegment, check_dma_align, check_dma_range,
+    ContiguousArray, DeviceDma, DmaAccessError, DmaCoherency, DmaConstraints, DmaDeviceInfo,
+    DmaDirection, DmaError, DmaSegment, check_dma_align, check_dma_range, dma_alignment,
 };
 
 /// Reserves one owner's storage across independently mapped DMA views.
@@ -289,8 +289,11 @@ impl DmaMapping {
         }
         let info = scope.info();
         let cache = CacheMaintenance::derive(backing.cpu_memory_type(), info.coherency());
-        let len =
-            Self::validate_import(info, backing.device().info().domain(), backing.segments())?;
+        let len = validate_segments(info.constraints(), backing.segments())?;
+        let backing_constraints = backing.device().info().constraints();
+        if backing_constraints != info.constraints() {
+            validate_segments(backing_constraints, backing.segments())?;
+        }
         let gate = Arc::clone(backing.access_gate());
         let direction = backing.direction();
         let access_model = backing.access_model();
@@ -305,40 +308,6 @@ impl DmaMapping {
             len,
             direction,
         })))
-    }
-
-    fn validate_import(
-        info: DmaDeviceInfo,
-        domain: DmaDomainId,
-        segments: &[DmaSegment],
-    ) -> Result<NonZeroUsize, DmaAccessError> {
-        if info.domain() != domain {
-            return Err(DmaError::DomainMismatch {
-                requested: info.domain(),
-                backend: domain,
-            }
-            .into());
-        }
-
-        let constraints = info.constraints();
-        if let Some(max) = constraints.max_segments
-            && segments.len() > max.get()
-        {
-            return Err(DmaAccessError::TooManySegments {
-                actual: segments.len(),
-                max: max.get(),
-            });
-        }
-
-        let mut len = 0usize;
-        for segment in segments {
-            check_dma_range(segment.addr, segment.len.get(), constraints)?;
-            check_dma_align(segment.addr, constraints.align)?;
-            len = len
-                .checked_add(segment.len.get())
-                .ok_or(DmaAccessError::LengthOverflow)?;
-        }
-        NonZeroUsize::new(len).ok_or_else(|| DmaError::ZeroSizedBuffer.into())
     }
 
     /// Logical byte length of the mapping.
@@ -393,7 +362,8 @@ impl DmaMapping {
     }
 
     /// Whether these mappings coordinate access through the same storage
-    /// gate. This does not compare address ranges or grant access.
+    /// gate. This does not compare device addresses, extent, or permissions,
+    /// and does not grant access.
     pub fn shares_access_gate(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0.gate, &other.0.gate)
     }
@@ -480,6 +450,31 @@ impl DmaMapping {
             }
         }
     }
+}
+
+pub(crate) fn validate_segments(
+    constraints: DmaConstraints,
+    segments: &[DmaSegment],
+) -> Result<NonZeroUsize, DmaAccessError> {
+    if let Some(max) = constraints.max_segments
+        && segments.len() > max.get()
+    {
+        return Err(DmaAccessError::TooManySegments {
+            actual: segments.len(),
+            max: max.get(),
+        });
+    }
+
+    let align = dma_alignment(constraints.align, 1)?;
+    let mut len = 0usize;
+    for segment in segments {
+        check_dma_range(segment.addr, segment.len.get(), constraints)?;
+        check_dma_align(segment.addr, align)?;
+        len = len
+            .checked_add(segment.len.get())
+            .ok_or(DmaAccessError::LengthOverflow)?;
+    }
+    NonZeroUsize::new(len).ok_or_else(|| DmaError::ZeroSizedBuffer.into())
 }
 
 impl fmt::Debug for DmaMapping {
