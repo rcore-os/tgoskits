@@ -260,8 +260,7 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> Device<T, L> {
                 || status.intersects(DeviceStatus::FAILED | DeviceStatus::DEVICE_NEEDS_RESET)
             {
                 // A failed mandatory transport is not an absent optional port.
-                r.state = ResetState::Resetting;
-                r.transport.set_status(DeviceStatus::empty());
+                r.state = ResetState::Stopping;
                 return Err(NetError::InvalidParts);
             }
             if let Some(control) = &mut r.control {
@@ -269,8 +268,7 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> Device<T, L> {
                     Ok(NetOwnerStartupProgress::Ready) => {}
                     Ok(wait) => return Ok(wait),
                     Err(err) => {
-                        r.state = ResetState::Resetting;
-                        r.transport.set_status(DeviceStatus::empty());
+                        r.state = ResetState::Stopping;
                         return Err(err);
                     }
                 }
@@ -301,6 +299,17 @@ impl<T: Transport, L: RegisterLock<State = Registers<T>>> Device<T, L> {
                 r.transport.notify(index)
             }
         })
+    }
+
+    /// Refuse further work immediately, including starts on sibling pairs.
+    /// Only shutdown may reset the transport after IRQ synchronization.
+    pub(super) fn break_queues(&self) {
+        self.lock.with(|r| {
+            if r.state == ResetState::Running {
+                r.state = ResetState::Stopping;
+                self.notifications.ready.store(false, Ordering::SeqCst);
+            }
+        });
     }
 
     pub(super) fn observe_reset(&self) -> Result<bool, NetError> {

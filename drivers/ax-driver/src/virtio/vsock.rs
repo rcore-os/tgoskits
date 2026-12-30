@@ -69,7 +69,7 @@ fn open<T: Transport + Send + 'static>(
 ) -> Result<Device<RegisterGate<T>>, OnProbeError> {
     let failure =
         |error| OnProbeError::other(format!("failed to initialize virtio-socket: {error:?}"));
-    let negotiated = Negotiated::new(transport).map_err(failure)?;
+    let negotiated = Negotiated::new(transport, super::wait_for_reset).map_err(failure)?;
     let dma = bind(negotiated.access_platform())?;
     negotiated
         .start(&dma, move |enabled| {

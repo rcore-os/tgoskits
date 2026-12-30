@@ -71,7 +71,9 @@ pub unsafe trait RegisterLock {
 /// Returns an I/O error when the transport no longer returns a valid status.
 pub fn reset_complete(transport: &impl Transport) -> Result<bool, VirtIoError> {
     let status = transport.get_status();
-    if !DeviceStatus::all().contains(status) {
+    // PCI truncates 0xff to the set of known flags. MMIO can retain
+    // reserved bits, so reject both representations of an absent device.
+    if status == DeviceStatus::all() || !DeviceStatus::all().contains(status) {
         return Err(VirtIoError::IoError);
     }
     Ok(status.is_empty())
@@ -96,14 +98,20 @@ pub fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> 
 
 /// Resets a device and completes split-ring feature negotiation before DMA binding.
 ///
+/// The caller waits between nonzero reset observations and may return an
+/// error to cancel probing. No feature writes occur until reset completes.
 /// The selector receives the device bits and a legacy-layout flag. It may only
 /// drop offered bits. Modern transports must accept VERSION_1 and FEATURES_OK.
 /// Queue owners program every ring before setting DRIVER_OK.
 pub fn negotiate_split(
     transport: &mut impl Transport,
+    mut wait: impl FnMut() -> Result<(), VirtIoError>,
     select: impl FnOnce(u64, bool) -> u64,
 ) -> Result<u64, VirtIoError> {
-    confirm_reset(transport)?;
+    transport.set_status(DeviceStatus::empty());
+    while !reset_complete(transport)? {
+        wait()?;
+    }
     let driver = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
     transport.set_status(DeviceStatus::ACKNOWLEDGE);
     transport.set_status(driver);

@@ -44,8 +44,12 @@ pub struct Negotiated<T> {
 
 impl<T: Transport> Negotiated<T> {
     /// Negotiate only split-ring stream semantics and query the guest's CID.
-    pub fn new(mut transport: T) -> Result<Self, TransportError> {
-        let features = negotiate_split(&mut transport, |_, legacy| {
+    /// Call `wait` only while the device still reports reset in progress.
+    pub fn new(
+        mut transport: T,
+        wait: impl FnMut() -> Result<(), TransportError>,
+    ) -> Result<Self, TransportError> {
+        let features = negotiate_split(&mut transport, wait, |_, legacy| {
             if legacy {
                 0
             } else {

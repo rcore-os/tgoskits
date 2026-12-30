@@ -76,8 +76,13 @@ impl<T: Transport> Negotiated<T> {
     /// Reset and negotiate features without publishing any device addresses.
     /// The caller bounds the number of active pairs by its execution and
     /// memory budget. The device determines the control queue index.
-    pub fn new(mut transport: T, pair_limit: NonZeroU16) -> Result<Self, VirtIoError> {
-        let bits = negotiate_split(&mut transport, |offered, legacy| {
+    /// Call `wait` only while the device still reports reset in progress.
+    pub fn new(
+        mut transport: T,
+        pair_limit: NonZeroU16,
+        wait: impl FnMut() -> Result<(), VirtIoError>,
+    ) -> Result<Self, VirtIoError> {
+        let bits = negotiate_split(&mut transport, wait, |offered, legacy| {
             let mut features = select_features(
                 Features::from_bits_retain(u128::from(offered).into()),
                 legacy,
@@ -462,7 +467,7 @@ impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync
             Err(VirtIoError::NotReady) => return None,
             Err(error) => {
                 log::warn!("virtio-net: transmit queue refused a completion: {error:?}");
-                let _ = self.observe_reset();
+                self.device.break_queues();
                 return None;
             }
         };
@@ -534,7 +539,7 @@ impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync
             Err(VirtIoError::NotReady) => return None,
             Err(error) => {
                 log::warn!("virtio-net: receive queue refused a completion: {error:?}");
-                let _ = self.observe_reset();
+                self.device.break_queues();
                 return None;
             }
         };
@@ -583,7 +588,7 @@ impl<T: Transport + 'static, L: RegisterLock<State = Registers<T>> + Send + Sync
                 "virtio-net: cannot recycle receive buffer: {:?}",
                 error.error()
             );
-            let _ = self.observe_reset();
+            self.device.break_queues();
         }
     }
 }

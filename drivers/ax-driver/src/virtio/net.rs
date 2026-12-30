@@ -147,7 +147,8 @@ impl<T: Transport> VirtioNet<T> {
         let cpus = u16::try_from(ax_percpu::cpu_num()).unwrap_or(u16::MAX);
         let limit = core::num::NonZeroU16::new(cpus)
             .ok_or_else(|| OnProbeError::other("no CPU available for VirtIO network"))?;
-        let mut negotiated = Negotiated::new(transport, limit).map_err(init_error)?;
+        let mut negotiated =
+            Negotiated::new(transport, limit, super::wait_for_reset).map_err(init_error)?;
         let dma = bind(negotiated.access_platform())?;
         let (routing, notifiers) = negotiated.configure(configure)?;
         let prepared = negotiated

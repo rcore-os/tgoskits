@@ -23,6 +23,15 @@ pub mod net;
 pub mod vsock;
 
 #[cfg(any(feature = "virtio-net", feature = "virtio-socket"))]
+fn wait_for_reset() -> virtio_drivers::Result<()> {
+    // PostKernel probe has no scheduler or cancellation hook. Use the
+    // platform delay between status reads, matching Linux vp_reset/vm_reset.
+    // Progress requires a working platform timer and a responsive device.
+    axklib::time::busy_wait(core::time::Duration::from_millis(1));
+    Ok(())
+}
+
+#[cfg(any(feature = "virtio-net", feature = "virtio-socket"))]
 struct RegisterGate<S>(ax_sync::RawSpinLock<S>);
 
 #[cfg(any(feature = "virtio-net", feature = "virtio-socket"))]

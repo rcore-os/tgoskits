@@ -32,6 +32,7 @@ struct TestTransport {
     status: DeviceStatus,
     stuck: bool,
     resets: usize,
+    pending_reads: core::cell::Cell<usize>,
 }
 
 impl TestTransport {
@@ -46,7 +47,8 @@ impl Transport for TestTransport {
     }
 
     fn read_device_features(&mut self) -> u64 {
-        0
+        assert_eq!(self.pending_reads.get(), 0);
+        virtio_spec::F::VERSION_1.bits().to_ne() as u64
     }
 
     fn write_driver_features(&mut self, _driver_features: u64) {}
@@ -58,6 +60,10 @@ impl Transport for TestTransport {
     fn notify(&mut self, _queue: u16) {}
 
     fn get_status(&self) -> DeviceStatus {
+        if let Some(remaining) = self.pending_reads.get().checked_sub(1) {
+            self.pending_reads.set(remaining);
+            return DeviceStatus::DRIVER_OK;
+        }
         self.status
     }
 
@@ -193,8 +199,41 @@ fn intx_failures_and_invalid_status_are_reported() {
         Err(VsockError::NotAvailable)
     ));
     assert!(matches!(control.mask(), Err(VsockError::NotAvailable)));
-    irq.registers
-        .with(|dev| dev.status = DeviceStatus::from_bits_retain(0xff));
-    assert!(matches!(irq.shutdown(), Err(VsockError::NotAvailable)));
+    for status in [
+        DeviceStatus::from_bits_retain(0xff),
+        DeviceStatus::from_bits_truncate(0xff),
+    ] {
+        irq.registers.with(|dev| dev.status = status);
+        assert!(matches!(irq.shutdown(), Err(VsockError::NotAvailable)));
+    }
     assert_eq!(irq.registers.with(|dev| dev.resets), 0);
+}
+
+#[test]
+fn negotiation_waits_for_reset_before_selecting_features() {
+    let mut transport = TestTransport {
+        pending_reads: core::cell::Cell::new(1025),
+        ..Default::default()
+    };
+    let mut waits = 0;
+    let result = ax_virtio_queue::negotiate_split(
+        &mut transport,
+        || {
+            waits += 1;
+            Ok(())
+        },
+        |offered, _| offered,
+    );
+    assert_eq!(result, Ok(virtio_spec::F::VERSION_1.bits().to_ne() as u64));
+    assert_eq!(transport.resets, 1);
+    assert_eq!(waits, 1025);
+
+    transport.pending_reads.set(1);
+    let cancelled = ax_virtio_queue::negotiate_split(
+        &mut transport,
+        || Err(VirtIoError::NotReady),
+        |_, _| panic!("cancelled probe reached feature selection"),
+    );
+    assert_eq!(cancelled, Err(VirtIoError::NotReady));
+    assert!(transport.status.is_empty());
 }
