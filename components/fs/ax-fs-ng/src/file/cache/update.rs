@@ -52,17 +52,17 @@ impl CachedFileShared {
         source: Range<usize>,
         mut dst: BorrowedCursor<'_, u8>,
     ) -> Option<usize> {
-        if let Some(candidate) = batch.candidate(&self.page_cache, page_number) {
-            if let Some(count) = candidate.frame.copy_cached(
+        if let Some(candidate) = batch.candidate(&self.page_cache, page_number)
+            && let Some(count) = candidate.frame.copy_cached(
                 source.start,
                 || {
                     self.page_cache
                         .confirm_read(&candidate, || self.readable_end(page_number, source.end))
                 },
                 &mut dst,
-            ) {
-                return Some(count);
-            }
+            )
+        {
+            return Some(count);
         }
 
         // Drop the frame lock before waiting for an editor. A changing index
