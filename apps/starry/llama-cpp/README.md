@@ -9,7 +9,7 @@
 - `bash`、`cmake`、`sha256sum`、`tar`、`install`，以及 `curl` 或 `wget`（可选 `ninja` 加速构建）。
 - 若 `PATH`、`/opt/<arch>-linux-musl-cross/bin` 或 `/usr/local/<arch>-linux-musl-cross/bin` 中没有 `<arch>-linux-musl-gcc/g++`，脚本会自动下载并缓存 `setup-musl` 预编译工具链。
 
-默认固定资源与缓存位置（`${LLAMA_CACHE_DIR:-$workspace/target/llama-cpp-cache}`）：
+默认固定资源与缓存位置（`${LLAMA_CACHE_DIR:-$workspace/target/llama-cpp-cache}`，源码与构建缓存按源码 SHA-256、目标架构、工具链和 CMake 配置共同键控；任一下载、校验、解压或构建失败都会非零退出且不覆盖已有可用缓存）：
 
 | 资源 | 版本 / 文件 | SHA-256 |
 | --- | --- | --- |

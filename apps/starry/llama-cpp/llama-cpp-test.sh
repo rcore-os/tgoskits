@@ -7,14 +7,33 @@ LLAMA_EMBED="$LLAMA_DIR/llama-embedding"
 MAIN_MODEL="$LLAMA_DIR/tiny-llm-q4_0.gguf"
 TINY_MODEL="$LLAMA_DIR/stories260K.gguf"
 SERVER_PORT="${LLAMA_SERVER_PORT:-18080}"
+SIGTERM_TIMEOUT="${LLAMA_SIGTERM_TIMEOUT:-30}"
 SERVER_PID=""
 TMP_DIR="$(mktemp -d /tmp/llama-cpp-test.XXXXXX 2>/dev/null || echo "/tmp/llama-cpp-test.$$")"
+
+wait_for_exit() {
+    pid="$1"
+    limit="$2"
+    waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$limit" ]; then
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid"
+    return $?
+}
 
 cleanup() {
     saved_rc=$?
     if [ -n "$SERVER_PID" ]; then
         kill -TERM "$SERVER_PID" 2>/dev/null || true
-        wait "$SERVER_PID" 2>/dev/null || true
+        if ! wait_for_exit "$SERVER_PID" 5 >/dev/null 2>&1; then
+            kill -KILL "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+        fi
         SERVER_PID=""
     fi
     rm -rf "$TMP_DIR"
@@ -213,8 +232,15 @@ if [ "$RC" -ne 0 ] || ! echo "$COMP" | grep -q '"content"'; then
 fi
 
 kill -TERM "$SERVER_PID" 2>/dev/null || fail "L7-server-kill"
-wait "$SERVER_PID"
+wait_for_exit "$SERVER_PID" "$SIGTERM_TIMEOUT"
 STOP_RC=$?
+if [ "$STOP_RC" -eq 124 ]; then
+    kill -KILL "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+    tail -n 30 "$TMP_DIR/server.log"
+    fail "L7-server-sigterm-hang timeout=${SIGTERM_TIMEOUT}s"
+fi
 SERVER_PID=""
 if [ "$STOP_RC" -ne 0 ] && [ "$STOP_RC" -ne 143 ]; then
     tail -n 30 "$TMP_DIR/server.log"
