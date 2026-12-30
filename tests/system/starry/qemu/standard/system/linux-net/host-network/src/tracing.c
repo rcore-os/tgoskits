@@ -3,6 +3,7 @@
 // proves the guest traversed the transmit and receive paths in this phase.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
@@ -78,6 +79,34 @@ static void gates(char state)
     }
 }
 
+static int ping_socket(void)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    if (fd >= 0 || errno != EACCES)
+        return fd;
+
+    // A fresh namespace can exclude every group, including root. Only the
+    // socket creation needs permission. Restore the range before any traffic.
+    const char *path = "/proc/sys/net/ipv4/ping_group_range";
+    char previous[32], current[32];
+    int n = snprintf(previous, sizeof(previous), "%s", read_text(path));
+    CHECK(n > 0 && (size_t)n < sizeof(previous));
+    unsigned gid = getegid();
+    int len = snprintf(current, sizeof(current), "%u %u\n", gid, gid);
+    CHECK(len > 0 && (size_t)len < sizeof(current));
+    int restore_fd = open(path, O_WRONLY);
+    int set_fd = open(path, O_WRONLY);
+    CHECK(set_fd >= 0 && restore_fd >= 0);
+    CHECK(write(set_fd, current, len) == len);
+    fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    int saved_errno = errno;
+    CHECK(write(restore_fd, previous, n) == n);
+    CHECK(close(set_fd) == 0 && close(restore_fd) == 0);
+    CHECK(!strcmp(read_text(path), previous));
+    errno = saved_errno;
+    return fd;
+}
+
 static void exchange(int fd, unsigned seq)
 {
     const struct sockaddr_in gateway = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x0a000202)};
@@ -145,7 +174,7 @@ void check_net_tracing(void)
         saved[i] = *read_text(switches[i]);
         CHECK(saved[i] == '0' || saved[i] == '1');
     }
-    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+    int fd = ping_socket();
     CHECK(fd >= 0);
     exchange(fd, 0);
     CHECK(atexit(restore) == 0);
