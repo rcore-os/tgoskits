@@ -30,6 +30,7 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 mod types;
+mod uboot_serial;
 mod workspace;
 
 pub(crate) use arch::{
@@ -444,7 +445,11 @@ impl AppContext {
         result
     }
 
-    pub(crate) async fn run_prepared_uboot(&mut self, uboot: UbootConfig) -> anyhow::Result<()> {
+    pub(crate) async fn run_prepared_uboot(
+        &mut self,
+        mut uboot: UbootConfig,
+    ) -> anyhow::Result<()> {
+        uboot_serial::resolve_uboot_serial(&mut uboot.local.serial)?;
         let stage = StageLog::start("uboot run prepared artifact");
         let result = ostool_uboot::run_uboot(&mut self.invocation, &uboot).await;
         if result.is_ok() {

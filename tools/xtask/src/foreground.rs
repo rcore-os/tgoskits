@@ -16,6 +16,11 @@ pub async fn run() -> Result<()> {
     // The service publishes its endpoint atomically after binding. Don't let the SDK
     // attempt to start a separate CLI while the listener is being initialized.
     let metadata = lifecycle::directory()?.join("endpoint.json");
+    // Nested QEMU invocations (e.g. the LoongArch loader smoke test) inherit
+    // the parent's private directory. Only its owner starts and stops the service.
+    if metadata.is_file() && lifecycle::connect(false).await.is_ok() {
+        return axbuild::run().await;
+    }
     let mut service = tokio::spawn(lifecycle::run());
     let ready = async {
         loop {

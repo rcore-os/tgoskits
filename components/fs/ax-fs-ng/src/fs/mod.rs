@@ -73,6 +73,82 @@ pub fn new_from_file(
     Ok(filesystem)
 }
 
+#[cfg(all(feature = "vfs", feature = "native-block"))]
+fn regions_overlap(left: BlockRegion, right: BlockRegion) -> bool {
+    left.start_lba < right.end_lba && right.start_lba < left.end_lba
+}
+
+#[cfg(all(feature = "vfs", feature = "native-block"))]
+fn has_overlapping_entry(
+    registry: &[NativeFilesystem],
+    device: &alloc::sync::Weak<DeviceRef>,
+    region: BlockRegion,
+) -> bool {
+    registry
+        .iter()
+        .any(|entry| entry.device.ptr_eq(device) && regions_overlap(entry.region, region))
+}
+
+/// Opens a physical volume strictly read-only without journal replay or any
+/// writable authority. Rejects live overlapping mounts, conflicting volume
+/// owners, and malformed or dirty filesystems without modifying the device.
+#[cfg(all(feature = "vfs", feature = "native-block"))]
+pub(crate) fn new_strict_read_only_from_handle(
+    dev: Arc<DeviceRef>,
+    descriptor: &ax_block::VolumeDescriptor,
+    kind: BlockFilesystemType,
+) -> VfsResult<Filesystem> {
+    let publication = crate::mounts::registry().begin()?;
+    let region = descriptor.region();
+    dev.validate_volume_descriptor(descriptor)
+        .map_err(block_error_to_vfs_error)?;
+    let device = Arc::downgrade(&dev);
+    let overlapping = {
+        let mut registry = NATIVE_FILESYSTEMS.lock();
+        registry.retain(|entry| entry.filesystem.is_alive());
+        has_overlapping_entry(&registry, &device, region)
+    };
+    if overlapping {
+        return Err(axfs_ng_vfs::VfsError::ResourceBusy);
+    }
+    let lease = dev
+        .open_volume(descriptor, ax_block::VolumeAccess::ReadOnly)
+        .map_err(block_error_to_vfs_error)?;
+    let access = crate::block_filesystem::BlockFilesystemAccess::volume_strict_read_only(
+        lease.permissions(),
+    )?;
+    let backend: Box<dyn FsBlockDevice> = Box::new(lease);
+    let filesystem = block_backend(kind)?.mount(
+        crate::filesystem_domain(),
+        backend,
+        region,
+        access,
+        crate::block_filesystem::page_cache_host(),
+    )?;
+    filesystem.set_readonly(true)?;
+    publication.track(&filesystem);
+    let inserted = {
+        let mut registry = NATIVE_FILESYSTEMS.lock();
+        registry.retain(|entry| entry.filesystem.is_alive());
+        if has_overlapping_entry(&registry, &device, region) {
+            false
+        } else {
+            registry.push(NativeFilesystem {
+                device,
+                region,
+                kind,
+                filesystem: filesystem.downgrade(),
+            });
+            true
+        }
+    };
+    if !inserted {
+        drop(filesystem);
+        return Err(axfs_ng_vfs::VfsError::ResourceBusy);
+    }
+    Ok(filesystem)
+}
+
 #[cfg(feature = "native-block")]
 pub(crate) fn new_from_handle_with_kind(
     dev: Arc<DeviceRef>,

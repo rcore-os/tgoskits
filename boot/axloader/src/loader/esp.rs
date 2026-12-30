@@ -47,7 +47,7 @@ pub(super) fn run() -> Status {
     drop(bytes);
     // Retain the original image handle. The receiver reads the optional
     // cmdline.txt and initramfs.cpio from this same ESP.
-    let execution = match BootExecution::prepare(elf, None, None) {
+    let execution = match BootExecution::prepare(elf, None, None, None) {
         Ok(execution) => execution,
         Err(error) => {
             logln!("handoff_prepare_failed: {error}");

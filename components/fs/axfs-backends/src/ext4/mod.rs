@@ -38,11 +38,22 @@ impl BlockFilesystemBackend for Ext4Backend {
         access: BlockFilesystemAccess,
         cache: Arc<dyn CacheHost>,
     ) -> VfsResult<Filesystem> {
+        if access.is_strict_read_only() {
+            return Ext4Filesystem::new_strict_read_only(
+                device,
+                region,
+                access.into_permissions(),
+                domain,
+                cache,
+            );
+        }
         let readonly = access.is_read_only();
+        let replay_journal = !readonly || !access.source_read_only()?;
         Ext4Filesystem::new_with_access(
             device,
             region,
             readonly,
+            replay_journal,
             access.into_permissions(),
             domain,
             cache,

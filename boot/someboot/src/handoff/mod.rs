@@ -5,6 +5,11 @@
 use crate::boot_resources::{PhysicalRange, ResourceError};
 
 pub(crate) mod cmdline;
+#[cfg(any(
+    all(feature = "efi-handoff", target_os = "uefi"),
+    all(test, not(target_os = "uefi"))
+))]
+mod dtb;
 pub(crate) mod memory;
 pub mod protocol;
 #[cfg(all(any(efi, test), not(target_os = "uefi")))]
@@ -27,6 +32,8 @@ pub(crate) mod source;
 pub const MAX_CMDLINE: usize = 4095;
 /// Maximum application metadata payload length in bytes.
 pub const MAX_METADATA: usize = 512;
+/// Maximum flattened device tree size in bytes accepted by EFI handoff.
+pub const MAX_DTB: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 /// Application identity and opaque data carried across an EFI handoff.
@@ -106,6 +113,9 @@ pub enum HandoffError {
     /// Application metadata has an invalid identifier, version, or length.
     #[error("invalid application metadata")]
     InvalidMetadata,
+    /// The supplied flattened device tree is malformed or exceeds its bound.
+    #[error("invalid device tree blob")]
+    InvalidDtb,
     /// The handoff record layout or one of its fields is malformed.
     #[error("invalid EFI handoff record")]
     InvalidProtocol,

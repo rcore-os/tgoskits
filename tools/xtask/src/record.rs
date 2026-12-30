@@ -37,7 +37,7 @@ pub fn selected(args: &[String]) -> bool {
         return false;
     }
     match args.first().map(String::as_str) {
-        Some("arceos" | "axvisor" | "starry" | "experiment" | "hardware") => {
+        Some("arceos" | "axvisor" | "axloader" | "starry" | "experiment" | "hardware") => {
             args.get(1).is_some_and(|s| {
                 matches!(
                     s.as_str(),
