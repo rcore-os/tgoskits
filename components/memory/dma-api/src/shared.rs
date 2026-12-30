@@ -22,26 +22,15 @@ static NEXT_BIND_REQUEST_ID: core::sync::atomic::AtomicUsize =
 /// can obtain one only from the [`SharedPages`] passed into `map_shared` and
 /// cannot replay it across requests.
 #[derive(Debug)]
-pub struct SharedBindingProof {
-    request_id: NonZeroU64,
-    domain: DmaDomainId,
-    direction: DmaDirection,
-    constraints: DmaConstraints,
-    len: NonZeroUsize,
-    gate: Arc<DmaMemoryAccess>,
-}
+pub struct SharedBindingProof(BindingRequest);
 
 impl SharedBindingProof {
     fn matches(&self, expected: &BindingRequest) -> bool {
-        self.request_id == expected.request_id
-            && self.domain == expected.domain
-            && self.direction == expected.direction
-            && self.constraints == expected.constraints
-            && self.len == expected.len
-            && Arc::ptr_eq(&self.gate, &expected.gate)
+        self.0.matches(expected)
     }
 }
 
+#[derive(Clone, Debug)]
 struct BindingRequest {
     request_id: NonZeroU64,
     domain: DmaDomainId,
@@ -49,6 +38,17 @@ struct BindingRequest {
     constraints: DmaConstraints,
     len: NonZeroUsize,
     gate: Arc<DmaMemoryAccess>,
+}
+
+impl BindingRequest {
+    fn matches(&self, other: &Self) -> bool {
+        self.request_id == other.request_id
+            && self.domain == other.domain
+            && self.direction == other.direction
+            && self.constraints == other.constraints
+            && self.len == other.len
+            && Arc::ptr_eq(&self.gate, &other.gate)
+    }
 }
 
 /// A checked byte interval within a logical buffer.
@@ -190,14 +190,7 @@ impl SharedPages {
             .bind_request
             .as_ref()
             .ok_or(DmaAccessError::WrongOwner)?;
-        Ok(SharedBindingProof {
-            request_id: request.request_id,
-            domain: request.domain,
-            direction: request.direction,
-            constraints: request.constraints,
-            len: request.len,
-            gate: Arc::clone(&request.gate),
-        })
+        Ok(SharedBindingProof(request.clone()))
     }
 
     pub(crate) fn access_gate(&self) -> Arc<DmaMemoryAccess> {
@@ -312,14 +305,7 @@ impl DeviceDma {
                     len: pages.len,
                     gate: Arc::clone(&access),
                 };
-                pages.assign_binding_request(BindingRequest {
-                    request_id: expected.request_id,
-                    domain: expected.domain,
-                    direction: expected.direction,
-                    constraints: expected.constraints,
-                    len: expected.len,
-                    gate: Arc::clone(&expected.gate),
-                });
+                pages.assign_binding_request(expected.clone());
                 let binding = self.map_shared_translated(pages, direction)?;
                 // Verify the returned binding matches this exact request before
                 // publishing it; mismatched bindings drop via normal release.

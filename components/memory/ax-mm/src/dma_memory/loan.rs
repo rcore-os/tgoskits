@@ -119,7 +119,7 @@ impl LoanablePages {
             }
             SwitchOutcome::NotStarted(error) => {
                 self.access = Access::Host;
-                Err(error)
+                Err(error.into_mm_error())
             }
             SwitchOutcome::Unconfirmed(error) => Err(error),
         }
@@ -166,7 +166,8 @@ impl LoanablePages {
                 self.access = Access::Host;
                 Ok(())
             }
-            SwitchOutcome::NotStarted(error) | SwitchOutcome::Unconfirmed(error) => Err(error),
+            SwitchOutcome::NotStarted(error) => Err(error.into_mm_error()),
+            SwitchOutcome::Unconfirmed(error) => Err(error),
         }
     }
 }
