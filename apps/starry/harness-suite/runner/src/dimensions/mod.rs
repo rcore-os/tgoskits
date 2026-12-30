@@ -46,12 +46,14 @@ fn json_input(pairs: &[(&str, &str)]) -> String {
 /// Scenarios tag every call `<scenario>-<round>` and emit one call per round.
 /// Real agents re-list earlier results — the Anthropic message history and the
 /// Responses `input` list are both cumulative — so a request may carry more
-/// than one result. That is tolerated as noise; what matters is that the
-/// expected id is present and clean and that every id belongs to a call this
-/// script already issued. A foreign id means the harness ran a tool nobody
-/// asked for; a missing or failed result means it skipped, reordered or broke
-/// a call. Either way the scenario can prove nothing and scripts abort with
-/// [`failure_reply`].
+/// than one result and the same history may come back in the next request.
+/// Re-listing across requests is noise and fine; within a single request every
+/// id must be the canonical string of a call this script issued and must appear
+/// at most once. A foreign or pseudo-history id (`d3-01`) means the harness
+/// invented calls; a duplicated id means it answered one call twice and the
+/// suite cannot tell which answer stands; a missing or failed result means it
+/// skipped, reordered or broke a call. Either way the scenario can prove
+/// nothing and scripts abort with [`failure_reply`].
 fn check_tool_result<'a>(
     request: &'a ModelRequest,
     expected_id: &str,
@@ -62,15 +64,39 @@ fn check_tool_result<'a>(
         ));
     };
     let mut expected = None;
-    for result in &request.tool_results {
+    for (index, result) in request.tool_results.iter().enumerate() {
         let Some((seen_prefix, seen_round)) = split_call_id(&result.id) else {
             return Err(format!("tool result id `{}` is malformed", result.id));
         };
+        // Canonical ids only: `d3-1`, never `d3-01`. A pseudo-history id that
+        // merely parses as an issued round must not pass as re-listing.
+        if result.id != format!("{seen_prefix}-{seen_round}") {
+            return Err(format!(
+                "tool result id `{}` is not canonical; this script only issues \
+                 `{seen_prefix}-{seen_round}` style ids",
+                result.id
+            ));
+        }
         if seen_prefix != prefix || seen_round > round {
             return Err(format!(
                 "expected tool result id `{expected_id}`, got unexpected `{}` (this script only \
                  issued {prefix}-1..{expected_id})",
                 result.id
+            ));
+        }
+        if let Some(previous) = request.tool_results[..index]
+            .iter()
+            .find(|previous| previous.id == result.id)
+        {
+            let conflict = previous.content != result.content || previous.is_error != result.is_error;
+            return Err(format!(
+                "tool result id `{}` is listed twice in one request{}",
+                result.id,
+                if conflict {
+                    " with conflicting content"
+                } else {
+                    ""
+                }
             ));
         }
         if result.is_error {
@@ -105,17 +131,6 @@ fn split_call_id(id: &str) -> Option<(&str, usize)> {
         return None;
     }
     Some((prefix, round))
-}
-
-/// Content of the expected tool result, for scripts that inspect tool output.
-/// Call [`check_tool_result`] first; a missing id yields empty content.
-fn expected_content(request: &ModelRequest, expected_id: &str) -> String {
-    request
-        .tool_results
-        .iter()
-        .find(|result| result.id == expected_id)
-        .map(|result| result.content.clone())
-        .unwrap_or_default()
 }
 
 /// Reply text that aborts a scenario. It never contains the success marker, so
@@ -224,6 +239,84 @@ mod tests {
         ]);
         let checked = check_tool_result(&history, "d1-2").expect("history must be tolerated");
         assert_eq!(checked.id, "d1-2");
+    }
+
+    #[test]
+    fn check_tool_result_rejects_duplicate_ids_in_one_request() {
+        // Same id answered twice in one request: correct hit first + decoy
+        // second, and the reverse. Neither order may be accepted — the suite
+        // cannot tell which answer stands, so nothing can be proven.
+        let hit = "the one true hit line";
+        let decoy = "the one true hit line\n./decoy.rs:1:noise";
+        for contents in [[hit, decoy], [decoy, hit]] {
+            let results = contents
+                .iter()
+                .map(|content| ToolResult {
+                    id: "d1-1".into(),
+                    content: (*content).into(),
+                    is_error: false,
+                })
+                .collect();
+            let err = check_tool_result(&request(results), "d1-1").unwrap_err();
+            assert!(err.contains("listed twice"), "{err}");
+        }
+    }
+
+    #[test]
+    fn check_tool_result_rejects_pseudo_history_ids() {
+        // `d1-01` parses as an issued round but was never issued; it must not
+        // pass as a re-listed history item beside the real `d1-1`.
+        let pseudo = request(vec![
+            ToolResult {
+                id: "d1-01".into(),
+                content: "ok".into(),
+                is_error: false,
+            },
+            ToolResult {
+                id: "d1-1".into(),
+                content: "ok".into(),
+                is_error: false,
+            },
+        ]);
+        let err = check_tool_result(&pseudo, "d1-1").unwrap_err();
+        assert!(err.contains("d1-01"), "{err}");
+    }
+
+    #[test]
+    fn check_tool_result_accepts_multi_round_relisting_across_requests() {
+        // History re-listing stays legal: rounds 1..=3 answered in sequence,
+        // each request carrying the older results beside the new one.
+        for round in 1..=3usize {
+            let results = (1..=round)
+                .map(|seen| ToolResult {
+                    id: format!("d1-{seen}"),
+                    content: "ok".into(),
+                    is_error: false,
+                })
+                .collect();
+            let expected = format!("d1-{round}");
+            let request = request(results);
+            let checked = check_tool_result(&request, &expected)
+                .unwrap_or_else(|err| panic!("round {round} must be accepted: {err}"));
+            assert_eq!(checked.id, expected);
+        }
+    }
+
+    #[test]
+    fn error_results_never_produce_a_success_marker() {
+        // A failing tool report must abort the scenario through `failure_reply`,
+        // which carries no success marker (verified below) — so an error can
+        // never be laundered into a PASS.
+        let failed = request(vec![ToolResult {
+            id: "d1-1".into(),
+            content: "boom".into(),
+            is_error: true,
+        }]);
+        assert!(check_tool_result(&failed, "d1-1").is_err());
+        match failure_reply("d1 script failure", "tool `d1-1` reported an error") {
+            MockReply::Text(text) => assert!(!text.contains("d1 done"), "{text}"),
+            other => panic!("expected text reply, got {other:?}"),
+        }
     }
 
     #[test]
