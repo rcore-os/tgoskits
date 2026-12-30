@@ -63,7 +63,9 @@ use crate::{
 const MAX_QUEUED: usize = 128;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
+const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
+const NLM_F_ACK: u16 = 4;
 const NLM_F_ROOT: u16 = 0x100;
 const NLM_F_MATCH: u16 = 0x200;
 const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
@@ -89,6 +91,7 @@ const CTRL_MAX_ATTR: u32 = 11;
 
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
 const RTM_SETLINK: u16 = 19;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWADDR: u16 = 20;
@@ -116,6 +119,7 @@ const IFLA_MTU: u16 = 4;
 const IFLA_QDISC: u16 = 6;
 const IFLA_TXQLEN: u16 = 13;
 const IFLA_OPERSTATE: u16 = 16;
+const IFLA_LINKINFO: u16 = 18;
 
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
@@ -667,13 +671,19 @@ impl NetlinkSocket {
                     return Some(response);
                 }
             }
-            RTM_NEWLINK | RTM_SETLINK | RTM_NEWROUTE | RTM_DELROUTE => {
+            RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWROUTE | RTM_DELROUTE => {
                 let payload = &request[size_of::<NlMsgHdr>()..message_len];
-                let result = if matches!(header.ty, RTM_NEWLINK | RTM_SETLINK) {
-                    update_link(&self.network, payload)
+                let result = if header.ty == RTM_DELLINK && header.flags & NLM_F_REQUEST == 0 {
+                    // A notification can request an ACK but cannot delete a link.
+                    Ok(())
+                } else if matches!(header.ty, RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK) {
+                    update_link(&self.network, header.ty, payload)
                 } else {
                     update_route(&self.network, header.ty, payload)
                 };
+                if header.ty == RTM_DELLINK && result.is_ok() && header.flags & NLM_F_ACK == 0 {
+                    return None;
+                }
                 let error = result.err().map_or(0, |e| -e.linux_errno().into_raw());
                 push_nlmsg_error(&mut response, request, pid, error);
                 return Some(response);
@@ -1283,14 +1293,41 @@ fn push_nlmsg_error_from_ax(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, e
     push_nlmsg_error(out, request_bytes, pid, -err.linux_errno().into_raw());
 }
 
-fn update_link(network: &NetNamespaceView, payload: &[u8]) -> StarryResult {
+fn update_link(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
     net::require_net_admin(network, &current_user_task())?;
     let (header, attrs) = payload
         .split_at_checked(size_of::<IfInfoMsg>())
         .ok_or(StarryError::InvalidInput)?;
     // SAFETY: the checked header consists only of integer fields.
     let link = unsafe { header.as_ptr().cast::<IfInfoMsg>().read_unaligned() };
-    let name = parse_string_attr(attrs, IFLA_IFNAME);
+    let name = if ty == RTM_DELLINK {
+        let mut name = None;
+        attributes(attrs, |attr, data| {
+            match attr {
+                IFLA_IFNAME => {
+                    if data.is_empty() || data.strip_suffix(&[0]).unwrap_or(data).len() >= 16 {
+                        return Err(StarryError::InvalidInput);
+                    }
+                    let bytes = data.split(|b| *b == 0).next().unwrap_or_default();
+                    name = Some(String::from(
+                        core::str::from_utf8(bytes).map_err(|_| StarryError::InvalidInput)?,
+                    ));
+                }
+                IFLA_LINKINFO => {}
+                // Never interpret an unsupported namespace selector locally.
+                _ => return Err(StarryError::OperationNotSupported),
+            }
+            Ok(())
+        })?;
+        if link.index <= 0 && name.is_none() {
+            return Err(StarryError::InvalidInput);
+        }
+        name
+    } else {
+        parse_string_attr(attrs, IFLA_IFNAME)
+    };
+    let gate = network.tun_control();
+    let _control = gate.lock();
     let info = if link.index > 0 {
         network.interface_by_id(InterfaceId::new(link.index as u32))
     } else {
@@ -1299,6 +1336,13 @@ fn update_link(network: &NetNamespaceView, payload: &[u8]) -> StarryResult {
     }
     .ok_or(StarryError::NoSuchDevice)?;
     let runtime = network.runtime();
+    if ty == RTM_DELLINK {
+        let shared = runtime
+            .tun_shared_by_id(info.id)
+            .ok_or(StarryError::OperationNotSupported)?;
+        runtime.destroy_tun(&shared)?;
+        return Ok(());
+    }
     let mtu = parse_ipv4_attr(attrs, IFLA_MTU).map(u32::from_ne_bytes);
     if link.change & !1 != 0 {
         return Err(StarryError::OperationNotSupported);

@@ -446,9 +446,18 @@ impl FileLike for File {
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         let inner = self.inner();
-        if likely(self.is_blocking()) {
+        let flags = self.node_flags();
+        if likely(flags.contains(NodeFlags::BLOCKING)) {
             Ok(inner.read(dst)?)
         } else {
+            if flags.contains(NodeFlags::PACKET)
+                && let Some(device) = &self.device
+            {
+                inner.access(FileFlags::READ)?;
+                if let Some(result) = device.driver.read_packet(dst, self.nonblocking()) {
+                    return result;
+                }
+            }
             let task = current_user_task();
             self.wait_device_readable(&task)?;
             block_on_user(

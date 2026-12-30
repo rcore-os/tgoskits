@@ -54,6 +54,18 @@ pub trait DeviceDriver: Send + Sync {
 
     /// Reads data from the device at the specified offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+
+    /// Receives one record when readiness retries must retain the original
+    /// queue. The file has already checked read access. Returning `None`
+    /// selects ordinary VFS reads and must leave the destination untouched.
+    fn read_packet(
+        &self,
+        _dst: &mut crate::file::IoDst<'_>,
+        _nonblocking: bool,
+    ) -> Option<crate::StarryResult<usize>> {
+        None
+    }
+
     /// Prepares a blocking task read using this opened driver's readiness rules.
     fn wait_readable(&self, _task: &crate::task::UserTaskRef) -> crate::StarryResult {
         Ok(())

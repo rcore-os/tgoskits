@@ -20,7 +20,7 @@ use concurrent_queue::ConcurrentQueue;
 use crate::{
     NetError, NetResult,
     command::Commands,
-    config::InterfaceId,
+    config::{InterfaceId, InterfaceKind},
     consts::STANDARD_MTU,
     device::{Device, EthernetDevice, EthernetPort, NetDeviceResult},
 };
@@ -37,6 +37,7 @@ const FLOW_SLOTS: usize = 1024;
 /// One open file description owns its read queue and wait set. A new
 /// activation number prevents late packets from teaching a stale flow.
 pub struct TunEndpoint {
+    shared: Arc<TunShared>,
     tx: ConcurrentQueue<Box<[u8]>>,
     readers: Arc<PollSet>,
     activation: AtomicU64,
@@ -61,8 +62,86 @@ impl TunEndpoint {
         !self.tx.is_empty()
     }
 
-    pub fn readers(&self) -> &PollSet {
-        &self.readers
+    /// The framing of the link owning this endpoint.
+    pub fn kind(&self) -> InterfaceKind {
+        if self.shared.header_len == ETH_HLEN {
+            InterfaceKind::Tap
+        } else {
+            InterfaceKind::Tun
+        }
+    }
+
+    /// The device that owns this queue, including while disabled.
+    pub fn shared(&self) -> &Arc<TunShared> {
+        &self.shared
+    }
+
+    /// Unregistration closes both active and disabled queues.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+    /// Disabling a queue also purges its packets before the owner replies.
+    pub fn set_queue_enabled(self: &Arc<Self>, enable: bool) -> bool {
+        let endpoint = self.clone();
+        self.shared
+            .change(move |state, shared| {
+                if shared.multi.get() != Some(&true) || state.dying {
+                    return Err(NetError::InvalidInput);
+                }
+                let index = state
+                    .files
+                    .iter()
+                    .position(|file| Arc::ptr_eq(file, &endpoint))
+                    .ok_or(NetError::NotFound)?;
+                if enable == (index < state.active) {
+                    return Err(NetError::InvalidInput);
+                }
+                if enable {
+                    state.enable(index);
+                } else {
+                    state.disable(index);
+                }
+                Ok(())
+            })
+            .is_ok()
+    }
+
+    /// Returns true only to the owner responsible for unregistering the device.
+    pub fn close_queue(self: &Arc<Self>) -> bool {
+        let endpoint = self.clone();
+        self.shared
+            .change(move |state, shared| {
+                let mut index = state
+                    .files
+                    .iter()
+                    .position(|file| Arc::ptr_eq(file, &endpoint))
+                    .ok_or(NetError::NotFound)?;
+                if index < state.active {
+                    state.disable(index);
+                    index = state.active;
+                }
+                state.files.swap_remove(index);
+                state.dying = state.files.is_empty() && !shared.is_persistent();
+                Ok(state.dying)
+            })
+            .unwrap_or(false)
+    }
+
+    /// The owner learns the reverse flow only after successful enqueue.
+    pub fn push_rx(&self, frame: &[u8]) {
+        if frame.len() > STANDARD_MTU + self.shared.header_len {
+            self.shared.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let packet = Ingress {
+            activation: self.activation.load(Ordering::Acquire),
+            bytes: Box::from(frame),
+        };
+        if self.shared.rx.push(packet).is_ok() {
+            crate::request_poll();
+        } else {
+            self.shared.rx_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -222,7 +301,7 @@ impl TunShared {
 
     fn change<R: Send + 'static>(
         self: &Arc<Self>,
-        operation: impl FnOnce(&mut AttachState, &Self) -> NetResult<R> + Send + 'static,
+        operation: impl FnOnce(&mut AttachState, &Arc<Self>) -> NetResult<R> + Send + 'static,
     ) -> NetResult<R> {
         if crate::SHUTDOWN_STARTED.load(Ordering::Acquire) {
             return Err(NetError::BadState);
@@ -247,7 +326,12 @@ impl TunShared {
     }
 
     /// The first file selects the queue mode for the lifetime of the device.
-    pub fn open_queue(self: &Arc<Self>, multi: bool, features: u16) -> Option<Arc<TunEndpoint>> {
+    pub fn open_queue(
+        self: &Arc<Self>,
+        multi: bool,
+        features: u16,
+        readers: Arc<PollSet>,
+    ) -> Option<Arc<TunEndpoint>> {
         self.change(move |state, shared| {
             if state.dying
                 || !shared.supports_mode(multi)
@@ -258,7 +342,8 @@ impl TunShared {
             shared.multi.call_once(|| multi);
             let endpoint = Arc::new(TunEndpoint {
                 tx: ConcurrentQueue::bounded(TUN_QUEUE_LEN),
-                readers: Arc::new(PollSet::new()),
+                readers,
+                shared: shared.clone(),
                 activation: AtomicU64::new(0),
                 features: state.files.first().map_or(features, |file| file.features),
             });
@@ -268,51 +353,6 @@ impl TunShared {
             Ok(endpoint)
         })
         .ok()
-    }
-
-    /// Disabling a queue also purges its packets before the owner replies.
-    pub fn set_queue_enabled(self: &Arc<Self>, endpoint: &Arc<TunEndpoint>, enable: bool) -> bool {
-        let endpoint = endpoint.clone();
-        self.change(move |state, shared| {
-            if shared.multi.get() != Some(&true) || state.dying {
-                return Err(NetError::InvalidInput);
-            }
-            let index = state
-                .files
-                .iter()
-                .position(|file| Arc::ptr_eq(file, &endpoint))
-                .ok_or(NetError::NotFound)?;
-            if enable == (index < state.active) {
-                return Err(NetError::InvalidInput);
-            }
-            if enable {
-                state.enable(index);
-            } else {
-                state.disable(index);
-            }
-            Ok(())
-        })
-        .is_ok()
-    }
-
-    /// Returns true only to the owner responsible for unregistering the device.
-    pub fn close_queue(self: &Arc<Self>, endpoint: &Arc<TunEndpoint>) -> bool {
-        let endpoint = endpoint.clone();
-        self.change(move |state, shared| {
-            let mut index = state
-                .files
-                .iter()
-                .position(|file| Arc::ptr_eq(file, &endpoint))
-                .ok_or(NetError::NotFound)?;
-            if index < state.active {
-                state.disable(index);
-                index = state.active;
-            }
-            state.files.swap_remove(index);
-            state.dying = state.files.is_empty() && !shared.is_persistent();
-            Ok(state.dying)
-        })
-        .unwrap_or(false)
     }
 
     /// Snapshot of maximum and currently active combined channels.
@@ -357,23 +397,6 @@ impl TunShared {
     pub(crate) fn set_mtu(&self, mtu: usize) {
         self.frame_limit
             .store(mtu + self.header_len, Ordering::Release);
-    }
-
-    /// The owner learns the reverse flow only after successful enqueue.
-    pub fn push_rx(&self, endpoint: &Arc<TunEndpoint>, frame: &[u8]) {
-        if frame.len() > STANDARD_MTU + self.header_len {
-            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let packet = Ingress {
-            activation: endpoint.activation.load(Ordering::Acquire),
-            bytes: Box::from(frame),
-        };
-        if self.rx.push(packet).is_ok() {
-            crate::request_poll();
-        } else {
-            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
-        }
     }
 }
 
@@ -439,6 +462,13 @@ impl TunDevice {
 impl Drop for TunDevice {
     fn drop(&mut self) {
         self.shared.commands.close();
+        // The router owns every queue, including the disabled suffix. A file
+        // can still upgrade its weak reference during an in-flight operation.
+        for endpoint in &self.queues.files {
+            endpoint.tx.close();
+            while endpoint.tx.pop().is_ok() {}
+            crate::defer_poll_wake(endpoint.readers.clone(), IoEvents::ERR);
+        }
     }
 }
 

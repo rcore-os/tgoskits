@@ -761,24 +761,23 @@ impl NetworkNamespace {
         let name = name.to_owned();
         self.ports[0].submit(move |service| service.rename_tun(id, &name))
     }
-    /// Removes only the interface still owning this non-persistent queue.
-    pub fn destroy_tun(&self, shared: &Arc<TunShared>) {
+    /// Unregisters the exact device held by the caller, regardless of persistence.
+    pub fn destroy_tun(&self, shared: &Arc<TunShared>) -> NetResult {
         let shared = shared.clone();
         let control = self.control.clone();
-        let removed = self.ports[0].submit(move |service| {
+        let id = self.ports[0].submit(move |service| {
             let interface = control
                 .tun_interface(&shared)
                 .ok_or(NetError::NoSuchDevice)?;
             service.remove_tun_interface(interface.id);
             Ok(interface.id)
-        });
-        if let Ok(id) = removed {
-            for ingress in &self.ingress {
-                let mut queue = ingress.lock();
-                queue.packets.retain(|p| p.id != id);
-                queue.drops.remove(&id);
-            }
+        })?;
+        for ingress in &self.ingress {
+            let mut queue = ingress.lock();
+            queue.packets.retain(|p| p.id != id);
+            queue.drops.remove(&id);
         }
+        Ok(())
     }
     /// Brings loopback, TUN or TAP up or down (`SIOCSIFFLAGS`).
     pub fn set_interface_up(&self, interface_id: InterfaceId, up: bool) -> NetResult {

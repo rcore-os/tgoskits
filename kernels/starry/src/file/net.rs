@@ -563,9 +563,16 @@ pub(super) fn device_ioctl(
             }
             SIOCSIFNAME => {
                 require_net_admin(network, current)?;
-                let info = read_ifreq_interface(network, current, arg)?;
-                let name = read_ifreq_name(current, arg + IFREQ_DATA_OFFSET)?;
-                network.runtime().rename_tun(info.id, &name)?;
+                let old = read_ifreq_name(current, arg)?;
+                let new = read_ifreq_name(current, arg + IFREQ_DATA_OFFSET)?;
+                // Serialize the name lookup and rename with TUN attachment and
+                // removal. Both user copies must finish before taking the gate.
+                let gate = network.tun_control();
+                let _control = gate.lock();
+                let info = network
+                    .interface_by_name(&old)
+                    .ok_or(StarryError::NoSuchDevice)?;
+                network.runtime().rename_tun(info.id, &new)?;
             }
             SIOCSIFMTU => {
                 let mtu = i32::from_ne_bytes(read_user_bytes::<4>(
