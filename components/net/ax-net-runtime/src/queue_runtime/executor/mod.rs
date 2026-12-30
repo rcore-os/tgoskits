@@ -1,4 +1,4 @@
-use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_sync::RawSpinLock;
@@ -6,18 +6,19 @@ use rd_net::{
     DmaBuffer, NetError, NetOwnerStartupProgress, NetRearmResult, PreparedNetPollGroup,
     RxCompletion, TxChecksumCapabilities, TxSubmitOptions,
 };
+use ringbuf::{
+    HeapCons, HeapProd,
+    traits::{Consumer, Producer},
+};
 
 use super::{
     COMMAND_PARK, COMMAND_PRUNE, COMMAND_QUARANTINE, COMMAND_RUN, COMMAND_STOP, COMMAND_WAIT,
     CPU_ROUND_BUDGET, PollGroupState, QUEUE_BUDGET, QueueNotification, STATE_MASK, STATE_MISSED,
     STATE_POLLING, STATE_SCHEDULED, STATUS_EMPTY, STATUS_FAILED, STATUS_PENDING, STATUS_READY,
-    SpscConsumer, SpscProducer, TxQueueDiscipline,
+    TxQueueDiscipline,
 };
 use crate::{
-    device::{
-        ETH_ZLEN, EthernetFramePort, NetDeviceError, NetDeviceResult, ProtocolEthernetFrame,
-        ProtocolRxFrame, RxBufferRecycler,
-    },
+    device::{ETH_ZLEN, ETHERNET_FRAME_CAPACITY, NetDeviceError, NetDeviceResult},
     observe::{
         QueueBackpressureReason, QueueBackpressureReport, QueueBackpressureStage, QueuePollOutcome,
         QueuePollReport, QueueRearmOutcome, QueueRearmReport, RxPublishReport, TxSubmitReport,
@@ -36,110 +37,17 @@ pub(super) struct TxRequest {
     pub(super) options: TxSubmitOptions,
 }
 
-struct RxRecycleState {
-    producer: SpscProducer<DmaBuffer>,
-    overflow: Vec<DmaBuffer>,
-}
-
-pub(super) struct RxRecycler {
-    state: RawSpinLock<RxRecycleState>,
-    shared: Arc<PollGroupState>,
-}
-
-impl RxRecycler {
-    pub(super) fn new(
-        producer: SpscProducer<DmaBuffer>,
-        shared: Arc<PollGroupState>,
-        capacity: usize,
-    ) -> Self {
-        Self {
-            state: RawSpinLock::new_initialized(RxRecycleState {
-                producer,
-                overflow: Vec::with_capacity(capacity.max(QUEUE_BUDGET)),
-            }),
-            shared,
-        }
-    }
-
-    fn drain_into(
-        &self,
-        consumer: &mut SpscConsumer<DmaBuffer>,
-        spares: &mut Vec<DmaBuffer>,
-        budget: usize,
-    ) -> usize {
-        let mut state = self.state.lock_irqsave();
-        let start = spares.len();
-        while spares.len() - start < budget {
-            if let Some(buffer) = consumer.pop() {
-                spares.push(buffer);
-            } else if let Some(buffer) = state.overflow.pop() {
-                spares.push(buffer);
-            } else {
-                break;
-            }
-        }
-        spares.len() - start
-    }
-}
-
-impl RxBufferRecycler for RxRecycler {
-    fn recycle(&self, buffer: DmaBuffer) {
-        let mut state = self.state.lock_irqsave();
-        if let Err(buffer) = state.producer.push(buffer) {
-            state.overflow.push(buffer);
-        }
-        drop(state);
-        self.shared.schedule_task();
-    }
-}
-
 pub(super) struct ProtocolGroupPort {
     pub(super) can_tx: bool,
-    pub(super) rx_ready: SpscConsumer<RxCompletion>,
-    pub(super) rx_recycler: Arc<RxRecycler>,
-    pub(super) tx_ready: SpscProducer<TxRequest>,
-    pub(super) tx_free: SpscConsumer<DmaBuffer>,
-    pub(super) tx_spares: Vec<DmaBuffer>,
+    pub(super) rx_ready: HeapCons<RxCompletion>,
+    pub(super) rx_recycle: HeapProd<DmaBuffer>,
+    pub(super) tx_ready: HeapProd<TxRequest>,
+    pub(super) tx_free: HeapCons<DmaBuffer>,
+    pub(super) tx_spare: Option<DmaBuffer>,
     pub(super) shared: Arc<PollGroupState>,
 }
 
 impl ProtocolGroupPort {
-    pub(super) fn receive_owned(&mut self) -> NetDeviceResult<ProtocolRxFrame> {
-        let completion = self.rx_ready.pop().ok_or(NetDeviceError::Again)?;
-        if completion.packet_len > completion.buffer.capacity() {
-            self.rx_recycler.recycle(completion.buffer);
-            return Err(NetDeviceError::Io);
-        }
-        // Freeing an RX-ready slot can unblock the queue owner independently
-        // of recycling this DMA token. The protocol may retain the frame while
-        // waiting for TX space, which itself requires that owner to run.
-        self.shared.schedule_task();
-        let frame = ProtocolRxFrame::new(
-            completion,
-            Arc::clone(&self.rx_recycler) as Arc<dyn RxBufferRecycler>,
-        );
-        log::trace!(
-            "RX group {:?}: {} bytes, {:?}",
-            self.shared.identity,
-            frame.packet_len(),
-            frame.metadata()
-        );
-        Ok(frame)
-    }
-
-    pub(super) fn receive(&mut self) -> NetDeviceResult<ProtocolEthernetFrame> {
-        let frame = self.receive_owned()?;
-        frame.read_with(ProtocolEthernetFrame::copy_from_slice)
-    }
-
-    pub(super) fn receive_with(
-        &mut self,
-        consume: &mut dyn FnMut(&[u8]) -> usize,
-    ) -> NetDeviceResult<usize> {
-        let frame = self.receive_owned()?;
-        Ok(frame.read_with(consume))
-    }
-
     pub(super) fn transmit_frame_with_options(
         &mut self,
         frame_len: usize,
@@ -149,20 +57,20 @@ impl ProtocolGroupPort {
         if self.shared.is_disabled() {
             return Err(NetDeviceError::Stopped);
         }
-        let Some(mut buffer) = self.tx_spares.pop().or_else(|| self.tx_free.pop()) else {
+        let Some(mut buffer) = self.tx_spare.take().or_else(|| self.tx_free.try_pop()) else {
             return Err(NetDeviceError::Again);
         };
         let tx_len = frame_len.max(ETH_ZLEN);
         if buffer.set_len(tx_len).is_err() {
-            self.tx_spares.push(buffer);
+            self.tx_spare = Some(buffer);
             return Err(NetDeviceError::InvalidParam);
         }
         buffer.write_with_cpu(|target| {
             fill(&mut target[..frame_len]);
             target[frame_len..].fill(0);
         });
-        if let Err(request) = self.tx_ready.push(TxRequest { buffer, options }) {
-            self.tx_spares.push(request.buffer);
+        if let Err(request) = self.tx_ready.try_push(TxRequest { buffer, options }) {
+            self.tx_spare = Some(request.buffer);
             return Err(NetDeviceError::Again);
         }
         self.shared.schedule_task();
@@ -171,13 +79,13 @@ impl ProtocolGroupPort {
 }
 
 pub(super) struct PendingProtocolTx {
-    frame: ProtocolEthernetFrame,
+    frame: Box<[u8]>,
     options: TxSubmitOptions,
 }
 
-pub(super) struct QueueFramePort {
-    pub(super) name: String,
-    pub(super) mac: Arc<RawSpinLock<[u8; 6]>>,
+pub(crate) struct QueueFramePort {
+    pub(crate) name: String,
+    pub(crate) mac: [u8; 6],
     pub(super) groups: Vec<ProtocolGroupPort>,
     /// Device-level policy for handling a busy transmit queue.
     pub(super) tx_queue_discipline: TxQueueDiscipline,
@@ -185,38 +93,18 @@ pub(super) struct QueueFramePort {
     pub(super) pending_tx: VecDeque<PendingProtocolTx>,
     pub(super) next_rx: usize,
     pub(super) next_tx: usize,
-    pub(super) checksum_capabilities: TxChecksumCapabilities,
+    pub(crate) checksum_capabilities: TxChecksumCapabilities,
 }
 
-impl EthernetFramePort for QueueFramePort {
-    fn drain_rx_drops(&mut self) -> u64 {
+impl QueueFramePort {
+    pub(crate) fn drain_rx_drops(&mut self) -> u64 {
         self.groups
             .iter()
             .map(|group| group.shared.take_pending_rx_drops())
             .sum()
     }
 
-    fn device_name(&self) -> &str {
-        &self.name
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        *self.mac.lock_irqsave()
-    }
-
-    fn checksum_capabilities(&self) -> TxChecksumCapabilities {
-        self.checksum_capabilities
-    }
-
-    fn transmit(&mut self, frame: &ProtocolEthernetFrame) -> NetDeviceResult {
-        self.transmit_frame_with_options(
-            frame.packet_len(),
-            TxSubmitOptions::default(),
-            &mut |target| target.copy_from_slice(frame.packet()),
-        )
-    }
-
-    fn transmit_frame_with_options(
+    pub(crate) fn transmit(
         &mut self,
         frame_len: usize,
         options: TxSubmitOptions,
@@ -251,81 +139,58 @@ impl EthernetFramePort for QueueFramePort {
                 Err(error) => return Err(error),
             }
         }
-        // Only a busy FIFO needs an inline frame. Available DMA tokens use
-        // the same direct-fill path as NoQueue devices above.
-        // Keep superpackets in DMA storage. The inline FIFO holds ordinary
-        // frames only, so leave ownership with the producer under pressure.
+        // Allocate only for a busy FIFO. Superpackets must stay in DMA
+        // storage, so leave them with the producer under pressure.
         if options.tso_mss.is_some() {
             return Err(NetDeviceError::Again);
         }
-        let mut frame = ProtocolEthernetFrame::new(frame_len)?;
-        fill(frame.packet_mut());
+        if frame_len > ETHERNET_FRAME_CAPACITY {
+            return Err(NetDeviceError::InvalidParam);
+        }
+        let mut frame = vec![0; frame_len].into_boxed_slice();
+        fill(&mut frame);
         self.pending_tx
             .push_back(PendingProtocolTx { frame, options });
         Ok(())
     }
 
-    fn receive(&mut self) -> NetDeviceResult<ProtocolEthernetFrame> {
-        if self.groups.is_empty() {
-            return Err(NetDeviceError::Stopped);
-        }
-        // Completion of a DMA TX token requests another protocol poll. Flush
-        // the retained qdisc-like backlog before consuming RX work so a busy
-        // TX queue cannot remain stranded while the link is otherwise live.
+    /// The link consumes bytes synchronously. The sole producer returns the
+    /// detached token on its own SPSC ring before dispatching another frame.
+    pub(crate) fn receive(
+        &mut self,
+        consume: impl FnOnce(&[u8], rd_net::RxChecksum),
+    ) -> NetDeviceResult<usize> {
         self.flush_pending_tx()?;
-        for offset in 0..self.groups.len() {
-            let index = (self.next_rx + offset) % self.groups.len();
-            match self.groups[index].receive() {
-                Ok(frame) => {
-                    self.next_rx = (index + 1) % self.groups.len();
-                    return Ok(frame);
-                }
-                Err(NetDeviceError::Again) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(NetDeviceError::Again)
-    }
-    fn receive_owned(&mut self) -> NetDeviceResult<Option<ProtocolRxFrame>> {
-        if self.groups.is_empty() {
-            return Err(NetDeviceError::Stopped);
-        }
-        self.flush_pending_tx()?;
-        for offset in 0..self.groups.len() {
-            let index = (self.next_rx + offset) % self.groups.len();
-            match self.groups[index].receive_owned() {
-                Ok(frame) => {
-                    self.next_rx = (index + 1) % self.groups.len();
-                    return Ok(Some(frame));
-                }
-                Err(NetDeviceError::Again) => {}
-                Err(error) => return Err(error),
-            }
+        let count = self.groups.len();
+        for offset in 0..count {
+            let index = (self.next_rx + offset) % count;
+            let group = &mut self.groups[index];
+            let Some(completion) = group.rx_ready.try_pop() else {
+                continue;
+            };
+            self.next_rx = (index + 1) % count;
+            let RxCompletion {
+                buffer,
+                packet_len,
+                metadata,
+                ..
+            } = completion;
+            let result = if packet_len <= buffer.capacity() {
+                buffer.read_with_cpu(packet_len, |bytes| consume(bytes, metadata.checksum));
+                Ok(packet_len)
+            } else {
+                Err(NetDeviceError::Io)
+            };
+            // Each published RX consumed a replacement. The return ring
+            // holds the entire replacement budget, including tiny NIC rings.
+            let recycled = group.rx_recycle.try_push(buffer);
+            group.shared.schedule_task();
+            recycled.map_err(|_| NetDeviceError::Io)?;
+            return result;
         }
         Err(NetDeviceError::Again)
     }
 
-    fn receive_with(&mut self, consume: &mut dyn FnMut(&[u8]) -> usize) -> NetDeviceResult<usize> {
-        if self.groups.is_empty() {
-            return Err(NetDeviceError::Stopped);
-        }
-        self.flush_pending_tx()?;
-        for offset in 0..self.groups.len() {
-            let index = (self.next_rx + offset) % self.groups.len();
-            match self.groups[index].receive_with(consume) {
-                Ok(consumed) => {
-                    self.next_rx = (index + 1) % self.groups.len();
-                    return Ok(consumed);
-                }
-                Err(NetDeviceError::Again) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(NetDeviceError::Again)
-    }
-}
-
-impl QueueFramePort {
     pub(super) fn retain_started_groups(&mut self) -> bool {
         self.groups.retain(|group| !group.shared.startup_absent());
         !self.groups.is_empty()
@@ -376,9 +241,9 @@ impl QueueFramePort {
     fn flush_pending_tx(&mut self) -> NetDeviceResult {
         while let Some(request) = self.pending_tx.pop_front() {
             match self.try_transmit_with_options(
-                request.frame.packet_len(),
+                request.frame.len(),
                 request.options,
-                &mut |target| target.copy_from_slice(request.frame.packet()),
+                &mut |target| target.copy_from_slice(&request.frame),
             ) {
                 Ok(()) => {}
                 Err(NetDeviceError::Again) => {
@@ -477,13 +342,12 @@ const fn executor_wait(now_nanos: u64, deadline_nanos: Option<u64>) -> ExecutorW
 pub(super) struct QueueGroupExecutor {
     pub(super) wifi_startup_group: Option<Arc<PollGroupState>>,
     pub(super) group: PreparedNetPollGroup,
-    pub(super) rx_ready: SpscProducer<RxCompletion>,
-    pub(super) rx_recycle: SpscConsumer<DmaBuffer>,
-    pub(super) rx_recycler: Arc<RxRecycler>,
+    pub(super) rx_ready: HeapProd<RxCompletion>,
+    pub(super) rx_recycle: HeapCons<DmaBuffer>,
     pub(super) rx_spares: Vec<DmaBuffer>,
     pub(super) rx_extra_buffers: usize,
-    pub(super) tx_ready: SpscConsumer<TxRequest>,
-    pub(super) tx_free: SpscProducer<DmaBuffer>,
+    pub(super) tx_ready: HeapCons<TxRequest>,
+    pub(super) tx_free: HeapProd<DmaBuffer>,
     pub(super) pending_rx: Option<RxCompletion>,
     pub(super) pending_rx_refill: VecDeque<PendingRxRefill>,
     pub(super) pending_tx: Option<TxRequest>,
@@ -570,7 +434,7 @@ impl QueueGroupExecutor {
             for _ in 0..tx.capacity() {
                 let buffer = pool.allocate(pool.buffer_size())?;
                 self.tx_free
-                    .push(buffer)
+                    .try_push(buffer)
                     .map_err(|_| NetError::InvalidParts)?;
             }
         }
@@ -607,14 +471,14 @@ impl QueueGroupExecutor {
 
     fn publish_rx(
         shared: &PollGroupState,
-        ready: &mut SpscProducer<RxCompletion>,
+        ready: &mut HeapProd<RxCompletion>,
         completion: RxCompletion,
     ) -> Result<(), RxCompletion> {
         let len = completion.packet_len;
         let metadata = completion.metadata;
         #[cfg(feature = "irq-test")]
         let matched = shared.probe.match_frame(&completion);
-        ready.push(completion)?;
+        ready.try_push(completion)?;
         #[cfg(feature = "irq-test")]
         {
             shared.probe.issued();
@@ -643,7 +507,7 @@ impl QueueGroupExecutor {
 
         let mut work = 0;
         if let Some(buffer) = self.pending_tx_free.take() {
-            if let Err(buffer) = self.tx_free.push(buffer) {
+            if let Err(buffer) = self.tx_free.try_push(buffer) {
                 self.pending_tx_free = Some(buffer);
                 return GroupPollOutcome::Blocked(work);
             }
@@ -661,7 +525,7 @@ impl QueueGroupExecutor {
                 self.shared.probe.retired(1);
                 tx_completed += 1;
                 work += 1;
-                if let Err(buffer) = self.tx_free.push(buffer) {
+                if let Err(buffer) = self.tx_free.try_push(buffer) {
                     self.pending_tx_free = Some(buffer);
                     return GroupPollOutcome::Blocked(work);
                 }
@@ -672,7 +536,7 @@ impl QueueGroupExecutor {
         let mut submitted = 0;
         if let Some((tx, _)) = &mut self.group.tx {
             while submitted < tx_submit_budget {
-                let request = match self.pending_tx.take().or_else(|| self.tx_ready.pop()) {
+                let request = match self.pending_tx.take().or_else(|| self.tx_ready.try_pop()) {
                     Some(request) => request,
                     None => break,
                 };
@@ -710,7 +574,7 @@ impl QueueGroupExecutor {
                             // this request, but service RX before rearming IRQs.
                             break;
                         }
-                        if let Err(buffer) = self.tx_free.push(buffer) {
+                        if let Err(buffer) = self.tx_free.try_push(buffer) {
                             self.pending_tx_free = Some(buffer);
                             if submitted > 0 {
                                 tx.flush();
@@ -732,9 +596,14 @@ impl QueueGroupExecutor {
         }
 
         let per_class = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
-        let recycled =
-            self.rx_recycler
-                .drain_into(&mut self.rx_recycle, &mut self.rx_spares, per_class);
+        let mut recycled = 0;
+        while recycled < per_class {
+            let Some(buffer) = self.rx_recycle.try_pop() else {
+                break;
+            };
+            self.rx_spares.push(buffer);
+            recycled += 1;
+        }
         #[cfg(feature = "irq-test")]
         self.shared.probe.retired(recycled);
         work += recycled;

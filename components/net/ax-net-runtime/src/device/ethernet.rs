@@ -2,17 +2,15 @@
 //! The router owns unsent IP packets. This adapter retains only neighbor
 //! probes and small control replies across transmit backpressure.
 
-use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 use core::net::IpAddr;
 
 use ax_net::neighbor::{Cache, Resolution};
 use ax_net_buffer::Checksum;
-use rd_net::{TxChecksumOffload, TxNetworkProtocol, TxTransportProtocol};
+use rd_net::{TxChecksumOffload, TxNetworkProtocol, TxSubmitOptions, TxTransportProtocol};
 
-use super::{
-    ArpEntry, Device, ETH_ZLEN, EthernetFramePort, NetDeviceError, NetDeviceResult, TxSubmitOptions,
-};
-use crate::{Ipv4Cidr, config::InterfaceId, namespace::Taps};
+use super::{ArpEntry, Device, ETH_ZLEN, NetDeviceError, NetDeviceResult, tun::TunDevice};
+use crate::{Ipv4Cidr, config::InterfaceId, namespace::Taps, queue_runtime::QueueFramePort};
 
 const IPV4: u16 = 0x0800;
 const IPV6: u16 = 0x86dd;
@@ -30,12 +28,108 @@ fn transport_sum(addresses: &[u8], protocol: u8, body: &[u8]) -> u16 {
     sum.finish()
 }
 
-/// Protocol endpoint for a physical or virtual Ethernet interface.
-pub struct EthernetDevice {
+/// Ownership of the wire stays with the link. DMA and TAP each provide
+/// their own storage without an intermediate fixed-size frame.
+pub(crate) enum EthernetPort {
+    Nic(QueueFramePort),
+    Tap(TunDevice),
+}
+
+impl EthernetPort {
+    fn transmit(
+        &mut self,
+        len: usize,
+        options: TxSubmitOptions,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> NetDeviceResult {
+        match self {
+            Self::Nic(port) => port.transmit(len, options, fill),
+            Self::Tap(tap) => {
+                let mut bytes = vec![0; len].into_boxed_slice();
+                fill(&mut bytes);
+                tap.push_tx(bytes)
+                    .then_some(())
+                    .ok_or(NetDeviceError::Dropped)
+            }
+        }
+    }
+
+    fn receive(
+        &mut self,
+        consume: impl FnOnce(&[u8], rd_net::RxChecksum),
+    ) -> NetDeviceResult<usize> {
+        match self {
+            Self::Nic(port) => port.receive(consume),
+            Self::Tap(tap) => {
+                let bytes = tap.pop_rx().ok_or(NetDeviceError::Again)?;
+                consume(&bytes, rd_net::RxChecksum::Unknown);
+                Ok(bytes.len())
+            }
+        }
+    }
+}
+
+pub(crate) struct EthernetDevice {
+    name: String,
+    port: EthernetPort,
+    link: Link,
+}
+
+impl EthernetDevice {
+    pub(crate) fn new(
+        interface_id: InterfaceId,
+        name: String,
+        mac: [u8; 6],
+        port: EthernetPort,
+        ip: Option<Ipv4Cidr>,
+        routes: crate::router::SharedRouteTable,
+    ) -> Self {
+        Self {
+            name,
+            port,
+            link: Link {
+                interface_id,
+                routes,
+                neighbors: Cache::new(mac, ip, NEIGHBOR_LIMIT),
+                ipv6: super::Ipv6Config::default(),
+                replies: VecDeque::new(),
+                rx_drops: 0,
+                tx_drops: 0,
+            },
+        }
+    }
+
+    fn flush_replies(&mut self) {
+        while let Some(frame) = self.link.replies.pop_front() {
+            match self.send_frame(&frame) {
+                Err(NetDeviceError::Again) => {
+                    self.link.replies.push_front(frame);
+                    break;
+                }
+                Err(_) => self.link.tx_drops += 1,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn transmit(port: &mut EthernetPort, frame: &[u8]) -> NetDeviceResult<usize> {
+        if frame.len() < 14 || frame.len() > super::ETHERNET_FRAME_CAPACITY {
+            return Err(NetDeviceError::InvalidParam);
+        }
+        let len = frame.len().max(ETH_ZLEN);
+        port.transmit(len, TxSubmitOptions::default(), &mut |target| {
+            target[..frame.len()].copy_from_slice(frame);
+            target[frame.len()..].fill(0);
+        })?;
+        Ok(len)
+    }
+}
+
+// Ingress can queue control replies while a DMA token is borrowed. The
+// device submits those replies only after returning the receive token.
+struct Link {
     interface_id: InterfaceId,
     routes: crate::router::SharedRouteTable,
-    name: String,
-    inner: Box<dyn EthernetFramePort>,
     ipv6: super::Ipv6Config,
     neighbors: Cache,
     replies: VecDeque<Vec<u8>>,
@@ -43,35 +137,7 @@ pub struct EthernetDevice {
     tx_drops: u64,
 }
 
-impl EthernetDevice {
-    /// Wraps one Ethernet frame port in an IP link endpoint.
-    pub fn new(
-        interface_id: InterfaceId,
-        name: String,
-        inner: Box<dyn EthernetFramePort>,
-        ip: Option<Ipv4Cidr>,
-        routes: crate::router::SharedRouteTable,
-    ) -> Self {
-        Self {
-            interface_id,
-            routes,
-            name,
-            neighbors: Cache::new(inner.mac_address(), ip, NEIGHBOR_LIMIT),
-            ipv6: super::Ipv6Config::default(),
-            inner,
-            replies: VecDeque::new(),
-            rx_drops: 0,
-            tx_drops: 0,
-        }
-    }
-
-    fn sync_mac(&mut self) {
-        if self.neighbors.set_mac(self.inner.mac_address()) {
-            self.replies.clear();
-            self.ipv6 = super::Ipv6Config::default();
-        }
-    }
-
+impl Link {
     fn update_ipv6(&mut self, now: u64) {
         if let Some(frame) = self.neighbors.poll_ipv6(now) {
             self.reply(frame)
@@ -89,32 +155,6 @@ impl EthernetDevice {
             return;
         }
         self.replies.push_back(frame);
-        self.flush_replies();
-    }
-
-    fn flush_replies(&mut self) {
-        while let Some(frame) = self.replies.pop_front() {
-            match self.send_frame(&frame) {
-                Err(NetDeviceError::Again) => {
-                    self.replies.push_front(frame);
-                    break;
-                }
-                Err(_) => self.tx_drops += 1,
-                Ok(_) => {}
-            }
-        }
-    }
-
-    fn transmit(port: &mut dyn EthernetFramePort, frame: &[u8]) -> NetDeviceResult<usize> {
-        if frame.len() < 14 || frame.len() > super::ETHERNET_FRAME_CAPACITY {
-            return Err(NetDeviceError::InvalidParam);
-        }
-        let len = frame.len().max(ETH_ZLEN);
-        port.transmit_frame_with_options(len, TxSubmitOptions::default(), &mut |target| {
-            target[..frame.len()].copy_from_slice(frame);
-            target[frame.len()..].fill(0);
-        })?;
-        Ok(len)
     }
 
     fn ingress(
@@ -273,62 +313,49 @@ impl Device for EthernetDevice {
     }
 
     fn receive(&mut self, now: u64, taps: &mut Taps, deliver: &mut dyn FnMut(&[u8])) -> usize {
-        self.sync_mac();
         self.flush_replies();
         if self
+            .link
             .neighbors
             .slaac()
             .next_deadline()
             .is_some_and(|deadline| deadline <= now)
         {
-            self.update_ipv6(now);
+            self.link.update_ipv6(now);
+            self.flush_replies();
         }
         if let Some(uplink) =
-            crate::uplink::runtime().filter(|u| u.matches_interface(self.interface_id))
+            crate::uplink::runtime().filter(|u| u.matches_interface(self.link.interface_id))
         {
             uplink.drain_egress(crate::uplink::EGRESS_DRAIN_BUDGET, &mut |frame| match self
                 .send_frame(frame)
             {
                 Err(NetDeviceError::Again) => false,
                 Err(_) => {
-                    self.tx_drops += 1;
+                    self.link.tx_drops += 1;
                     true
                 }
                 Ok(_) => true,
             });
         }
-        match self.inner.receive_owned() {
-            Ok(Some(frame)) => frame.read_with(|p| {
-                self.ingress(p, frame.metadata().checksum, now, taps, deliver);
-                p.len()
-            }),
-            Ok(None) => match self.inner.receive() {
-                Ok(frame) => {
-                    self.ingress(
-                        frame.packet(),
-                        rd_net::RxChecksum::Unknown,
-                        now,
-                        taps,
-                        deliver,
-                    );
-                    frame.packet_len()
-                }
-                Err(NetDeviceError::Again) => 0,
-                Err(_) => {
-                    self.rx_drops += 1;
-                    0
-                }
-            },
+        let result = self.port.receive(|bytes, checksum| {
+            self.link.ingress(bytes, checksum, now, taps, deliver);
+        });
+        if !self.link.replies.is_empty() {
+            self.flush_replies();
+        }
+        match result {
+            Ok(len) => len,
             Err(NetDeviceError::Again) => 0,
             Err(_) => {
-                self.rx_drops += 1;
+                self.link.rx_drops += 1;
                 0
             }
         }
     }
 
     fn send_frame(&mut self, frame: &[u8]) -> NetDeviceResult<usize> {
-        Self::transmit(self.inner.as_mut(), frame)
+        Self::transmit(&mut self.port, frame)
     }
 
     fn send(&mut self, hop: IpAddr, packet: &[u8], now: u64) -> NetDeviceResult<usize> {
@@ -347,13 +374,12 @@ impl Device for EthernetDevice {
             Some(6) => IPV6,
             _ => return Err(NetDeviceError::InvalidParam),
         };
-        self.sync_mac();
         self.flush_replies();
-        if !self.replies.is_empty() {
+        if !self.link.replies.is_empty() {
             return Err(NetDeviceError::Again);
         }
-        let link = match self.neighbors.resolve(hop, now, |frame| {
-            Self::transmit(self.inner.as_mut(), frame).map(|_| ())
+        let link = match self.link.neighbors.resolve(hop, now, |frame| {
+            Self::transmit(&mut self.port, frame).map(|_| ())
         })? {
             Resolution::Ready(link) => link,
             Resolution::Pending => return Err(NetDeviceError::Again),
@@ -361,13 +387,16 @@ impl Device for EthernetDevice {
             Resolution::Unconfigured => return Err(NetDeviceError::InvalidParam),
         };
         let dst = link.mac;
-        let src = self.neighbors.mac();
+        let src = self.link.neighbors.mac();
         let tags = link.tags();
         let header = 14 + tags.len();
         if header + first.len() > super::ETHERNET_FRAME_CAPACITY {
             return Err(NetDeviceError::InvalidParam);
         }
-        let caps = self.inner.checksum_capabilities();
+        let caps = match &self.port {
+            EthernetPort::Nic(port) => port.checksum_capabilities,
+            EthernetPort::Tap(_) => rd_net::TxChecksumCapabilities::NONE,
+        };
         let checked = if caps == rd_net::TxChecksumCapabilities::NONE
             || header + first.len() < ETH_ZLEN
         {
@@ -391,10 +420,9 @@ impl Device for EthernetDevice {
         if count > 1 {
             options.tso_mss = Some((first.len() - skip) as u16);
         }
-        let result = self.inner.transmit_frame_with_options(
-            (header + len).max(ETH_ZLEN),
-            options,
-            &mut |target| {
+        let result = self
+            .port
+            .transmit((header + len).max(ETH_ZLEN), options, &mut |target| {
                 target[..6].copy_from_slice(&dst);
                 target[6..12].copy_from_slice(&src);
                 target[12..header - 2].copy_from_slice(tags);
@@ -424,8 +452,7 @@ impl Device for EthernetDevice {
                     };
                     p[flags] = packets[count - 1][flags];
                 }
-            },
-        );
+            });
         // Original MSS-sized segments remain owned by the router until
         // publication succeeds. Retry one on the ordinary path when the
         // larger DMA token is unavailable, without replaying an accepted TX.
@@ -448,21 +475,22 @@ impl Device for EthernetDevice {
     }
 
     fn ipv6_config(&self) -> Option<&super::Ipv6Config> {
-        Some(&self.ipv6)
+        Some(&self.link.ipv6)
     }
 
     fn deadline(&self) -> Option<u64> {
-        self.neighbors.next_deadline()
+        self.link.neighbors.next_deadline()
     }
 
     fn set_ipv4_addr(&mut self, addr: Option<Ipv4Cidr>) {
-        if self.neighbors.set_ipv4(addr) {
-            self.replies.clear()
+        if self.link.neighbors.set_ipv4(addr) {
+            self.link.replies.clear()
         }
     }
 
     fn arp_entries(&self, now: u64) -> Vec<ArpEntry> {
-        self.neighbors
+        self.link
+            .neighbors
             .entries(now)
             .filter_map(|(ip, link)| {
                 let IpAddr::V4(ip) = ip else { return None };
@@ -479,8 +507,12 @@ impl Device for EthernetDevice {
 
     fn drops(&mut self) -> (u64, u64) {
         (
-            core::mem::take(&mut self.rx_drops) + self.inner.drain_rx_drops(),
-            core::mem::take(&mut self.tx_drops),
+            core::mem::take(&mut self.link.rx_drops)
+                + match &mut self.port {
+                    EthernetPort::Nic(port) => port.drain_rx_drops(),
+                    EthernetPort::Tap(_) => 0,
+                },
+            core::mem::take(&mut self.link.tx_drops),
         )
     }
 }

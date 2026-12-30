@@ -22,10 +22,7 @@ use crate::{
     command::Commands,
     config::InterfaceId,
     consts::STANDARD_MTU,
-    device::{
-        Device, EthernetDevice, EthernetFramePort, NetDeviceError, NetDeviceResult,
-        ProtocolEthernetFrame,
-    },
+    device::{Device, EthernetDevice, EthernetPort, NetDeviceResult},
 };
 
 /// Frames buffered per direction, Linux `TUN_READQ_SIZE`.
@@ -400,7 +397,7 @@ impl TunDevice {
         }
     }
 
-    fn pop_rx(&mut self) -> Option<Box<[u8]>> {
+    pub(super) fn pop_rx(&mut self) -> Option<Box<[u8]>> {
         if self
             .shared
             .commands
@@ -421,13 +418,14 @@ impl TunDevice {
     }
 
     // The same owner selects, enqueues, detaches and purges each endpoint.
-    fn push_tx(&self, frame: &[u8]) -> bool {
-        let endpoint = frame
+    pub(super) fn push_tx(&self, frame: impl AsRef<[u8]> + Into<Box<[u8]>>) -> bool {
+        let bytes = frame.as_ref();
+        let endpoint = bytes
             .get(self.shared.header_len..)
             .and_then(|ip| self.queues.select(ip));
-        if frame.len() <= self.shared.frame_limit.load(Ordering::Acquire)
+        if bytes.len() <= self.shared.frame_limit.load(Ordering::Acquire)
             && let Some(endpoint) = endpoint
-            && endpoint.tx.push(Box::from(frame)).is_ok()
+            && endpoint.tx.push(frame.into()).is_ok()
         {
             crate::defer_poll_wake(endpoint.readers.clone(), IoEvents::IN);
             true
@@ -476,35 +474,6 @@ impl Device for TunDevice {
     }
 }
 
-/// Ethernet frame port whose "wire" is a TAP file's queues.
-struct TapPort {
-    link: TunDevice,
-    mac: [u8; 6],
-}
-
-impl EthernetFramePort for TapPort {
-    fn device_name(&self) -> &str {
-        self.link.shared.name()
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        self.mac
-    }
-
-    fn transmit(&mut self, frame: &ProtocolEthernetFrame) -> NetDeviceResult {
-        if self.link.push_tx(frame.packet()) {
-            Ok(())
-        } else {
-            Err(NetDeviceError::Dropped)
-        }
-    }
-
-    fn receive(&mut self) -> NetDeviceResult<ProtocolEthernetFrame> {
-        let frame = self.link.pop_rx().ok_or(NetDeviceError::Again)?;
-        ProtocolEthernetFrame::copy_from_slice(&frame)
-    }
-}
-
 /// A locally administered unicast MAC derived from the interface id; Linux
 /// picks a random one when it sets up a TAP device.
 pub(crate) fn tap_mac(interface_id: InterfaceId) -> [u8; 6] {
@@ -518,7 +487,7 @@ pub(crate) fn create_tun(name: String) -> (TunDevice, Arc<TunShared>) {
     (TunDevice::new(&shared), shared)
 }
 
-/// Creates a TAP interface: the Ethernet adapter over a [`TapPort`].
+/// Attaches a TAP file directly to an Ethernet link.
 pub(crate) fn create_tap(
     interface_id: InterfaceId,
     name: String,
@@ -526,11 +495,8 @@ pub(crate) fn create_tap(
     routes: crate::router::SharedRouteTable,
 ) -> (EthernetDevice, Arc<TunShared>) {
     let shared = TunShared::new(name.clone(), ETH_HLEN);
-    let port = TapPort {
-        link: TunDevice::new(&shared),
-        mac,
-    };
-    let device = EthernetDevice::new(interface_id, name, Box::new(port), None, routes);
+    let port = EthernetPort::Tap(TunDevice::new(&shared));
+    let device = EthernetDevice::new(interface_id, name, mac, port, None, routes);
     // `eth_type_trans` passes multicast frames up; unicast frames for another
     // host become `PACKET_OTHERHOST` and IP/ARP drop them.
 

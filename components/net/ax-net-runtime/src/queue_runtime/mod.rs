@@ -8,7 +8,6 @@ mod executor;
 #[cfg(feature = "irq-test")]
 pub(crate) mod irq_probe;
 mod notify;
-mod spsc;
 mod state;
 #[cfg(all(axtest, feature = "axtest"))]
 mod tests;
@@ -26,9 +25,12 @@ use rd_net::{
     NetError, NetHardIrqEndpoint, NetHardIrqResult, NetIrqSourceId, PreparedNetDevice,
     WifiLinkPolicy, WifiTransaction,
 };
+use ringbuf::{HeapRb, traits::Split};
 
+pub(crate) use self::executor::QueueFramePort;
 pub use self::state::{NetQueueIdentity, NetQueueStats};
-use self::{executor::*, notify::QueueNotification, spsc::*, state::PollGroupState};
+use self::{executor::*, notify::QueueNotification, state::PollGroupState};
+use crate::config::InterfaceId;
 pub use crate::observe::{
     QueueBackpressureObserver, QueueBackpressureReason, QueueBackpressureReport,
     QueueBackpressureStage, QueuePollObserver, QueuePollOutcome, QueuePollReport,
@@ -37,10 +39,6 @@ pub use crate::observe::{
     install_queue_poll_observer, install_queue_rearm_observer, install_rx_publish_observer,
     install_tx_submit_observer, publish_queue_backpressure_gate, publish_queue_poll_gate,
     publish_queue_rearm_gate, publish_rx_publish_gate, publish_tx_submit_gate,
-};
-use crate::{
-    config::InterfaceId,
-    device::{EthernetFramePort, EthernetFramePortList},
 };
 
 const QUEUE_BUDGET: usize = 64;
@@ -494,7 +492,7 @@ impl QueueDirectory {
 }
 
 /// Live queue runtime.  Dropping it masks IRQs before stopping executors.
-pub struct NetworkQueueRuntime {
+pub(crate) struct NetworkQueueRuntime {
     shutdown_started: bool,
     registrations: Vec<Box<dyn PinnedNetIrqRegistration>>,
     executors: Vec<ExecutorLease>,
@@ -636,56 +634,36 @@ impl Drop for NetworkQueueRuntime {
     }
 }
 
-/// Builder for an all-at-once network queue runtime.
-pub struct NetworkRuntimeBuilder<'a> {
-    devices: Vec<NetworkDeviceInput>,
-    registrar: &'a dyn PinnedNetIrqRegistrar,
-    active_cpus: CpuSet,
-}
-
-impl<'a> NetworkRuntimeBuilder<'a> {
-    /// Creates a builder from prepared devices, the OS IRQ registrar, and the
-    /// CPUs eligible to own queue executors.
-    pub fn new(
-        devices: Vec<NetworkDeviceInput>,
-        registrar: &'a dyn PinnedNetIrqRegistrar,
-        active_cpus: CpuSet,
-    ) -> Self {
-        Self {
-            devices,
-            registrar,
-            active_cpus,
-        }
-    }
-
+impl NetworkQueueRuntime {
     /// Validates the device topology, starts fixed-affinity queue executors,
     /// registers IRQ actions, and returns the runtime plus protocol ports.
     ///
     /// On failure, prepared DMA backing is cleaned up when an owner CPU exists
     /// or quarantined when it cannot be proven quiescent.
-    pub fn build(
-        self,
-    ) -> Result<(NetworkQueueRuntime, EthernetFramePortList), NetworkRuntimeError> {
-        let topology_len = self.active_cpus.topology_len();
-        let active_cpus = self
-            .active_cpus
+    pub(crate) fn start(
+        devices: Vec<NetworkDeviceInput>,
+        registrar: &dyn PinnedNetIrqRegistrar,
+        active_cpus: CpuSet,
+    ) -> Result<(Self, Vec<QueueFramePort>), NetworkRuntimeError> {
+        let topology_len = active_cpus.topology_len();
+        let active_cpus = active_cpus
             .iter()
             .map(ax_task::sched::CpuId::as_usize)
             .collect::<Vec<_>>();
         if topology_len == 0 || active_cpus.is_empty() {
             // No owner context exists in which a driver can prove DMA has
             // stopped, so prepared device backing must not be dropped.
-            release_or_quarantine(self.devices, false);
+            release_or_quarantine(devices, false);
             return Err(NetworkRuntimeError::InvalidTopology);
         }
 
-        let group_irq_sets = match validate_and_collect_irq_sets(&self.devices) {
+        let group_irq_sets = match validate_and_collect_irq_sets(&devices) {
             Ok(sets) => sets,
             Err(error) => {
                 // The portable parts may already contain hardware-visible
                 // descriptor rings, but no owner CPU exists for lifecycle
                 // control yet. Preserve them as an early-init quarantine.
-                core::mem::forget(self.devices);
+                core::mem::forget(devices);
                 return Err(error);
             }
         };
@@ -703,15 +681,14 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             .map(|_| Arc::new(QueueNotification::new()))
             .collect::<Vec<_>>();
         let mut endpoints = Vec::<IrqSource>::new();
-        let mut ports = Vec::with_capacity(self.devices.len());
+        let mut ports = Vec::with_capacity(devices.len());
         let mut controls = Vec::new();
-        let mut port_macs = Vec::new();
         let mut wifi_handles = Vec::new();
         let mut startup_transactions = Vec::new();
         let mut group_states = Vec::new();
         let mut flat_group = 0;
 
-        for (discovery_order, input) in self.devices.into_iter().enumerate() {
+        for (discovery_order, input) in devices.into_iter().enumerate() {
             let port_name = input.name.clone();
             let PreparedNetDevice {
                 info,
@@ -750,16 +727,18 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                     group.tx.as_ref().map(|(tx, _)| tx.checksum_capabilities()),
                 ));
                 let rx_capacity = group.rx.as_ref().map_or(0, rd_net::RxQueue::capacity);
-                let (rx_ready_tx, rx_ready_rx) = spsc_ring(rx_capacity);
-                let (rx_recycle_tx, rx_recycle_rx) = spsc_ring(rx_capacity);
-                let (tx_ready_tx, tx_ready_rx) = spsc_ring(tx_capacity);
-                let (tx_free_tx, tx_free_rx) = spsc_ring(tx_capacity);
-                let rx_recycler = Arc::new(RxRecycler::new(
-                    rx_recycle_tx,
-                    Arc::clone(&shared),
-                    rx_capacity,
-                ));
-
+                let (rx_ready_tx, rx_ready_rx) = HeapRb::new(rx_capacity.max(1)).split();
+                // A published completion consumes one replacement. The return
+                // ring can hold every detached token, even if the queue owner
+                // is preempted while the protocol drains the entire batch.
+                let rx_limit = if rx_capacity == 0 {
+                    1
+                } else {
+                    rx_capacity.max(QUEUE_BUDGET)
+                };
+                let (rx_recycle_tx, rx_recycle_rx) = HeapRb::new(rx_limit).split();
+                let (tx_ready_tx, tx_ready_rx) = HeapRb::new(tx_capacity.max(1)).split();
+                let (tx_free_tx, tx_free_rx) = HeapRb::new(tx_capacity.max(1)).split();
                 for endpoint in group.irq_endpoints.drain(..) {
                     let irq = resolve_endpoint_irq(&input.irq_sources, endpoint.source_id())
                         .expect("network IRQ topology was validated before ownership transfer");
@@ -787,10 +766,10 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                 protocol_groups.push(ProtocolGroupPort {
                     can_tx: tx_capacity != 0,
                     rx_ready: rx_ready_rx,
-                    rx_recycler: Arc::clone(&rx_recycler),
+                    rx_recycle: rx_recycle_tx,
                     tx_ready: tx_ready_tx,
                     tx_free: tx_free_rx,
-                    tx_spares: Vec::with_capacity(tx_capacity),
+                    tx_spare: None,
                     shared: Arc::clone(&shared),
                 });
                 groups_by_cpu[owner_cpu].push(QueueGroupExecutor {
@@ -798,8 +777,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                     group,
                     rx_ready: rx_ready_tx,
                     rx_recycle: rx_recycle_rx,
-                    rx_recycler,
-                    rx_spares: Vec::with_capacity(rx_capacity.max(QUEUE_BUDGET)),
+                    rx_spares: Vec::with_capacity(rx_limit),
                     rx_extra_buffers: 0,
                     tx_ready: tx_ready_rx,
                     tx_free: tx_free_tx,
@@ -844,11 +822,9 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                 wifi_handles.push(handle);
             }
             controls.push(control);
-            let port_mac = Arc::new(RawSpinLock::new_initialized(info.mac_address));
-            port_macs.push(Arc::clone(&port_mac));
             ports.push(QueueFramePort {
                 name: port_name,
-                mac: port_mac,
+                mac: info.mac_address,
                 groups: protocol_groups,
                 tx_queue_discipline: input.tx_queue_discipline,
                 pending_tx: VecDeque::new(),
@@ -909,7 +885,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
         }
 
         let mut endpoints = endpoints.into_iter();
-        let registrations = match register_and_enable_endpoints(self.registrar, &mut endpoints) {
+        let registrations = match register_and_enable_endpoints(registrar, &mut endpoints) {
             Ok(registrations) => registrations,
             Err(failure) => {
                 stop_executors(&mut executors, failure.synchronized);
@@ -919,7 +895,6 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                     (
                         controls,
                         ports,
-                        port_macs,
                         wifi_handles,
                         startup_transactions,
                         group_states,
@@ -958,7 +933,6 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                         (
                             controls,
                             ports,
-                            port_macs,
                             wifi_handles,
                             startup_transactions,
                             group_states,
@@ -979,7 +953,6 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                     (
                         controls,
                         ports,
-                        port_macs,
                         wifi_handles,
                         startup_transactions,
                         group_states,
@@ -993,17 +966,12 @@ impl<'a> NetworkRuntimeBuilder<'a> {
 
         publish_executors(&mut executors);
 
-        let (started_ports, device_index_map) = retain_started_ports(ports);
+        let (mut started_ports, device_index_map) = retain_started_ports(ports);
         group_states.retain(|state| !state.startup_absent());
         let controls = controls
             .into_iter()
             .enumerate()
             .filter_map(|(index, control)| device_index_map[index].map(|_| control))
-            .collect::<Vec<_>>();
-        let port_macs = port_macs
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, mac)| device_index_map[index].map(|_| mac))
             .collect::<Vec<_>>();
         let wifi_handles = wifi_handles
             .into_iter()
@@ -1053,9 +1021,10 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                     .push((handle.device_index(), policy));
             }
         }
-        for (control, mac) in runtime.controls.iter_mut().zip(port_macs) {
-            let address = control.mac_address()?;
-            *mac.lock_irqsave() = address;
+        // A wireless startup transaction can have changed the address.
+        // Publish the final value by move, before any link worker starts.
+        for (control, port) in runtime.controls.iter_mut().zip(&mut started_ports) {
+            port.mac = control.mac_address()?;
         }
         Ok((runtime, started_ports))
     }
@@ -1133,13 +1102,13 @@ impl IrqSource {
     }
 }
 
-fn retain_started_ports(ports: Vec<QueueFramePort>) -> (EthernetFramePortList, Vec<Option<usize>>) {
+fn retain_started_ports(ports: Vec<QueueFramePort>) -> (Vec<QueueFramePort>, Vec<Option<usize>>) {
     let mut device_index_map = vec![None; ports.len()];
     let mut started_ports = Vec::with_capacity(ports.len());
     for (device_index, mut port) in ports.into_iter().enumerate() {
         if port.retain_started_groups() {
             device_index_map[device_index] = Some(started_ports.len());
-            started_ports.push(Box::new(port) as Box<dyn EthernetFramePort>);
+            started_ports.push(port);
         } else {
             log::warn!(
                 "network device {} is not present after owner startup; skipping it",

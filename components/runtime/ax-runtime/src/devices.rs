@@ -149,14 +149,8 @@ pub(crate) fn init_net() {
     let devices = collect_net_devices();
     let active_cpus = crate::task::sched::active_cpu_set()
         .expect("network initialization requires an online scheduler CPU");
-    let (runtime, ports) = ax_net_runtime::NetworkRuntimeBuilder::new(
-        devices,
-        &crate::irq::NET_IRQ_REGISTRAR,
-        active_cpus,
-    )
-    .build()
-    .unwrap_or_else(|error| panic!("failed to initialize network queue runtime: {error}"));
-    ax_net_runtime::init_network(runtime, ports, config);
+    ax_net_runtime::init_network(devices, &crate::irq::NET_IRQ_REGISTRAR, active_cpus, config)
+        .unwrap_or_else(|error| panic!("failed to initialize network queue runtime: {error}"));
 }
 
 #[cfg(all(feature = "net", feature = "fs"))]

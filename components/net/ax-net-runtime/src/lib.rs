@@ -72,22 +72,19 @@ pub use self::{
         DeviceBinding, InterfaceConfig, InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind,
         InterfaceMatcher, Ipv4InterfaceConfig, NetworkConfig, RouteInfo, StaticIpConfig,
     },
-    device::{
-        ArpEntry, EthernetFramePort, EthernetFramePortList, NetDeviceError, NetDeviceResult,
-        TunEndpoint, TunShared,
-    },
+    device::{ArpEntry, TunEndpoint, TunShared},
     observe::{
         ProtoYieldObserver, ProtoYieldReason, ProtoYieldReport, install_proto_yield_observer,
         publish_proto_yield_gate,
     },
     queue_runtime::{
         NetChannelInfo, NetQueueIdentity, NetQueueSnapshot, NetQueueStats, NetworkDeviceInput,
-        NetworkQueueRuntime, NetworkRuntimeBuilder, NetworkRuntimeError, PinnedNetIrqAction,
-        PinnedNetIrqError, PinnedNetIrqOutcome, PinnedNetIrqRegistrar, PinnedNetIrqRegistration,
-        QueueBackpressureObserver, QueueBackpressureReason, QueueBackpressureReport,
-        QueueBackpressureStage, QueuePollObserver, QueuePollOutcome, QueuePollReport,
-        QueueRearmObserver, QueueRearmOutcome, QueueRearmReport, ResolvedNetIrqSource,
-        RxPublishObserver, RxPublishReport, TxQueueDiscipline, TxSubmitObserver, TxSubmitReport,
+        NetworkRuntimeError, PinnedNetIrqAction, PinnedNetIrqError, PinnedNetIrqOutcome,
+        PinnedNetIrqRegistrar, PinnedNetIrqRegistration, QueueBackpressureObserver,
+        QueueBackpressureReason, QueueBackpressureReport, QueueBackpressureStage,
+        QueuePollObserver, QueuePollOutcome, QueuePollReport, QueueRearmObserver,
+        QueueRearmOutcome, QueueRearmReport, ResolvedNetIrqSource, RxPublishObserver,
+        RxPublishReport, TxQueueDiscipline, TxSubmitObserver, TxSubmitReport,
         install_queue_backpressure_observer, install_queue_poll_observer,
         install_queue_rearm_observer, install_rx_publish_observer, install_tx_submit_observer,
         publish_queue_backpressure_gate, publish_queue_poll_gate, publish_queue_rearm_gate,
@@ -102,8 +99,9 @@ pub use self::{
     },
 };
 use self::{
-    device::{EthernetDevice, LoopbackDevice},
+    device::{EthernetDevice, EthernetPort, LoopbackDevice},
     poll_runtime::{ProtocolPollBudget, ProtocolPollRuntime},
+    queue_runtime::NetworkQueueRuntime,
     router::{RouteTable, Router, Rule, SharedRouteTable},
     service::{NetControl, NetInterface, Service},
 };
@@ -245,10 +243,11 @@ pub fn reconfigure_wifi(ifname: &str, mut transaction: WifiTransaction) -> NetRe
 ///
 /// Panics if called more than once, or if the configuration contains invalid values.
 pub fn init_network(
-    mut queue_runtime: NetworkQueueRuntime,
-    mut frame_ports: EthernetFramePortList,
+    devices: Vec<NetworkDeviceInput>,
+    registrar: &dyn PinnedNetIrqRegistrar,
+    active_cpus: ax_task::sched::CpuSet,
     config: NetworkConfig,
-) {
+) -> Result<(), NetworkRuntimeError> {
     if ROOT.get().is_some() {
         panic!("init_network() called more than once");
     }
@@ -256,6 +255,8 @@ pub fn init_network(
     info!("Initialize network subsystem...");
 
     validate_config(&config);
+    let (mut queue_runtime, frame_ports) =
+        NetworkQueueRuntime::start(devices, registrar, active_cpus)?;
 
     let routes: SharedRouteTable =
         Arc::new(ax_sync::RawSpinRwLock::new_initialized(RouteTable::new()));
@@ -276,17 +277,17 @@ pub fn init_network(
     let mut wifi_interfaces = Vec::new();
     let mut published_interfaces = Vec::with_capacity(frame_ports.len());
 
-    for (order, dev) in frame_ports.drain(..).enumerate() {
-        info!("  use NIC {}: {:?}", order, dev.device_name());
+    for (order, dev) in frame_ports.into_iter().enumerate() {
+        info!("  use NIC {}: {:?}", order, &dev.name);
         let wifi_capable = queue_runtime.wifi_handle(order).is_some();
-        let default_name = default_interface_name(order, dev.device_name(), wifi_capable);
-        let mac = EthernetAddress(dev.mac_address());
+        let default_name = default_interface_name(order, &dev.name, wifi_capable);
+        let mac = EthernetAddress(dev.mac);
         let cfg_idx = find_interface_config(
             &config.interfaces,
             &mut used_configs,
             queue_runtime.discovery_order(order),
             mac,
-            dev.device_name(),
+            &dev.name,
         );
         let cfg = cfg_idx.map(|idx| &config.interfaces[idx]);
         let name = cfg.map_or(default_name, |cfg| cfg.name.clone());
@@ -314,7 +315,8 @@ pub fn init_network(
             Box::new(EthernetDevice::new(
                 id,
                 name.clone(),
-                dev,
+                dev.mac,
+                EthernetPort::Nic(dev),
                 ipv4,
                 routes.clone(),
             )),
@@ -426,6 +428,7 @@ pub fn init_network(
     if dhcp_enabled {
         wait_for_dhcp_bootstrap();
     }
+    Ok(())
 }
 
 fn validate_config(config: &NetworkConfig) {

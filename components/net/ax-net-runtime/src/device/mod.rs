@@ -3,15 +3,13 @@ use alloc::{string::String, vec::Vec};
 use core::net::IpAddr;
 
 use crate::Ipv4Cidr;
-mod driver;
 mod ethernet;
 
 mod tun;
 #[cfg(feature = "vsock")]
 mod vsock;
 
-pub use driver::*;
-pub use ethernet::*;
+pub(crate) use ethernet::{EthernetDevice, EthernetPort};
 pub use tun::{TunEndpoint, TunShared};
 pub(crate) use tun::{create_tap, create_tun, tap_mac};
 #[cfg(feature = "vsock")]
@@ -31,6 +29,35 @@ pub struct ArpEntry {
     /// Interface name that owns this neighbor entry.
     pub device: String,
 }
+
+/// Minimum Ethernet frame length on the wire, excluding the FCS.
+pub(crate) const ETH_ZLEN: usize = 60;
+/// Maximum Ethernet frame transferred across the protocol boundary.
+pub(crate) const ETHERNET_FRAME_CAPACITY: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+/// Errors reported by the protocol-side Ethernet frame-port boundary.
+pub(crate) enum NetDeviceError {
+    /// The bounded frame ring or DMA token pool is temporarily exhausted.
+    #[error("network frame port should be retried")]
+    Again,
+    /// The port has been stopped and rejects new traffic.
+    #[error("network frame port is stopped")]
+    Stopped,
+    /// Caller supplied a frame size outside the queue contract.
+    #[error("invalid network frame size")]
+    InvalidParam,
+    /// Driver or DMA processing failed.
+    #[error("network frame port I/O failed")]
+    Io,
+    /// The port discarded the frame, as a full software queue does. The caller
+    /// counts a TX drop and does not retry, like Linux `NET_XMIT_DROP`.
+    #[error("network frame port dropped the frame")]
+    Dropped,
+}
+
+/// Result type returned by Ethernet frame-port operations.
+pub(crate) type NetDeviceResult<T = ()> = Result<T, NetDeviceError>;
 
 #[derive(Default, Eq, PartialEq)]
 pub(crate) struct Ipv6Config {
