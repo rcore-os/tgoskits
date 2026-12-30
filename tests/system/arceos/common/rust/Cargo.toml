@@ -100,6 +100,7 @@ iommu-dma = [
     "ax-driver/nvme",
     "ax-driver/arm-smmu-v3",
     "ax-driver/iommu-dma-test",
+    "dep:ax-mm",
     "ax-std/alloc",
     "ax-std/fatfs",
     "dep:dma-api",

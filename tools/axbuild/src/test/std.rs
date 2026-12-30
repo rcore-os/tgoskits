@@ -55,6 +55,12 @@ const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
         no_default_features: false,
         features: &["host-test", "rockchip-sdhci"],
     },
+    // Exercise the device-session state machine, not just the FDT parser.
+    PackageFeatureProfile {
+        name: "host-test+rknpu",
+        no_default_features: false,
+        features: &["host-test", "rknpu"],
+    },
     // Exercises the instance-DMA VirtIO block queue and its protocol tests.
     PackageFeatureProfile {
         name: "host-test+virtio-blk",
@@ -527,6 +533,20 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         }]),
         "ax-plat" | "ax-time" => Some(HOST_TEST_FEATURE_PROFILES),
         "ax-driver" => Some(AX_DRIVER_FEATURE_PROFILES),
+        // Keep the default kernel profile. File handles, quotas and task
+        // snapshots only exist with the optional device consumers enabled.
+        "starry" => Some(&[
+            PackageFeatureProfile {
+                name: "default",
+                no_default_features: false,
+                features: &[],
+            },
+            PackageFeatureProfile {
+                name: "rknpu+jpeg+rga",
+                no_default_features: false,
+                features: &["rknpu", "jpeg", "rga"],
+            },
+        ]),
         "nvme-driver" => Some(NVME_FEATURE_PROFILES),
         "crab-usb" => Some(CRAB_USB_FEATURE_PROFILES),
         "acpica-interpreter" => Some(ACPICA_FEATURE_PROFILES),

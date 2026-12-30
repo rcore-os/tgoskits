@@ -11,7 +11,7 @@
 #include <unistd.h>
 
 /* Starry's resource policy, exercised with at most 16 MiB of live small GEMs.
- * Large aggregate byte limits are covered by the driver's component tests. */
+ * Large aggregate byte limits are covered by the file layer's quota tests. */
 enum { PAGE_BYTES = 4096, OWNER_OBJECTS = 1024, DEVICE_OWNERS = 4 };
 
 struct action {
@@ -53,12 +53,16 @@ struct prime_handle {
 #define MEM_SYNC _IOWR('d', 0x45, struct mem_sync)
 #define PRIME_EXPORT _IOWR('d', 0x2d, struct prime_handle)
 #define PRIME_IMPORT _IOWR('d', 0x2e, struct prime_handle)
+#define DMA_BUF_IOCTL_SYNC _IOW('b', 0, uint64_t)
+enum { CPU_READ = 1, CPU_WRITE = 2, CPU_END = 4 };
 
 static const char *phase;
 
 static void check_device_mapping(const char *expected);
+static void reject_sync(int fd, struct mem_sync request, const char *operation);
 static void check_cache_range(void);
 static void owner_lifetime(void);
+static void check_detached_cpu_sync(int fd);
 static void device_lifetime(void);
 static void require(int condition, const char *operation);
 static int open_card(void);
@@ -96,6 +100,12 @@ static void check_device_mapping(const char *expected)
     struct mem_create second = {.size = PAGE_BYTES};
     require(syscall(SYS_ioctl, fd, MEM_CREATE, &first) == 0, "first DMA buffer");
     require(syscall(SYS_ioctl, fd, MEM_CREATE, &second) == 0, "second DMA buffer");
+    /* The previous ABI returned a high-half kernel alias on this board. */
+    require(first.obj_addr && first.obj_addr <= INT64_MAX &&
+            second.obj_addr && second.obj_addr <= INT64_MAX &&
+            (first.obj_addr + PAGE_BYTES <= second.obj_addr ||
+             second.obj_addr + PAGE_BYTES <= first.obj_addr),
+            "distinct non-kernel object ranges");
     require(first.dma_addr && second.dma_addr && first.dma_addr != second.dma_addr &&
             first.dma_addr <= UINT32_MAX - (PAGE_BYTES - 1) &&
             second.dma_addr <= UINT32_MAX - (PAGE_BYTES - 1) &&
@@ -104,13 +114,15 @@ static void check_device_mapping(const char *expected)
     struct mem_create query = {.handle = first.handle};
     require(syscall(SYS_ioctl, fd, MEM_CREATE, &query) == 0, "query live DMA buffer");
     require(query.dma_addr == first.dma_addr && query.obj_addr == first.obj_addr,
-            "stable DMA and CPU object addresses");
+            "stable device address and object token");
     struct prime_handle exported = {.handle = first.handle, .flags = O_CLOEXEC};
     require(syscall(SYS_ioctl, fd, PRIME_EXPORT, &exported) == 0, "export live buffer");
     struct prime_handle alias = {.fd = exported.fd};
     require(syscall(SYS_ioctl, fd, PRIME_IMPORT, &alias) == 0 &&
             alias.handle == first.handle, "same-file import reuses handle");
     int peer = open_card();
+    struct mem_sync tail = {.flags = 3, .obj_addr = first.obj_addr + 7, .offset = 17};
+    reject_sync(peer, tail, "foreign object before import");
     struct prime_handle imported = {.fd = exported.fd};
     require(syscall(SYS_ioctl, peer, PRIME_IMPORT, &imported) == 0, "import live buffer");
     struct mem_create shared = {.handle = imported.handle};
@@ -119,14 +131,28 @@ static void check_device_mapping(const char *expected)
             "overlapping imports share one mapping");
     close_fd(exported.fd);
     destroy(fd, first.handle);
+    reject_sync(fd, tail, "destroyed local handle with live peer");
+    require(syscall(SYS_ioctl, peer, MEM_SYNC, &tail) == 0,
+            "peer retains interior token through end of object");
     require(syscall(SYS_ioctl, peer, MEM_CREATE, &shared) == 0 &&
             shared.dma_addr == first.dma_addr, "mapping survives exporter destruction");
     destroy(peer, imported.handle);
     close_fd(peer);
+    struct mem_create replacement = {.size = PAGE_BYTES};
+    require(syscall(SYS_ioctl, fd, MEM_CREATE, &replacement) == 0, "replacement buffer");
+    require(replacement.obj_addr != first.obj_addr, "no token reuse");
+    reject_sync(fd, tail, "retired token after replacement");
+    destroy(fd, replacement.handle);
     destroy(fd, second.handle);
     close_fd(fd);
     printf("RKNPU DMA mode=%s stable addresses verified\n", expected);
     fflush(stdout);
+}
+
+static void reject_sync(int fd, struct mem_sync request, const char *operation)
+{
+    errno = 0;
+    require(syscall(SYS_ioctl, fd, MEM_SYNC, &request) == -1 && errno == EINVAL, operation);
 }
 
 static void check_cache_range(void)
@@ -149,8 +175,15 @@ static void check_cache_range(void)
     require(syscall(SYS_ioctl, fd, MEM_SYNC, &sync) == 0, "invalidate subrange");
     require(bytes[128] == 0x73 && bytes[257] == 0xa9 && bytes[1024] == 0x2c,
             "preserve bytes outside subrange");
-    sync.size = PAGE_BYTES;
-    require(syscall(SYS_ioctl, fd, MEM_SYNC, &sync) < 0, "reject excessive sync");
+    sync.obj_addr += 64;
+    sync.offset = 65;
+    sync.size = PAGE_BYTES - 129;
+    require(syscall(SYS_ioctl, fd, MEM_SYNC, &sync) == 0, "exact interior tail");
+    ++sync.size;
+    reject_sync(fd, sync, "range crosses object by one byte");
+    sync.offset = UINT64_MAX;
+    sync.size = 0;
+    reject_sync(fd, sync, "interior offset overflow");
     require(syscall(SYS_munmap, bytes, PAGE_BYTES) == 0, "cacheable munmap");
     destroy(fd, gem.handle);
     close_fd(fd);
@@ -236,6 +269,7 @@ static void owner_lifetime(void)
     require(syscall(SYS_ioctl, owner, PRIME_EXPORT, &exported) == 0, "PRIME export");
     destroy(owner, mapped_handle);
     destroy(owner, exported_handle);
+    check_detached_cpu_sync(exported.fd);
 
     /* librknnrt resolves a PRIME import with a handle-only MEM_CREATE.
      * Its backing remains charged to the exporter until the final reference. */
@@ -258,6 +292,19 @@ static void owner_lifetime(void)
     expect_quota(owner, PAGE_BYTES);
     close_fd(independent);
     close_fd(owner);
+}
+
+/* A dma-buf fd owns the storage even when no NPU registration remains. */
+static void check_detached_cpu_sync(int fd)
+{
+    uint64_t flags = CPU_READ | CPU_WRITE;
+    require(syscall(SYS_ioctl, fd, DMA_BUF_IOCTL_SYNC, &flags) == 0, "CPU access start");
+    flags |= CPU_END;
+    require(syscall(SYS_ioctl, fd, DMA_BUF_IOCTL_SYNC, &flags) == 0, "CPU access end");
+    flags = CPU_END;
+    errno = 0;
+    require(syscall(SYS_ioctl, fd, DMA_BUF_IOCTL_SYNC, &flags) == -1 && errno == EINVAL,
+            "CPU access requires direction");
 }
 
 static void device_lifetime(void)
