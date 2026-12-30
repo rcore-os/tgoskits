@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20.0)
 
-set(KCONFIG_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../common/Kconfig)
+set(KCONFIG_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../apps/zephyr/ivshmem/samples/common/Kconfig)
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(tgos_ivshmem_latency)

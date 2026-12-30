@@ -1,6 +1,8 @@
 # Orange Pi 5 Plus Linux 与 Zephyr ivshmem 往返延迟基准
 
-本用例测量 AxVisor 下 Linux 客户机与 Zephyr 客户机经 `ivshmem-pci` 往返一条 48 字节消息的延迟。Linux 在 Zephyr 上报延迟模式就绪后逐个发送探针帧，Zephyr 原样回显同一帧字节，Linux 逐字段校验回显并记录每次往返耗时。两侧打开连接后都会关闭门铃通知，此后只通过共享内存环轮询推进，一次往返里没有任何 MMIO 陷入。实现位于 [Linux 发起端](../../../../../apps/linux/ivshmem/latency/main.c)、[Zephyr 回显端](../../../../../apps/zephyr/ivshmem/samples/latency/src/main.c) 和 [公共帧定义](../../../../../apps/common/ivshmem/include/tgos_ivshmem_app.h)。
+本用例测量 AxVisor 下 Linux 客户机与 Zephyr 客户机经 `ivshmem-pci` 往返一条 48 字节消息的延迟。[Linux 发起端](./linux/main.c) 在 [Zephyr 回显端](./zephyr/src/main.c) 就绪后逐个发送探针帧，逐字段校验回显并记录每次往返耗时。两侧打开连接后都会关闭门铃通知，此后只通过共享内存环轮询推进，一次往返里没有任何 MMIO 陷入。
+
+两端共用本目录的 [latency.h](./latency.h)，其中定义了预热和测量次数、探针帧的构造与校验规则。[公共帧格式](../../../../../apps/common/ivshmem/include/tgos_ivshmem_app.h) 和驱动仍由 `apps/` 提供。
 
 与 [往返带宽基准](../ivshmem-benchmark/README.md) 相同，本用例的两台客户机都从板端根文件系统启动：Linux 从 `/dev/mmcblk0p2` 的 ext4 根分区启动，测试在板端 shell 里用 `sudo -n` 运行普通用户态程序；Zephyr 从板端 SD 分区加载 `zephyr.bin` 与 `zephyr.dtb`。本用例不使用 initramfs，也不从宿主内存加载任何客户机镜像。
 
@@ -17,23 +19,28 @@ IMAGES/orangepi/ivshmem/latency/
 ├── linux/
 │   └── ivshmem-linux-latency   # 延迟发起端：静态链接的非 PIE AArch64 可执行文件
 └── zephyr/
-    ├── zephyr.bin              # apps/zephyr/ivshmem/samples/latency
+    ├── zephyr.bin              # 本用例 zephyr/ 目录构建的回显固件
     └── zephyr.dtb
 ```
 
-构建入口为 tgosimages 的 `scripts/apps/ivshmem-board-artifacts.sh`（平台封装为 `./build.sh platform orangepi-5-plus ivshmem`）；默认全量模式同时生成 `benchmark/`、`ballpick/` 和 `latency/` 三部分，整包根目录的 `manifest.toml` 与 `SHA256SUMS` 覆盖全部十四个客户机文件。Linux 延迟程序的参考编译命令与往返带宽程序一致，只是产物名不同：
+从源码构建归档时，tgosimages 的 `scripts/apps/ivshmem-board-artifacts.sh`（平台入口为 `./build.sh platform orangepi-5-plus ivshmem`）需要使用本目录的 `linux/main.c` 和 `zephyr/`，并将 `latency.h` 纳入源文件校验。默认全量模式同时生成 `benchmark/`、`ballpick/` 和 `latency/` 三部分，整包根目录的 `manifest.toml` 与 `SHA256SUMS` 覆盖全部十四个客户机文件。
+
+在 TGOSKits 仓库根目录使用 AArch64 musl 工具链编译 Linux 延迟程序。生成的可执行文件与静态库位于同一目录。
 
 ```sh
+release_dir="${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-musl/release"
+CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc \
+AR_aarch64_unknown_linux_musl=aarch64-linux-musl-ar \
 cargo build --locked --release --package linux-ivshmem-subscriber --lib \
   --target aarch64-unknown-linux-musl
-musl-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -fno-common \
-  -D_POSIX_C_SOURCE=200809L \
-  -Iapps/common/ivshmem/include apps/linux/ivshmem/latency/main.c \
-  <target>/aarch64-unknown-linux-musl/release/liblinux_ivshmem.a \
-  -static -no-pie -Wl,--gc-sections -o ivshmem-linux-latency
+aarch64-linux-musl-gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -fno-common \
+  -D_POSIX_C_SOURCE=200809L -Iapps/common/ivshmem/include \
+  tests/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-latency/linux/main.c \
+  "$release_dir/liblinux_ivshmem.a" -static -no-pie -Wl,--gc-sections \
+  -o "$release_dir/ivshmem-linux-latency"
 ```
 
-Zephyr 镜像由 [Zephyr 延迟 sample](../../../../../apps/zephyr/ivshmem/samples/latency) 以板级 `orangepi_5_plus_rk3588` 构建，模块与设备树沿用现有 benchmark sample 的共享 profile；构建脚本会把 DTB 归一到运行时形态。两侧镜像的 `TGOS_IVSHMEM_LATENCY_ITERATIONS`（默认 1000）与 `TGOS_IVSHMEM_LATENCY_WARMUP`（默认 200）必须一致，板级 TOML 的成功正则也按默认值检查。
+构建 [Zephyr 回显端](./zephyr/) 时选择 `orangepi_5_plus_rk3588` 板型，通过 `ZEPHYR_EXTRA_MODULES` 加载 [IVSHMEM 模块](../../../../../apps/zephyr/ivshmem/)。两个基准复用同一份 [Kconfig](../../../../../apps/zephyr/ivshmem/samples/common/Kconfig) 和 [客户机设备树](../../../../../apps/zephyr/ivshmem/samples/common/boards/orangepi_5_plus_rk3588_axvisor.dtsi)。构建脚本会把 DTB 归一到运行时形态。两侧镜像的 `TGOS_IVSHMEM_LATENCY_ITERATIONS`（默认 1000）与 `TGOS_IVSHMEM_LATENCY_WARMUP`（默认 200）必须一致，板级 TOML 的成功正则也按默认值检查。
 
 ### 1.2 安装资产
 

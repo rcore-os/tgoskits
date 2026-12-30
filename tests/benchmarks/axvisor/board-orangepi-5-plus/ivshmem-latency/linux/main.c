@@ -4,7 +4,7 @@
  * Linux side of the ivshmem probe/echo latency benchmark.
  *
  * On the board this binary is an ordinary user program started from the guest
- * console, like the roundtrip benchmark program next to it. The Orange Pi root
+ * console, like the roundtrip benchmark program. The Orange Pi root
  * filesystem already provides /dev, /sys and /proc, the loaded ivshmem module
  * and the harness side `sudo` rule, so the program only opens its peer lane,
  * switches the connection to polling, waits for Zephyr's latency hello, keeps
@@ -17,7 +17,7 @@
 #endif
 
 #include "ivshmem.h"
-#include "tgos_ivshmem_app.h"
+#include "../latency.h"
 
 #include <errno.h>
 #include <inttypes.h>
