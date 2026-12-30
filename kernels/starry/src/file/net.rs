@@ -931,7 +931,7 @@ fn write_ifconf(
         current,
         (arg + IFCONF_BUF_OFFSET) as *const u8,
     )?);
-    let interfaces: Vec<_> = network
+    let interfaces: alloc::vec::Vec<_> = network
         .interfaces()
         .filter_map(|info| {
             info.ipv4
