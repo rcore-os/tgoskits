@@ -2,7 +2,7 @@ mod epoll;
 mod poll;
 mod select;
 
-use core::{cell::RefCell, task::Poll, time::Duration};
+use core::{task::Poll, time::Duration};
 
 use ax_time::monotonic_time;
 use axpoll::{IoEvents, Query};
@@ -16,7 +16,7 @@ use crate::{
     syscall::signal::check_sigset_size,
     task::{
         UserTaskRef,
-        future::{UserWaitOutcome, block_on_user_timeout, try_poll_shared},
+        future::{UserWaitOutcome, block_on_user_until, monotonic_deadline_from_time},
     },
     time::TimeValueLike,
 };
@@ -100,17 +100,13 @@ fn wait_for_fds(
         return Ok(count);
     }
 
-    // The check and registration callbacks run serially in the same future.
-    let scan = RefCell::new(scan);
-    let check = || match probe_fds(&mut *scan.borrow_mut()) {
-        Ok(0) => Poll::Pending,
-        result => Poll::Ready(result),
-    };
-    let wait = try_poll_shared(check, |q| {
-        scan.borrow_mut()(q);
+    let wait = axpoll::wait_for_ready(IoEvents::all(), |q| match scan(q) {
+        0 => Poll::Pending,
+        count => Poll::Ready(count),
     });
-    match block_on_user_timeout(current, remaining, wait) {
-        UserWaitOutcome::Ready(result) => result?,
+    let deadline = timeout.deadline.map(monotonic_deadline_from_time);
+    match block_on_user_until(current, deadline, wait) {
+        UserWaitOutcome::Ready(result) => result.map_err(|_| StarryError::NoMemory),
         UserWaitOutcome::TimedOut => Ok(0),
         UserWaitOutcome::Interrupted => Err(StarryError::Interrupted),
     }

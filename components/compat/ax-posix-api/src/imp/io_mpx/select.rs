@@ -3,7 +3,7 @@ use core::ffi::c_int;
 use ax_time::monotonic_time;
 use axpoll::IoEvents;
 
-use super::temporary::InterestSet;
+use super::{normal_events, temporary};
 use crate::{PosixError, ctypes, imp::fd_ops::get_file_like};
 
 const FD_SETSIZE: usize = 1024;
@@ -50,40 +50,43 @@ pub unsafe fn sys_select(
             }
         }
 
-        let mut interests = InterestSet::new(deadline);
-        let mut count = 0;
-        let classes = [READ, WRITE, IoEvents::PRI];
-        let mut report = |fd: usize, ready: IoEvents| {
-            let word = fd / BITS_PER_USIZE;
-            let bit = 1usize << (fd % BITS_PER_USIZE);
-            let mut n = 0usize;
-            for i in 0..3 {
-                if requested[i][word] & bit != 0 && ready.intersects(classes[i]) {
-                    // A requested bit implies the corresponding set is non-null.
-                    unsafe { (*sets[i]).fds_bits[word] |= bit as core::ffi::c_ulong };
-                    n += 1;
+        temporary::wait(deadline, |q| {
+            let mut count = 0;
+            let classes = [READ, WRITE, IoEvents::PRI];
+            let mut report = |fd: usize, ready: IoEvents| {
+                let word = fd / BITS_PER_USIZE;
+                let bit = 1usize << (fd % BITS_PER_USIZE);
+                let mut n = 0usize;
+                for i in 0..3 {
+                    if requested[i][word] & bit != 0 && ready.intersects(classes[i]) {
+                        // A requested bit implies the corresponding set is non-null.
+                        unsafe { (*sets[i]).fds_bits[word] |= bit as core::ffi::c_ulong };
+                        n += 1;
+                    }
+                }
+                n
+            };
+            for fd in 0..nfds {
+                let word = fd / BITS_PER_USIZE;
+                let bit = 1usize << (fd % BITS_PER_USIZE);
+                let mut mask = IoEvents::empty();
+                for i in 0..3 {
+                    if requested[i][word] & bit != 0 {
+                        mask |= classes[i];
+                    }
+                }
+                if !mask.is_empty() {
+                    let file = get_file_like(fd as c_int)?;
+                    let ready = q
+                        .with_interests(normal_events(mask), |q| normal_events(file.poll_ready(q)))
+                        & mask;
+                    if !ready.is_empty() {
+                        q.stop_registering();
+                    }
+                    count += report(fd, ready);
                 }
             }
-            n
-        };
-        for fd in 0..nfds {
-            let word = fd / BITS_PER_USIZE;
-            let bit = 1usize << (fd % BITS_PER_USIZE);
-            let mut mask = IoEvents::empty();
-            for i in 0..3 {
-                if requested[i][word] & bit != 0 {
-                    mask |= classes[i];
-                }
-            }
-            if !mask.is_empty() {
-                let file = get_file_like(fd as c_int)?;
-                let ready = interests.observe(fd, file, mask, count == 0)?;
-                count += report(fd, ready);
-            }
-        }
-        if count != 0 {
-            return Ok(count);
-        }
-        interests.wait(report)
+            Ok(count)
+        })
     })
 }

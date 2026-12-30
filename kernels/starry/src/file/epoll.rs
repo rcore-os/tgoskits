@@ -182,7 +182,8 @@ impl Epoll {
         } else {
             Role::Shared
         };
-        let mut query = Query::observe(mask, role, true, queue.target(id), &mut subscriptions);
+        let mut query =
+            Query::observe(mask, role, true, queue.target(id), &mut subscriptions).with_edge(edge);
         let snapshot = probe_file(file.as_ref(), &mut query, 1, &mut pins);
         let ready = match query
             .finish()
@@ -251,7 +252,12 @@ impl Epoll {
         let edge = flags.contains(EpollFlags::EDGE_TRIGGER);
         let oneshot = flags.contains(EpollFlags::ONESHOT);
         let ready = self.inner.ready.modify(id, mask, edge, oneshot, || {
-            probe_file(file.as_ref(), &mut Query::probe(mask), 1, &mut pins)
+            probe_file(
+                file.as_ref(),
+                &mut Query::probe(mask).with_edge(edge),
+                1,
+                &mut pins,
+            )
         })?;
         watch.event = event;
         self.inner.ready.activate_with(id, ready, || drop(control));
@@ -907,6 +913,32 @@ mod tests {
         assert_eq!(totals(), [9, 5, 3]);
         drop(leases);
         assert_eq!(source.notify_all(E::HUP), 0);
+    }
+
+    #[test]
+    fn temporary_scan_prefers_a_result_to_a_failed_subscription() {
+        use core::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        // A descriptor reports readiness only during the registration pass.
+        // A later probe cannot recreate that result.
+        for ready in [true, false] {
+            let future = axpoll::wait_for_ready(E::IN, |q| {
+                if q.is_registering() {
+                    q.fail_allocation();
+                    if ready {
+                        q.stop_registering();
+                        return Poll::Ready(1);
+                    }
+                }
+                Poll::Pending
+            });
+            let mut cx = Context::from_waker(Waker::noop());
+            let expected = if ready { Ok(1) } else { Err(axpoll::ArmError) };
+            assert_eq!(pin!(future).as_mut().poll(&mut cx), Poll::Ready(expected));
+        }
     }
 
     #[test]

@@ -147,6 +147,7 @@ fn do_select(
             };
             for (offset, mask) in offsets.into_iter().zip(masks) {
                 if input[offset] & bit != 0 && ready.intersects(mask) {
+                    q.stop_registering();
                     output[offset] |= bit;
                     count += 1;
                 }

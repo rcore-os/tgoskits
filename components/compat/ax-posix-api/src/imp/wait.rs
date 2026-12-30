@@ -1,34 +1,19 @@
 //! Local scheduler waits with an arm-before-recheck barrier.
 
-#[cfg(any(
-    feature = "pipe",
-    feature = "eventfd",
-    feature = "select",
-    feature = "poll"
-))]
+#[cfg(any(feature = "pipe", feature = "eventfd"))]
 use core::task::Poll;
 use core::time::Duration;
 
 use ax_runtime::task::executor::{block_on, block_on_timeout};
 use ax_time::monotonic_time;
-#[cfg(any(
-    feature = "pipe",
-    feature = "eventfd",
-    feature = "select",
-    feature = "poll"
-))]
+#[cfg(any(feature = "pipe", feature = "eventfd"))]
 use axpoll::{IoEvents, Query};
 
 use crate::PosixResult;
 
 /// A pending attempt must not consume input. Do not enter the executor for
 /// nonblocking I/O or expired deadlines.
-#[cfg(any(
-    feature = "pipe",
-    feature = "eventfd",
-    feature = "select",
-    feature = "poll"
-))]
+#[cfg(any(feature = "pipe", feature = "eventfd"))]
 pub(super) fn until(
     deadline: Option<Duration>,
     interests: IoEvents,

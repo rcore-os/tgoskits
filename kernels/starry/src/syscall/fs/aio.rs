@@ -635,11 +635,6 @@ fn validate_iocb_common(cb: &Iocb) -> StarryResult<()> {
     Ok(())
 }
 
-// Signal an eventfd completion counter when IOCB_FLAG_RESFD is set.
-fn notify_resfd(resfd: &EventFd) -> crate::StarryResult<()> {
-    resfd.signal_kernel(1)
-}
-
 // Execute a positioned read and copy the bytes into the original user buffer.
 fn execute_read(
     context: &AioContext,
@@ -676,9 +671,6 @@ fn execute_fsync(target: &AioSyncTarget, data_only: bool) -> StarryResult<isize>
 
 // Build the userspace completion event for a finished request.
 fn completion_event(request: &AioRequest, result: StarryResult<isize>) -> IoEvent {
-    if let Some(resfd) = &request.resfd {
-        let _ = notify_resfd(resfd);
-    }
     IoEvent {
         data: request.data,
         obj: request.cb_ptr as u64,
@@ -1316,7 +1308,12 @@ fn finish_request(context: &AioContext, request: &AioRequest, event: IoEvent) {
     );
     match enqueue_completion(context, event) {
         Ok(()) => {
-            debug!("finish_request: enqueued completion successfully");
+            // Like Linux aio_complete, publish the ring tail and release
+            // its lock before an eventfd observer can harvest this result.
+            if let Some(resfd) = &request.resfd {
+                resfd.signal_kernel_saturating(1);
+            }
+            context.completion_source.notify(IoEvents::IN);
         }
         Err(e) => {
             warn!(
@@ -1338,7 +1335,7 @@ fn finish_request(context: &AioContext, request: &AioRequest, event: IoEvent) {
     context.inflight_wq.notify_all();
 }
 
-// Append one completion into the ring and wake waiters.
+// Publish one completion. The caller wakes both classes of waiters after unlock.
 fn enqueue_completion(context: &AioContext, event: IoEvent) -> StarryResult<()> {
     let _ring = context.ring_lock.lock();
     let head = checked_ring_head(context)?;
@@ -1363,8 +1360,6 @@ fn enqueue_completion(context: &AioContext, event: IoEvent) -> StarryResult<()> 
         Ordering::Release,
     );
     drop(_ring);
-    // Completion ring tail is published before waking completion waiters.
-    context.completion_source.notify(IoEvents::IN);
     Ok(())
 }
 

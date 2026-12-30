@@ -118,12 +118,32 @@ pub async fn wait_for<T>(
     mut check: impl FnMut() -> Poll<T>,
     mut register: impl FnMut(&mut Query<'_>),
 ) -> Result<T, ArmError> {
+    wait_for_ready(events, |q| {
+        if q.is_registering() {
+            register(q);
+            Poll::Pending
+        } else {
+            check()
+        }
+    })
+    .await
+}
+
+/// Scan the requested descriptors, using one registration pass per waker.
+/// A result of the registration pass is real: do not discard it and hope
+/// the same file is still ready on a later probe.
+pub async fn wait_for_ready<T>(
+    events: IoEvents,
+    mut scan: impl FnMut(&mut Query<'_>) -> Poll<T>,
+) -> Result<T, ArmError> {
     let mut subscriptions = Vec::<Subscription>::new();
     let mut owner = None::<Arc<Waker>>;
     poll_fn(move |cx| {
-        if let Poll::Ready(value) = check() {
+        let mut probe = Query::probe(events);
+        if let Poll::Ready(value) = scan(&mut probe) {
             return Poll::Ready(Ok(value));
         }
+        probe.finish()?;
         if owner
             .as_ref()
             .is_some_and(|waker| waker.will_wake(cx.waker()))
@@ -134,14 +154,17 @@ pub async fn wait_for<T>(
         owner = Some(target.clone());
         subscriptions.clear();
         let mut q = Query::observe(events, Role::Shared, false, target, &mut subscriptions);
-        register(&mut q);
-        let armed = q.finish();
-        // A published result wins even if a later source failed to arm.
-        match check() {
-            Poll::Ready(value) => Poll::Ready(Ok(value)),
-            Poll::Pending if armed.is_err() => Poll::Ready(Err(ArmError)),
-            Poll::Pending => Poll::Pending,
+        if let Poll::Ready(value) = scan(&mut q) {
+            return Poll::Ready(Ok(value));
         }
+        let armed = q.finish();
+        let mut probe = Query::probe(events);
+        if let Poll::Ready(value) = scan(&mut probe) {
+            return Poll::Ready(Ok(value));
+        }
+        armed?;
+        probe.finish()?;
+        Poll::Pending
     })
     .await
 }
@@ -151,6 +174,7 @@ pub struct Query<'a> {
     interests: IoEvents,
     role: Role,
     persistent: bool,
+    edge: bool,
     observer: Option<(Arc<dyn Notify>, &'a mut Vec<Subscription>)>,
     result: Result<(), ArmError>,
 }
@@ -162,6 +186,7 @@ impl<'a> Query<'a> {
             interests,
             role: Role::Shared,
             persistent: false,
+            edge: false,
             observer: None,
             result: Ok(()),
         }
@@ -180,9 +205,22 @@ impl<'a> Query<'a> {
             interests,
             role,
             persistent,
+            edge: false,
             observer: Some((target, subscriptions)),
             result: Ok(()),
         }
+    }
+
+    /// Carry the trigger policy separately from reportable event bits.
+    /// A MOD recheck may enable edge notifications without a new subscription.
+    pub fn with_edge(mut self, edge: bool) -> Self {
+        self.edge = edge;
+        self
+    }
+
+    /// Whether the caller needs producer edges even while still readable.
+    pub fn edge_triggered(&self) -> bool {
+        self.edge
     }
 
     /// Current interests, not a filter for the returned snapshot.
@@ -198,6 +236,12 @@ impl<'a> Query<'a> {
     /// Whether this traversal collects subscriptions.
     pub fn is_registering(&self) -> bool {
         self.observer.is_some()
+    }
+
+    /// Stop collecting leases after the first result, without skipping the
+    /// remaining descriptors or dropping already collected leases mid-scan.
+    pub fn stop_registering(&mut self) {
+        self.observer = None;
     }
 
     /// Requested delivery policy.

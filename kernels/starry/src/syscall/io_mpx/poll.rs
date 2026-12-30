@@ -74,7 +74,10 @@ fn do_poll(
             } else {
                 POLLNVAL as _
             };
-            count += isize::from(entry.revents != 0);
+            if entry.revents != 0 {
+                q.stop_registering();
+                count += 1;
+            }
         }
         count
     });

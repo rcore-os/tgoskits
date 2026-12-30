@@ -152,7 +152,7 @@ struct Shared {
     reader_armed: AtomicBool,
     wait_rx: Source,
     wait_tx: Source,
-    poll_usage: AtomicBool,
+    pseudo_edgetrigger: AtomicBool,
     open_wait: WaitQueue,
 }
 
@@ -196,22 +196,6 @@ impl PipeBuffer {
     }
 }
 
-enum PipeWriteWakePhase {
-    BeforeWait,
-    Final,
-}
-
-fn pipe_write_reader_wake_due(
-    was_empty: bool,
-    poll_usage: bool,
-    phase: PipeWriteWakePhase,
-) -> bool {
-    match phase {
-        PipeWriteWakePhase::BeforeWait => was_empty,
-        PipeWriteWakePhase::Final => was_empty || poll_usage,
-    }
-}
-
 impl Shared {
     fn new(state: PipeState, anonymous_inode: Option<AnonymousPipeInode>) -> Self {
         let readiness = state.readiness();
@@ -223,7 +207,7 @@ impl Shared {
             reader_armed: AtomicBool::new(false),
             wait_rx: Source::new(),
             wait_tx: Source::new(),
-            poll_usage: AtomicBool::new(false),
+            pseudo_edgetrigger: AtomicBool::new(false),
             open_wait: WaitQueue::new(),
         }
     }
@@ -601,12 +585,7 @@ impl Pipe {
     }
 
     fn wake_readers_before_write_wait(&self, was_empty: bool) {
-        let wake_readers = pipe_write_reader_wake_due(
-            was_empty,
-            self.shared.poll_usage.load(Ordering::Acquire),
-            PipeWriteWakePhase::BeforeWait,
-        );
-        if wake_readers {
+        if was_empty {
             #[cfg(feature = "qperf-metrics")]
             PIPE_WRITE_READER_WAKES_BEFORE_WAIT.fetch_add(1, Ordering::Relaxed);
             notify_pipe(&self.shared.wait_rx, READ_EVENTS, true, false);
@@ -615,12 +594,7 @@ impl Pipe {
 
     fn finish_write_wakes(&self, was_empty: bool, wake_next_writer: bool) {
         let readiness = self.shared.readiness();
-        let wake_readers = pipe_write_reader_wake_due(
-            was_empty,
-            self.shared.poll_usage.load(Ordering::Acquire),
-            PipeWriteWakePhase::Final,
-        );
-        if wake_readers {
+        if was_empty || self.shared.pseudo_edgetrigger.load(Ordering::Acquire) {
             #[cfg(feature = "qperf-metrics")]
             PIPE_WRITE_READER_WAKES_FINAL.fetch_add(1, Ordering::Relaxed);
             notify_pipe(&self.shared.wait_rx, READ_EVENTS, true, false);
@@ -1150,10 +1124,14 @@ impl FileLike for Pipe {
 
 impl Readiness for Pipe {
     fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
-        if q.is_registering() {
-            self.shared.poll_usage.store(true, Ordering::Release);
-        }
         if self.is_read() {
+            // Linux pipe_poll sets this sticky hint only for the read end,
+            // including a MOD that first requests ET without registering.
+            if q.edge_triggered() && !self.shared.pseudo_edgetrigger.load(Ordering::Relaxed) {
+                self.shared
+                    .pseudo_edgetrigger
+                    .store(true, Ordering::Release);
+            }
             q.watch(&self.shared.wait_rx, READ_EVENTS | IoEvents::HUP);
         }
         if self.is_write() {
@@ -1376,6 +1354,32 @@ pub(super) mod tests {
             future::block_on_user, new_test_user_thread, prepare_user_thread, yield_now,
         },
     };
+
+    #[axtest::axtest]
+    fn only_read_end_et_enables_per_write_wakes_including_mod() {
+        let (read, write) = Pipe::new();
+        let read = Arc::new(read);
+        let input: Arc<dyn FileLike> = read.clone();
+        let output: Arc<dyn FileLike> = Arc::new(write);
+        let epoll = Epoll::new();
+        let event = |events| EpollEvent {
+            events,
+            user_data: 1,
+        };
+        epoll
+            .add_file(1, &output, event(IoEvents::OUT), EpollFlags::EDGE_TRIGGER)
+            .unwrap();
+        epoll
+            .add_file(2, &input, event(IoEvents::IN), EpollFlags::empty())
+            .unwrap();
+        assert!(!read.shared.pseudo_edgetrigger.load(Ordering::Acquire));
+        epoll
+            .modify_file(2, &input, event(IoEvents::IN), EpollFlags::EDGE_TRIGGER)
+            .unwrap();
+        assert!(read.shared.pseudo_edgetrigger.load(Ordering::Acquire));
+        epoll.delete_file(2, &input).unwrap();
+        assert!(read.shared.pseudo_edgetrigger.load(Ordering::Acquire));
+    }
 
     #[axtest::axtest]
     fn exclusive_epoll_and_direct_reader_both_wake_in_either_order() {

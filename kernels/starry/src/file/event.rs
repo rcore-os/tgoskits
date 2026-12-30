@@ -41,7 +41,6 @@ impl EventFd {
     /// That saturated state reports POLLERR until userspace consumes it; the
     /// completion must not be discarded merely because userspace filled the
     /// counter. Call only from task/deferred context for poll fan-out.
-    #[cfg(feature = "graphics")]
     pub(crate) fn signal_kernel_saturating(&self, value: u64) {
         if value == 0 {
             return;
@@ -55,26 +54,6 @@ impl EventFd {
         let mut events = IoEvents::IN;
         events.set(IoEvents::ERR, previous.saturating_add(value) == u64::MAX);
         self.source.notify(events);
-    }
-
-    /// Adds to the counter from a kernel producer without user-task signal semantics.
-    ///
-    /// This path never waits for counter space. It is intended for completion
-    /// producers such as Linux AIO workers, which must not impersonate the
-    /// submitting user thread or inherit its interruption state.
-    pub(crate) fn signal_kernel(&self, value: u64) -> StarryResult<()> {
-        if value == u64::MAX {
-            return Err(crate::StarryError::InvalidInput);
-        }
-        if value != 0 {
-            self.count
-                .try_update(Ordering::Release, Ordering::Acquire, |count| {
-                    count.checked_add(value).filter(|&next| next != u64::MAX)
-                })
-                .map_err(|_| crate::StarryError::WouldBlock)?;
-            self.source.notify(IoEvents::IN);
-        }
-        Ok(())
     }
 }
 
@@ -139,7 +118,7 @@ impl FileLike for EventFd {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
-        if src.remaining() < size_of::<u64>() {
+        if src.remaining() != size_of::<u64>() {
             return Err(StarryError::InvalidInput);
         }
 
@@ -154,7 +133,16 @@ impl FileLike for EventFd {
         block_on_user(
             &task,
             poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                self.signal_kernel(value).map(|()| size_of::<u64>())
+                // Unlike kernel completions, userspace writes cannot reach
+                // the overflow sentinel. Even a successful zero write emits
+                // the EPOLLIN hint; delivery still rechecks the actual count.
+                self.count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        count.checked_add(value).filter(|&next| next != u64::MAX)
+                    })
+                    .map_err(|_| StarryError::WouldBlock)?;
+                self.source.notify(IoEvents::IN);
+                Ok(size_of::<u64>())
             }),
         )
         .into_result()?
