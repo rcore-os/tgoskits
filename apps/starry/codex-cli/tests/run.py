@@ -143,9 +143,10 @@ class InteractiveScenario(Scenario):
                 raise ValueError('first terminal prompt not received')
             return message('FixtureReplyOne')
         if self.step == 1:
-            if not any(item.get('role') == 'user' and
-                       'Codex fixture second turn' in json.dumps(item.get('content')) for item in items):
-                raise ValueError('second terminal prompt not received')
+            prompt = 'Codex fixture second turn KeepThisUnsentDraftIntactAcrossTheTerminalResize'
+            users = [item for item in items if item.get('role') == 'user']
+            if not users or users[-1].get('content') != [{'type': 'input_text', 'text': prompt}]:
+                raise ValueError('draft changed or missing after terminal resize')
             if not any(item.get('role') == 'assistant' and
                        'FixtureReplyOne' in json.dumps(item.get('content')) for item in items):
                 raise ValueError('first reply missing from second turn context')
