@@ -243,19 +243,24 @@ impl DirectMapTable {
     }
 }
 
+fn linear_delta(area: &MemoryArea<Backend>) -> Option<i128> {
+    match area.backend() {
+        Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. } => {
+            Some(*pa_to_va_delta)
+        }
+        _ => None,
+    }
+}
+
 /// Physical interval one linear area maps.
 ///
 /// Returns `None` for a backend that materializes its frames on demand, whose
 /// physical ranges are therefore not part of the area metadata.
 fn linear_physical_interval(area: &MemoryArea<Backend>) -> Option<(i128, i128)> {
-    let (Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. }) =
-        area.backend()
-    else {
-        return None;
-    };
+    let delta = linear_delta(area)?;
     Some((
-        area.start().as_usize() as i128 - *pa_to_va_delta,
-        area.end().as_usize() as i128 - *pa_to_va_delta,
+        area.start().as_usize() as i128 - delta,
+        area.end().as_usize() as i128 - delta,
     ))
 }
 
@@ -445,14 +450,10 @@ impl AddrSpace {
             .areas
             .find(start_vaddr)
             .ok_or(MmError::BadState("direct-map run is not mapped"))?;
-        match direct_area.backend() {
-            Backend::Linear { pa_to_va_delta } | Backend::BootLinear { pa_to_va_delta, .. }
-                if *pa_to_va_delta == delta as i128 => {}
-            _ => {
-                return Err(MmError::BadState(
-                    "direct-map run is not one kernel linear mapping",
-                ));
-            }
+        if linear_delta(direct_area) != Some(delta as i128) {
+            return Err(MmError::BadState(
+                "direct-map run is not one kernel linear mapping",
+            ));
         }
         if direct_area.end().as_usize() < end {
             return Err(MmError::BadState(
@@ -667,6 +668,26 @@ impl AddrSpace {
         self.areas.find_free_area(hint, size, limit, alignment)
     }
 
+    // Both linear backends populate the entire area. A first-page translation
+    // alone would miss a hole, another physical run or different cache flags.
+    fn covers_linear_mapping(
+        &self,
+        range: VirtAddrRange,
+        paddr: PhysAddr,
+        flags: MappingFlags,
+    ) -> bool {
+        let delta = range.start.as_usize() as i128 - paddr.as_usize() as i128;
+        let mut covered = range.start;
+        for area in self.areas.iter_overlapping(range) {
+            if area.start() > covered || area.flags() != flags || linear_delta(area) != Some(delta)
+            {
+                return false;
+            }
+            covered = area.end();
+        }
+        covered >= range.end
+    }
+
     /// Add a new linear mapping.
     ///
     /// See [`Backend`] for more details about the mapping backends.
@@ -698,11 +719,13 @@ impl AddrSpace {
         // the generic I/O mapper.
         self.reject_direct_map_conflict(start_vaddr, size, Some(start_paddr))?;
 
-        if unmap_overlap
-            && self
-                .areas
-                .overlaps(VirtAddrRange::from_start_size(start_vaddr, size))
-        {
+        let range = VirtAddrRange::from_start_size(start_vaddr, size);
+        if unmap_overlap && self.areas.overlaps(range) {
+            // A boot console may still be writing through this mapping, even
+            // from a diagnostic inside the replacement path itself.
+            if self.covers_linear_mapping(range, start_paddr, flags) {
+                return Ok(());
+            }
             // Complete invalidation before installing a replacement into the
             // same VA, so no CPU can use a stale translation after reuse.
             self.unmap(start_vaddr, size)?;
@@ -850,8 +873,9 @@ impl AddrSpace {
 
     /// Add or replace a linear mapping.
     ///
-    /// This is intended for idempotent kernel MMIO mappings where multiple
-    /// device-tree resources may describe overlapping syscon windows.
+    /// Keeps existing translations live when the entire range already has
+    /// the requested linear backing and attributes. Other overlaps are
+    /// invalidated before replacement.
     pub fn map_linear_overwrite(
         &mut self,
         start_vaddr: VirtAddr,
