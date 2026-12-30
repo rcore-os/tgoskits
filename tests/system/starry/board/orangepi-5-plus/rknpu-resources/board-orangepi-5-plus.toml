@@ -4,6 +4,9 @@ board_type = "OrangePi-5-Plus"
 timeout = 300
 fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^STARRY_RKNPU_RESOURCES_FAILED\b', '(?i)segmentation fault']
 
+[params]
+dma_mode = "translated"
+
 [[shell_check_steps]]
 shell_prefix = "root@starry:~#"
 shell_cmd = '''
@@ -21,7 +24,7 @@ while [ "$attempt" -le 30 ]; do
 done
 if [ "$ready" = 1 ] && chmod +x /tmp/starry-rknpu-resources /tmp/rknpu-submit-access &&
    /tmp/rknpu-submit-access; then
-  /tmp/starry-rknpu-resources translated || echo "${marker}_FAILED"
+  /tmp/starry-rknpu-resources ${caseParam:dma_mode} || echo "${marker}_FAILED"
 else
   echo "${marker}_FAILED"
 fi

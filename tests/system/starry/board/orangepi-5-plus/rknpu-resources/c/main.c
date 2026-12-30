@@ -166,6 +166,14 @@ static void check_cache_range(void)
     volatile uint8_t *bytes = (void *)syscall(SYS_mmap, NULL, PAGE_BYTES,
         PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset);
     require(bytes != MAP_FAILED, "cacheable mmap");
+    /*
+     * Positive pattern + edge preservation check across clean and invalidate.
+     * Note: CPU-only readback cannot independently prove PoC visibility to a
+     * non-coherent device observer; that visibility is exercised by the NPU
+     * submission path and deterministic host cache-model tests.
+     */
+    for (size_t i = 0; i < 128; ++i)
+        bytes[129 + i] = (uint8_t)(i ^ 0x5au);
     struct mem_sync sync = {.flags = 1, .obj_addr = gem.obj_addr, .offset = 129, .size = 128};
     require(syscall(SYS_ioctl, fd, MEM_SYNC, &sync) == 0, "clean subrange");
     bytes[128] = 0x73;
@@ -173,8 +181,14 @@ static void check_cache_range(void)
     bytes[1024] = 0x2c;
     sync.flags = 2;
     require(syscall(SYS_ioctl, fd, MEM_SYNC, &sync) == 0, "invalidate subrange");
+    for (size_t i = 0; i < 128; ++i) {
+        require(bytes[129 + i] == (uint8_t)(i ^ 0x5au),
+                "preserve pattern bytes inside subrange");
+    }
     require(bytes[128] == 0x73 && bytes[257] == 0xa9 && bytes[1024] == 0x2c,
             "preserve bytes outside subrange");
+    static const char cache_marker[] = "\nSTARRY_RKNPU_CACHE_PATTERN_OK\n";
+    syscall(SYS_write, STDOUT_FILENO, cache_marker, sizeof(cache_marker) - 1);
     sync.obj_addr += 64;
     sync.offset = 65;
     sync.size = PAGE_BYTES - 129;
