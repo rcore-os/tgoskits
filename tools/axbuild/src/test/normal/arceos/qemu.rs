@@ -45,6 +45,17 @@ pub(crate) fn resolve_qemu_case(
             );
         }
     }
+    crate::build::apply_default_smp_features(
+        &mut cargo,
+        target,
+        arceos.app.workspace_context().metadata(),
+    )?;
+    crate::build::validate_final_cargo_atomic_smp(
+        target,
+        &request.config.common,
+        arceos.app.workspace_context().metadata(),
+        &cargo,
+    )?;
     cargo.env.extend(selection_env);
     let builds = guest_build::resolve_arceos_qemu(
         &arceos.app,
@@ -102,6 +113,7 @@ pub(crate) async fn prepare_resolved_qemu_cases(
             &request.target,
             &request.config.common,
             arceos.app.workspace_context().metadata(),
+            &cargo,
             request.smp,
             qemu_test::smp_from_qemu_arg(&qemu),
         )?;
@@ -286,6 +298,140 @@ mod tests {
             feature: Some("task-ipi".to_string()),
             features: vec!["task-ipi".to_string()],
         }
+    }
+
+    fn inline_config_rustflags(cargo: &Cargo) -> Vec<String> {
+        fn collect(value: &toml::Value, flags: &mut Vec<String>) {
+            match value {
+                toml::Value::Table(table) => {
+                    for (key, value) in table {
+                        if key == "rustflags" {
+                            match value {
+                                toml::Value::Array(values) => flags.extend(
+                                    values
+                                        .iter()
+                                        .filter_map(|value| value.as_str().map(str::to_owned)),
+                                ),
+                                toml::Value::String(value) => {
+                                    flags.extend(value.split_whitespace().map(str::to_owned))
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            collect(value, flags);
+                        }
+                    }
+                }
+                toml::Value::Array(values) => {
+                    for value in values {
+                        collect(value, flags);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut flags = Vec::new();
+        let mut index = 0;
+        while index < cargo.args.len() {
+            let value = if cargo.args[index] == "--config" {
+                index += 1;
+                cargo.args.get(index).map(String::as_str)
+            } else {
+                cargo.args[index].strip_prefix("--config=")
+            };
+            if let Some(value) = value
+                && let Ok(config) = toml::from_str::<toml::Value>(value)
+            {
+                collect(&config, &mut flags);
+            }
+            index += 1;
+        }
+        flags
+    }
+
+    fn cfg_values<'a>(flags: &'a [String], prefix: &str) -> Vec<&'a str> {
+        flags
+            .windows(2)
+            .filter(|pair| pair[0] == "--cfg")
+            .map(|pair| pair[1].as_str())
+            .filter(|flag| flag.starts_with(prefix))
+            .collect()
+    }
+
+    #[test]
+    fn riscv32_general_suite_final_image_avoids_smp_and_keeps_atomic_cfgs() {
+        let arceos = ArceOS::new().unwrap();
+        let root = rust_test_suite_root();
+        let catalog = super::super::rust_suite::load_catalog(&root).unwrap();
+        let cases = super::super::discovery::discover_rust_qemu_cases(
+            &arceos,
+            "riscv32",
+            "riscv32imac-unknown-none-elf",
+            Some("general"),
+            false,
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(cases.len(), 1);
+        let case = cases.into_iter().next().unwrap();
+        assert!(
+            case.features
+                .iter()
+                .any(|feature| feature == "sv32-physaddr"),
+            "{:?}",
+            case.features
+        );
+        let resolved =
+            resolve_qemu_case(&arceos, "riscv32imac-unknown-none-elf", case, []).unwrap();
+        assert_eq!(resolved.cargo.package, ARCEOS_RUST_TEST_PACKAGE);
+        assert!(
+            resolved
+                .cargo
+                .features
+                .iter()
+                .any(|feature| feature == "atomic64"),
+            "{:?}",
+            resolved.cargo.features
+        );
+        assert!(
+            resolved
+                .cargo
+                .features
+                .iter()
+                .all(|feature| feature.rsplit('/').next() != Some("smp")),
+            "{:?}",
+            resolved.cargo.features
+        );
+        crate::build::validate_final_cargo_atomic_smp(
+            &resolved.request.target,
+            &resolved.request.config.common,
+            arceos.app.workspace_context().metadata(),
+            &resolved.cargo,
+        )
+        .unwrap();
+
+        let flags = inline_config_rustflags(&resolved.cargo);
+        assert_eq!(
+            cfg_values(&flags, "ax_riscv_privilege="),
+            ["ax_riscv_privilege=\"s\""]
+        );
+        assert_eq!(
+            cfg_values(&flags, "ax_atomic_mode="),
+            ["ax_atomic_mode=\"arceos_rv32_musl_s_single\""]
+        );
+
+        let mut smp = resolved.cargo.clone();
+        smp.features.push("smp".into());
+        let error = crate::build::validate_final_cargo_atomic_smp(
+            &resolved.request.target,
+            &resolved.request.config.common,
+            arceos.app.workspace_context().metadata(),
+            &smp,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("SMP"), "{error}");
     }
 
     fn write_test_qemu_config(root: &Path, rootfs_write_policy: Option<&str>) -> PathBuf {

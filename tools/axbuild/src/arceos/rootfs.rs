@@ -201,6 +201,7 @@ pub(super) async fn qemu_with_explicit_rootfs(
         &request.target,
         &request.config.common,
         arceos.app.workspace_context().metadata(),
+        &cargo,
         request.smp,
         qemu_test::smp_from_qemu_arg(&qemu),
     )?;

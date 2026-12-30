@@ -9,7 +9,8 @@ board-cpu-tests = ["task-runtime", "dep:cpu-tests"]
 default = []
 # Every kernel test reaches ax-std through this feature, so it owns the ArceOS
 # baseline instead of relying on axbuild to add it for the selected test case.
-ax-std = ["dep:arceos", "dep:ax-runtime", "dep:axplat-dyn", "dep:ax-cpu", "dep:ax-driver", "dep:ax-percpu", "dep:ax-plat", "dep:ax-time", "dep:ax-std", "ax-std/arceos"]
+ax-std = ["dep:arceos", "dep:ax-runtime", "dep:axplat-dyn", "dep:ax-cpu", "dep:ax-driver", "dep:ax-percpu", "dep:ax-plat", "dep:ax-time", "dep:ax-std", "ax-std/paging", "ax-std/std-compat"]
+smp = ["arceos/smp", "axplat-dyn/smp", "ax-std/smp"]
 efi = ["ax-std", "ax-std/efi", "axplat-dyn/efi"]
 memtest = ["ax-std", "ax-std/alloc"]
 mem-smp = ["ax-std", "ax-std/alloc"]
@@ -128,8 +129,8 @@ lockdep-detect = [
 
 [dependencies]
 ax-net = {workspace = true, optional = true}
-arceos = { workspace = true, optional = true, features = ["std-compat", "smp"] }
-axplat-dyn = { workspace = true, optional = true, features = ["tls", "smp", "fp-simd"] }
+arceos = { workspace = true, optional = true, features = ["std-compat"] }
+axplat-dyn = { workspace = true, optional = true, default-features = false, features = ["tls", "fp-simd"] }
 ax-percpu = { workspace = true, optional = true }
 ax-plat = { workspace = true, optional = true }
 ax-time = { workspace = true, optional = true }

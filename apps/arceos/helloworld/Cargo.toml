@@ -8,7 +8,7 @@ publish = false
 [features]
 default = ["arceos"]
 debugcon-smoke = ["arceos", "dep:some-serial"]
-arceos = ["dep:ax-std", "ax-std/arceos"]
+arceos = ["dep:ax-std", "ax-std/paging", "ax-std/std-compat"]
 boot-splash = ["arceos", "ax-std/boot-splash", "ax-std/display", "ax-std/virtio-gpu"]
 loong-efi-cmdline-smoke = ["cmdline-smoke", "axplat-dyn/efi", "dep:someboot"]
 loong-efi-initramfs-smoke = ["loong-efi-cmdline-smoke", "initramfs-smoke"]
@@ -25,7 +25,7 @@ ax-cpu = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }
 ax-std = { workspace = true, optional = true, features = ["default"] }
 ax-plat = { workspace = true, optional = true }
-axplat-dyn = { workspace = true, optional = true, features = ["smp"] }
+axplat-dyn = { workspace = true, optional = true, default-features = false }
 ax-fs-ng = { workspace = true, optional = true }
 
 someboot = { workspace = true, optional = true, features = ["boot-resources"] }

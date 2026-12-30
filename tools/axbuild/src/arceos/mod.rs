@@ -452,6 +452,7 @@ impl ArceOS {
             &request.target,
             &request.config.common,
             self.app.workspace_context().metadata(),
+            &cargo,
             request.smp,
             crate::execution::qemu::smp_from_qemu_arg(&qemu),
         )?;
@@ -573,6 +574,7 @@ impl ArceOS {
             &request.target,
             &request.config.common,
             self.app.workspace_context().metadata(),
+            &cargo,
             request.smp,
             crate::execution::qemu::smp_from_qemu_arg(&qemu),
         )?;

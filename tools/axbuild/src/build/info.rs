@@ -49,9 +49,10 @@ enum FeatureResolutionEvent {
 
 fn dependency_for<'a>(package: &'a Package, name: &str) -> Option<&'a cargo_metadata::Dependency> {
     package.dependencies.iter().find(|dependency| {
-        dependency.name == name
-            || dependency.rename.as_deref() == Some(name)
-            || (name == "axlibc" && dependency.name == "ax-libc")
+        dependency.kind == cargo_metadata::DependencyKind::Normal
+            && (dependency.name == name
+                || dependency.rename.as_deref() == Some(name)
+                || (name == "axlibc" && dependency.name == "ax-libc"))
     })
 }
 
@@ -105,11 +106,10 @@ fn feature_resolution_reaches(
                             feature: "default".to_string(),
                         });
                     }
-                    for dependency in package_info
-                        .dependencies
-                        .iter()
-                        .filter(|dependency| !dependency.optional)
-                    {
+                    for dependency in package_info.dependencies.iter().filter(|dependency| {
+                        dependency.kind == cargo_metadata::DependencyKind::Normal
+                            && !dependency.optional
+                    }) {
                         events.push_back(FeatureResolutionEvent::EnableDependency {
                             owner: package.clone(),
                             dependency: dependency.name.clone(),
@@ -1188,7 +1188,14 @@ fn select_atomic_mode(
             }
         }
     }
-    validate_single_hart_atomic(config, package, metadata, target, include_default_features)?;
+    validate_single_hart_atomic(
+        config,
+        package,
+        metadata,
+        target,
+        &config.features,
+        include_default_features,
+    )?;
     let privilege = required_riscv_privilege(config, target)?;
     let Some(atomic_mode) = mapped_atomic_mode(privilege, scope) else {
         bail!(
@@ -1228,6 +1235,7 @@ fn validate_single_hart_atomic(
     package: &str,
     metadata: &Metadata,
     target: &str,
+    features: &[String],
     include_default_features: bool,
 ) -> anyhow::Result<()> {
     match config.max_cpu_num {
@@ -1241,14 +1249,29 @@ fn validate_single_hart_atomic(
              instead of relying on a default single-hart configuration"
         ),
     }
-    let requests_smp = config
-        .features
+    reject_image_smp_features(
+        target,
+        package,
+        metadata,
+        features,
+        include_default_features,
+    )
+}
+
+fn reject_image_smp_features(
+    target: &str,
+    package: &str,
+    metadata: &Metadata,
+    features: &[String],
+    include_default_features: bool,
+) -> anyhow::Result<()> {
+    let requests_smp = features
         .iter()
         .any(|feature| feature.rsplit('/').next() == Some("smp"))
         || package_enables_feature(
             package,
             metadata,
-            &config.features,
+            features,
             include_default_features,
             "ax-task",
             "smp",
@@ -1260,6 +1283,61 @@ fn validate_single_hart_atomic(
         );
     }
     Ok(())
+}
+
+fn target_uses_single_hart_atomic(metadata: &Metadata, target: &str) -> anyhow::Result<bool> {
+    let capabilities = target_atomic_capabilities(metadata, target)?;
+    Ok(capabilities.is_riscv32() && capabilities.is_bare() && !capabilities.has_native_atomic_64())
+}
+
+fn cargo_includes_default_features(cargo: &Cargo) -> bool {
+    !cargo
+        .args
+        .iter()
+        .any(|argument| argument == "--no-default-features")
+}
+
+/// Applies the target's historical SMP feature defaults to the selected image.
+///
+/// Single-hart RV32 atomic images must not enable SMP. Other targets keep the
+/// platform and scheduler features that their manifests previously forced.
+pub(crate) fn apply_default_smp_features(
+    cargo: &mut Cargo,
+    target: &str,
+    metadata: &Metadata,
+) -> anyhow::Result<()> {
+    if target_uses_single_hart_atomic(metadata, target)? {
+        return Ok(());
+    }
+    let package = workspace_package(metadata, &cargo.package)?;
+    if package.features.contains_key("smp")
+        && !cargo.features.iter().any(|feature| feature == "smp")
+    {
+        cargo.features.push("smp".to_string());
+        cargo.features.sort();
+    }
+    Ok(())
+}
+
+/// Revalidates the single-hart atomic/SMP contract against the final Cargo
+/// package and feature graph, after platform and test feature selection.
+pub(crate) fn validate_final_cargo_atomic_smp(
+    target: &str,
+    config: &CommonConfig,
+    metadata: &Metadata,
+    cargo: &Cargo,
+) -> anyhow::Result<()> {
+    if !target_uses_single_hart_atomic(metadata, target)? {
+        return Ok(());
+    }
+    validate_single_hart_atomic(
+        config,
+        &cargo.package,
+        metadata,
+        target,
+        &cargo.features,
+        cargo_includes_default_features(cargo),
+    )
 }
 
 fn required_riscv_privilege(config: &CommonConfig, target: &str) -> anyhow::Result<RiscvPrivilege> {
@@ -1435,6 +1513,7 @@ pub(crate) fn validate_qemu_atomic_smp(
     target: &str,
     config: &CommonConfig,
     metadata: &Metadata,
+    cargo: &Cargo,
     cli_smp: Option<usize>,
     qemu_smp: Option<usize>,
 ) -> anyhow::Result<()> {
@@ -1480,7 +1559,13 @@ pub(crate) fn validate_qemu_atomic_smp(
              `{target}`; use -smp 1"
         );
     }
-    Ok(())
+    reject_image_smp_features(
+        target,
+        &cargo.package,
+        metadata,
+        &cargo.features,
+        cargo_includes_default_features(cargo),
+    )
 }
 
 fn reject_freestanding_std_compat(config: &CommonConfig) -> anyhow::Result<()> {

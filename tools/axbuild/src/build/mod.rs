@@ -45,11 +45,12 @@ pub(crate) use future_incompat::{
 };
 pub(crate) use info::{
     ARCEOS_LINKER_SCRIPT, BareKernelLinkMode, StdBuildInput, append_cargo_rustflags,
-    append_cargo_rustflags_with_files, env_truthy, into_prepared_no_std_cargo_config_with_metadata,
+    append_cargo_rustflags_with_files, apply_default_smp_features, env_truthy,
+    into_prepared_no_std_cargo_config_with_metadata,
     into_prepared_no_std_cargo_config_with_metadata_and_defaults,
     into_prepared_std_cargo_config_with_metadata, package_enables_mmu, resolve_c_app_features,
     resolve_std_cargo_config, resolved_std_build_features, validate_feature, validate_features,
-    validate_qemu_atomic_smp,
+    validate_final_cargo_atomic_smp, validate_qemu_atomic_smp,
 };
 use info::{PIE_TARGET_DIR, STD_TARGET_DIR, TARGET_JSON_ROOT};
 #[cfg(test)]

@@ -34,6 +34,13 @@ pub(crate) fn resolve_cargo_config(
 ) -> anyhow::Result<(Cargo, build::BuildFiles)> {
     let (mut cargo, files) = resolve_cargo_config_with_defaults(request, workspace, true)?;
     select_platform_application(&mut cargo, workspace.metadata());
+    build::apply_default_smp_features(&mut cargo, &request.target, workspace.metadata())?;
+    build::validate_final_cargo_atomic_smp(
+        &request.target,
+        &request.config.common,
+        workspace.metadata(),
+        &cargo,
+    )?;
     Ok((cargo, files))
 }
 

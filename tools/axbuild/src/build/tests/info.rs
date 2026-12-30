@@ -63,6 +63,15 @@ fn inline_target_rustflags(cargo: &Cargo) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn qemu_image() -> Cargo {
+    Cargo {
+        package: "arceos-test-suit".into(),
+        features: Vec::new(),
+        args: vec!["--no-default-features".into()],
+        ..Cargo::default()
+    }
+}
+
 #[test]
 fn build_config_rustflags_extend_std_and_no_std_defaults() {
     let metadata = repo_metadata();
@@ -491,7 +500,7 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
             CommonConfig {
                 max_cpu_num: Some(1),
                 riscv_privilege: Some(RiscvPrivilege::Supervisor),
-                features: vec!["arceos".into()],
+                features: vec!["ax-std/smp".into()],
                 ..CommonConfig::default()
             },
             "arceos-helloworld",
@@ -502,6 +511,7 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
             CommonConfig {
                 max_cpu_num: Some(1),
                 riscv_privilege: Some(RiscvPrivilege::Supervisor),
+                features: vec!["ax-std/smp".into()],
                 ..CommonConfig::default()
             },
             "arceos-helloworld",
@@ -608,7 +618,7 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
             CommonConfig {
                 max_cpu_num: Some(1),
                 riscv_privilege: Some(RiscvPrivilege::Supervisor),
-                features: vec!["arceos".into()],
+                features: vec!["ax-std/smp".into()],
                 ..CommonConfig::default()
             },
             "arceos-helloworld",
@@ -619,6 +629,7 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
             CommonConfig {
                 max_cpu_num: Some(1),
                 riscv_privilege: Some(RiscvPrivilege::Supervisor),
+                features: vec!["ax-std/smp".into()],
                 ..CommonConfig::default()
             },
             "arceos-helloworld",
@@ -843,11 +854,20 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         riscv_privilege: Some(RiscvPrivilege::Supervisor),
         ..CommonConfig::default()
     };
-    validate_qemu_atomic_smp("riscv32imac-unknown-none-elf", &base, &metadata, None, None).unwrap();
     validate_qemu_atomic_smp(
         "riscv32imac-unknown-none-elf",
         &base,
         &metadata,
+        &qemu_image(),
+        None,
+        None,
+    )
+    .unwrap();
+    validate_qemu_atomic_smp(
+        "riscv32imac-unknown-none-elf",
+        &base,
+        &metadata,
+        &qemu_image(),
         None,
         Some(1),
     )
@@ -856,6 +876,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         "riscv32imac-unknown-none-elf",
         &base,
         &metadata,
+        &qemu_image(),
         None,
         Some(2),
     )
@@ -867,6 +888,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         "riscv32imac-unknown-none-elf",
         &base,
         &metadata,
+        &qemu_image(),
         Some(1),
         Some(2),
     )
@@ -875,6 +897,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         "riscv32imac-unknown-none-elf",
         &base,
         &metadata,
+        &qemu_image(),
         Some(2),
         None,
     )
@@ -890,6 +913,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         "riscv32imac-unknown-none-elf",
         &hard_limit,
         &metadata,
+        &qemu_image(),
         None,
         None,
     )
@@ -900,6 +924,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         "riscv32imac-unknown-none-elf",
         &hard_limit,
         &metadata,
+        &qemu_image(),
         Some(1),
         None,
     )
@@ -914,6 +939,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         "riscv32imac-unknown-none-elf",
         &missing,
         &metadata,
+        &qemu_image(),
         None,
         None,
     )
@@ -929,6 +955,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         "riscv32imac-unknown-none-elf",
         &machine,
         &metadata,
+        &qemu_image(),
         None,
         Some(1),
     )
@@ -943,6 +970,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         "riscv32imac-unknown-none-elf",
         &no_privilege,
         &metadata,
+        &qemu_image(),
         None,
         Some(1),
     )
@@ -956,6 +984,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
             ..CommonConfig::default()
         },
         &metadata,
+        &qemu_image(),
         Some(4),
         Some(4),
     )
@@ -963,10 +992,120 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
 }
 
 #[test]
+fn final_image_validation_rejects_smp_from_selected_package_features() {
+    let metadata = repo_metadata();
+    let config = CommonConfig {
+        max_cpu_num: Some(1),
+        riscv_privilege: Some(RiscvPrivilege::Supervisor),
+        ..CommonConfig::default()
+    };
+    let mut wrapper = Cargo {
+        package: "axplat-dyn-arceos".into(),
+        features: vec!["app-arceos-helloworld".into()],
+        args: vec!["--no-default-features".into()],
+        ..Cargo::default()
+    };
+    validate_final_cargo_atomic_smp("riscv32imac-unknown-none-elf", &config, &metadata, &wrapper)
+        .unwrap();
+
+    // The selected platform graph itself must not reach ax-task/smp.
+    wrapper.features.push("smp".into());
+    let error = validate_final_cargo_atomic_smp(
+        "riscv32imac-unknown-none-elf",
+        &config,
+        &metadata,
+        &wrapper,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("SMP"), "{error}");
+
+    // Default features count when the Cargo invocation does not disable them.
+    let default_wrapper = Cargo {
+        package: "axplat-dyn-arceos".into(),
+        features: vec!["app-arceos-helloworld".into()],
+        ..Cargo::default()
+    };
+    let error = validate_final_cargo_atomic_smp(
+        "riscv32imac-unknown-none-elf",
+        &config,
+        &metadata,
+        &default_wrapper,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("SMP"), "{error}");
+
+    let mut suite = qemu_image();
+    suite.features.push("atomic64".into());
+    validate_final_cargo_atomic_smp("riscv32imac-unknown-none-elf", &config, &metadata, &suite)
+        .unwrap();
+
+    // A suite case feature (or its dependency graph) enabling SMP is rejected.
+    suite.features.push("axplat-dyn/smp".into());
+    let error =
+        validate_final_cargo_atomic_smp("riscv32imac-unknown-none-elf", &config, &metadata, &suite)
+            .unwrap_err()
+            .to_string();
+    assert!(error.contains("SMP"), "{error}");
+
+    // 64-bit targets keep their existing SMP-capable configuration.
+    let mut riscv64 = qemu_image();
+    riscv64.features.push("smp".into());
+    validate_final_cargo_atomic_smp("riscv64gc-unknown-none-elf", &config, &metadata, &riscv64)
+        .unwrap();
+}
+
+#[test]
+fn qemu_runtime_rejects_final_image_smp_features() {
+    let metadata = repo_metadata();
+    let config = CommonConfig {
+        max_cpu_num: Some(1),
+        riscv_privilege: Some(RiscvPrivilege::Supervisor),
+        ..CommonConfig::default()
+    };
+    let mut cargo = qemu_image();
+    cargo.features.push("smp".into());
+    let error = super::validate_qemu_atomic_smp(
+        "riscv32imac-unknown-none-elf",
+        &config,
+        &metadata,
+        &cargo,
+        Some(1),
+        Some(1),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("SMP"), "{error}");
+}
+
+#[test]
 fn explicit_smp_feature_forwarding_reaches_scheduler() {
     let metadata = repo_metadata();
     assert!(
         package_enables_feature(
+            "axplat-dyn-arceos",
+            &metadata,
+            &["app-arceos-helloworld".into(), "smp".into()],
+            false,
+            "ax-task",
+            "smp",
+        )
+        .unwrap()
+    );
+    assert!(
+        !package_enables_feature(
+            "axplat-dyn-arceos",
+            &metadata,
+            &["app-arceos-helloworld".into()],
+            false,
+            "ax-task",
+            "smp",
+        )
+        .unwrap()
+    );
+    assert!(
+        !package_enables_feature(
             "arceos-helloworld",
             &metadata,
             &["arceos".into()],
@@ -975,10 +1114,6 @@ fn explicit_smp_feature_forwarding_reaches_scheduler() {
             "smp",
         )
         .unwrap()
-    );
-    assert!(
-        !package_enables_feature("arceos-helloworld", &metadata, &[], false, "ax-task", "smp",)
-            .unwrap()
     );
 }
 
