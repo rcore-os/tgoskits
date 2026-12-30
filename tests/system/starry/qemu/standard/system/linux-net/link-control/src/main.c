@@ -508,7 +508,7 @@ int main(void)
     check_arp(0);
     arp_exchange(nl, tap);
     check_arp(1);
-    check_routes(nl, index_tap, peer_ip);
+    check_routes(nl, tap, index_tap, peer_ip);
     int event = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
     CHECK(event >= 0);
     int channel[2];

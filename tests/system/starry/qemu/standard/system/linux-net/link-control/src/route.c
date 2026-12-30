@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "control.h"
+#include <time.h>
 #include "../../include/cmsg_next.h"
 
 struct response {
@@ -263,7 +264,8 @@ static void route_get(int fd, int index, int family, const char *destination,
     CHECK(!len && seen == (gateway ? 15 : 7));
 }
 
-static void ipv6_change(int fd, int index, int type, const struct in6_addr *ip, int error)
+static void ipv6_request(int fd, int index, int type, const struct in6_addr *ip,
+                         int error, int probe)
 {
     struct {
         struct nlmsghdr h;
@@ -272,6 +274,8 @@ static void ipv6_change(int fd, int index, int type, const struct in6_addr *ip, 
                 struct ifaddrmsg msg;
                 struct rtattr attr;
                 struct in6_addr ip;
+                struct rtattr extended;
+                uint32_t flags;
             } addr;
             struct {
                 struct rtmsg msg;
@@ -287,9 +291,14 @@ static void ipv6_change(int fd, int index, int type, const struct in6_addr *ip, 
     if (type == RTM_NEWADDR || type == RTM_DELADDR) {
         q.h.nlmsg_len = NLMSG_LENGTH(sizeof(q.u.addr));
         q.u.addr.msg = (struct ifaddrmsg){.ifa_family = AF_INET6, .ifa_prefixlen = 64,
+                                         .ifa_flags = type == RTM_NEWADDR ? IFA_F_NODAD : 0,
                                          .ifa_index = index};
         q.u.addr.attr = (struct rtattr){.rta_type = IFA_ADDRESS, .rta_len = RTA_LENGTH(16)};
         q.u.addr.ip = *ip;
+        if (probe)
+            q.u.addr.extended = (struct rtattr){.rta_type = IFA_FLAGS, .rta_len = RTA_LENGTH(4)};
+        else
+            q.h.nlmsg_len -= RTA_SPACE(4);
     } else {
         q.h.nlmsg_len = NLMSG_LENGTH(sizeof(q.u.route));
         q.u.route.msg = (struct rtmsg){.rtm_family = AF_INET6, .rtm_dst_len = 64,
@@ -307,7 +316,13 @@ static void ipv6_change(int fd, int index, int type, const struct in6_addr *ip, 
     CHECK(ack.h.nlmsg_type == NLMSG_ERROR && ack.h.nlmsg_seq == 82 && ack.error.error == -error);
 }
 
-static void ipv6_dump(int fd, int index, int type, const struct in6_addr *ip, int expected, int priority)
+static void ipv6_change(int fd, int index, int type, const struct in6_addr *ip, int error)
+{
+    ipv6_request(fd, index, type, ip, error, 0);
+}
+
+static unsigned ipv6_dump(int fd, int index, int type, const struct in6_addr *ip,
+                          int expected, int priority)
 {
     struct { struct nlmsghdr h; uint8_t family; } q = {
         .h = {.nlmsg_len = NLMSG_LENGTH(1), .nlmsg_type = type, .nlmsg_seq = 83,
@@ -315,6 +330,7 @@ static void ipv6_dump(int fd, int index, int type, const struct in6_addr *ip, in
     };
     CHECK(write(fd, &q, q.h.nlmsg_len) == q.h.nlmsg_len);
     int matches = 0;
+    unsigned flags = 0;
     for (;;) {
         _Alignas(struct nlmsghdr) char data[16384];
         readable(fd);
@@ -325,21 +341,31 @@ static void ipv6_dump(int fd, int index, int type, const struct in6_addr *ip, in
             CHECK(h->nlmsg_seq == 83 && NLMSG_ALIGN(h->nlmsg_len) <= left);
             if (h->nlmsg_type == NLMSG_DONE) {
                 CHECK(matches == expected && NLMSG_ALIGN(h->nlmsg_len) == left);
-                return;
+                return flags;
             }
             if (type == RTM_GETADDR) {
                 CHECK(h->nlmsg_type == RTM_NEWADDR && h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifaddrmsg)));
                 struct ifaddrmsg *a = NLMSG_DATA(h);
                 CHECK(a->ifa_family == AF_INET6);
-                int len = IFA_PAYLOAD(h);
+                int len = IFA_PAYLOAD(h), matched = 0;
+                uint32_t extended = UINT32_MAX;
                 for (struct rtattr *p = IFA_RTA(a); RTA_OK(p, len); p = RTA_NEXT(p, len)) {
+                    if (p->rta_type == IFA_FLAGS) {
+                        CHECK(RTA_PAYLOAD(p) == sizeof(extended));
+                        memcpy(&extended, RTA_DATA(p), sizeof(extended));
+                    }
                     if (p->rta_type != IFA_ADDRESS) continue;
                     CHECK(RTA_PAYLOAD(p) == 16);
                     if (memcmp(ip, RTA_DATA(p), 16)) continue;
                     CHECK(a->ifa_index == (unsigned)index && a->ifa_prefixlen == 64);
+                    matched = 1;
                     ++matches;
                 }
                 CHECK(!len);
+                if (matched) {
+                    CHECK(extended != UINT32_MAX && a->ifa_flags == (extended & 255));
+                    flags = extended;
+                }
             } else {
                 CHECK(h->nlmsg_type == RTM_NEWROUTE && h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg)));
                 struct rtmsg *r = NLMSG_DATA(h);
@@ -365,6 +391,79 @@ static void ipv6_dump(int fd, int index, int type, const struct in6_addr *ip, in
     }
 }
 
+static long long now_ms(void)
+{
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* A second node probing the same address uses its own MAC and no nonce. */
+static void observe_solicitation(int tap, const struct in6_addr *ip, int conflict)
+{
+    long long deadline = now_ms() + 5000;
+    struct pollfd p = {.fd = tap, .events = POLLIN};
+    for (;;) {
+        uint8_t packet[2048];
+        int left = deadline - now_ms();
+        CHECK(left > 0 && poll(&p, 1, left) == 1 && (p.revents & POLLIN));
+        ssize_t count = read(tap, packet, sizeof(packet));
+        CHECK(count > 0);
+        if (count < 78 || packet[12] != 0x86 || packet[13] != 0xdd || packet[20] != IPPROTO_ICMPV6 ||
+            packet[54] != 135 || memcmp(packet + 62, ip, 16))
+            continue;
+        CHECK(packet[21] == 255 && !memcmp(packet + 22, &in6addr_any, 16));
+        struct in6_addr solicited;
+        CHECK(inet_pton(AF_INET6, "ff02::1:ff00:0", &solicited) == 1);
+        memcpy(solicited.s6_addr + 13, ip->s6_addr + 13, 3);
+        CHECK(!memcmp(packet + 38, &solicited, 16));
+        if (conflict) {
+            const uint8_t other[6] = {2, 0x73, 0x67, 0x73, 0x44, 0x77};
+            memcpy(packet + 6, other, sizeof(other));
+            packet[18] = 0;
+            packet[19] = 24;
+            packet[56] = packet[57] = 0;
+            uint32_t sum = 24 + IPPROTO_ICMPV6;
+            for (int i = 22; i < 78; i += 2)
+                sum += (packet[i] << 8) | packet[i + 1];
+            while (sum >> 16)
+                sum = (sum & 0xffff) + (sum >> 16);
+            packet[56] = (~sum >> 8) & 0xff;
+            packet[57] = ~sum & 0xff;
+            CHECK(write(tap, packet, 78) == 78);
+        }
+        return;
+    }
+}
+
+static void check_dad(int fd, int tap, int index, int conflict)
+{
+    struct sockaddr_in6 addr = {.sin6_family = AF_INET6};
+    struct in6_addr *ip = &addr.sin6_addr;
+    CHECK(inet_pton(AF_INET6, conflict ? "fd73:6773:2::16" : "fd73:6773:2::15", ip) == 1);
+    /* IFA_FLAGS overrides the legacy NODAD bit in ifaddrmsg. */
+    ipv6_request(fd, index, RTM_NEWADDR, ip, 0, 1);
+    unsigned pending = IFA_F_PERMANENT | IFA_F_TENTATIVE;
+    CHECK(ipv6_dump(fd, index, RTM_GETADDR, ip, 1, 0) == pending);
+    int sock = socket(AF_INET6, SOCK_DGRAM, 0);
+    CHECK(sock >= 0 && bind(sock, (void *)&addr, sizeof(addr)) == -1 && errno == EADDRNOTAVAIL);
+    observe_solicitation(tap, ip, conflict);
+    unsigned expected = conflict ? pending | IFA_F_DADFAILED : IFA_F_PERMANENT;
+    long long deadline = now_ms() + 5000;
+    for (;;) {
+        unsigned flags = ipv6_dump(fd, index, RTM_GETADDR, ip, 1, 0);
+        if (flags == expected) break;
+        CHECK(flags == pending && now_ms() < deadline);
+        CHECK(poll(NULL, 0, 20) == 0);
+    }
+    int result = bind(sock, (void *)&addr, sizeof(addr));
+    CHECK(conflict ? (result == -1 && errno == EADDRNOTAVAIL) : result == 0);
+    CHECK(close(sock) == 0);
+    ipv6_change(fd, index, RTM_DELADDR, ip, 0);
+    ipv6_dump(fd, index, RTM_GETADDR, ip, 0, 0);
+    printf("link-control IPv6 DAD %s PASS\n", conflict ? "duplicate" : "ready");
+}
+
 static void check_ipv6(int fd, int index)
 {
     struct in6_addr local, dst, connected;
@@ -372,7 +471,7 @@ static void check_ipv6(int fd, int index)
     CHECK(inet_pton(AF_INET6, "fd73:6773::15", &local) == 1);
     CHECK(inet_pton(AF_INET6, "fd73:6773:1::", &dst) == 1);
     ipv6_change(fd, index, RTM_NEWADDR, &local, 0);
-    ipv6_dump(fd, index, RTM_GETADDR, &local, 1, 0);
+    CHECK(ipv6_dump(fd, index, RTM_GETADDR, &local, 1, 0) == (IFA_F_PERMANENT | IFA_F_NODAD));
     ipv6_dump(fd, index, RTM_GETROUTE, &connected, 1, 0);
     route_get(fd, index, AF_INET6, "fd73:6773::16", "fd73:6773::15", NULL);
     ipv6_change(fd, index, RTM_NEWROUTE, &dst, 0);
@@ -386,7 +485,7 @@ static void check_ipv6(int fd, int index)
     ipv6_change(fd, index, RTM_DELADDR, &local, EADDRNOTAVAIL);
 }
 
-void check_routes(int fd, int index, const uint8_t *gateway)
+void check_routes(int fd, int tap, int index, const uint8_t *gateway)
 {
     struct nlmsghdr short_frame = {.nlmsg_type = RTM_GETROUTE, .nlmsg_len = NLMSG_LENGTH(1),
                                     .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP};
@@ -403,4 +502,6 @@ void check_routes(int fd, int index, const uint8_t *gateway)
     route_change(fd, index, gateway, RTM_DELROUTE);
     routes(fd, index, gateway, sizeof(struct rtmsg), 0, 0);
     check_ipv6(fd, index);
+    check_dad(fd, tap, index, 0);
+    check_dad(fd, tap, index, 1);
 }

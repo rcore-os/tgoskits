@@ -37,6 +37,6 @@ static inline void readable(int fd)
 }
 
 void check_protocols(void);
-void check_routes(int fd, int index, const uint8_t *gateway);
+void check_routes(int fd, int tap, int index, const uint8_t *gateway);
 void check_message_faults(int fd, int packet);
 void check_ping(int control);
