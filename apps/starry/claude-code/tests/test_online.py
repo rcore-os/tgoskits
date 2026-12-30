@@ -20,10 +20,11 @@ from online import DEFAULT_MODEL, Session, guest, parse_upstream  # noqa: E402
 class FakeUpstream:
     """Loopback stand-in for an Anthropic-compatible endpoint."""
 
-    def __init__(self, status=200, content_type='text/event-stream', body=b''):
+    def __init__(self, status=200, content_type='text/event-stream', body=b'', responses=None):
         self.status = status
         self.content_type = content_type
         self.body = body
+        self.responses = list(responses) if responses is not None else None
         self.seen = []
         outer = self
 
@@ -35,11 +36,18 @@ class FakeUpstream:
                 size = int(self.headers.get('Content-Length', 0))
                 outer.seen.append({'path': self.path, 'headers': dict(self.headers),
                                    'body': json.loads(self.rfile.read(size))})
-                self.send_response(outer.status)
-                self.send_header('Content-Type', outer.content_type)
-                self.send_header('Content-Length', str(len(outer.body)))
+                if outer.responses is not None:
+                    if len(outer.responses) > 1:
+                        status, content_type, body = outer.responses.pop(0)
+                    else:
+                        status, content_type, body = outer.responses[0]
+                else:
+                    status, content_type, body = outer.status, outer.content_type, outer.body
+                self.send_response(status)
+                self.send_header('Content-Type', content_type)
+                self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
-                self.wfile.write(outer.body)
+                self.wfile.write(body)
 
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, args=(.02,), daemon=True)
@@ -167,6 +175,30 @@ class ForwardTest(RelayCase):
         status, _ = self.messages()
         self.assertEqual(status, 502)
         self.assertTrue(self.session.error.startswith('Upstream transport failed'))
+
+    def test_transient_upstream_error_recovers_after_retry(self):
+        self.start(responses=[
+            (429, 'application/json', b'{"e":1}'),
+            (503, 'application/json', b'{"e":2}'),
+            (200, 'text/event-stream', STREAM),
+        ])
+        self.assertEqual(self.messages(), (429, b'{"e":1}'))
+        self.assertEqual(self.session.error, 'Upstream HTTP 429: rate limit or quota exceeded')
+        self.assertEqual(self.messages(), (503, b'{"e":2}'))
+        self.assertEqual(self.session.error, 'Upstream HTTP 503: request failed')
+        self.assertEqual(self.messages(), (200, STREAM))
+        self.assertIsNone(self.session.error)
+        self.assertEqual(self.session.stats['completed'], 1)
+
+    def test_non_recoverable_upstream_error_stays_sticky(self):
+        self.start(responses=[
+            (401, 'application/json', b'{"e":1}'),
+            (200, 'text/event-stream', STREAM),
+        ])
+        self.assertEqual(self.messages(), (401, b'{"e":1}'))
+        self.assertEqual(self.session.error, 'Upstream HTTP 401: check the API key')
+        self.assertEqual(self.messages(), (200, STREAM))
+        self.assertEqual(self.session.error, 'Upstream HTTP 401: check the API key')
 
 
 class ConfigTest(unittest.TestCase):

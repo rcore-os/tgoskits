@@ -1,5 +1,6 @@
 # Opt-in online sessions only (see online.py); not part of the offline smoke test.
 # Claude Code native linux-x64-musl requires AVX/AVX2 (-cpu Haswell).
+# Keep `args` in sync with qemu-x86_64.toml when updating CPU, memory, or device flags.
 args = [
     "-machine", "q35",
     "-cpu", "Haswell",

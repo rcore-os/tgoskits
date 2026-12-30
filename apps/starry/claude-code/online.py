@@ -60,11 +60,17 @@ class Session:
         self.stats = {'requests': 0, 'completed': 0, 'tool_calls': 0,
                       'input_tokens': 0, 'output_tokens': 0}
         self.error = None
+        self._error_recoverable = False
 
-    def finish_request(self, error=None):
+    def finish_request(self, error=None, *, recoverable=False):
         with self.lock:
-            if error is not None:
+            if error is None:
+                if self._error_recoverable:
+                    self.error = None
+                    self._error_recoverable = False
+            elif self.error is None or self._error_recoverable:
                 self.error = error
+                self._error_recoverable = recoverable
 
     def record(self, event):
         """Update counters from one decoded Messages stream event or JSON message."""
@@ -177,7 +183,11 @@ class Session:
                         hint = {401: 'check the API key', 403: 'access denied',
                                 404: 'check --upstream and --model',
                                 429: 'rate limit or quota exceeded'}.get(response.status, 'request failed')
-                        session.finish_request(f'Upstream HTTP {response.status}: {hint}')
+                        recoverable = response.status == 429 or 500 <= response.status < 600
+                        session.finish_request(
+                            f'Upstream HTTP {response.status}: {hint}',
+                            recoverable=recoverable,
+                        )
                         data = response.read(MAX_BODY)
                         self.send_response(response.status)
                         self.send_header('Content-Type',
