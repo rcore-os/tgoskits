@@ -74,7 +74,8 @@ impl LoanablePages {
             segment,
             size,
             DIRECT_MAP_WRITE_BACK_FLAGS,
-        )?;
+        )
+        .map_err(|error| error.into_mm_error())?;
         let mut scratch = MovableScratch(LeafReplacementScratch::new());
         scratch
             .0
