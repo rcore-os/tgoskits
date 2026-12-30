@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -352,6 +353,11 @@ struct blocking_connect_args {
     int err;
 };
 
+static void noop_signal_handler(int signo)
+{
+    (void)signo;
+}
+
 static void *blocking_connect_thread(void *arg)
 {
     struct blocking_connect_args *args = arg;
@@ -382,6 +388,32 @@ static void test_v6only_blocking_connect_locks_after_wait(void)
     int enabled = 1;
     CHECK_ERR(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)), EINVAL,
               "blocking connect leaves the socket bound after its wait");
+    close(fd);
+}
+
+static void test_v6only_interrupted_connect_stays_bound(void)
+{
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "open TCP socket for interrupted connect");
+    if (fd < 0)
+        return;
+    int disabled = 0;
+    CHECK_RET(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &disabled, sizeof(disabled)), 0,
+              "keep IPV6_V6ONLY disabled before interrupted connect");
+    signal(SIGUSR1, noop_signal_handler);
+
+    struct blocking_connect_args args = {.fd = fd, .rc = 0, .err = 0};
+    build_mapped_loopback(&args.addr, 9);
+    pthread_t thread;
+    CHECK_RET(pthread_create(&thread, NULL, blocking_connect_thread, &args), 0,
+              "start connect thread for interruption");
+    usleep(1000);
+    CHECK_RET(pthread_kill(thread, SIGUSR1), 0, "interrupt connect wait");
+    CHECK_RET(pthread_join(thread, NULL), 0, "join interrupted connect thread");
+
+    int enabled = 1;
+    CHECK_ERR(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)), EINVAL,
+              "interrupted connect wait leaves the socket bound");
     close(fd);
 }
 
@@ -493,6 +525,7 @@ int main(void)
     test_v6only_connect_in_progress_locks_shared_fd();
     test_v6only_failed_connect_does_not_bind();
     test_v6only_blocking_connect_locks_after_wait();
+    test_v6only_interrupted_connect_stays_bound();
     test_v6only_mapped_bind_vs_set_race();
 
     TEST_DONE();
