@@ -1662,6 +1662,8 @@ dependencies = [
  "mbarrier",
  "rd-net",
  "virtio-drivers",
+ "virtio-spec",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1682,6 +1684,7 @@ dependencies = [
  "dma-api",
  "mbarrier",
  "virtio-drivers",
+ "virtio-spec",
 ]
 
 [[package]]
@@ -3826,6 +3829,17 @@ name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
+
+[[package]]
+name = "endian-num"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b4a54dfedecb1dc004776a597db0c858cf6c31579296734511309291b8399ce"
+dependencies = [
+ "bitflags 2.13.2",
+ "zerocopy",
+ "zerocopy-derive",
+]
 
 [[package]]
 name = "enum_dispatch"
@@ -10721,6 +10735,22 @@ dependencies = [
  "rdif-audio",
  "virtio-drivers",
  "zerocopy",
+]
+
+[[package]]
+name = "virtio-spec"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0df6f38e83cdb18e07de7d61ffea30878745834d10664b8a77c362683f2d84b"
+dependencies = [
+ "bitfield-struct",
+ "bitflags 2.13.2",
+ "endian-num",
+ "num_enum",
+ "volatile 0.6.1",
+ "volatile-macro",
+ "zerocopy",
+ "zerocopy-derive",
 ]
 
 [[package]]

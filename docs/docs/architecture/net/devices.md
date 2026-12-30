@@ -15,6 +15,8 @@ sidebar_label: "多设备实现"
 
 `drivers/net/virtio-net` 负责网卡协议。接收、发送和控制三个方向复用 `ax-virtio-queue` 的分离式队列。PCI 网卡和声卡共用 `ax-virtio-pci`，MMIO 使用 `virtio-drivers` 的传输实现。板级代码提供设备对应的 DMA 域、中断资源与 CPU 数量。
 
+[virtio-spec](https://docs.rs/virtio-spec/0.5.0/virtio_spec/) 定义了分离式队列的描述符、可用环和已用环，也定义了网卡包头、特性位与控制命令。直接描述符和间接表使用同一份编码。驱动在 CPU 端只保留空闲链、提交边界和槽位角色，回收时无需信任设备可见的地址和长度。队列内存仍由设备自己的 DMA 域分配，复位确认前不会交还给系统。
+
 现代设备同时提供 `VIRTIO_NET_F_MQ` 与 `VIRTIO_NET_F_CTRL_VQ` 时，驱动读取 `max_virtqueue_pairs`，在设备上限和 CPU 数量中取较小值。第 `i` 对的收发队列编号分别是 `2i` 和 `2i + 1`。控制队列编号固定为设备上限的两倍。只协商一对时无需发送切换命令，传统 MMIO 也走单队列路径。
 
 多队列设备启动时提交一次 [VirtIO 1.3 的队列对设置命令](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)。完成项必须返回一个值为零的状态字节。设备拒绝、长度错误或一秒内没有应答均使启动失败。超时本身没有撤销设备对 DMA 的访问权，释放前仍需确认复位。

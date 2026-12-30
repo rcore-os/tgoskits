@@ -9,22 +9,23 @@ use core::{
 
 use ax_virtio_queue::RingRegions;
 use rd_net::NetOwnerStartupProgress;
+use virtio_spec::net::{Ctrl, ctrl::Mq};
 
 use super::{
-    Buffer, CoherentArray, DeviceDma, DeviceStatus, FEATURE_CTRL_VQ, FEATURE_MQ, NetError,
-    ResetState, SplitRing, Transport, VirtIoError, map_net_error,
+    Buffer, CoherentArray, DeviceDma, DeviceStatus, Features, NetError, ResetState, SplitRing,
+    Transport, VirtIoError, map_net_error,
 };
 
 const CONTROL_DEPTH: usize = 4;
 const CTRL_TIMEOUT: u64 = 1_000_000_000;
 const CTRL_RETRY: u64 = 100_000;
 
-pub(super) fn features(offered: u64, legacy: bool) -> u64 {
-    let required = FEATURE_MQ | FEATURE_CTRL_VQ;
-    if !legacy && offered & required == required {
+pub(super) fn features(offered: Features, legacy: bool) -> Features {
+    let required = Features::MQ | Features::CTRL_VQ;
+    if !legacy && offered.contains(required) {
         required
     } else {
-        0
+        Features::empty()
     }
 }
 
@@ -37,10 +38,10 @@ pub(super) struct Layout {
 impl Layout {
     pub fn read(
         transport: &impl Transport,
-        features: u64,
+        features: Features,
         limit: NonZeroU16,
     ) -> Result<Self, VirtIoError> {
-        let maximum = if features & FEATURE_MQ != 0 {
+        let maximum = if features.contains(Features::MQ) {
             let bytes: [u8; 2] = transport.read_consistent(|| transport.read_config_space(8))?;
             u16::from_le_bytes(bytes)
         } else {
@@ -52,7 +53,7 @@ impl Layout {
     fn command(self) -> [u8; 5] {
         let [lo, hi] = self.pairs.to_le_bytes();
         // VIRTIO_NET_CTRL_MQ / VQ_PAIRS_SET / pairs / invalid initial ACK.
-        [4, 0, lo, hi, 0xff]
+        [Ctrl::Mq.into(), Mq::VqPairsSet.into(), lo, hi, 0xff]
     }
 
     fn new(maximum: u16, limit: NonZeroU16) -> Result<Self, VirtIoError> {
@@ -361,27 +362,26 @@ mod tests {
     use super::*;
     #[test]
     fn legacy_keeps_the_short_header_even_if_high_features_are_visible() {
-        use crate::{
-            FEATURE_HOST_TSO4, FEATURE_MAC, FEATURE_VERSION_1, negotiated_header_len,
-            select_features,
-        };
-
-        let offered =
-            FEATURE_MAC | FEATURE_VERSION_1 | FEATURE_CTRL_VQ | FEATURE_MQ | FEATURE_HOST_TSO4;
+        use crate::{negotiated_header_len, select_features};
+        let offered = Features::MAC
+            | Features::VERSION_1
+            | Features::CTRL_VQ
+            | Features::MQ
+            | Features::HOST_TSO4;
         let legacy = select_features(offered, true);
-        assert_eq!(legacy, FEATURE_MAC);
+        assert_eq!(legacy, Features::MAC);
         assert_eq!(negotiated_header_len(legacy), 10);
         let modern = select_features(offered, false);
-        assert_eq!(modern, offered & !FEATURE_HOST_TSO4);
+        assert_eq!(modern, offered & !Features::HOST_TSO4);
         assert_eq!(negotiated_header_len(modern), 12);
     }
 
     #[test]
     fn control_follows_the_offered_pairs_even_when_only_a_subset_is_active() {
-        let both = FEATURE_MQ | FEATURE_CTRL_VQ;
-        assert_eq!(features(both, true), 0);
-        assert_eq!(features(FEATURE_MQ, false), 0);
-        assert_eq!(features(FEATURE_CTRL_VQ, false), 0);
+        let both = Features::MQ | Features::CTRL_VQ;
+        assert_eq!(features(both, true), Features::empty());
+        assert_eq!(features(Features::MQ, false), Features::empty());
+        assert_eq!(features(Features::CTRL_VQ, false), Features::empty());
         assert_eq!(features(both, false), both);
         let limit = NonZeroU16::new(4).unwrap();
         let layout = Layout::new(8, limit).unwrap();

@@ -31,7 +31,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use core::{
-    mem::size_of,
+    mem::{offset_of, size_of},
     ptr,
     sync::atomic::{AtomicU16, Ordering},
 };
@@ -39,57 +39,57 @@ use core::{
 use dma_api::{ContiguousArray, DeviceDma, DmaAddr, DmaCoherency, DmaDirection};
 use mbarrier::mb;
 use virtio_drivers::{Error as VirtIoError, transport::Transport};
+use virtio_spec::virtq::{Avail, AvailF, Desc, DescF, Used, UsedElem, UsedF};
 
 /// Fixed size of one split-virtqueue descriptor.
-pub const DESCRIPTOR_SIZE: usize = 16;
+pub const DESCRIPTOR_SIZE: usize = size_of::<Desc>();
 
 /// Alignment the split format requires for the descriptor table.
 const DESCRIPTOR_ALIGN: usize = 16;
 
 /// Byte offsets and widths inside one descriptor entry, all little-endian.
-pub const DESC_ADDR: usize = 0;
+pub const DESC_ADDR: usize = offset_of!(Desc, addr);
 /// Byte offset of the `len` field in one descriptor entry: the length in bytes
 /// of the buffer the descriptor names.
-pub const DESC_LEN: usize = 8;
+pub const DESC_LEN: usize = offset_of!(Desc, len);
 /// Byte offset of the `flags` field in one descriptor entry.
-pub const DESC_FLAGS: usize = 12;
-const DESC_NEXT: usize = 14;
+pub const DESC_FLAGS: usize = offset_of!(Desc, flags);
 
 /// The chain continues in the entry named by the `next` field.
-pub const DESC_F_NEXT: u16 = 1;
+pub const DESC_F_NEXT: u16 = DescF::NEXT.bits().to_ne();
 
 /// The device writes the buffer this descriptor names.
-pub const DESC_F_WRITE: u16 = 2;
+pub const DESC_F_WRITE: u16 = DescF::WRITE.bits().to_ne();
 
 /// Device flag asking the driver to stop sending used-buffer notifications.
-const USED_F_NO_NOTIFY: u16 = 1;
+const USED_F_NO_NOTIFY: u16 = UsedF::NO_NOTIFY.bits().to_ne();
 
 /// Driver flag asking the device to stop sending used-buffer notifications.
-const AVAIL_F_NO_INTERRUPT: u16 = 1;
+const AVAIL_F_NO_INTERRUPT: u16 = AvailF::NO_INTERRUPT.bits().to_ne();
 
 /// Guest page size the legacy MMIO interface expresses queue placement in.
 pub const LEGACY_PAGE_SIZE: usize = 4096;
 
 /// Bytes of one used-ring entry.
-pub const USED_ELEMENT_LEN: usize = 8;
+pub const USED_ELEMENT_LEN: usize = size_of::<UsedElem>();
 
 /// Byte offsets inside the driver area.
-const AVAIL_FLAGS: usize = 0;
+const AVAIL_FLAGS: usize = offset_of!(Avail, flags);
 /// Byte offset of the driver area's `idx` field, the count of buffers the
 /// driver has made available.
-pub const AVAIL_IDX: usize = 2;
+pub const AVAIL_IDX: usize = offset_of!(Avail, idx);
 /// Byte offset of the available ring itself, an array of 16-bit descriptor
 /// head indices the driver fills in publication order.
-pub const AVAIL_RING: usize = 4;
+pub const AVAIL_RING: usize = AVAIL_IDX + size_of::<u16>();
 
 /// Byte offsets inside the device area.
-const USED_FLAGS: usize = 0;
+const USED_FLAGS: usize = offset_of!(Used, flags);
 /// Byte offset of the device area's `idx` field, the count of buffers the
 /// device has returned to the driver.
-pub const USED_IDX: usize = 2;
+pub const USED_IDX: usize = offset_of!(Used, idx);
 /// Byte offset of the used ring itself, an array of [`USED_ELEMENT_LEN`]-byte
 /// entries the device fills in completion order.
-pub const USED_RING: usize = 4;
+pub const USED_RING: usize = USED_IDX + size_of::<u16>();
 
 /// One device-visible buffer of a descriptor chain.
 #[derive(Clone, Copy)]
@@ -99,7 +99,7 @@ pub struct Buffer {
     /// Length of the buffer in bytes.
     len: u32,
     /// Whether the device writes this buffer.
-    flags: u16,
+    flags: DescF,
 }
 
 impl Buffer {
@@ -115,8 +115,20 @@ impl Buffer {
         Ok(Self {
             addr: addr.as_u64(),
             len,
-            flags: if write { DESC_F_WRITE } else { 0 },
+            flags: if write { DescF::WRITE } else { DescF::empty() },
         })
+    }
+    fn descriptor(&self, next: Option<u16>) -> Desc {
+        Desc {
+            addr: self.addr.into(),
+            len: self.len.into(),
+            flags: if next.is_some() {
+                self.flags | DescF::NEXT
+            } else {
+                self.flags
+            },
+            next: next.unwrap_or(0).into(),
+        }
     }
 }
 
@@ -138,17 +150,12 @@ enum SlotRole {
     Continuation,
 }
 
-/// One descriptor as this ring tracks it.
-///
-/// The shadow copy stays in CPU memory: values read back from the descriptor
-/// table belong to the device and are never trusted.
+/// CPU-only ownership and chain topology. Neither addresses nor lengths
+/// are needed for reclaim. Never trust links read back from a DMA descriptor.
 #[derive(Clone, Copy, Default)]
-struct Descriptor {
-    addr: u64,
-    len: u32,
-    flags: u16,
+struct Slot {
     next: u16,
-    /// Where this descriptor sits in the chains this ring published.
+    linked: bool,
     role: SlotRole,
 }
 
@@ -197,18 +204,6 @@ impl RingLayout {
 /// Rounds `size` up to a whole guest page.
 const fn page_align(size: usize) -> usize {
     size.div_ceil(LEGACY_PAGE_SIZE) * LEGACY_PAGE_SIZE
-}
-
-/// One entry the device published in the used ring.
-///
-/// The value is produced by one private read of the device area and lives only
-/// inside the [`SplitRing::reclaim`] call that produced it: a driver cannot hold
-/// an observation and later spend it against a different ring state.
-struct UsedEntry {
-    /// Chain identifier the device returned.
-    id: u32,
-    /// Bytes the device reported as written.
-    len: u32,
 }
 
 /// Retains exactly the two DMA words needed by an interrupt endpoint and
@@ -293,7 +288,7 @@ pub struct SplitRing<const SIZE: usize> {
     /// Ring index mask, which is `SIZE - 1` for the accepted slot counts.
     slot_mask: u16,
     /// CPU copy of the descriptor table.
-    shadow: [Descriptor; SIZE],
+    shadow: [Slot; SIZE],
     /// Head of the free descriptor list.
     free_head: u16,
     /// Descriptors currently published to the device.
@@ -345,11 +340,11 @@ impl<const SIZE: usize> SplitRing<SIZE> {
 
     /// Bytes of the driver area: flags, index, one slot per descriptor, unused
     /// event.
-    pub const AVAIL_RING_LEN: usize = 2 + 2 + 2 * SIZE + 2;
+    pub const AVAIL_RING_LEN: usize = AVAIL_RING + size_of::<u16>() * (SIZE + 1);
 
     /// Bytes of the device area: flags, index, one slot per descriptor, unused
     /// event.
-    pub const USED_RING_LEN: usize = 2 + 2 + USED_ELEMENT_LEN * SIZE + 2;
+    pub const USED_RING_LEN: usize = USED_RING + USED_ELEMENT_LEN * SIZE + size_of::<u16>();
 
     /// Region sizes and offsets of this slot count.
     fn layout(legacy: bool) -> RingLayout {
@@ -483,7 +478,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
 
         // The free list starts as one chain over the complete table; publishing a
         // chain only links the descriptors it uses.
-        let mut shadow = [Descriptor::default(); SIZE];
+        let mut shadow = [Slot::default(); SIZE];
         for (slot, descriptor) in shadow.iter_mut().enumerate() {
             descriptor.next = ((slot + 1) % SIZE) as u16;
         }
@@ -550,7 +545,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
             return Err(VirtIoError::InvalidParam);
         }
         let mut head = Buffer::new(table_addr, buffers.len() * DESCRIPTOR_SIZE, false)?;
-        head.flags = 4; // VIRTQ_DESC_F_INDIRECT
+        head.flags = DescF::INDIRECT;
         for (i, (entry, buffer)) in table
             .as_chunks_mut::<DESCRIPTOR_SIZE>()
             .0
@@ -558,13 +553,15 @@ impl<const SIZE: usize> SplitRing<SIZE> {
             .zip(buffers)
             .enumerate()
         {
-            let last = i + 1 == buffers.len();
-            let flags = buffer.flags | if last { 0 } else { DESC_F_NEXT };
-            let next = if last { 0 } else { (i + 1) as u16 };
-            entry[..8].copy_from_slice(&buffer.addr.to_le_bytes());
-            entry[8..12].copy_from_slice(&buffer.len.to_le_bytes());
-            entry[12..14].copy_from_slice(&flags.to_le_bytes());
-            entry[14..].copy_from_slice(&next.to_le_bytes());
+            let descriptor = buffer.descriptor((i + 1 < buffers.len()).then_some((i + 1) as u16));
+            // SAFETY: each exclusive byte chunk is exactly one repr(C) VirtIO
+            // descriptor. Its CPU address need not share the DMA alignment.
+            unsafe {
+                entry
+                    .as_mut_ptr()
+                    .cast::<Desc>()
+                    .write_unaligned(descriptor)
+            };
         }
         // SAFETY: the caller retains both the table and all referenced buffers.
         unsafe { self.add(&[head]) }
@@ -601,21 +598,16 @@ impl<const SIZE: usize> SplitRing<SIZE> {
             let slot = usize::from(cursor);
             let next = self.shadow[slot].next;
             let last = position + 1 == buffers.len();
-            let descriptor = Descriptor {
-                addr: buffer.addr,
-                len: buffer.len,
-                flags: buffer.flags | if last { 0 } else { DESC_F_NEXT },
-                next: if last { 0 } else { next },
+            self.shadow[slot] = Slot {
+                next,
+                linked: !last,
                 role: if position == 0 {
                     SlotRole::Head
                 } else {
                     SlotRole::Continuation
                 },
             };
-            self.shadow[slot] = descriptor;
-            // A descriptor is stored before the available index that publishes the
-            // chain, so the device never observes a half-written entry.
-            self.write_descriptor(slot, descriptor);
+            self.write_descriptor(slot, buffer.descriptor((!last).then_some(next)));
             cursor = next;
             self.num_used += 1;
         }
@@ -667,7 +659,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// Preview the next used ID without narrowing device-provided bits.
     /// Only a successful reclaim transfers ownership to the driver.
     pub fn next_used_id(&self) -> Option<u32> {
-        self.used_entry().map(|entry| entry.id)
+        self.used_entry().map(|entry| entry.id.to_ne())
     }
 
     /// Entry at the head of the used ring, if the device published one this ring
@@ -679,17 +671,15 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// ring has not consumed cannot be overwritten either: the device publishes
     /// one entry per chain it returns, and no more chains are in flight than the
     /// ring has slots.
-    fn used_entry(&self) -> Option<UsedEntry> {
+    fn used_entry(&self) -> Option<UsedElem> {
         if self.used_count() == 0 {
             return None;
         }
         let slot = usize::from(self.last_used_idx & self.slot_mask);
-        // SAFETY: the used-ring entry is inside the device area this ring owns,
-        // and `slot` is a valid ring slot.
-        let element = unsafe { self.used.add(USED_RING + slot * USED_ELEMENT_LEN) };
-        let id = u32::from_le(unsafe { ptr::read_volatile(element.cast::<u32>()) });
-        let len = u32::from_le(unsafe { ptr::read_volatile(element.add(4).cast::<u32>()) });
-        Some(UsedEntry { id, len })
+        // SAFETY: the used area starts on a page boundary and its ring
+        // is aligned for UsedElem. The bounded slot is in the retained DMA
+        // region. UsedElem has two little-endian integers, no invalid values.
+        Some(unsafe { ptr::read_volatile(self.used.add(USED_RING).cast::<UsedElem>().add(slot)) })
     }
 
     /// A block request has one expected chain and, on modern transports,
@@ -707,19 +697,20 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         owned: impl FnOnce(u16) -> bool,
     ) -> Result<(u16, u32), VirtIoError> {
         let entry = self.used_entry().ok_or(VirtIoError::NotReady)?;
-        let token = u16::try_from(entry.id).map_err(|_| VirtIoError::WrongToken)?;
+        let token = u16::try_from(entry.id.to_ne()).map_err(|_| VirtIoError::WrongToken)?;
         if !owned(token) {
             return Err(VirtIoError::WrongToken);
         }
+        let len = entry.len.to_ne();
         if let Some(writable) = writable
-            && (entry.len == 0 || entry.len > writable)
+            && (len == 0 || len > writable)
         {
             return Err(VirtIoError::InvalidParam);
         }
         self.check_chain(token)?;
         self.release_chain(token);
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
-        Ok((token, entry.len))
+        Ok((token, len))
     }
 
     /// Checks, without writing anything, that `token` is the head of one fully
@@ -739,11 +730,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         if head.role != SlotRole::Head {
             return Err(VirtIoError::WrongToken);
         }
-        let mut remaining = if head.flags & DESC_F_NEXT != 0 {
-            Some(head.next)
-        } else {
-            None
-        };
+        let mut remaining = head.linked.then_some(head.next);
         let mut walked = 1usize;
         while let Some(index) = remaining {
             if walked == SIZE {
@@ -758,11 +745,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
                 return Err(VirtIoError::WrongToken);
             }
             walked += 1;
-            remaining = if published.flags & DESC_F_NEXT != 0 {
-                Some(published.next)
-            } else {
-                None
-            };
+            remaining = published.linked.then_some(published.next);
         }
         Ok(())
     }
@@ -775,19 +758,22 @@ impl<const SIZE: usize> SplitRing<SIZE> {
         while let Some(index) = remaining {
             let slot = usize::from(index);
             let published = self.shadow[slot];
-            remaining = if published.flags & DESC_F_NEXT != 0 {
-                Some(published.next)
-            } else {
-                None
-            };
+            remaining = published.linked.then_some(published.next);
             // The descriptor returns to the free list and its device-visible copy
             // stops naming a buffer the caller may want back.
-            let recycled = Descriptor {
+            self.shadow[slot] = Slot {
                 next: self.free_head,
-                ..Descriptor::default()
+                ..Default::default()
             };
-            self.shadow[slot] = recycled;
-            self.write_descriptor(slot, recycled);
+            self.write_descriptor(
+                slot,
+                Desc {
+                    addr: 0.into(),
+                    len: 0.into(),
+                    flags: DescF::empty(),
+                    next: 0.into(),
+                },
+            );
             self.free_head = index;
             self.num_used -= 1;
         }
@@ -847,21 +833,12 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     }
 
     /// Stores one descriptor in the device-visible table.
-    fn write_descriptor(&self, slot: usize, descriptor: Descriptor) {
-        // SAFETY: every slot of the descriptor table lies inside the driver region
-        // this ring owns, and one entry never crosses its end.
-        let base = unsafe { self.desc.add(slot * DESCRIPTOR_SIZE) };
-        // SAFETY: `slot` is inside the descriptor table this ring owns, and the
-        // four fields cover exactly one 16-byte entry at their documented offsets.
-        // Volatile writes keep the compiler from merging or dropping stores the
-        // device has to observe, and every field is stored in little-endian order
-        // as the split format requires.
-        unsafe {
-            ptr::write_volatile(base.add(DESC_ADDR).cast::<u64>(), descriptor.addr.to_le());
-            ptr::write_volatile(base.add(DESC_LEN).cast::<u32>(), descriptor.len.to_le());
-            ptr::write_volatile(base.add(DESC_FLAGS).cast::<u16>(), descriptor.flags.to_le());
-            ptr::write_volatile(base.add(DESC_NEXT).cast::<u16>(), descriptor.next.to_le());
-        }
+    fn write_descriptor(&self, slot: usize, descriptor: Desc) {
+        // SAFETY: the table is 16-byte aligned, and slot is a checked
+        // free-list index or belongs to a validated, completed chain.
+        // Desc is the split-ring wire layout with explicit little endianness.
+        // The publication barrier precedes the available-index update.
+        unsafe { ptr::write_volatile(self.desc.cast::<Desc>().add(slot), descriptor) };
     }
 }
 

@@ -13,3 +13,5 @@ log.workspace = true
 mbarrier.workspace = true
 rd-net.workspace = true
 virtio-drivers.workspace = true
+virtio-spec = { workspace = true, features = ["zerocopy"] }
+zerocopy.workspace = true

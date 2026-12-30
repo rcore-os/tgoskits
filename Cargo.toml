@@ -208,6 +208,7 @@ embedded-graphics = { version = "0.8.2", default-features = false }
 linux-drm-uapi = { version = "0.1", path = "components/graphics/linux-drm-uapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
+virtio-spec = { version = "0.5", default-features = false }
 ax-virtio-pci = { version = "0.1", path = "drivers/virtio-pci" }
 ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
 ax-virtio-net = { version = "0.1", path = "drivers/net/virtio-net" }

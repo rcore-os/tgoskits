@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{hint::spin_loop, num::NonZeroU16};
 
-use ax_virtio_queue::{Buffer, RingInterrupt, SplitRing};
+use ax_virtio_queue::{Buffer, LEGACY_PAGE_SIZE, RingInterrupt, SplitRing};
 use dma_api::{CoherentArray, DeviceDma, DmaAddr};
 use rd_net::{
     DmaBuffer, NetError, NetIrqSnapshot, QueueConfig, RxCompletion, SubmitError,
@@ -20,6 +20,7 @@ use virtio_drivers::{
     Error as VirtIoError,
     transport::{DeviceStatus, Transport},
 };
+use virtio_spec::net::F as Features;
 
 mod header;
 mod multiqueue;
@@ -29,9 +30,6 @@ use header::{
 };
 pub use multiqueue::{Device, RegisterLock, Registers};
 use multiqueue::{Layout, PendingControl};
-
-const FEATURE_CTRL_VQ: u64 = 1 << 17;
-const FEATURE_MQ: u64 = 1 << 22;
 
 /// Descriptors, available-ring slots and used-ring slots of each queue.
 ///
@@ -50,27 +48,6 @@ const BUFFER_SIZE: usize = 2048;
 
 /// Alignment every pooled packet buffer carries.
 const BUFFER_ALIGN: usize = 0x1000;
-
-/// `VIRTIO_NET_F_MAC`, the feature that makes the device's own address available.
-const FEATURE_MAC: u64 = 1 << 5;
-
-/// `VIRTIO_F_VERSION_1`, the feature a modern transport has to offer.
-const FEATURE_VERSION_1: u64 = 1 << 32;
-
-/// Use the platform DMA domain when required by the transport.
-const FEATURE_ACCESS_PLATFORM: u64 = 1 << 33;
-const FEATURE_CSUM: u64 = 1;
-const FEATURE_HOST_TSO4: u64 = 1 << 11;
-const FEATURE_HOST_TSO6: u64 = 1 << 12;
-const SUPPORTED_FEATURES: u64 = FEATURE_MAC
-    | FEATURE_VERSION_1
-    | FEATURE_ACCESS_PLATFORM
-    | FEATURE_CSUM
-    | FEATURE_HOST_TSO4
-    | FEATURE_HOST_TSO6;
-
-/// Guest page size the legacy MMIO layout expresses queue addresses in.
-const GUEST_PAGE_SIZE: usize = 0x1000;
 
 /// Status reads spent waiting for the device to acknowledge the initial reset.
 const RESET_CONFIRM_READS: usize = 1024;
@@ -102,18 +79,15 @@ fn confirm_reset(transport: &mut impl Transport) -> Result<(), VirtIoError> {
     Err(VirtIoError::NotReady)
 }
 
-fn select_features(offered: u64, legacy: bool) -> u64 {
-    // Legacy MMIO has a 32-bit feature word and a ten-byte network header.
-    let offered = if legacy {
-        offered & u64::from(u32::MAX)
-    } else {
-        offered
-    };
-    let mut negotiated = offered & SUPPORTED_FEATURES;
-    if negotiated & FEATURE_CSUM == 0 {
-        negotiated &= !(FEATURE_HOST_TSO4 | FEATURE_HOST_TSO6);
+fn select_features(offered: Features, legacy: bool) -> Features {
+    let mut supported = Features::MAC | Features::CSUM;
+    if !legacy {
+        supported |= Features::VERSION_1 | Features::ACCESS_PLATFORM;
     }
-    negotiated | multiqueue::features(offered, legacy)
+    if offered.contains(Features::CSUM) {
+        supported |= Features::HOST_TSO4 | Features::HOST_TSO6;
+    }
+    (offered & supported) | multiqueue::features(offered, legacy)
 }
 
 /// Negotiate only after reset confirmation. Legacy MMIO has a page-size
@@ -121,23 +95,25 @@ fn select_features(offered: u64, legacy: bool) -> u64 {
 fn begin_init_after_confirmed_reset(
     transport: &mut impl Transport,
     multi: bool,
-) -> Result<u64, VirtIoError> {
+) -> Result<Features, VirtIoError> {
     let driver = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
     transport.set_status(DeviceStatus::ACKNOWLEDGE);
     transport.set_status(driver);
     let legacy = transport.requires_legacy_layout();
-    let mut negotiated = select_features(transport.read_device_features(), legacy);
+    let offered = u128::from(transport.read_device_features());
+    let mut negotiated = select_features(Features::from_bits_retain(offered.into()), legacy);
     if !multi {
-        negotiated &= !(FEATURE_CTRL_VQ | FEATURE_MQ);
+        negotiated.remove(Features::CTRL_VQ | Features::MQ);
     }
-    transport.write_driver_features(negotiated);
+    // The transport offers only the low 64 bits, bounding the intersection.
+    transport.write_driver_features(negotiated.bits().to_ne() as u64);
     if legacy {
-        transport.set_guest_page_size(GUEST_PAGE_SIZE as u32);
+        transport.set_guest_page_size(LEGACY_PAGE_SIZE as u32);
     } else {
         let accepted = driver | DeviceStatus::FEATURES_OK;
         transport.set_status(accepted);
         let status = transport.get_status();
-        if negotiated & FEATURE_VERSION_1 == 0
+        if !negotiated.contains(Features::VERSION_1)
             || !status.contains(accepted)
             || status.intersects(DeviceStatus::FAILED | DeviceStatus::DEVICE_NEEDS_RESET)
         {
@@ -149,7 +125,7 @@ fn begin_init_after_confirmed_reset(
 }
 
 /// A device after reset and feature negotiation. Queue programming follows DMA binding.
-pub struct Negotiated<T>(T, u64, Layout);
+pub struct Negotiated<T>(T, Features, Layout);
 impl<T: Transport> Negotiated<T> {
     /// Reset and negotiate features without publishing any device addresses.
     /// The caller bounds the number of active pairs by its execution and
@@ -162,7 +138,7 @@ impl<T: Transport> Negotiated<T> {
     }
     /// Whether this device uses the platform's DMA domain.
     pub fn access_platform(&self) -> bool {
-        self.1 & FEATURE_ACCESS_PLATFORM != 0
+        self.1.contains(Features::ACCESS_PLATFORM)
     }
     /// Set up interrupt routing after negotiation, before enabling any queue.
     pub fn configure<R>(&mut self, configure: impl FnOnce(&mut T, u16) -> R) -> R {
@@ -175,7 +151,7 @@ impl<T: Transport> Negotiated<T> {
         dma: &DeviceDma,
     ) -> Result<Prepared<T, L>, VirtIoError> {
         let Self(mut transport, features, layout) = self;
-        if features & FEATURE_MAC == 0 {
+        if !features.contains(Features::MAC) {
             // Without the device's own address this driver has nothing to publish
             // as the interface's hardware address, and inventing one would
             // describe a device that is not the one probed here.
@@ -320,7 +296,7 @@ struct NetBacking {
     tx_header: CoherentArray<[u8; HEADER_LEN_MAX]>,
     free_headers: u64,
     header_slots: [u8; QUEUE_SIZE],
-    features: u64,
+    features: Features,
     tx_inflight: Inflight,
     rx_inflight: Inflight,
 }
@@ -402,15 +378,18 @@ impl<T: Transport, L: RegisterLock<T>> QueuePair<T, L> {
 
     /// Checksum and segmentation capabilities negotiated for this device.
     pub fn tx_capabilities(&self) -> TxChecksumCapabilities {
-        let features = self.backing.as_ref().map_or(0, |b| b.features);
-        if features & FEATURE_CSUM == 0 {
+        let features = self
+            .backing
+            .as_ref()
+            .map_or(Features::empty(), |b| b.features);
+        if !features.contains(Features::CSUM) {
             return TxChecksumCapabilities::NONE;
         }
         let mut caps = TxChecksumCapabilities::TCP_UDP;
-        if features & FEATURE_HOST_TSO4 != 0 {
+        if features.contains(Features::HOST_TSO4) {
             caps = caps.union(TxChecksumCapabilities::TSO_IPV4);
         }
-        if features & FEATURE_HOST_TSO6 != 0 {
+        if features.contains(Features::HOST_TSO6) {
             caps = caps.union(TxChecksumCapabilities::TSO_IPV6);
         }
         caps

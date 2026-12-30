@@ -1,10 +1,12 @@
 //! VirtIO network header layouts and checksum/segmentation metadata.
 use rd_net::{NetError, TxNetworkProtocol, TxSubmitOptions, TxTransportProtocol};
+use virtio_spec::net::{Hdr, HdrF, HdrGso};
+use zerocopy::IntoBytes;
 
-use super::{BUFFER_SIZE, FEATURE_CSUM, FEATURE_HOST_TSO4, FEATURE_HOST_TSO6, FEATURE_VERSION_1};
+use super::{BUFFER_SIZE, Features};
 
 /// Bytes of the `virtio_net_hdr` prefix both layouts share.
-pub(super) const HEADER_PREFIX: usize = 10;
+pub(super) const HEADER_PREFIX: usize = core::mem::offset_of!(Hdr, num_buffers);
 
 /// Bytes of the modern `virtio_net_hdr`.
 ///
@@ -13,10 +15,10 @@ pub(super) const HEADER_PREFIX: usize = 10;
 /// `VIRTIO_NET_F_MRG_RXBUF` is negotiated. The field therefore keeps its place in
 /// the modern header even for the single-frame delivery this driver uses, which
 /// is why a modern device reads one frame at byte twelve.
-const HEADER_LEN_MODERN: usize = 12;
+const HEADER_LEN_MODERN: usize = size_of::<Hdr>();
 
 /// Bytes of the legacy `virtio_net_hdr`, which carries no `num_buffers`.
-const HEADER_LEN_LEGACY: usize = 10;
+const HEADER_LEN_LEGACY: usize = HEADER_PREFIX;
 
 /// Widest header this driver allocates, whichever layout it ends up using.
 pub(super) const HEADER_LEN_MAX: usize = HEADER_LEN_MODERN;
@@ -49,8 +51,8 @@ pub(super) fn received_frame_len(
 ///
 /// `VIRTIO_F_VERSION_1` is what selects the modern layout, and it is negotiated
 /// exactly when the transport is not legacy.
-pub(super) fn negotiated_header_len(features: u64) -> usize {
-    if features & FEATURE_VERSION_1 == 0 {
+pub(super) fn negotiated_header_len(features: Features) -> usize {
+    if !features.contains(Features::VERSION_1) {
         HEADER_LEN_LEGACY
     } else {
         HEADER_LEN_MODERN
@@ -61,13 +63,13 @@ pub(super) fn negotiated_header_len(features: u64) -> usize {
 // portable contract instead supplies a zero checksum field. Reconstruct
 // the seed from the packet before handing ownership back to the device.
 pub(super) fn prepare_tx_header(
-    features: u64,
+    features: Features,
     options: TxSubmitOptions,
     frame: &mut [u8],
     fields: &mut [u8; HEADER_LEN_MAX],
 ) -> Result<(), NetError> {
     let c = options.checksum.ok_or(NetError::NotSupported)?;
-    if features & FEATURE_CSUM == 0 {
+    if !features.contains(Features::CSUM) {
         return Err(NetError::NotSupported);
     }
     let start = usize::from(c.transport_offset);
@@ -113,25 +115,30 @@ pub(super) fn prepare_tx_header(
         sum as u16
     };
     let seed = fold(addresses, protocol + length as u32);
+    let mut header = Hdr {
+        flags: HdrF::NEEDS_CSUM,
+        csum_start: c.transport_offset.into(),
+        csum_offset: field.into(),
+        ..Default::default()
+    };
     if let Some(mss) = options.tso_mss {
         if c.transport != TxTransportProtocol::Tcp {
             return Err(NetError::NotSupported);
         }
         let hdr_len = start + usize::from(frame[start + 12] >> 4) * 4;
         let (feature, gso_type) = match c.network {
-            TxNetworkProtocol::Ipv4 => (FEATURE_HOST_TSO4, 1),
-            TxNetworkProtocol::Ipv6 => (FEATURE_HOST_TSO6, 4),
+            TxNetworkProtocol::Ipv4 => (Features::HOST_TSO4, HdrGso::Tcpv4),
+            TxNetworkProtocol::Ipv6 => (Features::HOST_TSO6, HdrGso::Tcpv6),
         };
-        if features & feature == 0 || mss == 0 || hdr_len < start + 20 || hdr_len >= frame.len() {
+        if !features.contains(feature) || mss == 0 || hdr_len < start + 20 || hdr_len >= frame.len()
+        {
             return Err(NetError::NotSupported);
         }
-        fields[1] = gso_type;
-        fields[2..4].copy_from_slice(&(hdr_len as u16).to_le_bytes());
-        fields[4..6].copy_from_slice(&mss.to_le_bytes());
+        header.gso_type = gso_type.into();
+        header.hdr_len = (hdr_len as u16).into();
+        header.gso_size = mss.into();
     }
-    fields[0] = 1;
-    fields[6..8].copy_from_slice(&c.transport_offset.to_le_bytes());
-    fields[8..10].copy_from_slice(&field.to_le_bytes());
+    fields.copy_from_slice(header.as_bytes());
     let index = start + usize::from(field);
     frame[index..index + 2].copy_from_slice(&seed.to_be_bytes());
     if c.network == TxNetworkProtocol::Ipv4 {
@@ -164,7 +171,7 @@ mod tests {
         let mut fields = [0; HEADER_LEN_MAX];
         assert!(
             prepare_tx_header(
-                FEATURE_CSUM | FEATURE_HOST_TSO4,
+                Features::CSUM | Features::HOST_TSO4,
                 options,
                 &mut frame,
                 &mut fields
@@ -172,7 +179,7 @@ mod tests {
             .is_err()
         );
         prepare_tx_header(
-            FEATURE_CSUM | FEATURE_HOST_TSO6,
+            Features::CSUM | Features::HOST_TSO6,
             options,
             &mut frame,
             &mut fields,
