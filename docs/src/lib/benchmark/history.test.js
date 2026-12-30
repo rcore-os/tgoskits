@@ -432,3 +432,55 @@ test('disabled cases are omitted and historical case ids remain distinct from re
   assert.equal(axvisor.seriesById.get('ivshmem-bench/send/256KiB').unit, 'Gbps');
   assert.deepEqual(axvisor.seriesById.get('ivshmem-bench/send/256KiB').values, [3.2 / 125]);
 });
+
+test('Starry Linux metrics pair within one build and never become cases or series', () => {
+  const [source] = normalizeHistory({
+    starry: [
+      {
+        date: '2026-11-01',
+        revision: 'aaaaaaa',
+        metrics: [
+          {name: 'demo-pair/throughput', unit: 'MB/s', value: 125},
+          {name: 'demo-pair/elapsed', unit: 'ms', value: 10},
+        ],
+      },
+      {
+        date: '2026-11-02',
+        revision: 'bbbbbbb',
+        metrics: [
+          {name: 'demo-pair/elapsed', unit: 'ms', value: 15},
+          {name: 'linux/demo-pair/throughput', unit: 'MB/s', value: 250},
+          {name: 'linux/demo-pair/orphan', unit: 'ms', value: 99},
+        ],
+      },
+      {
+        date: '2026-11-03',
+        revision: 'ccccccc',
+        metrics: [
+          {name: 'demo-pair/throughput', unit: 'MB/s', value: 500},
+          {name: 'linux/demo-pair/throughput', unit: 'MB/s', value: 1000},
+          {name: 'demo-pair/elapsed', unit: 'ms', value: 20},
+          {name: 'linux/demo-pair/elapsed', unit: 'ms', value: 40},
+        ],
+      },
+    ],
+  });
+
+  assert.deepEqual(source.cases.map((item) => item.id), ['demo-pair']);
+  assert.deepEqual(source.series.map((item) => item.id), [
+    'demo-pair/throughput',
+    'demo-pair/elapsed',
+  ]);
+  assert.equal(source.seriesById.has('linux/demo-pair/throughput'), false);
+  assert.equal(source.seriesById.has('linux/demo-pair/orphan'), false);
+  assert.deepEqual(source.builds.map((build) => build.metricCount), [2, 1, 2]);
+
+  const throughput = source.seriesById.get('demo-pair/throughput');
+  assert.equal(throughput.unit, 'Gbps');
+  assert.equal(throughput.linux.id, 'linux/demo-pair/throughput');
+  assert.equal(throughput.linux.unit, 'Gbps');
+  assert.deepEqual(throughput.linux.values, [null, null, 8]);
+
+  const elapsed = source.seriesById.get('demo-pair/elapsed');
+  assert.deepEqual(elapsed.linux.values, [null, null, 40]);
+});

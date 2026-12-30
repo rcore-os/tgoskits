@@ -91,7 +91,7 @@ Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU �
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 
-Benchmarks 清单中的 ArceOS 运行时内存对照和六个 Starry QEMU 性能 check 使用 `qcs`，直接使用自托管 host 环境；ArceOS 组件、AxVisor 与 Starry 的九个板卡性能 check 继续使用 `board` profile。
+Benchmarks 清单中的 ArceOS 运行时内存对照和六个 Starry QEMU 性能 check 使用 `qcs`，直接使用自托管 host 环境；ArceOS 组件、AxVisor 与 Starry 的九个板卡性能 check 继续使用 `board` profile。Starry 的 Linux 配对在原有 check 内顺序执行，不新增 `qcs` 或 `board` 的 Linux runner 行。
 
 ### 2.3 KVM 任务
 

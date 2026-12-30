@@ -57,9 +57,6 @@ TEST_SUITE_PATHS = (
     # Starry nightly performance apps live under `tests/benchmarks/starry`; their
     # paths must route to the same nightly checks instead of being ignored.
     (Path("tests/benchmarks/starry"), "starry"),
-    # ArceOS component benchmark apps live under `apps/arceos`; their paths
-    # must reach suite routing instead of being ignored as ordinary apps.
-    (Path("apps/arceos/component-bench"), "arceos"),
 )
 BOARD_ROOT = Path("platforms/axplat-dyn/boards")
 CI_OWNED_APP_INPUTS = (

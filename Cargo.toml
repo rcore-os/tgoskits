@@ -150,6 +150,9 @@ members = [
     "apps/starry/qemu/rust-hello/rust",
     "apps/zephyr/ivshmem/rust",
 
+    "tests/benchmarks/arceos/component-bench",
+    "tests/benchmarks/arceos/scheduler-latency-bench",
+    "tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/guest",
     "tests/benchmarks/arceos/bwbench-client",
     "tests/benchmarks/arceos/runtime-memory/guest",
     "tests/benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/guest",

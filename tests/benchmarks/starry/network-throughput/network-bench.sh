@@ -4,8 +4,10 @@ set -u
 duration=${STARRY_NETWORK_BENCH_DURATION:-10}
 cooldown=${STARRY_NETWORK_BENCH_COOLDOWN:-15}
 rounds=3
-result_dir=${TMPDIR:-/tmp}/starry-network-bench
+result_dir=${STARRY_NETWORK_BENCH_RESULT_DIR:-${TMPDIR:-/tmp}/starry-network-bench}
 summary_file=$result_dir/summary
+defer_failed=${STARRY_NETWORK_BENCH_DEFER_FAILED:-0}
+defer_passed=${STARRY_NETWORK_BENCH_DEFER_PASSED:-0}
 active_pids=
 
 cleanup() {
@@ -17,7 +19,7 @@ trap 'exit 1' HUP INT TERM
 
 fail() {
     printf '\nnetwork-bench: %s\n' "$1" >&2
-    echo STARRY_NETWORK_BENCH_FAILED
+    [ "$defer_failed" = 1 ] || echo STARRY_NETWORK_BENCH_FAILED
     exit 1
 }
 
@@ -235,7 +237,6 @@ print_summary() {
             "$s_run1" "$s_run2" "$s_run3" "$s_median"
     done <"$summary_file"
     printf '\n注：TX 表示板端发送、宿主机接收；RX 表示宿主机发送、板端接收。\n'
-    printf '\nSTARRY_NETWORK_BENCH_PASSED\n'
 }
 
 main() {
@@ -265,6 +266,7 @@ main() {
     run_case T06 "八流单向" "8-stream DUT TX" tx 8
     run_case T07 "四流单向" "4-stream DUT RX" rx 4
     print_summary
+    [ "$defer_passed" = 1 ] || printf '\nSTARRY_NETWORK_BENCH_PASSED\n'
 }
 
 main "$@"

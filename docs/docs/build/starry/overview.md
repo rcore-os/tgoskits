@@ -16,13 +16,15 @@ Starry 的固定内核构建单元使其命令围绕运行资产和扩展工作�
 | `build` / `qemu` / `uboot` / `board` | 构建内核并在相应运行目标启动 |
 | `test qemu` / `test board` | 运行 Starry 测试套件 |
 | `rootfs` | 拉取并准备默认 managed rootfs |
-| `app list/qemu/board` | 发现并运行 `apps/starry/` 的声明式应用用例，以及 `tests/benchmarks/starry/` 的 nightly 性能用例 |
+| `app list/qemu/board` | 发现并运行 `apps/starry/` 的声明式应用用例；`tests/benchmarks/starry/` 仍可显式做单端 smoke、长跑或协议诊断 |
 | `perf` | qperf 性能采集和报告 |
 | `kmod build` | 构建 Rust 或 C 可加载模块，并可注入 rootfs |
 | `defconfig <preset>` / `config ls/show` | 导出、列出或展示内置 Rust 配方 |
 | `quick-start` | 常用平台的便捷构建和运行入口 |
 
 默认 arch 是 `riscv64`。共享参数为 `--preset`、`--config`、`--arch`、`--target`、`--smp`、`--debug`；QEMU 额外接受 `--qemu-config`、`--rootfs` 和 `--rootfs-write-policy`。
+
+nightly 对比在同一任务中先运行 `cargo xtask benchmark --os linux --test <name>`，再运行 `cargo xtask benchmark --os starry --test <name>`。每条命令只启动所选系统。选项和配对规则见[基准验证](../../ci/testing/benchmarks)。
 
 ## 2. 配置选择
 
