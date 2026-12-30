@@ -40,6 +40,8 @@ struct CpuEndpoint {
     edge: notification::DeliveryEdge,
     state: AtomicU8,
     hard_calls: HardCallQueue,
+    #[cfg(feature = "fault-injection")]
+    claims: AtomicUsize,
 }
 
 impl CpuEndpoint {
@@ -48,6 +50,8 @@ impl CpuEndpoint {
             edge: notification::DeliveryEdge::new(),
             state: AtomicU8::new(IPI_CPU_NOT_READY),
             hard_calls: HardCallQueue::new(),
+            #[cfg(feature = "fault-injection")]
+            claims: AtomicUsize::new(0),
         }
     }
 }
@@ -183,6 +187,14 @@ fn send_ipi_to_cpu(cpu: CpuId, before_send: impl FnOnce(IpiTarget)) -> Result<()
     send_ipi(ipi_irq(), target)
 }
 
+/// Counts hardware acknowledgements on the receiving CPU, including
+/// notifications that carry no queued hard call.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn delivery_count_for_test(cpu: CpuId) -> Result<usize, IrqError> {
+    Ok(endpoint(cpu)?.claims.load(Ordering::Acquire))
+}
+
 /// Claims the acknowledged physical delivery before logical owners are
 /// inspected.
 ///
@@ -190,10 +202,11 @@ fn send_ipi_to_cpu(cpu: CpuId, before_send: impl FnOnce(IpiTarget)) -> Result<()
 /// controller state for this IPI. Otherwise a racing publisher can re-arm the
 /// software edge while the controller still treats the old IPI as in service.
 pub fn claim_current_delivery() {
-    endpoint(CpuId(this_cpu_id()))
-        .expect("current CPU must have a preallocated IPI endpoint")
-        .edge
-        .claim();
+    let local =
+        endpoint(CpuId(this_cpu_id())).expect("current CPU must have a preallocated IPI endpoint");
+    local.edge.claim();
+    #[cfg(feature = "fault-injection")]
+    local.claims.fetch_add(1, Ordering::Release);
 }
 
 /// Executes a raw operation synchronously on one CPU without allocation.

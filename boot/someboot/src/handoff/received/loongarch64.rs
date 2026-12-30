@@ -41,39 +41,22 @@ pub(crate) fn inherited_payload() -> Option<&'static HandoffRecord> {
     SNAPSHOT.as_ref()
 }
 
-fn receiver_map(payload: &HandoffRecord) -> crate::handoff::memory::BootMap {
+pub(crate) fn restore_inherited_memory_map() {
+    let Some(payload) = inherited_payload() else {
+        return;
+    };
     #[cfg(feature = "boot-resources")]
     let retained = crate::boot_resources::retained_resources(payload.resource_slice().unwrap())
         .expect("incompatible receiver resources");
     #[cfg(not(feature = "boot-resources"))]
     let retained = [];
-    payload
-        .receiver_map(&retained)
-        .expect("receiver memory map exceeds validated capacity")
-}
-
-pub(crate) fn restore_inherited_memory_map() {
-    let Some(payload) = inherited_payload() else {
-        return;
-    };
-    let map = receiver_map(payload);
-    crate::handoff::received::restore_inherited_memory_map(&map);
-}
-
-#[cfg(feature = "efi-handoff")]
-fn encode_kind(kind: MemoryType) -> Result<u32, crate::handoff::HandoffError> {
-    Ok(match kind {
-        MemoryType::Free => memory_kind::FREE,
-        MemoryType::Ram => memory_kind::RAM,
-        MemoryType::KImage => memory_kind::KIMAGE,
-        // The inherited wire format can retain runtime RAM as reserved
-        // when its mapping uses the same policy as ordinary reservations.
-        MemoryType::Reserved | MemoryType::FirmwareRuntime => memory_kind::RESERVED,
-        MemoryType::Mmio => memory_kind::MMIO,
-        MemoryType::PerCpuData => memory_kind::PER_CPU,
-        MemoryType::BootData | MemoryType::ReclaimableInitramfs => memory_kind::BOOT_DATA,
-        MemoryType::BootReclaimable => memory_kind::RECLAIMABLE,
-    })
+    let map = super::takeover::receiver_map_with_resources(
+        payload,
+        &retained,
+        crate::mem::kimage_range(),
+    )
+    .expect("invalid inherited memory map");
+    super::restore_inherited_memory_map(&map);
 }
 
 /// Export the frozen startup map plus ownership transfers completed afterward.
@@ -123,7 +106,7 @@ fn current_map<const N: usize>()
                 // The receiver re-applies exclusions from the retained FDT.
                 memory_kind::RESERVED
             }
-            (kind, mapping) if mapping == kind.default_mapping() => encode_kind(kind)?,
+            (kind, mapping) if mapping == kind.default_mapping() => memory_kind::encode(kind),
             _ => return Err(crate::handoff::HandoffError::InvalidProtocol),
         };
         map.regions[i] = MemoryRegion {

@@ -2,7 +2,7 @@
 
 ## 1. 测量对象
 
-测量对象是 AxVisor 上 ArceOS 客户机的任务切换。`apps/arceos/task-switch` 的 `bench_switch()` 测量主任务与 peer 的 yield 往返，`components/virtualization/axvm/tests/task_switch.rs` 负责客户机生命周期和输出完整性；这与宿主 vCPU 的调度切换不是同一个指标。
+测量对象是 AxVisor 上 ArceOS 客户机的任务切换。`tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/guest` 的 `bench_switch()` 测量主任务与 peer 的 yield 往返，`tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/task_switch.rs` 负责客户机生命周期和输出完整性；这与宿主 vCPU 的调度切换不是同一个指标。
 
 ### 1.1 工作量与单位
 
@@ -44,7 +44,7 @@ Linux v7.1 的 `lib/string.c` 定义正常内存复制契约，`arch/arm64/lib/m
 
 ### 2.4 GPIO 单引脚写入
 
-`apps/arceos/task-switch/src/gpio.rs::set_gpio_bit()` 的责任是更新选中引脚，不拥有同 bank 的其他输出。RK3588 GPIO V2 的数据寄存器以高 16 位选择本次写入的有效位，因此单引脚操作应只写对应半区的目标数据位与 write-enable 位，不读回并重写整个 bank。显式 `gpio3_clear_all()` 继续拥有原来的整 bank 清零语义，不能混用两种操作。
+`tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch/guest/src/gpio.rs::set_gpio_bit()` 的责任是更新选中引脚，不拥有同 bank 的其他输出。RK3588 GPIO V2 的数据寄存器以高 16 位选择本次写入的有效位，因此单引脚操作应只写对应半区的目标数据位与 write-enable 位，不读回并重写整个 bank。显式 `gpio3_clear_all()` 继续拥有原来的整 bank 清零语义，不能混用两种操作。
 
 Linux v7.1 `drivers/gpio/gpio-rockchip.c` 的 `rockchip_gpio_writel_bit()` 对 V2 采用相同单引脚 masked write。映射存活、32 位易失访问、引脚初始化和原有访问顺序保持不变，不移出计时区间、不删除 GPIO 信号。GPIO 访问属于仪器开销，与通用 `memcpy` 的运行成本分开归因。
 

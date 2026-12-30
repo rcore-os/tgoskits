@@ -117,6 +117,21 @@ pub struct CpuMask {
 }
 
 impl CpuMask {
+    /// Number of logical CPU indices representable by one mask.
+    pub const CAPACITY: usize = u128::BITS as usize;
+
+    /// Collects logical targets without truncating a sparse controller topology.
+    pub fn try_from_cpus(cpus: impl IntoIterator<Item = CpuId>) -> Result<Self, IrqError> {
+        let mut mask = Self::empty();
+        for cpu in cpus {
+            if cpu.0 >= Self::CAPACITY {
+                return Err(IrqError::InvalidCpu);
+            }
+            mask.insert(cpu);
+        }
+        Ok(mask)
+    }
+
     /// Creates an empty CPU mask.
     pub const fn empty() -> Self {
         Self { bits: 0 }
@@ -163,6 +178,28 @@ impl CpuMask {
         self.bits == 0
     }
 
+    pub(crate) const fn all() -> Self {
+        Self { bits: u128::MAX }
+    }
+
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self {
+            bits: self.bits | other.bits,
+        }
+    }
+
+    pub(crate) const fn intersection(self, other: Self) -> Self {
+        Self {
+            bits: self.bits & other.bits,
+        }
+    }
+
+    pub(crate) const fn without(self, other: Self) -> Self {
+        Self {
+            bits: self.bits & !other.bits,
+        }
+    }
+
     /// Iterates over the CPUs in this mask.
     pub fn iter(self) -> CpuMaskIter {
         CpuMaskIter { bits: self.bits }
@@ -193,19 +230,65 @@ pub enum IrqScope {
     /// The action is visible on every CPU.
     Global,
     /// The action is CPU-local and only visible to matching CPUs.
+    /// Platforms must dispatch local sources on their receiving CPU.
+    /// Counted threaded messages require [`Self::Global`].
     PerCpu {
         /// Target CPUs.
         cpus: CpuMask,
     },
 }
 
-/// Hardware routing preference for an IRQ line.
+impl IrqScope {
+    pub(crate) fn lines(self) -> impl Iterator<Item = Option<CpuId>> {
+        let (global, cpus) = match self {
+            Self::Global => (Some(None), CpuMask::empty()),
+            Self::PerCpu { cpus } => (None, cpus),
+        };
+        global.into_iter().chain(cpus.iter().map(Some))
+    }
+}
+
+/// The routing constraint of one action on a global IRQ.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IrqPlacement {
+    /// Keep the platform default, subject to housekeeping and existing owners.
+    #[default]
+    Default,
+    /// Require a route to this CPU. Registration fails if it is unavailable.
+    Fixed(CpuId),
+    /// Prefer this CPU but accept another single eligible target.
+    Prefer(CpuId),
+}
+
+/// Effective hardware routing of a global IRQ line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrqAffinity {
     /// The platform may route the line to any CPU.
     Any,
     /// Route the line to one fixed logical CPU.
     Fixed(CpuId),
+}
+
+/// Recoverable controller state for one global source. A disabled source
+/// still has a destination that must be restored after a failed change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IrqLineState {
+    /// The destination the controller will use on enable.
+    pub affinity: IrqAffinity,
+    /// Whether the controller currently admits delivery.
+    pub enabled: bool,
+}
+
+/// Persistent diagnostic for an isolated line. Recovery can only restore
+/// the pre-change configuration, never select a different destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IrqFault {
+    /// Failure that caused the attempted change to abort.
+    pub cause: IrqError,
+    /// Error encountered while trying to reach a safe state.
+    pub recovery: IrqError,
+    /// A failed mask leaves delivery unknown, even if the handler is detached.
+    pub mask_error: Option<IrqError>,
 }
 
 /// Execution contract for an IRQ action.
@@ -304,6 +387,9 @@ pub enum IrqError {
     /// The platform adapter does not support this operation.
     #[error("IRQ operation is not supported")]
     Unsupported,
+    /// The line is isolated. Inspect the registry fault before retrying recovery.
+    #[error("IRQ recovery failed and the line is quarantined")]
+    Quarantined,
     /// The platform controller reported an error.
     #[error("interrupt controller failed")]
     Controller,
@@ -341,14 +427,16 @@ pub(crate) enum IrqHandler {
 }
 
 /// External capabilities supplied by the OS/platform adapter.
-pub trait IrqOps {
+pub trait IrqOps: Sync {
     /// Saved local IRQ state.
     type LocalIrqState: Copy;
 
     /// Returns the current CPU.
     fn current_cpu(&self) -> CpuId;
 
-    /// Returns whether the CPU is online.
+    /// Reports whether this CPU can hold a hardware claim. Must cover every
+    /// index in the CPU mask, returning false for absent or not-yet-started
+    /// CPUs. An offline CPU must have retired all earlier entries.
     fn cpu_online(&self, cpu: CpuId) -> bool;
 
     /// Returns whether the current execution context is an IRQ context.
@@ -360,7 +448,9 @@ pub trait IrqOps {
     /// Restores local IRQ state saved by [`IrqOps::local_irq_save`].
     fn local_irq_restore(&self, state: Self::LocalIrqState);
 
-    /// Runs a thunk synchronously on the target CPU.
+    /// Runs a thunk synchronously on the target CPU, ordered after earlier
+    /// non-reentrant interrupt entries. On either success or failure the
+    /// thunk must no longer access the argument after this call returns.
     fn run_on_cpu_sync(
         &self,
         cpu: CpuId,
@@ -368,18 +458,37 @@ pub trait IrqOps {
         arg: *mut (),
     ) -> Result<(), IrqError>;
 
+    /// Fences a masked global IRQ on a possible receiver before changing
+    /// its route or owner. Earlier deliveries must have entered dispatch or
+    /// retired. Return an error if this cannot be established.
+    ///
+    /// The default orders non-reentrant entries. Controllers that can hold
+    /// an undelivered request behind the synchronization IPI must also check
+    /// the specific line on the receiver.
+    fn synchronize_entry(&self, _irq: IrqId, cpu: CpuId) -> Result<(), IrqError> {
+        self.run_on_cpu_sync(cpu, |_| {}, core::ptr::null_mut())
+    }
+
+    /// Returns all logical CPUs individually addressable by this controller.
+    ///
+    /// This control-plane query must not program the route, enable delivery or
+    /// change controller state. Online and housekeeping limits belong to the
+    /// registry. Return `Unsupported` if single-target routing is not known.
+    fn reachable_cpus(&self, _irq: IrqId) -> Result<CpuMask, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
+    /// Reads the committed destination and enable state under one controller
+    /// lock. The returned affinity must be usable for an actual restore.
+    /// Unsupported snapshots cannot be used to reprogram an existing line.
+    fn global_state(&self, _irq: IrqId) -> Result<IrqLineState, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
     /// Routes a global IRQ line to the requested CPU affinity.
     fn set_affinity(&self, _irq: IrqId, _affinity: IrqAffinity) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
     }
-
-    /// Reserves a line for one host action, including while the action is disabled.
-    fn claim_line(&self, _irq: IrqId) -> Result<(), IrqError> {
-        Ok(())
-    }
-
-    /// Releases one successful claim after rollback or removal of the action.
-    fn release_line(&self, _irq: IrqId) {}
 
     /// Enables or disables an IRQ line.
     fn set_enabled(&self, irq: IrqId, cpu: Option<CpuId>, enabled: bool) -> Result<(), IrqError>;
@@ -406,7 +515,7 @@ pub trait IrqOps {
 pub struct IrqRequest {
     pub(crate) handler: Option<IrqHandler>,
     pub(crate) scope: IrqScope,
-    pub(crate) affinity: IrqAffinity,
+    pub(crate) placement: IrqPlacement,
     pub(crate) execution: IrqExecution,
     pub(crate) hard_handler: bool,
     pub(crate) share_mode: ShareMode,
@@ -419,7 +528,7 @@ impl IrqRequest {
         Self {
             handler: Some(IrqHandler::NonReentrant(Box::new(handler))),
             scope: IrqScope::Global,
-            affinity: IrqAffinity::Any,
+            placement: IrqPlacement::Default,
             execution: IrqExecution::NonReentrant,
             hard_handler: false,
             share_mode: ShareMode::Exclusive,
@@ -434,7 +543,7 @@ impl IrqRequest {
         Self {
             handler: Some(IrqHandler::Concurrent(Box::new(handler))),
             scope: IrqScope::Global,
-            affinity: IrqAffinity::Any,
+            placement: IrqPlacement::Default,
             execution: IrqExecution::Concurrent,
             hard_handler: false,
             share_mode: ShareMode::Exclusive,
@@ -446,15 +555,20 @@ impl IrqRequest {
         matches!(self.handler.as_ref(), Some(IrqHandler::Concurrent(_)))
     }
 
+    /// Returns the requested scope for checking the platform IRQ identity.
+    pub const fn requested_scope(&self) -> IrqScope {
+        self.scope
+    }
+
     /// Sets the IRQ scope.
     pub fn scope(mut self, scope: IrqScope) -> Self {
         self.scope = scope;
         self
     }
 
-    /// Sets the IRQ affinity.
-    pub fn affinity(mut self, affinity: IrqAffinity) -> Self {
-        self.affinity = affinity;
+    /// Sets this action's placement policy. Per-CPU actions require `Default`.
+    pub fn placement(mut self, policy: IrqPlacement) -> Self {
+        self.placement = policy;
         self
     }
 
@@ -483,11 +597,6 @@ impl IrqRequest {
     pub fn auto_enable(mut self, auto_enable: AutoEnable) -> Self {
         self.auto_enable = auto_enable;
         self
-    }
-
-    /// Returns whether the action should be enabled after request.
-    pub const fn auto_enable_mode(&self) -> AutoEnable {
-        self.auto_enable
     }
 }
 

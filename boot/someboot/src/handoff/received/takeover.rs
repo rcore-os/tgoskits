@@ -8,6 +8,22 @@ use crate::{
     mem::{MemoryDescriptor, MemoryType},
 };
 
+#[cfg(any(test, target_arch = "loongarch64"))]
+pub(super) fn receiver_map_with_resources(
+    payload: &crate::handoff::protocol::HandoffRecord,
+    retained: &[ResourceSnapshot],
+    image: core::ops::Range<usize>,
+) -> Result<crate::handoff::memory::BootMap, crate::handoff::HandoffError> {
+    // The live allocation can include padding beyond the image loaded by the sender.
+    if !payload
+        .image
+        .contains(PhysicalRange::new(image.start as u64, image.len() as u64))
+    {
+        return Err(crate::handoff::HandoffError::InvalidTarget);
+    }
+    payload.receiver_map(retained)
+}
+
 pub(super) fn restore_regions(
     map: &crate::handoff::memory::BootMap,
     image: core::ops::Range<usize>,
@@ -18,7 +34,7 @@ pub(super) fn restore_regions(
     for region in &map.regions[..map.len] {
         let a = region.range.start as usize;
         let b = region.range.end().expect("validated boot memory range") as usize;
-        // The common early initializer inserts the target's actual KImage span.
+        // Keep the sender's allocation padding separate from the live image.
         let ranges = if a < end && b > start {
             [(a, b.min(start)), (a.max(end), b)]
         } else {
@@ -28,25 +44,13 @@ pub(super) fn restore_regions(
             if lo < hi {
                 push(MemoryDescriptor::new_with_range(
                     lo..hi,
-                    decode_kind(region.kind),
+                    memory_kind::decode(region.kind).expect("validated boot memory kind"),
                 ));
             }
         }
     }
-}
-
-fn decode_kind(kind: u32) -> MemoryType {
-    match kind {
-        memory_kind::FREE => MemoryType::Free,
-        memory_kind::RAM => MemoryType::Ram,
-        memory_kind::KIMAGE => MemoryType::KImage,
-        memory_kind::RESERVED => MemoryType::Reserved,
-        memory_kind::MMIO => MemoryType::Mmio,
-        memory_kind::PER_CPU => MemoryType::PerCpuData,
-        memory_kind::BOOT_DATA => MemoryType::BootData,
-        memory_kind::RECLAIMABLE => MemoryType::BootReclaimable,
-        _ => unreachable!("validated boot memory kind"),
-    }
+    // The boot planner requires complete coverage before reserving the image.
+    push(MemoryDescriptor::new_with_range(image, MemoryType::KImage));
 }
 
 pub(super) struct TakeoverReport {
@@ -152,7 +156,63 @@ mod tests {
     }
 
     #[test]
-    fn restore_skips_current_kernel_image_and_preserves_archive() {
+    fn inherited_map_claims_only_kernel_pages_inside_the_loaded_image() {
+        use crate::{
+            boot_resources::AllocationSnapshot,
+            handoff::{
+                HandoffError,
+                protocol::{HandoffRecord, MemoryRegion},
+            },
+            mem::{MemoryMap, insert_memory_descriptor},
+        };
+
+        let mut payload = HandoffRecord::empty();
+        payload.image = PhysicalRange::new(0x20_0000, 0x4000);
+        payload.caller_image = PhysicalRange::new(0x40_0000, 0x1000);
+        payload.allocation_count = 1;
+        payload.allocations[0] = AllocationSnapshot {
+            resource_id: 1,
+            range: PhysicalRange::new(0x20_0000, 0x20_0000),
+        };
+        payload.memory_map_len = 2;
+        payload.memory_map[0] = MemoryRegion {
+            range: payload.allocations[0].range,
+            kind: memory_kind::BOOT_DATA,
+            reserved: 0,
+        };
+        payload.memory_map[1] = MemoryRegion {
+            range: payload.caller_image,
+            kind: memory_kind::KIMAGE,
+            reserved: 0,
+        };
+        payload.validate().unwrap();
+
+        // The allocation's padding cannot cover a missing final image page.
+        assert!(matches!(
+            receiver_map_with_resources(&payload, &[], 0x20_1000..0x20_5000),
+            Err(HandoffError::InvalidTarget)
+        ));
+
+        let image = 0x20_1000..0x20_4000;
+        let receiver = receiver_map_with_resources(&payload, &[], image.clone()).unwrap();
+        let mut map = MemoryMap::new();
+        restore_regions(&receiver, image, |desc| {
+            insert_memory_descriptor(&mut map, desc).unwrap();
+        });
+        map.sort_unstable_by_key(|desc| desc.physical_start);
+        assert_eq!(
+            map.as_slice(),
+            &[
+                MemoryDescriptor::new_with_range(0x20_0000..0x20_1000, MemoryType::BootData),
+                MemoryDescriptor::new_with_range(0x20_1000..0x20_4000, MemoryType::KImage),
+                MemoryDescriptor::new_with_range(0x20_4000..0x40_0000, MemoryType::BootData),
+                MemoryDescriptor::new_with_range(0x40_0000..0x40_1000, MemoryType::BootReclaimable),
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_claims_only_current_kernel_pages_and_preserves_archive() {
         use crate::handoff::{memory::BootMap, protocol::MemoryRegion};
         let map = BootMap::from_regions(&[
             MemoryRegion {
@@ -167,7 +227,7 @@ mod tests {
             },
         ])
         .unwrap();
-        let mut out = core::array::from_fn::<_, 3, _>(|_| page(0, Free));
+        let mut out = core::array::from_fn::<_, 4, _>(|_| page(0, Free));
         let mut slots = out.iter_mut();
         restore_regions(&map, 0x2000..0x4000, |desc| *slots.next().unwrap() = desc);
         assert!(slots.next().is_none());
@@ -177,6 +237,7 @@ mod tests {
                 page(0x1000, BootData),
                 page(0x4000, BootData),
                 page(0x6000, BootData),
+                MemoryDescriptor::new_with_range(0x2000..0x4000, KImage),
             ]
         );
     }
@@ -293,7 +354,7 @@ mod tests {
             ..record.resources[0]
         }];
         let receiver = record.receiver_map(&retained).unwrap();
-        let mut map = core::array::from_fn::<_, 5, _>(|_| page(0, Free));
+        let mut map = core::array::from_fn::<_, 6, _>(|_| page(0, Free));
         let mut slots = map.iter_mut();
         restore_regions(&receiver, 0x1000..0x2000, |desc| {
             *slots.next().unwrap() = desc
@@ -312,6 +373,7 @@ mod tests {
                 page(0x5000, Free),
                 page(0x8000, BootData),
                 MemoryDescriptor::new_with_range(0x9000..0xb000, Free),
+                page(0x1000, KImage),
             ]
         );
         let report = report.unwrap();

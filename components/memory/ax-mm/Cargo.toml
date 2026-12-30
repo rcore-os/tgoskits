@@ -26,5 +26,10 @@ page-table-generic.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+ax-cpu.workspace = true
 ax-plat = {workspace = true, features = ["host-test"]}
 ax-percpu = {workspace = true, features = ["host-test"]}
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+# A versioned test dependency would create a publish cycle through ax-graphics.
+ax-runtime = { path = "../../runtime/ax-runtime", features = ["host-test"] }

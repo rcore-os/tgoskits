@@ -36,6 +36,8 @@ pub mod platform;
 pub mod power;
 #[cfg(any(test, target_arch = "riscv64"))]
 mod riscv_aia;
+#[cfg(any(test, target_arch = "riscv64"))]
+mod riscv_plic;
 /// Kernel callbacks and logical CPU binding used by the platform HAL.
 pub mod setup;
 
@@ -66,7 +68,7 @@ pub use platform::platform_name;
 pub use setup::KernelOp;
 pub use someboot::{
     FirmwareScanout, InitramfsRange, boot_entropy, boot_resources::PhysicalRange, bootargs,
-    draw_early_display, entry, fdt_addr, fdt_addr_phys, handoff::HandoffError, mem,
+    draw_early_display, entry, fdt_addr, fdt_addr_phys, fdt_bytes, handoff::HandoffError, mem,
     retire_early_display, rsdp_addr_phys, smp, take_early_display,
 };
 /// Declares the callback that continues secondary CPU startup in the kernel.
@@ -252,7 +254,12 @@ fn secondary_entry() {
     #[cfg(not(target_arch = "aarch64"))]
     someboot::set_kernel_page_table_paddr(meta.primary_table_paddr);
     arch::Plat::secondary_init();
-    irq::init_secondary_boot_irqs(meta.cpu_idx);
+    irq::init_secondary_boot_irqs(meta.cpu_idx).unwrap_or_else(|error| {
+        panic!(
+            "secondary CPU {} failed to initialize boot IRQs: {error:?}",
+            meta.cpu_idx
+        )
+    });
 
     unsafe extern "C" {
         fn __somehal_secondary(meta: &crate::smp::PerCpuMeta);

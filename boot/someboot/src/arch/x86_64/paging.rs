@@ -1,14 +1,10 @@
 use ax_cpu::paging::{DescriptorFlags, Pte};
 use page_table_generic::{MapConfig, TableMeta, VirtAddr};
-use ranges_ext::RangeOp;
 use x86::msr::rdmsr;
 
-use crate::{
-    arch::addrspace::{KERNEL_BASE, PERCPU_BASE, PHYS_VIRT_OFFSET},
-    mem::{
-        __kimage_va, BootMapView, BootMappingMemory, MemoryCache, MemoryDescriptor, NoMapError,
-        NoMapRegions, PageTableInfo, PteConfig, cpu_area_phys_to_virt, page_size,
-    },
+use crate::mem::{
+    __kimage_va, BootMapView, BootMappingMemory, MemoryCache, MemoryDescriptor, NoMapError,
+    NoMapRegions, PageTableInfo, PteConfig, page_size,
 };
 
 /// Boot mapping policy over the CPU-owned native descriptor.
@@ -117,14 +113,13 @@ pub fn enable_mmu(memory: BootMappingMemory) -> ! {
 fn for_each_boot_alias<E: From<NoMapError>>(
     excluded: &crate::mem::NoMapRegions,
     range: core::ops::Range<usize>,
+    offset: usize,
     mut visit: impl FnMut(usize, usize, usize) -> Result<(), E>,
 ) -> Result<(), E> {
     for fragment in excluded.subtract(range)? {
         let start = fragment.start;
         visit(start, start, fragment.len())?;
-        let alias = start
-            .checked_add(PHYS_VIRT_OFFSET)
-            .ok_or(NoMapError::InvalidRange)?;
+        let alias = start.checked_add(offset).ok_or(NoMapError::InvalidRange)?;
         visit(alias, start, fragment.len())?;
     }
     Ok(())
@@ -137,8 +132,7 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
 ) -> Result<(), E> {
     use crate::mem::mmu::MappingPurpose;
     let excluded = inputs.excluded;
-    let kernel = inputs.kernel.clone();
-    let percpu = inputs.percpu.clone();
+    let offset = inputs.layout.direct_map.offset;
     let mut request = |name, vaddr, paddr, size, pte, allow_huge| {
         visit(
             MappingPurpose::Memory(name),
@@ -155,7 +149,7 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
     for region in map.iter() {
         let size = region
             .size_in_bytes
-            .checked_next_multiple_of(page_size())
+            .checked_next_multiple_of(crate::consts::PAGE_SIZE)
             .ok_or(NoMapError::InvalidRange)?;
         if size == 0 {
             continue;
@@ -178,10 +172,15 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
         for_each_boot_alias(
             excluded,
             region.physical_start..end,
+            offset,
             |vaddr, paddr, size| request(name, vaddr, paddr, size, pte, true),
         )?;
     }
 
+    let image = &inputs.layout.image;
+    if inputs.layout.direct_map.is_direct(image) {
+        return Ok(());
+    }
     let pte = PteConfig {
         read: true,
         writable: true,
@@ -192,17 +191,9 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
     };
     request(
         crate::mem::MemoryType::KImage,
-        inputs.kernel_va,
-        kernel.start,
-        kernel.len(),
-        pte,
-        true,
-    )?;
-    request(
-        crate::mem::MemoryType::PerCpuData,
-        cpu_area_phys_to_virt(percpu.start) as usize,
-        percpu.start,
-        percpu.len(),
+        image.virt.start,
+        image.phys.start,
+        image.phys.len(),
         pte,
         true,
     )
@@ -221,27 +212,23 @@ pub(crate) fn reserve_fixed_resources(
     lapic: usize,
     cpu_count: usize,
 ) -> Result<(), NoMapError> {
-    use crate::mem::{MemoryCache, MemoryMapping, MemoryType, reserve_platform_region};
+    use crate::mem::{MemoryType, ram::is_boot_ram, reserve_platform_region};
 
     let page = crate::consts::PAGE_SIZE;
     if cpu_count > 1 {
         // Claim the SIPI page before the low-memory policy hides which RAM
         // was free. A pre-existing reservation belongs to another owner.
         let start = super::power::AP_TRAMPOLINE_PADDR;
-        let range = start..start + page;
+        let end = start.checked_add(page).ok_or(NoMapError::InvalidRange)?;
+        let range = start..end;
         excluded.ensure_mappable(range.clone())?;
         if !map.iter().any(|entry| {
-            entry.memory_type == MemoryType::Free
+            is_boot_ram(entry)
                 && entry.physical_start <= start
-                && range.end <= entry.range().end
-                && matches!(
-                    entry.mapping,
-                    MemoryMapping::Mapped {
-                        cache: MemoryCache::Normal,
-                        writable: true,
-                        ..
-                    }
-                )
+                && entry
+                    .physical_start
+                    .checked_add(entry.size_in_bytes)
+                    .is_some_and(|entry_end| end <= entry_end)
         }) {
             return Err(NoMapError::ReservationConflict);
         }
@@ -273,9 +260,9 @@ pub(crate) fn reserve_fixed_resources(
 }
 
 fn setup_page_table(memory: BootMappingMemory) -> anyhow::Result<()> {
-    let table = memory.mappings.build()?;
+    let (table, layout) = memory.mappings.build()?;
     let root = table.root_paddr();
-    crate::mem::mmu::set_boot_table(table);
+    crate::mem::mmu::set_boot_table(table, layout);
     // The boot page tables contain NX leaf mappings. Enable NXE before
     // loading them, otherwise x86_64 treats the NX bit as reserved.
     // SAFETY: early CPL0 boot owns NX-capable page tables.
@@ -300,21 +287,10 @@ pub fn set_table(info: PageTableInfo) {
     super::trap::set_cr3(info.addr.into());
 }
 
-pub fn virt_to_phys(vaddr: *const u8) -> usize {
-    let vaddr = vaddr as usize;
-    if crate::smp::cpu_area_virtual_region().contains(&vaddr) {
-        vaddr - PERCPU_BASE
-    } else if vaddr >= KERNEL_BASE {
-        crate::mem::__kimage_va_to_pa(vaddr as *const u8)
-    } else if vaddr >= PHYS_VIRT_OFFSET {
-        vaddr - PHYS_VIRT_OFFSET
-    } else {
-        vaddr
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use ranges_ext::RangeOp;
+
     use super::*;
 
     #[test]
@@ -419,12 +395,15 @@ mod tests {
 
     #[test]
     fn reserved_hole_is_absent_from_both_boot_aliases() {
+        use crate::arch::addrspace::PHYS_VIRT_OFFSET;
+
         let mut excluded = crate::mem::NoMapRegions::default();
         excluded.insert(0x2000..0x3000).unwrap();
         let mut mappings = alloc::vec::Vec::new();
         for_each_boot_alias(
             &excluded,
             0x1000..0x5000,
+            PHYS_VIRT_OFFSET,
             |vaddr, paddr, size| -> Result<(), NoMapError> {
                 mappings.push((vaddr, paddr, size));
                 Ok(())

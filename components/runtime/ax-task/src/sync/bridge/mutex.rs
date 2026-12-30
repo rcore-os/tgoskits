@@ -1,11 +1,6 @@
 //! Complete external PI-mutex transactions backed by native scheduler state.
 
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    panic::Location,
-    sync::atomic::{AtomicU8, AtomicU64},
-};
+use core::panic::Location;
 
 #[cfg(feature = "lockdep")]
 use {
@@ -14,41 +9,12 @@ use {
 };
 
 use super::{Cleanup, lockdep::LockClass};
-use crate::sync::mutex::{
-    PI_MUTEX_WAIT_STORAGE_WORDS, PiMutexAlgorithm, PiMutexCoreView, destroy_pi_mutex_storage,
-};
-
-/// Borrowed fixed storage for one external PI mutex.
-#[derive(Clone, Copy)]
-pub struct MutexStorage<'lock> {
-    /// Atomic owner word used by the scheduler priority-inheritance state.
-    pub owner: &'lock AtomicU64,
-    /// Generation counter used to reject stale waiters and handoffs.
-    pub generation: &'lock AtomicU64,
-    /// Atomic waiter-state word for the mutex protocol.
-    pub wait_state: &'lock AtomicU8,
-    /// Inline fixed storage for scheduler-owned waiter records.
-    pub wait_words: &'lock UnsafeCell<[MaybeUninit<usize>; PI_MUTEX_WAIT_STORAGE_WORDS]>,
-}
-
-/// Exclusive fixed storage borrowed while an external PI mutex is destroyed.
-pub struct MutexStorageMut<'lock> {
-    /// Exclusive reference to the atomic owner word.
-    pub owner: &'lock mut AtomicU64,
-    /// Exclusive reference to the waiter generation counter.
-    pub generation: &'lock mut AtomicU64,
-    /// Exclusive reference to the atomic waiter-state word.
-    pub wait_state: &'lock mut AtomicU8,
-    /// Exclusive reference to the inline waiter storage.
-    pub wait_words: &'lock mut UnsafeCell<[MaybeUninit<usize>; PI_MUTEX_WAIT_STORAGE_WORDS]>,
-}
+pub use crate::sync::mutex::MutexStorage;
 
 /// One complete external PI-mutex acquisition request.
 pub struct MutexAcquireRequest<'lock> {
     /// Borrowed inline storage for this external PI mutex.
-    pub storage: MutexStorage<'lock>,
-    /// Shared monotonic sequence used to assign waiter identities.
-    pub next_waiter_sequence: &'lock AtomicU64,
+    pub storage: &'lock MutexStorage,
     /// Lockdep class metadata for dependency tracking.
     pub class: LockClass<'lock>,
     /// Lock address used as the lockdep instance key.
@@ -66,8 +32,7 @@ pub struct MutexAcquireRequest<'lock> {
 /// Any non-null class key must point to a live static `Location`.
 pub unsafe fn mutex_acquire(request: MutexAcquireRequest<'_>) {
     let lockdep = prepare_lockdep(&request, false);
-    let algorithm = PiMutexAlgorithm::new(request.storage.core(), request.next_waiter_sequence);
-    algorithm.lock_pi();
+    request.storage.algorithm().lock_pi();
     finish_acquire(request.storage, lockdep, true);
 }
 
@@ -78,8 +43,7 @@ pub unsafe fn mutex_acquire(request: MutexAcquireRequest<'_>) {
 /// lock-class metadata, as required by [`mutex_acquire`].
 pub unsafe fn mutex_try_acquire(request: MutexAcquireRequest<'_>) -> bool {
     let lockdep = prepare_lockdep(&request, true);
-    let algorithm = PiMutexAlgorithm::new(request.storage.core(), request.next_waiter_sequence);
-    let acquired = algorithm.try_lock_pi();
+    let acquired = request.storage.algorithm().try_lock_pi();
     finish_acquire(request.storage, lockdep, acquired);
     acquired
 }
@@ -89,11 +53,11 @@ pub unsafe fn mutex_try_acquire(request: MutexAcquireRequest<'_>) -> bool {
 /// # Safety
 /// The current task owns the native mutex and its matching diagnostic
 /// acquisition at `lock_addr`. Access through the guard has already ended.
-pub unsafe fn mutex_release(storage: MutexStorage<'_>, lock_addr: usize) {
+pub unsafe fn mutex_release(storage: &MutexStorage, lock_addr: usize) {
     let _release = Cleanup::new(|| {
         // SAFETY: the current task retains authority through the complete
         // native PI unlock or handoff, even if diagnostics unwind.
-        unsafe { PiMutexAlgorithm::unlock_core(storage.core()) };
+        unsafe { storage.algorithm().unlock_pi() };
     });
     release_lockdep(lock_addr);
 }
@@ -103,44 +67,19 @@ pub unsafe fn mutex_release(storage: MutexStorage<'_>, lock_addr: usize) {
 /// # Safety
 /// The current task owns the forgotten guard and no references from it
 /// remain live. `lock_addr` identifies its original diagnostic registration.
-pub unsafe fn mutex_force_release(storage: MutexStorage<'_>, lock_addr: usize) {
+pub unsafe fn mutex_force_release(storage: &MutexStorage, lock_addr: usize) {
     // SAFETY: the forgotten guard gives the caller the same release authority.
     unsafe { mutex_release(storage, lock_addr) };
 }
 
 /// Returns whether the current task owns an external PI mutex.
-pub fn mutex_is_owned_by_current(storage: MutexStorage<'_>) -> bool {
-    PiMutexAlgorithm::core_is_owned_by_current(storage.core())
+pub fn mutex_is_owned_by_current(storage: &MutexStorage) -> bool {
+    storage.algorithm().is_owned_by_current()
 }
 
 /// Returns whether an external PI mutex has an owner or pending handoff.
-pub fn mutex_is_locked(storage: MutexStorage<'_>) -> bool {
-    PiMutexAlgorithm::core_is_locked(storage.core())
-}
-
-/// Destroys scheduler-owned inline waiter state after the wrapper is unique.
-///
-/// # Safety
-/// All fields must belong to the same native PI mutex. The waiter state and
-/// inline buffer must be a matching pair maintained by the PI algorithm.
-pub unsafe fn mutex_destroy(storage: MutexStorageMut<'_>) {
-    destroy_pi_mutex_storage(
-        storage.owner,
-        storage.generation,
-        storage.wait_state,
-        storage.wait_words,
-    );
-}
-
-impl<'lock> MutexStorage<'lock> {
-    fn core(self) -> PiMutexCoreView<'lock> {
-        PiMutexCoreView::from_parts(
-            self.owner,
-            self.generation,
-            self.wait_state,
-            self.wait_words,
-        )
-    }
+pub fn mutex_is_locked(storage: &MutexStorage) -> bool {
+    storage.algorithm().is_locked()
 }
 
 #[cfg(feature = "lockdep")]
@@ -167,13 +106,13 @@ fn prepare_lockdep(request: &MutexAcquireRequest<'_>, is_try: bool) -> LockdepAc
     LockdepAcquire
 }
 
-fn finish_acquire(storage: MutexStorage<'_>, lockdep: LockdepAcquire, acquired: bool) {
+fn finish_acquire(storage: &MutexStorage, lockdep: LockdepAcquire, acquired: bool) {
     let rollback = acquired.then(|| {
         Cleanup::new(move || {
             // SAFETY: only a successful native acquisition arms this action.
             // Lockdep validates before pushing a held record. Use the physical
             // PI unlock path, not a diagnostic pop of an uncommitted record.
-            unsafe { PiMutexAlgorithm::unlock_core(storage.core()) };
+            unsafe { storage.algorithm().unlock_pi() };
         })
     });
     #[cfg(feature = "lockdep")]

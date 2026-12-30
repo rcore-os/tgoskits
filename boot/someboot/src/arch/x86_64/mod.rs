@@ -37,15 +37,14 @@ impl ArchTrait for Arch {
     fn _va(paddr: usize) -> *mut u8 {
         // EFI computes its final virtual map before CR3 is replaced.
         // phys_to_virt() selects the live identity mapping during that phase.
-        paddr.wrapping_add(addrspace::PHYS_VIRT_OFFSET) as *mut u8
+        paddr
+            .checked_add(addrspace::PHYS_VIRT_OFFSET)
+            .expect("x86_64 direct-map address must fit the validated boot layout")
+            as *mut u8
     }
 
     fn _io(paddr: usize) -> *mut u8 {
         Self::_va(paddr)
-    }
-
-    fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
-        (paddr + addrspace::PERCPU_BASE) as *mut u8
     }
 
     fn cpu_current_hartid() -> usize {
@@ -67,10 +66,6 @@ impl ArchTrait for Arch {
 
     fn trap_addr() -> usize {
         trap::trap_addr()
-    }
-
-    fn virt_to_phys(vaddr: *const u8) -> usize {
-        paging::virt_to_phys(vaddr)
     }
 
     fn virtual_address_space()

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     arceos::{ArceOS, build, rootfs},
+    axvisor::guest_build,
     context::SnapshotPersistence,
     execution::{host_http::HostHttpServerGuard, host_udp::HostUdpEchoGuard, qemu as qemu_test},
 };
@@ -17,6 +18,7 @@ pub(crate) fn resolve_qemu_case(
     arceos: &ArceOS,
     target: &str,
     case: ArceosQemuCase,
+    selection_env: impl IntoIterator<Item = (String, String)>,
 ) -> anyhow::Result<ResolvedArceosQemuCase> {
     qemu_test::validate_test_qemu_rootfs_write_policy(&case.case.qemu_config_path, "ArceOS")?;
     let request = arceos.prepare_request(
@@ -43,7 +45,15 @@ pub(crate) fn resolve_qemu_case(
             );
         }
     }
+    cargo.env.extend(selection_env);
+    let builds = guest_build::resolve_arceos_qemu(
+        &arceos.app,
+        &case.case.qemu_config_path,
+        &request.arch,
+        &mut cargo,
+    )?;
     Ok(ResolvedArceosQemuCase {
+        builds,
         files,
         case,
         request,
@@ -59,7 +69,7 @@ pub(crate) async fn prepare_qemu_cases(
 ) -> anyhow::Result<Vec<PreparedArceosQemuCase>> {
     let resolved = cases
         .into_iter()
-        .map(|case| resolve_qemu_case(arceos, target, case))
+        .map(|case| resolve_qemu_case(arceos, target, case, []))
         .collect::<anyhow::Result<Vec<_>>>()?;
     prepare_resolved_qemu_cases(arceos, resolved, configure).await
 }
@@ -71,6 +81,7 @@ pub(crate) async fn prepare_resolved_qemu_cases(
 ) -> anyhow::Result<Vec<PreparedArceosQemuCase>> {
     let mut prepared = Vec::with_capacity(cases.len());
     for ResolvedArceosQemuCase {
+        builds,
         files,
         case,
         request,
@@ -98,12 +109,16 @@ pub(crate) async fn prepare_resolved_qemu_cases(
             configure(&mut qemu, case.feature.as_deref());
         }
         qemu_test::apply_timeout_scale(&mut qemu);
-        crate::axvisor::guest_build::prepare_with_env(
-            &mut arceos.app,
-            &case.case.qemu_config_path,
-            &[("AXBUILD_ARCH", request.arch.clone())],
-        )
-        .await?;
+        if let Some(builds) = builds {
+            guest_build::prepare_builds(
+                &mut arceos.app,
+                &case.case.qemu_config_path,
+                &[("AXBUILD_ARCH", request.arch.clone())],
+                builds,
+                Some((&request.arch, &cargo)),
+            )
+            .await?;
+        }
         qemu_test::prepare_host_initramfs(
             arceos.app.workspace_root(),
             arceos.app.target_dir(),
@@ -167,21 +182,22 @@ pub(crate) async fn run_qemu_case(
     if let Some(archive) = &symbol_initramfs {
         qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
     }
-    let serial_rx = if case.case.feature.as_deref() == Some("serial-rx") {
-        Some(super::serial_rx::SerialRxFixture::start(&mut qemu).await?)
-    } else {
-        None
-    };
+    let serial = super::serial_rx::start(
+        &case.case.case.qemu_config_path,
+        &mut qemu,
+        &case.case.features,
+        host_udp_echo.as_ref().map(|echo| echo.reply.clone()),
+    )?;
     let result = arceos
         .app
         .run_qemu_with_axtest_coverage(&case.cargo, qemu)
         .await
         .with_context(|| format!("failed to run ArceOS rust qemu test case `{case_name}`"));
     let udp_result = host_udp_echo.map(HostUdpEchoGuard::finish).transpose();
-    if let Some(fixture) = serial_rx {
-        fixture.finish().await?;
-    }
+    // Join the peer on both success and early exit, before propagating either error.
+    let serial_result = serial.map(|checks| checks.finish()).transpose();
     result?;
+    serial_result?;
     udp_result?;
     if case.verify_pcm_output
         && let Some(recording) = pcm_waveform

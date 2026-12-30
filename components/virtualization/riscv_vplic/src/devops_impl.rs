@@ -195,6 +195,18 @@ impl VPlicGlobal {
         self.with_state_mut(|state| state.clear_pending(irq_id))
     }
 
+    /// Retires one device input, including a claim left active by a stopped
+    /// guest. Other inputs and the guest's routing registers are preserved.
+    pub fn reset_input(&self, irq_id: usize) -> VplicResult {
+        self.with_state_mut(|state| {
+            state.validate_assigned_irq(irq_id)?;
+            state.pending_irqs.set(irq_id, false);
+            state.active_irqs.set(irq_id, false);
+            state.line_asserted_irqs.set(irq_id, false);
+            Ok(())
+        })
+    }
+
     /// Updates one level-triggered input without splitting line and pending
     /// updates across independent locks.
     pub fn set_irq_line_level(&self, irq_id: usize, asserted: bool) -> VplicResult<bool> {
@@ -344,9 +356,8 @@ impl VPlicGlobal {
     /// Writes a virtual PLIC MMIO register.
     ///
     /// Only 32-bit (Dword) accesses are supported.
-    /// Write operations are forwarded to the host PLIC for most registers.
-    /// Writes to the pending register are used for interrupt injection by the hypervisor.
-    /// Writes to the claim/complete register complete interrupt handling.
+    /// Guest writes cannot publish pending sources. Device owners inject
+    /// through the typed pending and line-level interfaces.
     pub fn write_register(
         &self,
         addr: GuestPhysAddr,
@@ -389,26 +400,8 @@ impl VPlicGlobal {
                     state.registers.priorities[reg / 4] = val as u32;
                     Ok(None)
                 }
-                // pending (Here is uesd for hyperivosr to inject pending IRQs, later should move it to a separate interface)
-                PLIC_PENDING_OFFSET..PLIC_ENABLE_OFFSET => {
-                    // Note: here append, not overwrite.
-                    let reg_index = (reg - PLIC_PENDING_OFFSET) / 4;
-                    if reg_index >= PLIC_PENDING_WORDS {
-                        return Ok(None);
-                    }
-                    let val = val as u32;
-                    let mut bit_mask: u32 = 1;
-                    for i in 0..32 {
-                        if (val & bit_mask) != 0 {
-                            let irq_id = reg_index * 32 + i;
-                            if irq_id != 0 {
-                                state.update_pending_irq(irq_id, true)?;
-                            }
-                        }
-                        bit_mask <<= 1;
-                    }
-                    Ok(None)
-                }
+                // The guest observes gateway requests but cannot create one.
+                PLIC_PENDING_OFFSET..PLIC_ENABLE_OFFSET => Ok(None),
                 // enable
                 PLIC_ENABLE_OFFSET..PLIC_CONTEXT_CTRL_OFFSET => {
                     let context_id = (reg - PLIC_ENABLE_OFFSET) / PLIC_ENABLE_STRIDE;
@@ -458,21 +451,20 @@ impl VPlicGlobal {
                     }
                     let irq_id = val;
 
-                    if irq_id == 0 || irq_id >= PLIC_NUM_SOURCES {
+                    // PLIC 1.0 chapter 9 ignores a completion for a source not
+                    // enabled in the writing context. It need not match
+                    // that context's most recently claimed ID.
+                    if irq_id == 0
+                        || irq_id >= PLIC_NUM_SOURCES
+                        || state.context_enable_mask(context_id, irq_id / 32)?
+                            & (1 << (irq_id % 32))
+                            == 0
+                    {
                         return Ok(None);
                     }
-                    if !state.active_irqs.get(irq_id) {
-                        return Ok(None);
-                    }
-
-                    // Completion belongs to the virtual controller. An
-                    // optional host transaction is reported only after this
-                    // canonical transition and every controller lock release.
-                    state.active_irqs.set(irq_id, false);
-                    if state.line_asserted_irqs.get(irq_id) {
-                        state.pending_irqs.set(irq_id, true);
-                    }
-                    Ok(Some(VplicCompletion::new(irq_id)))
+                    Ok(state
+                        .complete_source(irq_id)?
+                        .then(|| VplicCompletion::new(irq_id)))
                 }
                 _ => Err(VplicError::UnsupportedRegister {
                     operation: "write",

@@ -19,10 +19,30 @@ const UEFI_TARGETS: &[Target] = &[
 ];
 
 fn main() {
-    if std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() != Some(std::ffi::OsStr::new("uefi")) {
+    emit_frontend_cfgs();
+    if std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some(std::ffi::OsStr::new("uefi")) {
+        configure_uefi_linker();
+    }
+}
+
+fn emit_frontend_cfgs() {
+    println!("cargo:rustc-check-cfg=cfg(axloader_arceos_efi)");
+    println!("cargo:rustc-check-cfg=cfg(axloader_arceos_direct)");
+
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os == "uefi" {
         return;
     }
 
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if arch == "loongarch64" && std::env::var_os("CARGO_FEATURE_ARCEOS_EFI").is_some() {
+        println!("cargo:rustc-cfg=axloader_arceos_efi");
+    } else if arch == "aarch64" && std::env::var_os("CARGO_FEATURE_ARCEOS_DIRECT").is_some() {
+        println!("cargo:rustc-cfg=axloader_arceos_direct");
+    }
+}
+
+fn configure_uefi_linker() {
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "unknown".to_string());
     let Some(target_info) = UEFI_TARGETS

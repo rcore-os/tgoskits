@@ -459,8 +459,11 @@ name = "arceos-helloworld"
 version = "0.1.0"
 dependencies = [
  "ax-alloc",
+ "ax-cpu",
  "ax-fs-ng",
+ "ax-mm",
  "ax-plat",
+ "ax-runtime",
  "ax-std",
  "axplat-dyn",
  "some-serial",
@@ -566,6 +569,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-startup-shell"
+version = "0.1.0"
+dependencies = [
+ "arceos",
+ "ax-std",
+ "axplat-dyn",
+]
+
+[[package]]
 name = "arceos-test-build"
 version = "0.1.0"
 dependencies = [
@@ -610,6 +622,8 @@ dependencies = [
  "rdif-block",
  "rdif-iommu",
  "rdrive",
+ "someboot",
+ "somehal",
  "toml",
  "virtio-drivers",
  "zerocopy",
@@ -665,6 +679,18 @@ dependencies = [
  "arceos",
  "ax-std",
  "axplat-dyn",
+]
+
+[[package]]
+name = "arceos-warm-target"
+version = "0.1.0"
+dependencies = [
+ "arceos",
+ "ax-alloc",
+ "ax-plat",
+ "ax-std",
+ "axplat-dyn",
+ "someboot",
 ]
 
 [[package]]
@@ -1114,6 +1140,7 @@ dependencies = [
  "cv181x-clock",
  "cv181x-sdhci",
  "dma-api",
+ "dwmac",
  "dwmmc-host",
  "eth-intel",
  "fdt-edit",
@@ -1266,6 +1293,7 @@ dependencies = [
  "ax-sync",
  "irq-framework",
  "log",
+ "rdif-intc",
 ]
 
 [[package]]
@@ -1331,12 +1359,14 @@ name = "ax-mm"
 version = "0.8.4"
 dependencies = [
  "ax-alloc",
+ "ax-cpu",
  "ax-irq",
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-memory-set",
  "ax-percpu",
  "ax-plat",
+ "ax-runtime",
  "ax-sync",
  "dma-api",
  "log",
@@ -1810,12 +1840,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arceos",
+ "ax-alloc",
+ "ax-cpu",
+ "ax-driver",
+ "ax-fs-ng",
  "ax-net",
  "ax-plat",
  "ax-runtime",
  "ax-std",
  "axplat-dyn",
  "efi-boot",
+ "fdt-edit",
+ "fdt-raw",
  "httpboot-protocol",
  "object 0.40.0",
  "serde",
@@ -1857,6 +1893,8 @@ dependencies = [
  "ax-memory-addr",
  "ax-percpu",
  "ax-plat",
+ "ax-riscv-plic",
+ "ax-sync",
  "axklib",
  "axplat-arch",
  "cpu-local",
@@ -2131,7 +2169,6 @@ dependencies = [
  "fdt-raw",
  "irq-framework",
  "log",
- "loom",
  "mmio-api",
  "page-table-generic",
  "paste",
@@ -3643,6 +3680,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "dwmac"
+version = "0.1.0"
+dependencies = [
+ "dma-api",
+ "log",
+ "mbarrier",
+ "mmio-api",
+ "rdif-eth",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "dwmmc-host"
 version = "0.4.2"
 dependencies = [
@@ -4560,9 +4609,9 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "httpboot-protocol"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5a6a37360f8e0a87c87910b50a48cb501bfbd8b9182769ae914d4797e311db5"
+checksum = "65f517c2905f5972226488124588b8a44a3e043bb56d994a6e158481629a97a2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4993,6 +5042,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 name = "irq-framework"
 version = "0.5.0"
 dependencies = [
+ "log",
  "thiserror 2.0.21",
 ]
 
@@ -6328,9 +6378,9 @@ dependencies = [
 
 [[package]]
 name = "ostool"
-version = "0.33.3"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b60588b0bf1fed7707b7135f87a8e4699076132fa4f9897a22e71fe4e7ede557"
+checksum = "7df368e41e02c9ab4ab168324dbb617b6b3f2c9501c4ccf645e6a557d0a9b519"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6372,9 +6422,9 @@ dependencies = [
 
 [[package]]
 name = "ostool-core"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249c261f050fd3d242f18cba3b25cd5dbdd5dd251f4ed7b00af84014f05f63d1"
+checksum = "b9467b96ee37ba086b1864dc8c0e79efa2860b9fe20364d4819387ad05aeec49"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6400,9 +6450,9 @@ dependencies = [
 
 [[package]]
 name = "ostool-serial"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8971d34e1fb1e8dbf4d64a48a1933fc5decf7eafa4e34f954f53f2f91147030"
+checksum = "e312ae953cecca018551bae1b58e3c821ce0dc7e8bf73d46163b46e091182b15"
 dependencies = [
  "futures-util",
  "httpboot-protocol",
@@ -6418,9 +6468,9 @@ dependencies = [
 
 [[package]]
 name = "ostool-service"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32994020958a11c200740f6515d93e8ee8ddae06576b5dca6f2afab20af47e79"
+checksum = "f69c6e53e4df24b187478af51b7d791c6125d196bb7c61e9ed3448e8738a33b9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8867,6 +8917,7 @@ dependencies = [
  "arm-gic-driver",
  "ax-cpu",
  "ax-crate-interface",
+ "ax-irq",
  "ax-lazyinit",
  "ax-percpu",
  "ax-plat",
@@ -9036,6 +9087,7 @@ dependencies = [
  "kmod-loader",
  "kmod-tools",
  "kprobe",
+ "kvm-uapi",
  "linux-drm-uapi",
  "linux-raw-sys",
  "lock_api 0.4.14",
@@ -9046,6 +9098,7 @@ dependencies = [
  "media-uvc",
  "num_enum",
  "ouroboros",
+ "page-table-generic",
  "rand 0.10.5",
  "rbpf",
  "rdif-audio",
@@ -10492,6 +10545,7 @@ dependencies = [
 name = "uvc-fps"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "norm-uvc-sys",
 ]
 

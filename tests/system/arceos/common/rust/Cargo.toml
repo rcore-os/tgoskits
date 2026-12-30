@@ -30,7 +30,7 @@ task-kernel-timer = ["task-runtime"]
 task-nohz-full = ["task-runtime", "ax-std/ipi"]
 task-executor = ["task-runtime"]
 task-tls = ["task-runtime", "ax-std/tls", "ax-std/alloc"]
-task-pi-mutex = ["task-runtime", "dep:ax-task", "ax-task/fault-injection"]
+task-pi-mutex = ["task-runtime", "dep:ax-task", "ax-task/fault-injection", "dep:ax-sync"]
 task-preempt-guard = ["task-runtime"]
 task-priority = ["task-runtime", "ax-std/alloc"]
 task-rt-policy = ["task-runtime", "ax-std/alloc"]
@@ -39,7 +39,7 @@ task-scheduler-tick-pause = ["task-runtime", "dep:ax-runtime", "ax-runtime/sched
 task-sleep = ["task-runtime"]
 task-stack-guard-page = ["task-runtime", "ax-std/paging"]
 task-mutex = ["task-runtime", "ax-std/alloc", "dep:libc"]
-net-http = ["ax-std", "ax-driver/virtio-net", "ax-std/net", "dep:libc"]
+net-http = ["dep:ax-net", "ax-net/irq-test", "ax-std", "ax-driver/virtio-net", "ax-std/net", "dep:libc"]
 # Owns the Unix namespace provider; run separately from the filesystem suite.
 net-unix-path = ["dep:ax-net", "task-runtime", "ax-driver/virtio-net", "ax-std/net"]
 # Owns raw block controllers; must run outside the filesystem-enabled general kernel.
@@ -69,6 +69,21 @@ virtio-block-lifecycle-legacy = [
     "dep:rdrive",
     "dep:virtio-drivers",
     "dep:zerocopy",
+]
+# A hardware console shared with a read-only IRQ observer.
+plic0-uart-rx = ["task-runtime", "dep:ax-runtime", "ax-runtime/fault-injection", "ax-std/alloc", "dep:someboot", "dep:somehal"]
+# Routes one VirtIO-MMIO block IRQ through the second of two QEMU PLICs.
+virtio-plic-routing = [
+    "dep:ax-runtime",
+    "ax-std",
+    "ax-driver/virtio-blk",
+    "ax-std/alloc",
+    "dep:axklib",
+    "dep:dma-api",
+    "dep:rdif-block",
+    "dep:rdrive",
+    "dep:someboot",
+    "dep:somehal",
 ]
 fs-basic = ["ax-std", "ax-driver/nvme", "ax-std/alloc", "ax-std/fatfs", "dep:libc"]
 intel-itco-qemu = ["ax-std", "dep:intel-itco-watchdog"]
@@ -111,8 +126,11 @@ lockdep-baseline = ["ax-std", "dep:axfs-ramfs", "dep:axfs-ng-vfs", "ax-std/alloc
 lockdep-detect = [
     "ax-std",
     "dep:ax-sync",
+    "ax-sync/context",
     "ax-sync/lock-api",
     "ax-sync/lockdep",
+    "ax-sync/rwlock",
+    "ax-sync/spin",
     "ax-std/alloc",
     "ax-std/lockdep",
 ]
@@ -130,11 +148,13 @@ axklib = { workspace = true, optional = true }
 dma-api = { workspace = true, optional = true }
 rdif-block = { workspace = true, optional = true }
 rdrive = { workspace = true, optional = true }
+someboot = { workspace = true, optional = true }
+somehal = { workspace = true, optional = true }
 virtio-drivers = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }
 ax-runtime = { workspace = true, optional = true }
-ax-sync = { workspace = true, default-features = false, features = ["context", "lock-api", "lockdep", "mutex", "rwlock", "spin"], optional = true }
+ax-sync = { workspace = true, features = ["mutex"], optional = true }
 ax-task = { workspace = true, optional = true }
 ax-cpu = { workspace = true, optional = true }
 ax-driver = { workspace = true, optional = true }

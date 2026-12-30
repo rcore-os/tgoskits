@@ -353,6 +353,68 @@ pub fn prepare_block_root(bootargs: Option<&str>) -> axfs_ng_vfs::VfsResult<Prep
     prepare_root(devices.iter().cloned(), bootargs, AutomaticFilesystems::All)
 }
 
+/// Opens the physical volume matching `selector` strictly read-only without
+/// journal replay, growth, or any writes to the device.
+///
+/// Returns the resolved volume description and an unpublished read-only
+/// filesystem context. Missing volumes return `NoSuchDevice`, ambiguous
+/// selections return `InvalidInput`, and malformed or dirty volumes fail
+/// without falling back or modifying the device.
+#[cfg(all(feature = "vfs", feature = "native-block"))]
+pub fn open_readonly_volume(
+    selector: &RootSelector,
+) -> axfs_ng_vfs::VfsResult<(String, crate::highlevel::FsContext)> {
+    let devices = BlockRuntime::installed_devices().ok_or(VfsError::NoSuchDevice)?;
+    let disks =
+        collect_disks(devices.iter().cloned()).map_err(crate::error::block_error_to_vfs_error)?;
+    let candidates = collect_root_candidates(&disks, Some(selector), AutomaticFilesystems::All)?;
+    let (selected_disk_index, selected_partition) =
+        selector::select_explicit_root_result(&candidates, selector)?;
+    let selected = disks
+        .iter()
+        .find(|disk| disk.disk_index == selected_disk_index)
+        .ok_or(VfsError::NoSuchDevice)?;
+    let (partition, kind, descriptor) = resolve_selected_volume(selected, selected_partition)?;
+    let filesystem =
+        fs::new_strict_read_only_from_handle(selected.handle.clone(), &descriptor, kind)?;
+    let root_device = selected.identity.device_id(selected_partition)?.0;
+    let source = default_root_source(&selected.identity, selected_partition);
+    let context = crate::highlevel::FsContext::new(
+        axfs_ng_vfs::Mountpoint::new_root_with_device_source(&filesystem, root_device, &source)
+            .root_location(),
+    )?;
+    context.root_dir().mountpoint().set_readonly(true)?;
+    Ok((describe_selection(selected.disk_index, partition), context))
+}
+
+#[cfg(all(feature = "vfs", feature = "native-block"))]
+fn resolve_selected_volume(
+    selected: &DiscoveredDisk,
+    selected_partition: Option<usize>,
+) -> axfs_ng_vfs::VfsResult<(
+    Option<&DetectedPartition>,
+    BlockFilesystemType,
+    ax_block::VolumeDescriptor,
+)> {
+    let partition = selected_partition
+        .and_then(|index| selected.partitions.iter().find(|p| p.info.index == index));
+    let region = partition.map_or_else(
+        || BlockRegion::from_num_blocks(selected.handle.device_info().num_blocks),
+        |p| p.info.region,
+    );
+    let kind = selected_filesystem_type(
+        selected.raw_filesystem,
+        &selected.partitions,
+        selected_partition,
+    )
+    .ok_or(VfsError::InvalidData)?;
+    let descriptor = selected
+        .layout
+        .subregion(region)
+        .map_err(crate::block_error_to_vfs_error)?;
+    Ok((partition, kind, descriptor))
+}
+
 /// A physical disk or partition that can be exposed by an OS device filesystem.
 pub struct BlockDeviceNode {
     /// Registered block family name, absent for unassigned generic identities.
@@ -980,6 +1042,28 @@ mod tests {
                 Err(axfs_ng_vfs::VfsError::NoSuchDevice)
             ));
         }
+    }
+
+    #[test]
+    fn explicit_root_selection_distinguishes_missing_and_ambiguous_matches() {
+        let mut first = mbr_partition(0, Some(BlockFilesystemType::new("ext4")), false);
+        first.partition.as_mut().unwrap().info.name = Some("rootfs".to_string());
+        let mut second = mbr_partition(1, Some(BlockFilesystemType::new("ext4")), false);
+        second.partition.as_mut().unwrap().info.name = Some("rootfs".to_string());
+        let selector = RootSelector::PartLabel("rootfs".to_string());
+
+        assert_eq!(
+            selector::select_explicit_root_result(&[], &selector),
+            Err(VfsError::NoSuchDevice)
+        );
+        assert_eq!(
+            selector::select_explicit_root_result(core::slice::from_ref(&first), &selector),
+            Ok((0, Some(0)))
+        );
+        assert_eq!(
+            selector::select_explicit_root_result(&[first, second], &selector),
+            Err(VfsError::InvalidInput)
+        );
     }
 
     use core::any::Any;

@@ -8,6 +8,9 @@ mod host_tests;
 #[cfg(target_os = "linux")]
 mod record;
 
+#[cfg(any(windows, unix))]
+mod benchmark;
+
 /// Finds the TGOSKits workspace root by walking up from the invoking directory.
 ///
 /// A `tg-xtask` binary downloaded from CI may have been built in another
@@ -17,6 +20,28 @@ fn workspace_root_from(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
     cwd.ancestors()
         .map(std::path::Path::to_path_buf)
         .find(|root| root.join("tools/axbuild/Cargo.toml").is_file())
+}
+
+/// Build the user-facing CLI from axbuild's real tree plus xtask-only commands.
+#[cfg(any(windows, unix))]
+fn composed_command() -> clap::Command {
+    axbuild::command().subcommand(benchmark::command_tree())
+}
+
+#[cfg(any(windows, unix))]
+fn parse_benchmark() -> Result<benchmark::BenchCommand, clap::Error> {
+    let matches = composed_command().try_get_matches_from(std::env::args_os())?;
+    benchmark::from_root_matches(&matches)
+}
+
+#[cfg(any(windows, unix))]
+fn print_composed_help() -> anyhow::Result<()> {
+    let mut command = composed_command();
+    if let Err(error) = command.try_get_matches_from_mut(std::env::args_os()) {
+        error.exit();
+    }
+    command.print_help()?;
+    Ok(())
 }
 
 #[cfg(any(windows, unix))]
@@ -36,14 +61,20 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    let raw_args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (wants_help, is_benchmark) = match raw_args.first().and_then(|arg| arg.to_str()) {
+        Some("--help" | "-h" | "help") => (true, false),
+        Some("benchmark") => (false, true),
+        _ => (false, false),
+    };
     #[cfg(target_os = "linux")]
     {
-        let argv: Vec<_> = std::env::args_os()
-            .skip(1)
+        let argv: Vec<_> = raw_args
+            .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        if argv.iter().any(|v| v == "qemu") && foreground::private_service() {
-            return foreground::run().await;
+        if !is_benchmark && argv.iter().any(|v| v == "qemu") && foreground::private_service() {
+            return foreground::run(axbuild::run()).await;
         }
         let cwd = std::env::current_dir()?;
         let root = workspace_root_from(&cwd).unwrap_or(cwd);
@@ -59,7 +90,31 @@ async fn main() -> anyhow::Result<()> {
             anyhow::bail!("不支持受管执行的命令")
         }
     }
-    let mut args = std::env::args_os().skip(1);
+    if wants_help {
+        return print_composed_help();
+    }
+    if is_benchmark {
+        let command = match parse_benchmark() {
+            Ok(command) => command,
+            Err(error) => error.exit(),
+        };
+        let cwd = std::env::current_dir()?;
+        let root = workspace_root_from(&cwd).unwrap_or(cwd);
+        #[cfg(target_os = "linux")]
+        if command.needs_private_qemu_service() && foreground::private_service() {
+            let code = foreground::run(benchmark::run(&root, command)).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+        let code = benchmark::run(&root, command).await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    let mut args = raw_args.into_iter();
     let Some(command) = args.next() else {
         return axbuild::run().await;
     };

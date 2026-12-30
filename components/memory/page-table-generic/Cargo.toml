@@ -13,6 +13,9 @@ version = "0.9.1"
 default = []
 copy-from = []
 
+[package.metadata.axbuild]
+std_test_features = ["copy-from"]
+
 [dependencies]
 ax-memory-addr.workspace = true
 bitflags.workspace = true

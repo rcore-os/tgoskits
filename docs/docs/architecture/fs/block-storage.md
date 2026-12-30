@@ -49,7 +49,7 @@ flowchart LR
 | `FsPageProvider` | 页缓存 frame 与地址转换 | `ax-alloc` + `ax-plat::mem::virt_to_phys` |
 | `BlockRuntimeOps` | 当前 CPU、在线 CPU 数、是否可阻塞、notification、fixed-CPU thread | `ax-task` / `ax-percpu` |
 | `DmaOp` | owned DMA allocation/map/sync | `axklib::dma` |
-| `BlockIrqRegistrar` | 固定 CPU shared IRQ 注册和同步释放 | `ax-irq` |
+| `BlockIrqRegistrar` | 默认路由的共享 IRQ 注册和同步释放 | `ax-irq` |
 | `BlockTimeProvider` | controller transition timeout | monotonic time |
 
 provider 未安装时返回 `BadState`/`RuntimeUnavailable` 类错误，不回退到假地址、轮询或默认 IRQ。
@@ -146,7 +146,7 @@ hard IRQ action 只调用 driver endpoint 取得结构化事件，写入预分�
 - 持有 sleepable lock；
 - 直接做大批量 queue drain。
 
-shared IRQ group 由一个 handler fan-out 到 member target；spurious 或 acknowledged-empty 事件不会无条件激活所有 worker。queue-coupled control bits 延迟到 Hctx owner 处理，保持 mask/ack/poll/rearm 的 CPU 和 owner 一致。
+共享 IRQ 由一个回调按队列掩码通知成员，未命中或已确认但无队列事件时不会唤醒所有线程。线路由 `IrqPlacement::Default` 选核，队列相关的回收和重新启用仍由各自的 Hctx 工作线程执行。
 
 完成路径把 driver result 和原 request owner 组合成 completion，通过 `CompletionSubscription`/`CompletionGroup` 唤醒同步调用方。读请求在 completion 后才把 DMA 内容复制回文件系统 buffer；用户 buffer 仍由更上层在文件 cache 锁外处理。
 

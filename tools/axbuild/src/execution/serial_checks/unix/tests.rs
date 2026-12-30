@@ -253,7 +253,11 @@ fn received_before_deadline_remains_valid_when_processed_later() {
         state.append("EAR", deadline - Duration::from_secs(1));
         state.append("LY", deadline);
         state.append("LATE", deadline + Duration::from_nanos(1));
+        state.closed = true;
     }
+    // QEMU can exit after printing the result but before the check worker
+    // is scheduled. The final drain must still honor reception timestamps.
+    checks.shared.cancelled.store(true, Ordering::Release);
     checks
         .wait(deadline, |text| Ok(text.find("EARLY").map(|i| i + 5)))
         .unwrap();

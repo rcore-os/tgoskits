@@ -4,6 +4,17 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$root"
 
+# Check the portable interface without a runtime provider or 64-bit atomics.
+portable=(--manifest-path "$root/../../../Cargo.toml" -p ax-sync --no-default-features
+    --features mutex --target riscv32imac-unknown-none-elf)
+dependencies="$(cargo tree "${portable[@]}" --edges normal --prefix none)"
+if grep -Eq '^(ax-atomic|portable-atomic) ' <<<"$dependencies"; then
+    echo "the portable mutex pulled in a wide-atomic backend" >&2
+    echo "$dependencies" >&2
+    exit 1
+fi
+cargo check "${portable[@]}"
+
 # Keep each package's feature resolution independent; workspace feature unification
 # must not accidentally provide a capability to rsext4.
 cargo run --manifest-path Cargo.toml -p ax-sync-contract-rsext4-consumer

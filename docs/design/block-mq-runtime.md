@@ -489,7 +489,7 @@ The expansion path:
 
 1. asks the controller state machine for additional queues;
 2. creates each hctx and its bounded submission channel;
-3. registers its boxed IRQ handler disabled with fixed CPU affinity;
+3. 通过 `BlockIrqRegistrar` 以 `IrqPlacement::Default` 注册禁用的 IRQ 回调。
 4. publishes the hctx to submitters;
 5. enables the IRQ source.
 
@@ -540,8 +540,7 @@ limits first; the driver validates again before moving DMA ownership.
 
 ## Interrupt Details
 
-IRQ actions use non-reentrant execution, fixed affinity, and disabled-at-register
-semantics.
+块设备 IRQ 注册时禁用，使用不可重入回调和 `IrqPlacement::Default`。中断按队列掩码唤醒预先绑定的维护线程，线路的接收核由 IRQ 框架独立选择。
 
 - NVMe MSI-X has one admin vector and one vector per I/O hctx. A dedicated
   vector publishes its fixed queue bit; controller EOI completes delivery.

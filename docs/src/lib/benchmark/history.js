@@ -9,6 +9,11 @@
  * the series label and everything between them is the chart group. The unit
  * splits a group, because one chart can only show one unit.
  *
+ * Starry builds may also publish a same-round Linux measurement named
+ * `linux/<name>`. It is paired with the original metric only when both appear
+ * in the same history entry, and stays attached to that series as comparison
+ * data instead of becoming a case, series or alert of its own.
+ *
  * One metric per chart: a path and unit that hold more than one series give
  * every series a chart of its own, so a chart only ever compares the same
  * metric across systems. A case marked `aggregate` in the catalog keeps its
@@ -73,19 +78,37 @@ const RR_LOAD_NS = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_ns'
 const RR_LOAD_US = 'component-bench/ax_sched_rr_dynamic_load_to_ready_median_us';
 const COMPONENT_DYNAMIC_US =
   /^component-bench\/ax_(sched_rr|timer_list|memory_set|io|cpumask)_dynamic_(load|init|load_to_ready)_median_us$/;
+const LINUX_METRIC_PREFIX = 'linux/';
 
-function readMetrics(entry) {
+function readMetrics(entry, sourceId) {
   const values = new Map();
   const units = new Map();
   const names = [];
+  const linuxValues = new Map();
+  const linuxUnits = new Map();
+  const allowsLinux = sourceId === 'starry';
   for (const metric of entry.metrics) {
     if (metric === null || typeof metric !== 'object') continue;
     let {name, unit, value} = metric;
     if (typeof name !== 'string' || name === '' || !isFiniteNumber(value)) continue;
+    const isLinux = allowsLinux && name.startsWith(LINUX_METRIC_PREFIX);
+    if (isLinux) {
+      name = name.slice(LINUX_METRIC_PREFIX.length);
+      if (name === '') continue;
+    }
+    const targetValues = isLinux ? linuxValues : values;
+    const targetUnits = isLinux ? linuxUnits : units;
     // Merge only the old RR load metric, before grouping by name across builds.
     // A native μs record takes precedence over its legacy alias in the same build.
     if (name === RR_LOAD_NS) {
-      if (unit !== 'ns' || !Number.isSafeInteger(value) || value <= 0 || values.has(RR_LOAD_US)) continue;
+      if (
+        unit !== 'ns' ||
+        !Number.isSafeInteger(value) ||
+        value <= 0 ||
+        targetValues.has(RR_LOAD_US)
+      ) {
+        continue;
+      }
       name = RR_LOAD_US;
       unit = 'μs';
       value /= 1000;
@@ -99,11 +122,22 @@ function readMetrics(entry) {
     // A disabled case is not measured any more, so its metrics never enter the
     // normalized data: no series, no group, no case, no CSV row.
     if (caseDefinition(name.split('/')[0])?.disabled === true) continue;
-    if (!values.has(name)) names.push(name);
-    values.set(name, value);
-    if (typeof unit === 'string' && unit !== '' && !units.has(name)) units.set(name, unit);
+    if (!isLinux && !values.has(name)) names.push(name);
+    targetValues.set(name, value);
+    if (typeof unit === 'string' && unit !== '' && !targetUnits.has(name)) {
+      targetUnits.set(name, unit);
+    }
   }
-  return {names, units, values};
+  if (allowsLinux) {
+    // A Linux value without the original Starry metric in the same entry has
+    // no trustworthy comparison partner, so it is ignored.
+    for (const name of [...linuxValues.keys()]) {
+      if (values.has(name)) continue;
+      linuxValues.delete(name);
+      linuxUnits.delete(name);
+    }
+  }
+  return {names, units, values, linuxValues, linuxUnits};
 }
 
 function readRunId(entry) {
@@ -161,8 +195,10 @@ function buildSource(sourceId, entries) {
   const builds = [];
   const valuesByName = new Map();
   const unitsByName = new Map();
+  const linuxValuesByName = new Map();
+  const linuxUnitsByName = new Map();
   for (const {entry, id, revision, runId} of sorted) {
-    const {names, units, values} = readMetrics(entry);
+    const {names, units, values, linuxValues, linuxUnits} = readMetrics(entry, sourceId);
     const index = builds.length;
     builds.push({
       id,
@@ -181,14 +217,29 @@ function buildSource(sourceId, entries) {
       }
       valuesByName.get(name)[index] = values.get(name);
     }
+    for (const [name, value] of linuxValues) {
+      if (!linuxValuesByName.has(name)) {
+        linuxValuesByName.set(name, new Array(index).fill(null));
+        linuxUnitsByName.set(name, linuxUnits.get(name) ?? '');
+      }
+      const aligned = linuxValuesByName.get(name);
+      while (aligned.length < index) aligned.push(null);
+      aligned[index] = value;
+    }
   }
   // A series that first appeared in a later build keeps explicit nulls for
   // the earlier builds instead of array holes.
   for (const values of valuesByName.values()) {
     for (let index = values.length; index < builds.length; index += 1) values[index] = null;
   }
+  for (const values of linuxValuesByName.values()) {
+    for (let index = 0; index < builds.length; index += 1) {
+      if (values[index] === undefined) values[index] = null;
+    }
+  }
 
   convertUnits(unitsByName, valuesByName);
+  convertUnits(linuxUnitsByName, linuxValuesByName);
 
   // Series order follows the newest build first, so the page shows the current
   // metric order and appends metrics that only older builds measured.
@@ -270,6 +321,14 @@ function buildSource(sourceId, entries) {
       direction,
       values: valuesByName.get(name),
     };
+    const linuxValues = linuxValuesByName.get(name);
+    if (linuxValues && linuxUnitsByName.get(name) === unit) {
+      entry.linux = {
+        id: `${LINUX_METRIC_PREFIX}${name}`,
+        unit,
+        values: linuxValues,
+      };
+    }
     series.push(entry);
     seriesById.set(name, entry);
     group.seriesIds.push(name);
