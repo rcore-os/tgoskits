@@ -10,7 +10,7 @@ use axfs_ng_vfs::{FileWriteback, VfsError, VfsFuture, VfsResult};
 
 use super::{
     super::{inode::MAX_TRANSFER, vfs_error, wait},
-    Engine, Identity, Ticket,
+    Engine, Identity, Participant, Ticket,
 };
 
 pub(in super::super) struct Writeback {
@@ -34,7 +34,7 @@ pub(super) struct DataSync {
 
 impl FileWriteback for Writeback {
     fn write(&mut self, offset: u64, bytes: Vec<u8>) -> VfsResult<()> {
-        wait(self.write_async(offset, bytes))
+        wait(self.submit(offset, bytes))
     }
 
     fn write_async(&mut self, offset: u64, bytes: Vec<u8>) -> VfsFuture<'_, ()> {
@@ -87,7 +87,7 @@ impl Writeback {
                         engine.data.completed.fetch_add(1, Ordering::Release);
                         result?;
                         if first {
-                            engine.touch_write(file.ino, &publishing).await?;
+                            engine.touch_write(&file, &publishing).await?;
                         }
                     }
                     Destination::Extend(run, blocks) => {
@@ -168,17 +168,25 @@ impl Writeback {
 }
 
 impl Engine {
-    async fn touch_write(self: &Arc<Self>, ino: u32, publishing: &AtomicBool) -> VfsResult<()> {
+    async fn touch_write(
+        self: &Arc<Self>,
+        file: &Identity,
+        publishing: &AtomicBool,
+    ) -> VfsResult<()> {
         let now = ax_block::os::time::wall_time();
         let op = Operation::Touch {
-            ino,
+            ino: file.ino,
             access: false,
             at: (
                 i64::try_from(now.as_secs()).map_err(|_| VfsError::ValueOverflow)?,
                 now.subsec_nanos(),
             ),
         };
-        let Output::Done = self.run_owned(&op, publishing).await? else {
+        let (Output::Done, _) = self
+            .run_request(Some(&op), publishing, Some(Participant::Overwrite(file)))
+            .await
+            .map_err(vfs_error)?
+        else {
             return Err(VfsError::Io);
         };
         Ok(())

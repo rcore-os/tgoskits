@@ -65,6 +65,14 @@ struct Namespace {
     affected: Option<(Arc<Identity>, Admission)>,
 }
 
+// State carried across retries belongs to the affected identity. Namespace
+// changes retire aliases, while completed overwrites may retain a layout.
+#[derive(Clone, Copy)]
+enum Participant<'a> {
+    Unlink(&'a Identity),
+    Overwrite(&'a Identity),
+}
+
 impl Engine {
     pub(super) fn new(core: Filesystem, volume: Arc<Volume>) -> VfsResult<Arc<Self>> {
         Ok(Arc::new(Self {
@@ -159,14 +167,15 @@ impl Engine {
         };
         if matches!(op, Operation::Sync) {
             file.drain_earlier().await;
+            // The journal owns a sealed commit even if this waiter goes
+            // away. No request or second publication worker is needed.
+            if self.core.superblock().features().has_journal() {
+                self.data.sync(self, (identity.ino, data_only)).await?;
+                return Ok(Output::Done);
+            }
         }
-        self.start(
-            Some(op),
-            Some(mount),
-            None,
-            Some((identity, file, data_only)),
-        )
-        .await
+        self.start(Some(op), Some(mount), None, Some((identity, file)))
+            .await
     }
 
     async fn start(
@@ -174,7 +183,7 @@ impl Engine {
         op: Option<Operation>,
         admission: Option<Admission>,
         namespace: Option<Namespace>,
-        file: Option<(Arc<Identity>, Admission, bool)>,
+        file: Option<(Arc<Identity>, Admission)>,
     ) -> VfsResult<Output> {
         if let Some(query) = op.as_ref().filter(|op| op.is_query()) {
             return self.query(query).await.map(|(out, _)| out);
@@ -185,21 +194,15 @@ impl Engine {
                 let _admission = admission;
                 // Keep the inode and its fence live through detached publication.
                 if matches!(op, Some(Operation::Sync)) {
-                    if let Some((inode, _, data_only)) = &file
-                        && engine.core.superblock().features().has_journal()
-                    {
-                        engine.data.sync(&engine, (inode.ino, *data_only)).await?;
-                        return Ok(Output::Done);
-                    }
                     engine.sync_volume().await.map_err(vfs_error)?;
                 }
                 let _file = file;
-                let victim = namespace
+                let participant = namespace
                     .as_ref()
                     .and_then(|change| change.affected.as_ref())
-                    .map(|(inode, _)| inode.as_ref());
+                    .map(|(inode, _)| Participant::Unlink(inode));
                 engine
-                    .run_request(op.as_ref(), &publishing, victim)
+                    .run_request(op.as_ref(), &publishing, participant)
                     .await
                     .map(|(out, _)| out)
                     .map_err(vfs_error)
@@ -212,7 +215,7 @@ impl Engine {
     // until completion and can drop the entire request on cancellation.
     async fn query(self: &Arc<Self>, op: &Operation) -> VfsResult<(Output, Observations)> {
         debug_assert!(op.is_query());
-        if matches!(op, Operation::Stat { .. })
+        if matches!(op, Operation::Stat { .. } | Operation::ReadRun { .. })
             && let Some(result) = self.ready_query(op).map_err(vfs_error)?
         {
             return Ok(result);
@@ -222,7 +225,7 @@ impl Engine {
             .map_err(vfs_error)
     }
 
-    // A neighbouring inode may invalidate a stat snapshot while the
+    // A neighbouring inode can invalidate an attribute or mapping while the
     // new table block is already resident. Revalidate in the caller's
     // frame without allocating a future for device I/O and publication.
     // Only a read-only access plan can be granted this way.
@@ -263,12 +266,12 @@ impl Engine {
         self: &Arc<Self>,
         op: Option<&Operation>,
         publishing: &AtomicBool,
-        victim: Option<&Identity>,
+        participant: Option<Participant<'_>>,
     ) -> ::kext4::Result<(Output, Observations)> {
         let mut continuing = false;
         loop {
             let result = match self.prepare(op, continuing) {
-                Ok(request) => self.drive(request, publishing, victim).await,
+                Ok(request) => self.drive(request, publishing, participant).await,
                 Err(error) => Err(error),
             };
             match result {
@@ -330,7 +333,7 @@ impl Engine {
         self: &Arc<Self>,
         mut request: Request<'_>,
         publishing: &AtomicBool,
-        victim: Option<&Identity>,
+        participant: Option<Participant<'_>>,
     ) -> ::kext4::Result<(Output, Observations)> {
         let mut observed = Observations::default();
         let mut grant = None;
@@ -368,6 +371,11 @@ impl Engine {
                     request.advance(Input::Grant, BATCH)?
                 }
                 Step::Complete => {
+                    if let Some(Participant::Overwrite(inode)) = participant
+                        && let Some(lease) = grant.as_ref().and_then(|g| g.lease.as_ref())
+                    {
+                        inode.follow_touch(&request, &observed, lease);
+                    }
                     let removed = request.committed_zero_link();
                     let outcome = request.try_take().ok_or(Error::Invalid)?;
                     if outcome.effect == Effect::Indeterminate {
@@ -376,7 +384,7 @@ impl Engine {
                     }
                     drop(grant);
                     if outcome.result.is_ok()
-                        && let Some(identity) = victim
+                        && let Some(Participant::Unlink(identity)) = participant
                         && removed == Some(identity.ino)
                     {
                         identity.mark_removed();
@@ -415,15 +423,31 @@ impl Engine {
         observed: &mut Observations,
     ) -> ::kext4::Result<Step> {
         request.advance_cached(input, ::kext4::Budget::new(BATCH), &mut |block| {
-            // Pin before checking the overlay. A concurrent publication
-            // invalidates this read at Access, even on a cache hit.
-            let mut shard = self.versions.shard(block).lock();
-            observed.observe(shard.pin(block)).ok()?;
-            if !self.journal.dirty.load(Ordering::Acquire) {
-                return shard.cached(observed, block);
-            }
-            drop(shard);
-            self.cached_block(observed, block, true)
+            self.observed_image(block, observed)
+        })
+    }
+
+    // Pin before checking the overlay. Access admission or the final
+    // cached-stat version check rejects a concurrent publication.
+    fn observed_image(
+        &self,
+        block: u64,
+        observed: &mut Observations,
+    ) -> Option<Arc<::kext4::BlockImage>> {
+        // A resident query may run where the host cannot park. A busy
+        // shard or journal defers the lookup to regular request admission.
+        let mut shard = self.versions.shard(block).try_lock()?;
+        observed.observe(shard.pin(block)).ok()?;
+        if !self.journal.dirty.load(Ordering::Acquire) {
+            return shard.cached(observed, block);
+        }
+        drop(shard);
+        let staged = self.journal.state.try_lock()?.wb.lookup(block);
+        staged.or_else(|| {
+            self.versions
+                .shard(block)
+                .try_lock()?
+                .cached(observed, block)
         })
     }
 

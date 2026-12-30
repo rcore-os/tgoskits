@@ -383,6 +383,11 @@ impl Image {
         assert_eq!(inode.read_at_async(&mut out, 0).await?, 4096);
         assert_eq!(out, page);
         round.write_async(0, alloc::vec![0x44; 4096]).await?;
+        // Check before a read can repopulate the slot. The timestamp
+        // publication and its commit must preserve the initialized run.
+        assert!(inode.identity.can_dirty(0, 4096)?);
+        inode.sync_async(false).await?;
+        assert!(inode.identity.can_dirty(0, 4096)?);
         inode.read_at_async(&mut out, 0).await?;
         assert_eq!(out, [0x44; 4096]);
 

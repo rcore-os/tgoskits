@@ -5,7 +5,10 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use ::kext4::{FileRun, Operation, Output, access::Observations};
+use ::kext4::{
+    FileRun, Operation, Output, Request,
+    access::{Observations, Reservation, RunSnapshot},
+};
 use ax_block::os::sync::RawSpinLock;
 use axfs_ng_vfs::{FileTime, Metadata, NodePermission, NodeType, VfsError, VfsResult};
 
@@ -14,7 +17,7 @@ use super::{Engine, Identity};
 pub(in super::super) struct Snapshots {
     stat: RawSpinLock<Option<Verified<Metadata>>>,
     directory: RawSpinLock<Option<Arc<DirectoryPage>>>,
-    extent: RawSpinLock<Option<Verified<FileRun>>>,
+    extent: RawSpinLock<Option<RunSnapshot>>,
 }
 
 pub(in super::super) struct DirectoryPage {
@@ -76,23 +79,37 @@ impl Identity {
 
     fn try_stat(&self) -> VfsResult<Option<Metadata>> {
         let engine = &self.fs.engine;
-        // Copy only the VFS view. All three freshness tests are atomic
-        // loads, so this slot never nests ticket locks or device access.
+        if !engine.lifecycle.can_sample()? || !self.writes.can_sample()? {
+            return Ok(None);
+        }
         let sampled = {
+            // Never take a version shard or a journal lock under this lock.
             let cache = self.snapshots.stat.lock_irqsave();
-            let Some(saved) = cache.as_ref() else {
-                return Ok(None);
-            };
-            if !engine.lifecycle.can_sample()?
-                || !self.writes.can_sample()?
-                || !saved.observed.is_current()
-            {
-                return Ok(None);
-            }
-            saved.value.clone()
+            cache
+                .as_ref()
+                .filter(|saved| saved.observed.is_current())
+                .map(|saved| saved.value.clone())
         };
         engine.check_live()?;
-        Ok(Some(sampled))
+        if sampled.is_some() {
+            return Ok(sampled);
+        }
+
+        // Adjacent inodes share a table. A changed generation may already
+        // have a resident successor, including an uncheckpointed version.
+        let result = engine.core.cached_stat(self.ino, [0; 3], |block, seen| {
+            engine.observed_image(block, seen)
+        });
+        if !engine.lifecycle.can_sample()? || !self.writes.can_sample()? {
+            return Ok(None);
+        }
+        engine.check_live()?;
+        let Some((inode, observed)) = result.map_err(super::super::vfs_error)? else {
+            return Ok(None);
+        };
+        let value = self.metadata_view(inode)?;
+        self.remember_stat(&value, observed);
+        Ok(Some(value))
     }
 
     async fn load_stat(&self) -> VfsResult<Metadata> {
@@ -106,13 +123,17 @@ impl Identity {
         };
         let value = self.metadata_view(value)?;
         self.size_hint.store(value.size, Ordering::Relaxed);
+        self.remember_stat(&value, observed);
+        Ok(value)
+    }
+
+    fn remember_stat(&self, value: &Metadata, observed: Observations) {
         let snapshot = Verified {
             value: value.clone(),
             observed,
         };
         let old = self.snapshots.stat.lock_irqsave().replace(snapshot);
         drop(old);
-        Ok(value)
     }
 
     fn metadata_view(&self, inode: ::kext4::Metadata) -> VfsResult<Metadata> {
@@ -244,17 +265,14 @@ impl Identity {
         };
         engine.check_live()?;
         let cache = self.snapshots.extent.lock_irqsave();
-        let Some(saved) = cache.as_ref() else {
-            return Ok(false);
-        };
         Ok(engine.lifecycle.can_sample()?
             && self.reservations.can_sample()?
             && self.writes.can_dirty()?
-            && saved
-                .value
-                .buffered_blocks()
-                .is_some_and(|range| range.start <= blocks.start && blocks.end <= range.end)
-            && saved.observed.is_current())
+            && cache
+                .as_ref()
+                .and_then(RunSnapshot::current)
+                .and_then(FileRun::buffered_blocks)
+                .is_some_and(|range| range.start <= blocks.start && blocks.end <= range.end))
     }
 
     fn whole_blocks(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
@@ -282,14 +300,26 @@ impl Identity {
                 .is_some_and(|range| range.start <= blocks.start && blocks.end <= range.end))
     }
 
+    pub(super) fn follow_touch(
+        &self,
+        request: &Request<'_>,
+        seen: &Observations,
+        lease: &Reservation,
+    ) {
+        // The table stays reserved across this edit. Concurrent readers
+        // cannot use the successor until the engine releases the grant.
+        if let Some(run) = self.snapshots.extent.lock_irqsave().as_mut() {
+            run.follow_touch(request, seen, lease);
+        }
+    }
+
     // Reuse only runs from the authenticated leaf and the same metadata
     // generation. The caller owns layout admission until I/O completes.
     pub(super) async fn extent(&self, first: u64) -> VfsResult<FileRun> {
         {
             let cache = self.snapshots.extent.lock_irqsave();
-            if let Some(saved) = cache.as_ref()
-                && saved.observed.is_current()
-                && let Some(selected) = saved.value.at(first)
+            if let Some(run) = cache.as_ref().and_then(RunSnapshot::current)
+                && let Some(selected) = run.at(first)
             {
                 return Ok(selected);
             }
@@ -311,10 +341,9 @@ impl Identity {
         if !range.is_empty() {
             let bytes = range.end * self.fs.engine.core.block_size() as u64;
             self.size_hint.fetch_max(bytes, Ordering::Relaxed);
-            let old = cache.lock_irqsave().replace(Verified {
-                value: value.clone(),
-                observed,
-            });
+            let old = cache
+                .lock_irqsave()
+                .replace(RunSnapshot::new(value.clone(), observed));
             drop(old);
         }
         Ok(value)
