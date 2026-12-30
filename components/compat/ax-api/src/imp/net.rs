@@ -58,7 +58,7 @@ pub fn ax_tcp_accept(socket: &AxTcpSocketHandle) -> ApiResult<(AxTcpSocketHandle
         unreachable!("TCP listener accepted a non-TCP socket");
     };
     let addr = new_sock.peer_addr()?.into_ip()?;
-    Ok((AxTcpSocketHandle(*new_sock), addr))
+    Ok((AxTcpSocketHandle(new_sock), addr))
 }
 
 pub fn ax_tcp_send(socket: &AxTcpSocketHandle, buf: &[u8]) -> ApiResult<usize> {

@@ -397,77 +397,34 @@ pub trait SocketOps: Configurable {
     }
 }
 
-impl<T: SocketOps + ?Sized> SocketOps for Box<T> {
-    fn bind(&self, local_addr: SocketAddrEx) -> NetResult {
-        (**self).bind(local_addr)
-    }
-
-    fn start_connect(&self, remote_addr: SocketAddrEx) -> NetResult<ConnectStatus> {
-        (**self).start_connect(remote_addr)
-    }
-
-    fn connect_status(&self) -> NetResult<ConnectStatus> {
-        (**self).connect_status()
-    }
-
-    fn listen(&self, backlog: usize) -> NetResult {
-        (**self).listen(backlog)
-    }
-
-    fn is_listening(&self) -> bool {
-        (**self).is_listening()
-    }
-
-    fn try_accept(&self) -> NetResult<Socket> {
-        (**self).try_accept()
-    }
-
-    fn try_send(&self, src: impl Read + IoBuf, options: &mut SendOptions) -> NetResult<usize> {
-        (**self).try_send(src, options)
-    }
-
-    fn try_recv(
-        &self,
-        dst: impl Write + IoBufMut,
-        options: &mut RecvOptions<'_>,
-    ) -> NetResult<usize> {
-        (**self).try_recv(dst, options)
-    }
-
-    fn recv_available(&self) -> NetResult<usize> {
-        (**self).recv_available()
-    }
-
-    fn local_addr(&self) -> NetResult<SocketAddrEx> {
-        (**self).local_addr()
-    }
-
-    fn peer_addr(&self) -> NetResult<SocketAddrEx> {
-        (**self).peer_addr()
-    }
-
-    fn shutdown(&self, how: Shutdown) -> NetResult {
-        (**self).shutdown(how)
-    }
-}
-
 /// Network socket abstraction.
 #[enum_dispatch(Configurable, SocketOps)]
 pub enum Socket {
     /// UDP socket.
-    Udp(Box<UdpSocket>),
+    Udp(UdpSocket),
     /// TCP socket.
-    Tcp(Box<TcpSocket>),
+    Tcp(TcpSocket),
     /// Raw IP socket.
-    Raw(Box<RawSocket>),
+    Raw(RawSocket),
     /// Unix domain socket.
-    Unix(Box<UnixSocket>),
+    Unix(UnixSocket),
     /// Virtio socket.
     #[cfg(feature = "vsock")]
-    Vsock(Box<VsockSocket>),
+    Vsock(VsockSocket),
 }
 
 impl Socket {
+    fn poll_source(&self) -> &dyn Pollable {
+        match self {
+            Self::Tcp(socket) => socket,
+            Self::Udp(socket) => socket,
+            Self::Raw(socket) => socket,
+            Self::Unix(socket) => socket,
+            #[cfg(feature = "vsock")]
+            Self::Vsock(socket) => socket,
+        }
+    }
+
     /// Submit a pipe prefix. Stream and datagram Internet transports retain
     /// the shared pages. Other transports still require a single reader.
     pub fn try_send_packet(
@@ -495,52 +452,14 @@ impl Socket {
     }
 }
 
-impl From<UdpSocket> for Socket {
-    fn from(socket: UdpSocket) -> Self {
-        Self::Udp(Box::new(socket))
-    }
-}
-
-impl From<TcpSocket> for Socket {
-    fn from(socket: TcpSocket) -> Self {
-        Self::Tcp(Box::new(socket))
-    }
-}
-
-impl From<UnixSocket> for Socket {
-    fn from(socket: UnixSocket) -> Self {
-        Self::Unix(Box::new(socket))
-    }
-}
-
-#[cfg(feature = "vsock")]
-impl From<VsockSocket> for Socket {
-    fn from(socket: VsockSocket) -> Self {
-        Self::Vsock(Box::new(socket))
-    }
-}
-
 impl Pollable for Socket {
     fn poll(&self) -> IoEvents {
-        match self {
-            Socket::Tcp(tcp) => tcp.poll(),
-            Socket::Udp(udp) => udp.poll(),
-            Socket::Raw(raw) => raw.poll(),
-            Socket::Unix(unix) => unix.poll(),
-            #[cfg(feature = "vsock")]
-            Socket::Vsock(vsock) => vsock.poll(),
-        }
+        self.poll_source().poll()
     }
 
     unsafe fn register_shared(&self, sink: &mut dyn SharedRegistrationSink, events: IoEvents) {
-        match self {
-            Socket::Tcp(tcp) => unsafe { tcp.register_shared(sink, events) },
-            Socket::Udp(udp) => unsafe { udp.register_shared(sink, events) },
-            Socket::Raw(raw) => unsafe { raw.register_shared(sink, events) },
-            Socket::Unix(unix) => unsafe { unix.register_shared(sink, events) },
-            #[cfg(feature = "vsock")]
-            Socket::Vsock(vsock) => unsafe { vsock.register_shared(sink, events) },
-        }
+        // SAFETY: The concrete socket borrows the caller's sink for this registration only.
+        unsafe { self.poll_source().register_shared(sink, events) }
     }
 
     unsafe fn register_exclusive(
@@ -548,13 +467,7 @@ impl Pollable for Socket {
         sink: &mut dyn ExclusiveRegistrationSink,
         events: IoEvents,
     ) {
-        match self {
-            Socket::Tcp(tcp) => unsafe { tcp.register_exclusive(sink, events) },
-            Socket::Udp(udp) => unsafe { udp.register_exclusive(sink, events) },
-            Socket::Raw(raw) => unsafe { raw.register_exclusive(sink, events) },
-            Socket::Unix(unix) => unsafe { unix.register_exclusive(sink, events) },
-            #[cfg(feature = "vsock")]
-            Socket::Vsock(vsock) => unsafe { vsock.register_exclusive(sink, events) },
-        }
+        // SAFETY: The same exclusive registration is forwarded to exactly one live endpoint.
+        unsafe { self.poll_source().register_exclusive(sink, events) }
     }
 }

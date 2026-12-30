@@ -121,7 +121,7 @@ pub struct Inet<const PROTO: u8> {
     reader: Mutex<()>,
     // UDP writers take this before state or a shard. Last close discards any
     // unfinished datagram with the socket, without submitting a final write.
-    cork: Mutex<Option<UdpCork>>,
+    cork: Mutex<Option<Box<UdpCork>>>,
     version: IpVersion,
     kind: Kind,
 }
@@ -637,11 +637,15 @@ impl<const P: u8> Inet<P> {
         let had_prefix = pending.is_some();
         // Taking ownership makes append errors and terminal send errors flush
         // the entire datagram, as in udp_flush_pending_frames().
-        let mut cork = match pending.take() {
+        // Only a datagram spanning calls needs persistent storage. Reuse
+        // its allocation across retries and keep ordinary sends on the stack.
+        let mut saved = pending.take();
+        let mut fresh = None;
+        let cork = match saved.as_deref_mut() {
             Some(cork) => cork,
             None => {
                 let (peer, source) = self.send_flow(options)?;
-                UdpCork {
+                fresh.insert(UdpCork {
                     peer,
                     source,
                     hop_limit: if source.is_ipv6() {
@@ -651,7 +655,7 @@ impl<const P: u8> Inet<P> {
                     },
                     pages: SendPacket::default(),
                     data: smallvec::SmallVec::new(),
-                }
+                })
             }
         };
         let b = self.bound()?;
@@ -663,7 +667,7 @@ impl<const P: u8> Inet<P> {
             return Err(NetError::MessageTooLong);
         }
         let mut wakes = ReadyBatch::default();
-        let result = append(&mut cork).and_then(|()| {
+        let result = append(cork).and_then(|()| {
             if options.flags.contains(SendFlags::MORE) {
                 return Ok(());
             }
@@ -693,9 +697,9 @@ impl<const P: u8> Inet<P> {
             // moved into the shared prefix before a splice was rejected.
             cork.pages.truncate(prefix);
             cork.data.truncate(prefix - cork.pages.len());
-            *pending = Some(cork);
+            *pending = saved;
         } else if result.is_ok() && options.flags.contains(SendFlags::MORE) {
-            *pending = Some(cork);
+            *pending = saved.or_else(|| fresh.map(Box::new));
         }
         drop(pending);
         wakes.publish();

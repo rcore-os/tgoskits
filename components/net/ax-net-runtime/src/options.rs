@@ -10,7 +10,7 @@
 //! Option structs model the Linux ABI. The protocol implementation supplies
 //! values and documents defaults for fields it synthesizes.
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::{any::Any, fmt, num::NonZeroU8, time::Duration};
 
 use enum_dispatch::enum_dispatch;
@@ -377,15 +377,5 @@ pub trait Configurable {
                 Ok(())
             }
         })
-    }
-}
-
-impl<T: Configurable + ?Sized> Configurable for Box<T> {
-    fn get_option_inner(&self, opt: &mut GetSocketOption) -> NetResult<bool> {
-        self.as_ref().get_option_inner(opt)
-    }
-
-    fn set_option_inner(&self, opt: SetSocketOption) -> NetResult<bool> {
-        self.as_ref().set_option_inner(opt)
     }
 }

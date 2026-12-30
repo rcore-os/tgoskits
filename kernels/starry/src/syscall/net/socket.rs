@@ -1,9 +1,8 @@
-use alloc::boxed::Box;
 
 #[cfg(feature = "net")]
 use ax_net_runtime::vsock::VsockSocket;
 use ax_net_runtime::{
-    IpProtocol, IpVersion, RawSocket, Shutdown, Socket as SocketInner, SocketAddrEx, SocketOps,
+    IpProtocol, IpVersion, RawSocket, Shutdown, SocketAddrEx, SocketOps,
     TcpSocket, UdpSocket,
     unix::{DgramTransport, StreamTransport, UnixSocket},
 };
@@ -94,7 +93,7 @@ pub fn sys_socket(
             if !contains(cred.egid) && !cred.groups.iter().copied().any(contains) {
                 return Err(Errno::EACCES.into());
             }
-            SocketInner::Raw(Box::new(RawSocket::new_ping_in(network.runtime(), version)))
+            RawSocket::new_ping_in(network.runtime(), version).into()
         }
         (AF_INET | AF_INET6, SOCK_DGRAM) => {
             if proto != 0 && proto != IPPROTO_UDP as _ {
@@ -136,11 +135,7 @@ pub fn sys_socket(
                 58 => IpProtocol::Icmpv6,
                 n => IpProtocol::Other(n as u8),
             };
-            SocketInner::Raw(Box::new(RawSocket::new_in(
-                network.runtime(),
-                version,
-                protocol,
-            )))
+            RawSocket::new_in(network.runtime(), version, protocol).into()
         }
         (AF_INET | AF_INET6, _) | (AF_UNIX, _) | (AF_NETLINK, _) | (AF_VSOCK, _) => {
             warn!("Unsupported socket type: domain: {domain}, ty: {ty}");
