@@ -7,6 +7,10 @@ pub enum VsockEvent {
     ConnectionRequest(VsockConnId),
     /// The identified connection completed its handshake.
     Connected(VsockConnId),
+    /// The transport reset an outgoing connection before it was established.
+    ConnectReset(VsockConnId),
+    /// An unexpected reply terminated the outgoing handshake.
+    ConnectProtocolError(VsockConnId),
     /// Data became available for the connection; the second element is the
     /// device-reported byte count for the pending data.
     Received(VsockConnId, usize),
@@ -19,7 +23,7 @@ pub enum VsockEvent {
         /// The peer will send no more bytes.
         send: bool,
     },
-    /// The peer closed the connection.
+    /// The peer closed an established connection.
     Disconnected(VsockConnId),
     /// The peer advertised additional receive credit for the connection.
     CreditUpdate(VsockConnId),

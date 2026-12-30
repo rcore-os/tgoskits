@@ -56,6 +56,8 @@ impl PosixError {
             #[cfg(feature = "net")]
             Self::Net(NetError::NetworkUnreachable) => Errno::ENETUNREACH,
             #[cfg(feature = "net")]
+            Self::Net(NetError::ProtocolError) => Errno::EPROTO,
+            #[cfg(feature = "net")]
             Self::Net(error) => io_error_to_errno(error.into()),
             Self::Io(error) => io_error_to_errno(error),
         }

@@ -28,6 +28,34 @@ fn control(streams: &mut Streams) -> Op {
 }
 
 #[test]
+fn handshake_distinguishes_reset_from_out_of_sequence_reply() {
+    let mut streams = Streams::new(17);
+    streams.connect(ID).unwrap();
+    assert_eq!(control(&mut streams), Op::Request);
+    assert_eq!(
+        streams.receive(&peer(Op::Invalid, 0, 0, 0, &[])),
+        Event::Consumed
+    );
+    assert_eq!(
+        streams.receive(&peer(Op::Rst, 0, 0, 0, &[])),
+        Event::ConnectReset(ID)
+    );
+    assert!(streams.next_control().is_none());
+
+    streams.connect(ID).unwrap();
+    assert_eq!(control(&mut streams), Op::Request);
+    assert_eq!(
+        streams.receive(&peer(Op::CreditUpdate, 0, 8, 0, &[])),
+        Event::ConnectProtocolError(ID)
+    );
+    assert_eq!(control(&mut streams), Op::Rst);
+    assert!(matches!(
+        streams.capacity(ID, DEPTH),
+        Err(Error::NotConnected)
+    ));
+}
+
+#[test]
 fn write_readiness_requires_both_queue_space_and_wrapping_peer_credit() {
     let mut streams = Streams::new(17);
     streams.connect(ID).unwrap();

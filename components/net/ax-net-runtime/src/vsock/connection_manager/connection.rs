@@ -8,6 +8,7 @@ use axpoll_set::PollSet;
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
 
 use super::VsockAddr;
+use crate::NetError;
 
 pub const VSOCK_RX_BUFFER_SIZE: usize = 64 * 1024; // 64KB receive buffer
 
@@ -43,6 +44,8 @@ pub(crate) struct ConnectionData {
     state: ConnectionState,
     /// A close immediately after the handshake must not turn success into refusal.
     established: bool,
+    /// A handshake failure is consumed once by SO_ERROR or blocking connect.
+    connect_error: Option<NetError>,
     /// Local vsock address.
     local_addr: VsockAddr,
     /// Peer address, if known.
@@ -79,6 +82,7 @@ impl Connection {
             state: Mutex::new_initialized(ConnectionData {
                 state,
                 established: state == ConnectionState::Connected,
+                connect_error: None,
                 local_addr,
                 peer_addr,
                 rx_producer,
@@ -260,6 +264,20 @@ impl ConnectionData {
         }
         self.established |= state == ConnectionState::Connected;
         self.state = state;
+    }
+
+    /// Failure closes the transport without setting either shutdown bit.
+    pub fn fail_connect(&mut self, error: NetError) {
+        self.set_state(ConnectionState::Closed);
+        self.connect_error = Some(error);
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.connect_error.is_some()
+    }
+
+    pub fn take_error(&mut self) -> Option<NetError> {
+        self.connect_error.take()
     }
 
     pub fn established(&self) -> bool {

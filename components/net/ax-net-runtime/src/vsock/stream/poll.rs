@@ -15,9 +15,12 @@ impl Pollable for VsockSocket {
         let connection_state = state.state();
         let rx_closed = state.rx_closed();
         let rx_ready = state.rx_buffer_used() > 0 || rx_closed;
-        let tx_ready = state.send_capacity() != 0;
+        // TCP_CLOSE is writable while local sending remains open, even
+        // after SO_ERROR has consumed the handshake error.
+        let tx_ready = state.send_capacity() != 0
+            || (connection_state == ConnectionState::Closed && !state.tx_closed());
         let hung_up = state.tx_closed() && rx_closed;
-        let refused = connection_state == ConnectionState::Closed && !state.established();
+        let has_error = state.has_error();
         drop(state);
         let mut events = IoEvents::empty();
 
@@ -33,16 +36,13 @@ impl Pollable for VsockSocket {
             }
             ConnectionState::Connected | ConnectionState::Closed => {
                 events.set(IoEvents::IN, rx_ready);
-                events.set(IoEvents::OUT, tx_ready);
-            }
-            ConnectionState::Connecting => {
-                events.set(IoEvents::OUT, false);
+                events.set(IoEvents::OUT | IoEvents::WRNORM, tx_ready);
             }
             _ => {}
         }
         events.set(IoEvents::RDHUP, rx_closed);
         events.set(IoEvents::HUP, hung_up);
-        events.set(IoEvents::ERR, refused);
+        events.set(IoEvents::ERR, has_error);
         events
     }
 
@@ -64,11 +64,12 @@ impl Pollable for VsockSocket {
                     if events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) {
                         unsafe { conn.register_rx_shared(sink) };
                     }
-                    if events.contains(IoEvents::OUT) {
+                    if events.intersects(IoEvents::OUT | IoEvents::WRNORM) {
                         unsafe { conn.register_tx_shared(sink) };
                     }
                 }
-                ConnectionState::Connecting if events.contains(IoEvents::OUT) => {
+                // POLLERR is implicit even for a read-only poll request.
+                ConnectionState::Connecting => {
                     unsafe { conn.register_connect_shared(sink) };
                 }
                 _ => {}
@@ -98,11 +99,12 @@ impl Pollable for VsockSocket {
                     if events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP) {
                         unsafe { conn.register_rx_exclusive(sink) };
                     }
-                    if events.contains(IoEvents::OUT) {
+                    if events.intersects(IoEvents::OUT | IoEvents::WRNORM) {
                         unsafe { conn.register_tx_exclusive(sink) };
                     }
                 }
-                ConnectionState::Connecting if events.contains(IoEvents::OUT) => {
+                // POLLERR is implicit even for a read-only poll request.
+                ConnectionState::Connecting => {
                     unsafe { conn.register_connect_exclusive(sink) };
                 }
                 _ => {}

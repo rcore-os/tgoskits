@@ -56,6 +56,16 @@ impl Default for VsockSocket {
 
 impl Configurable for VsockSocket {
     fn get_option_inner(&self, opt: &mut GetSocketOption) -> NetResult<bool> {
+        if let GetSocketOption::Error(error) = opt {
+            let connection = self.connection.lock().clone();
+            **error = match connection.and_then(|conn| conn.lock().take_error()) {
+                None => 0,
+                Some(NetError::ConnectionReset) => 104,
+                Some(NetError::ProtocolError) => 71,
+                Some(other) => return Err(other),
+            };
+            return Ok(true);
+        }
         self.general.get_option_inner(opt)
     }
 

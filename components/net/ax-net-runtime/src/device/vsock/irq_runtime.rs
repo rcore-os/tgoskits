@@ -589,24 +589,16 @@ impl VsockEventWorker {
                     }
                 }
             }
+            VsockEvent::ConnectReset(id) => fail_connect(id, NetError::ConnectionReset),
+            VsockEvent::ConnectProtocolError(id) => fail_connect(id, NetError::ProtocolError),
             VsockEvent::Disconnected(id) => {
                 if let Some(connection) = lookup_connection(id) {
-                    let connecting = {
+                    {
                         let mut state = connection.lock();
-                        let connecting = state.state() == ConnectionState::Connecting;
                         state.set_state(ConnectionState::Closed);
                         state.set_tx_closed(true);
-                        if connecting {
-                            state.set_rx_closed(true);
-                        }
-                        connecting
-                    };
-                    if connecting {
-                        connection.wake_rx();
-                    } else {
-                        self.queue_rx(id, &connection, true);
                     }
-                    connection.wake_connect();
+                    self.queue_rx(id, &connection, true);
                     connection.wake_tx();
                 }
             }
@@ -736,6 +728,19 @@ impl rdif_vsock::Interface for TestDevice {
 enum DrainOutcome {
     Idle,
     More,
+}
+
+fn fail_connect(id: VsockConnId, error: NetError) {
+    if let Some(connection) = lookup_connection(id) {
+        {
+            let mut state = connection.lock();
+            if state.state() != ConnectionState::Connecting {
+                return;
+            }
+            state.fail_connect(error);
+        }
+        connection.wake_connect();
+    }
 }
 
 fn lookup_connection(connection_id: VsockConnId) -> Option<Arc<Connection>> {

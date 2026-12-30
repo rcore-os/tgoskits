@@ -214,6 +214,7 @@ impl StarryError {
             Self::IoDomain(error) => io_errno(*error),
             Self::Net(NetError::AddrNotAvailable) => Errno::EADDRNOTAVAIL,
             Self::Net(NetError::NetworkUnreachable) => Errno::ENETUNREACH,
+            Self::Net(NetError::ProtocolError) => Errno::EPROTO,
             Self::Net(error) => io_errno((*error).into()),
             Self::Task(error) => task_errno(*error),
             Self::Runtime(error) => runtime_errno(error),

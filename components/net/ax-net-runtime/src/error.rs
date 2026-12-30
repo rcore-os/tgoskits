@@ -30,9 +30,12 @@ pub enum NetError {
     /// The destination rejected the connection attempt.
     #[error("connection was refused")]
     ConnectionRefused,
-    /// The peer reset an established connection.
+    /// The peer reset a connection.
     #[error("connection was reset")]
     ConnectionReset,
+    /// The peer violated the transport protocol.
+    #[error("transport protocol error")]
+    ProtocolError,
     /// A path-backed socket operation would cross filesystem devices.
     #[error("socket path operation crosses devices")]
     CrossesDevices,
@@ -191,7 +194,7 @@ impl From<NetError> for IoError {
             NetError::EntropyUnavailable => Self::OperationNotSupported,
             NetError::WouldBlock => Self::WouldBlock,
             NetError::Io(error) => error,
-            NetError::BackendIo => Self::Io,
+            NetError::BackendIo | NetError::ProtocolError => Self::Io,
         }
     }
 }

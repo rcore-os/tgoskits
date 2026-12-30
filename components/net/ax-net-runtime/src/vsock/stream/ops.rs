@@ -165,7 +165,7 @@ impl SocketOps for VsockSocket {
 
     fn connect_status(&self) -> NetResult<ConnectStatus> {
         let conn = self.get_connection()?;
-        let state = conn.lock();
+        let mut state = conn.lock();
         match state.state() {
             _ if state.established() => {
                 self.state.set(State::Connected);
@@ -174,7 +174,7 @@ impl SocketOps for VsockSocket {
             ConnectionState::Connecting => Ok(ConnectStatus::InProgress),
             _ => {
                 self.state.set(State::Closed);
-                Err(NetError::ConnectionRefused)
+                Err(state.take_error().unwrap_or(NetError::NotConnected))
             }
         }
     }
@@ -224,17 +224,13 @@ impl SocketOps for VsockSocket {
         let conn = self.get_connection()?;
         let mut conn_guard = conn.lock();
 
+        // Only an established stream can have unread data or an orderly EOF.
+        if !conn_guard.established() {
+            return Err(NetError::NotConnected);
+        }
         if dst.remaining_mut() == 0 || (conn_guard.rx_closed() && conn_guard.rx_buffer_used() == 0)
         {
-            return Ok(0); // EOF
-        }
-
-        // should allow read when connection is closed, to read remaining data
-        if !matches!(
-            conn_guard.state(),
-            ConnectionState::Connected | ConnectionState::Closed
-        ) {
-            return Err(NetError::NotConnected);
+            return Ok(0);
         }
 
         if conn_guard.rx_buffer_used() == 0 {
@@ -279,8 +275,10 @@ impl SocketOps for VsockSocket {
         let (previous, discard_pending) = {
             let mut state = conn.lock();
             let previous = state.state();
-            let discard_pending =
-                previous == ConnectionState::Closed && !state.rx_closed() && how.has_read();
+            let discard_pending = previous == ConnectionState::Closed
+                && state.established()
+                && !state.rx_closed()
+                && how.has_read();
             if how.has_read() {
                 state.set_rx_closed(true);
             }

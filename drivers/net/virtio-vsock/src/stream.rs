@@ -228,6 +228,10 @@ impl Streams {
     fn disconnected(&mut self, id: Id) -> Event {
         self.blocked.remove(&id);
         if let Some(stream) = self.connections.get_mut(&id) {
+            if !stream.established {
+                self.connections.remove(&id);
+                return Event::ConnectReset(id);
+            }
             stream.closed = true;
             if stream.inbound.is_empty() {
                 self.connections.remove(&id);
@@ -306,40 +310,51 @@ impl Streams {
         if op == Op::Rst {
             return self.disconnected(id);
         }
-        if !stream.established && op == Op::Response {
-            stream.established = true;
-            return Event::Connected(id);
+        if !stream.established {
+            return match op {
+                Op::Response => {
+                    stream.established = true;
+                    Event::Connected(id)
+                }
+                // Linux ignores the explicit INVALID opcode, but unknown
+                // numeric opcodes are unexpected replies.
+                Op::Invalid if header.op.to_ne() == u16::from(Op::Invalid) => Event::Consumed,
+                _ => {
+                    self.queue(id, Op::Rst, 0);
+                    self.blocked.remove(&id);
+                    self.connections.remove(&id);
+                    Event::ConnectProtocolError(id)
+                }
+            };
         }
-        if stream.established {
-            match op {
-                Op::Rw
-                    if stream.local & NO_RX == 0
-                        && stream.peer & NO_TX == 0
-                        && data.len() <= WINDOW as usize - stream.inbound.len() =>
-                {
-                    stream.inbound.extend(data);
-                    return Event::Received(id, data.len());
-                }
-                Op::CreditUpdate => return Event::CreditUpdate(id),
-                Op::CreditRequest => {
-                    self.queue(id, Op::CreditUpdate, 0);
-                    return Event::CreditUpdate(id);
-                }
-                Op::Shutdown => {
-                    let flags = header.flags.to_ne() & BOTH;
-                    stream.peer |= flags;
-                    if stream.peer == BOTH {
-                        self.queue(id, Op::Rst, 0);
-                        return self.disconnected(id);
-                    }
-                    return Event::Shutdown {
-                        connection: id,
-                        receive: flags & NO_RX != 0,
-                        send: flags & NO_TX != 0,
-                    };
-                }
-                _ => {}
+        match op {
+            Op::Rw
+                if stream.local & NO_RX == 0
+                    && stream.peer & NO_TX == 0
+                    && data.len() <= WINDOW as usize - stream.inbound.len() =>
+            {
+                stream.inbound.extend(data);
+                return Event::Received(id, data.len());
             }
+            Op::CreditUpdate => return Event::CreditUpdate(id),
+            Op::CreditRequest => {
+                self.queue(id, Op::CreditUpdate, 0);
+                return Event::CreditUpdate(id);
+            }
+            Op::Shutdown => {
+                let flags = header.flags.to_ne() & BOTH;
+                stream.peer |= flags;
+                if stream.peer == BOTH {
+                    self.queue(id, Op::Rst, 0);
+                    return self.disconnected(id);
+                }
+                return Event::Shutdown {
+                    connection: id,
+                    receive: flags & NO_RX != 0,
+                    send: flags & NO_TX != 0,
+                };
+            }
+            _ => {}
         }
         self.queue(id, Op::Rst, 0);
         self.disconnected(id)
