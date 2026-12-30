@@ -73,10 +73,13 @@ impl WritebackPages<'_> {
 
     fn discarded(&self) -> bool {
         #[cfg(feature = "vfs")]
-        if self.shared.is_unlinked() || self.shared.is_closed_zero_link() {
-            return true;
+        {
+            self.shared.is_unlinked() || self.shared.is_closed_zero_link()
         }
-        false
+        #[cfg(not(feature = "vfs"))]
+        {
+            false
+        }
     }
 
     fn snapshot_run(&self, run: &[WritebackPage]) -> VfsResult<(u64, Vec<u8>)> {
