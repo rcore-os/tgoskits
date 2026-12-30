@@ -54,6 +54,7 @@ fn journaled_mount_open_unlink_and_reopen() {
             let dir = context.resolve_async("/work").await?;
             let parent = dir.entry().downcast::<Inode>()?;
             check_file_fence(&parent).await?;
+            image.check_sync_policy(&context, &parent).await?;
             let (before, _) = parent.identity.directory_page(0).await?;
             let cookie = before.entries[0].1;
             let (resumed, first) = parent.identity.directory_page(cookie).await?;
@@ -207,6 +208,7 @@ async fn check_file_fence(inode: &Arc<Inode>) -> VfsResult<()> {
 struct Image(PathBuf, Arc<WriteGate>);
 
 struct WriteGate {
+    flushes: AtomicU64,
     fail_next: AtomicBool,
     armed: AtomicBool,
     blocked: AtomicBool,
@@ -230,6 +232,7 @@ impl Image {
         let path = std::env::temp_dir().join(std::format!("axfs-kext4-{}.img", std::process::id()));
         let file = File::create_new(&path).unwrap();
         let gate = WriteGate {
+            flushes: AtomicU64::new(0),
             fail_next: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
@@ -259,6 +262,60 @@ impl Image {
         image
     }
 
+    async fn check_sync_policy(&self, context: &FsContext, parent: &Inode) -> VfsResult<()> {
+        use ::kext4::disk::inode::{EXT4_DIRSYNC_FL, EXT4_SYNC_FL};
+        use axfs_ng_vfs::{NodeOps, RegularFileOps};
+
+        // Prepare a flagged directory before any VFS alias exists.
+        let fs = parent.fs();
+        let Output::Metadata(dir) = fs
+            .run_async(Operation::Mkdir {
+                parent: parent.number(),
+                name: b"sync".to_vec(),
+                uid: 0,
+                gid: 0,
+                mode: 0o700,
+            })
+            .await?
+        else {
+            panic!("mkdir returned no metadata")
+        };
+        fs.run_async(Operation::FileAttr {
+            ino: dir.ino,
+            flags: dir.flags | EXT4_SYNC_FL | EXT4_DIRSYNC_FL,
+            project_id: dir.project_id,
+        })
+        .await?;
+        let count = || self.1.flushes.load(Ordering::Acquire);
+        let before = count();
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open_async(context, "/work/sync/data")
+            .await?
+            .into_file()?;
+        assert!(count() > before);
+        let path = context.resolve_async("/work/sync/data").await?;
+        let inode = path.entry().downcast::<Inode>()?;
+        assert_eq!(inode.writeback_policy()?, WritebackPolicy::SYNCHRONOUS);
+        assert_eq!(inode.metadata()?.size, 0);
+
+        // Observe the backing file before close, bypassing the page cache.
+        let mut page = [0; 4096];
+        let before = count();
+        assert_eq!(file.write_at_async(&[1; 4096], 0).await?, 4096);
+        assert!(count() > before);
+        assert_eq!(inode.metadata()?.size, 4096);
+        assert_eq!(inode.read_at_async(&mut page, 0).await?, 4096);
+        assert!(page.iter().all(|&b| b == 1));
+        let before = count();
+        assert_eq!(file.write_at(&[2; 4096][..], 0)?, 4096);
+        assert!(count() > before);
+        assert_eq!(inode.read_at(&mut page, 0)?, 4096);
+        assert!(page.iter().all(|&b| b == 2));
+        Ok(())
+    }
+
     // Suspend a sparse overwrite after device submission. Cancelling the
     // waiter must not let a shrink recycle that block while I/O is in flight.
     async fn check_mapped_writeback(&self, fs: &Filesystem, context: &FsContext) -> VfsResult<()> {
@@ -268,6 +325,24 @@ impl Image {
         let entry = context.resolve_async(path).await?;
         let inode = entry.entry().downcast::<Inode>()?;
         let page = [0x23; 4096];
+        // Dropping a plan before the publication point has no side effects.
+        let baseline = inode.fs().run_async(Operation::Space).await?;
+        let plan = inode.plan_cached_growth(0, 12288).unwrap();
+        drop(plan);
+        assert_eq!(inode.len_async().await?, 0);
+        assert_eq!(inode.fs().run_async(Operation::Space).await?, baseline);
+
+        // If the cache is cancelled after publication, the new EOF stays
+        // visible. Only unpublished claims are reclaimed by the reaper.
+        let plan = inode.plan_cached_growth(0, 12288).unwrap();
+        let backing = plan.commit_async().await?.unwrap();
+        assert_ne!(inode.fs().run_async(Operation::Space).await?, baseline);
+        drop(backing);
+        inode.identity.reservations.drain(false).await;
+        assert_eq!(inode.settle_resize_async().await?, 12288);
+        assert_eq!(inode.fs().run_async(Operation::Space).await?, baseline);
+        inode.set_len_async(0).await?;
+
         let mut backing = inode.reserve_cached_write_async(0, 12288).await?.unwrap();
         backing.publish_through(12288);
         drop(backing);
@@ -475,7 +550,9 @@ impl BlockDevice for Partition {
             .map_err(|_| BlockError::Io)
     }
     fn flush(&mut self) -> BlockResult {
-        self.0.sync_all().map_err(|_| BlockError::Io)
+        self.0.sync_all().map_err(|_| BlockError::Io)?;
+        self.1.flushes.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 }
 

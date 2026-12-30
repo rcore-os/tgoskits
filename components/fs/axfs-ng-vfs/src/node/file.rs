@@ -104,6 +104,22 @@ pub trait CachedWriteReservation: Send {
 /// Optional admission token for a cache that writes back complete pages.
 pub type CachedWriteBacking = Option<Box<dyn CachedWriteReservation>>;
 
+/// An optional, not-yet-started extension of a cache-backed file.
+///
+/// The cache consumes this plan in place of set_len, after preparing the
+/// mapping change. Dropping it beforehand must have no effect. Completion
+/// must publish both the new EOF and the backing for the specified range,
+/// or neither. After cancellation, settle_resize must wait for any pending
+/// publication. Unpublished claims must be returned even if the caller
+/// never receives the result.
+pub trait CachedWriteGrowth: Send {
+    /// Commit a prepared extension and return its dirty-page claims.
+    fn commit(self: Box<Self>) -> VfsResult<CachedWriteBacking>;
+
+    /// Asynchronous counterpart of [`Self::commit`].
+    fn commit_async(self: Box<Self>) -> crate::VfsFuture<'static, CachedWriteBacking>;
+}
+
 /// One page-cache writeback round on a single file. Each call transfers
 /// ownership of a contiguous snapshot. Calls are sequential but may be sparse.
 /// Success covers every byte. Failure or cancellation leaves the snapshot
@@ -167,6 +183,14 @@ pub trait RegularFileOps: NodeOps {
         end: u64,
     ) -> crate::VfsFuture<'_, CachedWriteBacking> {
         Box::pin(async move { self.reserve_cached_write(start, end) })
+    }
+
+    /// Optionally combine backing admission with EOF publication for a
+    /// buffered write starting at the old page-aligned EOF. A returned
+    /// plan must revalidate the old size when committing the change.
+    /// Returning None uses separate reservation and set_len operations.
+    fn plan_cached_growth(&self, _old_size: u64, _size: u64) -> Option<Box<dyn CachedWriteGrowth>> {
+        None
     }
 
     /// Optionally consume owned snapshots throughout one cache writeback

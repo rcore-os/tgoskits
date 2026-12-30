@@ -1,7 +1,10 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use axfs_ng_vfs::{FileNode, FileRangeOperation, PreallocationMode, VfsError, VfsResult};
+use axfs_ng_vfs::{
+    CachedWriteBacking, CachedWriteGrowth, FileNode, FileRangeOperation, PreallocationMode,
+    VfsError, VfsResult,
+};
 
 use super::{CacheIo, CacheMappingEvent, CacheMappingResult, PAGE_SIZE, PageCache};
 
@@ -910,16 +913,20 @@ impl super::CachedFileShared {
 
 impl CacheIo {
     // The caller owns layout admission, including append offset selection.
-    pub(super) async fn resize_async(&self, len: u64) -> VfsResult<()> {
+    pub(super) async fn resize_async(
+        &self,
+        len: u64,
+        growth: Option<Box<dyn CachedWriteGrowth>>,
+    ) -> VfsResult<CachedWriteBacking> {
         let _round = self.shared.writeback_lock.reserve().await;
         self.shared.settle_resize().await?;
         self.shared.ensure_writeback_owner_active()?;
         let old = self.shared.len();
         if old == len {
             if let Some(resize) = &self.resident_resize {
-                return resize.set_len(len);
+                return resize.set_len(len).map(|_| None);
             }
-            return self.file.inner().set_len_async(len).await;
+            return self.file.inner().set_len_async(len).await.map(|_| None);
         }
         let epoch = self.shared.prepare_mapping_epoch()?;
         // Preserve the prefix and sanitize the old EOF tail even when the
@@ -962,10 +969,17 @@ impl CacheIo {
             let result = resize.set_len(len);
             self.shared
                 .finish_resize(if result.is_ok() { len } else { old })?;
-            return result;
+            return result.map(|_| None);
         }
-        match self.file.inner().set_len_async(len).await {
-            Ok(()) => self.shared.finish_resize(len),
+        let result = match growth {
+            Some(plan) => plan.commit_async().await,
+            None => self.file.inner().set_len_async(len).await.map(|_| None),
+        };
+        match result {
+            Ok(claims) => {
+                self.shared.finish_resize(len)?;
+                Ok(claims)
+            }
             Err(error) => {
                 self.shared.settle_resize().await?;
                 Err(error)

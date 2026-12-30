@@ -3,51 +3,130 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use ::kext4::{Operation, Output, WriteClaim};
-use axfs_ng_vfs::{CachedWriteBacking, CachedWriteReservation, VfsError, VfsResult};
+use axfs_ng_vfs::{
+    CachedWriteBacking, CachedWriteGrowth, CachedWriteReservation, VfsError, VfsFuture, VfsResult,
+};
 
-use super::{Identity, lifecycle::Admission, runtime::Ticket, wait};
+use super::{Identity, inode::MAX_TRANSFER, lifecycle::Admission, runtime::Ticket, wait};
+
+/// Planning holds only the file identity. Ordering starts at the
+/// cache's actual publication point, after its mapping checks succeed.
+struct Growth {
+    identity: Arc<Identity>,
+    old_size: u64,
+    size: u64,
+}
+
+pub(super) fn growth(
+    identity: &Arc<Identity>,
+    old_size: u64,
+    size: u64,
+) -> Option<Box<dyn CachedWriteGrowth>> {
+    let bs = identity.fs.engine.core.block_size() as u64;
+    if size <= old_size || size - old_size > MAX_TRANSFER as u64 || !old_size.is_multiple_of(bs) {
+        return None;
+    }
+    Some(Box::new(Growth {
+        identity: identity.clone(),
+        old_size,
+        size,
+    }))
+}
+
+impl CachedWriteGrowth for Growth {
+    fn commit(self: Box<Self>) -> VfsResult<CachedWriteBacking> {
+        wait(self.apply())
+    }
+
+    fn commit_async(self: Box<Self>) -> VfsFuture<'static, CachedWriteBacking> {
+        Box::pin(self.apply())
+    }
+}
+
+impl Growth {
+    async fn apply(self) -> VfsResult<CachedWriteBacking> {
+        prepare(self.identity, self.old_size, self.size, AdmissionKind::Grow).await
+    }
+}
 
 pub(super) async fn reserve(
     identity: Arc<Identity>,
     start: u64,
     end: u64,
 ) -> VfsResult<CachedWriteBacking> {
-    let admission = identity.reservations.queue_exclusive()?;
-    // Never enqueue a waiter ahead of the cleanup it needs.
-    admission.drain_earlier().await;
+    prepare(identity, start, end, AdmissionKind::Reserve).await
+}
+
+#[derive(Clone, Copy)]
+enum AdmissionKind {
+    Reserve,
+    Grow,
+}
+
+async fn prepare(
+    identity: Arc<Identity>,
+    start: u64,
+    end: u64,
+    kind: AdmissionKind,
+) -> VfsResult<CachedWriteBacking> {
+    if identity.fs.readonly {
+        return Err(VfsError::ReadOnlyFilesystem);
+    }
+    let admission = identity.reservations.exclusive().await?;
     let engine = identity.fs.engine.clone();
     let holds = (admission, engine.admit()?);
-    let writing = identity.writes.shared().await?;
-    if identity.has_backing(start, end).await? {
-        return Ok(None);
-    }
+    let writing = match kind {
+        AdmissionKind::Grow => identity.writes.exclusive().await?,
+        AdmissionKind::Reserve => {
+            let writing = identity.writes.shared().await?;
+            if identity.has_backing(start, end).await? {
+                return Ok(None);
+            }
+            writing
+        }
+    };
     let mut token = Backing {
         identity,
         holds: Some(holds),
         blocks: Vec::new(),
         published: start,
     };
-    // Cancellation must collect the exact new blocks even if it occurs
-    // between the journal publication and completion of the reserve request.
+    // The same ticket must own both journal publication and collection
+    // of the new claims. Otherwise a cancelled waiter can lose the result.
     Ticket::new(&engine.reaper, move |publishing| {
-        publishing.store(true, Ordering::Release);
         Box::pin(async move {
             let _writing = writing;
+            let inode = &token.identity;
+            let ino = inode.ino;
             let mut offset = start;
             while offset < end {
-                let len = (end - offset).min(128 * 1024);
-                let op = Operation::ReserveWrite {
-                    ino: token.identity.ino,
-                    offset,
-                    len,
+                let op = match kind {
+                    AdmissionKind::Grow => Operation::GrowWrite {
+                        ino,
+                        old_size: start,
+                        size: end,
+                    },
+                    AdmissionKind::Reserve => Operation::ReserveWrite {
+                        ino,
+                        offset,
+                        len: (end - offset).min(MAX_TRANSFER as u64),
+                    },
                 };
                 let Output::Reserved {
                     blocks, mapped_end, ..
-                } = token.identity.fs.engine.run_admitted(Some(op)).await?
+                } = inode.fs.engine.run_owned(&op, &publishing).await?
                 else {
                     return Err(VfsError::Io);
                 };
-                token.blocks.extend(blocks);
+                if token.blocks.is_empty() {
+                    token.blocks = blocks;
+                } else {
+                    token.blocks.extend(blocks);
+                }
+                if matches!(kind, AdmissionKind::Grow) {
+                    inode.size_hint.store(end, Ordering::Relaxed);
+                    break;
+                }
                 offset = mapped_end;
             }
             if token.blocks.is_empty() {

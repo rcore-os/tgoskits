@@ -16,7 +16,7 @@ use ax_fs_ng::block_filesystem::BlockFilesystemAccess;
 use axfs_ng_vfs::{
     CacheHost, DirEntry, DirNode, FileNode, Filesystem, FilesystemId, FilesystemOps, InodeId,
     InodeLock, NodeType, RawSpinLock, Reference, StatFs, TypeMap, VfsDomain, VfsError, VfsFuture,
-    VfsResult, WeakDirEntry,
+    VfsResult, WeakDirEntry, WritebackPolicy,
 };
 
 mod device;
@@ -45,49 +45,85 @@ pub(super) async fn mount(
         return Err(VfsError::ReadOnlyFilesystem);
     }
     let volume = Arc::new(Volume::new(device, region)?);
-    let engine = recover(volume, readonly).await?;
-    let Output::Metadata(root) = engine.execute(Some(Operation::Stat { ino: 2 })).await? else {
-        return Err(VfsError::InvalidData);
-    };
-    if NodeType::from((root.mode >> 12) as u8) != NodeType::Directory {
-        return Err(VfsError::FilesystemCorrupted);
-    }
+    let ready = ReadyVolume::open(volume, readonly).await?;
     if readonly {
         access.restrict_read_only()?;
     }
     log::info!(
         "ext4: kext4 mounted, block size {}, readonly={readonly}",
-        engine.core.block_size()
+        ready.engine.core.block_size()
     );
-    publish(domain, engine, cache, readonly, access.into_permissions())
+    ready.publish(domain, cache, readonly, access.into_permissions())
 }
 
-fn publish(
-    domain: &Arc<VfsDomain>,
+// Both normal mounting and online root preparation validate the same
+// recovered root before a VFS identity or a timer can escape.
+struct ReadyVolume {
     engine: Arc<Engine>,
-    cache: Arc<dyn CacheHost>,
-    readonly: bool,
-    permissions: Option<VolumePermissions>,
-) -> VfsResult<Filesystem> {
-    let timer = (!readonly && engine.core.superblock().features().has_journal())
-        .then(|| runtime::JournalTimer::start(&engine))
-        .transpose()?;
-    Filesystem::try_new_with(domain, |id| {
-        let fs = Arc::new_cyclic(|weak| Ext4Filesystem {
-            id,
-            domain: domain.clone(),
+    root_policy: WritebackPolicy,
+}
+
+impl ReadyVolume {
+    async fn open(volume: Arc<Volume>, readonly: bool) -> VfsResult<Self> {
+        let engine = recover(volume, readonly).await?;
+        let Output::Metadata(root) = engine.execute(Some(Operation::Stat { ino: 2 })).await? else {
+            return Err(VfsError::InvalidData);
+        };
+        if NodeType::from((root.mode >> 12) as u8) != NodeType::Directory {
+            return Err(VfsError::FilesystemCorrupted);
+        }
+        Ok(Self {
             engine,
-            cache,
-            readonly,
-            _permissions: permissions,
-            _timer: timer,
-            cached_writes: Default::default(),
-            this: weak.clone(),
-            root: Mutex::new_initialized(None),
-            identities: Mutex::new_initialized(BTreeMap::new()),
-        });
-        Ok(fs)
-    })
+            root_policy: writeback_policy(root.flags),
+        })
+    }
+
+    fn publish(
+        self,
+        domain: &Arc<VfsDomain>,
+        cache: Arc<dyn CacheHost>,
+        readonly: bool,
+        permissions: Option<VolumePermissions>,
+    ) -> VfsResult<Filesystem> {
+        let Self {
+            engine,
+            root_policy,
+        } = self;
+        let timer = (!readonly && engine.core.superblock().features().has_journal())
+            .then(|| runtime::JournalTimer::start(&engine))
+            .transpose()?;
+        Filesystem::try_new_with(domain, |id| {
+            let fs = Arc::new_cyclic(|weak| Ext4Filesystem {
+                id,
+                domain: domain.clone(),
+                engine,
+                cache,
+                readonly,
+                _permissions: permissions,
+                _timer: timer,
+                cached_writes: Default::default(),
+                this: weak.clone(),
+                root_policy,
+                root: Mutex::new_initialized(None),
+                identities: Mutex::new_initialized(BTreeMap::new()),
+            });
+            Ok(fs)
+        })
+    }
+}
+
+// The binding exposes no mutation of persistent inode flags. All aliases
+// can use this policy for the lifetime of the inode without a stat query.
+fn writeback_policy(flags: u32) -> WritebackPolicy {
+    use ::kext4::disk::inode::{EXT4_DIRSYNC_FL, EXT4_SYNC_FL};
+
+    let mut policy = WritebackPolicy::empty();
+    policy.set(WritebackPolicy::SYNCHRONOUS, flags & EXT4_SYNC_FL != 0);
+    policy.set(
+        WritebackPolicy::DIRECTORY_SYNC,
+        flags & EXT4_DIRSYNC_FL != 0,
+    );
+    policy
 }
 
 /// Recovery has sole ownership of the device and cannot publish a partial
@@ -146,6 +182,7 @@ struct Ext4Filesystem {
     cached_writes: lifecycle::CachedWrites,
     readonly: bool,
     this: Weak<Self>,
+    root_policy: WritebackPolicy,
     root: Mutex<Option<WeakDirEntry>>,
     identities: Mutex<BTreeMap<u32, Weak<Identity>>>,
 }
@@ -168,9 +205,11 @@ impl Ext4Filesystem {
         let reference = Reference::new(Some(parent), name.into());
         let identity = self.retain(metadata.ino);
         identity.size_hint.store(metadata.size, Ordering::Relaxed);
+        let policy = writeback_policy(metadata.flags);
         let inode = |this| {
             Arc::new(Inode {
                 identity: identity.clone(),
+                policy,
                 this,
             })
         };
@@ -179,7 +218,7 @@ impl Ext4Filesystem {
                 DirEntry::new_dir(|this| DirNode::new(inode(Some(this))), reference)
             }
             NodeType::RegularFile => {
-                DirEntry::new_file(FileNode::new(identity.regular_file()), reference)
+                DirEntry::new_file(FileNode::new(identity.regular_file(policy)), reference)
             }
             NodeType::Symlink => DirEntry::new_symlink(inode(None), reference),
             kind => DirEntry::new_special(
@@ -269,6 +308,7 @@ impl FilesystemOps for Ext4Filesystem {
             |this| {
                 DirNode::new(Arc::new(Inode {
                     identity,
+                    policy: self.root_policy,
                     this: Some(this),
                 }))
             },
@@ -341,6 +381,7 @@ impl FilesystemOps for Ext4Filesystem {
 
 struct Inode {
     identity: Arc<Identity>,
+    policy: WritebackPolicy,
     this: Option<WeakDirEntry>,
 }
 
@@ -379,13 +420,14 @@ struct Identity {
 impl Identity {
     // All aliases must contribute to the backing FileNode reference count
     // used by the cache to distinguish last close from a detached live path.
-    fn regular_file(self: &Arc<Self>) -> Arc<Inode> {
+    fn regular_file(self: &Arc<Self>, policy: WritebackPolicy) -> Arc<Inode> {
         let mut slot = self.file.lock();
         if let Some(file) = slot.upgrade() {
             return file;
         }
         let file = Arc::new(Inode {
             identity: self.clone(),
+            policy,
             this: None,
         });
         *slot = Arc::downgrade(&file);

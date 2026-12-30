@@ -25,6 +25,9 @@ impl NodeOps for Inode {
     fn metadata(&self) -> VfsResult<Metadata> {
         self.identity.stat_sync()
     }
+    fn writeback_policy(&self) -> VfsResult<axfs_ng_vfs::WritebackPolicy> {
+        Ok(self.policy)
+    }
     fn len(&self) -> VfsResult<u64> {
         Ok(self.identity.stat_sync()?.size)
     }
@@ -104,6 +107,13 @@ impl RegularFileOps for Inode {
     }
     fn needs_cached_write_reservation(&self) -> bool {
         true
+    }
+    fn plan_cached_growth(
+        &self,
+        old_size: u64,
+        size: u64,
+    ) -> Option<Box<dyn axfs_ng_vfs::CachedWriteGrowth>> {
+        super::reservation::growth(&self.identity, old_size, size)
     }
     fn reserve_cached_write(
         &self,

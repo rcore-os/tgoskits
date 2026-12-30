@@ -15,6 +15,7 @@ mod writeback;
 #[cfg(feature = "vfs")]
 mod writeback_worker;
 use alloc::{
+    boxed::Box,
     collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
@@ -31,8 +32,8 @@ use ax_io::prelude::*;
 #[cfg(feature = "native-block")]
 use axfs_ng_vfs::{CacheHost, CacheWriteback};
 use axfs_ng_vfs::{
-    FileNode, FileRangeOperation, FilesystemCapabilities, FilesystemId, InodeId, Location,
-    VfsError, VfsResult,
+    CachedWriteGrowth, FileNode, FileRangeOperation, FilesystemCapabilities, FilesystemId, InodeId,
+    Location, VfsError, VfsResult,
 };
 use pages::CachedPages;
 pub(crate) use prefetch::start_background_readahead;
@@ -1524,9 +1525,20 @@ impl CacheIo {
         ))
     }
 
+    // An extension can share the resize transaction only when its
+    // writeback range starts exactly at EOF. In particular, mmap faults
+    // and partial overwrites must never publish a new file length.
+    fn growth_plan(&self, old: u64, start: u64, end: u64) -> Option<Box<dyn CachedWriteGrowth>> {
+        if start == old && end > old && self.resident_resize.is_none() {
+            self.file.inner().plan_cached_growth(old, end)
+        } else {
+            None
+        }
+    }
+
     // The caller holds mapping_layout_lock through publication. Reserve
-    // backing before taking the cache update guard so a slow allocation
-    // does not block cache hits or invalidate in-progress fills twice.
+    // independent backing before the update guard. A combined extension
+    // instead commits at the ordinary EOF publication point.
     fn write_at_locked(&self, mut buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         self.shared.ensure_writeback_owner_active()?;
         // An empty request cannot extend the file.
@@ -1539,7 +1551,8 @@ impl CacheIo {
             .ok_or(VfsError::FileTooLarge)?;
         let old_len = self.shared.len();
         let (start, stop) = Self::writeback_range(offset, end, old_len)?;
-        let mut reservation = if file.needs_cached_write_reservation() {
+        let growth = self.growth_plan(old_len, start, stop);
+        let mut reservation = if growth.is_none() && file.needs_cached_write_reservation() {
             file.reserve_cached_write(start, stop)?
         } else {
             None
@@ -1559,7 +1572,11 @@ impl CacheIo {
                     (end - page_start).min(PAGE_SIZE as u64) as usize,
                 )?;
             }
-            self.resize_backing(end)?;
+            if let Some(plan) = growth {
+                reservation = plan.commit()?;
+            } else {
+                self.resize_backing(end)?;
+            }
             self.shared.update_len_max(end);
             self.shared.publish_mapping_epoch(next_epoch);
         }

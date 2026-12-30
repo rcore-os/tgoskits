@@ -212,8 +212,50 @@ impl Engine {
     // until completion and can drop the entire request on cancellation.
     async fn query(self: &Arc<Self>, op: &Operation) -> VfsResult<(Output, Observations)> {
         debug_assert!(op.is_query());
+        if matches!(op, Operation::Stat { .. })
+            && let Some(result) = self.ready_query(op).map_err(vfs_error)?
+        {
+            return Ok(result);
+        }
         Box::pin(self.run_request(Some(op), &AtomicBool::new(false), None))
             .await
+            .map_err(vfs_error)
+    }
+
+    // A neighbouring inode may invalidate a stat snapshot while the
+    // new table block is already resident. Revalidate in the caller's
+    // frame without allocating a future for device I/O and publication.
+    // Only a read-only access plan can be granted this way.
+    fn ready_query(&self, op: &Operation) -> ::kext4::Result<Option<(Output, Observations)>> {
+        let mut request = self.prepare(Some(op), false)?;
+        let mut observed = Observations::default();
+        let Step::Access(plan) = self.advance(&mut request, Input::Run, &mut observed)? else {
+            return Ok(None);
+        };
+        if !plan.exclusive.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let Ok(_grant) = observed.reserve(&plan, |block| self.versions.pin(block)) else {
+            return Ok(None);
+        };
+        self.check_live().map_err(|_| Error::Io)?;
+        if !matches!(request.advance(Input::Grant, BATCH)?, Step::Complete) {
+            return Ok(None);
+        }
+        let output = request.try_take().ok_or(Error::Invalid)?.result?;
+        Ok(Some((output, observed)))
+    }
+
+    // A caller holding its own ticket and admissions must keep the same
+    // publication flag through the entire operation, including retries.
+    pub(super) async fn run_owned(
+        self: &Arc<Self>,
+        op: &Operation,
+        publishing: &AtomicBool,
+    ) -> VfsResult<Output> {
+        self.run_request(Some(op), publishing, None)
+            .await
+            .map(|(out, _)| out)
             .map_err(vfs_error)
     }
 
@@ -339,7 +381,13 @@ impl Engine {
                     {
                         identity.mark_removed();
                     }
-                    return outcome.result.map(|out| (out, observed));
+                    let output = outcome.result?;
+                    if let Some(target) = outcome.required_commit {
+                        // The grant is gone and a publishing ticket owns this
+                        // work even when the waiting task has been cancelled.
+                        self.commit_through(target, false).await?;
+                    }
+                    return Ok((output, observed));
                 }
                 Step::Yield => {
                     let mut yielded = false;
@@ -369,7 +417,12 @@ impl Engine {
         request.advance_cached(input, ::kext4::Budget::new(BATCH), &mut |block| {
             // Pin before checking the overlay. A concurrent publication
             // invalidates this read at Access, even on a cache hit.
-            observed.observe(self.versions.pin(block)).ok()?;
+            let mut shard = self.versions.shard(block).lock();
+            observed.observe(shard.pin(block)).ok()?;
+            if !self.journal.dirty.load(Ordering::Acquire) {
+                return shard.cached(observed, block);
+            }
+            drop(shard);
             self.cached_block(observed, block, true)
         })
     }

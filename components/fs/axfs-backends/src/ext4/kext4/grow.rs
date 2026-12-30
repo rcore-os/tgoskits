@@ -5,21 +5,17 @@ use alloc::{boxed::Box, sync::Arc};
 use ::kext4::{Operation, Output};
 use ax_block::{BlockDevice, BlockRegion};
 use ax_fs_ng::block_filesystem::PreparedBlockFilesystem;
-use axfs_ng_vfs::{CacheHost, Filesystem, NodeType, VfsDomain, VfsError, VfsResult};
+use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsError, VfsResult};
 
-use super::{Engine, Volume, publish, recover, wait};
+use super::{ReadyVolume, Volume, wait};
 
-struct Prepared {
-    engine: Arc<Engine>,
-}
-
-impl PreparedBlockFilesystem for Prepared {
+impl PreparedBlockFilesystem for ReadyVolume {
     fn into_filesystem(
         self: Box<Self>,
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
     ) -> VfsResult<Filesystem> {
-        publish(domain, self.engine, cache, false, None)
+        self.publish(domain, cache, false, None)
     }
 }
 
@@ -34,26 +30,19 @@ pub(in crate::ext4) fn prepare(
         return Err(VfsError::OperationNotSupported);
     }
     let volume = Arc::new(Volume::new(device, region)?);
-    let engine = wait(prepare_volume(volume))?;
-    Ok(Box::new(Prepared { engine }))
+    Ok(Box::new(wait(prepare_volume(volume))?))
 }
 
-async fn prepare_volume(volume: Arc<Volume>) -> VfsResult<Arc<Engine>> {
-    let mut engine = recover(volume.clone(), false).await?;
-    let Output::Metadata(root) = engine.execute(Some(Operation::Stat { ino: 2 })).await? else {
-        return Err(VfsError::InvalidData);
-    };
-    if NodeType::from((root.mode >> 12) as u8) != NodeType::Directory {
-        return Err(VfsError::FilesystemCorrupted);
-    }
-    let current = engine.core.superblock().blocks_count();
-    let blocks = volume.bytes / engine.core.block_size() as u64;
+async fn prepare_volume(volume: Arc<Volume>) -> VfsResult<ReadyVolume> {
+    let mut ready = ReadyVolume::open(volume.clone(), false).await?;
+    let current = ready.engine.core.superblock().blocks_count();
+    let blocks = volume.bytes / ready.engine.core.block_size() as u64;
     if blocks > current {
-        match engine.execute(Some(Operation::Grow { blocks })).await {
+        match ready.engine.execute(Some(Operation::Grow { blocks })).await {
             Ok(Output::Done) => {
-                drop(engine);
-                engine = recover(volume, false).await?;
-                let actual = engine.core.superblock().blocks_count();
+                drop(ready);
+                ready = ReadyVolume::open(volume, false).await?;
+                let actual = ready.engine.core.superblock().blocks_count();
                 if actual < current || actual > blocks {
                     return Err(VfsError::FilesystemCorrupted);
                 }
@@ -68,5 +57,5 @@ async fn prepare_volume(volume: Arc<Volume>) -> VfsResult<Arc<Engine>> {
             Err(error) => return Err(error),
         }
     }
-    Ok(engine)
+    Ok(ready)
 }

@@ -83,7 +83,8 @@ impl CacheIo {
             .checked_add(buf.len() as u64)
             .ok_or(VfsError::FileTooLarge)?;
         let (first, stop) = Self::writeback_range(offset, end, old)?;
-        let mut reservation = if self.file.needs_cached_write_reservation() {
+        let growth = self.growth_plan(old, first, stop);
+        let mut reservation = if growth.is_none() && self.file.needs_cached_write_reservation() {
             self.file
                 .inner()
                 .reserve_cached_write_async(first, stop)
@@ -91,8 +92,11 @@ impl CacheIo {
         } else {
             None
         };
-        if end > old {
-            self.resize_async(end).await?;
+        if end > old
+            && let Some(claims) = self.resize_async(end, growth).await?
+        {
+            debug_assert!(reservation.is_none());
+            reservation = Some(claims);
         }
         let mut written = 0;
         while written < buf.len() {
@@ -149,7 +153,7 @@ impl CacheIo {
     pub(crate) async fn set_len_async(&self, len: u64) -> VfsResult<()> {
         let _write = CachedWriteGuard::acquire(self.file.filesystem())?;
         let _layout = self.shared.mapping_layout_lock.reserve().await;
-        self.resize_async(len).await
+        self.resize_async(len, None).await.map(|_| ())
     }
 
     pub(crate) async fn sync_async(&self, data_only: bool) -> VfsResult<()> {

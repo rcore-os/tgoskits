@@ -178,11 +178,7 @@ impl Engine {
                 now.subsec_nanos(),
             ),
         };
-        let (Output::Done, _) = self
-            .run_request(Some(&op), publishing, None)
-            .await
-            .map_err(vfs_error)?
-        else {
+        let Output::Done = self.run_owned(&op, publishing).await? else {
             return Err(VfsError::Io);
         };
         Ok(())
@@ -219,10 +215,7 @@ impl Engine {
         publishing: &AtomicBool,
         len: usize,
     ) -> VfsResult<()> {
-        let (out, _) = self
-            .run_request(Some(&op), publishing, None)
-            .await
-            .map_err(vfs_error)?;
+        let out = self.run_owned(&op, publishing).await?;
         if out == Output::Written(len) {
             Ok(())
         } else {
