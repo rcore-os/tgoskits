@@ -83,6 +83,13 @@ category = "mem"
 min_cpus = 2
 
 [[batches.general.tests]]
+id = "sv32-physaddr"
+name = "Sv32 descriptor physical address validation"
+entry = "crate::mem::sv32_physaddr::run"
+category = "mem"
+arches = ["riscv32"]
+
+[[batches.general.tests]]
 id = "net-http"
 name = "Rust std host HTTP and UDP round trips"
 entry = "crate::net::http::run"

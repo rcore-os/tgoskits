@@ -50,7 +50,22 @@ pub trait PlatOp {
 
 #[allow(dead_code)]
 pub fn ioremap(addr: u64, size: usize) -> anyhow::Result<MmioRaw> {
-    let paddr = <someboot::arch::Arch as ArchTrait>::canonicalize_paddr(addr as usize);
+    let addr = usize::try_from(addr).map_err(|_| {
+        IoremapError::from(PagingError::address_overflow(
+            "MMIO physical address exceeds PhysAddr",
+        ))
+    })?;
+    addr.checked_add(size).ok_or_else(|| {
+        IoremapError::from(PagingError::address_overflow(
+            "MMIO physical range overflows",
+        ))
+    })?;
+    let paddr = <someboot::arch::Arch as ArchTrait>::canonicalize_paddr(addr);
+    paddr.checked_add(size).ok_or_else(|| {
+        IoremapError::from(PagingError::address_overflow(
+            "canonical MMIO physical range overflows",
+        ))
+    })?;
     let mmio = unsafe { mmio_api::ioremap_raw((paddr as u64).into(), size)? };
     Ok(mmio)
 }

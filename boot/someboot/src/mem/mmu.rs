@@ -41,7 +41,17 @@ fn riscv_boot_mapping(
     attr: MemoryCache,
     width: u32,
 ) -> Result<page_table_generic::MapConfig<PteConfig>, super::NoMapError> {
-    let size = physical.len();
+    let size = physical
+        .end
+        .checked_sub(physical.start)
+        .filter(|&size| size != 0)
+        .ok_or(super::NoMapError::InvalidRange)?;
+    // Sv32 encodes 34-bit physical addresses; Sv39/Sv48/Sv57 encode 56-bit
+    // addresses. Do not accept an endpoint that the format cannot encode.
+    let physical_limit = 1u64 << if width == 32 { 34 } else { 56 };
+    if physical.end as u64 > physical_limit {
+        return Err(super::NoMapError::InvalidRange);
+    }
     table_range(virtual_start, size, width, false)?;
     Ok(page_table_generic::MapConfig {
         vaddr: virtual_start.into(),
@@ -68,7 +78,7 @@ pub(crate) fn sv39_boot_mapping(
     riscv_boot_mapping(virtual_start, physical, attr, 39)
 }
 
-#[cfg(target_arch = "riscv32")]
+#[cfg(any(target_arch = "riscv32", test))]
 pub(crate) fn sv32_boot_mapping(
     virtual_start: usize,
     physical: core::ops::Range<usize>,
@@ -321,24 +331,49 @@ impl MappingPlan {
         if apply_mapping_policy(&mut expected, policy).is_err() {
             return false;
         }
-        let Ok(keys) = boot_table_range(va, physical.len()) else {
+        let Some(length) = physical
+            .end
+            .checked_sub(physical.start)
+            .filter(|&len| len != 0)
+        else {
+            return false;
+        };
+        let Ok(keys) = boot_table_range(va, length) else {
             return false;
         };
         let requests = WORKSPACE.requests.as_slice();
-        let first = requests.partition_point(|r| r.table_address + r.config.size <= keys.start);
+        let first = requests.partition_point(|r| {
+            r.table_address
+                .checked_add(r.config.size)
+                .is_some_and(|end| end <= keys.start)
+        });
         let mut cursor = keys.start;
         for request in &requests[first..] {
+            let Some(request_end) = request.table_address.checked_add(request.config.size) else {
+                return false;
+            };
+            let (Some(request_offset), Some(key_offset)) = (
+                cursor.checked_sub(request.table_address),
+                cursor.checked_sub(keys.start),
+            ) else {
+                return false;
+            };
+            let Some(actual) = request.config.paddr.as_usize().checked_add(request_offset) else {
+                return false;
+            };
+            let Some(expected_physical) = physical.start.checked_add(key_offset) else {
+                return false;
+            };
             if request.table_address > cursor
                 || !request.config.pte.read
                 || request.config.pte.cache != expected.cache
                 || request.config.pte.writable != expected.writable
                 || request.config.pte.executable != expected.executable
-                || request.config.paddr.as_usize() + (cursor - request.table_address)
-                    != physical.start + (cursor - keys.start)
+                || actual != expected_physical
             {
                 return false;
             }
-            cursor = request.table_address + request.config.size;
+            cursor = request_end;
             if cursor >= keys.end {
                 return true;
             }
@@ -445,8 +480,15 @@ fn table_range(
     if width >= usize::BITS {
         return Ok(start..end);
     }
-    let upper_start = usize::MAX - (1usize << width) + 1;
     let lower_end = 1usize << width;
+    if width == 32 {
+        // Sv32 uses the full 32-bit virtual-address space without sign extension.
+        if start >= lower_end || end > lower_end {
+            return Err(NoMapError::InvalidRange);
+        }
+        return Ok(start..end);
+    }
+    let upper_start = usize::MAX - lower_end + 1;
     let canonical = if shared_root {
         end <= lower_end || start >= upper_start
     } else {
@@ -456,7 +498,8 @@ fn table_range(
         return Err(NoMapError::InvalidRange);
     }
     let key = start & (lower_end - 1);
-    Ok(key..key + size)
+    let key_end = key.checked_add(size).ok_or(NoMapError::InvalidRange)?;
+    Ok(key..key_end)
 }
 
 fn mapping_frames(requests: &mut MappingRequests) -> Result<usize, super::NoMapError> {
@@ -489,7 +532,10 @@ fn mapping_frames(requests: &mut MappingRequests) -> Result<usize, super::NoMapE
         if request.table_address < previous_end {
             return Err(NoMapError::ReservationConflict);
         }
-        previous_end = request.table_address + request.config.size;
+        previous_end = request
+            .table_address
+            .checked_add(request.config.size)
+            .ok_or(NoMapError::InvalidRange)?;
         let count = ArchPageTable::<Ram>::mapping_table_frames(&request.config)
             .map_err(|_| NoMapError::InvalidRange)?;
         frames = frames.checked_add(count).ok_or(NoMapError::InvalidRange)?;
@@ -544,14 +590,24 @@ pub(crate) fn verify_uart_mapping(
     region: &super::MemoryDescriptor,
     virt: usize,
 ) -> PagingResult {
+    virt.checked_add(region.size_in_bytes)
+        .ok_or_else(|| PagingError::address_overflow("early UART virtual window"))?;
+    region
+        .physical_start
+        .checked_add(region.size_in_bytes)
+        .ok_or_else(|| PagingError::address_overflow("early UART physical window"))?;
     for offset in (0..region.size_in_bytes).step_by(crate::consts::PAGE_SIZE) {
         let address = virt
             .checked_add(offset)
             .ok_or_else(|| PagingError::address_overflow("early UART virtual window"))?;
+        let expected_physical = region
+            .physical_start
+            .checked_add(offset)
+            .ok_or_else(|| PagingError::address_overflow("early UART physical window"))?;
         let (phys, flags, _) = table.query(address.into())?;
         // RISC-V without the MAE extension relies on the device's PMA.
         let check_device = cfg!(any(target_arch = "aarch64", feature = "thead-mae"));
-        if phys.as_usize() != region.physical_start + offset
+        if phys.as_usize() != expected_physical
             || !flags.read
             || !flags.writable
             || flags.executable
@@ -627,6 +683,26 @@ mod tests {
         ] {
             assert!(mapping(start, len).is_err());
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sv32_boot_mappings_check_virtual_and_physical_endpoints() {
+        let page = crate::consts::PAGE_SIZE;
+        let mapping =
+            |va, physical| super::sv32_boot_mapping(va, physical, super::MemoryCache::Normal);
+        let high = 0xffff_f000usize;
+        let valid = mapping(high, high..high + page).unwrap();
+        assert_eq!(valid.vaddr.as_usize(), high);
+        assert_eq!(valid.paddr.as_usize(), high);
+        assert_eq!(valid.size, page);
+        assert!(mapping(0, page..page).is_err());
+        assert!(mapping(0, page..0).is_err());
+        assert!(mapping(usize::MAX - page + 1, 0..page).is_err());
+        assert!(mapping(high, high..high + 2 * page).is_err());
+        let last_pa = 0x3_ffff_f000usize;
+        assert!(mapping(0, last_pa..last_pa + page).is_ok());
+        assert!(mapping(0, last_pa + page..last_pa + 2 * page).is_err());
     }
 
     #[test]

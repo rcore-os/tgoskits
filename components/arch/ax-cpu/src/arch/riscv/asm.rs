@@ -122,7 +122,11 @@ pub fn halt() {
 /// Returns the physical address of the page table root.
 #[inline]
 pub fn read_user_page_table() -> PhysAddr {
-    pa!(super::privilege::read_satp().ppn() << 12)
+    let ppn = super::privilege::read_satp().ppn();
+    let root = ppn
+        .checked_mul(ax_memory_addr::PAGE_SIZE_4K)
+        .expect("satp root PPN exceeds PhysAddr");
+    pa!(root)
 }
 
 /// Reads the current page table root register for kernel space (`satp`).

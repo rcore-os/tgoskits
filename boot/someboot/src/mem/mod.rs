@@ -500,13 +500,16 @@ pub(crate) fn print_memory_map() {
 
     for desc in memory_map().iter() {
         let fmt = Byte::from(desc.size_in_bytes).get_appropriate_unit(UnitType::Binary);
-        println!(
-            "  {} {:>#016x} - {:>#016x} ({:#.2})",
-            desc.memory_type,
-            desc.physical_start,
-            desc.physical_start + desc.size_in_bytes,
-            fmt
-        );
+        match desc.physical_start.checked_add(desc.size_in_bytes) {
+            Some(end) => println!(
+                "  {} {:>#016x} - {:>#016x} ({:#.2})",
+                desc.memory_type, desc.physical_start, end, fmt
+            ),
+            None => println!(
+                "  {} {:>#016x} - OVERFLOW ({:#.2})",
+                desc.memory_type, desc.physical_start, fmt
+            ),
+        }
     }
 }
 
@@ -632,7 +635,11 @@ pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
             // The early identity mapping can carry executable bootstrap code.
             MemoryType::Reserved.default_mapping()
         };
-        let range = region.range();
+        let end = region
+            .physical_start
+            .checked_add(region.size_in_bytes)
+            .ok_or_else(|| E::from(NoMapError::InvalidRange))?;
+        let range = region.physical_start..end;
         if let Some((previous, previous_policy)) = pending.as_mut()
             && previous.end == range.start
             && *previous_policy == policy
@@ -749,7 +756,10 @@ fn plan_archive(
     let fixed = platform.fixed_ram();
     archive.reclaimable = false;
     if let Some(pages) = complete {
-        let range = pages.start as usize..pages.end().ok_or(NoMapError::InvalidRange)? as usize;
+        let start = usize::try_from(pages.start).map_err(|_| NoMapError::InvalidRange)?;
+        let end = usize::try_from(pages.end().ok_or(NoMapError::InvalidRange)?)
+            .map_err(|_| NoMapError::InvalidRange)?;
+        let range = start..end;
         excluded.ensure_mappable(range.clone())?;
         if !fixed.as_ref().is_some_and(|fixed| overlaps(fixed, &range)) {
             set_archive_ownership(map, range, MemoryType::ReclaimableInitramfs)?;

@@ -44,6 +44,10 @@ impl PageTableEntry for Entry {
         self.0.paddr(false)
     }
 
+    fn validate_paddr(&self, is_dir: bool) -> page_table_generic::PagingResult {
+        self.0.validate_paddr(is_dir)
+    }
+
     fn config(&self, _is_dir: bool) -> Self::PteConfig {
         let flags = self.0.flags();
         PteConfig {

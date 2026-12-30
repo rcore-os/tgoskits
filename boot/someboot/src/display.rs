@@ -24,7 +24,7 @@ pub unsafe fn take_early_display() -> Option<FirmwareScanout> {
         return None;
     }
     Some(FirmwareScanout {
-        physical: display.base as usize,
+        physical: usize::try_from(display.base).ok()?,
         layout: display.layout()?,
         device,
     })
@@ -151,10 +151,9 @@ pub(crate) fn prepare(
 }
 
 fn pages(display: FirmwareDisplay) -> Result<Range<usize>, NoMapError> {
-    let start = display.base as usize;
-    let end = start
-        .checked_add(display.length as usize)
-        .ok_or(NoMapError::InvalidRange)?;
+    let start = usize::try_from(display.base).map_err(|_| NoMapError::InvalidRange)?;
+    let length = usize::try_from(display.length).map_err(|_| NoMapError::InvalidRange)?;
+    let end = start.checked_add(length).ok_or(NoMapError::InvalidRange)?;
     mem::no_map::page_range(start..end)
 }
 
@@ -261,7 +260,9 @@ pub unsafe fn draw_early_display(draw: impl FnOnce(Scanout, &mut dyn FnMut(usize
     };
     let map = mem::memory_map();
     let device = mem::covers_range(map, &pages, MemoryType::Mmio);
-    let base = display.base as usize;
+    let Ok(base) = usize::try_from(display.base) else {
+        return false;
+    };
     let ptr = if device {
         mem::__io(base)
     } else if mem::covers_range(map, &pages, MemoryType::Reserved)

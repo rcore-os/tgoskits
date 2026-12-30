@@ -2,7 +2,7 @@
 
 use ax_cpu::{PhysAddr, VirtAddr};
 use ax_plat::arch::paging::{MappingFlags, StageOneGeometry};
-use page_table_generic::{PageTableEntry, TableMeta};
+use page_table_generic::{PageTableEntry, PagingResult, TableMeta};
 
 #[cfg(all(target_arch = "aarch64", feature = "hv"))]
 type NativeMeta = ax_cpu::paging::El2PagingMeta;
@@ -49,6 +49,10 @@ ax_plat::arch::paging::stage_one_descriptors::impl_trait! {
 
         fn paddr(raw: usize, is_dir: bool) -> PhysAddr {
             PageTableEntry::paddr(&NativePte::from_bits(raw as u64), is_dir)
+        }
+
+        fn validate_paddr(raw: usize, is_dir: bool) -> PagingResult {
+            PageTableEntry::validate_paddr(&NativePte::from_bits(raw as u64), is_dir)
         }
 
         fn config(raw: usize, is_dir: bool) -> MappingFlags {

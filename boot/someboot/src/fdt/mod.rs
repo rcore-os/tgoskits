@@ -66,12 +66,19 @@ pub(crate) fn set_fdt_addr_phys_if_valid(fdt_addr: usize) -> bool {
 /// `range` must cover immutable, identity-addressable bytes before MMU setup
 /// and remain reserved until the primary CPU makes its private copy.
 pub(crate) unsafe fn install_hot_fdt(range: crate::boot_resources::PhysicalRange) -> bool {
-    let size = range.len as usize;
-    if !(core::mem::size_of::<fdt_raw::Header>()..=MAX_FDT_SIZE).contains(&size) {
+    let Ok(size) = usize::try_from(range.len) else {
+        return false;
+    };
+    let Ok(start) = usize::try_from(range.start) else {
+        return false;
+    };
+    if !(core::mem::size_of::<fdt_raw::Header>()..=MAX_FDT_SIZE).contains(&size)
+        || start.checked_add(size).is_none()
+    {
         return false;
     }
     // The MMU is off and image bounds for phys_to_virt are not published yet.
-    let ptr = range.start as *const u8;
+    let ptr = start as *const u8;
     // SAFETY: the caller proved this entire identity range readable.
     let bytes = unsafe { core::slice::from_raw_parts(ptr, size) };
     let Ok(fdt) = fdt_raw::Fdt::from_bytes(bytes) else {
@@ -81,7 +88,7 @@ pub(crate) unsafe fn install_hot_fdt(range: crate::boot_resources::PhysicalRange
         return false;
     }
     // SAFETY: the hot entry is the only writer before platform publication.
-    unsafe { FDT_ADDR = range.start as usize };
+    unsafe { FDT_ADDR = start };
     true
 }
 
@@ -202,7 +209,7 @@ fn cpu_id_list_from_fdt<'a>(fdt: fdt_raw::Fdt<'a>) -> impl Iterator<Item = usize
     cpu_nodes_from_fdt(fdt).filter_map(|node| {
         node.reg()
             .and_then(|mut regs| regs.next())
-            .map(|reg| reg.address as usize)
+            .and_then(|reg| usize::try_from(reg.address).ok())
     })
 }
 

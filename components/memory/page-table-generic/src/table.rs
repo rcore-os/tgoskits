@@ -1042,6 +1042,9 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         let root_level = Frame::<T, A>::table_levels();
 
         for index in entries.clone() {
+            other.inner.root.as_slice()[index].validate_paddr(root_level > 1)?;
+        }
+        for index in entries.clone() {
             self.inner.root.dealloc_entry_recursive(index, root_level);
             self.inner.root.as_slice_mut()[index] = other.inner.root.as_slice()[index];
         }

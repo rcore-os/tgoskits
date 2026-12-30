@@ -284,7 +284,9 @@ pub(crate) fn current_page_table() -> PageTableInfo {
     let addr = if satp.mode() == ax_cpu::mmu::SatpMode::Bare {
         mmu::boot_table_addr()
     } else {
-        satp.ppn() << 12
+        satp.ppn()
+            .checked_mul(crate::consts::PAGE_SIZE)
+            .expect("satp root PPN exceeds PhysAddr")
     };
     PageTableInfo {
         asid: satp.asid(),

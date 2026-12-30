@@ -1,7 +1,7 @@
 //! RISC-V Sv32 page-table entry format.
 
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr};
-use page_table_generic::PageTableEntry;
+use page_table_generic::{PageTableEntry, PagingError, PagingResult};
 
 use crate::paging::MappingFlags;
 
@@ -45,7 +45,11 @@ pub type Pte = Rv32Pte;
 
 impl Rv32Pte {
     /// Wraps a hardware descriptor without installing it.
+    ///
+    /// Sv32 descriptors are 32 bits; wider input is rejected instead of
+    /// silently discarding its upper bits.
     pub const fn from_bits(bits: u64) -> Self {
+        assert!(bits >> 32 == 0, "Sv32 descriptor exceeds 32 bits");
         Self(bits as u32)
     }
 
@@ -53,8 +57,8 @@ impl Rv32Pte {
     pub const fn bits(self) -> u64 {
         self.0 as u64
     }
-    /// Physical page number field width: PTE bits 31:10.
-    const PPN_MASK: u64 = (1 << 22) - 1;
+    /// Physical address width encoded by PTE bits 31:10: PA[33:12].
+    const PHYSICAL_ADDRESS_BITS: u32 = 34;
     /// Physical page base field mask: PTE bits 31:10.
     const PTE_PHYS_MASK: u32 = 0xffff_fc00;
 
@@ -63,24 +67,41 @@ impl Rv32Pte {
         DescriptorFlags::from_bits_truncate(self.0)
     }
 
-    const fn encode_physical_page_base(paddr: u64) -> u32 {
-        (((paddr >> 12) & Self::PPN_MASK) << 10) as u32
+    /// Decodes one descriptor's PA[33:12] and rejects addresses that the
+    /// target's `PhysAddr` cannot represent.
+    fn try_decode_physical_page_base(pte: u32) -> Option<PhysAddr> {
+        let paddr = ((pte & Self::PTE_PHYS_MASK) as u64) << 2;
+        usize::try_from(paddr).ok().map(PhysAddr::from_usize)
     }
 
-    const fn decode_physical_page_base(pte: u32) -> u64 {
-        ((pte & Self::PTE_PHYS_MASK) as u64) << 2
-    }
-
+    /// Decodes the physical page base at the infallible descriptor boundary.
+    ///
+    /// A raw foreign descriptor can encode a valid 34-bit Sv32 PPN that does
+    /// not fit in a 32-bit `PhysAddr`; fail explicitly instead of truncating.
     fn physical_page_base(self) -> PhysAddr {
-        // PTE[31:10] is PA[33:12]; Sv32 uses up to 34-bit physical addresses.
-        PhysAddr::from_usize(Self::decode_physical_page_base(self.0) as usize)
+        Self::try_decode_physical_page_base(self.0).unwrap_or_else(|| {
+            panic!(
+                "Sv32 physical page base {:#x} does not fit in PhysAddr",
+                ((self.0 & Self::PTE_PHYS_MASK) as u64) << 2
+            )
+        })
+    }
+
+    /// Fallible page-base decode for validating foreign page-table entries.
+    pub fn try_paddr(&self, _is_dir: bool) -> Option<PhysAddr> {
+        Self::try_decode_physical_page_base(self.0)
     }
 
     /// Encodes a physical page base and flags without selecting mapping policy.
     /// Low address bits are discarded; callers installing the descriptor must
     /// enforce the selected paging mode's alignment and reserved-bit rules.
     pub const fn from_parts(paddr: PhysAddr, flags: DescriptorFlags) -> Self {
-        Self(Self::encode_physical_page_base(paddr.as_usize() as u64) | flags.bits())
+        let raw = paddr.as_usize() as u64;
+        assert!(
+            raw >> Self::PHYSICAL_ADDRESS_BITS == 0,
+            "Sv32 physical address exceeds 34 bits"
+        );
+        Self((((raw >> 12) << 10) as u32) | flags.bits())
     }
 
     fn leaf_flags(config: MappingFlags) -> DescriptorFlags {
@@ -126,6 +147,12 @@ impl PageTableEntry for Rv32Pte {
         self.physical_page_base()
     }
 
+    fn validate_paddr(&self, is_dir: bool) -> PagingResult {
+        self.try_paddr(is_dir).map(|_| ()).ok_or_else(|| {
+            PagingError::address_overflow("Sv32 physical page base exceeds PhysAddr")
+        })
+    }
+
     fn config(&self, _is_dir: bool) -> Self::PteConfig {
         let flags = self.flags();
         if !flags.contains(DescriptorFlags::V) {
@@ -163,14 +190,53 @@ impl PageTableEntry for Rv32Pte {
 mod tests {
     use super::*;
 
+    fn raw_descriptor(paddr: u64, flags: DescriptorFlags) -> u32 {
+        assert!(paddr >> Rv32Pte::PHYSICAL_ADDRESS_BITS == 0);
+        ((((paddr >> 12) << 10) as u32) | flags.bits())
+    }
+
     #[test]
-    fn sv32_physical_page_base_roundtrips_full_ppn() {
-        for paddr in [0u64, 0x4000, 0x1_0000_0000, 0x3_ffff_f000] {
-            let pte = Rv32Pte::encode_physical_page_base(paddr);
-            assert_eq!(Rv32Pte::decode_physical_page_base(pte), paddr);
+    fn sv32_physical_page_base_accepts_max_representable_page() {
+        let paddr = PhysAddr::from_usize(0xffff_f000);
+        let leaf = Rv32Pte::from_parts(
+            paddr,
+            DescriptorFlags::V | DescriptorFlags::R | DescriptorFlags::W,
+        );
+        assert_eq!(leaf.paddr(false), paddr);
+        assert_eq!(leaf.paddr(true), paddr);
+        assert!(leaf.validate_paddr(false).is_ok());
+        let table = Rv32Pte::from_parts(paddr, DescriptorFlags::V);
+        assert_eq!(table.paddr(true), paddr);
+        assert!(table.validate_paddr(true).is_ok());
+    }
+
+    #[test]
+    fn sv32_raw_descriptors_reject_unrepresentable_ppn_for_leaf_and_directory() {
+        for paddr in [0x1_0000_0000u64, 0x3_ffff_f000u64] {
+            let leaf = Rv32Pte::from_bits(raw_descriptor(
+                paddr,
+                DescriptorFlags::V | DescriptorFlags::R | DescriptorFlags::W | DescriptorFlags::X,
+            ) as u64);
+            let directory = Rv32Pte::from_bits(raw_descriptor(paddr, DescriptorFlags::V) as u64);
+            for pte in [leaf, directory] {
+                for is_dir in [false, true] {
+                    assert!(pte.try_paddr(is_dir).is_none());
+                    assert_eq!(
+                        pte.validate_paddr(is_dir),
+                        Err(PagingError::address_overflow(
+                            "Sv32 physical page base exceeds PhysAddr"
+                        ))
+                    );
+                }
+            }
         }
-        let pte = Rv32Pte::from_parts(PhysAddr::from_usize(0x1234_5000), DescriptorFlags::V);
-        assert_eq!(pte.paddr(false).as_usize(), 0x1234_5000);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit in PhysAddr")]
+    fn sv32_paddr_rejects_unrepresentable_ppn_explicitly() {
+        let pte = Rv32Pte::from_bits(raw_descriptor(0x1_0000_0000, DescriptorFlags::V) as u64);
+        let _ = pte.paddr(false);
     }
 }
 impl core::fmt::Debug for Rv32Pte {

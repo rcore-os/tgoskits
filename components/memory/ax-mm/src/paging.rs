@@ -139,6 +139,10 @@ impl PageTableEntry for StageOneEntry {
         descriptors::paddr(self.0, is_dir)
     }
 
+    fn validate_paddr(&self, is_dir: bool) -> PagingResult {
+        descriptors::validate_paddr(self.0, is_dir)
+    }
+
     fn requires_break_before_make(&self, replacement: &Self, is_dir: bool) -> bool {
         descriptors::requires_break_before_make(self.0, replacement.0, is_dir)
     }

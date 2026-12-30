@@ -88,7 +88,11 @@ fn setup_page_table(memory: crate::mem::BootMappingMemory) -> PagingResult<Pagin
     let uart_mapping = memory.uart.as_ref().map_or(Ok(()), |uart| {
         let physical = uart.physical_start;
         verify_uart_mapping(&table, uart, physical)?;
-        let direct = physical + super::addrspace::PAGE_OFFSET;
+        let direct = physical
+            .checked_add(super::addrspace::PAGE_OFFSET)
+            .ok_or_else(|| {
+                crate::mem::PagingError::address_overflow("early UART direct-map window")
+            })?;
         if physical != direct {
             verify_uart_mapping(&table, uart, direct)?;
         }

@@ -35,6 +35,11 @@ pub unsafe trait StageOneDescriptors {
     fn new_table(addr: PhysAddr) -> usize;
     /// Decodes a descriptor's physical address.
     fn paddr(raw: usize, is_dir: bool) -> PhysAddr;
+    /// Validates that a foreign descriptor's physical address is representable.
+    fn validate_paddr(raw: usize, is_dir: bool) -> PagingResult {
+        let _ = Self::paddr(raw, is_dir);
+        Ok(())
+    }
     /// Decodes the abstract mapping permissions and memory attributes.
     fn config(raw: usize, is_dir: bool) -> MappingFlags;
     /// Tests whether a descriptor participates in a hardware page walk.

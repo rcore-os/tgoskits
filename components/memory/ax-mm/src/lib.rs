@@ -120,10 +120,18 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
     let mut aspace = AddrSpace::new_empty(base, size)?;
     for r in ax_plat::mem::memory_regions().filter(|r| !r.flags.contains(MemRegionFlags::NO_MAP)) {
         // mapped range should contain the whole region if it is not aligned.
-        let start = r.paddr.align_down_4k();
-        let end = (r.paddr + r.size).align_up_4k();
-        let vaddr = phys_to_virt(start);
-        let size = end - start;
+        let start_paddr = r.paddr.align_down_4k();
+        let start = start_paddr.as_usize();
+        let end = start
+            .checked_add(r.size)
+            .and_then(|end| end.checked_next_multiple_of(ax_memory_addr::PAGE_SIZE_4K))
+            .ok_or(MmError::InvalidInput(
+                "kernel physical memory region overflows",
+            ))?;
+        let size = end.checked_sub(start).ok_or(MmError::InvalidInput(
+            "kernel physical memory region is reversed",
+        ))?;
+        let vaddr = phys_to_virt(start_paddr);
 
         // Some platforms provide a physical direct map outside the
         // page-table-backed kernel address space. Those ranges must not be
@@ -132,7 +140,7 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
         if aspace.contains_range(vaddr, size) {
             aspace.map_boot_linear(
                 vaddr,
-                start,
+                start_paddr,
                 size,
                 reg_flag_to_map_flag(r.flags),
                 boot_direct_map_max_leaf_size(r.flags),
