@@ -86,7 +86,7 @@ Intel 运行第 2 节的 `kvm-vmx/run.sh`。含 SVM 后端的版本在 AMD 上�
 
 ### 4.2 核对执行结果
 
-每个后端单列一份结果。把[设备层](../../../../../../kernels/starry/src/pseudofs/dev/kvm/mod.rs)的 `extension` 返回值与功能实测分开。比如外层 `-smp 2` 可以用来检查并发进入同一个 vCPU，不能证明一台内层 VM 支持两个 vCPU。
+每个后端单列一份结果。下表的 SVM 入口和通过标记来自 [AMD 后端 PR #3746](https://github.com/rcore-os/tgoskits/pull/3746)。把[设备层](../../../../../../kernels/starry/src/pseudofs/dev/kvm/mod.rs)的 `extension` 返回值与功能实测分开。比如外层 `-smp 2` 可以用来检查并发进入同一个 vCPU，不能证明一台内层 VM 支持两个 vCPU。
 
 | 核对项 | VMX 硬件运行 | SVM 硬件运行 |
 | --- | --- | --- |
@@ -97,7 +97,7 @@ Intel 运行第 2 节的 `kvm-vmx/run.sh`。含 SVM 后端的版本在 AMD 上�
 
 `check_irq_delivery` 确认中断只投递一次。`check_interrupt_shadow` 还检查中断有没有迟到。若 `count=1` 但 `IRQ first=0`，说明 HLT 后的第一条普通指令还没看到这次中断。同时核对 `HLT ready=1` 和 `IN ready=1`，分别检查停机和输入补全后是否已解除临时屏蔽。
 
-按 [nested-qemu 的启动步骤](../../../../../../apps/starry/nested-qemu/README.md) 运行 `--kvm`。[内层启动程序](../../../../../../apps/starry/nested-qemu/kvm/qemu.c) 分两次执行 QEMU，一次只指定 `-enable-kvm`，另一次指定 `-accel tcg`。两次都应输出 `FQK` 并以 85 退出。单看 `FQK` 无法判断走了哪条路径，也无法说明加速幅度。
+按 [nested-qemu 的启动步骤](../../../../../../apps/starry/nested-qemu/README.md) 运行 `--kvm`。[check.c](../../../../../../apps/starry/nested-qemu/kvm/check.c) 先后调用 [boot_qemu](../../../../../../apps/starry/nested-qemu/kvm/qemu.c) 两次，每次启动一个 QEMU 进程。第一次只指定 `-enable-kvm`，第二次指定 `-accel tcg`。两次都应输出 `FQK` 并以 85 退出。单看 `FQK` 无法判断走了哪条路径，也无法说明加速幅度。
 
 ### 4.3 复跑 AxVisor
 
