@@ -315,6 +315,7 @@ RISC-V H 扩展的异常探测由 `ax_cpu::capability::has_hypervisor_extension`
 
 ## AArch64 Axvisor 异常级 2 检查
 
+- 若主核报告次核未到达 `alive`，先用 `cargo xtask arceos test qemu --arch aarch64 --test-group cpu --test-case arm-el2` 复现。在次核的物理入口跟踪 `init_mmu_secondary`，核对首次异常的 `ELR_EL2`、`FAR_EL2` 和 `SCTLR_EL2.M`。主核已将全局偏移表（GOT）重定位到内核虚拟地址，次核此时仍按物理地址执行。`assert_eq!` 可能让编译器在函数入口插入栈保护检查，导致次核在比较前就解引用 `__stack_chk_guard` 的虚拟地址。分页前用寄存器判断异常级，错误时直接停核，保留全局栈保护。
 - `ax_cpu::virtualization::PerCpu` 替换当前物理处理器正在使用的 `VBAR_EL2` 时，先发布当前异常级宿主中断处理函数，再写入 `VBAR_EL2` 并执行指令同步屏障，随后更新 `HCR_EL2` 并再次执行指令同步屏障。否则异常可能观察到从未设计为同时生效的向量、处理函数和控制寄存器组合。当前异常级同步异常的内核恐慌报告至少包含 `ESR_EL2`、`FAR_EL2`、`ELR_EL2`、`SPSR_EL2` 和 `HCR_EL2`，以便把偶发宿主地址转换错误追溯到第一次无效访问，而不是只根据综合征分类。
 - `axplat-dyn/hv` 同时启用 `somehal/hv` 和 `axplat-arch/hv`。AArch64 的 `ax_plat::arch::paging::KernelMmu` 在该模式选择 `ax_cpu::mmu::El2`，页表选择 `El2PagingMeta`，向量安装调用 `boot::El2::init_trap`。EL1 和 EL2 各用自己的页表项类型。
 - 官方后端在安装主从处理器的本地区域前核对 `CurrentEL`。启用 `hv` 时检查 EL2，其他配置检查 EL1。EL2 启动交接须建立非 VHE 模式。若安装返回 `UnsupportedHostLevel`，先核对平台入口切换的异常级和 `axplat-arch/hv` 设置，再检查运行时向量或页表。

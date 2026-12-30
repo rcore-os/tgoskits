@@ -72,11 +72,12 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
 
 #[inline(always)]
 pub fn setup_table_regs() {
-    assert_eq!(
-        ax_cpu::registers::current_exception_level(),
-        2,
-        "EL2 stage-one setup requires CurrentEL == 2"
-    );
+    // Avoid formatted assertions before the secondary CPU enables the MMU:
+    // stack protection can load `__stack_chk_guard` through the relocated GOT
+    // from an unmapped kernel virtual address.
+    if ax_cpu::registers::current_exception_level() != 2 {
+        halt_invalid_el();
+    }
     // Set EL1 to 64bit.
     // Enable `IMO` and `FMO` to make sure that:
     // * Physical IRQ interrupts are taken to EL2;
