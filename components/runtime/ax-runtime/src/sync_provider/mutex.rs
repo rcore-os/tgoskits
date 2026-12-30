@@ -2,12 +2,11 @@
 
 use ax_sync::{
     impl_extern_trait,
-    mutex::{
-        MutexOps, MutexOwnerOps, MutexRequest, MutexState, MutexStorage, NativeMutexStorage,
-        PI_MUTEX_WAIT_STORAGE_WORDS,
-    },
+    mutex::{MutexOps, MutexOwnerOps, MutexRequest, MutexState, MutexStorage},
 };
 use ax_task::runtime::sync as native;
+
+const _: () = MutexStorage::check_layout::<native::MutexStorage>();
 
 struct RuntimeMutex;
 
@@ -43,17 +42,10 @@ unsafe impl MutexOps for RuntimeMutex {
     }
 
     fn destroy(storage: &mut MutexStorage) {
-        // SAFETY: these fields are uniquely borrowed from one native PI
-        // backing object, and only its PI algorithm writes the waiter state.
-        unsafe {
-            let storage = storage.native_mut();
-            native::mutex_destroy(native::MutexStorageMut {
-                owner: &mut storage.owner_word,
-                generation: &mut storage.generation,
-                wait_state: &mut storage.wait_state,
-                wait_words: &mut storage.wait_storage,
-            });
-        }
+        // SAFETY: this provider always uses the same zero-initialized PI
+        // storage. The wrapper's final exclusive borrow drops its core once,
+        // which releases any initialized waiter tree even after a leaked guard.
+        unsafe { storage.destroy_zeroed_backend::<native::MutexStorage>() };
     }
 }
 
@@ -72,14 +64,9 @@ unsafe impl MutexOwnerOps for RuntimeMutex {
     }
 }
 
-// Check the waiter-buffer capacity where the two physical layouts meet.
-const _: () = assert!(PI_MUTEX_WAIT_STORAGE_WORDS == native::PI_MUTEX_WAIT_STORAGE_WORDS);
-
 fn native_request<'a>(req: &MutexRequest<'a>) -> native::MutexAcquireRequest<'a> {
     native::MutexAcquireRequest {
         storage: native_storage(req.storage()),
-        // SAFETY: this provider always uses the native PI representation.
-        next_waiter_sequence: &unsafe { req.storage().native() }.next_waiter_sequence,
         class: native::LockClass {
             class_id: req.metadata().class_id(),
             class_key: req.metadata().class_key(),
@@ -90,19 +77,9 @@ fn native_request<'a>(req: &MutexRequest<'a>) -> native::MutexAcquireRequest<'a>
     }
 }
 
-fn native_storage(storage: &MutexStorage) -> native::MutexStorage<'_> {
-    // SAFETY: the native PI provider never installs an erased backend.
-    let NativeMutexStorage {
-        owner_word,
-        generation,
-        wait_state,
-        wait_storage,
-        ..
-    } = unsafe { storage.native() };
-    native::MutexStorage {
-        owner: owner_word,
-        generation,
-        wait_state,
-        wait_words: wait_storage,
-    }
+fn native_storage(storage: &MutexStorage) -> &native::MutexStorage {
+    // SAFETY: ax-task defines all-zero as the unlocked state with no waiters.
+    // This binding never installs another backend, and all PI access uses this
+    // same type up to the exclusive destroy callback.
+    unsafe { storage.zeroed_backend::<native::MutexStorage>() }
 }

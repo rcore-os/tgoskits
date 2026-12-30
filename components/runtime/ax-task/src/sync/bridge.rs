@@ -17,9 +17,8 @@ pub use self::{
     },
     lockdep::{LockClass, dump_lockdep_trace, set_lockdep_trace_enabled},
     mutex::{
-        MutexAcquireRequest, MutexStorage, MutexStorageMut, mutex_acquire, mutex_destroy,
-        mutex_force_release, mutex_is_locked, mutex_is_owned_by_current, mutex_release,
-        mutex_try_acquire,
+        MutexAcquireRequest, MutexStorage, mutex_acquire, mutex_force_release, mutex_is_locked,
+        mutex_is_owned_by_current, mutex_release, mutex_try_acquire,
     },
     spin::{
         RwLockAcquireRequest, SpinAcquireRequest, rwlock_acquire, rwlock_force_read_decrement,
