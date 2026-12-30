@@ -12,9 +12,6 @@ extern crate ax_runtime as _;
 #[cfg(test)]
 extern crate std;
 
-#[cfg(test)]
-mod test_support;
-
 /// Kernel translation operations of the linked architecture backend.
 pub use ax_plat::arch::paging::kernel_mmu as KernelMmu;
 
