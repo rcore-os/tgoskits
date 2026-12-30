@@ -124,6 +124,8 @@ fn journaled_mount_open_unlink_and_reopen() {
         drop(context);
         fs.shutdown().unwrap();
         drop(fs);
+        assert!(!image.1.released.wait_timeout(Duration::from_secs(10)));
+        image.check_clean_mount();
         assert!(
             Command::new("e2fsck")
                 .arg("-fn")
@@ -208,6 +210,7 @@ async fn check_file_fence(inode: &Arc<Inode>) -> VfsResult<()> {
 struct Image(PathBuf, Arc<WriteGate>);
 
 struct WriteGate {
+    writes: AtomicU64,
     flushes: AtomicU64,
     fail_next: AtomicBool,
     armed: AtomicBool,
@@ -232,6 +235,7 @@ impl Image {
         let path = std::env::temp_dir().join(std::format!("axfs-kext4-{}.img", std::process::id()));
         let file = File::create_new(&path).unwrap();
         let gate = WriteGate {
+            writes: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
             fail_next: AtomicBool::new(false),
             armed: AtomicBool::new(false),
@@ -497,6 +501,33 @@ impl Image {
         ));
     }
 
+    fn check_clean_mount(&self) {
+        let counts = || {
+            (
+                self.1.writes.load(Ordering::Acquire),
+                self.1.flushes.load(Ordering::Acquire),
+            )
+        };
+        let before = counts();
+        let device = Partition(File::open(&self.0).unwrap(), self.1.clone());
+        let region = BlockRegion::new(8, device.num_blocks() - 8);
+        let volume = Arc::new(Volume::new(Box::new(device), region).unwrap());
+        let ready = wait(ReadyVolume::open(volume, MountMode::CleanReadOnly)).unwrap();
+        let fs = ready
+            .publish(
+                ax_fs_ng::filesystem_domain(),
+                ax_fs_ng::block_filesystem::page_cache_host(),
+                None,
+            )
+            .unwrap();
+        assert!(fs.is_readonly());
+        assert!(fs.root_dir().metadata().is_ok());
+        fs.shutdown().unwrap();
+        drop(fs);
+        assert!(!self.1.released.wait_timeout(Duration::from_secs(10)));
+        assert_eq!(counts(), before);
+    }
+
     fn mount(&self) -> (Filesystem, FsContext) {
         let file = File::options()
             .read(true)
@@ -541,6 +572,7 @@ impl BlockDevice for Partition {
             .map_err(|_| BlockError::Io)
     }
     fn write_block(&mut self, lba: u64, data: &[u8]) -> BlockResult {
+        self.1.writes.fetch_add(1, Ordering::Release);
         if self.1.fail_next.swap(false, Ordering::AcqRel) {
             return Err(BlockError::Io);
         }

@@ -45,7 +45,14 @@ pub(super) async fn mount(
         return Err(VfsError::ReadOnlyFilesystem);
     }
     let volume = Arc::new(Volume::new(device, region)?);
-    let ready = ReadyVolume::open(volume, readonly).await?;
+    let mode = if access.is_strict_read_only() {
+        MountMode::CleanReadOnly
+    } else if readonly {
+        MountMode::ReadOnly
+    } else {
+        MountMode::ReadWrite
+    };
+    let ready = ReadyVolume::open(volume, mode).await?;
     if readonly {
         access.restrict_read_only()?;
     }
@@ -53,7 +60,13 @@ pub(super) async fn mount(
         "ext4: kext4 mounted, block size {}, readonly={readonly}",
         ready.engine.core.block_size()
     );
-    ready.publish(domain, cache, readonly, access.into_permissions())
+    ready.publish(domain, cache, access.into_permissions())
+}
+
+enum MountMode {
+    ReadWrite,
+    ReadOnly,
+    CleanReadOnly,
 }
 
 // Both normal mounting and online root preparation validate the same
@@ -64,8 +77,11 @@ struct ReadyVolume {
 }
 
 impl ReadyVolume {
-    async fn open(volume: Arc<Volume>, readonly: bool) -> VfsResult<Self> {
-        let engine = recover(volume, readonly).await?;
+    async fn open(volume: Arc<Volume>, mode: MountMode) -> VfsResult<Self> {
+        let engine = recover(volume, !matches!(mode, MountMode::ReadWrite)).await?;
+        if matches!(mode, MountMode::CleanReadOnly) {
+            engine.execute(Some(Operation::CheckClean)).await?;
+        }
         let Output::Metadata(root) = engine.execute(Some(Operation::Stat { ino: 2 })).await? else {
             return Err(VfsError::InvalidData);
         };
@@ -82,13 +98,13 @@ impl ReadyVolume {
         self,
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
-        readonly: bool,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
         let Self {
             engine,
             root_policy,
         } = self;
+        let readonly = engine.core.is_readonly();
         let timer = (!readonly && engine.core.superblock().features().has_journal())
             .then(|| runtime::JournalTimer::start(&engine))
             .transpose()?;

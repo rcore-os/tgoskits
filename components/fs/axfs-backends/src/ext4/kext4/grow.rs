@@ -7,7 +7,7 @@ use ax_block::{BlockDevice, BlockRegion};
 use ax_fs_ng::block_filesystem::PreparedBlockFilesystem;
 use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsError, VfsResult};
 
-use super::{ReadyVolume, Volume, wait};
+use super::{MountMode, ReadyVolume, Volume, wait};
 
 impl PreparedBlockFilesystem for ReadyVolume {
     fn into_filesystem(
@@ -15,7 +15,7 @@ impl PreparedBlockFilesystem for ReadyVolume {
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
     ) -> VfsResult<Filesystem> {
-        self.publish(domain, cache, false, None)
+        self.publish(domain, cache, None)
     }
 }
 
@@ -34,14 +34,14 @@ pub(in crate::ext4) fn prepare(
 }
 
 async fn prepare_volume(volume: Arc<Volume>) -> VfsResult<ReadyVolume> {
-    let mut ready = ReadyVolume::open(volume.clone(), false).await?;
+    let mut ready = ReadyVolume::open(volume.clone(), MountMode::ReadWrite).await?;
     let current = ready.engine.core.superblock().blocks_count();
     let blocks = volume.bytes / ready.engine.core.block_size() as u64;
     if blocks > current {
         match ready.engine.execute(Some(Operation::Grow { blocks })).await {
             Ok(Output::Done) => {
                 drop(ready);
-                ready = ReadyVolume::open(volume, false).await?;
+                ready = ReadyVolume::open(volume, MountMode::ReadWrite).await?;
                 let actual = ready.engine.core.superblock().blocks_count();
                 if actual < current || actual > blocks {
                     return Err(VfsError::FilesystemCorrupted);

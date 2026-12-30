@@ -32,6 +32,10 @@ impl Volume {
         bytes: &[u8],
         readonly: bool,
     ) -> VfsResult<Filesystem> {
+        if readonly {
+            // A read-only endpoint cannot claim or renew a writable lease.
+            return Filesystem::open(bytes, self.bytes, true).map_err(vfs_error);
+        }
         let existing = self
             .mmp
             .lock()
@@ -42,10 +46,9 @@ impl Volume {
             return Filesystem::open_with_mmp(bytes, self.bytes, &lease).map_err(vfs_error);
         }
         let Some(config) = Config::decode(bytes).map_err(vfs_error)? else {
-            return Filesystem::open(bytes, self.bytes, readonly).map_err(vfs_error);
+            return Filesystem::open(bytes, self.bytes, false).map_err(vfs_error);
         };
-        if readonly
-            || !self.flush_supported
+        if !self.flush_supported
             || !time::has_time_provider()
             || !config.size().is_multiple_of(self.sector)
         {
