@@ -345,10 +345,112 @@ fn render_proc_net_dev_from_stats(stats: &[ax_net_runtime::NetDevStats]) -> Stri
 
 pub(super) fn render_proc_net_snmp(network: &NetNamespaceView) -> String {
     let stats = network.runtime().snmp_stats();
-    // TCP header/data layout matches Linux snmp4_tcp_list (net/ipv4/proc.c).
-    // UDP header/data layout matches Linux snmp4_udp_list including the
-    // MemErrors field added in Linux 4.2.
-    let mut buf = String::new();
+    // Linux net/ipv4/proc.c prints the named legacy ICMP counters in
+    // protocol order, then nonzero message types in numeric order.
+    const ICMP: [(&str, u16); 11] = [
+        ("DestUnreachs", 3),
+        ("TimeExcds", 11),
+        ("ParmProbs", 12),
+        ("SrcQuenchs", 4),
+        ("Redirects", 5),
+        ("Echos", 8),
+        ("EchoReps", 0),
+        ("Timestamps", 13),
+        ("TimestampReps", 14),
+        ("AddrMasks", 17),
+        ("AddrMaskReps", 18),
+    ];
+    let mut buf = String::from(
+        "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams \
+         InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout \
+         ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates OutTransmits\n",
+    );
+    // This host does not forward IP packets. RFC 1213 encodes disabled as 2.
+    writeln!(
+        buf,
+        "Ip: 2 64 {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        stats.ip_in_receives,
+        stats.ip_in_hdr_errors,
+        stats.ip_in_addr_errors,
+        stats.ip_forw_datagrams,
+        stats.ip_in_unknown_protos,
+        stats.ip_in_discards,
+        stats.ip_in_delivers,
+        stats.ip_out_requests,
+        stats.ip_out_discards,
+        stats.ip_out_no_routes,
+        stats.ip_reasm_timeout,
+        stats.ip_reasm_reqds,
+        stats.ip_reasm_oks,
+        stats.ip_reasm_fails,
+        stats.ip_frag_oks,
+        stats.ip_frag_fails,
+        stats.ip_frag_creates,
+        stats.ip_out_transmits
+    )
+    .expect("write to String cannot fail");
+    buf.push_str("Icmp: InMsgs InErrors InCsumErrors");
+    for (name, _) in ICMP {
+        write!(buf, " In{name}").unwrap();
+    }
+    buf.push_str(" OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost");
+    for (name, _) in ICMP {
+        write!(buf, " Out{name}").unwrap();
+    }
+    write!(
+        buf,
+        "\nIcmp: {} {} {}",
+        stats.icmp_in_msgs, stats.icmp_in_errors, stats.icmp_in_csum_errors
+    )
+    .unwrap();
+    for (_, kind) in ICMP {
+        write!(
+            buf,
+            " {}",
+            stats.icmp_types.get(&kind).copied().unwrap_or(0)
+        )
+        .unwrap();
+    }
+    write!(
+        buf,
+        " {} {} {} {}",
+        stats.icmp_out_msgs,
+        stats.icmp_out_errors,
+        stats.icmp_out_rate_limit_global,
+        stats.icmp_out_rate_limit_host
+    )
+    .unwrap();
+    for (_, kind) in ICMP {
+        write!(
+            buf,
+            " {}",
+            stats.icmp_types.get(&(kind | 256)).copied().unwrap_or(0)
+        )
+        .unwrap();
+    }
+    buf.push('\n');
+    let mut types = stats
+        .icmp_types
+        .into_iter()
+        .filter(|(_, value)| *value != 0)
+        .peekable();
+    while types.peek().is_some() {
+        buf.push_str("IcmpMsg:");
+        let mut values = [0; 16];
+        for value in &mut values {
+            let Some((key, count)) = types.next() else {
+                break;
+            };
+            *value = count;
+            let direction = if key < 256 { "In" } else { "Out" };
+            write!(buf, " {direction}Type{}", key & 255).unwrap();
+        }
+        buf.push_str("\nIcmpMsg:");
+        for count in values.into_iter().take_while(|&n| n != 0) {
+            write!(buf, " {count}").unwrap();
+        }
+        buf.push('\n');
+    }
     writeln!(
         buf,
         "Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails \

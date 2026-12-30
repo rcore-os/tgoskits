@@ -409,6 +409,33 @@ mod tests {
         assert_eq!(queue.available_desc(), QUEUE_SIZE);
     }
 
+    #[test]
+    fn shared_ring_irq_view_tracks_only_armed_completions_and_retains_its_words() {
+        for legacy in [false, true] {
+            let dma = test_dma();
+            let mut queue = test_queue(legacy);
+            let irq = queue.ring.interrupt();
+            queue.ring.set_driver_notify(true);
+            assert!(!irq.pending());
+            let (_chain, token, _) = add_chain(&mut queue, &dma);
+            device_returns(queue.device_area() as u64, token, TEST_WRITABLE);
+            assert!(irq.pending());
+            irq.suppress();
+            assert!(!irq.pending());
+            assert_eq!(queue.used_state(), UsedState::Ready);
+            assert_eq!(
+                queue.pop_used(token, Some(TEST_WRITABLE)),
+                Ok(TEST_WRITABLE)
+            );
+            queue.ring.set_driver_notify(true);
+            assert!(!irq.pending());
+            drop(queue);
+            // A registered endpoint can outlive the stopped queue.
+            irq.suppress();
+            assert!(!irq.pending());
+        }
+    }
+
     /// Depth of the queue class that keeps several chains in flight at once.
     const DEEP_QUEUE: usize = 64;
 

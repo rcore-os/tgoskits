@@ -555,7 +555,6 @@ macro_rules! call_dispatch {
             // IP_PMTUDISC_DONT on its transfer socket and aborts the transfer if the call fails);
             (PROTO_IP, linux_raw_sys::net::IP_MTU_DISCOVER) => IpMtuDiscover as Int<u8>,
             // ---- Not yet implemented (add as needed) ----
-            // (SOL_SOCKET, SO_LINGER) => ...,         // TODO: needs close() linger semantics
             // (SOL_SOCKET, SO_RCVLOWAT) => ...,       // TODO: needs kernel support
             // (SOL_SOCKET, SO_SNDLOWAT) => ...,       // TODO: needs kernel support
             // (PROTO_TCP, TCP_DEFER_ACCEPT) => ...,   // TODO: needs kernel support
@@ -713,6 +712,24 @@ pub fn sys_getsockopt(
     }
     let socket = socket_file.into_network()?;
 
+    if (level, optname)
+        == (
+            linux_raw_sys::net::SOL_SOCKET,
+            linux_raw_sys::net::SO_LINGER,
+        )
+    {
+        if (optlen as i32) < 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        let mut linger = [0; 2];
+        socket.get_option(GetSocketOption::Linger(&mut linger))?;
+        let count = (optlen as usize).min(core::mem::size_of_val(&linger));
+        if count != 0 {
+            optval.write_slice(current, &bytemuck::bytes_of(&linger)[..count])?;
+        }
+        optlen_ptr.write(current, count as socklen_t)?;
+        return Ok(0);
+    }
     if level == PROTO_IP && optname == IP_RECVERR {
         let mut enabled = false;
         socket.get_option(GetSocketOption::RecvErr(&mut enabled))?;
@@ -994,6 +1011,20 @@ pub fn sys_setsockopt(
             socket.set_option(SetSocketOption::BindToDevice(&binding))?;
             return Ok(0);
         }
+    }
+
+    if (level, optname)
+        == (
+            linux_raw_sys::net::SOL_SOCKET,
+            linux_raw_sys::net::SO_LINGER,
+        )
+    {
+        if (optlen as i32) < size_of::<[i32; 2]>() as i32 {
+            return Err(StarryError::InvalidInput);
+        }
+        let linger = optval.cast::<[i32; 2]>().read(current)?;
+        socket.set_option(SetSocketOption::Linger(&linger))?;
+        return Ok(0);
     }
 
     fn get<T: AnyBitPattern>(

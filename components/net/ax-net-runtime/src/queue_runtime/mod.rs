@@ -334,17 +334,17 @@ pub trait PinnedNetIrqRegistrar: Sync {
     ) -> Result<Box<dyn PinnedNetIrqRegistration>, PinnedNetIrqError>;
 }
 
-struct EndpointToRegister {
+struct IrqSource {
     name: String,
     irq: IrqId,
     owner_cpu: usize,
-    endpoint: NetHardIrqEndpoint,
-    shared: Arc<PollGroupState>,
+    source_id: NetIrqSourceId,
+    groups: Vec<(NetHardIrqEndpoint, Arc<PollGroupState>)>,
 }
 
 struct RegisteredEndpoint {
     registration: Box<dyn PinnedNetIrqRegistration>,
-    shared: Arc<PollGroupState>,
+    shared: Vec<Arc<PollGroupState>>,
 }
 
 /// Read-only view of one poll group: its identity, the interface its device is
@@ -506,6 +506,11 @@ impl NetworkQueueRuntime {
             self.device_index_map.iter().flatten().count(),
             "every published device must bind exactly one interface"
         );
+        for state in &self.group_states {
+            let order = self.device_index_map[state.identity.discovery_order]
+                .expect("active group has a published device");
+            state.bind_protocol_owner(crate::namespace::physical_owner(order));
+        }
         self.published_interfaces = interfaces;
     }
 
@@ -643,7 +648,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
         let cpu_notifies = (0..topology_len)
             .map(|_| Arc::new(QueueNotification::new()))
             .collect::<Vec<_>>();
-        let mut endpoints = Vec::new();
+        let mut endpoints = Vec::<IrqSource>::new();
         let mut ports = Vec::with_capacity(self.devices.len());
         let mut controls = Vec::new();
         let mut port_macs = Vec::new();
@@ -664,6 +669,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             let mut checksum_capabilities = None;
             let mut wifi_target = None;
             let mut device_group_locations = Vec::with_capacity(poll_groups.len());
+            let first_source = endpoints.len();
             for mut group in poll_groups {
                 let tx_capacity = if let Some((tx, _)) = &group.tx {
                     let caps = tx.checksum_capabilities();
@@ -703,18 +709,25 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                 for endpoint in group.irq_endpoints.drain(..) {
                     let irq = resolve_endpoint_irq(&input.irq_sources, endpoint.source_id())
                         .expect("network IRQ topology was validated before ownership transfer");
-                    endpoints.push(EndpointToRegister {
-                        name: format!(
-                            "{}-g{}-s{}",
-                            input.name,
-                            group.id.get(),
-                            endpoint.source_id().get()
-                        ),
-                        irq,
-                        owner_cpu,
-                        endpoint,
-                        shared: Arc::clone(&shared),
-                    });
+                    // Source numbers are local to one device. Its first endpoint
+                    // may acknowledge a read-to-clear ISR for the entire source.
+                    // Register one callback so the OS cannot reorder the probes.
+                    let source_id = endpoint.source_id();
+                    if let Some(source) = endpoints[first_source..]
+                        .iter_mut()
+                        .find(|source| source.source_id == source_id)
+                    {
+                        debug_assert_eq!(source.owner_cpu, owner_cpu);
+                        source.groups.push((endpoint, Arc::clone(&shared)));
+                    } else {
+                        endpoints.push(IrqSource {
+                            name: format!("{}-s{}", input.name, source_id.get()),
+                            irq,
+                            owner_cpu,
+                            source_id,
+                            groups: alloc::vec![(endpoint, Arc::clone(&shared))],
+                        });
+                    }
                 }
 
                 protocol_groups.push(ProtocolGroupPort {
@@ -844,23 +857,32 @@ impl<'a> NetworkRuntimeBuilder<'a> {
         let mut registrations = Vec::new();
         let mut endpoint_iter = endpoints.into_iter();
         while let Some(mut endpoint) = endpoint_iter.next() {
-            let shared = Arc::clone(&endpoint.shared);
-            let registration_state = Arc::clone(&endpoint.shared);
+            let registration_state = endpoint
+                .groups
+                .iter()
+                .map(|(_, state)| Arc::clone(state))
+                .collect();
             let owner_cpu = endpoint.owner_cpu;
-            let action = PinnedNetIrqAction::new(move || match endpoint.endpoint.handle_irq() {
-                NetHardIrqResult::Spurious => {
-                    shared.stats.spurious.fetch_add(1, Ordering::Relaxed);
-                    PinnedNetIrqOutcome::Unhandled
-                }
-                NetHardIrqResult::Schedule(_snapshot) => {
+            let action = PinnedNetIrqAction::new(move || {
+                let mut outcome = PinnedNetIrqOutcome::Unhandled;
+                for (irq, shared) in &mut endpoint.groups {
+                    if shared.startup_absent() {
+                        continue;
+                    }
+                    match irq.handle_irq() {
+                        NetHardIrqResult::Spurious => {
+                            shared.stats.spurious.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        NetHardIrqResult::Schedule(_) => {}
+                        NetHardIrqResult::ProbeDeferred => {
+                            shared.stats.probe_deferred.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     shared.schedule_irq();
-                    PinnedNetIrqOutcome::Wake
+                    outcome = PinnedNetIrqOutcome::Wake;
                 }
-                NetHardIrqResult::ProbeDeferred => {
-                    shared.stats.probe_deferred.fetch_add(1, Ordering::Relaxed);
-                    shared.schedule_irq();
-                    PinnedNetIrqOutcome::Wake
-                }
+                outcome
             });
             let registration =
                 match self
@@ -916,24 +938,32 @@ impl<'a> NetworkRuntimeBuilder<'a> {
         }
         drop(endpoint_iter);
 
-        for registration in &registrations {
-            if let Err(error) = registration.registration.enable() {
-                let irq_synchronized = release_registered_endpoints(registrations);
-                stop_executors(&mut executors, irq_synchronized);
-                release_runtime_side_resources(
-                    (
-                        controls,
-                        ports,
-                        port_macs,
-                        wifi_handles,
-                        startup_transactions,
-                        group_states,
-                        cpu_notifies,
-                    ),
-                    irq_synchronized,
-                );
-                return Err(error.into());
-            }
+        // All sources stay masked at the bus until every owner and action
+        // exists. The device control endpoint exclusively owns the IRQ lease.
+        let activation = registrations
+            .iter()
+            .try_for_each(|r| r.registration.enable().map_err(NetworkRuntimeError::from))
+            .and_then(|()| {
+                controls
+                    .iter_mut()
+                    .try_for_each(|c| c.activate_interrupts().map_err(NetworkRuntimeError::from))
+            });
+        if let Err(error) = activation {
+            let irq_synchronized = release_registered_endpoints(registrations);
+            stop_executors(&mut executors, irq_synchronized);
+            release_runtime_side_resources(
+                (
+                    controls,
+                    ports,
+                    port_macs,
+                    wifi_handles,
+                    startup_transactions,
+                    group_states,
+                    cpu_notifies,
+                ),
+                irq_synchronized,
+            );
+            return Err(error);
         }
 
         for command in [COMMAND_START, COMMAND_PRUNE] {
@@ -1227,7 +1257,7 @@ fn prune_absent_irq_registrations(
     let mut started = Vec::new();
     let mut absent = Vec::new();
     for registered in registrations {
-        if registered.shared.startup_absent() {
+        if registered.shared.iter().all(|state| state.startup_absent()) {
             absent.push(registered.registration);
         } else {
             started.push(registered.registration);

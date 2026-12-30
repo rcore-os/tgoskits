@@ -63,9 +63,27 @@ impl PciIrqLease {
         info: PciInfo,
         vector_count: u16,
     ) -> Result<Self, OnProbeError> {
+        Self::allocate_with_bar(endpoint, info, vector_count, Endpoint::bar_mmio)
+    }
+
+    /// A driver with live MMIO mappings must use the BARs it sized before
+    /// enabling memory decoding. Re-probing BARs here could move its registers.
+    pub(super) fn allocate_with_bar(
+        endpoint: &mut Endpoint,
+        info: PciInfo,
+        vector_count: u16,
+        resolve: impl FnOnce(&Endpoint, u8) -> Option<core::ops::Range<usize>>,
+    ) -> Result<Self, OnProbeError> {
         let target = msi_target_for_endpoint(info)?;
-        let table_info = endpoint.msix_table_info().map_err(msix_probe_error)?;
-        let table_range = endpoint.msix_table_range().map_err(msix_probe_error)?;
+        let capability = endpoint
+            .msix_capability()
+            .ok_or_else(|| msix_probe_error(MsixError::MissingCapability))?;
+        let table_info = pcie::MsixTableInfo::from_capability(&capability);
+        let bar = (table_info.bar < 6)
+            .then(|| resolve(endpoint, table_info.bar))
+            .flatten()
+            .ok_or_else(|| msix_probe_error(MsixError::InvalidTableBar))?;
+        let table_range = table_info.table_range(bar).map_err(msix_probe_error)?;
 
         if vector_count == 0 || vector_count > table_info.entries {
             return Err(OnProbeError::other(format!(

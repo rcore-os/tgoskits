@@ -158,6 +158,11 @@ impl Stack {
         if p.len() > self.config.output_bytes.saturating_sub(self.output_bytes) {
             return Err(Error::WouldBlock);
         }
+        #[cfg(feature = "metrics")]
+        if src.is_ipv4() {
+            self.snmp.ip_out_requests += 1;
+            self.snmp.ip_out_transmits += 1;
+        }
         self.output_bytes += p.len();
         self.out.push_back(p);
         Ok(())

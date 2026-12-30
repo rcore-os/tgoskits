@@ -356,7 +356,11 @@ impl IoUring {
     }
 
     fn flush_deferred(&self, state: &mut network::Network) {
-        state.expire();
+        state.expire(
+            self.rings
+                .cq_entries
+                .saturating_sub(self.completion_count()) as usize,
+        );
         while self.completion_count() < self.rings.cq_entries
             && let Some(&cqe) = state.deferred.front()
         {

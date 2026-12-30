@@ -290,7 +290,7 @@ pub fn sys_io_uring_register(
     debug!("sys_io_uring_register <= fd: {fd}, opcode: {opcode}, nr_args: {nr_args}");
     let ring = IoUring::from_fd(fd)?;
     match opcode {
-        0 | 1 | 22 | 23 | 26 => ring.register_buffers(current, opcode, arg, nr_args),
+        0..=3 | 22 | 23 | 26 => ring.register_buffers(current, opcode, arg, nr_args),
         IORING_REGISTER_PROBE => write_probe(current, arg as *mut u8, nr_args),
         IORING_REGISTER_EVENTFD | IORING_UNREGISTER_EVENTFD | IORING_REGISTER_EVENTFD_ASYNC => {
             Err(StarryError::OperationNotSupported)

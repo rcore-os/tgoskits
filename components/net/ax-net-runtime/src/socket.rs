@@ -470,6 +470,34 @@ pub enum Socket {
     Vsock(Box<VsockSocket>),
 }
 
+impl Socket {
+    /// Submit a pipe prefix. Stream and datagram Internet transports retain
+    /// the shared pages. Other transports still require a single reader.
+    pub fn try_send_packet(
+        &self,
+        packet: &crate::SendPacket,
+        options: &mut SendOptions,
+    ) -> NetResult<usize> {
+        match self {
+            Self::Tcp(socket) => socket.try_send_packet(packet, options),
+            Self::Udp(socket) => socket.try_send_packet(packet, options),
+            _ => {
+                if let Some(bytes) = packet.chunks().next().filter(|b| b.len() == packet.len()) {
+                    return self.try_send(ax_io::Cursor::new(bytes), options);
+                }
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(packet.len())
+                    .map_err(|_| NetError::NoMemory)?;
+                for chunk in packet.chunks() {
+                    bytes.extend_from_slice(chunk);
+                }
+                self.try_send(ax_io::Cursor::new(bytes.as_slice()), options)
+            }
+        }
+    }
+}
+
 impl From<UdpSocket> for Socket {
     fn from(socket: UdpSocket) -> Self {
         Self::Udp(Box::new(socket))

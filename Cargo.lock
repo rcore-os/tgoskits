@@ -1105,7 +1105,10 @@ dependencies = [
  "ax-crate-interface",
  "ax-lazyinit",
  "ax-memory-addr",
+ "ax-percpu",
  "ax-sync",
+ "ax-virtio-net",
+ "ax-virtio-pci",
  "ax-virtio-queue",
  "axklib",
  "bitflags 2.13.2",
@@ -1381,6 +1384,7 @@ dependencies = [
  "axpoll-set",
  "bitflags 2.13.2",
  "cfg-if",
+ "concurrent-queue",
  "edge-dhcp",
  "enum_dispatch",
  "etherparse",
@@ -1394,6 +1398,7 @@ dependencies = [
  "rd-net",
  "rdif-vsock",
  "ringbuf",
+ "smallvec",
  "thiserror 2.0.21",
 ]
 
@@ -1630,6 +1635,28 @@ dependencies = [
  "paste",
  "thiserror 2.0.21",
  "tp-lexer",
+]
+
+[[package]]
+name = "ax-virtio-net"
+version = "0.1.0"
+dependencies = [
+ "ax-virtio-queue",
+ "dma-api",
+ "log",
+ "mbarrier",
+ "rd-net",
+ "virtio-drivers",
+]
+
+[[package]]
+name = "ax-virtio-pci"
+version = "0.1.0"
+dependencies = [
+ "mmio-api",
+ "thiserror 2.0.21",
+ "virtio-drivers",
+ "zerocopy",
 ]
 
 [[package]]
@@ -9107,6 +9134,7 @@ dependencies = [
  "sg200x-jpu",
  "sha2 0.10.9",
  "slab",
+ "smallvec",
  "some-serial",
  "somehal",
  "static-keys",
@@ -10671,6 +10699,7 @@ dependencies = [
 name = "virtio-snd"
 version = "0.2.0"
 dependencies = [
+ "ax-virtio-pci",
  "mbarrier",
  "mmio-api",
  "rdif-audio",

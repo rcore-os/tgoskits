@@ -25,6 +25,13 @@
 #include <unistd.h>
 #include "../../include/cmsg_next.h"
 
+void test_snmp(void);
+void check_pipe_splice(void);
+void test_linger(void);
+void check_net_tracing(void);
+void check_datagram_shutdown(void);
+void check_loopback_mtu(void);
+
 _Static_assert(sizeof(struct sock_extended_err) == 16, "unexpected IP_RECVERR layout");
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -545,6 +552,7 @@ static void shutdown_and_drain(void)
 int main(void)
 {
     alarm(20);
+    check_net_tracing();
     local_credentials();
     int orig = open("/proc/self/ns/net", O_RDONLY);
     CHECK(orig >= 0);
@@ -604,6 +612,11 @@ int main(void)
     check_snmp(0, 1, 2);
     CHECK(recv(server, buf, sizeof(buf), 0) == 4 && !memcmp(buf, "abcd", 4));
     check_snmp(1, 1, 2);
+    test_snmp();
+    check_pipe_splice();
+    test_linger();
+    check_datagram_shutdown();
+    check_loopback_mtu();
     CHECK(send(client, "tail", 4, 0) == 4);
     ready(server);
     concurrent_streams();

@@ -1,15 +1,21 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/wait.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <time.h>
 
 #define CHECK(x) do { if (!(x)) { \
     fprintf(stderr, "uring-network FAIL line %d: %s errno=%d\n", __LINE__, #x, errno); \
@@ -161,10 +167,29 @@ static void registered_ring(void)
     CHECK(descs != MAP_FAILED);
     struct registration reg = { .addr = (uintptr_t)descs, .entries = 2, .group = 8 };
     CHECK(syscall(SYS_io_uring_register, ring, 22, &reg, 1) == 0);
+    // Keep the child mapping live while the parent first writes the pin.
+    int gate[2];
+    CHECK(pipe(gate) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        char byte;
+        close(gate[1]);
+        CHECK(read(gate[0], &byte, 1) == 1 && LOAD(&descs[0].tail) == 0);
+        _exit(0);
+    }
+    CHECK(close(gate[0]) == 0);
     unsigned char storage[2][128] = {{0}};
     for (unsigned i = 0; i < 2; ++i)
         descs[i] = (struct buffer){ .addr = (uintptr_t)storage[i], .len = 128, .id = 60 + i };
     STORE(&descs[0].tail, 2);
+    CHECK(write(gate[1], "x", 1) == 1 && close(gate[1]) == 0);
+    int result;
+    CHECK(waitpid(child, &result, 0) == child && WIFEXITED(result) && WEXITSTATUS(result) == 0);
+    /* Registration must keep the published pages after VA replacement. */
+    CHECK(mmap(descs, 4096, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE |
+               MAP_ANONYMOUS, -1, 0) == descs);
+    CHECK(LOAD(&descs[0].tail) == 0);
     struct msghdr msg = { .msg_namelen = sizeof(struct sockaddr_in) };
     submit((struct sqe){ .op = RECVMSG, .fd = fd[0], .flags = SELECT_BUFFER,
                          .priority = MULTISHOT, .group = 8, .tag = 3,
@@ -399,6 +424,187 @@ static void overflow(void)
     CHECK(LOAD(WORD(cq, params.cq.head)) == LOAD(WORD(cq, params.cq.tail)));
 }
 
+static void fixed_cancel(void)
+{
+    int fd[2];
+    pair(fd);
+    char byte;
+    int files[] = {fd[0], -1};
+    CHECK(syscall(SYS_io_uring_register, ring, 2, files, 2) == 0);
+    CHECK(close(fd[0]) == 0);
+    submit((struct sqe){ .op = RECV, .flags = 1, .fd = 0, .addr = (uintptr_t)&byte,
+                         .len = 1, .tag = 310 });
+    submit((struct sqe){ .op = CANCEL, .fd = 1, .op_flags = 2 | 8, .tag = 311 });
+    struct cqe event = completion();
+    CHECK(event.tag == 311 && event.res == -EBADF);
+    submit((struct sqe){ .op = CANCEL, .fd = 0, .op_flags = 2 | 8, .tag = 312 });
+    expect_pair(310, -ECANCELED, 312, 0);
+    CHECK(syscall(SYS_io_uring_register, ring, 3, NULL, 0) == 0);
+    CHECK(close(fd[1]) == 0);
+}
+
+static void clock_timeouts(void)
+{
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_REALTIME, &ts) == 0);
+    struct sqe timer = { .op = 11, .fd = -1, .addr = (uintptr_t)&ts, .len = 1,
+                         .op_flags = 1 | 8, .tag = 320 };
+    submit(timer);
+    struct cqe event = completion();
+    CHECK(event.tag == 320 && event.res == -ETIME && !event.flags);
+    timer.op_flags = 64 | 1;
+    submit(timer);
+    CHECK(completion().res == -EINVAL);
+    timer.op_flags = 64 | 8;
+    timer.off = 3;
+    ts = (struct timespec){ .tv_nsec = 1000000 };
+    submit(timer);
+    for (int i = 0; i < 3; i++) {
+        event = completion();
+        CHECK(event.tag == 320 && event.res == -ETIME && event.flags == (i < 2 ? MORE : 0));
+    }
+}
+
+static void waitall_rights(void)
+{
+    int fd[2], received;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    char bytes[4] = {0};
+    struct iovec out = { .iov_base = "A", .iov_len = 1 };
+    struct iovec in = { .iov_base = bytes, .iov_len = sizeof(bytes) };
+    union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(int))]; } control = {0}, reply = {0};
+    struct msghdr tx = { .msg_iov = &out, .msg_iovlen = 1,
+                         .msg_control = control.data, .msg_controllen = sizeof(control.data) };
+    struct msghdr rx = { .msg_iov = &in, .msg_iovlen = 1,
+                         .msg_control = reply.data, .msg_controllen = sizeof(reply.data) };
+    struct cmsghdr *hdr = CMSG_FIRSTHDR(&tx);
+    hdr->cmsg_level = SOL_SOCKET;
+    hdr->cmsg_type = SCM_RIGHTS;
+    hdr->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(hdr), &fd[1], sizeof(int));
+    submit((struct sqe){ .op = RECVMSG, .fd = fd[0], .addr = (uintptr_t)&rx,
+                         .len = 1, .op_flags = MSG_WAITALL, .tag = 330 });
+    CHECK(sendmsg(fd[1], &tx, 0) == 1);
+    struct cqe event = completion();
+    CHECK(event.tag == 330 && event.res == 1 && bytes[0] == 'A' && !(rx.msg_flags & MSG_CTRUNC));
+    hdr = CMSG_FIRSTHDR(&rx);
+    CHECK(hdr && hdr->cmsg_level == SOL_SOCKET && hdr->cmsg_type == SCM_RIGHTS &&
+          hdr->cmsg_len == CMSG_LEN(sizeof(int)));
+    memcpy(&received, CMSG_DATA(hdr), sizeof(int));
+    CHECK(close(fd[1]) == 0 && send(received, "B", 1, 0) == 1);
+    CHECK(read(fd[0], bytes, 1) == 1 && bytes[0] == 'B');
+    CHECK(close(received) == 0 && close(fd[0]) == 0);
+}
+
+/* Wait for the caller to enter its blocking syscall. The pipe keeps the
+ * sender alive until completion, so SIGCHLD cannot wake the waiter. */
+static void send_when_sleeping(pid_t waiter, int sender, int ack)
+{
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)waiter);
+    struct timespec start, now;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    for (;;) {
+        int stat = open(path, O_RDONLY);
+        CHECK(stat >= 0);
+        ssize_t n = read(stat, buf, sizeof(buf) - 1);
+        CHECK(n > 0 && close(stat) == 0);
+        buf[n] = 0;
+        char *end = strrchr(buf, ')');
+        CHECK(end && end + 2 < buf + n);
+        if (end[2] == 'S')
+            break;
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec - start.tv_sec < 5);
+        sched_yield();
+    }
+    CHECK(send(sender, "Q", 1, 0) == 1);
+    CHECK(read(ack, buf, 1) == 1);
+    _exit(0);
+}
+
+/* Use the raw ABI: libc may implement several of these via one syscall. */
+static void wait_network_cq(long nr)
+{
+    int fd[2];
+    pair(fd);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event ev = { .events = EPOLLIN, .data.fd = ring };
+    CHECK(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, ring, &ev) == 0);
+    char byte = 0;
+    submit((struct sqe){ .op = RECV, .fd = fd[0], .addr = (uintptr_t)&byte,
+                         .len = 1, .tag = 400 + nr });
+    CHECK(LOAD(WORD(cq, params.cq.head)) == LOAD(WORD(cq, params.cq.tail)));
+    int ack[2];
+    CHECK(pipe(ack) == 0);
+    pid_t waiter = getpid();
+    pid_t sender = fork();
+    CHECK(sender >= 0);
+    if (sender == 0) {
+        CHECK(close(ack[1]) == 0);
+        send_when_sleeping(waiter, fd[1], ack[0]);
+    }
+    CHECK(close(ack[0]) == 0);
+    struct timespec ts = { .tv_sec = 5 };
+    struct pollfd pfd = { .fd = ring, .events = POLLIN };
+    fd_set set;
+    CHECK(ring < FD_SETSIZE);
+    FD_ZERO(&set);
+    FD_SET(ring, &set);
+    memset(&ev, 0, sizeof(ev));
+    switch (nr) {
+#ifdef SYS_poll
+    case SYS_poll:
+        CHECK(syscall(SYS_poll, &pfd, 1, 5000) == 1 && (pfd.revents & POLLIN));
+        break;
+#endif
+#ifdef SYS_ppoll
+    case SYS_ppoll:
+        CHECK(syscall(SYS_ppoll, &pfd, 1, &ts, NULL, 8) == 1 && (pfd.revents & POLLIN));
+        break;
+#endif
+#ifdef SYS_select
+    case SYS_select: {
+        struct timeval tv = { .tv_sec = 5 };
+        CHECK(syscall(SYS_select, ring + 1, &set, NULL, NULL, &tv) == 1 && FD_ISSET(ring, &set));
+        break;
+    }
+#endif
+#ifdef SYS_pselect6
+    case SYS_pselect6:
+        CHECK(syscall(SYS_pselect6, ring + 1, &set, NULL, NULL, &ts, NULL) == 1 &&
+              FD_ISSET(ring, &set));
+        break;
+#endif
+#ifdef SYS_epoll_wait
+    case SYS_epoll_wait:
+        CHECK(syscall(SYS_epoll_wait, ep, &ev, 1, 5000) == 1);
+        CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
+        break;
+#endif
+#ifdef SYS_epoll_pwait
+    case SYS_epoll_pwait:
+        CHECK(syscall(SYS_epoll_pwait, ep, &ev, 1, 5000, NULL, 8) == 1);
+        CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
+        break;
+#endif
+#ifdef SYS_epoll_pwait2
+    case SYS_epoll_pwait2:
+        CHECK(syscall(SYS_epoll_pwait2, ep, &ev, 1, &ts, NULL, 8) == 1);
+        CHECK(ev.data.fd == ring && (ev.events & EPOLLIN));
+        break;
+#endif
+    default:
+        CHECK(0);
+    }
+    CHECK(LOAD(WORD(cq, params.cq.head)) != LOAD(WORD(cq, params.cq.tail)));
+    struct cqe event = completion();
+    CHECK(event.tag == (uint64_t)(400 + nr) && event.res == 1 && byte == 'Q');
+    CHECK(write(ack[1], "A", 1) == 1 && close(ack[1]) == 0);
+    int status;
+    CHECK(waitpid(sender, &status, 0) == sender && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(close(ep) == 0 && close(fd[0]) == 0 && close(fd[1]) == 0);
+}
+
 int main(void)
 {
     ring = syscall(SYS_io_uring_setup, 8, &params);
@@ -410,7 +616,31 @@ int main(void)
     cq = mmap(NULL, cq_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x08000000);
     sqes = mmap(NULL, entries_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
     CHECK(sq != MAP_FAILED && cq != MAP_FAILED && sqes != MAP_FAILED);
+#ifdef SYS_poll
+    wait_network_cq(SYS_poll);
+#endif
+#ifdef SYS_ppoll
+    wait_network_cq(SYS_ppoll);
+#endif
+#ifdef SYS_select
+    wait_network_cq(SYS_select);
+#endif
+#ifdef SYS_pselect6
+    wait_network_cq(SYS_pselect6);
+#endif
+#ifdef SYS_epoll_wait
+    wait_network_cq(SYS_epoll_wait);
+#endif
+#ifdef SYS_epoll_pwait
+    wait_network_cq(SYS_epoll_pwait);
+#endif
+#ifdef SYS_epoll_pwait2
+    wait_network_cq(SYS_epoll_pwait2);
+#endif
     waitall_eof();
+    waitall_rights();
+    fixed_cancel();
+    clock_timeouts();
     provided_buffers();
     registered_ring();
     timeouts();

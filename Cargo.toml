@@ -135,6 +135,7 @@ members = [
     "drivers/usb/usb-serial",
     "drivers/usb/utils/*",
     "drivers/usb/uvc-if",
+    "drivers/virtio-pci",
     "drivers/virtio-queue",
     "drivers/vpu/*",
     "drivers/watchdog/intel-itco",
@@ -207,7 +208,9 @@ embedded-graphics = { version = "0.8.2", default-features = false }
 linux-drm-uapi = { version = "0.1", path = "components/graphics/linux-drm-uapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
+ax-virtio-pci = { version = "0.1", path = "drivers/virtio-pci" }
 ax-virtio-queue = { version = "0.1", path = "drivers/virtio-queue" }
+ax-virtio-net = { version = "0.1", path = "drivers/net/virtio-net" }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "components/fs/ax-block" }
 ax-newc = { version = "0.1", path = "components/fs/ax-newc" }
@@ -384,6 +387,7 @@ paste = "1.0.15"
 regex = "1.12"
 ringbuf = { version = "0.4.8", default-features = false }
 slab = { version = "0.4.9", default-features = false }
+smallvec = { version = "1.15", default-features = false }
 strum = { version = "0.28", default-features = false }
 tempfile = "3.8"
 tokio = "1.37"

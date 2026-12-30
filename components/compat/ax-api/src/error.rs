@@ -105,7 +105,10 @@ fn vfs_error_to_io_error(error: VfsError) -> IoError {
     match error {
         VfsError::AlreadyExists => IoError::AlreadyExists,
         VfsError::BadAddress => IoError::BadAddress,
-        VfsError::BadFileDescriptor => IoError::BadFileDescriptor,
+        VfsError::ArgumentListTooLong => IoError::ArgumentListTooLong,
+        VfsError::BadFileDescriptor | VfsError::BadFileDescriptorState => {
+            IoError::BadFileDescriptor
+        }
         VfsError::BadState => IoError::BadState,
         VfsError::CrossesDevices => IoError::CrossesDevices,
         // These VFS categories have no exact `ax-io` representation. Keep

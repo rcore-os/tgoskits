@@ -5,7 +5,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::Ordering;
 
 use axpoll::IoEvents;
 use linux_raw_sys::net::{MSG_DONTWAIT, MSG_WAITALL};
@@ -51,7 +51,7 @@ pub(crate) const OPS: &[u8] = &[
 
 const SELECT: u8 = 1 << 5;
 const BUFFER: u32 = 1;
-const MORE: u32 = 2;
+pub(super) const MORE: u32 = 2;
 const FIXED: u16 = 4;
 
 #[repr(C)]
@@ -74,47 +74,58 @@ struct Registration {
 }
 
 enum Storage {
-    User(u64),
+    User(Vec<crate::mm::PinnedUserPage>),
     Mapped(Arc<super::RingMemory>),
 }
 
 impl Storage {
-    fn tail(&self, current: &UserTaskRef) -> StarryResult<u16> {
+    fn pin(current: &UserTaskRef, addr: usize, bytes: usize) -> StarryResult<Self> {
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(bytes.div_ceil(4096))
+            .map_err(|_| StarryError::NoMemory)?;
+        crate::mm::prepare_user_read_write(current, addr, bytes)?;
+        let mm = current
+            .as_thread()
+            .proc_data
+            .pin_aspace()
+            .map_err(|_| StarryError::BadAddress)?;
+        let guard = mm.lock();
+        for offset in (0..bytes).step_by(4096) {
+            pages.push(guard.pin_user_page((addr + offset).into())?);
+        }
+        Ok(Self::User(pages))
+    }
+
+    fn ptr<T>(&self, offset: usize) -> *mut T {
         match self {
-            Self::User(addr) => Ok(((*addr + 14) as *const u16).vm_read(current)?),
-            Self::Mapped(pages) => {
-                // SAFETY: tail occupies the aligned last halfword of the first
-                // 16-byte descriptor. The mapping owner keeps it allocated.
-                Ok(
-                    unsafe { core::sync::atomic::AtomicU16::from_ptr(pages.ptr(14)) }
-                        .load(Ordering::Acquire),
-                )
+            Self::User(pages) => {
+                (pages[offset / 4096].address().as_usize() + offset % 4096) as *mut T
             }
+            Self::Mapped(pages) => pages.ptr(offset),
         }
     }
 
-    fn read(&self, current: &UserTaskRef, index: u16) -> StarryResult<Buffer> {
-        match self {
-            Self::User(addr) => Ok((*addr as *const Buffer)
-                .wrapping_add(usize::from(index))
-                .vm_read(current)?),
-            Self::Mapped(pages) => {
-                // The masked index names a whole entry in this allocation.
-                // Use integer fields only. The tail is concurrently published
-                // by the producer and never read as part of the descriptor.
-                let offset = usize::from(index) * 16;
-                // SAFETY: the allocation is page-aligned, each field aligned
-                // and live while this Arc is held. All bit patterns are valid.
-                unsafe {
-                    Ok(Buffer {
-                        addr: core::sync::atomic::AtomicU64::from_ptr(pages.ptr(offset))
-                            .load(Ordering::Relaxed),
-                        len: pages.read_u32(offset + 8),
-                        id: core::sync::atomic::AtomicU16::from_ptr(pages.ptr(offset + 12))
-                            .load(Ordering::Relaxed),
-                        reserved: 0,
-                    })
-                }
+    fn tail(&self) -> u16 {
+        // SAFETY: both storage owners retain at least one aligned page.
+        // The producer publishes descriptors via this aligned halfword.
+        unsafe { core::sync::atomic::AtomicU16::from_ptr(self.ptr(14)) }.load(Ordering::Acquire)
+    }
+
+    fn read(&self, index: u16) -> Buffer {
+        let offset = usize::from(index) * 16;
+        // SAFETY: the masked index selects one aligned 16-byte descriptor.
+        // No field straddles a page. Each page is held by this storage and
+        // integer fields admit any bit pattern, including concurrent changes.
+        unsafe {
+            Buffer {
+                addr: core::sync::atomic::AtomicU64::from_ptr(self.ptr(offset))
+                    .load(Ordering::Relaxed),
+                len: core::sync::atomic::AtomicU32::from_ptr(self.ptr(offset + 8))
+                    .load(Ordering::Relaxed),
+                id: core::sync::atomic::AtomicU16::from_ptr(self.ptr(offset + 12))
+                    .load(Ordering::Relaxed),
+                reserved: 0,
             }
         }
     }
@@ -130,7 +141,7 @@ enum Group {
 }
 
 impl Group {
-    fn front(&self, current: &UserTaskRef) -> StarryResult<Buffer> {
+    fn front(&self) -> StarryResult<Buffer> {
         match self {
             Self::Queue(queue) => queue.front().copied().ok_or(Errno::ENOBUFS.into()),
             Self::Ring {
@@ -138,17 +149,15 @@ impl Group {
                 entries,
                 head,
             } => {
-                let tail = storage.tail(current)?;
+                let tail = storage.tail();
                 if tail == *head {
                     return Err(Errno::ENOBUFS.into());
                 }
                 if tail.wrapping_sub(*head) > *entries {
                     return Err(StarryError::InvalidInput);
                 }
-                // Pair with the producer's release publication of tail.
-                fence(Ordering::Acquire);
                 let index = *head & (*entries - 1);
-                storage.read(current, index)
+                Ok(storage.read(index))
             }
         }
     }
@@ -249,6 +258,7 @@ pub(super) struct Network {
     pub deferred: VecDeque<IoUringCqe>,
     mapped: Vec<Weak<super::RingMemory>>,
     groups: BTreeMap<u16, Group>,
+    files: Vec<Option<Arc<dyn FileLike>>>,
     fixed: Vec<(u64, u64)>,
 }
 
@@ -278,28 +288,29 @@ impl Network {
         self.deferred.push_back(cqe);
     }
 
-    pub fn expire(&mut self) {
-        self.timers.retain(|timer| {
+    pub fn expire(&mut self, room: usize) {
+        self.timers.retain_mut(|timer| {
             if timer.remaining == Some(0) {
                 self.deferred.push_back(IoUringCqe {
                     user_data: timer.tag,
                     res: 0,
                     flags: 0,
                 });
-            } else if timer.expired() {
+            } else if let Some(cqe) = timer.expiry(self.deferred.len() < room) {
                 self.timeout_count = self.timeout_count.wrapping_add(1);
-                self.deferred.push_back(timer.completion(Errno::ETIME));
+                self.deferred.push_back(cqe);
+                return cqe.flags & MORE != 0;
             } else {
                 return true;
             }
             false
         });
-        self.pending.retain(|req| {
-            if let Some(timer) = &req.timer
-                && timer.expired()
+        self.pending.retain_mut(|req| {
+            if let Some(timer) = &mut req.timer
+                && let Some(cqe) = timer.expiry(false)
             {
                 self.deferred.push_back(req.cancelled());
-                self.deferred.push_back(timer.completion(Errno::ETIME));
+                self.deferred.push_back(cqe);
                 return false;
             }
             true
@@ -352,6 +363,61 @@ impl Network {
         count
     }
 
+    fn file(&self, fd: i32, fixed: bool) -> StarryResult<Arc<dyn FileLike>> {
+        if fixed {
+            self.files
+                .get(fd as usize)
+                .and_then(Clone::clone)
+                .ok_or(Errno::EBADF.into())
+        } else {
+            crate::file::get_file_like(fd)
+        }
+    }
+
+    fn register_files(
+        &mut self,
+        current: &UserTaskRef,
+        arg: usize,
+        count: usize,
+    ) -> StarryResult<()> {
+        if arg == 0 {
+            return Err(Errno::EFAULT.into());
+        }
+        if !self.files.is_empty() {
+            return Err(Errno::EBUSY.into());
+        }
+        if count == 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        if count > 1 << 20
+            || count as u64
+                > current
+                    .as_thread()
+                    .proc_data
+                    .rlimit_current(linux_raw_sys::general::RLIMIT_NOFILE)
+        {
+            return Err(Errno::EMFILE.into());
+        }
+        let mut files = Vec::new();
+        files
+            .try_reserve_exact(count)
+            .map_err(|_| StarryError::NoMemory)?;
+        for index in 0..count {
+            let fd = (arg as *const i32).wrapping_add(index).vm_read(current)?;
+            files.push(if fd == -1 {
+                None
+            } else {
+                let file = crate::file::get_file_like(fd)?;
+                if file.is::<super::IoUring>() {
+                    return Err(Errno::EBADF.into());
+                }
+                Some(file)
+            });
+        }
+        self.files = files;
+        Ok(())
+    }
+
     fn cancel(&mut self, s: &IoUringSqe) -> StarryResult<i32> {
         let flags = s.rw_flags;
         let all = flags & 1 != 0;
@@ -359,8 +425,9 @@ impl Network {
         let by_fd = flags & 2 != 0;
         let by_op = flags & 32 != 0;
         let by_tag = flags & 16 != 0 || !(by_fd || by_op);
-        if s.flags != 0
-            || flags & !55 != 0
+        if s.flags & !1 != 0
+            || (s.opcode == TIMEOUT_REMOVE && s.flags != 0)
+            || flags & !63 != 0
             || s.splice_fd_in != 0
             || (s.opcode == CANCEL && s.off != 0)
             || (by_op && s.len >= 65)
@@ -371,7 +438,7 @@ impl Network {
             return Err(StarryError::InvalidInput);
         }
         let fd = if by_fd {
-            Some(Socket::from_fd(s.fd)?)
+            Some(self.file(s.fd, s.flags & 1 != 0 || flags & 8 != 0)?)
         } else {
             None
         };
@@ -381,9 +448,11 @@ impl Network {
                     && (any
                         || ((!by_tag || s.addr == req.sqe.user_data)
                             && (!by_op || s.len == u32::from(req.sqe.opcode))
-                            && fd
-                                .as_ref()
-                                .is_none_or(|socket| Arc::ptr_eq(socket, &req.socket))))
+                            && fd.as_ref().is_none_or(|socket| {
+                                socket
+                                    .downcast_ref::<Socket>()
+                                    .is_some_and(|sock| core::ptr::eq(sock, req.socket.as_ref()))
+                            })))
             },
             |t| {
                 !by_fd
@@ -453,6 +522,16 @@ impl Network {
         count: usize,
     ) -> StarryResult<isize> {
         match op {
+            2 => self.register_files(current, arg, count)?,
+            3 => {
+                if arg != 0 || count != 0 {
+                    return Err(StarryError::InvalidInput);
+                }
+                if self.files.is_empty() {
+                    return Err(Errno::ENXIO.into());
+                }
+                self.files = Vec::new();
+            }
             0 => {
                 if !self.fixed.is_empty() {
                     return Err(Errno::EBUSY.into());
@@ -504,9 +583,7 @@ impl Network {
                 if op == 22 {
                     if !reg.entries.is_power_of_two()
                         || reg.entries > 32768
-                        || (reg.addr == 0) != (reg.flags == 1)
-                        || !reg.addr.is_multiple_of(4096)
-                        || reg.addr.checked_add(16 * reg.entries as u64).is_none()
+                        || (reg.flags == 0 && !reg.addr.is_multiple_of(4096))
                     {
                         return Err(StarryError::InvalidInput);
                     }
@@ -521,8 +598,17 @@ impl Network {
                     let storage = if reg.flags == 1 {
                         self.allocate_ring(bytes)?
                     } else {
-                        crate::mm::prepare_user_read(current, reg.addr as usize, bytes)?;
-                        Storage::User(reg.addr)
+                        if reg.addr == 0 {
+                            return Err(Errno::EFAULT.into());
+                        }
+                        if reg
+                            .addr
+                            .checked_add(ax_memory_addr::align_up_4k(bytes) as u64)
+                            .is_none()
+                        {
+                            return Err(Errno::EOVERFLOW.into());
+                        }
+                        Storage::pin(current, reg.addr as usize, bytes)?
                     };
                     self.groups.insert(
                         reg.group,
@@ -645,6 +731,9 @@ impl Network {
         if s.opcode == LINK_TIMEOUT {
             return Err(StarryError::InvalidInput);
         }
+        let mut s = s;
+        let fixed_file = s.flags & 1 != 0;
+        s.flags &= !1;
         let recv = matches!(s.opcode, RECV | RECVMSG);
         let allowed = match s.opcode {
             ACCEPT => 7,
@@ -675,11 +764,13 @@ impl Network {
             }
         }
 
-        let mut s = s;
         if matches!(s.opcode, SEND | RECV) {
             s.len = s.len.min(0x7fff_f000);
         }
-        let socket = Socket::from_fd(s.fd)?;
+        let socket = self
+            .file(s.fd, fixed_file)?
+            .downcast_arc::<Socket>()
+            .map_err(|_| StarryError::NotASocket)?;
         let vectors = if matches!(s.opcode, SENDMSG | RECVMSG)
             && s.flags == 0
             && s.rw_flags & MSG_WAITALL != 0
@@ -689,6 +780,9 @@ impl Network {
             // Do not retain user pointers or references across suspension.
             let header =
                 unsafe { (s.addr as *const linux_raw_sys::net::msghdr).vm_read_any(current)? };
+            // Linux suppresses partial recvmsg retries whenever the user
+            // supplied control capacity. A second receive could overwrite
+            // published ancillary data and install another set of rights.
             if header.msg_controllen == 0 {
                 Some(IoVectorSnapshot::capture(
                     current,
@@ -736,7 +830,7 @@ impl Network {
         let mut group = self.groups.get_mut(&s.buf_index);
         let result = (|| {
             let selected = if s.flags == SELECT {
-                Some(group.as_ref().ok_or(Errno::ENOBUFS)?.front(current)?)
+                Some(group.as_ref().ok_or(Errno::ENOBUFS)?.front()?)
             } else {
                 None
             };

@@ -16,6 +16,7 @@ ax-plat.workspace = true
 ax-time.workspace = true
 async-channel = { version = "2.5", default-features = false }
 async-trait = "0.1"
+concurrent-queue = { version = "2.5", default-features = false }
 ax-io = { workspace = true }
 ax-lazyinit.workspace = true
 axpoll = { workspace = true }
@@ -35,6 +36,7 @@ rand_chacha.workspace = true
 rand_core.workspace = true
 rdif-vsock = { workspace = true, optional = true }
 ringbuf = { workspace = true, features = ["alloc"] }
+smallvec.workspace = true
 thiserror.workspace = true
 
 ax-net.workspace = true

@@ -655,10 +655,14 @@ fn pci_probe_uses_assigned_bars_without_writing_config_space() {
         function: 0,
     };
     let bars = [Some((0x1000, 0x1000)), None, None, None, None, None];
-    let result = Pci::new(config, bdf, bars, |base, len| {
-        assert_eq!((base.as_usize(), len), (0x1000, 0x1000));
-        Err(MapError::Busy)
-    });
+    // SAFETY: This test exclusively owns its simulated config. The mapper
+    // refuses the first mapping, so no MMIO can be performed.
+    let result = unsafe {
+        Pci::new(config, bdf, bars, |base, len| {
+            assert_eq!((base.as_usize(), len), (0x1000, 0x1000));
+            Err(MapError::Busy)
+        })
+    };
     assert!(matches!(result, Err(Error::Busy)));
     let config = space.lock().unwrap();
     assert_eq!(config.writes, 0);

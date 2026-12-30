@@ -24,10 +24,37 @@ impl Packet {
     pub fn append(&mut self, storage: Arc<[u8]>, range: Range<usize>) -> Option<()> {
         let len = storage.get(range.clone())?.len();
         if len != 0 {
+            self.segments.try_reserve(1).ok()?;
             self.len = self.len.checked_add(len)?;
             self.segments.push(Segment { storage, range });
         }
         Some(())
+    }
+
+    /// Retain another packet's segments without copying payload bytes.
+    /// Failure leaves the original prefix unchanged.
+    pub fn append_packet(&mut self, packet: &Self) -> Option<()> {
+        let len = self.len.checked_add(packet.len)?;
+        self.segments.try_reserve(packet.segments.len()).ok()?;
+        self.segments.extend_from_slice(&packet.segments);
+        self.len = len;
+        Some(())
+    }
+
+    /// Discard any suffix following the first `len` bytes.
+    pub fn truncate(&mut self, len: usize) {
+        while self.len > len {
+            let last = self
+                .segments
+                .last_mut()
+                .expect("nonempty packet has a segment");
+            let drop = (self.len - len).min(last.range.len());
+            last.range.end -= drop;
+            self.len -= drop;
+            if last.range.is_empty() {
+                self.segments.pop();
+            }
+        }
     }
 
     /// Returns a shared sub-packet, rejecting inverted and out-of-bounds ranges.

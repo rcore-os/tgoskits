@@ -5,7 +5,7 @@ const BAR0: u16 = 0x10;
 const COMMAND: u16 = 0x04;
 
 /// Selects INTx with PCI delivery masked until the driver is ready.
-pub(super) fn select_intx(endpoint: &mut Endpoint) -> Result<(), OnProbeError> {
+pub(crate) fn select_intx(endpoint: &mut Endpoint) -> Result<(), OnProbeError> {
     let command =
         endpoint.command() | CommandRegister::INTERRUPT_DISABLE | CommandRegister::MEMORY_ENABLE;
     endpoint.write(COMMAND, command.bits().into());
@@ -49,7 +49,7 @@ pub(super) fn select_intx(endpoint: &mut Endpoint) -> Result<(), OnProbeError> {
 /// Sizes memory BARs before handing the function to a driver. The caller owns
 /// the endpoint under the PCI enumeration lock and firmware has released it.
 /// The original decode settings are restored while DMA and INTx stay disabled.
-pub(super) fn probe_memory_bars(
+pub(crate) fn probe_memory_bars(
     endpoint: &mut Endpoint,
 ) -> Result<[Option<(u64, u64)>; 6], OnProbeError> {
     let original = endpoint.command();
@@ -73,7 +73,7 @@ pub(super) fn probe_memory_bars(
 }
 
 #[cfg(feature = "intel-hda")]
-pub(super) fn set_bus_master(endpoint: &mut Endpoint, enabled: bool) -> bool {
+pub(crate) fn set_bus_master(endpoint: &mut Endpoint, enabled: bool) -> bool {
     let mut command = endpoint.command();
     command.set(CommandRegister::BUS_MASTER_ENABLE, enabled);
     endpoint.write(COMMAND, command.bits().into());
@@ -84,7 +84,7 @@ pub(super) fn set_bus_master(endpoint: &mut Endpoint, enabled: bool) -> bool {
 }
 
 #[cfg(feature = "intel-hda")]
-pub(super) fn unmask_intx(endpoint: &mut Endpoint) {
+pub(crate) fn unmask_intx(endpoint: &mut Endpoint) {
     let command = endpoint.command() - CommandRegister::INTERRUPT_DISABLE;
     endpoint.write(COMMAND, command.bits().into());
 }

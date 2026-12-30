@@ -33,7 +33,7 @@ pub(super) struct Frame<'a> {
     pub proto: u8,
     pub body: &'a [u8],
     pub packet: &'a [u8],
-    fragment: Option<(u32, usize, bool, usize)>,
+    pub(super) fragment: Option<(u32, usize, bool, usize)>,
 }
 
 pub fn fragmented(packet: &[u8]) -> R<bool> {
@@ -228,9 +228,10 @@ impl Stack {
     }
 
     fn process_ip(&mut self, interface: u32, packet: &[u8], broadcast: bool) -> R<()> {
-        let f = parse(packet)?;
-        if f.src.is_multicast() || f.dst.is_unspecified() {
-            return Err(Error::Invalid);
+        let f = self.parse_input(packet)?;
+        #[cfg(feature = "metrics")]
+        if f.src.is_ipv4() {
+            self.snmp.ip_in_receives += 1;
         }
         if f.fragment.is_none() {
             return self.deliver(interface, f, broadcast);
@@ -241,13 +242,56 @@ impl Stack {
         Ok(())
     }
 
+    fn parse_input<'a>(&mut self, packet: &'a [u8]) -> R<Frame<'a>> {
+        let f = match parse(packet) {
+            Ok(frame) => frame,
+            Err(error) => {
+                #[cfg(feature = "metrics")]
+                if packet.first().is_some_and(|b| b >> 4 == 4) {
+                    self.record_ipv4_rejection(true);
+                }
+                return Err(error);
+            }
+        };
+        if f.src.is_multicast() || f.dst.is_unspecified() {
+            #[cfg(feature = "metrics")]
+            if f.src.is_ipv4() {
+                self.record_ipv4_rejection(false);
+            }
+            return Err(Error::Invalid);
+        }
+        Ok(f)
+    }
+
     /// Reassemble before selecting a port shard. None means more fragments
     /// are needed. Non-fragmented inputs are returned as a trimmed IP packet.
     pub fn reassemble(&mut self, packet: &[u8], interface: u32) -> R<Option<Vec<u8>>> {
-        self.assemble(parse(packet)?, interface)
+        let frame = self.parse_input(packet)?;
+        let result = self.assemble(frame, interface);
+        // The destination shard counts the completed datagram on admission.
+        // Count only fragments that do not proceed to that shard here.
+        #[cfg(feature = "metrics")]
+        if frame.src.is_ipv4() && !matches!(result, Ok(Some(_))) {
+            self.snmp.ip_in_receives += 1;
+        }
+        result
     }
 
     fn assemble(&mut self, f: Frame<'_>, interface: u32) -> R<Option<Vec<u8>>> {
+        let result = self.insert_fragment(f, interface);
+        #[cfg(feature = "metrics")]
+        if f.src.is_ipv4() && f.fragment.is_some() {
+            self.snmp.ip_reasm_reqds += 1;
+            match result {
+                Ok(Some(_)) => self.snmp.ip_reasm_oks += 1,
+                Err(_) => self.snmp.ip_reasm_fails += 1,
+                Ok(None) => {}
+            }
+        }
+        result
+    }
+
+    fn insert_fragment(&mut self, f: Frame<'_>, interface: u32) -> R<Option<Vec<u8>>> {
         let packet = f.packet;
         let Some((id, start, more, prev)) = f.fragment else {
             return Ok(Some(packet.to_vec()));
@@ -338,7 +382,6 @@ impl Stack {
         b: &[u8],
     ) -> R<()> {
         let v4 = src.is_ipv4();
-        let header = if v4 { 20 } else { 40 };
         if v4 != dst.is_ipv4() {
             return Err(Error::Invalid);
         }
@@ -350,6 +393,50 @@ impl Stack {
         } else {
             self.path_mtu(src, dst)
         };
+        let result = self.emit_packet(src, dst, proto, opts, b, mtu);
+        #[cfg(feature = "metrics")]
+        if v4 {
+            let frag = b.len() + 20 > mtu;
+            self.snmp.ip_out_requests += 1;
+            match result {
+                Ok(count) => {
+                    self.snmp.ip_out_transmits += count as u64;
+                    if frag {
+                        self.snmp.ip_frag_oks += 1;
+                        self.snmp.ip_frag_creates += count as u64;
+                    }
+                    if proto == 1
+                        && let Some(&kind) = b.first()
+                    {
+                        self.snmp.icmp_out_msgs += 1;
+                        *self
+                            .snmp
+                            .icmp_types
+                            .entry(256 + u16::from(kind))
+                            .or_default() += 1;
+                    }
+                }
+                Err(_) => {
+                    self.snmp.ip_out_discards += 1;
+                    self.snmp.ip_frag_fails += u64::from(frag);
+                    self.snmp.icmp_out_errors += u64::from(proto == 1);
+                }
+            }
+        }
+        result.map(|_| ())
+    }
+
+    fn emit_packet(
+        &mut self,
+        src: IpAddr,
+        dst: IpAddr,
+        proto: u8,
+        opts: Options,
+        b: &[u8],
+        mtu: usize,
+    ) -> R<usize> {
+        let v4 = src.is_ipv4();
+        let header = if v4 { 20 } else { 40 };
         let frag = b.len() + header > mtu;
         if frag && matches!(opts.pmtudisc, 2 | 3) {
             return Err(Error::MessageTooLong);
@@ -358,7 +445,11 @@ impl Stack {
             return Err(Error::Unsupported);
         }
         let step = if frag {
-            (mtu - header - if v4 { 0 } else { 8 }) & !7
+            let step = mtu.saturating_sub(header + if v4 { 0 } else { 8 }) & !7;
+            if step == 0 {
+                return Err(Error::MessageTooLong);
+            }
+            step
         } else {
             mtu
         };
@@ -418,13 +509,21 @@ impl Stack {
             p.extend(&b[start..end]);
             self.out.push_back(p);
         }
-        Ok(())
+        Ok(count)
     }
 
     pub(super) fn fragment_deadline(&self) -> Option<u64> {
         self.fragments.values().map(|r| r.expires).min()
     }
     pub(super) fn expire_fragments(&mut self) {
-        self.fragments.retain(|_, r| r.expires > self.now);
+        self.fragments.retain(|_key, r| {
+            let expired = r.expires <= self.now;
+            #[cfg(feature = "metrics")]
+            if expired && _key.1.is_ipv4() {
+                self.snmp.ip_reasm_timeout += 1;
+                self.snmp.ip_reasm_fails += 1;
+            }
+            !expired
+        });
     }
 }

@@ -1,0 +1,14 @@
+[package]
+name = "ax-virtio-pci"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license = "Apache-2.0"
+description = "Modern VirtIO PCI capability mappings, queue doorbells and interrupt routing"
+
+[dependencies]
+mmio-api.workspace = true
+thiserror.workspace = true
+virtio-drivers.workspace = true
+zerocopy.workspace = true

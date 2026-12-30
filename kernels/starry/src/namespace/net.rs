@@ -27,6 +27,7 @@ pub struct NetNamespace {
     proc_owner: (u32, u32),
     proc_identity: Arc<()>,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
+    tun_control: Arc<Mutex<()>>,
 }
 
 impl NetNamespace {
@@ -61,6 +62,7 @@ impl NetNamespace {
             proc_owner,
             proc_identity: Arc::new(()),
             sysfs: Arc::new(Mutex::new(None)),
+            tun_control: Arc::new(Mutex::new(())),
         }
     }
 
@@ -122,6 +124,12 @@ impl NetNamespaceView {
 
     pub(crate) fn owner(&self) -> UserNamespaceRef {
         self.0.lock_irqsave().user_namespace().clone()
+    }
+
+    /// TUN attach, detach and persistence are serialized within this namespace.
+    /// Callers must drop the guard before touching userspace.
+    pub(crate) fn tun_control(&self) -> Arc<Mutex<()>> {
+        self.0.lock_irqsave().tun_control.clone()
     }
 
     pub(crate) fn runtime(&self) -> Arc<ax_net_runtime::NetworkNamespace> {

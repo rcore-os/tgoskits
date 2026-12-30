@@ -2,8 +2,8 @@ use core::ffi::{c_char, c_int, c_void};
 
 use ax_posix_api::{
     sys_accept, sys_bind, sys_connect, sys_freeaddrinfo, sys_getaddrinfo, sys_getpeername,
-    sys_getsockname, sys_listen, sys_recv, sys_recvfrom, sys_send, sys_sendto, sys_shutdown,
-    sys_socket,
+    sys_getsockname, sys_getsockopt, sys_listen, sys_recv, sys_recvfrom, sys_send, sys_sendto,
+    sys_setsockopt, sys_shutdown, sys_socket,
 };
 
 use crate::{ctypes, utils::e};
@@ -178,4 +178,36 @@ pub unsafe extern "C" fn getpeername(
     addrlen: *mut ctypes::socklen_t,
 ) -> c_int {
     unsafe { e(sys_getpeername(sock_fd, addr, addrlen)) }
+}
+
+/// Reads a socket option.
+///
+/// # Safety
+/// The caller supplies writable option and length buffers as for getsockopt(2).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getsockopt(
+    fd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *mut c_void,
+    optlen: *mut ctypes::socklen_t,
+) -> c_int {
+    // SAFETY: the exported ABI forwards the caller's buffers unchanged.
+    unsafe { e(sys_getsockopt(fd, level, optname, optval, optlen)) }
+}
+
+/// Sets a socket option.
+///
+/// # Safety
+/// The caller supplies optlen readable bytes as for setsockopt(2).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn setsockopt(
+    fd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *const c_void,
+    optlen: ctypes::socklen_t,
+) -> c_int {
+    // SAFETY: the exported ABI forwards the caller's buffer unchanged.
+    unsafe { e(sys_setsockopt(fd, level, optname, optval, optlen)) }
 }

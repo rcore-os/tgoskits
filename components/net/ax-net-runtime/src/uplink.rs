@@ -293,7 +293,10 @@ impl UplinkRuntime {
     /// full or busy ring returns [`UplinkEgressError::Full`] without waiting.
     pub fn submit_egress(&self, frame: &[u8]) -> Result<(), UplinkEgressError> {
         self.egress.submit(frame)?;
-        crate::request_poll();
+        if let Some(interface) = self.owner_interface.get() {
+            let order = (interface.get() as usize).saturating_sub(2);
+            crate::namespace::schedule(crate::namespace::physical_owner(order));
+        }
         Ok(())
     }
 

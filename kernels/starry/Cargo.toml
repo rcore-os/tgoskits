@@ -47,6 +47,7 @@ linux = [
     "dep:ax-memory-set",
     "ax-mm/copy",
     "dep:ax-net-runtime",
+    "dep:smallvec",
     "dep:ax-std",
     "dep:ax-sync",
     "dep:ax-tracepoint",
@@ -176,6 +177,7 @@ ax-log = { workspace = true, optional = true }
 log = { workspace = true }
 ax-mm.workspace = true
 ax-net-runtime = { optional = true, workspace = true }
+smallvec = { optional = true, workspace = true }
 ax-driver = { optional = true, workspace = true, features = ["pwm"] }
 axklib = { workspace = true, optional = true }
 ax-runtime = { workspace = true, features = ["uspace"] }

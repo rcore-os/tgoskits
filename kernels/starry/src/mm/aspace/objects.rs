@@ -5,7 +5,7 @@ use core::{
     any::Any,
     fmt,
     hash::{Hash, Hasher},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
@@ -46,6 +46,8 @@ struct FrameRelease {
 /// the buddy allocator to retag the block: each sublease keeps this allocation
 /// alive, and only the last sublease releases the original range.
 struct FrameAllocation {
+    // A writable pin fixes the parent's physical identity across fork.
+    writable_pins: AtomicUsize,
     base: PhysAddr,
     bytes: usize,
     /// The default release path is the user/data-frame allocator.  Page-table
@@ -95,11 +97,44 @@ fn release_data_frame(paddr: PhysAddr, align: usize) {
     super::backend::dealloc_frame(paddr, align);
 }
 
+/// A writable user-page pin, paired with one retained allocation reference.
+pub(crate) struct WritableFramePin(FrameLease);
+
+impl WritableFramePin {
+    pub(super) fn paddr(&self) -> PhysAddr {
+        self.0.paddr()
+    }
+}
+
+impl Drop for WritableFramePin {
+    fn drop(&mut self) {
+        self.0
+            .allocation
+            .writable_pins
+            .fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl FrameLease {
     /// Looks up the provider capability retained by this allocation, including
     /// subleases. It grants no ownership beyond the lifetime of this lease.
     pub(crate) fn provider<T: Any + Send + Sync>(&self) -> Option<&T> {
         self.allocation._anchor.as_ref()?.downcast_ref()
+    }
+
+    pub(super) fn pin_owned_ram(&self, offset: usize) -> Option<WritableFramePin> {
+        self.allocation.release.as_ref()?;
+        let page = self.sublease(offset, PAGE_SIZE_4K)?;
+        // The MM lock serializes new pins against fork. Each counter unit
+        // owns an Arc, so the count cannot exceed the Arc reference limit.
+        self.allocation
+            .writable_pins
+            .fetch_add(1, Ordering::Release);
+        Some(WritableFramePin(page))
+    }
+
+    pub(super) fn has_writable_pins(&self) -> bool {
+        self.allocation.writable_pins.load(Ordering::Acquire) != 0
     }
 
     pub(super) fn is_exclusive_base_allocation(&self) -> bool {
@@ -115,6 +150,7 @@ impl FrameLease {
             paddr,
             bytes: PAGE_SIZE_4K,
             allocation: Arc::new(FrameAllocation {
+                writable_pins: AtomicUsize::new(0),
                 base: paddr,
                 bytes: PAGE_SIZE_4K,
                 release: None,
@@ -137,6 +173,7 @@ impl FrameLease {
             paddr,
             bytes,
             allocation: Arc::new(FrameAllocation {
+                writable_pins: AtomicUsize::new(0),
                 base: paddr,
                 bytes,
                 release: None,
@@ -165,6 +202,7 @@ impl FrameLease {
             paddr,
             bytes: align,
             allocation: Arc::new(FrameAllocation {
+                writable_pins: AtomicUsize::new(0),
                 base: paddr,
                 bytes: align,
                 release: Some(FrameRelease {
@@ -189,6 +227,7 @@ impl FrameLease {
             paddr,
             bytes: align,
             allocation: Arc::new(FrameAllocation {
+                writable_pins: AtomicUsize::new(0),
                 base: paddr,
                 bytes: align,
                 release: Some(FrameRelease {

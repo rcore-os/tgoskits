@@ -620,7 +620,7 @@ impl QueueGroupExecutor {
                 self.pending_tx_free = Some(buffer);
                 return GroupPollOutcome::Blocked(work);
             }
-            crate::request_poll();
+            self.shared.request_protocol();
         }
 
         let tx_completion_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
@@ -636,7 +636,7 @@ impl QueueGroupExecutor {
                     self.pending_tx_free = Some(buffer);
                     return GroupPollOutcome::Blocked(work);
                 }
-                crate::request_poll();
+                self.shared.request_protocol();
             }
         }
         let tx_submit_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
@@ -704,7 +704,7 @@ impl QueueGroupExecutor {
                         identity: self.shared.identity,
                         len,
                     });
-                    crate::request_poll();
+                    self.shared.request_protocol();
                 }
                 Err(completion) => {
                     self.pending_rx = Some(completion);
@@ -743,7 +743,7 @@ impl QueueGroupExecutor {
                                 identity: self.shared.identity,
                                 len,
                             });
-                            crate::request_poll();
+                            self.shared.request_protocol();
                         }
                     }
                     Err(error) => {
@@ -792,7 +792,7 @@ impl QueueGroupExecutor {
                         replacement: completion.buffer,
                     });
                     self.shared.record_rx_drop();
-                    crate::request_poll();
+                    self.shared.request_protocol();
                     continue;
                 }
             };

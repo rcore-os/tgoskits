@@ -666,6 +666,14 @@ impl NetRxMode {
 
 /// Exclusive task-context control endpoint for a network device.
 pub trait NetControlEndpoint: Send + 'static {
+    /// Opens an optional bus-level interrupt gate exactly once, after every
+    /// fixed-affinity action is installed and before starting any queue.
+    /// Devices gated exclusively by their queue owners require no bus action.
+    /// The endpoint retains the lease until all IRQs and DMA have stopped.
+    fn activate_interrupts(&mut self) -> Result<(), NetError> {
+        Ok(())
+    }
+
     /// Returns the current link-layer address.
     fn mac_address(&mut self) -> Result<[u8; 6], NetError>;
 

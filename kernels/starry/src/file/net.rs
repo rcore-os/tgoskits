@@ -2,7 +2,6 @@ use alloc::{
     borrow::{Cow, ToOwned},
     format,
     sync::Arc,
-    vec::Vec,
 };
 use core::{
     ffi::c_int,
@@ -121,7 +120,7 @@ impl Socket {
         S: Read + IoBuf + ?Sized,
     {
         let mut staging = allocate_socket_staging(src.remaining())?;
-        src.read_exact(&mut staging)?;
+        src.read_exact(staging.as_mut_slice())?;
         let policy = self
             .inner
             .send_wait_policy(options.flags.contains(SendFlags::DONTWAIT))?;
@@ -140,7 +139,7 @@ impl Socket {
         )
     }
 
-    /// Offer both sides of the pipe ring as one message. A socket retry
+    /// Offer up to sixteen pipe pages as one message. A socket retry
     /// must release the pipe before registering for writability.
     pub(crate) fn splice_from_pipe(
         &self,
@@ -153,7 +152,6 @@ impl Socket {
             return Ok(0);
         }
         let mut options = Self::with_current_sender_credentials(SendOptions::default());
-        options.flags.set(SendFlags::MORE, more);
         let policy = self.inner.send_wait_policy(false)?;
         wait_socket_io(
             &current_user_task(),
@@ -163,26 +161,15 @@ impl Socket {
             StarryError::WouldBlock,
             || {
                 let mut output_blocked = false;
-                let result = pipe.read_with(nonblock, |first, second| {
-                    // Bound one batch to 16 pages. Only a wrapped read needs
-                    // a contiguous copy before the socket takes ownership.
-                    let count = len.min(64 * 1024).min(first.len() + second.len());
-                    let mut joined;
-                    let data = if count <= first.len() {
-                        &first[..count]
-                    } else {
-                        joined = allocate_socket_staging(count)?;
-                        joined[..first.len()].copy_from_slice(first);
-                        joined[first.len()..].copy_from_slice(&second[..count - first.len()]);
-                        &joined
-                    };
-                    let sent = self.inner.try_send(Cursor::new(data), &mut options);
+                let result = pipe.splice_with(len, nonblock, |packet, pending| {
+                    options.flags.set(SendFlags::MORE, more || pending);
+                    let sent = self.inner.try_send_packet(packet, &mut options);
                     output_blocked = matches!(sent, Err(NetError::WouldBlock));
                     Ok(sent?)
                 });
                 // SPLICE_F_NONBLOCK applies to the pipe. Waiting on a
                 // writable socket cannot make an empty pipe readable.
-                if output_blocked {
+                if output_blocked && result.is_err() {
                     Err(NetError::WouldBlock)
                 } else {
                     Ok(result)
@@ -371,8 +358,10 @@ where
     }
 }
 
-fn allocate_socket_staging(len: usize) -> StarryResult<Vec<u8>> {
-    let mut buffer = Vec::new();
+// Most request/reply messages fit in the syscall frame. Large messages
+// still use a fallible allocation before any socket lock is acquired.
+fn allocate_socket_staging(len: usize) -> StarryResult<smallvec::SmallVec<[u8; 128]>> {
+    let mut buffer = smallvec::SmallVec::new();
     buffer
         .try_reserve_exact(len)
         .map_err(|_| StarryError::NoMemory)?;
@@ -439,11 +428,10 @@ fn ethtool_get(network: &NetNamespaceView, current: &UserTaskRef, arg: usize) ->
         }
         .ok_or(StarryError::OperationNotSupported)
     };
-    let attached = || {
+    let tun = || {
         network
             .runtime()
             .tun_shared_by_id(interface.id)
-            .map(|tun| tun.is_attached())
             .ok_or(StarryError::NoSuchDevice)
     };
     let flag = match cmd {
@@ -451,15 +439,15 @@ fn ethtool_get(network: &NetNamespaceView, current: &UserTaskRef, arg: usize) ->
             interface
                 .flags
                 .contains(InterfaceFlags::UP | InterfaceFlags::RUNNING)
-                && (!interface.kind.is_tun_tap() || attached()?)
+                && (!interface.kind.is_tun_tap() || tun()?.is_attached())
         }
         GRXCSUM => channels()?.rx_checksum,
         GTXCSUM => channels()?.tx_checksum,
         GTSO => channels()?.tso,
         GCHANNELS => {
             let (maximum, active) = if interface.kind.is_tun_tap() {
-                // A persistent device can be detached while retaining its one queue slot.
-                ([0, 0, 0, 1], [0, 0, 0, u32::from(attached()?)])
+                let (max, active) = tun()?.channels();
+                ([0, 0, 0, max], [0, 0, 0, active])
             } else {
                 let info = channels()?;
                 // Hardware channels are fixed when ownership moves to the runtime.
@@ -943,7 +931,7 @@ fn write_ifconf(
         current,
         (arg + IFCONF_BUF_OFFSET) as *const u8,
     )?);
-    let interfaces: alloc::vec::Vec<_> = network
+    let interfaces: Vec<_> = network
         .interfaces()
         .filter_map(|info| {
             info.ipv4
@@ -966,6 +954,19 @@ fn write_ifconf(
     }
     vm_write_slice(current, (arg + IFCONF_LEN_OFFSET) as *mut u8, &len)?;
     Ok(())
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        // Only the last file reference owns this decision. A shared fd may
+        // survive the exiting task and close later in a different process.
+        if let SocketInner::Tcp(tcp) = &mut self.inner
+            && !matches!(crate::task::try_current_user_task(),
+                Ok(Some(task)) if !task.as_thread().signal().is_exiting())
+        {
+            tcp.suppress_linger_wait();
+        }
+    }
 }
 
 impl Deref for Socket {

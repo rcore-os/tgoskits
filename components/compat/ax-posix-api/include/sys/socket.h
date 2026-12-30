@@ -7,6 +7,11 @@
 #include <sys/uio.h>
 
 typedef unsigned socklen_t;
+
+struct linger {
+    int l_onoff;
+    int l_linger;
+};
 typedef unsigned short sa_family_t;
 
 struct msghdr {

@@ -35,7 +35,10 @@ pub(crate) fn vfs_error_to_io_error(error: VfsError) -> IoError {
     match error {
         VfsError::AlreadyExists => IoError::AlreadyExists,
         VfsError::BadAddress => IoError::BadAddress,
-        VfsError::BadFileDescriptor => IoError::BadFileDescriptor,
+        VfsError::ArgumentListTooLong => IoError::ArgumentListTooLong,
+        VfsError::BadFileDescriptor | VfsError::BadFileDescriptorState => {
+            IoError::BadFileDescriptor
+        }
         VfsError::BadState => IoError::BadState,
         VfsError::CrossesDevices => IoError::CrossesDevices,
         // `ax-io` has no xattr-missing category. Preserve the exact ENODATA
@@ -83,6 +86,7 @@ pub(crate) fn io_error_to_vfs_error(error: IoError) -> VfsError {
     match error {
         IoError::AlreadyExists => VfsError::AlreadyExists,
         IoError::BadAddress => VfsError::BadAddress,
+        IoError::ArgumentListTooLong => VfsError::ArgumentListTooLong,
         IoError::BadFileDescriptor => VfsError::BadFileDescriptor,
         IoError::BadState => VfsError::BadState,
         IoError::CrossesDevices => VfsError::CrossesDevices,

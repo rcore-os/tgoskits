@@ -183,7 +183,7 @@ impl Stack {
     /// Set the local interface limit independently of the physical links.
     /// A standalone stack starts with the configured link MTU for both.
     pub fn set_loopback_mtu(&mut self, mtu: usize) -> R<()> {
-        if !(68..=65536).contains(&mtu) {
+        if mtu > i32::MAX as usize {
             return Err(Error::Invalid);
         }
         let previous = core::mem::replace(&mut self.loopback_mtu, mtu);
@@ -191,7 +191,7 @@ impl Stack {
             self.paths.retain(|(_, dst), _| !dst.is_loopback());
         }
         #[cfg(feature = "tcp")]
-        if mtu < previous {
+        if mtu < previous && mtu >= 68 {
             let local: Vec<_> = self
                 .flows
                 .iter()

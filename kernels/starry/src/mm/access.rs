@@ -954,6 +954,17 @@ fn prepare_user_memory(
     UserAccess::<Faultable>::new(start, len, intent)?.prepare(task, op)
 }
 
+/// Materialize private writable pages before acquiring frame leases.
+pub(crate) fn prepare_user_read_write(task: &UserTaskRef, start: usize, len: usize) -> VmResult {
+    prepare_user_memory(
+        task,
+        "pin",
+        start,
+        len,
+        MappingFlags::READ | MappingFlags::WRITE,
+    )
+}
+
 /// Validates a transaction's captured source range before publication.
 pub(crate) fn prepare_user_read(task: &UserTaskRef, start: usize, len: usize) -> VmResult {
     if len == 0 {

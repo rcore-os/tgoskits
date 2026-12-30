@@ -9,7 +9,7 @@ use ax_io::PollState;
 use ax_net_runtime::{
     ConnectStatus, NetError, RecvOptions, SendOptions, Shutdown, SocketAddrEx, SocketOps,
     SocketWaitPolicy,
-    options::{Configurable, SetSocketOption},
+    options::{Configurable, GetSocketOption, SetSocketOption},
     poll_socket_io,
     tcp::TcpSocket,
     udp::UdpSocket,
@@ -762,6 +762,53 @@ pub unsafe fn sys_getpeername(
     })
 }
 
+/// Reads a socket option, truncating it to the caller's buffer length.
+///
+/// # Safety
+/// The caller must supply a readable and writable length, and a writable
+/// option buffer of at least the specified length.
+pub unsafe fn sys_getsockopt(
+    fd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *mut c_void,
+    optlen: *mut ctypes::socklen_t,
+) -> c_int {
+    syscall_body!(sys_getsockopt, {
+        let socket = Socket::from_fd(fd)?;
+        if level != ctypes::SOL_SOCKET as c_int || optname != ctypes::SO_LINGER as c_int {
+            return Err(PosixError::ENOPROTOOPT);
+        }
+        if optlen.is_null() {
+            return Err(PosixError::EFAULT);
+        }
+        // SAFETY: the caller supplies a readable length, checked for null above.
+        let length = unsafe { optlen.read_unaligned() };
+        if (length as i32) < 0 {
+            return Err(PosixError::EINVAL);
+        }
+        let mut value = [0; 2];
+        let option = GetSocketOption::Linger(&mut value);
+        match socket.as_ref() {
+            Socket::Udp(s) => s.get_option(option)?,
+            Socket::Tcp(s) => s.get_option(option)?,
+        }
+        let count = (length as usize).min(core::mem::size_of_val(&value));
+        if count != 0 {
+            if optval.is_null() {
+                return Err(PosixError::EFAULT);
+            }
+            // SAFETY: count fits the local array and the supplied output buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(value.as_ptr().cast::<u8>(), optval.cast(), count)
+            };
+        }
+        // SAFETY: the caller supplies a writable length.
+        unsafe { optlen.write_unaligned(count as _) };
+        Ok(0)
+    })
+}
+
 pub unsafe fn sys_setsockopt(
     socket_fd: c_int,
     level: c_int,
@@ -803,6 +850,15 @@ pub unsafe fn sys_setsockopt(
                     } else {
                         SetSocketOption::SendTimeout(&timeout)
                     })?;
+                    Ok(0)
+                }
+                ctypes::SO_LINGER => {
+                    if (optlen as i32) < size_of::<[c_int; 2]>() as i32 {
+                        return Err(PosixError::EINVAL);
+                    }
+                    // SAFETY: optlen covers both fields of the caller's struct linger.
+                    let value = unsafe { optval.cast::<[c_int; 2]>().read_unaligned() };
+                    _socket.set_option(SetSocketOption::Linger(&value))?;
                     Ok(0)
                 }
                 ctypes::SO_KEEPALIVE => {

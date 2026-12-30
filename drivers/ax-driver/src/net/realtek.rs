@@ -1,18 +1,15 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 
-use ax_sync::RawSpinLock;
 use log::{info, warn};
 use pcie::CommandRegister;
-use rd_net::{
-    DriverGeneric, NetDevice, NetDeviceParts, NetError, NetPollIrqControl, NetQueueCounts,
-    NetRearmResult,
-};
+use rd_net::NetQueueCounts;
 use rdrive::probe::{
     OnProbeError,
     pci::{EndpointRc, FnOnProbe, ProbePci},
 };
 use realtek_rtl8125::{ChipVersion, Rtl8125};
 
+use super::interrupts::{Interrupts, RoutedNic};
 use crate::{
     BindingInfo, PciIrqRequirement, binding_info_from_pci, net::PlatformDeviceNet, pci::PciIrqLease,
 };
@@ -112,7 +109,13 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
                 );
                 return probe.into_platform_device().register_net_with_info(
                     DRIVER_NAME,
-                    MsixNic { dev, lease },
+                    RoutedNic {
+                        dev,
+                        interrupts: Interrupts::Msix {
+                            lease,
+                            sources: sources.iter().map(|(id, _)| *id).collect(),
+                        },
+                    },
                     dma,
                     BindingInfo::with_irq_sources(sources),
                 );
@@ -126,74 +129,6 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     probe
         .into_platform_device()
         .register_net_with_info(DRIVER_NAME, dev, dma, binding)
-}
-
-struct MsixNic {
-    dev: Rtl8125,
-    lease: PciIrqLease,
-}
-
-impl DriverGeneric for MsixNic {
-    fn name(&self) -> &str {
-        DRIVER_NAME
-    }
-}
-
-impl NetDevice for MsixNic {
-    fn into_parts(self: Box<Self>) -> Result<NetDeviceParts, NetError> {
-        let Self { dev, lease } = *self;
-        let mut parts = Box::new(dev).into_parts()?;
-        let lease = Arc::new(RawSpinLock::new(lease));
-        parts.poll_groups = parts
-            .poll_groups
-            .into_iter()
-            .map(|mut group| {
-                let sources = group
-                    .irq_endpoints
-                    .iter()
-                    .map(|endpoint| usize::from(endpoint.source_id().get()))
-                    .collect();
-                group.irq_control = Box::new(MsixControl {
-                    lease: lease.clone(),
-                    sources,
-                    inner: group.irq_control,
-                });
-                group
-            })
-            .collect();
-        Ok(parts)
-    }
-}
-
-struct MsixControl {
-    lease: Arc<RawSpinLock<PciIrqLease>>,
-    sources: Vec<usize>,
-    inner: Box<dyn NetPollIrqControl>,
-}
-
-impl NetPollIrqControl for MsixControl {
-    fn quiesce(&mut self) -> Result<(), NetError> {
-        self.inner.quiesce()
-    }
-
-    fn shutdown(&mut self) -> Result<(), NetError> {
-        self.inner.shutdown()
-    }
-
-    fn rearm_and_check(&mut self, now_nanos: u64) -> Result<NetRearmResult, NetError> {
-        // Only the first rearm programs the platform, after the owner CPU
-        // and all IRQ callbacks have been installed. No lock on steady-state RX.
-        if !self.sources.is_empty() {
-            let lease = self.lease.lock();
-            for &source in &self.sources {
-                if !lease.try_enable_source(source) {
-                    return Err(NetError::InvalidParts);
-                }
-            }
-            self.sources.clear();
-        }
-        self.inner.rearm_and_check(now_nanos)
-    }
 }
 
 fn first_mmio_bar(endpoint: &EndpointRc) -> Option<(u8, core::ops::Range<usize>)> {

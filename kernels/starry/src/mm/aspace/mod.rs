@@ -24,6 +24,69 @@ use crate::{
     sync::{Mutex, RawSpinLock, try_reserve_irq_vec},
 };
 
+/// Keeps one writable RAM page alive independently of its original VMA.
+pub(crate) enum PinnedUserPage {
+    Ram(objects::WritableFramePin),
+    File(CachedPagePin),
+}
+
+impl PinnedUserPage {
+    pub(crate) fn address(&self) -> VirtAddr {
+        phys_to_virt(match self {
+            Self::Ram(frame) => frame.paddr(),
+            Self::File(pin) => PhysAddr::from(pin.paddr()),
+        })
+    }
+}
+
+impl AddrSpace {
+    /// Resolve under the MM lock after write faulting. A concurrent remap
+    /// must pass the permission and frame identity checks again.
+    pub(crate) fn pin_user_page(&self, va: VirtAddr) -> StarryResult<PinnedUserPage> {
+        use StarryError::BadAddress;
+        let required = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+        if !va.is_aligned_4k() || !self.can_access_range(va, PAGE_SIZE_4K, required) {
+            return Err(BadAddress);
+        }
+        let key = MappingSlotKey {
+            space_id: self.id,
+            va,
+        };
+        let (_, slot) = self
+            .mapping_slots
+            .range(..=key)
+            .next_back()
+            .ok_or(BadAddress)?;
+        let (pa, flags, _) = self.pt.query(va).map_err(|_| BadAddress)?;
+        if !flags.contains(required)
+            || self.resident_bytes_from(va).unwrap_or(0) < PAGE_SIZE_4K
+            || slot
+                .mapped_paddr()
+                .and_then(|base| base.checked_add(va.as_usize() - slot.va.as_usize()))
+                != Some(pa)
+        {
+            return Err(BadAddress);
+        }
+        // Shared files have a borrowed frame. Retain the exact cache
+        // owner before a concurrent unmap can release the mapping lease.
+        let entry = self.vma_root.lookup_entry(va).ok_or(BadAddress)?;
+        let backend = entry.operation_clone();
+        if let Some(pin) = backend.pin_file_cache_owner_for_mapping(va, pa)? {
+            return Ok(PinnedUserPage::File(pin));
+        }
+        // A device mapping or unanchored physical range cannot be used as RAM.
+        let frame = slot.page.frame();
+        let offset = pa
+            .as_usize()
+            .checked_sub(frame.paddr().as_usize())
+            .ok_or(BadAddress)?;
+        frame
+            .pin_owned_ram(offset)
+            .map(PinnedUserPage::Ram)
+            .ok_or(BadAddress)
+    }
+}
+
 fn complete_page_fault_with(
     handled: bool,
     vaddr: VirtAddr,
@@ -7577,6 +7640,23 @@ impl AddrSpace {
                     .ok_or(StarryError::BadState)?;
                 guard.vma_root = Arc::new(child_root);
                 guard.publish_prepared_pte_owners(&new_backend, entry.range(), &materialization)?;
+                if new_backend.requires_fork_write_protect() {
+                    // A private writable pin must keep seeing the parent's
+                    // writes. Break COW in the unpublished child instead.
+                    // Use the existing population path so slot replacement,
+                    // reverse mappings and failure cleanup stay paired. The
+                    // final child mutation accounts for the resulting slots.
+                    for owner in materialization.owners() {
+                        if owner.page.frame().has_writable_pins() {
+                            guard.apply_populate_area(
+                                owner.va,
+                                owner.page_size,
+                                MappingFlags::WRITE,
+                                Some(owner.page_size),
+                            )?;
+                        }
+                    }
+                }
                 child_vss_pages = child_vss_pages
                     .checked_add((entry.size() / PAGE_SIZE_4K) as u64)
                     .ok_or(StarryError::BadState)?;

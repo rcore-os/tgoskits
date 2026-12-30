@@ -78,6 +78,8 @@ pub struct NetQueueStats {
     pub tx_checksum: u64,
     /// Accepted TCP segmentation submissions, not resulting wire packets.
     pub tx_tso: u64,
+    /// Frames accepted by the device, counting a TSO submission once.
+    pub tx_submitted: u64,
 }
 
 pub(super) struct QueueStatsAtomic {
@@ -99,6 +101,7 @@ pub(super) struct QueueStatsAtomic {
     pub(super) rx_checksum_unknown: AtomicU64,
     pub(super) tx_checksum: AtomicU64,
     pub(super) tx_tso: AtomicU64,
+    tx_submitted: AtomicU64,
 }
 
 impl QueueStatsAtomic {
@@ -122,6 +125,7 @@ impl QueueStatsAtomic {
             rx_checksum_unknown: AtomicU64::new(0),
             tx_checksum: AtomicU64::new(0),
             tx_tso: AtomicU64::new(0),
+            tx_submitted: AtomicU64::new(0),
         }
     }
 
@@ -138,6 +142,7 @@ impl QueueStatsAtomic {
     }
 
     pub(super) fn record_tx_submit(&self, options: rd_net::TxSubmitOptions) {
+        self.tx_submitted.fetch_add(1, Ordering::Relaxed);
         if options.checksum.is_some() {
             self.tx_checksum.fetch_add(1, Ordering::Relaxed);
         }
@@ -167,6 +172,7 @@ impl QueueStatsAtomic {
             rx_checksum_unknown: self.rx_checksum_unknown.load(Ordering::Relaxed),
             tx_checksum: self.tx_checksum.load(Ordering::Relaxed),
             tx_tso: self.tx_tso.load(Ordering::Relaxed),
+            tx_submitted: self.tx_submitted.load(Ordering::Relaxed),
         }
     }
 }
@@ -178,6 +184,7 @@ pub(super) struct PollGroupState {
     pub(super) tx_features: Option<rd_net::TxChecksumCapabilities>,
     pub(super) state: AtomicU8,
     startup_absent: AtomicBool,
+    protocol_owner: AtomicUsize,
     notify: Arc<QueueNotification>,
     pub(super) stats: QueueStatsAtomic,
     /// RX drops not yet folded into the interface counter.  The device layer
@@ -195,6 +202,7 @@ impl PollGroupState {
         Self {
             state: AtomicU8::new(STATE_DISABLED),
             startup_absent: AtomicBool::new(false),
+            protocol_owner: AtomicUsize::new(0),
             identity,
             rx_checksum,
             tx_features,
@@ -202,6 +210,16 @@ impl PollGroupState {
             stats: QueueStatsAtomic::new(),
             rx_drops_pending: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn bind_protocol_owner(&self, owner: usize) {
+        // Registration of the service also requests a poll, including any
+        // frames delivered to the initial owner before publication.
+        self.protocol_owner.store(owner, Ordering::Release);
+    }
+
+    pub(super) fn request_protocol(&self) {
+        crate::namespace::schedule(self.protocol_owner.load(Ordering::Acquire));
     }
 
     pub(super) fn mark_startup_absent(&self) {

@@ -46,12 +46,18 @@ pub enum VfsError {
     /// An object with the requested name already exists.
     #[error("filesystem object already exists")]
     AlreadyExists,
+    /// The request exceeds the supported number of arguments or entries.
+    #[error("filesystem request has too many entries")]
+    ArgumentListTooLong,
     /// A user or kernel buffer address is invalid for the requested operation.
     #[error("bad filesystem address")]
     BadAddress,
     /// A file descriptor is invalid or was not opened for the requested access.
     #[error("bad file descriptor")]
     BadFileDescriptor,
+    /// The descriptor is valid but its current state precludes this operation.
+    #[error("file descriptor is in the wrong state")]
+    BadFileDescriptorState,
     /// The filesystem, inode, or mount is in an invalid state.
     #[error("filesystem is in an invalid state")]
     BadState,

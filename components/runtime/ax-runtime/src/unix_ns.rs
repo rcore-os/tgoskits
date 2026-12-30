@@ -128,7 +128,10 @@ fn namespace_vfs_error(error: axfs_ng_vfs::VfsError) -> ax_net_runtime::NetError
     match error {
         VfsError::AlreadyExists => NetError::AlreadyExists,
         VfsError::BadAddress => NetError::BadAddress,
-        VfsError::BadFileDescriptor => NetError::BadFileDescriptor,
+        VfsError::ArgumentListTooLong => NetError::InvalidInput,
+        VfsError::BadFileDescriptor | VfsError::BadFileDescriptorState => {
+            NetError::BadFileDescriptor
+        }
         VfsError::BadState => NetError::BadState,
         VfsError::CrossesDevices => NetError::CrossesDevices,
         // Unix socket path operations cannot expose the filesystem-only

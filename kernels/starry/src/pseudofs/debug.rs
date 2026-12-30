@@ -90,7 +90,7 @@ fn render_serial_irq() -> alloc::string::String {
 }
 
 /// Column order shared by the `net_queue` header and every record.
-const NET_QUEUE_COLUMNS: [&str; 22] = [
+const NET_QUEUE_COLUMNS: [&str; 24] = [
     "discovery_order",
     "group",
     "interface",
@@ -113,6 +113,8 @@ const NET_QUEUE_COLUMNS: [&str; 22] = [
     "rx_checksum_unknown",
     "tx_checksum",
     "tx_tso",
+    "rx_packets",
+    "tx_submitted",
 ];
 
 /// Renders `/sys/kernel/debug/net_queue`: one header line and one line per poll
@@ -173,7 +175,7 @@ fn render_queue_snapshots(
         render_optional_cpu(&mut output, stats.last_poll_cpu);
         writeln!(
             output,
-            " {} {} {} {} {} {} {} {}",
+            " {} {} {} {} {} {} {} {} {} {}",
             stats.irq_to_poll_remote_wake,
             stats.rx_drops,
             stats.rx_rss,
@@ -182,6 +184,9 @@ fn render_queue_snapshots(
             stats.rx_checksum_unknown,
             stats.tx_checksum,
             stats.tx_tso,
+            // Each published frame has exactly one checksum verdict.
+            stats.rx_checksum_passed.wrapping_add(stats.rx_checksum_failed).wrapping_add(stats.rx_checksum_unknown),
+            stats.tx_submitted,
         )
         .expect("write to String cannot fail");
     }
@@ -1402,6 +1407,7 @@ mod net_queue_tests {
             rx_checksum_unknown: 16,
             tx_checksum: 17,
             tx_tso: 18,
+            tx_submitted: 19,
         }
     }
 
@@ -1456,6 +1462,8 @@ mod net_queue_tests {
                 "rx_checksum_unknown",
                 "tx_checksum",
                 "tx_tso",
+    "rx_packets",
+    "tx_submitted",
             ]
         );
 
@@ -1467,7 +1475,7 @@ mod net_queue_tests {
             record.split_whitespace().collect::<Vec<_>>(),
             [
                 "100", "101", "eth0", "102", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
-                "11", "12", "13", "14", "15", "16", "17", "18",
+                "11", "12", "13", "14", "15", "16", "17", "18", "45", "19",
             ]
         );
     }

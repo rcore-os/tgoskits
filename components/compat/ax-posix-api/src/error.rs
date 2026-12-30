@@ -122,7 +122,9 @@ fn vfs_error_to_errno(error: VfsError) -> Errno {
     match error {
         VfsError::AlreadyExists => Errno::EEXIST,
         VfsError::BadAddress | VfsError::BadState => Errno::EFAULT,
+        VfsError::ArgumentListTooLong => Errno::E2BIG,
         VfsError::BadFileDescriptor => Errno::EBADF,
+        VfsError::BadFileDescriptorState => Errno::EBADFD,
         VfsError::CrossesDevices => Errno::EXDEV,
         VfsError::DataMissing => Errno::ENODATA,
         VfsError::DirectoryNotEmpty => Errno::ENOTEMPTY,

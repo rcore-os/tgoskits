@@ -118,6 +118,27 @@ impl Router {
         }
     }
     /// Adds a route to the shared route table.
+    /// Move each link to exactly one protocol worker. Slot numbers are
+    /// stable across workers because route decisions carry the slot index.
+    pub(crate) fn partition(self, owners: &[usize], count: usize) -> Vec<Self> {
+        debug_assert_eq!(self.devices.len(), owners.len());
+        let mut routers: Vec<_> = (0..count)
+            .map(|_| Self {
+                devices: (0..owners.len()).map(|_| None).collect(),
+                table: self.table.clone(),
+                taps: self.taps.clone(),
+            })
+            .collect();
+        for (dev, device) in self.devices.into_iter().enumerate() {
+            routers[owners[dev]].devices[dev] = device;
+        }
+        routers
+    }
+
+    pub(crate) fn slot_count(&self) -> usize {
+        self.devices.len()
+    }
+
     pub fn add_rule(&mut self, rule: Rule) {
         self.table.write().add_rule(rule);
     }
@@ -298,11 +319,6 @@ impl Router {
         }
         d.pending.push_back((hop, packet));
         true
-    }
-    pub fn flush(&mut self, now: u64) {
-        for d in self.devices.iter_mut().flatten() {
-            d.flush(now);
-        }
     }
     pub fn send_on_device(&mut self, dev: usize, hop: IpAddress, packet: &[u8], now: u64) -> bool {
         if !self.enqueue_on_device(dev, hop, packet.to_vec()) {

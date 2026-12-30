@@ -6,6 +6,9 @@ pub enum NetError {
     /// The requested local address is already bound.
     #[error("network address is already in use")]
     AddrInUse,
+    /// No local address is available for the requested protocol.
+    #[error("network address is not available")]
+    AddrNotAvailable,
     /// The socket already has an established peer.
     #[error("socket is already connected")]
     AlreadyConnected,
@@ -166,7 +169,9 @@ impl From<NetError> for IoError {
             NetError::NameTooLong => Self::NameTooLong,
             NetError::NoMemory => Self::NoMemory,
             NetError::NoSuchDevice => Self::NoSuchDevice,
-            NetError::NoSuchDeviceOrAddress => Self::NoSuchDeviceOrAddress,
+            NetError::AddrNotAvailable | NetError::NoSuchDeviceOrAddress => {
+                Self::NoSuchDeviceOrAddress
+            }
             NetError::NetworkUnreachable => Self::NoSuchDeviceOrAddress,
             NetError::NotConnected => Self::NotConnected,
             NetError::NotFound => Self::NotFound,

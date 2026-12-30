@@ -11,7 +11,7 @@ mod vsock;
 
 pub use driver::*;
 pub use ethernet::*;
-pub use tun::TunShared;
+pub use tun::{TunEndpoint, TunShared};
 pub(crate) use tun::{create_tap, create_tun, tap_mac};
 #[cfg(feature = "vsock")]
 pub use vsock::*;

@@ -191,6 +191,11 @@ static void check_proc_net(FILE *original)
 {
     char link[32], parent[64], line[512];
     CHECK(readlink("/proc/net", link, sizeof(link)) == 8 && !memcmp(link, "self/net", 8));
+#ifdef SYS_readlink
+    memset(link, 0, sizeof(link));
+    CHECK(syscall(SYS_readlink, "/proc/net", link, sizeof(link)) == 8 &&
+          !memcmp(link, "self/net", 8));
+#endif
     // The old descriptor has not been read yet. Only a fresh lookup follows unshare.
     check_dev(original, 1);
     check_dev(fopen("/proc/net/dev", "r"), 0);
@@ -316,6 +321,57 @@ static int pass_route(int channel, int outgoing)
     return received;
 }
 
+static void tun_channels(int control, unsigned active)
+{
+    struct ifreq req = {.ifr_name = "tn0"};
+    uint32_t query[9] = {0x3c};
+    req.ifr_data = (void *)query;
+    CHECK(ioctl(control, 0x8946, &req) == 0);
+    CHECK(query[4] == 256 && query[8] == active);
+    CHECK(!(query[1] | query[2] | query[3] | query[5] | query[6] | query[7]));
+}
+
+static void tun_queue(int fd, short change)
+{
+    struct ifreq req = {.ifr_flags = change};
+    CHECK(ioctl(fd, TUNSETQUEUE, &req) == 0);
+    CHECK(ioctl(fd, TUNSETQUEUE, &req) == -1 && errno == EINVAL);
+    CHECK(ioctl(fd, TUNGETIFF, &req) == 0);
+    CHECK((req.ifr_flags & IFF_MULTI_QUEUE) &&
+          !!(req.ifr_flags & IFF_DETACH_QUEUE) == (change == IFF_DETACH_QUEUE));
+}
+
+static void tun_reply(int queue, int tx, unsigned char *packet, size_t n)
+{
+    // Swap both endpoints. The IPv4 and UDP checksum sums are unchanged.
+    unsigned char tmp[4], body[1500];
+    memcpy(tmp, packet + 12, 4);
+    memcpy(packet + 12, packet + 16, 4);
+    memcpy(packet + 16, tmp, 4);
+    memcpy(tmp, packet + 20, 2);
+    memcpy(packet + 20, packet + 22, 2);
+    memcpy(packet + 22, tmp, 2);
+    CHECK(write(queue, packet, n) == (ssize_t)n);
+    readable(tx);
+    CHECK(recv(tx, body, sizeof(body), 0) == (ssize_t)n - 28);
+    CHECK(!memcmp(body, packet + 28, n - 28));
+}
+
+static void tun_read(int fd, unsigned char *packet, const unsigned char *payload)
+{
+    for (;;) {
+        readable(fd);
+        ssize_t n = read(fd, packet, 1500);
+        CHECK(n > 0);
+        if ((packet[0] >> 4) == 6)
+            continue;
+        CHECK(n == 1280 && packet[0] == 0x45 && packet[9] == IPPROTO_UDP);
+        CHECK(!memcmp(packet + 16, (unsigned char[]){198, 51, 100, 2}, 4));
+        CHECK(!memcmp(packet + 28, payload, 1252));
+        return;
+    }
+}
+
 // A layer-3 queue must survive dup and persistent detach, and egress must
 // respect the configured MTU without inserting an Ethernet or PI header.
 static void tun_lifecycle(int control)
@@ -323,9 +379,12 @@ static void tun_lifecycle(int control)
     int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
     struct ifreq req = {.ifr_name = "tn%d"};
     CHECK(fd >= 0);
-    CHECK(ioctl(fd, TUNGETIFF, &req) == -1 && (errno == EBADFD || errno == EBADF));
-    req.ifr_flags = IFF_TUN | IFF_NO_PI;
+    CHECK(ioctl(fd, TUNGETIFF, &req) == -1 && errno == EBADFD);
+    req.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE;
     CHECK(ioctl(fd, TUNSETIFF, &req) == 0 && !strcmp(req.ifr_name, "tn0"));
+    unsigned features;
+    CHECK(ioctl(fd, TUNGETFEATURES, &features) == 0 && (features & IFF_MULTI_QUEUE));
+    tun_channels(control, 1);
     int copy = dup(fd);
     CHECK(copy >= 0 && close(fd) == 0);
     CHECK(ioctl(copy, TUNGETIFF, &req) == 0 && !strcmp(req.ifr_name, "tn0"));
@@ -335,12 +394,21 @@ static void tun_lifecycle(int control)
     req.ifr_mtu = 67;
     CHECK(ioctl(control, SIOCSIFMTU, &req) == -1 && errno == EINVAL);
     CHECK(close(copy) == 0);
+    tun_channels(control, 0);
     CHECK(ioctl(control, SIOCGIFMTU, &req) == 0 && req.ifr_mtu == 1280);
 
     fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
-    req.ifr_flags = IFF_TUN | IFF_NO_PI;
+    req.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_MULTI_QUEUE;
     CHECK(fd >= 0 && ioctl(fd, TUNSETIFF, &req) == 0);
     CHECK(ioctl(fd, TUNSETPERSIST, 0L) == 0);
+    int other = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
+    req.ifr_flags = IFF_TUN | IFF_NO_PI;
+    CHECK(other >= 0 && ioctl(other, TUNSETIFF, &req) == -1 && errno == EINVAL);
+    req.ifr_flags |= IFF_MULTI_QUEUE;
+    CHECK(ioctl(other, TUNSETIFF, &req) == 0);
+    tun_channels(control, 2);
+    tun_queue(other, IFF_DETACH_QUEUE);
+    tun_channels(control, 1);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0xc6336401)};
     memcpy(&req.ifr_addr, &addr, sizeof(addr));
     CHECK(ioctl(control, SIOCSIFADDR, &req) == 0);
@@ -356,17 +424,26 @@ static void tun_lifecycle(int control)
     memset(payload, 0x6a, sizeof(payload));
     int tx = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(tx >= 0 && sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
-    for (;;) {
-        readable(fd);
-        ssize_t n = read(fd, packet, sizeof(packet));
-        CHECK(n > 0);
-        if ((packet[0] >> 4) == 6)
-            continue;
-        CHECK(n == 1280 && packet[0] == 0x45 && packet[9] == IPPROTO_UDP);
-        CHECK(!memcmp(packet + 16, &addr.sin_addr, 4));
-        CHECK(!memcmp(packet + 28, payload, sizeof(payload)));
-        break;
-    }
+    tun_read(fd, packet, payload);
+    tun_queue(other, IFF_ATTACH_QUEUE);
+    tun_channels(control, 2);
+    tun_reply(fd, tx, packet, 1280);
+    // A second, distinct flow enters on the other queue. Both queues
+    // remain active when their respective replies are routed.
+    tun_queue(fd, IFF_DETACH_QUEUE);
+    addr.sin_port = htons(9001);
+    CHECK(sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
+    tun_read(other, packet, payload);
+    tun_queue(fd, IFF_ATTACH_QUEUE);
+    tun_reply(other, tx, packet, 1280);
+    CHECK(sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
+    tun_read(other, packet, payload);
+    CHECK(close(other) == 0);
+    tun_channels(control, 1);
+    CHECK(sendto(tx, payload, sizeof(payload), 0, (void *)&addr, sizeof(addr)) == sizeof(payload));
+    tun_read(fd, packet, payload);
+    tun_queue(fd, IFF_DETACH_QUEUE);
+    tun_channels(control, 0);
     CHECK(close(tx) == 0 && close(fd) == 0);
     CHECK(ioctl(control, SIOCGIFINDEX, &req) == -1 && errno == ENODEV);
 }

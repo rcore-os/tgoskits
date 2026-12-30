@@ -32,7 +32,7 @@ use crate::{
     pci::{Pci, PciIsr},
     protocol::MAX_STREAMS,
     queue::Queue,
-    transport::{InterruptSource, Irq, QueueIndex, Shared},
+    transport::{Irq, QueueIndex, Shared},
 };
 
 const PLAYBACK_GROUP: GroupId = GroupId(0);
@@ -88,7 +88,9 @@ impl<H: Hal + 'static, L: AudioLocks> VirtioSound<H, L> {
         map: impl FnMut(MmioAddr, usize) -> Result<Mmio, MapError>,
         now_ns: fn() -> u64,
     ) -> Result<Self, Error> {
-        let (pci, isr) = Pci::new(config, bdf, bars, map)?;
+        // SAFETY: This function requires ownership and valid BAR mappings
+        // until the device has stopped and its IRQ action has been removed.
+        let (pci, isr) = unsafe { Pci::new(config, bdf, bars, map) }?;
         let shared = Shared::<L>::new(pci);
         let pcm = Pcm::new(&shared, now_ns)?;
         let mut irq = Irq { isr, shared };

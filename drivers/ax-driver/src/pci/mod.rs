@@ -86,6 +86,12 @@ mod iommu_dma;
 pub mod ivshmem;
 /// PCI MSI and MSI-X target discovery and vector allocation leases.
 pub mod msi;
+#[cfg(any(feature = "intel-hda", feature = "virtio-snd", feature = "virtio-net"))]
+pub(crate) mod probe;
+#[cfg(feature = "virtio-net")]
+mod virtio_net;
+#[cfg(feature = "virtio-net")]
+pub(crate) use virtio_net::take_virtio_net_transport;
 #[cfg(feature = "arm-smmu-v3")]
 mod smmu;
 #[cfg(feature = "arm-smmu-v3")]
@@ -1564,10 +1570,18 @@ pub(crate) fn take_virtio_input_transport(
 }
 
 /// Keeps PCI interrupts masked until the consumer installs its action.
-#[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
+#[cfg(any(
+    feature = "virtio-input",
+    feature = "virtio-gpu-base",
+    feature = "virtio-net"
+))]
 pub(crate) struct VirtioPciIntxControl(EndpointConfigAccess);
 
-#[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
+#[cfg(any(
+    feature = "virtio-input",
+    feature = "virtio-gpu-base",
+    feature = "virtio-net"
+))]
 impl VirtioPciIntxControl {
     pub(crate) fn enable(&mut self) {
         self.0.update_command(|mut command| {
@@ -1584,7 +1598,11 @@ impl VirtioPciIntxControl {
     }
 }
 
-#[cfg(any(feature = "virtio-input", feature = "virtio-gpu-base"))]
+#[cfg(any(
+    feature = "virtio-input",
+    feature = "virtio-gpu-base",
+    feature = "virtio-net"
+))]
 impl Drop for VirtioPciIntxControl {
     fn drop(&mut self) {
         self.disable();

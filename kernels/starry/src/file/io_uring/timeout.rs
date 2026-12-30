@@ -7,19 +7,23 @@ use ax_task::time::{
     MonotonicDeadline,
     timer::{KernelTimerHandle, cancel_kernel_timer, register_kernel_timer},
 };
-use ax_time::monotonic_time_nanos;
 
 use super::{IoUringCqe, IoUringSqe};
 use crate::{
     Errno, StarryError, StarryResult,
     mm::VmPtr,
-    task::{UserTaskRef, WeakUserTaskRef},
+    task::{UserTaskRef, WeakUserTaskRef, future::WallClockWaiter},
+    time::{ClockDeadline, ClockSnapshot},
 };
 
 pub(super) const TIMEOUT: u8 = 11;
 pub(super) const TIMEOUT_REMOVE: u8 = 12;
 pub(super) const LINK_TIMEOUT: u8 = 15;
 const ABS: u32 = 1;
+const BOOTTIME: u32 = 4;
+const REALTIME: u32 = 8;
+const MULTISHOT: u32 = 64;
+const CLOCKS: u32 = BOOTTIME | REALTIME;
 const ETIME_SUCCESS: u32 = 32;
 const IMMEDIATE: u32 = 128;
 
@@ -28,7 +32,10 @@ pub(super) struct Timer {
     pub tag: u64,
     pub opcode: u8,
     pub remaining: Option<u32>,
-    deadline: u64,
+    realtime: bool,
+    deadline: ClockDeadline,
+    wall: Option<WallClockWaiter>,
+    repeat: Option<(Duration, u32)>,
     handle: KernelTimerHandle,
     waker: Waker,
 }
@@ -41,23 +48,37 @@ impl Timer {
             || s.splice_fd_in != 0
             || s.addr3 != 0
             || s.pad2 != 0
-            || s.rw_flags & !(ABS | ETIME_SUCCESS | IMMEDIATE) != 0
+            || s.rw_flags & !(ABS | ETIME_SUCCESS | IMMEDIATE | CLOCKS | MULTISHOT) != 0
+            || s.rw_flags & CLOCKS == CLOCKS
+            || s.rw_flags & (ABS | MULTISHOT) == ABS | MULTISHOT
             || (s.opcode == LINK_TIMEOUT && s.off != 0)
         {
             return Err(StarryError::InvalidInput);
         }
-        let deadline = Self::deadline(current, s.addr, s.rw_flags)?;
-        Self::arm(
-            current.downgrade(),
-            s.user_data,
-            s.opcode,
-            s.off as u32,
+        let duration = Self::duration(current, s.addr, s.rw_flags)?;
+        let repeat = (s.rw_flags & MULTISHOT != 0 && s.opcode == TIMEOUT)
+            .then_some((duration, s.off as u32));
+        let remaining = (repeat.is_none() && s.off as u32 != 0).then_some(s.off as u32);
+        let deadline = Self::deadline(duration, s.rw_flags);
+        let wall = deadline
+            .is_realtime()
+            .then(|| WallClockWaiter::with_waker(waker.clone()));
+        let handle = Self::arm(deadline, &waker)?;
+        Ok(Self {
+            owner: current.downgrade(),
+            tag: s.user_data,
+            opcode: s.opcode,
+            remaining,
             deadline,
+            realtime: s.rw_flags & REALTIME != 0,
+            wall,
+            repeat,
+            handle,
             waker,
-        )
+        })
     }
 
-    fn deadline(current: &UserTaskRef, arg: u64, flags: u32) -> StarryResult<u64> {
+    fn duration(current: &UserTaskRef, arg: u64, flags: u32) -> StarryResult<Duration> {
         let nanos = if flags & IMMEDIATE != 0 {
             if arg > i64::MAX as u64 {
                 return Err(StarryError::InvalidInput);
@@ -72,36 +93,35 @@ impl Timer {
                 .saturating_mul(1_000_000_000)
                 .saturating_add(ns as u64)
         };
-        Ok(if flags & ABS != 0 {
-            nanos
-        } else {
-            monotonic_time_nanos().saturating_add(nanos)
-        })
+        Ok(Duration::from_nanos(nanos))
     }
 
-    fn arm(
-        owner: WeakUserTaskRef,
-        tag: u64,
-        opcode: u8,
-        count: u32,
-        deadline: u64,
-        waker: Waker,
-    ) -> StarryResult<Self> {
+    fn deadline(duration: Duration, flags: u32) -> ClockDeadline {
+        // Relative realtime waits measure elapsed time. Starry has no
+        // suspend interval, so boottime shares the monotonic timebase.
+        if flags & ABS == 0 {
+            ClockDeadline::Monotonic(ax_time::monotonic_time().saturating_add(duration))
+        } else if flags & REALTIME != 0 {
+            ClockDeadline::Realtime(duration)
+        } else {
+            ClockDeadline::Monotonic(duration)
+        }
+    }
+
+    fn arm(deadline: ClockDeadline, waker: &Waker) -> StarryResult<KernelTimerHandle> {
         let notify = waker.clone();
-        let handle = register_kernel_timer(
-            MonotonicDeadline::from_duration(Duration::from_nanos(deadline)),
+        register_kernel_timer(
+            MonotonicDeadline::from_duration(deadline.resolve_monotonic(ClockSnapshot::capture())),
             Box::new(move |_| notify.wake()),
         )
-        .map_err(|_| StarryError::NoMemory)?;
-        Ok(Self {
-            owner,
-            tag,
-            opcode,
-            remaining: (count != 0).then_some(count),
-            deadline,
-            handle,
-            waker,
-        })
+        .map_err(|_| StarryError::NoMemory)
+    }
+
+    fn reset(&mut self, deadline: ClockDeadline) -> StarryResult<()> {
+        let handle = Self::arm(deadline, &self.waker)?;
+        let _ = cancel_kernel_timer(core::mem::replace(&mut self.handle, handle));
+        self.deadline = deadline;
+        Ok(())
     }
 
     pub fn update<'a>(
@@ -117,7 +137,8 @@ impl Timer {
             || s.splice_fd_in != 0
             || s.addr3 != 0
             || s.pad2 != 0
-            || s.rw_flags & !(UPDATE | UPDATE_LINK | ABS | IMMEDIATE) != 0
+            || s.rw_flags & !(UPDATE | UPDATE_LINK | ABS | IMMEDIATE | CLOCKS) != 0
+            || s.rw_flags & CLOCKS == CLOCKS
         {
             return Err(StarryError::InvalidInput);
         }
@@ -126,26 +147,46 @@ impl Timer {
         } else {
             TIMEOUT
         };
-        let deadline = Self::deadline(current, s.off, s.rw_flags)?;
+        let duration = Self::duration(current, s.off, s.rw_flags)?;
         let mut timers = timers;
         let old = timers
             .find(|t| t.tag == s.addr && t.opcode == opcode)
             .ok_or(Errno::ENOENT)?;
-        // Arm the replacement before releasing the previous registration.
-        // A late callback only requests a recheck under the ring lock.
-        *old = Self::arm(
-            old.owner,
-            old.tag,
-            old.opcode,
-            0,
-            deadline,
-            old.waker.clone(),
-        )?;
+        if old.repeat.is_some() && s.rw_flags & ABS != 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        let flags = (s.rw_flags & ABS) | if old.realtime { REALTIME } else { 0 };
+        let deadline = Self::deadline(duration, flags);
+        let wall = deadline
+            .is_realtime()
+            .then(|| WallClockWaiter::with_waker(old.waker.clone()));
+        old.reset(deadline)?;
+        old.wall = wall;
+        old.remaining = None;
+        if let Some((interval, _)) = &mut old.repeat {
+            *interval = duration;
+        }
         Ok(())
     }
 
-    pub fn expired(&self) -> bool {
-        monotonic_time_nanos() >= self.deadline
+    pub fn expiry(&mut self, room: bool) -> Option<IoUringCqe> {
+        let changed = self.wall.as_mut().is_some_and(WallClockWaiter::refresh);
+        if self.deadline.lag().is_none() {
+            if changed && self.reset(self.deadline).is_err() {
+                return Some(self.completion(Errno::ENOMEM));
+            }
+            return None;
+        }
+        let mut cqe = self.completion(Errno::ETIME);
+        if room
+            && let Some((interval, count)) = self.repeat
+            && count != 1
+            && self.reset(Self::deadline(interval, 0)).is_ok()
+        {
+            self.repeat = Some((interval, count.saturating_sub(1)));
+            cqe.flags = super::network::MORE;
+        }
+        Some(cqe)
     }
 
     pub fn completion(&self, err: Errno) -> IoUringCqe {

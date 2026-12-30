@@ -6,7 +6,7 @@
 //! publishes protocol work with [`crate::request_poll`], and the router polls
 //! the device directly.
 
-use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc};
+use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use ax_sync::RawSpinLock;
@@ -32,13 +32,14 @@ const ETH_HLEN: usize = 14;
 struct TunQueue(RawSpinLock<VecDeque<Box<[u8]>>>);
 
 impl TunQueue {
-    const fn new() -> Self {
-        Self(RawSpinLock::new(VecDeque::new()))
+    fn new() -> Self {
+        Self(RawSpinLock::new_initialized(VecDeque::with_capacity(
+            TUN_QUEUE_LEN,
+        )))
     }
 
     /// Appends a frame, or returns `false` when the queue is full.
-    fn push_back(&self, frame: &[u8]) -> bool {
-        let frame = Box::from(frame);
+    fn push_back(&self, frame: Box<[u8]>) -> bool {
         let mut queue = self.0.lock_irqsave();
         if queue.len() >= TUN_QUEUE_LEN {
             return false;
@@ -60,15 +61,108 @@ impl TunQueue {
     }
 }
 
-/// Owner of the interface's single queue.
-///
-/// `Dying` is terminal, so a `TUNSETIFF` racing the last close cannot attach a
-/// device that is about to be unregistered.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AttachState {
-    Free,
-    Attached,
-    Dying,
+const MAX_QUEUES: usize = 256;
+const FLOW_SLOTS: usize = 1024;
+
+/// One open file description owns a separate read queue and wait set.
+/// A disabled endpoint stays alive and can be attached again.
+pub struct TunEndpoint {
+    tx: TunQueue,
+    readers: Arc<PollSet>,
+    enabled: AtomicBool,
+    features: u16,
+}
+
+impl TunEndpoint {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Device framing selected when the first queue was opened.
+    pub fn features(&self) -> u16 {
+        self.features
+    }
+
+    pub fn pop_tx(&self) -> Option<Box<[u8]>> {
+        self.tx.pop_front()
+    }
+
+    pub fn has_tx(&self) -> bool {
+        !self.tx.is_empty()
+    }
+
+    pub fn readers(&self) -> &PollSet {
+        &self.readers
+    }
+}
+
+struct AttachState {
+    // The active prefix is the routing table. Disabled files occupy the
+    // suffix and still count towards both the limit and last-close check.
+    files: Vec<Arc<TunEndpoint>>,
+    active: usize,
+    multi: Option<bool>,
+    dying: bool,
+    flows: Vec<Option<(u32, usize)>>,
+}
+
+impl AttachState {
+    fn disable(&mut self, index: usize) {
+        self.active -= 1;
+        self.files.swap(index, self.active);
+        let queue = &self.files[self.active];
+        queue.enabled.store(false, Ordering::Release);
+        queue.tx.clear();
+        for slot in &mut self.flows {
+            if let Some((_, target)) = slot {
+                if *target == index {
+                    *slot = None;
+                } else if *target == self.active {
+                    *target = index;
+                }
+            }
+        }
+    }
+}
+
+/// Symmetric IPv4/IPv6 flow key. A reply swaps both addresses and ports.
+/// Fragments share one key regardless of transport header availability.
+fn flow_key(packet: &[u8]) -> Option<u32> {
+    let (src, dst, protocol, offset, fragment) = match packet.first()? >> 4 {
+        4 if packet.len() >= 20 => (
+            &packet[12..16],
+            &packet[16..20],
+            packet[9],
+            usize::from(packet[0] & 15) * 4,
+            packet[6] & 0x3f != 0 || packet[7] != 0,
+        ),
+        6 if packet.len() >= 40 => (
+            &packet[8..24],
+            &packet[24..40],
+            packet[6],
+            40,
+            packet[6] == 44,
+        ),
+        _ => return None,
+    };
+    let (a, b) = if !fragment && matches!(protocol, 6 | 17) {
+        let ports = packet.get(offset..offset + 4)?;
+        (&ports[..2], &ports[2..])
+    } else {
+        (&[][..], &[][..])
+    };
+    let mut endpoints = [(src, a), (dst, b)];
+    endpoints.sort_unstable();
+    Some(
+        endpoints
+            .into_iter()
+            .flat_map(|(addr, port)| addr.iter().chain(port))
+            .fold(u32::from(protocol), |hash, &byte| {
+                hash.rotate_left(5)
+                    .wrapping_add(u32::from(byte))
+                    .wrapping_mul(0x9e3779b1)
+            }),
+    )
 }
 
 /// State shared by the router-side device and the `/dev/net/tun` file.
@@ -76,9 +170,6 @@ pub struct TunShared {
     name: String,
     /// Frames written by userspace, drained by the protocol executor.
     rx: TunQueue,
-    /// Frames the stack routed to the interface, drained by `read(2)`.
-    tx: TunQueue,
-    readers: Arc<PollSet>,
     attach: RawSpinLock<AttachState>,
     /// Device-level `IFF_PERSIST`, shared by every file that attaches.
     persist: AtomicBool,
@@ -95,9 +186,13 @@ impl TunShared {
         Arc::new(Self {
             name,
             rx: TunQueue::new(),
-            tx: TunQueue::new(),
-            readers: Arc::new(PollSet::new()),
-            attach: RawSpinLock::new_initialized(AttachState::Free),
+            attach: RawSpinLock::new_initialized(AttachState {
+                files: Vec::with_capacity(MAX_QUEUES),
+                active: 0,
+                multi: None,
+                dying: false,
+                flows: vec![None; FLOW_SLOTS],
+            }),
             persist: AtomicBool::new(false),
             up: AtomicBool::new(false),
             frame_limit: AtomicUsize::new(STANDARD_MTU + header_len),
@@ -118,42 +213,102 @@ impl TunShared {
         &self.name
     }
 
-    /// Claims the single queue, as Linux `tun_attach` does for a device without
-    /// `IFF_MULTI_QUEUE`.
-    pub fn try_attach(&self) -> bool {
+    /// Whether an existing device accepts the requested queue mode.
+    pub fn supports_mode(&self, multi: bool) -> bool {
+        self.attach
+            .lock_irqsave()
+            .multi
+            .is_none_or(|mode| mode == multi)
+    }
+
+    /// The first file selects the queue mode for the lifetime of the device.
+    pub fn open_queue(&self, multi: bool, features: u16) -> Option<Arc<TunEndpoint>> {
+        let mut endpoint = Arc::new(TunEndpoint {
+            tx: TunQueue::new(),
+            readers: Arc::new(PollSet::new()),
+            enabled: AtomicBool::new(true),
+            features,
+        });
         let mut state = self.attach.lock_irqsave();
-        let free = *state == AttachState::Free;
-        if free {
-            *state = AttachState::Attached;
-        }
-        free
-    }
-
-    /// Releases the queue unless the device is dying. Frames nobody read are
-    /// dropped, as `__tun_detach` purges the read queue.
-    pub fn detach(&self) {
+        if state.dying
+            || state.multi.is_some_and(|mode| mode != multi)
+            || state.files.len() >= if multi { MAX_QUEUES } else { 1 }
         {
-            let mut state = self.attach.lock_irqsave();
-            if *state == AttachState::Attached {
-                *state = AttachState::Free;
-            }
+            return None;
         }
-        self.tx.clear();
+        if let Some(first) = state.files.first() {
+            Arc::get_mut(&mut endpoint)?.features = first.features;
+        }
+        state.multi = Some(multi);
+        let index = state.active;
+        state.files.insert(index, endpoint.clone());
+        state.active += 1;
+        Some(endpoint)
     }
 
-    /// Makes every later [`try_attach`](Self::try_attach) fail.
-    pub fn mark_dying(&self) {
-        *self.attach.lock_irqsave() = AttachState::Dying;
+    /// Disable purges only this endpoint. Re-enabling appends it to the
+    /// active prefix without allocating another slot.
+    pub fn set_queue_enabled(&self, endpoint: &Arc<TunEndpoint>, enable: bool) -> bool {
+        let mut state = self.attach.lock_irqsave();
+        if state.multi != Some(true) || state.dying {
+            return false;
+        }
+        let Some(index) = state
+            .files
+            .iter()
+            .position(|file| Arc::ptr_eq(file, endpoint))
+        else {
+            return false;
+        };
+        if enable == (index < state.active) {
+            return false;
+        }
+        if enable {
+            let next = state.active;
+            state.files.swap(next, index);
+            state.active += 1;
+            endpoint.enabled.store(true, Ordering::Release);
+        } else {
+            state.disable(index);
+        }
+        true
     }
 
-    /// Returns whether a TUN file currently owns this interface's queue.
+    /// Returns true only to the owner responsible for unregistering the device.
+    pub fn close_queue(&self, endpoint: &Arc<TunEndpoint>) -> bool {
+        let mut state = self.attach.lock_irqsave();
+        let Some(mut index) = state
+            .files
+            .iter()
+            .position(|file| Arc::ptr_eq(file, endpoint))
+        else {
+            return false;
+        };
+        if index < state.active {
+            state.disable(index);
+            index = state.active;
+        }
+        state.files.swap_remove(index);
+        state.dying = state.files.is_empty() && !self.is_persistent();
+        state.dying
+    }
+
+    /// Snapshot of maximum and currently active combined channels.
+    pub fn channels(&self) -> (u32, u32) {
+        let state = self.attach.lock_irqsave();
+        (
+            if state.multi == Some(true) {
+                MAX_QUEUES as u32
+            } else {
+                1
+            },
+            state.active as u32,
+        )
+    }
+
+    /// Carrier remains present while a disabled file still owns the device.
     pub fn is_attached(&self) -> bool {
-        *self.attach.lock_irqsave() == AttachState::Attached
-    }
-
-    /// Returns whether the interface has entered the terminal dying state.
-    pub fn is_dying(&self) -> bool {
-        *self.attach.lock_irqsave() == AttachState::Dying
+        !self.attach.lock_irqsave().files.is_empty()
     }
 
     /// Returns whether the interface remains registered after its last close
@@ -178,7 +333,17 @@ impl TunShared {
             // Like Linux tun_device_event() calling sk_write_space() on
             // NETDEV_UP: a writer blocked on a down device wakes when it comes
             // up. Writers share the readers' poll set.
-            crate::defer_poll_wake(self.readers.clone(), IoEvents::OUT);
+            let mut readers = Vec::with_capacity(MAX_QUEUES);
+            readers.extend(
+                self.attach
+                    .lock_irqsave()
+                    .files
+                    .iter()
+                    .map(|file| file.readers.clone()),
+            );
+            for waiter in readers {
+                crate::defer_poll_wake(waiter, IoEvents::OUT);
+            }
         }
     }
 
@@ -187,48 +352,58 @@ impl TunShared {
             .store(mtu + self.header_len, Ordering::Release);
     }
 
-    /// Injects a frame written by userspace. Linux `tun_get_user` does not check
-    /// the MTU on this path; a frame the protocol buffers cannot hold, or one
-    /// arriving with the backlog full, is dropped without failing the write.
-    pub fn push_rx(&self, frame: &[u8]) {
-        if frame.len() <= STANDARD_MTU + self.header_len && self.rx.push_back(frame) {
+    /// Userspace writes share protocol ingress. Remember the incoming
+    /// endpoint so the reverse flow can be routed back to the same file.
+    pub fn push_rx(&self, endpoint: &Arc<TunEndpoint>, frame: &[u8]) {
+        if frame.len() > STANDARD_MTU + self.header_len {
+            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if let Some(hash) = flow_key(&frame[self.header_len.min(frame.len())..]) {
+            let mut state = self.attach.lock_irqsave();
+            if state.active > 1
+                && let Some(index) = state.files[..state.active]
+                    .iter()
+                    .position(|file| Arc::ptr_eq(file, endpoint))
+            {
+                state.flows[hash as usize % FLOW_SLOTS] = Some((hash, index));
+            }
+        }
+        if self.rx.push_back(Box::from(frame)) {
             crate::request_poll();
         } else {
             self.rx_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Takes the next frame routed to the interface.
-    pub fn pop_tx(&self) -> Option<Box<[u8]>> {
-        self.tx.pop_front()
-    }
-
-    /// Returns whether at least one routed frame is queued for `read(2)`.
-    pub fn has_tx(&self) -> bool {
-        !self.tx.is_empty()
-    }
-
-    /// Readers blocked on routed frames.
-    pub fn readers(&self) -> &PollSet {
-        &self.readers
-    }
-
-    /// Queues a routed frame for `read(2)` and wakes its readers.
+    /// Serialize selection and publication with detach so a purged queue
+    /// can never receive a late frame from its previous attachment.
     fn push_tx(&self, frame: &[u8]) -> bool {
-        let queued = self.enqueue_tx(frame);
-        if queued {
-            crate::defer_poll_wake(self.readers.clone(), IoEvents::IN);
-        }
-        queued
-    }
-
-    /// Like `tun_net_xmit`, a frame above the MTU or a full queue drops the
-    /// frame instead of stalling egress.
-    fn enqueue_tx(&self, frame: &[u8]) -> bool {
-        if frame.len() > self.frame_limit.load(Ordering::Acquire) || !self.tx.push_back(frame) {
+        if frame.len() > self.frame_limit.load(Ordering::Acquire) {
             self.tx_dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        let hash = frame.get(self.header_len..).and_then(flow_key).unwrap_or(0);
+        let frame = Box::from(frame);
+        let readers = {
+            let state = self.attach.lock_irqsave();
+            let index = state.flows[hash as usize % FLOW_SLOTS]
+                .filter(|&(key, _)| key == hash)
+                .map_or_else(
+                    || ((u64::from(hash) * state.active as u64) >> 32) as usize,
+                    |(_, index)| index,
+                );
+            let Some(endpoint) = state.files[..state.active].get(index) else {
+                self.tx_dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            if !endpoint.tx.push_back(frame) {
+                self.tx_dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            endpoint.readers.clone()
+        };
+        crate::defer_poll_wake(readers, IoEvents::IN);
         true
     }
 }

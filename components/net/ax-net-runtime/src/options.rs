@@ -276,6 +276,8 @@ define_options! {
     ReceiveBuffer(usize),
     /// Enables transport keepalive probes on connected sockets (`SO_KEEPALIVE`).
     KeepAlive(bool),
+    /// Enables linger at final close and sets its duration in seconds (SO_LINGER).
+    Linger([i32; 2]),
     /// Sets the timeout applied while waiting for send progress (`SO_SNDTIMEO`).
     SendTimeout(Duration),
     /// Sets the timeout applied while waiting for receive data (`SO_RCVTIMEO`).

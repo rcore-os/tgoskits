@@ -201,11 +201,16 @@ fn pipe_access(flags: u32) -> StarryResult<PipeAccess> {
 #[cfg(all(test, not(axtest)))]
 mod tests {
     use super::allocate_fifo_channel;
-    use crate::{Errno, file::pipe::RING_BUFFER_INIT_SIZE, host_alloc::with_allocation_failure};
+    use crate::{
+        Errno,
+        file::pipe::{PIPE_BUF, PipeBuffer, RING_BUFFER_INIT_SIZE},
+        host_alloc::with_allocation_failure,
+    };
 
     #[test]
     fn fifo_reports_enomem_on_ring_allocation_failure() {
-        let layout = core::alloc::Layout::array::<u8>(RING_BUFFER_INIT_SIZE).unwrap();
+        let layout =
+            core::alloc::Layout::array::<PipeBuffer>(RING_BUFFER_INIT_SIZE / PIPE_BUF).unwrap();
         let (result, rejected, balance) = with_allocation_failure(layout, allocate_fifo_channel);
         assert!(
             rejected,

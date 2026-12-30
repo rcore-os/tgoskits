@@ -21,6 +21,11 @@ use ax_net::{Config, SocketId, Stack};
 
 use super::*;
 
+mod loopback;
+pub(super) mod worker;
+
+pub(crate) use loopback::ReadyBatch;
+
 type FrameHandler = dyn Fn(InterfaceId, &[u8]) + Send + Sync;
 
 /// A subscription remains active until its last handle is dropped.
@@ -38,8 +43,6 @@ impl Taps {
     }
 }
 
-static SPACES: LazyLock<Mutex<Vec<Weak<NetworkNamespace>>>> =
-    LazyLock::new(|| Mutex::new_initialized(Vec::new()));
 static WORKERS: OnceLock<Vec<ProtocolPollRuntime>> = OnceLock::new();
 static HANDLES: Mutex<Vec<ax_task::thread::ThreadHandle>> = Mutex::new(Vec::new());
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -47,25 +50,32 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct Interest {
     pub poll: Arc<PollSet>,
     pub version: AtomicU64,
+    pub closing: OnceLock<Box<ax_task::sync::WaitQueue>>,
 }
 impl Interest {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             poll: Arc::new(PollSet::new()),
             version: AtomicU64::new(0),
+            closing: OnceLock::new(),
         })
     }
     pub fn publish(&self, events: IoEvents) {
         self.version.fetch_add(1, Ordering::Release);
+        if let Some(waiters) = self.closing.get() {
+            waiters.notify_all();
+        }
         if !events.is_empty() {
-            defer_poll_wake(self.poll.clone(), events)
+            // SAFETY: drive collected the events in task context and released
+            // the engine before publishing the sequence or invoking wakers.
+            unsafe { self.poll.wake(events) };
         }
     }
 }
-#[derive(Clone, Copy)]
 enum Delivery {
     Normal,
     Broadcast,
+    Fanout(Arc<ax_net::UdpFanout>),
     RawOnly,
 }
 
@@ -89,6 +99,10 @@ pub(crate) struct Engine {
     // Account loopback on the producing worker without touching the device service.
     local_bytes: u64,
     local_packets: u64,
+    // A worker may need to release the engine to take a UDP bind bucket.
+    // Later senders must not pass packets waiting for this routing step.
+    routing_local: bool,
+    tx_drops: BTreeMap<InterfaceId, u64>,
     // Connect is the only owned operation submitted by this runtime.
     // Drain completed opens even if a nonblocking caller only uses epoll.
     // Each live socket retains at most one result, consumed by status or close.
@@ -104,7 +118,6 @@ pub(crate) struct UdpRoute {
     pub opts: ax_net::Options,
     pub shard: usize,
     pub id: SocketId,
-    pub closed: bool,
 }
 
 impl UdpRoute {
@@ -122,8 +135,7 @@ impl UdpRoute {
     }
 
     fn rank(&self, local: SocketAddr, peer: SocketAddr) -> Option<(bool, bool)> {
-        if self.closed
-            || self.peer.is_some_and(|p| p != peer)
+        if self.peer.is_some_and(|p| p != peer)
             || (self.local.is_ipv6() != local.is_ipv6()
                 && !(self.local.is_ipv6() && !self.opts.v6_only))
             || (!self.local.ip().is_unspecified() && self.local.ip() != local.ip())
@@ -137,7 +149,11 @@ impl UdpRoute {
 /// A network namespace is kept alive by each of its open sockets.
 pub struct NetworkNamespace {
     pub(crate) control: Arc<NetControl>,
-    pub(crate) service: Mutex<Service>,
+    // The boot slot table is immutable. Later TUN/TAP slots all belong
+    // to worker zero, which serializes dynamic link registration.
+    owners: Vec<usize>,
+    ports: Vec<worker::Port>,
+    mtu_writer: Mutex<()>,
     pub(crate) shards: Vec<Mutex<Engine>>,
     fragments: Mutex<Stack>,
     ephemeral: AtomicU16,
@@ -162,11 +178,20 @@ fn stack(random: &mut ChaCha20Rng) -> Stack {
     s.advance(service::now(), 0);
     s
 }
-fn spaces() -> Vec<Arc<NetworkNamespace>> {
-    let mut spaces = SPACES.lock();
-    spaces.retain(|w| w.strong_count() > 0);
-    spaces.iter().filter_map(Weak::upgrade).collect()
+impl Drop for NetworkNamespace {
+    fn drop(&mut self) {
+        // Workers retain only Weak references. Wake idle owners to retire
+        // their private device state even when there are no timers left.
+        for index in 0..self.ports.len() {
+            schedule(index);
+        }
+    }
 }
+
+pub(crate) fn physical_owner(order: usize) -> usize {
+    order % (1 + WORKERS.get().map_or(0, Vec::len))
+}
+
 pub(super) fn prepare_workers(owner: usize) {
     let cpus: Vec<_> = ax_task::sched::active_cpu_set()
         .expect("network CPU topology")
@@ -179,6 +204,7 @@ pub(super) fn prepare_workers(owner: usize) {
             .map(|_| ProtocolPollRuntime::new())
             .collect()
     });
+    worker::prepare(workers.len() + 1);
     for (i, cpu) in cpus.into_iter().enumerate() {
         let mut set = ax_task::sched::CpuSet::empty(ax_percpu::cpu_num());
         assert!(set.insert(ax_task::sched::CpuId::new(cpu as u32)));
@@ -187,33 +213,7 @@ pub(super) fn prepare_workers(owner: usize) {
             .affinity(set)
             .spawn(move || {
                 assert_eq!(ax_percpu::this_cpu_id(), cpu);
-                let mut budget = ProtocolPollBudget::new(ax_time::monotonic_time_nanos());
-                loop {
-                    let generation = worker.requested_generation();
-                    let mut next = None;
-                    for ns in spaces() {
-                        if let Some(deadline) = ns.drive(i + 1) {
-                            next = Some(next.map_or(deadline, |t: u64| t.min(deadline)));
-                        }
-                    }
-                    worker.complete(generation);
-                    if worker.stopped() {
-                        break;
-                    }
-                    if budget.consume(ax_time::monotonic_time_nanos()).is_some() {
-                        yield_network_thread();
-                        budget.reset(ax_time::monotonic_time_nanos());
-                    }
-                    if worker.finish_cycle(|| false) {
-                        continue;
-                    }
-                    if let Some(t) = next {
-                        worker
-                            .wait_timeout(Duration::from_millis(t.saturating_sub(service::now())));
-                    } else {
-                        worker.wait();
-                    }
-                }
+                worker::run(i + 1, worker);
             })
             .expect("pin network flow worker");
         HANDLES.lock().push(thread);
@@ -238,30 +238,6 @@ pub(crate) fn schedule(shard: usize) {
         WORKERS.get().expect("network worker")[shard - 1].request();
     }
 }
-pub(super) fn poll_devices() -> bool {
-    let mut more = false;
-    for ns in spaces() {
-        more |= ns
-            .service
-            .lock()
-            .poll(|id, bytes| ns.receive(id, Cow::Borrowed(bytes)));
-        ns.fragments.lock().advance(service::now(), 0);
-        ns.drive(0);
-    }
-    more
-}
-pub(super) fn deadline() -> Option<u64> {
-    spaces()
-        .into_iter()
-        .filter_map(|ns| {
-            let device = ns.service.lock().deadline();
-            let fragments = ns.fragments.lock().next_deadline();
-            let flow = ns.shards[0].lock().stack.next_deadline();
-            device.into_iter().chain(flow).chain(fragments).min()
-        })
-        .min()
-}
-
 fn endpoints(p: &[u8]) -> Option<(IpAddr, IpAddr, usize, u8, bool)> {
     match p.first()? >> 4 {
         4 => {
@@ -326,6 +302,8 @@ impl NetworkNamespace {
                     stack: stack(&mut random),
                     local_bytes: 0,
                     local_packets: 0,
+                    routing_local: false,
+                    tx_drops: BTreeMap::new(),
                     interests: BTreeMap::new(),
                     connects: BTreeMap::new(),
                 })
@@ -334,7 +312,11 @@ impl NetworkNamespace {
         let taps = service.router.taps.clone();
         let ns = Arc::new(Self {
             control,
-            service: Mutex::new_initialized(service),
+            owners: (0..service.router.slot_count())
+                .map(|slot| physical_owner(slot.saturating_sub(1)))
+                .collect(),
+            ports: (0..count).map(worker::Port::new).collect(),
+            mtu_writer: Mutex::new_initialized(()),
             shards,
             fragments: Mutex::new_initialized(stack(&mut random)),
             raw_listeners: [const { AtomicUsize::new(0) }; 256],
@@ -348,9 +330,37 @@ impl NetworkNamespace {
                 .collect(),
             taps,
         });
-        SPACES.lock().push(Arc::downgrade(&ns));
+        worker::register(&ns, service);
         ns
     }
+
+    fn device_owner(&self, dev: usize) -> usize {
+        self.owners.get(dev).copied().unwrap_or(0)
+    }
+
+    pub(super) fn configure<R: Send + 'static>(
+        &self,
+        id: InterfaceId,
+        operation: impl FnOnce(&mut Service) -> NetResult<R> + Send + 'static,
+    ) -> NetResult<R> {
+        // At boot, public ids start at one and slots start at zero.
+        // Dynamic links use the virtual link owner even after deletion.
+        let index = self.device_owner((id.get() as usize).saturating_sub(1));
+        self.ports[index].submit(operation)
+    }
+
+    fn collect_devices<T: Send + 'static>(&self, operation: fn(&Service) -> Vec<T>) -> Vec<T> {
+        let mut entries = Vec::new();
+        for (index, port) in self.ports.iter().enumerate() {
+            if self.owners.contains(&index)
+                && let Ok(batch) = port.submit(move |service| Ok(operation(service)))
+            {
+                entries.extend(batch);
+            }
+        }
+        entries
+    }
+
     /// Registers an ingress observer. Its callback must not reenter the device.
     pub fn subscribe_frames(&self, callback: Arc<FrameHandler>) -> FrameSubscription {
         let handle = FrameSubscription(callback);
@@ -364,9 +374,8 @@ impl NetworkNamespace {
         if frame.len() < 14 {
             return Err(NetError::InvalidInput);
         }
-        let ret = self.service.lock().router.send_frame(id, frame);
-        request_poll();
-        ret
+        let frame = frame.to_vec();
+        self.configure(id, move |service| service.router.send_frame(id, &frame))
     }
     pub(crate) fn port(&self) -> u16 {
         49152 + (self.ephemeral.fetch_add(1, Ordering::Relaxed) & 16383)
@@ -414,14 +423,21 @@ impl NetworkNamespace {
     fn receive(&self, id: InterfaceId, packet: Cow<'_, [u8]>) {
         let p = packet.as_ref();
         let Some((src, dst, offset, proto, fragment)) = endpoints(p) else {
+            if p.first().is_some_and(|v| v >> 4 == 4) {
+                self.fragments.lock().record_ipv4_rejection(true);
+            }
             return;
         };
         let broadcast = self.control.is_input_broadcast(id, dst);
         if !broadcast && !dst.is_multicast() && !self.control.owns(dst) {
+            if dst.is_ipv4() {
+                self.fragments.lock().record_ipv4_rejection(false);
+            }
             return;
         }
         if fragment {
             let packet = self.fragments.lock().reassemble(p, id.get());
+            schedule(0);
             if let Ok(Some(packet)) = packet {
                 self.receive(id, Cow::Owned(packet));
             }
@@ -449,24 +465,28 @@ impl NetworkNamespace {
                     // Every member receives one copy. Only shard zero has raw sockets.
                     let bucket = self.udp_bucket(local.port()).lock();
                     let routes = bucket.get(&local.port()).map_or(&[][..], Vec::as_slice);
-                    let delivery = if broadcast {
-                        Delivery::Broadcast
-                    } else {
-                        Delivery::Normal
-                    };
-                    let unmatched = !routes.iter().any(|r| r.rank(local, peer).is_some());
-                    for owner in 0..self.shards.len() {
-                        if (owner == 0 && unmatched)
-                            || routes
+                    let mut owners: Vec<_> = (0..self.shards.len())
+                        .filter(|&owner| {
+                            routes
                                 .iter()
                                 .any(|r| r.shard == owner && r.rank(local, peer).is_some())
-                        {
-                            self.enqueue(owner, id, Cow::Borrowed(p), delivery);
-                        } else if owner == 0 && self.raw_listeners[17].load(Ordering::Acquire) != 0
-                        {
-                            // A raw observer must not count as a second UDP receiver.
-                            self.enqueue(0, id, Cow::Borrowed(p), Delivery::RawOnly);
-                        }
+                        })
+                        .collect();
+                    drop(bucket);
+                    if owners.is_empty() {
+                        owners.push(0);
+                    } else if owners[0] != 0 && self.raw_listeners[17].load(Ordering::Acquire) != 0
+                    {
+                        self.enqueue(0, id, Cow::Borrowed(p), Delivery::RawOnly);
+                    }
+                    let fanout = Arc::new(ax_net::UdpFanout::new(owners.len()));
+                    for owner in owners {
+                        self.enqueue(
+                            owner,
+                            id,
+                            Cow::Borrowed(p),
+                            Delivery::Fanout(fanout.clone()),
+                        );
                     }
                     return;
                 }
@@ -500,6 +520,15 @@ impl NetworkNamespace {
         if queue.packets.len() >= INGRESS_LIMIT {
             let count = queue.drops.entry(id).or_default();
             *count = count.saturating_add(1);
+            drop(queue);
+            match delivery {
+                Delivery::Fanout(fanout) => fanout.skip(),
+                Delivery::RawOnly => {}
+                _ if p.first().is_some_and(|v| v >> 4 == 4) => {
+                    self.fragments.lock().record_ipv4_discard();
+                }
+                _ => {}
+            }
             return;
         }
         queue.packets.push_back(Input {
@@ -512,24 +541,26 @@ impl NetworkNamespace {
     }
     fn drive(&self, index: usize) -> Option<u64> {
         let now = service::now();
+        // Claim the engine before removing packets from the input FIFO.
+        // An inline sender can never overtake a batch between dequeue and input.
+        let mut e = self.shards[index].lock();
         let mut queue = self.ingress[index].lock();
         let count = queue.packets.len().min(POLL_BATCH);
         let batch: Vec<_> = queue.packets.drain(..count).collect();
         let pending = !queue.packets.is_empty();
         drop(queue);
-        let mut e = self.shards[index].lock();
         e.stack.advance(now, POLL_BATCH);
         // Preserve order across interfaces and raw/broadcast delivery boundaries.
         for run in batch.chunk_by(|a, b| {
             a.id == b.id
                 && matches!(
-                    (a.delivery, b.delivery),
+                    (&a.delivery, &b.delivery),
                     (Delivery::Normal, Delivery::Normal)
                 )
         }) {
             let first = &run[0];
             let interface = first.id.get();
-            match first.delivery {
+            match &first.delivery {
                 Delivery::Normal => {
                     let mut views = [&[][..]; POLL_BATCH];
                     for (slot, input) in views.iter_mut().zip(run) {
@@ -540,6 +571,9 @@ impl NetworkNamespace {
                 Delivery::Broadcast => {
                     let _ = e.stack.ingress_broadcast(interface, &first.packet);
                 }
+                Delivery::Fanout(fanout) => {
+                    let _ = e.stack.ingress_fanout(interface, &first.packet, fanout);
+                }
                 Delivery::RawOnly => {
                     let _ = e.stack.ingress_raw(interface, &first.packet);
                 }
@@ -548,7 +582,6 @@ impl NetworkNamespace {
         // Direct delivery can itself generate ACKs or resets. Charge each
         // emitted packet, including those replies, against the same budget.
         let mut local = Vec::new();
-        let mut outbound = Vec::new();
         let mut emitted = 0;
         while emitted < POLL_BATCH {
             let Some(packet) = e.stack.pop_packet() else {
@@ -559,11 +592,22 @@ impl NetworkNamespace {
                 continue;
             };
             if !self.control.owns(dst) {
-                outbound.push((src, dst, packet));
+                let route = self
+                    .control
+                    .routes
+                    .read()
+                    .select_route_for_source(&dst, &src);
+                if let Some(route) = route {
+                    let port = &self.ports[self.device_owner(route.dev)];
+                    if !port.transmit(route.dev, route.next_hop, packet) {
+                        *e.tx_drops.entry(route.interface_id).or_default() += 1;
+                    }
+                } else if dst.is_ipv4() {
+                    e.stack.record_ipv4_no_route();
+                }
                 continue;
             }
-            e.local_bytes = e.local_bytes.saturating_add(packet.len() as u64);
-            e.local_packets = e.local_packets.saturating_add(1);
+            e.count_local(packet.len());
             // UDP needs its bind bucket, which precedes the shard lock. Raw
             // observers and fragments must also pass through normal fan-out.
             if proto == 6
@@ -590,12 +634,10 @@ impl NetworkNamespace {
                 .map_err(|(_, error)| error);
             e.connects.insert(token, result);
         }
-        let mut wakes = Vec::new();
-        while let Some(id) = e.stack.pop_event() {
-            if let Some(w) = e.interests.get(&id).and_then(Weak::upgrade) {
-                wakes.push((w, crate::inet::events(e.stack.readiness(id))));
-            }
-        }
+        let mut wakes = ReadyBatch::default();
+        wakes.collect(&mut e, usize::MAX);
+        let routing = !local.is_empty();
+        e.routing_local = routing;
         let next = e.stack.next_deadline();
         let more = pending || emitted == POLL_BATCH;
         drop(e);
@@ -605,28 +647,10 @@ impl NetworkNamespace {
         for packet in local {
             self.receive(InterfaceId::LOOPBACK, Cow::Owned(packet));
         }
-        if !outbound.is_empty() {
-            let mut svc = self.service.lock();
-            for (src, dst, packet) in outbound {
-                if let Some(route) = self
-                    .control
-                    .routes
-                    .read()
-                    .select_route_for_source(&dst, &src)
-                {
-                    svc.router
-                        .enqueue_on_device(route.dev, route.next_hop, packet);
-                }
-            }
-            svc.router.flush(now);
-            drop(svc);
-            if index != 0 {
-                request_poll();
-            }
+        if routing {
+            self.shards[index].lock().routing_local = false;
         }
-        for (w, events) in wakes {
-            w.publish(events)
-        }
+        wakes.publish();
         next
     }
 }
@@ -634,7 +658,7 @@ impl NetworkNamespace {
 impl NetworkNamespace {
     /// Sum transport counters, sampling one engine at a time.
     pub fn snmp_stats(&self) -> ax_net::SnmpStats {
-        let mut stats = ax_net::SnmpStats::default();
+        let mut stats = self.fragments.lock().snmp_stats();
         for shard in &self.shards {
             stats += shard.lock().stack.snmp_stats();
         }
@@ -643,21 +667,24 @@ impl NetworkNamespace {
 
     /// Returns ARP/neighbor entries collected from all devices.
     pub fn arp_entries(&self) -> Vec<ArpEntry> {
-        self.service.lock().arp_entries()
+        self.collect_devices(Service::arp_entries)
     }
     /// Returns per-interface RX/TX byte and packet counters for `/proc/net/dev`.
     pub fn net_dev_stats(&self) -> Vec<NetDevStats> {
-        let mut stats = self.service.lock().net_dev_stats();
-        if let Some(lo) = stats
-            .iter_mut()
-            .find(|dev| dev.interface_id == InterfaceId::LOOPBACK)
-        {
-            for shard in &self.shards {
-                let engine = shard.lock();
-                lo.tx_bytes = lo.tx_bytes.saturating_add(engine.local_bytes);
-                lo.rx_bytes = lo.rx_bytes.saturating_add(engine.local_bytes);
-                lo.tx_packets = lo.tx_packets.saturating_add(engine.local_packets);
-                lo.rx_packets = lo.rx_packets.saturating_add(engine.local_packets);
+        let mut stats = self.collect_devices(Service::net_dev_stats);
+        stats.sort_unstable_by_key(|dev| dev.interface_id);
+        for shard in &self.shards {
+            let engine = shard.lock();
+            for dev in &mut stats {
+                if let Some(&drops) = engine.tx_drops.get(&dev.interface_id) {
+                    dev.tx_dropped = dev.tx_dropped.saturating_add(drops);
+                }
+                if dev.interface_id == InterfaceId::LOOPBACK {
+                    dev.tx_bytes = dev.tx_bytes.saturating_add(engine.local_bytes);
+                    dev.rx_bytes = dev.rx_bytes.saturating_add(engine.local_bytes);
+                    dev.tx_packets = dev.tx_packets.saturating_add(engine.local_packets);
+                    dev.rx_packets = dev.rx_packets.saturating_add(engine.local_packets);
+                }
             }
         }
         for ingress in &self.ingress {
@@ -693,16 +720,9 @@ impl NetworkNamespace {
         ip: Ipv4Addr,
         prefix_len: u8,
     ) -> NetResult {
-        {
-            let mut service = self.service.lock();
-            service.configure_static_ipv4(
-                interface_id,
-                Ipv4Address::from(ip.octets()),
-                prefix_len,
-            )?;
-        }
-        request_poll();
-        Ok(())
+        self.configure(interface_id, move |service| {
+            service.configure_static_ipv4(interface_id, Ipv4Address::from(ip.octets()), prefix_len)
+        })
     }
     /// Removes a configured IPv4 address from an interface at runtime.
     pub fn remove_interface_ipv4(
@@ -711,16 +731,14 @@ impl NetworkNamespace {
         ip: Ipv4Addr,
         prefix_len: u8,
     ) -> NetResult {
-        {
-            let mut service = self.service.lock();
-            service.remove_static_ipv4(interface_id, Ipv4Address::from(ip.octets()), prefix_len)?;
-        }
-        request_poll();
-        Ok(())
+        self.configure(interface_id, move |service| {
+            service.remove_static_ipv4(interface_id, Ipv4Address::from(ip.octets()), prefix_len)
+        })
     }
     /// Creates a TUN or TAP interface driven by a `/dev/net/tun` file.
     pub fn create_tun(&self, name: &str, kind: InterfaceKind) -> NetResult<Arc<TunShared>> {
-        self.service.lock().create_tun(name, kind)
+        let name = name.to_owned();
+        self.ports[0].submit(move |service| service.create_tun(&name, kind))
     }
     /// Finds the queue of a registered TUN or TAP interface by its stable index.
     pub fn tun_shared_by_id(&self, id: InterfaceId) -> Option<Arc<TunShared>> {
@@ -732,20 +750,26 @@ impl NetworkNamespace {
     }
     /// Renames a TUN or TAP interface without changing its index or queues.
     pub fn rename_tun(&self, id: InterfaceId, name: &str) -> NetResult {
-        self.service.lock().rename_tun(id, name)
+        let name = name.to_owned();
+        self.ports[0].submit(move |service| service.rename_tun(id, &name))
     }
     /// Removes only the interface still owning this non-persistent queue.
     pub fn destroy_tun(&self, shared: &Arc<TunShared>) {
-        let mut service = self.service.lock();
-        if let Some(interface) = self.control.tun_interface(shared) {
+        let shared = shared.clone();
+        let control = self.control.clone();
+        let removed = self.ports[0].submit(move |service| {
+            let interface = control
+                .tun_interface(&shared)
+                .ok_or(NetError::NoSuchDevice)?;
             service.remove_tun_interface(interface.id);
+            Ok(interface.id)
+        });
+        if let Ok(id) = removed {
             for ingress in &self.ingress {
                 let mut queue = ingress.lock();
-                queue.packets.retain(|p| p.id != interface.id);
-                queue.drops.remove(&interface.id);
+                queue.packets.retain(|p| p.id != id);
+                queue.drops.remove(&id);
             }
-            drop(service);
-            request_poll();
         }
     }
     /// Brings loopback, TUN or TAP up or down (`SIOCSIFFLAGS`).
@@ -760,7 +784,7 @@ impl NetworkNamespace {
             // Serialize concurrent ioctl and rtnetlink changes. Each engine
             // uses the same validation before touching any state. Publish
             // the new control-plane value after updating every worker.
-            let _service = self.service.lock();
+            let _writer = self.mtu_writer.lock();
             for (index, shard) in self.shards.iter().enumerate() {
                 shard.lock().stack.set_loopback_mtu(mtu)?;
                 schedule(index);
@@ -780,11 +804,9 @@ impl NetworkNamespace {
     ) -> NetResult {
         let destination = route_destination(destination, prefix_len)?;
         let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
-        self.service
-            .lock()
-            .add_route(interface_id, destination, gateway)?;
-        request_poll();
-        Ok(())
+        self.configure(interface_id, move |service| {
+            service.add_route(interface_id, destination, gateway)
+        })
     }
     /// Removes an IPv4 route from an interface (`SIOCDELRT`).
     pub fn del_route(
@@ -796,11 +818,9 @@ impl NetworkNamespace {
     ) -> NetResult {
         let destination = route_destination(destination, prefix_len)?;
         let gateway = gateway.map(|gateway| Ipv4Address::from(gateway.octets()));
-        self.service
-            .lock()
-            .del_route(interface_id, destination, gateway)?;
-        request_poll();
-        Ok(())
+        self.configure(interface_id, move |service| {
+            service.del_route(interface_id, destination, gateway)
+        })
     }
     /// Returns public snapshots of configured IPv4 default routes.
     pub fn default_routes(&self) -> Vec<RouteInfo> {

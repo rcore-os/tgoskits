@@ -114,7 +114,9 @@ impl Stack {
         if n == 0 {
             return Err(Error::WouldBlock);
         }
-        if n < 256 || tx.chunks.len() >= 1024 {
+        // Bound metadata and retained page amplification for tiny splices.
+        // Ordinary shared writes retain even a short accepted prefix.
+        if tx.chunks.len() >= 1024 {
             let mut left = n;
             for data in packet.chunks() {
                 let count = left.min(data.len());
@@ -125,7 +127,7 @@ impl Stack {
                 }
             }
         } else {
-            let accepted = packet.slice(0..n).ok_or(Error::Invalid)?;
+            let accepted = packet.slice(0..n).ok_or(Error::NoBuffer)?;
             tx.chunks.push_back(Chunk::Shared(accepted));
             tx.bytes += n;
         }

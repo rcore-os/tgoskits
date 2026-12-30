@@ -27,6 +27,9 @@
 
 #![no_std]
 
+extern crate alloc;
+
+use alloc::sync::Arc;
 use core::{
     mem::size_of,
     ptr,
@@ -208,25 +211,84 @@ struct UsedEntry {
     len: u32,
 }
 
+/// Retains exactly the two DMA words needed by an interrupt endpoint and
+/// their backing allocations. No descriptor or packet access is exposed.
+struct RingMemory {
+    driver: ContiguousArray<u8>,
+    device: Option<ContiguousArray<u8>>,
+    avail_offset: usize,
+    used_offset: usize,
+    armed_index: AtomicU16,
+}
+
+impl RingMemory {
+    fn flags(&self) -> &AtomicU16 {
+        // SAFETY: allocate validates the flags word alignment and bounds.
+        // The allocation is retained by self and all CPU accesses are atomic.
+        unsafe {
+            AtomicU16::from_ptr(
+                self.driver
+                    .as_ptr()
+                    .as_ptr()
+                    .add(self.avail_offset + AVAIL_FLAGS)
+                    .cast(),
+            )
+        }
+    }
+
+    fn suppress(&self) {
+        self.flags()
+            .store(AVAIL_F_NO_INTERRUPT.to_le(), Ordering::Release);
+    }
+}
+
+/// Interrupt-side view of a split ring using flag-based notifications.
+/// The queue owner must arm notifications through SplitRing::set_driver_notify.
+pub struct RingInterrupt(Arc<RingMemory>);
+
+impl RingInterrupt {
+    /// Whether a completion appeared since the last notification enable.
+    pub fn pending(&self) -> bool {
+        let memory = &self.0;
+        if u16::from_le(memory.flags().load(Ordering::Acquire)) & AVAIL_F_NO_INTERRUPT != 0 {
+            return false;
+        }
+        let region = memory.device.as_ref().unwrap_or(&memory.driver);
+        // SAFETY: allocate validates the used area and its alignment for
+        // both layouts. The view retains the allocation and observes the
+        // same atomic used index as the queue owner.
+        let index = unsafe {
+            AtomicU16::from_ptr(
+                region
+                    .as_ptr()
+                    .as_ptr()
+                    .add(memory.used_offset + USED_IDX)
+                    .cast(),
+            )
+        };
+        u16::from_le(index.load(Ordering::Acquire)) != memory.armed_index.load(Ordering::Acquire)
+    }
+
+    /// Mask further notifications without borrowing the task's ring state.
+    pub fn suppress(&self) {
+        self.0.suppress();
+    }
+}
+
 /// Split virtqueue rings of one `SIZE`-slot queue.
 ///
 /// `SIZE` is the number of descriptors, available-ring slots and used-ring slots;
 /// it must be a power of two so a ring index can be masked into the ring.
 pub struct SplitRing<const SIZE: usize> {
-    /// Owner of the descriptor table and driver area allocation.
-    ///
-    /// Only the pointers below read this memory; the field itself exists so the
-    /// allocation lives exactly as long as the ring that publishes it.
-    _driver: ContiguousArray<u8>,
-    /// Owner of the device area allocation of a modern ring.
-    _device: Option<ContiguousArray<u8>>,
+    /// The IRQ endpoint retains these same allocations, never packet tokens.
+    memory: Arc<RingMemory>,
     /// Whether this ring follows the legacy transport contract.
     legacy: bool,
-    /// Base of the descriptor table inside `_driver`.
+    /// Base of the descriptor table inside the driver region.
     desc: *mut u8,
-    /// Base of the available ring inside `_driver`.
+    /// Base of the available ring inside the driver region.
     avail: *mut u8,
-    /// Base of the used ring inside `_device` or, for a legacy ring, `_driver`.
+    /// Base of the used ring inside the device region or the legacy combined allocation.
     used: *mut u8,
     /// Ring index mask, which is `SIZE - 1` for the accepted slot counts.
     slot_mask: u16,
@@ -256,10 +318,7 @@ unsafe impl<const SIZE: usize> Send for SplitRing<SIZE> {}
 /// [`SplitRing::program`]: no register names these bytes before both are done.
 pub struct RingRegions<const SIZE: usize> {
     index: u16,
-    /// Owner of the descriptor table and driver area allocation.
-    driver: ContiguousArray<u8>,
-    /// Owner of the device area allocation of a modern ring.
-    device: Option<ContiguousArray<u8>>,
+    memory: Arc<RingMemory>,
     /// Base of the descriptor table inside `driver`.
     desc: *mut u8,
     /// Base of the available ring inside `driver`.
@@ -388,8 +447,13 @@ impl<const SIZE: usize> SplitRing<SIZE> {
 
         Ok(RingRegions {
             index,
-            driver,
-            device,
+            memory: Arc::new(RingMemory {
+                driver,
+                device,
+                avail_offset: layout.avail_offset,
+                used_offset: layout.used_offset,
+                armed_index: AtomicU16::new(0),
+            }),
             desc,
             avail,
             used: used_base,
@@ -424,8 +488,7 @@ impl<const SIZE: usize> SplitRing<SIZE> {
             descriptor.next = ((slot + 1) % SIZE) as u16;
         }
         Self {
-            _driver: regions.driver,
-            _device: regions.device,
+            memory: regions.memory,
             legacy: regions.legacy,
             desc: regions.desc,
             avail: regions.avail,
@@ -748,22 +811,22 @@ impl<const SIZE: usize> SplitRing<SIZE> {
     /// Asks the device to suppress, or to resume, used-buffer notifications.
     ///
     /// VirtIO 1.2 section 2.6.13: while the available-ring flag is set the
-    /// device must not send a notification for this queue. Only the driver writes
-    /// that word, so the read-modify-write below cannot lose an update the device
-    /// would have made, and every other bit of it is preserved.
+    /// device must not send a notification for this queue. The flag is the
+    /// only defined bit without EVENT_IDX. Both contexts access it atomically.
     pub fn set_driver_notify(&self, enabled: bool) {
-        // SAFETY: the flags word is the first entry of the driver area this ring
-        // owns and is aligned for a `u16`.
-        let flags = unsafe { self.avail.add(AVAIL_FLAGS).cast::<u16>() };
-        // SAFETY: as above; the read and the write name the same owned word.
-        let current = u16::from_le(unsafe { ptr::read_volatile(flags) });
-        let updated = if enabled {
-            current & !AVAIL_F_NO_INTERRUPT
+        if enabled {
+            self.memory
+                .armed_index
+                .store(self.last_used_idx, Ordering::Release);
+            self.memory.flags().store(0, Ordering::Release);
         } else {
-            current | AVAIL_F_NO_INTERRUPT
-        };
-        // SAFETY: as above.
-        unsafe { ptr::write_volatile(flags, updated.to_le()) };
+            self.memory.suppress();
+        }
+    }
+
+    /// Share just the interrupt words and their lifetime with an IRQ endpoint.
+    pub fn interrupt(&self) -> RingInterrupt {
+        RingInterrupt(self.memory.clone())
     }
 
     /// Orders the published available index before the notification write.

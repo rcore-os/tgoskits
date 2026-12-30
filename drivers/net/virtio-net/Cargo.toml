@@ -1,0 +1,15 @@
+[package]
+name = "ax-virtio-net"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "VirtIO network queue pairs and control protocol for device-scoped DMA"
+
+[dependencies]
+ax-virtio-queue.workspace = true
+dma-api.workspace = true
+log.workspace = true
+mbarrier.workspace = true
+rd-net.workspace = true
+virtio-drivers.workspace = true

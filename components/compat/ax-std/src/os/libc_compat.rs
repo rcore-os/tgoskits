@@ -2969,7 +2969,7 @@ mod net {
     /// Callers must uphold the Linux/musl ABI contract for this libc symbol.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn getsockopt(
-        _fd: c_int,
+        fd: c_int,
         level: c_int,
         optname: c_int,
         optval: *mut c_void,
@@ -2992,11 +2992,16 @@ mod net {
                     unsafe { write_sockopt(optval, optlen, &value) }
                 }
                 libc::SO_LINGER => {
-                    let value = libc::linger {
-                        l_onoff: 0,
-                        l_linger: 0,
-                    };
-                    unsafe { write_sockopt(optval, optlen, &value) }
+                    // SAFETY: the caller supplies writable option and length pointers.
+                    ok_or_errno(unsafe {
+                        ax_posix_api::sys_getsockopt(
+                            fd,
+                            ax_ctypes::SOL_SOCKET as _,
+                            ax_ctypes::SO_LINGER as _,
+                            optval,
+                            optlen,
+                        )
+                    })
                 }
                 libc::SO_REUSEADDR | libc::SO_KEEPALIVE => {
                     let value: c_int = 0;

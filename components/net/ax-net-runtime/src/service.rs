@@ -37,6 +37,7 @@ pub(crate) fn now() -> u64 {
 }
 
 struct ControlState {
+    loopback_v6: bool,
     interfaces: Vec<NetInterface>,
     dns: Vec<DnsServerEntry>,
 }
@@ -62,8 +63,10 @@ impl DhcpBootstrap {
         }
     }
 
-    fn publish(&self, configured: bool) {
-        if self.configured.swap(configured, Ordering::AcqRel) != configured {
+    // A one-shot boot barrier. A disconnected NIC on another worker
+    // cannot withdraw a lease already published by a working NIC.
+    fn publish(&self) {
+        if !self.configured.swap(true, Ordering::AcqRel) {
             self.waiters.notify_all();
         }
     }
@@ -87,7 +90,11 @@ impl NetControl {
             .unwrap_or(InterfaceId::LOOPBACK.get())
             + 1;
         Self {
-            state: RawSpinRwLock::new_initialized(ControlState { interfaces, dns }),
+            state: RawSpinRwLock::new_initialized(ControlState {
+                interfaces,
+                dns,
+                loopback_v6: true,
+            }),
             routes,
             dhcp_bootstrap: DhcpBootstrap::new(),
             next_interface_id: AtomicU32::new(next_interface_id),
@@ -169,7 +176,7 @@ impl NetControl {
                 }),
                 IpAddress::V6(a) => {
                     if i.kind == InterfaceKind::Loopback {
-                        a.is_loopback()
+                        a.is_loopback() && state.loopback_v6
                     } else {
                         self.routes.read().owns_ipv6_on(i.id, a)
                     }
@@ -200,8 +207,15 @@ impl NetControl {
                 .iter_mut()
                 .find(|i| i.id == id)
                 .ok_or(NetError::NoSuchDevice)?;
+            let was_up = lo.flags.contains(InterfaceFlags::UP);
             lo.flags
                 .set(InterfaceFlags::UP | InterfaceFlags::RUNNING, up);
+            if up && !was_up {
+                if lo.mtu >= MIN_MTU && lo.ipv4.is_none() {
+                    lo.ipv4 = Some(Ipv4Cidr::new(Ipv4Addr::LOCALHOST, 8));
+                }
+                state.loopback_v6 = lo.mtu >= 1280;
+            }
         } else {
             self.set_tun_up(id, up)?.set_up(up);
         }
@@ -214,6 +228,19 @@ impl NetControl {
         binding: DeviceBinding,
     ) -> NetResult<RouteDecision> {
         let state = self.state.read();
+        if dst_addr.is_loopback() {
+            if dst_addr.is_ipv4()
+                && !state
+                    .interfaces
+                    .iter()
+                    .any(|i| i.id == InterfaceId::LOOPBACK && i.ipv4.is_some())
+            {
+                return Err(NetError::NetworkUnreachable);
+            }
+            if dst_addr.is_ipv6() && !state.loopback_v6 {
+                return Err(NetError::AddrNotAvailable);
+            }
+        }
         let routes = self.routes.read();
         let route = routes
             .select_route_if(dst_addr, |interface_id| {
@@ -252,6 +279,14 @@ impl NetControl {
         broadcast: bool,
     ) -> NetResult<(Ipv4Addr, InterfaceId)> {
         let state = self.state.read();
+        if destination.is_loopback()
+            && !state
+                .interfaces
+                .iter()
+                .any(|i| i.id == InterfaceId::LOOPBACK && i.ipv4.is_some())
+        {
+            return Err(NetError::NetworkUnreachable);
+        }
         let source = packet_info.source.filter(|source| !source.is_unspecified());
         if let Some(source) = source {
             if source.is_multicast() || source.is_broadcast() {
@@ -480,6 +515,14 @@ impl NetControl {
             .find(|i| i.id == InterfaceId::LOOPBACK)
             .ok_or(NetError::NoSuchDevice)?;
         lo.mtu = mtu;
+        // NETDEV_CHANGEMTU removes addresses below the protocol minimum.
+        // Raising MTU alone does not replay the loopback NETDEV_UP event.
+        if mtu < MIN_MTU {
+            lo.ipv4 = None;
+        }
+        if mtu < 1280 {
+            state.loopback_v6 = false;
+        }
         Ok(())
     }
 
@@ -535,7 +578,7 @@ pub struct Service {
     pub(crate) router: Router,
     control: Arc<NetControl>,
     dhcp: Vec<DhcpState>,
-    dhcp_server: Option<DhcpServer>,
+    dhcp_servers: Vec<DhcpServer>,
     dhcp_events: Vec<DhcpEvent>,
     dhcp_server_replies: Vec<(usize, Vec<u8>)>,
 }
@@ -761,10 +804,29 @@ impl Service {
             router,
             control,
             dhcp: Vec::new(),
-            dhcp_server: None,
+            dhcp_servers: Vec::new(),
             dhcp_events: Vec::new(),
             dhcp_server_replies: Vec::new(),
         }
+    }
+
+    /// Transfer the boot-time router, DHCP clients and DHCP servers together.
+    /// No link can be polled or configured through a different worker.
+    pub(crate) fn partition(self, owners: &[usize], count: usize) -> Vec<Self> {
+        debug_assert!(self.dhcp_events.is_empty() && self.dhcp_server_replies.is_empty());
+        let mut services: Vec<_> = self
+            .router
+            .partition(owners, count)
+            .into_iter()
+            .map(|router| Self::new(router, self.control.clone()))
+            .collect();
+        for state in self.dhcp {
+            services[owners[state.dev]].dhcp.push(state);
+        }
+        for server in self.dhcp_servers {
+            services[owners[server.dev]].dhcp_servers.push(server);
+        }
+        services
     }
 
     /// Creates a TUN or TAP interface for `/dev/net/tun`, as `tun_set_iff`
@@ -805,7 +867,7 @@ impl Service {
         Ok(shared)
     }
 
-    /// Serialize name selection with registration and removal under the service lock.
+    /// The virtual link owner serializes name selection, registration and removal.
     pub(crate) fn rename_tun(&mut self, id: InterfaceId, requested: &str) -> NetResult {
         let interface = self
             .control
@@ -833,13 +895,7 @@ impl Service {
         self.control.remove_interface(interface_id);
         if let Some(dev) = self.router.remove_device(interface_id) {
             self.dhcp.retain(|state| state.dev != dev);
-            if self
-                .dhcp_server
-                .as_ref()
-                .is_some_and(|server| server.dev == dev)
-            {
-                self.dhcp_server = None;
-            }
+            self.dhcp_servers.retain(|server| server.dev != dev);
             self.dhcp_server_replies
                 .retain(|(reply_dev, _)| *reply_dev != dev);
         }
@@ -923,7 +979,8 @@ impl Service {
             warn!("[dhcp-srv] invalid device index {dev}");
             return;
         };
-        self.dhcp_server = Some(DhcpServer::new(
+        self.dhcp_servers.retain(|server| server.dev != dev);
+        self.dhcp_servers.push(DhcpServer::new(
             dev,
             interface_id,
             server_ip,
@@ -1035,23 +1092,12 @@ impl Service {
             dns_servers: Vec::new(),
         });
 
-        match client_ip {
-            Some(client_ip) => {
-                let subnet_mask = mask_from_prefix(prefix_len);
-                self.dhcp_server = Some(DhcpServer::new(
-                    dev,
-                    interface.id,
-                    server_ip,
-                    client_ip,
-                    subnet_mask,
-                ));
-                info!("dev {dev}: reconfigured as AP {cidr}, DHCP server lease {client_ip}");
-            }
-            None => {
-                self.dhcp_server = None;
-                info!("dev {dev}: reconfigured as AP {cidr} (no DHCP server)");
-            }
+        if let Some(client_ip) = client_ip {
+            self.enable_dhcp_server(dev, server_ip, client_ip, mask_from_prefix(prefix_len));
+        } else {
+            self.dhcp_servers.retain(|server| server.dev != dev);
         }
+        info!("dev {dev}: reconfigured as AP {cidr}");
     }
 
     /// Reconfigures one wireless device as STA and restarts DHCP on it.
@@ -1060,9 +1106,7 @@ impl Service {
             warn!("dev {dev}: cannot reconfigure STA for unknown device");
             return;
         };
-        if self.dhcp_server.as_ref().is_some_and(|s| s.dev == dev) {
-            self.dhcp_server = None;
-        }
+        self.dhcp_servers.retain(|server| server.dev != dev);
         self.dhcp.retain(|state| state.dev != dev);
         self.commit_network_state(NetworkStateUpdate {
             interface_id: interface.id,
@@ -1084,13 +1128,7 @@ impl Service {
             warn!("dev {dev}: cannot disconnect unknown wireless device");
             return;
         };
-        if self
-            .dhcp_server
-            .as_ref()
-            .is_some_and(|server| server.dev == dev)
-        {
-            self.dhcp_server = None;
-        }
+        self.dhcp_servers.retain(|server| server.dev != dev);
         self.dhcp.retain(|state| state.dev != dev);
         self.commit_network_state(NetworkStateUpdate {
             interface_id: interface.id,
@@ -1123,7 +1161,7 @@ impl Service {
 
         {
             let dhcp = &mut self.dhcp;
-            let dhcp_server = &mut self.dhcp_server;
+            let dhcp_servers = &mut self.dhcp_servers;
             router_rx_pending = self.router.poll(timestamp, |interface_id, packet| {
                 ingress(interface_id, packet);
                 for state in dhcp.iter_mut() {
@@ -1131,10 +1169,10 @@ impl Service {
                         dhcp_events.push(event);
                     }
                 }
-                if let Some(server) = dhcp_server.as_mut()
-                    && let Some(reply) = server.process_packet(interface_id, packet)
-                {
-                    dhcp_server_replies.push((server.dev, reply));
+                for server in dhcp_servers.iter_mut() {
+                    if let Some(reply) = server.process_packet(interface_id, packet) {
+                        dhcp_server_replies.push((server.dev, reply));
+                    }
                 }
             });
         }
@@ -1272,7 +1310,9 @@ impl Service {
     }
 
     fn publish_dhcp_state(&self) {
-        self.control.dhcp_bootstrap.publish(self.dhcp_configured());
+        if self.dhcp_configured() {
+            self.control.dhcp_bootstrap.publish();
+        }
     }
 
     fn interface_for_dev(&self, dev: usize) -> Option<NetInterface> {

@@ -55,6 +55,7 @@ use core::{
 
 pub use addr::{EthernetAddress, IpCidr, Ipv4Cidr};
 use ax_lazyinit::{LazyLock, OnceLock};
+pub use ax_net_buffer::Packet as SendPacket;
 use ax_sync::Mutex;
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
@@ -85,7 +86,7 @@ pub use self::{
     },
     device::{
         ArpEntry, EthernetFramePort, EthernetFramePortList, NetDeviceError, NetDeviceResult,
-        TunShared,
+        TunEndpoint, TunShared,
     },
     observe::{
         ProtoYieldObserver, ProtoYieldReason, ProtoYieldReport, install_proto_yield_observer,
@@ -122,11 +123,12 @@ static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static PROTOCOL_EXECUTOR: Mutex<Option<ax_task::thread::ThreadHandle>> = Mutex::new(None);
 static PROTOCOL_AFFINITY_STATUS: AtomicU8 = AtomicU8::new(0);
 type DeferredPollEntry = (Arc<PollSet>, IoEvents);
-static DEFERRED_POLL_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
-static DEFERRED_POLL_WAKES: LazyLock<Mutex<Vec<DeferredPollEntry>>> =
-    LazyLock::new(|| Mutex::new_initialized(Vec::new()));
+static DEFERRED_POLL_WAKES: LazyLock<concurrent_queue::ConcurrentQueue<DeferredPollEntry>> =
+    LazyLock::new(concurrent_queue::ConcurrentQueue::unbounded);
+
 struct WifiInterfaceControl {
     ifname: alloc::string::String,
+    interface_id: InterfaceId,
     device_index: usize,
     mac: EthernetAddress,
     handle: queue_runtime::WifiRuntimeHandle,
@@ -166,9 +168,6 @@ const DHCP_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn root() -> &'static NetworkNamespace {
     ROOT.get().expect("network runtime not initialized")
-}
-fn get_service() -> ax_sync::MutexGuard<'static, Service> {
-    root().service.lock()
 }
 fn get_control() -> &'static NetControl {
     &root().control
@@ -216,27 +215,26 @@ pub fn reconfigure_wifi(ifname: &str, mut transaction: WifiTransaction) -> NetRe
     }
     log::info!("[wifi] {ifname}: control transaction complete");
 
-    let mut service = get_service();
-    match transaction.operation() {
-        WifiOperation::Connect { .. } => {
-            service.reconfigure_as_sta(interface.device_index, interface.mac);
+    root().configure(interface.interface_id, move |service| {
+        match transaction.operation() {
+            WifiOperation::Connect { .. } => {
+                service.reconfigure_as_sta(interface.device_index, interface.mac);
+            }
+            WifiOperation::Disconnect => {
+                service.reconfigure_as_disconnected(interface.device_index);
+            }
+            WifiOperation::StartOpenAccessPoint { .. } => {
+                let policy = transaction.link_policy().ok_or(NetError::InvalidInput)?;
+                service.reconfigure_as_ap(
+                    interface.device_index,
+                    Ipv4Address::from(policy.ip),
+                    policy.prefix_len,
+                    policy.dhcp_server_client_ip.map(Ipv4Address::from),
+                );
+            }
         }
-        WifiOperation::Disconnect => {
-            service.reconfigure_as_disconnected(interface.device_index);
-        }
-        WifiOperation::StartOpenAccessPoint { .. } => {
-            let policy = transaction.link_policy().ok_or(NetError::InvalidInput)?;
-            service.reconfigure_as_ap(
-                interface.device_index,
-                Ipv4Address::from(policy.ip),
-                policy.prefix_len,
-                policy.dhcp_server_client_ip.map(Ipv4Address::from),
-            );
-        }
-    }
-    drop(service);
-    request_poll();
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Initializes the network subsystem by NIC devices.
@@ -323,7 +321,8 @@ pub fn init_network(
             );
             wifi_interfaces.push(WifiInterfaceControl {
                 ifname: name.clone(),
-                device_index: order,
+                interface_id: id,
+                device_index: eth_dev,
                 mac,
                 handle,
             });
@@ -351,7 +350,7 @@ pub fn init_network(
             && let Some(client_ip) = policy.dhcp_server_client_ip
         {
             wifi_dhcp_servers.push((
-                order,
+                eth_dev,
                 Ipv4Address::from(policy.ip),
                 Ipv4Address::from(client_ip),
                 mask_from_prefix(policy.prefix_len),
@@ -404,8 +403,8 @@ pub fn init_network(
     }
     let dhcp_enabled = service.dhcp_enabled();
     let protocol_owner_cpu = queue_runtime.protocol_owner_cpu();
-    queue_runtime.bind_published_interfaces(published_interfaces);
     namespace::prepare_workers(protocol_owner_cpu);
+    queue_runtime.bind_published_interfaces(published_interfaces);
     ROOT.call_once(|| NetworkNamespace::from_parts(control, service));
     WIFI_INTERFACES.call_once(|| wifi_interfaces);
     QUEUE_RUNTIME.call_once(|| Mutex::new_initialized(Some(queue_runtime)));
@@ -575,29 +574,6 @@ pub fn init_vsock(
     device::init_vsock_device(vsock_devs, registrar, owner_cpu, active_cpus.topology_len())
 }
 
-fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
-    loop {
-        let more = namespace::poll_devices();
-        if let Some(reason) = budget.consume(ax_time::monotonic_time_nanos()) {
-            // The protocol executor runs on the protocol owner CPU, and the
-            // executor thread is pinned there, so the current CPU is its owner.
-            observe::report_proto_yield(observe::ProtoYieldReport {
-                owner_cpu: ax_percpu::this_cpu_id(),
-                reason,
-                work_pending: more,
-            });
-            // Device owners share this CPU with the protocol executor. Deliver
-            // readiness and release CPU ownership with all network locks dropped.
-            drain_deferred_poll_wakes();
-            yield_network_thread();
-            budget.reset(ax_time::monotonic_time_nanos());
-        }
-        if !more || PROTOCOL_POLL.stopped() {
-            return;
-        }
-    }
-}
-
 /// Request network polling.
 ///
 /// This is the lightweight entry used by socket and device paths.
@@ -607,27 +583,17 @@ pub fn request_poll() {
 
 /// Defers a readiness notification until all device and protocol locks are released.
 pub fn defer_poll_wake(poll: Arc<PollSet>, ready: IoEvents) {
-    DEFERRED_POLL_WAKES.lock().push((poll, ready));
-    if !DEFERRED_POLL_WAKE_PENDING.swap(true, Ordering::AcqRel) {
-        PROTOCOL_POLL.schedule();
-    }
+    // This unbounded queue is never closed. The generation handshake also
+    // covers a producer racing the worker's final pop before it sleeps.
+    let _ = DEFERRED_POLL_WAKES.push((poll, ready));
+    request_poll();
 }
 
 fn drain_deferred_poll_wakes() {
-    loop {
-        let wakes = {
-            let mut wakes = DEFERRED_POLL_WAKES.lock();
-            if wakes.is_empty() {
-                DEFERRED_POLL_WAKE_PENDING.store(false, Ordering::Release);
-                return;
-            }
-            core::mem::take(&mut *wakes)
-        };
-        for (poll, ready) in wakes {
-            // Readiness was published before the wake was deferred, and no
-            // service/socket/device locks are held while draining.
-            unsafe { poll.wake(ready) };
-        }
+    while let Ok((poll, ready)) = DEFERRED_POLL_WAKES.pop() {
+        // SAFETY: readiness was published before the wake was deferred,
+        // and no socket, protocol or device locks are held here.
+        unsafe { poll.wake(ready) };
     }
 }
 
@@ -689,10 +655,6 @@ fn route_destination(destination: Ipv4Addr, prefix_len: u8) -> NetResult<Ipv4Cid
     Ok(cidr)
 }
 
-fn next_poll_delay() -> Option<Duration> {
-    namespace::deadline().map(|t| Duration::from_millis(t.saturating_sub(service::now())))
-}
-
 fn start_protocol_executor(owner_cpu: usize) {
     PROTOCOL_AFFINITY_STATUS.store(0, Ordering::Release);
     let mut affinity = ax_task::sched::CpuSet::empty(ax_percpu::cpu_num());
@@ -708,8 +670,7 @@ fn start_protocol_executor(owner_cpu: usize) {
                 return;
             }
             PROTOCOL_AFFINITY_STATUS.store(1, Ordering::Release);
-            PROTOCOL_POLL.schedule();
-            protocol_executor_main();
+            namespace::worker::run(0, &PROTOCOL_POLL);
         })
         .unwrap_or_else(|error| panic!("failed to spawn network protocol executor: {error}"));
     *PROTOCOL_EXECUTOR.lock() = Some(worker);
@@ -721,28 +682,6 @@ fn start_protocol_executor(owner_cpu: usize) {
         1,
         "failed to pin the unique network protocol executor to CPU {owner_cpu}"
     );
-}
-
-fn protocol_executor_main() {
-    let mut budget = ProtocolPollBudget::new(ax_time::monotonic_time_nanos());
-    loop {
-        if let Some(delay) = next_poll_delay() {
-            let _ = PROTOCOL_POLL.wait_timeout(delay);
-        } else {
-            PROTOCOL_POLL.wait();
-        }
-        drain_deferred_poll_wakes();
-        let completed = PROTOCOL_POLL.requested_generation();
-        poll_protocol_until_idle(&mut budget);
-        PROTOCOL_POLL.complete(completed);
-        drain_deferred_poll_wakes();
-        if PROTOCOL_POLL.stopped() {
-            return;
-        }
-        if PROTOCOL_POLL.finish_cycle(|| DEFERRED_POLL_WAKE_PENDING.load(Ordering::Acquire)) {
-            continue;
-        }
-    }
 }
 
 /// Permanently stops the protocol and device executors for a kernel handoff.

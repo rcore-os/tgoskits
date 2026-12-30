@@ -14,7 +14,7 @@ use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSi
 
 use crate::{
     general::GeneralOptions,
-    namespace::{Interest, UdpRoute, schedule},
+    namespace::{Interest, ReadyBatch, UdpRoute, schedule},
     options::*,
     *,
 };
@@ -51,7 +51,8 @@ struct UdpCork {
     peer: SocketAddr,
     source: IpAddr,
     hop_limit: Option<u8>,
-    data: Vec<u8>,
+    pages: SendPacket,
+    data: smallvec::SmallVec<[u8; 128]>,
 }
 
 struct State {
@@ -64,11 +65,14 @@ struct State {
     backlog: Option<Arc<Backlog>>,
     cursor: usize,
     udp_port: Option<u16>,
+    datagram_read_closed: bool,
+    datagram_write_closed: bool,
     recv_ipv6_pktinfo: bool,
     recv_ipv6_hops: bool,
     sticky_ipv6: Option<Ipv6PacketInfo>,
     ttl: bool,
     timestamp: bool,
+    linger: [i32; 2],
     keep_idle: u32,
 }
 impl Default for State {
@@ -81,11 +85,14 @@ impl Default for State {
             backlog: None,
             cursor: 0,
             udp_port: None,
+            datagram_read_closed: false,
+            datagram_write_closed: false,
             recv_ipv6_pktinfo: false,
             recv_ipv6_hops: false,
             sticky_ipv6: None,
             ttl: false,
             timestamp: false,
+            linger: [0; 2],
             keep_idle: 7200,
         }
     }
@@ -107,6 +114,15 @@ pub struct Inet<const PROTO: u8> {
 }
 
 impl TcpSocket {
+    /// Skip the final close wait during process teardown. Zero linger still
+    /// requests an abortive close, which needs no wait.
+    pub fn suppress_linger_wait(&mut self) {
+        let linger = &mut self.state.get_mut().linger;
+        if linger[1] != 0 {
+            linger[0] = 0;
+        }
+    }
+
     /// Allocates a stream endpoint in the initial namespace.
     pub fn new() -> NetResult<Self> {
         Self::new_in(NetworkNamespace::root())
@@ -307,6 +323,11 @@ impl<const P: u8> Inet<P> {
             if let Kind::Raw(proto) = self.kind {
                 self.ns.raw_listeners[usize::from(proto)].fetch_add(1, Ordering::Release);
             }
+            if state.datagram_read_closed || state.datagram_write_closed {
+                self.with(binding, |stack, id| {
+                    stack.shutdown(id, state.datagram_read_closed, state.datagram_write_closed)
+                })?;
+            }
             state.binding = Some(binding);
             return Ok(binding);
         }
@@ -333,6 +354,33 @@ impl<const P: u8> Inet<P> {
         engine.stack.close(b.id);
         drop(engine);
         schedule(b.shard);
+    }
+
+    fn wait_for_fin(&self, b: Binding, seconds: u32) {
+        // Keep the endpoint attached until the FIN is acknowledged. Detached
+        // sockets can disappear without a final readiness notification.
+        let waiters = self
+            .interest
+            .closing
+            .call_once(|| Box::new(ax_task::sync::WaitQueue::new()));
+        let shard = &self.ns.shards[b.shard];
+        let deadline = service::now() + u64::from(seconds) * 1000;
+        let _ = shard.lock().stack.shutdown(b.id, true, true);
+        schedule(b.shard);
+        loop {
+            let version = self.interest.version.load(Ordering::Acquire);
+            if !shard.lock().stack.tcp_close_pending(b.id) {
+                return;
+            }
+            let left = deadline.saturating_sub(service::now());
+            if left == 0
+                || waiters.wait_timeout_until(Duration::from_millis(left), || {
+                    self.interest.version.load(Ordering::Acquire) != version
+                })
+            {
+                return;
+            }
+        }
     }
 
     fn reserve_tcp(&self, state: &mut State, addr: SocketAddr) -> ax_net::R<Binding> {
@@ -382,7 +430,6 @@ impl<const P: u8> Inet<P> {
             opts: state.opts,
             shard,
             id: b.id,
-            closed: false,
         });
         state.udp_port = Some(port);
         Ok(b)
@@ -508,8 +555,52 @@ impl<const P: u8> Inet<P> {
         }
         Ok((peer, self.source(peer, options.ipv4_packet_info)?))
     }
+    pub(crate) fn try_send_packet(
+        &self,
+        packet: &SendPacket,
+        options: &SendOptions,
+    ) -> NetResult<usize> {
+        if options.flags.contains(SendFlags::OOB) {
+            return Err(NetError::OperationNotSupported);
+        }
+        if P == 17 {
+            return self.send_udp_parts(packet.len(), options, |cork| {
+                // Preserve order when ordinary writes alternate with splice.
+                if !cork.data.is_empty() {
+                    let len = cork.data.len();
+                    cork.pages
+                        .append(core::mem::take(&mut cork.data).into_vec().into(), 0..len)
+                        .ok_or(NetError::NoMemory)?;
+                }
+                cork.pages.append_packet(packet).ok_or(NetError::NoMemory)
+            });
+        }
+        let (peer, ip) = self.send_flow(options)?;
+        self.with(self.bound()?, |stack, id| {
+            stack.send_packet(id, packet, ip, Some(peer))
+        })
+    }
+
     fn send_udp(&self, mut src: impl Read + IoBuf, options: &SendOptions) -> NetResult<usize> {
         let len = src.remaining();
+        self.send_udp_parts(len, options, |cork| {
+            let start = cork.data.len();
+            cork.data.try_reserve(len).map_err(|_| NetError::NoMemory)?;
+            cork.data.resize(start + len, 0);
+            src.read_exact(&mut cork.data[start..])
+                .map_err(|error| match error {
+                    ax_io::IoError::WouldBlock => NetError::WouldBlock,
+                    other => other.into(),
+                })
+        })
+    }
+
+    fn send_udp_parts(
+        &self,
+        len: usize,
+        options: &SendOptions,
+        append: impl FnOnce(&mut UdpCork) -> NetResult<()>,
+    ) -> NetResult<usize> {
         if len > 65535 {
             return Err(NetError::MessageTooLong);
         }
@@ -537,54 +628,57 @@ impl<const P: u8> Inet<P> {
                     } else {
                         None
                     },
-                    data: Vec::new(),
+                    pages: SendPacket::default(),
+                    data: smallvec::SmallVec::new(),
                 }
             }
         };
         let b = self.bound()?;
-        let prefix = cork.data.len();
+        if self.state.lock().datagram_write_closed {
+            return Err(NetError::BrokenPipe);
+        }
+        let prefix = cork.pages.len() + cork.data.len();
         if prefix + len > ip_payload_limit(cork.peer) - 8 {
             return Err(NetError::MessageTooLong);
         }
-        cork.data.try_reserve(len).map_err(|_| NetError::NoMemory)?;
-        cork.data.resize(prefix + len, 0);
-        if let Err(error) = src.read_exact(&mut cork.data[prefix..]) {
-            let error = match error {
-                ax_io::IoError::WouldBlock => NetError::WouldBlock,
-                other => other.into(),
+        let mut wakes = ReadyBatch::default();
+        let result = append(&mut cork).and_then(|()| {
+            if options.flags.contains(SendFlags::MORE) {
+                return Ok(());
+            }
+            let send = |stack: &mut Stack| {
+                stack.send_udp_packet(
+                    b.id,
+                    &cork.pages,
+                    &cork.data,
+                    cork.source,
+                    Some(cork.peer),
+                    cork.hop_limit,
+                )
             };
-            if had_prefix && error == NetError::WouldBlock {
-                cork.data.truncate(prefix);
-                *pending = Some(cork);
+            if cork.source.is_loopback()
+                && cork.peer.ip().to_canonical().is_loopback()
+                && cork.pages.is_empty()
+                && cork.data.len() <= 1024
+            {
+                self.ns.send_local(b.shard, P, &mut wakes, send)
+            } else {
+                self.with(b, |stack, _| send(stack))
             }
-            return Err(error);
-        }
-        if options.flags.contains(SendFlags::MORE) {
+            .map(|_| ())
+        });
+        if result == Err(NetError::WouldBlock) && had_prefix {
+            // Roll back only this attempt. The previous suffix may have
+            // moved into the shared prefix before a splice was rejected.
+            cork.pages.truncate(prefix);
+            cork.data.truncate(prefix - cork.pages.len());
             *pending = Some(cork);
-            return Ok(len);
+        } else if result.is_ok() && options.flags.contains(SendFlags::MORE) {
+            *pending = Some(cork);
         }
-        let request = Request::Send {
-            id: b.id,
-            data: core::mem::take(&mut cork.data),
-            src: cork.source,
-            dst: Some(cork.peer),
-        };
-        let result = self.ns.shards[b.shard]
-            .lock()
-            .stack
-            .try_submit_with_hop_limit(request, cork.hop_limit);
-        schedule(b.shard);
-        match result {
-            Ok(Outcome::Sent(_)) => Ok(len),
-            Err((Request::Send { mut data, .. }, Error::WouldBlock)) if had_prefix => {
-                data.truncate(prefix);
-                cork.data = data;
-                *pending = Some(cork);
-                Err(NetError::WouldBlock)
-            }
-            Err((_, error)) => Err(error.into()),
-            _ => unreachable!("datagram submission returned a non-send outcome"),
-        }
+        drop(pending);
+        wakes.publish();
+        result.map(|()| len)
     }
     fn path_mtu(&self, state: &State) -> NetResult<u32> {
         let b = state.binding.ok_or(NetError::NotConnected)?;
@@ -855,6 +949,7 @@ impl<const P: u8> SocketOps for Inet<P> {
             listener.cursor = (index + 1) % listener.replicas.len();
             break;
         }
+        let linger = listener.linger;
         drop(listener);
         let (binding, opts) = accepted.ok_or(NetError::WouldBlock)?;
         child
@@ -862,6 +957,7 @@ impl<const P: u8> SocketOps for Inet<P> {
             .set_device_binding(self.general.device_binding());
         let mut state = child.state.lock();
         state.binding = Some(binding);
+        state.linger = linger;
         if let Some(ms) = opts.keepalive_ms {
             state.keep_idle = (ms / 1000) as u32;
         }
@@ -883,6 +979,19 @@ impl<const P: u8> SocketOps for Inet<P> {
             len = len.min(64 * 1024)
         } else if len > ip_payload_limit(peer) {
             return Err(NetError::MessageTooLong);
+        }
+        if P == 6 && len <= 1024 && ip.is_loopback() && peer.ip().to_canonical().is_loopback() {
+            let mut data = smallvec::SmallVec::<[u8; 128]>::new();
+            data.try_reserve_exact(len)
+                .map_err(|_| NetError::NoMemory)?;
+            data.resize(len, 0);
+            let n = src.read(&mut data)?;
+            let mut wakes = ReadyBatch::default();
+            let result = self.ns.send_local(b.shard, P, &mut wakes, |stack| {
+                stack.send(b.id, &data[..n], ip, Some(peer))
+            });
+            wakes.publish();
+            return result;
         }
         let mut data = buffer(len)?;
         let n = src.read(&mut data)?;
@@ -923,6 +1032,7 @@ impl<const P: u8> SocketOps for Inet<P> {
             return Ok(0);
         }
         let _reader = self.reader.lock();
+        let nonblocking = self.general.nonblocking() || options.flags.contains(RecvFlags::DONTWAIT);
         let b = if P == 6 {
             let state = self.state.lock();
             if !state.replicas.is_empty() {
@@ -930,28 +1040,48 @@ impl<const P: u8> SocketOps for Inet<P> {
             }
             state.binding.ok_or(NetError::NotConnected)?
         } else {
+            let state = self.state.lock();
+            if state.binding.is_none() && state.datagram_read_closed {
+                return if nonblocking {
+                    Err(NetError::WouldBlock)
+                } else {
+                    Ok(0)
+                };
+            }
+            drop(state);
             self.bound()?
         };
-        let data = buffer(dst.remaining_mut().min(65535))?;
-        // A faulting user copy cannot consume a datagram or advance the
-        // stream. The per-socket reader serializes peek, copy and commit.
-        let request = Request::Receive {
-            id: b.id,
-            buffer: data,
-            peek: true,
-        };
-        let Outcome::Received(meta, data) = self.ns.shards[b.shard]
-            .lock()
-            .stack
-            .try_submit(request)
-            .map_err(|(_, error)| NetError::from(error))?
-        else {
-            unreachable!("receive returned a different operation")
+        // Peek, copy and commit remain one reader transaction. Borrowing a
+        // short scratch buffer also avoids an allocation on WouldBlock.
+        let capacity = dst.remaining_mut().min(65535);
+        let mut data = smallvec::SmallVec::<[u8; 128]>::new();
+        data.try_reserve_exact(capacity)
+            .map_err(|_| NetError::NoMemory)?;
+        data.resize(capacity, 0);
+        let meta = {
+            let mut shard = self.ns.shards[b.shard].lock();
+            match shard.stack.peek(b.id, &mut data) {
+                Ok(meta) => meta,
+                Err(Error::WouldBlock)
+                    if P != 6 && !nonblocking && shard.stack.readiness(b.id)?.read_closed =>
+                {
+                    return Ok(0);
+                }
+                Err(error) => return Err(error.into()),
+            }
         };
         let actual = meta.total;
         let n = dst.write(data.get(..meta.len).ok_or(NetError::InvalidData)?)?;
         if !options.flags.contains(RecvFlags::PEEK) && (P != 6 || n != 0) {
-            self.with(b, |s, id| s.consume(id, n))?;
+            let mut engine = self.ns.shards[b.shard].lock();
+            let deadline = engine.stack.next_deadline();
+            engine.stack.consume(b.id, n)?;
+            let progress =
+                engine.stack.front_packet().is_some() || engine.stack.next_deadline() != deadline;
+            drop(engine);
+            if progress {
+                schedule(b.shard);
+            }
         }
         if let Some(from) = options.from.as_deref_mut() {
             *from = SocketAddrEx::Ip(meta.src);
@@ -1037,8 +1167,20 @@ impl<const P: u8> SocketOps for Inet<P> {
         ))
     }
     fn shutdown(&self, how: Shutdown) -> NetResult {
-        let state = self.state.lock();
-        let b = state.binding.ok_or(NetError::NotConnected)?;
+        let mut state = self.state.lock();
+        // inet_shutdown applies both bits even when reporting ENOTCONN.
+        // Preserve them without implicitly binding an unused UDP socket.
+        if P != 6 {
+            state.datagram_read_closed |= how.has_read();
+            state.datagram_write_closed |= how.has_write();
+        }
+        let Some(b) = state.binding else {
+            if P != 6 {
+                drop(state);
+                self.interest.publish(self.poll());
+            }
+            return Err(NetError::NotConnected);
+        };
         let unconnected = state.backlog.is_none()
             && self.ns.shards[b.shard]
                 .lock()
@@ -1047,13 +1189,7 @@ impl<const P: u8> SocketOps for Inet<P> {
                 .1
                 .is_none();
         let shutdown = |b| self.with(b, |s, id| s.shutdown(id, how.has_read(), how.has_write()));
-        if let Some(port) = state.udp_port {
-            self.update_udp(port, b, |r| {
-                shutdown(b)?;
-                r.closed |= how.has_read();
-                Ok(())
-            })?;
-        } else if !state.replicas.is_empty() {
+        if !state.replicas.is_empty() {
             for &other in &state.replicas {
                 shutdown(other)?;
             }
@@ -1108,6 +1244,7 @@ impl<const P: u8> Configurable for Inet<P> {
             O::RecvTtl(v) => **v = s.ttl,
             O::ReceiveTimestamp(v) => **v = s.timestamp,
             O::NoDelay(v) if P == 6 => **v = s.opts.nodelay,
+            O::Linger(v) => **v = s.linger,
             O::KeepAlive(v) => **v = s.opts.keepalive_ms.is_some(),
             O::TcpKeepIdle(v) if P == 6 => **v = s.keep_idle,
             O::TcpKeepInterval(v) if P == 6 => **v = (s.opts.keep_interval_ms / 1000) as u32,
@@ -1159,6 +1296,13 @@ impl<const P: u8> Configurable for Inet<P> {
             O::RecvTtl(v) => s.ttl = *v,
             O::ReceiveTimestamp(v) => s.timestamp = *v,
             O::NoDelay(v) if P == 6 => s.opts.nodelay = *v,
+            O::Linger([enabled, seconds]) => {
+                s.linger[0] = i32::from(*enabled != 0);
+                if *enabled != 0 {
+                    s.linger[1] = *seconds;
+                }
+                return Ok(true);
+            }
             O::KeepAlive(v) => s.opts.keepalive_ms = v.then_some(u64::from(s.keep_idle) * 1000),
             O::TcpKeepIdle(v) if P == 6 => {
                 if !(1..=32767).contains(v) {
@@ -1226,11 +1370,13 @@ impl<const P: u8> Pollable for Inet<P> {
             });
         }
         let Some(b) = state.binding else {
-            return if P == 6 {
-                IoEvents::OUT | IoEvents::HUP
-            } else {
-                IoEvents::OUT
-            };
+            let mut ready = IoEvents::OUT;
+            ready.set(IoEvents::IN | IoEvents::RDHUP, state.datagram_read_closed);
+            ready.set(
+                IoEvents::HUP,
+                P == 6 || (state.datagram_read_closed && state.datagram_write_closed),
+            );
+            return ready;
         };
         events(self.ns.shards[b.shard].lock().stack.readiness(b.id))
     }
@@ -1277,6 +1423,19 @@ impl<const P: u8> Drop for Inet<P> {
             for other in state.replicas.drain(..) {
                 self.release(other);
             }
+        } else if P == 6 && state.linger[0] != 0 {
+            let seconds = state.linger[1] as u32;
+            drop(state);
+            if seconds == 0 {
+                let mut engine = self.ns.shards[b.shard].lock();
+                engine.interests.remove(&b.id);
+                engine.stack.abort_tcp(b.id);
+                drop(engine);
+                schedule(b.shard);
+                return;
+            }
+            self.wait_for_fin(b, seconds);
+            self.release(b);
         } else {
             self.release(b);
         }

@@ -116,9 +116,9 @@ impl Tcp {
     // excludes it, so a 64 KiB loopback packet fits without a jumbogram.
     fn path_mss(mtu: usize, v6: bool) -> usize {
         if v6 {
-            mtu - 60
+            mtu.clamp(1280, 65575) - 60
         } else {
-            mtu.min(u16::MAX as usize) - 40
+            mtu.clamp(68, u16::MAX as usize) - 40
         }
     }
 
@@ -530,6 +530,32 @@ impl Stack {
                 parent.tcp.children.remove(&id);
                 parent.tcp.accepted.retain(|&i| i != id);
             }
+        }
+    }
+
+    /// Returns whether a write shutdown still has data or a FIN to acknowledge.
+    pub fn tcp_close_pending(&self, id: SocketId) -> bool {
+        self.get(id).is_ok_and(|s| {
+            s.write_closed
+                && matches!(
+                    s.tcp.state,
+                    Established | CloseWait | FinWait1 | Closing | LastAck
+                )
+        })
+    }
+
+    /// Aborts a connected TCP stream on final close with zero linger.
+    /// An explicit write shutdown has already committed to orderly close.
+    pub fn abort_tcp(&mut self, id: SocketId) {
+        if let Ok(s) = self.get(id)
+            && !s.write_closed
+            && matches!(s.tcp.state, Established | CloseWait)
+            && let (Some(local), Some(peer)) = (s.local, s.peer)
+        {
+            let _ = self.reset(local, peer, 0, s.tcp.next, ACK, 0);
+            self.remove(id);
+        } else {
+            self.close(id);
         }
     }
 

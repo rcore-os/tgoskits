@@ -35,7 +35,7 @@ mod request;
 #[cfg(feature = "metrics")]
 mod snmp;
 #[cfg(feature = "metrics")]
-pub use snmp::SnmpStats;
+pub use snmp::{SnmpStats, UdpFanout};
 #[cfg(feature = "tcp")]
 mod send;
 #[cfg(feature = "tcp")]
@@ -500,6 +500,9 @@ impl Stack {
         if self.get(id)?.kind == Kind::Tcp {
             return self.send_tcp_packet(id, packet);
         }
+        if self.get(id)?.kind == Kind::Udp {
+            return self.send_udp_packet(id, packet, &[], src, dst, None);
+        }
         if packet.len() > 65535 {
             return Err(Error::MessageTooLong);
         }
@@ -535,8 +538,8 @@ impl Stack {
         let s = self.get_mut(id)?;
         if read {
             s.read_closed = true;
-            s.packets.clear();
-            s.bytes = s.errors.iter().map(|e| e.payload.len()).sum();
+            // Datagram shutdown changes readiness without discarding queued
+            // packets or excluding future arrivals from demultiplexing.
             #[cfg(feature = "tcp")]
             s.tcp.rx.clear();
         }
@@ -709,7 +712,43 @@ impl Stack {
         dst: Option<SocketAddr>,
         hop_limit: Option<u8>,
     ) -> R<usize> {
+        self.send_payload(id, (None, data), src, dst, hop_limit)
+    }
+
+    /// Emit a UDP datagram from shared pages followed by ordinary send bytes.
+    /// No intermediate contiguous payload is allocated.
+    pub fn send_udp_packet(
+        &mut self,
+        id: SocketId,
+        packet: &ax_net_buffer::Packet,
+        suffix: &[u8],
+        src: IpAddr,
+        dst: Option<SocketAddr>,
+        hop_limit: Option<u8>,
+    ) -> R<usize> {
+        if self.get(id)?.kind != Kind::Udp {
+            return Err(Error::Invalid);
+        }
+        self.send_payload(id, (Some(packet), suffix), src, dst, hop_limit)
+    }
+
+    fn send_payload(
+        &mut self,
+        id: SocketId,
+        (prefix, data): (Option<&ax_net_buffer::Packet>, &[u8]),
+        src: IpAddr,
+        dst: Option<SocketAddr>,
+        hop_limit: Option<u8>,
+    ) -> R<usize> {
+        let len = data
+            .len()
+            .checked_add(prefix.map_or(0, ax_net_buffer::Packet::len))
+            .ok_or(Error::MessageTooLong)?;
         let s = self.get_mut(id)?;
+        #[cfg(feature = "tcp")]
+        if s.detached {
+            return Err(Error::Closed);
+        }
         if let Some(e) = s.error {
             if s.kind == Kind::Udp {
                 s.error = None;
@@ -736,10 +775,10 @@ impl Stack {
         }
         let max_payload = if src.is_ipv4() { 65515 } else { 65535 };
         let transport = if kind == Kind::Udp { 8 } else { 0 };
-        if data.len() > max_payload - transport {
+        if len > max_payload - transport {
             return Err(Error::MessageTooLong);
         }
-        if data.len() > opts.send_buf {
+        if len > opts.send_buf {
             #[cfg(feature = "metrics")]
             if kind == Kind::Udp && dst.is_ipv4() {
                 self.snmp.udp_sndbuf_errors += 1;
@@ -755,7 +794,7 @@ impl Stack {
         let result = if let Kind::Raw(proto) = kind {
             self.emit(local.ip(), dst.ip(), proto, opts, data)
         } else if let Kind::Ping(proto) = kind {
-            if data.len() < 8 || data[0] != if proto == 1 { 8 } else { 128 } || data[1] != 0 {
+            if len < 8 || data[0] != if proto == 1 { 8 } else { 128 } || data[1] != 0 {
                 return Err(Error::Invalid);
             }
             let mut echo = data.to_vec();
@@ -765,13 +804,18 @@ impl Stack {
             echo[2..4].copy_from_slice(&checksum.to_be_bytes());
             self.emit(local.ip(), dst.ip(), proto, opts, &echo)
         } else {
-            let n = u16::try_from(8 + data.len()).map_err(|_| Error::Invalid)?;
+            let n = u16::try_from(8 + len).map_err(|_| Error::Invalid)?;
             let mut b = Vec::with_capacity(n.into());
             b.extend(local.port().to_be_bytes());
             b.extend(dst.port().to_be_bytes());
             b.extend(n.to_be_bytes());
             b.extend([0, 0]);
-            b.extend(data);
+            if let Some(packet) = prefix {
+                for chunk in packet.chunks() {
+                    b.extend_from_slice(chunk);
+                }
+            }
+            b.extend_from_slice(data);
             let check = sum(local.ip(), dst.ip(), 17, &b);
             b[6..8].copy_from_slice(&if check == 0 { 65535 } else { check }.to_be_bytes());
             self.emit(local.ip(), dst.ip(), 17, opts, &b)
@@ -814,7 +858,7 @@ impl Stack {
                 self.events.insert(id);
             }
         }
-        result.map(|()| data.len())
+        result.map(|()| len)
     }
 
     pub fn available(&self, id: SocketId) -> R<usize> {
@@ -829,6 +873,10 @@ impl Stack {
     /// Peeking keeps data queued. A pending UDP error is consumed even with MSG_PEEK.
     pub fn peek(&mut self, id: SocketId, out: &mut [u8]) -> R<Received> {
         let s = self.get_mut(id)?;
+        #[cfg(feature = "tcp")]
+        if s.detached {
+            return Err(Error::Closed);
+        }
         if s.kind == Kind::Udp
             && let Some(e) = s.error.take()
         {
@@ -844,6 +892,7 @@ impl Stack {
                 ..*meta
             });
         }
+        #[cfg(feature = "tcp")]
         let empty = SocketAddr::new(
             if s.v6 {
                 Ipv6Addr::UNSPECIFIED.into()
@@ -886,18 +935,9 @@ impl Stack {
         if let Some(error) = s.error {
             return Err(error);
         }
-        if !s.read_closed {
-            return Err(Error::WouldBlock);
-        }
-        Ok(Received {
-            len: 0,
-            total: 0,
-            interface: 0,
-            ttl: 0,
-            tos: 0,
-            src: s.present(s.peer.unwrap_or(empty)),
-            dst: s.present(s.local.unwrap_or(empty)),
-        })
+        // A nonblocking datagram lookup only reports actual records.
+        // The blocking ABI resolves a closed, empty queue to EOF.
+        Err(Error::WouldBlock)
     }
 
     /// Consume a stream prefix or one complete datagram, even after a truncated read.
@@ -968,7 +1008,6 @@ impl Stack {
             let s = self.sockets.get_mut(&id).unwrap();
             if s.kind == Kind::Raw(f.proto)
                 && s.v6 == f.src.is_ipv6()
-                && !s.read_closed
                 && s.local
                     .is_none_or(|a| a.ip().is_unspecified() || a.ip() == f.dst)
                 && s.peer.is_none_or(|a| a.ip() == f.src)
@@ -980,7 +1019,9 @@ impl Stack {
                     SocketAddr::new(f.src, 0),
                     SocketAddr::new(f.dst, 0),
                     f.packet,
-                ) {
+                )
+                .is_ok()
+                {
                     self.requests.notify(id);
                     self.events.insert(id);
                 }
@@ -989,8 +1030,135 @@ impl Stack {
         raw
     }
 
+    fn input_udp(
+        &mut self,
+        interface: u32,
+        f: Frame<'_>,
+        broadcast: bool,
+        raw: bool,
+        _account: bool,
+    ) -> R<bool> {
+        let b = f.body;
+        let Ok(h) = etherparse::UdpHeaderSlice::from_slice(b) else {
+            #[cfg(feature = "metrics")]
+            if _account && f.src.is_ipv4() {
+                self.snmp.udp_in_errors += 1;
+            }
+            return Err(Error::Invalid);
+        };
+        let n = h.length() as usize;
+        if n < 8 || n > b.len() {
+            #[cfg(feature = "metrics")]
+            if _account && f.src.is_ipv4() {
+                self.snmp.udp_in_errors += 1;
+            }
+            return Err(Error::Invalid);
+        }
+        if (h.checksum() == 0 && f.src.is_ipv6())
+            || (h.checksum() != 0 && sum(f.src, f.dst, 17, &b[..n]) != 0)
+        {
+            #[cfg(feature = "metrics")]
+            if _account && f.src.is_ipv4() {
+                self.snmp.udp_in_errors += 1;
+                self.snmp.udp_in_csum_errors += 1;
+            }
+            return Err(Error::Invalid);
+        }
+        let src = SocketAddr::new(f.src, h.source_port());
+        let dst = SocketAddr::new(f.dst, h.destination_port());
+        let members = self.groups.get(&(interface, f.dst));
+        let all = f.dst.is_multicast() || broadcast;
+        let mut matched = false;
+        let mut best = None;
+        for &id in self
+            .ports
+            .get(&(Kind::Udp, dst.port()))
+            .into_iter()
+            .flatten()
+        {
+            let s = self.sockets.get_mut(&id).unwrap();
+            if s.kind != Kind::Udp || !s.matches(dst, src) {
+                continue;
+            }
+            if f.dst.is_multicast() && !members.is_some_and(|g| g.members.contains(&id)) {
+                continue;
+            }
+            if all {
+                matched = true;
+                match s.enqueue(interface, f, src, dst, &b[8..n]) {
+                    Ok(()) => {
+                        self.requests.notify(id);
+                        self.events.insert(id);
+                    }
+                    Err(_error) =>
+                    {
+                        #[cfg(feature = "metrics")]
+                        if f.dst.is_ipv4() {
+                            self.snmp.udp_drop(_error);
+                        }
+                    }
+                }
+            } else {
+                let rank = (
+                    s.peer.is_some(),
+                    !s.local.unwrap().ip().is_unspecified(),
+                    s.v6 == dst.is_ipv6(),
+                );
+                let score = if s.opts.reuse_port {
+                    self.affinity(id, dst, src)
+                } else {
+                    id
+                };
+                best = best.max(Some((rank, score, id)));
+            }
+        }
+        if let Some((_, _, id)) = best {
+            match self.get_mut(id)?.enqueue(interface, f, src, dst, &b[8..n]) {
+                Ok(()) => {
+                    self.requests.notify(id);
+                    self.events.insert(id);
+                }
+                Err(_error) =>
+                {
+                    #[cfg(feature = "metrics")]
+                    if f.dst.is_ipv4() {
+                        self.snmp.udp_drop(_error);
+                    }
+                }
+            }
+        } else if !all {
+            #[cfg(feature = "metrics")]
+            if f.dst.is_ipv4() {
+                self.snmp.udp_no_ports += 1;
+            }
+            if cfg!(feature = "icmp") {
+                self.port_unreachable(f)?;
+            }
+            if !raw {
+                return Err(Error::Refused);
+            }
+        }
+
+        Ok(matched)
+    }
+
     fn deliver(&mut self, interface: u32, f: Frame<'_>, broadcast: bool) -> R<()> {
         let raw = self.notify_raw(interface, f);
+        #[cfg(feature = "metrics")]
+        if f.src.is_ipv4() {
+            let known = match f.proto {
+                1 => cfg!(feature = "icmp"),
+                2 => cfg!(feature = "multicast"),
+                6 => cfg!(feature = "tcp"),
+                17 => cfg!(feature = "udp"),
+                _ => false,
+            };
+            if known || raw {
+                self.snmp.ip_in_delivers += 1;
+            } else {
+                self.snmp.ip_in_unknown_protos += 1;
+            }
+        }
         let broadcast = broadcast || f.dst == Ipv4Addr::BROADCAST;
         if cfg!(feature = "multicast")
             && (f.proto == 2 || (f.proto == 58 && matches!(f.body.first(), Some(130..=132))))
@@ -1019,109 +1187,32 @@ impl Stack {
                 result
             }
             17 if cfg!(feature = "udp") => {
-                let Ok(h) = etherparse::UdpHeaderSlice::from_slice(b) else {
-                    #[cfg(feature = "metrics")]
-                    if f.src.is_ipv4() {
-                        self.snmp.udp_in_errors += 1;
-                    }
-                    return Err(Error::Invalid);
-                };
-                let n = h.length() as usize;
-                if n < 8 || n > b.len() {
-                    #[cfg(feature = "metrics")]
-                    if f.src.is_ipv4() {
-                        self.snmp.udp_in_errors += 1;
-                    }
-                    return Err(Error::Invalid);
-                }
-                if (h.checksum() == 0 && f.src.is_ipv6())
-                    || (h.checksum() != 0 && sum(f.src, f.dst, 17, &b[..n]) != 0)
-                {
-                    #[cfg(feature = "metrics")]
-                    if f.src.is_ipv4() {
-                        self.snmp.udp_in_errors += 1;
-                        self.snmp.udp_in_csum_errors += 1;
-                    }
-                    return Err(Error::Invalid);
-                }
-                let src = SocketAddr::new(f.src, h.source_port());
-                let dst = SocketAddr::new(f.dst, h.destination_port());
-                let members = self.groups.get(&(interface, f.dst));
-                let all = f.dst.is_multicast() || broadcast;
+                let _matched = self.input_udp(interface, f, broadcast, raw, true)?;
                 #[cfg(feature = "metrics")]
-                let mut matched = false;
-                let mut best = None;
-                for &id in self
-                    .ports
-                    .get(&(Kind::Udp, dst.port()))
-                    .into_iter()
-                    .flatten()
-                {
-                    let s = self.sockets.get_mut(&id).unwrap();
-                    if s.kind != Kind::Udp || s.read_closed || !s.matches(dst, src) {
-                        continue;
-                    }
-                    if f.dst.is_multicast() && !members.is_some_and(|g| g.members.contains(&id)) {
-                        continue;
-                    }
-                    if all {
-                        #[cfg(feature = "metrics")]
-                        {
-                            matched = true;
-                        }
-                        if s.enqueue(interface, f, src, dst, &b[8..n]) {
-                            self.requests.notify(id);
-                            self.events.insert(id);
-                        } else {
-                            #[cfg(feature = "metrics")]
-                            if f.dst.is_ipv4() {
-                                self.snmp.udp_drop();
-                            }
-                        }
-                    } else {
-                        let rank = (
-                            s.peer.is_some(),
-                            !s.local.unwrap().ip().is_unspecified(),
-                            s.v6 == dst.is_ipv6(),
-                        );
-                        let score = if s.opts.reuse_port {
-                            self.affinity(id, dst, src)
-                        } else {
-                            id
-                        };
-                        best = best.max(Some((rank, score, id)));
-                    }
-                }
-                if let Some((_, _, id)) = best {
-                    if self.get_mut(id)?.enqueue(interface, f, src, dst, &b[8..n]) {
-                        self.requests.notify(id);
-                        self.events.insert(id);
-                    } else {
-                        #[cfg(feature = "metrics")]
-                        if f.dst.is_ipv4() {
-                            self.snmp.udp_drop();
-                        }
-                    }
-                } else if !all {
-                    #[cfg(feature = "metrics")]
-                    if f.dst.is_ipv4() {
-                        self.snmp.udp_no_ports += 1;
-                    }
-                    if cfg!(feature = "icmp") {
-                        self.port_unreachable(f)?;
-                    }
-                    if !raw {
-                        return Err(Error::Refused);
-                    }
-                }
-                #[cfg(feature = "metrics")]
-                if all && !matched && f.dst.is_ipv4() {
+                if (broadcast || f.dst.is_multicast()) && !_matched && f.dst.is_ipv4() {
                     self.snmp.udp_ignored_multi += 1;
                 }
                 Ok(())
             }
             1 | 58 if cfg!(feature = "icmp") && (f.proto == 1) == f.src.is_ipv4() => {
-                if b.len() < 8 || sum(f.src, f.dst, f.proto, b) != 0 {
+                let bad_sum = sum(f.src, f.dst, f.proto, b) != 0;
+                #[cfg(feature = "metrics")]
+                if f.proto == 1 {
+                    self.snmp.icmp_in_msgs += 1;
+                    if bad_sum || b.len() < 8 {
+                        self.snmp.icmp_in_errors += 1;
+                        self.snmp.icmp_in_csum_errors += u64::from(bad_sum);
+                    } else {
+                        *self.snmp.icmp_types.entry(u16::from(b[0])).or_default() += 1;
+                        if (b[0] > 18 && !matches!(b[0], 42 | 43))
+                            || ((broadcast || f.dst.is_multicast())
+                                && !matches!(b[0], 17 | 18 | 42))
+                        {
+                            self.snmp.icmp_in_errors += 1;
+                        }
+                    }
+                }
+                if b.len() < 8 || bad_sum {
                     return Err(Error::Invalid);
                 }
                 if !broadcast {
@@ -1137,11 +1228,10 @@ impl Stack {
                             .flatten()
                         {
                             let s = self.sockets.get_mut(&socket).unwrap();
-                            if !s.read_closed
-                                && s.peer.is_none_or(|a| a.ip() == f.src)
+                            if s.peer.is_none_or(|a| a.ip() == f.src)
                                 && s.local
                                     .is_some_and(|a| a.ip().is_unspecified() || a.ip() == f.dst)
-                                && s.enqueue(interface, f, src, dst, b)
+                                && s.enqueue(interface, f, src, dst, b).is_ok()
                             {
                                 self.requests.notify(socket);
                                 self.events.insert(socket);
@@ -1171,6 +1261,13 @@ impl Stack {
     #[cfg(feature = "metrics")]
     pub fn metrics(&self) -> Metrics {
         self.metrics
+    }
+
+    /// Inspect the next IP packet without transferring it or releasing
+    /// blocked writers. A caller can choose a bounded local delivery path
+    /// without taking ownership of a packet intended for a device.
+    pub fn front_packet(&self) -> Option<&[u8]> {
+        self.out.front().map(Vec::as_slice)
     }
 
     pub fn pop_packet(&mut self) -> Option<Vec<u8>> {
@@ -1251,7 +1348,24 @@ impl Stack {
     }
 }
 
+enum EnqueueError {
+    Full,
+    Memory,
+}
+
 impl Socket {
+    fn reserve_datagram(&mut self, length: usize) -> Result<Vec<u8>, EnqueueError> {
+        self.packets
+            .try_reserve(1)
+            .map_err(|_| EnqueueError::Memory)?;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(length)
+            .map_err(|_| EnqueueError::Memory)?;
+
+        Ok(payload)
+    }
+
     fn enqueue(
         &mut self,
         interface: u32,
@@ -1259,10 +1373,12 @@ impl Socket {
         src: SocketAddr,
         dst: SocketAddr,
         b: &[u8],
-    ) -> bool {
-        if self.bytes + b.len() > self.opts.recv_buf || self.packets.len() >= 1024 {
-            return false;
+    ) -> Result<(), EnqueueError> {
+        if b.len() > self.opts.recv_buf.saturating_sub(self.bytes) || self.packets.len() >= 1024 {
+            return Err(EnqueueError::Full);
         }
+        let mut payload = self.reserve_datagram(b.len())?;
+        payload.extend_from_slice(b);
         self.bytes += b.len();
         self.packets.push_back((
             Received {
@@ -1274,8 +1390,8 @@ impl Socket {
                 src,
                 dst,
             },
-            b.to_vec(),
+            payload,
         ));
-        true
+        Ok(())
     }
 }

@@ -112,6 +112,29 @@ fn reverse_fragment_delivery_is_interface_scoped_and_lossless() {
         assert_eq!(output, data);
         s.consume(id, output.len()).unwrap();
         s.advance(30000, 1);
+        #[cfg(feature = "metrics")]
+        if ip.is_ipv4() {
+            let stats = s.snmp_stats();
+            assert_eq!((stats.ip_in_receives, stats.ip_in_delivers), (4, 1));
+            assert_eq!(
+                (
+                    stats.ip_reasm_reqds,
+                    stats.ip_reasm_oks,
+                    stats.ip_reasm_timeout,
+                    stats.ip_reasm_fails
+                ),
+                (4, 1, 1, 1)
+            );
+            assert_eq!(
+                (
+                    stats.ip_out_requests,
+                    stats.ip_out_transmits,
+                    stats.ip_frag_oks,
+                    stats.ip_frag_creates
+                ),
+                (1, 3, 1, 3)
+            );
+        }
         assert_eq!(s.next_deadline(), None);
     }
 }
@@ -544,4 +567,49 @@ fn packet_too_big_updates_only_the_quoted_path_and_expires() {
     assert_eq!(s.pop_error(client).unwrap().origin, 1);
     s.advance(600_000, 1);
     assert_eq!(s.path_mtu(src.into(), remote.ip()), 1500);
+}
+
+#[cfg(all(feature = "udp", feature = "multicast", feature = "metrics"))]
+#[test]
+fn multicast_accounting_follows_the_datagram_across_port_shards() {
+    use ax_net::UdpFanout;
+    let group: IpAddr = "239.2.3.4".parse().unwrap();
+    let destination = SocketAddr::new(group, 9000);
+    let mut source = Stack::new(Config::default());
+    let tx = source.open(Kind::Udp, false).unwrap();
+    source.send(tx, b"test", LOCAL, Some(destination)).unwrap();
+    let mut packet = source.pop_packet().unwrap();
+    let mut a = Stack::new(Config::default());
+    let mut b = Stack::new(Config::default());
+    let socket = b.open(Kind::Udp, false).unwrap();
+    b.bind(socket, destination).unwrap();
+    let deliver = |a: &mut Stack, b: &mut Stack, p: &[u8], expected| {
+        let fanout = UdpFanout::new(2);
+        assert_eq!(a.ingress_fanout(1, p, &fanout), expected);
+        assert_eq!(b.ingress_fanout(1, p, &fanout), expected);
+    };
+    deliver(&mut a, &mut b, &packet, Ok(()));
+    b.join(socket, 1, LOCAL, group).unwrap();
+    let mut opts = *b.options(socket).unwrap();
+    opts.recv_buf = 4;
+    b.set_options(socket, opts).unwrap();
+    deliver(&mut b, &mut a, &packet, Ok(()));
+    deliver(&mut a, &mut b, &packet, Ok(()));
+    assert_eq!(b.peek(socket, &mut []).unwrap().total, 4);
+    b.consume(socket, 4).unwrap();
+    packet[28] ^= 1;
+    deliver(&mut a, &mut b, &packet, Err(Error::Invalid));
+    let mut stats = a.snmp_stats();
+    stats += b.snmp_stats();
+    assert_eq!((stats.ip_in_receives, stats.ip_in_delivers), (4, 4));
+    assert_eq!((stats.udp_in_datagrams, stats.udp_ignored_multi), (1, 1));
+    assert_eq!(
+        (
+            stats.udp_in_errors,
+            stats.udp_in_csum_errors,
+            stats.udp_rcvbuf_errors,
+            stats.udp_mem_errors
+        ),
+        (2, 1, 1, 0)
+    );
 }
