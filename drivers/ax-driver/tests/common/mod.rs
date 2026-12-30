@@ -20,6 +20,11 @@ use axklib::{
 
 struct HostLocks;
 
+// SAFETY: these host test binaries have no kernel mutex provider. Their
+// sessions may block host threads, and the wait hook does not re-enter.
+#[cfg(all(feature = "rknpu", not(target_os = "none")))]
+ax_sync::bind_host_mutex!(unsafe || {});
+
 // SAFETY: this host fixture uses atomics for exclusive access and supplies
 // no kernel scheduling or IRQ operations. Every success is paired with one
 // Release store, using the same originating host thread's acquisition token.
