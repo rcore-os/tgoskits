@@ -59,6 +59,13 @@ impl DmaMemoryAccess {
         self.state.store(GATE_QUARANTINED, Ordering::Release);
     }
 
+    pub(crate) fn check_not_quarantined(&self) -> Result<(), DmaAccessError> {
+        if self.state.load(Ordering::Acquire) == GATE_QUARANTINED {
+            return Err(DmaAccessError::Quarantined);
+        }
+        Ok(())
+    }
+
     /// Takes the exclusive reservation used by CPU access, exclusive mappings
     /// and shared writes.
     pub(crate) fn reserve(self: &Arc<Self>) -> Result<MemoryReservation, DmaAccessError> {
@@ -415,6 +422,10 @@ impl DmaMapping {
     /// and does not grant access.
     pub fn shares_access_gate(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0.gate, &other.0.gate)
+    }
+
+    pub(crate) fn check_not_quarantined(&self) -> Result<(), DmaAccessError> {
+        self.0.gate.check_not_quarantined()
     }
 
     /// Reserves the gate for one new access epoch in `direction`.

@@ -484,6 +484,7 @@ impl DmaAccessPool {
         mapping: &DmaMapping,
         direction: DmaDirection,
     ) -> Result<DmaAccessId, DmaAccessError> {
+        mapping.check_not_quarantined()?;
         let serial = self
             .last_serial
             .checked_add(1)
