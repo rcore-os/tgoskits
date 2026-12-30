@@ -115,15 +115,16 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     }
 
     let fixture = make_shared_pages(2, 2 * PAGE_SIZE)?;
-    if bind_shared_via(
-        &backend,
-        fixture.pages,
-        DmaDirection::ToDevice,
-        DmaConstraints::new(u64::MAX),
-    )?
-    .is_ok()
-    {
-        return Err("a failed second shared page mapping was published");
+    if !matches!(
+        bind_shared_via(
+            &backend,
+            fixture.pages,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(u64::MAX),
+        )?,
+        Err(DmaAccessError::Dma(DmaError::NoMemory))
+    ) {
+        return Err("shared page-table OOM was not reported as NoMemory");
     }
     if domain.mapped_pages.load(Ordering::SeqCst) != 0
         || domain.unmap_calls.load(Ordering::SeqCst) != 1
@@ -668,9 +669,9 @@ fn verify_partial_mapping_rollback() -> Result<(), &'static str> {
             RecordKind::Contiguous,
             MapPermissions::READ | MapPermissions::WRITE,
         ),
-        Err(DmaError::MappingFailed)
+        Err(DmaError::NoMemory)
     ) {
-        return Err("partial mapping failure did not return MappingFailed");
+        return Err("partial mapping OOM failure did not return NoMemory");
     }
     if domain.mapped_pages.load(Ordering::SeqCst) != 0
         || domain.unmap_calls.load(Ordering::SeqCst) != 1

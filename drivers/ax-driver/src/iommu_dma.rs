@@ -41,7 +41,7 @@ use dma_api::{
     DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaOp,
     DmaPhysAddr, DmaPhysRun, DmaSegment, SharedBinding, SharedPages,
 };
-use rdif_iommu::{IommuDomain, MapPermissions};
+use rdif_iommu::{IommuDomain, IommuError, MapPermissions};
 
 const PAGE_SIZE: usize = 4096;
 
@@ -359,21 +359,17 @@ impl IommuDma {
             PAGE_SIZE,
             Some(page),
         )?;
-        if self
-            .domain
-            .map_pages(
-                iova,
-                page,
-                PAGE_SIZE,
-                MapPermissions::WRITE | MapPermissions::MMIO,
-            )
-            .is_err()
-        {
+        if let Err(error) = self.domain.map_pages(
+            iova,
+            page,
+            PAGE_SIZE,
+            MapPermissions::WRITE | MapPermissions::MMIO,
+        ) {
             // A single-page map must be atomic on failure. The SMMUv3 core
             // checks and allocates its leaf table before publishing the PTE.
             let removed = self.records.lock_irqsave().remove(&iova);
             drop(removed);
-            return Err(DmaError::MappingFailed);
+            return Err(map_install_error(error));
         }
         self.finish_reservation(iova, RecordKind::Mmio, None);
         Ok(MsiMapping {
@@ -646,16 +642,12 @@ impl IommuDma {
         let mut mapped = 0usize;
         while mapped < extent.mapped_len {
             let offset = mapped as u64;
-            if self
-                .domain
-                .map_pages(
-                    iova + offset,
-                    physical.as_u64() + offset,
-                    PAGE_SIZE,
-                    permissions,
-                )
-                .is_err()
-            {
+            if let Err(error) = self.domain.map_pages(
+                iova + offset,
+                physical.as_u64() + offset,
+                PAGE_SIZE,
+                permissions,
+            ) {
                 let rollback = if mapped == 0 {
                     Ok(())
                 } else {
@@ -673,7 +665,7 @@ impl IommuDma {
                 let backing = self
                     .take_pending_backing(iova)
                     .expect("pending reservation must hold its backing");
-                return Err(release_unpublished(backing, DmaError::MappingFailed));
+                return Err(release_unpublished(backing, map_install_error(error)));
             }
             mapped += PAGE_SIZE;
         }
@@ -1051,10 +1043,10 @@ fn map_shared_pages(
         while offset < run.len.get() {
             let iova_page = iova + mapped as u64;
             let physical_page = run.start.as_u64() + offset as u64;
-            if backend
-                .domain
-                .map_pages(iova_page, physical_page, PAGE_SIZE, permissions)
-                .is_err()
+            if let Err(error) =
+                backend
+                    .domain
+                    .map_pages(iova_page, physical_page, PAGE_SIZE, permissions)
             {
                 let rollback_err =
                     mapped != 0 && backend.domain.unmap_and_sync(iova, mapped).is_err();
@@ -1067,7 +1059,7 @@ fn map_shared_pages(
                     // SAFETY: rollback succeeded or nothing was mapped.
                     let _ = unsafe { backing.release() };
                 }
-                return Err(DmaError::MappingFailed.into());
+                return Err(map_install_error(error).into());
             }
             mapped += PAGE_SIZE;
             offset += PAGE_SIZE;
@@ -1369,6 +1361,18 @@ fn cpu_pointer(segment: PageSegment) -> Result<NonNull<u8>, DmaError> {
 fn non_cacheable_error(error: KlibError) -> DmaError {
     match error {
         KlibError::NoMemory => DmaError::NoMemory,
+        _ => DmaError::MappingFailed,
+    }
+}
+
+/// Maps an IOMMU page-table install failure onto the DMA error reported to callers.
+///
+/// Allocation exhaustion stays [`DmaError::NoMemory`]; other install failures
+/// remain [`DmaError::MappingFailed`]. Rollback failures are reported separately
+/// as [`DmaError::UnmapFailed`].
+fn map_install_error(error: IommuError) -> DmaError {
+    match error {
+        IommuError::OutOfMemory => DmaError::NoMemory,
         _ => DmaError::MappingFailed,
     }
 }
@@ -1703,7 +1707,7 @@ mod panic_tests {
                         0x1000,
                         Record {
                             len: PAGE_SIZE,
-                            kind: RecordKind::Mmio,
+                            kind: RecordKind::Pending,
                             backing: None,
                             shared_runs: None,
                         },
