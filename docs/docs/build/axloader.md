@@ -186,12 +186,12 @@ cargo xtask axloader build --preset qemu-aarch64
 cargo xtask axloader build --preset orangepi-5-plus
 cargo xtask axloader build --preset roc-rk3568-pc
 
-# 运行 QEMU 回归（含宿主测试、只读 ext4 探测、负向检查与二次内核启动）
+# 运行 QEMU 回归（含宿主测试、只读 ext4 探测、UDP 发现、负向检查与二次内核启动）
 cargo xtask axloader test qemu --target aarch64-unknown-none-softfloat
 
-# 运行远端板卡验证（默认 --transport session；宿主可达板卡 IP 时可显式指定 --transport direct）
+# 常规板池验证使用默认的 session 模式
 cargo xtask axloader test board --board orangepi-5-plus --transport session
-cargo xtask axloader test board --board roc-rk3568-pc --transport direct
+cargo xtask axloader test board --board roc-rk3568-pc --transport session
 
 # 传入自定义未压缩可重定位 AArch64 Image 与可选伴随文件
 cargo xtask axloader test board --board orangepi-5-plus \
@@ -202,6 +202,27 @@ cargo xtask axloader test board --board orangepi-5-plus \
   --cmdline "console=ttyS2,1500000 rdinit=/init axrun=test1" \
   --success-regex "AXLOADER_INIT_OK pid=1 .*axrun=test1"
 ```
+
+板池通过 UDP 2998 广播发现运行 v7 服务的装载器。若能访问板端 `GET /api/v1/status`，但板池仍显示 `waiting_device`，请检查板端串口是否出现 `loader_discovery_error`，并确认板池网口能收到该板 MAC 发出的广播。`announce_status()` 为发现套接字单独启用 `SO_BROADCAST`，发送失败后会在下一周期重试。QEMU 用例通过 `wait_for_discovery()` 最多等待 6 秒，由 `has_discovery()` 检查以太网广播、默认用户网络的 IPv4 目的地址 `10.0.2.255` 和 UDP 目的端口 `2998`，再核对广播源 IP 与本轮 `network_ready` 报告的地址，以及广播与 HTTP 返回的设备身份。
+
+ROC-RK3568-PC 的独立 Axloader 测例通过 HTTP Boot 加载本次构建的 ARM64 `Image`。
+板载 Axloader 需要在 DWMAC 关停复位后写回原 MAC。若设备树未提供有效地址，下一阶段的驱动会从站地址寄存器读取。两处均无有效地址时，请先更新板载 Axloader。
+测例要求从 `PARTLABEL=boot` 严格只读打开 `/rk3568-firefly-roc-pc-se.dtb`，串口须出现含非零长度、SHA-256 和卷标识的 `axloader_file_ok`。
+板测可通过 `axloader.file=/boot/rk-kernel.dtb` 指定不含空格的文件路径，未指定时使用默认路径。长度、摘要和 `volume=disk` 开头的磁盘标识必须出现在同一行。
+遇到 `mount:unclean_state` 时，先在原挂载系统中正常卸载该分区，再运行测例。即使后续网络交接完成，文件探测失败仍会导致整项测试失败。
+
+要验证 GMAC 交接，先准备启用了 `ax-driver/rk3568-gmac` 和 Info 日志的 StarryOS ARM64 Image。可复用 RK3568 的 `block-rw-bench` 产生的 `starry.bin`。在仓库根目录执行以下命令，按需追加 `--server`、`--board-id` 或 `--board-config`。
+
+```bash
+cargo xtask axloader test board --board roc-rk3568-pc --transport session \
+  --kernel target/aarch64-unknown-none-softfloat/release/starry.bin \
+  --cmdline "root=PARTLABEL=rootfs ro axfs.root_only rootfstype=ext4 console=ttyFIQ0 earlycon=uart8250,mmio32,0xfe660000 irqchip.gicv3_nolpi=1 init=/bin/sh" \
+  --success-regex 'eth[0-9]+: DHCP acquired address '
+```
+
+命令自动检查 StarryOS 是否取得 DHCP 租约。验证 MAC 交接还需手动核对串口日志。以 `axloader_fetch_ok` 之后的 `runtime_handoff_devices_stopped` 为界，确认同一网口前后的 `link up` 地址一致，且 StarryOS 的 `DWMAC station address from register` 显示该地址。若 StarryOS 使用了设备树预置地址，就无法据此确认寄存器恢复。
+
+ROC-RK3568-PC 的 AxVisor Linux 测例在 `board-roc-rk3568-pc.toml` 中设置 `http_boot_image = true`。板池使用 HTTP Boot 时，ostool 从本次构建的 AxVisor ELF 生成并上传原始 ARM64 `Image`。这份镜像用于启动 AxVisor，Linux 客户机内核仍由虚拟机配置中的 `kernel_path` 指定。
 
 每个预设的装载器产物分别放在 `$CARGO_TARGET_DIR/axbuild/axloader/presets/<preset>/` 下。默认根目录为工作区的 `target/`。这样三种配置即使同时编译，也不会在准备 FIT 或启动 QEMU 时误用同名产物。
 
@@ -240,9 +261,21 @@ cargo xtask axloader test board --board orangepi-5-plus \
 
 自动选择不向候选设备发送中断或探测字符。多口转接器可能共用序列号，遇到歧义应指定接口或物理路径。U-Boot 加载 FIT 后，宿主还要从同一控制台核对本轮身份帧。`--transport direct` 只选择网络传输方式，板测仍需确认 `bound`，不会自动放宽为串口协议的 `direct` 授权。
 
-临时联调时，板池中的启动方式保持 `uboot`。即使服务器升级到 `ostool-server 0.11.3`，这条路径仍由板端从会话文件服务下载启动资源。服务器主动推送需要板卡登记为 `httpboot`。`--transport direct` 则由执行命令的宿主直接连接设备。
+选用 `--transport session` 时，板池可以通过 U-Boot 或板载 Axloader 启动待测镜像。登记为 `httpboot` 的板卡由服务器推送待测镜像，随后由待测 Axloader 从会话文件服务下载目标内核。
 
-`session` 模式复用现有 `ostool-server` U-Boot 板卡租约，无需升级服务端。`aarch64_board.rs` 将 `kernel.bin` 及清单声明的同级 `target.dtb`、`initramfs.bin` 暂存为 `ostool` 临时会话文件，把紧凑 `DeviceBootJob` JSON 的 SHA-256 写入临时 U-Boot `bootargs` 的 `axloader.fetch=<64位小写十六进制>`；板端输出的身份帧与本轮 `axloader.seed` 一致且出现 `axloader_fetch_ready` 后，宿主经受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`boot/axloader/src/boot_fetch.rs` 先校验清单 SHA-256 与 `axloader.fetch=` 一致，再以明文 HTTP/1.1 GET（限定 IPv4:port/path，拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`）下载内核，存在 `dtb` 或 `initramfs` 时将末尾 `/kernel.bin` 替换为 `/target.dtb` 或 `/initramfs.bin`。逐项核对 `Content-Length` 与 SHA-256 后复用同一个 `BootJobStore` 与 `Arm64Backend` 准备交接。`session` 模式不是 v7 入站事务，也不声称完成了 v7 上传。
+板载 Axloader 也可能输出文件探测结果和身份帧。无论通过 U-Boot、HTTP Boot 还是指定预构建的 `Image` 启动，板测都使用本轮标记隔离串口日志。待测 Axloader 在探测文件前输出独立一行 `axloader_probe_start: <seed>`。`session` 与 `direct` 只接受本轮 `axloader.seed` 对应的完整标记行之后的证据。标记缺失时测试不会通过，标记后出现冲突的身份帧仍会导致失败。
+
+**可选的实板直连验证**
+
+仅当运行 `cargo xtask` 的宿主能够直接访问板端 HTTP v7 服务（默认 TCP 2999）时使用以下命令。宿主只能访问板池服务器时，使用上面的 `session` 模式即可。AArch64 QEMU 的直接启动检查使用本机端口转发，不依赖板池内网。
+
+```bash
+cargo xtask axloader test board --board roc-rk3568-pc --transport direct
+```
+
+**板池会话与直连的协议区别**
+
+`session` 模式复用现有 `ostool-server` 板卡租约。`aarch64_board.rs` 将 `kernel.bin` 及清单声明的同级 `target.dtb`、`initramfs.bin` 暂存为 `ostool` 临时会话文件，把紧凑 `DeviceBootJob` JSON 的 SHA-256 写入待测镜像的临时 `bootargs` 的 `axloader.fetch=<64位小写十六进制>`；板端输出的身份帧与本轮 `axloader.seed` 一致且出现 `axloader_fetch_ready` 后，宿主经受管串口发送 `AXFETCH ${sessionFile:kernel.bin} <manifest-json>`。`boot/axloader/src/boot_fetch.rs` 先校验清单 SHA-256 与 `axloader.fetch=` 一致，再以明文 HTTP/1.1 GET（限定 IPv4:port/path，拒绝重定向、`Transfer-Encoding` 与非 `identity` `Content-Encoding`）下载内核，存在 `dtb` 或 `initramfs` 时将末尾 `/kernel.bin` 替换为 `/target.dtb` 或 `/initramfs.bin`。逐项核对 `Content-Length` 与 SHA-256 后复用同一个 `BootJobStore` 与 `Arm64Backend` 准备交接。`session` 模式不是 v7 入站事务，也不声称完成了 v7 上传。
 
 未设置 `axloader.fetch=` 的设备始终进入 v7 服务端模式；畸形或重复的 `axloader.fetch` 参数直接失败退出。`--transport direct` 走完整 HTTP v7 路径，要求宿主可路由到板卡 IP 并支持可选 `dtb` 与 `initramfs`。默认内置 `arceos-helloworld` 的命令行由 `payload_cmdline()` 按白名单仅保留 `console=`、`earlycon=` 与本轮 `axloader.run_id=`，不透传 `root=`、`axloader.seed=`、`axloader.fetch=` 或 `irqchip.gicv3_nolpi=1`；自定义 `--kernel` 原样透传可选 `--cmdline`。
 

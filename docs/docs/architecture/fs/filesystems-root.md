@@ -57,6 +57,8 @@ GPT header、entry size/count 和 entry-array 范围必须完全位于设备内�
 `RootRequest` 同时保存 `RootSelector` 与 `RootAction`。`RootAction` 只表达只读或读写挂载。实际选中的磁盘根由独立启动策略检查分区及现有文件系统的增长，默认选盘与显式选根相同；分区只使用后续连续空闲区，整盘 ext4 也可增长。`ro`、内存根和普通 mount 不增长，无需额外启动参数。`RootSelector::Device` 保存经过校验的物理设备名 `device_name` 和 zero-based `partition_index`，不会把不同设备家族的序号当成全局磁盘序号。`BlockIdentities` 按完整设备枚举为 NVMe、AHCI、Virtio、SD/MMC 和其他设备分别编号，扫描失败的磁盘仍占据自己的家族序号；`DiscoveredDisk::identity` 保存生成的 `RootBlockIdentity`，根选择、设备节点与根盘统计复用这份身份。例如 Virtio 先于 NVMe 注册时，`/dev/vda` 与 `/dev/nvme0n1` 分别指向各自家族的首盘，后面的首块 AHCI 仍为 `/dev/sda`。
 `PARTUUID` 比较不区分大小写，`PARTLABEL` 按原字符串精确匹配。当至少一个块设备已注册并进入磁盘根初始化后，显式 `root=` 无法解析或找不到候选时启动失败，不会猜测默认磁盘。没有块设备时保留 initramfs 内存根，不因可写 `root=` 而强制切盘。启动适配器的延迟准备策略也可以先保留内存根，随后完成磁盘根准备和切根。
 
+在启动参数的 `--` 之前加入 `axfs.root_only`，磁盘根初始化时会跳过所有磁盘的其他分区自动挂载。根分区选择、读写策略和设备发现保持不变，系统仍可显式挂载其他分区。若只需一个额外挂载点，可指定 `axfs.automount=/userdata`，系统会在打开文件系统前跳过其他挂载点。重复指定时最后一个路径生效，`axfs.root_only` 优先。两个参数都只在 `--` 之前生效。均省略时沿用默认自动挂载行为。
+
 ### 1.4 默认策略
 
 没有显式 root 时使用确定性且 fail-closed 的顺序：
