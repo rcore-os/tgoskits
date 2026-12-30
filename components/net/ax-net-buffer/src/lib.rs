@@ -109,6 +109,17 @@ pub struct Checksum {
 }
 
 impl Checksum {
+    /// Starts the IPv4 or IPv6 transport pseudo-header sum with the source
+    /// and destination bytes in wire order. IPv4 lengths fit in 16 bits, so
+    /// the extra zero words used by IPv6 do not change its sum.
+    pub fn pseudo_header(addresses: &[u8], protocol: u8, length: u32) -> Self {
+        let mut sum = Self::default();
+        sum.update(addresses);
+        sum.update(&length.to_be_bytes());
+        sum.update(&[0, 0, 0, protocol]);
+        sum
+    }
+
     /// Accumulates the next chunk without padding the chunk boundary.
     pub fn update(&mut self, mut data: &[u8]) {
         if data.is_empty() {

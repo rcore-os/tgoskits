@@ -335,6 +335,19 @@ impl Cache {
     /// Processes ARP or an unfragmented RA, NS or NA. Returns a complete
     /// reply frame if required. The owner queues replies under backpressure.
     pub fn ingress(&mut self, frame: &Frame<'_>, now: u64) -> Option<Vec<u8>> {
+        self.ingress_with_addresses(frame, now, |_| false)
+    }
+
+    /// Also answers NS for statically assigned IPv6 addresses on this link.
+    /// The lookup runs only for a validated solicitation outside SLAAC state.
+    pub fn ingress_with_addresses(
+        &mut self,
+        frame: &Frame<'_>,
+        now: u64,
+        owns: impl FnOnce(core::net::Ipv6Addr) -> bool,
+    ) -> Option<Vec<u8>> {
+        #[cfg(not(feature = "ipv6"))]
+        let _ = owns;
         if frame.source == self.mac
             || !valid_mac(frame.source)
             || (frame.destination[0] & 1 == 0 && frame.destination != self.mac)
@@ -356,7 +369,7 @@ impl Cache {
                     self.slaac.ingress(now, p).ok()?;
                     return None;
                 }
-                self.nd(link, p, now)
+                self.nd(link, p, now, owns)
             }
             _ => None,
         }
@@ -395,7 +408,13 @@ impl Cache {
     }
 
     #[cfg(feature = "ipv6")]
-    fn nd(&mut self, link: Link, p: &[u8], now: u64) -> Option<Vec<u8>> {
+    fn nd(
+        &mut self,
+        link: Link,
+        p: &[u8],
+        now: u64,
+        owns: impl FnOnce(Ipv6Addr) -> bool,
+    ) -> Option<Vec<u8>> {
         let src = link.mac;
         if p.len() < 64 || p[7] != 255 || p[41] != 0 {
             return None;
@@ -436,7 +455,8 @@ impl Cache {
         self.slaac.ingress(now, p).ok()?;
         if solicitation {
             if !((target == local && self.slaac.link_local_ready())
-                || self.slaac.addresses().any(|ip| ip == target))
+                || self.slaac.addresses().any(|ip| ip == target)
+                || owns(target))
                 || (dest != target && dest != solicited_node(target))
             {
                 return None;

@@ -1657,6 +1657,7 @@ dependencies = [
 name = "ax-virtio-net"
 version = "0.1.0"
 dependencies = [
+ "ax-net-buffer",
  "ax-virtio-queue",
  "dma-api",
  "log",
@@ -7738,6 +7739,7 @@ name = "realtek-rtl8125"
 version = "0.3.3"
 dependencies = [
  "ax-crate-interface",
+ "ax-net-buffer",
  "ax-sync",
  "dma-api",
  "log",

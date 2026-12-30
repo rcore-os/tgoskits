@@ -7,6 +7,7 @@ license.workspace = true
 description = "VirtIO network queue pairs and control protocol for device-scoped DMA"
 
 [dependencies]
+ax-net-buffer.workspace = true
 ax-virtio-queue.workspace = true
 dma-api.workspace = true
 log.workspace = true

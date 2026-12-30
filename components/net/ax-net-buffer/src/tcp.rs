@@ -9,10 +9,8 @@ fn word(p: &[u8]) -> u16 {
 }
 
 fn checksum(p: &[u8], ip: usize) -> u16 {
-    let mut sum = Checksum::default();
-    sum.update(if ip == 20 { &p[12..20] } else { &p[8..40] });
-    sum.update(&((p.len() - ip) as u32).to_be_bytes());
-    sum.update(&[0, 0, 0, 6]);
+    let addresses = if ip == 20 { &p[12..20] } else { &p[8..40] };
+    let mut sum = Checksum::pseudo_header(addresses, 6, (p.len() - ip) as u32);
     sum.update(&p[ip..]);
     sum.finish()
 }

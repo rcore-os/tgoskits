@@ -2,11 +2,9 @@ use core::net::{IpAddr, SocketAddr};
 
 use ax_net_runtime::{
     ConnectStatus, NetError, RecvFlags, RecvOptions, SendOptions, Shutdown, Socket, SocketAddrEx,
-    SocketOps, SocketWaitPolicy,
+    SocketOps, SocketWaitPolicy, TcpSocket, UdpSocket,
     options::{Configurable, SetSocketOption},
     poll_socket_io,
-    TcpSocket,
-    UdpSocket,
 };
 use axpoll::{IoEvents, Pollable};
 

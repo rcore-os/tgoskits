@@ -30,9 +30,9 @@ pub struct TxDesc {
 }
 
 impl TxDesc {
-    // RTL8125 Giant Send v4 uses opts1 for the TCP offset and reuses
+    // RTL8125 Giant Send v2 uses opts1 for the TCP offset and reuses
     // the checksum fields in opts2 for an eleven-bit MSS.
-    pub fn tso_ipv4(
+    pub fn giant_send(
         addr: u64,
         len: usize,
         ring_end: bool,
@@ -40,10 +40,13 @@ impl TxDesc {
         mss: u16,
     ) -> Option<Self> {
         let offset = checksum.transport_offset;
-        if checksum.network != TxNetworkProtocol::Ipv4
-            || checksum.transport != TxTransportProtocol::Tcp
-            || !(34..=0x70).contains(&offset)
-            || offset % 2 != 0
+        let (flag, min_offset) = match checksum.network {
+            TxNetworkProtocol::Ipv4 => (1 << 26, 34),
+            TxNetworkProtocol::Ipv6 => (1 << 25, 54),
+        };
+        if checksum.transport != TxTransportProtocol::Tcp
+            || !(min_offset..=0x7f).contains(&offset)
+            || !offset.is_multiple_of(2)
             || !(1..=0x7ff).contains(&mss)
             || len > 8192
         {
@@ -54,9 +57,31 @@ impl TxDesc {
             return None;
         }
         let mut desc = Self::new_cpu_owned(addr, len, ring_end, None)?;
-        desc.opts1 |= (1 << 26) | (u32::from(offset) << 18);
+        desc.opts1 |= flag | (u32::from(offset) << TX_TRANSPORT_OFFSET_SHIFT);
         desc.opts2 = u32::from(mss) << 18;
         Some(desc)
+    }
+
+    // Like Linux tcp_v6_gso_csum_prep(), seed only the IPv6 addresses
+    // and protocol. Hardware inserts the per-segment lengths. Validate
+    // before touching either field so a rejected token remains retryable.
+    pub fn prepare_tcp_v6(frame: &mut [u8], offset: u16) -> Option<()> {
+        let tcp = usize::from(offset);
+        let ip = tcp.checked_sub(40).filter(|start| *start >= 14)?;
+        let body = frame.get(tcp..)?;
+        let tcp_len = usize::from(*body.get(12)? >> 4) * 4;
+        if frame[ip] >> 4 != 6
+            || frame[ip + 6] != 6
+            || usize::from(u16::from_be_bytes([frame[ip + 4], frame[ip + 5]])) != body.len()
+            || !(20..body.len()).contains(&tcp_len)
+            || body[16..18] != [0, 0]
+        {
+            return None;
+        }
+        let seed = !ax_net_buffer::Checksum::pseudo_header(&frame[ip + 8..tcp], 6, 0).finish();
+        frame[ip + 4..ip + 6].fill(0);
+        frame[tcp + 16..tcp + 18].copy_from_slice(&seed.to_be_bytes());
+        Some(())
     }
 
     pub fn new_cpu_owned(
@@ -171,7 +196,7 @@ mod tests {
             transport: TxTransportProtocol::Tcp,
             transport_offset: 34,
         };
-        let desc = TxDesc::tso_ipv4(0x1000, 3054, true, request, 1460).unwrap();
+        let desc = TxDesc::giant_send(0x1000, 3054, true, request, 1460).unwrap();
         assert_eq!(
             desc.opts1,
             RING_END | FIRST_FRAG | LAST_FRAG | (1 << 26) | (34 << 18) | 3054
@@ -179,7 +204,7 @@ mod tests {
         assert_eq!(desc.opts2, 1460 << 18);
         assert_eq!(desc.release_to_hw().opts1, desc.opts1 | DESC_OWN);
         assert!(
-            TxDesc::tso_ipv4(
+            TxDesc::giant_send(
                 0x1000,
                 3054,
                 true,
@@ -191,6 +216,58 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn giant_send_ipv6_uses_the_tcp_offset_and_only_the_v6_flag() {
+        // Includes one VLAN tag. The offset is relative to the Ethernet header.
+        let request = TxChecksumOffload {
+            network: TxNetworkProtocol::Ipv6,
+            transport: TxTransportProtocol::Tcp,
+            transport_offset: 58,
+        };
+        let desc = TxDesc::giant_send(0x2000, 2958, false, request, 1440)
+            .expect("TCPv6 is a Giant Send v2 transport");
+        assert_eq!(
+            desc.opts1,
+            FIRST_FRAG | LAST_FRAG | (1 << 25) | (58 << 18) | 2958
+        );
+        assert_eq!(desc.opts2, 1440 << 18);
+        assert_eq!(desc.addr, 0x2000);
+        assert_eq!(desc.release_to_hw().opts1, desc.opts1 | DESC_OWN);
+        for invalid in [
+            TxChecksumOffload {
+                transport_offset: 52,
+                ..request
+            },
+            TxChecksumOffload {
+                transport: TxTransportProtocol::Udp,
+                ..request
+            },
+        ] {
+            assert!(TxDesc::giant_send(0x2000, 2958, false, invalid, 1440).is_none());
+        }
+    }
+
+    #[test]
+    fn tcpv6_preparation_excludes_the_super_packet_length_and_preserves_rejected_frames() {
+        let mut frame = [0u8; 18 + 40 + 20 + 128];
+        frame[18] = 0x60;
+        frame[22..24].copy_from_slice(&148u16.to_be_bytes());
+        frame[24] = 6;
+        frame[26..28].copy_from_slice(&[0xff, 0xfe]);
+        frame[41] = 1;
+        frame[57] = 2;
+        frame[70] = 0x50;
+        let original = frame;
+        assert!(TxDesc::prepare_tcp_v6(&mut frame[..100], 58).is_none());
+        assert_eq!(frame, original);
+        TxDesc::prepare_tcp_v6(&mut frame, 58).unwrap();
+        let mut expected = original;
+        expected[22..24].fill(0);
+        // Fold 0xfffe + 1 + 2 + IPPROTO_TCP, including end-around carry.
+        expected[74..76].copy_from_slice(&8u16.to_be_bytes());
+        assert_eq!(frame, expected);
     }
 
     #[test]

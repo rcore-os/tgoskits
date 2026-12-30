@@ -203,6 +203,125 @@ static void routes(int fd, int index, const uint8_t *gateway, unsigned size, int
     }
 }
 
+static void ipv6_change(int fd, int index, int type, const struct in6_addr *ip, int error)
+{
+    struct {
+        struct nlmsghdr h;
+        union {
+            struct {
+                struct ifaddrmsg msg;
+                struct rtattr attr;
+                struct in6_addr ip;
+            } addr;
+            struct {
+                struct rtmsg msg;
+                struct rtattr attr;
+                struct in6_addr ip;
+                struct rtattr output;
+                int dev;
+            } route;
+        } u;
+    } q = {.h = {.nlmsg_type = type, .nlmsg_seq = 82, .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK}};
+    if (type == RTM_NEWADDR || type == RTM_NEWROUTE)
+        q.h.nlmsg_flags |= NLM_F_CREATE | NLM_F_EXCL;
+    if (type == RTM_NEWADDR || type == RTM_DELADDR) {
+        q.h.nlmsg_len = NLMSG_LENGTH(sizeof(q.u.addr));
+        q.u.addr.msg = (struct ifaddrmsg){.ifa_family = AF_INET6, .ifa_prefixlen = 64,
+                                         .ifa_index = index};
+        q.u.addr.attr = (struct rtattr){.rta_type = IFA_ADDRESS, .rta_len = RTA_LENGTH(16)};
+        q.u.addr.ip = *ip;
+    } else {
+        q.h.nlmsg_len = NLMSG_LENGTH(sizeof(q.u.route));
+        q.u.route.msg = (struct rtmsg){.rtm_family = AF_INET6, .rtm_dst_len = 64,
+                                      .rtm_table = RT_TABLE_MAIN, .rtm_protocol = RTPROT_BOOT,
+                                      .rtm_type = RTN_UNICAST};
+        q.u.route.attr = (struct rtattr){.rta_type = RTA_DST, .rta_len = RTA_LENGTH(16)};
+        q.u.route.ip = *ip;
+        q.u.route.output = (struct rtattr){.rta_type = RTA_OIF, .rta_len = RTA_LENGTH(4)};
+        q.u.route.dev = index;
+    }
+    CHECK(write(fd, &q, q.h.nlmsg_len) == q.h.nlmsg_len);
+    struct response ack;
+    readable(fd);
+    CHECK(read(fd, &ack, sizeof(ack)) >= (ssize_t)NLMSG_LENGTH(sizeof(ack.error)));
+    CHECK(ack.h.nlmsg_type == NLMSG_ERROR && ack.h.nlmsg_seq == 82 && ack.error.error == -error);
+}
+
+static void ipv6_dump(int fd, int index, int type, const struct in6_addr *ip, int expected)
+{
+    struct { struct nlmsghdr h; uint8_t family; } q = {
+        .h = {.nlmsg_len = NLMSG_LENGTH(1), .nlmsg_type = type, .nlmsg_seq = 83,
+              .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP}, .family = AF_INET6
+    };
+    CHECK(write(fd, &q, q.h.nlmsg_len) == q.h.nlmsg_len);
+    int matches = 0;
+    for (;;) {
+        _Alignas(struct nlmsghdr) char data[16384];
+        readable(fd);
+        ssize_t n = recv(fd, data, sizeof(data), MSG_TRUNC);
+        CHECK(n > 0 && (size_t)n <= sizeof(data));
+        unsigned left = n;
+        for (struct nlmsghdr *h = (void *)data; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
+            CHECK(h->nlmsg_seq == 83 && NLMSG_ALIGN(h->nlmsg_len) <= left);
+            if (h->nlmsg_type == NLMSG_DONE) {
+                CHECK(matches == expected && NLMSG_ALIGN(h->nlmsg_len) == left);
+                return;
+            }
+            if (type == RTM_GETADDR) {
+                CHECK(h->nlmsg_type == RTM_NEWADDR && h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifaddrmsg)));
+                struct ifaddrmsg *a = NLMSG_DATA(h);
+                CHECK(a->ifa_family == AF_INET6);
+                int len = IFA_PAYLOAD(h);
+                for (struct rtattr *p = IFA_RTA(a); RTA_OK(p, len); p = RTA_NEXT(p, len)) {
+                    if (p->rta_type != IFA_ADDRESS) continue;
+                    CHECK(RTA_PAYLOAD(p) == 16);
+                    if (memcmp(ip, RTA_DATA(p), 16)) continue;
+                    CHECK(a->ifa_index == (unsigned)index && a->ifa_prefixlen == 64);
+                    ++matches;
+                }
+                CHECK(!len);
+            } else {
+                CHECK(h->nlmsg_type == RTM_NEWROUTE && h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg)));
+                struct rtmsg *r = NLMSG_DATA(h);
+                CHECK(r->rtm_family == AF_INET6);
+                int len = RTM_PAYLOAD(h), found = 0, dev = 0, metric = 0;
+                for (struct rtattr *p = RTM_RTA(r); RTA_OK(p, len); p = RTA_NEXT(p, len)) {
+                    if (p->rta_type == RTA_DST) {
+                        CHECK(RTA_PAYLOAD(p) == 16);
+                        found = !memcmp(ip, RTA_DATA(p), 16);
+                    } else if (p->rta_type == RTA_OIF || p->rta_type == RTA_PRIORITY) {
+                        CHECK(RTA_PAYLOAD(p) == 4);
+                        memcpy(p->rta_type == RTA_OIF ? &dev : &metric, RTA_DATA(p), 4);
+                    }
+                }
+                CHECK(!len);
+                if (!found) continue;
+                CHECK(r->rtm_dst_len == 64 && r->rtm_table == RT_TABLE_MAIN);
+                CHECK(dev == index && metric == 1024);
+                ++matches;
+            }
+        }
+        CHECK(!left);
+    }
+}
+
+static void check_ipv6(int fd, int index)
+{
+    struct in6_addr local, dst;
+    CHECK(inet_pton(AF_INET6, "fd73:6773::15", &local) == 1);
+    CHECK(inet_pton(AF_INET6, "fd73:6773:1::", &dst) == 1);
+    ipv6_change(fd, index, RTM_NEWADDR, &local, 0);
+    ipv6_dump(fd, index, RTM_GETADDR, &local, 1);
+    ipv6_change(fd, index, RTM_NEWROUTE, &dst, 0);
+    ipv6_dump(fd, index, RTM_GETROUTE, &dst, 1);
+    ipv6_change(fd, index, RTM_DELROUTE, &dst, 0);
+    ipv6_dump(fd, index, RTM_GETROUTE, &dst, 0);
+    ipv6_change(fd, index, RTM_DELROUTE, &dst, ESRCH);
+    ipv6_change(fd, index, RTM_DELADDR, &local, 0);
+    ipv6_dump(fd, index, RTM_GETADDR, &local, 0);
+    ipv6_change(fd, index, RTM_DELADDR, &local, EADDRNOTAVAIL);
+}
+
 void check_routes(int fd, int index, const uint8_t *gateway)
 {
     struct nlmsghdr short_frame = {.nlmsg_type = RTM_GETROUTE, .nlmsg_len = NLMSG_LENGTH(1),
@@ -218,4 +337,5 @@ void check_routes(int fd, int index, const uint8_t *gateway)
     routes(fd, index, gateway, sizeof(struct rtmsg), RTM_F_PREFIX, 0);
     route_change(fd, index, gateway, RTM_DELROUTE);
     routes(fd, index, gateway, sizeof(struct rtmsg), 0, 0);
+    check_ipv6(fd, index);
 }

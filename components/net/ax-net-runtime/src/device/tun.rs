@@ -494,13 +494,14 @@ pub(crate) fn create_tap(
     interface_id: InterfaceId,
     name: String,
     mac: [u8; 6],
+    routes: crate::router::SharedRouteTable,
 ) -> (EthernetDevice, Arc<TunShared>) {
     let shared = TunShared::new(name.clone(), ETH_HLEN);
     let port = TapPort {
         shared: shared.clone(),
         mac,
     };
-    let device = EthernetDevice::new(interface_id, name, Box::new(port), None);
+    let device = EthernetDevice::new(interface_id, name, Box::new(port), None, routes);
     // `eth_type_trans` passes multicast frames up; unicast frames for another
     // host become `PACKET_OTHERHOST` and IP/ARP drop them.
 

@@ -7,7 +7,7 @@ use log::{Level, debug, info, warn};
 use mbarrier::wmb;
 use rdif_eth::{
     DmaBuffer, IRxQueue, ITxQueue, NetError, NetQueueId, QueueConfig, RxCompletion, SubmitError,
-    TxChecksumCapabilities, TxNotify, TxSubmitOptions,
+    TxChecksumCapabilities, TxNetworkProtocol, TxNotify, TxSubmitOptions,
 };
 
 use crate::{
@@ -89,7 +89,9 @@ impl ITxQueue for Rtl8125TxQueue {
 
     fn checksum_capabilities(&self) -> TxChecksumCapabilities {
         if self.tso {
-            TxChecksumCapabilities::TCP_UDP.union(TxChecksumCapabilities::TSO_IPV4)
+            TxChecksumCapabilities::TCP_UDP
+                .union(TxChecksumCapabilities::TSO_IPV4)
+                .union(TxChecksumCapabilities::TSO_IPV6)
         } else {
             TxChecksumCapabilities::TCP_UDP
         }
@@ -147,7 +149,7 @@ impl ITxQueue for Rtl8125TxQueue {
 impl Rtl8125TxQueue {
     fn submit_buffer(
         &mut self,
-        buffer: DmaBuffer,
+        mut buffer: DmaBuffer,
         options: TxSubmitOptions,
     ) -> core::result::Result<(), SubmitError> {
         if !buffer.belongs_to(&self.dma) || buffer.is_empty() {
@@ -179,7 +181,7 @@ impl Rtl8125TxQueue {
         let len = buffer.len();
         let descriptor = match (options.tso_mss, options.checksum) {
             (Some(mss), Some(checksum)) if self.tso => {
-                TxDesc::tso_ipv4(buffer.bus_addr(), len, ring_end, checksum, mss)
+                TxDesc::giant_send(buffer.bus_addr(), len, ring_end, checksum, mss)
             }
             (Some(_), _) => None,
             (None, checksum) => TxDesc::new_cpu_owned(buffer.bus_addr(), len, ring_end, checksum),
@@ -187,6 +189,17 @@ impl Rtl8125TxQueue {
         let Some(desc) = descriptor else {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         };
+        if let (Some(_), Some(checksum)) = (options.tso_mss, options.checksum)
+            && checksum.network == TxNetworkProtocol::Ipv6
+        {
+            buffer.complete_for_cpu(len);
+            let ready = buffer
+                .write_with_cpu(|frame| TxDesc::prepare_tcp_v6(frame, checksum.transport_offset));
+            if ready.is_none() {
+                return Err(SubmitError::new(buffer, NetError::NotSupported));
+            }
+            buffer.prepare_for_device();
+        }
         self.desc.set_cpu(idx, desc);
         release_dma_descriptor();
         // SAFETY: this CPU still owns the slot. Publish only its aligned

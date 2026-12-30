@@ -1,7 +1,7 @@
 //! Network namespace control plane and device polling.
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
 use core::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
 };
@@ -37,7 +37,6 @@ pub(crate) fn now() -> u64 {
 }
 
 struct ControlState {
-    loopback_v6: bool,
     interfaces: Vec<NetInterface>,
     dns: Vec<DnsServerEntry>,
 }
@@ -90,11 +89,7 @@ impl NetControl {
             .unwrap_or(InterfaceId::LOOPBACK.get())
             + 1;
         Self {
-            state: RawSpinRwLock::new_initialized(ControlState {
-                interfaces,
-                dns,
-                loopback_v6: true,
-            }),
+            state: RawSpinRwLock::new_initialized(ControlState { interfaces, dns }),
             routes,
             dhcp_bootstrap: DhcpBootstrap::new(),
             next_interface_id: AtomicU32::new(next_interface_id),
@@ -174,13 +169,7 @@ impl NetControl {
                 IpAddr::V4(a) => i.ipv4.is_some_and(|c| {
                     c.address() == a || (i.kind == InterfaceKind::Loopback && c.contains_addr(&a))
                 }),
-                IpAddr::V6(a) => {
-                    if i.kind == InterfaceKind::Loopback {
-                        a.is_loopback() && state.loopback_v6
-                    } else {
-                        self.routes.read().owns_ipv6_on(i.id, a)
-                    }
-                }
+                IpAddr::V6(a) => self.routes.read().owns_ipv6_on(i.id, a),
             }
         })
     }
@@ -214,7 +203,12 @@ impl NetControl {
                 if lo.mtu >= MIN_MTU && lo.ipv4.is_none() {
                     lo.ipv4 = Some(Ipv4Cidr::new(Ipv4Addr::LOCALHOST, 8));
                 }
-                state.loopback_v6 = lo.mtu >= 1280;
+                if lo.mtu >= 1280 {
+                    let mut routes = self.routes.write();
+                    if !routes.owns_ipv6_on(id, Ipv6Addr::LOCALHOST) {
+                        routes.add_rule(Rule::ipv6_address(0, id, 0, Ipv6Addr::LOCALHOST, 128));
+                    }
+                }
             }
         } else {
             self.set_tun_up(id, up)?.set_up(up);
@@ -237,7 +231,12 @@ impl NetControl {
             {
                 return Err(NetError::NetworkUnreachable);
             }
-            if dst_addr.is_ipv6() && !state.loopback_v6 {
+            if dst_addr.is_ipv6()
+                && !self
+                    .routes
+                    .read()
+                    .owns_ipv6_on(InterfaceId::LOOPBACK, Ipv6Addr::LOCALHOST)
+            {
                 return Err(NetError::AddrNotAvailable);
             }
         }
@@ -263,7 +262,6 @@ impl NetControl {
             .find(|interface| interface.id == route.interface_id)
         {
             debug_assert!(interface.flags.contains(InterfaceFlags::UP));
-            debug_assert_eq!(interface.metric, route.metric);
         }
         Ok(route)
     }
@@ -521,7 +519,7 @@ impl NetControl {
             lo.ipv4 = None;
         }
         if mtu < 1280 {
-            state.loopback_v6 = false;
+            self.routes.write().clear_ipv6(InterfaceId::LOOPBACK);
         }
         Ok(())
     }
@@ -537,7 +535,12 @@ impl NetControl {
         if !(MIN_MTU..=STANDARD_MTU).contains(&mtu) {
             return Err(NetError::InvalidInput);
         }
-        self.update_tun(interface_id, |interface| interface.mtu = mtu)
+        self.update_tun(interface_id, |interface| {
+            interface.mtu = mtu;
+            if mtu < 1280 {
+                self.routes.write().clear_ipv6(interface_id);
+            }
+        })
     }
 
     fn update_tun(
@@ -843,7 +846,8 @@ impl Service {
             }
             InterfaceKind::Tap => {
                 let mac = tap_mac(id);
-                let (device, shared) = create_tap(id, name.clone(), mac);
+                let (device, shared) =
+                    create_tap(id, name.clone(), mac, self.control.routes.clone());
                 let flags = InterfaceFlags::BROADCAST | InterfaceFlags::MULTICAST;
                 (Box::new(device), shared, Some(EthernetAddress(mac)), flags)
             }
@@ -899,6 +903,28 @@ impl Service {
             self.dhcp_server_replies
                 .retain(|(reply_dev, _)| *reply_dev != dev);
         }
+    }
+
+    /// Serializes address publication with MTU changes and interface removal.
+    pub(crate) fn update_ipv6<R>(
+        &self,
+        id: InterfaceId,
+        apply: impl FnOnce(usize, &mut ax_net::route::RouteTable) -> NetResult<R>,
+    ) -> NetResult<R> {
+        let dev = self
+            .router
+            .device_index_for_interface_id(id)
+            .ok_or(NetError::NoSuchDevice)?;
+        let state = self.control.state.read();
+        let interface = state
+            .interfaces
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or(NetError::NoSuchDevice)?;
+        if interface.mtu < 1280 {
+            return Err(NetError::AddressFamilyUnsupported);
+        }
+        apply(dev, &mut self.control.routes.write())
     }
 
     /// Adds an IPv4 route through an interface that has an address (`SIOCADDRT`).

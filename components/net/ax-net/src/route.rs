@@ -71,12 +71,19 @@ pub struct RouteDecision {
     pub metric: u32,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum Origin {
+    Static,
+    Address,
+    Autoconf,
+}
+
 /// A route associated with a caller-owned egress slot.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct Rule {
     info: RouteInfo,
     dev: usize,
-    automatic: bool,
+    origin: Origin,
 }
 
 impl Rule {
@@ -99,8 +106,39 @@ impl Rule {
                 metric,
             },
             dev,
-            automatic: false,
+            origin: Origin::Static,
         }
+    }
+
+    /// Installs an IPv6 address and its connected prefix as one entry.
+    /// A route's preferred source alone never grants local ownership.
+    pub fn ipv6_address(
+        dev: usize,
+        id: InterfaceId,
+        metric: u32,
+        address: Ipv6Addr,
+        prefix: u8,
+    ) -> Self {
+        let mut rule = Self::new(
+            IpCidr::Ipv6(address, prefix),
+            None,
+            dev,
+            id,
+            address.into(),
+            metric,
+        );
+        rule.origin = Origin::Address;
+        rule
+    }
+
+    fn bound_ipv6(&self) -> Option<(InterfaceId, Ipv6Addr, u8)> {
+        let IpCidr::Ipv6(ip, prefix) = self.info.filter else {
+            return None;
+        };
+        (self.origin != Origin::Static
+            && self.info.source == IpAddr::V6(ip)
+            && self.info.via.is_none())
+        .then_some((self.info.interface_id, ip, prefix))
     }
 
     /// Builds connected and optional default routes for a static address or
@@ -200,8 +238,81 @@ impl RouteTable {
 
     /// Tests IPv6 ownership on a particular interface, including link-local scope.
     pub fn owns_ipv6_on(&self, id: InterfaceId, addr: Ipv6Addr) -> bool {
-        self.routes()
-            .any(|r| r.interface_id == id && r.source == IpAddr::V6(addr))
+        self.ipv6_addresses()
+            .any(|(owner, ip, _)| owner == id && ip == addr)
+    }
+
+    /// Lists assigned addresses once, excluding gateways and multicast routes.
+    pub fn ipv6_addresses(&self) -> impl Iterator<Item = (InterfaceId, Ipv6Addr, u8)> + '_ {
+        self.rules.iter().filter_map(Rule::bound_ipv6)
+    }
+
+    /// Removes one configured address and the connected prefix it owns.
+    pub fn remove_ipv6_address(&mut self, id: InterfaceId, ip: Ipv6Addr, prefix: u8) -> bool {
+        let Some(index) = self
+            .rules
+            .iter()
+            .position(|r| r.origin == Origin::Address && r.bound_ipv6() == Some((id, ip, prefix)))
+        else {
+            return false;
+        };
+        self.rules.remove(index);
+        self.refresh_ipv6_sources(id);
+        true
+    }
+
+    /// Drops IPv6 configuration when the device no longer supports IPv6.
+    pub fn clear_ipv6(&mut self, id: InterfaceId) {
+        self.rules
+            .retain(|r| r.info.interface_id != id || r.info.source.is_ipv4());
+    }
+
+    /// Removes only a user route. An unspecified metric or gateway is a wildcard.
+    pub fn remove_ipv6_route(
+        &mut self,
+        id: InterfaceId,
+        destination: Ipv6Addr,
+        prefix: u8,
+        via: Option<Ipv6Addr>,
+        metric: u32,
+    ) -> bool {
+        let Some(index) = self.rules.iter().position(|r| {
+            r.origin == Origin::Static
+                && r.info.interface_id == id
+                && r.info.filter == IpCidr::Ipv6(destination, prefix)
+                && via.is_none_or(|ip| r.info.via == Some(ip.into()))
+                && (metric == 0 || r.info.metric == metric)
+        }) else {
+            return false;
+        };
+        self.rules.remove(index);
+        true
+    }
+
+    // Run on configuration changes only. A static route must never retain
+    // a source after DAD failure, lease expiry or manual address removal.
+    fn refresh_ipv6_sources(&mut self, id: InterfaceId) {
+        let mut index = 0;
+        while index < self.rules.len() {
+            let rule = self.rules[index];
+            if let IpAddr::V6(source) = rule.info.source
+                && rule.origin == Origin::Static
+                && rule.info.interface_id == id
+                && !self.owns_ipv6_on(id, source)
+            {
+                let replacement = self.ipv6_addresses().find_map(|(owner, ip, _)| {
+                    (owner == id && ip.is_unicast_link_local() == source.is_unicast_link_local())
+                        .then_some(ip)
+                });
+                if let Some(ip) = replacement {
+                    self.rules[index].info.source = ip.into();
+                } else {
+                    self.rules.remove(index);
+                    continue;
+                }
+            }
+            index += 1;
+        }
     }
 
     /// Replaces only the routes learned by IPv6 stateless configuration.
@@ -215,7 +326,7 @@ impl RouteTable {
         addresses: &[Ipv6Addr],
         router: Option<Ipv6Addr>,
     ) -> bool {
-        let replaces = |r: &Rule| r.dev == dev && r.automatic;
+        let replaces = |r: &Rule| r.dev == dev && r.origin == Origin::Autoconf;
         let old = self.rules.iter().filter(|r| replaces(r)).count();
         let required = link_local.map_or(0, |_| {
             2 + addresses.len() * (1 + usize::from(router.is_some()))
@@ -224,7 +335,10 @@ impl RouteTable {
             return false;
         }
         self.rules.retain(|r| !replaces(r));
-        let Some(local) = link_local else { return true };
+        let Some(local) = link_local else {
+            self.refresh_ipv6_sources(id);
+            return true;
+        };
         let mut add = |prefix: Ipv6Addr, bits, via, source: Ipv6Addr| {
             let mut rule = Rule::new(
                 IpCidr::Ipv6(prefix, bits),
@@ -234,7 +348,7 @@ impl RouteTable {
                 source.into(),
                 metric,
             );
-            rule.automatic = true;
+            rule.origin = Origin::Autoconf;
             self.add_rule(rule);
         };
         add(local, 64, None, local);
@@ -245,6 +359,7 @@ impl RouteTable {
                 add(Ipv6Addr::UNSPECIFIED, 0, Some(gateway.into()), address);
             }
         }
+        self.refresh_ipv6_sources(id);
         true
     }
 
@@ -261,7 +376,12 @@ impl RouteTable {
     pub fn select_route_for_source(&self, dst: &IpAddr, source: &IpAddr) -> Option<RouteDecision> {
         let mut route = self.select_rule(dst, |r| {
             &r.source == source
-                || (r.interface_id == InterfaceId::LOOPBACK && r.filter.contains_addr(source))
+                || match *source {
+                    IpAddr::V4(_) => {
+                        r.interface_id == InterfaceId::LOOPBACK && r.filter.contains_addr(source)
+                    }
+                    IpAddr::V6(ip) => self.owns_ipv6_on(r.interface_id, ip),
+                }
         })?;
         route.source = *source;
         Some(route)

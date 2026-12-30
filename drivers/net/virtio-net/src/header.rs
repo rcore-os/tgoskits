@@ -1,4 +1,5 @@
 //! VirtIO network header layouts and checksum/segmentation metadata.
+use ax_net_buffer::Checksum;
 use rd_net::{NetError, TxNetworkProtocol, TxSubmitOptions, TxTransportProtocol};
 use virtio_spec::net::{Hdr, HdrF, HdrGso};
 use zerocopy::IntoBytes;
@@ -74,8 +75,8 @@ pub(super) fn prepare_tx_header(
     }
     let start = usize::from(c.transport_offset);
     let (field, protocol, min_len) = match c.transport {
-        TxTransportProtocol::Tcp => (16u16, 6u32, 20),
-        TxTransportProtocol::Udp => (6u16, 17u32, 8),
+        TxTransportProtocol::Tcp => (16u16, 6u8, 20),
+        TxTransportProtocol::Udp => (6u16, 17u8, 8),
     };
     if start + min_len > frame.len() {
         return Err(NetError::InvalidParts);
@@ -89,13 +90,13 @@ pub(super) fn prepare_tx_header(
         .filter(|&i| i >= 14)
         .ok_or(NetError::InvalidParts)?;
     let (addresses, length) = match c.network {
-        TxNetworkProtocol::Ipv4 if frame[ip] == 0x45 && u32::from(frame[ip + 9]) == protocol => (
+        TxNetworkProtocol::Ipv4 if frame[ip] == 0x45 && frame[ip + 9] == protocol => (
             &frame[ip + 12..start],
             usize::from(u16::from_be_bytes([frame[ip + 2], frame[ip + 3]]))
                 .checked_sub(20)
                 .ok_or(NetError::InvalidParts)?,
         ),
-        TxNetworkProtocol::Ipv6 if frame[ip] >> 4 == 6 && u32::from(frame[ip + 6]) == protocol => (
+        TxNetworkProtocol::Ipv6 if frame[ip] >> 4 == 6 && frame[ip + 6] == protocol => (
             &frame[ip + 8..start],
             usize::from(u16::from_be_bytes([frame[ip + 4], frame[ip + 5]])),
         ),
@@ -105,16 +106,7 @@ pub(super) fn prepare_tx_header(
     if start + length != frame.len() {
         return Err(NetError::NotSupported);
     }
-    let fold = |bytes: &[u8], initial: u32| {
-        let mut sum = bytes.as_chunks::<2>().0.iter().fold(initial, |sum, &word| {
-            sum + u32::from(u16::from_be_bytes(word))
-        });
-        while sum > 0xffff {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        sum as u16
-    };
-    let seed = fold(addresses, protocol + length as u32);
+    let seed = !Checksum::pseudo_header(addresses, protocol, length as u32).finish();
     let mut header = Hdr {
         flags: HdrF::NEEDS_CSUM,
         csum_start: c.transport_offset.into(),
@@ -143,7 +135,9 @@ pub(super) fn prepare_tx_header(
     frame[index..index + 2].copy_from_slice(&seed.to_be_bytes());
     if c.network == TxNetworkProtocol::Ipv4 {
         frame[ip + 10..ip + 12].fill(0);
-        let sum = !fold(&frame[ip..start], 0);
+        let mut sum = Checksum::default();
+        sum.update(&frame[ip..start]);
+        let sum = sum.finish();
         frame[ip + 10..ip + 12].copy_from_slice(&sum.to_be_bytes());
     }
     Ok(())

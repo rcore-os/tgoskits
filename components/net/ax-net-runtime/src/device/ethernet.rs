@@ -25,10 +25,7 @@ fn word(bytes: &[u8]) -> u16 {
 }
 
 fn transport_sum(addresses: &[u8], protocol: u8, body: &[u8]) -> u16 {
-    let mut sum = Checksum::default();
-    sum.update(addresses);
-    sum.update(&(body.len() as u32).to_be_bytes());
-    sum.update(&[0, 0, 0, protocol]);
+    let mut sum = Checksum::pseudo_header(addresses, protocol, body.len() as u32);
     sum.update(body);
     sum.finish()
 }
@@ -36,6 +33,7 @@ fn transport_sum(addresses: &[u8], protocol: u8, body: &[u8]) -> u16 {
 /// Protocol endpoint for a physical or virtual Ethernet interface.
 pub struct EthernetDevice {
     interface_id: InterfaceId,
+    routes: crate::router::SharedRouteTable,
     name: String,
     inner: Box<dyn EthernetFramePort>,
     ipv6: super::Ipv6Config,
@@ -53,9 +51,11 @@ impl EthernetDevice {
         name: String,
         inner: Box<dyn EthernetFramePort>,
         ip: Option<Ipv4Cidr>,
+        routes: crate::router::SharedRouteTable,
     ) -> Self {
         Self {
             interface_id,
+            routes,
             name,
             neighbors: Cache::new(inner.mac_address(), ip, NEIGHBOR_LIMIT),
             ipv6: super::Ipv6Config::default(),
@@ -168,7 +168,12 @@ impl EthernetDevice {
                     return;
                 }
                 if p[6] == 58 && n > 40 && matches!(p[40], 134..=136) {
-                    if let Some(frame) = self.neighbors.ingress(&parsed, now) {
+                    if let Some(frame) =
+                        self.neighbors
+                            .ingress_with_addresses(&parsed, now, |address| {
+                                self.routes.read().owns_ipv6_on(self.interface_id, address)
+                            })
+                    {
                         self.reply(frame)
                     }
                     self.update_ipv6(now);

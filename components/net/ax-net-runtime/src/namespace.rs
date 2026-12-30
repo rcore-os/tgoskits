@@ -21,6 +21,7 @@ use ax_net::{Config, SocketId, Stack};
 
 use super::*;
 
+mod ipv6;
 mod loopback;
 pub(super) mod worker;
 
@@ -283,6 +284,7 @@ impl NetworkNamespace {
         interfaces[0]
             .flags
             .remove(InterfaceFlags::UP | InterfaceFlags::RUNNING);
+        routes.write().clear_ipv6(InterfaceId::LOOPBACK);
         let control = Arc::new(NetControl::new(interfaces, routes, Vec::new()));
         Self::from_parts(control.clone(), Service::new(router, control))
     }

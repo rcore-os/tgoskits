@@ -6,7 +6,7 @@
 //! - `NETLINK_KOBJECT_UEVENT` (15): subscribe to kernel uevent broadcasts;
 //!   listener side only — kernel emitters call [`broadcast`].
 //! - `NETLINK_ROUTE` (0): rtnetlink socket; `bind` + `read`/`recv` work,
-//!   exposes link, address and IPv4 route control in the creating namespace.
+//!   exposes link, address and IPv4/IPv6 route control in the creating namespace.
 //! - `NETLINK_GENERIC` (16): same shape as NETLINK_ROUTE — a queued byte
 //!   transport that genl userspace can drive.
 //!
@@ -14,6 +14,8 @@
 //! byte payload; every socket subscribed to that protocol + group
 //! gets the payload pushed into its receive queue and its pollers woken.
 //! Queue full → drop (matches Linux `sock_queue_rcv_skb_reason()`).
+
+mod ipv6;
 
 use alloc::{
     borrow::Cow,
@@ -96,6 +98,7 @@ const RTM_F_PREFIX: u32 = 0x800;
 
 const AF_UNSPEC: u8 = 0;
 const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
@@ -611,16 +614,31 @@ impl NetlinkSocket {
                 }
             }
             RTM_GETADDR => {
-                let filter = parse_addr_filter(&request[size_of::<NlMsgHdr>()..message_len]);
-                let mut matched = false;
+                let payload = &request[size_of::<NlMsgHdr>()..message_len];
+                let filter = parse_addr_filter(payload);
                 for addr in addr_infos(&self.network) {
                     if !filter.matches(&addr) {
                         continue;
                     }
-                    matched = true;
                     push_addr_message(&mut response, header.seq, pid, &addr);
                 }
-                if !matched && !is_dump_request(header.flags) && filter.has_selector() {
+                if matches!(filter.family, AF_UNSPEC | AF_INET6) && filter.label.is_none() {
+                    if let Err(err) = ipv6::addresses(
+                        &self.network,
+                        &header,
+                        payload,
+                        filter.index,
+                        pid,
+                        &mut response,
+                    ) {
+                        push_nlmsg_error_from_ax(&mut response, request, pid, err);
+                        return Some(response);
+                    }
+                    if filter.family == AF_INET6 && !is_dump_request(header.flags) {
+                        return Some(response);
+                    }
+                }
+                if response.is_empty() && !is_dump_request(header.flags) && filter.has_selector() {
                     push_nlmsg_error_from_ax(
                         &mut response,
                         request,
@@ -645,6 +663,11 @@ impl NetlinkSocket {
                 if matches!(route.family, AF_UNSPEC | AF_INET) && route.flags & RTM_F_PREFIX == 0 {
                     for route in self.network.default_routes() {
                         push_default_route_message(&mut response, header.seq, pid, &route);
+                    }
+                }
+                if matches!(route.family, AF_UNSPEC | AF_INET6) && route.flags & RTM_F_PREFIX == 0 {
+                    for route in self.network.runtime().routes() {
+                        ipv6::push_route(&mut response, header.seq, pid, &route);
                     }
                 }
             }
@@ -1200,7 +1223,7 @@ fn update_route(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryRe
         .ok_or(StarryError::InvalidInput)?;
     // SAFETY: the checked header consists only of integer fields.
     let route = unsafe { header.as_ptr().cast::<RtMsg>().read_unaligned() };
-    if route.family != AF_INET {
+    if !matches!(route.family, AF_INET | AF_INET6) {
         return Err(Errno::EAFNOSUPPORT.into());
     }
     if !matches!(route.table, 0 | RT_TABLE_MAIN)
@@ -1209,6 +1232,9 @@ fn update_route(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryRe
         || route.tos != 0
     {
         return Err(StarryError::OperationNotSupported);
+    }
+    if route.family == AF_INET6 {
+        return ipv6::update_route(network, ty, route, attrs);
     }
     let dst = match parse_ipv4_attr(attrs, RTA_DST) {
         Some(bytes) => Ipv4Addr::from(bytes),
@@ -1242,6 +1268,9 @@ fn update_route(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryRe
 fn update_address(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {
     net::require_net_admin(network, &current_user_task())?;
     let (addr, attrs) = parse_address(payload).ok_or(StarryError::InvalidInput)?;
+    if addr.family == AF_INET6 {
+        return ipv6::update_address(network, ty, addr, attrs);
+    }
     if addr.family != AF_INET {
         return Err(StarryError::from(Errno::EAFNOSUPPORT));
     }
@@ -1290,7 +1319,10 @@ fn parse_address(payload: &[u8]) -> Option<(IfAddrMsg, &[u8])> {
 
 fn parse_addr_filter(payload: &[u8]) -> AddrFilter {
     let Some((info, attrs)) = parse_address(payload) else {
-        return AddrFilter::default();
+        return AddrFilter {
+            family: payload.first().copied().unwrap_or(AF_UNSPEC),
+            ..AddrFilter::default()
+        };
     };
     AddrFilter {
         family: info.family,

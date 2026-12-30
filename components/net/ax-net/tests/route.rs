@@ -89,14 +89,7 @@ fn ipv6_router_withdrawal_preserves_static_and_scoped_addresses() {
     let gateway = "fe80::1".parse().unwrap();
     let remote = "2001:db8:2::1".parse().unwrap();
     let manual = Ipv6Addr::LOCALHOST;
-    assert!(table.add_rule(Rule::new(
-        IpCidr::Ipv6(manual, 128),
-        None,
-        0,
-        id,
-        manual.into(),
-        0
-    )));
+    assert!(table.add_rule(Rule::ipv6_address(0, id, 0, manual, 128)));
     assert!(table.replace_autoconf(0, id, 80, Some(local), &[global], Some(gateway)));
     let via = table.select_route_if(&remote, |_| true).unwrap();
     assert_eq!((via.next_hop, via.source), (gateway.into(), global.into()));

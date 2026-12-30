@@ -295,7 +295,13 @@ pub fn init_network(
         let dhcp_enabled = cfg.map_or(wifi_policy.is_none(), |cfg| cfg.dhcp);
         let eth_dev = router.add_device(
             id,
-            Box::new(EthernetDevice::new(id, name.clone(), dev, ipv4)),
+            Box::new(EthernetDevice::new(
+                id,
+                name.clone(),
+                dev,
+                ipv4,
+                routes.clone(),
+            )),
         );
 
         router.set_ipv6_metric(eth_dev, metric);
@@ -438,13 +444,12 @@ fn register_loopback(router: &mut Router, interfaces: &mut Vec<NetInterface>) ->
     let lo_id = InterfaceId::LOOPBACK;
     let lo_dev = router.add_device(lo_id, Box::new(LoopbackDevice));
 
-    router.add_rule(Rule::new(
-        IpCidr::Ipv6(Ipv6Addr::LOCALHOST, 128),
-        None,
+    router.add_rule(Rule::ipv6_address(
         lo_dev,
         lo_id,
-        Ipv6Addr::LOCALHOST.into(),
         0,
+        Ipv6Addr::LOCALHOST,
+        128,
     ));
     let lo_ip = Ipv4Cidr::new(Ipv4Addr::new(127, 0, 0, 1), 8);
     router.add_rule(Rule::new(
