@@ -28,3 +28,15 @@ sidebar_label: "配置参考"
 ### 1.2 接口匹配
 
 运行时的 `NetworkConfig` 通过 `InterfaceMatcher` 按探测顺序、MAC 或驱动名匹配设备。多张同型号网卡可能共享驱动名。需要稳定选中其中一张时，可用 `ByMac`。
+
+### 1.3 IPv6 地址何时可用
+
+通过 `RTM_NEWADDR` 给支持邻居发现的多播接口添加地址时，工作线程先发出源地址为 `::` 的邻居请求。地址在等待期间带有 `IFA_F_TENTATIVE`，不会被选为源地址，显式绑定也会返回 `EADDRNOTAVAIL`。探测发出一秒后仍未发现冲突，工作线程才发布地址。发现重复时，永久地址保留待定标志，并增加 `IFA_F_DADFAILED`。可以通过 `RTM_GETADDR` 检查这两种结果。
+
+需要跳过探测时，调用方可指定 `IFA_F_NODAD`。同时提供 `IFA_FLAGS` 属性和 `ifaddrmsg.ifa_flags` 字段时，前者优先。内核直接调用 `NetworkNamespace::add_ipv6_address` 会跳过探测。要等待探测结果，调用 `configure_ipv6_address` 时把 `no_dad` 设为 `false`。
+
+### 1.4 名称解析
+
+`NetworkConfig::default_dns_servers` 和接口的 `dns_servers` 都接受 IPv4 与 IPv6 服务器。服务器的地址族只决定查询如何送达。通过 IPv6 服务器也可以查询 A 记录。
+
+`dns_query_for` 可以限定结果的地址族。未指定时，解析器先发出 A 和 AAAA 查询，按事务编号和问题匹配响应。答案按 IPv4、IPv6 的顺序返回。有效的空答案结束该项查询。丢包时仅重试未完成的查询，最多两轮。若 UDP 响应带有截断标志，解析器向同一服务器发起 TCP 查询。所有步骤共用一个截止时间，默认五秒。截止时若已有一类地址可用，调用者仍能收到它。

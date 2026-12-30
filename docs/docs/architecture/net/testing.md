@@ -34,7 +34,7 @@ sidebar_label: "测试与限制"
 | `linux-bind-wildcard` | Linux v7.4 双栈通配地址和具体地址的绑定冲突 |
 | `liburing-buf-ring-put` | liburing 2.15 的内核分配缓冲区环，注销后旧映射仍可访问 |
 | `host-network` | 通过 clone、clone3 和 unshare 新建网络空间，按 pidfd 或空间描述符加入。另查 accept4 标志、对端地址、批量发送部分完成、并发流连接、凭据与描述符传递、扩展错误、IPv6 控制消息，以及下表中的关闭、拼接和统计行为 |
-| `link-control` | TUN/TAP、双栈地址与路由增删、按目标查路、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限、ARP 回包、父子进程的设备和邻居视图 |
+| `link-control` | TUN/TAP、双栈地址与路由增删、IPv6 重复地址探测、按目标查路、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限、ARP 回包、父子进程的设备和邻居视图 |
 | `uring-network` | 多次接收和接受连接、缓冲区选择与耗尽、固定文件取消、实时时钟与重复超时、完成队列溢出、尾数据与 EOF |
 
 仓库维护的三个程序各自包含多组断言。定位回归时，可从下表的源文件或函数查找触发条件。表中路径相对 `linux-net` 目录。
