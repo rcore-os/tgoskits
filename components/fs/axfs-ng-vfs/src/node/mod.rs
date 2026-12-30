@@ -864,6 +864,17 @@ impl DirEntry {
             check.check_epoch()?;
             let position = current.0.position.lock();
             position.validate_binding()?;
+            // Dynamic entries and cache-only mount shadows may disconnect
+            // without a namespace write, even at the root of a bind mount.
+            // Never let their ancestry become an epoch-only proof.
+            if matches!(check, BindingCheck::Sampled(..))
+                && !matches!(
+                    current.0.slot_binding,
+                    SlotBinding::Backing | SlotBinding::Unbound
+                )
+            {
+                return Err(VfsError::WouldBlock);
+            }
             if mount_root.is_some_and(|root| current.ptr_eq(root)) {
                 break;
             }

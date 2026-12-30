@@ -2,7 +2,7 @@ use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
 use core::{convert::Infallible, ops::ControlFlow};
 
 use axfs_ng_vfs::{
-    Location, NamespaceAccess, NodeType, VfsError, VfsResult,
+    Location, NamespaceAccess, NodeType, PinnedLocation, VfsError, VfsResult,
     path::{Component, Path, PathDirectoryRequirement as DirectoryRequirement},
 };
 
@@ -316,10 +316,14 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
     }
 
     fn root(&self) -> &'ctx Location {
+        self.root_pin().location()
+    }
+
+    fn root_pin(&self) -> &'ctx PinnedLocation {
         if self.scoped() {
-            self.context.current_dir()
+            self.context.current_pin()
         } else {
-            self.context.root_dir()
+            self.context.root_pin()
         }
     }
 
@@ -458,18 +462,19 @@ impl<'ctx, 'a, T> PathWalk<'ctx, 'a, T> {
         }
         // Absolute requests select the effective root, not the cwd/dirfd.
         // Relative requests retain a covered held start without following its cover.
-        let start = if path.is_absolute() {
-            self.root()
+        let root = self.root_pin();
+        let pin = if path.is_absolute() {
+            root
         } else {
-            self.context.current_dir()
+            self.context.current_pin()
         };
+        let start = pin.location();
         let domain = start.mountpoint().domain();
         let epoch = match mode {
             WalkMode::Optimistic => {
                 let sampled = domain.stable_epoch();
-                self.stable_prefix = start.has_stable_origin(domain, sampled)
-                    && (start.ptr_eq(self.root())
-                        || self.root().has_stable_origin(domain, sampled));
+                self.stable_prefix = pin.confirms_origin(domain, sampled)
+                    && (start.ptr_eq(root.location()) || root.confirms_origin(domain, sampled));
                 let epoch = if self.stable_prefix {
                     sampled
                 } else {

@@ -206,6 +206,9 @@ impl Drop for MountUseGuard {
 pub struct PinnedLocation {
     location: Location,
     _mount_use: Arc<MountUseGuard>,
+    // A proof belongs to this immutable (mount, entry) pair. Another
+    // location sharing the mount lease must start with no proof.
+    origin_epoch: AtomicU64,
 }
 
 impl PinnedLocation {
@@ -225,7 +228,30 @@ impl PinnedLocation {
         Ok(Self {
             location,
             _mount_use: mount_use,
+            origin_epoch: AtomicU64::new(1), // Odd epochs are never stable.
         })
+    }
+
+    /// Confirms this pinned starting point and its permanent ancestors in
+    /// the requested namespace epoch. An unchanged pin can reuse the proof
+    /// until the next namespace publication. A miss needs guarded validation.
+    ///
+    /// This checks neither search permission nor any child name. The caller
+    /// must still confirm the epoch after lookup and guard final admission.
+    pub fn confirms_origin(&self, domain: &VfsDomain, epoch: u64) -> bool {
+        if epoch & 1 != 0 || !core::ptr::eq(self.mountpoint().domain().as_ref(), domain) {
+            return false;
+        }
+        if self.origin_epoch.load(Ordering::Acquire) == epoch {
+            return domain.confirms_epoch(epoch);
+        }
+        if !self.location.has_stable_origin(domain, epoch) {
+            return false;
+        }
+        // A concurrent validator can only replace this with another proven
+        // epoch. Publication never reuses an epoch, so a late store costs a miss.
+        self.origin_epoch.store(epoch, Ordering::Release);
+        true
     }
 
     /// Shares this existing mount-use lease with another location on the

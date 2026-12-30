@@ -82,6 +82,14 @@ fn domain_writer_publishes_committed_rename_and_quarantines_uncertain_removal() 
     let leaf = held.create("leaf", CreateSpec::Regular, attr).unwrap();
     let mount = held.mount(&scripted_transaction_fs(&domain)).unwrap();
     let mounted_root = mount.root_location();
+    let pinned = crate::PinnedLocation::new(held.clone()).unwrap();
+    let crossed = crate::PinnedLocation::new(mounted_root.clone()).unwrap();
+    let epoch = domain.stable_epoch();
+    for pin in [&pinned, &crossed] {
+        assert!(pin.confirms_origin(&domain, epoch));
+        assert!(pin.confirms_origin(&domain, epoch));
+        assert!(!pin.confirms_origin(&VfsDomain::new(), epoch));
+    }
     let dir = root.entry().as_dir().unwrap();
     let backend = dir.downcast::<ScriptedDirectory>().unwrap();
     let before = backend.lookups.load(Ordering::Relaxed);
@@ -163,6 +171,11 @@ fn domain_writer_publishes_committed_rename_and_quarantines_uncertain_removal() 
     }
     drop(txn);
 
+    for pin in [&pinned, &crossed] {
+        assert!(!pin.confirms_origin(&domain, epoch));
+        assert!(!pin.confirms_origin(&domain, domain.stable_epoch()));
+    }
+    drop((pinned, crossed));
     dir.clear_cached_entries();
     assert!(matches!(
         source.entry().position(),
@@ -228,6 +241,12 @@ fn shared_native_slot_revalidation_retires_only_the_old_view_binding() {
     let epoch = domain.stable_epoch();
     assert!(right.has_stable_origin(&domain, epoch));
     assert!(!right_old.has_stable_origin(&domain, epoch));
+    {
+        let parent = crate::PinnedLocation::new(right.clone()).unwrap();
+        assert!(parent.confirms_origin(&domain, epoch));
+        let dynamic = parent.with_same_mount(right_old.clone()).unwrap();
+        assert!(!dynamic.confirms_origin(&domain, epoch));
+    }
     assert!(right.lookup_cached_at("slot", epoch).is_none());
     right.entry().as_dir().unwrap().clear_cached_entries();
     assert!(right.lookup_no_follow("slot").unwrap().ptr_eq(&right_old));

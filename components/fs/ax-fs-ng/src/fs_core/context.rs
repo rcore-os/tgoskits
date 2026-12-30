@@ -213,6 +213,14 @@ impl FsContext {
         &self.paths.current_dir
     }
 
+    pub(super) fn root_pin(&self) -> &PinnedLocation {
+        &self.paths.root_dir
+    }
+
+    pub(super) fn current_pin(&self) -> &PinnedLocation {
+        &self.paths.current_dir
+    }
+
     /// Checks a snapshot taken from this context before publishing an update.
     ///
     /// Returns `WouldBlock` if this context published root, cwd, or namespace
