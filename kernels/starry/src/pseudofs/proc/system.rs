@@ -1,18 +1,111 @@
 //! System-wide proc reports for memory, CPUs, networking and devices.
 
-#[cfg(feature = "jpeg")]
-use alloc::vec::Vec;
 use alloc::{
     format,
     string::{String, ToString},
+    vec::Vec,
 };
 use core::{fmt::Write, sync::atomic::Ordering};
 
+use ax_plat::mem::{MemRegionFlags, PhysMemRegion};
 use ax_std::os::arceos::task::thread::ThreadState;
 use ax_time::{monotonic_time, wall_time};
-use axfs_ng_vfs::VfsResult;
+use axfs_ng_vfs::{OpenAccess, VfsError, VfsResult};
 
-use crate::{namespace::NetNamespaceView, task::tasks};
+use crate::{
+    namespace::NetNamespaceView,
+    pseudofs::DirectRwFsFileOps,
+    sync::Mutex,
+    task::{tasks, try_current_user_task},
+};
+
+pub(super) struct ProcIomemFile {
+    show_addresses: bool,
+    snapshot: Mutex<Option<Vec<u8>>>,
+}
+
+impl ProcIomemFile {
+    pub(super) fn new() -> Self {
+        Self {
+            show_addresses: false,
+            snapshot: Mutex::new(None),
+        }
+    }
+}
+
+impl DirectRwFsFileOps for ProcIomemFile {
+    fn open(&self, _access: OpenAccess) -> VfsResult<Option<Self>> {
+        // Match Linux kernel/resource.c r_show():
+        // `file_ns_capable(m->file, &init_user_ns, CAP_SYS_ADMIN)` evaluates the
+        // opener's credentials against the initial user namespace.
+        let show_addresses = try_current_user_task()
+            .map_err(|_| VfsError::BadState)?
+            .is_some_and(|task| task.as_thread().cred().has_cap_sys_admin());
+        Ok(Some(Self {
+            show_addresses,
+            snapshot: Mutex::new(None),
+        }))
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let mut snapshot = self.snapshot.lock();
+        if snapshot.is_none() || offset == 0 {
+            let content = render_iomem(self.show_addresses);
+            *snapshot = Some(content.into_bytes());
+        }
+        let data = snapshot.as_ref().unwrap();
+        if offset >= data.len() as u64 {
+            return Ok(0);
+        }
+        let remaining = &data[offset as usize..];
+        let read = remaining.len().min(buf.len());
+        buf[..read].copy_from_slice(&remaining[..read]);
+        Ok(read)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        // Linux pde_write returns EIO for an open writer without a proc_write callback.
+        Err(VfsError::Io)
+    }
+}
+
+pub(super) fn render_iomem(show_addresses: bool) -> String {
+    render_iomem_from_regions(ax_plat::mem::phys_memory_regions(), show_addresses)
+}
+
+pub(super) fn render_iomem_from_regions(regions: &[PhysMemRegion], show_addresses: bool) -> String {
+    let mut output = String::new();
+    for region in regions {
+        if region.size == 0 {
+            continue;
+        }
+        let start = region.paddr.as_usize() as u64;
+        let Some(end) = start.checked_add((region.size - 1) as u64) else {
+            continue;
+        };
+        let label = iomem_region_label(region);
+        let (disp_start, disp_end) = if show_addresses { (start, end) } else { (0, 0) };
+        // Match Linux kernel/resource.c r_show() width=8 (`%08llx-%08llx : %s\n`).
+        let _ = writeln!(output, "{disp_start:08x}-{disp_end:08x} : {label}");
+    }
+    output
+}
+
+fn iomem_region_label(region: &PhysMemRegion) -> &'static str {
+    if region.flags.contains(MemRegionFlags::FREE)
+        && !region
+            .flags
+            .intersects(MemRegionFlags::DEVICE | MemRegionFlags::NO_MAP)
+    {
+        "System RAM"
+    } else if !region.name.is_empty() {
+        region.name
+    } else if region.flags.contains(MemRegionFlags::DEVICE) {
+        "mmio"
+    } else {
+        "reserved"
+    }
+}
 
 pub(super) fn render_meminfo() -> String {
     let total = ax_plat::mem::total_ram_size();

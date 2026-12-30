@@ -23,7 +23,9 @@ use symbols::read_kallsyms;
 use system::read_dt_root_property;
 #[cfg(feature = "usb")]
 use system::render_proc_bus_usb_devices;
-use system::{render_cpuinfo, render_diskstats, render_meminfo, render_stat, render_vmstat};
+use system::{
+    ProcIomemFile, render_cpuinfo, render_diskstats, render_meminfo, render_stat, render_vmstat,
+};
 use task::thread_directory;
 
 #[cfg(axtest_coverage)]
@@ -319,6 +321,10 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
     root.add(
         "diskstats",
         proc_file(fs.clone(), 0o444, || Ok(render_diskstats())),
+    );
+    root.add(
+        "iomem",
+        SpecialFsFile::new_regular_with_perm(fs.clone(), ProcIomemFile::new(), mode(0o444)),
     );
     root.add(
         "meminfo",

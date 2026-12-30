@@ -68,7 +68,7 @@ pub use platform::platform_name;
 pub use setup::KernelOp;
 pub use someboot::{
     FirmwareScanout, InitramfsRange, boot_entropy, boot_resources::PhysicalRange, bootargs,
-    draw_early_display, entry, fdt_addr, fdt_addr_phys, handoff::HandoffError, mem,
+    draw_early_display, entry, fdt_addr, fdt_addr_phys, fdt_bytes, handoff::HandoffError, mem,
     retire_early_display, rsdp_addr_phys, smp, take_early_display,
 };
 /// Declares the callback that continues secondary CPU startup in the kernel.
