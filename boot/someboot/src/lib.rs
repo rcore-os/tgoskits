@@ -17,6 +17,8 @@ extern crate alloc;
 extern crate core;
 
 pub mod boot_resources;
+#[cfg(any(not(target_os = "uefi"), feature = "efi-handoff"))]
+mod dtb;
 pub mod handoff;
 #[cfg(not(target_os = "uefi"))]
 pub mod kernel_image;
@@ -84,7 +86,7 @@ cfg_select! {
         pub use cmdline::cmdline;
         pub use entropy::boot_entropy;
         pub use entry::initialize_primary_runtime;
-        pub use fdt::{fdt_addr, fdt_addr_phys, platform_name};
+        pub use fdt::{fdt_addr, fdt_addr_phys, fdt_bytes, platform_name};
 
         /// Firmware system table retained for use with the final kernel mapping.
         #[doc(hidden)]

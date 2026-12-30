@@ -45,6 +45,13 @@ impl BlockFilesystemType {
 pub struct BlockFilesystemAccess {
     access: VolumeAccess,
     source: SourceAuthority,
+    read_only_policy: ReadOnlyPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadOnlyPolicy {
+    Standard,
+    StrictClean,
 }
 
 enum SourceAuthority {
@@ -63,13 +70,31 @@ impl BlockFilesystemAccess {
         Self::new(readonly, SourceAuthority::Volume(permissions))
     }
 
+    /// Resolves admission for a strict clean-only read-only physical volume.
+    ///
+    /// Rejects any permission owner whose original grant permits writes.
+    pub fn volume_strict_read_only(permissions: VolumePermissions) -> VfsResult<Self> {
+        if permissions.original_access() != VolumeAccess::ReadOnly {
+            return Err(VfsError::InvalidInput);
+        }
+        Ok(Self {
+            access: VolumeAccess::ReadOnly,
+            source: SourceAuthority::Volume(permissions),
+            read_only_policy: ReadOnlyPolicy::StrictClean,
+        })
+    }
+
     fn new(readonly: bool, source: SourceAuthority) -> VfsResult<Self> {
         let access = if readonly {
             VolumeAccess::ReadOnly
         } else {
             VolumeAccess::ReadWrite
         };
-        let mount = Self { access, source };
+        let mount = Self {
+            access,
+            source,
+            read_only_policy: ReadOnlyPolicy::Standard,
+        };
         if access == VolumeAccess::ReadWrite && mount.source_read_only()? {
             return Err(VfsError::PermissionDenied);
         }
@@ -79,6 +104,12 @@ impl BlockFilesystemAccess {
     /// Reports the caller's requested access, before the format is opened.
     pub fn is_read_only(&self) -> bool {
         self.access == VolumeAccess::ReadOnly
+    }
+
+    /// Reports whether the caller requested a strict clean-only read-only mount
+    /// that must reject dirty volumes and never attempt recovery or writes.
+    pub fn is_strict_read_only(&self) -> bool {
+        self.read_only_policy == ReadOnlyPolicy::StrictClean
     }
 
     /// Queries source authority independently of filesystem write protection.

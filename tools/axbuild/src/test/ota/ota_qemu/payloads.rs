@@ -117,6 +117,7 @@ impl OsPayloads {
                 None,
                 BootScenario {
                     name: "starry-userspace",
+                    dtb: None,
                     kernel: &self.starry,
                     initramfs: Some(&self.userspace),
                     cmdline: Some("rdinit=/bin/sh -- /axloader-smoke.sh x86-handoff STARRY"),
@@ -130,6 +131,7 @@ impl OsPayloads {
                 Some(1),
                 BootScenario {
                     name: "axvisor-linux-guest",
+                    dtb: None,
                     kernel: &self.axvisor,
                     initramfs: Some(&self.guests),
                     cmdline: Some("axvisor.vm_start=1"),

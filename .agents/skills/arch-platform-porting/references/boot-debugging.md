@@ -67,6 +67,23 @@ QEMU `hostfwd` 发 `GET /api/v1/ota/status` 才能证明客户端可访问。
 `BOOTX64.PREVIOUS.EFI`，两种安装都需要外部启动介质。没有同网卡 TCP4
 服务绑定时观察 `ota_direct_unavailable`，服务端启动功能仍可使用。
 
+## axloader AArch64 直接启动与 Rockchip 调试
+
+UEFI 原生（`loader::boot_server::UefiBackend`）、LoongArch `arceos-efi`（`axstd_loader::LoongBackend`）与 AArch64 `arceos-direct`（`axstd_loader::Arm64Backend`）共用 `boot/axloader/src/http_session/` 的 v7 会话策略与 `202` 提交契约，传输与目标准备保持分离。AArch64 采用两段内存启动：第一阶段保持板载 U-Boot 不变，仅由原 U-Boot 选择 `axloader` FIT 与初始板级 DTB 装入 RAM 并设置临时变量（无刷写/持久化、无 U-Boot 菜单、不改 OS 代码、不新增 CI 工作流，也不执行 fsck）；第二阶段单核运行，无 OTA、无 A/B 槽（`ota = None`），不落盘缓存载荷。两块 Rockchip 预设（`orangepi-5-plus`、`roc-rk3568-pc`）均启用 `direct-el2` 并在非 VHE EL2 运行与交接（`entry_el = 2`），`qemu-aarch64` 运行在 EL1（`entry_el = 1`）。
+
+调试前先确认预设、传输模式与证据链一致。构建与测试入口（`cargo xtask axloader build --preset ...`、`test qemu --target aarch64-unknown-none-softfloat`、`test board --board ... --transport session|direct`，以及可选 `--kernel`、`--target-dtb`、`--overlay`、`--initramfs`、`--cmdline`、`--success-regex`，默认 `--wait-secs 300`、`--device-port 2999`）、日志判据与预设文件位置见 [Axloader 构建指南](../../../../docs/docs/build/axloader.md) 与 [axloader README](../../../../boot/axloader/README.md)。磁盘选择器以预设 TOML 为准：`orangepi-5-plus` 为 `PARTLABEL=bootfs`（VFAT，`/orangepiEnv.txt`），`roc-rk3568-pc` 为 `PARTLABEL=boot`（ext4，`/rk3568-firefly-roc-pc-se.dtb`），`qemu-aarch64` 为 `/dev/vda`（ext4，`/etc/hostname`）。
+
+排查重点按启动阶段区分：
+
+- 只读文件探测：`main.rs` 使用 `ax_runtime::RootPolicy::Deferred` 延迟默认根挂载，`storage::inspect()` 调用 `open_readonly_volume()`（`VolumeAccess::ReadOnly`，脏 ext4 卷直接中止、无日志回放、不写盘）打开普通文件并关闭句柄；出现 `axloader_file_error:` 时按磁盘/分区/路径单独定位，诊断可继续执行后续网络步骤，但最终仍须核对 `axloader_file_ok:`。
+- 串口识别分为两步。U-Boot 首次上传依赖板池租约或本地 USB 标识，本地 `serial = "auto"` 只在单个 USB 串口时可用。进入 axloader 后在同一连接查找完整的 `AXLOADER-SERIAL/1` 帧。`session` 必须匹配本轮 `axloader.seed` 才能下发 `AXFETCH`。AArch64 v7 板测按 `serial.serial_id` 匹配并取得 `bound`，同时独立核对 `boot_epoch`。不要把端口名或旧的启动代次当成当前串口身份。QEMU 的 PL011 若无初始速率，核对预设的 `axloader.baud=115200` 和运行时 `reconfigure()` 结果。
+- 传输与能力声明：`test board` 默认 `--transport session` 复用现有 `ostool-server` U-Boot 租约（无需升级服务端），通过临时 `kernel.bin` 及按需声明的同级 `target.dtb`、`initramfs.bin` 会话文件、`axloader.fetch=`（紧凑 `DeviceBootJob` JSON 的 SHA-256）和受管串口 `AXFETCH` 行驱动 `fetch::run_pull()` 发起明文 HTTP/1.1 GET（`sibling_url()` 替换末尾 `/kernel.bin`），核对长度与 SHA-256 后复用 `BootJobStore` 与 `Arm64Backend`（不是 v7 入站事务，也不声称完成了 v7 上传）。未设置 `axloader.fetch=` 的设备始终进入 v7 服务端模式；`--transport direct` 要求宿主可达板卡 IP（支持 `--device-host`），使用类型化 `boot_capabilities`（`dtb`、`max_kernel_bytes`、`entry_el`）、`dtb_received` 与 `PUT /api/v1/boot/jobs/{id}/dtb`（上限 2 MiB）。原生 UEFI 保留 ACPI 并仅在 EBS 前通过 `PreparedHandoff::prepare_with_dtb()` 接受可选 FDT；LoongArch `arceos-efi`（post-EBS）不接受 DTB（`409 dtb_unsupported`）。`network_ready: arch=aarch64 ... epoch=...` 必须与 `GET /api/v1/status` 的 `boot_epoch` 一致。
+- 内核参数与 ARM64 交接契约：内置 `arceos-helloworld` 仅经 `payload_cmdline()` 透传白名单 `console=`、`earlycon=` 与 `axloader.run_id=`，不透传 `root=`、`axloader.seed=`、`axloader.fetch=` 或 `irqchip.gicv3_nolpi=1`；自定义 `--kernel` 原样透传可选 `--cmdline`。两块 RK 装载器配置保留 `irqchip.gicv3_nolpi=1`，确保 GICv3 LPI 保持未初始化以避免交接后的悬空引用。`boot/axloader/src/arm64.rs` 与 `arm64_image.rs` 按 [Linux AArch64 启动规范](https://docs.kernel.org/arch/arm64/booting.html) 仅接受未压缩、小端、4 KiB 或未指定页大小且置位 `FLAG_PHYS_PLACEMENT_ANY` 的可重定位 `Image`（上限 128 MiB，拒绝 ELF/gzip），要求 2 MiB + `text_offset`、1 GiB 对齐 32 GiB 共享 initrd 窗口、4 级 4 KiB 分页及 `MAIR` 槽 1 = `0xff`。EL1（QEMU）要求 `CurrentEL == 1`、`TCR_EL1.EPD0 == 0` 并使用 `El1::enter_kernel_via_trampoline()`；非 VHE EL2（两块 RK 板 `direct-el2`）要求 `CurrentEL == 2`、`HCR_EL2.E2H == 0`，通过 `El2::enter_kernel_via_trampoline()` 同时映射切换存根与物理恒等跳板并清除二阶段与陷入。`arm64/dtb.rs` 与 `dtb/parse.rs` 校验显式根单元宽度与板卡 `compatible` 首项，合并 `memreserve`、`/memory`、`/reserved-memory`（跳过空实时占位符，对静态全零长度目标占位符保留 phandle 并仅填入实时 `reg`，拒绝 `no-map` 冲突）与 `/psci`；固件/EL3 须初始化 `CNTFRQ_EL0`、维持 `/psci` 一致性并在 EL1 路径允许按组和路维护缓存。遇到 `ram_probe_failed`、`runtime_handoff_failed`、`arm64_handoff_aborted` 或 `handoff_aborted` 时先核对实际硬件 DTB 保留区、设备停稳结果与缓存同步范围。
+- 在内核入口用裸 Image 探针读回 `CurrentEL`、`DAIF`、`SCTLR_ELx`、`CNTFRQ_EL0`、`x0` 指向的 FDT 魔数及 `x1..x3`。EL2 同时核对 `ICC_SRE_EL2`、`CNTVOFF_EL2`、`CNTHCTL_EL2` 和 `HCR_EL2.VM`。装载器在准备阶段检查 GICv3 系统寄存器接口与活动 LPI。若拒绝交接，检查装载器启动参数和固件遗留状态。Linux 全核上线和入口探针分别取证，EL3 条件由固件保证。
+- QEMU 与板测同时运行时，从 `target/axbuild/axloader/presets/<preset>/` 核对各自 ELF 与 BIN。自定义内核的成功正则只在停稳设备后才生效，后续可复用板卡配置里的 `shell_check_steps` 切换客机串口。
+- 第二内核打印内存映射后卡在主入口时，对照同一 Image 经 U-Boot 直接启动的输出。核对 EL1/EL2 跳板（`components/arch/ax-cpu/src/arch/aarch64/boot.rs`）在关闭数据缓存后是否完整清理并失效了所有数据和统一缓存层（含 `FEAT_CCIDX` 分支），避免旧脏行覆盖目标重用的早期栈和每 CPU 数据区。该路径需要单核独占且上层固件允许按组和路维护缓存。
+- 验收口径：须在同一租约内同时核对 `axloader_file_ok:`、对应传输证明（`session` 为 `axloader_fetch_ready`/`axloader_fetch_ok:`，`direct` 为匹配的 `network_ready:` 与 `epoch`），以及有序的 `ready_to_handoff`、`runtime_handoff_devices_stopped` 和第二内核输出（内置载荷为带本轮 `axloader.run_id=` 的 `HOST_CMDLINE:` 与 `Hello, world!`，自定义 `--kernel` 为其后匹配的 `--success-regex`）。实际验证结果归入对应拉取请求，不要在文档或调试结论中对未验证目标作已通过结论。
+
 本文件记录 LoongArch 动态统一可扩展固件接口平台启动、someboot 对称多处理、Starry 测试和 Axvisor LoongArch 虚拟化扩展 QEMU 冒烟测试的项目经验。
 
 ## D3 外置 UEFI 栈无人值守启动
@@ -298,6 +315,7 @@ RISC-V H 扩展的异常探测由 `ax_cpu::capability::has_hypervisor_extension`
 
 ## AArch64 Axvisor 异常级 2 检查
 
+- 若主核报告次核未到达 `alive`，先用 `cargo xtask arceos test qemu --arch aarch64 --test-group cpu --test-case arm-el2` 复现。在次核的物理入口跟踪 `init_mmu_secondary`，核对首次异常的 `ELR_EL2`、`FAR_EL2` 和 `SCTLR_EL2.M`。主核已将全局偏移表（GOT）重定位到内核虚拟地址，次核此时仍按物理地址执行。`assert_eq!` 可能让编译器在函数入口插入栈保护检查，导致次核在比较前就解引用 `__stack_chk_guard` 的虚拟地址。分页前用寄存器判断异常级，错误时直接停核，保留全局栈保护。
 - `ax_cpu::virtualization::PerCpu` 替换当前物理处理器正在使用的 `VBAR_EL2` 时，先发布当前异常级宿主中断处理函数，再写入 `VBAR_EL2` 并执行指令同步屏障，随后更新 `HCR_EL2` 并再次执行指令同步屏障。否则异常可能观察到从未设计为同时生效的向量、处理函数和控制寄存器组合。当前异常级同步异常的内核恐慌报告至少包含 `ESR_EL2`、`FAR_EL2`、`ELR_EL2`、`SPSR_EL2` 和 `HCR_EL2`，以便把偶发宿主地址转换错误追溯到第一次无效访问，而不是只根据综合征分类。
 - `axplat-dyn/hv` 同时启用 `somehal/hv` 和 `axplat-arch/hv`。AArch64 的 `ax_plat::arch::paging::KernelMmu` 在该模式选择 `ax_cpu::mmu::El2`，页表选择 `El2PagingMeta`，向量安装调用 `boot::El2::init_trap`。EL1 和 EL2 各用自己的页表项类型。
 - 官方后端在安装主从处理器的本地区域前核对 `CurrentEL`。启用 `hv` 时检查 EL2，其他配置检查 EL1。EL2 启动交接须建立非 VHE 模式。若安装返回 `UnsupportedHostLevel`，先核对平台入口切换的异常级和 `axplat-arch/hv` 设置，再检查运行时向量或页表。

@@ -1,0 +1,14 @@
+board_type = "OrangePi-5-Plus"
+cmdline = "root=PARTLABEL=bootfs ro rootfstype=vfat console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 irqchip.gicv3_nolpi=1 axloader.file=/orangepiEnv.txt"
+uboot_cmd = [
+  "pci enum",
+  "bootdev hunt ethernet",
+]
+fail_regex = [
+  "No ethernet found",
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)kernel panic",
+  "(?i)\\b(?:runtime_handoff_failed|arm64_handoff_aborted|handoff_aborted)\\b",
+  "(?i)\\b(?:ram_probe_failed|no usable ram|memory probe failed)\\b",
+]
+timeout = 100
