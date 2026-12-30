@@ -143,10 +143,30 @@ static void pair(int fd[2])
     CHECK(connect(fd[1], (struct sockaddr *)&address, size) == 0);
 }
 
+static void empty_recvmsg(int fd)
+{
+    uint32_t header[8];
+    memset(header, 0xff, sizeof(header));
+    struct msghdr msg = {0};
+    submit((struct sqe){ .op = PROVIDE, .fd = 1, .addr = (uintptr_t)header,
+                         .off = 80, .len = sizeof(header), .group = 12, .tag = 81 });
+    struct cqe event = completion();
+    CHECK(event.tag == 81 && event.res == 0);
+    submit((struct sqe){ .op = RECVMSG, .fd = fd, .flags = SELECT_BUFFER,
+                         .priority = MULTISHOT, .group = 12, .tag = 82,
+                         .addr = (uintptr_t)&msg, .len = 1 });
+    event = completion();
+    CHECK(event.tag == 82 && event.res == 16);
+    CHECK((event.flags & (BUFFER | MORE)) == BUFFER && event.flags >> 16 == 80);
+    CHECK(header[0] == 0 && header[1] == 0 && header[2] == 0);
+}
+
 static void provided_buffers(void)
 {
     int fd[2];
     pair(fd);
+    CHECK(send(fd[1], "", 0, 0) == 0);
+    empty_recvmsg(fd[0]);
     char buffers[2][16] = {{0}};
     submit((struct sqe){ .op = REMOVE, .fd = 1, .group = 7, .tag = 40 });
     struct cqe removed = completion();
@@ -164,6 +184,12 @@ static void provided_buffers(void)
                          .off = 41, .len = 16, .group = 7, .tag = 1 });
     struct cqe event = completion();
     CHECK(event.tag == 1 && event.res == 0);
+    /* A zero-length datagram ends RECV and recycles its buffer. */
+    CHECK(send(fd[1], "", 0, 0) == 0);
+    submit((struct sqe){ .op = RECV, .fd = fd[0], .flags = SELECT_BUFFER,
+                         .priority = MULTISHOT, .group = 7, .tag = 83 });
+    event = completion();
+    CHECK(event.tag == 83 && event.res == 0 && !(event.flags & (BUFFER | MORE)));
     submit((struct sqe){ .op = RECV, .fd = fd[0], .flags = SELECT_BUFFER,
                          .priority = MULTISHOT, .group = 7, .tag = 2 });
     for (int i = 0; i < 2; ++i) {
@@ -327,6 +353,24 @@ static void timeouts(void)
     CHECK(close(fd[0]) == 0 && close(fd[1]) == 0);
 }
 
+static struct cqe overflow_shot(struct sqe shot)
+{
+    for (unsigned i = 0; i < params.cq_entries; ++i)
+        submit((struct sqe){ .tag = 200 + i });
+    submit(shot);
+    CHECK(LOAD(WORD(sq, params.sq.word4)) & CQ_OVERFLOW);
+    for (unsigned i = 0; i < params.cq_entries; ++i) {
+        struct cqe event = completion();
+        CHECK(event.tag == 200 + i && event.res == 0);
+    }
+    CHECK(syscall(SYS_io_uring_enter, ring, 0, 0, GETEVENTS, NULL, 0) == 0);
+    struct cqe last = completion();
+    CHECK(last.tag == shot.tag && !(last.flags & MORE));
+    CHECK(!(LOAD(WORD(sq, params.sq.word4)) & CQ_OVERFLOW));
+    CHECK(LOAD(WORD(cq, params.cq.head)) == LOAD(WORD(cq, params.cq.tail)));
+    return last;
+}
+
 static void multishot_accept(void)
 {
     int listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -377,10 +421,21 @@ static void multishot_accept(void)
         CHECK(shutdown(client, SHUT_WR) == 0);
         struct cqe partial = completion();
         CHECK(partial.tag == 21 && partial.res == 2 && !memcmp(data, "XY", 2));
+        empty_recvmsg(accepted.res);
         CHECK(close(client) == 0 && close(accepted.res) == 0);
     }
     submit((struct sqe){ .op = CANCEL, .fd = listener, .op_flags = 2, .tag = 22 });
     expect_pair(20, -ECANCELED, 22, 0);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(client >= 0 && connect(client, (struct sockaddr *)&addr, len) == 0);
+    struct pollfd ready = { .fd = listener, .events = POLLIN };
+    CHECK(poll(&ready, 1, 5000) == 1 && (ready.revents & POLLIN));
+    struct cqe final = overflow_shot((struct sqe){
+        .op = 13, .fd = listener, .priority = 1, .tag = 84 });
+    CHECK(final.res >= 0 && send(client, "Q", 1, 0) == 1);
+    char byte;
+    CHECK(recv(final.res, &byte, 1, 0) == 1 && byte == 'Q');
+    CHECK(close(client) == 0 && close(final.res) == 0);
     CHECK(close(listener) == 0);
 }
 
@@ -442,6 +497,21 @@ static void waitall_eof(void)
 
 static void overflow(void)
 {
+    int fd[2];
+    pair(fd);
+    char byte = 0;
+    submit((struct sqe){ .op = PROVIDE, .fd = 1, .addr = (uintptr_t)&byte,
+                         .off = 85, .len = 1, .group = 13, .tag = 86 });
+    struct cqe provided = completion();
+    CHECK(provided.tag == 86 && provided.res == 0);
+    CHECK(send(fd[1], "R", 1, 0) == 1);
+    struct cqe final = overflow_shot((struct sqe){
+        .op = RECV, .fd = fd[0], .flags = SELECT_BUFFER,
+        .priority = MULTISHOT, .group = 13, .tag = 87 });
+    CHECK(final.res == 1 && (final.flags & BUFFER) && final.flags >> 16 == 85);
+    CHECK(byte == 'R');
+    CHECK(close(fd[0]) == 0 && close(fd[1]) == 0);
+
     int64_t ts[2] = {60, 0};
     submit((struct sqe){ .op = 11, .fd = -1, .addr = (uintptr_t)ts, .len = 1, .tag = 54 });
     for (unsigned i = 0; i <= params.cq_entries; ++i)

@@ -390,17 +390,22 @@ impl IoUring {
         while budget > 0 && !state.pending.is_empty() {
             let mut progress = false;
             for _ in 0..state.pending.len() {
-                if self.completion_count() >= self.rings.cq_entries || budget == 0 {
+                if budget == 0 {
                     return;
                 }
                 let Some(req) = state.pending.pop_front() else {
                     return;
                 };
-                match state.attempt(current, req) {
+                match state.attempt(current, req, self) {
                     network::Attempt::Blocked => {}
                     // Each pass strictly reduces the remaining byte count.
                     // Give other queued requests a turn before retrying.
                     network::Attempt::Progress => progress = true,
+                    network::Attempt::Posted => {
+                        self.flush_deferred(state);
+                        budget -= 1;
+                        progress = true;
+                    }
                     network::Attempt::Complete(cqe) => {
                         self.post(state, cqe);
                         budget -= 1;
@@ -569,7 +574,7 @@ impl IoUring {
             }
             let completion = if network::OPS.contains(&sqe.opcode) {
                 state
-                    .submit(current, sqe, self.rings.entries as usize, timer, waker)
+                    .submit(current, sqe, self, timer, waker)
                     .unwrap_or_else(|err| {
                         if let Some(tag) = linked {
                             state.deferred.push_back(IoUringCqe {

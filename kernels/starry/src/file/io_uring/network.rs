@@ -215,30 +215,37 @@ impl Request {
         }
     }
 
-    fn run(&mut self, current: &UserTaskRef, selected: Option<Buffer>) -> StarryResult<isize> {
+    fn run(
+        &mut self,
+        current: &UserTaskRef,
+        selected: Option<Buffer>,
+    ) -> StarryResult<(isize, isize)> {
         let s = &self.sqe;
         let vectors = self
             .vectors
             .as_ref()
             .map(|v| v.resume(current, self.transferred as usize))
             .transpose()?;
-        match s.opcode {
+        let result = match s.opcode {
             CONNECT => syscall::uring_connect(current, &self.socket, s, &mut self.started),
             ACCEPT => syscall::uring_accept(current, &self.socket, s),
             SEND | SENDMSG => {
                 syscall::uring_send(current, &self.socket, s, s.opcode == SENDMSG, vectors)
             }
-            RECV | RECVMSG => syscall::uring_recv(
-                current,
-                &self.socket,
-                s,
-                s.opcode == RECVMSG,
-                selected.map(|b| (b.addr, b.len as usize)),
-                self.multi(),
-                vectors,
-            ),
+            RECV | RECVMSG => {
+                return syscall::uring_recv(
+                    current,
+                    &self.socket,
+                    s,
+                    s.opcode == RECVMSG,
+                    selected.map(|b| (b.addr, b.len as usize)),
+                    self.multi(),
+                    vectors,
+                );
+            }
             _ => Err(StarryError::InvalidInput),
-        }
+        }?;
+        Ok((result, result))
     }
 }
 
@@ -246,6 +253,7 @@ impl Request {
 /// run again before sleeping, since the same wake can carry both data and EOF.
 pub(super) enum Attempt {
     Blocked,
+    Posted,
     Progress,
     Complete(IoUringCqe),
 }
@@ -279,12 +287,16 @@ impl Network {
         self.timers.is_empty() && self.pending.is_empty() && self.deferred.is_empty()
     }
 
-    pub fn post(&mut self, cqe: IoUringCqe) {
+    fn count_completion(&mut self) {
         for timer in &mut self.timers {
             if let Some(count) = &mut timer.remaining {
                 *count = count.saturating_sub(1);
             }
         }
+    }
+
+    pub fn post(&mut self, cqe: IoUringCqe) {
+        self.count_completion();
         self.deferred.push_back(cqe);
     }
 
@@ -689,7 +701,7 @@ impl Network {
         &mut self,
         current: &UserTaskRef,
         s: IoUringSqe,
-        limit: usize,
+        ring: &super::IoUring,
         timer: Option<Timer>,
         waker: impl FnOnce() -> core::task::Waker,
     ) -> StarryResult<Option<IoUringCqe>> {
@@ -717,7 +729,7 @@ impl Network {
         if s.opcode == CANCEL {
             return Ok(complete(self.cancel(&s)?));
         }
-        if self.pending.len() + self.timers.len() >= limit {
+        if self.pending.len() + self.timers.len() >= ring.rings.entries as usize {
             return Err(Errno::EBUSY.into());
         }
         if s.opcode == TIMEOUT {
@@ -802,13 +814,18 @@ impl Network {
             timer,
         };
         // Submission always arms and drains the pending list before returning.
-        Ok(match self.attempt(current, request) {
+        Ok(match self.attempt(current, request, ring) {
             Attempt::Complete(cqe) => Some(cqe),
-            Attempt::Blocked | Attempt::Progress => None,
+            Attempt::Blocked | Attempt::Progress | Attempt::Posted => None,
         })
     }
 
-    pub fn attempt(&mut self, current: &UserTaskRef, mut req: Request) -> Attempt {
+    pub fn attempt(
+        &mut self,
+        current: &UserTaskRef,
+        mut req: Request,
+        ring: &super::IoUring,
+    ) -> Attempt {
         let s = req.sqe;
         // Only the submitting thread may install descriptors or copy data.
         // Cancellation by another thread remains possible through the ring.
@@ -830,15 +847,15 @@ impl Network {
             } else {
                 None
             };
-            let bytes = req.run(current, selected)?;
-            if bytes == 0 && matches!(s.opcode, RECV | RECVMSG) && req.socket.is_stream_socket() {
-                return Ok(0);
-            }
-            if let (Some(buf), Some(group)) = (selected, group.as_mut()) {
+            let (bytes, payload) = req.run(current, selected)?;
+            // A multishot recvmsg header consumes a buffer even at EOF.
+            if bytes > 0
+                && let (Some(buf), Some(group)) = (selected, group.as_mut())
+            {
                 group.consume();
                 flags = BUFFER | ((buf.id as u32) << 16);
             }
-            Ok::<_, StarryError>(bytes)
+            Ok::<_, StarryError>((bytes, payload))
         })();
         let res = match result {
             Err(err)
@@ -854,7 +871,7 @@ impl Network {
             }
             Err(_) if req.transferred > 0 => req.transferred,
             Err(err) => -err.linux_errno().into_raw(),
-            Ok(n) => {
+            Ok((n, payload)) => {
                 let remaining = match &req.vectors {
                     Some(v) => v.len() - req.transferred as usize,
                     None if matches!(s.opcode, SEND | RECV) => s.len as usize,
@@ -876,14 +893,20 @@ impl Network {
                     return Attempt::Progress;
                 }
                 let total = req.transferred + n as i32;
-                if req.multi() && (s.opcode == ACCEPT || n > 0 || !req.socket.is_stream_socket()) {
-                    flags |= MORE;
-                    self.pending.push_back(req);
-                    return Attempt::Complete(IoUringCqe {
+                // Only a successfully published intermediate CQE keeps the
+                // request alive. Overflow preserves the result as a final CQE.
+                if req.multi()
+                    && (s.opcode == ACCEPT || payload > 0)
+                    && self.deferred.is_empty()
+                    && ring.push_cqe(IoUringCqe {
                         user_data: s.user_data,
                         res: total,
-                        flags,
-                    });
+                        flags: flags | MORE,
+                    })
+                {
+                    self.count_completion();
+                    self.pending.push_back(req);
+                    return Attempt::Posted;
                 }
                 total
             }

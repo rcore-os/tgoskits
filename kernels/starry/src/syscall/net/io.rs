@@ -1014,6 +1014,8 @@ pub(crate) fn uring_send(
     }
 }
 
+/// Return the CQE result and the socket receive result separately. The
+/// latter determines multishot termination before header accounting.
 pub(crate) fn uring_recv(
     current: &UserTaskRef,
     socket: &Arc<Socket>,
@@ -1022,7 +1024,7 @@ pub(crate) fn uring_recv(
     selected: Option<(u64, usize)>,
     multi: bool,
     vectors: Option<IoVectorBuf<'_>>,
-) -> StarryResult<isize> {
+) -> StarryResult<(isize, isize)> {
     let target = RecvTarget::Stream(socket.clone());
     let flags = sqe.rw_flags | MSG_DONTWAIT;
     if !message {
@@ -1032,7 +1034,7 @@ pub(crate) fn uring_recv(
         } else {
             len.min(sqe.len as usize)
         };
-        return Ok(recv_impl(
+        let received = recv_impl(
             current,
             &target,
             VmBytesMut::new(current, addr as *mut u8, limit),
@@ -1042,7 +1044,8 @@ pub(crate) fn uring_recv(
             &mut false,
             &mut false,
         )?
-        .received);
+        .received;
+        return Ok((received, received));
     }
 
     let pointer = sqe.addr as *mut msghdr;
@@ -1056,7 +1059,11 @@ pub(crate) fn uring_recv(
             .checked_add(header.msg_controllen)
             .filter(|&n| n <= len)
             .ok_or(StarryError::InvalidInput)?;
-        header.msg_name = (addr as *mut u8).wrapping_add(16).cast();
+        header.msg_name = if name_len == 0 {
+            core::ptr::null_mut()
+        } else {
+            (addr as *mut u8).wrapping_add(16).cast()
+        };
         header.msg_control = (addr as *mut u8).wrapping_add(16 + name_len).cast();
     }
     let mut truncated = false;
@@ -1093,7 +1100,7 @@ pub(crate) fn uring_recv(
             current,
             &target,
             VmBytesMut::new(current, (addr as *mut u8).wrapping_add(prefix), capacity),
-            flags | if multi { MSG_TRUNC } else { 0 },
+            flags,
             name,
             control,
             &mut truncated,
@@ -1118,9 +1125,6 @@ pub(crate) fn uring_recv(
     header.msg_namelen = outcome.name_len.unwrap_or_default() as _;
     header.msg_flags = outcome.message_flags(truncated, control_truncated);
     if multi && let Some((addr, len)) = selected {
-        if outcome.received == 0 && socket.is_stream_socket() {
-            return Ok(0);
-        }
         let output = [
             header.msg_namelen as u32,
             header.msg_controllen as u32,
@@ -1128,8 +1132,9 @@ pub(crate) fn uring_recv(
             header.msg_flags,
         ];
         (addr as *mut [u32; 4]).vm_write(current, output)?;
-        return Ok((prefix + (outcome.received as usize).min(len - prefix)) as isize);
+        let written = prefix + (outcome.received as usize).min(len - prefix);
+        return Ok((written as isize, outcome.received));
     }
     write_recvmsg_outputs(current, pointer, &header)?;
-    Ok(outcome.received)
+    Ok((outcome.received, outcome.received))
 }
