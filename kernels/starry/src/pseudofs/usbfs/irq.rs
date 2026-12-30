@@ -1,7 +1,7 @@
 use alloc::{borrow::ToOwned, boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use ax_irq::{AutoEnable, IrqId, IrqRequest, ShareMode};
+use ax_irq::{AutoEnable, IrqError, IrqHandle, IrqId, IrqRequest, ShareMode};
 use ax_lazyinit::LazyInit;
 use rdrive::DeviceId as RDriveDeviceId;
 
@@ -31,7 +31,7 @@ pub(super) struct UsbIrqSlot {
     handler: ax_driver::usb::UsbHostIrqHandler,
     event_gate: UsbEventGate,
     dirty: AtomicBool,
-    handle: RawSpinLock<Option<ax_irq::IrqHandle>>,
+    handle: RawSpinLock<Result<IrqHandle, IrqError>>,
 }
 
 struct UsbEventGate {
@@ -137,7 +137,7 @@ impl UsbIrqRegistry {
                 handler: slot.handler,
                 event_gate: UsbEventGate::new(),
                 dirty: AtomicBool::new(false),
-                handle: RawSpinLock::new(None),
+                handle: RawSpinLock::new(Err(IrqError::NotFound)),
             });
         }
         Self {
@@ -178,14 +178,11 @@ pub(super) fn init_globals(manager: Arc<UsbFsManager>, pending_slots: Vec<Pendin
                 IrqRequest::new(move |_ctx| usb_irq_return(usbfs_irq_handler_by_slot(slot_index)))
                     .share_mode(ShareMode::Shared)
                     .auto_enable(AutoEnable::No);
-            match ax_irq::request_irq(irq, request) {
-                Ok(handle) => {
-                    *slot.handle.lock_irqsave() = Some(handle);
-                }
-                Err(err) => {
-                    warn!("usbfs: failed to register IRQ callback for IRQ {irq:?}: {err:?}");
-                }
+            let result = ax_irq::request_irq(irq, request);
+            if let Err(err) = result {
+                warn!("usbfs: failed to register IRQ callback for IRQ {irq:?}: {err:?}");
             }
+            *slot.handle.lock_irqsave() = result;
         }
     }
 }
@@ -216,80 +213,66 @@ pub(super) fn free_device_irq(device_id: RDriveDeviceId) {
         .iter_slots()
         .filter(|(_, slot)| slot.device_id == device_id)
     {
-        if let Some(handle) = slot.handle.lock_irqsave().take()
-            && let Err(err) = ax_irq::free_irq(handle)
+        // Draining a queued callback can require the local worker.
+        let handle = core::mem::replace(&mut *slot.handle.lock_irqsave(), Err(IrqError::NotFound));
+        if let Ok(handle) = handle
+            && let Err(err) = ax_irq::retire_irq(handle)
         {
-            warn!("usbfs: failed to free IRQ callback for host {device_id:?}: {err:?}");
+            warn!("usbfs: IRQ release deferred for host {device_id:?}: {err:?}");
         }
     }
 }
 
 fn enable_actions_transactionally<T: Copy>(
-    handles: impl IntoIterator<Item = Option<T>>,
-    mut enable: impl FnMut(T) -> bool,
+    handles: impl IntoIterator<Item = Result<T, IrqError>>,
+    mut enable: impl FnMut(T) -> Result<(), IrqError>,
     mut disable: impl FnMut(T),
-) -> bool {
-    let mut enabled = Vec::new();
-    for handle in handles {
-        let Some(handle) = handle else {
-            for handle in enabled.into_iter().rev() {
-                disable(handle);
-            }
-            return false;
-        };
-        if !enable(handle) {
-            for handle in enabled.into_iter().rev() {
-                disable(handle);
-            }
-            return false;
-        }
-        enabled.push(handle);
+) -> Result<(), IrqError> {
+    // Registration has already finished for the whole host. A busy shared
+    // line must not briefly unmask any other source before initialization.
+    let handles = handles.into_iter().collect::<Result<Vec<_>, _>>()?;
+    if handles.is_empty() {
+        return Err(IrqError::NotFound);
     }
-    !enabled.is_empty()
+    for (index, &handle) in handles.iter().enumerate() {
+        if let Err(error) = enable(handle) {
+            for &previous in handles[..index].iter().rev() {
+                disable(previous);
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
-pub(super) fn enable_device_irq(device_id: RDriveDeviceId) -> bool {
-    let Some(registry) = USBFS_IRQ_REGISTRY.get() else {
-        return false;
+pub(super) fn enable_device_irq(device_id: RDriveDeviceId) -> Result<(), IrqError> {
+    let registry = USBFS_IRQ_REGISTRY.get().ok_or(IrqError::NotFound)?;
+    let slots = || {
+        registry
+            .iter_slots()
+            .filter(|(_, slot)| slot.device_id == device_id)
+            .map(|(_, slot)| slot)
     };
-    let slots = registry
-        .iter_slots()
-        .filter(|(_, slot)| slot.device_id == device_id)
-        .map(|(_, slot)| slot)
-        .collect::<Vec<_>>();
-    for slot in &slots {
-        slot.event_gate.activate();
-    }
-
-    let enabled = enable_actions_transactionally(
-        slots.iter().map(|slot| *slot.handle.lock_irqsave()),
-        |handle| match ax_irq::enable_irq(handle) {
-            Ok(()) => true,
-            Err(err) => {
-                warn!(
-                    "usbfs: failed to enable IRQ callback for host {:?}: {err:?}",
-                    device_id
-                );
-                false
-            }
+    let result = enable_actions_transactionally(
+        slots().map(|slot| (*slot.handle.lock_irqsave()).map(|handle| (slot, handle))),
+        |(slot, handle)| {
+            slot.event_gate.activate();
+            ax_irq::enable_irq(handle)
         },
-        |handle| {
+        |(_, handle)| {
             if let Err(err) = ax_irq::disable_irq(handle) {
-                warn!(
-                    "usbfs: failed to roll back IRQ callback for host {:?}: {err:?}",
-                    device_id
-                );
+                warn!("usbfs: failed to roll back IRQ callback for host {device_id:?}: {err:?}");
             }
         },
     );
-    if !enabled {
-        for slot in slots {
+    if result.is_err() {
+        for slot in slots() {
             slot.event_gate.deactivate();
             slot.dirty.store(false, Ordering::Release);
             wait_for_event_handler(slot);
         }
     }
-    enabled
+    result
 }
 
 pub(super) fn take_dirty_for_device(device_id: RDriveDeviceId) -> bool {
@@ -314,7 +297,8 @@ pub(super) fn disable_device(device_id: RDriveDeviceId) {
         .iter_slots()
         .filter(|(_, slot)| slot.device_id == device_id)
     {
-        if let Some(handle) = *slot.handle.lock_irqsave()
+        let handle = *slot.handle.lock_irqsave();
+        if let Ok(handle) = handle
             && let Err(err) = ax_irq::disable_irq(handle)
         {
             warn!("usbfs: failed to disable IRQ callback for host {device_id:?}: {err:?}");
@@ -585,16 +569,32 @@ mod tests {
     }
 
     #[test]
+    fn rejected_registration_leaves_the_entire_host_masked() {
+        let enabled = enable_actions_transactionally(
+            [Ok(1usize), Err(IrqError::Busy)],
+            |_| panic!("incomplete host must not be enabled"),
+            |_| panic!("nothing to unwind"),
+        );
+        assert_eq!(enabled, Err(IrqError::Busy));
+    }
+
+    #[test]
     fn partial_action_enable_rolls_back_previously_enabled_actions() {
         let mut disabled = Vec::new();
 
         let enabled = enable_actions_transactionally(
-            [Some(1usize), Some(2), Some(3)],
-            |handle| handle != 2,
+            [Ok(1usize), Ok(2), Ok(3)],
+            |handle| {
+                if handle == 3 {
+                    Err(IrqError::Controller)
+                } else {
+                    Ok(())
+                }
+            },
             |handle| disabled.push(handle),
         );
 
-        assert!(!enabled);
-        assert_eq!(disabled, [1]);
+        assert_eq!(enabled, Err(IrqError::Controller));
+        assert_eq!(disabled, [2, 1]);
     }
 }

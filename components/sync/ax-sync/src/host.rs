@@ -153,7 +153,7 @@ pub use bind_host_mutex;
 #[cfg(feature = "mutex")]
 #[doc(hidden)]
 pub mod blocking_mutex {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     use super::std::{
         self,
@@ -166,10 +166,10 @@ pub mod blocking_mutex {
     // address registry or dangling pointer and moving a unique object is safe.
     static WAIT_GATE: Mutex<()> = Mutex::new(());
     static AVAILABLE: Condvar = Condvar::new();
-    static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+    static NEXT_OWNER: AtomicUsize = AtomicUsize::new(1);
 
     std::thread_local! {
-        static OWNER: u64 = NEXT_OWNER
+        static OWNER: usize = NEXT_OWNER
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("host thread identity space exhausted");
     }
@@ -248,13 +248,14 @@ pub mod blocking_mutex {
         unsafe { owner_word(storage) }.load(Ordering::Acquire) == OWNER.with(|id| *id)
     }
 
-    fn claim(word: &AtomicU64, owner: u64) -> bool {
+    fn claim(word: &AtomicUsize, owner: usize) -> bool {
         word.compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
     }
 
-    unsafe fn owner_word(storage: &MutexStorage) -> &AtomicU64 {
-        // SAFETY: the active host binding never installs an erased backend.
-        &unsafe { storage.native() }.owner_word
+    unsafe fn owner_word(storage: &MutexStorage) -> &AtomicUsize {
+        // SAFETY: the host binding exclusively uses one AtomicUsize. Zero
+        // means unlocked and checked allocation never recycles an owner ID.
+        unsafe { storage.zeroed_backend::<AtomicUsize>() }
     }
 }

@@ -569,6 +569,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-startup-shell"
+version = "0.1.0"
+dependencies = [
+ "arceos",
+ "ax-std",
+ "axplat-dyn",
+]
+
+[[package]]
 name = "arceos-test-build"
 version = "0.1.0"
 dependencies = [
@@ -613,6 +622,8 @@ dependencies = [
  "rdif-block",
  "rdif-iommu",
  "rdrive",
+ "someboot",
+ "somehal",
  "toml",
  "virtio-drivers",
  "zerocopy",
@@ -1282,6 +1293,7 @@ dependencies = [
  "ax-sync",
  "irq-framework",
  "log",
+ "rdif-intc",
 ]
 
 [[package]]
@@ -1347,12 +1359,14 @@ name = "ax-mm"
 version = "0.8.4"
 dependencies = [
  "ax-alloc",
+ "ax-cpu",
  "ax-irq",
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-memory-set",
  "ax-percpu",
  "ax-plat",
+ "ax-runtime",
  "ax-sync",
  "dma-api",
  "log",
@@ -1879,6 +1893,8 @@ dependencies = [
  "ax-memory-addr",
  "ax-percpu",
  "ax-plat",
+ "ax-riscv-plic",
+ "ax-sync",
  "axklib",
  "axplat-arch",
  "cpu-local",
@@ -2153,7 +2169,6 @@ dependencies = [
  "fdt-raw",
  "irq-framework",
  "log",
- "loom",
  "mmio-api",
  "page-table-generic",
  "paste",
@@ -5027,6 +5042,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 name = "irq-framework"
 version = "0.5.0"
 dependencies = [
+ "log",
  "thiserror 2.0.21",
 ]
 
@@ -8901,6 +8917,7 @@ dependencies = [
  "arm-gic-driver",
  "ax-cpu",
  "ax-crate-interface",
+ "ax-irq",
  "ax-lazyinit",
  "ax-percpu",
  "ax-plat",
@@ -9070,6 +9087,7 @@ dependencies = [
  "kmod-loader",
  "kmod-tools",
  "kprobe",
+ "kvm-uapi",
  "linux-drm-uapi",
  "linux-raw-sys",
  "lock_api 0.4.14",
@@ -9080,6 +9098,7 @@ dependencies = [
  "media-uvc",
  "num_enum",
  "ouroboros",
+ "page-table-generic",
  "rand 0.10.5",
  "rbpf",
  "rdif-audio",
@@ -10526,6 +10545,7 @@ dependencies = [
 name = "uvc-fps"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "norm-uvc-sys",
 ]
 

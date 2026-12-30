@@ -1,4 +1,5 @@
 #include "uvc_capture.h"
+#include "linux_uvc.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -332,9 +333,38 @@ static uvc_device *select_device(UvcApi *api, uvc_context *ctx, int index, const
     return selected;
 }
 
+static void kernel_frame(void *user, void *data, size_t size, uint32_t sequence)
+{
+    auto *session = static_cast<UvcCaptureSession *>(user);
+    UvcFrame frame = {};
+    frame.data = data;
+    frame.data_bytes = size;
+    frame.width = session->kernel_mode.width;
+    frame.height = session->kernel_mode.height;
+    frame.frame_format = UVC_FRAME_FORMAT_MJPEG;
+    frame.sequence = sequence;
+    frame_callback(&frame, &session->state);
+}
+
 bool start_uvc_capture(UvcCaptureSession *session, const UvcCaptureOptions *options)
 {
     const char *log_prefix = options->log_prefix != NULL ? options->log_prefix : "uvc";
+    const char *os = getenv("TG_BENCH_OS");
+    if (os && strcmp(os, "linux") == 0) {
+        if (options->device != 0)
+            return false;
+        (void)disable_dynamic_framerate(log_prefix);
+        session->kernel_mode = *options;
+        session->kernel_camera = linux_uvc_open(options->width, options->height, options->fps);
+        if (!session->kernel_camera)
+            return false;
+        if (linux_uvc_start(session->kernel_camera, kernel_frame, session) != 0) {
+            linux_uvc_close(session->kernel_camera);
+            session->kernel_camera = nullptr;
+            return false;
+        }
+        return true;
+    }
     if (!load_uvc_api(&session->api)) {
         close_uvc_api(&session->api);
         return false;
@@ -408,8 +438,14 @@ bool start_uvc_capture(UvcCaptureSession *session, const UvcCaptureOptions *opti
     return true;
 }
 
-void stop_uvc_capture(UvcCaptureSession *session)
+bool stop_uvc_capture(UvcCaptureSession *session)
 {
+    if (session->kernel_camera) {
+        int status = linux_uvc_stop(session->kernel_camera);
+        linux_uvc_close(session->kernel_camera);
+        session->kernel_camera = nullptr;
+        return status == 0;
+    }
     if (session->streaming && session->devh != NULL) {
         session->api.stop_streaming(session->devh);
         session->streaming = false;
@@ -427,4 +463,5 @@ void stop_uvc_capture(UvcCaptureSession *session)
         session->ctx = NULL;
     }
     close_uvc_api(&session->api);
+    return true;
 }

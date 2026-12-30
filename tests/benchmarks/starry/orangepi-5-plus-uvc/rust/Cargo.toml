@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 norm-uvc-sys = "0.3.0-nc"
+
+[build-dependencies]
+cc = "1"

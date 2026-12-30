@@ -9,6 +9,10 @@ use crate::{mem::phys_to_virt, power::CpuOnError, smp::PerCpuMeta};
 pub const AP_TRAMPOLINE_PADDR: usize = 0x8000;
 const AP_TRAMPOLINE_VECTOR: u8 = (AP_TRAMPOLINE_PADDR >> 12) as u8;
 const AP_TRAMPOLINE_SIZE: usize = crate::consts::PAGE_SIZE;
+const AP_TRAMPOLINE_END: usize = AP_TRAMPOLINE_PADDR
+    .checked_add(AP_TRAMPOLINE_SIZE)
+    .expect("AP trampoline page must fit in physical address space");
+const AP_GDT_SIZE: usize = size_of::<[u64; 3]>();
 pub(super) const AP_TRAMPOLINE_MAPPING: crate::mem::MemoryMapping =
     crate::mem::MemoryMapping::Mapped {
         cache: crate::mem::MemoryCache::Normal,
@@ -69,9 +73,10 @@ __x86_ap_trampoline_start:
     movl (__x86_ap_trampoline_cr3 - __x86_ap_trampoline_start), %eax
     movl %eax, %cr3
 
+    # Enable EFER.LME and EFER.NXE before CR0.PG activates the BSP's NX mappings.
     movl $0xC0000080, %ecx
     rdmsr
-    orl $0x00000100, %eax
+    orl $0x00000900, %eax
     wrmsr
 
     # Install the same complete kernel CR0 state as the boot CPU. WP makes
@@ -106,7 +111,7 @@ __x86_ap_ljmp_ptr_offset:
 
     .balign 8
 __x86_ap_gdt_ptr:
-    .word 0x17
+    .word {gdt_limit}
 __x86_ap_gdt_ptr_base:
     .long 0
 
@@ -128,6 +133,7 @@ __x86_ap_trampoline_entry:
 __x86_ap_trampoline_end:
 "#,
     kernel_cr0_state = const ax_cpu::boot::KERNEL_CR0_STATE,
+    gdt_limit = const AP_GDT_SIZE - 1,
     options(att_syntax)
 );
 
@@ -183,8 +189,10 @@ pub(crate) fn kick_secondary_cpu(
         region.memory_type == crate::mem::MemoryType::BootData
             && region.mapping == AP_TRAMPOLINE_MAPPING
             && region.physical_start <= AP_TRAMPOLINE_PADDR
-            && AP_TRAMPOLINE_PADDR + AP_TRAMPOLINE_SIZE
-                <= region.physical_start + region.size_in_bytes
+            && region
+                .physical_start
+                .checked_add(region.size_in_bytes)
+                .is_some_and(|end| AP_TRAMPOLINE_END <= end)
     }) {
         return Err(CpuOnError::InvalidParameters);
     }
@@ -194,7 +202,8 @@ pub(crate) fn kick_secondary_cpu(
         meta.stack_top_virt as u64,
         arg as u64,
         entry_virt as u64,
-    );
+    )
+    .ok_or(CpuOnError::InvalidParameters)?;
 
     send_ipi(apic_id, ICR_INIT_ASSERT)?;
     delay_us(10_000, tsc_hz);
@@ -214,71 +223,51 @@ fn delay_us(us: u64, tsc_hz: NonZeroU64) {
     }
 }
 
-fn prepare_trampoline(cr3: u32, stack: u64, arg: u64, entry: u64) {
-    let src_start = core::ptr::addr_of!(__x86_ap_trampoline_start);
-    let src_end = core::ptr::addr_of!(__x86_ap_trampoline_end);
-    let len = src_end as usize - src_start as usize;
-    assert!(len <= AP_TRAMPOLINE_SIZE);
+fn prepare_trampoline(cr3: u32, stack: u64, arg: u64, entry: u64) -> Option<()> {
+    use core::ptr::addr_of;
+
+    let src = addr_of!(__x86_ap_trampoline_start);
+    let end = addr_of!(__x86_ap_trampoline_end);
+    let len = end.addr().checked_sub(src.addr())?;
+    if !(1..=AP_TRAMPOLINE_SIZE).contains(&len) {
+        return None;
+    }
+
+    let offset = |sym: *const u8, width: usize| {
+        let off = sym.addr().checked_sub(src.addr())?;
+        (off.checked_add(width)? <= len).then_some(off)
+    };
+    let target = |sym, width| {
+        let addr = AP_TRAMPOLINE_PADDR.checked_add(offset(sym, width)?)?;
+        u32::try_from(addr).ok()
+    };
+    let gdt_base = target(addr_of!(__x86_ap_gdt), AP_GDT_SIZE)?;
+    let long_mode = target(addr_of!(__x86_ap_long_mode), 1)?;
+    let gdt_slot = offset(addr_of!(__x86_ap_gdt_ptr_base), size_of::<u32>())?;
+    let jump_slot = offset(addr_of!(__x86_ap_ljmp_ptr_offset), size_of::<u32>())?;
+    let cr3_slot = offset(addr_of!(__x86_ap_trampoline_cr3), size_of::<u64>())?;
+    let stack_slot = offset(addr_of!(__x86_ap_trampoline_stack), size_of::<u64>())?;
+    let arg_slot = offset(addr_of!(__x86_ap_trampoline_arg), size_of::<u64>())?;
+    let entry_slot = offset(addr_of!(__x86_ap_trampoline_entry), size_of::<u64>())?;
 
     let dst = phys_to_virt(AP_TRAMPOLINE_PADDR);
+    dst.addr().checked_add(len)?;
+    // SAFETY: the assembly labels bound a readable image disjoint from the reserved
+    // writable SIPI page. The startup owner has exclusive access before INIT/SIPI.
+    // Each unaligned write fits entirely within the checked copy length.
     unsafe {
-        core::ptr::copy_nonoverlapping(src_start, dst, len);
+        core::ptr::copy_nonoverlapping(src, dst, len);
+        dst.add(gdt_slot).cast::<u32>().write_unaligned(gdt_base);
+        dst.add(jump_slot).cast::<u32>().write_unaligned(long_mode);
+        dst.add(cr3_slot)
+            .cast::<u64>()
+            .write_unaligned(u64::from(cr3));
+        dst.add(stack_slot).cast::<u64>().write_unaligned(stack);
+        dst.add(arg_slot).cast::<u64>().write_unaligned(arg);
+        dst.add(entry_slot).cast::<u64>().write_unaligned(entry);
     }
-
-    let gdt_base = AP_TRAMPOLINE_PADDR + sym_offset(core::ptr::addr_of!(__x86_ap_gdt));
-    let long_mode = AP_TRAMPOLINE_PADDR + sym_offset(core::ptr::addr_of!(__x86_ap_long_mode));
-
-    unsafe {
-        write_u32(
-            dst,
-            sym_offset(core::ptr::addr_of!(__x86_ap_gdt_ptr_base)),
-            gdt_base as u32,
-        );
-        write_u32(
-            dst,
-            sym_offset(core::ptr::addr_of!(__x86_ap_ljmp_ptr_offset)),
-            long_mode as u32,
-        );
-        write_u64(
-            dst,
-            sym_offset(core::ptr::addr_of!(__x86_ap_trampoline_cr3)),
-            u64::from(cr3),
-        );
-        write_u64(
-            dst,
-            sym_offset(core::ptr::addr_of!(__x86_ap_trampoline_stack)),
-            stack,
-        );
-        write_u64(
-            dst,
-            sym_offset(core::ptr::addr_of!(__x86_ap_trampoline_arg)),
-            arg,
-        );
-        write_u64(
-            dst,
-            sym_offset(core::ptr::addr_of!(__x86_ap_trampoline_entry)),
-            entry,
-        );
-    }
-
     ax_cpu::barrier::data_fence();
-}
-
-fn sym_offset(sym: *const u8) -> usize {
-    let start = core::ptr::addr_of!(__x86_ap_trampoline_start) as usize;
-    sym as usize - start
-}
-
-unsafe fn write_u32(base: *mut u8, offset: usize, value: u32) {
-    unsafe {
-        core::ptr::write_unaligned(base.add(offset).cast::<u32>(), value);
-    }
-}
-
-unsafe fn write_u64(base: *mut u8, offset: usize, value: u64) {
-    unsafe {
-        core::ptr::write_unaligned(base.add(offset).cast::<u64>(), value);
-    }
+    Some(())
 }
 
 fn lapic_base() -> *mut u8 {

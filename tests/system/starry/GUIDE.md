@@ -44,6 +44,7 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。
 
 - QEMU先发现匹配目标的`build-<target>.toml`构建包装，再发现`qemu-<arch>.toml`运行case；`qemu/`总容器不含build。
+- x86_64 的 [KVM 接口测试](qemu/x86_64/kvm/README.md) 保留无 VMX 的常规覆盖。`qemu/x86_64/kvm-vmx` 设置 `[axbuild] standalone = true`，仅按需运行。缺少嵌套 VMX 时记录未验证。
 - `nixos/` 使用独立的测试 flake。运行 `cargo xtask starry test nixos --list` 查看用例，在 x86_64 Linux 上用 `cargo xtask starry test nixos --arch x86_64 -c boot` 手动验证启动。环境要求见 [NixOS 用例说明](nixos/README.md)。
 - 构建包装可多层嵌套，例如`qemu/standard`和`qemu/x86_64/e1000`，不能让上层build遮蔽下层独立配置。
 - 板测通过`board-<selector>.toml`发现，解析最近的build配置；selector不等于真实board_type。
@@ -710,7 +711,8 @@ Starry 的同名 Rust 静态预设作为内核配置；只有 app 目录存在
 ```bash
 cargo xtask starry test board --board orangepi-5-plus --test-case exec-cache,native-hardware-smoke,native-network-smoke,pwm-sysfs,rknpu-resources
 cargo xtask starry test board -c native-hardware-smoke --board orangepi-5-plus
-cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus \
+cargo xtask benchmark --os starry --test network-throughput \
+  --board-type OrangePi-5-Plus \
   --board-config board-orangepi-5-plus.toml
 ```
 
@@ -722,8 +724,9 @@ cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus 
 `upload-source` 和双向传输；无需预装 iperf 或 curl。
 
 nightly 性能用例在 `tests/benchmarks/starry/network-throughput` 提供完整 HTTP 吞吐测试，
-通过上面的 `-t benchmark/network-throughput` 命令启动板测。应用同时提供 OrangePi
-与 AKA 配置，因此必须显式选择 `--board-config`。board 配置步骤内的 `shell_cmd`
+通过上面的 `cargo xtask benchmark --os starry --test network-throughput` 命令启动板测。
+应用同时提供 OrangePi 与 AKA 配置；上面的示例显式选择 OrangePi，其他板卡通过
+`--board-config` 覆盖。board 配置步骤内的 `shell_cmd`
 通过活动 session 的 `${boardServerIp}` 和 `${sessionFile:bootstrap.sh}` 提供地址；
 app 的 `init.sh` 追加到该步骤中，下载 bootstrap、测试脚本和辅助程序后运行，
 不依赖固定网卡、固定 IP、固定网段或额外的板测启动脚本。
@@ -745,9 +748,9 @@ OrangePi 运行 4 秒、预热 1 秒；AKA Wi-Fi
 结果与测试 ID 同时输出，便于按服务端记录排查。专用端口默认最多允许 64 个
 活动测试；容量满时创建请求返回 429，smoke 会失败而不是误报通过。
 
-完整吞吐矩阵位于 `tests/benchmarks/starry/network-throughput`，通过上面的
-`cargo xtask starry app board` 手工启动。它覆盖单流上传、单流下载、单流双向、
-2/4/8 流上传和 4 流下载，每场景三轮并取中位数。上传使用同一
+完整吞吐矩阵位于 `tests/benchmarks/starry/network-throughput`。上面的命令仅测量 StarryOS，
+与 Linux 对比时按[网络基准说明](../../../tests/benchmarks/starry/network-throughput/README.md)分别运行两端。
+它覆盖单流上传、单流下载、单流双向、2/4/8 流上传和 4 流下载，每场景三轮并取中位数。上传使用同一
 `upload-source`，下载由服务端流式生成。板端用 `curl` 与服务端的状态字节计数
 计算 Mbps；这是 HTTP 流式吞吐指标，不能和旧 iperf3 报告直接比较。
 

@@ -40,6 +40,10 @@ fn test_typed_pending_api_is_visible_through_mmio() {
     );
 
     vplic.clear_pending(33).unwrap();
+    // Guest writes to read-only pending bits cannot simulate a host injection.
+    vplic
+        .write_register(addr + PLIC_PENDING_OFFSET + 4, AccessWidth::Dword, 1 << 1)
+        .unwrap();
     assert!(!vplic.is_pending(33).unwrap());
 }
 
@@ -117,6 +121,26 @@ fn test_claim_and_complete_move_irq_between_pending_and_active() {
         vplic.read_register(claim_addr, AccessWidth::Dword).unwrap(),
         0
     );
+
+    // A stopped guest can leave a source both active and asserted. Reset
+    // retires just that input. A new run can receive it immediately.
+    vplic.set_pending(33).unwrap();
+    vplic.set_irq_line_level(irq_id, true).unwrap();
+    assert_eq!(
+        vplic.read_register(claim_addr, AccessWidth::Dword).unwrap(),
+        irq_id
+    );
+    vplic.set_pending(irq_id).unwrap();
+    vplic.reset_input(irq_id).unwrap();
+    assert!(vplic.is_pending(33).unwrap());
+    assert!(!vplic.is_pending(irq_id).unwrap());
+    vplic.set_pending(irq_id).unwrap();
+    assert_eq!(
+        vplic.read_register(claim_addr, AccessWidth::Dword).unwrap(),
+        irq_id
+    );
+    assert!(vplic.complete_source(irq_id).unwrap());
+    assert!(!vplic.is_pending(irq_id).unwrap());
 }
 
 #[test]
@@ -157,6 +181,14 @@ fn test_completion_event_is_reported_only_after_an_active_guest_claim() {
         irq_id
     );
 
+    // A different, disabled context cannot release this active request.
+    let other = claim_addr - PLIC_CONTEXT_STRIDE;
+    assert_eq!(
+        vplic
+            .write_register_with_completion(other, AccessWidth::Dword, irq_id)
+            .unwrap(),
+        None
+    );
     let completion = vplic
         .write_register_with_completion(claim_addr, AccessWidth::Dword, irq_id)
         .unwrap();

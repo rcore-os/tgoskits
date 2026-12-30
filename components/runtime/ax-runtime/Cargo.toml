@@ -33,7 +33,7 @@ irq-time-accounting = []
 rt-trace = []
 scheduler-tick-pause = ["ax-task/current-thread-exit-hook"]
 ipi = ["ax-irq/ipi", "ax-mm?/ipi"]
-# Scheduler-only users still share ax-irq's typed, coalescible physical edge;
+# Scheduler wakes and IRQ handoffs share the same coalescible physical edge.
 # logical pending state remains in ax-task.
 wake-ipi = ["ax-irq/ipi", "ax-mm?/ipi"]
 qperf-metrics = ["ax-task/qperf-metrics"]

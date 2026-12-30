@@ -4,8 +4,15 @@ app=$(cd "$(dirname "$0")" && pwd)
 cd "$app/../../.."
 
 usage() {
-    echo "usage: $0 [--inner-arch riscv64|x86_64|aarch64] [--codex]"
+    echo "usage: $0 [--inner-arch riscv64|x86_64|aarch64|loongarch64] [--codex]"
+    echo "       $0 --kvm QEMU_BUNDLE FREERTOS_TAR_GZ BUSYBOX_IMG_TAR_XZ"
 }
+
+if [[ ${1:-} == --kvm ]]; then
+    [[ $# == 4 ]] || { usage >&2; exit 2; }
+    shift
+    exec bash "$app/kvm/run.sh" "$app/kvm/check.c" "$@"
+fi
 
 inner_arch=riscv64
 unset NESTED_CODEX
@@ -13,7 +20,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --inner-arch)
             case "${2:-}" in
-                riscv64|x86_64|aarch64) inner_arch=$2 ;;
+                riscv64|x86_64|aarch64|loongarch64) inner_arch=$2 ;;
                 *) usage >&2; exit 2 ;;
             esac
             shift 2
@@ -51,6 +58,10 @@ if [[ -z ${NESTED_KERNEL:-} ]]; then
             cargo xtask starry build --arch aarch64 --preset qemu-aarch64 --smp 1
             NESTED_KERNEL=${CARGO_TARGET_DIR:-target}/aarch64-unknown-none-softfloat/release/starry.bin
             ;;
+        loongarch64)
+            cargo xtask starry build --arch loongarch64 --preset qemu-loongarch64 --smp 1
+            NESTED_KERNEL=${CARGO_TARGET_DIR:-target}/loongarch64-unknown-none-softfloat/release/starry
+            ;;
     esac
 fi
 
@@ -67,15 +78,27 @@ case "$inner_arch" in
         initramfs="$NESTED_ASSETS/init.cpio"
         cp "$NESTED_KERNEL" "$kernel"
         ;;
-    x86_64)
+    x86_64|loongarch64)
         esp="$NESTED_ASSETS/esp/EFI/BOOT"
         mkdir -p "$esp"
-        kernel="$esp/BOOTX64.EFI"
         initramfs="$esp/initramfs.cpio"
-        objcopy -O binary "$NESTED_KERNEL" "$kernel"
+        if [[ $inner_arch == x86_64 ]]; then
+            kernel="$esp/BOOTX64.EFI"
+            objcopy -O binary "$NESTED_KERNEL" "$kernel"
+        else
+            kernel="$esp/BOOTLOONGARCH64.EFI"
+            if ! llvm_objcopy=$(command -v llvm-objcopy); then
+                llvm_objcopy="$(rustc --print target-libdir)/../bin/llvm-objcopy"
+                if [[ ! -x $llvm_objcopy ]]; then
+                    echo "missing llvm-objcopy (install LLVM or Rust llvm-tools)" >&2
+                    exit 1
+                fi
+            fi
+            "$llvm_objcopy" --strip-all -O binary "$NESTED_KERNEL" "$kernel"
+        fi
         printf 'console=ttyS0 rdinit=/init -- %s\n' "$id" > "$esp/cmdline.txt"
 
-        firmware=$(cargo xtask ovmf --arch x86_64)
+        firmware=$(cargo xtask ovmf --arch "$inner_arch")
         code=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["code"])' <<<"$firmware")
         vars=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["vars"])' <<<"$firmware")
         install -m644 "$code" "$NESTED_ASSETS/OVMF_CODE.fd"

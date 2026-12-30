@@ -20,15 +20,20 @@ static VIRTUAL_ADDRESS_SPACE: OnceLock<
 pub struct Memory;
 
 fn region_flags(descriptor: &MemoryDescriptor) -> MemRegionFlags {
+    let usage = match descriptor.memory_type {
+        MemoryType::KImage => MemRegionFlags::KERNEL_IMAGE,
+        MemoryType::PerCpuData => MemRegionFlags::PER_CPU,
+        _ => MemRegionFlags::empty(),
+    };
     let MemoryMapping::Mapped {
         cache,
         writable,
         executable,
     } = descriptor.mapping
     else {
-        return MemRegionFlags::RESERVED | MemRegionFlags::NO_MAP;
+        return usage | MemRegionFlags::RESERVED | MemRegionFlags::NO_MAP;
     };
-    let mut flags = MemRegionFlags::READ;
+    let mut flags = usage | MemRegionFlags::READ;
     flags.set(MemRegionFlags::WRITE, writable);
     flags.set(MemRegionFlags::EXECUTE, executable);
     flags.set(MemRegionFlags::DEVICE, cache == MemoryCache::Device);

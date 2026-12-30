@@ -66,6 +66,8 @@ cargo xtask starry test qemu --arch x86_64
 # The default MM and virt MM use different pin and locking paths.
 cargo xtask ktest qemu -p starry --arch x86_64
 cargo xtask ktest qemu -p starry --arch x86_64 --features virt
+# The device and VMX adapter add coverage even on a host without nested VMX.
+cargo xtask ktest qemu -p starry --arch x86_64 --features kvm
 '''
 
 [[check.suite]]

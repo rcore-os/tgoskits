@@ -16,6 +16,7 @@ type CompleteActivation = fn(usize) -> Result<(), IrqError>;
 static WORKERS: OnceLock<Vec<Option<Arc<IrqWorker>>>> = OnceLock::new();
 
 struct IrqWorker {
+    thread: OnceLock<ax_task::thread::ThreadId>,
     work: FixedIrqWorkerSignal,
     stopping: AtomicBool,
     complete: CompleteActivation,
@@ -39,6 +40,7 @@ pub fn start_threaded_irqs(complete: CompleteActivation) -> Result<(), TaskError
         workers.resize_with(housekeeping.topology_len(), || None::<Arc<IrqWorker>>);
         for cpu in housekeeping.iter() {
             let worker = Arc::new(IrqWorker {
+                thread: OnceLock::new(),
                 work: FixedIrqWorkerSignal::new(),
                 failed: RawSpinLock::new(None),
                 stopping: AtomicBool::new(false),
@@ -51,7 +53,10 @@ pub fn start_threaded_irqs(complete: CompleteActivation) -> Result<(), TaskError
                 .affinity(affinity)
                 .spawn(move || run_worker(&task))
             {
-                Ok(task) => task.detach(),
+                Ok(task) => {
+                    worker.thread.call_once(|| task.id());
+                    task.detach();
+                }
                 Err(error) => {
                     for worker in workers.iter().flatten() {
                         worker.stopping.store(true, Ordering::Release);
@@ -62,10 +67,25 @@ pub fn start_threaded_irqs(complete: CompleteActivation) -> Result<(), TaskError
             }
             workers[cpu.as_usize()] = Some(worker);
         }
-        irq::set_threaded_irq_wait(yield_for_dispatch);
+        irq::set_threaded_irq_hooks(yield_for_dispatch, in_dispatch_worker);
         Ok(workers)
     })?;
     Ok(())
+}
+
+fn in_dispatch_worker() -> bool {
+    let Some(workers) = WORKERS.get() else {
+        return false;
+    };
+    let Ok(thread) = ax_task::thread::current::current_thread_id() else {
+        return false;
+    };
+    // Workers are pinned. A preempted worker must not block another task on
+    // the same CPU from migrating or freeing its IRQ.
+    workers
+        .get(ax_percpu::this_cpu_id())
+        .and_then(Option::as_ref)
+        .is_some_and(|worker| worker.thread.get() == Some(&thread))
 }
 
 fn yield_for_dispatch() {

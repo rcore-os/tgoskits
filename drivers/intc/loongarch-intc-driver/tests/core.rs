@@ -28,8 +28,16 @@ const LIO_EDGE: usize = 0x34;
 fn eio_routes_vectors_and_preserves_interrupts_raised_during_service() {
     let iocsr = FakeIocsr::new();
     iocsr.set_u64(EIO_MISC, 0x40);
+    let enable_offsets = [0, 8, 16, 24];
+    for offset in enable_offsets {
+        iocsr.set_u64(EIO_ENABLE + offset, u64::MAX);
+    }
+    iocsr.set_u64(EIO_ISR + 8, (1 << 1) | (1 << 2));
     let mut parts = EioIntcParts::new(iocsr.clone(), EioIntcConfig::new(256).unwrap()).unwrap();
 
+    for offset in enable_offsets {
+        assert_eq!(iocsr.read_u64(EIO_ENABLE + offset), 0);
+    }
     assert_eq!(iocsr.read_u64(EIO_MISC), 0x40 | (1u64 << 48));
     assert_eq!(iocsr.read_u32(EIO_NODEMAP), 0x0002_0001);
     assert_eq!(iocsr.read_u32(EIO_NODEMAP + 7 * 4), 0x8000_4000);
@@ -40,6 +48,7 @@ fn eio_routes_vectors_and_preserves_interrupts_raised_during_service() {
 
     let vector = EioVector::new(65).unwrap();
     parts.controller.set_enabled(vector, true).unwrap();
+    assert_eq!(parts.controller.is_enabled(vector), Ok(true));
     assert_eq!(iocsr.read_u64(EIO_ENABLE + 8), 1 << 1);
     assert!(iocsr.writes().contains(&IocsrWrite::U64 {
         offset: EIO_BOUNCE + 8,
@@ -47,7 +56,6 @@ fn eio_routes_vectors_and_preserves_interrupts_raised_during_service() {
     }));
 
     let adjacent = EioVector::new(66).unwrap();
-    iocsr.set_u64(EIO_ISR + 8, (1 << 1) | (1 << 2));
     assert_eq!(parts.cpu_interface.claim(), Some(vector));
     assert_eq!(iocsr.read_u64(EIO_ISR + 8), 1 << 2);
     assert_eq!(
@@ -69,6 +77,7 @@ fn eio_routes_vectors_and_preserves_interrupts_raised_during_service() {
     assert_eq!(parts.cpu_interface.claim(), None);
 
     parts.controller.set_enabled(vector, false).unwrap();
+    assert_eq!(parts.controller.is_enabled(vector), Ok(false));
     assert_eq!(iocsr.read_u64(EIO_ENABLE + 8), 0);
 }
 
@@ -85,7 +94,11 @@ fn eio_rejects_invalid_counts_and_instance_out_of_range_vectors() {
     assert_eq!(EioVector::new(256), Err(IntcError::InvalidEioVector(256)));
 
     let iocsr = FakeIocsr::new();
-    let mut parts = EioIntcParts::new(iocsr, EioIntcConfig::new(128).unwrap()).unwrap();
+    iocsr.set_u64(EIO_ENABLE + 8, u64::MAX);
+    iocsr.set_u64(EIO_ENABLE + 16, u64::MAX);
+    let mut parts = EioIntcParts::new(iocsr.clone(), EioIntcConfig::new(128).unwrap()).unwrap();
+    assert_eq!(iocsr.read_u64(EIO_ENABLE + 8), 0);
+    assert_eq!(iocsr.read_u64(EIO_ENABLE + 16), u64::MAX);
     assert!(matches!(
         parts
             .controller
@@ -126,6 +139,7 @@ fn pch_detects_identity_configures_input_and_maps_external_vector() {
     assert_eq!(mmio.read::<u8>(PCH_HTVEC + 33), 97);
 
     parts.controller.set_enabled(input, true).unwrap();
+    assert_eq!(parts.controller.is_enabled(input), Ok(true));
     assert_eq!(mmio.read::<u32>(PCH_MASK + 4), !(1 << 1));
     assert_eq!(
         parts
@@ -142,6 +156,7 @@ fn pch_detects_identity_configures_input_and_maps_external_vector() {
     );
 
     parts.controller.set_enabled(input, false).unwrap();
+    assert_eq!(parts.controller.is_enabled(input), Ok(false));
     assert_eq!(mmio.read::<u32>(PCH_MASK + 4), u32::MAX);
 }
 
@@ -185,6 +200,7 @@ fn lio_initializes_routes_and_shares_only_enabled_snapshot_with_cpu_interface() 
     assert_eq!(parts.cpu_interface.claim(line3), None);
 
     parts.controller.set_enabled(input, true);
+    assert!(parts.controller.is_enabled(input));
     assert_eq!(regs.read::<u32>(LIO_ENABLE), 1 << 5);
     assert_eq!(parts.cpu_interface.claim(line3), Some(input));
     assert_eq!(parts.cpu_interface.claim(CpuIrqLine::new(4).unwrap()), None);
@@ -194,6 +210,7 @@ fn lio_initializes_routes_and_shares_only_enabled_snapshot_with_cpu_interface() 
     assert_eq!(registers, registers_before_complete);
 
     parts.controller.set_enabled(input, false);
+    assert!(!parts.controller.is_enabled(input));
     assert_eq!(regs.read::<u32>(LIO_DISABLE), 1 << 5);
     assert_eq!(parts.cpu_interface.claim(line3), None);
 }

@@ -42,7 +42,7 @@ pub trait BlockRuntimeOps: Send + Sync {
     fn online_cpu_count(&self) -> usize;
 
     /// Maps a slot below `online_cpu_count()` to the logical CPU used for
-    /// both the queue worker and its interrupt. Dense CPU sets use identity.
+    /// the queue worker. IRQ delivery is selected independently by the registry.
     fn worker_cpu(&self, slot: usize) -> usize {
         slot
     }

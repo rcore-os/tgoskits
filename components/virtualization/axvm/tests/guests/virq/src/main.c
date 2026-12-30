@@ -59,13 +59,20 @@ static void consumer_entry(void *a, void *b, void *c)
 	while (__atomic_load_n(&virq_mailbox.received, __ATOMIC_ACQUIRE) < SAMPLE_COUNT) {
 		suspend_cpu();
 	}
-	/* The host acknowledges that it checked all deliveries and idle-CPU
-	 * isolation before we power off. No additional interrupt is injected.
+	/* The first acknowledgement ends the measured interval. No additional
+	 * interrupt is injected while the host checks the final output.
 	 */
 	while (!__atomic_load_n(&virq_mailbox.complete, __ATOMIC_ACQUIRE)) {
 		arch_nop();
 	}
 	printk("SOFTWARE VIRQ COMPLETE streams=1 samples_each=300 total=300\n");
+	/* A polled UART write can leave bytes waiting for the host worker.
+	 * Keep this run alive until the host sees the complete result line.
+	 */
+	__atomic_store_n(&virq_mailbox.ready1, 2, __ATOMIC_RELEASE);
+	while (__atomic_load_n(&virq_mailbox.complete, __ATOMIC_ACQUIRE) != 2) {
+		arch_nop();
+	}
 	struct arm_smccc_res res;
 	arm_smccc_hvc(PSCI_SYSTEM_OFF_32, 0, 0, 0, 0, 0, 0, 0, &res);
 	k_panic();
