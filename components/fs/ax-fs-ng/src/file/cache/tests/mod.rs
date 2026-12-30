@@ -637,9 +637,12 @@ fn cached_hit_does_not_expose_failed_truncate_preparation() {
             // where an unguarded hit would copy bytes from a failed operation.
             let mut scratch = [0xcc; 16];
             let mut cursor = core::io::BorrowedBuf::from(&mut scratch[..]);
-            let copied = reader_file
-                .shared
-                .try_copy_cached_page(0, 32..48, cursor.unfilled());
+            let copied = reader_file.shared.try_copy_cached_page(
+                &mut super::index::ReadBatch::new(48),
+                0,
+                32..48,
+                cursor.unfilled(),
+            );
             *reader_observation.lock().unwrap() = Some((copied, scratch));
         }));
         backing.fail_next_set_len();

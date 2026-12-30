@@ -101,3 +101,30 @@ fn cancelled_truncate_settles_before_append_selects_eof() {
         assert_eq!(backing.state.lock().unwrap().physical_data[0], 3);
     });
 }
+
+#[test]
+fn cancelling_after_a_resident_prefix_releases_the_next_fill() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(vec![3; 2 * PAGE_SIZE]));
+        let cached = reopen_cached_file(backing);
+        cached.write_at(&[2; PAGE_SIZE][..], 0).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut prefix = [0; 2];
+        let mut byte = [0];
+        {
+            let mut joined = pin!(cached.read_at_async(&mut byte, PAGE_SIZE as u64));
+            {
+                let mut owner = pin!(cached.read_at_async(&mut prefix, PAGE_SIZE as u64 - 1));
+                assert!(owner.as_mut().poll(&mut cx).is_pending());
+                assert!(joined.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(prefix, [2, 0]);
+            assert_eq!(
+                joined.as_mut().poll(&mut cx),
+                Poll::Ready(Err(VfsError::Interrupted))
+            );
+        }
+        assert_eq!(cached.read_at(&mut prefix[..], PAGE_SIZE as u64 - 1), Ok(2));
+        assert_eq!(prefix, [2, 3]);
+    });
+}

@@ -2,7 +2,7 @@
 
 use core::{io::BorrowedCursor, ops::Range, sync::atomic::Ordering};
 
-use super::{CachedFileShared, admission::IoGuard};
+use super::{CachedFileShared, admission::IoGuard, index::ReadBatch};
 
 /// Keeps tentative content changes hidden until commit or rollback completes.
 pub(super) struct CacheUpdateGuard<'a> {
@@ -47,15 +47,17 @@ impl CachedFileShared {
     /// Copies only into resident kernel storage, never an arbitrary Writer.
     pub(super) fn try_copy_cached_page(
         &self,
+        batch: &mut ReadBatch,
         page_number: u32,
         source: Range<usize>,
         mut dst: BorrowedCursor<'_, u8>,
     ) -> Option<usize> {
-        if let Some(frame) = self.page_cache.candidate(page_number) {
-            let bytes = frame.read_bytes();
-            if let Some(end) = self.page_cache.confirm_read(page_number, &frame, || {
-                self.readable_end(page_number, source.end)
-            }) {
+        if let Some(candidate) = batch.candidate(&self.page_cache, page_number) {
+            let bytes = candidate.frame.read_bytes();
+            if let Some(end) = self
+                .page_cache
+                .confirm_read(&candidate, || self.readable_end(page_number, source.end))
+            {
                 if end <= source.start {
                     return Some(0);
                 }
@@ -66,7 +68,9 @@ impl CachedFileShared {
 
         // Drop the frame lock before waiting for an editor. A changing index
         // is not a cache miss and must not force a wait on unrelated file I/O.
+        batch.clear();
         let mut cache = self.page_cache.lock();
+        batch.over_target = cache.len() > cache.cap().get();
         let end = self.readable_end(page_number, source.end)?;
         if end <= source.start {
             return Some(0);

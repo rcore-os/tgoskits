@@ -11,6 +11,7 @@ use axfs_ng_vfs::{FileNode, VfsError, VfsResult};
 
 use super::{
     CacheIo, PAGE_SIZE,
+    index::ReadBatch,
     readahead::{ReadAheadPlan, ReadAheadState},
 };
 
@@ -33,6 +34,7 @@ struct CachedRead<'a> {
     current: u64,
     end: u64,
     plan: ReadAheadPlan,
+    batch: ReadBatch,
 }
 
 impl CacheIo {
@@ -119,11 +121,13 @@ impl<'a> CachedRead<'a> {
             current: offset,
             end,
             plan,
+            batch: ReadBatch::new(end),
         }))
     }
 
     fn read_page(&mut self, mut dst: BorrowedCursor<'_, u8>) -> VfsResult<usize> {
-        let page_number = (self.current / PAGE_SIZE as u64) as u32;
+        let page_number =
+            u32::try_from(self.current / PAGE_SIZE as u64).map_err(|_| VfsError::FileTooLarge)?;
         let page_start = u64::from(page_number) * PAGE_SIZE as u64;
         let page_offset = (self.current - page_start) as usize;
         let copied = ((self.end - self.current) as usize)
@@ -133,11 +137,12 @@ impl<'a> CachedRead<'a> {
 
         let mut filled = false;
         loop {
-            if let Some(copied) =
-                self.cached
-                    .shared
-                    .try_copy_cached_page(page_number, source.clone(), dst.reborrow())
-            {
+            if let Some(copied) = self.cached.shared.try_copy_cached_page(
+                &mut self.batch,
+                page_number,
+                source.clone(),
+                dst.reborrow(),
+            ) {
                 self.current += copied as u64;
                 if copied == 0 {
                     self.end = self.current;
@@ -166,6 +171,10 @@ impl<'a> CachedRead<'a> {
                     // fault preparation uses the same fill API and retries in MM.
                     let _layout = self.cached.shared.mapping_layout_lock.lock()?;
                     self.cached.shared.recover_resize_sync()?;
+                }
+                Err(VfsError::InvalidInput) if self.cached.len() <= self.current => {
+                    self.end = self.current;
+                    return Ok(0);
                 }
                 Err(error) => return Err(error),
             }

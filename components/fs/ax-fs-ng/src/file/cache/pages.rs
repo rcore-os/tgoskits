@@ -8,7 +8,7 @@ use core::{
 
 use lru::LruCache;
 
-use super::{CachedPageBacking, PageCache};
+use super::PageCache;
 
 pub(super) struct CachedPages {
     pages: LruCache<u32, PageCache>,
@@ -44,10 +44,6 @@ impl CachedPages {
 
     pub(super) fn contains(&self, page: &u32) -> bool {
         self.pages.contains(page)
-    }
-
-    pub(super) fn candidate(&self, number: u32) -> Option<CachedPageBacking> {
-        self.pages.peek(&number).map(PageCache::backing)
     }
 
     pub(super) fn get(&mut self, page: &u32) -> Option<&PageCache> {

@@ -4,7 +4,7 @@ use core::io::BorrowedBuf;
 
 use axfs_ng_vfs::{CachedWriteGuard, VfsError, VfsResult, WritebackPolicy};
 
-use super::{CacheIo, Ordering, PAGE_SIZE};
+use super::{CacheIo, Ordering, PAGE_SIZE, index::ReadBatch};
 
 impl CacheIo {
     pub(super) async fn recover_resize(&self) -> VfsResult<()> {
@@ -26,6 +26,7 @@ impl CacheIo {
         } else {
             self.read_stream.lock().ahead.plan(offset, end).window_pages
         };
+        let mut batch = ReadBatch::new(end);
         let mut done = 0;
         while offset + (done as u64) < end {
             let at = offset + done as u64;
@@ -33,15 +34,19 @@ impl CacheIo {
             let start = (at % PAGE_SIZE as u64) as usize;
             let count = (PAGE_SIZE - start).min((end - at) as usize);
             let mut dst = BorrowedBuf::from(&mut buf[done..]);
-            if let Some(n) =
-                self.shared
-                    .try_copy_cached_page(pn, start..start + count, dst.unfilled())
-            {
+            if let Some(n) = self.shared.try_copy_cached_page(
+                &mut batch,
+                pn,
+                start..start + count,
+                dst.unfilled(),
+            ) {
                 if n == 0 {
                     break;
                 }
                 done += n;
-                self.trim_clean_pages_after_read();
+                if batch.over_target {
+                    self.trim_clean_pages_after_read();
+                }
                 continue;
             }
             match self.fill_async(pn, window).await {

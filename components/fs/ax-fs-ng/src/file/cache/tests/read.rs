@@ -100,21 +100,22 @@ fn retained_read_rechecks_the_frame_after_an_index_edit() {
         let mut warm = [0; 1];
         assert_eq!(file.read_at(&mut warm[..], 0), Ok(1));
         let index = &file.shared.page_cache;
-        let old = index.candidate(0).unwrap();
+        let mut batch = super::super::index::ReadBatch::new(PAGE_SIZE as u64);
+        let old = batch.candidate(index, 0).unwrap();
         let mut replacement = crate::file::page::PageCache::new().unwrap();
         replacement.data()[0] = 0x91;
         {
-            let mut editor = index.lock();
-            assert!(index.candidate(0).is_none());
+            let mut editor = index.try_lock().unwrap();
+            assert!(batch.candidate(index, 0).is_none());
             let retired = editor.put(0, replacement).unwrap();
-            assert!(retired.matches_backing(&old));
+            assert!(retired.matches_backing(&old.frame));
         }
         {
             // The old allocation is still readable, but the page number
             // now belongs to a different frame.
-            let bytes = old.read_bytes();
+            let bytes = old.frame.read_bytes();
             assert_eq!(bytes[0], 0x5a);
-            assert_eq!(index.confirm_read(0, &old, || Some(1)), None);
+            assert_eq!(index.confirm_read(&old, || Some(1)), None);
         }
         assert_eq!(file.read_at(&mut warm[..], 0), Ok(1));
         assert_eq!(warm, [0x91]);
@@ -196,9 +197,18 @@ fn short_user_writer_can_reenter_cache_without_locks_or_lost_bytes() {
             cached: &cached,
             received: Vec::new(),
             capacity: contents.len(),
+            replace_after_first_copy: false,
         };
         assert_eq!(cached.read_at(&mut writer, 0), Ok(contents.len()));
         assert_eq!(writer.received, contents);
+
+        // Both pages are now resident. The next read can retain the second
+        // frame while the first page is being delivered to the writer.
+        writer.received.clear();
+        writer.replace_after_first_copy = true;
+        assert_eq!(cached.read_at(&mut writer, 0), Ok(PAGE_SIZE + 3));
+        assert_eq!(&writer.received[..PAGE_SIZE], &contents[..PAGE_SIZE]);
+        assert_eq!(&writer.received[PAGE_SIZE..], b"new");
     });
 }
 
@@ -206,6 +216,7 @@ struct ReentrantWriter<'a> {
     cached: &'a CachedFile,
     received: Vec<u8>,
     capacity: usize,
+    replace_after_first_copy: bool,
 }
 
 impl Write for ReentrantWriter<'_> {
@@ -214,6 +225,10 @@ impl Write for ReentrantWriter<'_> {
         assert!(self.cached.shared.page_cache_lock_is_free_for_test());
         assert!(self.cached.shared.endpoint_lock_is_free_for_test());
         assert!(self.cached.read_stream.try_lock().is_some());
+        if core::mem::take(&mut self.replace_after_first_copy) {
+            self.cached.set_len(PAGE_SIZE as u64).unwrap();
+            assert_eq!(self.cached.write_at(&b"new"[..], PAGE_SIZE as u64), Ok(3));
+        }
         // A nested faultable read must not overwrite the outer snapshot.
         let mut probe = [0; 4];
         assert_eq!(self.cached.read_at(&mut probe[..], 17), Ok(4));
