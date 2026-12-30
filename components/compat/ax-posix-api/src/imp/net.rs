@@ -1,26 +1,23 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
     ffi::{c_char, c_int, c_void},
-    mem::size_of,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    mem::{size_of, size_of_val},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
 };
 
 use ax_io::PollState;
 use ax_net_runtime::{
-    ConnectStatus, NetError, RecvOptions, SendOptions, Shutdown, SocketAddrEx, SocketOps,
-    SocketWaitPolicy, TcpSocket, UdpSocket,
+    IpVersion, RecvFlags, RecvOptions, SendFlags, SendOptions, Shutdown, Socket as Endpoint,
+    SocketAddrEx, SocketOps, TcpSocket, UdpSocket, blocking,
     options::{Configurable, GetSocketOption, SetSocketOption},
-    poll_socket_io,
 };
 use axpoll::{IoEvents, Pollable};
 
 use super::fd_ops::FileLike;
 use crate::{PosixError, PosixResult, ctypes, utils::char_ptr_to_str};
 
-pub enum Socket {
-    Udp(Box<UdpSocket>),
-    Tcp(Box<TcpSocket>),
-}
+/// Associates a runtime endpoint with the POSIX file table.
+struct Socket(Endpoint);
 
 impl Socket {
     fn add_to_fd_table(self) -> PosixResult<c_int> {
@@ -34,244 +31,33 @@ impl Socket {
             .map_err(|_| PosixError::EINVAL)
     }
 
-    fn send(&self, buf: &[u8]) -> PosixResult<usize> {
-        match self {
-            Socket::Udp(socket) => {
-                let src = buf;
-                let mut options = SendOptions::default();
-                let policy = socket.send_wait_policy(false)?;
-                wait_socket_io(
-                    socket.as_ref(),
-                    IoEvents::OUT,
-                    policy,
-                    NetError::WouldBlock,
-                    || socket.try_send(src, &mut options),
-                )
-            }
-            Socket::Tcp(socket) => {
-                let src = buf;
-                let mut options = SendOptions::default();
-                let policy = socket.send_wait_policy(false)?;
-                wait_socket_io(
-                    socket.as_ref(),
-                    IoEvents::OUT,
-                    policy,
-                    NetError::WouldBlock,
-                    || socket.try_send(src, &mut options),
-                )
-            }
-        }
+    fn readiness(&self) -> (IoEvents, u64) {
+        let version = match &self.0 {
+            Endpoint::Tcp(socket) => socket.readiness_version(),
+            Endpoint::Udp(socket) => socket.readiness_version(),
+            _ => unreachable!("only IP stream and datagram sockets are installed here"),
+        };
+        (self.0.poll(), version)
     }
 
-    fn recv(&self, buf: &mut [u8]) -> PosixResult<usize> {
-        match self {
-            Socket::Udp(socket) => {
-                let mut dst = buf;
-                let mut options = RecvOptions::default();
-                let policy = socket.recv_wait_policy(false)?;
-                wait_socket_io(
-                    socket.as_ref(),
-                    IoEvents::IN,
-                    policy,
-                    NetError::WouldBlock,
-                    || socket.try_recv(&mut dst, &mut options),
-                )
-            }
-            Socket::Tcp(socket) => {
-                let mut dst = buf;
-                let mut options = RecvOptions::default();
-                let policy = socket.recv_wait_policy(false)?;
-                wait_socket_io(
-                    socket.as_ref(),
-                    IoEvents::IN,
-                    policy,
-                    NetError::WouldBlock,
-                    || socket.try_recv(&mut dst, &mut options),
-                )
-            }
+    fn require_ipv6(&self) -> PosixResult {
+        let mut domain = 0;
+        self.0
+            .get_option(GetSocketOption::SocketDomain(&mut domain))?;
+        if domain != ctypes::AF_INET6 as c_int {
+            return Err(PosixError::ENOPROTOOPT);
         }
-    }
-
-    pub fn poll(&self) -> PosixResult<PollState> {
-        match self {
-            Socket::Udp(socket) => Ok(poll_state(socket.poll(), socket.readiness_version())),
-            Socket::Tcp(socket) => Ok(poll_state(socket.poll(), socket.readiness_version())),
-        }
-    }
-
-    fn local_addr(&self) -> PosixResult<SocketAddr> {
-        match self {
-            Socket::Udp(socket) => Ok(into_ip_addr(socket.local_addr()?)?),
-            Socket::Tcp(socket) => Ok(into_ip_addr(socket.local_addr()?)?),
-        }
-    }
-
-    fn peer_addr(&self) -> PosixResult<SocketAddr> {
-        match self {
-            Socket::Udp(socket) => Ok(into_ip_addr(socket.peer_addr()?)?),
-            Socket::Tcp(socket) => Ok(into_ip_addr(socket.peer_addr()?)?),
-        }
-    }
-
-    fn bind(&self, addr: SocketAddr) -> PosixResult {
-        match self {
-            Socket::Udp(socket) => Ok(socket.bind(SocketAddrEx::Ip(addr))?),
-            Socket::Tcp(socket) => Ok(socket.bind(SocketAddrEx::Ip(addr))?),
-        }
-    }
-
-    fn connect(&self, addr: SocketAddr) -> PosixResult {
-        match self {
-            Socket::Udp(socket) => {
-                let status = socket.start_connect(SocketAddrEx::Ip(addr))?;
-                debug_assert_eq!(status, ConnectStatus::Connected);
-                Ok(())
-            }
-            Socket::Tcp(socket) => {
-                let policy = socket.send_wait_policy(false)?;
-                match socket.start_connect(SocketAddrEx::Ip(addr))? {
-                    ConnectStatus::Connected => Ok(()),
-                    ConnectStatus::InProgress if policy.nonblocking => {
-                        Err(NetError::InProgress.into())
-                    }
-                    ConnectStatus::InProgress => wait_socket_io(
-                        socket.as_ref(),
-                        IoEvents::OUT,
-                        policy,
-                        NetError::TimedOut,
-                        || match socket.connect_status()? {
-                            ConnectStatus::Connected => Ok(()),
-                            ConnectStatus::InProgress => Err(NetError::WouldBlock),
-                        },
-                    ),
-                }
-            }
-        }
-    }
-
-    fn sendto(&self, buf: &[u8], addr: SocketAddr) -> PosixResult<usize> {
-        match self {
-            // diff: must bind before sendto
-            Socket::Udp(socket) => {
-                let src = buf;
-                let mut options = SendOptions {
-                    to: Some(SocketAddrEx::Ip(addr)),
-                    ..SendOptions::default()
-                };
-                let policy = socket.send_wait_policy(false)?;
-                wait_socket_io(
-                    socket.as_ref(),
-                    IoEvents::OUT,
-                    policy,
-                    NetError::WouldBlock,
-                    || socket.try_send(src, &mut options),
-                )
-            }
-            Socket::Tcp(_) => Err(PosixError::EISCONN),
-        }
-    }
-
-    fn recvfrom(&self, buf: &mut [u8]) -> PosixResult<(usize, Option<SocketAddr>)> {
-        match self {
-            // diff: must bind before recvfrom
-            Socket::Udp(socket) => {
-                let mut from = SocketAddrEx::Ip(SocketAddr::from(([0, 0, 0, 0], 0)));
-                let mut dst = buf;
-                let mut options = RecvOptions {
-                    from: Some(&mut from),
-                    ..RecvOptions::default()
-                };
-                let policy = socket.recv_wait_policy(false)?;
-                let len = wait_socket_io(
-                    socket.as_ref(),
-                    IoEvents::IN,
-                    policy,
-                    NetError::WouldBlock,
-                    || socket.try_recv(&mut dst, &mut options),
-                )?;
-                Ok((len, Some(into_ip_addr(from)?)))
-            }
-            Socket::Tcp(socket) => {
-                let mut dst = buf;
-                let mut options = RecvOptions::default();
-                let policy = socket.recv_wait_policy(false)?;
-                let len = wait_socket_io(
-                    socket.as_ref(),
-                    IoEvents::IN,
-                    policy,
-                    NetError::WouldBlock,
-                    || socket.try_recv(&mut dst, &mut options),
-                )?;
-                Ok((len, None))
-            }
-        }
-    }
-
-    fn listen(&self, backlog: usize) -> PosixResult {
-        match self {
-            Socket::Udp(_) => Err(PosixError::EOPNOTSUPP),
-            Socket::Tcp(socket) => Ok(socket.listen(backlog)?),
-        }
-    }
-
-    fn accept(&self) -> PosixResult<TcpSocket> {
-        match self {
-            Socket::Udp(_) => Err(PosixError::EOPNOTSUPP),
-            Socket::Tcp(listener) => {
-                let policy = listener.recv_wait_policy(false)?;
-                let accepted = wait_socket_io(
-                    listener.as_ref(),
-                    IoEvents::IN,
-                    policy,
-                    NetError::WouldBlock,
-                    || listener.try_accept(),
-                )?;
-                let ax_net_runtime::Socket::Tcp(socket) = accepted else {
-                    unreachable!("TCP listener accepted a non-TCP socket");
-                };
-                Ok(*socket)
-            }
-        }
-    }
-
-    fn shutdown(&self) -> PosixResult {
-        match self {
-            Socket::Udp(socket) => {
-                socket.peer_addr()?;
-                socket.shutdown(Shutdown::Both)?;
-                Ok(())
-            }
-
-            Socket::Tcp(socket) => {
-                socket.peer_addr()?;
-                socket.shutdown(Shutdown::Both)?;
-                Ok(())
-            }
-        }
-    }
-
-    fn set_option(&self, option: SetSocketOption<'_>) -> PosixResult {
-        match self {
-            Self::Udp(socket) => Ok(socket.set_option(option)?),
-            Self::Tcp(socket) => Ok(socket.set_option(option)?),
-        }
-    }
-
-    fn set_reuseaddr(&self, reuse: bool) -> PosixResult {
-        match self {
-            Socket::Udp(socket) => Ok(socket.set_option(SetSocketOption::ReuseAddress(&reuse))?),
-            Socket::Tcp(socket) => Ok(socket.set_option(SetSocketOption::ReuseAddress(&reuse))?),
-        }
+        Ok(())
     }
 }
 
 impl FileLike for Socket {
     fn read(&self, buf: &mut [u8]) -> PosixResult<usize> {
-        self.recv(buf)
+        blocking::recv(&self.0, buf, &mut RecvOptions::default()).map_err(Into::into)
     }
 
     fn write(&self, buf: &[u8]) -> PosixResult<usize> {
-        self.send(buf)
+        blocking::send(&self.0, buf, &mut SendOptions::default()).map_err(Into::into)
     }
 
     fn stat(&self) -> PosixResult<ctypes::stat> {
@@ -293,14 +79,28 @@ impl FileLike for Socket {
     }
 
     fn poll(&self) -> PosixResult<PollState> {
-        self.poll()
+        let (events, version) = self.readiness();
+        Ok(poll_state(events, version))
+    }
+
+    #[cfg(feature = "poll")]
+    fn poll_revents(&self, requested: i16) -> PosixResult<i16> {
+        let (events, version) = self.readiness();
+        let mut flags = super::fd_ops::poll_revents(poll_state(events, version), requested);
+        // Linux reports these unconditionally. In particular a failed connect
+        // may be writable, and std only checks SO_ERROR on POLLERR or POLLHUP.
+        if events.contains(IoEvents::ERR) {
+            flags |= ctypes::POLLERR as i16;
+        }
+        if events.contains(IoEvents::HUP) {
+            flags |= ctypes::POLLHUP as i16;
+        }
+        Ok(flags)
     }
 
     fn set_nonblocking(&self, nonblock: bool) -> PosixResult {
-        match self {
-            Socket::Udp(socket) => Ok(socket.set_option(SetSocketOption::NonBlocking(&nonblock))?),
-            Socket::Tcp(socket) => Ok(socket.set_option(SetSocketOption::NonBlocking(&nonblock))?),
-        }
+        self.0.set_option(SetSocketOption::NonBlocking(&nonblock))?;
+        Ok(())
     }
 }
 
@@ -320,49 +120,12 @@ impl From<SocketAddrV4> for ctypes::sockaddr_in {
     }
 }
 
-fn into_ip_addr(addr: SocketAddrEx) -> PosixResult<SocketAddr> {
-    Ok(addr.into_ip()?)
-}
-
 fn poll_state(events: IoEvents, readiness_version: u64) -> PollState {
     PollState {
         readable: events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP),
         writable: events.contains(IoEvents::OUT),
         read_readiness_version: readiness_version,
         write_readiness_version: readiness_version,
-    }
-}
-
-fn wait_socket_io<P, F, T>(
-    pollable: &P,
-    events: IoEvents,
-    policy: SocketWaitPolicy,
-    timeout_error: NetError,
-    mut operation: F,
-) -> PosixResult<T>
-where
-    P: Pollable + ?Sized,
-    F: FnMut() -> ax_net_runtime::NetResult<T>,
-{
-    if policy.nonblocking {
-        return Ok(ax_runtime::task::executor::block_on(poll_socket_io(
-            pollable,
-            events,
-            true,
-            &mut operation,
-        ))?);
-    }
-    match policy.timeout {
-        Some(timeout) => match ax_runtime::task::executor::block_on_timeout(
-            timeout,
-            poll_socket_io(pollable, events, false, &mut operation),
-        ) {
-            Ok(result) => Ok(result?),
-            Err(_) => Err(timeout_error.into()),
-        },
-        None => Ok(ax_runtime::task::executor::block_on(poll_socket_io(
-            pollable, events, false, operation,
-        ))?),
     }
 }
 
@@ -375,36 +138,146 @@ impl From<ctypes::sockaddr_in> for SocketAddrV4 {
     }
 }
 
-fn into_sockaddr(addr: SocketAddr) -> (ctypes::sockaddr, ctypes::socklen_t) {
-    debug!("    Sockaddr: {addr}");
-    match addr {
-        SocketAddr::V4(addr) => (
-            unsafe { *(&ctypes::sockaddr_in::from(addr) as *const _ as *const ctypes::sockaddr) },
-            size_of::<ctypes::sockaddr>() as _,
-        ),
-        SocketAddr::V6(_) => panic!("IPv6 is not supported"),
+// As in Rust's Unix socket adapter, flowinfo carries the raw ABI bits.
+// Only the port needs a byte swap. Scope IDs are native interface indices.
+impl From<SocketAddrV6> for ctypes::sockaddr_in6 {
+    fn from(addr: SocketAddrV6) -> Self {
+        let mut ip = ctypes::in6_addr::default();
+        ip.__in6_union.__s6_addr = addr.ip().octets();
+        Self {
+            sin6_family: ctypes::AF_INET6 as _,
+            sin6_port: addr.port().to_be(),
+            sin6_flowinfo: addr.flowinfo(),
+            sin6_addr: ip,
+            sin6_scope_id: addr.scope_id(),
+        }
     }
 }
 
-fn from_sockaddr(
+fn encode_addr(addr: SocketAddr) -> (ctypes::aibuf_sa, usize) {
+    match addr {
+        SocketAddr::V4(v4) => (
+            ctypes::aibuf_sa { sin: v4.into() },
+            size_of::<ctypes::sockaddr_in>(),
+        ),
+        SocketAddr::V6(v6) => (
+            ctypes::aibuf_sa { sin6: v6.into() },
+            size_of::<ctypes::sockaddr_in6>(),
+        ),
+    }
+}
+
+/// # Safety
+/// A non-null address must expose the specified readable range with initialized ABI fields.
+unsafe fn from_sockaddr(
     addr: *const ctypes::sockaddr,
-    addrlen: ctypes::socklen_t,
+    len: ctypes::socklen_t,
 ) -> PosixResult<SocketAddr> {
+    let len = len as usize;
+    if !(size_of::<ctypes::sa_family_t>()..=size_of::<ctypes::sockaddr_storage>()).contains(&len) {
+        return Err(PosixError::EINVAL);
+    }
     if addr.is_null() {
         return Err(PosixError::EFAULT);
     }
-    if addrlen != size_of::<ctypes::sockaddr>() as _ {
-        return Err(PosixError::EINVAL);
+    // SAFETY: the checked prefix contains the native family field even for unaligned input.
+    let family = unsafe { addr.cast::<ctypes::sa_family_t>().read_unaligned() };
+    match u32::from(family) {
+        ctypes::AF_INET => {
+            if len < size_of::<ctypes::sockaddr_in>() {
+                return Err(PosixError::EINVAL);
+            }
+            // SAFETY: the caller supplies the checked IPv4 fields. Skip unused sin_zero bytes.
+            let v4 = addr.cast::<ctypes::sockaddr_in>();
+            let (ip, port) = unsafe {
+                (
+                    (&raw const (*v4).sin_addr.s_addr).read_unaligned(),
+                    (&raw const (*v4).sin_port).read_unaligned(),
+                )
+            };
+            Ok(SocketAddr::from((ip.to_ne_bytes(), u16::from_be(port))))
+        }
+        ctypes::AF_INET6 => {
+            // Linux also accepts the original RFC 2133 structure without scope_id.
+            let prefix = core::mem::offset_of!(ctypes::sockaddr_in6, sin6_scope_id);
+            if len < prefix {
+                return Err(PosixError::EINVAL);
+            }
+            let mut v6 = ctypes::sockaddr_in6::default();
+            let count = if len < size_of::<ctypes::sockaddr_in6>() {
+                prefix
+            } else {
+                size_of::<ctypes::sockaddr_in6>()
+            };
+            // SAFETY: both ranges cover count bytes and the local cannot overlap input.
+            unsafe {
+                core::ptr::copy_nonoverlapping(addr.cast::<u8>(), (&raw mut v6).cast(), count);
+            }
+            // SAFETY: the entire 16-byte union is initialized in both accepted layouts.
+            let ip = unsafe { v6.sin6_addr.__in6_union.__s6_addr };
+            Ok(SocketAddr::V6(SocketAddrV6::new(
+                ip.into(),
+                u16::from_be(v6.sin6_port),
+                v6.sin6_flowinfo,
+                v6.sin6_scope_id,
+            )))
+        }
+        _ => Err(PosixError::Errno(syscalls::Errno::EAFNOSUPPORT)),
+    }
+}
+
+struct AddressOutput {
+    addr: *mut ctypes::sockaddr,
+    len: *mut ctypes::socklen_t,
+    capacity: usize,
+}
+
+impl AddressOutput {
+    /// # Safety
+    /// Non-null len must be readable and writable. The address must be writable
+    /// for its reported capacity. Both must remain exclusive until write returns.
+    unsafe fn new(addr: *mut ctypes::sockaddr, len: *mut ctypes::socklen_t) -> PosixResult<Self> {
+        if len.is_null() {
+            return Err(PosixError::EFAULT);
+        }
+        // SAFETY: len points to a live caller-owned socklen_t, possibly unaligned.
+        let capacity = unsafe { len.read_unaligned() } as i32;
+        if capacity < 0 {
+            return Err(PosixError::EINVAL);
+        }
+        if addr.is_null() && capacity != 0 {
+            return Err(PosixError::EFAULT);
+        }
+        Ok(Self {
+            addr,
+            len,
+            capacity: capacity as usize,
+        })
     }
 
-    let mid = unsafe { *(addr as *const ctypes::sockaddr_in) };
-    if mid.sin_family != ctypes::AF_INET as _ {
-        return Err(PosixError::EINVAL);
+    fn write(self, value: Option<SocketAddr>) {
+        let mut size = 0;
+        if let Some(value) = value {
+            let (encoded, full) = encode_addr(value);
+            size = full;
+            let count = full.min(self.capacity);
+            if count != 0 {
+                // SAFETY: only copy the initialized union member, bounded by the
+                // exclusive caller buffer checked before the socket operation.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (&raw const encoded).cast::<u8>(),
+                        self.addr.cast(),
+                        count,
+                    );
+                }
+            }
+        }
+        // SAFETY: new requires writable length storage through this final access.
+        unsafe {
+            self.len.write_unaligned(size as _);
+        }
     }
-
-    let res = SocketAddr::V4(mid.into());
-    debug!("    load sockaddr:{:#x} => {:?}", addr as usize, res);
-    Ok(res)
 }
 
 /// Create an socket for communication.
@@ -414,16 +287,19 @@ pub fn sys_socket(domain: c_int, socktype: c_int, protocol: c_int) -> c_int {
     debug!("sys_socket <= {domain} {socktype} {protocol}");
     let (domain, socktype, protocol) = (domain as u32, socktype as u32, protocol as u32);
     syscall_body!(sys_socket, {
-        match (domain, socktype, protocol) {
-            (ctypes::AF_INET, ctypes::SOCK_STREAM, ctypes::IPPROTO_TCP)
-            | (ctypes::AF_INET, ctypes::SOCK_STREAM, 0) => {
-                Socket::Tcp(Box::new(TcpSocket::new()?)).add_to_fd_table()
+        let version = match domain {
+            ctypes::AF_INET => IpVersion::Ipv4,
+            ctypes::AF_INET6 => IpVersion::Ipv6,
+            _ => return Err(PosixError::Errno(syscalls::Errno::EAFNOSUPPORT)),
+        };
+        match (socktype, protocol) {
+            (ctypes::SOCK_STREAM, 0 | ctypes::IPPROTO_TCP) => {
+                Socket(TcpSocket::new(version).into()).add_to_fd_table()
             }
-            (ctypes::AF_INET, ctypes::SOCK_DGRAM, ctypes::IPPROTO_UDP)
-            | (ctypes::AF_INET, ctypes::SOCK_DGRAM, 0) => {
-                Socket::Udp(Box::new(UdpSocket::new())).add_to_fd_table()
+            (ctypes::SOCK_DGRAM, 0 | ctypes::IPPROTO_UDP) => {
+                Socket(UdpSocket::new(version).into()).add_to_fd_table()
             }
-            _ => Err(PosixError::EINVAL),
+            _ => Err(PosixError::Errno(syscalls::Errno::EPROTONOSUPPORT)),
         }
     })
 }
@@ -431,7 +307,10 @@ pub fn sys_socket(domain: c_int, socktype: c_int, protocol: c_int) -> c_int {
 /// Bind a address to a socket.
 ///
 /// Return 0 if success.
-pub fn sys_bind(
+///
+/// # Safety
+/// The non-null address must be readable for addrlen bytes with initialized address fields.
+pub unsafe fn sys_bind(
     socket_fd: c_int,
     socket_addr: *const ctypes::sockaddr,
     addrlen: ctypes::socklen_t,
@@ -441,8 +320,9 @@ pub fn sys_bind(
         socket_fd, socket_addr as usize, addrlen
     );
     syscall_body!(sys_bind, {
-        let addr = from_sockaddr(socket_addr, addrlen)?;
-        Socket::from_fd(socket_fd)?.bind(addr)?;
+        // SAFETY: the syscall contract supplies readable fields within addrlen.
+        let addr = unsafe { from_sockaddr(socket_addr, addrlen) }?;
+        Socket::from_fd(socket_fd)?.0.bind(SocketAddrEx::Ip(addr))?;
         Ok(0)
     })
 }
@@ -450,7 +330,10 @@ pub fn sys_bind(
 /// Connects the socket to the address specified.
 ///
 /// Return 0 if success.
-pub fn sys_connect(
+///
+/// # Safety
+/// The non-null address must be readable for addrlen bytes with initialized address fields.
+pub unsafe fn sys_connect(
     socket_fd: c_int,
     socket_addr: *const ctypes::sockaddr,
     addrlen: ctypes::socklen_t,
@@ -460,8 +343,9 @@ pub fn sys_connect(
         socket_fd, socket_addr as usize, addrlen
     );
     syscall_body!(sys_connect, {
-        let addr = from_sockaddr(socket_addr, addrlen)?;
-        Socket::from_fd(socket_fd)?.connect(addr)?;
+        // SAFETY: the syscall contract supplies readable fields within addrlen.
+        let addr = unsafe { from_sockaddr(socket_addr, addrlen) }?;
+        blocking::connect(&Socket::from_fd(socket_fd)?.0, SocketAddrEx::Ip(addr))?;
         Ok(0)
     })
 }
@@ -469,11 +353,15 @@ pub fn sys_connect(
 /// Send a message on a socket to the address specified.
 ///
 /// Return the number of bytes sent if success.
-pub fn sys_sendto(
+///
+/// # Safety
+/// The non-null address must be readable for addrlen bytes with initialized address fields.
+/// The payload must be readable for len bytes throughout the call.
+pub unsafe fn sys_sendto(
     socket_fd: c_int,
     buf_ptr: *const c_void,
     len: ctypes::size_t,
-    flag: c_int, // currently not used
+    flag: c_int,
     socket_addr: *const ctypes::sockaddr,
     addrlen: ctypes::socklen_t,
 ) -> ctypes::ssize_t {
@@ -482,45 +370,61 @@ pub fn sys_sendto(
         socket_fd, buf_ptr as usize, len, flag, socket_addr as usize, addrlen
     );
     syscall_body!(sys_sendto, {
-        if buf_ptr.is_null() {
+        if (buf_ptr.is_null() && len != 0) || len > isize::MAX as usize {
             return Err(PosixError::EFAULT);
         }
-        let addr = from_sockaddr(socket_addr, addrlen)?;
-        let buf = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, len) };
-        Socket::from_fd(socket_fd)?.sendto(buf, addr)
+        let to = if socket_addr.is_null() {
+            None
+        } else {
+            // SAFETY: the caller supplies readable address fields within addrlen.
+            Some(SocketAddrEx::Ip(unsafe {
+                from_sockaddr(socket_addr, addrlen)
+            }?))
+        };
+        // SAFETY: the caller provides the checked non-empty readable payload.
+        let buf = if len == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(buf_ptr.cast::<u8>(), len) }
+        };
+        let mut options = SendOptions {
+            to,
+            flags: SendFlags::from_bits_retain(flag as u32),
+            ..SendOptions::default()
+        };
+        blocking::send(&Socket::from_fd(socket_fd)?.0, buf, &mut options).map_err(PosixError::from)
     })
 }
 
 /// Send a message on a socket to the address connected.
 ///
 /// Return the number of bytes sent if success.
-pub fn sys_send(
+///
+/// # Safety
+/// The payload must be readable for len bytes throughout the call.
+pub unsafe fn sys_send(
     socket_fd: c_int,
     buf_ptr: *const c_void,
     len: ctypes::size_t,
-    flag: c_int, // currently not used
+    flag: c_int,
 ) -> ctypes::ssize_t {
-    debug!(
-        "sys_sendto <= {} {:#x} {} {}",
-        socket_fd, buf_ptr as usize, len, flag
-    );
-    syscall_body!(sys_send, {
-        if buf_ptr.is_null() {
-            return Err(PosixError::EFAULT);
-        }
-        let buf = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, len) };
-        Socket::from_fd(socket_fd)?.send(buf)
-    })
+    // SAFETY: a null destination selects the connected peer, preserving the input range.
+    unsafe { sys_sendto(socket_fd, buf_ptr, len, flag, core::ptr::null(), 0) }
 }
 
 /// Receive a message on a socket and get its source address.
 ///
 /// Return the number of bytes received if success.
+///
+/// # Safety
+/// The payload must be exclusively writable for len bytes throughout the call.
+/// For address output, supply an exclusive read/write length and a disjoint
+/// writable address buffer of that capacity for the duration of the call.
 pub unsafe fn sys_recvfrom(
     socket_fd: c_int,
     buf_ptr: *mut c_void,
     len: ctypes::size_t,
-    flag: c_int, // currently not used
+    flag: c_int,
     socket_addr: *mut ctypes::sockaddr,
     addrlen: *mut ctypes::socklen_t,
 ) -> ctypes::ssize_t {
@@ -529,42 +433,74 @@ pub unsafe fn sys_recvfrom(
         socket_fd, buf_ptr as usize, len, flag, socket_addr as usize, addrlen as usize
     );
     syscall_body!(sys_recvfrom, {
-        if buf_ptr.is_null() || socket_addr.is_null() || addrlen.is_null() {
+        let output = if socket_addr.is_null() {
+            None
+        } else {
+            // SAFETY: the output pair remains exclusive across the receive.
+            Some(unsafe { AddressOutput::new(socket_addr, addrlen) }?)
+        };
+        let socket = Socket::from_fd(socket_fd)?;
+        if (buf_ptr.is_null() && len != 0) || len > isize::MAX as usize {
             return Err(PosixError::EFAULT);
         }
-        let socket = Socket::from_fd(socket_fd)?;
-        let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, len) };
-
-        let res = socket.recvfrom(buf)?;
-        if let Some(addr) = res.1 {
-            unsafe {
-                (*socket_addr, *addrlen) = into_sockaddr(addr);
-            }
+        // SAFETY: the caller supplies an exclusive payload range separate from the output.
+        let buf = if len == 0 {
+            &mut []
+        } else {
+            unsafe { core::slice::from_raw_parts_mut(buf_ptr.cast::<u8>(), len) }
+        };
+        let mut flags = RecvFlags::empty();
+        for (bit, option) in [
+            (ctypes::MSG_PEEK, RecvFlags::PEEK),
+            (ctypes::MSG_TRUNC, RecvFlags::TRUNCATE),
+            (ctypes::MSG_DONTWAIT, RecvFlags::DONTWAIT),
+            (ctypes::MSG_OOB, RecvFlags::OOB),
+            (ctypes::MSG_ERRQUEUE, RecvFlags::ERRQUEUE),
+        ] {
+            flags.set(option, flag as u32 & bit != 0);
         }
-        Ok(res.0)
+        let report_source = output.is_some() && matches!(&socket.0, Endpoint::Udp(_));
+        let mut source = SocketAddrEx::Ip(SocketAddr::from(([0; 4], 0)));
+        let mut options = RecvOptions {
+            from: report_source.then_some(&mut source),
+            flags,
+            ..RecvOptions::default()
+        };
+        let len = blocking::recv(&socket.0, buf, &mut options)?;
+        if let Some(output) = output {
+            output.write(if report_source {
+                Some(source.into_ip()?)
+            } else {
+                None
+            });
+        }
+        Ok(len)
     })
 }
 
 /// Receive a message on a socket.
 ///
 /// Return the number of bytes received if success.
-pub fn sys_recv(
+///
+/// # Safety
+/// The payload must be exclusively writable for len bytes throughout the call.
+pub unsafe fn sys_recv(
     socket_fd: c_int,
     buf_ptr: *mut c_void,
     len: ctypes::size_t,
-    flag: c_int, // currently not used
+    flag: c_int,
 ) -> ctypes::ssize_t {
-    debug!(
-        "sys_recv <= {} {:#x} {} {}",
-        socket_fd, buf_ptr as usize, len, flag
-    );
-    syscall_body!(sys_recv, {
-        if buf_ptr.is_null() {
-            return Err(PosixError::EFAULT);
-        }
-        let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, len) };
-        Socket::from_fd(socket_fd)?.recv(buf)
-    })
+    // SAFETY: the caller supplies the payload. No address output is requested.
+    unsafe {
+        sys_recvfrom(
+            socket_fd,
+            buf_ptr,
+            len,
+            flag,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    }
 }
 
 /// Listen for connections on a socket
@@ -576,7 +512,7 @@ pub fn sys_listen(socket_fd: c_int, backlog: c_int) -> c_int {
         if backlog < 0 && backlog != -1 {
             return Err(PosixError::EINVAL);
         }
-        Socket::from_fd(socket_fd)?.listen(backlog as usize)?;
+        Socket::from_fd(socket_fd)?.0.listen(backlog as usize)?;
         Ok(0)
     })
 }
@@ -584,6 +520,10 @@ pub fn sys_listen(socket_fd: c_int, backlog: c_int) -> c_int {
 /// Accept for connections on a socket
 ///
 /// Return file descriptor for the accepted socket if success.
+///
+/// # Safety
+/// For address output, supply an exclusive read/write length and a disjoint
+/// writable address buffer of that capacity for the duration of the call.
 pub unsafe fn sys_accept(
     socket_fd: c_int,
     socket_addr: *mut ctypes::sockaddr,
@@ -594,125 +534,228 @@ pub unsafe fn sys_accept(
         socket_fd, socket_addr as usize, socket_len as usize
     );
     syscall_body!(sys_accept, {
-        if socket_addr.is_null() || socket_len.is_null() {
-            return Err(PosixError::EFAULT);
+        let output = if socket_addr.is_null() {
+            None
+        } else {
+            // SAFETY: the output pair remains exclusive across accept.
+            Some(unsafe { AddressOutput::new(socket_addr, socket_len) }?)
+        };
+        let new_socket = blocking::accept(&Socket::from_fd(socket_fd)?.0)?;
+        if let Some(output) = output {
+            output.write(Some(new_socket.peer_addr()?.into_ip()?));
         }
-        let socket = Socket::from_fd(socket_fd)?;
-        let new_socket = socket.accept()?;
-        let addr = into_ip_addr(new_socket.peer_addr()?)?;
-        let new_fd = Socket::add_to_fd_table(Socket::Tcp(Box::new(new_socket)))?;
-        unsafe {
-            (*socket_addr, *socket_len) = into_sockaddr(addr);
-        }
-        Ok(new_fd)
+        Socket(new_socket).add_to_fd_table()
     })
 }
 
 /// Shut down a full-duplex connection.
 ///
 /// Return 0 if success.
-pub fn sys_shutdown(
-    socket_fd: c_int,
-    flag: c_int, // currently not used
-) -> c_int {
+pub fn sys_shutdown(socket_fd: c_int, flag: c_int) -> c_int {
     debug!("sys_shutdown <= {socket_fd} {flag}");
     syscall_body!(sys_shutdown, {
-        Socket::from_fd(socket_fd)?.shutdown()?;
+        let socket = Socket::from_fd(socket_fd)?;
+        let how = match flag as u32 {
+            ctypes::SHUT_RD => Shutdown::Read,
+            ctypes::SHUT_WR => Shutdown::Write,
+            ctypes::SHUT_RDWR => Shutdown::Both,
+            _ => return Err(PosixError::EINVAL),
+        };
+        socket.0.shutdown(how)?;
         Ok(0)
     })
 }
 
-/// Query addresses for a domain name.
+/// Resolve numeric IPv4/IPv6 addresses (including numeric IPv6 zones) or
+/// IPv4 DNS names. Only numeric service ports are supported.
+fn resolve_addresses(
+    name: Option<&str>,
+    port: u16,
+    family: u32,
+    flags: u32,
+) -> PosixResult<Vec<SocketAddr>> {
+    let passive = flags & ctypes::AI_PASSIVE != 0;
+    let mut addresses = match name {
+        None => vec![
+            SocketAddr::from((
+                if passive {
+                    Ipv4Addr::UNSPECIFIED
+                } else {
+                    Ipv4Addr::LOCALHOST
+                },
+                port,
+            )),
+            SocketAddr::from((
+                if passive {
+                    Ipv6Addr::UNSPECIFIED
+                } else {
+                    Ipv6Addr::LOCALHOST
+                },
+                port,
+            )),
+        ],
+        Some(host) if host.contains(':') => {
+            let (ip, scope) = match host.split_once('%') {
+                Some((ip, zone)) => (ip, zone.parse::<u32>().ok()),
+                None => (host, Some(0)),
+            };
+            let (Ok(ip), Some(scope)) = (ip.parse::<Ipv6Addr>(), scope) else {
+                return Ok(Vec::new());
+            };
+            vec![SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope))]
+        }
+        Some(host) => {
+            if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                vec![SocketAddr::from((ip, port))]
+            } else if flags & ctypes::AI_NUMERICHOST != 0 || family == ctypes::AF_INET6 {
+                // The namespace resolver only issues A queries.
+                return Ok(Vec::new());
+            } else {
+                ax_net_runtime::dns_query(host)?
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()
+            }
+        }
+    };
+    addresses.retain(|addr| match family {
+        ctypes::AF_UNSPEC => true,
+        ctypes::AF_INET => addr.is_ipv4(),
+        ctypes::AF_INET6 => addr.is_ipv6(),
+        _ => false,
+    });
+    Ok(addresses)
+}
+
+/// Returns the number of resolved addresses. The caller owns the result list.
 ///
-/// Only IPv4. Ports are always 0. Ignore servname and hint.
-/// Results' ai_flags and ai_canonname are 0 or NULL.
-///
-/// Return address number if success.
+/// # Safety
+/// Non-null strings must be readable through their NUL terminators. Non-null
+/// hints must supply the four integer fields. The output slot must be exclusive
+/// and writable for a pointer, disjoint from those inputs.
 pub unsafe fn sys_getaddrinfo(
     nodename: *const c_char,
     servname: *const c_char,
-    _hints: *const ctypes::addrinfo,
+    hints: *const ctypes::addrinfo,
     res: *mut *mut ctypes::addrinfo,
 ) -> c_int {
-    let name = char_ptr_to_str(nodename);
-    let port = char_ptr_to_str(servname);
-    debug!("sys_getaddrinfo <= {name:?} {port:?}");
     syscall_body!(sys_getaddrinfo, {
-        if nodename.is_null() && servname.is_null() {
-            return Ok(0);
-        }
         if res.is_null() {
             return Err(PosixError::EFAULT);
         }
-
-        let port = port.map_or(0, |p| p.parse::<u16>().unwrap_or(0));
-        let ip_addrs = if let Ok(domain) = name {
-            if let Ok(a) = domain.parse::<IpAddr>() {
-                vec![a]
-            } else {
-                ax_net_runtime::dns_query(domain)?
-            }
+        // SAFETY: res is the caller's exclusive result slot.
+        unsafe { res.write_unaligned(core::ptr::null_mut()) };
+        if nodename.is_null() && servname.is_null() {
+            return Ok(0);
+        }
+        let (family, flags, kind, proto) = if hints.is_null() {
+            (ctypes::AF_UNSPEC, 0, 0, 0)
         } else {
-            vec![Ipv4Addr::LOCALHOST.into()]
+            // SAFETY: only the initialized input fields are accessed. Pointer
+            // fields and padding in the caller's hints may be uninitialized.
+            unsafe {
+                (
+                    (&raw const (*hints).ai_family).read_unaligned() as u32,
+                    (&raw const (*hints).ai_flags).read_unaligned() as u32,
+                    (&raw const (*hints).ai_socktype).read_unaligned() as u32,
+                    (&raw const (*hints).ai_protocol).read_unaligned() as u32,
+                )
+            }
         };
-
-        let len = ip_addrs.len().min(ctypes::MAXADDRS as usize);
+        let (kind, proto) = match (kind, proto) {
+            (0 | ctypes::SOCK_STREAM, 0 | ctypes::IPPROTO_TCP) => {
+                (ctypes::SOCK_STREAM, ctypes::IPPROTO_TCP)
+            }
+            (0 | ctypes::SOCK_DGRAM, 0 | ctypes::IPPROTO_UDP) => {
+                (ctypes::SOCK_DGRAM, ctypes::IPPROTO_UDP)
+            }
+            _ => return Ok(0),
+        };
+        let port = if servname.is_null() {
+            0
+        } else {
+            let Ok(port) = char_ptr_to_str(servname)?.parse::<u16>() else {
+                return Ok(0);
+            };
+            port
+        };
+        let name = if nodename.is_null() {
+            None
+        } else {
+            Some(char_ptr_to_str(nodename)?)
+        };
+        let addresses = resolve_addresses(name, port, family, flags)?;
+        let len = addresses.len().min(ctypes::MAXADDRS as usize);
         if len == 0 {
             return Ok(0);
         }
-
-        let mut out: Vec<ctypes::aibuf> = Vec::with_capacity(len);
-        for (i, &ip) in ip_addrs.iter().enumerate().take(len) {
-            let buf = match ip {
-                IpAddr::V4(ip) => ctypes::aibuf {
-                    ai: ctypes::addrinfo {
-                        ai_family: ctypes::AF_INET as _,
-                        // TODO: This is a hard-code part, only return TCP parameters
-                        ai_socktype: ctypes::SOCK_STREAM as _,
-                        ai_protocol: ctypes::IPPROTO_TCP as _,
-                        ai_addrlen: size_of::<ctypes::sockaddr_in>() as _,
-                        ai_addr: core::ptr::null_mut(),
-                        ai_canonname: core::ptr::null_mut(),
-                        ai_next: core::ptr::null_mut(),
-                        ai_flags: 0,
-                    },
-                    sa: ctypes::aibuf_sa {
-                        sin: SocketAddrV4::new(ip, port).into(),
-                    },
-                    slot: i as i16,
-                    lock: [0],
-                    ref_: 0,
+        let mut out = Vec::with_capacity(len);
+        for (i, addr) in addresses.into_iter().take(len).enumerate() {
+            let (sa, size) = encode_addr(addr);
+            out.push(ctypes::aibuf {
+                ai: ctypes::addrinfo {
+                    ai_family: if addr.is_ipv4() {
+                        ctypes::AF_INET
+                    } else {
+                        ctypes::AF_INET6
+                    } as _,
+                    ai_socktype: kind as _,
+                    ai_protocol: proto as _,
+                    ai_addrlen: size as _,
+                    ..Default::default()
                 },
-                _ => panic!("IPv6 is not supported"),
-            };
-            out.push(buf);
-            out[i].ai.ai_addr = core::ptr::addr_of_mut!(out[i].sa.sin) as *mut ctypes::sockaddr;
-            if i > 0 {
-                out[i - 1].ai.ai_next = core::ptr::addr_of_mut!(out[i].ai);
+                sa,
+                slot: i as i16,
+                lock: [0],
+                ref_: 0,
+            });
+        }
+        out[0].ref_ = len as i16;
+        // Link only after allocation has its final size and stable address.
+        let list = Box::into_raw(out.into_boxed_slice()).cast::<ctypes::aibuf>();
+        const _: () = assert!(core::mem::offset_of!(ctypes::aibuf, ai) == 0);
+        for i in 0..len {
+            // SAFETY: each node and its optional successor lie in the owned
+            // slice. The first field is addrinfo and the union starts at sa.
+            unsafe {
+                let node = list.add(i);
+                (*node).ai.ai_addr = (&raw mut (*node).sa).cast();
+                if i + 1 < len {
+                    (*node).ai.ai_next = node.add(1).cast();
+                }
             }
         }
-
-        out[0].ref_ = len as i16;
-        unsafe { *res = core::ptr::addr_of_mut!(out[0].ai) };
-        core::mem::forget(out); // drop in `sys_freeaddrinfo`
+        // SAFETY: publish the list to the caller only after all links are valid.
+        unsafe { res.write_unaligned(list.cast()) };
         Ok(len)
     })
 }
 
-/// Free queried `addrinfo` struct
+/// Releases a result list returned by sys_getaddrinfo.
+///
+/// # Safety
+/// A non-null pointer must be the original, uniquely owned list head returned
+/// by sys_getaddrinfo and must not have been freed previously.
 pub unsafe fn sys_freeaddrinfo(res: *mut ctypes::addrinfo) {
     if res.is_null() {
         return;
     }
-    let aibuf_ptr = res as *mut ctypes::aibuf;
-    let len = unsafe { *aibuf_ptr }.ref_ as usize;
-    assert!(unsafe { *aibuf_ptr }.slot == 0);
-    assert!(len > 0);
-    let vec = unsafe { Vec::from_raw_parts(aibuf_ptr, len, len) }; // TODO: lock
-    drop(vec);
+    let list = res.cast::<ctypes::aibuf>();
+    // SAFETY: the first addrinfo shares the allocation's base address. Its
+    // private ref_ records the exact slice length used by Box::into_raw.
+    unsafe {
+        let len = (*list).ref_ as usize;
+        drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+            list, len,
+        )));
+    }
 }
 
 /// Get current address to which the socket sockfd is bound.
+///
+/// # Safety
+/// For address output, supply an exclusive read/write length and a disjoint
+/// writable address buffer of that capacity for the duration of the call.
 pub unsafe fn sys_getsockname(
     sock_fd: c_int,
     addr: *mut ctypes::sockaddr,
@@ -723,20 +766,18 @@ pub unsafe fn sys_getsockname(
         sock_fd, addr as usize, addrlen as usize
     );
     syscall_body!(sys_getsockname, {
-        if addr.is_null() || addrlen.is_null() {
-            return Err(PosixError::EFAULT);
-        }
-        if unsafe { *addrlen } < size_of::<ctypes::sockaddr>() as u32 {
-            return Err(PosixError::EINVAL);
-        }
-        unsafe {
-            (*addr, *addrlen) = into_sockaddr(Socket::from_fd(sock_fd)?.local_addr()?);
-        }
+        // SAFETY: both result buffers are exclusively available until return.
+        let output = unsafe { AddressOutput::new(addr, addrlen) }?;
+        output.write(Some(Socket::from_fd(sock_fd)?.0.local_addr()?.into_ip()?));
         Ok(0)
     })
 }
 
 /// Get peer address to which the socket sockfd is connected.
+///
+/// # Safety
+/// For address output, supply an exclusive read/write length and a disjoint
+/// writable address buffer of that capacity for the duration of the call.
 pub unsafe fn sys_getpeername(
     sock_fd: c_int,
     addr: *mut ctypes::sockaddr,
@@ -747,15 +788,9 @@ pub unsafe fn sys_getpeername(
         sock_fd, addr as usize, addrlen as usize
     );
     syscall_body!(sys_getpeername, {
-        if addr.is_null() || addrlen.is_null() {
-            return Err(PosixError::EFAULT);
-        }
-        if unsafe { *addrlen } < size_of::<ctypes::sockaddr>() as u32 {
-            return Err(PosixError::EINVAL);
-        }
-        unsafe {
-            (*addr, *addrlen) = into_sockaddr(Socket::from_fd(sock_fd)?.peer_addr()?);
-        }
+        // SAFETY: both result buffers are exclusively available until return.
+        let output = unsafe { AddressOutput::new(addr, addrlen) }?;
+        output.write(Some(Socket::from_fd(sock_fd)?.0.peer_addr()?.into_ip()?));
         Ok(0)
     })
 }
@@ -774,9 +809,6 @@ pub unsafe fn sys_getsockopt(
 ) -> c_int {
     syscall_body!(sys_getsockopt, {
         let socket = Socket::from_fd(fd)?;
-        if level != ctypes::SOL_SOCKET as c_int || optname != ctypes::SO_LINGER as c_int {
-            return Err(PosixError::ENOPROTOOPT);
-        }
         if optlen.is_null() {
             return Err(PosixError::EFAULT);
         }
@@ -785,28 +817,78 @@ pub unsafe fn sys_getsockopt(
         if (length as i32) < 0 {
             return Err(PosixError::EINVAL);
         }
-        let mut value = [0; 2];
-        let option = GetSocketOption::Linger(&mut value);
-        match socket.as_ref() {
-            Socket::Udp(s) => s.get_option(option)?,
-            Socket::Tcp(s) => s.get_option(option)?,
+        if length != 0 && optval.is_null() {
+            return Err(PosixError::EFAULT);
         }
-        let count = (length as usize).min(core::mem::size_of_val(&value));
-        if count != 0 {
-            if optval.is_null() {
-                return Err(PosixError::EFAULT);
+        let write = |src: *const u8, size: usize| {
+            let count = (length as usize).min(size);
+            if count != 0 {
+                // SAFETY: each arm passes a live local with its own size, disjoint
+                // from the caller's output region of at least count bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src, optval.cast(), count);
+                }
             }
-            // SAFETY: count fits the local array and the supplied output buffer.
-            unsafe {
-                core::ptr::copy_nonoverlapping(value.as_ptr().cast::<u8>(), optval.cast(), count)
+            count
+        };
+        let mut flag = false;
+        let mut error = 0;
+        let mut capacity = 0;
+        let mut timeout = core::time::Duration::ZERO;
+        let mut linger = [0; 2];
+        use GetSocketOption as O;
+        let key = (level as u32, optname as u32);
+        if key == (ctypes::IPPROTO_IPV6, ctypes::IPV6_V6ONLY) {
+            socket.require_ipv6()?;
+            flag = match &socket.0 {
+                Endpoint::Udp(s) => s.ipv6_only(),
+                Endpoint::Tcp(s) => s.ipv6_only(),
+                _ => return Err(PosixError::ENOPROTOOPT),
             };
+        } else {
+            socket.0.get_option(match key {
+                (ctypes::SOL_SOCKET, ctypes::SO_LINGER) => O::Linger(&mut linger),
+                (ctypes::SOL_SOCKET, ctypes::SO_REUSEADDR) => O::ReuseAddress(&mut flag),
+                (ctypes::SOL_SOCKET, ctypes::SO_BROADCAST) => O::Broadcast(&mut flag),
+                (ctypes::SOL_SOCKET, ctypes::SO_KEEPALIVE) => O::KeepAlive(&mut flag),
+                (ctypes::SOL_SOCKET, ctypes::SO_ERROR) => O::Error(&mut error),
+                (ctypes::SOL_SOCKET, ctypes::SO_SNDBUF) => O::SendBuffer(&mut capacity),
+                (ctypes::SOL_SOCKET, ctypes::SO_RCVBUF) => O::ReceiveBuffer(&mut capacity),
+                (ctypes::SOL_SOCKET, ctypes::SO_SNDTIMEO) => O::SendTimeout(&mut timeout),
+                (ctypes::SOL_SOCKET, ctypes::SO_RCVTIMEO) => O::ReceiveTimeout(&mut timeout),
+                (ctypes::IPPROTO_TCP, ctypes::TCP_NODELAY) => O::NoDelay(&mut flag),
+                _ => return Err(PosixError::ENOPROTOOPT),
+            })?;
         }
+        let count = match key {
+            (ctypes::SOL_SOCKET, ctypes::SO_LINGER) => {
+                write(linger.as_ptr().cast(), size_of_val(&linger))
+            }
+            (ctypes::SOL_SOCKET, ctypes::SO_SNDTIMEO | ctypes::SO_RCVTIMEO) => {
+                let tv = ctypes::timeval::from(timeout);
+                write((&raw const tv).cast(), size_of_val(&tv))
+            }
+            _ => {
+                let value = match key {
+                    (ctypes::SOL_SOCKET, ctypes::SO_ERROR) => error,
+                    (ctypes::SOL_SOCKET, ctypes::SO_SNDBUF | ctypes::SO_RCVBUF) => {
+                        capacity.min(c_int::MAX as usize) as c_int
+                    }
+                    _ => c_int::from(flag),
+                };
+                write((&raw const value).cast(), size_of_val(&value))
+            }
+        };
         // SAFETY: the caller supplies a writable length.
         unsafe { optlen.write_unaligned(count as _) };
         Ok(0)
     })
 }
 
+/// Sets a socket option from caller storage.
+///
+/// # Safety
+/// The option must be readable for optlen bytes during this call.
 pub unsafe fn sys_setsockopt(
     socket_fd: c_int,
     level: c_int,
@@ -822,15 +904,20 @@ pub unsafe fn sys_setsockopt(
         if optval.is_null() {
             return Err(PosixError::EFAULT);
         }
-        let _socket = Socket::from_fd(socket_fd)?;
+        let socket = Socket::from_fd(socket_fd)?;
         if level == ctypes::SOL_SOCKET as _ {
             match optname as _ {
-                ctypes::SO_REUSEADDR => {
+                ctypes::SO_REUSEADDR | ctypes::SO_BROADCAST | ctypes::SO_KEEPALIVE => {
                     if optlen < size_of::<c_int>() as u32 {
                         return Err(PosixError::EINVAL);
                     }
-                    let flag = unsafe { *(optval as *const c_int) };
-                    _socket.set_reuseaddr(flag != 0)?;
+                    // SAFETY: optlen covers the integer read from the caller.
+                    let flag = unsafe { optval.cast::<c_int>().read_unaligned() } != 0;
+                    socket.0.set_option(match optname as u32 {
+                        ctypes::SO_REUSEADDR => SetSocketOption::ReuseAddress(&flag),
+                        ctypes::SO_BROADCAST => SetSocketOption::Broadcast(&flag),
+                        _ => SetSocketOption::KeepAlive(&flag),
+                    })?;
                     Ok(0)
                 }
                 ctypes::SO_RCVTIMEO | ctypes::SO_SNDTIMEO => {
@@ -843,11 +930,13 @@ pub unsafe fn sys_setsockopt(
                         return Err(PosixError::EINVAL);
                     }
                     let timeout = core::time::Duration::from(tv);
-                    _socket.set_option(if optname == ctypes::SO_RCVTIMEO as _ {
-                        SetSocketOption::ReceiveTimeout(&timeout)
-                    } else {
-                        SetSocketOption::SendTimeout(&timeout)
-                    })?;
+                    socket
+                        .0
+                        .set_option(if optname == ctypes::SO_RCVTIMEO as _ {
+                            SetSocketOption::ReceiveTimeout(&timeout)
+                        } else {
+                            SetSocketOption::SendTimeout(&timeout)
+                        })?;
                     Ok(0)
                 }
                 ctypes::SO_LINGER => {
@@ -856,16 +945,7 @@ pub unsafe fn sys_setsockopt(
                     }
                     // SAFETY: optlen covers both fields of the caller's struct linger.
                     let value = unsafe { optval.cast::<[c_int; 2]>().read_unaligned() };
-                    _socket.set_option(SetSocketOption::Linger(&value))?;
-                    Ok(0)
-                }
-                ctypes::SO_KEEPALIVE => {
-                    if optlen < size_of::<c_int>() as u32 {
-                        return Err(PosixError::EINVAL);
-                    }
-                    // SAFETY: optlen covers the integer read from the caller.
-                    let flag = unsafe { optval.cast::<c_int>().read_unaligned() };
-                    _socket.set_option(SetSocketOption::KeepAlive(&(flag != 0)))?;
+                    socket.0.set_option(SetSocketOption::Linger(&value))?;
                     Ok(0)
                 }
                 _ => {
@@ -876,6 +956,19 @@ pub unsafe fn sys_setsockopt(
                     Err(PosixError::ENOPROTOOPT)
                 }
             }
+        } else if (level as u32, optname as u32) == (ctypes::IPPROTO_IPV6, ctypes::IPV6_V6ONLY) {
+            socket.require_ipv6()?;
+            if optlen < size_of::<c_int>() as u32 {
+                return Err(PosixError::EINVAL);
+            }
+            // SAFETY: the validated input contains one possibly unaligned C integer.
+            let enabled = unsafe { optval.cast::<c_int>().read_unaligned() } != 0;
+            match &socket.0 {
+                Endpoint::Udp(s) => s.set_ipv6_only(enabled)?,
+                Endpoint::Tcp(s) => s.set_ipv6_only(enabled)?,
+                _ => return Err(PosixError::ENOPROTOOPT),
+            }
+            Ok(0)
         } else if level == ctypes::IPPROTO_TCP as _ {
             match optname as _ {
                 ctypes::TCP_NODELAY => {
@@ -884,7 +977,9 @@ pub unsafe fn sys_setsockopt(
                     }
                     // SAFETY: optlen covers the integer read from the caller.
                     let flag = unsafe { optval.cast::<c_int>().read_unaligned() };
-                    _socket.set_option(SetSocketOption::NoDelay(&(flag != 0)))?;
+                    socket
+                        .0
+                        .set_option(SetSocketOption::NoDelay(&(flag != 0)))?;
                     Ok(0)
                 }
                 _ => {

@@ -81,6 +81,16 @@ sidebar_label: "测试与限制"
 | `net-queue` | 调试文件单元测试检查列布局。下述板测按接口对照 ethtool 通道数、接收环数、队列及最近中断和轮询的 CPU |
 | `net-events` | `host-network/src/tracing.c` 核对六项事件的编号、格式、启停和收发记录。用例需要独占跟踪缓冲区，恢复开关并清理记录。重新启用中断和背压事件只在实际出现时检查其字段 |
 
+### 2.2 其他系统的调用方
+
+```bash
+cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case net-http
+cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case net-unix-path
+cargo xtask axvisor test qemu --arch aarch64 -c qemu/aarch64/virtio-net-peer-vcpus
+```
+
+`net-http` 同时运行宿主 HTTP、UDP 回显与 IPv6 回环。回环连接核对 `std` 和 `ax-std` 的两端地址、短地址输出、TCP 写端关闭后的反向收发以及 UDP 查看后再接收。外部回显仍要核对来源和数据内容。Unix 地址路径和虚拟机之间的网卡测试分别使用自己的入口。
+
 ## 3. 回环延迟
 
 用四核 x86_64 QEMU 测量 8 字节请求往返。测试只保留一个在途请求，TCP 两端都启用 `TCP_NODELAY`，UDP 保留数据报边界。每个协议在同一连接或套接字上运行三轮，每轮预热 200 次，逐次检查序号后统计 2,000 次测量的 P50 与 P99。输出的单位是纳秒。
@@ -89,6 +99,8 @@ sidebar_label: "测试与限制"
 cargo xtask benchmark --os starry --test loopback-latency
 cargo xtask benchmark --os linux --test loopback-latency
 ```
+
+Linux 对照默认使用镜像清单的内核。对照固定版本时，在 `--os linux` 命令后加 `--linux-kernel /path/to/bzImage`，并核对串口的 `LINUX_KERNEL_RELEASE`。内核需要内置 NVMe、ext4 和串口控制台支持。选择的运行内核与第 2 节中固定的上游用例版本分别记录。
 
 对照两个版本时要固定客户机配置、宿主可运行的 CPU 集合和编译参数，交替启动同一个程序。报告每轮结果并记录宿主负载。QEMU 的调度抖动会影响尾延迟，性能数据不作为主持续集成的通过门槛。
 

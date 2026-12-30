@@ -5,7 +5,9 @@ sidebar_label: "Socket 系统"
 
 # Socket 系统
 
-`ax-net-runtime/src/inet.rs` 用 `Inet` 实现 TCP、UDP 和原始 IP 套接字。`new_in` 保存所属命名空间，绑定后通过分片编号和 `SocketId` 查找协议状态。
+`ax-net-runtime/src/inet.rs` 用 `Inet` 实现 TCP、UDP 和原始 IP 套接字。`new_in` 在创建时保存命名空间和地址族。接受连接的子套接字沿用监听端的地址族。绑定后通过分片编号和 `SocketId` 查找协议状态。
+
+Starry 从 `socket` 的 `domain` 选择地址族。ArceOS 的 POSIX 入口也接受 `AF_INET` 和 `AF_INET6`，Rust 入口在尝试每个候选地址时分别创建套接字。返回地址时，调用方给出的长度只限制可以复制多少字节，输出长度仍为完整的地址大小。这样，调用方只给出两个字节也能读取地址族并为第二次查询分配空间。
 
 ## 1. 同步请求
 
@@ -16,6 +18,8 @@ sidebar_label: "Socket 系统"
 `start_connect` 把 `Request::Connect` 交给所属分片。握手挂起时保存令牌，`drive` 收集完成，`connect_status` 领取结果。进程仅通过 epoll 等待时也能释放协议核里的请求槽。最后关闭套接字时会撤回尚未完成的连接或丢弃已完成的结果。
 
 `Inet` 通过 `Stack::try_submit` 尝试接受连接，通过 `try_send` 和 `try_recv` 尝试收发。暂不可用时调用方保留操作和缓冲区。阻塞调用与 Future 通过 `poll_socket_io` 在登记之后重新检查，io_uring 则由环保存仍需推进的操作。
+
+ArceOS 的 POSIX 与原生 Rust 调用共用 `ax_net_runtime::blocking`。同步调用沿用同一个 Future 完成登记和重试，超时覆盖整个等待过程。`MSG_DONTWAIT` 只改变这一次操作，`MSG_PEEK` 允许查看数据报后再接收它。Starry 仍可为同一个就绪协议选择可中断的等待方式。
 
 读端关闭与连接终止有独立的就绪位。调用 `shutdown(SHUT_RD)` 或按序收到 TCP FIN 后，`Ready::read_closed` 使等待者收到 `EPOLLRDHUP` 和可读通知。读写两个方向都已关闭或传输终止时，`Ready::closed` 才触发 `EPOLLHUP`。发送缓冲区暂时满了只影响可写性。写端关闭后，写操作可以立即返回错误，因此仍报告可写。对应的 Linux 实现在 [tcp_poll](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp.c#L581) 和 [datagram_poll](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/datagram.c#L957)。可在已有的 LTP 批次中单独运行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/epoll_wait05` 验证本地关闭读端的行为。
 

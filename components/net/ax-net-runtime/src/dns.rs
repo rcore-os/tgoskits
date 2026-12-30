@@ -30,7 +30,7 @@ pub fn dns_query_timeout(name: &str, timeout: Duration) -> NetResult<Vec<IpAddr>
     for (i, server) in servers.into_iter().enumerate() {
         let id = ax_time::monotonic_time_nanos() as u16;
         let query = Query::new(name, id, false).map_err(|_| NetError::InvalidInput)?;
-        let socket = UdpSocket::new();
+        let socket = UdpSocket::new(crate::IpVersion::Ipv4);
         if let Err(e) = socket.start_connect(SocketAddrEx::Ip(SocketAddr::new(server.into(), 53))) {
             error = e;
             continue;

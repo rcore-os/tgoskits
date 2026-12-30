@@ -71,10 +71,10 @@ pub fn sys_socket(
 
     let network = crate::namespace::NetNamespaceView::current();
     let unix_credentials = Socket::current_unix_credentials();
-    let ip_domain = if domain == AF_INET || domain == AF_INET6 {
-        domain
+    let (ip_domain, version) = if domain == AF_INET6 {
+        (AF_INET6, IpVersion::Ipv6)
     } else {
-        AF_INET
+        (AF_INET, IpVersion::Ipv4)
     };
 
     let socket = match (domain, ty) {
@@ -82,9 +82,7 @@ pub fn sys_socket(
             if proto != 0 && proto != IPPROTO_TCP as _ {
                 return Err(StarryError::from(Errno::EPROTONOSUPPORT));
             }
-            let socket = TcpSocket::new_in(network.runtime())?;
-            socket.set_ipv6(domain == AF_INET6);
-            socket.into()
+            TcpSocket::new_in(network.runtime(), version).into()
         }
         (AF_INET | AF_INET6, SOCK_DGRAM)
             if (domain == AF_INET && proto == IPPROTO_ICMP as u32)
@@ -96,20 +94,13 @@ pub fn sys_socket(
             if !contains(cred.egid) && !cred.groups.iter().copied().any(contains) {
                 return Err(Errno::EACCES.into());
             }
-            let version = if domain == AF_INET {
-                IpVersion::Ipv4
-            } else {
-                IpVersion::Ipv6
-            };
             SocketInner::Raw(Box::new(RawSocket::new_ping_in(network.runtime(), version)))
         }
         (AF_INET | AF_INET6, SOCK_DGRAM) => {
             if proto != 0 && proto != IPPROTO_UDP as _ {
                 return Err(StarryError::from(Errno::EPROTONOSUPPORT));
             }
-            let socket = UdpSocket::new_in(network.runtime());
-            socket.set_ipv6(domain == AF_INET6);
-            socket.into()
+            UdpSocket::new_in(network.runtime(), version).into()
         }
         (AF_UNIX, SOCK_STREAM) => UnixSocket::new(StreamTransport::new(unix_credentials)).into(),
         (AF_UNIX, SOCK_DGRAM) => UnixSocket::new(DgramTransport::new(unix_credentials)).into(),
@@ -140,11 +131,6 @@ pub fn sys_socket(
             if !current.as_thread().cred().has_cap_net_raw(&network.owner()) {
                 return Err(Errno::EPERM.into());
             }
-            let version = if domain == AF_INET {
-                IpVersion::Ipv4
-            } else {
-                IpVersion::Ipv6
-            };
             let protocol = match proto {
                 1 => IpProtocol::Icmp,
                 58 => IpProtocol::Icmpv6,

@@ -282,6 +282,7 @@ pub mod net {
 
     define_api_type! {
         @cfg "net";
+        pub type IpVersion;
         pub type AxTcpSocketHandle;
         pub type AxUdpSocketHandle;
     }
@@ -291,10 +292,8 @@ pub mod net {
 
         // TCP socket
 
-        /// Creates a new TCP socket.
-        ///
-        /// Returns an error if the TCP stream buffers cannot be allocated.
-        pub fn ax_tcp_socket() -> ApiResult<AxTcpSocketHandle>;
+        /// Creates an unbound TCP socket in the specified address family.
+        pub fn ax_tcp_socket(version: IpVersion) -> AxTcpSocketHandle;
         /// Returns the local address and port of the TCP socket.
         pub fn ax_tcp_socket_addr(socket: &AxTcpSocketHandle) -> ApiResult<SocketAddr>;
         /// Returns the remote address and port of the TCP socket.
@@ -326,8 +325,8 @@ pub mod net {
 
         // UDP socket
 
-        /// Creates a new UDP socket.
-        pub fn ax_udp_socket() -> AxUdpSocketHandle;
+        /// Creates an unbound UDP socket in the specified address family.
+        pub fn ax_udp_socket(version: IpVersion) -> AxUdpSocketHandle;
         /// Returns the local address and port of the UDP socket.
         pub fn ax_udp_socket_addr(socket: &AxUdpSocketHandle) -> ApiResult<SocketAddr>;
         /// Returns the remote address and port of the UDP socket.

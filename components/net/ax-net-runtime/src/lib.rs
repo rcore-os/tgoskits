@@ -5,6 +5,7 @@
 #[macro_use]
 extern crate log;
 extern crate alloc;
+pub mod blocking;
 mod config;
 mod consts;
 mod device;

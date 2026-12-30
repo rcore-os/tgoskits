@@ -3,7 +3,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU8,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::Ordering,
 };
 
 use ax_io::prelude::*;
@@ -31,6 +31,19 @@ pub type RawSocket = Inet<255>;
 pub enum IpVersion {
     Ipv4,
     Ipv6,
+}
+impl IpVersion {
+    fn is_ipv6(self) -> bool {
+        matches!(self, Self::Ipv6)
+    }
+}
+impl From<IpAddr> for IpVersion {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(_) => Self::Ipv4,
+            IpAddr::V6(_) => Self::Ipv6,
+        }
+    }
 }
 /// IP payload protocol.
 #[derive(Clone, Copy)]
@@ -109,7 +122,7 @@ pub struct Inet<const PROTO: u8> {
     // UDP writers take this before state or a shard. Last close discards any
     // unfinished datagram with the socket, without submitting a final write.
     cork: Mutex<Option<UdpCork>>,
-    v6: AtomicBool,
+    version: IpVersion,
     kind: Kind,
 }
 
@@ -123,28 +136,25 @@ impl TcpSocket {
         }
     }
 
-    /// Allocates a stream endpoint in the initial namespace.
-    pub fn new() -> NetResult<Self> {
-        Self::new_in(NetworkNamespace::root())
+    /// Creates a stream endpoint in the initial namespace.
+    pub fn new(version: IpVersion) -> Self {
+        Self::new_in(NetworkNamespace::root(), version)
     }
-    /// Allocates a stream endpoint in the selected namespace.
-    pub fn new_in(ns: Arc<NetworkNamespace>) -> NetResult<Self> {
-        Ok(Self::create(ns, Kind::Tcp, false))
+
+    /// The address family is fixed at creation, including for accepted children.
+    pub fn new_in(ns: Arc<NetworkNamespace>, version: IpVersion) -> Self {
+        Self::create(ns, Kind::Tcp, version)
     }
 }
 impl UdpSocket {
-    /// Allocates an unbound datagram endpoint.
-    pub fn new() -> Self {
-        Self::new_in(NetworkNamespace::root())
+    /// Creates a datagram endpoint in the initial namespace.
+    pub fn new(version: IpVersion) -> Self {
+        Self::new_in(NetworkNamespace::root(), version)
     }
-    /// Allocates a datagram endpoint in the selected namespace.
-    pub fn new_in(ns: Arc<NetworkNamespace>) -> Self {
-        Self::create(ns, Kind::Udp, false)
-    }
-}
-impl Default for UdpSocket {
-    fn default() -> Self {
-        Self::new()
+
+    /// Creates an unbound datagram endpoint in the selected namespace.
+    pub fn new_in(ns: Arc<NetworkNamespace>, version: IpVersion) -> Self {
+        Self::create(ns, Kind::Udp, version)
     }
 }
 impl RawSocket {
@@ -159,7 +169,7 @@ impl RawSocket {
             IpProtocol::Icmpv6 => 58,
             IpProtocol::Other(n) => n,
         };
-        Self::create(ns, Kind::Raw(proto), matches!(version, IpVersion::Ipv6))
+        Self::create(ns, Kind::Raw(proto), version)
     }
     /// Opens an ICMP datagram socket.
     pub fn new_ipv4_ping() -> Self {
@@ -171,10 +181,11 @@ impl RawSocket {
     }
     /// Opens a datagram ICMP echo endpoint with a transport-owned identifier.
     pub fn new_ping_in(ns: Arc<NetworkNamespace>, version: IpVersion) -> Self {
-        match version {
-            IpVersion::Ipv4 => Self::create(ns, Kind::Ping(1), false),
-            IpVersion::Ipv6 => Self::create(ns, Kind::Ping(58), true),
-        }
+        Self::create(
+            ns,
+            Kind::Ping(if version.is_ipv6() { 58 } else { 1 }),
+            version,
+        )
     }
 }
 impl From<Error> for NetError {
@@ -223,7 +234,7 @@ fn buffer(len: usize) -> NetResult<Vec<u8>> {
     Ok(v)
 }
 impl<const P: u8> Inet<P> {
-    fn create(ns: Arc<NetworkNamespace>, kind: Kind, v6: bool) -> Self {
+    fn create(ns: Arc<NetworkNamespace>, kind: Kind, version: IpVersion) -> Self {
         let (ty, proto) = match kind {
             Kind::Tcp => (1, 6),
             Kind::Udp => (2, 17),
@@ -236,21 +247,15 @@ impl<const P: u8> Inet<P> {
             state: Mutex::new_initialized(State::default()),
             reader: Mutex::new_initialized(()),
             cork: Mutex::new_initialized(None),
-            general: GeneralOptions::new(ty, if v6 { 10 } else { 2 }, proto),
+            general: GeneralOptions::new(ty, if version.is_ipv6() { 10 } else { 2 }, proto),
             kind,
-            v6: AtomicBool::new(v6),
-        }
-    }
-    /// Selects the address family before binding.
-    pub fn set_ipv6(&self, v6: bool) {
-        if self.state.lock().binding.is_none() {
-            self.v6.store(v6, Ordering::Release);
+            version,
         }
     }
     /// Sets IPV6_V6ONLY before bind.
     pub fn set_ipv6_only(&self, value: bool) -> NetResult {
         let mut state = self.state.lock();
-        if !self.v6.load(Ordering::Acquire) || state.binding.is_some() {
+        if !self.version.is_ipv6() || state.binding.is_some() {
             return Err(NetError::InvalidInput);
         }
         state.opts.v6_only = value;
@@ -274,7 +279,7 @@ impl<const P: u8> Inet<P> {
         Ok(())
     }
     fn wildcard(&self) -> SocketAddr {
-        let ip = if self.v6.load(Ordering::Acquire) {
+        let ip = if self.version.is_ipv6() {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         } else {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -296,7 +301,7 @@ impl<const P: u8> Inet<P> {
         if state.binding.is_some() {
             return Err(NetError::InvalidInput);
         }
-        if addr.is_ipv6() != self.v6.load(Ordering::Acquire) {
+        if addr.is_ipv6() != self.version.is_ipv6() {
             return Err(NetError::AddressFamilyUnsupported);
         }
         if !addr.ip().to_canonical().is_unspecified()
@@ -710,7 +715,7 @@ impl<const P: u8> Inet<P> {
         };
         let record = self.with(b, |stack, id| stack.pop_error(id))?;
         let present = |ip| match ip {
-            IpAddr::V4(v4) if self.v6.load(Ordering::Acquire) => IpAddr::V6(v4.to_ipv6_mapped()),
+            IpAddr::V4(v4) if self.version.is_ipv6() => IpAddr::V6(v4.to_ipv6_mapped()),
             other => other,
         };
         let bytes = record.payload.len().min(dst.remaining_mut());
@@ -927,12 +932,11 @@ impl<const P: u8> SocketOps for Inet<P> {
         if P != 6 {
             return Err(NetError::OperationNotSupported);
         }
-        let child = TcpSocket::new_in(self.ns.clone())?;
+        let child = TcpSocket::new_in(self.ns.clone(), self.version);
         let mut listener = self.state.lock();
         if listener.backlog.is_none() {
             return Err(NetError::InvalidInput);
         }
-        child.set_ipv6(self.v6.load(Ordering::Acquire));
         let mut accepted = None;
         for offset in 0..listener.replicas.len() {
             let index = (listener.cursor + offset) % listener.replicas.len();
@@ -1208,13 +1212,6 @@ impl<const P: u8> Configurable for Inet<P> {
         use GetSocketOption as O;
         let s = self.state.lock();
         match option {
-            O::SocketDomain(v) => {
-                **v = if self.v6.load(Ordering::Acquire) {
-                    10
-                } else {
-                    2
-                }
-            }
             O::Error(v) => {
                 let e = if let Some(b) = s.binding {
                     self.ns.shards[b.shard].lock().stack.take_error(b.id)?
@@ -1235,12 +1232,10 @@ impl<const P: u8> Configurable for Inet<P> {
             O::ReceiveBuffer(v) => **v = s.opts.recv_buf,
             O::Ttl(v) => **v = NonZeroU8::new(s.opts.ttl),
             O::RecvErr(v) => **v = s.opts.recv_errors,
-            O::RecvErrV6(v) if self.v6.load(Ordering::Acquire) => **v = s.opts.recv_errors_v6,
+            O::RecvErrV6(v) if self.version.is_ipv6() => **v = s.opts.recv_errors_v6,
             O::PathMtu(v) => **v = self.path_mtu(&s)?,
-            O::RecvIpv6PacketInfo(v) if self.v6.load(Ordering::Acquire) => {
-                **v = s.recv_ipv6_pktinfo
-            }
-            O::RecvIpv6HopLimit(v) if self.v6.load(Ordering::Acquire) => **v = s.recv_ipv6_hops,
+            O::RecvIpv6PacketInfo(v) if self.version.is_ipv6() => **v = s.recv_ipv6_pktinfo,
+            O::RecvIpv6HopLimit(v) if self.version.is_ipv6() => **v = s.recv_ipv6_hops,
             O::RecvTtl(v) => **v = s.ttl,
             O::ReceiveTimestamp(v) => **v = s.timestamp,
             O::NoDelay(v) if P == 6 => **v = s.opts.nodelay,
@@ -1281,10 +1276,10 @@ impl<const P: u8> Configurable for Inet<P> {
             }
             O::Ttl(v) => s.opts.ttl = v.map_or(DEFAULT_IP_TTL, NonZeroU8::get),
             O::RecvErr(v) => s.opts.recv_errors = *v,
-            O::RecvErrV6(v) if self.v6.load(Ordering::Acquire) => s.opts.recv_errors_v6 = *v,
-            O::RecvIpv6PacketInfo(v) if self.v6.load(Ordering::Acquire) => s.recv_ipv6_pktinfo = *v,
-            O::RecvIpv6HopLimit(v) if self.v6.load(Ordering::Acquire) => s.recv_ipv6_hops = *v,
-            O::Ipv6PacketInfo(pkt) if self.v6.load(Ordering::Acquire) => {
+            O::RecvErrV6(v) if self.version.is_ipv6() => s.opts.recv_errors_v6 = *v,
+            O::RecvIpv6PacketInfo(v) if self.version.is_ipv6() => s.recv_ipv6_pktinfo = *v,
+            O::RecvIpv6HopLimit(v) if self.version.is_ipv6() => s.recv_ipv6_hops = *v,
+            O::Ipv6PacketInfo(pkt) if self.version.is_ipv6() => {
                 if let (Some(bound), Some(id)) =
                     (self.general.device_binding().bound_if, pkt.interface)
                     && bound != id

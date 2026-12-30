@@ -1,6 +1,6 @@
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpStream, UdpSocket},
+    net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::fd::AsRawFd,
 };
 
@@ -16,6 +16,8 @@ const HOST_HTTP_BODY: &str = "ArceOS rust test suite host fixture\n";
 const HTTP_REQUEST: &str = "GET / HTTP/1.1\r\nHost: axbuild.local\r\nAccept: */*\r\n\r\n";
 
 pub fn run() -> crate::TestResult {
+    test_ipv6_tcp();
+    test_ipv6_udp();
     test_host_http_client();
     test_udp_round_trip();
     Ok(())
@@ -123,4 +125,82 @@ fn wait_udp_ready(socket: &UdpSocket, events: libc::c_short) {
         0,
         "UDP poll did not report the requested event"
     );
+}
+
+fn check_loopback(addr: SocketAddr) {
+    assert_eq!(addr.ip(), Ipv6Addr::LOCALHOST);
+    assert_ne!(addr.port(), 0);
+}
+
+fn test_ipv6_tcp() {
+    let listener = TcpListener::bind("[::1]:0").expect("bind IPv6 TCP listener");
+    let local = listener.local_addr().unwrap();
+    check_loopback(local);
+
+    // Request only the family. The kernel must return the full address length
+    // while leaving the rest of the caller's buffer untouched.
+    let mut addr = [0xa5_u8; size_of::<libc::sockaddr_in6>()];
+    let family = (libc::AF_INET6 as libc::sa_family_t).to_ne_bytes();
+    let mut len = family.len() as libc::socklen_t;
+    // SAFETY: addr has space for the entire address and len is writable.
+    let result =
+        unsafe { libc::getsockname(listener.as_raw_fd(), addr.as_mut_ptr().cast(), &mut len) };
+    assert_eq!(result, 0);
+    assert_eq!(len as usize, addr.len());
+    assert_eq!(addr[..family.len()], family);
+    assert!(addr[family.len()..].iter().all(|&byte| byte == 0xa5));
+
+    let mut client = TcpStream::connect_timeout(&local, std::time::Duration::from_secs(3))
+        .expect("connect IPv6 TCP");
+    let (mut server, peer) = listener.accept().expect("accept IPv6 TCP");
+    check_loopback(peer);
+    assert_eq!(client.local_addr().unwrap(), peer);
+    assert_eq!(client.peer_addr().unwrap(), local);
+    assert_eq!(server.local_addr().unwrap(), local);
+    assert_eq!(server.peer_addr().unwrap(), peer);
+    client.write_all(b"tcp6").unwrap();
+    let mut bytes = [0; 4];
+    server.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"tcp6");
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(server.read(&mut bytes).unwrap(), 0);
+    server.write_all(b"read").unwrap();
+    client.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"read");
+
+    // The native Rust client chooses its family before connect, without libc.
+    let mut native = ax_std::net::TcpStream::connect(local).expect("connect ax-std IPv6 TCP");
+    let (mut second, peer) = listener.accept().unwrap();
+    assert_eq!(native.local_addr().unwrap(), peer);
+    assert_eq!(native.peer_addr().unwrap(), local);
+    second.write_all(b"addr").unwrap();
+    ax_std::io::Read::read_exact(&mut native, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"addr");
+}
+
+fn test_ipv6_udp() {
+    let server = UdpSocket::bind("[::1]:0").expect("bind IPv6 UDP");
+    let local = server.local_addr().unwrap();
+    check_loopback(local);
+    let client =
+        ax_std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("bind ax-std IPv6 UDP");
+    let peer = client.local_addr().unwrap();
+    check_loopback(peer);
+    assert_ne!(local, peer);
+
+    let payload = b"udp6";
+    assert_eq!(client.send_to(payload, local).unwrap(), payload.len());
+    wait_udp_ready(&server, libc::POLLIN);
+    let mut bytes = [0; 16];
+    server.set_nonblocking(true).unwrap();
+    assert_eq!(server.peek_from(&mut bytes).unwrap(), (payload.len(), peer));
+    assert_eq!(&bytes[..payload.len()], payload);
+    bytes.fill(0);
+    let (len, source) = server.recv_from(&mut bytes).unwrap();
+    assert_eq!(source, peer);
+    assert_eq!(&bytes[..len], payload);
+    assert_eq!(server.send_to(b"reply", source).unwrap(), 5);
+    let (len, source) = client.recv_from(&mut bytes).unwrap();
+    assert_eq!(source, local);
+    assert_eq!(&bytes[..len], b"reply");
 }

@@ -2,7 +2,7 @@ extern crate alloc;
 
 use alloc::string::String;
 pub use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use core::{iter, option, slice};
+use core::{iter, slice};
 
 use crate::StdResult;
 
@@ -12,13 +12,9 @@ use crate::StdResult;
 /// This trait is used for generic address resolution when constructing network
 /// objects. By default it is implemented for the following types:
 ///
-///  * [`SocketAddr`]: [`to_socket_addrs`] is the identity function.
-///
-///  * [`SocketAddrV4`], <code>([IpAddr], [u16])</code>,
-///    <code>([Ipv4Addr], [u16])</code>:
-///    [`to_socket_addrs`] constructs a [`SocketAddr`] trivially.
-///
-///  * <code>(&[str], [u16])</code>: <code>&[str]</code> should be either a string representation
+///  * [`SocketAddr`], [`SocketAddrV4`], [`SocketAddrV6`] and pairs of an IP
+///    address and a port yield one address without name resolution.
+//////  * <code>(&[str], [u16])</code>: <code>&[str]</code> should be either a string representation
 ///    of an [`IpAddr`] address as expected by [`FromStr`] implementation or a host
 ///    name. [`u16`] is the port number.
 ///
@@ -36,39 +32,26 @@ pub trait ToSocketAddrs {
     fn to_socket_addrs(&self) -> StdResult<Self::Iter>;
 }
 
-impl ToSocketAddrs for SocketAddr {
-    type Iter = option::IntoIter<SocketAddr>;
+macro_rules! direct_addresses {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl ToSocketAddrs for $ty {
+            type Iter = iter::Once<SocketAddr>;
 
-    fn to_socket_addrs(&self) -> StdResult<option::IntoIter<SocketAddr>> {
-        Ok(Some(*self).into_iter())
-    }
+            fn to_socket_addrs(&self) -> StdResult<Self::Iter> {
+                Ok(iter::once(SocketAddr::from(*self)))
+            }
+        }
+    )+};
 }
 
-impl ToSocketAddrs for SocketAddrV4 {
-    type Iter = option::IntoIter<SocketAddr>;
-
-    fn to_socket_addrs(&self) -> StdResult<option::IntoIter<SocketAddr>> {
-        SocketAddr::V4(*self).to_socket_addrs()
-    }
-}
-
-impl ToSocketAddrs for (IpAddr, u16) {
-    type Iter = option::IntoIter<SocketAddr>;
-
-    fn to_socket_addrs(&self) -> StdResult<option::IntoIter<SocketAddr>> {
-        let (ip, port) = *self;
-        SocketAddr::new(ip, port).to_socket_addrs()
-    }
-}
-
-impl ToSocketAddrs for (Ipv4Addr, u16) {
-    type Iter = option::IntoIter<SocketAddr>;
-
-    fn to_socket_addrs(&self) -> StdResult<option::IntoIter<SocketAddr>> {
-        let (ip, port) = *self;
-        SocketAddrV4::new(ip, port).to_socket_addrs()
-    }
-}
+direct_addresses!(
+    SocketAddr,
+    SocketAddrV4,
+    SocketAddrV6,
+    (IpAddr, u16),
+    (Ipv4Addr, u16),
+    (Ipv6Addr, u16),
+);
 
 impl<'a> ToSocketAddrs for &'a [SocketAddr] {
     type Iter = iter::Cloned<slice::Iter<'a, SocketAddr>>;
@@ -89,6 +72,8 @@ impl<T: ToSocketAddrs + ?Sized> ToSocketAddrs for &T {
 #[cfg(not(feature = "dns"))]
 #[cfg_attr(doc, doc(cfg(feature = "net")))]
 mod no_dns {
+    use core::option;
+
     use super::*;
 
     impl ToSocketAddrs for (&str, u16) {
@@ -97,12 +82,9 @@ mod no_dns {
         fn to_socket_addrs(&self) -> StdResult<option::IntoIter<SocketAddr>> {
             let (host, port) = *self;
             Ok(host
-                .parse::<Ipv4Addr>()
+                .parse::<IpAddr>()
                 .ok()
-                .map(|addr| {
-                    let addr = SocketAddrV4::new(addr, port);
-                    SocketAddr::V4(addr)
-                })
+                .map(|ip| SocketAddr::new(ip, port))
                 .into_iter())
         }
     }
@@ -148,9 +130,8 @@ mod dns {
             let (host, port) = *self;
 
             // try to parse the host as a regular IP address first
-            if let Ok(addr) = host.parse::<Ipv4Addr>() {
-                let addr = SocketAddrV4::new(addr, port);
-                return Ok(vec![SocketAddr::V4(addr)].into_iter());
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return Ok(vec![SocketAddr::new(ip, port)].into_iter());
             }
 
             Ok(ax_api::net::ax_dns_query(host)?

@@ -25,7 +25,8 @@ pub unsafe extern "C" fn bind(
     socket_addr: *const ctypes::sockaddr,
     addrlen: ctypes::socklen_t,
 ) -> c_int {
-    e(sys_bind(socket_fd, socket_addr, addrlen))
+    // SAFETY: the C caller supplies a socket address of at least addrlen bytes.
+    e(unsafe { sys_bind(socket_fd, socket_addr, addrlen) })
 }
 
 /// Connects the socket to the address specified.
@@ -37,7 +38,8 @@ pub unsafe extern "C" fn connect(
     socket_addr: *const ctypes::sockaddr,
     addrlen: ctypes::socklen_t,
 ) -> c_int {
-    e(sys_connect(socket_fd, socket_addr, addrlen))
+    // SAFETY: the C caller supplies a socket address of at least addrlen bytes.
+    e(unsafe { sys_connect(socket_fd, socket_addr, addrlen) })
 }
 
 /// Send a message on a socket to the address specified.
@@ -53,9 +55,11 @@ pub unsafe extern "C" fn sendto(
     addrlen: ctypes::socklen_t,
 ) -> ctypes::ssize_t {
     if socket_addr.is_null() && addrlen == 0 {
-        return e(sys_send(socket_fd, buf_ptr, len, flag) as _) as _;
+        // SAFETY: the caller supplies a readable payload of len bytes.
+        return e(unsafe { sys_send(socket_fd, buf_ptr, len, flag) } as _) as _;
     }
-    e(sys_sendto(socket_fd, buf_ptr, len, flag, socket_addr, addrlen) as _) as _
+    // SAFETY: the caller supplies the readable payload and destination address.
+    e(unsafe { sys_sendto(socket_fd, buf_ptr, len, flag, socket_addr, addrlen) } as _) as _
 }
 
 /// Send a message on a socket to the address connected.
@@ -68,7 +72,8 @@ pub unsafe extern "C" fn send(
     len: ctypes::size_t,
     flag: c_int, // currently not used
 ) -> ctypes::ssize_t {
-    e(sys_send(socket_fd, buf_ptr, len, flag) as _) as _
+    // SAFETY: the caller supplies a readable payload of len bytes.
+    e(unsafe { sys_send(socket_fd, buf_ptr, len, flag) } as _) as _
 }
 
 /// Receive a message on a socket and get its source address.
@@ -84,7 +89,8 @@ pub unsafe extern "C" fn recvfrom(
     addrlen: *mut ctypes::socklen_t,
 ) -> ctypes::ssize_t {
     if socket_addr.is_null() {
-        return e(sys_recv(socket_fd, buf_ptr, len, flag) as _) as _;
+        // SAFETY: the caller supplies a writable output buffer of len bytes.
+        return e(unsafe { sys_recv(socket_fd, buf_ptr, len, flag) } as _) as _;
     }
     unsafe { e(sys_recvfrom(socket_fd, buf_ptr, len, flag, socket_addr, addrlen) as _) as _ }
 }
@@ -99,7 +105,8 @@ pub unsafe extern "C" fn recv(
     len: ctypes::size_t,
     flag: c_int, // currently not used
 ) -> ctypes::ssize_t {
-    e(sys_recv(socket_fd, buf_ptr, len, flag) as _) as _
+    // SAFETY: the caller supplies a writable output buffer of len bytes.
+    e(unsafe { sys_recv(socket_fd, buf_ptr, len, flag) } as _) as _
 }
 
 /// Listen for connections on a socket
