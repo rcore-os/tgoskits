@@ -87,6 +87,7 @@ linux = [
     "dep:lz4_flex",
     "dep:num_enum",
     "dep:ouroboros",
+    "dep:page-table-generic",
     "dep:rand",
     "dep:rbpf",
     "dep:rdif-block",
@@ -101,6 +102,7 @@ linux = [
     "dep:syscalls",
     "dep:uluru",
     "dep:x86",
+    "dep:x86_vlapic",
     "dep:xmas-elf",
     "dep:zerocopy",
     "dep:zeroize",
@@ -310,6 +312,9 @@ sha2 = { optional = true, workspace = true, features = ["force-soft"] }
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 num_enum = { optional = true, version = "0.7", default-features = false }
 x86 = { version = "0.52", optional = true }
+ax-cpu = { workspace = true, optional = true, features = ["virtualization"] }
+page-table-generic = { workspace = true, optional = true }
+x86_vlapic = { workspace = true, optional = true }
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
 riscv = { workspace = true, optional = true }
