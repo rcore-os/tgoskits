@@ -273,7 +273,7 @@ fn make_shared_pages(
             .into_boxed_slice(),
             NonZeroUsize::new(logical_len).ok_or("empty shared logical length")?,
             CpuMemoryType::WriteBack,
-            owner,
+            Arc::clone(&owner),
         )
     }
     .map_err(|_| "shared page fixture validation failed")?;

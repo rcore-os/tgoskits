@@ -1,10 +1,12 @@
 use alloc::{collections::BTreeMap, vec::Vec};
+#[cfg(not(target_arch = "aarch64"))]
+use core::sync::atomic::fence;
 use core::{
     alloc::Layout,
     hint::spin_loop,
     mem::ManuallyDrop,
     ptr::NonNull,
-    sync::atomic::{AtomicU64, Ordering, fence},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use rdif_iommu::{DmaDomainId, IommuError, IovaWindow, MapPermissions, StreamId};

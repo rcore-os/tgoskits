@@ -39,7 +39,7 @@ use axklib::{KlibError, dma::NonCacheableDmaOwner};
 use dma_api::{
     CpuMemoryType, DeviceDma, DmaAccessError, DmaAddr, DmaAllocHandle, DmaCoherency,
     DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaOp,
-    DmaPhysAddr, DmaSegment, SharedBinding, SharedPages,
+    DmaPhysAddr, DmaPhysRun, DmaSegment, SharedBinding, SharedPages,
 };
 use rdif_iommu::{IommuDomain, MapPermissions};
 
