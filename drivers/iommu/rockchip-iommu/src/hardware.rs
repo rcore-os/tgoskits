@@ -177,6 +177,11 @@ pub struct RockchipIommu {
 }
 
 impl RockchipIommu {
+    /// Last physical byte encodable by a v2 page table entry.
+    pub const fn physical_limit() -> u64 {
+        MAX_PHYS_END - 1
+    }
+
     /// Creates a disabled Rockchip IOMMU v2 controller and allocates its zeroed,
     /// cache-synced root directory table.
     ///

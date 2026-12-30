@@ -23,15 +23,17 @@
 //! retyping it.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::{alloc::Layout, num::NonZeroUsize};
 
 use ax_alloc::{OwnedPages, PageRequest, PageSegment, global_allocator};
-use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
+use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K};
 use ax_plat::mem::{DCacheOp, dcache_range};
 use ax_sync::RawSpinLock;
+use axklib::dma::DirectPagePlan;
 use dma_api::{
-    CpuAccessModel, CpuMemoryType, DeviceDma, DmaAccessError, DmaCoherency, DmaDirection,
-    DmaDomainId, DmaError, DmaMapping, DmaMappingBacking, DmaMemoryAccess, DmaPhysAddr, DmaSegment,
+    ByteRange, CpuAccessModel, CpuMemoryType, DeviceDma, DmaAccessError, DmaCoherency,
+    DmaDirection, DmaDomainId, DmaError, DmaMapping, DmaMappingBacking, DmaMemoryAccess,
+    DmaPhysAddr, DmaPhysRun, DmaSegment, SharedBinding, SharedPages,
 };
 
 use crate::{MmError, MmResult, NonCacheableAllocation};
@@ -109,6 +111,57 @@ pub struct SharedBuffer {
 }
 
 impl SharedBuffer {
+    /// Allocates zeroed storage that can be bound to `dma` without remapping it.
+    ///
+    /// Direct devices use the verified windows to plan physical page requests.
+    /// Translated devices allocate under their backend's physical encoding limit;
+    /// the backend still chooses and validates the device addresses at binding.
+    pub fn allocate_for_device(
+        dma: &DeviceDma,
+        size: NonZeroUsize,
+        memory_type: CpuMemoryType,
+    ) -> MmResult<Self> {
+        match dma.info().domain() {
+            DmaDomainId::Direct => {
+                let (windows, constraints) = dma
+                    .direct_placement(size)
+                    .map_err(|_| MmError::Unsupported)?;
+                let layout = Layout::from_size_align(size.get(), PAGE_SIZE_4K)
+                    .map_err(|_| MmError::InvalidInput("shared DMA allocation layout"))?;
+                let plan = DirectPagePlan::new(windows, constraints, layout)
+                    .map_err(|_| MmError::InvalidInput("shared DMA placement constraints"))?;
+                ax_alloc::allocate_from_candidates(
+                    || plan.page_requests(),
+                    |request| match Self::allocate(request, size, memory_type) {
+                        Ok(buffer) => Some(Ok(buffer)),
+                        Err(MmError::NoMemory) => None,
+                        Err(error) => Some(Err(error)),
+                    },
+                )
+                .unwrap_or(Err(MmError::NoMemory))
+            }
+            DmaDomainId::Translated(_) => {
+                let limit = dma.shared_phys_limit().ok_or(MmError::Unsupported)?;
+                let end = usize::try_from(limit)
+                    .ok()
+                    .and_then(|last| last.checked_add(1))
+                    .unwrap_or(usize::MAX);
+                let page_count = size
+                    .get()
+                    .checked_add(PAGE_SIZE_4K - 1)
+                    .and_then(|bytes| NonZeroUsize::new(bytes / PAGE_SIZE_4K))
+                    .ok_or(MmError::InvalidInput("shared DMA allocation size"))?;
+                let request = PageRequest::contiguous(page_count, ax_alloc::UsageKind::Dma).within(
+                    ax_memory_addr::PhysAddrRange::new(
+                        ax_memory_addr::PhysAddr::from_usize(0),
+                        ax_memory_addr::PhysAddr::from_usize(end),
+                    ),
+                );
+                Self::allocate(request, size, memory_type)
+            }
+        }
+    }
+
     /// Allocate fresh storage and zero the complete page range before publication.
     /// The requested memory type is binding, including when NC is unavailable.
     pub fn allocate(
@@ -443,46 +496,9 @@ impl SharedBuffer {
         }
     }
 
-    /// Creates one device view of the published bytes for `dma`.
-    ///
-    /// The attachment keeps this buffer alive, so every address it reports stays
-    /// valid while the device can still reach it. It exposes the logical length
-    /// only: the in-page tail beyond `len()` is owned storage but carries no
-    /// defined data, and the rounded padding of the allocation is never described
-    /// at all.
-    ///
-    /// Each device segment is translated from a real physical run through the
-    /// windows of `dma` itself. Addresses are neither assumed identical to the
-    /// physical ones nor diverted through a bounce buffer, so a device whose
-    /// binding cannot place these pages is refused instead of given a wrong
-    /// address. The direction fixes the permissions the consumer may request.
-    ///
-    /// The attachment reports the cache attributes this buffer really has.
-    /// Write-back bytes behind a non-coherent device change cache ownership at
-    /// every device request, so a platform whose cache-maintenance backend is
-    /// missing refuses the attachment instead of letting a stale line overwrite
-    /// what the device wrote. Non-cacheable bytes need no streaming maintenance:
-    /// they reach memory directly, so this owner skips it instead of maintaining
-    /// memory that owns no cache lines or standing in a cacheable alias for it.
-    ///
-    /// # Errors
-    ///
-    /// [`DmaAccessError::Dma`] reports a binding that cannot place the range, a
-    /// missing platform cache-maintenance backend for write-back bytes behind a
-    /// non-coherent device, or a failed descriptor allocation.
-    /// [`DmaAccessError::TooManySegments`] reports a scattered allocation that
-    /// exceeds the device limit, and [`DmaAccessError::LengthOverflow`] an
-    /// unrepresentable logical range.
-    pub fn attach(
-        self: &Arc<Self>,
-        dma: &DeviceDma,
-        direction: DmaDirection,
-    ) -> Result<DmaMapping, DmaAccessError> {
-        self.attach_with_owner(dma, direction, ())
-    }
-
     /// Attaches the buffer while retaining an exporter, quota, or retirement
-    /// guard in the same owner-bearing mapping.
+    /// guard in the same owner-bearing mapping. Device binding is performed by
+    /// `DeviceDma` from the real physical runs owned by this buffer.
     pub fn attach_with_owner<T: Send + Sync + 'static>(
         self: &Arc<Self>,
         dma: &DeviceDma,
@@ -490,35 +506,8 @@ impl SharedBuffer {
         exporter: T,
     ) -> Result<DmaMapping, DmaAccessError> {
         let backing = self.make_attachment(dma, direction, exporter)?;
-        // SAFETY: `make_attachment` translated every segment through `dma` and
-        // the provider reports that exact capability and retains this owner.
-        unsafe { DmaMapping::from_backing(dma, backing) }
-    }
-
-    /// Creates one device view of the published bytes for a translated `dma`
-    /// capability using segments already mapped in that capability's domain.
-    ///
-    /// # Safety
-    ///
-    /// `segments` must be the live, immutable device-visible mapping of this
-    /// buffer's logical pages in `dma`'s exact capability scope, covering
-    /// [`Self::len`] bytes with no holes, aliases, or bounce copies, and
-    /// carrying memory attributes compatible with [`Self::cpu_memory_type`]
-    /// (Normal non-cacheable for [`CpuMemoryType::NonCacheable`]). `exporter`
-    /// must retain the translation and backing until this mapping and every
-    /// access lease on it have dropped, and release them only after confirmed
-    /// device stop and IOTLB invalidation (quarantining on failure).
-    pub unsafe fn attach_translated_with_owner<T: Send + Sync + 'static>(
-        self: &Arc<Self>,
-        dma: &DeviceDma,
-        direction: DmaDirection,
-        segments: Box<[DmaSegment]>,
-        exporter: T,
-    ) -> Result<DmaMapping, DmaAccessError> {
-        let backing = self.make_translated_attachment(dma, direction, segments, exporter)?;
-        // SAFETY: the caller guarantees `segments` are the live translated
-        // mapping of this buffer in `dma`'s exact capability scope and that
-        // `exporter` retains both translation and backing until retirement.
+        // SAFETY: the provider retains the exact shared binding and owner
+        // produced by `dma`, and has not published a hardware access.
         unsafe { DmaMapping::from_backing(dma, backing) }
     }
 
@@ -528,7 +517,6 @@ impl SharedBuffer {
         direction: DmaDirection,
         exporter: T,
     ) -> Result<Box<dyn DmaMappingBacking>, DmaAccessError> {
-        let (_, constraints) = dma.direct_placement(self.len)?;
         if self.needs_maintenance()
             && dma.info().coherency() == DmaCoherency::NonCoherent
             && !ax_plat::mem::has_dma_cache_maintenance()
@@ -537,59 +525,51 @@ impl SharedBuffer {
                 "write-back DMA cache maintenance is unavailable",
             ));
         }
-        let segments = self.direct_segments(dma)?;
-        if let Some(max) = constraints.max_segments
-            && segments.len() > max.get()
-        {
-            return Err(DmaAccessError::TooManySegments {
-                actual: segments.len(),
-                max: max.get(),
-            });
-        }
-        let attachment: Box<dyn DmaMappingBacking> = Box::try_new(BufferAttachment {
-            owner: Arc::clone(self),
+        let owner = Arc::try_new(SharedOwner {
+            buffer: Arc::clone(self),
             _exporter: exporter,
+        })
+        .map_err(|_| DmaError::NoMemory)?;
+        let pages_owner: Arc<dyn Send + Sync> = owner.clone();
+        let pages = self.shared_pages(pages_owner)?;
+        let binding = dma.bind_shared(pages, direction)?;
+        let attachment: Box<dyn DmaMappingBacking> = Box::try_new(BufferAttachment {
+            owner,
             device: dma.clone(),
-            segments,
+            binding,
             direction,
         })
         .map_err(|_| DmaAccessError::from(DmaError::NoMemory))?;
         Ok(attachment)
     }
 
-    fn make_translated_attachment<T: Send + Sync + 'static>(
-        self: &Arc<Self>,
-        dma: &DeviceDma,
-        direction: DmaDirection,
-        segments: Box<[DmaSegment]>,
-        exporter: T,
-    ) -> Result<Box<dyn DmaMappingBacking>, DmaAccessError> {
-        let info = dma.info();
-        if !matches!(info.domain(), DmaDomainId::Translated(_)) {
-            return Err(DmaError::DomainMismatch {
-                requested: info.domain(),
-                backend: DmaDomainId::Direct,
-            }
-            .into());
+    fn shared_pages(&self, owner: Arc<dyn Send + Sync>) -> Result<SharedPages, DmaAccessError> {
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(self.segments().count())
+            .map_err(|_| DmaError::NoMemory)?;
+        for segment in self.segments() {
+            let bytes = segment
+                .page_count
+                .get()
+                .checked_mul(PAGE_SIZE_4K)
+                .ok_or(DmaAccessError::LengthOverflow)?;
+            let len = NonZeroUsize::new(bytes).ok_or(DmaAccessError::LengthOverflow)?;
+            runs.push(DmaPhysRun {
+                start: DmaPhysAddr::new(segment.physical_start.as_usize() as u64),
+                len,
+            });
         }
-        if self.needs_maintenance()
-            && info.coherency() == DmaCoherency::NonCoherent
-            && !ax_plat::mem::has_dma_cache_maintenance()
-        {
-            return Err(DmaAccessError::Unsupported(
-                "write-back DMA cache maintenance is unavailable",
-            ));
+        // SAFETY: this buffer owns every page in the ordered run list, has
+        // initialized the complete mapped ranges, and the owner retains both
+        // this buffer and its exporter for the binding's lifetime.
+        unsafe {
+            SharedPages::new(
+                runs.into_boxed_slice(),
+                self.len,
+                self.cpu_memory_type(),
+                owner,
+            )
         }
-        validate_translated_segments(&segments, self.len.get(), info.constraints().max_segments)?;
-        let attachment: Box<dyn DmaMappingBacking> = Box::try_new(BufferAttachment {
-            owner: Arc::clone(self),
-            _exporter: exporter,
-            device: dma.clone(),
-            segments,
-            direction,
-        })
-        .map_err(|_| DmaAccessError::from(DmaError::NoMemory))?;
-        Ok(attachment)
     }
 
     /// Whether a cache-ownership transition has to run over these bytes.
@@ -603,78 +583,11 @@ impl SharedBuffer {
         matches!(&self.backing, Backing::WriteBack(_))
     }
 
-    /// Translates the logical bytes into the device segments of `dma`.
-    ///
-    /// The walk stops once `len()` is covered, so the last run is trimmed to the
-    /// remaining bytes instead of exposing the whole allocator block.
-    fn direct_segments(&self, dma: &DeviceDma) -> Result<Box<[DmaSegment]>, DmaAccessError> {
-        // The descriptor table is exact: the vector keeps one entry per covered
-        // run, so it never grows behind the caller's back and the conversion to a
-        // box cannot ask for more memory.
-        let mut segments = Vec::new();
-        segments
-            .try_reserve_exact(self.covered_pages().count())
-            .map_err(|_| DmaAccessError::from(DmaError::NoMemory))?;
-        let mut covered = 0usize;
-        for (page, bytes) in self.covered_pages() {
-            let len = NonZeroUsize::new(bytes).ok_or(DmaAccessError::LengthOverflow)?;
-            let transfer = NonZeroU64::new(bytes as u64).ok_or(DmaAccessError::LengthOverflow)?;
-            // Only this capability's own verified windows may produce the device
-            // address of a physical run, and they also recheck the device mask,
-            // alignment, segment size and periodic boundary for it.
-            let addr = dma.translate_direct_range(
-                DmaPhysAddr::new(page.physical_start.as_usize() as u64),
-                transfer,
-            )?;
-            segments.push(DmaSegment::new(addr, len));
-            covered = covered
-                .checked_add(bytes)
-                .ok_or(DmaAccessError::LengthOverflow)?;
-        }
-        // A short walk would describe fewer bytes than `len()`, which the
-        // constructors already refused; keeping the check makes the descriptor
-        // table prove its own coverage.
-        if covered != self.len.get() {
-            return Err(DmaAccessError::LengthOverflow);
-        }
-        Ok(segments.into_boxed_slice())
-    }
-
     /// Iterates the page runs carrying the published bytes with the number of
     /// logical bytes each one contributes.
     fn covered_pages(&self) -> impl Iterator<Item = (PageSegment, usize)> + '_ {
         covered_runs(self.segments(), self.len.get())
     }
-}
-
-/// Validates pre-mapped translated segments against the buffer's logical byte
-/// length and optional device segment limit.
-fn validate_translated_segments(
-    segments: &[DmaSegment],
-    expected_len: usize,
-    max_segments: Option<NonZeroUsize>,
-) -> Result<(), DmaAccessError> {
-    if segments.is_empty() {
-        return Err(DmaError::ZeroSizedBuffer.into());
-    }
-    if let Some(max) = max_segments
-        && segments.len() > max.get()
-    {
-        return Err(DmaAccessError::TooManySegments {
-            actual: segments.len(),
-            max: max.get(),
-        });
-    }
-    let mut covered = 0usize;
-    for segment in segments {
-        covered = covered
-            .checked_add(segment.len.get())
-            .ok_or(DmaAccessError::LengthOverflow)?;
-    }
-    if covered != expected_len {
-        return Err(DmaAccessError::LengthOverflow);
-    }
-    Ok(())
 }
 
 /// Iterates the page runs carrying the published bytes with the number of logical
@@ -810,101 +723,111 @@ fn refusal_error(owner: NonCacheableAllocation, refusal: MmError) -> MmError {
     }
 }
 
-/// CPU cache synchronization phase for a shared DMA mapping.
+/// CPU cache ownership transition for shared DMA bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CpuSyncPhase {
-    /// Publish CPU writes before a device request.
-    Start,
-    /// Reclaim CPU visibility after the request completed.
-    End,
+pub enum CpuSync {
+    /// Publish CPU writes before the device reads or writes the range.
+    PublishCpuWrites,
+    /// Discard stale CPU lines after the device has completed its writes.
+    AcquireDeviceWrites,
+}
+
+/// Owns a shared buffer and the exporter whose lifetime backs its pages.
+///
+/// Drop our reference first. An exporter may need exclusive ownership of its
+/// own buffer reference in its finalizer to restore page attributes and quota.
+struct SharedOwner<T> {
+    buffer: Arc<SharedBuffer>,
+    _exporter: T,
 }
 
 /// One device view of a [`SharedBuffer`]'s logical bytes.
 ///
-/// It owns nothing of its own: the pages stay with the owner it retains, the
-/// capability keeps the translation valid, and the immutable descriptor list
-/// records what the device may reach.
+/// The binding owns the backend's address-release record. The shared owner
+/// retains the page allocation and exporter for as long as that record lives.
 struct BufferAttachment<T> {
-    // Field order matters. The last exporter may retire the shared buffer.
-    owner: Arc<SharedBuffer>,
-    _exporter: T,
+    // Drop the binding before its device capability and page/exporter owner.
+    binding: SharedBinding,
     device: DeviceDma,
-    segments: Box<[DmaSegment]>,
+    owner: Arc<SharedOwner<T>>,
     direction: DmaDirection,
 }
 
 impl SharedBuffer {
-    /// Synchronize persistent CPU mappings without borrowing their contents.
-    /// This is not a lock. The caller must order the handoff against device
-    /// completion and concurrent writers using the exporter's fence protocol.
-    /// CPU ownership transition for a persistent mapping.
+    /// Synchronizes one checked byte range with the CPU cache.
     ///
-    /// This is a cache phase, not an exclusive lock or completion fence. The
-    /// caller must validate the ABI direction and order it with the device
-    /// fence before invoking it.
-    pub fn sync_cpu_mapping(&self, phase: CpuSyncPhase, direction: DmaDirection) {
-        if !self.needs_maintenance() || !ax_plat::mem::has_dma_cache_maintenance() {
-            return;
+    /// The caller must order publication before device access and acquisition
+    /// after confirmed device completion. This method is not a fence and does
+    /// not stop a device. The shared access gate excludes conflicting gated
+    /// CPU/device users while the cache operation runs.
+    pub fn sync_range(&self, action: CpuSync, range: ByteRange) -> Result<(), DmaAccessError> {
+        let range = checked_buffer_range(range, self.len.get())?;
+        if range.is_empty() {
+            return Ok(());
         }
-        match (phase, direction) {
-            (CpuSyncPhase::Start, _) => self.maintain(DCacheOp::Clean),
-            (CpuSyncPhase::End, DmaDirection::ToDevice) => {}
-            (CpuSyncPhase::End, DmaDirection::FromDevice | DmaDirection::Bidirectional) => {
-                self.maintain(DCacheOp::Invalidate)
+        let _access = self.access.try_cpu_access()?;
+        if !self.needs_maintenance() {
+            return Ok(());
+        }
+        if !ax_plat::mem::has_dma_cache_maintenance() {
+            return Err(DmaAccessError::Unsupported(
+                "write-back DMA cache maintenance is unavailable",
+            ));
+        }
+        let op = match action {
+            CpuSync::PublishCpuWrites => DCacheOp::Clean,
+            CpuSync::AcquireDeviceWrites => DCacheOp::Invalidate,
+        };
+        self.maintain_range(op, range);
+        Ok(())
+    }
+
+    /// Maintains only the byte intersections of `range` with owned page runs.
+    fn maintain_range(&self, op: DCacheOp, range: ByteRange) {
+        let range_end = range.offset() + range.len();
+        let mut logical_start = 0usize;
+        for (page, bytes) in self.covered_pages() {
+            if let Some((offset, len)) =
+                range_intersection(logical_start, bytes, range.offset(), range_end)
+            {
+                let address = page
+                    .virtual_start
+                    .checked_add(offset - logical_start)
+                    .expect("validated shared page range");
+                dcache_range(op, address, len);
             }
+            logical_start += bytes;
         }
     }
 
-    /// Runs one real cache-ownership transition over the logical bytes.
-    ///
-    /// Every run is maintained through the owner's own kernel address. The run
-    /// carrying the last published byte is extended to the end of its page:
-    /// those bytes belong to this buffer as well, so a cache line shared with
-    /// the in-page tail is handled without reaching another object's memory, and
-    /// the padding of the allocation is never described by the coverage walk.
-    ///
-    /// A non-cacheable run is left alone: it owns no cache lines, so there is
-    /// nothing to clean or invalidate, and the DMA API derives that from the
-    /// reported attributes instead of calling these hooks.
+    /// Applies the full-range operation used by the DMA access pool.
     fn maintain(&self, op: DCacheOp) {
         if !self.needs_maintenance() {
             return;
         }
-        for (page, bytes) in self.covered_pages() {
-            let owned = page.page_count.get() * PAGE_SIZE_4K;
-            let maintained = bytes
-                .div_ceil(PAGE_SIZE_4K)
-                .saturating_mul(PAGE_SIZE_4K)
-                .min(owned);
-            dcache_range(
-                op,
-                VirtAddr::from_usize(page.virtual_start.as_usize()),
-                maintained,
-            );
-        }
+        let range = ByteRange::new(0, self.len.get(), self.len.get())
+            .expect("the buffer's logical range is valid");
+        self.maintain_range(op, range);
     }
 }
 
-// SAFETY: The attachment retains the sole storage owner, so all reported
-// segments keep describing the same real pages for its lifetime. Each one was
-// translated from a real physical run through this exact capability's verified
-// windows, in logical order, with no hole, alias or bounce copy, and the list is
-// immutable. The reported cache attributes are the owner's own: write-back frames
-// whose every CPU alias the constructor had to prove canonical, or a run whose
-// direct-map leaves were already converted, which is why a consumer may neither
-// retype it nor map it cacheable. The cache hooks run the platform's real
-// data-cache maintenance over full lines of pages this owner holds, are skipped
-// entirely for non-cacheable storage, and leave publication and completion
-// ordering to the caller; a barrier never stands in for maintenance and no second
-// alias is created to fake one. The gate is the single one the owner publishes,
-// and no Rust reference or slice over the bytes is created here.
+// SAFETY: The binding and shared owner retain the exact storage, exporter,
+// capability and backend release record for the mapping's lifetime. `bind_shared`
+// validates exact logical coverage and produces immutable segments either through
+// verified direct windows or the translated backend; neither path introduces a
+// hole, alias or bounce copy. The reported cache attributes are the owner's own:
+// write-back frames whose CPU aliases the constructor proved canonical, or a run
+// whose direct-map leaves were converted. Cache hooks maintain only bytes in this
+// owner, skip non-cacheable storage and leave publication/completion ordering to
+// the caller. The gate is the one shared by every attachment; no Rust reference
+// or slice over the shared bytes is created here.
 unsafe impl<T: Send + Sync + 'static> DmaMappingBacking for BufferAttachment<T> {
     fn device(&self) -> &DeviceDma {
         &self.device
     }
 
     fn cpu_memory_type(&self) -> CpuMemoryType {
-        self.owner.cpu_memory_type()
+        self.owner.buffer.cpu_memory_type()
     }
 
     fn access_model(&self) -> CpuAccessModel {
@@ -916,11 +839,11 @@ unsafe impl<T: Send + Sync + 'static> DmaMappingBacking for BufferAttachment<T> 
     }
 
     fn segments(&self) -> &[DmaSegment] {
-        &self.segments
+        self.binding.segments()
     }
 
     fn access_gate(&self) -> &Arc<DmaMemoryAccess> {
-        self.owner.access_gate()
+        self.owner.buffer.access_gate()
     }
 
     unsafe fn sync_for_device(&self, _direction: DmaDirection) {
@@ -941,7 +864,7 @@ unsafe impl<T: Send + Sync + 'static> DmaMappingBacking for BufferAttachment<T> 
         // protocol, so a CPU write racing the transfer is owned by neither side
         // and may be lost; the request this hook prepares is the only handover
         // boundary.
-        self.owner.maintain(DCacheOp::Clean);
+        self.owner.buffer.maintain(DCacheOp::Clean);
     }
 
     unsafe fn sync_for_cpu(&self, direction: DmaDirection) {
@@ -956,15 +879,31 @@ unsafe impl<T: Send + Sync + 'static> DmaMappingBacking for BufferAttachment<T> 
         // It must not clean: writing a stale line back would overwrite what the
         // device put there. The caller's completion evidence, not this hook,
         // proves the device stopped.
-        self.owner.maintain(DCacheOp::Invalidate);
+        self.owner.buffer.maintain(DCacheOp::Invalidate);
     }
+}
+
+fn range_intersection(
+    run_start: usize,
+    run_len: usize,
+    range_start: usize,
+    range_end: usize,
+) -> Option<(usize, usize)> {
+    let run_end = run_start.checked_add(run_len)?;
+    let start = run_start.max(range_start);
+    let end = run_end.min(range_end);
+    (start < end).then(|| (start, end - start))
+}
+
+fn checked_buffer_range(range: ByteRange, buffer_len: usize) -> Result<ByteRange, DmaAccessError> {
+    ByteRange::new(range.offset(), range.len(), buffer_len)
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
 
-    use ax_memory_addr::PhysAddr;
+    use ax_memory_addr::{PhysAddr, VirtAddr};
 
     use super::*;
 
@@ -1094,30 +1033,30 @@ mod tests {
     }
 
     #[test]
-    fn translated_segments_require_exact_coverage_and_limit() {
-        let iova = dma_api::DmaAddr::from;
-        let seg = |addr, len| DmaSegment::new(iova(addr), nz(len));
+    fn byte_ranges_intersect_only_the_requested_run_bytes() {
+        assert_eq!(
+            range_intersection(0x1000, 0x1000, 0x1800, 0x2800),
+            Some((0x1800, 0x800))
+        );
+        assert_eq!(
+            range_intersection(0x2000, 0x1000, 0x1800, 0x2800),
+            Some((0x2000, 0x800))
+        );
+        assert_eq!(range_intersection(0x3000, 0x1000, 0x1800, 0x2800), None);
+        assert_eq!(
+            range_intersection(usize::MAX, 1, usize::MAX, usize::MAX),
+            None
+        );
+    }
 
+    #[test]
+    fn byte_ranges_are_rechecked_against_the_backing_length() {
+        let range = ByteRange::new(7, 2, 12).expect("range fits its original limit");
         assert!(matches!(
-            validate_translated_segments(&[], 0x2000, None),
-            Err(DmaAccessError::Dma(DmaError::ZeroSizedBuffer))
+            checked_buffer_range(range, 8),
+            Err(DmaAccessError::InvalidArgument(_))
         ));
-        assert!(matches!(
-            validate_translated_segments(
-                &[seg(0x1000, 0x1000), seg(0x3000, 0x1000)],
-                0x2000,
-                Some(nz(1)),
-            ),
-            Err(DmaAccessError::TooManySegments { actual: 2, max: 1 })
-        ));
-        assert!(matches!(
-            validate_translated_segments(&[seg(0x1000, 0x1000)], 0x2000, None),
-            Err(DmaAccessError::LengthOverflow)
-        ));
-        assert!(matches!(
-            validate_translated_segments(&[seg(0x1000, usize::MAX), seg(0x2000, 1)], 0x2000, None),
-            Err(DmaAccessError::LengthOverflow)
-        ));
-        assert!(validate_translated_segments(&[seg(0x1000, 0x2000)], 0x2000, Some(nz(1))).is_ok());
+        let empty = ByteRange::new(8, 0, 12).expect("empty range fits its original limit");
+        assert_eq!(checked_buffer_range(empty, 8).unwrap().offset(), 8);
     }
 }

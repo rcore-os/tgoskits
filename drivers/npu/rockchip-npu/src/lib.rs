@@ -4,8 +4,7 @@
 //! higher-level driver components can avoid hard-coded offsets and rely on type
 //! safe accessors instead.
 //!
-//! This implementation provides a minimal device layer with OSAL abstractions
-//! for platform-independent hardware operations.
+//! DMA address binding, buffer ownership, and scheduling belong to the caller.
 
 #![no_std]
 
@@ -13,34 +12,25 @@ extern crate alloc;
 #[macro_use]
 extern crate log;
 
-use alloc::sync::Arc;
-use core::{
-    ops::{Deref, DerefMut},
-    ptr::NonNull,
-};
+use alloc::vec::Vec;
+use core::ptr::NonNull;
 
 mod config;
 /// Platform register constants and interrupt descriptors for Rockchip NPUs.
 pub mod data;
 mod err;
-mod gem;
 mod job;
-mod osal;
 pub mod registers;
+mod submission;
 mod task;
 
-use alloc::vec::Vec;
-
 pub use config::*;
-use dma_api::DeviceDma;
 pub use err::*;
-pub use gem::*;
 pub use job::*;
-pub use osal::*;
 use rdif_base::DriverGeneric;
 pub use task::*;
 use tock_registers::interfaces::*;
-/// Userspace ioctl ABI request types and validated submission entry points.
+/// Userspace ioctl ABI request types.
 pub mod ioctrl;
 
 use crate::{data::RknpuData, registers::RknpuCore};
@@ -48,10 +38,6 @@ use crate::{data::RknpuData, registers::RknpuCore};
 const VERSION_MAJOR: u32 = 0;
 const VERSION_MINOR: u32 = 9;
 const VERSION_PATCH: u32 = 8;
-
-const fn version(major: u32, minor: u32, patch: u32) -> u32 {
-    major * 10000 + minor * 100 + patch
-}
 
 /// Action flags for RKNPU operations
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +79,7 @@ pub enum RknpuAction {
     GetWtRdAmount       = 16,
     /// Read total read/write traffic; currently returns 0 when unsupported.
     GetTotalRwAmount    = 17,
-    /// Return 1 when IOMMU-backed submissions are enabled, otherwise 0.
+    /// Query the platform adapter's bound DMA route.
     GetIommuEn          = 18,
     /// Request a process nice-value change; not applicable here and returns 0.
     SetProcNice         = 19,
@@ -113,17 +99,13 @@ pub enum RknpuAction {
 
 /// Top-level Rockchip NPU driver state.
 ///
-/// The device owns the mapped core register windows, per-SoC capability data,
-/// DMA capability, and the shared GEM buffer pool.
+/// Tracks the mapped register windows, per-SoC capabilities, and published
+/// hardware chunks whose completion has not been observed.
 pub struct Rknpu {
     base: Vec<RknpuCore>,
-    unfinished: Option<ioctrl::UnfinishedSubmission>,
-    #[allow(dead_code)]
-    config: RknpuConfig,
+    unfinished: Option<submission::UnfinishedSubmission>,
     data: RknpuData,
-    dma: DeviceDma,
-    pub(crate) gem: GemPool,
-    pub(crate) auto_core_cursor: usize,
+    auto_core_cursor: usize,
 }
 
 impl Rknpu {
@@ -134,19 +116,14 @@ impl Rknpu {
     /// Each base must denote a distinct, powered, aligned register window for
     /// the configured NPU. Keep it exclusively mapped for this device and its
     /// interrupt handlers until all accesses have stopped. No other publisher
-    /// may start commands or reset the cores during that time.
+    /// may start commands or reset the cores during that time. There must be
+    /// no outstanding work from a previous owner of the cores.
     ///
     /// # Errors
     ///
     /// Returns [`RknpuError::InvalidParameter`] when `base_addrs` is empty or
-    /// contains an unaligned register window. Both direct and translated DMA
-    /// domains are accepted; neither enables untrusted user submission because
-    /// a single device domain does not isolate processes.
-    pub unsafe fn new(
-        base_addrs: &[NonNull<u8>],
-        config: RknpuConfig,
-        dma: DeviceDma,
-    ) -> Result<Self, RknpuError> {
+    /// contains an unaligned register window.
+    pub unsafe fn new(base_addrs: &[NonNull<u8>], config: RknpuConfig) -> Result<Self, RknpuError> {
         if base_addrs.is_empty()
             || base_addrs
                 .iter()
@@ -165,112 +142,8 @@ impl Rknpu {
                 .map(|&addr| unsafe { RknpuCore::new(addr) })
                 .collect(),
             data,
-            config,
-            dma: dma.clone(),
-            gem: GemPool::new(dma),
             auto_core_cursor: 0,
         })
-    }
-
-    /// Returns the DMA capability used by this device and its GEM pool.
-    pub fn dma(&self) -> &DeviceDma {
-        &self.dma
-    }
-
-    /// Synchronizes a GEM buffer range for CPU or device access.
-    ///
-    /// Delegates to [`GemPool::sync`] using the address, offset, size, and
-    /// direction flags in `args`.
-    pub fn mem_sync(&mut self, args: &mut ioctrl::RknpuMemSync) -> Result<(), RknpuError> {
-        self.reap_submission()?;
-        self.gem.sync(args)
-    }
-
-    /// Imports a GEM buffer after confirming no unretired submission remains.
-    pub fn import_gem<M: 'static>(
-        &mut self,
-        owner: Arc<dyn GemImport<M>>,
-        mapper: Option<&M>,
-    ) -> Result<(u32, GemBufferInfo), RknpuError> {
-        self.reap_submission()?;
-        self.gem.import(owner, mapper)
-    }
-
-    /// Destroys a GEM handle after confirming no unretired submission remains.
-    ///
-    /// Returns the final shared mapping when this call removed the last handle
-    /// so platform glue may drop/unmap it outside the device lock.
-    pub fn destroy_gem(&mut self, handle: u32) -> Result<Option<Arc<dyn GemMapped>>, RknpuError> {
-        self.reap_submission()?;
-        Ok(self.gem.destroy_taking_mapping(handle))
-    }
-
-    /// Initializes per-open device state; currently a no-op returning `Ok(())`.
-    pub fn open(&mut self) -> Result<(), RknpuError> {
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn dma_bit_mask(&self) -> u64 {
-        self.data.dma_mask
-    }
-
-    /// Returns the combined hardware version read from core 0's PC registers.
-    pub fn get_hw_version(&self) -> u32 {
-        self.base[0].version()
-    }
-
-    /// Clears top-level and optional per-core read/write amount counters.
-    ///
-    /// Returns `Ok(())` without hardware writes when the SoC does not provide
-    /// a top-level amount block.
-    pub fn clear_rw_amount(&mut self) -> Result<(), RknpuError> {
-        let Some(amount_top) = self.data.amount_top else {
-            warn!("RKNPU does not support read/write amount statistics");
-            return Ok(());
-        };
-
-        if self.data.pc_dma_ctrl > 0 {
-            let pc_data_addr = self.base[0].pc().base_address.get();
-            unsafe {
-                self.base[0]
-                    .offset_ptr::<u32>(pc_data_addr as usize)
-                    .write_volatile(1);
-                self.base[0]
-                    .offset_ptr::<u32>(amount_top.offset_clr_all as usize)
-                    .write_volatile(0x80000101);
-                self.base[0]
-                    .offset_ptr::<u32>(amount_top.offset_clr_all as usize)
-                    .write_volatile(0x00000101);
-                if let Some(amount_core) = self.data.amount_core {
-                    self.base[0]
-                        .offset_ptr::<u32>(amount_core.offset_clr_all as usize)
-                        .write_volatile(0x80000101);
-                    self.base[0]
-                        .offset_ptr::<u32>(amount_core.offset_clr_all as usize)
-                        .write_volatile(0x00000101);
-                }
-            };
-        } else {
-            unsafe {
-                self.base[0]
-                    .offset_ptr::<u32>(amount_top.offset_clr_all as usize)
-                    .write_volatile(0x80000101);
-                self.base[0]
-                    .offset_ptr::<u32>(amount_top.offset_clr_all as usize)
-                    .write_volatile(0x00000101);
-                if let Some(amount_core) = self.data.amount_core {
-                    self.base[0]
-                        .offset_ptr::<u32>(amount_core.offset_clr_all as usize)
-                        .write_volatile(0x80000101);
-                    self.base[0]
-                        .offset_ptr::<u32>(amount_core.offset_clr_all as usize)
-                        .write_volatile(0x00000101);
-                }
-            }
-        }
-
-        Ok(())
     }
 
     /// Execute an RKNPU action based on the provided action request
@@ -352,10 +225,7 @@ impl Rknpu {
                 warn!("Get rw_amount is not supported on this device!");
                 Ok(0)
             }
-            RknpuAction::GetIommuEn => {
-                // 获取IOMMU启用状态
-                Ok(if self.is_iommu_enabled() { 1 } else { 0 })
-            }
+            RknpuAction::GetIommuEn => Err(RknpuError::NotSupported),
             RknpuAction::SetProcNice => {
                 // 设置进程优先级 - 在内核空间不适用
                 log::warn!("SetProcNice operation not applicable in bare metal context");
@@ -389,72 +259,72 @@ impl Rknpu {
         }
     }
 
-    /// Returns whether the bound `DeviceDma` uses a translated IOMMU domain.
-    pub fn is_iommu_enabled(&self) -> bool {
-        matches!(
-            self.dma.info().domain(),
-            dma_api::DmaDomainId::Translated(_)
-        )
+    /// Returns the combined hardware version read from core 0's PC registers.
+    pub fn get_hw_version(&self) -> u32 {
+        self.base[0].version()
     }
 
-    /// Returns whether untrusted user-controlled task submission is supported.
+    /// Clears top-level and optional per-core read/write amount counters.
     ///
-    /// A single shared device domain does not isolate processes or confine
-    /// raw command streams to the submitting open file's handles, so callers
-    /// must continue enforcing `CAP_SYS_RAWIO` and submitting through
-    /// [`Self::submit_rawio`].
-    pub fn user_submit_supported(&self) -> bool {
-        false
-    }
+    /// Returns `Ok(())` without hardware writes when the SoC does not provide
+    /// a top-level amount block.
+    pub fn clear_rw_amount(&mut self) -> Result<(), RknpuError> {
+        let Some(amount_top) = self.data.amount_top else {
+            warn!("RKNPU does not support read/write amount statistics");
+            return Ok(());
+        };
 
-    /// Compatibility no-op. Only the domain bound at probe controls translation.
-    pub fn set_iommu_enabled(&mut self, _enabled: bool) {}
+        if self.data.pc_dma_ctrl > 0 {
+            let pc_data_addr = self.base[0].pc().base_address.get();
+            unsafe {
+                self.base[0]
+                    .offset_ptr::<u32>(pc_data_addr as usize)
+                    .write_volatile(1);
+                self.base[0]
+                    .offset_ptr::<u32>(amount_top.offset_clr_all as usize)
+                    .write_volatile(0x80000101);
+                self.base[0]
+                    .offset_ptr::<u32>(amount_top.offset_clr_all as usize)
+                    .write_volatile(0x00000101);
+                if let Some(amount_core) = self.data.amount_core {
+                    self.base[0]
+                        .offset_ptr::<u32>(amount_core.offset_clr_all as usize)
+                        .write_volatile(0x80000101);
+                    self.base[0]
+                        .offset_ptr::<u32>(amount_core.offset_clr_all as usize)
+                        .write_volatile(0x00000101);
+                }
+            };
+        } else {
+            unsafe {
+                self.base[0]
+                    .offset_ptr::<u32>(amount_top.offset_clr_all as usize)
+                    .write_volatile(0x80000101);
+                self.base[0]
+                    .offset_ptr::<u32>(amount_top.offset_clr_all as usize)
+                    .write_volatile(0x00000101);
+                if let Some(amount_core) = self.data.amount_core {
+                    self.base[0]
+                        .offset_ptr::<u32>(amount_core.offset_clr_all as usize)
+                        .write_volatile(0x80000101);
+                    self.base[0]
+                        .offset_ptr::<u32>(amount_core.offset_clr_all as usize)
+                        .write_volatile(0x00000101);
+                }
+            }
+        }
 
-    // pub fn commit_job(&mut self, job: &mut RknpuJob) -> Result<(), RknpuError> {
-    //     self.job_commit(job)
-    // }
-
-    // fn job_commit(&mut self, job: &mut RknpuJob) -> Result<(), RknpuError> {
-    //     const CORE0_1_MASK: u32 = RKNPU_CORE0_MASK | RKNPU_CORE1_MASK;
-    //     const CORE0_1_2_MASK: u32 = RKNPU_CORE0_MASK | RKNPU_CORE1_MASK | RKNPU_CORE2_MASK;
-
-    //     match job.args.core_mask {
-    //         RKNPU_CORE0_MASK => self.sub_core_submit(job, 0)?,
-    //         RKNPU_CORE1_MASK => self.sub_core_submit(job, 1)?,
-    //         RKNPU_CORE2_MASK => self.sub_core_submit(job, 2)?,
-    //         CORE0_1_MASK => {
-    //             self.sub_core_submit(job, 0)?;
-    //             self.sub_core_submit(job, 1)?;
-    //         }
-    //         CORE0_1_2_MASK => {
-    //             self.sub_core_submit(job, 0)?;
-    //             self.sub_core_submit(job, 1)?;
-    //             self.sub_core_submit(job, 2)?;
-    //         }
-    //         _ => {
-    //             error!("Invalid core mask: 0x{:x}", job.args.core_mask);
-    //         }
-    //     }
-
-    //     Ok(())
-    // }
-
-    /// Submits a prepared register-command job to core 0 in PC mode.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `job.tasks.len()` exceeds the platform `max_submit_number`.
-    pub fn submit(&mut self, job: &mut Submit) -> Result<(), RknpuError> {
-        self.reap_submission()?;
-        self.base[0].submit(&self.data, job)
+        Ok(())
     }
 
     /// Reads, clears, and normalizes core 0's pending PC interrupt status.
+    /// Do not use this while polling a raw submission's completion.
     pub fn handle_interrupt0(&mut self) -> u32 {
         self.base[0].handle_interrupt()
     }
 
     /// Creates an interrupt handler bound to mapped core `core_idx`.
+    /// Do not service it while the raw submission path owns PC completion.
     ///
     /// # Panics
     ///
@@ -464,10 +334,15 @@ impl Rknpu {
     }
 }
 
+const fn version(major: u32, minor: u32, patch: u32) -> u32 {
+    major * 10000 + minor * 100 + patch
+}
+
 /// Sendable interrupt-servicing handle for one mapped NPU core.
 ///
 /// The handle performs MMIO accesses without taking exclusive ownership of the
-/// core, so platform glue must serialize interrupt handling with submissions.
+/// core. Do not acknowledge the status of a raw polling submission with this
+/// handle, including after the submitter timed out.
 pub struct RknpuIrqHandler(RknpuCore);
 
 unsafe impl Send for RknpuIrqHandler {}
@@ -483,19 +358,5 @@ impl RknpuIrqHandler {
 impl DriverGeneric for Rknpu {
     fn name(&self) -> &str {
         "rockchip-npu"
-    }
-}
-
-impl Deref for Rknpu {
-    type Target = GemPool;
-
-    fn deref(&self) -> &Self::Target {
-        &self.gem
-    }
-}
-
-impl DerefMut for Rknpu {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.gem
     }
 }

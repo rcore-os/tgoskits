@@ -58,6 +58,10 @@ impl IommuDomain for AttachedDomain {
         Smmu::window()
     }
 
+    fn physical_limit(&self) -> Option<u64> {
+        Some(self.hardware.lock().physical_limit())
+    }
+
     fn map_pages(
         &self,
         iova: u64,

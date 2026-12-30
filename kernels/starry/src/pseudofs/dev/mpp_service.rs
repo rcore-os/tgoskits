@@ -9,21 +9,19 @@
 //!
 //! The wire ABI + register assembly live in `rockchip-jpeg`'s `mpp` module
 //! (host-tested); this node only does `copy_from_user`/`copy_to_user`, dma-buf-fd
-//! → physical-address resolution (via the /dev/dma_heap DmaBufFile), and the
+//! → device-address resolution (via the `/dev/dma_heap` DmaBufFile), and the
 //! hardware run.
 
 use alloc::sync::Arc;
-use core::{
-    ffi::c_int,
-    mem::{ManuallyDrop, size_of},
-};
+use core::{ffi::c_int, mem::size_of};
 
 use ax_driver::jpeg::{self, ResolvedDmaBuf, mpp, registers};
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
+use dma_api::{DeviceDma, DmaAccessPool, DmaDirection, DmaMapping, PublishedBatch};
 
 use crate::{
     device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
-    file::dmabuf::{DmaBufAccess, resolve_contiguous_dmabuf},
+    file::dmabuf::resolve_contiguous_dmabuf,
     mm::{UserConstPtr, UserPtr},
     sync::Mutex,
 };
@@ -34,6 +32,7 @@ pub const MPP_SERVICE_DEVICE_ID: DeviceId = DeviceId::new(0xF1, 0x10);
 /// Polled-completion ceiling. A small JPEG decodes in microseconds; this only
 /// bounds the failure case (board completion IRQs may not fire).
 const DECODE_TIMEOUT_NS: u64 = 100_000_000;
+const STOP_CONFIRM_ATTEMPTS: usize = 3;
 
 /// Register values and readback addresses belong to one open file.
 #[derive(Default)]
@@ -42,13 +41,18 @@ struct TaskState {
     read_dst: usize,
 }
 
-/// A close cannot prove DMA has stopped. All opens serialize access to
-/// the same engine and any one of them can finish a previous reset.
-type Pending = ManuallyDrop<(dma_api::DeviceDma, DmaBufAccess)>;
+/// One persistent access pool and its published batches belong to a verified
+/// JPEG device binding.
+struct DeviceEngine {
+    dma: DeviceDma,
+    pool: DmaAccessPool,
+    pending: Option<PublishedBatch>,
+    quarantined: bool,
+}
 
 #[derive(Default)]
 pub struct MppService {
-    engine: Arc<Mutex<Option<Pending>>>,
+    engine: Arc<Mutex<Option<DeviceEngine>>>,
 }
 
 impl DeviceDriver for MppService {
@@ -78,7 +82,7 @@ impl DeviceDriver for MppService {
 }
 
 struct MppFile {
-    engine: Arc<Mutex<Option<Pending>>>,
+    engine: Arc<Mutex<Option<DeviceEngine>>>,
     state: Mutex<TaskState>,
 }
 
@@ -124,21 +128,11 @@ fn read_request(current: &crate::task::UserTaskRef, uaddr: usize) -> VfsResult<m
         .map_err(|_| VfsError::InvalidData)
 }
 
-fn write_u32_to_user(
-    current: &crate::task::UserTaskRef,
-    uaddr: usize,
-    value: u32,
-) -> VfsResult<()> {
-    UserPtr::<u32>::from(uaddr)
-        .write(current, value)
-        .map_err(|_| VfsError::InvalidData)
-}
-
 fn handle_request(
     current: &crate::task::UserTaskRef,
     state: &mut TaskState,
     req: &mpp::MppRequest,
-    engine: &Mutex<Option<Pending>>,
+    engine: &Mutex<Option<DeviceEngine>>,
 ) -> VfsResult<()> {
     let data = req.data_ptr as usize;
     match req.cmd {
@@ -167,9 +161,8 @@ fn handle_request(
             if req.offset != 0 || req.size as usize != size_of::<[u32; registers::REG_COUNT]>() {
                 return Err(VfsError::InvalidInput);
             }
-            let n = registers::REG_COUNT;
             let words = UserConstPtr::<u32>::from(data)
-                .read_slice(current, n)
+                .read_slice(current, registers::REG_COUNT)
                 .map_err(|_| VfsError::InvalidData)?;
             state.session.set_reg_write(&words);
         }
@@ -205,45 +198,131 @@ fn handle_request(
     Ok(())
 }
 
+fn write_u32_to_user(
+    current: &crate::task::UserTaskRef,
+    uaddr: usize,
+    value: u32,
+) -> VfsResult<()> {
+    UserPtr::<u32>::from(uaddr)
+        .write(current, value)
+        .map_err(|_| VfsError::InvalidData)
+}
+
 fn run_decode(
     current: &crate::task::UserTaskRef,
     state: &mut TaskState,
-    engine: &Mutex<Option<Pending>>,
+    engine: &Mutex<Option<DeviceEngine>>,
 ) -> VfsResult<()> {
-    let mut running = engine.lock();
-    if let Some(pending) = running.as_ref() {
-        jpeg::confirm_stop(&pending.0, DECODE_TIMEOUT_NS).map_err(map_jpeg_err)?;
-        if let Some(retired) = running.take() {
-            drop(ManuallyDrop::into_inner(retired));
-        }
-    }
     let dma = jpeg::dma().map_err(map_jpeg_err)?;
-    let mut access = DmaBufAccess::new(&dma, registers::ADDR_REG_INDICES.len())?;
-    // Resolve a snapshot. A rejected submission must never turn device
-    // addresses into file descriptors on a subsequent retry.
+    let mut engine = engine.lock();
+    if engine.is_none() {
+        let capacity = core::num::NonZeroUsize::new(registers::ADDR_REG_INDICES.len())
+            .ok_or(VfsError::InvalidInput)?;
+        let pool = DmaAccessPool::new(dma.clone(), capacity).map_err(|_| VfsError::NoMemory)?;
+        *engine = Some(DeviceEngine {
+            dma: dma.clone(),
+            pool,
+            pending: None,
+            quarantined: false,
+        });
+    }
+    let running = engine.as_mut().ok_or(VfsError::InvalidData)?;
+    if !running.dma.same_scope(&dma) || running.quarantined {
+        return Err(VfsError::ResourceBusy);
+    }
+
+    // Resolve each unique fd once. The dma-buf file caches a persistent mapping
+    // per backing, while the batch owns this command's temporary access leases.
     let mut command = state.session.clone();
+    let mut fd_mappings = alloc::vec::Vec::new();
+    fd_mappings
+        .try_reserve_exact(registers::ADDR_REG_INDICES.len())
+        .map_err(|_| VfsError::NoMemory)?;
+    for &index in registers::ADDR_REG_INDICES {
+        let fd = command.regs()[index];
+        if fd == 0 {
+            continue;
+        }
+        let direction = if index == registers::REG_DEC_OUT_BASE {
+            DmaDirection::FromDevice
+        } else {
+            DmaDirection::ToDevice
+        };
+        if let Some((_, _, _, existing)) = fd_mappings.iter_mut().find(|(known, ..)| *known == fd) {
+            if *existing != direction {
+                *existing = DmaDirection::Bidirectional;
+            }
+            continue;
+        }
+        let file =
+            resolve_contiguous_dmabuf(c_int::try_from(fd).map_err(|_| VfsError::InvalidInput)?)
+                .ok_or(VfsError::InvalidInput)?;
+        let mapping = file.jpeg_mapping(&running.dma).map_err(map_dma_err)?;
+        fd_mappings.push((fd, mapping, file.size(), direction));
+    }
+
+    let mut requests = alloc::vec::Vec::new();
+    requests
+        .try_reserve_exact(registers::ADDR_REG_INDICES.len())
+        .map_err(|_| VfsError::NoMemory)?;
+    for (_, mapping, _, direction) in &fd_mappings {
+        requests.push((mapping, *direction));
+    }
+
+    let prepared = if requests.is_empty() {
+        None
+    } else {
+        Some(running.pool.prepare_batch(&requests).map_err(map_dma_err)?)
+    };
+    drop(requests);
     command
         .resolve_addresses(|fd| {
-            let file = resolve_contiguous_dmabuf(c_int::try_from(fd).ok()?)?;
-            let address = u32::try_from(access.attach(&file).ok()?).ok()?;
+            let (index, (_, _, size, _)) = fd_mappings
+                .iter()
+                .enumerate()
+                .find(|(_, (known, ..))| *known == fd)?;
+            let [segment] = prepared.as_ref()?.segments(index).ok()? else {
+                return None;
+            };
+            if segment.len.get() != *size {
+                return None;
+            }
+            let address = u32::try_from(segment.addr.as_u64()).ok()?;
             Some(ResolvedDmaBuf {
                 address,
-                size: file.size(),
+                size: *size,
             })
         })
         .map_err(|error| {
             log::debug!("mpp: JPEG submission rejected: {error}");
             VfsError::InvalidInput
         })?;
+    running.pending = prepared.map(|prepared| prepared.publish());
     let mut readback = [0u32; registers::REG_COUNT];
-    let result = jpeg::run_raw(&dma, command.regs(), &mut readback, DECODE_TIMEOUT_NS);
+    let result = jpeg::run_raw(
+        &running.dma,
+        command.regs(),
+        &mut readback,
+        DECODE_TIMEOUT_NS,
+    );
     if matches!(result, Err(jpeg::Error::StopUnconfirmed)) {
-        // Keep the access gates and pages pinned while stop is uncertain.
-        *running = Some(ManuallyDrop::new((dma, access)));
+        let stopped = confirm_stop_after_timeout(running);
+        if stopped {
+            if let Err(error) = retire_pending(running) {
+                log::error!("mpp: JPEG access retirement failed after confirmed stop: {error:?}");
+            }
+        } else {
+            running.pool.quarantine();
+            running.quarantined = true;
+            log::error!(
+                "mpp: JPEG device quarantined after stop confirmation failed; any published DMA \
+                 leases remain retained"
+            );
+        }
         return Err(VfsError::TimedOut);
     }
-    drop(running);
-    drop(access);
+    retire_pending(running)?;
+    drop(engine);
     result.map_err(map_jpeg_err)?;
 
     // Copy the requested register window back to the SET_REG_READ destination.
@@ -265,4 +344,43 @@ fn map_jpeg_err(err: jpeg::Error) -> VfsError {
         jpeg::Error::Timeout | jpeg::Error::StopUnconfirmed => VfsError::TimedOut,
         _ => VfsError::InvalidData,
     }
+}
+
+fn map_dma_err(error: dma_api::DmaAccessError) -> VfsError {
+    match error {
+        dma_api::DmaAccessError::Busy | dma_api::DmaAccessError::Full => VfsError::ResourceBusy,
+        dma_api::DmaAccessError::Dma(dma_api::DmaError::NoMemory) => VfsError::NoMemory,
+        _ => VfsError::InvalidInput,
+    }
+}
+
+fn confirm_stop_after_timeout(engine: &DeviceEngine) -> bool {
+    for attempt in 1..=STOP_CONFIRM_ATTEMPTS {
+        match jpeg::confirm_stop(&engine.dma, DECODE_TIMEOUT_NS) {
+            Ok(()) => return true,
+            Err(error) => {
+                log::warn!(
+                    "mpp: JPEG stop confirmation attempt {attempt}/{STOP_CONFIRM_ATTEMPTS} \
+                     failed: {error:?}"
+                );
+            }
+        }
+    }
+    false
+}
+
+fn retire_pending(engine: &mut DeviceEngine) -> VfsResult<()> {
+    let Some(batch) = engine.pending.take() else {
+        return Ok(());
+    };
+    // SAFETY: run_raw returns without StopUnconfirmed only after a terminal
+    // result or confirmed recovery reset, or before hardware submission. The
+    // timeout path calls this only after confirm_stop returns successfully.
+    if let Err(error) = unsafe { engine.pool.retire_batch_after_stop(batch) } {
+        engine.pool.quarantine();
+        engine.quarantined = true;
+        log::error!("mpp: JPEG DMA batch retirement failed: {error}");
+        return Err(map_dma_err(error));
+    }
+    Ok(())
 }

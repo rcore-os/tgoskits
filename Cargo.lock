@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "arm-smmu-v3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rdif-iommu",
 ]
@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "ax-driver"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "ahci-driver",
  "aic8800",
@@ -1132,6 +1132,7 @@ dependencies = [
  "ax-lazyinit",
  "ax-memory-addr",
  "ax-sync",
+ "ax-task",
  "ax-virtio-queue",
  "axklib",
  "bitflags 2.13.2",
@@ -1357,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "ax-mm"
-version = "0.8.4"
+version = "0.9.0"
 dependencies = [
  "ax-alloc",
  "ax-cpu",
@@ -1369,6 +1370,7 @@ dependencies = [
  "ax-plat",
  "ax-runtime",
  "ax-sync",
+ "axklib",
  "dma-api",
  "log",
  "page-table-generic",
@@ -7529,7 +7531,7 @@ dependencies = [
 
 [[package]]
 name = "rdif-iommu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rdif-base",
 ]
@@ -7917,7 +7919,7 @@ dependencies = [
 
 [[package]]
 name = "rockchip-iommu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rdif-iommu",
 ]
@@ -7933,7 +7935,7 @@ dependencies = [
 
 [[package]]
 name = "rockchip-npu"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aarch64-cpu-ext",
  "bitflags 2.13.2",

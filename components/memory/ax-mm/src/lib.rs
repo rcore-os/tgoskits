@@ -12,6 +12,9 @@ extern crate ax_runtime as _;
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+mod test_support;
+
 /// Kernel translation operations of the linked architecture backend.
 pub use ax_plat::arch::paging::kernel_mmu as KernelMmu;
 
@@ -33,6 +36,7 @@ use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 use ax_plat::mem::{IomapAttrs, IomapDecision, IomapError, MemRegionFlags, phys_to_virt};
 use ax_sync::RawSpinLock;
+pub use dma_api::{ByteRange, CpuMemoryType, DeviceDma, DmaAccessError, DmaDirection, DmaMapping};
 
 #[cfg(feature = "copy")]
 pub use self::aspace::RootEntryShare;
@@ -51,7 +55,7 @@ pub use self::{
         NonCacheableAllocationProvider, NonCacheableMemoryCapability, allocate_non_cacheable,
         install_non_cacheable_allocation_provider,
     },
-    shared_buffer::{CpuSyncPhase, SharedBuffer},
+    shared_buffer::{CpuSync, SharedBuffer},
 };
 use crate::paging::{
     MapConfig, MappingFlags, PageTable, PageTableRef, PagingAllocator, PagingError,

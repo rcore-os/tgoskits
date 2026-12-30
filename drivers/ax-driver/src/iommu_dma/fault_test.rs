@@ -28,7 +28,10 @@ use core::{
 
 use ax_alloc::{AllocError, OwnedPages, PageRequest, Placement, UsageKind, global_allocator};
 use ax_memory_addr::{PhysAddr, PhysAddrRange, VirtAddr};
-use dma_api::{DmaCoherency, DmaConstraints, DmaDirection, DmaError, DmaOp};
+use dma_api::{
+    CpuMemoryType, DmaAccessError, DmaCoherency, DmaConstraints, DmaDirection, DmaError, DmaOp,
+    DmaPhysAddr, DmaPhysRun, SharedPages,
+};
 use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
 
 use super::{
@@ -45,6 +48,7 @@ pub fn verify_failure_paths() -> Result<(), &'static str> {
     verify_retained_pages_survive_backend_destruction()?;
     verify_coherency_requirement()?;
     verify_mapping_memory_types()?;
+    verify_shared_mapping_lifecycle()?;
     Ok(())
 }
 
@@ -90,6 +94,190 @@ fn place_one_page(placement: Placement) -> Result<OwnedPages, AllocError> {
             PageRequest::contiguous(NonZeroUsize::MIN, UsageKind::Global).within(range)
         }
     })
+}
+
+/// Proves shared mappings use minimum permissions and quarantine failed cleanup.
+fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
+    let domain = Arc::new(
+        FailingDomain::new(
+            9112,
+            IovaWindow {
+                start: 0x1000,
+                end: 0x3000,
+            },
+            true,
+        )
+        .with_physical_limit(0xFF_FFFF_FFFF),
+    );
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    if backend.shared_phys_limit() != Some(0xFF_FFFF_FFFF) {
+        return Err("shared physical limit did not retain its inclusive configured value");
+    }
+
+    let (physical, pages, _) = make_shared_pages(2, 2 * PAGE_SIZE)?;
+    if backend
+        .clone()
+        .map_shared(pages, DmaDirection::ToDevice, DmaConstraints::new(u64::MAX))
+        .is_ok()
+    {
+        return Err("a failed second shared page mapping was published");
+    }
+    if domain.mapped_pages.load(Ordering::SeqCst) != 0
+        || domain.unmap_calls.load(Ordering::SeqCst) != 1
+        || !page_free_at(physical)?
+    {
+        return Err("shared page mapping failure did not roll back and release its prefix");
+    }
+
+    let domain = Arc::new(
+        FailingDomain::new(
+            9114,
+            IovaWindow {
+                start: 0x1000,
+                end: 0x3000,
+            },
+            true,
+        )
+        .with_physical_limit(u64::MAX),
+    );
+    domain.fail_unmap.store(true, Ordering::SeqCst);
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    let (physical, pages, _) = make_shared_pages(2, 2 * PAGE_SIZE)?;
+    if !matches!(
+        backend
+            .clone()
+            .map_shared(pages, DmaDirection::ToDevice, DmaConstraints::new(u64::MAX)),
+        Err(DmaAccessError::Dma(DmaError::UnmapFailed))
+    ) {
+        return Err("shared partial-map rollback failure was not reported");
+    }
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1 || page_free_at(physical)? {
+        return Err("failed shared rollback did not quarantine its reachable pages");
+    }
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+    if !matches!(
+        unsafe { backend.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) },
+        Err(DmaError::NoIova)
+    ) {
+        return Err("failed shared rollback released its quarantined IOVA");
+    }
+
+    let domain = Arc::new(FailingDomain::new(
+        9113,
+        IovaWindow {
+            start: 0x1000,
+            end: 0x2000,
+        },
+        false,
+    ));
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    if backend.shared_phys_limit().is_some() {
+        return Err("generic translated IOMMU applied a platform-specific shared limit");
+    }
+    let (physical, pages, _) = make_shared_pages(1, PAGE_SIZE)?;
+    if backend
+        .clone()
+        .map_shared(pages, DmaDirection::ToDevice, DmaConstraints::new(u64::MAX))
+        .is_ok()
+        || !page_free_at(physical)?
+    {
+        return Err("a generic IOMMU published shared pages without a physical limit");
+    }
+    let domain =
+        Arc::new(FailingDomain::new(9115, domain.window(), false).with_physical_limit(u64::MAX));
+    let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+    let (physical, pages, owner) = make_shared_pages(1, PAGE_SIZE)?;
+    let binding = backend
+        .clone()
+        .map_shared(pages, DmaDirection::ToDevice, DmaConstraints::new(u64::MAX))
+        .map_err(|_| "one-page shared mapping failed")?;
+    if binding.segments().len() != 1
+        || binding.segments()[0].len.get() != PAGE_SIZE
+        || domain.first_permissions.load(Ordering::SeqCst) != MapPermissions::READ.bits()
+    {
+        return Err("shared read-only mapping did not publish one minimum-permission segment");
+    }
+    // SAFETY: the duplicate description names the same real page owner and
+    // carries the same canonical CPU memory attributes.
+    let duplicate = unsafe {
+        SharedPages::new(
+            alloc::vec![DmaPhysRun {
+                start: DmaPhysAddr::new(physical),
+                len: NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
+            }]
+            .into_boxed_slice(),
+            NonZeroUsize::new(PAGE_SIZE).expect("page size is nonzero"),
+            CpuMemoryType::WriteBack,
+            owner,
+        )
+    }
+    .map_err(|_| "duplicate shared-page fixture validation failed")?;
+    if !matches!(
+        backend.clone().map_shared(
+            duplicate,
+            DmaDirection::ToDevice,
+            DmaConstraints::new(u64::MAX)
+        ),
+        Err(DmaAccessError::Busy)
+    ) {
+        return Err("the same live shared backing received a duplicate translation");
+    }
+    domain.fail_unmap.store(true, Ordering::SeqCst);
+    drop(binding);
+    if domain.mapped_pages.load(Ordering::SeqCst) != 1 || page_free_at(physical)? {
+        return Err("failed shared invalidation released reachable pages");
+    }
+    let one_page =
+        Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).map_err(|_| "invalid one-page layout")?;
+    if !matches!(
+        unsafe { backend.try_alloc_contiguous(DmaConstraints::new(u64::MAX), one_page) },
+        Err(DmaError::NoIova)
+    ) {
+        return Err("failed shared invalidation released its quarantined IOVA");
+    }
+    Ok(())
+}
+
+/// Creates physically proven shared runs backed by real allocator-owned pages.
+fn make_shared_pages(
+    page_count: usize,
+    logical_len: usize,
+) -> Result<(u64, SharedPages, Arc<dyn Send + Sync>), &'static str> {
+    let count = NonZeroUsize::new(page_count).ok_or("empty shared page fixture")?;
+    let pages = global_allocator()
+        .allocate_pages(PageRequest::contiguous(count, UsageKind::Global))
+        .map_err(|_| "shared page fixture allocation failed")?;
+    let segment = pages
+        .contiguous_segment()
+        .ok_or("shared page fixture was not contiguous")?;
+    let physical = segment.physical_start.as_usize() as u64;
+    let run_len = page_count
+        .checked_mul(PAGE_SIZE)
+        .and_then(NonZeroUsize::new)
+        .ok_or("shared page fixture length overflowed")?;
+    // SAFETY: this fixture still exclusively owns the fresh run, and no device
+    // address or other alias has been published.
+    unsafe {
+        (segment.virtual_start.as_usize() as *mut u8).write_bytes(0, run_len.get());
+    }
+    let owner: Arc<dyn Send + Sync> = Arc::new(pages);
+    // SAFETY: the allocator owner pins and initializes this exact contiguous run,
+    // and all its CPU aliases use the allocator's normal write-back attributes.
+    let shared = unsafe {
+        SharedPages::new(
+            alloc::vec![DmaPhysRun {
+                start: DmaPhysAddr::new(physical),
+                len: run_len,
+            }]
+            .into_boxed_slice(),
+            NonZeroUsize::new(logical_len).ok_or("empty shared logical length")?,
+            CpuMemoryType::WriteBack,
+            owner,
+        )
+    }
+    .map_err(|_| "shared page fixture validation failed")?;
+    Ok((physical, shared, owner))
 }
 
 /// Proves the adapter clears the complete mapped run before publishing it, and
@@ -621,6 +809,7 @@ fn verify_coherency_requirement() -> Result<(), &'static str> {
 /// Domain stub that records what a real controller would receive.
 struct FailingDomain {
     id: u64,
+    physical_limit: Option<u64>,
     window: IovaWindow,
     map_calls: AtomicUsize,
     mapped_pages: AtomicUsize,
@@ -638,6 +827,7 @@ impl FailingDomain {
     fn new(id: u64, window: IovaWindow, fail_second_map: bool) -> Self {
         Self {
             id,
+            physical_limit: None,
             window,
             map_calls: AtomicUsize::new(0),
             mapped_pages: AtomicUsize::new(0),
@@ -649,9 +839,18 @@ impl FailingDomain {
             supports_normal_nc: true,
         }
     }
+
+    fn with_physical_limit(mut self, limit: u64) -> Self {
+        self.physical_limit = Some(limit);
+        self
+    }
 }
 
 impl IommuDomain for FailingDomain {
+    fn physical_limit(&self) -> Option<u64> {
+        self.physical_limit
+    }
+
     fn id(&self) -> DmaDomainId {
         DmaDomainId(self.id)
     }

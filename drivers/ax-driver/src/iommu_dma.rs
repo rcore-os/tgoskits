@@ -37,8 +37,9 @@ use ax_memory_addr::VirtAddr;
 use ax_sync::RawSpinLock;
 use axklib::{KlibError, dma::NonCacheableDmaOwner};
 use dma_api::{
-    DeviceDma, DmaAddr, DmaAllocHandle, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDirection,
-    DmaDomainId, DmaError, DmaMapHandle, DmaOp, DmaPhysAddr,
+    CpuMemoryType, DeviceDma, DmaAccessError, DmaAddr, DmaAllocHandle, DmaCoherency,
+    DmaConstraints, DmaDeviceInfo, DmaDirection, DmaDomainId, DmaError, DmaMapHandle, DmaOp,
+    DmaPhysAddr, DmaSegment, SharedBinding, SharedPages,
 };
 use rdif_iommu::{IommuDomain, MapPermissions};
 
@@ -61,8 +62,7 @@ enum RecordKind {
     Contiguous,
     Coherent,
     Streaming,
-    #[cfg(feature = "rknpu")]
-    Imported,
+    Shared,
     #[cfg(feature = "arm-smmu-v3")]
     Mmio,
     Quarantined,
@@ -81,9 +81,8 @@ enum RecordKind {
 /// backend destroyed with a retained record therefore quarantines its pages
 /// instead of recycling them under a live translation.
 enum Backing {
-    /// Keeps exporter pages and CPU attributes live even if invalidation fails.
-    #[cfg(feature = "rknpu")]
-    Imported(ManuallyDrop<Arc<dyn Send + Sync>>),
+    /// Keeps shared exporter pages and CPU attributes live until invalidation.
+    Shared(ManuallyDrop<SharedPages>),
     /// Cacheable pages owned by the page allocator.
     WriteBack(ManuallyDrop<OwnedPages>),
     /// Non-cacheable pages owned by the platform mapping.
@@ -109,11 +108,10 @@ impl Backing {
     /// release path; dropping a backing keeps the pages quarantined.
     unsafe fn release(self) -> Result<(), DmaError> {
         match self {
-            #[cfg(feature = "rknpu")]
-            Self::Imported(mut owner) => {
-                // SAFETY: the completed invalidation retires only this device's
-                // pin. Other mappings retain their independent references.
-                unsafe { ManuallyDrop::drop(&mut owner) };
+            Self::Shared(mut pages) => {
+                // SAFETY: invalidation retired this binding; the pages' owner
+                // remains responsible for any independent users.
+                unsafe { ManuallyDrop::drop(&mut pages) };
                 Ok(())
             }
             Self::WriteBack(mut pages) => {
@@ -226,6 +224,7 @@ struct Record {
     len: usize,
     kind: RecordKind,
     backing: Option<Backing>,
+    shared_runs: Option<Box<[DmaPhysRun]>>,
 }
 
 /// One allocator is shared by every DMA capability (and PCI MSI lease, when
@@ -239,6 +238,8 @@ pub(crate) struct IommuDma {
     /// It decides whether cacheable memory may be handed to the device at all,
     /// so it is captured once instead of being re-derived from an allocation.
     coherency: DmaCoherency,
+    /// Optional inclusive physical-address limit for shared translated runs.
+    shared_phys_limit: Option<u64>,
     records: RawSpinLock<BTreeMap<u64, Record>>,
 }
 
@@ -246,6 +247,7 @@ impl IommuDma {
     pub(crate) fn new(domain: Arc<dyn IommuDomain>, coherency: DmaCoherency) -> Self {
         assert_ne!(domain.id().0, 0, "IOMMU domain ID must be nonzero");
         Self {
+            shared_phys_limit: domain.physical_limit(),
             domain,
             coherency,
             records: RawSpinLock::new_initialized(BTreeMap::new()),
@@ -308,56 +310,6 @@ impl IommuDma {
         })
     }
 
-    /// Imports an existing, initialized run without zeroing it or bouncing.
-    ///
-    /// # Safety
-    ///
-    /// The domain must implement atomic multi-page publication on error.
-    /// `owner` must pin the complete run and its CPU attributes. The caller
-    /// synchronizes cache ownership and retains the lease until DMA stops.
-    #[cfg(feature = "rknpu")]
-    pub(crate) unsafe fn import_ram(
-        self: &Arc<Self>,
-        physical: u64,
-        len: usize,
-        owner: Arc<dyn Send + Sync>,
-    ) -> Result<ImportedRam, DmaError> {
-        if len == 0
-            || !len.is_multiple_of(PAGE_SIZE)
-            || !physical.is_multiple_of(PAGE_SIZE as u64)
-            || physical.checked_add(len as u64).is_none()
-        {
-            return Err(DmaError::MappingFailed);
-        }
-        self.require_cache_maintenance()?;
-        let constraints = DmaConstraints::new(u32::MAX as u64);
-        let iova = self.reserve(len, constraints, PAGE_SIZE, Some(physical))?;
-        // Rockchip v2 has no cacheability override. This describes the master's
-        // access rights, not a coherent allocation or a CPU memory type.
-        if self
-            .domain
-            .map_pages(
-                iova,
-                physical,
-                len,
-                MapPermissions::READ | MapPermissions::WRITE,
-            )
-            .is_err()
-        {
-            self.records.lock_irqsave().remove(&iova);
-            return Err(DmaError::MappingFailed);
-        }
-        self.finish_reservation(
-            iova,
-            RecordKind::Imported,
-            Some(Backing::Imported(ManuallyDrop::new(owner))),
-        );
-        Ok(ImportedRam {
-            backend: self.clone(),
-            iova,
-        })
-    }
-
     fn reserve(
         &self,
         len: usize,
@@ -365,11 +317,61 @@ impl IommuDma {
         align: usize,
         avoid_physical: Option<u64>,
     ) -> Result<u64, DmaError> {
+        self.reserve_inner(len, constraints, align, avoid_physical, None)
+            .map_err(|error| match error {
+                DmaAccessError::Dma(error) => error,
+                _ => unreachable!("ordinary IOVA reservation cannot report shared-page conflict"),
+            })
+    }
+
+    fn reserve_shared(
+        &self,
+        len: usize,
+        constraints: DmaConstraints,
+        align: usize,
+        avoid_physical: Option<u64>,
+        runs: &[DmaPhysRun],
+    ) -> Result<u64, DmaAccessError> {
+        let mut shared_runs = alloc::vec::Vec::new();
+        shared_runs
+            .try_reserve_exact(runs.len())
+            .map_err(|_| DmaError::NoMemory)?;
+        shared_runs.extend_from_slice(runs);
+        self.reserve_inner(
+            len,
+            constraints,
+            align,
+            avoid_physical,
+            Some(shared_runs.into_boxed_slice()),
+        )
+    }
+
+    fn reserve_inner(
+        &self,
+        len: usize,
+        constraints: DmaConstraints,
+        align: usize,
+        avoid_physical: Option<u64>,
+        shared_runs: Option<Box<[DmaPhysRun]>>,
+    ) -> Result<u64, DmaAccessError> {
         let window = self.domain.window();
         let floor = (window.start as u128).max(PAGE_SIZE as u128);
         let ceiling = (window.end as u128).min(constraints.addr_mask as u128 + 1);
         let alignment = align.max(constraints.align).max(PAGE_SIZE) as u128;
         let mut records = self.records.lock_irqsave();
+        if shared_runs.as_ref().is_some_and(|requested| {
+            records.values().any(|record| {
+                record.shared_runs.as_ref().is_some_and(|existing| {
+                    requested.iter().any(|requested| {
+                        existing
+                            .iter()
+                            .any(|existing| phys_runs_overlap(requested, existing))
+                    })
+                })
+            })
+        }) {
+            return Err(DmaAccessError::Busy);
+        }
         let mut cursor = floor;
 
         let mut available = None;
@@ -388,7 +390,7 @@ impl IommuDma {
             }
             cursor = cursor.max(occupied_start as u128 + occupied.len as u128);
             if cursor >= ceiling {
-                return Err(DmaError::NoIova);
+                return Err(DmaError::NoIova.into());
             }
         }
 
@@ -410,6 +412,7 @@ impl IommuDma {
                 len,
                 kind: RecordKind::Pending,
                 backing: None,
+                shared_runs,
             },
         );
         Ok(iova)
@@ -580,8 +583,21 @@ impl DmaOp for IommuDma {
         PAGE_SIZE
     }
 
+    fn shared_phys_limit(&self) -> Option<u64> {
+        self.shared_phys_limit
+    }
+
     fn domain_id(&self) -> DmaDomainId {
         DmaDomainId::Translated(NonZeroU64::new(self.domain.id().0).expect("valid domain ID"))
+    }
+
+    fn map_shared(
+        self: Arc<Self>,
+        pages: SharedPages,
+        direction: DmaDirection,
+        constraints: DmaConstraints,
+    ) -> Result<SharedBinding, DmaAccessError> {
+        map_shared_pages(self, pages, direction, constraints)
     }
 
     unsafe fn alloc_contiguous(
@@ -814,6 +830,134 @@ impl IommuDma {
     }
 }
 
+/// Installs one persistent IOVA view of every physical run in logical order.
+fn map_shared_pages(
+    backend: Arc<IommuDma>,
+    pages: SharedPages,
+    direction: DmaDirection,
+    constraints: DmaConstraints,
+) -> Result<SharedBinding, DmaAccessError> {
+    let logical_len = pages.len();
+    check_segment_size(logical_len, constraints)?;
+    let phys_limit = backend.shared_phys_limit.ok_or(DmaError::MappingFailed)?;
+    for run in pages.runs() {
+        let tail = run
+            .start
+            .as_u64()
+            .checked_add((run.len.get() - 1) as u64)
+            .ok_or(DmaError::MappingFailed)?;
+        if tail > phys_limit {
+            return Err(DmaError::MappingFailed.into());
+        }
+    }
+    let permissions = shared_permissions(&backend, pages.memory_type(), direction)?;
+    let mapped_len = pages
+        .runs()
+        .iter()
+        .try_fold(0usize, |total, run| {
+            if !run.start.as_u64().is_multiple_of(PAGE_SIZE as u64)
+                || !run.len.get().is_multiple_of(PAGE_SIZE)
+            {
+                return None;
+            }
+            total.checked_add(run.len.get())
+        })
+        .ok_or(DmaError::MappingFailed)?;
+    if mapped_len < logical_len {
+        return Err(DmaError::MappingFailed.into());
+    }
+
+    let mut segments = alloc::vec::Vec::new();
+    segments
+        .try_reserve_exact(1)
+        .map_err(|_| DmaError::NoMemory)?;
+    let iova = backend.reserve_shared(
+        mapped_len,
+        constraints,
+        constraints.align.max(PAGE_SIZE),
+        None,
+        pages.runs(),
+    )?;
+
+    let mut mapped = 0usize;
+    for run in pages.runs() {
+        let mut offset = 0usize;
+        while offset < run.len.get() {
+            let iova_page = iova + mapped as u64;
+            let physical_page = run.start.as_u64() + offset as u64;
+            if backend
+                .domain
+                .map_pages(iova_page, physical_page, PAGE_SIZE, permissions)
+                .is_err()
+            {
+                if mapped != 0 && backend.domain.unmap_and_sync(iova, mapped).is_err() {
+                    backend.finish_reservation(
+                        iova,
+                        RecordKind::Quarantined,
+                        Some(Backing::Shared(ManuallyDrop::new(pages))),
+                    );
+                    return Err(DmaError::UnmapFailed.into());
+                }
+                backend.records.lock_irqsave().remove(&iova);
+                return Err(DmaError::MappingFailed.into());
+            }
+            mapped += PAGE_SIZE;
+            offset += PAGE_SIZE;
+        }
+    }
+
+    let segment_len = NonZeroUsize::new(logical_len).ok_or(DmaError::MappingFailed)?;
+    segments.push(DmaSegment::new(DmaAddr::from(iova), segment_len));
+    backend.finish_reservation(
+        iova,
+        RecordKind::Shared,
+        Some(Backing::Shared(ManuallyDrop::new(pages))),
+    );
+    let owner = Box::new(SharedMappingLease { backend, iova });
+    // SAFETY: the record pins all shared pages. The lease synchronously removes
+    // the IOVA and retains the record if invalidation cannot be confirmed.
+    Ok(unsafe { SharedBinding::new(segments.into_boxed_slice(), owner) })
+}
+
+/// Chooses the minimum page-table permissions for one shared access direction.
+fn shared_permissions(
+    backend: &IommuDma,
+    memory_type: CpuMemoryType,
+    direction: DmaDirection,
+) -> Result<MapPermissions, DmaError> {
+    if memory_type == CpuMemoryType::WriteBack && backend.coherency == DmaCoherency::NonCoherent {
+        backend.require_cache_maintenance()?;
+    }
+    let mut permissions = match direction {
+        DmaDirection::ToDevice => MapPermissions::READ,
+        DmaDirection::FromDevice => MapPermissions::WRITE,
+        DmaDirection::Bidirectional => MapPermissions::READ | MapPermissions::WRITE,
+    };
+    if memory_type == CpuMemoryType::NonCacheable && !backend.domain.preserves_ram_attributes() {
+        permissions = permissions.with(MapPermissions::NORMAL_NC);
+    }
+    if !backend.domain.supports_permissions(permissions) {
+        return Err(DmaError::MappingFailed);
+    }
+    Ok(permissions)
+}
+
+/// Owns the release of a persistent shared IOVA mapping.
+struct SharedMappingLease {
+    backend: Arc<IommuDma>,
+    iova: u64,
+}
+
+impl Drop for SharedMappingLease {
+    fn drop(&mut self) {
+        if let Err(error) = self.backend.release_mapping(self.iova, RecordKind::Shared) {
+            log::error!(
+                "shared IOMMU mapping invalidation failed; pages and IOVA retained: {error}"
+            );
+        }
+    }
+}
+
 impl Drop for IommuDma {
     fn drop(&mut self) {
         // A record that was never retired keeps its pages. This destructor cannot
@@ -828,34 +972,6 @@ impl Drop for IommuDma {
                 "IOMMU DMA backend released with {retained} retained translation record(s); their \
                  pages stay quarantined"
             );
-        }
-    }
-}
-
-/// Pins an exporter until the last access and synchronous invalidation.
-#[cfg(feature = "rknpu")]
-pub struct ImportedRam {
-    backend: Arc<IommuDma>,
-    iova: u64,
-}
-
-#[cfg(feature = "rknpu")]
-impl ImportedRam {
-    /// First device-visible byte of the imported run.
-    pub fn dma_addr(&self) -> u64 {
-        self.iova
-    }
-}
-
-#[cfg(feature = "rknpu")]
-impl Drop for ImportedRam {
-    fn drop(&mut self) {
-        if self
-            .backend
-            .release_mapping(self.iova, RecordKind::Imported)
-            .is_err()
-        {
-            log::error!("IOMMU imported RAM invalidation failed; retaining owner and IOVA");
         }
     }
 }
@@ -1047,6 +1163,15 @@ fn check_segment_size(size: usize, constraints: DmaConstraints) -> Result<(), Dm
 
 fn align_up(value: u128, align: u128) -> u128 {
     value.div_ceil(align) * align
+}
+
+/// Whether two validated physical runs overlap in the address space.
+fn phys_runs_overlap(first: &DmaPhysRun, second: &DmaPhysRun) -> bool {
+    let first_start = first.start.as_u64() as u128;
+    let first_end = first_start + first.len.get() as u128;
+    let second_start = second.start.as_u64() as u128;
+    let second_end = second_start + second.len.get() as u128;
+    first_start < second_end && second_start < first_end
 }
 
 fn find_in_gap(

@@ -94,7 +94,7 @@ unsafe impl PhysicalMemory for RockchipTableMemory {
 ///
 /// Lock ordering: upper layers may call `IommuDomain` methods from `IommuDma`
 /// (after releasing `IommuDma`'s records lock) or call diagnostic methods in
-/// task context. This type never calls back into NPU, GEM, or file locks.
+/// task context. This type never calls back into the NPU session or file locks.
 pub(crate) struct RockchipIommuDomain {
     id: DmaDomainId,
     hardware: RawSpinLock<RockchipIommu>,
@@ -123,6 +123,16 @@ impl IommuDomain for RockchipIommuDomain {
 
     fn window(&self) -> IovaWindow {
         RockchipIommu::window()
+    }
+
+    fn physical_limit(&self) -> Option<u64> {
+        Some(RockchipIommu::physical_limit())
+    }
+
+    fn preserves_ram_attributes(&self) -> bool {
+        // RK3588's NPU uses a non-snooping port. Its v2 PTE changes only
+        // address and access bits, not the bus memory attributes.
+        true
     }
 
     fn supports_permissions(&self, permissions: MapPermissions) -> bool {
@@ -163,12 +173,6 @@ pub(crate) fn verify_parent_banks_bypassed(
     })
 }
 
-/// Device-scoped mapper passed to exporters during NPU import.
-pub struct GemMapper {
-    pub(crate) domain: Arc<RockchipIommuDomain>,
-    pub(crate) backend: Arc<IommuDma>,
-}
-
 /// Validates `provider` against the parent controller's already-mapped windows,
 /// initializes all MMU banks under one shared page table, verifies readback on
 /// every bank, and publishes one `DeviceDma` capability.
@@ -178,7 +182,7 @@ pub(crate) fn bind_shared_iommu(
     parent_bases: &[NonNull<u8>],
     expected_banks: &[(u64, u64)],
     domain_id: u64,
-) -> Result<(DeviceDma, GemMapper, Vec<BankStatus>), OnProbeError> {
+) -> Result<(DeviceDma, Arc<RockchipIommuDomain>, Vec<BankStatus>), OnProbeError> {
     if !axklib::klib::dma_has_cache_maintenance() {
         return Err(OnProbeError::Unsupported(
             "Rockchip IOMMU v2 requires real data-cache maintenance for non-coherent page-table \
@@ -217,7 +221,7 @@ pub(crate) fn bind_shared_iommu(
     let dma = backend.device(info).map_err(|error| {
         OnProbeError::other(format!("Rockchip IOMMU DMA setup failed: {error}"))
     })?;
-    Ok((dma, GemMapper { domain, backend }, statuses))
+    Ok((dma, domain, statuses))
 }
 
 pub(crate) fn validate_provider_windows(

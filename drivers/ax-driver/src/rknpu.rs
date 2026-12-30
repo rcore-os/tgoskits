@@ -1,6 +1,8 @@
 use alloc::{format, sync::Arc, vec::Vec};
-use core::any::Any;
+use core::num::NonZeroUsize;
 
+use ax_sync::Mutex;
+use dma_api::{DeviceDma, DmaAccessError, DmaConstraints, DmaDomainId, DmaMapping};
 use log::{info, warn};
 use rdrive::{
     DriverGeneric,
@@ -11,8 +13,7 @@ use rdrive::{
     register::ProbeFdt,
 };
 pub use rockchip_npu::{
-    GemBufferInfo, GemImport, GemMapped, GemOwner, GemReservation, RKNPU_CORE0_MASK,
-    RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RknpuAction, RknpuError, RknpuTask,
+    RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RknpuAction, RknpuError, RknpuTask,
     ioctrl::{RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit},
 };
 use rockchip_npu::{Rknpu, RknpuConfig, RknpuType};
@@ -24,7 +25,9 @@ use crate::{
         BankStatus, bind_shared_iommu, validate_provider_windows, verify_parent_banks_bypassed,
     },
 };
-pub use crate::{iommu_dma::ImportedRam, rockchip_iommu::GemMapper};
+mod session;
+pub use session::RegisteredBuffer;
+use session::Session;
 
 const RK3588_NPU_CLOCK_NAME: &str = "clk_npu";
 // Highest RK3588 NPU OPP that needs no more than the firmware-provided 750 mV.
@@ -44,14 +47,14 @@ const RK3588_NPU_MMU_BANKS: [(u64, u64); 4] = [
 ];
 const RK3588_NPU_IOMMU_DOMAIN_ID: u64 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 /// Errors returned by the registered Rockchip NPU interface.
 pub enum Error {
-    #[error("Rockchip NPU is unavailable or the requested object was not found")]
-    /// No NPU is registered or the requested GEM handle does not exist.
+    #[error("Rockchip NPU is unavailable")]
+    /// No NPU is registered.
     NotFound,
     #[error("Rockchip NPU is busy")]
-    /// The NPU device is currently borrowed by another caller.
+    /// The device or a requested buffer is in use.
     Busy,
     #[error("Rockchip NPU request timed out")]
     /// A submitted task did not complete before the driver deadline.
@@ -63,12 +66,15 @@ pub enum Error {
     #[error("Rockchip NPU request contains invalid data")]
     /// The request failed validation or the hardware rejected its parameters.
     InvalidData,
-    #[error("Rockchip NPU allocation or quota exhausted")]
-    /// The allocation failed or exceeded the device or owner resource quota.
+    #[error("Rockchip NPU allocation failed")]
+    /// An allocation failed.
     NoMemory,
     #[error("Rockchip NPU user task submission is not supported by this DMA setup")]
     /// The current DMA domain does not support user task submission.
     NotSupported,
+    #[error(transparent)]
+    /// A DMA constraint, identity, direction, generation or backend error.
+    Dma(DmaAccessError),
 }
 
 crate::model_register!(
@@ -84,24 +90,86 @@ crate::model_register!(
 );
 
 struct RknpuDevice {
-    core: Rknpu,
-    iommu: Option<GemMapper>,
-}
-
-fn submission_error(error: RknpuError) -> Error {
-    match error {
-        RknpuError::DeviceBusy => Error::Busy,
-        RknpuError::OutOfMemory => Error::NoMemory,
-        RknpuError::Timeout => Error::TimedOut,
-        RknpuError::TaskError => Error::Quarantined,
-        _ => Error::InvalidData,
-    }
+    session: Arc<Mutex<Session>>,
 }
 
 impl DriverGeneric for RknpuDevice {
     fn name(&self) -> &str {
-        self.core.name()
+        "rockchip-npu"
     }
+}
+
+/// Returns whether a Rockchip NPU device is currently registered.
+pub fn is_available() -> bool {
+    rdrive::get_one::<RknpuDevice>().is_some()
+}
+
+/// Returns the verified DMA capability bound to this NPU.
+pub fn dma() -> Result<DeviceDma, Error> {
+    with_session(|session| Ok(session.dma.clone()))
+}
+
+/// Registers one complete, bidirectional device view. The returned reference
+/// keeps its address registered. Reuse the live registration before binding a
+/// duplicate mapping; a conflicting view is rejected as busy.
+pub fn register_mapping(mapping: DmaMapping) -> Result<Arc<RegisteredBuffer>, Error> {
+    // Keep temporary references and any rejected mapping outside the session
+    // lock: the last reference can run the backing owner's destructor.
+    let mut mapping = Some(mapping);
+    let mut snapshot = Vec::new();
+    with_session(|session| session.register(&mut mapping, &mut snapshot))
+}
+
+/// Submit a task snapshot for a producer authorized to issue raw DMA commands.
+///
+/// # Safety
+/// The caller must check raw-I/O authority for the current process and keep
+/// any storage not covered by the device's registrations pinned and DMA-safe
+/// until confirmed stop, including after timeout. Direct DMA trusts the
+/// producer with physical memory; a shared translation domain does not
+/// isolate producers either.
+pub unsafe fn submit_rawio(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
+    let session = device_session()?;
+    let mut snapshot = Vec::new();
+    let mut state = session.try_lock().ok_or(Error::Busy)?;
+    state.check_admission()?;
+    // SAFETY: the caller authorizes raw access and accounts for unregistered
+    // storage; the session retains all registered storage across publication.
+    unsafe { state.submit(&session, args, tasks, &mut snapshot) }
+}
+
+/// Resolves the core mask for task descriptor validation before submission.
+pub fn normalize_core_mask(requested_mask: u32) -> Result<u32, Error> {
+    with_session(|session| {
+        session
+            .core
+            .normalize_core_mask(requested_mask)
+            .map_err(|_| Error::InvalidData)
+    })
+}
+
+/// Executes a hardware control action or reports the platform's bound DMA mode.
+pub fn action(flags: RknpuAction) -> Result<u32, Error> {
+    with_session(|session| match flags {
+        RknpuAction::GetIommuEn => Ok(u32::from(matches!(
+            session.dma.info().domain(),
+            DmaDomainId::Translated(_)
+        ))),
+        _ => session.core.action(flags).map_err(|_| Error::InvalidData),
+    })
+}
+
+fn with_session<R>(f: impl FnOnce(&mut Session) -> Result<R, Error>) -> Result<R, Error> {
+    let session = device_session()?;
+    let mut state = session.try_lock().ok_or(Error::Busy)?;
+    state.check_admission()?;
+    f(&mut state)
+}
+
+fn device_session() -> Result<Arc<Mutex<Session>>, Error> {
+    let device = rdrive::get_one::<RknpuDevice>().ok_or(Error::NotFound)?;
+    let guard = device.try_lock().map_err(|_| Error::Busy)?;
+    Ok(guard.session.clone())
 }
 
 fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
@@ -158,6 +226,9 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             )?;
             let dma = crate::platform_dma::fdt_direct_dma(&info)?
                 .ok_or_else(|| OnProbeError::other("no verified RK3588 DMA window"))?;
+            if dma.info().domain() != DmaDomainId::Direct {
+                return Err(OnProbeError::other("expected RK3588 direct DMA capability"));
+            }
             log_bank_readback("Direct", &statuses);
             (dma, None)
         }
@@ -179,14 +250,23 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         }
     };
 
+    let dma = dma.with_constraints(
+        DmaConstraints::new(u32::MAX.into())
+            // The PC task-array address register encodes bits 4–31.
+            .with_align(16)
+            .with_max_segments(NonZeroUsize::MIN),
+    );
     // SAFETY: the checked windows are powered, exclusively mapped and
-    // retained for this binding. The device lock serializes submissions.
-    // `Rknpu::new` derives its mode from `dma`; no external setter is called.
-    let core = unsafe { Rknpu::new(&base_regs, config, dma) }.map_err(|error| {
+    // retained for this binding. The session serializes all PC accesses.
+    let core = unsafe { Rknpu::new(&base_regs, config) }.map_err(|error| {
         OnProbeError::other(format!("failed to initialize RK3588 NPU: {error}"))
     })?;
-    let npu = RknpuDevice { core, iommu };
-    plat_dev.register(npu);
+    let session = Session::new(core, dma, iommu).map_err(|error| {
+        OnProbeError::other(format!("failed to create RK3588 NPU session: {error}"))
+    })?;
+    plat_dev.register(RknpuDevice {
+        session: Arc::new(Mutex::new_initialized(session)),
+    });
     info!("NPU registered successfully");
     Ok(())
 }
@@ -200,37 +280,6 @@ fn log_bank_readback(mode: &str, statuses: &[BankStatus]) {
             status.status,
             status.int_rawstat
         );
-    }
-}
-
-fn log_mmu_faults(context: &str, error: Error) {
-    let Some(device) = rdrive::get_one::<RknpuDevice>() else {
-        return;
-    };
-    let Ok(guard) = device.try_lock() else {
-        return;
-    };
-    let Some(domain) = &guard.iommu else {
-        return;
-    };
-    let domain = &domain.domain;
-    let quarantined = domain.is_quarantined();
-    for status in domain.bank_statuses() {
-        if status.has_fault() || quarantined {
-            warn!(
-                "RK3588 NPU {context} error={error:?} quarantined={quarantined} mmu_bank={} \
-                 paging={} fault_active={} is_write={} bus_error={} fault_addr={:#010x} \
-                 status={:#010x} rawstat={:#x}",
-                status.index,
-                status.paging_enabled(),
-                status.page_fault_active(),
-                status.fault_is_write(),
-                status.bus_error(),
-                status.fault_addr,
-                status.status,
-                status.int_rawstat
-            );
-        }
     }
 }
 
@@ -272,231 +321,4 @@ fn configure_fixed_clock(info: &FdtInfo<'_>) -> Result<(), OnProbeError> {
     }
     info!("RK3588 NPU fixed clock rate: {actual_rate} Hz");
     Ok(())
-}
-
-/// Returns whether a Rockchip NPU device is currently registered.
-pub fn is_available() -> bool {
-    rdrive::get_one::<RknpuDevice>().is_some()
-}
-
-/// Returns the CPU-visible address and byte size of a GEM object.
-///
-/// # Errors
-///
-/// Returns [`Error::NotFound`] when no NPU or handle exists, [`Error::Busy`]
-/// when the device is locked, or [`Error::Quarantined`] after failed timeout
-/// recovery.
-pub fn obj_addr_and_size(handle: u32) -> Result<(usize, usize), Error> {
-    with_npu(|npu| npu.get_obj_addr_and_size(handle).ok_or(Error::NotFound))
-}
-
-/// Returns the DMA address, CPU address, size, flags, and cache policy of a GEM
-/// object.
-///
-/// # Errors
-///
-/// Returns [`Error::NotFound`] when no NPU or handle exists, [`Error::Busy`]
-/// when the device is locked, or [`Error::Quarantined`] after failed timeout
-/// recovery.
-pub fn buffer_info(handle: u32) -> Result<GemBufferInfo, Error> {
-    with_npu(|npu| npu.get_buffer_info(handle).ok_or(Error::NotFound))
-}
-
-/// A lifetime retainer for the buffer backing `handle`. Holding the returned
-/// `Arc` keeps the backing allocation alive independent of the GEM pool, so a
-/// mapping can outlive a `MemDestroy` without dangling.
-pub fn buffer_retainer(handle: u32) -> Result<Arc<dyn Any + Send + Sync>, Error> {
-    with_npu(|npu| npu.buffer_retainer(handle).ok_or(Error::NotFound))
-}
-
-/// Submits a batch of user tasks to the Rockchip NPU.
-///
-/// The whole submission is serialized against other NPU operations. A hardware
-/// timeout retains all submitted buffers until late completion is observed.
-/// A fault or unconfirmed stop prevents new work on this device.
-///
-/// # Errors
-///
-/// Returns [`Error::NotSupported`] when the DMA domain cannot run user tasks,
-/// and may return [`Error::NotFound`], [`Error::Busy`], [`Error::Quarantined`],
-/// or [`Error::InvalidData`] for driver and request failures.
-pub fn submit(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
-    let result = with_npu(|npu| {
-        if !npu.user_submit_supported() {
-            return Err(Error::NotSupported);
-        }
-        npu.submit_ioctrl(args, tasks, &mut axklib::time::monotonic_nanos)
-            .map_err(submission_error)
-    });
-    if let Err(error @ (Error::TimedOut | Error::Quarantined | Error::InvalidData)) = result {
-        log_mmu_faults("submit", error);
-    }
-    result
-}
-
-/// Submit a task snapshot for a producer authorized to issue raw DMA commands.
-///
-/// # Safety
-/// The caller must check raw-I/O authority for the current submitting process
-/// and keep any storage outside the GEM pool pinned until DMA has stopped,
-/// including after a timeout. Direct DMA trusts the producer with physical memory.
-pub unsafe fn submit_rawio(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
-    let result = with_npu(|npu| {
-        // SAFETY: the caller authorizes this producer. The core reserves
-        // imported buffers until all published chunks have completed.
-        unsafe { npu.submit_rawio(args, tasks, &mut axklib::time::monotonic_nanos) }
-            .map_err(submission_error)
-    });
-    if let Err(error @ (Error::TimedOut | Error::Quarantined | Error::InvalidData)) = result {
-        log_mmu_faults("submit_rawio", error);
-    }
-    result
-}
-
-/// Reports whether the current RKNPU instance can safely accept user tasks.
-///
-/// Neither direct DMA nor a shared device domain isolates user command streams.
-pub fn submit_available() -> Result<bool, Error> {
-    with_npu(|npu| Ok(npu.user_submit_supported()))
-}
-
-/// Resolve the core mask using the same device state as a later submission.
-///
-/// Card-specific validation uses this result to select only task descriptors
-/// that the portable RKNPU submit path will consume.
-pub fn normalize_core_mask(requested_mask: u32) -> Result<u32, Error> {
-    with_npu(|npu| {
-        npu.normalize_core_mask(requested_mask)
-            .map_err(|_| Error::InvalidData)
-    })
-}
-
-/// Reserves GEM quota for `owner` and returns the reservation charged against it.
-///
-/// # Errors
-///
-/// Returns [`Error::NoMemory`] when the owner or device quota is exhausted, and
-/// [`Error::InvalidData`] for invalid parameters or driver failures. Device
-/// lookup, locking, and quarantine errors are also returned.
-pub fn reserve_gem(owner: &GemOwner, size: usize) -> Result<GemReservation, Error> {
-    with_npu(|npu| {
-        npu.reserve(owner, size).map_err(|error| match error {
-            rockchip_npu::RknpuError::OutOfMemory => Error::NoMemory,
-            _ => Error::InvalidData,
-        })
-    })
-}
-
-/// Retain the same dma-buf owner through GEM import, mappings and submission.
-pub fn mem_import(owner: Arc<dyn GemImport<GemMapper>>) -> Result<(u32, GemBufferInfo), Error> {
-    with_device(|device| {
-        device
-            .core
-            .import_gem(owner, device.iommu.as_ref())
-            .map_err(submission_error)
-    })
-}
-
-impl GemMapper {
-    /// Maps contiguous shared RAM in this NPU's address domain.
-    ///
-    /// # Safety
-    ///
-    /// `owner` must pin the full initialized, page-aligned range and its CPU
-    /// attributes. Retain the result across each access until confirmed stop
-    /// and synchronize CPU/device ownership through the shared-buffer gate.
-    pub unsafe fn map(
-        &self,
-        pa: u64,
-        size: usize,
-        owner: Arc<dyn Send + Sync>,
-    ) -> Result<ImportedRam, RknpuError> {
-        // SAFETY: caller pins and synchronizes this range. The Rockchip
-        // backend validates and allocates all tables before publishing PTEs.
-        unsafe { self.backend.import_ram(pa, size, owner) }.map_err(|error| match error {
-            dma_api::DmaError::NoMemory | dma_api::DmaError::NoIova => RknpuError::OutOfMemory,
-            _ => RknpuError::IommuError,
-        })
-    }
-}
-
-/// Synchronizes a GEM buffer range between CPU and NPU caches.
-///
-/// The range is described by `args.obj_addr`, `args.offset`, `args.size`, and
-/// the direction flags in `args.flags`.
-///
-/// # Errors
-///
-/// Returns [`Error::InvalidData`] when the range is invalid or the driver
-/// rejects the synchronization request; device access errors are propagated.
-pub fn mem_sync(args: &mut RknpuMemSync) -> Result<(), Error> {
-    with_npu(|npu| npu.mem_sync(args).map_err(submission_error))
-}
-
-/// Release a GEM handle, freeing an owned allocation or dropping the retainer of
-/// an imported buffer. A missing handle is a no-op. If the device is quarantined,
-/// this returns [`Error::Quarantined`] and keeps the handle because the device may
-/// still be accessing its backing allocation.
-pub fn mem_destroy(handle: u32) -> Result<(), Error> {
-    // Serialize the last unmap with submissions: the NPU has one shared
-    // hardware domain. Retiring the pin does not acquire the NPU lock.
-    with_npu(|npu| npu.destroy_gem(handle).map(drop).map_err(submission_error))
-}
-
-/// Returns the 4 KiB-aligned mmap byte offset for a GEM handle.
-///
-/// The handle is validated before the offset is derived.
-///
-/// # Errors
-///
-/// Returns [`Error::InvalidData`] when the handle does not exist; device
-/// lookup, locking, and quarantine errors are also returned.
-pub fn mem_map_offset(handle: u32) -> Result<u64, Error> {
-    with_npu(|npu| {
-        npu.get_dma_addr_and_size(handle)
-            .map(|_| (handle as u64) << 12)
-            .ok_or(Error::InvalidData)
-    })
-}
-
-/// Executes a general RKNPU control action.
-///
-/// `flags` selects the action, such as querying hardware or driver version,
-/// frequency, voltage, or reset state. The action's numeric result is returned.
-///
-/// # Errors
-///
-/// Returns [`Error::InvalidData`] when the action is rejected or unsupported,
-/// and propagates device lookup, locking, and quarantine errors.
-pub fn action(flags: RknpuAction) -> Result<u32, Error> {
-    with_npu(|npu| npu.action(flags).map_err(|_| Error::InvalidData))
-}
-
-fn with_npu<F, R>(f: F) -> Result<R, Error>
-where
-    F: FnOnce(&mut Rknpu) -> Result<R, Error>,
-{
-    with_device(|device| f(&mut device.core))
-}
-
-fn with_device<R>(f: impl FnOnce(&mut RknpuDevice) -> Result<R, Error>) -> Result<R, Error> {
-    let mut npu = rdrive::get_one::<RknpuDevice>()
-        .ok_or(Error::NotFound)?
-        .try_lock()
-        .map_err(|_| Error::Busy)?;
-    npu.core.reap_submission().map_err(|_| Error::Quarantined)?;
-    if let Some(mapper) = &npu.iommu {
-        mapper
-            .domain
-            .check_active()
-            .map_err(|_| Error::Quarantined)?;
-    }
-    let result = f(&mut npu);
-    if let Some(mapper) = &npu.iommu {
-        mapper
-            .domain
-            .check_active()
-            .map_err(|_| Error::Quarantined)?;
-    }
-    result
 }

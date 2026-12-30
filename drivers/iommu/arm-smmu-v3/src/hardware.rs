@@ -438,6 +438,12 @@ impl Smmu {
         Ok(self.hardware.domains[&stream.0].id)
     }
 
+    /// Last physical byte encodable by the configured Stage 1 translation.
+    /// Initialization rejects unsupported IDR5.OAS values.
+    pub fn physical_limit(&self) -> u64 {
+        (1u64 << self.hardware.oas_bits) - 1
+    }
+
     /// Reports whether this controller can install `permissions` with proven
     /// effective memory attributes.
     ///

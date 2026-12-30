@@ -1,6 +1,6 @@
 [package]
 name = "ax-driver"
-version = "0.18.1"
+version = "0.19.0"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -75,6 +75,7 @@ xhci-pci = ["usb", "pci"]
 serial = ["dep:rdif-serial", "dep:some-serial"]
 rknpu = [
     "dep:ax-sync",
+    "dep:ax-task",
     "rockchip-pm",
     "rockchip-soc",
     "dep:rockchip-npu",
@@ -196,6 +197,7 @@ ax-lazyinit.workspace = true
 ax-alloc = { workspace = true, optional = true }
 ax-crate-interface = { workspace = true, optional = true }
 ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "spin"], optional = true }
+ax-task = { workspace = true, optional = true }
 axklib.workspace = true
 bitflags = { workspace = true, optional = true }
 crab-usb = { workspace = true, optional = true }
