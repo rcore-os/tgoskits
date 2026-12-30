@@ -802,7 +802,7 @@ where
         Ok(true)
     }
 
-    fn clone_children_from(&mut self, source: &Self, level: usize) -> PagingResult {
+    pub(crate) fn clone_children_from(&mut self, source: &Self, level: usize) -> PagingResult {
         for index in 0..source.len() {
             self.clone_entry_from(source, index, level)?;
         }
