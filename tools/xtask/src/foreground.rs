@@ -19,7 +19,7 @@ pub async fn run<T>(execute: impl Future<Output = Result<T>>) -> Result<T> {
     // Nested QEMU invocations (e.g. the LoongArch loader smoke test) inherit
     // the parent's private directory. Only its owner starts and stops the service.
     if metadata.is_file() && lifecycle::connect(false).await.is_ok() {
-        return axbuild::run().await;
+        return execute.await;
     }
     let mut service = tokio::spawn(lifecycle::run());
     let ready = async {
