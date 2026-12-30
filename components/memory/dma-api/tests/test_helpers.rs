@@ -78,6 +78,7 @@ pub struct TrackingDmaOp {
     fail_coherent_release: Arc<AtomicBool>,
     fail_shared_release: Arc<AtomicBool>,
     quarantine_on_map_shared: Arc<AtomicBool>,
+    cached_shared_binding: Arc<Mutex<Option<SharedBinding>>>,
     quarantined_shared: Arc<Mutex<Vec<SharedPages>>>,
 }
 
@@ -100,6 +101,7 @@ impl TrackingDmaOp {
             fail_coherent_release: Arc::new(AtomicBool::new(false)),
             fail_shared_release: Arc::new(AtomicBool::new(false)),
             quarantine_on_map_shared: Arc::new(AtomicBool::new(false)),
+            cached_shared_binding: Arc::new(Mutex::new(None)),
             quarantined_shared: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -138,6 +140,10 @@ impl TrackingDmaOp {
 
     pub fn quarantine_on_map_shared(&self) {
         self.quarantine_on_map_shared.store(true, Ordering::SeqCst);
+    }
+
+    pub fn replay_shared_binding(&self, binding: SharedBinding) {
+        *self.cached_shared_binding.lock().unwrap() = Some(binding);
     }
 
     pub fn quarantined_shared_count(&self) -> usize {
@@ -252,16 +258,20 @@ impl DmaOp for TrackingDmaOp {
                 direction,
                 constraints,
             });
+        if let Some(replayed) = self.cached_shared_binding.lock().unwrap().take() {
+            return Ok(replayed);
+        }
         if self.quarantine_on_map_shared.load(Ordering::SeqCst) {
             pages.quarantine();
         }
         // SAFETY: The model's device range represents the retained storage.
         // No hardware observes the translation, so no invalidation is needed.
+        let proof = pages.binding_proof()?;
         let release = SharedReleaseLease {
             tracker: self,
             pages: core::mem::ManuallyDrop::new(pages),
         };
-        Ok(unsafe { SharedBinding::new(Box::new([segment]), Box::new(release)) })
+        Ok(unsafe { SharedBinding::new(Box::new([segment]), Box::new(release), proof) })
     }
 
     fn shared_phys_limit(&self) -> Option<u64> {

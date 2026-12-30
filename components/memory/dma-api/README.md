@@ -266,6 +266,12 @@ offset-specific limits.
    directions and reclaim them with `retire_after_stop` only after actual
    stop/isolation, including draining already issued DMA. Do not re-create
    the pool to bypass quarantine or treat a timeout or reset request as proof.
+   `pool.quarantine()` is pool-local and recoverable once hardware stop is
+   confirmed (used by owned/exclusive mappings and recoverable stops). When a
+   terminal fault makes a shared backing unsafe for any further CPU or device
+   access, call `pool.quarantine_backings()` instead so every recorded mapping's
+   shared access gate is also permanently quarantined without releasing any
+   pages, IOVAs, or live leases.
 
 Each lease covers the whole mapping. Reads of the same mapping can coexist and
 share one reservation; a writer and every other mapping of the same storage are

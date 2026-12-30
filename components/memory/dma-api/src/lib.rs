@@ -42,12 +42,13 @@ pub use array::*;
 pub use dbox::*;
 pub use def::*;
 pub use mapping::{
-    CpuAccessModel, CpuMemoryType, DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess,
+    BackingQuarantine, CpuAccessModel, CpuMemoryType, DmaCpuAccess, DmaMapping, DmaMappingBacking,
+    DmaMemoryAccess,
 };
 pub use op::DmaOp;
 pub use owned::*;
 pub use pool::*;
-pub use shared::{ByteRange, DmaPhysRun, SharedBinding, SharedPages};
+pub use shared::{ByteRange, DmaPhysRun, SharedBinding, SharedBindingProof, SharedPages};
 pub use streaming::*;
 
 /// Identity of one [`DeviceDma`] capability instance.

@@ -125,9 +125,13 @@ fn shared_translation_checks_physical_tail_and_validates_backend_output() {
         Err(DmaAccessError::Dma(DmaError::BoundaryCross { .. }))
     ));
 
-    let (generic, _) = translated_device(None, segment(0x2ff0, 64));
+    let (generic, generic_tracker) = translated_device(None, segment(0x2ff0, 64));
     assert_eq!(generic.shared_phys_limit(), None);
-    assert!(generic.bind_shared(pages(), DmaDirection::ToDevice).is_ok());
+    assert!(matches!(
+        generic.bind_shared(pages(), DmaDirection::ToDevice),
+        Err(DmaAccessError::Unsupported(_))
+    ));
+    assert!(generic_tracker.operations().is_empty());
 
     let (wrong_size, _) = translated_device(Some(physical + 0xfff), segment(0x2ff0, 63));
     let failed_owner = Arc::new([0u8; 0x1000]);
@@ -284,6 +288,105 @@ fn failed_shared_release_quarantines_gate_without_clearing_live_leases() {
     drop(cpu_guard);
     assert!(matches!(
         exclusive_access.try_cpu_access(),
+        Err(DmaAccessError::Quarantined)
+    ));
+}
+
+#[test]
+fn translated_bind_rejects_replayed_binding_from_another_request() {
+    let physical = 0x1_0000_0000;
+    let runs = [run(physical)];
+    let owner_a = Arc::new([0u8; 0x1000]);
+    let weak_a = Arc::downgrade(&owner_a);
+    let access_a = Arc::new(DmaMemoryAccess::default());
+    let (dev_a, tracker_a) = translated_device(Some(physical + 0xfff), segment(0x2000, 64));
+    let binding_a = dev_a
+        .bind_shared(
+            modeled_pages(&runs, 64, owner_a, access_a.clone()),
+            DmaDirection::ToDevice,
+        )
+        .unwrap();
+
+    let owner_b = Arc::new([0u8; 0x1000]);
+    let weak_b = Arc::downgrade(&owner_b);
+    let access_b = Arc::new(DmaMemoryAccess::default());
+    let (dev_b, tracker_b) = translated_device(Some(physical + 0xfff), segment(0x2000, 64));
+    tracker_b.replay_shared_binding(binding_a);
+    assert!(matches!(
+        dev_b.bind_shared(
+            modeled_pages(&runs, 64, owner_b, access_b.clone()),
+            DmaDirection::ToDevice,
+        ),
+        Err(DmaAccessError::WrongOwner)
+    ));
+    assert!(weak_a.upgrade().is_none(), "binding A released once");
+    assert!(weak_b.upgrade().is_none(), "binding B was not published");
+    assert_eq!(tracker_a.quarantined_shared_count(), 0);
+    assert_eq!(tracker_b.quarantined_shared_count(), 0);
+    assert!(access_a.try_cpu_access().is_ok());
+    assert!(access_b.try_cpu_access().is_ok());
+
+    // Same gate, different direction or request ID must also be rejected.
+    let same_gate = Arc::new(DmaMemoryAccess::default());
+    let shared_owner = Arc::new([0u8; 0x1000]);
+    let (dev_c, tracker_c) = translated_device(Some(physical + 0xfff), segment(0x3000, 64));
+    let cached = dev_c
+        .bind_shared(
+            modeled_pages(&runs, 64, shared_owner.clone(), same_gate.clone()),
+            DmaDirection::ToDevice,
+        )
+        .unwrap();
+    tracker_c.replay_shared_binding(cached);
+    assert!(matches!(
+        dev_c.bind_shared(
+            modeled_pages(&runs, 64, shared_owner.clone(), same_gate.clone()),
+            DmaDirection::FromDevice,
+        ),
+        Err(DmaAccessError::WrongOwner)
+    ));
+    assert!(same_gate.try_cpu_access().is_ok());
+}
+
+#[test]
+fn quarantine_backings_terminally_blocks_other_devices_and_cpu() {
+    let physical = 0x1_0000_0000;
+    let gate = Arc::new(DmaMemoryAccess::default());
+    let (dev_a, _) = translated_device(Some(physical + 0xfff), segment(0x2000, 64));
+    let (dev_b, _) = translated_device(Some(physical + 0xfff), segment(0x3000, 64));
+    let view_a = shared_gate_view(&dev_a, gate.clone(), segment(0x2000, 64));
+    let view_b = shared_gate_view(&dev_b, gate.clone(), segment(0x3000, 64));
+    let mut pool_a = DmaAccessPool::new(dev_a, nz(1)).unwrap();
+    let mut pool_b = DmaAccessPool::new(dev_b, nz(1)).unwrap();
+
+    let lease_a = pool_a
+        .begin_access(&view_a, DmaDirection::ToDevice)
+        .unwrap();
+    pool_a.quarantine_backings();
+    // Idempotent second call must keep the terminal state intact.
+    pool_a.quarantine_backings();
+
+    assert!(matches!(
+        pool_b.begin_access(&view_b, DmaDirection::ToDevice),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(matches!(
+        gate.try_cpu_access(),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(!view_a.is_unique(), "in-flight pool lease retains a clone");
+    let q_handle = view_a.quarantine_handle();
+    assert!(q_handle.is_quarantined());
+
+    // Retiring the original lease after terminal quarantine must never clear the gate.
+    // SAFETY: test model has no real hardware.
+    unsafe { pool_a.retire_after_stop(&lease_a) }.unwrap();
+    assert!(view_a.is_unique());
+    assert!(matches!(
+        pool_b.begin_access(&view_b, DmaDirection::ToDevice),
+        Err(DmaAccessError::Quarantined)
+    ));
+    assert!(matches!(
+        gate.try_cpu_access(),
         Err(DmaAccessError::Quarantined)
     ));
 }

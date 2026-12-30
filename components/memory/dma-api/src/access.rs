@@ -589,10 +589,26 @@ impl DmaAccessPool {
 
     /// Closes this generation and marks all outstanding leases for isolation.
     /// No reservation, address mapping or backing owner is released.
+    ///
+    /// This pool-local quarantine stays recoverable after confirmed hardware
+    /// stop. Call [`Self::quarantine_backings`] for terminal device faults that
+    /// must also block every other device view and CPU access sharing the gate.
     pub fn quarantine(&mut self) {
         self.close();
         for entry in &mut self.entries {
             entry.state = DmaAccessState::Quarantined;
+        }
+    }
+
+    /// Closes this generation, marks all outstanding leases for isolation, and
+    /// terminally quarantines every record's backing access gate.
+    ///
+    /// Idempotent. No reservation, address mapping, or backing owner is
+    /// released, and existing leases remain intact until retired.
+    pub fn quarantine_backings(&mut self) {
+        self.quarantine();
+        for entry in &self.entries {
+            entry.mapping.quarantine_backing();
         }
     }
 

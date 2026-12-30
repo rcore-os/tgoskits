@@ -1,10 +1,55 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::{
+    num::{NonZeroU64, NonZeroUsize},
+    sync::atomic::Ordering,
+};
 
 use crate::{
-    CpuMemoryType, DeviceDma, DmaAccessError, DmaDirection, DmaDomainId, DmaError, DmaMemoryAccess,
-    DmaPhysAddr, DmaSegment, mapping::validate_segments,
+    CpuMemoryType, DeviceDma, DmaAccessError, DmaConstraints, DmaDirection, DmaDomainId, DmaError,
+    DmaMemoryAccess, DmaPhysAddr, DmaSegment, mapping::validate_segments,
 };
+
+#[cfg(target_has_atomic = "64")]
+static NEXT_BIND_REQUEST_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+#[cfg(not(target_has_atomic = "64"))]
+static NEXT_BIND_REQUEST_ID: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(1);
+
+/// Unforgeable proof tying a translated [`SharedBinding`] to the exact
+/// [`DeviceDma::bind_shared`] request that produced its [`SharedPages`].
+///
+/// Fields are private and the type is neither `Clone` nor `Copy`, so a backend
+/// can obtain one only from the [`SharedPages`] passed into `map_shared` and
+/// cannot replay it across requests.
+#[derive(Debug)]
+pub struct SharedBindingProof {
+    request_id: NonZeroU64,
+    domain: DmaDomainId,
+    direction: DmaDirection,
+    constraints: DmaConstraints,
+    len: NonZeroUsize,
+    gate: Arc<DmaMemoryAccess>,
+}
+
+impl SharedBindingProof {
+    fn matches(&self, expected: &BindingRequest) -> bool {
+        self.request_id == expected.request_id
+            && self.domain == expected.domain
+            && self.direction == expected.direction
+            && self.constraints == expected.constraints
+            && self.len == expected.len
+            && Arc::ptr_eq(&self.gate, &expected.gate)
+    }
+}
+
+struct BindingRequest {
+    request_id: NonZeroU64,
+    domain: DmaDomainId,
+    direction: DmaDirection,
+    constraints: DmaConstraints,
+    len: NonZeroUsize,
+    gate: Arc<DmaMemoryAccess>,
+}
 
 /// A checked byte interval within a logical buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +103,7 @@ pub struct SharedPages {
     memory_type: CpuMemoryType,
     _owner: Arc<dyn Send + Sync>,
     access: Arc<DmaMemoryAccess>,
+    bind_request: Option<BindingRequest>,
 }
 
 impl SharedPages {
@@ -105,6 +151,7 @@ impl SharedPages {
             memory_type,
             _owner: owner,
             access,
+            bind_request: None,
         })
     }
 
@@ -137,8 +184,28 @@ impl SharedPages {
         self.memory_type
     }
 
+    /// Returns the unforgeable request proof stamped by [`DeviceDma::bind_shared`].
+    pub fn binding_proof(&self) -> Result<SharedBindingProof, DmaAccessError> {
+        let request = self
+            .bind_request
+            .as_ref()
+            .ok_or(DmaAccessError::WrongOwner)?;
+        Ok(SharedBindingProof {
+            request_id: request.request_id,
+            domain: request.domain,
+            direction: request.direction,
+            constraints: request.constraints,
+            len: request.len,
+            gate: Arc::clone(&request.gate),
+        })
+    }
+
     pub(crate) fn access_gate(&self) -> Arc<DmaMemoryAccess> {
         Arc::clone(&self.access)
+    }
+
+    fn assign_binding_request(&mut self, request: BindingRequest) {
+        self.bind_request = Some(request);
     }
 
     fn check_phys_limit(&self, limit: u64) -> Result<(), DmaAccessError> {
@@ -175,11 +242,13 @@ enum BindingOwner {
     },
     Translated {
         _release: Box<dyn Send + Sync>,
+        proof: SharedBindingProof,
     },
 }
 
 impl SharedBinding {
-    /// Creates a binding from the backend's published segments and release token.
+    /// Creates a binding from the backend's published segments, release token,
+    /// and the [`SharedBindingProof`] obtained from this request's [`SharedPages`].
     ///
     /// # Safety
     ///
@@ -187,11 +256,19 @@ impl SharedBinding {
     /// token must retain the real storage and backend until release. Dropping
     /// it must revoke any installed translations and wait for invalidations
     /// before freeing pages or IOVA. If that cannot be confirmed, it must
-    /// retain the storage and translations in quarantine instead.
-    pub unsafe fn new(segments: Box<[DmaSegment]>, owner: Box<dyn Send + Sync>) -> Self {
+    /// retain the storage and translations in quarantine instead. `proof` must
+    /// come from the exact [`SharedPages`] mapped by these segments.
+    pub unsafe fn new(
+        segments: Box<[DmaSegment]>,
+        owner: Box<dyn Send + Sync>,
+        proof: SharedBindingProof,
+    ) -> Self {
         Self {
             segments,
-            _owner: BindingOwner::Translated { _release: owner },
+            _owner: BindingOwner::Translated {
+                _release: owner,
+                proof,
+            },
         }
     }
 
@@ -213,7 +290,7 @@ impl DeviceDma {
     /// Binds pinned shared pages without copying or starting a device access.
     pub fn bind_shared(
         &self,
-        pages: SharedPages,
+        mut pages: SharedPages,
         direction: DmaDirection,
     ) -> Result<SharedBinding, DmaAccessError> {
         let access = pages.access_gate();
@@ -222,11 +299,34 @@ impl DeviceDma {
         let constraints = self.info().constraints();
         let binding = match self.info().domain() {
             DmaDomainId::Direct => self.bind_shared_direct(pages)?,
-            DmaDomainId::Translated(_) => {
-                if let Some(limit) = self.shared_phys_limit() {
-                    pages.check_phys_limit(limit)?;
+            domain @ DmaDomainId::Translated(_) => {
+                let limit = self
+                    .shared_phys_limit()
+                    .ok_or(DmaAccessError::Unsupported("shared physical address limit"))?;
+                pages.check_phys_limit(limit)?;
+                let expected = BindingRequest {
+                    request_id: next_bind_request_id()?,
+                    domain,
+                    direction,
+                    constraints,
+                    len: pages.len,
+                    gate: Arc::clone(&access),
+                };
+                pages.assign_binding_request(BindingRequest {
+                    request_id: expected.request_id,
+                    domain: expected.domain,
+                    direction: expected.direction,
+                    constraints: expected.constraints,
+                    len: expected.len,
+                    gate: Arc::clone(&expected.gate),
+                });
+                let binding = self.map_shared_translated(pages, direction)?;
+                // Verify the returned binding matches this exact request before
+                // publishing it; mismatched bindings drop via normal release.
+                match &binding._owner {
+                    BindingOwner::Translated { proof, .. } if proof.matches(&expected) => binding,
+                    _ => return Err(DmaAccessError::WrongOwner),
                 }
-                self.map_shared_translated(pages, direction)?
             }
         };
         if validate_segments(constraints, binding.segments())?.get() != len {
@@ -281,6 +381,27 @@ impl DeviceDma {
                 _device: self.clone(),
             },
         })
+    }
+}
+
+fn next_bind_request_id() -> Result<NonZeroU64, DmaAccessError> {
+    #[cfg(target_has_atomic = "64")]
+    {
+        let prev = NEXT_BIND_REQUEST_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| DmaAccessError::IdExhausted)?;
+        NonZeroU64::new(prev).ok_or(DmaAccessError::IdExhausted)
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        let prev = NEXT_BIND_REQUEST_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| DmaAccessError::IdExhausted)?;
+        NonZeroU64::new(prev as u64).ok_or(DmaAccessError::IdExhausted)
     }
 }
 

@@ -1,4 +1,7 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+};
 use core::{
     fmt,
     num::NonZeroUsize,
@@ -39,6 +42,27 @@ const GATE_EXCLUSIVE: usize = usize::MAX - 1;
 
 /// Terminal quarantine state set when rollback or invalidation fails.
 const GATE_QUARANTINED: usize = usize::MAX;
+
+/// Weak, quarantine-only handle to a backing's [`DmaMemoryAccess`] gate.
+///
+/// Holding this handle never retains the underlying mapping, pages, or
+/// exporter, and grants no permission to reserve CPU or device access.
+#[derive(Clone, Debug)]
+pub struct BackingQuarantine(Weak<DmaMemoryAccess>);
+
+impl BackingQuarantine {
+    /// Terminally quarantines the gate if it is still reachable.
+    pub fn quarantine(&self) {
+        if let Some(gate) = self.0.upgrade() {
+            gate.quarantine();
+        }
+    }
+
+    /// Whether the gate is still reachable and terminally quarantined.
+    pub fn is_quarantined(&self) -> bool {
+        self.0.upgrade().is_some_and(|gate| gate.is_quarantined())
+    }
+}
 
 impl DmaMemoryAccess {
     /// Reserves the storage for external CPU access. Hold the guard until that
@@ -428,6 +452,25 @@ impl DmaMapping {
     /// and does not grant access.
     pub fn shares_access_gate(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0.gate, &other.0.gate)
+    }
+
+    /// Whether this handle holds the sole strong reference to the mapping.
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    /// Terminally quarantines the backing's shared access gate.
+    ///
+    /// Existing reservations are undisturbed, and releasing them never clears
+    /// the quarantine state. This method releases no pages or translations.
+    pub fn quarantine_backing(&self) {
+        self.0.gate.quarantine();
+    }
+
+    /// Returns a weak handle capable only of inspecting or quarantining this
+    /// mapping's access gate without retaining the mapping or its backing.
+    pub fn quarantine_handle(&self) -> BackingQuarantine {
+        BackingQuarantine(Arc::downgrade(&self.0.gate))
     }
 
     /// Whether the mapping's shared access gate has been quarantined.
