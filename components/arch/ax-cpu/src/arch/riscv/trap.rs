@@ -43,11 +43,11 @@ impl<'a> KernelTrapFrame<'a> {
 
     /// Applies task-register changes while preserving trap-return privilege.
     pub fn apply_registers(&mut self, updated: &TrapFrame) {
-        let spp = self.raw.0.sstatus.spp();
+        let original_status = self.raw.0.sstatus;
         let kernel_gp = self.raw.0.regs.gp;
         let kernel_tp = self.raw.0.regs.tp;
         self.raw.0 = *updated;
-        self.raw.0.sstatus.set_spp(spp);
+        privilege::preserve_trap_return_privilege(&mut self.raw.0.sstatus, &original_status);
         self.raw.0.regs.gp = kernel_gp;
         self.raw.0.regs.tp = kernel_tp;
     }
@@ -122,7 +122,7 @@ fn handle_page_fault(tf: &mut KernelTrapFrame<'_>, access_flags: PageFaultFlags)
     if crate::trap::call_page_fault_handler_with_parent_irqs(
         vaddr,
         access_flags,
-        tf.raw.0.sstatus.spie(),
+        privilege::interrupted_irqs_enabled(&tf.raw.0.sstatus),
     ) {
         return;
     }
@@ -212,5 +212,5 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
     // Update tf.sstatus to preserve current hardware FS state
     // This replaces the assembly-level FS handling workaround
     #[cfg(feature = "fp-simd")]
-    tf.raw.0.sstatus.set_fs(privilege::read_status().fs());
+    privilege::sync_live_fs(&mut tf.raw.0.sstatus);
 }

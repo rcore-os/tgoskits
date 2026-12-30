@@ -53,6 +53,11 @@ riscv.workspace = true
 loongArch64 = "0.2"
 
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(ax_riscv_privilege, values("s", "m"))',
+] }
+
 [lints.clippy]
 new_without_default = "allow"
 

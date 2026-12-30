@@ -6,9 +6,10 @@
 //! owns its CSRs, trap-return form and assembly control macros.
 
 #[macro_use]
-mod macros;
-
 pub(crate) mod privilege;
+
+#[macro_use]
+mod macros;
 
 pub(crate) mod asm;
 pub(crate) mod barrier;

@@ -10,11 +10,9 @@ pub(crate) mod capability;
 
 #[cfg(all(target_pointer_width = "64", feature = "uspace"))]
 pub(crate) use riscv::register::sstatus::XLEN;
-#[cfg(feature = "uspace")]
-pub use riscv::register::sstatus::{SPP, Sstatus};
 use riscv::{
     asm as riscv_asm,
-    register::{satp, scause, stval, stvec},
+    register::{satp, scause, sstatus::SPP, stval, stvec},
 };
 pub use riscv::{
     interrupt::{
@@ -23,9 +21,93 @@ pub use riscv::{
     },
     register::{
         satp::{Mode as SatpMode, Satp},
-        sstatus::{self, FS},
+        sstatus::{self, FS, Sstatus},
     },
 };
+
+/// Returns the empty saved status image used by a fresh trap frame.
+pub(crate) fn default_status() -> Sstatus {
+    Sstatus::from_bits(0)
+}
+
+/// Returns the privilege domain saved in a trap-return status word.
+pub(crate) fn trap_origin(status: &Sstatus) -> crate::TrapOrigin {
+    match status.spp() {
+        SPP::Supervisor => crate::TrapOrigin::Kernel,
+        SPP::User => crate::TrapOrigin::User,
+    }
+}
+
+/// Preserves trap-return privilege when a probe rewrites the saved registers.
+pub(crate) fn preserve_trap_return_privilege(updated: &mut Sstatus, original: &Sstatus) {
+    updated.set_spp(original.spp());
+}
+
+/// Returns whether the interrupted context had interrupts enabled on entry.
+///
+/// Supervisor trap entry saves the previous interrupt-enable state in SPIE;
+/// trap return copies it back to SIE.
+pub(crate) fn interrupted_irqs_enabled(status: &Sstatus) -> bool {
+    status.spie()
+}
+
+/// Copies the live floating-point status into a saved trap-return status.
+#[cfg(feature = "fp-simd")]
+pub(crate) fn sync_live_fs(status: &mut Sstatus) {
+    status.set_fs(sstatus::read().fs());
+}
+
+/// Updates raw status bits for features whose WARL fields bypass setters.
+#[cfg(feature = "uspace")]
+pub(crate) fn update_status_bits(status: &mut Sstatus, bits: usize, clear: bool) {
+    let raw = status as *mut Sstatus as *mut usize;
+    // SAFETY: `Sstatus` is a transparent wrapper over the status word.
+    unsafe {
+        if clear {
+            *raw &= !bits;
+        } else {
+            *raw |= bits;
+        }
+    }
+}
+
+/// Builds the saved status image that enters user space.
+#[cfg(feature = "uspace")]
+pub(crate) fn initial_user_status() -> Sstatus {
+    let mut status = default_status();
+    // RV64 user code must not depend on a hart's WARL choice for UXL=0.
+    #[cfg(target_pointer_width = "64")]
+    status.set_uxl(XLEN::XLEN64);
+    status.set_spie(true); // enable interrupts
+    status.set_sum(true); // enable user memory access in supervisor mode
+    #[cfg(feature = "fp-simd")]
+    status.set_fs(FS::Initial); // set the FPU to initial state
+    status
+}
+
+/// Normalizes a cloned user context for its return to user mode.
+#[cfg(feature = "uspace")]
+pub(crate) fn prepare_cloned_user_return_status(status: &mut Sstatus) {
+    #[cfg(target_pointer_width = "64")]
+    status.set_uxl(XLEN::XLEN64);
+    status.set_sie(false);
+    status.set_spie(true);
+    status.set_sum(true);
+    #[cfg(feature = "fp-simd")]
+    if matches!(status.fs(), FS::Off) {
+        status.set_fs(FS::Initial);
+    }
+}
+
+/// Returns whether the status image is a valid interruptible user return.
+#[cfg(feature = "uspace")]
+pub(crate) fn is_interruptible_user_return(status: &Sstatus) -> bool {
+    #[cfg(target_pointer_width = "64")]
+    if !matches!(status.try_uxl(), Ok(XLEN::XLEN64)) {
+        return false;
+    }
+    matches!(status.spp(), SPP::User) && !status.sie() && status.spie()
+}
 
 /// Snapshot of the trap cause captured from the supervisor cause CSR.
 #[derive(Clone, Copy, Debug)]
@@ -68,12 +150,6 @@ pub(crate) fn read_trap_cause() -> TrapCause {
 /// Reads the supervisor trap value register.
 pub(crate) fn read_trap_value() -> usize {
     stval::read()
-}
-
-/// Reads the full supervisor status register.
-#[cfg(feature = "fp-simd")]
-pub(crate) fn read_status() -> sstatus::Sstatus {
-    sstatus::read()
 }
 
 /// Reads the floating-point status field of the supervisor status register.

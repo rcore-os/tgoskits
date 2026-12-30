@@ -8,11 +8,7 @@ use core::{
 use ax_memory_addr::VirtAddr;
 pub use riscv::interrupt::supervisor::Exception;
 
-#[cfg(feature = "fp-simd")]
-use super::privilege::FS;
-#[cfg(target_pointer_width = "64")]
-use super::privilege::XLEN;
-use super::privilege::{self, Exception as E, SPP, Sstatus, Trap};
+use super::privilege::{self, Exception as E, Sstatus, Trap};
 pub use crate::uspace_common::{ExceptionKind, ExceptionSyndrome, ReturnReason};
 use crate::{arch::current::context::TrapFrame, trap::PageFaultFlags};
 
@@ -37,17 +33,11 @@ impl UserContext {
     /// Creates a new context with the given entry point, user stack pointer,
     /// and the argument.
     pub fn new(entry: usize, ustack_top: VirtAddr, arg0: usize) -> Self {
-        let mut sstatus = Sstatus::from_bits(0);
-        // RV64 user code must not depend on a hart's WARL choice for UXL=0.
-        #[cfg(target_pointer_width = "64")]
-        sstatus.set_uxl(XLEN::XLEN64);
-        sstatus.set_spie(true); // enable interrupts
-        sstatus.set_sum(true); // enable user memory access in supervisor mode
-        #[cfg(feature = "fp-simd")]
-        sstatus.set_fs(FS::Initial); // set the FPU to initial state
+        let sstatus = privilege::initial_user_status();
 
         #[cfg(feature = "riscv-thead-mae")]
-        {
+        let sstatus = {
+            let mut sstatus = sstatus;
             // Enable standard RISC-V VS plus the legacy XThead status bits used
             // by older C9xx cores. K230 C908V reports standard V in QEMU.
             const SSTATUS_VS_INITIAL: usize = 0x1 << 9;
@@ -57,7 +47,8 @@ impl UserContext {
                 SSTATUS_VS_INITIAL | XTHEAD_LEGACY_VS_MASK,
                 false,
             );
-        }
+            sstatus
+        };
 
         let mut frame = TrapFrame::default();
         frame.regs.a0 = arg0;
@@ -69,15 +60,7 @@ impl UserContext {
 
     /// Normalizes a cloned user context so it can safely return to user mode.
     pub fn prepare_clone_child_return_state(&mut self) {
-        #[cfg(target_pointer_width = "64")]
-        self.0.sstatus.set_uxl(XLEN::XLEN64);
-        self.0.sstatus.set_sie(false);
-        self.0.sstatus.set_spie(true);
-        self.0.sstatus.set_sum(true);
-        #[cfg(feature = "fp-simd")]
-        if matches!(self.0.sstatus.fs(), FS::Off) {
-            self.0.sstatus.set_fs(FS::Initial);
-        }
+        privilege::prepare_cloned_user_return_status(&mut self.0.sstatus);
     }
 
     /// Clears any architecture single-step state after a debug exception.
@@ -96,14 +79,7 @@ impl UserContext {
     /// Returns whether this register image can be restored as an interruptible
     /// user-mode context.
     pub fn has_interruptible_user_return_mode(&self) -> bool {
-        #[cfg(target_pointer_width = "64")]
-        if !matches!(self.0.sstatus.try_uxl(), Ok(XLEN::XLEN64)) {
-            return false;
-        }
-        matches!(self.0.sstatus.spp(), SPP::User)
-            // SIE must stay clear while the trap vector restores registers.
-            && !self.0.sstatus.sie()
-            && self.0.sstatus.spie()
+        privilege::is_interruptible_user_return(&self.0.sstatus)
     }
 
     /// Enters user space without validating the runtime transition.
@@ -186,14 +162,7 @@ impl UserContext {
             log::error!("Invalid parameter: {:x}", bits);
             return;
         }
-        unsafe {
-            let sstatus_ptr = sstatus as *mut Sstatus as *mut usize;
-            if is_clear {
-                *sstatus_ptr &= !bits;
-            } else {
-                *sstatus_ptr |= bits;
-            }
-        }
+        privilege::update_status_bits(sstatus, bits, is_clear);
     }
 }
 

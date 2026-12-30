@@ -6,10 +6,8 @@ use core::mem::{align_of, offset_of, size_of};
 #[cfg(feature = "context")]
 use ax_memory_addr::VirtAddr;
 
-#[cfg(feature = "fp-simd")]
-use super::privilege;
 use super::{
-    privilege::{FS, sstatus},
+    privilege::{self, FS, Sstatus},
     registers::GeneralRegisters,
 };
 #[cfg(feature = "context")]
@@ -116,7 +114,7 @@ pub struct TrapFrame {
     /// Supervisor Exception Program Counter.
     pub sepc: usize,
     /// Supervisor Status Register.
-    pub sstatus: sstatus::Sstatus,
+    pub sstatus: Sstatus,
     /// Tail words keeping the frame 16-byte aligned without implicit padding.
     #[cfg(target_pointer_width = "32")]
     pub reserved: [usize; 2],
@@ -129,7 +127,7 @@ impl Default for TrapFrame {
             Self {
                 regs: GeneralRegisters::default(),
                 sepc: 0,
-                sstatus: sstatus::Sstatus::from_bits(0),
+                sstatus: privilege::default_status(),
                 reserved: [0; 2],
             }
         }
@@ -138,7 +136,7 @@ impl Default for TrapFrame {
             Self {
                 regs: GeneralRegisters::default(),
                 sepc: 0,
-                sstatus: sstatus::Sstatus::from_bits(0),
+                sstatus: privilege::default_status(),
             }
         }
     }
@@ -161,10 +159,7 @@ impl TrapFrame {
 
     /// Returns the privilege domain represented by this register image.
     pub fn origin(&self) -> crate::TrapOrigin {
-        match self.sstatus.spp() {
-            sstatus::SPP::Supervisor => crate::TrapOrigin::Kernel,
-            sstatus::SPP::User => crate::TrapOrigin::User,
-        }
+        privilege::trap_origin(&self.sstatus)
     }
 
     /// Gets the 0th syscall argument.

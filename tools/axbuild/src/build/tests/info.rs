@@ -1,7 +1,8 @@
 use super::*;
 use crate::build::info::{
-    package_enables_feature, package_enables_mmu, package_enables_mmu_with_defaults,
-    package_mmu_enabled, toolchain_rustflags, toolchain_rustflags_for_mmu,
+    AtomicBuildScope, AtomicMode, mapped_atomic_mode, package_enables_feature, package_enables_mmu,
+    package_enables_mmu_with_defaults, package_mmu_enabled, toolchain_rustflags,
+    toolchain_rustflags_for_mmu,
 };
 
 fn prepare_rustflags_cargo(
@@ -177,12 +178,75 @@ fn build_config_rustflags_extend_only_the_active_environment_source() {
     }
 }
 
-fn atomic_mode_cfgs(flags: &[String]) -> Vec<&str> {
+fn target_rustflags_from_config(cargo: &Cargo) -> Vec<String> {
+    let target = std::path::Path::new(&cargo.target)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(&cargo.target);
+    let mut flags = Vec::new();
+    if let Some(path) = &cargo.extra_config
+        && let Ok(source) = fs::read_to_string(path)
+        && let Ok(table) = toml::from_str::<toml::Table>(&source)
+        && let Some(values) = table
+            .get("target")
+            .and_then(|targets| targets.get(target))
+            .and_then(|target| target.get("rustflags"))
+            .and_then(toml::Value::as_array)
+    {
+        flags.extend(
+            values
+                .iter()
+                .filter_map(|value| value.as_str().map(str::to_owned)),
+        );
+    }
+    flags.extend(inline_target_rustflags(cargo));
+    flags
+}
+
+fn effective_rustflags(cargo: &Cargo) -> Vec<String> {
+    if let Some(value) = cargo.env.get("CARGO_ENCODED_RUSTFLAGS") {
+        return value
+            .split('\x1f')
+            .filter(|flag| !flag.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(value) = cargo
+        .env
+        .get("RUSTFLAGS")
+        .or_else(|| cargo.env.get("CARGO_BUILD_RUSTFLAGS"))
+    {
+        return value.split_whitespace().map(str::to_owned).collect();
+    }
+    let target_key = std::path::Path::new(&cargo.target)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(&cargo.target);
+    let target_env = format!(
+        "CARGO_TARGET_{}_RUSTFLAGS",
+        target_key
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() {
+                    character.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    );
+    if let Some(value) = cargo.env.get(&target_env) {
+        return value.split_whitespace().map(str::to_owned).collect();
+    }
+    target_rustflags_from_config(cargo)
+}
+
+fn image_cfgs<'a>(flags: &'a [String], prefix: &str) -> Vec<&'a str> {
     flags
         .windows(2)
         .filter(|pair| pair[0] == "--cfg")
         .map(|pair| pair[1].as_str())
-        .filter(|flag| flag.starts_with("ax_atomic_mode="))
+        .filter(|flag| flag.starts_with(prefix))
         .collect()
 }
 
@@ -232,16 +296,8 @@ fn atomic_mode_selection_covers_final_image_matrix() {
             Some(1),
             Some(RiscvPrivilege::Supervisor),
             vec![],
+            Some("s"),
             Some("bare_s_single"),
-        ),
-        (
-            false,
-            "someboot",
-            "riscv32imac-unknown-none-elf",
-            Some(1),
-            Some(RiscvPrivilege::Machine),
-            vec![],
-            Some("bare_m_single"),
         ),
         (
             false,
@@ -251,14 +307,26 @@ fn atomic_mode_selection_covers_final_image_matrix() {
             None,
             vec![],
             None,
+            None,
+        ),
+        (
+            false,
+            "someboot",
+            "riscv64gc-unknown-none-elf",
+            Some(4),
+            Some(RiscvPrivilege::Supervisor),
+            vec![],
+            Some("s"),
+            None,
         ),
         (
             false,
             "someboot",
             "aarch64-unknown-none-softfloat",
             Some(4),
-            Some(RiscvPrivilege::Machine),
+            None,
             vec![],
+            None,
             None,
         ),
         (
@@ -269,6 +337,7 @@ fn atomic_mode_selection_covers_final_image_matrix() {
             None,
             vec![],
             None,
+            None,
         ),
         (
             true,
@@ -277,6 +346,7 @@ fn atomic_mode_selection_covers_final_image_matrix() {
             Some(1),
             Some(RiscvPrivilege::Supervisor),
             vec![],
+            Some("s"),
             Some("arceos_rv32_musl_s_single"),
         ),
         (
@@ -287,6 +357,7 @@ fn atomic_mode_selection_covers_final_image_matrix() {
             None,
             vec![],
             None,
+            None,
         ),
         (
             true,
@@ -296,9 +367,30 @@ fn atomic_mode_selection_covers_final_image_matrix() {
             None,
             vec![],
             None,
+            None,
+        ),
+        (
+            true,
+            "arceos-test-suit",
+            "riscv64gc-unknown-none-elf",
+            None,
+            Some(RiscvPrivilege::Supervisor),
+            vec![],
+            Some("s"),
+            None,
         ),
     ];
-    for (std_build, package, target, max_cpu_num, riscv_privilege, features, expected) in cases {
+    for (
+        std_build,
+        package,
+        target,
+        max_cpu_num,
+        riscv_privilege,
+        features,
+        expected_privilege,
+        expected_atomic,
+    ) in cases
+    {
         let info = CommonConfig {
             max_cpu_num,
             riscv_privilege,
@@ -310,17 +402,56 @@ fn atomic_mode_selection_covers_final_image_matrix() {
         } else {
             prepare_bare_atomic(info, package, target, &metadata).unwrap()
         };
-        let flags = inline_target_rustflags(&cargo);
-        let cfgs = atomic_mode_cfgs(&flags);
-        match expected {
-            Some(mode) => assert_eq!(
-                cfgs,
-                [format!("ax_atomic_mode=\"{mode}\"")],
-                "{package} {target}"
+        let flags = effective_rustflags(&cargo);
+        let privilege_cfgs = image_cfgs(&flags, "ax_riscv_privilege=");
+        let atomic_cfgs = image_cfgs(&flags, "ax_atomic_mode=");
+        match expected_privilege {
+            Some(privilege) => assert_eq!(
+                privilege_cfgs,
+                [format!("ax_riscv_privilege=\"{privilege}\"")],
+                "{package} {target}: {flags:?}"
             ),
-            None => assert!(cfgs.is_empty(), "{package} {target}: {flags:?}"),
+            None => assert!(privilege_cfgs.is_empty(), "{package} {target}: {flags:?}"),
         }
+        match expected_atomic {
+            Some(mode) => assert_eq!(
+                atomic_cfgs,
+                [format!("ax_atomic_mode=\"{mode}\"")],
+                "{package} {target}: {flags:?}"
+            ),
+            None => assert!(atomic_cfgs.is_empty(), "{package} {target}: {flags:?}"),
+        }
+        assert_eq!(cargo.env.get("AX_TARGET"), Some(&target.to_string()));
+        assert!(
+            !cargo
+                .features
+                .iter()
+                .any(|feature| feature.rsplit('/').next() == Some("smp")),
+            "{package} {target} unexpectedly enabled SMP: {:?}",
+            cargo.features
+        );
     }
+}
+
+#[test]
+fn atomic_mode_mapping_retains_t1_machine_contract() {
+    let std_scope = AtomicBuildScope::ArceosStd {
+        effective_target: "riscv32gc-unknown-linux-musl",
+    };
+    assert_eq!(
+        mapped_atomic_mode(RiscvPrivilege::Supervisor, AtomicBuildScope::Bare),
+        Some(AtomicMode::BareS)
+    );
+    assert_eq!(
+        mapped_atomic_mode(RiscvPrivilege::Machine, AtomicBuildScope::Bare),
+        Some(AtomicMode::BareM)
+    );
+    assert_eq!(AtomicMode::BareM.cfg_value(), "bare_m_single");
+    assert_eq!(
+        mapped_atomic_mode(RiscvPrivilege::Supervisor, std_scope),
+        Some(AtomicMode::ArceosRv32MuslS)
+    );
+    assert_eq!(mapped_atomic_mode(RiscvPrivilege::Machine, std_scope), None);
 }
 
 #[test]
@@ -373,9 +504,58 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
                 riscv_privilege: Some(RiscvPrivilege::Supervisor),
                 ..CommonConfig::default()
             },
+            "arceos-helloworld",
+            "riscv32imac-unknown-none-elf",
+            "SMP",
+        ),
+        (
+            CommonConfig {
+                max_cpu_num: Some(1),
+                ..CommonConfig::default()
+            },
             "someboot",
             "thumbv6m-unknown-none-eabi",
             "no supported atomic backend",
+        ),
+        (
+            CommonConfig {
+                max_cpu_num: Some(4),
+                riscv_privilege: Some(RiscvPrivilege::Supervisor),
+                ..CommonConfig::default()
+            },
+            "someboot",
+            "aarch64-unknown-none-softfloat",
+            "not a RISC-V kernel target",
+        ),
+        (
+            CommonConfig {
+                max_cpu_num: Some(1),
+                riscv_privilege: Some(RiscvPrivilege::Machine),
+                ..CommonConfig::default()
+            },
+            "someboot",
+            "riscv32imac-unknown-none-elf",
+            "#3613",
+        ),
+        (
+            CommonConfig {
+                max_cpu_num: Some(4),
+                riscv_privilege: Some(RiscvPrivilege::Machine),
+                ..CommonConfig::default()
+            },
+            "someboot",
+            "riscv64gc-unknown-none-elf",
+            "#3613",
+        ),
+        (
+            CommonConfig {
+                max_cpu_num: Some(1),
+                riscv_privilege: Some(RiscvPrivilege::Supervisor),
+                ..CommonConfig::default()
+            },
+            "someboot",
+            "riscv64gc-unknown-linux-musl",
+            "hosted Linux/Android",
         ),
     ];
     for (info, package, target, expected) in bare_cases {
@@ -403,7 +583,7 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
             },
             "arceos-test-suit",
             "riscv32imac-unknown-none-elf",
-            "supervisor mode",
+            "machine-mode kernel image",
         ),
         (
             CommonConfig {
@@ -441,9 +621,49 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
                 riscv_privilege: Some(RiscvPrivilege::Supervisor),
                 ..CommonConfig::default()
             },
+            "arceos-helloworld",
+            "riscv32imac-unknown-none-elf",
+            "SMP",
+        ),
+        (
+            CommonConfig {
+                max_cpu_num: Some(1),
+                riscv_privilege: Some(RiscvPrivilege::Supervisor),
+                ..CommonConfig::default()
+            },
             "arceos-test-suit",
             "riscv32gc-unknown-linux-musl",
             "hosted Linux/Android",
+        ),
+        (
+            CommonConfig {
+                max_cpu_num: Some(1),
+                riscv_privilege: Some(RiscvPrivilege::Supervisor),
+                ..CommonConfig::default()
+            },
+            "arceos-test-suit",
+            "riscv64gc-unknown-linux-musl",
+            "hosted Linux/Android",
+        ),
+        (
+            CommonConfig {
+                max_cpu_num: Some(4),
+                riscv_privilege: Some(RiscvPrivilege::Supervisor),
+                ..CommonConfig::default()
+            },
+            "arceos-test-suit",
+            "aarch64-unknown-none-softfloat",
+            "not a RISC-V kernel target",
+        ),
+        (
+            CommonConfig {
+                max_cpu_num: Some(1),
+                riscv_privilege: Some(RiscvPrivilege::Machine),
+                ..CommonConfig::default()
+            },
+            "arceos-test-suit",
+            "riscv64gc-unknown-none-elf",
+            "#3613",
         ),
     ];
     for (info, package, target, expected) in std_cases {
@@ -452,6 +672,28 @@ fn atomic_mode_rejects_missing_or_conflicting_configuration() {
             .to_string();
         assert!(error.contains(expected), "{error}");
     }
+
+    let cargo = prepare_bare_atomic(
+        CommonConfig {
+            max_cpu_num: Some(1),
+            riscv_privilege: Some(RiscvPrivilege::Supervisor),
+            no_default_features: true,
+            ..CommonConfig::default()
+        },
+        "arceos-helloworld",
+        "riscv32imac-unknown-none-elf",
+        &metadata,
+    )
+    .unwrap();
+    let flags = effective_rustflags(&cargo);
+    assert_eq!(
+        image_cfgs(&flags, "ax_riscv_privilege="),
+        ["ax_riscv_privilege=\"s\""]
+    );
+    assert_eq!(
+        image_cfgs(&flags, "ax_atomic_mode="),
+        ["ax_atomic_mode=\"bare_s_single\""]
+    );
 }
 
 #[test]
@@ -466,6 +708,13 @@ fn atomic_mode_rejects_manual_and_removed_rustflags() {
         (
             CommonConfig {
                 rustflags: vec!["--cfg".into(), "ax_atomic_mode=\"bare_s_single\"".into()],
+                ..base.clone()
+            },
+            "manually",
+        ),
+        (
+            CommonConfig {
+                rustflags: vec!["--cfg".into(), "ax_riscv_privilege=\"s\"".into()],
                 ..base.clone()
             },
             "manually",
@@ -533,10 +782,22 @@ fn atomic_mode_cfgs_follow_active_environment_rustflags() {
     assert!(
         flags
             .windows(2)
+            .any(|pair| pair == ["--cfg", "ax_riscv_privilege=\"s\""]),
+        "missing S-mode privilege cfg in active rustflags: {flags:?}"
+    );
+    assert!(
+        flags
+            .windows(2)
             .any(|pair| pair == ["--cfg", "ax_atomic_mode=\"arceos_rv32_musl_s_single\""]),
         "missing ArceOS S-mode atomic cfg in active rustflags: {flags:?}"
     );
     assert!(!std_cargo.env.contains_key("RUSTFLAGS"));
+    assert!(
+        !std_cargo
+            .features
+            .iter()
+            .any(|feature| feature.rsplit('/').next() == Some("smp"))
+    );
 
     let bare_cargo = prepare_bare_atomic(
         CommonConfig {
@@ -558,10 +819,20 @@ fn atomic_mode_cfgs_follow_active_environment_rustflags() {
     assert!(
         flags
             .windows(2)
+            .any(|pair| pair == ["--cfg", "ax_riscv_privilege=\"s\""]),
+        "missing S-mode privilege cfg in active rustflags: {flags:?}"
+    );
+    assert!(
+        flags
+            .windows(2)
             .any(|pair| pair == ["--cfg", "ax_atomic_mode=\"bare_s_single\""]),
         "missing bare S-mode atomic cfg in active rustflags: {flags:?}"
     );
     assert!(!bare_cargo.env.contains_key("RUSTFLAGS"));
+    assert_eq!(
+        bare_cargo.env.get("AX_TARGET"),
+        Some(&"riscv32imac-unknown-none-elf".to_string())
+    );
 }
 
 #[test]
@@ -572,6 +843,7 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
         riscv_privilege: Some(RiscvPrivilege::Supervisor),
         ..CommonConfig::default()
     };
+    validate_qemu_atomic_smp("riscv32imac-unknown-none-elf", &base, &metadata, None, None).unwrap();
     validate_qemu_atomic_smp(
         "riscv32imac-unknown-none-elf",
         &base,
@@ -590,6 +862,15 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("-smp 2"), "{error}");
+    // CLI --smp overrides the configured QEMU -smp before launch.
+    validate_qemu_atomic_smp(
+        "riscv32imac-unknown-none-elf",
+        &base,
+        &metadata,
+        Some(1),
+        Some(2),
+    )
+    .unwrap();
     let error = validate_qemu_atomic_smp(
         "riscv32imac-unknown-none-elf",
         &base,
@@ -599,7 +880,32 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("cli/max_cpu_num=2"), "{error}");
+    assert!(error.contains("--smp 2"), "{error}");
+    let hard_limit = CommonConfig {
+        max_cpu_num: Some(2),
+        riscv_privilege: Some(RiscvPrivilege::Supervisor),
+        ..CommonConfig::default()
+    };
+    let error = validate_qemu_atomic_smp(
+        "riscv32imac-unknown-none-elf",
+        &hard_limit,
+        &metadata,
+        None,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("max_cpu_num=2"), "{error}");
+    let error = validate_qemu_atomic_smp(
+        "riscv32imac-unknown-none-elf",
+        &hard_limit,
+        &metadata,
+        Some(1),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("max_cpu_num=2"), "{error}");
     let missing = CommonConfig {
         riscv_privilege: Some(RiscvPrivilege::Supervisor),
         ..CommonConfig::default()
@@ -614,6 +920,35 @@ fn qemu_smp_must_match_single_hart_atomic_mode() {
     .unwrap_err()
     .to_string();
     assert!(error.contains("--smp 1"), "{error}");
+    let machine = CommonConfig {
+        max_cpu_num: Some(1),
+        riscv_privilege: Some(RiscvPrivilege::Machine),
+        ..CommonConfig::default()
+    };
+    let error = validate_qemu_atomic_smp(
+        "riscv32imac-unknown-none-elf",
+        &machine,
+        &metadata,
+        None,
+        Some(1),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("#3613"), "{error}");
+    let no_privilege = CommonConfig {
+        max_cpu_num: Some(1),
+        ..CommonConfig::default()
+    };
+    let error = validate_qemu_atomic_smp(
+        "riscv32imac-unknown-none-elf",
+        &no_privilege,
+        &metadata,
+        None,
+        Some(1),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("riscv_privilege"), "{error}");
     validate_qemu_atomic_smp(
         "riscv64gc-unknown-none-elf",
         &CommonConfig {
