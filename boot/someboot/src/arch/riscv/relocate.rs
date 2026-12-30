@@ -1,5 +1,7 @@
 use super::entry::_head;
-use crate::{consts::VM_LOAD_ADDRESS, elf::hot};
+use crate::consts::VM_LOAD_ADDRESS;
+#[cfg(target_arch = "riscv64")]
+use crate::elf::hot;
 
 const R_RISCV_RELATIVE: u32 = 3;
 
@@ -31,6 +33,7 @@ pub(crate) fn try_apply() -> bool {
 /// # Safety
 /// `window_paddr` must be the readable, aligned, immutable two-page handoff
 /// window and the caller must run at the physical entry with translation off.
+#[cfg(target_arch = "riscv64")]
 pub unsafe extern "C" fn apply_hot(window_paddr: usize) -> usize {
     let image = sym_addr!(_head);
     let rela = ext_sym_addr!(__rela_dyn_begin)..ext_sym_addr!(__rela_dyn_end);
@@ -51,6 +54,7 @@ pub fn reset() {
 }
 
 /// Restores linked addresses after switching to the high mapping.
+#[cfg(target_arch = "riscv64")]
 pub fn reset_hot() {
     // SAFETY: only the boot hart is running, the final mapping is live, and
     // the physical pass validated the same RISC-V relative relocations.

@@ -36,7 +36,7 @@ ${ld_rela_dyn}
     .eh_frame_hdr : ALIGN(4) {
         *(.eh_frame_hdr)
     }
-_kexec_entry_offset = ABSOLUTE(_kexec_entry - VM_LOAD_ADDRESS);
+${kexec_entry_offset}
 
 ${ld_bss}
 

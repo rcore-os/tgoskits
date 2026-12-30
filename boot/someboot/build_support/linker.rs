@@ -177,9 +177,42 @@ const RISCV64_REPLACEMENTS: &[(&str, &str)] = &[
     ("${cpu_stack_align}", ". = ALIGN(PAGE_SIZE);"),
     ("${discard_options}", ""),
     ("${discard_dynamic_extra}", ""),
+    (
+        "${kexec_entry_offset}",
+        "_kexec_entry_offset = ABSOLUTE(_kexec_entry - VM_LOAD_ADDRESS);",
+    ),
 ];
 
-const RISCV32_REPLACEMENTS: &[(&str, &str)] = RISCV64_REPLACEMENTS;
+const RISCV32_REPLACEMENTS: &[(&str, &str)] = &[
+    ("${text_output}", ""),
+    ("${rodata_extra}", "*(.srodata .srodata.*)"),
+    ("${data_extra}", ""),
+    ("${cpu_local_arch_symbols}", ""),
+    ("${tdata_align}", "ALIGN(8)"),
+    ("${tdata_output}", ""),
+    (
+        "${post_tdata_sections}",
+        r#"
+    .dynamic : ALIGN(8) {
+        *(.dynamic)
+    }
+    .got : ALIGN(8) {
+        *(.got .got.*)
+    }"#,
+    ),
+    ("${edata_align}", ""),
+    ("${bss_start_before_tbss}", ""),
+    ("${bss_start_after_tbss}", "__bss_start = .;"),
+    ("${tbss_align}", "ALIGN(8)"),
+    ("${tbss_output}", ""),
+    ("${pre_sbss_align}", ""),
+    ("${sbss_extra}", "*(.sbss.*)"),
+    ("${bss_output}", ""),
+    ("${cpu_stack_align}", ". = ALIGN(PAGE_SIZE);"),
+    ("${discard_options}", ""),
+    ("${discard_dynamic_extra}", ""),
+    ("${kexec_entry_offset}", ""),
+];
 
 pub fn render_linker_script(arch: LinkerArch, config: LinkerConfig) -> String {
     let template = arch.template();
