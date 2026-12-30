@@ -2,6 +2,7 @@
 #include "control.h"
 #include <time.h>
 #include "../../include/cmsg_next.h"
+#include "../../include/wait_state.h"
 
 struct response {
     struct nlmsghdr h;
@@ -530,6 +531,36 @@ static void check_ipv6(int fd, int index)
     ipv6_change(fd, index, RTM_DELADDR, &local, EADDRNOTAVAIL);
 }
 
+// The first datagram already exceeds the receive budget. A blocked sender
+// must recheck the destination after a dequeue or the last receiver close.
+static void blocked_unicast(int tx, int rx, struct sockaddr_nl *dest, int release)
+{
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t sender = fork();
+    CHECK(sender >= 0);
+    char byte = 0;
+    if (!sender) {
+        CHECK(close(rx) == 0 && close(ready[0]) == 0);
+        CHECK(write(ready[1], "r", 1) == 1);
+        ssize_t n = sendto(tx, "y", 1, 0, (void *)dest, sizeof(*dest));
+        if (release)
+            CHECK(n == -1 && errno == ECONNREFUSED);
+        else
+            CHECK(n == 1);
+        _exit(0);
+    }
+    CHECK(close(ready[1]) == 0 && read(ready[0], &byte, 1) == 1);
+    CHECK(close(ready[0]) == 0);
+    wait_until_sleeping(sender);
+    if (release)
+        CHECK(close(rx) == 0);
+    else
+        CHECK(recv(rx, &byte, 1, MSG_DONTWAIT) == 1 && byte == 0);
+    int status;
+    CHECK(waitpid(sender, &status, 0) == sender && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
 static void netlink_buffers(void)
 {
     int tx = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
@@ -557,11 +588,12 @@ static void netlink_buffers(void)
     CHECK(sendto(tx, data, limit, MSG_DONTWAIT, (void *)&dest, len) == (ssize_t)limit);
     CHECK(recv(rx, &byte, 1, MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC) == (ssize_t)limit);
     CHECK(sendto(tx, "x", 1, MSG_DONTWAIT, (void *)&dest, len) == -1 && errno == EAGAIN);
-    CHECK(recv(rx, &byte, 1, MSG_DONTWAIT) == 1 && byte == 0);
-    CHECK(sendto(tx, "y", 1, MSG_DONTWAIT, (void *)&dest, len) == 1);
+    blocked_unicast(tx, rx, &dest, 0);
     CHECK(recv(rx, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'y');
+    CHECK(sendto(tx, data, limit, MSG_DONTWAIT, (void *)&dest, len) == (ssize_t)limit);
+    blocked_unicast(tx, rx, &dest, 1);
     free(data);
-    CHECK(close(rx) == 0 && close(tx) == 0);
+    CHECK(close(tx) == 0);
 }
 
 void check_routes(int fd, int tap, int index, const uint8_t *gateway)

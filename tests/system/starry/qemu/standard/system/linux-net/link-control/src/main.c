@@ -690,6 +690,15 @@ int main(void)
         struct sockaddr_nl destination = {.nl_family = AF_NETLINK, .nl_pid = 1};
         CHECK(sendto(event, "event", 5, 0, (void *)&destination, sizeof(destination)) == -1 && errno == EPERM);
         check_protocols();
+        // The inherited descriptor and a new socket can use the same
+        // (protocol, port) in distinct network namespaces.
+        struct sockaddr_nl original_port;
+        socklen_t original_size = sizeof(original_port);
+        CHECK(getsockname(nl, (void *)&original_port, &original_size) == 0);
+        int shadow = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+        CHECK(shadow >= 0 && original_port.nl_pid != 0);
+        CHECK(bind(shadow, (void *)&original_port, original_size) == 0);
+        CHECK(close(shadow) == 0);
         struct ifreq test = {.ifr_name = "tapprobe0"};
         int ipv4 = socket(AF_INET, SOCK_DGRAM, 0);
         CHECK(ipv4 >= 0 && ioctl(ipv4, SIOCGIFINDEX, &test) == -1 && errno == ENODEV);

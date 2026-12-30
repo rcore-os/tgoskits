@@ -7,6 +7,7 @@
 #include <time.h>
 #include <linux/errqueue.h>
 #include <net/if.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
 #include <linux/sched.h>
@@ -53,6 +54,14 @@ static void close_fd(int fd)
     }
 }
 
+static int quickack(int fd)
+{
+    int value = -1;
+    socklen_t len = sizeof(value);
+    CHECK(getsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &value, &len) == 0 && len == sizeof(value));
+    return value;
+}
+
 static void stream(int family)
 {
     int listener = socket(family, SOCK_STREAM, 0);
@@ -62,12 +71,22 @@ static void stream(int family)
     struct sockaddr *addr = family == AF_INET ? (void *)&v4 : (void *)&v6;
     socklen_t len = family == AF_INET ? sizeof(v4) : sizeof(v6);
     CHECK(listener >= 0 && client >= 0);
+    int mode = 0;
+    CHECK(quickack(client) == 1);
+    CHECK(setsockopt(client, IPPROTO_TCP, TCP_QUICKACK, &mode, sizeof(mode)) == 0);
+    CHECK(quickack(client) == 0);
     CHECK(bind(listener, addr, len) == 0 && listen(listener, 4) == 0);
     CHECK(getsockname(listener, addr, &len) == 0);
     CHECK(connect(client, addr, len) == 0);
+    CHECK(quickack(client) == 1);
+    mode = 1;
+    CHECK(setsockopt(client, IPPROTO_TCP, TCP_QUICKACK, &mode, sizeof(mode)) == 0);
     ready(listener);
     int server = accept(listener, NULL, NULL);
     CHECK(server >= 0);
+    mode = 2;
+    CHECK(setsockopt(server, IPPROTO_TCP, TCP_QUICKACK, &mode, sizeof(mode)) == 0);
+    CHECK(quickack(server) == 1);
     CHECK(send(client, "abc", 3, 0) == 3);
     CHECK(shutdown(client, SHUT_WR) == 0);
     ready(server);

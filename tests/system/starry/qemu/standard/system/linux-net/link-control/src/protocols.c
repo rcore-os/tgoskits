@@ -29,6 +29,22 @@ static void ports(int protocol)
     CHECK(close(dup) == 0 && close(b) == 0);
 }
 
+static void automatic_ports(void)
+{
+    struct nlmsghdr noop = {.nlmsg_len = NLMSG_HDRLEN, .nlmsg_type = NLMSG_NOOP,
+                            .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK};
+    int first = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    int other = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    CHECK(first >= 0 && other >= 0);
+    CHECK(write(first, &noop, sizeof(noop)) == sizeof(noop));
+    CHECK(write(other, &noop, sizeof(noop)) == sizeof(noop));
+    struct sockaddr_nl a = address(first), b = address(other);
+    CHECK(a.nl_pid == (uint32_t)getpid() && (int32_t)b.nl_pid < -4096);
+    int duplicate = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    CHECK(duplicate >= 0 && bind(duplicate, (void *)&b, sizeof(b)) == -1 && errno == EADDRINUSE);
+    CHECK(close(duplicate) == 0 && close(other) == 0 && close(first) == 0);
+}
+
 static void memberships(void)
 {
     int fd = bound(NETLINK_ROUTE, 1), high = 33, low = 1;
@@ -41,6 +57,13 @@ static void memberships(void)
         CHECK(address(fd).nl_groups == bits[0]);
         if (!i) CHECK(setsockopt(fd, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &low, sizeof(low)) == 0);
     }
+    struct sockaddr_nl same = address(fd);
+    same.nl_groups = 2;
+    CHECK(bind(fd, (void *)&same, sizeof(same)) == 0);
+    uint32_t bits[2] = {0};
+    socklen_t n = sizeof(bits);
+    CHECK(getsockopt(fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, bits, &n) == 0);
+    CHECK(n == sizeof(bits) && bits[0] == 2 && bits[1] == 1);
     CHECK(close(fd) == 0);
 }
 
@@ -139,6 +162,7 @@ static void controller(void)
 
 void check_protocols(void)
 {
+    automatic_ports();
     ports(NETLINK_ROUTE);
     ports(NETLINK_GENERIC);
     ports(NETLINK_KOBJECT_UEVENT);
