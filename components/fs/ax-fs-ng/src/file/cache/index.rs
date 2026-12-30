@@ -40,6 +40,7 @@ impl PageIndex {
         }
     }
 
+    #[cfg(any(test, feature = "vfs"))]
     pub(super) fn try_lock(&self) -> Option<IndexEdit<'_>> {
         let owner = self.owner.try_lock()?;
         let pages = self.resident.try_lock_irqsave()?.take();
