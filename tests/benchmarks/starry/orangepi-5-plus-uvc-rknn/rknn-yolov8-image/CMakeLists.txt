@@ -4,6 +4,10 @@ project(rknn_yolov8_image C CXX)
 
 enable_testing()
 
+set(UVC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../orangepi-5-plus-uvc")
+add_library(linux_uvc STATIC "${UVC_DIR}/linux_uvc.c")
+target_include_directories(linux_uvc PUBLIC "${UVC_DIR}")
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -110,6 +114,7 @@ target_link_libraries(rknn_yolov8_image
 )
 
 target_link_libraries(rknn_yolov8_stream
+    linux_uvc
     imageutils
     fileutils
     imagedrawing
@@ -119,6 +124,7 @@ target_link_libraries(rknn_yolov8_stream
 )
 
 target_link_libraries(rknn_yolov8_bench
+    linux_uvc
     imageutils
     fileutils
     ${LIBRKNNRT}
@@ -132,7 +138,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(rknn_yolov8_image Threads::Threads)
     target_link_libraries(rknn_yolov8_stream Threads::Threads)
     target_link_libraries(rknn_yolov8_bench Threads::Threads)
-    target_link_libraries(uvc_capture_mjpeg_selftest PRIVATE dl)
+    target_link_libraries(uvc_capture_mjpeg_selftest PRIVATE linux_uvc dl Threads::Threads)
 endif()
 
 install(TARGETS rknn_yolov8_image DESTINATION .)

@@ -28,11 +28,13 @@ case "$inner_arch" in
         install -m644 "$qemu_data/opensbi-riscv64-generic-fw_dynamic.bin" "$dst/opensbi.bin"
         install -m644 "$assets"/{inner.bin,init.cpio} "$dst/"
         ;;
-    x86_64)
-        mkdir -p "$dst/qemu-data"
-        for rom in kvmvapic.bin bios-256k.bin; do
-            install -m644 "$qemu_data/$rom" "$dst/qemu-data/"
-        done
+    x86_64|loongarch64)
+        if [[ $inner_arch == x86_64 ]]; then
+            mkdir -p "$dst/qemu-data"
+            for rom in kvmvapic.bin bios-256k.bin; do
+                install -m644 "$qemu_data/$rom" "$dst/qemu-data/"
+            done
+        fi
         install -m644 "$assets"/OVMF_{CODE,VARS}.fd "$dst/"
         cp -a "$assets/esp" "$dst/"
         ;;

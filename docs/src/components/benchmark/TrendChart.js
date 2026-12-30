@@ -78,8 +78,10 @@ function isWorseThanBaseline(value, baseline, direction) {
  * Every line carries its own baseline, drawn as a dashed horizontal line in
  * the colour of the line and labelled with its value, and the points that are
  * worse than it are marked in red. `comparisons` are measurements of other
- * systems, drawn as solid reference lines. With every line switched off the
- * frame, the axes and the legend stay, so a series can be switched back on.
+ * systems, drawn as solid reference lines. A line marked `linux` is the
+ * same-round Linux measurement drawn dashed, without a Starry baseline or
+ * regression colouring. With every line switched off the frame, the axes and
+ * the legend stay, so a series can be switched back on.
  */
 export default function TrendChart({
   builds,
@@ -203,6 +205,7 @@ export default function TrendChart({
         color: line.color,
         value: line.values[active],
         baseline: line.baseline,
+        linux: line.linux,
       });
     }
     for (const reference of references) {
@@ -221,18 +224,18 @@ export default function TrendChart({
     allLines[0] ? formatValue(allLines[0].values[count - 1], unit) : '—'
   }`;
 
-  const renderPoints = (values, color, baseline, direction, keyPrefix) =>
+  const renderPoints = (values, color, baseline, direction, keyPrefix, linux = false) =>
     values.map((value, index) => {
       if (!isFiniteNumber(value)) return null;
       const worse = isWorseThanBaseline(value, baseline, direction);
       return (
         <circle
           key={`${keyPrefix}-${index}`}
-          className={worse ? styles.pointBelow : styles.point}
+          className={linux ? styles.linuxPoint : worse ? styles.pointBelow : styles.point}
           cx={xAt(index)}
           cy={yAt(value)}
           r={index === currentIndex ? 4 : index === active ? 3.5 : 2.5}
-          style={worse ? undefined : {fill: color}}
+          style={linux || worse ? undefined : {fill: color}}
         />
       );
     });
@@ -353,8 +356,19 @@ export default function TrendChart({
           ))}
           {lines.map((line) => (
             <g key={line.id}>
-              <path className={styles.line} d={linePath(line.values, xAt, yAt)} style={{stroke: line.color}} />
-              {renderPoints(line.values, line.color, line.baseline, line.direction, line.id)}
+              <path
+                className={line.linux ? `${styles.line} ${styles.linuxLine}` : styles.line}
+                d={linePath(line.values, xAt, yAt)}
+                style={{stroke: line.color}}
+              />
+              {renderPoints(
+                line.values,
+                line.color,
+                line.baseline,
+                line.direction,
+                line.id,
+                line.linux,
+              )}
             </g>
           ))}
           {active !== null && (
@@ -385,7 +399,10 @@ export default function TrendChart({
           <div className={styles.tooltipRows}>
             {rows.map((row) => (
               <div className={styles.tooltipRow} key={row.key}>
-                <span className={styles.swatch} style={{background: row.color}} />
+                <span
+                  className={row.linux ? styles.swatchLinux : styles.swatch}
+                  style={row.linux ? undefined : {background: row.color}}
+                />
                 <span className={styles.tooltipName}>{row.title}</span>
                 <span>{row.compare ? comparisonText(row.value, unit) : formatValue(row.value, unit)}</span>
                 <span className={styles.tooltipDelta}>
@@ -399,8 +416,11 @@ export default function TrendChart({
         </div>
       )}
       <div className={styles.legendBar}>
-        {allLines.map((line) =>
-          onToggle ? (
+        {allLines.map((line) => {
+          const toggleable = onToggle && line.toggleable !== false;
+          const swatch = line.linux ? styles.swatchLinux : styles.swatch;
+          const swatchStyle = line.linux ? undefined : {background: line.color};
+          return toggleable ? (
             <button
               key={line.id}
               type="button"
@@ -408,16 +428,24 @@ export default function TrendChart({
               aria-pressed={!line.hidden}
               title={line.hidden ? '在图表中显示该指标' : '在图表中隐藏该指标'}
               onClick={() => onToggle(line.id)}>
-              <span className={styles.swatch} style={{background: line.color}} />
+              <span className={swatch} style={swatchStyle} />
               {line.title}
             </button>
           ) : (
-            <span key={line.id} className={styles.legendButton}>
-              <span className={styles.swatch} style={{background: line.color}} />
+            <span
+              key={line.id}
+              className={`${styles.legendButton} ${styles.legendStatic}`}
+              data-hidden={line.hidden ? 'true' : undefined}
+              title={
+                line.linux
+                  ? '同一构建的 Linux 实测对照，不计入 Starry 基线或告警'
+                  : undefined
+              }>
+              <span className={swatch} style={swatchStyle} />
               {line.title}
             </span>
-          ),
-        )}
+          );
+        })}
         <span className={styles.legendNote}>
           <span className={styles.swatchDashed} />
           虚线 = 基线

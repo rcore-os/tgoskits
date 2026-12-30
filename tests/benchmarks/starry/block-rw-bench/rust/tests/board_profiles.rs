@@ -163,6 +163,71 @@ fn linux_staged_helper_reports_failure_when_sync_fails() {
 }
 
 #[test]
+fn paired_benchmark_rejects_the_staged_helper_when_the_session_asset_is_missing() {
+    let dir = TestDir::new();
+    let staged = dir.path().join("staged-helper");
+    let staged_probe = dir.path().join("staged-ran");
+    let workdir = dir.path().join("work");
+    fs::write(
+        &staged,
+        concat!(
+            "#!/bin/sh\n",
+            "printf invoked > \"$BLOCK_RW_BENCH_STAGED_PROBE\"\n",
+            "printf '%s\\n' \"$BLOCK_RW_BENCH_SUCCESS_MARKER\"\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = run_init_script(
+        "",
+        &[
+            ("TG_BENCH_OS", Path::new("starry")),
+            ("BLOCK_RW_BENCH_STAGED_PROGRAM", &staged),
+            ("BLOCK_RW_BENCH_STAGED_PROBE", &staged_probe),
+            ("BLOCK_RW_BENCH_WORKDIR", &workdir),
+            ("BLOCK_RW_BENCH_DOWNLOAD_ATTEMPTS", Path::new("0")),
+            ("BLOCK_RW_BENCH_ROOT_DEVICE", Path::new("/dev/test-root")),
+            ("BLOCK_RW_BENCH_CONTROLLER", Path::new("test-controller")),
+            ("BLOCK_RW_BENCH_MAX_TRANSFER_BYTES", Path::new("4096")),
+            ("BLOCK_RW_BENCH_SUCCESS_MARKER", Path::new(SUCCESS_MARKER)),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        !output.status.success() || stdout.lines().any(|line| line == FAILURE_MARKER),
+        "paired benchmark must fail when the session asset is missing: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !stdout.lines().any(|line| line == SUCCESS_MARKER),
+        "a paired benchmark must not run an unverified staged helper: {stdout}"
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.starts_with("block-rw-bench: root_device=")),
+        "paired mode must leave root_device diagnostics to the Rust helper: {stdout}"
+    );
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.starts_with("block-rw-bench: io_model=")),
+        "paired mode must leave io_model diagnostics to the Rust helper: {stdout}"
+    );
+    assert!(
+        !staged_probe.exists(),
+        "the staged helper must not execute in paired mode"
+    );
+    assert!(
+        !workdir.exists() || fs::read_dir(&workdir).unwrap().next().is_none(),
+        "paired benchmark left temporary files under {}",
+        workdir.display()
+    );
+}
+
+#[test]
 fn session_http_retries_are_bounded_and_do_not_probe_with_ip() {
     let dir = TestDir::new();
     let staged = dir.path().join("staged-helper");

@@ -51,11 +51,11 @@ git merge upstream/dev
 
 ### 1.5 创建功能分支
 
-TGOSKits 使用 `main` / `dev` / 功能分支 三层策略（详见 [仓库管理](/docs/contributing/repo)）：
+TGOSKits 的日常改动都从 `dev` 开始。下列分支各自承担不同职责，具体交付步骤见[软件包发布](../ci/publishing/releases.md)。
 
-- `main`：稳定发布分支，**禁止直接 push**
-- `dev`：集成分支，所有开发通过 PR 合入
-- 功能分支：开发者基于 `dev` 创建的个人开发分支
+- `main` 用于正式发布，**禁止直接 push**
+- `dev` 用于活跃开发和版本准备，允许使用 Git 引用联调
+- 个人功能分支从 `dev` 创建，完成后向 `dev` 提 PR
 
 ```bash
 # 从最新的 dev 创建功能分支

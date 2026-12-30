@@ -61,6 +61,8 @@ sidebar_label: "贡献指南"
 
 日常改动从上游的 `dev` 分支开始，PR 也以 `dev` 为目标。提交时附上能证明改动有效的结果，便于维护者了解你做了什么以及验证覆盖了哪些环境。
 
+联调尚未发布的上游修改时，`dev` 可以使用 Git 依赖和临时补丁。优先指定 `rev`，提交对应的 `Cargo.lock`，在 PR 说明来源和用途。准备正式发布时，维护者需将发布依赖切回 crates.io。仅供不发布的工具和测试使用的 Git 依赖可以保留，详见[软件包发布](/docs/ci/publishing/releases)。
+
 ### 4.1 准备分支
 
 在 GitHub 上 fork [上游仓库](https://github.com/rcore-os/tgoskits)，克隆自己的副本，并从最新的 `upstream/dev` 创建分支。下面的命令适用于第一次准备小 Bug 修复，将 `<your-github-name>` 替换为你的 GitHub 用户名。

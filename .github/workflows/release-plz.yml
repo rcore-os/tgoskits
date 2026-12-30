@@ -1,84 +1,92 @@
 name: Release-plz
 
 on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, edited]
   push:
     branches:
-      - dev
-  workflow_dispatch:
+      - main
 
 permissions:
   contents: read
+  pull-requests: read
 
 env:
+  CARGO_REGISTRY_DEFAULT: crates-io
   CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
+  RELEASE_PLZ_VERSION: "0.5.1"
 
+# Keep all main pushes in order. A newer PR revision can replace its own check.
 concurrency:
   group: release-plz-${{ github.ref }}
-  queue: max
+  queue: ${{ github.event_name == 'push' && 'max' || 'single' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  release-plz-release:
-    name: Release-plz release
-    env:
-      RUSTUP_TOOLCHAIN: stable
-    if: >-
-      github.repository == 'rcore-os/tgoskits' &&
-      (github.event_name == 'workflow_dispatch' || github.ref_name == 'dev')
+  preflight:
+    name: Release preflight
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: read
     steps:
       - &checkout
-        name: Checkout repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Rust toolchain
+      - &rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Preflight workspace packages
-        run: cargo publish --workspace --dry-run --no-verify
+      - name: Check sources and prepare a read-only release plan
+        run: python3 tools/ci/check_release.py "$RUNNER_TEMP/release-plan.toml"
 
-      - name: Run release-plz
+      # A per-crate dry run cannot see earlier crates in this unpublished batch.
+      - name: Check release order and tags
         uses: release-plz/action@v0.5
         with:
+          version: ${{ env.RELEASE_PLZ_VERSION }}
+          command: release
+          config: ${{ runner.temp }}/release-plan.toml
+          dry_run: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check the entire batch against crates.io
+        run: cargo publish --workspace --dry-run --no-verify
+
+  publish:
+    name: Publish crates and tags
+    needs: preflight
+    if: >-
+      github.repository == 'rcore-os/tgoskits' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - *checkout
+      - *rust
+
+      - name: Publish the checked main revision
+        id: release
+        uses: release-plz/action@v0.5
+        with:
+          version: ${{ env.RELEASE_PLZ_VERSION }}
           command: release
           config: release-plz.toml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
-  release-plz-pr:
-    name: Release-plz PR
-    if: >-
-      github.repository == 'rcore-os/tgoskits' &&
-      (github.event_name == 'workflow_dispatch' || github.ref_name == 'dev')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - *checkout
-      - name: Install semver-check system dependencies
-        # All-feature rustdoc builds include host tooling that links to libudev.
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes pkg-config libudev-dev
-
-      - name: Install workspace Rust toolchain
-        run: |
-          toolchain="$(rustup show active-toolchain)"
-          # Apply the repository toolchain to temporary registry baseline builds too.
-          echo "RUSTUP_TOOLCHAIN=${toolchain%% *}" >> "$GITHUB_ENV"
-
-      - name: Run release-plz
-        uses: release-plz/action@v0.5
-        with:
-          command: release-pr
-          config: release-plz.toml
+      - name: Report published versions
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          RELEASES: ${{ steps.release.outputs.releases }}
+        run: |
+          jq -er 'if length == 0 then "No new packages published."
+                  else .[] | "- \(.package_name) \(.version) (\(.tag))" end' \
+            <<< "$RELEASES" >> "$GITHUB_STEP_SUMMARY"

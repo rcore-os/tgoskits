@@ -57,6 +57,7 @@ dwmmc-host
 intel-hda
 motorcomm-yt6801
 nvme-driver
+dwmac
 realtek-rtl8125
 rockchip-jpeg
 rockchip-npu

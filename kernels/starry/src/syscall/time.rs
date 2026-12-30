@@ -145,15 +145,32 @@ pub(crate) fn write_kernel_itimerspec(
     )
 }
 
+// Reported resolution of the coarse clocks (their quantization granularity).
+const COARSE_RES_NANOS: u64 = 4_000_000;
+// Reported resolution of the fine clocks.
+const FINE_RES_NANOS: u64 = 1;
+
+// Floor the sub-second part to the coarse granularity; whole seconds are
+// untouched, so far-future timestamps cannot wrap.
+fn quantize_coarse(now: TimeValue, coarse: bool) -> TimeValue {
+    if !coarse {
+        return now;
+    }
+    let nanos = u64::from(now.subsec_nanos()) / COARSE_RES_NANOS * COARSE_RES_NANOS;
+    TimeValue::new(now.as_secs(), nanos as u32)
+}
+
 pub fn sys_clock_gettime(
     current: &crate::task::UserTaskRef,
     clock_id: __kernel_clockid_t,
     ts: *mut timespec,
 ) -> crate::StarryResult<isize> {
     let now = match clock_id as u32 {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => wall_time(),
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
+            quantize_coarse(wall_time(), clock_id as u32 == CLOCK_REALTIME_COARSE)
+        }
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
-            monotonic_time()
+            quantize_coarse(monotonic_time(), clock_id as u32 == CLOCK_MONOTONIC_COARSE)
         }
         CLOCK_PROCESS_CPUTIME_ID => {
             let (utime, stime) = current.as_thread().proc_data.cpu_time();
@@ -241,8 +258,8 @@ pub fn sys_clock_getres(
         | CLOCK_MONOTONIC_RAW
         | CLOCK_BOOTTIME
         | CLOCK_PROCESS_CPUTIME_ID
-        | CLOCK_THREAD_CPUTIME_ID => TimeValue::from_nanos(1),
-        CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => TimeValue::from_millis(4),
+        | CLOCK_THREAD_CPUTIME_ID => TimeValue::from_nanos(FINE_RES_NANOS),
+        CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => TimeValue::from_nanos(COARSE_RES_NANOS),
         _ => return Err(StarryError::InvalidInput),
     };
     if let Some(res) = res.nullable() {

@@ -4,15 +4,10 @@ group = "Static"
 
 [[check]]
 id = "check-formatting"
-name = "Formatting + publish dry-run + AxVisor layering"
+name = "Formatting + AxVisor layering"
 runner = "qcs"
 command = '''
 cargo fmt --all -- --check
-if [[ "${GITHUB_REF:-}" == "refs/heads/refactor/kext4-async" ]]; then
-    echo "::notice::Skipping publish dry-run on the experimental kext4 Git dependency branch"
-else
-    cargo publish --workspace --dry-run --no-verify
-fi
 python3 tools/ci/check_axvisor_control_layers.py
 '''
 

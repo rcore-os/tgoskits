@@ -1,0 +1,13 @@
+board_type = "ROC-RK3568-PC"
+cmdline = "root=PARTLABEL=boot ro rootfstype=ext4 console=ttyFIQ0 earlycon=uart8250,mmio32,0xfe660000 irqchip.gicv3_nolpi=1 axloader.file=/rk3568-firefly-roc-pc-se.dtb"
+uboot_cmd = [
+  "fdt addr ${fdtcontroladdr}",
+  "fdt set /chosen bootargs ro",
+]
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)kernel panic",
+  "(?i)\\b(?:runtime_handoff_failed|arm64_handoff_aborted|handoff_aborted)\\b",
+  "(?i)\\b(?:ram_probe_failed|no usable ram|memory probe failed)\\b",
+]
+timeout = 100

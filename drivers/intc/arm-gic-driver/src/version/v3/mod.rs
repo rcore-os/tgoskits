@@ -476,6 +476,26 @@ impl Gic {
         self.gicd().has_lpis()
     }
 
+    /// Reports whether any redistributor still uses memory-backed LPI tables.
+    pub fn lpis_enabled(&self) -> bool {
+        self.supports_lpis()
+            && self.rd_slice().iter().any(|rd| {
+                // SAFETY: the controller owns the mapped redistributor frames for
+                // its lifetime. This reads only the frame's control register.
+                unsafe { rd.as_ref() }.lpi.is_lpi_enabled()
+            })
+    }
+
+    /// Checks the calling CPU's GICv3 system-register access, including the
+    /// lower-level enable bit when the caller owns the EL2 register bank.
+    pub fn system_register_access_enabled(&self) -> bool {
+        if arch::current_el() == 2 {
+            ICC_SRE_EL2.is_set(ICC_SRE_EL2::SRE) && ICC_SRE_EL2.is_set(ICC_SRE_EL2::ENABLE)
+        } else {
+            ICC_SRE_EL1.is_set(ICC_SRE_EL1::SRE)
+        }
+    }
+
     /// Counts redistributor frames by walking GICR until `TYPER.Last` is set.
     pub fn redistributor_count(&self) -> usize {
         self.rd_slice().iter().count()

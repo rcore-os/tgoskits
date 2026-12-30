@@ -57,6 +57,16 @@ module_driver!(
 );
 
 fn probe_its(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
+    // Enabling LPIs gives redistributors a persistent reference to RAM.
+    // A transient loader using wired IRQs must leave those tables untouched
+    // so the next kernel can initialize them from a clean state.
+    if someboot::cmdline().is_some_and(|args| {
+        args.split_ascii_whitespace()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "irqchip.gicv3_nolpi=1")
+    }) {
+        return Err(OnProbeError::Unsupported("LPIs disabled by boot policy"));
+    }
     let (info, dev) = probe.into_parts();
     let reg = info
         .node

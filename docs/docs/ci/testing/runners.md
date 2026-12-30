@@ -55,8 +55,9 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 | `container-prepare.yml` | 构建受影响的镜像 | 主 CI 等待依赖镜像，手动发布由 `container-publish.yml` 调用 |
 | `docs.yml / build` | 构建文档并上传 Pages artifact | 文档工作流的构建阶段 |
 | `docs.yml / deploy` | 部署 Pages artifact | 等待文档构建成功 |
-| `release-plz.yml / release-plz-release` | 发布符合条件的软件包及相关发布资产 | 独立于主 CI 和 release PR job |
-| `release-plz.yml / release-plz-pr` | 创建或更新软件包发布 PR | 与实际发布 job 没有 `needs` 依赖 |
+| `release-pr.yml / prepare` | 手动生成或更新版本 PR | 主仓 `dev` 手动触发 |
+| `release-plz.yml / preflight` | 检查发布依赖、顺序和整批打包 | 面向 `main` 的 PR 及 `main` 推送 |
+| `release-plz.yml / publish` | 发布软件包及标签 | 主仓 `main` 推送，依赖 `preflight` 成功 |
 
 这些准备和发布 job 不计入检查清单的 profile 数量。旧任务清理已经复用 `plan_ci`，没有单独的清理 runner；不要为同一职责重新添加 `ci-pr-cleanup.yml`。
 
@@ -91,7 +92,7 @@ Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU �
 RGA 与 kernel-TLS 配置，不会退回默认无 RGA 的 kernel 构建。不能因为它们运行内核就推断
 必须申请自托管 runner。
 
-Benchmarks 清单中的 ArceOS 运行时内存对照和六个 Starry QEMU 性能 check 使用 `qcs`，直接使用自托管 host 环境；ArceOS 组件、AxVisor 与 Starry 的九个板卡性能 check 继续使用 `board` profile。
+Benchmarks 清单中的 ArceOS 运行时内存对照和六个 Starry QEMU 性能 check 使用 `qcs`，直接使用自托管 host 环境；ArceOS 组件、AxVisor 与 Starry 的九个板卡性能 check 继续使用 `board` profile。Starry 的 Linux 配对在原有 check 内顺序执行，不新增 `qcs` 或 `board` 的 Linux runner 行。
 
 ### 2.3 KVM 任务
 

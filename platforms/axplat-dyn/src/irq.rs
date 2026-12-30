@@ -13,6 +13,14 @@ const RISCV_EXTERNAL_SOURCE_COUNT: usize = 1024;
 /// Discovered interrupt controllers and IRQ routing.
 pub struct InterruptController;
 
+#[cfg(target_arch = "aarch64")]
+impl InterruptController {
+    /// Checks the active interrupt controller before a single-CPU kernel handoff.
+    pub fn check_handoff() -> Result<(), &'static str> {
+        somehal::arch::gic::check_handoff()
+    }
+}
+
 impl IrqIf for InterruptController {
     fn prepare(_vector: TrapVector) {}
 

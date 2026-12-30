@@ -47,14 +47,17 @@ futex 场景只把 `FUTEX_WAIT` 确实返回“已被唤醒”的样本计入分
 
 ## 运行
 
-Starry：
+常规配对测量：
 
 ```bash
-cargo xtask starry app qemu -t benchmark/wakeup-latency-bench --arch x86_64
+cargo xtask benchmark --os linux --test wakeup-latency
+cargo xtask benchmark --os starry --test wakeup-latency
 ```
 
-排查周期 tick 是否掩盖调度进展缺陷时，可以把主动 CPU 的 scheduler tick 间隔临时
-拉长到 1 秒：
+两条命令各运行一个系统，默认使用清单中的 x86_64 QEMU 配置。使用 `--arch` 或 `--qemu-config` 时，两端应保持一致。只有 Linux 命令接受 `--linux-kernel PATH`。
+报告保留 Starry 端原始指标名，Linux 端同名指标使用 `linux/` 前缀并在同一 check 中并列展示。
+
+以下命令保留为 Starry 单端的底层诊断入口，排查周期 tick 是否掩盖调度进展缺陷时，可以把主动 CPU 的 scheduler tick 间隔临时拉长到 1 秒：
 
 ```bash
 AX_SCHEDULER_TICK_MS=1000 \
@@ -89,9 +92,10 @@ marker 窗口为空时只能通过完整采样中的调用栈分析热点，不�
 之后，后者位于最后一个场景报告之后。qperf monitor 只消费第一次 start/stop，因此
 不能在完整运行中把多组 case marker 当作多个窗口。
 
-Linux 对照必须从本目录的 `main.c`、`baseline.c`、`handoff.c`、`timer.c`、`yield.c`、
-`stats.c` 构建，定义
-`BENCH_INIT` 后静态链接为 initramfs 的 `/init`。三方保持以下 QEMU 参数一致：
+Linux 对照必须运行真实 Linux，不能模拟、跳过或引用历史数据。Linux initramfs 必须从本目录的
+`main.c`、`baseline.c`、`handoff.c`、`timer.c`、`yield.c`、`stats.c` 使用同一 workload
+构建，定义 `BENCH_INIT` 后静态链接为 `/init`。可用 `--linux-kernel PATH` 指定内核；
+构建机没有预置内核时需先准备可由 QEMU 启动的真实 Linux 镜像。QEMU 配对保持以下参数一致：
 
 ```text
 q35,accel=tcg
@@ -100,8 +104,11 @@ q35,accel=tcg
 -m 512M
 ```
 
-Linux 内核使用本地 `~/linux-src` 的 v7.1 提交 `8cd9520d35a6`，并确认
-`CONFIG_PREEMPT_RT=y`。若宿主不允许 `SCHED_FIFO`，基准输出明确的
+普通 Linux 进程应按 Starry 最终 CPU 容量限制亲和性，必要时使用 `taskset`；相同逻辑 CPU 编号不能保证两侧硬件同构。
+
+面向交叉系统 RT 结论时，Linux 内核使用本地 `~/linux-src` 的 v7.1 提交
+`8cd9520d35a6`，并确认 `CONFIG_PREEMPT_RT=y`；缺少该条件时不得把普通内核结果当作
+RT 对照。若宿主不允许 `SCHED_FIFO`，基准输出明确的
 `WAKEUP_LATENCY_SKIP`，不得把普通策略结果标成 RT 结果。
 
 ## 解释边界

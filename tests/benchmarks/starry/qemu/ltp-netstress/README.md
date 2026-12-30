@@ -6,8 +6,8 @@
 `apps/starry/qemu/ltp-netstress`，负载模型和失败判定见该目录的 README。
 
 ```bash
-cargo xtask starry app qemu \
-  -t benchmark/qemu/ltp-netstress \
-  --arch x86_64 \
-  --qemu-config qemu-x86_64-benchmark.toml
+cargo xtask benchmark --os linux --test ltp-netstress
+cargo xtask benchmark --os starry --test ltp-netstress
 ```
+
+默认参数沿用基准清单中的 x86_64 架构与 `qemu-x86_64-benchmark.toml`；可用 `--arch`、`--qemu-config` 覆盖。两条命令各启动一个系统，使用相同配置和同源 rootfs 的独立副本，运行结束后丢弃写入。底层 `cargo xtask starry app qemu -t benchmark/qemu/ltp-netstress` 仍保留为单端协议诊断入口。
