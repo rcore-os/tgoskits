@@ -289,11 +289,18 @@ fn partial_batch_is_committed_and_remaining_request_is_retried_after_irq() {
 #[test]
 fn malformed_acceptance_report_still_terminates_every_runtime_request() {
     crate::os::task::install_test_runtime_ops();
+    for omit_last_completion in [false, true] {
+        check_underreported_shutdown(omit_last_completion);
+    }
+}
+
+fn check_underreported_shutdown(omit_last_completion: bool) {
     let counters = Arc::new(QueueCounters::default());
     let observer = Arc::new(TestObserver::default());
     let observer_dyn: Arc<dyn HctxObserver> = observer.clone();
     let controller: Arc<dyn ControllerEventPort> = Arc::new(TestControllerPort::default());
     let queue = UnderreportedAcceptanceQueue {
+        omit_last_completion,
         counters: Arc::clone(&counters),
         pending: Vec::new(),
     };
@@ -318,7 +325,15 @@ fn malformed_acceptance_report_still_terminates_every_runtime_request() {
 
     assert_eq!(counters.committed.get(), 1);
     assert_eq!(counters.shutdown.load(Ordering::Acquire), 1);
-    assert_eq!(counters.dropped.load(Ordering::Acquire), 1);
+    // An error visible to both waiters is insufficient evidence of DMA
+    // retirement. Only the complete pair allows the queue to be dropped.
+    if omit_last_completion {
+        assert_eq!(counters.dropped.load(Ordering::Acquire), 0);
+        assert!(hctx.state.retained_queue.lock_irqsave().is_some());
+    } else {
+        assert_eq!(counters.dropped.load(Ordering::Acquire), 1);
+        assert!(hctx.state.retained_queue.lock_irqsave().is_none());
+    }
     assert_eq!(observer.completed.get(), 2);
 }
 

@@ -367,6 +367,7 @@ impl DriverGeneric for ReverseCompletionQueue {
 }
 
 struct UnderreportedAcceptanceQueue {
+    omit_last_completion: bool,
     counters: Arc<QueueCounters>,
     pending: Vec<RequestId>,
 }
@@ -426,6 +427,9 @@ impl HardwareQueue for UnderreportedAcceptanceQueue {
 
     fn shutdown(&mut self, sink: &mut dyn CompletionSink) -> Result<(), BlkError> {
         self.counters.shutdown.fetch_add(1, Ordering::AcqRel);
+        if self.omit_last_completion {
+            self.pending.pop();
+        }
         for id in self.pending.drain(..) {
             sink.complete(CompletedRequest::new(id, Err(BlkError::Io), None));
         }
