@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ax_lazyinit::LazyLock;
 use axfs_ng_vfs::{
     FilesystemId, InodeId, InodeIdentityToken, InodeLifecycleObserver, Location, LocationBinding,
-    NodeType, RemovedEntry,
+    NodeType, RemovedEntry, WeakObserverRegistry,
 };
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -50,7 +50,7 @@ use crate::{
     StarryError, StarryResult,
     file::{FileLike, InodeKey, IoDst, IoSrc, StatfsIdentity},
     mm::VmMutPtr,
-    sync::{RawSpinLock, try_push_irq_vec},
+    sync::RawSpinLock,
     task::{
         current_user_task,
         future::{block_on_user, poll_io},
@@ -279,8 +279,8 @@ impl InodeLifecycleObserver for InotifyLifecycleObserver {
     }
 }
 
-static INOTIFY_INSTANCES: LazyLock<RawSpinLock<Vec<Weak<Inotify>>>> =
-    LazyLock::new(|| RawSpinLock::new(Vec::new()));
+static INOTIFY_INSTANCES: LazyLock<WeakObserverRegistry<Inotify>> =
+    LazyLock::new(WeakObserverRegistry::new);
 
 static LIFECYCLE_OBSERVER: LazyLock<Arc<InotifyLifecycleObserver>> = LazyLock::new(|| {
     let observer = Arc::new(InotifyLifecycleObserver);
@@ -301,7 +301,8 @@ impl Inotify {
             }),
             poll_rx: PollSet::new(),
         });
-        try_push_irq_vec(&INOTIFY_INSTANCES, Arc::downgrade(&inotify))
+        INOTIFY_INSTANCES
+            .try_register(Arc::downgrade(&inotify))
             .map_err(|_| StarryError::NoMemory)?;
         Ok(inotify)
     }
@@ -792,58 +793,8 @@ fn event_name_len(name: Option<&str>) -> usize {
     }
 }
 
-fn snapshot_live_weak<T: ?Sized>(registry_lock: &RawSpinLock<Vec<Weak<T>>>) -> Vec<Arc<T>> {
-    let mut live = Vec::new();
-    let mut stale = Vec::new();
-    loop {
-        let needed = {
-            let registry = registry_lock.lock_irqsave();
-            if registry.is_empty() {
-                drop(registry);
-                drop(stale);
-                return live;
-            }
-            registry.len()
-        };
-
-        live.reserve(needed.saturating_sub(live.len()));
-        stale.reserve(needed.saturating_sub(stale.len()));
-
-        let mut registry = registry_lock.lock_irqsave();
-        if registry.is_empty() {
-            drop(registry);
-            drop(stale);
-            return live;
-        }
-        if live.capacity() < registry.len() || stale.capacity() < registry.len() {
-            continue;
-        }
-
-        let mut write = 0;
-        for read in 0..registry.len() {
-            if let Some(strong) = registry[read].upgrade() {
-                live.push(strong);
-                if write != read {
-                    registry.swap(write, read);
-                }
-                write += 1;
-            }
-        }
-        while registry.len() > write {
-            if let Some(dead) = registry.pop() {
-                stale.push(dead);
-            }
-        }
-        drop(registry);
-        // Drop pruned Weak handles outside the IRQ-save spinlock so any final
-        // ArcInner deallocation runs with IRQs enabled.
-        drop(stale);
-        return live;
-    }
-}
-
 fn live_inotify_instances() -> Vec<Arc<Inotify>> {
-    snapshot_live_weak(&INOTIFY_INSTANCES)
+    INOTIFY_INSTANCES.snapshot()
 }
 
 fn notify_location(loc: &Location, event: u32) {
@@ -964,15 +915,17 @@ mod tests {
     fn live_instance_snapshot_is_owned_and_prunes_stale_entries() {
         let live = Arc::new(7_u8);
         let stale = Arc::new(9_u8);
-        let instances = RawSpinLock::new(vec![Arc::downgrade(&live), Arc::downgrade(&stale)]);
+        let instances = WeakObserverRegistry::new();
+        instances.try_register(Arc::downgrade(&live)).unwrap();
+        instances.try_register(Arc::downgrade(&stale)).unwrap();
         drop(stale);
 
-        let snapshot = snapshot_live_weak(&instances);
-        try_push_irq_vec(&instances, Arc::downgrade(&live)).unwrap();
+        let snapshot = instances.snapshot();
+        instances.try_register(Arc::downgrade(&live)).unwrap();
 
         assert_eq!(snapshot.len(), 1);
         assert_eq!(*snapshot[0], 7);
-        assert_eq!(instances.lock_irqsave().len(), 2);
+        assert_eq!(instances.snapshot().len(), 2);
     }
 
     #[cfg_attr(axtest, axtest::axtest)]
@@ -1521,9 +1474,9 @@ mod tests {
     #[cfg(not(axtest))]
     #[test]
     fn concurrent_instance_registration_and_snapshot_pruning_preserves_live_entries() {
-        let registry: Arc<RawSpinLock<Vec<Weak<usize>>>> = Arc::new(RawSpinLock::new(Vec::new()));
+        let registry: Arc<WeakObserverRegistry<usize>> = Arc::new(WeakObserverRegistry::new());
         let pinned = Arc::new(0x5a5a_usize);
-        try_push_irq_vec(&registry, Arc::downgrade(&pinned)).unwrap();
+        registry.try_register(Arc::downgrade(&pinned)).unwrap();
 
         let barrier = Arc::new(std::sync::Barrier::new(6));
         let mut handles = Vec::new();
@@ -1535,7 +1488,7 @@ mod tests {
                 barrier.wait();
                 for iter in 0..64 {
                     let ephemeral = Arc::new(tid * 1000 + iter);
-                    try_push_irq_vec(&registry, Arc::downgrade(&ephemeral)).unwrap();
+                    registry.try_register(Arc::downgrade(&ephemeral)).unwrap();
                     if (tid + iter) % 2 == 0 {
                         drop(ephemeral);
                     }
@@ -1550,7 +1503,7 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 for _ in 0..64 {
-                    let live = snapshot_live_weak(&registry);
+                    let live = registry.snapshot();
                     assert!(
                         live.iter().any(|entry| Arc::ptr_eq(entry, &pinned)),
                         "pinned live entry must never be lost during concurrent snapshot/pruning"
@@ -1563,10 +1516,10 @@ mod tests {
             handle.join().unwrap();
         }
 
-        let final_live = snapshot_live_weak(&registry);
+        let final_live = registry.snapshot();
         assert_eq!(final_live.len(), 1);
         assert!(Arc::ptr_eq(&final_live[0], &pinned));
-        assert_eq!(registry.lock_irqsave().len(), 1);
+        assert_eq!(registry.snapshot().len(), 1);
     }
 
     #[cfg(not(axtest))]

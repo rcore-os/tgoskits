@@ -27,7 +27,8 @@ mod write_admission;
 mod writeback_policy;
 
 pub use domain::{
-    InodeIdentityReservation, InodeIdentityToken, InodeLifecycleObserver, MountAdmission, VfsDomain,
+    InodeIdentityReservation, InodeIdentityToken, InodeLifecycleObserver, MountAdmission,
+    VfsDomain, WeakObserverRegistry,
 };
 pub use fs::*;
 pub use mount::*;
