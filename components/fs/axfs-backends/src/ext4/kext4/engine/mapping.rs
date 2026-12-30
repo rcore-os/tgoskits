@@ -5,7 +5,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use ::kext4::{Metadata, Operation, Output, access::Observations};
+use ::kext4::{FileRun, Metadata, Operation, Output, access::Observations};
 use ax_block::os::sync::RawSpinLock;
 use axfs_ng_vfs::{VfsError, VfsResult};
 
@@ -14,7 +14,7 @@ use super::{Engine, Identity};
 pub(in super::super) struct Snapshots {
     stat: RawSpinLock<Option<Arc<Verified<Metadata>>>>,
     directory: RawSpinLock<Option<Arc<DirectoryPage>>>,
-    extent: RawSpinLock<Option<Verified<Extent>>>,
+    extent: RawSpinLock<Option<Verified<FileRun>>>,
 }
 
 pub(in super::super) struct DirectoryPage {
@@ -28,14 +28,6 @@ pub(in super::super) struct DirectoryPage {
 struct Verified<T> {
     value: T,
     observed: Observations,
-}
-
-#[derive(Clone, Copy)]
-struct Extent {
-    start: u64,
-    end: u64,
-    physical: Option<u64>,
-    overwrite: bool,
 }
 
 impl Snapshots {
@@ -141,7 +133,7 @@ impl Identity {
             let first = offset / size as u64;
             let count = (buf.len() / size) as u64;
             let extent = self.extent(first).await?;
-            if count <= extent.end - first {
+            if count <= extent.available(first) {
                 match extent.physical_at(first) {
                     None => {
                         buf.fill(0);
@@ -194,16 +186,13 @@ impl Identity {
         }
         let first = start / bs;
         let extent = self.extent(first).await?;
-        if extent.overwrite && end / bs <= extent.end {
-            return Ok(extent.physical_at(first));
-        }
-        Ok(None)
+        Ok(extent.overwrite_at(first, (end - start) / bs))
     }
 
-    async fn extent(&self, first: u64) -> VfsResult<Extent> {
+    async fn extent(&self, first: u64) -> VfsResult<FileRun> {
         let cache = &self.snapshots.extent;
         if let Some(snapshot) = cache.lock_irqsave().as_ref()
-            && (snapshot.value.start..snapshot.value.end).contains(&first)
+            && snapshot.value.available(first) != 0
             && snapshot.observed.is_current()
         {
             return Ok(snapshot.value);
@@ -213,37 +202,17 @@ impl Identity {
             logical: u32::try_from(first).map_err(|_| VfsError::FileTooLarge)?,
         };
         let (out, observed) = self.fs.engine.query(&op).await?;
-        let Output::ReadRun {
-            logical,
-            physical,
-            len,
-            overwrite,
-        } = out
-        else {
+        let Output::ReadRun(value) = out else {
             return Err(VfsError::Io);
         };
-        let start = u64::from(logical);
-        if len > 0 {
-            let bytes = (start + u64::from(len)) * self.fs.engine.core.block_size() as u64;
+        let range = value.logical_blocks();
+        if !range.is_empty() {
+            let bytes = range.end * self.fs.engine.core.block_size() as u64;
             self.size_hint.fetch_max(bytes, Ordering::Relaxed);
-        }
-        let value = Extent {
-            start,
-            end: start + u64::from(len),
-            physical,
-            overwrite,
-        };
-        if len != 0 {
             let old = cache.lock_irqsave().replace(Verified { value, observed });
             drop(old);
         }
         Ok(value)
-    }
-}
-
-impl Extent {
-    fn physical_at(self, logical: u64) -> Option<u64> {
-        self.physical.map(|first| first + (logical - self.start))
     }
 }
 

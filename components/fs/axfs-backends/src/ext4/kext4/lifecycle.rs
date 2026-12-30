@@ -14,9 +14,35 @@ use axfs_ng_vfs::{VfsError, VfsResult};
 struct State {
     closing: bool,
     next: u64,
-    live: BTreeSet<u64>,
-    exclusive: BTreeSet<u64>,
+    live: Tickets,
+    exclusive: Tickets,
     waiters: Vec<Weak<AtomicWaker>>,
+}
+
+// IDs increase strictly. Keep the oldest inline so a serial workload never
+// allocates a tree node, even for a short-lived inode.
+#[derive(Default)]
+struct Tickets {
+    first: Option<u64>,
+    later: BTreeSet<u64>,
+}
+
+impl Tickets {
+    fn insert(&mut self, id: u64) {
+        if self.first.is_none() {
+            self.first = Some(id);
+        } else {
+            self.later.insert(id);
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        if self.first == Some(id) {
+            self.first = self.later.pop_first();
+        } else if self.first.is_some() {
+            self.later.remove(&id);
+        }
+    }
 }
 
 pub(super) struct Lifecycle(Mutex<State>);
@@ -32,7 +58,9 @@ impl Lifecycle {
 
     pub(super) async fn shared(self: &Arc<Self>) -> VfsResult<Admission> {
         let ticket = self.enter()?;
-        ticket.wait_turn().await;
+        if ticket.earlier_writer {
+            self.wait_before(ticket.id, true).await;
+        }
         Ok(ticket)
     }
 
@@ -55,6 +83,10 @@ impl Lifecycle {
         }
         let id = state.next;
         state.next = state.next.checked_add(1).ok_or(VfsError::ValueOverflow)?;
+        // No later registration can add a predecessor. Only a nonempty
+        // prefix needs another lock acquisition to check for completion.
+        let earlier = state.live.first.is_some();
+        let earlier_writer = state.exclusive.first.is_some();
         state.live.insert(id);
         if exclusive {
             state.exclusive.insert(id);
@@ -62,6 +94,8 @@ impl Lifecycle {
         Ok(Admission {
             owner: self.clone(),
             id,
+            earlier,
+            earlier_writer,
         })
     }
 
@@ -69,6 +103,9 @@ impl Lifecycle {
         let limit = {
             let mut state = self.0.lock();
             state.closing |= shutdown;
+            if state.live.first.is_none() {
+                return;
+            }
             state.next
         };
         self.wait_before(limit, false).await;
@@ -81,11 +118,8 @@ impl Lifecycle {
             } else {
                 &state.live
             };
-            earlier.first().is_none_or(|first| *first >= limit)
+            earlier.first.is_none_or(|first| first >= limit)
         };
-        if ready(&self.0.lock()) {
-            return;
-        }
         let signal = Arc::new(AtomicWaker::new());
         poll_fn(|cx| {
             signal.register(cx.waker());
@@ -110,15 +144,15 @@ impl Lifecycle {
 pub(super) struct Admission {
     owner: Arc<Lifecycle>,
     id: u64,
+    earlier: bool,
+    earlier_writer: bool,
 }
 
 impl Admission {
     pub(super) async fn drain_earlier(&self) {
-        self.owner.wait_before(self.id, false).await;
-    }
-
-    pub(super) async fn wait_turn(&self) {
-        self.owner.wait_before(self.id, true).await;
+        if self.earlier {
+            self.owner.wait_before(self.id, false).await;
+        }
     }
 }
 
@@ -126,8 +160,8 @@ impl Drop for Admission {
     fn drop(&mut self) {
         let waiters = {
             let mut state = self.owner.0.lock();
-            state.live.remove(&self.id);
-            state.exclusive.remove(&self.id);
+            state.live.remove(self.id);
+            state.exclusive.remove(self.id);
             core::mem::take(&mut state.waiters)
         };
         for wake in waiters.into_iter().filter_map(|weak| weak.upgrade()) {

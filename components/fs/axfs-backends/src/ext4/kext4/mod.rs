@@ -103,9 +103,9 @@ async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> 
             core.superblock().last_orphan(),
             core.superblock().features().has_orphan_present(),
         );
-        let engine = Engine::new(core, volume.clone())?;
-        if !dirty && previous.is_none_or(|(replaying, _)| replaying) {
-            check_groups(&engine).await?;
+        let mut engine = Engine::new(core, volume.clone())?;
+        if !dirty {
+            check_groups(&mut engine).await?;
         }
         if !dirty && orphan == (0, false) {
             return Ok(engine);
@@ -122,24 +122,18 @@ async fn recover(volume: Arc<Volume>, readonly: bool) -> VfsResult<Arc<Engine>> 
 
 /// Screen every group before orphan cleanup or publication. At most sixteen
 /// descriptor blocks are retained at a time, even for large volumes.
-async fn check_groups(engine: &Arc<Engine>) -> VfsResult<()> {
-    let sb = engine.core.superblock();
-    let groups = (sb.blocks_count() - u64::from(sb.first_data_block()))
-        .div_ceil(u64::from(sb.blocks_per_group()));
-    let total = u32::try_from(groups).map_err(|_| VfsError::ValueOverflow)?;
-    let batch = sb.block_size() / u32::from(sb.descriptor_size()) * 16;
-    let mut first = 0;
-    while first < total {
-        let count = (total - first).min(batch);
-        let Output::Done = engine
-            .execute(Some(Operation::CheckGroups { first, count }))
-            .await?
+async fn check_groups(engine: &mut Arc<Engine>) -> VfsResult<()> {
+    loop {
+        let Output::GroupLayout(window) = engine.execute(Some(Operation::ReadGroupLayout)).await?
         else {
             return Err(VfsError::Io);
         };
-        first += count;
+        // No root identity or journal worker can share this mount yet.
+        let core = &mut Arc::get_mut(engine).ok_or(VfsError::BadState)?.core;
+        if core.add_group_layout(window).map_err(vfs_error)? {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 struct Ext4Filesystem {

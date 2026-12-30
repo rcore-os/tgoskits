@@ -274,6 +274,15 @@ impl Image {
                 .is_none()
         );
         let mut round = inode.begin_writeback().unwrap();
+        // The first initialized run has the same completion and retry
+        // contract as the other runs in a writeback round.
+        self.1.fail_next.store(true, Ordering::Release);
+        assert_eq!(
+            round.write_async(0, alloc::vec![0x44; 4096]).await,
+            Err(VfsError::Io)
+        );
+        assert_eq!(inode.read_at_async(&mut out, 0).await?, 4096);
+        assert_eq!(out, page);
         round.write_async(0, alloc::vec![0x44; 4096]).await?;
         inode.read_at_async(&mut out, 0).await?;
         assert_eq!(out, [0x44; 4096]);
@@ -474,6 +483,33 @@ fn shrink_fence_orders_aliases_and_cancelled_waiters_leave() {
     drop(cancelled);
     assert!(Box::pin(writes.shared()).as_mut().poll(&mut cx).is_ready());
     drop(reader);
+}
+
+#[test]
+fn drain_stops_at_its_snapshot_while_the_next_writer_keeps_priority() {
+    use core::task::{Context, Waker};
+    let writes = lifecycle::Lifecycle::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    let first = writes.enter().unwrap();
+    let mut cancelled = Box::pin(writes.exclusive());
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    let mut drain = Box::pin(writes.drain(false));
+    assert!(drain.as_mut().poll(&mut cx).is_pending());
+
+    let mut next = Box::pin(writes.exclusive());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    drop(cancelled);
+    let mut reader = Box::pin(writes.shared());
+    assert!(reader.as_mut().poll(&mut cx).is_pending());
+    assert!(drain.as_mut().poll(&mut cx).is_pending());
+    drop(first);
+    assert!(drain.as_mut().poll(&mut cx).is_ready());
+    let Poll::Ready(Ok(writer)) = next.as_mut().poll(&mut cx) else {
+        panic!("later reader blocked the queued writer");
+    };
+    assert!(reader.as_mut().poll(&mut cx).is_pending());
+    drop(writer);
+    assert!(matches!(reader.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
 }
 
 #[test]

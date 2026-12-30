@@ -1,6 +1,6 @@
-//! Owned page-cache snapshots. The first transaction in a round accounts for
-//! inode times. Subsequent initialized runs can bypass a metadata transaction
-//! while the inode layout and the journal both permit a home write.
+//! Page-cache snapshots retain layout exclusion until the last I/O completes.
+//! Initialized runs need only a timestamp update for the first successful write.
+//! For unwritten blocks the conversion itself records the time and size.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,6 +59,7 @@ impl Writeback {
             .checked_add(data.len() as u64)
             .ok_or(VfsError::ValueOverflow)?;
         let destination = self.destination(offset, end).await?;
+        let first = !self.started;
         // A single ticket owns all device chunks and the final metadata
         // transition. Cancellation cannot recycle submitted blocks early.
         Ticket::new(&engine.cleanup, move |publishing| {
@@ -74,11 +75,17 @@ impl Writeback {
                     }
                     Destination::Overwrite(block) => {
                         publishing.store(true, Ordering::Release);
-                        engine
+                        let result = engine
                             .volume
                             .write_blocks(engine.core.block_size(), block, data)
-                            .await?;
+                            .await;
+                        // Even a failed transfer can have written a prefix.
+                        // Account for it before a fallible metadata update.
                         engine.data.completed.fetch_add(1, Ordering::Release);
+                        result?;
+                        if first {
+                            engine.touch_write(file.ino, &publishing).await?;
+                        }
                     }
                     Destination::Extend(run, blocks) => {
                         publishing.store(true, Ordering::Release);
@@ -116,29 +123,52 @@ impl Writeback {
         }
         let hint = self.file.size_hint.load(Ordering::Relaxed);
         let blocks = (end - offset) / bs;
-        if offset == hint {
-            let op = Operation::PrepareExtension {
-                ino: self.file.ino,
-                offset,
-            };
-            if let (Output::Extension(Some(run)), _) = engine.query(&op).await?
-                && let Ok(count) = u32::try_from(blocks)
-                && engine.journal.state.lock().wb.can_initialize(&run, count)
-            {
-                return Ok(Destination::Extend(run, count));
-            }
-        } else if self.started
-            && end <= hint
+        if end <= hint
             && let Some(block) = self.file.initialized_blocks(offset, end).await?
-            && engine.journal.state.lock().wb.can_overwrite(block, blocks)
         {
-            return Ok(Destination::Overwrite(block));
+            return if engine.journal.state.lock().wb.can_overwrite(block, blocks) {
+                Ok(Destination::Overwrite(block))
+            } else {
+                Ok(Destination::Transaction)
+            };
+        }
+        // The cache may have published i_size before submitting these pages.
+        // Only kext4 can prove the range is still allocated and unwritten.
+        let op = Operation::PrepareExtension {
+            ino: self.file.ino,
+            offset,
+        };
+        if let (Output::Extension(Some(run)), _) = engine.query(&op).await?
+            && let Ok(count) = u32::try_from(blocks)
+            && engine.journal.state.lock().wb.can_initialize(&run, count)
+        {
+            return Ok(Destination::Extend(run, count));
         }
         Ok(Destination::Transaction)
     }
 }
 
 impl Engine {
+    async fn touch_write(self: &Arc<Self>, ino: u32, publishing: &AtomicBool) -> VfsResult<()> {
+        let now = ax_block::os::time::wall_time();
+        let op = Operation::Touch {
+            ino,
+            access: false,
+            at: (
+                i64::try_from(now.as_secs()).map_err(|_| VfsError::ValueOverflow)?,
+                now.subsec_nanos(),
+            ),
+        };
+        let (Output::Done, _) = self
+            .run_request(Some(&op), publishing, None)
+            .await
+            .map_err(vfs_error)?
+        else {
+            return Err(VfsError::Io);
+        };
+        Ok(())
+    }
+
     async fn write_transaction(
         self: &Arc<Self>,
         ino: u32,
