@@ -47,3 +47,47 @@ pub async fn run<T>(execute: impl Future<Output = Result<T>>) -> Result<T> {
     service.await??;
     Ok(value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn nested_tasks_preserve_results_and_service() -> Result<()> {
+        const CHILD: &str = "TG_XTASK_FOREGROUND_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            // The service directory is process-wide. Never borrow the user's service
+            // or change the environment of other tests running in parallel.
+            let root = tempfile::tempdir()?;
+            let output = tokio::process::Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "foreground::tests::nested_tasks_preserve_results_and_service",
+                ])
+                .env(CHILD, "1")
+                .env("OSTOOL_SERVICE_DIR", root.path().join("service"))
+                .output()
+                .await?;
+            root.close()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let owner = run(async {
+            let code = run(async { Ok(37) }).await?;
+            let failure = run::<()>(async { anyhow::bail!("nested task failed") }).await;
+            lifecycle::connect(false).await?;
+            Ok((code, failure))
+        });
+        let (code, failure) = time::timeout(Duration::from_secs(30), owner).await??;
+        assert_eq!(code, 37);
+        assert_eq!(failure.unwrap_err().to_string(), "nested task failed");
+        assert!(!lifecycle::directory()?.join("endpoint.json").try_exists()?);
+        Ok(())
+    }
+}
