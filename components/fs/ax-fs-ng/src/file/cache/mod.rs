@@ -374,6 +374,8 @@ struct CachedFileShared {
     page_cache: PageIndex,
     resize_pending: AtomicBool,
     pending_resize: Mutex<Option<resize::PendingResize>>,
+    #[cfg(test)]
+    before_snapshot: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
     pending_fills: fill::PendingFills,
     updating: AtomicBool,
     mapping_layout_lock: admission::Admission,
@@ -424,6 +426,8 @@ impl CachedFileShared {
             page_cache: PageIndex::new(CachedPages::new(Self::disk_reclaim_target(len))),
             resize_pending: AtomicBool::new(false),
             pending_resize: Mutex::new_initialized(None),
+            #[cfg(test)]
+            before_snapshot: Mutex::new_initialized(None),
             pending_fills: fill::PendingFills::new(),
             updating: AtomicBool::new(false),
             mapping_layout_lock: admission::Admission::new(),
@@ -460,6 +464,8 @@ impl CachedFileShared {
             page_cache: PageIndex::new(CachedPages::unbounded()),
             resize_pending: AtomicBool::new(false),
             pending_resize: Mutex::new_initialized(None),
+            #[cfg(test)]
+            before_snapshot: Mutex::new_initialized(None),
             pending_fills: fill::PendingFills::new(),
             updating: AtomicBool::new(false),
             mapping_layout_lock: admission::Admission::new(),
@@ -1512,16 +1518,13 @@ impl CacheIo {
     /// receipt is acknowledged.  A missing entry is an ownership mismatch,
     /// not a request to fault the page back in while holding MM metadata.
     pub fn pin_cached_page(&self, pn: u32) -> VfsResult<CachedPagePin> {
-        let mut cache = self.shared.page_cache.lock();
-        let mut page = cache.get_mut(&pn).ok_or(VfsError::BadState)?;
-        let paddr = page.paddr()?;
-        page.pins = page.pins.checked_add(1).ok_or(VfsError::ValueOverflow)?;
-        Ok(CachedPagePin::new(
-            Arc::clone(&self.shared),
-            pn,
-            paddr,
-            page.backing(),
-        ))
+        let pin = self
+            .pin_cached_page_if_present(pn)?
+            .ok_or(VfsError::BadState)?;
+        // The pin prevents eviction. Wait for an older private byte copy
+        // without holding the index, before exposing a physical address.
+        pin.backing.expose();
+        Ok(pin)
     }
 
     fn pin_cached_page_if_present(&self, pn: u32) -> VfsResult<Option<CachedPagePin>> {

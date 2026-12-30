@@ -48,6 +48,8 @@ enum Balance {
 struct WritebackPage {
     number: u32,
     paddr: usize,
+    backing: super::CachedPageBacking,
+    generation: u64,
     protected: bool,
 }
 
@@ -74,7 +76,7 @@ impl CachedFileShared {
         {
             return Ok(());
         }
-        let mut pages = WritebackPages::begin_locked(self, None, self.io_lock.lock_async().await)?;
+        let mut pages = WritebackPages::begin_async(self, None).await?;
         pages.protect(if periodic {
             WritebackProtection::Opportunistic
         } else {
@@ -96,8 +98,7 @@ impl CachedFileShared {
             return Ok(());
         };
         let selected = self.oldest_dirty_pages(target)?;
-        let mut round =
-            WritebackPages::begin_locked(self, Some(&selected), self.io_lock.lock_async().await)?;
+        let mut round = WritebackPages::begin_async(self, Some(&selected)).await?;
         round.protect(WritebackProtection::Required)?;
         round.write_async().await?;
         drop(round);

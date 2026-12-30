@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{
     fmt,
     io::BorrowedCursor,
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Range},
 };
 
 use axfs_ng_vfs::{VfsError, VfsResult};
@@ -44,9 +44,16 @@ pub(super) struct OwnedPage {
     page: Option<FsPage>,
 }
 
+enum Exposure {
+    Private,
+    Mapped,
+}
+
 struct CachedPageFrame {
     storage: OwnedPage,
-    bytes: Mutex<()>,
+    // Once exposed, the frame can have writable PTEs outside Rust's
+    // borrow model. Publication and kernel snapshots share this lock.
+    bytes: Mutex<Exposure>,
 }
 
 /// Retains initialized physical storage independently of cache membership.
@@ -64,7 +71,7 @@ pub struct CachedPageBacking {
 /// faultable user access. Prepare new contents in private storage first.
 pub struct CachedPageBytes<'a> {
     frame: &'a CachedPageFrame,
-    _guard: MutexGuard<'a, ()>,
+    guard: MutexGuard<'a, Exposure>,
 }
 
 impl OwnedPage {
@@ -112,7 +119,7 @@ impl PageCache {
         Self {
             frame: Arc::new(CachedPageFrame {
                 storage,
-                bytes: Mutex::new_initialized(()),
+                bytes: Mutex::new_initialized(Exposure::Private),
             }),
             #[cfg(test)]
             dirty_drop_observer: None,
@@ -216,10 +223,56 @@ impl CachedPageBacking {
         if destination.capacity() != PAGE_SIZE {
             return Err(VfsError::InvalidInput);
         }
-        let _bytes = self.frame.bytes.lock();
+        self.frame
+            .lock_bytes()
+            .copy_mapped(0..PAGE_SIZE, |bytes| destination.append(bytes));
+        Ok(())
+    }
+
+    pub(super) fn expose(&self) {
+        *self.frame.bytes.lock() = Exposure::Mapped;
+    }
+
+    // Validate index membership and EOF under the byte lock. No source
+    // reference may escape the page or span a concurrent mapping store.
+    pub(super) fn copy_cached(
+        &self,
+        start: usize,
+        end: impl FnOnce() -> Option<usize>,
+        destination: &mut BorrowedCursor<'_, u8>,
+    ) -> Option<usize> {
+        let frame = self.frame.lock_bytes();
+        let stop = end()?;
+        if stop > start {
+            frame.copy_range(start..stop, |bytes| destination.append(bytes));
+        }
+        Some(stop.saturating_sub(start))
+    }
+
+    pub(super) fn append_snapshot(&self, len: usize, bytes: &mut alloc::vec::Vec<u8>) {
+        debug_assert!(bytes.capacity() - bytes.len() >= len);
+        self.frame
+            .lock_bytes()
+            .copy_range(0..len, |chunk| bytes.extend_from_slice(chunk));
+    }
+}
+
+impl CachedPageBytes<'_> {
+    #[inline]
+    pub(super) fn copy_range(&self, range: Range<usize>, mut append: impl FnMut(&[u8])) {
+        match *self.guard {
+            Exposure::Private => append(&self[range]),
+            Exposure::Mapped => self.copy_mapped(range, append),
+        }
+    }
+
+    #[cold]
+    fn copy_mapped(&self, range: Range<usize>, mut append: impl FnMut(&[u8])) {
+        assert!(range.start <= range.end && range.end <= PAGE_SIZE);
         let source = self.frame.address() as *const u64;
         let mut snapshot = [0u8; 64];
-        for start in (0..PAGE_SIZE).step_by(snapshot.len()) {
+        let first = range.start / snapshot.len() * snapshot.len();
+        for start in (first..range.end).step_by(snapshot.len()) {
             for (index, word) in snapshot
                 .as_chunks_mut::<{ size_of::<u64>() }>()
                 .0
@@ -235,9 +288,10 @@ impl CachedPageBacking {
                 let value = unsafe { source.add(start / size_of::<u64>() + index).read_volatile() };
                 word.copy_from_slice(&value.to_ne_bytes());
             }
-            destination.append(&snapshot);
+            let from = range.start.saturating_sub(start);
+            let end = (range.end - start).min(snapshot.len());
+            append(&snapshot[from..end]);
         }
-        Ok(())
     }
 }
 
@@ -261,7 +315,7 @@ impl CachedPageFrame {
     fn lock_bytes(&self) -> CachedPageBytes<'_> {
         CachedPageBytes {
             frame: self,
-            _guard: self.bytes.lock(),
+            guard: self.bytes.lock(),
         }
     }
 }

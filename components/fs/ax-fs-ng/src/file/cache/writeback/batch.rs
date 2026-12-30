@@ -1,31 +1,26 @@
-//! Owned, bounded contiguous bytes spanning backing I/O without cache locks.
+//! A round pins frames and their dirty generations. The index protects
+//! selection, never allocation, byte copies, or a device transfer.
 
 use super::*;
+use crate::file::cache::admission::IoGuard;
 
 const MAX_BATCH_PAGES: usize = 256;
-
-struct WritebackBatch {
-    offset: u64,
-    bytes: Vec<u8>,
-    versions: Vec<PageVersion>,
-}
-
-struct PageVersion {
-    selection_index: usize,
-    generation: u64,
-}
 
 impl WritebackPages<'_> {
     pub(super) fn write_back(&self) -> VfsResult<()> {
         let mut cursor = 0;
         let mut writer = None;
-        while let Some(batch) = self.prepare_batch(&mut cursor, self.shared.io_lock.lock())? {
+        while let Some(run) = self.next_run(&mut cursor, self.shared.io_lock.lock()) {
+            let (offset, bytes) = self.snapshot_run(run)?;
+            if self.discarded() {
+                break;
+            }
             let file = self.shared.backing()?;
             match writer.get_or_insert_with(|| file.begin_writeback()) {
-                Some(round) => round.write(batch.offset, batch.bytes)?,
-                None => super::super::backing::write_all_at(file, &batch.bytes, batch.offset)?,
+                Some(round) => round.write(offset, bytes)?,
+                None => super::super::backing::write_all_at(file, &bytes, offset)?,
             }
-            self.complete_batch(&batch.versions, self.shared.io_lock.lock());
+            self.complete_batch(run, self.shared.io_lock.lock());
         }
         Ok(())
     }
@@ -33,118 +28,88 @@ impl WritebackPages<'_> {
     pub(super) async fn write_async(&self) -> VfsResult<()> {
         let mut cursor = 0;
         let mut writer = None;
-        while let Some(batch) =
-            self.prepare_batch(&mut cursor, self.shared.io_lock.lock_async().await)?
-        {
+        while let Some(run) = self.next_run(&mut cursor, self.shared.io_lock.lock_async().await) {
+            let (offset, bytes) = self.snapshot_run(run)?;
+            if self.discarded() {
+                break;
+            }
             let file = self.shared.backing()?;
             match writer.get_or_insert_with(|| file.begin_writeback()) {
-                Some(round) => round.write_async(batch.offset, batch.bytes).await?,
-                None => {
-                    super::super::backing::write_all_at_async(file, &batch.bytes, batch.offset)
-                        .await?
-                }
+                Some(round) => round.write_async(offset, bytes).await?,
+                None => super::super::backing::write_all_at_async(file, &bytes, offset).await?,
             }
-            self.complete_batch(&batch.versions, self.shared.io_lock.lock_async().await);
+            self.complete_batch(run, self.shared.io_lock.lock_async().await);
         }
         Ok(())
     }
 
-    fn prepare_batch(
-        &self,
-        cursor: &mut usize,
-        _io: super::super::admission::IoGuard<'_>,
-    ) -> VfsResult<Option<WritebackBatch>> {
-        while let Some(first) = self.pages.get(*cursor) {
-            #[cfg(feature = "vfs")]
-            if self.shared.is_unlinked() || self.shared.is_closed_zero_link() {
-                return Ok(None);
-            }
-            if !first.protected {
-                *cursor += 1;
-                continue;
-            }
-
-            let end = self.protected_run_end(*cursor);
-            let mut batch = WritebackBatch::new(end - *cursor)?;
-            self.snapshot_run(cursor, end, &mut batch);
-            if !batch.bytes.is_empty() {
-                return Ok(Some(batch));
-            }
-            // All pages in the run went stale. Later runs may still be dirty.
+    fn next_run(&self, cursor: &mut usize, _io: IoGuard<'_>) -> Option<&[WritebackPage]> {
+        if *cursor == self.pages.len() || self.discarded() {
+            return None;
         }
-        Ok(None)
-    }
-
-    fn protected_run_end(&self, start: usize) -> usize {
-        let mut end = start + 1;
-        while end < self.pages.len() && end - start < MAX_BATCH_PAGES {
-            let next = &self.pages[end];
-            if !next.protected || self.pages[end - 1].number.checked_add(1) != Some(next.number) {
-                break;
-            }
-            end += 1;
-        }
-        end
-    }
-
-    fn snapshot_run(&self, cursor: &mut usize, end: usize, batch: &mut WritebackBatch) {
-        // The immutable selection bounds both vectors before taking the cache lock.
         let mut cache = self.shared.page_cache.lock();
-        while *cursor < end {
-            let tracked = &self.pages[*cursor];
-            let current = cache
-                .peek_mut(&tracked.number)
-                .filter(|page| page.paddr() == Ok(tracked.paddr) && page.dirty);
-            let Some(mut page) = current else {
-                if batch.bytes.is_empty() {
-                    *cursor += 1;
-                    continue;
-                }
-                break;
-            };
-            let offset = u64::from(tracked.number) * PAGE_SIZE as u64;
-            if batch.bytes.is_empty() {
-                batch.offset = offset;
-            }
-            let len = self.file_len.saturating_sub(offset).min(PAGE_SIZE as u64) as usize;
-            // The fixed selection excludes pages at/after its captured EOF.
-            debug_assert!(len != 0);
-            batch.bytes.extend_from_slice(&page.data()[..len]);
-            batch.versions.push(PageVersion {
-                selection_index: *cursor,
-                generation: page.dirty_generation,
-            });
-            *cursor += 1;
-        }
-    }
-
-    fn complete_batch(&self, versions: &[PageVersion], _io: super::super::admission::IoGuard<'_>) {
-        let mut cache = self.shared.page_cache.lock();
-        for version in versions {
-            let tracked = &self.pages[version.selection_index];
-            if let Some(mut page) = cache.peek_mut(&tracked.number)
-                && page.paddr() == Ok(tracked.paddr)
+        let mut start = *cursor;
+        while let Some(page) = self.pages.get(*cursor) {
+            if start != *cursor
+                && (*cursor - start == MAX_BATCH_PAGES
+                    || self.pages[*cursor - 1].number.checked_add(1) != Some(page.number))
             {
-                page.complete_writeback(version.generation);
+                break;
+            }
+            let current = page.protected
+                && cache
+                    .peek_mut(&page.number)
+                    .is_some_and(|p| p.dirty && p.matches_backing(&page.backing));
+            if !current && start != *cursor {
+                break;
+            }
+            *cursor += 1;
+            if !current {
+                start = *cursor;
             }
         }
+        (start != *cursor).then(|| &self.pages[start..*cursor])
     }
-}
 
-impl WritebackBatch {
-    fn new(pages: usize) -> VfsResult<Self> {
+    fn discarded(&self) -> bool {
+        #[cfg(feature = "vfs")]
+        if self.shared.is_unlinked() || self.shared.is_closed_zero_link() {
+            return true;
+        }
+        false
+    }
+
+    fn snapshot_run(&self, run: &[WritebackPage]) -> VfsResult<(u64, Vec<u8>)> {
+        let offset = u64::from(run[0].number) * PAGE_SIZE as u64;
+        let len = (self.file_len - offset).min((run.len() * PAGE_SIZE) as u64) as usize;
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(pages * PAGE_SIZE)
+            .try_reserve_exact(len)
             .map_err(|_| VfsError::NoMemory)?;
-        let mut versions = Vec::new();
-        versions
-            .try_reserve_exact(pages)
-            .map_err(|_| VfsError::NoMemory)?;
-        Ok(Self {
-            offset: 0,
-            bytes,
-            versions,
-        })
+        #[cfg(test)]
+        {
+            let observer = self.shared.before_snapshot.lock().take();
+            if let Some(observer) = observer {
+                observer();
+            }
+        }
+        // No lock acquisition after taking the individual frame lock. A
+        // concurrent fault or write leaves Redirtied set for the next round.
+        for page in run {
+            page.backing
+                .append_snapshot((len - bytes.len()).min(PAGE_SIZE), &mut bytes);
+        }
+        Ok((offset, bytes))
+    }
+
+    fn complete_batch(&self, run: &[WritebackPage], _io: IoGuard<'_>) {
+        let mut cache = self.shared.page_cache.lock();
+        for tracked in run {
+            if let Some(mut page) = cache.peek_mut(&tracked.number)
+                && page.matches_backing(&tracked.backing)
+            {
+                page.complete_writeback(tracked.generation);
+            }
+        }
     }
 }

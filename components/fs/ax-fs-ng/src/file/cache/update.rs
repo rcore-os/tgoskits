@@ -53,16 +53,15 @@ impl CachedFileShared {
         mut dst: BorrowedCursor<'_, u8>,
     ) -> Option<usize> {
         if let Some(candidate) = batch.candidate(&self.page_cache, page_number) {
-            let bytes = candidate.frame.read_bytes();
-            if let Some(end) = self
-                .page_cache
-                .confirm_read(&candidate, || self.readable_end(page_number, source.end))
-            {
-                if end <= source.start {
-                    return Some(0);
-                }
-                dst.append(&bytes[source.start..end]);
-                return Some(end - source.start);
+            if let Some(count) = candidate.frame.copy_cached(
+                source.start,
+                || {
+                    self.page_cache
+                        .confirm_read(&candidate, || self.readable_end(page_number, source.end))
+                },
+                &mut dst,
+            ) {
+                return Some(count);
             }
         }
 
@@ -76,7 +75,8 @@ impl CachedFileShared {
             return Some(0);
         }
         let mut page = cache.get_mut(&page_number)?;
-        dst.append(&page.data()[source.start..end]);
+        page.data()
+            .copy_range(source.start..end, |chunk| dst.append(chunk));
         Some(end - source.start)
     }
 

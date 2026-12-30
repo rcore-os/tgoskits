@@ -9,47 +9,51 @@ impl<'a> WritebackPages<'a> {
         shared: &'a CachedFileShared,
         requested: Option<&[u32]>,
     ) -> VfsResult<Self> {
-        Self::begin_locked(shared, requested, shared.io_lock.lock())
+        let mut round = Self::new(shared);
+        let requested = requested.map(Self::sorted_unique).transpose()?;
+        while let Some(count) = round.capture(requested.as_deref(), shared.io_lock.lock())? {
+            round.reserve(count)?;
+        }
+        Ok(round.ordered(requested.is_none()))
     }
 
-    pub(super) fn begin_locked(
+    pub(super) async fn begin_async(
         shared: &'a CachedFileShared,
         requested: Option<&[u32]>,
-        io: super::super::admission::IoGuard<'_>,
     ) -> VfsResult<Self> {
-        let mut round = Self {
+        let mut round = Self::new(shared);
+        let requested = requested.map(Self::sorted_unique).transpose()?;
+        while let Some(count) =
+            round.capture(requested.as_deref(), shared.io_lock.lock_async().await)?
+        {
+            round.reserve(count)?;
+        }
+        Ok(round.ordered(requested.is_none()))
+    }
+
+    fn new(shared: &'a CachedFileShared) -> Self {
+        Self {
             shared,
             file_len: shared.len(),
             pages: Vec::new(),
-        };
-        // End both guards before dropping a partial round on any error.
-        let result = round.capture(requested);
-        drop(io);
-        result?;
-        if requested.is_none() {
-            round.pages.sort_unstable_by_key(|page| page.number);
         }
-        Ok(round)
     }
 
-    fn capture(&mut self, requested: Option<&[u32]>) -> VfsResult<()> {
-        let requested = requested.map(Self::sorted_unique).transpose()?;
-        // Allocate outside the index. Recheck the bound before pinning so
-        // even a concurrent dirty transition cannot grow the Vec under lock.
-        let mut cache = loop {
-            let cache = self.shared.page_cache.lock();
-            let dirty = cache.dirty_count();
-            let count = requested.as_ref().map_or(dirty, |ids| dirty.min(ids.len()));
-            if count <= self.pages.capacity() {
-                break cache;
-            }
-            drop(cache);
-            self.pages
-                .try_reserve_exact(count)
-                .map_err(|_| VfsError::NoMemory)?;
-        };
+    // Return a capacity requirement without pinning any pages. Retrying
+    // after allocation takes a fresh sample under I/O and index exclusion.
+    fn capture(
+        &mut self,
+        requested: Option<&[u32]>,
+        _io: super::super::admission::IoGuard<'_>,
+    ) -> VfsResult<Option<usize>> {
+        let mut cache = self.shared.page_cache.lock();
+        let dirty = cache.dirty_count();
+        let count = requested.map_or(dirty, |ids| dirty.min(ids.len()));
+        if count > self.pages.capacity() {
+            return Ok(Some(count));
+        }
         if let Some(numbers) = requested {
-            for &number in numbers.iter() {
+            for &number in numbers {
                 if let Some(mut page) = cache.peek_mut(&number)
                     && page.dirty
                 {
@@ -64,7 +68,20 @@ impl<'a> WritebackPages<'a> {
                 self.pin(number, &mut page)?;
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn reserve(&mut self, count: usize) -> VfsResult<()> {
+        self.pages
+            .try_reserve(count)
+            .map_err(|_| VfsError::NoMemory)
+    }
+
+    fn ordered(mut self, unsorted: bool) -> Self {
+        if unsorted {
+            self.pages.sort_unstable_by_key(|page| page.number);
+        }
+        self
     }
 
     fn sorted_unique(numbers: &[u32]) -> VfsResult<Cow<'_, [u32]>> {
@@ -91,6 +108,8 @@ impl<'a> WritebackPages<'a> {
         self.pages.push(WritebackPage {
             number,
             paddr,
+            backing: page.backing(),
+            generation: page.dirty_generation,
             protected: false,
         });
         Ok(())
@@ -143,7 +162,7 @@ impl Drop for WritebackPages<'_> {
         let mut cache = self.shared.page_cache.lock();
         for tracked in &self.pages {
             if let Some(mut page) = cache.peek_mut(&tracked.number)
-                && page.paddr() == Ok(tracked.paddr)
+                && page.matches_backing(&tracked.backing)
                 && page.pins != 0
             {
                 page.finish_writeback();
