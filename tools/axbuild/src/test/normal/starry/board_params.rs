@@ -114,6 +114,11 @@ pub(super) fn resolve_case_params(
 
 /// Substitutes `${caseParam:<key>}` placeholders in command and regex fields.
 ///
+/// Command fields (`shell_cmd`) receive raw parameter values verbatim, while
+/// regex fields (`fail_regex`, `success_regex`, and per-step `fail_regex`)
+/// escape substituted values with [`regex::escape`] so metacharacters such as
+/// `.` and `+` match literally.
+///
 /// Rejects malformed placeholders, references to undeclared keys, and declared
 /// parameters that are never referenced.
 pub(super) fn apply_case_params(
@@ -122,15 +127,35 @@ pub(super) fn apply_case_params(
 ) -> anyhow::Result<()> {
     let mut consumed = BTreeSet::new();
     for pattern in &mut config.fail_regex {
-        *pattern = substitute_placeholders(pattern, params, &mut consumed)?;
+        *pattern = substitute_placeholders(
+            pattern,
+            params,
+            &mut consumed,
+            SubstitutionMode::RegexLiteral,
+        )?;
     }
     for step in &mut config.shell_check_steps {
         if let Some(cmd) = &mut step.shell_cmd {
-            *cmd = substitute_placeholders(cmd, params, &mut consumed)?;
+            *cmd = substitute_placeholders(cmd, params, &mut consumed, SubstitutionMode::Literal)?;
         }
         if let Some(patterns) = &mut step.success_regex {
             for pattern in patterns {
-                *pattern = substitute_placeholders(pattern, params, &mut consumed)?;
+                *pattern = substitute_placeholders(
+                    pattern,
+                    params,
+                    &mut consumed,
+                    SubstitutionMode::RegexLiteral,
+                )?;
+            }
+        }
+        if let Some(patterns) = &mut step.fail_regex {
+            for pattern in patterns {
+                *pattern = substitute_placeholders(
+                    pattern,
+                    params,
+                    &mut consumed,
+                    SubstitutionMode::RegexLiteral,
+                )?;
             }
         }
     }
@@ -200,18 +225,25 @@ fn validate_param_value(key: &str, value: &str) -> anyhow::Result<()> {
         "board test parameter `{key}` value must not be empty"
     );
     ensure!(
-        value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-' | ':' | '/')),
+        value.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-' | ':' | '/' | '+')
+        }),
         "board test parameter `{key}` value `{value}` contains disallowed characters"
     );
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum SubstitutionMode {
+    Literal,
+    RegexLiteral,
 }
 
 fn substitute_placeholders(
     input: &str,
     params: &BTreeMap<String, String>,
     consumed: &mut BTreeSet<String>,
+    mode: SubstitutionMode,
 ) -> anyhow::Result<String> {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
@@ -227,7 +259,10 @@ fn substitute_placeholders(
             bail!("undeclared board test parameter `${{caseParam:{key}}}`");
         };
         consumed.insert(key.to_string());
-        output.push_str(value);
+        match mode {
+            SubstitutionMode::Literal => output.push_str(value),
+            SubstitutionMode::RegexLiteral => output.push_str(&regex::escape(value)),
+        }
         rest = &after_prefix[end + 1..];
     }
     output.push_str(rest);
@@ -259,11 +294,58 @@ mod tests {
     fn cli_params_reject_duplicates_malformed_pairs_and_unsafe_chars() {
         let parsed = parse_cli_params(&["dma_mode=direct".into()]).unwrap();
         assert_eq!(parsed.get("dma_mode").map(String::as_str), Some("direct"));
+        let parsed_path = parse_cli_params(&["dtb_path=/boot/rk3588+v1.0.dtb".into()]).unwrap();
+        assert_eq!(
+            parsed_path.get("dtb_path").map(String::as_str),
+            Some("/boot/rk3588+v1.0.dtb")
+        );
         assert!(parse_cli_params(&["missing_eq".into()]).is_err());
         assert!(parse_cli_params(&["dma_mode=a".into(), "dma_mode=b".into()]).is_err());
         assert!(parse_cli_params(&["bad key=val".into()]).is_err());
         assert!(parse_cli_params(&["dma_mode=direct;rm -rf /".into()]).is_err());
         assert!(parse_cli_params(&["dma_mode=".into()]).is_err());
+    }
+
+    #[test]
+    fn regex_fields_escape_metacharacters_while_shell_cmd_stays_literal() {
+        let dtb_path = "/boot/rk3588+v1.0.dtb";
+        let params =
+            parse_cli_params(&[format!("dtb_path={dtb_path}"), "dma_mode=direct".into()]).unwrap();
+        let mut config =
+            sample_config("run --dtb ${caseParam:dtb_path} --mode ${caseParam:dma_mode}");
+        config.fail_regex = vec!["(?m)^FAILED dtb=${caseParam:dtb_path}$".into()];
+        config.shell_check_steps[0].success_regex =
+            Some(vec!["(?m)^LOADED dtb=${caseParam:dtb_path}$".into()]);
+        config.shell_check_steps[0].fail_regex =
+            Some(vec!["(?m)^BAD dtb=${caseParam:dtb_path}$".into()]);
+
+        apply_case_params(&mut config, &params).unwrap();
+
+        assert_eq!(
+            config.shell_check_steps[0].shell_cmd.as_deref(),
+            Some("run --dtb /boot/rk3588+v1.0.dtb --mode direct")
+        );
+
+        let global_fail = regex::Regex::new(&config.fail_regex[0]).unwrap();
+        assert!(global_fail.is_match("FAILED dtb=/boot/rk3588+v1.0.dtb"));
+        assert!(!global_fail.is_match("FAILED dtb=/boot/rk3588+v1X0Ydtb"));
+        assert!(!global_fail.is_match("FAILED dtb=/boot/rk358888v1.0.dtb"));
+        assert!(!global_fail.is_match("prefix FAILED dtb=/boot/rk3588+v1.0.dtb suffix"));
+
+        let step_ok =
+            regex::Regex::new(&config.shell_check_steps[0].success_regex.as_ref().unwrap()[0])
+                .unwrap();
+        assert!(step_ok.is_match("LOADED dtb=/boot/rk3588+v1.0.dtb"));
+        assert!(!step_ok.is_match("LOADED dtb=/boot/rk3588+v1X0Ydtb"));
+        assert!(!step_ok.is_match("LOADED dtb=/boot/rk358888v1.0.dtb"));
+        assert!(!step_ok.is_match("prefix LOADED dtb=/boot/rk3588+v1.0.dtb suffix"));
+
+        let step_fail =
+            regex::Regex::new(&config.shell_check_steps[0].fail_regex.as_ref().unwrap()[0])
+                .unwrap();
+        assert!(step_fail.is_match("BAD dtb=/boot/rk3588+v1.0.dtb"));
+        assert!(!step_fail.is_match("BAD dtb=/boot/rk3588+v1X0Ydtb"));
+        assert!(!step_fail.is_match("BAD dtb=/boot/rk358888v1.0.dtb"));
     }
 
     #[test]
