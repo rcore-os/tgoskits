@@ -254,6 +254,17 @@ fn inactive_console_error(activation: Option<ConsoleActivation>) -> RuntimeError
     }
 }
 
+/// Observe the active input queue without acquiring its unique consumer.
+pub fn poll_input(q: &mut Query<'_>) -> IoEvents {
+    if let Some(runtime) = serial::active_console() {
+        return runtime.poll_input(q);
+    }
+    match activation() {
+        Some(ConsoleActivation::RawHal(_)) => crate::raw_console::poll_input(q),
+        _ => IoEvents::ERR,
+    }
+}
+
 /// Takes the unique raw input capability for the active console.
 pub fn take_input() -> RuntimeResult<TaskConsoleInput> {
     if let Some(runtime) = serial::active_console() {

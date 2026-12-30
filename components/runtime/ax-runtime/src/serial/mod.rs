@@ -225,6 +225,7 @@ struct RuntimeShared {
     register_gate: Arc<rdif_serial::UartRegisterGate<dyn rdif_serial::UartEmergencyTx>>,
     ingress: TxIngress,
     log_mailbox: Arc<LogMailbox>,
+    rx_observer: spsc::Observer<RxItem>,
     rx_subscription: RawSpinLock<Option<SpscConsumer<RxItem>>>,
     log_subscription_gate: RawSpinLock<OrderedOutput>,
     log_subscription_active: AtomicBool,
@@ -491,6 +492,10 @@ impl SerialRuntimeHandle {
             1 => Some(false),
             _ => Some(true),
         }
+    }
+
+    pub(crate) fn poll_input(&self, q: &mut Query<'_>) -> IoEvents {
+        self.shared.poll_input(q)
     }
 
     /// Leases the only RX subscription.
@@ -997,15 +1002,21 @@ impl SerialTaskOutput {
 
 impl Readiness for SerialRxSubscription {
     fn poll_ready(&self, q: &mut Query<'_>) -> IoEvents {
+        self.shared.poll_input(q)
+    }
+}
+
+impl RuntimeShared {
+    fn poll_input(&self, q: &mut Query<'_>) -> IoEvents {
         q.watch(
-            &self.shared.rx_source,
+            &self.rx_source,
             IoEvents::IN | IoEvents::ERR | IoEvents::HUP,
         );
         let mut events = IoEvents::empty();
-        if self.has_pending() {
+        if !self.rx_observer.is_empty() {
             events |= IoEvents::IN;
         }
-        if !self.shared.started() {
+        if !self.started() {
             events |= IoEvents::ERR | IoEvents::HUP;
         }
         events
@@ -1053,19 +1064,16 @@ impl SerialRxSubscription {
     /// Blocks until RX data is available or the runtime stops.
     pub fn wait_readable(&self) -> RuntimeResult {
         self.shared.ensure_started()?;
-        self.shared.rx_progress.wait_until(|| {
-            self.consumer
-                .lock()
-                .as_ref()
-                .is_some_and(|consumer| !consumer.is_empty())
-                || !self.shared.started()
-        });
-        self.consumer
-            .lock()
-            .as_ref()
-            .is_some_and(|consumer| !consumer.is_empty())
-            .then_some(())
-            .ok_or(RuntimeError::SerialNotStarted)
+        self.shared
+            .rx_progress
+            .wait_until(|| self.has_pending() || !self.shared.started());
+        // A concurrent reader can drain the queue after the wake. That is
+        // not a port shutdown; the caller retries the actual read.
+        if self.has_pending() {
+            Ok(())
+        } else {
+            self.shared.ensure_started()
+        }
     }
 
     /// Discards buffered receive items and asks the worker to clear hardware
@@ -1103,10 +1111,7 @@ impl SerialRxSubscription {
     }
 
     fn has_pending(&self) -> bool {
-        self.consumer
-            .lock()
-            .as_ref()
-            .is_some_and(|consumer| !consumer.is_empty())
+        !self.shared.rx_observer.is_empty()
     }
 
     fn clear_pending(&self) {
@@ -1204,6 +1209,7 @@ fn build_runtime(
         register_gate: register_gate.clone(),
         ingress: TxIngress::new(),
         log_mailbox,
+        rx_observer: rx_output_consumer.observer(),
         rx_subscription: RawSpinLock::new(Some(rx_output_consumer)),
         log_subscription_gate: RawSpinLock::new(OrderedOutput::new(LOG_SUBSCRIPTION_CAPACITY)),
         log_subscription_active: AtomicBool::new(false),

@@ -81,7 +81,7 @@ pub mod stdio {
         pub fn ax_console_write_bytes(buf: &[u8]) -> crate::ApiResult<usize>;
         /// Writes a formatted string through the sleepable TTY console path.
         pub fn ax_console_write_fmt(args: fmt::Arguments) -> fmt::Result;
-        /// Observes readiness of the shared task-console input.
+        /// Observes task-console readiness without claiming its unique reader.
         pub fn ax_console_poll_ready(q: &mut axpoll::Query<'_>) -> axpoll::IoEvents;
         /// Sleeps until task-console input becomes readable.
         pub fn ax_console_wait_readable() -> crate::ApiResult;

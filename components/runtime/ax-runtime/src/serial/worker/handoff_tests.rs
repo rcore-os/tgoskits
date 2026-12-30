@@ -55,12 +55,11 @@ impl rdif_serial::UartPort for Port {
 #[test]
 fn queued_irq_input_precedes_direct_port_input_across_backpressure() {
     let (runtime, mut worker, wire) = fixture();
-    let mut input = runtime
-        .shared
-        .rx_subscription
-        .lock_irqsave()
-        .take()
-        .unwrap();
+    for mask in [IoEvents::empty(), IoEvents::IN] {
+        assert!(runtime.poll_input(&mut Query::probe(mask)).is_empty());
+    }
+    let input = runtime.take_rx_subscription().unwrap();
+    assert!(runtime.take_rx_subscription().is_none());
     let (producer, consumer) = spsc::channel(4);
     worker.irq_rx = consumer;
     let mut irq = RuntimeIrqPublisher {
@@ -87,6 +86,11 @@ fn queued_irq_input_precedes_direct_port_input_across_backpressure() {
             #[cfg(feature = "fault-injection")]
             false,
         );
+        assert_eq!(
+            runtime.poll_input(&mut Query::probe(IoEvents::IN)),
+            IoEvents::IN
+        );
+        assert_eq!(input.readiness(), IoEvents::IN);
         let mut chunk = [RxItem::default(); 4];
         let count = input.drain(&mut chunk);
         for item in &chunk[..count] {
@@ -97,6 +101,11 @@ fn queued_irq_input_precedes_direct_port_input_across_backpressure() {
         }
     }
     assert_eq!(received, b"virtual");
+    assert!(
+        runtime
+            .poll_input(&mut Query::probe(IoEvents::IN))
+            .is_empty()
+    );
     assert!(worker.pending_rx.is_none());
     assert!(worker.irq_rx.is_empty());
     assert!(wire.rx.lock().unwrap().is_empty());
@@ -137,6 +146,7 @@ fn fixture() -> (SerialRuntimeHandle, SerialWorker, Arc<Wire>) {
         register_gate: Arc::new(UartRegisterGate::new(Emergency)),
         ingress: TxIngress::new(),
         log_mailbox: mailbox,
+        rx_observer: rx_input.observer(),
         rx_subscription: RawSpinLock::new(Some(rx_input)),
         log_subscription_gate: RawSpinLock::new(OrderedOutput::new(8)),
         log_subscription_active: AtomicBool::new(false),

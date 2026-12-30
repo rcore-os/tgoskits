@@ -20,6 +20,9 @@ mod stdio {
     use core::fmt::{self, Write};
 
     pub fn ax_console_read_bytes(buf: &mut [u8]) -> crate::ApiResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let input = runtime_input()?;
         let mut read = 0;
         let mut items = [ax_runtime::console::RxItem::default(); 64];
@@ -40,12 +43,7 @@ mod stdio {
     }
 
     pub fn ax_console_poll_ready(q: &mut axpoll::Query<'_>) -> axpoll::IoEvents {
-        use axpoll::Readiness;
-
-        match runtime_input() {
-            Ok(input) => input.poll_ready(q),
-            Err(_) => axpoll::IoEvents::ERR,
-        }
+        ax_runtime::console::poll_input(q)
     }
 
     fn runtime_input() -> ax_runtime::RuntimeResult<&'static ax_runtime::console::TaskConsoleInput>
