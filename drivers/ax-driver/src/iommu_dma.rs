@@ -414,6 +414,7 @@ impl IommuDma {
         Ok(iova)
     }
 
+    #[cfg(feature = "arm-smmu-v3")]
     fn finish_reservation(&self, iova: u64, kind: RecordKind, backing: Option<Backing>) {
         let mut records = self.records.lock_irqsave();
         let record = records
@@ -424,14 +425,37 @@ impl IommuDma {
         record.backing = backing;
     }
 
-    fn quarantine_pending_reservation(&self, iova: u64, backing: Backing) {
+    fn install_pending_backing(&self, iova: u64, backing: Backing) {
         let mut records = self.records.lock_irqsave();
         let record = records
             .get_mut(&iova)
-            .expect("IOVA reservation must remain live until quarantine");
+            .expect("IOVA reservation must remain live before map_pages");
         debug_assert_eq!(record.kind, RecordKind::Pending);
+        debug_assert!(record.backing.is_none());
         record.backing = Some(backing);
-        quarantine_record(record);
+    }
+
+    fn take_pending_backing(&self, iova: u64) -> Option<Backing> {
+        self.records
+            .lock_irqsave()
+            .remove(&iova)
+            .and_then(|record| record.backing)
+    }
+
+    fn quarantine_reservation(&self, iova: u64) {
+        let mut records = self.records.lock_irqsave();
+        if let Some(record) = records.get_mut(&iova) {
+            quarantine_record(record);
+        }
+    }
+
+    fn promote_pending(&self, iova: u64, kind: RecordKind) {
+        let mut records = self.records.lock_irqsave();
+        let record = records
+            .get_mut(&iova)
+            .expect("IOVA reservation must remain live until promotion");
+        debug_assert_eq!(record.kind, RecordKind::Pending);
+        record.kind = kind;
     }
 
     /// Publishes one translation for an already allocated backing.
@@ -490,6 +514,10 @@ impl IommuDma {
             Err(error) => return Err(release_unpublished(allocated.take_backing(), error)),
         };
 
+        // Move the backing into the pending record before installing any PTE so
+        // an unwinding panic quarantines the pages instead of freeing them.
+        self.install_pending_backing(iova, allocated.take_backing());
+        let mut guard = RecordQuarantineGuard::arm(self, iova);
         let mut mapped = 0usize;
         while mapped < extent.mapped_len {
             let offset = mapped as u64;
@@ -508,30 +536,25 @@ impl IommuDma {
                 } else {
                     self.domain.unmap_and_sync(iova, mapped)
                 };
+                guard.disarm();
                 if rollback.is_err() {
-                    // The device may retain a stale translation, so the IOVA stays
-                    // reserved and the pages move into the quarantined record. That
-                    // record never releases them, not even when this backend is
-                    // dropped.
-                    self.finish_reservation(
-                        iova,
-                        RecordKind::Quarantined,
-                        Some(allocated.take_backing()),
-                    );
+                    // The device may retain a stale translation, so the IOVA and
+                    // its backing stay permanently quarantined.
+                    self.quarantine_reservation(iova);
                     return Err(DmaError::UnmapFailed);
                 }
-                self.records.lock_irqsave().remove(&iova);
                 // The rollback invalidated every published PTE, so no device reaches
                 // this run any more and returning it is legal.
-                return Err(release_unpublished(
-                    allocated.take_backing(),
-                    DmaError::MappingFailed,
-                ));
+                let backing = self
+                    .take_pending_backing(iova)
+                    .expect("pending reservation must hold its backing");
+                return Err(release_unpublished(backing, DmaError::MappingFailed));
             }
             mapped += PAGE_SIZE;
         }
 
-        self.finish_reservation(iova, kind, Some(allocated.take_backing()));
+        guard.disarm();
+        self.promote_pending(iova, kind);
         // SAFETY: the record keeps the single owner of these pages and releases it
         // only after a successful IOTLB invalidation, so the run stays live for the
         // lifetime of the translation. The published handle carries the proven
@@ -559,17 +582,18 @@ impl IommuDma {
             record.len
         };
 
+        // Keep a no-alloc, no-domain quarantine guard armed across invalidation
+        // so an unwinding panic retains the record and its backing too.
+        let mut guard = RecordQuarantineGuard::arm(self, iova);
         // A failed sync leaves this reservation and its physical backing in
         // place. No allocator may reuse either resource afterward.
         if self.domain.unmap_and_sync(iova, len).is_err() {
-            let mut records = self.records.lock_irqsave();
-            let record = records
-                .get_mut(&iova)
-                .expect("failed IOVA release must retain its reservation");
-            quarantine_record(record);
+            guard.disarm();
+            self.quarantine_reservation(iova);
             return Err(DmaError::UnmapFailed);
         }
 
+        guard.disarm();
         let record = self
             .records
             .lock_irqsave()
@@ -862,6 +886,7 @@ fn map_shared_pages(
             return Err(DmaError::MappingFailed.into());
         }
     }
+    let proof = pages.binding_proof()?;
     let segment_len = NonZeroUsize::new(logical_len).ok_or(DmaError::MappingFailed)?;
     let permissions = shared_permissions(&backend, pages.memory_type(), direction)?;
 
@@ -890,6 +915,10 @@ fn map_shared_pages(
         }
     };
 
+    // Move `pages` into the pending record before installing any PTE so an
+    // unwinding panic keeps the backing and quarantines its gate and IOVA.
+    backend.install_pending_backing(iova, Backing::Shared(ManuallyDrop::new(pages)));
+    let mut guard = RecordQuarantineGuard::arm(&backend, iova);
     let mut mapped = 0usize;
     for run in &covered_runs {
         let mut offset = 0usize;
@@ -901,14 +930,17 @@ fn map_shared_pages(
                 .map_pages(iova_page, physical_page, PAGE_SIZE, permissions)
                 .is_err()
             {
-                if mapped != 0 && backend.domain.unmap_and_sync(iova, mapped).is_err() {
-                    backend.quarantine_pending_reservation(
-                        iova,
-                        Backing::Shared(ManuallyDrop::new(pages)),
-                    );
+                let rollback_err =
+                    mapped != 0 && backend.domain.unmap_and_sync(iova, mapped).is_err();
+                guard.disarm();
+                if rollback_err {
+                    backend.quarantine_reservation(iova);
                     return Err(DmaError::UnmapFailed.into());
                 }
-                backend.records.lock_irqsave().remove(&iova);
+                if let Some(backing) = backend.take_pending_backing(iova) {
+                    // SAFETY: rollback succeeded or nothing was mapped.
+                    let _ = unsafe { backing.release() };
+                }
                 return Err(DmaError::MappingFailed.into());
             }
             mapped += PAGE_SIZE;
@@ -917,16 +949,15 @@ fn map_shared_pages(
     }
     debug_assert_eq!(mapped, iova_len);
 
+    guard.disarm();
+    drop(guard);
     segments.push(DmaSegment::new(DmaAddr::from(iova), segment_len));
-    backend.finish_reservation(
-        iova,
-        RecordKind::Shared,
-        Some(Backing::Shared(ManuallyDrop::new(pages))),
-    );
+    backend.promote_pending(iova, RecordKind::Shared);
     owner.backend = Some(backend);
-    // SAFETY: the record pins all shared pages. The lease synchronously removes
-    // the IOVA and retains the record if invalidation cannot be confirmed.
-    Ok(unsafe { SharedBinding::new(segments.into_boxed_slice(), owner) })
+    // SAFETY: the record pins all shared pages and `proof` comes from the exact
+    // `SharedPages` moved into that record. The lease synchronously removes the
+    // IOVA and retains the record if invalidation cannot be confirmed.
+    Ok(unsafe { SharedBinding::new(segments.into_boxed_slice(), owner, proof) })
 }
 
 /// Validates page alignment and trims trailing padding pages beyond the
@@ -962,6 +993,38 @@ fn shared_mapping_runs(
         return Err(DmaError::MappingFailed);
     }
     Ok((iova_len, covered))
+}
+
+/// Quarantines a reservation record if an unwinding panic exits an install,
+/// rollback, or invalidation step before completion.
+///
+/// `Drop` performs no allocation, no domain calls, and no secondary panic.
+struct RecordQuarantineGuard<'a> {
+    backend: &'a IommuDma,
+    iova: u64,
+    armed: bool,
+}
+
+impl<'a> RecordQuarantineGuard<'a> {
+    fn arm(backend: &'a IommuDma, iova: u64) -> Self {
+        Self {
+            backend,
+            iova,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RecordQuarantineGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.backend.quarantine_reservation(self.iova);
+        }
+    }
 }
 
 fn quarantine_record(record: &mut Record) {
@@ -1271,6 +1334,203 @@ fn find_in_gap(start: u128, window_end: u128, request: IovaRequest) -> Option<u6
             }
         }
         return Some(candidate as u64);
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    extern crate std;
+
+    use alloc::sync::Arc;
+    use core::{
+        num::NonZeroUsize,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use dma_api::{
+        CpuMemoryType, DmaConstraints, DmaDirection, DmaMemoryAccess, DmaOp, DmaPhysAddr,
+        DmaPhysRun, SharedPages,
+    };
+    use rdif_iommu::{DmaDomainId, IommuDomain, IommuError, IovaWindow, MapPermissions};
+
+    use super::*;
+
+    struct PanicDomain {
+        id: u64,
+        map_calls: AtomicUsize,
+        unmap_calls: AtomicUsize,
+        panic_on_second_map: bool,
+        fail_second_map: bool,
+        panic_on_unmap: AtomicBool,
+    }
+
+    impl PanicDomain {
+        fn new(
+            id: u64,
+            panic_on_second_map: bool,
+            fail_second_map: bool,
+            panic_on_unmap: bool,
+        ) -> Self {
+            Self {
+                id,
+                map_calls: AtomicUsize::new(0),
+                unmap_calls: AtomicUsize::new(0),
+                panic_on_second_map,
+                fail_second_map,
+                panic_on_unmap: AtomicBool::new(panic_on_unmap),
+            }
+        }
+    }
+
+    impl IommuDomain for PanicDomain {
+        fn physical_limit(&self) -> Option<u64> {
+            Some(u64::MAX)
+        }
+
+        fn id(&self) -> DmaDomainId {
+            DmaDomainId(self.id)
+        }
+
+        fn window(&self) -> IovaWindow {
+            IovaWindow {
+                start: 0x1000,
+                end: 0x4000,
+            }
+        }
+
+        fn map_pages(
+            &self,
+            _iova: u64,
+            _physical: u64,
+            _len: usize,
+            _permissions: MapPermissions,
+        ) -> Result<(), IommuError> {
+            let call = self.map_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 2 && self.panic_on_second_map {
+                panic!("injected map_pages panic");
+            }
+            if call == 2 && self.fail_second_map {
+                return Err(IommuError::OutOfMemory);
+            }
+            Ok(())
+        }
+
+        fn supports_permissions(&self, permissions: MapPermissions) -> bool {
+            permissions.is_valid()
+        }
+
+        fn unmap_and_sync(&self, _iova: u64, _len: usize) -> Result<(), IommuError> {
+            self.unmap_calls.fetch_add(1, Ordering::SeqCst);
+            if self.panic_on_unmap.load(Ordering::SeqCst) {
+                panic!("injected unmap_and_sync panic");
+            }
+            Ok(())
+        }
+    }
+
+    fn modeled_pages() -> (SharedPages, alloc::sync::Weak<()>, Arc<DmaMemoryAccess>) {
+        let owner = Arc::new(());
+        let weak = Arc::downgrade(&owner);
+        let access = Arc::new(DmaMemoryAccess::default());
+        let runs = alloc::vec![DmaPhysRun {
+            start: DmaPhysAddr::new(0x1000_0000),
+            len: NonZeroUsize::new(2 * PAGE_SIZE).unwrap(),
+        }]
+        .into_boxed_slice();
+        // SAFETY: host test domain never programs hardware DMA.
+        let pages = unsafe {
+            SharedPages::new(
+                runs,
+                NonZeroUsize::new(2 * PAGE_SIZE).unwrap(),
+                CpuMemoryType::WriteBack,
+                owner,
+                Arc::clone(&access),
+            )
+        }
+        .unwrap();
+        (pages, weak, access)
+    }
+
+    fn device_for_backend(backend: &Arc<IommuDma>) -> DeviceDma {
+        let info = DmaDeviceInfo::new(
+            backend.domain_id(),
+            DmaCoherency::Coherent,
+            DmaConstraints::new(u64::MAX),
+        );
+        DeviceDma::new_shared(info, backend.clone()).unwrap()
+    }
+
+    #[test]
+    fn unwind_during_map_rollback_and_release_quarantines_shared_backing() {
+        // 1) Panic on the second page map must retain owner and quarantine gate + IOVA.
+        let domain = Arc::new(PanicDomain::new(9201, true, false, false));
+        let backend = Arc::new(IommuDma::new(domain, DmaCoherency::Coherent));
+        let dev = device_for_backend(&backend);
+        let (pages, weak, access) = modeled_pages();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _ = dev.bind_shared(pages, DmaDirection::ToDevice);
+        }));
+        assert!(outcome.is_err());
+        assert!(weak.upgrade().is_some(), "map panic dropped shared owner");
+        assert!(matches!(
+            access.try_cpu_access(),
+            Err(DmaAccessError::Quarantined)
+        ));
+        let (dup, ..) = modeled_pages();
+        assert!(matches!(
+            dev.bind_shared(dup, DmaDirection::ToDevice),
+            Err(DmaAccessError::Busy)
+        ));
+        assert!(matches!(
+            backend.reserve(
+                2 * PAGE_SIZE,
+                DmaConstraints::new(u64::MAX),
+                PAGE_SIZE,
+                None
+            ),
+            Err(DmaError::NoIova)
+        ));
+        assert_eq!(
+            backend.records.lock_irqsave().get(&0x1000).unwrap().kind,
+            RecordKind::Quarantined
+        );
+
+        // 2) Panic during prefix rollback after second-page Err must quarantine too.
+        let domain = Arc::new(PanicDomain::new(9202, false, true, true));
+        let backend = Arc::new(IommuDma::new(domain, DmaCoherency::Coherent));
+        let dev = device_for_backend(&backend);
+        let (pages, weak, access) = modeled_pages();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _ = dev.bind_shared(pages, DmaDirection::ToDevice);
+        }));
+        assert!(outcome.is_err());
+        assert!(
+            weak.upgrade().is_some(),
+            "rollback panic dropped shared owner"
+        );
+        assert!(matches!(
+            access.try_cpu_access(),
+            Err(DmaAccessError::Quarantined)
+        ));
+
+        // 3) Panic during release_mapping invalidation must keep record quarantined.
+        let domain = Arc::new(PanicDomain::new(9203, false, false, false));
+        let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
+        let dev = device_for_backend(&backend);
+        let (pages, weak, access) = modeled_pages();
+        let binding = dev.bind_shared(pages, DmaDirection::ToDevice).unwrap();
+        domain.panic_on_unmap.store(true, Ordering::SeqCst);
+        let outcome = catch_unwind(AssertUnwindSafe(|| drop(binding)));
+        assert!(outcome.is_err());
+        assert!(
+            weak.upgrade().is_some(),
+            "release panic dropped shared owner"
+        );
+        assert!(matches!(
+            access.try_cpu_access(),
+            Err(DmaAccessError::Quarantined)
+        ));
     }
 }
 

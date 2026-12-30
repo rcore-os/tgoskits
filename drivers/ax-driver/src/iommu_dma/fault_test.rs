@@ -115,14 +115,13 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     }
 
     let fixture = make_shared_pages(2, 2 * PAGE_SIZE)?;
-    if backend
-        .clone()
-        .map_shared(
-            fixture.pages,
-            DmaDirection::ToDevice,
-            DmaConstraints::new(u64::MAX),
-        )
-        .is_ok()
+    if bind_shared_via(
+        &backend,
+        fixture.pages,
+        DmaDirection::ToDevice,
+        DmaConstraints::new(u64::MAX),
+    )?
+    .is_ok()
     {
         return Err("a failed second shared page mapping was published");
     }
@@ -150,11 +149,12 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
     let fixture = make_shared_pages(2, 2 * PAGE_SIZE)?;
     if !matches!(
-        backend.clone().map_shared(
+        bind_shared_via(
+            &backend,
             fixture.pages,
             DmaDirection::ToDevice,
-            DmaConstraints::new(u64::MAX)
-        ),
+            DmaConstraints::new(u64::MAX),
+        )?,
         Err(DmaAccessError::Dma(DmaError::UnmapFailed))
     ) {
         return Err("shared partial-map rollback failure was not reported");
@@ -193,14 +193,13 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
         return Err("generic translated IOMMU applied a platform-specific shared limit");
     }
     let fixture = make_shared_pages(1, PAGE_SIZE)?;
-    if backend
-        .clone()
-        .map_shared(
-            fixture.pages,
-            DmaDirection::ToDevice,
-            DmaConstraints::new(u64::MAX),
-        )
-        .is_ok()
+    if bind_shared_via(
+        &backend,
+        fixture.pages,
+        DmaDirection::ToDevice,
+        DmaConstraints::new(u64::MAX),
+    )?
+    .is_ok()
         || !page_free_at(fixture.physical)?
         || fixture.owner.upgrade().is_some()
         || fixture.access.try_cpu_access().is_err()
@@ -211,14 +210,13 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
         Arc::new(FailingDomain::new(9115, domain.window(), false).with_physical_limit(u64::MAX));
     let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::Coherent));
     let ok_fixture = make_shared_pages(1, PAGE_SIZE)?;
-    let ok_binding = backend
-        .clone()
-        .map_shared(
-            ok_fixture.pages,
-            DmaDirection::ToDevice,
-            DmaConstraints::new(u64::MAX),
-        )
-        .map_err(|_| "successful shared mapping failed before quarantine check")?;
+    let ok_binding = bind_shared_via(
+        &backend,
+        ok_fixture.pages,
+        DmaDirection::ToDevice,
+        DmaConstraints::new(u64::MAX),
+    )?
+    .map_err(|_| "successful shared mapping failed before quarantine check")?;
     drop(ok_binding);
     if !page_free_at(ok_fixture.physical)?
         || ok_fixture.owner.upgrade().is_some()
@@ -234,14 +232,13 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
         owner,
         access,
     } = make_shared_pages(2, PAGE_SIZE / 2)?;
-    let binding = backend
-        .clone()
-        .map_shared(
-            pages,
-            DmaDirection::ToDevice,
-            DmaConstraints::new(0x17ff).with_boundary(PAGE_SIZE / 2),
-        )
-        .map_err(|_| "a subpage segment could not use one IOVA page")?;
+    let binding = bind_shared_via(
+        &backend,
+        pages,
+        DmaDirection::ToDevice,
+        DmaConstraints::new(0x17ff).with_boundary(PAGE_SIZE / 2),
+    )?
+    .map_err(|_| "a subpage segment could not use one IOVA page")?;
     if binding.segments().len() != 1
         || binding.segments()[0].len.get() != PAGE_SIZE / 2
         || domain.mapped_pages.load(Ordering::SeqCst) != 1
@@ -269,11 +266,12 @@ fn verify_shared_mapping_lifecycle() -> Result<(), &'static str> {
     }
     .map_err(|_| "duplicate shared-page fixture validation failed")?;
     if !matches!(
-        backend.clone().map_shared(
+        bind_shared_via(
+            &backend,
             duplicate,
             DmaDirection::ToDevice,
-            DmaConstraints::new(u64::MAX)
-        ),
+            DmaConstraints::new(u64::MAX),
+        )?,
         Err(DmaAccessError::Busy)
     ) {
         return Err("the same live shared backing received a duplicate translation");
@@ -354,6 +352,18 @@ struct SharedPageFixture {
 }
 
 /// Creates physically proven shared runs backed by real allocator-owned pages.
+fn bind_shared_via(
+    backend: &Arc<IommuDma>,
+    pages: SharedPages,
+    direction: DmaDirection,
+    constraints: DmaConstraints,
+) -> Result<Result<dma_api::SharedBinding, DmaAccessError>, &'static str> {
+    let info = DmaDeviceInfo::new(backend.domain_id(), DmaCoherency::Coherent, constraints);
+    let device = DeviceDma::new_shared(info, backend.clone())
+        .map_err(|_| "could not construct DeviceDma for shared binding check")?;
+    Ok(device.bind_shared(pages, direction))
+}
+
 fn make_shared_pages(
     page_count: usize,
     logical_len: usize,

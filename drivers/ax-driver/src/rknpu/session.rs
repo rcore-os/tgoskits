@@ -6,7 +6,7 @@ use alloc::{
 use core::{
     mem,
     num::NonZeroUsize,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -16,8 +16,8 @@ use ax_task::time::{
     timer::{KernelTimerAction, register_restartable_kernel_timer},
 };
 use dma_api::{
-    DeviceDma, DmaAccessError, DmaAccessPool, DmaAddr, DmaDirection, DmaError, DmaMapping,
-    DmaSegment, PublishedBatch,
+    BackingQuarantine, DeviceDma, DmaAccessError, DmaAccessPool, DmaAddr, DmaDirection, DmaError,
+    DmaMapping, DmaSegment, PublishedBatch,
 };
 use log::{info, warn};
 use rockchip_npu::{Rknpu, RknpuError, RknpuTask, ioctrl::RknpuSubmit};
@@ -31,20 +31,26 @@ const MAX_REGISTRATIONS: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 const LATE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const LATE_COMPLETION_GRACE: Duration = Duration::from_secs(1);
 const RAW_ACCESS: DmaDirection = DmaDirection::Bidirectional;
+const REG_LIVE: u8 = 0;
+const REG_RELEASED: u8 = 1;
+const REG_QUARANTINED: u8 = 2;
 
 /// One retained, registered DMA view of a shared buffer.
 pub struct RegisteredBuffer {
     mapping: Option<DmaMapping>,
     segment: DmaSegment,
-    released: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
     stats: Arc<SessionStats>,
 }
 
 struct Registration {
     view: Weak<RegisteredBuffer>,
     // Weak::upgrade can already fail while the mapping's destructor is still
-    // removing translations. Admit no raw DMA during that window.
-    released: Arc<AtomicBool>,
+    // removing translations. Admit no raw DMA until state becomes RELEASED.
+    state: Arc<AtomicU8>,
+    // Weak quarantine handle so a domain fault isolates idle registrations too
+    // without keeping their pages alive.
+    gate: BackingQuarantine,
 }
 
 struct InFlight {
@@ -96,11 +102,18 @@ impl RegisteredBuffer {
 
 impl Drop for RegisteredBuffer {
     fn drop(&mut self) {
-        // The registry must not forget a view until address teardown returns.
+        // The registry must not forget a view until address teardown returns,
+        // and a quarantined teardown must never publish RELEASED.
         if let Some(mapping) = self.mapping.take() {
+            let gate = mapping.quarantine_handle();
             drop(mapping);
             self.stats.release();
-            self.released.store(true, Ordering::Release);
+            let next = if gate.is_quarantined() {
+                REG_QUARANTINED
+            } else {
+                REG_RELEASED
+            };
+            self.state.store(next, Ordering::Release);
         }
     }
 }
@@ -143,6 +156,9 @@ impl Session {
         if candidate.is_quarantined() {
             return Err(Error::Quarantined);
         }
+        if !candidate.is_unique() {
+            return Err(Error::Busy);
+        }
         let segment = self.registration_segment(candidate)?;
         self.stats
             .mapping_candidates
@@ -170,11 +186,12 @@ impl Session {
         self.registrations
             .try_reserve(1)
             .map_err(|_| Error::NoMemory)?;
-        let released = Arc::try_new(AtomicBool::new(false)).map_err(|_| Error::NoMemory)?;
+        let gate = candidate.quarantine_handle();
+        let state = Arc::try_new(AtomicU8::new(REG_LIVE)).map_err(|_| Error::NoMemory)?;
         let mut view = Arc::try_new(RegisteredBuffer {
             mapping: None,
             segment,
-            released: released.clone(),
+            state: state.clone(),
             stats: self.stats.clone(),
         })
         .map_err(|_| Error::NoMemory)?;
@@ -185,7 +202,8 @@ impl Session {
             .mapping = mapping.take();
         self.registrations.push(Registration {
             view: Arc::downgrade(&view),
-            released,
+            state,
+            gate,
         });
         self.stats.register();
         Ok(view)
@@ -337,7 +355,8 @@ impl Session {
         if self.pool.is_closed() {
             return;
         }
-        self.pool.quarantine();
+        self.pool.quarantine_backings();
+        quarantine_registrations(&self.registrations);
         warn!(
             "RK3588 NPU DMA quarantined: {reason}; retained_registrations={}",
             self.inflight
@@ -388,20 +407,43 @@ impl SessionStats {
     }
 }
 
+fn quarantine_registrations(registrations: &[Registration]) {
+    for registration in registrations {
+        registration.gate.quarantine();
+        let _ = registration.state.compare_exchange(
+            REG_LIVE,
+            REG_QUARANTINED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
 fn snapshot_registrations(
     registrations: &mut Vec<Registration>,
     out: &mut Vec<Arc<RegisteredBuffer>>,
 ) -> Result<(), Error> {
-    registrations.retain(|reg| !reg.released.load(Ordering::Acquire));
+    registrations.retain(|reg| reg.state.load(Ordering::Acquire) != REG_RELEASED);
+    if registrations.iter().any(|reg| {
+        reg.state.load(Ordering::Acquire) == REG_QUARANTINED || reg.gate.is_quarantined()
+    }) {
+        return Err(Error::Quarantined);
+    }
     out.try_reserve_exact(registrations.len())
         .map_err(|_| Error::NoMemory)?;
     for registration in registrations.iter() {
         if let Some(view) = registration.view.upgrade() {
             out.push(view);
-        } else if !registration.released.load(Ordering::Acquire) {
-            // A file or the previous batch is dropping the last view.
-            // Its old device address may still be reachable until unmap.
-            return Err(Error::Busy);
+        } else {
+            let state = registration.state.load(Ordering::Acquire);
+            if state == REG_QUARANTINED || registration.gate.is_quarantined() {
+                return Err(Error::Quarantined);
+            }
+            if state != REG_RELEASED {
+                // A file or the previous batch is dropping the last view.
+                // Its old device address may still be reachable until unmap.
+                return Err(Error::Busy);
+            }
         }
     }
     Ok(())
@@ -463,11 +505,12 @@ mod tests {
 
     #[test]
     fn expired_weak_view_is_not_pruned_before_address_teardown() {
-        let released = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AtomicU8::new(REG_LIVE));
         let mut registry = Vec::new();
         registry.push(Registration {
             view: Weak::new(),
-            released: released.clone(),
+            state: state.clone(),
+            gate: test_quarantine_handle(&Arc::new(dma_api::DmaMemoryAccess::default())),
         });
         let mut snapshot = Vec::new();
 
@@ -479,9 +522,124 @@ mod tests {
         ));
         assert_eq!(registry.len(), 1);
 
-        released.store(true, Ordering::Release);
+        state.store(REG_RELEASED, Ordering::Release);
         assert!(snapshot_registrations(&mut registry, &mut snapshot).is_ok());
         assert!(registry.is_empty());
         assert!(snapshot.is_empty());
+    }
+
+    #[test]
+    fn quarantined_registration_and_domain_fault_reject_snapshot() {
+        let state = Arc::new(AtomicU8::new(REG_LIVE));
+        let mut registry = Vec::new();
+        registry.push(Registration {
+            view: Weak::new(),
+            state: state.clone(),
+            gate: test_quarantine_handle(&Arc::new(dma_api::DmaMemoryAccess::default())),
+        });
+        let mut snapshot = Vec::new();
+
+        quarantine_registrations(&registry);
+        assert_eq!(state.load(Ordering::Acquire), REG_QUARANTINED);
+        assert!(matches!(
+            snapshot_registrations(&mut registry, &mut snapshot),
+            Err(Error::Quarantined)
+        ));
+        assert_eq!(registry.len(), 1);
+    }
+
+    fn test_quarantine_handle(gate: &Arc<dma_api::DmaMemoryAccess>) -> BackingQuarantine {
+        use core::num::NonZeroU64;
+
+        use dma_api::{
+            CpuAccessModel, CpuMemoryType, DmaCoherency, DmaConstraints, DmaDeviceInfo,
+            DmaDomainId, DmaMappingBacking, DmaOp,
+        };
+        struct DummyOp;
+        impl DmaOp for DummyOp {
+            fn page_size(&self) -> usize {
+                4096
+            }
+            fn domain_id(&self) -> DmaDomainId {
+                DmaDomainId::Translated(NonZeroU64::new(1).unwrap())
+            }
+            unsafe fn alloc_contiguous(
+                &self,
+                _: DmaConstraints,
+                _: core::alloc::Layout,
+            ) -> Option<dma_api::DmaAllocHandle> {
+                None
+            }
+            unsafe fn dealloc_contiguous(&self, _: dma_api::DmaAllocHandle) {}
+            unsafe fn alloc_coherent(
+                &self,
+                _: DmaConstraints,
+                _: core::alloc::Layout,
+            ) -> Option<dma_api::DmaAllocHandle> {
+                None
+            }
+            unsafe fn dealloc_coherent(&self, _: dma_api::DmaAllocHandle) -> Result<(), DmaError> {
+                Err(DmaError::CoherentReleaseFailed)
+            }
+            unsafe fn map_streaming(
+                &self,
+                _: DmaConstraints,
+                _: core::ptr::NonNull<u8>,
+                _: NonZeroUsize,
+                _: DmaDirection,
+            ) -> Result<dma_api::DmaMapHandle, DmaError> {
+                Err(DmaError::MappingFailed)
+            }
+            unsafe fn unmap_streaming(&self, _: dma_api::DmaMapHandle) {}
+            fn flush(&self, _: core::ptr::NonNull<u8>, _: usize) {}
+            fn invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
+            fn flush_invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
+        }
+        struct Backing {
+            device: DeviceDma,
+            gate: Arc<dma_api::DmaMemoryAccess>,
+            segments: [DmaSegment; 1],
+        }
+        // SAFETY: host test model never touches hardware.
+        unsafe impl DmaMappingBacking for Backing {
+            fn device(&self) -> &DeviceDma {
+                &self.device
+            }
+            fn segments(&self) -> &[DmaSegment] {
+                &self.segments
+            }
+            fn direction(&self) -> DmaDirection {
+                RAW_ACCESS
+            }
+            fn cpu_memory_type(&self) -> CpuMemoryType {
+                CpuMemoryType::WriteBack
+            }
+            fn access_model(&self) -> CpuAccessModel {
+                CpuAccessModel::SharedBytes
+            }
+            fn access_gate(&self) -> &Arc<dma_api::DmaMemoryAccess> {
+                &self.gate
+            }
+            unsafe fn sync_for_device(&self, _: DmaDirection) {}
+            unsafe fn sync_for_cpu(&self, _: DmaDirection) {}
+        }
+        let info = DmaDeviceInfo::new(
+            DmaDomainId::Translated(NonZeroU64::new(1).unwrap()),
+            DmaCoherency::Coherent,
+            DmaConstraints::new(u32::MAX as u64),
+        );
+        let device = DeviceDma::new_shared(info, Arc::new(DummyOp)).unwrap();
+        let backing = Box::new(Backing {
+            device: device.clone(),
+            gate: gate.clone(),
+            segments: [DmaSegment::new(
+                DmaAddr::from(0x2000),
+                NonZeroUsize::new(4096).unwrap(),
+            )],
+        });
+        // SAFETY: host test model never touches hardware.
+        unsafe { DmaMapping::from_backing(&device, backing) }
+            .unwrap()
+            .quarantine_handle()
     }
 }
