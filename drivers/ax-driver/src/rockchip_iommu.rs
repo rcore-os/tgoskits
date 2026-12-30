@@ -263,7 +263,7 @@ pub(crate) fn bind_shared_iommu(
     .map_err(|error| OnProbeError::other(format!("Rockchip IOMMU allocation failed: {error}")))?;
 
     let domain = Arc::new(RockchipIommuDomain {
-        id: DmaDomainId(domain_id),
+        id: hardware.domain_id(),
         hardware: RawSpinLock::new_initialized(hardware),
     });
     let backend = Arc::new(IommuDma::new(domain.clone(), DmaCoherency::NonCoherent));

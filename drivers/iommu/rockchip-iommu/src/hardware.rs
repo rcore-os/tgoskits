@@ -266,11 +266,6 @@ impl RockchipIommu {
             .physical()
     }
 
-    /// Returns whether paging has been enabled and verified on all banks.
-    pub const fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
     /// Returns whether an unconfirmed hardware transition quarantined this
     /// controller and its page tables.
     pub const fn is_quarantined(&self) -> bool {
@@ -509,25 +504,6 @@ impl RockchipIommu {
             *slot = Some(read_bank_status(bank, index));
         }
         count
-    }
-
-    /// Reads all faulted banks and clears their latched `INT_CLEAR` bits.
-    ///
-    /// Does not issue `PAGE_FAULT_DONE` automatically so upper layers can
-    /// inspect or reset the NPU core before resuming traffic.
-    pub fn ack_fault_irqs(&mut self) -> Vec<BankStatus> {
-        let mut faulted = Vec::new();
-        for (index, bank) in self.banks.iter().enumerate() {
-            let status = read_bank_status(bank, index);
-            if status.has_fault() {
-                let clear = status.int_rawstat & IRQ_MASK;
-                if clear != 0 {
-                    bank.write(REG_INT_CLEAR, clear);
-                }
-                faulted.push(status);
-            }
-        }
-        faulted
     }
 
     fn with_backends(
@@ -1352,7 +1328,7 @@ mod tests {
         let mut iommu =
             RockchipIommu::with_backends(backends, DmaDomainId(1), mem, mock_now).unwrap();
         assert_eq!(iommu.enable(), Err(IommuError::CommandTimeout));
-        assert!(!iommu.is_enabled());
+        assert!(!iommu.enabled);
         assert!(!iommu.is_quarantined());
         for mock in &mocks[..3] {
             assert_eq!(mock.read(REG_STATUS) & STATUS_PAGING_ENABLED, 0);
@@ -1402,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn fault_snapshot_decodes_access_and_clears_rawstat() {
+    fn fault_snapshot_decodes_access_without_acknowledging_faults() {
         let mem = MockMemory::new(0x0000_0001_6000_0000, usize::MAX);
         let (mocks, backends) = four_banks(mem);
         let mut iommu =
@@ -1420,7 +1396,11 @@ mod tests {
 
         assert!(iommu.check_active().is_err());
         assert!(iommu.is_quarantined());
-        let faulted = iommu.ack_fault_irqs();
+        let faulted: Vec<_> = iommu
+            .bank_statuses()
+            .into_iter()
+            .filter(BankStatus::has_fault)
+            .collect();
         assert_eq!(faulted.len(), 1);
         let f = faulted[0];
         assert_eq!(f.index, 1);
@@ -1428,7 +1408,10 @@ mod tests {
         assert!(f.fault_is_write());
         assert!(f.bus_error());
         assert_eq!(f.fault_addr, 0x00ab_c000);
-        assert_eq!(mocks[1].read(REG_INT_RAWSTAT), 0);
+        assert_eq!(
+            mocks[1].read(REG_INT_RAWSTAT),
+            IRQ_PAGE_FAULT | IRQ_BUS_ERROR
+        );
     }
 
     #[test]
