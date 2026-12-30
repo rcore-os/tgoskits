@@ -60,7 +60,21 @@ impl DirectoryPage {
 }
 
 impl Identity {
+    pub(in super::super) fn stat_sync(&self) -> VfsResult<Metadata> {
+        match self.try_stat()? {
+            Some(value) => Ok(value),
+            None => super::super::wait(self.load_stat()),
+        }
+    }
+
     pub(in super::super) async fn stat(&self) -> VfsResult<Metadata> {
+        match self.try_stat()? {
+            Some(value) => Ok(value),
+            None => self.load_stat().await,
+        }
+    }
+
+    fn try_stat(&self) -> VfsResult<Option<Metadata>> {
         let engine = &self.fs.engine;
         // No I/O, publication or block lifetime depends on a copied stat.
         // Snapshot the Arc before checking the fences, then validate every
@@ -72,8 +86,13 @@ impl Identity {
             && snapshot.observed.is_current()
         {
             engine.check_live()?;
-            return Ok(snapshot.value.clone());
+            return Ok(Some(snapshot.value.clone()));
         }
+        Ok(None)
+    }
+
+    async fn load_stat(&self) -> VfsResult<Metadata> {
+        let engine = &self.fs.engine;
         let _mount = engine.admit()?;
         let _file = self.writes.shared().await?;
         engine.check_live()?;

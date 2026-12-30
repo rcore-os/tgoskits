@@ -429,10 +429,17 @@ impl Engine {
         &self,
         request: &mut Request<'_>,
         mut observed: Option<&mut Observations>,
-        misses: Vec<::kext4::io::IoRequest>,
+        mut misses: Vec<::kext4::io::IoRequest>,
     ) -> ::kext4::Result<Step> {
         let mut next = Step::Wait;
         let size = self.core.block_size();
+        // A barrier is a standalone batch. Keep its completion ID and the
+        // normal lease and cache checks without constructing a polling queue.
+        if misses.len() == 1 {
+            let io = misses.pop().ok_or(Error::Invalid)?;
+            let done = self.volume.submit_one(io, size).await;
+            return self.complete_io(request, observed, done);
+        }
         let mut runs = coalesce(misses, size).into_iter().peekable();
         while let Some(first) = runs.next() {
             // Never poll a barrier alongside the transfers it orders.
@@ -455,21 +462,29 @@ impl Engine {
                 })
                 .await;
                 for done in completed {
-                    next = if let Some(observed) = observed.as_deref_mut() {
-                        if let Some((block, image)) = request.metadata_image(observed, &done) {
-                            self.versions
-                                .shard(block)
-                                .lock()
-                                .remember(image, CACHE_PER_SHARD);
-                        }
-                        self.advance(request, Input::Completion(done), observed)?
-                    } else {
-                        request.advance(Input::Completion(done), BATCH)?
-                    };
+                    next = self.complete_io(request, observed.as_deref_mut(), done)?;
                 }
             }
         }
         Ok(next)
+    }
+
+    fn complete_io(
+        &self,
+        request: &mut Request<'_>,
+        observed: Option<&mut Observations>,
+        done: ::kext4::io::IoCompletion,
+    ) -> ::kext4::Result<Step> {
+        let Some(observed) = observed else {
+            return request.advance(Input::Completion(done), BATCH);
+        };
+        if let Some((block, image)) = request.metadata_image(observed, &done) {
+            self.versions
+                .shard(block)
+                .lock()
+                .remember(image, CACHE_PER_SHARD);
+        }
+        self.advance(request, Input::Completion(done), observed)
     }
 }
 

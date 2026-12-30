@@ -41,8 +41,9 @@ pub(super) async fn reserve(
                     offset,
                     len,
                 };
-                let Output::Reserved { blocks, mapped_end } =
-                    token.identity.fs.engine.run_admitted(Some(op)).await?
+                let Output::Reserved {
+                    blocks, mapped_end, ..
+                } = token.identity.fs.engine.run_admitted(Some(op)).await?
                 else {
                     return Err(VfsError::Io);
                 };

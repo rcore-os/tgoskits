@@ -91,13 +91,22 @@ impl Volume {
         Ok(())
     }
 
+    pub(super) async fn submit_one(&self, io: IoRequest, block_size: usize) -> IoCompletion {
+        let result = self.checked_transfer(block_size, io.operation).await;
+        IoCompletion {
+            id: io.id,
+            result: completion_result(io.id, result),
+        }
+    }
+
     pub(super) async fn submit(&self, mut run: Run, block_size: usize) -> Vec<IoCompletion> {
         let op = core::mem::replace(&mut run.operation, IoOperation::Flush);
-        let result = match self.check_lease() {
-            Ok(()) => self.transfer(block_size, op).await,
-            Err(error) => Err(error),
-        };
-        run.complete(result)
+        run.complete(self.checked_transfer(block_size, op).await)
+    }
+
+    async fn checked_transfer(&self, size: usize, op: IoOperation) -> VfsResult<Vec<u8>> {
+        self.check_lease()?;
+        self.transfer(size, op).await
     }
 
     /// Borrow the destination for native async I/O. Blocking image workers
@@ -257,10 +266,7 @@ impl Run {
     pub(super) fn complete(self, result: VfsResult<Vec<u8>>) -> Vec<IoCompletion> {
         let mut offset = 0;
         let single = self.members.len() == 1;
-        let mut data = result.map_err(|error| {
-            log::error!("kext4 I/O {:?} failed: {error}", self.members[0].0);
-            ::kext4::Error::Io
-        });
+        let mut data = completion_result(self.members[0].0, result);
         self.members
             .into_iter()
             .map(|(id, len)| {
@@ -277,4 +283,11 @@ impl Run {
             })
             .collect()
     }
+}
+
+fn completion_result(id: IoId, result: VfsResult<Vec<u8>>) -> ::kext4::Result<Vec<u8>> {
+    result.map_err(|error| {
+        log::error!("kext4 I/O {id:?} failed: {error}");
+        ::kext4::Error::Io
+    })
 }

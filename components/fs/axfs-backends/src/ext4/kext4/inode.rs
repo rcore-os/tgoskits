@@ -24,10 +24,10 @@ impl NodeOps for Inode {
         &**self.fs()
     }
     fn metadata(&self) -> VfsResult<Metadata> {
-        wait(self.metadata_view())
+        self.metadata_view(self.identity.stat_sync()?)
     }
     fn len(&self) -> VfsResult<u64> {
-        Ok(wait(self.identity.stat())?.size)
+        Ok(self.identity.stat_sync()?.size)
     }
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         wait(self.update_metadata_async(update))
@@ -52,7 +52,7 @@ impl NodeOps for Inode {
     }
 
     fn metadata_async(&self) -> VfsFuture<'_, Metadata> {
-        Box::pin(self.metadata_view())
+        Box::pin(async move { self.metadata_view(self.identity.stat().await?) })
     }
 
     fn len_async(&self) -> VfsFuture<'_, u64> {
@@ -265,8 +265,7 @@ impl SymlinkOps for Inode {
 }
 
 impl Inode {
-    async fn metadata_view(&self) -> VfsResult<Metadata> {
-        let inode = self.identity.stat().await?;
+    fn metadata_view(&self, inode: ::kext4::Metadata) -> VfsResult<Metadata> {
         Ok(Metadata {
             inode: inode.ino.into(),
             device: 0,
