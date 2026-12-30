@@ -62,25 +62,45 @@ impl TxDesc {
         Some(desc)
     }
 
-    // Like Linux tcp_v6_gso_csum_prep(), seed only the IPv6 addresses
-    // and protocol. Hardware inserts the per-segment lengths. Validate
-    // before touching either field so a rejected token remains retryable.
-    pub fn prepare_tcp_v6(frame: &mut [u8], offset: u16) -> Option<()> {
-        let tcp = usize::from(offset);
-        let ip = tcp.checked_sub(40).filter(|start| *start >= 14)?;
-        let body = frame.get(tcp..)?;
-        let tcp_len = usize::from(*body.get(12)? >> 4) * 4;
-        if frame[ip] >> 4 != 6
-            || frame[ip + 6] != 6
+    // IPv6 checksum offload starts from the partial pseudo-header sum.
+    // Giant Send inserts the per-segment lengths, so omit the aggregate
+    // length there. A rejected token must remain available for a retry.
+    pub fn prepare_ipv6(frame: &mut [u8], checksum: TxChecksumOffload, tso: bool) -> Option<()> {
+        let start = usize::from(checksum.transport_offset);
+        let ip = start.checked_sub(40).filter(|start| *start >= 14)?;
+        let body = frame.get(start..)?;
+        let (protocol, field) = match checksum.transport {
+            TxTransportProtocol::Tcp => {
+                let header = usize::from(*body.get(12)? >> 4) * 4;
+                if !(20..=body.len()).contains(&header) || (tso && header == body.len()) {
+                    return None;
+                }
+                (6, 16)
+            }
+            TxTransportProtocol::Udp
+                if !tso
+                    && body.len() >= 8
+                    && usize::from(u16::from_be_bytes([body[4], body[5]])) == body.len() =>
+            {
+                (17, 6)
+            }
+            _ => return None,
+        };
+        if checksum.network != TxNetworkProtocol::Ipv6
+            || frame[ip] >> 4 != 6
+            || frame[ip + 6] != protocol
             || usize::from(u16::from_be_bytes([frame[ip + 4], frame[ip + 5]])) != body.len()
-            || !(20..body.len()).contains(&tcp_len)
-            || body[16..18] != [0, 0]
+            || body[field..field + 2] != [0, 0]
         {
             return None;
         }
-        let seed = !ax_net_buffer::Checksum::pseudo_header(&frame[ip + 8..tcp], 6, 0).finish();
-        frame[ip + 4..ip + 6].fill(0);
-        frame[tcp + 16..tcp + 18].copy_from_slice(&seed.to_be_bytes());
+        let len = if tso { 0 } else { body.len() as u32 };
+        let seed =
+            !ax_net_buffer::Checksum::pseudo_header(&frame[ip + 8..start], protocol, len).finish();
+        if tso {
+            frame[ip + 4..ip + 6].fill(0);
+        }
+        frame[start + field..start + field + 2].copy_from_slice(&seed.to_be_bytes());
         Some(())
     }
 
@@ -250,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn tcpv6_preparation_excludes_the_super_packet_length_and_preserves_rejected_frames() {
+    fn ipv6_checksum_seed_includes_transport_length_only_for_unsegmented_packets() {
         let mut frame = [0u8; 18 + 40 + 20 + 128];
         frame[18] = 0x60;
         frame[22..24].copy_from_slice(&148u16.to_be_bytes());
@@ -260,14 +280,42 @@ mod tests {
         frame[57] = 2;
         frame[70] = 0x50;
         let original = frame;
-        assert!(TxDesc::prepare_tcp_v6(&mut frame[..100], 58).is_none());
+        let checksum = TxChecksumOffload {
+            network: TxNetworkProtocol::Ipv6,
+            transport: TxTransportProtocol::Tcp,
+            transport_offset: 58,
+        };
+        assert!(TxDesc::prepare_ipv6(&mut frame[..100], checksum, true).is_none());
         assert_eq!(frame, original);
-        TxDesc::prepare_tcp_v6(&mut frame, 58).unwrap();
+        TxDesc::prepare_ipv6(&mut frame, checksum, true).unwrap();
         let mut expected = original;
         expected[22..24].fill(0);
         // Fold 0xfffe + 1 + 2 + IPPROTO_TCP, including end-around carry.
         expected[74..76].copy_from_slice(&8u16.to_be_bytes());
         assert_eq!(frame, expected);
+        let mut packet = original;
+        TxDesc::prepare_ipv6(&mut packet, checksum, false).unwrap();
+        expected = original;
+        expected[74..76].copy_from_slice(&156u16.to_be_bytes());
+        assert_eq!(packet, expected);
+
+        let udp = TxChecksumOffload {
+            transport: TxTransportProtocol::Udp,
+            ..checksum
+        };
+        let mut packet = original;
+        packet[24] = 17;
+        packet[22..24].copy_from_slice(&9u16.to_be_bytes());
+        packet[66] = 0xa5;
+        let before = packet;
+        assert!(TxDesc::prepare_ipv6(&mut packet[..67], udp, false).is_none());
+        assert_eq!(packet, before);
+        packet[62..64].copy_from_slice(&9u16.to_be_bytes());
+        let mut expected = packet;
+        // Address sum 2, protocol 17, UDP length 9, including one payload byte.
+        expected[64..66].copy_from_slice(&28u16.to_be_bytes());
+        TxDesc::prepare_ipv6(&mut packet[..67], udp, false).unwrap();
+        assert_eq!(packet, expected);
     }
 
     #[test]

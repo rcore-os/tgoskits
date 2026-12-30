@@ -189,12 +189,13 @@ impl Rtl8125TxQueue {
         let Some(desc) = descriptor else {
             return Err(SubmitError::new(buffer, NetError::NotSupported));
         };
-        if let (Some(_), Some(checksum)) = (options.tso_mss, options.checksum)
+        if let Some(checksum) = options.checksum
             && checksum.network == TxNetworkProtocol::Ipv6
         {
             buffer.complete_for_cpu(len);
-            let ready = buffer
-                .write_with_cpu(|frame| TxDesc::prepare_tcp_v6(frame, checksum.transport_offset));
+            let ready = buffer.write_with_cpu(|frame| {
+                TxDesc::prepare_ipv6(frame, checksum, options.tso_mss.is_some())
+            });
             if ready.is_none() {
                 return Err(SubmitError::new(buffer, NetError::NotSupported));
             }

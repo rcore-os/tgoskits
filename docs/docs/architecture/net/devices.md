@@ -31,7 +31,9 @@ sidebar_label: "多设备实现"
 
 `net/realtek.rs` 对 RTL8125B 修订号 `0x05` 尝试分配 22 个 MSI-X 表项，只发布 RX 0/1、TX 16/18 和链路 21，启用两对 RSS 队列。`PciIrqLease` 分配失败时退回单队列 INTx。分配成功后缺少中断源或 RSS 配置失败则返回探测错误。
 
-RTL8125B 发送 TCP 超长报文时，IPv4 使用 Giant Send v2 描述符的第 26 位，IPv6 使用第 25 位。两者都写入 TCP 头部偏移和 MSS。IPv6 还要把负载长度置零，以源地址、目标地址和协议号计算校验和种子，设备按每个分段的实际长度补全校验和。驱动先检查整帧，拒绝时保留原始报文。参考 Linux v7.4 的 [r8169 发送路径](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/ethernet/realtek/r8169_main.c#L4994) 和 [IPv6 校验和准备](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/include/net/ip6_checksum.h#L65)。
+RTL8125B 发送普通 IPv6 TCP 和 UDP 报文时，驱动先填入包含传输层长度的伪首部和。硬件从这个值继续计算，漏掉它会让对端丢弃连接请求和数据报。TCP 握手包也经过这条路径。
+
+发送 TCP 超长报文时，IPv4 使用 Giant Send v2 描述符的第 26 位，IPv6 使用第 25 位。两者都写入 TCP 头部偏移和 MSS。IPv6 还要把负载长度置零，以源地址、目标地址和协议号计算校验和种子，设备按每个分段的实际长度补全校验和。驱动先检查整帧，拒绝时保留原始报文。参考 Linux v7.4 的 [r8169 发送路径](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/ethernet/realtek/r8169_main.c#L4994) 和 [IPv6 校验和准备](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/include/net/ip6_checksum.h#L65)。
 
 ### 1.3 非对称队列
 
