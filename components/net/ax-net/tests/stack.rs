@@ -321,7 +321,12 @@ fn udp_size_limits_follow_wire_family_and_path_mtu() {
         assert_eq!(error, Error::MessageTooLong);
         assert!(stack.pop_packet().is_none());
         stack.set_loopback_mtu(65536).unwrap();
-        assert_eq!(stack.path_mtu(ip, ip), 65536);
+        assert_eq!(
+            stack.path_mtu(ip, ip),
+            if ip.is_ipv4() { 65535 } else { 65536 }
+        );
+        stack.set_loopback_mtu(i32::MAX as usize).unwrap();
+        assert_eq!(stack.path_mtu(ip, ip), limit + header);
         assert_eq!(stack.path_mtu(ip, "192.0.2.1".parse().unwrap()), 1500);
         send(&mut stack, 1600 - header).unwrap();
         assert_eq!(stack.pop_packet().unwrap().len(), 1600);

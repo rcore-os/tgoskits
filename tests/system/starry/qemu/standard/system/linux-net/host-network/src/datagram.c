@@ -94,8 +94,19 @@ void check_loopback_mtu(void)
         int connected = socket(AF_INET, SOCK_DGRAM, 0);
         CHECK(connected >= 0 && bind(ctl, (void *)&addr, len) == 0);
         CHECK(getsockname(ctl, (void *)&addr, &len) == 0 && connect(connected, (void *)&addr, len) == 0);
+        int v6 = socket(AF_INET6, SOCK_DGRAM, 0);
+        struct sockaddr_in6 peer6 = {
+            .sin6_family = AF_INET6, .sin6_port = addr.sin_port, .sin6_addr = IN6ADDR_LOOPBACK_INIT,
+        };
+        CHECK(v6 >= 0 && connect(v6, (void *)&peer6, sizeof(peer6)) == 0);
+        int limit = 0;
+        socklen_t size = sizeof(limit);
+        CHECK(getsockopt(v6, IPPROTO_IPV6, IPV6_MTU, &limit, &size) == 0 && limit == 65536);
         req.ifr_mtu = INT_MAX;
         CHECK(ioctl(ctl, SIOCSIFMTU, &req) == 0);
+        CHECK(getsockopt(connected, IPPROTO_IP, IP_MTU, &limit, &size) == 0 && limit == 65535);
+        CHECK(getsockopt(v6, IPPROTO_IPV6, IPV6_MTU, &limit, &size) == 0 && limit == 65575);
+        CHECK(close(v6) == 0);
         CHECK(send(connected, "z", 1, 0) == 1);
         char c;
         CHECK(recv(ctl, &c, 1, 0) == 1 && c == 'z');

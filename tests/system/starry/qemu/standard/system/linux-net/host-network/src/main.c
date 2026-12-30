@@ -120,9 +120,9 @@ static void concurrent_streams(void)
         socklen_t size = sizeof(peer);
         CHECK(epoll_wait(ep, &ev, 1, 2000) == 1);
         CHECK(ev.data.fd == listener && (ev.events & EPOLLIN));
-        // Invalid flags must not dequeue the connection.
+        // Some libc wrappers retry EINVAL with accept(), consuming a connection.
         if (i == 0)
-            CHECK(accept4(listener, NULL, NULL, SOCK_DGRAM) == -1 && errno == EINVAL);
+            CHECK(syscall(SYS_accept4, listener, NULL, NULL, SOCK_DGRAM) == -1 && errno == EINVAL);
         int fd = accept4(listener, (void *)&peer, &size, SOCK_CLOEXEC | SOCK_NONBLOCK);
         CHECK(fd >= 0 && size == sizeof(peer));
         int flags = fcntl(fd, F_GETFL);
@@ -593,7 +593,7 @@ int main(void)
     // belongs to this unshared namespace and is discarded with it.
     int limit, discover = IP_PMTUDISC_DO;
     socklen_t limit_len = sizeof(limit);
-    CHECK(getsockopt(client, IPPROTO_IP, IP_MTU, &limit, &limit_len) == 0 && limit == 65536);
+    CHECK(getsockopt(client, IPPROTO_IP, IP_MTU, &limit, &limit_len) == 0 && limit == 65535);
     lo.ifr_mtu = 1400;
     CHECK(ioctl(client, SIOCSIFMTU, &lo) == 0);
     CHECK(getsockopt(client, IPPROTO_IP, IP_MTU, &limit, &limit_len) == 0 && limit == 1400);

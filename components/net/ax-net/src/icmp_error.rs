@@ -212,11 +212,15 @@ impl Stack {
         }
     }
 
+    /// The device MTU can exceed the IP length field. IPv6 counts the payload
+    /// after the fixed header, while IPv4 includes its header in the length.
     pub fn path_mtu(&self, src: IpAddr, dst: IpAddr) -> usize {
+        let max_mtu = u16::MAX as usize + if dst.is_ipv6() { 40 } else { 0 };
         self.paths
             .get(&(src, dst))
             .filter(|(_, until)| *until > self.now)
             .map_or_else(|| self.link_mtu(dst), |&(mtu, _)| mtu)
+            .min(max_mtu)
     }
 
     pub(super) fn port_unreachable(&mut self, frame: Frame<'_>) -> R<()> {
@@ -229,10 +233,11 @@ impl Stack {
             (58, 1, 4, 1280)
         };
         let header = if proto == 1 { 20 } else { 40 };
-        let count = frame
-            .packet
-            .len()
-            .min(bound.min(self.link_mtu(frame.src)) - header - 8);
+        let count = frame.packet.len().min(
+            bound
+                .min(self.link_mtu(frame.src))
+                .saturating_sub(header + 8),
+        );
         if count < frame.packet.len() - frame.body.len() + 8 {
             return Ok(());
         }

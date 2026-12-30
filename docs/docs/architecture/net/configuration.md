@@ -11,7 +11,7 @@ sidebar_label: "配置参考"
 
 `ax-net/src/lib.rs` 的 `Config::default` 设定 MTU 为 1500、套接字数为 4096、队列容量为 1024、重组项数为 32。独立运行时，回环路径初始沿用配置的 MTU。TGOSKits 的 `namespace::stack` 另传种子、初始化时间，并按照 [Linux 回环设备的默认值](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/loopback.c#L205) 将每个网络空间的 `lo` 设为 65536 字节。
 
-修改回环 MTU 需要目标网络空间的网络管理权限。`SIOCSIFMTU` 接受零至 `INT_MAX` 的值，负值返回 `EINVAL`。`NetworkNamespace::set_interface_mtu` 把修改应用到本空间各分片，清除旧的回环路径缓存。降低 MTU 且新值至少为 68 字节时，`Stack::set_loopback_mtu` 重新划分 TCP 在途数据的分段。接口能设置的上限不改变 IP 报文的长度字段。TUN 和 TAP 当前允许的 MTU 为 68 至 1500 字节。
+修改回环 MTU 需要目标网络空间的网络管理权限。`SIOCSIFMTU` 接受零至 `INT_MAX` 的值，负值返回 `EINVAL`。`NetworkNamespace::set_interface_mtu` 把修改应用到本空间各分片，清除旧的回环路径缓存。降低 MTU 且新值至少为 68 字节时，`Stack::set_loopback_mtu` 重新划分 TCP 在途数据的分段。接口的 MTU 保留配置值。路径 MTU 还受报文长度字段限制。IPv4 的总长度最多为 65535 字节，IPv6 的有效载荷最多为 65535 字节，加上固定首部为 65575 字节。因此默认回环接口上的 `IP_MTU` 为 65535，`IPV6_MTU` 为 65536。TUN 和 TAP 当前允许的 MTU 为 68 至 1500 字节。
 
 设置成功后还应检查地址和路由。回环 MTU 低于 1280 字节时，运行时停用 IPv6 回环地址。低于 68 字节时还会移除 IPv4 地址，此前已连接的 UDP 套接字向该 IPv4 回环地址发送也会收到 `ENETUNREACH`。仅调大 MTU 不会恢复默认地址。恢复到足够大的值后，需要将接口置为关闭再重新启用。可对照 Linux 7.4 的[设备校验](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/dev.c#L10135)、[IPv4 地址处理](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/devinet.c#L1587-L1639)和[IPv6 地址处理](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv6/addrconf.c#L3712)。
 
