@@ -32,7 +32,7 @@ use rdrive::{
     register::ProbeFdt,
 };
 
-use crate::{binding_info_from_fdt, net::PlatformDeviceNet, sdhci_runtime::install_host_timer};
+use crate::{binding_info_from_fdt, net::register_net, sdhci_runtime::install_host_timer};
 
 mod fdt;
 mod startup_config;
@@ -95,7 +95,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         ))
     })?;
 
-    plat_dev.register_net_with_info("wlan0", wifi, dma, binding)?;
+    register_net(plat_dev, "wlan0", wifi, dma, binding)?;
     info!("[wifi] wlan0 device registered (probe stage done)");
     Ok(())
 }

@@ -11,7 +11,7 @@ use realtek_rtl8125::{ChipVersion, Rtl8125};
 
 use super::interrupts::{Interrupts, RoutedNic};
 use crate::{
-    BindingInfo, PciIrqRequirement, binding_info_from_pci, net::PlatformDeviceNet, pci::PciIrqLease,
+    BindingInfo, PciIrqRequirement, binding_info_from_pci, net::register_net, pci::PciIrqLease,
 };
 
 const DRIVER_NAME: &str = "realtek-rtl8125";
@@ -107,7 +107,8 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
                     "RTL8125B at {address}: RSS RX={} TX={}, MSI-X link 21",
                     counts.rx, counts.tx
                 );
-                return probe.into_platform_device().register_net_with_info(
+                return register_net(
+                    probe.into_platform_device(),
                     DRIVER_NAME,
                     RoutedNic {
                         dev,
@@ -126,9 +127,7 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         }
     }
     let binding = binding_info_from_pci(info, PciIrqRequirement::Required)?;
-    probe
-        .into_platform_device()
-        .register_net_with_info(DRIVER_NAME, dev, dma, binding)
+    register_net(probe.into_platform_device(), DRIVER_NAME, dev, dma, binding)
 }
 
 fn first_mmio_bar(endpoint: &EndpointRc) -> Option<(u8, core::ops::Range<usize>)> {

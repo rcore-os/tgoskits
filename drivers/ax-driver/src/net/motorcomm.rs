@@ -4,7 +4,7 @@ use motorcomm_yt6801::Yt6801;
 use pcie::CommandRegister;
 use rdrive::probe::{OnProbeError, pci::ProbePci};
 
-use crate::{PciIrqRequirement, binding_info_from_pci, net::PlatformDeviceNet};
+use crate::{PciIrqRequirement, binding_info_from_pci, net::register_net};
 
 crate::model_register!(
     name: "Motorcomm YT6801 PCI Network",
@@ -46,7 +46,11 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     )
     .map_err(|error| OnProbeError::other(format!("YT6801 initialization failed: {error}")))?;
     let dma = device.dma();
-    probe
-        .into_platform_device()
-        .register_net_with_info("motorcomm-yt6801", device, dma, binding)
+    register_net(
+        probe.into_platform_device(),
+        "motorcomm-yt6801",
+        device,
+        dma,
+        binding,
+    )
 }

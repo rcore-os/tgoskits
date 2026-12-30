@@ -18,7 +18,7 @@ use rdrive::{DriverGeneric, PlatformDevice, probe::OnProbeError};
 use virtio_drivers::transport::Transport;
 
 use super::RegisterGate;
-use crate::{binding_info_from_fdt, net::PlatformDeviceNet};
+use crate::{binding_info_from_fdt, net::register_net};
 
 type NetInner<T> = QueuePair<T, RegisterGate<Registers<T>>>;
 /// Time the shutdown path gives the device to confirm its reset.
@@ -81,9 +81,13 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
         },
     )?;
     let (net, binding) = interrupts.bind(net)?;
-    probe
-        .into_platform_device()
-        .register_net_with_info("virtio-net", net, dma, binding)
+    register_net(
+        probe.into_platform_device(),
+        "virtio-net",
+        net,
+        dma,
+        binding,
+    )
 }
 
 /// Registers a VirtIO network transport discovered from an FDT node.
@@ -119,7 +123,7 @@ pub(super) fn register_fdt_transport<T: Transport + Send + 'static>(
         },
         |_, _| Ok(Routing::default()),
     )?;
-    plat_dev.register_net_with_info("virtio-net", net, dma, binding)
+    register_net(plat_dev, "virtio-net", net, dma, binding)
 }
 
 // Host protocol tests have no kernel context provider.

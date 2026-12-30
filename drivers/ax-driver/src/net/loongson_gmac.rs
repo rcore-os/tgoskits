@@ -24,9 +24,7 @@ use rdrive::{
     register::{FdtInfo, ProbeFdt},
 };
 
-use crate::{
-    BindingInfo, DriverGeneric, binding_info_from_fdt, mmio::iomap, net::PlatformDeviceNet,
-};
+use crate::{BindingInfo, DriverGeneric, binding_info_from_fdt, mmio::iomap, net::register_net};
 
 const DEVICE_NAME: &str = "ls2k1000-gmac0";
 const DEFAULT_MAC_ADDRESS: [u8; 6] = [0x62, 0x19, 0x1a, 0x02, 0xa8, 0x91];
@@ -1179,7 +1177,7 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         crate::binding_resolver::dma_coherency_from_fdt(&info),
         dma_api::DmaConstraints::new(u64::MAX),
     ));
-    plat_dev.register_net_with_info(DEVICE_NAME, dev, dma, binding_info)?;
+    register_net(plat_dev, DEVICE_NAME, dev, dma, binding_info)?;
     info!(
         "registered {DEVICE_NAME} network device: irq_sources={irq_source_count}, \
          mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",

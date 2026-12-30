@@ -20,7 +20,7 @@ use rd_net::{
 };
 use rdrive::{DriverGeneric, probe::fdt::ResourcePrepareConfig};
 
-use crate::{binding_info_from_fdt, net::PlatformDeviceNet};
+use crate::{binding_info_from_fdt, net::register_net};
 
 /// Stable name used for FXMAC registrations and diagnostics.
 pub const DEVICE_NAME: &str = "fxmac";
@@ -119,9 +119,7 @@ fn probe_fdt(probe: rdrive::register::ProbeFdt<'_>) -> Result<(), rdrive::probe:
     ));
     let dev = FxmacNet::new(dma.clone(), mmio, hardware)
         .map_err(|err| rdrive::probe::OnProbeError::Other(alloc::format!("{err}").into()))?;
-    probe
-        .into_platform_device()
-        .register_net_with_info(DRIVER_NAME, dev, dma, info)?;
+    register_net(probe.into_platform_device(), DRIVER_NAME, dev, dma, info)?;
     log::info!("registered FXmac FDT network device");
     Ok(())
 }

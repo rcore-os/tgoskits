@@ -689,7 +689,6 @@ impl NetworkQueueRuntime {
         let mut flat_group = 0;
 
         for (discovery_order, input) in devices.into_iter().enumerate() {
-            let port_name = input.name.clone();
             let PreparedNetDevice {
                 info,
                 control,
@@ -823,7 +822,7 @@ impl NetworkQueueRuntime {
             }
             controls.push(control);
             ports.push(QueueFramePort {
-                name: port_name,
+                name: input.name,
                 mac: info.mac_address,
                 groups: protocol_groups,
                 tx_queue_discipline: input.tx_queue_discipline,

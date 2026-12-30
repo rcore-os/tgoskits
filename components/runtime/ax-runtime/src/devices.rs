@@ -171,11 +171,10 @@ fn parse_network_config() -> ax_net_runtime::NetworkConfig {
 #[cfg(feature = "net")]
 fn collect_net_devices() -> alloc::vec::Vec<ax_net_runtime::NetworkDeviceInput> {
     let mut devices = alloc::vec::Vec::new();
-    for device in rdrive::get_list::<ax_driver::net::PlatformNetDevice>() {
-        let taken = ax_driver::net::take_net_device(device)
-            .unwrap_or_else(|error| panic!("failed to take network device: {error}"));
+    for device in ax_driver::net::take_net_devices() {
+        let taken = device.unwrap_or_else(|error| panic!("failed to take network device: {error}"));
         let name = alloc::string::String::from(taken.name);
-        let prepared = rd_net::prepare_device(taken.prepared_device, taken.dma)
+        let prepared = rd_net::prepare_device(taken.device, taken.dma)
             .unwrap_or_else(|error| panic!("failed to prepare network device {name}: {error}"));
         let mut irq_sources = alloc::vec::Vec::with_capacity(taken.irq_sources.len());
         for source in taken.irq_sources {
