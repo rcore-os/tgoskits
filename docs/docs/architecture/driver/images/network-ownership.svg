@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="820" viewBox="0 0 1200 820" role="img" aria-labelledby="title description">
   <title id="title">网络设备交付与固定 CPU 所有权</title>
-  <desc id="description">初始化链从 ax-driver 和 rdrive 经 ax-runtime、rd-net 到 NetworkRuntimeBuilder。运行期硬中断和队列执行器处于同一 owner CPU，通过四条 SPSC 令牌管道连接独立的协议 CPU。底部标示能力契约与释放条件。</desc>
+  <desc id="description">初始化链从 ax-driver 和 rdrive 经 ax-runtime、rd-net 到 init_network()。运行期硬中断和队列执行器处于同一 owner CPU，通过四条 SPSC 令牌管道连接独立的协议 CPU。底部标示能力契约与释放条件。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/></marker>
     <style>
@@ -28,7 +28,7 @@
   <text x="325" y="181" class="small">take · DMA 准备 · IRQ 解析</text>
   <text x="600" y="153" class="label">rd-net</text>
   <text x="600" y="181" class="small">PreparedNetDevice</text>
-  <text x="860" y="153" class="label">NetworkRuntimeBuilder</text>
+  <text x="860" y="153" class="label">init_network()</text>
   <text x="860" y="181" class="small">固定 CPU · 注册 IRQ · 启动组</text>
   <path class="edge" d="M 275 167 H 310"/>
   <path class="edge" d="M 550 167 H 585"/>
@@ -54,9 +54,9 @@
   <text x="805" y="406" class="small">ax-net protocol shards</text>
   <path class="edge" d="M 970 472 V 429"/>
   <rect x="790" y="472" width="360" height="135" rx="8" fill="#ffffff" stroke="#6b83ba"/>
-  <text x="805" y="501" class="label">EthernetFramePort / Router</text>
+  <text x="805" y="501" class="label">EthernetDevice / Router</text>
   <text x="805" y="530" class="small">帧与 IP 包消费 · TX 策略</text>
-  <text x="805" y="557" class="small">ProtocolRxFrame 持有接收令牌</text>
+  <text x="805" y="557" class="small">借用帧后归还接收令牌</text>
   <text x="805" y="584" class="small">request_poll 发布协议代际请求</text>
   <text x="484" y="447" class="heading">SPSC 所有权转移</text>
   <path class="edge" d="M 435 495 H 790"/>

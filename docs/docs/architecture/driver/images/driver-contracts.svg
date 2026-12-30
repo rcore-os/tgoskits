@@ -53,7 +53,7 @@
 <text x="448" y="716" font-size="15" fill="#334155">停止并确认 DMA 不再访问</text>
 <rect x="820" y="580" width="340" height="170" rx="12" fill="#fff7ed" stroke="#94a3b8"/>
 <text x="838" y="611" font-size="19" font-weight="700" fill="#0f172a">上层领域接口</text>
-<text x="838" y="641" font-size="15" fill="#334155">EthernetFramePort / socket</text>
+<text x="838" y="641" font-size="15" fill="#334155">EthernetDevice / socket</text>
 <text x="838" y="666" font-size="15" fill="#334155">块句柄、卷与文件系统</text>
 <text x="838" y="691" font-size="15" fill="#334155">帧缓冲、输入事件、vsock</text>
 <text x="838" y="716" font-size="15" fill="#334155">业务请求不重新枚举硬件</text>

@@ -88,7 +88,7 @@ flowchart TD
 
 ### 4.2 网络停止实例
 
-`NetworkQueueRuntime::drop()` 先停止无线命令入口，逆序禁用并同步 IRQ registration，再停止并 join 执行器。固定 CPU owner 通过 `NetPollIrqControl::shutdown()` 确认设备不会继续访问描述符和 buffer。
+`NetworkQueueRuntime::shutdown` 先关闭无线命令入口，要求队列线程暂停并等待确认，再逆序停用中断回调、同步和释放注册。各队列线程随后调用 `NetPollIrqControl::shutdown` 确认硬件停止访问描述符和缓冲区。回调仍有可能执行时，相关资源必须保留。
 
 ![网络对关闭与失败隔离的具体实现](images/driver-lifecycle.svg)
 

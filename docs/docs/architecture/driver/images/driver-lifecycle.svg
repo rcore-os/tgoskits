@@ -40,13 +40,13 @@
   <path class="edge" d="M955 180 H1000"/>
   <path class="edge" d="M1140 245 V280 H370 V320"/>
   <rect x="35" y="320" width="650" height="140" rx="12" fill="#fff5e5" stroke="#c4a36a"/>
-  <text x="55" y="355" class="heading">NetworkRuntimeBuilder</text>
+  <text x="55" y="355" class="heading">init_network()</text>
   <text x="55" y="392" class="label">校验 IRQ 拓扑 → worker 固定 CPU → 注册 / 使能 IRQ</text>
   <text x="55" y="427" class="label">owner startup → 初始 refill / rearm → 启动 Wi-Fi 事务</text>
   <path class="edge" d="M685 390 H770"/>
   <rect x="770" y="320" width="515" height="140" rx="12" fill="#e7f3f0" stroke="#75a48a"/>
   <text x="790" y="355" class="heading">协议服务发布</text>
-  <text x="790" y="392" class="label">runtime + 帧端口 → init_network()</text>
+  <text x="790" y="392" class="label">队列和接口一起启动</text>
   <text x="790" y="427" class="label">协议执行器、接口、路由和 socket 状态</text>
   <path class="error" d="M370 460 V490 H220 V535"/>
   <text x="388" y="491" class="small">已建立 owner 的初始化失败</text>

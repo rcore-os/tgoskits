@@ -17,7 +17,7 @@ sidebar_label: "多设备实现"
 
 [virtio-spec](https://docs.rs/virtio-spec/0.5.0/virtio_spec/) 定义了分离式队列的描述符、可用环和已用环，也定义了网卡包头、特性位与控制命令。直接描述符和间接表使用同一份编码。驱动在 CPU 端只保留空闲链、提交边界和槽位角色，回收时无需信任设备可见的地址和长度。队列内存仍由设备自己的 DMA 域分配，复位确认前不会交还给系统。
 
-网卡、块设备和 GPU 使用同一个队列实现。它接收每台设备的 `DeviceDma`，并把可在中断中访问的几个状态字与轮询线程独占的描述符表分开。[virtio-drivers 0.13 的 Hal](https://docs.rs/virtio-drivers/0.13.0/virtio_drivers/trait.Hal.html) 通过静态方法分配队列内存，无法直接传入这个设备对象。[rust-vmm 的 virtio-queue](https://github.com/rust-vmm/vm-virtio/blob/main/virtio-queue/README.md) 用于设备模拟端。
+网卡、VSOCK、块设备和 GPU 使用同一个队列实现。它接收每台设备的 `DeviceDma`，并把可在中断中访问的几个状态字与轮询线程独占的描述符表分开。[virtio-drivers 0.13 的 Hal](https://docs.rs/virtio-drivers/0.13.0/virtio_drivers/trait.Hal.html) 通过静态方法分配队列内存，无法直接传入这个设备对象。[rust-vmm 的 virtio-queue](https://github.com/rust-vmm/vm-virtio/blob/main/virtio-queue/README.md) 用于设备模拟端。
 
 现代设备同时提供 `VIRTIO_NET_F_MQ` 与 `VIRTIO_NET_F_CTRL_VQ` 时，驱动读取 `max_virtqueue_pairs`，在设备上限和 CPU 数量中取较小值。第 `i` 对的收发队列编号分别是 `2i` 和 `2i + 1`。控制队列编号固定为设备上限的两倍。只协商一对时无需发送切换命令，传统 MMIO 也走单队列路径。
 
@@ -26,6 +26,10 @@ sidebar_label: "多设备实现"
 `ax-driver` 为每对队列分别建立轮询组。PCI 探测先为每对队列保留一个 MSI-X 向量，在启用队列前写入并读回映射，完成中断注册后解除屏蔽。无法分配时保留多对队列，共享 INTx 中断。PCI 通知地址在探测时解析，提交描述符后无需再次选择队列。
 
 仅在协商到 `VIRTIO_NET_F_CSUM` 时保留 `VIRTIO_NET_F_HOST_TSO4` 和 `VIRTIO_NET_F_HOST_TSO6`。每条在途发送链占用独立的一致性 DMA 头部槽位，`header_slots` 记录映射，允许乱序完成。能力声明本身无法证明某次传输使用了卸载。
+
+`ax-virtio-vsock` 使用 [virtio-spec 的套接字头](https://docs.rs/virtio-spec/0.5.0/virtio_spec/vsock/index.html)，分别管理接收、发送和事件队列。连接状态与对端剩余接收额度由一个工作线程维护。只有发送队列和对端窗口都有空间时，套接字才可写。对端关闭发送方向后，应用先读完已到达的数据再收到 EOF。连接关闭后的复位应答仍消耗一次轮询预算，驱动不会再回送复位。
+
+网卡和 VSOCK 的平台适配共用 `RegisterGate`。每台设备有独立的寄存器访问保护，硬中断只尝试一次。中断确认、队列通知和设备复位需要访问寄存器，报文复制、协议处理与分配内存都在保护范围之外。
 
 ### 1.2 RTL8125 中断
 

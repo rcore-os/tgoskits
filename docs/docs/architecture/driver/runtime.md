@@ -116,7 +116,7 @@ xHCI `EventHandler` 消费 Event Ring 并更新 ERDP，命令结果进入完成�
 
 ![网络作为固定 CPU 队列域的实现实例](images/network-ownership.svg)
 
-`NetworkRuntimeBuilder` 校验完整 source 映射和 worker 固定结果，禁用状态注册全部 action，然后使能并发起队列启动。只在启动、初始 refill/rearm 及配置的无线启动事务成功后交付端口；IRQ 不可用不增加轮询后备。
+`NetworkQueueRuntime::start` 校验中断源映射和线程亲和性，先以禁用状态注册各中断处理函数，再启用中断并启动队列。队列补充缓冲区、重新启用通知和无线启动事务都成功后，运行时读取最终 MAC 地址并将端口移交给各接口线程。缺少中断的物理队列不能启动。
 
 ### 5.2 预算与重新使能
 
@@ -169,7 +169,7 @@ sequenceDiagram
     Recycle->>Owner: 通知回收
 ```
 
-无法获得替代 buffer 时丢弃当前包并重新投递原令牌，而不是等待没有通知来源的分配器。`RxRecycler` 还保留有界回收暂存，协议帧析构不直接操作硬件队列。
+分配替代缓冲区失败时，执行线程丢弃当前包并重新投递原令牌。协议线程只在接收回调期间借用 DMA 数据，回调结束就把令牌移入 `rx_recycle`。每个方向使用 `ringbuf` 的一对生产者和消费者。回收环容量覆盖整个替代缓冲区预算，队列线程暂停时也能接住全部已交付令牌。
 
 ### 6.2 发送令牌
 
@@ -191,7 +191,7 @@ sequenceDiagram
 
 ### 7.1 工作状态
 
-网络 `NetworkQueueRuntime::queue_snapshots()` 按 poll group 返回设备发现序索引、group ID、接口与 owner CPU，以及 IRQ、poll CPU、remote wake、missed、budget、deferred、rearm、RX 丢弃等计数。回归位置包括 `queue_runtime/tests.rs`、`executor/queue_tests.rs` 及 `rd-net` 测试。块运行时有自己的 metrics、completion 和 waiter 状态，USB 使用命令码、完成地址及端点状态。
+`net_queue_snapshots()` 按轮询组报告设备发现序号、接口、组号、目标 CPU 和实际中断与轮询 CPU，同时记录跨核唤醒、预算耗尽、重启竞争和接收丢包。内核用例在 `queue_runtime/tests.rs` 验证中断注册失败时的回收顺序。实际流量的核对方式见[网络验收](../net/testing.md)。
 
 这些源码位置说明观测对象与测试覆盖，不证明当前目标运行已经通过。停止与隔离条件由[生命周期](lifecycle.md)定义。
 

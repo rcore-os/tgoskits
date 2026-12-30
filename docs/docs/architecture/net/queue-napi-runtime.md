@@ -19,7 +19,9 @@ sidebar_label: "队列级 NAPI 运行时"
 
 ### 1.2 缓冲区交接
 
-`SpscProducer` 与 `SpscConsumer` 在队列执行者和协议侧之间交接缓冲区令牌。接收侧通过 `RxBufferRecycler` 归还缓冲区。排查积压时可用 `NetQueueIdentity` 区分设备和队列，再看对应的 `NetQueueStats`。
+网卡与协议线程使用 `ringbuf` 提供的四条单生产者、单消费者队列。`rx_ready` 交付接收完成项，`rx_recycle` 归还原令牌。`tx_free` 提供发送缓冲区，`tx_ready` 交付填好的报文和卸载参数。排查积压时先用 `NetQueueIdentity` 定位设备和队列，再看对应的 `NetQueueStats`。
+
+接收队列每交付一个完成项，都已经给设备补充了一个替代缓冲区。替代缓冲区总数限制为接收队列容量与单轮预算中的较大值，回收环也按此值分配。协议线程同步读完报文就归还令牌，随后提交该报文触发的邻居应答。这个顺序允许另一核先补充接收队列，也省去了回收锁和溢出列表。
 
 ### 1.3 控制、统计和关机
 

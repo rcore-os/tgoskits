@@ -83,7 +83,7 @@ ACPI PCI INTx 同样保留 `AcpiGsiRoute` 中的触发方式和极性。将 rout
 | 静态多源设备 | `BindingInfo::with_irq_sources()` 显式保存局部 ID 映射 |
 | 不使用中断的设备 | `BindingInfo::empty()` |
 
-静态来源和 legacy 入口不放宽网络的固定亲和要求。一个 `Optional` 来源能注册进设备 registry，并不保证 `NetworkRuntimeBuilder` 会接受缺失 endpoint 映射的物理网卡。
+静态中断源和旧式传输同样遵守固定 CPU 约束。注册表允许登记 `Optional` 中断源。网卡启动前，`NetworkQueueRuntime::start` 仍会逐一核对硬件端点和系统中断号的映射。
 
 
 ### 2.4 解析与注册时序

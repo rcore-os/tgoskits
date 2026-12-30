@@ -19,7 +19,7 @@ sidebar_label: "领域服务"
 | --- | --- | --- |
 | 块设备 | 块句柄、`BlockVolume`、区域读写视图 | 文件系统与根卷选择 |
 | 串口 | 字节输入、发送入口、控制台输出 | 终端、控制台与日志 |
-| 网络 | `EthernetFramePort`、协议及控制状态 | socket 与网络系统接口 |
+| 网络 | `EthernetDevice`、协议及控制状态 | socket 与网络系统接口 |
 | 显示 | `DisplayDevice` 与帧缓冲信息 | 显示模块及用户态适配 |
 | 输入 | `InputDevice` 与事件能力 | 输入事件消费者 |
 | vsock | CID、连接及事件接口 | 连接传输适配 |
@@ -69,7 +69,7 @@ take 成功后注册包装可能为空，原 `Device<T>` 不再代表可以取�
 
 ### 3.2 帧与连接
 
-`components/net/ax-net-runtime/src/device/driver.rs` 的 `EthernetFramePort` 对协议层隐藏寄存器与描述符。`NetworkRuntimeBuilder` 成功后交付运行时和端口，`init_network()` 再建立逻辑接口与协议状态；缺少物理网卡时允许空端口协议初始化。
+`ax_net_runtime::init_network` 接收设备、中断注册器、在线 CPU 和配置。在同一次初始化中建立队列和协议接口，避免不同设备的端口与运行时配错。物理网卡交付 `QueueFramePort`，TAP 交付文件队列，两者都由 `EthernetDevice` 同步消费完整的以太网帧。没有物理网卡时仍可使用回环接口。
 
 每个网络命名空间内的 `Service` 驱动设备收发，`Router` 汇聚逻辑设备，`NetControl` 提供状态快照。系统接口不另建一套竞争的地址、路由或网卡表。Unix socket 与 vsock 使用独立传输，vsock 的 CID 和连接事件不依赖物理 Ethernet 队列。
 
