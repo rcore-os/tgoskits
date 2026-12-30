@@ -1,0 +1,54 @@
+{
+  "id": "dsh",
+  "display_name": "DeepSeek Harness",
+  "version": "0.3.0-rc.4",
+  "protocol": "anthropic",
+  "launch": {
+    "mode": "exec",
+    "cmd": [
+      "{cli_dir}/dsh",
+      "--profile",
+      "headless",
+      "--patch",
+      "{home}/no-session-title.yml",
+      "{prompt}"
+    ],
+    "env": {
+      "DEEPSEEK_BASE_URL": "{mock_url}",
+      "DEEPSEEK_API_KEY": "{mock_key}",
+      "DSH_HOME": "{home}/.dsh",
+      "DSH_PERMISSION_MODE": "danger-full-access",
+      "DSH_TELEMETRY_DISABLED": "1",
+      "NO_PROXY": "*",
+      "no_proxy": "*"
+    }
+  },
+  "config_files": [
+    { "path": "{home}/no-session-title.yml", "template": "no-session-title.yml" }
+  ],
+  "tools": {
+    "write": {
+      "name": "write",
+      "input_template": "{\"file_path\":\"{path}\",\"content\":\"{content}\"}"
+    },
+    "read": {
+      "name": "read",
+      "input_template": "{\"file_path\":\"{path}\"}"
+    },
+    "edit": {
+      "name": "edit",
+      "input_template": "{\"file_path\":\"{path}\",\"old_string\":\"{old}\",\"new_string\":\"{new}\"}"
+    },
+    "shell": {
+      "name": "bash",
+      "input_template": "{\"description\":\"Run harness-suite validation command\",\"command\":\"{command}\"}"
+    },
+    "search": null,
+    "git": null,
+    "fetch": null
+  },
+  "ui": { "kind": "none", "cmd": [], "exit": "" },
+  "caps": ["D1_FS", "D2_SHELL", "D3_SEARCH", "D4_GIT", "D5_NET"],
+  "markers": { "success": [], "exit_code": 0 },
+  "timeouts": { "default_ms": 120000, "d6_ms": 120000 }
+}

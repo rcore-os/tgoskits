@@ -16,8 +16,8 @@ use crate::{
         dimension::{DimCtx, DimResult, Dimension},
     },
     dimensions::{
-        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
-        tool_name,
+        append_session_output, check_terminal_marker, check_tool_result, expected_content,
+        failure_reply, json_input,
     },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
@@ -54,10 +54,8 @@ impl Dimension for D3Search {
 
     fn script(
         &self,
-        manifest: &AgentManifest,
+        _manifest: &AgentManifest,
     ) -> Box<dyn FnMut(&ModelRequest) -> MockReply + Send> {
-        let shell = tool_name(manifest, "shell");
-
         let mut step = 0usize;
         let mut failure: Option<String> = None;
 
@@ -93,14 +91,15 @@ impl Dimension for D3Search {
                     step = 1;
                     MockReply::Tools(vec![ToolCall {
                         id: "d3-1".into(),
-                        name: shell.clone(),
+                        name: "shell".into(),
                         input_json: json_input(&[("command", GREP_COMMAND)]),
                     }])
                 }
                 1 => {
                     // The clean result was checked above; now prove the hit set
                     // is exactly the live symbol, never a decoy.
-                    if let Err(reason) = verify_search_output(&request.tool_results[0].content) {
+                    let content = expected_content(request, &format!("d3-{step}"));
+                    if let Err(reason) = verify_search_output(&content) {
                         failure = Some(reason.clone());
                         return failure_reply(FAILURE_PREFIX, &reason);
                     }
@@ -303,7 +302,9 @@ mod tests {
             MockReply::Tools(calls) => {
                 assert_eq!(calls.len(), 1);
                 assert_eq!(calls[0].id, "d3-1");
-                assert_eq!(calls[0].name, "run_shell");
+                // Scripts emit abstract tool keys; the adapter layer renames
+                // them to the harness's concrete tools on the wire.
+                assert_eq!(calls[0].name, "shell");
                 assert!(
                     calls[0].input_json.contains("grep -rn"),
                     "{}",

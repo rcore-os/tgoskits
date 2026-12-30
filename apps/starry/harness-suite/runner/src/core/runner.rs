@@ -19,7 +19,7 @@ use crate::{
     core::dimension::{DimCtx, DimResult, Dimension},
     dimensions,
     mock::server::{MockServer, MockStats},
-    protocol::protocol_by_id,
+    protocol::{MockReply, ModelRequest, protocol_by_id},
 };
 
 /// Inputs for running a whole agent: where its adapter and binaries live, and
@@ -134,7 +134,11 @@ pub fn run_dimension(
             );
         }
     };
-    let mut server = match MockServer::start(protocol, dim.script(manifest)) {
+    // The scripted handler speaks abstract tool keys and inputs (path/old/new);
+    // translate each call into the concrete agent's tool names and input
+    // shapes before it reaches the wire.
+    let script = translated_script(manifest, dim.script(manifest));
+    let mut server = match MockServer::start(protocol, Box::new(script)) {
         Ok(server) => server,
         Err(err) => {
             return stamp(
@@ -172,6 +176,29 @@ pub fn run_dimension(
     merge_stats(&mut result, server.stats());
     server.stop();
     stamp(result, started)
+}
+
+/// Wrap one dimension's scripted replies with the manifest's tool bindings.
+///
+/// Dimension scripts speak only abstract tool keys and input shapes. Every
+/// batch of tool calls produced by `inner` is translated through the adapter
+/// manifest before the mock server encodes it; non-tool replies pass through.
+/// [`run_dimension`] uses this exact seam, so tests can exercise production
+/// translation without starting a real harness.
+pub fn translated_script<F>(
+    manifest: &AgentManifest,
+    mut inner: F,
+) -> impl FnMut(&ModelRequest) -> MockReply + Send + 'static
+where
+    F: FnMut(&ModelRequest) -> MockReply + Send + 'static,
+{
+    let bindings = crate::adapter::manifest::tool_bindings(manifest);
+    move |request| match inner(request) {
+        MockReply::Tools(calls) => {
+            MockReply::Tools(crate::adapter::manifest::translate_calls(&bindings, calls))
+        }
+        other => other,
+    }
 }
 
 /// Remove `path` if present, then recreate it empty.
