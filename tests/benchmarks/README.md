@@ -36,6 +36,8 @@ ArceOS 直接启动测量程序。AxVisor 需要同时检查宿主的生命周�
 
 [编译模拟](starry/qemu/compile-sim-bench/)、[hackbench](starry/qemu/ltp-hackbench/) 和 [netstress](starry/qemu/ltp-netstress/) 的源码和预构建脚本只在此处维护。`apps/starry/qemu` 下的功能测试通过相对链接复用它们，保留各自的 smoke 运行配置。另有[块 I/O](starry/block-io-bench/)、[唤醒延迟](starry/wakeup-latency-bench/) 和 [sysbench](starry/sysbench/)。
 
+[短报文回环](starry/qemu/loopback-latency/) 可在 Starry 和 Linux 分别运行，输出 TCP 和 UDP 的往返延迟分位数。[VirtIO 多队列](starry/qemu/virtio-net-mq/) 依赖 Starry 的 `net_queue` 计数器，单独运行两种中断布局。两者均为手动入口，详见[网络验收步骤](../../docs/docs/architecture/net/testing.md)。
+
 ### 2.2 实体板负载
 
 [块设备读写](starry/block-rw-bench/)、[网络吞吐](starry/network-throughput/)、[UVC](starry/orangepi-5-plus-uvc/)、[UVC 与 RKNN](starry/orangepi-5-plus-uvc-rknn/) 和 [AKA 网球检测](starry/aka00-tennis-yolo/) 各自管理板端启动脚本和资源。`sysbench-board` 与 QEMU 共用 [sysbench](starry/sysbench/) 目录，按目标选取配置。

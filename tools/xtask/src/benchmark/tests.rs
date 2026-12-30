@@ -95,6 +95,12 @@ fn qemu_overrides_keep_compatible_configs_and_reject_conflicts() {
 
 #[test]
 fn typed_backends_and_side_effect_policy_share_one_catalog() {
+    let plan = execute_plan("--os starry --test virtio-net-mq");
+    assert!(!plan.entry.spec.uses_private_qemu_service());
+    assert!(render_plan(&plan).contains("virtio-net-mq/run.sh"));
+    assert!(command("--os linux --test virtio-net-mq").is_err());
+    assert!(command("--os starry --test virtio-net-mq --arch aarch64").is_err());
+
     let plan = execute_plan("--os arceos --test task");
     assert!(plan.entry.spec.uses_private_qemu_service());
     let BenchmarkBackend::Axbuild(args) = &plan.backend else {

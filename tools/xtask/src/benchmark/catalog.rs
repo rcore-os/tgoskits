@@ -17,6 +17,8 @@ impl BenchmarkKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BenchmarkSpec {
+    /// The script owns the host network namespace and starts QEMU inside it.
+    QemuScript,
     ArceosTask,
     ArceosComponent(&'static str),
     ArceosRuntimeMemory,
@@ -41,9 +43,10 @@ pub(crate) enum BenchmarkSpec {
 impl BenchmarkSpec {
     pub(crate) const fn kind(self) -> BenchmarkKind {
         match self {
-            Self::ArceosTask | Self::ArceosRuntimeMemory | Self::StarryQemu { .. } => {
-                BenchmarkKind::Qemu
-            }
+            Self::QemuScript
+            | Self::ArceosTask
+            | Self::ArceosRuntimeMemory
+            | Self::StarryQemu { .. } => BenchmarkKind::Qemu,
             Self::ArceosComponent(_)
             | Self::AxVisorIvshmem
             | Self::AxVisorKtest { .. }
@@ -55,7 +58,7 @@ impl BenchmarkSpec {
         matches!(self, Self::ArceosTask | Self::StarryQemu { .. })
     }
 
-    pub(crate) const fn is_starry(self) -> bool {
+    pub(crate) const fn paired_with_linux(self) -> bool {
         matches!(self, Self::StarryQemu { .. } | Self::StarryBoard { .. })
     }
 }
@@ -225,6 +228,19 @@ pub(crate) static BENCHMARKS: &[BenchmarkEntry] = &[
         CONFIG_DEFAULT_ONLY,
     ),
     qemu(
+        "loopback-latency",
+        "tests/benchmarks/starry/qemu/loopback-latency",
+        "x86_64",
+        X86_BENCH_CONFIG,
+        CONFIG_DEFAULT_ONLY,
+    ),
+    BenchmarkEntry {
+        os: BenchOs::Starry,
+        name: "virtio-net-mq",
+        case_path: "tests/benchmarks/starry/qemu/virtio-net-mq",
+        spec: BenchmarkSpec::QemuScript,
+    },
+    qemu(
         "ltp-hackbench",
         "tests/benchmarks/starry/qemu/ltp-hackbench",
         "x86_64",
@@ -299,7 +315,7 @@ pub(crate) static BENCHMARKS: &[BenchmarkEntry] = &[
 
 pub(crate) fn for_os(os: BenchOs) -> impl Iterator<Item = &'static BenchmarkEntry> {
     BENCHMARKS.iter().filter(move |entry| match os {
-        BenchOs::Starry | BenchOs::Linux => entry.os == BenchOs::Starry && entry.spec.is_starry(),
+        BenchOs::Linux => entry.spec.paired_with_linux(),
         _ => entry.os == os,
     })
 }

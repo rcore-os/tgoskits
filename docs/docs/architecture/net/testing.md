@@ -86,7 +86,8 @@ sidebar_label: "测试与限制"
 用四核 x86_64 QEMU 测量 8 字节请求往返。测试只保留一个在途请求，TCP 两端都启用 `TCP_NODELAY`，UDP 保留数据报边界。每个协议在同一连接或套接字上运行三轮，每轮预热 200 次，逐次检查序号后统计 2,000 次测量的 P50 与 P99。输出的单位是纳秒。
 
 ```bash
-cargo xtask starry app qemu -t benchmark/qemu/loopback-latency --arch x86_64
+cargo xtask benchmark --os starry --test loopback-latency
+cargo xtask benchmark --os linux --test loopback-latency
 ```
 
 对照两个版本时要固定客户机配置、宿主可运行的 CPU 集合和编译参数，交替启动同一个程序。报告每轮结果并记录宿主负载。QEMU 的调度抖动会影响尾延迟，性能数据不作为主持续集成的通过门槛。
@@ -98,8 +99,7 @@ cargo xtask starry app qemu -t benchmark/qemu/loopback-latency --arch x86_64
 先准备 x86_64 的 Alpine 本地镜像集并设置 [TGOS_PREBUILT_ASSETS_DIR](../../ci/publishing/containers.md)。隔离空间无法访问外网，宿主需要已有的 Cargo 缓存、QEMU、`ip`、`unshare`、可用的 `/dev/net/tun` 和 `x86_64-linux-musl-gcc`。可以通过 `NET_MQ_CC` 指定编译器。运行脚本时保留完整输出。
 
 ```bash
-sh tests/benchmarks/starry/qemu/virtio-net-mq/run.sh msix
-sh tests/benchmarks/starry/qemu/virtio-net-mq/run.sh intx
+cargo xtask benchmark --os starry --test virtio-net-mq
 ```
 
 两轮都要求四个组在 UDP 阶段分别增加接收、提交、中断和发送校验和卸载计数，最后一次中断与轮询的 CPU 匹配各自的归属。IPv4 和 IPv6 的 TCP 阶段各自至少要有一个组的 `tx_tso` 增加。全程跨核唤醒、接收丢包和校验失败计数均不得增加。
