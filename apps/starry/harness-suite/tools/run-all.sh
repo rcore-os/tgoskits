@@ -21,6 +21,12 @@ mkdir -p "$out_dir"
 # the host-*.json glob and must never be merged back into itself.
 rm -f "$out_dir"/host-*.json
 
+# This round's exclusive scratch root: two checkouts (or two parallel runs of
+# the same agent) must never share or delete each other's workspaces. The trap
+# removes only this round's root, never a shared path.
+run_root=$(mktemp -d "${TMPDIR:-/tmp}/harness-suite-run.XXXXXX")
+trap 'rm -rf "$run_root"' EXIT
+
 # `cargo run --bin harness-suite` only builds the main binary; adapter
 # sidecars such as fake-agent live next to it, so build every bin up front.
 # From a clean target this is what makes the run self-contained.
@@ -37,29 +43,39 @@ for agent in "$@"; do
     esac
     json_file="$out_dir/host-$agent.json"
     # Run outside the repo tree (a workdir inside it makes claude raise an
-    # external-imports trust dialog that wedges the TUI), then copy the
+    # external-imports trust dialog that wedges the TUI), then archive the
     # dimension workspaces + mock event.log evidence back into the output
     # directory so the documented layout holds.
-    work_dir="/tmp/harness-suite-work-$agent"
-    rm -rf "$work_dir"
-    if cargo run --quiet \
+    work_dir="$run_root/work-$agent"
+    mkdir -p "$work_dir"
+    status=0
+    cargo run --quiet \
         --manifest-path "$root/runner/Cargo.toml" \
         --bin harness-suite -- \
         run --agent "$agent" \
         --registry "$root/agents.json" \
         --workdir "$work_dir" \
-        --json-out "$json_file"; then
-        if [ -f "$json_file" ]; then
-            rm -rf "$out_dir/work-$agent"
-            cp -a "$work_dir" "$out_dir/work-$agent"
-            echo "run-all: $agent ok"
+        --json-out "$json_file" || status=$?
+
+    # Archive this round's evidence whatever the runner did: a failed run must
+    # never leave the previous round's passing evidence on display. The
+    # runner's original exit status decides pass/fail below.
+    rm -rf "$out_dir/work-$agent"
+    cp -a "$work_dir" "$out_dir/work-$agent"
+    if [ "$status" -eq 0 ] && [ -f "$json_file" ]; then
+        echo "run-all: $agent ok"
+    else
+        if [ "$status" -ne 0 ]; then
+            echo "run-all: $agent failed (runner exit $status)" >&2
         else
             echo "run-all: $agent exited 0 but wrote no $json_file" >&2
-            failures=$((failures + 1))
         fi
-    else
-        status=$?
-        echo "run-all: $agent failed (runner exit $status)" >&2
+        # Mark missing evidence explicitly so an absent workspace is never
+        # mistaken for a passing round.
+        if ! find "$out_dir/work-$agent" -name 'event.log' -print -quit | grep -q .; then
+            echo "no event.log evidence from this round (runner exit $status)" \
+                > "$out_dir/work-$agent/MISSING-EVIDENCE.txt"
+        fi
         failures=$((failures + 1))
     fi
 done
