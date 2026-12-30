@@ -250,6 +250,7 @@ impl RecordTable {
         self.entries.len() < self.entries.capacity()
     }
 
+    #[cfg(test)]
     fn get(&self, iova: &u64) -> Option<&Record> {
         let index = self.entries.binary_search_by_key(iova, |&(k, _)| k).ok()?;
         Some(&self.entries[index].1)
@@ -268,10 +269,11 @@ impl RecordTable {
         self.entries.iter().map(|(_, v)| v)
     }
 
-    fn insert_within_capacity(&mut self, iova: u64, record: Record) -> Result<(), Record> {
-        if !self.has_spare_capacity() {
-            return Err(record);
-        }
+    fn insert_within_capacity(&mut self, iova: u64, record: Record) {
+        assert!(
+            self.has_spare_capacity(),
+            "record table insertion requires pre-reserved capacity"
+        );
         match self.entries.binary_search_by_key(&iova, |&(k, _)| k) {
             Ok(index) => {
                 self.entries[index].1 = record;
@@ -280,7 +282,6 @@ impl RecordTable {
                 self.entries.insert(index, (iova, record));
             }
         }
-        Ok(())
     }
 
     fn remove(&mut self, iova: &u64) -> Option<Record> {
@@ -293,7 +294,7 @@ impl RecordTable {
     fn swap_backing(&mut self, mut grown: Vec<(u64, Record)>) -> Vec<(u64, Record)> {
         debug_assert!(grown.is_empty());
         debug_assert!(grown.capacity() >= self.entries.len());
-        grown.extend(self.entries.drain(..));
+        grown.append(&mut self.entries);
         core::mem::replace(&mut self.entries, grown)
     }
 }
@@ -510,7 +511,7 @@ impl IommuDma {
                     .or_else(|| find_in_gap(cursor, window_end, request))
                     .ok_or(DmaError::NoIova)?;
                 if records.has_spare_capacity() {
-                    let inserted = records.insert_within_capacity(
+                    records.insert_within_capacity(
                         iova,
                         Record {
                             len: iova_len,
@@ -519,7 +520,6 @@ impl IommuDma {
                             shared_runs: shared_runs.take(),
                         },
                     );
-                    debug_assert!(inserted.is_ok());
                     return Ok(iova);
                 }
                 records.len()
@@ -1699,18 +1699,14 @@ mod panic_tests {
                     let mut seeded = Vec::new();
                     seeded.try_reserve_exact(2).unwrap();
                     let old = records.swap_backing(seeded);
-                    assert!(
-                        records
-                            .insert_within_capacity(
-                                0x1000,
-                                Record {
-                                    len: PAGE_SIZE,
-                                    kind: RecordKind::Mmio,
-                                    backing: None,
-                                    shared_runs: None,
-                                },
-                            )
-                            .is_ok()
+                    records.insert_within_capacity(
+                        0x1000,
+                        Record {
+                            len: PAGE_SIZE,
+                            kind: RecordKind::Mmio,
+                            backing: None,
+                            shared_runs: None,
+                        },
                     );
                     drop(records);
                     drop(old);

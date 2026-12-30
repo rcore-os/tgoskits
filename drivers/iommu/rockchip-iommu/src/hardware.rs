@@ -375,8 +375,9 @@ impl RockchipIommu {
         let first_dte = split_iova(iova).0;
         let last_addr = iova + ((page_count - 1) * PAGE_SIZE) as u64;
         let last_dte = split_iova(last_addr).0;
-        for dte_idx in first_dte..=last_dte {
-            if self.pts[dte_idx].is_some() {
+        for (offset, slot) in self.pts[first_dte..=last_dte].iter().enumerate() {
+            let dte_idx = first_dte + offset;
+            if slot.is_some() {
                 continue;
             }
             if !candidates.iter().any(|(idx, _)| *idx == dte_idx) {
