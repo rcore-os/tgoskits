@@ -770,4 +770,46 @@ fn tcp_ack_clock_pairs_stream_segments_and_cancels_on_reply() {
         assert_eq!(s.tcp_info(client).unwrap().unacked, 2 - outstanding);
     }
     assert_eq!(s.next_deadline(), None);
+
+    // An even QUICKACK request restores ping-pong only if an ACK was
+    // scheduled. An unread tail cannot be acknowledged as a drained queue.
+    assert!(!s.tcp_quickack(child).unwrap());
+    s.set_tcp_quickack(child, 2).unwrap();
+    assert!(s.tcp_quickack(child).unwrap());
+    assert!(s.pop_packet().is_none());
+    s.set_tcp_quickack(child, 0).unwrap();
+    s.send(client, b"xy", LOCAL, None).unwrap();
+    loopback(&mut s);
+    s.consume(child, 1).unwrap();
+    s.set_tcp_quickack(child, 2).unwrap();
+    assert!(!s.tcp_quickack(child).unwrap());
+    assert!(s.pop_packet().is_none());
+    s.consume(child, 1).unwrap();
+    assert!(s.pop_packet().is_none());
+    s.set_tcp_quickack(child, 1).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.tcp_info(client).unwrap().unacked, 0);
+    assert!(s.tcp_quickack(child).unwrap());
+
+    // Advertise a small window on the one-shot ACK. Draining a full
+    // window must still unblock the sender while ping-pong is enabled.
+    let mut opts = *s.options(child).unwrap();
+    opts.recv_buf = 512;
+    s.set_options(child, opts).unwrap();
+    s.set_tcp_quickack(child, 0).unwrap();
+    s.send(client, b"x", LOCAL, None).unwrap();
+    loopback(&mut s);
+    s.consume(child, 1).unwrap();
+    assert!(s.pop_packet().is_none());
+    s.set_tcp_quickack(child, 2).unwrap();
+    loopback(&mut s);
+    assert!(!s.tcp_quickack(child).unwrap());
+    assert_eq!(s.tcp_info(client).unwrap().unacked, 0);
+    s.send(client, &full[..512], LOCAL, None).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.tcp_info(client).unwrap().unacked, 1);
+    s.consume(child, 512).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.tcp_info(client).unwrap().unacked, 0);
+    assert_eq!(s.next_deadline(), None);
 }

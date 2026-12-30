@@ -330,7 +330,9 @@ define_options! {
     // --- TCP level options (TCP_*) ----
     /// Enables `TCP_NODELAY` to disable Nagle's algorithm.
     NoDelay(bool),
-    /// Reads or sets the TCP maximum segment size in bytes.
+    /// Reads the live TCP_QUICKACK mode or requests an ACK policy change.
+    TcpQuickAck(i32),
+    /// Reads the TCP maximum segment size in bytes.
     MaxSegment(usize),
     /// Sets the TCP keepalive idle time in seconds (`TCP_KEEPIDLE`).
     TcpKeepIdle(u32),

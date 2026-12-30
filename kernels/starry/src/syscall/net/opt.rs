@@ -535,7 +535,7 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_KEEPALIVE) => KeepAlive as IntBool,
             (SOL_SOCKET, SO_RCVTIMEO) => ReceiveTimeout as Duration,
             (SOL_SOCKET, SO_SNDTIMEO) => SendTimeout as Duration,
-            (SOL_SOCKET, SO_PASSCRED) => PassCredentials as IntBool, // TODO: set accepted but no-op for non-unix
+            (SOL_SOCKET, SO_PASSCRED) => PassCredentials as IntBool,
             (SOL_SOCKET, SO_TIMESTAMP) => ReceiveTimestamp as IntBool,
             (SOL_SOCKET, SO_PEERCRED) => PeerCredentials as Ucred,
             (SOL_SOCKET, SO_TYPE) => SocketType as Int<i32>,       // read-only
@@ -544,7 +544,8 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_PRIORITY) => Priority as Int<i32>,      // stored; qdisc/device priority is not modeled
 
             (PROTO_TCP, TCP_NODELAY) => NoDelay as IntBool,
-            (PROTO_TCP, TCP_MAXSEG) => MaxSegment as Int<usize>,  // TODO: hardcoded 1460, get actual MSS
+            (PROTO_TCP, TCP_QUICKACK) => TcpQuickAck,
+            (PROTO_TCP, TCP_MAXSEG) => MaxSegment as Int<usize>,
             (PROTO_TCP, TCP_KEEPIDLE) => TcpKeepIdle as Int<u32>,
             (PROTO_TCP, TCP_KEEPINTVL) => TcpKeepInterval as Int<u32>,
             (PROTO_TCP, TCP_KEEPCNT) => TcpKeepCount as Int<u32>,
@@ -554,14 +555,6 @@ macro_rules! call_dispatch {
             // Path-MTU discovery mode is stored for ABI compatibility (dnsmasq TFTP sets
             // IP_PMTUDISC_DONT on its transfer socket and aborts the transfer if the call fails);
             (PROTO_IP, linux_raw_sys::net::IP_MTU_DISCOVER) => IpMtuDiscover as Int<u8>,
-            // ---- Not yet implemented (add as needed) ----
-            // (SOL_SOCKET, SO_RCVLOWAT) => ...,       // TODO: needs kernel support
-            // (SOL_SOCKET, SO_SNDLOWAT) => ...,       // TODO: needs kernel support
-            // (PROTO_TCP, TCP_DEFER_ACCEPT) => ...,   // TODO: needs kernel support
-            // (PROTO_TCP, TCP_QUICKACK) => ...,       // TODO: needs kernel support
-            // (PROTO_TCP, TCP_SYNCNT) => ...,         // TODO: needs kernel support
-            // (PROTO_TCP, TCP_WINDOW_CLAMP) => ...,   // TODO: needs kernel support
-            // (PROTO_IP, IP_OPTIONS) => ...,          // TODO: needs kernel support
         }
     }};
     ($dispatch:ident, $in:expr, $($pat:pat => $which:ident $(as $conv:ty)?),* $(,)?) => {
@@ -669,8 +662,8 @@ pub fn sys_getsockopt(
     if let SockOptSocket::Netlink(ref socket) = socket_file {
         use linux_raw_sys::{
             net::{
-                AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SO_TYPE,
-                SOL_NETLINK, SOL_SOCKET,
+                AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_RCVBUF, SO_REUSEADDR,
+                SO_SNDBUF, SO_TYPE, SOL_NETLINK, SOL_SOCKET,
             },
             netlink::{NETLINK_CAP_ACK, NETLINK_LIST_MEMBERSHIPS, NETLINK_PKTINFO},
         };
@@ -955,17 +948,33 @@ pub fn sys_setsockopt(
 
     {
         use ax_net_runtime::options::{receive_buffer_size, send_buffer_size};
-        use linux_raw_sys::net::{SOL_SOCKET, SO_SNDBUF, SO_RCVBUF, SO_SNDBUFFORCE, SO_RCVBUFFORCE};
+        use linux_raw_sys::net::{
+            SO_RCVBUF, SO_RCVBUFFORCE, SO_SNDBUF, SO_SNDBUFFORCE, SOL_SOCKET,
+        };
 
-        if level == SOL_SOCKET && matches!(optname, SO_SNDBUF | SO_RCVBUF | SO_SNDBUFFORCE | SO_RCVBUFFORCE) {
+        if level == SOL_SOCKET
+            && matches!(
+                optname,
+                SO_SNDBUF | SO_RCVBUF | SO_SNDBUFFORCE | SO_RCVBUFFORCE
+            )
+        {
             let raw = read_int_sockopt(current, optval, optlen)?;
             let force = matches!(optname, SO_SNDBUFFORCE | SO_RCVBUFFORCE);
-            if force && !current.as_thread().cred().has_cap(linux_raw_sys::general::CAP_NET_ADMIN) {
+            if force
+                && !current
+                    .as_thread()
+                    .cred()
+                    .has_cap(linux_raw_sys::general::CAP_NET_ADMIN)
+            {
                 return Err(Errno::EPERM.into());
             }
             // sk_setsockopt caps ordinary requests as unsigned values. Forced
             // requests bypass the policy cap but negative inputs become zero.
-            let size = if force { raw.max(0) as usize } else { raw as u32 as usize };
+            let size = if force {
+                raw.max(0) as usize
+            } else {
+                raw as u32 as usize
+            };
             if let SockOptSocket::Netlink(socket) = &socket_file {
                 if matches!(optname, SO_SNDBUF | SO_SNDBUFFORCE) {
                     socket.set_send_buffer_size(send_buffer_size(size, force));
@@ -988,9 +997,12 @@ pub fn sys_setsockopt(
     if let SockOptSocket::Netlink(ref socket) = socket_file {
         use linux_raw_sys::{
             net::{
-                SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_REUSEADDR, SOL_NETLINK, SOL_SOCKET,
+                SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_REUSEADDR, SOL_NETLINK,
+                SOL_SOCKET,
             },
-            netlink::{NETLINK_ADD_MEMBERSHIP, NETLINK_CAP_ACK, NETLINK_DROP_MEMBERSHIP, NETLINK_PKTINFO},
+            netlink::{
+                NETLINK_ADD_MEMBERSHIP, NETLINK_CAP_ACK, NETLINK_DROP_MEMBERSHIP, NETLINK_PKTINFO,
+            },
         };
 
         match (level, optname) {

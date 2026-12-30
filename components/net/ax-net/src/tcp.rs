@@ -255,13 +255,14 @@ impl Tcp {
         matches!(self.state, Established | CloseWait)
     }
 
-    pub(super) fn ack_on_read(&self, capacity: usize, copied: usize) -> bool {
+    pub(super) fn ack_on_read(&self, capacity: usize, copied: usize, read_closed: bool) -> bool {
         let free = capacity.saturating_sub(self.rx.len());
         // Compare with the last advertised right edge, so small reads
         // accumulate and reopening a scaled zero window wakes the peer.
         let units = (free >> self.local_scale).min(u16::MAX as usize);
         let remaining = self.ack.window.saturating_sub(self.ack.unacked);
-        let reopened = units != 0 && (units << self.local_scale) >= 2 * remaining;
+        let reopened =
+            !read_closed && !self.eof && units != 0 && (units << self.local_scale) >= 2 * remaining;
         let drained = self.rx.is_empty()
             && self.gaps.is_empty()
             && (self.ack.pushed_twice || (self.ack.pushed && !self.ack.interactive));
@@ -310,7 +311,14 @@ impl Tcp {
         due
     }
 
-    fn start(state: State, seq: u32, recv_buf: usize, mtu: usize, v6: bool) -> Self {
+    fn start(
+        state: State,
+        seq: u32,
+        recv_buf: usize,
+        mtu: usize,
+        v6: bool,
+        interactive: bool,
+    ) -> Self {
         let mss = Self::path_mss(mtu, v6);
         let mut local_scale = 0;
         while (recv_buf >> local_scale) > 65535 && local_scale < 14 {
@@ -326,6 +334,7 @@ impl Tcp {
             threshold: 1 << 30,
             rto: 1000,
             ack: AckClock {
+                interactive,
                 mss: mss.min(recv_buf / 2).clamp(MIN_RCV_MSS, DEFAULT_MSS),
                 ..Default::default()
             },
@@ -535,7 +544,38 @@ impl PeerOptions {
 }
 
 impl Stack {
-    fn check_listener(&self, id: SocketId) -> R<u16> {
+    /// Linux TCP_QUICKACK reads the live ping-pong mode, not the ACK budget.
+    pub fn tcp_quickack(&self, id: SocketId) -> R<bool> {
+        let s = self.get(id)?;
+        if s.kind != Kind::Tcp {
+            return Err(Error::Invalid);
+        }
+        Ok(!s.tcp.ack.interactive)
+    }
+
+    /// Apply TCP_QUICKACK to a scheduled ACK using the same receive-window
+    /// and queue-drain checks as a successful read, without consuming bytes.
+    pub fn set_tcp_quickack(&mut self, id: SocketId, value: i32) -> R<()> {
+        let s = self.get_mut(id)?;
+        if s.kind != Kind::Tcp {
+            return Err(Error::Invalid);
+        }
+        let t = &mut s.tcp;
+        t.ack.interactive = value == 0;
+        if value != 0 && t.active() && t.ack.pending {
+            t.ack.pushed = true;
+            let send = t.ack_on_read(s.opts.recv_buf, 1, s.read_closed);
+            // An even request restores ping-pong only for a scheduled ACK.
+            t.ack.interactive = value & 1 == 0;
+            if send {
+                self.ack(id);
+                self.schedule(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn start_listener(&mut self, id: SocketId) -> R<u16> {
         let s = self.get(id)?;
         let local = s.local.ok_or(Error::Invalid)?;
         if s.kind != Kind::Tcp || !matches!(s.tcp.state, Idle | Listen) {
@@ -548,14 +588,18 @@ impl Stack {
                 return Err(Error::InUse);
             }
         }
+        let tcp = &mut self.get_mut(id)?.tcp;
+        if tcp.state == Idle {
+            tcp.ack.interactive = false;
+            tcp.state = Listen;
+        }
         Ok(local.port())
     }
 
     #[cfg(not(feature = "smp"))]
     pub fn listen(&mut self, id: SocketId, backlog: usize) -> R<()> {
-        let port = self.check_listener(id)?;
+        let port = self.start_listener(id)?;
         let s = self.get_mut(id)?;
-        s.tcp.state = Listen;
         s.tcp.backlog = backlog.max(1);
         self.listeners.entry(port).or_default().insert(id);
         Ok(())
@@ -573,9 +617,8 @@ impl Stack {
     /// Install a listener replica without multiplying the accept capacity.
     #[cfg(feature = "smp")]
     pub fn listen_shared(&mut self, id: SocketId, backlog: Arc<Backlog>) -> R<()> {
-        let port = self.check_listener(id)?;
+        let port = self.start_listener(id)?;
         let s = self.get_mut(id)?;
-        s.tcp.state = Listen;
         if s.tcp
             .backlog
             .as_ref()
@@ -609,9 +652,11 @@ impl Stack {
     }
 
     pub(super) fn connect_tcp(&mut self, id: SocketId, src: IpAddr, peer: SocketAddr) -> R<()> {
-        if self.get(id)?.tcp.state != Idle || peer.port() == 0 {
+        let tcp = &self.get(id)?.tcp;
+        if tcp.state != Idle || peer.port() == 0 {
             return Err(Error::Invalid);
         }
+        let interactive = tcp.ack.interactive;
         let local = self.source(id, src)?;
         if self.flows.contains_key(&(local, peer)) {
             return Err(Error::InUse);
@@ -622,6 +667,7 @@ impl Stack {
             self.config.socket_buffer_bytes.saturating_sub(1),
             self.path_mtu(local.ip(), peer.ip()),
             src.is_ipv6(),
+            interactive,
         );
         let s = self.get_mut(id)?;
         s.local = Some(local);
@@ -1194,6 +1240,7 @@ impl Stack {
             #[cfg(feature = "smp")]
             let reservation = s.tcp.backlog.as_ref().ok_or(Error::Invalid)?.reserve()?;
             let options = s.opts;
+            let interactive = s.tcp.ack.interactive;
             let id = self.open(Kind::Tcp, s.v6)?;
             let mut t = Tcp::start(
                 SynReceived,
@@ -1201,6 +1248,7 @@ impl Stack {
                 self.config.socket_buffer_bytes.saturating_sub(1),
                 self.path_mtu(l.ip(), p.ip()),
                 l.is_ipv6(),
+                interactive,
             );
             t.parent = Some(parent);
             #[cfg(feature = "smp")]
@@ -1348,6 +1396,17 @@ impl Stack {
             t.loss(s.opts.congestion)
         }
         let mut ack_now = active_open || !data.is_empty() || flags & FIN != 0;
+        // A pre-connect ping-pong hint lets the first write carry the
+        // handshake ACK (tcp_rcv_synsent_state_process).
+        if active_open && t.ack.interactive && data.is_empty() && flags & FIN == 0 {
+            t.ack.interactive = false;
+            t.ack.quickack();
+            t.ack.ato = DELACK_MIN_MS;
+            t.ack.last_recv = now;
+            t.ack.pending = true;
+            t.ack.deadline = Some(now + DELACK_MAX_MS);
+            ack_now = false;
+        }
         if !t.eof && (!data.is_empty() || flags & FIN != 0) {
             let in_order = seq == t.rcv && t.gaps.is_empty();
             t.tos = f.tos();

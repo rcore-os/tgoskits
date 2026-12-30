@@ -957,7 +957,7 @@ impl Stack {
                 return Err(Error::Invalid);
             }
             s.tcp.rx.drain(..len);
-            if s.tcp.ack_on_read(s.opts.recv_buf, len) {
+            if s.tcp.ack_on_read(s.opts.recv_buf, len, s.read_closed) {
                 self.ack(id);
                 self.schedule(id)
             }

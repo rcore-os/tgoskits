@@ -72,6 +72,8 @@ struct State {
     binding: Option<Binding>,
     connect: Option<RequestId>,
     opts: Options,
+    // Only used until the transport owns the ACK clock.
+    initial_quickack: bool,
     // Bound TCP sockets have one reservation per shard until active open.
     // Listeners retain all reservations and share one admission budget.
     replicas: Vec<Binding>,
@@ -94,6 +96,7 @@ impl Default for State {
             binding: None,
             connect: None,
             opts: Options::default(),
+            initial_quickack: true,
             replicas: Vec::new(),
             backlog: None,
             cursor: 0,
@@ -335,7 +338,7 @@ impl<const P: u8> Inet<P> {
             let result = match P {
                 6 => self.reserve_tcp(state, addr),
                 17 => self.bind_udp(state, addr),
-                _ => self.open_on(0, addr, state.opts),
+                _ => self.open_on(0, addr, state),
             };
             let binding = match result {
                 Err(Error::InUse) if auto => continue,
@@ -354,14 +357,15 @@ impl<const P: u8> Inet<P> {
         }
         Err(NetError::AddrInUse)
     }
-    fn open_on(&self, shard: usize, addr: SocketAddr, opts: Options) -> ax_net::R<Binding> {
+    fn open_on(&self, shard: usize, addr: SocketAddr, state: &State) -> ax_net::R<Binding> {
         let mut engine = self.ns.shards[shard].lock();
         let id = engine.stack.open(self.kind, addr.is_ipv6())?;
-        if let Err(err) = engine
-            .stack
-            .set_options(id, opts)
-            .and_then(|_| engine.stack.bind(id, addr))
-        {
+        if let Err(err) = engine.stack.set_options(id, state.opts).and_then(|_| {
+            if P == 6 && !state.initial_quickack {
+                engine.stack.set_tcp_quickack(id, 0)?;
+            }
+            engine.stack.bind(id, addr)
+        }) {
             engine.stack.close(id);
             return Err(err);
         }
@@ -408,7 +412,7 @@ impl<const P: u8> Inet<P> {
         // Reserve in increasing order, one engine lock at a time. This also
         // checks detached and TIME_WAIT sockets on their original workers.
         for shard in 0..self.ns.shards.len() {
-            match self.open_on(shard, addr, state.opts) {
+            match self.open_on(shard, addr, state) {
                 Ok(b) => state.replicas.push(b),
                 Err(err) => {
                     for b in state.replicas.drain(..) {
@@ -444,7 +448,7 @@ impl<const P: u8> Inet<P> {
                 .min_by_key(|&i| load[i])
                 .unwrap_or(first)
         };
-        let b = self.open_on(shard, addr, state.opts)?;
+        let b = self.open_on(shard, addr, state)?;
         bucket.entry(port).or_default().push(UdpRoute {
             local,
             peer: None,
@@ -1259,6 +1263,13 @@ impl<const P: u8> Configurable for Inet<P> {
             O::RecvTtl(v) => **v = s.ttl,
             O::ReceiveTimestamp(v) => **v = s.timestamp,
             O::NoDelay(v) if P == 6 => **v = s.opts.nodelay,
+            O::TcpQuickAck(v) if P == 6 => {
+                **v = i32::from(if let Some(b) = s.binding {
+                    self.ns.shards[b.shard].lock().stack.tcp_quickack(b.id)?
+                } else {
+                    s.initial_quickack
+                });
+            }
             O::Linger(v) => **v = s.linger,
             O::KeepAlive(v) => **v = s.opts.keepalive_ms.is_some(),
             O::TcpKeepIdle(v) if P == 6 => **v = s.keep_idle,
@@ -1315,6 +1326,11 @@ impl<const P: u8> Configurable for Inet<P> {
             O::RecvTtl(v) => s.ttl = *v,
             O::ReceiveTimestamp(v) => s.timestamp = *v,
             O::NoDelay(v) if P == 6 => s.opts.nodelay = *v,
+            O::TcpQuickAck(v) if P == 6 => {
+                if s.binding.is_none() {
+                    s.initial_quickack = *v != 0;
+                }
+            }
             O::Linger([enabled, seconds]) => {
                 s.linger[0] = i32::from(*enabled != 0);
                 if *enabled != 0 {
@@ -1362,7 +1378,12 @@ impl<const P: u8> Configurable for Inet<P> {
         s.opts.tos = self.general.ip_tos();
         s.opts.pmtudisc = self.general.ip_mtu_discover();
         if let Some(b) = s.binding {
-            let update = |b| self.with(b, |stack, id| stack.set_options(id, s.opts));
+            let update = |b| {
+                self.with(b, |stack, id| match option {
+                    O::TcpQuickAck(value) => stack.set_tcp_quickack(id, *value),
+                    _ => stack.set_options(id, s.opts),
+                })
+            };
             if let Some(port) = s.udp_port {
                 self.update_udp(port, b, |r| {
                     update(b)?;
