@@ -22,6 +22,8 @@
     exit(1); \
 } } while (0)
 
+#include "../../include/wait_state.h"
+
 #ifndef SYS_io_uring_setup
 #define SYS_io_uring_setup 425
 #define SYS_io_uring_enter 426
@@ -607,25 +609,10 @@ static void waitall_rights(void)
  * sender alive until completion, so SIGCHLD cannot wake the waiter. */
 static void send_when_sleeping(pid_t waiter, int sender, int ack)
 {
-    char path[64], buf[512];
-    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)waiter);
-    struct timespec start, now;
-    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
-    for (;;) {
-        int stat = open(path, O_RDONLY);
-        CHECK(stat >= 0);
-        ssize_t n = read(stat, buf, sizeof(buf) - 1);
-        CHECK(n > 0 && close(stat) == 0);
-        buf[n] = 0;
-        char *end = strrchr(buf, ')');
-        CHECK(end && end + 2 < buf + n);
-        if (end[2] == 'S')
-            break;
-        CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec - start.tv_sec < 5);
-        sched_yield();
-    }
+    char ack_byte;
+    wait_until_sleeping(waiter);
     CHECK(send(sender, "Q", 1, 0) == 1);
-    CHECK(read(ack, buf, 1) == 1);
+    CHECK(read(ack, &ack_byte, 1) == 1);
     _exit(0);
 }
 

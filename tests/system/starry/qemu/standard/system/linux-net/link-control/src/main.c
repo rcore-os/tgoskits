@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // An isolated TAP peer exercises rtnetlink, raw ingress and ARP egress.
 #include "control.h"
+#include "../../include/wait_state.h"
+#include <sys/uio.h>
 
 static const char name[] = "tapprobe0";
 static const uint8_t ip[] = {192, 0, 2, 1};
@@ -449,6 +451,36 @@ static void check_deleted_queue(int fd)
     CHECK(ioctl(fd, TUNSETQUEUE, &req) == -1 && errno == EINVAL);
 }
 
+// A read that already owns the deleted endpoint has a different error
+// from a new read on the same file. Neither may consume the new link.
+static void tun_waiting_reader(int nl, int control)
+{
+    int fd = open("/dev/net/tun", O_RDWR);
+    CHECK(fd >= 0 && bind_queue(fd));
+    CHECK(ioctl(fd, TUNSETPERSIST, 1L) == 0);
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t reader = fork();
+    CHECK(reader >= 0);
+    char byte = 0;
+    if (!reader) {
+        CHECK(close(ready[0]) == 0);
+        struct iovec parts[] = {{&byte, 1}, {&byte, 0}};
+        CHECK(write(ready[1], &byte, 1) == 1);
+        CHECK(readv(fd, parts, 2) == -1 && errno == EFAULT);
+        _exit(0);
+    }
+    CHECK(close(ready[1]) == 0 && read(ready[0], &byte, 1) == 1);
+    CHECK(close(ready[0]) == 0);
+    wait_until_sleeping(reader);
+    delete_tun(nl, 0);
+    CHECK(bind_queue(fd));
+    int status;
+    CHECK(waitpid(reader, &status, 0) == reader && WIFEXITED(status) && !WEXITSTATUS(status));
+    tun_channels(control, 1);
+    CHECK(close(fd) == 0);
+}
+
 static void tun_delete_lifecycle(int nl, int control)
 {
     // Keep one active queue so closing the second cannot delete the link itself.
@@ -583,6 +615,7 @@ int main(void)
     check_ping(control);
     tun_lifecycle(control);
     tun_shared_open(control);
+    tun_waiting_reader(nl, control);
     tun_delete_lifecycle(nl, control);
     int tap = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
     struct ifreq ifr = {.ifr_name = "tapprobe0"};
