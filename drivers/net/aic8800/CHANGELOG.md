@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/rcore-os/tgoskits/compare/aic8800-v0.3.3...aic8800-v0.4.0) - 2026-12-30
+
+### Fixed
+
+- *(aic8800)* recover from transient association rejection ([#2643](https://github.com/rcore-os/tgoskits/pull/2643))
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+- *(ci)* streamline Starry QEMU checks and prebuild offline test images ([#3638](https://github.com/rcore-os/tgoskits/pull/3638))
+- *(graphics)* migrate the display and shared buffer stack ([#3325](https://github.com/rcore-os/tgoskits/pull/3325))
+- Enhance documentation and improve error handling across modules ([#3437](https://github.com/rcore-os/tgoskits/pull/3437))
+- *(deps)* unify workspace versions and migrate dependency APIs ([#3409](https://github.com/rcore-os/tgoskits/pull/3409))
+- *(aic8800)* aggregate transmit writes and cache firmware credits ([#2547](https://github.com/rcore-os/tgoskits/pull/2547))
+
 ## [0.3.3](https://github.com/rcore-os/tgoskits/compare/aic8800-v0.3.2...aic8800-v0.3.3) - 2026-09-18
 
 ### Other

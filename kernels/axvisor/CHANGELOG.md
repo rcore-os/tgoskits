@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/rcore-os/tgoskits/compare/axvisor-v0.8.2...axvisor-v0.9.0) - 2026-12-30
+
+### Other
+
+- *(axvisor)* move mesh stress to nightly and drive QEMU checks by events ([#3696](https://github.com/rcore-os/tgoskits/pull/3696))
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.8.2](https://github.com/rcore-os/tgoskits/compare/axvisor-v0.8.1...axvisor-v0.8.2) - 2026-09-22
 
 ### Fixed

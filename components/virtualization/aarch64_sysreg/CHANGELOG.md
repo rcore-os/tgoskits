@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.10](https://github.com/rcore-os/tgoskits/compare/aarch64_sysreg-v0.3.9...aarch64_sysreg-v0.3.10) - 2026-12-30
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.3.9](https://github.com/rcore-os/tgoskits/compare/aarch64_sysreg-v0.3.8...aarch64_sysreg-v0.3.9) - 2026-08-09
 
 ### Other

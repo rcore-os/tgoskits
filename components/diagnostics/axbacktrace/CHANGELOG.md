@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/rcore-os/tgoskits/compare/axbacktrace-v0.4.12...axbacktrace-v0.5.0) - 2026-12-30
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ### Fixed
 
 - 支持调用方登记永久保留启动栈可读范围，检查完整Frame记录与地址溢出，避免遗漏内核映射区外的有效启动栈。

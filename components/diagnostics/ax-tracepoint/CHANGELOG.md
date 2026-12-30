@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/rcore-os/tgoskits/compare/ax-tracepoint-v0.6.1...ax-tracepoint-v0.6.2) - 2026-12-30
+
+### Other
+
+- *(repo)* let platforms assemble kernel and application libraries ([#3633](https://github.com/rcore-os/tgoskits/pull/3633))
+
 ## [0.6.1](https://github.com/rcore-os/tgoskits/compare/ax-tracepoint-v0.6.0...ax-tracepoint-v0.6.1) - 2026-09-09
 
 ### Fixed
