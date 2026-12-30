@@ -126,8 +126,14 @@ pub struct KernelVirtualAllocation {
 }
 
 impl KernelVirtualAllocation {
-    /// Allocates and publishes a new kernel virtual range.
-    pub fn allocate(layout: KernelVirtualAllocationLayout) -> MmResult<Self> {
+    /// Prepares the backend, reserves the VA range, and builds the token
+    /// without installing any pages. The caller must run
+    /// [`install_kernel_virtual_pages`] (or the production `allocate`) to
+    /// publish the usable leaves. If installation fails the returned token's
+    /// `Drop` still publishes `Retiring` so the reserved owner is queued.
+    fn prepare_allocation(
+        layout: KernelVirtualAllocationLayout,
+    ) -> MmResult<(Self, KernelVirtualAllocationBackend, VirtAddr)> {
         let total_size = layout.total_size()?;
         let guard_size =
             layout
@@ -166,6 +172,12 @@ impl KernelVirtualAllocation {
             usable: VirtAddrRange::from_start_size(usable_start, layout.usable_size),
             active: true,
         };
+        Ok((token, allocation, usable_start))
+    }
+
+    /// Allocates and publishes a new kernel virtual range.
+    pub fn allocate(layout: KernelVirtualAllocationLayout) -> MmResult<Self> {
+        let (token, allocation, usable_start) = Self::prepare_allocation(layout)?;
         // From this point every error queues the reserved owner for retirement,
         // including a partially installed prefix. No mapped frame can escape
         // through the local builder's Drop.
@@ -218,9 +230,10 @@ impl KernelVirtualAllocation {
         let lease =
             KernelVirtualRetireLease::try_acquire().ok_or(KernelVirtualReleaseError::Busy)?;
         self.mark_retiring()?;
+        let candidate = self.candidate();
         #[cfg(all(feature = "fault-injection", not(doc)))]
-        test_support::run_after_mark_retiring_hook();
-        retire_one(&lease, self.candidate())
+        test_support::run_after_mark_retiring_hook(candidate);
+        retire_one(&lease, candidate)
     }
 
     fn candidate(&self) -> KernelVirtualRetireCandidate {

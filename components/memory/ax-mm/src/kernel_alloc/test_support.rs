@@ -8,18 +8,76 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
+use ax_plat::mem::phys_to_virt;
+use ax_sync::RawSpinLock;
 
 use super::*;
 use crate::backend::KernelVirtualAllocationState;
 
-static AFTER_MARK_RETIRING_HOOK: AtomicUsize = AtomicUsize::new(0);
+const PATTERN_BASE: u8 = 0x5a;
+
+/// Returns the expected pattern byte for backing frame `index`.
+pub(super) fn pattern_byte(index: usize) -> u8 {
+    PATTERN_BASE.wrapping_add(index as u8)
+}
+
+// ---------------------------------------------------------------------------
+// Post-mark observation
+//
+// A short lock guards the target candidate and the one-shot result. The
+// observation function claims the target, releases the lock, runs a real
+// background retry, then records the report. No lock is held across the
+// actual retirement.
+// ---------------------------------------------------------------------------
+
+static OBSERVE_TARGET: RawSpinLock<Option<KernelVirtualRetireCandidate>> = RawSpinLock::new(None);
+static OBSERVE_RESULT: RawSpinLock<Option<KernelVirtualQuarantineRetry>> = RawSpinLock::new(None);
+
+/// Arms the post-mark observation for exactly one candidate. The observation
+/// fires once when [`run_after_mark_retiring_hook`] is called with a matching
+/// candidate after `mark_retiring` releases the address-space lock.
+pub(super) fn arm_post_mark_observation(candidate: KernelVirtualRetireCandidate) {
+    *OBSERVE_TARGET.lock() = Some(candidate);
+}
+
+/// Clears any armed post-mark observation without consuming it.
+pub(super) fn clear_post_mark_observation() {
+    *OBSERVE_TARGET.lock() = None;
+}
+
+/// Called from `release()` after `mark_retiring` unlocks and before
+/// `retire_one`. If `candidate` matches the armed target, claims it (one-shot),
+/// runs `retry_kernel_virtual_quarantines(16)` outside the observation lock,
+/// and records the resulting report.
+pub(super) fn run_after_mark_retiring_hook(candidate: KernelVirtualRetireCandidate) {
+    let claimed = {
+        let mut target = OBSERVE_TARGET.lock();
+        if *target == Some(candidate) {
+            *target = None;
+            true
+        } else {
+            false
+        }
+    };
+    if claimed {
+        let report = retry_kernel_virtual_quarantines(16);
+        *OBSERVE_RESULT.lock() = Some(report);
+    }
+}
+
+/// Takes the recorded observation result, if any.
+pub(super) fn take_observation_result() -> Option<KernelVirtualQuarantineRetry> {
+    OBSERVE_RESULT.lock().take()
+}
+
+// ---------------------------------------------------------------------------
+// Retire fault injection (one-shot, exact candidate match)
+// ---------------------------------------------------------------------------
+
 static FAULT_STAGE: AtomicU8 = AtomicU8::new(0);
 static FAULT_TARGET_ID: AtomicU64 = AtomicU64::new(0);
 static FAULT_TARGET_START: AtomicUsize = AtomicUsize::new(0);
 static FAULT_TARGET_SIZE: AtomicUsize = AtomicUsize::new(0);
-static INSTALL_FAULT_ARMED: AtomicU8 = AtomicU8::new(0);
-static INSTALL_FAULT_TARGET_ID: AtomicU64 = AtomicU64::new(0);
-static INSTALL_FAIL_AT_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 /// Stage at which a scoped one-shot fault is injected into a target candidate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,38 +91,6 @@ pub(crate) enum RetireFaultStage {
     FlushTlbTimeout     = 3,
     /// Fails `retire_kernel_virtual_allocation` after TLB acknowledgement.
     BeforeRetireRemoval = 4,
-}
-
-/// Scoped hook invoked after `mark_retiring` releases the address-space lock
-/// and before `retire_one` runs `prepare`.
-pub(super) struct ScopedAfterMarkRetiringHook {
-    _private: (),
-}
-
-/// Registers one post-mark observation hook until the returned guard drops.
-pub(super) fn install_after_mark_retiring_hook(hook: fn()) -> ScopedAfterMarkRetiringHook {
-    let addr = hook as usize;
-    assert_ne!(addr, 0, "post-mark hook pointer must be non-zero");
-    AFTER_MARK_RETIRING_HOOK
-        .compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire)
-        .expect("a post-mark hook is already active");
-    ScopedAfterMarkRetiringHook { _private: () }
-}
-
-impl Drop for ScopedAfterMarkRetiringHook {
-    fn drop(&mut self) {
-        AFTER_MARK_RETIRING_HOOK.store(0, Ordering::Release);
-    }
-}
-
-pub(super) fn run_after_mark_retiring_hook() {
-    let addr = AFTER_MARK_RETIRING_HOOK.load(Ordering::Acquire);
-    if addr != 0 {
-        // SAFETY: `install_after_mark_retiring_hook` only stores a valid
-        // `fn()` address and `ScopedAfterMarkRetiringHook::drop` clears it.
-        let hook = unsafe { core::mem::transmute::<usize, fn()>(addr) };
-        hook();
-    }
 }
 
 /// Scoped one-shot fault restricted to a single candidate `(id, start, size)`.
@@ -163,82 +189,97 @@ pub(super) fn check_retire_removal_fault(
     Ok(())
 }
 
-/// Scoped one-shot fault that fails page installation after `fail_after`
-/// pages have been installed for the next entering allocation.
-pub(super) struct ScopedPartialInstallFault {
-    _private: (),
+// ---------------------------------------------------------------------------
+// Install fault injection (ID-targeted, one-shot)
+//
+// The test arms the fault only after it knows the actual allocation identity
+// (obtained from `prepare_allocation`), so no unrelated allocation can consume
+// the fault.
+// ---------------------------------------------------------------------------
+
+static INSTALL_FAULT_TARGET: RawSpinLock<Option<(KernelVirtualAllocationId, usize)>> =
+    RawSpinLock::new(None);
+
+/// Arms a one-shot page-installation failure at `fail_at` for the allocation
+/// identified by `id`. Rejects double arming so a forgotten `clear_install_fault`
+/// cannot silently retarget an earlier fault.
+pub(super) fn arm_install_fault(id: KernelVirtualAllocationId, fail_at: usize) {
+    let mut target = INSTALL_FAULT_TARGET.lock();
+    assert!(target.is_none(), "another install fault is already armed");
+    *target = Some((id, fail_at));
 }
 
-/// Arms a one-shot page-installation failure after `fail_after` installed pages.
-pub(super) fn arm_partial_install_fault_after(fail_after: usize) -> ScopedPartialInstallFault {
-    INSTALL_FAULT_ARMED
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .expect("another partial install fault is already armed");
-    INSTALL_FAULT_TARGET_ID.store(0, Ordering::Release);
-    INSTALL_FAIL_AT_INDEX.store(fail_after, Ordering::Release);
-    ScopedPartialInstallFault { _private: () }
-}
-
-impl Drop for ScopedPartialInstallFault {
-    fn drop(&mut self) {
-        INSTALL_FAULT_ARMED.store(0, Ordering::Release);
-        INSTALL_FAULT_TARGET_ID.store(0, Ordering::Release);
-        INSTALL_FAIL_AT_INDEX.store(0, Ordering::Release);
-    }
+/// Clears any armed install fault without consuming it.
+pub(super) fn clear_install_fault() {
+    *INSTALL_FAULT_TARGET.lock() = None;
 }
 
 pub(super) fn should_fail_install_page(id: KernelVirtualAllocationId, index: usize) -> bool {
-    if INSTALL_FAULT_ARMED.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    let encoded = id
-        .as_u64()
-        .checked_add(1)
-        .expect("kernel virtual allocation id overflow");
-    let current = INSTALL_FAULT_TARGET_ID.load(Ordering::Acquire);
-    if current == 0 {
-        let _ = INSTALL_FAULT_TARGET_ID.compare_exchange(
-            0,
-            encoded,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-    if INSTALL_FAULT_TARGET_ID.load(Ordering::Acquire) != encoded {
-        return false;
-    }
-    if index == INSTALL_FAIL_AT_INDEX.load(Ordering::Acquire) {
-        return INSTALL_FAULT_ARMED
-            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
+    let mut target = INSTALL_FAULT_TARGET.lock();
+    if let Some((target_id, fail_at)) = *target
+        && target_id == id
+        && fail_at == index
+    {
+        *target = None;
+        return true;
     }
     false
 }
 
-/// RAII guard holding the global retire lease across a test scope.
-pub(super) struct ScopedRetireLeaseGuard {
-    lease: Option<KernelVirtualRetireLease>,
+// ---------------------------------------------------------------------------
+// Lease helper
+// ---------------------------------------------------------------------------
+
+/// Acquires the global retire lease for a test scope. Releases on drop.
+pub(super) fn hold_retire_lease() -> KernelVirtualRetireLease {
+    KernelVirtualRetireLease::try_acquire()
+        .expect("kernel virtual retire lease must be free before test acquisition")
 }
 
-/// Acquires [`KernelVirtualRetireLease`] exclusively for a test scope.
-pub(super) fn hold_retire_lease_for_test() -> ScopedRetireLeaseGuard {
-    let lease = KernelVirtualRetireLease::try_acquire()
-        .expect("kernel virtual retire lease must be free before test acquisition");
-    ScopedRetireLeaseGuard { lease: Some(lease) }
-}
+// ---------------------------------------------------------------------------
+// Frame ownership and pattern check
+// ---------------------------------------------------------------------------
 
-impl ScopedRetireLeaseGuard {
-    /// Releases the held lease before the guard leaves scope.
-    pub(super) fn release(mut self) {
-        self.lease.take();
+/// Asserts that `(id, start, size)` remains owned by `KERNEL_ASPACE` with the
+/// expected state and frame addresses, and that every frame's pattern byte is
+/// intact. The backend clone is held for the duration of the check so the
+/// frames cannot be reclaimed mid-read; it is dropped before returning.
+pub(super) fn assert_frames_and_patterns(
+    id: KernelVirtualAllocationId,
+    start: VirtAddr,
+    size: usize,
+    expected_frames: &[PhysAddr],
+    expected_state: KernelVirtualAllocationState,
+) {
+    let backend = {
+        let aspace = kernel_aspace().lock();
+        aspace
+            .exact_kernel_virtual_allocation(id, start, size)
+            .expect("allocation must remain owned by KERNEL_ASPACE")
+    };
+    assert_eq!(backend.state(), expected_state);
+    assert_eq!(backend.frame_count(), expected_frames.len());
+    for (index, &expected) in expected_frames.iter().enumerate() {
+        let actual = backend.expected_frame(index).expect("frame must exist");
+        assert_eq!(
+            actual, expected,
+            "frame {index} must match expected address"
+        );
+        // SAFETY: `backend` holds the `Arc<KernelVirtualFrameSet>` so the
+        // frame is still owned and cannot be returned to the allocator while
+        // this check runs.
+        let observed = unsafe { phys_to_virt(actual).as_ptr().read_volatile() };
+        assert_eq!(
+            observed,
+            pattern_byte(index),
+            "frame {index} pattern must be intact"
+        );
     }
 }
 
-impl Drop for ScopedRetireLeaseGuard {
-    fn drop(&mut self) {
-        self.lease.take();
-    }
-}
+// ---------------------------------------------------------------------------
+// Other helpers
+// ---------------------------------------------------------------------------
 
 /// Returns the physical frame addresses backing `allocation`.
 pub(super) fn allocation_frame_addresses(allocation: &KernelVirtualAllocation) -> Vec<PhysAddr> {
@@ -265,27 +306,6 @@ pub(super) fn inspect_allocation_state(
         .map(|backend| backend.state())
 }
 
-/// Returns the backing physical frame list and `Arc` strong reference count
-/// currently owned by `KERNEL_ASPACE` for `(id, start, size)`.
-pub(super) fn inspect_allocation_frames(
-    id: KernelVirtualAllocationId,
-    start: VirtAddr,
-    size: usize,
-) -> Option<(Vec<PhysAddr>, usize)> {
-    let aspace = kernel_aspace().lock();
-    let backend = aspace
-        .exact_kernel_virtual_allocation(id, start, size)
-        .ok()?;
-    let frames = (0..backend.frame_count())
-        .map(|index| {
-            backend
-                .expected_frame(index)
-                .expect("kernel virtual allocation must retain every owned frame")
-        })
-        .collect();
-    Some((frames, backend.test_frame_set_strong_count()))
-}
-
 /// Returns whether `start..start+size` can immediately satisfy a fresh
 /// page-aligned kernel VA allocation.
 pub(super) fn is_va_reusable(start: VirtAddr, size: usize) -> bool {
@@ -302,7 +322,10 @@ pub(super) fn is_va_range_occupied(start: VirtAddr, size: usize) -> bool {
 /// Returns whether `KERNEL_ASPACE` currently contains any pending retiring or
 /// quarantined kernel virtual allocation.
 pub(super) fn has_pending_kernel_virtual_retire() -> bool {
-    kernel_aspace().lock().test_has_pending_kernel_retire()
+    kernel_aspace()
+        .lock()
+        .next_kernel_virtual_retire_after(None)
+        .is_some()
 }
 
 /// Retires a caller-supplied candidate tuple through the real `retire_one`
@@ -331,29 +354,4 @@ pub(super) fn allocation_for_bad_address_test(
         usable: VirtAddrRange::from_start_size(start, size),
         active: true,
     }
-}
-
-/// Probes whether the current execution context is isolated from unrelated
-/// concurrent `UsageKind::TaskStack` allocation and retirement churn, so tests
-/// only assert global allocator byte counts under isolation.
-pub(super) fn probe_isolated_global_count_environment() -> Option<usize> {
-    if has_pending_kernel_virtual_retire() {
-        return None;
-    }
-    let before = ax_alloc::global_allocator()
-        .usages()
-        .get(ax_alloc::UsageKind::TaskStack);
-    for _ in 0..8 {
-        if has_pending_kernel_virtual_retire() {
-            return None;
-        }
-        let current = ax_alloc::global_allocator()
-            .usages()
-            .get(ax_alloc::UsageKind::TaskStack);
-        if current != before {
-            return None;
-        }
-        core::hint::spin_loop();
-    }
-    Some(before)
 }

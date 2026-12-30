@@ -163,11 +163,6 @@ impl KernelVirtualAllocationBackend {
     pub(crate) fn frame_count(&self) -> usize {
         self.frames.frames.len()
     }
-
-    #[cfg(all(feature = "fault-injection", not(doc)))]
-    pub(crate) fn test_frame_set_strong_count(&self) -> usize {
-        Arc::strong_count(&self.frames)
-    }
 }
 
 fn alloc_frame(zeroed: bool, usage: UsageKind) -> Option<PhysAddr> {

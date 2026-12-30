@@ -40,9 +40,11 @@ pub use self::aspace::RootEntryShare;
 pub use self::dma_memory::LoanablePages;
 /// Test-only entrypoint invoked by the ArceOS `paging` kernel test batch.
 ///
-/// Compiled exclusively in test builds that enable the opt-in `fault-injection`
-/// feature (such as `arceos-cpu-tests`); omitted from production builds and
-/// not part of the supported public API.
+/// This item exists solely to let the cross-crate `arceos-cpu-tests` `paging`
+/// suite drive real kernel virtual allocation regressions. It is gated behind
+/// the opt-in `fault-injection` feature and hidden from docs, but enabling that
+/// feature on a normal or `--all-features` build does compile it. Do not rely
+/// on this symbol in production code; it is not part of the supported API.
 #[cfg(all(feature = "fault-injection", not(doc)))]
 #[doc(hidden)]
 pub use self::kernel_alloc::kernel_tests::run_kernel_virtual_paging_tests;

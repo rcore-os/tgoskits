@@ -4,10 +4,9 @@
 //! opt-in `fault-injection` feature is enabled.
 
 use alloc::{format, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ax_alloc::{UsageKind, global_allocator};
-use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
+use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, VirtAddr};
 use ax_plat::mem::phys_to_virt;
 
 use super::{
@@ -16,10 +15,10 @@ use super::{
     retry_kernel_virtual_quarantines,
     test_support::{
         RetireFaultStage, allocation_for_bad_address_test, allocation_frame_addresses,
-        arm_partial_install_fault_after, arm_retire_fault, has_pending_kernel_virtual_retire,
-        hold_retire_lease_for_test, inspect_allocation_frames, inspect_allocation_state,
-        install_after_mark_retiring_hook, is_va_range_occupied, is_va_reusable,
-        probe_isolated_global_count_environment, retire_stale_candidate,
+        arm_install_fault, arm_post_mark_observation, arm_retire_fault, assert_frames_and_patterns,
+        clear_install_fault, clear_post_mark_observation, has_pending_kernel_virtual_retire,
+        hold_retire_lease, inspect_allocation_state, is_va_range_occupied, is_va_reusable,
+        pattern_byte, retire_stale_candidate, take_observation_result,
     },
 };
 use crate::{
@@ -30,23 +29,10 @@ use crate::{
 };
 
 const GUARD_PAGES: usize = 1;
-const PATTERN_BASE: u8 = 0x5a;
 
-static HOOK_RAN: AtomicBool = AtomicBool::new(false);
-static HOOK_ATTEMPTED: AtomicUsize = AtomicUsize::new(0);
-static HOOK_RECLAIMED: AtomicUsize = AtomicUsize::new(0);
-static HOOK_FAILED: AtomicUsize = AtomicUsize::new(0);
-static HOOK_HAD_ERROR: AtomicBool = AtomicBool::new(false);
-
-fn record_concurrent_retry_in_hook() {
-    let report = retry_kernel_virtual_quarantines(16);
-    HOOK_RAN.store(true, Ordering::Release);
-    HOOK_ATTEMPTED.store(report.attempted(), Ordering::Release);
-    HOOK_RECLAIMED.store(report.reclaimed(), Ordering::Release);
-    HOOK_FAILED.store(report.failed(), Ordering::Release);
-    HOOK_HAD_ERROR.store(report.first_error().is_some(), Ordering::Release);
-}
-
+/// Drains the global retire queue and asserts it is empty on scope exit. The
+/// queue-empty check reads global state and therefore requires the exclusive
+/// test environment; see [`run_kernel_virtual_paging_tests_exclusive`].
 struct TestCleanupGuard;
 
 impl Drop for TestCleanupGuard {
@@ -56,50 +42,6 @@ impl Drop for TestCleanupGuard {
             !has_pending_kernel_virtual_retire(),
             "kernel virtual allocation test must leave no pending retire records"
         );
-    }
-}
-
-/// Records whether global `UsageKind::TaskStack` byte counters are isolated
-/// from concurrent thread-stack allocation churn during this test run.
-#[derive(Clone, Copy, Debug)]
-struct GlobalCountIsolation {
-    baseline_bytes: usize,
-    isolated: bool,
-}
-
-impl GlobalCountIsolation {
-    fn probe(allow_global_counts: bool) -> Self {
-        if !allow_global_counts {
-            return Self {
-                baseline_bytes: 0,
-                isolated: false,
-            };
-        }
-        match probe_isolated_global_count_environment() {
-            Some(baseline_bytes) => Self {
-                baseline_bytes,
-                isolated: true,
-            },
-            None => Self {
-                baseline_bytes: 0,
-                isolated: false,
-            },
-        }
-    }
-
-    fn current_bytes() -> usize {
-        global_allocator().usages().get(UsageKind::TaskStack)
-    }
-
-    fn assert_delta(self, expected: usize, context: &str) {
-        if self.isolated {
-            assert_eq!(
-                Self::current_bytes(),
-                expected,
-                "{context} (baseline={:#x})",
-                self.baseline_bytes
-            );
-        }
     }
 }
 
@@ -114,37 +56,30 @@ fn stack_layout(usable_pages: usize) -> KernelVirtualAllocationLayout {
     .unwrap()
 }
 
-fn pattern_byte(index: usize) -> u8 {
-    PATTERN_BASE.wrapping_add(index as u8)
-}
-
-fn write_frame_patterns(frames: &[PhysAddr]) {
-    for (index, &frame) in frames.iter().enumerate() {
+/// Writes one pattern byte per backing frame through the allocation's owned
+/// frame set, so the ownership precondition is enforced by the exact lookup
+/// instead of a caller promise.
+fn write_frame_patterns(allocation: &KernelVirtualAllocation) {
+    let mut index = 0;
+    let result = allocation.visit_backing_frames(|frame, _| -> Result<(), ()> {
         assert!(
             frame.as_usize().is_multiple_of(PAGE_SIZE_4K),
             "backing frame {frame:?} must be 4 KiB aligned"
         );
-        // SAFETY: the live or quarantined allocation exclusively owns `frame`
-        // and `phys_to_virt` provides its permanent direct-map alias.
+        // SAFETY: `visit_backing_frames` resolved `frame` from the owned
+        // `KernelVirtualFrameSet` under an exact identity match and holds both
+        // that owner and the address-space lock across this callback, so the
+        // frame cannot be reclaimed or reused while its pattern byte is
+        // written. `phys_to_virt` provides its permanent direct-map alias.
         unsafe {
             phys_to_virt(frame)
                 .as_mut_ptr()
                 .write_volatile(pattern_byte(index));
         }
-    }
-}
-
-fn assert_frame_patterns_intact(frames: &[PhysAddr]) {
-    for (index, &frame) in frames.iter().enumerate() {
-        // SAFETY: the caller verified `inspect_allocation_frames` still owns
-        // `frame`, so its physical page has not been returned to the allocator.
-        let observed = unsafe { phys_to_virt(frame).as_ptr().read_volatile() };
-        assert_eq!(
-            observed,
-            pattern_byte(index),
-            "backing frame {frame:?} was modified or freed while still owned"
-        );
-    }
+        index += 1;
+        Ok(())
+    });
+    assert_eq!(result, Ok(Ok(())));
 }
 
 fn alloc_stack_with_patterns(usable_pages: usize) -> (KernelVirtualAllocation, Vec<PhysAddr>) {
@@ -169,7 +104,7 @@ fn alloc_stack_with_patterns(usable_pages: usize) -> (KernelVirtualAllocation, V
             );
         }
     }
-    write_frame_patterns(&frames);
+    write_frame_patterns(&allocation);
     (allocation, frames)
 }
 
@@ -187,13 +122,52 @@ fn assert_usable_ptes_detached(start: VirtAddr, size: usize, label: &str) {
     }
 }
 
+fn assert_prefix_ptes_installed_suffix_uninstalled(
+    usable_start: VirtAddr,
+    usable_pages: usize,
+    fail_after: usize,
+    label: &str,
+) {
+    let aspace = kernel_aspace().lock();
+    for index in 0..fail_after {
+        assert!(
+            aspace
+                .translate(usable_start + index * PAGE_SIZE_4K)
+                .is_ok(),
+            "{label}: installed prefix page {index} must be mapped before retire"
+        );
+    }
+    for index in fail_after..usable_pages {
+        assert_eq!(
+            aspace.translate(usable_start + index * PAGE_SIZE_4K),
+            Err(MmError::BadAddress),
+            "{label}: uninstalled suffix page {index} must remain unmapped"
+        );
+    }
+}
+
+/// Asserts that the global `UsageKind::TaskStack` byte counter equals
+/// `expected`. Valid only under the exclusive test environment; see
+/// [`run_kernel_virtual_paging_tests_exclusive`].
+fn assert_task_stack_bytes(expected: usize, context: &str) {
+    assert_eq!(
+        global_allocator().usages().get(UsageKind::TaskStack),
+        expected,
+        "{context}"
+    );
+}
+
+/// Runs one real retire retry pass and asserts exactly this suite's candidate
+/// was reclaimed. The `attempted` counts read the global retire queue and
+/// therefore require the exclusive test environment; see
+/// [`run_kernel_virtual_paging_tests_exclusive`].
 fn assert_retry_once_then_idle(
     id: KernelVirtualAllocationId,
     start: VirtAddr,
     size: usize,
     usable_pages: usize,
     reuse_slots_before_target: usize,
-    isolation: GlobalCountIsolation,
+    baseline_bytes: usize,
     label: &str,
 ) {
     let first = retry_kernel_virtual_quarantines(16);
@@ -215,14 +189,22 @@ fn assert_retry_once_then_idle(
         !is_va_range_occupied(start, size) && is_va_reusable(start, size),
         "{label}: VA range must become reusable after retirement"
     );
-    isolation.assert_delta(isolation.baseline_bytes, label);
+    assert_task_stack_bytes(baseline_bytes, label);
 
     // Re-allocate across the returned lower slots plus `start` itself to prove
     // the retired VA gap is genuinely reusable by a fresh live mapping.
     let mut reused = Vec::with_capacity(reuse_slots_before_target + 1);
     for _ in 0..=reuse_slots_before_target {
         let (allocation, frames) = alloc_stack_with_patterns(usable_pages);
-        assert_frame_patterns_intact(&frames);
+        let reused_id = allocation.id;
+        let reused_range = allocation.reservation_range();
+        assert_frames_and_patterns(
+            reused_id,
+            reused_range.start,
+            reused_range.size(),
+            &frames,
+            KernelVirtualAllocationState::Live,
+        );
         reused.push(allocation);
     }
     assert!(
@@ -236,8 +218,8 @@ fn assert_retry_once_then_idle(
         assert_eq!(allocation.release(), Ok(()));
         assert_usable_ptes_detached(range.start, range.size(), &format!("{label}: reused"));
     }
-    isolation.assert_delta(
-        isolation.baseline_bytes,
+    assert_task_stack_bytes(
+        baseline_bytes,
         &format!("{label}: reused allocations release"),
     );
 
@@ -258,46 +240,37 @@ fn assert_retry_once_then_idle(
         None,
         "{label}: second retry must have no error"
     );
-    isolation.assert_delta(
-        isolation.baseline_bytes,
+    assert_task_stack_bytes(
+        baseline_bytes,
         &format!("{label}: second retry must not double-free frames"),
     );
 }
 
-fn verify_post_mark_preemption_preserves_allocation(isolation: GlobalCountIsolation) {
+fn verify_post_mark_preemption_preserves_allocation(baseline_bytes: usize) {
     info!("kernel_alloc_paging: checking post-mark preemption regression");
     let (allocation, _) = alloc_stack_with_patterns(4);
     let id = allocation.id;
     let reservation = allocation.reservation_range();
+    let candidate = (id, reservation.start, reservation.size());
 
-    HOOK_RAN.store(false, Ordering::Release);
-    HOOK_ATTEMPTED.store(usize::MAX, Ordering::Release);
-    HOOK_RECLAIMED.store(usize::MAX, Ordering::Release);
-    HOOK_FAILED.store(usize::MAX, Ordering::Release);
-    HOOK_HAD_ERROR.store(true, Ordering::Release);
-
-    // Preemption point sits after `mark_retiring` releases the address-space
-    // lock and before `retire_one` runs `prepare`.
-    let hook = install_after_mark_retiring_hook(record_concurrent_retry_in_hook);
+    arm_post_mark_observation(candidate);
     assert_eq!(
         allocation.release(),
         Ok(()),
         "release must succeed while holding the retire lease"
     );
-    drop(hook);
 
-    assert!(
-        HOOK_RAN.load(Ordering::Acquire),
-        "post-mark observation hook must run between mark_retiring and prepare"
-    );
+    let report = take_observation_result()
+        .expect("post-mark observation must fire between mark_retiring and prepare");
     assert_eq!(
-        HOOK_ATTEMPTED.load(Ordering::Acquire),
+        report.attempted(),
         0,
         "concurrent background retry must observe attempted=0 while release holds lease"
     );
-    assert_eq!(HOOK_RECLAIMED.load(Ordering::Acquire), 0);
-    assert_eq!(HOOK_FAILED.load(Ordering::Acquire), 0);
-    assert!(!HOOK_HAD_ERROR.load(Ordering::Acquire));
+    assert_eq!(report.reclaimed(), 0);
+    assert_eq!(report.failed(), 0);
+    assert_eq!(report.first_error(), None);
+    clear_post_mark_observation();
 
     assert_eq!(
         inspect_allocation_state(id, reservation.start, reservation.size()),
@@ -311,7 +284,7 @@ fn verify_post_mark_preemption_preserves_allocation(isolation: GlobalCountIsolat
     );
     assert!(!is_va_range_occupied(reservation.start, reservation.size()));
     assert!(is_va_reusable(reservation.start, reservation.size()));
-    isolation.assert_delta(isolation.baseline_bytes, "post-mark preemption release");
+    assert_task_stack_bytes(baseline_bytes, "post-mark preemption release");
 
     let retry_after = retry_kernel_virtual_quarantines(16);
     assert_eq!(
@@ -322,15 +295,15 @@ fn verify_post_mark_preemption_preserves_allocation(isolation: GlobalCountIsolat
             first_error: None,
         }
     );
-    isolation.assert_delta(isolation.baseline_bytes, "post-mark preemption follow-up");
+    assert_task_stack_bytes(baseline_bytes, "post-mark preemption follow-up");
 }
 
-fn verify_busy_release_drops_into_retiring(isolation: GlobalCountIsolation) {
+fn verify_busy_release_drops_into_retiring(baseline_bytes: usize) {
     let (allocation, frames) = alloc_stack_with_patterns(4);
     let id = allocation.id;
     let reservation = allocation.reservation_range();
 
-    let held_lease = hold_retire_lease_for_test();
+    let held_lease = hold_retire_lease();
     assert_eq!(
         allocation.release(),
         Err(KernelVirtualReleaseError::Busy),
@@ -347,18 +320,19 @@ fn verify_busy_release_drops_into_retiring(isolation: GlobalCountIsolation) {
             && !is_va_reusable(reservation.start, reservation.size()),
         "VA must stay non-reusable while queued in Retiring"
     );
-    let (owned_frames, strong_refs) =
-        inspect_allocation_frames(id, reservation.start, reservation.size())
-            .expect("Retiring allocation must remain owned by KERNEL_ASPACE");
-    assert_eq!(owned_frames, frames);
-    assert!(strong_refs >= 1);
-    assert_frame_patterns_intact(&frames);
-    isolation.assert_delta(
-        isolation.baseline_bytes + 4 * PAGE_SIZE_4K,
+    assert_frames_and_patterns(
+        id,
+        reservation.start,
+        reservation.size(),
+        &frames,
+        KernelVirtualAllocationState::Retiring,
+    );
+    assert_task_stack_bytes(
+        baseline_bytes + 4 * PAGE_SIZE_4K,
         "Busy Drop must retain backing frames",
     );
 
-    held_lease.release();
+    drop(held_lease);
 
     assert_retry_once_then_idle(
         id,
@@ -366,7 +340,7 @@ fn verify_busy_release_drops_into_retiring(isolation: GlobalCountIsolation) {
         reservation.size(),
         4,
         0,
-        isolation,
+        baseline_bytes,
         "Busy Drop background reclamation",
     );
 }
@@ -376,7 +350,7 @@ fn verify_single_fault_stage(
     usable_pages: usize,
     expected_error: KernelVirtualReleaseError,
     expected_state_after_failure: KernelVirtualAllocationState,
-    isolation: GlobalCountIsolation,
+    baseline_bytes: usize,
     label: &str,
 ) {
     let (allocation, frames) = alloc_stack_with_patterns(usable_pages);
@@ -401,19 +375,14 @@ fn verify_single_fault_stage(
             && !is_va_reusable(reservation.start, reservation.size()),
         "{label}: VA must not become reusable during failure"
     );
-    let (owned_frames, strong_refs) =
-        inspect_allocation_frames(id, reservation.start, reservation.size())
-            .expect("failed allocation must remain owned by KERNEL_ASPACE");
-    assert_eq!(
-        owned_frames, frames,
-        "{label}: backing frames must remain owned while quarantined/retiring"
+    assert_frames_and_patterns(
+        id,
+        reservation.start,
+        reservation.size(),
+        &frames,
+        expected_state_after_failure,
     );
-    assert!(strong_refs >= 1);
-    assert_frame_patterns_intact(&frames);
-    isolation.assert_delta(
-        isolation.baseline_bytes + usable_pages * PAGE_SIZE_4K,
-        label,
-    );
+    assert_task_stack_bytes(baseline_bytes + usable_pages * PAGE_SIZE_4K, label);
 
     assert_retry_once_then_idle(
         id,
@@ -421,12 +390,12 @@ fn verify_single_fault_stage(
         reservation.size(),
         usable_pages,
         0,
-        isolation,
+        baseline_bytes,
         label,
     );
 }
 
-fn verify_fault_does_not_affect_unrelated_candidate(isolation: GlobalCountIsolation) {
+fn verify_fault_does_not_affect_unrelated_candidate(baseline_bytes: usize) {
     let (first, first_frames) = alloc_stack_with_patterns(2);
     let first_id = first.id;
     let first_range = first.reservation_range();
@@ -450,7 +419,7 @@ fn verify_fault_does_not_affect_unrelated_candidate(isolation: GlobalCountIsolat
     // Queue `second` into Retiring via Busy Drop while lease is held, and arm a
     // one-shot fault strictly for `second`. Retiring `first` must succeed without
     // consuming `second`'s scoped fault.
-    let held = hold_retire_lease_for_test();
+    let held = hold_retire_lease();
     assert_eq!(second.release(), Err(KernelVirtualReleaseError::Busy));
     drop(held);
 
@@ -466,7 +435,13 @@ fn verify_fault_does_not_affect_unrelated_candidate(isolation: GlobalCountIsolat
         None
     );
     assert!(is_va_reusable(first_range.start, first_range.size()));
-    assert_frame_patterns_intact(&second_frames);
+    assert_frames_and_patterns(
+        second_id,
+        second_range.start,
+        second_range.size(),
+        &second_frames,
+        KernelVirtualAllocationState::Retiring,
+    );
     let _ = first_frames;
 
     // Background retry now visits `second` and hits its one-shot fault once.
@@ -482,9 +457,15 @@ fn verify_fault_does_not_affect_unrelated_candidate(isolation: GlobalCountIsolat
     );
     drop(fault);
 
-    assert_frame_patterns_intact(&second_frames);
-    isolation.assert_delta(
-        isolation.baseline_bytes + 2 * PAGE_SIZE_4K,
+    assert_frames_and_patterns(
+        second_id,
+        second_range.start,
+        second_range.size(),
+        &second_frames,
+        KernelVirtualAllocationState::Retiring,
+    );
+    assert_task_stack_bytes(
+        baseline_bytes + 2 * PAGE_SIZE_4K,
         "unrelated candidate isolation",
     );
 
@@ -496,14 +477,12 @@ fn verify_fault_does_not_affect_unrelated_candidate(isolation: GlobalCountIsolat
         second_range.size(),
         2,
         1,
-        isolation,
+        baseline_bytes,
         "unrelated candidate isolation recovery",
     );
 }
 
-fn verify_same_va_new_id_rejects_stale_candidate_and_preserves_bad_address(
-    isolation: GlobalCountIsolation,
-) {
+fn verify_same_va_new_id_rejects_stale_candidate_and_preserves_bad_address(baseline_bytes: usize) {
     let usable_pages = 3;
     let total_size = (usable_pages + GUARD_PAGES) * PAGE_SIZE_4K;
 
@@ -535,11 +514,22 @@ fn verify_same_va_new_id_rejects_stale_candidate_and_preserves_bad_address(
         "stale candidate with mismatched id at the same VA must return BadAddress"
     );
     assert_eq!(
+        inspect_allocation_state(old_id, new_reservation.start, new_reservation.size()),
+        None,
+        "old id must not observe the new mapping at the same VA"
+    );
+    assert_eq!(
         inspect_allocation_state(new_id, new_reservation.start, new_reservation.size()),
         Some(KernelVirtualAllocationState::Live),
         "stale candidate rejection must not disturb the live allocation at the same VA"
     );
-    assert_frame_patterns_intact(&new_frames);
+    assert_frames_and_patterns(
+        new_id,
+        new_reservation.start,
+        new_reservation.size(),
+        &new_frames,
+        KernelVirtualAllocationState::Live,
+    );
 
     // Consuming `release()` on an active token whose backing identity does not
     // exist must propagate BadAddress instead of swallowing it.
@@ -559,14 +549,20 @@ fn verify_same_va_new_id_rejects_stale_candidate_and_preserves_bad_address(
         Some(KernelVirtualAllocationState::Live),
         "BadAddress on a stale token must leave the live allocation untouched"
     );
-    assert_frame_patterns_intact(&new_frames);
+    assert_frames_and_patterns(
+        new_id,
+        new_reservation.start,
+        new_reservation.size(),
+        &new_frames,
+        KernelVirtualAllocationState::Live,
+    );
 
     // Even if `new_alloc` is already queued in `Retiring`, a stale candidate
     // carrying `old_id` at the same VA must still be rejected without removing
     // `new_alloc` once the lease is available.
-    let held = hold_retire_lease_for_test();
+    let held = hold_retire_lease();
     assert_eq!(new_alloc.release(), Err(KernelVirtualReleaseError::Busy));
-    held.release();
+    drop(held);
     assert_eq!(
         inspect_allocation_state(new_id, new_reservation.start, new_reservation.size()),
         Some(KernelVirtualAllocationState::Retiring),
@@ -596,105 +592,212 @@ fn verify_same_va_new_id_rejects_stale_candidate_and_preserves_bad_address(
         new_reservation.start,
         new_reservation.size()
     ));
-    isolation.assert_delta(isolation.baseline_bytes, "same VA new id boundary");
+    assert_task_stack_bytes(baseline_bytes, "same VA new id boundary");
 }
 
-fn verify_partial_mapping_install_failure_is_cleanable(isolation: GlobalCountIsolation) {
+fn verify_partial_mapping_install_failure_is_cleanable(baseline_bytes: usize) {
     let usable_pages = 4;
     let fail_after = 2;
     let total_size = (usable_pages + GUARD_PAGES) * PAGE_SIZE_4K;
 
-    let expected_start = {
-        let aspace = kernel_aspace().lock();
-        let limit = VirtAddrRange::new(aspace.base(), aspace.end());
-        aspace
-            .find_free_area_aligned(aspace.base(), total_size, limit, PAGE_SIZE_4K)
-            .expect("kernel address space must have room for partial-install test")
-    };
-    let (usable_start, _) =
-        kernel_virtual_mapped_range(expected_start, total_size, GUARD_PAGES).unwrap();
+    // Prepare the allocation first so the test knows the real identity before
+    // arming the install fault. This avoids predicting the VA and avoids the
+    // old "global armed + first caller claims" race.
+    let (token, allocation, usable_start) =
+        KernelVirtualAllocation::prepare_allocation(stack_layout(usable_pages))
+            .expect("prepare must succeed");
+    let id = token.id;
+    let reservation = token.reservation_range();
+    assert_eq!(reservation.size(), total_size);
 
-    let fault = arm_partial_install_fault_after(fail_after);
+    arm_install_fault(id, fail_after);
     assert_eq!(
-        KernelVirtualAllocation::allocate(stack_layout(usable_pages)).err(),
-        Some(MmError::NoMemory),
+        super::install_kernel_virtual_pages(
+            &allocation,
+            usable_start,
+            MappingFlags::READ | MappingFlags::WRITE
+        ),
+        Err(MmError::NoMemory),
         "injected partial install failure must return NoMemory"
     );
-    drop(fault);
+    clear_install_fault();
 
-    // Drop of the partially constructed token must have queued the reservation
-    // into Retiring without losing the installed prefix or leaking frames.
+    // Drop of the partially constructed token queues the reservation into
+    // Retiring without losing the installed prefix or leaking frames.
+    drop(token);
+    assert_eq!(
+        inspect_allocation_state(id, reservation.start, reservation.size()),
+        Some(KernelVirtualAllocationState::Retiring),
+        "partial install failure must queue the reservation into Retiring"
+    );
     assert!(
-        is_va_range_occupied(expected_start, total_size)
-            && !is_va_reusable(expected_start, total_size),
+        is_va_range_occupied(reservation.start, reservation.size())
+            && !is_va_reusable(reservation.start, reservation.size()),
         "partially installed VA range must remain reserved until retired"
     );
-    {
-        let aspace = kernel_aspace().lock();
-        for index in 0..fail_after {
-            assert!(
-                aspace
-                    .translate(usable_start + index * PAGE_SIZE_4K)
-                    .is_ok(),
-                "installed prefix page {index} must be mapped in the live page table before retire"
-            );
-        }
-        for index in fail_after..usable_pages {
-            assert_eq!(
-                aspace.translate(usable_start + index * PAGE_SIZE_4K),
-                Err(MmError::BadAddress),
-                "uninstalled suffix page {index} must remain unmapped"
-            );
-        }
-    }
-    isolation.assert_delta(
-        isolation.baseline_bytes + usable_pages * PAGE_SIZE_4K,
+    assert_prefix_ptes_installed_suffix_uninstalled(
+        usable_start,
+        usable_pages,
+        fail_after,
+        "partial install",
+    );
+    assert_task_stack_bytes(
+        baseline_bytes + usable_pages * PAGE_SIZE_4K,
         "partial install failure must keep all backing frames owned before retire",
     );
+
+    // Drop the backend clone before retry so the frames are released when the
+    // metadata owner is removed, not held alive by this test.
+    drop(allocation);
 
     let report = retry_kernel_virtual_quarantines(16);
     assert_eq!(report.attempted(), 1);
     assert_eq!(report.reclaimed(), 1);
     assert_eq!(report.failed(), 0);
     assert_eq!(report.first_error(), None);
-    assert_usable_ptes_detached(expected_start, total_size, "partial install retire");
+    assert_usable_ptes_detached(
+        reservation.start,
+        reservation.size(),
+        "partial install retire",
+    );
     assert!(
-        !is_va_range_occupied(expected_start, total_size)
-            && is_va_reusable(expected_start, total_size),
+        !is_va_range_occupied(reservation.start, reservation.size())
+            && is_va_reusable(reservation.start, reservation.size()),
         "partially installed VA range must return to the free gap index after retire"
     );
-    isolation.assert_delta(
-        isolation.baseline_bytes,
+    assert_task_stack_bytes(
+        baseline_bytes,
         "partial install failure cleanup must release every backing frame",
     );
 
     let second = retry_kernel_virtual_quarantines(16);
     assert_eq!(second.attempted(), 0);
     assert_eq!(second.reclaimed(), 0);
-    isolation.assert_delta(
-        isolation.baseline_bytes,
+    assert_task_stack_bytes(
+        baseline_bytes,
         "partial install follow-up retry must not double-free frames",
+    );
+}
+
+/// Deterministic interleaving: A reserves and arms a fault at page 2, B fully
+/// installs and succeeds, then only A returns `NoMemory`. A's Drop queues it
+/// for reclamation while B's mapping and content stay intact.
+fn verify_partial_install_fault_targets_only_armed_allocation(baseline_bytes: usize) {
+    let usable_pages = 4;
+    let fail_after = 2;
+
+    // A prepares its allocation and arms the install fault for its own id.
+    let (token_a, allocation_a, usable_start_a) =
+        KernelVirtualAllocation::prepare_allocation(stack_layout(usable_pages))
+            .expect("prepare A must succeed");
+    let id_a = token_a.id;
+    let reservation_a = token_a.reservation_range();
+    arm_install_fault(id_a, fail_after);
+
+    // B installs fully while A's fault is armed. B must not consume A's fault.
+    let (token_b, frames_b) = alloc_stack_with_patterns(usable_pages);
+    let id_b = token_b.id;
+    let reservation_b = token_b.reservation_range();
+
+    // A now attempts installation and fails at the armed page.
+    assert_eq!(
+        super::install_kernel_virtual_pages(
+            &allocation_a,
+            usable_start_a,
+            MappingFlags::READ | MappingFlags::WRITE
+        ),
+        Err(MmError::NoMemory),
+        "only allocation A must receive the injected NoMemory"
+    );
+    clear_install_fault();
+    drop(token_a);
+
+    // B's mapping and content must remain intact.
+    assert_eq!(
+        inspect_allocation_state(id_b, reservation_b.start, reservation_b.size()),
+        Some(KernelVirtualAllocationState::Live),
+        "allocation B must remain Live after A's install failure"
+    );
+    assert_frames_and_patterns(
+        id_b,
+        reservation_b.start,
+        reservation_b.size(),
+        &frames_b,
+        KernelVirtualAllocationState::Live,
+    );
+    assert_task_stack_bytes(
+        baseline_bytes + 2 * usable_pages * PAGE_SIZE_4K,
+        "A install failure must not disturb B's frames",
+    );
+
+    // A is queued into Retiring and can be reclaimed.
+    assert_eq!(
+        inspect_allocation_state(id_a, reservation_a.start, reservation_a.size()),
+        Some(KernelVirtualAllocationState::Retiring),
+        "allocation A must be queued into Retiring after Drop"
+    );
+    drop(allocation_a);
+    let report = retry_kernel_virtual_quarantines(16);
+    assert_eq!(report.attempted(), 1);
+    assert_eq!(report.reclaimed(), 1);
+    assert_eq!(report.first_error(), None);
+    assert_eq!(
+        inspect_allocation_state(id_a, reservation_a.start, reservation_a.size()),
+        None,
+        "allocation A must be reclaimed"
+    );
+
+    // B's usable PTEs must still be mapped after A's reclaim.
+    {
+        let aspace = kernel_aspace().lock();
+        let (usable_start_b, usable_size_b) =
+            kernel_virtual_mapped_range(reservation_b.start, reservation_b.size(), GUARD_PAGES)
+                .unwrap();
+        let pages_b = usable_size_b / PAGE_SIZE_4K;
+        for index in 0..pages_b {
+            assert!(
+                aspace
+                    .translate(usable_start_b + index * PAGE_SIZE_4K)
+                    .is_ok(),
+                "B usable page {index} PTE must remain mapped after A's reclaim"
+            );
+        }
+    }
+
+    // Release B and verify clean state.
+    assert_eq!(token_b.release(), Ok(()));
+    assert_usable_ptes_detached(
+        reservation_b.start,
+        reservation_b.size(),
+        "interleaving B release",
+    );
+    assert_task_stack_bytes(
+        baseline_bytes,
+        "interleaving test must leave no frames behind",
     );
 }
 
 /// Runs all real-kernel `KernelVirtualAllocation` retirement regressions.
 ///
-/// Global `UsageKind::TaskStack` byte-count assertions execute only when
-/// `global_counts_isolated` is true and the runtime environment is verified to
-/// be free of concurrent virtual-stack churn; candidate identity, VA reuse,
-/// page-table detachment, and backing-frame ownership assertions always run.
-fn run_kernel_virtual_paging_tests_with_isolation(global_counts_isolated: bool) {
+/// The ArceOS `paging` batch guarantees exclusive test ownership: `vmap-task-stack`
+/// is disabled and no concurrent user thread churn is active. Every global
+/// assertion in this suite — `UsageKind::TaskStack` byte-count deltas, the
+/// full-queue-empty cleanup check, and the whole-queue `attempted` counts —
+/// assumes that exclusivity. Do not reuse these tests in an environment where
+/// unrelated kernel virtual allocations can retire concurrently: such records
+/// would be counted as failures of the running case.
+fn run_kernel_virtual_paging_tests_exclusive() {
+    let baseline_bytes = global_allocator().usages().get(UsageKind::TaskStack);
     let _ = retry_kernel_virtual_quarantines(usize::MAX);
     let _cleanup = TestCleanupGuard;
-    let isolation = GlobalCountIsolation::probe(global_counts_isolated);
     info!(
         "kernel_alloc_paging: starting real kernel virtual allocation checks \
-         (isolated_global_counts={}, baseline_task_stack_bytes={:#x})",
-        isolation.isolated, isolation.baseline_bytes
+         (baseline_task_stack_bytes={:#x})",
+        baseline_bytes
     );
 
-    verify_post_mark_preemption_preserves_allocation(isolation);
-    verify_busy_release_drops_into_retiring(isolation);
+    verify_post_mark_preemption_preserves_allocation(baseline_bytes);
+    verify_busy_release_drops_into_retiring(baseline_bytes);
 
     verify_single_fault_stage(
         RetireFaultStage::BeforePrepareTransition,
@@ -703,7 +806,7 @@ fn run_kernel_virtual_paging_tests_with_isolation(global_counts_isolated: bool) 
             "injected prepare before transition failure",
         )),
         KernelVirtualAllocationState::Retiring,
-        isolation,
+        baseline_bytes,
         "prepare before transition failure",
     );
     verify_single_fault_stage(
@@ -713,7 +816,7 @@ fn run_kernel_virtual_paging_tests_with_isolation(global_counts_isolated: bool) 
             "failed to detach kernel virtual leaves",
         )),
         KernelVirtualAllocationState::Quarantined,
-        isolation,
+        baseline_bytes,
         "post-quarantine leaf detach failure",
     );
     verify_single_fault_stage(
@@ -721,7 +824,7 @@ fn run_kernel_virtual_paging_tests_with_isolation(global_counts_isolated: bool) 
         3,
         KernelVirtualReleaseError::Tlb(TlbShootdownError::Timeout),
         KernelVirtualAllocationState::Quarantined,
-        isolation,
+        baseline_bytes,
         "TLB shootdown timeout",
     );
     verify_single_fault_stage(
@@ -729,23 +832,24 @@ fn run_kernel_virtual_paging_tests_with_isolation(global_counts_isolated: bool) 
         2,
         KernelVirtualReleaseError::Mapping(MmError::BadState("injected retire removal failure")),
         KernelVirtualAllocationState::Quarantined,
-        isolation,
+        baseline_bytes,
         "final retire removal failure",
     );
 
-    verify_fault_does_not_affect_unrelated_candidate(isolation);
-    verify_same_va_new_id_rejects_stale_candidate_and_preserves_bad_address(isolation);
-    verify_partial_mapping_install_failure_is_cleanable(isolation);
+    verify_fault_does_not_affect_unrelated_candidate(baseline_bytes);
+    verify_same_va_new_id_rejects_stale_candidate_and_preserves_bad_address(baseline_bytes);
+    verify_partial_mapping_install_failure_is_cleanable(baseline_bytes);
+    verify_partial_install_fault_targets_only_armed_allocation(baseline_bytes);
 
-    isolation.assert_delta(isolation.baseline_bytes, "kernel_alloc_paging final state");
+    assert_task_stack_bytes(baseline_bytes, "kernel_alloc_paging final state");
     info!("kernel_alloc_paging: all real kernel virtual allocation checks OK");
 }
 
 /// Entry invoked by the ArceOS `paging` kernel test batch.
 ///
 /// In the ArceOS `paging` test batch, `vmap-task-stack` is disabled and no
-/// concurrent user thread churn is active, so the environment is isolated and
+/// concurrent user thread churn is active, so the environment is exclusive and
 /// global `UsageKind::TaskStack` byte-count assertions run to completion.
 pub fn run_kernel_virtual_paging_tests() {
-    run_kernel_virtual_paging_tests_with_isolation(true);
+    run_kernel_virtual_paging_tests_exclusive();
 }

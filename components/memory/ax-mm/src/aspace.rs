@@ -1097,11 +1097,6 @@ impl AddrSpace {
             .overlaps(VirtAddrRange::from_start_size(start, size))
     }
 
-    #[cfg(all(feature = "fault-injection", not(doc)))]
-    pub(crate) fn test_has_pending_kernel_retire(&self) -> bool {
-        self.next_kernel_virtual_retire_after(None).is_some()
-    }
-
     pub(crate) fn next_kernel_virtual_retire_after(
         &self,
         after: Option<VirtAddr>,
