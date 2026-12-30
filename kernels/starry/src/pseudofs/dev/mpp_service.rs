@@ -234,7 +234,8 @@ fn run_decode(
     // Resolve each unique fd once. The dma-buf file caches a persistent mapping
     // per backing, while the batch owns this command's temporary access leases.
     let mut command = state.session.clone();
-    let mut fd_mappings = alloc::vec::Vec::new();
+    let mut fd_mappings: alloc::vec::Vec<(u32, DmaMapping, usize, DmaDirection)> =
+        alloc::vec::Vec::new();
     fd_mappings
         .try_reserve_exact(registers::ADDR_REG_INDICES.len())
         .map_err(|_| VfsError::NoMemory)?;

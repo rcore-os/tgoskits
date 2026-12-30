@@ -949,6 +949,22 @@ struct DrmPrimeHande {
     fd: i32,
 }
 
+/// Resolves a request `(offset, len)` relative to an object token offset.
+///
+/// A zero length selects all remaining bytes from the resolved start to `size`.
+/// Returns `None` on overflow or when the resulting interval exceeds `size`.
+fn object_range(size: usize, relative: usize, offset: u64, len: u64) -> Option<ByteRange> {
+    let offset = usize::try_from(offset).ok()?;
+    let start = relative.checked_add(offset)?;
+    let remaining = size.checked_sub(start)?;
+    let len = if len == 0 {
+        remaining
+    } else {
+        usize::try_from(len).ok()?
+    };
+    ByteRange::new(start, len, size).ok()
+}
+
 #[cfg(all(test, not(axtest)))]
 mod tests {
 
