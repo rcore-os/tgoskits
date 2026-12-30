@@ -193,7 +193,15 @@ pub fn dma() -> Result<dma_api::DeviceDma, Error> {
 
 /// Program a resolved MPP register array, run the decode, and copy the register
 /// file back into `readback`. `timeout_ns` bounds the polled wait.
-pub fn run_raw(
+///
+/// # Safety
+///
+/// All required DMA address slots in `regs` must be resolved against `dma` to
+/// valid, mapped device ranges with matching permissions and full derived byte
+/// coverage. The caller must retain the corresponding access batch and backing
+/// storage until this call returns a terminal outcome or [`confirm_stop`]
+/// succeeds.
+pub unsafe fn run_raw(
     dma: &dma_api::DeviceDma,
     regs: &[u32; registers::REG_COUNT],
     readback: &mut [u32; registers::REG_COUNT],
@@ -207,7 +215,9 @@ pub fn run_raw(
         return Err(Error::NotFound);
     }
     let mut clock = axklib::time::monotonic_nanos;
-    let outcome = dev.core().run_raw(regs, readback, &mut clock, timeout_ns);
+    // SAFETY: caller guarantees `regs` carries fully resolved, leased ranges
+    // scoped to `dma` and retained through completion or confirmed stop.
+    let outcome = unsafe { dev.core().run_raw(regs, readback, &mut clock, timeout_ns) };
     match outcome {
         Ok(status) if status.is_success() => Ok(()),
         Err(JpuError::ResetTimeout) => Err(Error::StopUnconfirmed),

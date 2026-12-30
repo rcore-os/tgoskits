@@ -264,50 +264,15 @@ fn run_decode(
         fd_mappings.push((fd, mapping, file.size(), direction));
     }
 
-    let mut requests = alloc::vec::Vec::new();
-    requests
-        .try_reserve_exact(registers::ADDR_REG_INDICES.len())
-        .map_err(|_| VfsError::NoMemory)?;
-    for (_, mapping, _, direction) in &fd_mappings {
-        requests.push((mapping, *direction));
-    }
-
-    let prepared = if requests.is_empty() {
-        None
-    } else {
-        Some(running.pool.prepare_batch(&requests).map_err(map_access_error)?)
-    };
-    drop(requests);
-    command
-        .resolve_addresses(|fd| {
-            let (index, (_, _, size, _)) = fd_mappings
-                .iter()
-                .enumerate()
-                .find(|(_, (known, ..))| *known == fd)?;
-            let [segment] = prepared.as_ref()?.segments(index).ok()? else {
-                return None;
-            };
-            if segment.len.get() != *size {
-                return None;
-            }
-            let address = u32::try_from(segment.addr.as_u64()).ok()?;
-            Some(ResolvedDmaBuf {
-                address,
-                size: *size,
-            })
-        })
-        .map_err(|error| {
-            log::debug!("mpp: JPEG submission rejected: {error}");
-            VfsError::InvalidInput
+    let (result, readback) =
+        submit_resolved_decode(running, &mut command, &fd_mappings, |dma, regs, readback| {
+            // SAFETY: `submit_resolved_decode` strictly resolved all five
+            // required DMA address slots from the active `engine.pending`
+            // batch scoped to `dma`, with full allocation length and matching
+            // access directions, and retains the batch until terminal return
+            // or `confirm_stop` succeeds.
+            unsafe { jpeg::run_raw(dma, regs, readback, DECODE_TIMEOUT_NS) }
         })?;
-    running.pending = prepared.map(|prepared| prepared.publish());
-    let mut readback = [0u32; registers::REG_COUNT];
-    let result = jpeg::run_raw(
-        &running.dma,
-        command.regs(),
-        &mut readback,
-        DECODE_TIMEOUT_NS,
-    );
     if matches!(result, Err(jpeg::Error::StopUnconfirmed)) {
         let stopped = confirm_stop_after_timeout(running);
         if stopped {
@@ -315,7 +280,7 @@ fn run_decode(
                 log::error!("mpp: JPEG access retirement failed after confirmed stop: {error:?}");
             }
         } else {
-            running.pool.quarantine();
+            running.pool.quarantine_backings();
             running.quarantined = true;
             log::error!(
                 "mpp: JPEG device quarantined after stop confirmation failed; any published DMA \
@@ -365,6 +330,67 @@ fn confirm_stop_after_timeout(engine: &DeviceEngine) -> bool {
     false
 }
 
+fn submit_resolved_decode<F>(
+    engine: &mut DeviceEngine,
+    command: &mut mpp::MppSession,
+    fd_mappings: &[(u32, DmaMapping, usize, DmaDirection)],
+    submit: F,
+) -> VfsResult<(Result<(), jpeg::Error>, [u32; registers::REG_COUNT])>
+where
+    F: FnOnce(
+        &dma_api::DeviceDma,
+        &[u32; registers::REG_COUNT],
+        &mut [u32; registers::REG_COUNT],
+    ) -> Result<(), jpeg::Error>,
+{
+    if fd_mappings.is_empty() {
+        return Err(VfsError::InvalidInput);
+    }
+    let mut requests = alloc::vec::Vec::new();
+    requests
+        .try_reserve_exact(fd_mappings.len())
+        .map_err(|_| VfsError::NoMemory)?;
+    for (_, mapping, _, direction) in fd_mappings {
+        requests.push((mapping, *direction));
+    }
+    let prepared = engine
+        .pool
+        .prepare_batch(&requests)
+        .map_err(map_access_error)?;
+    drop(requests);
+    command
+        .resolve_addresses_strict(|fd| {
+            let (index, (_, _, size, _)) = fd_mappings
+                .iter()
+                .enumerate()
+                .find(|(_, (known, ..))| *known == fd)?;
+            let [segment] = prepared.segments(index).ok()? else {
+                return None;
+            };
+            if segment.len.get() != *size {
+                return None;
+            }
+            let address = u32::try_from(segment.addr.as_u64()).ok()?;
+            Some(ResolvedDmaBuf {
+                address,
+                size: *size,
+            })
+        })
+        .map_err(|error| {
+            log::debug!("mpp: JPEG submission rejected: {error}");
+            VfsError::InvalidInput
+        })?;
+    engine.pending = Some(prepared.publish());
+    if engine.pending.is_none() {
+        engine.pool.quarantine_backings();
+        engine.quarantined = true;
+        return Err(VfsError::Io);
+    }
+    let mut readback = [0u32; registers::REG_COUNT];
+    let result = submit(&engine.dma, command.regs(), &mut readback);
+    Ok((result, readback))
+}
+
 fn retire_pending(engine: &mut DeviceEngine) -> VfsResult<()> {
     let Some(batch) = engine.pending.take() else {
         return Ok(());
@@ -373,10 +399,90 @@ fn retire_pending(engine: &mut DeviceEngine) -> VfsResult<()> {
     // result or confirmed recovery reset, or before hardware submission. The
     // timeout path calls this only after confirm_stop returns successfully.
     if let Err(error) = unsafe { engine.pool.retire_batch_after_stop(batch) } {
-        engine.pool.quarantine();
+        engine.pool.quarantine_backings();
         engine.quarantined = true;
         log::error!("mpp: JPEG DMA batch retirement failed: {error}");
         return Err(map_access_error(error));
     }
     Ok(())
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use core::num::{NonZeroU64, NonZeroUsize};
+
+    use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaOp};
+
+    use super::*;
+
+    struct DummyOp;
+    impl DmaOp for DummyOp {
+        fn page_size(&self) -> usize {
+            4096
+        }
+        fn domain_id(&self) -> DmaDomainId {
+            DmaDomainId::Translated(NonZeroU64::new(1).unwrap())
+        }
+        unsafe fn alloc_contiguous(
+            &self,
+            _: DmaConstraints,
+            _: core::alloc::Layout,
+        ) -> Option<dma_api::DmaAllocHandle> {
+            None
+        }
+        unsafe fn dealloc_contiguous(&self, _: dma_api::DmaAllocHandle) {}
+        unsafe fn alloc_coherent(
+            &self,
+            _: DmaConstraints,
+            _: core::alloc::Layout,
+        ) -> Option<dma_api::DmaAllocHandle> {
+            None
+        }
+        unsafe fn dealloc_coherent(
+            &self,
+            _: dma_api::DmaAllocHandle,
+        ) -> Result<(), dma_api::DmaError> {
+            Err(dma_api::DmaError::CoherentReleaseFailed)
+        }
+        unsafe fn map_streaming(
+            &self,
+            _: DmaConstraints,
+            _: core::ptr::NonNull<u8>,
+            _: NonZeroUsize,
+            _: DmaDirection,
+        ) -> Result<dma_api::DmaMapHandle, dma_api::DmaError> {
+            Err(dma_api::DmaError::MappingFailed)
+        }
+        unsafe fn unmap_streaming(&self, _: dma_api::DmaMapHandle) {}
+        fn flush(&self, _: core::ptr::NonNull<u8>, _: usize) {}
+        fn invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
+        fn flush_invalidate(&self, _: core::ptr::NonNull<u8>, _: usize) {}
+    }
+
+    #[test]
+    fn empty_address_submission_never_invokes_hardware() {
+        let info = DmaDeviceInfo::new(
+            DmaDomainId::Translated(NonZeroU64::new(1).unwrap()),
+            DmaCoherency::Coherent,
+            DmaConstraints::new(u32::MAX as u64),
+        );
+        let dma = DeviceDma::new_shared(info, Arc::new(DummyOp)).unwrap();
+        let pool = DmaAccessPool::new(dma.clone(), NonZeroUsize::new(5).unwrap()).unwrap();
+        let mut engine = DeviceEngine {
+            dma,
+            pool,
+            pending: None,
+            quarantined: false,
+        };
+        let mut command = mpp::MppSession::new();
+        command.set_reg_write(&[0u32; registers::REG_COUNT]);
+        let mut called = false;
+        let outcome = submit_resolved_decode(&mut engine, &mut command, &[], |_, _, _| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(outcome, Err(VfsError::InvalidInput));
+        assert!(!called);
+        assert!(engine.pending.is_none());
+    }
 }

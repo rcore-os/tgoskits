@@ -128,6 +128,12 @@ pub enum MppError {
     /// The register geometry selects an output layout not supported by this node.
     #[error("MPP JPEG output geometry is unsupported")]
     UnsupportedGeometry,
+    /// A required DMA address register slot was zero when strict submission ran.
+    #[error("MPP JPEG address register slot {0} is missing")]
+    MissingAddressSlot(
+        /// Register index from `ADDR_REG_INDICES` that carried fd 0.
+        usize,
+    ),
 }
 
 /// Device address and allocation size of an imported contiguous dma-buf.
@@ -223,7 +229,30 @@ impl MppSession {
     /// programming the device, this method checks the offset, the DMA length
     /// derived from the register geometry, the 32-bit address addition, and the
     /// alignment required by each address register.
-    pub fn resolve_addresses<F>(&mut self, mut resolve_fd: F) -> Result<(), MppError>
+    /// Strictly resolves every required DMA address slot (quant, Huffman min,
+    /// Huffman val, stream, and output). Any zero slot fails with
+    /// [`MppError::MissingAddressSlot`] without mutating `self.regs`.
+    pub fn resolve_addresses_strict<F>(&mut self, resolve_fd: F) -> Result<(), MppError>
+    where
+        F: FnMut(u32) -> Option<ResolvedDmaBuf>,
+    {
+        self.resolve_addresses_inner(resolve_fd, true)
+    }
+
+    /// Lenient resolver kept for partial geometry unit tests; production
+    /// submission paths must call [`Self::resolve_addresses_strict`].
+    pub fn resolve_addresses<F>(&mut self, resolve_fd: F) -> Result<(), MppError>
+    where
+        F: FnMut(u32) -> Option<ResolvedDmaBuf>,
+    {
+        self.resolve_addresses_inner(resolve_fd, false)
+    }
+
+    fn resolve_addresses_inner<F>(
+        &mut self,
+        mut resolve_fd: F,
+        require_all: bool,
+    ) -> Result<(), MppError>
     where
         F: FnMut(u32) -> Option<ResolvedDmaBuf>,
     {
@@ -234,7 +263,10 @@ impl MppSession {
         for &idx in ADDR_REG_INDICES {
             let fd = self.regs[idx];
             if fd == 0 {
-                continue; // unused address slot
+                if require_all {
+                    return Err(MppError::MissingAddressSlot(idx));
+                }
+                continue; // unused address slot in lenient geometry tests
             }
             let buffer = resolve_fd(fd).ok_or(MppError::UnresolvedFd(fd))?;
             let offset = self.offset_for(idx as u32);
@@ -760,6 +792,42 @@ mod tests {
             }),
             Err(MppError::NoRegisters)
         );
+    }
+
+    #[test]
+    fn strict_resolve_rejects_empty_and_single_missing_slot() {
+        let mut empty = MppSession::new();
+        let regs = [0u32; REG_COUNT];
+        empty.set_reg_write(&regs);
+        let err = empty.resolve_addresses_strict(|_| unreachable!("zero fd must not resolve"));
+        assert_eq!(err, Err(MppError::MissingAddressSlot(ADDR_REG_INDICES[0])));
+
+        for &missing in ADDR_REG_INDICES {
+            let mut session = MppSession::new();
+            let mut words = [0u32; REG_COUNT];
+            words[registers::REG_PIC_SIZE] = 15 | (15 << 16);
+            words[registers::REG_HOR_VIRSTRIDE] = 1 | (1 << 16);
+            words[registers::REG_Y_VIRSTRIDE] = 16;
+            words[registers::REG_TABLE_LEN] = 64 | (64 << 10) | (64 << 20);
+            words[registers::REG_STRM_LEN] = 64;
+            for (slot, &idx) in ADDR_REG_INDICES.iter().enumerate() {
+                if idx != missing {
+                    words[idx] = (slot as u32) + 1;
+                }
+            }
+            session.set_reg_write(&words);
+            let before = *session.regs();
+            let mut resolved_any = false;
+            let err = session.resolve_addresses_strict(|fd| {
+                resolved_any = true;
+                Some(ResolvedDmaBuf {
+                    address: 0x1000_0000 + fd * 0x1000,
+                    size: 0x1000,
+                })
+            });
+            assert_eq!(err, Err(MppError::MissingAddressSlot(missing)));
+            assert_eq!(*session.regs(), before);
+        }
     }
 
     #[test]

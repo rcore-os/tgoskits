@@ -223,7 +223,15 @@ impl<M: JpuMmio> JpuCore<M> {
     /// enable bit already in `SWREG1`): program, start, wait for done-or-error,
     /// then copy the whole register file into `readback`. On timeout, `readback`
     /// is still populated for diagnostics before the error is returned.
-    pub fn run_raw<C: FnMut() -> u64>(
+    ///
+    /// # Safety
+    ///
+    /// Every DMA address register in `regs` must name a valid, mapped buffer
+    /// belonging to this decoder's DMA binding, covering the full register-
+    /// derived byte range with matching access permissions. The caller must
+    /// keep every backing pinned and leased until this method returns a
+    /// terminal status or a subsequent reset confirms stop.
+    pub unsafe fn run_raw<C: FnMut() -> u64>(
         &mut self,
         regs: &[u32; registers::REG_COUNT],
         readback: &mut [u32; registers::REG_COUNT],
@@ -512,9 +520,8 @@ mod tests {
         regs[REG_QTBL_BASE] = 0x1000_0000;
         regs[REG_INT] = INT_DEC_E;
         let mut readback = [0u32; REG_COUNT];
-        let st = core
-            .run_raw(&regs, &mut readback, &mut clock, 1000)
-            .unwrap();
+        // SAFETY: `FakeMmio` performs no real DMA.
+        let st = unsafe { core.run_raw(&regs, &mut readback, &mut clock, 1000) }.unwrap();
         assert!(st.is_success());
         assert_eq!(readback[REG_PIC_SIZE], 0x002f_003f);
         assert_eq!(readback[REG_QTBL_BASE], 0x1000_0000);
@@ -527,9 +534,9 @@ mod tests {
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
-        let st = core
-            .run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 1000)
-            .unwrap();
+        // SAFETY: `FakeMmio` performs no real DMA.
+        let st =
+            unsafe { core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 1000) }.unwrap();
         assert_eq!(st.error(), Some(DecodeError::StreamError));
         assert_eq!(readback[REG_INT], INT_ERROR_STA);
     }
@@ -540,8 +547,9 @@ mod tests {
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
+        // SAFETY: `FakeMmio` performs no real DMA.
         assert_eq!(
-            core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5),
+            unsafe { core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5) },
             Err(JpuError::DecodeTimeout)
         );
     }
@@ -554,8 +562,9 @@ mod tests {
         let mut core = JpuCore::new(fake);
         let mut clock = ticking_clock();
         let mut readback = [0u32; REG_COUNT];
+        // SAFETY: `FakeMmio` performs no real DMA.
         assert_eq!(
-            core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5),
+            unsafe { core.run_raw(&[0u32; REG_COUNT], &mut readback, &mut clock, 5) },
             Err(JpuError::ResetTimeout)
         );
         assert_eq!(core.mmio.reg(REG_INT), INT_SOFTRESET);
