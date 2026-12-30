@@ -5,7 +5,7 @@ sidebar_label: "设备直接访存"
 
 # 设备直接访存接口设计
 
-共享页的设备绑定与作业访问是不同生命周期。参见[共享 DMA 的所有权与迁移](../../../design/shared-dma.md)。
+共享页的设备绑定与作业访问是不同生命周期。完整契约见 [共享 DMA 的所有权与迁移](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/shared-dma.md)。
 
 本文面向第一次接触设备直接访存的读者。这里的“设备直接访存”是指：网卡、硬盘控制器、图形处理器等设备，不经过处理器逐字节搬运，直接读写内存。代码中沿用通用缩写 `DMA`。
 
