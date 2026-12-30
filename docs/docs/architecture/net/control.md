@@ -23,6 +23,14 @@ sidebar_label: "控制面"
 
 `routes` 返回网络前缀形式的路由表，`lookup_route` 按目的地址和可选的出口查询单条结果。Starry 的 `RTM_GETROUTE` 区分这两种请求，单条查询返回选定的出口、首选源地址和可选网关。当前只处理单表单播路由，查询中接受 UID，不按 UID 选择策略表。诊断 IPv4 邻居可另查 `arp_entries`。
 
+### 1.3 链路删除与请求确认
+
+Starry 按 Linux v7.4 的 [rtnl_dellink](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/rtnetlink.c#L3695-L3746) 选择接口。`RTM_DELLINK` 优先使用正的接口编号，其次使用 `IFLA_IFNAME`。缺少选择条件返回 `EINVAL`，找不到接口返回 `ENODEV`。当前支持删除本网络命名空间里的 TUN 和 TAP，未开放物理网卡、设备组或跨命名空间删除。
+
+工作线程先注销旧设备并唤醒原队列的读取者，再允许新设备使用同一名称。与 [tun_ring_recv](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/tun.c#L2319-L2354) 一致，已经进入等待的读取返回 `EFAULT`，删除后重新发起的读取返回 `EBADFD`。原文件可以重新挂接，早先的读取不会转到新队列。
+
+一次 Netlink 发送可以包含多条请求。Starry 按 [netlink_rcv_skb 与 netlink_ack](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/netlink/af_netlink.c#L2512-L2600) 逐条处理，以四字节对齐进入下一条。只有请求交给协议处理器。要求确认时，成功确认仅带原消息头。出错时默认附带原请求，开启 `NETLINK_CAP_ACK` 后也只带消息头。两种只带头部的确认都设置 `NLM_F_CAPPED`，保留头部记载的原始长度。
+
 ## 2. 独立运行的主机
 
 `ax_net::route` 和 `ax_net::neighbor` 不依赖内核调度器。裸机和内核运行时可以用相同的路由表与邻居状态机。

@@ -46,7 +46,10 @@ sidebar_label: "测试与限制"
 | `host-network/src/splice.c` | 空管道非阻塞错误、UDP 跨页追加与剩余长度，改写管道后 TCP 和 UDP 对端仍收到旧数据 | 字节内容不能证明页引用身份。后者由 `pipe.rs` 中的 `splice_shares_only_the_accepted_prefix_and_keeps_it_immutable` 检查 |
 | `host-network/src/snmp.c` | 对比两片重组前后计数，关闭 UDP 端口后核对 ICMP 和 `NoPorts` 的增量 | 正常收包时 `MemErrors` 不变。分配失败由 `ax-net/src/snmp.rs` 中的测试构造 |
 | `link-control/src/main.c` 的 `tun_lifecycle` | 持久化后零活动队列，双队列独立收发、重复切换报错、关闭后剩余队列接管，查询最大和活动通道数 | 使用两条实际队列，未创建 256 个文件 |
+| `tun_shared_open`、`tun_delete_lifecycle` 和 `tun_waiting_reader` | 父子共用一个打开文件，只有一次挂接成功，另一次返回 `EEXIST`。删除接口时唤醒已阻塞的 `readv`，检查旧文件错误、重新挂接与同名设备身份 | 管道保证双方准备完毕，不保证两次系统调用在内核中重叠。阻塞读取通过 `/proc/<pid>/stat` 确认等待状态 |
+| `link-control/src/route.c` 的 `acknowledgements` | 一次发送三条对齐的消息，检查跳过非请求、成功确认和错误回显，再切换 `NETLINK_CAP_ACK` 检查原始长度和实际返回字节数 | 只检查路由套接字，不覆盖扩展诊断属性 |
 | `uring-network/src/main.c` 的 `registered_ring` 和 `remap_group` | 父进程在子进程保留映射时写入描述符，再替换原地址。另查内核分配环注销后旧映射与新环相互独立 | 未注入大页分裂或文件截断 |
+| `empty_recvmsg` 和 `overflow_shot` | 分别检查零长度数据报与流 EOF 的缓冲区编号、消息头长度和结束标志。完成队列已满时，成功的接收或接受连接仍需交付一次结果，且清除 `MORE` | 检查积压结果的可见顺序，未注入溢出记录分配失败 |
 | `uring-network/src/main.c` 的 `fixed_cancel`、`clock_timeouts` 和 `waitall_rights` | 关闭原描述符后按固定槽取消、空槽错误、绝对实时时钟、三次重复超时的标志、控制消息短读 | 不修改系统墙钟，未验证运行中校时 |
 
 `timeouts` 按 [Linux 7.4 的超时移除和更新逻辑](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/io_uring/timeout.c#L526-L602) 区分两个标志。`IORING_TIMEOUT_UPDATE` 选择更新操作，`IORING_LINK_TIMEOUT_UPDATE` 指定关联超时。只传后者时仍从普通超时中查找待移除项。测试还检查更新时指定新时钟会返回 `EINVAL`。完成队列溢出时，读就绪可能先于完成项进入共享环。此时用例要求溢出标志已经设置，再使用 `IORING_ENTER_GETEVENTS` 交付积压的完成项。
@@ -75,8 +78,8 @@ sidebar_label: "测试与限制"
 | `shutdown-unconnected`、`riscv64-regression-test-unix-stream-eof` | `host-network` 检查未连接关闭、错误参数和本地流的尾数据与 EOF。特定架构仍需在该架构启动验证 |
 | `udp`、`udp-connected-peer-filter`、`ip-mtu-discover-udp-flush` | `host-network` 检查来源过滤、空数据报、MTU 策略和发完即关，`linux-udp-splice` 另查拼接与校验 |
 | `test-unix-scm-credentials`、`test-unix-scm-rights` | `host-network` 和 `link-control` 检查本地凭据及跨网络空间传递套接字 |
-| `tun-tap-abi` | `link-control` 检查模板命名、重复描述符、持久化重连、多队列切换、通道查询、MTU 和三层收发，另用 TAP 收发二层帧。并发附加竞争和全部权限组合尚未逐项复现 |
-| `netlink-getaddr`、`netlink-getlink`、`netlink-ack-padding` | `link-control` 检查多段枚举、对齐、原请求长度、设备和地址变更 |
+| `tun-tap-abi` | `link-control` 检查模板命名、共享描述符挂接、持久化重连、删除、多队列切换、通道查询、MTU、三层收发和 TAP 二层帧。进入新用户命名空间后，操作原网络空间的未挂接文件返回 `EPERM` |
+| `netlink-getaddr`、`netlink-getlink`、`netlink-ack-padding` | `link-control` 检查多段枚举、批量请求对齐、成功和失败的确认长度、`NETLINK_CAP_ACK`、设备和地址变更 |
 | `bugfix-recvmmsg-netlink-packet` | `link-control` 检查坏向量、跨页复制、批次次序、非阻塞及首条等待 |
 | `c-regression-test-netlink-genl`、`c-regression-test-netlink-rtnetlink`、`c-regression-test-netlink-uevent` | `link-control` 检查控制族枚举、端口与订阅、凭据、路由操作、网络空间归属和跨 unshare 的 proc 文件引用 |
 | `c-regression-test-icmp-ping-socket`、`packet-arping`、`proc-net-arp` | `link-control` 检查 Ping 数据报、ARP 对端地址、报文及邻居表的出现与清理 |

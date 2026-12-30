@@ -19,6 +19,8 @@ sidebar_label: "多设备实现"
 
 网卡、VSOCK、块设备和 GPU 使用同一个队列实现。它接收每台设备的 `DeviceDma`，并把可在中断中访问的几个状态字与轮询线程独占的描述符表分开。[virtio-drivers 0.13 的 Hal](https://docs.rs/virtio-drivers/0.13.0/virtio_drivers/trait.Hal.html) 通过静态方法分配队列内存，无法直接传入这个设备对象。[rust-vmm 的 virtio-queue](https://github.com/rust-vmm/vm-virtio/blob/main/virtio-queue/README.md) 用于设备模拟端。
 
+网卡与 VSOCK 通过 `negotiate_split` 复位并协商特性。开机探测发生在可睡眠调度之前，平台在读到非零状态后忙等 1 毫秒才再次读寄存器。这里的间隔只控制读取频率，读到零才允许写入特性。发现设备失效立即停止提交。停机时先同步中断，再请求复位并确认状态归零。以上流程不改变块设备的复位策略。
+
 现代设备同时提供 `VIRTIO_NET_F_MQ` 与 `VIRTIO_NET_F_CTRL_VQ` 时，驱动读取 `max_virtqueue_pairs`，在设备上限和 CPU 数量中取较小值。第 `i` 对的收发队列编号分别是 `2i` 和 `2i + 1`。控制队列编号固定为设备上限的两倍。只协商一对时无需发送切换命令，传统 MMIO 也走单队列路径。
 
 启动时只提交一次 [VirtIO 1.3 队列对设置命令](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)。驱动保留命令、响应缓冲区和描述符，未完成时返回 `Pending`，执行者让出 CPU。收到长度为一字节且值为零的应答后才开放数据面。设备拒绝、错误长度或设备故障使启动失败。参考 Linux v7.4 [控制队列的提交与完成](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/virtio_net.c#L3607-L3660)。
