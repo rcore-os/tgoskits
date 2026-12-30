@@ -44,7 +44,7 @@ pub const CVI_VC_VDEC_GET_FRAME: u32 = vdec_ioctl(58);
 /// Releases the pending frame identified by a user-supplied [`VideoFrameInfo`].
 pub const CVI_VC_VDEC_RELEASE_FRAME: u32 = vdec_ioctl(59);
 
-/// StarryOS extension selecting the JPEG hardware scaler.
+/// Starry extension selecting the JPEG hardware scaler.
 ///
 /// Sophgo's high-level VDEC path always programs scale mode zero. Number
 /// `0x80` is outside the vendor command range (currently 0 through 80), so the

@@ -4,6 +4,16 @@ group = "Workspace"
 
 # Shared bootloader routes are not owned by any one OS.
 
+# These cross-build and inspect archives; the host std profiles do not change
+# the architecture or features selected by their nested Cargo commands.
+[[check]]
+id = "test-someboot-artifacts"
+impact_packages = ["someboot", "arceos-helloworld"]
+name = "someboot cross-architecture boot artifacts"
+runner = "qcs"
+download_xtask_bin_artifact = true
+command = "cargo xtask test-boot-artifacts"
+
 [[check]]
 id = "test-axloader-http-smoke"
 impact_packages = ["axloader", "someboot"]

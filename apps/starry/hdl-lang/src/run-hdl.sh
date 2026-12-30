@@ -1,9 +1,9 @@
 #!/bin/sh
-# run-hdl.sh — on-target gate for the StarryOS hdl-lang carpet (#764).
+# run-hdl.sh — on-target gate for the Starry hdl-lang carpet (#764).
 #
 # Staged into the rootfs by prebuild.sh and invoked by every qemu-<arch>.toml as the
 # entire shell-check step command (`sh /usr/local/bin/run-hdl.sh`). Keeping the gate logic in a
-# staged script (not inline in the step command) is deliberate: the StarryOS app harness
+# staged script (not inline in the step command) is deliberate: the Starry app harness
 # echoes the step command text back over the serial console, and an inline
 # `echo "TEST PASSED"` would land — verbatim — in the captured stream and be matched by
 # the harness `success_regex = (?m)^TEST PASSED$` as a FALSE POSITIVE (it would "pass"

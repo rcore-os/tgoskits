@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # prebuild.sh — provision a CPython 3 scientific-computing environment (NumPy / OpenCV /
-# pyarrow / SciPy / SymPy) and stage the exact-assertion carpet suite for StarryOS.
+# pyarrow / SciPy / SymPy) and stage the exact-assertion carpet suite for Starry.
 #
 # Portable, reproducible model (mirrors the merged python-lang / python-net apps): extract the
 # base Alpine rootfs to a staging tree, point its apk repositories at the Alpine v3.23 branch,

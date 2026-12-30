@@ -19,7 +19,7 @@ int main(void)
            flags, (uintptr_t)&parent_tid);
     fflush(stdout);
 
-    /* StarryOS takes child_tid before TLS on x86_64 and LoongArch64. */
+    /* Starry takes child_tid before TLS on x86_64 and LoongArch64. */
 #if defined(__x86_64__) || defined(__loongarch64)
     long child = syscall(SYS_clone, flags, 0UL, &parent_tid, &child_tid, 0UL);
 #else

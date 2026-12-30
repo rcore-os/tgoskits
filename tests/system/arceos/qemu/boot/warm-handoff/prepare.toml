@@ -1,0 +1,4 @@
+[[arceos_builds]]
+package = "arceos-warm-target"
+config = "apps/arceos/warm_target/build.toml"
+output_elf_env = "WARM_ELF"

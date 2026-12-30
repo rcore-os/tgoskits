@@ -1,0 +1,32 @@
+[package]
+name = "axfs-ng-vfs"
+version = "0.8.1"
+edition.workspace = true
+authors = ["Mivik <mivikq@gmail.com>", "朝倉水希 <asakuramizu111@gmail.com>"]
+description = "Virtual filesystem layer for ArceOS"
+keywords = ["vfs", "filesystem", "ax-fs-ng", "arceos"]
+repository = "https://github.com/Starry-OS/axfs-ng-vfs"
+license = "Apache-2.0"
+
+[features]
+default = []
+host-test = ["ax-sync/host-test"]
+lock-api = ["ax-sync/lock-api"]
+
+[dependencies]
+ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "spin"] }
+bitflags.workspace = true
+hashbrown.workspace = true
+inherit-methods-macro.workspace = true
+smallvec = "1.15"
+slab.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ax-crate-interface.workspace = true
+ax-sync = { workspace = true, default-features = false, features = ["context", "mutex", "spin", "host-test"] }
+
+[[test]]
+name = "std"
+path = "tests/std.rs"
+required-features = ["host-test"]

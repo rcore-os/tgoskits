@@ -7,22 +7,16 @@ on:
     paths:
       - "docs/**"
       - "Cargo.toml"
+      - "boot/**/Cargo.toml"
+      - "boot/**/README*.md"
       - "components/**/Cargo.toml"
       - "components/**/README*.md"
       - "drivers/**/Cargo.toml"
       - "drivers/**/README*.md"
-      - "memory/**/Cargo.toml"
-      - "memory/**/README*.md"
-      - "virtualization/**/Cargo.toml"
-      - "virtualization/**/README*.md"
-      - "fs/**/Cargo.toml"
-      - "fs/**/README*.md"
-      - "net/**/Cargo.toml"
-      - "net/**/README*.md"
       - "platforms/**/Cargo.toml"
       - "platforms/**/README*.md"
-      - "os/**/Cargo.toml"
-      - "os/**/README*.md"
+      - "kernels/**/Cargo.toml"
+      - "kernels/**/README*.md"
       - "apps/**"
       - ".github/workflows/docs.yml"
   # Fallback for nights when the benchmark update job cannot dispatch this workflow.
@@ -90,7 +84,7 @@ jobs:
           BENCHMARK_DATE: ${{ github.event.inputs.benchmark_date || '' }}
           BENCHMARK_UPDATES: ${{ runner.temp }}/benchmark-updates
         run: |
-          python3 scripts/test/ci_perf_pages.py \
+          python3 tools/ci/ci_perf_pages.py \
             --base-url "${PAGES_BASE_URL}" \
             --output-dir docs/build \
             --updates-dir "${BENCHMARK_UPDATES}" \

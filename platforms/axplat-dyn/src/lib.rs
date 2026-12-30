@@ -7,20 +7,15 @@
 #![no_std]
 
 extern crate alloc;
-extern crate ax_driver as _;
-extern crate somehal;
+extern crate axplat_arch as _;
 
-#[macro_use]
-extern crate ax_plat;
-#[allow(unused_imports)]
 #[macro_use]
 extern crate log;
 
 mod boot;
 mod console;
 mod cpu;
-/// Device probing and discovery for the dynamic platform.
-pub mod drivers;
+mod drivers;
 mod generic_timer;
 mod init;
 mod irq;
@@ -28,55 +23,60 @@ mod mem;
 mod platform;
 mod power;
 
-pub use boot::{
-    Initramfs, InitramfsRange, InitramfsReclaim, boot_entropy, boot_stack_bounds, bootargs,
-    initramfs_range, take_initramfs_range,
-};
-pub use generic_timer::try_init_epoch_offset;
-pub use someboot::kexec::complete_boot_takeover as complete_kexec_boot_takeover;
+/// Binds the primary CPU callback. When this platform enables SMP, the same
+/// Rust module must also declare its `#[axplat_dyn::secondary_cpu]` callback.
+pub use ax_plat::__private::primary_cpu;
+/// Binds the secondary CPU callback in the primary callback's Rust module.
+/// Without platform SMP, the entire annotated function is discarded.
+pub use ax_plat::__private::secondary_cpu;
+pub use boot::BootResources;
+pub use console::Console;
+pub use cpu::CpuTopology;
+pub use generic_timer::Timer;
+pub use init::Initialization;
+pub use irq::InterruptController;
+pub use mem::Memory;
+pub use platform::BoardInfo;
+pub use power::Power;
+
 #[doc(hidden)]
-pub use somehal::console::deferred_boot_console_failure;
-pub use somehal::{
-    ExecutionSnapshot, HandoffError, PhysicalRange, boot_resources, initial_wb_root_retired,
-};
+pub mod __entry {
+    #[cfg(feature = "smp")]
+    pub use {crate::boot::start_secondary, somehal::smp::PerCpuMeta};
 
-/// Returns the framework IRQ number used for inter-processor interrupts.
-pub fn ipi_irq() -> ax_plat::irq::IrqId {
-    somehal::irq::ipi_irq()
+    pub use crate::boot::start_primary;
 }
 
-/// Reports whether the selected platform backend executes data-cache
-/// maintenance for [`somehal::cache::dcache_range`] requests instead of
-/// completing them with a barrier alone.
-///
-/// AArch64 reports `true`: `someboot` forwards the virtual range to the
-/// architecture data-cache instructions that reach the point of coherency.
-/// RISC-V reports `true` only when this crate enables `thead-mae`, which selects
-/// the T-Head physical-address cache instructions implemented by `someboot` and
-/// `ax-cpu`. Every other backend currently completes the request with a fence
-/// and reports `false`, including CPUs that implement cache instructions this
-/// backend never issues on the caller's behalf.
-///
-/// The answer covers the maintenance backend only. It does not prove that a
-/// device attached to the range is cache-incoherent, that the caller's address
-/// is reachable by the issued instruction, that the caller owns every
-/// intersected cache line, or that a virtual range maps to physically
-/// contiguous memory; callers remain responsible for those transfer
-/// preconditions.
-pub fn has_dma_cache_maintenance() -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        true
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        cfg!(feature = "thead-mae")
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
-    {
-        false
-    }
+#[doc(hidden)]
+pub mod __private {
+    pub use ax_plat as platform;
 }
 
-/// Reports host archive pages transferred to the general allocator.
-pub use somehal::reclaimed_initramfs;
+/// Declares a local machine using all nine built-in dynamic board providers.
+///
+/// Images with a custom provider should write their own `#[platform::export]`
+/// implementation instead. Either selection is used once per final image.
+#[macro_export]
+macro_rules! default_platform {
+    ($machine:ident $(,)?) => {
+        struct $machine;
+
+        use $crate as __axplat_dyn_providers;
+        use $crate::__private::platform as __axplat_dyn_platform;
+
+        #[__axplat_dyn_platform::export]
+        impl __axplat_dyn_platform::Platform for $machine {
+            type Boot = __axplat_dyn_providers::BootResources;
+            type Memory = __axplat_dyn_providers::Memory;
+            type Console = __axplat_dyn_providers::Console;
+            type Timer = __axplat_dyn_providers::Timer;
+            type Interrupts = __axplat_dyn_providers::InterruptController;
+            type Power = __axplat_dyn_providers::Power;
+            type CpuTopology = __axplat_dyn_providers::CpuTopology;
+            type Initialization = __axplat_dyn_providers::Initialization;
+            type Info = __axplat_dyn_providers::BoardInfo;
+        }
+    };
+}
+
+pub use somehal::boot_resources;

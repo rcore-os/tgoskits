@@ -1,0 +1,136 @@
+cmdline = "axvisor.vm_prepare=1,2,3,4"
+
+args = [
+  "-nographic",
+  "-cpu", "cortex-a72",
+  "-machine", "virt,virtualization=on,gic-version=3",
+  # Five guest vCPUs share two host pCPUs; VM1's two vCPUs both use pCPU0.
+  "-smp", "2",
+  "-m", "4g",
+]
+fail_regex = [
+  "Failed to initialize guest VM",
+  "VM1_VIRTIO_NET_FAIL",
+  "VM2_VIRTIO_NET_FAIL",
+  "VM3_VIRTIO_NET_FAIL",
+  "VM4_VIRTIO_NET_FAIL",
+  "(?i)panic",
+]
+timeout = 360
+to_bin = true
+uefi = false
+
+# Start each predecessor only after the successor is actually listening.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 4"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 4"
+success_regex = ["VM4_VIRTIO_NET_READY roles=server "]
+
+[[shell_check_steps]]
+shell_prefix = "VM4_VIRTIO_NET_LISTEN"
+shell_cmd = "\u0018h"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 3"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 3"
+success_regex = ["VM3_VIRTIO_NET_READY"]
+
+[[shell_check_steps]]
+success_regex = ["VM3_VIRTIO_NET_LISTEN"]
+
+[[shell_check_steps]]
+success_regex = ["VM3_VIRTIO_NET_PASS role=client heartbeats=3 "]
+
+[[shell_check_steps]]
+shell_prefix = "VM3_VIRTIO_NET_CONTINUE after=3"
+shell_cmd = "\u0018h"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 2"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 2"
+success_regex = ["VM2_VIRTIO_NET_READY"]
+
+[[shell_check_steps]]
+success_regex = ["VM2_VIRTIO_NET_LISTEN"]
+
+[[shell_check_steps]]
+success_regex = ["VM2_VIRTIO_NET_PASS role=client heartbeats=3 "]
+
+[[shell_check_steps]]
+shell_prefix = "VM2_VIRTIO_NET_CONTINUE after=3"
+shell_cmd = "\u0018h"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 1"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ["VM1_VIRTIO_NET_READY.*cpus=2 "]
+
+[[shell_check_steps]]
+success_regex = ["VM1_VIRTIO_NET_PASS role=client heartbeats=3 "]
+
+[[shell_check_steps]]
+shell_prefix = "VM1_VIRTIO_NET_DONE role=client heartbeats=3 "
+shell_cmd = "\u0018h"
+
+# Reattach VM2 before explicitly releasing fresh acknowledgements for rounds 4..10.
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 2"
+
+[[shell_check_steps]]
+shell_prefix = "VM2_VIRTIO_NET_HB_RX session=1 count=3 seq=3 "
+shell_cmd = "continue"
+success_regex = ["VM2_VIRTIO_NET_PASS role=client heartbeats=10 sessions=1\\s"]
+
+[[shell_check_steps]]
+success_regex = ["VM2_VIRTIO_NET_STATUS role=client session=1 heartbeats=10 "]
+
+[[shell_check_steps]]
+shell_prefix = "VM2_VIRTIO_NET_DONE role=client heartbeats=10 "
+shell_cmd = "\u0018h"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 3"
+
+[[shell_check_steps]]
+shell_prefix = "VM3_VIRTIO_NET_HB_RX session=1 count=10 seq=10 "
+shell_cmd = "continue"
+success_regex = ["VM3_VIRTIO_NET_PASS role=client heartbeats=10 sessions=1\\s"]
+
+[[shell_check_steps]]
+success_regex = ["VM3_VIRTIO_NET_STATUS role=client session=1 heartbeats=10 "]
+
+[[shell_check_steps]]
+shell_prefix = "VM3_VIRTIO_NET_DONE role=client heartbeats=10 "
+shell_cmd = "\u0018h"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 4"
+success_regex = ["VM4_VIRTIO_NET_HB_RX.*count=(?:[5-9]|[1-9][0-9]+)"]
+
+[[shell_check_steps]]
+success_regex = ["VM4_VIRTIO_NET_PASS role=server heartbeats=10\\s"]
+
+[[shell_check_steps]]
+success_regex = ["VM4_VIRTIO_NET_STATUS role=server session=1 heartbeats=10 "]
+
+[axbuild]
+id = "qemu/aarch64/virtio-net-peer-vcpus"

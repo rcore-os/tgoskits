@@ -1,6 +1,6 @@
 # Starry Mosquitto App
 
-This case runs Mosquitto MQTT broker inside StarryOS through the app runner.
+This case runs Mosquitto MQTT broker inside Starry through the app runner.
 
 ## Mosquitto功能介绍
 

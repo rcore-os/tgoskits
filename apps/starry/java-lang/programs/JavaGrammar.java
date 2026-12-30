@@ -1,4 +1,4 @@
-// JavaGrammar.java — full-JLS language-grammar carpet for StarryOS java-lang (#764).
+// JavaGrammar.java — full-JLS language-grammar carpet for Starry java-lang (#764).
 // Exercises the Java language grammar item-by-item (literals, operators, control
 // flow, type declarations, generics, functional, exceptions, concurrency,
 // reflection, initializers, arrays). Stable features through JDK 17 (the LTS

@@ -3,10 +3,10 @@ slug: june-2026-retrospective
 title: 2026 年 6 月开发月报
 date: 2026-07-01T23:00:00+08:00
 authors: [tgoskits-team]
-tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
+tags: [monthly-report, arceos, starry, axvisor, axbuild, testing]
 ---
 
-2026 年 6 月是 TGOSKits 工作区从“功能快速补齐”继续走向“动态平台、真实应用和可复用驱动边界收束”的一月。全月共产生 **349 次非合并提交**、**299 次合并 PR**，涉及 **45 个唯一提交作者邮箱**。本月主线集中在动态平台取代静态平台配置、Axvisor VM/IRQ/guest 启动路径重构、ArceOS 调度与运行时保护、StarryOS Linux 兼容性和应用 carpet 测试、SG2002/RK3588/OrangePi 5 Plus 板级能力、以及 IRQ/DMA/SDMMC/ax-net 等跨组件基础设施。
+2026 年 6 月是 TGOSKits 工作区从“功能快速补齐”继续走向“动态平台、真实应用和可复用驱动边界收束”的一月。全月共产生 **349 次非合并提交**、**299 次合并 PR**，涉及 **45 个唯一提交作者邮箱**。本月主线集中在动态平台取代静态平台配置、Axvisor VM/IRQ/guest 启动路径重构、ArceOS 调度与运行时保护、Starry Linux 兼容性和应用 carpet 测试、SG2002/RK3588/OrangePi 5 Plus 板级能力、以及 IRQ/DMA/SDMMC/ax-net 等跨组件基础设施。
 
 <!-- truncate -->
 
@@ -24,17 +24,17 @@ tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
 | 贡献者 | 提交数 | 主要方向 |
 |--------|--------|----------|
 | 周睿 (ZR233) | 149 | 动态平台、CI/release、Axvisor、IRQ/driver、板级支持 |
-| 禾可 (Lfan-ke) | 32 | StarryOS Linux 兼容性、语言 carpet、LoongArch/aarch64 修复 |
+| 禾可 (Lfan-ke) | 32 | Starry Linux 兼容性、语言 carpet、LoongArch/aarch64 修复 |
 | ZCShou | 15 | axbuild、ax-net、文档、动态平台配置整理 |
 | Shi Lei | 12 | lockdep、stack protector、调度和 syscall conformance |
-| Wuxun / 1301182193 | 12 | StarryOS fd/wait/timerfd、进程与系统调用修复 |
-| cqwhfhh | 9 | StarryOS epoll、xattr、fcntl、网络和 VFS 行为 |
+| Wuxun / 1301182193 | 12 | Starry fd/wait/timerfd、进程与系统调用修复 |
+| cqwhfhh | 9 | Starry epoll、xattr、fcntl、网络和 VFS 行为 |
 | Josen-B | 8 | Axvisor x86_64、HTTP bootloader、测试与板级启动 |
 | github-actions[bot] | 8 | release-plz 自动发布与版本维护 |
-| linfeng | 7 | StarryOS 调试和兼容性修复 |
-| Joseph Joshua Anggita | 7 | StarryOS 图形、Wayland、PMU、设备与系统调用 |
-| Antareske、Utopia-V、取地址符、Joseph Zhao | 6-7/人 | StarryOS 应用测试、动态链接、seccomp/cgroup、文件系统 |
-| 其他贡献者 | 若干 | StarryOS、ArceOS、Axvisor、驱动、网络、测试与 CI 修复 |
+| linfeng | 7 | Starry 调试和兼容性修复 |
+| Joseph Joshua Anggita | 7 | Starry 图形、Wayland、PMU、设备与系统调用 |
+| Antareske、Utopia-V、取地址符、Joseph Zhao | 6-7/人 | Starry 应用测试、动态链接、seccomp/cgroup、文件系统 |
+| 其他贡献者 | 若干 | Starry、ArceOS、Axvisor、驱动、网络、测试与 CI 修复 |
 
 ---
 
@@ -42,7 +42,7 @@ tags: [monthly-report, arceos, starryos, axvisor, axbuild, testing]
 
 ### CI、测试调度与 release
 
-6 月 CI 工作继续围绕 StarryOS QEMU、ArceOS Rust std、syscall/app 分组测试、container 化和 self-hosted runner 稳定性展开。我们将 Starry 测试切换到 container 环境，修正 workflow concurrency、增量 clippy 选择、container job 之间的 `tg-xtask` 传递，并继续放宽部分 QEMU smoke 超时，减少有效测试被误杀的情况。月底，CI 又进一步减少增量 clippy 冗余检查。
+6 月 CI 工作继续围绕 Starry QEMU、ArceOS Rust std、syscall/app 分组测试、container 化和 self-hosted runner 稳定性展开。我们将 Starry 测试切换到 container 环境，修正 workflow concurrency、增量 clippy 选择、container job 之间的 `tg-xtask` 传递，并继续放宽部分 QEMU smoke 超时，减少有效测试被误杀的情况。月底，CI 又进一步减少增量 clippy 冗余检查。
 
 - [PR #1078](https://github.com/rcore-os/tgoskits/pull/1078)、[PR #1084](https://github.com/rcore-os/tgoskits/pull/1084)、[PR #1088](https://github.com/rcore-os/tgoskits/pull/1088) — Starry QEMU apps、增量 clippy 和核心源码 change filter 改进
 - [PR #1090](https://github.com/rcore-os/tgoskits/pull/1090)、[PR #1102](https://github.com/rcore-os/tgoskits/pull/1102)、[PR #1105](https://github.com/rcore-os/tgoskits/pull/1105) — Starry 测试切换到 container 环境并调整 self-hosted 配置
@@ -163,9 +163,9 @@ CPU 异常和诊断方面，x86_64 新任务 x87 stack 初始状态、`#DE` 到 
 
 ---
 
-## 四、StarryOS
+## 四、Starry
 
-6 月 StarryOS 的关键词是“真实发行版应用”和“Linux 兼容语义”。系统调用、进程、ptrace/GDB、namespace/cgroup、图形、语言运行时、板级设备和诊断工具都继续扩展，测试矩阵从单个应用用例进入 carpet-style 覆盖。
+6 月 Starry 的关键词是“真实发行版应用”和“Linux 兼容语义”。系统调用、进程、ptrace/GDB、namespace/cgroup、图形、语言运行时、板级设备和诊断工具都继续扩展，测试矩阵从单个应用用例进入 carpet-style 覆盖。
 
 ### 进程、系统调用与 Linux 兼容性
 
@@ -185,7 +185,7 @@ CPU 异常和诊断方面，x86_64 新任务 x87 stack 初始状态、`#DE` 到 
 
 ### ptrace/GDB、x86_64 ABI 与异常状态
 
-调试和 ABI 方面，StarryOS 继续补齐 ptrace/GDB 支持。x86_64 ptrace cleanup 合入后，GDB 支持扩展到 aarch64/loongarch64 和 multiarch GDB 场景；x86 ptrace GDB 对齐、x86_64 native GDB smoke、AVX/XCR0 用户态状态和 x86_64 context switch 中 AVX state 保存也完成修复。同步 `SIGSEGV` 的 `siginfo.si_addr` 和 `#DE` 到 `SIGFPE` 的递送语义，使异常路径更接近 Linux 行为。
+调试和 ABI 方面，Starry 继续补齐 ptrace/GDB 支持。x86_64 ptrace cleanup 合入后，GDB 支持扩展到 aarch64/loongarch64 和 multiarch GDB 场景；x86 ptrace GDB 对齐、x86_64 native GDB smoke、AVX/XCR0 用户态状态和 x86_64 context switch 中 AVX state 保存也完成修复。同步 `SIGSEGV` 的 `siginfo.si_addr` 和 `#DE` 到 `SIGFPE` 的递送语义，使异常路径更接近 Linux 行为。
 
 - [PR #1062](https://github.com/rcore-os/tgoskits/pull/1062) — x86_64 ptrace cleanup
 - [PR #1247](https://github.com/rcore-os/tgoskits/pull/1247)、[PR #1292](https://github.com/rcore-os/tgoskits/pull/1292) — aarch64/loongarch64 与 multiarch GDB ptrace 支持
@@ -206,7 +206,7 @@ proc/sysfs、内存和文件系统方向继续补齐真实应用所需的可观�
 
 ### 应用、服务与语言 carpet 测试
 
-应用覆盖是 6 月 StarryOS 最醒目的进展之一。diffutils、pip、nginx、Git stress、Mosquitto、动态 musl/glibc 链接应用测试进入矩阵；随后又补充 CPython 3.14、Go 1.26、OpenJDK multi-version、Node.js v22、HDL toolchain、UV 0.11、Apache normal、Python web/scientific、cargo jobserver wait stress 等 carpet 测例。测试从“单点 app 能跑”扩展到语言运行时、包管理器、Web 服务、构建系统和多进程 daemon 行为的稳定回归。
+应用覆盖是 6 月 Starry 最醒目的进展之一。diffutils、pip、nginx、Git stress、Mosquitto、动态 musl/glibc 链接应用测试进入矩阵；随后又补充 CPython 3.14、Go 1.26、OpenJDK multi-version、Node.js v22、HDL toolchain、UV 0.11、Apache normal、Python web/scientific、cargo jobserver wait stress 等 carpet 测例。测试从“单点 app 能跑”扩展到语言运行时、包管理器、Web 服务、构建系统和多进程 daemon 行为的稳定回归。
 
 - [PR #875](https://github.com/rcore-os/tgoskits/pull/875)、[PR #1002](https://github.com/rcore-os/tgoskits/pull/1002)、[PR #1014](https://github.com/rcore-os/tgoskits/pull/1014)、[PR #1026](https://github.com/rcore-os/tgoskits/pull/1026)、[PR #1072](https://github.com/rcore-os/tgoskits/pull/1072)、[PR #1041](https://github.com/rcore-os/tgoskits/pull/1041)、[PR #1048](https://github.com/rcore-os/tgoskits/pull/1048) — diffutils、pip、nginx、Git stress、Mosquitto、动态 musl/glibc 测试覆盖
 - [PR #1018](https://github.com/rcore-os/tgoskits/pull/1018) — nginx multi-worker signal interruption 与 `EPOLLEXCLUSIVE`
@@ -239,7 +239,7 @@ proc/sysfs、内存和文件系统方向继续补齐真实应用所需的可观�
 
 ### eBPF、kmod、perf 与诊断
 
-诊断扩展方面，本月移植 LKM loader 与 kmod build flow，现代化 eBPF apps，新增 rawtp/upb2 demos，并修复 LoongArch DMW 下 eBPF ringbuf mmap。ARM PMUv3 hardware-PMU perf 支持合入后，StarryOS 可以覆盖 `perf stat`、`perf record` 和 `perf report` 一类场景；BPF JIT memory ownership、LoongArch DMW-backed kmods 和 perf-hw busy loop warning 也得到修复。
+诊断扩展方面，本月移植 LKM loader 与 kmod build flow，现代化 eBPF apps，新增 rawtp/upb2 demos，并修复 LoongArch DMW 下 eBPF ringbuf mmap。ARM PMUv3 hardware-PMU perf 支持合入后，Starry 可以覆盖 `perf stat`、`perf record` 和 `perf report` 一类场景；BPF JIT memory ownership、LoongArch DMW-backed kmods 和 perf-hw busy loop warning 也得到修复。
 
 - [PR #851](https://github.com/rcore-os/tgoskits/pull/851) — LKM loader 与 kmod build flow
 - [PR #1192](https://github.com/rcore-os/tgoskits/pull/1192)、[PR #1208](https://github.com/rcore-os/tgoskits/pull/1208) — eBPF apps 现代化、rawtp/upb2 demos 与 ringbuf mmap 修复
@@ -276,9 +276,9 @@ proc/sysfs、内存和文件系统方向继续补齐真实应用所需的可观�
 
 ### ax-net 与网络行为
 
-网络栈在 6 月完成一次重要整理：`ax-net` 统一到 `net/ax-net` crate，Starry 侧引用同步迁移；随后增加多网卡、per-interface routing、DNS 和 `SO_BINDTODEVICE` 支持，并补充 locking/concurrency 文档。月底继续修复 network poll wakeup、拆分 NIC IRQ handler 与 queue，并让 socket QoS options 更接近 Linux 行为。
+网络栈在 6 月完成一次重要整理：`ax-net` 统一到 `components/net/ax-net` crate，Starry 侧引用同步迁移；随后增加多网卡、per-interface routing、DNS 和 `SO_BINDTODEVICE` 支持，并补充 locking/concurrency 文档。月底继续修复 network poll wakeup、拆分 NIC IRQ handler 与 queue，并让 socket QoS options 更接近 Linux 行为。
 
-- [PR #1203](https://github.com/rcore-os/tgoskits/pull/1203)、[PR #1220](https://github.com/rcore-os/tgoskits/pull/1220) — 网络栈统一到 `net/ax-net` crate 并迁移 Starry 引用
+- [PR #1203](https://github.com/rcore-os/tgoskits/pull/1203)、[PR #1220](https://github.com/rcore-os/tgoskits/pull/1220) — 网络栈统一到 `components/net/ax-net` crate 并迁移 Starry 引用
 - [PR #1244](https://github.com/rcore-os/tgoskits/pull/1244) — 多网卡、per-interface routing、DNS 与 `SO_BINDTODEVICE`
 - [PR #1340](https://github.com/rcore-os/tgoskits/pull/1340) — ax-net locking/concurrency 文档与 deprecated interfaces 清理
 - [PR #1319](https://github.com/rcore-os/tgoskits/pull/1319) — socket QoS options 对齐 Linux
@@ -293,7 +293,7 @@ proc/sysfs、内存和文件系统方向继续补齐真实应用所需的可观�
 1. **动态平台收束**：axbuild、somehal、Axvisor、ArceOS 和板级配置继续移除静态平台残留，动态平台成为默认路径。
 2. **虚拟化分层**：Axvisor 完成 host API、VM config、interrupt fabric、guest boot 和 axvm lifecycle 的关键重构，x86_64、LoongArch64、RISC-V 与 VisionFive2 路径同步推进。
 3. **运行时可靠性**：ArceOS 在 lockdep、stack protector、SMP 调度、remote wake、CPU 异常和 backtrace 上持续加固。
-4. **Linux 兼容性与真实应用**：StarryOS 补齐大量 syscall、ptrace/GDB、namespace/cgroup、proc/sysfs、内存和 VFS 语义，并把应用测试扩展到语言运行时、Web 服务、构建工具和图形应用 carpet。
+4. **Linux 兼容性与真实应用**：Starry 补齐大量 syscall、ptrace/GDB、namespace/cgroup、proc/sysfs、内存和 VFS 语义，并把应用测试扩展到语言运行时、Web 服务、构建工具和图形应用 carpet。
 5. **板级与设备能力**：SG2002、K230、OrangePi 5 Plus、RK3588、USB serial、AIC8800、KPU、RKNPU 和 PMU/perf 场景持续进入测试和应用路径。
 6. **跨组件驱动基础**：IRQ domain、DMA sync、SDMMC/RDIF、axdevice、CrabUSB、ax-net 和 driver runtime 边界继续清晰化，为后续跨内核复用打基础。
 

@@ -2,8 +2,8 @@ target = "aarch64-unknown-none-softfloat"
 env = {}
 log = "Warn"
 features = [
-  "ax-runtime/rtc",
-  "ax-runtime/display",
+  "rtc",
+  "graphics",
   "ax-driver/serial",
   "ax-driver/nvme",
   "ax-driver/virtio-gpu",

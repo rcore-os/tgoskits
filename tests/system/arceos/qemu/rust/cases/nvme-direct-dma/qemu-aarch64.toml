@@ -1,0 +1,36 @@
+args = [
+    "-machine", "virt,gic-version=3",
+    "-m", "512M",
+    "-cpu", "cortex-a72",
+    "-smp", "4",
+    "-nic", "none",
+    # The firmware view of this machine plus the two test-only facts the direct
+    # reader needs: see virt-nvme-direct.dts for the provenance of both.
+    "-dtb", "${workspace}/platforms/axplat-dyn/boards/qemu-aarch64/hardware/virt-nvme-direct.dtb",
+    "-device", "nvme,drive=disk0,serial=tgoskits-direct,logical_block_size=4096,physical_block_size=4096,mdts=4,max_ioqpairs=4,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/tmp/axbuild/runtime-assets/arceos/rust/disk.img",
+    "-display", "none",
+    "-serial", "mon:stdio",
+]
+
+timeout = 120
+uefi = false
+to_bin = true
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ARCEOS_TEST_FAIL"]
+
+# The requester is bound from the tagged root windows of its own enumerating
+# controller, and the marker reports the window it was proven for.
+[[shell_check_steps]]
+success_regex = ["PCI_DIRECT_DMA_BIND address=0000:00:01\\.0 dma_start=0x0040000000 host_start=0x0040000000 len=0x0020000000"]
+
+[[shell_check_steps]]
+success_regex = ["NVMe block device registered at [^\\n]* with [1-9][0-9]* MSI-X vectors"]
+
+[[shell_check_steps]]
+success_regex = ["PCI_DIRECT_WINDOW ceiling=0x7fffffff outside_window_refused=true"]
+
+[[shell_check_steps]]
+success_regex = ["NVME_DIRECT_DMA_OK address=0000:00:01\\.0"]
+
+[[shell_check_steps]]
+success_regex = ["ArceOS test suite run OK!"]
