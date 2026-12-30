@@ -1,5 +1,5 @@
 //! Host the foreground QEMU transport inside the invocation, including on clean CI workers.
-use std::{env, path::PathBuf, time::Duration};
+use std::{env, future::Future, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use ostool_service::lifecycle;
@@ -12,14 +12,14 @@ pub fn private_service() -> bool {
     })
 }
 
-pub async fn run() -> Result<()> {
+pub async fn run<T>(execute: impl Future<Output = Result<T>>) -> Result<T> {
     // The service publishes its endpoint atomically after binding. Don't let the SDK
     // attempt to start a separate CLI while the listener is being initialized.
     let metadata = lifecycle::directory()?.join("endpoint.json");
     // Nested QEMU invocations (e.g. the LoongArch loader smoke test) inherit
     // the parent's private directory. Only its owner starts and stops the service.
     if metadata.is_file() && lifecycle::connect(false).await.is_ok() {
-        return axbuild::run().await;
+        return execute.await;
     }
     let mut service = tokio::spawn(lifecycle::run());
     let ready = async {
@@ -40,9 +40,10 @@ pub async fn run() -> Result<()> {
         endpoint = time::timeout(Duration::from_secs(15),ready) =>
             endpoint.context("QEMU service startup timed out")?,
     };
-    let result = axbuild::run().await;
+    let result = execute.await;
     let stop = endpoint.stop().await;
-    result?;
+    let value = result?;
     stop?;
-    service.await?
+    service.await??;
+    Ok(value)
 }

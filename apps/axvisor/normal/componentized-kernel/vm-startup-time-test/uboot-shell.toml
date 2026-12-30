@@ -1,0 +1,6 @@
+board_type = "BallPick-Robot-Real"
+# Use the bundled initramfs. Do not prepare or start any VM at boot.
+uboot_cmd = ["setenv bootargs console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000"]
+shell_check_steps = []
+fail_regex = []
+timeout = 0

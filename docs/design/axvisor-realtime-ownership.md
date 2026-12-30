@@ -34,7 +34,7 @@ vCPU 执行者持有 CPU pin 和本地 IRQ exclusion。入客事务装载列表�
 
 `start_threaded_irqs` 在发布分发表前通过 `complete_housekeeping_set` 检查所有配置的 housekeeping CPU 是否在线。若有 CPU 离线，初始化返回 `TaskError::NotReady`，待 CPU 上线后可以重试。所有工作线程创建成功后才发布表。工作线程各自固定到一个 CPU，调度器的 `threads_allow_cpu_offline` 会拒绝让没有其他可运行位置的线程失去该 CPU。
 
-块设备扩展队列时，`BlockRuntimeOps::worker_cpu` 把队列槽位映射到 housekeeping CPU。队列线程和对应 IRQ 使用同一个 CPU 编号。这样即使独占 CPU 位于编号中间，普通队列也不会绑定到它。
+块设备扩展队列时，`BlockRuntimeOps::worker_cpu` 把队列槽位映射到 housekeeping CPU。块设备 IRQ 使用 `IrqPlacement::Default`，由框架选择 housekeeping 集合中的合法目标。一个中断可通知多个队列，各工作线程保留自己的 CPU 绑定。
 
 Starry 修改内核指令时，`stop_machine` 必须让每个在线 CPU 暂停并同步指令缓存。调度器按 `KernelStop` 线程的单核亲和性选择目标调度域，普通线程仍受共享域限制。AArch64 的 `perf::cpu_worker` 只为共享核初始化 PMU，溢出中断也只登记到这些 CPU。
 

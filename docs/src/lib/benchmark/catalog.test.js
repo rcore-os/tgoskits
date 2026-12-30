@@ -46,6 +46,12 @@ const checks = [
     runner: 'board',
     suites: [{kind: 'ktest-board', package: 'axvm', test: 'vcpu_perf', board: 'orangepi-5-plus'}],
   },
+  {
+    id: 'test-axvisor-self-hosted-board-orangepi-5-plus-task-switch',
+    name: 'Board OrangePi 5 Plus · Task switch',
+    runner: 'board',
+    suites: [{kind: 'ktest-board', package: 'axvm', test: 'task_switch', board: 'orangepi-5-plus'}],
+  },
 ];
 
 test('directionOf maps throughput units to higher, latency units to lower, and unknown to neutral', () => {
@@ -89,6 +95,7 @@ test('case metadata and flags fall back cleanly for unknown cases', () => {
   assert.equal(caseCategory('brand-new'), 'other');
   assert.equal(caseDefinition('brand-new'), null);
   assert.equal(aggregatesSeries('task-switch'), true);
+  assert.equal(aggregatesSeries('task-switch-pmu'), true);
   assert.equal(aggregatesSeries('brand-new'), false);
   assert.equal(caseOrigin('brand-new'), '');
 
@@ -134,7 +141,7 @@ test('matchChecks requires every declared suite field to match', () => {
 test('component-bench maps its OrangePi 5 Plus board check', () => {
   const definition = caseDefinition('component-bench');
   assert.equal(definition.category, 'cpu');
-  assert.equal(definition.source, 'apps/arceos/component-bench');
+  assert.equal(definition.source, 'tests/benchmarks/arceos/component-bench');
   for (const module of ['ax-sched-rr', 'ax-timer-list', 'ax-memory-set', 'ax-io', 'ax-cpumask']) {
     assert.ok(definition.description.includes(module), module);
   }
@@ -194,8 +201,39 @@ test('describeProvenance resolves checks, physical environments, and source dire
   assert.deepEqual(describeProvenance('block-io', null).checks, []);
 });
 
+test('task-switch-pmu is the live PMU case and does not inherit the old GPIO reference', () => {
+  const definition = caseDefinition('task-switch-pmu');
+  assert.equal(definition.title, '进程上下文切换开销（真实 PMU）');
+  for (const token of [
+    'task_switch',
+    'CPU 0x400',
+    'FIFO(80)',
+    '30 轮',
+    '10000000',
+    '真实 PMU',
+    '无物理 GPIO',
+    '设备直通',
+  ]) {
+    assert.ok(definition.description.includes(token), token);
+  }
+  assert.equal(definition.source, 'tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch');
+  assert.equal(groupTitle('task-switch-pmu', 'avg_cycles'), '每次切换平均 CPU 周期');
+
+  const provenance = describeProvenance('task-switch-pmu', checks);
+  assert.deepEqual(provenance.checks.map((check) => check.id), [
+    'test-axvisor-self-hosted-board-orangepi-5-plus-task-switch',
+  ]);
+  assert.deepEqual(provenance.environments.map((environment) => environment.id), [
+    'board:orangepi-5-plus',
+  ]);
+  assert.equal(provenance.source, 'tests/benchmarks/axvisor/board-orangepi-5-plus/task-switch');
+
+  assert.deepEqual(comparisonsFor('task-switch-pmu/avg_cycles'), []);
+  assert.deepEqual(comparisonsFor('task-switch-pmu/avg_cycles/index-0'), []);
+});
+
 test('historical ids keep metadata for stored history without claiming live suites', () => {
-  for (const caseId of ['ivc-bench', 'ivshmem-bench']) {
+  for (const caseId of ['task-switch', 'ivc-bench', 'ivshmem-bench']) {
     assert.equal(caseId in CASES, false, caseId);
     const definition = caseDefinition(caseId);
     assert.ok(definition, caseId);
@@ -208,6 +246,10 @@ test('historical ids keep metadata for stored history without claiming live suit
       caseId,
     );
   }
+
+  const oldTaskSwitch = caseDefinition('task-switch');
+  assert.equal(oldTaskSwitch.title, '进程上下文切换开销（GPIO 手工诊断）');
+  assert.ok(oldTaskSwitch.description.includes('手工诊断'));
 });
 
 test('comparisonsFor matches only exact parameter keys and converts unit scales', () => {

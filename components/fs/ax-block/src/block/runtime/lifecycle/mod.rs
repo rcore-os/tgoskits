@@ -718,14 +718,9 @@ impl BlockGroupHandle {
                     hctx_tokens.append(&mut member_hctx_tokens);
                     controller_tokens.push(member_controller_token);
                 }
-                let cpu = bootstrapped
-                    .first()
-                    .and_then(|(_, member)| member.inner.first_hctx_cpu())
-                    .unwrap_or(0);
                 let registration = register_block_irq(
                     format!("{name}/irq-{source_id}"),
                     irq,
-                    cpu,
                     BlockIrqAction::new_group(endpoint.into_handler(), None, targets),
                 )
                 .map_err(|_| BlkError::Io)?;

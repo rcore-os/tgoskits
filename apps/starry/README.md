@@ -8,9 +8,10 @@ Cases are intentionally separate from `tests/system/starry`: apps are
 operator-facing workflows, while the test suit remains CI-oriented coverage.
 
 Nightly performance applications live under `tests/benchmarks/starry` and are
-selected as `-t benchmark/<case>`. They stay out of `cargo xtask starry app
-qemu --all`; the equally named QEMU smoke cases that remain in this directory
-keep their original names.
+selected with `cargo xtask benchmark --os starry --test <name>` or
+`cargo xtask benchmark --os linux --test <name>`. They stay out of
+`cargo xtask starry app qemu --all`; the equally named QEMU smoke cases that
+remain in this directory keep their original names.
 
 ## Harness contributions
 
@@ -40,10 +41,10 @@ apps/starry/<case>/
 - User programs under the case are examples only. The board rootfs must already
   contain the program and its shared libraries unless the case says otherwise.
 
-Example:
+Performance benchmark example:
 
 ```bash
-cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc
+cargo xtask benchmark --os starry --test uvc --board-type OrangePi-5-Plus
 ```
 
 ## Network throughput
@@ -52,7 +53,8 @@ cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc
 网络测试端口 3000 测量 HTTP 流式吞吐。它覆盖单流、双向和多流，每场景打印三轮样本和中位数：
 
 ```bash
-cargo xtask starry app board -t benchmark/network-throughput -b OrangePi-5-Plus \
+cargo xtask benchmark --os starry --test network-throughput \
+  --board-type OrangePi-5-Plus \
   --board-config board-orangepi-5-plus.toml
 ```
 
@@ -238,22 +240,9 @@ nginx test entry in tgoskits workflows.
 
 ## Orange Pi 5 Plus UVC
 
-The `orangepi-5-plus-uvc` case moved to `tests/benchmarks/starry/orangepi-5-plus-uvc`
-as a nightly performance case. It needs `/usr/bin/uvc-fps` to be installed in
-the board rootfs before Starry is booted. The usual preparation flow is:
-
-1. reserve the board with `cargo board connect --board-type OrangePi-5-Plus`
-   and leave that serial session open;
-2. boot into the board Linux shell and read the board IP from the login banner
-   or `ip -br addr`;
-3. use SSH from the host to copy `tests/benchmarks/starry/orangepi-5-plus-uvc/uvc-fps/`
-   into the board Linux system;
-4. build and install `uvc-fps` on the board Linux rootfs;
-5. close the `cargo board connect` session, then boot Starry with:
-
-```bash
-cargo xtask starry app board -t benchmark/orangepi-5-plus-uvc
-```
-
-See `../../tests/benchmarks/starry/orangepi-5-plus-uvc/README.md` for the complete copy,
-build, install, and test commands.
+The `orangepi-5-plus-uvc` case lives under `tests/benchmarks/starry/orangepi-5-plus-uvc`
+as a performance benchmark. Its helper is cross-compiled and uploaded with the
+current board session, then `init.sh` downloads that session asset before
+starting. The case does not require `/usr/bin/uvc-fps` or reuse a persistent
+rootfs copy.
+使用 `cargo xtask benchmark --os linux --test uvc` 和 `cargo xtask benchmark --os starry --test uvc` 分别测量两个系统。Linux 通过 `uvcvideo` 采集，需要自动登录用户能读写 `/dev/video0`。StarryOS 通过 libuvc 采集。两端绑定同一块板和同一摄像头的步骤见 [UVC 基准](../../tests/benchmarks/starry/orangepi-5-plus-uvc/README.md)。

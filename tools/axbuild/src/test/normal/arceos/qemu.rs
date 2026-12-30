@@ -182,21 +182,22 @@ pub(crate) async fn run_qemu_case(
     if let Some(archive) = &symbol_initramfs {
         qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
     }
-    let serial_rx = if case.case.feature.as_deref() == Some("serial-rx") {
-        Some(super::serial_rx::SerialRxFixture::start(&mut qemu).await?)
-    } else {
-        None
-    };
+    let serial = super::serial_rx::start(
+        &case.case.case.qemu_config_path,
+        &mut qemu,
+        &case.case.features,
+        host_udp_echo.as_ref().map(|echo| echo.reply.clone()),
+    )?;
     let result = arceos
         .app
         .run_qemu_with_axtest_coverage(&case.cargo, qemu, None)
         .await
         .with_context(|| format!("failed to run ArceOS rust qemu test case `{case_name}`"));
     let udp_result = host_udp_echo.map(HostUdpEchoGuard::finish).transpose();
-    if let Some(fixture) = serial_rx {
-        fixture.finish().await?;
-    }
+    // Join the peer on both success and early exit, before propagating either error.
+    let serial_result = serial.map(|checks| checks.finish()).transpose();
     result?;
+    serial_result?;
     udp_result?;
     if case.verify_pcm_output
         && let Some(recording) = pcm_waveform

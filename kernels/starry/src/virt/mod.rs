@@ -2,6 +2,8 @@
 //! Faults and device operations belong between hardware intervals.
 
 mod memory;
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+pub(crate) mod x86;
 
 use alloc::sync::Arc;
 
@@ -101,34 +103,44 @@ impl<T: GuestTable> Runner<'_, T> {
         backend: &mut B,
         enter: impl FnOnce(&mut B, PhysAddr, &mut dyn FnMut() -> bool) -> StarryResult<VmExit<A>>,
     ) -> StarryResult<VcpuRunResult<VmExit<A>>> {
+        self.run_on(&mut Pinned(backend), |cpu, root, resume| {
+            enter(cpu.0, root, resume)
+        })
+    }
+
+    // Hosts which do their own per-CPU capability checks still share the
+    // same MM interval, published guest mode and retirement sequence.
+    fn run_on<H: HostOps, A, F>(
+        &mut self,
+        backend: &mut H,
+        enter: impl FnOnce(&mut H, PhysAddr, &mut dyn FnMut() -> bool) -> StarryResult<VmExit<A, F>>,
+    ) -> StarryResult<VcpuRunResult<VmExit<A, F>>>
+    where
+        H::Error: Into<StarryError>,
+    {
         let interval = self.pin.secondary_interval(&self.host.execution)?;
         // Neither mutex survives into the pinned section. Writers cannot
         // replace this root until the interval guard drops.
         let root = self.host.memory.lock().root()?;
         self.session
-            .run_once(
-                &self.host.cpus,
-                None,
-                &mut Pinned(backend),
-                |cpu, loaded| {
-                    // A writer on any other CPU must be able to interrupt this
-                    // entry. Check the actual target while pinned, before entry.
-                    if ax_percpu::cpu_num() > 1
-                        && !ax_runtime::irq::can_notify_cpu(ax_percpu::this_cpu_id())
-                    {
-                        return Err(Errno::ENODEV.into());
-                    }
-                    loaded.enter(
-                        || interval.interrupted(),
-                        || false,
-                        |resume| enter(cpu.0, root, resume),
-                    )
-                },
-            )
+            .run_once(&self.host.cpus, None, backend, |cpu, loaded| {
+                // A writer on any other CPU must be able to interrupt this
+                // entry. Check the actual target while pinned, before entry.
+                if ax_percpu::cpu_num() > 1
+                    && !ax_runtime::irq::can_notify_cpu(ax_percpu::this_cpu_id())
+                {
+                    return Err(Errno::ENODEV.into());
+                }
+                loaded.enter(
+                    || interval.interrupted(),
+                    || false,
+                    |resume| enter(cpu, root, resume),
+                )
+            })
             .map_err(|error| match error {
                 RunError::CpuUnavailable(_) => StarryError::from(Errno::ENODEV),
                 RunError::BindingUnavailable => Errno::EBUSY.into(),
-                RunError::Backend(error) => error,
+                RunError::Backend(error) => error.into(),
             })?
     }
 }

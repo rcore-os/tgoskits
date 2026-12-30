@@ -402,6 +402,10 @@ impl PinnedNetIrqRegistration for RecordingRegistration {
         Ok(())
     }
 
+    fn unregister(self: Box<Self>) -> Result<(), PinnedNetIrqError> {
+        Ok(())
+    }
+
     fn disable_and_synchronize(&self) -> Result<(), PinnedNetIrqError> {
         self.order.lock().unwrap().push(self.id);
         Ok(())
@@ -424,6 +428,10 @@ impl PinnedNetIrqRegistration for FailingRegistration {
     }
 
     fn enable(&self) -> Result<(), PinnedNetIrqError> {
+        Ok(())
+    }
+
+    fn unregister(self: Box<Self>) -> Result<(), PinnedNetIrqError> {
         Ok(())
     }
 
@@ -457,18 +465,131 @@ fn spsc_ring_is_bounded_and_preserves_move_order() {
 
 #[test]
 fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
-    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let registrations = (0..3)
-        .map(|id| {
-            Box::new(RecordingRegistration {
-                id,
-                order: Arc::clone(&order),
-            }) as Box<dyn PinnedNetIrqRegistration>
-        })
-        .collect::<Vec<_>>();
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Register(u32),
+        Enable(u32),
+        Synchronize(u32),
+        Release(u32),
+    }
+    use Event::*;
 
-    assert!(disable_registrations(&registrations));
-    assert_eq!(*order.lock().unwrap(), vec![2, 1, 0]);
+    struct Endpoint;
+    impl rd_net::NetHardIrqHandler for Endpoint {
+        fn handle_irq(&mut self) -> NetHardIrqResult {
+            NetHardIrqResult::Spurious
+        }
+    }
+
+    struct Controller {
+        events: Arc<StdMutex<Vec<Event>>>,
+        fail: Event,
+    }
+
+    struct Lease {
+        id: u32,
+        owner: usize,
+        fail: Event,
+        events: Arc<StdMutex<Vec<Event>>>,
+    }
+
+    impl PinnedNetIrqRegistrar for Controller {
+        fn register(
+            &self,
+            _: String,
+            irq: IrqId,
+            owner: usize,
+            _: PinnedNetIrqAction,
+        ) -> Result<Box<dyn PinnedNetIrqRegistration>, PinnedNetIrqError> {
+            let id = irq.hwirq.0;
+            self.events.lock().unwrap().push(Register(id));
+            if self.fail == Register(id) {
+                return Err(irq_framework::IrqError::Busy.into());
+            }
+            Ok(Box::new(Lease {
+                id,
+                owner,
+                fail: self.fail,
+                events: self.events.clone(),
+            }))
+        }
+    }
+
+    impl PinnedNetIrqRegistration for Lease {
+        fn owner_cpu(&self) -> usize {
+            self.owner
+        }
+        fn enable(&self) -> Result<(), PinnedNetIrqError> {
+            self.events.lock().unwrap().push(Enable(self.id));
+            if self.fail == Enable(self.id) {
+                return Err(PinnedNetIrqError::Other);
+            }
+            Ok(())
+        }
+        fn disable_and_synchronize(&self) -> Result<(), PinnedNetIrqError> {
+            self.events.lock().unwrap().push(Synchronize(self.id));
+            Ok(())
+        }
+        fn unregister(self: Box<Self>) -> Result<(), PinnedNetIrqError> {
+            self.events.lock().unwrap().push(Release(self.id));
+            if self.fail == Register(3) && self.id == 2 {
+                // The failed hardware fence must not skip the remaining owners.
+                return Err(PinnedNetIrqError::Other);
+            }
+            Ok(())
+        }
+    }
+
+    for (fail, error, expected) in [
+        (
+            Register(3),
+            PinnedNetIrqError::Busy,
+            vec![
+                Register(1),
+                Register(2),
+                Register(3),
+                Synchronize(2),
+                Synchronize(1),
+                Release(2),
+                Release(1),
+            ],
+        ),
+        (
+            Enable(2),
+            PinnedNetIrqError::Other,
+            vec![
+                Register(1),
+                Register(2),
+                Register(3),
+                Enable(1),
+                Enable(2),
+                Synchronize(3),
+                Synchronize(2),
+                Synchronize(1),
+                Release(3),
+                Release(2),
+                Release(1),
+            ],
+        ),
+    ] {
+        let controller = Controller {
+            fail,
+            events: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let mut endpoints = (1u16..=3).map(|id| EndpointToRegister {
+            irq: irq(u32::from(id)),
+            name: format!("queue-{id}"),
+            owner_cpu: 1,
+            endpoint: NetHardIrqEndpoint::new(NetIrqSourceId::new(id), Box::new(Endpoint)),
+            shared: Arc::new(group_state_with_identity(STATE_IDLE, test_identity(1))),
+        });
+        let Err(failure) = register_and_enable_endpoints(&controller, &mut endpoints) else {
+            panic!("failed IRQ startup must prevent publication")
+        };
+        assert!(failure.synchronized);
+        assert!(matches!(failure.error, NetworkRuntimeError::IrqRegistration(e) if e == error));
+        assert_eq!(*controller.events.lock().unwrap(), expected);
+    }
 }
 
 #[test]
@@ -498,7 +619,10 @@ fn absent_startup_group_synchronizes_only_its_irq_registration() {
     assert_eq!(retained.len(), 1);
     assert_eq!(*order.lock().unwrap(), vec![1]);
 
-    assert!(release_registrations(retained));
+    assert!(matches!(
+        release_registrations(retained),
+        IrqRelease::Complete
+    ));
     assert_eq!(*order.lock().unwrap(), vec![1, 0]);
 }
 
@@ -539,7 +663,10 @@ fn unsynchronized_irq_registration_is_quarantined() {
         drops: Arc::clone(&drops),
     }) as Box<dyn PinnedNetIrqRegistration>];
 
-    assert!(!release_registrations(registrations));
+    assert!(matches!(
+        release_registrations(registrations),
+        IrqRelease::Unsynchronized
+    ));
     assert_eq!(drops.load(Ordering::Relaxed), 0);
 }
 
@@ -1051,33 +1178,28 @@ fn queue_snapshots_pair_group_identity_with_its_published_interface() {
         protocol_owner_cpu: 0,
     };
 
-    // Until `init_network` binds the published interfaces, a group has no
-    // interface to name but keeps its full identity.
-    let unbound = runtime.queue_snapshots();
-    assert_eq!(unbound.len(), 3);
-    assert!(unbound.iter().all(|snapshot| snapshot.interface.is_none()));
-    assert_eq!(unbound[0].identity.group_id, NetPollGroupId::new(3));
-
-    runtime.bind_published_interfaces(vec![InterfaceId::new(2), InterfaceId::new(3)]);
-
-    // Both queues of one device report that device's published interface and
-    // keep their own group id, owner CPU and counters; the interface lookup
-    // goes through the discovery-order map rather than the raw index.
-    let snapshots = runtime.queue_snapshots();
-    assert_eq!(snapshots[0].identity.discovery_order, 1);
-    assert_eq!(snapshots[0].interface, Some(InterfaceId::new(2)));
-    assert_eq!(snapshots[0].identity.group_id, NetPollGroupId::new(3));
-    assert_eq!(snapshots[0].identity.owner_cpu, 1);
-    assert_eq!(snapshots[0].stats.rx_drops, 1);
-    assert_eq!(snapshots[1].identity.discovery_order, 1);
-    assert_eq!(snapshots[1].interface, Some(InterfaceId::new(2)));
-    assert_eq!(snapshots[1].identity.group_id, NetPollGroupId::new(4));
-    assert_eq!(snapshots[1].identity.owner_cpu, 2);
-    assert_eq!(snapshots[1].stats.rx_drops, 0);
-    assert_eq!(snapshots[2].identity.discovery_order, 2);
-    assert_eq!(snapshots[2].interface, Some(InterfaceId::new(3)));
-    assert_eq!(snapshots[2].identity.group_id, NetPollGroupId::new(0));
-    assert_eq!(snapshots[2].identity.owner_cpu, 3);
+    // Return the groups out of discovery order. Binding must preserve
+    // each unique device/group key, owner and drop count.
+    runtime.group_states.reverse();
+    let expected = [(1, 3, 2, 1, 1), (1, 4, 2, 2, 0), (2, 0, 3, 3, 0)];
+    for bound in [false, true] {
+        if bound {
+            runtime.bind_published_interfaces(vec![InterfaceId::new(2), InterfaceId::new(3)]);
+        }
+        let mut snapshots = runtime.queue_snapshots();
+        snapshots.sort_unstable_by_key(|s| (s.identity.discovery_order, s.identity.group_id));
+        assert_eq!(snapshots.len(), expected.len());
+        for (snapshot, (order, group, interface, owner, drops)) in snapshots.iter().zip(expected) {
+            assert_eq!(snapshot.identity.discovery_order, order);
+            assert_eq!(snapshot.identity.group_id, NetPollGroupId::new(group));
+            assert_eq!(
+                snapshot.interface,
+                bound.then_some(InterfaceId::new(interface))
+            );
+            assert_eq!(snapshot.identity.owner_cpu, owner);
+            assert_eq!(snapshot.stats.rx_drops, drops);
+        }
+    }
 }
 
 #[test]

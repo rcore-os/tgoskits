@@ -278,7 +278,15 @@ pub(super) struct IvshmemAttachment {
     state_epoch_stride: usize,
     registers: MappedRegion,
     shared: MappedRegion,
-    endpoint: Mutex<IvshmemPciEndpoint>,
+    backing: AttachmentBacking,
+}
+
+enum AttachmentBacking {
+    Pci(Mutex<IvshmemPciEndpoint>),
+    #[cfg(all(test, not(axtest)))]
+    Memory {
+        _pages: alloc::vec::Vec<tests::TestPage>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -387,7 +395,7 @@ impl IvshmemAttachment {
             state_epoch_stride,
             registers,
             shared,
-            endpoint: Mutex::new(endpoint),
+            backing: AttachmentBacking::Pci(Mutex::new(endpoint)),
         })
     }
 
@@ -414,7 +422,7 @@ impl IvshmemAttachment {
     }
 
     pub(super) fn irq_binding(&self) -> VfsResult<ax_driver::BindingIrq> {
-        let mut bindings = self.endpoint.lock().irq().irq_bindings();
+        let mut bindings = self.pci_endpoint().lock().irq().irq_bindings();
         if bindings.len() != 1 {
             return Err(VfsError::NoSuchDevice);
         }
@@ -434,11 +442,23 @@ impl IvshmemAttachment {
     }
 
     pub(super) fn enable_irq(&self) {
-        self.endpoint.lock().irq().enable();
+        self.pci_endpoint().lock().irq().enable();
     }
 
     pub(super) fn disable_irq(&self) {
-        self.endpoint.lock().irq().disable();
+        match &self.backing {
+            AttachmentBacking::Pci(endpoint) => endpoint.lock().irq().disable(),
+            #[cfg(all(test, not(axtest)))]
+            AttachmentBacking::Memory { .. } => {}
+        }
+    }
+
+    fn pci_endpoint(&self) -> &Mutex<IvshmemPciEndpoint> {
+        match &self.backing {
+            AttachmentBacking::Pci(endpoint) => endpoint,
+            #[cfg(all(test, not(axtest)))]
+            AttachmentBacking::Memory { .. } => panic!("host fixture has no PCI controller"),
+        }
     }
 
     fn output_offset(&self, peer: u32) -> VfsResult<usize> {
@@ -1300,4 +1320,64 @@ fn observe_peer_incarnation(slot: &mut Option<PeerEpochTracker>, observed: Optio
     let matched = tracker.observe(u64::from(observed));
     *slot = Some(tracker);
     matched
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use super::*;
+
+    #[repr(align(4096))]
+    #[derive(Clone)]
+    pub(super) struct TestPage {
+        bytes: [u8; PAGE_SIZE],
+    }
+
+    impl IvshmemAttachment {
+        pub(in super::super) fn memory_backed(max_peers: u32) -> Self {
+            assert!(matches!(max_peers, 2 | 3));
+            const OUTPUT_PAGES: usize = 8;
+            let count = 2 + max_peers as usize * OUTPUT_PAGES;
+            // One register page, one epoch table, then disjoint owner outputs.
+            // The attachment retains the allocation without resizing it. Only
+            // the normal register and session accessors touch these pages.
+            let mut pages = alloc::vec![TestPage { bytes: [0; PAGE_SIZE] }; count];
+            for epoch in pages[1]
+                .bytes
+                .chunks_exact_mut(size_of::<u64>())
+                .take(max_peers as usize)
+            {
+                epoch.copy_from_slice(&1_u64.to_le_bytes());
+            }
+            let base = pages.as_mut_ptr() as usize;
+            Self {
+                peer_id: 1,
+                max_peers,
+                common_size: 0,
+                output_size: OUTPUT_PAGES * PAGE_SIZE,
+                bar2_policy: IvshmemBar2Policy::NormalNonCacheable,
+                transport_features: if max_peers == 3 {
+                    IVSHMEM_PCI_FEATURE_MESSAGE_LANES
+                } else {
+                    0
+                },
+                state_epoch_offset: 0,
+                state_epoch_stride: size_of::<u64>(),
+                registers: MappedRegion {
+                    mapped_base: base,
+                    physical_base: 0,
+                    len: PAGE_SIZE,
+                },
+                shared: MappedRegion {
+                    mapped_base: base + PAGE_SIZE,
+                    physical_base: 0,
+                    len: (count - 1) * PAGE_SIZE,
+                },
+                backing: AttachmentBacking::Memory { _pages: pages },
+            }
+        }
+
+        pub(in super::super) fn notifications_enabled(&self) -> bool {
+            self.registers.read_u32(INTERRUPT_CONTROL_OFFSET).unwrap() == NOTIFICATIONS_ENABLE
+        }
+    }
 }

@@ -31,6 +31,8 @@ mod irq_service;
 mod kmsg;
 #[cfg(feature = "k230-kpu")]
 mod kpu;
+#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+mod kvm;
 #[cfg(feature = "dev-log")]
 mod log;
 pub(crate) mod r#loop;
@@ -620,6 +622,19 @@ fn builder(
         )
         .into_ops(),
     );
+    #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
+    if let Some(device) = kvm::Kvm::probe() {
+        root.add(
+            "kvm",
+            DeviceNode::new(
+                fs.clone(),
+                SpecialNodeKind::CharacterDevice,
+                DeviceId::new(kvm_uapi::KVM_DEV_MAJOR, kvm_uapi::KVM_DEV_MINOR),
+                Arc::new(device),
+            )
+            .into_ops(),
+        );
+    }
     root.add(
         "rtc0",
         DeviceNode::new(

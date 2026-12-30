@@ -30,6 +30,13 @@ pub struct Starry {
     pub(super) app: AppContext,
 }
 
+/// Board overrides and optional fixed physical board for one artifact run.
+#[derive(Debug)]
+pub(crate) struct BoardRunSelection {
+    pub(crate) options: RunBoardOptions,
+    pub(crate) board_id: Option<String>,
+}
+
 #[cfg(test)]
 pub(crate) fn test_request(path: &Path, arch: &str, target: &str) -> ResolvedStarryRequest {
     use crate::{
@@ -383,11 +390,42 @@ impl Starry {
         &mut self,
         request: &ResolvedStarryRequest,
         cargo: Cargo,
-        mut board_config: BoardRunConfig,
+        board_config: BoardRunConfig,
         board_config_path: PathBuf,
         session_assets: Option<test::PreparedBoardSessionAssets>,
         options: RunBoardOptions,
     ) -> anyhow::Result<()> {
+        self.run_board_artifact_with_allocation(
+            request,
+            cargo,
+            board_config,
+            board_config_path,
+            session_assets,
+            BoardRunSelection {
+                options,
+                board_id: None,
+            },
+        )
+        .await
+    }
+
+    /// Run a board artifact with explicit board selection and optional fixed allocation.
+    pub(crate) async fn run_board_artifact_with_allocation(
+        &mut self,
+        request: &ResolvedStarryRequest,
+        cargo: Cargo,
+        mut board_config: BoardRunConfig,
+        board_config_path: PathBuf,
+        session_assets: Option<test::PreparedBoardSessionAssets>,
+        selection: BoardRunSelection,
+    ) -> anyhow::Result<()> {
+        let BoardRunSelection { options, board_id } = selection;
+        if let Some(board_id) = board_id.as_deref() {
+            anyhow::ensure!(
+                !board_id.trim().is_empty(),
+                "fixed board allocation requires a non-empty board id"
+            );
+        }
         let _boot_entropy = boot_entropy::prepare_for_secure_wifi(&mut board_config)?;
         let output = self.build_artifact(request, cargo.clone()).await?;
         let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
@@ -407,6 +445,11 @@ impl Starry {
                     .with_session_files(&assets.root, &assets.relative_paths)?
             }
             None => board_run_request(&board_config_path, board_config, options)?,
+        };
+        let board_request = match board_id {
+            Some(board_id) => board_request
+                .with_allocation(Some(board_id), std::time::Duration::from_secs(30 * 60)),
+            None => board_request,
         };
         self.app
             .board_prepared_elf_with_request(

@@ -1,6 +1,6 @@
 //! RISC-V PLIC firmware parsing and guest register installation.
 
-use fdt_edit::{Fdt, NodeId, Property};
+use fdt_edit::{Fdt, NodeId};
 use fdt_raw::RegInfo;
 
 use super::{super::tree::FdtTree, phandle, phandle::prop_u32};
@@ -8,7 +8,9 @@ use crate::{AxVmResult, ax_err_type, machine::GuestPlicProfile};
 
 /// Reads the host PLIC register window and firmware identity.
 pub(crate) fn host_plic_profile(fdt: &Fdt) -> AxVmResult<Option<GuestPlicProfile>> {
-    let Some(controller) = find_in_fdt(fdt) else {
+    // Virtual firmware can reuse a host register window without assigning
+    // a physical line. Passthrough additionally requires a unique controller.
+    let Some(controller) = controllers(fdt).next() else {
         return Ok(None);
     };
     let view = fdt
@@ -24,24 +26,14 @@ pub(crate) fn host_plic_profile(fdt: &Fdt) -> AxVmResult<Option<GuestPlicProfile
 
     Ok(Some(GuestPlicProfile {
         node_path: fdt.path_of(controller),
-        node_phandle: node
-            .get_property("phandle")
-            .or_else(|| node.get_property("linux,phandle"))
-            .and_then(Property::get_u32),
+        node_phandle: super::super::tree::checked_node_phandle(node)?,
         base,
         length,
     }))
 }
 
 pub(super) fn install_registers(tree: &mut FdtTree, profile: &GuestPlicProfile) -> AxVmResult {
-    let controller = phandle::controller_node(
-        tree,
-        |node| {
-            node.get_property("interrupt-controller").is_some()
-                && node.compatibles().any(is_supported)
-        },
-        "PLIC",
-    )?;
+    let controller = guest_controller(tree.inner())?;
     tree.inner_mut()
         .view_typed_mut(controller)
         .ok_or_else(|| ax_err_type!(InvalidData, "guest PLIC node is missing"))?
@@ -70,13 +62,28 @@ fn checked_reg(reg: &fdt_edit::RegFixed) -> AxVmResult<(usize, usize)> {
     Ok((base, length))
 }
 
-fn find_in_fdt(fdt: &Fdt) -> Option<NodeId> {
-    fdt.iter_node_ids().find(|node_id| {
-        fdt.node(*node_id).is_some_and(|node| {
-            node.get_property("interrupt-controller").is_some()
-                && node.compatibles().any(is_supported)
-        })
+fn controllers(fdt: &Fdt) -> impl Iterator<Item = NodeId> + '_ {
+    fdt.iter_node_ids().filter(|&id| {
+        super::super::device::node_enabled(fdt, id)
+            && fdt.node(id).is_some_and(|node| {
+                node.get_property("interrupt-controller").is_some()
+                    && node.compatibles().any(is_supported)
+            })
     })
+}
+
+pub(crate) fn guest_controller(fdt: &Fdt) -> AxVmResult<NodeId> {
+    let mut candidates = controllers(fdt);
+    let id = candidates
+        .next()
+        .ok_or_else(|| ax_err_type!(InvalidData, "guest FDT has no enabled PLIC controller"))?;
+    if candidates.next().is_some() {
+        return Err(ax_err_type!(
+            Unsupported,
+            "multiple guest PLICs cannot share one passthrough domain"
+        ));
+    }
+    Ok(id)
 }
 
 pub(super) fn is_supported(compatible: &str) -> bool {

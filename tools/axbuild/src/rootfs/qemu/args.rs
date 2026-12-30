@@ -36,6 +36,10 @@ impl DriveArg {
         self.options.set_value("snapshot", "on");
     }
 
+    pub(super) fn is_snapshot_on(&self) -> bool {
+        self.options.value("snapshot") == Some("on")
+    }
+
     pub(super) fn is_file_backed_block_drive(&self) -> bool {
         self.file().is_some_and(|file| !file.starts_with("fat:"))
             && self.interface() != Some("pflash")
@@ -64,6 +68,13 @@ impl DeviceArg {
 
     pub(super) fn netdev(&self) -> Option<&str> {
         self.options.value("netdev")
+    }
+
+    pub(super) fn is_nvme(&self) -> bool {
+        self.options
+            .fields
+            .first()
+            .is_some_and(|kind| kind == "nvme")
     }
 }
 

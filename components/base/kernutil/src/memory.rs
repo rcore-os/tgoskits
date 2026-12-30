@@ -144,7 +144,7 @@ impl MemoryType {
                 MemoryCache::Normal
             },
             writable: true,
-            executable: !matches!(self, Self::Free | Self::Mmio),
+            executable: !matches!(self, Self::Free | Self::Mmio | Self::PerCpuData),
         }
     }
 }

@@ -45,6 +45,7 @@ pub fn selected(args: &[String]) -> bool {
                 )
             })
         }
+        Some("benchmark") => crate::benchmark::should_record(args),
         Some("test" | "clippy" | "ktest" | "cross-test" | "verify") => true,
         _ => false,
     }
@@ -89,7 +90,9 @@ pub async fn execute(root: &Path, args: &[String]) -> Result<i32> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if args.iter().any(|s| s == "qemu")
+    let normal_qemu =
+        args.first().map(String::as_str) != Some("benchmark") && args.iter().any(|s| s == "qemu");
+    if (normal_qemu || crate::benchmark::command_requests_private_qemu_service(args))
         && !args.iter().any(|s| s == "--studio-request")
         && env::var_os("OSTOOL_SERVICE_DIR").is_none()
     {

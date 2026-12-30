@@ -1,10 +1,13 @@
 # ax-sync public contract fixture
 
-This is an independent Cargo workspace, not a member of the repository workspace.
-It exercises only public APIs and contains no `#[path]` or `include!` access to
-production source.
+运行脚本先在主工作区检查可移植接口，再用独立 Cargo 工作区验证公开 API。
+首次运行前用 `rustup target add riscv32imac-unknown-none-elf` 安装交叉编译目标。
+脚本仅检查该目标上的组件，不启动 RV32 内核。
 
 ## Coverage
+
+- RV32 只开启 `ax-sync/mutex`。检查普通依赖树中没有 `ax-atomic` 和 `portable-atomic`，
+  再在缺少原生 64 位原子操作的目标上编译，防止内联存储重新引入宽原子要求。
 
 - `rsext4-consumer` has exactly one direct dependency: `rsext4`. It binds the
   re-exported 0.5 `RawMutex` through `bind_mutex!`, checks nonblocking

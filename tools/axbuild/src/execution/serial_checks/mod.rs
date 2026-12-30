@@ -419,32 +419,7 @@ mod unix {
                 );
                 let mut bytes = command.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
                 bytes.push(b'\n');
-                let mut writer = self.shared.writer.lock().unwrap();
-                let writer = writer
-                    .as_mut()
-                    .context("QEMU serial writer is not connected")?;
-                for (index, chunk) in bytes.chunks(64).enumerate() {
-                    ensure!(
-                        !self.shared.cancelled.load(Ordering::Acquire),
-                        "serial check cancelled"
-                    );
-                    ensure!(
-                        Instant::now() < deadline,
-                        "serial member deadline expired while sending command"
-                    );
-                    writer.set_write_timeout(Some(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .max(Duration::from_millis(1)),
-                    ))?;
-                    if index == 0 {
-                        // The write can fail after transferring some bytes.
-                        on_command(command);
-                    }
-                    writer.write_all(chunk)?;
-                    thread::sleep(Duration::from_millis(2));
-                }
-                writer.flush()?;
+                self.write_serial(&bytes, deadline, true, || on_command(command))?;
             }
             let deadline = match step.timeout {
                 Some(seconds) => deadline.min(
@@ -500,6 +475,49 @@ mod unix {
             Ok(())
         }
 
+        /// Send exactly these bytes without shell normalization or pacing.
+        pub(crate) fn send_raw(&self, bytes: &[u8], deadline: Instant) -> Result<()> {
+            self.write_serial(bytes, deadline, false, || {})
+        }
+
+        fn write_serial(
+            &self,
+            bytes: &[u8],
+            deadline: Instant,
+            pace: bool,
+            mut on_first_write: impl FnMut(),
+        ) -> Result<()> {
+            let mut writer = self.shared.writer.lock().unwrap();
+            let writer = writer
+                .as_mut()
+                .context("QEMU serial writer is not connected")?;
+            for (index, chunk) in bytes.chunks(64).enumerate() {
+                ensure!(
+                    !self.shared.cancelled.load(Ordering::Acquire),
+                    "serial check cancelled"
+                );
+                ensure!(
+                    Instant::now() < deadline,
+                    "serial member deadline expired while sending command"
+                );
+                writer.set_write_timeout(Some(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(1)),
+                ))?;
+                if index == 0 {
+                    // The write can fail after transferring some bytes.
+                    on_first_write();
+                }
+                writer.write_all(chunk)?;
+                if pace {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            writer.flush()?;
+            Ok(())
+        }
+
         fn check_failures(&self, text: &str) -> Result<()> {
             for pattern in &self.active_failures {
                 ensure!(!pattern.is_match(text), "matched fail_regex `{pattern}`");
@@ -507,10 +525,10 @@ mod unix {
             Ok(())
         }
 
-        fn wait(
+        pub(crate) fn wait(
             &self,
             deadline: Instant,
-            predicate: impl Fn(&str) -> Result<Option<usize>>,
+            mut predicate: impl FnMut(&str) -> Result<Option<usize>>,
         ) -> Result<()> {
             let mut state = self.shared.state.lock().unwrap();
             loop {
@@ -523,10 +541,10 @@ mod unix {
                 }) {
                     bail!("{error}");
                 }
-                ensure!(
-                    !self.shared.cancelled.load(Ordering::Acquire),
-                    "serial check cancelled"
-                );
+                // A clean QEMU exit requests a final drain. The monitor
+                // publishes closed after the last bytes and any failure.
+                // Match those bytes by reception time before rejecting EOF.
+                // Writes still observe cancellation independently.
                 self.check_failures(&state.pending)?;
                 let text = state.visible_before(deadline);
                 if let Some(end) = predicate(text)? {
@@ -613,6 +631,16 @@ impl SerialMonitor {
 
 #[cfg(not(unix))]
 impl SerialChecks {
+    pub(crate) fn send_raw(&self, _: &[u8], _: std::time::Instant) -> Result<()> {
+        anyhow::bail!("raw serial checks require a Unix serial socket")
+    }
+    pub(crate) fn wait(
+        &self,
+        _: std::time::Instant,
+        _: impl FnMut(&str) -> Result<Option<usize>>,
+    ) -> Result<()> {
+        anyhow::bail!("serial checks require a Unix serial socket")
+    }
     pub(crate) fn connected_at(&self) -> Result<std::time::Instant> {
         anyhow::bail!("ordered serial checks require a Unix serial socket")
     }

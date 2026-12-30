@@ -28,19 +28,18 @@ pub trait BlockIrqRegistration: Send + Sync {
     fn disable_and_synchronize(&self) -> BlockResult;
 }
 
-/// Registers fixed-affinity non-reentrant block hard IRQ actions.
+/// Registers non-reentrant block IRQ actions with the platform placement policy.
 pub trait BlockIrqRegistrar: Send + Sync {
-    /// Registers an action disabled on the requested CPU.
+    /// Registers an action disabled, independently of the queue worker CPU.
     ///
     /// # Errors
     ///
     /// Returns an error when the IRQ cannot be registered with
-    /// `NonReentrant`, `AutoEnable::No`, and fixed affinity.
+    /// non-reentrant execution and deferred activation.
     fn register(
         &self,
         name: String,
         irq: IrqId,
-        cpu: usize,
         action: BlockIrqAction,
     ) -> BlockResult<Box<dyn BlockIrqRegistration>>;
 }
@@ -55,7 +54,7 @@ pub fn set_irq_registrar(registrar: &'static dyn BlockIrqRegistrar) {
     IRQ_READY.store(true, Ordering::Release);
 }
 
-/// Registers one fixed-affinity block IRQ action.
+/// Registers one block IRQ action using the default routing policy.
 ///
 /// # Errors
 ///
@@ -64,7 +63,6 @@ pub fn set_irq_registrar(registrar: &'static dyn BlockIrqRegistrar) {
 pub fn register_block_irq(
     name: String,
     irq: IrqId,
-    cpu: usize,
     action: BlockIrqAction,
 ) -> BlockResult<Box<dyn BlockIrqRegistration>> {
     IRQ_REGISTRAR
@@ -72,7 +70,7 @@ pub fn register_block_irq(
         .as_ref()
         .copied()
         .ok_or(BlockError::RuntimeUnavailable)?
-        .register(name, irq, cpu, action)
+        .register(name, irq, action)
 }
 
 /// Returns whether an IRQ registrar is installed.

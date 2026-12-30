@@ -68,7 +68,7 @@ class PerformanceReportTests(unittest.TestCase):
             ]
         )
         report = ci_perf_report.render_report(
-            "test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf",
+            "board",
             "Board OrangePi 5 Plus · Single ArceOS guest performance",
             log_text,
         )
@@ -263,6 +263,1094 @@ class PerformanceReportTests(unittest.TestCase):
             ci_perf_report.render_report(
                 "task-switch", "Task switch", "AXVISOR_TASK_SWITCH_BENCH_BEGIN groups=10"
             )
+
+
+class AxvisorFormalKtestReportTests(unittest.TestCase):
+    vcpu_id = "test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf"
+    vcpu_name = "Board OrangePi 5 Plus · Single ArceOS guest performance"
+    vcpu_module = "vcpu_perf::tests"
+    vcpu_case = "guest_throughput_under_host_contention"
+    task_id = "test-axvisor-self-hosted-board-orangepi-5-plus-task-switch"
+    task_name = "Board OrangePi 5 Plus · Task switch"
+    task_module = "task_switch::tests"
+    task_case = "fifo_guest_task_switch_measurement"
+
+    def axtest_pass_lines(self, module, name):
+        return [
+            f"ok 1 {module}::{name}",
+            f"AXTEST_CASE status=pass module={module} name={name}",
+            "AXTEST_SUMMARY pass=1 fail=0 skip=0 total=1",
+            "AXTEST_SUITE_OK",
+        ]
+
+    def vcpu_guest_lines(self):
+        lines = ["VCPU_PERF_LOAD_READY cpu=0"]
+        for index in range(6):
+            prefix = "[VM 1] " if index % 2 else ""
+            lines.append(
+                f"{prefix}VCPU_PERF_SAMPLE index={index} "
+                f"blocks={1000000 + index * 1000} "
+                f"elapsed_ns={3000000000 + index} timer_wakes={3000 + index} "
+                f"checksum={1 + index}"
+            )
+        lines.extend([
+            "[VM 1] VCPU_PERF_DONE windows=5",
+            "VCPU_PERF_RESULT blocks_per_second=535208.14 baseline=364822.00 "
+            "threshold=328339.80 "
+            "samples=[464474.50, 474474.50, 535208.14, 550000.00, 560000.00]",
+            "VCPU_PERF_PASS",
+        ])
+        return lines
+
+    def vcpu_log(self):
+        return "\n".join([
+            *self.vcpu_guest_lines(),
+            *self.axtest_pass_lines(self.vcpu_module, self.vcpu_case),
+        ])
+
+    def task_guest_lines(self, *, pmu=True):
+        lines = []
+        if pmu:
+            lines.append("TASK_SWITCH_PROFILE=pmu")
+        for index in range(30):
+            prefix = "[VM 1] " if index % 2 else ""
+            lines.append(
+                f"{prefix}AXVISOR_TASK_SWITCH_GROUP_SUMMARY index={index} "
+                "samples_per_direction=5000000 "
+                f"avg_cycles={650 + index % 10} min_cycles=617 "
+                f"max_cycles={4700 + index % 10}"
+            )
+        lines.extend([
+            "TASK_SWITCH_SUMMARY rounds=30 samples_per_round=10000000 "
+            "avg_ns=847 avg_cycles=656",
+            "[VM 1] Bencher end",
+        ])
+        return lines
+
+    def task_log(self, *, pmu=True):
+        return "\n".join([
+            *self.task_guest_lines(pmu=pmu),
+            *self.axtest_pass_lines(self.task_module, self.task_case),
+        ])
+
+    def assert_formal_rejected(self, check_id, log_text):
+        with self.assertRaises(ValueError):
+            ci_perf_report.render_report(check_id, "Formal AxVisor", log_text)
+        with self.assertRaises(ValueError):
+            ci_perf_report.render_benchmarks(log_text, check_id)
+
+    def assert_cases_rejected(self, check_id, cases):
+        for name, log_text in cases.items():
+            with self.subTest(name=name):
+                self.assert_formal_rejected(check_id, log_text)
+
+    def move_host_before(self, log_text, marker):
+        lines = log_text.splitlines()
+        host = [line for line in lines if line.startswith(("ok 1 ", "AXTEST_"))]
+        body = [line for line in lines if line not in host]
+        position = next(i for i, line in enumerate(body) if marker in line)
+        return "\n".join([*body[:position], *host, *body[position:]])
+
+    def test_formal_ktest_contract_accepts_complete_host_success(self):
+        vcpu_log = self.vcpu_log()
+        vcpu_report = ci_perf_report.render_report(self.vcpu_id, self.vcpu_name, vcpu_log)
+        self.assertIn(
+            "| 535208.14 | 364822.00 | 328339.80 | "
+            "[464474.50, 474474.50, 535208.14, 550000.00, 560000.00] |",
+            vcpu_report,
+        )
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(vcpu_log, self.vcpu_id),
+            [{"name": "vcpu-perf/blocks_per_second", "unit": "blocks/s", "value": 535208.14}],
+        )
+
+        task_log = self.task_log()
+        task_report = ci_perf_report.render_report(self.task_id, self.task_name, task_log)
+        self.assertIn("#### Task switch cycles (PMU, no GPIO)", task_report)
+        self.assertIn("| 0 | 5000000 | 650 | 617 | 4700 |", task_report)
+        task_metrics = ci_perf_report.render_benchmarks(task_log, self.task_id)
+        self.assertEqual(len(task_metrics), 30)
+        self.assertEqual(
+            task_metrics[0],
+            {"name": "task-switch-pmu/avg_cycles/index-0", "unit": "cycles", "value": 650.0},
+        )
+        self.assertEqual(
+            task_metrics[-1],
+            {"name": "task-switch-pmu/avg_cycles/index-29", "unit": "cycles", "value": 659.0},
+        )
+        legacy = "\n".join(self.task_guest_lines(pmu=False))
+        self.assertEqual(
+            {
+                metric["name"].split("/", 1)[0]
+                for metric in ci_perf_report.render_benchmarks(legacy)
+            },
+            {"task-switch"},
+        )
+        self.assertIn(
+            "#### Task switch cycles (per group)",
+            ci_perf_report.render_report("task-switch", "Legacy", legacy),
+        )
+
+    def test_formal_ktest_contract_rejects_host_failure_and_truncation(self):
+        task_failure = "\n".join([
+            *self.task_guest_lines(),
+            "AXVM_TEST_FAILED workload outcome: Err(destroy VMs and join control tasks)",
+            "not ok 1 task_switch::tests::fifo_guest_task_switch_measurement # test failed",
+            "AXTEST_CASE status=fail module=task_switch::tests "
+            "name=fifo_guest_task_switch_measurement reason=test failed",
+            "AXTEST_SUMMARY pass=0 fail=1 skip=0 total=1",
+        ])
+        self.assert_formal_rejected(self.task_id, task_failure)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log, report, output = (
+                root / "task.log",
+                root / "report.md",
+                root / "metrics.json",
+            )
+            log.write_text(task_failure, encoding="utf-8")
+            args = [
+                "ci_perf_report.py",
+                "--check-id", self.task_id,
+                "--check-name", self.task_name,
+                "--log", str(log),
+                "--output", str(report),
+                "--json-output", str(output),
+            ]
+            stderr = io.StringIO()
+            with patch.object(sys, "argv", args), redirect_stderr(stderr):
+                self.assertEqual(ci_perf_report.main(), 1)
+            self.assertFalse(report.exists())
+            self.assertFalse(output.exists())
+            self.assertIn("performance report failed", stderr.getvalue())
+
+        summary = "AXTEST_SUMMARY pass=1 fail=0 skip=0 total=1"
+        for check_id, base, name in (
+            (self.vcpu_id, self.vcpu_log(), self.vcpu_case),
+            (self.task_id, self.task_log(), self.task_case),
+        ):
+            cases = {
+                "missing suite": base.removesuffix("\nAXTEST_SUITE_OK"),
+                "duplicate suite": base + "\nAXTEST_SUITE_OK",
+                "wrong case": base.replace(
+                    f"name={name}", f"name={name}_other", 1
+                ),
+                "summary failure": base.replace(
+                    summary, "AXTEST_SUMMARY pass=1 fail=1 skip=0 total=1"
+                ),
+                "out-of-order": base.replace(
+                    f"{summary}\nAXTEST_SUITE_OK",
+                    f"AXTEST_SUITE_OK\n{summary}",
+                ),
+                "host failure": base + "\nAXVM_TEST_FAILED teardown failed",
+                "ktap failure": base
+                + "\nnot ok 1 vcpu_perf::tests::other # test failed",
+            }
+            for case_name, log_text in cases.items():
+                with self.subTest(check_id=check_id, case=case_name):
+                    self.assert_formal_rejected(check_id, log_text)
+
+    def test_formal_vcpu_perf_rejects_incomplete_duplicate_invalid_and_mixed_metrics(self):
+        base = self.vcpu_log()
+        lines = base.splitlines()
+        sample = next(line for line in lines if "VCPU_PERF_SAMPLE index=5 " in line)
+        result = next(line for line in lines if "VCPU_PERF_RESULT " in line)
+        sample_lines = [line for line in lines if "VCPU_PERF_SAMPLE " in line]
+        swapped_samples = (
+            base.replace(sample_lines[2], "__SAMPLE_2__")
+            .replace(sample_lines[3], sample_lines[2])
+            .replace("__SAMPLE_2__", sample_lines[3])
+        )
+        cases = {
+            "missing load ready": "\n".join(
+                line for line in lines if "VCPU_PERF_LOAD_READY " not in line
+            ),
+            "wrong load cpu": base.replace("cpu=0", "cpu=1", 1),
+            "missing sample": "\n".join(
+                line for line in lines if "VCPU_PERF_SAMPLE index=5 " not in line
+            ),
+            "duplicate sample": "\n".join([*lines, sample]),
+            "out-of-order sample": swapped_samples,
+            "zero blocks": base.replace("blocks=1000000 ", "blocks=0 ", 1),
+            "zero elapsed": base.replace(
+                "elapsed_ns=3000000000 ", "elapsed_ns=0 ", 1
+            ),
+            "missing done": "\n".join(
+                line for line in lines if "VCPU_PERF_DONE " not in line
+            ),
+            "wrong window count": base.replace("windows=5", "windows=4", 1),
+            "huge window count": base.replace(
+                "windows=5", "windows=999999999999999999999", 1
+            ),
+            "missing result": "\n".join(
+                line for line in lines if "VCPU_PERF_RESULT " not in line
+            ),
+            "duplicate result": "\n".join([*lines, result]),
+            "short samples": base.replace(", 560000.00", "", 1),
+            "negative rate": base.replace(
+                "blocks_per_second=535208.14", "blocks_per_second=-1", 1
+            ),
+            "non-positive sample": base.replace("[464474.50", "[-1", 1),
+            "non-finite rate": base.replace("535208.14", "NaN", 1),
+            "missing field": base.replace("baseline=364822.00 ", "", 1),
+            "missing guest pass": "\n".join(
+                line for line in lines if line != "VCPU_PERF_PASS"
+            ),
+            "host before done": self.move_host_before(base, "VCPU_PERF_DONE"),
+            "guest failure": base + "\nVCPU_PERF_FAIL reason=test",
+            "mixed ivshmem": base + "\nAXVISOR_IVSHMEM_BENCH_RESULT=PASS cases=1",
+            "mixed starry": base + "\nBLOCK_BENCH_RESULT op=read round=1 mib_s=1",
+            "mixed task profile": base + "\nTASK_SWITCH_PROFILE=pmu",
+        }
+        self.assert_cases_rejected(self.vcpu_id, cases)
+
+    def test_formal_task_switch_rejects_incomplete_duplicate_invalid_and_mixed_metrics(self):
+        base = self.task_log()
+        lines = base.splitlines()
+        group = next(
+            line for line in lines if "GROUP_SUMMARY index=0 " in line
+        )
+        group_lines = [line for line in lines if "GROUP_SUMMARY " in line]
+        swapped_groups = (
+            base.replace(group_lines[0], "__GROUP_0__")
+            .replace(group_lines[1], group_lines[0])
+            .replace("__GROUP_0__", group_lines[1])
+        )
+        without_profile = base.replace("TASK_SWITCH_PROFILE=pmu\n", "", 1)
+        cases = {
+            "missing profile": without_profile,
+            "wrong profile": base.replace(
+                "TASK_SWITCH_PROFILE=pmu", "TASK_SWITCH_PROFILE=gpio", 1
+            ),
+            "duplicate profile": base + "\nTASK_SWITCH_PROFILE=pmu",
+            "out-of-order profile": without_profile.replace(
+                group + "\n",
+                group + "\nTASK_SWITCH_PROFILE=pmu\n",
+                1,
+            ),
+            "missing group": "\n".join(
+                line for line in lines if "GROUP_SUMMARY index=29 " not in line
+            ),
+            "duplicate group": "\n".join([*lines, group]),
+            "out-of-order group": swapped_groups,
+            "out-of-range index": base.replace("index=29 ", "index=30 ", 1),
+            "zero switch samples": base.replace(
+                "samples_per_direction=5000000 ",
+                "samples_per_direction=0 ",
+                1,
+            ),
+            "zero pmu cycles": base.replace("avg_cycles=650 ", "avg_cycles=0 ", 1),
+            "missing summary": "\n".join(
+                line for line in lines if "TASK_SWITCH_SUMMARY " not in line
+            ),
+            "round mismatch": base.replace("rounds=30", "rounds=29", 1),
+            "huge round count": base.replace(
+                "rounds=30", "rounds=999999999999999999999", 1
+            ),
+            "zero summary load": base.replace(
+                "samples_per_round=10000000", "samples_per_round=0", 1
+            ),
+            "missing bencher end": "\n".join(
+                line for line in lines if not line.endswith("Bencher end")
+            ),
+            "host before bencher": self.move_host_before(base, "Bencher end"),
+            "invalid avg cycles": base.replace(
+                "avg_cycles=650 ", "avg_cycles=abc ", 1
+            ),
+            "invalid cycle range": base.replace(
+                "max_cycles=4700", "max_cycles=600", 1
+            ),
+            "missing group field": base.replace("min_cycles=617 ", "", 1),
+            "mixed vcpu": base
+            + "\nVCPU_PERF_SAMPLE index=0 blocks=1 elapsed_ns=1 "
+            "timer_wakes=0 checksum=0",
+            "mixed starry": base + "\nBLOCK_BENCH_RESULT op=read round=1 mib_s=1",
+        }
+        self.assert_cases_rejected(self.task_id, cases)
+
+
+class StarryPairedPerformanceTests(unittest.TestCase):
+    check_id = "starry-performance-sysbench"
+    check_name = "Starry performance · sysbench matrix"
+    case = "benchmark/sysbench"
+
+    def sysbench_segment(
+        self,
+        rate=100,
+        *,
+        seconds=3,
+        cpus=None,
+        mode="matrix",
+        bundle="a" * 64,
+    ):
+        if cpus is None:
+            cpus = 8 if mode == "board" else 4
+        affinity = " ".join(str(cpu) for cpu in range(cpus)) if mode == "board" else "unprobed"
+        lines = [
+            f"SYSBENCH_BEGIN schema=1 mode={mode} seconds={seconds} prime=20000 cpus={cpus}",
+            "ENV uname=Linux test-host",
+            f"ENV affinity={affinity}",
+        ]
+        if mode == "board":
+            lines.append(f"ENV bundle_sha256={bundle}")
+        cases = []
+        if mode == "board":
+            for cpu in affinity.split():
+                cases.extend((f"probe-{cpu}", f"membw-{cpu}", f"pinned-{cpu}"))
+        cases.extend(f"cpu-{n}" for n in (1, 2, 4, 8) if n <= cpus)
+        cases.extend(("threads", "mutex", "memory"))
+        for case in cases:
+            lines.append(f"CASE_BEGIN {case}")
+            if case.startswith("probe-"):
+                cpu = case.removeprefix("probe-")
+                lines.append(
+                    f"CPUPROBE req={cpu} landed={cpu} iters=16000000 "
+                    f"sec=0.125155346 ips={rate * 1000000} sink=282be88e4d8266ce"
+                )
+            elif case.startswith("membw-"):
+                cpu = case.removeprefix("membw-")
+                lines.append(
+                    f"MEMBW core={cpu} landed={cpu} mb=32 firsttouch_s=0.01 "
+                    f"memcpy_GBps={rate / 10:.6f} "
+                    f"read_GBps={rate / 5:.6f} acc=8080808080800000"
+                )
+            elif case == "memory":
+                lines.extend([
+                    f"Total operations: 256 ( {rate:.2f} per second)",
+                    f"256.00 MiB transferred ({rate:.2f} MiB/sec)",
+                    f"total time: {seconds}.0009s",
+                    "total number of events: 256",
+                ])
+            elif case.startswith(("cpu-", "pinned-")):
+                lines.extend([
+                    f"total number of events: {rate * seconds}",
+                    f"total time: {seconds}.0009s",
+                    f"events per second: {rate:.2f}",
+                    f"METRIC {case} events_per_second {rate:.2f}",
+                ])
+            else:
+                lines.extend([
+                    f"total number of events: {rate * seconds}",
+                    f"total time: {seconds}.0009s",
+                ])
+            lines.append(f"CASE_END {case}")
+        lines.append("SYSBENCH_DONE")
+        return lines
+
+    def paired_log(self, linux_lines, starry_lines, *, case=None):
+        case = case or self.case
+        return "\n".join([
+            f"TG_BENCH_BEGIN os=linux case={case}",
+            *linux_lines,
+            f"TG_BENCH_END os=linux case={case}",
+            f"TG_BENCH_BEGIN os=starry case={case}",
+            *starry_lines,
+            f"TG_BENCH_END os=starry case={case}",
+            "",
+        ])
+
+    def tennis_segment(self, scale=1, *, warmup=True):
+        runs, images = 5, 3
+        stages = {
+            "decode": 10,
+            "resize": 20,
+            "preprocess": 30,
+            "forward": 40,
+            "postprocess": 50,
+            "total": 120,
+        }
+        lines = ["AKARS_TENNIS_PIPELINE mode=software"]
+        if warmup:
+            lines.append(f"AKARS_TENNIS_WARMUP_DONE runs=1 images={images}")
+        for run in range(1, runs + 1):
+            for image in range(images):
+                path = f"validation/tennis-ball-{image}.jpg"
+                lines.extend([
+                    f"AKARS_TENNIS_RESULT image={image} path={path} "
+                    f"detections=1 run={run}",
+                    f"AKARS_TENNIS_DET image={image} cls=0 class=tennis_ball "
+                    "score_q10000=9531 confidence_percent=95.31 left=10 top=20 "
+                    f"right=30 bottom=40 run={run}",
+                    f"AKARS_TENNIS_TIMING image={image} pipeline=software "
+                    f"preprocess_us={stages['preprocess'] * scale} "
+                    f"forward_us={stages['forward'] * scale} "
+                    f"postprocess_us={stages['postprocess'] * scale} "
+                    f"total_us={stages['total'] * scale} run={run} "
+                    f"decode_us={stages['decode'] * scale} "
+                    f"resize_us={stages['resize'] * scale}",
+                ])
+        lines.append(f"AKARS_TENNIS_VALIDATE_PASS images={images}")
+        timing_fields = " ".join(
+            f"{stage}_us_{stat}={(value + offset) * scale}"
+            for stage, value in stages.items()
+            for stat, offset in (("avg", 2), ("p50", 0), ("p95", 4))
+        )
+        lines.append(
+            f"AKARS_TENNIS_BENCH_RESULT pipeline=software "
+            f"measured_runs={runs} images={images} samples={runs * images} "
+            f"{timing_fields}"
+        )
+        return lines
+
+    def test_formal_pair_emits_paired_starry_and_prefixed_linux_metrics(self):
+        log_text = self.paired_log(
+            self.sysbench_segment(50), self.sysbench_segment(100)
+        )
+        report = ci_perf_report.render_report(self.check_id, self.check_name, log_text)
+        self.assertIn("#### Starry benchmark metrics", report)
+        self.assertIn("| name | unit | Starry | Linux | Starry / Linux |", report)
+        self.assertIn("| sysbench/cpu-1 | events/s | 100.0 | 50.0 | 2.0000 |", report)
+        self.assertIn("Ratio = Starry / Linux; ratio is blank when Linux = 0.", report)
+
+        metrics = ci_perf_report.render_benchmarks(log_text, self.check_id)
+        self.assertEqual(len(metrics), 6)
+        self.assertEqual(
+            [metric["name"] for metric in metrics],
+            [
+                "sysbench/cpu-1",
+                "linux/sysbench/cpu-1",
+                "sysbench/cpu-2",
+                "linux/sysbench/cpu-2",
+                "sysbench/cpu-4",
+                "linux/sysbench/cpu-4",
+            ],
+        )
+        self.assertEqual(metrics[0]["value"], 100.0)
+        self.assertEqual(metrics[1]["value"], 50.0)
+        self.assertEqual({metric["unit"] for metric in metrics}, {"events/s"})
+
+    def test_formal_pair_leaves_ratio_empty_when_linux_value_is_zero(self):
+        linux = [
+            line.replace(
+                "METRIC cpu-1 events_per_second 50.00",
+                "METRIC cpu-1 events_per_second 0.00",
+            )
+            for line in self.sysbench_segment(50)
+        ]
+        log_text = self.paired_log(
+            linux, self.sysbench_segment(100)
+        )
+        report = ci_perf_report.render_report(self.check_id, self.check_name, log_text)
+        self.assertIn("| sysbench/cpu-1 | events/s | 100.0 | 0.0 |  |", report)
+        self.assertNotIn("inf", report.lower())
+        self.assertNotIn("nan", report.lower())
+
+    def test_formal_pair_rejects_marker_failure_sample_and_workload_violations(self):
+        linux = self.sysbench_segment(50)
+        starry = self.sysbench_segment(100)
+        valid = self.paired_log(linux, starry)
+        self.assertIsNotNone(ci_perf_report.render_report(self.check_id, self.check_name, valid))
+
+        cases = {
+            "malformed linux begin": valid.replace(
+                f"TG_BENCH_BEGIN os=linux case={self.case}",
+                "TG_BENCH_BEGIN os=linux",
+                1,
+            ),
+            "missing linux end": valid.replace(
+                f"TG_BENCH_END os=linux case={self.case}\n", "", 1
+            ),
+            "missing starry begin": valid.replace(
+                f"TG_BENCH_BEGIN os=starry case={self.case}\n", "", 1
+            ),
+            "duplicate marker": valid + f"TG_BENCH_END os=starry case={self.case}\n",
+            "wrong marker case": self.paired_log(
+                linux, starry, case="benchmark/qemu/ltp-hackbench"
+            ),
+            "single-sided formal log": "\n".join(starry) + "\n",
+            "failure in segment": self.paired_log(
+                ["SYSBENCH_FAILED case=cpu-1", *linux], starry
+            ),
+            "non-finite metric": self.paired_log(
+                [
+                    line.replace("events_per_second 50.00", "events_per_second nan")
+                    for line in linux
+                ],
+                starry,
+            ),
+            "duplicate metric": self.paired_log(
+                [
+                    *linux[:linux.index("METRIC cpu-1 events_per_second 50.00")],
+                    "METRIC cpu-1 events_per_second 50.00",
+                    *linux[linux.index("METRIC cpu-1 events_per_second 50.00"):],
+                ],
+                starry,
+            ),
+            "partial case set": self.paired_log(
+                [
+                    line for line in linux
+                    if not line.startswith(("CASE_BEGIN memory", "CASE_END memory"))
+                    and "memory" not in line
+                ],
+                starry,
+            ),
+            "both sides partial case set": self.paired_log(
+                [line for line in linux if "memory" not in line],
+                [line for line in starry if "memory" not in line],
+            ),
+            "linux wrapper failure": self.paired_log(
+                ["LINUX_RT_SYSBENCH_FAILED status=1", *linux], starry
+            ),
+            "different workload": self.paired_log(
+                self.sysbench_segment(50, seconds=5), starry
+            ),
+        }
+        for name, log_text in cases.items():
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_report(self.check_id, self.check_name, log_text)
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_benchmarks(log_text, self.check_id)
+
+        wrong_order = "\n".join([
+            f"TG_BENCH_BEGIN os=starry case={self.case}",
+            *starry,
+            f"TG_BENCH_END os=starry case={self.case}",
+            f"TG_BENCH_BEGIN os=linux case={self.case}",
+            *linux,
+            f"TG_BENCH_END os=linux case={self.case}",
+        ])
+        crossed = "\n".join([
+            f"TG_BENCH_BEGIN os=linux case={self.case}",
+            f"TG_BENCH_BEGIN os=starry case={self.case}",
+            *linux,
+            f"TG_BENCH_END os=linux case={self.case}",
+            *starry,
+            f"TG_BENCH_END os=starry case={self.case}",
+        ])
+        for name, log_text in (("wrong order", wrong_order), ("crossed", crossed)):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                ci_perf_report.render_report(self.check_id, self.check_name, log_text)
+
+        with self.assertRaisesRegex(ValueError, "unsupported formal Starry performance check"):
+            ci_perf_report.render_benchmarks(valid, "starry-performance-unknown")
+
+    def test_cli_does_not_write_partial_files_for_incomplete_formal_pair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "benchmark.log"
+            report = root / "report.md"
+            output = root / "metrics.json"
+            log.write_text("\n".join(self.sysbench_segment(100)) + "\n", encoding="utf-8")
+            args = [
+                "ci_perf_report.py",
+                "--check-id", self.check_id,
+                "--check-name", self.check_name,
+                "--log", str(log),
+                "--output", str(report),
+                "--json-output", str(output),
+            ]
+            stderr = io.StringIO()
+            with patch.object(sys, "argv", args), redirect_stderr(stderr):
+                self.assertEqual(ci_perf_report.main(), 1)
+            self.assertFalse(report.exists())
+            self.assertFalse(output.exists())
+            self.assertIn("performance report failed", stderr.getvalue())
+
+    def test_cli_reuses_single_parse_for_report_and_json(self):
+        log_text = self.paired_log(
+            self.sysbench_segment(50), self.sysbench_segment(100)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "benchmark.log"
+            report = root / "report.md"
+            output = root / "metrics.json"
+            log.write_text(log_text, encoding="utf-8")
+            args = [
+                "ci_perf_report.py",
+                "--check-id", self.check_id,
+                "--check-name", self.check_name,
+                "--log", str(log),
+                "--output", str(report),
+                "--json-output", str(output),
+            ]
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(
+                    ci_perf_report,
+                    "_parse_report_data",
+                    wraps=ci_perf_report._parse_report_data,
+                ) as parse,
+            ):
+                self.assertEqual(ci_perf_report.main(), 0)
+            parse.assert_called_once_with(self.check_id, log_text)
+            self.assertTrue(report.exists())
+            self.assertTrue(output.exists())
+
+    def test_ansi_output_and_echoed_log_text_do_not_change_metrics(self):
+        linux = self.sysbench_segment(50)
+        starry = self.sysbench_segment(100)
+
+        def colored(line):
+            return f"\x1b[0m{line}\x1b[0m"
+
+        log_text = "\n".join([
+            colored(f"TG_BENCH_BEGIN os=linux case={self.case}"),
+            colored("TG_BENCH_LINUX_READY=Linux root@linux:~#"),
+            colored("boot log: METRIC cpu-1 events_per_second 999.00"),
+            *(colored(line) for line in linux),
+            colored("[axbuild] qemu run benchmark/sysbench done"),
+            colored(f"TG_BENCH_END os=linux case={self.case}"),
+            colored(f"TG_BENCH_BEGIN os=starry case={self.case}"),
+            *(colored(line) for line in starry),
+            colored(f"TG_BENCH_END os=starry case={self.case}"),
+            "",
+        ])
+        metrics = ci_perf_report.render_benchmarks(log_text, self.check_id)
+        by_name = {metric["name"]: metric for metric in metrics}
+        self.assertEqual(by_name["sysbench/cpu-1"]["value"], 100.0)
+        self.assertEqual(by_name["linux/sysbench/cpu-1"]["value"], 50.0)
+        report = ci_perf_report.render_report(self.check_id, self.check_name, log_text)
+        self.assertIn(
+            "| sysbench/cpu-1 | events/s | 100.0 | 50.0 | 2.0000 |",
+            report,
+        )
+
+        single_side = colored("BLOCK_BENCH_RESULT op=read round=5 mib_s=123.4")
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(single_side),
+            [{"name": "block-io/read", "unit": "MiB/s", "value": 123.4}],
+        )
+
+    def test_manual_sysbench_board_pair_uses_board_namespace_and_mode(self):
+        board_id = "starry-performance-sysbench-board"
+        board_log = self.paired_log(
+            self.sysbench_segment(50, mode="board"),
+            self.sysbench_segment(100, mode="board"),
+        )
+        report = ci_perf_report.render_report(
+            board_id, "Starry performance · sysbench board", board_log
+        )
+        metrics = ci_perf_report.render_benchmarks(board_log, board_id)
+        names = {metric["name"] for metric in metrics}
+        self.assertEqual(len(metrics), 24)
+        self.assertIn("sysbench-board/pinned-0", names)
+        self.assertIn("linux/sysbench-board/cpu-8", names)
+        self.assertFalse(
+            any(
+                name.startswith(("sysbench/", "linux/sysbench/"))
+                for name in names
+            )
+        )
+        self.assertIn(
+            "| sysbench-board/cpu-1 | events/s | 100.0 | 50.0 | 2.0000 |",
+            report,
+        )
+
+        auto_metrics = ci_perf_report.render_benchmarks(board_log)
+        self.assertEqual(len(auto_metrics), 24)
+        self.assertIn("sysbench-board/cpu-1", {m["name"] for m in auto_metrics})
+
+        matrix_log = self.paired_log(
+            self.sysbench_segment(50), self.sysbench_segment(100)
+        )
+        for check_id, log_text in (
+            (self.check_id, board_log),
+            (board_id, matrix_log),
+        ):
+            with self.subTest(check_id=check_id):
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_report(check_id, "Sysbench", log_text)
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_benchmarks(log_text, check_id)
+
+    def test_manual_sysbench_board_rejects_protocol_and_workload_violations(self):
+        board_id = "starry-performance-sysbench-board"
+        linux = self.sysbench_segment(50, mode="board")
+        starry = self.sysbench_segment(100, mode="board")
+        matrix_linux = self.sysbench_segment(50)
+        matrix_starry = self.sysbench_segment(100)
+        board_threads = list(starry)
+        board_threads.insert(
+            board_threads.index("CASE_BEGIN threads") + 1,
+            "METRIC threads events_per_second 100.00",
+        )
+        matrix_threads = list(matrix_linux)
+        matrix_threads.insert(
+            matrix_threads.index("CASE_BEGIN threads") + 1,
+            "METRIC threads events_per_second 50.00",
+        )
+        cases = {
+            "bundle mismatch": (
+                board_id,
+                self.paired_log(
+                    linux,
+                    self.sysbench_segment(100, mode="board", bundle="b" * 64),
+                ),
+            ),
+            "affinity mismatch": (
+                board_id,
+                self.paired_log(
+                    linux,
+                    [
+                        line.replace(
+                            "ENV affinity=0 1 2 3 4 5 6 7",
+                            "ENV affinity=1 0 2 3 4 5 6 7",
+                        )
+                        for line in starry
+                    ],
+                ),
+            ),
+            "missing pinned metric": (
+                board_id,
+                self.paired_log(
+                    linux,
+                    [
+                        line
+                        for line in starry
+                        if line != "METRIC pinned-0 events_per_second 100.00"
+                    ],
+                ),
+            ),
+            "missing CPU metric": (
+                board_id,
+                self.paired_log(
+                    linux,
+                    [
+                        line
+                        for line in starry
+                        if line != "METRIC cpu-1 events_per_second 100.00"
+                    ],
+                ),
+            ),
+            "unexpected board threads metric": (
+                board_id,
+                self.paired_log(linux, board_threads),
+            ),
+            "incomplete board case set": (
+                board_id,
+                self.paired_log(
+                    linux,
+                    [
+                        line
+                        for line in starry
+                        if not line.startswith(
+                            ("CASE_BEGIN memory", "CASE_END memory")
+                        )
+                    ],
+                ),
+            ),
+            "missing completion": (
+                board_id,
+                self.paired_log(
+                    linux,
+                    [line for line in starry if line != "SYSBENCH_DONE"],
+                ),
+            ),
+            "missing matrix CPU metric": (
+                self.check_id,
+                self.paired_log(
+                    [
+                        line
+                        for line in matrix_linux
+                        if line != "METRIC cpu-1 events_per_second 50.00"
+                    ],
+                    matrix_starry,
+                ),
+            ),
+            "unexpected matrix threads metric": (
+                self.check_id,
+                self.paired_log(matrix_threads, matrix_starry),
+            ),
+        }
+        for name, (check_id, log_text) in cases.items():
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_report(check_id, "Sysbench", log_text)
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_benchmarks(log_text, check_id)
+
+    def test_tg_bench_boundaries_never_fall_back_to_generic(self):
+        linux = self.sysbench_segment(50)
+        starry = self.sysbench_segment(100)
+        valid = self.paired_log(linux, starry)
+        single_side = "\n".join([
+            f"TG_BENCH_BEGIN os=linux case={self.case}",
+            *linux,
+            f"TG_BENCH_END os=linux case={self.case}",
+            "",
+        ])
+        block_bad = self.paired_log(
+            ["BLOCK_BENCH_MISMATCH phase=read"],
+            ["BLOCK_BENCH_RESULT op=read round=5 mib_s=1"],
+            case="benchmark/block-io-bench",
+        )
+        for check_id, log_text in (
+            ("manual", valid),
+            ("manual", single_side),
+            (self.check_id, single_side),
+            ("manual", block_bad),
+        ):
+            with self.subTest(check_id=check_id, log=log_text[:40]):
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_report(check_id, "Manual", log_text)
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_benchmarks(log_text, check_id)
+
+        with self.assertRaises(ValueError):
+            ci_perf_report.render_starry_benchmarks(valid)
+        with self.assertRaises(ValueError):
+            ci_perf_report.render_benchmarks(single_side)
+        with self.assertRaises(ValueError):
+            ci_perf_report.render_benchmarks(block_bad)
+        with self.assertRaises(ValueError):
+            ci_perf_report.render_benchmarks(
+                self.paired_log(linux, starry, case="benchmark/unknown")
+            )
+
+        auto = ci_perf_report.render_benchmarks(valid)
+        self.assertEqual(len(auto), 6)
+        self.assertEqual(auto[0]["name"], "sysbench/cpu-1")
+        self.assertIn("linux/sysbench/cpu-1", {metric["name"] for metric in auto})
+
+    def test_manual_tennis_yolo_pair_validates_inference_loop(self):
+        manual_id = "starry-performance-aka00-tennis-yolo"
+        case = "benchmark/aka00-tennis-yolo"
+        log_text = self.paired_log(
+            self.tennis_segment(1), self.tennis_segment(2), case=case
+        )
+        report = ci_perf_report.render_report(manual_id, "Tennis YOLO", log_text)
+        metrics = ci_perf_report.render_benchmarks(log_text, manual_id)
+        names = {metric["name"] for metric in metrics}
+        self.assertEqual(len(metrics), 12)
+        self.assertIn(
+            "| tennis-yolo/decode_us_p50 | us | 20.0 | 10.0 | 2.0000 |",
+            report,
+        )
+        self.assertIn("tennis-yolo/total_us_p50", names)
+        self.assertIn("linux/tennis-yolo/forward_us_p50", names)
+
+        auto_metrics = ci_perf_report.render_benchmarks(log_text)
+        self.assertEqual(len(auto_metrics), 12)
+        self.assertEqual(auto_metrics[0]["name"], "tennis-yolo/decode_us_p50")
+
+    def test_manual_tennis_yolo_rejects_incomplete_or_failed_inference(self):
+        manual_id = "starry-performance-aka00-tennis-yolo"
+        case = "benchmark/aka00-tennis-yolo"
+        linux = self.tennis_segment(1)
+        starry = self.tennis_segment(2)
+        detection = next(
+            line for line in starry if line.startswith("AKARS_TENNIS_DET ")
+        )
+        timing = next(
+            line for line in starry if line.startswith("AKARS_TENNIS_TIMING ")
+        )
+        without_detection = list(starry)
+        without_detection.remove(detection)
+        without_timing = list(starry)
+        without_timing.remove(timing)
+        bench_line = next(
+            line for line in starry if line.startswith("AKARS_TENNIS_BENCH_RESULT ")
+        )
+        cases = {
+            "pipeline mismatch": self.paired_log(
+                linux,
+                ["AKARS_TENNIS_PIPELINE mode=jpu scale=half", *starry[1:]],
+                case=case,
+            ),
+            "missing warmup": self.paired_log(
+                linux, self.tennis_segment(2, warmup=False), case=case
+            ),
+            "missing validation": self.paired_log(
+                linux,
+                [
+                    line
+                    for line in starry
+                    if not line.startswith("AKARS_TENNIS_VALIDATE_PASS ")
+                ],
+                case=case,
+            ),
+            "missing detection": self.paired_log(
+                linux, without_detection, case=case
+            ),
+            "missing timing": self.paired_log(linux, without_timing, case=case),
+            "detection count mismatch": self.paired_log(
+                linux,
+                [
+                    line.replace("detections=1", "detections=2", 1)
+                    if line.startswith("AKARS_TENNIS_RESULT image=0 ")
+                    else line
+                    for line in starry
+                ],
+                case=case,
+            ),
+            "missing p50 field": self.paired_log(
+                linux,
+                [
+                    re.sub(r" total_us_p50=\d+", "", line, count=1)
+                    if line == bench_line
+                    else line
+                    for line in starry
+                ],
+                case=case,
+            ),
+            "run out of range": self.paired_log(
+                linux,
+                [
+                    line.replace("run=1", "run=6", 1)
+                    if line.startswith("AKARS_TENNIS_RESULT image=0 ")
+                    else line
+                    for line in starry
+                ],
+                case=case,
+            ),
+            "validate failure": self.paired_log(
+                linux,
+                [*starry, "AKARS_TENNIS_VALIDATE_FAIL reason=test"],
+                case=case,
+            ),
+            "wrapper failure": self.paired_log(
+                linux,
+                [*starry, "STARRY_AKA00_TENNIS_BENCH_FAILED reason=test"],
+                case=case,
+            ),
+        }
+        for name, log_text in cases.items():
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_report(manual_id, "Tennis YOLO", log_text)
+                with self.assertRaises(ValueError):
+                    ci_perf_report.render_benchmarks(log_text, manual_id)
+
+    def test_block_rw_result_protocol_is_strict_and_works_offline(self):
+        check_id = "starry-performance-block-rw-orangepi-5-plus"
+        case = "benchmark/block-rw-bench"
+
+        def segment(scale=1):
+            return [
+                "block-rw-bench: root_device=/dev/mmcblk0 "
+                "controller=rk3588-dwcmshc-emmc",
+                "block-rw-bench: io_model=buffered-file write_scope=write-syscalls "
+                "fsync=false request_bytes=512 max_transfer_bytes=default "
+                "boundary_coverage=partial drop_caches= "
+                "boundary=full-file-stack-not-raw-request-latency",
+                "block-rw-bench: root_device=/dev/mmcblk0 "
+                "controller=rk3588-dwcmshc-emmc status=ok",
+                "block-rw-bench: io_model=buffered-file write_scope=write-syscalls "
+                "fsync=false request_bytes=512 max_transfer_bytes=512 "
+                "boundary_coverage=partial drop_caches=false "
+                "boundary=full-file-stack-not-raw-request-latency",
+                "block-rw-bench: case=sector io_size=512 bytes=1024 "
+                f"write_mib_s={10 * scale}.0 read_mib_s={8 * scale}.0 "
+                "fsync_ms=0 verify=ok",
+                "block-rw-bench: result case=sector io_size=512 bytes=1024 operations=2 "
+                f"write_bytes_per_sec={1000 * scale} read_bytes_per_sec={800 * scale} "
+                f"write_p50_ns={10 * scale} write_p95_ns={20 * scale} "
+                f"write_p99_ns={30 * scale} read_p50_ns={11 * scale} "
+                f"read_p95_ns={21 * scale} read_p99_ns={31 * scale}",
+                "block-rw-bench: case=page io_size=4096 bytes=1024 "
+                f"write_mib_s={9 * scale}.0 read_mib_s={7 * scale}.0 "
+                "fsync_ms=0 verify=ok",
+                "block-rw-bench: result case=page io_size=4096 bytes=1024 operations=2 "
+                f"write_bytes_per_sec={900 * scale} read_bytes_per_sec={700 * scale} "
+                f"write_p50_ns={40 * scale} write_p95_ns={50 * scale} "
+                f"write_p99_ns={60 * scale} read_p50_ns={41 * scale} "
+                f"read_p95_ns={51 * scale} read_p99_ns={61 * scale}",
+                "block-rw-bench: case=multitask tasks=8 io_size=4096 "
+                f"bytes_per_task=1024 elapsed_ms={10 * scale} fsync=false verify=ok",
+                "block-rw-bench: done cases=3 status=ok",
+                "ORANGEPI_BLOCK_RW_BENCH_PASSED",
+            ]
+
+        linux = segment()
+        starry = segment(2)
+        log_text = self.paired_log(linux, starry, case=case)
+        metrics = ci_perf_report.render_benchmarks(log_text, check_id)
+        by_name = {metric["name"]: metric for metric in metrics}
+        profile = "fsync-false-boundary-partial-request-512-max-transfer-512"
+        name = f"block-rw/sector/{profile}/write_bytes_per_sec"
+        self.assertEqual(by_name[name], {"name": name, "unit": "B/s", "value": 2000.0})
+        self.assertEqual(
+            by_name[f"linux/{name}"],
+            {"name": f"linux/{name}", "unit": "B/s", "value": 1000.0},
+        )
+        self.assertIn(f"block-rw/sector/{profile}/write_mib_s", by_name)
+        self.assertEqual(by_name[f"block-rw/sector/{profile}/write_mib_s"]["value"], 20.0)
+        self.assertIn(f"block-rw/multitask/{profile}/elapsed", by_name)
+        report = ci_perf_report.render_report(
+            check_id, "Starry performance · OrangePi block I/O", log_text
+        )
+        self.assertIn(
+            f"| {name} | B/s | 2000.0 | 1000.0 | 2.0000 |",
+            report,
+        )
+
+        # Offline single-sided logs keep their established metric names.
+        self.assertEqual(
+            {metric["name"] for metric in ci_perf_report.render_benchmarks("\n".join(linux))},
+            {metric["name"] for metric in metrics if not metric["name"].startswith("linux/")},
+        )
+
+        for name, corrupted in (
+            (
+                "different workload",
+                self.paired_log(
+                    [
+                        line.replace("max_transfer_bytes=512", "max_transfer_bytes=1024")
+                        for line in linux
+                    ],
+                    starry,
+                    case=case,
+                ),
+            ),
+            (
+                "missing page result",
+                self.paired_log(
+                    [
+                        line for line in linux
+                        if not line.startswith("block-rw-bench: result case=page ")
+                    ],
+                    starry,
+                    case=case,
+                ),
+            ),
+            (
+                "missing sector summary",
+                self.paired_log(
+                    [
+                        line for line in linux
+                        if not line.startswith("block-rw-bench: case=sector ")
+                    ],
+                    starry,
+                    case=case,
+                ),
+            ),
+            (
+                "failed verification",
+                self.paired_log(
+                    [
+                        line.replace("verify=ok", "verify=fail")
+                        if line.startswith("block-rw-bench: case=sector ")
+                        else line
+                        for line in linux
+                    ],
+                    starry,
+                    case=case,
+                ),
+            ),
+            (
+                "missing multitask result",
+                self.paired_log(
+                    [line for line in linux if "case=multitask" not in line],
+                    starry,
+                    case=case,
+                ),
+            ),
+            (
+                "missing completion record",
+                self.paired_log(
+                    [
+                        line for line in linux
+                        if not line.startswith("block-rw-bench: done ")
+                    ],
+                    starry,
+                    case=case,
+                ),
+            ),
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                ci_perf_report.render_benchmarks(corrupted, check_id)
 
 
 class ArceOSComponentReportTests(unittest.TestCase):
@@ -820,8 +1908,8 @@ class ComponentBenchRunScriptTests(unittest.TestCase):
         }[mode]
         return [
             "xtask", "arceos", "board",
-            "--config", f"apps/arceos/component-bench/{build}",
-            "--board-config", f"apps/arceos/component-bench/{board}",
+            "--config", f"tests/benchmarks/arceos/component-bench/{build}",
+            "--board-config", f"tests/benchmarks/arceos/component-bench/{board}",
             "--smp", "1",
         ]
 
@@ -829,10 +1917,10 @@ class ComponentBenchRunScriptTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.workdir = Path(temporary.name)
-        app_dir = self.workdir / "apps" / "arceos" / "component-bench"
+        app_dir = self.workdir / "tests/benchmarks" / "arceos" / "component-bench"
         app_dir.mkdir(parents=True)
         self.script = app_dir / "run.sh"
-        shutil.copy2(self.root / "apps/arceos/component-bench/run.sh", self.script)
+        shutil.copy2(self.root / "tests/benchmarks/arceos/component-bench/run.sh", self.script)
         scripts = self.workdir / "tools" / "ci"
         scripts.mkdir(parents=True)
         shutil.copy2(self.root / "tools/ci/ci_perf_report.py", scripts / "ci_perf_report.py")

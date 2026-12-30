@@ -299,6 +299,12 @@ impl RunSignals {
             .ok_or(SignalError::InvalidTarget)
     }
 
+    #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+    pub(crate) fn wait_epoch(&self, vcpu_id: usize) -> Option<usize> {
+        self.slot(vcpu_id)
+            .map(|slot| slot.wait_epoch.load(Ordering::Acquire))
+    }
+
     pub(crate) fn contains_vcpu(&self, vcpu_id: usize) -> bool {
         self.vcpu_bit(vcpu_id).is_some()
     }
@@ -753,9 +759,24 @@ impl VcpuWait {
     /// task-side rendezvous for callers that prefer an explicit
     /// `wait_queue_wake` (for example `VcpuPort`).
     pub(crate) fn wait_until(&self, additional_pending: impl Fn() -> bool) {
+        // Publish only a wait that actually saw no pending work. Predicate
+        // rechecks keep the same odd epoch until the host wait returns.
+        #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+        let epoch = &self.run.slots[self.instance.vcpu_id].wait_epoch;
+        #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+        let waiting = core::cell::Cell::new(false);
         crate::host::task::wait_queue_wait_until(&self.queue, || {
-            self.wait_pending(&additional_pending)
+            let pending = self.wait_pending(&additional_pending);
+            #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+            if !pending && !waiting.replace(true) {
+                epoch.fetch_add(1, Ordering::Release);
+            }
+            pending
         });
+        #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+        if waiting.get() {
+            epoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Evaluates the canonical wait predicate.

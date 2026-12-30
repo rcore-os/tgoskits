@@ -1,6 +1,8 @@
 use ax_alloc::AllocError;
 use ax_memory_set::MappingError;
 
+use crate::paging::PagingError;
+
 /// Errors produced by address-space and kernel-mapping operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MmError {
@@ -26,6 +28,22 @@ pub enum MmError {
     /// mutation began. The requested mutation has not started.
     #[error("pending stage-1 TLB quarantine blocked the mutation: {0}")]
     TlbShootdown(crate::cache::TlbShootdownError),
+}
+
+impl From<PagingError> for MmError {
+    fn from(error: PagingError) -> Self {
+        match error {
+            PagingError::NoMemory => Self::NoMemory,
+            PagingError::NotMapped => Self::BadAddress,
+            PagingError::MappingConflict { .. } => Self::AlreadyExists,
+            PagingError::InvalidRange { details }
+            | PagingError::AlignmentError { details }
+            | PagingError::AddressOverflow { details }
+            | PagingError::InvalidSize { details } => Self::InvalidInput(details),
+            PagingError::HierarchyError { details } => Self::BadState(details),
+            _ => Self::BadState("page-table operation failed"),
+        }
+    }
 }
 
 impl From<MappingError> for MmError {
