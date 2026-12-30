@@ -68,7 +68,11 @@ def capture(command, echo, listener):
                     sys.stdout.buffer.write(chunk)
                     sys.stdout.buffer.flush()
             if child.wait():
-                raise RuntimeError(f"xtask failed with status {child.returncode}")
+                raise RuntimeError(
+                    f"xtask failed with status {child.returncode}, "
+                    f"UDP flows={len(next_seq)} exchanges={sum(next_seq.values())}, "
+                    f"TCP confirmed={2 - len(peers)} uploaded={uploaded}"
+                )
         finally:
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGTERM)
