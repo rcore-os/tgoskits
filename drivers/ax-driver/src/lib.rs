@@ -1,7 +1,10 @@
 //! rdrive + rdif host driver registration collection.
 
 #![no_std]
-#![cfg_attr(feature = "rknpu", feature(allocator_ext))]
+#![cfg_attr(
+    any(feature = "arm-smmu-v3", feature = "rknpu"),
+    feature(allocator_ext)
+)]
 #![feature(used_with_arg)]
 
 extern crate alloc;

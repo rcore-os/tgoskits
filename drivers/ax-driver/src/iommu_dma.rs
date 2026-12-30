@@ -862,6 +862,7 @@ fn map_shared_pages(
             return Err(DmaError::MappingFailed.into());
         }
     }
+    let segment_len = NonZeroUsize::new(logical_len).ok_or(DmaError::MappingFailed)?;
     let permissions = shared_permissions(&backend, pages.memory_type(), direction)?;
 
     let mut segments = alloc::vec::Vec::new();
@@ -876,6 +877,18 @@ fn map_shared_pages(
         None,
         &covered_runs,
     )?;
+    // Allocate the lease owner before programming page-table entries so no
+    // fallible allocation remains once the reservation holds `pages`.
+    let mut owner = match Box::try_new(SharedMappingLease {
+        backend: None,
+        iova,
+    }) {
+        Ok(owner) => owner,
+        Err(_) => {
+            backend.records.lock_irqsave().remove(&iova);
+            return Err(DmaError::NoMemory.into());
+        }
+    };
 
     let mut mapped = 0usize;
     for run in &covered_runs {
@@ -904,14 +917,13 @@ fn map_shared_pages(
     }
     debug_assert_eq!(mapped, iova_len);
 
-    let segment_len = NonZeroUsize::new(logical_len).ok_or(DmaError::MappingFailed)?;
     segments.push(DmaSegment::new(DmaAddr::from(iova), segment_len));
     backend.finish_reservation(
         iova,
         RecordKind::Shared,
         Some(Backing::Shared(ManuallyDrop::new(pages))),
     );
-    let owner = Box::new(SharedMappingLease { backend, iova });
+    owner.backend = Some(backend);
     // SAFETY: the record pins all shared pages. The lease synchronously removes
     // the IOVA and retains the record if invalidation cannot be confirmed.
     Ok(unsafe { SharedBinding::new(segments.into_boxed_slice(), owner) })
@@ -964,7 +976,7 @@ fn shared_permissions(
     backend: &IommuDma,
     memory_type: CpuMemoryType,
     direction: DmaDirection,
-) -> Result<MapPermissions, DmaError> {
+) -> Result<MapPermissions, DmaAccessError> {
     if memory_type == CpuMemoryType::WriteBack && backend.coherency == DmaCoherency::NonCoherent {
         backend.require_cache_maintenance()?;
     }
@@ -977,20 +989,23 @@ fn shared_permissions(
         permissions = permissions.with(MapPermissions::NORMAL_NC);
     }
     if !backend.domain.supports_permissions(permissions) {
-        return Err(DmaError::MappingFailed);
+        return Err(DmaAccessError::Unsupported("shared IOMMU permissions"));
     }
     Ok(permissions)
 }
 
 /// Owns the release of a persistent shared IOVA mapping.
 struct SharedMappingLease {
-    backend: Arc<IommuDma>,
+    backend: Option<Arc<IommuDma>>,
     iova: u64,
 }
 
 impl Drop for SharedMappingLease {
     fn drop(&mut self) {
-        if let Err(error) = self.backend.release_mapping(self.iova, RecordKind::Shared) {
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        if let Err(error) = backend.release_mapping(self.iova, RecordKind::Shared) {
             log::error!(
                 "shared IOMMU mapping invalidation failed; pages and IOVA retained: {error}"
             );
