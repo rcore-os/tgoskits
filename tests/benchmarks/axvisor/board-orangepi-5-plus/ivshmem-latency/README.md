@@ -151,9 +151,13 @@ IVSHMEM Zephyr latency echo pass frame_bytes=48 echoes=1200 mode=latency
 
 验收需要按顺序看到准备标记、模式行、统计行、Linux 的 `PASS` 行、包装脚本的退出标记和 Zephyr 的结束行。`echoes` 等于预热与测量轮数之和（默认 1200）。`IVSHMEM_LATENCY_DONE` 是程序在 `PASS` 行之后打印的哨兵行，用于在客户机日志里标出测量结束；脱离 VM 1 的前缀用的是它后面的退出标记行，两者顺序固定。板级 TOML 还覆盖客户机启动失败、根设备等待、段错误、`CONFIG_MAX_XLAT_TABLES` 不足、准备阶段失败以及两端基准 `FAIL`。Zephyr 回显的逐字段正确性由 Linux 侧校验保证，Zephyr 结束行只确认回显计数与结束状态。
 
-完整板测通过后，需要分项定位时，可按下列三个入口单独验证。三项入口分别覆盖 Linux 侧 Rust 与宿主契约、公共 C ABI 的单独复现和 AxVisor 上的 Zephyr 板端流程。
+分项定位时，可以分别运行宿主测试、公共 C ABI 契约和 AxVisor 板测。宿主测试验证通知策略和错误返回，板测验证两个客户机在真实设备上的共享内存传输和回显时序。
 
-1. **Linux 宿主测试**：`apps/linux/ivshmem/message-peer`（软件包 `linux-ivshmem-subscriber`）的 `ffi.rs` 与 `ivshmem.rs` 包含通知开关及轮询行为的 `#[cfg(test)]` 用例，且该软件包已列入 `tools/ci/std_crates.csv` 白名单。`cargo xtask test` 的宿主测试入口已同时包含 `apps/linux/ivshmem/message-peer/tests/ivshmem_abi_contract.c` 的 Linux C ABI 契约（含 `ivshmem_set_notify`）与 Starry 对 `ivshmem_set_notify` 返回 `-EOPNOTSUPP` 的不支持契约。本次改动提交后，用 `cargo xtask test --since <REF>`（确认选中 `linux-ivshmem-subscriber`）或完整白名单 `cargo xtask test` 执行，不能用 Clippy 替代行为测试。
+1. **宿主测试**使用 `cargo xtask test`。确认[标准库测试白名单](../../../../../tools/ci/std_crates.csv)中的 `linux-ivshmem-subscriber` 和 `tgos-ivshmem-zephyr` 都有通过记录。改动提交后也可以用 `cargo xtask test --since <REF>`，并核对实际选中的软件包。
+
+   Linux 侧的 `ffi.rs` 和 `ivshmem.rs` 覆盖通知开关与轮询。该软件包还验证公共 C ABI 和 Starry 对 `ivshmem_set_notify` 返回 `-EOPNOTSUPP` 的契约。
+
+   [Zephyr 宿主测试](../../../../../apps/zephyr/ivshmem/rust/src/lib.rs)通过[测试桩](../../../../../apps/zephyr/ivshmem/rust/src/tests/backend.rs)记录后端调用，验证关闭通知后会跳过门铃、事件等待和清除，恢复通知后会重新访问这些接口。静默会话需要无限等待时，`wait_for_event` 返回 `-EINVAL`。最后一个会话关闭时，无论其通知开关如何，端点都会禁用中断并重置事件。
 
 2. **公共 C ABI 契约的单独复现**：宿主 `cargo xtask test` 已包含该契约；如需脱离 cargo 单独定位，按 [`ivshmem_abi_contract.c`](../../../../../apps/linux/ivshmem/message-peer/tests/ivshmem_abi_contract.c) 文件头的编译参数，从仓库根目录使用完整测试源路径，并通过带引号的环境变量指定与当前 Linux 主机同架构的静态库文件；交叉编译出的异构目标静态库不能直接链接运行。产物运行后输出 `ivshmem C ABI contract pass` 表示所有导出符号（含 `ivshmem_set_notify`）和空句柄错误语义通过：
 

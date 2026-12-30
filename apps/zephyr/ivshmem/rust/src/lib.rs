@@ -708,12 +708,12 @@ fn deadline_from(timeout_ms: i32) -> Option<i64> {
 ///
 /// A notifying session blocks on the endpoint event semaphore and drains the
 /// event status registers afterwards. A silent session has no interrupt path:
-/// both the wait and the event drain are skipped, so only the deadline is
-/// rechecked and the caller keeps spinning on the shared rings.
+/// it only rechecks the deadline. Without a deadline there is no bound on
+/// polling, so a silent session cannot wait indefinitely.
 fn wait_for_event(notify: bool, deadline: Option<i64>) -> c_int {
     if !notify {
         return match deadline {
-            None => 0,
+            None => -EINVAL,
             Some(deadline) => {
                 let now = unsafe { tgos_ivshmem_backend_now_ms() };
                 if now >= deadline { -EAGAIN } else { 0 }
@@ -1308,7 +1308,8 @@ pub unsafe extern "C" fn tgos_ivshmem_recv_record(
 /// this session skip the peer doorbell. Send, receive and shared-payload
 /// operations also skip the BAR0 event status registers. The records still
 /// travel through the same shared rings, so the application drives progress
-/// itself with timeout_ms == 0.
+/// itself with timeout_ms == 0. A silent operation that would need to wait
+/// indefinitely returns -EINVAL.
 ///
 /// Opening a session enables endpoint interrupts, so closing the last session
 /// always disables them and resets the endpoint event state, even when that
@@ -1655,27 +1656,11 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    mod backend;
+
+    use backend::{Call::*, take_calls};
 
     use super::*;
-
-    static TEST_DISABLE_INTERRUPTS_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static TEST_RESET_EVENT_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn tgos_ivshmem_backend_disable_interrupts() {
-        TEST_DISABLE_INTERRUPTS_CALLS.fetch_add(1, Ordering::SeqCst);
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn tgos_ivshmem_backend_reset_event() {
-        TEST_RESET_EVENT_CALLS.fetch_add(1, Ordering::SeqCst);
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn tgos_ivshmem_backend_ring_peer(_target_peer: u16) -> c_int {
-        0
-    }
 
     fn session(target_peer: u16, notify: bool) -> Session {
         Session {
@@ -1692,37 +1677,41 @@ mod tests {
         }
     }
 
-    fn reset_endpoint_cleanup_calls() {
-        TEST_DISABLE_INTERRUPTS_CALLS.store(0, Ordering::SeqCst);
-        TEST_RESET_EVENT_CALLS.store(0, Ordering::SeqCst);
-    }
+    #[test]
+    fn switching_notifications_controls_doorbells_and_event_access() {
+        let _session = backend::install(session(1, true));
+        assert_eq!(tgos_ivshmem_set_notify_peer(1, 0), 0);
+        let notify = take_events_on(1);
+        assert_eq!(ring_peer(1, notify), 0);
+        assert_eq!(wait_for_event(notify, deadline_from(1)), 0);
+        assert_eq!(wait_for_event(notify, deadline_from(0)), -EAGAIN);
+        assert_eq!(wait_for_event(notify, deadline_from(-1)), -EINVAL);
+        assert_eq!(take_calls(), []);
 
-    fn endpoint_cleanup_calls() -> (usize, usize) {
-        (
-            TEST_DISABLE_INTERRUPTS_CALLS.load(Ordering::SeqCst),
-            TEST_RESET_EVENT_CALLS.load(Ordering::SeqCst),
-        )
+        assert_eq!(tgos_ivshmem_set_notify_peer(1, 1), 0);
+        let notify = take_events_on(1);
+        assert_eq!(ring_peer(1, notify), 0);
+        assert_eq!(wait_for_event(notify, deadline_from(-1)), 0);
+        assert_eq!(take_calls(), [TakeEvents, Ring(1), Wait(1), TakeEvents]);
     }
 
     #[test]
     fn mixed_notify_sessions_clean_up_endpoint_on_last_close() {
         for (first_notify, last_notify) in [(true, false), (false, true)] {
-            reset_endpoint_cleanup_calls();
             let mut slots = [const { None }; MAX_PEERS];
             slots[1] = Some(session(1, first_notify));
             slots[2] = Some(session(2, last_notify));
 
             assert_eq!(close_peer_locked(&mut slots, 1), 0);
-            assert_eq!(endpoint_cleanup_calls(), (0, 0));
+            assert_eq!(take_calls(), []);
 
             assert_eq!(close_peer_locked(&mut slots, 2), 0);
-            assert_eq!(endpoint_cleanup_calls(), (1, 1));
+            assert_eq!(take_calls(), [DisableInterrupts, ResetEvent]);
         }
 
-        reset_endpoint_cleanup_calls();
         let mut slots = [const { None }; MAX_PEERS];
         slots[1] = Some(session(1, false));
         assert_eq!(close_peer_locked(&mut slots, 1), 0);
-        assert_eq!(endpoint_cleanup_calls(), (1, 1));
+        assert_eq!(take_calls(), [DisableInterrupts, ResetEvent]);
     }
 }
