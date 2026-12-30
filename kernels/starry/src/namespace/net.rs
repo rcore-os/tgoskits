@@ -27,7 +27,6 @@ pub struct NetNamespace {
     proc_owner: (u32, u32),
     proc_identity: Arc<()>,
     sysfs: Arc<Mutex<Option<WeakFilesystem>>>,
-    #[cfg(feature = "net")]
     tun_control: Arc<Mutex<()>>,
 }
 
@@ -63,7 +62,6 @@ impl NetNamespace {
             proc_owner,
             proc_identity: Arc::new(()),
             sysfs: Arc::new(Mutex::new(None)),
-            #[cfg(feature = "net")]
             tun_control: Arc::new(Mutex::new(())),
         }
     }
@@ -78,7 +76,7 @@ impl NetNamespace {
     }
 }
 
-/// A retained read-only interface view, independent of the reader's namespace.
+/// A retained network namespace, independent of the calling task's namespace.
 #[derive(Clone)]
 pub(crate) struct NetNamespaceView(Arc<RawSpinLock<NetNamespace>>);
 
@@ -130,7 +128,6 @@ impl NetNamespaceView {
 
     /// TUN attach, detach and persistence are serialized within this namespace.
     /// Callers must drop the guard before touching userspace.
-    #[cfg(feature = "net")]
     pub(crate) fn tun_control(&self) -> Arc<Mutex<()>> {
         self.0.lock_irqsave().tun_control.clone()
     }
