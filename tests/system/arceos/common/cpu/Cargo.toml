@@ -11,7 +11,7 @@ bench = false
 
 [features]
 default = []
-paging = ["dep:ax-runtime", "dep:someboot", "dep:ax-mm", "ax-std/paging", "ax-std/ipi"]
+paging = ["dep:ax-runtime", "dep:someboot", "dep:ax-mm", "ax-mm/fault-injection", "ax-std/paging", "ax-std/ipi"]
 fp-context = ["ax-cpu/fp-simd", "ax-std/fp-simd"]
 pmu = ["ax-cpu/pmu", "ax-std/ipi"]
 kernel-access = ["dep:ax-mm", "ax-cpu/exception-table", "ax-std/paging"]

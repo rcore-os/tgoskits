@@ -1018,6 +1018,17 @@ impl AddrSpace {
                 ));
             }
             KernelVirtualAllocationState::Retiring => {
+                #[cfg(all(feature = "fault-injection", not(doc)))]
+                if crate::kernel_alloc::test_support::should_fail_stage(
+                    crate::kernel_alloc::test_support::RetireFaultStage::BeforePrepareTransition,
+                    id,
+                    start,
+                    size,
+                ) {
+                    return Err(MmError::BadState(
+                        "injected prepare before transition failure",
+                    ));
+                }
                 let previous = self.areas.replace_exact_backend(
                     start,
                     size,
@@ -1039,6 +1050,15 @@ impl AddrSpace {
         // as Linux vunmap_pte_range does. This also accepts the holes left by
         // a failed allocation. The metadata still owns every data frame until
         // the later shootdown acknowledges the entire usable range.
+        #[cfg(all(feature = "fault-injection", not(doc)))]
+        if crate::kernel_alloc::test_support::should_fail_stage(
+            crate::kernel_alloc::test_support::RetireFaultStage::AfterQuarantineDetachLeaves,
+            id,
+            start,
+            size,
+        ) {
+            return Err(MmError::BadState("failed to detach kernel virtual leaves"));
+        }
         if !Backend::KernelVirtualAllocation(allocation).unmap_kernel_virtual_allocation(
             start,
             size,
@@ -1061,10 +1081,25 @@ impl AddrSpace {
                 "kernel virtual allocation was not quarantined",
             ));
         }
+        // Remove the exact metadata owner and return the area so the caller
+        // releases backing frames outside the address-space lock. The virtual
+        // range returns to the free gap index here and becomes reusable only
+        // after the caller has completed cross-CPU TLB confirmation.
         let mut gather = TlbGather::new();
         self.areas
             .unmap_exact(start, size, &mut gather, &mut self.pt)
             .map_err(Into::into)
+    }
+
+    #[cfg(all(feature = "fault-injection", not(doc)))]
+    pub(crate) fn test_va_range_occupied(&self, start: VirtAddr, size: usize) -> bool {
+        self.areas
+            .overlaps(VirtAddrRange::from_start_size(start, size))
+    }
+
+    #[cfg(all(feature = "fault-injection", not(doc)))]
+    pub(crate) fn test_has_pending_kernel_retire(&self) -> bool {
+        self.next_kernel_virtual_retire_after(None).is_some()
     }
 
     pub(crate) fn next_kernel_virtual_retire_after(

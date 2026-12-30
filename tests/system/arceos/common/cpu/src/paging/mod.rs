@@ -99,6 +99,7 @@ pub fn run() {
     #[cfg(all(target_arch = "aarch64", not(feature = "hv")))]
     alignment::run();
     cache::run();
+    ax_mm::run_kernel_virtual_paging_tests();
     std::println!("CPU_PAGING_OK");
 }
 

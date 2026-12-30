@@ -39,6 +39,11 @@ impl KernelVirtualAllocationId {
     pub(crate) const fn for_test(raw: u64) -> Self {
         Self(raw)
     }
+
+    #[cfg(all(feature = "fault-injection", not(doc)))]
+    pub(crate) const fn as_u64(self) -> u64 {
+        self.0
+    }
 }
 
 struct KernelVirtualFrameSet {
@@ -157,6 +162,11 @@ impl KernelVirtualAllocationBackend {
 
     pub(crate) fn frame_count(&self) -> usize {
         self.frames.frames.len()
+    }
+
+    #[cfg(all(feature = "fault-injection", not(doc)))]
+    pub(crate) fn test_frame_set_strong_count(&self) -> usize {
+        Arc::strong_count(&self.frames)
     }
 }
 
