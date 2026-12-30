@@ -303,6 +303,14 @@ pub(super) fn render_proc_net_arp(network: &NetNamespaceView) -> String {
 
 pub(super) fn render_proc_net_dev(network: &NetNamespaceView) -> String {
     let stats = network.net_dev_stats();
+    #[cfg(feature = "ax210-pcap")]
+    let stats = {
+        let mut stats = stats;
+        if network.is_root() {
+            stats.extend(crate::monitor::stats());
+        }
+        stats
+    };
     render_proc_net_dev_from_stats(&stats)
 }
 

@@ -100,7 +100,7 @@ use rdrive::{probe::OnProbeError, register::ProbeFdt};
 use crate::mmio::iomap;
 
 crate::model_register!(
-    name: "RK806 SD voltage domain",
+    name: "RK806 SPI2",
     level: ProbeLevel::PostKernel,
     priority: ProbePriority::DEFAULT,
     probe_kinds: &[
@@ -119,11 +119,15 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     if !is_rk3588_spi2 {
         return Ok(());
     }
-    if !init() {
-        warn!("pmic_spi: RK806 probe could not bind SPI2; SD voltage mediation unavailable");
+    #[cfg(not(feature = "rockchip-scmi"))]
+    if !key::power_key_board() {
         return Ok(());
     }
-    if !initialize_voltage_domain() {
+    if !init() {
+        warn!("pmic_spi: RK806 probe could not bind SPI2; PMIC unavailable");
+        return Ok(());
+    }
+    if cfg!(feature = "rockchip-scmi") && !initialize_voltage_domain() {
         warn!("pmic_spi: RK806 SD voltage-domain initialization failed");
     }
     Ok(())
@@ -1101,6 +1105,11 @@ fn write_and_verify(dev: &Rk806Spi, sel: u8) -> bool {
         }
     }
 }
+
+#[cfg(feature = "rk806-powerkey")]
+mod key;
+#[cfg(feature = "rk806-powerkey")]
+pub use key::{PowerKey, PowerKeyIrq};
 
 #[cfg(test)]
 mod tests {

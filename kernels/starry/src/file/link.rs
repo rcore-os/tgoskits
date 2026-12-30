@@ -12,6 +12,7 @@ pub(crate) fn hardware_type(kind: InterfaceKind) -> u16 {
         InterfaceKind::Ethernet | InterfaceKind::Tap => ARPHRD_ETHER,
         InterfaceKind::Loopback => ARPHRD_LOOPBACK,
         InterfaceKind::Tun => ARPHRD_NONE,
+        InterfaceKind::Monitor => 801, // ARPHRD_IEEE80211
     }
 }
 

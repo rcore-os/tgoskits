@@ -622,16 +622,44 @@ pub fn sys_getsockopt(
         len_ptr.write(current, size_of::<T>() as socklen_t)
     }
 
-    if (level, optname)
-        == (
-            linux_raw_sys::net::SOL_SOCKET,
-            linux_raw_sys::net::SO_BROADCAST,
-        )
+    #[cfg(feature = "ax210-pcap")]
+    const PACKET_STATISTICS: u32 = 6;
+    #[cfg(feature = "ax210-pcap")]
+    if let SockOptSocket::Packet(ref packet) = socket_file
+        && level == linux_raw_sys::net::SOL_PACKET
+        && optname == PACKET_STATISTICS
     {
         if (optlen as i32) < 0 {
             return Err(StarryError::InvalidInput);
         }
-        let value = i32::from(socket_file.broadcast()?).to_ne_bytes();
+        let stats = packet
+            .monitor_stats()
+            .ok_or(StarryError::OperationNotSupported)?;
+        let bytes = bytemuck::bytes_of(&stats);
+        let count = bytes.len().min(optlen as usize);
+        if count != 0 {
+            optval.write_slice(current, &bytes[..count])?;
+        }
+        optlen_ptr.write(current, count as socklen_t)?;
+        return Ok(0);
+    }
+
+    let packet_error = matches!(socket_file, SockOptSocket::Packet(_))
+        && optname == linux_raw_sys::net::SO_ERROR;
+    if level == linux_raw_sys::net::SOL_SOCKET
+        && (packet_error || optname == linux_raw_sys::net::SO_BROADCAST)
+    {
+        if (optlen as i32) < 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        // Linux consumes SO_ERROR before truncating and copying to userspace.
+        let value = match &socket_file {
+            SockOptSocket::Packet(packet) if packet_error => {
+                packet.take_error().map_or(0, Errno::into_raw)
+            }
+            _ => i32::from(socket_file.broadcast()?),
+        }
+        .to_ne_bytes();
         let write_len = (optlen as usize).min(value.len());
         if write_len != 0 {
             optval.write_slice(current, &value[..write_len])?;

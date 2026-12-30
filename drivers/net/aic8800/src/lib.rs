@@ -22,8 +22,6 @@ mod rdif;
 mod registers;
 mod rx;
 mod tx;
-mod wpa2;
-
 pub use common::ChipVariant;
 pub use device::{
     AicAction, AicDevice, AicError, AicEvent, AicInput, AicInputEvent, AicState, ControlRequest,
@@ -33,3 +31,4 @@ pub use device::{
 #[cfg(feature = "rdif")]
 pub use rdif::{AicRdifDevice, AicRdifError, AicRdifOptions, AicSdioIdentity};
 pub use sdmmc_protocol::sdio::io::{AddressMode, FunctionNumber, IoAddress, TransferMode};
+use wifi_wpa2 as wpa2;

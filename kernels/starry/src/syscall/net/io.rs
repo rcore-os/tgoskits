@@ -324,9 +324,9 @@ fn recv_impl(
 ) -> StarryResult<RecvOutcome> {
     let socket = match target {
         RecvTarget::Packet(packet) => {
-            // Recv flags are per-call: MSG_DONTWAIT must reach the packet
-            // path even when the fd itself is blocking.
-            let (recv, from) = packet.recv_packet(&mut dst, flags & MSG_DONTWAIT != 0)?;
+            let received = packet.recv_packet(&mut dst, flags)?;
+            *truncated_out = received.truncated;
+            let from = received.source;
             let name_len = if let Some(name) = name {
                 let mut len = name.capacity.read(current)?;
                 from.write_to_user(current, name.addr, &mut len)?;
@@ -338,7 +338,7 @@ fn recv_impl(
                 builder.finish();
             }
             return Ok(RecvOutcome {
-                received: recv as isize,
+                received: received.len as isize,
                 name_len,
             });
         }

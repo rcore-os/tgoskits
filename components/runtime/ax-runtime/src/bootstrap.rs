@@ -339,10 +339,10 @@ fn initialize_services(root: crate::RootPolicy, archive: Option<ax_plat::boot::I
     #[cfg(feature = "input")]
     crate::devices::init_input();
 
-    #[cfg(feature = "net")]
-    crate::devices::init_net();
+    #[cfg(all(feature = "net", not(feature = "deferred-net")))]
+    crate::devices::init_net(None);
 
-    #[cfg(feature = "vsock")]
+    #[cfg(all(feature = "vsock", not(feature = "deferred-net")))]
     crate::devices::init_vsock();
 }
 

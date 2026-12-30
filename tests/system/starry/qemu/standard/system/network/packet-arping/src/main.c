@@ -247,6 +247,14 @@ int main(void)
         return 1;
     }
 
+    int pending = -1;
+    socklen_t len = sizeof(pending);
+    if (check(syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_ERROR, &pending, &len) == 0 &&
+              len == sizeof(pending) && pending == 0, "AF_PACKET SO_ERROR initially clear")) {
+        close(fd);
+        return 1;
+    }
+
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
     strncpy(ifr.ifr_name, "eth0", IFNAMSIZ - 1);
@@ -335,11 +343,28 @@ int main(void)
         return 1;
     }
 
+    /* Size a single queued reply without consuming it. A short vector
+     * reports truncation even if the caller asks for the copied length. */
+    unsigned char prefix[8] = {0};
+    struct iovec vector[] = {{prefix, 3}, {prefix + 3, 5}};
+    struct mmsghdr entry = {.msg_hdr = {.msg_iov = vector, .msg_iovlen = 2}};
+    if (check(recvfrom(fd, NULL, 0, MSG_PEEK | MSG_TRUNC, NULL, NULL) == 28,
+              "AF_PACKET peek returns the full length with zero capacity") ||
+        check(recvmsg(fd, &entry.msg_hdr, MSG_PEEK) == sizeof(prefix) &&
+                  (entry.msg_hdr.msg_flags & MSG_TRUNC),
+              "AF_PACKET short peek sets MSG_TRUNC") ||
+        check(recvmmsg(fd, &entry, 1, MSG_PEEK | MSG_TRUNC, NULL) == 1 &&
+                  entry.msg_len == 28 && (entry.msg_hdr.msg_flags & MSG_TRUNC),
+              "AF_PACKET batch peek returns the original length")) {
+        close(fd);
+        return 1;
+    }
+
     unsigned char reply[64];
     struct sockaddr_ll from;
     socklen_t from_len = sizeof(from);
     ssize_t got = recvfrom(fd, reply, sizeof(reply), 0, (struct sockaddr *)&from, &from_len);
-    if (check(got >= 28, "modeled gateway AF_PACKET ARP reply")) {
+    if (check(got >= 28 && !memcmp(reply, prefix, sizeof(prefix)), "modeled gateway AF_PACKET ARP reply")) {
         close(fd);
         return 1;
     }

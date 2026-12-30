@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, format, sync::Arc, vec, vec::Vec};
+use alloc::{borrow::Cow, format, sync::Arc, vec};
 use core::{
     ffi::c_int,
     mem::size_of,
@@ -11,7 +11,7 @@ use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
-    net::{AF_PACKET, sockaddr},
+    net::{AF_PACKET, MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, sockaddr},
 };
 
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, allocate_socket_inode, link::ARPHRD_ETHER};
@@ -48,7 +48,7 @@ pub struct SockAddrLl {
 
 impl SockAddrLl {
     fn from_interface(info: &InterfaceInfo, protocol: u16) -> StarryResult<Self> {
-        if info.kind != InterfaceKind::Ethernet {
+        if !matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Monitor) {
             return Err(StarryError::NoSuchDevice);
         }
         let mac = info.mac.ok_or(StarryError::NoSuchDevice)?;
@@ -58,7 +58,7 @@ impl SockAddrLl {
             sll_family: AF_PACKET as u16,
             sll_protocol: protocol,
             sll_ifindex: info.id.to_linux_ifindex(),
-            sll_hatype: ARPHRD_ETHER,
+            sll_hatype: super::link::hardware_type(info.kind),
             sll_pkttype: PACKET_HOST,
             sll_halen: mac.0.len() as u8,
             sll_addr,
@@ -103,9 +103,15 @@ impl SockAddrLl {
     }
 }
 
+pub(crate) struct PacketRead {
+    pub(crate) len: usize,
+    pub(crate) truncated: bool,
+    pub(crate) source: SockAddrLl,
+}
+
 struct PacketSocketState {
     bound: SockAddrLl,
-    pending: Option<(Vec<u8>, SockAddrLl)>,
+    pending: Option<(Arc<[u8]>, SockAddrLl)>,
     broadcast: bool,
 }
 
@@ -115,25 +121,47 @@ pub struct PacketSocket {
     state: Mutex<PacketSocketState>,
     non_blocking: AtomicBool,
     poll_rx: PollSet,
+    #[cfg(feature = "ax210-pcap")]
+    monitor: Option<Arc<crate::monitor::Reader>>,
 }
 
 impl PacketSocket {
-    pub fn new(protocol: u16) -> StarryResult<Self> {
+    pub fn new(protocol: u16, raw: bool) -> StarryResult<Self> {
         let network = NetNamespaceView::current();
         if !network.is_root() {
             return Err(StarryError::PermissionDenied);
         }
-        let info = first_ethernet(&network)?;
+        let bound = SockAddrLl::from_interface(&first_ethernet(&network)?, protocol)?;
+        let bound = if raw {
+            #[cfg(not(feature = "ax210-pcap"))]
+            return Err(StarryError::from(Errno::ESOCKTNOSUPPORT));
+            #[cfg(feature = "ax210-pcap")]
+            {
+                if crate::monitor::id().is_none() || !matches!(u16::from_be(protocol), 0 | 3) {
+                    return Err(StarryError::from(Errno::EPROTONOSUPPORT));
+                }
+                let mut bound = bound;
+                bound.sll_ifindex = 0;
+                bound.sll_hatype = 0;
+                bound.sll_halen = 0;
+                bound.sll_addr = [0; 8];
+                bound
+            }
+        } else {
+            bound
+        };
         Ok(Self {
             network,
             inode: allocate_socket_inode(),
             state: Mutex::new(PacketSocketState {
-                bound: SockAddrLl::from_interface(&info, protocol)?,
+                bound,
                 pending: None,
                 broadcast: false,
             }),
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
+            #[cfg(feature = "ax210-pcap")]
+            monitor: raw.then(crate::monitor::Reader::new),
         })
     }
 
@@ -147,10 +175,43 @@ impl PacketSocket {
                 .interface_by_id(id)
                 .ok_or(StarryError::NoSuchDevice)?
         };
-        // from_interface checks kind, no need to check again
         let mut state = self.state.lock();
+        #[cfg(feature = "ax210-pcap")]
+        if let Some(reader) = &self.monitor {
+            if Some(info.id) != crate::monitor::id() {
+                return Err(StarryError::NoSuchDevice);
+            }
+            let protocol = if addr.sll_protocol == 0 {
+                state.bound.sll_protocol
+            } else {
+                addr.sll_protocol
+            };
+            if u16::from_be(protocol) != 3 {
+                return Err(StarryError::from(Errno::EPROTONOSUPPORT));
+            }
+            let bound = SockAddrLl::from_interface(&info, protocol)?;
+            reader.bind()?;
+            state.bound = bound;
+            return Ok(());
+        }
+        if info.kind != InterfaceKind::Ethernet {
+            return Err(StarryError::NoSuchDevice);
+        }
         state.bound = SockAddrLl::from_interface(&info, addr.sll_protocol)?;
         Ok(())
+    }
+
+    pub(crate) fn take_error(&self) -> Option<Errno> {
+        #[cfg(feature = "ax210-pcap")]
+        if let Some(reader) = &self.monitor {
+            return reader.take_error();
+        }
+        None
+    }
+
+    #[cfg(feature = "ax210-pcap")]
+    pub(crate) fn monitor_stats(&self) -> Option<[u32; 2]> {
+        self.monitor.as_ref().map(|reader| reader.take_stats())
     }
 
     pub fn local_addr(&self) -> SockAddrLl {
@@ -168,6 +229,10 @@ impl PacketSocket {
     }
 
     pub fn send_packet(&self, src: &mut IoSrc) -> StarryResult<usize> {
+        #[cfg(feature = "ax210-pcap")]
+        if self.monitor.is_some() {
+            return Err(StarryError::OperationNotSupported);
+        }
         let len = src.remaining();
         if len == 0 {
             return Ok(0);
@@ -187,32 +252,39 @@ impl PacketSocket {
         Ok(read)
     }
 
-    /// Receives one datagram into `dst`.
-    ///
-    /// `call_nonblocking` carries the per-call `MSG_DONTWAIT` request. Recv
-    /// flags apply to the call, so the poll gate is the fd's `O_NONBLOCK`
-    /// **or** the call's `MSG_DONTWAIT` — the same split Linux applies in
-    /// `___sys_recvmsg`, which passes the call's flags straight to the family
-    /// `recvmsg` (`net/socket.c`).
-    pub fn recv_packet(
-        &self,
-        dst: &mut IoDst,
-        call_nonblocking: bool,
-    ) -> crate::StarryResult<(usize, SockAddrLl)> {
+    /// Peek retains the datagram. Input MSG_TRUNC selects the reported length
+    /// independently of the output flag describing a short copy.
+    pub(crate) fn recv_packet(&self, dst: &mut IoDst, flags: u32) -> StarryResult<PacketRead> {
+        let peek = flags & MSG_PEEK != 0;
+        let mut copy = |data: &[u8], source| -> StarryResult<PacketRead> {
+            let copied = dst.write(data)?;
+            Ok(PacketRead {
+                len: if flags & MSG_TRUNC != 0 { data.len() } else { copied },
+                truncated: copied < data.len(),
+                source,
+            })
+        };
         let task = current_user_task();
         block_on_user(
             &task,
             poll_io(
                 self,
                 IoEvents::IN,
-                self.nonblocking() || call_nonblocking,
+                self.nonblocking() || flags & MSG_DONTWAIT != 0,
                 || {
+                    #[cfg(feature = "ax210-pcap")]
+                    if let Some(reader) = &self.monitor {
+                        let data = reader.read_frame(peek)?;
+                        let mut from = self.local_addr();
+                        from.sll_addr[..6].copy_from_slice(&data[10..16]);
+                        from.sll_pkttype = u8::from(data[4..10] == [0xff; 6]);
+                        return copy(&data, from);
+                    }
                     let (data, from) = {
                         let mut state = self.state.lock();
-                        state.pending.take().ok_or(crate::StarryError::WouldBlock)?
+                        if peek {state.pending.clone()} else {state.pending.take()}.ok_or(StarryError::WouldBlock)?
                     };
-                    let written = dst.write(&data)?;
-                    Ok((written, from))
+                    copy(&data, from)
                 },
             ),
         )
@@ -237,7 +309,7 @@ fn build_arp_reply(
     network: &NetNamespaceView,
     request: &[u8],
     bound: SockAddrLl,
-) -> Option<(Vec<u8>, SockAddrLl)> {
+) -> Option<(Arc<[u8]>, SockAddrLl)> {
     let id = InterfaceId::from_linux_ifindex(bound.sll_ifindex)?;
     let info = network.interface_by_id(id)?;
     let mac = info.mac?;
@@ -267,7 +339,7 @@ fn build_arp_reply(
     let mut from = SockAddrLl::from_interface(&info, ETH_P_ARP.to_be()).ok()?;
     from.sll_addr[..SYNTHETIC_PEER_HWADDR.len()].copy_from_slice(&SYNTHETIC_PEER_HWADDR);
 
-    Some((reply, from))
+    Some((reply.into(), from))
 }
 
 fn is_modeled_peer_ipv4(info: &InterfaceInfo, ip: [u8; 4]) -> bool {
@@ -341,8 +413,31 @@ impl FileLike for PacketSocket {
     }
 }
 
+#[cfg(feature = "ax210-pcap")]
+impl Drop for PacketSocket {
+    fn drop(&mut self) {
+        if let Some(reader) = &self.monitor {
+            reader.release();
+        }
+    }
+}
+
+impl PacketSocket {
+    fn read_waiters(&self) -> &PollSet {
+        #[cfg(feature = "ax210-pcap")]
+        if let Some(reader) = &self.monitor {
+            return &reader.ready;
+        }
+        &self.poll_rx
+    }
+}
+
 impl Pollable for PacketSocket {
     fn poll(&self) -> IoEvents {
+        #[cfg(feature = "ax210-pcap")]
+        if let Some(reader) = &self.monitor {
+            return reader.poll();
+        }
         let mut events = IoEvents::OUT;
         events.set(IoEvents::IN, self.state.lock().pending.is_some());
         events
@@ -353,8 +448,9 @@ impl Pollable for PacketSocket {
         sink: &mut dyn axpoll::SharedRegistrationSink,
         events: IoEvents,
     ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_shared(&self.poll_rx, IoEvents::IN) };
+        let interest = events & (IoEvents::IN | IoEvents::ERR);
+        if !interest.is_empty() {
+            unsafe { sink.register_shared(self.read_waiters(), interest) };
         }
     }
 
@@ -363,8 +459,9 @@ impl Pollable for PacketSocket {
         sink: &mut dyn axpoll::ExclusiveRegistrationSink,
         events: IoEvents,
     ) {
-        if events.contains(IoEvents::IN) {
-            unsafe { sink.register_exclusive(&self.poll_rx, IoEvents::IN) };
+        let interest = events & (IoEvents::IN | IoEvents::ERR);
+        if !interest.is_empty() {
+            unsafe { sink.register_exclusive(self.read_waiters(), interest) };
         }
     }
 }

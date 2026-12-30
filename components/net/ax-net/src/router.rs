@@ -646,9 +646,27 @@ impl Router {
     /// Unregisters the device behind `interface_id` and returns its index.
     pub fn remove_device(&mut self, interface_id: InterfaceId) -> Option<usize> {
         let dev = self.device_index_for_interface_id(interface_id)?;
+        self.cancel_pending_fanout(dev);
         self.devices[dev] = None;
-        self.pending_fanout.retain(|&index| index != dev);
         Some(dev)
+    }
+
+    /// Retire the blocked copy for a port whose link is going away.
+    pub(crate) fn cancel_pending_fanout(&mut self, dev: usize) {
+        let Some(index) = self.pending_fanout.iter().position(|&port| port == dev) else {
+            return;
+        };
+        self.pending_fanout.remove(index);
+        if let Some(device) = &self.devices[dev] {
+            device.count_tx_dropped(1);
+        }
+        if self.pending_fanout.is_empty() {
+            // An empty set tells dispatch to start a new fanout. Leaving
+            // this head queued would resend it to ports that accepted it.
+            self.tx_buffer
+                .dequeue_one()
+                .expect("pending fanout owns the head TX packet");
+        }
     }
 
     /// Returns the public interface id for a router device index.
@@ -1329,6 +1347,9 @@ impl smoltcp::phy::Device for Router {
 }
 
 #[cfg(test)]
+pub(crate) use tests::RetryDevice;
+
+#[cfg(test)]
 mod tests {
     use smoltcp::{
         phy::{Device as _, TxToken as _},
@@ -1525,7 +1546,7 @@ mod tests {
         }
     }
 
-    struct RetryDevice;
+    pub(crate) struct RetryDevice;
 
     impl Device for RetryDevice {
         fn name(&self) -> &str {
@@ -1975,6 +1996,26 @@ mod tests {
                 );
             }
             assert_eq!(probes[4].lock_irqsave().attempts, 0);
+
+            // Removing the final blocked port must retire only the head.
+            probes[1]
+                .lock_irqsave()
+                .failures
+                .push_back(NetDeviceError::Again);
+            for queued in [&packet, &next_packet] {
+                router
+                    .transmit(Instant::ZERO)
+                    .unwrap()
+                    .consume(queued.len(), |dst| dst.copy_from_slice(queued));
+            }
+            assert!(router.dispatch(Instant::ZERO, &mut sockets));
+            assert_eq!(router.remove_device(InterfaceId::new(3)), Some(1));
+            assert!(router.dispatch(Instant::ZERO, &mut sockets));
+            assert_eq!(
+                probes[0].lock_irqsave().packets,
+                [packet.clone(), next_packet.clone(), packet, next_packet,]
+            );
+            assert!(router.tx_buffer.is_empty());
         }
     }
 

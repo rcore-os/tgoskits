@@ -1,0 +1,45 @@
+# Select the test shell on existing board images without replacing their init files.
+cmdline = 'root=/dev/mmcblk0p6 rootfstype=ext4 rootwait rw earlycon=uart8250,mmio32,0xfeb50000 init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"'
+board_type = "SE3588"
+fit_load_addr = "0x5480000"
+bootm_addr = "0x5480000"
+fail_regex = [
+  'RK806 (GPIO interrupt unavailable|power key unavailable|power key worker unavailable|power key read failed|storage sync failed|shutdown did not complete)',
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)segmentation fault",
+  "(?i)SIGSEGV",
+  "exit with code: 139",
+  "failed to determine root device",
+  'AX210 (?:ucode read failed|PNVM read failed|firmware files rejected)',
+  'AX210 startup failed',
+  'Probe failed: .*AX210',
+]
+timeout = 300
+
+# The vendor's single-argument bootm expects a Rockchip resource image.
+# Pass a separate FDT so the FIT post-processor cannot substitute the stock DTB.
+# Use legacy SDHCI for this boot after CQHCI failed the first sector read.
+[[shell_check_steps]]
+shell_prefix = "=> "
+shell_cmd = 'fdt addr 0x5480000 && fdt get addr dt /images/fdt data && fdt move ${dt} 0x7000000 0x80000 && fdt rm /mmc@fe2e0000 supports-cqe && bootm 0x5480000 - 0x7000000'
+
+[[shell_check_steps]]
+success_regex = ['Intel AX210 .* TY/GF rev=0x42[0-9a-f] radio=0x10d[0-9a-f]{3} rf_kill=(?:true|false)']
+
+[[shell_check_steps]]
+success_regex = ['AX210 firmware files: 72\.[0-9a-f]{8} sections=\[[1-9]\d*, [1-9]\d*, [1-9]\d*\] PNVM candidates=[1-9]\d*']
+
+[[shell_check_steps]]
+success_regex = ['AX210 Gen3 DMA preflight passed: [1-9][0-9]* bytes']
+
+# The power-key worker can print on another CPU before the AX210 logs drain.
+[[shell_check_steps]]
+success_regex = [
+  '(?s)RK806 power key armed.*?AX210 ALIVE verified: PNVM blocks=[1-9][0-9]* status=0x[0-9a-f]+ NVM=0x[0-9a-f]+ profiles=[1-9][0-9]* DMA stopped',
+  '(?s)AX210 ALIVE verified: PNVM blocks=[1-9][0-9]* status=0x[0-9a-f]+ NVM=0x[0-9a-f]+ profiles=[1-9][0-9]* DMA stopped.*?RK806 power key armed',
+]
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:~#"
+shell_cmd = 'test "$(uname -m)" = aarch64 && ip link show dev wlan0 && addr=$(ip -4 -o addr show dev wlan0) && test -z "$addr" && echo STARRY_SE3588_BOOT_"OK"'
+success_regex = ["(?m)^STARRY_SE3588_BOOT_OK\\s*$"]

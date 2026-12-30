@@ -220,3 +220,18 @@ mod tests {
 }
 
 pub mod diagnostics;
+
+/// Initialize networking once after the OS loads firmware from its root filesystem.
+/// Call before starting userspace, even if the optional attachment failed.
+#[cfg(feature = "deferred-net")]
+pub fn init_deferred_network(extra: Option<ax_driver::net::TakenNetDevice>) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    assert!(
+        !STARTED.swap(true, Ordering::AcqRel),
+        "network already started"
+    );
+    devices::init_net(extra);
+    #[cfg(feature = "vsock")]
+    devices::init_vsock();
+}

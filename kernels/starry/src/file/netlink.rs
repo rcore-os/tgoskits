@@ -86,6 +86,8 @@ const CTRL_MAX_ATTR: u32 = 11;
 
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWLINK: u16 = 16;
+#[cfg(feature = "ax210-pcap")]
+const RTM_SETLINK: u16 = 19;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
@@ -642,6 +644,14 @@ impl NetlinkSocket {
                     }
                 }
             }
+            #[cfg(feature = "ax210-pcap")]
+            RTM_NEWLINK | RTM_SETLINK if crate::monitor::id().is_some() => {
+                let payload = &request[size_of::<NlMsgHdr>()..message_len];
+                let result = update_monitor(&self.network, payload);
+                let error = result.err().map_or(0, |err| -err.linux_errno().into_raw());
+                push_nlmsg_error(&mut response, request, pid, error);
+                return Some(response);
+            }
             RTM_NEWADDR | RTM_DELADDR => {
                 let payload = &request[size_of::<NlMsgHdr>()..message_len];
                 let error = match update_address(&self.network, header.ty, payload) {
@@ -960,9 +970,13 @@ fn link_infos(network: &NetNamespaceView) -> impl Iterator<Item = LinkInfo> + '_
         ty: link::hardware_type(info.kind),
         flags: link::device_flags(info.flags),
         mtu: info.mtu as u32,
-        qlen: 1000,
+        qlen: if info.kind == InterfaceKind::Monitor {
+            0
+        } else {
+            1000
+        },
         qdisc: match info.kind {
-            InterfaceKind::Loopback => "noqueue",
+            InterfaceKind::Loopback | InterfaceKind::Monitor => "noqueue",
             InterfaceKind::Ethernet | InterfaceKind::Tun | InterfaceKind::Tap => "mq",
         },
         operstate: if info.flags.contains(InterfaceFlags::RUNNING) {
@@ -993,9 +1007,10 @@ fn addr_infos(network: &NetNamespaceView) -> impl Iterator<Item = AddrInfo> + '_
             prefix_len: ipv4.address.prefix_len(),
             scope: match info.kind {
                 InterfaceKind::Loopback => RT_SCOPE_HOST,
-                InterfaceKind::Ethernet | InterfaceKind::Tun | InterfaceKind::Tap => {
-                    RT_SCOPE_UNIVERSE
-                }
+                InterfaceKind::Ethernet
+                | InterfaceKind::Tun
+                | InterfaceKind::Tap
+                | InterfaceKind::Monitor => RT_SCOPE_UNIVERSE,
             },
             local,
             broadcast,
@@ -1131,6 +1146,24 @@ fn push_nlmsg_error(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, error: i3
 
 fn push_nlmsg_error_from_ax(out: &mut Vec<u8>, request_bytes: &[u8], pid: u32, err: StarryError) {
     push_nlmsg_error(out, request_bytes, pid, -err.linux_errno().into_raw());
+}
+
+#[cfg(feature = "ax210-pcap")]
+fn update_monitor(network: &NetNamespaceView, payload: &[u8]) -> StarryResult {
+    net::require_net_admin(network, &current_user_task())?;
+    net::require_initial_network_control(network)?;
+    if payload.len() < size_of::<IfInfoMsg>() {
+        return Err(StarryError::InvalidInput);
+    }
+    let index = i32::from_ne_bytes(payload[4..8].try_into().unwrap());
+    let flags = u32::from_ne_bytes(payload[8..12].try_into().unwrap());
+    let change = u32::from_ne_bytes(payload[12..16].try_into().unwrap());
+    let id = ax_net::InterfaceId::from_linux_ifindex(index).ok_or(StarryError::NoSuchDevice)?;
+    // Only an explicit IFF_UP change is implemented for this link.
+    if payload.len() != size_of::<IfInfoMsg>() || change != 1 || Some(id) != crate::monitor::id() {
+        return Err(StarryError::OperationNotSupported);
+    }
+    crate::monitor::set_up(id, flags & 1 != 0)
 }
 
 fn update_address(network: &NetNamespaceView, ty: u16, payload: &[u8]) -> StarryResult {

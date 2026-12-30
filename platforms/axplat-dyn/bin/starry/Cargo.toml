@@ -28,6 +28,17 @@ tls = ["starry/tls"]
 local-terminal = ["starry/local-terminal", "boot-splash"]
 boot-splash = ["starry/boot-splash", "axplat-dyn/boot-display"]
 ptrace-registers = ["starry/ptrace-registers"]
+se3588-powerkey = ["ax-driver/rk806-powerkey", "dep:ax-runtime", "dep:ax-block", "dep:ax-std", "dep:ax-fs-ng", "dep:log"]
+se3588-sae-check = ["se3588-wifi", "intel-ax210/sae-auth", "ax-driver/rockchip-soc", "dep:zeroize"]
+se3588-wifi-startup = ["se3588-wifi", "ax-driver/intel-ax210-startup"]
+# Keep a missing fragment from blocking unrelated datagrams for the full timeout.
+se3588-wifi = [
+  "intel-ax210-probe",
+  "ax-runtime/deferred-net",
+  "smoltcp/proto-ipv4-fragmentation",
+  "smoltcp/reassembly-buffer-count-4",
+]
+intel-ax210-probe = ["ax-std/fs", "ax-driver/intel-ax210-probe", "starry/ax210-pcap", "dep:ax-runtime", "dep:ax-net", "dep:ax-fs-ng", "dep:log", "dep:intel-ax210", "dep:smoltcp"]
 nixos = ["starry/nixos"]
 # The profiling command selects this package-level preset; axbuild must not assemble the
 # individual driver feature list at runtime.
@@ -54,6 +65,15 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+ax-block = { workspace = true, optional = true, features = ["cache"] }
+ax-fs-ng = { workspace = true, optional = true, features = ["vfs"] }
+ax-net = { workspace = true, optional = true }
+ax-runtime = { workspace = true, optional = true }
+ax-std = { workspace = true, optional = true, default-features = false }
+intel-ax210 = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+smoltcp = { workspace = true, optional = true, features = ["alloc", "medium-ethernet", "socket-dhcpv4"] }
+zeroize = { workspace = true, optional = true }
 ax-driver.workspace = true
 axplat-arch = { workspace = true, features = ["uspace"] }
 axplat-dyn = { workspace = true, features = ["smp", "fp-simd", "uspace"] }

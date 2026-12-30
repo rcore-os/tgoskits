@@ -16,6 +16,8 @@
 mod fixed_regulator;
 #[cfg(feature = "rockchip-soc")]
 pub(crate) mod rockchip;
+#[cfg(feature = "rk806-powerkey")]
+pub use rockchip::pmic_spi::{PowerKey, PowerKeyIrq};
 #[cfg(feature = "rockchip-scmi")]
 /// Rockchip SCMI clock protocol and clock-control helpers.
 pub mod scmi;

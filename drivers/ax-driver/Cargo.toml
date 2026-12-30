@@ -54,6 +54,9 @@ nvme = ["block", "pci", "dep:nvme-driver"]
 fxmac = ["net", "dep:fxmac_rs"]
 intel-net = ["net", "pci", "dep:eth-intel"]
 realtek-rtl8125 = ["net", "pci", "dep:realtek-rtl8125"]
+intel-ax210-startup = ["intel-ax210-probe", "dep:pbkdf2", "dep:sha1"]
+ax210-pcap = ["net"]
+intel-ax210-probe = ["ax210-pcap", "pci", "dep:intel-ax210", "dep:zeroize"]
 motorcomm-yt6801 = ["net", "pci", "dep:motorcomm-yt6801"]
 aic8800-wifi = [
     "net",
@@ -108,6 +111,7 @@ phytium-mci = [
     "dep:sdmmc-protocol",
     "sdmmc-protocol/rdif",
 ]
+rk806-powerkey = ["rockchip-soc", "dep:rdif-cpufreq", "rdif-cpufreq/native-power-protection"]
 rockchip-scmi = [
     "rockchip-soc",
     "dep:arm-scmi-rs",
@@ -175,11 +179,13 @@ list-pci-devices = ["pci"]
 pci-list-devices = ["list-pci-devices"]
 
 [dependencies]
+zeroize = { workspace = true, optional = true }
 rdif-audio = { workspace = true, optional = true }
 intel-hda = { workspace = true, optional = true }
 sg200x-pwm = { workspace = true, optional = true }
 cv181x-clock = { workspace = true, optional = true }
 aic8800 = { workspace = true, optional = true }
+intel-ax210 = { workspace = true, optional = true }
 ahci-driver = { workspace = true, optional = true }
 arm-scmi-rs = { workspace = true, optional = true }
 smccc = { version = "0.2", optional = true }

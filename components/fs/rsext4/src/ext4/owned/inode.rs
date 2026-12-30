@@ -395,7 +395,7 @@ where
             offset,
             output,
         )?;
-        if copied != 0 && !self.options.readonly {
+        if copied != 0 && !self.options.readonly && !self.external_read_atime {
             self.filesystem
                 .touch_inode_atime_if_needed(&mut self.device, number)?;
         }

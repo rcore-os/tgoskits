@@ -1,10 +1,10 @@
-//! Build-time station policy for the AKA AIC8800 attachment.
+//! Build-time station policy for wireless station attachments.
 
 use pbkdf2::pbkdf2_hmac_array;
 use rd_net::{WifiTransaction, Wpa2Pmk};
 use sha1::Sha1;
 
-#[path = "../../../build_support/wifi.rs"]
+#[path = "../../build_support/wifi.rs"]
 mod values;
 
 pub(super) use values::StartupWifiConfigError;

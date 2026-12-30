@@ -161,6 +161,7 @@ pub(super) fn tx_test_port(
     }
     let shared = Arc::new(group_state(STATE_IDLE));
     let group = ProtocolGroupPort {
+        wifi_startup_group: None,
         rx_ready,
         rx_recycler: Arc::new(executor::RxRecycler::new(
             rx_recycle,
@@ -218,6 +219,16 @@ fn fifo_backlog_is_lazy_bounded_ordered_and_flushes_after_token_return() {
 
     let third = tx_ready.pop().unwrap();
     assert_eq!(tx_frame_marker(&third.buffer), 3);
+    assert_eq!(port.transmit(&tx_frame(4)), Ok(()));
+    port.groups[0]
+        .shared
+        .protocol_generation
+        .store(1, Ordering::Release);
+    tx_free.push(third.buffer).unwrap();
+    assert_eq!(port.transmit(&tx_frame(5)), Ok(()));
+    let next = tx_ready.pop().unwrap();
+    assert_eq!(next.generation, 1);
+    assert_eq!(tx_frame_marker(&next.buffer), 5);
 }
 
 #[test]
@@ -764,14 +775,23 @@ fn oversized_rx_frame_recycles_token_and_next_frame_remains_receivable() {
     let occupied_bus_addr = occupied.bus_addr();
 
     rx_ready_tx
-        .push(RxCompletion::from_cpu(oversized, 2049))
+        .push(executor::RxDelivery {
+            generation: 0,
+            completion: RxCompletion::from_cpu(oversized, 2049),
+        })
         .unwrap();
-    rx_ready_tx.push(RxCompletion::from_cpu(valid, 64)).unwrap();
+    rx_ready_tx
+        .push(executor::RxDelivery {
+            generation: 0,
+            completion: RxCompletion::from_cpu(valid, 64),
+        })
+        .unwrap();
     rx_recycle_tx.push(occupied).unwrap();
 
     let shared = Arc::new(group_state(STATE_IDLE));
     let rx_recycler = Arc::new(RxRecycler::new(rx_recycle_tx, Arc::clone(&shared), 2));
     let mut port = ProtocolGroupPort {
+        wifi_startup_group: None,
         rx_ready: rx_ready_rx,
         rx_recycler,
         tx_ready: tx_ready_tx,
@@ -797,7 +817,10 @@ fn oversized_rx_frame_recycles_token_and_next_frame_remains_receivable() {
     let invalid_length = dma_buffer(2048, 2048);
     let invalid_length_bus_addr = invalid_length.bus_addr();
     rx_ready_tx
-        .push(RxCompletion::from_cpu(invalid_length, 2049))
+        .push(executor::RxDelivery {
+            generation: 0,
+            completion: RxCompletion::from_cpu(invalid_length, 2049),
+        })
         .unwrap();
     assert!(matches!(port.receive(), Err(NetDeviceError::Io)));
     assert_eq!(
@@ -816,11 +839,15 @@ fn direct_rx_consumes_dma_backing_before_recycling_the_token() {
     buffer.write_with_cpu(|packet| packet[..3000].fill(0x5a));
     let bus_addr = buffer.bus_addr();
     rx_ready_tx
-        .push(RxCompletion::from_cpu(buffer, 3000))
+        .push(executor::RxDelivery {
+            generation: 0,
+            completion: RxCompletion::from_cpu(buffer, 3000),
+        })
         .unwrap();
 
     let shared = Arc::new(group_state(STATE_IDLE));
     let mut port = ProtocolGroupPort {
+        wifi_startup_group: None,
         rx_ready: rx_ready_rx,
         rx_recycler: Arc::new(RxRecycler::new(rx_recycle_tx, Arc::clone(&shared), 1)),
         tx_ready: tx_ready_tx,
@@ -850,11 +877,15 @@ fn detached_rx_releases_ring_backpressure_before_recycling_dma() {
     buffer.write_with_cpu(|packet| packet[..3000].fill(0x6b));
     let bus_addr = buffer.bus_addr();
     rx_ready_tx
-        .push(RxCompletion::from_cpu(buffer, 3000))
+        .push(executor::RxDelivery {
+            generation: 0,
+            completion: RxCompletion::from_cpu(buffer, 3000),
+        })
         .unwrap();
 
     let shared = Arc::new(group_state(STATE_POLLING));
     let mut port = ProtocolGroupPort {
+        wifi_startup_group: None,
         rx_ready: rx_ready_rx,
         rx_recycler: Arc::new(RxRecycler::new(rx_recycle_tx, Arc::clone(&shared), 1)),
         tx_ready: tx_ready_tx,
@@ -889,6 +920,7 @@ fn direct_tx_fills_dma_and_preserves_submission_options() {
     tx_free_tx.push(dma_buffer(2048, 2048)).unwrap();
     let shared = Arc::new(group_state(STATE_IDLE));
     let mut port = ProtocolGroupPort {
+        wifi_startup_group: None,
         rx_ready: rx_ready_rx,
         rx_recycler: Arc::new(RxRecycler::new(rx_recycle_tx, Arc::clone(&shared), 1)),
         tx_ready: tx_ready_tx,
@@ -902,7 +934,7 @@ fn direct_tx_fills_dma_and_preserves_submission_options() {
         transport_offset: 34,
     }));
 
-    port.transmit_frame_with_options(100, options, &mut |packet| {
+    port.transmit_frame_with_options(0, 100, options, &mut |packet| {
         packet.fill(0xa5);
     })
     .unwrap();

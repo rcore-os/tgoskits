@@ -424,7 +424,10 @@ impl Starry {
                 "fixed board allocation requires a non-empty board id"
             );
         }
-        let _boot_entropy = boot_entropy::prepare_for_secure_wifi(&mut board_config)?;
+        let _boot_entropy = boot_entropy::prepare_for_secure_wifi(
+            request.config.wifi_hardware_entropy,
+            &mut board_config,
+        )?;
         let output = self.build_artifact(request, cargo.clone()).await?;
         let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
             board_config.boot.initramfs.as_deref().map(Path::new),

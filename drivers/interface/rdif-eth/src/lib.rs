@@ -626,8 +626,33 @@ impl NetRxMode {
     }
 }
 
+/// A snapshot of the current wireless association, independent of IP configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WifiStationInfo {
+    /// Access point of the current association.
+    pub bssid: [u8; 6],
+    /// Center frequency of the primary channel, if reported by the driver.
+    pub frequency_mhz: Option<u16>,
+    /// Selected data transmit rate in bits per second, excluding trial rates.
+    pub tx_bps: u32,
+    /// Most recent valid received signal strength, if available.
+    pub signal_dbm: Option<i8>,
+}
+
 /// Exclusive task-context control endpoint for a network device.
 pub trait NetControlEndpoint: Send + 'static {
+    /// Read software state only. A supported but unassociated station returns
+    /// `Ok(None)`; other devices need not expose a wireless control plane.
+    fn wifi_station(&self) -> Result<Option<WifiStationInfo>, NetError> {
+        Err(NetError::NotSupported)
+    }
+
+    /// Whether station power saving is requested, even while disconnected.
+    /// This reports policy, not the radio's instantaneous sleep state.
+    fn wifi_power_save(&self) -> Result<bool, NetError> {
+        Err(NetError::NotSupported)
+    }
+
     /// Returns the current link-layer address.
     fn mac_address(&mut self) -> Result<[u8; 6], NetError>;
 
@@ -945,6 +970,14 @@ pub trait WifiControl: Send + 'static {
 
     /// Cancels the active transition and aborts any in-flight device request.
     fn cancel(&mut self) -> Result<(), NetError>;
+
+    /// Consume one link-loss report after a queue round. Return the previous
+    /// secured station profile without connection entropy, or a disconnect
+    /// transaction to retire a station with no reusable profile. The owner
+    /// gives explicit transactions priority and retries only connections.
+    fn take_reconnect_request(&mut self) -> Option<WifiTransaction> {
+        None
+    }
 
     /// Returns the optional board-selected startup transaction. The network
     /// runtime executes it only after worker affinity and IRQ registration are

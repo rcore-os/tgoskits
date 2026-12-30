@@ -27,24 +27,26 @@ impl<P: ExportedPlatform> Kernel<P> {
 
     /// Boots Linux userspace and starts the first process from the selected root.
     pub fn run(self) -> ! {
+        self.run_with_pre_init(|| {})
+    }
+
+    /// Runs board initialization once after mounting the root filesystem and
+    /// before launching the first process. The hook runs in task context.
+    pub fn run_with_pre_init(self, init: impl FnOnce()) -> ! {
         ax_runtime::start(
             self.boot,
             ax_runtime::RootPolicy::EarlyUserspace,
-            start_init,
+            move || {
+                init();
+                start_init();
+            },
         )
     }
 
     /// Boots with a syscall handler supplied by the calling platform.
     /// The handler is published before the first userspace thread is created.
     pub fn run_with_syscall_handler(self, handler: crate::user_abi::SyscallHandler) -> ! {
-        ax_runtime::start(
-            self.boot,
-            ax_runtime::RootPolicy::EarlyUserspace,
-            move || {
-                crate::user_abi::linux::install(handler);
-                start_init();
-            },
-        )
+        self.run_with_pre_init(move || crate::user_abi::linux::install(handler))
     }
 
     /// Consumes the released secondary CPU's boot token and joins scheduling.

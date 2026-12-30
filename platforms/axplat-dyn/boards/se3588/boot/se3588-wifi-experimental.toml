@@ -1,0 +1,16 @@
+target = "aarch64-unknown-none-softfloat"
+wifi_hardware_entropy = true
+features = [
+  "ax-driver/rockchip-sdhci",
+  "ax-driver/rk3588-pcie",
+  "ax-driver/list-pci-devices",
+  "se3588-wifi",
+  "se3588-sae-check",
+  "intel-ax210/amsdu-tx",
+  "intel-ax210/amsdu-rx",
+  "se3588-powerkey",
+]
+log = "Info"
+max_cpu_num = 8
+# Use the portable RustCrypto backend on the bare-metal soft-float target.
+rustflags = ["--cfg", 'aes_backend="soft"', "--cfg", 'sha1_backend="soft"', "--cfg", 'sha2_backend="soft"']

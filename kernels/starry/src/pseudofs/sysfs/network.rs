@@ -246,13 +246,14 @@ impl Attribute {
             Self::Address => match interface.kind {
                 InterfaceKind::Tun => String::from("\n"),
                 InterfaceKind::Loopback => format_address([0; 6]),
-                InterfaceKind::Ethernet | InterfaceKind::Tap => {
+                InterfaceKind::Ethernet | InterfaceKind::Tap | InterfaceKind::Monitor => {
                     format_address(interface.mac.ok_or(VfsError::InvalidData)?.0)
                 }
             },
             Self::Broadcast => match interface.kind {
                 InterfaceKind::Tun => String::from("\n"),
                 InterfaceKind::Loopback => format_address([0; 6]),
+                InterfaceKind::Monitor => format_address([0; 6]),
                 InterfaceKind::Ethernet | InterfaceKind::Tap => format_address([0xff; 6]),
             },
             Self::Mtu => format!("{}\n", interface.mtu),

@@ -39,6 +39,10 @@ mod ipc;
 mod kmod;
 pub mod kprobe;
 mod mm;
+#[cfg(feature = "ax210-pcap")]
+pub mod monitor;
+#[cfg(any(feature = "ax210-pcap", all(test, not(axtest))))]
+mod monitor_queue;
 mod namespace;
 mod perf;
 mod pseudofs;

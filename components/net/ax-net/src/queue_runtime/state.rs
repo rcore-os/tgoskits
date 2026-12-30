@@ -122,6 +122,11 @@ impl QueueStatsAtomic {
 
 /// Shared atomic state for one poll group.
 pub(super) struct PollGroupState {
+    // The first group represents the entire wireless device. Only its owner
+    // advances the link generation. The protocol worker publishes the matching
+    // generation after installing the corresponding network configuration.
+    pub(super) link_generation: AtomicU64,
+    pub(super) protocol_generation: AtomicU64,
     pub(super) identity: NetQueueIdentity,
     pub(super) state: AtomicU8,
     #[cfg(feature = "irq-test")]
@@ -137,6 +142,8 @@ pub(super) struct PollGroupState {
 impl PollGroupState {
     pub(super) fn new(identity: NetQueueIdentity, notify: Arc<QueueNotification>) -> Self {
         Self {
+            link_generation: AtomicU64::new(0),
+            protocol_generation: AtomicU64::new(0),
             state: AtomicU8::new(STATE_DISABLED),
             #[cfg(feature = "irq-test")]
             probe: Default::default(),

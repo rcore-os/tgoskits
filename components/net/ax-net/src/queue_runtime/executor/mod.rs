@@ -35,6 +35,7 @@ pub(super) use wifi::WifiExecutorSlot;
 use wifi::process_wifi_requests;
 
 pub(super) struct TxRequest {
+    pub(super) generation: u64,
     pub(super) buffer: DmaBuffer,
     pub(super) options: TxSubmitOptions,
 }
@@ -112,8 +113,15 @@ impl RxBufferRecycler for RxRecycler {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct RxDelivery {
+    pub(super) generation: u64,
+    pub(super) completion: RxCompletion,
+}
+
 pub(super) struct ProtocolGroupPort {
-    pub(super) rx_ready: SpscConsumer<RxCompletion>,
+    pub(super) wifi_startup_group: Option<Arc<PollGroupState>>,
+    pub(super) rx_ready: SpscConsumer<RxDelivery>,
     pub(super) rx_recycler: Arc<RxRecycler>,
     pub(super) tx_ready: SpscProducer<TxRequest>,
     pub(super) tx_free: SpscConsumer<DmaBuffer>,
@@ -123,19 +131,35 @@ pub(super) struct ProtocolGroupPort {
 
 impl ProtocolGroupPort {
     pub(super) fn receive_owned(&mut self) -> NetDeviceResult<ProtocolRxFrame> {
-        let completion = self.rx_ready.pop().ok_or(NetDeviceError::Again)?;
-        if completion.packet_len > completion.buffer.capacity() {
-            self.rx_recycler.recycle(completion.buffer);
-            return Err(NetDeviceError::Io);
+        // Bound stale work even if a producer keeps refilling the ring.
+        for _ in 0..QUEUE_BUDGET {
+            let RxDelivery {
+                generation,
+                completion,
+            } = self.rx_ready.pop().ok_or(NetDeviceError::Again)?;
+            if let Some(control) = &self.wifi_startup_group
+                && (generation != control.link_generation.load(Ordering::Acquire)
+                    || generation != control.protocol_generation.load(Ordering::Acquire))
+            {
+                self.shared.record_rx_drop();
+                self.rx_recycler.recycle(completion.buffer);
+                continue;
+            }
+            if completion.packet_len > completion.buffer.capacity() {
+                self.rx_recycler.recycle(completion.buffer);
+                return Err(NetDeviceError::Io);
+            }
+            // Freeing an RX-ready slot can unblock the queue owner independently
+            // of recycling this DMA token. The protocol may retain the frame while
+            // waiting for TX space, which itself requires that owner to run.
+            self.shared.schedule_task();
+            return Ok(ProtocolRxFrame::new(
+                completion,
+                Arc::clone(&self.rx_recycler) as Arc<dyn RxBufferRecycler>,
+            ));
         }
-        // Freeing an RX-ready slot can unblock the queue owner independently
-        // of recycling this DMA token. The protocol may retain the frame while
-        // waiting for TX space, which itself requires that owner to run.
-        self.shared.schedule_task();
-        Ok(ProtocolRxFrame::new(
-            completion,
-            Arc::clone(&self.rx_recycler) as Arc<dyn RxBufferRecycler>,
-        ))
+        crate::request_poll();
+        Err(NetDeviceError::Again)
     }
 
     pub(super) fn receive(&mut self) -> NetDeviceResult<ProtocolEthernetFrame> {
@@ -153,6 +177,7 @@ impl ProtocolGroupPort {
 
     pub(super) fn transmit_frame_with_options(
         &mut self,
+        generation: u64,
         frame_len: usize,
         options: TxSubmitOptions,
         fill: &mut dyn FnMut(&mut [u8]),
@@ -169,7 +194,11 @@ impl ProtocolGroupPort {
             fill(&mut target[..frame_len]);
             target[frame_len..].fill(0);
         });
-        if let Err(request) = self.tx_ready.push(TxRequest { buffer, options }) {
+        if let Err(request) = self.tx_ready.push(TxRequest {
+            generation,
+            buffer,
+            options,
+        }) {
             self.tx_spares.push(request.buffer);
             return Err(NetDeviceError::Again);
         }
@@ -179,6 +208,7 @@ impl ProtocolGroupPort {
 }
 
 pub(super) struct PendingProtocolTx {
+    generation: u64,
     frame: ProtocolEthernetFrame,
     options: TxSubmitOptions,
 }
@@ -233,9 +263,13 @@ impl EthernetFramePort for QueueFramePort {
         if self.groups.is_empty() {
             return Err(NetDeviceError::Stopped);
         }
+        let generation = self.groups[0]
+            .shared
+            .protocol_generation
+            .load(Ordering::Acquire);
         let TxQueueDiscipline::Fifo { max_frames } = self.tx_queue_discipline else {
             debug_assert!(self.pending_tx.is_empty());
-            return self.try_transmit_with_options(frame_len, options, fill);
+            return self.try_transmit_with_options(generation, frame_len, options, fill);
         };
 
         self.flush_pending_tx()?;
@@ -244,7 +278,7 @@ impl EthernetFramePort for QueueFramePort {
         }
         if self.pending_tx.is_empty() {
             let mut filled = false;
-            match self.try_transmit_with_options(frame_len, options, &mut |target| {
+            match self.try_transmit_with_options(generation, frame_len, options, &mut |target| {
                 filled = true;
                 fill(target);
             }) {
@@ -259,8 +293,11 @@ impl EthernetFramePort for QueueFramePort {
         // the same direct-fill path as NoQueue devices above.
         let mut frame = ProtocolEthernetFrame::new(frame_len)?;
         fill(frame.packet_mut());
-        self.pending_tx
-            .push_back(PendingProtocolTx { frame, options });
+        self.pending_tx.push_back(PendingProtocolTx {
+            generation,
+            frame,
+            options,
+        });
         Ok(())
     }
 
@@ -332,6 +369,7 @@ impl QueueFramePort {
 
     fn try_transmit_with_options(
         &mut self,
+        generation: u64,
         frame_len: usize,
         options: TxSubmitOptions,
         fill: &mut dyn FnMut(&mut [u8]),
@@ -343,8 +381,12 @@ impl QueueFramePort {
                 filled = true;
                 fill(target);
             };
-            match self.groups[index].transmit_frame_with_options(frame_len, options, &mut fill_once)
-            {
+            match self.groups[index].transmit_frame_with_options(
+                generation,
+                frame_len,
+                options,
+                &mut fill_once,
+            ) {
                 Ok(()) => {
                     self.next_tx = (index + 1) % self.groups.len();
                     return Ok(());
@@ -358,7 +400,16 @@ impl QueueFramePort {
 
     fn flush_pending_tx(&mut self) -> NetDeviceResult {
         while let Some(request) = self.pending_tx.pop_front() {
+            if request.generation
+                != self.groups[0]
+                    .shared
+                    .protocol_generation
+                    .load(Ordering::Acquire)
+            {
+                continue;
+            }
             match self.try_transmit_with_options(
+                request.generation,
                 request.frame.packet_len(),
                 request.options,
                 &mut |target| target.copy_from_slice(request.frame.packet()),
@@ -406,7 +457,7 @@ impl GroupPollOutcome {
 
 pub(super) struct PendingRxRefill {
     // None means the packet was dropped and its original buffer is reposted.
-    completion: Option<RxCompletion>,
+    completion: Option<RxDelivery>,
     replacement: DmaBuffer,
 }
 
@@ -460,14 +511,14 @@ const fn executor_wait(now_nanos: u64, deadline_nanos: Option<u64>) -> ExecutorW
 pub(super) struct QueueGroupExecutor {
     pub(super) wifi_startup_group: Option<Arc<PollGroupState>>,
     pub(super) group: PreparedNetPollGroup,
-    pub(super) rx_ready: SpscProducer<RxCompletion>,
+    pub(super) rx_ready: SpscProducer<RxDelivery>,
     pub(super) rx_recycle: SpscConsumer<DmaBuffer>,
     pub(super) rx_recycler: Arc<RxRecycler>,
     pub(super) rx_spares: Vec<DmaBuffer>,
     pub(super) rx_extra_buffers: usize,
     pub(super) tx_ready: SpscConsumer<TxRequest>,
     pub(super) tx_free: SpscProducer<DmaBuffer>,
-    pub(super) pending_rx: Option<RxCompletion>,
+    pub(super) pending_rx: Option<RxDelivery>,
     pub(super) pending_rx_refill: VecDeque<PendingRxRefill>,
     pub(super) pending_tx: Option<TxRequest>,
     pub(super) pending_tx_free: Option<DmaBuffer>,
@@ -560,20 +611,23 @@ impl QueueGroupExecutor {
                 .map_err(|_| NetError::InvalidParts)?;
         }
         self.group.rx.initial_refill(self.group.rx.capacity())?;
-        let pending = match self
-            .group
-            .irq_control
-            .rearm_and_check(ax_time::monotonic_time_nanos())?
-        {
-            NetRearmResult::Idle => false,
-            NetRearmResult::WorkPending(_) => true,
-            NetRearmResult::RetryAt { deadline_nanos } => {
-                self.retry_at = Some(deadline_nanos);
-                false
-            }
-        };
+        let pending = matches!(self.rearm()?, NetRearmResult::WorkPending(_));
         self.shared.activate(pending);
         Ok(())
+    }
+
+    // Only the owner sets this timer. A completed rearm supersedes the
+    // previous watchdog even if an IRQ drained the queue before expiry.
+    fn rearm(&mut self) -> Result<NetRearmResult, NetError> {
+        let result = self
+            .group
+            .irq_control
+            .rearm_and_check(ax_time::monotonic_time_nanos());
+        self.retry_at = match result {
+            Ok(NetRearmResult::RetryAt { deadline_nanos }) => Some(deadline_nanos),
+            _ => None,
+        };
+        result
     }
 
     /// Runs one poll round and reports it exactly once.
@@ -588,11 +642,11 @@ impl QueueGroupExecutor {
         outcome
     }
 
-    fn publish_rx(&mut self, completion: RxCompletion) -> Result<(), RxCompletion> {
-        let len = completion.packet_len;
+    fn publish_rx(&mut self, delivery: RxDelivery) -> Result<(), RxDelivery> {
+        let len = delivery.completion.packet_len;
         #[cfg(feature = "irq-test")]
-        let matched = self.shared.probe.match_frame(&completion);
-        self.rx_ready.push(completion)?;
+        let matched = self.shared.probe.match_frame(&delivery.completion);
+        self.rx_ready.push(delivery)?;
         #[cfg(feature = "irq-test")]
         {
             self.shared.probe.issued();
@@ -645,11 +699,27 @@ impl QueueGroupExecutor {
 
         let tx_submit_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let mut submitted = 0;
-        while submitted < tx_submit_budget {
+        let mut discarded = 0;
+        while submitted + discarded < tx_submit_budget {
             let request = match self.pending_tx.take().or_else(|| self.tx_ready.pop()) {
                 Some(request) => request,
                 None => break,
             };
+            if let Some(control) = &self.wifi_startup_group
+                && request.generation != control.link_generation.load(Ordering::Acquire)
+            {
+                discarded += 1;
+                work += 1;
+                if let Err(buffer) = self.tx_free.push(request.buffer) {
+                    self.pending_tx_free = Some(buffer);
+                    if submitted > 0 {
+                        self.group.tx.flush();
+                    }
+                    return GroupPollOutcome::Blocked(work);
+                }
+                crate::request_poll();
+                continue;
+            }
             // The protocol sets the buffer length to the frame length before
             // queueing the request, so this is what the driver receives.
             let frame_len = request.buffer.len();
@@ -677,6 +747,7 @@ impl QueueGroupExecutor {
                             reason: reported,
                         });
                         self.pending_tx = Some(TxRequest {
+                            generation: request.generation,
                             buffer,
                             options: request.options,
                         });
@@ -685,6 +756,11 @@ impl QueueGroupExecutor {
                         // this request, but service RX before rearming IRQs.
                         break;
                     }
+                    // A permanent refusal consumes the request just like a
+                    // stale Wi-Fi generation. Charge the budget and publish
+                    // the returned buffer before waking the protocol owner.
+                    discarded += 1;
+                    work += 1;
                     if let Err(buffer) = self.tx_free.push(buffer) {
                         self.pending_tx_free = Some(buffer);
                         if submitted > 0 {
@@ -692,6 +768,7 @@ impl QueueGroupExecutor {
                         }
                         return GroupPollOutcome::Blocked(work);
                     }
+                    crate::request_poll();
                 }
             }
         }
@@ -760,6 +837,12 @@ impl QueueGroupExecutor {
             {
                 break;
             }
+            // Capture the association before reclaim. Refill and protocol
+            // backpressure can delay publication across a Wi-Fi transition.
+            let generation = self
+                .wifi_startup_group
+                .as_ref()
+                .map_or(0, |control| control.link_generation.load(Ordering::Acquire));
             let Some(completion) = self.group.rx.reclaim() else {
                 break;
             };
@@ -787,7 +870,10 @@ impl QueueGroupExecutor {
             // queues may need completion-ring space before they accept buffers.
             // The retained queue is bounded by the hardware RX capacity.
             self.pending_rx_refill.push_back(PendingRxRefill {
-                completion: Some(completion),
+                completion: Some(RxDelivery {
+                    generation,
+                    completion,
+                }),
                 replacement,
             });
         }
@@ -798,7 +884,7 @@ impl QueueGroupExecutor {
 
         let exhausted = budget_was_exhausted(received, rx_budget)
             || budget_was_exhausted(tx_completed, tx_completion_budget)
-            || budget_was_exhausted(submitted, tx_submit_budget)
+            || budget_was_exhausted(submitted + discarded, tx_submit_budget)
             || budget_was_exhausted(recycled, per_class);
         if exhausted || work >= cpu_budget {
             self.shared
@@ -819,11 +905,7 @@ impl QueueGroupExecutor {
             // itself.
             return;
         }
-        match self
-            .group
-            .irq_control
-            .rearm_and_check(ax_time::monotonic_time_nanos())
-        {
+        match self.rearm() {
             Ok(NetRearmResult::Idle) => {
                 #[cfg(feature = "irq-test")]
                 if self.shared.state.load(Ordering::Acquire) == super::STATE_IDLE {
@@ -838,8 +920,7 @@ impl QueueGroupExecutor {
                     outcome: QueueRearmOutcome::WorkPending,
                 });
             }
-            Ok(NetRearmResult::RetryAt { deadline_nanos }) => {
-                self.retry_at = Some(deadline_nanos);
+            Ok(NetRearmResult::RetryAt { .. }) => {
                 report_queue_rearm(QueueRearmReport {
                     identity: self.shared.identity,
                     outcome: QueueRearmOutcome::RetryAt,
@@ -1038,6 +1119,13 @@ pub(super) fn queue_executor_main(
                 // the round budget keeps the previous accounting and does not
                 // charge it.
                 GroupPollOutcome::Failed(_) => {}
+            }
+        }
+        for slot in &mut wifi {
+            if groups[slot.group_index].shared.is_disabled() {
+                slot.fail_link();
+            } else {
+                slot.observe_link_loss();
             }
         }
         if runnable && cpu_work >= CPU_ROUND_BUDGET {

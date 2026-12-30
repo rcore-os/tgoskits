@@ -141,14 +141,14 @@ fn resolve_input_irq(
 }
 
 #[cfg(feature = "net")]
-pub(crate) fn init_net() {
+pub(crate) fn init_net(extra: Option<ax_driver::net::TakenNetDevice>) {
     register_unix_namespace();
     let config = parse_network_config();
 
     if !rdrive::is_initialized() {
         panic!("network initialization requires the platform device registry");
     }
-    let devices = collect_net_devices();
+    let devices = collect_net_devices(extra);
     let active_cpus = crate::task::sched::active_cpu_set()
         .expect("network initialization requires an online scheduler CPU");
     let (runtime, ports) =
@@ -174,11 +174,17 @@ fn parse_network_config() -> ax_net::NetworkConfig {
 }
 
 #[cfg(feature = "net")]
-fn collect_net_devices() -> alloc::vec::Vec<ax_net::NetworkDeviceInput> {
+fn collect_net_devices(
+    extra: Option<ax_driver::net::TakenNetDevice>,
+) -> alloc::vec::Vec<ax_net::NetworkDeviceInput> {
     let mut devices = alloc::vec::Vec::new();
-    for device in rdrive::get_list::<ax_driver::net::PlatformNetDevice>() {
-        let taken = ax_driver::net::take_net_device(device)
-            .unwrap_or_else(|error| panic!("failed to take network device: {error}"));
+    let platform = rdrive::get_list::<ax_driver::net::PlatformNetDevice>()
+        .into_iter()
+        .map(|device| {
+            ax_driver::net::take_net_device(device)
+                .unwrap_or_else(|error| panic!("failed to take network device: {error}"))
+        });
+    for taken in platform.chain(extra) {
         let name = alloc::string::String::from(taken.name);
         let prepared = rd_net::prepare_device(taken.prepared_device, taken.dma)
             .unwrap_or_else(|error| panic!("failed to prepare network device {name}: {error}"));

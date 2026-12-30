@@ -307,8 +307,10 @@ impl Starry {
             let result = async {
                 let first = batch.members.first().context("empty board batch")?;
                 let mut config = super::board_batch::combined_config(&batch)?;
-                let _boot_entropy =
-                    crate::starry::boot_entropy::prepare_for_secure_wifi(&mut config)?;
+                let _boot_entropy = crate::starry::boot_entropy::prepare_for_secure_wifi(
+                    first.group.build_input.config.wifi_hardware_entropy,
+                    &mut config,
+                )?;
                 let options = RunBoardOptions {
                     board_type: args.board_type.clone(),
                     server: args.server.clone(),

@@ -136,6 +136,7 @@ where
                 device,
                 services: MountedServices::new(entropy, observer, mmp_delay, mmp_identity),
                 options,
+                external_read_atime: false,
                 shutdown_ticket: None,
                 unmount_error: None,
                 writes: write::InodeWriteOwners::default(),

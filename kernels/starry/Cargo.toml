@@ -22,6 +22,7 @@ targets = [
 ]
 
 [features]
+ax210-pcap = ["linux", "ax-driver/ax210-pcap"]
 boot-cpu-partition = ["ax-runtime/boot-cpu-partition"]
 default = ["linux", "dynamic_debug", "ext4", "fat", "net", "graphics", "input", "usb", "rtc", "paging", "ptrace-registers"]
 local-terminal = ["linux", "graphics", "input", "boot-splash", "ax-runtime/local-terminal"]

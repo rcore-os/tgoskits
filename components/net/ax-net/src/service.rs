@@ -107,6 +107,20 @@ struct ControlState {
     dns: Vec<DnsServerEntry>,
 }
 
+impl ControlState {
+    fn replace_lease_dns(&mut self, id: InterfaceId, metric: u32, servers: &[Ipv4Address]) {
+        self.dns
+            .retain(|entry| entry.interface_id != id || entry.source != DnsSource::Dhcp);
+        self.dns
+            .extend(servers.iter().map(|&server| DnsServerEntry {
+                server,
+                interface_id: id,
+                metric,
+                source: DnsSource::Dhcp,
+            }));
+    }
+}
+
 pub struct NetControl {
     state: RawSpinRwLock<ControlState>,
     pub(crate) routes: SharedRouteTable,
@@ -403,24 +417,50 @@ impl NetControl {
             interface.ipv4 = update.ipv4;
             interface.gateway = update.gateway;
         }
-        state.dns.retain(|entry| {
-            entry.interface_id != update.interface_id || entry.source != update.dns_source
-        });
-        state.dns.extend(
-            update
-                .dns_servers
-                .iter()
-                .copied()
-                .map(|server| DnsServerEntry {
-                    server,
-                    interface_id: update.interface_id,
-                    metric: update.metric,
-                    source: update.dns_source,
-                }),
-        );
+        state.replace_lease_dns(update.interface_id, update.metric, &update.dns_servers);
         self.routes
             .write()
             .replace_ipv4_rules_for_interface(update.interface_id, routes);
+    }
+
+    pub(crate) fn add_monitor(&self, name: &str, parent: InterfaceId) -> NetResult<InterfaceId> {
+        let mut state = self.state.write();
+        if state.interfaces.iter().any(|iface| iface.name == name) {
+            return Err(NetError::AlreadyExists);
+        }
+        let mac = state
+            .interfaces
+            .iter()
+            .find(|iface| iface.id == parent)
+            .and_then(|iface| iface.mac)
+            .ok_or(NetError::NoSuchDevice)?;
+        let id = self.allocate_interface_id();
+        state.interfaces.push(NetInterface {
+            id,
+            name: name.into(),
+            kind: InterfaceKind::Monitor,
+            mac: Some(mac),
+            tun: None,
+            ipv4: None,
+            gateway: None,
+            mtu: 4096,
+            metric: 0,
+            flags: InterfaceFlags::NOARP,
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn set_monitor_up(&self, id: InterfaceId, up: bool) -> NetResult {
+        let mut state = self.state.write();
+        let iface = state
+            .interfaces
+            .iter_mut()
+            .find(|iface| iface.id == id && iface.kind == InterfaceKind::Monitor)
+            .ok_or(NetError::NoSuchDevice)?;
+        iface
+            .flags
+            .set(InterfaceFlags::UP | InterfaceFlags::RUNNING, up);
+        Ok(())
     }
 
     fn add_interface(&self, interface: NetInterface) {
@@ -564,7 +604,16 @@ fn valid_interface_name(name: &str) -> bool {
         })
 }
 
+/// Persistent station intent, independent of the current lease and SoftAP role.
+#[derive(Clone, Copy)]
+pub(crate) enum StationIpv4 {
+    Dhcp(EthernetAddress),
+    Static(Ipv4Cidr, Option<Ipv4Address>),
+    Disabled,
+}
+
 pub struct Service {
+    station_ipv4: Vec<(usize, StationIpv4)>,
     pub iface: Interface,
     router: Router,
     control: Arc<NetControl>,
@@ -613,7 +662,7 @@ struct NetworkStateUpdate {
     old_ipv4: Option<Ipv4Cidr>,
     ipv4: Option<Ipv4Cidr>,
     gateway: Option<Ipv4Address>,
-    dns_source: DnsSource,
+    // Only lease DNS changes with the active IPv4 configuration.
     dns_servers: Vec<Ipv4Address>,
 }
 
@@ -625,6 +674,9 @@ struct DhcpState {
     metric: u32,
     transaction_id: u32,
     phase: DhcpPhase,
+    request_started: Option<Instant>,
+    lease: Option<LeaseDeadlines>,
+    gateway: Option<Ipv4Address>,
     retry_at: Instant,
     retry: usize,
     offered_address: Option<Ipv4Address>,
@@ -638,10 +690,40 @@ enum DhcpPhase {
     Discovering,
     Requesting,
     Bound,
+    Renewing,
+    Rebinding,
 }
 
-const DHCP_PARAMETER_REQUEST_LIST: &[u8] = &[1, 3, 6, 42];
+#[derive(Clone, Copy)]
+struct LeaseDeadlines {
+    renew: Instant,
+    rebind: Instant,
+    expires: Instant,
+}
+
+impl LeaseDeadlines {
+    fn new(start: Instant, seconds: u32, t1: Option<u32>, t2: Option<u32>) -> Self {
+        // RFC 2131 section 4.4.5. Preserve fractions for very short leases.
+        let duration = SmolDuration::from_secs(u64::from(seconds));
+        let delay = |value: u32| SmolDuration::from_secs(u64::from(value));
+        let mut renew = t1.map(delay).unwrap_or(duration / 2);
+        let mut rebind = t2.map(delay).unwrap_or(duration / 8 * 7);
+        if renew == SmolDuration::from_secs(0) || renew >= rebind || rebind >= duration {
+            renew = duration / 2;
+            rebind = duration / 8 * 7;
+        }
+        Self {
+            renew: start + renew,
+            rebind: start + rebind,
+            expires: start + duration,
+        }
+    }
+}
+
+const DHCP_PARAMETER_REQUEST_LIST: &[u8] = &[1, 3, 6, 42, 51, 58, 59];
 const DHCP_MAX_RETRY_SHIFT: usize = 4;
+// Initial request plus three retries. Renewals follow the lease deadlines.
+const DHCP_OFFER_REQUEST_LIMIT: usize = 4;
 const DHCP_MAX_IPV4_HEADER_LEN: usize = 60;
 const DHCP_UDP_HEADER_LEN: usize = 8;
 
@@ -661,6 +743,9 @@ impl DhcpState {
             metric,
             transaction_id: dhcp_transaction_id(mac),
             phase: DhcpPhase::Discovering,
+            request_started: None,
+            lease: None,
+            gateway: None,
             retry_at: Instant::from_micros_const(0),
             retry: 0,
             offered_address: None,
@@ -691,76 +776,167 @@ impl DhcpState {
             return None;
         }
 
-        match (self.phase, parsed.message_type) {
-            (DhcpPhase::Discovering, DhcpMessageType::Offer) => {
-                if !is_unicast_ipv4(parsed.your_ip) {
-                    return None;
+        let server = parsed.server_identifier.unwrap_or(parsed.src_addr);
+        if !is_unicast_ipv4(server)
+            || self.lease.is_some_and(|lease| timestamp >= lease.expires)
+            || (matches!(self.phase, DhcpPhase::Requesting | DhcpPhase::Renewing)
+                && Some(server) != self.server_identifier)
+        {
+            return None;
+        }
+
+        if self.phase == DhcpPhase::Discovering {
+            if parsed.message_type != DhcpMessageType::Offer {
+                return None;
+            }
+            // Do not spend the request window on an address the ACK path
+            // would reject. A missing mask can still arrive in the ACK.
+            let usable = match parsed.subnet_mask {
+                Some(mask) => {
+                    let prefix = IpAddress::Ipv4(mask).prefix_len()?;
+                    is_lease_host(Ipv4Cidr::new(parsed.your_ip, prefix), parsed.your_ip)
                 }
+                None => is_unicast_ipv4(parsed.your_ip) && !parsed.your_ip.is_loopback(),
+            };
+            if usable {
                 self.offered_address = Some(parsed.your_ip);
-                self.server_identifier = parsed.server_identifier.or(Some(parsed.src_addr));
+                self.server_identifier = Some(server);
                 self.phase = DhcpPhase::Requesting;
                 self.retry = 0;
                 self.retry_at = timestamp;
                 info!(
-                    "{}: DHCP offered address {} from {}",
-                    self.ifname,
-                    parsed.your_ip,
-                    self.server_identifier.unwrap_or(parsed.src_addr)
+                    "{}: DHCP offered address {} from {server}",
+                    self.ifname, parsed.your_ip
                 );
-                None
             }
-            (DhcpPhase::Requesting, DhcpMessageType::Ack)
-            | (DhcpPhase::Bound, DhcpMessageType::Ack) => {
-                let subnet_mask = parsed.subnet_mask?;
-                let prefix_len = IpAddress::Ipv4(subnet_mask).prefix_len()?;
-                if !is_unicast_ipv4(parsed.your_ip) {
-                    return None;
-                }
-                self.phase = DhcpPhase::Bound;
-                self.retry = 0;
-                let address = Ipv4Cidr::new(parsed.your_ip, prefix_len);
-                Some(DhcpEvent::Configured {
-                    interface_id: self.interface_id,
-                    dev: self.dev,
-                    ifname: self.ifname.clone(),
-                    metric: self.metric,
-                    address,
-                    router: parsed.router,
-                    dns_servers: parsed.dns_servers,
-                })
-            }
-            (_, DhcpMessageType::Nak) => {
-                let was_configured = self.address.is_some();
-                self.reset(timestamp);
-                was_configured.then_some(DhcpEvent::Deconfigured {
-                    interface_id: self.interface_id,
-                    dev: self.dev,
-                    ifname: self.ifname.clone(),
-                    metric: self.metric,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn poll_packet(&mut self, timestamp: Instant) -> Option<(usize, IpAddress, Vec<u8>)> {
-        if self.phase == DhcpPhase::Bound || timestamp < self.retry_at {
             return None;
         }
 
+        let start = self.request_started?;
+        if parsed.message_type == DhcpMessageType::Nak {
+            return self.restart(timestamp);
+        }
+        if parsed.message_type != DhcpMessageType::Ack
+            || Some(parsed.your_ip) != self.offered_address
+        {
+            return None;
+        }
+        let prefix_len = match parsed.subnet_mask {
+            Some(mask) => IpAddress::Ipv4(mask).prefix_len()?,
+            None => self.address?.prefix_len(),
+        };
+        // A changed mask can invalidate the address even when yiaddr is
+        // unchanged. Keep the outstanding request and its original deadlines.
+        let address = Ipv4Cidr::new(parsed.your_ip, prefix_len);
+        if !is_lease_host(address, parsed.your_ip) {
+            return None;
+        }
+        let seconds = parsed.lease_duration?;
+        let lease = (seconds != u32::MAX).then(|| {
+            LeaseDeadlines::new(
+                start,
+                seconds,
+                parsed.renew_duration,
+                parsed.rebind_duration,
+            )
+        });
+        if let Some(deadlines) = lease {
+            if timestamp >= deadlines.expires {
+                return None;
+            }
+            self.retry_at = deadlines.renew;
+        }
+        self.lease = lease;
+        self.server_identifier = Some(server);
+        self.phase = DhcpPhase::Bound;
+        self.request_started = None;
+        self.retry = 0;
+        // A renewal can repeat an old router or omit it after a mask change.
+        // Validate either next hop against the new lease before publishing it.
+        let router = parsed
+            .router
+            .or(self.gateway)
+            .filter(|gateway| *gateway != address.address() && is_lease_host(address, *gateway));
+        Some(DhcpEvent::Configured {
+            interface_id: self.interface_id,
+            dev: self.dev,
+            ifname: self.ifname.clone(),
+            metric: self.metric,
+            address,
+            router,
+            dns_servers: if parsed.dns_servers.is_empty() {
+                self.dns_servers.clone()
+            } else {
+                parsed.dns_servers
+            },
+        })
+    }
+
+    fn poll_renewal(
+        &mut self,
+        timestamp: Instant,
+        lease: LeaseDeadlines,
+    ) -> Option<(usize, IpAddress, Vec<u8>)> {
+        let address = self.address?;
+        let server = self.server_identifier?;
+        let (phase, destination, deadline) = if timestamp >= lease.rebind {
+            (DhcpPhase::Rebinding, Ipv4Address::BROADCAST, lease.expires)
+        } else {
+            (DhcpPhase::Renewing, server, lease.rebind)
+        };
+        if self.phase != phase {
+            info!("{}: DHCP {phase:?}", self.ifname);
+            self.phase = phase;
+            self.transaction_id = self.transaction_id.wrapping_add(1);
+            self.request_started = None;
+            self.retry = 0;
+        }
+        let delay = ((deadline - timestamp) / 2).max(SmolDuration::from_secs(60));
+        self.retry_at = deadline.min(timestamp + delay);
+        let hop = if destination.is_broadcast() || address.contains_addr(&destination) {
+            destination
+        } else {
+            self.gateway?
+        };
+        self.request_started.get_or_insert(timestamp);
+        let packet = build_dhcp_packet(
+            self.mac,
+            self.transaction_id,
+            DhcpMessageType::Request,
+            None,
+            None,
+            address.address(),
+            destination,
+        );
+        Some((self.dev, IpAddress::Ipv4(hop), packet))
+    }
+
+    fn poll_packet(&mut self, timestamp: Instant) -> Option<(usize, IpAddress, Vec<u8>)> {
+        if timestamp < self.retry_at {
+            return None;
+        }
+        if let Some(lease) = self.lease {
+            return self.poll_renewal(timestamp, lease);
+        }
+        if self.phase == DhcpPhase::Requesting && self.retry >= DHCP_OFFER_REQUEST_LIMIT {
+            // The selected server may have disappeared after its offer.
+            // Start a new transaction so a delayed ACK cannot bind that offer.
+            self.begin_discovery(timestamp);
+        }
         let (message_type, requested_ip, server_identifier) = match self.phase {
             DhcpPhase::Discovering => (DhcpMessageType::Discover, None, None),
-            DhcpPhase::Requesting => (
-                DhcpMessageType::Request,
-                self.offered_address,
-                self.server_identifier,
-            ),
-            DhcpPhase::Bound => return None,
+            DhcpPhase::Requesting => {
+                self.request_started.get_or_insert(timestamp);
+                (
+                    DhcpMessageType::Request,
+                    self.offered_address,
+                    self.server_identifier,
+                )
+            }
+            _ => return None,
         };
 
-        let retry_delay_secs = 1usize << self.retry.min(DHCP_MAX_RETRY_SHIFT);
-        self.retry = self.retry.saturating_add(1);
-        self.retry_at = timestamp + SmolDuration::from_secs(retry_delay_secs as u64);
+        self.retry_at = self.next_retry(timestamp);
         debug!("{}: DHCP sending {:?}", self.ifname, message_type);
 
         Some((
@@ -772,19 +948,58 @@ impl DhcpState {
                 message_type,
                 requested_ip,
                 server_identifier,
+                Ipv4Address::UNSPECIFIED,
+                Ipv4Address::BROADCAST,
             ),
         ))
     }
 
-    fn reset(&mut self, timestamp: Instant) {
-        self.transaction_id = dhcp_transaction_id(self.mac);
+    fn next_retry(&mut self, timestamp: Instant) -> Instant {
+        let delay = 1u64 << self.retry.min(DHCP_MAX_RETRY_SHIFT);
+        self.retry = self.retry.saturating_add(1);
+        timestamp + SmolDuration::from_secs(delay)
+    }
+
+    fn poll_transmit(&mut self, router: &mut Router, timestamp: Instant) -> bool {
+        let Some((dev, hop, packet)) = self.poll_packet(timestamp) else {
+            return false;
+        };
+        let sent = router.send_on_device(dev, hop, &packet, timestamp);
+        // Only an accepted request can start a lease, including the first
+        // request after an offer. Keep any earlier request awaiting its ACK.
+        if !sent && self.request_started == Some(timestamp) {
+            self.request_started = None;
+        }
+        if self.lease.is_some() {
+            if sent {
+                self.retry = 0;
+            } else {
+                self.retry_at = self.retry_at.min(self.next_retry(timestamp));
+            }
+        }
+        sent
+    }
+
+    fn begin_discovery(&mut self, timestamp: Instant) {
+        self.transaction_id = self.transaction_id.wrapping_add(1);
+        self.request_started = None;
+        self.lease = None;
         self.phase = DhcpPhase::Discovering;
         self.retry_at = timestamp;
         self.retry = 0;
         self.offered_address = None;
         self.server_identifier = None;
-        self.address = None;
-        self.dns_servers.clear();
+    }
+
+    fn restart(&mut self, timestamp: Instant) -> Option<DhcpEvent> {
+        self.begin_discovery(timestamp);
+        // Keep the previous address until the service removes it from smoltcp.
+        self.address.map(|_| DhcpEvent::Deconfigured {
+            interface_id: self.interface_id,
+            dev: self.dev,
+            ifname: self.ifname.clone(),
+            metric: self.metric,
+        })
     }
 }
 impl Service {
@@ -796,6 +1011,7 @@ impl Service {
             iface,
             router,
             control,
+            station_ipv4: Vec::new(),
             dhcp: Vec::new(),
             dhcp_server: None,
             dhcp_events: Vec::new(),
@@ -821,7 +1037,7 @@ impl Service {
                 let flags = InterfaceFlags::BROADCAST | InterfaceFlags::MULTICAST;
                 (Box::new(device), shared, Some(EthernetAddress(mac)), flags)
             }
-            InterfaceKind::Loopback | InterfaceKind::Ethernet => {
+            InterfaceKind::Loopback | InterfaceKind::Ethernet | InterfaceKind::Monitor => {
                 return Err(NetError::InvalidInput);
             }
         };
@@ -869,8 +1085,8 @@ impl Service {
         let Some(interface) = self.control.interface_by_id(interface_id) else {
             return;
         };
-        Self::set_interface_ipv4(
-            &mut self.iface,
+        self.set_interface_ipv4(
+            interface_id,
             interface.ipv4.map(|config| config.address),
             None,
         );
@@ -978,6 +1194,20 @@ impl Service {
         info!("dev {dev}: DHCP server enabled (lease {client_ip})");
     }
 
+    pub(crate) fn register_station(&mut self, dev: usize, policy: StationIpv4) {
+        self.station_ipv4.push((dev, policy));
+    }
+
+    fn update_station_policy(&mut self, dev: usize, policy: StationIpv4) {
+        if let Some((_, current)) = self
+            .station_ipv4
+            .iter_mut()
+            .find(|(index, _)| *index == dev)
+        {
+            *current = policy;
+        }
+    }
+
     /// Assigns a static IPv4 address to an interface at runtime.
     ///
     /// The current control model owns a single IPv4 address per interface. Keep
@@ -1006,6 +1236,10 @@ impl Service {
             return Err(NetError::AlreadyExists);
         }
 
+        self.update_station_policy(
+            dev,
+            StationIpv4::Static(Ipv4Cidr::new(address, prefix_len), None),
+        );
         self.dhcp.retain(|state| state.dev != dev);
         self.commit_network_state(NetworkStateUpdate {
             interface_id,
@@ -1014,7 +1248,6 @@ impl Service {
             old_ipv4: interface.ipv4,
             ipv4: Some(Ipv4Cidr::new(address, prefix_len)),
             gateway: None,
-            dns_source: DnsSource::Dhcp,
             dns_servers: Vec::new(),
         });
         Ok(())
@@ -1043,6 +1276,7 @@ impl Service {
             return Err(NetError::NotFound);
         }
 
+        self.update_station_policy(dev, StationIpv4::Disabled);
         self.dhcp.retain(|state| state.dev != dev);
         self.commit_network_state(NetworkStateUpdate {
             interface_id,
@@ -1051,7 +1285,6 @@ impl Service {
             old_ipv4: interface.ipv4,
             ipv4: None,
             gateway: None,
-            dns_source: DnsSource::Dhcp,
             dns_servers: Vec::new(),
         });
         Ok(())
@@ -1069,6 +1302,7 @@ impl Service {
             warn!("dev {dev}: cannot reconfigure AP for unknown device");
             return;
         };
+        self.router.cancel_pending_fanout(dev);
         let old_ipv4 = self
             .dhcp
             .iter()
@@ -1085,7 +1319,6 @@ impl Service {
             old_ipv4,
             ipv4: Some(cidr),
             gateway: None,
-            dns_source: DnsSource::Static,
             dns_servers: Vec::new(),
         });
 
@@ -1108,37 +1341,26 @@ impl Service {
         }
     }
 
-    /// Reconfigures one wireless device as STA and restarts DHCP on it.
-    pub fn reconfigure_as_sta(&mut self, dev: usize, mac: EthernetAddress) {
-        let Some(interface) = self.interface_for_dev(dev) else {
-            warn!("dev {dev}: cannot reconfigure STA for unknown device");
+    /// Restore the station policy without reusing a previous DHCP lease.
+    pub fn reconfigure_as_sta(&mut self, dev: usize) {
+        let Some(&(_, policy)) = self.station_ipv4.iter().find(|(index, _)| *index == dev) else {
+            warn!("dev {dev}: no station configuration");
             return;
         };
-        if self.dhcp_server.as_ref().is_some_and(|s| s.dev == dev) {
-            self.dhcp_server = None;
-        }
-        self.dhcp.retain(|state| state.dev != dev);
-        self.commit_network_state(NetworkStateUpdate {
-            interface_id: interface.id,
-            dev,
-            metric: interface.metric,
-            old_ipv4: interface.ipv4,
-            ipv4: None,
-            gateway: None,
-            dns_source: DnsSource::Static,
-            dns_servers: Vec::new(),
-        });
-
-        self.enable_dhcp(interface.id, dev, interface.name, mac, interface.metric);
-        info!("dev {dev}: reconfigured as STA, DHCP client enabled");
+        self.set_station_address(dev, policy);
     }
 
-    /// Removes the protocol configuration after a wireless disconnect.
+    /// Clear active routing state while retaining the next station policy.
     pub fn reconfigure_as_disconnected(&mut self, dev: usize) {
+        self.set_station_address(dev, StationIpv4::Disabled);
+    }
+
+    fn set_station_address(&mut self, dev: usize, policy: StationIpv4) {
         let Some(interface) = self.interface_for_dev(dev) else {
-            warn!("dev {dev}: cannot disconnect unknown wireless device");
+            warn!("dev {dev}: unknown wireless device");
             return;
         };
+        self.router.cancel_pending_fanout(dev);
         if self
             .dhcp_server
             .as_ref()
@@ -1147,17 +1369,22 @@ impl Service {
             self.dhcp_server = None;
         }
         self.dhcp.retain(|state| state.dev != dev);
+        let (ipv4, gateway) = match policy {
+            StationIpv4::Static(address, gateway) => (Some(address), gateway),
+            StationIpv4::Dhcp(_) | StationIpv4::Disabled => (None, None),
+        };
         self.commit_network_state(NetworkStateUpdate {
             interface_id: interface.id,
             dev,
             metric: interface.metric,
             old_ipv4: interface.ipv4,
-            ipv4: None,
-            gateway: None,
-            dns_source: DnsSource::Static,
+            ipv4,
+            gateway,
             dns_servers: Vec::new(),
         });
-        info!("dev {dev}: wireless link disconnected");
+        if let StationIpv4::Dhcp(mac) = policy {
+            self.enable_dhcp(interface.id, dev, interface.name, mac, interface.metric);
+        }
     }
 
     /// Returns true once DHCP has produced at least one usable interface.
@@ -1210,8 +1437,8 @@ impl Service {
         dhcp_server_replies.clear();
         self.dhcp_events = dhcp_events;
         self.dhcp_server_replies = dhcp_server_replies;
-        let socket_state_changed = self.poll_protocol(timestamp, sockets, udp_ingress);
         let dhcp_poll_next = self.poll_dhcp(timestamp);
+        let socket_state_changed = self.poll_protocol(timestamp, sockets, udp_ingress);
 
         // Reap orphaned TCP sockets using the SocketSet already held by poll_until_idle().
         crate::orphan::reap_orphans(timestamp, sockets);
@@ -1278,19 +1505,21 @@ impl Service {
     fn next_dhcp_poll_at(&self) -> Option<Instant> {
         self.dhcp
             .iter()
-            .filter(|state| state.phase != DhcpPhase::Bound)
+            .filter(|state| state.phase != DhcpPhase::Bound || state.lease.is_some())
             .map(|state| state.retry_at)
             .min()
     }
 
     fn poll_dhcp(&mut self, timestamp: Instant) -> bool {
         let mut poll_next = false;
-        for state in &mut self.dhcp {
-            if let Some((dev, next_hop, packet)) = state.poll_packet(timestamp) {
-                poll_next |= self
-                    .router
-                    .send_on_device(dev, next_hop, &packet, timestamp);
+        for index in 0..self.dhcp.len() {
+            let state = &mut self.dhcp[index];
+            if state.lease.is_some_and(|lease| timestamp >= lease.expires)
+                && let Some(event) = state.restart(timestamp)
+            {
+                self.handle_dhcp_event(event);
             }
+            poll_next |= self.dhcp[index].poll_transmit(&mut self.router, timestamp);
         }
         poll_next
     }
@@ -1309,7 +1538,7 @@ impl Service {
                 info!("{ifname}: DHCP acquired address {address}");
                 match router {
                     Some(router) => info!("{ifname}: DHCP router {router}"),
-                    None => info!("{ifname}: DHCP router not provided"),
+                    None => info!("{ifname}: no usable DHCP router"),
                 }
                 for dns in &dns_servers {
                     info!("{ifname}: DHCP DNS {dns}");
@@ -1323,7 +1552,21 @@ impl Service {
                         return;
                     };
                     let old_ipv4 = state.address;
+                    // Lease deadlines already advanced when processing the ACK.
+                    // Reinstalling identical routes would reset ARP and drop queued traffic.
+                    if old_ipv4 == Some(address) && state.gateway == router {
+                        if state.dns_servers != dns_servers {
+                            self.control.state.write().replace_lease_dns(
+                                interface_id,
+                                metric,
+                                &dns_servers,
+                            );
+                            state.dns_servers = dns_servers;
+                        }
+                        return;
+                    }
                     state.address = Some(address);
+                    state.gateway = router;
                     state.dns_servers = dns_servers.clone();
                     old_ipv4
                 };
@@ -1334,7 +1577,6 @@ impl Service {
                     old_ipv4,
                     ipv4: Some(address),
                     gateway: router,
-                    dns_source: DnsSource::Dhcp,
                     dns_servers,
                 }
             }
@@ -1357,6 +1599,7 @@ impl Service {
                     }
                     let old_ipv4 = state.address;
                     state.address = None;
+                    state.gateway = None;
                     state.dns_servers.clear();
                     old_ipv4
                 };
@@ -1367,7 +1610,6 @@ impl Service {
                     old_ipv4,
                     ipv4: None,
                     gateway: None,
-                    dns_source: DnsSource::Dhcp,
                     dns_servers: Vec::new(),
                 }
             }
@@ -1376,7 +1618,7 @@ impl Service {
     }
 
     fn commit_network_state(&mut self, update: NetworkStateUpdate) {
-        Self::set_interface_ipv4(&mut self.iface, update.old_ipv4, update.ipv4);
+        self.set_interface_ipv4(update.interface_id, update.old_ipv4, update.ipv4);
         let routes = self.router.ipv4_rules(
             update.dev,
             update.interface_id,
@@ -1404,12 +1646,24 @@ impl Service {
     }
 
     fn set_interface_ipv4(
-        iface: &mut Interface,
+        &mut self,
+        interface_id: InterfaceId,
         old_address: Option<Ipv4Cidr>,
         new_address: Option<Ipv4Cidr>,
     ) {
-        iface.update_ip_addrs(|ip_addrs| {
-            if let Some(old_address) = old_address {
+        // smoltcp sees a single address list for all router ports. Only
+        // remove a CIDR when the last port using it releases the address.
+        let removed = old_address.filter(|old| {
+            !self
+                .control
+                .state
+                .read()
+                .interfaces
+                .iter()
+                .any(|other| other.id != interface_id && other.ipv4 == Some(*old))
+        });
+        self.iface.update_ip_addrs(|ip_addrs| {
+            if let Some(old_address) = removed {
                 ip_addrs.retain(|addr| *addr != IpCidr::Ipv4(old_address));
             }
             if let Some(new_address) = new_address {
@@ -1464,19 +1718,29 @@ fn is_unicast_ipv4(addr: Ipv4Address) -> bool {
     addr != Ipv4Address::UNSPECIFIED && addr != Ipv4Address::BROADCAST && !addr.is_multicast()
 }
 
+fn is_lease_host(subnet: Ipv4Cidr, addr: Ipv4Address) -> bool {
+    is_unicast_ipv4(addr)
+        && !addr.is_loopback()
+        && subnet.contains_addr(&addr)
+        && (subnet.prefix_len() >= 31 || addr != subnet.network().address())
+        && Some(addr) != subnet.broadcast()
+}
+
 fn build_dhcp_packet(
     mac: EthernetAddress,
     transaction_id: u32,
     message_type: DhcpMessageType,
     requested_ip: Option<Ipv4Address>,
     server_identifier: Option<Ipv4Address>,
+    src_addr: Ipv4Address,
+    dst_addr: Ipv4Address,
 ) -> Vec<u8> {
     let dhcp_repr = DhcpRepr {
         message_type,
         transaction_id,
         secs: 0,
         client_hardware_address: mac,
-        client_ip: Ipv4Address::UNSPECIFIED,
+        client_ip: src_addr,
         your_ip: Ipv4Address::UNSPECIFIED,
         server_ip: Ipv4Address::UNSPECIFIED,
         router: None,
@@ -1499,8 +1763,8 @@ fn build_dhcp_packet(
         dst_port: DHCP_SERVER_PORT,
     };
     let ipv4_repr = Ipv4Repr {
-        src_addr: Ipv4Address::UNSPECIFIED,
-        dst_addr: Ipv4Address::BROADCAST,
+        src_addr,
+        dst_addr,
         next_header: IpProtocol::Udp,
         payload_len: udp_repr.header_len() + dhcp_repr.buffer_len(),
         hop_limit: 64,
@@ -1536,6 +1800,133 @@ mod tests {
     use super::*;
     use crate::{device::LoopbackDevice, router::RouteTable};
 
+    fn station_service(dns: Vec<DnsServerEntry>) -> (Service, usize, InterfaceId) {
+        let routes = Arc::new(ax_sync::RawSpinRwLock::new_initialized(RouteTable::new()));
+        let mut router = Router::new(routes.clone());
+        let id = InterfaceId::new(2);
+        let dev = router.add_device(id, Box::new(crate::router::RetryDevice));
+        let control = Arc::new(NetControl::new(Vec::new(), routes, dns));
+        let service = Service::new(router, control);
+        service.control.add_interface(NetInterface {
+            tun: None,
+            id,
+            name: "wlan0".into(),
+            kind: InterfaceKind::Ethernet,
+            mac: None,
+            ipv4: None,
+            gateway: None,
+            mtu: STANDARD_MTU,
+            metric: 100,
+            flags: InterfaceFlags::UP,
+        });
+        (service, dev, id)
+    }
+
+    #[test]
+    fn station_disconnect_retires_blocked_broadcast_once() {
+        use smoltcp::phy::{Device as _, TxToken as _};
+
+        let (mut service, dev, _) = station_service(Vec::new());
+        let mac = EthernetAddress([2, 0, 0, 0, 0, 1]);
+        service.register_station(dev, StationIpv4::Dhcp(mac));
+        service.reconfigure_as_sta(dev);
+        let (_, _, packet) = service.dhcp[0].poll_packet(Instant::ZERO).unwrap();
+        let mut sockets = SocketSet::new(vec![]);
+        service
+            .router
+            .transmit(Instant::ZERO)
+            .unwrap()
+            .consume(packet.len(), |dst| dst.copy_from_slice(&packet));
+        assert!(!service.router.dispatch(Instant::ZERO, &mut sockets));
+        assert_eq!(service.net_dev_stats()[0].tx_dropped, 0);
+        service.reconfigure_as_disconnected(dev);
+        assert_eq!(service.net_dev_stats()[0].tx_dropped, 1);
+        service.reconfigure_as_sta(dev);
+        service.reconfigure_as_disconnected(dev);
+        assert_eq!(service.net_dev_stats()[0].tx_dropped, 1);
+    }
+
+    #[test]
+    fn station_role_changes_preserve_shared_addresses_and_static_dns() {
+        let fixed = Ipv4Address::new(10, 0, 0, 1);
+        let leased = Ipv4Address::new(10, 1, 2, 1);
+        let (mut service, dev, id) = station_service(vec![DnsServerEntry {
+            server: fixed,
+            interface_id: InterfaceId::new(2),
+            metric: 100,
+            source: DnsSource::Static,
+        }]);
+        service.register_station(dev, StationIpv4::Dhcp(EthernetAddress([2, 0, 0, 0, 0, 1])));
+        service.reconfigure_as_sta(dev);
+        // Independent networks can assign the same local CIDR. Removing
+        // the lease must leave it usable until the last owner releases it.
+        let wired = InterfaceId::new(3);
+        let address = Ipv4Address::new(10, 1, 2, 3);
+        service
+            .router
+            .add_device(wired, Box::new(LoopbackDevice::new()));
+        service.control.add_interface(NetInterface {
+            id: wired,
+            name: "eth0".into(),
+            ..service.interface_for_dev(dev).unwrap()
+        });
+        service.configure_static_ipv4(wired, address, 24).unwrap();
+        for as_ap in [false, true] {
+            let lease = |dns| DhcpEvent::Configured {
+                interface_id: id,
+                dev,
+                ifname: "wlan0".into(),
+                metric: 100,
+                address: Ipv4Cidr::new(address, 24),
+                router: Some(leased),
+                dns_servers: vec![dns],
+            };
+            service.handle_dhcp_event(lease(Ipv4Address::new(10, 1, 2, 2)));
+            let manual = Ipv4Cidr::new(Ipv4Address::new(198, 51, 100, 0), 24);
+            service.add_route(id, manual, Some(leased)).unwrap();
+            service.handle_dhcp_event(lease(leased));
+            service.del_route(id, manual, Some(leased)).unwrap();
+            assert_eq!(service.control.dns_servers(), [fixed, leased]);
+            if as_ap {
+                service.reconfigure_as_ap(dev, Ipv4Address::new(192, 168, 1, 1), 24, None);
+            } else {
+                service.reconfigure_as_disconnected(dev);
+            }
+            assert_eq!(service.control.dns_servers(), [fixed]);
+            assert!(!service.dhcp_enabled());
+            assert!(service.iface.has_ip_addr(address));
+            service.reconfigure_as_sta(dev);
+            let pending = service.interface_for_dev(dev).unwrap();
+            assert_eq!((pending.ipv4, pending.gateway), (None, None));
+            assert!(service.dhcp_enabled());
+            assert_eq!(service.control.dns_servers(), [fixed]);
+        }
+        service.remove_static_ipv4(wired, address, 24).unwrap();
+        assert!(!service.iface.has_ip_addr(address));
+    }
+
+    #[test]
+    fn station_reconnect_restores_static_and_disabled_policies_without_a_lease() {
+        let (mut service, dev, id) = station_service(Vec::new());
+        let cidr = Ipv4Cidr::new(Ipv4Address::new(10, 1, 2, 3), 24);
+        let gateway = Some(Ipv4Address::new(10, 1, 2, 1));
+        service.register_station(dev, StationIpv4::Static(cidr, gateway));
+        for _ in 0..2 {
+            service.reconfigure_as_sta(dev);
+            let live = service.interface_for_dev(dev).unwrap();
+            assert_eq!((live.ipv4, live.gateway), (Some(cidr), gateway));
+            assert!(!service.dhcp_enabled());
+            service.reconfigure_as_disconnected(dev);
+            let offline = service.interface_for_dev(dev).unwrap();
+            assert_eq!((offline.ipv4, offline.gateway), (None, None));
+        }
+        service.reconfigure_as_sta(dev);
+        service.remove_static_ipv4(id, cidr.address(), 24).unwrap();
+        service.reconfigure_as_sta(dev);
+        assert!(!service.dhcp_enabled());
+        assert_eq!(service.interface_for_dev(dev).unwrap().ipv4, None);
+    }
+
     #[test]
     fn dhcp_configured_is_true_once_any_interface_has_address() {
         let routes = Arc::new(ax_sync::RawSpinRwLock::new_initialized(RouteTable::new()));
@@ -1565,11 +1956,27 @@ mod tests {
         assert!(service.dhcp_configured());
     }
 
+    fn set_router_option(ack: &mut [u8], router: Option<Ipv4Address>) {
+        let mut ipv4 = Ipv4Packet::new_checked(ack).unwrap();
+        let src = ipv4.src_addr().into();
+        let dst = ipv4.dst_addr().into();
+        let mut udp = UdpPacket::new_checked(ipv4.payload_mut()).unwrap();
+        let original = udp.payload_mut().to_vec();
+        let packet = DhcpPacket::new_checked(&original).unwrap();
+        let mut reply = DhcpRepr::parse(&packet).unwrap();
+        reply.router = router;
+        udp.payload_mut().fill(0);
+        reply
+            .emit(&mut DhcpPacket::new_unchecked(udp.payload_mut()))
+            .unwrap();
+        udp.fill_checksum(&src, &dst);
+    }
+
     #[test]
-    fn dhcp_retry_deadline_drives_protocol_executor_until_bound() {
+    fn dhcp_deadlines_drive_discovery_renewal_rebinding_and_expiry() {
         let routes = Arc::new(ax_sync::RawSpinRwLock::new_initialized(RouteTable::new()));
         let mut router = Router::new(routes.clone());
-        let dev = router.add_device(InterfaceId::new(2), Box::new(LoopbackDevice::new()));
+        let dev = router.add_device(InterfaceId::new(2), Box::new(crate::router::RetryDevice));
         let control = Arc::new(NetControl::new(Vec::new(), routes, Vec::new()));
         let mut service = Service::new(router, control);
 
@@ -1583,8 +1990,238 @@ mod tests {
         let retry_at = service.dhcp[0].retry_at;
         assert_eq!(service.next_dhcp_poll_at(), Some(retry_at));
 
-        service.dhcp[0].phase = DhcpPhase::Bound;
-        assert_eq!(service.next_dhcp_poll_at(), None);
+        let id = InterfaceId::new(2);
+        service.control.add_interface(NetInterface {
+            tun: None,
+            id,
+            name: "eth0".into(),
+            kind: InterfaceKind::Ethernet,
+            mac: None,
+            ipv4: None,
+            gateway: None,
+            mtu: STANDARD_MTU,
+            metric: 100,
+            flags: InterfaceFlags::UP,
+        });
+        let server_ip = Ipv4Address::new(192, 0, 2, 1);
+        let ip = Ipv4Address::new(192, 0, 2, 10);
+        let mut server =
+            DhcpServer::new(dev, id, server_ip, ip, Ipv4Address::new(255, 255, 255, 0));
+        let at = |seconds| retry_at + SmolDuration::from_secs(seconds);
+        let mut exchange = |state: &mut DhcpState, t| {
+            let (_, _, packet) = state.poll_packet(t).unwrap();
+            let reply = server.process_packet(id, &packet).unwrap();
+            state.process_packet(id, &reply, t)
+        };
+        assert!(exchange(&mut service.dhcp[0], at(0)).is_none());
+        let ack = exchange(&mut service.dhcp[0], at(0)).unwrap();
+        service.handle_dhcp_event(ack);
+        assert!(service.dhcp_configured());
+        assert_eq!(service.control.default_routes().len(), 1);
+        assert!(service.iface.has_ip_addr(ip));
+        assert_eq!(service.next_dhcp_poll_at(), Some(at(43200)));
+        assert!(service.dhcp[0].poll_packet(at(43199)).is_none());
+        let manual = Ipv4Cidr::new(Ipv4Address::new(198, 51, 100, 0), 24);
+        service.add_route(id, manual, Some(server_ip)).unwrap();
+
+        let (_, hop, request) = service.dhcp[0].poll_packet(at(43200)).unwrap();
+        assert_eq!(hop, IpAddress::Ipv4(server_ip));
+        let parsed = parse_dhcp_packet(&request).unwrap();
+        assert_eq!(parsed.src_addr, ip);
+        assert_eq!(parsed.message_type, DhcpMessageType::Request);
+        assert_eq!(parsed.server_identifier, None);
+        let reply = server.process_packet(id, &request).unwrap();
+        // A refused retransmission must not invalidate the first request.
+        assert_eq!(service.next_dhcp_poll_at(), Some(at(59400)));
+        assert!(!service.poll_dhcp(at(59400)));
+        assert_eq!(service.next_dhcp_poll_at(), Some(at(59401)));
+        let renewed = service.dhcp[0]
+            .process_packet(id, &reply, at(59401))
+            .unwrap();
+        service.handle_dhcp_event(renewed);
+        service
+            .del_route(id, manual, Some(server_ip))
+            .expect("an unchanged renewal must preserve manual routes");
+        assert_eq!(service.next_dhcp_poll_at(), Some(at(86400)));
+        let (_, hop, _) = service.dhcp[0].poll_packet(at(86400)).unwrap();
+        assert_eq!(hop, IpAddress::Ipv4(server_ip));
+        // The second local backoff would extend past T2.
+        assert!(!service.poll_dhcp(at(118798)));
+        assert!(!service.poll_dhcp(at(118799)));
+        assert_eq!(service.next_dhcp_poll_at(), Some(at(118800)));
+        let (_, hop, packet) = service.dhcp[0].poll_packet(at(118800)).unwrap();
+        assert_eq!(hop, IpAddress::Ipv4(Ipv4Address::BROADCAST));
+        assert_eq!(parse_dhcp_packet(&packet).unwrap().src_addr, ip);
+        assert!(
+            service.dhcp[0]
+                .process_packet(id, &reply, at(118801))
+                .is_none()
+        );
+        service.poll_dhcp(at(129600));
+        assert!(!service.dhcp_configured());
+        assert!(!service.iface.has_ip_addr(ip));
+        assert!(service.control.default_routes().is_empty());
+        assert_eq!(service.interface_for_dev(dev).unwrap().ipv4, None);
+        assert_eq!(service.dhcp[0].phase, DhcpPhase::Discovering);
+        assert_eq!(service.next_dhcp_poll_at(), Some(at(129601)));
+
+        // The old server offers an address but stops answering requests.
+        let after_expiry = |seconds: u64| at(129601 + seconds);
+        let client = &mut service.dhcp[0];
+        let (_, _, discover) = client.poll_packet(after_expiry(0)).unwrap();
+        let offer = server.process_packet(id, &discover).unwrap();
+        assert!(client.process_packet(id, &offer, after_expiry(0)).is_none());
+        let (_, _, first) = client.poll_packet(after_expiry(0)).unwrap();
+        let delayed_ack = server.process_packet(id, &first).unwrap();
+        for seconds in [1, 3, 7] {
+            let (_, _, packet) = client.poll_packet(after_expiry(seconds)).unwrap();
+            let request = parse_dhcp_packet(&packet).unwrap();
+            assert_eq!(request.message_type, DhcpMessageType::Request);
+            assert_eq!(request.server_identifier, Some(server_ip));
+        }
+        assert!(client.poll_packet(after_expiry(14)).is_none());
+        let t = after_expiry(15);
+        let (_, _, packet) = client.poll_packet(t).unwrap();
+        let discover = parse_dhcp_packet(&packet).unwrap();
+        assert_eq!(discover.message_type, DhcpMessageType::Discover);
+        assert_eq!(discover.server_identifier, None);
+        assert_ne!(
+            discover.transaction_id,
+            parse_dhcp_packet(&delayed_ack).unwrap().transaction_id
+        );
+
+        let replacement_ip = Ipv4Address::new(192, 0, 2, 20);
+        let gateway = Ipv4Address::new(192, 0, 2, 2);
+        let mut replacement = DhcpServer::new(dev, id, gateway, replacement_ip, server.subnet_mask);
+        // An unusable first offer must not monopolize the request window.
+        // The same .20 is a network address under /30 but a host under /24.
+        let mut invalid = DhcpServer::new(dev, id, server_ip, replacement_ip, mask_from_prefix(30));
+        let offer = invalid.process_packet(id, &packet).unwrap();
+        let retry = client.retry_at;
+        assert!(client.process_packet(id, &offer, t).is_none());
+        assert_eq!(client.phase, DhcpPhase::Discovering);
+        assert_eq!(client.retry_at, retry);
+        let offer = replacement.process_packet(id, &packet).unwrap();
+        assert!(client.process_packet(id, &offer, t).is_none());
+        // The local queue refuses the first request for this new address.
+        assert!(!client.poll_transmit(&mut service.router, t));
+        assert!(client.poll_packet(t).is_none());
+        let accepted = after_expiry(16);
+        let (_, _, packet) = client.poll_packet(accepted).unwrap();
+        assert_eq!(
+            parse_dhcp_packet(&packet).unwrap().server_identifier,
+            Some(gateway)
+        );
+        assert!(client.process_packet(id, &delayed_ack, accepted).is_none());
+        let reply = replacement.process_packet(id, &packet).unwrap();
+        // A later refusal must preserve the accepted request and its clock.
+        assert!(!client.poll_transmit(&mut service.router, after_expiry(18)));
+        assert!(client.poll_packet(after_expiry(19)).is_none());
+        let configured = client.process_packet(id, &reply, after_expiry(19)).unwrap();
+        service.handle_dhcp_event(configured);
+        assert!(service.iface.has_ip_addr(replacement_ip));
+        assert!(!service.iface.has_ip_addr(ip));
+        assert_eq!(
+            service.interface_for_dev(dev).unwrap().gateway,
+            Some(gateway)
+        );
+        assert_eq!(service.next_dhcp_poll_at(), Some(after_expiry(16 + 43200)));
+
+        // Two local TX refusals must not start the lease clock or consume
+        // the hours-long wait for a reply from the replacement server.
+        let renewal = |delta: u64| after_expiry(16 + 43200 + delta);
+        for (attempt, next) in [(0, 1), (1, 3)] {
+            assert!(!service.poll_dhcp(renewal(attempt)));
+            assert_eq!(service.next_dhcp_poll_at(), Some(renewal(next)));
+            assert!(service.iface.has_ip_addr(replacement_ip));
+        }
+        let client = &mut service.dhcp[0];
+        let (_, hop, request) = client.poll_packet(renewal(3)).unwrap();
+        assert_eq!(hop, IpAddress::Ipv4(gateway));
+        let ack = replacement.process_packet(id, &request).unwrap();
+        let renewed = client.process_packet(id, &ack, renewal(4)).unwrap();
+        service.handle_dhcp_event(renewed);
+        assert_eq!(service.next_dhcp_poll_at(), Some(renewal(3 + 43200)));
+
+        // Renew without a router option. The old gateway (.2) remains on
+        // link for .20/27, but the following .20/28 lease excludes it.
+        for (prefix, expected) in [(27, Some(gateway)), (28, None)] {
+            let t = service.next_dhcp_poll_at().unwrap();
+            let client = &mut service.dhcp[0];
+            let (_, hop, request) = client.poll_packet(t).unwrap();
+            assert_eq!(hop, IpAddress::Ipv4(gateway));
+            replacement.subnet_mask = mask_from_prefix(prefix);
+            let mut ack = replacement.process_packet(id, &request).unwrap();
+            set_router_option(&mut ack, None);
+            let renewed = client.process_packet(id, &ack, t).unwrap();
+            service.handle_dhcp_event(renewed);
+            let interface = service.interface_for_dev(dev).unwrap();
+            assert_eq!(interface.ipv4, Some(Ipv4Cidr::new(replacement_ip, prefix)));
+            assert_eq!(interface.gateway, expected);
+            assert_eq!(
+                service.control.default_routes().len(),
+                usize::from(expected.is_some())
+            );
+        }
+
+        // With the server now off link and no gateway, wait for broadcast
+        // rebinding instead of trying to reach it through the stale route.
+        let client = &mut service.dhcp[0];
+        let lease = client.lease.unwrap();
+        assert!(client.poll_packet(lease.renew).is_none());
+        let (_, hop, request) = client.poll_packet(lease.rebind).unwrap();
+        assert_eq!(hop, IpAddress::Ipv4(Ipv4Address::BROADCAST));
+        let new_gateway = Ipv4Address::new(192, 0, 2, 17);
+        let mut local = DhcpServer::new(dev, id, new_gateway, replacement_ip, mask_from_prefix(28));
+        let ack = local.process_packet(id, &request).unwrap();
+        let rebound = client.process_packet(id, &ack, lease.rebind).unwrap();
+        service.handle_dhcp_event(rebound);
+        let routes = service.control.default_routes();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].via, Some(IpAddress::Ipv4(new_gateway)));
+
+        // A narrower prefix can turn the leased .20 into a network
+        // address. A later valid ACK for the same request must still work.
+        let client = &mut service.dhcp[0];
+        let lease = client.lease.unwrap();
+        let (_, _, request) = client.poll_packet(lease.renew).unwrap();
+        let retry = client.retry_at;
+        local.subnet_mask = mask_from_prefix(30);
+        let ack = local.process_packet(id, &request).unwrap();
+        assert!(client.process_packet(id, &ack, lease.renew).is_none());
+        assert_eq!(client.phase, DhcpPhase::Renewing);
+        assert_eq!(client.retry_at, retry);
+        assert_eq!(client.lease.unwrap().expires, lease.expires);
+        local.subnet_mask = mask_from_prefix(28);
+        let ack = local.process_packet(id, &request).unwrap();
+        let renewed = client.process_packet(id, &ack, lease.renew).unwrap();
+        service.handle_dhcp_event(renewed);
+
+        // A relay can deliver a renewal with an unusable router option.
+        // The lease stays live and the next valid ACK restores one route.
+        for router in [
+            gateway,
+            replacement_ip,
+            Ipv4Address::new(192, 0, 2, 16),
+            Ipv4Address::new(192, 0, 2, 31),
+            new_gateway,
+        ] {
+            let t = service.next_dhcp_poll_at().unwrap();
+            let client = &mut service.dhcp[0];
+            let (_, hop, request) = client.poll_packet(t).unwrap();
+            assert_eq!(hop, IpAddress::Ipv4(new_gateway));
+            let mut ack = local.process_packet(id, &request).unwrap();
+            set_router_option(&mut ack, Some(router));
+            let renewed = client.process_packet(id, &ack, t).unwrap();
+            service.handle_dhcp_event(renewed);
+            let expected = (router == new_gateway).then_some(new_gateway);
+            assert!(service.iface.has_ip_addr(replacement_ip));
+            assert_eq!(service.interface_for_dev(dev).unwrap().gateway, expected);
+            assert_eq!(
+                service.control.default_routes().len(),
+                usize::from(expected.is_some())
+            );
+        }
     }
 
     #[test]
@@ -1666,8 +2303,8 @@ mod tests {
         service.iface.update_ip_addrs(|ip_addrs| {
             ip_addrs.push(lo.into()).unwrap();
         });
-        Service::set_interface_ipv4(&mut service.iface, None, Some(eth0));
-        Service::set_interface_ipv4(&mut service.iface, None, Some(eth1));
+        service.set_interface_ipv4(InterfaceId::new(2), None, Some(eth0));
+        service.set_interface_ipv4(InterfaceId::new(3), None, Some(eth1));
 
         assert!(service.iface.ip_addrs().contains(&IpCidr::Ipv4(lo)));
         assert!(service.iface.ip_addrs().contains(&IpCidr::Ipv4(eth0)));

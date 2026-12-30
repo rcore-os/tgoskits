@@ -1,0 +1,16 @@
+[package]
+name = "wifi-wpa2"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WPA2-PSK CCMP station handshake shared by Wi-Fi drivers"
+
+[dependencies]
+aes-kw.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

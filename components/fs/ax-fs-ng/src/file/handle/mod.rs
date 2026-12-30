@@ -458,13 +458,32 @@ impl Drop for File {
             DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             let read = flags & 1 != 0;
             let written = flags & 2 != 0;
-            let result = self.inner.location().with_metadata_transaction(|tx| {
+            let location = self.inner.location();
+            let policy = location.mountpoint().mount_options().atime;
+            let result = location.with_metadata_transaction(|tx| {
                 // Sample once inside the inode transaction so commit order matches
                 // timestamp order. Pure reads update only `atime`; writes update
                 // both `mtime` and `ctime` with the same sample.
                 let now = drop_wall_time();
+                // Check the locked snapshot so concurrent readers cannot all
+                // dirty an unchanged inode after a single modification.
+                let touch = read
+                    && match policy {
+                        axfs_ng_vfs::AtimePolicy::Never => false,
+                        axfs_ng_vfs::AtimePolicy::Strict => true,
+                        axfs_ng_vfs::AtimePolicy::Relative if written => true,
+                        axfs_ng_vfs::AtimePolicy::Relative => {
+                            let meta = tx.metadata()?;
+                            meta.atime <= meta.mtime
+                                || meta.atime <= meta.ctime
+                                || now.sec().saturating_sub(meta.atime.sec()) >= 86_400
+                        }
+                    };
+                if !touch && !written {
+                    return Ok(());
+                }
                 let update = axfs_ng_vfs::MetadataUpdate {
-                    atime: read.then_some(now),
+                    atime: touch.then_some(now),
                     mtime: written.then_some(now),
                     ctime: written.then_some(now),
                     ..Default::default()
@@ -576,7 +595,14 @@ mod tests {
                 block_size: 1,
                 blocks: 1,
                 rdev: DeviceId::default(),
-                atime: FileTime::ZERO,
+                atime: self
+                    .recorded_updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find_map(|update| update.atime)
+                    .unwrap_or(FileTime::ZERO),
                 mtime: FileTime::ZERO,
                 ctime: FileTime::ZERO,
             })
@@ -1440,6 +1466,26 @@ mod tests {
             assert_eq!(recorded[0].ctime, None);
         }
 
+        // Reopening an unchanged executable should not dirty it on every close.
+        use axfs_ng_vfs::AtimePolicy;
+        for (policy, elapsed, count) in [
+            (AtimePolicy::Relative, 1, 1),
+            (AtimePolicy::Relative, 86_400, 2),
+            (AtimePolicy::Strict, 86_401, 3),
+            (AtimePolicy::Never, 172_801, 3),
+        ] {
+            location
+                .mountpoint()
+                .update_mount_options(|opts| opts.atime = policy)
+                .unwrap();
+            let now = FileTime::new(t2.sec() + elapsed, 456_000_000).unwrap();
+            TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(now)));
+            let reader = File::new(FileBackend::new_direct(location.clone()), FileFlags::READ);
+            assert_eq!(reader.read(&mut buf[..]).unwrap(), 2);
+            drop(reader);
+            assert_eq!(updates.lock().unwrap().len(), count, "{policy:?}");
+        }
+
         // Write at t1 -> delayed drop at t2: mtime and ctime share the single t2 sample.
         TEST_DROP_WALL_TIME.with(|cell| cell.set(Some(t1)));
         let writer = File::new(FileBackend::new_direct(location), FileFlags::WRITE);
@@ -1448,9 +1494,9 @@ mod tests {
         drop(writer);
 
         let recorded = updates.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[1].mtime, Some(t2));
-        assert_eq!(recorded[1].ctime, Some(t2));
-        assert_eq!(recorded[1].atime, Some(t2));
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[3].mtime, Some(t2));
+        assert_eq!(recorded[3].ctime, Some(t2));
+        assert_eq!(recorded[3].atime, None);
     }
 }

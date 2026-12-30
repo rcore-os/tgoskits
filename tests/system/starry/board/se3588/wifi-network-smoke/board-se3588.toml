@@ -1,0 +1,71 @@
+# Select the test shell on existing board images without replacing their init files.
+cmdline = 'root=/dev/mmcblk0p6 rootfstype=ext4 rootwait rw earlycon=uart8250,mmio32,0xfeb50000 init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"'
+board_type = "SE3588"
+fit_load_addr = "0x5480000"
+bootm_addr = "0x5480000"
+fail_regex = [
+  '(?m)^STARRY_SE3588_WIFI_(DHCP|ROUTE|ASSET|NETWORK_SMOKE)_FAILED\s*$',
+  'AX210 completion:',
+  '(?i)(curl|wget|tar|chmod|ip|grep|sh): .*not found',
+  'RK806 (GPIO interrupt unavailable|power key unavailable|power key worker unavailable|power key read failed|storage sync failed|shutdown did not complete)',
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)segmentation fault",
+  "(?i)SIGSEGV",
+  "exit with code: 139",
+  "failed to determine root device",
+  'AX210 (?:ucode read failed|PNVM read failed|firmware files rejected)',
+  'AX210 startup failed',
+  'Probe failed: .*AX210',
+]
+timeout = 600
+
+# The vendor's single-argument bootm expects a Rockchip resource image.
+# Pass a separate FDT so the FIT post-processor cannot substitute the stock DTB.
+# Use legacy SDHCI for this boot after CQHCI failed the first sector read.
+[[shell_check_steps]]
+shell_prefix = "=> "
+shell_cmd = 'fdt addr 0x5480000 && fdt get addr dt /images/fdt data && fdt move ${dt} 0x7000000 0x80000 && fdt rm /mmc@fe2e0000 supports-cqe && bootm 0x5480000 - 0x7000000'
+
+[[shell_check_steps]]
+success_regex = ['Intel AX210 .* TY/GF rev=0x42[0-9a-f] radio=0x10d[0-9a-f]{3} rf_kill=(?:true|false)']
+
+[[shell_check_steps]]
+success_regex = ['AX210 firmware files: 72\.[0-9a-f]{8} sections=\[[1-9]\d*, [1-9]\d*, [1-9]\d*\] PNVM candidates=[1-9]\d*']
+
+[[shell_check_steps]]
+success_regex = ['AX210 Gen3 DMA preflight passed: [1-9][0-9]* bytes']
+
+[[shell_check_steps]]
+success_regex = ['AX210 passive scan: .*m1=true .*handshake=true']
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:~#"
+shell_cmd = '''
+(
+  marker=STARRY_SE3588_WIFI
+  fail() { echo "${marker}_${1}_FAILED"; exit 1; }
+  attempt=1
+  until ip -4 -o addr show dev wlan0 | grep -q ' inet '; do
+    [ "$attempt" -lt 60 ] || fail DHCP
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+  ip -4 addr show dev wlan0
+  ip -4 route | grep -E '^default .*dev wlan0( |$)' || fail ROUTE
+  if ip -4 -o addr show | grep ' inet ' | grep -Ev '^[0-9]+: (lo|wlan0) '; then fail ROUTE; fi
+  work=$(mktemp -d) || fail ASSET
+  trap 'rm -rf "$work"' EXIT
+  cd "$work" || fail ASSET
+  attempt=1
+  until wget -q -T 5 -t 1 -O curl-bundle.tar.gz '${sessionFile:share/curl-bundle.tar.gz}' &&
+        wget -q -T 5 -t 1 -O upload-source '${sessionFile:bin/upload-source}' &&
+        wget -q -T 5 -t 1 -O curl-smoke.sh '${sessionFile:bin/curl-smoke.sh}'; do
+    [ "$attempt" -lt 30 ] || fail ASSET
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+  tar -xzf curl-bundle.tar.gz && chmod +x curl curl.bin upload-source curl-smoke.sh || fail ASSET
+  PATH="$PWD:$PATH" ./curl-smoke.sh '${boardServerIp}' 22 2 "${marker}_NETWORK_SMOKE" || fail NETWORK_SMOKE
+)
+'''
+success_regex = ['(?m)^STARRY_SE3588_WIFI_NETWORK_SMOKE_PASSED\s*$']

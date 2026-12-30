@@ -52,14 +52,14 @@ pub fn sys_socket(
     }
 
     if domain == AF_PACKET {
-        if ty != SOCK_DGRAM {
+        if ty != SOCK_DGRAM && !(cfg!(feature = "ax210-pcap") && ty == SOCK_RAW) {
             warn!("Unsupported packet socket type: {ty}");
             return Err(StarryError::from(Errno::ESOCKTNOSUPPORT));
         }
         if !current.as_thread().cred().has_cap_net_raw() {
             return Err(crate::StarryError::from(crate::Errno::EPERM));
         }
-        let socket = PacketSocket::new(proto as u16)?;
+        let socket = PacketSocket::new(proto as u16, ty == SOCK_RAW)?;
         if raw_ty & O_NONBLOCK != 0 {
             socket.set_nonblocking(true)?;
         }

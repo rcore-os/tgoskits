@@ -27,6 +27,10 @@ fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {
         "net_queue",
         SimpleFile::new_regular(fs.clone(), || Ok(render_net_queue())),
     );
+    #[cfg(feature = "ax210-pcap")]
+    if let Some(capture) = ax_driver::net::ax210_pcap::current() {
+        pcap::install(&mut root, &fs, capture);
+    }
     #[cfg(feature = "uaccess-lock-regression")]
     root.add(
         "uaccess_lock_regression",
@@ -1455,5 +1459,92 @@ mod net_queue_tests {
         assert_eq!(fields[2], "-", "unbound interface");
         assert_eq!(fields[12], "-", "no IRQ CPU recorded");
         assert_eq!(fields[13], "-", "no poll CPU recorded");
+    }
+}
+
+
+#[cfg(feature = "ax210-pcap")]
+mod pcap {
+    use alloc::{format, string::String, sync::Arc};
+
+    use ax_driver::net::ax210_pcap::{Capture, Snapshot};
+    use axfs_ng_vfs::{NodePermission, OpenAccess, VfsError, VfsResult};
+
+    use crate::pseudofs::{DirSchema, DirectRwFsFileOps, SimpleFs, SpecialFsFile};
+
+    pub(super) fn install(root: &mut DirSchema, fs: &Arc<SimpleFs>, capture: &'static Capture) {
+        root.add(
+            "ax210.pcap",
+            SpecialFsFile::new_regular_with_perm(
+                fs.clone(),
+                Data { capture, snapshot: None },
+                NodePermission::from_bits_truncate(0o400),
+            ),
+        );
+        root.add(
+            "ax210.pcap_ctl",
+            SpecialFsFile::new_regular_with_perm(
+                fs.clone(),
+                Control { capture, status: String::new() },
+                NodePermission::from_bits_truncate(0o600),
+            ),
+        );
+    }
+
+    struct Data {
+        capture: &'static Capture,
+        snapshot: Option<Snapshot<'static>>,
+    }
+
+    impl DirectRwFsFileOps for Data {
+        fn open(&self, _: OpenAccess) -> VfsResult<Option<Self>> {
+            Ok(Some(Self { capture: self.capture, snapshot: Some(self.capture.snapshot()) }))
+        }
+
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+            let snapshot = self.snapshot.as_ref().ok_or(VfsError::BadFileDescriptor)?;
+            Ok(snapshot.read_at(offset, buf))
+        }
+    }
+
+    struct Control {
+        capture: &'static Capture,
+        status: String,
+    }
+
+    impl DirectRwFsFileOps for Control {
+        fn open(&self, _: OpenAccess) -> VfsResult<Option<Self>> {
+            let s = self.capture.status();
+            let status = format!(
+                "paused={} bytes={} records={} readers={} full={} oversized={} busy={}\n",
+                u8::from(s.paused), s.bytes, s.records, s.readers, s.full, s.oversized, s.busy,
+            );
+            Ok(Some(Self { capture: self.capture, status }))
+        }
+
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+            let Ok(start) = usize::try_from(offset) else { return Ok(0) };
+            let data = self.status.as_bytes().get(start..).unwrap_or_default();
+            let count = data.len().min(buf.len());
+            buf[..count].copy_from_slice(&data[..count]);
+            Ok(count)
+        }
+
+        fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+            if offset != 0 {
+                return Err(VfsError::InvalidInput);
+            }
+            match buf.strip_suffix(b"\n").unwrap_or(buf) {
+                b"pause" => self.capture.set_paused(true),
+                b"resume" => self.capture.set_paused(false),
+                b"clear" => {
+                    if !self.capture.try_clear() {
+                        return Err(VfsError::ResourceBusy);
+                    }
+                }
+                _ => return Err(VfsError::InvalidInput),
+            }
+            Ok(buf.len())
+        }
     }
 }

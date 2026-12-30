@@ -1,5 +1,9 @@
 //! Pure, allocation-bounded WPA2-PSK/CCMP supplicant state.
 
+#![no_std]
+
+extern crate alloc;
+
 use alloc::{vec, vec::Vec};
 
 use aes_kw::{KeyInit as AesKeyInit, KwAes128};
@@ -8,6 +12,11 @@ use sha1::Sha1;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::Zeroize;
+
+/// RSN element used by the station for CCMP-128 and PSK.
+pub const RSN_IE_CCMP_PSK: [u8; 22] = [
+    0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0,
+];
 
 const EAPOL_VERSION: u8 = 1;
 const EAPOL_TYPE_KEY: u8 = 3;
@@ -38,7 +47,8 @@ const SHA1_LENGTH: usize = 20;
 type HmacSha1 = Hmac<Sha1>;
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
-pub(crate) enum WpaError {
+/// Handshake validation or key processing failure.
+pub enum WpaError {
     #[error("truncated EAPOL-Key frame")]
     FrameTooShort,
     #[error("invalid EAPOL-Key frame length")]
@@ -63,16 +73,18 @@ pub(crate) enum WpaError {
     GtkMissing,
 }
 
-pub(crate) enum HandshakeAction {
+/// Action after receiving an accepted EAPOL-Key packet.
+pub enum HandshakeAction {
     SendM2(Vec<u8>),
     InstallKeys(HandshakeKeys),
 }
 
-pub(crate) struct HandshakeKeys {
-    pub(crate) m4: Vec<u8>,
-    pub(crate) temporal_key: [u8; 16],
-    pub(crate) group_key: Vec<u8>,
-    pub(crate) group_key_index: u8,
+/// Keys verified against message three. Wiped on drop.
+pub struct HandshakeKeys {
+    pub m4: Vec<u8>,
+    pub temporal_key: [u8; 16],
+    pub group_key: Vec<u8>,
+    pub group_key_index: u8,
 }
 
 impl Drop for HandshakeKeys {
@@ -111,7 +123,8 @@ struct EapolKey<'a> {
     key_data: &'a [u8],
 }
 
-pub(crate) struct Wpa2Handshake {
+/// Single station handshake with a fixed authenticator and fresh station nonce.
+pub struct Wpa2Handshake {
     state: HandshakeState,
     pmk: [u8; PMK_LENGTH],
     ptk: Option<Ptk>,
@@ -132,7 +145,8 @@ impl Drop for Wpa2Handshake {
 }
 
 impl Wpa2Handshake {
-    pub(crate) fn new(
+    /// Create handshake state with a freshly generated, non-reusable station nonce.
+    pub fn new(
         pmk: [u8; PMK_LENGTH],
         authenticator: [u8; 6],
         supplicant: [u8; 6],
@@ -150,7 +164,8 @@ impl Wpa2Handshake {
         }
     }
 
-    pub(crate) fn process(&mut self, frame: &[u8]) -> Result<HandshakeAction, WpaError> {
+    /// Consume one EAPOL-Key PDU without an Ethernet or LLC header.
+    pub fn process(&mut self, frame: &[u8]) -> Result<HandshakeAction, WpaError> {
         let key = parse_eapol_key(frame)?;
         match key.key_info {
             M1_KEY_INFO => self.process_m1(key),
@@ -185,7 +200,7 @@ impl Wpa2Handshake {
             KEY_VERSION_HMAC_SHA1_AES | KEY_PAIRWISE | KEY_MIC,
             &self.replay_counter,
             &self.snonce,
-            &crate::lmac::RSN_IE_CCMP_PSK,
+            &RSN_IE_CCMP_PSK,
         );
         let mic = compute_mic(&self.ptk.as_ref().ok_or(WpaError::InvalidState)?.kck, &m2);
         m2[MIC_OFFSET..MIC_OFFSET + MIC_LENGTH].copy_from_slice(&mic);
@@ -528,7 +543,7 @@ mod tests {
     #[test]
     fn m3_rejects_a_modified_rsn_ie() {
         let (mut handshake, anonce, _) = handshake_after_m1();
-        let mut invalid_rsn = crate::lmac::RSN_IE_CCMP_PSK;
+        let mut invalid_rsn = RSN_IE_CCMP_PSK;
         invalid_rsn[17] ^= 1;
         let m3 = m3_with_rsn(&handshake, &anonce, &invalid_rsn);
 
@@ -537,7 +552,7 @@ mod tests {
 
     #[test]
     fn rsn_validation_accepts_ap_capabilities_but_rejects_tkip() {
-        let mut ap_rsn = crate::lmac::RSN_IE_CCMP_PSK;
+        let mut ap_rsn = RSN_IE_CCMP_PSK;
         ap_rsn[20..22].copy_from_slice(&0x000cu16.to_le_bytes());
         assert!(validate_rsn_ie(&ap_rsn).is_ok());
 
@@ -557,7 +572,7 @@ mod tests {
         );
         let expected_tk = ptk.tk;
         let kck = ptk.kck;
-        let m3 = m3_with_rsn(&handshake, &anonce, &crate::lmac::RSN_IE_CCMP_PSK);
+        let m3 = m3_with_rsn(&handshake, &anonce, &RSN_IE_CCMP_PSK);
 
         let keys = match handshake.process(&m3).unwrap() {
             HandshakeAction::InstallKeys(keys) => keys,
@@ -577,7 +592,7 @@ mod tests {
     #[test]
     fn m3_rejects_bad_mic_and_replayed_counter() {
         let (mut mic_handshake, anonce, _) = handshake_after_m1();
-        let mut bad_mic = m3_with_rsn(&mic_handshake, &anonce, &crate::lmac::RSN_IE_CCMP_PSK);
+        let mut bad_mic = m3_with_rsn(&mic_handshake, &anonce, &RSN_IE_CCMP_PSK);
         bad_mic[MIC_OFFSET] ^= 1;
         assert!(matches!(
             mic_handshake.process(&bad_mic),
@@ -585,7 +600,7 @@ mod tests {
         ));
 
         let (mut replay_handshake, anonce, _) = handshake_after_m1();
-        let mut replay = m3_with_rsn(&replay_handshake, &anonce, &crate::lmac::RSN_IE_CCMP_PSK);
+        let mut replay = m3_with_rsn(&replay_handshake, &anonce, &RSN_IE_CCMP_PSK);
         replay[9..17].copy_from_slice(&1u64.to_be_bytes());
         assert!(matches!(
             replay_handshake.process(&replay),
@@ -632,7 +647,7 @@ mod tests {
         );
 
         let (mut m3_handshake, anonce, _) = handshake_after_m1();
-        let mut invalid_m3 = m3_with_rsn(&m3_handshake, &anonce, &crate::lmac::RSN_IE_CCMP_PSK);
+        let mut invalid_m3 = m3_with_rsn(&m3_handshake, &anonce, &RSN_IE_CCMP_PSK);
         let key_info = u16::from_be_bytes([invalid_m3[5], invalid_m3[6]]) & !KEY_SECURE;
         invalid_m3[5..7].copy_from_slice(&key_info.to_be_bytes());
         invalid_m3[MIC_OFFSET..MIC_OFFSET + MIC_LENGTH].fill(0);

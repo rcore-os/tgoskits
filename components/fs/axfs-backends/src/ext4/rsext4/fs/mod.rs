@@ -135,6 +135,18 @@ pub(crate) struct Ext4State {
 }
 
 impl Ext4State {
+    fn new(mut ext4: MountedExt4) -> Self {
+        // File handles apply per-mount access time policy when they close.
+        ext4.delegate_read_atime();
+        Self {
+            ext4,
+            lifetimes: InodeLifetimeTracker::default(),
+            shutdown_attempted: false,
+            dirty: false,
+            staging: false,
+        }
+    }
+
     fn unmount(&mut self) -> VfsResult<()> {
         // An uncertain final MMP CLEAN write must not be retried from Drop.
         self.shutdown_attempted = true;
@@ -393,13 +405,7 @@ impl Ext4Filesystem {
             self_ref: self_ref.clone(),
             inode_metadata,
             lifecycle: Mutex::new(()),
-            inner: Mutex::new(Ext4State {
-                ext4,
-                lifetimes: InodeLifetimeTracker::default(),
-                shutdown_attempted: false,
-                dirty: false,
-                staging: false,
-            }),
+            inner: Mutex::new(Ext4State::new(ext4)),
             mmp_worker: MountWorker::disabled(),
             writeback: Writeback::new(background_writeback),
             inode_access: Mutex::new(BTreeMap::new()),

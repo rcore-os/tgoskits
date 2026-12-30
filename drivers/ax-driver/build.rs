@@ -30,7 +30,7 @@ fn optional_utf8_environment(name: &str) -> Option<String> {
 fn main() {
     println!("cargo:rerun-if-env-changed=STARRY_WIFI_SSID");
     println!("cargo:rerun-if-env-changed=STARRY_WIFI_PASSWORD");
-    if has_feature("aic8800-wifi") {
+    if has_any_feature(&["aic8800-wifi", "intel-ax210-startup"]) {
         let ssid = optional_utf8_environment("STARRY_WIFI_SSID");
         let password = optional_utf8_environment("STARRY_WIFI_PASSWORD");
         wifi::validate(ssid.as_deref(), password.as_deref())

@@ -1,7 +1,15 @@
 mod binding;
+#[cfg(any(feature = "aic8800-wifi", feature = "intel-ax210-startup"))]
+mod startup_config;
 
 #[cfg(feature = "aic8800-wifi")]
 pub mod aic8800;
+#[cfg(feature = "intel-ax210-probe")]
+pub mod ax210;
+#[cfg(any(feature = "ax210-pcap", test))]
+pub mod ax210_pcap;
+#[cfg(any(feature = "intel-ax210-probe", test))]
+mod ax210_tx;
 #[cfg(feature = "fxmac")]
 /// Cadence FXMAC FDT network controller support.
 pub mod fxmac;
@@ -22,3 +30,14 @@ pub mod realtek;
 pub mod rk3568_gmac;
 
 pub use binding::*;
+
+// Shared by station status and Radiotap. The current scan plan has no 6 GHz channels.
+#[cfg(any(feature = "ax210-pcap", test))]
+fn ax210_frequency_mhz(channel: u8) -> Option<u16> {
+    let base = match channel {
+        1..=13 => 2407,
+        36 | 40 | 44 | 48 | 149 | 153 | 157 | 161 | 165 => 5000,
+        _ => return None,
+    };
+    Some(base + 5 * u16::from(channel))
+}

@@ -1,0 +1,42 @@
+[package]
+name = "intel-ax210"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Intel AX210 PCIe wireless hardware identification"
+
+[features]
+# Negotiate WMM and apply EDCA while retaining non-QoS data TX.
+wmm = []
+# Opt in to single-TID WMM data queues on persistent stations.
+qos = ["wmm"]
+# Single-stream HT20, long guard interval and no aggregation.
+ht20 = ["qos"]
+# Decode intact, software-authenticated A-MSDUs only.
+amsdu-rx = ["ht20"]
+# Pair deferred unicast IPv4 packets in one protected HT MPDU.
+amsdu-tx = ["ht20"]
+
+# Check only the requested BSS's WPA3 parameters without initiating SAE.
+sae-preflight = ["dep:wpa_core"]
+# SAE diagnostics and opt-in station handoff.
+sae-auth = ["sae-preflight", "dep:cmac", "dep:rand_chacha"]
+
+[dependencies]
+aes = { version = "0.9", default-features = false, features = ["zeroize"] }
+ccm = { version = "0.6", default-features = false, features = ["alloc"] }
+cmac = { version = "0.8", default-features = false, features = ["zeroize"], optional = true }
+dma-api.workspace = true
+mmio-api.workspace = true
+rand_chacha = { workspace = true, optional = true }
+thiserror.workspace = true
+wifi-wpa2.workspace = true
+zeroize.workspace = true
+wpa_core = { workspace = true, optional = true }
+
+[dev-dependencies]
+rand_chacha.workspace = true
+cmac = { version = "0.8", default-features = false, features = ["zeroize"] }
+wpa_core.workspace = true

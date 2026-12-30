@@ -781,6 +781,12 @@ cfg80211 WEXT backend 的兼容承诺。passphrase 到 PMK 的 PBKDF2 属于产�
 旧的 raw-passphrase pointer ABI 或 `WifiTransaction::connect(ssid, password)`
 兼容入口。
 
+StarryOS 使用显式提交。选择 Station 模式后，设置 `SIOCSIWESSID` 的
+`flags = 0` 并提交 `SIOCSIWCOMMIT` 才请求断开。仅选择模式后提交返回
+`EINVAL`。提交消耗暂存配置，即使设备不存在也要重新设置才能再次提交。
+同一接口的控制事务按顺序完成固件切换和地址更新。切换已导致链路中断时，
+网络栈移除原来的地址配置。连接成功后 DHCP 仍需要时间取得地址。
+
 ## 8. Unix 命名空间 API
 
 Unix path socket 需要外部文件系统 namespace provider：

@@ -18,12 +18,15 @@ pub(crate) mod cpufreq;
 #[cfg(feature = "rockchip-soc")]
 mod cru;
 
+#[cfg(feature = "intel-ax210-probe")]
+pub(crate) mod trng;
+
 #[cfg(feature = "rockchip-pm")]
 mod pm;
 
 #[cfg(feature = "rockchip-scmi")]
 pub(crate) mod native_power;
-#[cfg(feature = "rockchip-scmi")]
+#[cfg(any(feature = "rockchip-scmi", feature = "rk806-powerkey"))]
 pub(crate) mod pmic_spi;
 
 #[cfg(feature = "rockchip-soc")]

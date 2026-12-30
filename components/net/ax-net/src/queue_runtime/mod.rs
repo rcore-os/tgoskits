@@ -43,6 +43,12 @@ use crate::{
     device::{EthernetFramePort, EthernetFramePortList},
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum InitialWifiPolicy {
+    Disconnected,
+    AccessPoint(WifiLinkPolicy),
+}
+
 const QUEUE_BUDGET: usize = 64;
 const CPU_ROUND_BUDGET: usize = 256;
 const WIFI_CONTROL_QUEUE_CAPACITY: usize = 8;
@@ -99,7 +105,14 @@ struct WifiControlRequest {
     completion: Arc<WifiCommandCompletion>,
 }
 
+// One queue owner publishes the latest link state. Protocol work is
+// coalesced, so an old loss cannot clear a newer lease after a manual commit.
+const NO_CHANGE: u8 = 0;
+const LOST: u8 = 1;
+const RESTORED: u8 = 2;
+
 struct WifiControlQueue {
+    link_update: AtomicU8,
     requests: RawSpinLock<VecDeque<WifiControlRequest>>,
     stopped: AtomicBool,
 }
@@ -107,6 +120,7 @@ struct WifiControlQueue {
 impl WifiControlQueue {
     fn new() -> Self {
         Self {
+            link_update: AtomicU8::new(NO_CHANGE),
             requests: RawSpinLock::new_initialized(VecDeque::with_capacity(
                 WIFI_CONTROL_QUEUE_CAPACITY,
             )),
@@ -167,6 +181,25 @@ pub(crate) struct WifiRuntimeHandle {
 }
 
 impl WifiRuntimeHandle {
+    pub(crate) fn publish_link(&self) {
+        let group = &self.startup_group;
+        let generation = group.link_generation.load(Ordering::Acquire);
+        group
+            .protocol_generation
+            .store(generation, Ordering::Release);
+    }
+
+    pub(crate) fn take_link_update(&self) -> Option<bool> {
+        match self.queue.link_update.swap(NO_CHANGE, Ordering::AcqRel) {
+            LOST => Some(false),
+            RESTORED => Some(true),
+            _ => None,
+        }
+    }
+    pub(crate) fn has_link_update(&self) -> bool {
+        self.queue.link_update.load(Ordering::Acquire) != NO_CHANGE
+    }
+
     pub(crate) const fn device_index(&self) -> usize {
         self.device_index
     }
@@ -396,7 +429,7 @@ pub struct NetworkQueueRuntime {
     group_states: Vec<Arc<PollGroupState>>,
     _controls: Vec<Box<dyn rd_net::NetControlEndpoint>>,
     wifi_handles: Vec<WifiRuntimeHandle>,
-    initial_wifi_policies: Vec<(usize, WifiLinkPolicy)>,
+    initial_wifi_policies: Vec<(usize, InitialWifiPolicy)>,
     device_index_map: Vec<Option<usize>>,
     /// Interfaces of the published devices, in published order; empty until
     /// [`NetworkQueueRuntime::bind_published_interfaces`] runs.
@@ -456,6 +489,13 @@ impl NetworkQueueRuntime {
         id: InterfaceId,
         mode: rd_net::NetRxMode,
     ) -> Result<(), NetError> {
+        self.interface_control(id)?.set_rx_mode(mode)
+    }
+
+    pub(crate) fn interface_control(
+        &mut self,
+        id: InterfaceId,
+    ) -> Result<&mut dyn rd_net::NetControlEndpoint, NetError> {
         let published_order = self
             .published_interfaces
             .iter()
@@ -465,7 +505,7 @@ impl NetworkQueueRuntime {
             ._controls
             .get_mut(published_order)
             .ok_or(NetError::NotSupported)?;
-        control.set_rx_mode(mode)
+        Ok(control.as_mut())
     }
 
     /// Binds the interface of every published device, in published order.
@@ -492,7 +532,7 @@ impl NetworkQueueRuntime {
             .cloned()
     }
 
-    pub(crate) fn initial_wifi_policy(&self, device_index: usize) -> Option<WifiLinkPolicy> {
+    pub(crate) fn initial_wifi_policy(&self, device_index: usize) -> Option<InitialWifiPolicy> {
         self.initial_wifi_policies
             .iter()
             .find_map(|(index, policy)| (*index == device_index).then_some(*policy))
@@ -675,6 +715,7 @@ impl<'a> NetworkRuntimeBuilder<'a> {
                 }
 
                 protocol_groups.push(ProtocolGroupPort {
+                    wifi_startup_group: None,
                     rx_ready: rx_ready_rx,
                     rx_recycler: Arc::clone(&rx_recycler),
                     tx_ready: tx_ready_tx,
@@ -707,6 +748,9 @@ impl<'a> NetworkRuntimeBuilder<'a> {
             if let Some(wifi_control) = wifi_control {
                 let (owner_cpu, group_index, startup_group) =
                     wifi_target.ok_or(NetworkRuntimeError::InvalidTopology)?;
+                for port in &mut protocol_groups {
+                    port.wifi_startup_group = Some(Arc::clone(&startup_group));
+                }
                 for (group_cpu, local_index) in device_group_locations {
                     groups_by_cpu[group_cpu][local_index].wifi_startup_group =
                         Some(Arc::clone(&startup_group));
@@ -933,8 +977,14 @@ impl<'a> NetworkRuntimeBuilder<'a> {
         for (handle, transaction) in startup_transactions {
             let transaction =
                 prepare_startup_transaction(transaction, super::next_wifi_connection_entropy)?;
-            let policy = transaction.link_policy();
+            let policy = match transaction.operation() {
+                rd_net::WifiOperation::Disconnect => Some(InitialWifiPolicy::Disconnected),
+                _ => transaction
+                    .link_policy()
+                    .map(InitialWifiPolicy::AccessPoint),
+            };
             handle.submit(transaction)?;
+            handle.publish_link();
             if let Some(policy) = policy {
                 runtime
                     .initial_wifi_policies

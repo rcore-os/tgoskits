@@ -154,6 +154,7 @@ fn rx_allocation_failure_recovers_without_disabling_tx() {
     assert!(
         transmit
             .push(TxRequest {
+                generation: 0,
                 buffer,
                 options: TxSubmitOptions {
                     notify: TxNotify::Deferred,
@@ -168,6 +169,7 @@ fn rx_allocation_failure_recovers_without_disabling_tx() {
         .pop()
         .expect("RX must resume after allocation recovers");
     packet
+        .completion
         .buffer
         .read_with_cpu(60, |bytes| assert_eq!(bytes, &[0; 60]));
     assert!(
@@ -447,7 +449,7 @@ impl rd_net::WifiControl for StartupWifi {
     }
 }
 
-fn startup_executor(absent: bool, trace: Trace) -> QueueGroupExecutor {
+pub(super) fn startup_executor(absent: bool, trace: Trace) -> QueueGroupExecutor {
     let dma = DeviceDma::new(
         DmaDeviceInfo::new(
             DmaDomainId::Direct,
@@ -700,6 +702,68 @@ fn wifi_device_pruning_requires_shutdown_and_preserves_unrelated_groups() {
 }
 
 #[test]
+fn wifi_link_change_recycles_rx_held_across_refill_and_publication() {
+    for switch_before_refill in [true, false] {
+        let mut owner = startup_executor(false, Default::default());
+        owner.shared.activate(false);
+        owner.wifi_startup_group = Some(Arc::clone(&owner.shared));
+        owner.group.rx.initial_refill(2).unwrap();
+        let (ready, rx_ready) = spsc_ring(1);
+        owner.rx_ready = ready;
+        let mut port = ProtocolGroupPort {
+            wifi_startup_group: Some(Arc::clone(&owner.shared)),
+            rx_ready,
+            rx_recycler: Arc::clone(&owner.rx_recycler),
+            tx_ready: spsc_ring(1).0,
+            tx_free: spsc_ring(1).1,
+            tx_spares: Vec::new(),
+            shared: Arc::clone(&owner.shared),
+        };
+        // Switch either before refill or with one packet queued and another blocked.
+        owner.poll(256);
+        assert_eq!(owner.pending_rx_refill.len(), 2);
+        if !switch_before_refill {
+            assert!(matches!(owner.poll(256), GroupPollOutcome::Blocked(_)));
+        }
+        owner.shared.link_generation.store(1, Ordering::Release);
+        owner.shared.protocol_generation.store(1, Ordering::Release);
+        if switch_before_refill {
+            assert!(matches!(owner.poll(256), GroupPollOutcome::Blocked(_)));
+        }
+        assert!(matches!(port.receive_owned(), Err(NetDeviceError::Again)));
+        owner.poll(256);
+        assert!(matches!(port.receive_owned(), Err(NetDeviceError::Again)));
+        owner.poll(256);
+        assert_eq!(owner.rx_spares.len(), 2);
+        assert_eq!(owner.shared.take_pending_rx_drops(), 2);
+
+        // A new frame must also wait for the protocol to switch roles.
+        owner.shared.link_generation.store(2, Ordering::Release);
+        for committed in [false, true] {
+            if committed {
+                owner.shared.protocol_generation.store(2, Ordering::Release);
+            }
+            let buffer = owner.rx_spares.pop().unwrap();
+            owner
+                .rx_ready
+                .push(RxDelivery {
+                    generation: 2,
+                    completion: RxCompletion::from_cpu(buffer, 60),
+                })
+                .unwrap();
+            if committed {
+                drop(port.receive_owned().unwrap());
+            } else {
+                assert!(matches!(port.receive_owned(), Err(NetDeviceError::Again)));
+            }
+        }
+        owner.poll(256);
+        assert_eq!(owner.rx_spares.len(), 2);
+        assert_eq!(owner.shared.take_pending_rx_drops(), 1);
+    }
+}
+
+#[test]
 fn rx_refill_retry_drains_completions_and_preserves_tx_flush() {
     let trace = Arc::new(Mutex::new(Vec::new()));
     let dma = DeviceDma::new(
@@ -730,6 +794,7 @@ fn rx_refill_retry_drains_completions_and_preserves_tx_flush() {
     assert!(
         transmit
             .push(TxRequest {
+                generation: 0,
                 buffer,
                 options: TxSubmitOptions {
                     notify: TxNotify::Deferred,
@@ -771,12 +836,14 @@ fn rx_refill_retry_drains_completions_and_preserves_tx_flush() {
     assert!(matches!(executor.poll(256), GroupPollOutcome::Blocked(_)));
     let first = received.pop().unwrap();
     first
+        .completion
         .buffer
         .read_with_cpu(60, |packet| assert_eq!(packet, &[1; 60]));
     assert!(executor.pending_rx.is_some());
     assert!(matches!(executor.poll(256), GroupPollOutcome::Idle(_)));
     let second = received.pop().unwrap();
     second
+        .completion
         .buffer
         .read_with_cpu(60, |packet| assert_eq!(packet, &[0; 60]));
     assert!(executor.pending_rx.is_none());
@@ -862,6 +929,7 @@ fn tx_backpressure_allows_rx_delivery_before_tx_resumes() {
         assert!(
             transmit
                 .push(TxRequest {
+                    generation: 0,
                     buffer,
                     options: TxSubmitOptions::default(),
                 })
@@ -891,10 +959,11 @@ fn tx_backpressure_allows_rx_delivery_before_tx_resumes() {
     executor.poll(256);
     executor.poll(256);
     for byte in [1, 0] {
-        let completion = received
+        let delivery = received
             .pop()
             .expect("TX Retry starved a completed RX packet");
-        completion
+        delivery
+            .completion
             .buffer
             .read_with_cpu(60, |packet| assert_eq!(packet, &[byte; 60]));
     }
@@ -1051,6 +1120,13 @@ impl ITxQueue for ScriptedTx {
 struct ScriptedIrq {
     rearm: Option<NetRearmResult>,
     fail: bool,
+}
+
+pub(super) fn rearm_once(result: NetRearmResult) -> Box<dyn NetPollIrqControl> {
+    Box::new(ScriptedIrq {
+        rearm: Some(result),
+        fail: false,
+    })
 }
 
 impl NetHardIrqHandler for ScriptedIrq {
@@ -1386,6 +1462,7 @@ fn queue_poll_reports_exactly_once_per_round_with_its_identity_and_budget() {
     assert!(
         transmit
             .push(TxRequest {
+                generation: 0,
                 buffer,
                 options: TxSubmitOptions {
                     notify: TxNotify::Deferred,
@@ -1407,6 +1484,7 @@ fn queue_poll_reports_exactly_once_per_round_with_its_identity_and_budget() {
     assert!(
         transmit
             .push(TxRequest {
+                generation: 0,
                 buffer,
                 options: TxSubmitOptions {
                     notify: TxNotify::Deferred,
@@ -1440,12 +1518,18 @@ fn queue_poll_reports_a_blocked_round() {
         assert!(
             executor
                 .rx_ready
-                .push(RxCompletion::from_cpu(buffer, 60))
+                .push(RxDelivery {
+                    generation: 0,
+                    completion: RxCompletion::from_cpu(buffer, 60)
+                })
                 .is_ok()
         );
     }
     let buffer = executor.group.rx.allocate_replacement().unwrap();
-    executor.pending_rx = Some(RxCompletion::from_cpu(buffer, 60));
+    executor.pending_rx = Some(RxDelivery {
+        generation: 0,
+        completion: RxCompletion::from_cpu(buffer, 60),
+    });
 
     let outcome = executor.poll(256);
     assert_eq!(outcome, GroupPollOutcome::Blocked(0));
@@ -1468,7 +1552,10 @@ fn rx_publish_reports_a_frame_retained_by_a_blocked_round() {
     let (_tx, tx_ready) = spsc_ring(2);
     let mut executor = port_test_executor(identity, Arc::clone(&trace), tx_ready);
     let buffer = executor.group.rx.allocate_replacement().unwrap();
-    executor.pending_rx = Some(RxCompletion::from_cpu(buffer, 60));
+    executor.pending_rx = Some(RxDelivery {
+        generation: 0,
+        completion: RxCompletion::from_cpu(buffer, 60),
+    });
 
     let outcome = executor.poll(256);
     assert_eq!(outcome, GroupPollOutcome::Idle(0));
@@ -1492,6 +1579,7 @@ fn queue_poll_reports_the_work_done_before_a_failed_round() {
     assert!(
         transmit
             .push(TxRequest {
+                generation: 0,
                 buffer,
                 options: TxSubmitOptions {
                     notify: TxNotify::Deferred,
@@ -1545,6 +1633,7 @@ fn round_with_one_frame(
     assert!(
         transmit
             .push(TxRequest {
+                generation: 0,
                 buffer,
                 options: TxSubmitOptions {
                     notify: TxNotify::Deferred,
@@ -1614,10 +1703,8 @@ fn queue_rearm_reports_every_non_idle_outcome() {
     assert_eq!(rearms_of(identity), vec![QueueRearmOutcome::Race]);
 
     // Rearm found work in the window.
-    executor.group.irq_control = Box::new(ScriptedIrq {
-        rearm: Some(NetRearmResult::WorkPending(rd_net::NetIrqSnapshot::RX)),
-        fail: false,
-    });
+    executor.group.irq_control =
+        rearm_once(NetRearmResult::WorkPending(rd_net::NetIrqSnapshot::RX));
     executor
         .shared
         .state
@@ -1630,10 +1717,7 @@ fn queue_rearm_reports_every_non_idle_outcome() {
     );
 
     // The device asked for a deferred retry.
-    executor.group.irq_control = Box::new(ScriptedIrq {
-        rearm: Some(NetRearmResult::RetryAt { deadline_nanos: 1 }),
-        fail: false,
-    });
+    executor.group.irq_control = rearm_once(NetRearmResult::RetryAt { deadline_nanos: 1 });
     executor
         .shared
         .state
@@ -1649,6 +1733,15 @@ fn queue_rearm_reports_every_non_idle_outcome() {
         "one rearm reports one outcome"
     );
     assert!(executor.retry_at.is_some());
+
+    // An IRQ can drain the outstanding slot before its watchdog fires.
+    executor.group.irq_control = rearm_once(NetRearmResult::Idle);
+    executor
+        .shared
+        .state
+        .store(STATE_POLLING, Ordering::Release);
+    executor.finish_idle();
+    assert_eq!(executor.retry_at, None, "idle rearm retained a stale retry");
 
     // A failed rearm disables the group.
     executor.group.irq_control = Box::new(ScriptedIrq {
@@ -1690,6 +1783,7 @@ fn tx_submit_reports_accepted_frames_and_backpressure_reports_refusals() {
     assert!(
         transmit
             .push(TxRequest {
+                generation: 0,
                 buffer,
                 options: TxSubmitOptions {
                     notify: TxNotify::Deferred,
@@ -1728,6 +1822,7 @@ fn tx_submit_reports_accepted_frames_and_backpressure_reports_refusals() {
     assert!(
         transmit
             .push(TxRequest {
+                generation: 0,
                 buffer,
                 options: TxSubmitOptions {
                     notify: TxNotify::Deferred,
@@ -1775,6 +1870,7 @@ fn tx_submit_reports_accepted_frames_and_backpressure_reports_refusals() {
     assert!(
         transmit
             .push(TxRequest {
+                generation: 0,
                 buffer,
                 options: TxSubmitOptions {
                     notify: TxNotify::Deferred,
@@ -1793,6 +1889,12 @@ fn tx_submit_reports_accepted_frames_and_backpressure_reports_refusals() {
         executor.pending_tx.is_some(),
         "a link-down keeps the frame retained as well"
     );
+    executor.wifi_startup_group = Some(Arc::clone(&executor.shared));
+    executor.shared.link_generation.store(1, Ordering::Release);
+    let _ = executor.poll(256);
+    assert!(executor.pending_tx.is_none());
+    assert!(submits_of(link_down_identity).is_empty());
+    assert_eq!(backpressures_of(link_down_identity).len(), 1);
     close_port_gates();
 }
 
@@ -1819,20 +1921,28 @@ fn a_permanent_refusal_is_reported_as_neither_a_submit_nor_backpressure() {
     .unwrap();
     let (mut transmit, tx_ready) = spsc_ring(2);
     let mut executor = port_test_executor_from_device(identity, tx_ready, device);
-    let buffer = executor.group.tx_pool.allocate(60).unwrap();
-    assert!(
-        transmit
-            .push(TxRequest {
-                buffer,
-                options: TxSubmitOptions {
-                    notify: TxNotify::Deferred,
-                    ..Default::default()
-                },
-            })
-            .is_ok()
-    );
-
-    let _ = executor.poll(256);
+    let (returned, mut free) = spsc_ring(2);
+    executor.tx_free = returned;
+    for len in [60, 80] {
+        let buffer = executor.group.tx_pool.allocate(len).unwrap();
+        assert!(
+            transmit
+                .push(TxRequest {
+                    generation: 0,
+                    buffer,
+                    options: TxSubmitOptions {
+                        notify: TxNotify::Deferred,
+                        ..Default::default()
+                    },
+                })
+                .is_ok()
+        );
+    }
+    // A permanent refusal uses one work unit even though it produces no
+    // submission. The next frame must stay queued until the next round.
+    assert_eq!(executor.poll(1), GroupPollOutcome::More(1));
+    assert_eq!(free.pop().unwrap().len(), 60);
+    assert!(free.pop().is_none());
     assert!(
         submits_of(identity).is_empty(),
         "a refused frame is not accepted"
@@ -1845,6 +1955,11 @@ fn a_permanent_refusal_is_reported_as_neither_a_submit_nor_backpressure() {
         executor.pending_tx.is_none(),
         "a permanent refusal drops the frame instead of retaining it"
     );
+    assert_eq!(executor.poll(256), GroupPollOutcome::Idle(1));
+    let submits = submits_of(identity);
+    assert_eq!(submits.len(), 1);
+    assert_eq!(submits[0].len, 80);
+    assert!(free.pop().is_none());
     close_port_gates();
 }
 

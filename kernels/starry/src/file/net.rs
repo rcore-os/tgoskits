@@ -66,6 +66,7 @@ const SOCKET_RECEIVE_STAGING_LIMIT: usize = 64 * 1024;
 
 pub struct Socket {
     network: NetNamespaceView,
+    wireless: crate::sync::Mutex<super::wext::Transactions>,
     inner: SocketInner,
     inode: u64,
     ip_domain: u32,
@@ -81,6 +82,7 @@ impl Socket {
     fn in_network(inner: SocketInner, ip_domain: u32, network: NetNamespaceView) -> Self {
         Self {
             network,
+            wireless: crate::sync::Mutex::new(super::wext::Transactions::new()),
             inner,
             inode: allocate_socket_inode(),
             ip_domain,
@@ -395,6 +397,11 @@ pub(super) fn device_ioctl(
                 let flags = read_ifreq_flags(current, arg)?;
                 require_net_admin(network, current)?;
                 let info = read_ifreq_interface(network, current, arg)?;
+                #[cfg(feature = "ax210-pcap")]
+                if info.kind == InterfaceKind::Monitor {
+                    crate::monitor::set_up(info.id, flags & IFF_UP as i16 != 0)?;
+                    return Ok(0);
+                }
                 if info.kind.is_tun_tap() {
                     ax_net::set_interface_up(info.id, flags & IFF_UP as i16 != 0)?;
                 } else if flags != link::ifreq_flags(info.flags) {
@@ -459,7 +466,7 @@ pub(super) fn device_ioctl(
                 let addr = match info.kind {
                     InterfaceKind::Loopback => ipv4.address.address().octets(),
                     // A point-to-point address carries no broadcast.
-                    InterfaceKind::Tun => [0; 4],
+                    InterfaceKind::Tun | InterfaceKind::Monitor => [0; 4],
                     InterfaceKind::Ethernet | InterfaceKind::Tap => ipv4_broadcast(ipv4),
                 };
                 write_ifreq_sockaddr(current, arg, addr)?;
@@ -475,7 +482,7 @@ pub(super) fn device_ioctl(
             SIOCGIFHWADDR => {
                 let info = read_ifreq_interface(network, current, arg)?;
                 let address: &[u8] = match info.kind {
-                    InterfaceKind::Ethernet | InterfaceKind::Tap => {
+                    InterfaceKind::Ethernet | InterfaceKind::Tap | InterfaceKind::Monitor => {
                         &info.mac.as_ref().ok_or(StarryError::NoSuchDevice)?.0
                     }
                     InterfaceKind::Loopback | InterfaceKind::Tun => &[],
@@ -908,7 +915,7 @@ impl FileLike for Socket {
             return result;
         }
         if super::wext::is_wext_ioctl(cmd) {
-            return super::wext::handle(current, cmd, arg);
+            return super::wext::handle(&self.network, &self.wireless, current, cmd, arg);
         }
         Err(StarryError::NotATty)
     }

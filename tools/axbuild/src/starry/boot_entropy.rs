@@ -11,13 +11,14 @@ pub(crate) struct PreparedBootEntropy {
 }
 
 pub(crate) fn prepare_for_secure_wifi(
+    hardware_entropy: bool,
     board_config: &mut BoardRunConfig,
 ) -> anyhow::Result<Option<PreparedBootEntropy>> {
     let requested = secure_wifi_requested(
         env::var_os("STARRY_WIFI_SSID").as_deref(),
         env::var_os("STARRY_WIFI_PASSWORD").as_deref(),
     )?;
-    prepare(board_config, requested)
+    prepare(board_config, requested && !hardware_entropy)
 }
 
 fn secure_wifi_requested(ssid: Option<&OsStr>, password: Option<&OsStr>) -> anyhow::Result<bool> {

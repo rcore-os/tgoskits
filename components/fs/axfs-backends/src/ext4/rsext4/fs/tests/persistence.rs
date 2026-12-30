@@ -97,6 +97,8 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
         .unwrap();
     let mut bytes = [0; 5];
     assert_eq!(file.read(&mut bytes[..]).unwrap(), bytes.len());
+    // The VFS applies mount policy on close. The backend must not touch atime first.
+    assert_eq!(entry.metadata().unwrap().atime, sentinel);
     let lo_read = FileTime::from_duration_saturating(ax_block::os::time::wall_time());
     drop(file);
     let hi_read = FileTime::from_duration_saturating(ax_block::os::time::wall_time());

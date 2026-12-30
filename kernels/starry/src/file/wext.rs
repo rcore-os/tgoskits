@@ -4,15 +4,19 @@
 //! (or the on-device HTTP control server) needs to switch a Wi-Fi interface
 //! between Station and SoftAP at runtime:
 //!
+//! - `SIOCGIWNAME` — identify a wireless interface even before association.
+//! - `SIOCGIWMODE` — read the published monitor or station role.
+//! - `SIOCGIWPOWER` — read the configured station power saving policy.
+//! - `SIOCGIWFREQ`, `SIOCGIWAP`, `SIOCGIWRATE`, `SIOCGIWSTATS` — read the live station.
 //! - `SIOCSIWMODE`    — stage the target mode (Managed/STA vs Master/AP).
-//! - `SIOCSIWESSID`   — stage the SSID.
+//! - `SIOCSIWESSID`   — stage the SSID or disable station mode with flags=0.
 //! - `SIOCSIWENCODEEXT` — stage a Linux `IW_ENCODE_ALG_PMK` key (STA).
 //! - `SIOCSIWFREQ`    — stage the channel (AP only).
 //! - `SIOCSIWCOMMIT`  — atomically apply the staged config via
 //!   [`ax_net::reconfigure_wifi`] (link-layer teardown + switch + IP/DHCP role).
 //!
 //! The `SIOCSIW*` setters never touch hardware; they only stage into a
-//! per-interface pending config. `SIOCSIWCOMMIT` performs the whole transition
+//! per-socket, per-interface pending config. `SIOCSIWCOMMIT` performs the whole transition
 //! in one shot. This matches the "stage then commit" semantics chosen for this
 //! driver and keeps the switch atomic from the caller's point of view.
 
@@ -30,6 +34,13 @@ use crate::{
 // These are the fixed values from <linux/wireless.h>.
 // ---------------------------------------------------------------------------
 
+const SIOCGIWNAME: u32 = 0x8B01;
+const SIOCGIWFREQ: u32 = 0x8B05;
+const SIOCGIWMODE: u32 = 0x8B07;
+const SIOCGIWSTATS: u32 = 0x8B0F;
+const SIOCGIWAP: u32 = 0x8B15;
+const SIOCGIWRATE: u32 = 0x8B21;
+const SIOCGIWPOWER: u32 = 0x8B2D;
 pub const SIOCSIWCOMMIT: u32 = 0x8B00;
 pub const SIOCSIWFREQ: u32 = 0x8B04;
 pub const SIOCSIWMODE: u32 = 0x8B06;
@@ -39,6 +50,7 @@ pub const SIOCSIWENCODEEXT: u32 = 0x8B34;
 /// `iw_mode` values from <linux/wireless.h>.
 const IW_MODE_INFRA: u32 = 2; // Managed / Station
 const IW_MODE_MASTER: u32 = 3; // Master / Access Point
+const IW_MODE_MONITOR: u32 = 6;
 
 /// Offsets within `struct iwreq` (size 32 on both 32/64-bit: 16-byte ifrn_name
 /// union followed by a 16-byte `union iwreq_data`).
@@ -75,6 +87,7 @@ struct Pending {
     ifname: String,
     mode: Option<StagedMode>,
     ssid: Option<Vec<u8>>,
+    disconnect: bool,
     pmk: Option<ax_net::Wpa2Pmk>,
     channel: Option<u8>,
 }
@@ -85,36 +98,40 @@ impl Pending {
             ifname,
             mode: None,
             ssid: None,
+            disconnect: false,
             pmk: None,
             channel: None,
         }
     }
 }
 
-/// Staged wireless config, keyed by interface name.
-///
-/// Wireless-extensions state is per-netdev in Linux (not per-fd): any socket fd
-/// can stage and commit for a given interface. We mirror that with a global
-/// table rather than per-`Socket` state.
-static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+/// Each socket owns its staged changes. Closing the last descriptor drops
+/// incomplete transactions. Never hold this lock during user copies or a switch.
+pub(super) struct Transactions(Vec<Pending>);
 
-fn with_pending<R>(ifname: &str, f: impl FnOnce(&mut Pending) -> R) -> R {
-    let mut table = PENDING.lock();
-    if let Some(idx) = table.iter().position(|p| p.ifname == ifname) {
-        f(&mut table[idx])
-    } else {
-        table.push(Pending::new(ifname.into()));
-        let last = table.len() - 1;
-        f(&mut table[last])
+impl Transactions {
+    pub(super) fn new() -> Self {
+        Self(Vec::new())
     }
-}
 
-fn take_pending(ifname: &str) -> Option<Pending> {
-    let mut table = PENDING.lock();
-    table
-        .iter()
-        .position(|p| p.ifname == ifname)
-        .map(|idx| table.swap_remove(idx))
+    fn with_pending<R>(&mut self, ifname: &str, f: impl FnOnce(&mut Pending) -> R) -> R {
+        let table = &mut self.0;
+        if let Some(idx) = table.iter().position(|p| p.ifname == ifname) {
+            f(&mut table[idx])
+        } else {
+            table.push(Pending::new(ifname.into()));
+            let last = table.len() - 1;
+            f(&mut table[last])
+        }
+    }
+
+    fn take_pending(&mut self, ifname: &str) -> Option<Pending> {
+        let table = &mut self.0;
+        table
+            .iter()
+            .position(|p| p.ifname == ifname)
+            .map(|idx| table.swap_remove(idx))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -130,37 +147,15 @@ fn read_user_array<const N: usize>(
     Ok(buf.map(|v| unsafe { v.assume_init() }))
 }
 
-fn read_ifname(current: &crate::task::UserTaskRef, arg: usize) -> crate::StarryResult<String> {
-    let buf = read_user_array::<IWREQ_NAME_LEN>(current, arg as *const u8)?;
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8(buf[..end].to_vec()).map_err(|_| StarryError::InvalidInput)
-}
-
-/// Reads the 16-byte `union iwreq_data` payload following the name.
-fn read_iwreq_data(
-    current: &crate::task::UserTaskRef,
-    arg: usize,
-) -> crate::StarryResult<[u8; 16]> {
-    read_user_array::<16>(current, (arg + IWREQ_DATA_OFFSET) as *const u8)
-}
-
 /// Reads a length-prefixed userspace buffer described by an `iw_point`
 /// (`{ void* pointer; u16 length; u16 flags; }`) embedded in `iwreq_data`.
 fn read_iw_point(
     current: &crate::task::UserTaskRef,
-    arg: usize,
+    data: &[u8; 16],
     max: usize,
 ) -> StarryResult<(Vec<u8>, u16)> {
-    let data = read_iwreq_data(current, arg)?;
-    let ptr = usize::from_ne_bytes(
-        data[..core::mem::size_of::<usize>()]
-            .try_into()
-            .map_err(|_| StarryError::InvalidInput)?,
-    );
-    let length_offset = core::mem::size_of::<usize>();
-    let len = u16::from_ne_bytes([data[length_offset], data[length_offset + 1]]) as usize;
-    let flags = u16::from_ne_bytes([data[length_offset + 2], data[length_offset + 3]]);
-    if ptr == 0 || len == 0 {
+    let (ptr, len, flags) = point_header(data)?;
+    if len == 0 {
         return Ok((Vec::new(), flags));
     }
     if len > max {
@@ -174,6 +169,21 @@ fn read_iw_point(
             .collect(),
         flags,
     ))
+}
+
+fn point_header(data: &[u8; 16]) -> StarryResult<(usize, usize, u16)> {
+    let ptr = usize::from_ne_bytes(
+        data[..core::mem::size_of::<usize>()]
+            .try_into()
+            .map_err(|_| StarryError::InvalidInput)?,
+    );
+    let length_offset = core::mem::size_of::<usize>();
+    let len = u16::from_ne_bytes([data[length_offset], data[length_offset + 1]]) as usize;
+    let flags = u16::from_ne_bytes([data[length_offset + 2], data[length_offset + 3]]);
+    if ptr == 0 && len != 0 {
+        return Err(StarryError::BadAddress);
+    }
+    Ok((ptr, len, flags))
 }
 
 fn parse_iw_frequency(data: &[u8; 16]) -> StarryResult<u8> {
@@ -213,43 +223,83 @@ fn scale_iw_frequency_hz(mantissa: i32, exponent: i16) -> StarryResult<i64> {
 // ioctl entry
 // ---------------------------------------------------------------------------
 
-/// Returns `true` if `cmd` is a wireless-extensions ioctl handled here.
-pub fn is_wext_ioctl(cmd: u32) -> bool {
+fn is_read_only_query(cmd: u32) -> bool {
     matches!(
         cmd,
-        SIOCSIWCOMMIT | SIOCSIWFREQ | SIOCSIWMODE | SIOCSIWESSID | SIOCSIWENCODEEXT
+        SIOCGIWNAME
+            | SIOCGIWFREQ
+            | SIOCGIWMODE
+            | SIOCGIWSTATS
+            | SIOCGIWAP
+            | SIOCGIWRATE
+            | SIOCGIWPOWER
     )
+}
+
+/// Returns `true` if `cmd` is a wireless-extensions ioctl handled here.
+pub fn is_wext_ioctl(cmd: u32) -> bool {
+    is_read_only_query(cmd)
+        || matches!(
+            cmd,
+            SIOCSIWCOMMIT | SIOCSIWFREQ | SIOCSIWMODE | SIOCSIWESSID | SIOCSIWENCODEEXT
+        )
 }
 
 /// Handles a wireless-extensions `ioctl`. Setters stage config; `SIOCSIWCOMMIT`
 /// applies it. Returns `Ok(0)` on success.
-pub fn handle(
+pub(super) fn handle(
+    network: &crate::namespace::NetNamespaceView,
+    transactions: &Mutex<Transactions>,
     current: &crate::task::UserTaskRef,
     cmd: u32,
     arg: usize,
 ) -> crate::StarryResult<usize> {
-    let ifname = read_ifname(current, arg)?;
+    // Copy the entire request once, then authorize writes before device lookup.
+    let mut request = read_user_array::<32>(current, arg as *const u8)?;
+    let query = is_read_only_query(cmd);
+    if !query {
+        super::net::require_net_admin(network, current)?;
+    }
+    let (name, data) = request.split_at_mut(IWREQ_DATA_OFFSET);
+    name[IWREQ_NAME_LEN - 1] = 0;
+    let ifname = core::str::from_utf8(name.split(|&b| b == 0).next().unwrap_or_default())
+        .map_err(|_| StarryError::NoSuchDevice)?;
+    let interface = network
+        .interface_by_name(ifname)
+        .ok_or(StarryError::NoSuchDevice)?;
+    if query {
+        query_wireless(&interface, current, cmd, data)?;
+        vm_write_slice(current, arg as *mut u8, &request)?;
+        return Ok(0);
+    }
+    super::net::require_initial_network_control(network)?;
+    if !ax_net::has_wifi_control(interface.id) {
+        return Err(StarryError::OperationNotSupported);
+    }
+    let data: &[u8; 16] = (&*data).try_into().map_err(|_| StarryError::InvalidInput)?;
 
     match cmd {
         SIOCSIWMODE => {
-            let data = read_iwreq_data(current, arg)?;
             let mode = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
             let staged = match mode {
                 IW_MODE_INFRA => StagedMode::Station,
                 IW_MODE_MASTER => StagedMode::AccessPoint,
                 _ => return Err(StarryError::InvalidInput),
             };
-            with_pending(&ifname, |p| p.mode = Some(staged));
+            transactions
+                .lock()
+                .with_pending(ifname, |p| p.mode = Some(staged));
         }
         SIOCSIWESSID => {
-            let (mut ssid, flags) = read_iw_point(current, arg, IW_ESSID_MAX_SIZE + 1)?;
+            let (mut ssid, flags) = read_iw_point(current, data, IW_ESSID_MAX_SIZE + 1)?;
             if ssid.len() == IW_ESSID_MAX_SIZE + 1 {
                 if ssid.last() != Some(&0) {
                     return Err(StarryError::ArgumentListTooLong);
                 }
                 ssid.pop();
             }
-            with_pending(&ifname, |pending| {
+            transactions.lock().with_pending(ifname, |pending| {
+                pending.disconnect = flags == 0;
                 pending.ssid = (flags != 0).then_some(ssid);
                 if flags == 0 {
                     pending.pmk = None;
@@ -259,29 +309,41 @@ pub fn handle(
         SIOCSIWENCODEEXT => {
             let (encoded, _) = read_iw_point(
                 current,
-                arg,
+                data,
                 IW_ENCODE_EXT_HEADER_SIZE + IW_ENCODE_TOKEN_MAX,
             )?;
             let pmk = parse_pmk_encode_ext(&encoded)?;
-            with_pending(&ifname, |p| p.pmk = Some(pmk));
+            transactions
+                .lock()
+                .with_pending(ifname, |p| p.pmk = Some(pmk));
         }
         SIOCSIWFREQ => {
-            let data = read_iwreq_data(current, arg)?;
-            let channel = parse_iw_frequency(&data)?;
-            with_pending(&ifname, |p| p.channel = Some(channel));
+            let channel = parse_iw_frequency(data)?;
+            transactions
+                .lock()
+                .with_pending(ifname, |p| p.channel = Some(channel));
         }
-        SIOCSIWCOMMIT => return commit(&ifname),
+        SIOCSIWCOMMIT => return commit(transactions, ifname),
         _ => return Err(StarryError::Unsupported),
     }
     Ok(0)
 }
 
 /// Applies the staged config for `ifname` atomically via the network stack.
-fn commit(ifname: &str) -> StarryResult<usize> {
-    let pending = take_pending(ifname).ok_or(StarryError::InvalidInput)?;
+fn commit(transactions: &Mutex<Transactions>, ifname: &str) -> StarryResult<usize> {
+    let pending = transactions
+        .lock()
+        .take_pending(ifname)
+        .ok_or(StarryError::InvalidInput)?;
     let mode = pending.mode.ok_or(StarryError::InvalidInput)?;
 
     match mode {
+        StagedMode::Station if pending.disconnect => {
+            if pending.pmk.is_some() {
+                return Err(StarryError::InvalidInput);
+            }
+            ax_net::reconfigure_wifi(ifname, ax_net::WifiTransaction::disconnect())?;
+        }
         StagedMode::Station => {
             let ssid = pending.ssid.ok_or(StarryError::InvalidInput)?;
             let ssid = String::from_utf8(ssid).map_err(|_| StarryError::InvalidInput)?;
@@ -336,25 +398,119 @@ fn parse_pmk_encode_ext(encoded: &[u8]) -> StarryResult<ax_net::Wpa2Pmk> {
     Ok(ax_net::Wpa2Pmk::new(key))
 }
 
-/// Silences unused-write-helper warnings if a setter that echoes data back is
-/// added later. Currently all WE setters here only stage, so no write-back.
-#[allow(dead_code)]
-fn _write_iwreq_data(
+fn query_wireless(
+    interface: &ax_net::InterfaceInfo,
     current: &crate::task::UserTaskRef,
-    arg: usize,
-    data: &[u8],
-) -> crate::StarryResult<()> {
-    Ok(vm_write_slice(
-        current,
-        (arg + IWREQ_DATA_OFFSET) as *mut u8,
-        data,
-    )?)
+    cmd: u32,
+    data: &mut [u8],
+) -> StarryResult<()> {
+    let id = interface.id;
+    match cmd {
+        // Receive-only monitors have no station control endpoint.
+        SIOCGIWNAME => write_protocol_name(
+            interface.kind == ax_net::InterfaceKind::Monitor || ax_net::has_wifi_control(id),
+            data,
+        )?,
+        SIOCGIWMODE => write_mode(interface.kind, data, || ax_net::wifi_station(id))?,
+        SIOCGIWFREQ => write_station_frequency(ax_net::wifi_station(id)?, data)?,
+        SIOCGIWAP => {
+            let link = ax_net::wifi_station(id)?;
+            data[..2].copy_from_slice(&1u16.to_ne_bytes()); // ARPHRD_ETHER
+            data[2..8].copy_from_slice(&link.map_or([0; 6], |link| link.bssid));
+        }
+        // cfg80211_wext_giwpower updates only iw_param.disabled.
+        SIOCGIWPOWER => data[5] = u8::from(!ax_net::wifi_power_save(id)?),
+        SIOCGIWRATE => {
+            let link = ax_net::wifi_station(id)?.ok_or(StarryError::OperationNotSupported)?;
+            let rate =
+                i32::try_from(link.tx_bps).map_err(|_| StarryError::OperationNotSupported)?;
+            data[..4].copy_from_slice(&rate.to_ne_bytes());
+        }
+        SIOCGIWSTATS => {
+            const OFFSET: usize = size_of::<usize>();
+            let ptr = usize::from_ne_bytes(data[..OFFSET].try_into().unwrap());
+            if ptr == 0 {
+                return Err(StarryError::BadAddress);
+            }
+            let link = ax_net::wifi_station(id)?.ok_or(StarryError::OperationNotSupported)?;
+            let length = u16::from_ne_bytes([data[OFFSET], data[OFFSET + 1]]);
+            let stats = station_statistics(link.signal_dbm);
+            if usize::from(length) < stats.len() {
+                return Err(StarryError::ArgumentListTooLong);
+            }
+            vm_write_slice(current, ptr as *mut u8, &stats)?;
+            data[OFFSET..OFFSET + 2].copy_from_slice(&(stats.len() as u16).to_ne_bytes());
+        }
+        _ => return Err(StarryError::OperationNotSupported),
+    }
+    Ok(())
+}
+
+fn write_protocol_name(wireless: bool, data: &mut [u8]) -> StarryResult<()> {
+    if !wireless {
+        return Err(StarryError::OperationNotSupported);
+    }
+    // cfg80211_wext_giwname leaves the bytes after the terminator untouched.
+    const NAME: &[u8] = b"IEEE 802.11\0";
+    data[..NAME.len()].copy_from_slice(NAME);
+    Ok(())
+}
+
+fn write_mode(
+    kind: ax_net::InterfaceKind,
+    data: &mut [u8],
+    station: impl FnOnce() -> ax_net::NetResult<Option<ax_net::WifiStationInfo>>,
+) -> StarryResult<()> {
+    let mode = if kind == ax_net::InterfaceKind::Monitor {
+        IW_MODE_MONITOR
+    } else {
+        // A disconnected station still reports Ok(None). Propagate unsupported
+        // and failed endpoints instead of guessing from the staged mode.
+        station()?;
+        IW_MODE_INFRA
+    };
+    data[..4].copy_from_slice(&mode.to_ne_bytes());
+    Ok(())
+}
+
+// cfg80211_mgd_wext_giwfreq writes only m and e in struct iw_freq.
+fn write_station_frequency(
+    link: Option<ax_net::WifiStationInfo>,
+    data: &mut [u8],
+) -> StarryResult<()> {
+    let link = link.ok_or(StarryError::InvalidInput)?;
+    let mhz = link
+        .frequency_mhz
+        .ok_or(StarryError::OperationNotSupported)?;
+    data[..4].copy_from_slice(&i32::from(mhz).to_ne_bytes());
+    data[4..6].copy_from_slice(&6i16.to_ne_bytes());
+    Ok(())
+}
+
+// Linux iw_statistics starts with u16 status and four iw_quality bytes.
+// Rebuild each sample like cfg80211, without claiming a noise measurement.
+fn station_statistics(signal: Option<i8>) -> [u8; 32] {
+    let mut stats = [0; 32];
+    if let Some(dbm) = signal {
+        stats[2] = (dbm.clamp(-110, -40) + 110) as u8;
+        stats[3] = dbm as u8;
+        stats[5] = 0x4b; // QUAL_UPDATED | LEVEL_UPDATED | DBM | NOISE_INVALID
+    } else {
+        stats[5] = 0x70; // ALL_INVALID
+    }
+    stats
 }
 
 #[cfg(all(test, not(axtest)))]
 fn is_wext_ioctl_validation_rules_hold_for_test() -> bool {
-    // is_wext_ioctl: returns true only for the 5 handled WE ioctl commands.
     let valid_cmds = [
+        SIOCGIWNAME,
+        SIOCGIWMODE,
+        SIOCGIWFREQ,
+        SIOCGIWAP,
+        SIOCGIWPOWER,
+        SIOCGIWRATE,
+        SIOCGIWSTATS,
         SIOCSIWCOMMIT,
         SIOCSIWFREQ,
         SIOCSIWMODE,
@@ -366,7 +522,7 @@ fn is_wext_ioctl_validation_rules_hold_for_test() -> bool {
     // Non-WE commands should return false.
     let invalid = !is_wext_ioctl(0)
         && !is_wext_ioctl(u32::MAX)
-        && !is_wext_ioctl(SIOCSIWCOMMIT + 1)
+        && !is_wext_ioctl(SIOCGIWNAME + 1)
         && !is_wext_ioctl(SIOCSIWCOMMIT - 1);
 
     all_valid && invalid
@@ -377,6 +533,42 @@ mod tests {
     #[test]
     fn is_wext_ioctl_validation_rules_hold() {
         assert!(super::is_wext_ioctl_validation_rules_hold_for_test());
+    }
+
+    #[test]
+    fn mode_distinguishes_disconnected_station_from_monitor() {
+        let mut data = [0xa5; 16];
+        super::write_mode(ax_net::InterfaceKind::Ethernet, &mut data, || Ok(None)).unwrap();
+        assert_eq!(&data[..4], &2u32.to_ne_bytes());
+        super::write_mode(ax_net::InterfaceKind::Monitor, &mut data, || unreachable!()).unwrap();
+        assert_eq!(&data[..4], &6u32.to_ne_bytes());
+        assert_eq!(data[4..], [0xa5; 12]);
+    }
+
+    #[test]
+    fn wireless_protocol_name_preserves_the_unused_union_tail() {
+        let mut data = [0xa5; 16];
+        super::write_protocol_name(true, &mut data).unwrap();
+        assert_eq!(&data, b"IEEE 802.11\0\xa5\xa5\xa5\xa5");
+    }
+
+    #[test]
+    fn disconnect_requires_a_valid_point_and_the_staging_socket() {
+        let mut data = [0; 16];
+        assert_eq!(super::point_header(&data).unwrap(), (0, 0, 0));
+        data[size_of::<usize>()] = 1;
+        assert!(matches!(
+            super::point_header(&data),
+            Err(super::StarryError::BadAddress)
+        ));
+
+        let mut first = super::Transactions::new();
+        let mut second = super::Transactions::new();
+        first.with_pending("wlan0", |pending| pending.disconnect = true);
+        assert!(second.take_pending("wlan0").is_none());
+        assert!(first.take_pending("wlan1").is_none());
+        assert!(first.take_pending("wlan0").unwrap().disconnect);
+        assert!(first.take_pending("wlan0").is_none());
     }
 
     #[test]
@@ -404,9 +596,33 @@ mod tests {
         assert_eq!(super::parse_iw_frequency(&channel).unwrap(), 6);
 
         let mut frequency = [0; 16];
-        frequency[..4].copy_from_slice(&2_437i32.to_ne_bytes());
-        frequency[4..6].copy_from_slice(&6i16.to_ne_bytes());
+        let mut link = ax_net::WifiStationInfo {
+            bssid: [2; 6],
+            frequency_mhz: Some(2437),
+            tx_bps: 6_000_000,
+            signal_dbm: None,
+        };
+        super::write_station_frequency(Some(link), &mut frequency).unwrap();
         assert_eq!(super::parse_iw_frequency(&frequency).unwrap(), 6);
+
+        frequency.fill(0xa5);
+        link.frequency_mhz = Some(5825);
+        super::write_station_frequency(Some(link), &mut frequency).unwrap();
+        assert_eq!(frequency[..4], 5825i32.to_ne_bytes());
+        assert_eq!(frequency[4..6], 6i16.to_ne_bytes());
+        assert_eq!(frequency[6..], [0xa5; 10]);
+        let saved = frequency;
+        link.frequency_mhz = None;
+        assert!(matches!(
+            super::write_station_frequency(Some(link), &mut frequency),
+            Err(super::StarryError::OperationNotSupported)
+        ));
+        assert!(matches!(
+            super::write_station_frequency(None, &mut frequency),
+            Err(super::StarryError::InvalidInput)
+        ));
+        assert_eq!(frequency, saved);
+        frequency[..4].copy_from_slice(&2437i32.to_ne_bytes());
 
         frequency[4..6].copy_from_slice(&(-1i16).to_ne_bytes());
         assert!(super::parse_iw_frequency(&frequency).is_err());

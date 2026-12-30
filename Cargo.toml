@@ -332,6 +332,9 @@ rsext4 = { version = "0.10", path = "components/fs/rsext4" }
 scope-local = { version = "0.6", path = "components/sync/scope-local" }
 sdmmc-host = { version = "0.1", path = "drivers/blk/sdmmc-host" }
 aic8800 = { version = "0.3", path = "drivers/net/aic8800" }
+wpa_core = { version = "33.0.0", default-features = false, features = ["wpa3"] }
+wifi-wpa2 = { version = "0.1", path = "drivers/net/wifi-wpa2" }
+intel-ax210 = { version = "0.1", path = "drivers/net/intel-ax210" }
 crab-usb = { version = "0.12", path = "drivers/usb/usb-host" }
 usb-if = { version = "0.8", path = "drivers/usb/usb-if" }
 uvc-if = { version = "0.1", path = "drivers/usb/uvc-if" }

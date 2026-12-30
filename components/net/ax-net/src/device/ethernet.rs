@@ -964,6 +964,10 @@ impl Device for EthernetDevice {
         self.neighbors.clear();
         self.pending_neighbors.clear();
         self.pending_since.clear();
+        // Unresolved packets still carry the previous source and next hop.
+        while self.pending_packets.dequeue().is_ok() {
+            self.deferred_tx_drops += 1;
+        }
         self.deferred_tx_drops += self.pending_arp_replies.len() as u64;
         self.pending_arp_replies.clear();
         // The deferred TX/RX frame-length accumulators are deliberately left
@@ -1751,6 +1755,11 @@ mod ethernet_counter_tests {
 
         // Runtime reconfigures the IPv4 address (e.g., DHCP renew).
         device.set_ipv4_addr(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 99), 24)));
+        assert!(
+            device.pending_packets.is_empty(),
+            "old source packets survived an address change"
+        );
+        assert_eq!(device.drain_deferred_tx_drops(), 2);
 
         // The undrained ARP TX length must still be present so the protocol executor
         // can drain and count it. Clearing it here would permanently lose the

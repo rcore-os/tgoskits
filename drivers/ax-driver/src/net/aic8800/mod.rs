@@ -35,9 +35,9 @@ use rdrive::{
 use crate::{binding_info_from_fdt, net::PlatformDeviceNet, sdhci_runtime::install_host_timer};
 
 mod fdt;
-mod startup_config;
-
 use fdt::AicFdtProfile;
+
+use super::startup_config;
 
 crate::model_register!(
     name: "AIC8800 WiFi (CV181x SDIO)",

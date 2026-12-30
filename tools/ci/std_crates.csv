@@ -27,6 +27,8 @@ ahci-driver
 dma-api
 rdif-block
 aic8800
+intel-ax210
+wifi-wpa2
 rdif-eth
 ax-runtime
 ax-std

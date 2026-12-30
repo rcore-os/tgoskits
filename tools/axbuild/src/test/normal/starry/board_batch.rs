@@ -33,6 +33,12 @@ pub(super) fn append_case(
         batch.build_index == build_index
             && case.group.shared_boot
             && batch.members[0].group.shared_boot
+            && batch.members[0]
+                .group
+                .build_input
+                .config
+                .wifi_hardware_entropy
+                == case.group.build_input.config.wifi_hardware_entropy
             && compatible(&batch.members[0].config, &case.config)
     }) {
         batch.members.push(case);
@@ -278,6 +284,10 @@ mod tests {
         unverified.group.shared_boot = false;
         append_case(&mut batches, 0, unverified);
         assert_eq!(batches.len(), 3);
+        let mut hardware = make_case("hardware", config("third-command", "THIRD_OK"));
+        hardware.group.build_input.config.wifi_hardware_entropy = true;
+        append_case(&mut batches, 0, hardware);
+        assert_eq!(batches.len(), 4);
     }
 
     #[test]

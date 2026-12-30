@@ -67,6 +67,8 @@ pub enum InterfaceKind {
     Tun,
     /// Layer-2 `/dev/net/tun` interface carrying Ethernet frames.
     Tap,
+    /// Receive-only IEEE 802.11 link without an IP protocol device.
+    Monitor,
 }
 
 impl InterfaceKind {

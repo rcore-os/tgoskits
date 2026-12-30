@@ -1604,3 +1604,9 @@ DT 从 `/chosen` 获取 simple-framebuffer。核对最终候选内存图、no-ma
 - 直接 EFI 启动可以传 `splash.assets=esp` 并提供 `\EFI\BOOT\boot-assets.cpio`。LoadFile2 已交付 initrd 时由加载器组合，固件不插入 ESP 文件。核对串口的 external assets 字节数、首帧和原生帧，再核对根选择。测试坏包、没有显示器和禁用画面的分支。
 - `local-terminal` 需要可用的运行期显示和键盘。UEFI 下用标准 VGA 和 virtio-keyboard 检查 `Firmware framebuffer active`，再用 virtio-vga 和原生驱动检查 `native frame committed`。ArceOS Shell 的原生路径另开 `native-gpu`，Axvisor 固件路径显式开 `host-firmware` 并排除直通。检查本地键盘和独立串口。
 - 原生探测前必须结束早期借用。控制器复位前声明冲突，归属未知按冲突处理。已撤销的固件地址不能在探测失败后再用。无原生驱动时逐页核对新映射的物理地址、写权限和缓存属性，验证主平面恢复和脏行刷新。详见 `docs/design/early-display.md`。
+
+## SE3588 从根文件系统加载无线固件
+
+动态平台入口 `platforms/axplat-dyn/bin/starry/src/main.rs` 通过 `Kernel::run_with_pre_init` 注册 `init_board`，挂载根分区后、启动首个用户进程前初始化无线和按键服务。启用 StarryOS 的 `se3588-wifi` 时，`ax-runtime/deferred-net` 把网络初始化推迟到主任务。检查根分区已挂载、AX210 启动阶段的中断动作已释放，再由 `init_deferred_network` 一次接管平台网卡和可选无线设备。无线固件加载失败或没有配置热点时也要调用该入口，保留其他网卡与 Unix 套接字。未启用延迟初始化的目标仍在主处理器启动阶段初始化网络。
+
+区分一次性诊断与系统接口。诊断完成后停 DMA。常驻路径应看到 `DMA active`、系统 DHCP 租约和 Shell 中的 `wlan0`，再通过该接口验证网关往返。检查启动和测试记录时不要输出凭据。

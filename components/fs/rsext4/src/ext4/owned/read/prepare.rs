@@ -92,7 +92,7 @@ where
         if output_capacity < bytes.len() {
             return Err(Ext4Error::buffer_too_small(output_capacity, bytes.len()));
         }
-        if bytes.len() != 0 && !self.options.readonly {
+        if bytes.len() != 0 && !self.options.readonly && !self.external_read_atime {
             self.filesystem
                 .touch_inode_atime_if_needed(&mut self.device, bytes.inode())?;
         }

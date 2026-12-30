@@ -65,6 +65,7 @@ pub struct Ext4<D: BlockIo, S> {
     device: Jbd2Dev<D>,
     services: S,
     options: MountOptions,
+    external_read_atime: bool,
     shutdown_ticket: Option<crate::SyncTicket>,
     unmount_error: Option<Ext4Error>,
     writes: write::InodeWriteOwners,
@@ -175,6 +176,13 @@ where
         }
         self.filesystem
             .growth_capacity(&mut self.device, target_bytes)
+    }
+
+    /// Delegates access timestamps for serialized and prepared inode reads to
+    /// the embedding VFS for the remainder of this mount, including remounts.
+    /// Standalone mounts update access time on successful reads by default.
+    pub fn delegate_read_atime(&mut self) {
+        self.external_read_atime = true;
     }
 
     /// Returns the current mount options.

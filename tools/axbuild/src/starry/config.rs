@@ -19,6 +19,10 @@ pub struct StarryConfig {
     pub common: CommonConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fit_its: Option<PathBuf>,
+    /// The station driver requires a hardware RNG and rejects missing entropy.
+    /// Leave unset to inject a fresh DTB seed for secure Wi-Fi sessions.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub wifi_hardware_entropy: bool,
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
     extra: toml::Table,
