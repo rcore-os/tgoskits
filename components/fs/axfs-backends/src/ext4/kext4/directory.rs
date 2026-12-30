@@ -253,6 +253,26 @@ impl Inode {
             .await
     }
 
+    async fn move_entry(
+        &self,
+        op: Operation,
+        source: &CanonicalSlot<'_>,
+        target: &CanonicalSlot<'_>,
+    ) -> VfsResult<Output> {
+        // Rename changes ctime on the moved inode. Drain any earlier
+        // logical write before either name can change. Exchange also
+        // changes the moved peer without unlinking it.
+        if let Some(entry) = source.entry() {
+            self.fs().retain(entry.inode() as u32).flush_times().await?;
+        }
+        if matches!(op, Operation::RenameWithFlags { exchange: true, .. })
+            && let Some(entry) = target.entry()
+        {
+            self.fs().retain(entry.inode() as u32).flush_times().await?;
+        }
+        self.mutate(op, target).await
+    }
+
     fn renamed(
         &self,
         source: &CanonicalSlot<'_>,
@@ -418,7 +438,7 @@ impl NamespaceDirMutOps for Inode {
             .access()
             .check_domain(self.fs().domain())
             .and_then(|()| self.rename_operation(source, target, options))
-            .and_then(|op| wait(self.mutate(op, target)));
+            .and_then(|op| wait(self.move_entry(op, source, target)));
         self.renamed(source, options, target, result)
     }
 
@@ -430,7 +450,7 @@ impl NamespaceDirMutOps for Inode {
     ) -> NamespaceFuture<'a, RenameEffect> {
         Box::pin(async move {
             let result = match self.rename_operation(source, target, options) {
-                Ok(op) => self.mutate(op, target).await,
+                Ok(op) => self.move_entry(op, source, target).await,
                 Err(error) => Err(error),
             };
             self.renamed(source, options, target, result)

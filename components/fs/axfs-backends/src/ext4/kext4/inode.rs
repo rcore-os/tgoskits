@@ -100,6 +100,10 @@ impl RegularFileOps for Inode {
         let len = buf.len().min(MAX_TRANSFER);
         wait(self.identity.read(&mut buf[..len], offset))
     }
+    fn buffered_times(&self) -> Option<&axfs_ng_vfs::BufferedFileTimes> {
+        Some(&self.identity.times)
+    }
+
     fn begin_writeback(&self) -> Option<Box<dyn axfs_ng_vfs::FileWriteback + '_>> {
         Some(Box::new(super::engine::Writeback::new(
             self.identity.clone(),

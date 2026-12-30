@@ -1420,6 +1420,7 @@ impl CacheIo {
         } else {
             (None, None, 0)
         };
+        let stamp = self.write_time();
         let _io = self.shared.io_lock.lock();
         self.shared.ensure_writeback_owner_active()?;
         if self
@@ -1431,6 +1432,9 @@ impl CacheIo {
         }
         let mut guard = self.shared.page_cache.lock();
         guard.get_mut(&pn).ok_or(VfsError::BadState)?.mark_dirty();
+        if let Some(stamp) = stamp {
+            stamp.publish();
+        }
         drop(guard);
         if let Some(token) = reservation.as_mut() {
             token.publish_through(end);

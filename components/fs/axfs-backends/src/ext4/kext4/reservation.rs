@@ -120,6 +120,9 @@ async fn prepare(
                     bytes: offset..stop,
                     mode,
                 };
+                let previous = (mode == ReserveMode::GrowFromEof)
+                    .then(|| inode.times.pending())
+                    .flatten();
                 let Output::Reserved(grant) = inode.fs.engine.run_owned(&op, &publishing).await?
                 else {
                     return Err(VfsError::Io);
@@ -127,6 +130,11 @@ async fn prepare(
                 let mapped_end = grant.mapped().end;
                 token.allocations.extend(grant).map_err(vfs_error)?;
                 if mode == ReserveMode::GrowFromEof {
+                    // Growth publishes size and the new logical write time
+                    // together, superseding an older buffered overwrite.
+                    if let Some(previous) = previous {
+                        inode.times.persisted(previous);
+                    }
                     if target == GrowthTarget::PreparedPages {
                         // The cache owns an infallible publication record.
                         // A detached ticket transfers ownership in this poll.

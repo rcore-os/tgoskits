@@ -36,6 +36,21 @@ fn leaf_entry(
 }
 
 #[test]
+fn buffered_times_do_not_lose_redirty_within_one_clock_tick() {
+    let times = axfs_ng_vfs::BufferedFileTimes::default();
+    let now = FileTime::from_secs(7);
+    times.modified(now);
+    let first = times.pending().unwrap();
+    times.modified(now);
+    times.persisted(first);
+    let second = times.pending().unwrap();
+    assert_eq!(second.time(), now);
+    assert_ne!(second, first);
+    times.persisted(second);
+    assert_eq!(times.pending(), None);
+}
+
+#[test]
 fn axfs_ng_vfs_path_rules_hold() {
     use axfs_ng_vfs::path::{Component, Path, PathBuf};
 

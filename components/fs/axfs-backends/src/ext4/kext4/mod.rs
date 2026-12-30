@@ -255,6 +255,7 @@ impl Ext4Filesystem {
             ino,
             lock: InodeLock::new(),
             snapshots: engine::Snapshots::new(),
+            times: Default::default(),
             size_hint: AtomicU64::new(0),
             writes: lifecycle::Lifecycle::new(),
             reservations: lifecycle::Lifecycle::new(),
@@ -423,6 +424,7 @@ struct Identity {
     ino: u32,
     lock: InodeLock,
     snapshots: engine::Snapshots,
+    times: axfs_ng_vfs::BufferedFileTimes,
     // Chooses a lookup only. Every physical address and size change must
     // still be validated by the engine under the inode layout admission.
     size_hint: AtomicU64,

@@ -178,6 +178,15 @@ pub trait RegularFileOps: NodeOps {
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 
+    /// Opt into inode-wide timestamps. The cache records a successful
+    /// dirty publication here. The provider projects this value in stat,
+    /// orders it before later metadata changes and persists it during
+    /// writeback. Direct writes must already update the inode themselves.
+    /// All names of the same inode must return the same state.
+    fn buffered_times(&self) -> Option<&crate::BufferedFileTimes> {
+        None
+    }
+
     /// Whether dirty publication requires backing admission, including
     /// shared writable mapping faults.
     fn needs_cached_write_reservation(&self) -> bool {

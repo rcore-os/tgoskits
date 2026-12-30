@@ -140,6 +140,7 @@ impl CacheIo {
         } else {
             None
         };
+        let mut stamp = self.write_time();
         let mut written = 0;
         while written < buf.len() {
             let at = offset + written as u64;
@@ -147,7 +148,9 @@ impl CacheIo {
             let start = (at % PAGE_SIZE as u64) as usize;
             let count = (PAGE_SIZE - start).min(buf.len() - written);
             let bytes = &buf[written..written + count];
-            let result = self.overwrite_page_async(pn, start, bytes).await;
+            let result = self
+                .overwrite_page_async(pn, start, bytes, stamp.take())
+                .await;
             let pressure = match result {
                 Ok(pressure) => pressure,
                 Err(_) if written > 0 => break,
@@ -170,10 +173,11 @@ impl CacheIo {
         pn: u32,
         start: usize,
         bytes: &[u8],
+        stamp: Option<super::write::WriteTime<'_>>,
     ) -> VfsResult<super::writeback::Pressure> {
         if bytes.len() == PAGE_SIZE {
             let _update = self.shared.update_async().await;
-            return self.write_page(pn, start, bytes, false);
+            return self.write_page(pn, start, bytes, false, stamp);
         }
         loop {
             self.fill_async(pn, 1).await?;
@@ -185,6 +189,9 @@ impl CacheIo {
             page.data()[start..start + bytes.len()].copy_from_slice(bytes);
             if !self.in_memory() {
                 page.mark_dirty();
+                if let Some(stamp) = stamp {
+                    stamp.publish();
+                }
             }
             drop(page);
             return Ok(super::writeback::Pressure::snapshot(&cache));

@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 #[cfg(test)]
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use ax_io::{SeekFrom, prelude::*};
 use axfs_ng_vfs::{
@@ -31,9 +31,16 @@ pub struct File {
     inner: FileBackend,
     flags: AtomicU8,
     position: Option<Mutex<u64>>,
-    access_flags: AtomicU8,
+    accounting: TimeAccounting,
     // Field drop order keeps the lease through backend/owner destruction.
     mount_lease: Option<PinnedLocation>,
+}
+
+// Legacy providers defer both timestamps. Inode-owned providers already
+// account for writes and only need a fence for an outstanding read.
+enum TimeAccounting {
+    OnClose(AtomicU8),
+    Inode(AtomicU64),
 }
 
 /// A scoped cursor holding this open file description's position mutex.
@@ -81,6 +88,7 @@ impl File {
     pub fn bind_opened_io(mut self, io: Arc<dyn OpenedFileIo>) -> Self {
         self.position =
             (!io.flags().contains(NodeFlags::STREAM)).then(|| Mutex::new_initialized(0));
+        self.accounting = TimeAccounting::OnClose(AtomicU8::new(0));
         self.inner = FileBackend::Opened {
             location: self.location().clone(),
             io,
@@ -104,13 +112,18 @@ impl File {
         } else {
             Some(Mutex::new_initialized(0))
         };
+        let accounting = if inner.buffered_times().is_some() {
+            TimeAccounting::Inode(AtomicU64::new(0))
+        } else {
+            TimeAccounting::OnClose(AtomicU8::new(0))
+        };
         Self {
             write_access: None,
             mount_lease: None,
             inner,
             flags: AtomicU8::new(flags.bits()),
             position,
-            access_flags: AtomicU8::new(0),
+            accounting,
         }
     }
 
@@ -331,8 +344,21 @@ impl File {
 
     /// Reads at an explicit offset with the access accounting of [Self::read].
     pub fn read_for_io(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        self.access_flags.fetch_or(1, Ordering::AcqRel);
-        self.read_at(dst, offset)
+        match &self.accounting {
+            TimeAccounting::OnClose(flags) => {
+                flags.fetch_or(1, Ordering::AcqRel);
+                self.read_at(dst, offset)
+            }
+            TimeAccounting::Inode(read) => {
+                let times = self.inner.buffered_times().ok_or(VfsError::BadState)?;
+                let epoch = times.access_epoch();
+                let count = self.read_at(dst, offset)?;
+                if count != 0 && read.load(Ordering::Relaxed) != epoch {
+                    read.fetch_max(epoch, Ordering::Relaxed);
+                }
+                Ok(count)
+            }
+        }
     }
 
     /// Reads data from the current position, advancing the cursor.
@@ -350,7 +376,9 @@ impl File {
     }
 
     fn check_write(&self) -> ax_io::Result<()> {
-        self.access_flags.fetch_or(3, Ordering::AcqRel);
+        if let TimeAccounting::OnClose(flags) = &self.accounting {
+            flags.fetch_or(3, Ordering::AcqRel);
+        }
         // O_RDONLY|O_APPEND must not grant write access.
         self.access(FileFlags::WRITE)
             .map_err(vfs_error_to_io_error)?;
@@ -453,13 +481,30 @@ fn drop_wall_time() -> axfs_ng_vfs::FileTime {
 
 impl Drop for File {
     fn drop(&mut self) {
-        let flags = self.access_flags.load(Ordering::Acquire);
+        let (flags, read_epoch) = match &self.accounting {
+            TimeAccounting::OnClose(flags) => (flags.load(Ordering::Acquire), None),
+            TimeAccounting::Inode(read) => {
+                let epoch = read.load(Ordering::Relaxed);
+                (u8::from(epoch != 0), Some(epoch))
+            }
+        };
         if needs_metadata_update_on_drop(self.inner.location(), flags) {
             #[cfg(test)]
             DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             let read = flags & 1 != 0;
             let written = flags & 2 != 0;
             let result = self.inner.location().with_metadata_transaction(|tx| {
+                // An explicit atime set through another name wins over
+                // reads issued before that update. Check under the same
+                // inode transaction as the deferred atime publication.
+                if let Some(epoch) = read_epoch
+                    && self
+                        .inner
+                        .buffered_times()
+                        .is_none_or(|times| times.access_epoch() != epoch)
+                {
+                    return Ok(());
+                }
                 // Sample once inside the inode transaction so commit order matches
                 // timestamp order. Pure reads update only `atime`; writes update
                 // both `mtime` and `ctime` with the same sample.
@@ -512,7 +557,9 @@ impl File {
                 .checked_add(count as u64)
                 .ok_or(VfsError::ValueOverflow)?;
         }
-        self.account_async(false).await;
+        if count != 0 || matches!(self.accounting, TimeAccounting::OnClose(_)) {
+            self.account_async(false).await;
+        }
         Ok(count)
     }
 
@@ -541,7 +588,9 @@ impl File {
         {
             *position.lock() = end;
         }
-        self.account_async(true).await;
+        if matches!(self.accounting, TimeAccounting::OnClose(_)) {
+            self.account_async(true).await;
+        }
         Ok(count)
     }
 

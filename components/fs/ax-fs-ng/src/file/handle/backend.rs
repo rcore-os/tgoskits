@@ -156,6 +156,13 @@ impl FileBackend {
         }
     }
 
+    pub(super) fn buffered_times(&self) -> Option<&axfs_ng_vfs::BufferedFileTimes> {
+        if matches!(self, Self::Opened { .. }) {
+            return None;
+        }
+        self.regular_operations().ok()?.buffered_times()
+    }
+
     /// Returns the backend-visible file length.
     pub fn len(&self) -> VfsResult<u64> {
         match self {

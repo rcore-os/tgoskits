@@ -61,6 +61,8 @@ pub(super) struct Engine {
 #[derive(Clone, Copy, Default)]
 struct RequestContext<'a> {
     unlink: Option<&'a Identity>,
+    access_update: Option<&'a Identity>,
+    writeback: bool,
     hold: Option<&'a IoHold>,
 }
 
@@ -120,6 +122,9 @@ impl Engine {
         peer: Option<Arc<Identity>>,
         affected: Option<Arc<Identity>>,
     ) -> VfsResult<Output> {
+        if let Some(inode) = &affected {
+            inode.flush_times().await?;
+        }
         let mount = self.admit()?;
         let register = |dir: Arc<Identity>| -> VfsResult<_> {
             let admission = dir.writes.enter()?;
@@ -145,10 +150,15 @@ impl Engine {
         identity: Arc<Identity>,
         data_only: bool,
     ) -> VfsResult<Output> {
+        if matches!(op, Operation::Sync) {
+            identity.flush_times().await?;
+        }
         let mount = self.admit()?;
         let file = if matches!(
             op,
             Operation::Truncate { .. }
+                | Operation::SetAttr { .. }
+                | Operation::SetXattr { .. }
                 | Operation::Write { .. }
                 | Operation::Append { .. }
                 | Operation::PunchHole { .. }
@@ -199,7 +209,19 @@ impl Engine {
                 } else {
                     None
                 };
-                let _file = file;
+                let mut access_update = None;
+                if let Some((identity, _)) = &file
+                    && !matches!(op, Some(Operation::Sync))
+                {
+                    // A subsequent chmod, explicit timestamp or layout
+                    // edit must see all earlier logical writes.
+                    if let Some(stamp) = identity.times.pending() {
+                        identity.publish_modified(stamp, &publishing).await?;
+                    }
+                    if matches!(op, Some(Operation::SetAttr { atime: Some(_), .. })) {
+                        access_update = Some(identity.as_ref());
+                    }
+                }
                 let unlink = namespace
                     .as_ref()
                     .and_then(|change| change.affected.as_ref())
@@ -210,6 +232,7 @@ impl Engine {
                         &publishing,
                         RequestContext {
                             unlink,
+                            access_update,
                             ..Default::default()
                         },
                     )
@@ -311,7 +334,14 @@ impl Engine {
         let mut continuing = false;
         loop {
             let result = match self.prepare(op.as_mut(), continuing) {
-                Ok(request) => self.drive(request, publishing, context).await,
+                Ok(request) => {
+                    let request = if context.writeback {
+                        request.preserve_inode_times()
+                    } else {
+                        request
+                    };
+                    self.drive(request, publishing, context).await
+                }
                 Err(error) => Err(error),
             };
             match result {
@@ -429,6 +459,9 @@ impl Engine {
                         identity.mark_removed();
                     }
                     let output = outcome.result?;
+                    if let Some(identity) = context.access_update {
+                        identity.times.access_updated();
+                    }
                     if let Some(target) = outcome.required_commit {
                         // The grant is gone and a publishing ticket owns this
                         // work even when the waiting task has been cancelled.

@@ -6,7 +6,7 @@ use std::{fs::File, os::unix::fs::FileExt, path::PathBuf, process::Command};
 use atomic_waker::AtomicWaker;
 use ax_block::{BlockError, BlockResult};
 use ax_fs_ng::{FsContext, file::OpenOptions};
-use axfs_ng_vfs::{AllowAllPolicy, Mountpoint, NodePermission};
+use axfs_ng_vfs::{AllowAllPolicy, FileTime, MetadataUpdate, Mountpoint, NodePermission};
 
 use super::*;
 
@@ -61,6 +61,7 @@ fn journaled_mount_open_unlink_and_reopen() {
             assert!(Arc::ptr_eq(&before, &resumed));
             assert_eq!(resumed.entries[first].0.name, b"..");
             image.check_mapped_writeback(&fs, &context).await?;
+            check_buffered_times(&context).await?;
             let (after, _) = parent.identity.directory_page(0).await?;
             let contains_runs = |entries: &[(::kext4::DirEntry, u64)]| {
                 entries.iter().any(|(entry, _)| entry.name == b"runs")
@@ -116,6 +117,9 @@ fn journaled_mount_open_unlink_and_reopen() {
         drop(fs);
         assert!(!image.1.released.wait_timeout(Duration::from_secs(10)));
         let (fs, context) = image.mount();
+        let clock = context.resolve("/work/clock").unwrap().metadata().unwrap();
+        assert_eq!((clock.atime, clock.mtime, clock.ctime), explicit_times());
+        assert_eq!(context.read("/work/clock").unwrap(), b"yesterday");
         assert_eq!(context.read("/work/value").unwrap(), b"new");
         assert!(matches!(
             context.resolve("/work/kept"),
@@ -135,6 +139,53 @@ fn journaled_mount_open_unlink_and_reopen() {
                 .success()
         );
     });
+}
+
+// A later explicit timestamp wins over both physical writeback and the
+// close of an older descriptor. All aliases must observe the logical write.
+async fn check_buffered_times(context: &FsContext) -> VfsResult<()> {
+    context.write_async("/work/clock", b"tomorrow!").await?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open_async(context, "/work/clock")
+        .await?
+        .into_file()?;
+    let location = file.location();
+    context
+        .link_async(location, "/work/watch", &AllowAllPolicy)
+        .await?;
+    let alias = context.resolve_async("/work/watch").await?;
+    file.sync_async(false).await?;
+    let (atime, mtime, ctime) = explicit_times();
+    let update = MetadataUpdate {
+        atime: Some(atime),
+        mtime: Some(mtime),
+        ctime: Some(ctime),
+        ..Default::default()
+    };
+    alias.update_metadata_async(update.clone()).await?;
+    assert_eq!(file.write_at_async(b"", 0).await?, 0);
+    assert_eq!(alias.metadata()?.mtime, mtime);
+    assert_eq!(file.write_at_async(b"yest", 0).await?, 4);
+    assert_ne!(alias.metadata()?.mtime, mtime);
+    assert_eq!(file.write(b"yesterday".as_slice()).unwrap(), 9);
+    let mut input = [0; 1];
+    assert_eq!(file.read_for_io(&mut input[..], 0)?, 1);
+    alias.update_metadata_async(update).await?;
+    file.sync_async(false).await?;
+    drop(file);
+    let actual = alias.metadata()?;
+    assert_eq!((actual.atime, actual.mtime, actual.ctime), explicit_times());
+    Ok(())
+}
+
+fn explicit_times() -> (FileTime, FileTime, FileTime) {
+    (
+        FileTime::new(51, 101).unwrap(),
+        FileTime::new(52, 102).unwrap(),
+        FileTime::new(53, 103).unwrap(),
+    )
 }
 
 // Returning a token must fence the next use of its range, including when

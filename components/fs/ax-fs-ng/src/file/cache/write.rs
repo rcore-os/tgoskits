@@ -4,7 +4,7 @@
 use alloc::{boxed::Box, vec::Vec};
 
 use ax_io::{IoBuf, IoBufExt, Read};
-use axfs_ng_vfs::{CachedWriteGrowth, VfsError, VfsResult};
+use axfs_ng_vfs::{BufferedFileTimes, CachedWriteGrowth, FileTime, VfsError, VfsResult};
 
 use super::{CacheIo, OwnedPage, PAGE_SIZE, PageCache, writeback::Pressure};
 
@@ -147,6 +147,7 @@ impl CacheIo {
         } else {
             None
         };
+        let mut stamp = self.write_time();
         let mut update = self.shared.lock_for_update();
         let mut done = 0;
         while done < data.len() {
@@ -154,11 +155,12 @@ impl CacheIo {
             let pn = (at / PAGE_SIZE as u64) as u32;
             let from = (at % PAGE_SIZE as u64) as usize;
             let count = (PAGE_SIZE - from).min(data.len() - done);
-            let pressure = match self.write_page(pn, from, &data[done..done + count], true) {
-                Ok(pressure) => pressure,
-                Err(_) if done > 0 => break,
-                Err(error) => return Err(error),
-            };
+            let pressure =
+                match self.write_page(pn, from, &data[done..done + count], true, stamp.take()) {
+                    Ok(pressure) => pressure,
+                    Err(_) if done > 0 => break,
+                    Err(error) => return Err(error),
+                };
             if let Some(token) = backing.as_mut() {
                 token.publish_through(((u64::from(pn) + 1) * PAGE_SIZE as u64).min(stop));
             }
@@ -171,12 +173,21 @@ impl CacheIo {
         Ok(())
     }
 
+    // The provider and clock may call into another subsystem. Obtain the
+    // concrete timestamp state before locking a page or the cache index.
+    pub(super) fn write_time(&self) -> Option<WriteTime<'_>> {
+        let times = self.file.buffered_times()?;
+        let at = FileTime::from_duration_saturating(crate::os::wall_time());
+        Some(WriteTime { times, at })
+    }
+
     pub(super) fn write_page(
         &self,
         pn: u32,
         start: usize,
         bytes: &[u8],
         read_backing: bool,
+        stamp: Option<WriteTime<'_>>,
     ) -> VfsResult<Pressure> {
         let whole: Option<&[u8; PAGE_SIZE]> = bytes.try_into().ok();
         let prepare = || match whole {
@@ -189,6 +200,9 @@ impl CacheIo {
             }
             if !self.in_memory() {
                 page.mark_dirty();
+                if let Some(stamp) = stamp {
+                    stamp.publish();
+                }
             }
         })?;
         Ok(pressure)
@@ -220,6 +234,19 @@ impl CacheIo {
         } else {
             None
         }
+    }
+}
+
+// One logical overwrite may dirty many pages. The first successful page
+// publishes the time even if a later page faults or the caller cancels.
+pub(super) struct WriteTime<'a> {
+    times: &'a BufferedFileTimes,
+    at: FileTime,
+}
+
+impl WriteTime<'_> {
+    pub(super) fn publish(self) {
+        self.times.modified(self.at);
     }
 }
 

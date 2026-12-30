@@ -85,10 +85,10 @@ impl Identity {
         let sampled = {
             // Never take a version shard or a journal lock under this lock.
             let cache = self.snapshots.stat.lock_irqsave();
-            cache
-                .as_ref()
-                .filter(|saved| saved.observed.is_current())
-                .map(|saved| saved.value.clone())
+            cache.as_ref().and_then(|saved| {
+                let value = self.with_pending_time(saved.value.clone());
+                saved.observed.is_current().then_some(value)
+            })
         };
         engine.check_live()?;
         if sampled.is_some() {
@@ -108,8 +108,12 @@ impl Identity {
             return Ok(None);
         };
         let value = self.metadata_view(inode)?;
-        self.remember_stat(&value, observed);
-        Ok(Some(value))
+        let result = self.with_pending_time(value.clone());
+        if !observed.is_current() {
+            return Ok(None);
+        }
+        self.remember_stat(value, observed);
+        Ok(Some(result))
     }
 
     async fn load_stat(&self) -> VfsResult<Metadata> {
@@ -123,15 +127,23 @@ impl Identity {
         };
         let value = self.metadata_view(value)?;
         self.size_hint.store(value.size, Ordering::Relaxed);
-        self.remember_stat(&value, observed);
-        Ok(value)
+        let result = self.with_pending_time(value.clone());
+        self.remember_stat(value, observed);
+        Ok(result)
     }
 
-    fn remember_stat(&self, value: &Metadata, observed: Observations) {
-        let snapshot = Verified {
-            value: value.clone(),
-            observed,
-        };
+    // Cache only the authenticated record. Pending writes are newer than
+    // that record and must not survive in a snapshot after publication.
+    fn with_pending_time(&self, mut value: Metadata) -> Metadata {
+        if let Some(pending) = self.times.pending() {
+            value.mtime = pending.time();
+            value.ctime = pending.time();
+        }
+        value
+    }
+
+    fn remember_stat(&self, value: Metadata, observed: Observations) {
+        let snapshot = Verified { value, observed };
         let old = self.snapshots.stat.lock_irqsave().replace(snapshot);
         drop(old);
     }

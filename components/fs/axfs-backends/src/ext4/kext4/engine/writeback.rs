@@ -15,7 +15,6 @@ use super::{
 
 pub(in super::super) struct Writeback {
     file: Arc<Identity>,
-    started: bool,
 }
 
 impl FileWriteback for Writeback {
@@ -30,10 +29,7 @@ impl FileWriteback for Writeback {
 
 impl Writeback {
     pub(in super::super) fn new(file: Arc<Identity>) -> Self {
-        Self {
-            file,
-            started: false,
-        }
+        Self { file }
     }
 
     async fn submit(&mut self, offset: u64, data: Vec<u8>) -> VfsResult<()> {
@@ -45,10 +41,10 @@ impl Writeback {
             .checked_add(data.len() as u64)
             .ok_or(VfsError::ValueOverflow)?;
         let plan = self.plan(offset, data.len()).await?;
+        let pending = file.times.pending();
         if matches!(&plan, WritebackPlan::Transfer(t) if t.is_overwrite()) {
             layout.allow_cached_overwrite();
         }
-        let first = !self.started;
         // A single ticket owns all device chunks and the final metadata
         // transition. Cancellation cannot recycle submitted blocks early.
         Ticket::new(&engine.cleanup, move |publishing| {
@@ -80,21 +76,18 @@ impl Writeback {
                         );
                         result?;
                         if let Some(op) = completed.map_err(vfs_error)? {
-                            if engine.run_update(op, &publishing).await? != Output::Written(len) {
-                                return Err(VfsError::Io);
-                            }
-                        } else if first {
-                            engine.touch_write(&file, &publishing).await?;
+                            engine.write_exact(op, &publishing, len).await?;
                         }
                     }
+                }
+                if let Some(stamp) = pending {
+                    file.publish_modified(stamp, &publishing).await?;
                 }
                 file.size_hint.fetch_max(end, Ordering::Relaxed);
                 Ok(())
             })
         })
-        .await?;
-        self.started = true;
-        Ok(())
+        .await
     }
 
     async fn plan(&self, offset: u64, len: usize) -> VfsResult<WritebackPlan> {
@@ -117,35 +110,51 @@ impl Writeback {
     }
 }
 
-impl Engine {
-    async fn touch_write(
-        self: &Arc<Self>,
-        file: &Identity,
-        publishing: &AtomicBool,
-    ) -> VfsResult<()> {
-        let now = ax_block::os::time::wall_time();
-        let op = Operation::Touch {
-            ino: file.ino,
-            access: false,
-            at: (
-                i64::try_from(now.as_secs()).map_err(|_| VfsError::ValueOverflow)?,
-                now.subsec_nanos(),
-            ),
+impl Identity {
+    // Namespace changes and sync may have no data writeback of their own.
+    // Keep the identity and its exclusive ticket through detached publication.
+    pub(in super::super) async fn flush_times(self: &Arc<Self>) -> VfsResult<()> {
+        if self.times.pending().is_none() {
+            return Ok(());
+        }
+        let engine = &self.fs.engine;
+        let mount = engine.admit()?;
+        let admission = self.writes.exclusive().await?;
+        let Some(stamp) = self.times.pending() else {
+            return Ok(());
         };
-        let (Output::Done, _) = self
-            .run_request(
-                Some((&op).into()),
-                publishing,
-                super::RequestContext::default(),
-            )
-            .await
-            .map_err(vfs_error)?
-        else {
-            return Err(VfsError::Io);
-        };
-        Ok(())
+        let file = self.clone();
+        Ticket::new(&engine.cleanup, move |publishing| {
+            Box::pin(async move {
+                let _holds = (mount, admission);
+                file.publish_modified(stamp, &publishing).await
+            })
+        })
+        .await
     }
 
+    // The caller excludes a newer metadata publication, including at
+    // cancellation. Cached redirtying may still publish a later sample.
+    pub(super) async fn publish_modified(
+        &self,
+        pending: axfs_ng_vfs::PendingWriteTime,
+        publishing: &AtomicBool,
+    ) -> VfsResult<()> {
+        let time = pending.time();
+        let op = Operation::Touch {
+            ino: self.ino,
+            access: false,
+            at: (time.sec(), time.nsec()),
+        };
+        if self.fs.engine.run_owned(&op, publishing).await? != Output::Done {
+            return Err(VfsError::Io);
+        }
+        self.times.persisted(pending);
+        Ok(())
+    }
+}
+
+impl Engine {
     async fn write_transaction(
         self: &Arc<Self>,
         ino: u32,
@@ -156,7 +165,11 @@ impl Engine {
         if data.len() <= MAX_TRANSFER {
             let len = data.len();
             return self
-                .write_exact(Operation::Write { ino, offset, data }, publishing, len)
+                .write_exact(
+                    Operation::Write { ino, offset, data }.into(),
+                    publishing,
+                    len,
+                )
                 .await;
         }
         for bytes in data.chunks(MAX_TRANSFER) {
@@ -165,7 +178,7 @@ impl Engine {
                 offset,
                 data: bytes.to_vec(),
             };
-            self.write_exact(op, publishing, bytes.len()).await?;
+            self.write_exact(op.into(), publishing, bytes.len()).await?;
             offset += bytes.len() as u64;
         }
         Ok(())
@@ -173,11 +186,23 @@ impl Engine {
 
     async fn write_exact(
         self: &Arc<Self>,
-        op: Operation,
+        op: ::kext4::Submission<'_>,
         publishing: &AtomicBool,
         len: usize,
     ) -> VfsResult<()> {
-        let out = self.run_owned(&op, publishing).await?;
+        // A worker may write an old page after utimensat. Data and extent
+        // conversion must never manufacture a new logical modification.
+        let (out, _) = self
+            .run_request(
+                Some(op),
+                publishing,
+                super::RequestContext {
+                    writeback: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(vfs_error)?;
         if out == Output::Written(len) {
             Ok(())
         } else {
