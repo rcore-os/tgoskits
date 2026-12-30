@@ -1,0 +1,82 @@
+# 共享 DMA：内存、设备视图和一次访问
+
+一块内存可以同时有 CPU 映射和多个设备地址。**地址已登记不表示硬件可以访问，任务返回也不表示硬件已经停止。** 以 [RK3588 NPU](rk3588-npu-iommu.md) 和 JPEG 为消费者，目标是让编制命令的代码只处理设备地址、方向和硬件协议，不决定如何刷缓存、分配物理页或更新页表。
+
+## 入口与边界
+
+```text
+文件句柄 → 已授权的对象 → SharedBuffer（原始页、CPU 属性、唯一访问门）
+                       ├─ mmap / CPU 字节副本
+                       ├─ 设备 A 的 DeviceDma → DmaMapping A → 作业访问 A
+                       └─ 设备 B 的 DeviceDma → DmaMapping B → 作业访问 B
+```
+
+| 状态 | 唯一责任人 | 不能由它推断的事实 |
+| --- | --- | --- |
+| 已初始化的页、可访问字节、所有 CPU 别名的内存属性 | `ax-mm` 的 `SharedBuffer`；导出者另保留配额、VMA、PRIME 引用 | 它不是设备地址，也不证明硬件已停止 |
+| 窗口、掩码、一致性、域、绑定身份 | 探测产生的 `DeviceDma`；克隆继承身份，独立绑定不能互换 | 两个 Direct、相同域号或相同地址都不能证明同一设备 |
+| 地址段和翻译的存活 | 持久 `DmaMapping` 保留后备和后端；转换记录由 `IommuDma` 唯一持有 | 注册时取得地址不是授权 DMA |
+| 读写冲突、代际与在途保持 | 设备会话中的 `DmaAccessPool` 与同一后备共享的 `DmaMemoryAccess` | 不能锁住不经门控的用户映射 |
+| 描述符限制、发布顺序、完成或停机证据 | 对应控制器和设备适配层 | 不能凭超时、fd 关闭、提交复位或析构证明停止 |
+| 权限、对象查找、配额、等待 fence、用户协议 | Starry 文件和导出者 | 句柄不是可解引用的地址，单个设备域也不隔离进程 |
+
+### 方案选择
+
+基线 `7457bdc145` 的 NPU 在导入时另传 `GemMapper`，Starry 选择低地址并在每次提交为每个对象新建池。仅把这些操作挪到辅助函数，仍可混用地址或绕过访问门。单次 `StreamingMap` 也不合适：命令里已经填好了地址，重映射或反弹复制会改变语义。沿用 `dma-api` 已有的持久映射、登记和访问池，不增加全局登记表。自有分配、单次借用和长期共享保持不同接口；显示扫描必须保持访问直至替换或停机，不能按单条命令的完成回收。
+
+## 绑定与发布
+
+1. 平台探测一次解析硬件路由。Direct 没有可验证的窗口就拒绝；设备树要求转换时不能静默降级。按真实窗口和偏移复用 `DirectPagePlan` 规划新页，不能用“低于 4 GiB”替代。转换设备的物理页编码上限与设备地址掩码分别检查。新分配初始化整段可达页，包括尾部；导入已有页不改写内容或属性。
+2. 后备所有者在固定页的同时保留导出者。绑定入口接收长度、真实页段和保活引用，不允许普通调用者用任意物理地址、自填 IOVA 和不相关的对象拼装安全映射。Direct 根据窗口转换每段；转换后端保留页和 IOVA，按方向安装允许的读写权限。通用接口允许分段；NPU 只接受完整的 32 位单段设备视图。缺失能力、超界、对齐、段长、段数、周期边界或逻辑长度不匹配都在发布前拒绝。
+3. 同一设备上同一存活后备、同一范围和权限只登记一次。约束只能收紧，使用窄视图时重新校验，不仅比较设备身份。不同设备分别映射，共用后备门。登记引用不能形成从导出者经映射回到自身的强引用环。重复导入复用或明确返回忙，失败回滚尚未交付的引用。地址是否与物理地址数值相等只作受控试验证据，不参与模式选择。
+4. `registration_segments` 只供本身不能触发访存的登记使用。准备作业先合并重复后备和方向、校验容量，再获取租约。无法证明两个视图等价时拒绝合并。任一准备失败仅撤销本次未发布的访问。第一条可能触发访存的写入前，设备会话已经接管全部访问。原始命令没有可信完整的资源列表，NPU 必须保守覆盖设备上所有仍可达的登记，不能只保留当前文件或命令页。
+5. 观察到与本批次匹配的全部完成或可证明的硬件停机并排空在途 DMA 后，归还访问。最后一个映射引用释放才撤销地址；所有 IOTLB 失效确认后才能复用 IOVA 和页。地址登记、访问批次和硬件提交须使用不同类型，不向驱动返回可伪造完成的布尔开关。
+
+```text
+准备（可取消） → 发布前移交设备会话 → 在途 → 已确认停止 → 归还
+                                    │           ↑
+                                    └─ 超时保留 ─┘
+                                       └─ 无法确认：隔离，禁止新访问
+```
+
+## CPU 交接与故障
+
+方向从设备看。设备可读前清理 CPU 写入，设备可写前保护脏数据，确认写完再失效；纯设备读结束不能失效。独占访问按 epoch 交接；存在用户映射的共享后备在非一致设备重复读前可能仍须清理。缓存操作不是 MMIO 屏障、互斥锁或 fence。CPU 与设备不得在同一缓存行并发写。
+
+`MEM_SYNC` 把对象内偏移与请求偏移受检相加，零长度取剩余；双向先发布 CPU 写入再取回设备写入。`DMA_BUF_IOCTL_SYNC` 的 START/END 从 CPU 看，按方向和 fence 协议处理完整后备，不要求先挂到 NPU。两者共用受检区间与后备缓存原语，不创建或结束设备作业。AArch64 失效时只在非对齐边缘清理并失效，中间完整行只失效；禁止触及别的对象。处理器指令由平台选择；无需操作与没有能力操作不同。写回内存加非一致设备要求真实维护能力，不能以屏障替代。
+
+单页失败须未发布；一般多页操作逐页记账并同步回滚前缀。只有能证明整段发布原子性的实现才可批量安装。回滚或失效失败保留地址、页和导出者，禁止复用，不用普通 `Drop` 抹掉错误。设备超时后即使文件消失仍由设备保留并处理迟到完成；若无法确认则终止接纳、记录隔离，直至安全停机或重启。保留失败阶段、忙、约束、方向、代际、内存与 IOVA 耗尽的区别；到用户边界再转 errno，不输出原始内核地址。
+
+文件操作串行取得强引用，不持句柄表锁调用设备；设备会话、映射记录、硬件域只单向调用。等待 fence、复制用户内存、运行外部析构或慢速分配不在不可睡眠的锁内执行。解绑先停止接纳，不能以重建池绕过旧代际。中断不分配页或释放后备。
+
+## 迁移和兼容性
+
+| 基线入口 | 替代与可观察边界 |
+| --- | --- |
+| `GemImport<M>`、`GemMapped`、`GemMapper` 及手工传段 | 内存所有者的统一 attach；设备后端负责绑定，CPU mmap 永远使用原页 |
+| `get_phys_addr_and_size`、整型 `obj_addr` 转指针 | `DmaAddr` 仅在设备编码处转整数；`obj_addr` 是不重叠的逻辑区间，按当前文件解析，既不是内核地址也不是用户指针 |
+| 双重句柄表和 `Any` 回转 | 每次打开独立的强类型对象表；dup/fork 共享，PRIME 重叠导入复用；配额跟随后备而非 fd |
+| `CpuSyncPhase::Start/End`、`end: bool` | 明确发布 CPU 写入、取得设备写入；受检范围共用整段与局部逻辑 |
+| 每个对象一个装箱守卫 | 有界设备池和只能移动的作业批次；提交不重映射 |
+
+按能力层、后端、消费者、验证的顺序迁移工作区 Rust 调用方，不保留旧入口。保留 RKNN/DRM 结构和权限，合法对象内偏移仍有效，令牌耗尽不回绕。不能兼容依赖内核指针的程序；如原版 RKNN 依赖这种行为，暂停迁移并重审，不能退回直接解引用。不改变其他设备路由，不提供热切换或异步提交。
+
+### 证明与回退
+
+- 同样的公共入口覆盖非恒等直连、转换、高物理页、窄约束和错误身份，验证回滚后状态及隔离。以受控交错覆盖重复导入、迟到完成和最后关闭。
+- 在 AArch64 QEMU 的 `iommu-dma` 用共享页实际传输并验证解绑后故障，保留 NVMe 及原自有映射。普通 Orange Pi 5 Plus 用相同内核、两份仅提供者状态不同的 DTB，各跑 `native-hardware-smoke,rknpu-resources`，确认三图、地址、配额、共享、局部同步和退出。比较相同工作量的绑定次数、池创建、存活峰值、回收后基线与耗时分布；启动耗时不能代替推理耗时。
+- 运行 `cargo fmt`、定向 `cargo xtask clippy` 和提交后的 `cargo xtask test --since 7457bdc145`。必须独立审查 unsafe、设备停止和地址失效。回退前先停机，整体使用 `7457bdc145` 配套代码和 DTB，不能混用两代在途状态。
+
+### 依据
+
+Linux v6.12 的 [DMA API](https://github.com/torvalds/linux/blob/v6.12/Documentation/core-api/dma-api.rst)、[dma-buf](https://github.com/torvalds/linux/blob/v6.12/drivers/dma-buf/dma-buf.c#L1112) 和 [arm64 缓存边界](https://github.com/torvalds/linux/blob/v6.12/arch/arm64/mm/cache.S#L136-L164) 分别说明设备映射、导入者与 CPU 交接、局部行操作。Rockchip [GEM](https://github.com/rockchip-linux/kernel/blob/77168c8d5ab82399f65a80e9f807b50ba37cf483/drivers/rknpu/rknpu_gem.c#L876) 和 [job](https://github.com/rockchip-linux/kernel/blob/77168c8d5ab82399f65a80e9f807b50ba37cf483/drivers/rknpu/rknpu_job.c#L346) 是私有 ABI 参照。对象令牌、配额与原始命令权限是本项目约束。
+
+## 跨包接口约定
+
+下面以 Rust 签名简记边界，省略命名空间、文档和错误转换。底层的 `unsafe` 只能在能证明固定页、访问独占或硬件停止的地方调用。
+
+- `dma-api` 的 `SharedPages` 用 `unsafe fn new(runs: Box<[DmaPhysRun]>, len: NonZeroUsize, memory_type: CpuMemoryType, owner: Arc<dyn Send + Sync>) -> Result<Self, DmaAccessError>` 构造；`DmaPhysRun { start: DmaPhysAddr, len: NonZeroUsize }` 表示已固定物理段，`runs()`、`len()`、`memory_type()` 可读。所有页（含末页可达尾部）归这一保活对象所有。只通过 `DeviceDma::bind_shared(&self, pages: SharedPages, direction: DmaDirection) -> Result<SharedBinding, DmaAccessError>` 建立地址；`SharedBinding::segments()` 借用结果，绑定本身保留释放义务。
+- 直连走已有验证窗口；转换由共享后端实现 `DmaOp::map_shared(self: Arc<Self>, pages: SharedPages, direction: DmaDirection, constraints: DmaConstraints) -> Result<SharedBinding, DmaAccessError>`。后端以 `unsafe SharedBinding::new(segments: Box<[DmaSegment]>, owner: Box<dyn Send + Sync>) -> Self` 交付绑定，owner 是持有页的撤销令牌；必须把 `SharedPages` 留在可隔离的记录中。`DeviceDma` 再校验段约束和精确覆盖。用 `DmaOp::shared_phys_limit(&self) -> Option<u64>` 表达转换后端可接受的物理地址**含尾**上限，由 `DeviceDma` 同名方法查询；没有证据不选任意地址。
+- `ax-mm` 保留 `SharedBuffer::attach_with_owner`，新增 `SharedBuffer::allocate_for_device(dma: &DeviceDma, size: NonZeroUsize, memory_type: CpuMemoryType) -> MmResult<Self>`。`ax_mm::CpuSync` 的 `PublishCpuWrites`、`AcquireDeviceWrites` 区分观察点；`SharedBuffer::sync_range(&self, action: CpuSync, range: dma_api::ByteRange) -> Result<(), DmaAccessError>` 获取访问门。`ByteRange::new(offset: usize, len: usize, limit: usize) -> Result<Self, DmaAccessError>` 与 `offset()`、`len()` 表示受检字节区间，实际操作时也校验后备长度。空区间不触碰缓存。
+- `DmaAccessPool::prepare_batch(&mut self, requests: &[(&DmaMapping, DmaDirection)]) -> Result<PreparedBatch<'_>, DmaAccessError>`。`PreparedBatch::segments(index)` 按输入下标借用 `Result<&[DmaSegment], DmaAccessError>`；`publish(self) -> PublishedBatch` 只移动记录，未发布的准备对象析构回滚。`unsafe DmaAccessPool::retire_batch_after_stop(&mut self, batch: PublishedBatch) -> Result<(), DmaAccessError>` 逐项归还。已发布批次不能克隆，丢失时池仍保持访问，异常不得丢失隔离记录。
+- `ax_driver::rknpu` 提供 `dma() -> Result<DeviceDma, Error>` 与 `register_mapping(mapping: DmaMapping) -> Result<Arc<RegisteredBuffer>, Error>`。登记表按后备访问门和设备约束复用，返回对象的 `dma_addr() -> DmaAddr` 与 `len() -> usize` 只读。相同后备的重复映射应在绑定前复用；Starry 的后备只弱引用对应登记，活跃句柄持有强引用，映射保活不反向拥有登记。保留 `submit_rawio`、`action`、`normalize_core_mask` 和 ABI 类型；`Error` 的新增错误在用户边界按类别转换。

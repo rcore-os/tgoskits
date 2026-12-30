@@ -1,5 +1,7 @@
 # 运行测试
 
+共享缓冲区和用户 ABI 的责任划分见[共享 DMA 设计](../../../docs/design/shared-dma.md)。硬件核心不分配 GEM、不选择 IOMMU 路由。
+
 安装 `ostool`
 
 ```bash

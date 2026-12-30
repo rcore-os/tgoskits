@@ -1,5 +1,7 @@
 # DMA API
 
+For the in-tree shared-page providers, see the [mapping and access contract](../../../docs/design/shared-dma.md).
+
 `dma-api` provides typed DMA ownership primitives for drivers. The public
 surface separates three different concepts that should not be mixed:
 
