@@ -4,11 +4,7 @@ use alloc::{
     format,
     vec::Vec,
 };
-use core::{
-    alloc::Layout,
-    ptr::NonNull,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{alloc::Layout, ptr::NonNull};
 
 use arm_gic_driver::v3::{Affinity, GITS_TRANSLATER_OFFSET, Its, ItsCommand, ItsTableType};
 use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
@@ -23,6 +19,7 @@ use someboot::DCacheOp;
 pub(super) use crate::lpi_domain::LPI_INTID_BASE;
 use crate::{
     common::ioremap,
+    irq::route::{DynamicRoutes, RouteOwner},
     lpi_domain::{LPI_ID_BITS, LPI_LIMIT, LpiDomain},
 };
 
@@ -31,13 +28,12 @@ struct LpiTables {
     _pending: AlignedMemory,
 }
 
-// somehal registers one physical GIC. These tables must outlive every ITS,
-// including failures after GICR_PROPBASER or GICR_PENDBASER is programmed.
+// The redistributors retain references to these shared tables across ITS probes.
 static GIC_LPIS: RawSpinLock<LpiDomain<LpiTables>> = RawSpinLock::new(LpiDomain::new());
 
 fn gic_lpis() -> RawSpinLockUnpinnedGuard<'static, LpiDomain<LpiTables>> {
-    // SAFETY: only pre-kernel setup and serialized MSI management use this
-    // lock. IRQ delivery uses the route table and never acquires it.
+    // SAFETY: initialization and MSI management serialize access; IRQ delivery
+    // uses the route table without acquiring this lock.
     unsafe { GIC_LPIS.lock_raw() }
 }
 
@@ -50,16 +46,10 @@ const COMMAND_QUEUE_ENTRIES: usize = 256;
 const MIN_DEVICE_EVENTS: u32 = 32;
 const MAX_DEVICE_ID_BITS: u8 = 16;
 const DEFAULT_COLLECTION_ID: u16 = 0;
-const INVALID_DEVICE_ID: u64 = u64::MAX;
 
-static LPI_OWNER: RawSpinLock<BTreeMap<u32, DeviceId>> = RawSpinLock::new(BTreeMap::new());
-static PRIMARY_ITS: AtomicU64 = AtomicU64::new(INVALID_DEVICE_ID);
-
-fn lpi_owners() -> RawSpinLockUnpinnedGuard<'static, BTreeMap<u32, DeviceId>> {
-    // SAFETY: ITS management preserves the legacy raw-lock contract and is
-    // serialized against same-CPU re-entry by the interrupt-controller path.
-    unsafe { LPI_OWNER.lock_raw() }
-}
+// One GIC owns the LPI space. Never use another ITS as a fallback for
+// a missing allocation. The physical route itself names the owning leaf.
+pub(super) static LPI_ROUTES: ax_lazyinit::OnceLock<DynamicRoutes> = ax_lazyinit::OnceLock::new();
 
 module_driver!(
     name: "GICv3 ITS",
@@ -106,7 +96,9 @@ fn probe_its(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         .ok_or_else(|| OnProbeError::other("GICv3 redistributor base is not available for ITS"))?;
     let provider_id = dev.descriptor.device_id();
     let provider = GicItsProvider::new(provider_id, its, mmio, gicr_phys_base)?;
-    PRIMARY_ITS.store(u64::from(provider_id), Ordering::Release);
+    let routes = DynamicRoutes::for_provider(provider.gic_domain, provider.msix_domain)
+        .map_err(|err| OnProbeError::other(format!("failed to publish LPI routes: {err:?}")))?;
+    LPI_ROUTES.call_once(|| routes);
     dev.register(Msi::new(MsiProviderId(u64::from(provider_id)), provider));
     Ok(())
 }
@@ -114,60 +106,89 @@ fn probe_its(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 fn with_gic<R>(
     f: impl FnOnce(&mut arm_gic_driver::v3::Gic) -> Result<R, OnProbeError>,
 ) -> Result<R, OnProbeError> {
-    let gic = rdrive::get_one::<rdif_intc::Intc>()
-        .ok_or_else(|| OnProbeError::other("GICv3 interrupt controller is not registered"))?;
-    let mut gic = gic
-        .lock()
-        .map_err(|_| OnProbeError::other("failed to lock GICv3 interrupt controller"))?;
-    let gic = gic
-        .typed_mut::<arm_gic_driver::v3::Gic>()
-        .ok_or_else(|| OnProbeError::other("primary interrupt controller is not GICv3"))?;
-    f(gic)
+    super::with_primary_gic(f)
+        .map_err(|error| OnProbeError::other(format!("GICv3 controller unavailable: {error:?}")))?
 }
 
-pub(super) fn set_lpi_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
-    let owner = lpi_owners()
-        .get(&irq.hwirq.0)
-        .copied()
-        .or_else(|| match PRIMARY_ITS.load(Ordering::Acquire) {
-            INVALID_DEVICE_ID => None,
-            raw => Some(DeviceId::from(raw)),
-        })
-        .ok_or(IrqError::Unsupported)?;
+fn with_lpi<T>(
+    irq: IrqId,
+    operation: impl FnOnce(&mut GicItsProvider) -> Result<T, IrqError>,
+) -> Result<T, IrqError> {
+    let routes = LPI_ROUTES.get().ok_or(IrqError::Unsupported)?;
+    let route = routes.resolve(irq).ok_or(IrqError::Busy)?;
+    if route.id == irq {
+        return Err(IrqError::InvalidIrq);
+    }
+    let owner = crate::irq::domain_by_id(route.id.domain)
+        .ok_or(IrqError::InvalidIrq)?
+        .owner;
     let msi = rdrive::get::<Msi>(owner).map_err(|_| IrqError::Unsupported)?;
     let mut msi = msi.try_lock().map_err(|_| IrqError::Busy)?;
     let provider = msi
         .typed_mut::<GicItsProvider>()
         .ok_or(IrqError::Unsupported)?;
-    provider.set_lpi_enabled_by_intid(irq.hwirq.0, enabled)
+    if provider.gic_domain != irq.domain
+        || provider
+            .lpis
+            .get(&irq.hwirq.0)
+            .is_none_or(|entry| entry.leaf_irq != route.id)
+    {
+        return Err(IrqError::InvalidIrq);
+    }
+    operation(provider)
+}
+
+pub(super) fn validate_lpi(irq: IrqId) -> Result<(), IrqError> {
+    with_lpi(irq, |_| Ok(()))
+}
+
+pub(super) fn set_lpi_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
+    with_lpi(irq, |provider| {
+        provider.set_lpi_enabled_by_intid(irq.hwirq.0, enabled)
+    })
+}
+
+pub(super) fn lpi_targets(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
+    with_lpi(irq, |provider| {
+        // Each published collection was matched to a real Redistributor.
+        crate::irq::CpuMask::try_from_cpus(
+            (0..provider.collection_targets.len()).map(crate::irq::CpuId),
+        )
+    })
+}
+
+pub(super) fn lpi_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+    with_lpi(irq, |provider| {
+        let route = provider
+            .lpis
+            .get(&irq.hwirq.0)
+            .ok_or(IrqError::InvalidIrq)?;
+        if route.moving_to.is_some() {
+            return Err(IrqError::Controller);
+        }
+        Ok(crate::irq::IrqLineState {
+            affinity: crate::irq::IrqAffinity::Fixed(crate::irq::CpuId(usize::from(
+                route.collection,
+            ))),
+            enabled: route.enabled,
+        })
+    })
 }
 
 pub(super) fn set_lpi_affinity(
     irq: IrqId,
     affinity: crate::irq::IrqAffinity,
 ) -> Result<(), IrqError> {
-    let owner = lpi_owners()
-        .get(&irq.hwirq.0)
-        .copied()
-        .or_else(|| match PRIMARY_ITS.load(Ordering::Acquire) {
-            INVALID_DEVICE_ID => None,
-            raw => Some(DeviceId::from(raw)),
-        })
-        .ok_or(IrqError::Unsupported)?;
-    let msi = rdrive::get::<Msi>(owner).map_err(|_| IrqError::Unsupported)?;
-    let mut msi = msi.try_lock().map_err(|_| IrqError::Busy)?;
-    let provider = msi
-        .typed_mut::<GicItsProvider>()
-        .ok_or(IrqError::Unsupported)?;
-    let collection = match affinity {
-        crate::irq::IrqAffinity::Any => DEFAULT_COLLECTION_ID,
-        crate::irq::IrqAffinity::Fixed { cpu_id } => provider.collection_id_for_cpu(cpu_id)?,
-    };
-    provider.move_lpi_to_collection(irq.hwirq.0, collection)
+    with_lpi(irq, |provider| {
+        let collection = match affinity {
+            crate::irq::IrqAffinity::Any => DEFAULT_COLLECTION_ID,
+            crate::irq::IrqAffinity::Fixed(cpu) => provider.collection_id_for_cpu(cpu.0)?,
+        };
+        provider.move_lpi_to_collection(irq.hwirq.0, collection)
+    })
 }
 
 struct GicItsProvider {
-    owner: DeviceId,
     its: Its,
     _mmio: mmio_api::MmioRaw,
     command_queue: CommandQueue,
@@ -188,24 +209,22 @@ impl GicItsProvider {
         mmio: mmio_api::MmioRaw,
         gicr_phys_base: u64,
     ) -> Result<Self, OnProbeError> {
-        let gic_domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::AArch64Gic)
-            .ok_or_else(|| OnProbeError::other("AArch64 GIC IRQ domain is not registered"))?;
-        let msi_domain = crate::irq::alloc_child_irq_domain(
+        let gic_domain = super::published_domain()
+            .ok_or_else(|| OnProbeError::other("AArch64 GIC IRQ domain is not published"))?;
+        let msi_domain = crate::irq::register_child(
             owner,
             gic_domain,
             crate::irq::IrqDomainKind::MsiParent,
+            None,
         )
         .map_err(|err| {
             OnProbeError::other(format!("failed to allocate ITS MSI IRQ domain: {err:?}"))
         })?;
-        let msix_domain = crate::irq::alloc_child_irq_domain(
-            owner,
-            msi_domain,
-            crate::irq::IrqDomainKind::PciMsix,
-        )
-        .map_err(|err| {
-            OnProbeError::other(format!("failed to allocate PCI MSI-X IRQ domain: {err:?}"))
-        })?;
+        let msix_domain =
+            crate::irq::register_child(owner, msi_domain, crate::irq::IrqDomainKind::PciMsix, None)
+                .map_err(|err| {
+                    OnProbeError::other(format!("failed to allocate PCI MSI-X IRQ domain: {err:?}"))
+                })?;
         let use_physical_collection_target = its.uses_physical_collection_target();
         let collection_targets = with_gic(|gic| {
             if !gic.supports_lpis() {
@@ -275,8 +294,11 @@ impl GicItsProvider {
         })?;
 
         its.disable();
-        let command_queue = CommandQueue::new(COMMAND_QUEUE_ENTRIES)
+        let mut command_queue = CommandQueue::new(COMMAND_QUEUE_ENTRIES)
             .ok_or_else(|| OnProbeError::other("failed to allocate ITS command queue"))?;
+        // Publishing CBASER gives the ITS a persistent reference. No failure
+        // path below proves that the controller has stopped using the queue.
+        command_queue.mem.retain_for_hardware();
         its.init_command_queue(command_queue.phys(), command_queue.bytes());
 
         program_baser_table(&its, ItsTableType::Device, MAX_DEVICE_ID_BITS)?;
@@ -285,7 +307,6 @@ impl GicItsProvider {
         its.enable();
 
         let mut provider = Self {
-            owner,
             its,
             _mmio: mmio,
             command_queue,
@@ -324,8 +345,11 @@ impl GicItsProvider {
         }
         let event_capacity = required_events.max(MIN_DEVICE_EVENTS).next_power_of_two();
         let itt_bytes = self.itt_entry_size * event_capacity as usize;
-        let itt = AlignedMemory::new(itt_bytes, 256).ok_or(IrqError::NoMemory)?;
+        let mut itt = AlignedMemory::new(itt_bytes, 256).ok_or(IrqError::NoMemory)?;
         itt.clean();
+        // MAPD can be consumed even if completion or its subsequent SYNC
+        // times out. Preserve the table unless retirement is proven.
+        itt.retain_for_hardware();
         self.send_command(ItsCommand::mapd(device.0, itt.phys(), event_capacity, true))?;
         self.send_command(ItsCommand::sync(self.default_collection_target()?))?;
         self.devices.insert(
@@ -347,21 +371,40 @@ impl GicItsProvider {
         let route = *self.lpis.get(&intid).ok_or(IrqError::InvalidIrq)?;
         self.set_property_enabled(intid, enabled)?;
         self.send_command(ItsCommand::inv(route.device.0, route.event.0))?;
-        self.send_command(ItsCommand::sync(self.collection_target(route.collection)?))
-    }
-
-    fn move_lpi_to_collection(&mut self, intid: u32, collection: u16) -> Result<(), IrqError> {
-        let target = self.collection_target(collection)?;
-        let route = *self.lpis.get(&intid).ok_or(IrqError::InvalidIrq)?;
-        if route.collection == collection {
-            return Ok(());
-        }
-        self.send_command(ItsCommand::movi(route.device.0, route.event.0, collection))?;
-        self.send_command(ItsCommand::sync(target))?;
+        self.send_command(ItsCommand::sync(self.collection_target(route.collection)?))?;
         self.lpis
             .get_mut(&intid)
             .ok_or(IrqError::InvalidIrq)?
-            .collection = collection;
+            .enabled = enabled;
+        Ok(())
+    }
+
+    fn move_lpi_to_collection(&mut self, intid: u32, collection: u16) -> Result<(), IrqError> {
+        let route = *self.lpis.get(&intid).ok_or(IrqError::InvalidIrq)?;
+        if route.collection == collection && route.moving_to.is_none() {
+            return Ok(());
+        }
+        // MOVI can reach hardware even if completion times out. Retain both
+        // possible destinations until a move (including rollback) has retired
+        // at the previous Redistributor and its possible successor.
+        let pending = route.moving_to.unwrap_or(collection);
+        if collection != route.collection && collection != pending {
+            return Err(IrqError::Busy);
+        }
+        let previous = self.collection_target(route.collection)?;
+        let other = self.collection_target(pending)?;
+        self.lpis
+            .get_mut(&intid)
+            .ok_or(IrqError::InvalidIrq)?
+            .moving_to = Some(pending);
+        self.send_command(ItsCommand::movi(route.device.0, route.event.0, collection))?;
+        self.send_command(ItsCommand::sync(previous))?;
+        if other != previous {
+            self.send_command(ItsCommand::sync(other))?;
+        }
+        let committed = self.lpis.get_mut(&intid).ok_or(IrqError::InvalidIrq)?;
+        committed.collection = collection;
+        committed.moving_to = None;
         Ok(())
     }
 
@@ -406,7 +449,48 @@ impl rdif_msi::DriverGeneric for GicItsProvider {
     }
 }
 
+impl RouteOwner for GicItsProvider {
+    fn validate_route(&self, physical: IrqId, logical: IrqId) -> Result<(), IrqError> {
+        let intid = physical.hwirq.0;
+        if physical.domain != self.gic_domain
+            || logical.domain != self.msix_domain
+            || !(LPI_INTID_BASE..LPI_COUNT as u32).contains(&intid)
+            || !self.lpis.contains_key(&intid)
+            || !self.lpis.values().any(|entry| entry.leaf_irq == logical)
+        {
+            return Err(IrqError::InvalidIrq);
+        }
+        Ok(())
+    }
+}
+
+impl GicItsProvider {
+    fn validate_vector(&self, vector: &MsiVector) -> Result<(), IrqError> {
+        let entry = self
+            .lpis
+            .get(&vector.parent_irq.hwirq.0)
+            .ok_or(IrqError::InvalidIrq)?;
+        if vector.parent_irq.domain != self.gic_domain
+            || entry.leaf_irq != vector.irq
+            || entry.event != vector.event
+        {
+            return Err(IrqError::InvalidIrq);
+        }
+        Ok(())
+    }
+
+    fn release_vector(&mut self, vector: &MsiVector) -> Result<(), IrqError> {
+        self.unbind_irq_route(vector.parent_irq, vector.irq)?;
+        self.lpis.remove(&vector.parent_irq.hwirq.0);
+        Ok(())
+    }
+}
+
 impl Interface for GicItsProvider {
+    fn quiesce_vector(&mut self, vector: &MsiVector) -> Result<bool, IrqError> {
+        self.close_irq_route(vector.parent_irq, vector.irq)
+    }
+
     fn allocate_vectors(&mut self, request: &MsiRequest) -> Result<Vec<MsiVector>, IrqError> {
         let count = request.vector_count;
         if count == 0 {
@@ -425,46 +509,61 @@ impl Interface for GicItsProvider {
 
         let first = gic_lpis().reserve(count).ok_or(IrqError::NoMemory)?;
         let mut vectors = Vec::with_capacity(usize::from(count));
-        for index in 0..count {
-            let state = self
-                .devices
-                .get_mut(&device.0)
-                .ok_or(IrqError::InvalidIrq)?;
-            let event = MsiEventId(state.next_event);
-            state.next_event += 1;
-            let lpi = first + u32::from(index);
-            self.set_property_enabled(lpi, false)?;
-            self.send_command(ItsCommand::mapti(
-                device.0,
-                event.0,
-                lpi,
-                DEFAULT_COLLECTION_ID,
-            ))?;
-            let parent_irq = IrqId::new(self.gic_domain, HwIrq(lpi));
-            let leaf_irq = IrqId::new(self.msix_domain, HwIrq(lpi - LPI_INTID_BASE));
-            crate::irq::map_irq_route(parent_irq, leaf_irq)?;
-            self.lpis.insert(
-                lpi,
-                LpiRoute {
-                    device,
+        let result = (|| {
+            for index in 0..count {
+                let state = self
+                    .devices
+                    .get_mut(&device.0)
+                    .ok_or(IrqError::InvalidIrq)?;
+                let event = MsiEventId(state.next_event);
+                state.next_event += 1;
+                let lpi = first + u32::from(index);
+                self.set_property_enabled(lpi, false)?;
+                self.send_command(ItsCommand::mapti(
+                    device.0,
+                    event.0,
+                    lpi,
+                    DEFAULT_COLLECTION_ID,
+                ))?;
+                let parent_irq = IrqId::new(self.gic_domain, HwIrq(lpi));
+                let leaf_irq = IrqId::new(self.msix_domain, HwIrq(lpi - LPI_INTID_BASE));
+                self.lpis.insert(
+                    lpi,
+                    LpiRoute {
+                        device,
+                        event,
+                        leaf_irq,
+                        collection: DEFAULT_COLLECTION_ID,
+                        moving_to: None,
+                        enabled: false,
+                    },
+                );
+                if let Err(error) = self.bind_irq_route(parent_irq, leaf_irq) {
+                    self.lpis.remove(&lpi);
+                    return Err(error);
+                }
+                vectors.push(MsiVector::with_parent(
+                    MsiVectorIndex(index),
                     event,
                     leaf_irq,
-                    collection: DEFAULT_COLLECTION_ID,
-                },
-            );
-            lpi_owners().insert(lpi, self.owner);
-            vectors.push(MsiVector::with_parent(
-                MsiVectorIndex(index),
-                event,
-                leaf_irq,
-                parent_irq,
-            ));
+                    parent_irq,
+                ));
+            }
+            self.send_command(ItsCommand::sync(self.default_collection_target()?))
+        })();
+        if let Err(error) = result {
+            // All LPIs are still disabled. Do not recycle an event or LPI
+            // whose MAPTI may already have reached hardware.
+            for vector in vectors.iter().rev() {
+                self.release_vector(vector)?;
+            }
+            return Err(error);
         }
-        self.send_command(ItsCommand::sync(self.default_collection_target()?))?;
         Ok(vectors)
     }
 
     fn compose_message(&self, vector: &MsiVector) -> Result<MsiMessage, IrqError> {
+        self.validate_vector(vector)?;
         Ok(MsiMessage::new(
             self.its.translater_address(),
             vector.event.0,
@@ -472,6 +571,7 @@ impl Interface for GicItsProvider {
     }
 
     fn set_vector_enabled(&mut self, vector: &MsiVector, enabled: bool) -> Result<(), IrqError> {
+        self.validate_vector(vector)?;
         self.set_lpi_enabled_by_intid(vector.parent_irq.hwirq.0, enabled)
     }
 
@@ -484,20 +584,16 @@ impl Interface for GicItsProvider {
             irq_framework::IrqAffinity::Any => DEFAULT_COLLECTION_ID,
             irq_framework::IrqAffinity::Fixed(cpu_id) => self.collection_id_for_cpu(cpu_id.0)?,
         };
+        self.validate_vector(vector)?;
         self.move_lpi_to_collection(vector.parent_irq.hwirq.0, collection)
     }
 
     fn free_vectors(&mut self, allocation: MsiAllocation) -> Result<(), IrqError> {
         for vector in allocation.vectors() {
-            let intid = vector.parent_irq.hwirq.0;
-            let route = *self.lpis.get(&intid).ok_or(IrqError::InvalidIrq)?;
-            if route.leaf_irq != vector.irq {
-                return Err(IrqError::InvalidIrq);
-            }
-            self.set_lpi_enabled_by_intid(intid, false)?;
-            crate::irq::unmap_irq_route(vector.parent_irq, vector.irq)?;
-            self.lpis.remove(&intid);
-            lpi_owners().remove(&intid);
+            self.set_vector_enabled(vector, false)?;
+        }
+        for vector in allocation.vectors() {
+            self.release_vector(vector)?;
         }
         Ok(())
     }
@@ -515,6 +611,8 @@ struct LpiRoute {
     event: MsiEventId,
     leaf_irq: IrqId,
     collection: u16,
+    moving_to: Option<u16>,
+    enabled: bool,
 }
 
 struct CommandQueue {
@@ -586,6 +684,7 @@ struct AlignedMemory {
     ptr: NonNull<u8>,
     len: usize,
     layout: Layout,
+    retained_for_hardware: bool,
 }
 
 unsafe impl Send for AlignedMemory {}
@@ -595,7 +694,18 @@ impl AlignedMemory {
         let len = len.max(1);
         let layout = Layout::from_size_align(len, align).ok()?;
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
-        Some(Self { ptr, len, layout })
+        Some(Self {
+            ptr,
+            len,
+            layout,
+            retained_for_hardware: false,
+        })
+    }
+
+    /// Retain storage when hardware may still reference it after an error.
+    /// ITS teardown currently has no proven quiescence and retirement path.
+    fn retain_for_hardware(&mut self) {
+        self.retained_for_hardware = true;
     }
 
     fn ptr(&self) -> NonNull<u8> {
@@ -633,7 +743,9 @@ impl AlignedMemory {
 
 impl Drop for AlignedMemory {
     fn drop(&mut self) {
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        if !self.retained_for_hardware {
+            unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        }
     }
 }
 

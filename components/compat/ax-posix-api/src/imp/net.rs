@@ -11,7 +11,7 @@ use ax_net_runtime::{
     SocketAddrEx, SocketOps, TcpSocket, UdpSocket, blocking,
     options::{Configurable, GetSocketOption, SetSocketOption},
 };
-use axpoll::{IoEvents, Pollable};
+use axpoll::IoEvents;
 
 use super::fd_ops::FileLike;
 use crate::{PosixError, PosixResult, ctypes, utils::char_ptr_to_str};
@@ -31,13 +31,12 @@ impl Socket {
             .map_err(|_| PosixError::EINVAL)
     }
 
-    fn readiness(&self) -> (IoEvents, u64) {
-        let version = match &self.0 {
-            Endpoint::Tcp(socket) => socket.readiness_version(),
-            Endpoint::Udp(socket) => socket.readiness_version(),
+    fn readiness(&self) -> (PollState, IoEvents) {
+        match &self.0 {
+            Endpoint::Tcp(socket) => socket.poll_state(),
+            Endpoint::Udp(socket) => socket.poll_state(),
             _ => unreachable!("only IP stream and datagram sockets are installed here"),
-        };
-        (self.0.poll(), version)
+        }
     }
 
     fn require_ipv6(&self) -> PosixResult {
@@ -79,14 +78,13 @@ impl FileLike for Socket {
     }
 
     fn poll(&self) -> PosixResult<PollState> {
-        let (events, version) = self.readiness();
-        Ok(poll_state(events, version))
+        Ok(self.readiness().0)
     }
 
     #[cfg(feature = "poll")]
     fn poll_revents(&self, requested: i16) -> PosixResult<i16> {
-        let (events, version) = self.readiness();
-        let mut flags = super::fd_ops::poll_revents(poll_state(events, version), requested);
+        let (state, events) = self.readiness();
+        let mut flags = super::fd_ops::poll_revents(state, requested);
         // Linux reports these unconditionally. In particular a failed connect
         // may be writable, and std only checks SO_ERROR on POLLERR or POLLHUP.
         if events.contains(IoEvents::ERR) {
@@ -117,24 +115,6 @@ impl From<SocketAddrV4> for ctypes::sockaddr_in {
             sin_zero: [0; 8],
             ..Default::default()
         }
-    }
-}
-
-fn poll_state(events: IoEvents, readiness_version: u64) -> PollState {
-    PollState {
-        readable: events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP),
-        writable: events.contains(IoEvents::OUT),
-        read_readiness_version: readiness_version,
-        write_readiness_version: readiness_version,
-    }
-}
-
-impl From<ctypes::sockaddr_in> for SocketAddrV4 {
-    fn from(addr: ctypes::sockaddr_in) -> SocketAddrV4 {
-        SocketAddrV4::new(
-            Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()),
-            u16::from_be(addr.sin_port),
-        )
     }
 }
 
@@ -1007,18 +987,4 @@ pub unsafe fn sys_setsockopt(
             Err(PosixError::ENOPROTOOPT)
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn socket_poll_state_preserves_readiness_generation() {
-        let state = poll_state(IoEvents::IN, 7);
-
-        assert!(state.readable);
-        assert_eq!(state.read_readiness_version, 7);
-        assert_eq!(state.write_readiness_version, 7);
-    }
 }

@@ -183,6 +183,8 @@ pub(super) struct PollGroupState {
     pub(super) rx_checksum: Option<bool>,
     pub(super) tx_features: Option<rd_net::TxChecksumCapabilities>,
     pub(super) state: AtomicU8,
+    #[cfg(feature = "irq-test")]
+    pub(super) probe: super::irq_probe::Observation,
     startup_absent: AtomicBool,
     protocol_owner: AtomicUsize,
     notify: Arc<QueueNotification>,
@@ -201,6 +203,8 @@ impl PollGroupState {
     ) -> Self {
         Self {
             state: AtomicU8::new(STATE_DISABLED),
+            #[cfg(feature = "irq-test")]
+            probe: Default::default(),
             startup_absent: AtomicBool::new(false),
             protocol_owner: AtomicUsize::new(0),
             identity,
@@ -254,7 +258,10 @@ impl PollGroupState {
         }
     }
 
-    pub(super) fn schedule_irq(&self) {
+    pub(super) fn schedule_irq(&self, snapshot: Option<rd_net::NetIrqSnapshot>) {
+        if snapshot.is_none() {
+            self.stats.probe_deferred.fetch_add(1, Ordering::Relaxed);
+        }
         let cpu = ax_percpu::this_cpu_id();
         self.stats.irq.fetch_add(1, Ordering::Relaxed);
         self.stats.last_irq_cpu.store(cpu, Ordering::Release);
@@ -273,6 +280,10 @@ impl PollGroupState {
             // state machine still needs the IRQ notification to advance.
             self.notify.notify();
         } else if self.publish_schedule() {
+            #[cfg(feature = "irq-test")]
+            if snapshot.is_some_and(|work| work.contains(rd_net::NetIrqSnapshot::RX)) {
+                self.probe.scheduled_rx();
+            }
             self.notify.notify();
         }
     }
@@ -364,6 +375,8 @@ impl PollGroupState {
                     .last_poll_cpu
                     .store(current_cpu, Ordering::Release);
                 self.stats.poll_batches.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "irq-test")]
+                self.probe.claimed();
                 return true;
             }
         }

@@ -9,8 +9,8 @@ use core::{
 use ax_net_runtime::{
     RecvFlags, RecvOptions, SocketOps, VsockEventWorker,
     vsock::{
-        VsockAddr, VsockConnId, VsockEvent, VsockStreamTransport, axtest_connection_pending,
-        axtest_listen, axtest_unlisten,
+        VsockAddr, VsockConnId, VsockEvent, VsockSocket, axtest_connection_pending, axtest_listen,
+        axtest_unlisten,
     },
 };
 use ax_runtime::thread::builder;
@@ -63,7 +63,7 @@ fn connection_request_publishes_without_reentering_the_manager_lock() {
                     VsockEventWorker::with_device_for_test(credit.clone(), payload.clone());
                 worker.handle_event_for_test(VsockEvent::ConnectionRequest(conn_id));
                 assert!(axtest_connection_pending(TEST_LISTEN_PORT));
-                let stream = VsockStreamTransport::accept_for_test(TEST_LISTEN_PORT).unwrap();
+                let stream = VsockSocket::accept_for_test(TEST_LISTEN_PORT).unwrap();
                 assert!(stream.poll().contains(IoEvents::OUT));
 
                 credit.store(0, Ordering::Release);

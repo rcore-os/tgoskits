@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -32,8 +32,35 @@ struct RuntimeFixtures {
     host_udp_echo: Option<EchoConfig>,
 }
 
+/// The guest registers a nonce by echoing its eight network-order bytes.
+/// Use the same socket and NAT peer for the subsequent unsolicited datagram.
+#[derive(Clone)]
+pub(crate) struct UdpReply {
+    socket: Arc<UdpSocket>,
+    registration: Arc<Mutex<Option<(u64, SocketAddr)>>>,
+}
+
+impl UdpReply {
+    pub(crate) fn send(&self, nonce: u64, prefix: &str) -> anyhow::Result<()> {
+        let (_, peer) = self
+            .registration
+            .lock()
+            .unwrap()
+            .take_if(|(registered, _)| *registered == nonce)
+            .context("no UDP echo peer registered for this marker")?;
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.extend_from_slice(&nonce.to_be_bytes());
+        ensure!(
+            self.socket.send_to(&bytes, peer)? == bytes.len(),
+            "partial UDP trigger"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) struct HostUdpEchoGuard {
     address: SocketAddr,
+    pub(crate) reply: UdpReply,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<anyhow::Result<()>>>,
 }
@@ -64,13 +91,19 @@ impl HostUdpEchoGuard {
         socket.set_write_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let reply = UdpReply {
+            socket: Arc::new(socket),
+            registration: Arc::default(),
+        };
+        let receiver = reply.clone();
         let worker = thread::Builder::new()
             .name("host-udp-echo".into())
-            .spawn(move || echo_datagrams(socket, &worker_stop))
+            .spawn(move || echo_datagrams(receiver, &worker_stop))
             .context("failed to spawn host UDP echo worker")?;
         println!("  host udp echo: {address}");
         Ok(Self {
             address,
+            reply,
             stop,
             worker: Some(worker),
         })
@@ -92,11 +125,17 @@ impl HostUdpEchoGuard {
     }
 }
 
-fn echo_datagrams(socket: UdpSocket, stop: &AtomicBool) -> anyhow::Result<()> {
+fn echo_datagrams(reply: UdpReply, stop: &AtomicBool) -> anyhow::Result<()> {
+    let socket = &reply.socket;
     let mut buffer = [0; 65536];
     while !stop.load(Ordering::Acquire) {
         match socket.recv_from(&mut buffer) {
             Ok((len, peer)) => {
+                if let Ok(bytes) = buffer[..len].try_into() {
+                    // Publish before echoing so the guest can immediately arm
+                    // its next receive without racing peer registration.
+                    *reply.registration.lock().unwrap() = Some((u64::from_be_bytes(bytes), peer));
+                }
                 let sent = socket
                     .send_to(&buffer[..len], peer)
                     .context("failed to echo UDP datagram")?;
@@ -173,6 +212,17 @@ mod tests {
             assert_eq!(peer, address);
             assert_eq!(&received[..len], payload);
         }
+        let nonce = 17u64.to_be_bytes();
+        client.send_to(&nonce, address).unwrap();
+        let mut received = [0; 64];
+        let (len, _) = client.recv_from(&mut received).unwrap();
+        assert_eq!(&received[..len], nonce);
+        assert!(fixture.reply.send(18, "next").is_err());
+        fixture.reply.send(17, "next").unwrap();
+        let (len, peer) = client.recv_from(&mut received).unwrap();
+        assert_eq!(peer, address);
+        assert_eq!(&received[..len], [b"next".as_slice(), &nonce].concat());
+        assert!(fixture.reply.send(17, "next").is_err());
         fixture.finish().unwrap();
         let rebound = UdpSocket::bind(address).unwrap();
         drop(rebound);

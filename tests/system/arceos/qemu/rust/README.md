@@ -2,6 +2,12 @@
 
 `arceos-test-suit` 通过真正的 Rust `std` 运行普通功能测试，覆盖标准库到 libc、POSIX 适配层和 ArceOS 的调用链。本目录持有 QEMU 配置及 `suite.toml`，统一登记启动顺序和批次成员的身份、分类、入口与架构。共享测试包位于 [`common/rust`](../../common/rust)：`build.rs` 生成目标函数表，`src/runner.rs` 负责逐项执行、恢复运行器的调度状态和汇总结果，`src/main.rs` 只调用执行器。
 
+RISC-V 的 `dual-plic` 批次共用一次四核双控制器启动。`plic0-uart-rx` 在第一个控制器上依次验证首次注册、同域迁移和不可达目标被拒后的串口接收。每次都要收到指定字节，并在目标 CPU 上看到新的串口中断。如果 READY 输出占用了寄存器，工作线程必须在处理该中断的重试时从硬件读出同一个字节。`virtio-plic-routing` 通过另一个控制器验证块设备完成。两项仍可分别用 `--test-case` 选择，串口用例的通信步骤只在选择它或整批时生效。
+
+串口夹具在 `qemu-*.toml` 中使用有序的 `[[serial_steps]]`。默认情况下，`expect` 匹配去除回车和终端控制符后的完整一行，`send` 原样发送 UTF-8 字节，不追加换行。最后由 `shell_check_steps` 检查整个批次成功。AArch64 的 PL011 首轮另有 `pl011_late_byte`，在调试器确认接收 FIFO 已空时注入最后一个字节。所有步骤共用原超时和失败条件。
+
+配置 `udp_echo_feature` 的步骤只在选中对应测试时生效。`net-http` 在 5555 端口完成两次回显后，再用 8 字节大端序编号登记本轮的 UDP 对端。网卡队列归还旧缓冲、重新启用中断并确认空闲后，客体打印 `NET_IRQ_READY` 和 16 位十六进制编号。宿主读到完整行后，用原回显套接字把 `send` 和该编号的 8 字节发回登记的对端。测试要求本轮硬中断在队列所属 CPU 上调度轮询并发布带编号的帧，随后核对数据报来源和完整内容。普通 HTTP 和 UDP 通信允许由轮询直接完成。
+
 ## 1. 接口边界
 
 接口选择取决于测试要证明的行为。普通功能优先使用标准库；只有标准库无法表达的 Linux ABI 或内核能力才使用更低层入口。
@@ -32,7 +38,7 @@ CPU 拓扑测试通过 `cpu_topology_len()` 获取运行时 CPU 数；`std::thre
 
 ### 2.1 选择用例
 
-`suite.toml` 顶部的 `run_order` 决定默认启动顺序，下面用 `[batches.general]`、`[[batches.general.tests]]` 等具名表多行登记38项功能。组定义的摆放位置不影响启动顺序，组内测试声明顺序决定执行顺序；批次的架构限制由成员继承，成员可进一步收窄。Cargo只维护单项feature及依赖，不再登记聚合成员。 `run_order` 必须包含每个已登记批次且仅出现一次，未知、重复或遗漏批次会报错。默认运行 `general`、隔离设备/全局状态和三项终止式诊断。NVMe与iTCO通过 `x86-devices` 共享Q35/UEFI启动，panic、lockdep、栈保护各自启动。
+`suite.toml` 顶部的 `run_order` 决定默认启动顺序，下面用 `[batches.general]`、`[[batches.general.tests]]` 等具名表登记各项功能。组定义的摆放位置不影响启动顺序，组内测试声明顺序决定执行顺序；批次的架构限制由成员继承，成员可进一步收窄。Cargo只维护单项feature及依赖，不再登记聚合成员。 `run_order` 必须包含每个已登记批次且仅出现一次，未知、重复或遗漏批次会报错。默认运行 `general`、隔离设备/全局状态和三项终止式诊断。NVMe与iTCO通过 `x86-devices` 共享Q35/UEFI启动，panic、lockdep、栈保护各自启动。
 
 `--list` 按 `run_order` 展开批次和成员，标注每批一次启动及测试数量；`--test-case` 可以选择单项或复合批次，默认顺序由 `run_order` 决定。每个功能仍输出独立结果。原Rust批次选择 `--test-case all` 改为 `--test-case general`，没有兼容别名；C套件的all保持原义。单项优先使用自身专用QEMU配置，否则继承批次runtime并回退至通用配置。
 
@@ -44,7 +50,7 @@ cargo xtask arceos test qemu --test-group rust --arch riscv64 --test-case genera
 cargo xtask arceos test qemu --test-group rust --arch riscv64 --test-case task-mutex
 ```
 
-`--plan` 只读取声明与配置，输出逻辑项、执行次数、实际feature组合、构建身份、启动次数、运行检查和宿主辅助设施，不构建镜像或启动目标。默认四架构启动数为RISC-V 8、AArch64 12、x86_64 7、LoongArch64 6；CI另保留RISC-V宿主CPU0绑定的IPI专项。JSON可重定向至 `target/` 等已忽略目录，输出不是源码。测试通过仍要求对应成功标志和外层退出码。
+`--plan` 只读取声明与配置，输出逻辑项、执行次数、实际feature组合、构建身份、启动次数、运行检查和宿主辅助设施，不构建镜像或启动目标。以各架构计划输出的 `planned_boots` 为准。CI 另保留 RISC-V 宿主 CPU 0 绑定的 IPI 专项。JSON可重定向至 `target/` 等已忽略目录，输出不是源码。测试通过仍要求对应成功标志和外层退出码。
 
 `task-priority` 在同一CPU竞争并核对Fair权重的完成顺序；`task-rt-policy` 包含两个已就绪RR线程不主动yield的轮转检查；`task-yield` 强制两线程的真实FP状态重叠后比较硬件寄存器。`mem-stage1-transition` 同时检查远端写保护、TLB失效、重映射和未映射页故障恢复。网络组 `net-http` 在同一次启动验证真实HTTP与UDP往返，并在 IPv6 回环地址上验证 TCP 连接、短地址缓冲区写回和 std 与 ax-std 之间的 UDP 双向收发。主机 UDP临时端口及固定5555端口均发送两个不同数据报，核对回显来源、长度和二进制内容；POSIX poll等待读写事件、非阻塞收发，3秒期限到达即失败，不用send_to返回长度冒充送达。四架构原QEMU配置显式启用通用host_udp_echo夹具，与HTTP使用相同端口号的不同传输协议；退出或失败时停止回显线程并释放端口。该用例不声称DNS覆盖。
 

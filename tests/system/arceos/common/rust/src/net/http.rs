@@ -2,6 +2,8 @@ use std::{
     io::{Read, Write},
     net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::fd::AsRawFd,
+    thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -16,11 +18,30 @@ const HOST_HTTP_BODY: &str = "ArceOS rust test suite host fixture\n";
 const HTTP_REQUEST: &str = "GET / HTTP/1.1\r\nHost: axbuild.local\r\nAccept: */*\r\n\r\n";
 
 pub fn run() -> crate::TestResult {
+    // Finish the controlled receive before TCP teardown can supply unrelated work.
+    test_udp_round_trip()?;
     test_ipv6_tcp();
     test_ipv6_udp();
     test_host_http_client();
-    test_udp_round_trip();
+    check_queue_placement();
     Ok(())
+}
+
+fn check_queue_placement() {
+    let queues = ax_net_runtime::net_queue_snapshots();
+    for queue in &queues {
+        let owner = queue.identity.owner_cpu;
+        let stats = queue.stats;
+        // Each field is sampled independently. Idle groups need not have
+        // seen traffic, but every observed CPU must match its fixed owner.
+        if let Some(cpu) = stats.last_irq_cpu {
+            assert_eq!(cpu, owner, "IRQ delivered off owner: {queue:?}");
+        }
+        if let Some(cpu) = stats.last_poll_cpu {
+            assert_eq!(cpu, owner, "poll ran off owner: {queue:?}");
+        }
+        assert_eq!(stats.irq_to_poll_remote_wake, 0, "remote IRQ: {queue:?}");
+    }
 }
 
 fn test_host_http_client() {
@@ -53,7 +74,7 @@ fn test_host_http_client() {
     println!("net_http: host HTTP client OK");
 }
 
-fn test_udp_round_trip() {
+fn test_udp_round_trip() -> crate::TestResult {
     let peer: SocketAddr = HOST_FIXTURE
         .parse()
         .expect("invalid host UDP fixture address");
@@ -81,7 +102,7 @@ fn test_udp_round_trip() {
                 "NET_UDP_BEGIN local={local} peer={peer} bytes={}",
                 payload.len()
             );
-            wait_udp_ready(&socket, libc::POLLOUT);
+            assert!(udp_ready(&socket, libc::POLLOUT));
             assert_eq!(
                 socket
                     .send_to(payload, peer)
@@ -89,7 +110,7 @@ fn test_udp_round_trip() {
                 payload.len(),
                 "UDP send returned the wrong length"
             );
-            wait_udp_ready(&socket, libc::POLLIN);
+            assert!(udp_ready(&socket, libc::POLLIN));
             let mut received = [0; 64];
             let (len, source) = socket
                 .recv_from(&mut received)
@@ -98,10 +119,102 @@ fn test_udp_round_trip() {
             assert_eq!(&received[..len], payload, "UDP echo payload mismatch");
         }
         println!("NET_UDP_ROUND_TRIP_OK local={local} datagrams=2");
+        if bind == "0.0.0.0:5555" {
+            check_irq_receive(&socket, peer)?;
+        }
     }
+    Ok(())
 }
 
-fn wait_udp_ready(socket: &UdpSocket, events: libc::c_short) {
+fn check_irq_receive(socket: &UdpSocket, peer: SocketAddr) -> crate::TestResult {
+    // Echo a registration on this NAT mapping. The host sends the distinct
+    // probe only after seeing the complete, numbered serial marker.
+    let nonce = ax_time::monotonic_time_nanos();
+    let registration = nonce.to_be_bytes();
+    let mut received = [0; 64];
+    assert!(udp_ready(socket, libc::POLLOUT));
+    assert_eq!(
+        socket.send_to(&registration, peer).unwrap(),
+        registration.len()
+    );
+    assert!(udp_ready(socket, libc::POLLIN));
+    let (len, source) = socket.recv_from(&mut received).unwrap();
+    assert_eq!(source, peer);
+    assert_eq!(&received[..len], registration);
+
+    check_queue_placement();
+    let queues = ax_net_runtime::net_queue_snapshots();
+    let [queue] = queues.as_slice() else {
+        println!("net_http: expected one published group, got {queues:?}");
+        return Err("ambiguous network IRQ group");
+    };
+    let probe = ax_net_runtime::QueueIrqProbe::request(*queue, nonce)
+        .ok_or("cannot observe network IRQ group")?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let before = loop {
+        if let Some(stats) = probe.arm() {
+            break stats;
+        }
+        if Instant::now() >= deadline {
+            println!(
+                "net_http: rearm timeout nonce={nonce:x} queue={queue:?} status={:?}",
+                probe.status()
+            );
+            return Err("network IRQ rearm timed out");
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    println!("NET_IRQ_READY {nonce:016x}");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let readable = udp_ready(socket, libc::POLLIN);
+    // The protocol CPU can consume the ring entry just before the owner
+    // records its successful push. Wait for that publication within budget.
+    while readable && probe.result().is_none() && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    let (stage, after) = probe.status();
+    let owner = Some(queue.identity.owner_cpu);
+    println!(
+        "net_http: nonce={nonce:x} group={:?} interface={:?} stage={stage} irq={}->{} cpu={:?} \
+         poll={}->{} cpu={:?} deferred={}->{} spurious={}->{} remote={}",
+        queue.identity,
+        queue.interface,
+        before.irq,
+        after.irq,
+        after.last_irq_cpu,
+        before.poll_batches,
+        after.poll_batches,
+        after.last_poll_cpu,
+        before.probe_deferred,
+        after.probe_deferred,
+        before.spurious,
+        after.spurious,
+        after.irq_to_poll_remote_wake
+    );
+    if !readable {
+        return Err("network IRQ datagram missing");
+    }
+    let (len, source) = socket
+        .recv_from(&mut received)
+        .map_err(|_| "network IRQ receive failed")?;
+    if source != peer
+        || received[..len].strip_prefix(b"ArceOS IRQ datagram ") != Some(registration.as_slice())
+    {
+        return Err("wrong network IRQ datagram");
+    }
+    if probe.result() != Some(true)
+        || after.irq <= before.irq
+        || after.poll_batches <= before.poll_batches
+        || after.last_irq_cpu != owner
+        || after.last_poll_cpu != owner
+        || after.irq_to_poll_remote_wake != 0
+    {
+        return Err("network IRQ did not drive this receive on its owner");
+    }
+    Ok(())
+}
+
+fn udp_ready(socket: &UdpSocket, events: libc::c_short) -> bool {
     let mut descriptor = libc::pollfd {
         fd: socket.as_raw_fd(),
         events,
@@ -110,6 +223,9 @@ fn wait_udp_ready(socket: &UdpSocket, events: libc::c_short) {
     // SAFETY: descriptor is one initialized, exclusively borrowed pollfd. The
     // socket stays alive for this synchronous call, and poll retains no pointer.
     let ready = unsafe { libc::poll(&mut descriptor, 1, 3000) };
+    if ready == 0 {
+        return false;
+    }
     assert_eq!(
         ready, 1,
         "UDP readiness timed out or poll failed: events={events}"
@@ -120,11 +236,7 @@ fn wait_udp_ready(socket: &UdpSocket, events: libc::c_short) {
         "UDP socket reported an error: revents={}",
         descriptor.revents
     );
-    assert_ne!(
-        descriptor.revents & events,
-        0,
-        "UDP poll did not report the requested event"
-    );
+    descriptor.revents & events != 0
 }
 
 fn check_loopback(addr: SocketAddr) {
@@ -150,8 +262,8 @@ fn test_ipv6_tcp() {
     assert_eq!(addr[..family.len()], family);
     assert!(addr[family.len()..].iter().all(|&byte| byte == 0xa5));
 
-    let mut client = TcpStream::connect_timeout(&local, std::time::Duration::from_secs(3))
-        .expect("connect IPv6 TCP");
+    let mut client =
+        TcpStream::connect_timeout(&local, Duration::from_secs(3)).expect("connect IPv6 TCP");
     let (mut server, peer) = listener.accept().expect("accept IPv6 TCP");
     check_loopback(peer);
     assert_eq!(client.local_addr().unwrap(), peer);
@@ -190,7 +302,10 @@ fn test_ipv6_udp() {
 
     let payload = b"udp6";
     assert_eq!(client.send_to(payload, local).unwrap(), payload.len());
-    wait_udp_ready(&server, libc::POLLIN);
+    assert!(
+        udp_ready(&server, libc::POLLIN),
+        "IPv6 UDP receive timed out"
+    );
     let mut bytes = [0; 16];
     server.set_nonblocking(true).unwrap();
     assert_eq!(server.peek_from(&mut bytes).unwrap(), (payload.len(), peer));

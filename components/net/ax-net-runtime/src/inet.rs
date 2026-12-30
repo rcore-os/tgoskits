@@ -6,7 +6,7 @@ use core::{
     sync::atomic::Ordering,
 };
 
-use ax_io::prelude::*;
+use ax_io::{PollState, prelude::*};
 use ax_net::{Backlog, Error, Kind, Options, Outcome, Ready, Request, RequestId, SocketId, Stack};
 use ax_operation::{Submission, SubmitError};
 use ax_sync::Mutex;
@@ -205,6 +205,15 @@ impl From<Error> for NetError {
         }
     }
 }
+fn poll_state(events: IoEvents, readiness_version: u64) -> PollState {
+    PollState {
+        readable: events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP),
+        writable: events.contains(IoEvents::OUT),
+        read_readiness_version: readiness_version,
+        write_readiness_version: readiness_version,
+    }
+}
+
 pub(crate) fn events(ready: ax_net::R<Ready>) -> IoEvents {
     let Ok(ready) = ready else {
         return IoEvents::ERR | IoEvents::HUP;
@@ -268,6 +277,13 @@ impl<const P: u8> Inet<P> {
     /// Monotonic notification generation for edge consumers.
     pub fn readiness_version(&self) -> u64 {
         self.interest.version.load(Ordering::Acquire)
+    }
+    /// Samples I/O readiness and the underlying events, including errors and
+    /// hangups. Read the generation first so a concurrent edge stays observable.
+    pub fn poll_state(&self) -> (PollState, IoEvents) {
+        let version = self.readiness_version();
+        let events = self.poll();
+        (poll_state(events, version), events)
     }
     /// Restricts route lookup to one interface in this namespace.
     pub fn bind_device(&self, id: InterfaceId) -> NetResult {
@@ -1434,5 +1450,19 @@ impl<const P: u8> Drop for Inet<P> {
         } else {
             self.release(b);
         }
+    }
+}
+
+#[cfg(all(axtest, feature = "axtest"))]
+mod tests {
+    use super::*;
+
+    #[axtest::axtest]
+    fn socket_poll_state_preserves_readiness_generation() {
+        let state = poll_state(IoEvents::IN, 7);
+
+        assert!(state.readable);
+        assert_eq!(state.read_readiness_version, 7);
+        assert_eq!(state.write_readiness_version, 7);
     }
 }

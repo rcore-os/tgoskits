@@ -57,6 +57,19 @@ fn read_mailbox(memory: &GuestMemoryPort, address: GuestPhysAddr) -> Result<[u32
     }))
 }
 
+fn sample_running_guest(
+    fixture: &mut Fixture,
+    memory: &GuestMemoryPort,
+    address: GuestPhysAddr,
+) -> Result<[u32; 5]> {
+    fixture.flush_console()?;
+    ensure!(
+        fixture.vm.snapshot().state == VmStatus::Running,
+        "guest stopped before acknowledgement"
+    );
+    read_mailbox(memory, address)
+}
+
 fn wait_mailbox(
     fixture: &mut Fixture,
     memory: &GuestMemoryPort,
@@ -65,12 +78,7 @@ fn wait_mailbox(
     mut ready: impl FnMut(&[u32; 5]) -> bool,
 ) -> Result<[u32; 5]> {
     loop {
-        fixture.flush_console()?;
-        ensure!(
-            fixture.vm.snapshot().state == VmStatus::Running,
-            "guest stopped before acknowledgement"
-        );
-        let state = read_mailbox(memory, address)?;
+        let state = sample_running_guest(fixture, memory, address)?;
         if ready(&state) {
             return Ok(state);
         }
@@ -113,24 +121,33 @@ fn exercise(fixture: &mut Fixture, address: GuestPhysAddr, policy: SchedulePolic
     // BSS. The new serial backend proves this run reached main before polling.
     wait_ready(fixture)?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    // Zephyr's SMP startup may still deliver a scheduler IPI after both ready
-    // stores. Establish an idle boundary before the first pulse; the captured
-    // count then stays fixed for the complete 300-delivery interval.
-    let mut parks = None;
-    let mut quiet_since = Instant::now();
-    let initial = wait_mailbox(fixture, &memory, address, deadline, |state| {
-        if parks != Some(state[3]) {
-            parks = Some(state[3]);
-            quiet_since = Instant::now();
+    // The guest increments parks0 *before* CPU_SUSPEND. Bracket the
+    // mailbox sample with the same run-bound host wait on CPU0.
+    let vm = fixture.vm.clone();
+    let wait_epoch = || vm.wait_epoch_for_test(run, 0)?.context("missing vCPU0");
+    let (initial, epoch) = loop {
+        let epoch = wait_epoch()?;
+        let state = sample_running_guest(fixture, &memory, address)?;
+        ensure!(state[2] == 0, "guest received an unrequested interrupt");
+        if state[0] == 1
+            && state[1] == 1
+            && state[3] != 0
+            && epoch % 2 == 1
+            && wait_epoch()? == epoch
+        {
+            break (state, epoch);
         }
-        state[2] != 0
-            || (state[0] == 1
-                && state[1] == 1
-                && state[3] != 0
-                && quiet_since.elapsed() >= Duration::from_millis(50))
-    })?;
+        ensure!(
+            Instant::now() < deadline,
+            "vCPU0 did not suspend: {state:?}, epoch={epoch}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
     fixture.check_policy(policy, 2)?;
-    ensure!(initial[2] == 0, "guest received an unrequested interrupt");
+    ensure!(
+        wait_epoch()? == epoch,
+        "vCPU0 left suspend before injection"
+    );
     for count in 1..=SAMPLES {
         // Pending bits coalesce edges: keep exactly one unacknowledged pulse.
         interrupt.pulse()?;
@@ -139,30 +156,57 @@ fn exercise(fixture: &mut Fixture, address: GuestPhysAddr, policy: SchedulePolic
         })?;
         ensure!(state[2] == count, "duplicate interrupt: {state:?}");
         ensure!(
-            state[3] == initial[3],
+            state[3] == initial[3] && wait_epoch()? == epoch,
             "non-target vCPU left suspend: {state:?}"
         );
     }
     println!("VIRQ_INJECT_COMPLETE vm=2 vcpu=1 vector=48 samples=300 errors=0");
     println!("E1_COUNTERS idle_vcpu_returns=0 acknowledgements=300 policy={policy:?}");
-    memory.write_bytes(address + 16, &1u32.to_le_bytes())?;
-    fixture.wait(Duration::from_secs(30), |snapshot, output| {
-        snapshot.state == VmStatus::Stopped
-            && output.contains("SOFTWARE VIRQ COMPLETE streams=1 samples_each=300 total=300")
-    })?;
-    fixture.validate_console(|output| {
-        ensure!(
-            output.contains("SOFTWARE VIRQ COMPLETE streams=1 samples_each=300 total=300"),
-            "guest omitted completion"
-        );
-        Ok(())
-    })?;
+    finish_guest(fixture, &memory, address)?;
     fixture.check_policy(policy, 0)?;
     ensure!(
         interrupt.pulse().is_err(),
         "stopped run retained its interrupt port"
     );
     fixture.stop()
+}
+
+fn finish_guest(
+    fixture: &mut Fixture,
+    memory: &GuestMemoryPort,
+    address: GuestPhysAddr,
+) -> Result<()> {
+    // Printing can return before the virtual UART worker consumes the last
+    // FIFO batch. Do not authorize PSCI poweroff until the host has it.
+    const COMPLETE: &str = "SOFTWARE VIRQ COMPLETE streams=1 samples_each=300 total=300";
+    let complete_lines = |output: &str| {
+        output
+            .split_inclusive('\n')
+            .filter(|line| {
+                line.strip_suffix('\n')
+                    .is_some_and(|text| text.trim_end_matches('\r') == COMPLETE)
+            })
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    memory.write_bytes(address + 16, &1u32.to_le_bytes())?;
+    wait_mailbox(fixture, memory, address, deadline, |state| state[1] == 2)?;
+    fixture.wait(
+        deadline.saturating_duration_since(Instant::now()),
+        |snapshot, output| snapshot.state == VmStatus::Running && complete_lines(output) == 1,
+    )?;
+    memory.write_bytes(address + 16, &2u32.to_le_bytes())?;
+    fixture.wait(
+        deadline.saturating_duration_since(Instant::now()),
+        |snapshot, _| snapshot.state == VmStatus::Stopped,
+    )?;
+    fixture.validate_console(|output| {
+        ensure!(
+            complete_lines(output) == 1,
+            "expected one complete guest result line"
+        );
+        Ok(())
+    })
 }
 
 fn wait_ready(fixture: &mut Fixture) -> Result<()> {

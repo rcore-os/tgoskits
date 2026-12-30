@@ -1,8 +1,9 @@
 //! Hardware interrupt controller interface.
 
 pub use irq_framework::{
-    AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, HwIrq, IrqAffinity,
-    IrqDomainId, IrqError, IrqId, IrqOrigin, IrqSource, IrqTrigger, TrapVector,
+    AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, CpuMask, HwIrq,
+    IrqAffinity, IrqDomainId, IrqError, IrqId, IrqLineState, IrqOrigin, IrqSource, IrqTrigger,
+    TrapVector,
 };
 /// Full electrical trigger semantics of a physical interrupt controller.
 pub use rdif_intc::Trigger as ControllerIrqTrigger;
@@ -12,11 +13,6 @@ use trait_ffi::def_extern_trait;
 pub mod loongarch64_hv;
 #[cfg(target_arch = "loongarch64")]
 pub use loongarch64_hv::LoongArchHvIrqIf;
-#[cfg(target_arch = "riscv64")]
-pub mod riscv64_hv;
-#[cfg(target_arch = "riscv64")]
-pub use riscv64_hv::RiscvHvIrqIf;
-
 /// Compatibility IRQ domain used while non-domainized platforms migrate.
 pub const LEGACY_IRQ_DOMAIN: IrqDomainId = IrqDomainId(0);
 
@@ -26,20 +22,7 @@ pub const CPU_LOCAL_IRQ_DOMAIN: IrqDomainId = IrqDomainId(u16::MAX);
 /// x86 local APIC interrupt domain.
 pub const X86_LAPIC_DOMAIN: IrqDomainId = IrqDomainId(1);
 
-/// x86 I/O APIC interrupt domain.
-pub const X86_IOAPIC_DOMAIN: IrqDomainId = IrqDomainId(2);
-
-/// AArch64 GIC interrupt domain.
-pub const AARCH64_GIC_DOMAIN: IrqDomainId = IrqDomainId(3);
-
-/// RISC-V PLIC interrupt domain.
-pub const RISCV_PLIC_DOMAIN: IrqDomainId = IrqDomainId(4);
-
-/// LoongArch EIOINTC interrupt domain.
-pub const LOONGARCH_EIOINTC_DOMAIN: IrqDomainId = IrqDomainId(5);
-
-/// LoongArch PCH-PIC interrupt domain.
-pub const LOONGARCH_PCH_PIC_DOMAIN: IrqDomainId = IrqDomainId(6);
+// External controller domains are assigned when the controller is registered.
 
 /// Target specification for one inter-processor interrupt (IPI) delivery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +57,17 @@ pub trait IrqIf {
     /// Configures the trigger mode of the given IRQ.
     fn set_trigger(irq: IrqId, trigger: IrqTrigger) -> Result<(), IrqError>;
 
+    /// Reads the logical CPUs addressable by this controller without routing.
+    fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError>;
+
+    /// Reads a recoverable global state under controller serialization.
+    fn global_state(irq: IrqId) -> Result<IrqLineState, IrqError>;
+
+    /// Fences a masked global IRQ on one receiver, including requests
+    /// still held in its local APIC when the synchronization IPI arrives.
+    #[cfg(target_arch = "x86_64")]
+    fn synchronize_entry(irq: IrqId, cpu: CpuId) -> Result<(), IrqError>;
+
     /// Routes a global IRQ to a fixed CPU when supported.
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError>;
 
@@ -103,6 +97,36 @@ pub trait IrqIf {
     /// Resolves a firmware/controller interrupt source to a framework IRQ id.
     fn resolve_source(source: IrqSource) -> Result<IrqId, IrqError>;
 
-    /// Resolves an architecture-local/per-CPU hardware interrupt.
+    /// Resolves a hardware interrupt to its dispatch identity. Platforms may
+    /// also resolve routed sources here. Use [`validate_percpu`] for admission.
+    ///
+    /// Local identity lookups must be bounded and must not allocate or lock
+    /// the global device registry or controller. On AArch64, an accepted
+    /// INTID in 0..32 resolves directly in the physical GIC domain, even
+    /// when a routed ITS leaf has the same number.
     fn resolve_percpu(hwirq: HwIrq) -> Result<IrqId, IrqError>;
+}
+
+/// Checks that an IRQ can be controlled and dispatched on its receiving CPU.
+///
+/// Returns [`IrqError::InvalidIrq`] for non-local sources and propagates
+/// [`IrqError::Unsupported`] when the platform cannot establish the identity.
+pub fn validate_percpu(irq: IrqId) -> Result<(), IrqError> {
+    let local = cfg_select! {
+        target_arch = "aarch64" => {
+            // Only direct GIC SGIs and PPIs are local. An ITS leaf can have
+            // the same number, but its controller is not the physical GIC.
+            irq.hwirq.0 < 32 && resolve_percpu(irq.hwirq)? == irq
+        }
+        target_arch = "x86_64" => {
+            irq.domain == CPU_LOCAL_IRQ_DOMAIN || irq.domain == X86_LAPIC_DOMAIN
+        }
+        target_arch = "riscv64" => resolve_percpu(irq.hwirq)? == irq,
+        _ => irq.domain == CPU_LOCAL_IRQ_DOMAIN,
+    };
+    if local {
+        Ok(())
+    } else {
+        Err(IrqError::InvalidIrq)
+    }
 }

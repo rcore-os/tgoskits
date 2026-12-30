@@ -135,46 +135,25 @@ impl ax_net_runtime::PinnedNetIrqRegistration for RuntimeNetIrqRegistration {
     }
 
     fn enable(&self) -> Result<(), ax_net_runtime::PinnedNetIrqError> {
-        ax_irq::enable_irq(self.handle).map_err(map_net_irq_error)
+        ax_irq::enable_irq(self.handle).map_err(ax_net_runtime::PinnedNetIrqError::from)
     }
 
     fn disable_and_synchronize(&self) -> Result<(), ax_net_runtime::PinnedNetIrqError> {
         match ax_irq::disable_irq(self.handle) {
             Ok(()) | Err(IrqError::NotFound) => {}
-            Err(error) => return Err(map_net_irq_error(error)),
+            Err(error) => return Err(error.into()),
         }
         match ax_irq::synchronize_irq(self.handle) {
             Ok(()) | Err(IrqError::NotFound) => Ok(()),
-            Err(error) => Err(map_net_irq_error(error)),
+            Err(error) => Err(error.into()),
         }
     }
-}
 
-#[cfg(feature = "net")]
-impl Drop for RuntimeNetIrqRegistration {
-    fn drop(&mut self) {
-        if let Err(error) = ax_irq::free_irq(self.handle) {
-            warn!(
-                "failed to free network IRQ registration {}: {error:?}",
-                self.name
-            );
-        }
-    }
-}
-
-#[cfg(feature = "net")]
-fn map_net_irq_error(err: IrqError) -> ax_net_runtime::PinnedNetIrqError {
-    match err {
-        IrqError::InvalidIrq | IrqError::InvalidCpu => ax_net_runtime::PinnedNetIrqError::Invalid,
-        IrqError::Busy => ax_net_runtime::PinnedNetIrqError::AffinityConflict,
-        IrqError::Unsupported | IrqError::CpuOffline => {
-            ax_net_runtime::PinnedNetIrqError::Unsupported
-        }
-        IrqError::NoMemory
-        | IrqError::NotFound
-        | IrqError::Timeout
-        | IrqError::Controller
-        | IrqError::InIrqContext => ax_net_runtime::PinnedNetIrqError::Other,
+    fn unregister(self: alloc::boxed::Box<Self>) -> Result<(), ax_net_runtime::PinnedNetIrqError> {
+        ax_irq::retire_irq(self.handle).map_err(|error| {
+            warn!("network IRQ release deferred for {}: {error:?}", self.name);
+            error.into()
+        })
     }
 }
 
@@ -199,8 +178,8 @@ impl ax_net_runtime::PinnedNetIrqRegistrar for RuntimeNetIrqRegistrar {
         .execution(ax_irq::IrqExecution::NonReentrant)
         .share_mode(ax_irq::ShareMode::Shared)
         .auto_enable(ax_irq::AutoEnable::No)
-        .affinity(ax_irq::IrqAffinity::Fixed(ax_irq::CpuId(owner_cpu)));
-        let handle = ax_irq::request_irq(irq, request).map_err(map_net_irq_error)?;
+        .placement(ax_irq::IrqPlacement::Fixed(ax_irq::CpuId(owner_cpu)));
+        let handle = ax_irq::request_irq(irq, request)?;
         info!("registered {name} IRQ {irq:?} on fixed CPU {owner_cpu}");
         Ok(alloc::boxed::Box::new(RuntimeNetIrqRegistration {
             name,

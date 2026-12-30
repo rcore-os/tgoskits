@@ -2595,23 +2595,6 @@ mod net {
 
     const LINUX_SOCKET_FLAG_MASK: c_int = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
 
-    fn linux_domain_to_ax(domain: c_int) -> Result<c_int, Errno> {
-        match domain {
-            libc::AF_UNSPEC => Ok(ax_ctypes::AF_UNSPEC as c_int),
-            libc::AF_INET => Ok(ax_ctypes::AF_INET as c_int),
-            libc::AF_INET6 => Ok(ax_ctypes::AF_INET6 as c_int),
-            _ => Err(Errno::EAFNOSUPPORT),
-        }
-    }
-
-    fn linux_socktype_to_ax(ty: c_int) -> Result<c_int, Errno> {
-        match ty & !LINUX_SOCKET_FLAG_MASK {
-            libc::SOCK_STREAM => Ok(ax_ctypes::SOCK_STREAM as c_int),
-            libc::SOCK_DGRAM => Ok(ax_ctypes::SOCK_DGRAM as c_int),
-            _ => Err(Errno::EINVAL),
-        }
-    }
-
     fn apply_socket_flags(fd: c_int, flags: c_int) -> c_int {
         if flags & libc::SOCK_NONBLOCK != 0 {
             let ret = ax_posix_api::sys_fcntl(
@@ -2700,14 +2683,14 @@ mod net {
     /// Callers must uphold the Linux/musl ABI contract for this libc symbol.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
-        let domain = match linux_domain_to_ax(domain) {
-            Ok(domain) => domain,
-            Err(err) => return fail(err),
-        };
-        let socktype = match linux_socktype_to_ax(ty) {
-            Ok(socktype) => socktype,
-            Err(err) => return fail(err),
-        };
+        // Preserve Linux error precedence for an invalid family and type.
+        if !matches!(domain, libc::AF_UNSPEC | libc::AF_INET | libc::AF_INET6) {
+            return fail(Errno::EAFNOSUPPORT);
+        }
+        let socktype = ty & !LINUX_SOCKET_FLAG_MASK;
+        if !matches!(socktype, libc::SOCK_STREAM | libc::SOCK_DGRAM) {
+            return fail(Errno::EINVAL);
+        }
         let fd = ok_or_errno(ax_posix_api::sys_socket(domain, socktype, protocol));
         if fd < 0 {
             fd
@@ -2795,7 +2778,7 @@ mod net {
         flags: c_int,
     ) -> SSizeT {
         // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
-        ok_or_errno_isize(unsafe { ax_posix_api::sys_send(fd, buf, len, flags) } as isize) as SSizeT
+        ok_or_errno_isize(unsafe { ax_posix_api::sys_send(fd, buf, len, flags) })
     }
 
     /// # Safety
@@ -2813,7 +2796,7 @@ mod net {
         // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
         ok_or_errno_isize(unsafe {
             ax_posix_api::sys_sendto(fd, buf, len, flags, addr.cast(), addrlen)
-        } as isize) as SSizeT
+        })
     }
 
     /// # Safety
@@ -2822,7 +2805,7 @@ mod net {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: SizeT, flags: c_int) -> SSizeT {
         // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
-        ok_or_errno_isize(unsafe { ax_posix_api::sys_recv(fd, buf, len, flags) } as isize) as SSizeT
+        ok_or_errno_isize(unsafe { ax_posix_api::sys_recv(fd, buf, len, flags) })
     }
 
     /// # Safety
@@ -2840,7 +2823,7 @@ mod net {
         // SAFETY: the libc caller supplies the same buffer ranges required by POSIX.
         ok_or_errno_isize(unsafe {
             ax_posix_api::sys_recvfrom(fd, buf, len, flags, addr.cast(), addrlen)
-        } as isize) as SSizeT
+        })
     }
 
     /// # Safety

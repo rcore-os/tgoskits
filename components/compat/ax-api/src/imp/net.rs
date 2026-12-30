@@ -6,7 +6,6 @@ use ax_net_runtime::{
     UdpSocket, blocking,
     options::{Configurable, SetSocketOption},
 };
-use axpoll::{IoEvents, Pollable};
 
 use crate::{ApiResult, io::AxPollState};
 
@@ -25,11 +24,11 @@ pub fn ax_tcp_socket(version: IpVersion) -> AxTcpSocketHandle {
 }
 
 pub fn ax_tcp_socket_addr(socket: &AxTcpSocketHandle) -> ApiResult<SocketAddr> {
-    into_ip_addr(socket.0.local_addr()?)
+    Ok(socket.0.local_addr()?.into_ip()?)
 }
 
 pub fn ax_tcp_peer_addr(socket: &AxTcpSocketHandle) -> ApiResult<SocketAddr> {
-    into_ip_addr(socket.0.peer_addr()?)
+    Ok(socket.0.peer_addr()?.into_ip()?)
 }
 
 pub fn ax_tcp_set_nonblocking(socket: &AxTcpSocketHandle, nonblocking: bool) -> ApiResult {
@@ -58,7 +57,7 @@ pub fn ax_tcp_accept(socket: &AxTcpSocketHandle) -> ApiResult<(AxTcpSocketHandle
     let Socket::Tcp(new_sock) = new_sock else {
         unreachable!("TCP listener accepted a non-TCP socket");
     };
-    let addr = into_ip_addr(new_sock.peer_addr()?)?;
+    let addr = new_sock.peer_addr()?.into_ip()?;
     Ok((AxTcpSocketHandle(*new_sock), addr))
 }
 
@@ -71,7 +70,7 @@ pub fn ax_tcp_recv(socket: &AxTcpSocketHandle, buf: &mut [u8]) -> ApiResult<usiz
 }
 
 pub fn ax_tcp_poll(socket: &AxTcpSocketHandle) -> ApiResult<AxPollState> {
-    Ok(poll_state(socket.0.poll(), socket.0.readiness_version()))
+    Ok(socket.0.poll_state().0)
 }
 
 pub fn ax_tcp_shutdown(socket: &AxTcpSocketHandle) -> ApiResult {
@@ -88,11 +87,11 @@ pub fn ax_udp_socket(version: IpVersion) -> AxUdpSocketHandle {
 }
 
 pub fn ax_udp_socket_addr(socket: &AxUdpSocketHandle) -> ApiResult<SocketAddr> {
-    into_ip_addr(socket.0.local_addr()?)
+    Ok(socket.0.local_addr()?.into_ip()?)
 }
 
 pub fn ax_udp_peer_addr(socket: &AxUdpSocketHandle) -> ApiResult<SocketAddr> {
-    into_ip_addr(socket.0.peer_addr()?)
+    Ok(socket.0.peer_addr()?.into_ip()?)
 }
 
 pub fn ax_udp_set_nonblocking(socket: &AxUdpSocketHandle, nonblocking: bool) -> ApiResult {
@@ -146,7 +145,7 @@ pub fn ax_udp_recv(socket: &AxUdpSocketHandle, buf: &mut [u8]) -> ApiResult<usiz
 }
 
 pub fn ax_udp_poll(socket: &AxUdpSocketHandle) -> ApiResult<AxPollState> {
-    Ok(poll_state(socket.0.poll(), socket.0.readiness_version()))
+    Ok(socket.0.poll_state().0)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -155,10 +154,6 @@ pub fn ax_udp_poll(socket: &AxUdpSocketHandle) -> ApiResult<AxPollState> {
 
 pub fn ax_dns_query(domain_name: &str) -> ApiResult<alloc::vec::Vec<IpAddr>> {
     Ok(ax_net_runtime::dns_query(domain_name)?)
-}
-
-fn into_ip_addr(addr: SocketAddrEx) -> ApiResult<SocketAddr> {
-    Ok(addr.into_ip()?)
 }
 
 fn udp_recv_from(
@@ -174,13 +169,4 @@ fn udp_recv_from(
     };
     let len = blocking::recv(&socket.0, buf, &mut options)?;
     Ok((len, from.into_ip()?))
-}
-
-fn poll_state(events: IoEvents, version: u64) -> AxPollState {
-    AxPollState {
-        readable: events.intersects(IoEvents::IN | IoEvents::RDHUP | IoEvents::HUP),
-        writable: events.contains(IoEvents::OUT),
-        read_readiness_version: version,
-        write_readiness_version: version,
-    }
 }

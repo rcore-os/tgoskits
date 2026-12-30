@@ -523,8 +523,15 @@ fn install_firmware_fdt(vm: &mut AxVM, config: &GuestConfig, fdt: Vec<u8>) -> Ax
 }
 
 impl BootImagePlatform for super::LoongArch64Arch {
+    // The userspace host-test fixture shares a process with its RAM
+    // observers and uses BootImagePlatform's coherent-memory default.
+    // Only a real guest handoff needs the privileged CACOP instruction.
+    #[cfg(not(all(test, feature = "host-test")))]
     fn make_guest_memory_visible(addr: ax_memory_addr::VirtAddr, size: usize) {
-        super::make_guest_memory_visible(addr, size);
+        let range = ax_cpu::cache::CacheRange::new(addr, size).expect("mapped guest image range");
+        // SAFETY: the VM memory owner retains the mapped image buffer and
+        // serializes publication until writeback and its barrier finish.
+        unsafe { ax_cpu::cache::clean_invalidate_dcache_range(range) };
     }
 
     fn load_images_from_filesystem(loader: &mut ImageLoaderCore<'_>) -> AxVmResult {

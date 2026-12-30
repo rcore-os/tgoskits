@@ -19,8 +19,8 @@ mod ops;
 mod poll;
 mod state;
 
-/// Stream transport for vsock sockets.
-pub struct VsockStreamTransport {
+/// A stream-oriented socket on the vsock transport.
+pub struct VsockSocket {
     /// Connection id registered with the vsock manager.
     conn_id: Mutex<Option<VsockConnId>>,
     /// Shared connection state once bound, connecting, or connected.
@@ -31,8 +31,8 @@ pub struct VsockStreamTransport {
     general: GeneralOptions,
 }
 
-impl VsockStreamTransport {
-    /// Create a new idle vsock stream transport.
+impl VsockSocket {
+    /// Creates an idle vsock stream socket.
     pub fn new() -> Self {
         Self {
             conn_id: Mutex::new_initialized(None),
@@ -48,13 +48,13 @@ impl VsockStreamTransport {
     }
 }
 
-impl Default for VsockStreamTransport {
+impl Default for VsockSocket {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Configurable for VsockStreamTransport {
+impl Configurable for VsockSocket {
     fn get_option_inner(&self, opt: &mut GetSocketOption) -> NetResult<bool> {
         self.general.get_option_inner(opt)
     }

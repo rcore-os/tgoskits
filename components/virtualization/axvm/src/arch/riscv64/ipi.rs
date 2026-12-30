@@ -99,38 +99,7 @@ pub(crate) enum IpiTargetError {
 mod tests {
     use std::vec::Vec;
 
-    use ax_plat::irq::{HwIrq, IrqDomainId, IrqError, IrqId, RiscvHvIrqIf};
-
     use super::*;
-
-    /// Keeps target userspace tests independent from a live dynamic platform.
-    struct TestRiscvHvIrqIf;
-
-    #[ax_plat::impl_plat_interface]
-    impl RiscvHvIrqIf for TestRiscvHvIrqIf {
-        fn resolve_guest_external_irq(_controller: u32, source: u32) -> Result<IrqId, IrqError> {
-            Ok(IrqId::new(IrqDomainId(1), HwIrq(source)))
-        }
-
-        fn activate_guest_external_sources(
-            _domain: IrqDomainId,
-            _sources: &[(u32, Option<ax_plat::irq::ControllerIrqTrigger>)],
-            _target_cpu: usize,
-        ) -> Result<(), IrqError> {
-            Err(IrqError::Unsupported)
-        }
-
-        fn deactivate_guest_external_source(
-            _domain: IrqDomainId,
-            _source: u32,
-        ) -> Result<(), IrqError> {
-            Err(IrqError::Unsupported)
-        }
-
-        fn complete_guest_external_source(_source: u32) -> Result<(), IrqError> {
-            Err(IrqError::Controller)
-        }
-    }
 
     fn interrupt() -> PendingVcpuInterrupt {
         PendingVcpuInterrupt {

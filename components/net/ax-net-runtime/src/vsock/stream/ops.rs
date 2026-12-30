@@ -6,11 +6,12 @@ use ax_io::prelude::*;
 use ax_sync::Mutex;
 
 use super::{
-    VsockStreamTransport,
+    VsockSocket,
     state::{State, StateLock},
 };
 use crate::{
-    ConnectStatus, NetError, NetResult, RecvFlags, RecvOptions, SendOptions, Shutdown,
+    ConnectStatus, NetError, NetResult, RecvFlags, RecvOptions, SendOptions, Shutdown, Socket,
+    SocketAddrEx, SocketOps,
     device::*,
     general::GeneralOptions,
     vsock::{VsockAddr, VsockConnId, connection_manager::*},
@@ -24,8 +25,27 @@ fn retire_listener(port: u32) {
     }
 }
 
-impl VsockStreamTransport {
-    pub(in crate::vsock) fn bind(&self, mut local_addr: VsockAddr) -> NetResult<()> {
+impl VsockSocket {
+    /// Accepts a connection from a kernel test listener without a live device.
+    #[cfg(axtest)]
+    pub fn accept_for_test(local_port: u32) -> NetResult<Self> {
+        Self::accept_from(local_port)
+    }
+
+    fn accept_from(local_port: u32) -> NetResult<Self> {
+        let (conn_id, conn) = VSOCK_CONN_MANAGER.lock().accept(local_port)?;
+        Ok(Self {
+            conn_id: Mutex::new_initialized(Some(conn_id)),
+            connection: Mutex::new_initialized(Some(conn)),
+            state: StateLock::new(State::Connected),
+            general: GeneralOptions::new(1, 40, 0),
+        })
+    }
+}
+
+impl SocketOps for VsockSocket {
+    fn bind(&self, local_addr: SocketAddrEx) -> NetResult<()> {
+        let mut local_addr = local_addr.into_vsock()?;
         self.state
             .lock(State::Idle)
             .map_err(|_| NetError::InvalidInput)?
@@ -48,7 +68,7 @@ impl VsockStreamTransport {
         Ok(())
     }
 
-    pub(in crate::vsock) fn listen(&self) -> NetResult<()> {
+    fn listen(&self, _backlog: usize) -> NetResult<()> {
         let guard = self
             .state
             .lock(State::Idle)
@@ -72,44 +92,18 @@ impl VsockStreamTransport {
         })
     }
 
-    pub(in crate::vsock) fn try_accept(&self) -> NetResult<(VsockStreamTransport, VsockAddr)> {
+    fn try_accept(&self) -> NetResult<Socket> {
         if self.state.get() != State::Listening {
             return Err(NetError::InvalidInput);
         }
 
         let conn = self.get_connection()?;
         let local_port = conn.lock().local_addr().port;
-        Self::accept_from(local_port)
+        Self::accept_from(local_port).map(Into::into)
     }
 
-    #[cfg(axtest)]
-    pub fn accept_for_test(local_port: u32) -> NetResult<crate::vsock::VsockSocket> {
-        Self::accept_from(local_port)
-            .map(|(transport, _)| crate::vsock::VsockSocket::from_transport(transport))
-    }
-
-    fn accept_from(local_port: u32) -> NetResult<(Self, VsockAddr)> {
-        let mut manager = VSOCK_CONN_MANAGER.lock();
-
-        if !manager.can_accept(local_port) {
-            return Err(NetError::WouldBlock);
-        }
-
-        let (conn_id, peer_addr) = manager.accept(local_port)?;
-        let conn = manager.get_connection(conn_id).ok_or(NetError::NotFound)?;
-        drop(manager);
-
-        let new_transport = VsockStreamTransport {
-            conn_id: Mutex::new_initialized(Some(conn_id)),
-            connection: Mutex::new_initialized(Some(conn)),
-            state: StateLock::new(State::Connected),
-            general: GeneralOptions::new(1, 40, 0), // SOCK_STREAM
-        };
-
-        Ok((new_transport, peer_addr))
-    }
-
-    pub(in crate::vsock) fn start_connect(&self, peer_addr: VsockAddr) -> NetResult<()> {
+    fn start_connect(&self, remote_addr: SocketAddrEx) -> NetResult<ConnectStatus> {
+        let peer_addr = remote_addr.into_vsock()?;
         let guard = self.state.lock(State::Idle).map_err(|state| match state {
             State::Idle => unreachable!(),
             State::Listening => NetError::InvalidInput,
@@ -165,11 +159,11 @@ impl VsockStreamTransport {
             *self.conn_id.lock() = Some(conn_id);
             *self.connection.lock() = Some(conn);
             debug!("Vsock connecting from {} to {:?}", local_port, peer_addr);
-            Ok(())
+            Ok(ConnectStatus::InProgress)
         })
     }
 
-    pub(in crate::vsock) fn connect_status(&self) -> NetResult<ConnectStatus> {
+    fn connect_status(&self) -> NetResult<ConnectStatus> {
         let conn = self.get_connection()?;
         let state = conn.lock();
         match state.state() {
@@ -185,11 +179,7 @@ impl VsockStreamTransport {
         }
     }
 
-    pub(in crate::vsock) fn try_send(
-        &self,
-        mut src: impl Read + IoBuf,
-        _options: &mut SendOptions,
-    ) -> NetResult<usize> {
+    fn try_send(&self, mut src: impl Read + IoBuf, _options: &mut SendOptions) -> NetResult<usize> {
         let conn = self.get_connection()?;
         let state = conn.lock();
         if state.tx_closed() {
@@ -226,7 +216,7 @@ impl VsockStreamTransport {
         Ok(sent)
     }
 
-    pub(in crate::vsock) fn try_recv(
+    fn try_recv(
         &self,
         mut dst: impl Write + IoBufMut,
         options: &mut RecvOptions,
@@ -283,7 +273,7 @@ impl VsockStreamTransport {
         }
     }
 
-    pub(in crate::vsock) fn shutdown(&self, how: Shutdown) -> NetResult<()> {
+    fn shutdown(&self, how: Shutdown) -> NetResult<()> {
         let conn = self.get_connection()?;
         let id = self.conn_id.lock().ok_or(NetError::NotConnected)?;
         let (previous, discard_pending) = {
@@ -326,17 +316,14 @@ impl VsockStreamTransport {
         }
     }
 
-    pub(in crate::vsock) fn local_addr(&self) -> NetResult<Option<VsockAddr>> {
-        Ok(self
-            .get_connection()
-            .ok()
-            .map(|conn| conn.lock().local_addr()))
+    fn local_addr(&self) -> NetResult<SocketAddrEx> {
+        let conn = self.get_connection().map_err(|_| NetError::NotFound)?;
+        Ok(SocketAddrEx::Vsock(conn.lock().local_addr()))
     }
 
-    pub(in crate::vsock) fn peer_addr(&self) -> NetResult<Option<VsockAddr>> {
-        Ok(self
-            .get_connection()
-            .ok()
-            .and_then(|conn| conn.lock().peer_addr()))
+    fn peer_addr(&self) -> NetResult<SocketAddrEx> {
+        let conn = self.get_connection().map_err(|_| NetError::NotFound)?;
+        let peer = conn.lock().peer_addr().ok_or(NetError::NotFound)?;
+        Ok(SocketAddrEx::Vsock(peer))
     }
 }

@@ -36,6 +36,8 @@ pub mod platform;
 pub mod power;
 #[cfg(any(test, target_arch = "riscv64"))]
 mod riscv_aia;
+#[cfg(any(test, target_arch = "riscv64"))]
+mod riscv_plic;
 /// Kernel callbacks and logical CPU binding used by the platform HAL.
 pub mod setup;
 
@@ -256,7 +258,12 @@ fn secondary_entry() {
     #[cfg(not(target_arch = "aarch64"))]
     someboot::set_kernel_page_table_paddr(meta.primary_table_paddr);
     arch::Plat::secondary_init();
-    irq::init_secondary_boot_irqs(meta.cpu_idx);
+    irq::init_secondary_boot_irqs(meta.cpu_idx).unwrap_or_else(|error| {
+        panic!(
+            "secondary CPU {} failed to initialize boot IRQs: {error:?}",
+            meta.cpu_idx
+        )
+    });
 
     unsafe extern "C" {
         fn __somehal_secondary(meta: &crate::smp::PerCpuMeta);

@@ -36,6 +36,5 @@ ax-io.workspace = true
 ax-lazyinit.workspace = true
 ax-log.workspace = true
 ax-net-runtime = { workspace = true, optional = true }
-axpoll.workspace = true
 ax-runtime = { workspace = true, features = ["drivers"] }
 thiserror.workspace = true

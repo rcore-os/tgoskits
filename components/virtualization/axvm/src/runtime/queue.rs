@@ -317,6 +317,8 @@ impl VcpuWakeTarget {
 
 /// Registration plus its fixed queue, protected by one short raw lock.
 pub(crate) struct VcpuSignalSlot {
+    #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+    pub(crate) wait_epoch: std::sync::atomic::AtomicUsize,
     state: RawSpinLock<VcpuSignalState>,
     pending: AtomicBool,
 }
@@ -346,6 +348,8 @@ impl SlotUpdate {
 impl VcpuSignalSlot {
     pub(crate) const fn new() -> Self {
         Self {
+            #[cfg(all(feature = "fault-injection", target_arch = "aarch64"))]
+            wait_epoch: std::sync::atomic::AtomicUsize::new(0),
             state: RawSpinLock::new(VcpuSignalState {
                 registration: None,
                 queue: FixedInterruptQueue::new(),

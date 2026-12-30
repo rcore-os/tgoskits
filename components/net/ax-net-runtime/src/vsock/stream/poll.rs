@@ -2,10 +2,10 @@
 
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 
-use super::VsockStreamTransport;
-use crate::{Shutdown, vsock::connection_manager::*};
+use super::VsockSocket;
+use crate::{Shutdown, SocketOps, vsock::connection_manager::*};
 
-impl Pollable for VsockStreamTransport {
+impl Pollable for VsockSocket {
     fn poll(&self) -> IoEvents {
         let Ok(conn) = self.get_connection() else {
             return IoEvents::empty();
@@ -111,7 +111,7 @@ impl Pollable for VsockStreamTransport {
     }
 }
 
-impl Drop for VsockStreamTransport {
+impl Drop for VsockSocket {
     fn drop(&mut self) {
         let _ = self.shutdown(Shutdown::Both);
 

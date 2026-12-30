@@ -4,7 +4,25 @@ include!(concat!(env!("OUT_DIR"), "/defines.rs"));
 
 pub const PABITS: usize = 48;
 
-const TO_PHYS_MASK: usize = (1 << PABITS) - 1;
+pub(super) const TO_PHYS_MASK: usize = (1 << PABITS) - 1;
+
+/// DMW translation keeps only the low PALEN bits. The boot ABI can encode
+/// at most PABITS of them, regardless of the page walker's VA width.
+pub(crate) fn dmw_contains(physical: &core::ops::Range<usize>) -> bool {
+    !physical.is_empty() && physical.end <= 1usize << loongArch64::cpu::get_palen().min(PABITS)
+}
+
+/// Check the full firmware alias before stripping its segment. An unknown
+/// prefix must never turn an out-of-range resource into a low physical one.
+pub(super) fn physical_alias(address: usize, size: usize) -> Option<usize> {
+    match address & !TO_PHYS_MASK {
+        0 | 0x2000_0000_0000_0000 | CSR_DMW0_BASE | CSR_DMW1_BASE | CSR_DMW2_BASE => {
+            let start = to_phys(address);
+            dmw_contains(&(start..start.checked_add(size)?)).then_some(start)
+        }
+        _ => None,
+    }
+}
 
 pub const fn to_phys(addr: usize) -> usize {
     addr & TO_PHYS_MASK

@@ -247,7 +247,7 @@ fn start_scheduler(cpu_id: usize, arg: usize) {
     #[cfg(any(feature = "ipi", feature = "wake-ipi"))]
     {
         ax_irq::ipi::init();
-        #[cfg(feature = "ipi")]
+        // IRQ handoffs need the provider even on wake-only builds.
         // SAFETY: only primary boot installs this provider. The IPI adapter
         // completes the caller-owned hard call on its target CPU before it
         // returns and leaves no deferred reference on error.

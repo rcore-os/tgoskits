@@ -25,7 +25,7 @@ pub fn block_error_to_vfs_error(error: BlockError) -> VfsError {
             IrqError::Timeout => VfsError::TimedOut,
             IrqError::NoMemory => VfsError::NoMemory,
             IrqError::NotFound => VfsError::NotFound,
-            IrqError::Controller => VfsError::Io,
+            IrqError::Controller | IrqError::Quarantined => VfsError::Io,
         },
     }
 }

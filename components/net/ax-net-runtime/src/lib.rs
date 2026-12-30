@@ -21,6 +21,9 @@ mod observe;
 pub mod options;
 mod poll_runtime;
 mod queue_runtime;
+#[cfg(feature = "irq-test")]
+#[doc(hidden)]
+pub use queue_runtime::irq_probe::QueueIrqProbe;
 mod readiness;
 mod router;
 mod service;

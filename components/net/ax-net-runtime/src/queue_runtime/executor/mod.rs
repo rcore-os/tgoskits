@@ -605,6 +605,33 @@ impl QueueGroupExecutor {
         outcome
     }
 
+    fn publish_rx(
+        shared: &PollGroupState,
+        ready: &mut SpscProducer<RxCompletion>,
+        completion: RxCompletion,
+    ) -> Result<(), RxCompletion> {
+        let len = completion.packet_len;
+        let metadata = completion.metadata;
+        #[cfg(feature = "irq-test")]
+        let matched = shared.probe.match_frame(&completion);
+        ready.push(completion)?;
+        #[cfg(feature = "irq-test")]
+        {
+            shared.probe.issued();
+            if let Some(word) = matched {
+                shared.probe.published(word);
+            }
+        }
+        shared.stats.record_rx_publish(metadata);
+        report_rx_publish(RxPublishReport {
+            metadata,
+            identity: shared.identity,
+            len,
+        });
+        shared.request_protocol();
+        Ok(())
+    }
+
     fn poll_inner(&mut self, cpu_budget: usize) -> GroupPollOutcome {
         if self.shared.is_disabled() {
             return GroupPollOutcome::Failed(0);
@@ -630,6 +657,8 @@ impl QueueGroupExecutor {
                 let Some(buffer) = tx.reclaim() else {
                     break;
                 };
+                #[cfg(feature = "irq-test")]
+                self.shared.probe.retired(1);
                 tx_completed += 1;
                 work += 1;
                 if let Err(buffer) = self.tx_free.push(buffer) {
@@ -652,6 +681,8 @@ impl QueueGroupExecutor {
                 let frame_len = request.buffer.len();
                 match tx.submit_with_options(request.buffer, request.options) {
                     Ok(()) => {
+                        #[cfg(feature = "irq-test")]
+                        self.shared.probe.issued();
                         submitted += 1;
                         work += 1;
                         self.shared.stats.record_tx_submit(request.options);
@@ -693,30 +724,19 @@ impl QueueGroupExecutor {
                 tx.flush();
             }
         }
-        if let Some(completion) = self.pending_rx.take() {
-            let len = completion.packet_len;
-            let metadata = completion.metadata;
-            match self.rx_ready.push(completion) {
-                Ok(()) => {
-                    self.shared.stats.record_rx_publish(metadata);
-                    report_rx_publish(RxPublishReport {
-                        metadata,
-                        identity: self.shared.identity,
-                        len,
-                    });
-                    self.shared.request_protocol();
-                }
-                Err(completion) => {
-                    self.pending_rx = Some(completion);
-                    return GroupPollOutcome::Blocked(work);
-                }
-            }
+        if let Some(completion) = self.pending_rx.take()
+            && let Err(completion) = Self::publish_rx(&self.shared, &mut self.rx_ready, completion)
+        {
+            self.pending_rx = Some(completion);
+            return GroupPollOutcome::Blocked(work);
         }
 
         let per_class = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
         let recycled =
             self.rx_recycler
                 .drain_into(&mut self.rx_recycle, &mut self.rx_spares, per_class);
+        #[cfg(feature = "irq-test")]
+        self.shared.probe.retired(recycled);
         work += recycled;
 
         let rx_budget = QUEUE_BUDGET.min(cpu_budget.saturating_sub(work));
@@ -730,20 +750,12 @@ impl QueueGroupExecutor {
                 match rx.recycle(pending.replacement) {
                     Ok(()) => {
                         work += 1;
-                        if let Some(completion) = pending.completion {
-                            let len = completion.packet_len;
-                            let metadata = completion.metadata;
-                            if let Err(completion) = self.rx_ready.push(completion) {
-                                self.pending_rx = Some(completion);
-                                return GroupPollOutcome::Blocked(work);
-                            }
-                            self.shared.stats.record_rx_publish(metadata);
-                            report_rx_publish(RxPublishReport {
-                                metadata,
-                                identity: self.shared.identity,
-                                len,
-                            });
-                            self.shared.request_protocol();
+                        if let Some(completion) = pending.completion
+                            && let Err(completion) =
+                                Self::publish_rx(&self.shared, &mut self.rx_ready, completion)
+                        {
+                            self.pending_rx = Some(completion);
+                            return GroupPollOutcome::Blocked(work);
                         }
                     }
                     Err(error) => {
@@ -838,7 +850,12 @@ impl QueueGroupExecutor {
             .irq_control
             .rearm_and_check(ax_time::monotonic_time_nanos())
         {
-            Ok(NetRearmResult::Idle) => {}
+            Ok(NetRearmResult::Idle) => {
+                #[cfg(feature = "irq-test")]
+                if self.shared.state.load(Ordering::Acquire) == super::STATE_IDLE {
+                    self.shared.probe.rearmed();
+                }
+            }
             Ok(NetRearmResult::WorkPending(_)) => {
                 self.shared.stats.rearm_race.fetch_add(1, Ordering::Relaxed);
                 self.shared.schedule_task();

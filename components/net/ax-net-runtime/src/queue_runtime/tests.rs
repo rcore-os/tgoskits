@@ -1,0 +1,150 @@
+//! Network registration must unwind every successfully bound endpoint.
+
+use irq_framework::{HwIrq, IrqDomainId};
+use rd_net::NetPollGroupId;
+
+use super::*;
+
+#[axtest::axtest]
+fn failed_initialization_unwinds_irq_leases_in_reverse_order() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Register(u32),
+        Enable(u32),
+        Synchronize(u32),
+        Release(u32),
+    }
+    use Event::*;
+
+    struct Endpoint;
+    impl rd_net::NetHardIrqHandler for Endpoint {
+        fn handle_irq(&mut self) -> NetHardIrqResult {
+            NetHardIrqResult::Spurious
+        }
+    }
+
+    struct Controller {
+        events: Arc<RawSpinLock<Vec<Event>>>,
+        fail: Event,
+    }
+
+    struct Lease {
+        id: u32,
+        owner: usize,
+        fail: Event,
+        events: Arc<RawSpinLock<Vec<Event>>>,
+    }
+
+    impl PinnedNetIrqRegistrar for Controller {
+        fn register(
+            &self,
+            _: String,
+            irq: IrqId,
+            owner: usize,
+            _: PinnedNetIrqAction,
+        ) -> Result<Box<dyn PinnedNetIrqRegistration>, PinnedNetIrqError> {
+            let id = irq.hwirq.0;
+            self.events.lock_irqsave().push(Register(id));
+            if self.fail == Register(id) {
+                return Err(irq_framework::IrqError::Busy.into());
+            }
+            Ok(Box::new(Lease {
+                id,
+                owner,
+                fail: self.fail,
+                events: self.events.clone(),
+            }))
+        }
+    }
+
+    impl PinnedNetIrqRegistration for Lease {
+        fn owner_cpu(&self) -> usize {
+            self.owner
+        }
+        fn enable(&self) -> Result<(), PinnedNetIrqError> {
+            self.events.lock_irqsave().push(Enable(self.id));
+            if self.fail == Enable(self.id) {
+                return Err(PinnedNetIrqError::Other);
+            }
+            Ok(())
+        }
+        fn disable_and_synchronize(&self) -> Result<(), PinnedNetIrqError> {
+            self.events.lock_irqsave().push(Synchronize(self.id));
+            Ok(())
+        }
+        fn unregister(self: Box<Self>) -> Result<(), PinnedNetIrqError> {
+            self.events.lock_irqsave().push(Release(self.id));
+            if self.fail == Register(3) && self.id == 2 {
+                // The failed hardware fence must not skip the remaining owners.
+                return Err(PinnedNetIrqError::Other);
+            }
+            Ok(())
+        }
+    }
+
+    for (fail, error, expected) in [
+        (
+            Register(3),
+            PinnedNetIrqError::Busy,
+            vec![
+                Register(1),
+                Register(2),
+                Register(3),
+                Synchronize(2),
+                Synchronize(1),
+                Release(2),
+                Release(1),
+            ],
+        ),
+        (
+            Enable(2),
+            PinnedNetIrqError::Other,
+            vec![
+                Register(1),
+                Register(2),
+                Register(3),
+                Enable(1),
+                Enable(2),
+                Synchronize(3),
+                Synchronize(2),
+                Synchronize(1),
+                Release(3),
+                Release(2),
+                Release(1),
+            ],
+        ),
+    ] {
+        let controller = Controller {
+            fail,
+            events: Arc::new(RawSpinLock::new(Vec::new())),
+        };
+        let mut endpoints = (1u16..=3).map(|id| {
+            let source_id = NetIrqSourceId::new(id);
+            let identity = NetQueueIdentity {
+                discovery_order: 0,
+                group_id: NetPollGroupId::new(id),
+                owner_cpu: 1,
+            };
+            let endpoint = NetHardIrqEndpoint::new(source_id, Box::new(Endpoint));
+            let group = PollGroupState::new(
+                identity,
+                Arc::new(QueueNotification::new()),
+                Some(false),
+                None,
+            );
+            IrqSource {
+                irq: IrqId::new(IrqDomainId(1), HwIrq(u32::from(id))),
+                name: format!("queue-{id}"),
+                owner_cpu: 1,
+                source_id,
+                groups: vec![(endpoint, Arc::new(group))],
+            }
+        });
+        let Err(failure) = register_and_enable_endpoints(&controller, &mut endpoints) else {
+            panic!("failed IRQ startup must prevent publication")
+        };
+        assert!(failure.synchronized);
+        assert!(matches!(failure.error, NetworkRuntimeError::IrqRegistration(e) if e == error));
+        assert_eq!(*controller.events.lock_irqsave(), expected);
+    }
+}

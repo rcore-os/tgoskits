@@ -174,25 +174,17 @@ impl VsockConnectionManager {
             .unwrap_or(false)
     }
 
-    /// accept a connection
-    pub fn accept(&mut self, port: u32) -> NetResult<(VsockConnId, VsockAddr)> {
-        let queue = self
+    /// Removes one pending connection and returns its registered handle.
+    pub fn accept(&self, port: u32) -> NetResult<(VsockConnId, Arc<Connection>)> {
+        let id = self
             .listen_queues
             .get(&port)
-            .ok_or(NetError::InvalidInput)?;
-
-        let conn_id = queue
-            .lock()
-            .accept_queue
-            .pop()
+            .and_then(|queue| queue.lock().accept_queue.pop())
             .ok_or(NetError::WouldBlock)?;
-
-        let conn = self.connections.get(&conn_id).ok_or(NetError::NotFound)?;
-
-        let peer_addr = conn.lock().peer_addr().ok_or(NetError::NotFound)?;
-
-        debug!("Accepted connection: {:?} from {:?}", conn_id, peer_addr);
-        Ok((conn_id, peer_addr))
+        let conn = self.get_connection(id).ok_or(NetError::NotFound)?;
+        let peer = conn.lock().peer_addr().ok_or(NetError::NotFound)?;
+        debug!("Accepted connection: {id:?} from {peer:?}");
+        Ok((id, conn))
     }
 
     /// create a new connection

@@ -360,7 +360,9 @@ fn wait_status(status: &AtomicU8) {
 
 fn release_registration(registration: Box<dyn PinnedNetIrqRegistration>) -> bool {
     if registration.disable_and_synchronize().is_ok() {
-        drop(registration);
+        if let Err(error) = registration.unregister() {
+            warn!("vsock IRQ release deferred: {error}");
+        }
         true
     } else {
         warn!("quarantining vsock IRQ registration after synchronization failure");
