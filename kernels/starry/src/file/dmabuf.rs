@@ -547,7 +547,17 @@ fn map_alloc_error(error: MmError) -> StarryError {
         MmError::NoMemory => StarryError::NoMemory,
         MmError::Unsupported => StarryError::OperationNotSupported,
         MmError::InvalidInput(_) => StarryError::InvalidInput,
-        _ => StarryError::BadState,
+        MmError::AlreadyExists => StarryError::AlreadyExists,
+        MmError::TlbShootdown(error) => {
+            log::warn!("dma-buf allocation blocked by TLB shootdown: {error}");
+            StarryError::Io
+        }
+        // Allocation paths take no userspace pointer; never disguise internal
+        // MM state or addressing failures as EFAULT (`Bad address`).
+        MmError::BadAddress | MmError::BadState(_) => {
+            log::warn!("dma-buf allocation failed: {error}");
+            StarryError::Io
+        }
     }
 }
 
@@ -853,5 +863,31 @@ mod tests {
         assert_eq!(begin_count.load(core::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(end_count.load(core::sync::atomic::Ordering::SeqCst), 2);
         assert!(matches!(*state.lock().unwrap(), CpuAccessState::Idle));
+    }
+
+    #[test]
+    fn map_alloc_error_does_not_disguise_internal_failures_as_efault() {
+        assert!(matches!(
+            map_alloc_error(MmError::NoMemory),
+            StarryError::NoMemory
+        ));
+        assert!(matches!(
+            map_alloc_error(MmError::Unsupported),
+            StarryError::OperationNotSupported
+        ));
+        assert!(matches!(
+            map_alloc_error(MmError::InvalidInput("size")),
+            StarryError::InvalidInput
+        ));
+        assert!(matches!(
+            map_alloc_error(MmError::BadState(
+                "direct-map run is not covered by whole live leaves"
+            )),
+            StarryError::Io
+        ));
+        assert!(matches!(
+            map_alloc_error(MmError::BadAddress),
+            StarryError::Io
+        ));
     }
 }

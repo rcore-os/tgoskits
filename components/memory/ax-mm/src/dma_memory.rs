@@ -79,6 +79,8 @@ enum SwitchOutcome {
 pub(crate) enum ConversionError {
     /// No descriptor changed; the write-back pages were returned to the allocator.
     Restored(MmError),
+    /// No descriptor changed because the untouched run did not cover whole live leaves.
+    NotWholeLeaf,
     /// The switch was unconfirmed; the record and the pages remain quarantined.
     Quarantined,
 }
@@ -87,6 +89,9 @@ impl From<ConversionError> for MmError {
     fn from(error: ConversionError) -> Self {
         match error {
             ConversionError::Restored(error) => error,
+            ConversionError::NotWholeLeaf => {
+                Self::BadState("direct-map run is not covered by whole live leaves")
+            }
             // In particular, never let a quarantined conversion appear as a
             // retryable NoMemory to the DMA candidate search. The cause was logged.
             ConversionError::Quarantined => {
@@ -271,12 +276,13 @@ impl NonCacheablePages {
             ConversionError::Restored(error)
         })?;
 
-        match switch_direct_map_run(
+        let (outcome, not_whole_leaf) = switch_direct_map_run_checked(
             segment,
             size,
             &mut scratch.0,
             SwitchDirection::FromWriteBack,
-        ) {
+        );
+        match outcome {
             SwitchOutcome::Applied => {
                 RETAINED_BYTES.fetch_add(size, Ordering::Relaxed);
                 Ok(Self {
@@ -291,7 +297,11 @@ impl NonCacheablePages {
                 // memory again and return through the owner this call holds.
                 drop(pages);
                 CONVERSION_FAILURES.fetch_add(1, Ordering::Relaxed);
-                Err(ConversionError::Restored(error))
+                if not_whole_leaf {
+                    Err(ConversionError::NotWholeLeaf)
+                } else {
+                    Err(ConversionError::Restored(error))
+                }
             }
             SwitchOutcome::Unconfirmed(error) => {
                 // The run may be partly non-cacheable and nothing proves which
@@ -435,17 +445,17 @@ fn preflight_direct_map_run(
     segment: PageSegment,
     size: usize,
     expected_flags: MappingFlags,
-) -> MmResult<usize> {
+) -> Result<usize, crate::aspace::DirectMapRunError> {
     #[cfg(target_arch = "riscv64")]
     let matches = aspace.shares_active_kernel_tables(segment.virtual_start, size);
     #[cfg(not(target_arch = "riscv64"))]
     let matches = aspace.page_table_root() == crate::KernelMmu::read_kernel_page_table();
     if !matches {
-        return Err(MmError::BadState(
+        return Err(crate::aspace::DirectMapRunError::Other(MmError::BadState(
             "the loaded page-table root is not the kernel address space",
-        ));
+        )));
     }
-    aspace.verify_direct_map_run(
+    aspace.verify_direct_map_run_checked(
         segment.virtual_start,
         segment.physical_start,
         size,
@@ -460,7 +470,16 @@ fn switch_direct_map_run(
     scratch: &mut LeafReplacementScratch<ArchPagingMeta>,
     direction: SwitchDirection,
 ) -> SwitchOutcome {
-    transition_direct_map(
+    switch_direct_map_run_checked(segment, size, scratch, direction).0
+}
+
+fn switch_direct_map_run_checked(
+    segment: PageSegment,
+    size: usize,
+    scratch: &mut LeafReplacementScratch<ArchPagingMeta>,
+    direction: SwitchDirection,
+) -> (SwitchOutcome, bool) {
+    transition_direct_map_checked(
         segment,
         size,
         direction,
@@ -471,6 +490,7 @@ fn switch_direct_map_run(
 
 /// Serialize the descriptor change and its range registration together. A
 /// returning owner must claim the same kind of record it published.
+#[cfg(target_arch = "aarch64")]
 fn transition_direct_map(
     segment: PageSegment,
     size: usize,
@@ -478,10 +498,21 @@ fn transition_direct_map(
     external: DirectMapState,
     change: impl FnOnce(&mut PageTable) -> Option<Result<(), LeafReplacementError>>,
 ) -> SwitchOutcome {
+    transition_direct_map_checked(segment, size, direction, external, change).0
+}
+
+fn transition_direct_map_checked(
+    segment: PageSegment,
+    size: usize,
+    direction: SwitchDirection,
+    external: DirectMapState,
+    change: impl FnOnce(&mut PageTable) -> Option<Result<(), LeafReplacementError>>,
+) -> (SwitchOutcome, bool) {
     if !kernel_aspace_initialized() {
-        return SwitchOutcome::NotStarted(MmError::BadState(
-            "kernel address space is not initialized",
-        ));
+        return (
+            SwitchOutcome::NotStarted(MmError::BadState("kernel address space is not initialized")),
+            false,
+        );
     }
 
     // Growing the record table needs an allocation, which must not happen under
@@ -519,9 +550,12 @@ fn transition_direct_map(
                             // confirmed restore. A missing or non-live record is
                             // therefore an invariant violation; the caller leaks
                             // the owner and no other range is created or changed.
-                            return SwitchOutcome::NotStarted(MmError::BadState(
-                                "the direct-map record of this run is gone",
-                            ));
+                            return (
+                                SwitchOutcome::NotStarted(MmError::BadState(
+                                    "the direct-map record of this run is gone",
+                                )),
+                                false,
+                            );
                         }
                     }
                 }
@@ -536,13 +570,16 @@ fn transition_direct_map(
                     if aspace.page_table_root() == crate::KernelMmu::read_kernel_page_table() {
                         Ok(())
                     } else {
-                        Err(MmError::BadState("kernel translation root changed"))
+                        Err(crate::aspace::DirectMapRunError::Other(MmError::BadState(
+                            "kernel translation root changed",
+                        )))
                     }
                 }
                 _ => preflight_direct_map_run(&aspace, segment, size, expected_flags).map(|_| ()),
             };
             let index = match (claimed, preflight) {
-                (Some(index), Err(error)) => {
+                (Some(index), Err(preflight_error)) => {
+                    let error = preflight_error.into_mm_error();
                     // The restore cannot even start, yet its leaves are still
                     // unavailable for write-back access, so the same disposition table quarantines it.
                     apply_record_disposition(
@@ -552,10 +589,19 @@ fn transition_direct_map(
                         &SwitchOutcome::NotStarted(error),
                         external,
                     );
-                    return SwitchOutcome::NotStarted(error);
+                    return (SwitchOutcome::NotStarted(error), false);
                 }
                 (Some(index), Ok(())) => index,
-                (None, Err(error)) => return SwitchOutcome::NotStarted(error),
+                (None, Err(preflight_error)) => {
+                    let not_whole_leaf = matches!(
+                        preflight_error,
+                        crate::aspace::DirectMapRunError::NotWholeLeaf
+                    );
+                    return (
+                        SwitchOutcome::NotStarted(preflight_error.into_mm_error()),
+                        not_whole_leaf,
+                    );
+                }
                 (None, Ok(())) => {
                     let record = DirectMapRecord::new(
                         segment.virtual_start,
@@ -574,7 +620,7 @@ fn transition_direct_map(
                         // Another range is already recorded here, so this run
                         // may not take the same addresses or frames.
                         RecordInsertion::Rejected(error) => {
-                            return SwitchOutcome::NotStarted(error);
+                            return (SwitchOutcome::NotStarted(error), false);
                         }
                         RecordInsertion::NeedCapacity { needed } => {
                             drop(aspace);
@@ -583,7 +629,7 @@ fn transition_direct_map(
                                     spare = Some(table);
                                     continue;
                                 }
-                                Err(error) => return SwitchOutcome::NotStarted(error),
+                                Err(error) => return (SwitchOutcome::NotStarted(error), false),
                             }
                         }
                     }
@@ -606,12 +652,12 @@ fn transition_direct_map(
             (outcome, replaced)
         };
         drop(replaced);
-        return outcome;
+        return (outcome, false);
     }
 
     // Every attempt found the record table grown by another CPU and could not
     // register inside the reservation it observed.
-    SwitchOutcome::NotStarted(MmError::NoMemory)
+    (SwitchOutcome::NotStarted(MmError::NoMemory), false)
 }
 
 /// Replaces the run on the live kernel table in the validated TLB domain.
