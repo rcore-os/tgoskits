@@ -773,7 +773,11 @@ fn publish_rename(
             .find(|(_, winner)| winner.as_ref().is_some_and(|winner| winner.ptr_eq(entry)));
         if let Some((destination, _)) = destination {
             if !entry.is_linked_at(&destination.parent, destination.key.as_str()) {
-                let retired = entry.relocate(destination.parent.clone(), destination.key.0.clone());
+                let retired = entry.relocate(
+                    destination.parent.clone(),
+                    destination.key.0.clone(),
+                    destination.policy,
+                );
                 txn.defer(move || drop(retired));
             }
         } else {

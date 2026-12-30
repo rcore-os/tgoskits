@@ -216,6 +216,51 @@ fn scripted_transaction_fs(domain: &Arc<VfsDomain>) -> Filesystem {
     })
 }
 #[test]
+fn renamed_directory_uses_the_destination_binding_policy() {
+    let domain = VfsDomain::new();
+    let fs = scripted_transaction_fs(&domain);
+    let root = Mountpoint::new_root(&fs).root_location();
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let child = root.create("fixed", CreateSpec::Directory, attr).unwrap();
+    let pin = crate::PinnedLocation::new(child.clone()).unwrap();
+    assert!(pin.confirms_origin(&domain, domain.stable_epoch()));
+
+    // The scripted backend commits the move before reporting a storage error.
+    assert_eq!(
+        root.rename("fixed", &root, "tracked"),
+        Err(VfsError::StorageFull)
+    );
+    assert!(root.lookup_no_follow("tracked").unwrap().ptr_eq(&child));
+    let epoch = domain.stable_epoch();
+    assert!(!pin.confirms_origin(&domain, epoch));
+    child
+        .validate_namespace_origin_in(domain.read_namespace().access())
+        .unwrap();
+
+    // An independent view removes the new name, without publishing in this
+    // domain. A retained pin must no longer certify the disconnected entry.
+    let backend = root
+        .entry()
+        .as_dir()
+        .unwrap()
+        .downcast::<ScriptedDirectory>()
+        .unwrap();
+    let retired = backend.entries.lock().remove("tracked").unwrap();
+    assert!(retired.ptr_eq(child.entry()));
+    assert!(matches!(
+        root.lookup_no_follow("tracked"),
+        Err(VfsError::NotFound)
+    ));
+    assert_eq!(domain.stable_epoch(), epoch);
+    assert!(!pin.confirms_origin(&domain, epoch));
+    assert_eq!(
+        child.validate_namespace_origin_in(domain.read_namespace().access()),
+        Err(VfsError::NotFound)
+    );
+    root.entry().as_dir().unwrap().clear_cached_entries();
+}
+
+#[test]
 fn shared_native_slot_revalidation_retires_only_the_old_view_binding() {
     let domain = VfsDomain::new();
     let initial = Arc::new(());
@@ -389,6 +434,27 @@ impl NodeOps for ScriptedDirectory {
 }
 
 impl DirNodeOps for ScriptedDirectory {
+    fn namespace_lookup_policy(&self, name: &str) -> NamespaceLookupPolicy {
+        if name == "tracked" {
+            NamespaceLookupPolicy::Revalidate
+        } else {
+            NamespaceLookupPolicy::Permanent
+        }
+    }
+
+    fn revalidate_child_in(
+        &self,
+        _: NamespaceAccess<'_>,
+        key: &NameKey,
+        expected: &DirEntry,
+    ) -> VfsResult<bool> {
+        Ok(self
+            .entries
+            .lock()
+            .get(key.as_str())
+            .is_some_and(|entry| entry.ptr_eq(expected)))
+    }
+
     fn supports_async_namespace(&self) -> bool {
         true
     }
