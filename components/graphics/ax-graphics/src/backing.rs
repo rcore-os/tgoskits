@@ -31,7 +31,7 @@ impl MappableBacking {
             })?;
         let mapping = storage
             .shared_buffer()
-            .attach(dma, DmaDirection::Bidirectional)
+            .attach_with_owner(dma, DmaDirection::Bidirectional, ())
             .map_err(|error| match error {
                 DmaAccessError::Dma(DmaError::NoMemory) => GpuError::OutOfMemory,
                 _ => GpuError::Unsupported,
@@ -51,7 +51,9 @@ impl MappableBacking {
         dma: &DeviceDma,
         direction: DmaDirection,
     ) -> Result<DmaMapping, DmaAccessError> {
-        self.storage.shared_buffer().attach(dma, direction)
+        self.storage
+            .shared_buffer()
+            .attach_with_owner(dma, direction, ())
     }
 
     /// CPU pages for mmap and PRIME export, independent of bus offsets.
