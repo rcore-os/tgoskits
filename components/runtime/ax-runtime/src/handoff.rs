@@ -9,9 +9,10 @@
 /// the general bound-device policy. Actual shutdown must still drain requests
 /// and confirm device quiescence.
 pub fn supported() -> bool {
-    if ax_percpu::cpu_num() != 1 || !crate::devices::supports_shutdown() {
-        return false;
-    }
+    ax_percpu::cpu_num() == 1 && crate::devices::supports_shutdown() && storage_supported()
+}
+
+fn storage_supported() -> bool {
     cfg_select! {
         all(feature = "uspace", feature = "fs") => ax_plat::boot::uspace_handoff_device()
             .is_some_and(ax_fs_ng::root::block_handoff_supported),
