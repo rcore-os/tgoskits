@@ -157,10 +157,11 @@ impl File {
 
     /// Checks that the file has the required `flags` and returns the backend.
     pub fn access(&self, flags: FileFlags) -> VfsResult<&FileBackend> {
-        if self.flags().contains(flags) && !self.is_path() {
-            if !self.location().node_type().is_device()
+        let opened = self.flags();
+        if opened.contains(flags) && !opened.contains(FileFlags::PATH) {
+            if flags.intersects(FileFlags::WRITE | FileFlags::APPEND)
+                && !self.location().node_type().is_device()
                 && self.inner.location().is_readonly()
-                && flags.intersects(FileFlags::WRITE | FileFlags::APPEND)
             {
                 return Err(VfsError::ReadOnlyFilesystem);
             }
