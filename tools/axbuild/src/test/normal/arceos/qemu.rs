@@ -332,6 +332,7 @@ category='task'
             &arceos,
             "riscv64gc-unknown-none-elf",
             rust_qemu_case(cli_qemu_path),
+            [],
         )
         .unwrap();
         resolved.request.smp = Some(3);
