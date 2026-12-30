@@ -316,13 +316,68 @@ static int finish(pid_t *child, int slave, const struct termios *before)
     return -1;
 }
 
+/* Kill only our direct CLI child. A checkpoint holds the writer inside the
+ * command until the CLI dies. Reap any adopted children before resuming. */
+static int crash_cli(const char *binary)
+{
+    pid_t child = fork();
+    if (child < 0) {
+        perror("fork Codex");
+        return 1;
+    }
+    if (!child) {
+        if (setsid() >= 0)
+            execl(binary, binary, "exec", "--dangerously-bypass-approvals-and-sandbox",
+                  "--json", "Append 2 once.", (char *)NULL);
+        perror("start Codex");
+        _exit(127);
+    }
+
+    int sent = 0, killed = 0;
+    /* run_step owns the noninteractive timeout, including CLI startup. */
+    int64_t start = now_ms();
+    while (!interrupted) {
+        int status;
+        pid_t done = waitpid(child, &status, WNOHANG);
+        if (done == child) {
+            child = 0;
+            killed = sent && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+            if (!killed)
+                fprintf(stderr, "Unexpected Codex exit (status=%d)\n", status);
+            break;
+        }
+        if (done < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("wait for Codex");
+            if (errno == ECHILD)
+                child = 0;
+            break;
+        }
+        if (!sent && access("checkpoint", F_OK) == 0) {
+            if (kill(child, SIGKILL)) {
+                perror("kill Codex at checkpoint");
+                break;
+            }
+            sent = 1;
+            fprintf(stderr, "CODEX_CRASH_CHECKPOINT elapsed_ms=%lld\n",
+                    (long long)(now_ms() - start));
+        }
+        poll(NULL, 0, 20);
+    }
+    if (!killed)
+        fprintf(stderr, "Crash incomplete (sent=%d signal=%d elapsed_ms=%lld)\n",
+                sent, (int)interrupted, (long long)(now_ms() - start));
+    return cleanup(child) || !killed || interrupted;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc == 3 ? argv[2] : "tui";
     if ((argc != 2 && argc != 3) ||
         (strcmp(mode, "tui") && strcmp(mode, "control") &&
-         strcmp(mode, "interrupt") && strcmp(mode, "stop"))) {
-        fputs("Usage: codex-tui-drive CODEX_BINARY [tui|control|interrupt|stop]\n", stderr);
+         strcmp(mode, "interrupt") && strcmp(mode, "stop") && strcmp(mode, "crash"))) {
+        fputs("Usage: codex-tui-drive CODEX_BINARY [tui|control|interrupt|stop|crash]\n", stderr);
         return 2;
     }
     struct winsize size = {.ws_row = 40, .ws_col = 120};
@@ -332,8 +387,13 @@ int main(int argc, char **argv)
     struct sigaction action = {.sa_handler = request_stop};
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL) ||
-        prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) ||
-        openpty(&master, &slave, NULL, NULL, &size) || tcgetattr(slave, &before) ||
+        prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) {
+        perror("prepare Codex supervisor");
+        return 1;
+    }
+    if (!strcmp(mode, "crash"))
+        return crash_cli(argv[1]);
+    if (openpty(&master, &slave, NULL, NULL, &size) || tcgetattr(slave, &before) ||
         fcntl(master, F_SETFL, O_NONBLOCK) < 0) {
         perror("prepare PTY");
         return 1;
