@@ -354,7 +354,7 @@ impl DeviceDriver for TunFile {
                 let ifr = UserPtr::<Ifreq>::from(arg).read(current)?;
                 let flags = ifreq_flags(&ifr);
                 let gate = self.network.tun_control();
-        let _control = gate.lock();
+                let _control = gate.lock();
                 let attachment = self.attached().map_err(|_| VfsError::InvalidInput)?;
                 if flags & (IFF_ATTACH_QUEUE | IFF_DETACH_QUEUE) == 0
                     || !attachment
@@ -371,7 +371,7 @@ impl DeviceDriver for TunFile {
                     TUNGETIFF => self.get_iff(current, arg, &attachment),
                     TUNSETPERSIST => {
                         let gate = self.network.tun_control();
-        let _control = gate.lock();
+                        let _control = gate.lock();
                         attachment.shared.set_persist(arg != 0);
                         Ok(0)
                     }

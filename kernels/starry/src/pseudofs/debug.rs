@@ -185,7 +185,10 @@ fn render_queue_snapshots(
             stats.tx_checksum,
             stats.tx_tso,
             // Each published frame has exactly one checksum verdict.
-            stats.rx_checksum_passed.wrapping_add(stats.rx_checksum_failed).wrapping_add(stats.rx_checksum_unknown),
+            stats
+                .rx_checksum_passed
+                .wrapping_add(stats.rx_checksum_failed)
+                .wrapping_add(stats.rx_checksum_unknown),
             stats.tx_submitted,
         )
         .expect("write to String cannot fail");
@@ -1462,8 +1465,8 @@ mod net_queue_tests {
                 "rx_checksum_unknown",
                 "tx_checksum",
                 "tx_tso",
-    "rx_packets",
-    "tx_submitted",
+                "rx_packets",
+                "tx_submitted",
             ]
         );
 
