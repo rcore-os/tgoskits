@@ -64,9 +64,11 @@ struct AckClock {
     mss: usize,
     smaller: usize,
     window: usize,
+    unacked: usize,
     quick: u8,
     pending: bool,
     pushed: bool,
+    pushed_twice: bool,
     interactive: bool,
 }
 
@@ -84,15 +86,29 @@ impl AckClock {
         let previous = core::mem::take(&mut self.smaller);
         if len >= self.mss {
             self.mss = len;
+            self.pushed |= push;
+            return;
         } else if len >= DEFAULT_MSS || (len >= MIN_RCV_MSS && !push) {
             self.smaller = len;
             if len == previous {
                 self.mss = len;
+                return;
             }
         }
+        // A short tail counts as PUSHED even without an explicit PSH.
+        self.pushed_twice |= self.pushed;
+        self.pushed = true;
     }
 
-    fn data(&mut self, now: u64, len: usize, push: bool, rto: u64, srtt: u64) -> bool {
+    fn data(
+        &mut self,
+        now: u64,
+        len: usize,
+        push: bool,
+        rto: u64,
+        srtt: u64,
+        window_advances: bool,
+    ) -> bool {
         self.measure(len, push);
         let gap = now - self.last_recv;
         self.last_recv = now;
@@ -107,20 +123,30 @@ impl AckClock {
             self.quickack();
         }
 
-        // Short writes must not wait behind Nagle. A pending full segment
-        // already owns the ACK clock, so its successor confirms both.
-        let immediate = self.pending || len < self.mss || (self.quick != 0 && !self.interactive);
+        self.unacked += len;
+        // An ACK waiting for device space must stay immediately eligible.
+        let blocked = self.pending && self.deadline.is_none();
         self.pending = true;
-        self.pushed = push;
-        if !immediate {
-            let delay = if srtt == 0 {
-                self.ato
-            } else {
-                self.ato.min(srtt.max(DELACK_MIN_MS))
-            };
-            self.deadline = Some(now + delay);
+        if blocked
+            || (self.unacked > self.mss && window_advances)
+            || (self.quick != 0 && !self.interactive)
+        {
+            return true;
         }
-        immediate
+        let delay = if srtt == 0 {
+            self.ato
+        } else {
+            self.ato.min(srtt.max(DELACK_MIN_MS))
+        };
+        let mut deadline = now + delay;
+        if let Some(old) = self.deadline {
+            if old <= now + delay / 4 {
+                return true;
+            }
+            deadline = deadline.min(old);
+        }
+        self.deadline = Some(deadline);
+        false
     }
 
     fn sent(&mut self, now: u64, data: bool) {
@@ -133,7 +159,9 @@ impl AckClock {
                 self.ato = DELACK_MIN_MS;
             }
         }
+        self.unacked = 0;
         self.pending = false;
+        self.pushed_twice = false;
         self.pushed = false;
         self.deadline = None;
     }
@@ -232,9 +260,13 @@ impl Tcp {
         // Compare with the last advertised right edge, so small reads
         // accumulate and reopening a scaled zero window wakes the peer.
         let units = (free >> self.local_scale).min(u16::MAX as usize);
-        let reopened = units != 0 && (units << self.local_scale) >= 2 * self.ack.window;
+        let remaining = self.ack.window.saturating_sub(self.ack.unacked);
+        let reopened = units != 0 && (units << self.local_scale) >= 2 * remaining;
+        let drained = self.rx.is_empty()
+            && self.gaps.is_empty()
+            && (self.ack.pushed_twice || (self.ack.pushed && !self.ack.interactive));
         copied != 0
-            && (reopened || (self.rx.is_empty() && self.ack.pushed && !self.ack.interactive))
+            && (reopened || (self.ack.pending && (self.ack.unacked > self.ack.mss || drained)))
     }
 
     fn user_deadline(&self) -> Option<u64> {
@@ -1317,7 +1349,6 @@ impl Stack {
         }
         let mut ack_now = active_open || !data.is_empty() || flags & FIN != 0;
         if !t.eof && (!data.is_empty() || flags & FIN != 0) {
-            let previous_rcv = t.rcv;
             let in_order = seq == t.rcv && t.gaps.is_empty();
             t.tos = f.tos();
             t.interface = interface;
@@ -1340,13 +1371,12 @@ impl Stack {
                 && !data.is_empty()
                 && t.rcv == seq.wrapping_add(data.len() as u32)
             {
-                ack_now = t.ack.data(now, data.len(), flags & PSH != 0, t.rto, t.srtt)
-                    || free < t.ack.mss.max(1 << t.local_scale);
+                let units = (free >> t.local_scale).min(u16::MAX as usize);
+                let advances = t.rx.is_empty() || (units << t.local_scale) >= t.ack.window;
+                ack_now = t
+                    .ack
+                    .data(now, data.len(), flags & PSH != 0, t.rto, t.srtt, advances);
             }
-            t.ack.window = t
-                .ack
-                .window
-                .saturating_sub(t.rcv.wrapping_sub(previous_rcv) as usize);
         }
         if let Some(parent) = accepted {
             #[cfg(feature = "metrics")]

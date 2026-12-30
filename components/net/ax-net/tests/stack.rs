@@ -709,7 +709,14 @@ fn tcp_ack_clock_pairs_stream_segments_and_cancels_on_reply() {
     let child = s.accept(server).unwrap();
     let full = vec![1; s.tcp_info(client).unwrap().mss];
     // A large receive window reaches the Linux cap of 16 quick ACKs.
-    for expected in [0; 16].into_iter().chain([1, 0, 1]) {
+    for _ in 0..16 {
+        s.send(client, &full, LOCAL, None).unwrap();
+        loopback(&mut s);
+        assert_eq!(s.tcp_info(client).unwrap().unacked, 0);
+    }
+    // Reading ahead lets the receiver advance its advertised window.
+    s.consume(child, full.len() * 16).unwrap();
+    for expected in [1, 0, 1] {
         s.send(client, &full, LOCAL, None).unwrap();
         loopback(&mut s);
         assert_eq!(s.tcp_info(client).unwrap().unacked, expected);
@@ -725,17 +732,42 @@ fn tcp_ack_clock_pairs_stream_segments_and_cancels_on_reply() {
     loopback(&mut s);
     // Timer expiry doubled the ATO. The measured 100 ms RTT permits it.
     assert_eq!(s.next_deadline(), Some(220));
-    s.consume(child, full.len() * 20).unwrap();
+    s.consume(child, full.len() * 4).unwrap();
     loopback(&mut s);
     assert_eq!(s.next_deadline(), None);
 
-    // Two repeated smaller segments establish a new receive MSS.
-    for expected in [0, 1] {
-        s.send(client, &full[..1000], LOCAL, None).unwrap();
-        loopback(&mut s);
-        assert_eq!(s.tcp_info(client).unwrap().unacked, expected);
-    }
+    // A short tail is acknowledged on drain, not on arrival.
+    s.send(client, &full[..1000], LOCAL, None).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.tcp_info(client).unwrap().unacked, 1);
+    s.consume(child, 999).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.tcp_info(client).unwrap().unacked, 1);
+    s.consume(child, 1).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.tcp_info(client).unwrap().unacked, 0);
+
+    // A reply carries the pending ACK and enters ping-pong mode.
+    s.send(client, &full[..1000], LOCAL, None).unwrap();
+    loopback(&mut s);
+    assert_eq!(s.tcp_info(client).unwrap().unacked, 1);
     s.send(child, b"reply", LOCAL, None).unwrap();
     loopback(&mut s);
+    assert_eq!(s.next_deadline(), None);
+    s.consume(child, 1000).unwrap();
+
+    // One short request can wait for a reply. Two tails force an ACK
+    // on drain even in ping-pong mode.
+    let mut opts = *s.options(client).unwrap();
+    opts.nodelay = true;
+    s.set_options(client, opts).unwrap();
+    for outstanding in 1..=2 {
+        s.send(client, b"x", LOCAL, None).unwrap();
+        loopback(&mut s);
+        assert_eq!(s.tcp_info(client).unwrap().unacked, outstanding);
+        s.consume(child, 1).unwrap();
+        loopback(&mut s);
+        assert_eq!(s.tcp_info(client).unwrap().unacked, 2 - outstanding);
+    }
     assert_eq!(s.next_deadline(), None);
 }
