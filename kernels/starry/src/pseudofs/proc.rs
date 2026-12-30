@@ -48,6 +48,7 @@ mod directory;
 #[cfg(all(test, not(axtest)))]
 mod host_tests;
 mod inode;
+mod loadavg;
 mod magic;
 mod memory;
 mod schema;
@@ -361,9 +362,9 @@ fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
                         ThreadState::New | ThreadState::Running | ThreadState::Waking
                     )
                 })
-                .count();
-            let total = all_tasks.len();
-            Ok(format!("0.00 0.00 0.00 {running}/{total} 1\n"))
+                .count() as u64;
+            let total = all_tasks.len() as u64;
+            Ok(loadavg::render(running, total))
         }),
     );
     root.add(
