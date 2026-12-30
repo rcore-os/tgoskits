@@ -200,7 +200,7 @@ impl Streams {
         if !stream.established || stream.closed {
             return Err(Error::NotConnected);
         }
-        let flags = (u32::from(receive) * NO_RX | u32::from(send) * NO_TX) & !stream.local;
+        let flags = ((u32::from(receive) * NO_RX) | (u32::from(send) * NO_TX)) & !stream.local;
         if flags != 0 {
             stream.local |= flags;
             if receive {
