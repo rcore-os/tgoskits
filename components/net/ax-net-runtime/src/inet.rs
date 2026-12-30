@@ -309,7 +309,7 @@ impl<const P: u8> Inet<P> {
             && !self.ns.control.owns(addr.ip().to_canonical())
             && addr.ip() != Ipv4Addr::BROADCAST
         {
-            return Err(NetError::NoSuchDeviceOrAddress);
+            return Err(NetError::AddrNotAvailable);
         }
         let auto = addr.port() == 0 && P != 255;
         for _ in 0..if auto { 16384 } else { 1 } {

@@ -52,6 +52,10 @@ impl PosixError {
             #[cfg(feature = "fs")]
             Self::Vfs(error) => vfs_error_to_errno(error),
             #[cfg(feature = "net")]
+            Self::Net(NetError::AddrNotAvailable) => Errno::EADDRNOTAVAIL,
+            #[cfg(feature = "net")]
+            Self::Net(NetError::NetworkUnreachable) => Errno::ENETUNREACH,
+            #[cfg(feature = "net")]
             Self::Net(error) => io_error_to_errno(error.into()),
             Self::Io(error) => io_error_to_errno(error),
         }
