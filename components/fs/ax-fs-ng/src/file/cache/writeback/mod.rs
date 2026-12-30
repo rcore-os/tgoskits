@@ -38,6 +38,13 @@ impl Pressure {
     }
 }
 
+// Decide whether to assist before taking writeback ownership. Only the
+// owner samples the current dirty list and reserves selection storage.
+enum Balance {
+    Capacity,
+    Watermark,
+}
+
 struct WritebackPage {
     number: u32,
     paddr: usize,
@@ -82,12 +89,13 @@ impl CachedFileShared {
     }
 
     pub(super) async fn balance_async(&self, pressure: Pressure) -> VfsResult<()> {
-        let Some(selected) = self.balance_target(&pressure)? else {
+        let Some(target) = self.balance_target(&pressure) else {
             return Ok(());
         };
         let Some(_round) = self.writeback_lock.try_reserve() else {
             return Ok(());
         };
+        let selected = self.oldest_dirty_pages(target)?;
         let mut round =
             WritebackPages::begin_locked(self, Some(&selected), self.io_lock.lock_async().await)?;
         round.protect(WritebackProtection::Required)?;
@@ -110,7 +118,7 @@ impl CachedFileShared {
     }
 
     fn balance_sync(&self, pressure: Pressure) -> VfsResult<()> {
-        let Some(selected) = self.balance_target(&pressure)? else {
+        let Some(target) = self.balance_target(&pressure) else {
             return Ok(());
         };
         // Buffered redirty can occur inside an explicit round's backing call.
@@ -118,6 +126,7 @@ impl CachedFileShared {
         let Some(_writeback) = self.writeback_lock.try_lock() else {
             return Ok(());
         };
+        let selected = self.oldest_dirty_pages(target)?;
         let mut round = WritebackPages::begin(self, Some(&selected))?;
         round.protect(WritebackProtection::Required)?;
         round.write_back()?;
@@ -128,30 +137,29 @@ impl CachedFileShared {
         Ok(())
     }
 
-    fn balance_target(&self, pressure: &Pressure) -> VfsResult<Option<Vec<u32>>> {
-        let dirty_count = pressure.dirty_count;
-        let flush_to_low_watermark = dirty_count >= DIRTY_PAGE_BACKGROUND_WATERMARK;
+    fn balance_target(&self, pressure: &Pressure) -> Option<Balance> {
+        let dirty = pressure.dirty_count;
+        let assist = dirty >= DIRTY_PAGE_BACKGROUND_WATERMARK;
         #[cfg(feature = "vfs")]
-        let flush_to_low_watermark = if flush_to_low_watermark {
-            self.request_background_writeback();
-            if super::writeback_worker::request_background_writeback() {
-                dirty_count >= DIRTY_PAGE_HARD_WATERMARK
+        let assist = assist && {
+            // The worker clears the request when it takes this file, before
+            // starting I/O. Redirty during that round can request another.
+            let pending = !self.request_background_writeback();
+            if pending || super::writeback_worker::request_background_writeback() {
+                dirty >= DIRTY_PAGE_HARD_WATERMARK
             } else {
                 self.take_background_writeback_request();
                 true
             }
-        } else {
-            false
         };
-        if (!pressure.over_capacity && !flush_to_low_watermark) || self.has_mapping_endpoint() {
-            return Ok(None);
+        if (!assist && !pressure.over_capacity) || self.has_mapping_endpoint() {
+            return None;
         }
-        let count = if flush_to_low_watermark {
-            dirty_count.saturating_sub(DIRTY_PAGE_LOW_WATERMARK)
+        Some(if assist {
+            Balance::Watermark
         } else {
-            1
-        };
-        self.oldest_dirty_pages(count).map(Some)
+            Balance::Capacity
+        })
     }
 
     fn trim_capacity(&self) {
@@ -170,38 +178,62 @@ impl CachedFileShared {
         }
     }
 
-    #[cfg(any(test, feature = "vfs"))]
+    #[cfg(test)]
     pub(super) fn dirty_page_count(&self) -> usize {
         self.page_cache.lock().dirty_count()
     }
 
-    fn oldest_dirty_pages(&self, count: usize) -> VfsResult<Vec<u32>> {
+    fn oldest_dirty_pages(&self, target: Balance) -> VfsResult<Vec<u32>> {
         // This is only a selection hint. The round revalidates dirtiness
         // and pins frames under I/O exclusion before dispatch.
         let mut selected = Vec::new();
-        selected
-            .try_reserve_exact(count)
-            .map_err(|_| VfsError::NoMemory)?;
-        selected.extend(
-            self.page_cache
-                .lock()
+        loop {
+            let cache = self.page_cache.lock();
+            let dirty = cache.dirty_count();
+            let count = match target {
+                Balance::Watermark if dirty >= DIRTY_PAGE_BACKGROUND_WATERMARK => {
+                    dirty - DIRTY_PAGE_LOW_WATERMARK
+                }
+                Balance::Capacity if cache.len() > cache.cap().get() => dirty.min(1),
+                _ => 0,
+            };
+            if count == 0 {
+                return Ok(selected);
+            }
+            if count > selected.capacity() {
+                drop(cache);
+                selected
+                    .try_reserve_exact(count)
+                    .map_err(|_| VfsError::NoMemory)?;
+                continue;
+            }
+
+            // New writes promote their pages. For sparse dirty sets, skip
+            // the newest dirty pages and stop at the last dirty page. This
+            // avoids traversing a long clean tail on every writeback pass.
+            let numbers = cache
                 .iter()
-                .rev()
-                .filter_map(|(&number, page)| page.dirty.then_some(number))
-                .take(count),
-        );
-        Ok(selected)
+                .filter_map(|(&number, page)| page.dirty.then_some(number));
+            if cache.len() - dirty < dirty - count {
+                selected.extend(numbers.rev().take(count));
+            } else {
+                selected.extend(numbers.skip(dirty - count).take(count));
+            }
+            drop(cache);
+            // Dispatch in file order without allocating a second list.
+            selected.sort_unstable();
+            return Ok(selected);
+        }
     }
 
     #[cfg(feature = "vfs")]
     pub(super) fn writeback_dirty_for_background(&self) -> VfsResult<()> {
         let _writeback = self.writeback_lock.lock()?;
         self.settle_resize_sync()?;
-        let count = self.dirty_page_count();
-        if count < DIRTY_PAGE_BACKGROUND_WATERMARK {
+        let selected = self.oldest_dirty_pages(Balance::Watermark)?;
+        if selected.is_empty() {
             return Ok(());
         }
-        let selected = self.oldest_dirty_pages(count - DIRTY_PAGE_LOW_WATERMARK)?;
         self.writeback_registered_pages(Some(&selected), WritebackProtection::Opportunistic)
     }
 

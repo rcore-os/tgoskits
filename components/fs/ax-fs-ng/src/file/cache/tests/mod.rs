@@ -1252,15 +1252,39 @@ fn hard_watermark_makes_the_unmapped_writer_assist_to_low_watermark() {
     const HARD: usize = DIRTY_PAGE_HARD_WATERMARK;
 
     with_test_page_provider(true, |_| {
-        let backing = Arc::new(CacheTestFile::new(vec![0; HARD * PAGE_SIZE]));
+        let backing = Arc::new(CacheTestFile::new(vec![0; 2 * HARD * PAGE_SIZE]));
         let cached = reopen_cached_file(backing.clone());
         let data = vec![0x71; HARD * PAGE_SIZE];
 
+        // Keep a clean tail larger than the dirty set. A writer must
+        // not block on an existing round, even at the hard watermark.
+        let mut clean = vec![0; data.len()];
+        assert_eq!(
+            cached.read_at(&mut clean[..], data.len() as u64).unwrap(),
+            data.len()
+        );
         super::writeback_worker::tests::with_forced_worker_result(true, || {
+            let owner = cached.shared.writeback_lock.lock().unwrap();
             assert_eq!(cached.write_at(data.as_slice(), 0).unwrap(), data.len());
+            assert_eq!(cached.shared.dirty_page_count(), HARD);
+            assert!(backing.write_lengths().is_empty());
+            drop(owner);
+
+            // Promote page zero. The oldest dirty pages now start at one.
+            assert_eq!(cached.write_at(&data[..PAGE_SIZE], 0).unwrap(), PAGE_SIZE);
         });
 
         assert_eq!(cached.shared.dirty_page_count(), DIRTY_PAGE_LOW_WATERMARK);
+        let state = backing.state.lock().unwrap();
+        let end = (1 + HARD - DIRTY_PAGE_LOW_WATERMARK) * PAGE_SIZE;
+        assert!(
+            state.physical_data[..PAGE_SIZE]
+                .iter()
+                .all(|byte| *byte == 0)
+        );
+        assert_eq!(&state.physical_data[PAGE_SIZE..end], &data[PAGE_SIZE..end]);
+        assert!(state.physical_data[end..].iter().all(|byte| *byte == 0));
+        drop(state);
         assert_eq!(
             backing.write_lengths().iter().sum::<usize>(),
             (HARD - DIRTY_PAGE_LOW_WATERMARK) * PAGE_SIZE
