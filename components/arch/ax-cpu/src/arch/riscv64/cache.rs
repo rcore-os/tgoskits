@@ -20,10 +20,10 @@ pub unsafe fn clean_dcache_range_to_pou(_range: crate::cache::CacheRange) {}
 pub enum TheadDataCacheOperation {
     /// Writes dirty data back without discarding the line.
     Clean,
-    /// Discards the line without writing it back.
+    /// Discards complete aligned lines without writing them back.
     ///
-    /// Use this only when the owner of the buffer has already replaced its
-    /// contents; discarding a live dirty line loses the CPU stores it holds.
+    /// Partial edge lines are cleaned and invalidated (`dcache.cipa`) so
+    /// adjacent dirty bytes sharing the same cache line are preserved.
     Invalidate,
     /// Writes dirty data back and discards the line.
     CleanInvalidate,
@@ -44,27 +44,70 @@ pub unsafe fn maintain_thead_dcache(
     if range.is_empty() {
         return;
     }
-    range.for_each_line(64, |line| {
-        // SAFETY: the owner supplied a checked physical range on supported hardware.
-        unsafe {
-            match operation {
-                // T-Head dcache.cpa: clean by physical address.
-                TheadDataCacheOperation::Clean => {
-                    core::arch::asm!(".long 0x0295000b", in("a0") line, options(nostack))
-                }
-                // T-Head dcache.ipa: invalidate by physical address.
-                TheadDataCacheOperation::Invalidate => {
-                    core::arch::asm!(".long 0x02a5000b", in("a0") line, options(nostack))
-                }
-                // T-Head dcache.cipa: clean then invalidate by physical address.
-                TheadDataCacheOperation::CleanInvalidate => {
-                    core::arch::asm!(".long 0x02b5000b", in("a0") line, options(nostack))
-                }
+    const THEAD_DCACHE_LINE_SIZE: usize = 64;
+    match operation {
+        TheadDataCacheOperation::Clean | TheadDataCacheOperation::CleanInvalidate => {
+            range.for_each_line(THEAD_DCACHE_LINE_SIZE, |line| {
+                // SAFETY: the owner supplied a checked physical range on supported hardware.
+                unsafe { thead_dcache_line(operation, line) };
+            });
+        }
+        TheadDataCacheOperation::Invalidate => {
+            for region in range
+                .plan_invalidate(THEAD_DCACHE_LINE_SIZE)
+                .into_iter()
+                .flatten()
+            {
+                let line_op = match region.action {
+                    crate::cache::InvalidateAction::Invalidate => {
+                        TheadDataCacheOperation::Invalidate
+                    }
+                    crate::cache::InvalidateAction::CleanInvalidate => {
+                        TheadDataCacheOperation::CleanInvalidate
+                    }
+                };
+                let subrange = crate::cache::PhysicalCacheRange::new(
+                    crate::PhysAddr::from_usize(region.start),
+                    region.len,
+                )
+                .expect("planned cache sub-region fits in the original physical range");
+                subrange.for_each_line(THEAD_DCACHE_LINE_SIZE, |line| {
+                    // SAFETY: partial edge lines are cleaned before invalidation so
+                    // adjacent dirty bytes sharing the line are preserved.
+                    unsafe { thead_dcache_line(line_op, line) };
+                });
             }
         }
-    });
+    }
     // SAFETY: complete the implemented vendor cache instructions before return.
     unsafe {
         core::arch::asm!(".long 0x01b0000b", options(nostack));
+    }
+}
+
+/// Issues one T-Head physical-address cache instruction for a single 64-byte line.
+///
+/// # Safety
+///
+/// Call on a CPU implementing the T-Head cache instructions with a line-aligned
+/// physical address owned by the caller.
+#[cfg(feature = "riscv-thead-mae")]
+unsafe fn thead_dcache_line(operation: TheadDataCacheOperation, line: usize) {
+    // SAFETY: caller upholds T-Head hardware and ownership preconditions.
+    unsafe {
+        match operation {
+            // T-Head dcache.cpa: clean by physical address.
+            TheadDataCacheOperation::Clean => {
+                core::arch::asm!(".long 0x0295000b", in("a0") line, options(nostack))
+            }
+            // T-Head dcache.ipa: invalidate by physical address.
+            TheadDataCacheOperation::Invalidate => {
+                core::arch::asm!(".long 0x02a5000b", in("a0") line, options(nostack))
+            }
+            // T-Head dcache.cipa: clean then invalidate by physical address.
+            TheadDataCacheOperation::CleanInvalidate => {
+                core::arch::asm!(".long 0x02b5000b", in("a0") line, options(nostack))
+            }
+        }
     }
 }

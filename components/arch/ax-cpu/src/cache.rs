@@ -10,6 +10,105 @@ struct ByteRange {
     last: Option<usize>,
 }
 
+/// Cache maintenance action for one region produced by [`plan_dcache_invalidate`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidateAction {
+    /// Discards complete cache lines without writing them back.
+    Invalidate,
+    /// Writes dirty bytes back before discarding a partial cache line.
+    CleanInvalidate,
+}
+
+/// One contiguous cache-line-aligned sub-region to maintain during invalidation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidateRegion {
+    /// Maintenance action required for this sub-region.
+    pub action: InvalidateAction,
+    /// First address of the cache-line-aligned sub-region.
+    pub start: usize,
+    /// Byte length of the sub-region, always a nonzero multiple of `line_size`.
+    pub len: usize,
+}
+
+/// Splits a byte range into aligned invalidation regions without discarding
+/// adjacent dirty bytes that share an edge cache line.
+///
+/// Partial edge lines use [`InvalidateAction::CleanInvalidate`] while complete
+/// interior lines use [`InvalidateAction::Invalidate`]. A partial range inside
+/// a single line collapses to one clean-and-invalidate region.
+pub fn plan_dcache_invalidate(
+    start: usize,
+    size: usize,
+    line_size: usize,
+) -> [Option<InvalidateRegion>; 3] {
+    assert!(line_size.is_power_of_two());
+    let range = ByteRange::new(start, size).expect("cache range wraps the address space");
+    range.plan_invalidate(line_size)
+}
+
+fn plan_dcache_invalidate_inclusive(
+    start: usize,
+    last: usize,
+    line_size: usize,
+) -> [Option<InvalidateRegion>; 3] {
+    assert!(line_size.is_power_of_two());
+    let mask = line_size - 1;
+    let first_line = start & !mask;
+    let last_line = last & !mask;
+    let start_unaligned = start & mask != 0;
+    let end_unaligned = (last & mask) != mask;
+    if first_line == last_line {
+        let action = if start_unaligned || end_unaligned {
+            InvalidateAction::CleanInvalidate
+        } else {
+            InvalidateAction::Invalidate
+        };
+        let region = Some(InvalidateRegion {
+            action,
+            start: first_line,
+            len: line_size,
+        });
+        return if action == InvalidateAction::CleanInvalidate {
+            [region, None, None]
+        } else {
+            [None, region, None]
+        };
+    }
+    let mut regions = [None; 3];
+    if start_unaligned {
+        regions[0] = Some(InvalidateRegion {
+            action: InvalidateAction::CleanInvalidate,
+            start: first_line,
+            len: line_size,
+        });
+    }
+    let first_full = if start_unaligned {
+        first_line + line_size
+    } else {
+        first_line
+    };
+    let last_full = if end_unaligned {
+        last_line - line_size
+    } else {
+        last_line
+    };
+    if first_full <= last_full {
+        regions[1] = Some(InvalidateRegion {
+            action: InvalidateAction::Invalidate,
+            start: first_full,
+            len: (last_full - first_full) + line_size,
+        });
+    }
+    if end_unaligned {
+        regions[2] = Some(InvalidateRegion {
+            action: InvalidateAction::CleanInvalidate,
+            start: last_line,
+            len: line_size,
+        });
+    }
+    regions
+}
+
 /// The requested cache byte range wraps the CPU address space.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CacheRangeOverflow;
@@ -52,6 +151,13 @@ impl ByteRange {
             }
             line += line_size;
         }
+    }
+
+    pub(crate) fn plan_invalidate(self, line_size: usize) -> [Option<InvalidateRegion>; 3] {
+        let Some(last) = self.last else {
+            return [None; 3];
+        };
+        plan_dcache_invalidate_inclusive(self.start, last, line_size)
     }
 }
 
@@ -103,6 +209,9 @@ impl PhysicalCacheRange {
     }
     pub(crate) fn for_each_line(self, size: usize, operation: impl FnMut(usize)) {
         self.0.for_each_line(size, operation);
+    }
+    pub(crate) fn plan_invalidate(self, line_size: usize) -> [Option<InvalidateRegion>; 3] {
+        self.0.plan_invalidate(line_size)
     }
 }
 

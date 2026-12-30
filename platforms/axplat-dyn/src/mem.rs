@@ -225,11 +225,19 @@ impl MemIf for Memory {
 
 #[cfg(target_arch = "aarch64")]
 fn invalidate_aarch64_range(start: usize, size: usize) {
-    for (op, addr, len) in invalidate_regions(start, size, aarch64_dcache_line_size())
+    for region in ax_cpu::cache::plan_dcache_invalidate(start, size, aarch64_dcache_line_size())
         .into_iter()
         .flatten()
     {
-        somehal::cache::dcache_range(to_somehal_dcache_op(op), addr as *const u8, len);
+        let op = match region.action {
+            ax_cpu::cache::InvalidateAction::Invalidate => DCacheOp::Invalidate,
+            ax_cpu::cache::InvalidateAction::CleanInvalidate => DCacheOp::CleanInvalidate,
+        };
+        somehal::cache::dcache_range(
+            to_somehal_dcache_op(op),
+            region.start as *const u8,
+            region.len,
+        );
     }
 }
 
@@ -247,64 +255,10 @@ fn aarch64_dcache_line_size() -> usize {
     4usize << ((ctr >> 16) & 0xf)
 }
 
-#[cfg(any(target_arch = "aarch64", test))]
-fn invalidate_regions(
-    start: usize,
-    size: usize,
-    line_size: usize,
-) -> [Option<(DCacheOp, usize, usize)>; 3] {
-    assert!(line_size.is_power_of_two());
-    if size == 0 {
-        return [None; 3];
-    }
-    let end = start.checked_add(size).expect("cache range is checked");
-    let mask = line_size - 1;
-    let first_line = start & !mask;
-    let last_line = (end - 1) & !mask;
-    let first_full = if start & mask == 0 {
-        start
-    } else {
-        first_line + line_size
-    };
-    let last_full_end = end & !mask;
-    let mut regions = [None; 3];
-    if start & mask != 0 {
-        regions[0] = Some((DCacheOp::CleanInvalidate, first_line, line_size));
-    }
-    if first_full < last_full_end {
-        regions[1] = Some((DCacheOp::Invalidate, first_full, last_full_end - first_full));
-    }
-    if end & mask != 0 && (start & mask == 0 || first_line != last_line) {
-        regions[2] = Some((DCacheOp::CleanInvalidate, last_line, line_size));
-    }
-    regions
-}
-
 fn to_somehal_dcache_op(op: DCacheOp) -> somehal::cache::DCacheOp {
     match op {
         DCacheOp::Clean => somehal::cache::DCacheOp::Clean,
         DCacheOp::Invalidate => somehal::cache::DCacheOp::Invalidate,
         DCacheOp::CleanInvalidate => somehal::cache::DCacheOp::CleanInvalidate,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{DCacheOp, invalidate_regions};
-
-    #[test]
-    fn invalidation_preserves_partial_cache_line_edges() {
-        assert_eq!(
-            invalidate_regions(0x1003, 0xC5, 64),
-            [
-                Some((DCacheOp::CleanInvalidate, 0x1000, 64)),
-                Some((DCacheOp::Invalidate, 0x1040, 0x80)),
-                Some((DCacheOp::CleanInvalidate, 0x10C0, 64)),
-            ]
-        );
-        assert_eq!(
-            invalidate_regions(0x1003, 4, 64),
-            [Some((DCacheOp::CleanInvalidate, 0x1000, 64)), None, None]
-        );
     }
 }

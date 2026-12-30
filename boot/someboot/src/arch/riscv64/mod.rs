@@ -219,16 +219,25 @@ impl SystimerArch for Arch {
 
 #[cfg(feature = "thead-mae")]
 fn thead_dcache_range(op: DCacheOp, vaddr: usize, size: usize) {
-    use ax_cpu::cache::{PhysicalCacheRange, TheadDataCacheOperation};
+    use ax_cpu::cache::{
+        InvalidateAction, PhysicalCacheRange, TheadDataCacheOperation, plan_dcache_invalidate,
+    };
     let paddr = Arch::virt_to_phys(vaddr as *const u8);
     let range = PhysicalCacheRange::new(paddr.into(), size).expect("DMA physical range wraps");
-    if matches!(op, DCacheOp::Clean | DCacheOp::CleanInvalidate) {
+    let needs_clean_fence = matches!(op, DCacheOp::Clean | DCacheOp::CleanInvalidate)
+        || (matches!(op, DCacheOp::Invalidate)
+            && plan_dcache_invalidate(range.start().as_usize(), size, 64)
+                .into_iter()
+                .flatten()
+                .any(|region| region.action == InvalidateAction::CleanInvalidate));
+    if needs_clean_fence {
         riscv_dma_fence();
     }
     let operation = match op {
         DCacheOp::Clean => TheadDataCacheOperation::Clean,
-        // Discarding the CPU copy must not write stale data back over the
-        // device-owned buffer, so post-device invalidation never cleans first.
+        // Complete aligned lines are only invalidated so stale data is not
+        // written back; partial edge lines clean and invalidate inside
+        // `maintain_thead_dcache` to preserve adjacent dirty bytes.
         DCacheOp::Invalidate => TheadDataCacheOperation::Invalidate,
         DCacheOp::CleanInvalidate => TheadDataCacheOperation::CleanInvalidate,
     };
