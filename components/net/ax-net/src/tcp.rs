@@ -86,6 +86,11 @@ pub struct TcpSocket {
     handle: SocketHandle,
     /// Bound listen endpoint, or an empty endpoint before bind/connect.
     bound_endpoint: RawSpinLock<IpListenEndpoint>,
+    /// Whether the application explicitly bound a non-zero port.
+    ///
+    /// Linux's `SOCK_BINDPORT_LOCK` keeps such a port after a failed active
+    /// connect; a port assigned automatically by `connect()` is released.
+    bind_port_locked: AtomicBool,
     /// Connected peer endpoint once established.
     peer_endpoint: RawSpinLock<Option<IpEndpoint>>,
     /// Currently registered egress IP_TOS policy for this TCP socket.
@@ -139,6 +144,7 @@ impl TcpSocket {
             state: StateLock::new(State::Idle),
             handle,
             bound_endpoint: RawSpinLock::new_initialized(empty_endpoint()),
+            bind_port_locked: AtomicBool::new(false),
             peer_endpoint: RawSpinLock::new_initialized(None),
             tos_key: RawSpinLock::new_initialized(None),
             registered_bound_endpoint: RawSpinLock::new_initialized(None),
@@ -440,7 +446,8 @@ impl SocketOps for TcpSocket {
             .map_err(|_| NetError::InvalidInput)?
             .transit(State::Idle, || {
                 // TODO: check addr is available
-                if local_addr.port() == 0 {
+                let bind_port_locked = local_addr.port() != 0;
+                if !bind_port_locked {
                     local_addr.set_port(get_ephemeral_port()?);
                 }
                 if self.bound_endpoint.lock().port != 0 {
@@ -463,6 +470,8 @@ impl SocketOps for TcpSocket {
                 let binding = get_control().local_binding_for(&endpoint)?;
                 self.register_bound_endpoint(endpoint)?;
                 *self.bound_endpoint.lock() = endpoint;
+                self.bind_port_locked
+                    .store(bind_port_locked, Ordering::Release);
                 if binding.bound_if.is_some() {
                     self.general.set_device_binding(binding);
                 }
@@ -659,6 +668,12 @@ impl SocketOps for TcpSocket {
 
     fn local_addr(&self) -> NetResult<SocketAddrEx> {
         let endpoint = self.with_smol_socket(|socket| {
+            if self.state.get() == State::Closed {
+                // A failed connect releases the port through
+                // `release_bound_endpoint`; ignore smoltcp's stale local
+                // endpoint and report the binding this socket still owns.
+                return *self.bound_endpoint.lock();
+            }
             socket
                 .local_endpoint()
                 .map(|endpoint| IpListenEndpoint {
@@ -726,9 +741,7 @@ impl SocketOps for TcpSocket {
                         debug!("TCP socket {}: shutting down", self.handle);
                         socket.close();
                     });
-                    self.clear_tracked_egress_ip_tos();
-                    self.unregister_bound_endpoint();
-                    *self.bound_endpoint.lock() = empty_endpoint();
+                    self.release_bound_endpoint();
                     request_poll();
                     Ok(())
                 })?;
@@ -791,6 +804,7 @@ impl Readiness for TcpSocket {
 impl TcpSocket {
     fn poll_connect(&self) -> IoEvents {
         let mut events = IoEvents::empty();
+        let mut release_auto_port = false;
         self.with_smol_socket(|socket| match socket.state() {
             smol::State::SynSent | smol::State::SynReceived => {
                 // wait for connection
@@ -812,6 +826,7 @@ impl TcpSocket {
                 self.pending_error
                     .store(syscalls::Errno::ECONNREFUSED.into_raw(), Ordering::Release);
                 self.state.set(State::Closed); // connection failed
+                release_auto_port = !self.bind_port_locked.load(Ordering::Acquire);
                 debug!(
                     "TCP socket {}: connect failed in state {:?}",
                     self.handle, state
@@ -821,6 +836,11 @@ impl TcpSocket {
                 events.set(IoEvents::HUP, true);
             }
         });
+        if release_auto_port {
+            // A failed active open only releases the ephemeral port assigned
+            // by connect(); an explicit non-zero bind keeps its reservation.
+            self.release_bound_endpoint();
+        }
         events
     }
 
@@ -847,6 +867,7 @@ impl TcpSocket {
             state: StateLock::new(State::Connected),
             handle,
             bound_endpoint: RawSpinLock::new_initialized(empty_endpoint()),
+            bind_port_locked: AtomicBool::new(false),
             peer_endpoint: RawSpinLock::new_initialized(Some(accepted.remote_endpoint)),
             tos_key: RawSpinLock::new_initialized(None),
             registered_bound_endpoint: RawSpinLock::new_initialized(None),
@@ -1118,6 +1139,13 @@ impl TcpSocket {
             unregister_tcp_bound(endpoint);
         }
     }
+
+    /// Releases the port reservation and per-flow transport metadata.
+    fn release_bound_endpoint(&self) {
+        self.clear_tracked_egress_ip_tos();
+        self.unregister_bound_endpoint();
+        *self.bound_endpoint.lock() = empty_endpoint();
+    }
 }
 
 /// One TCP bind ownership record. Several records may share a port only when
@@ -1321,5 +1349,48 @@ mod tests {
         );
         drop(new_owner);
         assert!(tcp_port_available(port));
+    }
+
+    #[test]
+    fn failed_connect_releases_only_automatic_port() {
+        crate::ensure_loopback_service_for_test();
+        let peer = SocketAddrEx::Ip((Ipv4Addr::LOCALHOST, 39_149).into());
+
+        // A port assigned by connect() is released when the active open fails.
+        let automatic = TcpSocket::new().unwrap();
+        assert_eq!(
+            automatic.start_connect(peer.clone()).unwrap(),
+            ConnectStatus::InProgress
+        );
+        let automatic_port = automatic.local_addr().unwrap().into_ip().unwrap().port();
+        assert_ne!(automatic_port, 0);
+        assert!(!tcp_port_available(automatic_port));
+        automatic.with_smol_socket(|socket| socket.close());
+        assert_eq!(automatic.connect_status(), Err(NetError::ConnectionRefused));
+        assert_eq!(automatic.local_addr().unwrap().into_ip().unwrap().port(), 0);
+        assert!(tcp_port_available(automatic_port));
+        drop(automatic);
+
+        // An explicit non-zero bind keeps its port after the same failure.
+        let explicit_port = 39_141;
+        let explicit = TcpSocket::new().unwrap();
+        explicit
+            .bind(SocketAddrEx::Ip(
+                (Ipv4Addr::LOCALHOST, explicit_port).into(),
+            ))
+            .unwrap();
+        assert_eq!(
+            explicit.start_connect(peer).unwrap(),
+            ConnectStatus::InProgress
+        );
+        explicit.with_smol_socket(|socket| socket.close());
+        assert_eq!(explicit.connect_status(), Err(NetError::ConnectionRefused));
+        assert_eq!(
+            explicit.local_addr().unwrap().into_ip().unwrap().port(),
+            explicit_port
+        );
+        assert!(!tcp_port_available(explicit_port));
+        drop(explicit);
+        assert!(tcp_port_available(explicit_port));
     }
 }

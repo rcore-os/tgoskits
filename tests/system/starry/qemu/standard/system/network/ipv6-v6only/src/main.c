@@ -366,7 +366,7 @@ static void *blocking_connect_thread(void *arg)
     return NULL;
 }
 
-static void test_v6only_blocking_connect_locks_after_wait(void)
+static void test_v6only_blocking_connect_failure_releases_lock(void)
 {
     int fd = socket(AF_INET6, SOCK_STREAM, 0);
     CHECK(fd >= 0, "open TCP socket for blocking connect");
@@ -386,8 +386,13 @@ static void test_v6only_blocking_connect_locks_after_wait(void)
     CHECK(args.rc == -1, "blocking connect to closed loopback port fails");
 
     int enabled = 1;
-    CHECK_ERR(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)), EINVAL,
-              "blocking connect leaves the socket bound after its wait");
+    CHECK_RET(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)), 0,
+              "failed blocking connect releases its automatic port");
+    int got = -1;
+    socklen_t got_len = sizeof(got);
+    CHECK_RET(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &got, &got_len), 0,
+              "read IPV6_V6ONLY after failed blocking connect");
+    CHECK(got == 1, "failed blocking connect allows the option to be updated");
     close(fd);
 }
 
@@ -410,10 +415,24 @@ static void test_v6only_interrupted_connect_stays_bound(void)
     usleep(1000);
     CHECK_RET(pthread_kill(thread, SIGUSR1), 0, "interrupt connect wait");
     CHECK_RET(pthread_join(thread, NULL), 0, "join interrupted connect thread");
+    CHECK(args.rc == -1, "blocking connect to the closed loopback port fails");
 
     int enabled = 1;
-    CHECK_ERR(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)), EINVAL,
-              "interrupted connect wait leaves the socket bound");
+    if (args.err == EINTR)
+    {
+        // A genuine signal interruption leaves the connection attempt running,
+        // so its local port and the option lock remain.
+        CHECK_ERR(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)), EINVAL,
+                  "interrupted connect wait leaves the socket bound");
+    }
+    else
+    {
+        // Loopback refusal may win the race against the signal. Once the
+        // connection attempt has failed, Linux releases its automatic port.
+        CHECK(args.err == ECONNREFUSED, "failed loopback connect reports ECONNREFUSED");
+        CHECK_RET(setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)), 0,
+                  "refused connect releases its automatic port before the signal");
+    }
     close(fd);
 }
 
@@ -524,7 +543,7 @@ int main(void)
     test_v6only_sendto_implicit_bind_locks();
     test_v6only_connect_in_progress_locks_shared_fd();
     test_v6only_failed_connect_does_not_bind();
-    test_v6only_blocking_connect_locks_after_wait();
+    test_v6only_blocking_connect_failure_releases_lock();
     test_v6only_interrupted_connect_stays_bound();
     test_v6only_mapped_bind_vs_set_race();
 

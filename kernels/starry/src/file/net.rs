@@ -272,6 +272,19 @@ impl Socket {
 
     pub(crate) fn set_v6only(&self, enabled: bool) -> StarryResult<()> {
         self.with_ip_state(|state| {
+            // A failed TCP connect releases the ephemeral port it allocated;
+            // once the transport no longer owns a port, Linux allows the
+            // option to be changed again. A surviving explicit bind keeps
+            // `state.bound` true and continues to reject the update.
+            if state.bound && matches!(self.inner, SocketInner::Tcp(_)) {
+                let port = match self.inner.local_addr()? {
+                    SocketAddrEx::Ip(address) => address.port(),
+                    _ => 0,
+                };
+                if port == 0 {
+                    state.bound = false;
+                }
+            }
             if state.bound {
                 return Err(StarryError::InvalidInput);
             }
