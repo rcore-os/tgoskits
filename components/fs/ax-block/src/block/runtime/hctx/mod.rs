@@ -91,6 +91,12 @@ impl fmt::Debug for HctxStartError {
     }
 }
 
+struct QuarantinedQueue {
+    _queue: Box<dyn HardwareQueue>,
+    #[cfg(feature = "cache")]
+    _holds: Vec<crate::IoHold>,
+}
+
 struct HctxState {
     queue_info: RawSpinLock<QueueInfoEpoch>,
     submission_channels: RawSpinLock<Vec<Arc<BoundedChannel<Submission>>>>,
@@ -106,7 +112,7 @@ struct HctxState {
     activation: AtomicU8,
     activation_notification: Arc<dyn BlockNotification>,
     prepared_queue: RawSpinLock<Option<Box<dyn HardwareQueue>>>,
-    retained_queue: RawSpinLock<Option<Box<dyn HardwareQueue>>>,
+    retained_queue: RawSpinLock<Option<QuarantinedQueue>>,
 }
 
 #[cfg(test)]
@@ -701,9 +707,8 @@ fn run_hctx(
     // success, just like a queue that explicitly failed shutdown.
     let queue_shutdown_error = shutdown_result
         .err()
-        .or((!pending.is_empty()).then_some(BlkError::Io));
-    let teardown_error = queue_shutdown_error
-        .or((unexpected_completion || !protocol_failed.is_empty()).then_some(BlkError::Io));
+        .or((!pending.is_empty() || !protocol_failed.is_empty()).then_some(BlkError::Io));
+    let teardown_error = queue_shutdown_error.or(unexpected_completion.then_some(BlkError::Io));
     if fatal_error.is_none() {
         fatal_error = teardown_error;
     }
@@ -723,16 +728,13 @@ fn run_hctx(
         }
     }
     let terminal_error = fatal_error.unwrap_or(BlkError::Io);
-    for (_, request) in pending {
-        super::metrics::record_terminal_completion(true);
-        request.completion.complete(CompletedRequest::new(
-            RequestId::new(usize::MAX),
-            Err(terminal_error),
-            None,
-        ));
-        notify_observer(&observer, request.op);
-    }
-    for request in protocol_failed {
+    #[cfg(feature = "cache")]
+    let mut holds = Vec::new();
+    for request in pending.into_values().chain(protocol_failed) {
+        #[cfg(feature = "cache")]
+        if let Some(hold) = request.completion.quarantine() {
+            holds.push(hold);
+        }
         super::metrics::record_terminal_completion(true);
         request.completion.complete(CompletedRequest::new(
             RequestId::new(usize::MAX),
@@ -746,7 +748,11 @@ fn run_hctx(
             "quarantining block queue {} after shutdown failed: {error:?}",
             queue.id(),
         );
-        *state.retained_queue.lock_irqsave() = Some(queue);
+        *state.retained_queue.lock_irqsave() = Some(QuarantinedQueue {
+            _queue: queue,
+            #[cfg(feature = "cache")]
+            _holds: holds,
+        });
     } else {
         drop(queue);
     }

@@ -144,7 +144,7 @@ impl DeviceRef {
         &self,
         request: OwnedRequest,
         owner: Option<Arc<crate::access::AccessOwner>>,
-        retention: Option<Arc<dyn Send + Sync>>,
+        retention: Option<crate::block::Retention>,
     ) -> Result<CompletionSubscription, SubmitError> {
         if !self
             .inner

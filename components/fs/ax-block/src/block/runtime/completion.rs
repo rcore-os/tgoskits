@@ -325,6 +325,25 @@ impl CompletionSender {
         self.accounting = Some(accounting);
     }
 
+    /// The device is failed and the queue owns the DMA buffers. Keep the
+    /// mapping with it, but let completion release software cache range locks
+    /// so other callers can wake and observe failure.
+    #[cfg(feature = "cache")]
+    pub(super) fn quarantine(&self) -> Option<crate::IoHold> {
+        let hold = self
+            .cell
+            .state
+            .lock_irqsave()
+            .owner
+            .as_mut()?
+            .retention
+            .as_mut()?
+            .hold
+            .take()?;
+        hold.quarantined();
+        Some(hold)
+    }
+
     pub(super) fn complete(mut self, request: CompletedRequest) {
         if let Some(accounting) = self.accounting.as_mut() {
             accounting.complete(request.result.is_err());

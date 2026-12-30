@@ -267,7 +267,12 @@ struct LeaseIo {
 
 #[cfg(feature = "cache")]
 impl crate::AsyncBlockIo for LeaseIo {
-    fn read<'a>(&'a self, lba: u64, out: &'a mut [u8]) -> crate::BlockFuture<'a> {
+    fn read_retained<'a>(
+        &'a self,
+        lba: u64,
+        out: &'a mut [u8],
+        hold: Option<crate::IoHold>,
+    ) -> crate::BlockFuture<'a> {
         Box::pin(async move {
             let _permit = admit(
                 &self.owner,
@@ -276,7 +281,7 @@ impl crate::AsyncBlockIo for LeaseIo {
                 io_region(lba, out.len(), self.size)?,
                 false,
             )?;
-            self.backend.read(lba, out).await
+            self.backend.read_retained(lba, out, hold).await
         })
     }
     fn write<'a>(&'a self, lba: u64, data: &'a [u8]) -> crate::BlockFuture<'a> {
@@ -729,7 +734,7 @@ impl AccessDomain {
 /// It cannot be cloned: each admission increments and retires exactly once.
 pub(crate) struct RequestOwnership {
     #[cfg(any(test, axtest, feature = "cache"))]
-    pub(crate) retention: Option<Arc<dyn Send + Sync>>,
+    pub(crate) retention: Option<crate::block::Retention>,
     owner: Arc<AccessOwner>,
 }
 

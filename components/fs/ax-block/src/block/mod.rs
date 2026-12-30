@@ -8,9 +8,13 @@ use crate::{BlockError, BlockResult};
 
 #[cfg(feature = "cache")]
 mod asynchronous;
+#[cfg(feature = "cache")]
+pub(crate) use asynchronous::Retention;
+#[cfg(all(any(test, axtest), not(feature = "cache")))]
+pub(crate) type Retention = Arc<dyn Send + Sync>;
 pub mod runtime;
 #[cfg(feature = "cache")]
-pub use asynchronous::{AsyncBlockIo, BlockFuture};
+pub use asynchronous::{AsyncBlockIo, BlockFuture, IoHold, IoRetention};
 
 #[cfg(all(test, feature = "write-zeroes"))]
 mod region_tests;

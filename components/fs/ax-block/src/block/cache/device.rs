@@ -329,12 +329,17 @@ struct CachedIo {
 }
 
 impl AsyncBlockIo for CachedIo {
-    fn read<'a>(&'a self, lba: u64, out: &'a mut [u8]) -> BlockFuture<'a> {
+    fn read_retained<'a>(
+        &'a self,
+        lba: u64,
+        out: &'a mut [u8],
+        hold: Option<crate::IoHold>,
+    ) -> BlockFuture<'a> {
         Box::pin(async move {
             if out.is_empty() {
                 return Ok(());
             }
-            self.prepare(Some((lba, out.len())), false)
+            self.prepare(Some((lba, out.len())), false, hold)
                 .await?
                 .read(lba, out)
                 .await
@@ -345,7 +350,7 @@ impl AsyncBlockIo for CachedIo {
             if data.is_empty() {
                 return Ok(());
             }
-            self.prepare(Some((lba, data.len())), true)
+            self.prepare(Some((lba, data.len())), true, None)
                 .await?
                 .write(lba, data)
                 .await
@@ -353,7 +358,7 @@ impl AsyncBlockIo for CachedIo {
     }
     fn flush(&self) -> BlockFuture<'_> {
         Box::pin(async move {
-            self.prepare(None, false).await?.flush().await?;
+            self.prepare(None, false, None).await?.flush().await?;
             super::registry::release_successful_writeback(&self.shared);
             Ok(())
         })
@@ -365,6 +370,7 @@ impl CachedIo {
         &self,
         request: Option<(u64, usize)>,
         invalidate: bool,
+        hold: Option<crate::IoHold>,
     ) -> BlockResult<NativeIo> {
         let range = if let Some((first, bytes)) = request {
             let size = self.shared.state.geometry().block_size();
@@ -385,11 +391,11 @@ impl CachedIo {
         // completion even when the waiting task drops its future.
         let occupancy = self.inner.io_owner()?.request_flush()?;
         let retention = Arc::new((reserved, self.shared.clone(), occupancy));
-        let writeback = NativeIo::retained(self.writeback.clone(), retention.clone());
+        let writeback = NativeIo::retained(self.writeback.clone(), retention.clone(), hold.clone());
         self.shared
             .state
             .prepare_async(&writeback, range, invalidate)
             .await?;
-        Ok(NativeIo::retained(self.inner.clone(), retention))
+        Ok(NativeIo::retained(self.inner.clone(), retention, hold))
     }
 }

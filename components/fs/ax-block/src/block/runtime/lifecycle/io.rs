@@ -364,7 +364,7 @@ impl DeviceRef {
         lba: u64,
         out: &mut [u8],
         owner: Arc<AccessOwner>,
-        retention: Arc<dyn Send + Sync>,
+        retention: crate::block::Retention,
     ) -> BlockResult {
         if out.is_empty() {
             return Ok(());
@@ -387,7 +387,7 @@ impl DeviceRef {
         lba: u64,
         data: &[u8],
         owner: Arc<AccessOwner>,
-        retention: Arc<dyn Send + Sync>,
+        retention: crate::block::Retention,
     ) -> BlockResult {
         if data.is_empty() {
             return Ok(());
@@ -413,7 +413,7 @@ impl DeviceRef {
     pub(crate) async fn async_flush(
         &self,
         owner: Arc<AccessOwner>,
-        retention: Arc<dyn Send + Sync>,
+        retention: crate::block::Retention,
     ) -> BlockResult {
         let request = OwnedRequest {
             op: RequestOp::Flush,
@@ -432,7 +432,7 @@ impl DeviceRef {
         &self,
         request: OwnedRequest,
         owner: Arc<AccessOwner>,
-        retention: Arc<dyn Send + Sync>,
+        retention: crate::block::Retention,
     ) -> BlockResult<CompletedRequest> {
         let subscription = self
             .submit_owned_async_retained(request, Some(owner), Some(retention))

@@ -1191,7 +1191,12 @@ fn async_direct_write_preserves_dirty_data_and_excludes_overlap_until_completion
 
     struct Writeback(RecordingDevice);
     impl AsyncBlockIo for Writeback {
-        fn read<'a>(&'a self, _: u64, _: &'a mut [u8]) -> BlockFuture<'a> {
+        fn read_retained<'a>(
+            &'a self,
+            _: u64,
+            _: &'a mut [u8],
+            _: Option<crate::IoHold>,
+        ) -> BlockFuture<'a> {
             panic!("unexpected read")
         }
         fn write<'a>(&'a self, lba: u64, data: &'a [u8]) -> BlockFuture<'a> {

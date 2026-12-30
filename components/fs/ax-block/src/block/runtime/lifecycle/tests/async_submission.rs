@@ -18,7 +18,7 @@ use rdif_block::{
 
 use super::{flush_barrier::barrier_test_inner, *};
 
-fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     future.poll(&mut context)
@@ -1352,6 +1352,55 @@ fn passthrough_timeout_keeps_owners_until_a_suspended_sender_cancels() {
     drop(sender);
     assert_eq!(runtime.release_irqs_for_passthrough(), Ok(1));
     assert!(queue_owner.upgrade().is_none());
+}
+
+#[cfg(feature = "cache")]
+#[test]
+fn cancelled_read_keeps_mapping_until_dma_returns_or_queue_is_quarantined() {
+    use crate::{BlockDevice, block::NativeHandleBlockDevice};
+
+    struct Mapping(AtomicUsize);
+    impl crate::IoRetention for Mapping {
+        fn quarantined(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let _registrar_guard = lock_test_irq_registrar();
+    crate::os::task::install_test_runtime_ops();
+    for omit in [false, true] {
+        configure_test_irq_registrar(Arc::new(std::sync::Mutex::new(Vec::new())));
+        let (device, accepted, queue) = passthrough_device(batching_queue_info(), omit);
+        let runtime = BlockRuntime::from_rdif_devices([device]);
+        let handle = &runtime.devices()[0];
+        let io = NativeHandleBlockDevice::new(handle.clone())
+            .async_io()
+            .unwrap();
+        let mapping = Arc::new(Mapping(AtomicUsize::new(0)));
+        let weak = Arc::downgrade(&mapping);
+        let mut out = [0; 512];
+        let mut read = io.read_retained(0, &mut out, Some(mapping));
+        assert!(poll_once(read.as_mut()).is_pending());
+        assert_eq!(
+            accepted.recv_timeout(Duration::from_secs(1)).unwrap(),
+            BatchingQueueEvent::Accepted {
+                count: 1,
+                pending: 1
+            }
+        );
+        drop(read);
+        assert_eq!(weak.upgrade().unwrap().0.load(Ordering::Relaxed), 0);
+        handle.inner.mark_failed();
+        let result = runtime.release_irqs_for_passthrough();
+        if omit {
+            assert_eq!(result, Err(BlockError::Io));
+            assert!(queue.upgrade().is_some());
+            assert_eq!(weak.upgrade().unwrap().0.load(Ordering::Relaxed), 1);
+        } else {
+            assert_eq!(result, Ok(1));
+            assert!(weak.upgrade().is_none());
+        }
+    }
 }
 
 #[test]
