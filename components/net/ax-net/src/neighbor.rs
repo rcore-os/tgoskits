@@ -207,6 +207,19 @@ impl Cache {
         &self.slaac
     }
 
+    /// Builds a DAD solicitation with unspecified source and no link-layer option.
+    #[cfg(feature = "ipv6")]
+    pub fn dad_probe(mac: Mac, target: Ipv6Addr) -> Vec<u8> {
+        let packet = crate::slaac::dad_solicitation(target);
+        Self::frame(
+            mac,
+            multicast_mac(solicited_node(target)),
+            &[],
+            IPV6,
+            &packet,
+        )
+    }
+
     /// Produces one due IPv6 autoconfiguration frame, including Ethernet padding.
     #[cfg(feature = "ipv6")]
     pub fn poll_ipv6(&mut self, now: u64) -> Option<Vec<u8>> {
@@ -241,10 +254,14 @@ impl Cache {
     }
 
     fn control_frame(&self, dst: Mac, tags: &[u8], kind: u16, payload: &[u8]) -> Vec<u8> {
+        Self::frame(self.mac, dst, tags, kind, payload)
+    }
+
+    fn frame(mac: Mac, dst: Mac, tags: &[u8], kind: u16, payload: &[u8]) -> Vec<u8> {
         let header = 14 + tags.len();
         let mut frame = vec![0; (header + payload.len()).max(60)];
         frame[..6].copy_from_slice(&dst);
-        frame[6..12].copy_from_slice(&self.mac);
+        frame[6..12].copy_from_slice(&mac);
         frame[12..header - 2].copy_from_slice(tags);
         frame[header - 2..header].copy_from_slice(&kind.to_be_bytes());
         frame[header..header + payload.len()].copy_from_slice(payload);
@@ -346,8 +363,19 @@ impl Cache {
         now: u64,
         owns: impl FnOnce(core::net::Ipv6Addr) -> bool,
     ) -> Option<Vec<u8>> {
+        self.ingress_with_dad(frame, now, owns, |_| {})
+    }
+
+    /// Reports conflicts only after link, checksum and NDP option validation.
+    pub fn ingress_with_dad(
+        &mut self,
+        frame: &Frame<'_>,
+        now: u64,
+        owns: impl FnOnce(core::net::Ipv6Addr) -> bool,
+        conflict: impl FnOnce(core::net::Ipv6Addr),
+    ) -> Option<Vec<u8>> {
         #[cfg(not(feature = "ipv6"))]
-        let _ = owns;
+        let _ = (owns, conflict);
         if frame.source == self.mac
             || !valid_mac(frame.source)
             || (frame.destination[0] & 1 == 0 && frame.destination != self.mac)
@@ -369,7 +397,7 @@ impl Cache {
                     self.slaac.ingress(now, p).ok()?;
                     return None;
                 }
-                self.nd(link, p, now, owns)
+                self.nd(link, p, now, owns, conflict)
             }
             _ => None,
         }
@@ -414,6 +442,7 @@ impl Cache {
         p: &[u8],
         now: u64,
         owns: impl FnOnce(Ipv6Addr) -> bool,
+        conflict: impl FnOnce(Ipv6Addr),
     ) -> Option<Vec<u8>> {
         let src = link.mac;
         if p.len() < 64 || p[7] != 255 || p[41] != 0 {
@@ -453,6 +482,9 @@ impl Cache {
             return None;
         }
         self.slaac.ingress(now, p).ok()?;
+        if !solicitation || sender.is_unspecified() {
+            conflict(target);
+        }
         if solicitation {
             if !((target == local && self.slaac.link_local_ready())
                 || self.slaac.addresses().any(|ip| ip == target)

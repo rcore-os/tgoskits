@@ -2,19 +2,25 @@
 
 use core::net::Ipv6Addr;
 
-use ax_net_runtime::NetError;
+use ax_net_runtime::{Ipv6AddressState, NetError};
 
 use super::*;
 
+const IFA_FLAGS: u16 = 8;
+const IFA_F_NODAD: u8 = 0x02;
+const IFA_F_DADFAILED: u8 = 0x08;
+const IFA_F_TENTATIVE: u8 = 0x40;
 const IFA_F_PERMANENT: u8 = 0x80;
 const RTA_TABLE: u16 = 15;
 const IP6_RT_PRIO_USER: u32 = 1024;
 
-fn address(attrs: &[u8]) -> StarryResult<Ipv6Addr> {
+fn address(attrs: &[u8], flags: u8) -> StarryResult<(Ipv6Addr, u32)> {
+    let mut flags = u32::from(flags);
     let mut local = None;
     let mut peer = None;
     attributes(attrs, |ty, data| {
         match ty {
+            IFA_FLAGS => flags = u32::from_ne_bytes(value(data)?),
             IFA_LOCAL => local = Some(Ipv6Addr::from(value::<16>(data)?)),
             IFA_ADDRESS => peer = Some(Ipv6Addr::from(value::<16>(data)?)),
             _ => return Err(StarryError::OperationNotSupported),
@@ -24,7 +30,7 @@ fn address(attrs: &[u8]) -> StarryResult<Ipv6Addr> {
     if local.is_some() && peer.is_some() && local != peer {
         return Err(StarryError::OperationNotSupported);
     }
-    local.or(peer).ok_or(StarryError::InvalidInput)
+    Ok((local.or(peer).ok_or(StarryError::InvalidInput)?, flags))
 }
 
 pub(super) fn update_address(
@@ -33,14 +39,19 @@ pub(super) fn update_address(
     addr: IfAddrMsg,
     attrs: &[u8],
 ) -> StarryResult {
-    let ip = address(attrs)?;
+    let (ip, flags) = address(attrs, addr.flags)?;
     if addr.prefix_len > 128 {
         return Err(StarryError::InvalidInput);
     }
     let id = InterfaceId::new(addr.index);
     let runtime = network.runtime();
     if ty == RTM_NEWADDR {
-        runtime.add_ipv6_address(id, ip, addr.prefix_len)?;
+        runtime.configure_ipv6_address(
+            id,
+            ip,
+            addr.prefix_len,
+            flags & u32::from(IFA_F_NODAD) != 0,
+        )?;
     } else {
         runtime.del_ipv6_address(id, ip, addr.prefix_len)?;
     }
@@ -58,14 +69,21 @@ pub(super) fn addresses(
     let single = payload.first() == Some(&AF_INET6) && !is_dump_request(header.flags);
     let target = if single {
         let (_, attrs) = parse_address(payload).ok_or(StarryError::InvalidInput)?;
-        Some(address(attrs)?)
+        Some(address(attrs, 0)?.0)
     } else {
         None
     };
-    for (id, ip, prefix_len) in network.runtime().ipv6_addresses() {
+    for (id, ip, prefix_len, state) in network.runtime().ipv6_assignments() {
         if index.is_some_and(|idx| idx != id.get()) || target.is_some_and(|t| t != ip) {
             continue;
         }
+        let flags = IFA_F_PERMANENT
+            | match state {
+                Ipv6AddressState::Ready => 0,
+                Ipv6AddressState::NoDad => IFA_F_NODAD,
+                Ipv6AddressState::Tentative => IFA_F_TENTATIVE,
+                Ipv6AddressState::Duplicate => IFA_F_TENTATIVE | IFA_F_DADFAILED,
+            };
         let scope = if ip.is_loopback() {
             RT_SCOPE_HOST
         } else if ip.is_unicast_link_local() {
@@ -79,12 +97,13 @@ pub(super) fn addresses(
             &IfAddrMsg {
                 family: AF_INET6,
                 prefix_len,
-                flags: IFA_F_PERMANENT,
+                flags,
                 scope,
                 index: id.get(),
             },
         );
         push_attr(&mut body, IFA_ADDRESS, &ip.octets());
+        push_attr(&mut body, IFA_FLAGS, &u32::from(flags).to_ne_bytes());
         push_nl_message(
             out,
             RTM_NEWADDR,

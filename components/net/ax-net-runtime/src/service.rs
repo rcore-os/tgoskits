@@ -6,7 +6,7 @@ use core::{
     time::Duration,
 };
 
-use ax_net::addr::mask_from_prefix;
+use ax_net::{addr::mask_from_prefix, route::Ipv6AddressState};
 use ax_sync::RawSpinRwLock;
 use ax_time::{monotonic_time_nanos, wall_time_nanos};
 use edge_dhcp::MessageType as DhcpMessageType;
@@ -532,12 +532,17 @@ impl NetControl {
         if !(MIN_MTU..=STANDARD_MTU).contains(&mtu) {
             return Err(NetError::InvalidInput);
         }
-        self.update_tun(interface_id, |interface| {
+        let shared = self.update_tun(interface_id, |interface| {
             interface.mtu = mtu;
             if mtu < 1280 {
                 self.routes.write().clear_ipv6(interface_id);
             }
-        })
+        })?;
+        if mtu < 1280 {
+            // Wake the virtual link owner to retire even dormant DAD timers.
+            crate::request_poll();
+        }
+        Ok(shared)
     }
 
     fn update_tun(
@@ -577,10 +582,20 @@ fn valid_interface_name(name: &str) -> bool {
 pub struct Service {
     pub(crate) router: Router,
     control: Arc<NetControl>,
+    dad: Vec<DadProbe>,
     dhcp: Vec<DhcpState>,
     dhcp_servers: Vec<DhcpServer>,
     dhcp_events: Vec<DhcpEvent>,
     dhcp_server_replies: Vec<(usize, Vec<u8>)>,
+}
+
+// Only the device owner drives timers. A missing deadline means the
+// interface is down; NETDEV_UP wakes its owner to start the probe.
+struct DadProbe {
+    id: InterfaceId,
+    ip: Ipv6Addr,
+    deadline: Option<u64>,
+    sent: bool,
 }
 
 #[derive(Clone)]
@@ -803,6 +818,7 @@ impl Service {
         Self {
             router,
             control,
+            dad: Vec::new(),
             dhcp: Vec::new(),
             dhcp_servers: Vec::new(),
             dhcp_events: Vec::new(),
@@ -893,6 +909,7 @@ impl Service {
     /// Unregisters a TUN or TAP interface and everything that refers to its
     /// router slot.
     pub fn remove_tun_interface(&mut self, interface_id: InterfaceId) {
+        self.dad.retain(|probe| probe.id != interface_id);
         self.control.remove_interface(interface_id);
         if let Some(dev) = self.router.remove_device(interface_id) {
             self.dhcp.retain(|state| state.dev != dev);
@@ -906,7 +923,7 @@ impl Service {
     pub(crate) fn update_ipv6<R>(
         &self,
         id: InterfaceId,
-        apply: impl FnOnce(usize, &mut ax_net::route::RouteTable) -> NetResult<R>,
+        apply: impl FnOnce(usize, InterfaceFlags, &mut ax_net::route::RouteTable) -> NetResult<R>,
     ) -> NetResult<R> {
         let dev = self
             .router
@@ -921,7 +938,93 @@ impl Service {
         if interface.mtu < 1280 {
             return Err(NetError::AddressFamilyUnsupported);
         }
-        apply(dev, &mut self.control.routes.write())
+        apply(dev, interface.flags, &mut self.control.routes.write())
+    }
+
+    pub(crate) fn assign_ipv6(
+        &mut self,
+        id: InterfaceId,
+        ip: Ipv6Addr,
+        prefix: u8,
+        no_dad: bool,
+    ) -> NetResult {
+        let state = self.update_ipv6(id, |dev, flags, routes| {
+            if routes
+                .ipv6_assignments()
+                .any(|(owner, addr, ..)| owner == id && addr == ip)
+            {
+                return Err(NetError::AlreadyExists);
+            }
+            let state = if no_dad {
+                Ipv6AddressState::NoDad
+            } else if flags.contains(InterfaceFlags::MULTICAST)
+                && !flags.intersects(InterfaceFlags::NOARP | InterfaceFlags::LOOPBACK)
+            {
+                Ipv6AddressState::Tentative
+            } else {
+                Ipv6AddressState::Ready
+            };
+            if !routes.add_rule(Rule::manual_ipv6(dev, id, ip, prefix, state)) {
+                return Err(NetError::NoMemory);
+            }
+            Ok(state)
+        })?;
+        // MTU reduction can withdraw an old assignment between worker cycles.
+        self.cancel_dad(id, ip);
+        if state == Ipv6AddressState::Tentative {
+            self.dad.push(DadProbe {
+                id,
+                ip,
+                deadline: None,
+                sent: false,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cancel_dad(&mut self, id: InterfaceId, ip: Ipv6Addr) {
+        self.dad.retain(|probe| (probe.id, probe.ip) != (id, ip));
+    }
+
+    fn poll_dad(&mut self, now: u64) {
+        self.dad.retain_mut(|probe| {
+            let id = probe.id;
+            let ip = probe.ip;
+            let mac =
+                {
+                    let state = self.control.state.read();
+                    let Some(link) = state.interfaces.iter().find(|link| link.id == id) else {
+                        return false;
+                    };
+                    if !self.control.routes.read().ipv6_assignments().any(
+                        |(owner, addr, _, status)| {
+                            owner == id && addr == ip && status == Ipv6AddressState::Tentative
+                        },
+                    ) {
+                        return false;
+                    }
+                    if !link.flags.contains(InterfaceFlags::UP) {
+                        probe.deadline = None;
+                        probe.sent = false;
+                        return true;
+                    }
+                    link.mac
+                };
+            if probe.deadline.is_some_and(|deadline| deadline > now) {
+                return true;
+            }
+            if probe.sent {
+                self.control.routes.write().finish_dad(id, ip, false);
+                return false;
+            }
+            if let Some(mac) = mac {
+                let frame = ax_net::neighbor::Cache::dad_probe(mac.0, ip);
+                probe.sent = self.router.send_frame(id, &frame).is_ok();
+            }
+            // Backpressure retries the probe; silence only counts after TX.
+            probe.deadline = Some(now.saturating_add(ax_net::Slaac::DAD_WAIT_MS));
+            true
+        });
     }
 
     /// Adds an IPv4 route through an interface that has an address (`SIOCADDRT`).
@@ -1199,6 +1302,7 @@ impl Service {
                 }
             });
         }
+        self.poll_dad(timestamp);
         for event in dhcp_events.drain(..) {
             self.handle_dhcp_event(event);
         }
@@ -1218,6 +1322,7 @@ impl Service {
         self.next_dhcp_poll_at()
             .into_iter()
             .chain(self.router.deadline())
+            .chain(self.dad.iter().filter_map(|probe| probe.deadline))
             .min()
     }
 

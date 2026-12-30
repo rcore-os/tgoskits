@@ -74,8 +74,27 @@ pub struct RouteDecision {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum Origin {
     Static,
-    Address,
+    Address(Ipv6AddressState),
     Autoconf,
+}
+
+/// IPv6 assignment status, independent of the connected prefix lifetime.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Ipv6AddressState {
+    /// Usable, including links where probing is not applicable.
+    Ready,
+    /// Explicitly configured to skip duplicate detection.
+    NoDad,
+    /// Awaiting completion of neighbor discovery.
+    Tentative,
+    /// A conflicting solicitation or advertisement was received.
+    Duplicate,
+}
+
+impl Ipv6AddressState {
+    fn usable(self) -> bool {
+        matches!(self, Self::Ready | Self::NoDad)
+    }
 }
 
 /// A route associated with a caller-owned egress slot.
@@ -127,17 +146,40 @@ impl Rule {
             address.into(),
             metric,
         );
-        rule.origin = Origin::Address;
+        rule.origin = Origin::Address(Ipv6AddressState::Ready);
         rule
+    }
+
+    /// Assigns a manual address while retaining its prefix during DAD.
+    pub fn manual_ipv6(
+        dev: usize,
+        id: InterfaceId,
+        address: Ipv6Addr,
+        prefix: u8,
+        state: Ipv6AddressState,
+    ) -> Self {
+        let mut rule = Self::ipv6_address(dev, id, 256, address, prefix);
+        rule.set_address_state(address, state);
+        rule
+    }
+
+    fn set_address_state(&mut self, ip: Ipv6Addr, state: Ipv6AddressState) {
+        self.origin = Origin::Address(state);
+        self.info.source = IpAddr::V6(if state.usable() {
+            ip
+        } else {
+            Ipv6Addr::UNSPECIFIED
+        });
     }
 
     fn bound_ipv6(&self) -> Option<(InterfaceId, Ipv6Addr, u8)> {
         let IpCidr::Ipv6(ip, prefix) = self.info.filter else {
             return None;
         };
-        (self.origin != Origin::Static
-            && self.info.source == IpAddr::V6(ip)
-            && self.info.via.is_none())
+        (matches!(self.origin, Origin::Address(_))
+            || (self.origin == Origin::Autoconf
+                && self.info.source == IpAddr::V6(ip)
+                && self.info.via.is_none()))
         .then_some((self.info.interface_id, ip, prefix))
     }
 
@@ -242,18 +284,50 @@ impl RouteTable {
             .any(|(owner, ip, _)| owner == id && ip == addr)
     }
 
-    /// Lists assigned addresses once, excluding gateways and multicast routes.
+    /// Includes tentative and failed assignments for management queries.
+    pub fn ipv6_assignments(
+        &self,
+    ) -> impl Iterator<Item = (InterfaceId, Ipv6Addr, u8, Ipv6AddressState)> + '_ {
+        self.rules.iter().filter_map(|rule| {
+            let (id, ip, prefix) = rule.bound_ipv6()?;
+            let state = match rule.origin {
+                Origin::Address(state) => state,
+                _ => Ipv6AddressState::Ready,
+            };
+            Some((id, ip, prefix, state))
+        })
+    }
+
+    /// Completes only an outstanding probe; deletion or a conflict wins
+    /// over a late timeout.
+    pub fn finish_dad(&mut self, id: InterfaceId, ip: Ipv6Addr, duplicate: bool) {
+        if let Some(rule) = self.rules.iter_mut().find(|r| {
+            r.origin == Origin::Address(Ipv6AddressState::Tentative)
+                && r.bound_ipv6()
+                    .is_some_and(|(owner, addr, _)| (owner, addr) == (id, ip))
+        }) {
+            rule.set_address_state(
+                ip,
+                if duplicate {
+                    Ipv6AddressState::Duplicate
+                } else {
+                    Ipv6AddressState::Ready
+                },
+            );
+        }
+    }
+
+    /// Lists usable addresses once, excluding gateways and multicast routes.
     pub fn ipv6_addresses(&self) -> impl Iterator<Item = (InterfaceId, Ipv6Addr, u8)> + '_ {
-        self.rules.iter().filter_map(Rule::bound_ipv6)
+        self.ipv6_assignments()
+            .filter_map(|(id, ip, prefix, state)| state.usable().then_some((id, ip, prefix)))
     }
 
     /// Removes one configured address and the connected prefix it owns.
     pub fn remove_ipv6_address(&mut self, id: InterfaceId, ip: Ipv6Addr, prefix: u8) -> bool {
-        let Some(index) = self
-            .rules
-            .iter()
-            .position(|r| r.origin == Origin::Address && r.bound_ipv6() == Some((id, ip, prefix)))
-        else {
+        let Some(index) = self.rules.iter().position(|r| {
+            matches!(r.origin, Origin::Address(_)) && r.bound_ipv6() == Some((id, ip, prefix))
+        }) else {
             return false;
         };
         self.rules.remove(index);
@@ -375,7 +449,7 @@ impl RouteTable {
     /// Preserves an existing source. A loopback route owns its entire prefix.
     pub fn select_route_for_source(&self, dst: &IpAddr, source: &IpAddr) -> Option<RouteDecision> {
         let mut route = self.select_rule(dst, |r| {
-            &r.source == source
+            (&r.source == source && !source.is_unspecified())
                 || match *source {
                     IpAddr::V4(_) => {
                         r.interface_id == InterfaceId::LOOPBACK && r.filter.contains_addr(source)
@@ -396,7 +470,28 @@ impl RouteTable {
             .rules
             .iter()
             .find(|r| r.info.filter.contains_addr(dst) && accepts(&r.info))?;
-        let info = rule.info;
+        let mut info = rule.info;
+        if matches!(rule.origin, Origin::Address(state) if !state.usable()) {
+            // The prefix can be used before its address. Prefer a usable
+            // address on this link, then another interface of suitable scope.
+            let IpAddr::V6(target) = *dst else {
+                return None;
+            };
+            let (_, source, _) = self
+                .ipv6_addresses()
+                .filter(|(owner, ip, _)| {
+                    !target.is_unicast_link_local()
+                        || (*owner == info.interface_id && ip.is_unicast_link_local())
+                })
+                .max_by_key(|(owner, ip, _)| {
+                    (
+                        target.is_unicast_link_local() == ip.is_unicast_link_local(),
+                        *owner == info.interface_id,
+                        (target.to_bits() ^ ip.to_bits()).leading_zeros(),
+                    )
+                })?;
+            info.source = source.into();
+        }
         Some(RouteDecision {
             dev: rule.dev,
             interface_id: info.interface_id,

@@ -167,12 +167,16 @@ impl EthernetDevice {
                     return;
                 }
                 if p[6] == 58 && n > 40 && matches!(p[40], 134..=136) {
-                    if let Some(frame) =
-                        self.neighbors
-                            .ingress_with_addresses(&parsed, now, |address| {
-                                self.routes.read().owns_ipv6_on(self.interface_id, address)
-                            })
-                    {
+                    if let Some(frame) = self.neighbors.ingress_with_dad(
+                        &parsed,
+                        now,
+                        |address| self.routes.read().owns_ipv6_on(self.interface_id, address),
+                        |target| {
+                            self.routes
+                                .write()
+                                .finish_dad(self.interface_id, target, true);
+                        },
+                    ) {
                         self.reply(frame)
                     }
                     self.update_ipv6(now);

@@ -43,6 +43,8 @@ fn lifetime(now: u64, bytes: &[u8]) -> u64 {
 }
 
 impl Slaac {
+    /// Silence interval after a successfully transmitted DAD probe.
+    pub const DAD_WAIT_MS: u64 = 1000;
     pub fn new(mac: [u8; 6]) -> Self {
         let [a, b, c, d, e, f] = mac;
         let local = Ipv6Addr::from([
@@ -284,14 +286,8 @@ impl Slaac {
         for (&ip, a) in &mut self.addresses {
             match a.dad {
                 Dad::Initial => {
-                    a.dad = Dad::Probing(self.now + 1000);
-                    let mut b = vec![0; 24];
-                    b[0] = 135;
-                    b[8..].copy_from_slice(&ip.octets());
-                    let dst = Ipv6Addr::from(
-                        (0xff02u128 << 112) | 0x1ff000000 | (u128::from(ip) & 0xffffff),
-                    );
-                    return Some(packet(Ipv6Addr::UNSPECIFIED, dst, b));
+                    a.dad = Dad::Probing(self.now + Self::DAD_WAIT_MS);
+                    return Some(dad_solicitation(ip));
                 }
                 Dad::Probing(t) if t <= self.now => {
                     a.dad = Dad::Ready;
@@ -317,6 +313,14 @@ impl Slaac {
             b,
         ))
     }
+}
+
+pub(crate) fn dad_solicitation(ip: Ipv6Addr) -> Vec<u8> {
+    let mut b = vec![0; 24];
+    b[0] = 135;
+    b[8..].copy_from_slice(&ip.octets());
+    let dst = Ipv6Addr::from((0xff02u128 << 112) | 0x1ff000000 | (u128::from(ip) & 0xffffff));
+    packet(Ipv6Addr::UNSPECIFIED, dst, b)
 }
 
 fn packet(src: Ipv6Addr, dst: Ipv6Addr, mut body: Vec<u8>) -> Vec<u8> {

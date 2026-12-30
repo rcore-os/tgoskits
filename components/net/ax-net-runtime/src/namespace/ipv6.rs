@@ -1,6 +1,7 @@
 //! Interface-scoped IPv6 configuration. The link owner publishes the source
 //! and its on-link prefix together so ND and routing see the same binding.
 use super::*;
+use crate::Ipv6AddressState;
 
 pub(super) fn subnet(address: Ipv6Addr, prefix: u8) -> NetResult<Ipv6Addr> {
     if prefix > 128 {
@@ -16,8 +17,25 @@ impl NetworkNamespace {
         self.control.routes.read().ipv6_addresses().collect()
     }
 
-    /// Assigns a static unicast address and its connected route.
+    /// Lists all assignments, including those not yet usable as sources.
+    pub fn ipv6_assignments(&self) -> Vec<(InterfaceId, Ipv6Addr, u8, Ipv6AddressState)> {
+        self.control.routes.read().ipv6_assignments().collect()
+    }
+
+    /// Immediately assigns a trusted static address and its connected route.
     pub fn add_ipv6_address(&self, id: InterfaceId, address: Ipv6Addr, prefix: u8) -> NetResult {
+        self.configure_ipv6_address(id, address, prefix, true)
+    }
+
+    /// Installs a manual address. Unless explicitly skipped, duplicate
+    /// detection runs on multicast links supporting neighbor discovery.
+    pub fn configure_ipv6_address(
+        &self,
+        id: InterfaceId,
+        address: Ipv6Addr,
+        prefix: u8,
+        no_dad: bool,
+    ) -> NetResult {
         if prefix > 128
             || address.is_unspecified()
             || address.is_multicast()
@@ -27,16 +45,7 @@ impl NetworkNamespace {
             return Err(NetError::InvalidInput);
         }
         self.configure(id, move |service| {
-            service.update_ipv6(id, |dev, routes| {
-                if routes.owns_ipv6_on(id, address) {
-                    return Err(NetError::AlreadyExists);
-                }
-                // Linux's default priority for a kernel-created IPv6 prefix.
-                if !routes.add_rule(Rule::ipv6_address(dev, id, 256, address, prefix)) {
-                    return Err(NetError::NoMemory);
-                }
-                Ok(())
-            })
+            service.assign_ipv6(id, address, prefix, no_dad)
         })
     }
 
@@ -46,12 +55,14 @@ impl NetworkNamespace {
             return Err(NetError::InvalidInput);
         }
         self.configure(id, move |service| {
-            service.update_ipv6(id, |_, routes| {
+            service.update_ipv6(id, |_, _, routes| {
                 routes
                     .remove_ipv6_address(id, address, prefix)
                     .then_some(())
                     .ok_or(NetError::AddrNotAvailable)
-            })
+            })?;
+            service.cancel_dad(id, address);
+            Ok(())
         })
     }
 
@@ -69,7 +80,7 @@ impl NetworkNamespace {
             return Err(NetError::InvalidInput);
         }
         self.configure(id, move |service| {
-            service.update_ipv6(id, |dev, routes| {
+            service.update_ipv6(id, |dev, _, routes| {
                 let filter = IpCidr::Ipv6(destination, prefix);
                 let via = gateway.map(IpAddr::V6);
                 if routes.routes().any(|r| {
@@ -124,7 +135,7 @@ impl NetworkNamespace {
     ) -> NetResult {
         let destination = subnet(destination, prefix)?;
         self.configure(id, move |service| {
-            service.update_ipv6(id, |_, routes| {
+            service.update_ipv6(id, |_, _, routes| {
                 routes
                     .remove_ipv6_route(id, destination, prefix, gateway, metric)
                     .then_some(())

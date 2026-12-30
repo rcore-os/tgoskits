@@ -42,7 +42,10 @@ use core::{
 
 use ax_lazyinit::{LazyLock, OnceLock};
 use ax_net::addr::mask_from_prefix;
-pub use ax_net::addr::{EthernetAddress, IpCidr, Ipv4Cidr};
+pub use ax_net::{
+    addr::{EthernetAddress, IpCidr, Ipv4Cidr},
+    route::Ipv6AddressState,
+};
 pub use ax_net_buffer::Packet as SendPacket;
 use ax_sync::Mutex;
 use axpoll::IoEvents;
