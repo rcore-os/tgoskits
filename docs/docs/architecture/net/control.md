@@ -13,7 +13,7 @@ sidebar_label: "控制面"
 
 ### 1.1 地址变更
 
-`set_interface_ipv4` 和 `remove_interface_ipv4` 持有服务锁更新地址，失败时向调用者返回错误，成功后释放锁并调用 `request_poll`。可用 `ipv4_config` 回读指定接口。
+`set_interface_ipv4` 和 `remove_interface_ipv4` 根据接口编号把命令交给所属工作线程。调用者等待自己的回复，工作线程在更新设备和路由后返回结果。失败会传回原始错误，成功后可以用 `ipv4_config` 回读指定接口。
 
 ### 1.2 出站选择
 

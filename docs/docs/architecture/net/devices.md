@@ -11,9 +11,17 @@ sidebar_label: "多设备实现"
 
 `drivers/ax-driver/src` 的网卡适配负责协商功能、分配中断并把设备交给[队列运行时](./queue-napi-runtime.md)。
 
-### 1.1 VirtIO 发送
+### 1.1 VirtIO 队列与传输
 
-`virtio/net.rs` 仅在协商到 `FEATURE_CSUM` 时保留 `FEATURE_HOST_TSO4` 和 `FEATURE_HOST_TSO6`。每条在途发送链占用独立的一致性 DMA 头部槽位，`header_slots` 记录映射，允许乱序完成。能力声明本身无法证明某次传输使用了卸载。
+`drivers/net/virtio-net` 负责网卡协议。接收、发送和控制三个方向复用 `ax-virtio-queue` 的分离式队列。PCI 网卡和声卡共用 `ax-virtio-pci`，MMIO 使用 `virtio-drivers` 的传输实现。板级代码提供设备对应的 DMA 域、中断资源与 CPU 数量。
+
+现代设备同时提供 `VIRTIO_NET_F_MQ` 与 `VIRTIO_NET_F_CTRL_VQ` 时，驱动读取 `max_virtqueue_pairs`，在设备上限和 CPU 数量中取较小值。第 `i` 对的收发队列编号分别是 `2i` 和 `2i + 1`。控制队列编号固定为设备上限的两倍。只协商一对时无需发送切换命令，传统 MMIO 也走单队列路径。
+
+多队列设备启动时提交一次 [VirtIO 1.3 的队列对设置命令](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)。完成项必须返回一个值为零的状态字节。设备拒绝、长度错误或一秒内没有应答均使启动失败。超时本身没有撤销设备对 DMA 的访问权，释放前仍需确认复位。
+
+`ax-driver` 为每对队列分别建立轮询组。PCI 探测先为每对队列保留一个 MSI-X 向量，在启用队列前写入并读回映射，完成中断注册后解除屏蔽。无法分配时保留多对队列，共享 INTx 中断。PCI 通知地址在探测时解析，提交描述符后无需再次选择队列。
+
+仅在协商到 `FEATURE_CSUM` 时保留 `FEATURE_HOST_TSO4` 和 `FEATURE_HOST_TSO6`。每条在途发送链占用独立的一致性 DMA 头部槽位，`header_slots` 记录映射，允许乱序完成。能力声明本身无法证明某次传输使用了卸载。
 
 ### 1.2 RTL8125 中断
 

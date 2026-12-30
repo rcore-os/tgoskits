@@ -17,4 +17,4 @@ sidebar_label: "网络事件"
 
 ### 1.2 状态发布
 
-`Interest::publish` 以 Release 顺序递增版本号，仅在事件非空时调用 `defer_poll_wake`。调用者可以通过 `readiness_version` 观察变化，最终仍以实际读写结果为准。
+`Interest::publish` 以 Release 顺序递增版本号，再通知等待关闭的线程。事件非空时，`ReadyBatch` 的发布者已释放分片锁和 UDP 组包锁，可以直接唤醒订阅者。TUN 的队列回调仍用 `defer_poll_wake` 将唤醒交给工作线程。调用者可以通过 `readiness_version` 观察变化，最终仍以实际读写结果为准。

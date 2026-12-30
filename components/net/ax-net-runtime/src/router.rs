@@ -117,7 +117,6 @@ impl Router {
             taps: Default::default(),
         }
     }
-    /// Adds a route to the shared route table.
     /// Move each link to exactly one protocol worker. Slot numbers are
     /// stable across workers because route decisions carry the slot index.
     pub(crate) fn partition(self, owners: &[usize], count: usize) -> Vec<Self> {
@@ -139,6 +138,7 @@ impl Router {
         self.devices.len()
     }
 
+    /// Adds a route to the shared route table.
     pub fn add_rule(&mut self, rule: Rule) {
         self.table.write().add_rule(rule);
     }

@@ -15,13 +15,36 @@ sidebar_label: "Socket 系统"
 
 `start_connect` 把 `Request::Connect` 交给所属分片。握手挂起时保存令牌，`drive` 收集完成，`connect_status` 领取结果。进程仅通过 epoll 等待时也能释放协议核里的请求槽。最后关闭套接字时会撤回尚未完成的连接或丢弃已完成的结果。
 
-读写和接受连接通过 `Stack::try_submit` 尝试一次，和排队提交共用 `Request::execute`。暂不可用时调用方保留操作和缓冲区。阻塞调用与 Future 通过 `poll_socket_io` 在登记之后重新检查，io_uring 则由环保存仍需推进的操作。
+`Inet` 通过 `Stack::try_submit` 尝试接受连接，通过 `try_send` 和 `try_recv` 尝试收发。暂不可用时调用方保留操作和缓冲区。阻塞调用与 Future 通过 `poll_socket_io` 在登记之后重新检查，io_uring 则由环保存仍需推进的操作。
 
 读端关闭与连接终止有独立的就绪位。调用 `shutdown(SHUT_RD)` 或按序收到 TCP FIN 后，`Ready::read_closed` 使等待者收到 `EPOLLRDHUP` 和可读通知。读写两个方向都已关闭或传输终止时，`Ready::closed` 才触发 `EPOLLHUP`。发送缓冲区暂时满了只影响可写性。写端关闭后，写操作可以立即返回错误，因此仍报告可写。对应的 Linux 实现在 [tcp_poll](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp.c#L581) 和 [datagram_poll](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/datagram.c#L957)。可在已有的 LTP 批次中单独运行 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/epoll_wait05` 验证本地关闭读端的行为。
 
 ### 1.2 接收提交
 
-`try_recv` 先用 `peek: true` 预读。写入用户缓冲区报错时直接返回，未调用 `consume`。成功后，普通 TCP 读取按实际写入长度消费，数据报按报文语义移除，`PEEK` 保留队首。带 `OOB` 的接收返回 `OperationNotSupported`。
+`Inet::try_recv` 先用 `Stack::peek` 预读，再释放分片锁并写入调用方提供的缓冲区。写入失败时不调用 `consume`。成功后，普通 TCP 读取按实际写入长度消费，数据报按报文移除，`MSG_PEEK` 保留队首。带 `MSG_OOB` 的接收返回 `OperationNotSupported`。
+
+Starry 的 `Socket::recv_to_user` 先提供内核暂存区，待运行时返回后再复制到用户地址。因此，最后一步用户复制失败时，协议栈可能已经消费了数据。
+
+### 1.3 管道拼接
+
+管道向 TCP 或 UDP 套接字执行 `splice` 时，`Pipe::splice_with` 每批最多取 16 个页区间。它用 `ax_net_buffer::Packet` 保存页引用和起止位置，只从管道消费套接字已经接受的字节。管道继续写入共享的尾页时先复制，避免改写已交给套接字的数据。
+
+`SPLICE_F_NONBLOCK` 约束管道一侧，套接字一侧仍遵循自身的非阻塞设置。套接字暂不可写时，`Socket::splice_from_pipe` 先释放管道锁再等待。已经传出部分数据时，返回实际字节数。可对照 Linux 7.4 的[管道到套接字路径](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/fs/splice.c#L722-L841)。
+
+UDP 的 `SPLICE_F_MORE` 与普通发送的 `MSG_MORE` 可以合用。`UdpCork` 保留先前的目的地址和数据，直到一次不带追加标志的发送将它们组成一个数据报。重试时只退回本次追加的部分。TCP 的 `send_tcp_packet` 把已接受的页区间放入发送队列。队列已有 1024 个分片时，新数据改为复制追加以限制元数据开销。两条路径在组装线包时仍可能复制数据。
+
+### 1.4 最后关闭
+
+`SO_LINGER` 作用于套接字的最后一个引用。只关闭一个重复描述符不会提前结束连接。`setsockopt` 要求完整的 `struct linger`，将非零开关归一为 1。关闭开关时保留原有秒数。`getsockopt` 按调用者提供的长度返回可容纳的前缀。接受连接时继承监听套接字的设置。
+
+对已连接的 TCP 流，启用选项后有两种关闭方式。
+
+| 秒数 | 最后释放时的行为 |
+| --- | --- |
+| 零 | `Stack::abort_tcp` 尝试发送复位，对端可观察到 `ECONNRESET`。已经执行 `shutdown(SHUT_WR)` 时保留有序关闭 |
+| 正值 | `Inet::wait_for_fin` 发起关闭，在分片锁外等待数据和 FIN 得到确认或期限到达。设置 `O_NONBLOCK` 也适用 |
+
+退出中的任务或内核工作线程释放最后文件引用时，Starry 跳过正值等待。负秒数没有模拟 Linux 按时钟节拍进行的饱和换算。应用应使用非负秒数。相关依据为 Linux 7.4 的[选项处理](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/sock.c#L1405-L1425)、[退出路径](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/af_inet.c#L440-L443)和[TCP 关闭](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/tcp.c#L3206-L3243)。
 
 ## 2. 数据报与错误
 
@@ -38,3 +61,9 @@ sidebar_label: "Socket 系统"
 ### 2.3 回显套接字
 
 `ping_group_range` 在每个网络空间中独立保存。创建 ICMP 数据报套接字时检查有效组和附加组，空范围拒绝访问。发送时 `Kind::Ping` 使用本地端口作为标识并重算校验和，接收时只向匹配的套接字投递回显应答。原始套接字的权限仍按所属用户空间的 `CAP_NET_RAW` 检查。
+
+### 2.4 数据报半关闭
+
+UDP 的 `shutdown` 同时影响收发和就绪通知。未连接时调用返回 `ENOTCONN`，但 `Inet::shutdown` 仍记住所关闭的方向，稍后绑定时也会应用该状态。调用本身不会自动绑定端口。
+
+`SHUT_RD` 保留队列中的数据报，之后到达的匹配数据报仍可读取。队列为空时，阻塞接收返回零，非阻塞接收返回 `EAGAIN`。因此 `POLLIN` 并不保证有一份数据报。`SHUT_WR` 后发送返回 `EPIPE`，两个方向都关闭才报告 `POLLHUP`。对应 Linux 7.4 的[关闭处理](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/af_inet.c#L899)和[UDP 接收](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/udp.c#L2035)。

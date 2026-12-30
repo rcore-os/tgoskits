@@ -15,6 +15,14 @@ sidebar_label: "队列级 NAPI 运行时"
 
 `PollGroupState` 区分已调度和轮询中等状态。`STATE_MISSED` 记录并发到达的工作。执行者受 `QUEUE_BUDGET` 和 `CPU_ROUND_BUDGET` 约束，重新启用中断时还要检查 `NetRearmResult`。
 
+同一设备和中断源的多个处理函数按驱动发布顺序合并注册。共享 INTx 时，VirtIO 的第一个处理函数读取并确认中断，随后每个处理函数都检查自己的完成队列。即使已有队列命中也要继续检查其余队列。中断侧的 `RingInterrupt` 只保留队列内存和中断状态的访问权，描述符分配、回收仍由轮询线程执行。
+
 ### 1.2 缓冲区交接
 
 `SpscProducer` 与 `SpscConsumer` 在队列执行者和协议侧之间交接缓冲区令牌。接收侧通过 `RxBufferRecycler` 归还缓冲区。排查积压时可用 `NetQueueIdentity` 区分设备和队列，再看对应的 `NetQueueStats`。
+
+## 2. 检查队列是否在工作
+
+在流量开始前后分别读取 `/sys/kernel/debug/net_queue`，按设备和组比较 `rx_packets` 和 `tx_submitted`。前者统计接收帧，后者统计驱动接受的发送提交。配合对端收到的序号验证端到端传输。无硬件哈希报告时，不能从 `rx_rss` 为零推断其他接收队列空闲。
+
+各组有独立向量时，比较 `owner_cpu`、`last_irq_cpu` 和 `last_poll_cpu`。共享线路只提供一个中断亲和域，多个队列都在工作也可能显示同一个 CPU。

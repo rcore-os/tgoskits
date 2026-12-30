@@ -33,9 +33,23 @@ sidebar_label: "测试与限制"
 | `linux-bind-timewait` | Linux v7.4 本地地址进入 TIME_WAIT 后的再次绑定 |
 | `linux-bind-wildcard` | Linux v7.4 双栈通配地址和具体地址的绑定冲突 |
 | `liburing-buf-ring-put` | liburing 2.15 的内核分配缓冲区环，注销后旧映射仍可访问 |
-| `host-network` | 用 clone、clone3 和 unshare 创建网络空间，按 pidfd 或空间描述符加入。另查 accept4 标志、对端地址、批量发送部分完成、分片收发计数、并发流连接、关闭、凭据、描述符传递、扩展错误及 IPv6 控制消息 |
+| `host-network` | 通过 clone、clone3 和 unshare 新建网络空间，按 pidfd 或空间描述符加入。另查 accept4 标志、对端地址、批量发送部分完成、并发流连接、凭据与描述符传递、扩展错误、IPv6 控制消息，以及下表中的关闭、拼接和统计行为 |
 | `link-control` | TUN/TAP、路由、Netlink 多段响应与复制错误、Ping、AF_PACKET 权限、ARP 回包、父子进程的设备和邻居视图 |
-| `uring-network` | 多次接收与接受连接、缓冲区选择、移除及耗尽、超时、取消、映射、完成队列溢出和队列满时同时到达的尾数据与 EOF |
+| `uring-network` | 多次接收和接受连接、缓冲区选择与耗尽、固定文件取消、实时时钟与重复超时、完成队列溢出、尾数据与 EOF |
+
+仓库维护的三个程序各自包含多组断言。定位回归时，可从下表的源文件或函数查找触发条件。表中路径相对 `linux-net` 目录。
+
+| 程序与位置 | 关键判定 | 验证边界 |
+| --- | --- | --- |
+| `host-network/src/datagram.c` | 未连接 UDP 关闭的错误和就绪位、半关闭前后到达的数据报、空队列阻塞与非阻塞差异。子网络空间修改回环 MTU，核对极值、地址移除与恢复、父空间原值 | MTU 的收发断言使用 IPv4 |
+| `host-network/src/linger.c` | 选项长度、开关和秒数回读，零秒复位、已关闭写端时的 EOF、正值下阻塞和非阻塞连接的 EOF | 未测量等待超时，也未模拟进程退出时的最后释放 |
+| `host-network/src/splice.c` | 空管道非阻塞错误、UDP 跨页追加与剩余长度，改写管道后 TCP 和 UDP 对端仍收到旧数据 | 字节内容不能证明页引用身份。后者由 `pipe.rs` 中的 `splice_shares_only_the_accepted_prefix_and_keeps_it_immutable` 检查 |
+| `host-network/src/snmp.c` | 对比两片重组前后计数，关闭 UDP 端口后核对 ICMP 和 `NoPorts` 的增量 | 正常收包时 `MemErrors` 不变。分配失败由 `ax-net/src/snmp.rs` 中的测试构造 |
+| `link-control/src/main.c` 的 `tun_lifecycle` | 持久化后零活动队列，双队列独立收发、重复切换报错、关闭后剩余队列接管，查询最大和活动通道数 | 使用两条实际队列，未创建 256 个文件 |
+| `uring-network/src/main.c` 的 `registered_ring` 和 `remap_group` | 父进程在子进程保留映射时写入描述符，再替换原地址。另查内核分配环注销后旧映射与新环相互独立 | 未注入大页分裂或文件截断 |
+| `uring-network/src/main.c` 的 `fixed_cancel`、`clock_timeouts` 和 `waitall_rights` | 关闭原描述符后按固定槽取消、空槽错误、绝对实时时钟、三次重复超时的标志、控制消息短读 | 不修改系统墙钟，未验证运行中校时 |
+
+`wait_network_cq` 提交接收请求后，由子进程确认等待者进入睡眠，再经对端发送。程序直接调用目标架构提供的 `poll`、`ppoll`、`select`、`pselect6`、`epoll_wait`、`epoll_pwait` 和 `epoll_pwait2`，同时检查完成项和收到的数据。`link-control` 在存在 `SYS_readlink` 时直接检查 `/proc/net` 的链接内容。缺少对应系统调用宏的架构不会执行该分支。
 
 这些用例只覆盖各自的断言。RTL8125B 的中断分布、真实 DMA 回收和物理链路上的卸载效果仍需在对应设备上验证。
 
@@ -59,13 +73,13 @@ sidebar_label: "测试与限制"
 | `shutdown-unconnected`、`riscv64-regression-test-unix-stream-eof` | `host-network` 检查未连接关闭、错误参数和本地流的尾数据与 EOF。特定架构仍需在该架构启动验证 |
 | `udp`、`udp-connected-peer-filter`、`ip-mtu-discover-udp-flush` | `host-network` 检查来源过滤、空数据报、MTU 策略和发完即关，`linux-udp-splice` 另查拼接与校验 |
 | `test-unix-scm-credentials`、`test-unix-scm-rights` | `host-network` 和 `link-control` 检查本地凭据及跨网络空间传递套接字 |
-| `tun-tap-abi` | `link-control` 检查模板命名、重复描述符、持久化重连、MTU 和三层发包，另用 TAP 收发二层帧。并发附加竞争和全部权限组合尚未逐项复现 |
+| `tun-tap-abi` | `link-control` 检查模板命名、重复描述符、持久化重连、多队列切换、通道查询、MTU 和三层收发，另用 TAP 收发二层帧。并发附加竞争和全部权限组合尚未逐项复现 |
 | `netlink-getaddr`、`netlink-getlink`、`netlink-ack-padding` | `link-control` 检查多段枚举、对齐、原请求长度、设备和地址变更 |
 | `bugfix-recvmmsg-netlink-packet` | `link-control` 检查坏向量、跨页复制、批次次序、非阻塞及首条等待 |
 | `c-regression-test-netlink-genl`、`c-regression-test-netlink-rtnetlink`、`c-regression-test-netlink-uevent` | `link-control` 检查控制族枚举、端口与订阅、凭据、路由操作、网络空间归属和跨 unshare 的 proc 文件引用 |
 | `c-regression-test-icmp-ping-socket`、`packet-arping`、`proc-net-arp` | `link-control` 检查 Ping 数据报、ARP 对端地址、报文及邻居表的出现与清理 |
 | `net-queue` | 调试文件单元测试检查列布局。下述板测按接口对照 ethtool 通道数、接收环数、队列及最近中断和轮询的 CPU |
-| `net-events` | Starry 跟踪事件需要独立控制全局开关。上游网络自测不覆盖这些事件，队列计数也不能证明启停语义 |
+| `net-events` | `host-network/src/tracing.c` 核对六项事件的编号、格式、启停和收发记录。用例需要独占跟踪缓冲区，恢复开关并清理记录。重新启用中断和背压事件只在实际出现时检查其字段 |
 
 ## 3. 实际设备
 

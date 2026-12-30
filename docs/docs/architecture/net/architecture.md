@@ -13,7 +13,9 @@ sidebar_label: "总体架构"
 
 ### 1.1 同一服务的连接如何分配
 
-每个 `NetworkNamespace` 有独立的 `NetControl`、`Service` 和分片数组。两个客户端连到同一个端口时，`tcp_owner` 对本地和对端地址、端口组成的四元组做散列。握手、数据、重传及 TIME_WAIT 由同一个 `Engine` 更新。设备 RSS 选择收包队列，软件散列选择协议分片。两者可能落在不同的 CPU 上。
+每个 `NetworkNamespace` 有独立的 `NetControl` 和协议分片数组。注册时，`Service::partition` 将路由器端口、邻居状态和 DHCP 客户端一起交给各自的工作线程。每个线程只推进自己持有的设备。
+
+两个客户端连到同一个端口时，`tcp_owner` 对本地和对端地址、端口组成的四元组做散列。握手、数据、重传及 TIME_WAIT 由同一个 `Engine` 更新。设备 RSS 选择收包队列，软件散列选择协议分片。两者可能落在不同的 CPU 上。
 
 ```mermaid
 flowchart LR

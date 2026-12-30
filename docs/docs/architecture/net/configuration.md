@@ -11,11 +11,17 @@ sidebar_label: "配置参考"
 
 `ax-net/src/lib.rs` 的 `Config::default` 设定 MTU 为 1500、套接字数为 4096、队列容量为 1024、重组项数为 32。独立运行时，回环路径初始沿用配置的 MTU。TGOSKits 的 `namespace::stack` 另传种子、初始化时间，并按照 [Linux 回环设备的默认值](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/drivers/net/loopback.c#L205) 将每个网络空间的 `lo` 设为 65536 字节。
 
-通过 `SIOCSIFMTU` 或路由 Netlink 修改回环 MTU 时，运行时会更新本空间各分片，清掉旧的回环路径缓存，在上限降低时重新划分 TCP 在途数据的分段。已连接的 UDP 套接字通过 `IP_MTU` 读取当前上限。回环设备支持 68 至 65536 字节，TUN 和 TAP 的队列仍受 1500 字节帧缓冲区限制。IPv4 报文还受 16 位总长度字段限制。
+修改回环 MTU 需要目标网络空间的网络管理权限。`SIOCSIFMTU` 接受零至 `INT_MAX` 的值，负值返回 `EINVAL`。`NetworkNamespace::set_interface_mtu` 把修改应用到本空间各分片，清除旧的回环路径缓存。降低 MTU 且新值至少为 68 字节时，`Stack::set_loopback_mtu` 重新划分 TCP 在途数据的分段。接口能设置的上限不改变 IP 报文的长度字段。TUN 和 TAP 当前允许的 MTU 为 68 至 1500 字节。
+
+设置成功后还应检查地址和路由。回环 MTU 低于 1280 字节时，运行时停用 IPv6 回环地址。低于 68 字节时还会移除 IPv4 地址，此前已连接的 UDP 套接字向该 IPv4 回环地址发送也会收到 `ENETUNREACH`。仅调大 MTU 不会恢复默认地址。恢复到足够大的值后，需要将接口置为关闭再重新启用。可对照 Linux 7.4 的[设备校验](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/core/dev.c#L10135)、[IPv4 地址处理](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv4/devinet.c#L1587-L1639)和[IPv6 地址处理](https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/net/ipv6/addrconf.c#L3712)。
 
 ### 1.1 功能选择
 
 `ax-net/Cargo.toml` 默认选择 `full`。其中 `dhcpv4` 引入 IPv4、UDP 和 `edge-dhcp`，`dns` 引入 UDP 和 `domain`。`smp` 为多个监听副本提供共享容量，关闭后单栈直接检查自己的子连接数。`offload` 控制接收批次中的 TCP 聚合。两者都会启用 TCP。只用 IPv4 和 UDP 的事件循环不需要这两个特性。
+
+裸机裁剪以 `ax-net` 协议核为单位。以直接收发 IPv4 数据报的设备为例，关闭默认特性后选择 `ipv4,udp`，输入应为已去掉链路层头部并确认发往本机的 IP 包。需要二层以太网处理时再启用 `ethernet`，需要分片重组时另选 `fragmentation`。这些功能开关不提供 Starry 的文件描述符、网络命名空间或 `io_uring`。
+
+协议核使用 `no_std` 和 `alloc`。目标需支持指针宽度原子操作，并由调用方提供堆、单调毫秒时钟、设备和等待机制。默认的 `fragment_bytes`、`output_bytes` 和 `socket_buffer_bytes` 分别为 2、4 和 16 MiB，最后一项限制单个套接字的单向缓冲区。这些是上限，不能相加当作实际堆占用。还应为挂起请求的缓冲区和队列节点留出空间。有关定时推进、发送槽和 TCP 种子，参见[裸机事件循环](./api.md#2-裸机事件循环)。
 
 <a id="23-接口匹配"></a>
 
