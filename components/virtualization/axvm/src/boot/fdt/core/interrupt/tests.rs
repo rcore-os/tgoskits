@@ -318,6 +318,21 @@ fn resolves_and_reuses_host_plic_window_and_phandle() {
 
     let mut guest = FdtTree::from_bytes(&bytes).unwrap();
     plic::install_registers(&mut guest, &profile).unwrap();
+    let extra = guest.add_node(guest.inner().root_id(), Node::new("plic@c000000"));
+    guest
+        .set_property(extra, prop_string("compatible", "riscv,plic0"))
+        .unwrap();
+    guest
+        .set_property(extra, Property::new("interrupt-controller", vec![]))
+        .unwrap();
+    assert!(matches!(
+        plic::install_registers(&mut guest, &profile),
+        Err(crate::AxVmError::Unsupported { .. })
+    ));
+    guest
+        .set_property(extra, prop_string("status", "disabled"))
+        .unwrap();
+    plic::install_registers(&mut guest, &profile).unwrap();
     let guest = Fdt::from_bytes(&guest.finish()).unwrap();
     let controller = guest.get_by_path("/soc/plic@d000000").unwrap();
     assert_eq!(

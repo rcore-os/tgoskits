@@ -2,7 +2,7 @@
 
 #![no_std]
 
-#[cfg(any(feature = "ipi", test))]
+#[cfg(any(feature = "ipi", target_arch = "riscv64", test))]
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
@@ -26,28 +26,42 @@ pub use ax_plat::irq::{IpiTarget, ipi_irq, send_ipi};
 pub use ax_plat::{
     arch::trap::{InterruptedContext, InterruptedPrivilege, TrapOrigin},
     irq::{
-        AARCH64_GIC_DOMAIN, CPU_LOCAL_IRQ_DOMAIN, LEGACY_IRQ_DOMAIN, LOONGARCH_EIOINTC_DOMAIN,
-        LOONGARCH_PCH_PIC_DOMAIN, RISCV_PLIC_DOMAIN, X86_IOAPIC_DOMAIN, X86_LAPIC_DOMAIN,
-        init_boot_irqs, resolve_percpu as resolve_percpu_irq, resolve_source as resolve_irq_source,
-        set_enable, set_trigger,
+        CPU_LOCAL_IRQ_DOMAIN, LEGACY_IRQ_DOMAIN, X86_LAPIC_DOMAIN, init_boot_irqs, reachable_cpus,
+        resolve_percpu as resolve_percpu_irq, resolve_source as resolve_irq_source, set_trigger,
     },
 };
 pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
     CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqContext, IrqDomainId, IrqError,
-    IrqExecution, IrqHandle, IrqId, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope,
-    IrqSource, IrqStatus, IrqTrigger, ShareMode, ThreadedRoute, TrapVector,
+    IrqExecution, IrqFault, IrqHandle, IrqId, IrqLineState, IrqOrigin, IrqOutcome, IrqPlacement,
+    IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus, IrqTrigger, ShareMode, ThreadedRoute,
+    TrapVector,
 };
-#[cfg(target_arch = "riscv64")]
-pub use registry::init_host_irq_reservations;
+#[cfg(all(
+    target_arch = "riscv64",
+    feature = "host-test",
+    not(target_os = "none")
+))]
+pub use registry::host;
+#[cfg(any(target_arch = "riscv64", test))]
+pub use registry::riscv64_hv;
 pub use registry::{
     PlatformIrqDispatch, RunOnCpuSync, close_global_irq_target, cpu_online, disable_irq,
     dispatch_ipi_irq_on, dispatch_irq, dispatch_irq_on, enable_irq, free_irq, in_irq_context,
-    in_irq_context_on, in_irq_context_pinned, initialize_housekeeping_irqs, irq_status,
-    is_cpu_online, publish_threaded_irq, reopen_global_irq_target, request_irq, request_percpu_irq,
-    request_shared_irq, run_on_cpu_sync, set_run_on_cpu_sync, set_threaded_irq_wait,
-    synchronize_irq, take_threaded_irq,
+    in_irq_context_on, in_irq_context_pinned, initialize_housekeeping_irqs, irq_affinity,
+    irq_fault, irq_status, is_cpu_online, prepare_boot_irq_targets, publish_threaded_irq,
+    reopen_global_irq_target, request_irq, request_percpu_irq, request_shared_irq, retire_irq,
+    retry_irq_recovery, retry_retired_irqs, run_on_cpu_sync, set_affinity, set_run_on_cpu_sync,
+    set_threaded_irq_hooks, synchronize_irq, take_threaded_irq,
 };
+
+/// Controls a CPU-local interrupt on the current processor. This is used
+/// for local PPIs that must be armed from an owner-CPU hook without an IPI.
+/// Global device lines may only be changed through their registration.
+pub fn set_local_irq_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
+    ax_plat::irq::validate_percpu(irq)?;
+    ax_plat::irq::set_enable(irq, enabled)
+}
 
 /// IRQ handler.
 ///

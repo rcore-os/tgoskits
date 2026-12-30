@@ -15,6 +15,11 @@ impl DriverGeneric for super::v2::Gic {
 }
 
 impl Interface for super::v2::Gic {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        checked_rdif_intid(hwirq.0, self.max_intid())?;
+        Ok(())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let config = fdt_parse_irq_config(irq_prop).map_err(|_| IrqError::InvalidIrq)?;
         Ok(ControllerIrqTranslation::with_trigger(
@@ -46,6 +51,11 @@ impl DriverGeneric for super::v3::Gic {
 }
 
 impl Interface for super::v3::Gic {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        checked_rdif_intid(hwirq.0, self.spi_limit())?;
+        Ok(())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let config = fdt_parse_irq_config(irq_prop).map_err(|_| IrqError::InvalidIrq)?;
         Ok(ControllerIrqTranslation::with_trigger(
@@ -56,7 +66,7 @@ impl Interface for super::v3::Gic {
 
     fn configure(&mut self, translation: &IrqTranslation) -> Result<(), IrqError> {
         let config = crate::define::IrqConfig {
-            id: checked_rdif_intid(translation.id.hwirq.0, self.max_intid())?,
+            id: checked_rdif_intid(translation.id.hwirq.0, self.spi_limit())?,
             trigger: translation.trigger.unwrap_or(Trigger::LevelHigh).into(),
         };
         self.set_cfg(config.id, config.trigger);
@@ -64,8 +74,11 @@ impl Interface for super::v3::Gic {
     }
 
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
-        let intid = checked_rdif_intid(hwirq.0, self.max_intid())?;
+        let intid = checked_rdif_intid(hwirq.0, self.spi_limit())?;
         self.set_irq_enable(intid, enabled);
+        if !enabled && !intid.is_private() {
+            self.wait_for_distributor().map_err(|_| IrqError::Timeout)?;
+        }
         Ok(())
     }
 }

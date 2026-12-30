@@ -27,8 +27,6 @@ use crate::{
     mem::{PageTableInfo, mmu},
     power::CpuOnError,
 };
-#[cfg(any(uspace, hv))]
-use crate::{mem::__kimage_va_to_pa, smp::cpu_area_virtual_region};
 
 const DEFAULT_TIMEBASE_FREQ: usize = 10_000_000;
 static TIMEBASE_FREQ: BootCell<usize> = BootCell::new(DEFAULT_TIMEBASE_FREQ);
@@ -51,11 +49,9 @@ impl ArchTrait for Arch {
     type Console = console::Console;
 
     fn _va(paddr: usize) -> *mut u8 {
-        (paddr + addrspace::PAGE_OFFSET) as *mut u8
-    }
-
-    fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
-        (paddr + addrspace::PERCPU_BASE) as *mut u8
+        paddr
+            .checked_add(addrspace::PAGE_OFFSET)
+            .expect("RISC-V direct-map address overflow") as *mut u8
     }
 
     fn cpu_current_hartid() -> usize {
@@ -75,25 +71,6 @@ impl ArchTrait for Arch {
         trap::trap_addr()
     }
 
-    fn virt_to_phys(vaddr: *const u8) -> usize {
-        let vaddr = vaddr as usize;
-        #[cfg(any(uspace, hv))]
-        {
-            if mmu::is_kernel_relocated() {
-                if cpu_area_virtual_region().contains(&vaddr) {
-                    return vaddr - addrspace::PERCPU_BASE;
-                }
-                if vaddr >= crate::consts::VM_LOAD_ADDRESS {
-                    return __kimage_va_to_pa(vaddr as *const u8);
-                }
-                if vaddr >= addrspace::PAGE_OFFSET {
-                    return vaddr - addrspace::PAGE_OFFSET;
-                }
-            }
-        }
-        vaddr
-    }
-
     fn virtual_address_space()
     -> Result<crate::mem::VirtualAddressSpaceLayout, crate::mem::VirtualAddressSpaceError> {
         crate::mem::VirtualAddressSpaceLayout::try_new(
@@ -110,7 +87,9 @@ impl ArchTrait for Arch {
         // EFI can place a flat-linked PIE above its linked address. An active
         // firmware SATP or an address above VM_LOAD_ADDRESS is not sufficient
         // evidence that the kernel has entered its own virtual image mapping.
+        // Linux userspace tests do not link the kernel entry point.
         crate::mem::kimage_is_initialized()
+            && !cfg!(all(test, target_os = "linux", not(axtest)))
             && sym_addr!(entry::_head) == crate::consts::VM_LOAD_ADDRESS
     }
 

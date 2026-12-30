@@ -23,5 +23,11 @@ ax-sync = { workspace = true, features = ["context"] }
 irq-framework.workspace = true
 log = { workspace = true, optional = true }
 
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+ax-sync = { workspace = true, features = ["spin"] }
+rdif-intc.workspace = true
+
 [dev-dependencies]
+ax-sync = { workspace = true, features = ["spin"] }
+rdif-intc.workspace = true
 ax-percpu = { workspace = true, features = ["host-test"] }

@@ -7,11 +7,23 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::ops::{Deref, DerefMut};
 
-pub use irq_framework::{HwIrq, IrqDomainId, IrqError, IrqId};
+pub use irq_framework::{
+    CpuId, CpuMask, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId, IrqLineState,
+};
 pub use rdif_base::{
     DriverGeneric, KError, io,
     irq::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, IrqConfig, Trigger},
 };
+
+/// What the guest can access in addition to an interrupt input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuestIrqUse {
+    /// The host owns the device throughout and can quiesce its interrupt.
+    InterruptOnly,
+    /// The guest can drive a physical device. Masking does not prove DMA
+    /// has stopped, so an activated source must stay isolated until reset.
+    AssignedDevice,
+}
 
 /// Resolved interrupt identifier and optional controller-specific trigger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,6 +89,13 @@ impl ControllerIrqTranslation {
 
 /// Interrupt controller operations for firmware translation and configuration.
 pub trait Interface: DriverGeneric {
+    /// Returns whether `hwirq` names a line this controller instance can act on.
+    ///
+    /// Implementations must validate against the controller's own register
+    /// layout and must not access registers: the answer decides whether a
+    /// control request may start at all.
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError>;
+
     /// Translates an FDT interrupt-specifier property into a controller-local
     /// hardware interrupt.
     ///
@@ -117,6 +136,29 @@ pub trait Interface: DriverGeneric {
     ///
     /// The default implementation returns [`IrqError::Unsupported`].
     fn set_enabled(&mut self, _hwirq: HwIrq, _enabled: bool) -> Result<(), IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
+    /// Reports individually programmable logical targets without changing
+    /// registers or cached configuration. Platform-owned encodings are
+    /// resolved by the platform instead.
+    fn reachable_cpus(&self, _hwirq: HwIrq) -> Result<CpuMask, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
+    /// Snapshots the committed hardware route and enable state. A device
+    /// whose fixed wiring has no programmable selector reports the platform
+    /// default, which its adapter translates into the logical destination.
+    fn global_state(&self, _hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
+    /// Applies a routing preference this controller can encode by itself.
+    ///
+    /// Controllers whose target encoding depends on platform-owned CPU
+    /// identity tables keep the default `Unsupported` answer; the platform
+    /// adapter then performs the routing through its architecture capability.
+    fn set_affinity(&mut self, _hwirq: HwIrq, _affinity: IrqAffinity) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
     }
 }
@@ -166,9 +208,7 @@ impl Intc {
     ///
     /// Returns [`IrqError::InvalidIrq`] when the domain does not match.
     pub fn configure(&mut self, translation: &IrqTranslation) -> Result<(), IrqError> {
-        if translation.id.domain != self.domain {
-            return Err(IrqError::InvalidIrq);
-        }
+        self.validate_irq(translation.id)?;
         self.inner.configure(translation)
     }
 
@@ -181,9 +221,7 @@ impl Intc {
         translation: &IrqTranslation,
         route: &AcpiGsiRoute,
     ) -> Result<(), IrqError> {
-        if translation.id.domain != self.domain {
-            return Err(IrqError::InvalidIrq);
-        }
+        self.validate_irq(translation.id)?;
         let expected = self.translate_acpi(route)?;
         if expected.id != translation.id {
             return Err(IrqError::InvalidIrq);
@@ -192,8 +230,38 @@ impl Intc {
     }
 
     /// Enables or disables delivery of hardware interrupt `hwirq`.
-    pub fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
-        self.inner.set_enabled(hwirq, enabled)
+    pub fn set_enabled(&mut self, irq: IrqId, enabled: bool) -> Result<(), IrqError> {
+        self.validate_irq(irq)?;
+        self.inner.set_enabled(irq.hwirq, enabled)
+    }
+
+    /// Validates the complete identity of one control request.
+    ///
+    /// The domain check runs before the controller sees the line, so a stale
+    /// owner mapping cannot operate another instance of the same driver.
+    pub fn validate_irq(&self, irq: IrqId) -> Result<(), IrqError> {
+        if irq.domain != self.domain {
+            return Err(IrqError::InvalidIrq);
+        }
+        self.inner.validate_irq(irq.hwirq)
+    }
+
+    /// Reads target capabilities only for a validated line of this instance.
+    pub fn reachable_cpus(&self, irq: IrqId) -> Result<CpuMask, IrqError> {
+        self.validate_irq(irq)?;
+        self.inner.reachable_cpus(irq.hwirq)
+    }
+
+    /// Returns the validated source configuration without programming it.
+    pub fn global_state(&self, irq: IrqId) -> Result<IrqLineState, IrqError> {
+        self.validate_irq(irq)?;
+        self.inner.global_state(irq.hwirq)
+    }
+
+    /// Routes `irq` through this controller using the requested affinity.
+    pub fn set_affinity(&mut self, irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
+        self.validate_irq(irq)?;
+        self.inner.set_affinity(irq.hwirq, affinity)
     }
 
     /// Borrows the wrapped controller as `T` when its concrete type is `T`.
@@ -251,6 +319,14 @@ mod tests {
     }
 
     impl Interface for MockIntc {
+        fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+            if hwirq == self.hwirq {
+                Ok(())
+            } else {
+                Err(IrqError::InvalidIrq)
+            }
+        }
+
         fn translate_fdt(&self, _irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
             Ok(ControllerIrqTranslation::new(self.hwirq))
         }
@@ -296,6 +372,121 @@ mod tests {
         assert_eq!(
             intc.configure_acpi(&mismatched, &route),
             Err(IrqError::InvalidIrq)
+        );
+    }
+
+    struct RecordingIntc {
+        hwirq: HwIrq,
+        enable_calls: usize,
+        affinity_calls: usize,
+        last_affinity: Option<IrqAffinity>,
+    }
+
+    impl RecordingIntc {
+        fn new(hwirq: HwIrq) -> Self {
+            Self {
+                hwirq,
+                enable_calls: 0,
+                affinity_calls: 0,
+                last_affinity: None,
+            }
+        }
+    }
+
+    impl DriverGeneric for RecordingIntc {
+        fn name(&self) -> &str {
+            "recording-intc"
+        }
+    }
+
+    impl Interface for RecordingIntc {
+        fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+            if hwirq == self.hwirq {
+                Ok(())
+            } else {
+                Err(IrqError::InvalidIrq)
+            }
+        }
+
+        fn reachable_cpus(&self, _hwirq: HwIrq) -> Result<CpuMask, IrqError> {
+            Ok(CpuMask::from_cpu(CpuId(3)))
+        }
+
+        fn set_enabled(&mut self, _hwirq: HwIrq, _enabled: bool) -> Result<(), IrqError> {
+            self.enable_calls += 1;
+            Ok(())
+        }
+
+        fn set_affinity(&mut self, _hwirq: HwIrq, affinity: IrqAffinity) -> Result<(), IrqError> {
+            self.affinity_calls += 1;
+            self.last_affinity = Some(affinity);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn control_entries_reject_foreign_domains_without_reaching_the_driver() {
+        let mut intc = Intc::new(IrqDomainId(11), RecordingIntc::new(HwIrq(5)));
+        let foreign = IrqId::new(IrqDomainId(12), HwIrq(5));
+
+        assert_eq!(intc.reachable_cpus(foreign), Err(IrqError::InvalidIrq));
+        assert_eq!(intc.global_state(foreign), Err(IrqError::InvalidIrq));
+        assert_eq!(intc.validate_irq(foreign), Err(IrqError::InvalidIrq));
+        assert_eq!(intc.set_enabled(foreign, true), Err(IrqError::InvalidIrq));
+        assert_eq!(
+            intc.set_affinity(foreign, IrqAffinity::Fixed(CpuId(1))),
+            Err(IrqError::InvalidIrq)
+        );
+        assert_eq!(intc.typed_ref::<RecordingIntc>().unwrap().enable_calls, 0);
+        assert_eq!(intc.typed_ref::<RecordingIntc>().unwrap().affinity_calls, 0);
+    }
+
+    #[test]
+    fn control_entries_reject_local_lines_the_driver_cannot_address() {
+        let mut intc = Intc::new(IrqDomainId(11), RecordingIntc::new(HwIrq(5)));
+        let unsupported_line = IrqId::new(IrqDomainId(11), HwIrq(6));
+
+        assert_eq!(
+            intc.reachable_cpus(unsupported_line),
+            Err(IrqError::InvalidIrq)
+        );
+        assert_eq!(
+            intc.set_enabled(unsupported_line, true),
+            Err(IrqError::InvalidIrq)
+        );
+        assert_eq!(
+            intc.set_affinity(unsupported_line, IrqAffinity::Any),
+            Err(IrqError::InvalidIrq)
+        );
+        assert_eq!(intc.typed_ref::<RecordingIntc>().unwrap().enable_calls, 0);
+        assert_eq!(intc.typed_ref::<RecordingIntc>().unwrap().affinity_calls, 0);
+    }
+
+    #[test]
+    fn control_entries_deliver_the_local_line_to_the_driver() {
+        let mut intc = Intc::new(IrqDomainId(11), RecordingIntc::new(HwIrq(5)));
+        let irq = IrqId::new(IrqDomainId(11), HwIrq(5));
+
+        assert_eq!(intc.reachable_cpus(irq), Ok(CpuMask::from_cpu(CpuId(3))));
+        intc.set_enabled(irq, true).unwrap();
+        intc.set_affinity(irq, IrqAffinity::Fixed(CpuId(3)))
+            .unwrap();
+
+        let driver = intc.typed_ref::<RecordingIntc>().unwrap();
+        assert_eq!(driver.enable_calls, 1);
+        assert_eq!(driver.affinity_calls, 1);
+        assert_eq!(driver.last_affinity, Some(IrqAffinity::Fixed(CpuId(3))));
+    }
+
+    #[test]
+    fn drivers_without_local_routing_report_unsupported_affinity() {
+        let mut intc = Intc::new(IrqDomainId(11), MockIntc { hwirq: HwIrq(5) });
+        let irq = IrqId::new(IrqDomainId(11), HwIrq(5));
+
+        assert_eq!(intc.reachable_cpus(irq), Err(IrqError::Unsupported));
+        assert_eq!(
+            intc.set_affinity(irq, IrqAffinity::Fixed(CpuId(0))),
+            Err(IrqError::Unsupported)
         );
     }
 }

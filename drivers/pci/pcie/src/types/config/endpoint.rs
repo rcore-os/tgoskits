@@ -157,6 +157,12 @@ impl Endpoint {
         Ok(())
     }
 
+    /// Reads the function mask before a caller temporarily stops MSI-X delivery.
+    pub fn msix_function_mask(&self) -> Result<bool, MsixError> {
+        let capability = self.msix_capability().ok_or(MsixError::MissingCapability)?;
+        Ok(capability.function_mask(self.access()))
+    }
+
     /// Sets or clears the MSI-X function mask.
     pub fn set_msix_function_mask(&mut self, mask: bool) -> Result<(), MsixError> {
         let mut capability = self.msix_capability().ok_or(MsixError::MissingCapability)?;

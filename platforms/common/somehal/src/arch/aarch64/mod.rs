@@ -14,12 +14,11 @@ pub mod systick;
 pub struct Plat;
 
 fn gic_domain() -> crate::irq::IrqDomainId {
-    crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::AArch64Gic)
-        .expect("AArch64 GIC IRQ domain is not registered")
+    gic::published_domain().expect("AArch64 GIC IRQ domain is not published")
 }
 
 fn is_gic_domain(domain: crate::irq::IrqDomainId) -> bool {
-    crate::irq::domain_is_kind(domain, crate::irq::IrqDomainKind::AArch64Gic)
+    gic::owns_domain(domain)
 }
 
 pub(crate) fn gic_irq_id(hwirq: HwIrq) -> IrqId {
@@ -27,7 +26,7 @@ pub(crate) fn gic_irq_id(hwirq: HwIrq) -> IrqId {
 }
 
 pub(crate) fn gic_irq_id_checked(hwirq: HwIrq) -> Result<IrqId, IrqError> {
-    crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::AArch64Gic)
+    gic::published_domain()
         .map(|domain| IrqId::new(domain, hwirq))
         .ok_or(IrqError::Unsupported)
 }
@@ -36,17 +35,27 @@ impl PlatOp for Plat {
     type ActiveIrq = gic::ActiveIrq;
 
     fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError> {
-        if !is_gic_domain(irq.domain) {
-            return Err(IrqError::InvalidIrq);
+        if is_gic_domain(irq.domain) {
+            return gic::irq_set_enable(irq, enable);
         }
-        gic::irq_set_enable(irq, enable)
+        crate::irq::route::with_control_target(irq, |parent| gic::irq_set_enable(parent, enable))
+    }
+
+    fn reachable_cpus(irq: IrqId) -> Result<crate::irq::CpuMask, IrqError> {
+        crate::irq::route::with_control_target(irq, gic::reachable_cpus)
+    }
+
+    fn global_state(irq: IrqId) -> Result<crate::irq::IrqLineState, IrqError> {
+        crate::irq::route::with_control_target(irq, gic::global_state)
     }
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
-        if !is_gic_domain(irq.domain) {
-            return Err(IrqError::InvalidIrq);
+        if is_gic_domain(irq.domain) {
+            return gic::irq_set_affinity(irq, affinity);
         }
-        gic::irq_set_affinity(irq, affinity)
+        crate::irq::route::with_control_target(irq, |parent| {
+            gic::irq_set_affinity(parent, affinity)
+        })
     }
 
     fn send_ipi(irq: IrqId, target: crate::irq::IpiTarget) -> Result<(), IrqError> {
@@ -65,6 +74,10 @@ impl PlatOp for Plat {
         gic::begin_irq()
     }
 
+    fn resolve_active_irq(physical: IrqId) -> Option<crate::irq::route::ResolvedIrq> {
+        gic::resolve_active_irq(physical)
+    }
+
     fn active_irq_id(active: &Self::ActiveIrq) -> IrqId {
         let raw: usize = active.id().into();
         gic_irq_id(HwIrq(raw as u32))
@@ -79,25 +92,28 @@ impl PlatOp for Plat {
     }
 
     fn resolve_irq_source(source: IrqSource) -> Result<IrqId, IrqError> {
-        match source {
+        let id = match source {
             IrqSource::ControllerLine { domain, hwirq } if is_gic_domain(domain) => {
-                Ok(IrqId::new(domain, hwirq))
+                IrqId::new(domain, hwirq)
             }
-            IrqSource::ControllerLine { .. } => Err(IrqError::InvalidIrq),
-            IrqSource::AcpiGsi(gsi) => Ok(gic_irq_id(HwIrq(gsi))),
-            IrqSource::AcpiGsiRoute(route) => Ok(gic_irq_id(HwIrq(route.gsi))),
-        }
+            IrqSource::ControllerLine { .. } => return Err(IrqError::InvalidIrq),
+            IrqSource::AcpiGsi(gsi) => gic_irq_id_checked(HwIrq(gsi))?,
+            IrqSource::AcpiGsiRoute(route) => gic_irq_id_checked(HwIrq(route.gsi))?,
+        };
+        gic::validate_line(id)?;
+        Ok(id)
     }
 
     fn secondary_init() {}
 
-    fn init_boot_irq_cpu(cpu_idx: usize, role: crate::irq::CpuBootRole) {
+    fn init_boot_irq_cpu(cpu_idx: usize, role: crate::irq::CpuBootRole) -> Result<(), IrqError> {
         match role {
             crate::irq::CpuBootRole::Primary => {}
             crate::irq::CpuBootRole::Secondary => {
-                gic::init_cpu(cpu_idx);
+                gic::init_cpu(cpu_idx)?;
                 systick::setup_systick_irq();
             }
         }
+        Ok(())
     }
 }

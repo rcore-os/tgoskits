@@ -418,7 +418,7 @@ fn offline_waits_for_owner_publication(target: &ax_task::sched::CpuSet) {
 #[cfg(target_arch = "aarch64")]
 fn dispatch_after_reonline() {
     use ax_irq as irq;
-    use ax_irq::{DeferredActivation, IrqAffinity, IrqRequest, IrqReturn, ThreadedRoute};
+    use ax_irq::{DeferredActivation, IrqPlacement, IrqRequest, IrqReturn, ThreadedRoute};
     use ax_task::sched::{CpuId, CpuSet};
 
     // Start last: a live, pinned dispatcher itself vetoes CPU offline.
@@ -435,12 +435,26 @@ fn dispatch_after_reonline() {
     // QEMU virt: use an otherwise unused SPI and inject a message through
     // the same deferred queue used by the GIC top half.
     let id = irq::resolve_irq_source(irq::IrqSource::AcpiGsi(100)).unwrap();
+    let registration = Arc::new(std::sync::OnceLock::<irq::IrqHandle>::new());
+    let owner = registration.clone();
     let request = IrqRequest::new(move |_| {
+        // A task-side handler still owns a dispatch reservation. It cannot
+        // run synchronous controller operations that might drain itself.
+        assert_eq!(
+            irq::set_affinity(*owner.get().unwrap(), IrqPlacement::Fixed(irq::CpuId(1))),
+            Err(irq::IrqError::InIrqContext)
+        );
         handler.store(ax_percpu::this_cpu_id(), Ordering::Release);
         IrqReturn::Handled
     })
-    .affinity(IrqAffinity::Fixed(irq::CpuId(1)));
+    .placement(IrqPlacement::Fixed(irq::CpuId(1)));
     let handle = irq::request_irq(id, request).unwrap();
+    assert_eq!(
+        irq::set_local_irq_enabled(id, false),
+        Err(irq::IrqError::InvalidIrq)
+    );
+    assert!(irq::irq_status(handle).unwrap().line_enabled);
+    registration.set(handle).unwrap();
     ax_runtime::thread::builder("reonline-irq".into())
         .affinity(target)
         .spawn(move || {
@@ -454,7 +468,53 @@ fn dispatch_after_reonline() {
         .join()
         .unwrap();
     wait_for(|| observed.load(Ordering::Acquire) != usize::MAX);
+    // A caller with IRQs off cannot accept a reciprocal rendezvous.
+    let masked_move = {
+        let _guard = ax_task::sync::IrqSaveGuard::new();
+        irq::set_affinity(handle, IrqPlacement::Fixed(irq::CpuId(0)))
+    };
+    assert_eq!(masked_move, Err(irq::IrqError::InIrqContext));
+    assert_eq!(
+        irq::irq_affinity(handle),
+        Ok(irq::IrqAffinity::Fixed(irq::CpuId(1)))
+    );
+    irq::set_affinity(handle, IrqPlacement::Fixed(irq::CpuId(0))).unwrap();
+    assert_eq!(
+        irq::irq_affinity(handle),
+        Ok(irq::IrqAffinity::Fixed(irq::CpuId(0)))
+    );
     irq::free_irq(handle).unwrap();
+    // Reuse the SPI with the immediate route. This path receives the
+    // activation directly instead of entering the deferred task dispatcher.
+    let in_hard_irq = Arc::new(AtomicBool::new(false));
+    let seen = in_hard_irq.clone();
+    let hard = irq::request_irq(
+        id,
+        IrqRequest::new(move |_| {
+            seen.store(irq::in_irq_context(), Ordering::Release);
+            IrqReturn::Handled
+        })
+        .hard_handler()
+        .placement(IrqPlacement::Fixed(irq::CpuId(ax_percpu::this_cpu_id()))),
+    )
+    .unwrap();
+    {
+        let _guard = ax_task::sync::IrqSaveGuard::new();
+        let ThreadedRoute::Immediate(dispatch) =
+            ax_runtime::irq::publish_deferred_irq(id, DeferredActivation::Message).unwrap()
+        else {
+            panic!("hard IRQ must execute immediately");
+        };
+        let outcome = irq::run_hard_irq(dispatch, || Ok::<(), ()>(()))
+            .ok()
+            .unwrap();
+        assert_eq!(outcome.called, 1);
+    }
+    irq::free_irq(hard).unwrap();
+    let during = in_hard_irq.load(Ordering::Acquire);
+    let after = irq::in_irq_context();
+    println!("task_cpu_lifecycle: immediate IRQ context during={during} after={after}");
+    assert!(during && !after);
     assert_eq!(observed.load(Ordering::Acquire), 1);
 }
 

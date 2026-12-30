@@ -1,17 +1,22 @@
 use ax_irq::{
     self as host_irq, AutoEnable, HwIrq, IrqError, IrqId, IrqRequest, IrqReturn, ShareMode,
 };
-use ax_plat::irq::{ControllerIrqTrigger, riscv64_hv as hv};
+use ax_plat::irq::ControllerIrqTrigger;
 use somehal::irq::{self, IrqAffinity, IrqDomainKind, rdif_intc::IrqTranslation};
 use virtio_drivers::{
     device::rng::VirtIORng,
     transport::{DeviceType, InterruptStatus, Transport, mmio::MmioTransport},
 };
 
+use crate::guest;
+
 pub fn run() {
     // QEMU virt leaves these sources unwired. Using the real controller
     // keeps the host configuration and guest activation paths in this test.
-    let domain = irq::domain_by_kind_fast(IrqDomainKind::RiscvPlic).unwrap();
+    let domain = irq::unique_domain(IrqDomainKind::RiscvPlic)
+        .unwrap()
+        .unwrap()
+        .id;
     let host = IrqId::new(domain, HwIrq(45));
     let guest = IrqId::new(domain, HwIrq(44));
     let controller = irq::intc_by_domain(domain).unwrap();
@@ -32,24 +37,27 @@ pub fn run() {
         .unwrap();
     let batch = [(guest.hwirq.0, None), (host.hwirq.0, None)];
     assert_eq!(
-        hv::activate_guest_external_sources(domain, &batch, 0),
-        Err(IrqError::Busy),
+        guest::activate(domain, &batch, 0).err(),
+        Some(IrqError::Busy),
         "a configured host IRQ was assigned to the guest"
     );
     assert_eq!(
-        hv::activate_guest_external_sources(
+        guest::activate(
             domain,
             &[(guest.hwirq.0, Some(ControllerIrqTrigger::EdgeRising))],
             0,
-        ),
-        Err(IrqError::Unsupported),
+        )
+        .err(),
+        Some(IrqError::Unsupported),
         "PLIC cannot program an explicit trigger"
     );
-    let same_source = (guest.hwirq.0, None);
+    // Duplicate acquisition cannot reach a controller writer. The first
+    // reservation is rolled back and the same source is used below.
+    let duplicate = (guest.hwirq.0, None);
     assert_eq!(
-        hv::activate_guest_external_sources(domain, &[same_source, same_source], 0),
-        Err(IrqError::InvalidIrq),
-        "a batch must not reprogram a source it just enabled"
+        guest::activate(domain, &[duplicate, duplicate], 0).err(),
+        Some(IrqError::Busy),
+        "a group must never open one source twice"
     );
 
     let dormant = IrqId::new(domain, HwIrq(46));
@@ -61,8 +69,8 @@ pub fn run() {
         Err(IrqError::Busy)
     );
     assert_eq!(
-        hv::activate_guest_external_sources(domain, &dormant_route, 0),
-        Err(IrqError::Busy),
+        guest::activate(domain, &dormant_route, 0).err(),
+        Some(IrqError::Busy),
         "guest took over a registered host IRQ before it was enabled"
     );
     let host_masked = IrqId::new(domain, HwIrq(47));
@@ -70,20 +78,21 @@ pub fn run() {
     host_irq::enable_irq(active).unwrap();
     host_irq::disable_irq(active).unwrap();
     assert_eq!(
-        hv::activate_guest_external_sources(
+        guest::activate(
             domain,
             &[(guest.hwirq.0, None), (host_masked.hwirq.0, None)],
             0
-        ),
-        Err(IrqError::Busy),
+        )
+        .err(),
+        Some(IrqError::Busy),
         "a masked host IRQ was assigned to the guest"
     );
-    hv::activate_guest_external_sources(domain, &[(guest.hwirq.0, None)], 0)
+    let assigned = guest::activate(domain, &[(guest.hwirq.0, None)], 0)
         .expect("rejected batches must leave their free source available");
     assert_eq!(host_irq::request_irq(guest, request()), Err(IrqError::Busy));
     assert_eq!(irq::irq_set_enable(guest, false), Err(IrqError::Busy));
     assert_eq!(
-        irq::irq_set_affinity(guest, IrqAffinity::Fixed { cpu_id: 1 }),
+        irq::irq_set_affinity(guest, IrqAffinity::Fixed(host_irq::CpuId(1))),
         Err(IrqError::Busy)
     );
     assert_eq!(
@@ -93,21 +102,36 @@ pub fn run() {
             .configure(&IrqTranslation::new(guest)),
         Err(IrqError::Busy)
     );
-    hv::deactivate_guest_external_source(domain, guest.hwirq.0).unwrap();
+    guest::close(assigned);
+    assert_eq!(
+        host_irq::request_irq(guest, request()),
+        Err(IrqError::Busy),
+        "a retired device must reject even a disabled host action"
+    );
+    assert_eq!(
+        host_irq::request_irq(
+            guest,
+            request().scope(host_irq::IrqScope::PerCpu {
+                cpus: host_irq::CpuMask::from_cpu(host_irq::CpuId(0)),
+            })
+        ),
+        Err(IrqError::InvalidIrq),
+        "a global source cannot be reclaimed as a dormant CPU-local action"
+    );
     host_irq::free_irq(handle).unwrap();
     assert_eq!(
-        hv::activate_guest_external_sources(domain, &dormant_route, 0),
-        Err(IrqError::Busy),
+        guest::activate(domain, &dormant_route, 0).err(),
+        Some(IrqError::Busy),
         "the remaining shared host action still owns its IRQ"
     );
     host_irq::free_irq(second).unwrap();
-    hv::activate_guest_external_sources(domain, &dormant_route, 0)
+    let assigned = guest::activate(domain, &dormant_route, 0)
         .expect("the final action must release an otherwise unclaimed IRQ");
-    hv::deactivate_guest_external_source(domain, dormant.hwirq.0).unwrap();
+    guest::close(assigned);
     host_irq::free_irq(active).unwrap();
     assert_eq!(
-        hv::activate_guest_external_sources(domain, &[(host_masked.hwirq.0, None)], 0),
-        Err(IrqError::Busy),
+        guest::activate(domain, &[(host_masked.hwirq.0, None)], 0).err(),
+        Some(IrqError::Busy),
         "a previously enabled host source cannot be reassigned until reset"
     );
     irq::irq_set_enable(host, true).unwrap();
@@ -145,9 +169,11 @@ fn verify_retirement(
     let mut rng = VirtIORng::<ax_driver::virtio::VirtIoHalImpl, _>::new(transport).unwrap();
     let base = ax_mm::iomap(address.into(), 0x210000).unwrap().as_usize();
     rng.enable_interrupts();
-    let _irq = ax_sync::IrqSaveGuard::new();
+    guest::pin_to_boot_cpu();
     let cpu = arceos::percpu::this_cpu_id();
-    hv::activate_guest_external_sources(domain, &[(source, None)], cpu).unwrap();
+    let mut assigned = guest::activate(domain, &[(source, None)], cpu).unwrap();
+    let irq_guard = ax_sync::IrqSaveGuard::new();
+    assert_eq!(arceos::percpu::this_cpu_id(), cpu);
 
     let word = source as usize / 32 * 4;
     let bit = 1 << (source % 32);
@@ -165,12 +191,15 @@ fn verify_retirement(
     };
     assert_eq!(rng.request_entropy(&mut [0]).unwrap(), 1);
     wait_pending();
-    let mut active = irq::begin_irq((1usize << 63) | 9).unwrap();
-    assert_eq!(active.id().hwirq.0, source);
-    let outstanding = irq::RiscvExternalIrqClaimSlot::new();
-    outstanding
-        .try_store(active.defer_riscv_external_completion().unwrap())
-        .unwrap();
+    let id = IrqId::new(domain, HwIrq(source));
+    assert_eq!(
+        ax_plat::irq::handle(
+            host_irq::TrapVector((1usize << 63) | 9),
+            host_irq::IrqOrigin::Kernel
+        ),
+        Some(id)
+    );
+    assert!(!guest::is_empty());
     assert!(
         rng.ack_interrupt()
             .contains(InterruptStatus::QUEUE_INTERRUPT)
@@ -229,33 +258,14 @@ fn verify_retirement(
         );
         restore(saved);
     }
-    // A disabled original context cannot accept completion. Neither a failed
-    // retirement nor its retry may discard the outstanding hardware claim.
-    {
-        let device = controller.lock().unwrap();
-        // SAFETY: the controller guard protects this mapped enable word.
-        unsafe {
-            let reg = enable.add(word / 4);
-            reg.write_volatile(reg.read_volatile() & !bit);
-            core::arch::asm!("fence o, i", options(nostack));
-        }
-        drop(device);
-        assert_eq!(outstanding.complete(), Err(IrqError::Controller));
-        for _ in 0..2 {
-            assert_eq!(
-                hv::deactivate_guest_external_source(domain, source),
-                Err(IrqError::Controller)
-            );
-        }
-        let _device = controller.lock().unwrap();
-        // SAFETY: restore only the test source with the controller locked.
-        unsafe {
-            let reg = enable.add(word / 4);
-            reg.write_volatile(reg.read_volatile() | bit);
-            core::arch::asm!("fence o, i", options(nostack));
-        }
-    }
-    hv::deactivate_guest_external_source(domain, source).unwrap();
+    // Mask while the first real claim still owns its gateway. The port
+    // temporarily opens only the original context at priority zero for
+    // completion, then restores the mask before returning.
+    assigned[0].mask().unwrap();
+    assert_eq!(assigned[0].release(), Err(IrqError::Busy));
+    assert!(!guest::is_empty());
+    guest::complete(&assigned[0]);
+    assert!(guest::is_empty());
     for index in 0..4 {
         // SAFETY: Read the original enable bits before isolating the source again.
         assert_eq!(
@@ -273,8 +283,10 @@ fn verify_retirement(
         rng.ack_interrupt()
             .contains(InterruptStatus::QUEUE_INTERRUPT)
     );
-    outstanding.complete().unwrap();
-    assert_eq!(outstanding.complete(), Err(IrqError::NotFound));
+    assert!(
+        guest::is_empty(),
+        "the previous completion token was reusable"
+    );
     assert_eq!(rng.request_entropy(&mut [0]).unwrap(), 1);
     wait_pending();
     assert_eq!(
@@ -295,8 +307,10 @@ fn verify_retirement(
     finish_claim();
     restore(saved);
     drop(device);
+    drop(irq_guard);
+    guest::close(assigned);
     assert_eq!(
-        hv::activate_guest_external_sources(domain, &[(source, None)], cpu),
-        Err(IrqError::Busy)
+        guest::activate(domain, &[(source, None)], cpu).err(),
+        Some(IrqError::Busy)
     );
 }

@@ -10,6 +10,7 @@ keywords = ["irq", "interrupt", "no-std", "kernel"]
 categories = ["no-std", "os"]
 
 [dependencies]
+log.workspace = true
 thiserror.workspace = true
 
 [features]

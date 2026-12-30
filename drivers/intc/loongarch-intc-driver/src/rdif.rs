@@ -2,7 +2,7 @@
 
 use rdif_intc::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, ControllerIrqTranslation,
-    DriverGeneric, HwIrq, Interface, IrqError, IrqTranslation, Trigger,
+    DriverGeneric, HwIrq, Interface, IrqAffinity, IrqError, IrqLineState, IrqTranslation, Trigger,
 };
 
 use crate::{
@@ -17,6 +17,11 @@ impl<A: IocsrAccess> DriverGeneric for EioIntcController<A> {
 }
 
 impl<A: IocsrAccess> Interface for EioIntcController<A> {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        let vector = EioVector::new(hwirq.0 as usize).map_err(map_core_error)?;
+        ensure_index("EIOINTC vector", vector.raw(), self.vector_count())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let raw = first_specifier_cell("EIOINTC", irq_prop)?;
         let vector = EioVector::new(raw).map_err(map_core_error)?;
@@ -27,6 +32,15 @@ impl<A: IocsrAccess> Interface for EioIntcController<A> {
     fn configure(&mut self, translation: &IrqTranslation) -> Result<(), IrqError> {
         let vector = EioVector::new(translation.id.hwirq.0 as usize).map_err(map_core_error)?;
         ensure_index("EIOINTC vector", vector.raw(), self.vector_count())
+    }
+
+    fn global_state(&self, hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        let vector = EioVector::new(hwirq.0 as usize).map_err(map_core_error)?;
+        let enabled = self.is_enabled(vector).map_err(map_core_error)?;
+        Ok(IrqLineState {
+            affinity: IrqAffinity::Any,
+            enabled,
+        })
     }
 
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
@@ -42,6 +56,10 @@ impl DriverGeneric for PchPicController {
 }
 
 impl Interface for PchPicController {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        checked_pch_input(self, hwirq).map(|_| ())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let raw = first_specifier_cell("PCH-PIC", irq_prop)?;
         let input = PchInput::new(raw).map_err(map_core_error)?;
@@ -101,6 +119,15 @@ impl Interface for PchPicController {
         .map_err(map_core_error)
     }
 
+    fn global_state(&self, hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        let input = checked_pch_input(self, hwirq)?;
+        let enabled = self.is_enabled(input).map_err(map_core_error)?;
+        Ok(IrqLineState {
+            affinity: IrqAffinity::Any,
+            enabled,
+        })
+    }
+
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
         let input = checked_pch_input(self, hwirq)?;
         PchPicController::set_enabled(self, input, enabled).map_err(map_core_error)
@@ -114,6 +141,10 @@ impl DriverGeneric for LioIntcController {
 }
 
 impl Interface for LioIntcController {
+    fn validate_irq(&self, hwirq: HwIrq) -> Result<(), IrqError> {
+        checked_lio_input(self, hwirq).map(|_| ())
+    }
+
     fn translate_fdt(&self, irq_prop: &[u32]) -> Result<ControllerIrqTranslation, IrqError> {
         let raw = first_specifier_cell("LIOINTC", irq_prop)?;
         let input = checked_lio_input(self, HwIrq(raw as u32))?;
@@ -160,6 +191,14 @@ impl Interface for LioIntcController {
             return Err(IrqError::Unsupported);
         }
         self.configure(translation)
+    }
+
+    fn global_state(&self, hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        let enabled = self.is_enabled(checked_lio_input(self, hwirq)?);
+        Ok(IrqLineState {
+            affinity: IrqAffinity::Any,
+            enabled,
+        })
     }
 
     fn set_enabled(&mut self, hwirq: HwIrq, enabled: bool) -> Result<(), IrqError> {
