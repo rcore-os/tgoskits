@@ -66,7 +66,7 @@ Rockchip v2 的页表不改变 CPU 缓存属性。NPU 的共享内存以读写�
 
 使用 `cargo xtask starry test board --board orangepi-5-plus` 的 `rknpu-resources` 和 `native-hardware-smoke` 入口。普通板同一内核分别使用原 DTB 和关闭提供者的副本。核对四组分页状态、`GetIommuEn`、实际缓冲区的设备地址与物理地址关系、重复释放和真实 RKNN 三图推理结果。只有注册成功或 `GetIommuEn` 为真都不充分。
 
-复现时使用 `cargo xtask starry test board --board orangepi-5-plus --test-case native-hardware-smoke,rknpu-resources`。要查看诊断，两次启动的构建配置都用 `log = "Info"`。可使用 `cargo xtask starry test board` 的 `--dtb-file <路径>`（统一覆盖同批次用例并记录路径与 SHA-256 摘要）与 `--case-param dma_mode=direct`（或默认值 `translated`，经 `board-orangepi-5-plus.toml` 的 `[params]` 与 `${caseParam:dma_mode}` 注入）。参数只设置预期值，不控制驱动。对照 ELF 与 Image 的 SHA-256，并核对 FIT 实际读取的 DTB。检查启动行 `mmu_bank=0..3`、`paging`、`rawstat` 以及第一次成功命令的 `dma_ne_pa`。完整成功标记为 `UVC_RKNN_IMAGE_PASS images=3`、`STARRY_NATIVE_HARDWARE_OK`、`STARRY_RKNPU_CACHE_PATTERN_OK`（仅证明 CPU 侧子范围模式与相邻字节保留；非一致设备观察者的 PoC 可见性由 NPU 提交路径与 `ax-mm` 确定性缓存模型测试共同覆盖）和 `STARRY_RKNPU_RESOURCES_OK`。
+复现时使用 `cargo xtask starry test board --board orangepi-5-plus --test-case native-hardware-smoke,rknpu-resources`。要查看诊断，两次启动的构建配置都用 `log = "Info"`。可使用 `cargo xtask starry test board` 的 `--dtb-file <路径>`（统一覆盖同批次用例并记录路径与 SHA-256 摘要）与 `--case-param dma_mode=direct`（批次级作用域：键只需被本次选中的至少一个用例声明，其他未声明用例会跳过该键并继续严格校验自身参数与占位符；无人声明的键仍会报错；`dma_mode` 默认值 `translated`，经 `board-orangepi-5-plus.toml` 的 `[params]` 与 `${caseParam:dma_mode}` 注入）。参数只设置预期值，不控制驱动。对照 ELF 与 Image 的 SHA-256，并核对 FIT 实际读取的 DTB。检查启动行 `mmu_bank=0..3`、`paging`、`rawstat` 以及第一次成功命令的 `dma_ne_pa`。完整成功标记为 `UVC_RKNN_IMAGE_PASS images=3`、`STARRY_NATIVE_HARDWARE_OK`、`STARRY_RKNPU_CACHE_PATTERN_OK`（仅证明 CPU 侧子范围模式与相邻字节保留；非一致设备观察者的 PoC 可见性由 NPU 提交路径与 `ax-mm` 确定性缓存模型测试共同覆盖）和 `STARRY_RKNPU_RESOURCES_OK`。
 
 ### 3.2 故障定位
 

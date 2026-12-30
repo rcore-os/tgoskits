@@ -139,6 +139,29 @@ impl Starry {
         if !cli_params.is_empty() && runnable.is_empty() {
             anyhow::bail!("--case-param provided but no runnable board test cases were selected");
         }
+        let mut param_inputs = Vec::with_capacity(runnable.len());
+        for (_, _, group) in &runnable {
+            let raw_toml =
+                std::fs::read_to_string(&group.board_test_config_path).with_context(|| {
+                    format!(
+                        "failed to read board test config `{}`",
+                        group.board_test_config_path.display()
+                    )
+                })?;
+            let param_input =
+                super::board_params::extract_params_table(&raw_toml).with_context(|| {
+                    format!(
+                        "failed to parse board test parameters in `{}`",
+                        group.board_test_config_path.display()
+                    )
+                })?;
+            param_inputs.push(param_input);
+        }
+        let declared_across_batch: Vec<_> = param_inputs
+            .iter()
+            .map(|input| &input.declared_params)
+            .collect();
+        super::board_params::validate_batch_cli_params(&cli_params, &declared_across_batch)?;
         let mut build_groups = BTreeMap::<PathBuf, Vec<usize>>::new();
         let mut resolved_build_configs = HashMap::<usize, PathBuf>::new();
         let mut build_config_errors = HashMap::<usize, String>::new();
@@ -234,7 +257,9 @@ impl Starry {
         }
 
         let mut batches = Vec::new();
-        for (position, (_, group_label, group)) in runnable.into_iter().enumerate() {
+        for (position, ((_, group_label, group), param_input)) in
+            runnable.into_iter().zip(param_inputs).enumerate()
+        {
             let board_test_config = group.board_test_config_path.clone();
             let board_test_config_summary = board_test_config.display().to_string();
             if let Some(error) = build_config_errors.get(&position) {
@@ -270,17 +295,10 @@ impl Starry {
             };
 
             let result = async {
-                let raw_toml = std::fs::read_to_string(&board_test_config).with_context(|| {
-                    format!(
-                        "failed to read board test config `{}`",
-                        board_test_config.display()
-                    )
-                })?;
-                let param_input = super::board_params::extract_params_table(&raw_toml)?;
                 let resolved_params = super::board_params::resolve_case_params(
                     &param_input.declared_params,
                     &cli_params,
-                )?;
+                );
                 let load_path = if let Some(stripped) = param_input.stripped_toml {
                     let temp_path = artifact_directory
                         .path()

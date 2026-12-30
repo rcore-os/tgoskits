@@ -75,23 +75,41 @@ pub(super) fn extract_params_table(raw_toml: &str) -> anyhow::Result<PreparedBoa
     })
 }
 
-/// Merges CLI overrides onto declared defaults, rejecting unknown keys.
+/// Rejects CLI override keys that are not declared by any selected board case.
+pub(super) fn validate_batch_cli_params(
+    overrides: &BTreeMap<String, String>,
+    declared_across_batch: &[&BTreeMap<String, String>],
+) -> anyhow::Result<()> {
+    let mut declared_keys = BTreeSet::new();
+    for declared in declared_across_batch {
+        declared_keys.extend(declared.keys().map(String::as_str));
+    }
+    for key in overrides.keys() {
+        ensure!(
+            declared_keys.contains(key.as_str()),
+            "unknown --case-param `{key}` for selected board cases (declared: {:?})",
+            declared_keys.iter().copied().collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+/// Merges batch-validated CLI overrides onto one case's declared defaults.
+///
+/// Keys declared only by other cases in the same batch are skipped here;
+/// callers must run [`validate_batch_cli_params`] across the batch first so
+/// keys unknown to every selected case are still rejected.
 pub(super) fn resolve_case_params(
     declared: &BTreeMap<String, String>,
     overrides: &BTreeMap<String, String>,
-) -> anyhow::Result<BTreeMap<String, String>> {
-    for key in overrides.keys() {
-        ensure!(
-            declared.contains_key(key),
-            "unknown --case-param `{key}` for board config (declared: {:?})",
-            declared.keys().collect::<Vec<_>>()
-        );
-    }
+) -> BTreeMap<String, String> {
     let mut resolved = declared.clone();
     for (key, value) in overrides {
-        resolved.insert(key.clone(), value.clone());
+        if resolved.contains_key(key) {
+            resolved.insert(key.clone(), value.clone());
+        }
     }
-    Ok(resolved)
+    resolved
 }
 
 /// Substitutes `${caseParam:<key>}` placeholders in command and regex fields.
@@ -269,7 +287,8 @@ dma_mode = "translated"
         assert!(!stripped.contains("[params]"));
 
         let overrides = parse_cli_params(&["dma_mode=direct".into()]).unwrap();
-        let resolved = resolve_case_params(&extracted.declared_params, &overrides).unwrap();
+        validate_batch_cli_params(&overrides, &[&extracted.declared_params]).unwrap();
+        let resolved = resolve_case_params(&extracted.declared_params, &overrides);
         let mut config = sample_config("run ${caseParam:dma_mode} ${sessionFile:bin}");
         apply_case_params(&mut config, &resolved).unwrap();
         assert_eq!(
@@ -278,13 +297,61 @@ dma_mode = "translated"
         );
 
         let unknown = parse_cli_params(&["other=1".into()]).unwrap();
-        assert!(resolve_case_params(&extracted.declared_params, &unknown).is_err());
+        assert!(validate_batch_cli_params(&unknown, &[&extracted.declared_params]).is_err());
 
         let mut unused_config = sample_config("run without placeholder");
         assert!(apply_case_params(&mut unused_config, &resolved).is_err());
 
         let mut bad_ref = sample_config("run ${caseParam:missing}");
         assert!(apply_case_params(&mut bad_ref, &resolved).is_err());
+    }
+
+    #[test]
+    fn batch_cli_params_apply_only_to_declaring_cases_and_reject_unknown_keys() {
+        let declaring = extract_params_table(
+            r#"
+board_type = "fixture-board"
+timeout = 60
+
+[params]
+dma_mode = "translated"
+"#,
+        )
+        .unwrap();
+        let non_declaring = extract_params_table(
+            r#"
+board_type = "fixture-board"
+timeout = 60
+"#,
+        )
+        .unwrap();
+        let declared_across_batch = [&declaring.declared_params, &non_declaring.declared_params];
+
+        let overrides = parse_cli_params(&["dma_mode=direct".into()]).unwrap();
+        validate_batch_cli_params(&overrides, &declared_across_batch).unwrap();
+
+        let mut declaring_config = sample_config("run ${caseParam:dma_mode}");
+        let declaring_resolved = resolve_case_params(&declaring.declared_params, &overrides);
+        apply_case_params(&mut declaring_config, &declaring_resolved).unwrap();
+        assert_eq!(
+            declaring_config.shell_check_steps[0].shell_cmd.as_deref(),
+            Some("run direct")
+        );
+
+        let mut non_declaring_config = sample_config("run smoke");
+        let non_declaring_resolved =
+            resolve_case_params(&non_declaring.declared_params, &overrides);
+        assert!(non_declaring_resolved.is_empty());
+        apply_case_params(&mut non_declaring_config, &non_declaring_resolved).unwrap();
+        assert_eq!(
+            non_declaring_config.shell_check_steps[0]
+                .shell_cmd
+                .as_deref(),
+            Some("run smoke")
+        );
+
+        let unknown = parse_cli_params(&["undeclared=1".into()]).unwrap();
+        assert!(validate_batch_cli_params(&unknown, &declared_across_batch).is_err());
     }
 
     #[test]
