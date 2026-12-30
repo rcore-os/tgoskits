@@ -2,6 +2,7 @@ mod admission;
 mod asynchronous;
 mod backing;
 mod fill;
+mod growth;
 mod index;
 mod mapping;
 mod pages;
@@ -543,6 +544,29 @@ impl CachedFileShared {
             .div_ceil(PAGE_SIZE as u64) as usize;
         NonZeroUsize::new(pages.max(DISK_PAGE_CACHE_CAP))
             .expect("the minimum file-cache retention is nonzero")
+    }
+
+    fn insert_after_miss<R>(
+        &self,
+        pn: u32,
+        mut prepared: PageCache,
+        update: impl FnOnce(&mut PageCache, bool) -> R,
+    ) -> (R, writeback::Pressure) {
+        let (result, pressure, retired) = {
+            let mut cache = self.page_cache.lock();
+            let (result, retired) = if let Some(mut page) = cache.get_mut(&pn) {
+                (update(&mut page, false), Some(prepared))
+            } else {
+                let retired = self.detach_clean_capacity_victim(&mut cache);
+                let result = update(&mut prepared, true);
+                let replaced = cache.put(pn, prepared);
+                debug_assert!(replaced.is_none(), "cache insertion holds index exclusion");
+                (result, retired)
+            };
+            (result, writeback::Pressure::snapshot(&cache), retired)
+        };
+        drop(retired);
+        (result, pressure)
     }
 
     fn update_disk_reclaim_target(&self, len: u64) {
@@ -1289,8 +1313,14 @@ impl CacheIo {
         // Only the returned prefix is valid, even if the backend touched the tail.
         let mut page = OwnedPage::zeroed()?;
         let bytes = page.bytes_mut();
-        let read = file.read_at(bytes, pn as u64 * PAGE_SIZE as u64)?;
-        bytes.get_mut(read..).ok_or(VfsError::Io)?.fill(0);
+        let start = u64::from(pn) * PAGE_SIZE as u64;
+        let count = self
+            .shared
+            .len()
+            .saturating_sub(start)
+            .min(PAGE_SIZE as u64) as usize;
+        let read = fill::read_into(file, start, &mut bytes[..count], || true)?;
+        bytes[read..].fill(0);
         Ok(PageCache::from_page(page))
     }
 
@@ -1321,34 +1351,11 @@ impl CacheIo {
         let mut cache = self.shared.page_cache.lock();
         let Some(mut page) = cache.get_mut(&pn) else {
             drop(cache);
-            return Ok(self.insert_after_miss(pn, prepare()?, update));
+            return Ok(self.shared.insert_after_miss(pn, prepare()?, update));
         };
         let result = update(&mut page, false);
         drop(page);
         Ok((result, writeback::Pressure::snapshot(&cache)))
-    }
-
-    fn insert_after_miss<R>(
-        &self,
-        pn: u32,
-        mut prepared: PageCache,
-        update: impl FnOnce(&mut PageCache, bool) -> R,
-    ) -> (R, writeback::Pressure) {
-        let (result, pressure, retired) = {
-            let mut cache = self.shared.page_cache.lock();
-            let (result, retired) = if let Some(mut page) = cache.get_mut(&pn) {
-                (update(&mut page, false), Some(prepared))
-            } else {
-                let retired = self.shared.detach_clean_capacity_victim(&mut cache);
-                let result = update(&mut prepared, true);
-                let replaced = cache.put(pn, prepared);
-                debug_assert!(replaced.is_none(), "cache insertion holds index exclusion");
-                (result, retired)
-            };
-            (result, writeback::Pressure::snapshot(&cache), retired)
-        };
-        drop(retired);
-        (result, pressure)
     }
 
     fn ensure_page_locked(&self, file: &FileNode, pn: u32, read_backing: bool) -> VfsResult<()> {

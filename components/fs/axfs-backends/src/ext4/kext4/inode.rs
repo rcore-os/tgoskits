@@ -200,6 +200,10 @@ impl RegularFileOps for Inode {
     ) -> VfsResult<axfs_ng_vfs::FileExtentMap> {
         self.extents(offset, len, target, limit)
     }
+    fn resize_zeroes_tail(&self) -> bool {
+        true
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
         wait(self.set_len_async(len))
     }
@@ -243,11 +247,8 @@ impl RegularFileOps for Inode {
 
     fn set_len_async(&self, size: u64) -> VfsFuture<'_, ()> {
         Box::pin(async move {
-            self.access_file(Operation::Truncate {
-                ino: self.number(),
-                size,
-            })
-            .await?;
+            self.access_file(Operation::truncate(self.number(), size))
+                .await?;
             self.identity
                 .size_hint
                 .store(size, core::sync::atomic::Ordering::Relaxed);
@@ -302,10 +303,12 @@ impl Inode {
                 physical,
                 len,
                 unwritten,
-            } = wait(self.access_file(Operation::MapRange {
+            } = wait(self.access_file(Operation::Map {
                 ino: self.number(),
                 logical: start as u32,
-                len: (end - start) as u32,
+                intent: ::kext4::MapIntent::Report {
+                    blocks: (end - start) as u32,
+                },
             }))?
             else {
                 return Err(VfsError::Io);

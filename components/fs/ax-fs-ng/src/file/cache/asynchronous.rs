@@ -4,7 +4,7 @@ use core::io::BorrowedBuf;
 
 use axfs_ng_vfs::{CachedWriteGuard, VfsError, VfsResult, WritebackPolicy};
 
-use super::{CacheIo, Ordering, PAGE_SIZE, index::ReadBatch};
+use super::{CacheIo, Ordering, PAGE_SIZE, index::ReadBatch, write::WriteProgress};
 
 impl CacheIo {
     pub(super) async fn recover_resize(&self) -> VfsResult<()> {
@@ -79,17 +79,60 @@ impl CacheIo {
         let layout = self.shared.mapping_layout_lock.reserve().await;
         self.recover_resize().await?;
         self.shared.ensure_writeback_owner_active()?;
-        let old = self.len();
-        let offset = offset.unwrap_or(old);
-        if buf.is_empty() {
-            return Ok((0, offset));
+        let mut progress = WriteProgress {
+            end: offset.unwrap_or_else(|| self.len()),
+            ..Default::default()
+        };
+        let result = self.write_windows_async(buf, &mut progress).await;
+        drop(layout);
+        let accepted = progress.finish(result)?;
+        if accepted.0 != 0
+            && self
+                .file
+                .inner()
+                .writeback_policy_async()
+                .await?
+                .contains(WritebackPolicy::SYNCHRONOUS)
+        {
+            self.sync_async(false).await?;
         }
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .ok_or(VfsError::FileTooLarge)?;
+        Ok(accepted)
+    }
+
+    async fn write_windows_async(
+        &self,
+        mut buf: &[u8],
+        progress: &mut WriteProgress,
+    ) -> VfsResult<()> {
+        while !buf.is_empty() {
+            let old = self.len();
+            let at = progress.end;
+            let (count, growing) = Self::write_window(at, buf.len(), old)?;
+            let (data, rest) = buf.split_at(count);
+            if growing {
+                let result = self.grow_async(at, data).await;
+                progress.grown(old, self.len(), result)?;
+            } else {
+                self.overwrite_async(at, data, old, progress).await?;
+            }
+            if progress.end - at < count as u64 {
+                break;
+            }
+            buf = rest;
+        }
+        Ok(())
+    }
+
+    async fn overwrite_async(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        old: u64,
+        progress: &mut WriteProgress,
+    ) -> VfsResult<()> {
+        let end = offset + buf.len() as u64;
         let (first, stop) = Self::writeback_range(offset, end, old)?;
-        let growth = self.growth_plan(old, first, stop);
-        let mut reservation = if growth.is_none() && self.file.needs_cached_write_reservation() {
+        let mut reservation = if self.file.needs_cached_write_reservation() {
             self.file
                 .inner()
                 .reserve_cached_write_async(first, stop)
@@ -97,69 +140,61 @@ impl CacheIo {
         } else {
             None
         };
-        if end > old
-            && let Some(claims) = self.resize_async(end, growth).await?
-        {
-            debug_assert!(reservation.is_none());
-            reservation = Some(claims);
-        }
         let mut written = 0;
         while written < buf.len() {
             let at = offset + written as u64;
             let pn = (at / PAGE_SIZE as u64) as u32;
             let start = (at % PAGE_SIZE as u64) as usize;
             let count = (PAGE_SIZE - start).min(buf.len() - written);
-            let partial = u64::from(pn) * (PAGE_SIZE as u64) < old && count != PAGE_SIZE;
-            if partial {
-                self.fill_async(pn, 1).await?;
-            }
-            let pressure = {
-                let _update = self.shared.update_async().await;
-                let bytes = &buf[written..written + count];
-                if partial {
-                    // A concurrent reclaim can remove the asynchronous fill.
-                    // Retry without falling back to synchronous backing I/O.
-                    let mut cache = self.shared.page_cache.lock();
-                    let Some(mut page) = cache.get_mut(&pn) else {
-                        continue;
-                    };
-                    page.data()[start..start + count].copy_from_slice(bytes);
-                    if !self.in_memory() {
-                        page.mark_dirty();
-                    }
-                    drop(page);
-                    super::writeback::Pressure::snapshot(&cache)
-                } else {
-                    self.write_page(pn, start, bytes, false)?
-                }
+            let bytes = &buf[written..written + count];
+            let result = self.overwrite_page_async(pn, start, bytes).await;
+            let pressure = match result {
+                Ok(pressure) => pressure,
+                Err(_) if written > 0 => break,
+                Err(error) => return Err(error),
             };
             if let Some(token) = reservation.as_mut() {
                 token.publish_through(((u64::from(pn) + 1) * PAGE_SIZE as u64).min(stop));
             }
             written += count;
-            if !self.in_memory() && pressure.needs_balance(end > old) {
-                self.shared.balance_async(pressure).await?;
+            if !self.in_memory() && pressure.needs_balance(false) {
+                progress.balance(written, self.shared.balance_async(pressure).await)?;
             }
         }
-        drop(reservation);
-        drop(layout);
-        // Keep write admission through the inode's required durability barrier.
-        if self
-            .file
-            .inner()
-            .writeback_policy_async()
-            .await?
-            .contains(WritebackPolicy::SYNCHRONOUS)
-        {
-            self.sync_async(false).await?;
+        progress.accept(written);
+        Ok(())
+    }
+
+    async fn overwrite_page_async(
+        &self,
+        pn: u32,
+        start: usize,
+        bytes: &[u8],
+    ) -> VfsResult<super::writeback::Pressure> {
+        if bytes.len() == PAGE_SIZE {
+            let _update = self.shared.update_async().await;
+            return self.write_page(pn, start, bytes, false);
         }
-        Ok((written, end))
+        loop {
+            self.fill_async(pn, 1).await?;
+            let _update = self.shared.update_async().await;
+            let mut cache = self.shared.page_cache.lock();
+            let Some(mut page) = cache.get_mut(&pn) else {
+                continue;
+            };
+            page.data()[start..start + bytes.len()].copy_from_slice(bytes);
+            if !self.in_memory() {
+                page.mark_dirty();
+            }
+            drop(page);
+            return Ok(super::writeback::Pressure::snapshot(&cache));
+        }
     }
 
     pub(crate) async fn set_len_async(&self, len: u64) -> VfsResult<()> {
         let _write = CachedWriteGuard::acquire(self.file.filesystem())?;
         let _layout = self.shared.mapping_layout_lock.reserve().await;
-        self.resize_async(len, None).await.map(|_| ())
+        self.resize_async(len, None, None).await
     }
 
     pub(crate) async fn sync_async(&self, data_only: bool) -> VfsResult<()> {

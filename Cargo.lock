@@ -5337,7 +5337,7 @@ dependencies = [
 [[package]]
 name = "kext4"
 version = "0.1.0"
-source = "git+https://gitee.com/zr233/x-kernel.git?rev=5b52f2af550e0a09cb7f8f7276cc510acb586f5f#5b52f2af550e0a09cb7f8f7276cc510acb586f5f"
+source = "git+https://gitee.com/zr233/x-kernel.git?rev=bc9c5d7dd7e6dbf13f92c132d4dce2f1f5d85baa#bc9c5d7dd7e6dbf13f92c132d4dce2f1f5d85baa"
 dependencies = [
  "bitflags 2.13.2",
  "crc",

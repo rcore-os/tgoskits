@@ -332,6 +332,11 @@ impl CachedFileShared {
         let Some(mut cache) = self.page_cache.try_lock() else {
             return 0;
         };
+        // A resize may have installed the barrier and dropped its transient
+        // boundary pin between the optimistic check and index acquisition.
+        if self.mapping_update_in_progress.load(Ordering::Acquire) {
+            return 0;
+        }
         let mut to_pop = [0u32; MAX_RECLAIM_BATCH];
         let mut count = 0;
         for (&pn, page) in cache.iter().rev() {

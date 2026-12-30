@@ -117,7 +117,7 @@ impl CachedFileShared {
         update.without_io(|| self.balance_sync(pressure))
     }
 
-    fn balance_sync(&self, pressure: Pressure) -> VfsResult<()> {
+    pub(super) fn balance_sync(&self, pressure: Pressure) -> VfsResult<()> {
         let Some(target) = self.balance_target(&pressure) else {
             return Ok(());
         };

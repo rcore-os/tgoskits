@@ -1,6 +1,57 @@
-use core::{io::BorrowedBuf, mem::MaybeUninit};
+use core::{
+    io::BorrowedBuf,
+    mem::MaybeUninit,
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
 
 use super::*;
+
+#[test]
+fn fill_retries_short_reads_and_zeroes_only_the_gap_beyond_backing_eof() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(b"abcdefgh".to_vec()));
+        let cached = reopen_cached_file(backing.clone());
+        backing.state.lock().unwrap().max_read = 0;
+        assert_eq!(read_one(&cached, 0), Err(VfsError::Io));
+        assert!(!cached.is_page_cached(0));
+        assert!(cached.shared.pending_fills.is_empty());
+
+        // Model a cache length ahead of backing EOF, with stale storage past it.
+        {
+            let mut state = backing.state.lock().unwrap();
+            state.max_read = 2;
+            state.logical_len = 5;
+        }
+        assert_eq!(read_bytes(&cached, 0, 8), b"abcde\0\0\0");
+    });
+}
+
+#[test]
+fn cancelled_short_fill_discards_its_prefix_before_async_retry() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(b"abcdef".to_vec()));
+        backing.state.lock().unwrap().max_read = 2;
+        let cached = reopen_cached_file(backing);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut bytes = [0; 6];
+        {
+            let mut cancelled = pin!(cached.read_at_async(&mut bytes, 0));
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(!cached.is_page_cached(0));
+        assert!(cached.shared.pending_fills.is_empty());
+        {
+            let mut retry = pin!(cached.read_at_async(&mut bytes, 0));
+            for _ in 0..3 {
+                assert!(retry.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(retry.as_mut().poll(&mut cx), Poll::Ready(Ok(6)));
+        }
+        assert_eq!(&bytes, b"abcdef");
+    });
+}
 
 #[test]
 fn sequential_cache_hits_schedule_the_next_window_without_backing_io() {

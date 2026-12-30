@@ -67,6 +67,10 @@ impl RegularFileOps for Inode {
         Ok((buf.len(), end))
     }
 
+    fn resize_zeroes_tail(&self) -> bool {
+        true
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let _inode = self.content_access().write()?;
         let (_operation, _) = self.admit_regular_data()?;

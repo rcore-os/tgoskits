@@ -207,26 +207,25 @@ async fn check_file_fence(inode: &Arc<Inode>) -> VfsResult<()> {
     Ok(())
 }
 
-struct Image(PathBuf, Arc<WriteGate>);
+struct Image(PathBuf, Arc<IoGate>);
 
-struct WriteGate {
+struct IoGate {
     writes: AtomicU64,
     flushes: AtomicU64,
     fail_next: AtomicBool,
     armed: AtomicBool,
+    read_lba: AtomicU64,
     blocked: AtomicBool,
     ready: AtomicWaker,
     resume: Arc<dyn ax_block::os::BlockNotification>,
     released: Arc<dyn ax_block::os::BlockNotification>,
 }
 
-impl WriteGate {
-    fn before_write(&self) {
-        if self.armed.swap(false, Ordering::AcqRel) {
-            self.blocked.store(true, Ordering::Release);
-            self.ready.wake();
-            assert!(!self.resume.wait_timeout(Duration::from_secs(10)));
-        }
+impl IoGate {
+    fn pause(&self) {
+        self.blocked.store(true, Ordering::Release);
+        self.ready.wake();
+        assert!(!self.resume.wait_timeout(Duration::from_secs(10)));
     }
 }
 
@@ -234,11 +233,12 @@ impl Image {
     fn new() -> Self {
         let path = std::env::temp_dir().join(std::format!("axfs-kext4-{}.img", std::process::id()));
         let file = File::create_new(&path).unwrap();
-        let gate = WriteGate {
+        let gate = IoGate {
             writes: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
             fail_next: AtomicBool::new(false),
             armed: AtomicBool::new(false),
+            read_lba: AtomicU64::new(u64::MAX),
             blocked: AtomicBool::new(false),
             ready: AtomicWaker::new(),
             resume: ax_block::os::runtime_ops().unwrap().notification(),
@@ -339,7 +339,10 @@ impl Image {
         // If the cache is cancelled after publication, the new EOF stays
         // visible. Only unpublished claims are reclaimed by the reaper.
         let plan = inode.plan_cached_growth(0, 12288).unwrap();
-        let backing = plan.commit_async().await?.unwrap();
+        let backing = plan
+            .commit_async(axfs_ng_vfs::GrowthTarget::Caller)
+            .await?
+            .unwrap();
         assert_ne!(inode.fs().run_async(Operation::Space).await?, baseline);
         drop(backing);
         inode.identity.reservations.drain(false).await;
@@ -448,9 +451,13 @@ impl Image {
         }
         fs.flush_async().await?;
         let ino = inode.number();
-        let Output::ReadRun(run) = inode
+        let Output::Mapping(run) = inode
             .fs()
-            .run_async(Operation::ReadRun { ino, logical: 0 })
+            .run_async(Operation::Map {
+                intent: ::kext4::MapIntent::Data,
+                ino,
+                logical: 0,
+            })
             .await?
         else {
             panic!("expected an initialized mapping");
@@ -466,6 +473,12 @@ impl Image {
         drop(round);
         fs.flush_async().await?;
 
+        let lba = 8 + run.mapped_blocks(0, 1).unwrap().ranges()[0].start * 8;
+        // A contiguous page, a fragmented mapping, and a transaction read.
+        for len in [4096, data.len(), 1] {
+            self.check_cancelled_read(inode, lba, len).await?;
+        }
+
         // Read through an independent engine request as well as the cached
         // mapping. Mirrored mistakes in segment order must not pass.
         let mut bytes = alloc::vec![0; data.len()];
@@ -477,6 +490,34 @@ impl Image {
             len: data.len(),
         };
         assert_eq!(inode.fs().run_async(read).await?, Output::Data(data));
+        Ok(())
+    }
+
+    async fn check_cancelled_read(&self, inode: &Inode, lba: u64, len: usize) -> VfsResult<()> {
+        use axfs_ng_vfs::RegularFileOps;
+
+        self.1.blocked.store(false, Ordering::Release);
+        self.1.read_lba.store(lba, Ordering::Release);
+        let mut buf = alloc::vec![0; len];
+        let mut read = inode.read_at_async(&mut buf, 0);
+        poll_fn(|cx| {
+            self.1.ready.register(cx.waker());
+            if self.1.blocked.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            assert!(read.as_mut().poll(cx).is_pending());
+            Poll::Pending
+        })
+        .await;
+        drop(read);
+        // Test the layout admission directly. A truncate could also block
+        // behind the image worker even after releasing the block too soon.
+        let mut exclusive = Box::pin(inode.identity.writes.exclusive());
+        let fenced = poll_fn(|cx| Poll::Ready(exclusive.as_mut().poll(cx).is_pending())).await;
+        self.1.resume.notify();
+        assert!(fenced);
+        drop(exclusive.await?);
+        self.1.blocked.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -553,7 +594,7 @@ impl Drop for Image {
     }
 }
 
-struct Partition(File, Arc<WriteGate>);
+struct Partition(File, Arc<IoGate>);
 
 impl Drop for Partition {
     fn drop(&mut self) {
@@ -572,6 +613,14 @@ impl BlockDevice for Partition {
         8 + (32 << 20) / 512
     }
     fn read_block(&mut self, lba: u64, out: &mut [u8]) -> BlockResult {
+        if self
+            .1
+            .read_lba
+            .compare_exchange(lba, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.1.pause();
+        }
         self.0
             .read_exact_at(out, (lba - 8) * 512)
             .map_err(|_| BlockError::Io)
@@ -581,7 +630,9 @@ impl BlockDevice for Partition {
         if self.1.fail_next.swap(false, Ordering::AcqRel) {
             return Err(BlockError::Io);
         }
-        self.1.before_write();
+        if self.1.armed.swap(false, Ordering::AcqRel) {
+            self.1.pause();
+        }
         self.0
             .write_all_at(data, (lba - 8) * 512)
             .map_err(|_| BlockError::Io)

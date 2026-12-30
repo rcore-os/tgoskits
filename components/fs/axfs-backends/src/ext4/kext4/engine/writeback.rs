@@ -3,33 +3,19 @@
 //! For unwritten blocks the conversion itself records the time and size.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use ::kext4::{MappedBlocks, Operation, Output, UnwrittenRun, io::IoOperation};
+use ::kext4::{MapIntent, Operation, Output, WritebackPlan, io::IoOperation};
 use axfs_ng_vfs::{FileWriteback, VfsError, VfsFuture, VfsResult};
 
 use super::{
     super::{inode::MAX_TRANSFER, vfs_error, wait},
-    Engine, Identity, Participant, Ticket,
+    Engine, Identity, Ticket,
 };
 
 pub(in super::super) struct Writeback {
     file: Arc<Identity>,
     started: bool,
-}
-
-enum Destination {
-    Overwrite(MappedBlocks),
-    Extend(UnwrittenRun, u32),
-    Transaction,
-}
-
-// Barriers apply to the volume. Count *completed* writes at mount scope
-// so closing and reopening the last alias cannot forget a pending flush.
-#[derive(Default)]
-pub(super) struct DataSync {
-    completed: AtomicU64,
-    durable: AtomicU64,
 }
 
 impl FileWriteback for Writeback {
@@ -58,8 +44,8 @@ impl Writeback {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(VfsError::ValueOverflow)?;
-        let destination = self.destination(offset, end).await?;
-        if matches!(destination, Destination::Overwrite(_)) {
+        let plan = self.plan(offset, data.len()).await?;
+        if matches!(&plan, WritebackPlan::Transfer(t) if t.is_overwrite()) {
             layout.allow_cached_overwrite();
         }
         let first = !self.started;
@@ -70,37 +56,36 @@ impl Writeback {
                 let _holds = (mount, layout);
                 let engine = &file.fs.engine;
                 engine.check_live()?;
-                match destination {
-                    Destination::Transaction => {
+                match plan {
+                    WritebackPlan::Transaction => {
                         engine
                             .write_transaction(file.ino, offset, data, &publishing)
                             .await?;
                     }
-                    Destination::Overwrite(plan) => {
+                    WritebackPlan::Transfer(transfer) => {
+                        // Cancellation now hands the entire transfer, including
+                        // its admission guards, to the completion worker.
                         publishing.store(true, Ordering::Release);
+                        let len = data.len();
                         let result = engine
                             .volume
-                            .write_mapped(engine.core.block_size(), plan, data)
+                            .write_mapped(engine.core.block_size(), transfer.segments(), data)
                             .await;
-                        // Even a failed transfer can have written a prefix.
-                        // Account for it before a fallible metadata update.
-                        engine.data.completed.fetch_add(1, Ordering::Release);
+                        let completed = transfer.complete(
+                            &mut engine.journal.state.lock().wb,
+                            result
+                                .as_ref()
+                                .map(|()| len)
+                                .map_err(|_| ::kext4::Error::Io),
+                        );
                         result?;
-                        if first {
+                        if let Some(op) = completed.map_err(vfs_error)? {
+                            if engine.run_update(op, &publishing).await? != Output::Written(len) {
+                                return Err(VfsError::Io);
+                            }
+                        } else if first {
                             engine.touch_write(&file, &publishing).await?;
                         }
-                    }
-                    Destination::Extend(run, blocks) => {
-                        publishing.store(true, Ordering::Release);
-                        let size = engine.core.block_size();
-                        engine
-                            .volume
-                            .write_blocks(size, run.physical(), data)
-                            .await?;
-                        let op = Operation::CompleteExtension { run, blocks };
-                        engine
-                            .write_exact(op, &publishing, blocks as usize * size)
-                            .await?;
                     }
                 }
                 file.size_hint.fetch_max(end, Ordering::Relaxed);
@@ -112,58 +97,23 @@ impl Writeback {
         Ok(())
     }
 
-    async fn destination(&self, offset: u64, end: u64) -> VfsResult<Destination> {
+    async fn plan(&self, offset: u64, len: usize) -> VfsResult<WritebackPlan> {
         let engine = &self.file.fs.engine;
         engine.check_live()?;
-        let bs = engine.core.block_size() as u64;
-        if self.file.fs.readonly
-            || !engine.core.superblock().features().has_journal()
-            || end == offset
-            || !offset.is_multiple_of(bs)
-            || !end.is_multiple_of(bs)
-        {
-            return Ok(Destination::Transaction);
+        if self.file.fs.readonly {
+            return Err(VfsError::ReadOnlyFilesystem);
         }
-        let hint = self.file.size_hint.load(Ordering::Relaxed);
-        let blocks = (end - offset) / bs;
-        let first = offset / bs;
-        if end <= hint
-            && let Some(destination) = self.mapped_destination(first, blocks).await?
+        let bs = engine.core.block_size();
+        if !engine.core.superblock().features().has_journal()
+            || len == 0
+            || !offset.is_multiple_of(bs as u64)
+            || !len.is_multiple_of(bs)
         {
-            return Ok(destination);
+            return Ok(WritebackPlan::Transaction);
         }
-        // The cache may have published i_size before submitting these pages.
-        // Only kext4 can prove the range is still allocated and unwritten.
-        let op = Operation::PrepareExtension {
-            ino: self.file.ino,
-            offset,
-        };
-        if let (Output::Extension(Some(run)), _) = engine.query(&op).await?
-            && let Ok(count) = u32::try_from(blocks)
-            && engine.journal.state.lock().wb.can_initialize(&run, count)
-        {
-            return Ok(Destination::Extend(run, count));
-        }
-        // A direct write or a size change may have overtaken the hint.
-        // Probe the other layout before choosing transactional writeback.
-        if end > hint
-            && let Some(destination) = self.mapped_destination(first, blocks).await?
-        {
-            return Ok(destination);
-        }
-        Ok(Destination::Transaction)
-    }
-
-    async fn mapped_destination(&self, first: u64, blocks: u64) -> VfsResult<Option<Destination>> {
-        let Some(plan) = self.file.extent(first).await?.mapped_blocks(first, blocks) else {
-            return Ok(None);
-        };
-        let state = self.file.fs.engine.journal.state.lock();
-        Ok(Some(if plan.can_overwrite(&state.wb) {
-            Destination::Overwrite(plan)
-        } else {
-            Destination::Transaction
-        }))
+        let first = offset / bs as u64;
+        let mapping = self.file.extent(first, MapIntent::Writeback, None).await?;
+        Ok(mapping.writeback(offset, len, &engine.journal))
     }
 }
 
@@ -183,7 +133,11 @@ impl Engine {
             ),
         };
         let (Output::Done, _) = self
-            .run_request(Some(&op), publishing, Some(Participant::Overwrite(file)))
+            .run_request(
+                Some((&op).into()),
+                publishing,
+                super::RequestContext::default(),
+            )
             .await
             .map_err(vfs_error)?
         else {
@@ -232,27 +186,21 @@ impl Engine {
     }
 }
 
-impl DataSync {
-    pub(super) async fn sync(&self, engine: &Arc<Engine>, scope: (u32, bool)) -> VfsResult<()> {
-        let completed = self.completed.load(Ordering::Acquire);
-        let pending = self.durable.load(Ordering::Acquire) < completed;
-        // Only a still-running dependency guarantees a future pre-commit
-        // barrier. A sealed commit might already have issued its flush.
-        let (target, flush) = {
-            let mut state = engine.journal.state.lock();
-            let flush = pending && !state.wb.will_flush(scope);
-            (state.wb.request_sync(Some(scope)), flush)
-        };
-        engine
-            .commit_through(target, false)
+impl Engine {
+    pub(super) async fn sync_inode(self: &Arc<Self>, ino: u32, data_only: bool) -> VfsResult<()> {
+        let plan = self
+            .journal
+            .state
+            .lock()
+            .wb
+            .plan_sync(Some((ino, data_only)));
+        self.commit_through(plan.target(), plan.needs_checkpoint())
             .await
             .map_err(vfs_error)?;
-        if flush {
-            engine.volume.check_lease()?;
-            engine.volume.transfer(0, IoOperation::Flush).await?;
-        }
-        if pending {
-            self.durable.fetch_max(completed, Ordering::Release);
+        if let Some(barrier) = plan.into_barrier() {
+            self.volume.check_lease()?;
+            self.volume.transfer(0, IoOperation::Flush).await?;
+            self.journal.state.lock().wb.flushed(barrier);
         }
         Ok(())
     }

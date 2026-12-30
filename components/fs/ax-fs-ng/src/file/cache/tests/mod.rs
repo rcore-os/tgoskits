@@ -27,6 +27,8 @@ mod asynchronous;
 mod fill;
 mod mapping;
 mod read;
+mod resize;
+mod write;
 mod writeback_batches;
 mod writeback_progress;
 
@@ -125,6 +127,7 @@ struct CacheTestFile {
     read_observer: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(feature = "vfs")]
     write_observer: std::sync::Mutex<Option<WriteObserver>>,
+    resize_zeroes_tail: AtomicBool,
     fail_next_set_len: AtomicBool,
     fail_next_write: AtomicBool,
     fail_next_range_operation: AtomicBool,
@@ -157,6 +160,7 @@ impl CacheTestFile {
             read_observer: std::sync::Mutex::new(None),
             #[cfg(feature = "vfs")]
             write_observer: std::sync::Mutex::new(None),
+            resize_zeroes_tail: AtomicBool::new(false),
             fail_next_set_len: AtomicBool::new(false),
             fail_next_write: AtomicBool::new(false),
             fail_next_range_operation: AtomicBool::new(false),
@@ -351,6 +355,10 @@ impl RegularFileOps for CacheTestFile {
         Ok((written, (offset + written) as u64))
     }
 
+    fn resize_zeroes_tail(&self) -> bool {
+        self.resize_zeroes_tail.load(Ordering::Acquire)
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let before_set_len = self.before_set_len.lock().unwrap().take();
         if let Some(before_set_len) = before_set_len {
@@ -359,8 +367,13 @@ impl RegularFileOps for CacheTestFile {
         if self.fail_next_set_len.swap(false, Ordering::AcqRel) {
             return Err(VfsError::Io);
         }
-        self.state.lock().unwrap().logical_len =
-            usize::try_from(len).map_err(|_| VfsError::InvalidInput)?;
+        let len = usize::try_from(len).map_err(|_| VfsError::InvalidInput)?;
+        let mut state = self.state.lock().unwrap();
+        if self.resize_zeroes_tail() {
+            let boundary = state.logical_len.min(len);
+            state.physical_data.truncate(boundary);
+        }
+        state.logical_len = len;
         Ok(())
     }
 

@@ -1,13 +1,16 @@
 //! Hold inode and mount admission until cancelled cache preparation is undone.
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::Ordering;
 
-use ::kext4::{Operation, Output, WriteClaim};
+use ::kext4::{Operation, Output, ReserveMode, WriteReservations};
 use axfs_ng_vfs::{
-    CachedWriteBacking, CachedWriteGrowth, CachedWriteReservation, VfsError, VfsFuture, VfsResult,
+    CachedWriteBacking, CachedWriteGrowth, CachedWriteReservation, GrowthTarget, VfsError,
+    VfsFuture, VfsResult,
 };
 
-use super::{Identity, inode::MAX_TRANSFER, lifecycle::Admission, runtime::Ticket, wait};
+use super::{
+    Identity, inode::MAX_TRANSFER, lifecycle::Admission, runtime::Ticket, vfs_error, wait,
+};
 
 /// Planning holds only the file identity. Ordering starts at the
 /// cache's actual publication point, after its mapping checks succeed.
@@ -34,18 +37,28 @@ pub(super) fn growth(
 }
 
 impl CachedWriteGrowth for Growth {
-    fn commit(self: Box<Self>) -> VfsResult<CachedWriteBacking> {
-        wait(self.apply())
+    fn commit(self: Box<Self>, target: GrowthTarget) -> VfsResult<CachedWriteBacking> {
+        wait(self.apply(target))
     }
 
-    fn commit_async(self: Box<Self>) -> VfsFuture<'static, CachedWriteBacking> {
-        Box::pin(self.apply())
+    fn commit_async(
+        self: Box<Self>,
+        target: GrowthTarget,
+    ) -> VfsFuture<'static, CachedWriteBacking> {
+        Box::pin(self.apply(target))
     }
 }
 
 impl Growth {
-    async fn apply(self) -> VfsResult<CachedWriteBacking> {
-        prepare(self.identity, self.old_size, self.size, AdmissionKind::Grow).await
+    async fn apply(self, target: GrowthTarget) -> VfsResult<CachedWriteBacking> {
+        prepare(
+            self.identity,
+            self.old_size,
+            self.size,
+            ReserveMode::GrowFromEof,
+            target,
+        )
+        .await
     }
 }
 
@@ -54,20 +67,22 @@ pub(super) async fn reserve(
     start: u64,
     end: u64,
 ) -> VfsResult<CachedWriteBacking> {
-    prepare(identity, start, end, AdmissionKind::Reserve).await
-}
-
-#[derive(Clone, Copy)]
-enum AdmissionKind {
-    Reserve,
-    Grow,
+    prepare(
+        identity,
+        start,
+        end,
+        ReserveMode::KeepSize,
+        GrowthTarget::Caller,
+    )
+    .await
 }
 
 async fn prepare(
     identity: Arc<Identity>,
     start: u64,
     end: u64,
-    kind: AdmissionKind,
+    mode: ReserveMode,
+    target: GrowthTarget,
 ) -> VfsResult<CachedWriteBacking> {
     if identity.fs.readonly {
         return Err(VfsError::ReadOnlyFilesystem);
@@ -75,9 +90,9 @@ async fn prepare(
     let admission = identity.reservations.exclusive().await?;
     let engine = identity.fs.engine.clone();
     let holds = (admission, engine.admit()?);
-    let writing = match kind {
-        AdmissionKind::Grow => identity.writes.exclusive().await?,
-        AdmissionKind::Reserve => {
+    let writing = match mode {
+        ReserveMode::GrowFromEof => identity.writes.exclusive().await?,
+        ReserveMode::KeepSize => {
             let writing = identity.writes.shared().await?;
             if identity.has_backing(start, end).await? {
                 return Ok(None);
@@ -88,48 +103,41 @@ async fn prepare(
     let mut token = Backing {
         identity,
         holds: Some(holds),
-        blocks: Vec::new(),
-        published: start,
+        allocations: WriteReservations::default(),
     };
     // The same ticket must own both journal publication and collection
     // of the new claims. Otherwise a cancelled waiter can lose the result.
-    Ticket::new(&engine.reaper, move |publishing| {
+    Ticket::new(&engine.cleanup, move |publishing| {
         Box::pin(async move {
             let _writing = writing;
             let inode = &token.identity;
             let ino = inode.ino;
             let mut offset = start;
             while offset < end {
-                let op = match kind {
-                    AdmissionKind::Grow => Operation::GrowWrite {
-                        ino,
-                        old_size: start,
-                        size: end,
-                    },
-                    AdmissionKind::Reserve => Operation::ReserveWrite {
-                        ino,
-                        offset,
-                        len: (end - offset).min(MAX_TRANSFER as u64),
-                    },
+                let stop = end.min(offset.saturating_add(MAX_TRANSFER as u64));
+                let op = Operation::Reserve {
+                    ino,
+                    bytes: offset..stop,
+                    mode,
                 };
-                let Output::Reserved {
-                    blocks, mapped_end, ..
-                } = inode.fs.engine.run_owned(&op, &publishing).await?
+                let Output::Reserved(grant) = inode.fs.engine.run_owned(&op, &publishing).await?
                 else {
                     return Err(VfsError::Io);
                 };
-                if token.blocks.is_empty() {
-                    token.blocks = blocks;
-                } else {
-                    token.blocks.extend(blocks);
-                }
-                if matches!(kind, AdmissionKind::Grow) {
+                let mapped_end = grant.mapped().end;
+                token.allocations.extend(grant).map_err(vfs_error)?;
+                if mode == ReserveMode::GrowFromEof {
+                    if target == GrowthTarget::PreparedPages {
+                        // The cache owns an infallible publication record.
+                        // A detached ticket transfers ownership in this poll.
+                        token.allocations.publish(start..end);
+                    }
                     inode.size_hint.store(end, Ordering::Relaxed);
                     break;
                 }
                 offset = mapped_end;
             }
-            if token.blocks.is_empty() {
+            if token.allocations.is_empty() {
                 Ok(None)
             } else {
                 Ok(Some(Box::new(token) as Box<dyn CachedWriteReservation>))
@@ -142,25 +150,21 @@ async fn prepare(
 struct Backing {
     identity: Arc<Identity>,
     holds: Option<(Admission, Admission)>,
-    blocks: Vec<WriteClaim>,
-    published: u64,
+    allocations: WriteReservations,
 }
 
 impl CachedWriteReservation for Backing {
     fn publish_through(&mut self, end: u64) {
-        self.published = self.published.max(end);
+        self.allocations.publish(0..end);
     }
 }
 
 impl Drop for Backing {
     fn drop(&mut self) {
-        let used = self
-            .blocks
-            .partition_point(|claim| claim.offset() < self.published);
-        if used == self.blocks.len() {
+        if self.allocations.is_empty() {
             return;
         }
-        let blocks = self.blocks.split_off(used);
+        let mut allocations = core::mem::take(&mut self.allocations);
         let holds = self.holds.take();
         let writing = self.identity.writes.queue_exclusive();
         let identity = self.identity.clone();
@@ -169,16 +173,17 @@ impl Drop for Backing {
             let result = wait(async {
                 let writing = writing?;
                 writing.drain_earlier().await;
-                for batch in blocks.chunks(128) {
-                    let op = Operation::ReleaseWrite {
-                        ino: identity.ino,
-                        blocks: batch.to_vec(),
-                    };
-                    identity.fs.engine.run_admitted(Some(op)).await?;
+                while let Some(step) = allocations.release() {
+                    // This job is already detached and runs to completion.
+                    let publishing = core::sync::atomic::AtomicBool::new(false);
+                    identity.fs.engine.run_update(step, &publishing).await?;
                 }
                 Ok(())
             });
             if let Err(error) = result {
+                // The caller has gone. Surface a lost rollback to fsync and
+                // later writers before allowing another layout publication.
+                identity.fs.engine.abort_journal();
                 log::error!(
                     "kext4 cancelled write on inode {} retained backing: {error}",
                     identity.ino

@@ -128,3 +128,37 @@ fn cancelling_after_a_resident_prefix_releases_the_next_fill() {
         assert_eq!(prefix, [2, 3]);
     });
 }
+
+#[test]
+fn cancelled_growth_keeps_data_if_and_only_if_backing_eof_was_published() {
+    with_test_page_provider(true, |_| {
+        let backing = Arc::new(CacheTestFile::new(Vec::new()));
+        let cached = reopen_cached_file(backing.clone());
+        let mut cx = Context::from_waker(Waker::noop());
+        for committed in [false, true] {
+            if !committed {
+                backing.fail_next_set_len();
+            }
+            {
+                let mut pending = pin!(cached.write_at_async(b"prefix", 7));
+                // The backend suspends after attempting to change its length.
+                assert!(pending.as_mut().poll(&mut cx).is_pending());
+                assert!(cached.shared.resize_pending.load(Ordering::Acquire));
+            }
+            cached.sync(false).unwrap();
+            assert!(!cached.shared.resize_pending.load(Ordering::Acquire));
+            if !committed {
+                assert_eq!(cached.len(), 0);
+                assert!(!cached.is_page_cached(0));
+                assert!(backing.state.lock().unwrap().write_lengths.is_empty());
+            }
+        }
+        assert_eq!(cached.append(&b"!"[..]), Ok((1, 14)));
+        cached.sync(false).unwrap();
+        drop(cached);
+        let reopened = reopen_cached_file(backing);
+        let mut data = [0xff; 14];
+        assert_eq!(reopened.read_at(&mut data[..], 0), Ok(data.len()));
+        assert_eq!(&data, b"\0\0\0\0\0\0\0prefix!");
+    });
+}

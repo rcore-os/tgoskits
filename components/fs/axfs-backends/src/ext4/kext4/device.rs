@@ -4,15 +4,16 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 
 use ::kext4::{
-    Ext4DiskSuperblock, MappedBlocks,
+    Ext4DiskSuperblock,
     io::{IoCompletion, IoId, IoOperation, IoRequest},
 };
-use ax_block::{AsyncBlockIo, BlockDevice, BlockRegion, os::sync::Mutex};
+use ax_block::{AsyncBlockIo, BlockDevice, BlockRegion, IoHold, os::sync::Mutex};
 use ax_fs_ng::block_error_to_vfs_error;
 use axfs_ng_vfs::{VfsError, VfsResult};
 
 use super::runtime::Worker;
 
+mod mapped;
 mod mmp;
 
 pub(super) struct Volume {
@@ -93,106 +94,37 @@ impl Volume {
         Ok(())
     }
 
-    pub(super) async fn submit_one(&self, io: IoRequest, block_size: usize) -> IoCompletion {
-        let result = self.checked_transfer(block_size, io.operation).await;
+    pub(super) async fn submit_one(
+        &self,
+        io: IoRequest,
+        block_size: usize,
+        hold: Option<IoHold>,
+    ) -> IoCompletion {
+        let result = self.checked_transfer(block_size, io.operation, hold).await;
         IoCompletion {
             id: io.id,
             result: completion_result(io.id, result),
         }
     }
 
-    pub(super) async fn submit(&self, mut run: Run, block_size: usize) -> Vec<IoCompletion> {
-        let op = core::mem::replace(&mut run.operation, IoOperation::Flush);
-        run.complete(self.checked_transfer(block_size, op).await)
-    }
-
-    async fn checked_transfer(&self, size: usize, op: IoOperation) -> VfsResult<Vec<u8>> {
-        self.check_lease()?;
-        self.transfer(size, op).await
-    }
-
-    /// Borrow the destination for native async I/O. Blocking image workers
-    /// must retain their own buffer if the caller cancels the read.
-    pub(super) async fn read_into(
+    pub(super) async fn submit(
         &self,
+        mut run: Run,
         block_size: usize,
-        block: u64,
-        output: &mut [u8],
-    ) -> VfsResult<()> {
-        self.check_lease()?;
-        if let Endpoint::Async { io, .. } = &self.endpoint {
-            let lba = self.lba(block_size, block, output.len())?;
-            return io.read(lba, output).await.map_err(block_error_to_vfs_error);
-        }
-        let op = IoOperation::Read {
-            block,
-            bytes: output.len(),
-        };
-        output.copy_from_slice(&self.transfer(block_size, op).await?);
-        Ok(())
+        hold: Option<IoHold>,
+    ) -> Vec<IoCompletion> {
+        let op = core::mem::replace(&mut run.operation, IoOperation::Flush);
+        run.complete(self.checked_transfer(block_size, op, hold).await)
     }
 
-    // The native queue splits requests at its own transfer limits. The
-    // journal's transaction size is unrelated to a contiguous home write.
-    pub(super) async fn write_blocks(
+    async fn checked_transfer(
         &self,
         size: usize,
-        block: u64,
-        data: Vec<u8>,
-    ) -> VfsResult<()> {
+        op: IoOperation,
+        hold: Option<IoHold>,
+    ) -> VfsResult<Vec<u8>> {
         self.check_lease()?;
-        self.transfer(size, IoOperation::Write { block, data })
-            .await
-            .map(|_| ())
-    }
-
-    // The writeback ticket owns both the input and the exclusive layout
-    // guard. Borrow each native transfer from that same snapshot. A blocking
-    // worker instead takes the complete snapshot until the last write ends.
-    pub(super) async fn write_mapped(
-        &self,
-        size: usize,
-        plan: MappedBlocks,
-        data: Vec<u8>,
-    ) -> VfsResult<()> {
-        if let [range] = plan.ranges() {
-            return self.write_blocks(size, range.start, data).await;
-        }
-        self.check_lease()?;
-        let mut pieces = Vec::with_capacity(plan.ranges().len());
-        let mut offset = 0usize;
-        for range in plan.ranges() {
-            let bytes = (range.end - range.start) as usize * size;
-            let lba = self.lba(size, range.start, bytes)?;
-            pieces.push((lba, offset..offset + bytes));
-            offset += bytes;
-        }
-        if offset != data.len() {
-            return Err(VfsError::InvalidInput);
-        }
-        match &self.endpoint {
-            Endpoint::Async { io, .. } => {
-                for (lba, range) in pieces {
-                    self.check_lease()?;
-                    io.write(lba, &data[range])
-                        .await
-                        .map_err(block_error_to_vfs_error)?;
-                }
-                Ok(())
-            }
-            Endpoint::Image(image) => {
-                image
-                    .access(move |device| {
-                        for (lba, range) in pieces {
-                            device
-                                .write_block(lba, &data[range])
-                                .map_err(block_error_to_vfs_error)?;
-                        }
-                        Ok(())
-                    })
-                    .await
-            }
-        }
+        self.transfer_retained(size, op, hold).await
     }
 
     fn lba(&self, block_size: usize, block: u64, len: usize) -> VfsResult<u64> {
@@ -211,6 +143,15 @@ impl Volume {
     }
 
     pub(super) async fn transfer(&self, block_size: usize, op: IoOperation) -> VfsResult<Vec<u8>> {
+        self.transfer_retained(block_size, op, None).await
+    }
+
+    async fn transfer_retained(
+        &self,
+        block_size: usize,
+        op: IoOperation,
+        hold: Option<IoHold>,
+    ) -> VfsResult<Vec<u8>> {
         let (block, len) = match &op {
             IoOperation::Read { block, bytes } => (*block, *bytes),
             IoOperation::Write { block, data } => (*block, data.len()),
@@ -225,7 +166,7 @@ impl Volume {
         match &self.endpoint {
             Endpoint::Async { io, .. } => {
                 match op {
-                    IoOperation::Read { .. } => io.read(lba, &mut output).await,
+                    IoOperation::Read { .. } => io.read_retained(lba, &mut output, hold).await,
                     IoOperation::Write { data, .. } => io.write(lba, &data).await,
                     IoOperation::Flush => io.flush().await,
                 }
@@ -235,6 +176,7 @@ impl Volume {
             Endpoint::Image(image) => {
                 image
                     .access(move |device| {
+                        let _hold = hold;
                         match op {
                             IoOperation::Read { .. } => device.read_block(lba, &mut output),
                             IoOperation::Write { data, .. } => device.write_block(lba, &data),

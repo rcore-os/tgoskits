@@ -28,6 +28,16 @@ pub(super) struct State {
     waiters: Vec<Weak<AtomicWaker>>,
 }
 
+impl ::kext4::JournalView for Journal {
+    fn inspect<R>(&self, check: impl FnOnce(&Writeback) -> R) -> R {
+        check(&self.state.lock().wb)
+    }
+
+    fn has_overlay(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+}
+
 impl Journal {
     pub(super) fn new() -> Self {
         Self {
@@ -146,7 +156,7 @@ impl Engine {
         let mut step = request.advance(Input::Run, BATCH)?;
         loop {
             step = match step {
-                Step::SubmitIo(batch) => self.device_batch(&mut request, None, batch).await?,
+                Step::SubmitIo(batch) => self.device_batch(&mut request, None, batch, None).await?,
                 Step::Complete => {
                     return request.try_take().ok_or(Error::Invalid)?.result.map(|_| ());
                 }
@@ -156,7 +166,7 @@ impl Engine {
         }
     }
 
-    pub(super) fn abort_journal(&self) {
+    pub(in super::super) fn abort_journal(&self) {
         // Serialize the last successful join with the transition to failed.
         let state = self.journal.state.lock();
         self.aborted.store(true, Ordering::Release);

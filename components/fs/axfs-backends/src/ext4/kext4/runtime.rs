@@ -10,7 +10,7 @@ use core::{
 };
 
 use atomic_waker::AtomicWaker;
-use ax_block::os::{BlockNotification, BlockThread, runtime_ops, sync::Mutex};
+use ax_block::os::{BlockNotification, BlockRuntimeOps, BlockThread, runtime_ops, sync::Mutex};
 use ax_fs_ng::block_error_to_vfs_error;
 use axfs_ng_vfs::{VfsError, VfsResult};
 
@@ -61,6 +61,7 @@ struct Queue {
 
 /// A worker never owns its own join handle. Pending jobs drain before exit.
 pub(super) struct Worker {
+    runtime: &'static dyn BlockRuntimeOps,
     queue: Arc<Queue>,
     _thread: Box<dyn BlockThread>,
 }
@@ -82,9 +83,15 @@ impl Worker {
             )
             .map_err(block_error_to_vfs_error)?;
         Ok(Self {
+            runtime,
             queue,
             _thread: thread,
         })
+    }
+
+    pub(super) fn completion(&self) -> (Waker, Arc<dyn BlockNotification>) {
+        let ready = self.runtime.notification();
+        (Waker::from(Arc::new(Notifier(ready.clone()))), ready)
     }
 
     pub(super) fn enqueue(&self, job: Work) {

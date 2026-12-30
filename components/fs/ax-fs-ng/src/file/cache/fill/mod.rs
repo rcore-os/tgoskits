@@ -336,17 +336,29 @@ enum FillPurpose {
 impl FillOwner<'_> {
     fn prepare(&self, file: &FileNode) -> VfsResult<Vec<(u32, PageCache)>> {
         let (mut bytes, offset, readable) = self.stage()?;
-        let read = file.read_at(&mut bytes[..readable], offset)?;
-        self.pages(bytes, readable, read)
+        let filled = read_into(file, offset, &mut bytes[..readable], || self.is_valid())?;
+        self.pages(bytes, filled)
     }
 
     async fn prepare_async(&self, file: &FileNode) -> VfsResult<Vec<(u32, PageCache)>> {
         let (mut bytes, offset, readable) = self.stage()?;
-        let read = file
-            .inner()
-            .read_at_async(&mut bytes[..readable], offset)
-            .await?;
-        self.pages(bytes, readable, read)
+        let mut filled = 0;
+        while filled < readable && self.is_valid() {
+            let position = offset + filled as u64;
+            let count = file
+                .inner()
+                .read_at_async(&mut bytes[filled..readable], position)
+                .await?;
+            if count == 0 {
+                check_eof(position, file.inner().len_async().await?)?;
+                break;
+            }
+            if count > readable - filled {
+                return Err(VfsError::Io);
+            }
+            filled += count;
+        }
+        self.pages(bytes, filled)
     }
 
     fn stage(&self) -> VfsResult<(Vec<u8>, u64, usize)> {
@@ -366,20 +378,14 @@ impl FillOwner<'_> {
         Ok((bytes, offset, readable))
     }
 
-    fn pages(
-        &self,
-        mut bytes: Vec<u8>,
-        readable: usize,
-        read: usize,
-    ) -> VfsResult<Vec<(u32, PageCache)>> {
+    fn pages(&self, mut bytes: Vec<u8>, filled: usize) -> VfsResult<Vec<(u32, PageCache)>> {
+        if !self.is_valid() {
+            // Publication rechecks validity under the I/O lock and retries.
+            return Ok(Vec::new());
+        }
         let range = self.range();
         let page_count = bytes.len() / PAGE_SIZE;
-        if read > readable {
-            return Err(VfsError::Io);
-        }
-        bytes[read..].fill(0);
-        // The initialized staging buffer preserves EOF/short-read zero tails.
-        // Each allocated page is fully overwritten, not cleared a second time.
+        bytes[filled..].fill(0);
         let mut pages = Vec::new();
         pages
             .try_reserve_exact(page_count)
@@ -390,4 +396,37 @@ impl FillOwner<'_> {
         }
         Ok(pages)
     }
+}
+
+// A short read can be a transfer boundary inside a page. Only the prefix
+// reported by the backend is initialized, even if it also touched the tail.
+pub(super) fn read_into(
+    file: &FileNode,
+    offset: u64,
+    bytes: &mut [u8],
+    valid: impl Fn() -> bool,
+) -> VfsResult<usize> {
+    let mut filled = 0;
+    while filled < bytes.len() && valid() {
+        let position = offset + filled as u64;
+        let count = file.read_at(&mut bytes[filled..], position)?;
+        if count == 0 {
+            check_eof(position, file.inner().len()?)?;
+            break;
+        }
+        if count > bytes.len() - filled {
+            return Err(VfsError::Io);
+        }
+        filled += count;
+    }
+    Ok(filled)
+}
+
+// Cache-only growth can leave a gap above backing EOF. A zero read below
+// that EOF must fail instead of silently turning existing data into a hole.
+fn check_eof(position: u64, backing_len: u64) -> VfsResult<()> {
+    if position < backing_len {
+        return Err(VfsError::Io);
+    }
+    Ok(())
 }

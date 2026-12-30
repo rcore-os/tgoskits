@@ -6,18 +6,18 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use ::kext4::{
-    FileRun, Operation, Output, Request,
-    access::{Observations, Reservation, RunSnapshot},
+    FileMapping, MapIntent, Operation, Output, ReadPlan,
+    access::{MappingSnapshot, Observations},
 };
-use ax_block::os::sync::RawSpinLock;
+use ax_block::{IoHold, os::sync::RawSpinLock};
 use axfs_ng_vfs::{FileTime, Metadata, NodePermission, NodeType, VfsError, VfsResult};
 
-use super::{Engine, Identity};
+use super::{Engine, Identity, read::ReadFlight};
 
 pub(in super::super) struct Snapshots {
     stat: RawSpinLock<Option<Verified<Metadata>>>,
     directory: RawSpinLock<Option<Arc<DirectoryPage>>>,
-    extent: RawSpinLock<Option<RunSnapshot>>,
+    extent: RawSpinLock<Option<MappingSnapshot>>,
 }
 
 pub(in super::super) struct DirectoryPage {
@@ -194,55 +194,43 @@ impl Identity {
         Ok((page, 0))
     }
 
-    pub(in super::super) async fn read(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+    pub(in super::super) async fn read(
+        self: &Arc<Self>,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> VfsResult<usize> {
         let engine = &self.fs.engine;
-        let _mount = engine.admit()?;
-        let _file = self.writes.shared().await?;
-        engine.check_live()?;
+        let flight = ReadFlight::begin(self).await?;
+        let hold = flight.hold();
         let size = engine.core.block_size();
         if !buf.is_empty() && offset.is_multiple_of(size as u64) && buf.len().is_multiple_of(size) {
             let first = offset / size as u64;
             let count = (buf.len() / size) as u64;
-            let extent = self.extent(first).await?;
-            if count <= extent.available(first) {
-                match extent.physical_at(first) {
-                    None => {
-                        buf.fill(0);
-                        return Ok(buf.len());
-                    }
-                    Some(block) if engine.can_read_home(block, count) => {
-                        engine.volume.read_into(size, block, buf).await?;
-                        return Ok(buf.len());
-                    }
-                    Some(_) => {}
-                }
+            let extent = self.extent(first, MapIntent::Data, Some(&hold)).await?;
+            let plan = extent.read_plan(first, count, &engine.journal);
+            match plan {
+                ReadPlan::Zero => buf.fill(0),
+                ReadPlan::Device(plan) => engine.volume.read_mapped(size, plan, buf, &hold).await?,
+                ReadPlan::Transaction => return self.read_transaction(buf, offset, &hold).await,
             }
-            if count > extent.available(first)
-                && let Some(plan) = extent.mapped_blocks(first, count)
-                && plan
-                    .ranges()
-                    .iter()
-                    .all(|range| engine.can_read_home(range.start, range.end - range.start))
-            {
-                let mut output = buf;
-                for range in plan.ranges() {
-                    let bytes = (range.end - range.start) as usize * size;
-                    let (part, rest) = output.split_at_mut(bytes);
-                    engine.volume.read_into(size, range.start, part).await?;
-                    output = rest;
-                }
-                return Ok(count as usize * size);
-            }
+            return Ok(buf.len());
         }
+        self.read_transaction(buf, offset, &hold).await
+    }
 
-        // Partial EOF, holes across extents and journal images use the engine's
-        // byte-range reader, including its exact short-read semantics.
+    async fn read_transaction(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+        hold: &IoHold,
+    ) -> VfsResult<usize> {
+        let engine = &self.fs.engine;
         let op = Operation::Read {
             ino: self.ino,
             offset,
             len: buf.len(),
         };
-        let (Output::Data(data), _) = engine.query(&op).await? else {
+        let (Output::Data(data), _) = engine.query_retained(&op, Some(hold)).await? else {
             return Err(VfsError::Io);
         };
         buf.get_mut(..data.len())
@@ -260,9 +248,6 @@ impl Identity {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let engine = &self.fs.engine;
-        let Some(blocks) = self.whole_blocks(start, end) else {
-            return Ok(false);
-        };
         engine.check_live()?;
         let cache = self.snapshots.extent.lock_irqsave();
         Ok(engine.lifecycle.can_sample()?
@@ -270,71 +255,45 @@ impl Identity {
             && self.writes.can_dirty()?
             && cache
                 .as_ref()
-                .and_then(RunSnapshot::current)
-                .and_then(FileRun::buffered_blocks)
-                .is_some_and(|range| range.start <= blocks.start && blocks.end <= range.end))
+                .and_then(MappingSnapshot::current)
+                .is_some_and(|map| map.can_dirty(start..end)))
     }
 
-    fn whole_blocks(&self, start: u64, end: u64) -> Option<core::ops::Range<u64>> {
-        let bs = self.fs.engine.core.block_size() as u64;
-        (start < end && start.is_multiple_of(bs) && end.is_multiple_of(bs))
-            .then(|| start / bs..end / bs)
-    }
-
-    // A page needs space and quota, but its neighbours need not share a
-    // device run. The caller owns reservation and shared layout admissions.
     pub(in super::super) async fn has_backing(&self, start: u64, end: u64) -> VfsResult<bool> {
         if self.fs.readonly {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let engine = &self.fs.engine;
         engine.check_live()?;
-        let Some(blocks) = self.whole_blocks(start, end) else {
+        if start >= end || end > self.size_hint.load(Ordering::Relaxed) {
             return Ok(false);
-        };
-        Ok(end <= self.size_hint.load(Ordering::Relaxed)
-            && self
-                .extent(blocks.start)
-                .await?
-                .buffered_blocks()
-                .is_some_and(|range| range.start <= blocks.start && blocks.end <= range.end))
-    }
-
-    pub(super) fn follow_touch(
-        &self,
-        request: &Request<'_>,
-        seen: &Observations,
-        lease: &Reservation,
-    ) {
-        // The table stays reserved across this edit. Concurrent readers
-        // cannot use the successor until the engine releases the grant.
-        if let Some(run) = self.snapshots.extent.lock_irqsave().as_mut() {
-            run.follow_touch(request, seen, lease);
         }
+        let first = start / engine.core.block_size() as u64;
+        Ok(self
+            .extent(first, MapIntent::Data, None)
+            .await?
+            .can_dirty(start..end))
     }
 
     // Reuse only runs from the authenticated leaf and the same metadata
     // generation. The caller owns layout admission until I/O completes.
-    pub(super) async fn extent(&self, first: u64) -> VfsResult<FileRun> {
-        {
-            let cache = self.snapshots.extent.lock_irqsave();
-            if let Some(run) = cache.as_ref().and_then(RunSnapshot::current)
-                && let Some(selected) = run.at(first)
-            {
-                return Ok(selected);
-            }
-        }
-        self.load_run(first).await
-    }
-
-    async fn load_run(&self, first: u64) -> VfsResult<FileRun> {
+    pub(super) async fn extent(
+        &self,
+        first: u64,
+        intent: MapIntent,
+        hold: Option<&IoHold>,
+    ) -> VfsResult<FileMapping> {
         let cache = &self.snapshots.extent;
-        let op = Operation::ReadRun {
-            ino: self.ino,
-            logical: u32::try_from(first).map_err(|_| VfsError::FileTooLarge)?,
-        };
-        let (out, observed) = self.fs.engine.query(&op).await?;
-        let Output::ReadRun(value) = out else {
+        if let Some(mapping) = cache
+            .lock_irqsave()
+            .as_ref()
+            .and_then(|map| map.at(first, intent))
+        {
+            return Ok(mapping);
+        }
+        let op = Operation::map(self.ino, first, intent).map_err(super::super::vfs_error)?;
+        let (out, observed) = self.fs.engine.query_retained(&op, hold).await?;
+        let Output::Mapping(value) = out else {
             return Err(VfsError::Io);
         };
         let range = value.logical_blocks();
@@ -343,7 +302,7 @@ impl Identity {
             self.size_hint.fetch_max(bytes, Ordering::Relaxed);
             let old = cache
                 .lock_irqsave()
-                .replace(RunSnapshot::new(value.clone(), observed));
+                .replace(MappingSnapshot::new(value.clone(), observed));
             drop(old);
         }
         Ok(value)
@@ -356,16 +315,5 @@ impl Engine {
             return Err(VfsError::Io);
         }
         self.volume.check_lease()
-    }
-
-    fn can_read_home(&self, first: u64, count: u64) -> bool {
-        let Some(end) = first.checked_add(count) else {
-            return false;
-        };
-        if !self.journal.dirty.load(Ordering::Acquire) {
-            return true;
-        }
-        let state = self.journal.state.lock();
-        !(first..end).any(|block| state.wb.lookup(block).is_some())
     }
 }

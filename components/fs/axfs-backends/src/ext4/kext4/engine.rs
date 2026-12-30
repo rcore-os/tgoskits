@@ -18,7 +18,7 @@ use ::kext4::{
     access::{BlockVersion, Conflict, Observations, Reservation, VersionIndex},
 };
 use atomic_waker::AtomicWaker;
-use ax_block::os::sync::Mutex;
+use ax_block::{IoHold, os::sync::Mutex};
 use axfs_ng_vfs::VfsResult;
 
 use super::{
@@ -35,10 +35,10 @@ const BATCH: usize = 32;
 
 mod journal;
 mod mapping;
+mod read;
 mod writeback;
 use journal::Journal;
 pub(super) use mapping::Snapshots;
-use writeback::DataSync;
 pub(super) use writeback::Writeback;
 
 pub(super) struct Engine {
@@ -46,31 +46,28 @@ pub(super) struct Engine {
     pub(super) volume: Arc<Volume>,
     versions: Versions,
     journal: Journal,
-    data: DataSync,
     lifecycle: Arc<Lifecycle>,
     tickets: AtomicU64,
-    pub(super) aborted: AtomicBool,
+    pub(super) aborted: Arc<AtomicBool>,
     // Reaping may need a block reserved by a detached publication. The
     // completion path must never queue behind a waiter for its own lease.
     pub(super) reaper: Worker,
-    cleanup: Worker,
+    pub(super) cleanup: Worker,
     publisher: Worker,
 }
 
 // Namespace admissions are retained through detached publication. Each
 // parent fsync can then wait for its own mutations, including cross-dir moves.
+#[derive(Clone, Copy, Default)]
+struct RequestContext<'a> {
+    unlink: Option<&'a Identity>,
+    hold: Option<&'a IoHold>,
+}
+
 struct Namespace {
     _parent: (Arc<Identity>, Admission),
     _peer: Option<(Arc<Identity>, Admission)>,
     affected: Option<(Arc<Identity>, Admission)>,
-}
-
-// State carried across retries belongs to the affected identity. Namespace
-// changes retire aliases, while completed overwrites may retain a layout.
-#[derive(Clone, Copy)]
-enum Participant<'a> {
-    Unlink(&'a Identity),
-    Overwrite(&'a Identity),
 }
 
 impl Engine {
@@ -81,9 +78,8 @@ impl Engine {
             lifecycle: Lifecycle::new(),
             versions: Versions::new(),
             journal: Journal::new(),
-            data: DataSync::default(),
             tickets: AtomicU64::new(1),
-            aborted: AtomicBool::new(false),
+            aborted: Arc::new(AtomicBool::new(false)),
             reaper: Worker::start("ext4-reaper")?,
             cleanup: Worker::start("ext4-cleanup")?,
             publisher: Worker::start("ext4-commit")?,
@@ -170,7 +166,7 @@ impl Engine {
             // The journal owns a sealed commit even if this waiter goes
             // away. No request or second publication worker is needed.
             if self.core.superblock().features().has_journal() {
-                self.data.sync(self, (identity.ino, data_only)).await?;
+                self.sync_inode(identity.ino, data_only).await?;
                 return Ok(Output::Done);
             }
         }
@@ -193,36 +189,68 @@ impl Engine {
             Box::pin(async move {
                 let _admission = admission;
                 // Keep the inode and its fence live through detached publication.
-                if matches!(op, Some(Operation::Sync)) {
-                    engine.sync_volume().await.map_err(vfs_error)?;
-                }
+                let barrier = if matches!(op, Some(Operation::Sync)) {
+                    let plan = engine.journal.state.lock().wb.plan_sync(None);
+                    engine
+                        .commit_through(plan.target(), plan.needs_checkpoint())
+                        .await
+                        .map_err(vfs_error)?;
+                    plan.into_barrier()
+                } else {
+                    None
+                };
                 let _file = file;
-                let participant = namespace
+                let unlink = namespace
                     .as_ref()
                     .and_then(|change| change.affected.as_ref())
-                    .map(|(inode, _)| Participant::Unlink(inode));
-                engine
-                    .run_request(op.as_ref(), &publishing, participant)
+                    .map(|(inode, _)| inode.as_ref());
+                let (out, _) = engine
+                    .run_request(
+                        op.as_ref().map(Into::into),
+                        &publishing,
+                        RequestContext {
+                            unlink,
+                            ..Default::default()
+                        },
+                    )
                     .await
-                    .map(|(out, _)| out)
-                    .map_err(vfs_error)
+                    .map_err(vfs_error)?;
+                if let Some(barrier) = barrier {
+                    engine.journal.state.lock().wb.flushed(barrier);
+                }
+                Ok(out)
             })
         })
         .await
     }
 
-    // Read-only requests never publish. The caller keeps the admissions
-    // until completion and can drop the entire request on cancellation.
     async fn query(self: &Arc<Self>, op: &Operation) -> VfsResult<(Output, Observations)> {
+        self.query_retained(op, None).await
+    }
+
+    // Metadata and data misses share the read's physical lifetime. Cached
+    // answers do not acquire device ownership.
+    async fn query_retained(
+        self: &Arc<Self>,
+        op: &Operation,
+        hold: Option<&IoHold>,
+    ) -> VfsResult<(Output, Observations)> {
         debug_assert!(op.is_query());
-        if matches!(op, Operation::Stat { .. } | Operation::ReadRun { .. })
+        if matches!(op, Operation::Stat { .. } | Operation::Map { .. })
             && let Some(result) = self.ready_query(op).map_err(vfs_error)?
         {
             return Ok(result);
         }
-        Box::pin(self.run_request(Some(op), &AtomicBool::new(false), None))
-            .await
-            .map_err(vfs_error)
+        Box::pin(self.run_request(
+            Some(op.into()),
+            &AtomicBool::new(false),
+            RequestContext {
+                hold,
+                ..Default::default()
+            },
+        ))
+        .await
+        .map_err(vfs_error)
     }
 
     // A neighbouring inode can invalidate an attribute or mapping while the
@@ -230,7 +258,8 @@ impl Engine {
     // frame without allocating a future for device I/O and publication.
     // Only a read-only access plan can be granted this way.
     fn ready_query(&self, op: &Operation) -> ::kext4::Result<Option<(Output, Observations)>> {
-        let mut request = self.prepare(Some(op), false)?;
+        let mut submission = ::kext4::Submission::from(op);
+        let mut request = self.prepare(Some(&mut submission), false)?;
         let mut observed = Observations::default();
         let Step::Access(plan) = self.advance(&mut request, Input::Run, &mut observed)? else {
             return Ok(None);
@@ -256,26 +285,37 @@ impl Engine {
         op: &Operation,
         publishing: &AtomicBool,
     ) -> VfsResult<Output> {
-        self.run_request(Some(op), publishing, None)
+        self.run_request(Some(op.into()), publishing, RequestContext::default())
             .await
             .map(|(out, _)| out)
             .map_err(vfs_error)
     }
 
+    pub(super) async fn run_update(
+        self: &Arc<Self>,
+        step: ::kext4::Submission<'_>,
+        publishing: &AtomicBool,
+    ) -> VfsResult<Output> {
+        self.run_request(Some(step), publishing, RequestContext::default())
+            .await
+            .map(|(output, _)| output)
+            .map_err(vfs_error)
+    }
+
     async fn run_request(
         self: &Arc<Self>,
-        op: Option<&Operation>,
+        mut op: Option<::kext4::Submission<'_>>,
         publishing: &AtomicBool,
-        participant: Option<Participant<'_>>,
+        context: RequestContext<'_>,
     ) -> ::kext4::Result<(Output, Observations)> {
         let mut continuing = false;
         loop {
-            let result = match self.prepare(op, continuing) {
-                Ok(request) => self.drive(request, publishing, participant).await,
+            let result = match self.prepare(op.as_mut(), continuing) {
+                Ok(request) => self.drive(request, publishing, context).await,
                 Err(error) => Err(error),
             };
             match result {
-                Err(Error::Busy) => continue,
+                Err(Error::Conflict) => continue,
                 Ok((Output::Restart, _)) => {
                     // The previous prefix is visible. Even a cancelled caller
                     // must finish the orphan or shrink before releasing its lease.
@@ -295,13 +335,17 @@ impl Engine {
         }
     }
 
-    fn prepare(&self, op: Option<&Operation>, continuing: bool) -> ::kext4::Result<Request<'_>> {
+    fn prepare<'a>(
+        &'a self,
+        op: Option<&'a mut ::kext4::Submission<'_>>,
+        continuing: bool,
+    ) -> ::kext4::Result<Request<'a>> {
         if self.aborted.load(Ordering::Acquire) {
             return Err(Error::Io);
         }
         let id = self.ticket()?;
         let request = match op {
-            Some(operation) => self.core.submit(id, operation.clone())?,
+            Some(operation) => operation.submit(&self.core, id)?,
             None => self.core.recover(id)?,
         };
         if request.is_query() {
@@ -312,12 +356,6 @@ impl Engine {
             .restartable(continuing)
             .with_context(now.as_secs(), 0)
             .with_time_nanos(now.subsec_nanos());
-        if matches!(
-            op,
-            None | Some(Operation::Grow { .. } | Operation::RecoverOrphans | Operation::Sync)
-        ) {
-            return Ok(request);
-        }
         Ok(request.buffered(&self.journal.state.lock().wb))
     }
 
@@ -333,14 +371,17 @@ impl Engine {
         self: &Arc<Self>,
         mut request: Request<'_>,
         publishing: &AtomicBool,
-        participant: Option<Participant<'_>>,
+        context: RequestContext<'_>,
     ) -> ::kext4::Result<(Output, Observations)> {
         let mut observed = Observations::default();
         let mut grant = None;
         let mut step = self.advance(&mut request, Input::Run, &mut observed)?;
         loop {
             step = match step {
-                Step::SubmitIo(batch) => self.transfer(&mut request, &mut observed, batch).await?,
+                Step::SubmitIo(batch) => {
+                    self.transfer(&mut request, &mut observed, batch, context.hold)
+                        .await?
+                }
                 Step::Access(plan) => {
                     let lease = self.versions.reserve(&plan, &observed).await?;
                     if self.aborted.load(Ordering::Acquire) {
@@ -362,7 +403,7 @@ impl Engine {
                         if matches!(joined, Err(Error::Busy)) {
                             drop(lease);
                             self.sync_volume().await?;
-                            return Err(Error::Busy);
+                            return Err(Error::Conflict);
                         }
                         joined?;
                         publishing.store(true, Ordering::Release);
@@ -371,10 +412,8 @@ impl Engine {
                     request.advance(Input::Grant, BATCH)?
                 }
                 Step::Complete => {
-                    if let Some(Participant::Overwrite(inode)) = participant
-                        && let Some(lease) = grant.as_ref().and_then(|g| g.lease.as_ref())
-                    {
-                        inode.follow_touch(&request, &observed, lease);
+                    if let Some(lease) = grant.as_mut().and_then(|g| g.lease.as_mut()) {
+                        lease.complete(&request, &observed);
                     }
                     let removed = request.committed_zero_link();
                     let outcome = request.try_take().ok_or(Error::Invalid)?;
@@ -384,7 +423,7 @@ impl Engine {
                     }
                     drop(grant);
                     if outcome.result.is_ok()
-                        && let Some(Participant::Unlink(identity)) = participant
+                        && let Some(identity) = context.unlink
                         && removed == Some(identity.ino)
                     {
                         identity.mark_removed();
@@ -474,6 +513,7 @@ impl Engine {
         request: &mut Request<'_>,
         observed: &mut Observations,
         batch: Vec<::kext4::io::IoRequest>,
+        hold: Option<&IoHold>,
     ) -> ::kext4::Result<Step> {
         let mut next = Step::Wait;
         let mut misses = Vec::with_capacity(batch.len());
@@ -481,7 +521,7 @@ impl Engine {
             if let ::kext4::io::IoOperation::Read { block, .. } = io.operation {
                 if let Err(conflict) = observed.observe(self.versions.pin(block)) {
                     self.versions.wait_changed(conflict).await;
-                    return Err(Error::Busy);
+                    return Err(Error::Conflict);
                 }
                 if let Some(bytes) =
                     self.cached_block(observed, block, request.metadata_read(io.id).is_some())
@@ -499,7 +539,8 @@ impl Engine {
         if misses.is_empty() {
             return Ok(next);
         }
-        self.device_batch(request, Some(observed), misses).await
+        self.device_batch(request, Some(observed), misses, hold)
+            .await
     }
 
     async fn device_batch(
@@ -507,6 +548,7 @@ impl Engine {
         request: &mut Request<'_>,
         mut observed: Option<&mut Observations>,
         mut misses: Vec<::kext4::io::IoRequest>,
+        hold: Option<&IoHold>,
     ) -> ::kext4::Result<Step> {
         let mut next = Step::Wait;
         let size = self.core.block_size();
@@ -514,17 +556,17 @@ impl Engine {
         // normal lease and cache checks without constructing a polling queue.
         if misses.len() == 1 {
             let io = misses.pop().ok_or(Error::Invalid)?;
-            let done = self.volume.submit_one(io, size).await;
+            let done = self.volume.submit_one(io, size, hold.cloned()).await;
             return self.complete_io(request, observed, done);
         }
         let mut runs = coalesce(misses, size).into_iter().peekable();
         while let Some(first) = runs.next() {
             // Never poll a barrier alongside the transfers it orders.
             let barrier = first.is_flush();
-            let mut pending = vec![Box::pin(self.volume.submit(first, size))];
+            let mut pending = vec![Box::pin(self.volume.submit(first, size, hold.cloned()))];
             if !barrier {
                 while let Some(run) = runs.next_if(|run| !run.is_flush()) {
-                    pending.push(Box::pin(self.volume.submit(run, size)));
+                    pending.push(Box::pin(self.volume.submit(run, size, hold.cloned())));
                 }
             }
             while !pending.is_empty() {
@@ -603,7 +645,7 @@ impl Versions {
                 // A failed multi-block reservation may have released a prefix.
                 self.notify();
                 self.wait_changed(conflict).await;
-                Err(Error::Busy)
+                Err(Error::Conflict)
             }
         }
     }

@@ -104,6 +104,16 @@ pub trait CachedWriteReservation: Send {
 /// Optional admission token for a cache that writes back complete pages.
 pub type CachedWriteBacking = Option<Box<dyn CachedWriteReservation>>;
 
+/// Select who owns the allocations when a combined growth commits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrowthTarget {
+    /// Return unpublished claims to the caller. Losing the result releases them.
+    Caller,
+    /// The inode already owns the complete pending data. Publish the claims
+    /// with the new EOF, even if the caller stops waiting for completion.
+    PreparedPages,
+}
+
 /// An optional, not-yet-started extension of a cache-backed file.
 ///
 /// The cache consumes this plan in place of set_len, after preparing the
@@ -113,11 +123,15 @@ pub type CachedWriteBacking = Option<Box<dyn CachedWriteReservation>>;
 /// publication. Unpublished claims must be returned even if the caller
 /// never receives the result.
 pub trait CachedWriteGrowth: Send {
-    /// Commit a prepared extension and return its dirty-page claims.
-    fn commit(self: Box<Self>) -> VfsResult<CachedWriteBacking>;
+    /// Commit a prepared extension to the selected owner.
+    fn commit(self: Box<Self>, target: GrowthTarget) -> VfsResult<CachedWriteBacking>;
 
-    /// Asynchronous counterpart of [`Self::commit`].
-    fn commit_async(self: Box<Self>) -> crate::VfsFuture<'static, CachedWriteBacking>;
+    /// Asynchronous counterpart of [`Self::commit`]. In prepared mode the
+    /// backend must transfer the claims before releasing resize exclusion.
+    fn commit_async(
+        self: Box<Self>,
+        target: GrowthTarget,
+    ) -> crate::VfsFuture<'static, CachedWriteBacking>;
 }
 
 /// One page-cache writeback round on a single file. Each call transfers
@@ -207,6 +221,18 @@ pub trait RegularFileOps: NodeOps {
     /// Returns `(written, offset)` where `written` is the number of bytes
     /// written and `offset` is the new file size.
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
+
+    /// Whether the backend owns EOF tail sanitation for this inode.
+    ///
+    /// When true, synchronous and asynchronous resize (including cached
+    /// growth) expose only zeroes in newly visible bytes, even after a
+    /// shrink and later extension. On error or cancellation, settlement
+    /// must report either the unchanged file or the committed new length
+    /// with the retained prefix intact. The cache need not read or write
+    /// an absent boundary page. This capability must remain stable.
+    fn resize_zeroes_tail(&self) -> bool {
+        false
+    }
 
     /// Sets the size of the file.
     fn set_len(&self, len: u64) -> VfsResult<()>;

@@ -1,11 +1,14 @@
-//! Buffered writes publish data, reservation progress, then dirty pressure.
+//! Source acquisition can fault or call back into this inode. Layout
+//! exclusion starts after acquisition and spans selection of the append EOF.
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec::Vec};
 
 use ax_io::{IoBuf, IoBufExt, Read};
 use axfs_ng_vfs::{CachedWriteGrowth, VfsError, VfsResult};
 
 use super::{CacheIo, OwnedPage, PAGE_SIZE, PageCache, writeback::Pressure};
+
+pub(super) const WRITE_WINDOW: usize = 128 * 1024;
 
 impl CacheIo {
     /// Writes `buf` to the file at `offset`.
@@ -20,119 +23,154 @@ impl CacheIo {
         offset: u64,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<usize> {
-        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
-        let written = {
-            let _layout = self.shared.mapping_layout_lock.lock()?;
-            self.shared.recover_resize_sync()?;
-            self.write_at_locked(buf, offset)
-        }?;
-        complete(written)?;
-        Ok(written)
+        self.write_from(buf, Some(offset), complete).map(|(n, _)| n)
     }
 
-    /// Appends `buf` to the end of the file. Returns `(bytes_written, new_end)`.
+    /// Appends `buf` and returns the accepted length and end position.
     pub fn append(&self, buf: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
         self.append_with_completion(buf, |_| Ok(()))
     }
 
-    /// Runs completion after releasing cache locks while retaining write admission.
     pub(crate) fn append_with_completion(
         &self,
         buf: impl Read + IoBuf,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<(usize, u64)> {
-        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
-        let (written, end) = {
-            let _layout = self.shared.mapping_layout_lock.lock()?;
-            self.shared.recover_resize_sync()?;
-            let len = self.shared.len();
-            self.write_at_locked(buf, len)
-                .map(|written| (written, len + written as u64))
-        }?;
-        complete(written)?;
-        Ok((written, end))
+        self.write_from(buf, None, complete)
     }
 
-    // The caller holds mapping_layout_lock through publication. Reserve
-    // independent backing before the update guard. A combined extension
-    // instead commits at the ordinary EOF publication point.
-    fn write_at_locked(&self, mut buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.shared.ensure_writeback_owner_active()?;
-        // An empty request cannot extend the file.
-        if buf.is_empty() {
-            return Ok(0);
+    fn write_from(
+        &self,
+        mut input: impl Read + IoBuf,
+        offset: Option<u64>,
+        complete: impl FnOnce(usize) -> VfsResult<()>,
+    ) -> VfsResult<(usize, u64)> {
+        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        let limit = input.remaining();
+        let mut progress = WriteProgress::default();
+        let result = if let Some(bytes) = input.try_take_slice(limit) {
+            self.write_bytes(bytes, offset, &mut progress).map(drop)
+        } else {
+            self.write_stream(&mut input, offset, limit, &mut progress)
+        };
+        let accepted = progress.finish(result)?;
+        complete(accepted.0)?;
+        Ok(accepted)
+    }
+
+    fn write_stream(
+        &self,
+        input: &mut impl Read,
+        offset: Option<u64>,
+        limit: usize,
+        progress: &mut WriteProgress,
+    ) -> VfsResult<()> {
+        let mut window = Vec::new();
+        let mut position = offset;
+        loop {
+            // Append selects the offset exactly once under layout admission.
+            let count = if offset.is_none() {
+                limit
+            } else {
+                (limit - progress.done).min(WRITE_WINDOW)
+            };
+            read_window(input, &mut window, count)?;
+            if !self.write_bytes(&window, position, progress)?
+                || window.len() < count
+                || progress.done == limit
+            {
+                return Ok(());
+            }
+            position = Some(progress.end);
         }
-        let file = &self.file;
+    }
+
+    fn write_bytes(
+        &self,
+        bytes: &[u8],
+        offset: Option<u64>,
+        progress: &mut WriteProgress,
+    ) -> VfsResult<bool> {
+        let _layout = self.shared.mapping_layout_lock.lock()?;
+        self.shared.recover_resize_sync()?;
+        self.shared.ensure_writeback_owner_active()?;
+        progress.end = offset.unwrap_or_else(|| self.shared.len());
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            let at = progress.end;
+            let old = self.shared.len();
+            let (count, growing) = Self::write_window(at, remaining.len(), old)?;
+            let (data, rest) = remaining.split_at(count);
+            if growing {
+                let result = self.grow(at, data);
+                progress.grown(old, self.shared.len(), result)?;
+            } else {
+                self.overwrite(at, data, old, progress)?;
+            }
+            if progress.end - at < count as u64 {
+                return Ok(false);
+            }
+            remaining = rest;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn write_window(offset: u64, len: usize, old: u64) -> VfsResult<(usize, bool)> {
         let end = offset
-            .checked_add(buf.remaining() as u64)
+            .checked_add(len as u64)
             .ok_or(VfsError::FileTooLarge)?;
-        let old_len = self.shared.len();
-        let (start, stop) = Self::writeback_range(offset, end, old_len)?;
-        let growth = self.growth_plan(old_len, start, stop);
-        let mut reservation = if growth.is_none() && file.needs_cached_write_reservation() {
-            file.reserve_cached_write(start, stop)?
+        let page = PAGE_SIZE as u64;
+        if (end - 1) / page > u64::from(u32::MAX) {
+            return Err(VfsError::FileTooLarge);
+        }
+        if end <= old {
+            return Ok((len, false));
+        }
+        let boundary = old / page * page;
+        if offset < boundary {
+            return Ok(((boundary - offset) as usize, false));
+        }
+        Ok((len.min(WRITE_WINDOW - (offset % page) as usize), true))
+    }
+
+    fn overwrite(
+        &self,
+        offset: u64,
+        data: &[u8],
+        old: u64,
+        progress: &mut WriteProgress,
+    ) -> VfsResult<()> {
+        let end = offset + data.len() as u64;
+        let (start, stop) = Self::writeback_range(offset, end, old)?;
+        let mut backing = if self.file.needs_cached_write_reservation() {
+            self.file.reserve_cached_write(start, stop)?
         } else {
             None
         };
-        if end > old_len {
-            let _writeback = self.shared.writeback_lock.lock()?;
-            self.shared.settle_resize_sync()?;
-            let _update = self.shared.lock_for_update();
-            let next_epoch = self.shared.prepare_mapping_epoch()?;
-            if !old_len.is_multiple_of(PAGE_SIZE as u64) {
-                let page_number = (old_len / PAGE_SIZE as u64) as u32;
-                let page_start = u64::from(page_number) * PAGE_SIZE as u64;
-                self.zero_partial_page_locked(
-                    file,
-                    page_number,
-                    (old_len - page_start) as usize,
-                    (end - page_start).min(PAGE_SIZE as u64) as usize,
-                )?;
-            }
-            if let Some(plan) = growth {
-                reservation = plan.commit()?;
-            } else {
-                self.resize_backing(end)?;
-            }
-            self.shared.update_len_max(end);
-            self.shared.publish_mapping_epoch(next_epoch);
-        }
-
         let mut update = self.shared.lock_for_update();
-        let mut scratch = None;
-        let mut written = 0;
-        let mut current = offset;
-        while current < end && buf.remaining() > 0 {
-            let pn = (current / PAGE_SIZE as u64) as u32;
-            let page_start = pn as u64 * PAGE_SIZE as u64;
-            let page_offset = (current - page_start) as usize;
-            let chunk_len =
-                ((PAGE_SIZE - page_offset).min(buf.remaining())).min((end - current) as usize);
-            let bytes = match buf.try_take_slice(chunk_len) {
-                Some(bytes) => bytes,
-                None => read_chunk(&mut buf, &mut scratch, chunk_len)?,
+        let mut done = 0;
+        while done < data.len() {
+            let at = offset + done as u64;
+            let pn = (at / PAGE_SIZE as u64) as u32;
+            let from = (at % PAGE_SIZE as u64) as usize;
+            let count = (PAGE_SIZE - from).min(data.len() - done);
+            let pressure = match self.write_page(pn, from, &data[done..done + count], true) {
+                Ok(pressure) => pressure,
+                Err(_) if done > 0 => break,
+                Err(error) => return Err(error),
             };
-            let n = bytes.len();
-            if n == 0 {
-                break;
+            if let Some(token) = backing.as_mut() {
+                token.publish_through(((u64::from(pn) + 1) * PAGE_SIZE as u64).min(stop));
             }
-            let pressure = self.write_page(pn, page_offset, bytes, page_start < old_len)?;
-            if let Some(token) = reservation.as_mut() {
-                token.publish_through((page_start + PAGE_SIZE as u64).min(stop));
+            done += count;
+            if !self.in_memory() && pressure.needs_balance(false) {
+                progress.balance(done, self.shared.balance_dirty_pages(pressure, &mut update))?;
             }
-            if !self.in_memory() && pressure.needs_balance(end > old_len) {
-                self.shared.balance_dirty_pages(pressure, &mut update)?;
-            }
-
-            written += n;
-            current += n as u64;
         }
-
-        Ok(written)
+        progress.accept(done);
+        Ok(())
     }
 
-    /// A full overwrite initializes a missing frame in one copy. A resident
-    /// frame may have active mappings and must always be updated in place.
     pub(super) fn write_page(
         &self,
         pn: u32,
@@ -185,18 +223,89 @@ impl CacheIo {
     }
 }
 
+/// Progress is shared by every input window. A failed extension may still
+/// have published a prefix, so advancing from the requested length is unsafe.
+#[derive(Default)]
+pub(super) struct WriteProgress {
+    pub(super) done: usize,
+    pub(super) end: u64,
+}
+
+impl WriteProgress {
+    pub(super) fn grown(
+        &mut self,
+        old: u64,
+        visible: u64,
+        result: VfsResult<usize>,
+    ) -> VfsResult<()> {
+        match result {
+            Ok(count) => self.accept(count),
+            Err(error) => {
+                if visible > old {
+                    self.accept(visible.saturating_sub(self.end) as usize);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn balance(&mut self, count: usize, result: VfsResult<()>) -> VfsResult<()> {
+        // Preserve synchronous writeback errors on an isolated overwrite.
+        // When an earlier window was accepted, a short result must include
+        // the bytes this window already made visible as well.
+        if result.is_err() && self.done != 0 {
+            self.accept(count);
+        }
+        result
+    }
+
+    pub(super) fn accept(&mut self, count: usize) {
+        self.done += count;
+        self.end += count as u64;
+    }
+
+    pub(super) fn finish(self, result: VfsResult<()>) -> VfsResult<(usize, u64)> {
+        if self.done == 0 {
+            result?;
+        }
+        Ok((self.done, self.end))
+    }
+}
+
 // Streaming readers can fault or reenter the cache. Stage their bytes before
 // acquiring the index or a frame lock. Slice input never needs this storage.
-fn read_chunk<'a>(
-    reader: &mut impl Read,
-    scratch: &'a mut Option<OwnedPage>,
-    limit: usize,
-) -> VfsResult<&'a [u8]> {
-    let page = match scratch {
-        Some(page) => page,
-        None => scratch.insert(OwnedPage::zeroed()?),
-    };
-    let bytes = &mut page.bytes_mut()[..limit];
-    let len = reader.read(bytes).map_err(crate::io_error_to_vfs_error)?;
-    bytes.get(..len).ok_or(VfsError::Io)
+// A positive short read is progress. A later fault or allocation failure
+// returns that prefix. No cache state is touched for a zero-byte source.
+fn read_window(input: &mut impl Read, buffer: &mut Vec<u8>, count: usize) -> VfsResult<()> {
+    buffer.clear();
+    while buffer.len() < count {
+        let old = buffer.len();
+        let chunk = (count - old).min(WRITE_WINDOW);
+        if buffer.try_reserve(chunk).is_err() {
+            return if old > 0 {
+                Ok(())
+            } else {
+                Err(VfsError::NoMemory)
+            };
+        }
+        buffer.resize(old + chunk, 0);
+        let mut cursor = old;
+        while cursor < buffer.len() {
+            match input.read(&mut buffer[cursor..]) {
+                Ok(0) | Err(_) if cursor > 0 => {
+                    buffer.truncate(cursor);
+                    return Ok(());
+                }
+                Ok(0) => {
+                    buffer.clear();
+                    return Ok(());
+                }
+                Ok(n) if n <= buffer.len() - cursor => cursor += n,
+                Ok(_) => return Err(VfsError::Io),
+                Err(error) => return Err(crate::io_error_to_vfs_error(error)),
+            }
+        }
+    }
+    Ok(())
 }
