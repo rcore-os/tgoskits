@@ -210,27 +210,27 @@ pub(crate) fn init_vsock() {
     if !rdrive::is_initialized() {
         panic!("vsock initialization requires the platform device registry");
     }
-    let devices = ax_driver::vsock::take_vsock_devices()
-        .unwrap_or_else(|err| panic!("failed to open vsock devices: {err:?}"));
-    let mut inputs = alloc::vec::Vec::with_capacity(devices.len());
-    for device in devices {
-        let irq = crate::irq::resolve_binding_irq(device.irq).unwrap_or_else(|error| {
-            panic!(
-                "failed to resolve vsock device {} IRQ binding: {error:?}",
-                device.name
-            )
-        });
-        inputs.push(ax_net_runtime::VsockDeviceInput {
-            name: device.name,
-            device: device.device,
-            irq,
-            endpoints: device.endpoints,
-        });
-    }
+    let Some(device) = ax_driver::vsock::take_vsock_device()
+        .unwrap_or_else(|err| panic!("failed to open vsock device: {err:?}"))
+    else {
+        return;
+    };
+    let irq = crate::irq::resolve_binding_irq(device.irq).unwrap_or_else(|error| {
+        panic!(
+            "failed to resolve vsock device {} IRQ binding: {error:?}",
+            device.device.name()
+        )
+    });
     let active_cpus = crate::task::sched::active_cpu_set()
         .expect("vsock initialization requires an online scheduler CPU");
-    ax_net_runtime::init_vsock(inputs, &crate::irq::NET_IRQ_REGISTRAR, active_cpus)
-        .unwrap_or_else(|error| panic!("failed to initialize vsock IRQ runtime: {error}"));
+    ax_net_runtime::init_vsock(
+        device.device,
+        irq,
+        device.endpoints,
+        &crate::irq::NET_IRQ_REGISTRAR,
+        active_cpus,
+    )
+    .unwrap_or_else(|error| panic!("failed to initialize vsock IRQ runtime: {error}"));
 }
 
 #[cfg(feature = "display")]

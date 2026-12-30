@@ -1,16 +1,14 @@
-use alloc::{boxed::Box, format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String};
 
 use rdif_vsock::{Interface, VsockIrqEndpoints};
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
 use crate::{
-    BindingInfo, Error, binding_info_from_acpi, binding_info_from_fdt,
+    BindingInfo, Error,
     registration::{BoundDevice, TakeRegistered, register_bound_device, take_registered_device},
 };
-#[cfg(feature = "pci")]
-use crate::{PciIrqRequirement, binding_info_from_pci};
 
-pub struct PlatformVsockDevice {
+struct PlatformVsockDevice {
     name: String,
     info: BindingInfo,
     vsock: Option<Box<dyn Interface>>,
@@ -23,14 +21,6 @@ impl PlatformVsockDevice {
             info,
             vsock: Some(vsock),
         }
-    }
-
-    pub fn binding_info(&self) -> &BindingInfo {
-        &self.info
-    }
-
-    pub fn irq_num(&self) -> Option<usize> {
-        self.info.irq_num()
     }
 }
 
@@ -56,7 +46,6 @@ impl TakeRegistered for PlatformVsockDevice {
         let irq = binding.irq.clone();
         let endpoints = self.vsock.as_mut()?.take_irq_endpoints().ok()?;
         Some(TakenVsockDevice {
-            name: self.name.clone(),
             device: self.vsock.take()?,
             irq,
             endpoints,
@@ -66,78 +55,13 @@ impl TakeRegistered for PlatformVsockDevice {
 
 /// A vsock device transferred with its single IRQ binding and capabilities.
 pub struct TakenVsockDevice {
-    pub name: String,
     pub device: Box<dyn Interface>,
     pub irq: crate::BindingIrq,
     pub endpoints: VsockIrqEndpoints,
 }
 
-pub trait PlatformDeviceVsock {
-    fn register_vsock_with_info<T>(self, dev: T, info: BindingInfo) -> Result<(), OnProbeError>
-    where
-        T: Interface + 'static;
-}
-
-impl PlatformDeviceVsock for rdrive::PlatformDevice {
-    fn register_vsock_with_info<T>(self, dev: T, info: BindingInfo) -> Result<(), OnProbeError>
-    where
-        T: Interface + 'static,
-    {
-        register_vsock_with_info(self, dev, info)
-    }
-}
-
-pub trait ProbeFdtVsock {
-    fn register_vsock<T>(self, dev: T) -> Result<(), OnProbeError>
-    where
-        T: Interface + 'static;
-}
-
-impl ProbeFdtVsock for rdrive::probe::fdt::ProbeFdt<'_> {
-    fn register_vsock<T>(self, dev: T) -> Result<(), OnProbeError>
-    where
-        T: Interface + 'static,
-    {
-        let info = binding_info_from_fdt(self.info())?;
-        register_vsock_with_info(self.into_platform_device(), dev, info)
-    }
-}
-
-pub trait ProbeAcpiVsock {
-    fn register_vsock<T>(self, dev: T) -> Result<(), OnProbeError>
-    where
-        T: Interface + 'static;
-}
-
-impl ProbeAcpiVsock for rdrive::probe::acpi::ProbeAcpi<'_> {
-    fn register_vsock<T>(self, dev: T) -> Result<(), OnProbeError>
-    where
-        T: Interface + 'static,
-    {
-        let info = binding_info_from_acpi(self.info())?;
-        register_vsock_with_info(self.into_platform_device(), dev, info)
-    }
-}
-
-#[cfg(feature = "pci")]
-pub trait ProbePciVsock {
-    fn register_vsock<T>(self, dev: T, requirement: PciIrqRequirement) -> Result<(), OnProbeError>
-    where
-        T: Interface + 'static;
-}
-
-#[cfg(feature = "pci")]
-impl ProbePciVsock for rdrive::probe::pci::ProbePci<'_> {
-    fn register_vsock<T>(self, dev: T, requirement: PciIrqRequirement) -> Result<(), OnProbeError>
-    where
-        T: Interface + 'static,
-    {
-        let info = binding_info_from_pci(self.info(), requirement)?;
-        register_vsock_with_info(self.into_platform_device(), dev, info)
-    }
-}
-
-fn register_vsock_with_info<T>(
+/// Bind exactly one interrupt and transfer the device to the platform registry.
+pub fn register_vsock_with_info<T>(
     plat_dev: rdrive::PlatformDevice,
     dev: T,
     info: BindingInfo,
@@ -158,18 +82,17 @@ where
     Ok(())
 }
 
-pub fn take_vsock_devices() -> crate::Result<Vec<TakenVsockDevice>> {
-    let mut devices = Vec::new();
-    for dev in rdrive::get_list::<PlatformVsockDevice>() {
-        devices.push(take_vsock_device(dev)?);
+/// Claim the host's single stream transport. Reject ambiguous topology
+/// before taking any device or moving either of its interrupt endpoints.
+pub fn take_vsock_device() -> crate::Result<Option<TakenVsockDevice>> {
+    let mut devices = rdrive::get_list::<PlatformVsockDevice>();
+    if devices.len() > 1 {
+        return Err(Error::DeviceUnavailable);
     }
-    Ok(devices)
-}
-
-fn take_vsock_device(
-    device: rdrive::Device<PlatformVsockDevice>,
-) -> crate::Result<TakenVsockDevice> {
-    take_registered_device(device).ok_or(Error::DeviceUnavailable)
+    devices
+        .pop()
+        .map(|device| take_registered_device(device).ok_or(Error::DeviceUnavailable))
+        .transpose()
 }
 
 #[cfg(test)]

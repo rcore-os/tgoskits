@@ -11,7 +11,7 @@ use super::RegisterGate;
 use crate::{
     PciIrqRequirement, binding_info_from_fdt, binding_info_from_pci,
     binding_resolver::{VirtioAddressing, bind_virtio_mmio_dma},
-    vsock::PlatformDeviceVsock,
+    vsock::register_vsock_with_info,
 };
 
 crate::model_register!(
@@ -39,9 +39,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
         }
         super::bind_guest_dma("virtio-socket")
     })?;
-    probe
-        .into_platform_device()
-        .register_vsock_with_info(device, binding)?;
+    register_vsock_with_info(probe.into_platform_device(), device, binding)?;
     log::info!("registered virtio socket device with mandatory IRQ binding");
     Ok(())
 }
@@ -61,7 +59,7 @@ pub(super) fn register_fdt_transport<T: Transport + Send + 'static>(
         };
         bind_virtio_mmio_dma(info, addressing)
     })?;
-    platform_device.register_vsock_with_info(device, binding)
+    register_vsock_with_info(platform_device, device, binding)
 }
 
 fn open<T: Transport + Send + 'static>(

@@ -11,7 +11,7 @@
 //! drains a bounded event batch, publishes socket readiness, and closes the
 //! IRQ-versus-sleep race before parking. There is no periodic fallback.
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use ax_lazyinit::OnceLock;
 use irq_framework::IrqId;
@@ -29,34 +29,35 @@ pub use irq_runtime::VsockEventWorker;
 use irq_runtime::VsockIrqRuntime;
 pub use irq_runtime::VsockRuntimeError;
 
-pub type VsockDevice = Box<dyn Interface>;
-pub type VsockDeviceList = Vec<VsockDeviceInput>;
-
-/// One resolved vsock device and its mandatory IRQ capabilities.
-pub struct VsockDeviceInput {
-    pub name: String,
-    pub device: VsockDevice,
-    pub irq: IrqId,
-    pub endpoints: VsockIrqEndpoints,
-}
+type VsockDevice = Box<dyn Interface>;
 
 static VSOCK_RUNTIME: OnceLock<VsockIrqRuntime> = OnceLock::new();
 
 /// Initializes the single IRQ-driven vsock device runtime.
-pub fn init_vsock_device(
-    mut devices: VsockDeviceList,
+pub fn init_vsock(
+    device: Box<dyn Interface>,
+    irq: IrqId,
+    endpoints: VsockIrqEndpoints,
     registrar: &dyn PinnedNetIrqRegistrar,
-    owner_cpu: usize,
-    topology_len: usize,
+    active_cpus: ax_task::sched::CpuSet,
 ) -> Result<(), VsockRuntimeError> {
-    if devices.is_empty() {
-        return Ok(());
-    }
-    if devices.len() != 1 || VSOCK_RUNTIME.get().is_some() {
+    let owner_cpu = crate::QUEUE_DIRECTORY
+        .get()
+        .ok_or(VsockRuntimeError::InvalidTopology)?
+        .protocol_owner_cpu;
+    if !active_cpus.contains(ax_task::sched::CpuId::new(owner_cpu as u32))
+        || VSOCK_RUNTIME.get().is_some()
+    {
         return Err(VsockRuntimeError::InvalidTopology);
     }
-    let input = devices.pop().expect("one validated vsock input must exist");
-    let runtime = VsockIrqRuntime::start(input, registrar, owner_cpu, topology_len)?;
+    let runtime = VsockIrqRuntime::start(
+        device,
+        irq,
+        endpoints,
+        registrar,
+        owner_cpu,
+        active_cpus.topology_len(),
+    )?;
     VSOCK_RUNTIME.call_once(|| runtime);
     Ok(())
 }

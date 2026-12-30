@@ -66,7 +66,7 @@ pub use rd_net::{
 #[cfg(all(feature = "vsock", axtest))]
 pub use self::device::VsockEventWorker;
 #[cfg(feature = "vsock")]
-pub use self::device::{VsockDevice, VsockDeviceInput, VsockDeviceList, VsockRuntimeError};
+pub use self::device::{VsockRuntimeError, init_vsock};
 pub use self::{
     config::{
         DeviceBinding, InterfaceConfig, InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind,
@@ -563,28 +563,6 @@ fn find_interface_config(
         used[idx] = true;
     }
     matched
-}
-
-/// Init vsock subsystem by vsock devices.
-#[cfg(feature = "vsock")]
-pub fn init_vsock(
-    vsock_devs: device::VsockDeviceList,
-    registrar: &dyn PinnedNetIrqRegistrar,
-    active_cpus: ax_task::sched::CpuSet,
-) -> Result<(), VsockRuntimeError> {
-    info!("Initialize vsock subsystem...");
-    if vsock_devs.is_empty() {
-        warn!("  No vsock device found!");
-        return Ok(());
-    }
-    let owner_cpu = QUEUE_DIRECTORY
-        .get()
-        .ok_or(VsockRuntimeError::InvalidTopology)?
-        .protocol_owner_cpu;
-    if !active_cpus.contains(ax_task::sched::CpuId::new(owner_cpu as u32)) {
-        return Err(VsockRuntimeError::InvalidTopology);
-    }
-    device::init_vsock_device(vsock_devs, registrar, owner_cpu, active_cpus.topology_len())
 }
 
 /// Request network polling.

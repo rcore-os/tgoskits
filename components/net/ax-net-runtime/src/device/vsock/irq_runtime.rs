@@ -19,7 +19,7 @@ use rdif_vsock::{
     VsockConnId, VsockError, VsockEvent, VsockHardIrqResult, VsockPollIrqControl, VsockRearmResult,
 };
 
-use super::{VsockDevice, VsockDeviceInput};
+use super::VsockDevice;
 use crate::{
     NetError, NetResult, NetworkRuntimeError, PinnedNetIrqAction, PinnedNetIrqError,
     PinnedNetIrqOutcome, PinnedNetIrqRegistrar, PinnedNetIrqRegistration,
@@ -73,7 +73,9 @@ struct WorkerResources {
 
 impl VsockIrqRuntime {
     pub(super) fn start(
-        input: VsockDeviceInput,
+        device: VsockDevice,
+        irq: irq_framework::IrqId,
+        endpoints: rdif_vsock::VsockIrqEndpoints,
         registrar: &dyn PinnedNetIrqRegistrar,
         owner_cpu: usize,
         topology_len: usize,
@@ -82,12 +84,7 @@ impl VsockIrqRuntime {
             return Err(VsockRuntimeError::InvalidTopology);
         }
 
-        let VsockDeviceInput {
-            name,
-            device,
-            irq,
-            endpoints,
-        } = input;
+        let name = format!("{}-vsock", device.name());
         let rdif_vsock::VsockIrqEndpoints {
             mut hard_irq,
             control: irq_control,
@@ -122,8 +119,7 @@ impl VsockIrqRuntime {
                 PinnedNetIrqOutcome::Wake
             }
         });
-        let registration = match registrar.register(format!("{name}-vsock"), irq, owner_cpu, action)
-        {
+        let registration = match registrar.register(name, irq, owner_cpu, action) {
             Ok(registration) if registration.owner_cpu() == owner_cpu => registration,
             Ok(registration) => {
                 let synchronized = release_registration(registration);
